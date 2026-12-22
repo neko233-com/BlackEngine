@@ -7,12 +7,14 @@
 //   wang run src/AgentCli.wang -- call editor.scene.list
 //   wang run src/AgentCli.wang -- call editor.select {"id":1}
 //   wang run src/AgentCli.wang -- batch [{"tool":"editor.entity.add","args":{}}]
+//   wang run src/AgentCli.wang -- batch [{"tool":"data.set-int","args":{"path":"assets/Enemy.asset","field":"hp","value":"120","catalog":"assets/combat.catalog.json"}}]
 //   wang run src/AgentCli.wang -- pack [text]
+//   wang run src/AgentCli.wang -- data set-int assets/Enemy.asset hp 120 assets/combat.catalog.json
 //
 // The engine owns the internal tool registry/executor (src/tools/ToolRegistry.wang
 // + src/editor/EditorTools.wang). This CLI is the only automation channel in the
-// repository: no standalone MCP server or transport process. `batch` keeps one
-// EditorState alive across several tool calls, matching editor CLI automation.
+// repository: no standalone MCP server or transport process. Scene batches
+// share one EditorState. File edits use a separate, preflighted batch.
 //
 // Output is one JSON Line (Json.Stringify sorts keys -> deterministic), except
 // `stats`, `pack text` and the usage line.
@@ -21,6 +23,7 @@ import "editor/Editor.wang" as editor;
 import "editor/EditorTools.wang" as etools;
 import "tools/ToolRegistry.wang" as tr;
 import "agent/ContextPack.wang" as pack;
+import "agent/DataCommand.wang" as data;
 import "runtime/WanglibHost.wang" as wlhost;
 import os;
 
@@ -45,11 +48,15 @@ fn ResourcesDocument(reg: tr.ToolRegistry) -> string {
     return Json.Stringify(doc);
 }
 
-fn BatchCall(reg: tr.ToolRegistry, ex: etools.EditorExecutor, arg: string) -> string {
+fn BatchCall(arg: string) -> string {
     let reqs = Json.Parse(arg);
     if (Json.Type(reqs) != "array") {
         return CliError("batch expects a JSON array of \{tool,args\} objects");
     }
+    if (data.HasEdits(reqs)) { return data.Batch(reqs); }
+    let st = editor.EditorNew(640, 360);
+    let reg = etools.EditorTools();
+    let ex = etools.EditorExecutor(st);
     let out = Json.Array();
     var i: int64 = 0;
     while (i < Json.Len(reqs)) {
@@ -87,7 +94,7 @@ fn WanglibDocument(h: wlhost.HostState) -> string {
 }
 
 // Engine CLI command for wanglib/2 and WyABI `.whm` metadata. The same host
-// state is auto-loaded at startup (BE_WHM / BE_WANGLIB or fixed sidecar
+// state is loaded only for this command (BE_WHM / BE_WANGLIB or fixed sidecar
 // names); subcommands bind host NativeEntry callouts and invoke entries
 // through the real runtime dispatch path.
 fn WanglibCommand(h: wlhost.HostState, args: [string]) -> string {
@@ -146,13 +153,22 @@ fn WanglibCommand(h: wlhost.HostState, args: [string]) -> string {
     return WanglibDocument(h);
 }
 
-// Pure entry: arguments in, output line out. main() only prints it.
+// Dispatch file operations before creating editor state or loading Wanglib.
 pub fn CliRun(args: [string]) -> string {
+    if (args.Len() > 0 && args.Get(0 as int32) == "data") {
+        return data.Run(args);
+    }
+    if (args.Len() > 0 && args.Get(0) == "batch") {
+        if (args.Len() < 2) { return "usage: batch <json-array>"; }
+        return BatchCall(args.Get(1));
+    }
+    if (args.Len() > 0 && args.Get(0) == "wanglib") {
+        return WanglibCommand(wlhost.AutoLoadFromEnv(), args);
+    }
     let st = editor.EditorNew(640, 360);
     let reg = etools.EditorTools();
     let ex = etools.EditorExecutor(st);
     let reader = etools.EditorResourceReader(st);
-    let wl = wlhost.AutoLoadFromEnv();
 
     if (args.Len() == 0) {
         return ToolsDocument(reg);
@@ -185,12 +201,6 @@ pub fn CliRun(args: [string]) -> string {
         }
         return Json.Stringify(tr.CallTool(reg, name, a, ex));
     }
-    if (cmd == "batch") {
-        if (args.Len() < 2) {
-            return "usage: batch <json-array>";
-        }
-        return BatchCall(reg, ex, args.Get(1 as int32));
-    }
     if (cmd == "pack") {
         let p = pack.PackWithEditor(reg, st);
         if (args.Len() >= 2 && args.Get(1 as int32) == "text") {
@@ -198,10 +208,7 @@ pub fn CliRun(args: [string]) -> string {
         }
         return Json.Stringify(p);
     }
-    if (cmd == "wanglib") {
-        return WanglibCommand(wl, args);
-    }
-    return "usage: tools | resources | resource <uri> | stats | call <tool> [json-args] | batch <json-array> | pack [text] | wanglib [whm <path>|lib <path>|probe <whm> <value>|callout <value>|invoke-native]";
+    return "usage: tools | resources | resource <uri> | stats | call <tool> [json-args] | batch <json-array> | pack [text] | data set-int <path.asset> <field> <integer> [assets/<group>.catalog.json] | wanglib [whm <path>|lib <path>|probe <whm> <value>|callout <value>|invoke-native]";
 }
 
 fn main() {

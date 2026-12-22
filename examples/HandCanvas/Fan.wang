@@ -1,0 +1,229 @@
+// Hand coordinates are in the 1280 x 720 design canvas. A positive tilt
+// rotates clockwise. Layout follows hand order, motion follows card ID.
+@Version("1")
+
+let UNIT: int64=4096;
+let SCALE: int64=1000000;
+
+// Critically damped spring. q is elapsed time in units of 1/48 second.
+// Approximate exp(-q) by squaring (1+q/256)^-1 eight times, once per hand.
+fn Decay(q: int64) -> int64 {
+    let d=SCALE+q/256;
+    var a=SCALE*SCALE/d;
+    var i: int32=0;
+    while (i<8) { a=(a*a+SCALE/2)/SCALE; i+=1; }
+    return a;
+}
+
+pub class Spring {
+    value: int64; speed: int64;
+
+    pub fn Snap(target: int64) -> int64 {
+        self.value=target*UNIT; self.speed=0;
+        return target;
+    }
+
+    // Board units share the same response as the hand, with separate velocity.
+    pub fn Step(target: int64,dtUs: int64) -> int64 {
+        if (dtUs>=250000) { return self.Snap(target); }
+        let q=Math.Imax(0,dtUs)*48;
+        return self.Move(target,q,Decay(q));
+    }
+
+    fn Move(target: int64,q: int64,decay: int64) -> int64 {
+        if (decay==0) { return self.Snap(target); }
+        let offset=self.value-target*UNIT;
+        let delta=(offset+self.speed)*q/SCALE;
+        let next=(offset+delta)*decay/SCALE;
+        if ((offset<0 && next>=0) || (offset>0 && next<=0)) { return self.Snap(target); }
+        self.value=target*UNIT+next;
+        self.speed=(self.speed-delta)*decay/SCALE;
+        if (self.value<0) { return (self.value-UNIT/2)/UNIT; }
+        return (self.value+UNIT/2)/UNIT;
+    }
+}
+
+pub fn Channel() -> Spring { return new Spring { value:0,speed:0 }; }
+
+fn Spacing(count: int64) -> int64 {
+    if (count<=3) { return 124; }
+    return 84+(8-count)*8;
+}
+
+// Invert the rendered basis (1,t),(-t,1) without rounding the edges to
+// integer local coordinates. Extra padding is only used for an existing lift.
+fn Contains(cx: int64,cy: int64,tilt: int64,w: int64,x: int64,y: int64,pad: int64) -> bool {
+    let dx=x-cx; let dy=y-cy;
+    let u=(dx*1000+dy*tilt)*2000;
+    let v=(dy*1000-dx*tilt)*2000;
+    let det=1000000+tilt*tilt;
+    let rw=(w+2*pad)*det;
+    let rh=(w*204/142+2*pad)*det;
+    if (u< -rw || u>=rw || v< -rh || v>=rh) { return false; }
+    // Match Pieces.boxDist's 11-unit rounded corners, excluding its shadow.
+    let diameter=(22*w+284*pad)*det/142;
+    let ax=Math.Imax(0,Math.Imax(u,-u)-rw+diameter);
+    let ay=Math.Imax(0,Math.Imax(v,-v)-rh+diameter);
+    return ax*ax+ay*ay<=diameter*diameter;
+}
+
+pub class Pose {
+    x: int64; y: int64; tilt: int64; w: int64;
+    homeX: int64; homeY: int64; homeTilt: int64;
+    horizontal: Spring; vertical: Spring; angle: Spring; width: Spring;
+    live: bool; seen: bool;
+    headX:Spring; headY:Spring; lift:Spring;
+    viewX:int64; viewY:int64; emphasis:int64;
+    stage:int64; sweepUs:int64;
+
+    // These channels never feed the inverse hit test. The hand keeps one
+    // response per card ID even when the other seven change their spacing.
+    fn Look(selected:bool,held:bool,px:int64,py:int64,dt:int64) {
+        var next:int64=0;
+        var dx:int64=0; var dy:int64=0;
+        if (held) {
+            next=2;
+            // Once the grip centres, local pointer coordinates would be
+            // zero. Bank with the card's travel across the play surface.
+            dx=(px-640)*2;
+            dy=(py-420)*3;
+        } else if (selected) {
+            next=1;
+            if (px>=0) {
+                dx=(px-self.x)*12;
+                dy=(py-self.y)*7;
+            }
+        }
+        if (next!=0 && next!=self.stage) { self.sweepUs=0; }
+        self.stage=next;
+        self.sweepUs=Math.Imin(620000,self.sweepUs+Math.Imax(0,dt));
+        if (next==0 && self.emphasis==0 && self.viewX==0 && self.viewY==0) { return; }
+        self.viewX=self.headX.Step(Math.Imax(-900,Math.Imin(900,dx)),dt);
+        self.viewY=self.headY.Step(Math.Imax(-900,Math.Imin(900,dy)),dt);
+        self.emphasis=self.lift.Step(Math.Imin(next,1)*1000,dt);
+    }
+
+    fn Place(offset: int64,distance: int64,lift: bool,drag: bool,
+             x: int64,y: int64,q: int64,decay: int64) {
+        self.homeX=640+offset;
+        self.homeY=648+offset*offset/2300;
+        self.homeTilt=offset*9/10;
+        self.seen=true;
+        var tx=self.homeX; var ty=self.homeY;
+        var tilt=self.homeTilt; var width: int64=142;
+        var fade=decay;
+        if (!self.live) { fade=0; }
+        if (drag) {
+            tx=x; ty=y; tilt=0; width=194; fade=0;
+        } else if (lift) {
+            if (distance==0) {
+                ty=566; tilt=0; width=194;
+            } else {
+                // Open a pocket around the lifted card. Taper the push
+                // outwards so the ends of the fan barely move.
+                var gap: int64=46;
+                if (distance<0) { gap+=7*(distance+1); tx-=gap; }
+                else { gap-=7*(distance-1); tx+=gap; }
+            }
+        }
+        self.x=self.horizontal.Move(tx,q,fade);
+        self.y=self.vertical.Move(ty,q,fade);
+        self.tilt=self.angle.Move(tilt,q,fade);
+        self.w=self.width.Move(width,q,fade);
+        self.live=true;
+    }
+}
+
+pub class Fan {
+    poses: List<Pose>;
+
+    pub fn Solve(hand: List<int64>,hover: int64,held: int64,x: int64,y: int64,dtUs: int64) {
+        let count=hand.Len();
+        Assert(count<=8);
+        var focus: int32= -1;
+        var lifted: int32= -1;
+        var i: int32=0;
+        while (i<8) { self.poses.Get(i).seen=false; i+=1; }
+        i=0;
+        while (i<count) {
+            let id=hand.Get(i);
+            Assert(id>=1 && id<=8);
+            if (id==hover && held==0) { focus=i; }
+            if (id==held) { lifted=i; }
+            i+=1;
+        }
+        let q=Math.Imax(0,Math.Imin(250000,dtUs))*48;
+        var fade: int64=0;
+        if (dtUs<250000) { fade=Decay(q); }
+        let spacing=Spacing(count as int64);
+        // Gradually close the hand under the lifted card. At full travel
+        // the neighbours already target their post-play positions.
+        var close:int64=0;
+        if (lifted>=0) { close=Math.Imax(0,Math.Imin(130,550-y)); }
+        let compact=Spacing((count as int64)-1);
+        i=0;
+        while (i<count) {
+            let id=hand.Get(i);
+            let p=self.poses.Get((id-1) as int32);
+            Assert(!p.seen);
+            var dx=((i as int64)*2-(count as int64)+1)*spacing/2;
+            if (close>0 && i!=lifted) {
+                var slot=i as int64;
+                if (i>lifted) { slot-=1; }
+                let packed=(slot*2-(count as int64)+2)*compact/2;
+                dx+=(packed-dx)*close/130;
+            }
+            p.Place(dx,i-focus,focus>=0,id==held,x,y,q,fade);
+            p.Look(i==focus,id==held,x,y,dtUs);
+            i+=1;
+        }
+        i=0;
+        while (i<8) {
+            let p=self.poses.Get(i);
+            if (!p.seen && p.live) {
+                p.live=false;
+                p.Look(false,false,0,0,620000);
+            }
+            i+=1;
+        }
+    }
+
+    pub fn Pick(hand: List<int64>,hover: int64,x: int64,y: int64) -> int64 {
+        if (x<0 || x>=1280 || y<0 || y>=720) { return 0; }
+        var underneath: int64=0;
+        var raised=false;
+        var keep=false;
+        var i=hand.Len();
+        while (i>0) {
+            i-=1;
+            let id=hand.Get(i);
+            let p=self.poses.Get((id-1) as int32);
+            if (!p.live) { continue; }
+            if (id==hover) {
+                // Retain the original footprint as the card lifts out from
+                // under the pointer, including near the bottom of the screen.
+                raised=Contains(p.x,p.y,p.tilt,p.w,x,y,5) ||
+                       Contains(p.homeX,p.homeY,p.homeTilt,142,x,y,4);
+                // The enlarged card can cover a neighbour's original centre.
+                // Allow a lateral handoff through its outer strip.
+                keep=x>=p.homeX-76 && x<=p.homeX+76;
+            } else if (underneath==0 && Contains(p.x,p.y,p.tilt,p.w,x,y,0)) {
+                underneath=id;
+            }
+        }
+        if (raised && (keep || underneath==0)) { return hover; }
+        return underneath;
+    }
+}
+
+pub fn New() -> Fan {
+    let poses: List<Pose> = List.New();
+    var i: int32=0;
+    while (i<8) {
+        poses.Push(new Pose { x:0,y:0,tilt:0,w:142,homeX:0,homeY:0,homeTilt:0,
+            horizontal:Channel(),vertical:Channel(),angle:Channel(),width:Channel(),live:false,seen:false,
+            headX:Channel(),headY:Channel(),lift:Channel(),viewX:0,viewY:0,emphasis:0,stage:0,sweepUs:620000 });
+        i+=1;
+    }
+    return new Fan { poses:poses };
+}

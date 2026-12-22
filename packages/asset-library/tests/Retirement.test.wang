@@ -1,0 +1,124 @@
+import "../src/Retirement.wang" as r;
+@Version("1")
+
+// A slot starts free (-2). Each successful submission owns it until Drop.
+// Advance signals by submission order, independent of the ring's starting slot.
+class Driver implements r.Timeline {
+    state: List<int32>;
+    issued: List<int32>;
+    drops: int32;
+    reject: bool;
+
+    fn Submit(slot:int32) -> bool {
+        AssertEq(self.state.Get(slot),-2);
+        if (self.reject) { return false; }
+        self.state.Set(slot,0);
+        self.issued.Push(slot);
+        return true;
+    }
+
+    fn Test(slot:int32) -> int32 {
+        let signal=self.state.Get(slot);
+        Assert(signal>= -1);
+        return signal;
+    }
+
+    fn Signal(batch:int32,value:int32) {
+        let slot=self.issued.Get(batch);
+        AssertEq(self.state.Get(slot),0);
+        self.state.Set(slot,value);
+    }
+
+    fn Drop(slot:int32) {
+        Assert(self.state.Get(slot)!= -2);
+        self.state.Set(slot,-2);
+        self.drops+=1;
+    }
+}
+
+fn Fake() -> Driver {
+    let slots:List<int32> = [-2,-2];
+    return new Driver { state:slots,issued:List.New(),drops:0,reject:false };
+}
+
+@Test
+fn FullQueuePreservesUnsealedTailAndWrapsOnlyFreedSlots() {
+    let d=Fake();
+    let q=r.Create(2);
+    Assert(q.Seal(d,0) && q.Seal(d,3) && q.Seal(d,3) && q.Seal(d,5));
+    Assert(q.count==2 && q.covered==5 && d.issued.Len()==2);
+    Assert(!q.Seal(d,9) && !q.faulted);
+    Assert(q.Poll(d)==0 && q.Poll(d)==0 && d.drops==0);
+    d.Signal(0,1);
+    AssertEq(q.Poll(d),3);
+    Assert(q.count==1 && q.covered==2 && d.drops==1);
+    // The caller consumed three of nine. Only four of the six are new.
+    Assert(q.Seal(d,6));
+    AssertEq(d.issued.Get(2),d.issued.Get(0));
+    Assert(q.Poll(d)==0 && q.count==2 && q.covered==6);
+    d.Signal(1,1);
+    AssertEq(q.Poll(d),2);
+    Assert(q.covered==4 && d.drops==2);
+    d.Signal(2,1);
+    AssertEq(q.Poll(d),4);
+    Assert(q.Poll(d)==0 && q.count==0 && q.covered==0 && d.drops==3);
+}
+
+@Test
+fn NewerCompletionCannotSkipAnUnfinishedPrefix() {
+    let d=Fake();
+    let q=r.Create(2);
+    Assert(q.Seal(d,2) && q.Seal(d,7));
+    d.Signal(1,1);
+    Assert(q.Poll(d)==0 && q.count==2 && q.covered==7 && d.drops==0);
+    d.Signal(0,1);
+    let ready=q.Poll(d);
+    AssertEq(ready+q.Poll(d),7);
+    Assert(q.Poll(d)==0 && d.drops==2 && q.covered==0);
+}
+
+@Test
+fn FailedPollRequiresFinishAndDropsEachFenceOnce() {
+    let d=Fake();
+    let q=r.Create(2);
+    Assert(q.Seal(d,2) && q.Seal(d,6));
+    d.Signal(0,-1);
+    Assert(q.Poll(d)==0 && q.faulted && q.covered==6 && d.drops==0);
+    Assert(!q.Seal(d,7) && q.Poll(d)==0 && d.drops==0);
+    q.AfterFinish(d);
+    q.AfterFinish(d);
+    Assert(!q.faulted && q.count==0 && q.covered==0 && d.drops==2);
+    Assert(q.Seal(d,1));
+    d.Signal(2,1);
+    Assert(q.Poll(d)==1 && d.drops==3);
+}
+
+@Test
+fn FailureAfterOneCompletionOnlyReclaimsConfirmedPrefix() {
+    let d=Fake();
+    let q=r.Create(2);
+    Assert(q.Seal(d,4) && q.Seal(d,7));
+    d.Signal(0,1);
+    d.Signal(1,-1);
+    AssertEq(q.Poll(d),4);
+    Assert(q.faulted && q.count==1 && q.covered==3 && d.drops==1);
+    Assert(!q.Seal(d,5) && q.Poll(d)==0);
+    q.AfterFinish(d);
+    Assert(d.drops==2 && q.count==0 && q.covered==0);
+}
+
+@Test
+fn FailedSubmitNeverOwnsOrDropsTheRejectedSlot() {
+    let d=Fake();
+    let q=r.Create(2);
+    Assert(q.Seal(d,1));
+    d.reject=true;
+    Assert(!q.Seal(d,4) && q.faulted);
+    Assert(q.covered==1 && q.count==1 && d.issued.Len()==1 && d.drops==0);
+    q.AfterFinish(d);
+    Assert(!q.faulted && q.covered==0 && d.drops==1);
+    d.reject=false;
+    Assert(q.Seal(d,3));
+    d.Signal(1,1);
+    Assert(q.Poll(d)==3 && d.drops==2);
+}

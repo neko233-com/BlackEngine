@@ -1,0 +1,214 @@
+// Opt-in adapter for a window and its NSOpenGLContext owned by the caller.
+// All entry points run on the AppKit thread. No event taps or global hooks.
+import os;
+import "DesktopPet.wang" as pet;
+@Version("1")
+
+fn Objc(name:string)->ptr {return Ptr.Resolve("/usr/lib/libobjc.A.dylib",name);}
+fn Lookup(fnName:string,name:string)->ptr {
+    let text=Ptr.ToCstr(name);
+    let result=Ptr.CallPtr(Objc(fnName),text);
+    Ptr.Free(text);
+    return result;
+}
+fn Sel(name:string)->ptr {return Lookup("sel_registerName",name);}
+fn ClassNamed(name:string)->ptr {return Lookup("objc_getClass",name);}
+
+pub class Panel {
+    error:string; window:ptr; msg:ptr; scratch:ptr;
+    invoke:ptr; result:ptr; location:ptr; setIgnore:ptr; getIgnore:ptr;
+    move:ptr; buttons:ptr; eventClass:ptr; push:ptr; pop:ptr;
+    x:int64; y:int64; size:int64; ignores:bool; passEnabled:bool;
+    px:int64; py:int64; primary:bool; appKit:bool;
+    displays:pet.Screens;
+
+    // NSInvocation handles the calling convention for NSPoint/NSRect
+    // without assuming the host's architecture-specific structure ABI.
+    fn Query(target:ptr,selector:ptr)->ptr {
+        let sig=Ptr.CallPtr(self.msg,target,Sel("methodSignatureForSelector:"),selector);
+        if(Ptr.IsNull(sig)){return Ptr.Null();}
+        let invocation=Ptr.CallPtr(self.msg,ClassNamed("NSInvocation"),Sel("invocationWithMethodSignature:"),sig);
+        if(!Ptr.IsNull(invocation)){
+            Ptr.CallVoid(self.msg,invocation,Sel("setTarget:"),target);
+            Ptr.CallVoid(self.msg,invocation,Sel("setSelector:"),selector);
+        }
+        return invocation;
+    }
+
+    fn Read(invocation:ptr){
+        Ptr.CallVoid(self.msg,invocation,self.invoke);
+        Ptr.CallVoid(self.msg,invocation,self.result,self.scratch);
+    }
+
+    fn Enumerate()->bool {
+        let screens=Ptr.CallPtr(self.msg,ClassNamed("NSScreen"),Sel("screens"));
+        let count=Ptr.CallI64(self.msg,screens,Sel("count"));
+        if(count<=0 || count>32){return false;}
+        let key=Ptr.ToCstr("NSScreenNumber");
+        let number=Ptr.CallPtr(self.msg,ClassNamed("NSString"),Sel("stringWithUTF8String:"),key);
+        Ptr.Free(key);
+        let candidate=pet.Displays();
+        var i:int64=0;
+        while(i<count){
+            let screen=Ptr.CallPtr(self.msg,screens,Sel("objectAtIndex:"),i);
+            let desc=Ptr.CallPtr(self.msg,screen,Sel("deviceDescription"));
+            let id=Ptr.CallPtr(self.msg,desc,Sel("objectForKey:"),number);
+            let rect=self.Query(screen,Sel("visibleFrame"));
+            if(Ptr.IsNull(rect) || Ptr.IsNull(id)){return false;}
+            self.Read(rect);
+            let x=Ptr.LoadF64(self.scratch) as int64;
+            let y=Ptr.LoadF64(Ptr.Add(self.scratch,8)) as int64;
+            let w=Ptr.LoadF64(Ptr.Add(self.scratch,16)) as int64;
+            let h=Ptr.LoadF64(Ptr.Add(self.scratch,24)) as int64;
+            // Desktop coordinates are relative to the lower edge of the
+            // primary screen. Positive y in the simulation points down.
+            if(!candidate.Add(ToString(Ptr.CallI64(self.msg,id,Sel("integerValue"))),x,0-y-h,w,h)){
+                return false;
+            }
+            i+=1;
+        }
+        self.displays=candidate;
+        return true;
+    }
+
+    pub fn Refresh()->bool {
+        if(!self.appKit){return false;}
+        let pool=Ptr.CallPtr(self.push);
+        let ok=self.Enumerate();
+        Ptr.CallVoid(self.pop,pool);
+        return ok;
+    }
+
+    fn Configure(window:ptr,context:ptr)->bool {
+        self.location=self.Query(self.eventClass,Sel("mouseLocation"));
+        if(Ptr.IsNull(self.location)){self.error="NSEvent.mouseLocation unavailable";return false;}
+        self.location=Ptr.CallPtr(Objc("objc_retain"),self.location);
+        if(!self.Enumerate()){self.error="NSScreen.visibleFrame unavailable";return false;}
+        Ptr.CallVoid(self.msg,window,Sel("setStyleMask:"),0);
+        Ptr.CallVoid(self.msg,window,Sel("setOpaque:"),0);
+        Ptr.CallVoid(self.msg,window,Sel("setHasShadow:"),0);
+        let clear=Ptr.CallPtr(self.msg,ClassNamed("NSColor"),Sel("clearColor"));
+        Ptr.CallVoid(self.msg,window,Sel("setBackgroundColor:"),clear);
+        Ptr.CallVoid(self.msg,window,Sel("setLevel:"),3);
+        Ptr.CallVoid(self.msg,context,Sel("update"));
+        // kCGLCPSurfaceOpacity. Configure after the borderless view's drawable
+        // is attached, since replacing it can restore the opaque default.
+        let cgl=Ptr.CallPtr(self.msg,context,Sel("CGLContextObj"));
+        if(Ptr.IsNull(cgl)){self.error="CGL context unavailable";return false;}
+        let lib="/System/Library/Frameworks/OpenGL.framework/OpenGL";
+        Ptr.StoreI32(self.scratch,0);
+        let wrote=Ptr.CallI32(Ptr.Resolve(lib,"CGLSetParameter"),cgl,236,self.scratch);
+        Ptr.StoreI32(self.scratch,1);
+        let read=Ptr.CallI32(Ptr.Resolve(lib,"CGLGetParameter"),cgl,236,self.scratch);
+        // In a layer-backed NSOpenGLView CGLGetParameter can report
+        // kCGLBadDrawable. Check the actual compositing layer in that case.
+        let view=Ptr.CallPtr(self.msg,window,Sel("contentView"));
+        let layer=Ptr.CallPtr(self.msg,view,Sel("layer"));
+        var layerClear=false;
+        if(!Ptr.IsNull(layer)){
+            Ptr.CallVoid(self.msg,layer,Sel("setOpaque:"),0);
+            layerClear=Ptr.CallI64(self.msg,layer,Sel("isOpaque"))%256==0;
+        }
+        let verified=read==0 && Ptr.LoadI32(self.scratch)==0;
+        if(wrote!=0 || (!verified && !(read==10005 && layerClear))){
+            self.error="CGL surface opacity="+ToString(Ptr.LoadI32(self.scratch))+
+                " set="+ToString(wrote)+" get="+ToString(read)+" layerClear="+ToString(layerClear);
+            return false;
+        }
+        Io.Println("pet.appkit CGLSetParameter="+ToString(wrote)+" CGLGetParameter="+ToString(read)+
+            " layerClear="+ToString(layerClear));
+        let opaque=Ptr.CallI64(self.msg,window,Sel("isOpaque"))%256;
+        let style=Ptr.CallI64(self.msg,window,Sel("styleMask"));
+        let level=Ptr.CallI64(self.msg,window,Sel("level"));
+        if(opaque!=0 || style!=0 || level!=3){
+            self.error="NSWindow opaque="+ToString(opaque)+" styleMask="+ToString(style)+" level="+ToString(level);
+            return false;
+        }
+        self.window=window;
+        return true;
+    }
+
+    // Call only for a disposable, caller-owned preview window which will be
+    // closed on failure. Never reconfigure the user's existing windows.
+    pub fn Open(window:ptr,context:ptr,passEnabled:bool)->bool {
+        if(self.appKit || !Ptr.IsNull(self.scratch)){return false;}
+        if(os.platform()!="macos"){self.error="AppKit requires macOS";return false;}
+        if(Ptr.IsNull(window) || Ptr.IsNull(context)){self.error="missing native window or context";return false;}
+        self.scratch=Ptr.Alloc(32);
+        if(Ptr.IsNull(self.scratch)){self.error="NSRect allocation failed";return false;}
+        self.msg=Objc("objc_msgSend");
+        self.push=Objc("objc_autoreleasePoolPush");self.pop=Objc("objc_autoreleasePoolPop");
+        self.invoke=Sel("invoke");self.result=Sel("getReturnValue:");
+        self.move=Sel("setFrame:display:");self.setIgnore=Sel("setIgnoresMouseEvents:");
+        self.getIgnore=Sel("ignoresMouseEvents");self.buttons=Sel("pressedMouseButtons");
+        self.eventClass=ClassNamed("NSEvent");
+        self.passEnabled=passEnabled;
+        let pool=Ptr.CallPtr(self.push);
+        let ok=self.Configure(window,context);
+        Ptr.CallVoid(self.pop,pool);
+        if(!ok){self.Close();return false;}
+        self.appKit=true;self.error="";
+        return true;
+    }
+
+    pub fn Mouse(){
+        if(!self.appKit){return;}
+        let pool=Ptr.CallPtr(self.push);
+        self.Read(self.location);
+        self.px=Ptr.LoadF64(self.scratch) as int64;
+        self.py=0-(Ptr.LoadF64(Ptr.Add(self.scratch,8)) as int64);
+        self.primary=Ptr.CallI64(self.msg,self.eventClass,self.buttons)%2==1;
+        Ptr.CallVoid(self.pop,pool);
+    }
+
+    // Optional, one-shot API readback before the first frame. This does
+    // not synthesize input and does not prove a click reached another app.
+    pub fn ProbePassThrough()->bool {
+        if(!self.appKit || !self.passEnabled){return false;}
+        let pool=Ptr.CallPtr(self.push);
+        Ptr.CallVoid(self.msg,self.window,self.setIgnore,1);
+        let on=Ptr.CallI64(self.msg,self.window,self.getIgnore)%256!=0;
+        Ptr.CallVoid(self.msg,self.window,self.setIgnore,0);
+        let off=Ptr.CallI64(self.msg,self.window,self.getIgnore)%256==0;
+        Ptr.CallVoid(self.pop,pool);
+        self.ignores=!off;
+        return on && off;
+    }
+
+    pub fn Sync(p:pet.Pet)->bool {
+        if(!self.appKit){return false;}
+        let pool=Ptr.CallPtr(self.push);
+        if(self.x!=p.x || self.y!=p.y || self.size!=p.size){
+            self.x=p.x;self.y=p.y;self.size=p.size;
+            let bottom=0-p.y-p.size;
+            Ptr.CallVoid(self.msg,self.window,self.move,p.x as float64,bottom as float64,
+                p.size as float64,p.size as float64,1);
+        }
+        let ignore=self.passEnabled && p.PassThrough(self.px,self.py);
+        if(ignore!=self.ignores){
+            var value:int64=0;
+            if(ignore){value=1;}
+            Ptr.CallVoid(self.msg,self.window,self.setIgnore,value);
+            self.ignores=Ptr.CallI64(self.msg,self.window,self.getIgnore)%256!=0;
+        }
+        Ptr.CallVoid(self.pop,pool);
+        if(ignore!=self.ignores){self.error="AppKit mouse pass-through did not change";return false;}
+        return true;
+    }
+
+    pub fn Close(){
+        if(!Ptr.IsNull(self.location)){Ptr.CallVoid(Objc("objc_release"),self.location);self.location=Ptr.Null();}
+        if(!Ptr.IsNull(self.scratch)){Ptr.Free(self.scratch);self.scratch=Ptr.Null();}
+        self.window=Ptr.Null();self.appKit=false;self.size=0;self.ignores=false;
+    }
+}
+
+pub fn New()->Panel {
+    let nil=Ptr.Null();
+    return new Panel{
+        error:"",window:nil,msg:nil,scratch:nil,invoke:nil,result:nil,location:nil,
+        setIgnore:nil,getIgnore:nil,move:nil,buttons:nil,eventClass:nil,push:nil,pop:nil,
+        x:0,y:0,size:0,ignores:false,passEnabled:false,px:0,py:0,primary:false,appKit:false,
+        displays:pet.Displays()
+    };
+}

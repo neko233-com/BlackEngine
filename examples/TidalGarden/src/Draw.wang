@@ -1,0 +1,202 @@
+import gui;
+import rendergraph;
+import occlusion;
+import "World.wang" as world;
+import "Graphics.wang" as gfx;
+import "Materials.wang" as mat;
+import "Resolve.wang" as post;
+import "../../../packages/BlackEngine-Occlusion/src/OcclusionGL.wang" as query;
+import "../../../packages/skinned-mesh/examples/ReefLight.wang" as light;
+import "../../../packages/skinned-mesh/src/SkinnedMeshRenderer.wang" as skin;
+@Version("1")
+
+pub class Renderer implements rendergraph.Renderer {
+    content:Rc<world.Scene>;cmd:gfx.Commands;chain:post.Chain;
+    visibility:occlusion.Visibility;queries:query.Device;
+    mesh:skin.Renderer;water:gui.MeshShader;grass:gui.MeshShader;rock:gui.MeshShader;
+    bound:gui.MeshShader;bubble:gui.MeshShader;blank:gui.Texture;
+    shelf:mat.Anchor;hidden:mat.Anchor;shell:mat.Anchor;
+    frame:int64;camera:int64;seconds:float64;pose:float64;yaw:float64;
+    textured:bool;filter:bool;lit:bool;plants:bool;mist:bool;skip:bool;
+    shellDraws:int32;avoided:int64;priorSlot:int32;previousTime:float64;
+    inspectFlow:bool;vectors:bool;moving:int64;validFlow:int64;peak:float64;
+
+    pub fn Acquire(slot:int32,format:string,w:int32,h:int32)->bool{
+        if(slot<0 || slot>=3){return false;}
+        return self.chain.pool.Acquire(slot,format,w,h);
+    }
+    pub fn Release(slot:int32){Assert(self.chain.pool.Release(slot));}
+    pub fn Pass(p:rendergraph.Plan,index:int32)->bool{
+        let op=p.Operation(index);
+        if(op=="Reef"){
+            if(!self.chain.pool.BeginPair(p.WriteSlot(index,0),p.WriteSlot(index,1),true)){return false;}
+            self.cmd.ClearDepth();self.WorldPass();
+            if(!self.chain.pool.EndTarget()){return false;}
+            if(self.inspectFlow){self.Measure(p.WriteSlot(index,1));}
+            return true;
+        }
+        if(op=="SpatialTemporal"){
+            var spatial=0.0;var temporal=0.0;
+            if(self.filter){spatial=p.Parameter(index,0);temporal=p.Parameter(index,1);}
+            var flow=p.ReadSlot(index,2);
+            if(!self.vectors){flow= -1;}
+            return self.chain.Resolve(self.cmd,p.ReadSlot(index,0),p.WriteSlot(index,0),flow,
+                spatial,temporal,p.Parameter(index,2),self.frame,self.camera,0.0,0.0);
+        }
+        if(op=="Display"){return self.chain.Display(self.cmd,p.ReadSlot(index,0),p.Parameter(index,0));}
+        return false;
+    }
+    pub fn Resize(w:int32,h:int32){
+        let next=post.New(w,h);
+        self.chain.Dispose();self.chain=next;
+        self.camera+=1;
+        let scene=self.content.Get();scene.RebuildView(self.yaw,0.70,(w as float64)/(h as float64));
+        self.cmd.Upload(scene.bed);
+    }
+    pub fn Orbit(yaw:float64){
+        if(self.yaw==yaw){return;}
+        self.yaw=yaw;self.camera+=1;
+        let scene=self.content.Get();scene.RebuildView(yaw,0.70,(self.chain.w as float64)/(self.chain.h as float64));
+        self.cmd.Upload(scene.bed);
+    }
+    fn Camera(shader:gui.MeshShader){
+        gui.mesh_uniform(shader,"sea",self.seconds,(self.chain.w as float64)/(self.chain.h as float64),self.yaw,0.70);
+    }
+    fn Measure(slot:int32){
+        // A bounded acceptance readback. The interactive path never reads
+        // the velocity texture or allocates this temporary buffer.
+        Assert(self.chain.pool.ReadTarget(slot));
+        let width=self.chain.w as int64;
+        let height=self.chain.h as int64;
+        let left=width/8;let bottom=height/6;
+        let w=width-2*left;let h=height-2*bottom;
+        let raw=Ptr.Alloc(w*h*16);
+        Assert(!Ptr.IsNull(raw));
+        Ptr.CallVoid(self.cmd.readPixels,left,bottom,w,h,6408,5126,raw);
+        Assert(self.chain.pool.EndTarget());
+        self.peak=0.0;self.validFlow=0;self.moving=0;
+        var i:int64=0;
+        while(i<w*h){
+            let cell=Ptr.Add(raw,i*16);
+            let x=Math.Float32FromBits(Ptr.LoadI32(cell) as uint32);
+            let y=Math.Float32FromBits(Ptr.LoadI32(Ptr.Add(cell,4)) as uint32);
+            let d=Math.Float32FromBits(Ptr.LoadI32(Ptr.Add(cell,8)) as uint32);
+            if((d as float64)>0.0 && (d as float64)<=1.0){
+                self.validFlow+=1;
+                let v=Math.Abs(x as float64)*(width as float64)+Math.Abs(y as float64)*(height as float64);
+                if(v>0.25){self.moving+=1;}
+                self.peak=Math.Max(self.peak,v);
+            }
+            i+=17;
+        }
+        Ptr.Free(raw);
+        Io.Println("flow sampled="+ToString(self.validFlow)+" above_quarter_px="+ToString(self.moving)+
+            " max_l1_px="+ToString(self.peak));
+    }
+    fn Lights(shader:gui.MeshShader){
+        gui.mesh_uniform(shader,"texel",1.0/(self.chain.w as float64),1.0/(self.chain.h as float64),0.0,0.0);
+        let scene=self.content.Get();
+        var gain=0.0;
+        if(self.lit){gain=1.0;}
+        gfx.Color(shader,"sunLeft",scene.left,gain);
+        gfx.Color(shader,"sunRight",scene.right,gain);
+    }
+    fn Stone(a:mat.Anchor,color:int64,mode:float64){
+        gui.begin_shader(self.rock,self.blank);
+        self.Camera(self.rock);
+        gui.mesh_uniform(self.rock,"anchor",a.x,a.y,a.z,a.r);
+        gfx.Color(self.rock,"shade",color,mode);
+        self.cmd.Quad();
+        gui.end_shader(self.rock);
+    }
+    fn Bounds(i:int32,a:mat.Anchor)->bool{
+        let c=self.visibility;
+        let draw=c.Visible(self.queries,i,1,true);
+        if(c.BeginBounds(self.queries,i)){
+            gui.mesh_uniform(self.bound,"anchor",a.x,a.y,a.z,a.r);
+            self.cmd.Quad();
+            if(!c.EndBounds(self.queries)){return true;}
+        }
+        return draw || !self.skip;
+    }
+    fn Shelves(){
+        self.Stone(self.shelf,0,0.0);
+        Assert(self.visibility.Frame(self.frame,self.camera));
+        // Both proxies see the static shelf only. Neither can occlude the
+        // other. The ray, plants and bubbles are deliberately drawn later.
+        gui.begin_shader(self.bound,self.blank);self.Camera(self.bound);
+        let first=self.Bounds(0,self.hidden);let second=self.Bounds(1,self.shell);
+        gui.end_shader(self.bound);
+        self.shellDraws=0;
+        if(first){self.Stone(self.hidden,0xe67545,1.0);self.shellDraws+=1;}
+        if(second){self.Stone(self.shell,0xeca76f,1.0);self.shellDraws+=1;}
+        self.avoided+=2-(self.shellDraws as int64);
+    }
+    fn Mist(){
+        let list=self.content.Get().bubbles.stream;
+        gui.begin_shader(self.bubble,self.blank);
+        self.Camera(self.bubble);self.cmd.Transparent();
+        var i:int32=0;
+        while(i<list.Len()){
+            Assert(list.Get(i)==0.0);
+            gui.mesh_uniform(self.bubble,"anchor",list.Get(i+1),list.Get(i+2),list.Get(i+3),list.Get(i+4)*0.5);
+            gfx.Color(self.bubble,"shade",list.Get(i+5) as int64,list.Get(i+6));
+            self.cmd.Quad();
+            i+=7;
+        }
+        self.cmd.Opaque();gui.end_shader(self.bubble);
+    }
+    fn WorldPass(){
+        let scene=self.content.Get();
+        Assert(scene.Pose(self.pose));
+        gui.begin_shader(self.water,self.blank);self.Camera(self.water);
+        self.cmd.Quad();gui.end_shader(self.water);
+        self.cmd.Z(true);
+        self.Shelves();
+        if(self.plants){
+            gui.begin_shader(self.grass,self.blank);self.Camera(self.grass);self.Lights(self.grass);
+            gui.mesh_uniform(self.grass,"previousTime",self.previousTime,0.0,0.0,0.0);
+            self.cmd.Blades();gui.end_shader(self.grass);
+        }
+        var slot:int32=1;
+        if(self.priorSlot==1){slot=2;}
+        if(slot>self.mesh.count){Assert(self.mesh.Stage(scene.prepared.rest)==slot);}
+        else{Assert(self.mesh.ReplaceSlot(slot,scene.prepared.rest));}
+        if(self.priorSlot==0){self.priorSlot=slot;}
+        self.mesh.Begin();
+        self.Camera(self.mesh.program);self.Lights(self.mesh.program);
+        Assert(self.mesh.DrawMotion(slot,0.0,0.0,1.0,0.0,self.textured,self.priorSlot,0.0,0.0,1.0,0.0));
+        self.mesh.End();self.priorSlot=slot;self.previousTime=self.seconds;
+        if(self.mist){self.Mist();}
+        self.cmd.Z(false);
+        self.cmd.Check("world");
+    }
+    pub fn DisposeScene(){
+        self.queries.Dispose();
+        self.chain.Dispose();
+        gui.release_shader(self.water);gui.release_shader(self.rock);
+        gui.release_shader(self.bound);gui.release_shader(self.grass);gui.release_shader(self.bubble);
+        self.cmd.Dispose();
+    }
+}
+pub fn Create(owner:Rc<world.Scene>,w:int32,h:int32)->Renderer{
+    let cmd=gfx.Open();
+    let alpha=cmd.Get(0x0d55);let depth=cmd.Get(0x0d56);
+    Io.Println("GL alpha_bits="+ToString(alpha)+" depth_bits="+ToString(depth));
+    if(alpha<8 || depth<16){Panic("RGBA8 and a depth buffer required");}
+    let scene=owner.Get();
+    let queries=gfx.Queries();if(!queries.ready){Panic(queries.error);}
+    let renderer=skin.WithShader(scene.model.asset,scene.prepared,2,light.DorsalVertex(),light.DorsalFragment());
+    cmd.Upload(scene.bed);
+    return new Renderer{content:owner.Clone(),cmd:cmd,chain:post.New(w,h),
+        visibility:occlusion.New(2),queries:queries,mesh:renderer,
+        water:gfx.Shader(light.WaterVertex(),light.WaterFragment()),
+        grass:gfx.Shader(mat.GrassVertex(),mat.GrassFragment()),
+        rock:gfx.Shader(mat.Billboard(),mat.StoneFragment()),
+        bound:gfx.Shader(mat.Billboard(),mat.ProxyFragment()),
+        bubble:gfx.Shader(mat.Billboard(),mat.BubbleFragment()),
+        blank:gui.blank(),shelf:mat.At(0),hidden:mat.At(1),shell:mat.At(2),
+        frame:0,camera:0,seconds:0.0,pose:0.0,yaw:0.46,
+        textured:true,filter:true,lit:true,plants:true,mist:true,skip:true,shellDraws:0,avoided:0,
+        priorSlot:0,previousTime:0.0,inspectFlow:false,vectors:true,moving:0,validFlow:0,peak:0.0};
+}

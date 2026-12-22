@@ -1,0 +1,160 @@
+import "../../packages/wang-mmd/tests/Fixtures.wang" as fx;
+import "../src/MeshMmdMotion.wang" as skeletal;
+import "../src/MeshMotion.wang" as clock;
+import "../src/MeshRaster.wang" as raster;
+import "../src/MeshMmd.wang" as mmd;
+import "../src/MeshData.wang" as data;
+import binary;
+@Version("1")
+
+fn Near(x:float64,y:float64){Assert(Math.Abs(x-y)<0.000001);}
+
+fn Sail(raw:bytes,path:string){
+    let p=skeletal.Bind(raw,path,fx.Vmd());
+    if(p.active.Len()!=1){Panic(p.clip.error);}
+    let c=p.clip;
+    let vertices=p.mesh.xyz;
+    Assert(p.mesh.ok && p.bones==2 && p.materials==1);
+    Assert(c.duration==1000 && !c.playing && c.pose.ms==0);
+    Near(vertices.Get(0),0.0-1.0);
+    Near(vertices.Get(3),1.0);
+    c.SetPlaying(true);
+    Assert(clock.Advance(c,500));p.Sample();
+    Near(vertices.Get(0),0.0-0.5);
+    Near(vertices.Get(3),1.60355339059);
+    Near(vertices.Get(4),0.25);
+    c.SetPlaying(false);
+    Assert(!clock.Advance(c,200));p.Sample();
+    Near(vertices.Get(3),1.60355339059);
+    c.ToggleLoop();c.SetPlaying(true);
+    Assert(clock.Advance(c,600));p.Sample();
+    Assert(!c.playing && c.pose.ms==1000);
+    Near(vertices.Get(3),2.0);Near(vertices.Get(4),0.5);
+    clock.Seek(c,0);
+    var i:int64=1;
+    while(i<=30){
+        clock.Step(c,true);p.Sample();
+        AssertEq(c.pose.ms,clock.VmdTime(i));
+        Near(vertices.Get(0),(i as float64)/30.0-1.0);
+        i+=1;
+    }
+    clock.Step(c,false);p.Sample();
+    AssertEq(c.pose.ms,967);
+    c.ToggleLoop();c.SetPlaying(true);
+    Assert(clock.Advance(c,33));p.Sample();
+    Assert(c.pose.ms==0 && c.playing);
+    Near(vertices.Get(0),0.0-1.0);
+}
+
+@Test
+fn SkeletalMotionDeformsOriginalVertexOrder(){
+    Sail(fx.Pmx(),"assets/Sail.PMX");
+    Sail(fx.Pmd(),"assets/Sail.pmd");
+}
+
+fn Static(p:skeletal.Player,why:string){
+    Assert(p.mesh.ok && p.active.Len()==0 && !p.clip.playing && p.clip.duration==0);
+    Assert(p.clip.error.Contains(why));
+    Near(p.mesh.xyz.Get(0),0.0-1.0);Near(p.mesh.xyz.Get(3),1.0);Near(p.mesh.xyz.Get(4),0.0);
+}
+@Test
+fn InvalidTracksKeepStaticGeometry(){
+    let wrong=fx.Vmd();wrong[54]=65;
+    Static(skeletal.Bind(fx.Pmx(),"Sail.pmx",wrong),"unmapped");
+    Static(skeletal.Bind(fx.Pmd(),"Sail.pmd",b"bad"),"VMD");
+    Static(skeletal.Bind(fx.Pmx(),"Sail.pmx",Bytes.New(0)),"VMD");
+    let unsupported=skeletal.Bind(fx.Pmx21(),"Other.pmx",fx.Vmd());
+    Assert(unsupported.mesh.ok && unsupported.active.Len()==0 && unsupported.clip.error.Contains("SDEF/QDEF"));
+}
+
+@Test
+fn SamplingFailureRestoresOriginalBuffer(){
+    let track=fx.Vmd();
+    // The last translation is outside the same +-10000 Inspector budget as the model.
+    binary.write_le(track,54+19,4,0x469c4000);
+    let p=skeletal.Bind(fx.Pmx(),"Sail.pmx",track);
+    let c=p.clip;let xyz=p.mesh.xyz;
+    clock.Seek(c,100);p.Sample();
+    Assert(xyz.Get(0)>1000.0);
+    c.SetPlaying(true);clock.Seek(c,1000);p.Sample();
+    Static(p,"outside");
+    Assert(!c.playing && c.duration==0 && xyz.Get(0)== -1.0);
+}
+
+// Extend the shared three-vertex PMX fixture to a diamond. The two triangles
+// share the vertical edge. The second material still names an unused PNG.
+fn Diamond()->bytes{
+    let source=fx.TwoParts();
+    let raw=Bytes.New(source.Len()+38);
+    Assert(binary.copy(raw,0,source,0,179));
+    binary.write_le(raw,37,4,4);
+    Assert(binary.copy(raw,179,source,41,38));
+    binary.write_le(raw,179,4,0);
+    binary.write_le(raw,183,4,0xbf800000);
+    Assert(binary.copy(raw,217,source,179,source.Len()-179));
+    raw[221]=0;raw[222]=3;raw[223]=2;
+    raw[224]=3;raw[225]=1;raw[226]=2;
+    let first:int32=259;
+    let second=first+90;
+    binary.write_le(raw,first,4,0x3f800000);
+    binary.write_le(raw,first+4,4,0x3d800000);
+    binary.write_le(raw,first+8,4,0x3d800000);
+    binary.write_le(raw,second,4,0x3d800000);
+    binary.write_le(raw,second+4,4,0x3e800000);
+    binary.write_le(raw,second+12,4,0x3f000000);
+    // The skeleton is the original Sail suffix. Use a UTF-8 PMX joint name.
+    Assert(binary.copy(raw,335+raw.Len()-fx.Pmx().Len(),"腕".AsBytes(),0,3));
+    return raw;
+}
+
+fn Swatches(surface:raster.Surface,mesh:data.Mesh,offset:int32)->int64{
+    Assert(raster.Render(surface,mesh,64,64,0.0,0.0,1.0,0));
+    let left=surface.pixels.Get(32*64+17+offset);
+    let right=surface.pixels.Get(32*64+46+offset);
+    AssertEq(left,0xa43939);AssertEq(right,0x395da4);
+    Io.Println("diffuse offset="+ToString(offset)+" left="+ToString(left)+
+        " right="+ToString(right)+" hash="+ToString(surface.hash)+" covered="+ToString(surface.covered));
+    return surface.hash;
+}
+
+@Test
+fn MaterialSpansFollowVmdDeformationAndLeaveDebugModesAlone(){
+    let raw=Diamond();
+    let bind=mmd.Decode(raw,"Diamond.pmx");
+    let mesh=bind.mesh;
+    if(!mesh.ok){Panic(mesh.error);}
+    Assert(mesh.diffuse.Len()==2 && mesh.diffuse.Get(0).end==3 && mesh.diffuse.Get(1).end==6);
+    Assert(mesh.alphaIgnored && mesh.xyz.Len()==12);
+    let surface=raster.Surface();
+    let before=Swatches(surface,mesh,0);
+    let track=fx.Vmd();
+    track[165]=0x98;track[166]=0x72;track[167]=0;
+    track[387]=0x98;track[388]=0x72;track[389]=0;
+    let player=skeletal.Bind(raw,"Diamond.pmx",track);
+    if(player.active.Len()!=1){Panic(player.clip.error);}
+    AssertEq(Swatches(surface,player.mesh,0),before);
+    clock.Seek(player.clip,500);player.Sample();
+    Assert(Swatches(surface,player.mesh,15)!=before);
+    clock.Seek(player.clip,0);player.Sample();
+    AssertEq(Swatches(surface,player.mesh,0),before);
+    Assert(raster.Render(surface,mesh,64,64,0.0,0.0,1.0,1));
+    let wire=surface.hash;
+    Assert(raster.Render(surface,mesh,64,64,0.0,0.0,1.0,2));
+    let normals=surface.hash;
+    mesh.diffuse.Clear();
+    Assert(raster.Render(surface,mesh,64,64,0.0,0.0,1.0,1) && surface.hash==wire);
+    Assert(raster.Render(surface,mesh,64,64,0.0,0.0,1.0,2) && surface.hash==normals);
+    Assert(raster.Render(surface,mesh,64,64,0.0,0.0,1.0,0) && surface.hash!=before);
+    AssertEq(surface.pixels.Get(32*64+17),surface.pixels.Get(32*64+46));
+}
+
+@Test
+fn DiffuseRangesMustCoverWholeTriangles(){
+    let mesh=mmd.Decode(Diamond(),"Diamond.pmx").mesh;
+    let first=mesh.diffuse.Get(0);
+    first.end=2;
+    Assert(!data.Finish(mesh));
+    first.end=3;
+    mesh.diffuse.Pop();
+    Assert(!data.Finish(mesh));
+}

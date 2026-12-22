@@ -4,6 +4,7 @@ param(
     [string]$BaseTexture = "",
     [string]$BaseAudio = "",
     [string]$OutDir = "",
+    [string]$ModuleDirectory,
     [string]$UpdateUrl = "",
     [string]$PublicKey = "",
     [switch]$Bundle,
@@ -113,7 +114,9 @@ $hostFiles = @('index.html', 'player.mjs', 'graphics.mjs', 'webgl2.mjs', 'geomet
 $standard = @('bundle.json','wang_wasm.wasm','wang.pack.json')
 $common = $hostFiles + @('app-icon.png','updates.json','base.betex','base.beaudio')
 $gameFiles = @('game.mjs','gameplay.mjs','gameplay.wasm')
+$moduleNames = @('modules.json','gameplay.pack.json','gameplay.wanglib')
 $known = $common + $standard + $gameFiles + @('base.bemesh','main.bemesh','sprites.wgsl','particles.mjs','post.mjs')
+if ($ModuleDirectory) { $known+=$moduleNames }
 if ($Sprites) {
     $hostFiles = @($hostFiles -ne 'player.wgsl') + 'sprites.wgsl'
     $common = @($common -ne 'player.wgsl') + 'sprites.wgsl'
@@ -135,6 +138,13 @@ if (Test-Path -LiteralPath $OutDir) {
 $webRun = New-BeRunCache
 try {
     $stage = [IO.Directory]::CreateDirectory("$($webRun.FullName)/web").FullName
+    if ($ModuleDirectory) {
+        if (!$Game -or !$Identity) { throw 'Module inventory requires a project player' }
+        $set=Read-BePlayerModules $ModuleDirectory 'web' $Identity.applicationId $Identity.version $Identity.build
+        $expectedModules=$set.Manifest
+        foreach ($leaf in $moduleNames) { [IO.File]::WriteAllBytes("$stage/$leaf",$set.Files[$leaf]) }
+        $files+=$moduleNames
+    }
     if ($PSBoundParameters.ContainsKey('MainScene')) {
         $mainData=& "$PSScriptRoot/read-main-mesh.ps1" -BaseScene $BaseScene -MainScene $MainScene
         [IO.File]::WriteAllBytes("$stage/main.bemesh",$mainData)
@@ -192,6 +202,9 @@ try {
         if ($Sprites) { $html = $html.Replace('<canvas ', '<canvas data-sprites ') }
         $attributes = 'data-application-id="{0}" data-app-version="{1}" data-app-build="{2}" data-update-protocol="BEP1"' -f $Identity.applicationId,$Identity.version,$Identity.build
         $html = $html.Replace('<canvas ',"<canvas $attributes ")
+        if ($ModuleDirectory) {
+            $html=$html.Replace('<canvas ',('<canvas data-modules="{0}" ' -f $expectedModules.inventorySha256))
+        }
         $html = $html.Replace('<canvas ',('<canvas data-game="{0}" ' -f $gameHash))
     }
     if ($BaseScene) {
@@ -235,6 +248,7 @@ try {
         if (($keyboardEnd -join ',') -cne ($KeyboardMap -join ',')) { throw 'Keyboard bindings changed during build. Rebuild the player.' }
     }
     foreach ($name in $files) { Assert-BePlayerInput (Join-Path $stage $name) }
+    if ($ModuleDirectory) { Assert-BePublishedModules $stage $expectedModules }
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     # Keep the previous valid build on a failed verification. The HTML
     # declares the source; never sniff for an optional mesh in a reused dir.

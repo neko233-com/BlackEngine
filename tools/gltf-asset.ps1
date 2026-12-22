@@ -1,8 +1,12 @@
 #requires -Version 7.5
-# Validate and summarize a project .gltf/.glb asset with the official wang-gltf tool, then ensure GUID sidecars.
+# Validate project models in Wang before creating GUID sidecars.
 param(
     [Parameter(Mandatory)][string]$Project,
-    [Parameter(Mandatory)][string]$Asset
+    [Parameter(Mandatory)][string]$Asset,
+    [switch]$Skinned,
+    [switch]$Mmd,
+    [string]$Motion,
+    [switch]$Textures
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -22,26 +26,57 @@ $root = [IO.Path]::TrimEndingDirectorySeparator($root)
 if (![IO.Directory]::Exists($root)) { throw 'Expected a project directory' }
 Assert-NoLinks $root 'project root'
 if (![IO.File]::Exists([IO.Path]::Combine($root, 'blackengine.project.json'))) { throw 'Missing blackengine.project.json' }
+if ($Textures -and !$Mmd) { throw '--textures requires MMD' }
+if ($Mmd) { $null=Get-MmdInputFile (Join-Path $root 'blackengine.project.json') 16384 }
 
 $rel = $Asset.Replace('\', '/')
-if (!$rel.StartsWith('assets/', [StringComparison]::Ordinal)) { throw 'glTF asset must be under assets/' }
+$label = if ($Mmd) { 'MMD' } else { 'glTF' }
+if (!$rel.StartsWith('assets/', [StringComparison]::Ordinal)) { throw "$label asset must be under assets/" }
 foreach ($part in $rel.Split('/')) {
-    if (!$part -or $part -eq '.' -or $part -eq '..' -or $part.EndsWith('~', [StringComparison]::Ordinal)) {
+    if (!$part -or $part -eq '.' -or $part -eq '..' -or $part.EndsWith('~', [StringComparison]::Ordinal) -or
+        ($Mmd -and $part -match '[:*?<>|"]|[. ]$|[\p{Cc}]')) {
         throw "Invalid asset path: $rel"
     }
 }
-if (!$rel.EndsWith('.gltf', [StringComparison]::OrdinalIgnoreCase) -and !$rel.EndsWith('.glb', [StringComparison]::OrdinalIgnoreCase)) {
+if ($Mmd) {
+    if ($Skinned) { throw '--skinned requires a .glb asset' }
+    if ([IO.Path]::GetExtension($rel) -notin '.pmx','.pmd') { throw 'Expected a .pmx or .pmd asset' }
+} elseif (!$rel.EndsWith('.gltf', [StringComparison]::OrdinalIgnoreCase) -and !$rel.EndsWith('.glb', [StringComparison]::OrdinalIgnoreCase)) {
     throw 'Expected a .gltf or .glb asset'
 }
 $inputFull = [IO.Path]::Combine($root, $rel)
-if (![IO.File]::Exists($inputFull)) { throw "glTF asset not found: $rel" }
+if (![IO.File]::Exists($inputFull)) { throw "$label asset not found: $rel" }
 $inputItem = Get-Item -LiteralPath $inputFull -Force
-if ($inputItem.PSIsContainer -or ($inputItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Linked or invalid gltf asset: $rel" }
-if ($inputItem.Length -gt 64MB) { throw 'glTF asset exceeds 64 MiB' }
+if ($inputItem.PSIsContainer -or ($inputItem.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Linked or invalid $label asset: $rel" }
+if ($inputItem.Length -gt 64MB) { throw "$label asset exceeds 64 MiB" }
 Assert-NoLinks (Split-Path -Parent $inputFull) 'asset directory'
 
-$summary = Invoke-GltfInspect $inputFull
-if ($summary.externalBuffers -gt 0) {
+if ($Skinned -and !$rel.EndsWith('.glb', [StringComparison]::OrdinalIgnoreCase)) { throw '--skinned requires a .glb asset' }
+if ($PSBoundParameters.ContainsKey('Motion') -and (!$Mmd -or !$Motion)) { throw '--motion requires MMD and an explicit project VMD asset' }
+if ($Mmd) {
+    $exactRoot=if ($Textures) { $root } else { '' }
+    $null=Get-MmdInputFile $inputFull 64MB $exactRoot
+    $motionPath=''
+    if ($Motion) {
+        $Motion=$Motion.Replace('\','/')
+        if (!$Motion.StartsWith('assets/',[StringComparison]::Ordinal) -or [IO.Path]::GetExtension($Motion) -ne '.vmd') { throw 'Expected assets/ motion path ending in .vmd' }
+        foreach ($part in $Motion.Split('/')) {
+            if (!$part -or $part -in '.','..' -or $part -match '[:*?<>|"]|[~. ]$|[\p{Cc}]') { throw "Invalid motion path: $Motion" }
+        }
+        $motionPath=[IO.Path]::Combine($root,$Motion)
+        $null=Get-MmdInputFile $motionPath 64MB $exactRoot
+    }
+    $summary = Invoke-MmdInspect $inputFull $motionPath -Textures:$Textures
+    $inputItem=Get-MmdInputFile $inputFull 64MB $exactRoot
+    if ($Motion) { $null=Get-MmdInputFile $motionPath 64MB $exactRoot }
+    if ($summary.sha256 -ne (Get-FileHash -LiteralPath $inputFull -Algorithm SHA256).Hash -or
+        ($Motion -and $summary.motionSha256 -ne (Get-FileHash -LiteralPath $motionPath -Algorithm SHA256).Hash)) {
+        throw 'MMD input changed while inspecting the asset'
+    }
+} else {
+    $summary = Invoke-GltfInspect $inputFull -Skinned:$Skinned
+}
+if (!$Mmd -and $summary.externalBuffers -gt 0) {
     if ($rel.EndsWith('.glb', [StringComparison]::OrdinalIgnoreCase)) { throw "GLB external buffers are not supported: $rel" }
     $text = [IO.File]::ReadAllText($inputFull, [Text.UTF8Encoding]::new($false, $true))
     $json = $text | ConvertFrom-Json -AsHashtable -Depth 64 -NoEnumerate -DateKind String
@@ -80,8 +115,33 @@ $result = [ordered]@{
     asset = $rel
     guid = $meta.guid
     bytes = $inputItem.Length
-    sha256 = (Get-FileHash -LiteralPath $inputFull -Algorithm SHA256).Hash.ToLowerInvariant()
+    sha256 = if ($Mmd) { $summary.sha256 } else { (Get-FileHash -LiteralPath $inputFull -Algorithm SHA256).Hash.ToLowerInvariant() }
     container = $summary.container
+}
+if ($Mmd) {
+    $result.format = 'blackengine.mmd/1'
+    foreach ($key in 'previewOnly','sourceVertices','vertices','triangles','materials','textures','loadedTextures',
+        'missingDiffuse','sdefVertices','qdefVertices','joints','drawsAt60Joints','fingerprint') {
+        $result[$key] = $summary.$key
+    }
+    if ($Textures) {
+        $result.diffuseMaps=@(foreach ($map in ($summary.diffuseMaps | Sort-Object slot)) {
+            $assetPath=$rel.Substring(0,$rel.LastIndexOf('/')+1)+$map.relative
+            $mapMeta=Get-Content -LiteralPath (Join-Path $root "$assetPath.meta") -Raw | ConvertFrom-Json -DateKind String
+            [ordered]@{slot=$map.slot;asset=$assetPath;guid=$mapMeta.guid;sha256=$map.sha256;bytes=$map.bytes;width=$map.width;height=$map.height}
+        })
+    }
+    if ($Motion) {
+        $motionMeta=Get-Content -LiteralPath ($motionPath+'.meta') -Raw | ConvertFrom-Json -DateKind String
+        $result.motion=[ordered]@{asset=$Motion;guid=$motionMeta.guid;sha256=$summary.motionSha256}
+        foreach ($key in 'boneTracks','durationSeconds','poseSamples','ignoredMorphs','ignoredCameras','ignoredLights','ignoredShadows','ignoredIkFrames') {
+            $result.motion[$key]=$summary.$key
+        }
+    }
+    ConvertTo-Json -InputObject $result -Depth 5 -Compress
+    return
+}
+$result += [ordered]@{
     version = $summary.version
     generator = $summary.generator
     scene = $summary.scene
@@ -102,4 +162,9 @@ $result = [ordered]@{
     buffers = $summary.buffers
     externalBuffers = $summary.externalBuffers
 }
-ConvertTo-Json -InputObject $result -Compress
+if ($Skinned) {
+    foreach ($key in 'skinned','joints','texturePixels','drawsAt60Joints','fingerprint','clips','clipsTruncated','sampledClips') {
+        $result[$key] = $summary.$key
+    }
+}
+ConvertTo-Json -InputObject $result -Depth 6 -Compress

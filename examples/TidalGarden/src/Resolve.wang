@@ -1,0 +1,72 @@
+// Persistent previous frame is not an alias of either graph target.
+// No history is reused until all passes of the previous frame succeed.
+import gui;
+import postfx;
+import "Materials.wang" as mat;
+import "Graphics.wang" as gfx;
+import "../../../packages/BlackEngine-RenderGraph/src/BackBufferGL.wang" as surfaces;
+@Version("1")
+
+pub class Chain {
+    pool:surfaces.Pool;history:postfx.History;
+    blank:gui.Texture;filter:gui.MeshShader;finish:gui.MeshShader;
+    color:int64;previous:int64;display:int64;velocity:int64;
+    w:int32;h:int32;accepted:int64;invalidated:int64;reuse:bool;
+
+    pub fn Resolve(cmd:gfx.Commands,input:int32,output:int32,flow:int32,spatial:float64,temporal:float64,
+                   threshold:float64,frame:int64,view:int64,dx:float64,dy:float64)->bool{
+        let w=self.w as float64;let h=self.h as float64;
+        self.reuse=self.history.Begin(self.w as int64,self.h as int64,view,frame,temporal>0.0);
+        var refSlot=input;var valid=0.0;
+        if(self.reuse){refSlot=3;valid=1.0;self.accepted+=1;}
+        else{self.invalidated+=1;}
+        if(!self.pool.BeginTarget(output,false)){return false;}
+        gui.begin_shader(self.filter,self.blank);
+        gui.mesh_uniform(self.filter,"uFrame",1.0/w,1.0/h,dx,dy);
+        gui.mesh_uniform(self.filter,"uTune",spatial,temporal,threshold,valid);
+        var useMotion=0.0;
+        if(flow>=0 && self.reuse){useMotion=1.0;}
+        gui.mesh_uniform(self.filter,"uFlags",useMotion,useMotion,0.0,0.0);
+        var sampled=self.pool.Sample(input,0,self.color) && self.pool.Sample(refSlot,1,self.previous);
+        // All active sampler uniforms need complete images. A rejected
+        // history still leaves the previous value of uMotion on the shader.
+        var field=input;
+        if(useMotion>0.0){field=flow;}
+        if(sampled){sampled=self.pool.Sample(field,2,self.velocity);}
+        if(sampled){cmd.Quad();}
+        let restored=self.pool.Restore();
+        gui.end_shader(self.filter);
+        let success=sampled && restored;
+        let finished=self.pool.EndTarget();
+        return success && finished;
+    }
+    pub fn Display(cmd:gfx.Commands,input:int32,exposure:float64)->bool{
+        gui.begin_shader(self.finish,self.blank);
+        gui.mesh_uniform(self.finish,"exposure",exposure,0.0,0.0,0.0);
+        let sampled=self.pool.Sample(input,0,self.display);
+        if(sampled){cmd.Quad();}
+        let restored=self.pool.Restore();
+        gui.end_shader(self.finish);
+        if(!sampled || !restored){return false;}
+        if(self.history.pending && !self.pool.Exchange(input,3)){return false;}
+        self.history.Commit();return true;
+    }
+    pub fn Dispose(){
+        Assert(self.pool.leases==1 && self.pool.Release(3));
+        self.pool.Dispose();
+        gui.release_shader(self.filter);gui.release_shader(self.finish);
+    }
+}
+
+pub fn New(w:int32,h:int32)->Chain{
+    let pool=gfx.Textures();
+    if(!pool.ready || !pool.Acquire(3,"rgba16f",w,h)){Panic("history allocation "+pool.error);}
+    let filter=gfx.Shader(mat.Quad(),postfx.Fragment());
+    let display=gfx.Shader(mat.Quad(),mat.Display());
+    let current=gfx.Uniform(filter,"uCurrent");
+    let previous=gfx.Uniform(filter,"uHistory");
+    let source=gfx.Uniform(display,"sourceColor");
+    return new Chain{w:w,h:h,pool:pool,history:postfx.NewHistory(),blank:gui.blank(),
+        filter:filter,finish:display,color:current,previous:previous,display:source,velocity:gfx.Uniform(filter,"uMotion"),
+        accepted:0,invalidated:0,reuse:false};
+}

@@ -1,0 +1,816 @@
+import gui;
+import "OpeningSize.wang" as screen;
+import "Replay.wang" as playback;
+import "DodgeTrial.wang" as links;
+import "SkillTrial.wang" as skill;
+import "ArmTrial.wang" as arm;
+import "BodyView.wang" as body;
+import "FullBody.wang" as characterAsset;
+import "BodyTrial.wang" as full;
+import "BodyProof.wang" as bodyProof;
+import "Presentation.wang" as presentation;
+import os;
+import checksum;
+import "../../../src/render/FixedTick.wang" as fixed;
+import "Combat.wang" as game;
+import "EnemyAsset.wang" as enemy;
+import "Arena.wang" as arena;
+import "Court.wang" as court;
+import "Input.wang" as input;
+import "Session.wang" as session;
+import "ActionBindings.wang" as bindings;
+import "ControllerSource.wang" as controller;
+import "FrontMenu.wang" as front;
+import "Impact.wang" as impact;
+import "Capture.wang" as capture;
+import "Melee.wang" as melee;
+import "MeleeProof.wang" as proof;
+import "Pulse.wang" as pulse;
+import "FrameStats.wang" as stats;
+import "MeleeBudget.wang" as timing;
+import "Pressure.wang" as pressure;
+import "FrameProfile.wang" as profile;
+import "InputProfile.wang" as split;
+import "BudgetAttribution.wang" as attribution;
+import "BudgetTrial.wang" as budgetTrial;
+
+@Version("1")
+
+fn Shot(v: gui.Ui,name: string) -> int64 {
+    gui.clip(v,0,0,0,0);
+    let pixels=capture.Read(v.width,v.height,name,true);
+    return checksum.crc32(pixels);
+}
+
+fn Next(live: session.Session,state: game.State,replay: bool) -> game.State {
+    if (!replay) { return live.Step(state); }
+    // Replay times mapping and consumption separately from simulation.
+    let c=live.keys;
+    if (c.reset) { return game.Restart(state); }
+    return game.Step(state,c.dx,c.dz,c.attack,c.dodge,c.slow,c.field);
+}
+
+fn StepPlayer(clock:fixed.FixedStepper,elapsed:int64,tick:int64,replay:bool)->fixed.StepResult {
+    if (replay) { return fixed.StepperAdvance(clock,elapsed,tick); }
+    return fixed.StepperAdvanceLive(clock,elapsed,tick);
+}
+
+pub class Player {
+    mode: string;
+    args: [string];
+    window: gui.Ui;
+    menu: front.Menu;
+    controls:bindings.Profile;
+    damage: int64;
+    hitStop: int64;
+    dodgeBuffer: int64;
+    strikeOffset: int64;
+    secondOffset: int64;
+    cancelOpen: int64;
+    cancelClose: int64;
+    activeStart:int64; activeEnd:int64; pulseEvery:int64; notify:int64; parryTicks:int64;
+    scene:arena.View; trial:pressure.Trial;
+}
+
+// Select capacity before allocating the scene so that the player owns
+// exactly one scene, including when opened from an input or menu test.
+fn Trial(mode:string,args:[string])->pressure.Trial {
+    let trial=pressure.New();
+    if (mode=="--budget-profile" || mode=="--budget-ab" || mode=="--budget-input") {
+        Assert(args.Len()==1);
+        trial.enemies=3;
+        trial.rounds=1;
+        if (mode=="--budget-ab") {
+            Assert(pressure.FRAMES==timing.WARM);
+            trial.rounds=budgetTrial.ROUNDS;
+        }
+    } else if (mode=="--input-profile" || mode=="--input-profile-single") {
+        Assert(args.Len()==1);
+        trial.enemies=18;
+        trial.rounds=1;
+    } else if (mode=="--stress" || mode=="--stress-rig" || mode=="--stress-counter") {
+        if (args.Len()!=4 || !trial.Configure(args.Get(1),args.Get(2),args.Get(3))) {
+            Io.Println("Expected --stress <enemies 3..96> <rounds 4..24> <flash 0 or 50>");
+            os.exit(1);
+        }
+    }
+    return trial;
+}
+
+pub fn Open() -> Player {
+    let args=Os.Args();
+    var mode="play";
+    if (args.Len()>0) { mode=args.Get(0); }
+    let interactive=mode=="play" || mode=="--rig" || mode=="--counter";
+    let verifyPlayer=mode=="--verify-player";
+    // Historical tapes retain their authored balance. A playable session and
+    // its first-hit probe both require the imported object before opening UI.
+    var damage=game.DEFAULT_ENEMY_DAMAGE;
+    var hitStop=game.DEFAULT_ENEMY_HIT_STOP;
+    var dodgeBuffer=game.DEFAULT_DODGE_BUFFER;
+    var strikeOffset=game.DEFAULT_STRIKE_OFFSET;
+    var secondOffset:int64=0;
+    var cancelOpen:int64=0;
+    var cancelClose=game.ATTACK_TICKS-1;
+    var activeStart:int64=0;
+    var activeEnd:int64=0;
+    var pulseEvery:int64=0;
+    var notify:int64=0;
+    var parryTicks:int64=0;
+    let fullBody=mode=="play" || mode=="--probe" || mode=="--enemy-probe" || verifyPlayer || mode=="--skill-proof" ||
+        mode=="--glb-proof" || mode=="--glb-bench" || mode=="--glb-bench-separate";
+    let authored=interactive || fullBody ||
+        mode=="--dodge-proof" || mode=="--combo-proof" || mode=="--arm-proof";
+    // Wang resolves WAL1 inside its runtime root. Give the native texture
+    // loader the same absolute base, even when the launcher has another cwd.
+    let binding=Sys.FsRoot();
+    if (!Json.AsBool(Json.Get(binding,"ok"))) { Panic("ChronoArena failed to open the runtime content root"); }
+    let root=Json.AsString(Json.Get(binding,"value"));
+    var controls=bindings.Defaults();
+    if (interactive) {
+        controls=bindings.Load(root);
+        if (!controls.ok) { Io.Println(controls.error); os.exit(1); }
+    }
+    if (authored) {
+        let cfg=enemy.Load(root);
+        if (!cfg.ok) {
+            Io.Println(cfg.error);
+            os.exit(1);
+        }
+        damage=cfg.damage;
+        hitStop=cfg.hitStop;
+        // --verify-player validates the content, then plays the original tape.
+        if (!verifyPlayer) {
+            dodgeBuffer=cfg.dodgeBuffer; strikeOffset=cfg.strikeOffset;
+            secondOffset=cfg.secondOffset; cancelOpen=cfg.cancelOpen; cancelClose=cfg.cancelClose;
+            activeStart=cfg.activeStart; activeEnd=cfg.activeEnd; pulseEvery=cfg.pulseEvery;
+            notify=cfg.notify; parryTicks=cfg.parryTicks;
+        }
+    }
+    if (verifyPlayer && (damage!=game.DEFAULT_ENEMY_DAMAGE || hitStop!=game.DEFAULT_ENEMY_HIT_STOP)) {
+        Io.Println("Original 480-tick tape requires damage=20 hitStopTicks=7, got {damage}/{hitStop}");
+        os.exit(1);
+    }
+    let backdrop=root+"/assets/Dusk.png";
+    if (!Fs.Exists(backdrop)) {
+        Io.Println("ChronoArena missing backdrop "+backdrop);
+        os.exit(1);
+    }
+    let trial=Trial(mode,args);
+    let character:List<body.Ready> = List.New();
+    if (fullBody) {
+        let ref=characterAsset.Resolve(root);
+        if (ref.error!="") { Io.Println(ref.error); os.exit(1); }
+        character.Push(body.Prepare(ref.data));
+    }
+    var width=screen.Width;
+    var height=screen.Height;
+    if (screen.ReferenceTape(mode)) { width=1280; height=720; }
+    let v=gui.window("Chrono Arena    /    Dusk at Kosei Pass",width,height);
+    let scene=arena.WithBackdrop(v,trial.enemies,backdrop);
+    if (fullBody) {
+        court.Duel(scene);
+        let ready=character.Pop();
+        let actors=ready.actors;
+        let asset=actors.asset;
+        let mesh=body.Upload(ready);
+        scene.bodies.Push(new body.Pair {actors:actors,mesh:mesh,mode:0,split:List.New(),comparison:List.New(),
+            hero:body.PlacementAt(1.0),foe:body.PlacementAt(-1.0)});
+        Io.Println("player_glb source={asset.fingerprint} joints={asset.joints.Len()} clips={asset.clips.Len()} vertices={asset.positions.Len()/3}");
+    }
+    return new Player { mode:mode,args:args,window:v,menu:front.New(interactive),controls:controls,
+        damage:damage,hitStop:hitStop,dodgeBuffer:dodgeBuffer,strikeOffset:strikeOffset,
+        activeStart:activeStart,activeEnd:activeEnd,pulseEvery:pulseEvery,notify:notify,parryTicks:parryTicks,
+        secondOffset:secondOffset,cancelOpen:cancelOpen,cancelClose:cancelClose,scene:scene,trial:trial };
+}
+
+fn main() {
+    let app=Open();
+    Run(app);
+}
+
+pub fn Run(app: Player) {
+    let mode=app.mode;
+    let args=app.args;
+    let bench=mode=="--bench";
+    let smoke=mode=="--smoke";
+    let probe=mode=="--probe";
+    let record=mode=="--record";
+    let flushTrial=mode=="--budget-ab";
+    let budgetInput=mode=="--budget-input";
+    let profileBudget=mode=="--budget-profile" || flushTrial || budgetInput;
+    let poseStress=mode=="--stress-counter" || mode=="--stress-rig" || profileBudget;
+    let comboProof=mode=="--combo-proof";
+    let skillProof=mode=="--skill-proof";
+    let linkProof=mode=="--dodge-proof" || comboProof;
+    let armProof=mode=="--arm-proof";
+    let glbBench=mode=="--glb-bench" || mode=="--glb-bench-separate";
+    let glbTrial=mode=="--glb-proof" || glbBench;
+    let inputTrial=linkProof || skillProof || armProof || glbTrial;
+    let counter=mode=="--counter" || mode=="--counter-replay" || mode=="--stress-counter" || profileBudget || linkProof;
+    let rigged=mode=="--rig" || mode=="--rig-replay" || mode=="--stress-rig";
+    let verifyPlayer=mode=="--verify-player";
+    let cancelReplay=mode=="--replay" || mode=="--rig-replay" || mode=="--counter-replay" || verifyPlayer;
+    let compare=mode=="--melee-ab";
+    let singleWindow=mode=="--input-profile-single";
+    let inputProfile=mode=="--input-profile" || singleWindow || budgetInput;
+    let stress=mode=="--stress" || inputProfile || poseStress;
+    let trial=app.trial;
+    let measureMelee=mode=="--melee" || compare || stress;
+    let checkMelee=mode=="--melee-proof" || mode=="--melee-proof-b";
+    let multiple=measureMelee || checkMelee;
+    let enemyProbe=mode=="--enemy-probe";
+    let replay=bench || smoke || record || cancelReplay || multiple || enemyProbe || inputTrial;
+    Assert((stress || args.Len()<=1) && (replay || probe || mode=="play" || mode=="--rig" || counter));
+    let page=app.menu;
+    let interactive=page.active;
+    let damage=app.damage;
+    let hitStop=app.hitStop;
+    let v=app.window;
+    let scene=app.scene;
+    if (mode=="--glb-bench-separate") { scene.bodies.Get(0).SelectDiagnostic(7); }
+    if (mode=="--rig" || armProof) {
+        scene.Rigged(true,true);
+        scene.ShowWeaponArm(true);
+    }
+    if (poseStress) {
+        // Keep the multi-target camera and open arena in both trials.
+        scene.CrowdRig(counter);
+    } else if (rigged && !scene.articulated) { scene.Rigged(true,true); }
+    else if (counter) { scene.CounterDemo(true); }
+    let rendererPass=presentation.New(measureMelee || glbBench);
+    if (flushTrial) { rendererPass.PrepareFlush(v); }
+    scene.Profile(measureMelee || glbBench);
+    let post=impact.New(v);
+    if (checkMelee) { post.SelectInk(v,mode=="--melee-proof-b"); }
+    let live=session.WithProfile(app.controls);
+    var device=controller.Inactive();
+    if (interactive) { device=controller.New(); }
+    var lastDevice="inactive";
+    var padHints=false;
+    rendererPass.Configure(app.controls,false);
+    let c=live.keys;
+    let focus=input.New();
+    focus.profile=inputProfile;
+    focus.mac.profile=inputProfile;
+    focus.mac.singleWindowTrial=singleWindow;
+    var sampleFrames: int64=0;
+    if (inputProfile) { sampleFrames=pressure.FRAMES; }
+    let splitRun=split.New(sampleFrames);
+    let gate=pulse.New();
+    var squad=melee.WithEnemies(trial.enemies);
+    var pulses: int64=0;
+    var markers: int64=0;
+    let tick=fixed.DtFromFps(120);
+    let clock=fixed.StepperNew(tick,8);
+    let tape=playback.New();
+    let audit=playback.NewAudit();
+    let samples: List<int64> = List.New();
+    let submit: List<int64> = List.New();
+    let present: List<int64> = List.New();
+    let poseCosts: List<int64> = List.New();
+    let bodyCosts: List<int64> = List.New();
+    let worldCosts: List<int64> = List.New();
+    let postCosts: List<int64> = List.New();
+    let hudCosts: List<int64> = List.New();
+    let run=timing.New(measureMelee && !stress,compare);
+    var limit=timing.Frames(compare);
+    if (stress) {
+        limit=(trial.rounds+1)*pressure.FRAMES;
+        run.blocks.Push(profile.New(trial.rounds*pressure.FRAMES));
+    }
+    var frame: int64=0;
+    var sampleOverflows: int64=0;
+    var strength=trial.gain;
+    if (interactive) { strength=page.strength; }
+    let window=app.dodgeBuffer;
+    let linkTrial=links.New();
+    let skillTape=skill.New();
+    let armTape=arm.New();
+    let bodyTape=full.New();
+    let bodyFrames=(full.EndTick(0)+full.EndTick(1))/2;
+    var state=game.NewWithSkill(damage,hitStop,window,app.strikeOffset,app.secondOffset,app.cancelOpen,app.cancelClose,
+        app.activeStart,app.activeEnd,app.pulseEvery,app.notify,app.parryTicks);
+    var prior=game.Restart(state);
+    var linked: int64=0;
+    var peaks: int64=0;
+    var checkpoints: int64=0;
+    var checkpointHash: int64=0;
+    var checkpointTrace: int64=0;
+    var first: int64=0;
+    var strike: int64=0;
+    var field: int64=0;
+    var focused: int64=0;
+    var evades: int64=0;
+    var savedEvade=false;
+    var savedInk=false;
+    let sceneClock=session.NewSceneClock();
+    let start=gui.micros();
+    var lastPresent=start;
+    var firstWork:int64=0;
+    var firstPresent:int64=0;
+    var priorWork:int64=0;
+    var priorPresent:int64=0;
+    var overBudget:int64=0;
+    var done=false;
+    while (!done && !v.close) {
+        if (flushTrial) { rendererPass.earlyFlush=budgetTrial.Early(frame); }
+        if (compare && frame%timing.BLOCK_FRAMES==0) {
+            post.SelectInk(v,timing.Candidate(frame/timing.BLOCK_FRAMES));
+        }
+        var pollStart: int64=0;
+        if (measureMelee || probe) { pollStart=gui.micros(); }
+        gui.poll(v);
+        if (v.close || (replay && v.key==27)) { break; }
+        let now=gui.micros();
+        let us=sceneClock.Poll(now);
+        let sampling=inputProfile && frame>=pressure.FRAMES;
+        var reading: int64=0;
+        var readEnd: int64=0;
+        if (multiple) {
+            if (sampling) { reading=gui.micros(); }
+            input.Poll(focus,v);
+            if (sampling) { readEnd=gui.micros(); }
+            if (frame==0 && !focus.focused && now-start<2000000) {
+                Time.SleepMs(10);
+                continue;
+            }
+            if (!focus.focused || focus.quit || v.width!=1280 || v.height!=720) { break; }
+            input.Consume(focus);
+            focused+=1;
+        }
+        if (v.width<1 || v.height<1) {
+            // The host may stop delivering focus events while minimized.
+            if (!replay && c.focused) { device.Blur(); live.Blur(); }
+            Time.SleepMs(10);
+            continue;
+        }
+        var elapsed: int64=0;
+        if (replay) { elapsed=fixed.DtFromFps(60); }
+        else {
+            let wasFocused=c.focused;
+            elapsed=live.PollSource(v,device,us);
+            if (device.status!=lastDevice) {
+                Io.Println("controller status={device.status} connected={device.connected}");
+                lastDevice=device.status;
+            }
+            let buttons=live.controller.controls;
+            var showPad=padHints;
+            if (device.device<0 || c.sample.Len()>0) { showPad=false; }
+            else if (device.buttons.Len()>0) { showPad=true; }
+            if (showPad!=padHints) {
+                padHints=showPad;
+                rendererPass.Configure(app.controls,padHints);
+            }
+            if (interactive && page.active) {
+                if (live.paused && c.focused && live.selected>=0 && device.device<0) { live.LeaveDuel(); }
+                let ready=wasFocused && c.focused && !live.paused;
+                let held=c.focused && (c.mac.Held(36) || c.mac.Held(76));
+                page.Update(v,ready,held,c.quit,c.flash);
+                if (ready && !page.exiting && buttons.attack && !buttons.reset) { page.Confirm(); }
+                strength=page.strength;
+                input.Consume(c);
+                input.Consume(buttons);
+                if (page.exiting) { break; }
+                if (!page.active) {
+                    Io.Println("duel_menu play tick={state.tick} flash={strength}");
+                    live.Blur();
+                } else {
+                    page.Draw(v,scene.backdrop);
+                    gui.present(v);
+                    if (!ready) { Time.SleepMs(40); }
+                }
+                continue;
+            }
+            if (c.quit) {
+                if (!interactive) { break; }
+                page.Return(state.tick,state.attack);
+                gate.Cancel();
+                gate.ClearHint();
+                live.LeaveDuel();
+                continue;
+            }
+            if (c.focused) { focused+=1; }
+        }
+        var hostEnd: int64=0;
+        var mapped: int64=0;
+        if (measureMelee) { hostEnd=gui.micros(); }
+        let step=StepPlayer(clock,elapsed,tick,replay);
+        Assert(step.Ok);
+        if (probe && (step.Overflow || (step.Steps==clock.MaxSteps && clock.Accumulator>0))) {
+            // The step at this poll consumes the preceding frame's time.
+            overBudget+=1;
+            let poll=now-pollStart;
+            let other=pollStart-lastPresent;
+            let discarded=clock.Dropped/tick;
+            Io.Println("live_over_budget frame={frame} delta_us={us} prior_work_us={priorWork} prior_present_us={priorPresent} other_us={other} poll_us={poll} kept_ms_q={clock.Accumulator} discarded_ticks_total={discarded}");
+        }
+        var visual=now-start;
+        if (replay) { visual=frame*1000000/60; }
+        // A fast replay must not shorten the visible pulse cooldown.
+        var pulseClock=visual;
+        if (stress) { pulseClock=now-start; }
+        var i: int64=0;
+        var animUs:int64=0;
+        while (i<step.Steps) {
+            if (stress && state.result!=0) {
+                squad.Respawn();
+                if (counter) { scene.pose.Reset(); }
+                input.Release(c);
+                state=game.New();
+            }
+            var edge: int64=0;
+            if (measureMelee) { edge=gui.micros(); }
+            if (multiple) { squad.Feed(c,state.tick); }
+            else if (glbTrial) { bodyTape.Feed(c,linkTrial.attempt%2,state.tick+1); }
+            else if (armProof) { armTape.Feed(c,state.tick+1); }
+            else if (skillProof) { skillTape.Feed(c,linkTrial.attempt,state.tick+1); }
+            else if (comboProof) { linkTrial.FeedCombo(c,state); }
+            else if (linkProof) { linkTrial.Feed(c,state); }
+            else if (cancelReplay) { tape.FeedCancel(c,state.tick); }
+            else if (replay && !enemyProbe) { tape.Feed(c,state.tick); }
+            var feedEnd: int64=0;
+            if (measureMelee) { feedEnd=gui.micros(); mapped+=feedEnd-edge; }
+            if (c.flash) {
+                strength=(strength+50)%150;
+                gate.Cancel();
+                if (interactive) { page.Choose(strength); }
+            }
+            let resetting=live.controller.ResetPending(c);
+            let next=Next(live,state,replay && !inputTrial);
+            if (scene.bodies.Len()>0) {
+                let actors=scene.bodies.Get(0).actors;
+                var sampleStart:int64=0;
+                if (glbBench) { sampleStart=gui.micros(); }
+                actors.Observe(state,next);
+                if (glbBench) { animUs+=gui.micros()-sampleStart; }
+                if (skillProof) { full.ObserveEdited(actors,state,next); }
+                if (glbTrial) {
+                    full.Observe(linkTrial.attempt%2,next);
+                    Assert(actors.hero.tick==next.worldTick && actors.foe.tick==next.enemyTick);
+                    Assert(actors.hero.events==next.notifications && actors.hero.eventAge==next.notifyAge);
+                }
+            }
+            if (scene.articulated) {
+                let active=scene.arms.Get(0);
+                active.Observe(state,next);
+                if (armProof) {
+                    arm.Observe(next);
+                    Assert(active.player.world==next.worldTick);
+                    Assert(active.player.events==next.notifications && active.player.eventAge==next.notifyAge);
+                    if (next.tick<=32) { Assert(active.player.current==1); }
+                    else if (next.tick<=46) { Assert(active.player.current==2); }
+                    else if (next.tick<=62) { Assert(active.player.current==3); }
+                    else { Assert(active.player.current==0); }
+                }
+            }
+            if (skillProof) { skill.Observe(linkTrial.attempt,state,next); }
+            if (counter) {
+                if (resetting) { scene.pose.Reset(); }
+                scene.Observe(next);
+                if (comboProof) { linkTrial.CheckCombo(next,scene.pose); }
+                else if (linkProof) { linkTrial.Check(next,scene.pose); }
+                if (poseStress && scene.pose.active && next.worldTick!=state.worldTick) {
+                    if (next.attack==game.ATTACK_TICKS) { linked+=1; }
+                    if (next.StrikeDelta()==0 && scene.pose.trail==1.0) { peaks+=1; }
+                }
+                if (cancelReplay && next.tick==115) { Assert(scene.pose.active && next.attack==24); }
+                if (cancelReplay && next.tick==139) { Assert(scene.pose.trail==1.0 && next.stop==7); }
+            }
+            if (stress) { Assert(next.tick==state.tick+1); }
+            if (resetting) {
+                state=next; prior=game.Restart(state);
+                gate.ClearHint();
+                gate.Cancel();
+            } else {
+                if (multiple) { squad.Advance(state,next); }
+                if (poseStress && trial.enemies==3 && next.tick==playback.CANCEL_TICKS) {
+                    checkpointHash=game.Hash(next);
+                    checkpointTrace=squad.trace;
+                    Assert(checkpointHash==1869051459 && checkpointTrace==2052068227);
+                    checkpoints+=1;
+                }
+                if (cancelReplay) { audit.Observe(state,next); }
+                if (melee.Damaged(state,next)) {
+                    var level=strength;
+                    // The evidence pass reads the optional pulse before swap.
+                    // Visible output stays at the user's default of zero.
+                    if (checkMelee) { level=50; }
+                    if (gate.Feedback(visual,pulseClock,level)) { pulses+=1; }
+                }
+                if (next.dodge>state.dodge) { evades+=1; }
+                prior=state;
+                state=next;
+            }
+            var consumeStart: int64=0;
+            if (measureMelee) { consumeStart=gui.micros(); }
+            if (replay && !inputTrial) { input.Consume(c); }
+            if (measureMelee) {
+                let consume=gui.micros()-consumeStart;
+                mapped+=consume;
+                if (sampling) { splitRun.Tick(i,feedEnd-edge,consumeStart-feedEnd,consume); }
+            }
+            i+=1;
+        }
+        let age=gate.HintAge(visual);
+        let pulseAge=gate.Age(pulseClock);
+        var drawStart: int64=0;
+        if (measureMelee || glbBench) { drawStart=gui.micros(); }
+        if (multiple) {
+            rendererPass.DrawMelee(v,scene,post,prior,state,squad,step.Alpha,age,pulseAge,strength);
+            if (checkMelee && (state.tick==40 || state.tick==350)) {
+                Assert(age==0);
+                proof.Check(v,rendererPass,scene,post,prior,state,squad,step.Alpha,age,pulseAge);
+            }
+        } else {
+            let compareArm=armProof && (state.tick==32 || state.tick==36 || state.tick==40 || state.tick==52);
+            var unposed:int64=0;
+            var noShadow:int64=0;
+            if (compareArm) {
+                Assert(v.width==1280 && v.height==720 && strength==0 && pulses==0);
+                scene.ShowWeaponArm(false);
+                rendererPass.DrawSession(v,scene,post,prior,state,step.Alpha,age,pulseAge,strength,c.focused,live.paused);
+                unposed=capture.BackCrc(v,"arm-control-{state.tick}");
+                scene.ShowWeaponArm(true);
+                if (state.tick==36) {
+                    Assert(scene.cast);
+                    scene.Rigged(true,false);
+                    rendererPass.DrawSession(v,scene,post,prior,state,step.Alpha,age,pulseAge,strength,c.focused,live.paused);
+                    noShadow=capture.BackCrc(v,"arm-shadow-off");
+                    scene.Rigged(true,true);
+                }
+            }
+            rendererPass.DrawSession(v,scene,post,prior,state,step.Alpha,age,pulseAge,strength,c.focused,live.paused);
+            if (glbTrial && !glbBench && bodyProof.Key(linkTrial.attempt,state.tick)) {
+                Assert(strength==0 && pulses==0);
+                bodyProof.Inspect(v,rendererPass,scene,post,prior,state,step.Alpha,age,pulseAge,c.focused,live.paused);
+            }
+            if (compareArm) {
+                capture.RequireBackBuffer(v);
+                let crc=Shot(v,"arm-{state.tick}");
+                let actor=scene.arms.Get(0).player;
+                Assert(crc!=0 && crc!=unposed && actor.events==state.notifications);
+                if (state.tick==36) { Assert(noShadow!=0 && noShadow!=crc); }
+                Io.Println("arm_hd tick={state.tick} world={actor.world} clip={actor.current} events={actor.events} crc={crc}");
+            }
+            if (skillProof && linkTrial.attempt==0 && (state.tick==148 || state.tick==152 || state.tick==156 ||
+                state.tick==168 || state.tick==208 || state.tick==218)) {
+                Assert(v.width==1280 && v.height==720 && strength==0 && pulses==0);
+                capture.RequireBackBuffer(v);
+                let crc=Shot(v,"skill-{state.tick}");
+                Assert(crc!=0);
+                Io.Println("skill_hd tick={state.tick} stage={state.stage} cueAge={state.notifyAge} crc={crc}");
+            }
+            if (comboProof && linkTrial.attempt==0 && (state.tick==24 || state.tick==36)) {
+                Assert(v.width==1280 && v.height==720);
+                capture.RequireBackBuffer(v);
+                let crc=Shot(v,"combo-{state.tick}");
+                Assert(crc!=0);
+                Io.Println("combo_hd tick={state.tick} world={state.worldTick} crc={crc}");
+            }
+            if (verifyPlayer) {
+                // The two hits at ticks 40 and 139 first appear on even ticks.
+                Assert(strength==0 && pulses==0 && pulseAge==1000);
+                var offset=state.tick-40;
+                if (state.tick>=140) { offset=state.tick-140; }
+                if (offset==0 || offset==12 || offset==24) {
+                    Assert(age==offset*100/12);
+                    let width=216-offset*9;
+                    capture.MarkerWidth(v,width);
+                    if (offset==0) {
+                        // Zero strength at peak time must match the actual
+                        // expired gate. Never draw or present a bright control.
+                        let liveCrc=capture.BackCrc(v,"delivered-{state.tick}");
+                        rendererPass.DrawSession(v,scene,post,prior,state,step.Alpha,age,0,0,c.focused,live.paused);
+                        Assert(capture.BackCrc(v,"off-at-peak-{state.tick}")==liveCrc);
+                    }
+                    Io.Println("hit_marker tick={state.tick} age={age} width={width}");
+                    markers+=1;
+                }
+            }
+        }
+        if (smoke) {
+            if (frame==0) { first=Shot(v,"duel"); }
+            if (strike==0 && state.stop>0) { strike=Shot(v,"strike"); }
+            if (field==0 && state.slow>0 && game.InField(state)) { field=Shot(v,"field"); }
+            if (state.dodge>0 && !savedEvade) { Shot(v,"evade"); savedEvade=true; }
+            // A/B on the very same combat snapshot. Only present the default
+            // setting, never force a full-strength pulse onto the user's display.
+            if (!savedInk && state.stop>0) {
+                rendererPass.Draw(v,scene,post,prior,state,step.Alpha,age,100,c.focused);
+                let ink=Shot(v,"ink");
+                Assert(ink!=strike);
+                rendererPass.Draw(v,scene,post,prior,state,step.Alpha,age,0,c.focused);
+                Assert(Shot(v,"restored")==strike);
+                savedInk=true;
+            }
+        }
+        if (record && frame%3==0) { Shot(v,"replay-{frame}"); }
+        if (probe && frame==360) { Shot(v,"native"); }
+        let drawn=gui.micros();
+        gui.present(v);
+        let presented=gui.micros();
+        if (!replay && frame==0) {
+            Assert(state.tick==0 && step.Steps==0);
+            sceneClock.Presented(presented);
+        }
+        if (probe) {
+            priorWork=drawn-now;
+            priorPresent=presented-drawn;
+            if (frame==0) { firstWork=priorWork; firstPresent=priorPresent; }
+        }
+        if (glbBench && frame>=bodyFrames) {
+            poseCosts.Push(animUs);
+            bodyCosts.Push(scene.actorsUs);
+            worldCosts.Push(rendererPass.worldEnd-drawStart-scene.actorsUs);
+            postCosts.Push(rendererPass.postEnd-rendererPass.worldEnd);
+            hudCosts.Push(drawn-rendererPass.postEnd);
+            present.Push(presented-drawn);
+        }
+        if ((glbBench && frame>=bodyFrames) || (bench && frame>=180) || (probe && frame>=60 && frame<360) ||
+            (measureMelee && timing.Sampling(frame,compare))) {
+            if (step.Overflow) { sampleOverflows+=1; }
+            if (!compare && !stress) {
+                samples.Push(presented-lastPresent);
+                submit.Push(drawn-now);
+            }
+            if (measureMelee) {
+                var index: int64=0;
+                if (compare) { index=frame/timing.BLOCK_FRAMES; }
+                else if (!stress) { present.Push(presented-drawn); }
+                let budget=run.blocks.Get(index as int32);
+                if (sampling) {
+                    splitRun.Record(pollStart,now,reading,focus.focusEnd,focus.keysEnd,readEnd,hostEnd,mapped,
+                        focus.mac.lookupUs,focus.mac.activeUs,focus.mac.orderUs);
+                }
+                // gui.begin precedes geometry generation. Count it with world
+                // submission. Bookkeeping belongs to the next interval.
+                let world=scene.geometryStart-drawStart+rendererPass.worldEnd-scene.submitStart;
+                budget.Record(frame+1,state.tick,presented-lastPresent,pollStart-lastPresent,
+                    hostEnd-pollStart+mapped,drawStart-hostEnd-mapped,
+                    scene.submitStart-scene.cameraStart,scene.cameraStart-scene.geometryStart,
+                    world,rendererPass.postEnd-rendererPass.worldEnd,drawn-rendererPass.postEnd,presented-drawn);
+            }
+        }
+        lastPresent=presented;
+        frame+=1;
+        if (probe && frame>=361) { done=true; }
+        if (inputTrial) {
+            var lastFrame=(17+state.strikeOffset+1)/2;
+            var attempts:int64=3;
+            if (comboProof) { lastFrame=36; attempts=5; }
+            var bound=attempts*lastFrame;
+            if (armProof) { lastFrame=32; bound=32; attempts=1; }
+            if (glbTrial) {
+                Assert(v.width==1280 && v.height==720);
+                lastFrame=full.EndTick(linkTrial.attempt%2)/2;
+                bound=bodyFrames;
+                attempts=2;
+                if (glbBench) { bound*=2; attempts=4; }
+            }
+            if (skillProof) {
+                lastFrame=skill.EndTick(linkTrial.attempt)/2;
+                bound=(skill.EndTick(0)+skill.EndTick(1)+skill.EndTick(2))/2;
+            }
+            Assert(!step.Overflow && step.Steps==2 && strength==0 && frame<=bound);
+            if (state.tick==2*lastFrame) {
+                linkTrial.attempt+=1;
+                if (linkTrial.attempt==attempts) { Assert(frame==bound); done=true; }
+                else {
+                    state=game.Restart(state);
+                    prior=game.Restart(state);
+                    if (scene.bodies.Len()>0) { scene.bodies.Get(0).actors.Reset(); }
+                    if (mode=="--glb-proof") { bodyProof.Overlap(v,rendererPass,scene,post,state); }
+                    scene.pose.Reset();
+                    gate.Reset();
+                }
+            }
+        } else if (enemyProbe) {
+            Assert(!step.Overflow && step.Steps==2 && frame<=120);
+            if (state.hp<game.MAX_HP) {
+                Assert(state.hp==game.MAX_HP-damage && state.stop==hitStop && state.burst>0);
+                Io.Println("enemy_probe combat/oni damage={damage} hp={state.hp} tick={state.tick} hitStopTicks={state.stop}");
+                done=true;
+            }
+        } else if (multiple) {
+            Assert(!step.Overflow && step.Steps==2);
+            if (stress && frame%pressure.FRAMES==0) {
+                trial.Finish(state,squad,pulses);
+                if (frame==limit) { done=true; }
+                else {
+                    squad.ResetRound();
+                    if (counter) { scene.pose.Reset(); }
+                    state=game.New(); prior=game.New();
+                    gate.ClearHint();
+                    input.Release(c);
+                }
+            } else if (!stress && state.tick==melee.TICKS) {
+                squad.Verify(state);
+                if (checkMelee || frame==limit) { done=true; }
+                else {
+                    state=game.New(); prior=game.New(); squad=melee.New();
+                    gate.ClearHint();
+                    input.Release(c);
+                }
+            }
+        } else if (cancelReplay) {
+            Assert(!step.Overflow && step.Steps==2);
+            if (state.tick==playback.CANCEL_TICKS) { done=true; }
+        } else if (replay && frame%180==0) {
+            Assert(state.tick==360 && game.Hash(state)==458928876 && evades>0);
+            if (smoke || record || frame>=720) { done=true; }
+            else { state=game.New(); prior=game.New(); gate.ClearHint(); }
+        }
+    }
+    let renderer=v.host.renderer;
+    let w=v.width; let h=v.height;
+    live.Blur();
+    device.Close();
+    input.Release(focus);
+    page.Release(v);
+    impact.Release(v,post);
+    arena.Release(v,scene);
+    gui.shutdown(v);
+    let hash=game.Hash(state);
+    Io.Println("ChronoArena {renderer} {w}x{h} frames={frame} focused={focused} tick={state.tick} world={state.worldTick} enemy={state.enemyTick} hits={state.hits} hash={hash} dropped={clock.Overflows}");
+    if (replay || probe) { Assert(done); }
+    if (multiple) {
+        Assert(!rendererPass.groupBars && focused==frame && clock.Overflows==0);
+        squad.Report(state);
+        if (checkMelee) { Assert(pulses==7 && frame==300); }
+        if (stress) {
+            Assert(frame==limit && sampleOverflows==0);
+            let budget=run.blocks.Get(0);
+            if (poseStress) {
+                Io.Println("pose_stress counter={counter} linked_with_warmup={linked} peaks_with_warmup={peaks}");
+                if (trial.enemies==3) {
+                    Assert(checkpoints==trial.rounds+1 && game.Hash(state)==2013185605);
+                    if (counter) { Assert(linked==4*checkpoints && peaks==linked); }
+                    Io.Println("squad checkpoint=480 sample_windows_including_warmup={checkpoints} hash={checkpointHash} trace={checkpointTrace}");
+                }
+            }
+            if (flushTrial) {
+                Assert(trial.completed==trial.rounds+1 && pulses==0 && clock.Dropped==0);
+                budgetTrial.Report(budget);
+            } else {
+                trial.Report(budget.intervals);
+                budget.Report("stress");
+                if (profileBudget) { attribution.Report(budget,"budget"); }
+            }
+            if (inputProfile) {
+                if (budgetInput) {
+                    Assert(trial.reference==1628930922 && trial.gain==0);
+                    splitRun.ReportBefore(budget);
+                } else { Assert(trial.reference==483944854 && trial.gain==0); }
+                if (!singleWindow) { Assert(focus.mac.singlePolls==0); }
+                Io.Println("split single_window_trial={singleWindow} single_window_polls_including_warmup={focus.mac.singlePolls}");
+                splitRun.Report(budget);
+            }
+        } else if (compare) {
+            Assert(frame==limit && pulses==0 && sampleOverflows==0);
+            Io.Println("order=AB,BA,AB warmup=300 measured=300 flash=off hud=interleaved");
+            run.Report();
+        } else if (measureMelee) {
+            Assert(samples.Len()==600 && pulses==0);
+            Io.Println("warmup=300 flash=off hud=interleaved");
+            stats.Report(samples,"present_interval");
+            stats.Report(submit,"logic_and_submission");
+            stats.Report(present,"present_call");
+            run.blocks.Get(0).Report("melee");
+        }
+    }
+    if (inputTrial) { Assert(done && sampleOverflows==0 && pulses==0); }
+    if (glbBench) {
+        Assert(samples.Len()==bodyFrames && clock.Dropped==0);
+        Io.Println("glb warmup={bodyFrames} flash=off readback=off fixed_ticks_per_frame=2");
+        stats.Report(poseCosts,"actor_sampling");
+        stats.Report(bodyCosts,"actor_submission");
+        stats.Report(worldCosts,"other_world_submission");
+        stats.Report(postCosts,"post_submission");
+        stats.Report(hudCosts,"hud_submission");
+        stats.Report(samples,"present_interval");
+        stats.Report(submit,"logic_and_submission");
+        stats.Report(present,"present_call");
+    }
+    if (cancelReplay) {
+        audit.Verify(state);
+        if (verifyPlayer) {
+            Assert(markers==6 && frame==240 && strength==0 && pulses==0);
+            Io.Println("verified_player damage={damage} hitStopTicks={hitStop} flash=off pulses={pulses} markers={markers}");
+        }
+        if (counter) { Assert(strength==0 && pulses==0 && scene.pose.lastDodgeTick==56); }
+        Assert(!rendererPass.groupBars && clock.Overflows==0 && evades==1);
+        Io.Println("cancel_replay trace={audit.digest} attacks={audit.attacks} cancels={audit.cancels} frozen={audit.stopped} hud=interleaved");
+    }
+    if (smoke) { Assert(first!=0 && strike!=0 && field!=0 && first!=strike && strike!=field && savedInk && savedEvade); }
+    if (probe) {
+        Assert(focused>0 && state.tick>0);
+        let discarded=clock.Dropped/tick;
+        Io.Println("live_start first_work_us={firstWork} first_present_us={firstPresent} over_budget={overBudget} discarded_ticks={discarded}");
+    }
+    if (bench || probe) {
+        Io.Println("measured_overflows={sampleOverflows} total_overflows={clock.Overflows}");
+        presentation.Report(samples,"present_interval");
+        presentation.Report(submit,"logic_and_submission");
+    }
+}

@@ -10,6 +10,8 @@ import "ScriptIde.wang" as ide;
 import "Pointer.wang" as pointer;
 import "AssetGuid.wang" as asset_guid;
 import "../../src/ui/TextField.wang" as field;
+import "../../src/render/MmdTextures.wang" as textures;
+import "ProjectPaths.wang" as limits;
 @Version("1")
 
 // Project browser scale caps. Virtualized rows and incremental scans keep
@@ -22,13 +24,113 @@ pub fn StepLimit()->int32{return 131072;}
 pub class Item {
     name:string; path:string; folder:bool; bytes:int64;
     ready:bool; incomplete:bool; stamp:int64;
+    // Scan results belong to the visible row, never to a borrowed branch.
+    fn Snapshot()->Item{
+        return new Item{name:self.name,path:self.path,folder:self.folder,bytes:self.bytes,
+            ready:self.ready,incomplete:self.incomplete,stamp:self.stamp};
+    }
 }
+class Pins {
+    handles:List<ptr>;
+    fn Keep(h:ptr){self.handles.Push(h);}
+    fn Last()->ptr{return self.handles.Get(self.handles.Len()-1);}
+    fn Release(){
+        if(!host.IsWindows()){self.handles.Clear();return;}
+        while(self.handles.Len()>0){Ptr.CallI32(K("CloseHandle"),self.handles.Pop());}
+    }
+}
+fn NewPins()->Pins{return new Pins{handles:List.New()};}
 class Scan {
-    next:int64; index:int32; queue:List<string>; dir:string; handle:ptr; pins:List<ptr>; data:ptr;
+    posix:host.PosixDirectory;
+    next:int64; index:int32; queue:List<string>; dir:string; handle:ptr; pins:Pins; data:ptr;
     counted:int64; total:int64; skipped:bool; directories:int64; hash:int64; stamp:int64;
+
+    fn EndDir(){
+        if(!Ptr.IsNull(self.handle)){Ptr.CallI32(K("FindClose"),self.handle);self.handle=Ptr.Null();}
+        self.pins.Release();
+    }
+
+    fn ReleaseScan(){
+        self.posix.Close();
+        self.EndDir();
+        if(!Ptr.IsNull(self.data)){Ptr.Free(self.data);self.data=Ptr.Null();}
+        self.queue.Clear();
+    }
+    fn Busy()->bool{
+        return self.queue.Len()>0 || !Ptr.IsNull(self.handle) || !Ptr.IsNull(self.posix.handle);
+    }
+
+    fn CountFile(path:string){
+        let name=gui.to_utf16(limits.Local(path));
+        let h=Ptr.CallPtr(K("CreateFileW"),name,128,7,0,3,2097152,0);
+        Ptr.Free(name);
+        if(Ptr.CallI32(K("GetFileType"),h)!=1){self.skipped=true;return;}
+        let stat=Ptr.Add(self.data,608);
+        let ok=Ptr.CallI32(K("GetFileInformationByHandle"),h,stat)!=0;
+        Ptr.CallI32(K("CloseHandle"),h);
+        let attrs=Ptr.LoadI32(stat);
+        if(!ok || attrs/1024%2!=0 || attrs/16%2!=0 || Ptr.LoadI32(Ptr.Add(stat,40))!=1){
+            self.skipped=true;return;
+        }
+        let n=LogicalSize(stat,32);
+        if(n<0 || self.total+n>9007199254740991){self.skipped=true;return;}
+        self.total+=n;
+        let stamp=Ptr.LoadI64(Ptr.Add(stat,20));
+        if(self.directories==0){self.hash=stamp;}
+        else{self.hash=(self.hash*65537+stamp%2147483647+n)%2147483647;}
+    }
+
+    fn BeginDir(b:View)->bool{
+        self.dir=self.queue.Pop();
+        if(!LockPath(b,self.dir,self.pins)){self.pins.Release();self.skipped=true;return false;}
+        let pattern=gui.to_utf16(limits.Search(Full(b,self.dir)));
+        let h=Ptr.CallPtr(K("FindFirstFileW"),pattern,self.data);
+        Ptr.Free(pattern);
+        let buf=Ptr.Add(self.data,608);
+        Ptr.StorePtr(buf,h);
+        if(Ptr.LoadI64(buf)==-1){self.pins.Release();self.skipped=true;return false;}
+        self.handle=h;
+        return true;
+    }
+
+    // Keep one enumerator, a bounded stack of paths and the last completed
+    // per-row total. A new total becomes visible only once a scan has finished.
+    fn Walk(b:View){
+        let name=gui.from_utf16(Ptr.Add(self.data,44));
+        if(name!="." && name!=".."){
+            let attrs=Ptr.LoadI32(self.data);
+            let path=Join(self.dir,name);
+            if(attrs/1024%2!=0 || !Allowed(name) || !limits.Fits(path,0)){self.skipped=true;}
+            else if(attrs/16%2!=0){
+                if(Directory(path) && self.directories<DirectoryLimit()){
+                    self.queue.Push(path);
+                    self.directories+=1;
+                }else{self.skipped=true;}
+            }else{self.CountFile(Full(b,path));}
+        }
+        self.counted+=1;
+        if(self.counted>=StepLimit()){
+            self.skipped=true;self.queue.Clear();self.EndDir();return;
+        }
+        let error=K("GetLastError");
+        if(Ptr.CallI32(K("FindNextFileW"),self.handle,self.data)==0){
+            if(Ptr.CallI32(error)!=18){self.skipped=true;}
+            self.EndDir();
+        }
+    }
+
+    // Reuse an already pinned parent only for adjacent files in this tick.
+    // A failure must discard partially acquired ancestor handles.
+    fn BatchParent(b:View,dir:string)->bool{
+        if(self.pins.handles.Len()>0 && self.dir==dir){return true;}
+        self.pins.Release();
+        if(!LockPath(b,dir,self.pins)){self.pins.Release();return false;}
+        self.dir=dir;
+        return true;
+    }
 }
 fn Scanner()->Scan {
-    return new Scan{next:0,index:0,queue:List.New(),dir:"",handle:Ptr.Null(),pins:List.New(),data:Ptr.Null(),
+    return new Scan{posix:host.DirectoryCursor(),next:0,index:0,queue:List.New(),dir:"",handle:Ptr.Null(),pins:NewPins(),data:Ptr.Null(),
         counted:0,total:0,skipped:false,directories:0,hash:0,stamp:0};
 }
 fn Entry(name:string,path:string,folder:bool,n:int64)->Item {
@@ -60,6 +162,7 @@ fn Query(text:string)->Query{
     return q;
 }
 pub class View {
+    repaint:bool;
     single:bool; preference:int64; priorMode:int64; watch:int32; expanded:List<Branch>;
     inspect:string; enlarge:bool;
     routeExternal:bool; external:string; folders:bool; treeCursor:int64;
@@ -82,9 +185,2043 @@ pub class View {
     guid:string; guidPath:string;
     prompt:string; promptFrom:string; promptField:field.Field;
     refactorAction:string; refactorFrom:string; refactorTo:string;
+
+    fn Add(name:string,path:string,folder:bool,n:int64){
+        self.entries.Push(Entry(name,path,folder,n));
+        self.labels.Push(name);
+    }
+
+    fn Folder(name:string){
+        if(!host.IsWindows()){
+            if(!host.Safe(Full(self,name)) || !host.DirExists(Full(self,name))){return;}
+            self.tree.Push(name);
+            if(self.path==""){self.Add(name,name,true,0);}
+            if(!self.path.StartsWith(name+"/")){return;}
+            let parts=self.path.Split("/");
+            var prefix=name;
+            var i:int32=1;
+            while(i<parts.Len()){prefix=Join(prefix,parts.Get(i));self.tree.Push(prefix);i+=1;}
+            return;
+        }
+        if(!host.Safe(Full(self,name))){return;}
+        let path=gui.to_utf16(limits.Local(Full(self,name)));
+        let attrs=Ptr.CallI32(K("GetFileAttributesW"),path);
+        Ptr.Free(path);
+        if(attrs<0 || attrs/16%2==0 || attrs/1024%2!=0){return;}
+        self.tree.Push(name);
+        if(self.path==""){self.Add(name,name,true,0);}
+        if(!self.path.StartsWith(name+"/")){return;}
+        let parts=self.path.Split("/");
+        var prefix=name;
+        var i:int32=1;
+        while(i<parts.Len()){
+            prefix=Join(prefix,parts.Get(i));
+            self.tree.Push(prefix);
+            i+=1;
+        }
+    }
+
+    // WIN32_FIND_DATAW: DWORD attributes, three FILETIMEs, size high/low,
+    // reserved fields, then WCHAR cFileName[260]. Never descend into a result.
+    fn Enumerate() {
+        if(!host.IsWindows()){
+            let rows=host.ListDir(Full(self,self.path));
+            var i:int32=0;
+            while(i<rows.Len()){
+                let cols=rows.Get(i).Split("\t");
+                if(cols.Len()==3){
+                    let dir=cols.Get(0)=="1";
+                    var size:int64=0;
+                    let name=cols.Get(2);
+                    if(!dir){size=ParseI64(cols.Get(1));}
+                    let rel=Join(self.path,name);
+                    if(Allowed(name) && limits.Fits(rel,0)){
+                        if(dir){
+                            if(self.path!="" && Directory(rel)){self.Add(name,rel,true,0);}
+                        }else if(self.path!="" || Manifest(name)){
+                            let item=Entry(name,rel,false,size);
+                            item.stamp=host.LStatStamp(Full(self,rel));
+                            self.entries.Push(item);self.labels.Push(item.name);
+                        }
+                    }
+                }
+                i+=1;
+            }
+            return;
+        }
+        let files:List<Item> = List.New();
+        let name=gui.to_utf16(limits.Search(Full(self,self.path)));
+        let data=Ptr.Alloc(604);
+        let h=Ptr.CallPtr(K("FindFirstFileW"),name,data);
+        Ptr.Free(name);
+        let raw=Ptr.Alloc(8);
+        Ptr.StorePtr(raw,h);
+        let valid=Ptr.LoadI64(raw)!=-1;
+        Ptr.Free(raw);
+        if(valid){
+            let next=K("FindNextFileW");
+            var scanned:int64=0;
+            while(true){
+                if(scanned>=ScanLimit()){self.partial=true;break;}
+                scanned+=1;
+                let attrs=Ptr.LoadI32(data);
+                if(attrs/1024%2==0 && attrs/2%2==0 && attrs/4%2==0){
+                    let file=gui.from_utf16(Ptr.Add(data,44));
+                    let rel=Join(self.path,file);
+                    if(Allowed(file) && limits.Fits(rel,0)){
+                        if(attrs/16%2!=0){
+                            if(self.path!="" && Directory(rel)){
+                                self.Add(file,rel,true,0);
+                            }
+                        }else if(self.path!="" || Manifest(file)){
+                            let item=Entry(file,rel,false,LogicalSize(data,28));
+                            item.stamp=Ptr.LoadI64(Ptr.Add(data,20));
+                            files.Push(item);
+                        }
+                    }
+                }
+                if(Ptr.CallI32(next,h,data)==0){break;}
+            }
+            Ptr.CallI32(K("FindClose"),h);
+        }
+        Ptr.Free(data);
+        var i:int32=0;
+        while(i<files.Len()){
+            let item=files.Get(i);
+            self.entries.Push(item);self.labels.Push(item.name);i+=1;
+        }
+    }
+
+    fn EndSearch(){
+        field.Blur(self.queryField);self.editing=false;self.replace=false;
+    }
+
+    fn Blur(){
+        self.EndSearch();self.focused=false;self.lastPath="";self.picked=false;
+        self.inspect="";self.enlarge=false;self.external="";self.folders=false;
+    }
+
+    fn Close(){
+        self.lookup.ReleaseScan();self.more=false;
+        self.Blur();
+        while(self.thumbs.Len()>0){gui.release_texture(self.thumbs.Pop().tex);}
+        self.pending=-1;
+        let s=self.scan;
+        s.ReleaseScan();
+        s.index=self.entries.Len();
+        s.next=9223372036854775807;
+    }
+
+    fn Step()->bool{
+        let s=self.scan;
+        let item=self.entries.Get(s.index);
+        if(!host.IsWindows()){
+            var changed=!item.ready || item.incomplete;
+            item.ready=true;item.incomplete=false;
+            if(item.stamp==0 && !item.folder){item.stamp=host.LStatStamp(Full(self,item.path));changed=true;}
+            s.index+=1;s.total=0;s.skipped=false;s.counted=0;s.directories=0;s.hash=0;
+            return changed;
+        }
+        if(!item.folder){
+            let dir=Up(item.path);
+            if(item.path==Join(dir,item.name) && Allowed(item.name) && (dir!="" || Manifest(item.name)) &&
+               s.BatchParent(self,dir)){s.CountFile(Full(self,item.path));}
+            else{s.skipped=true;}
+        }else{
+            if(s.directories==0){s.pins.Release();s.queue.Push(item.path);s.directories=1;}
+            if(Ptr.IsNull(s.handle)){s.BeginDir(self);}
+            if(!Ptr.IsNull(s.handle)){s.Walk(self);}
+            if(!Ptr.IsNull(s.handle) || s.queue.Len()>0){return false;}
+        }
+        let changed=!item.ready || item.bytes!=s.total || item.incomplete!=s.skipped || item.stamp!=s.hash;
+        item.bytes=s.total;
+        item.ready=true;
+        item.incomplete=s.skipped;
+        item.stamp=s.hash;
+        s.index+=1;s.total=0;s.skipped=false;s.counted=0;s.directories=0;s.hash=0;
+        return changed;
+    }
+
+    // Names combine with AND; recognized type filters combine with OR. Terms
+    // with a separator target the relative path, others target the leaf only.
+    fn Matches(index:int32)->bool{
+        let q=self.terms;
+        if(q.text==""){return true;}
+        while(self.keys.Len()<=index){
+            let source=self.entries.Get(self.keys.Len());
+            self.keys.Push(new SearchKey{leaf:source.name.ToLower(),path:"",kind:""});
+        }
+        let key=self.keys.Get(index);
+        var i:int32=0;
+        while(i<q.names.Len()){
+            if(!key.leaf.Contains(q.names.Get(i))){return false;}
+            i+=1;
+        }
+        i=0;
+        while(i<q.paths.Len()){
+            if(key.path==""){key.path=self.entries.Get(index).path.ToLower();}
+            if(!key.path.Contains(q.paths.Get(i))){return false;}
+            i+=1;
+        }
+        if(q.types.Len()==0){return true;}
+        if(key.kind==""){
+            let item=self.entries.Get(index);
+            if(item.folder){key.kind="folder";}else{key.kind=icons.Kind(item.name);}
+        }
+        i=0;
+        while(i<q.types.Len()){
+            let term=q.types.Get(i);
+            if(icons.MatchesType(key.kind,term)){return true;}
+            if(key.kind!="folder" && (term=="obj" || term=="glb" || term=="pmx" || term=="pmd" || term=="clip" ||
+                term=="canvas" || term=="wav") && key.leaf.EndsWith("."+term)){return true;}
+            i+=1;
+        }
+        return false;
+    }
+
+    fn ResetLookup(){
+        self.lookup.ReleaseScan();
+        self.lookup=Scanner();self.more=false;self.truncated=false;self.awaiting="";
+        if(self.listed>=0){
+            self.scan.ReleaseScan();self.scan=Scanner();
+            while(self.entries.Len()>self.listed){self.entries.Pop();self.labels.Pop();}
+            while(self.keys.Len()>self.listed){self.keys.Pop();}
+            self.listed=-1;
+        }
+    }
+
+    fn LookupMatch(item:Item){
+        if(self.Matches(self.entries.Len()-1)){
+            self.search.index.Push((self.entries.Len()-1) as int64);
+            if(self.awaiting==item.path){
+                self.awaiting="";
+                self.search.active=self.entries.Len()-1;
+                self.search.selected=self.search.index.Len()-1;
+                self.path=Up(item.path);self.Reveal();
+            }
+        }
+    }
+
+    fn PosixLookupStep(){
+        let s=self.lookup;
+        let cursor=s.posix;
+        if(Ptr.IsNull(cursor.handle)){
+            s.dir=s.queue.Pop();
+            if(!LockPath(self,s.dir,s.pins) || !cursor.Open(Full(self,s.dir))){s.skipped=true;return;}
+        }
+        if(!cursor.Next()){return;}
+        s.counted+=1;
+        if(!Allowed(cursor.name)){return;}
+        let path=Join(s.dir,cursor.name);
+        if(!limits.Fits(path,0) || (cursor.folder && !Directory(path))){return;}
+        let item=Entry(cursor.name,path,cursor.folder,cursor.size);
+        item.ready=true;item.stamp=cursor.stamp;
+        if(cursor.folder){
+            if(s.directories<DirectoryLimit()){s.queue.Push(path);s.directories+=1;}
+            else{self.truncated=true;}
+        }
+        self.entries.Push(item);self.labels.Push(item.name);
+        self.LookupMatch(item);
+    }
+
+    fn StartLookup(){
+        if(!self.single || self.listed>=0 || self.root==""){return;}
+        self.scan.ReleaseScan();self.scan=Scanner();
+        self.lookup.ReleaseScan();self.lookup=Scanner();
+        self.listed=self.entries.Len();
+        let s=self.lookup;
+        var i:int32=self.listed-1;
+        while(i>=0){
+            let item=self.entries.Get(i);
+            if(item.folder && self.Branch(item.path)<0 && Directory(item.path) && item.path!=""){
+                if(s.directories<DirectoryLimit()){s.queue.Push(item.path);s.directories+=1;}
+                else{self.truncated=true;}
+            }
+            i-=1;
+        }
+        self.more=s.queue.Len()>0;
+    }
+
+    // Reuse the directory pinning protocol of the size walker. Never follow
+    // hidden/system/reparse entries; activation rechecks the file independently.
+    // Append-only results keep an active row and outstanding double-click stable.
+    fn LookupBatch(now:int64)->bool{
+        let s=self.lookup;
+        if(now<s.next){return false;}
+        let posix=!host.IsWindows();
+        if(!posix && Ptr.IsNull(s.data)){s.data=Ptr.Alloc(672);}
+        let count=self.search.index.Len();
+        var budget:int32=32;
+        while(budget>0 && s.Busy()){
+            if(self.entries.Len()>=TreeLimit() || s.counted>=StepLimit()){s.skipped=true;break;}
+            if(posix){self.PosixLookupStep();}
+            else if(!Ptr.IsNull(s.handle) || s.BeginDir(self)){
+                let attrs=Ptr.LoadI32(s.data);
+                if(attrs/1024%2==0 && attrs/2%2==0 && attrs/4%2==0){
+                    let name=gui.from_utf16(Ptr.Add(s.data,44));
+                    let path=Join(s.dir,name);
+                    let dir=attrs/16%2!=0;
+                    if(Allowed(name) && limits.Fits(path,0) && (!dir || Directory(path))){
+                        let item=Entry(name,path,dir,LogicalSize(s.data,28));
+                        item.stamp=Ptr.LoadI64(Ptr.Add(s.data,20));
+                        if(dir){
+                            item.bytes=0;
+                            if(s.directories<DirectoryLimit()){s.queue.Push(path);s.directories+=1;}
+                            else{self.truncated=true;}
+                        }
+                        self.entries.Push(item);self.labels.Push(item.name);
+                        self.LookupMatch(item);
+                    }
+                }
+                s.counted+=1;
+                let error=K("GetLastError");
+                if(Ptr.CallI32(K("FindNextFileW"),s.handle,s.data)==0){
+                    if(Ptr.CallI32(error)!=18){s.skipped=true;}
+                    s.EndDir();
+                }
+            }
+            budget-=1;
+            if(Time.NowMs()-now>=2){break;}
+        }
+        if(s.skipped){self.truncated=true;}
+        if(!s.Busy() || self.entries.Len()>=TreeLimit() || s.counted>=StepLimit()){
+            if(s.Busy()){self.truncated=true;}
+            s.ReleaseScan();self.more=false;self.awaiting="";
+            return true;
+        }
+        s.next=now+12;
+        return count!=self.search.index.Len();
+    }
+
+    fn Tick()->bool{
+        // Browser events request a redraw on the view. Workspace consumes
+        // this result after input, before drawing, even on a quiet scan tick.
+        let repaint=self.repaint;
+        self.repaint=false;
+        return self.PollAssets() || repaint;
+    }
+
+    fn PollAssets()->bool{
+        let now=Time.NowMs();
+        let s=self.scan;
+        // Upload between frames, never inside a wang-gui OpenGL primitive batch.
+        let uploaded=self.UploadNext();
+        if(self.more){return self.LookupBatch(now) || uploaded;}
+        if(self.root=="" || now<s.next){return uploaded;}
+        if(s.index>=self.entries.Len()){
+            if(self.single && self.ChangedBranch()){return true;}
+            if(!self.single && Timestamp(Full(self,self.path))!=s.stamp){
+                self.Reload();
+                return true;
+            }
+            s.index=0;
+        }
+        if(Ptr.IsNull(s.data)){s.data=Ptr.Alloc(672);}
+        var changed=false;
+        var budget:int64=32;
+        while(s.index<self.entries.Len() && budget>0){
+            if(self.Step()){changed=true;}
+            budget-=1;
+            if(Time.NowMs()-now>=2){break;}
+        }
+        // Folder walkers retain their pins only while FindNextFile is live.
+        if(Ptr.IsNull(s.handle)){s.pins.Release();}
+        if(s.index>=self.entries.Len()){
+            s.next=Time.NowMs()+2000;
+            Ptr.Free(s.data);s.data=Ptr.Null();
+        }
+        return changed || uploaded;
+    }
+
+    fn Clear(){
+        self.inspect="";self.enlarge=false;self.external="";self.folders=false;
+        self.selected="";self.preview="";self.top=0;self.failed=false;self.lines.Clear();
+        self.guid="";self.guidPath="";self.prompt="";self.refactorAction="";self.refactorFrom="";self.refactorTo="";
+    }
+
+    fn Refresh(dir:string){
+        let focused=self.focused;
+        self.Close();
+        self.focused=focused;
+        self.scan=Scanner();
+        self.listed=-1;self.truncated=false;self.awaiting="";
+        self.Clear();
+        self.path=dir;self.editing=false;self.replace=false;self.partial=false;self.treeFirst=0;
+        self.entries.Clear();self.labels.Clear();self.keys.Clear();self.terms=Query("");
+        self.tree.Clear();self.tree.Push("");
+        let pins=NewPins();
+        if(LockPath(self,dir,pins)){
+            self.Folder("assets");self.Folder("src");self.Folder("Editor");
+            self.scan.stamp=Timestamp(Full(self,dir));
+            self.Enumerate();
+        }else{self.failed=true;}
+        pins.Release();
+        var i:int32=0;
+        while(i<self.tree.Len()){
+            if(self.tree.Get(i)==self.path){self.treeFirst=Math.Imax(0,i+1-self.rows);}
+            i+=1;
+        }
+        self.search.active=-1;
+        gui.filter(self.search,self.labels,"");
+    }
+
+    // A dock switch drops file handles and textures, not the user's place.
+    fn Resume(root:string){
+        var path=root;
+        var sep="\\";
+        if(!host.IsWindows()){sep="/";}
+        if(host.IsWindows()){path=root.Replace("/","\\");}
+        if(path.EndsWith(sep)){path=path.Substr(0,path.Len()-1);}
+        if(self.root=="" || self.root!=path || !host.Safe(path)){self.Open(root);return;}
+        self.focused=true;
+        if(self.single){self.RefreshTree();return;}
+        let current=self.ActivePath();let query=self.search.query;let offset=self.search.first;
+        self.Refresh(self.path);
+        if(self.failed){self.Open(root);return;}
+        self.Filter(query);self.Restore(current);self.ScrollTo(offset);
+    }
+
+    fn Open(root:string){
+        if(self.single){self.mode=self.priorMode;}
+        self.single=false;self.expanded.Clear();
+        self.focused=true;
+        var sep="\\";
+        if(!host.IsWindows()){sep="/";self.root=root;}else{self.root=root.Replace("/","\\");}
+        if(self.root.EndsWith(sep)){self.root=self.root.Substr(0,self.root.Len()-1);}
+        if(!host.Safe(self.root)){self.root="";}
+        if(self.root!="" && host.Safe(Full(self,"assets"))){self.Refresh("assets");}
+        else{self.Refresh("");}
+    }
+
+    fn PinAsset(path:string,pins:Pins,kind:string)->PictureInfo{
+        let info=new PictureInfo{bytes:-1,stamp:0};
+        let named=kind=="named-map";
+        let sibling=named || (kind=="model" && (path.ToLower().EndsWith(".vmd") || MmdMapPath(path)));
+        if(kind=="model" || named){
+            // A VMD or numbered diffuse PNG is only a sibling snapshot.
+            // The same leaf, directory and path lock checks below apply to it.
+            if(sibling){
+                if(!limits.Fits(path,0) || !path.StartsWith("assets/")){return info;}
+                if(named && (Leaf(Up(path))!="textures" || textures.Relative("textures/"+Leaf(path))=="")){return info;}
+            }else if(!ModelPath(path)){return info;}
+        }else if(kind=="canvas"){
+            if(!CanvasPath(path)){return info;}
+        }else if(kind=="wav"){
+            if(!WavPath(path)){return info;}
+        }else if(!limits.Fits(path,0) || !td.Supports(path)){return info;}
+        let name=Leaf(path);
+        let dir=Up(path);
+        if(dir=="" || !Allowed(name) || path!=Join(dir,name) || !LockPath(self,dir,pins)){return info;}
+        if(!Pin(Full(self,path),false,pins)){
+            // Missing and rejected sidecars have different refresh states.
+            if(sibling && (host.IsWindows() || host.LStatKind(Full(self,path))=="missing") &&
+                host.Absent(Full(self,path))){info.bytes= -2;}
+            return info;
+        }
+        if(!host.IsWindows()){
+            // Refresh checks model metadata every poll. Only MediaSnapshot reads
+            // the MMD bytes, after rechecking the single-link file and stamp.
+            if(named || (kind=="model" && (MmdPath(path) || sibling))){
+                let file=Full(self,path);
+                if(!host.Safe(file) || host.LStatKind(file)!="file" || host.LStatNlink(file)!=1){return info;}
+                let size=host.LStatSize(file);
+                var cap=ModelBudget(path);if(named){cap=16777216;}
+                if(size>0 && size<=cap){info.bytes=size;info.stamp=host.LStatStamp(file);}
+                return info;
+            }
+            var budget:int64=32768;
+            if(kind=="model"){budget=ModelBudget(path);}
+            else if(kind=="wav"){budget=33554432;}
+            else if(kind!="canvas"){budget=td.Budget(name);}
+            let blob=host.BoundedSnapshot(Full(self,path),budget,true,1);
+            if(!Ptr.IsNull(blob.data)){info.bytes=blob.size;info.stamp=host.LStatStamp(Full(self,path));Ptr.Free(blob.data);}
+            return info;
+        }
+        let file=pins.Last();
+        let stat=Ptr.Alloc(56);
+        if(Ptr.CallI32(K("GetFileInformationByHandle"),file,stat)!=0){
+            let n=LogicalSize(stat,32);
+            let stamp=Ptr.LoadI64(Ptr.Add(stat,20));
+            if(named || kind=="model" || kind=="canvas"){
+                info.bytes=n;info.stamp=stamp;
+            }else if(kind=="wav"){
+                if(n>0 && n<=33554432){info.bytes=n;info.stamp=stamp;}
+            }else if(n>=8 && n<=td.Budget(name) &&
+               (!name.ToLower().EndsWith(".png") || Png(file,n,stat))){
+                info.bytes=n;info.stamp=stamp;
+            }
+        }
+        Ptr.Free(stat);
+        return info;
+    }
+
+    fn CanvasInfo(path:string)->PictureInfo{
+        let pins=NewPins();
+        let info=self.PinAsset(path,pins,"canvas");pins.Release();return info;
+    }
+
+    fn CanvasSnapshot(path:string,expected:PictureInfo)->host.Blob{
+        return self.MediaSnapshot(path,expected,"canvas",32768);
+    }
+
+    fn ModelInfo(path:string)->PictureInfo{
+        let pins=NewPins();
+        let info=self.PinAsset(path,pins,"model");pins.Release();return info;
+    }
+
+    // Hold the entire path and a read lock across the metadata comparison and
+    // bounded snapshot. Caller frees the returned memory after decoding.
+    fn ModelSnapshot(path:string,expected:PictureInfo)->host.Blob{
+        return self.MediaSnapshot(path,expected,"model",ModelBudget(path));
+    }
+
+    fn MediaSnapshot(path:string,expected:PictureInfo,kind:string,limit:int64)->host.Blob{
+        let pins=NewPins();
+        let info=self.PinAsset(path,pins,kind);
+        var result=new host.Blob{data:Ptr.Null(),size:0};
+        if(info.bytes>0 && info.bytes<=limit && info.bytes==expected.bytes && info.stamp==expected.stamp){
+            result=host.BoundedSnapshot(Full(self,path),limit,true,1);
+        }
+        pins.Release();return result;
+    }
+
+    fn PictureInfo(path:string)->PictureInfo{
+        let pins=NewPins();
+        let info=self.PinAsset(path,pins,"picture");
+        pins.Release();
+        return info;
+    }
+
+    // Metadata only. The audio inspector owns the bounded snapshot and decoder.
+    fn WavInfo(path:string)->PictureInfo{
+        let pins=NewPins();
+        let info=self.PinAsset(path,pins,"wav");
+        pins.Release();
+        return info;
+    }
+
+    fn LoadPicture(path:string,limit:int64,channel:string)->td.Decoded{
+        let pins=NewPins();
+        let info=self.PinAsset(path,pins,"picture");
+        if(info.bytes<0){
+            pins.Release();
+            return new td.Decoded{tex:gui.blank(),width:0,height:0};
+        }
+        let result=td.Load(Full(self,path),limit,channel);
+        pins.Release();
+        return result;
+    }
+
+    // Positive and negative cache entries share the same stamp and budget.
+    // Draw requests at most one visible miss for the next tick; a full viewport
+    // never evicts itself, even on displays larger than the cache.
+    fn Thumbnail(index:int64,item:Item)->int32{
+        if(item.folder || item.incomplete || item.bytes<8 || !td.Supports(item.name) || item.bytes>td.Budget(item.name)){return -1;}
+        var i:int32=0;
+        while(i<self.thumbs.Len()){
+            let thumb=self.thumbs.Get(i);
+            if(thumb.path==item.path && thumb.bytes==item.bytes && thumb.stamp==item.stamp){
+                thumb.frame=self.frame;
+                return i;
+            }
+            i+=1;
+        }
+        if(self.pending<0){self.pending=index;}
+        return -1;
+    }
+
+    fn UploadNext()->bool{
+        let index=self.pending;self.pending=-1;
+        if(index<0 || index>=self.entries.Len()){return false;}
+        let item=self.entries.Get(index as int32);
+        var slot:int32=-1;
+        var age=self.frame;
+        var i:int32=0;
+        while(i<self.thumbs.Len()){
+            let thumb=self.thumbs.Get(i);
+            if(thumb.path==item.path){slot=i;break;}
+            if(self.thumbs.Len()>=256 && thumb.frame<age){age=thumb.frame;slot=i;}
+            i+=1;
+        }
+        if(slot<0 && self.thumbs.Len()>=256){return false;}
+        let decoded=self.LoadPicture(item.path,128,"RGB");
+        let thumb=new Thumb{path:item.path,stamp:item.stamp,bytes:item.bytes,tex:decoded.tex,frame:self.frame};
+        if(slot<0){self.thumbs.Push(thumb);}
+        else{gui.release_texture(self.thumbs.Get(slot).tex);self.thumbs.Set(slot,thumb);}
+        return true;
+    }
+
+    fn RigText(path:string)->RigText{
+        let result=new RigText{text:"",missing:false};
+        let dir=Up(path);
+        let name=Leaf(path);
+        let atlas=name.ToLower().EndsWith(".atlas");
+        if(!path.StartsWith("assets/") || !limits.Fits(path,0) || !Allowed(name) || path!=Join(dir,name) ||
+            (!atlas && !name.ToLower().EndsWith(".spine.json"))){return result;}
+        let pins=NewPins();
+        if(LockPath(self,dir,pins)){
+            let file=Full(self,path);
+            if(!host.IsWindows()){
+                var limit:int64=131072;
+                if(atlas){limit=65536;}
+                let blob=host.BoundedSnapshot(file,limit,true,1);
+                if(!Ptr.IsNull(blob.data)){
+                    result.text=Decode(blob.data,blob.size);
+                    Ptr.Free(blob.data);
+                }else if(atlas){result.missing=host.LStatKind(file)=="missing";}
+                return result;
+            }
+            if(Pin(file,false,pins)){
+                let h=pins.Last();
+                let read=Ptr.Alloc(8);
+                if(Ptr.CallI32(K("GetFileSizeEx"),h,read)!=0){
+                    let bytes=Ptr.LoadI64(read);
+                    if(bytes>0 && bytes<=131072 && (!atlas || bytes<=65536)){
+                        let buf=Ptr.Alloc(bytes+4);
+                        if(Ptr.CallI32(K("ReadFile"),h,buf,bytes,read,0)!=0 && Ptr.LoadI32(read)==bytes){
+                            result.text=Decode(buf,bytes);
+                        }
+                        Ptr.Free(buf);
+                    }
+                }
+                Ptr.Free(read);
+            }else if(atlas){
+                let attrs=K("GetFileAttributesW");let last=K("GetLastError");
+                let wide=gui.to_utf16(limits.Local(file));
+                let value=Ptr.CallI32(attrs,wide);
+                let code=Ptr.CallI32(last);
+                Ptr.Free(wide);
+                result.missing=value==-1 && code==2;
+            }
+        }
+        pins.Release();
+        return result;
+    }
+
+    fn Inspect(item:Item,file:ptr,bytes:int64,read:ptr)->bool{
+        let suffix=item.name.ToLower();
+        if(item.path.StartsWith("assets/") && suffix.EndsWith(".png")){
+            if(!Png(file,bytes,read)){return false;}
+            self.selected=item.path;
+            return true;
+        }
+        // A palette is also a source document: activation retains text inspection.
+        if(td.Supports(suffix) && !suffix.EndsWith(".json")){
+            if(bytes<8 || bytes>td.Budget(suffix) ||
+               (suffix.EndsWith(".png") && !Png(file,bytes,read))){return false;}
+            self.inspect=item.path;self.enlarge=true;
+            return true;
+        }
+        if(!suffix.EndsWith(".wang") && !suffix.EndsWith(".json") && !suffix.EndsWith(".scene") && !suffix.EndsWith(".toml")){return false;}
+        // Scene files may use the full authoring budget (up to 4 bytes per char).
+        if(bytes>1048576){return false;}
+        let buf=Ptr.Alloc(bytes+4);
+        var result="";
+        if(Ptr.CallI32(K("ReadFile"),file,buf,bytes,read,0)!=0 && Ptr.LoadI32(read)==bytes){result=Decode(buf,bytes);}
+        Ptr.Free(buf);
+        return self.ShowDocument(item,result);
+    }
+
+    fn ShowDocument(item:Item,result:string)->bool{
+        if(result=="" && item.bytes>0){return false;}
+        let lines=result.Replace("\r\n","\n").Replace("\r","\n").Replace("\t","    ").Split("\n");
+        var i:int32=0;
+        while(i<lines.Len() && i<2048){self.lines.Push(lines.Get(i));i+=1;}
+        if(i<lines.Len()){self.lines.Push("…");}
+        self.preview=item.name;
+        if(item.name.ToLower().EndsWith(".texture.json")){self.inspect=item.path;}
+        return true;
+    }
+
+    fn ChoosePosix(item:Item)->bool{
+        let file=Full(self,item.path);
+        if(!host.Safe(file) || host.LStatKind(file)!="file" || host.LStatNlink(file)!=1 ||
+           host.LStatSize(file)!=item.bytes || host.LStatStamp(file)!=item.stamp){return false;}
+        if(self.routeExternal && ide.Supports(item.path)){self.external=item.path;return true;}
+        let suffix=item.name.ToLower();
+        let image=td.Supports(suffix) && !suffix.EndsWith(".json");
+        var limit:int64=1048576;
+        if(image){
+            limit=td.Budget(suffix);
+            if(item.bytes<8){return false;}
+        }else if(!suffix.EndsWith(".wang") && !suffix.EndsWith(".json") &&
+                 !suffix.EndsWith(".scene") && !suffix.EndsWith(".toml")){return false;}
+        let blob=host.BoundedSnapshot(file,limit,true,0);
+        if(Ptr.IsNull(blob.data)){return false;}
+        var ok=blob.size==item.bytes;
+        if(ok && image){
+            if(suffix.EndsWith(".png")){ok=PngHeader(blob.data,blob.size);}
+            if(ok){
+                if(item.path.StartsWith("assets/") && suffix.EndsWith(".png")){self.selected=item.path;}
+                else{self.inspect=item.path;self.enlarge=true;}
+            }
+        }else if(ok){ok=self.ShowDocument(item,Decode(blob.data,blob.size));}
+        Ptr.Free(blob.data);
+        return ok;
+    }
+
+    fn InspectMedia(item:Item){
+        self.failed=true;
+        if(item.incomplete || item.path!=Join(self.path,item.name) || item.bytes<=0 || self.root==""){return;}
+        var info=new PictureInfo{bytes:-1,stamp:0};
+        if(CanvasPath(item.path)){info=self.CanvasInfo(item.path);}
+        else if(ModelPath(item.path)){info=self.ModelInfo(item.path);}else{info=self.WavInfo(item.path);}
+        if(info.bytes==item.bytes && info.stamp==item.stamp){
+            self.inspect=item.path;
+            self.failed=false;
+        }
+    }
+
+    fn Choose(index:int64) {
+        self.Clear();
+        self.EndSearch();
+        if(index<0 || index>=self.entries.Len()){return;}
+        let item=self.entries.Get(index as int32);
+        if(self.single){
+            self.path=Up(item.path);
+            if(item.folder){
+                if(self.search.query!=""){self.Locate(item,true);}
+                else{self.Fold(item);}
+                return;
+            }
+        }
+        if(item.folder){
+            if(item.path==Join(self.path,item.name) && Directory(item.path)){self.Refresh(item.path);}
+            return;
+        }
+        self.search.active=index;
+        if(CanvasPath(item.path) || ModelPath(item.path) || item.name.ToLower().EndsWith(".wav")){self.InspectMedia(item);return;}
+        let pins=NewPins();
+        self.failed=true;
+        if(item.path==Join(self.path,item.name) && Allowed(item.name) && (self.path!="" || Manifest(item.name)) &&
+            LockPath(self,self.path,pins) && Pin(Full(self,item.path),false,pins)){
+            if(!host.IsWindows()){self.failed=!self.ChoosePosix(item);return;}
+            let h=pins.Last();
+            let read=Ptr.Alloc(8);
+            if(Ptr.CallI32(K("GetFileSizeEx"),h,read)!=0){
+                let n=Ptr.LoadI64(read);
+                if(n>=0 && n==item.bytes){
+                    // Do not decode a script before handing it to the IDE. The
+                    // workspace consumes this request and re-pins at launch.
+                    if(self.routeExternal && ide.Supports(item.path)){
+                        self.external=item.path;self.failed=false;
+                    }else{self.failed=!self.Inspect(item,h,n,read);}
+                }
+            }
+            Ptr.Free(read);
+        }
+        pins.Release();
+    }
+
+    fn SelectedPath()->string{
+        let index=self.search.active;
+        if(index>=0 && index<self.entries.Len()){
+            let item=self.entries.Get(index as int32);
+            if(!item.folder){return item.path;}
+        }
+        return "";
+    }
+
+    // Read and validate <path>.meta without following links; missing sidecar is empty.
+    fn GuidAt(path:string)->string{
+        if(!path.StartsWith("assets/") || !limits.Fits(path,5)){return "";}
+        let dir=Up(path);
+        let name=Leaf(path);
+        if(path!=Join(dir,name) || !Allowed(name)){return "";}
+        let meta=path+".meta";
+        let pins=NewPins();
+        if(!host.IsWindows()){
+            if(!LockPath(self,dir,pins)){return "";}
+            let doc=host.Snapshot(Full(self,meta),1024,true);
+            if(Ptr.IsNull(doc.data)){return "";}
+            let text=Decode(doc.data,doc.size);
+            Ptr.Free(doc.data);
+            return asset_guid.ParseMeta(text);
+        }
+        var guid="";
+        if(LockPath(self,dir,pins) && Pin(Full(self,meta),false,pins)){
+            let h=pins.Last();
+            let read=Ptr.Alloc(8);
+            if(Ptr.CallI32(K("GetFileSizeEx"),h,read)!=0){
+                let bytes=Ptr.LoadI64(read);
+                if(bytes>0 && bytes<=1024){
+                    let buf=Ptr.Alloc(bytes+4);
+                    if(Ptr.CallI32(K("ReadFile"),h,buf,bytes,read,0)!=0 && Ptr.LoadI32(read)==bytes){
+                        guid=asset_guid.ParseMeta(Decode(buf,bytes));
+                    }
+                    Ptr.Free(buf);
+                }
+            }
+            Ptr.Free(read);
+        }
+        pins.Release();
+        return guid;
+    }
+
+    fn RefreshGuid(){
+        let path=self.SelectedPath();
+        if(path==self.guidPath){return;}
+        self.guidPath=path;
+        self.guid="";
+        if(path!=""){self.guid=self.GuidAt(path);}
+    }
+
+    fn CopyGuid()->string{
+        self.guidPath="";
+        self.RefreshGuid();
+        if(self.guid=="" || !gui.copy(self.guid)){return "";}
+        return self.guid;
+    }
+
+    // Revalidate the selected asset and sidecar when applying a scene reference.
+    fn GuidFor(path:string)->string{
+        if(!SceneModelPath(path) || self.ModelInfo(path).bytes<=0){return "";}
+        let guid=self.GuidAt(path);
+        if(guid==""){return "";}
+        return asset_guid.Reference(guid);
+    }
+
+    fn BeginRename()->bool{
+        let path=self.SelectedPath();
+        if(path=="" || !asset_guid.SafeAssetPath(path)){return false;}
+        let parts=path.Split("/");
+        self.prompt="rename";self.promptFrom=path;
+        field.Focus(self.promptField,parts.Get(parts.Len()-1));
+        return true;
+    }
+
+    fn BeginMove()->bool{
+        let path=self.SelectedPath();
+        if(path=="" || !asset_guid.SafeAssetPath(path)){return false;}
+        self.prompt="move";self.promptFrom=path;
+        field.Focus(self.promptField,path);
+        return true;
+    }
+
+    fn PromptKey(code:int64,ctrl:bool,shift:bool,text:string)->bool{
+        if(self.prompt==""){return false;}
+        let f=self.promptField;
+        var action="";
+        if(code==258 || (ctrl && code==86)){action="insert";}
+        else if(ctrl){
+            if(code==65){action="ctrl+a";}
+            else if(code==90){action="ctrl+z";}
+            else if(code==89){action="ctrl+y";}
+            else{return false;}
+        }else if(code==8){action="backspace";}
+        else if(code==46){action="delete";}
+        else{
+            if(code==36){action="home";}
+            else if(code==35){action="end";}
+            else if(code==37){action="left";}
+            else if(code==39){action="right";}
+            else{return false;}
+            if(shift){action="shift+"+action;}
+        }
+        if(action=="insert"){return field.Insert(f,text.Trim());}
+        return field.Key(f,action);
+    }
+
+    fn PromptSubmit()->bool{
+        if(self.prompt==""){return false;}
+        let value=self.promptField.value.Trim();
+        var target="";
+        if(self.prompt=="rename"){target=asset_guid.RenameTarget(self.promptFrom,value);}
+        else if(self.prompt=="move"){target=asset_guid.MoveTarget(self.promptFrom,value);}
+        if(target==""){return false;}
+        self.refactorAction=self.prompt;self.refactorFrom=self.promptFrom;self.refactorTo=target;
+        self.prompt="";field.Blur(self.promptField);
+        return true;
+    }
+
+    fn CancelPrompt(){
+        self.prompt="";self.promptFrom="";field.Blur(self.promptField);
+    }
+
+    fn ClearRefactor(){
+        self.refactorAction="";self.refactorFrom="";self.refactorTo="";
+    }
+
+    fn RefreshAfterRefactor(){
+        self.guid="";self.guidPath="";self.Reload();
+    }
+
+    fn Filter(q:string){
+        self.lastPath="";self.pending=-1;
+        self.search.active=-1;
+        self.awaiting="";
+        if(q==""){
+            self.ResetLookup();
+            self.terms=Query("");
+            gui.filter(self.search,self.labels,"");
+        }else{
+            self.StartLookup();
+            let old=self.terms;
+            self.terms=Query(q);
+            // Only extending a plain leaf token is monotonic. A new slash
+            // changes its scope; extending a type alias can add matches.
+            let narrow=self.entries.Len()>0 && self.keys.Len()==self.entries.Len() && old.tail!="" && !old.tail.Contains(":") &&
+                !self.terms.tail.Contains("/") && !self.terms.tail.Contains(":") &&
+                self.terms.text.StartsWith(old.text) && self.terms.tail.StartsWith(old.tail) &&
+                self.terms.tail.Len()-old.tail.Len()==self.terms.text.Len()-old.text.Len();
+            self.search.query=q;self.search.selected=0;self.search.first=0;
+            let ids=self.search.index;
+            var i:int32=0;
+            if(narrow){
+                var kept:int32=0;
+                while(i<ids.Len()){
+                    let index=ids.Get(i);
+                    if(self.keys.Get(index as int32).leaf.Contains(self.terms.tail)){
+                        ids.Set(kept,index);kept+=1;
+                    }
+                    i+=1;
+                }
+                while(ids.Len()>kept){ids.Pop();}
+            }else{
+                ids.Clear();
+                while(i<self.entries.Len()){
+                    if(self.Matches(i)){ids.Push(i as int64);}
+                    i+=1;
+                }
+            }
+        }
+        self.Clear();
+    }
+
+    fn Capacity()->int64{
+        if(self.mode==0){return self.rows;}
+        return self.linesVisible*self.columns;
+    }
+
+    fn ScrollTo(firstRow:int64){
+        let cols=self.columns;
+        let count=(self.search.index.Len()+cols-1)/cols;
+        self.search.first=Clamp(firstRow/cols,count,self.Capacity()/cols)*cols;
+    }
+
+    fn Reveal(){
+        let s=self.search;
+        let cols=self.columns;
+        var firstRow=s.first/cols*cols;
+        if(s.active>=0){
+            if(s.selected<firstRow){firstRow=s.selected;}
+            if(s.selected>=firstRow+self.Capacity()){firstRow=s.selected-self.Capacity()+cols;}
+        }
+        self.ScrollTo(firstRow);
+    }
+
+    fn Restore(path:string){
+        if(path==""){return;}
+        var i:int32=0;
+        while(i<self.entries.Len()){
+            if(self.entries.Get(i).path==path){
+                if(gui.select_index(self.search,i,self.Capacity()) && self.single){self.path=Up(path);}
+                self.Reveal();
+                return;
+            }
+            i+=1;
+        }
+    }
+
+    fn Branch(path:string)->int32{
+        var i:int32=0;
+        while(i<self.expanded.Len()){
+            if(self.expanded.Get(i).path==path){return i;}
+            i+=1;
+        }
+        return -1;
+    }
+
+    fn Remember(path:string)->bool{
+        if(self.expanded.Len()>=33 || !Directory(path)){return false;}
+        let page=View();page.root=self.root;
+        page.Refresh(path);
+        if(page.failed){return false;}
+        self.expanded.Push(new Branch{path:path,children:page.entries,stamp:page.scan.stamp,partial:page.partial});
+        return true;
+    }
+
+    fn ActivePath()->string{
+        let index=self.search.active;
+        if(index<0 || index>=self.entries.Len()){return "";}
+        return self.entries.Get(index as int32).path;
+    }
+
+    // Preorder flattening keeps the original virtual list, thumbnail and size
+    // scan contracts. Never infer a filename or parent from an edited caption.
+    fn AppendBranch(node:Branch){
+        if(node.partial){self.partial=true;}
+        var i:int32=0;
+        while(i<node.children.Len()){
+            if(self.entries.Len()>=TreeLimit()){self.partial=true;return;}
+            let item=node.children.Get(i);
+            self.entries.Push(item.Snapshot());self.labels.Push(item.name);
+            if(item.folder && item.path!="" && Up(item.path)==node.path){
+                let child=self.Branch(item.path);
+                if(child>=0){self.AppendBranch(self.expanded.Get(child));}
+            }
+            i+=1;
+        }
+    }
+
+    fn RebuildTree(selection:string,query:string){
+        // Entries can move between indices. Drop outstanding scan and upload
+        // indices but retain the path-keyed texture cache.
+        self.ResetLookup();self.scan.ReleaseScan();
+        self.scan=Scanner();self.pending=-1;self.lastPath="";
+        self.columns=1;self.mode=0;self.partial=false;self.picked=false;
+        self.entries.Clear();self.labels.Clear();self.keys.Clear();
+        if(self.expanded.Len()>0){self.AppendBranch(self.expanded.Get(0));}
+        let offset=self.search.first;
+        self.Filter(query);
+        self.ScrollTo(offset);
+        self.Restore(selection);
+        if(self.more && self.search.active<0){self.awaiting=selection;}
+    }
+
+    fn RefreshTree(){
+        let selection=self.ActivePath();let old=self.expanded;
+        let offset=self.search.first;let editing=self.editing;let replace=self.replace;
+        self.expanded=List.New();
+        var i:int32=0;
+        while(i<old.Len()){
+            let path=old.Get(i).path;
+            if(path=="" || self.Branch(Up(path))>=0){
+                if(!self.Remember(path) && path==""){break;}
+            }
+            i+=1;
+        }
+        if(old.Len()==0){self.Remember("");}
+        self.RebuildTree(selection,self.search.query);
+        self.failed=self.expanded.Len()==0;
+        self.ScrollTo(offset);self.editing=editing;self.replace=replace;
+    }
+
+    fn ChangedBranch()->bool{
+        // Check one snapshot per scan cycle. A rename below an expanded directory
+        // does not necessarily change the project root timestamp.
+        if(self.expanded.Len()==0){return false;}
+        if(self.watch>=self.expanded.Len()){self.watch=0;}
+        let node=self.expanded.Get(self.watch);
+        self.watch+=1;
+        let pins=NewPins();
+        var stamp:int64=0;
+        if(LockPath(self,node.path,pins)){stamp=Timestamp(Full(self,node.path));}
+        let changed=stamp!=node.stamp;
+        pins.Release();
+        if(!changed){return false;}
+        // Automatic updates enumerate at most one directory, not the whole tree.
+        let page=View();page.root=self.root;
+        page.Refresh(node.path);
+        let selection=self.ActivePath();let offset=self.search.first;
+        node.children=page.entries;node.stamp=page.scan.stamp;node.partial=page.partial;
+        self.RebuildTree(selection,self.search.query);
+        self.ScrollTo(offset);self.failed=page.failed;
+        return true;
+    }
+
+    fn SwitchLayout(single:bool){
+        if(self.single==single){return;}
+        let selection=self.ActivePath();let q=self.search.query;
+        self.single=single;self.folders=false;self.EndSearch();
+        self.expanded.Clear();
+        if(!single){
+            self.mode=self.priorMode;
+            self.Refresh(self.path);
+            if(!self.failed){self.Filter(q);self.Restore(selection);}
+            return;
+        }
+        self.priorMode=self.mode;
+        let root=self.Remember("");
+        var prefix="";
+        if(root && self.path!=""){
+            let parts=self.path.Split("/");
+            var i:int32=0;
+            while(i<parts.Len()){
+                prefix=Join(prefix,parts.Get(i));
+                if(!self.Remember(prefix)){break;}
+                i+=1;
+            }
+        }
+        self.RebuildTree(selection,q);
+        self.failed=!root;
+    }
+
+    fn PreferTree(compact:bool){
+        if(self.preference==0){self.SwitchLayout(compact);}
+        else{self.SwitchLayout(self.preference==1);}
+    }
+
+    fn Fold(item:Item){
+        if(!item.folder || !Directory(item.path) || item.path=="" || !Allowed(item.name) ||
+            item.path!=Join(Up(item.path),item.name)){self.failed=true;return;}
+        let path=item.path;
+        let wasOpen=self.Branch(path)>=0;
+        if(wasOpen){
+            var kept:int32=0;
+            var i:int32=0;
+            while(i<self.expanded.Len()){
+                let e=self.expanded.Get(i);
+                if(e.path!=path && !e.path.StartsWith(path+"/")){
+                    if(kept!=i){self.expanded.Swap(kept,i);}
+                    kept+=1;
+                }
+                i+=1;
+            }
+            while(self.expanded.Len()>kept){self.expanded.Pop();}
+        }else if(!self.Remember(path)){self.failed=true;return;}
+        self.EndSearch();
+        self.RebuildTree(path,"");
+        self.picked=true;
+        if(!wasOpen){self.path=path;}
+    }
+
+    // Frame a search result without opening it. Expose only the missing
+    // ancestors; preserve the user's existing expansion set on failure.
+    fn Locate(item:Item,expand:bool){
+        let path=item.path;
+        let parentPath=Up(path);
+        if(path=="" || !Directory(parentPath) || !Allowed(item.name) ||
+           path!=Join(parentPath,item.name) || (parentPath=="" && !First(path) && !Manifest(path))){
+            self.failed=true;return;
+        }
+        let old=self.expanded.Len();
+        var dir=parentPath;
+        if(expand && item.folder){dir=path;}
+        if(dir!=""){
+            let pieces=dir.Split("/");
+            var prefix="";
+            var i:int32=0;
+            while(i<pieces.Len()){
+                prefix=Join(prefix,pieces.Get(i));
+                if(self.Branch(prefix)<0 && !self.Remember(prefix)){
+                    while(self.expanded.Len()>old){self.expanded.Pop();}
+                    self.failed=true;return;
+                }
+                i+=1;
+            }
+        }
+        self.EndSearch();
+        self.RebuildTree(path,"");
+        if(self.ActivePath()!=path){self.failed=true;return;}
+        self.picked=true;
+        if(expand && item.folder){self.path=path;}
+        self.ScrollTo(self.search.selected-self.Capacity()/2);
+    }
+
+    fn FrameRow(){
+        let s=self.search;
+        if(s.active<0 || s.active>=self.entries.Len()){return;}
+        let item=self.entries.Get(s.active as int32);
+        if(s.query!="" && self.single){self.Locate(item,false);return;}
+        if(s.query!=""){self.Filter("");self.Restore(item.path);}
+        self.ScrollTo(s.selected-self.Capacity()/2);
+    }
+
+    fn TreeArrow(right:bool,parentOnly:bool){
+        let s=self.search;
+        if(s.active<0 || s.active>=self.entries.Len()){
+            if(s.index.Len()>0){self.SelectRow(s.first);}
+            return;
+        }
+        let item=self.entries.Get(s.active as int32);
+        if(s.query!=""){
+            self.Locate(item,right && item.folder);
+            if(right || self.failed){return;}
+            self.TreeArrow(false,true);
+            return;
+        }
+        let expanded=item.folder && self.Branch(item.path)>=0;
+        if(item.folder && !parentOnly && right!=expanded){self.Fold(item);return;}
+        if(right){
+            if(expanded && s.selected+1<s.index.Len()){
+                let next=s.index.Get((s.selected+1) as int32);
+                if(Up(self.entries.Get(next as int32).path)==item.path){self.SelectRow(s.selected+1);}
+            }
+            return;
+        }
+        let path=Up(item.path);
+        if(path==""){return;}
+        self.Restore(path);
+        if(self.ActivePath()==path){self.SelectRow(s.selected);}
+    }
+
+    fn Reload(){
+        if(self.single){self.RefreshTree();return;}
+        let q=self.search.query;
+        let firstRow=self.search.first;
+        let editing=self.editing;
+        let replace=self.replace;
+        var path="";
+        if(self.search.active>=0 && self.search.active<self.entries.Len()){
+            path=self.entries.Get(self.search.active as int32).path;
+        }
+        self.Refresh(self.path);
+        if(self.failed){return;}
+        self.Filter(q);
+        self.Restore(path);
+        self.ScrollTo(firstRow);
+        self.editing=editing;self.replace=replace;
+        if(editing){self.queryField.focused=true;}
+    }
+
+    fn Parent(){
+        if(self.single){self.TreeArrow(false,true);return;}
+        if(self.path==""){return;}
+        let previous=self.path;
+        self.Refresh(Up(previous));
+        self.Restore(previous);
+    }
+
+    // Selection itself is pure. Only activation opens text, folders or import.
+    fn SelectRow(row:int64)->bool{
+        let s=self.search;
+        self.picked=false;
+        if(row<0 || row>=s.index.Len()){return false;}
+        self.Clear();
+        self.picked=true;self.awaiting="";
+        s.selected=row;
+        s.active=s.index.Get(row as int32);
+        if(self.single){self.path=Up(self.entries.Get(s.active as int32).path);}
+        self.Reveal();
+        return true;
+    }
+
+    fn PreviewPicture(){
+        if(self.search.active<0 || self.search.active>=self.entries.Len()){return;}
+        let item=self.entries.Get(self.search.active as int32);
+        if(item.folder || !td.Supports(item.name) || item.path!=Join(self.path,item.name)){return;}
+        if(self.routeExternal && ide.Supports(item.path)){return;}
+        let info=self.PictureInfo(item.path);
+        if(info.bytes>=0 && info.bytes==item.bytes){self.inspect=item.path;}
+    }
+
+    // Pure navigation until the user explicitly activates a row. Moving through
+    // many PNG files must never open the importer or queue stale selections.
+    fn Move(code:int64){
+        let s=self.search;
+        let count=s.index.Len();
+        if(count==0){return;}
+        var row=s.selected;
+        var distance=self.columns;
+        if(code==37 || code==39){distance=1;}
+        if(code==33 || code==34){distance=Math.Imax(self.columns,self.Capacity()-self.columns);}
+        if(code==36){row=0;}
+        else if(code==35){row=count-1;}
+        else if(s.active<0){
+            row=s.first;
+            if(code==38 || code==33){row+=self.Capacity()-1;}
+        }else if(code==38 || code==33 || code==37){row-=distance;}
+        else{row+=distance;}
+        self.SelectRow(Math.Imax(0,Math.Imin(count-1,row)));
+    }
+
+    fn FocusFolder(row:int64){
+        self.treeCursor=Clamp(row,self.tree.Len(),1);
+        if(self.treeCursor<self.treeFirst){self.treeFirst=self.treeCursor;}
+        if(self.treeCursor>=self.treeFirst+self.rows){self.treeFirst=self.treeCursor-self.rows+1;}
+    }
+
+    fn BeginSearch(){
+        let f=self.queryField;
+        if(!f.focused || f.value!=self.search.query){
+            if(!field.Focus(f,self.search.query)){self.EndSearch();return;}
+        }
+        self.editing=true;self.replace=AllSelected(f);
+    }
+
+    fn QueryKey(code:int64,ctrl:bool,shift:bool,text:string)->bool{
+        let f=self.queryField;
+        var action="";
+        // WM_CHAR may arrive while Ctrl from the preceding shortcut is latched.
+        if(code==258 || (ctrl && code==86)){action="insert";}
+        else if(ctrl){
+            if(code==65){action="ctrl+a";}
+            else if(code==90){action="ctrl+z";if(shift){action="ctrl+shift+z";}}
+            else if(code==89){action="ctrl+y";}
+            else{return false;}
+        }else if(code==8){action="backspace";}
+        else if(code==46){action="delete";}
+        else{
+            if(code==36){action="home";}
+            else if(code==35){action="end";}
+            else if(code==37){action="left";}
+            else if(code==39){action="right";}
+            else{return false;}
+            if(shift){action="shift+"+action;}
+        }
+        let replace=self.replace;
+        self.BeginSearch();
+        if(!self.editing){return true;}
+        // Older hosts set replace directly after clicking the search box.
+        if(replace && !AllSelected(f)){field.Key(f,"ctrl+a");}
+        if(action=="insert"){field.Insert(f,text);}
+        else{field.Key(f,action);}
+        // A selection change must never restart the background metadata walk.
+        if(self.search.query!=f.value){self.Filter(f.value);}
+        self.replace=AllSelected(f);
+        return true;
+    }
+
+    fn Shortcut(code:int64,ctrl:bool,text:string)->bool{
+        return self.ShortcutModifiers(code,ctrl,false,text);
+    }
+
+    fn ShortcutModifiers(code:int64,ctrl:bool,shift:bool,text:string)->bool{
+        self.picked=false;self.inspect="";self.enlarge=false;self.external="";
+        if(!self.focused || code==0){return false;}
+        let s=self.search;
+        self.lastPath="";
+        if(ctrl && code==70){
+            self.Clear();
+            self.BeginSearch();
+            if(self.editing){field.Key(self.queryField,"ctrl+a");self.replace=AllSelected(self.queryField);}
+            return true;
+        }
+        if(self.folders && !ctrl){
+            if(code==27){self.folders=false;return true;}
+            if(code==13){
+                if(self.treeCursor<self.tree.Len()){self.Refresh(self.tree.Get(self.treeCursor as int32));}
+                return true;
+            }
+            if(code==8){self.folders=false;self.Parent();return true;}
+            if(code==38 || code==40 || code==36 || code==35 || code==33 || code==34){
+                var row=self.treeCursor;
+                if(code==38){row-=1;}
+                if(code==40){row+=1;}
+                if(code==36){row=0;}
+                if(code==35){row=self.tree.Len();}
+                if(code==33){row-=self.rows;}
+                if(code==34){row+=self.rows;}
+                self.FocusFolder(row);
+                return true;
+            }
+            return code==258 || (code>=32 && code<=111);
+        }
+        if(self.editing && self.QueryKey(code,ctrl,shift,text)){return true;}
+        if(ctrl && code!=258){return false;}
+        if(code==27){
+            if(self.editing || s.query!=""){
+                self.EndSearch();self.Filter("");
+            }else if(self.preview!="" || self.failed){self.Clear();}
+            else{s.active=-1;self.Clear();}
+            return true;
+        }
+        if(code==9 && self.editing){
+            self.EndSearch();
+            if(s.active<0 && s.index.Len()>0){self.SelectRow(s.first);}
+            return true;
+        }
+        if(!self.editing && code==70){self.FrameRow();return true;}
+        if(!self.editing && code==32){self.PreviewPicture();return true;}
+        if(self.single && !self.editing && (code==37 || code==39)){
+            self.TreeArrow(code==39,false);return true;
+        }
+        if(code==38 || code==40 || code==36 || code==35 || code==33 || code==34 ||
+           (self.mode!=0 && !self.editing && (code==37 || code==39))){
+            self.Move(code);
+            if(s.active>=0){self.EndSearch();}
+            return true;
+        }
+        if(code==13){
+            if(s.selected>=0 && s.selected<s.index.Len() && (s.active>=0 || self.editing)){
+                self.Choose(s.index.Get(s.selected as int32));
+            }
+            return true;
+        }
+        if(code==8){self.Parent();return true;}
+        // No plain Q/W/E/R/F, arrows or text forwarded to scene tools.
+        return code==258 || (code>=32 && code<=111) || (self.editing && code<256);
+    }
+
+    fn RowClick(v:gui.Ui,row:int64){
+        if(!self.SelectRow(row)){self.lastPath="";return;}
+        let item=self.entries.Get(self.search.active as int32);
+        let now=Time.NowMs();
+        let x=v.host.x;
+        let y=v.host.y;
+        var dx:int64=2;var dy:int64=2;
+        if(host.IsWindows()){
+            let metrics=Ptr.Resolve("user32.dll","GetSystemMetrics");
+            dx=Ptr.CallI32(metrics,36)/2;
+            dy=Ptr.CallI32(metrics,37)/2;
+        }
+        if(self.lastPath==item.path && now>=self.lastClick && now-self.lastClick<=host.DoubleClickMs() &&
+           x>=self.lastX-dx && x<=self.lastX+dx && y>=self.lastY-dy && y<=self.lastY+dy){
+            self.lastPath="";self.picked=false;
+            self.Choose(self.search.active);
+            return;
+        }
+        self.lastPath=item.path;self.lastClick=now;self.lastX=x;self.lastY=y;
+    }
+
+    fn Event(v:gui.Ui)->bool{
+        self.picked=false;self.inspect="";self.enlarge=false;self.external="";
+        if(self.prompt!=""){
+            if(v.key==27){self.CancelPrompt();self.repaint=true;return true;}
+            if(v.key==13){self.PromptSubmit();self.repaint=true;return true;}
+            if(v.key==513 || v.key==516 || v.key==519){
+                if(v.key==513 && v.target=="br:prompt-ok"){self.PromptSubmit();}
+                else if(v.key==513 && v.target=="br:prompt-cancel"){self.CancelPrompt();}
+                self.repaint=true;return true;
+            }
+            if(self.PromptKey(v.key,v.ctrl,pointer.Pressed(v,16),v.text)){self.repaint=true;return true;}
+            return true;
+        }
+        let id=v.target;
+        if(v.wheel!=0){
+            if(!id.StartsWith("br:")){return false;}
+            self.lastPath="";
+            let delta=v.wheel*3;
+            if(self.folders || id.StartsWith("br:tree")){self.treeFirst=Clamp(self.treeFirst-delta,self.tree.Len(),self.rows);}
+            else if(id.StartsWith("br:doc")){self.top=Clamp(self.top-delta,self.lines.Len(),self.rows);}
+            else if(v.ctrl){
+                if(self.single && v.wheel>0){self.preference=2;self.SwitchLayout(false);}
+                if(v.wheel>0){self.mode=Math.Imin(2,self.mode+1);}
+                else{self.mode=Math.Imax(0,self.mode-1);}
+            }
+            else if(self.mode==0){self.ScrollTo(self.search.first-delta);}
+            else{self.ScrollTo(self.search.first-v.wheel*self.columns);}
+            self.pending=-1;
+            self.repaint=true;
+            return true;
+        }
+        if(v.key==513 || v.key==516){
+            if(!id.StartsWith("br:")){self.Blur();return false;}
+            self.focused=true;self.repaint=true;
+            if(v.key==513 && (id=="br:search" || id=="br:reset")){
+                self.lastPath="";
+                let extend=self.editing && pointer.Pressed(v,16);
+                self.BeginSearch();
+                if(!self.editing){return true;}
+                if(id=="br:reset"){
+                    self.QueryKey(65,true,false,"");self.QueryKey(46,false,false,"");
+                }else{
+                    self.beforeAnchor=self.queryField.anchor;self.beforeCaret=self.queryField.caret;self.beforeScroll=self.queryField.scrollX;
+                    self.QueryClick(v,extend);
+                }
+                return true;
+            }
+            self.EndSearch();
+            if(v.key==516){
+                self.lastPath="";
+                if(id.StartsWith("br:row:")){self.SelectRow(ParseI32(id.Substr(7,id.Len()-7)));}
+                return true;
+            }
+            if(id.StartsWith("br:row:")){
+                self.RowClick(v,ParseI32(id.Substr(7,id.Len()-7)));
+                return true;
+            }
+            self.lastPath="";
+            if(id=="br:reveal"){self.FrameRow();return true;}
+            if(id=="br:one"){
+                if(self.single){self.preference=2;}else{self.preference=1;}
+                self.SwitchLayout(self.single==false);
+                return true;
+            }
+            if(self.single && id.StartsWith("br:fold:")){
+                let row=ParseI32(id.Substr(8,id.Len()-8));
+                if(row>=0 && row<self.search.index.Len()){
+                    let index=self.search.index.Get(row);
+                    let item=self.entries.Get(index as int32);
+                    if(item.folder){self.Fold(item);}
+                }
+                return true;
+            }
+            if(id=="br:folders"){
+                self.folders=!self.folders;
+                var i:int32=0;
+                while(i<self.tree.Len() && self.tree.Get(i)!=self.path){i+=1;}
+                self.FocusFolder(i);
+                return true;
+            }
+            if(id=="br:list"){self.mode=0;}
+            if(id=="br:grid"){self.mode=1;}
+            if(id=="br:large"){self.mode=2;}
+            if(id=="br:up"){self.Parent();}
+            if(id=="br:refresh"){self.Reload();}
+            if(id=="br:doc-close"){self.Clear();}
+            if(id=="br:copyguid"){return true;}
+            if(id=="br:applyguid"){return true;}
+            if(id=="br:panel"){self.search.active=-1;self.Clear();}
+            if(id.StartsWith("br:tree:")){
+                let i=ParseI32(id.Substr(8,id.Len()-8));
+                if(i>=0 && i<self.tree.Len()){self.Refresh(self.tree.Get(i));}
+            }
+            if(id.StartsWith("br:path:")){
+                let depth=ParseI32(id.Substr(8,id.Len()-8));
+                let parts=self.path.Split("/");
+                if(depth>=0 && depth<=parts.Len()){
+                    var i:int32=0;
+                    var prefix="";
+                    while(i<depth){prefix=Join(prefix,parts.Get(i));i+=1;}
+                    if(prefix!=self.path){self.Refresh(prefix);}
+                }
+            }
+            return true;
+        }
+        if(!self.editing && self.focused && v.key==113 && !v.ctrl && !pointer.Pressed(v,16)){
+            if(self.BeginRename()){self.repaint=true;return true;}
+        }
+        if(!self.editing && self.focused && v.ctrl && v.key==77 && pointer.Pressed(v,16)){
+            if(self.BeginMove()){self.repaint=true;return true;}
+        }
+        var text=v.text;
+        if(self.focused && self.editing && v.ctrl && v.key==86){text=gui.paste();}
+        let shift=self.focused && self.editing && ((v.key>=35 && v.key<=39) || (v.ctrl && v.key==90)) && pointer.Pressed(v,16);
+        if(self.ShortcutModifiers(v.key,v.ctrl,shift,text)){self.repaint=true;return true;}
+        return false;
+    }
+
+    fn Navigation(v:gui.Ui,zh:bool,w:int64,y:int64,h:int64){
+        gui.box(v,0,y,w,h,0x252525);
+        gui.hit(v,"br:tree",0,y,w,h);
+        gui.box(v,0,y,w,30,0x2b2b2b);
+        if(self.failed){
+            gui.label(v,12,y+3,w-16,lang.Pick(zh,"无法打开或预览","Preview unavailable"),0xf9b574,0x2b2b2b);
+        }else{
+            gui.label(v,12,y+3,w-16,lang.Pick(zh,"目录","Folders"),0xbcbcbc,0x2b2b2b);
+        }
+        self.treeFirst=Clamp(self.treeFirst,self.tree.Len(),self.rows);
+        var i=self.treeFirst;
+        while(i<self.tree.Len() && i<self.treeFirst+self.rows){
+            let path=self.tree.Get(i as int32);
+            let top=y+32+(i-self.treeFirst)*24;
+            var bg:int64=0x252525;
+            if((self.folders && i==self.treeCursor) || (!self.folders && path==self.path)){
+                bg=0x414141;
+                if(self.focused){bg=0x2c455d;}
+                gui.box(v,0,top,w,24,bg);
+                gui.box(v,0,top,2,24,0x489ce8);
+            }
+            var title=lang.Pick(zh,"项目","Project");
+            var x:int64=21;
+            if(path!=""){
+                x+=Math.Imin(5,path.Split("/").Len())*13;
+                title=Leaf(path);
+                gui.box(v,x-21,top,1,24,0x444444);
+                gui.box(v,x-21,top+12,6,1,0x444444);
+            }
+            if(path=="" || self.path.StartsWith(path+"/")){
+                gui.tri(v,x-13,top+10,x-5,top+10,x-9,top+15,0xafb7be);
+            }
+            icons.Draw(v,x,top+4,16,"folder");
+            gui.label(v,x+22,top,w-x-30,title,0xe0e0e0,bg);
+            gui.hit(v,"br:tree:"+ToString(i),0,top,w,24);
+            i+=1;
+        }
+        Strip(v,w,y+32,self.rows,self.treeFirst,self.tree.Len());
+    }
+
+    fn DrawIcon(v:gui.Ui,index:int64,item:Item,x:int64,y:int64,side:int64){
+        let pos=self.Thumbnail(index,item);
+        if(pos<0 || self.thumbs.Get(pos).tex.width<=0){
+            FileSymbol(v,x,y,side,item);
+            return;
+        }
+        let tex=self.thumbs.Get(pos).tex;
+        let edge=Math.Imax(tex.width,tex.height);
+        let width=Math.Imax(1,side*tex.width/edge);
+        let height=Math.Imax(1,side*tex.height/edge);
+        let left=x+(side-width)/2;
+        let top=y+(side-height)/2;
+        // Alpha is blended over a checker only inside the fitted image bounds.
+        let cell=Math.Imax(5,side/10);
+        gui.box(v,left,top,width,height,0x424242);
+        var dy:int64=0;
+        while(dy<height){
+            var dx=dy/cell%2*cell;
+            while(dx<width){
+                gui.box(v,left+dx,top+dy,Math.Imin(cell,width-dx),Math.Imin(cell,height-dy),0x585858);
+                dx+=2*cell;
+            }
+            dy+=cell;
+        }
+        let pixelArt=item.name.ToLower().EndsWith(".texture.json");
+        gui.regions_begin(v,tex,pixelArt==true);
+        gui.region(v,tex,0,0,tex.width,tex.height,left,top,width,height);
+        gui.regions_end(v);
+    }
+
+    fn Files(v:gui.Ui,zh:bool,x:int64,y:int64,w:int64,h:int64){
+        let s=self.search;
+        let count=s.index.Len();
+        var cellHeight:int64=24;
+        var cellWidth=w;
+        let columns=self.columns;
+        let lines=self.linesVisible;
+        if(self.mode==0 || h<88){
+            self.mode=0;self.columns=1;self.linesVisible=self.rows;
+        }else{
+            var desired:int64=136;
+            if(self.mode==2){desired=184;}
+            cellHeight=Math.Imin(h,desired);
+            if(self.mode==1){cellHeight=Math.Imin(cellHeight,58+(h-58)*3/4);}
+            self.columns=Math.Imax(1,(w-10)/desired);
+            cellWidth=Math.Imin(desired+28,(w-10)/self.columns);
+            self.linesVisible=h/cellHeight;
+        }
+        if(columns!=self.columns || lines!=self.linesVisible){self.Reveal();}
+        else{self.ScrollTo(s.first);}
+        var i=s.first;
+        while(i<count && i<s.first+self.Capacity()){
+            let index=s.index.Get(i as int32);
+            let item=self.entries.Get(index as int32);
+            let top=y+(i-s.first)/self.columns*cellHeight;
+            let left=x+(i-s.first)%self.columns*cellWidth;
+            var bg:int64=0x222222;
+            if(index==s.active || (self.editing && i==s.selected)){
+                bg=0x414141;
+                if(self.focused){bg=0x17568b;}
+            }
+            if(self.mode==0){
+                gui.box(v,x,top,w,24,bg);
+                var right=x+w-11;
+                if(w>=180){right-=Amount(v,item,x+w-17,top,w<370)+11;}
+                var icon=x+10;
+                if(self.single && s.query==""){
+                    let depth=item.path.Split("/").Len()-1;
+                    let step=Math.Imin(15,Math.Imax(0,(right-x-94)/Math.Imax(1,depth)));
+                    icon=x+22+depth*step;
+                    if(item.folder){
+                        if(self.Branch(item.path)>=0){
+                            gui.tri(v,icon-16,top+9,icon-6,top+9,icon-11,top+15,0xd3d3d3);
+                        }else{
+                            gui.tri(v,icon-13,top+7,icon-13,top+17,icon-7,top+12,0xd3d3d3);
+                        }
+                    }
+                }
+                var side:int64=20;
+                if(self.single){side=18;}
+                self.DrawIcon(v,index,item,icon,top+(24-side)/2,side);
+                let width=Math.Imax(1,right-icon-side-6);
+                var name=item.name;
+                if(w<370 || self.single){name=GridCaption(v,item,width);}
+                gui.label(v,icon+side+6,top,width,name,0xe0e0e0,bg);
+                gui.hit(v,"br:row:"+ToString(i),left,top,cellWidth,cellHeight);
+                if(self.single && item.folder && s.query==""){gui.hit(v,"br:fold:"+ToString(i),icon-21,top,20,24);}
+            }else{
+                gui.box(v,left+3,top+2,cellWidth-6,cellHeight-4,bg);
+                let side=Math.Imin(cellHeight-58,cellWidth-12);
+                self.DrawIcon(v,index,item,left+(cellWidth-side)/2,top+5,side);
+                let label=GridCaption(v,item,cellWidth-14);
+                let width=Math.Imin(cellWidth-14,Extent(v,label)+2);
+                gui.label(v,left+(cellWidth-width)/2,top+cellHeight-51,width,label,0xe0e0e0,bg);
+                Amount(v,item,left+(cellWidth+109)/2,top+cellHeight-26,false);
+                gui.hit(v,"br:row:"+ToString(i),left,top,cellWidth,cellHeight);
+            }
+            i+=1;
+        }
+        if(count==0){
+            var message=lang.Pick(zh,"列表为空","No items");
+            if(s.query!=""){message=lang.Pick(zh,"没有匹配项","No matches");}
+            if(self.more){message=lang.Pick(zh,"正在搜索…","Searching…");}
+            else if(self.truncated || self.partial){message=lang.Pick(zh,"结果不完整","Incomplete results");}
+            gui.label(v,x+13,y+1,w-27,message,0xaaaaaa,0x222222);
+        }
+        let total=(count+self.columns-1)/self.columns;
+        if(total>self.linesVisible){
+            let track=cellHeight*self.linesVisible;
+            let thumb=Math.Imax(12,track*self.linesVisible/total);
+            gui.box(v,x+w-6,y+s.first/self.columns*(track-thumb)/(total-self.linesVisible),4,thumb,0x686868);
+        }
+    }
+
+    fn Document(v:gui.Ui,zh:bool,x:int64,y:int64,w:int64,h:int64){
+        gui.box(v,x,y,w,h,0x1c1c1c);
+        gui.hit(v,"br:doc",x,y,w,h);
+        gui.label(v,x+12,y+3,w-50,lang.Pick(zh,"[只读] ","[Read-only] ")+self.preview,0x9ed0f6,0x1c1c1c);
+        gui.button(v,"br:doc-close",x+w-33,y,33,"×",0xdddddd,0x1c1c1c);
+        self.top=Clamp(self.top,self.lines.Len(),self.rows);
+        var i=self.top;
+        while(i<self.top+self.rows && i<self.lines.Len()){
+            let top=y+32+(i-self.top)*24;
+            gui.label(v,x+9,top,40,ToString(i+1),0x808080,0x1c1c1c);
+            let line=self.lines.Get(i as int32);
+            var text=line;
+            if(text.Len()>240){text=text.Substr(0,240)+"…";}
+            gui.label(v,x+53,top,w-64,text,0xdfdfdf,0x1c1c1c);
+            i+=1;
+        }
+        Strip(v,x+w,y+32,self.rows,self.top,self.lines.Len());
+    }
+
+    // Only the current path can be navigated. Route by depth, not arbitrary text.
+    // Keep the leaf and as many ancestors as will fit beside the search field.
+    fn Crumbs(v:gui.Ui,zh:bool,x:int64,y:int64,w:int64){
+        if(w<17){return;}
+        let titles:List<string> = List.New();
+        titles.Push(lang.Pick(zh,"项目","Project"));
+        if(self.path!=""){
+            let parts=self.path.Split("/");
+            var i:int32=0;
+            while(i<parts.Len()){titles.Push(parts.Get(i));i+=1;}
+        }
+        let widths:List<int64> = List.New();
+        var total:int64=0;
+        var i:int32=0;
+        while(i<titles.Len()){
+            let width=Extent(v,titles.Get(i))+12;
+            widths.Push(width);total+=width+12;
+            i+=1;
+        }
+        var start:int32=0;
+        while(start+1<titles.Len() && (total-12>w || (start>0 && total+8>w))){
+            total-=widths.Get(start)+12;
+            start+=1;
+        }
+        var left=x;
+        if(start>0 && w>=46){
+            gui.label(v,left,y+3,20,"…",0xacacac,0x2b2b2b);
+            gui.hit(v,"br:path:0",left,y,20,30);
+            left+=20;
+        }
+        i=start;
+        while(i<titles.Len()){
+            let width=Math.Imin(widths.Get(i),x+w-left);
+            var color:int64=0xb8bdc2;
+            if(i+1==titles.Len()){color=0xf2f2f2;}
+            gui.label(v,left+4,y+3,width-5,titles.Get(i),color,0x2b2b2b);
+            gui.hit(v,"br:path:"+ToString(i),left,y,width,30);
+            left+=width;
+            if(i+1<titles.Len()){
+                gui.line(v,left+2,y+11,left+6,y+15,0x9b9b9b);
+                gui.line(v,left+6,y+15,left+2,y+19,0x9b9b9b);
+                left+=12;
+            }
+            i+=1;
+        }
+    }
+
+    fn Modes(v:gui.Ui,x:int64,y:int64){
+        gui.box(v,x,y+3,84,24,0x202020);
+        gui.box(v,x+self.mode*28,y+3,28,24,0x315a7c);
+        gui.hit(v,"br:list",x,y,28,30);
+        gui.hit(v,"br:grid",x+28,y,28,30);
+        gui.hit(v,"br:large",x+56,y,28,30);
+        var i:int64=0;
+        while(i<3){
+            gui.box(v,x+6,y+9+i*5,3,2,0xd5dce0);
+            gui.box(v,x+11,y+9+i*5,11,2,0xd5dce0);
+            var j:int64=0;
+            while(j<3){
+                gui.box(v,x+35+j*5,y+8+i*5,4,4,0xd5dce0);
+                if(i<2 && j<2){gui.box(v,x+63+j*8,y+8+i*8,6,6,0xd5dce0);}
+                j+=1;
+            }
+            i+=1;
+        }
+    }
+
+    fn Location(v:gui.Ui,zh:bool,x:int64,y:int64,w:int64){
+        var width=w;
+        if(self.partial || self.failed){
+            width-=22;
+            var note="…";
+            if(self.failed){note="!";}
+            gui.label(v,x+width,y+3,19,note,0xffbe82,0x2b2b2b);
+        }
+        self.Crumbs(v,zh,x,y,width);
+    }
+
+    // Cache one width at each scalar boundary. GDI counts UTF-16 units, so
+    // never measure between the two halves of a supplementary character.
+    fn QueryWidths(v:gui.Ui){
+        let text=self.search.query;let widths=self.queryWidths;
+        if(self.queryText==text && self.queryFace==v.host.typeface && widths.Len()==text.Len()+1){return;}
+        self.queryText=text;self.queryFace=v.host.typeface;
+        widths.Clear();widths.Push(0);
+        if(text==""){return;}
+        if(!host.IsWindows()){
+            var i0:int32=0;var w0:int64=0;
+            while(i0<text.Len()){w0+=8;widths.Push(w0);i0+=1;}
+            return;
+        }
+        let raw=gui.to_utf16(text);let size=Ptr.Alloc(8);
+        let measure=Ptr.Resolve("gdi32.dll","GetTextExtentPoint32W");
+        var units:int64=0;var width:int64=0;var i:int32=0;var total:int64=0;
+        if(!Ptr.IsNull(raw)){total=Ptr.CallI32(K("lstrlenW"),raw);}
+        while(i<text.Len()){
+            // The replay backend has no font DC. Keep a bounded estimate there.
+            var next=width+8;
+            if(units<total && !Ptr.IsNull(size) && !Ptr.IsNull(v.host.text_dc)){
+                let high=Ptr.LoadU8(Ptr.Add(raw,units*2+1));
+                units+=1;
+                if(high>=216 && high<=219 && units<total){units+=1;}
+                if(Ptr.CallI32(measure,v.host.text_dc,raw,units,size)!=0){
+                    next=Math.Imax(width,Ptr.LoadI32(size));
+                }
+            }
+            width=next;widths.Push(width);i+=1;
+        }
+        if(!Ptr.IsNull(raw)){Ptr.Free(raw);}
+        if(!Ptr.IsNull(size)){Ptr.Free(size);}
+    }
+
+    // Clip on complete characters so drawing the search never changes the
+    // surrounding dock's clip rectangle. Positions use the same advances as hits.
+    fn QueryWindow(room:int64){
+        let f=self.queryField;let widths=self.queryWidths;let last=widths.Len()-1;
+        if(widths.Len()==0 || (self.editing && (f.caret<0 || f.caret>=widths.Len()))){
+            self.queryStart=0;self.queryEnd=0;return;
+        }
+        let available=Math.Imax(0,room-2);
+        var first:int32=0;
+        if(self.editing){
+            let caret=widths.Get(f.caret as int32);
+            let maxScroll=Math.Imax(0,widths.Get(last)-available);
+            let scroll=Math.Imax(caret-available,Math.Imin(caret,Math.Imin(f.scrollX,maxScroll)));
+            while(first<f.caret && widths.Get(first)<scroll){first+=1;}
+            f.scrollX=widths.Get(first);
+        }
+        self.queryStart=first;self.queryEnd=first;
+        while(self.queryEnd<last && widths.Get(self.queryEnd+1)-widths.Get(first)<=available){self.queryEnd+=1;}
+    }
+
+    // Only the workspace takes capture. A standalone browser can route ordinary
+    // clicks without opting in to drag samples or owning the desktop pointer.
+    fn StartQueryDrag(v:gui.Ui){
+        if(!self.editing || !self.focused || v.target!="br:search" || v.key!=513 ||
+            !pointer.Foreground(v) || !pointer.Pressed(v,1) || pointer.Owns(v)){return;}
+        pointer.Capture(v);
+        if(!pointer.Owns(v)){return;}
+        self.queryDrag=true;self.queryW=v.width;self.queryH=v.height;
+        gui.drag_samples(v,true);
+    }
+
+    fn QueryDrag(v:gui.Ui){
+        if(!self.queryDrag){return;}
+        let f=self.queryField;
+        let abort=v.close || !self.focused || !self.editing || v.key==27 || v.key==516 ||
+            !pointer.Owns(v) || !pointer.Foreground(v) || (v.key==0 && !pointer.Pressed(v,1)) ||
+            v.width!=self.queryW || v.height!=self.queryH || self.queryText!=f.value;
+        if(!abort && v.key!=512 && v.key!=514){return;}
+        if(abort){
+            if(f.focused && self.queryText==f.value){
+                field.Select(f,self.beforeAnchor,self.beforeCaret);f.scrollX=self.beforeScroll;
+                self.replace=AllSelected(f);
+            }
+        }else{self.QueryClick(v,true);}
+        self.repaint=true;
+        if(abort || v.key==514){
+            self.queryDrag=false;gui.drag_samples(v,false);
+            if(pointer.Owns(v)){pointer.Release(v);}
+        }
+    }
+
+    fn QueryClick(v:gui.Ui,extend:bool){
+        let f=self.queryField;
+        if(self.queryText!=f.value || self.queryWidths.Len()!=f.value.Len()+1){return;}
+        let widths=self.queryWidths;
+        var i=self.queryStart;
+        let x=v.host.x-self.queryX+widths.Get(i);
+        var end=self.queryEnd;
+        if(self.queryDrag){i=0;end=widths.Len()-1;}
+        while(i<end && x*2>=widths.Get(i)+widths.Get(i+1)){i+=1;}
+        var anchor:int64=i;
+        if(extend){anchor=f.anchor;}
+        field.Select(f,anchor,i);self.replace=AllSelected(f);
+    }
+
+    fn QuerySegment(v:gui.Ui,x:int64,y:int64,start:int32,stop:int32,fill:int64){
+        if(stop<=start){return;}
+        let widths=self.queryWidths;
+        let w=widths.Get(stop)-widths.Get(start);
+        gui.label(v,x+widths.Get(start),y,w,self.queryText.Substr(start,stop-start),0xeeeeee,fill);
+    }
+
+    fn SearchBox(v:gui.Ui,zh:bool,sx:int64,y:int64,sw:int64){
+        let color:int64=0x191919;
+        var room=sw-38;
+        if(self.search.query==""){room=sw-17;}
+        var outline:int64=0x2b2b2b;
+        if(self.editing){
+            self.BeginSearch();
+            outline=0x3794e8;
+            chrome.Fill(v,sx,y+2,sw-5,26,7,outline,0x2b2b2b,false);
+        }
+        chrome.Fill(v,sx+1,y+3,sw-7,24,6,color,outline,false);
+        self.QueryWidths(v);self.QueryWindow(room);
+        self.queryX=sx+7+v.origin_x;
+        if(!self.editing && self.search.query==""){
+            var hint=lang.Pick(zh,"搜索 (Ctrl+F)","Search (Ctrl+F)");
+            if(room<123){hint=lang.Pick(zh,"搜索","Search");}
+            gui.label(v,sx+7,y+3,room,hint,0xa8a8a8,color);
+        }else{
+            let start=self.queryStart;let stop=self.queryEnd;let f=self.queryField;
+            let x=sx+7-self.queryWidths.Get(start);
+            var lo=start;var hi=start;
+            if(self.editing){
+                let from=Math.Imax(start,Math.Imin(f.anchor,f.caret));
+                let to=Math.Imin(stop,Math.Imax(f.anchor,f.caret));
+                if(to>from){lo=from as int32;hi=to as int32;}
+            }
+            self.QuerySegment(v,x,y+3,start,lo,color);
+            self.QuerySegment(v,x,y+3,lo,hi,0x265486);
+            self.QuerySegment(v,x,y+3,hi,stop,color);
+            if(self.editing){gui.box(v,x+self.queryWidths.Get(f.caret as int32),y+6,2,18,0x86cdff);}
+        }
+        gui.hit(v,"br:search",sx,y,sw-5,30);
+        if(self.search.query!=""){
+            gui.label(v,sx+sw-25,y+3,18,"×",0xcccccc,color);
+            gui.hit(v,"br:reset",sx+sw-30,y+3,25,24);
+        }
+    }
+
+    fn TreeButton(v:gui.Ui,x:int64,y:int64){
+        gui.hit(v,"br:one",x,y,28,30);
+        if(self.single){gui.box(v,x+1,y+3,26,24,0x315a7c);}
+        gui.box(v,x+6,y+8,6,4,0xd4d8dc);
+        gui.box(v,x+8,y+12,1,10,0xa1a6aa);
+        gui.box(v,x+8,y+15,4,1,0xa1a6aa);
+        gui.box(v,x+8,y+21,4,1,0xa1a6aa);
+        gui.box(v,x+13,y+13,9,4,0xd4d8dc);
+        gui.box(v,x+13,y+19,9,4,0xd4d8dc);
+    }
+
+    fn Header(v:gui.Ui,zh:bool,x:int64,y:int64,w:int64){
+        Actions(v,x,y,w);
+        let sw=Math.Imin(245,Math.Imax(90,w/3));
+        let sx=x+w-sw;
+        self.TreeButton(v,x+58,y);
+        var width=w-sw-96;
+        if(w>=360){self.Modes(v,sx-90,y);width-=92;}
+        self.Location(v,zh,x+90,y,width);
+        self.SearchBox(v,zh,sx,y,sw);
+    }
+
+    // A narrow tree and a narrow list would both lose their labels. Switch
+    // between them instead, without changing the search or virtual file offset.
+    fn Compact(v:gui.Ui,zh:bool,w:int64,y:int64,h:int64){
+        self.rows=(h-62)/24;
+        Actions(v,0,y,w);
+        self.Location(v,zh,62,y,w-126);
+        self.TreeButton(v,w-61,y);
+        if(self.folders){gui.box(v,w-30,y+3,26,24,0x315a7c);}
+        icons.Draw(v,w-25,y+7,16,"folder");
+        gui.hit(v,"br:folders",w-32,y,32,30);
+        if(self.folders){
+            self.Navigation(v,zh,w,y+30,h-30);
+            return;
+        }
+        gui.box(v,0,y+30,w,30,0x2b2b2b);
+        self.Modes(v,4,y+30);
+        self.SearchBox(v,zh,92,y+30,w-92);
+        self.Files(v,zh,0,y+62,w,h-62);
+    }
+
+    fn GuidBar(v:gui.Ui,zh:bool,x:int64,y:int64,w:int64){
+        gui.box(v,x,y,w,24,0x2b2b2b);
+        let path=self.SelectedPath();
+        let model=self.guid!="" && self.guidPath==path && SceneModelPath(path);
+        if(model){
+            gui.label(v,x+6,y,w-118,"GUID "+self.guid,0x9ed0f6,0x2b2b2b);
+            gui.box(v,x+w-106,y+3,48,18,0x3b3b3b);
+            gui.label(v,x+w-100,y+2,44,lang.Pick(zh,"应用","Apply"),0xe6e6e6,0x3b3b3b);
+            gui.hit(v,"br:applyguid",x+w-108,y,52,24);
+        }else{
+            gui.label(v,x+6,y,w-66,"GUID "+self.guid,0x9ed0f6,0x2b2b2b);
+        }
+        gui.box(v,x+w-54,y+3,48,18,0x3b3b3b);
+        gui.label(v,x+w-48,y+2,44,lang.Pick(zh,"复制","Copy"),0xe6e6e6,0x3b3b3b);
+        gui.hit(v,"br:copyguid",x+w-56,y,52,24);
+    }
+
+    pub fn DrawArea(v:gui.Ui,zh:bool,right:int64,y:int64,bottom:int64){
+        self.frame+=1;self.pending=-1;
+        let w=right-4;
+        let height=bottom-y-v.origin_y;
+        if(w<180 || height<56){return;}
+        self.rows=(height-32)/24;
+        gui.box(v,0,y,w,height,0x222222);
+        gui.hit(v,"br:panel",0,y,w,height);
+        self.RefreshGuid();
+        if(self.prompt!=""){
+            gui.box(v,0,y,w,54,0x2b2b2b);
+            var title=lang.Pick(zh,"重命名","Rename");
+            if(self.prompt=="move"){title=lang.Pick(zh,"移动到","Move to");}
+            gui.label(v,8,y+3,w-16,title,0xe6e6e6,0x2b2b2b);
+            gui.box(v,8,y+25,w-16,24,0x171717);
+            gui.label(v,14,y+25,w-84,field.Display(self.promptField)+"|",0xffffff,0x171717);
+            gui.box(v,w-68,y+26,60,22,0x3b5c7a);
+            gui.label(v,w-60,y+25,54,lang.Pick(zh,"确定","OK"),0xffffff,0x3b5c7a);
+            gui.hit(v,"br:prompt-ok",w-68,y+24,60,24);
+            return;
+        }
+        if(self.single){
+            if(self.preview!=""){self.Document(v,zh,0,y,w,height);return;}
+            Actions(v,0,y,w);
+            self.TreeButton(v,58,y);
+            var start:int64=89;
+            if(self.failed || self.partial || self.more || self.truncated){
+                var status="…";
+                if(self.failed){status="!";}
+                gui.label(v,start,y+3,17,status,0xffbe82,0x2b2b2b);
+                start+=18;
+            }
+            self.SearchBox(v,zh,start,y,w-start);
+            var contentHeight=height-32;
+            if(self.search.query!="" && contentHeight>=48){
+                contentHeight-=24;self.rows=contentHeight/24;
+                let top=y+32+contentHeight;
+                let path=self.ActivePath();
+                var text=ToString(self.search.index.Len())+lang.Pick(zh," 项"," results");
+                if(path!=""){
+                    text=path;
+                    gui.hit(v,"br:reveal",0,top,w,24);
+                    gui.label(v,w-23,top,20,"F",0x8cc8f3,0x2b2b2b);
+                }
+                if(self.more){text="… "+text;}
+                else if(self.truncated || self.partial){text=lang.Pick(zh,"部分 · ","Partial · ")+text;}
+                gui.box(v,0,top,w-24,24,0x2b2b2b);
+                gui.label(v,6,top,w-32,text,0xbababa,0x2b2b2b);
+            }
+            if(self.guid!="" && contentHeight>=72){
+                contentHeight-=24;self.rows=contentHeight/24;
+                self.Files(v,zh,0,y+32,w,contentHeight);
+                self.GuidBar(v,zh,0,y+32+contentHeight,w);
+            }else{self.Files(v,zh,0,y+32,w,contentHeight);}
+            return;
+        }
+        if(w<512){
+            if(self.preview!=""){self.Document(v,zh,0,y,w,height);return;}
+            if(height>=86){self.Compact(v,zh,w,y,height);return;}
+            self.folders=false;
+            self.Header(v,zh,0,y,w);
+            self.Files(v,zh,0,y+32,w,height-32);
+            return;
+        }
+        self.folders=false;
+        let treeWidth=Math.Imin(Math.Imax(221,w/8),Math.Imax(112,w/5));
+        self.Navigation(v,zh,treeWidth,y,height);
+        let x=treeWidth+2;
+        var content=w-x;
+        var doc:int64=0;
+        if(self.preview!=""){
+            doc=(w-x)/2;
+            if(content<550){doc=content;}
+            content-=doc;
+            self.Document(v,zh,w-doc,y,doc,height);
+        }
+        if(content<1){return;}
+        self.Header(v,zh,x,y,content);
+        if(self.guid!="" && height-32>=72){
+            let listHeight=height-56;
+            self.Files(v,zh,x,y+32,content,listHeight);
+            self.GuidBar(v,zh,x,y+32+listHeight,content);
+        }else{self.Files(v,zh,x,y+32,content,height-32);}
+    }
+
+    fn AdvanceInventory()->bool{
+        if(!self.more){return false;}
+        let before=self.entries.Len();
+        self.LookupBatch(Time.NowMs());
+        return !self.more || self.entries.Len()!=before;
+    }
 }
 pub fn View()->View {
     return new View{
+        repaint:false,
         single:false,preference:0,priorMode:0,watch:0,expanded:List.New(),
         inspect:"",enlarge:false,routeExternal:false,external:"",folders:false,treeCursor:0,mode:0,columns:1,linesVisible:5,
         thumbs:List.New(),frame:0,pending:-1,
@@ -97,7 +2234,7 @@ pub fn View()->View {
         queryDrag:false,queryW:0,queryH:0,beforeAnchor:0,beforeCaret:0,beforeScroll:0,
         preview:"",lines:List.New(),top:0,failed:false,
         guid:"",guidPath:"",
-        prompt:"",promptFrom:"",promptField:field.Create(240),
+        prompt:"",promptFrom:"",promptField:field.Create(4096),
         refactorAction:"",refactorFrom:"",refactorTo:""
     };
 }
@@ -116,7 +2253,7 @@ fn Up(path:string)->string{
     return path.Substr(0,n);
 }
 pub fn Allowed(name:string)->bool{
-    if(name=="" || name.Trim()!=name || name.StartsWith(".") || name.EndsWith(".") ||
+    if(name=="" || limits.Units(name)>255 || name.Trim()!=name || name.StartsWith(".") || name.EndsWith(".") ||
        name.IndexOf("..")>=0 || name.IndexOf(":")>=0 || name.IndexOf("/")>=0 ||
        name.IndexOf("\\")>=0 || name.IndexOf("\"")>=0 || name.IndexOf("*")>=0 ||
        name.IndexOf("?")>=0 || name.IndexOf("|")>=0 || name.IndexOf("<")>=0 || name.IndexOf(">")>=0 ||
@@ -134,7 +2271,7 @@ fn Manifest(name:string)->bool{
 }
 pub fn Directory(path:string)->bool {
     if(path==""){return true;}
-    if(path.Len()>240){return false;}
+    if(!limits.Fits(path,0)){return false;}
     let parts=path.Split("/");
     if(parts.Len()>16 || !First(parts.Get(0))){return false;}
     var i:int32=0;
@@ -149,11 +2286,7 @@ fn Full(b:View,part:string)->string{
     if(!host.IsWindows()){return b.root+"/"+part;}
     return b.root+"\\"+part.Replace("/","\\");
 }
-fn Release(pins:List<ptr>){
-    if(!host.IsWindows()){pins.Clear();return;}
-    while(pins.Len()>0){Ptr.CallI32(K("CloseHandle"),pins.Pop());}
-}
-fn Pin(path:string,folder:bool,pins:List<ptr>)->bool{
+fn Pin(path:string,folder:bool,pins:Pins)->bool{
     if(!host.IsWindows()){
         if(folder){return host.DirExists(path);}
         return host.Exists(path) && !host.DirExists(path);
@@ -162,11 +2295,11 @@ fn Pin(path:string,folder:bool,pins:List<ptr>)->bool{
     var access:int64=-2147483648;
     var sharing:int64=1;
     if(folder){mode=35651584;access=128;sharing=3;}
-    let name=gui.to_utf16(path);
+    let name=gui.to_utf16(limits.Local(path));
     let h=Ptr.CallPtr(K("CreateFileW"),name,access,sharing,0,3,mode,0);
     Ptr.Free(name);
     if(Ptr.CallI32(K("GetFileType"),h)!=1){return false;}
-    pins.Push(h);
+    pins.Keep(h);
     let stat=Ptr.Alloc(56);
     let got=Ptr.CallI32(K("GetFileInformationByHandle"),h,stat)!=0;
     let attrs=Ptr.LoadI32(stat);
@@ -174,9 +2307,21 @@ fn Pin(path:string,folder:bool,pins:List<ptr>)->bool{
     Ptr.Free(stat);
     return ok;
 }
-fn LockPath(b:View,dir:string,pins:List<ptr>)->bool {
+fn LockPath(b:View,dir:string,pins:Pins)->bool {
     if(!Directory(dir) || !host.Safe(b.root)){return false;}
-    if(!host.IsWindows()){return host.DirExists(Full(b,dir));}
+    if(!host.IsWindows()){
+        var part=b.root;
+        if(host.LStatKind(part)!="dir"){return false;}
+        if(dir==""){return true;}
+        let components=dir.Split("/");
+        var index:int32=0;
+        while(index<components.Len()){
+            part+="/"+components.Get(index);
+            if(host.LStatKind(part)!="dir"){return false;}
+            index+=1;
+        }
+        return true;
+    }
     let path=Full(b,dir);
     var i:int32=3;
     while(i<path.Len()){
@@ -184,104 +2329,6 @@ fn LockPath(b:View,dir:string,pins:List<ptr>)->bool {
         i+=1;
     }
     return Pin(path,true,pins);
-}
-
-fn Add(b:View,item:Item){b.entries.Push(item);b.labels.Push(item.name);}
-fn Folder(b:View,name:string){
-    if(!host.IsWindows()){
-        if(!host.Safe(Full(b,name)) || !host.DirExists(Full(b,name))){return;}
-        b.tree.Push(name);
-        if(b.path==""){Add(b,Entry(name,name,true,0));}
-        if(!b.path.StartsWith(name+"/")){return;}
-        let parts=b.path.Split("/");
-        var prefix=name;
-        var i:int32=1;
-        while(i<parts.Len()){prefix=Join(prefix,parts.Get(i));b.tree.Push(prefix);i+=1;}
-        return;
-    }
-    if(!host.Safe(Full(b,name))){return;}
-    let path=gui.to_utf16(Full(b,name));
-    let attrs=Ptr.CallI32(K("GetFileAttributesW"),path);
-    Ptr.Free(path);
-    if(attrs<0 || attrs/16%2==0 || attrs/1024%2!=0){return;}
-    b.tree.Push(name);
-    if(b.path==""){Add(b,Entry(name,name,true,0));}
-    if(!b.path.StartsWith(name+"/")){return;}
-    let parts=b.path.Split("/");
-    var prefix=name;
-    var i:int32=1;
-    while(i<parts.Len()){
-        prefix=Join(prefix,parts.Get(i));
-        b.tree.Push(prefix);
-        i+=1;
-    }
-}
-// WIN32_FIND_DATAW: DWORD attributes, three FILETIMEs, size high/low,
-// reserved fields, then WCHAR cFileName[260]. Never descend into a result.
-fn Enumerate(b:View) {
-    if(!host.IsWindows()){
-        let rows=host.ListDir(Full(b,b.path));
-        var i:int32=0;
-        while(i<rows.Len()){
-            let cols=rows.Get(i).Split("\t");
-            if(cols.Len()==3){
-                let dir=cols.Get(0)=="1";
-                var size:int64=0;
-                let name=cols.Get(2);
-                if(!dir){size=ParseI64(cols.Get(1));}
-                let rel=Join(b.path,name);
-                if(Allowed(name) && rel.Len()<=240){
-                    if(dir){
-                        if(b.path!="" && Directory(rel)){Add(b,Entry(name,rel,true,0));}
-                    }else if(b.path!="" || Manifest(name)){
-                        let item=Entry(name,rel,false,size);
-                        item.stamp=host.LStatStamp(Full(b,rel));
-                        Add(b,item);
-                    }
-                }
-            }
-            i+=1;
-        }
-        return;
-    }
-    let files:List<Item> = List.New();
-    let name=gui.to_utf16(Full(b,b.path)+"\\*");
-    let data=Ptr.Alloc(604);
-    let h=Ptr.CallPtr(K("FindFirstFileW"),name,data);
-    Ptr.Free(name);
-    let raw=Ptr.Alloc(8);
-    Ptr.StorePtr(raw,h);
-    let valid=Ptr.LoadI64(raw)!=-1;
-    Ptr.Free(raw);
-    if(valid){
-        let next=K("FindNextFileW");
-        var scanned:int64=0;
-        while(true){
-            if(scanned>=ScanLimit()){b.partial=true;break;}
-            scanned+=1;
-            let attrs=Ptr.LoadI32(data);
-            if(attrs/1024%2==0 && attrs/2%2==0 && attrs/4%2==0){
-                let file=gui.from_utf16(Ptr.Add(data,44));
-                let rel=Join(b.path,file);
-                if(Allowed(file) && rel.Len()<=240){
-                    if(attrs/16%2!=0){
-                        if(b.path!="" && Directory(rel)){
-                            Add(b,Entry(file,rel,true,0));
-                        }
-                    }else if(b.path!="" || Manifest(file)){
-                        let item=Entry(file,rel,false,LogicalSize(data,28));
-                        item.stamp=Ptr.LoadI64(Ptr.Add(data,20));
-                        files.Push(item);
-                    }
-                }
-            }
-            if(Ptr.CallI32(next,h,data)==0){break;}
-        }
-        Ptr.CallI32(K("FindClose"),h);
-    }
-    Ptr.Free(data);
-    var i:int32=0;
-    while(i<files.Len()){Add(b,files.Get(i));i+=1;}
 }
 
 // Explicit unsigned DWORD pair: a 3 GiB file is not negative on x64.
@@ -296,395 +2343,13 @@ fn LogicalSize(stat:ptr,offset:int64)->int64{
 fn Timestamp(path:string)->int64{
     if(!host.IsWindows()){return 0;}
     let data=Ptr.Alloc(40);
-    let file=gui.to_utf16(path);
+    let file=gui.to_utf16(limits.Local(path));
     var stamp:int64=0;
     if(Ptr.CallI32(K("GetFileAttributesExW"),file,0,data)!=0 && Ptr.LoadI32(data)/1024%2==0){
         stamp=Ptr.LoadI64(Ptr.Add(data,20));
     }
     Ptr.Free(file);Ptr.Free(data);
     return stamp;
-}
-fn EndDir(s:Scan){
-    if(!Ptr.IsNull(s.handle)){Ptr.CallI32(K("FindClose"),s.handle);s.handle=Ptr.Null();}
-    Release(s.pins);
-}
-fn EndSearch(b:View){
-    field.Blur(b.queryField);b.editing=false;b.replace=false;
-}
-pub fn Blur(b:View){
-    EndSearch(b);b.focused=false;b.lastPath="";b.picked=false;
-    b.inspect="";b.enlarge=false;b.external="";b.folders=false;
-}
-fn ReleaseScan(s:Scan){
-    EndDir(s);
-    if(!Ptr.IsNull(s.data)){Ptr.Free(s.data);s.data=Ptr.Null();}
-    s.queue.Clear();
-}
-pub fn Close(b:View){
-    ReleaseScan(b.lookup);b.more=false;
-    Blur(b);
-    while(b.thumbs.Len()>0){gui.release_texture(b.thumbs.Pop().tex);}
-    b.pending=-1;
-    let s=b.scan;
-    ReleaseScan(s);
-    s.index=b.entries.Len();
-    s.next=9223372036854775807;
-}
-fn CountFile(s:Scan,path:string){
-    let name=gui.to_utf16(path);
-    let h=Ptr.CallPtr(K("CreateFileW"),name,128,7,0,3,2097152,0);
-    Ptr.Free(name);
-    if(Ptr.CallI32(K("GetFileType"),h)!=1){s.skipped=true;return;}
-    let stat=Ptr.Add(s.data,608);
-    let ok=Ptr.CallI32(K("GetFileInformationByHandle"),h,stat)!=0;
-    Ptr.CallI32(K("CloseHandle"),h);
-    let attrs=Ptr.LoadI32(stat);
-    if(!ok || attrs/1024%2!=0 || attrs/16%2!=0 || Ptr.LoadI32(Ptr.Add(stat,40))!=1){
-        s.skipped=true;return;
-    }
-    let n=LogicalSize(stat,32);
-    if(n<0 || s.total+n>9007199254740991){s.skipped=true;return;}
-    s.total+=n;
-    let stamp=Ptr.LoadI64(Ptr.Add(stat,20));
-    if(s.directories==0){s.hash=stamp;}
-    else{s.hash=(s.hash*65537+stamp%2147483647+n)%2147483647;}
-}
-fn BeginDir(b:View,s:Scan)->bool{
-    s.dir=s.queue.Pop();
-    if(!LockPath(b,s.dir,s.pins)){Release(s.pins);s.skipped=true;return false;}
-    let pattern=gui.to_utf16(Full(b,s.dir)+"\\*");
-    let h=Ptr.CallPtr(K("FindFirstFileW"),pattern,s.data);
-    Ptr.Free(pattern);
-    let buf=Ptr.Add(s.data,608);
-    Ptr.StorePtr(buf,h);
-    if(Ptr.LoadI64(buf)==-1){Release(s.pins);s.skipped=true;return false;}
-    s.handle=h;
-    return true;
-}
-// Keep one enumerator, a bounded stack of paths and the last completed
-// per-row total. A new total becomes visible only once a scan has finished.
-fn Walk(b:View,s:Scan){
-    let name=gui.from_utf16(Ptr.Add(s.data,44));
-    if(name!="." && name!=".."){
-        let attrs=Ptr.LoadI32(s.data);
-        let path=Join(s.dir,name);
-        if(attrs/1024%2!=0 || !Allowed(name) || path.Len()>240){s.skipped=true;}
-        else if(attrs/16%2!=0){
-            if(Directory(path) && s.directories<DirectoryLimit()){
-                s.queue.Push(path);
-                s.directories+=1;
-            }else{s.skipped=true;}
-        }else{CountFile(s,Full(b,path));}
-    }
-    s.counted+=1;
-    if(s.counted>=StepLimit()){
-        s.skipped=true;s.queue.Clear();EndDir(s);return;
-    }
-    let error=K("GetLastError");
-    if(Ptr.CallI32(K("FindNextFileW"),s.handle,s.data)==0){
-        if(Ptr.CallI32(error)!=18){s.skipped=true;}
-        EndDir(s);
-    }
-}
-// Reuse an already pinned parent only for adjacent files in this tick.
-// A failure must discard partially acquired ancestor handles.
-fn BatchParent(b:View,s:Scan,dir:string)->bool{
-    if(s.pins.Len()>0 && s.dir==dir){return true;}
-    Release(s.pins);
-    if(!LockPath(b,dir,s.pins)){Release(s.pins);return false;}
-    s.dir=dir;
-    return true;
-}
-fn Step(b:View,s:Scan)->bool{
-    let item=b.entries.Get(s.index);
-    if(!host.IsWindows()){
-        var changed=!item.ready || item.incomplete;
-        item.ready=true;item.incomplete=false;
-        if(item.stamp==0 && !item.folder){item.stamp=host.LStatStamp(Full(b,item.path));changed=true;}
-        s.index+=1;s.total=0;s.skipped=false;s.counted=0;s.directories=0;s.hash=0;
-        return changed;
-    }
-    if(!item.folder){
-        let dir=Up(item.path);
-        if(item.path==Join(dir,item.name) && Allowed(item.name) && (dir!="" || Manifest(item.name)) &&
-           BatchParent(b,s,dir)){CountFile(s,Full(b,item.path));}
-        else{s.skipped=true;}
-    }else{
-        if(s.directories==0){Release(s.pins);s.queue.Push(item.path);s.directories=1;}
-        if(Ptr.IsNull(s.handle)){BeginDir(b,s);}
-        if(!Ptr.IsNull(s.handle)){Walk(b,s);}
-        if(!Ptr.IsNull(s.handle) || s.queue.Len()>0){return false;}
-    }
-    let changed=!item.ready || item.bytes!=s.total || item.incomplete!=s.skipped || item.stamp!=s.hash;
-    item.bytes=s.total;
-    item.ready=true;
-    item.incomplete=s.skipped;
-    item.stamp=s.hash;
-    s.index+=1;s.total=0;s.skipped=false;s.counted=0;s.directories=0;s.hash=0;
-    return changed;
-}
-// Names combine with AND; recognized type filters combine with OR. Terms
-// with a separator target the relative path, others target the leaf only.
-fn Matches(b:View,index:int32)->bool{
-    let q=b.terms;
-    if(q.text==""){return true;}
-    while(b.keys.Len()<=index){
-        let source=b.entries.Get(b.keys.Len());
-        b.keys.Push(new SearchKey{leaf:source.name.ToLower(),path:"",kind:""});
-    }
-    let key=b.keys.Get(index);
-    var i:int32=0;
-    while(i<q.names.Len()){
-        if(!key.leaf.Contains(q.names.Get(i))){return false;}
-        i+=1;
-    }
-    i=0;
-    while(i<q.paths.Len()){
-        if(key.path==""){key.path=b.entries.Get(index).path.ToLower();}
-        if(!key.path.Contains(q.paths.Get(i))){return false;}
-        i+=1;
-    }
-    if(q.types.Len()==0){return true;}
-    if(key.kind==""){
-        let item=b.entries.Get(index);
-        if(item.folder){key.kind="folder";}else{key.kind=icons.Kind(item.name);}
-    }
-    i=0;
-    while(i<q.types.Len()){
-        let term=q.types.Get(i);
-        if(icons.MatchesType(key.kind,term)){return true;}
-        if(key.kind!="folder" && (term=="obj" || term=="glb" || term=="clip" ||
-            term=="canvas" || term=="wav") && key.leaf.EndsWith("."+term)){return true;}
-        i+=1;
-    }
-    return false;
-}
-fn ResetLookup(b:View){
-    ReleaseScan(b.lookup);
-    b.lookup=Scanner();b.more=false;b.truncated=false;b.awaiting="";
-    if(b.listed>=0){
-        ReleaseScan(b.scan);b.scan=Scanner();
-        while(b.entries.Len()>b.listed){b.entries.Pop();b.labels.Pop();}
-        while(b.keys.Len()>b.listed){b.keys.Pop();}
-        b.listed=-1;
-    }
-}
-fn PosixLookupAdd(b:View,item:Item){
-    Add(b,item);
-    if(Matches(b,b.entries.Len()-1)){
-        b.search.index.Push((b.entries.Len()-1) as int64);
-        if(b.awaiting==item.path){
-            b.awaiting="";
-            b.search.active=b.entries.Len()-1;
-            b.search.selected=b.search.index.Len()-1;
-        }
-    }
-}
-fn PosixLookup(b:View){
-    let queue:List<string> = List.New();
-    var i:int32=0;
-    let base=b.entries.Len();
-    while(i<base){
-        let item=b.entries.Get(i);
-        if(item.folder && item.path!="" && Directory(item.path) && Branch(b,item.path)<0){queue.Push(item.path);}
-        i+=1;
-    }
-    var directories:int64=queue.Len();
-    var scanned:int64=0;
-    while(queue.Len()>0 && b.entries.Len()<TreeLimit() && scanned<StepLimit()){
-        let dir=queue.Pop();
-        let rows=host.ListDir(Full(b,dir));
-        var j:int32=0;
-        while(j<rows.Len()){
-            let cols=rows.Get(j).Split("\t");
-            if(cols.Len()==3){
-                let isDir=cols.Get(0)=="1";
-                let name=cols.Get(2);
-                let rel=Join(dir,name);
-                if(Allowed(name) && rel.Len()<=240 && (!isDir || Directory(rel))){
-                    var bytes:int64=0;
-                    if(!isDir){bytes=ParseI64(cols.Get(1));}
-                    let item=Entry(name,rel,isDir,bytes);
-                    item.ready=true;
-                    item.stamp=host.LStatStamp(Full(b,rel));
-                    if(isDir){
-                        if(b.entries.Len()<TreeLimit() && directories<DirectoryLimit()){queue.Push(rel);directories+=1;}
-                        else{b.truncated=true;}
-                    }
-                    PosixLookupAdd(b,item);
-                }
-            }
-            scanned+=1;j+=1;
-        }
-    }
-    if(queue.Len()>0 || b.entries.Len()>=TreeLimit()){b.truncated=true;}
-}
-fn StartLookup(b:View){
-    if(!b.single || b.listed>=0 || b.root==""){return;}
-    if(!host.IsWindows()){
-        b.more=false;b.truncated=false;b.awaiting="";
-        b.listed=b.entries.Len();
-        PosixLookup(b);
-        b.awaiting="";
-        return;
-    }
-    ReleaseScan(b.scan);b.scan=Scanner();
-    b.listed=b.entries.Len();
-    let s=b.lookup;
-    var i:int32=b.listed-1;
-    while(i>=0){
-        let item=b.entries.Get(i);
-        if(item.folder && Branch(b,item.path)<0 && Directory(item.path) && item.path!=""){
-            if(s.directories<DirectoryLimit()){s.queue.Push(item.path);s.directories+=1;}
-            else{b.truncated=true;}
-        }
-        i-=1;
-    }
-    b.more=s.queue.Len()>0;
-}
-// Reuse the directory pinning protocol of the size walker. Never follow
-// hidden/system/reparse entries; activation rechecks the file independently.
-// Append-only results keep an active row and outstanding double-click stable.
-fn LookupBatch(b:View,now:int64)->bool{
-    let s=b.lookup;
-    if(now<s.next){return false;}
-    if(Ptr.IsNull(s.data)){s.data=Ptr.Alloc(672);}
-    let count=b.search.index.Len();
-    var budget:int32=32;
-    while(budget>0 && (s.queue.Len()>0 || !Ptr.IsNull(s.handle))){
-        if(b.entries.Len()>=TreeLimit() || s.counted>=StepLimit()){s.skipped=true;break;}
-        if(!Ptr.IsNull(s.handle) || BeginDir(b,s)){
-            let attrs=Ptr.LoadI32(s.data);
-            if(attrs/1024%2==0 && attrs/2%2==0 && attrs/4%2==0){
-                let name=gui.from_utf16(Ptr.Add(s.data,44));
-                let path=Join(s.dir,name);
-                let dir=attrs/16%2!=0;
-                if(Allowed(name) && path.Len()<=240 && (!dir || Directory(path))){
-                    let item=Entry(name,path,dir,LogicalSize(s.data,28));
-                    item.stamp=Ptr.LoadI64(Ptr.Add(s.data,20));
-                    if(dir){
-                        item.bytes=0;
-                        if(s.directories<DirectoryLimit()){s.queue.Push(path);s.directories+=1;}
-                        else{b.truncated=true;}
-                    }
-                    Add(b,item);
-                    if(Matches(b,b.entries.Len()-1)){
-                        b.search.index.Push((b.entries.Len()-1) as int64);
-                        if(b.awaiting==path){
-                            b.awaiting="";
-                            b.search.active=b.entries.Len()-1;
-                            b.search.selected=b.search.index.Len()-1;
-                            b.path=Up(path);Reveal(b);
-                        }
-                    }
-                }
-            }
-            s.counted+=1;
-            let error=K("GetLastError");
-            if(Ptr.CallI32(K("FindNextFileW"),s.handle,s.data)==0){
-                if(Ptr.CallI32(error)!=18){s.skipped=true;}
-                EndDir(s);
-            }
-        }
-        budget-=1;
-        if(Time.NowMs()-now>=2){break;}
-    }
-    if(s.skipped){b.truncated=true;}
-    if((s.queue.Len()==0 && Ptr.IsNull(s.handle)) || b.entries.Len()>=TreeLimit() || s.counted>=StepLimit()){
-        if(s.queue.Len()>0 || !Ptr.IsNull(s.handle)){b.truncated=true;}
-        ReleaseScan(s);b.more=false;b.awaiting="";
-        return true;
-    }
-    s.next=now+12;
-    return count!=b.search.index.Len();
-}
-pub fn Tick(b:View)->bool{
-    let now=Time.NowMs();
-    let s=b.scan;
-    // Upload between frames, never inside a wang-gui OpenGL primitive batch.
-    let uploaded=UploadNext(b);
-    if(b.more){return LookupBatch(b,now) || uploaded;}
-    if(b.root=="" || now<s.next){return uploaded;}
-    if(s.index>=b.entries.Len()){
-        if(b.single && ChangedBranch(b)){return true;}
-        if(!b.single && Timestamp(Full(b,b.path))!=s.stamp){
-            Reload(b);
-            return true;
-        }
-        s.index=0;
-    }
-    if(Ptr.IsNull(s.data)){s.data=Ptr.Alloc(672);}
-    var changed=false;
-    var budget:int64=32;
-    while(s.index<b.entries.Len() && budget>0){
-        if(Step(b,s)){changed=true;}
-        budget-=1;
-        if(Time.NowMs()-now>=2){break;}
-    }
-    // Folder walkers retain their pins only while FindNextFile is live.
-    if(Ptr.IsNull(s.handle)){Release(s.pins);}
-    if(s.index>=b.entries.Len()){
-        s.next=Time.NowMs()+2000;
-        Ptr.Free(s.data);s.data=Ptr.Null();
-    }
-    return changed || uploaded;
-}
-
-fn Clear(b:View){
-    b.inspect="";b.enlarge=false;b.external="";b.folders=false;
-    b.selected="";b.preview="";b.top=0;b.failed=false;b.lines.Clear();
-    b.guid="";b.guidPath="";b.prompt="";b.refactorAction="";b.refactorFrom="";b.refactorTo="";
-}
-fn Refresh(b:View,dir:string){
-    let focused=b.focused;
-    Close(b);
-    b.focused=focused;
-    b.scan=Scanner();
-    b.listed=-1;b.truncated=false;b.awaiting="";
-    Clear(b);
-    b.path=dir;b.editing=false;b.replace=false;b.partial=false;b.treeFirst=0;
-    b.entries.Clear();b.labels.Clear();b.keys.Clear();b.terms=Query("");
-    b.tree.Clear();b.tree.Push("");
-    let pins:List<ptr> = List.New();
-    if(LockPath(b,dir,pins)){
-        Folder(b,"assets");Folder(b,"src");Folder(b,"Editor");
-        b.scan.stamp=Timestamp(Full(b,dir));
-        Enumerate(b);
-    }else{b.failed=true;}
-    Release(pins);
-    var i:int32=0;
-    while(i<b.tree.Len()){
-        if(b.tree.Get(i)==b.path){b.treeFirst=Math.Imax(0,i+1-b.rows);}
-        i+=1;
-    }
-    b.search.active=-1;
-    gui.filter(b.search,b.labels,"");
-}
-// A dock switch drops file handles and textures, not the user's place.
-pub fn Resume(b:View,root:string){
-    var path=root;
-    var sep="\\";
-    if(!host.IsWindows()){sep="/";}
-    if(host.IsWindows()){path=root.Replace("/","\\");}
-    if(path.EndsWith(sep)){path=path.Substr(0,path.Len()-1);}
-    if(b.root=="" || b.root!=path || !host.Safe(path)){Open(b,root);return;}
-    b.focused=true;
-    if(b.single){RefreshTree(b);return;}
-    let current=ActivePath(b);let query=b.search.query;let offset=b.search.first;
-    Refresh(b,b.path);
-    if(b.failed){Open(b,root);return;}
-    Filter(b,query);Restore(b,current);ScrollTo(b,offset);
-}
-pub fn Open(b:View,root:string){
-    if(b.single){b.mode=b.priorMode;}
-    b.single=false;b.expanded.Clear();
-    b.focused=true;
-    var sep="\\";
-    if(!host.IsWindows()){sep="/";b.root=root;}else{b.root=root.Replace("/","\\");}
-    if(b.root.EndsWith(sep)){b.root=b.root.Substr(0,b.root.Len()-1);}
-    if(!host.Safe(b.root)){b.root="";}
-    if(b.root!="" && host.Safe(Full(b,"assets"))){Refresh(b,"assets");}
-    else{Refresh(b,"");}
 }
 
 fn Be32(buf:ptr,offset:int64)->int64{
@@ -695,162 +2360,195 @@ fn Be32(buf:ptr,offset:int64)->int64{
 fn Png(file:ptr,n:int64,read:ptr)->bool{
     if(n<45 || n>16777216){return false;}
     let buf=Ptr.Alloc(36);
-    let ok=Ptr.CallI32(K("ReadFile"),file,buf,33,read,0)!=0 && Ptr.LoadI32(read)==33 &&
-        Be32(buf,0)==2303741511 && Be32(buf,4)==218765834 && Be32(buf,8)==13 && Be32(buf,12)==1229472850;
+    let ok=Ptr.CallI32(K("ReadFile"),file,buf,33,read,0)!=0 && Ptr.LoadI32(read)==33 && PngHeader(buf,n);
+    Ptr.Free(buf);
+    return ok;
+}
+fn PngHeader(buf:ptr,n:int64)->bool{
+    if(n<45 || n>16777216){return false;}
+    let ok=Be32(buf,0)==2303741511 && Be32(buf,4)==218765834 && Be32(buf,8)==13 && Be32(buf,12)==1229472850;
     let width=Be32(buf,16);
     let height=Be32(buf,20);
-    Ptr.Free(buf);
     return ok && width>0 && width<=8192 && height>0 && height<=8192 && width*height<=16777216;
 }
 // The Inspector may outlive the current directory. Validate the whole relative
 // path again and pin its ancestors and file until the decoder has finished.
 pub class PictureInfo { bytes:int64; stamp:int64; }
 pub fn WavPath(path:string)->bool{
-    if(path.Len()>240 || !path.StartsWith("assets/") || !path.ToLower().EndsWith(".wav")){return false;}
+    if(!limits.Fits(path,0) || !path.StartsWith("assets/") || !path.ToLower().EndsWith(".wav")){return false;}
     let dir=Up(path);
     let name=Leaf(path);
     return Directory(dir) && Allowed(name) && path==Join(dir,name);
 }
 pub fn CanvasPath(path:string)->bool{
-    return path.Len()<=240 && path.StartsWith("assets/") && path.ToLower().EndsWith(".canvas") &&
+    return limits.Fits(path,0) && path.StartsWith("assets/") && path.ToLower().EndsWith(".canvas") &&
         Directory(Up(path)) && Allowed(Leaf(path)) && path==Join(Up(path),Leaf(path));
+}
+pub fn MmdPath(path:string)->bool{
+    let name=path.ToLower();
+    return name.EndsWith(".pmx") || name.EndsWith(".pmd");
+}
+// The selected model and a checked decimal slot determine the only possible
+// filename. Imported strings, including PMD names, cannot designate files.
+fn MmdMapPath(path:string)->bool{
+    if(!limits.Fits(path,0) || !path.EndsWith(".png")){return false;}
+    let parts=path.Split(".");
+    if(parts.Len()<4){return false;}
+    let slot=parts.Get(parts.Len()-2);
+    if(slot.Len()<1 || slot.Len()>6 || (slot.Len()>1 && slot.StartsWith("0"))){return false;}
+    var i:int32=0;
+    while(i<slot.Len()){
+        if("0123456789".IndexOf(slot.Substr(i,1))<0){return false;}
+        i+=1;
+    }
+    let file=path.Substr(0,path.Len()-slot.Len()-5);
+    return MmdPath(file) && ModelPath(file);
 }
 pub fn ModelPath(path:string)->bool{
     let name=path.ToLower();
-    return path.Len()<=240 && path.StartsWith("assets/") &&
-        (name.EndsWith(".glb") || name.EndsWith(".obj") || name.EndsWith(".clip")) &&
+    return limits.Fits(path,0) && path.StartsWith("assets/") &&
+        (name.EndsWith(".glb") || name.EndsWith(".obj") || name.EndsWith(".clip") || MmdPath(name)) &&
         Directory(Up(path)) && Allowed(Leaf(path)) && path==Join(Up(path),Leaf(path));
 }
+fn SceneModelPath(path:string)->bool{
+    return ModelPath(path) && (path.ToLower().EndsWith(".glb") || MmdPath(path));
+}
+// Read the directory spelling before consulting a metadata or byte snapshot.
+// Keep link names in the inventory so a rejected name can never turn into
+// permission to silently select another source on a case-insensitive host.
+class MapNames {
+    names:Map<string,string>;ok:bool;
+    fn Record(name:string){
+        let key=name.ToLower();
+        if(self.names.Has(key)){self.names.Set(key,"");}
+        else{self.names.Set(key,name);}
+    }
+    fn Has(name:string)->bool{return self.names.Has(name.ToLower());}
+    fn Exact(name:string)->bool{return self.names.GetOr(name.ToLower(),"")==name;}
+    fn Read(path:string){
+        var n:int32=0;
+        if(!host.IsWindows()){
+            let rows=host.DirectoryCursor();
+            if(!rows.Open(path)){return;}
+            while(n<DirectoryLimit()){
+                // Cursor.Next hides non-regular entries. Inspect names only,
+                // then PinAsset verifies ordinary single-link files.
+                let row=Ptr.CallPtr(rows.read,rows.handle);
+                if(Ptr.IsNull(row)){self.ok=true;break;}
+                self.Record(Ptr.ReadCstr(Ptr.Add(row,rows.offset)));
+                n+=1;
+            }
+            rows.Close();return;
+        }
+        let pattern=gui.to_utf16(limits.Search(path));
+        let found=Ptr.Alloc(604);
+        let h=Ptr.CallPtr(K("FindFirstFileW"),pattern,found);
+        Ptr.Free(pattern);
+        let raw=Ptr.Alloc(8);Ptr.StorePtr(raw,h);
+        let valid=Ptr.LoadI64(raw)!= -1;Ptr.Free(raw);
+        if(valid){
+            let next=K("FindNextFileW");let last=K("GetLastError");
+            while(n<DirectoryLimit()){
+                self.Record(gui.from_utf16(Ptr.Add(found,44)));
+                n+=1;
+                if(Ptr.CallI32(next,h,found)==0){self.ok=Ptr.CallI32(last)==18;break;}
+            }
+            Ptr.CallI32(K("FindClose"),h);
+        }
+        Ptr.Free(found);
+    }
+}
+
+fn MapDirectory(b:View,dir:string)->MapNames{
+    let out=new MapNames{names:Map.New(),ok:false};
+    if(!host.IsWindows()){
+        // LockPath checks the project root itself and every descendant.
+        // Also verify the ancestors of a supplied POSIX project root.
+        let dirs=b.root.Split("/");
+        var prefix="";
+        for i in 1..dirs.Len(){
+            prefix+="/"+dirs.Get(i);
+            if(host.LStatKind(prefix)!="dir"){return out;}
+        }
+    }
+    let pins=NewPins();
+    if(LockPath(b,dir,pins)){out.Read(Full(b,dir));}
+    pins.Release();
+    return out;
+}
+
+pub class MapGroup {
+    files:List<string>;info:List<PictureInfo>;named:bool;error:string;
+    fn Add(file:string,info:PictureInfo){
+        self.files.Push(file);
+        self.info.Push(new PictureInfo{bytes:info.bytes,stamp:info.stamp});
+    }
+}
+
+// Numbered files have group precedence. A partially present or invalid set
+// never borrows entries from the model's texture labels.
+pub fn DiffuseGroup(b:View,model:string,slots:List<int32>,labels:List<string>)->MapGroup{
+    let group=new MapGroup{files:List.New(),info:List.New(),named:false,error:""};
+    if(!ModelPath(model) || !MmdPath(model) || slots.Len()<1 || slots.Len()>16 || labels.Len()!=slots.Len()){
+        group.error="Invalid MMD diffuse selection";return group;
+    }
+    let dir=Up(model);
+    let base=MapDirectory(b,dir);
+    if(!base.ok || !base.Exact(Leaf(model))){group.error="Cannot verify model directory";return group;}
+    var numbered=false;
+    for i in 0..slots.Len(){
+        let file=model+"."+ToString(slots.Get(i))+".png";
+        let name=Leaf(file);
+        if(base.Has(name)){
+            if(!base.Exact(name)){group.error="Ambiguous or mis-cased "+name;return group;}
+            numbered=true;
+        }
+        let info=b.ModelInfo(file);
+        if(info.bytes>0 && !base.Exact(name)){group.error="Unverified spelling "+name;return group;}
+        group.Add(file,info);
+        if(info.bytes!= -2){numbered=true;}
+    }
+    if(numbered || !base.Has("textures")){return group;}
+    if(!base.Exact("textures")){group.error="Ambiguous or mis-cased textures directory";return group;}
+    let entries=MapDirectory(b,Join(dir,"textures"));
+    if(!entries.ok){group.error="Invalid, linked or oversized textures directory";return group;}
+    group.files.Clear();group.info.Clear();group.named=true;
+    let used:Map<string,bool> = Map.New();
+    for i in 0..slots.Len(){
+        let rel=textures.Relative(labels.Get(i));
+        let name=Leaf(rel);
+        if(rel=="" || !Allowed(name) || used.Has(name.ToLower())){
+            group.error="Invalid or duplicate PNG label for slot "+ToString(slots.Get(i));return group;
+        }
+        used.Set(name.ToLower(),true);
+        if(!entries.Exact(name)){group.error="Missing, ambiguous or mis-cased "+name;return group;}
+        let file=Join(dir,rel);
+        let pins=NewPins();
+        let info=b.PinAsset(file,pins,"named-map");pins.Release();
+        group.Add(file,info);
+    }
+    return group;
+}
+
+pub fn NamedMapSnapshot(b:View,model:string,file:string,expected:PictureInfo)->host.Blob{
+    let rel=textures.Relative("textures/"+Leaf(file));
+    if(MmdPath(model) && ModelPath(model) && rel!="" && file==Join(Up(model),rel)){
+        let base=MapDirectory(b,Up(model));
+        if(base.ok && base.Exact(Leaf(model)) && base.Exact("textures")){
+            let entries=MapDirectory(b,Up(file));
+            if(entries.ok && entries.Exact(Leaf(file))){
+                return b.MediaSnapshot(file,expected,"named-map",16777216);
+            }
+        }
+    }
+    return new host.Blob{data:Ptr.Null(),size:0};
+}
+
 fn ModelBudget(path:string)->int64{
     let name=path.ToLower();
-    if(name.EndsWith(".glb")){return 16777216;}
+    if(name.EndsWith(".glb") || MmdPath(name) || name.EndsWith(".vmd") || MmdMapPath(path)){return 16777216;}
     if(name.EndsWith(".obj")){return 4194304;}
     return 32768;
-}
-fn PinAsset(b:View,path:string,pins:List<ptr>,kind:string)->PictureInfo{
-    let info=new PictureInfo{bytes:-1,stamp:0};
-    if(kind=="model"){
-        if(!ModelPath(path)){return info;}
-    }else if(kind=="canvas"){
-        if(!CanvasPath(path)){return info;}
-    }else if(kind=="wav"){
-        if(!WavPath(path)){return info;}
-    }else if(path.Len()>240 || !td.Supports(path)){return info;}
-    let name=Leaf(path);
-    let dir=Up(path);
-    if(dir=="" || !Allowed(name) || path!=Join(dir,name) ||
-       !LockPath(b,dir,pins) || !Pin(Full(b,path),false,pins)){return info;}
-    if(!host.IsWindows()){
-        var budget:int64=32768;
-        if(kind=="model"){budget=ModelBudget(path);}
-        else if(kind=="wav"){budget=33554432;}
-        else if(kind!="canvas"){budget=td.Budget(name);}
-        let blob=host.BoundedSnapshot(Full(b,path),budget,true,1);
-        if(!Ptr.IsNull(blob.data)){info.bytes=blob.size;info.stamp=host.LStatStamp(Full(b,path));Ptr.Free(blob.data);}
-        return info;
-    }
-    let file=pins.Get(pins.Len()-1);
-    let stat=Ptr.Alloc(56);
-    if(Ptr.CallI32(K("GetFileInformationByHandle"),file,stat)!=0){
-        let n=LogicalSize(stat,32);
-        let stamp=Ptr.LoadI64(Ptr.Add(stat,20));
-        if(kind=="model" || kind=="canvas"){
-            info.bytes=n;info.stamp=stamp;
-        }else if(kind=="wav"){
-            if(n>0 && n<=33554432){info.bytes=n;info.stamp=stamp;}
-        }else if(n>=8 && n<=td.Budget(name) &&
-           (!name.ToLower().EndsWith(".png") || Png(file,n,stat))){
-            info.bytes=n;info.stamp=stamp;
-        }
-    }
-    Ptr.Free(stat);
-    return info;
-}
-pub fn CanvasInfo(b:View,path:string)->PictureInfo{
-    let pins:List<ptr> = List.New();
-    let info=PinAsset(b,path,pins,"canvas");Release(pins);return info;
-}
-pub fn CanvasSnapshot(b:View,path:string,expected:PictureInfo)->host.Blob{
-    return MediaSnapshot(b,path,expected,"canvas",32768);
-}
-pub fn ModelInfo(b:View,path:string)->PictureInfo{
-    let pins:List<ptr> = List.New();
-    let info=PinAsset(b,path,pins,"model");Release(pins);return info;
-}
-// Hold the entire path and a read lock across the metadata comparison and
-// bounded snapshot. Caller frees the returned memory after decoding.
-pub fn ModelSnapshot(b:View,path:string,expected:PictureInfo)->host.Blob{
-    return MediaSnapshot(b,path,expected,"model",ModelBudget(path));
-}
-fn MediaSnapshot(b:View,path:string,expected:PictureInfo,kind:string,limit:int64)->host.Blob{
-    let pins:List<ptr> = List.New();
-    let info=PinAsset(b,path,pins,kind);
-    var result=new host.Blob{data:Ptr.Null(),size:0};
-    if(info.bytes>0 && info.bytes<=limit && info.bytes==expected.bytes && info.stamp==expected.stamp){
-        result=host.BoundedSnapshot(Full(b,path),limit,true,1);
-    }
-    Release(pins);return result;
-}
-pub fn PictureInfo(b:View,path:string)->PictureInfo{
-    let pins:List<ptr> = List.New();
-    let info=PinAsset(b,path,pins,"picture");
-    Release(pins);
-    return info;
-}
-// Metadata only. The audio inspector owns the bounded snapshot and decoder.
-pub fn WavInfo(b:View,path:string)->PictureInfo{
-    let pins:List<ptr> = List.New();
-    let info=PinAsset(b,path,pins,"wav");
-    Release(pins);
-    return info;
-}
-pub fn LoadPicture(b:View,path:string,limit:int64,channel:string)->td.Decoded{
-    let pins:List<ptr> = List.New();
-    let info=PinAsset(b,path,pins,"picture");
-    if(info.bytes<0){
-        Release(pins);
-        return new td.Decoded{tex:gui.blank(),width:0,height:0};
-    }
-    let result=td.Load(Full(b,path),limit,channel);
-    Release(pins);
-    return result;
-}
-// Positive and negative cache entries share the same stamp and budget.
-// Draw requests at most one visible miss for the next tick; a full viewport
-// never evicts itself, even on displays larger than the cache.
-fn Thumbnail(b:View,index:int64,item:Item)->int32{
-    if(item.folder || item.incomplete || item.bytes<8 || !td.Supports(item.name) || item.bytes>td.Budget(item.name)){return -1;}
-    var i:int32=0;
-    while(i<b.thumbs.Len()){
-        let thumb=b.thumbs.Get(i);
-        if(thumb.path==item.path && thumb.bytes==item.bytes && thumb.stamp==item.stamp){
-            thumb.frame=b.frame;
-            return i;
-        }
-        i+=1;
-    }
-    if(b.pending<0){b.pending=index;}
-    return -1;
-}
-fn UploadNext(b:View)->bool{
-    let index=b.pending;b.pending=-1;
-    if(index<0 || index>=b.entries.Len()){return false;}
-    let item=b.entries.Get(index as int32);
-    var slot:int32=-1;
-    var age=b.frame;
-    var i:int32=0;
-    while(i<b.thumbs.Len()){
-        let thumb=b.thumbs.Get(i);
-        if(thumb.path==item.path){slot=i;break;}
-        if(b.thumbs.Len()>=256 && thumb.frame<age){age=thumb.frame;slot=i;}
-        i+=1;
-    }
-    if(slot<0 && b.thumbs.Len()>=256){return false;}
-    let decoded=LoadPicture(b,item.path,128,"RGB");
-    let thumb=new Thumb{path:item.path,stamp:item.stamp,bytes:item.bytes,tex:decoded.tex,frame:b.frame};
-    if(slot<0){b.thumbs.Push(thumb);}
-    else{gui.release_texture(b.thumbs.Get(slot).tex);b.thumbs.Set(slot,thumb);}
-    return true;
 }
 fn Decode(buf:ptr,n:int64)->string{
     if(n==0){return "";}
@@ -879,837 +2577,12 @@ fn Decode(buf:ptr,n:int64)->string{
 // Explicit Spine preview only. Keep the same directory locks, single-link
 // rule, strict UTF-8 decoder and size-before-allocation policy as activation.
 pub class RigText { text:string; missing:bool; }
-pub fn RigText(b:View,path:string)->RigText{
-    let result=new RigText{text:"",missing:false};
-    let dir=Up(path);
-    let name=Leaf(path);
-    let atlas=name.ToLower().EndsWith(".atlas");
-    if(!path.StartsWith("assets/") || path.Len()>240 || !Allowed(name) || path!=Join(dir,name) ||
-        (!atlas && !name.ToLower().EndsWith(".spine.json"))){return result;}
-    let pins:List<ptr> = List.New();
-    if(LockPath(b,dir,pins)){
-        let file=Full(b,path);
-        if(Pin(file,false,pins)){
-            let h=pins.Get(pins.Len()-1);
-            let read=Ptr.Alloc(8);
-            if(Ptr.CallI32(K("GetFileSizeEx"),h,read)!=0){
-                let bytes=Ptr.LoadI64(read);
-                if(bytes>0 && bytes<=131072 && (!atlas || bytes<=65536)){
-                    let buf=Ptr.Alloc(bytes+4);
-                    if(Ptr.CallI32(K("ReadFile"),h,buf,bytes,read,0)!=0 && Ptr.LoadI32(read)==bytes){
-                        result.text=Decode(buf,bytes);
-                    }
-                    Ptr.Free(buf);
-                }
-            }
-            Ptr.Free(read);
-        }else if(atlas){
-            let attrs=K("GetFileAttributesW");let last=K("GetLastError");
-            let wide=gui.to_utf16(file);
-            let value=Ptr.CallI32(attrs,wide);
-            let code=Ptr.CallI32(last);
-            Ptr.Free(wide);
-            result.missing=value==-1 && code==2;
-        }
-    }
-    Release(pins);
-    return result;
-}
-fn Inspect(b:View,item:Item,file:ptr,bytes:int64,read:ptr)->bool{
-    let suffix=item.name.ToLower();
-    if(item.path.StartsWith("assets/") && suffix.EndsWith(".png")){
-        if(!Png(file,bytes,read)){return false;}
-        b.selected=item.path;
-        return true;
-    }
-    // A palette is also a source document: activation retains text inspection.
-    if(td.Supports(suffix) && !suffix.EndsWith(".json")){
-        if(bytes<8 || bytes>td.Budget(suffix) ||
-           (suffix.EndsWith(".png") && !Png(file,bytes,read))){return false;}
-        b.inspect=item.path;b.enlarge=true;
-        return true;
-    }
-    if(!suffix.EndsWith(".wang") && !suffix.EndsWith(".json") && !suffix.EndsWith(".scene") && !suffix.EndsWith(".toml")){return false;}
-    // Scene files may use the full authoring budget (up to 4 bytes per char).
-    if(bytes>1048576){return false;}
-    let buf=Ptr.Alloc(bytes+4);
-    var result="";
-    if(Ptr.CallI32(K("ReadFile"),file,buf,bytes,read,0)!=0 && Ptr.LoadI32(read)==bytes){result=Decode(buf,bytes);}
-    Ptr.Free(buf);
-    if(result=="" && bytes>0){return false;}
-    let lines=result.Replace("\r\n","\n").Replace("\r","\n").Replace("\t","    ").Split("\n");
-    var i:int32=0;
-    while(i<lines.Len() && i<2048){b.lines.Push(lines.Get(i));i+=1;}
-    if(i<lines.Len()){b.lines.Push("…");}
-    b.preview=item.name;
-    if(suffix.EndsWith(".texture.json")){b.inspect=item.path;}
-    return true;
-}
-fn InspectMedia(b:View,item:Item){
-    b.failed=true;
-    if(item.incomplete || item.path!=Join(b.path,item.name) || item.bytes<=0 || b.root==""){return;}
-    var info=new PictureInfo{bytes:-1,stamp:0};
-    if(CanvasPath(item.path)){info=CanvasInfo(b,item.path);}
-    else if(ModelPath(item.path)){info=ModelInfo(b,item.path);}else{info=WavInfo(b,item.path);}
-    if(info.bytes==item.bytes && info.stamp==item.stamp){
-        b.inspect=item.path;
-        b.failed=false;
-    }
-}
-fn Choose(b:View,index:int64) {
-    Clear(b);
-    EndSearch(b);
-    if(index<0 || index>=b.entries.Len()){return;}
-    let item=b.entries.Get(index as int32);
-    if(b.single){
-        b.path=Up(item.path);
-        if(item.folder){
-            if(b.search.query!=""){Locate(b,item,true);}
-            else{Fold(b,item);}
-            return;
-        }
-    }
-    if(item.folder){
-        if(item.path==Join(b.path,item.name) && Directory(item.path)){Refresh(b,item.path);}
-        return;
-    }
-    b.search.active=index;
-    if(CanvasPath(item.path) || ModelPath(item.path) || item.name.ToLower().EndsWith(".wav")){InspectMedia(b,item);return;}
-    let pins:List<ptr> = List.New();
-    b.failed=true;
-    if(item.path==Join(b.path,item.name) && Allowed(item.name) && (b.path!="" || Manifest(item.name)) &&
-        LockPath(b,b.path,pins) && Pin(Full(b,item.path),false,pins)){
-        let h=pins.Get(pins.Len()-1);
-        let read=Ptr.Alloc(8);
-        if(Ptr.CallI32(K("GetFileSizeEx"),h,read)!=0){
-            let n=Ptr.LoadI64(read);
-            if(n>=0 && n==item.bytes){
-                // Do not decode a script before handing it to the IDE. The
-                // workspace consumes this request and re-pins at launch.
-                if(b.routeExternal && ide.Supports(item.path)){
-                    b.external=item.path;b.failed=false;
-                }else{b.failed=!Inspect(b,item,h,n,read);}
-            }
-        }
-        Ptr.Free(read);
-    }
-    Release(pins);
-}
-
-pub fn SelectedPath(b:View)->string{
-    let index=b.search.active;
-    if(index>=0 && index<b.entries.Len()){
-        let item=b.entries.Get(index as int32);
-        if(!item.folder){return item.path;}
-    }
-    return "";
-}
-// Read and validate <path>.meta without following links; missing sidecar is empty.
-pub fn GuidAt(b:View,path:string)->string{
-    if(!path.StartsWith("assets/") || path.Len()>235){return "";}
-    let dir=Up(path);
-    let name=Leaf(path);
-    if(path!=Join(dir,name) || !Allowed(name)){return "";}
-    let meta=path+".meta";
-    if(meta.Len()>240){return "";}
-    let pins:List<ptr> = List.New();
-    var guid="";
-    if(LockPath(b,dir,pins) && Pin(Full(b,meta),false,pins)){
-        let h=pins.Get(pins.Len()-1);
-        let read=Ptr.Alloc(8);
-        if(Ptr.CallI32(K("GetFileSizeEx"),h,read)!=0){
-            let bytes=Ptr.LoadI64(read);
-            if(bytes>0 && bytes<=1024){
-                let buf=Ptr.Alloc(bytes+4);
-                if(Ptr.CallI32(K("ReadFile"),h,buf,bytes,read,0)!=0 && Ptr.LoadI32(read)==bytes){
-                    guid=asset_guid.ParseMeta(Decode(buf,bytes));
-                }
-                Ptr.Free(buf);
-            }
-        }
-        Ptr.Free(read);
-    }
-    Release(pins);
-    return guid;
-}
-fn RefreshGuid(b:View){
-    let path=SelectedPath(b);
-    if(path==b.guidPath){return;}
-    b.guidPath=path;
-    b.guid="";
-    if(path!=""){b.guid=GuidAt(b,path);}
-}
-pub fn CopyGuid(b:View)->string{
-    RefreshGuid(b);
-    if(b.guid=="" || !gui.copy(b.guid)){return "";}
-    return b.guid;
-}
-// Project-relative GLB asset selected in the browser, as a scene mesh reference.
-pub fn GuidFor(b:View,path:string)->string{
-    if(path=="" || !path.ToLower().EndsWith(".glb")){return "";}
-    let guid=GuidAt(b,path);
-    if(guid==""){return "";}
-    return asset_guid.Reference(guid);
-}
-
-pub fn BeginRename(b:View)->bool{
-    let path=SelectedPath(b);
-    if(path=="" || !asset_guid.SafeAssetPath(path)){return false;}
-    let parts=path.Split("/");
-    b.prompt="rename";b.promptFrom=path;
-    field.Focus(b.promptField,parts.Get(parts.Len()-1));
-    return true;
-}
-pub fn BeginMove(b:View)->bool{
-    let path=SelectedPath(b);
-    if(path=="" || !asset_guid.SafeAssetPath(path)){return false;}
-    b.prompt="move";b.promptFrom=path;
-    field.Focus(b.promptField,path);
-    return true;
-}
-pub fn PromptKey(b:View,code:int64,ctrl:bool,shift:bool,text:string)->bool{
-    if(b.prompt==""){return false;}
-    let f=b.promptField;
-    var action="";
-    if(code==258 || (ctrl && code==86)){action="insert";}
-    else if(ctrl){
-        if(code==65){action="ctrl+a";}
-        else if(code==90){action="ctrl+z";}
-        else if(code==89){action="ctrl+y";}
-        else{return false;}
-    }else if(code==8){action="backspace";}
-    else if(code==46){action="delete";}
-    else{
-        if(code==36){action="home";}
-        else if(code==35){action="end";}
-        else if(code==37){action="left";}
-        else if(code==39){action="right";}
-        else{return false;}
-        if(shift){action="shift+"+action;}
-    }
-    if(action=="insert"){return field.Insert(f,text.Trim());}
-    return field.Key(f,action);
-}
-pub fn PromptSubmit(b:View)->bool{
-    if(b.prompt==""){return false;}
-    let value=b.promptField.value.Trim();
-    var target="";
-    if(b.prompt=="rename"){target=asset_guid.RenameTarget(b.promptFrom,value);}
-    else if(b.prompt=="move"){target=asset_guid.MoveTarget(b.promptFrom,value);}
-    if(target==""){return false;}
-    b.refactorAction=b.prompt;b.refactorFrom=b.promptFrom;b.refactorTo=target;
-    b.prompt="";field.Blur(b.promptField);
-    return true;
-}
-pub fn CancelPrompt(b:View){
-    b.prompt="";b.promptFrom="";field.Blur(b.promptField);
-}
-pub fn ClearRefactor(b:View){
-    b.refactorAction="";b.refactorFrom="";b.refactorTo="";
-}
-pub fn RefreshAfterRefactor(b:View){
-    b.guid="";b.guidPath="";Reload(b);
-}
 
 fn Clamp(value:int64,len:int64,rows:int64)->int64{
     return Math.Imax(0,Math.Imin(value,len-rows));
 }
-fn Filter(b:View,q:string){
-    b.lastPath="";b.pending=-1;
-    b.search.active=-1;
-    b.awaiting="";
-    if(q==""){
-        ResetLookup(b);
-        b.terms=Query("");
-        gui.filter(b.search,b.labels,"");
-    }else{
-        StartLookup(b);
-        let old=b.terms;
-        b.terms=Query(q);
-        // Only extending a plain leaf token is monotonic. A new slash
-        // changes its scope; extending a type alias can add matches.
-        let narrow=b.entries.Len()>0 && b.keys.Len()==b.entries.Len() && old.tail!="" && !old.tail.Contains(":") &&
-            !b.terms.tail.Contains("/") && !b.terms.tail.Contains(":") &&
-            b.terms.text.StartsWith(old.text) && b.terms.tail.StartsWith(old.tail) &&
-            b.terms.tail.Len()-old.tail.Len()==b.terms.text.Len()-old.text.Len();
-        b.search.query=q;b.search.selected=0;b.search.first=0;
-        let ids=b.search.index;
-        var i:int32=0;
-        if(narrow){
-            var kept:int32=0;
-            while(i<ids.Len()){
-                let index=ids.Get(i);
-                if(b.keys.Get(index as int32).leaf.Contains(b.terms.tail)){
-                    ids.Set(kept,index);kept+=1;
-                }
-                i+=1;
-            }
-            while(ids.Len()>kept){ids.Pop();}
-        }else{
-            ids.Clear();
-            while(i<b.entries.Len()){
-                if(Matches(b,i)){ids.Push(i as int64);}
-                i+=1;
-            }
-        }
-    }
-    Clear(b);
-}
-fn Capacity(b:View)->int64{
-    if(b.mode==0){return b.rows;}
-    return b.linesVisible*b.columns;
-}
-fn ScrollTo(b:View,firstRow:int64){
-    let cols=b.columns;
-    let count=(b.search.index.Len()+cols-1)/cols;
-    b.search.first=Clamp(firstRow/cols,count,Capacity(b)/cols)*cols;
-}
-fn Reveal(b:View){
-    let s=b.search;
-    let cols=b.columns;
-    var firstRow=s.first/cols*cols;
-    if(s.active>=0){
-        if(s.selected<firstRow){firstRow=s.selected;}
-        if(s.selected>=firstRow+Capacity(b)){firstRow=s.selected-Capacity(b)+cols;}
-    }
-    ScrollTo(b,firstRow);
-}
-fn Restore(b:View,path:string){
-    if(path==""){return;}
-    var i:int32=0;
-    while(i<b.entries.Len()){
-        if(b.entries.Get(i).path==path){
-            if(gui.select_index(b.search,i,Capacity(b)) && b.single){b.path=Up(path);}
-            Reveal(b);
-            return;
-        }
-        i+=1;
-    }
-}
-fn Branch(b:View,path:string)->int32{
-    var i:int32=0;
-    while(i<b.expanded.Len()){
-        if(b.expanded.Get(i).path==path){return i;}
-        i+=1;
-    }
-    return -1;
-}
-fn Remember(b:View,path:string)->bool{
-    if(b.expanded.Len()>=33 || !Directory(path)){return false;}
-    let page=View();page.root=b.root;
-    Refresh(page,path);
-    if(page.failed){return false;}
-    b.expanded.Push(new Branch{path:path,children:page.entries,stamp:page.scan.stamp,partial:page.partial});
-    return true;
-}
-fn ActivePath(b:View)->string{
-    let index=b.search.active;
-    if(index<0 || index>=b.entries.Len()){return "";}
-    return b.entries.Get(index as int32).path;
-}
-// Preorder flattening keeps the original virtual list, thumbnail and size
-// scan contracts. Never infer a filename or parent from an edited caption.
-fn AppendBranch(b:View,node:Branch){
-    if(node.partial){b.partial=true;}
-    var i:int32=0;
-    while(i<node.children.Len()){
-        if(b.entries.Len()>=TreeLimit()){b.partial=true;return;}
-        let item=node.children.Get(i);
-        Add(b,item);
-        if(item.folder && item.path!="" && Up(item.path)==node.path){
-            let child=Branch(b,item.path);
-            if(child>=0){AppendBranch(b,b.expanded.Get(child));}
-        }
-        i+=1;
-    }
-}
-pub fn RebuildTree(b:View,selection:string,query:string){
-    // Entries can move between indices. Drop outstanding scan and upload
-    // indices but retain the path-keyed texture cache.
-    ResetLookup(b);ReleaseScan(b.scan);
-    b.scan=Scanner();b.pending=-1;b.lastPath="";
-    b.columns=1;b.mode=0;b.partial=false;b.picked=false;
-    b.entries.Clear();b.labels.Clear();b.keys.Clear();
-    if(b.expanded.Len()>0){AppendBranch(b,b.expanded.Get(0));}
-    let offset=b.search.first;
-    Filter(b,query);
-    ScrollTo(b,offset);
-    Restore(b,selection);
-    if(b.more && b.search.active<0){b.awaiting=selection;}
-}
-fn RefreshTree(b:View){
-    let selection=ActivePath(b);let old=b.expanded;
-    let offset=b.search.first;let editing=b.editing;let replace=b.replace;
-    b.expanded=List.New();
-    var i:int32=0;
-    while(i<old.Len()){
-        let path=old.Get(i).path;
-        if(path=="" || Branch(b,Up(path))>=0){
-            if(!Remember(b,path) && path==""){break;}
-        }
-        i+=1;
-    }
-    if(old.Len()==0){Remember(b,"");}
-    RebuildTree(b,selection,b.search.query);
-    b.failed=b.expanded.Len()==0;
-    ScrollTo(b,offset);b.editing=editing;b.replace=replace;
-}
-fn ChangedBranch(b:View)->bool{
-    // Check one snapshot per scan cycle. A rename below an expanded directory
-    // does not necessarily change the project root timestamp.
-    if(b.expanded.Len()==0){return false;}
-    if(b.watch>=b.expanded.Len()){b.watch=0;}
-    let node=b.expanded.Get(b.watch);
-    b.watch+=1;
-    let pins:List<ptr> = List.New();
-    var stamp:int64=0;
-    if(LockPath(b,node.path,pins)){stamp=Timestamp(Full(b,node.path));}
-    let changed=stamp!=node.stamp;
-    Release(pins);
-    if(!changed){return false;}
-    // Automatic updates enumerate at most one directory, not the whole tree.
-    let page=View();page.root=b.root;
-    Refresh(page,node.path);
-    let selection=ActivePath(b);let offset=b.search.first;
-    node.children=page.entries;node.stamp=page.scan.stamp;node.partial=page.partial;
-    RebuildTree(b,selection,b.search.query);
-    ScrollTo(b,offset);b.failed=page.failed;
-    return true;
-}
-fn SwitchLayout(b:View,single:bool){
-    if(b.single==single){return;}
-    let selection=ActivePath(b);let q=b.search.query;
-    b.single=single;b.folders=false;EndSearch(b);
-    b.expanded.Clear();
-    if(!single){
-        b.mode=b.priorMode;
-        Refresh(b,b.path);
-        if(!b.failed){Filter(b,q);Restore(b,selection);}
-        return;
-    }
-    b.priorMode=b.mode;
-    let root=Remember(b,"");
-    var prefix="";
-    if(root && b.path!=""){
-        let parts=b.path.Split("/");
-        var i:int32=0;
-        while(i<parts.Len()){
-            prefix=Join(prefix,parts.Get(i));
-            if(!Remember(b,prefix)){break;}
-            i+=1;
-        }
-    }
-    RebuildTree(b,selection,q);
-    b.failed=!root;
-}
-pub fn PreferTree(b:View,compact:bool){
-    if(b.preference==0){SwitchLayout(b,compact);}
-    else{SwitchLayout(b,b.preference==1);}
-}
-fn Fold(b:View,item:Item){
-    if(!item.folder || !Directory(item.path) || item.path=="" || !Allowed(item.name) ||
-        item.path!=Join(Up(item.path),item.name)){b.failed=true;return;}
-    let path=item.path;
-    let wasOpen=Branch(b,path)>=0;
-    if(wasOpen){
-        let remaining:List<Branch> = List.New();
-        var i:int32=0;
-        while(i<b.expanded.Len()){
-            let e=b.expanded.Get(i);
-            if(e.path!=path && !e.path.StartsWith(path+"/")){remaining.Push(e);}
-            i+=1;
-        }
-        b.expanded=remaining;
-    }else if(!Remember(b,path)){b.failed=true;return;}
-    EndSearch(b);
-    RebuildTree(b,path,"");
-    b.picked=true;
-    if(!wasOpen){b.path=path;}
-}
-// Frame a search result without opening it. Expose only the missing
-// ancestors; preserve the user's existing expansion set on failure.
-fn Locate(b:View,item:Item,expand:bool){
-    let path=item.path;
-    let parentPath=Up(path);
-    if(path=="" || !Directory(parentPath) || !Allowed(item.name) ||
-       path!=Join(parentPath,item.name) || (parentPath=="" && !First(path) && !Manifest(path))){
-        b.failed=true;return;
-    }
-    let old=b.expanded.Len();
-    var dir=parentPath;
-    if(expand && item.folder){dir=path;}
-    if(dir!=""){
-        let pieces=dir.Split("/");
-        var prefix="";
-        var i:int32=0;
-        while(i<pieces.Len()){
-            prefix=Join(prefix,pieces.Get(i));
-            if(Branch(b,prefix)<0 && !Remember(b,prefix)){
-                while(b.expanded.Len()>old){b.expanded.Pop();}
-                b.failed=true;return;
-            }
-            i+=1;
-        }
-    }
-    EndSearch(b);
-    RebuildTree(b,path,"");
-    if(ActivePath(b)!=path){b.failed=true;return;}
-    b.picked=true;
-    if(expand && item.folder){b.path=path;}
-    ScrollTo(b,b.search.selected-Capacity(b)/2);
-}
-fn FrameRow(b:View){
-    let s=b.search;
-    if(s.active<0 || s.active>=b.entries.Len()){return;}
-    let item=b.entries.Get(s.active as int32);
-    if(s.query!="" && b.single){Locate(b,item,false);return;}
-    if(s.query!=""){Filter(b,"");Restore(b,item.path);}
-    ScrollTo(b,s.selected-Capacity(b)/2);
-}
-fn TreeArrow(b:View,right:bool,parentOnly:bool){
-    let s=b.search;
-    if(s.active<0 || s.active>=b.entries.Len()){
-        if(s.index.Len()>0){SelectRow(b,s.first);}
-        return;
-    }
-    let item=b.entries.Get(s.active as int32);
-    if(s.query!=""){
-        Locate(b,item,right && item.folder);
-        if(right || b.failed){return;}
-        TreeArrow(b,false,true);
-        return;
-    }
-    let expanded=item.folder && Branch(b,item.path)>=0;
-    if(item.folder && !parentOnly && right!=expanded){Fold(b,item);return;}
-    if(right){
-        if(expanded && s.selected+1<s.index.Len()){
-            let next=s.index.Get((s.selected+1) as int32);
-            if(Up(b.entries.Get(next as int32).path)==item.path){SelectRow(b,s.selected+1);}
-        }
-        return;
-    }
-    let path=Up(item.path);
-    if(path==""){return;}
-    Restore(b,path);
-    if(ActivePath(b)==path){SelectRow(b,s.selected);}
-}
-fn Reload(b:View){
-    if(b.single){RefreshTree(b);return;}
-    let q=b.search.query;
-    let firstRow=b.search.first;
-    let editing=b.editing;
-    let replace=b.replace;
-    var path="";
-    if(b.search.active>=0 && b.search.active<b.entries.Len()){
-        path=b.entries.Get(b.search.active as int32).path;
-    }
-    Refresh(b,b.path);
-    if(b.failed){return;}
-    Filter(b,q);
-    Restore(b,path);
-    ScrollTo(b,firstRow);
-    b.editing=editing;b.replace=replace;
-    if(editing){b.queryField.focused=true;}
-}
-fn Parent(b:View){
-    if(b.single){TreeArrow(b,false,true);return;}
-    if(b.path==""){return;}
-    let previous=b.path;
-    Refresh(b,Up(previous));
-    Restore(b,previous);
-}
-// Selection itself is pure. Only activation opens text, folders or import.
-pub fn SelectRow(b:View,row:int64)->bool{
-    let s=b.search;
-    b.picked=false;
-    if(row<0 || row>=s.index.Len()){return false;}
-    Clear(b);
-    b.picked=true;b.awaiting="";
-    s.selected=row;
-    s.active=s.index.Get(row as int32);
-    if(b.single){b.path=Up(b.entries.Get(s.active as int32).path);}
-    Reveal(b);
-    return true;
-}
-fn PreviewPicture(b:View){
-    if(b.search.active<0 || b.search.active>=b.entries.Len()){return;}
-    let item=b.entries.Get(b.search.active as int32);
-    if(item.folder || !td.Supports(item.name) || item.path!=Join(b.path,item.name)){return;}
-    if(b.routeExternal && ide.Supports(item.path)){return;}
-    let info=PictureInfo(b,item.path);
-    if(info.bytes>=0 && info.bytes==item.bytes){b.inspect=item.path;}
-}
-// Pure navigation until the user explicitly activates a row. Moving through
-// many PNG files must never open the importer or queue stale selections.
-fn Move(b:View,code:int64){
-    let s=b.search;
-    let count=s.index.Len();
-    if(count==0){return;}
-    var row=s.selected;
-    var distance=b.columns;
-    if(code==37 || code==39){distance=1;}
-    if(code==33 || code==34){distance=Math.Imax(b.columns,Capacity(b)-b.columns);}
-    if(code==36){row=0;}
-    else if(code==35){row=count-1;}
-    else if(s.active<0){
-        row=s.first;
-        if(code==38 || code==33){row+=Capacity(b)-1;}
-    }else if(code==38 || code==33 || code==37){row-=distance;}
-    else{row+=distance;}
-    SelectRow(b,Math.Imax(0,Math.Imin(count-1,row)));
-}
-fn FocusFolder(b:View,row:int64){
-    b.treeCursor=Clamp(row,b.tree.Len(),1);
-    if(b.treeCursor<b.treeFirst){b.treeFirst=b.treeCursor;}
-    if(b.treeCursor>=b.treeFirst+b.rows){b.treeFirst=b.treeCursor-b.rows+1;}
-}
 fn AllSelected(f:field.Field)->bool{
     return f.value!="" && Math.Iabs(f.anchor-f.caret)==f.value.Len();
-}
-fn BeginSearch(b:View){
-    let f=b.queryField;
-    if(!f.focused || f.value!=b.search.query){
-        if(!field.Focus(f,b.search.query)){EndSearch(b);return;}
-    }
-    b.editing=true;b.replace=AllSelected(f);
-}
-fn QueryKey(b:View,code:int64,ctrl:bool,shift:bool,text:string)->bool{
-    let f=b.queryField;
-    var action="";
-    // WM_CHAR may arrive while Ctrl from the preceding shortcut is latched.
-    if(code==258 || (ctrl && code==86)){action="insert";}
-    else if(ctrl){
-        if(code==65){action="ctrl+a";}
-        else if(code==90){action="ctrl+z";if(shift){action="ctrl+shift+z";}}
-        else if(code==89){action="ctrl+y";}
-        else{return false;}
-    }else if(code==8){action="backspace";}
-    else if(code==46){action="delete";}
-    else{
-        if(code==36){action="home";}
-        else if(code==35){action="end";}
-        else if(code==37){action="left";}
-        else if(code==39){action="right";}
-        else{return false;}
-        if(shift){action="shift+"+action;}
-    }
-    let replace=b.replace;
-    BeginSearch(b);
-    if(!b.editing){return true;}
-    // Older hosts set replace directly after clicking the search box.
-    if(replace && !AllSelected(f)){field.Key(f,"ctrl+a");}
-    if(action=="insert"){field.Insert(f,text);}
-    else{field.Key(f,action);}
-    // A selection change must never restart the background metadata walk.
-    if(b.search.query!=f.value){Filter(b,f.value);}
-    b.replace=AllSelected(f);
-    return true;
-}
-pub fn Shortcut(b:View,code:int64,ctrl:bool,text:string)->bool{
-    return ShortcutModifiers(b,code,ctrl,false,text);
-}
-pub fn ShortcutModifiers(b:View,code:int64,ctrl:bool,shift:bool,text:string)->bool{
-    b.picked=false;b.inspect="";b.enlarge=false;b.external="";
-    if(!b.focused || code==0){return false;}
-    let s=b.search;
-    b.lastPath="";
-    if(ctrl && code==70){
-        Clear(b);
-        BeginSearch(b);
-        if(b.editing){field.Key(b.queryField,"ctrl+a");b.replace=AllSelected(b.queryField);}
-        return true;
-    }
-    if(b.folders && !ctrl){
-        if(code==27){b.folders=false;return true;}
-        if(code==13){
-            if(b.treeCursor<b.tree.Len()){Refresh(b,b.tree.Get(b.treeCursor as int32));}
-            return true;
-        }
-        if(code==8){b.folders=false;Parent(b);return true;}
-        if(code==38 || code==40 || code==36 || code==35 || code==33 || code==34){
-            var row=b.treeCursor;
-            if(code==38){row-=1;}
-            if(code==40){row+=1;}
-            if(code==36){row=0;}
-            if(code==35){row=b.tree.Len();}
-            if(code==33){row-=b.rows;}
-            if(code==34){row+=b.rows;}
-            FocusFolder(b,row);
-            return true;
-        }
-        return code==258 || (code>=32 && code<=111);
-    }
-    if(b.editing && QueryKey(b,code,ctrl,shift,text)){return true;}
-    if(ctrl && code!=258){return false;}
-    if(code==27){
-        if(b.editing || s.query!=""){
-            EndSearch(b);Filter(b,"");
-        }else if(b.preview!="" || b.failed){Clear(b);}
-        else{s.active=-1;Clear(b);}
-        return true;
-    }
-    if(code==9 && b.editing){
-        EndSearch(b);
-        if(s.active<0 && s.index.Len()>0){SelectRow(b,s.first);}
-        return true;
-    }
-    if(!b.editing && code==70){FrameRow(b);return true;}
-    if(!b.editing && code==32){PreviewPicture(b);return true;}
-    if(b.single && !b.editing && (code==37 || code==39)){
-        TreeArrow(b,code==39,false);return true;
-    }
-    if(code==38 || code==40 || code==36 || code==35 || code==33 || code==34 ||
-       (b.mode!=0 && !b.editing && (code==37 || code==39))){
-        Move(b,code);
-        if(s.active>=0){EndSearch(b);}
-        return true;
-    }
-    if(code==13){
-        if(s.selected>=0 && s.selected<s.index.Len() && (s.active>=0 || b.editing)){
-            Choose(b,s.index.Get(s.selected as int32));
-        }
-        return true;
-    }
-    if(code==8){Parent(b);return true;}
-    // No plain Q/W/E/R/F, arrows or text forwarded to scene tools.
-    return code==258 || (code>=32 && code<=111) || (b.editing && code<256);
-}
-fn RowClick(b:View,v:gui.Ui,row:int64){
-    if(!SelectRow(b,row)){b.lastPath="";return;}
-    let item=b.entries.Get(b.search.active as int32);
-    let now=Time.NowMs();
-    let x=v.host.x;
-    let y=v.host.y;
-    var dx:int64=2;var dy:int64=2;
-    if(host.IsWindows()){
-        let metrics=Ptr.Resolve("user32.dll","GetSystemMetrics");
-        dx=Ptr.CallI32(metrics,36)/2;
-        dy=Ptr.CallI32(metrics,37)/2;
-    }
-    if(b.lastPath==item.path && now>=b.lastClick && now-b.lastClick<=host.DoubleClickMs() &&
-       x>=b.lastX-dx && x<=b.lastX+dx && y>=b.lastY-dy && y<=b.lastY+dy){
-        b.lastPath="";b.picked=false;
-        Choose(b,b.search.active);
-        return;
-    }
-    b.lastPath=item.path;b.lastClick=now;b.lastX=x;b.lastY=y;
-}
-pub fn Event(b:View,v:gui.Ui)->bool{
-    b.picked=false;b.inspect="";b.enlarge=false;b.external="";
-    if(b.prompt!=""){
-        if(v.key==27){CancelPrompt(b);v.dirty=true;return true;}
-        if(v.key==13){PromptSubmit(b);v.dirty=true;return true;}
-        if(v.key==513 || v.key==516 || v.key==519){
-            if(v.key==513 && v.target=="br:prompt-ok"){PromptSubmit(b);}
-            else if(v.key==513 && v.target=="br:prompt-cancel"){CancelPrompt(b);}
-            v.dirty=true;return true;
-        }
-        if(PromptKey(b,v.key,v.ctrl,pointer.Pressed(16),v.text)){v.dirty=true;return true;}
-        return true;
-    }
-    let id=v.target;
-    if(v.wheel!=0){
-        if(!id.StartsWith("br:")){return false;}
-        b.lastPath="";
-        let delta=v.wheel*3;
-        if(b.folders || id.StartsWith("br:tree")){b.treeFirst=Clamp(b.treeFirst-delta,b.tree.Len(),b.rows);}
-        else if(id.StartsWith("br:doc")){b.top=Clamp(b.top-delta,b.lines.Len(),b.rows);}
-        else if(v.ctrl){
-            if(b.single && v.wheel>0){b.preference=2;SwitchLayout(b,false);}
-            if(v.wheel>0){b.mode=Math.Imin(2,b.mode+1);}
-            else{b.mode=Math.Imax(0,b.mode-1);}
-        }
-        else if(b.mode==0){ScrollTo(b,b.search.first-delta);}
-        else{ScrollTo(b,b.search.first-v.wheel*b.columns);}
-        b.pending=-1;
-        v.dirty=true;
-        return true;
-    }
-    if(v.key==513 || v.key==516){
-        if(!id.StartsWith("br:")){Blur(b);return false;}
-        b.focused=true;v.dirty=true;
-        if(v.key==513 && (id=="br:search" || id=="br:reset")){
-            b.lastPath="";
-            let extend=b.editing && pointer.Pressed(16);
-            BeginSearch(b);
-            if(!b.editing){return true;}
-            if(id=="br:reset"){
-                QueryKey(b,65,true,false,"");QueryKey(b,46,false,false,"");
-            }else{
-                b.beforeAnchor=b.queryField.anchor;b.beforeCaret=b.queryField.caret;b.beforeScroll=b.queryField.scrollX;
-                QueryClick(b,v,extend);
-            }
-            return true;
-        }
-        EndSearch(b);
-        if(v.key==516){
-            b.lastPath="";
-            if(id.StartsWith("br:row:")){SelectRow(b,ParseI32(id.Substr(7,id.Len()-7)));}
-            return true;
-        }
-        if(id.StartsWith("br:row:")){
-            RowClick(b,v,ParseI32(id.Substr(7,id.Len()-7)));
-            return true;
-        }
-        b.lastPath="";
-        if(id=="br:reveal"){FrameRow(b);return true;}
-        if(id=="br:one"){
-            if(b.single){b.preference=2;}else{b.preference=1;}
-            SwitchLayout(b,b.single==false);
-            return true;
-        }
-        if(b.single && id.StartsWith("br:fold:")){
-            let row=ParseI32(id.Substr(8,id.Len()-8));
-            if(row>=0 && row<b.search.index.Len()){
-                let index=b.search.index.Get(row);
-                let item=b.entries.Get(index as int32);
-                if(item.folder){Fold(b,item);}
-            }
-            return true;
-        }
-        if(id=="br:folders"){
-            b.folders=!b.folders;
-            var i:int32=0;
-            while(i<b.tree.Len() && b.tree.Get(i)!=b.path){i+=1;}
-            FocusFolder(b,i);
-            return true;
-        }
-        if(id=="br:list"){b.mode=0;}
-        if(id=="br:grid"){b.mode=1;}
-        if(id=="br:large"){b.mode=2;}
-        if(id=="br:up"){Parent(b);}
-        if(id=="br:refresh"){Reload(b);}
-        if(id=="br:doc-close"){Clear(b);}
-        if(id=="br:copyguid"){return true;}
-        if(id=="br:applyguid"){return true;}
-        if(id=="br:panel"){b.search.active=-1;Clear(b);}
-        if(id.StartsWith("br:tree:")){
-            let i=ParseI32(id.Substr(8,id.Len()-8));
-            if(i>=0 && i<b.tree.Len()){Refresh(b,b.tree.Get(i));}
-        }
-        if(id.StartsWith("br:path:")){
-            let depth=ParseI32(id.Substr(8,id.Len()-8));
-            let parts=b.path.Split("/");
-            if(depth>=0 && depth<=parts.Len()){
-                var i:int32=0;
-                var prefix="";
-                while(i<depth){prefix=Join(prefix,parts.Get(i));i+=1;}
-                if(prefix!=b.path){Refresh(b,prefix);}
-            }
-        }
-        return true;
-    }
-    if(!b.editing && b.focused && v.key==113 && !v.ctrl && !pointer.Pressed(16)){
-        if(BeginRename(b)){v.dirty=true;return true;}
-    }
-    if(!b.editing && b.focused && v.ctrl && v.key==77 && pointer.Pressed(16)){
-        if(BeginMove(b)){v.dirty=true;return true;}
-    }
-    var text=v.text;
-    if(b.focused && b.editing && v.ctrl && v.key==86){text=gui.paste();}
-    let shift=b.focused && b.editing && ((v.key>=35 && v.key<=39) || (v.ctrl && v.key==90)) && pointer.Pressed(16);
-    if(ShortcutModifiers(b,v.key,v.ctrl,shift,text)){v.dirty=true;return true;}
-    return false;
 }
 
 fn Strip(v:gui.Ui,x:int64,y:int64,rows:int64,firstRow:int64,total:int64){
@@ -1757,45 +2630,6 @@ fn Amount(v:gui.Ui,item:Item,right:int64,y:int64,compact:bool)->int64{
     gui.label(v,right-width,y,width,text,0x84dba6,0x1c1c1c);
     return band;
 }
-fn Navigation(b:View,v:gui.Ui,zh:bool,w:int64,y:int64,h:int64){
-    gui.box(v,0,y,w,h,0x252525);
-    gui.hit(v,"br:tree",0,y,w,h);
-    gui.box(v,0,y,w,30,0x2b2b2b);
-    if(b.failed){
-        gui.label(v,12,y+3,w-16,lang.Pick(zh,"无法打开或预览","Preview unavailable"),0xf9b574,0x2b2b2b);
-    }else{
-        gui.label(v,12,y+3,w-16,lang.Pick(zh,"目录","Folders"),0xbcbcbc,0x2b2b2b);
-    }
-    b.treeFirst=Clamp(b.treeFirst,b.tree.Len(),b.rows);
-    var i=b.treeFirst;
-    while(i<b.tree.Len() && i<b.treeFirst+b.rows){
-        let path=b.tree.Get(i as int32);
-        let top=y+32+(i-b.treeFirst)*24;
-        var bg:int64=0x252525;
-        if((b.folders && i==b.treeCursor) || (!b.folders && path==b.path)){
-            bg=0x414141;
-            if(b.focused){bg=0x2c455d;}
-            gui.box(v,0,top,w,24,bg);
-            gui.box(v,0,top,2,24,0x489ce8);
-        }
-        var title=lang.Pick(zh,"项目","Project");
-        var x:int64=21;
-        if(path!=""){
-            x+=Math.Imin(5,path.Split("/").Len())*13;
-            title=Leaf(path);
-            gui.box(v,x-21,top,1,24,0x444444);
-            gui.box(v,x-21,top+12,6,1,0x444444);
-        }
-        if(path=="" || b.path.StartsWith(path+"/")){
-            gui.tri(v,x-13,top+10,x-5,top+10,x-9,top+15,0xafb7be);
-        }
-        icons.Draw(v,x,top+4,16,"folder");
-        gui.label(v,x+22,top,w-x-30,title,0xe0e0e0,bg);
-        gui.hit(v,"br:tree:"+ToString(i),0,top,w,24);
-        i+=1;
-    }
-    Strip(v,w,y+32,b.rows,b.treeFirst,b.tree.Len());
-}
 // Keep the suffix readable even in the compact grid: e.g. Forest….prefab.
 fn GridCaption(v:gui.Ui,item:Item,maxWidth:int64)->string{
     let name=item.name;
@@ -1829,201 +2663,6 @@ fn FileSymbol(v:gui.Ui,x:int64,y:int64,size:int64,item:Item){
     }
     icons.Draw(v,x,y,size,symbol);
 }
-fn DrawIcon(b:View,v:gui.Ui,index:int64,item:Item,x:int64,y:int64,side:int64){
-    let pos=Thumbnail(b,index,item);
-    if(pos<0 || b.thumbs.Get(pos).tex.width<=0){
-        FileSymbol(v,x,y,side,item);
-        return;
-    }
-    let tex=b.thumbs.Get(pos).tex;
-    let edge=Math.Imax(tex.width,tex.height);
-    let width=Math.Imax(1,side*tex.width/edge);
-    let height=Math.Imax(1,side*tex.height/edge);
-    let left=x+(side-width)/2;
-    let top=y+(side-height)/2;
-    // Alpha is blended over a checker only inside the fitted image bounds.
-    let cell=Math.Imax(5,side/10);
-    gui.box(v,left,top,width,height,0x424242);
-    var dy:int64=0;
-    while(dy<height){
-        var dx=dy/cell%2*cell;
-        while(dx<width){
-            gui.box(v,left+dx,top+dy,Math.Imin(cell,width-dx),Math.Imin(cell,height-dy),0x585858);
-            dx+=2*cell;
-        }
-        dy+=cell;
-    }
-    let pixelArt=item.name.ToLower().EndsWith(".texture.json");
-    gui.regions_begin(v,tex,pixelArt==true);
-    gui.region(v,tex,0,0,tex.width,tex.height,left,top,width,height);
-    gui.regions_end(v);
-}
-fn Files(b:View,v:gui.Ui,zh:bool,x:int64,y:int64,w:int64,h:int64){
-    let s=b.search;
-    let count=s.index.Len();
-    var cellHeight:int64=24;
-    var cellWidth=w;
-    let columns=b.columns;
-    let lines=b.linesVisible;
-    if(b.mode==0 || h<88){
-        b.mode=0;b.columns=1;b.linesVisible=b.rows;
-    }else{
-        var desired:int64=136;
-        if(b.mode==2){desired=184;}
-        cellHeight=Math.Imin(h,desired);
-        if(b.mode==1){cellHeight=Math.Imin(cellHeight,58+(h-58)*3/4);}
-        b.columns=Math.Imax(1,(w-10)/desired);
-        cellWidth=Math.Imin(desired+28,(w-10)/b.columns);
-        b.linesVisible=h/cellHeight;
-    }
-    if(columns!=b.columns || lines!=b.linesVisible){Reveal(b);}
-    else{ScrollTo(b,s.first);}
-    var i=s.first;
-    while(i<count && i<s.first+Capacity(b)){
-        let index=s.index.Get(i as int32);
-        let item=b.entries.Get(index as int32);
-        let top=y+(i-s.first)/b.columns*cellHeight;
-        let left=x+(i-s.first)%b.columns*cellWidth;
-        var bg:int64=0x222222;
-        if(index==s.active || (b.editing && i==s.selected)){
-            bg=0x414141;
-            if(b.focused){bg=0x17568b;}
-        }
-        if(b.mode==0){
-            gui.box(v,x,top,w,24,bg);
-            var right=x+w-11;
-            if(w>=180){right-=Amount(v,item,x+w-17,top,w<370)+11;}
-            var icon=x+10;
-            if(b.single && s.query==""){
-                let depth=item.path.Split("/").Len()-1;
-                let step=Math.Imin(15,Math.Imax(0,(right-x-94)/Math.Imax(1,depth)));
-                icon=x+22+depth*step;
-                if(item.folder){
-                    if(Branch(b,item.path)>=0){
-                        gui.tri(v,icon-16,top+9,icon-6,top+9,icon-11,top+15,0xd3d3d3);
-                    }else{
-                        gui.tri(v,icon-13,top+7,icon-13,top+17,icon-7,top+12,0xd3d3d3);
-                    }
-                }
-            }
-            var side:int64=20;
-            if(b.single){side=18;}
-            DrawIcon(b,v,index,item,icon,top+(24-side)/2,side);
-            let width=Math.Imax(1,right-icon-side-6);
-            var name=item.name;
-            if(w<370 || b.single){name=GridCaption(v,item,width);}
-            gui.label(v,icon+side+6,top,width,name,0xe0e0e0,bg);
-            gui.hit(v,"br:row:"+ToString(i),left,top,cellWidth,cellHeight);
-            if(b.single && item.folder && s.query==""){gui.hit(v,"br:fold:"+ToString(i),icon-21,top,20,24);}
-        }else{
-            gui.box(v,left+3,top+2,cellWidth-6,cellHeight-4,bg);
-            let side=Math.Imin(cellHeight-58,cellWidth-12);
-            DrawIcon(b,v,index,item,left+(cellWidth-side)/2,top+5,side);
-            let label=GridCaption(v,item,cellWidth-14);
-            let width=Math.Imin(cellWidth-14,Extent(v,label)+2);
-            gui.label(v,left+(cellWidth-width)/2,top+cellHeight-51,width,label,0xe0e0e0,bg);
-            Amount(v,item,left+(cellWidth+109)/2,top+cellHeight-26,false);
-            gui.hit(v,"br:row:"+ToString(i),left,top,cellWidth,cellHeight);
-        }
-        i+=1;
-    }
-    if(count==0){
-        var message=lang.Pick(zh,"列表为空","No items");
-        if(s.query!=""){message=lang.Pick(zh,"没有匹配项","No matches");}
-        if(b.more){message=lang.Pick(zh,"正在搜索…","Searching…");}
-        else if(b.truncated || b.partial){message=lang.Pick(zh,"结果不完整","Incomplete results");}
-        gui.label(v,x+13,y+1,w-27,message,0xaaaaaa,0x222222);
-    }
-    let total=(count+b.columns-1)/b.columns;
-    if(total>b.linesVisible){
-        let track=cellHeight*b.linesVisible;
-        let thumb=Math.Imax(12,track*b.linesVisible/total);
-        gui.box(v,x+w-6,y+s.first/b.columns*(track-thumb)/(total-b.linesVisible),4,thumb,0x686868);
-    }
-}
-fn Document(b:View,v:gui.Ui,zh:bool,x:int64,y:int64,w:int64,h:int64){
-    gui.box(v,x,y,w,h,0x1c1c1c);
-    gui.hit(v,"br:doc",x,y,w,h);
-    gui.label(v,x+12,y+3,w-50,lang.Pick(zh,"[只读] ","[Read-only] ")+b.preview,0x9ed0f6,0x1c1c1c);
-    gui.button(v,"br:doc-close",x+w-33,y,33,"×",0xdddddd,0x1c1c1c);
-    b.top=Clamp(b.top,b.lines.Len(),b.rows);
-    var i=b.top;
-    while(i<b.top+b.rows && i<b.lines.Len()){
-        let top=y+32+(i-b.top)*24;
-        gui.label(v,x+9,top,40,ToString(i+1),0x808080,0x1c1c1c);
-        let line=b.lines.Get(i as int32);
-        var text=line;
-        if(text.Len()>240){text=text.Substr(0,240)+"…";}
-        gui.label(v,x+53,top,w-64,text,0xdfdfdf,0x1c1c1c);
-        i+=1;
-    }
-    Strip(v,x+w,y+32,b.rows,b.top,b.lines.Len());
-}
-// Only the current path can be navigated. Route by depth, not arbitrary text.
-// Keep the leaf and as many ancestors as will fit beside the search field.
-fn Crumbs(b:View,v:gui.Ui,zh:bool,x:int64,y:int64,w:int64){
-    if(w<17){return;}
-    let titles:List<string> = List.New();
-    titles.Push(lang.Pick(zh,"项目","Project"));
-    if(b.path!=""){
-        let parts=b.path.Split("/");
-        var i:int32=0;
-        while(i<parts.Len()){titles.Push(parts.Get(i));i+=1;}
-    }
-    let widths:List<int64> = List.New();
-    var total:int64=0;
-    var i:int32=0;
-    while(i<titles.Len()){
-        let width=Extent(v,titles.Get(i))+12;
-        widths.Push(width);total+=width+12;
-        i+=1;
-    }
-    var start:int32=0;
-    while(start+1<titles.Len() && (total-12>w || (start>0 && total+8>w))){
-        total-=widths.Get(start)+12;
-        start+=1;
-    }
-    var left=x;
-    if(start>0 && w>=46){
-        gui.label(v,left,y+3,20,"…",0xacacac,0x2b2b2b);
-        gui.hit(v,"br:path:0",left,y,20,30);
-        left+=20;
-    }
-    i=start;
-    while(i<titles.Len()){
-        let width=Math.Imin(widths.Get(i),x+w-left);
-        var color:int64=0xb8bdc2;
-        if(i+1==titles.Len()){color=0xf2f2f2;}
-        gui.label(v,left+4,y+3,width-5,titles.Get(i),color,0x2b2b2b);
-        gui.hit(v,"br:path:"+ToString(i),left,y,width,30);
-        left+=width;
-        if(i+1<titles.Len()){
-            gui.line(v,left+2,y+11,left+6,y+15,0x9b9b9b);
-            gui.line(v,left+6,y+15,left+2,y+19,0x9b9b9b);
-            left+=12;
-        }
-        i+=1;
-    }
-}
-fn Modes(b:View,v:gui.Ui,x:int64,y:int64){
-    gui.box(v,x,y+3,84,24,0x202020);
-    gui.box(v,x+b.mode*28,y+3,28,24,0x315a7c);
-    gui.hit(v,"br:list",x,y,28,30);
-    gui.hit(v,"br:grid",x+28,y,28,30);
-    gui.hit(v,"br:large",x+56,y,28,30);
-    var i:int64=0;
-    while(i<3){
-        gui.box(v,x+6,y+9+i*5,3,2,0xd5dce0);
-        gui.box(v,x+11,y+9+i*5,11,2,0xd5dce0);
-        var j:int64=0;
-        while(j<3){
-            gui.box(v,x+35+j*5,y+8+i*5,4,4,0xd5dce0);
-            if(i<2 && j<2){gui.box(v,x+63+j*8,y+8+i*8,6,6,0xd5dce0);}
-            j+=1;
-        }
-        i+=1;
-    }
-}
 fn Actions(v:gui.Ui,x:int64,y:int64,w:int64){
     gui.box(v,x,y,w,30,0x2b2b2b);
     gui.hit(v,"br:up",x,y,28,30);
@@ -2041,303 +2680,48 @@ fn Actions(v:gui.Ui,x:int64,y:int64,w:int64){
     gui.tri(v,x+46,y+8,x+46,y+14,x+40,y+14,0xc8c8c8);
     gui.box(v,x+56,y+6,1,18,0x474747);
 }
-fn Location(b:View,v:gui.Ui,zh:bool,x:int64,y:int64,w:int64){
-    var width=w;
-    if(b.partial || b.failed){
-        width-=22;
-        var note="…";
-        if(b.failed){note="!";}
-        gui.label(v,x+width,y+3,19,note,0xffbe82,0x2b2b2b);
-    }
-    Crumbs(b,v,zh,x,y,width);
-}
-// Cache one width at each scalar boundary. GDI counts UTF-16 units, so
-// never measure between the two halves of a supplementary character.
-fn QueryWidths(b:View,v:gui.Ui){
-    let text=b.search.query;let widths=b.queryWidths;
-    if(b.queryText==text && b.queryFace==v.host.typeface && widths.Len()==text.Len()+1){return;}
-    b.queryText=text;b.queryFace=v.host.typeface;
-    widths.Clear();widths.Push(0);
-    if(text==""){return;}
-    if(!host.IsWindows()){
-        var i0:int32=0;var w0:int64=0;
-        while(i0<text.Len()){w0+=8;widths.Push(w0);i0+=1;}
-        return;
-    }
-    let raw=gui.to_utf16(text);let size=Ptr.Alloc(8);
-    let measure=Ptr.Resolve("gdi32.dll","GetTextExtentPoint32W");
-    var units:int64=0;var width:int64=0;var i:int32=0;var total:int64=0;
-    if(!Ptr.IsNull(raw)){total=Ptr.CallI32(K("lstrlenW"),raw);}
-    while(i<text.Len()){
-        // The replay backend has no font DC. Keep a bounded estimate there.
-        var next=width+8;
-        if(units<total && !Ptr.IsNull(size) && !Ptr.IsNull(v.host.text_dc)){
-            let high=Ptr.LoadU8(Ptr.Add(raw,units*2+1));
-            units+=1;
-            if(high>=216 && high<=219 && units<total){units+=1;}
-            if(Ptr.CallI32(measure,v.host.text_dc,raw,units,size)!=0){
-                next=Math.Imax(width,Ptr.LoadI32(size));
-            }
-        }
-        width=next;widths.Push(width);i+=1;
-    }
-    if(!Ptr.IsNull(raw)){Ptr.Free(raw);}
-    if(!Ptr.IsNull(size)){Ptr.Free(size);}
-}
-
-// Clip on complete characters so drawing the search never changes the
-// surrounding dock's clip rectangle. Positions use the same advances as hits.
-pub fn QueryWindow(b:View,room:int64){
-    let f=b.queryField;let widths=b.queryWidths;let last=widths.Len()-1;
-    if(widths.Len()==0 || (b.editing && (f.caret<0 || f.caret>=widths.Len()))){
-        b.queryStart=0;b.queryEnd=0;return;
-    }
-    let available=Math.Imax(0,room-2);
-    var first:int32=0;
-    if(b.editing){
-        let caret=widths.Get(f.caret as int32);
-        let maxScroll=Math.Imax(0,widths.Get(last)-available);
-        let scroll=Math.Imax(caret-available,Math.Imin(caret,Math.Imin(f.scrollX,maxScroll)));
-        while(first<f.caret && widths.Get(first)<scroll){first+=1;}
-        f.scrollX=widths.Get(first);
-    }
-    b.queryStart=first;b.queryEnd=first;
-    while(b.queryEnd<last && widths.Get(b.queryEnd+1)-widths.Get(first)<=available){b.queryEnd+=1;}
-}
-// Only the workspace takes capture. A standalone browser can route ordinary
-// clicks without opting in to drag samples or owning the desktop pointer.
-pub fn StartQueryDrag(b:View,v:gui.Ui){
-    if(!b.editing || !b.focused || v.target!="br:search" || v.key!=513 ||
-        !pointer.Foreground(v) || !pointer.Pressed(1) || pointer.Owns(v)){return;}
-    pointer.Capture(v);
-    if(!pointer.Owns(v)){return;}
-    b.queryDrag=true;b.queryW=v.width;b.queryH=v.height;
-    gui.drag_samples(v,true);
-}
-pub fn QueryDrag(b:View,v:gui.Ui){
-    if(!b.queryDrag){return;}
-    let f=b.queryField;
-    let abort=v.close || !b.focused || !b.editing || v.key==27 || v.key==516 ||
-        !pointer.Owns(v) || !pointer.Foreground(v) || (v.key==0 && !pointer.Pressed(1)) ||
-        v.width!=b.queryW || v.height!=b.queryH || b.queryText!=f.value;
-    if(!abort && v.key!=512 && v.key!=514){return;}
-    if(abort){
-        if(f.focused && b.queryText==f.value){
-            field.Select(f,b.beforeAnchor,b.beforeCaret);f.scrollX=b.beforeScroll;
-            b.replace=AllSelected(f);
-        }
-    }else{QueryClick(b,v,true);}
-    v.dirty=true;
-    if(abort || v.key==514){
-        b.queryDrag=false;gui.drag_samples(v,false);
-        if(pointer.Owns(v)){pointer.Release();}
-    }
-}
-fn QueryClick(b:View,v:gui.Ui,extend:bool){
-    let f=b.queryField;
-    if(b.queryText!=f.value || b.queryWidths.Len()!=f.value.Len()+1){return;}
-    let widths=b.queryWidths;
-    var i=b.queryStart;
-    let x=v.host.x-b.queryX+widths.Get(i);
-    var end=b.queryEnd;
-    if(b.queryDrag){i=0;end=widths.Len()-1;}
-    while(i<end && x*2>=widths.Get(i)+widths.Get(i+1)){i+=1;}
-    var anchor:int64=i;
-    if(extend){anchor=f.anchor;}
-    field.Select(f,anchor,i);b.replace=AllSelected(f);
-}
-fn QuerySegment(b:View,v:gui.Ui,x:int64,y:int64,start:int32,stop:int32,fill:int64){
-    if(stop<=start){return;}
-    let widths=b.queryWidths;
-    let w=widths.Get(stop)-widths.Get(start);
-    gui.label(v,x+widths.Get(start),y,w,b.queryText.Substr(start,stop-start),0xeeeeee,fill);
-}
-fn SearchBox(b:View,v:gui.Ui,zh:bool,sx:int64,y:int64,sw:int64){
-    let color:int64=0x191919;
-    var room=sw-38;
-    if(b.search.query==""){room=sw-17;}
-    var outline:int64=0x2b2b2b;
-    if(b.editing){
-        BeginSearch(b);
-        outline=0x3794e8;
-        chrome.Fill(v,sx,y+2,sw-5,26,7,outline,0x2b2b2b,false);
-    }
-    chrome.Fill(v,sx+1,y+3,sw-7,24,6,color,outline,false);
-    QueryWidths(b,v);QueryWindow(b,room);
-    b.queryX=sx+7+v.origin_x;
-    if(!b.editing && b.search.query==""){
-        var hint=lang.Pick(zh,"搜索 (Ctrl+F)","Search (Ctrl+F)");
-        if(room<123){hint=lang.Pick(zh,"搜索","Search");}
-        gui.label(v,sx+7,y+3,room,hint,0xa8a8a8,color);
-    }else{
-        let start=b.queryStart;let stop=b.queryEnd;let f=b.queryField;
-        let x=sx+7-b.queryWidths.Get(start);
-        var lo=start;var hi=start;
-        if(b.editing){
-            let from=Math.Imax(start,Math.Imin(f.anchor,f.caret));
-            let to=Math.Imin(stop,Math.Imax(f.anchor,f.caret));
-            if(to>from){lo=from as int32;hi=to as int32;}
-        }
-        QuerySegment(b,v,x,y+3,start,lo,color);
-        QuerySegment(b,v,x,y+3,lo,hi,0x265486);
-        QuerySegment(b,v,x,y+3,hi,stop,color);
-        if(b.editing){gui.box(v,x+b.queryWidths.Get(f.caret as int32),y+6,2,18,0x86cdff);}
-    }
-    gui.hit(v,"br:search",sx,y,sw-5,30);
-    if(b.search.query!=""){
-        gui.label(v,sx+sw-25,y+3,18,"×",0xcccccc,color);
-        gui.hit(v,"br:reset",sx+sw-30,y+3,25,24);
-    }
-}
-fn TreeButton(b:View,v:gui.Ui,x:int64,y:int64){
-    gui.hit(v,"br:one",x,y,28,30);
-    if(b.single){gui.box(v,x+1,y+3,26,24,0x315a7c);}
-    gui.box(v,x+6,y+8,6,4,0xd4d8dc);
-    gui.box(v,x+8,y+12,1,10,0xa1a6aa);
-    gui.box(v,x+8,y+15,4,1,0xa1a6aa);
-    gui.box(v,x+8,y+21,4,1,0xa1a6aa);
-    gui.box(v,x+13,y+13,9,4,0xd4d8dc);
-    gui.box(v,x+13,y+19,9,4,0xd4d8dc);
-}
-fn Header(b:View,v:gui.Ui,zh:bool,x:int64,y:int64,w:int64){
-    Actions(v,x,y,w);
-    let sw=Math.Imin(245,Math.Imax(90,w/3));
-    let sx=x+w-sw;
-    TreeButton(b,v,x+58,y);
-    var width=w-sw-96;
-    if(w>=360){Modes(b,v,sx-90,y);width-=92;}
-    Location(b,v,zh,x+90,y,width);
-    SearchBox(b,v,zh,sx,y,sw);
-}
-// A narrow tree and a narrow list would both lose their labels. Switch
-// between them instead, without changing the search or virtual file offset.
-fn Compact(b:View,v:gui.Ui,zh:bool,w:int64,y:int64,h:int64){
-    b.rows=(h-62)/24;
-    Actions(v,0,y,w);
-    Location(b,v,zh,62,y,w-126);
-    TreeButton(b,v,w-61,y);
-    if(b.folders){gui.box(v,w-30,y+3,26,24,0x315a7c);}
-    icons.Draw(v,w-25,y+7,16,"folder");
-    gui.hit(v,"br:folders",w-32,y,32,30);
-    if(b.folders){
-        Navigation(b,v,zh,w,y+30,h-30);
-        return;
-    }
-    gui.box(v,0,y+30,w,30,0x2b2b2b);
-    Modes(b,v,4,y+30);
-    SearchBox(b,v,zh,92,y+30,w-92);
-    Files(b,v,zh,0,y+62,w,h-62);
-}
-fn GuidBar(b:View,v:gui.Ui,zh:bool,x:int64,y:int64,w:int64){
-    gui.box(v,x,y,w,24,0x2b2b2b);
-    let model=b.selected.ToLower().EndsWith(".glb") && b.guid!="";
-    if(model){
-        gui.label(v,x+6,y,w-118,"GUID "+b.guid,0x9ed0f6,0x2b2b2b);
-        gui.box(v,x+w-106,y+3,48,18,0x3b3b3b);
-        gui.label(v,x+w-100,y+2,44,lang.Pick(zh,"应用","Apply"),0xe6e6e6,0x3b3b3b);
-        gui.hit(v,"br:applyguid",x+w-108,y,52,24);
-    }else{
-        gui.label(v,x+6,y,w-66,"GUID "+b.guid,0x9ed0f6,0x2b2b2b);
-    }
-    gui.box(v,x+w-54,y+3,48,18,0x3b3b3b);
-    gui.label(v,x+w-48,y+2,44,lang.Pick(zh,"复制","Copy"),0xe6e6e6,0x3b3b3b);
-    gui.hit(v,"br:copyguid",x+w-56,y,52,24);
-}
-pub fn Draw(b:View,v:gui.Ui,zh:bool,right:int64,y:int64){
-    b.frame+=1;b.pending=-1;
-    let w=right-4;
-    let height=v.height-28-y-v.origin_y;
-    if(w<180 || height<56){return;}
-    b.rows=(height-32)/24;
-    gui.box(v,0,y,w,height,0x222222);
-    gui.hit(v,"br:panel",0,y,w,height);
-    RefreshGuid(b);
-    if(b.prompt!=""){
-        gui.box(v,0,y,w,54,0x2b2b2b);
-        var title=lang.Pick(zh,"重命名","Rename");
-        if(b.prompt=="move"){title=lang.Pick(zh,"移动到","Move to");}
-        gui.label(v,8,y+3,w-16,title,0xe6e6e6,0x2b2b2b);
-        gui.box(v,8,y+25,w-16,24,0x171717);
-        gui.label(v,14,y+25,w-84,field.Display(b.promptField)+"|",0xffffff,0x171717);
-        gui.box(v,w-68,y+26,60,22,0x3b5c7a);
-        gui.label(v,w-60,y+25,54,lang.Pick(zh,"确定","OK"),0xffffff,0x3b5c7a);
-        gui.hit(v,"br:prompt-ok",w-68,y+24,60,24);
-        return;
-    }
-    if(b.single){
-        if(b.preview!=""){Document(b,v,zh,0,y,w,height);return;}
-        Actions(v,0,y,w);
-        TreeButton(b,v,58,y);
-        var start:int64=89;
-        if(b.failed || b.partial || b.more || b.truncated){
-            var status="…";
-            if(b.failed){status="!";}
-            gui.label(v,start,y+3,17,status,0xffbe82,0x2b2b2b);
-            start+=18;
-        }
-        SearchBox(b,v,zh,start,y,w-start);
-        var contentHeight=height-32;
-        if(b.search.query!="" && contentHeight>=48){
-            contentHeight-=24;b.rows=contentHeight/24;
-            let top=y+32+contentHeight;
-            let path=ActivePath(b);
-            var text=ToString(b.search.index.Len())+lang.Pick(zh," 项"," results");
-            if(path!=""){
-                text=path;
-                gui.hit(v,"br:reveal",0,top,w,24);
-                gui.label(v,w-23,top,20,"F",0x8cc8f3,0x2b2b2b);
-            }
-            if(b.more){text="… "+text;}
-            else if(b.truncated || b.partial){text=lang.Pick(zh,"部分 · ","Partial · ")+text;}
-            gui.box(v,0,top,w-24,24,0x2b2b2b);
-            gui.label(v,6,top,w-32,text,0xbababa,0x2b2b2b);
-        }
-        if(b.guid!="" && contentHeight>=72){
-            contentHeight-=24;b.rows=contentHeight/24;
-            Files(b,v,zh,0,y+32,w,contentHeight);
-            GuidBar(b,v,zh,0,y+32+contentHeight,w);
-        }else{Files(b,v,zh,0,y+32,w,contentHeight);}
-        return;
-    }
-    if(w<512){
-        if(b.preview!=""){Document(b,v,zh,0,y,w,height);return;}
-        if(height>=86){Compact(b,v,zh,w,y,height);return;}
-        b.folders=false;
-        Header(b,v,zh,0,y,w);
-        Files(b,v,zh,0,y+32,w,height-32);
-        return;
-    }
-    b.folders=false;
-    let treeWidth=Math.Imin(Math.Imax(221,w/8),Math.Imax(112,w/5));
-    Navigation(b,v,zh,treeWidth,y,height);
-    let x=treeWidth+2;
-    var content=w-x;
-    var doc:int64=0;
-    if(b.preview!=""){
-        doc=(w-x)/2;
-        if(content<550){doc=content;}
-        content-=doc;
-        Document(b,v,zh,w-doc,y,doc,height);
-    }
-    if(content<1){return;}
-    Header(b,v,zh,x,y,content);
-    if(b.guid!="" && height-32>=72){
-        let listHeight=height-56;
-        Files(b,v,zh,x,y+32,content,listHeight);
-        GuidBar(b,v,zh,x,y+32+listHeight,content);
-    }else{Files(b,v,zh,x,y+32,content,height-32);}
-}
 
 // Independent, bounded metadata walk for the production library. No size
 // walker, thumbnails, external editors or user selection state are shared.
 pub fn Inventory(root:string)->View{
     let b=View();Open(b,root);PreferTree(b,true);
-    if(!b.failed){StartLookup(b);}
+    if(!b.failed){b.StartLookup();}
     return b;
 }
-pub fn AdvanceInventory(b:View)->bool{
-    if(!b.more){return false;}
-    let before=b.entries.Len();
-    LookupBatch(b,Time.NowMs());
-    return !b.more || b.entries.Len()!=before;
-}
+
+// Keep the module-level entry points for existing Project dock clients.
+pub fn Blur(b:View){b.Blur();}
+pub fn Close(b:View){b.Close();}
+pub fn Tick(b:View)->bool{return b.Tick();}
+pub fn Resume(b:View,root:string){b.Resume(root);}
+pub fn Open(b:View,root:string){b.Open(root);}
+pub fn CanvasInfo(b:View,path:string)->PictureInfo{return b.CanvasInfo(path);}
+pub fn CanvasSnapshot(b:View,path:string,expected:PictureInfo)->host.Blob{return b.CanvasSnapshot(path,expected);}
+pub fn ModelInfo(b:View,path:string)->PictureInfo{return b.ModelInfo(path);}
+pub fn ModelSnapshot(b:View,path:string,expected:PictureInfo)->host.Blob{return b.ModelSnapshot(path,expected);}
+pub fn PictureInfo(b:View,path:string)->PictureInfo{return b.PictureInfo(path);}
+pub fn WavInfo(b:View,path:string)->PictureInfo{return b.WavInfo(path);}
+pub fn LoadPicture(b:View,path:string,limit:int64,channel:string)->td.Decoded{return b.LoadPicture(path,limit,channel);}
+pub fn RigText(b:View,path:string)->RigText{return b.RigText(path);}
+pub fn SelectedPath(b:View)->string{return b.SelectedPath();}
+pub fn GuidAt(b:View,path:string)->string{return b.GuidAt(path);}
+pub fn CopyGuid(b:View)->string{return b.CopyGuid();}
+pub fn GuidFor(b:View,path:string)->string{return b.GuidFor(path);}
+pub fn BeginRename(b:View)->bool{return b.BeginRename();}
+pub fn BeginMove(b:View)->bool{return b.BeginMove();}
+pub fn PromptKey(b:View,code:int64,ctrl:bool,shift:bool,text:string)->bool{return b.PromptKey(code,ctrl,shift,text);}
+pub fn PromptSubmit(b:View)->bool{return b.PromptSubmit();}
+pub fn CancelPrompt(b:View){b.CancelPrompt();}
+pub fn ClearRefactor(b:View){b.ClearRefactor();}
+pub fn RefreshAfterRefactor(b:View){b.RefreshAfterRefactor();}
+pub fn RebuildTree(b:View,selection:string,query:string){b.RebuildTree(selection,query);}
+pub fn PreferTree(b:View,compact:bool){b.PreferTree(compact);}
+pub fn SelectRow(b:View,row:int64)->bool{return b.SelectRow(row);}
+pub fn Shortcut(b:View,code:int64,ctrl:bool,text:string)->bool{return b.Shortcut(code,ctrl,text);}
+pub fn ShortcutModifiers(b:View,code:int64,ctrl:bool,shift:bool,text:string)->bool{return b.ShortcutModifiers(code,ctrl,shift,text);}
+pub fn Event(b:View,v:gui.Ui)->bool{return b.Event(v);}
+pub fn QueryWindow(b:View,room:int64){b.QueryWindow(room);}
+pub fn StartQueryDrag(b:View,v:gui.Ui){b.StartQueryDrag(v);}
+pub fn QueryDrag(b:View,v:gui.Ui){b.QueryDrag(v);}
+pub fn Draw(b:View,v:gui.Ui,zh:bool,right:int64,y:int64){b.DrawArea(v,zh,right,y,v.height-28);}
+pub fn AdvanceInventory(b:View)->bool{return b.AdvanceInventory();}

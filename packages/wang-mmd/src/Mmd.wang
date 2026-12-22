@@ -1,0 +1,635 @@
+import binary;
+import utf8;
+import "LegacyName.wang" as legacy;
+@Version("1")
+
+pub class Material {
+    name:string;
+    r:float64; g:float64; b:float64; a:float64;
+    texture:int32;
+    count:int32;
+}
+
+pub class Bone {
+    name:string;
+    sourceName:string;
+    parent:int32;
+    x:float64; y:float64; z:float64;
+}
+
+pub class Model {
+    ok:bool;
+    error:string;
+    format:string;
+    name:string;
+    positions:List<float64>;
+    sdefVertices:int32;
+    qdefVertices:int32;
+    normals:List<float64>;
+    uvs:List<float64>;
+    weights:List<float64>;
+    indices:List<int32>;
+    joints:List<int32>;
+    bones:List<Bone>;
+    materials:List<Material>;
+    textures:List<string>;
+}
+
+fn Empty(reason:string) -> Model {
+    return new Model {ok:false,error:reason,format:"",name:"",sdefVertices:0,qdefVertices:0,positions:List.New(),
+        normals:List.New(),uvs:List.New(),weights:List.New(),indices:List.New(),
+        joints:List.New(),bones:List.New(),materials:List.New(),textures:List.New()};
+}
+
+// Counts, strings, indices and floating-point fields all pass through this
+// cursor. Never return a partially decoded model after a failed read.
+fn Width(n:int32) -> bool { return n==1 || n==2 || n==4; }
+
+class Reader {
+    data:bytes;
+    at:int32;
+    issue:string;
+    model:Model;
+    newer:bool;
+    unicode:bool;
+    extra:int32;
+    vi:int32; ti:int32; mi:int32; bi:int32; xi:int32; ri:int32;
+    vertices:int32;
+    boneCount:int32;
+
+    fn Fail(message:string) {
+        if (self.issue=="") { self.issue=message+" at byte "+ToString(self.at); }
+    }
+
+    fn Need(size:int32) -> bool {
+        if (self.issue!="") { return false; }
+        if (size<0 || size>self.data.Len()-self.at) { self.Fail("truncated data"); return false; }
+        return true;
+    }
+
+    fn Skip(size:int32) { if (self.Need(size)) { self.at+=size; } }
+
+    fn U(size:int32) -> int32 {
+        if (!self.Need(size)) { return 0; }
+        let v=binary.read_le(self.data,self.at,size);
+        self.at+=size;
+        return v as int32;
+    }
+
+    fn Signed(size:int32) -> int32 {
+        if (!self.Need(size)) { return 0; }
+        let v=binary.read_signed_le(self.data,self.at,size);
+        self.at+=size;
+        return v as int32;
+    }
+
+    fn Count(maximum:int32,minimumBytes:int32) -> int32 {
+        let n=self.Signed(4);
+        if (n<0 || n>maximum) { self.Fail("count outside limit"); return 0; }
+        if (!self.Need(n*minimumBytes)) { return 0; }
+        return n;
+    }
+
+    fn Ref(width:int32,count:int32,optional:bool) -> int32 {
+        let i=self.Signed(width);
+        if ((i<0 && !(optional && i== -1)) || i>=count) { self.Fail("invalid reference"); }
+        return i;
+    }
+
+    fn VertexIndex() -> int32 {
+        let v=self.U(self.vi);
+        if (v<0 || v>=self.vertices) { self.Fail("invalid vertex index"); }
+        return v;
+    }
+
+    fn Float() -> float64 {
+        if (!self.Need(4)) { return 0.0; }
+        let bits=binary.read_le(self.data,self.at,4);
+        self.at+=4;
+        if (bits%2147483648>=2139095040) { self.Fail("non-finite float"); return 0.0; }
+        let value=Math.Float32FromBits(bits as uint32);
+        return value as float64;
+    }
+
+    fn Floats(n:int32) {
+        var i:int32=0;
+        while (i<n && self.issue=="") { self.Float(); i+=1; }
+    }
+
+    fn Utf16(end:int32) -> string {
+        if ((end-self.at)%2!=0) { self.Fail("invalid UTF-16 length"); return ""; }
+        let dst=Bytes.New((end-self.at)/2*3);
+        var pos:int32=0;
+        while (self.at<end && self.issue=="") {
+            var ch=self.U(2) as int64;
+            if (ch>=55296 && ch<=57343) {
+                if (ch>=56320 || self.at==end) { self.Fail("invalid UTF-16 surrogate"); return ""; }
+                let low=self.U(2) as int64;
+                if (low<56320 || low>57343) { self.Fail("invalid UTF-16 surrogate"); return ""; }
+                ch=65536+(ch-55296)*1024+low-56320;
+            }
+            if (ch<128) { binary.write_le(dst,pos,1,ch); pos+=1; }
+            else {
+                if (ch<2048) { binary.write_le(dst,pos,1,192+ch/64); pos+=1; }
+                else {
+                    if (ch<65536) { binary.write_le(dst,pos,1,224+ch/4096); pos+=1; }
+                    else {
+                        binary.write_le(dst,pos,1,240+ch/262144);
+                        binary.write_le(dst,pos+1,1,128+ch/4096%64);
+                        pos+=2;
+                    }
+                    binary.write_le(dst,pos,1,128+ch/64%64); pos+=1;
+                }
+                binary.write_le(dst,pos,1,128+ch%64); pos+=1;
+            }
+        }
+        return Bytes.SnapshotUtf8Window(dst,0,pos);
+    }
+
+    fn Text() -> string {
+        let n=self.Count(1048576,1);
+        if (n==0) { return ""; }
+        let start=self.at;
+        if (self.unicode) { return self.Utf16(start+n); }
+        let valid=utf8.validator();
+        if (!valid.feed_window(self.data,start,n) || !valid.finish()) {
+            self.Fail("invalid UTF-8"); return "";
+        }
+        self.at+=n;
+        return Bytes.SnapshotUtf8Window(self.data,start,self.at);
+    }
+
+    fn Name() -> string {
+        let local=self.Text();
+        let universal=self.Text();
+        if (local=="") { return universal; }
+        return local;
+    }
+
+    fn BaseVertex() {
+        var j:int32=0;
+        while (j<3) { self.model.positions.Push(self.Float()); j+=1; }
+        j=0;
+        while (j<3) { self.model.normals.Push(self.Float()); j+=1; }
+        self.model.uvs.Push(self.Float());
+        self.model.uvs.Push(self.Float());
+    }
+
+    fn Pair(a:int32,b:int32,w:float64) {
+        if (w<0.0 || w>1.0) { self.Fail("invalid bone weight"); }
+        self.model.joints.Push(a); self.model.joints.Push(b);
+        self.model.joints.Push(0); self.model.joints.Push(0);
+        self.model.weights.Push(w); self.model.weights.Push(1.0-w);
+        self.model.weights.Push(0.0); self.model.weights.Push(0.0);
+    }
+
+    fn Vertex() {
+        self.BaseVertex();
+        self.Floats(self.extra*4);
+        let kind=self.U(1);
+        if (kind==0) { self.Pair(self.Signed(self.bi),0,1.0); }
+        else if (kind==1 || kind==3) {
+            let a=self.Signed(self.bi);
+            let b=self.Signed(self.bi);
+            self.Pair(a,b,self.Float());
+            // SDEF C, R0 and R1 affect deformation, never the bind pose.
+            if (kind==3) { self.model.sdefVertices+=1; self.Floats(9); }
+        } else if (kind==2 || (kind==4 && self.newer)) {
+            if (kind==4) { self.model.qdefVertices+=1; }
+            var j:int32=0;
+            while (j<4) { self.model.joints.Push(self.Signed(self.bi)); j+=1; }
+            j=0;
+            var total=0.0;
+            while (j<4) {
+                let w=self.Float();
+                if (w<0.0 || w>1.0) { self.Fail("invalid bone weight"); }
+                total+=w;
+                self.model.weights.Push(w);
+                j+=1;
+            }
+            if (total<0.999 || total>1.001) { self.Fail("invalid weight sum"); }
+        } else { self.Fail("unsupported deform mode"); }
+        self.Float();
+    }
+
+    fn Faces() {
+        let count=self.Count(3000000,self.vi);
+        if (count==0 || count%3!=0) { self.Fail("invalid triangle count"); return; }
+        var i:int32=0;
+        while (i<count && self.issue=="") {
+            self.model.indices.Push(self.VertexIndex());
+            i+=1;
+        }
+    }
+
+    fn Diffuse(name:string) -> Material {
+        let r=self.Float(); let g=self.Float();
+        let b=self.Float(); let alpha=self.Float();
+        self.Floats(7);
+        return new Material {name:name,r:r,g:g,b:b,a:alpha,texture: -1,count:0};
+    }
+
+    fn Materials() {
+        let textures=self.Count(65536,4);
+        var i:int32=0;
+        while (i<textures && self.issue=="") {
+            self.model.textures.Push(self.Text()); i+=1;
+        }
+        let count=self.Count(65536,86);
+        var remaining=self.model.indices.Len();
+        i=0;
+        while (i<count && self.issue=="") {
+            let m=self.Diffuse(self.Name());
+            let flags=self.U(1);
+            if (flags>=64) { self.Fail("point or line material"); }
+            self.Floats(5);
+            m.texture=self.Ref(self.ti,textures,true);
+            self.Ref(self.ti,textures,true);
+            if (self.U(1)>3) { self.Fail("environment blend"); }
+            let toon=self.U(1);
+            if (toon==0) { self.Ref(self.ti,textures,true); }
+            else if (toon!=1 || self.U(1)>9) { self.Fail("toon index"); }
+            self.Text();
+            m.count=self.Count(3000000,0);
+            if (m.count%3!=0 || m.count>remaining) { self.Fail("material range"); }
+            remaining-=m.count;
+            self.model.materials.Push(m);
+            i+=1;
+        }
+        if (remaining!=0) { self.Fail("incomplete material ranges"); }
+    }
+
+    fn BoneData() {
+        let name=self.Name();
+        let x=self.Float(); let y=self.Float(); let z=self.Float();
+        let parent=self.Ref(self.bi,self.boneCount,true);
+        self.model.bones.Push(new Bone {name:name,sourceName:name,parent:parent,x:x,y:y,z:z});
+        self.Skip(4);
+        let flags=self.U(2);
+        if (flags%2==1) { self.Ref(self.bi,self.boneCount,true); }
+        else { self.Floats(3); }
+        if (flags/256%4!=0) { self.Ref(self.bi,self.boneCount,false); self.Float(); }
+        if (flags/1024%2!=0) { self.Floats(3); }
+        if (flags/2048%2!=0) { self.Floats(6); }
+        if (flags/8192%2!=0) { self.Skip(4); }
+        if (flags/32%2!=0) {
+            self.Ref(self.bi,self.boneCount,false);
+            self.Count(1000000,0); self.Float();
+            let n=self.Count(65536,self.bi+1);
+            var i:int32=0;
+            while (i<n && self.issue=="") {
+                self.Ref(self.bi,self.boneCount,false);
+                let mode=self.U(1);
+                if (mode==1) { self.Floats(6); }
+                else if (mode!=0) { self.Fail("invalid IK limit"); }
+                i+=1;
+            }
+        }
+    }
+
+    fn Skeleton() {
+        if (self.issue!="") { return; }
+        let n=self.model.bones.Len();
+        if (n==0) { self.Fail("missing bones"); return; }
+        // Validate arbitrary file order without recursing on deep chains.
+        let state=Bytes.New(n);
+        var i:int32=0;
+        while (i<n) {
+            var p=i;
+            while (p!= -1 && state[p]==0) {
+                state[p]=1;
+                p=self.model.bones.Get(p).parent;
+            }
+            if (p!= -1 && state[p]==1) { self.Fail("bone cycle"); return; }
+            p=i;
+            while (p!= -1 && state[p]==1) {
+                state[p]=2;
+                p=self.model.bones.Get(p).parent;
+            }
+            i+=1;
+        }
+        i=0;
+        while (i<self.model.joints.Len()) {
+            let id=self.model.joints.Get(i);
+            if (id== -1 && self.model.weights.Get(i)==0.0) { self.model.joints.Set(i,0); }
+            else if (id<0 || id>=n) { self.Fail("invalid weighted joint"); return; }
+            i+=1;
+        }
+    }
+
+    fn Pmx() {
+        self.model.format="pmx";
+        self.at=4;
+        let version=self.U(4);
+        self.newer=version==0x40066666;
+        if (!self.newer && version!=0x40000000) { self.Fail("unsupported PMX version"); return; }
+        if (self.U(1)!=8) { self.Fail("PMX header length"); return; }
+        let encoding=self.U(1);
+        self.unicode=encoding==0;
+        self.extra=self.U(1);
+        self.vi=self.U(1); self.ti=self.U(1); self.mi=self.U(1);
+        self.bi=self.U(1); self.xi=self.U(1); self.ri=self.U(1);
+        if (encoding>1 || self.extra>4 || !Width(self.vi) || !Width(self.ti) ||
+            !Width(self.mi) || !Width(self.bi) || !Width(self.xi) || !Width(self.ri)) {
+            self.Fail("invalid PMX settings"); return;
+        }
+        self.model.name=self.Name();
+        self.Text(); self.Text();
+        self.vertices=self.Count(500000,37+self.bi+16*self.extra);
+        var i:int32=0;
+        while (i<self.vertices && self.issue=="") { self.Vertex(); i+=1; }
+        self.Faces();
+        self.Materials();
+        self.boneCount=self.Count(65536,26+self.bi*2);
+        i=0;
+        while (i<self.boneCount && self.issue=="") { self.BoneData(); i+=1; }
+        self.Skeleton();
+        self.PmxTail();
+    }
+
+    fn Fixed() -> string {
+        if (!self.Need(20)) { return ""; }
+        self.at+=20;
+        return legacy.Field(self.data,self.at-20,20);
+    }
+
+    fn LegacyJoint() -> int32 {
+        let id=self.U(2);
+        if (id==65535) { return -1; }
+        return id;
+    }
+
+    fn PmdMaterials() {
+        let n=self.Count(65536,70);
+        var remaining=self.model.indices.Len();
+        var i:int32=0;
+        while (i<n && self.issue=="") {
+            let mat=self.Diffuse("Material "+ToString(i+1));
+            self.Skip(2);
+            mat.count=self.Count(3000000,0);
+            if (mat.count%3!=0 || mat.count>remaining) { self.Fail("material range"); }
+            remaining-=mat.count;
+            let path=self.Fixed();
+            if (path!="") {
+                let sep=path.IndexOf("*");
+                var base=path;
+                if (sep>=0) { base=path.Substr(0,sep); }
+                let lower=base.ToLower();
+                if (base!="" && !lower.EndsWith(".sph") && !lower.EndsWith(".spa")) {
+                    mat.texture=self.model.textures.Len();
+                    self.model.textures.Push(base);
+                }
+            }
+            self.model.materials.Push(mat);
+            i+=1;
+        }
+        if (remaining!=0) { self.Fail("incomplete material ranges"); }
+    }
+
+    fn Pmd() {
+        self.model.format="pmd";
+        self.at=3;
+        if (self.U(4)!=0x3f800000) { self.Fail("unsupported PMD version"); return; }
+        self.model.name=self.Fixed();
+        self.Skip(256);
+        self.vertices=self.Count(65536,38);
+        var i:int32=0;
+        while (i<self.vertices && self.issue=="") {
+            self.BaseVertex();
+            let a=self.LegacyJoint();
+            let b=self.LegacyJoint();
+            let w=self.U(1);
+            self.Pair(a,b,(w as float64)/100.0);
+            self.Skip(1);
+            i+=1;
+        }
+        self.Faces();
+        self.PmdMaterials();
+        self.boneCount=self.U(2);
+        if (!self.Need(self.boneCount*39)) { return; }
+        i=0;
+        while (i<self.boneCount && self.issue=="") {
+            let name=self.Fixed();
+            let parent=self.LegacyJoint();
+            if (parent>=self.boneCount) { self.Fail("invalid PMD parent"); return; }
+            self.Skip(5);
+            let x=self.Float(); let y=self.Float(); let z=self.Float();
+            self.model.bones.Push(new Bone {name:name,sourceName:name,parent:parent,x:x,y:y,z:z});
+            i+=1;
+        }
+        self.Skeleton();
+        self.PmdTail();
+    }
+
+    fn PmdTail() {
+        let ik=self.U(2);
+        var i:int32=0;
+        while (i<ik && self.issue=="") {
+            if (self.U(2)>=self.boneCount || self.U(2)>=self.boneCount) { self.Fail("PMD IK bone"); }
+            let links=self.U(1);
+            self.Skip(2); self.Float();
+            var j:int32=0;
+            while (j<links && self.issue=="") {
+                if (self.U(2)>=self.boneCount) { self.Fail("PMD IK link"); }
+                j+=1;
+            }
+            i+=1;
+        }
+        let morphs=self.U(2);
+        var base:int32=0;
+        i=0;
+        while (i<morphs && self.issue=="") {
+            self.Skip(20);
+            let n=self.Count(500000,16);
+            let kind=self.U(1);
+            if (kind>4 || (i==0 && kind!=0)) { self.Fail("PMD morph type"); }
+            var limit=base;
+            if (kind==0) { limit=self.vertices; base=n; }
+            var j:int32=0;
+            while (j<n && self.issue=="") {
+                let id=self.U(4);
+                if (id<0 || id>=limit) { self.Fail("PMD morph vertex"); }
+                self.Floats(3);
+                j+=1;
+            }
+            i+=1;
+        }
+        let displayed=self.U(1);
+        i=0;
+        while (i<displayed && self.issue=="") {
+            if (self.U(2)>=morphs) { self.Fail("PMD morph display"); }
+            i+=1;
+        }
+        let frames=self.U(1);
+        self.Skip(frames*50);
+        let entries=self.Count(1000000,3);
+        i=0;
+        while (i<entries && self.issue=="") {
+            if (self.U(2)>=self.boneCount || self.U(1)>frames) { self.Fail("PMD frame bone"); }
+            i+=1;
+        }
+        if (self.at==self.data.Len()) { return; }
+        let english=self.U(1);
+        if (english==1) {
+            let name=self.Fixed();
+            if (name!="") { self.model.name=name; }
+            self.Skip(256);
+            i=0;
+            while (i<self.boneCount && self.issue=="") {
+                let label=self.Fixed();
+                let bone=self.model.bones.Get(i);
+                if (label!="") { bone.name=label; }
+                i+=1;
+            }
+            if (morphs>0) { self.Skip((morphs-1)*20); }
+            self.Skip(frames*50);
+        } else if (english!=0) { self.Fail("PMD English flag"); }
+        self.Skip(1000);
+        if (self.at==self.data.Len()) { return; }
+        let bodies=self.Count(65536,83);
+        i=0;
+        while (i<bodies && self.issue=="") {
+            self.Skip(20);
+            if (self.LegacyJoint()>=self.boneCount) { self.Fail("PMD body bone"); }
+            self.Body();
+            i+=1;
+        }
+        let constraints=self.Count(65536,124);
+        i=0;
+        while (i<constraints && self.issue=="") {
+            self.Skip(20);
+            self.Ref(4,bodies,true); self.Ref(4,bodies,true);
+            self.Floats(24);
+            i+=1;
+        }
+    }
+
+    fn Body() {
+        self.Skip(3);
+        if (self.U(1)>2) { self.Fail("rigid body shape"); }
+        self.Floats(14);
+        if (self.U(1)>2) { self.Fail("rigid body mode"); }
+    }
+
+    // These sections are structurally checked but never executed. In
+    // particular, material metadata and external parent IDs are inert.
+    fn Morph(kind:int32,morphs:int32) -> int32 {
+        if (kind==0 || kind==9) {
+            self.Ref(self.xi,morphs,false);
+            self.Float();
+        } else if (kind==1) {
+            self.VertexIndex(); self.Floats(3);
+        } else if (kind==2) {
+            self.Ref(self.bi,self.boneCount,false);
+            self.Floats(7);
+        } else if (kind<=7) {
+            self.VertexIndex(); self.Floats(4);
+        } else if (kind==8) {
+            self.Ref(self.mi,self.model.materials.Len(),true);
+            if (self.U(1)>1) { self.Fail("material morph operation"); }
+            self.Floats(28);
+        } else {
+            let body=self.Signed(self.ri);
+            if (body<0 || self.U(1)>1) { self.Fail("impulse morph"); }
+            self.Floats(6);
+            return body;
+        }
+        return -1;
+    }
+
+    fn Display(morphs:int32) {
+        let frames=self.Count(65536,13);
+        var i:int32=0;
+        while (i<frames && self.issue=="") {
+            self.Name();
+            if (self.U(1)>1) { self.Fail("display type"); }
+            let n=self.Count(1000000,2);
+            var j:int32=0;
+            while (j<n && self.issue=="") {
+                let k=self.U(1);
+                if (k==0) { self.Ref(self.bi,self.boneCount,false); }
+                else if (k==1) { self.Ref(self.xi,morphs,false); }
+                else { self.Fail("display entry"); }
+                j+=1;
+            }
+            i+=1;
+        }
+    }
+
+    fn SoftBody(bodies:int32) {
+        self.Name();
+        if (self.U(1)>1) { self.Fail("soft body shape"); }
+        self.Ref(self.mi,self.model.materials.Len(),false);
+        self.Skip(12); self.Floats(2); self.Skip(4);
+        self.Floats(18); self.Skip(16); self.Floats(3);
+        let anchors=self.Count(1000000,self.ri+self.vi+1);
+        var i:int32=0;
+        while (i<anchors && self.issue=="") {
+            self.Ref(self.ri,bodies,false); self.VertexIndex();
+            if (self.U(1)>1) { self.Fail("soft body anchor"); }
+            i+=1;
+        }
+        let pins=self.Count(500000,self.vi);
+        i=0;
+        while (i<pins && self.issue=="") { self.VertexIndex(); i+=1; }
+    }
+
+    fn PmxTail() {
+        let morphs=self.Count(65536,14);
+        var i:int32=0;
+        var lastBody:int32= -1;
+        while (i<morphs && self.issue=="") {
+            self.Name();
+            if (self.U(1)>4) { self.Fail("morph panel"); }
+            let kind=self.U(1);
+            if (kind>10 || (kind>8 && !self.newer)) { self.Fail("morph type"); }
+            let n=self.Count(1000000,5);
+            var j:int32=0;
+            while (j<n && self.issue=="") {
+                let body=self.Morph(kind,morphs);
+                if (body>lastBody) { lastBody=body; }
+                j+=1;
+            }
+            i+=1;
+        }
+        self.Display(morphs);
+        let bodies=self.Count(65536,69+self.bi);
+        if (lastBody>=bodies) { self.Fail("impulse body index"); }
+        i=0;
+        while (i<bodies && self.issue=="") {
+            self.Name();
+            self.Ref(self.bi,self.boneCount,true);
+            self.Body();
+            i+=1;
+        }
+        let joints=self.Count(65536,105+self.ri*2);
+        i=0;
+        while (i<joints && self.issue=="") {
+            self.Name();
+            let kind=self.U(1);
+            if (kind>5 || (!self.newer && kind>0)) { self.Fail("joint type"); }
+            self.Ref(self.ri,bodies,true); self.Ref(self.ri,bodies,true);
+            self.Floats(24);
+            i+=1;
+        }
+        if (self.newer) {
+            let soft=self.Count(65536,141+self.mi);
+            i=0;
+            while (i<soft && self.issue=="") { self.SoftBody(bodies); i+=1; }
+        }
+    }
+}
+
+pub fn Read(data:bytes) -> Model {
+    if (data.Len()<7 || data.Len()>67108864) { return Empty("MMD file size"); }
+    let m=Empty("");
+    let reader=new Reader {data:data,at:0,issue:"",model:m,newer:false,unicode:false,
+        extra:0,vi:2,ti:2,mi:2,bi:2,xi:2,ri:2,vertices:0,boneCount:0};
+    if (binary.read_le(data,0,4)==0x20584d50) { reader.Pmx(); }
+    else if (data[0]==80 && data[1]==109 && data[2]==100) { reader.Pmd(); }
+    else { return Empty("unknown MMD format"); }
+    if (reader.issue!="") { return Empty(reader.issue); }
+    if (reader.at!=data.Len()) { return Empty("unexpected trailing data"); }
+    m.ok=true;
+    return m;
+}

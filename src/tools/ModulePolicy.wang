@@ -1,0 +1,283 @@
+// Project module policy. A file is a Wang module, not an assembly symbol
+// or a filename prefix. Nothing in a policy is ever evaluated as code.
+import jsonwire;
+import "Asmdef.wang" as asm;
+import "ModuleStrip.wang" as strip;
+@Version("1")
+
+pub fn Quote(s:string)->string { return Json.Stringify(Json.FromString(s)); }
+
+pub fn Strings(items:List<string>)->string {
+    var s="[";
+    var i:int32=0;
+    while (i<items.Len()) {
+        if (i!=0) { s+=","; }
+        s+=Quote(items.Get(i)); i+=1;
+    }
+    return s+"]";
+}
+
+pub fn Has(items:List<string>,name:string)->bool {
+    var i:int32=0;
+    while (i<items.Len()) { if (items.Get(i)==name) { return true; } i+=1; }
+    return false;
+}
+
+// Json.Parse alone may collapse duplicate keys. Keep keys ASCII and
+// unescaped so that two spellings cannot refer to the same property.
+pub fn ObjectText(text:string,limit:int32)->bool {
+    if (text.Len()==0 || text.Len()>limit) { return false; }
+    let data=text.AsBytes();
+    let scan=jsonwire.scan_window(data,0,data.Len(),limit,20,131072);
+    if (!scan.ok || scan.tokens.Len()<2 || scan.tokens.Get(0).kind!="object_start") { return false; }
+    let seen:Map<string,bool> = Map.New();
+    let parents:List<int32> = List.New();
+    var i:int32=0;
+    var depth:int32=0;
+    while (i<scan.tokens.Len()) {
+        let t=scan.tokens.Get(i);
+        if (t.kind=="object_start") {
+            if (depth==parents.Len()) { parents.Push(i); } else { parents.Set(depth,i); }
+            depth+=1;
+        } else if (t.kind=="object_end") { depth-=1; }
+        else if (t.kind=="key") {
+            let name=data.Slice(t.start,t.end).AsString();
+            if (depth<1 || name.Len()>96 || name.IndexOf("\\")>=0) { return false; }
+            let tag=ToString(parents.Get(depth-1))+name;
+            if (seen.Has(tag)) { return false; }
+            seen.Set(tag,true);
+        } else if (t.kind=="number" && t.end-t.start>18) { return false; }
+        i+=1;
+    }
+    return depth==0;
+}
+
+pub fn Field(obj:json,key:string)->string {
+    let v=Json.Get(obj,key);
+    if (Json.Type(v)!="string") { return ""; }
+    return Json.AsString(v);
+}
+
+pub fn At(arr:json,i:int32)->json { return Json.Get(arr,"["+ToString(i)+"]"); }
+
+fn Fields(obj:json,names:string)->bool {
+    if (Json.Type(obj)!="object") { return false; }
+    let fields=Json.Keys(obj);
+    var i:int32=0;
+    while (i<fields.Len()) {
+        let key=fields.Get(i);
+        if (key=="" || key.IndexOf("|")>=0 || names.IndexOf("|"+key+"|")<0) { return false; }
+        i+=1;
+    }
+    return true;
+}
+
+fn Id(s:string)->bool {return Segment(s,96);}
+
+fn Segment(s:string,max:int32)->bool {
+    if (s.Len()==0 || s.Len()>max || s.StartsWith(".") || s.EndsWith(".") || s.IndexOf("..")>=0) { return false; }
+    var k:int32=0;
+    while (k<s.Len()) {
+        if ("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-".IndexOf(s.Substr(k,1))<0) { return false; }
+        k+=1;
+    }
+    return true;
+}
+
+pub fn SafePath(path:string)->bool {
+    if (!path.StartsWith("src/") || !path.EndsWith(".wang") || path.Len()>4096) { return false; }
+    let segments=path.Split("/");
+    var i:int32=1;
+    while (i<segments.Len()) {
+        let part=segments.Get(i);
+        if (!Segment(part,255)) { return false; }
+        let stem=part.ToLower().Split(".").Get(0);
+        if ("|aux|prn|nul|con|com0|com1|com2|com3|com4|com5|com6|com7|com8|com9|lpt0|lpt1|lpt2|lpt3|lpt4|lpt5|lpt6|lpt7|lpt8|lpt9|".IndexOf("|"+stem+"|")>=0) { return false; }
+        i+=1;
+    }
+    return true;
+}
+
+pub fn StageName(file:string)->string { return "src/project/"+file.Substr(4,file.Len()-4); }
+
+pub fn IsPlatform(name:string)->bool {
+    return name=="windows" || name=="macos" || name=="linux" || name=="android" ||
+        name=="ios" || name=="web" || name=="server";
+}
+
+pub class Selection {
+    ok:bool; error:string; level:string; platform:string;
+    managed:bool; gameplay:string; graph:asm.AsmGraph;
+    retained:List<string>; excluded:List<string>; reasons:List<string>;
+    files:List<string>;
+
+    fn Values(obj:json,key:string)->List<string> {
+        let result:List<string> = List.New();
+        if (!Json.Has(obj,key) || self.error!="") { return result; }
+        let items=Json.Get(obj,key);
+        if (Json.Type(items)!="array" || Json.Len(items)>512) {
+            self.error="expected bounded array for "+key; return result;
+        }
+        var i:int32=0;
+        while (i<Json.Len(items)) {
+            let v=At(items,i);
+            if (Json.Type(v)!="string") { self.error="expected string in "+key; return result; }
+            var s=Json.AsString(v);
+            if (key=="includePlatforms" || key=="excludePlatforms") {
+                s=s.ToLower();
+                if (!IsPlatform(s)) { self.error="unknown platform in "+key+": "+s; return result; }
+            }
+            var name=s;
+            if (key=="defineConstraints" && name.StartsWith("!")) { name=name.Substr(1,name.Len()-1); }
+            if (!Id(name) || Has(result,s)) { self.error="invalid or duplicate "+key+" value: "+s; return result; }
+            result.Push(s);
+            i+=1;
+        }
+        return result;
+    }
+
+    fn Add(row:json)->string {
+        if (!Fields(row,"|name|file|references|optionalReferences|defineConstraints|includePlatforms|excludePlatforms|testAssembly|")) {
+            return "unknown or malformed module field";
+        }
+        let name=Field(row,"name");
+        let path=Field(row,"file");
+        if (!Id(name) || !SafePath(path)) { return "invalid module name or source path: "+name; }
+        var i:int32=0;
+        while (i<self.graph.defs.Len()) {
+            let other=self.graph.defs.Get(i);
+            if (other.root.ToLower()==path.ToLower() || other.name.ToLower()==name.ToLower()) {
+                return "ambiguous module or file: "+name;
+            }
+            i+=1;
+        }
+        let d=asm.DefNew(name,path);
+        d.references=self.Values(row,"references");
+        d.optional_refs=self.Values(row,"optionalReferences");
+        d.define_constraints=self.Values(row,"defineConstraints");
+        d.platforms=self.Values(row,"includePlatforms");
+        d.exclude_platforms=self.Values(row,"excludePlatforms");
+        if (self.error!="") { return self.error; }
+        i=0;
+        while (i<d.platforms.Len()) {
+            if (Has(d.exclude_platforms,d.platforms.Get(i))) { return "conflicting platform in "+name+": "+d.platforms.Get(i); }
+            i+=1;
+        }
+        if (Json.Has(row,"testAssembly")) {
+            let test=Json.Get(row,"testAssembly");
+            if (Json.Type(test)!="bool") { return "expected testAssembly boolean"; }
+            d.test_assembly=Json.AsBool(test);
+        }
+        i=0;
+        while (i<d.optional_refs.Len()) {
+            if (Has(d.references,d.optional_refs.Get(i))) { return "conflicting dependency in "+name; }
+            i+=1;
+        }
+        return asm.Register(self.graph,d);
+    }
+
+    fn Load(text:string,overrideLevel:string,windowsDuo:bool)->string {
+        if (self.gameplay!="src/gameplay.wang" && self.gameplay!="src/GamePlay.wang") { return "expected project gameplay entry"; }
+        if (!IsPlatform(self.platform)) { return "invalid target platform"; }
+        let entries:List<string> = List.New();
+        var preserve:List<string> = List.New();
+        var exclude:List<string> = List.New();
+        var defines:List<string> = List.New();
+        if (self.managed) {
+            if (!ObjectText(text,262144)) { return "invalid, duplicate or oversized module policy"; }
+            let obj=Json.Parse(text);
+            if (!Fields(obj,"|format|level|modules|preserve|exclude|defines|") || Field(obj,"format")!="be.modules/1") {
+                return "expected be.modules/1 policy and known fields";
+            }
+            let items=Json.Get(obj,"modules");
+            if (Json.Type(items)!="array" || Json.Len(items)<1 || Json.Len(items)>512) { return "expected 1..512 modules"; }
+            self.level=Field(obj,"level");
+            if (self.level!="disabled" && self.level!="low" && self.level!="medium" && self.level!="high") {
+                return "invalid policy stripping level";
+            }
+            preserve=self.Values(obj,"preserve"); exclude=self.Values(obj,"exclude"); defines=self.Values(obj,"defines");
+            if (self.error!="") { return self.error; }
+            var j:int32=0;
+            while (j<Json.Len(items)) {
+                let why=self.Add(At(items,j));
+                if (why!="") { return why; }
+                let d=self.graph.defs.Get(j);
+                if (d.root==self.gameplay) { entries.Push(d.name); }
+                j+=1;
+            }
+            if (entries.Len()!=1) { return "gameplay entry must be listed exactly once"; }
+        } else {
+            if (overrideLevel!="" && overrideLevel!="disabled") { return "stripping requires game.modules.json"; }
+            let err=asm.Register(self.graph,asm.DefNew("Gameplay",self.gameplay));
+            if (err!="") { return err; }
+            entries.Push("Gameplay");
+        }
+        if (overrideLevel!="") { self.level=overrideLevel; }
+        if (windowsDuo && self.platform=="windows") {
+            // Windows imports Duo from its generated Player entry, outside
+            // gameplay.wang. Never let pruning make the host lose that root.
+            if (!self.managed) {
+                let why=asm.Register(self.graph,asm.DefNew("Duo","src/Duo.wang"));
+                if (why!="") { return why; }
+            }
+            var k:int32=0;
+            while (k<self.graph.defs.Len()) {
+                let module=self.graph.defs.Get(k);
+                if (module.root=="src/Duo.wang") { entries.Push(module.name); }
+                k+=1;
+            }
+            if (entries.Len()!=2) { return "Windows player imports src/Duo.wang but the module policy omits it"; }
+        }
+        let chosen=strip.Select(self.graph,self.level,self.platform,defines,entries,preserve,exclude);
+        if (!chosen.ok) { return chosen.error; }
+        self.retained=chosen.retained; self.excluded=chosen.excluded; self.reasons=chosen.reasons;
+        var i:int32=0;
+        while (i<self.graph.defs.Len()) {
+            let d=self.graph.defs.Get(i);
+            if (Has(self.retained,d.name)) { self.files.Push(d.root); }
+            i+=1;
+        }
+        return "";
+    }
+
+    pub fn EntrySource()->string {
+        if (!self.ok) { return ""; }
+        var contents="";
+        var i:int32=0;
+        while (i<self.files.Len()) {
+            let file=self.files.Get(i);
+            contents+="import \"project/"+file.Substr(4,file.Len()-4)+"\" as be_selected_"+ToString(i)+";\n";
+            i+=1;
+        }
+        return contents+"@Version(\"1\")\npub fn ModuleCount()->int32 \{ return "+ToString(i)+"; }\n";
+    }
+
+    pub fn Summary()->string {
+        if (!self.ok) { return "\{\"ok\":false,\"error\":"+Quote(self.error)+"}"; }
+        var s="\{\"format\":\"be.module-plan/1\",\"ok\":true,\"level\":"+Quote(self.level)+
+            ",\"platform\":"+Quote(self.platform)+",\"managed\":"+ToString(self.managed)+
+            ",\"gameplay\":"+Quote(self.gameplay)+",\"retained\":"+Strings(self.retained)+
+            ",\"excluded\":"+Strings(self.excluded)+",\"files\":"+Strings(self.files)+",\"decisions\":[";
+        var i:int32=0;
+        while (i<self.graph.defs.Len()) {
+            let d=self.graph.defs.Get(i);
+            if (i>0) { s+=","; }
+            s+="\{\"name\":"+Quote(d.name)+",\"file\":"+Quote(d.root)+",\"reason\":"+Quote(self.reasons.Get(i))+"}";
+            i+=1;
+        }
+        return s+"]}";
+    }
+}
+
+// The caller distinguishes a missing policy (empty text) from an empty file.
+pub fn Read(text:string,gameplay:string,platform:string,overrideLevel:string)->Selection {
+    return ReadProject(text,gameplay,platform,overrideLevel,false);
+}
+
+pub fn ReadProject(text:string,gameplay:string,platform:string,overrideLevel:string,windowsDuo:bool)->Selection {
+    let s=new Selection {ok:false,error:"",managed:text!="",platform:platform.ToLower(),gameplay:gameplay,level:"disabled",
+        graph:asm.GraphNew(),retained:List.New(),excluded:List.New(),reasons:List.New(),files:List.New()};
+    s.error=s.Load(text,overrideLevel,windowsDuo);
+    s.ok=s.error=="";
+    return s;
+}

@@ -1,0 +1,188 @@
+// Import-time work only. Keep source IDs distinct from array offsets.
+import jsonwire;
+@Version("1")
+
+class Node {
+    id:int32;kind:string;next:int32;name:string;
+    count:int64;life:int64;lift:int64;spread:int64;
+    gravity:int64;size:int64;color:int64;endColor:int64;
+}
+
+pub class Route {
+    count:int64;life:int64;lift:int64;spread:int64;
+    gravity:int64;size:int64;color:int64;endColor:int64;
+}
+
+pub fn Mix(h:int64,value:int64)->int64{
+    return (h*65537+value)%2147483647;
+}
+
+fn Integer(obj:json,key:string,low:int64,high:int64)->int64{
+    let field=Json.Get(obj,key);
+    if(Json.Type(field)!="int" && Json.Type(field)!="number"){return -1;}
+    let v=Json.AsI64(field);
+    if(v<low || v>high){return -1;}
+    return v;
+}
+
+fn Label(name:string)->bool{
+    if(name=="" || name.Len()>64 || name.Trim()!=name){return false;}
+    let data=name.AsBytes();var i:int32=0;
+    while(i<data.Len()){
+        if(data[i]<32 || data[i]==127){return false;}
+        i+=1;
+    }
+    return true;
+}
+
+// Reject ambiguity before the JSON object representation can collapse names.
+fn Scan(text:string)->bool{
+    if(text=="" || text.Len()>65536){return false;}
+    let bytesText=text.AsBytes();
+    let scan=jsonwire.scan_window(bytesText,0,bytesText.Len(),65536,5,8192);
+    if(!scan.ok || scan.tokens.Get(0).kind!="object_start"){return false;}
+    let seen:Map<string,bool> = Map.New();
+    let owners:List<int32> = List.New();var i:int32=0;
+    while(i<scan.tokens.Len()){
+        let t=scan.tokens.Get(i);
+        if(t.kind=="object_start"){owners.Push(i);}
+        if(t.kind=="object_end"){owners.Pop();}
+        if(t.kind=="string" || t.kind=="key"){
+            let raw=jsonwire.decode_string_window(bytesText,t.start,t.end-t.start,1024,512);
+            if(!raw.ok){return false;}
+            var k:int32=0;
+            while(k<raw.data.Len()){
+                if(raw.data[k]<32){return false;}
+                k+=1;
+            }
+            if(t.kind=="key"){
+                let key=ToString(owners.Get(owners.Len()-1))+":"+raw.data.AsString();
+                if(seen.Has(key)){return false;}
+                seen.Set(key,true);
+            }
+        }else if(t.kind=="number"){
+            if(t.end-t.start>10){return false;}
+            var k=t.start;
+            while(k<t.end){
+                if(bytesText[k]<48 || bytesText[k]>57){return false;}
+                k+=1;
+            }
+        }
+        i+=1;
+    }
+    return true;
+}
+
+pub class Program {
+    error:string;capacity:int64;seed:int64;canvas:bool;
+    nodes:List<Node>;index:Map<int32,int32>;names:Map<string,int32>;
+    routes:Map<int32,Route>;hash:int64;
+
+    fn Add(row:json)->string{
+        if(Json.Type(row)!="object"){return "expected node object";}
+        let id=Integer(row,"id",1,63) as int32;
+        if(id<0 || self.index.Has(id)){return "duplicate or out-of-range node id";}
+        let kind=Json.AsString(Json.Get(row,"kind"));
+        let n=new Node{id:id,kind:kind,next:0,name:"",count:0,life:0,lift:0,spread:0,
+            gravity:0,size:0,color:0,endColor:0};
+        let fields=Json.Keys(row).Len();
+        if(kind!="Output"){
+            n.next=Integer(row,"next",1,63) as int32;
+            if(n.next<0){return "expected next node id";}
+        }
+        if(kind=="Event"){
+            if(Json.Type(Json.Get(row,"name"))!="string"){return "expected event name";}
+            n.name=Json.AsString(Json.Get(row,"name"));
+            if(fields!=4 || !Label(n.name) || self.names.Has(n.name)){return "invalid or duplicate event name";}
+            self.names.Set(n.name,id);
+        }else if(kind=="Spawn"){
+            n.count=Integer(row,"count",1,4096);
+            if(fields!=4 || n.count<0){return "invalid Spawn count";}
+        }else if(kind=="Initialize"){
+            n.life=Integer(row,"life",1,3600);
+            n.lift=Integer(row,"lift",0,1000);n.spread=Integer(row,"spread",0,1000);
+            if(fields!=6 || n.life<0 || n.lift<0 || n.spread<0){return "invalid Initialize life, lift or spread";}
+        }else if(kind=="Update"){
+            n.gravity=Integer(row,"gravity",0,128);
+            if(fields!=4 || n.gravity<0){return "invalid Update gravity";}
+        }else if(kind=="Output"){
+            n.size=Integer(row,"size",1,10000);
+            n.color=Integer(row,"color",0,16777215);n.endColor=Integer(row,"endColor",0,16777215);
+            if(fields!=5 || n.size<0 || n.color<0 || n.endColor<0){return "invalid Output size or RGB24";}
+        }else{return "unsupported node kind";}
+        self.index.Set(id,self.nodes.Len());self.nodes.Push(n);
+        return "";
+    }
+
+    fn Link()->string{
+        let reached:Map<int32,bool> = Map.New();
+        let order=["Event","Spawn","Initialize","Update","Output"];
+        self.hash=Mix(self.capacity,self.seed);
+        var id:int32=1;
+        while(id<=63){
+            if(!self.index.Has(id)){id+=1;continue;}
+            let event=self.nodes.Get(self.index.Get(id));
+            if(event.kind!="Event"){id+=1;continue;}
+            let chain:List<int32> = List.New();
+            let seen:Map<int32,bool> = Map.New();
+            var next=id;
+            while(next!=0){
+                if(!self.index.Has(next)){return "missing target "+ToString(next);}
+                if(seen.Has(next)){return "cycle at node "+ToString(next);}
+                seen.Set(next,true);reached.Set(next,true);
+                let at=self.index.Get(next);
+                chain.Push(at);next=self.nodes.Get(at).next;
+            }
+            if(chain.Len()!=5){return "incomplete route for "+event.name;}
+            var k:int32=0;
+            while(k<chain.Len()){
+                if(self.nodes.Get(chain.Get(k)).kind!=order.Get(k)){return "incorrect node order for "+event.name;}
+                k+=1;
+            }
+            let spawn=self.nodes.Get(chain.Get(1));let init=self.nodes.Get(chain.Get(2));
+            let update=self.nodes.Get(chain.Get(3));let output=self.nodes.Get(chain.Get(4));
+            self.routes.Set(id,new Route{count:spawn.count,life:init.life,lift:init.lift,spread:init.spread,
+                gravity:update.gravity,size:output.size,color:output.color,endColor:output.endColor});
+            let bytesName=event.name.AsBytes();
+            self.hash=Mix(self.hash,id);k=0;
+            while(k<bytesName.Len()){self.hash=Mix(self.hash,bytesName[k]);k+=1;}
+            self.hash=Mix(Mix(Mix(self.hash,spawn.count),init.life),init.lift);
+            self.hash=Mix(Mix(self.hash,init.spread),update.gravity);
+            self.hash=Mix(Mix(Mix(self.hash,output.size),output.color),output.endColor);
+            id+=1;
+        }
+        id=1;
+        while(id<=63){
+            if(self.index.Has(id) && !reached.Has(id)){return "unreachable node "+ToString(id);}
+            id+=1;
+        }
+        return "";
+    }
+
+    fn Load(text:string)->string{
+        if(!Scan(text)){return "malformed graph, duplicate keys or unsupported numbers";}
+        let doc=Json.Parse(text);
+        if(Json.Keys(doc).Len()!=5 || Json.AsString(Json.Get(doc,"format"))!="be.vfxgraph/1"){return "expected be.vfxgraph/1";}
+        self.capacity=Integer(doc,"capacity",1,4096);self.seed=Integer(doc,"seed",1,2147483646);
+        if(self.capacity<0 || self.seed<0){return "invalid capacity or seed";}
+        let space=Json.AsString(Json.Get(doc,"space"));
+        if(space!="canvas" && space!="world"){return "expected canvas or world space";}
+        self.canvas=space=="canvas";
+        let rows=Json.Get(doc,"nodes");
+        if(Json.Type(rows)!="array" || Json.Len(rows)<5 || Json.Len(rows)>63){return "expected 5..63 nodes";}
+        var i:int32=0;
+        while(i<Json.Len(rows)){
+            let err=self.Add(Json.Get(rows,"["+ToString(i)+"]"));
+            if(err!=""){return "nodes["+ToString(i)+"]: "+err;}
+            i+=1;
+        }
+        return self.Link();
+    }
+}
+
+pub fn Compile(text:string)->Program{
+    let p=new Program{error:"",capacity:0,seed:0,canvas:false,nodes:List.New(),index:Map.New(),
+        names:Map.New(),routes:Map.New(),hash:0};
+    p.error=p.Load(text);
+    return p;
+}

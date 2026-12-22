@@ -1,6 +1,6 @@
 # 资产 GUID 与重命名/移动重构
 
-为工程 `assets/` 下的每个文件维护稳定的 128 位 GUID 侧车（`.meta`），并提供改名、移动时自动重写项目引用的原子重构命令。资源图的 `scene`/`texture`/`audio` 叶子、材质层的 `source`、目录清单的 `file` 与场景节点的 `.glb` `mesh` 可直接写 `guid:<guid>`，分别由 `read-graph.ps1`、`texture-import.mjs`、`asset-library.ps1` 与 `read-scene.ps1` 在烘焙/导入阶段解析为实际文件路径（Editor 场景预览同步解析）；manifest 固定为路径合同，验证显式拒绝其中的 `guid:` 引用。GUID 是资产的长期身份：文件改名或移动后 GUID 不变，`resolve`、`refs` 与 GUID 图引用仍能找到同一资产。
+为工程 `assets/` 下的每个文件维护稳定的 128 位 GUID 侧车（`.meta`），并提供改名、移动时自动重写项目引用的原子重构命令。资源图的 `scene`/`texture`/`audio` 叶子、材质层的 `source`、目录清单的 `file` 与场景节点的 `.glb` `mesh` 可直接写 `guid:<guid>`，分别由 `read-graph.ps1`、`texture-source.ps1`、`asset-library.ps1` 与 `read-scene.ps1` 在烘焙/导入阶段解析为实际文件路径（Editor 场景预览同步解析）；manifest 固定为路径合同，验证显式拒绝其中的 `guid:` 引用。GUID 是资产的长期身份：文件改名或移动后 GUID 不变，`resolve`、`refs` 与 GUID 图引用仍能找到同一资产。
 
 ## 侧车格式
 
@@ -11,7 +11,8 @@
 ```
 
 - GUID 为 32 位小写十六进制 UUIDv4（第 13 位为 `4`，第 17 位为 `8`、`9`、`a`、`b`）。不是内容哈希，也不作为安全凭据。
-- 范围是工程 `assets/` 下递归的全部普通文件（包括场景、图、贴图、模型、音频、目录清单等）；不包含 `.meta` 自身。资产相对路径最长 235 个字符，使侧车路径不超过 240。
+- 范围是工程 `assets/` 下递归的普通文件，包括场景、图、贴图、模型、音频和目录清单。扫描跳过名称以 `~` 结尾的条目，不把 `.meta` 当作新资产。
+- 路径按 UTF-16 代码单元计数，含 `assets/` 和目录分隔符。资产路径最多 4091，文件名最多 250，各目录名最多 255。追加 `.meta` 后上限分别为 4096 和 255。仅更改大小写时使用独立的同目录临时名，无需再缩短文件名。详见[长路径与分发边界](windows-long-paths.md)。
 - 资产或目录出现符号链接/重解析点、侧车格式错误、GUID 非法或重复、存在无主侧车（资产已删除但 `.meta` 还在）时拒绝操作，不会猜测或静默丢弃。资产文件缺失对应侧车时 `verify` 拒绝，`ensure` 补建。
 - 新建侧车与改写文档都写入同目录临时文件后原子移动；无法覆盖时清理临时文件并失败。
 
@@ -65,17 +66,18 @@ pwsh -NoProfile -File ./tools/be.ps1 asset move PROJECT ASSET NEW_PATH
 
 ## 图、材质层、目录清单与场景的 GUID 引用与 pin
 
-`blackengine.graph/1` 的 `scene`、`texture`、`audio`、`be.layers/1` 的每层 `source`、`*.catalog.json` 的每项 `file` 以及 `be.scene/1` 节点的 `.glb` `mesh` 可写 `guid:<32位小写UUIDv4>`。`tools/read-graph.ps1`、`tools/texture-import.mjs`、`tools/asset-library.ps1` 与 `tools/read-scene.ps1` 仅在含 GUID 引用时扫描文档所在目录（资产树）下的 `.meta` 侧车：
+`blackengine.graph/1` 的 `scene`、`texture`、`audio`、`be.layers/1` 的每层 `source`、`*.catalog.json` 的每项 `file` 以及 `be.scene/1` 节点的 `.glb` `mesh` 可写 `guid:<32位小写UUIDv4>`。`tools/read-graph.ps1`、`tools/texture-source.ps1`、`tools/asset-library.ps1` 与 `tools/read-scene.ps1` 仅在含 GUID 引用时扫描文档所在目录（资产树）下的 `.meta` 侧车：
 
-- 侧车必须是有效 `be.asset/1`，无链接，路径不超过 240，最多 65536 个，单文件不超过 1024 字节；格式错误、重复或未知 GUID 显式拒绝。
+- 侧车必须是有效 `be.asset/1`，无链接，最多 65536 个，单文件不超过 1024 字节。格式错误、重复或未知 GUID 会被拒绝。图、材质层、场景及资产库导入器从资产目录开始扫描，侧车相对该目录最多 4089 个单元，另为 `assets/` 保留 7 个。
+- 目录清单的 `file` 仍受库格式限制，最长 512 个单元、最多 24 段，每段不超过 127。GUID 解析成功后仍须满足使用方的格式约束。
 - 图解析结果必须仍能通过原有 `Source-File` 校验（相对图目录、组件名、扩展名与大小上限），返回计划中的 `Assets.<id>.Value`/`Selected` 为实际文件绝对路径。因此 `cook-graph.ps1`、`project-graph.ps1`、`publish-bundle.ps1`、`player.ps1` 与 `live-graph.ps1` 无需理解 GUID 即可使用；`-Inspect` 仍显示作者写的值。
-- 材质层解析结果取代 GUID 路径后仍走原有 `layerPath` 校验（相对表目录、组件名、扩展名、链接与尺寸），返回给 `cookTexture` 依赖集合的是解析后的实际文件路径，因此 `cook-texture.ps1` 与 `cook-graph.ps1` 的缓存和依赖追踪照常工作。
+- [资源图](../tools/cook-graph.ps1)和[独立烘焙](../tools/cook-texture.ps1)通过同一套 [GUID 索引](../tools/asset-guid-map.ps1)解析每层文件，检查相对路径、文件名、扩展名、链接和 32 MiB 输入上限。Wang 在私有目录内把调色板或静态 RGB8/RGBA8 PNG 烘焙为 BTX1 或 BTX2。缓存按层顺序、格式和源内容计算。移动资产与侧车后按新文件路径报告依赖，未改内容的层组可以复用。
 - 目录清单解析结果取代 GUID 路径后仍走原有 `Get-LibraryFile` 校验（相对库 `assets/` 目录、路径组件、链接）并计算 SHA-256；`be library verify` 与 `be library import` 对清单中的 GUID 一视同仁，导入的 WAL1 对象布局不变。
 - 场景解析结果必须仍为 `.glb` 且通过原有模型路径组件、链接、扩展名、单文件 32 MiB / 总量 64 MiB / 最多 64 个模型预算；返回文档的 `nodes[].mesh`、`-InspectModels` 与 `-Dependencies` 使用解析后的实际路径，因此 `cook-scene.ps1`、`cook-graph.ps1`、`player.ps1` 与 `mini-game.ps1` 照常工作。
 - 只用路径引用的旧图/旧层/旧清单/旧场景不触发侧车扫描，行为不变。
 - `be asset pin PROJECT [ASSET_OR_GUID]` 把图、材质层、目录清单与场景中目标为工程资产的路径叶子改写为 `guid:<guid>`，带选择器时只改与该资产对应的边；写入前严格校验 JSON，写入后重新扫描，失败回滚。manifest 修改前仍用 `rename`/`move`。
 - `verify`/`refs` 支持图、材质层、目录清单与场景的 GUID 引用：`refs` 的 `target` 是当前解析出的资产路径，`guid` 是同一 GUID，`value` 保留 `guid:...` 原文；未知或格式错误的 GUID 引用让 `verify` 失败。
-- `rename`/`move` 不改写 GUID 引用（GUID 未变，无需改图/层/清单/场景），只统计实际改写的路径引用。手动把资产文件与 `.meta` 一起改名/移动后，`verify`、`read-graph.ps1`、`texture-import.mjs`、`asset-library.ps1`、`read-scene.ps1` 与后续烘焙依旧解析到新路径。
+- `rename`/`move` 不改写 GUID 引用（GUID 未变，无需改图/层/清单/场景），只统计实际改写的路径引用。手动把资产文件与 `.meta` 一起改名/移动后，`verify`、`read-graph.ps1`、`texture-source.ps1`、`asset-library.ps1`、`read-scene.ps1` 与后续烘焙依旧解析到新路径。
 
 ## 重构语义与失败保护
 
@@ -98,10 +100,10 @@ pwsh -NoProfile -File ./tools/be.ps1 asset move PROJECT ASSET NEW_PATH
 
 ## 编辑器 Project 面板
 
-- [AssetGuid.wang](../editor/src/AssetGuid.wang) 提供纯解析函数：`valid(guid)` 校验 32 位小写 UUIDv4；`parse_meta(text)` 只接受规范单行 `be.asset/1` 侧车（最多 1024 字符，拒绝乱序/额外字段/错误版本/无效 GUID）；`format_meta(guid)`、`reference(guid)` 与 `caption(zh,guid)` 对无效 GUID 返回空字符串。
-- [Browser.wang](../editor/src/Browser.wang) 新增 `selected_path(b)`（仅当前高亮的非目录项）、`guid_at(b,path)`（沿用目录链固定、单硬链接与 1024 字节上限，从 `assets/...` 读取并解析 `<path>.meta`，缺失/坏文件返回空）与 `copy_guid(b)`（刷新后写入剪贴板并返回 GUID）。Project 面板在列表区底部显示 `GUID <32hex>` 与 Copy 按钮（单列与双列，高度足够时；选中无侧车文件时不占布局），点击 `br:copyguid` 由工作区显示已复制状态。
-- Project 面板重构操作：高亮文件时按 `F2` 打开重命名提示、`Ctrl+Shift+M` 打开移动提示；提示框输入目标（Enter 提交、Esc 取消），`rename_target`/`move_target`/`safe_asset_path` 先做资产路径与文件名校验，非法或相同路径不提交。提交后经 `host.asset_refactor` 仅启动可信引擎固定脚本 `tools/asset-guid.ps1 -Action rename|move -Project ... -Source ... -Target ...`（不执行工程代码），任务成功后刷新 Project 面板并显示状态，失败显示 Console 提示。手输提示不修改工程，确认后才调用既有原子重构命令。
-- 场景预览同步：`source.glb_path` 接受 `guid:<uuid>`；`Models.wang` 在加载 GUID 网格时通过 `Sys.FsWalk(root/assets)` 扫描 `.glb.meta` 并用 `host.snapshot(...,1024,true)` 校验规范侧车，保留场景中的 GUID 作为模型键、按解析出的实际 `.glb` 路径读取与计预算，缺失/坏/重复侧车拒绝加载。
+- [AssetGuid.wang](../editor/src/AssetGuid.wang) 的 `Valid(guid)` 校验 32 位小写 UUIDv4。`ParseMeta(text)` 只接受规范单行 `be.asset/1` 侧车，最多 1024 字符，拒绝乱序、额外字段、错误版本或无效 GUID。`FormatMeta(guid)`、`Reference(guid)` 与 `Caption(zh,guid)` 对无效 GUID 返回空字符串。
+- [Browser.wang](../editor/src/Browser.wang) 的 `SelectedPath(b)` 返回当前高亮文件。`GuidAt(b,path)` 校验路径及侧车并读取 GUID，缺失或损坏时返回空字符串。`CopyGuid(b)` 刷新后写入剪贴板。高度足够时，Project 面板在列表底部显示 GUID 与 Copy 按钮。
+- 高亮文件后，按 `F2` 打开重命名提示，按 `Ctrl+Shift+M` 打开移动提示。`RenameTarget`、`MoveTarget` 和 `SafeAssetPath` 先校验资产路径及文件名。输入期间不会写入工程。按 Esc 取消，按 Enter 提交到 `Host.AssetRefactor`。Windows 的这条路径需要随引擎提供 `tools/asset-guid.ps1`。CLI 的 `rename` 只接受新文件名，`move` 接受完整的工程相对目标路径。前台交互和实际平台支持另行验证。
+- `Source.GlbPath` 接受 `guid:<uuid>`。加载 GUID 网格时，[Models.wang](../editor/src/Models.wang) 用 `Sys.FsWalk` 扫描资产树的 `.meta`，用 `Host.Snapshot` 读取最多 1024 字节。模型键保留 GUID，实际读取与预算按解析后的 `.glb` 文件计算。无效、缺失和重复的 GUID 会被拒绝。
 - 无窗口验证（2026-12-18）：
 
 ```text
@@ -117,9 +119,12 @@ wang test tests/Browser.test.wang -j 1 -> 62 passed, 0 skipped, 0 failed
 
 ```powershell
 pwsh -NoProfile -File ./tools/test-asset-guid.ps1
+pwsh -NoProfile -File ./tools/test-texture-cook.ps1
 ```
 
-2026-12-18 本机结果：
+macOS 下的材质层回归覆盖 343 个单元的相对路径、改名后场景和纹理复用、单层改动引发局部重烘、损坏缓存重建和 4 项拒绝。512×512 PNG 输出 BTX1，双层材质输出 BTX2。Windows 实机未验证。
+
+以下为 2026-12-18 的历史记录。当时材质层通过 Node 导入，当前两条烘焙入口均调用 Wang。
 
 ```json
 {"asset":"ok","templateAssets":13,"templateRefs":27,"miniRefs":11,"rejections":39,"elapsedMs":28177}
@@ -144,5 +149,5 @@ pwsh -NoProfile -File tools/test-asset-library.ps1
 
 ## 忽略规则（Unity 风格 `~` 后缀）
 
-- `assets/` 下任意文件或目录名以 `~` 结尾（如 `assets/sprites~/`、`assets/draft.glb~`）会被资产管线忽略：不生成 `.meta`、不进入 GUID 索引、不参与 `read-graph` 解析、`texture-import` 图层扫描和 `asset-audit` 展开，编辑器 `AssetGuid.SafeAssetPath` 也拒绝这类路径。
+- `assets/` 下任意文件或目录名以 `~` 结尾（如 `assets/sprites~/`、`assets/draft.glb~`）会被资产管线忽略：不生成 `.meta`、不进入 GUID 索引、不参与 `read-graph` 解析、`texture-source.ps1` 图层扫描和 `asset-audit` 展开，编辑器 `AssetGuid.SafeAssetPath` 也拒绝这类路径。
 - 与 Unity 的 `~` 约定一致，适合放测试资源、备份或草稿，不需要在导出前手动删除；不要依赖这些路径作为运行资产。

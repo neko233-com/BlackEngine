@@ -1,0 +1,396 @@
+// BlackEngine — runtime regional font loader / hot-swap registry.
+//
+// Keeps DynamicFont faces keyed by logical names and binds locale fallback
+// stacks (for example "zh-Hant-TW" -> zh-Hant -> zh -> default). A reload is
+// transactional: bytes are parsed and validated before the old face is
+// replaced; stale revisions and bad files keep the previous face alive.
+import "./DynamicFont.wang" as dyn;
+import "../core/Image.wang" as image;
+@Version("1")
+
+pub class FontFaceRecord {
+    key: string;
+    path: string;
+    face: dyn.DynamicFont;
+    revision: int64;
+    checksum: int64;
+    bytes: int64;
+}
+
+pub class FontLoadResult {
+    ok: bool;
+    key: string;
+    revision: int64;
+    checksum: int64;
+    bytes: int64;
+    error: string;
+}
+
+pub class FontStore {
+    faces: Map<string, FontFaceRecord>;
+    order: List<string>;
+    localeStacks: Map<string, List<string>>;
+    defaultKey: string;
+    revision: int64;
+    errors: int64;
+    lastError: string;
+
+    fn FailResult(key: string, reason: string) -> FontLoadResult {
+        self.errors += 1;
+        self.lastError = reason;
+        return new FontLoadResult { ok: false, key: key, revision: 0, checksum: 0, bytes: 0, error: reason };
+    }
+
+    fn Load(key: string, path: string, revision: int64,
+        checkSum: bool, expected: int64) -> FontLoadResult {
+        if (!ValidKey(key)) { return self.FailResult(key, "invalid_key"); }
+        if (path == "" || path.Len() > 1024) { return self.FailResult(key, "invalid_path"); }
+        if (revision < 1) { return self.FailResult(key, "invalid_revision"); }
+        if (self.faces.Has(key)) {
+            if (revision <= self.faces.Get(key).revision) {
+                return self.FailResult(key, "stale_revision");
+            }
+        } else if (self.faces.Len() as int64 >= 256) {
+            return self.FailResult(key, "font_limit");
+        }
+        let face = dyn.DynamicFontLoad(path);
+        if (!face.valid && face.error == "too_short" && face.bytes == 0) {
+            return self.FailResult(key, "empty_file");
+        }
+        if (!face.valid) { return self.FailResult(key, face.error); }
+        let sum = dyn.DynamicFontChecksum(face);
+        if (checkSum && expected != sum) {
+            return self.FailResult(key, "checksum_mismatch");
+        }
+        let rec = new FontFaceRecord {
+            key: key, path: path, face: face, revision: revision,
+            checksum: sum, bytes: face.bytes,
+        };
+        if (!self.faces.Has(key)) { self.order.Push(key); }
+        self.faces.Set(key, rec);
+        if (self.defaultKey == "") { self.defaultKey = key; }
+        self.revision += 1;
+        return new FontLoadResult {
+            ok: true, key: key, revision: revision, checksum: sum, bytes: face.bytes, error: "",
+        };
+    }
+
+    fn SetDefault(key: string) -> bool {
+        if (!self.faces.Has(key)) { return false; }
+        self.defaultKey = key;
+        return true;
+    }
+
+    fn ResetCounters() {
+        self.errors = 0;
+        self.lastError = "";
+    }
+
+    fn Bind(locale: string, keys: List<string>) -> bool {
+        let code = NormalizeLocale(locale);
+        if (code == "" || keys.Len() > 16) {
+            self.errors += 1; self.lastError = "invalid_binding"; return false;
+        }
+        var i: int32 = 0;
+        while (i < keys.Len()) {
+            let key = keys.Get(i);
+            if (!ValidKey(key) || !self.faces.Has(key)) {
+                self.errors += 1; self.lastError = "unknown_font_key"; return false;
+            }
+            i += 1;
+        }
+        let copy: List<string> = List.New();
+        i = 0;
+        while (i < keys.Len()) { copy.Push(keys.Get(i)); i += 1; }
+        self.localeStacks.Set(code, copy);
+        return true;
+    }
+}
+
+pub fn FontStoreNew() -> FontStore {
+    return new FontStore {
+        faces: Map.New(), order: List.New(), localeStacks: Map.New(),
+        defaultKey: "", revision: 0, errors: 0, lastError: "",
+    };
+}
+
+fn ValidKey(key: string) -> bool {
+    if (key == "" || key.Len() > 64) { return false; }
+    if (key.Contains(" ") || key.Contains("\t") || key.Contains("\n") || key.Contains("\r")) { return false; }
+    return true;
+}
+
+// Canonical lowercase BCP47-ish locale; '_' -> '-', alnum/dash only.
+fn NormalizeLocale(raw: string) -> string {
+    var s = raw.Trim().Replace("_", "-").ToLower();
+    if (s == "" || s.Len() > 32) { return ""; }
+    let parts = s.Split("-");
+    if (parts.Len() == 0 || parts.Len() > 4) { return ""; }
+    var out = "";
+    var i: int32 = 0;
+    while (i < parts.Len()) {
+        let p = parts.Get(i);
+        if (p == "" || p.Len() > 8) { return ""; }
+        var j: int32 = 0;
+        while (j < p.Len()) {
+            let c = p.Substr(j, 1).AsBytes();
+            if (c.Len() != 1) { return ""; }
+            let v = c[0] as int64;
+            if (!((v >= 48 && v <= 57) || (v >= 97 && v <= 122))) { return ""; }
+            j += 1;
+        }
+        if (out != "") { out = out + "-"; }
+        out = out + p;
+        i += 1;
+    }
+    return out;
+}
+
+fn ParentLocale(code: string) -> string {
+    let parts = code.Split("-");
+    if (parts.Len() <= 1) { return ""; }
+    var out = "";
+    var i: int32 = 0;
+    while (i < parts.Len() - 1) {
+        if (out != "") { out = out + "-"; }
+        out = out + parts.Get(i);
+        i += 1;
+    }
+    return out;
+}
+
+pub fn FontStoreLocale(locale: string) -> string {
+    return NormalizeLocale(locale);
+}
+
+pub fn FontStoreAdd(store: FontStore, key: string, path: string) -> FontLoadResult {
+    return FontStoreLoad(store, key, path, 1);
+}
+
+// Load or hot-replace a face. revision must be strictly increasing per key.
+pub fn FontStoreLoad(store: FontStore, key: string, path: string, revision: int64) -> FontLoadResult {
+    return store.Load(key, path, revision, false, 0);
+}
+
+pub fn FontStoreLoadChecked(store: FontStore, key: string, path: string, revision: int64,
+    expectedChecksum: int64) -> FontLoadResult {
+    return store.Load(key, path, revision, true, expectedChecksum);
+}
+
+pub fn FontStoreCount(store: FontStore) -> int64 { return store.order.Len() as int64; }
+pub fn FontStoreKeyAt(store: FontStore, i: int64) -> string {
+    if (i < 0 || i >= store.order.Len() as int64) { return ""; }
+    return store.order.Get(i as int32);
+}
+pub fn FontStoreHas(store: FontStore, key: string) -> bool { return store.faces.Has(key); }
+// Explicit whole-face acquisition owns a byte snapshot and fresh caches.
+// Draw calls borrow the registered face in place and never use this API.
+pub fn FontStoreFace(store: FontStore, key: string) -> dyn.DynamicFont {
+    if (!store.faces.Has(key)) { return dyn.DynamicFontLoadBytes(Bytes.New(0)); }
+    return dyn.DynamicFontLoadBytes(store.faces.Get(key).face.data);
+}
+pub fn FontStorePath(store: FontStore, key: string) -> string {
+    if (!store.faces.Has(key)) { return ""; }
+    return store.faces.Get(key).path;
+}
+pub fn FontStoreRevision(store: FontStore, key: string) -> int64 {
+    if (!store.faces.Has(key)) { return 0; }
+    return store.faces.Get(key).revision;
+}
+pub fn FontStoreChecksum(store: FontStore, key: string) -> int64 {
+    if (!store.faces.Has(key)) { return 0; }
+    return store.faces.Get(key).checksum;
+}
+pub fn FontStoreBytes(store: FontStore, key: string) -> int64 {
+    if (!store.faces.Has(key)) { return 0; }
+    return store.faces.Get(key).bytes;
+}
+pub fn FontStoreRevisionAll(store: FontStore) -> int64 { return store.revision; }
+pub fn FontStoreDefaultKey(store: FontStore) -> string { return store.defaultKey; }
+pub fn FontStoreSetDefault(store: FontStore, key: string) -> bool {
+    return store.SetDefault(key);
+}
+pub fn FontStoreError(store: FontStore) -> string { return store.lastError; }
+pub fn FontStoreErrorCount(store: FontStore) -> int64 { return store.errors; }
+pub fn FontStoreResetCounters(store: FontStore) {
+    store.ResetCounters();
+}
+
+pub fn FontStoreBind(store: FontStore, locale: string, keys: List<string>) -> bool {
+    return store.Bind(locale, keys);
+}
+
+pub fn FontStoreStackFor(store: FontStore, locale: string) -> List<string> {
+    let out: List<string> = List.New();
+    let code = NormalizeLocale(locale);
+    if (code == "") { return out; }
+    var cur = code;
+    var steps: int64 = 0;
+    while (cur != "" && steps < 8) {
+        if (store.localeStacks.Has(cur)) {
+            let list = store.localeStacks.Get(cur);
+            var i: int32 = 0;
+            while (i < list.Len()) {
+                let k = list.Get(i);
+                if (store.faces.Has(k)) { out.Push(k); }
+                i += 1;
+            }
+            return out;
+        }
+        cur = ParentLocale(cur);
+        steps += 1;
+    }
+    if (store.defaultKey != "") { out.Push(store.defaultKey); }
+    return out;
+}
+
+pub fn FontStoreResolvedKey(store: FontStore, locale: string, ch: string) -> string {
+    let stack = FontStoreStackFor(store, locale);
+    var i: int32 = 0;
+    while (i < stack.Len()) {
+        let key = stack.Get(i);
+        if (store.faces.Has(key)) {
+            let face = store.faces.Get(key).face;
+            if (dyn.DynamicFontGlyphIndex(face, ch) > 0) { return key; }
+        }
+        i += 1;
+    }
+    // Last resort: registered faces in registration order.
+    var j: int32 = 0;
+    while (j < store.order.Len()) {
+        let key = store.order.Get(j);
+        if (store.faces.Has(key)) {
+            let face = store.faces.Get(key).face;
+            if (dyn.DynamicFontGlyphIndex(face, ch) > 0) { return key; }
+        }
+        j += 1;
+    }
+    return "";
+}
+
+pub fn FontStoreResolve(store: FontStore, locale: string, ch: string) -> dyn.DynamicFont {
+    let key = FontStoreResolvedKey(store, locale, ch);
+    return FontStoreFace(store, key);
+}
+
+// Draw one character at the pen/baseline convention of DynamicFontDrawAt.
+// y is the top of the line box. Returns the horizontal advance in pixels.
+pub fn FontStoreDrawChar(store: FontStore, locale: string, ch: string, size: int64,
+    img: image.Image, x: int64, y: int64, rgb: int64) -> int64 {
+    let key = FontStoreResolvedKey(store, locale, ch);
+    if (key == "") { return 0; }
+    let face = store.faces.Get(key).face;
+    let r = (rgb / 65536) % 256;
+    let g = (rgb / 256) % 256;
+    let b = rgb % 256;
+    face.Paint(0, ch, size, img, x, y + dyn.DynamicFontAscent(face, size), r, g, b);
+    return dyn.DynamicFontAdvancePx(face, ch, size);
+}
+
+// Cross-face fallback text draw: each scalar uses the locale stack, falling
+// back to other registered faces when the preferred font has no glyph.
+pub fn FontStoreDrawText(store: FontStore, locale: string, text: string, size: int64,
+    img: image.Image, x: int64, y: int64, maxWidth: int64, rgb: int64) -> int64 {
+    if (store.order.Len() == 0 || size < 4 || size > 512 || text == "" || maxWidth < 0) { return 0; }
+    let baseKey = FontStoreResolvedKey(store, locale, "A");
+    var baseKeyUsed = baseKey;
+    if (baseKeyUsed == "") { baseKeyUsed = store.order.Get(0); }
+    if (!store.faces.Has(baseKeyUsed)) { return 0; }
+    let baseFace = store.faces.Get(baseKeyUsed).face;
+    if (!baseFace.valid) { return 0; }
+    let ascent = dyn.DynamicFontAscent(baseFace, size);
+    let lineHeight = dyn.DynamicFontLineHeight(baseFace, size);
+    let chars = text.Replace("\r\n", "\n").Replace("\r", "\n").Split("");
+    var pen: int64 = 0;
+    var line: int64 = 0;
+    var drawn: int64 = 0;
+    var prevKey = "";
+    var prevGid: int64 = 0;
+    var i: int32 = 0;
+    let r = (rgb / 65536) % 256;
+    let g = (rgb / 256) % 256;
+    let b = rgb % 256;
+    while (i < chars.Len()) {
+        let start = i;
+        var ch = chars.Get(start);
+        if (ch == "\n") {
+            pen = 0; line += 1; prevKey = ""; prevGid = 0;
+            i = start + 1;
+            continue;
+        }
+        var copies: int64 = 1;
+        if (ch == "\t") { ch = " "; copies = 4; }
+        var resolvedMissing = false;
+        var key = FontStoreResolvedKey(store, locale, ch);
+        if (key == "") {
+            ch = "?";
+            key = FontStoreResolvedKey(store, locale, ch);
+            resolvedMissing = true;
+        }
+        if (key == "") {
+            prevKey = ""; prevGid = 0;
+            i = start + 1;
+            continue;
+        }
+        let face = store.faces.Get(key).face;
+        var gid = dyn.DynamicFontGlyphIndex(face, ch);
+        if (gid == 0) { gid = dyn.DynamicFontGlyphIndex(face, "?"); }
+        var consumed: int32 = 1;
+        if (copies == 1 && gid > 0 && !resolvedMissing) {
+            let nextGids: List<int64> = List.New();
+            var j: int32 = start + 1;
+            var probes: int64 = 0;
+            var keep = true;
+            while (j < chars.Len() && probes < 15 && keep) {
+                let nc = chars.Get(j);
+                if (nc == "\n" || nc == "\t") {
+                    keep = false;
+                } else {
+                    let nk = FontStoreResolvedKey(store, locale, nc);
+                    if (nk != key) {
+                        keep = false;
+                    } else {
+                        let ng = dyn.DynamicFontGlyphIndex(face, nc);
+                        if (ng <= 0) {
+                            keep = false;
+                        } else {
+                            nextGids.Push(ng);
+                            j += 1;
+                            probes += 1;
+                        }
+                    }
+                }
+            }
+            if (nextGids.Len() > 0) {
+                let match = dyn.DynamicFontMatchLigature(face, gid, nextGids);
+                if (match.found && match.components >= 2) {
+                    gid = match.glyphId;
+                    consumed = match.components as int32;
+                }
+            }
+        }
+        let single = copies == 1;
+        var kern: int64 = 0;
+        if (single && prevKey == key && prevGid > 0 && gid > 0) {
+            kern = dyn.DynamicFontKerningGidPx(face, prevGid, gid, size);
+        }
+        var adv = dyn.DynamicFontAdvanceGidPx(face, gid, size) * copies;
+        if (maxWidth > 0 && pen > 0 && pen + kern + adv > maxWidth) {
+            pen = 0; line += 1; kern = 0; prevKey = ""; prevGid = 0;
+        }
+        if (single && prevKey == key && prevGid > 0 && gid > 0) { pen += kern; }
+        let baseY = y + line * lineHeight + ascent;
+        if (face.Paint(gid, "", size, img, x + pen, baseY, r, g, b)) { drawn += 1; }
+        pen += adv;
+        if (single && gid > 0) { prevKey = key; prevGid = gid; } else { prevKey = ""; prevGid = 0; }
+        i = start + consumed;
+    }
+    return drawn;
+}
+
+// ASCII-only lowercase helper for hot reload messages/diagnostics.
+pub fn FontStoreSummary(store: FontStore) -> string {
+    return "fonts=" + ToString(store.order.Len() as int64) +
+        " revision=" + ToString(store.revision) +
+        " errors=" + ToString(store.errors);
+}

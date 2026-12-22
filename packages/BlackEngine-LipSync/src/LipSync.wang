@@ -1,0 +1,209 @@
+// One stream per voice. No playback clock or PCM storage is owned here.
+import wav;
+@Version("1")
+
+pub class Config {
+    windowMs:int32; gate:float64; full:float64;
+    attackMs:int32; releaseMs:int32;
+}
+
+pub fn Defaults()->Config {
+    return new Config{windowMs:10,gate:0.015,full:0.30,attackMs:30,releaseMs:90};
+}
+
+// Full-range linear slew. Use actual samples, including the short last window.
+fn Slew(base:float64,target:float64,frames:int64,rate:int32,ms:int32)->float64 {
+    if (frames<=0 || target==base) {return base;}
+    if (ms==0) {return target;}
+    let span=rate*ms;
+    let delta=(frames as float64)*1000.0/(span as float64);
+    if (Math.Abs(target-base)<=delta+0.000000000001) {return target;}
+    if (target>base) {return base+delta;}
+    return base-delta;
+}
+
+// Inputs are normalized. The sentinel cannot be mistaken for a valid opening.
+pub fn Mix(base:float64,opening:float64,weight:float64)->float64 {
+    if (!(base>=0.0 && base<=1.0 && opening>=0.0 && opening<=1.0 &&
+          weight>=0.0 && weight<=1.0)) {return 0.0-1.0;}
+    if (weight==1.0) {return opening;}
+    return base+(opening-base)*weight;
+}
+
+pub class Driver {
+    connected:bool; finished:bool; error:string;
+    rate:int32; channels:int32;
+    frames:int64; windows:int64; published:int64;
+    rms:float64; value:float64;
+    gate:float64; full:float64; attackMs:int32; releaseMs:int32;
+    units:int32; fraction:int32; width:int32; pending:int32; energy:int64;
+    last:float64; tailFrames:int64;
+
+    fn Fail(reason:string)->bool {self.error=reason;return false;}
+
+    // End of window n is floor(n * rate * windowMs / 1000). Only the
+    // remainder is carried, so an unbounded stream never multiplies n.
+    fn Schedule() {
+        let total=self.units+self.fraction;
+        self.width=total/1000;
+        self.fraction=total%1000;
+    }
+
+    pub fn Reset() {
+        self.error="";self.finished=false;
+        self.frames=0;self.windows=0;self.published=0;
+        self.rms=0.0;self.value=0.0;self.last=0.0;self.tailFrames=0;
+        self.energy=0;self.pending=0;self.fraction=0;
+        self.Schedule();
+    }
+
+    pub fn Disconnect() {
+        self.connected=false;self.rate=0;self.channels=0;self.units=0;
+        self.Reset();
+    }
+
+    pub fn Open(rate:int32,channels:int32,cfg:Config)->bool {
+        if (rate<8000 || rate>384000) {return self.Fail("invalid_rate");}
+        if (channels!=1 && channels!=2) {return self.Fail("invalid_channels");}
+        if (cfg.windowMs<1 || cfg.windowMs>100) {return self.Fail("invalid_window_ms");}
+        if (!(cfg.gate>=0.0 && cfg.gate<cfg.full && cfg.full<=1.0)) {
+            return self.Fail("invalid_thresholds");
+        }
+        if (cfg.attackMs<0 || cfg.releaseMs<0 || cfg.attackMs>2000 || cfg.releaseMs>2000) {
+            return self.Fail("invalid_slew");
+        }
+        self.rate=rate;self.channels=channels;self.units=rate*cfg.windowMs;
+        self.gate=cfg.gate;self.full=cfg.full;
+        self.attackMs=cfg.attackMs;self.releaseMs=cfg.releaseMs;
+        self.connected=true;
+        self.Reset();
+        return true;
+    }
+
+    pub fn NextFrames()->int32 {
+        if (!self.connected || self.finished) {return 0;}
+        return self.width-self.pending;
+    }
+
+    fn Publish() {
+        let count=self.pending*self.channels;
+        self.rms=Math.Sqrt((self.energy as float64)/(count as float64))/32768.0;
+        var target=0.0;
+        if (self.rms>=self.full) {target=1.0;}
+        else if (self.rms>self.gate) {target=(self.rms-self.gate)/(self.full-self.gate);}
+        var duration=self.releaseMs;
+        if (target>self.value) {duration=self.attackMs;}
+        self.value=Slew(self.value,target,self.pending,self.rate,duration);
+        self.windows+=1;self.published=self.frames;
+        self.energy=0;self.pending=0;
+        self.Schedule();
+    }
+
+    // A block may cross any number of analysis boundaries but must contain
+    // whole PCM frames. On error no sample or pending energy is consumed.
+    pub fn Push(data:bytes,offset:int32,length:int32)->bool {
+        if (!self.connected) {return self.Fail("disconnected");}
+        if (self.finished) {return self.Fail("finished");}
+        if (offset<0 || offset>data.Len() || length<0 || length>data.Len()-offset) {
+            return self.Fail("invalid_window");
+        }
+        let stride=self.channels*2;
+        if (length%stride!=0) {return self.Fail("partial_frame");}
+        if (length/stride>1048576) {return self.Fail("block_limit");}
+        var pos=offset;
+        let end=offset+length;
+        while (pos<end) {
+            let n=Math.Imin((end-pos)/stride,self.width-self.pending) as int32;
+            let stop=pos+n*stride;
+            var sum=self.energy;
+            // Widen before squaring. Even 100 ms of two full-scale channels
+            // at 384 kHz fits in int64. Never sum signed channels first.
+            while (pos<stop) {
+                var sample=(data[pos] as int64)+(data[pos+1] as int64)*256;
+                if (sample>=32768) {sample-=65536;}
+                sum+=sample*sample;pos+=2;
+            }
+            self.energy=sum;self.pending+=n;self.frames+=n as int64;
+            if (self.pending==self.width) {self.Publish();}
+        }
+        self.error="";return true;
+    }
+
+    pub fn Finish()->bool {
+        if (!self.connected) {return self.Fail("disconnected");}
+        if (!self.finished) {
+            if (self.pending>0) {self.Publish();}
+            self.last=self.value;self.finished=true;
+        }
+        self.error="";return true;
+    }
+
+    // Advance by additional silent frames on the same clock. Derive from
+    // the last opening so tail chunk sizes do not change the release.
+    pub fn Tail(frames:int32)->bool {
+        if (!self.finished) {return self.Fail("not_finished");}
+        if (frames<0) {return self.Fail("invalid_tail");}
+        if (frames>0) {
+            self.tailFrames=Math.Imin(self.tailFrames+frames,self.rate*2);
+            self.rms=0.0;
+            self.value=Slew(self.last,0.0,self.tailFrames,self.rate,self.releaseMs);
+        }
+        self.error="";return true;
+    }
+}
+
+pub fn New()->Driver {
+    return new Driver{connected:false,finished:false,error:"",rate:0,channels:0,
+        frames:0,windows:0,published:0,rms:0.0,value:0.0,gate:0.0,full:1.0,
+        attackMs:0,releaseMs:0,units:0,fraction:0,width:0,pending:0,energy:0,
+        last:0.0,tailFrames:0};
+}
+
+pub class Track {
+    ok:bool;error:string;rate:int32;channels:int32;frames:int64;releaseMs:int32;
+    ends:List<int64>;values:List<float64>;
+
+    // Cursor is the number of frames already heard. The first window
+    // cannot influence an earlier cursor, including on reverse seeks.
+    pub fn AtFrame(frame:int64)->float64 {
+        if (!self.ok || frame<0) {return 0.0;}
+        var lo:int32=0;var hi=self.ends.Len();
+        while (lo<hi) {
+            let mid=lo+(hi-lo)/2;
+            if (self.ends.Get(mid)<=frame) {lo=mid+1;}
+            else {hi=mid;}
+        }
+        if (lo==0) {return 0.0;}
+        let level=self.values.Get(lo-1);
+        if (frame<=self.frames) {return level;}
+        return Slew(level,0.0,frame-self.frames,self.rate,self.releaseMs);
+    }
+}
+
+fn Rejected(reason:string)->Track {
+    return new Track{ok:false,error:reason,rate:0,channels:0,frames:0,releaseMs:0,
+        ends:List.New(),values:List.New()};
+}
+
+pub fn ReadWav(data:bytes,cfg:Config)->Track {
+    if (data.Len()>67108864) {return Rejected("byte_limit");}
+    let info=wav.inspect_pcm16(data,0,data.Len(),16777216,256);
+    if (!info.ok) {return Rejected(info.code);}
+    if (info.frames==0) {return Rejected("empty_audio");}
+    let d=New();
+    if (!d.Open(info.sample_rate,info.channels,cfg)) {return Rejected(d.error);}
+    let total=info.frames as int64;
+    if (total*1000>(d.units as int64)*65536) {return Rejected("window_limit");}
+    let t=Rejected("");
+    t.rate=d.rate;t.channels=d.channels;t.frames=total;t.releaseMs=d.releaseMs;
+    let stride=d.channels*2;
+    var pos=info.pcm_offset;
+    while (d.frames<total) {
+        let n=Math.Imin(total-d.frames,d.NextFrames() as int64) as int32;
+        if (!d.Push(data,pos,n*stride)) {return Rejected(d.error);}
+        pos+=n*stride;
+        if (d.frames==total) {d.Finish();}
+        t.ends.Push(d.published);t.values.Push(d.value);
+    }
+    t.ok=true;return t;
+}

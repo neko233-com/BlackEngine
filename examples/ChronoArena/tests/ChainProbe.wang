@@ -1,0 +1,246 @@
+// Bounded foreground measurement. Never link the event source into the player.
+import gui;
+import "FrameProfile.wang" as profile;
+import os;
+import "AppEvents.wang" as events;
+import "../src/Input.wang" as input;
+import "../src/Combat.wang" as game;
+import "../src/Arena.wang" as arena;
+import "../src/Impact.wang" as impact;
+import "../src/Presentation.wang" as presentation;
+import "../../../src/render/FixedTick.wang" as fixed;
+
+@Version("1")
+
+fn Close() -> game.State {
+    let s=game.New();
+    s.x= -500;
+    s.ex=500;
+    return s;
+}
+
+class Series {
+    name: string;
+    start: List<int64>;
+    present: List<int64>;
+
+    fn Add(start: int64, present: int64) {
+        self.start.Push(start);
+        self.present.Push(present);
+    }
+
+    fn Report(rounds: int64) {
+        Assert(self.start.Len()==rounds && self.present.Len()==rounds);
+        presentation.Report(self.start,self.name+"_start");
+        presentation.Report(self.present,self.name+"_present");
+    }
+}
+
+fn SeriesNew(name: string) -> Series {
+    return new Series { name:name,start:List.New(),present:List.New() };
+}
+
+// One event in flight. A tick may enqueue a command without beginning its
+// action. A render frame may contain zero ticks, or several consecutive ticks.
+class Trace {
+    phase: int32;
+    sent: int64;
+    mapped: int64;
+    accepted: int64;
+    started: int64;
+    mapTimes: List<int64>;
+    acceptTimes: List<int64>;
+    actions: List<Series>;
+
+    fn Inject(s: game.State) {
+        if (self.sent!=0 || self.phase>=4) { return; }
+        if (self.phase>=2) {
+            if (s.hits!=self.phase-1) { return; }
+            Assert(s.stop>0 && game.InField(s));
+        }
+        var key: int64=38;
+        if (self.phase==0) { key=14; }
+        if (self.phase==3) { key=49; }
+        self.sent=events.QueueKey(key);
+    }
+
+    fn Mapped(c: input.Controls,key: int64,stamp: int64) {
+        Assert(c.focused && !c.quit && !c.reset && !c.flash && !c.slow && c.dx==0 && c.dz==0);
+        if (self.sent==0 || self.mapped!=0) { return; }
+        Assert(c.field==(self.phase==0) && c.dodge==(self.phase==3));
+        Assert(c.attack==(self.phase==1 || self.phase==2));
+        Assert((c.field && key==69) || (c.attack && key==74) || (c.dodge && key==32));
+        self.mapped=stamp;
+    }
+
+    fn Advanced(s: game.State,n: game.State,stamp: int64) {
+        if (self.sent==0 || self.started!=0) { return; }
+        let slash=n.attack>s.attack;
+        let field=n.field>s.field;
+        let evade=n.dodge>s.dodge && n.attack==0 && s.attack>0;
+        if (self.accepted==0) {
+            if (self.phase==0) { Assert(field); }
+            if (self.phase==1) { Assert(slash && game.InField(s)); }
+            if (self.phase==2) { Assert(s.stop>0 && n.queuedAttack==20 && !slash); }
+            if (self.phase==3) { Assert(s.stop>0 && n.queuedDodge==12 && !evade); }
+            self.accepted=stamp;
+        }
+        if ((self.phase==0 && field) || (self.phase==3 && evade)
+            || ((self.phase==1 || self.phase==2) && slash)) {
+            self.started=stamp;
+        }
+    }
+
+    fn Presented(s: game.State,stamp: int64) {
+        if (self.started==0) { return; }
+        Assert(self.sent<=self.mapped && self.mapped<=self.accepted
+            && self.accepted<=self.started && self.started<=stamp);
+        Assert(game.InField(s));
+        if (self.phase==3) { Assert(s.dodge>0 && s.attack==0); }
+        if (self.phase==1 || self.phase==2) { Assert(s.attack>0); }
+        self.mapTimes.Push(self.mapped-self.sent);
+        self.acceptTimes.Push(self.accepted-self.sent);
+        self.actions.Get(self.phase).Add(self.started-self.sent,stamp-self.sent);
+        self.phase+=1;
+        self.sent=0;
+        self.mapped=0;
+        self.accepted=0;
+        self.started=0;
+    }
+}
+
+fn main() {
+    if (os.platform()!="macos") { Io.Println("ChainProbe requires macOS AppKit"); os.exit(1); }
+    let warmCount: int32=60;
+    let limit: int32=2200;
+    let frames=profile.Allocate(warmCount+limit);
+    let rendererPass=presentation.New(true);
+    let start=gui.micros();
+    let v=gui.window("Chrono Arena   /   Synthetic action test",1280,720);
+    let windowReady=gui.micros();
+    let scene=arena.New(v);
+    let stageReady=gui.micros();
+    let post=impact.New(v);
+    let postReady=gui.micros();
+    let c=input.New();
+    let trace=new Trace { phase:0,sent:0,mapped:0,accepted:0,started:0,
+        mapTimes:List.New(),acceptTimes:List.New(),actions:List.New() };
+    trace.actions.Push(SeriesNew("field"));
+    trace.actions.Push(SeriesNew("slash"));
+    trace.actions.Push(SeriesNew("combo"));
+    trace.actions.Push(SeriesNew("cancel"));
+    let tick=fixed.DtFromFps(120);
+    let clock=fixed.StepperNew(tick,8);
+    var count: int32=0;
+    let rounds: int64=12;
+    var completed: int64=0;
+    var state=Close();
+    var prior=Close();
+    var remainder: int64=0;
+    var hit: int64= -1000000;
+    let focusStart=gui.micros();
+    events.WaitFocused(c,v);
+    let focusReady=gui.micros();
+    var warm: int32=0;
+    var last=focusReady;
+    while (warm<warmCount) {
+        let f=frames.Get(warm);
+        f.previous=last;
+        f.inject=last;
+        f.poll=last;
+        gui.poll(v);
+        f.mapping=gui.micros();
+        input.Poll(c,v);
+        Assert(!v.close && c.focused);
+        let labels=v.labels.Len();
+        let width=post.width;
+        let height=post.height;
+        f.simulate=gui.micros();
+        f.draw=f.simulate;
+        rendererPass.Draw(v,scene,post,prior,state,0,1000,0,true);
+        f.swap=gui.micros();
+        gui.present(v);
+        last=gui.micros();
+        f.end=last;
+        f.post=rendererPass.worldEnd;
+        f.hud=rendererPass.postEnd;
+        f.labels=v.labels.Len()-labels;
+        f.resized=width!=post.width || height!=post.height;
+        warm+=1;
+    }
+    var previous=last;
+    while (completed<rounds && count<limit) {
+        let f=frames.Get(warmCount+count);
+        f.previous=last;
+        f.round=completed+1;
+        f.phase=trace.phase;
+        let labels=v.labels.Len();
+        let width=post.width;
+        let height=post.height;
+        f.inject=gui.micros();
+        trace.Inject(state);
+        f.poll=gui.micros();
+        gui.poll(v);
+        let now=gui.micros();
+        f.mapping=now;
+        input.Poll(c,v);
+        trace.Mapped(c,v.key,gui.micros());
+        Assert(!v.close && v.width==1280 && v.height==720 && now>=previous);
+        f.simulate=gui.micros();
+        let units=(now-previous)*fixed.MsScale()+remainder;
+        previous=now;
+        remainder=units%1000;
+        let step=fixed.StepperAdvance(clock,units/1000,tick);
+        Assert(step.Ok && !step.Overflow);
+        var j: int64=0;
+        while (j<step.Steps) {
+            let next=game.Step(state,c.dx,c.dz,c.attack,c.dodge,c.slow,c.field);
+            trace.Advanced(state,next,gui.micros());
+            if (next.enemyHp<state.enemyHp) { hit=now; }
+            prior=state;
+            state=next;
+            input.Consume(c);
+            j+=1;
+        }
+        f.draw=gui.micros();
+        rendererPass.Draw(v,scene,post,prior,state,step.Alpha,(now-hit)/1000,0,c.focused);
+        f.swap=gui.micros();
+        gui.present(v);
+        let presented=gui.micros();
+        f.end=presented;
+        f.batches=v.host.batches;
+        f.post=rendererPass.worldEnd;
+        f.hud=rendererPass.postEnd;
+        f.tick=state.tick;
+        f.steps=step.Steps;
+        // Below the pinned GUI's 320-label eviction threshold, each newly
+        // cached label corresponds to one rasterization and texture upload.
+        Assert(v.labels.Len()<320);
+        f.labels=v.labels.Len()-labels;
+        f.resized=width!=post.width || height!=post.height;
+        count+=1;
+        last=presented;
+        trace.Presented(state,presented);
+        if (trace.phase==4 && state.dodge<=10) {
+            Assert(state.hits==2 && state.hp==100 && state.enemyHp==90 && state.dodge>0);
+            completed+=1;
+            trace.phase=0;
+            state=Close();
+            prior=Close();
+            hit= -1000000;
+        }
+    }
+    let renderer=v.host.renderer;
+    input.Release(c);
+    impact.Release(v,post);
+    arena.Release(v,scene);
+    gui.shutdown(v);
+    Assert(completed==rounds && trace.acceptTimes.Len()==rounds*4);
+    Io.Println("Synthetic AppKit {renderer} 1280x720 rounds={completed} dropped={clock.Overflows}");
+    Io.Println("setup_us window={windowReady-start} scene={stageReady-windowReady} post={postReady-stageReady} focus={focusReady-focusStart}");
+    profile.Report(frames,warmCount,count);
+    presentation.Report(trace.mapTimes,"post_to_map");
+    presentation.Report(trace.acceptTimes,"post_to_accept");
+    var k: int32=0;
+    while (k<trace.actions.Len()) { trace.actions.Get(k).Report(rounds); k+=1; }
+}

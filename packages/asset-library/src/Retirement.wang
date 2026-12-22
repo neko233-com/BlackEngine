@@ -1,0 +1,72 @@
+// Ordered completion markers for an append-only retirement list. The caller
+// owns the objects and must remove exactly the prefix returned by Poll.
+@Version("1")
+
+pub interface Timeline {
+    fn Submit(slot:int32) -> bool;
+    fn Test(slot:int32) -> int32; // 1 complete, 0 pending, anything else failed
+    fn Drop(slot:int32);
+}
+
+pub class Queue {
+    sizes:List<int32>;
+    head:int32;
+    count:int32;
+    covered:int32;
+    faulted:bool;
+    peak:int32;
+    full:int64;
+
+    // pending includes prior sealed batches. A marker covers only the new
+    // suffix. Never extend an existing marker to cover a later draw.
+    pub fn Seal(driver:Timeline,pending:int32) -> bool {
+        Assert(pending>=self.covered);
+        if (self.faulted) { return false; }
+        if (pending==self.covered) { return true; }
+        if (self.count==self.sizes.Len()) {
+            self.full+=1;
+            return false;
+        }
+        let tail=(self.head+self.count)%self.sizes.Len();
+        if (!driver.Submit(tail)) {
+            self.faulted=true;
+            return false;
+        }
+        self.sizes.Set(tail,pending-self.covered);
+        self.covered=pending;
+        self.count+=1;
+        if (self.count>self.peak) { self.peak=self.count; }
+        return true;
+    }
+
+    fn Pop(driver:Timeline) {
+        driver.Drop(self.head);
+        self.covered-=self.sizes.Get(self.head);
+        self.head=(self.head+1)%self.sizes.Len();
+        self.count-=1;
+    }
+
+    pub fn Poll(driver:Timeline) -> int32 {
+        let before=self.covered;
+        while (self.count>0 && !self.faulted) {
+            let status=driver.Test(self.head);
+            if (status==0) { break; }
+            if (status!=1) { self.faulted=true; break; }
+            self.Pop(driver);
+        }
+        return before-self.covered;
+    }
+
+    // Only after the backend has waited for every outstanding submission.
+    pub fn AfterFinish(driver:Timeline) {
+        while (self.count>0) { self.Pop(driver); }
+        self.faulted=false;
+    }
+}
+
+pub fn Create(maxBatches:int32) -> Queue {
+    Assert(maxBatches>=1 && maxBatches<=32);
+    let sizes:List<int32> = List.New();
+    while (sizes.Len()<maxBatches) { sizes.Push(0); }
+    return new Queue {sizes:sizes,head:0,count:0,covered:0,faulted:false,peak:0,full:0};
+}

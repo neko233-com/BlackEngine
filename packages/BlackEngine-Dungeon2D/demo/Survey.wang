@@ -1,0 +1,237 @@
+// Midnight Survey: cache one Full HD paper chart on the GPU. Geometry for the
+// route, compass and pulses follows logical cells without moving the map.
+import gui;
+import "Viewport.wang" as viewport;
+import "../examples/Atlas.wang" as atlas;
+import "../src/Dungeon2D.wang" as dungeon;
+import "../../../src/core/Image.wang" as image;
+import "Expedition.wang" as game;
+@Version("1")
+
+fn Proc(name:string)->ptr {return gui.gl_proc(name);}
+
+fn Chart(img:image.Image,m:dungeon.Map,unlocked:bool){
+    atlas.Paper(img);
+    atlas.Contour(img,m,6,8,0x071220);
+    atlas.Contour(img,m,5,3,0x76593d);
+    atlas.Contour(img,m,4,0,0xe1bb78);
+    atlas.Contour(img,m,2,0,0x122837);
+    atlas.Contour(img,m,0,0,0x6bafa7);
+    atlas.Contour(img,m,-1,0,0x26555e);
+    var i:int32=0;
+    while(i<m.rooms.Len()){
+        let room=m.rooms.Get(i);
+        let x=atlas.X(m,room.center);let y=atlas.Y(m,room.center);
+        let r=Math.Imin(room.width,room.height)*10-12;
+        atlas.Aura(img,x,y,r+12,0x62cabb,80);
+        atlas.Rose(img,x,y,r,0xb0f4d7,102);
+        i+=1;
+    }
+    if(!unlocked){
+        atlas.Seal(img,m,m.key,0xffd275);
+        atlas.Seal(img,m,m.door,0xff8b79);
+    }
+    atlas.Seal(img,m,m.exit,0xc9a6ff);
+    // Two inset strips leave all playable cells unobstructed.
+    atlas.Plate(img,640,45,576,17,14,0x0b2030,255);
+    atlas.Plate(img,640,675,576,17,14,0x0b2030,255);
+    atlas.Rose(img,85,45,12,0xffd995,255);
+    atlas.Rose(img,1195,45,12,0xffd995,255);
+}
+
+fn Label(v:gui.Ui,fit:viewport.Fit,x:int64,y:int64,w:int64,s:string,ink:int64,bg:int64){
+    gui.label(v,fit.X(x),fit.Y(y+12)-12,fit.X(x+w)-fit.X(x),s,ink,bg);
+}
+
+fn Hud(v:gui.Ui,run:game.Expedition,fit:viewport.Fit){
+    let bg:int64=0x0b2030;
+    let gold:int64=0xffd58a;
+    let teal:int64=0x80f1dc;
+    let white:int64=0xe3f2ed;
+    Label(v,fit,105,33,214,"MIDNIGHT   SURVEY",gold,bg);
+    Label(v,fit,333,33,155,"Floor   0"+ToString(run.level)+"  /  03",white,bg);
+    var task="Find the amber key";
+    if(run.player.hasKey){task="Gate open    /    Reach the portal";}
+    if(run.player.escaped){
+        task="Enter    /    Descend to next floor";
+        if(run.level==3){task="All clear!    Enter for a new run";}
+    }
+    Label(v,fit,494,33,338,task,teal,bg);
+    Label(v,fit,845,33,139,"Steps   "+ToString(run.player.steps),white,bg);
+    var slot="No checkpoint";
+    if(run.checkpoint!=""){slot="Checkpoint ready";}
+    Label(v,fit,1001,33,184,slot,gold,bg);
+    Label(v,fit,84,663,240,"WASD  /  Arrows   Move",white,bg);
+    Label(v,fit,338,663,175,"R   Restart floor",white,bg);
+    Label(v,fit,526,663,232,"K   Save     L   Restore",white,bg);
+    Label(v,fit,770,663,111,"Esc   Exit",white,bg);
+    var hint=run.note;
+    if(hint==""){hint="Follow the golden trail";}
+    Label(v,fit,885,663,307,hint,gold,bg);
+}
+
+pub class Board {
+    fit:viewport.Fit;
+    texture:ptr;paper:image.Image;raw:ptr;digest:int64;unlocked:bool;
+    route:List<int32>;revision:int64;lastCell:int32;fromX:int64;fromY:int64;started:int64;
+    begin:ptr;end:ptr;vertex:ptr;color:ptr;uv:ptr;bind:ptr;
+    ringX:List<float64>;ringY:List<float64>;
+
+    fn Bake(m:dungeon.Map,unlocked:bool)->bool {
+        Chart(self.paper,m,unlocked);
+        var i:int32=0;
+        let rgb=self.paper.rgb;
+        let count=(atlas.Width*atlas.Height) as int32;
+        while(i<count){
+            let base=i*3;
+            let packed=rgb.Get(base)+rgb.Get(base+1)*256+rgb.Get(base+2)*65536+4278190080;
+            Ptr.StoreI32(Ptr.Add(self.raw,(i as int64)*4),packed);
+            i+=1;
+        }
+        Ptr.CallVoid(self.bind,3553,Ptr.LoadI32(self.texture));
+        Ptr.CallVoid(Proc("glTexImage2D"),3553,0,0x8058,atlas.Width,atlas.Height,0,6408,5121,self.raw);
+        Ptr.CallVoid(self.bind,3553,0);
+        if(Ptr.CallI32(Proc("glGetError"))!=0){return false;}
+        self.digest=m.Hash();self.unlocked=unlocked;
+        return true;
+    }
+
+    fn Sync(run:game.Expedition,now:int64)->bool {
+        if(run.revision==self.revision){return true;}
+        let m=run.floor;let p=run.player;
+        let changed=self.digest!=m.Hash();
+        if(changed || self.unlocked!=p.hasKey){
+            if(!self.Bake(m,p.hasKey)){return false;}
+        }
+        var target=m.key;
+        if(p.hasKey){target=m.exit;}
+        self.route=m.Path(p.cell,target,p.hasKey);
+        self.fromX=atlas.X(m,p.cell);self.fromY=atlas.Y(m,p.cell);
+        if(!changed && self.lastCell>=0){
+            let x=atlas.X(m,self.lastCell);let y=atlas.Y(m,self.lastCell);
+            let dx=x-self.fromX;let dy=y-self.fromY;
+            if(dx*dx+dy*dy==400){self.fromX=x;self.fromY=y;}
+        }
+        self.lastCell=p.cell;self.revision=run.revision;self.started=now;
+        return true;
+    }
+
+    fn Ink(rgb:int64,a:int64){Ptr.CallVoid(self.color,rgb/65536,rgb/256%256,rgb%256,a);}
+    fn Point(x:float64,y:float64){
+        let f=self.fit;
+        Ptr.CallVoid(self.vertex,(f.left as float64)+x*f.sx,(f.top as float64)+y*f.sy);
+    }
+
+    fn Backdrop(){
+        Ptr.CallVoid(Proc("glEnable"),3553);
+        Ptr.CallVoid(self.bind,3553,Ptr.LoadI32(self.texture));
+        Ptr.CallVoid(self.begin,7);self.Ink(0xffffff,255);
+        Ptr.CallVoid(self.uv,0,0);self.Point(0.0,0.0);
+        Ptr.CallVoid(self.uv,1,0);self.Point(1280.0,0.0);
+        Ptr.CallVoid(self.uv,1,1);self.Point(1280.0,720.0);
+        Ptr.CallVoid(self.uv,0,1);self.Point(0.0,720.0);
+        Ptr.CallVoid(self.end);
+        Ptr.CallVoid(self.bind,3553,0);
+        Ptr.CallVoid(Proc("glDisable"),3553);
+    }
+
+    fn Disc(x:float64,y:float64,r:float64,rgb:int64,a:int64,edge:int64){
+        Ptr.CallVoid(self.begin,6);
+        self.Ink(rgb,a);self.Point(x,y);
+        self.Ink(rgb,edge);
+        var i:int32=0;
+        while(i<49){
+            self.Point(x+self.ringX.Get(i)*r,y+self.ringY.Get(i)*r);i+=1;
+        }
+        Ptr.CallVoid(self.end);
+    }
+
+    fn Compass(x:float64,y:float64,phase:float64){
+        let wave=Math.Sin(phase*2.7);
+        self.Disc(x,y,50.0+wave*5.0,0x31fff6,192,0);
+        self.Disc(x,y,19.0,0x041928,255,255);
+        self.Disc(x,y,17.5,0x9bfff5,255,255);
+        self.Disc(x,y,15.5,0x086277,255,255);
+        Ptr.CallVoid(self.begin,6);
+        self.Ink(0xf3ffff,255);self.Point(x,y);
+        var i:int32=0;
+        while(i<=48){
+            var r=4.0;
+            if(i%12==0){r=14.0;self.Ink(0xffedb0,255);}
+            else if(i%6==0){r=9.0;self.Ink(0xffffff,255);}
+            else{self.Ink(0x65eddf,255);}
+            self.Point(x+self.ringX.Get(i)*r,y+self.ringY.Get(i)*r);
+            i+=3;
+        }
+        Ptr.CallVoid(self.end);
+    }
+
+    fn Actors(run:game.Expedition,now:int64){
+        let m=run.floor;let p=run.player;
+        let phase=(now as float64)/1000000.0;
+        let doorX=atlas.X(m,m.door);let doorY=atlas.Y(m,m.door);
+        var i:int32=1;
+        Ptr.CallVoid(self.begin,7);
+        while(i<self.route.Len()-1){
+            let id=self.route.Get(i);
+            let x=atlas.X(m,id);let y=atlas.Y(m,id);
+            let dx=x-doorX;let dy=y-doorY;
+            if(p.hasKey || dx*dx+dy*dy>625){
+                let s=2.9+0.8*Math.Sin(phase*3.5-(i as float64)*0.55);
+                let fx=x as float64;let fy=y as float64;
+                self.Ink(0xffe8a0,245);
+                self.Point(fx,fy-s);self.Point(fx+s,fy);
+                self.Point(fx,fy+s);self.Point(fx-s,fy);
+            }
+            i+=1;
+        }
+        Ptr.CallVoid(self.end);
+        var ratio=((now-self.started) as float64)/85000.0;
+        if(ratio>1.0){ratio=1.0;}
+        ratio=ratio*ratio*(3.0-2.0*ratio);
+        let ox=atlas.X(m,p.cell)-self.fromX;let oy=atlas.Y(m,p.cell)-self.fromY;
+        self.Compass((self.fromX as float64)+(ox as float64)*ratio,
+            (self.fromY as float64)+(oy as float64)*ratio,phase);
+    }
+
+    pub fn Paint(v:gui.Ui,run:game.Expedition,now:int64)->bool {
+        if(!self.Sync(run,now)){return false;}
+        gui.begin(v);
+        self.Backdrop();
+        Ptr.CallVoid(Proc("glEnable"),3042);
+        Ptr.CallVoid(Proc("glBlendFunc"),770,771);
+        self.Actors(run,now);
+        Ptr.CallVoid(Proc("glDisable"),3042);
+        Hud(v,run,self.fit);
+        return true;
+    }
+
+    pub fn Close(){
+        if(!Ptr.IsNull(self.texture)){
+            Ptr.CallVoid(Proc("glDeleteTextures"),1,self.texture);
+            Ptr.Free(self.texture);self.texture=Ptr.Null();
+        }
+        if(!Ptr.IsNull(self.raw)){Ptr.Free(self.raw);self.raw=Ptr.Null();}
+    }
+}
+
+pub fn New()->Board {
+    let b=new Board{fit:viewport.New(),texture:Ptr.Alloc(4),paper:image.ImageNew(atlas.Width,atlas.Height),raw:Ptr.Alloc(atlas.Width*atlas.Height*4),
+        digest:0,unlocked:false,revision:0,lastCell:-1,fromX:0,fromY:0,started:0,route:List.New(),
+        begin:Proc("glBegin"),end:Proc("glEnd"),vertex:Proc("glVertex2d"),color:Proc("glColor4ub"),
+        uv:Proc("glTexCoord2i"),bind:Proc("glBindTexture"),ringX:List.New(),ringY:List.New()};
+    Assert(!Ptr.IsNull(b.texture) && !Ptr.IsNull(b.raw));
+    Ptr.CallVoid(Proc("glGenTextures"),1,b.texture);
+    Assert(Ptr.LoadI32(b.texture)!=0);
+    Ptr.CallVoid(b.bind,3553,Ptr.LoadI32(b.texture));
+    let filter=Proc("glTexParameteri");
+    Ptr.CallVoid(filter,3553,0x2800,9729);Ptr.CallVoid(filter,3553,0x2801,9729);
+    Ptr.CallVoid(filter,3553,0x2802,33071);Ptr.CallVoid(filter,3553,0x2803,33071);
+    Ptr.CallVoid(b.bind,3553,0);
+    var i:int32=0;
+    while(i<=48){
+        let angle=(i as float64)*6.283185307179586/48.0;
+        b.ringX.Push(Math.Cos(angle));b.ringY.Push(Math.Sin(angle));i+=1;
+    }
+    return b;
+}

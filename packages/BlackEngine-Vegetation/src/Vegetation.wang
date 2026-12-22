@@ -1,0 +1,366 @@
+// Y-up vegetation patches. All input heights and dimensions use world units.
+// Scatter only on edits/load. Selection and flow update existing render data.
+@Version("1")
+
+fn Range(v:float64,low:float64,high:float64)->bool {return v>=low && v<=high;}
+fn Coord(v:float64)->bool {return Range(v,0.0-1000000.0,1000000.0);}
+
+pub class Species {
+    id:int32;density:int32;
+    minY:float64;maxY:float64;maxSlope:float64;
+    minHeight:float64;maxHeight:float64;minWidth:float64;maxWidth:float64;
+    flex:float64;blades:int32;rgb:int64;
+
+    fn Valid()->bool {
+        return self.id>0 && self.id<=4095 && self.density>=0 && self.density<=1000 &&
+            Coord(self.minY) && Coord(self.maxY) && self.minY<=self.maxY &&
+            Range(self.maxSlope,0.0,1000.0) && Range(self.flex,0.0,1.0) &&
+            Range(self.minHeight,0.001,self.maxHeight) && self.maxHeight<=128.0 &&
+            Range(self.minWidth,0.001,self.maxWidth) && self.maxWidth<=128.0 &&
+            self.blades>=1 && self.blades<=64 && self.rgb>=0 && self.rgb<=0xffffff;
+    }
+
+    fn Snapshot()->Species {
+        return new Species{id:self.id,density:self.density,minY:self.minY,maxY:self.maxY,
+            maxSlope:self.maxSlope,minHeight:self.minHeight,maxHeight:self.maxHeight,
+            minWidth:self.minWidth,maxWidth:self.maxWidth,flex:self.flex,
+            blades:self.blades,rgb:self.rgb};
+    }
+}
+
+pub fn SpeciesRule(id:int32)->Species {
+    return new Species{id:id,density:1000,minY:0.0-1000000.0,maxY:1000000.0,maxSlope:1.0,
+        minHeight:0.35,maxHeight:0.80,minWidth:0.18,maxWidth:0.32,flex:0.65,blades:6,rgb:0x549659};
+}
+
+pub class Plot {
+    ok:bool;error:string;seed:int64;tileX:int32;tileZ:int32;
+    x:float64;z:float64;width:float64;depth:float64;cols:int32;rows:int32;
+    heights:List<float64>;density:List<int32>;rules:List<Species>;
+
+    fn Fail(reason:string)->bool {self.error=reason;return false;}
+
+    pub fn Add(rule:Species)->bool {
+        if (!self.ok) {return false;}
+        if (!rule.Valid()) {return self.Fail("invalid_species");}
+        if (self.rules.Len()>=8) {return self.Fail("species_limit");}
+        var i:int32=0;
+        while (i<self.rules.Len()) {
+            if (self.rules.Get(i).id==rule.id) {return self.Fail("duplicate_species");}
+            i+=1;
+        }
+        self.rules.Push(rule.Snapshot());self.error="";return true;
+    }
+
+    pub fn Replace(rule:Species)->bool {
+        if (!self.ok) {return false;}
+        if (!rule.Valid()) {return self.Fail("invalid_species");}
+        var i:int32=0;
+        while (i<self.rules.Len()) {
+            if (self.rules.Get(i).id==rule.id) {
+                self.rules.Set(i,rule.Snapshot());self.error="";return true;
+            }
+            i+=1;
+        }
+        return self.Fail("missing_species");
+    }
+
+    pub fn Mask(col:int32,row:int32,permille:int32)->bool {
+        if (!self.ok) {return false;}
+        if (col<0 || col>=self.cols || row<0 || row>=self.rows ||
+            permille<0 || permille>1000) {return self.Fail("invalid_mask");}
+        self.density.Set(row*self.cols+col,permille);self.error="";return true;
+    }
+
+    pub fn Corner(col:int32,row:int32,y:float64)->bool {
+        if (!self.ok) {return false;}
+        if (col<0 || col>self.cols || row<0 || row>self.rows || !Coord(y)) {
+            return self.Fail("invalid_corner");
+        }
+        self.heights.Set(row*(self.cols+1)+col,y);self.error="";return true;
+    }
+
+    // One-time import from Terrain.heights. Check every vertex before
+    // replacing a prior valid grid. No engine reference is retained.
+    pub fn HeightsQ8(w:int64,h:int64,data:List<int64>)->bool {
+        if (!self.ok) {return false;}
+        if (w!=self.cols+1 || h!=self.rows+1 || data.Len()!=self.heights.Len()) {
+            return self.Fail("invalid_heights");
+        }
+        var i:int32=0;
+        while (i<data.Len()) {
+            let q=data.Get(i);
+            if (q< -256000000 || q>256000000) {return self.Fail("invalid_heights");}
+            i+=1;
+        }
+        i=0;
+        while (i<data.Len()) {
+            self.heights.Set(i,(data.Get(i) as float64)/256.0);
+            i+=1;
+        }
+        self.error="";return true;
+    }
+}
+
+pub fn New(seed:int64,tileX:int32,tileZ:int32,x:float64,y:float64,z:float64,
+           width:float64,depth:float64,cols:int32,rows:int32)->Plot {
+    let p=new Plot{ok:false,error:"invalid_plot",seed:seed,tileX:tileX,tileZ:tileZ,
+        x:x,z:z,width:width,depth:depth,cols:cols,rows:rows,heights:List.New(),
+        density:List.New(),rules:List.New()};
+    if (seed<0 || seed>2147483646 || tileX< -8192 || tileX>8191 || tileZ< -8192 ||
+        tileZ>8191 || cols<1 || cols>64 || rows<1 || rows>64 || !Coord(x) || !Coord(y) ||
+        !Coord(z) || !Range(width,0.001,65536.0) || !Range(depth,0.001,65536.0)) {return p;}
+    var i:int32=0;
+    while (i<(cols+1)*(rows+1)) {p.heights.Push(y);i+=1;}
+    i=0;
+    while (i<cols*rows) {p.density.Push(1000);i+=1;}
+    p.ok=true;p.error="";
+    return p;
+}
+
+pub class Instance {
+    id:int64;species:int32;group:int32;lod:int32;
+    x:float64;y:float64;z:float64;phase:float64;yaw:float64;
+    height:float64;width:float64;rgb:int64;blades:int32;
+    flex:float64;bendX:float64;bendZ:float64;
+
+    fn Bend(seconds:float64,vx:float64,vz:float64) {
+        // A long travelling swell and a smaller, asynchronous blade ripple.
+        let swell=Math.Sin(seconds*1.65+self.x*0.86+self.z*0.47+self.phase*0.21);
+        let ripple=Math.Sin(seconds*3.07+self.phase);
+        let k=self.height*self.flex*(0.52+0.34*swell+0.14*ripple);
+        self.bendX=vx*k;self.bendZ=vz*k;
+    }
+
+    fn Choose(v:View)->bool {
+        let dx=self.x-v.x;let dy=self.y-v.y;let dz=self.z-v.z;
+        let distance=Math.Sqrt(dx*dx+dy*dy+dz*dz);
+        self.lod=v.Band(distance,self.lod);
+        if (self.lod>=3) {return false;}
+        if (v.active==0) {return true;}
+        // Bound every permitted flow, even if the caller selects before
+        // updating motion. The root is fixed, each lateral component of tip
+        // motion is at most height*flex, and width spans the whole clump.
+        let half=self.height*0.5;
+        let extent=self.width*0.5+self.height*self.flex;
+        var i:int32=0;
+        while (i<6) {
+            let plane=v.planes.Get(i);
+            let center=plane.a*self.x+plane.b*(self.y+half)+plane.c*self.z+plane.d;
+            let reach=(Math.Abs(plane.a)+Math.Abs(plane.c))*extent+Math.Abs(plane.b)*half;
+            if (center+reach<0.0) {return false;}
+            i+=1;
+        }
+        return true;
+    }
+}
+
+pub class Batch {
+    species:int32;lod:int32;indices:List<int32>;count:int32;
+    fn Reserve() {self.indices.Push(0);}
+    fn Clear() {self.count=0;}
+    fn Emit(index:int32) {self.indices.Set(self.count,index);self.count+=1;}
+}
+
+class HalfSpace {
+    enabled:bool;a:float64;b:float64;c:float64;d:float64;
+    fn Set(a:float64,b:float64,c:float64,d:float64) {
+        self.enabled=true;self.a=a;self.b=b;self.c=c;self.d=d;
+    }
+}
+
+pub class View {
+    x:float64;y:float64;z:float64;
+    near:float64;far:float64;limit:float64;margin:float64;
+    planes:List<HalfSpace>;active:int32;
+
+    fn Boundary(index:int32)->float64 {
+        if (index==0) {return self.near;}
+        if (index==1) {return self.far;}
+        return self.limit;
+    }
+
+    // Enter the nominal band at first sight, then cross each intervening
+    // hysteresis boundary on a large move.
+    fn Band(distance:float64,previous:int32)->int32 {
+        var lod=previous;
+        var margin=self.margin;
+        if (lod<0) {lod=0;margin=0.0;}
+        while (lod<3) {
+            if (distance<=self.Boundary(lod)+margin) {break;}
+            lod+=1;
+        }
+        while (lod>0) {
+            if (distance>=self.Boundary(lod-1)-margin) {break;}
+            lod-=1;
+        }
+        return lod;
+    }
+
+    fn Valid()->bool {
+        return Coord(self.x) && Coord(self.y) && Coord(self.z) && self.margin>=0.0 &&
+            self.near>self.margin && self.far-self.near>2.0*self.margin &&
+            self.limit-self.far>2.0*self.margin && self.limit<=1000000.0;
+    }
+
+    // Inward world-space planes: ax + by + cz + d >= 0 is inside.
+    pub fn Plane(index:int32,a:float64,b:float64,c:float64,d:float64)->bool {
+        if (index<0 || index>=6 || !Coord(a) || !Coord(b) || !Coord(c) || !Coord(d)) {return false;}
+        let norm=Math.Sqrt(a*a+b*b+c*c);
+        if (norm<0.0000001) {return false;}
+        let plane=self.planes.Get(index);
+        if (!plane.enabled) {self.active+=1;}
+        plane.Set(a/norm,b/norm,c/norm,d/norm);
+        return true;
+    }
+}
+
+pub fn Camera(x:float64,y:float64,z:float64)->View {
+    let view=new View{x:x,y:y,z:z,near:8.0,far:18.0,limit:36.0,margin:0.75,
+        planes:List.New(),active:0};
+    var i:int32=0;
+    while (i<6) {
+        view.planes.Push(new HalfSpace{enabled:false,a:0.0,b:0.0,c:0.0,d:0.0});
+        i+=1;
+    }
+    return view;
+}
+
+// One independent stream per candidate. Masking an earlier cell, or adding
+// another species, cannot perturb its position or dimensions.
+class Dice {
+    n:int64;
+    fn Next()->int64 {self.n=(self.n*48271)%2147483647;return self.n;}
+    fn Unit()->float64 {return (self.Next() as float64)/2147483647.0;}
+    fn Begin(id:int64,seed:int64){
+        let k=(id%2147483647+seed*97)%2147483647;
+        self.n=(k*k+71*k+173)%2147483646+1;
+    }
+}
+
+pub class Patch {
+    ok:bool;error:string;instances:List<Instance>;batches:List<Batch>;visible:int32;
+
+    fn Fail(reason:string)->bool {self.error=reason;return false;}
+
+    pub fn Flow(seconds:float64,vx:float64,vz:float64)->bool {
+        if (!self.ok) {return false;}
+        if (!Range(seconds,0.0,1000000000.0) || !Range(vx,0.0-1.0,1.0) ||
+            !Range(vz,0.0-1.0,1.0)) {return self.Fail("invalid_flow");}
+        var i:int32=0;
+        while (i<self.instances.Len()) {
+            self.instances.Get(i).Bend(seconds,vx,vz);
+            i+=1;
+        }
+        self.error="";return true;
+    }
+
+    fn Scatter(p:Plot,rule:Species,col:int32,row:int32,dice:Dice,budget:int32)->bool {
+        let tile:int64=(p.tileX+8192)*16384+(p.tileZ+8192);
+        let id=(tile*4096+rule.id)*4096+row*64+col;
+        dice.Begin(id,p.seed);
+        let density=rule.density*p.density.Get(row*p.cols+col);
+        if (dice.Next()%1000000>=density) {return true;}
+        let u=dice.Unit();let v=dice.Unit();
+        let dx=p.width/(p.cols as float64);let dz=p.depth/(p.rows as float64);
+        let a=row*(p.cols+1)+col;
+        let b=a+p.cols+1;
+        let y00=p.heights.Get(a);let y10=p.heights.Get(a+1);
+        let y01=p.heights.Get(b);let y11=p.heights.Get(b+1);
+        let front=y00+(y10-y00)*u;
+        let back=y01+(y11-y01)*u;
+        let y=front+(back-front)*v;
+        let sx=((y10-y00)*(1.0-v)+(y11-y01)*v)/dx;
+        let sz=(back-front)/dz;
+        if (y<rule.minY || y>rule.maxY || sx*sx+sz*sz>rule.maxSlope*rule.maxSlope) {return true;}
+        if (self.instances.Len()>=budget) {return false;}
+        let group=self.batches.Len()-3;
+        let height=rule.minHeight+(rule.maxHeight-rule.minHeight)*dice.Unit();
+        let width=rule.minWidth+(rule.maxWidth-rule.minWidth)*dice.Unit();
+        let yaw=dice.Unit()*6.283185307179586;
+        let phase=dice.Unit()*6.283185307179586;
+        self.instances.Push(new Instance{id:id,species:rule.id,group:group,lod: -1,
+            x:p.x+((col as float64)+u)*dx,y:y,z:p.z+((row as float64)+v)*dz,
+            phase:phase,yaw:yaw,height:height,width:width,rgb:rule.rgb,blades:rule.blades,
+            flex:rule.flex,bendX:0.0,bendZ:0.0});
+        var i:int32=0;
+        while (i<3) {self.batches.Get(group+i).Reserve();i+=1;}
+        return true;
+    }
+
+    fn Fill(p:Plot,budget:int32)->bool {
+        let dice=new Dice{n:1};
+        var i:int32=0;
+        while (i<p.rules.Len()) {
+            let rule=p.rules.Get(i);
+            var lod:int32=0;
+            while (lod<3) {
+                self.batches.Push(new Batch{species:rule.id,lod:lod,count:0,indices:List.New()});
+                lod+=1;
+            }
+            var row:int32=0;
+            while (row<p.rows) {
+                var col:int32=0;
+                while (col<p.cols) {
+                    if (!self.Scatter(p,rule,col,row,dice,budget)) {return false;}
+                    col+=1;
+                }
+                row+=1;
+            }
+            i+=1;
+        }
+        self.ok=true;return true;
+    }
+
+    pub fn Select(v:View)->bool {
+        if (!self.ok) {return false;}
+        if (!v.Valid()) {return self.Fail("invalid_view");}
+        if (v.active!=0 && v.active!=6) {return self.Fail("incomplete_frustum");}
+        self.visible=0;
+        var i:int32=0;
+        while (i<self.batches.Len()) {self.batches.Get(i).Clear();i+=1;}
+        i=0;
+        while (i<self.instances.Len()) {
+            let item=self.instances.Get(i);
+            if (item.Choose(v)) {
+                self.batches.Get(item.group+item.lod).Emit(i);
+                self.visible+=1;
+            }
+            i+=1;
+        }
+        self.error="";return true;
+    }
+}
+
+fn Empty(reason:string)->Patch {
+    return new Patch{ok:false,error:reason,instances:List.New(),batches:List.New(),visible:0};
+}
+
+pub fn Build(plot:Plot,budget:int32)->Patch {
+    if (!plot.ok) {return Empty(plot.error);}
+    if (plot.rules.Len()==0) {return Empty("missing_species");}
+    if (budget<1 || budget>4096) {return Empty("invalid_budget");}
+    let out=Empty("");
+    if (!out.Fill(plot,budget)) {return Empty("instance_budget");}
+    return out;
+}
+
+pub fn ReefTile(seed:int64,tileX:int32,tileZ:int32,x:float64,y:float64,z:float64,
+                width:float64,depth:float64)->Patch {
+    if (!Range(width,0.5,32.0) || !Range(depth,0.5,32.0)) {return Empty("invalid_reef");}
+    let cols=Math.Ceil(width*2.0) as int32;
+    let rows=Math.Ceil(depth*2.0) as int32;
+    let p=New(seed,tileX,tileZ,x,y,z,width,depth,cols,rows);
+    let grass=SpeciesRule(1);
+    grass.density=540;grass.minHeight=0.22;grass.maxHeight=0.56;
+    grass.minWidth=0.14;grass.maxWidth=0.26;grass.blades=7;grass.rgb=0x358f73;grass.flex=0.86;
+    let kelp=SpeciesRule(2);
+    kelp.density=120;kelp.minHeight=0.48;kelp.maxHeight=0.94;
+    kelp.minWidth=0.16;kelp.maxWidth=0.32;kelp.blades=4;kelp.rgb=0x69a253;kelp.flex=0.72;
+    if (!p.Add(grass) || !p.Add(kelp)) {return Empty(p.error);}
+    return Build(p,4096);
+}
+
+pub fn Reef(seed:int64,x:float64,y:float64,z:float64,width:float64,depth:float64)->Patch {
+    return ReefTile(seed,0,0,x,y,z,width,depth);
+}

@@ -1,0 +1,140 @@
+// CPU file loader for 8-bit non-interlaced PNGs outside the stdlib RGBA
+// subset. Common truecolor assets use the same decoder as the renderer.
+// The renderer never imports this module.
+import "PngDecode.wang" as png;
+import binary;
+import checksum;
+import zlib;
+@Version("1")
+
+fn Fail(code:string)->png.Image{
+    return new png.Image{ok:false,error:code,width:0,height:0,data:Bytes.New(0)};
+}
+
+fn Paeth(a:int64,b:int64,c:int64)->int64{
+    let p=a+b-c;
+    let da=Math.Iabs(p-a);
+    let db=Math.Iabs(p-b);
+    let dc=Math.Iabs(p-c);
+    if(da<=db && da<=dc){return a;}
+    if(db<=dc){return b;}
+    return c;
+}
+
+// The stdlib has checked IHDR and its CRC before returning unsupported_format.
+// Validate chunk boundaries and CRCs before joining any split IDAT stream.
+pub fn Decode(input:bytes,maxOutput:int64,maxWork:int64)->png.Image{
+    if(input.Len()<33 || binary.read_be(input,0,4)!=0x89504e47 || binary.read_be(input,4,4)!=0x0d0a1a0a ||
+        binary.read_be(input,8,4)!=13 || binary.read_be(input,12,4)!=0x49484452){return Fail("invalid_structure");}
+    let kind=input[25];
+    if(input[24]!=8 || input[26]!=0 || input[27]!=0 || input[28]!=0 ||
+       (kind!=0 && kind!=2 && kind!=3 && kind!=4)){return Fail("unsupported_format");}
+    let w=binary.read_be(input,16,4);
+    let h=binary.read_be(input,20,4);
+    if(w<1 || h<1 || w>1048576 || h>1048576){return Fail("invalid_dimensions");}
+    var channels:int32=1;
+    if(kind==2){channels=3;}
+    if(kind==4){channels=2;}
+    let rawSize=(w*channels+1)*h;
+    if(rawSize>1073741824){return Fail("invalid_dimensions");}
+    if(w*h*4>maxOutput){return Fail("output_limit");}
+    if(maxWork<rawSize || maxWork<1024+(input.Len() as int64)*8){return Fail("work_limit");}
+    if(kind==2 && w<=4096 && h<=4096 && input.Len()<=134217728){
+        let image=png.Decode(input,(maxOutput/4) as int32);
+        if(image.ok){return image;}
+        if(image.error=="png_crc"){return Fail("checksum_mismatch");}
+        if(image.error=="png_filter"){return Fail("bad_filter");}
+        if(image.error=="png_chunk_size" || image.error=="png_iend"){return Fail("truncated");}
+        return Fail("decode_error");
+    }
+    let crc=checksum.new_crc32();
+    var p:int32=8;
+    var palette:int32=0;
+    var colors:int32=0;
+    var first:int32=0;
+    var end:int32=0;
+    var total:int32=0;
+    var done=false;
+    while(input.Len()-p>=12){
+        let length=binary.read_be(input,p,4);
+        if(length>input.Len()-p-12){return Fail("truncated");}
+        let n=length as int32;
+        let tag=binary.read_be(input,p+4,4);
+        crc.reset();
+        if(!crc.write_window(input,p+4,n+4) || crc.sum()!=binary.read_be(input,p+8+n,4)){
+            return Fail("checksum_mismatch");
+        }
+        if(tag==0x49484452){
+            if(p!=8){return Fail("invalid_structure");}
+        }else if(tag==0x504c5445){
+            if(colors!=0 || first!=0 || n<3 || n>768 || n%3!=0){return Fail("bad_palette");}
+            palette=p+8;colors=n/3;
+        }else if(tag==0x49444154){
+            if(first==0){first=p;}
+            if(end!=0 && p!=end){return Fail("invalid_structure");}
+            total+=n;end=p+n+12;
+        }else if(tag==0x49454e44){
+            if(n!=0 || p+12!=input.Len()){return Fail("invalid_structure");}
+            done=true;break;
+        }else if(input[p+4]<97){return Fail("unsupported_format");}
+        p+=n+12;
+    }
+    if(!done || total==0){return Fail("truncated");}
+    if(kind==3 && colors==0){return Fail("bad_palette");}
+    let idat=Bytes.New(total);
+    p=first;
+    var at:int32=0;
+    while(p<end){
+        let n=binary.read_be(input,p,4) as int32;
+        if(!binary.copy(idat,at,input,p+8,n)){return Fail("truncated");}
+        at+=n;p+=n+12;
+    }
+    let stream=zlib.decode_window(idat,0,total,total,rawSize as int32,maxWork);
+    if(!stream.ok){
+        if(stream.code=="work_limit"){return Fail("work_limit");}
+        return Fail("decode_error");
+    }
+    if(stream.data.Len()!=rawSize){return Fail("truncated");}
+
+    // Unfilter in the front of the result, then expand from back to front.
+    let dst=Bytes.New(w*h*4);
+    let stride=(w*channels) as int32;
+    var src:int32=0;
+    var out:int32=0;
+    while(src<stream.data.Len()){
+        let filter=stream.data[src];
+        if(filter>4){return Fail("bad_filter");}
+        src+=1;
+        for col in 0..stride{
+            var a:int64=0;var b:int64=0;var c:int64=0;
+            if(col>=channels){a=dst[out-channels] as int64;}
+            if(out>=stride){
+                b=dst[out-stride] as int64;
+                if(col>=channels){c=dst[out-stride-channels] as int64;}
+            }
+            var v=stream.data[src] as int64;
+            if(filter==1){v+=a;}
+            if(filter==2){v+=b;}
+            if(filter==3){v+=(a+b)/2;}
+            if(filter==4){v+=Paeth(a,b,c);}
+            dst[out]=(v%256) as int32;
+            out+=1;src+=1;
+        }
+    }
+    var pixel=(w*h) as int32;
+    while(pixel>0){
+        pixel-=1;
+        let from=pixel*channels;
+        let to=pixel*4;
+        var r=dst[from] as int32;var g=r;var b=r;var alpha:int32=255;
+        if(kind==2){g=dst[from+1] as int32;b=dst[from+2] as int32;}
+        if(kind==4){alpha=dst[from+1] as int32;}
+        if(kind==3){
+            if(r>=colors){return Fail("bad_palette");}
+            let index=palette+r*3;
+            r=input[index] as int32;g=input[index+1] as int32;b=input[index+2] as int32;
+        }
+        dst[to]=r;dst[to+1]=g;dst[to+2]=b;dst[to+3]=alpha;
+    }
+    return new png.Image{ok:true,error:"",width:w as int32,height:h as int32,data:dst};
+}

@@ -89,17 +89,22 @@ foreach ($file in $toolbar.GetEnumerator()) {
 # Keep the editor's relative package path and its out-of-package entry intact.
 # Closed dependency list: never copy the engine checkout.
 $engine=(Get-Item -LiteralPath "$root/..").FullName
-foreach ($folder in '.','packages','packages/player-emitter','packages/damage-motion','packages/damage-motion/src','src','src/particles','packages/spine43','src/lib','src/core') {
+foreach ($folder in '.','packages','packages/player-emitter','packages/damage-motion','packages/damage-motion/src','src','src/particles','packages/spine43','src/lib','src/core',
+    'packages/vfx','packages/vfx/src',
+    'src/render','packages/wang-mmd','packages/wang-mmd/src','packages/wang-gltf','packages/wang-gltf/src',
+    'packages/BlackEngine-IDE-OpenIdea','packages/BlackEngine-IDE-OpenIdea/src',
+    'packages/BlackEngine-IDE-VSCode','packages/BlackEngine-IDE-VSCode/src',
+    'packages/wang-aseprite','packages/wang-aseprite/src','packages/asset-library','packages/asset-library/src') {
     $item=Get-Item -LiteralPath "$engine/$folder" -Force
     if (!$item.PSIsContainer -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw "Invalid engine source folder: $folder"}
 }
 $emitter=[ordered]@{
     EmitterManifest='packages/player-emitter/wang.toml'
     EmitterSource='src/particles/PlayerEmitter.wang'
-    EmitterVfx='src/particles/Vfx.wang'
+    EmitterVfx='packages/vfx/src/Vfx.wang'
 }
 foreach ($file in $emitter.GetEnumerator()) {
-    $group=if ($file.Key -ceq 'EmitterManifest') {'EmitterProject'} else {'EmitterCode'}
+    $group=switch ($file.Key) { EmitterManifest {'EmitterProject'} EmitterVfx {'VfxCode'} default {'EmitterCode'} }
     Include $group $file.Key "Sources/BlackEngine/$($file.Value)" "$engine/$($file.Value)"
 }
 $spine=[ordered]@{
@@ -113,22 +118,88 @@ foreach ($file in $spine.GetEnumerator()) {
     $group=switch ($file.Key) { SpineManifest {'SpineProject'} SpineSource {'SpineLib'} default {'SpineCore'} }
     Include $group $file.Key "Sources/BlackEngine/$($file.Value)" "$engine/$($file.Value)"
 }
+$inspectors=[ordered]@{
+    MmdModel='packages/wang-mmd/src/Mmd.wang'
+    MmdNames='packages/wang-mmd/src/LegacyName.wang'
+    MmdCp932='packages/wang-mmd/src/Cp932.wang'
+    MmdSpace='src/render/MmdSpace.wang'
+    MmdStatic='src/render/MmdStatic.wang'
+    MmdSkin='src/render/MmdSkin.wang'
+    MmdMotion='src/render/MmdMotion.wang'
+    MmdVmd='packages/wang-mmd/src/Vmd.wang'
+    GltfLib='packages/wang-gltf/src/lib.wang'
+    GltfRig='packages/wang-gltf/src/SkinnedAsset.wang'
+    GltfPose='packages/wang-gltf/src/SkinPose.wang'
+    AsepriteModel='packages/wang-aseprite/src/lib.wang'
+    AsepriteZlib='packages/wang-aseprite/src/Zlib.wang'
+    OpenIdeaArgs='packages/BlackEngine-IDE-OpenIdea/src/Arguments.wang'
+    VsCodeArgs='packages/BlackEngine-IDE-VSCode/src/Arguments.wang'
+    PngDeflate='src/core/Deflate.wang'
+    PngDecode='src/core/PngDecode.wang'
+    PngGzip='packages/asset-library/src/Gzip.wang'
+}
+foreach ($file in $inspectors.GetEnumerator()) {
+    $group=switch ($file.Key) {
+        MmdSpace {'MmdRender'}
+        MmdStatic {'MmdRender'}
+        MmdSkin {'MmdRender'}
+        MmdMotion {'MmdRender'}
+        PngDeflate {'SpineCore'}
+        PngDecode {'SpineCore'}
+        PngGzip {'AssetLibraryCode'}
+        MmdModel {'MmdCode'}
+        MmdNames {'MmdCode'}
+        MmdCp932 {'MmdCode'}
+        MmdVmd {'MmdCode'}
+        GltfLib {'GltfCode'}
+        GltfRig {'GltfCode'}
+        GltfPose {'GltfCode'}
+        AsepriteModel {'AsepriteCode'}
+        AsepriteZlib {'AsepriteCode'}
+        OpenIdeaArgs {'OpenIdeaCode'}
+        VsCodeArgs {'VsCodeCode'}
+        default { throw "Unknown inspector source $($file.Key)" }
+    }
+    Include $group $file.Key "Sources/BlackEngine/$($file.Value)" "$engine/$($file.Value)"
+}
+# In the offline layout BlackEngine is a sibling of BlackEngine-Editor.
+# Only adjust reviewed import lines in the staged copies and refresh their hashes.
+$bindings=@{
+    Editor_MeshData=@($inspectors.PngDecode)
+    Editor_MeshMmd=@($inspectors.MmdModel,$inspectors.MmdSpace)
+    Editor_MeshMmdMotion=@($inspectors.MmdSkin,$inspectors.MmdMotion,$inspectors.GltfPose)
+    Editor_Models=@($inspectors.MmdStatic)
+    Editor_Importer=@($inspectors.AsepriteModel,$spine.SpinePng)
+    Editor_ScriptIde=@($inspectors.OpenIdeaArgs,$inspectors.VsCodeArgs)
+}
+foreach ($binding in $bindings.GetEnumerator()) {
+    $record=$payload[$binding.Key]
+    $staged=Join-Path $stage $record.path
+    $source=[IO.File]::ReadAllText($staged)
+    foreach ($unit in $binding.Value) {
+        $old='import "../../'+$unit+'"'
+        if (!$source.Contains($old)) { throw "Missing inspector import $old in $($record.path)" }
+        $source=$source.Replace($old,('import "../../BlackEngine/'+$unit+'"'))
+    }
+    [IO.File]::WriteAllText($staged,$source)
+    $record.sha256=Hash $staged
+}
 $editorToml=Get-Content -LiteralPath "$stage/Sources/BlackEngine-Editor/wang.toml" -Raw
 Include MotionProject MotionManifest 'Sources/BlackEngine/packages/damage-motion/wang.toml' "$engine/packages/damage-motion/wang.toml"
 Include MotionCode MotionSource 'Sources/BlackEngine/packages/damage-motion/src/Lib.wang' "$engine/packages/damage-motion/src/Lib.wang"
 $motionToml=Get-Content -LiteralPath "$stage/Sources/BlackEngine/packages/damage-motion/wang.toml" -Raw
 if ($editorToml -cnotmatch '(?m)^motion\s*=\s*\{\s*path\s*=\s*"\.\./BlackEngine/packages/damage-motion"\s*\}\s*$' -or
-    $motionToml -cnotmatch '(?m)^entry\s*=\s*"src/lib\.wang"\s*$') {
+    $motionToml -cnotmatch '(?m)^entry\s*=\s*"src/Lib\.wang"\s*$') {
     throw 'Unexpected damage-motion package path or entry'
 }
 $spineToml=Get-Content -LiteralPath "$stage/Sources/BlackEngine/$($spine.SpineManifest)" -Raw
 if ($editorToml -cnotmatch '(?m)^spine\s*=\s*\{\s*path\s*=\s*"\.\./BlackEngine/packages/spine43"\s*\}\s*$' -or
-    $spineToml -cnotmatch '(?m)^entry\s*=\s*"\.\./\.\./src/lib/spine43\.wang"\s*$') {
+    $spineToml -cnotmatch '(?m)^entry\s*=\s*"\.\./\.\./src/lib/Spine43\.wang"\s*$') {
     throw 'Unexpected spine43 package path or entry'
 }
 $emitterToml=Get-Content -LiteralPath "$stage/Sources/BlackEngine/$($emitter.EmitterManifest)" -Raw
 if ($editorToml -cnotmatch '(?m)^emitter\s*=\s*\{\s*path\s*=\s*"\.\./BlackEngine/packages/player-emitter"\s*\}\s*$' -or
-    $emitterToml -cnotmatch '(?m)^entry\s*=\s*"\.\./\.\./src/particles/player_emitter\.wang"\s*$') {
+    $emitterToml -cnotmatch '(?m)^entry\s*=\s*"\.\./\.\./src/particles/PlayerEmitter\.wang"\s*$') {
     throw 'Unexpected player-emitter package path or entry'
 }
 # The MSI treats these as ordinary private files, never Windows font registrations.
@@ -193,7 +264,7 @@ if (!$fontComponent -or $fontComponent.SelectNodes("*[local-name()='File']").Cou
 if ($expanded.SelectNodes("//*[local-name()='Directory' and @Id='ToolbarExample']//*[local-name()='File']").Count -ne $toolbar.Count) {
     throw 'Toolbar example package layout mismatch'
 }
-foreach ($id in (@($emitter.Keys) + @($spine.Keys) + @($toolbar.Keys))) {
+foreach ($id in (@($emitter.Keys) + @($spine.Keys) + @($toolbar.Keys) + @($inspectors.Keys) + @($bindings.Keys))) {
     $path=$payload[$id].path.Split('/')
     $query="//*[local-name()='Directory' and @Id='Sources' and @Name='Sources']"
     foreach ($name in $path[1..($path.Length-2)]) { $query+="/*[local-name()='Directory' and @Name='$name']" }

@@ -143,8 +143,9 @@ try{
     $null=Invoke-Be @('asset','verify',$p3)
     $stoneRefs=Invoke-Be @('asset','refs',$p3,$stoneGuid)
     Assert-True ($stoneRefs.references[0].target -ceq 'assets/art/stone.texture.json') 'Layers GUID ref did not follow tool move'
-    $null=& node "$PSScriptRoot/texture-import.mjs" "$p3/assets/material.layers.json" "$work/layers.betex" --deps
-    Assert-True ($LASTEXITCODE -eq 0 -and (Test-Path "$work/layers.betex")) 'GUID layer sources did not cook'
+    $deps=@()
+    $null=& "$PSScriptRoot/cook-texture.ps1" -Texture "$p3/assets/material.layers.json" -OutFile "$work/layers.betex" -Dependencies ([ref]$deps) -Cache "$work/texture-cache"
+    Assert-True ((Test-Path -LiteralPath "$work/layers.betex") -and $deps.Count -gt 0) 'GUID layer sources did not cook'
     $plan=& "$PSScriptRoot/read-graph.ps1" -Graph "$p3/assets/game.graph.json" -AssetGroup main
     Assert-True ($plan.Selected.audio.Replace('\','/').EndsWith('assets/audio/player.audio.json')) 'Pinned graph did not resolve audio'
     [IO.File]::Move("$p3/assets/audio/player.audio.json","$p3/assets/audio/renamed.audio.json")

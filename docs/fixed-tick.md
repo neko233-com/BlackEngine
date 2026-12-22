@@ -56,13 +56,15 @@ class FixedStepper {
 - `StepResult { Ok, Error, TickDelta, Alpha, Steps, Overflow }`：`Steps` 是 `TickDelta` 别名。
 - `StepperHash(s) -> int64`、`HashStart()`：确定性摘要，用于双端/native 一致性验收。
 
-**spiral of death 防护**：先算 `cap = TickMs * MaxSteps`。若 `Accumulator + dt > cap`，
-把超出部分计入 `Dropped`、`Overflows += 1`、`Overflow = true`，累计量截到 `cap`。
-因此卡顿时最多追 `MaxSteps` 步，剩余时间显式丢弃，不会无限追赶。
-守恒式（测试断言）：`consumed * TickMs + Accumulator + Dropped == 累计喂入 dt`。
+`StepperAdvance` 与 `s.Advance` 每帧最多追 `MaxSteps` 步。仅当累计时间严格超过 `TickMs * MaxSteps` 时，超额时间计入 `Dropped`，`Overflows` 增加 1，返回 `Overflow=true` 并清零余数。恰好到达上限时不计丢帧。成功推进遵守 `Tick * TickMs + Accumulator + Dropped == 累计喂入 dt`，该等式按数学整数理解。
 
-参数校验失败是 **no-op**：负帧 dt、改变 tickMs、非法配置都返回 `Ok=false`，状态不动。
-`Advance` 是 `(state, dt)` 纯函数，双跑一致（见文末 hash）。
+实时场景可显式选择 `StepperAdvanceLive(s, dtSecondsMs, tickMs)`。它同样限制完整步数，并把不足一步的余数留在 `Accumulator`。仅当可执行的完整步数大于上限时，才将多出的整步时间计入 `Dropped` 并报告 `Overflow`。超预算检测应同时检查 `Overflow || (Steps == MaxSteps && Accumulator > 0)`。两种入口都保留上面的时间守恒和错误回滚。回放继续使用既有 `StepperAdvance`。
+
+在[夕照决斗](../examples/ChronoArena/FullBody.md)捕获的 69,984 µs 间隔，按零初始余量折算为 50,388 个 MS_Q 单位。每步 6,000，上限 8 步。实时入口执行 8 步，余 2,388，插值 398,000，随后喂入 3,612 可再走一步。固定回放入口仍将本次余量计入丢弃。运行 `pwsh -NoProfile -File ./tools/be.ps1 test FixedTick:Stepper` 复验。
+
+为避免 int64 回绕，`Advance` 把帧时长拆成整步和余数，再与已有余数合并。按步数和余数判断是否超限，允许数学上的累计时间或追帧上限大于 int64 最大值。正常帧直接计算 `floor(Accumulator * 1000000 / TickMs)`。仅当乘积超出 int64 时，按整数阈值二分求得相同的向下取整结果，最多比较 20 次。
+
+负帧时长、改变步长、非法配置或无法表示的新计数均返回 `Ok=false`，整份状态保持不变。计数超出 int64 时，`Error` 分别给出 `fixed_tick: tick counter overflow`、`fixed_tick: dropped time overflow` 或 `fixed_tick: overflow counter overflow`。失败时 `Steps`、`TickDelta` 和 `Alpha` 为零，`Overflow=false`。调用方应先检查 `Ok`。
 
 ## 4. SnapshotInterpolator `[implemented]`
 
@@ -73,6 +75,7 @@ class FixedStepper {
 - `SnapshotValidate(s) -> string`（字段绝对值上限 `1e12`）
 - `InterpolatorNew(from, to, mode) -> Interpolator`（`from.Tick < to.Tick` 必检）
 - `InterpolateSnap(it, alphaQ) -> InterpolatedState`（新的值对象）
+- `InterpolatePair(from, to, mode, alphaQ) -> InterpolatedState`（逐次校验并读取当前端点）
 - `LerpQ(a, b, alphaQ) -> int64`（原始整数插值，**不** clamp，供自定义字段用）
 - `InterpHash(st) -> int64`
 
@@ -82,7 +85,22 @@ class FixedStepper {
 - 插值公式 `a + (b - a) * t / Q`，向零截断；解释器与 AOT 同结果。四元数按分量线性插值，
   渲染侧如需单位化自行处理；本模块不引入浮点。
 
-**渲染专用，禁止回写模拟**：`InterpolateSnap` 只读两个快照并产生新对象；不修改 `from`/`to`，不接触物理世界。
+**渲染专用，禁止回写模拟。** 两种插值都返回新对象，不修改端点。
+
+### 迁移共享快照
+
+`InterpolatorNew` 在构造时复制两个端点，校验失败时也保留当时的值。之后修改源快照不会改变 `it.From` 和 `it.To`。若渲染循环会复用并更新源快照，改用 `InterpolatePair` 直接读取最新值。它只在本次调用中借用端点，无需每帧重新构造插值器。
+
+```wang
+let a = ft.SnapshotNew(7, 10, 0, 0, 0, 0);
+let b = ft.SnapshotNew(7, 11, 0, 0, 0, 0);
+let pair = ft.InterpolatorNew(a, b, ft.ModeClamp());
+a.XQ = 10;
+b.XQ = 30;
+let half = ft.AlphaScale() / 2;
+let held = ft.InterpolateSnap(pair, half);                  // held.XQ == 0
+let live = ft.InterpolatePair(a, b, ft.ModeClamp(), half);  // live.XQ == 20
+```
 
 ## 5. DtPolicy `[implemented]`
 
@@ -115,18 +133,22 @@ class FixedStepper {
 - 可变刷新率的实际帧间隔采集 `[planned]`：宿主传入，模块内不读时钟。
 - 与 `Step(world, dt_ticks)` 的物理世界类型直接耦合 `[planned]`：本车道只提供调度与插值；接入方在调用处组合。
 
-## 7. 验证（本机 debug wang 1.0.0，PascalCase builtin）
+## 7. 定向验证
 
-```
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check "src\render\FixedTick.wang"
-& $w test "tests\FixedTick.test.wang" -j 1 -v
-& $w test "tests\FixedTick.test.wang" -j 1 -v --native
+从仓库根目录使用 pwsh 7.7+，可在测试路径后增加 `StepperInt64` 只运行六个边界用例。
+
+```powershell
+. ./scripts/guard.ps1
+$w = Get-Wang
+$cases = @('test','tests/FixedTick.test.wang','--strict','-j','1','-v')
+Invoke-BeProcess $w $cases 60
+Invoke-BeProcess $w ($cases + '--native') 60
 ```
 
-实测数字：
-- `check`：`ok: 1 module(s), 55 function(s), 10 struct(s)`。
-- 解释器：`7 passed, 0 skipped, 0 failed, 7 total`；native：`7 passed, 0 failed, 0 unsupported, 1 file(s)`。
+macOS 本机 release 编译器的单文件结果如下。此次仅验证 VM 和 native 行为。插值器成功与失败结果均保留输入快照的活引用，严格所有权检查的 `E_BORROW_ESCAPE` 仍单列。
+
+- 修复前六个边界用例在 VM 和 native 各失败六项。修复后两端各通过 15 项，VM 跳过 0 项，native 不支持 0 项。
+- 边界覆盖已有余数叠加最大帧时长、上限为 2^63 时恰好到达或超出两单位、极大步长下的 `499999 / 500000 / 999999` 插值精度，以及三种计数达到上限后拒绝溢出且仍可继续处理合法输入。
 - 一秒 tick 数：60 Hz / 120 Hz / 144 Hz / 240 Hz = `60 / 60 / 60 / 60`（同一个 60 Hz 物理 tick）。
 - alpha 区间：60 Hz `[0,0]`、120 Hz `[0,500000]`、144 Hz `[0,916666]`、240 Hz `[0,750000]`，均在 `[0, 1000000)`。
 - 掉帧追赶：喂 1 秒大帧 + 1 个正常帧，`fed=732000 consumed=36000 dropped=696000 overflows=1`，守恒成立。

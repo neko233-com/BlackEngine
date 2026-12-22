@@ -12,7 +12,7 @@ $original=[IO.File]::ReadAllBytes($file)
 $body=[Text.Encoding]::UTF8.GetString($original)
 $startAnchor='state: game.NewState()'
 $stepAnchor='p.state = game.Step(p.state, input, 1.0 / 60.0);'
-foreach ($anchor in $startAnchor,$stepAnchor) {
+foreach ($anchor in 'import "Rules.wang" as game;',$startAnchor,$stepAnchor) {
     if ($body.Split($anchor,[StringSplitOptions]::None).Length -ne 2) { throw "Review fixture hook: $anchor" }
 }
 # Top row survives; bottom row dies outside the 20-unit gem magnet radius.

@@ -1,0 +1,166 @@
+import "../src/tools/Asmdef.wang" as asm;
+import "../src/tools/ModuleStrip.wang" as strip;
+@Version("1")
+
+fn None()->List<string> {
+    let values:List<string> = List.New();
+    return values;
+}
+
+fn One(name:string)->List<string> {
+    let values=None();
+    values.Push(name);
+    return values;
+}
+
+fn Check(xs:List<string>,csv:string) {
+    let expected=csv.Split(",");
+    AssertEq(xs.Len(),expected.Len());
+    var i:int32=0;
+    while (i<xs.Len()) { AssertEq(xs.Get(i),expected.Get(i)); i+=1; }
+}
+
+fn Reject(p:strip.Plan,part:string) {
+    Assert(!p.ok && p.error.Contains(part));
+    Assert(p.retained.Len()==0 && p.excluded.Len()==0 && p.reasons.Len()==0);
+}
+
+// Register out of dependency order. Direct optional modules have their own
+// required and optional dependencies. Preserve is a separate runtime root.
+fn Game()->asm.AsmGraph {
+    let g=asm.GraphNew();
+    AssertEq(asm.RegisterText(g,"name: paint"),"");
+    AssertEq(asm.RegisterText(g,"name: deep\ndefineConstraints: HD,!SERVER"),"");
+    AssertEq(asm.RegisterText(g,"name: keep\noptionalReferences: saver"),"");
+    AssertEq(asm.RegisterText(g,"name: core\noptionalReferences: deep"),"");
+    AssertEq(asm.RegisterText(g,"name: app\nreferences: core\noptionalReferences: direct,absent,tests,win,editor,blocked"),"");
+    AssertEq(asm.RegisterText(g,"name: bloom"),"");
+    AssertEq(asm.RegisterText(g,"name: direct\nreferences: paint\noptionalReferences: bloom"),"");
+    AssertEq(asm.RegisterText(g,"name: saver"),"");
+    AssertEq(asm.RegisterText(g,"name: unused"),"");
+    AssertEq(asm.RegisterText(g,"name: tests\ntestAssembly: true"),"");
+    AssertEq(asm.RegisterText(g,"name: win\n[platforms]\ninclude: windows"),"");
+    AssertEq(asm.RegisterText(g,"name: editor\ndefineConstraints: EDITOR"),"");
+    AssertEq(asm.RegisterText(g,"name: blocked"),"");
+    return g;
+}
+
+fn Pick(g:asm.AsmGraph,level:string)->strip.Plan {
+    let p=strip.Select(g,level,"macos",One("HD"),One("app"),One("keep"),One("blocked"));
+    if (!p.ok) { Panic(p.error); }
+    Assert(p.error=="" && p.reasons.Len()==g.defs.Len());
+    Assert(p.retained.Len()+p.excluded.Len()==g.defs.Len());
+    return p;
+}
+
+@Test
+fn FourLevelsRetainDifferentClosuresInRegistrationOrder() {
+    let g=Game();
+    let off=Pick(g,"disabled");
+    Check(off.retained,"paint,deep,keep,core,app,bloom,direct,saver,unused");
+    Check(off.excluded,"tests,win,editor,blocked");
+    Check(off.reasons,"disabled,disabled,preserve,disabled,entry,disabled,disabled,disabled,disabled,testAssembly,platform,define,exclude");
+    let low=Pick(g,"low");
+    Check(low.retained,"paint,deep,keep,core,app,bloom,direct,saver");
+    Check(low.excluded,"unused,tests,win,editor,blocked");
+    Check(low.reasons,"required:direct,optional:core,preserve,required:app,entry,optional:direct,optional:app,optional:keep,unreachable,testAssembly,platform,define,exclude");
+    let medium=Pick(g,"medium");
+    Check(medium.retained,"paint,keep,core,app,direct,saver");
+    Check(medium.excluded,"deep,bloom,unused,tests,win,editor,blocked");
+    Check(medium.reasons,"required:direct,unreachable,preserve,required:app,entry,unreachable,optional:app,optional:keep,unreachable,testAssembly,platform,define,exclude");
+    let high=Pick(g,"high");
+    Check(high.retained,"keep,core,app");
+    Check(high.excluded,"paint,deep,bloom,direct,saver,unused,tests,win,editor,blocked");
+    Check(high.reasons,"unreachable,unreachable,preserve,required:app,entry,unreachable,unreachable,unreachable,unreachable,testAssembly,platform,define,exclude");
+}
+
+@Test
+fn IneligibleModulesCannotBeForcedIntoTheRuntime() {
+    let g=Game();
+    let disabled=strip.Select(g,"disabled","windows",None(),None(),None(),None());
+    Assert(disabled.ok);
+    Check(disabled.excluded,"deep,tests,editor");
+    let flags:List<string> = ["HD","SERVER","EDITOR"];
+    let low=strip.Select(g,"low","windows",flags,One("app"),None(),One("blocked"));
+    Assert(low.ok && low.reasons.Get(1)=="define");
+    Check(low.retained,"paint,core,app,bloom,direct,win,editor");
+    Reject(strip.Select(g,"low","macos",None(),One("win"),None(),None()),"win (platform)");
+    Reject(strip.Select(g,"medium","macos",None(),One("app"),One("editor"),None()),"editor (define)");
+    Reject(strip.Select(g,"disabled","windows",flags,None(),One("tests"),None()),"tests (testAssembly)");
+    let preserved=strip.Select(g,"high","macos",None(),None(),One("direct"),None());
+    Assert(preserved.ok);
+    Check(preserved.retained,"paint,direct");
+}
+
+@Test
+fn RequiredConflictsAreFatalOnlyForReachedParents() {
+    let g=Game();
+    let levels:List<string> = ["disabled","low","medium","high"];
+    var i:int32=0;
+    while (i<levels.Len()) {
+        Reject(strip.Select(g,levels.Get(i),"macos",None(),One("app"),None(),One("core")),"app -> core (exclude)");
+        i+=1;
+    }
+    Reject(strip.Select(g,"medium","macos",None(),One("app"),None(),One("paint")),"direct -> paint (exclude)");
+    let high=strip.Select(g,"high","macos",None(),One("app"),None(),One("paint"));
+    Assert(high.ok && high.reasons.Get(0)=="exclude");
+    AssertEq(asm.RegisterText(g,"name: needsWin\nreferences: win"),"");
+    Reject(strip.Select(g,"disabled","macos",None(),None(),None(),None()),"needsWin -> win (platform)");
+    AssertEq(asm.RegisterText(g,"name: needsTests\nreferences: tests"),"");
+    Reject(strip.Select(g,"high","macos",None(),One("needsTests"),None(),None()),"needsTests -> tests (testAssembly)");
+    AssertEq(asm.RegisterText(g,"name: needsEditor\nreferences: editor"),"");
+    Reject(strip.Select(g,"low","macos",None(),One("needsEditor"),None(),None()),"needsEditor -> editor (define)");
+}
+
+@Test
+fn ValidateWholeGraphBeforeExposingAnyOutput() {
+    let g=Game();
+    AssertEq(asm.RegisterText(g,"name: detached\nreferences: missing"),"");
+    Reject(strip.Select(g,"high","macos",None(),One("app"),None(),None()),"missing reference");
+    AssertEq(asm.RegisterText(g,"name: missing\noptionalReferences: detached"),"");
+    Reject(strip.Select(g,"high","macos",None(),One("app"),None(),One("detached")),"cycle");
+    let malformed=Game();
+    malformed.defs.Push(asm.DefNew("app",""));
+    Reject(strip.Select(malformed,"high","macos",None(),One("app"),None(),None()),"duplicate module name");
+}
+
+@Test
+fn RejectUnknownDuplicateAndContradictorySelections() {
+    let g=Game();
+    let repeated:List<string> = ["app","app"];
+    Reject(strip.Select(g,"High","macos",None(),One("app"),None(),None()),"level");
+    Reject(strip.Select(g,"low","",None(),One("app"),None(),None()),"platform");
+    Reject(strip.Select(g,"high","macos",None(),None(),None(),None()),"entry or preserve");
+    Reject(strip.Select(g,"low","macos",None(),One("unknown"),None(),None()),"unknown entry");
+    Reject(strip.Select(g,"low","macos",None(),One("app"),One("unknown"),None()),"unknown preserve");
+    Reject(strip.Select(g,"disabled","macos",None(),None(),None(),One("unknown")),"unknown exclude");
+    Reject(strip.Select(g,"high","macos",repeated,One("app"),None(),None()),"duplicate define");
+    Reject(strip.Select(g,"low","macos",None(),repeated,None(),None()),"duplicate module configuration");
+    Reject(strip.Select(g,"low","macos",None(),One("app"),One("app"),None()),"entry, preserve");
+    Reject(strip.Select(g,"disabled","macos",None(),One("app"),None(),One("app")),"entry, exclude");
+    Reject(strip.Select(g,"high","macos",None(),None(),One("keep"),One("keep")),"preserve, exclude");
+}
+
+@Test
+fn RegistrationAndPlansOwnTheirListsAndRequiredReasonWins() {
+    let g=asm.GraphNew();
+    let a=asm.ParseAsmdef("name: a\noptionalReferences: leaf");
+    AssertEq(asm.Register(g,a),"");
+    a.optional_refs.Clear();
+    let snapshot=asm.DefAt(g,0);
+    snapshot.optional_refs.Set(0,"different");
+    AssertEq(asm.RegisterText(g,"name: b\nreferences: leaf"),"");
+    AssertEq(asm.RegisterText(g,"name: leaf"),"");
+    let roots:List<string> = ["b","a"];
+    let p=strip.Select(g,"medium","macos",None(),roots,None(),None());
+    Assert(p.ok);
+    Check(p.retained,"a,b,leaf");
+    Check(p.reasons,"entry,entry,required:b");
+    p.reasons.Clear(); p.retained.Clear();
+    let other:List<string> = ["a","b"];
+    let again=strip.Select(g,"medium","macos",None(),other,None(),None());
+    Assert(again.ok);
+    Check(again.retained,"a,b,leaf");
+    Check(again.reasons,"entry,entry,required:b");
+    Check(asm.DefAt(g,0).optional_refs,"leaf");
+}

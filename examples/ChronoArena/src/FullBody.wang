@@ -1,0 +1,202 @@
+// Combat owns decisions and phase markers. This adapter consumes accepted
+// states only, with an independent Animator for each advancing actor.
+import "../../../packages/wang-gltf/src/SkinnedAsset.wang" as glb;
+import "../../../src/animation/SkeletalAnimator.wang" as anim;
+import "../../../packages/action-timing/src/ActionTiming.wang" as timing;
+import "../../../packages/asset-library/src/Library.wang" as library;
+import "Combat.wang" as game;
+@Version("1")
+
+pub class Reference {
+    data:bytes; error:string;
+}
+
+fn Missing(reason:string)->Reference {
+    return new Reference {data:Bytes.New(0),error:"character/duelist "+reason};
+}
+
+// The player sees the installed content address, never a source filename
+// or .meta file. A missing dependency must fail before creating a window.
+pub fn Resolve(root:string)->Reference {
+    let group=library.Create();
+    if (!library.Load(group,root,"chrono-arena","character")) {
+        return Missing("missing or invalid WAL1 index");
+    }
+    let path=library.Path(group,"duelist");
+    if (group.count!=1 || path=="" || !path.EndsWith(".glb")) {
+        return Missing("expected one GLB object");
+    }
+    if (!Fs.Exists(path)) {
+        return Missing("missing character object "+path);
+    }
+    let verified=library.ReadVerified(group,"duelist",67108864);
+    if (!verified.ok) { return Missing(verified.error); }
+    return new Reference {data:verified.data,error:""};
+}
+
+fn Require(a:glb.Asset,name:string,duration:float64)->string {
+    let id=anim.Clip(a,name);
+    if (id== -2) { return "ambiguous clip "+name; }
+    if (id<0) { return "missing clip "+name; }
+    let take=a.clips.Get(id);
+    if (take.duration+0.000001<duration) { return "clip ends before its last authored phase "+name; }
+    return "";
+}
+
+pub fn Validate(a:glb.Asset)->string {
+    if (!a.ok) { return a.error; }
+    let grip=anim.Node(a,"Grip");
+    let tip=anim.Node(a,"Tip");
+    if (grip<0 || tip<0 || a.nodes.Get(tip).parent!=grip) {
+        return "expected unique Grip and Tip sockets with Tip parented to Grip";
+    }
+    var error=Require(a,"Idle",0.001);
+    if (error=="") { error=Require(a,"Run",0.001); }
+    if (error=="") { error=Require(a,"Slash",0.23); }
+    if (error=="") { error=Require(a,"Rising",0.23); }
+    if (error=="") { error=Require(a,"Finisher",0.23); }
+    if (error=="") { error=Require(a,"Dodge",0.15); }
+    if (error=="") { error=Require(a,"Parry",0.12); }
+    if (error=="") { error=Require(a,"Riposte",0.23); }
+    if (error=="") { error=Require(a,"Deflected",0.23); }
+    return error;
+}
+
+// Fixed-size ring in actor space. Rendering it repeatedly during hit stop
+// cannot lengthen the trail or turn a held contact into another event.
+pub class Trail {
+    xyz:List<float64>; head:int32; count:int32;
+    pub fn Clear() { self.head=0; self.count=0; }
+    pub fn Sample(m:List<float64>,grip:int32,tip:int32) {
+        self.head=(self.head+1)%6;
+        if (self.count<6) { self.count+=1; }
+        var i:int32=0;
+        while (i<3) {
+            self.xyz.Set(self.head*6+i,m.Get(grip*16+12+i));
+            self.xyz.Set(self.head*6+i+3,m.Get(tip*16+12+i));
+            i+=1;
+        }
+    }
+    pub fn Offset(age:int32)->int32 { return ((self.head+6-age)%6)*6; }
+}
+
+fn NewTrail()->Trail {
+    let t=new Trail {xyz:List.New(),head:0,count:0};
+    var i:int32=0;
+    while (i<36) { t.xyz.Push(0.0); i+=1; }
+    return t;
+}
+
+pub class Cast {
+    asset:glb.Asset; hero:anim.Player; foe:anim.Player;
+    idle:int32; run:int32; slash:int32; rising:int32; finisher:int32;
+    dodge:int32; parry:int32; riposte:int32; deflected:int32;
+    grip:int32; tip:int32; trail:Trail;
+    foeRecovery:int64; rebounding:bool;
+
+    pub fn Reset() {
+        Assert(self.hero.Reset(self.asset,self.idle));
+        Assert(self.foe.Reset(self.asset,self.idle));
+        self.trail.Clear();
+        self.foeRecovery=0; self.rebounding=false;
+    }
+
+    fn HeroStep(before:game.State,s:game.State) {
+        var id=self.idle;
+        var seconds= -1.0;
+        var fade:int64=5;
+        let start=s.attack==game.ATTACK_TICKS;
+        if (s.attack>0) {
+            id=self.slash;
+            if (s.stage==2) { id=self.rising; }
+            if (s.stage==4) { id=self.riposte; }
+            let age=game.ATTACK_TICKS-s.attack;
+            let last=game.ATTACK_TICKS-1;
+            var frame=timing.PlaybackCombo(age,last,s.strikeOffset,s.secondOffset,
+                game.DEFAULT_STRIKE_OFFSET,game.SECOND_CONTACT_FRAME);
+            fade=Math.Imin(3,s.strikeOffset);
+            if (s.stage==3) {
+                id=self.finisher;
+                frame=timing.PlaybackCombo(age,last,s.activeStart,s.activeEnd,6,14);
+                fade=Math.Imin(3,s.activeStart);
+            }
+            seconds=frame*0.01;
+        } else if (s.dodge>0) {
+            id=self.dodge;
+            seconds=((16-s.dodge) as float64)*0.01;
+            fade=3;
+        } else if (s.parries>before.parries || s.riposte>game.RIPOSTE_TICKS-6) {
+            // EnemyStep can consume a newly opened guard on this very tick.
+            // Display the catch pose even in a one-tick parry window.
+            id=self.parry; seconds=0.06; fade=0;
+        } else if (s.parry>0) {
+            id=self.parry;
+            seconds=0.06*((s.parryTicks-s.parry) as float64)/(s.parryTicks as float64);
+            fade=Math.Imin(2,s.parryTicks-1);
+        } else if (s.parryLag>0) {
+            id=self.parry;
+            seconds=0.06+0.005*((12-s.parryLag) as float64);
+        } else if (s.x!=before.x || s.z!=before.z) { id=self.run; }
+        Assert(self.hero.Advance(self.asset,s.worldTick,id,seconds,fade,start || s.parries>before.parries,s.notifyAge==0));
+        if (s.attack==0 || start) { self.trail.Clear(); }
+        if (s.attack>0) { self.trail.Sample(self.hero.pose.world.data,self.grip,self.tip); }
+    }
+
+    fn FoeStep(before:game.State,s:game.State) {
+        var id=self.idle;
+        var seconds= -1.0;
+        var fade:int64=5;
+        let caught=s.parries>before.parries;
+        if (s.windup>0) {
+            id=self.slash;
+            if (s.parry>0 && s.windup<s.parry && !game.InField(s) && game.InBurst(s)) {
+                id=self.deflected;
+                fade=Math.Imin(2,s.windup);
+            } else if (self.foe.ctrl.current==self.deflected) {
+                // Leaving the guard radius after anticipation must finish
+                // the blend back to Slash by the enemy's contact tick.
+                fade=Math.Imin(fade,s.windup);
+            }
+            // Hold the tell until the last six local ticks. A time field
+            // spaces these samples out without slowing the player's clock.
+            seconds=0.01*(Math.Imax(0,6-s.windup) as float64);
+        } else if (s.burst==12 && s.recovery>0 && before.windup>0) {
+            self.foeRecovery=s.recovery;
+            self.rebounding=caught;
+            id=self.slash;
+            // A last-tick step out of range can invalidate anticipation.
+            // The accepted result owns the contact pose on this very tick.
+            fade=0;
+            if (caught) { id=self.deflected; }
+            seconds=0.06;
+        } else if (s.recovery>0 && self.foeRecovery>=s.recovery && self.foeRecovery-s.recovery<=17) {
+            id=self.slash;
+            if (self.rebounding) { id=self.deflected; }
+            seconds=0.06+0.01*((self.foeRecovery-s.recovery) as float64);
+        } else {
+            self.foeRecovery=0; self.rebounding=false;
+            if (s.ex!=before.ex || s.ez!=before.ez) { id=self.run; }
+        }
+        Assert(self.foe.Advance(self.asset,s.enemyTick,id,seconds,fade,caught,false));
+    }
+
+    pub fn Observe(before:game.State,s:game.State) {
+        if (s.tick==0) { self.Reset(); return; }
+        if (s.worldTick!=self.hero.tick) { self.HeroStep(before,s); }
+        if (s.enemyTick!=self.foe.tick) { self.FoeStep(before,s); }
+    }
+}
+
+pub fn Decode(data:bytes)->Cast {
+    let a=glb.Read(data);
+    let problem=Validate(a);
+    if (problem!="") { Panic("ChronoArena character/duelist "+problem); }
+    let idle=anim.Clip(a,"Idle");
+    let hero=anim.New(a,idle,120);
+    let foe=anim.New(a,idle,120);
+    return new Cast {idle:idle,run:anim.Clip(a,"Run"),slash:anim.Clip(a,"Slash"),
+        rising:anim.Clip(a,"Rising"),finisher:anim.Clip(a,"Finisher"),dodge:anim.Clip(a,"Dodge"),
+        parry:anim.Clip(a,"Parry"),riposte:anim.Clip(a,"Riposte"),deflected:anim.Clip(a,"Deflected"),
+        grip:anim.Node(a,"Grip"),tip:anim.Node(a,"Tip"),
+        hero:hero,foe:foe,asset:a,trail:NewTrail(),foeRecovery:0,rebounding:false};
+}

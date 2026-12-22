@@ -1,28 +1,37 @@
 # AGENTS.md —— BlackEngine
 
+## 验证优先级（2026-12-22，适用于主 Agent 和全部子 Agent）
+
+**全流程只做增量。先通过本批次全部相关 Headless（无窗口）检查，才允许做必要的视觉验证。** 下方各模块的命令清单按影响范围选用。只有用户本次明确要求全量时才跑全量。
+
+**全链路统一用当前 Wang Release 编译器。** 源码开发默认从 `Get-Wang` 解析兄弟仓 `../wang/target/release/wang[.exe]`，显式 `-WangExe` / `WANG_EXE` 仅用于指定已核验的当前编译器，无效必须失败。禁止自行按 PATH、debug、历史目录、另一个工作树或缺少某个功能自动换编译器。修改 Wang 编译器或内嵌运行时后先在对应宿主增量重建 Release，记录实际二进制 SHA-256，再用同一份跑受影响的 VM、native、WBC 和工具。安装版使用随发行清单校验的编译器，升级时一起重建清单和预编译应用，不用外部覆盖绕过校验。可用 `pwsh -NoProfile -File ./scripts/test-wang-resolver.ps1` 检查选路。
+
 ## 用户长期规范（2026-12-19）
 
 - **所有工具、小工具、脚本和代码全部用 Wang，不用 Python**；缺库先写 Wang 库再用。仅允许保留既有历史文件，不新增 `.py`。Shell 入口仍用 pwsh 7。
-- **官方模块全量拉取并迁移**：兄弟目录 `../wang/libraries` 的官方库必须拉齐，迁到最新 Wang 语法（PascalCase API、`@Test`、括号条件、`.test.wang`），并跑 VM / native / AOT 三模式全功能验证；不能只验一个数字输出。
+- **官方模块迁移**：兄弟目录 `../wang/libraries` 的官方库按缺失或变化项增量同步，迁到最新 Wang 语法（PascalCase API、`@Test`、括号条件、`.test.wang`）。按受影响功能累积 VM / native / AOT 验证证据，不能只验一个数字输出。
 - **原生本机构建优先**：Windows / macOS / Linux 各自在宿主仓库当前目录原生编译、直接运行验收，不依赖 Kiri 或容器；Kiri 脚本仅作历史可选交叉目标工具，不再是默认验证路径。
 - **超快编译、并行与 SIMD**：优先并行构建（`WANG_BUILD_JOBS`）、Cranelift fast-compile 路径优化、SSE2/NEON/AVX2 等真实 SIMD；性能改动必须记录前后实测。
 - **三平台开发宿主（2026-12-20）**：Windows / macOS / Linux 都是正式开发宿主；在哪个宿主就在仓库当前目录原生编译/运行/验证（`scripts/build.ps1` 与 `Invoke-BeBuildBin` 默认走跨平台内容寻址增量缓存），不做历史备份、不用 Kiri。新增脚本、工具与平台相关代码必须跨三平台可运行。
 - **100% 落地 PLAN 与最新引擎能力**，不保留 legacy 写法，不提前宣称完成。
 
-## 0.1 Wang 语言位置与混合 AOT 规范（2026-12-19，最终版热更方案）
+## 0.1 Wang 语言位置与 AOT/WBC/Hybrid 执行规范（2026-12-21 裁决）
 
-- **最终版热更方案**：AOT 原生（Cranelift）+ 内嵌 WangVM 解释执行 `wanglib/2` 就是最终版热更，Hybrid AOT/WangLib 是唯一正式热更路径，原生优先、按最高性能设计；`wanglib/2` 的 `/2` 仅为二进制容器线格式版本号（magic `WANGLIB\x02`，与旧 `WANGLIB\x01` 源码归档区分），不是“第二代方案”。对外统一表述为「Hybrid AOT/WangLib（最终版热更，容器格式 v2）」，不存在「第二代/二代热更」的说法。
-- **Wang 语言一定在兄弟目录 `../wang`**：不存在就浅克隆 `git clone --depth 1 https://github.com/neko233-com/wang.git ../wang`（官方库用 `../wang/scripts/sync-libraries.sh` 浅克隆同步）；禁止把语言源码复制或嵌入 BlackEngine。
-- **打包形态**：引擎/运行时走 Cranelift AOT native；玩法走 `wanglib/2`（完整 `wangmeta` 镜像 + WBC v1 字节码 + safepoint 栈图）由内嵌 WangVM 解释执行，规范见 `../wang/openspec/changes/wanglib-hybrid-aot/design.md` 与 `../wang/AGENTS.md §0.1`。
-- **边界**：热更只覆盖镜像 `exports` 的 WangLib 公共 API，不承诺任意引擎 native 方法可热更；跨边界引用只经 `HandleTable`；模型/玩法数据布局哈希变化必须拒绝迁移而不是静默冷启。
+- **执行矩阵与热更红线**：主干为 `.wang → 解析/类型检查 → typed IR（语义、安全、优化、lowering）→ WBC/WangMeta`，再分 Full AOT、WBC 解释、Hybrid AOT+WBC 三类构建产物；typed IR 保留，WBC 是唯一可分发后端载体，三档共享数值、异常、GC、元数据、泛型和反射语义。开发热重载可使用受信本地 IR/源码与调试状态；线上热更只下发签名 WBC/元数据/资源并校验 target、WBC ABI、布局哈希、证书链和 anti-rollback，禁止 native slab、动态库或 JIT 映像；AOT 只进首发包或商店整包。iOS/iPadOS/macOS 线上热更必须纯解释执行，禁止 `PROT_EXEC`、下载代码 `dlopen` 和 JIT。跨运行时对象只经 `HandleTable`；布局哈希变化拒绝迁移。完整规范见 `../wang/docs/wbc-full-runtime-target.md` 与 `../wang/openspec/changes/reset-wanglib-wbc-v1/`。
+- **版本裁决**：最终产品格式重置为唯一 `wanglib/1 = WBC 全语言二进制包`，目标 magic `WANGWBC1`；旧 `WANGLIB\x01` / `WANGLIB\x02` 仅作迁移期内部实现，闭合后删除。
+- **Wang 语言一定在兄弟目录 `../wang`**：不存在就浅克隆 `git clone --depth 1 https://github.com/neko233-com/wang.git ../wang`（官方库用 `../wang/scripts/sync-libraries.sh` 浅克隆同步）；禁止把语言源码、Rust 编译器或运行时复制/嵌入 BlackEngine。
 - **持续开发节奏**：不写「强制一小时」。单轮执行不足 10 分钟就继续做到至少 10 分钟；多任务连续推进，不做一个就停；每项须有验收标准和收敛条件。
+
+## 新游戏语言
+
+- 新游戏界面、提示、菜单、窗口标题和结算默认跟随系统 UI 语言。优先保留玩家明确设置。语言包需覆盖简体中文、繁体中文和英文，未支持的语言使用明确的回退策略。切换语言不得改变玩法状态。不要将界面文案写死为英文。
 
 ## 快速开发入口
 
-- 开工运行 `pwsh -NoProfile -File ./tools/be.ps1 dev`，仅同步公开 main 并按本地引擎改动选择测试。只同步用 `sync`。同步失败先看错误，不清理用户修改，不切分支。循环内不重复联网。
+- 开工运行 `pwsh -NoProfile -File ./tools/be.ps1 dev`，仅同步公开的 `neko233-com/BlackEngine` 默认分支 `main` 并按本地引擎改动选择测试。只同步用 `sync`。同步失败先看错误，不清理用户修改，不切分支。循环内不重复联网。
 - 局部改动优先 `test 模块名:函数名子串`，编辑器纯单元用 `unit 单元名:函数名子串`。先用 `impact` 确认引擎影响范围。纯文档和脚本不触发引擎全量。详见[快速开发](docs/fast-dev.md)。
 - 沿用 [.opencode/skills/caveman](.opencode/skills/caveman/SKILL.md) 精简沟通。先看一行 JSON，成功只报范围、耗时、结果，失败只取相关尾部。保留关键风险、实际未验证项与必要授权信息。
-- 用户授权推送后，检查差异并提交本次文件，工作区干净时用 `pwsh -NoProfile -File ./tools/be.ps1 push`。该命令核验公开 main、正常推送并回读，不自动提交。
+- 用户授权推送后，检查差异并提交本次文件，工作区干净时用 `pwsh -NoProfile -File ./tools/be.ps1 push`。该命令核验公开主仓和 `main`、正常推送并回读，不自动提交。
 
 - 联机暂停见 OpenSpec `linked-tick-debugger`、接口 §4.66、docs/player-transport.md。只让 P1 控制放行；不能向两个窗口分别发送独立暂停。服务改动跑 `pwsh -NoProfile -File tools/test-sync.ps1 -HoldSoak`，玩家改动跑 test-sync-protocol、test-player-transport、test-sync-players（加 -Particles / -CustomDuo，2D 用 -Sprites）；与 editor/ 的 verify-network-duo.ps1 联调确认同 tick 及两席读回。
 
@@ -34,7 +43,7 @@
 
 ## 仓库与进程
 
-- BlackEngine 保持公开，独立库 `neko233-com/wang-gui` 公开维护。两仓都直接在现有 `main` 开发，不建工作树。推送前分别核对远端、可见性与默认分支。GUI 发布只包含独立库文件，验收后发布新标签。BlackEngine 通过 Git 标签和锁文件升级，不维护 GUI 源码副本。
+- `neko233-com/BlackEngine` 保持公开（`PUBLIC`），fetch 和 push 的 `origin` 必须为完全相同的官方 HTTPS 地址，独立库 `neko233-com/wang-gui` 公开维护。两仓都直接在现有 `main` 开发，不建工作树。推送前分别核对远端、可见性与默认分支。GUI 发布只包含独立库文件，验收后发布新标签。BlackEngine 通过 Git 标签和锁文件升级，不维护 GUI 源码副本。
 - Windows / macOS / Linux 三个开发宿主统一用 pwsh 7.7+，各自用本机 Wang 编译器原生构建。启动 Wang/warm、测试和编辑器时使用 `scripts/guard.ps1` 的 `Invoke-BeProcess`，指定期限，不按进程名批量终止；`Invoke-BeBuildBin` 默认复用通过哈希校验的增量构建产物（`-Force` 强制重编，`-NoCache` 绕过）。
 - 仅清理本工作区有归属标记且已释放的临时目录。场景、用户素材和其他版本的发布包不得当作缓存清除。
 
@@ -63,7 +72,7 @@ pwsh -NoProfile -File ./scripts/test-build-cache.ps1
 - [框架代码热更](docs/native-gameplay-reload.md)：读取项目与隔离副本的 reload-schema.ps1 时都传 -PackageRoot，禁止只比较 src/ 或跳过 stage-framework.ps1 校验。按文档运行监听、Windows GPU、编译竞态与 WebGPU 测试。仅可信本地预览，不向发布包添加代码加载器。
 - [可选项目框架](docs/project-framework.md)：打包只转发显式安装的项目内 fw 源码；不要把业务扩展加进系统、默认模板或引擎清单。改暂存规则跑 tools/test-stage-framework.ps1 和 tools/test-framework-project.ps1，改代码预览边界跑 tools/test-reload-schema.ps1。
 - 规格和变更统一使用 OpenSpec。先读 `openspec/config.yaml` 和对应变更的 `tasks.md`、`specs/<capability>/spec.md`。玩家分发：`openspec status --change native-players`。
-- 新能力先用 `openspec new change <id>`，明确需求、设计、文件归属和验收；交付前执行 `openspec validate --all --strict --no-interactive` 和实际回归。未验证项不勾选，不提前归档。
+- 新能力先用 `openspec new change <id>`，明确需求、设计、文件归属和验收。只对本次变更执行 `openspec validate <id> --strict --no-interactive` 和对应增量回归。未验证项不勾选，不提前归档。
 - 只改参考场景时，按稳定 ID 编辑 `assets/player.scene.json` 的目标行，不读写生成代码或二进制；构建与热重载见 `docs/players.md`。
 - [独立应用身份](docs/project-identity.md)：用 `pwsh -NoProfile -File tools/templates.ps1 -Action Info -Project <工程>` 读一行 JSON。player.settings.json 中的 applicationId 只在新建独立产品时确定，禁止猜测、按标题重算或在普通升级中更换。打包输出 dist/projects/<id>/<target>/。不要用版本相同来代替验证实际产品和资源。
 - [Windows 联机双开](docs/test-sync.md)：只显式启用回环测试；独立模式默认不联网。脚本 tools/windows/test-sync-players.ps1 验证实际双进程；-CustomDuo 使用 examples/duo/Duo.wang（复制型工程代码，不是系统业务或独立入口），-Sprites 测 2D。协议拒绝路径跑 test-sync-protocol.ps1。
@@ -82,8 +91,8 @@ pwsh -NoProfile -File ./scripts/test-build-cache.ps1
 
 ## 关联工程
 
-- [工程边界](docs/projects.md) 以同一公开仓库为准。`editor/` 是原生编辑器，`editor/wang.toml` 声明 `wang-gui` 的 Git 标签，`editor/wang.lock` 固定提交。首次或缺缓存时从仓根运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`。日常构建通过 `Get-BeGuiRoot` 本地核验，禁止隐式下载、改用同级源码、手写其他语言 GUI 桥或使用 WebView。升级按[工作区指南](docs/unified-editor.md#升级编辑器-gui-依赖)核验标签和锁文件。开发验收只需编译、启动和测试。不要自动打包、安装或替换现有实例。
-- 引擎源码与测试文件名是 PascalCase；各项目锁定的 `wang-gui` 和编辑器 `editor/tests/headless/Backend.wang` 导出保持 snake_case。改模块清单或引擎文件时同步 `editor/tools/stage-canvas.ps1`、`tools/test-wang-gui.ps1` 的 engineImports、`templates/sources/*.sha256` 与 `tools/templates.ps1` 的 manifest 引脚；改后跑 `pwsh -NoProfile -File ./editor/tests/editor_bench.ps1 -Headless`。编辑器完善按阶段提交/push，阶段与未验证项记在 `docs/editor-production.md` 和 OpenSpec。
+- [工程边界](docs/projects.md) 以同一公开主仓为准。`editor/` 是原生编辑器，`editor/wang.toml` 声明 `wang-gui` 的 Git 标签，`editor/wang.lock` 固定提交。首次或缺缓存时从仓根运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`。日常构建通过 `Get-BeGuiRoot` 本地核验，禁止隐式下载、改用同级源码、手写其他语言 GUI 桥或使用 WebView。升级按[工作区指南](docs/unified-editor.md#升级编辑器-gui-依赖)核验标签和锁文件。开发验收只需编译、启动和测试。不要自动打包、安装或替换现有实例。
+- 引擎源码与测试文件名是 PascalCase；锁定的 `wang-gui` 和编辑器 `editor/tests/headless/Backend.wang` 导出保持 snake_case。只同步受影响的 `editor/tools/stage-canvas.ps1`、`tools/test-wang-gui.ps1` 的 engineImports、`templates/sources/*.sha256` 与 `tools/templates.ps1` 的 manifest 引脚。优先选 `be unit`，仅编辑器基准路径受影响时运行 `pwsh -NoProfile -File ./editor/tests/editor_bench.ps1 -Headless`。编辑器完善按阶段提交/push，阶段与未验证项记在 `docs/editor-production.md` 和 OpenSpec。
 - 2D 和 3D 模板在 templates/sources，使用 templates/catalog.json 和 SHA-256 校验，在受管临时副本执行 tools/test-templates.ps1。不要初始化外部子模块。
 - [图标与尺寸](docs/creator.md)：源图 assets/branding/app.svg 或项目 assets/icon.svg。编辑源 SVG，不编辑 PNG / ICO。设备清单 templates/devices.json，非系统模拟器。PSD 先看 docs/psd.md；扩展字段先看 docs/inspector-library.md。
 
@@ -169,14 +178,16 @@ Invoke-BeProcess $w @('build-bin','src/DemoCube.wang','--backend','native','--no
 | PNG 编码 640×360 | 561 ms（stored DEFLATE，无压缩） |
 | 3D 场景 640×360 | 39 ms/帧（32 三角、阴影 pass、53060 像素） |
 
-→ 静帧用 640×360，动画用 320×180。PNG 只给关键帧落盘。
+以上是历史测量值。新游戏、模板和默认演示用 1920×1080 横屏原生画布。保留明确选择的设备尺寸和自定义设置，不用低分辨率最近邻放大代替目标分辨率渲染。除非用户指定，避免像素风。PNG 只给关键帧落盘。
 
 ## 验证纪律
 
-- **默认只做增量回归，优先缩短开发和验证时间。** 根据实际 diff 选择受影响模块、直接调用方和相关边界用例。禁止每次修改、提交、推送或每条并行车道都跑全量。只有用户明确要求全量时才运行全量，不能因没匹配到测试而自动扩大范围。
-- 引擎 Wang 改动用 `pwsh -NoProfile -File ./tools/be.ps1 test object_pool frame_anim:frame_pool` 这样的命令指定相关文件，按实际模块替换示例。只对选中的 Wang 用例做解释器和 native 验证。改共享接口时沿实际依赖补测，失败先复现最小用例，修复后只复测受影响范围。
-- 编辑器、PM 和工具脚本只测受影响的控件、命令或场景。纯文档只做差异和链接检查。编译、启动、截图、OpenSpec 校验也只覆盖本次改动涉及的目标，不重复跑已通过且输入未变的验证，不打包安装。汇报实际测试范围和未验证项。
-- 出图类改动必须落 PNG，并确认像素非全黑（`image.frame_hash` 或肉眼看图）。
+- 新功能与修复优先采用 TDD。先定义调用入口和可观察的成功、失败条件，运行最小用例并记录预期失败，再写实现，复测该用例和受影响的边界。已有可重复失败可直接作为起点。纯文档不造测试。没有可执行前提时写明缺口，不将无法启动、空跑或跳过记为通过。
+
+1. **选范围**。相对上次已验证的输入，按实际 diff、`be impact <变化文件>` 和直接依赖选择最小用例。脏工作区的无关改动不并入本批。未匹配时找直接调用方或补最小用例，不扩大至全量。纯文档只查差异和链接。
+2. **先 Headless**。并行跑选中的静态检查、严格所有权、VM / native 无窗口单元、资源校验和确定性回放。用 `pwsh -NoProfile -File ./tools/be.ps1 test 模块:用例` 或 `unit 单元:用例` 精选。需要窗口、GPU 读回、截图或人工看图的检查统一留到下一阶段。任何相关 Headless 项失败、阻塞或还没跑完，禁止提前启动视觉验证。先修最小失败，只重测失败项和被修复影响的依赖。
+3. **按需视觉**。主 Agent 汇总全部并行车道的 Headless 结果，相关项全绿且确有画面变化或 GPU 专属行为需要验证时，才合并安排一次受影响场景的最少关键帧。默认只用 Full HD（1920×1080 横屏）和一种帧率，不跑多分辨率或多帧率矩阵。保留切换能力。出图要留 PNG 并确认非全黑。标明实测客户区，不能据此推断显示器实际呈现。
+4. **处处复用**。依赖解析、资源导入、构建、测试、OpenSpec、回放、截图和性能采样全部增量。复用已核验缓存及相同输入下已通过的证据。源码、依赖、资源、编译器、参数或环境变化时，只失效相关项。禁止按轮次、车道、提交或推送重复跑套件、清缓存重编、重复开窗或全量打包安装。视觉失败后也先回到相关 Headless，再复验失败场景。汇报新增、复用与未验范围。
 - 任何"已支持"都要有可执行命令佐证；没跑过的写 `未验证`，缺能力的写 `[blocked] 原因`。
 
 ## 并行多 agent 开发
@@ -184,7 +195,7 @@ Invoke-BeProcess $w @('build-bin','src/DemoCube.wang','--backend','native','--no
 - 默认按并行车道推进：能拆成互相独立的任务就拆，尽量同时开多个子 agent（默认上限 30 个，以当前 harness 实际可开的数量为准）。
 - 每个车道遵守“一文件一写者”：子 agent 只写自己车道拥有的文件；docs/interface-lock.md 是公共契约，改签名必须同一次改动里更新它。
 - 子 agent 不提交、不 checkout/reset/clean；由整合者（主 agent）验证、合并、分阶段 commit/tag/push，并做远端回读确认。
-- 每条车道必须自带验证证据（命令输出、测试数字或落盘 PNG）；没有证据的“已完成”不算完成。
+- 每条车道返回增量 Headless 证据和需视觉确认的缺口。子 Agent 不各自开窗或重复跑共享用例，由主 Agent 去重并统一放行视觉阶段。
 - 车道之间如有依赖，先按依赖顺序排队，其余车道继续并行，不允许空等。
 
 - 测量玩法时读 docs/frame-budget.md。只对受信的 build/garden-v2 和 build/islands 显式运行 pwsh -NoProfile -File tools/measure-players.ps1 -MuMu（会安装并卸载独立测量包）；优先读 build/frame-runs/<id>/summary.json，不向 Agent 粘贴几千条逐帧数据。Windows、Android 和 Web 的时钟及内存口径不同，不排名比较。

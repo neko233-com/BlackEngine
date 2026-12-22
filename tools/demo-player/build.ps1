@@ -61,9 +61,10 @@ try {
     $plan=& "$PSScriptRoot/../project-graph.ps1" -Project $projectPath
     & "$PSScriptRoot/../cook-scene.ps1" -Scene $plan.MainScene -Tint $plan.MainTint -OutFile "$stage/main.bemesh"
     Copy-Item -LiteralPath "$icons/app.ico" -Destination "$stage/app.ico"
+    Copy-Item -LiteralPath "$PSScriptRoot/../windows/BlackEngine.manifest" -Destination "$stage/BlackEngine.manifest"
     Push-Location -LiteralPath $stage
     try {
-        @('1 ICON "app.ico"','303 RCDATA "main.bemesh"') | Set-Content -LiteralPath game.rc -Encoding ascii
+        @('1 24 "BlackEngine.manifest"','1 ICON "app.ico"','303 RCDATA "main.bemesh"') | Set-Content -LiteralPath game.rc -Encoding ascii
         & $rc /nologo /fo game.res game.rc
         if ($LASTEXITCODE) { throw 'Failed to embed Windows icon' }
     } finally { Pop-Location }
@@ -79,7 +80,7 @@ try {
 fn main() {
     if (false) {
         let s = tick(initial(), 0, 0, 0, 0);
-        pixels(s, view(0));
+        pixels(s, view(0), Ptr.Null(), 0);
         score(s);
         position(s);
         mode(s);
@@ -110,7 +111,7 @@ fn main() {
         $objects+="$stage/$unit.obj"
     }
     $exe="$stage/Game.exe"
-    $link=@('/SUBSYSTEM:WINDOWS','/MACHINE:X64','/OPT:REF','/OPT:ICF','/DYNAMICBASE','/NXCOMPAT','/HIGHENTROPYVA','/GUARD:CF',
+    $link=@('/MANIFEST:NO','/SUBSYSTEM:WINDOWS','/MACHINE:X64','/OPT:REF','/OPT:ICF','/DYNAMICBASE','/NXCOMPAT','/HIGHENTROPYVA','/GUARD:CF',
             "/LIBPATH:$vc/lib/x64", "/LIBPATH:$lib/ucrt/x64", "/LIBPATH:$lib/um/x64",'user32.lib','gdi32.lib','ws2_32.lib')
     & $compiler @flags /std:c++17 /EHsc "/Fo$stage/host.obj" "/Fe$exe" "$stage/host.cpp" @objects /link @link
     if ($LASTEXITCODE) { throw 'Native game link failed' }

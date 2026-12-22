@@ -1,11 +1,8 @@
-# wanglib/2 最小可验证切片（Hybrid AOT 边界）
+# 当前 Player 归档与旧容器迁移记录
 
-落地范围对应 AGENTS.md §0.1：引擎/运行时走 Cranelift AOT native；玩法走
-`wanglib/2`（完整 wangmeta 镜像 + WBC v1 字节码 + safepoint 栈图）由内嵌
-WangVM 执行；热更只覆盖镜像 `exports` 的 WangLib 公共 API；跨边界引用只经
-HandleTable；模型/玩法数据布局哈希变化必须拒绝迁移，不允许静默冷启。
+当前项目构建使用 `wanglib/1`，文件头为 `WANGWBC1`。请按[模块裁切、成品回读与更新预检](player-modules.md)构建。普通 Player 不会从工作目录、`BE_WHM` 或 `BE_WANGLIB` 自动装载旧文件。显式开发诊断 `be agent wanglib` 仍保留旧格式入口。
 
-本切片是 **BlackEngine 侧纯 Wang 闭环**：WBC v1 全指令集 0..52（含对象分配/字段访问、位运算 And/Or、宽度窄化、i32 扩展算术、Throw 异常传播）、对象堆 mark/sweep GC 与 HandleTable 生命周期联动、Cranelift WyABI WHM1 自动入口/栈图解码/自动绑定与自动分派（`InvokeAot`）、热更生命周期 GC/关闭接线，VM / `--native` / Cranelift AOT 三模式均已实跑通过。边界与关闭项见文末 §5（无未落地项）。
+下文仅记录迁移期 `WANGLIB\x02` 容器、WHM1 测试夹具和历史测试结果。不能用它们证明 `WANGWBC1` 的设备执行、线上签名更新或热替换。
 
 ## 1. 规格对照（BlackEngine 切片 ← ../wang Rust P0）
 
@@ -136,12 +133,7 @@ gen1 实现；整包摘要篡改被拒绝。样例工程在 `scratch/wanglib-e2e
 
 重生成夹具（仓库根目录，wang debug CLI）：
 
-```
-# 1. src/main.wang: `pub fn twice(x: int) -> int { return x + x; }`
-$WANG build-lib scratch/wanglib-e2e --format 2 -o tests/fixtures/wanglib-e2e/gen1.wanglib
-# 2. 改主体为 `return x + x + 1;`，再出第二包
-$WANG build-lib scratch/wanglib-e2e --format 2 -o tests/fixtures/wanglib-e2e/gen2.wanglib
-```
+上述两代旧容器由当时的编译器生成，分别实现 `x+x` 和 `x+x+1`。保留原始夹具供迁移测试，不使用当前工具覆盖。
 
 ### 4.2 Native（`--native`）
 
@@ -205,8 +197,8 @@ AOT 可执行文件约 0.20 MB，同时产出 `blackengine-wanglib.whm`（WHM1 +
 
 1. **解释执行器（WBC 0..52 全覆盖）**：已覆盖全部 53 个 opcode（含对象、位运算、宽度窄化、i32 扩展算术、Throw）。边界（按设计，不阻塞闭环）：`ExecResult` 异常仅单一 int64 值，不含堆栈轨迹（宿主诊断可用解释器步骤/字节码位点补充）；i64 Add/Sub/Mul 按 Wang 64 位语义回绕，不抛溢出（语言语义）；解释器不做运行时类型检查，装载前必须先跑 Verifier（所有 `Install*` 路径已强制）。
 2. **WBC 校验器（全 opcode + 类型格）**：结构/边界 + 路径敏感不动点寄存器类型格 + 确定赋值 + 栈图窗口一致性已覆盖。边界：切片没有 native 签名表，CallNative 结果与 GetField 结果记 ANY；替代方案是宿主在原生调用 ABI 层做参数/返回类型约束，当前校验仍拒绝未知 opcode/越界/未初始化/汇合冲突。
-3. **WyABI 自动入口与 `.whm` 自动装载（已落地）**：`AotEntry.wang` 解码 WHM1/WYA1/WSM1；`InstallAotMetadata` 自动声明/绑定 MethodTable 槽；`ResolveAot/InvokeAot/InvokeAotAtGeneration` 可直接分派，`BindAotNativeEntry` 接精确代际宿主回调。`src/runtime/WanglibHost.wang` 提供 `HostNativeEntry` + `NativeCallout` 宿主接线，并在真实入口自动装载：`AgentCli.CliRun`、`src/Player.wang`、`src/PlayerGeometry.wang`、`src/WindowsPlayer.wang`、`web/Player.wang` 启动均调用 `AutoLoadFromEnv()`（`BE_WHM` / `BE_WANGLIB` 优先，其次 `blackengine.whm`/`Player.whm`/`AgentCli.whm`/`build/blackengine.whm`/`build/aot-cli/blackengine.whm` 与 `gameplay.wanglib`/`blackengine-gameplay.wanglib`/`build/gameplay.wanglib`/`build/wanglib-e2e/gen1.wanglib`；缺失可选 sidecar 不报错）。`tools/player.ps1` 额外写稳定 `gameplay.wanglib` sidecar，Player 启动自动装载。**不可行证明（DirectNative/ToNative 原始地址）**：纯 Wang 没有函数指针/FFI 调用能力，且本项目禁止新增 C++/JS/Python 桥，因此 Wang 代码不可能直接跳到 Cranelift 产出的 raw PC；替代方案就是 `HostNativeEntry`/`NativeCallout` 宿主回调：CLI/Player 默认 `FailNativeCallout` 给出明确 trampoline 诊断，`HostSetCallout` 重绑全部 DirectNative/ToNative，`wanglib probe <whm> <value>` 在 CLI 实际入口验证从 `.whm` 元数据加载到宿主回调返回。真实 raw PC 执行留给外部宿主实现 `NativeCallout`，不属纯 Wang 开发项。
-4. **CLI 生产链路（wanglib/2 默认且唯一支持）**：上游 `wang build-lib` 与 `wang build --mode lib` 的 `--format` 默认已是 2（`WANGLIB\x02`），显式 `--format 1` 仅保留为废弃兼容并打印警告；`tools/build-wanglib.ps1` 不再传 `--format 2` hack，改为校验 CLI help 的默认值确为 2，否则硬错误；`BE_WANGLIB_FORMAT` 非 `2` 抛错；BlackEngine 的 `InstallBytes`/`HotInstall` 显式拒绝 `WANGLIB\x01` 与未知流。Player 打包产出 `<applicationId>-gameplay.wanglib` 与 `gameplay.wanglib`，并已由启动流程自动装载。发布代数不靠离线盖章：运行时 `HotInstall` 在每次接受候选时严格递增 `active_generation`，旧帧按代际解析 Historical 行；解码镜像的 generation 字段只作信息/校验用，不再需要“发布序号盖章”占位。测试计数：11 个 `Wanglib*.test.wang` VM 与 `--native` 均 **92 passed / 0 failed / 0 unsupported**；`AgentCli` 12/12（含 `wanglib probe` 自动装载与宿主回调）。
+3. **WyABI 与 WHM1 诊断**。旧 `WanglibHost` 和 `NativeCallout` 只用于显式的本地开发验证。历史测试通过受控宿主回调检查入口绑定。普通 Player 不引用这个模块。
+4. **旧运行时解释范围**。`InstallBytes` 和 `HotInstall` 的历史容器、代数与布局验证只适用于旧测试向量。当前 `tools/build-wanglib.ps1` 仅允许 `BE_WANGLIB_FORMAT=1` 或不设置。新归档由 `WbcModules` 和 `ModuleEvidence` 检查。
 5. **跨镜像 ImportRequirement 解析（不可行/越界证明）**：热更切片只负责单镜像自包含验证与 MethodTable 代际替换，没有跨镜像命名空间/动态链接器；多个已加载镜像之间的名字/签名解析属于宿主模块图职责（宿主按依赖顺序装载并维护命名空间）；当前镜像格式显式保留 `imports` 声明，未实现的链接器不再列为 planned，宿主可据此做确定性预检/拒绝。
 6. **TypeRef 嵌套（范围边界）**：Array/FixedArray 的内层载荷在镜像里只保留标签，当前契约的导出/字段签名只消费闭类型 Void/I32/I64/U64/F64/Ref/Generic；若未来要导出嵌套数组，必须先扩展 Wire/Verifier 的 TypeRef 编码与类型格，现有切片对嵌套类型按标签校验，不静默误用。
 7. **SOURCE 段字符串（范围边界）**：往返按 ASCII 标识符处理，非 ASCII 经 hex 回退可字节无损解码；完整 UTF-8 重建不影响执行/校验路径。替代方案是宿主/工具按需用 UTF-8 解码器重建，无需改热更运行时。

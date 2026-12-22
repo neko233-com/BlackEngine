@@ -1,0 +1,488 @@
+// Cubism sidecar data only. File access and rendering belong to the host.
+import "Document.wang" as doc;
+@Version("1")
+
+fn Label(s:string)->bool {
+    if (s=="" || s!=s.Trim() || s.Len()>256) { return false; }
+    let bytesText=s.AsBytes();
+    var i:int32=0;
+    while (i<bytesText.Len()) {
+        if (bytesText[i]<32 || bytesText[i]==127) { return false; }
+        i+=1;
+    }
+    return true;
+}
+
+fn Relative(file:string)->bool {
+    if (file.Len()>1024 || file.Contains("\\") || file.Contains(":") || file.Contains("%") ||
+        file.Contains("?") || file.Contains("*") || file.Contains("\"") || file.Contains("<") ||
+        file.Contains(">") || file.Contains("|") || file.Contains("#")) { return false; }
+    let parts=file.Split("/");
+    if (parts.Len()<1 || parts.Len()>32) { return false; }
+    var i:int32=0;
+    while (i<parts.Len()) {
+        let part=parts.Get(i);
+        if (!Label(part) || part.EndsWith(".") || part.EndsWith("~")) { return false; }
+        let base=part.Split(".").Get(0).ToLower();
+        if (base=="con" || base=="prn" || base=="aux" || base=="nul" ||
+            (base.Len()==4 && (base.StartsWith("com") || base.StartsWith("lpt")) &&
+            "123456789".Contains(base.Substr(3,1)))) { return false; }
+        i+=1;
+    }
+    return true;
+}
+
+pub class Reference {
+    name:string; file:string; sound:string;
+}
+
+pub class Model {
+    ok:bool; error:string; moc:string;
+    textures:List<string>; expressions:List<Reference>; motions:List<Reference>;
+    files:List<string>; eyeBlink:List<string>; lipSync:List<string>;
+    paths:Map<string,string>;
+
+    fn Register(file:string,suffix:string)->bool {
+        if (!Relative(file)) { return false; }
+        let key=file.ToLower();
+        if (suffix=="sound") {
+            if (!key.EndsWith(".wav") && !key.EndsWith(".mp3") && !key.EndsWith(".ogg")) { return false; }
+        } else if (!key.EndsWith(suffix)) { return false; }
+        if (self.paths.Has(key)) { return self.paths.Get(key)==file; }
+        if (self.files.Len()>=4096) { return false; }
+        self.paths.Set(key,file);
+        self.files.Push(file);
+        return true;
+    }
+
+    fn Auxiliary(d:doc.Document,refs:int32)->string {
+        var key=d.First(refs);
+        while (key>=0) {
+            let field=d.Text(key);
+            var suffix="";
+            if (field=="Physics") { suffix=".physics3.json"; }
+            else if (field=="Pose") { suffix=".pose3.json"; }
+            else if (field=="UserData") { suffix=".userdata3.json"; }
+            else if (field=="DisplayInfo") { suffix=".cdi3.json"; }
+            else if (field=="MotionSync") { suffix=".motionsync3.json"; }
+            else if (field!="Moc" && field!="Textures" && field!="Expressions" && field!="Motions") {
+                return "unsupported FileReferences field: "+field;
+            }
+            if (suffix!="" && !self.Register(d.Text(key+2),suffix)) { return "invalid "+field+" path"; }
+            key=d.Next(key);
+        }
+        return "";
+    }
+
+    fn Groups(d:doc.Document)->string {
+        let groups=d.Field(0,"Groups");
+        if (groups<0) { return ""; }
+        if (d.Kind(groups)!="array_start") { return "expected Groups array"; }
+        var eyes=false; var mouth=false;
+        var row=d.First(groups);
+        while (row>=0) {
+            let name=d.Text(d.Field(row,"Name"));
+            let target=d.Text(d.Field(row,"Target"));
+            let ids=d.Field(row,"Ids");
+            if (!Label(name) || !Label(target) || d.Kind(ids)!="array_start") { return "invalid group"; }
+            let blink=target=="Parameter" && name=="EyeBlink";
+            let lip=target=="Parameter" && (name=="LipSync" || name=="MouthOpen");
+            if ((blink && eyes) || (lip && mouth)) { return "duplicate group: "+name; }
+            eyes=eyes || blink; mouth=mouth || lip;
+            let seen:Map<string,bool> = Map.New();
+            var at=d.First(ids);
+            while (at>=0) {
+                let id=d.Text(at);
+                if (!Label(id) || seen.Has(id) || seen.Len()>=4096) { return "invalid group ID: "+name; }
+                seen.Set(id,true);
+                if (blink) { self.eyeBlink.Push(id); }
+                if (lip) { self.lipSync.Push(id); }
+                at=d.Next(at);
+            }
+            row=d.Next(row);
+        }
+        return "";
+    }
+
+    fn Parse(d:doc.Document)->string {
+        if (d.error!="") { return d.error; }
+        if (d.Number(d.Field(0,"Version"))!=3.0) { return "expected model version 3"; }
+        let refs=d.Field(0,"FileReferences");
+        if (d.Kind(refs)!="object_start") { return "missing FileReferences"; }
+        self.moc=d.Text(d.Field(refs,"Moc"));
+        if (!self.Register(self.moc,".moc3")) { return "invalid Moc path"; }
+        let textures=d.Field(refs,"Textures");
+        if (d.Kind(textures)!="array_start") { return "expected Textures array"; }
+        var at=d.First(textures);
+        while (at>=0) {
+            let path=d.Text(at);
+            if (self.textures.Len()>=256 || !self.Register(path,".png")) { return "invalid texture path or count"; }
+            self.textures.Push(path);
+            at=d.Next(at);
+        }
+        let aux=self.Auxiliary(d,refs);
+        if (aux!="") { return aux; }
+        let names:Map<string,bool> = Map.New();
+        let expressions=d.Field(refs,"Expressions");
+        if (expressions>=0 && d.Kind(expressions)!="array_start") { return "expected Expressions array"; }
+        at=d.First(expressions);
+        while (at>=0) {
+            let name=d.Text(d.Field(at,"Name"));
+            let path=d.Text(d.Field(at,"File"));
+            if (!Label(name) || names.Has(name) || self.expressions.Len()>=1024 ||
+                !self.Register(path,".exp3.json")) { return "invalid or duplicate expression: "+name; }
+            names.Set(name,true);
+            self.expressions.Push(new Reference{name:name,file:path,sound:""});
+            at=d.Next(at);
+        }
+        let motions=d.Field(refs,"Motions");
+        if (motions>=0 && d.Kind(motions)!="object_start") { return "expected Motions object"; }
+        var key=d.First(motions);
+        while (key>=0) {
+            let group=d.Text(key);
+            if ((group!="" && !Label(group)) || d.Kind(key+2)!="array_start") { return "invalid motion group"; }
+            at=d.First(key+2);
+            while (at>=0) {
+                let path=d.Text(d.Field(at,"File"));
+                let audio=d.Field(at,"Sound");
+                let sound=d.Text(audio);
+                if (self.motions.Len()>=4096 || !self.Register(path,".motion3.json")) { return "invalid motion path or count"; }
+                if (audio>=0 && !self.Register(sound,"sound")) { return "invalid Sound path"; }
+                if (!d.OptionalTime(at,"FadeInTime") || !d.OptionalTime(at,"FadeOutTime")) { return "invalid motion fade"; }
+                self.motions.Push(new Reference{name:group,file:path,sound:sound});
+                at=d.Next(at);
+            }
+            key=d.Next(key);
+        }
+        return self.Groups(d);
+    }
+}
+
+pub fn ReadModel(raw:string)->Model {
+    let model=NoModel();
+    model.error=model.Parse(doc.Read(raw));
+    model.ok=model.error=="";
+    return model;
+}
+
+pub fn Check(model:Model,files:List<string>)->string {
+    if (!model.ok) { return model.error; }
+    if (files.Len()>65536) { return "inventory too large"; }
+    let present:Map<string,string> = Map.New();
+    var i:int32=0;
+    while (i<files.Len()) {
+        let file=files.Get(i);
+        if (!Relative(file)) { return "unsafe inventory path: "+file; }
+        let key=file.ToLower();
+        if (present.Has(key)) { return "ambiguous inventory path: "+file; }
+        present.Set(key,file);
+        i+=1;
+    }
+    i=0;
+    while (i<model.files.Len()) {
+        let file=model.files.Get(i);
+        if (present.GetOr(file.ToLower(),"")!=file) { return "missing file or case mismatch: "+file; }
+        i+=1;
+    }
+    return "";
+}
+
+fn Value(n:float64)->bool { return n>= -1000000.0 && n<=1000000.0; }
+
+pub class Operation {
+    id:string; blend:string; value:float64;
+
+    fn Weighted(base:float64,weight:float64)->float64 {
+        if (self.blend=="Add") { return base+self.value*weight; }
+        if (self.blend=="Multiply") { return base*(1.0+(self.value-1.0)*weight); }
+        return base+(self.value-base)*weight;
+    }
+}
+
+pub class Expression {
+    ok:bool; error:string; parameters:List<Operation>;
+    fadeIn:float64; fadeOut:float64;
+
+    fn Parse(d:doc.Document)->string {
+        if (d.error!="") { return d.error; }
+        let v=d.Field(0,"Version");
+        if (v>=0 && d.Number(v)!=3.0) { return "expected expression version 3"; }
+        if (d.Text(d.Field(0,"Type"))!="Live2D Expression") { return "expected Live2D Expression"; }
+        if (!d.OptionalTime(0,"FadeInTime") || !d.OptionalTime(0,"FadeOutTime")) { return "invalid expression fade"; }
+        if (d.Field(0,"FadeInTime")>=0) { self.fadeIn=d.Number(d.Field(0,"FadeInTime")); }
+        if (d.Field(0,"FadeOutTime")>=0) { self.fadeOut=d.Number(d.Field(0,"FadeOutTime")); }
+        let entries=d.Field(0,"Parameters");
+        if (d.Kind(entries)!="array_start") { return "expected Parameters array"; }
+        let seen:Map<string,bool> = Map.New();
+        var row=d.First(entries);
+        while (row>=0) {
+            let id=d.Text(d.Field(row,"Id"));
+            let value=d.Number(d.Field(row,"Value"));
+            let mode=d.Field(row,"Blend");
+            var blend="Add";
+            if (mode>=0) { blend=d.Text(mode); }
+            if (!Label(id) || seen.Has(id) || seen.Len()>=4096 || !Value(value)) { return "invalid expression parameter: "+id; }
+            if (blend!="Add" && blend!="Multiply" && blend!="Overwrite") { return "unsupported Blend: "+blend; }
+            seen.Set(id,true);
+            self.parameters.Push(new Operation{id:id,blend:blend,value:value});
+            row=d.Next(row);
+        }
+        return "";
+    }
+}
+
+pub fn ReadExpression(raw:string)->Expression {
+    let e=NoExpression();
+    e.error=e.Parse(doc.Read(raw)); e.ok=e.error=="";
+    return e;
+}
+
+fn Cubic(a:float64,b:float64,c:float64,d:float64,u:float64)->float64 {
+    let v=1.0-u;
+    return v*v*v*a+3.0*v*v*u*b+3.0*v*u*u*c+u*u*u*d;
+}
+
+pub class Segment {
+    kind:int32; restricted:bool;
+    t0:float64; t1:float64; t2:float64; t3:float64;
+    v0:float64; v1:float64; v2:float64; v3:float64;
+
+    fn At(t:float64)->float64 {
+        if (self.kind==2) { return self.v0; }
+        if (self.kind==3) { return self.v3; }
+        if (self.kind==0) { return self.v0+(self.v3-self.v0)*((t-self.t0)/(self.t3-self.t0)); }
+        if (t==self.t0) { return self.v0; }
+        if (self.restricted) { return Cubic(self.v0,self.v1,self.v2,self.v3,(t-self.t0)/(self.t3-self.t0)); }
+        // Time and value are separate cubics. Bisection stays bounded
+        // even for stationary end handles, where a derivative can be zero.
+        var lo=0.0;var hi=1.0;var i:int32=0;
+        while (i<32) {
+            let u=(lo+hi)*0.5;
+            if (Cubic(self.t0,self.t1,self.t2,self.t3,u)<t) { lo=u; }
+            else { hi=u; }
+            i+=1;
+        }
+        return Cubic(self.v0,self.v1,self.v2,self.v3,(lo+hi)*0.5);
+    }
+}
+
+pub class Curve {
+    target:string; id:string; segments:List<Segment>;
+    points:int32;
+
+    fn Parse(d:doc.Document,row:int32,duration:float64,restricted:bool)->string {
+        let array=d.Field(row,"Segments");
+        if (d.Kind(array)!="array_start") { return "missing Segments"; }
+        var at=d.First(array);
+        var start=d.Number(at); at=d.Next(at);
+        var value=d.Number(at); at=d.Next(at);
+        if (at<0 || start<0.0 || start>=duration || !Value(value)) { return "invalid initial motion point"; }
+        self.points=1;
+        while (at>=0) {
+            let kind=d.Number(at); at=d.Next(at);
+            if (kind!=0.0 && kind!=1.0 && kind!=2.0 && kind!=3.0) { return "unknown segment type"; }
+            let s=new Segment {kind:kind as int32,restricted:restricted,t0:start,v0:value,t1:0.0,v1:0.0,t2:0.0,v2:0.0,t3:0.0,v3:0.0};
+            if (kind==1.0) {
+                s.t1=d.Number(at);at=d.Next(at);
+                s.v1=d.Number(at);at=d.Next(at);
+                s.t2=d.Number(at);at=d.Next(at);
+                s.v2=d.Number(at);at=d.Next(at);
+                self.points+=2;
+            }
+            s.t3=d.Number(at);at=d.Next(at);
+            s.v3=d.Number(at);at=d.Next(at);
+            if (s.t3<=start || s.t3>duration || !Value(s.v3)) { return "invalid segment end"; }
+            if (kind==1.0 && (s.t1<start || s.t2<s.t1 || s.t2>s.t3 || !Value(s.v1) || !Value(s.v2))) {
+                return "invalid Bezier handles";
+            }
+            if (kind==1.0 && restricted) {
+                // Exported time coordinates are commonly rounded to milliseconds.
+                let third=(s.t3-start)/3.0;
+                let left=s.t1-start-third;
+                let right=s.t3-s.t2-third;
+                if (left< -0.001 || left>0.001 || right< -0.001 || right>0.001) { return "invalid restricted Bezier handles"; }
+            }
+            self.points+=1;
+            start=s.t3;value=s.v3;
+            self.segments.Push(s);
+        }
+        return "";
+    }
+
+    fn At(t:float64)->float64 {
+        let first=self.segments.Get(0);
+        if (t<first.t0) { return first.v0; }
+        var lo:int32=0;var hi=self.segments.Len();
+        while (lo<hi) {
+            let mid=lo+(hi-lo)/2;
+            if (self.segments.Get(mid).t3<=t) { lo=mid+1; }
+            else { hi=mid; }
+        }
+        if (lo==self.segments.Len()) { return self.segments.Get(lo-1).v3; }
+        return self.segments.Get(lo).At(t);
+    }
+}
+
+pub class Motion {
+    ok:bool; error:string; duration:float64; fps:float64; loop:bool; curves:List<Curve>;
+
+    fn Parse(d:doc.Document)->string {
+        if (d.error!="") { return d.error; }
+        if (d.Number(d.Field(0,"Version"))!=3.0) { return "expected motion version 3"; }
+        let meta=d.Field(0,"Meta");
+        self.duration=d.Number(d.Field(meta,"Duration"));
+        self.fps=d.Number(d.Field(meta,"Fps"));
+        if (self.duration<0.000001 || self.duration>86400.0 || self.fps<=0.0 || self.fps>1000.0) {
+            return "invalid motion Duration or Fps";
+        }
+        let repeat=d.Field(meta,"Loop");
+        let restricted=d.Field(meta,"AreBeziersRestricted");
+        if (repeat>=0 && d.Kind(repeat)!="true" && d.Kind(repeat)!="false") { return "invalid Loop"; }
+        if (restricted>=0 && d.Kind(restricted)!="true" && d.Kind(restricted)!="false") { return "invalid Bezier flag"; }
+        self.loop=d.Kind(repeat)=="true";
+        if (!d.OptionalTime(meta,"FadeInTime") || !d.OptionalTime(meta,"FadeOutTime")) { return "invalid motion fade"; }
+        let rows=d.Field(0,"Curves");
+        if (d.Kind(rows)!="array_start" || d.First(rows)<0) { return "expected nonempty Curves"; }
+        let seen:Map<string,bool> = Map.New();
+        var segments:int32=0;var points:int32=0;
+        var row=d.First(rows);
+        while (row>=0) {
+            let id=d.Text(d.Field(row,"Id"));
+            let target=d.Text(d.Field(row,"Target"));
+            if (target=="Model") {
+                if (id!="EyeBlink" && id!="LipSync" && id!="Opacity") { return "unsupported model ID: "+id; }
+            } else if (target!="Parameter" && target!="PartOpacity") { return "unsupported curve target: "+target; }
+            let key=target+":"+id;
+            if (!Label(id) || seen.Has(key) || seen.Len()>=4096) { return "invalid or duplicate curve: "+key; }
+            if (!d.OptionalTime(row,"FadeInTime") || !d.OptionalTime(row,"FadeOutTime")) { return "invalid curve fade"; }
+            seen.Set(key,true);
+            let curve=new Curve {target:target,id:id,segments:List.New(),points:0};
+            let error=curve.Parse(d,row,self.duration,d.Kind(restricted)=="true");
+            if (error!="") { return key+": "+error; }
+            segments+=curve.segments.Len();points+=curve.points;
+            self.curves.Push(curve);
+            row=d.Next(row);
+        }
+        if (d.Number(d.Field(meta,"CurveCount"))!=self.curves.Len() as float64 ||
+            d.Number(d.Field(meta,"TotalSegmentCount"))!=segments as float64 ||
+            d.Number(d.Field(meta,"TotalPointCount"))!=points as float64) { return "motion counts disagree"; }
+        return "";
+    }
+}
+
+pub fn ReadMotion(raw:string)->Motion {
+    let m=NoMotion();
+    m.error=m.Parse(doc.Read(raw));m.ok=m.error=="";
+    return m;
+}
+
+pub class State {
+    values:Map<string,float64>; model:Map<string,float64>; parts:Map<string,float64>;
+    error:string;
+
+    fn Set(id:string,value:float64)->bool {
+        if (!Label(id) || !Value(value)) { self.error="invalid parameter"; return false; }
+        self.values.Set(id,value);self.error="";
+        return true;
+    }
+
+    fn Get(id:string)->float64 { return self.values.GetOr(id,0.0); }
+    fn ModelValue(id:string)->float64 { return self.model.GetOr(id,0.0); }
+    fn PartValue(id:string)->float64 { return self.parts.GetOr(id,0.0); }
+
+    fn Sample(motion:Motion,seconds:float64)->bool {
+        if (!motion.ok) { self.error=motion.error;return false; }
+        if (!(seconds>=0.0 && seconds<=1000000000.0)) { self.error="invalid sample time";return false; }
+        var t=seconds;
+        if (motion.loop && t>=motion.duration) {
+            let cycles=Math.Floor(t/motion.duration);
+            t-=cycles*motion.duration;
+            // Snap numerical residue at exact decimal multiples, e.g. 0.3/0.1.
+            if (t<0.000000000001 || motion.duration-t<0.000000000001) { t=0.0; }
+        } else if (t>motion.duration) { t=motion.duration; }
+        var i:int32=0;
+        while (i<motion.curves.Len()) {
+            let c=motion.curves.Get(i);
+            let value=c.At(t);
+            if (c.target=="Parameter") { self.values.Set(c.id,value); }
+            else if (c.target=="Model") { self.model.Set(c.id,value); }
+            else { self.parts.Set(c.id,value); }
+            i+=1;
+        }
+        self.error="";
+        return true;
+    }
+
+    fn Apply(expr:Expression,weight:float64)->bool {
+        if (!expr.ok) { self.error=expr.error;return false; }
+        if (!(weight>=0.0 && weight<=1.0)) { self.error="invalid expression weight";return false; }
+        self.error="";
+        if (weight==0.0) { return true; }
+        // IDs are unique. Validate the full pass before publishing any value.
+        var i:int32=0;
+        while (i<expr.parameters.Len()) {
+            let op=expr.parameters.Get(i);
+            if (!Value(op.Weighted(self.Get(op.id),weight))) { self.error="expression range: "+op.id;return false; }
+            i+=1;
+        }
+        i=0;
+        while (i<expr.parameters.Len()) {
+            let op=expr.parameters.Get(i);
+            self.values.Set(op.id,op.Weighted(self.Get(op.id),weight));
+            i+=1;
+        }
+        return true;
+    }
+}
+
+pub fn Parameters()->State {
+    return new State{values:Map.New(),model:Map.New(),parts:Map.New(),error:""};
+}
+
+// Independent replaceable slots. A model change clears the previous
+// sidecars because their IDs may have belonged to a different model.
+pub class Player {
+    model:Model; motion:Motion; expression:Expression; error:string;
+
+    fn LoadModel(raw:string,files:List<string>)->bool {
+        let next=ReadModel(raw);
+        self.error=Check(next,files);
+        if (self.error!="") { return false; }
+        self.model=next;
+        self.motion=NoMotion(); self.expression=NoExpression();
+        return true;
+    }
+
+    fn LoadMotion(raw:string)->bool {
+        let next=ReadMotion(raw);
+        self.error=next.error;
+        if (!next.ok) { return false; }
+        self.motion=next;
+        return true;
+    }
+
+    fn LoadExpression(raw:string)->bool {
+        let next=ReadExpression(raw);
+        self.error=next.error;
+        if (!next.ok) { return false; }
+        self.expression=next;
+        return true;
+    }
+}
+
+fn NoMotion()->Motion {
+    return new Motion{ok:false,error:"no motion",duration:0.0,fps:0.0,loop:false,curves:List.New()};
+}
+
+fn NoExpression()->Expression {
+    return new Expression{ok:false,error:"no expression",fadeIn: -1.0,fadeOut: -1.0,parameters:List.New()};
+}
+
+fn NoModel()->Model {
+    return new Model {ok:false,error:"no model",moc:"",textures:List.New(),expressions:List.New(),
+        motions:List.New(),files:List.New(),eyeBlink:List.New(),lipSync:List.New(),paths:Map.New()};
+}
+
+pub fn New()->Player {
+    return new Player{model:NoModel(),motion:NoMotion(),expression:NoExpression(),error:""};
+}

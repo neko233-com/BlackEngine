@@ -1,0 +1,137 @@
+import "../src/Tga.wang" as tga;
+import binary;
+@Version("1")
+
+fn Header(kind: int32,w: int32,h: int32,bits: int32,descriptor: int32,body: int32) -> bytes {
+    let data=Bytes.New(18+body);
+    binary.write_le(data,2,1,kind);
+    binary.write_le(data,12,2,w);
+    binary.write_le(data,14,2,h);
+    binary.write_le(data,16,1,bits);
+    binary.write_le(data,17,1,descriptor);
+    return data;
+}
+
+fn Pixel(result: tga.Result,i: int32) -> int64 {
+    return binary.read_be(result.pixels,i*4,4);
+}
+
+fn Rejected(data: bytes,off: int32,n: int32,reason: string) {
+    let result=tga.Decode(data,off,n);
+    Assert(!result.ok && result.width==0 && result.height==0);
+    AssertEq(result.error,reason);
+    AssertEq(result.pixels.Len(),0);
+    Assert(!tga.Valid(data,off,n));
+}
+
+fn Corners(descriptor: int32,a: int64,b: int64,c: int64,d: int64) {
+    let file=Header(2,2,2,32,descriptor,16);
+    binary.write_be(file,18,4,0x30201000);
+    binary.write_be(file,22,4,0x60504080);
+    binary.write_be(file,26,4,0x908070ff);
+    binary.write_be(file,30,4,0xc0b0a0fe);
+    let archive=Bytes.New(file.Len()+8);
+    Assert(binary.copy(archive,3,file,0,file.Len()));
+    Assert(tga.Valid(archive,3,file.Len()));
+    let result=tga.Decode(archive,3,file.Len());
+    Assert(result.ok && result.error=="");
+    Assert(result.width==2 && result.height==2 && result.pixels.Len()==16);
+    AssertEq(Pixel(result,0),a); AssertEq(Pixel(result,1),b);
+    AssertEq(Pixel(result,2),c); AssertEq(Pixel(result,3),d);
+    // The bytes beyond the selected subrange cannot complete a short image.
+    Rejected(archive,3,file.Len()-1,"invalid_tga");
+}
+
+@Test
+fn FourOriginsPreserveStraightAlphaAndBgrOrder() {
+    let a: int64=0x10203000; let b: int64=0x40506080;
+    let c: int64=0x708090ff; let d: int64=0xa0b0c0fe;
+    Corners(40,a,b,c,d);
+    Corners(56,b,a,d,c);
+    Corners(8,c,d,a,b);
+    Corners(24,d,c,b,a);
+    Corners(0,c,d,a,b);
+}
+
+@Test
+fn GrayscaleRawIdAndFullLengthRepeat() {
+    let file=Header(3,2,1,8,48,5);
+    file[0]=3;
+    Assert(binary.copy(file,18,b"tag",0,3));
+    file[21]=20; file[22]=240;
+    let result=tga.Decode(file,0,file.Len());
+    Assert(result.ok);
+    AssertEq(Pixel(result,0),0xf0f0f0ff);
+    AssertEq(Pixel(result,1),0x141414ff);
+    let repeat=Header(11,128,1,8,0,2);
+    repeat[18]=255; repeat[19]=99;
+    let gray=tga.Decode(repeat,0,repeat.Len());
+    Assert(gray.ok && gray.pixels.Len()==512);
+    AssertEq(Pixel(gray,0),0x636363ff);
+    AssertEq(Pixel(gray,127),0x636363ff);
+}
+
+@Test
+fn RawAndRepeatPacketsCanCrossRows() {
+    let file=Header(10,3,2,24,16,15);
+    file[18]=1;
+    binary.write_be(file,19,3,0x030201);
+    binary.write_be(file,22,3,0x060504);
+    file[25]=130;
+    binary.write_be(file,26,3,0x090807);
+    file[29]=0;
+    binary.write_be(file,30,3,0x0c0b0a);
+    let result=tga.Decode(file,0,file.Len());
+    Assert(result.ok && result.pixels.Len()==24);
+    AssertEq(Pixel(result,0),0x0a0b0cff);
+    AssertEq(Pixel(result,1),0x070809ff);
+    AssertEq(Pixel(result,2),0x070809ff);
+    AssertEq(Pixel(result,3),0x070809ff);
+    AssertEq(Pixel(result,4),0x040506ff);
+    AssertEq(Pixel(result,5),0x010203ff);
+    Rejected(file,0,file.Len()-1,"invalid_tga");
+    file[25]=132;
+    Rejected(file,0,file.Len(),"invalid_tga");
+    let rgba=Header(10,2,1,32,40,5);
+    rgba[18]=129;
+    binary.write_be(rgba,19,4,0x33221144);
+    let repeated=tga.Decode(rgba,0,rgba.Len());
+    Assert(repeated.ok && Pixel(repeated,0)==0x11223344);
+    AssertEq(Pixel(repeated,1),0x11223344);
+}
+
+@Test
+fn OptionalFooterAndInvalidDescriptors() {
+    let file=Header(2,1,1,24,0,29);
+    binary.write_be(file,18,3,0x332211);
+    Assert(binary.copy(file,29,b"TRUEVISION-XFILE.",0,17));
+    let result=tga.Decode(file,0,file.Len());
+    Assert(result.ok && Pixel(result,0)==0x112233ff);
+    file[29]=0;
+    Rejected(file,0,file.Len(),"invalid_tga");
+    file[17]=64;
+    Rejected(file,0,21,"unsupported_tga");
+    file[17]=8;
+    Rejected(file,0,21,"unsupported_tga");
+    file[17]=0; file[1]=1;
+    Rejected(file,0,21,"unsupported_tga");
+}
+
+@Test
+fn BoundsAndLimitsAreCheckedBeforePixelAllocation() {
+    let empty=Bytes.New(0);
+    Rejected(empty,-1,0,"invalid_window");
+    Rejected(empty,0,-1,"invalid_window");
+    Rejected(empty,0,0,"invalid_tga");
+    let short=Header(10,4096,4096,32,40,1);
+    short[18]=255;
+    Rejected(short,1,2147483647,"invalid_window");
+    Rejected(short,0,short.Len(),"invalid_tga");
+    let huge=Header(2,65535,65535,32,0,0);
+    Rejected(huge,0,huge.Len(),"pixel_limit");
+    let oversize=Header(11,4097,4096,8,0,0);
+    AssertEq(tga.Decode(oversize,0,oversize.Len()).error,"pixel_limit");
+    let tag=Header(2,1,1,24,0,3);
+    tag[0]=255;
+    Rejected(tag,0,tag.Len(),"invalid_tga");
+}

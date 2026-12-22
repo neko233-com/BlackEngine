@@ -1,0 +1,142 @@
+// Non-timed GPU readbacks only. All controls are redrawn in GL_BACK and
+// replaced with the normal pose before the next swap.
+import gui;
+import checksum;
+import "Presentation.wang" as view;
+import "Arena.wang" as arena;
+import "Impact.wang" as impact;
+import "Combat.wang" as game;
+import "Capture.wang" as capture;
+import "Session.wang" as session;
+import "Input.wang" as input;
+@Version("1")
+
+pub fn Key(attempt:int64,t:int64)->bool {
+    if (attempt==0) { return t==32 || t==34 || t==36 || t==54 || t==68 || t==92; }
+    return t==154 || t==168;
+}
+
+fn Pixels(v:gui.Ui,label:string,save:bool)->bytes {
+    gui.clip(v,0,0,0,0);
+    capture.RequireBackBuffer(v);
+    let pixels=capture.Read(v.width,v.height,label,save);
+    Assert(Ptr.CallI32(gui.gl_proc("glGetError"))==0);
+    return pixels;
+}
+
+fn Different(a:bytes,b:bytes)->int64 {
+    Assert(a.Len()==b.Len());
+    var i:int32=0;
+    var changed:int64=0;
+    while (i<a.Len()) {
+        if (a[i]!=b[i] || a[i+1]!=b[i+1] || a[i+2]!=b[i+2]) { changed+=1; }
+        i+=4;
+    }
+    return changed;
+}
+
+// A hit on the player followed by a buffered attack leaves two independent
+// hurt timers running. Keep this off the timed tape and never present the
+// control images. Counting effect vertices excludes changes to body tint.
+pub fn Overlap(v:gui.Ui,renderer:view.Renderer,scene:arena.View,post:impact.Pass,seed:game.State) {
+    let actors=scene.bodies.Get(0).actors;
+    let controls=session.New();
+    let keys:List<string> = List.New();
+    var state=game.Restart(seed);
+    while (state.tick<167) {
+        keys.Clear();
+        if (state.tick==154) { keys.Push("J"); }
+        input.Feed(controls.keys,keys);
+        let next=controls.Step(state);
+        actors.Observe(state,next);
+        state=next;
+    }
+    keys.Clear();
+    input.Feed(controls.keys,keys);
+    let both=controls.Step(state);
+    actors.Observe(state,both);
+    Assert(both.tick==168 && both.hurt==8 && both.enemyHurt==12 && both.hits==1 && both.stop==7);
+    let hash=game.Hash(both);
+    renderer.DrawSession(v,scene,post,state,both,0,0,0,0,true,false);
+    let total=scene.mist.n;
+    let visible=Pixels(v,"body-overlap",true);
+    let control=game.Step(state,0,0,false,false,false,false);
+    Assert(game.Hash(control)==hash);
+    control.enemyHurt=0;
+    renderer.DrawSession(v,scene,post,state,control,0,0,0,0,true,false);
+    let foe=total-scene.mist.n;
+    let foePixels=Different(visible,Pixels(v,"body-without-foe-hit",false));
+    control.hurt=0;
+    control.enemyHurt=both.enemyHurt;
+    renderer.DrawSession(v,scene,post,state,control,0,0,0,0,true,false);
+    let hero=total-scene.mist.n;
+    let heroPixels=Different(visible,Pixels(v,"body-without-hero-hit",false));
+    Io.Println("body_overlap tick={both.tick} hash={hash} hero_vertices={hero} foe_vertices={foe} hero_pixels={heroPixels} foe_pixels={foePixels}");
+    Assert(hero==75 && foe==75 && heroPixels>0 && foePixels>0);
+    Assert(game.Hash(both)==hash);
+    actors.Reset();
+}
+
+pub fn Inspect(v:gui.Ui,renderer:view.Renderer,scene:arena.View,post:impact.Pass,
+               prior:game.State,s:game.State,alpha:int64,age:int64,pulseAge:int64,
+               focused:bool,paused:bool) {
+    Assert(v.width==1280 && v.height==720 && scene.bodies.Len()==1);
+    let pair=scene.bodies.Get(0);
+    let hero=pair.actors.hero;
+    let pose=hero.ctrl.current;
+    let clip=pair.actors.asset.clips.Get(pose as int32).name;
+    let time=hero.seconds;
+    let hash=game.Hash(s);
+    let pixels=Pixels(v,"body-{s.tick}",true);
+    let crc=checksum.crc32(pixels);
+    Assert(crc!=0 && pair.mode==0 && hero.events==s.notifications);
+    Io.Println("body_hd tick={s.tick} world={hero.tick} clip={clip} seconds={time} blend={hero.weight} events={hero.events} crc={crc}");
+    if (s.tick==32) { pair.RememberOutgoing(); }
+    if (s.tick!=32 && s.tick!=34 && s.tick!=36) { return; }
+    let textures=pair.actors.asset.triangleTextures;
+    var textured=false;
+    var triangle:int32=0;
+    while (!textured && triangle<textures.Len()) {
+        textured=textures.Get(triangle)>=0;
+        triangle+=1;
+    }
+    var mode:int64=1;
+    var last:int64=7;
+    if (s.tick==34) {
+        Assert(clip=="Slash" && hero.weight>0.0 && hero.weight<1.0);
+        mode=8; last=9;
+    }
+    while (mode<=last) {
+        pair.SelectDiagnostic(mode);
+        renderer.DrawSession(v,scene,post,prior,s,alpha,age,pulseAge,0,focused,paused);
+        let control=Pixels(v,"body-compare-{s.tick}-{mode}",false);
+        let diff=Different(pixels,control);
+        Io.Println("body_control tick={s.tick} mode={mode} changed_pixels={diff}");
+        if (mode==5 || mode==7 || (mode==6 && !textured)) { Assert(diff==0); }
+        else { Assert(diff>0); }
+        mode+=1;
+    }
+    // Exercise the package's built-in material on the exact same camera,
+    // shadow and opponent. Compare only against that material's own controls.
+    if (s.tick==32) {
+        pair.SelectDiagnostic(10);
+        renderer.DrawSession(v,scene,post,prior,s,alpha,age,pulseAge,0,focused,paused);
+        let standard=Pixels(v,"body-standard",true);
+        Assert(Different(pixels,standard)>0);
+        var controlMode:int64=11;
+        while (controlMode<=12) {
+            pair.SelectDiagnostic(controlMode);
+            renderer.DrawSession(v,scene,post,prior,s,alpha,age,pulseAge,0,focused,paused);
+            let test=Pixels(v,"body-standard-{controlMode}",false);
+            let changed=Different(standard,test);
+            if (controlMode==12 && !textured) { Assert(changed==0); }
+            else { Assert(changed>0); }
+            Io.Println("body_standard mode={controlMode} changed_pixels={changed}");
+            controlMode+=1;
+        }
+    }
+    pair.SelectDiagnostic(0);
+    renderer.DrawSession(v,scene,post,prior,s,alpha,age,pulseAge,0,focused,paused);
+    Assert(capture.BackCrc(v,"body-restored-{s.tick}")==crc);
+    Assert(game.Hash(s)==hash && hero.ctrl.current==pose && hero.seconds==time);
+}

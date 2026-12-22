@@ -1,0 +1,149 @@
+import gui;
+import os;
+import "../src/DesktopPet.wang" as pet;
+import "../src/WindowShape.wang" as shape;
+import "../src/Win32.wang" as win;
+import "../src/X11.wang" as x11;
+import "Art.wang" as art;
+@Version("1")
+
+fn Env(name:string)->string {
+    let result=Sys.OsEnv(name);
+    if(!Json.AsBool(Json.Get(result,"ok"))){return "";}
+    return Json.AsString(Json.Get(result,"value"));
+}
+
+pub fn Backend()->string {
+    let host=os.platform();
+    if(host!="linux"){return shape.Backend(host,"","","");}
+    return shape.Backend(host,Env("DISPLAY"),Env("XDG_SESSION_TYPE"),Env("WAYLAND_DISPLAY"));
+}
+
+fn Layout(windows:bool,v:gui.Ui,areas:pet.Screens,buffer:ptr)->bool {
+    if(windows){return win.Refresh(areas,buffer);}
+    return x11.Refresh(v.host.dc,areas);
+}
+
+fn Input(v:gui.Ui,p:pet.Pet,s:pet.Screens){
+    let captured=gui.has_capture(v);
+    let hold=shape.Pointer(p,s,v.key,v.host.x,v.host.y,captured);
+    if(hold && !captured && !gui.capture_pointer(v)){p.Cancel();}
+    if(!hold && captured){gui.release_pointer(v);}
+    if(!p.held && v.wheel!=0){
+        var next=p.scale+10;
+        if(v.wheel<0){next=p.scale-10;}
+        p.SetScale(s,next);
+    }
+}
+
+pub fn Run(v:gui.Ui,backend:string,buffer:ptr)->string {
+    if(Ptr.IsNull(buffer) || !gui.activate(v)){return "shaped window initialization failed";}
+    let windows=backend=="win32";
+    var xid:int64=0;
+    if(windows){
+        if(!win.Attach(v.host.hwnd,v.host.dc)){return "expected the caller's Win32 WGL window";}
+    }else if(backend=="x11"){
+        xid=x11.Attach(v.host.msg,v.host.dc,buffer);
+        if(xid==0){return "expected X11 GLX drawable, libXext and SHAPE";}
+    }else{return "unsupported shaped window host";}
+    let areas=pet.Displays();
+    if(!Layout(windows,v,areas,buffer)){return "desktop bounds unavailable";}
+    let first=areas.items.Get(0);
+    let p=pet.New();
+    if(!p.Restore(areas,first.id,first.x+first.w-300,first.y+first.h-232,100)){return "invalid initial placement";}
+    let brush=art.New();
+    var frames:int64=0;
+    var x:int64=0;var y:int64=0;var size:int64=0;
+    let start=gui.micros();var last=start;var refreshAt=start+2000000;
+    var firstFrame=true;
+    while(frames<3600){
+        let before=gui.micros();
+        if(before<last || before-start>=60000000){break;}
+        if(!firstFrame){
+            gui.poll(v);
+            if(v.close || v.key==27 || v.key==516){break;}
+            if(before>=refreshAt){
+                if(!Layout(windows,v,areas,buffer) || !p.Reconcile(areas)){return "lost desktop bounds";}
+                refreshAt=before+2000000;
+            }
+            Input(v,p,areas);
+            p.Advance(areas,before-last);
+        }
+        last=before;
+        if(size!=p.size || x!=p.x || y!=p.y){
+            if(windows){
+                if(!win.Place(v.host.hwnd,p,firstFrame)){return "Win32 window placement failed";}
+            }else if(!x11.Place(v.host.dc,xid,p)){return "X11 placement request failed";}
+            x=p.x;y=p.y;size=p.size;
+        }
+        if(!brush.Silhouette(p)){return "invalid Cinder silhouette";}
+        if(windows){
+            if(!win.Apply(v.host.hwnd,buffer,brush.mask)){return "Win32 SetWindowRgn failed";}
+        }else if(!x11.Apply(v.host.dc,xid,buffer,brush.mask,firstFrame)){return "X11 SHAPE request failed";}
+        firstFrame=false;
+        // Wait for the GUI host to report a resized client before painting.
+        if(v.width==p.size && v.height==p.size){
+            gui.begin(v);
+            brush.Paint(p,v.width,v.height,true);
+            gui.present(v);
+            frames+=1;
+        }
+        let cost=gui.micros()-before;
+        if(cost>=0 && cost<16000){
+            let delay=(16000-cost)/1000;
+            Time.SleepMs(delay as int32);
+        }
+    }
+    Io.Println("pet.shaped host="+backend+" frames="+ToString(frames)+" ticks="+ToString(p.tick)+" taps="+ToString(p.taps));
+    if(frames==0){return "no matching client frames";}
+    return "";
+}
+
+// One known disjoint pair tests the wire layout independently of Cat().
+fn CheckRecords(buffer:ptr)->bool {
+    let m=shape.New();
+    if(!m.Begin(200)){return false;}
+    m.Span(10,11,13);m.Span(10,1,8);
+    if(win.Encode(m,buffer)!=64){return false;}
+    let expected:List<int64> = [32,1,2,32,1,10,13,11,1,10,8,11,11,10,13,11];
+    var i:int32=0;
+    while(i<expected.Len()){
+        if(Ptr.LoadI32(Ptr.Add(buffer,(i as int64)*4))!=expected.Get(i)){return false;}
+        i+=1;
+    }
+    return x11.Encode(m,buffer)==16 && Ptr.LoadI32(buffer)==655361 &&
+        Ptr.LoadI32(Ptr.Add(buffer,4))==65543 && Ptr.LoadI32(Ptr.Add(buffer,8))==655371 &&
+        Ptr.LoadI32(Ptr.Add(buffer,12))==65538;
+}
+
+// CPU geometry and ABI encoders only: no GL calls, window-system connections,
+// capture requests or system events. Exercise idle, waving and walking.
+pub fn Smoke(buffer:ptr)->bool {
+    if(Ptr.IsNull(buffer) || !CheckRecords(buffer)){return false;}
+    let areas=pet.Displays();
+    let p=pet.New();let b=art.Geometry();
+    if(!areas.Add("left",-1600,-300,1600,900) || !p.Restore(areas,"left",-500,-100,100)){return false;}
+    var maxRuns:int64=0;
+    var i:int64=0;
+    while(i<3){
+        if(i==1){
+            if(!shape.Pointer(p,areas,513,100,80,false) || shape.Pointer(p,areas,514,100,80,false) ||
+               p.mode!="wave" || p.taps!=1 || !p.SetScale(areas,200)){return false;}
+            p.Step(areas);
+        }else if(i==2){
+            if(!p.SetScale(areas,50)){return false;}
+            p.Advance(areas,130000);
+            while(p.tick<150){p.Step(areas);}
+            if(p.mode!="walk"){return false;}
+        }
+        if(!b.Silhouette(p) || !b.mask.Contains(p.size/2,p.size/2) ||
+           b.mask.Contains(0,0) || b.mask.Contains(p.size-1,p.size-1)){return false;}
+        if(win.Encode(b.mask,buffer)!=32+16*b.mask.count ||
+           Ptr.LoadI32(Ptr.Add(buffer,8))!=b.mask.count || Ptr.LoadI32(buffer)!=32){return false;}
+        if(x11.Encode(b.mask,buffer)!=8*b.mask.count || Ptr.LoadI32(Ptr.Add(buffer,4))<=65536){return false;}
+        maxRuns=Math.Imax(maxRuns,b.mask.count);
+        i+=1;
+    }
+    Io.Println("pet.smoke windows=0 poses=3 taps=1 maxRuns="+ToString(maxRuns)+" encoders=RGNDATA,XRectangle");
+    return true;
+}

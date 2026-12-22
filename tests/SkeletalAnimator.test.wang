@@ -1,0 +1,283 @@
+import "../src/animation/SkeletalAnimator.wang" as player;
+import "../packages/wang-gltf/src/SkinnedAsset.wang" as glb;
+@Version("1")
+
+fn Near(actual:float64,expected:float64) {
+    Assert(Math.Abs(actual-expected)<0.000001);
+}
+
+fn Motion(name:string,start:float64,end:float64)->glb.Clip {
+    let times:List<float64> = [0.0,2.0];
+    let positions:List<float64> = [start,0.0,0.0,end,0.0,0.0];
+    let clip=new glb.Clip {name:name,duration:2.0,tracks:List.New()};
+    clip.tracks.Push(new glb.Track {node:0,path:"translation",mode:"LINEAR",times:times,values:positions});
+    return clip;
+}
+
+// One root, one joint and one vertex at (1,0,0). The two sources can
+// share a layout without sharing clip data or a binding identity.
+fn Model(source:string)->glb.Asset {
+    let a=new glb.Asset {ok:true,error:"",fingerprint:source,nodes:List.New(),order:List.New(),
+        uvs:List.New(),triangleTextures:List.New(),textures:List.New(),
+        joints:List.New(),inverse:List.New(),positions:List.New(),normals:List.New(),colors:List.New(),
+        indices:List.New(),bones:List.New(),weights:List.New(),clips:List.New()};
+    let trs:List<float64> = [0.0,0.0,0.0,0.0,0.0,0.0,1.0,1.0,1.0,1.0];
+    a.nodes.Push(new glb.Node {name:"root",parent:-1,trs:trs,matrix:List.New()});
+    a.order.Push(0);
+    a.joints.Push(0);
+    var i:int32=0;
+    while (i<16) {
+        if (i%5==0) { a.inverse.Push(1.0); }
+        else { a.inverse.Push(0.0); }
+        i+=1;
+    }
+    a.positions.Push(1.0); a.positions.Push(0.0); a.positions.Push(0.0);
+    i=0;
+    while (i<4) {
+        a.bones.Push(0);
+        if (i==0) { a.weights.Push(1.0); }
+        else { a.weights.Push(0.0); }
+        i+=1;
+    }
+    a.clips.Push(Motion("walk",0.0,2.0));
+    let turn=Motion("turn",4.0,4.0);
+    let times:List<float64> = [0.0,2.0];
+    let halfTurn:List<float64> = [0.0,0.0,1.0,0.0,0.0,0.0,1.0,0.0];
+    turn.tracks.Push(new glb.Track {node:0,path:"rotation",mode:"LINEAR",times:times,values:halfTurn});
+    a.clips.Push(turn);
+    a.clips.Push(Motion("back",-2.0,-2.0));
+    // Translation succeeds first, then the cubic rotation fails exactly
+    // halfway between antipodal unit quaternions with zero tangents.
+    let cubic=Motion("cubic",10.0,10.0);
+    let values:List<float64> = List.New();
+    i=0;
+    while (i<24) { values.Push(0.0); i+=1; }
+    values.Set(7,1.0); values.Set(19,-1.0);
+    cubic.tracks.Push(new glb.Track {node:0,path:"rotation",mode:"CUBICSPLINE",times:times,values:values});
+    a.clips.Push(cubic);
+    return a;
+}
+
+fn HalfTurn(a:glb.Asset)->player.Player {
+    let p=player.New(a,0,120);
+    var tick:int64=1;
+    while (tick<=4) {
+        Assert(p.Advance(a,tick,1,0.0,6,false,tick==2));
+        tick+=1;
+    }
+    return p;
+}
+
+fn CheckHalf(a:glb.Asset,p:player.Player) {
+    Assert(p.tick==4 && p.ctrl.current==1 && p.clock.time_ms==25 && p.ctrl.crossfade_left_ms==25);
+    Assert(p.events==1 && p.eventAge==2);
+    Near(p.weight,0.5);
+    Near(p.pose.held.Get(0),0.0);
+    Near(p.pose.local.Get(0),2.0);
+    Near(p.pose.Coordinate(a,0,0),2.0);
+    Near(p.pose.Coordinate(a,0,1),1.0);
+}
+
+@Test
+fn InvalidInitializationAndOutOfRangePaletteAreRecoverable() {
+    let a=Model("100-333");
+    let invalid=player.TryNew(a,4,120);
+    Assert(!invalid.ok && invalid.error!="" && !invalid.Advance(a,1,1,0.0,0,false,true));
+    Assert(!player.TryNew(a,0,0).ok && !player.TryNew(a,0,1001).ok);
+    // Both keys and the inverse bind fit a float individually. The
+    // composed palette does not. Reject without spending a tick or event.
+    a.inverse.Set(0,100000000000000000000.0);
+    let scale:List<float64> = [1.0,1.0,1.0,100000000000000000000.0,1.0,1.0];
+    let times:List<float64> = [0.0,2.0];
+    a.clips.Get(2).tracks.Push(new glb.Track {node:0,path:"scale",mode:"LINEAR",times:times,values:scale});
+    let p=player.TryNew(a,0,120);
+    Assert(p.ok && p.Advance(a,1,0,0.0,0,false,false));
+    let previous=p.pose.palette.data.Get(0);
+    Assert(!p.Advance(a,2,2,2.0,0,false,true));
+    Assert(p.tick==1 && p.ctrl.current==0 && p.clock.time_ms==8 && p.events==0);
+    Assert(p.pose.palette.data.Get(0)==previous);
+    Assert(p.Advance(a,2,2,0.0,0,false,true));
+    Assert(p.tick==2 && p.events==1 && p.eventAge==0);
+}
+
+@Test
+fn DifferentSourceWithIdenticalLayoutCannotDriveAnExistingPlayer() {
+    let a=Model("100-111");
+    let b=Model("100-222");
+    let p=HalfTurn(a);
+    Assert(!p.Advance(b,4,1,0.0,6,false,false));
+    Assert(!p.Advance(b,5,2,0.0,6,true,true));
+    Assert(!p.Reset(b,2));
+    Assert(!p.pose.Sample(b,2,0.0,1.0));
+    Assert(p.pose.Prepare(a,2,0.0));
+    Assert(!p.pose.Commit(b,1.0));
+    CheckHalf(a,p);
+    Assert(p.Advance(a,5,1,0.0,6,false,false));
+}
+
+@Test
+fn DegenerateCubicPreservesPoseAndBothClocksUntilValidRetry() {
+    let a=Model("100-111");
+    let p=HalfTurn(a);
+    Assert(!p.Advance(a,5,3,1.0,6,false,true));
+    Assert(!p.pose.Commit(a,1.0));
+    CheckHalf(a,p);
+    Assert(p.Advance(a,5,3,0.0,6,false,false));
+    Assert(p.tick==5 && p.ctrl.current==3 && p.clock.time_ms==0 && p.eventAge== -1);
+    Near(p.pose.held.Get(0),2.0);
+    Near(p.pose.local.Get(0),2.0);
+    Assert(!p.Advance(a,6,3,1.0,6,false,true));
+    Assert(p.tick==5 && p.clock.time_ms==0 && p.ctrl.crossfade_left_ms==50);
+    Assert(p.events==1 && p.eventAge== -1);
+    Near(p.pose.Coordinate(a,0,1),1.0);
+    Assert(p.Advance(a,6,3,2.0,6,false,true));
+    Assert(p.tick==6 && p.clock.time_ms==9 && p.ctrl.crossfade_left_ms==41);
+    Assert(p.events==2 && p.eventAge==0);
+    Assert(p.pose.local.Get(0)>2.0);
+}
+
+@Test
+fn InterruptedFadeStartsAtTheDisplayedTranslationAndRotation() {
+    let a=Model("100-111");
+    let p=HalfTurn(a);
+    CheckHalf(a,p);
+    Assert(p.Advance(a,5,2,0.0,6,false,true));
+    Near(p.weight,0.0);
+    Near(p.pose.Coordinate(a,0,0),2.0);
+    Near(p.pose.Coordinate(a,0,1),1.0);
+    var tick:int64=6;
+    while (tick<=8) {
+        Assert(p.Advance(a,tick,2,0.0,6,false,false));
+        tick+=1;
+    }
+    Near(p.weight,0.5);
+    Near(p.pose.local.Get(0),0.0);
+    Near(p.pose.Coordinate(a,0,0),Math.Sqrt(0.5));
+    Near(p.pose.Coordinate(a,0,1),Math.Sqrt(0.5));
+    Assert(p.events==2 && p.eventAge==3);
+    Assert(p.Advance(a,9,2,0.0,6,true,false));
+    Near(p.weight,0.0);
+    Near(p.pose.Coordinate(a,0,0),Math.Sqrt(0.5));
+    Assert(p.clock.time_ms==0 && p.eventAge== -1);
+    Assert(p.Reset(a,0));
+    Assert(p.tick==0 && p.clock.time_ms==0 && p.events==0 && p.eventAge== -1);
+    Near(p.pose.Coordinate(a,0,0),1.0);
+}
+
+@Test
+fn HeldTickCannotRestartNotifyOrConsumeTimeAndInvalidRequestsCanRetry() {
+    let a=Model("100-111");
+    let p=HalfTurn(a);
+    Assert(p.Advance(a,4,2,1.0,6,true,true));
+    Assert(!p.Advance(a,6,1,0.0,6,false,true));
+    Assert(!p.Advance(a,3,1,0.0,6,false,true));
+    Assert(!p.Advance(a,5,4,0.0,6,false,true));
+    Assert(!p.Advance(a,5,1,-2.0,6,false,true));
+    Assert(!p.Advance(a,5,1,0.0,-1,false,true));
+    Assert(!p.Reset(a,-1));
+    CheckHalf(a,p);
+    Assert(p.Advance(a,5,1,0.0,6,false,true));
+    Assert(p.tick==5 && p.events==2 && p.eventAge==0);
+    Assert(p.Advance(a,5,1,0.0,6,false,true));
+    Assert(p.tick==5 && p.events==2 && p.eventAge==0);
+}
+
+@Test
+fn AbsoluteTickDifferencesRecoverEveryMillisecondAt120Hz() {
+    let a=Model("100-111");
+    let p=player.New(a,0,120);
+    var tick:int64=1;
+    while (tick<=120) {
+        Assert(p.Advance(a,tick,0,-1.0,0,false,tick==1));
+        AssertEq(p.clock.time_ms,tick*1000/120);
+        Assert(p.events==1 && p.eventAge==tick-1);
+        tick+=1;
+    }
+    Near(p.seconds,1.0);
+    Near(p.pose.Coordinate(a,0,0),2.0);
+}
+
+// One unit of travel per second makes the sampled local translation a
+// second, independent observation of the player's visual phase.
+fn Loop(duration:float64)->glb.Clip {
+    let times:List<float64> = [0.0];
+    let positions:List<float64> = [0.0,0.0,0.0];
+    if (duration>0.0) {
+        times.Push(duration);
+        positions.Push(duration); positions.Push(0.0); positions.Push(0.0);
+    }
+    let clip=new glb.Clip {name:"loop",duration:duration,tracks:List.New()};
+    clip.tracks.Push(new glb.Track {node:0,path:"translation",mode:"LINEAR",times:times,values:positions});
+    return clip;
+}
+
+@Test
+fn FractionalMillisecondsDoNotAccumulateAcrossLoops() {
+    let a=Model("loops");
+    // 0.15625 is exact in a GLB FLOAT. At 120 Hz, 75 ticks span four
+    // periods. Rounding to 156 ms per lap leaves a 1 ms error each time.
+    a.clips.Push(Loop(0.15625));
+    let p=player.New(a,4,120);
+    var tick:int64=1;
+    while (tick<=300) {
+        Assert(p.Advance(a,tick,4,-1.0,0,false,false));
+        if (tick%75==0) {
+            Near(p.seconds,0.0);
+            Near(p.pose.Coordinate(a,0,0),1.0);
+        }
+        tick+=1;
+    }
+    // Preserve the actual authored binary32 period, including its
+    // fractional millisecond, after switching at a non-round tick.
+    let third=Math.Float32FromBits(0x3eaaaaab);
+    let b=Model("third");
+    b.clips.Push(Loop(third));
+    let q=player.New(b,0,120);
+    tick=1;
+    while (tick<=42) {
+        Assert(q.Advance(b,tick,4,-1.0,0,false,false));
+        tick+=1;
+    }
+    Near(q.seconds,41.0/120.0-third);
+    Near(q.pose.local.Get(0),q.seconds);
+}
+
+@Test
+fn WholeMillisecondRunRetainsEveryOriginalSample() {
+    let a=Model("run");
+    // GLB 0.6f expands to 0.6000000238418579 in the sampler.
+    a.clips.Push(Loop(Math.Float32FromBits(0x3f19999a)));
+    let p=player.New(a,0,120);
+    var tick:int64=1;
+    while (tick<=150) {
+        Assert(p.Advance(a,tick,4,-1.0,0,false,false));
+        let expected=(tick*1000/120-8)%600;
+        Assert(p.clock.time_ms==expected && p.seconds==(expected as float64)*0.001);
+        tick+=1;
+    }
+}
+
+@Test
+fn LoopOriginSurvivesHeldStepsRejectedChangesAndInterruptions() {
+    let a=Model("change");
+    a.clips.Push(Loop(0.15625));
+    a.clips.Push(Loop(0.0));
+    let p=player.New(a,0,120);
+    Assert(p.Advance(a,1,4,-1.0,6,false,false));
+    Assert(p.Advance(a,2,4,-1.0,6,false,true));
+    Assert(p.Advance(a,2,4,-1.0,6,true,true));
+    Assert(!p.Advance(a,3,3,1.0,6,false,true));
+    Assert(p.tick==2 && p.events==1);
+    Assert(p.Advance(a,3,4,-1.0,6,false,false));
+    Near(p.seconds,2.0/120.0);
+    let held=p.pose.local.Get(0);
+    Assert(p.Advance(a,4,4,-1.0,6,true,false));
+    Near(p.seconds,0.0); Near(p.pose.local.Get(0),held);
+    Assert(p.Advance(a,5,4,-1.0,6,false,false));
+    Near(p.seconds,1.0/120.0);
+    Assert(p.Advance(a,6,5,-1.0,0,false,false));
+    Assert(p.Advance(a,7,5,-1.0,0,false,false));
+    Near(p.seconds,0.0); Near(p.pose.local.Get(0),0.0);
+    Assert(p.Reset(a,4) && p.Advance(a,1,4,-1.0,0,false,false));
+    Near(p.seconds,1.0/120.0);
+}

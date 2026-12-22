@@ -1,0 +1,102 @@
+#requires -Version 7.7
+param([switch]$Stage,[string]$WangExe)
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+$root=Split-Path $PSScriptRoot
+$tool="$PSScriptRoot/desktop-distribution.ps1"
+function Assert-Rejected([scriptblock]$Run,[string]$Expected){
+    try { $null=& $Run } catch { if ($_.Exception.Message -notlike "$Expected*") { throw }; return }
+    throw "Expected $Expected"
+}
+function Assert-WangNotice($Plan) {
+    if (@($Plan.files -ceq 'licenses/Wang-MIT.txt').Count -ne 1 -or 'licenses/Wang-MIT.txt' -cin $Plan.inputs) {
+        throw "Missing dedicated Wang licence in $($Plan.target) $($Plan.profile)"
+    }
+}
+foreach ($target in 'windows-x64','macos-arm64','linux-x64') {
+    $plan=& $tool -Target $target | ConvertFrom-Json
+    $ext=if ($target -like 'windows-*') {'.exe'} else {''}
+    if ($plan.target -cne $target -or $plan.launcher -cne "bootstrap/$target/bin/Editor$ext" -or
+        $plan.files -cnotcontains $plan.launcher -or $plan.files -cnotcontains "bootstrap/$target/bin/DesktopRuntimeProbe$ext" -or
+        $plan.files -cnotcontains "bootstrap/$target/bin/Pet$ext" -or $plan.files -cnotcontains "bootstrap/$target/blackengine-wang-$target$ext" -or
+        $plan.files -cnotcontains 'Projects/Demo3D/assets/main.scene' -or $plan.files -cnotcontains 'tools/bootstrap.ps1' -or
+        $plan.files -match '(^|/)(tests?|build|dist|examples)/|\.test\.wang|\.(pmx|pmd|fbx)$' -or $plan.install) {
+        throw "Bad Core plan for $target"
+    }
+    if ($plan.withModel -or $plan.withDownloader -or 'tools/asset-guid.ps1' -cnotin $plan.files -or 'tools/asset-guid-map.ps1' -cnotin $plan.files) { throw "Core tool mismatch for $target" }
+    $full=& $tool -Target $target -Profile Full | ConvertFrom-Json
+    if (!$full.withModel -or !$full.withDownloader -or 'tools/model-preview.ps1' -cnotin $full.files -or 'tools/plugin.ps1' -cnotin $full.files) { throw "Incomplete Full tools for $target" }
+    $slim=& $tool -Target $target -Profile Full -WithModel:$false -WithDownloader:$false | ConvertFrom-Json
+    foreach ($variant in $plan,$full,$slim) {Assert-WangNotice $variant}
+    $agent="bootstrap/$target/bin/AgentCli$ext"
+    if ('agent' -cin $plan.apps.PSObject.Properties.Name -or $agent -cin $plan.files) {throw "Unexpected Core agent for $target"}
+    foreach ($variant in $full,$slim) {
+        if ('agent' -cnotin $variant.apps.PSObject.Properties.Name -or $variant.apps.agent -cne 'src/AgentCli.wang' -or
+            @($variant.files -ceq $agent).Count -ne 1 -or 'src/AgentCli.wang' -cin $variant.files) {
+            throw "Full needs the prebuilt agent for $target"
+        }
+    }
+    if ($slim.withModel -or $slim.withDownloader -or 'tools/plugin.ps1' -cin $slim.files -or 'tools/model-preview.ps1' -cin $slim.files) { throw "Cannot omit optional tools for $target" }
+    foreach ($file in @($plan.files)+@("bootstrap/$target/bin/Reef$ext","bootstrap/$target/bin/Dungeon$ext")) {
+        if ($file -cnotin $full.files) {throw "Missing Full file $file"}
+    }
+}
+Assert-Rejected { & $tool -Target 'windows-x64/../bad' } 'Unsupported desktop target'
+# Fail before looking up any file when the inventory points at a different application.
+& {
+    . "$root/scripts/desktop-distribution.ps1"
+    $bad=@{apps=@{agent=@{file=(Get-BeAppFile 'editor');bytes=1L;sha256=('0'*64)}}}
+    Assert-Rejected { Read-BeRuntimeApp $root $bad 'agent' } 'Invalid bootstrap application record: agent'
+    Assert-Rejected { Get-BeAppFile '../agent' } 'Unknown desktop application'
+    if ($null -ne (Read-BeRuntimeApp $root @{apps=@{}} 'agent')) {throw 'Missing agent must not resolve to another application'}
+}
+$optional=& $tool -WithDownloader -WithModel -Target windows-x64 | ConvertFrom-Json
+Assert-WangNotice $optional
+foreach ($leaf in 'WangFetch.exe','Model.exe','MmdInspect.exe') {
+    if ("bootstrap/windows-x64/bin/$leaf" -cnotin $optional.files) { throw "Missing optional application $leaf" }
+}
+$report=[ordered]@{ok=$true;plans=10;staged=$false;installed=$false}
+if ($Stage) {
+    . "$root/scripts/guard.ps1"
+    $lease=New-BeRunCache
+    try {
+        $out="$($lease.FullName)/new engine"
+        $stageResult=& $tool -Action Stage -Out $out -WangExe $WangExe | ConvertFrom-Json
+        $verified=& $tool -Action Verify -Out $out | ConvertFrom-Json
+        if (!$verified.ok -or $verified.sha256 -cne $stageResult.sha256) {throw 'Stage readback mismatch'}
+        Assert-Rejected { & $tool -Action Stage -Out $out } 'Destination already exists'
+        $notice="$out/licenses/Wang-MIT.txt"
+        $digest=(Get-FileHash -LiteralPath $notice).Hash
+        if ($digest -cne (Get-FileHash -LiteralPath "$root/../wang/LICENSE").Hash) {throw 'Wang licence changed in stage'}
+        # Keep the length identical. Even a matching rewritten inventory must
+        # not authorize modified licence text. Mutate only the temporary copy.
+        $inventory="$out/distribution.json"
+        $original=[IO.File]::ReadAllText($inventory)
+        $bytes=[IO.File]::ReadAllBytes($notice)
+        try {
+            $changed=$bytes.Clone()
+            $changed[0]=[byte][char]'X'
+            [IO.File]::WriteAllBytes($notice,$changed)
+            $replacement=(Get-FileHash -LiteralPath $notice).Hash.ToLowerInvariant()
+            [IO.File]::WriteAllText($inventory,$original.Replace($digest.ToLowerInvariant(),$replacement))
+            Assert-Rejected { & $tool -Action Verify -Out $out } 'Missing or unreviewed Wang MIT licence'
+        } finally {
+            [IO.File]::WriteAllBytes($notice,$bytes)
+            [IO.File]::WriteAllText($inventory,$original)
+        }
+        foreach ($demo in 'demo2d','demo3d') {
+            $project="$($lease.FullName)/$demo"
+            $null=& "$out/tools/templates.ps1" -Action Create -Project $project -Id $demo -ScenePreset gameplay
+            if ([IO.Directory]::Exists("$project/tests") -or ![IO.File]::Exists("$project/src/gameplay.wang")) {throw 'Bad installed template'}
+            $null=& "$out/tools/templates.ps1" -Action Info -Project $project
+        }
+        [IO.File]::WriteAllText("$out/leak.test.wang",'test')
+        Assert-Rejected { & $tool -Action Verify -Out $out } 'Unexpected desktop'
+        [IO.File]::Delete("$out/leak.test.wang")
+        [IO.File]::AppendAllText("$out/Projects/Demo3D/game.settings.json",' ')
+        Assert-Rejected { & $tool -Action Verify -Out $out } 'Desktop file mismatch'
+        $report.staged=$true
+        $report.verified=$verified
+    } finally { Close-BeRunCache $lease }
+}
+$report | ConvertTo-Json -Depth 5 -Compress

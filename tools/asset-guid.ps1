@@ -49,21 +49,66 @@ function Read-StableText([string]$Path, [long]$Limit) {
     return @{ Text = $text; Bom = $bom; Length = $bytes.Length }
 }
 
+# Use the same short staging names in both directions. An accepted leaf can
+# already occupy all 255 units when its metadata suffix is included.
+function Move-AssetPair([string]$From, [string]$To, [bool]$CaseOnly) {
+    $fileAt=$From
+    $metaAt=$From+'.meta'
+    $tmp=[IO.Path]::Combine([IO.Path]::GetDirectoryName($From),'.be-move-'+[guid]::NewGuid().ToString('N'))
+    try {
+        if ($CaseOnly) {
+            [IO.File]::Move($fileAt,$tmp)
+            $fileAt=$tmp
+            [IO.File]::Move($metaAt,$tmp+'.meta')
+            $metaAt=$tmp+'.meta'
+        }
+        [IO.File]::Move($fileAt,$To)
+        $fileAt=$To
+        [IO.File]::Move($metaAt,$To+'.meta')
+    } catch {
+        $failure=$_
+        $issues=[Collections.Generic.List[string]]::new()
+        try {
+            if ($CaseOnly -and $fileAt -ceq $To) {
+                [IO.File]::Move($fileAt,$tmp)
+                $fileAt=$tmp
+            }
+            if ($fileAt -cne $From) { [IO.File]::Move($fileAt,$From) }
+        } catch { $issues.Add($_.Exception.Message) }
+        try { if ($metaAt -cne ($From+'.meta')) { [IO.File]::Move($metaAt,$From+'.meta') } }
+        catch { $issues.Add($_.Exception.Message) }
+        if ($issues.Count) { throw "$($failure.Exception.Message) Asset recovery incomplete. $($issues -join ' | ')" }
+        throw $failure
+    }
+}
+
 function Write-AtomicFile([string]$Path, [byte[]]$Bytes, [bool]$Overwrite) {
     $dir = [IO.Path]::GetDirectoryName($Path)
-    $name = [IO.Path]::GetFileName($Path)
+    # Sibling temporaries must fit even if the final sidecar uses all 255 units.
     for ($attempt = 0; $attempt -lt 8; $attempt++) {
-        $tmp = [IO.Path]::Combine($dir, '.' + $name + '.be-tmp-' + [guid]::NewGuid().ToString('N'))
+        $tmp = [IO.Path]::Combine($dir, '.be-tmp-' + [guid]::NewGuid().ToString('N'))
+        $owned=$false
         try {
             $stream = [IO.File]::Open($tmp, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::None)
+            $owned=$true
             try {
                 $stream.Write($Bytes, 0, $Bytes.Length)
                 $stream.Flush($true)
             } finally { $stream.Dispose() }
-            [IO.File]::Move($tmp, $Path, $Overwrite)
+            # On POSIX, renaming a sibling can otherwise replace a document
+            # held by a cooperating reader. Hold the old file across rename.
+            # Windows requires delete sharing for our own atomic replacement.
+            $current=$null
+            try {
+                if ($Overwrite) {
+                    $share=if ($IsWindows) {[IO.FileShare]::Delete} else {[IO.FileShare]::None}
+                    $current=[IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,$share)
+                }
+                [IO.File]::Move($tmp, $Path, $Overwrite)
+            } finally { if ($null -ne $current) { $current.Dispose() } }
             return
         } catch {
-            if ([IO.File]::Exists($tmp)) {
+            if ($owned -and [IO.File]::Exists($tmp)) {
                 try { [IO.File]::Delete($tmp) } catch { }
             }
             $cause = $_.Exception.GetBaseException()
@@ -129,13 +174,14 @@ function Get-ProjectState([string]$Root, [switch]$AllowMissing) {
             $rel = [IO.Path]::GetRelativePath($Root, $entry.FullName).Replace('\', '/')
             if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked asset path: $rel" }
             if ($entry.PSIsContainer) {
+                if ($rel.Length -gt 4096 -or $entry.Name.Length -gt 255) {throw "Asset directory path too long: $rel"}
                 $dirRels.Add($rel)
                 $stack.Push($entry.FullName)
                 continue
             }
             $isMeta = $rel.EndsWith('.meta', [StringComparison]::Ordinal)
-            $limit = if ($isMeta) { 240 } else { 235 }
-            if ($rel.Length -gt $limit) { throw "Asset path too long: $rel" }
+            $reserve = if ($isMeta) { 0 } else { 5 }
+            if (($rel.Length + $reserve) -gt 4096 -or ($entry.Name.Length + $reserve) -gt 255) { throw "Asset path too long: $rel" }
             if ($isMeta) { $metaRels.Add($rel) }
             else { $assetRels.Add($rel) }
         }
@@ -188,12 +234,13 @@ function Assert-ProjectRelativePath([string]$Value, [string]$Label) {
         throw "Expected forward-slash project path for $Label"
     }
     if ($Value -match '[\x00-\x1f<>:"|?*]') { throw "Invalid character in $Label" }
+    if ($Value.Length -gt 4091 -or [IO.Path]::GetFileName($Value).Length -gt 250) {throw "Asset path too long for .meta in $Label"}
     [string[]]$parts = $Value.Split('/')
     foreach ($part in $parts) {
-        if (!$part -or $part -eq '.' -or $part -eq '..' -or $part.EndsWith(' ') -or $part.EndsWith('.')) {
+        if (!$part -or $part.Length -gt 255 -or $part -eq '.' -or $part -eq '..' -or $part.EndsWith(' ') -or $part.EndsWith('.')) {
             throw "Unsafe path component in $Label"
         }
-        if ($part.Split('.')[0] -match '\A(con|prn|aux|nul|com[1-9]|lpt[1-9])\z') { throw "Reserved path component in $Label" }
+        if ($part.Split('.')[0] -match '\A(con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³])\s*\z') { throw "Reserved path component in $Label" }
     }
     if ($parts[0] -cne 'assets' -or $parts.Length -lt 2) { throw "$Label must be under assets/" }
     if ($Value.EndsWith('.meta', [StringComparison]::Ordinal)) { throw "$Label cannot be a metadata sidecar" }
@@ -205,7 +252,7 @@ function Assert-AssetName([string]$Name) {
         $Name -match '[\x00-\x1f<>:"|?*]' -or $Name.EndsWith(' ') -or $Name.EndsWith('.')) {
         throw 'Invalid asset file name'
     }
-    if ($Name.Split('.')[0] -match '\A(con|prn|aux|nul|com[1-9]|lpt[1-9])\z') { throw 'Reserved asset file name' }
+    if ($Name.Split('.')[0] -match '\A(con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³])\s*\z') { throw 'Reserved asset file name' }
     if ($Name.EndsWith('.meta', [StringComparison]::Ordinal)) { throw 'Asset name cannot be a metadata sidecar' }
     return $Name
 }
@@ -462,7 +509,7 @@ function Get-NewGuid([object]$State) {
 }
 
 function Assert-FormatReference([string]$Kind, [string]$Field, [string]$Value) {
-    $named = '\A(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|\z)'
+    $named = '\A(con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³])\s*(\.|\z)'
     if ($Kind -in @('graph', 'scene', 'layers', 'catalog', 'project')) {
         if ($Value.StartsWith('/') -or $Value.StartsWith('../') -or $Value.StartsWith('./')) {
             throw "Refactor would produce an invalid $Kind path for \${Field}: $Value"
@@ -631,6 +678,7 @@ function Invoke-Refactor([string]$Root, [string]$Mode) {
     } else {
         $toRel = Assert-ProjectRelativePath $Target 'destination asset'
     }
+    if ($Mode -eq 'rename') { $toRel = Assert-ProjectRelativePath $toRel 'destination asset' }
     if ($toRel -ceq $fromRel) { throw 'Source and destination are identical' }
     $manifestLinks = Get-ManifestLinks $Root
     if ($manifestLinks.ContainsKey('scene') -and $manifestLinks.scene -ceq $fromRel) { throw "Project manifest fixes the startup scene at $fromRel" }
@@ -702,9 +750,7 @@ function Invoke-Refactor([string]$Root, [string]$Mode) {
     $moved = $false
     $written = [Collections.Generic.List[object]]::new()
     $fromFull = [IO.Path]::Combine($Root, $fromRel)
-    $fromMeta = [IO.Path]::Combine($Root, $fromRel + '.meta')
     $toFull = [IO.Path]::Combine($Root, $toRel)
-    $toMeta = [IO.Path]::Combine($Root, $toRel + '.meta')
     try {
         foreach ($dir in $missingDirs) {
             $fullDir = [IO.Path]::Combine($Root, $dir)
@@ -714,26 +760,7 @@ function Invoke-Refactor([string]$Root, [string]$Mode) {
                 $createdDirs.Add($fullDir)
             }
         }
-        if ($caseOnly) {
-            $suffix = [guid]::NewGuid().ToString('N')
-            $tmpFile = $fromFull + '.be-move-' + $suffix
-            $tmpMeta = $fromMeta + '.be-move-' + $suffix
-            [IO.File]::Move($fromFull, $tmpFile)
-            try { [IO.File]::Move($fromMeta, $tmpMeta) }
-            catch { [IO.File]::Move($tmpFile, $fromFull); throw }
-            try {
-                [IO.File]::Move($tmpFile, $toFull)
-                [IO.File]::Move($tmpMeta, $toMeta)
-            } catch {
-                if ([IO.File]::Exists($tmpFile) -and ![IO.File]::Exists($fromFull)) { try { [IO.File]::Move($tmpFile, $fromFull) } catch { } }
-                if ([IO.File]::Exists($tmpMeta) -and ![IO.File]::Exists($fromMeta)) { try { [IO.File]::Move($tmpMeta, $fromMeta) } catch { } }
-                throw
-            }
-        } else {
-            [IO.File]::Move($fromFull, $toFull)
-            try { [IO.File]::Move($fromMeta, $toMeta) }
-            catch { [IO.File]::Move($toFull, $fromFull); throw }
-        }
+        Move-AssetPair $fromFull $toFull $caseOnly
         $moved = $true
         foreach ($edit in $edits) {
             $targetFull = [IO.Path]::Combine($Root, $edit.NewRel)
@@ -748,28 +775,19 @@ function Invoke-Refactor([string]$Root, [string]$Mode) {
         Assert-ReferenceIntegrity $Root $newScan
     } catch {
         $failure = $_
+        $rollback=[Collections.Generic.List[string]]::new()
         foreach ($w in $written) {
-            try { Write-AtomicFile $w.Path $w.OldBytes $true } catch { }
+            try { Write-AtomicFile $w.Path $w.OldBytes $true } catch { $rollback.Add($_.Exception.Message) }
         }
         if ($moved) {
             try {
-                if ($caseOnly) {
-                    $suffix2 = [guid]::NewGuid().ToString('N')
-                    $tmp2 = $toFull + '.be-undo-' + $suffix2
-                    $tmpMeta2 = $toMeta + '.be-undo-' + $suffix2
-                    [IO.File]::Move($toFull, $tmp2)
-                    [IO.File]::Move($toMeta, $tmpMeta2)
-                    [IO.File]::Move($tmp2, $fromFull)
-                    [IO.File]::Move($tmpMeta2, $fromMeta)
-                } else {
-                    [IO.File]::Move($toFull, $fromFull)
-                    [IO.File]::Move($toMeta, $fromMeta)
-                }
-            } catch { }
+                Move-AssetPair $toFull $fromFull $caseOnly
+            } catch { $rollback.Add($_.Exception.Message) }
         }
         for ($i = $createdDirs.Count - 1; $i -ge 0; $i--) {
             try { if (![IO.Directory]::EnumerateFileSystemEntries($createdDirs[$i]).GetEnumerator().MoveNext()) { [IO.Directory]::Delete($createdDirs[$i], $false) } } catch { }
         }
+        if ($rollback.Count) { throw "$($failure.Exception.Message) Asset rollback incomplete. $($rollback -join ' | ')" }
         throw $failure
     }
     return [ordered]@{

@@ -1,0 +1,93 @@
+// The launcher stages only these exact names inside a private working root.
+// No MMD texture label or VMD bone name has filesystem authority.
+import fs;
+import "../../../packages/wang-gltf/src/SkinPose.wang" as runtime;
+import "../../../src/render/MmdHumanoid.wang" as human;
+import "../../../src/render/MmdSkin.wang" as skin;
+import "../../../src/render/MmdMaps.wang" as inventory;
+import "../../../src/render/MmdMotion.wang" as motion;
+import "../../../src/render/MmdTextures.wang" as textures;
+import "../../../src/render/SkinUpload.wang" as upload;
+import "Studio.wang" as studio;
+@Version("1")
+
+pub class Character {
+    ok:bool; error:string;
+    model:skin.Result; ready:upload.Prepared; shot:studio.Shot;
+    pose:runtime.Pose; rig:human.Rig;
+    tracks:List<motion.Binding>; duration:float64; boneTracks:int32;
+
+    // Absolute VMD time in seconds. Callers decide whether to loop. A bad
+    // timestamp must never replace the last visible pose or trigger a turn.
+    pub fn Sample(t:float64)->bool{
+        if(!self.ok || self.tracks.Len()!=1 || !(t>=0.0 && t<=self.duration)){return false;}
+        return self.tracks.Get(0).Sample(self.model.asset,self.pose,t,1.0);
+    }
+}
+
+fn Failure(reason:string)->Character{
+    let model=skin.Preview(Bytes.New(0));
+    let ready=upload.TryPrepareBudget(model.asset,60,textures.StudioPixels);
+    return new Character{ok:false,error:reason,model:model,ready:ready,
+        shot:studio.Measure(model.asset,ready.rest),pose:ready.rest,rig:human.Identify(model.asset),tracks:List.New(),duration:0.0,boneTracks:0};
+}
+
+pub fn Load(file:string,motionPath:string)->Character{
+    return Read(file,motionPath,false);
+}
+
+// Material pixels will be decoded by the headless verifier or the uploader.
+pub fn Stage(file:string,motionPath:string)->Character{
+    return Read(file,motionPath,true);
+}
+
+fn Prepare(model:skin.Result,deferred:bool)->upload.Prepared{
+    if(deferred){return upload.TryPrepareStream(model.asset,60,textures.StudioPixels);}
+    return upload.TryPrepareBudget(model.asset,60,textures.StudioPixels);
+}
+
+fn Read(file:string,motionPath:string,deferred:bool)->Character{
+    if(file!="model.pmx" && file!="model.pmd"){return Failure("Expected staged model.pmx or model.pmd");}
+    if(motionPath!="" && motionPath!="motion.vmd"){return Failure("Expected staged motion.vmd");}
+    let size=inventory.FileSize(file);
+    if(size<7 || size>67108864){return Failure("Missing, linked or oversized "+file);}
+    var clipSize:int64=0;
+    if(motionPath!=""){
+        clipSize=inventory.FileSize(motionPath);
+        if(clipSize<44 || clipSize>67108864){return Failure("Missing, linked or oversized motion.vmd");}
+    }
+    let data=fs.read_byte_buf(file);
+    if(data.Len()!=size){return Failure("Model size changed during load");}
+    let maps=inventory.New();
+    let problem=maps.Scan(data);
+    if(problem!=""){return Failure(problem);}
+    let why=maps.Load(file);
+    if(why!=""){return Failure(why);}
+    let model=skin.Import(data,maps.images,false);
+    if(!model.asset.ok){return Failure(model.asset.error);}
+    if(file!="model."+model.format){return Failure("Model extension and header disagree");}
+    // Request trilinear minification only in Studio, before preparation.
+    var i:int32=0;
+    while(i<model.asset.textures.Len()){
+        model.asset.textures.Get(i).min=9987;
+        i+=1;
+    }
+    let ready=Prepare(model,deferred);
+    if(!ready.ok){return Failure(ready.error);}
+    let shot=studio.Measure(model.asset,ready.rest);
+    if(!shot.ok){return Failure("No visible, measurable character in bind pose");}
+    let actor=new Character{ok:true,error:"",model:model,ready:ready,shot:shot,
+        pose:runtime.New(model.asset),rig:human.Identify(model.asset),
+        tracks:List.New(),duration:0.0,boneTracks:0};
+    if(motionPath!=""){
+        let clip=fs.read_byte_buf(motionPath);
+        if(clip.Len()!=clipSize){return Failure("Motion size changed during load");}
+        let binding=motion.Bind(actor.model,clip);
+        if(!binding.ok){return Failure(binding.error);}
+        actor.duration=binding.motion.duration;
+        actor.boneTracks=binding.nodes.Len();
+        actor.tracks.Push(binding);
+        if(!actor.Sample(0.0)){return Failure("VMD initial pose failed");}
+    }
+    return actor;
+}

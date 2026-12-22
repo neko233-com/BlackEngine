@@ -1,9 +1,36 @@
 # BlackEngine PLAN（2026-12-11）
 
+## 0.4.0 桌面交付
+
+- [x] 在 macOS arm64 验证[九应用 Full 包](docs/desktop-distribution.md#m4-桌面验收)。清洁源码产出的 Editor 和 AgentCli 与 ZIP 内程序逐字节一致。随包编译器对应 [Wang 7d7f4a0](https://github.com/neko233-com/wang-mig/commit/7d7f4a07fc5cff40afc58028ca2d2ea3947282f3)。
+- [x] [Agent 局部编辑](docs/agent-cli.md)支持分页查询、稳定节点、预览、版本校验及冲突拒绝。原生 AgentCli 的 61 个模块通过严格检查。离线包可拼装 Prefab、撤销、重做。
+- [x] 本批 VM 和原生增量验证各通过资产管理 9 项、组件 8 项、虚拟相机 17 项、Prefab 15 项。覆盖实例隔离、网格等长替换、空引用释放、重复覆盖和时间线快照。回放抽查 480 tick 的轨迹为 `1367817846`，终态 `28441775`，手牌抽查覆盖召唤后由棋子攻击。
+- [ ] 分别完成 Windows 与 Linux 原生包、Windows 长路径实机、macOS 开发者签名与公证、交互窗口、实体手柄和显示延迟验收。发布范围不包括用户角色、其他第三方素材包及其截图。
+
 ## 定位
 
 纯 Wang 游戏引擎；对标 Unity 7 URP，但摒弃 Unity 历史包袱：
 0 GC（无 `gc.collect`）、PascalCase 内置 key（无别名）、定点模拟、组件化、热重载、agent CLI（引擎内置工具面）/skills、多平台分发。
+
+## 2026-12-22 · 3D ACT、2D 与 UI 共用生产门槛
+
+- **P1 动作与骨骼**。`Animator` 和 `Timeline` 的严格所有权诊断分别从 94、25 降到 0。默认玩家使用[原创全身 GLB](examples/ChronoArena/FullBody.md)的 29 个关节和 9 段动作。跑步、三段连招、停顿缓存、闪避、弹反追击、动作混合、武器轨迹与投影有 VM、原生及 M4 HD 证据。旧 480 步哈希 28441775，零掉步。[程序化持剑手](examples/ChronoArena/WeaponArm.md) 保留为 `play -Rigged` 对照。
+- **P1 角色资源和绘制**。`be asset gltf … --skinned` 与玩家共用 [GLB 上传前检查](docs/gltf-import.md#蒙皮-glb-预检)。[SkinnedMeshRenderer](packages/skinned-mesh/README.md) 复用网格和贴图，分批上传每个角色的关节矩阵，支持默认材质和项目自有着色器。M4 HD 小样本验证分批像素一致、错误窗口拒绝释放和重入。当前范围为一个 skin、每顶点四权重和不透明基色。实体输入、持续刷新、其他平台和完整 PBR 待验。
+
+- **手牌主体动作与键鼠接续**。[SOLAR 金龙](examples/HandCanvas/README.md#金龙特写) 已在 M4 HD 检查视线、双须、分叉吐息和锦鲤遮挡，首尾 CRC32 均为 3218721088。[对战桌](examples/HandCanvas/Duel.md#卡面视差和键盘对战) 修复悬停切键盘跳牌和丢失捕获后误出牌。严格 VM/native 各 10 项，原生鼠标与键盘回放双亡哈希同为 992300144。实体输入与独立高清角色原画待验。
+
+- **日常画面验证只跑 HD**。保留窗口分辨率切换。HandCanvas 对战与收藏页使用数字键 1–4 请求 HD、FHD、QHD、4K。最新 HD 验收覆盖 1 键，其他按键的实机结果待验。
+- **手牌视差与扫光**。[卡面和键盘对战](examples/HandCanvas/Duel.md#卡面视差和键盘对战) 已接入指针视差、分层粒子、抬牌与出牌扫光、右键特写。M4 HD 的鼠标与键盘轨迹双亡哈希同为 992300144，完整键盘胜局 VM/native 哈希 235580609。当前仍为八张牌共用四幅原画，独立高清角色分层与实体设备输入仍待验。
+
+- **手牌与棋子交互**。[对战桌](examples/HandCanvas/Duel.md#抽牌让位与移动命中) 已按抽出距离合拢手牌，预览插入位，按 UID 保留棋子运动。M4 的 HD、4K 原生窗口在飞行 100 毫秒时复验移动命中、空位拒绝和跨侧松手，插入哈希均为 739064278。进程内 AppKit 注入，实体鼠标和触控仍待验。
+
+- **依赖所有权候选**。可选 Input、Inventory、Camera2D、Tween 和 wang-json 的本地源候选已通过 13 个严格入口，真实配置领牌、短按、容量失败重试和缓动完成等组合测试 VM/native 各 6 项。VM 与原生 AOT 的领牌结果及三个屏幕坐标一致。只在临时清单中验证本地 path，详见[版本、迁移与命令](examples/optional-gameplay/Ownership.md)。
+- **P0 正式锁仍阻塞**。五个 v0.1.0 提交未改，主入口仍有 11 条 E_BORROW_ESCAPE。待单独发布授权后按 JSON、四个库、消费端的顺序升级标签和锁。Find 系列及 JSON 子树改为独立快照，Tween 长期注册改为调用期监听。正式门槛是新标签能从空缓存解析、严格检查归零、组合回放和回调顺序一致。未验证 Windows 和 Linux。
+- **P1 统一输入**。[键盘与手柄动作](examples/ChronoArena/ActionMapping.md) 复用公共 ActionMap，旧掩码保持兼容。M4 HD 下 AppKit 合成键盘和 GameController 离线快照在默认及交换绑定下各 214 tick 一致。修复快速三按和弹反停顿期间丢失后续连招。双窗口失焦与模拟断开重连经过 480 tick，哈希 28441775，零掉步。实体手柄、按键到画面延迟和持续 120 Hz 待验。
+- **P1 技能时序与弹反**。[ChronoArena 技能时序](examples/ChronoArena/SkillTiming.md) 统一编辑持续伤害、每招一次刀光通知、取消区间和弹反时长。默认 J 三连、K 弹反追击。M4 HD 的 Agent CLI 七项编辑、五批拒绝、251 帧三条轨迹、AppKit 合成输入通过。修复了追击少一拍和冷却结束边沿。双目标时缓测试移动通知不改变战斗哈希。下一步扩展到可变长、多类型动画通知和多段持续区间。
+- **P1 动作数据，双击与取消窗口通过**。[ChronoArena 双段斩](examples/ChronoArena/ComboTiming.md) 复用 GUID、Agent CLI 和公共 ActionTiming。M4 HD 下第 6、12 步分别命中，15–18 步可闪避取消，关闭后只能等动作结束。四批无效编辑均保留上次导入。历史[单次命中](examples/ChronoArena/StrikeTiming.md)、480 tick 哈希 28441775 和五个画面 CRC 保持不变。
+- **P1 资源生命周期，CPU 样本通过**。可选 [SceneAssets](docs/scene-assets.md) 复用 WAL1，覆盖共享引用、别名、跨根隔离、失败逆序回收、重入与旧句柄失效。macOS arm64 VM/native 各 6 项。实际地图和背包资源切换时，VM 与原生 AOT 均读取 5 次、释放 5 次，共享 WAV 读 1 次。缺档后原场景仍持有 212,351 字节，重试并卸载后归零。
+- **P1 资源生命周期，原生 GPU 样本通过**。[M4 HD 原生探针](docs/scene-gpu.md) 三轮真实绘制 Orbit 首图元、道具图集、内置字形与 CoreText 标题。阻塞与可选 [GL 同步对象队列](docs/scene-gpu.md#有界非阻塞退役) 均核对 4 个 VBO、9 张纹理、共享 HUD 与回退画面。16 个对象、3 批上限，另验 4 个对象饱和、同路径重入和尾部清理。正反顺序对照中释放阶段 P50 下降，整帧 P95 一降一升，保留阻塞默认。下一步验证实际战斗玩家、完整角色、窗口重建及长时运行。真实显存回收量和其他后端未测。
 
 ## 已落地（均有命令/数字证据）
 
@@ -177,6 +204,16 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
   4. **P1 增量缓存补完**：原生 Windows PowerShell 实跑（当前执行通道缺 PowerShell）；`wang test --native` 产物缓存需上游编译器支持输出目录/缓存开关。
   5. **P2 真机验收**：微信开发者工具/Android/iOS 热更断网验收；`wang-gltf` sparse 与 `wang-aseprite` 自定义 blend。
 - 未关闭外部项：Windows 原生宿主实跑（当前 Windows 环境无 PowerShell 执行通道）；`wang test --native` 缓存需上游编译器支持；Kiri/cross 容器脚本保留为可选兼容。
+## 2026-12-21 · 纹理补全、拖尾丝带、TextAnimation 扩展、动态 TTF/i18n、依赖图 JSON
+
+- **纹理压缩**：BC7 解码全 mode 0–7（`TextureBc7Tables.wang` 独立纯 Wang 表），编码补全 mode 0–4/7 逐模式入口（`Bc7EncodeMode0Rgb/1Rgb/2Rgb/3Rgb/4Rgba/7Rgba`，`tests/TextureBc7Encoders.test.wang` 2/2，六模式与外部 `bc7_cli` 解码逐像素一致，新增全模式 `Bc7EncodeBlockOptimalRgba` 选优），mode 5/6 与 `Bc7EncodeBlockBestRgba` 选优保留；ETC2 新增 EAC alpha 块与 RGBA8 ETC2_EAC 块编解码（`Etc2DecodeAlphaBlock/EncodeAlphaBlock/DecodeBlockRgba/EncodeBlockRgba/SizeRgba`）与扩展 T/H/planar 编码（`Etc2EncodeTBlock/EncodeHBlock/EncodePlanarBlock` 纳入 `Etc2EncodeBlock` 误差选优，修正 H 模式 bit3 权重），`tests/TextureEtc2.test.wang` 11/11 detex oracle 一致；ASTC 编码扩为单分区单平面 RGBA 多权重网格（4×4/4×3/3×4/4×2/2×4/3×3/2×3/3×2，`AstcEncodeBlockGridRgba`/`AstcEncodeGridSupported`，9 配置按误差选优，`tests/TextureAstc.test.wang` 27/27，astcenc 5.0 解码 16 像素逐字节一致）；`TexturePack` 支持 BC7/ASTC/ETC2 alpha 预乘加权 mip（ETC2 非不透明写 `0x9278`，不透明 `0x9274`），`tests/TexturePack.test.wang` 9/9。以上均 VM + native；未实现：BC7 率失真/联合迭代、ETC2 punch-through 编码、ASTC 多 partition/dual-plane/HDR/大权重网格编码、真机 GPU 校验。文档 `docs/texture-compression.md` 及接口节已更新。
+- **拖尾丝带**：新增 `src/game/TrailRibbon.wang`（有向挤出、斜接限位、渐细渐隐、弧长 UV、固定容量复用、图像裁剪），旧 `Trail.wang` 不变；`tests/TrailRibbon.test.wang` 9/9、`Trail.test.wang` 7/7 VM+native；PNG `build/shots/trail-ribbon.png` 96×64 18,564 B 非黑 1016 像素，SHA-256 `b973798724975ea17add04175896754f274b141e8b54476568aad098d4225d2a`；文档 `docs/trail-ribbon.md`。
+- **TextAnimation**：新标签 `[fadeout]`、`[scale]`、`[slide]`、`[jitter]`、`[rainbow]`、`[uppercase]`、`[lowercase]`；字形 `age`、`Component.revealProgress/milestones/words`、`Effect.active/progress`、`GlyphMilestone/WordMilestone/CompleteMilestone/NextMilestone/MilestonesAtOrBefore`；`Component.test.wang` 7/7、`Extended.test.wang` 9/9 VM+native。
+- **原生动态 TTF/OTF 与热加载**：新增 `src/ui/DynamicFont.wang`（`glyf` 与 CFF1 Type 2 轮廓、cmap 4/12、复合字形与 CID FDSelect、8 子行抗锯齿 alpha、glyph+size 缓存、换行排版/绘制、GPOS `kern` PairPos 1/2 + Extension 9 字距与 pair 缓存、GSUB `liga`/`rlig` 连字 type 4 / Extension 7 与 `DynamicFontBitmapGid/AdvanceGidPx/MatchLigature/IsCff`，不依赖静态图集）与 `src/ui/FontHotLoader.wang`（区域字体栈、逐字跨字体回退、revision 严格递增与 checksum 校验、失败保留旧字体、同字体相邻连字与字距）；`tests/DynamicFont.test.wang` 9/9 VM+native（真实 Noto Sans/Serif SC TTF、STIX General OTF CFF、i18n FontBook、布局/像素/Store 字距与连字验证）；文档 `docs/dynamic-font.md`。旧 5×7 `Text.wang` 与 BEF1 `FontAtlas.wang` 保持。
+- **i18n 包**：新增可选纯 Wang 包 `packages/i18n`（`blackengine-i18n 0.1.0`，目录/占位符/复数/事务热更/覆盖/字体描述符与区域栈），11/11 VM+native，临时消费者路径依赖经 `wang package-graph --json`、`wang check`、`wang run` 验证；`README.md` 记录 API 与边界。
+- **依赖图 JSON**：Wang 原生 `wang package-graph PATH --json [--portable] [--declarations]`；新增 `tools/package-graph.ps1`（严格校验无重复键/格式/唯一 ID/entry/import 目标/OutFile）与 `be deps` 入口，`tools/test-package-graph.ps1` 25 断言通过；文档 `docs/package-graph.md`。
+- **动态字体宿主接线**：`src/Player.wang`（`Surface` 持有 `FontStore`/`locale`/`textLayers`，新增 `PlayerOpenSized/PlayerLoadFont/PlayerBindLocale/PlayerSetLocale/PlayerAddText/PlayerClearText/PlayerDrawText`，`PlayerDraw` 追加文本层）与 `src/editor/Editor.wang`（`EditorState` 同套字段与 `EditorLoadFont/EditorBindLocale/EditorSetLocale/EditorAddText/EditorDrawTextLayers`，`EditorRender` 面板后叠加）；`tests/FontHostWiring.test.wang` 2/2 native 通过（VM 见最终回归），默认无文本层输出不变；`docs/dynamic-font.md` 与接口节更新。
+- **OpenSpec/契约**：新增变更 `openspec/changes/texture-text-trail-i18n-completion`，追加 `docs/interface-lock.md` 2026-12-21 节与 `docs/unity-parity.md` 行状态。GPOS `kern` 字距、GSUB `liga`/`rlig` 连字与 CFF1 OTF 轮廓已实现（`tests/DynamicFont.test.wang` 9/9 VM+native）；未验证项：真机 GPU/移动端/编辑器宿主接线、CFF2/`seac`/GSUB 上下文/mark/RTL/可变/彩色字形、上述未实现纹理模式。
 
 ## 2026-12-20 · 第二批增量开发（Quat / asmdef CLI / UI 字形缓存 / OBJ MTL 解析）
 

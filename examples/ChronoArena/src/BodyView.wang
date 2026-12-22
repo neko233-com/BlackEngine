@@ -1,0 +1,164 @@
+import gui;
+import "FullBody.wang" as body;
+import "../../../packages/skinned-mesh/src/SkinnedMeshRenderer.wang" as gpu;
+import "../../../src/render/SkinUpload.wang" as staging;
+import "BodyShader.wang" as shader;
+import "../../../packages/wang-gltf/src/SkinPose.wang" as skin;
+import "Combat.wang" as game;
+@Version("1")
+
+pub class Placement {
+    x:float64; z:float64; dx:float64; dz:float64; hurt:float64;
+
+    pub fn Move(x:float64,z:float64,dx:int64,dz:int64,hurt:int64,duration:int64) {
+        self.x=x; self.z=z;
+        // Integer lock-on rounds the direction. Normalize here so it never
+        // scales the model or the blade, even with coincident positions.
+        let d=Math.Sqrt((dx*dx+dz*dz) as float64);
+        if (d>0.0) {
+            self.dx=(dx as float64)/d;
+            self.dz=(dz as float64)/d;
+        }
+        let t=(hurt as float64)/(duration as float64);
+        self.hurt=t*t;
+    }
+}
+
+pub class Pair {
+    actors:body.Cast; mesh:gpu.Renderer; split:List<gpu.Renderer>;
+    hero:Placement; foe:Placement;
+    // Draw controls never touch either advancing actor. The camera, HUD
+    // and gameplay remain identical on every comparison.
+    mode:int64;
+    comparison:List<skin.Pose>;
+
+    pub fn RememberOutgoing() {
+        Assert(self.comparison.Len()==0 && self.actors.hero.weight==1.0);
+        let h=self.actors.hero;
+        let p=skin.New(self.actors.asset);
+        Assert(p.Sample(self.actors.asset,h.ctrl.current as int32,h.seconds,1.0));
+        self.comparison.Push(p);
+    }
+
+    pub fn SelectDiagnostic(mode:int64) {
+        Assert(mode>=0 && mode<=12);
+        if (mode==5 && self.split.Len()==0) {
+            let a=self.actors.asset;
+            let limited=gpu.WithShader(a,staging.TryPrepare(a,12),2,shader.Vertex(),shader.Fragment());
+            Assert(limited.PartCount()>1);
+            Io.Println("body_palette default_draws={self.mesh.PartCount()} limited_draws={limited.PartCount()} limit=12");
+            self.split.Push(limited);
+        }
+        if (mode>=10 && self.split.Len()==1) {
+            let a=self.actors.asset;
+            let data=staging.TryPrepare(a,60);
+            let invalid=gpu.TryCreate(a,data,1,"#version 120\n"+r#"void main(){gl_Position=gl_Vertex;}"#,
+                "#version 120\n"+r#"void main(){gl_FragColor=vec4(1.);}"#);
+            Assert(!invalid.ok && invalid.items.Len()==0 && invalid.error=="missing joint palette");
+            let standard=gpu.New(a,data,1);
+            Assert(standard.Stage(self.actors.hero.pose)==1);
+            Assert(standard.Stage(self.actors.foe.pose)== -1);
+            standard.Finish();
+            self.split.Push(standard);
+            Io.Println("body_standard missing_palette=rejected slots=1 overflow=rejected");
+        }
+        if (mode==8 || mode==9) {
+            let hero=self.actors.hero;
+            let p=self.comparison.Get(0);
+            if (mode==8) {
+                // The measured start must be exactly the pose that Animator
+                // captured on the preceding switch, including legs and root.
+                var j:int32=0;
+                while (j<p.local.Len()) {
+                    Assert(Math.Abs(p.local.Get(j)-hero.pose.held.Get(j))<0.000001);
+                    j+=1;
+                }
+            } else {
+                Assert(p.Sample(self.actors.asset,hero.ctrl.current as int32,hero.seconds,1.0));
+            }
+        }
+        self.mode=mode;
+    }
+
+    pub fn Dispose(v:gui.Ui) {
+        var i:int32=0;
+        while (i<self.split.Len()) {
+            let renderer=self.split.Get(i);
+            Assert(renderer.DisposeFor(v));
+            i+=1;
+        }
+        Assert(self.mesh.DisposeFor(v));
+    }
+
+    pub fn Place(s:game.State,x:float64,z:float64,ex:float64,ez:float64) {
+        self.hero.Move(x,z,s.faceX,s.faceZ,s.hurt,15);
+        self.foe.Move(ex,ez,s.efaceX,s.efaceZ,s.enemyHurt,12);
+    }
+
+    fn Pass(mesh:gpu.Renderer,p:Placement,slot:int32,team:float64,shadow:bool,mode:int64) {
+        var cast=0.0;
+        if (shadow) { cast=1.0; }
+        if (self.mode==7) { mesh.Begin(); }
+        gui.mesh_uniform(mesh.program,"style",team,p.hurt,cast,mode as float64);
+        mesh.Draw(slot,p.x,p.z,p.dx,p.dz,!shadow && mode!=3,shadow);
+        if (self.mode==7) { mesh.End(); }
+    }
+
+    pub fn Draw() {
+        let h=self.hero; let f=self.foe;
+        let a=self.actors;
+        var mesh=self.mesh;
+        if (self.mode==5) { mesh=self.split.Get(0); }
+        var hero=a.hero.pose;
+        if (self.mode==8 || self.mode==9) { hero=self.comparison.Get(0); }
+        let player=mesh.Stage(hero);
+        let enemy=mesh.Stage(a.foe.pose);
+        Assert(player==1 && enemy==2);
+        if (self.mode!=7) { mesh.Begin(); }
+        if (self.mode!=3) {
+            var shadow=player;
+            if (self.mode==4) { shadow=0; }
+            self.Pass(mesh,h,shadow,0.0,true,0);
+        }
+        self.Pass(mesh,f,enemy,1.0,true,0);
+        if (self.mode>=10) {
+            mesh.End();
+            let standard=self.split.Get(1);
+            var slot=standard.Stage(hero);
+            Assert(slot==1);
+            if (self.mode==11) { slot=0; }
+            standard.Begin();
+            standard.Draw(slot,h.x,h.z,h.dx,h.dz,self.mode!=12,false);
+            standard.Finish();
+            mesh.Begin();
+        } else {
+            var visual:int64=0;
+            var slot=player;
+            if (self.mode==1) { slot=0; }
+            if (self.mode==2) { visual=2; }
+            if (self.mode==6) { visual=3; }
+            self.Pass(mesh,h,slot,0.0,false,visual);
+        }
+        self.Pass(mesh,f,enemy,1.0,false,0);
+        mesh.Finish();
+    }
+}
+
+pub class Ready {
+    actors:body.Cast; upload:staging.Prepared;
+}
+
+pub fn Prepare(data:bytes)->Ready {
+    let actors=body.Decode(data);
+    let upload=staging.TryPrepare(actors.asset,60);
+    if (!upload.ok) { Panic("ChronoArena character/duelist "+upload.error); }
+    return new Ready {actors:actors,upload:upload};
+}
+
+pub fn Upload(ready:Ready)->gpu.Renderer {
+    return gpu.WithShader(ready.actors.asset,ready.upload,2,shader.Vertex(),shader.Fragment());
+}
+
+pub fn PlacementAt(direction:float64)->Placement {
+    return new Placement {x:0.0,z:0.0,dx:direction,dz:0.0,hurt:0.0};
+}

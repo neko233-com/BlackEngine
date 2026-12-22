@@ -1,0 +1,155 @@
+// BTX1 and BTX2 share a 12-byte header. Each layer is straight RGBA8,
+// top row first. Inputs arrive as bounded snapshots in declared slice order.
+import "../core/PngDecode.wang" as png;
+import binary;
+import jsonwire;
+@Version("1")
+
+fn Bad(message:string)->png.Image{
+    return new png.Image{ok:false,error:message,width:0,height:0,data:Bytes.New(0)};
+}
+
+fn Text(scan:jsonwire.Scan,i:int32)->string{
+    let token=scan.tokens.Get(i);
+    let value=jsonwire.decode_string_window(scan.data,token.start,token.end-token.start,12290,2048);
+    if(!value.ok){return "";}
+    return value.data.AsString();
+}
+
+fn Digit(c:int32)->int32{
+    if(c>=48 && c<=57){return c-48;}
+    if(c>=65 && c<=70){return c-55;}
+    if(c>=97 && c<=102){return c-87;}
+    return -1;
+}
+
+// Decode literal keys, including '.' and '['. Json.Get treats these as paths.
+fn Palette(raw:bytes,budget:int32)->png.Image{
+    // A leading UTF-8 BOM is accepted by the legacy source decoder.
+    var start:int32=0;
+    if(raw.Len()>=3 && raw[0]==239 && raw[1]==187 && raw[2]==191){start=3;}
+    // 2048 rows plus separators and up to 94 four-token palette entries.
+    let s=jsonwire.scan_window(raw,start,raw.Len()-start,33554432,4,4608);
+    if(!s.ok){return Bad("Invalid palette JSON: "+s.code);}
+    if(s.tokens.Get(0).kind!="object_start"){return Bad("Expected be.texture/1 object");}
+    let rows:List<bytes> = List.New();
+    let known=Bytes.New(128);
+    let rgba=Bytes.New(512);
+    var format=false;var palette=false;var pixels=false;
+    var width:int32=0;
+    var i:int32=1;
+    while(s.tokens.Get(i).kind=="key"){
+        let field=Text(s,i);
+        i+=2; // key, colon
+        let kind=s.tokens.Get(i).kind;
+        if(field=="format" && !format && kind=="string" && Text(s,i)=="be.texture/1"){format=true;}
+        else if(field=="palette" && !palette && kind=="object_start"){
+            palette=true;i+=1;
+            while(s.tokens.Get(i).kind=="key"){
+                let key=Text(s,i).AsBytes();
+                i+=2;
+                if(key.Len()!=1 || key[0]<33 || key[0]>126 || known[key[0]]!=0 ||
+                    s.tokens.Get(i).kind!="string"){return Bad("Expected unique visible ASCII palette key");}
+                let code=key[0];
+                let color=Text(s,i).AsBytes();
+                if(color.Len()!=8){return Bad("Expected RRGGBBAA");}
+                for j in 0..4{
+                    let hi=Digit(color[j*2]);let lo=Digit(color[j*2+1]);
+                    if(hi<0 || lo<0){return Bad("Expected RRGGBBAA");}
+                    rgba[code*4+j]=hi*16+lo;
+                }
+                known[code]=1;i+=1;
+                if(s.tokens.Get(i).kind=="comma"){i+=1;}
+            }
+            if(s.tokens.Get(i).kind!="object_end"){return Bad("Expected palette object");}
+        }else if(field=="rows" && !pixels && kind=="array_start"){
+            pixels=true;i+=1;
+            while(s.tokens.Get(i).kind=="string"){
+                let row=Text(s,i).AsBytes();
+                if(rows.Len()==0){width=row.Len();}
+                if(width<1 || width>2048 || row.Len()!=width || rows.Len()>=2048 ||
+                    width*(rows.Len()+1)>budget){return Bad("Inconsistent texture row or dimensions outside budget");}
+                rows.Push(row);i+=1;
+                if(s.tokens.Get(i).kind=="comma"){i+=1;}
+            }
+            if(s.tokens.Get(i).kind!="array_end"){return Bad("Expected string rows");}
+        }else{return Bad("Expected be.texture/1 palette and rows");}
+        i+=1;
+        if(s.tokens.Get(i).kind=="comma"){i+=1;}
+    }
+    if(!format || !palette || !pixels || rows.Len()==0){return Bad("Expected be.texture/1 palette and rows");}
+    let out=Bytes.New(width*rows.Len()*4);
+    var at:int32=0;
+    for y in 0..rows.Len(){
+        let row=rows.Get(y);
+        for x in 0..width{
+            let code=row[x];
+            if(code>=128 || known[code]==0){return Bad("Undefined palette character");}
+            let p=code*4;
+            out[at]=rgba[p];out[at+1]=rgba[p+1];out[at+2]=rgba[p+2];out[at+3]=rgba[p+3];
+            at+=4;
+        }
+    }
+    return new png.Image{ok:true,error:"",width:width,height:rows.Len(),data:out};
+}
+
+fn Decode(raw:bytes,image:bool,budget:int32)->png.Image{
+    if(raw.Len()<1 || raw.Len()>33554432){return Bad("Texture source outside 32 MiB limit");}
+    if(!image){return Palette(raw,budget);}
+    // The core reader supports color-key alpha. The player import contract
+    // accepts only static RGB/RGBA without a color key or animation chunks.
+    if(raw.Len()<33 || binary.read_be(raw,16,4)>2048 || binary.read_be(raw,20,4)>2048){
+        return Bad("Dimensions must be 1..2048");
+    }
+    var pos:int32=8;var chunks:int32=0;
+    while(raw.Len()-pos>=12){
+        let length=binary.read_be(raw,pos,4);
+        if(length>raw.Len()-pos-12){return Bad("PNG chunk length");}
+        let tag=binary.read_be(raw,pos+4,4);
+        if(tag==0x74524e53 || tag==0x6163544c || tag==0x6663544c || tag==0x66644154){
+            return Bad("Unsupported PNG chunk");
+        }
+        if(tag==0x49444154){chunks+=1;if(chunks>65536){return Bad("Too many IDAT chunks");}}
+        pos+=12+(length as int32);
+    }
+    return png.Decode(raw,budget);
+}
+
+pub class Builder{
+    depth:int32; count:int32; width:int32; height:int32; data:bytes; error:string;
+
+    fn Fail(reason:string)->bool{
+        self.data=Bytes.New(0);self.error=reason;return false;
+    }
+
+    pub fn Append(raw:bytes,image:bool)->bool{
+        if(self.error!=""){return false;}
+        if(self.depth<1 || self.depth>64 || self.count>=self.depth){return self.Fail("Invalid texture layer count");}
+        let pixels=Decode(raw,image,4194304/self.depth);
+        if(!pixels.ok){return self.Fail(pixels.error);}
+        let n=pixels.data.Len();
+        if(self.count==0){
+            self.width=pixels.width;self.height=pixels.height;
+            self.data=Bytes.New(12+n*self.depth);
+            if(self.depth==1){
+                binary.write_be(self.data,0,4,0x42545831);
+                binary.write_le(self.data,4,4,self.width);binary.write_le(self.data,8,4,self.height);
+            }else{
+                binary.write_be(self.data,0,4,0x42545832);
+                binary.write_le(self.data,4,2,self.width);binary.write_le(self.data,6,2,self.height);
+                binary.write_le(self.data,8,4,self.depth);
+            }
+        }else if(self.width!=pixels.width || self.height!=pixels.height){
+            return self.Fail("Texture layer dimensions differ");
+        }
+        if(!binary.copy(self.data,12+n*self.count,pixels.data,0,n)){return self.Fail("Texture copy failed");}
+        self.count+=1;
+        return true;
+    }
+
+    pub fn Complete()->bool{return self.error=="" && self.count==self.depth && self.data.Len()>12;}
+}
+
+pub fn Start(depth:int32)->Builder{
+    return new Builder{depth:depth,count:0,width:0,height:0,data:Bytes.New(0),error:""};
+}

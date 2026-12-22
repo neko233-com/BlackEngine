@@ -1,7 +1,13 @@
 #requires -Version 7.5
 param([Parameter(Mandatory)][string]$Project,[switch]$NoLaunch,
-      [ValidateSet('wgl','d3d12')][string]$GraphicsBackend='wgl')
+      [ValidateSet('wgl','d3d12')][string]$GraphicsBackend='wgl',
+      [ValidateSet('default','disabled','low','medium','high')][string]$StripLevel='default')
 $ErrorActionPreference='Stop'
+$moduleOptions=@{}
+if ($PSBoundParameters.ContainsKey('StripLevel')) {
+    if (!$NoLaunch) { throw 'StripLevel requires a build without launching the preview' }
+    $moduleOptions.StripLevel=$StripLevel
+}
 $GraphicsBackend=$GraphicsBackend.ToLowerInvariant()
 . "$PSScriptRoot/preview-backend.ps1"
 $folder=Get-Item -LiteralPath $Project -Force
@@ -21,7 +27,7 @@ try {
     $id=(& "$PSScriptRoot/../player-identity.ps1" -Project $Project -RequireGraph).applicationId
     "graphics=$GraphicsBackend"
     # Never follow old output links when writing an EXE, installer or LNK.
-    & "$PSScriptRoot/../player.ps1" windows -Project $Project -OutDir $temp -GraphicsBackend $GraphicsBackend
+    & "$PSScriptRoot/../player.ps1" windows -Project $Project -OutDir $temp -GraphicsBackend $GraphicsBackend @moduleOptions
     if ($LASTEXITCODE -or ![IO.File]::Exists("$temp/evidence/game.json")) { throw 'Windows game verification failed' }
     $shell=New-Object -ComObject WScript.Shell
     $shortcut=$shell.CreateShortcut("$temp/Play Game.lnk")

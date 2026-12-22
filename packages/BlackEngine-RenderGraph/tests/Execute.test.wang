@@ -1,0 +1,78 @@
+import "../src/RenderGraph.wang" as rg;
+@Version("1")
+
+class Recorder implements rg.Renderer {
+    trace:string; stop:string;
+    fn Acquire(slot:int32,format:string,w:int32,h:int32)->bool{
+        self.trace+="+"+ToString(slot);
+        AssertEq(w,8);AssertEq(h,4);
+        return format!=self.stop;
+    }
+    fn Pass(plan:rg.Plan,index:int32)->bool{
+        let name=plan.order.Get(index);
+        self.trace+=name;
+        if(name=="Mix"){
+            AssertEq(plan.Inputs(index),1);
+            AssertEq(plan.WriteName(index,0),"screen");
+            AssertEq(plan.ReadSlot(index,0),0);
+            AssertEq(plan.WriteSlot(index,0),1);
+        }
+        return self.stop!=name;
+    }
+    fn Release(slot:int32){self.trace+="-"+ToString(slot);}
+}
+fn Scene()->rg.Plan{
+    let g=rg.New();
+    Assert(g.Target("lighting","rgba16f",8,4));
+    Assert(g.Target("screen","rgba8",8,4));
+    Assert(g.Pass("Light",false));Assert(g.Write("Light","lighting"));
+    Assert(g.Pass("Mix",false));Assert(g.Read("Mix","lighting"));Assert(g.Write("Mix","screen"));
+    Assert(g.Pass("Present",true));Assert(g.Read("Present","screen"));
+    return rg.Compile(g,384);
+}
+@Test
+fn FailedAllocationReleasesOnlySuccessfulAcquisitions(){
+    let host=new Recorder{trace:"",stop:"rgba8"};
+    let p=Scene();Assert(p.ok);
+    Assert(!p.Execute(host));AssertEq(p.executionError,"acquire: 1");
+    AssertEq(host.trace,"+0+1-0");
+}
+@Test
+fn AFailedPassStopsSubmissionAndCanRetry(){
+    let p=Scene();let host=new Recorder{trace:"",stop:"Mix"};
+    Assert(!p.Execute(host));AssertEq(p.executionError,"pass: Mix");
+    AssertEq(host.trace,"+0+1LightMix-1-0");
+    host.trace="";host.stop="";
+    Assert(p.Execute(host));AssertEq(p.executionError,"");
+    AssertEq(host.trace,"+0+1LightMixPresent-1-0");
+}
+@Test
+fn IncompatibleFormatsNeverAliasAndExportsStayPinned(){
+    let g=rg.New();
+    Assert(g.Target("a","rgba8",8,4));Assert(g.Target("b","rgba8",8,4));
+    Assert(g.Target("c","srgb8a8",8,4));Assert(g.Target("d","rgba8",8,4));
+    Assert(g.Pass("a",false));Assert(g.Write("a","a"));Assert(g.Export("a"));
+    Assert(g.Pass("b",false));Assert(g.Write("b","b"));Assert(g.Read("b","a"));
+    Assert(g.Pass("c",false));Assert(g.Write("c","c"));Assert(g.Read("c","b"));
+    Assert(g.Pass("d",true));Assert(g.Write("d","d"));Assert(g.Read("d","c"));
+    let p=rg.Compile(g,384);Assert(p.ok);
+    AssertEq(p.slotCount,3);AssertEq(p.Physical("b"),p.Physical("d"));
+    Assert(p.Physical("a")!=p.Physical("d"));Assert(p.Physical("a")!=p.Physical("c"));
+}
+@Test
+fn ValidateSlotCapabilitiesBeforeReplacingAPlan(){
+    let g=rg.New();Assert(g.Target("surface","rg16f",9,7));Assert(g.Pass("emit",true));Assert(g.Write("emit","surface"));
+    let p=rg.Compile(g,252);Assert(p.ok);
+    AssertEq(p.Format(0),"rg16f");AssertEq(p.Width(0),9);AssertEq(p.Height(0),7);
+    AssertEq(p.Format(-1),"");AssertEq(p.Width(1),0);AssertEq(p.Height(1),0);
+}
+@Test
+fn ExternalHistoryMustMatchBeforeRendering(){
+    let g=rg.New();
+    Assert(g.Import("last","rgba16f",640,360) && g.Pass("result",true) && g.Read("result","last"));
+    let p=rg.Compile(g,0);Assert(p.ok);
+    Assert(p.AcceptsImport("last","rgba16f",640,360));
+    Assert(!p.AcceptsImport("last","rgba8",640,360));
+    Assert(!p.AcceptsImport("last","rgba16f",641,360));
+    Assert(!p.AcceptsImport("invalid","rgba16f",640,360));
+}

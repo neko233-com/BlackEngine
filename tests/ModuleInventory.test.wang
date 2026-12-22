@@ -1,0 +1,367 @@
+import "../src/tools/ModuleInventory.wang" as inventory;
+import "../src/tools/ModulePolicy.wang" as policy;
+import "../src/runtime/ModuleEvidence.wang" as evidence;
+import "../src/runtime/WbcModules.wang" as wbc;
+@Version("1")
+
+// Portable-1 fields used by the inventory. Like examples/duo, Duo imports
+// gameplay, while only the Windows host knows to import Duo itself.
+fn Local(file:string)->string {
+    return r#"{"kind":"local","root":".","file":"#+policy.Quote(file)+"}";
+}
+
+fn Import(file:string)->string {
+    return r#"{"target":"#+Local(file)+"}";
+}
+
+fn Row(file:string,imports:string)->string {
+    return r#"{"identity":"#+Local(file)+r#","imports":["#+imports+"]}";
+}
+
+fn Graph(platform:string,managed:bool)->string {
+    let root="src/BeGameModules_"+platform+".wang";
+    let game="src/project/gameplay.wang";
+    let duo="src/project/Duo.wang";
+    let power="src/project/combat/Power.wang";
+    var roots=Import(game);
+    if (platform=="windows") { roots+=","+Import(duo); }
+    // Init starts at host roots. Once selected, each module must also
+    // appear directly in the generated entry, even if reached indirectly.
+    if (managed) { roots+=","+Import(power); }
+    var rows=Row(root,roots)+","+Row(game,Import(power));
+    if (platform=="windows") { rows+=","+Row(duo,Import(game)); }
+    rows+=","+Row(power,"");
+    return r#"{"format":"wang-package-graph/portable-1","ok":true,"graph":{"entry":"#+
+        Local(root)+r#","modules":["#+rows+"]}}";
+}
+
+fn Draft()->string {
+    let s=policy.ReadProject("","src/gameplay.wang","windows","",true);
+    Assert(s.ok && !s.managed && s.files.Len()==2);
+    let graph=inventory.Inspect(s,Graph("windows",false));
+    AssertEq(graph.error,"");
+    let draft=inventory.Draft(s,graph);
+    Assert(draft!="");
+    return draft;
+}
+
+@Test
+fn DraftMapsLocalImportsAndWindowsHostRoot() {
+    let draft=Draft();
+    let windows=policy.ReadProject(draft,"src/gameplay.wang","windows","high",true);
+    AssertEq(windows.error,"");
+    Assert(windows.files.Len()==3 && windows.reasons.Get(1)=="entry");
+    AssertEq(windows.graph.defs.Get(0).references.Join(","),"combat.Power");
+    AssertEq(windows.graph.defs.Get(1).references.Join(","),"gameplay");
+    AssertEq(windows.graph.defs.Get(2).root,"src/combat/Power.wang");
+    let compiled=inventory.Inspect(windows,Graph("windows",true));
+    Assert(compiled.ok && compiled.modules.Len()==4 && compiled.edges.Len()==5);
+    AssertEq(inventory.Draft(windows,compiled),"");
+    let web=policy.Read(draft,"src/gameplay.wang","web","");
+    Assert(web.ok && web.level=="disabled" && web.files.Len()==2);
+    Assert(web.excluded.Get(0)=="Duo" && web.reasons.Get(1)=="platform");
+    Assert(web.EntrySource().IndexOf("Duo.wang")== -1);
+    Assert(inventory.Inspect(web,Graph("web",true)).ok);
+}
+
+@Test
+fn RejectOmittedRootAndUndeclaredSourceEdge() {
+    let draft=Draft();
+    let game="src/gameplay.wang";
+    let omitted=draft.Replace("src/Duo.wang","src/Other.wang");
+    let missing=policy.ReadProject(omitted,game,"windows","",true);
+    Assert(!missing.ok && missing.error.IndexOf("omits")>=0);
+    let windows=policy.ReadProject(draft,game,"windows","",true);
+    let indirect=inventory.Inspect(windows,Graph("windows",false));
+    AssertEq(indirect.error,"selected module missing: src/project/combat/Power.wang");
+    // Keep both nodes in the plan. Their existence does not declare an edge.
+    let broken=draft.Replace(r#""references":["combat.Power"]"#,r#""references":[]"#);
+    let web=policy.Read(broken,game,"web","");
+    Assert(web.ok && web.files.Len()==2);
+    AssertEq(inventory.Inspect(web,Graph("web",true)).error,"undeclared import: gameplay -> combat.Power");
+    let stripped=policy.Read(broken,game,"web","high");
+    Assert(stripped.ok && stripped.files.Len()==1);
+    AssertEq(inventory.Inspect(stripped,Graph("web",true)).error,"excluded module imported: combat.Power");
+}
+
+@Test
+fn RejectWrongRootMissingRowAndAmbiguousDraft() {
+    let s=policy.Read("","src/gameplay.wang","web","");
+    Assert(!inventory.Inspect(s,Graph("windows",false)).ok);
+    let graph=Graph("web",false);
+    let power="src/project/combat/Power.wang";
+    let missing=graph.Replace(","+Row(power,""),"");
+    AssertEq(inventory.Inspect(s,missing).error,"unresolved compiler edge: src/project/gameplay.wang>"+power);
+    let alias=Row("src/project/combat.Power.wang","");
+    let collision=graph.Replace(Row(power,""),Row(power,"")+","+alias);
+    let audit=inventory.Inspect(s,collision);
+    Assert(audit.ok);
+    AssertEq(inventory.Draft(s,audit),"");
+}
+
+// In-memory WBC report at the graph/receipt boundary. The binary and pack
+// readers have their own real build-lib fixtures in ModuleEvidence.test.
+fn WebEvidence()->evidence.Evidence {
+    let modules:List<string> = List.New();
+    modules.Push("src/BeGameModules_web.wang");
+    modules.Push("src/project/combat/Power.wang");
+    modules.Push("src/project/gameplay.wang");
+    let report=new wbc.Report {ok:true,error:"",abi:1,target:"server",modules:modules,
+        entry:"src/BeGameModules_web.wang",edges:List.New(),methods:3,globalInit:false,
+        globalsHash:inventory.Digest("globals"),declarations:0,unresolved:0,unresolvedMethods:List.New(),
+        nativeSlab:false,source:false,sha256:inventory.Digest("program"),metadataHash:inventory.Digest("types")};
+    return new evidence.Evidence {ok:true,error:"",report:report,packageName:"be-org-example-arena",
+        version:"1.0.0",complete:true,blocked:""};
+}
+
+@Test
+fn VerifyInventoryAgainstImageAndPlan() {
+    let web=policy.Read(Draft(),"src/gameplay.wang","web","high");
+    let audit=inventory.Inspect(web,Graph("web",true));
+    let image=WebEvidence();
+    // The compiler may reorder modules. Membership is the invariant.
+    AssertEq(audit.Match(image),"");
+    let receipt=inventory.Manifest(web,"org.example.arena","1",audit,image);
+    Assert(receipt!="");
+    AssertEq(inventory.Verify(image,receipt),"");
+    AssertEq(inventory.Manifest(web,"org.example.other","1",audit,image),"");
+    let edited=receipt.Replace(r#""level":"high""#,r#""level":"low""#);
+    AssertEq(inventory.Verify(image,edited),"inventory checksum mismatch");
+    let changed=WebEvidence();
+    changed.version="1.0.1";
+    AssertEq(inventory.Verify(changed,receipt),"inventory does not match archive");
+    changed.report.modules.Set(1,"src/project/Duo.wang");
+    AssertEq(audit.Match(changed),"unexpected WBC module: src/project/Duo.wang");
+    AssertEq(inventory.Manifest(web,"org.example.arena","1",audit,changed),"");
+}
+
+@Test
+fn RefuseMixingSelectionAndAudit() {
+    let draft=Draft();
+    let plan=policy.Read(draft,"src/gameplay.wang","web","");
+    let audit=inventory.Inspect(plan,Graph("web",true));
+    let image=WebEvidence();
+    let broken=draft.Replace(r#""references":["combat.Power"]"#,r#""references":[]"#);
+    let trimmed=policy.Read(broken,"src/gameplay.wang","web","high");
+    Assert(trimmed.ok && trimmed.files.Len()==1);
+    AssertEq(inventory.Manifest(trimmed,"org.example.arena","1",audit,image),"");
+    // Disabled keeps both files. The new policy no longer permits gameplay
+    // to import Power, although its public selection summary is identical.
+    let other=policy.Read(broken,"src/gameplay.wang","web","");
+    Assert(other.ok && other.Summary()==plan.Summary());
+    Assert(!inventory.Inspect(other,Graph("web",true)).ok);
+    AssertEq(inventory.Manifest(other,"org.example.arena","1",audit,image),"");
+    let unmanaged=policy.Read("","src/gameplay.wang","web","");
+    let windows=policy.ReadProject("","src/gameplay.wang","windows","",true);
+    let original=inventory.Inspect(windows,Graph("windows",false));
+    AssertEq(inventory.Draft(unmanaged,original),"");
+}
+
+// Recompute the unkeyed corruption checksum to isolate file validation.
+fn Recheck(text:string)->string {
+    let marker=r#","inventorySha256":"#;
+    let body=text.Substr(0,text.IndexOf(marker));
+    return body+marker+policy.Quote(inventory.Digest(body))+"}";
+}
+
+@Test
+fn VerifiedDeclarationCountIsOptionalOnlyAtZero() {
+    let web=policy.Read(Draft(),"src/gameplay.wang","web","high");
+    let audit=inventory.Inspect(web,Graph("web",true));
+    let plain=WebEvidence();
+    let old=inventory.Manifest(web,"org.example.arena","1",audit,plain);
+    Assert(!old.Contains("declarations"));
+    AssertEq(inventory.Verify(plain,old),"");
+    let image=WebEvidence();
+    image.report.declarations=3;
+    let current=inventory.Manifest(web,"org.example.arena","1",audit,image);
+    Assert(current.Contains(r#""declarations":3"#));
+    AssertEq(inventory.Verify(image,current),"");
+    AssertEq(inventory.Verify(image,old),"inventory does not match archive");
+    let wrong=Recheck(current.Replace(r#""declarations":3"#,r#""declarations":2"#));
+    AssertEq(inventory.Verify(image,wrong),"inventory does not match archive");
+    AssertEq(evidence.Compatible(plain,image),"declarations_changed");
+}
+
+@Test
+fn RequireSelectedFilesEvenWithFreshInventoryDigest() {
+    let plan=policy.Read(Draft(),"src/gameplay.wang","web","high");
+    let image=WebEvidence();
+    let receipt=inventory.Manifest(plan,"org.example.arena","1",inventory.Inspect(plan,Graph("web",true)),image);
+    let files=r#""files":["src/gameplay.wang","src/combat/Power.wang"]"#;
+    Assert(receipt.IndexOf(files)>0);
+    Assert(inventory.Verify(image,Recheck(receipt.Replace(files,r#""files":["src/gameplay.wang"]"#)))!="");
+    Assert(inventory.Verify(image,Recheck(receipt.Replace(files,r#""files":["src/gameplay.wang","src/Duo.wang"]"#)))!="");
+    Assert(inventory.Verify(image,Recheck(receipt.Replace(files,r#""files":["src/gameplay.wang","src/gameplay.wang"]"#)))!="");
+    let missing=receipt.Replace(r#""src/BeGameModules_web.wang>src/project/combat/Power.wang","#,"");
+    AssertEq(inventory.Verify(image,Recheck(missing)),"missing entry import");
+    let bad=receipt.Replace("gameplay.wang>src/project/combat/Power.wang","gameplay.wang>src/project/Other.wang");
+    AssertEq(inventory.Verify(image,Recheck(bad)),"source import absent from archive");
+}
+
+fn WithFramework(graph:string)->string {
+    let file="src/project/combat/Power.wang";
+    let fw=r#"{"kind":"local","root":"vendor/Framework233-BlackEngine","file":"src/lib.wang"}"#;
+    let fs=r#"{"kind":"embedded","file":"fs.wang"}"#;
+    let first=Row(file,r#"{"target":"#+fw+"}");
+    let second=r#"{"identity":"#+fw+r#","imports":[{"target":"#+fs+"}]}";
+    let third=r#"{"identity":"#+fs+r#","imports":[]}"#;
+    return graph.Replace(Row(file,""),first+","+second+","+third);
+}
+
+@Test
+fn PlayerCatalogRootsAreExactAndExcludeTooling() {
+    let plan=policy.Read(Draft(),"src/gameplay.wang","web","high");
+    let graph=WithFramework(Graph("web",true)).Replace("vendor/Framework233-BlackEngine","vendor/BlackEngine-PostFX").Replace("src/lib.wang","src/PostFX.wang");
+    AssertEq(inventory.Inspect(plan,graph).error,"");
+    Assert(!inventory.Inspect(plan,graph.Replace("BlackEngine-PostFX","BlackEngine-postfx")).ok);
+    Assert(!inventory.Inspect(plan,graph.Replace("BlackEngine-PostFX","BlackEngine-IDE-Common")).ok);
+    Assert(!inventory.Inspect(plan,graph.Replace("BlackEngine-PostFX","BlackEngine-VFXGraph")).ok);
+    Assert(!inventory.Inspect(plan,graph.Replace("BlackEngine-PostFX","BlackEngine-Other")).ok);
+    let vegetation=graph.Replace("BlackEngine-PostFX","BlackEngine-Vegetation");
+    Assert(inventory.Inspect(plan,vegetation.Replace("PostFX.wang","Vegetation.wang")).ok);
+    Assert(!inventory.Inspect(plan,vegetation.Replace("PostFX.wang","GrassMesh.wang")).ok);
+    let occlusion=graph.Replace("BlackEngine-PostFX","BlackEngine-Occlusion");
+    Assert(inventory.Inspect(plan,occlusion.Replace("PostFX.wang","Occlusion.wang")).ok);
+    Assert(!inventory.Inspect(plan,occlusion.Replace("PostFX.wang","OcclusionGL.wang")).ok);
+    let vfx=graph.Replace("BlackEngine-PostFX","vfx");
+    Assert(inventory.Inspect(plan,vfx.Replace("PostFX.wang","Vfx.wang")).ok);
+    Assert(!inventory.Inspect(plan,vfx.Replace("PostFX.wang","VfxRender.wang")).ok);
+    let path="vendor/BlackEngine-PostFX/src/PostFX.wang";
+    let image=WebEvidence();
+    image.report.modules.Push(path);
+    image.report.modules.Push("fs.wang");
+    let audit=inventory.Inspect(plan,graph);
+    let receipt=inventory.Manifest(plan,"org.example.arena","1",audit,image);
+    AssertEq(inventory.Verify(image,receipt),"");
+    let file="src/project/combat/Power.wang";
+    let edge=file+">"+path;
+    let missing=graph.Replace(r#"{"target":{"kind":"local","root":"vendor/BlackEngine-PostFX","file":"src/PostFX.wang"}}"#,"");
+    Assert(!inventory.Inspect(plan,missing).ok);
+    var i:int32=0;
+    while (i<audit.edges.Len()) {
+        if (audit.edges.Get(i)==edge) { audit.edges.RemoveAt(i); break; }
+        i+=1;
+    }
+    let detached=inventory.Manifest(plan,"org.example.arena","1",audit,image);
+    Assert(inventory.Verify(image,detached)!="");
+}
+
+fn VendorId(name:string)->string {
+    let parts=name.Split("/");
+    return r#"{"kind":"local","root":"#+policy.Quote("vendor/"+parts.Get(1))+
+        r#","file":"#+policy.Quote("src/"+parts.Get(3))+"}";
+}
+
+fn VendorGraph(root:string,leaf:string,extra:string)->string {
+    let file="src/project/combat/Power.wang";
+    let first=Row(file,r#"{"target":"#+VendorId(root)+"}");
+    let importer=r#"{"identity":"#+VendorId(root)+r#","imports":["#;
+    var target=r#"{"target":"#+VendorId(leaf)+"}";
+    var others=r#"{"identity":"#+VendorId(leaf)+r#","imports":[]}"#;
+    if (extra!="") {
+        target+=r#",{"target":"#+VendorId(extra)+"}";
+        others+=r#",{"identity":"#+VendorId(extra)+r#","imports":[]}"#;
+    }
+    return Graph("web",true).Replace(Row(file,""),first+","+importer+target+"]},"+others);
+}
+
+@Test
+fn PlayerVendorEdgesBindOnlyReviewedParentsAndChildren() {
+    let plan=policy.Read(Draft(),"src/gameplay.wang","web","high");
+    let srp="vendor/BlackEngine-SRP/src/ScriptablePipeline.wang";
+    let render="vendor/BlackEngine-RenderGraph/src/RenderGraph.wang";
+    let graph="vendor/BlackEngine-VFXGraph/src/VFXGraph.wang";
+    let vfx="vendor/vfx/src/Vfx.wang";
+    let file="vendor/BlackEngine-VFXGraph/src/GraphFile.wang";
+    let live="vendor/BlackEngine-Live2D/src/Live2D.wang";
+    let doc="vendor/BlackEngine-Live2D/src/Document.wang";
+    let apv="vendor/BlackEngine-APV/src/ProbeVolume.wang";
+    AssertEq(inventory.Inspect(plan,VendorGraph(srp,render,"")).error,"");
+    AssertEq(inventory.Inspect(plan,VendorGraph(live,doc,"")).error,"");
+    Assert(!inventory.Inspect(plan,VendorGraph(srp,vfx,"")).ok);
+    Assert(!inventory.Inspect(plan,VendorGraph(apv,doc,"")).ok);
+    Assert(!inventory.Inspect(plan,VendorGraph(doc,live,"")).ok);
+    Assert(!inventory.Inspect(plan,VendorGraph(graph,vfx,"")).ok);
+    Assert(!inventory.Inspect(plan,VendorGraph(graph,file,"")).ok);
+    Assert(!inventory.Inspect(plan,VendorGraph(graph,vfx,file.Replace("GraphFile","Extra"))).ok);
+    let audit=inventory.Inspect(plan,VendorGraph(graph,vfx,file));
+    AssertEq(audit.error,"");
+    let image=WebEvidence();
+    image.report.modules.Push(graph);
+    image.report.modules.Push(vfx);
+    image.report.modules.Push(file);
+    let receipt=inventory.Manifest(plan,"org.example.arena","1",audit,image);
+    AssertEq(inventory.Verify(image,receipt),"");
+    let project="src/project/combat/Power.wang";
+    let indirect=receipt.Replace(graph+">"+vfx,project+">"+vfx);
+    Assert(inventory.Verify(image,Recheck(indirect))!="");
+    let exposed=receipt.Replace(graph+">"+file,project+">"+file);
+    Assert(inventory.Verify(image,Recheck(exposed))!="");
+    let detached=receipt.Replace(project+">"+graph,vfx+">"+graph);
+    Assert(inventory.Verify(image,Recheck(detached))!="");
+}
+
+@Test
+fn AllowTransitiveDependenciesAndNonProjectModules() {
+    let image=WebEvidence();
+    image.report.modules.Push("vendor/Framework233-BlackEngine/src/lib.wang");
+    image.report.modules.Push("fs.wang");
+    let auto=policy.Read("","src/gameplay.wang","web","");
+    let graph=inventory.Inspect(auto,WithFramework(Graph("web",false)));
+    AssertEq(graph.error,"");
+    let receipt=inventory.Manifest(auto,"org.example.arena","1",graph,image);
+    AssertEq(inventory.Verify(image,receipt),"");
+    let managed=policy.Read(inventory.Draft(auto,graph),"src/gameplay.wang","web","high");
+    Assert(managed.ok && managed.files.Len()==2);
+    let staged=inventory.Inspect(managed,WithFramework(Graph("web",true)));
+    AssertEq(staged.error,"");
+    AssertEq(inventory.Verify(image,inventory.Manifest(managed,"org.example.arena","1",staged,image)),"");
+}
+
+@Test
+fn VerifyWindowsUnmanagedDuoRoot() {
+    let image=WebEvidence();
+    image.report.entry="src/BeGameModules_windows.wang";
+    image.report.modules.Set(0,image.report.entry);
+    image.report.modules.Push("src/project/Duo.wang");
+    let plan=policy.ReadProject("","src/gameplay.wang","windows","",true);
+    let graph=inventory.Inspect(plan,Graph("windows",false));
+    let receipt=inventory.Manifest(plan,"org.example.arena","1",graph,image);
+    AssertEq(inventory.Verify(image,receipt),"");
+}
+
+@Test
+fn MatchWebPlayerToSelectedModulesAndActualGame() {
+    let plan=policy.Read(Draft(),"src/gameplay.wang","web","high");
+    let receipt=inventory.Manifest(plan,"org.example.arena","3",inventory.Inspect(plan,Graph("web",true)),WebEvidence());
+    let digest=policy.Field(Json.Parse(receipt),"inventorySha256");
+    let wasm=inventory.Digest("game");
+    let html="<canvas data-application-id=\"org.example.arena\" data-game=\""+wasm+
+        "\" data-app-version=\"1.0.0\" data-app-build=\"3\" data-modules=\""+digest+"\"></canvas>";
+    AssertEq(inventory.WebBinding(receipt,html,wasm),"");
+    AssertEq(inventory.WebBinding(receipt,html.Replace(digest,inventory.Digest("stale")),wasm),"Web module inventory mismatch");
+    AssertEq(inventory.WebBinding(receipt,html,inventory.Digest("other")),"Web gameplay.wasm mismatch");
+    AssertEq(inventory.WebBinding(receipt,html.Replace("org.example.arena","org.example.other"),wasm),"Web player identity differs from module inventory");
+    AssertEq(inventory.WebBinding(receipt,html.Replace("data-app-build=\"3\"","data-app-build=\"1\""),wasm),"Web player identity differs from module inventory");
+    Assert(inventory.WebBinding(receipt,html.Replace("<canvas ","<canvas data-modules=\"one\" "),wasm)!="");
+    Assert(inventory.WebBinding(receipt,html.Replace("data-modules","data-original-modules"),wasm)!="");
+    Assert(inventory.WebBinding(receipt,html+html,wasm)!="");
+}
+
+@Test
+fn BuildIdentityIsMandatoryButIndependentOfCandidateCompatibility() {
+    let web=policy.Read(Draft(),"src/gameplay.wang","web","high");
+    let audit=inventory.Inspect(web,Graph("web",true));
+    let image=WebEvidence();
+    let a=inventory.Manifest(web,"org.example.arena","1",audit,image);
+    let b=inventory.Manifest(web,"org.example.arena","9999",audit,image);
+    Assert(a!=b && inventory.Verify(image,a)=="" && inventory.Verify(image,b)=="");
+    AssertEq(inventory.Compatible(image,a,image,b),"");
+    AssertEq(inventory.Manifest(web,"org.example.arena","0",audit,image),"");
+    AssertEq(inventory.Manifest(web,"org.example.arena","01",audit,image),"");
+    AssertEq(inventory.Manifest(web,"org.example.arena","10000",audit,image),"");
+    AssertEq(inventory.Verify(image,a.Replace(r#","build":1"#,"")),"missing player build");
+    AssertEq(inventory.Verify(image,a.Replace(r#""build":1"#,r#""build":"1""#)),"invalid player build");
+    AssertEq(inventory.Verify(image,a.Replace(r#""build":1"#,r#""build":2"#)),"inventory checksum mismatch");
+}

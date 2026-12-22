@@ -25,18 +25,18 @@ try {
     # The first world burst starts inside the demo3d deck. Identical Canvas
     # settings project it 23 pixels below center, in front of all geometry.
     $ref=[IO.Directory]::CreateDirectory("$work/reference").FullName
-    Copy-Item -LiteralPath "$root/src/particles/Vfx.wang","$root/src/particles/PlayerEmitter.wang" -Destination $ref
+    & "$root/tools/stage-vfx.ps1" -Stage $ref
     @'
-import "PlayerEmitter.wang" as fx;
-@version("1")
+import "src/particles/PlayerEmitter.wang" as fx;
+@Version("1")
 fn main() {
-    let e = fx.create(233, false, 24, 48, 48, 0, -230, 0, 16758861);
-    Io.Println(fx.hash(e));
+    let e = fx.Create(233, false, 24, 48, 48, 0, -230, 0, 16758861);
+    Io.Println(fx.Hash(e));
     var i: int64 = 0;
     while (i < 2200) {
-        i = fx.advance(e, 1);
+        i = fx.Advance(e, 1);
         Assert(i > 0);
-        Io.Println(fx.hash(e));
+        Io.Println(fx.Hash(e));
     }
 }
 '@ | Set-Content -LiteralPath "$ref/reference.wang" -Encoding utf8NoBOM

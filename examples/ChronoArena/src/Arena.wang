@@ -1,7 +1,18 @@
 // 3D meshes use Demo3D's column-major camera and cel ramp. World +Z points
 // towards the player. Interleaved XYZ/RGBA storage stays alive across frames.
 import gui;
+import "../../../templates/sources/demo3d/src/Anime3d.wang" as toon;
 import "../../../templates/sources/demo3d/src/Wmath.wang" as wm;
+import "../../../src/render/FixedTick.wang" as fixed;
+import "Combat.wang" as game;
+import "Melee.wang" as melee;
+import "Sash.wang" as sash;
+import "Framing.wang" as framing;
+import "CounterPose.wang" as counter;
+import "WeaponArm.wang" as weapon;
+import "BodyView.wang" as body;
+import "DuelWall.wang" as wall;
+
 @Version("1")
 
 let TAU: float64 = 6.283185307179586;
@@ -10,13 +21,6 @@ fn Gl(key: string) -> ptr {
     let f = gui.gl_proc(key);
     if (Ptr.IsNull(f)) { Panic("missing GL function " + key); }
     return f;
-}
-
-// Demo3D four-band ramp with the same integer RGB truncation.
-fn Shade(color:int64,light:float64)->int64 {
-    let band=Math.Floor(wm.Clampf(light,0.0,1.0)*4.0);
-    let factor=Math.Imin(4,1+(band as int64));
-    return (color/65536%256*factor/4)*65536+(color/256%256*factor/4)*256+color%256*factor/4;
 }
 
 pub class Batch {
@@ -59,7 +63,7 @@ pub class Batch {
             let l = Math.Cos(b); let m = Math.Sin(b)*depth;
             let normal = a+0.5*step;
             let light = 0.62+0.37*(Math.Cos(normal)*self.c-Math.Sin(normal)*self.s);
-            let ink = Shade(color,light);
+            let ink = toon.Anime3DShade(color,light,4);
             self.V(x+r*u,y,z+r*v,ink,255); self.V(tx+t*u,ty,tz+t*v,ink,255); self.V(tx+t*l,ty,tz+t*m,ink,255);
             self.V(x+r*u,y,z+r*v,ink,255); self.V(tx+t*l,ty,tz+t*m,ink,255); self.V(x+r*l,y,z+r*m,ink,255);
             if (t > 0.0) {
@@ -97,14 +101,15 @@ fn Buffer(count: int64) -> Batch {
 }
 
 fn Platform(b: Batch) {
-    b.Tile(0.0,-0.03,0.0,6.25,3.68,0x0a0a1c);
+    let pal = toon.Anime3DPalette(0);
+    b.Tile(0.0,-0.03,0.0,6.25,3.68,pal.outline);
     var i: int64 = 0;
     while (i < 96) {
         let x = ((i%12) as float64)-5.5;
         let z = (((i/12) as float64)-3.5)*0.9;
         var color: int64 = 0x29283f;
         if ((i*37+i/12)%3 == 0) { color = 0x302d46; }
-        if (i/12 == 0 || i/12 == 7) { color = 0x1a2038; }
+        if (i/12 == 0 || i/12 == 7) { color = pal.groundA; }
         b.Tile(x,0.0,z,0.495,0.445,color);
         i += 1;
     }
@@ -143,22 +148,552 @@ fn Platform(b: Batch) {
     }
 }
 
-// This standalone formation only needs the authored static stage.
 pub class View {
-    backdrop:gui.Texture;stage:Batch;matrix:ptr;
+    backdrop: gui.Texture; stage: Batch; figures: Batch; mist: Batch; matrix: ptr;
+    cloth: List<sash.Rig>; skin: bool; cast: bool; floorShadow: List<gui.MeshShader>;
+    heroEnd: int64;
+    follow:bool; pose:counter.Pose;
+    arms:List<weapon.Arm>; articulated:bool;
+    bodies:List<body.Pair>;
+    barrier:List<Batch>; panels:wall.Bank;
+    stagePass: List<gui.MeshShader>;
+    eyeX: float64; eyeY: float64; eyeZ: float64;
+    profile: bool; geometryStart: int64; cameraStart: int64; submitStart: int64;
+    actorsUs:int64;
+
+    fn DrawBodies() {
+        var start:int64=0;
+        if (self.profile) { start=gui.micros(); }
+        self.bodies.Get(0).Draw();
+        if (self.profile) { self.actorsUs=gui.micros()-start; }
+    }
+
+    // Opt in only for the duel. Orbit and crowd views have different
+    // receivers and their own performance budgets.
+    pub fn Rigged(skin: bool,cast: bool) {
+        if (skin && self.cloth.Len()==0) { self.cloth.Push(sash.New()); }
+        if (cast && self.floorShadow.Len()==0) {
+            let vertex="#version 120\n"+r#"
+varying vec2 ground;
+void main(){
+    // Parallel light from the sunset gate. Project the *posed* geometry
+    // onto the plane just above the arena's raised inlays.
+    ground=gl_Vertex.xz + gl_Vertex.y*vec2(0.37,0.64);
+    gl_Position=gl_ModelViewProjectionMatrix*vec4(ground.x,0.014,ground.y,1.);
+}
+"#;
+            let fragment="#version 120\n"+r#"
+varying vec2 ground;
+void main(){
+    if(abs(ground.x)>6.0 || abs(ground.y)>3.6) discard;
+    gl_FragColor=vec4(.090,.075,.164,1.);
+}
+"#;
+            let shadow=gui.mesh_shader(vertex,fragment);
+            if (shadow.error!="") { Panic("Duel shadow: "+shadow.error); }
+            self.floorShadow.Push(shadow);
+        }
+        self.skin=skin;
+        self.cast=cast;
+    }
+
+    pub fn ShowWeaponArm(show:bool) {
+        if (show && self.arms.Len()==0) { self.arms.Push(weapon.New()); }
+        self.articulated=show;
+    }
+
+    pub fn CrowdRig(animated:bool) {
+        self.Rigged(true,true);
+        self.follow=animated;
+    }
+
+    pub fn Profile(enabled:bool) { self.profile=enabled; }
+
+    // Optional close-wall duel. Both comparison modes have the same
+    // obstacles, ribbon, shadows and post pass. Only the attack pose varies.
+    pub fn CounterDemo(animated:bool) {
+        self.Rigged(true,true);
+        if (self.barrier.Len()==0) { self.barrier.Push(Buffer(2048)); }
+        self.follow=animated;
+        self.pose.Reset();
+    }
+
+    pub fn Observe(state:game.State) {
+        if (self.follow) { self.pose.ObserveState(state); }
+    }
+
+    fn Fence(vp:wm.Mat4,x:float64,z:float64,ex:float64,ez:float64) {
+        self.panels.Update(vp,x,z,ex,ez);
+        self.BuildBarrier(false);
+    }
+
+    pub fn BuildBarrier(full:bool) {
+        let b=self.barrier.Get(0);
+        b.Reset();
+        var i:int64=0;
+        while (i<wall.COUNT) {
+            var y=self.panels.Height(i);
+            if (full) { y=wall.HIGH; }
+            let h=wall.HALF;
+            let d=wall.DEPTH;
+            b.At(wall.Center(i),0.0,wall.Z,1.0,0.0,1.0);
+            b.V(-h,0.0,d,0x181531,255); b.V(h,0.0,d,0x181531,255); b.V(h,y,d,0x58384f,255);
+            b.V(h,y,d,0x58384f,255); b.V(-h,y,d,0x453652,255); b.V(-h,0.0,d,0x181531,255);
+            b.Tile(0.0,y,0.0,h,d,0xb06a51);
+            b.Tile(0.0,y+0.005,0.0,h,d*0.25,0xffc579);
+            var side:int64= -1;
+            while (side<=1) {
+                let k=h*(side as float64);
+                if (y>1.0) {
+                    let edge=k*0.93;
+                    b.Hull(edge,0.0,d,edge,y,d,0.049,0.052,0.64,4,0x923f40);
+                    b.Hull(edge,y-0.18,d,edge,y-0.14,d,0.058,0.058,0.76,4,0xffbc6a);
+                    b.V(0.0,y-0.40,d+0.01,0xf3b96a,255);
+                    b.V(0.65*k,y-1.52,d+0.01,0x87405b,255);
+                    b.V(0.0,y-2.64,d+0.01,0x322337,255);
+                    b.V(0.0,y-0.47,d+0.02,0x452944,255);
+                    b.V(0.60*k,y-1.52,d+0.02,0x382641,255);
+                    b.V(0.0,y-2.57,d+0.02,0x211934,255);
+                    b.V(0.0,y-1.16,d+0.03,0xffd988,255);
+                    b.V(0.20*k,y-1.52,d+0.03,0xbd6b56,255);
+                    b.V(0.0,y-1.88,d+0.03,0x662837,255);
+                }
+                b.V(k,0.0,-d,0x171526,255); b.V(k,0.0,d,0x171526,255); b.V(k,y,d,0x8b4d4c,255);
+                b.V(k,y,d,0x8b4d4c,255); b.V(k,y,-d,0x543747,255); b.V(k,0.0,-d,0x171526,255);
+                side+=2;
+            }
+            i+=1;
+        }
+    }
+
+    pub fn DrawBarrier() {
+        if (self.barrier.Len()>0) { self.barrier.Get(0).Flush(); }
+    }
+
+    fn EndHero() { self.heroEnd=self.figures.n; }
+
+    fn CastShadow() {
+        let shader=self.floorShadow.Get(0);
+        gui.begin_shader(shader,self.backdrop);
+        // Component minimum is idempotent over overlapping triangles.
+        // Keep the receiver depth for the contact ring and combat effects.
+        Ptr.CallVoid(Gl("glPushAttrib"),0x4100);
+        Ptr.CallVoid(Gl("glDepthMask"),0);
+        Ptr.CallVoid(Gl("glEnable"),3042);
+        Ptr.CallVoid(Gl("glBlendEquation"),0x8007);
+        self.figures.Flush();
+        Ptr.CallVoid(Gl("glPopAttrib"));
+        gui.end_shader(shader);
+    }
+
+    pub fn InstallStage(vertex: string,fragment: string) {
+        Assert(self.stagePass.Len()==0);
+        let shader=gui.mesh_shader(vertex,fragment);
+        if (shader.error!="") { Panic("Stage material: "+shader.error); }
+        self.stagePass.Push(shader);
+    }
+
+    pub fn SetEye(x: float64,y: float64,z: float64) {
+        self.eyeX=x; self.eyeY=y; self.eyeZ=z;
+    }
+
+    fn BeginGeometry() { if (self.profile) { self.geometryStart=gui.micros(); } }
+    fn BeginCamera() { if (self.profile) { self.cameraStart=gui.micros(); } }
+    fn BeginSubmission() { if (self.profile) { self.submitStart=gui.micros(); } }
 }
 
-pub fn New(v:gui.Ui)->View {
-    let bg=gui.texture_for(v,"assets/Dusk.png");
-    if(bg.width<=0 || bg.height<=0){ Panic("ChronoArena cannot decode backdrop"); }
-    let stage=Buffer(12000);
+pub fn New(v: gui.Ui) -> View {
+    return WithCapacity(v,3);
+}
+
+pub fn WithCapacity(v: gui.Ui,enemies: int64) -> View {
+    return WithBackdrop(v,enemies,"assets/Dusk.png");
+}
+
+pub fn WithBackdrop(v: gui.Ui,enemies: int64,path: string) -> View {
+    Assert(enemies>=3 && enemies<=melee.MAX_ENEMIES);
+    let extra=enemies-3;
+    let bg=gui.texture_for(v,path);
+    if (bg.width<=0 || bg.height<=0) { Panic("ChronoArena cannot decode backdrop "+path); }
+    let stage = Buffer(12000);
     Platform(stage);
-    return new View{backdrop:bg,stage:stage,matrix:Ptr.Alloc(128)};
+    return new View { backdrop:bg, stage:stage, figures:Buffer(18000+2048*extra), mist:Buffer(20000+3072*extra), matrix:Ptr.Alloc(128),
+        cloth:List.New(),skin:false,cast:false,floorShadow:List.New(),heroEnd:0,
+        pose:counter.New(),follow:false,arms:List.New(),articulated:false,bodies:List.New(),panels:wall.New(),barrier:List.New(),
+        stagePass:List.New(),eyeX:0.0,eyeY:0.0,eyeZ:0.0,
+        profile:false,geometryStart:0,cameraStart:0,submitStart:0,actorsUs:0 };
 }
 
-pub fn Release(v:gui.Ui,a:View){
+pub fn Release(v: gui.Ui,a: View) {
+    if (a.bodies.Len()>0) { a.bodies.Get(0).Dispose(v); }
+    if (a.barrier.Len()>0) { Ptr.Free(a.barrier.Get(0).data); }
+    if (a.floorShadow.Len()>0) { gui.release_shader(a.floorShadow.Get(0)); }
+    if (a.stagePass.Len()>0) { gui.release_shader(a.stagePass.Get(0)); }
     gui.release_texture_for(v,a.backdrop);
-    Ptr.Free(a.stage.data); Ptr.Free(a.matrix);
+    Ptr.Free(a.stage.data); Ptr.Free(a.figures.data); Ptr.Free(a.mist.data); Ptr.Free(a.matrix);
+}
+
+// +X is forward in character space. Two hinged legs, asymmetric guards,
+// scarf, helmet, crest and blade share the same facing and animation phase.
+fn Warrior(view: View, x: float64,z: float64,dx: float64,dz: float64,
+           time: int64, swing: int64, state:game.State,
+           evade: bool, red: bool, hit: bool, walk: bool, guard: bool) {
+    let b=view.figures;
+    let fx=view.mist;
+    var light: int64 = 0x52faff;
+    var shell: int64 = 0xd8f1fa;
+    var trim: int64 = 0x12779f;
+    var scale = 1.0;
+    if (red) { light=0xff6847; shell=0xd94443; trim=0x752544; scale=1.12; }
+    if (hit) { shell = 0xfff1c6; trim = 0xffb351; }
+    let t = (time as float64)*0.08;
+    var stride = 0.0;
+    if (walk) { stride = Math.Sin(2.2*t)*0.22; }
+    var lean = 0.03;
+    var rise = Math.Sin(t)*0.024+0.10*Math.Abs(stride);
+    if (guard) { rise -= 0.13; lean -= 0.12; }
+    if (evade) { lean = 0.30; rise -= 0.24; }
+    if (swing > 0) { lean += 0.12; }
+    let follow=view.follow && !red && view.pose.active;
+    let armed= !red && view.articulated;
+    if (follow) {
+        stride=view.pose.stride;
+        rise=Math.Sin(t)*0.024+view.pose.rise;
+        lean=0.03+view.pose.lean;
+    }
+    if (hit) { lean -= 0.22; }
+    let dark: int64 = 0x25233e;
+    b.At(x,0.0,z,dx,dz,scale);
+    fx.At(x,0.0,z,dx,dz,scale);
+    fx.Ring(0.0,0.016,0.0,0.0,0.69,0.0,TAU,0x030215,244,0);
+    fx.Ring(0.0,0.022,0.0,0.48,0.51,0.0,TAU,light,210,125);
+    var hx = 0.34+lean;
+    var hy = 1.03+rise;
+    var k: int64 = -1;
+    while (k <= 1) {
+        let side=k as float64;
+        let step = (0.26+stride)*side;
+        let foot = 0.025+Math.Max(0.0,side*stride*0.72);
+        let knee = step*0.6+0.15;
+        let kneeY = 0.43+rise*0.48+foot*0.45;
+        b.Hull(step+0.05,foot,0.19*side,step,foot+0.16,0.19*side,0.17,0.118,0.60,6,dark);
+        b.Hull(step,foot+0.13,0.19*side,knee,kneeY,0.19*side,0.08,0.133,0.88,6,trim);
+        b.Hull(knee,kneeY,0.19*side,0.0,0.82+rise,0.12*side,0.125,0.148,0.93,6,dark);
+        b.Hull(knee+0.03,kneeY-0.05,0.19*side,knee+0.04,kneeY+0.038,0.19*side,0.14,0.123,0.94,6,shell);
+        var handX = 0.21 + lean + 0.13*side;
+        var handY = 0.95+rise+0.08*side;
+        var elbowX=lean-0.08;
+        var elbowY=1.02+rise;
+        if (armed && k==1) {
+            let palette=view.arms.Get(0).player.output.matrices;
+            elbowX=lean+palette.Get(28);
+            elbowY=1.33+rise+palette.Get(29);
+            handX=lean+palette.Get(44);
+            handY=1.33+rise+palette.Get(45);
+            hx=handX; hy=handY;
+        }
+        if (follow && k==1) { handX+=view.pose.handX; handY+=view.pose.handY; }
+        b.Hull(elbowX,elbowY,0.39*side,lean,1.33+rise,0.32*side,0.097,0.12,1.0,6,dark);
+        b.Hull(elbowX,elbowY,0.39*side,handX,handY,0.36*side,0.115,0.087,1.0,6,trim);
+        b.Hull(handX,handY-0.08,0.36*side,handX,handY+0.07,0.36*side,0.10,0.085,1.0,6,dark);
+        b.Hull(lean,1.18+rise,0.35*side,lean,1.39+rise,0.32*side,0.21,0.125,0.93,6,shell);
+        b.Hull(lean,1.19+rise,0.35*side,lean,1.22+rise,0.35*side,0.218,0.213,0.95,6,light);
+        k += 2;
+    }
+    b.Hull(-0.08,0.55+rise,0.0,0.0,0.94+rise,0.0,0.36,0.205,1.06,8,trim);
+    b.Hull(0.0,0.85+rise,0.0,lean,1.36+rise,0.0,0.18,0.245,1.26,8,dark);
+    b.Hull(0.0,0.89+rise,0.0,0.0,0.97+rise,0.0,0.205,0.21,1.32,8,0xffc167);
+    b.Hull(lean,1.07+rise,0.0,lean,1.39+rise,0.0,0.197,0.257,1.20,8,shell);
+    b.Hull(lean,1.38+rise,0.0,lean,1.48+rise,0.0,0.24,0.22,1.18,7,light);
+    let head = lean+0.05;
+    b.Hull(head,1.46+rise,0.0,head,1.72+rise,0.0,0.177,0.228,1.0,8,dark);
+    b.Hull(head+0.065,1.598+rise,0.0,head+0.08,1.64+rise,0.0,0.202,0.20,1.0,8,light);
+    b.Hull(head,1.68+rise,0.0,head-0.045,1.86+rise,0.0,0.286,0.13,0.96,8,shell);
+    b.Hull(head-0.045,1.86+rise,0.0,head-0.14,1.92+rise,0.0,0.13,0.0,1.0,7,trim);
+    if (red) {
+        b.Hull(head+0.11,1.72+rise,0.12,head+0.23,2.14+rise,0.36,0.085,0.0,1.0,5,0xffc67d);
+        b.Hull(head+0.11,1.72+rise,-0.12,head+0.23,2.14+rise,-0.36,0.085,0.0,1.0,5,0xffc67d);
+    }
+    if (view.skin && !red) {
+        let rig=view.cloth.Get(0);
+        rig.Pose(time,lean,rise,evade);
+        var index: int32=0;
+        while (index<rig.indices.Len()) {
+            let slot=rig.indices.Get(index);
+            var color=trim;
+            if (slot%2==0) { color=light; }
+            b.V(rig.x.Get(slot),rig.y.Get(slot),rig.z.Get(slot),color,255);
+            index+=1;
+        }
+    } else {
+        let flutter=0.13*Math.Sin(t*1.6);
+        b.V(lean,1.48+rise,0.0,light,255); b.V(lean,1.32+rise,0.0,trim,255); b.V(-0.69,1.45+flutter,0.04,light,255);
+        b.V(lean,1.32+rise,0.0,trim,255); b.V(-0.69,1.45+flutter,0.04,light,255); b.V(-1.08,1.14+flutter,0.15,trim,255);
+    }
+    // Katana is a tapered 3D wedge. The blade and slash share the attack phase.
+    var pitch = 0.34;
+    if (guard) { pitch = 1.22; }
+    var direction=1.0;
+    var trail=0.0;
+    var returning=false;
+    let skill= !red && state.activeStart>0;
+    var glow=0.0;
+    if (skill) {
+        glow=counter.BladeGlow(state);
+        if (state.stage==2) { light=0x99a0ff; }
+        if (state.stage==3) { light=0x68ffdf; }
+        if (state.stage==4 || state.riposte>0) { light=0xffc052; }
+    }
+    if (swing>0) {
+        var sample=(24-swing) as float64;
+        var secondOffset:int64=0;
+        if (!red) {
+            secondOffset=state.secondOffset;
+            sample=counter.AttackFrame(swing,state.strikeOffset,secondOffset);
+        }
+        returning=counter.Returning(sample,secondOffset);
+        if (!follow) {
+            pitch=counter.SlashPitch(sample,secondOffset);
+            if (secondOffset>0) { trail=counter.ComboTrail(sample); }
+            else if (sample<15.0) { trail=1.0; }
+            if (skill && state.stage==2) {
+                pitch=counter.RisingPitch(sample,secondOffset);
+                direction= -1.0;
+            }
+            if (skill && state.stage==3) {
+                pitch=counter.FinishPitch(state);
+                returning=false;
+                trail=glow;
+            }
+        }
+    }
+    if (follow) {
+        hx+=view.pose.handX; hy+=view.pose.handY;
+        pitch=view.pose.pitch; direction= -1.0; trail=view.pose.trail;
+    }
+    if (armed) {
+        let player=view.arms.Get(0).player;
+        let palette=player.output.matrices;
+        // The wrist supplies the weapon axis. Keep specialized contact
+        // curves for double strikes, finishers and the parry stance.
+        if (!guard && (swing==0 || (state.secondOffset==0 && state.stage!=3))) {
+            pitch=Math.Atan2(palette.Get(33),palette.Get(32));
+        }
+        glow=counter.EventGlow(player.eventAge);
+    }
+    let vx = Math.Cos(pitch);
+    let vy = Math.Sin(pitch);
+    let tipX = hx+1.30*vx;
+    let tipY = hy+1.30*vy;
+    b.Hull(hx+0.09*vx,hy+0.09*vy-0.10,0.36,hx+0.09*vx,hy+0.09*vy+0.10,0.36,0.045,0.045,2.6,5,0xffcf79);
+    b.V(hx-vy*0.048,hy+vx*0.048,0.36,light,255); b.V(hx+vy*0.050,hy-vx*0.050,0.36,light,255); b.V(tipX,tipY,0.36,0xffffff,255);
+    b.V(hx,hy,0.29,light,255); b.V(hx,hy,0.43,0xefffff,255); b.V(tipX,tipY,0.36,light,255);
+    if (glow>0.0) { BladeFlare(fx,hx,hy,vx,vy,light,glow); }
+    if (trail>0.0) {
+        var arc=1.55;
+        var segment=0.062;
+        if (returning) {
+            direction= -direction;
+            arc=counter.ReturnArc(pitch,follow);
+            if (skill && state.stage==2) { arc=Math.Min(1.55,1.317-pitch); }
+            if (arc<=0.0) { return; }
+            segment=arc*0.04;
+        } else if (skill && state.stage==2) {
+            arc=Math.Min(1.55,pitch+0.50);
+            if (arc<=0.0) { return; }
+            segment=arc*0.04;
+        }
+        var n: int64 = 0;
+        while (n < 25) {
+            let u = (n as float64)*0.04;
+            let a = pitch+direction*arc*u;
+            let c = Math.Cos(a); let s = Math.Sin(a);
+            let l = Math.Cos(a+direction*segment); let m = Math.Sin(a+direction*segment);
+            let alpha = (210.0*trail*(1.0-u)) as int64;
+            fx.V(hx+c*1.36,hy+s*1.36,0.36,light,alpha); fx.V(hx+l*1.36,hy+m*1.36,0.36,light,alpha); fx.V(hx+c*0.63,hy+s*0.63,0.36,light,0);
+            fx.V(hx+l*1.36,hy+m*1.36,0.36,light,alpha); fx.V(hx+l*0.63,hy+m*0.63,0.36,light,0); fx.V(hx+c*0.63,hy+s*0.63,0.36,light,0);
+            n += 1;
+        }
+    }
+}
+
+// A narrow hot core with transparent wings. Use the posed blade basis
+// so a stopped attack never leaves a detached flare in world space.
+fn BladeFlare(b:Batch,x:float64,y:float64,c:float64,h:float64,color:int64,glow:float64) {
+    let reach=1.40+0.16*glow;
+    let alpha=(245.0*glow) as int64;
+    var i:int64= -1;
+    while (i<=1) {
+        let side=(i as float64)*(0.08+0.20*glow);
+        b.V(x,y,0.42,color,alpha);
+        b.V(x+c*reach,y+h*reach,0.42,0xffffff,alpha);
+        b.V(x+0.85*c-h*side,y+0.85*h+c*side,0.43,color,0);
+        b.V(x+1.14*c,y+1.14*h,0.44,0xffffff,alpha);
+        b.V(x+1.27*c,y+1.27*h,0.44,0xffffff,alpha);
+        b.V(x+1.20*c-h*side*1.8,y+1.20*h+c*side*1.8,0.44,color,0);
+        i+=2;
+    }
+}
+
+fn M(n: int64) -> float64 { return (n as float64)/1000.0; }
+
+// Two tapered, tilted cuts cross in front of the fighter. Each pulse
+// travels from the hilt to the edge of melee range, then dissipates.
+fn Wave(b:Batch,s:game.State,age:int64) {
+    let t=(age as float64)/7.0;
+    let r=M(game.ATTACK_RANGE)-0.34*(1.0-t);
+    let alpha=1.0-t;
+    var pass:int64=0;
+    while (pass<2) {
+        var tilt=0.42;
+        var color:int64=0x52ffcd;
+        if (pass==1) { tilt= -0.42; color=0x659aff; }
+        if (counter.Released(s)%2==0) { tilt= -tilt; }
+        let y=1.08+0.29*t-0.22*(pass as float64);
+        var i:int64=0;
+        var x=0.0;
+        var z=0.0;
+        var h=0.0;
+        var a:int64=0;
+        while (i<=28) {
+            let u=(i as float64)/28.0;
+            let angle=2.9*(u-0.5);
+            let nx=Math.Cos(angle)*r;
+            let nz=Math.Sin(angle)*r;
+            let nh=y+tilt*nz;
+            let na=(248.0*alpha*4.0*u*(1.0-u)) as int64;
+            if (i>0) {
+                b.V(x,h,z,color,a); b.V(nx,nh,nz,color,na); b.V(x*0.68,h-0.12,z*0.68,color,0);
+                b.V(nx,nh,nz,color,na); b.V(nx*0.68,nh-0.12,nz*0.68,color,0); b.V(x*0.68,h-0.12,z*0.68,color,0);
+                b.V(x,h,z,0xffffff,a); b.V(nx,nh,nz,0xffffff,na); b.V(x,h+0.055,z,0xffffff,0);
+                b.V(nx,nh,nz,0xffffff,na); b.V(nx,nh+0.055,nz,0xffffff,0); b.V(x,h+0.055,z,0xffffff,0);
+            }
+            x=nx; z=nz; h=nh; a=na;
+            i+=1;
+        }
+        pass+=1;
+    }
+}
+
+// A closed blue guard opens into orbiting gold shards on a parry.
+fn GuardHalo(b:Batch,s:game.State) {
+    var radius=0.74;
+    var color:int64=0x67caff;
+    var turn=0.0;
+    var lift=0.0;
+    if (s.riposte>0) {
+        color=0xffb735;
+        turn=(game.RIPOSTE_TICKS-s.riposte) as float64;
+        lift=Math.Min(1.0,turn/12.0);
+        radius=0.94+0.20*lift;
+    }
+    var k:int64=0;
+    while (k<8) {
+        let angle=0.064*turn+TAU*(k as float64)/8.0;
+        let c=Math.Cos(angle);
+        let h=Math.Sin(angle);
+        let x=c*radius;
+        let z=h*radius;
+        let y=0.88+0.24*Math.Sin(2.0*angle)+0.36*lift;
+        b.Ring(0.0,0.058,0.0,radius-0.08,radius,angle-0.28,0.56,color,16,240);
+        b.V(x-0.10*h,y,z+0.10*c,color,210); b.V(x+0.10*h,y,z-0.10*c,color,210);
+        b.V(x,y+0.45,z,0xfffcda,20);
+        b.V(x-0.10*h,y,z+0.10*c,color,180); b.V(x+0.10*h,y,z-0.10*c,color,180);
+        b.V(x,0.06,z,color,0);
+        b.V(x-0.045*h,y,z+0.045*c,0xffffff,245); b.V(x+0.045*h,y,z-0.045*c,0xffffff,245);
+        b.V(x,y+0.23,z,0xffffff,90);
+        k+=1;
+    }
+}
+
+fn Warning(b: Batch,s: game.State,ex: float64,ez: float64) {
+    if (s.windup > 0 || s.burst > 0) {
+        let r = M(game.BURST_RADIUS);
+        var filled = r*(1.0-(s.windup as float64)/(game.WINDUP_TICKS as float64));
+        if (s.burst > 0) { filled = r; }
+        b.Ring(ex,0.043,ez,0.0,filled,0.0,TAU,0xff3448,10,151);
+        b.Ring(ex,0.046,ez,r-0.05,r,0.0,TAU,0xff5143,235,255);
+        b.Ring(ex,0.049,ez,filled-0.012,filled,0.0,TAU,0xffdb97,230,254);
+    }
+}
+
+fn HitSparks(b: Batch,cx: float64,cz: float64,age: int64) {
+    var j: int64 = 0;
+    while (j < 25) {
+        let a=TAU*(j as float64)/25.0;
+        let reach = 0.32+0.075*(age as float64)+0.12*((j%5) as float64);
+        let k=Math.Cos(a); let h=Math.Sin(a);
+        let xx=cx+k*reach; let yy=1.15+h*reach;
+        b.V(xx,yy,cz+0.35,0xffce6a,230); b.V(xx-0.04*h,yy+0.04*k,cz+0.35,0xfff7db,250);
+        b.V(xx+k*0.32,yy+h*0.32,cz+0.40,0xff7032,0);
+        j += 1;
+    }
+}
+
+fn Effects(b: Batch,s: game.State,ex: float64,ez: float64,x: float64,z: float64) {
+    b.At(0.0,0.0,0.0,1.0,0.0,1.0);
+    if (s.field > 0) {
+        let cx = M(s.fieldX); let cz = M(s.fieldZ);
+        let r = M(game.FIELD_RADIUS);
+        let phase = (s.tick as float64)*0.009;
+        b.Ring(cx,0.019,cz,0.0,r,0.0,TAU,0x14e7ff,5,105);
+        b.Ring(cx,0.024,cz,r-0.04,r,0.0,TAU,0x66ffff,178,255);
+        var n: int64 = 0;
+        while (n < 12) {
+            let a = phase+(n as float64)*TAU/12.0;
+            b.Ring(cx,0.038,cz,r-0.16,r-0.12,a,0.27,0xb9ffff,224,155);
+            let px = cx+Math.Cos(a)*r;
+            let pz = cz+Math.Sin(a)*r;
+            b.V(px-0.025,0.05,pz,0x4affff,240);
+            b.V(px+0.025,0.05,pz,0x4affff,240);
+            b.V(px,0.48+0.16*Math.Cos(a*5.0),pz,0x4affff,0);
+            n += 1;
+        }
+    }
+    Warning(b,s,ex,ez);
+    if (s.activeStart>0) {
+        let age=counter.WaveAge(s);
+        if (age>=0 && age<7) {
+            b.At(x,0.0,z,M(s.faceX),M(s.faceZ),1.0);
+            Wave(b,s,age);
+        }
+        if (s.parry>0 || s.riposte>0) {
+            b.At(x,0.0,z,1.0,0.0,1.0);
+            GuardHalo(b,s);
+        }
+        b.At(0.0,0.0,0.0,1.0,0.0,1.0);
+    }
+    if (s.dodge > 0) {
+        let sx=M(s.dodgeX)*9.0; let sz=M(s.dodgeZ)*9.0;
+        var j: int64 = 0;
+        while (j < 7) {
+            let y=0.26+(j as float64)*0.16;
+            b.V(x,y,z,0x78ffff,220); b.V(x,y+0.08,z,0x0cefff,180);
+            b.V(x-sx*(1.0+y),y,z-sz*(1.0+y),0x50dfff,0);
+            j += 1;
+        }
+    }
+    // An attack buffered in hit stop can land while the older hit is still visible.
+    if (s.enemyHurt > 0) { HitSparks(b,ex,ez,12-s.enemyHurt); }
+    if (s.hurt > 0) { HitSparks(b,x,z,15-s.hurt); }
+}
+
+fn Camera(a: View,w: int64,h: int64,x: float64,z: float64,ex: float64,ez: float64) {
+    let aspect = (w as float64)/(h as float64);
+    if (a.bodies.Len()>0) {
+        let cx=(x+ex)*0.5; let cz=(z+ez)*0.5;
+        let d=framing.DuelDistance(x,z,ex,ez,aspect);
+        a.SetEye(cx,framing.DUEL_Y+framing.PITCH_SIN*d,cz+framing.PITCH_COS*d);
+        SetProjection(a,framing.Duel(cx,cz,aspect,d));
+        return;
+    }
+    let vp=framing.Pair(x,z,ex,ez,aspect);
+    SetProjection(a,vp);
+    if (a.barrier.Len()>0) { a.Fence(vp,x,z,ex,ez); }
+}
+
+fn Project(a: View,cx: float64,cz: float64,aspect: float64,dist: float64) {
+    SetProjection(a,framing.Project(cx,cz,aspect,dist));
 }
 
 pub fn SetProjection(a: View,vp: wm.Mat4) {
@@ -169,7 +704,205 @@ pub fn SetProjection(a: View,vp: wm.Mat4) {
     }
 }
 
-pub fn Submit(v:gui.Ui,a:View) {
+fn BladePoint(b:Batch,v:List<float64>,i:int32,u:float64,color:int64,alpha:int64) {
+    b.V(v.Get(i)+(v.Get(i+3)-v.Get(i))*u,
+        v.Get(i+1)+(v.Get(i+4)-v.Get(i+1))*u,
+        v.Get(i+2)+(v.Get(i+5)-v.Get(i+2))*u,color,alpha);
+}
+
+// Both swords are in their facing planes at the catch. Compute the
+// crossing of the two live grip-to-tip segments in the hero's plane.
+// An off-axis catch still gets its guard halo, but no floating contact.
+fn Clash(b:Batch,pair:body.Pair) {
+    let a=pair.actors;
+    let h=pair.hero; let f=pair.foe;
+    let hero=a.hero.pose.world.data; let foe=a.foe.pose.world.data;
+    let g=a.grip*16+12; let k=a.tip*16+12;
+    let x=hero.Get(g); let y=hero.Get(g+1);
+    let ux=hero.Get(k)-x; let uy=hero.Get(k+1)-y;
+    let dot=h.dx*f.dx+h.dz*f.dz;
+    let px=(f.x-h.x)*h.dx+(f.z-h.z)*h.dz+1.12*dot*foe.Get(g);
+    let py=1.12*foe.Get(g+1);
+    let vx=1.12*dot*(foe.Get(k)-foe.Get(g));
+    let vy=1.12*(foe.Get(k+1)-foe.Get(g+1));
+    let d=ux*vy-uy*vx;
+    if (Math.Abs(d)<0.00001) { return; }
+    let t=((px-x)*vy-(py-y)*vx)/d;
+    let u=((px-x)*uy-(py-y)*ux)/d;
+    if (t<0.0 || u<0.0 || t>1.0 || u>1.0) { return; }
+    let side=(f.z-h.z)*h.dx-(f.x-h.x)*h.dz+
+        (f.dz*h.dx-f.dx*h.dz)*1.12*(foe.Get(g)+u*(foe.Get(k)-foe.Get(g)));
+    if (Math.Abs(side)>0.10) { return; }
+    let xx=h.x+h.dx*(x+t*ux);
+    let zz=h.z+h.dz*(x+t*ux);
+    b.At(xx,y+t*uy+0.035,zz+0.077,1.0,0.0,1.0);
+    var i:int64=0;
+    while (i<14) {
+        let angle=(i as float64)*2.4;
+        let c=Math.Cos(angle); let l=Math.Sin(angle);
+        let reach=0.13+(((i*7)%11) as float64)*0.022;
+        b.V(-l*0.025,c*0.025,0.0,0xffdd74,230);
+        b.V(l*0.025,-c*0.025,0.0,0xffffff,250);
+        b.V(c*reach,l*reach,0.0,0xff9220,0);
+        b.V(c*reach,l*reach,0.0,0xffc946,255);
+        b.V(c*reach-l*0.018,l*reach+c*0.018,0.0,0xffffdc,200);
+        b.V(c*reach*1.4,l*reach*1.4,0.0,0xff9c39,0);
+        i+=1;
+    }
+}
+
+fn BodyEffects(b:Batch,pair:body.Pair,s:game.State) {
+    let f=pair.foe; let h=pair.hero;
+    b.At(f.x,0.0,f.z,f.dx,f.dz,1.12);
+    b.Ring(0.0,0.016,0.0,0.0,0.68,0.0,TAU,0x030215,228,0);
+    b.Ring(0.0,0.022,0.0,0.49,0.51,0.0,TAU,0xff6847,210,125);
+    b.At(h.x,0.0,h.z,h.dx,h.dz,1.0);
+    b.Ring(0.0,0.016,0.0,0.0,0.68,0.0,TAU,0x030215,228,0);
+    b.Ring(0.0,0.022,0.0,0.49,0.51,0.0,TAU,0x52faff,210,125);
+    if (pair.actors.rebounding && s.riposte==game.RIPOSTE_TICKS) {
+        Clash(b,pair);
+        return;
+    }
+    let trail=pair.actors.trail;
+    if (s.activeStart>0 && s.notifyAge<0) { return; }
+    var color:int64=0x52faff;
+    if (s.stage==4) { color=0xffcf62; }
+    let v=trail.xyz;
+    var i:int32=1;
+    while (i<trail.count) {
+        let j=trail.Offset(i-1); let k=trail.Offset(i);
+        let alpha=210-(i as int64)*35;
+        BladePoint(b,v,j,1.0,color,alpha+35); BladePoint(b,v,k,1.0,color,alpha); BladePoint(b,v,j,0.37,color,0);
+        BladePoint(b,v,k,1.0,color,alpha); BladePoint(b,v,k,0.37,color,0); BladePoint(b,v,j,0.37,color,0);
+        BladePoint(b,v,j,1.01,0xffffff,alpha+35); BladePoint(b,v,k,1.01,0xffffff,alpha); BladePoint(b,v,j,0.97,color,0);
+        i+=1;
+    }
+}
+
+fn Pair(a: View,prior: game.State,s: game.State,x: float64,z: float64,ex: float64,ez: float64) {
+    let b=a.figures;
+    let fx=a.mist;
+    b.Reset(); fx.Reset();
+    if (a.bodies.Len()>0) {
+        let pair=a.bodies.Get(0);
+        pair.Place(s,x,z,ex,ez);
+        BodyEffects(fx,pair,s);
+        Effects(fx,s,ex,ez,x,z);
+        return;
+    }
+    Warrior(a,x,z,M(s.faceX),M(s.faceZ),s.worldTick,s.attack,s,s.dodge>0,false,s.hurt>0,
+            prior.x!=s.x || prior.z!=s.z,s.activeStart>0 && s.parry>0);
+    a.EndHero();
+    Warrior(a,ex,ez,M(s.efaceX),M(s.efaceZ),s.enemyTick,s.burst+8*((s.burst+11)/12),s,false,true,s.enemyHurt>0,
+            s.recovery==0 && s.windup==0,s.windup>0);
+    Effects(fx,s,ex,ez,x,z);
+}
+
+pub fn Draw(v: gui.Ui,a: View,prior: game.State,s: game.State,alpha: int64) {
+    let x = M(fixed.LerpQ(prior.x,s.x,alpha));
+    let z = M(fixed.LerpQ(prior.z,s.z,alpha));
+    let ex = M(fixed.LerpQ(prior.ex,s.ex,alpha));
+    let ez = M(fixed.LerpQ(prior.ez,s.ez,alpha));
+    Pair(a,prior,s,x,z,ex,ez);
+    Camera(a,v.width,v.height,x,z,ex,ez);
+    Submit(v,a);
+}
+
+fn Flank(a: View,prior: game.State,s: game.State,x: float64,z: float64) {
+    let swing=s.burst+8*((s.burst+11)/12);
+    Warrior(a,x,z,M(s.efaceX),M(s.efaceZ),s.enemyTick,swing,s,false,true,s.enemyHurt>0,
+            prior.ex!=s.ex || prior.ez!=s.ez,s.windup>0);
+    a.mist.At(0.0,0.0,0.0,1.0,0.0,1.0);
+    Warning(a.mist,s,x,z);
+}
+
+// Keep the lock attached to the same opponent even if another crosses in front.
+fn LockMarker(b: Batch,x: float64,z: float64) {
+    var k: int64=0;
+    while (k<4) {
+        let angle=(k as float64)*TAU/4.0;
+        b.At(x,0.062,z,Math.Cos(angle),Math.Sin(angle),1.0);
+        b.Ring(0.0,0.0,0.0,0.69,0.73,-0.42,0.84,0xffc24c,255,238);
+        b.V(0.61,0.0,0.0,0xffffff,255);
+        b.V(0.82,0.0,-0.096,0xffb636,255);
+        b.V(0.82,0.0,0.096,0xffb636,255);
+        k+=1;
+    }
+    // A high-contrast kite clears the crest and stays legible above the field.
+    b.At(x,2.51,z,1.0,0.0,1.0);
+    b.V(0.0,0.0,0.0,0x391c36,255); b.V(-0.21,0.30,0.0,0x391c36,255); b.V(0.21,0.30,0.0,0x391c36,255);
+    b.V(0.0,0.49,0.0,0x391c36,255); b.V(-0.21,0.30,0.0,0x391c36,255); b.V(0.21,0.30,0.0,0x391c36,255);
+    b.V(0.0,0.06,0.0,0xffab29,255); b.V(-0.16,0.29,0.0,0xffffcb,255); b.V(0.16,0.29,0.0,0xffce47,255);
+    b.V(0.0,0.44,0.0,0xffffff,255); b.V(-0.16,0.29,0.0,0xfff6ac,255); b.V(0.16,0.29,0.0,0xffcb56,255);
+}
+
+// Solve the perspective bounds at the camera pitch used by Project.
+// Reserve 12% at top and bottom for the HUD. The highest projected point
+// lies at the far upper edge and the lowest at the near lower edge.
+fn FitFighter(dx: float64,dz: float64,aspect: float64) -> float64 {
+    let arm=Math.Sqrt(4.0*4.0+6.1*6.1);
+    let up=4.0/arm;
+    let back=6.1/arm;
+    let tangent=Math.Tan(wm.Rad(47.0)/2.0);
+    let nearZ=dz+0.55;
+    let farZ=dz-0.55;
+    let top=3.0-0.91;
+    let bot=0.0-0.91;
+    let horizontal=(Math.Abs(dx)+0.85)/(0.92*tangent*aspect)+top*up+nearZ*back;
+    let upper=(top*back-farZ*up)/(0.76*tangent)+top*up+farZ*back;
+    let lower=(nearZ*up-bot*back)/(0.76*tangent)+bot*up+nearZ*back;
+    return Math.Max(horizontal,Math.Max(upper,lower))/arm;
+}
+
+pub fn DrawMelee(v: gui.Ui,a: View,prior: game.State,s: game.State,alpha: int64,squad: melee.Encounter) {
+    let leftPrior=squad.leftPrior; let left=squad.left;
+    let rightPrior=squad.rightPrior; let right=squad.right;
+    a.BeginGeometry();
+    let x=M(fixed.LerpQ(prior.x,s.x,alpha));
+    let z=M(fixed.LerpQ(prior.z,s.z,alpha));
+    let ex=M(fixed.LerpQ(prior.ex,s.ex,alpha));
+    let ez=M(fixed.LerpQ(prior.ez,s.ez,alpha));
+    let lx=M(fixed.LerpQ(leftPrior.ex,left.ex,alpha));
+    let lz=M(fixed.LerpQ(leftPrior.ez,left.ez,alpha));
+    let rx=M(fixed.LerpQ(rightPrior.ex,right.ex,alpha));
+    let rz=M(fixed.LerpQ(rightPrior.ez,right.ez,alpha));
+    Pair(a,prior,s,x,z,ex,ez);
+    Flank(a,leftPrior,left,lx,lz);
+    Flank(a,rightPrior,right,rx,rz);
+    var i: int32=0;
+    while (i<squad.extra.Len()) {
+        let unit=squad.extra.Get(i);
+        let px=M(fixed.LerpQ(unit.prior.ex,unit.current.ex,alpha));
+        let pz=M(fixed.LerpQ(unit.prior.ez,unit.current.ez,alpha));
+        Flank(a,unit.prior,unit.current,px,pz);
+        i+=1;
+    }
+    LockMarker(a.mist,ex,ez);
+    a.BeginCamera();
+    let cx=(x+ex)*0.40+(lx+rx)*0.10;
+    let cz=(z+ez)*0.40+(lz+rz)*0.10;
+    let aspect=(v.width as float64)/(v.height as float64);
+    let pair=Math.Max(FitFighter(x-cx,z-cz,aspect),FitFighter(ex-cx,ez-cz,aspect));
+    let sides=Math.Max(FitFighter(lx-cx,lz-cz,aspect),FitFighter(rx-cx,rz-cz,aspect));
+    var fit=Math.Max(1.0,Math.Max(pair,sides));
+    i=0;
+    while (i<squad.extra.Len()) {
+        let unit=squad.extra.Get(i);
+        let px=M(fixed.LerpQ(unit.prior.ex,unit.current.ex,alpha));
+        let pz=M(fixed.LerpQ(unit.prior.ez,unit.current.ez,alpha));
+        fit=Math.Max(fit,FitFighter(px-cx,pz-cz,aspect));
+        i+=1;
+    }
+    Project(a,cx,cz,aspect,fit);
+    a.BeginSubmission();
+    Submit(v,a);
+}
+
+pub fn Submit(v: gui.Ui,a: View) { SubmitSky(v,a,false); }
+
+pub fn SubmitSky(v: gui.Ui,a: View,closeCamera: bool) {
+    let b=a.figures;
+    let fx=a.mist;
     Ptr.CallVoid(Gl("glPushAttrib"),0x000fffff);
     Ptr.CallVoid(Gl("glTexEnvi"),0x2300,0x2200,0x1e01);
     let bg=a.backdrop;
@@ -181,6 +914,7 @@ pub fn Submit(v:gui.Ui,a:View) {
     if (v.width*9>v.height*16) { sh=Math.Imax(1,bg.height*v.height*16/(v.width*9)); }
     var sx=(bg.width-sw)/2;
     var sy=(bg.height-sh)/2;
+    if (closeCamera) { sw=sw*7/10; sh=sh*7/10; }
     gui.regions_begin(v,bg,false);
     gui.region(v,bg,sx,sy,sw,sh,0,0,v.width,v.height);
     gui.regions_end(v);
@@ -197,7 +931,23 @@ pub fn Submit(v:gui.Ui,a:View) {
     Ptr.CallVoid(Gl("glEnable"),2929);
     Ptr.CallVoid(Gl("glEnableClientState"),32884);
     Ptr.CallVoid(Gl("glEnableClientState"),32886);
-    a.stage.Flush();
+    if (a.stagePass.Len()>0) {
+        let shader=a.stagePass.Get(0);
+        gui.begin_shader(shader,a.backdrop);
+        gui.mesh_uniform(shader,"eye",a.eyeX,a.eyeY,a.eyeZ,1.0);
+        a.stage.Flush();
+        gui.end_shader(shader);
+    } else { a.stage.Flush(); }
+    if (a.bodies.Len()>0) { a.DrawBodies(); }
+    else {
+        if (a.cast) { a.CastShadow(); }
+        b.Flush();
+    }
+    a.DrawBarrier();
+    Ptr.CallVoid(Gl("glEnable"),3042);
+    Ptr.CallVoid(Gl("glBlendFunc"),770,771);
+    Ptr.CallVoid(Gl("glDepthMask"),0);
+    fx.Flush();
     Ptr.CallVoid(Gl("glPopMatrix"));
     Ptr.CallVoid(mode,5889);
     Ptr.CallVoid(Gl("glPopMatrix"));

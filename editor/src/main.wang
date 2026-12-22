@@ -1,36 +1,79 @@
 import "Host.wang" as host;
+import "../../src/graphics/DesktopRuntime.wang" as runtime;
 import "Project.wang" as project;
 import "Workspace.wang" as editor;
 import "Scene.wang" as scene;
 import "Duo.wang" as duo;
 import gui;
 import "Desktop.wang" as desktop;
+import "InstalledStartup.wang" as startup;
+import "Source.wang" as source;
 import "Local.wang" as lang;
+import os;
+fn OpenWindow(title:string,hd:bool)->gui.Ui{
+    if(hd){return gui.window(title,1280,720);}
+    return gui.maximized_window(title,1920,1080);
+}
 fn main(){
     let args=host.Args();
+    let checkOnly=args.Len()==1 && args.Get(0)=="--startup-check";
+    if(args.Len()==0 || checkOnly){
+        let launch=startup.Prepare();
+        if(launch.error!=""){project.Error(launch.error,2);return;}
+        let sample=project.Open(launch.root,launch.engine);
+        if(checkOnly){
+            Io.Println("\{\"format\":\"be.editor-startup/1\",\"ok\":true,\"project\":"+source.Quote(sample.root)+
+                ",\"engine\":"+source.Quote(sample.engine)+",\"template\":"+source.Quote(sample.demo)+
+                ",\"created\":"+ToString(launch.created)+",\"scene\":"+source.Quote(sample.scene.path)+"\}");
+            return;
+        }
+        Workspace(sample,"");
+        return;
+    }
     if(args.Len()%2!=0){project.Error("Expected --project absolutePath [--engine absolutePath]",2);}
     let p=project.Open(project.Option(args,"--project"),host.Engine(project.Option(args,"--engine")));
     if(project.Command(p,args)){return;}
-    let v=gui.maximized_window(p.name+" — BlackEngine Editor",1920,1080);
+    Workspace(p,project.Option(args,"--smoke"));
+}
+fn Workspace(p:project.Project,smoke:string){
+    let driver=runtime.Check();
+    if(driver.code!=""){project.Error(driver.Diagnostic(),2);return;}
+    let hd=desktop.HdCapture(os.platform(),smoke);
+    let primary=Rc.New(OpenWindow(p.name+" — BlackEngine Editor",hd));
+    let v=primary.Get();
+    if(!gui.activate(v)){driver.Failure("no-context");}
+    if(driver.code!="" || !driver.InspectCurrent()){
+        gui.shutdown(v);project.Error(driver.Diagnostic(),2);return;
+    }
     if(!gui.typeface(v,lang.Face()) && !gui.typeface(v,"BlackEngine Sans")){
         gui.shutdown(v);project.Error("Missing or invalid private fonts. Repair the Editor installation.",2);
     }
     gui.icon(v,p.engine+"/assets/branding/default/app.ico");
     let state=editor.Model(p);
+    editor.AttachWindow(state,primary);
     editor.ProjectView(state);
     let games=duo.Pair();
-    let smoke=project.Option(args,"--smoke");
     if(smoke!=""){
         if(!desktop.CaptureSize(v)){
-            editor.Shutdown(state);gui.shutdown(v);
+            duo.Shutdown(games,state,v);editor.Shutdown(state);gui.shutdown(v);
+            if(hd){project.Error("Smoke capture requires a 1280x720 client.",2);}
             project.Error("Smoke capture requires a Full HD client on a 1920x1080 or larger monitor.",2);
         }
         v.capture_path=smoke+"/scene.bmp";
     }
     var check=Time.NowMs();
+    var captureError="";
     while(!v.close){
         editor.Poll(v);
-        if(v.close && editor.AllowClose(state,v)){break;}
+        if(state.task.TakeDeferredClose()){v.close=true;}
+        if(v.close){
+            if(editor.AllowClose(state,v)){break;}
+            // Modal designers consume close themselves. A busy workspace
+            // vetoes the close and discards input belonging to that request.
+            if(state.kind!="PanelDesigner" && state.kind!="CanvasDesigner"){
+                v.host.closed=false;v.close=false;v.key=0;v.target="";v.text="";v.wheel=0;
+            }
+        }
         if(!v.close && desktop.Fit(v)){v.dirty=true;continue;}
         editor.Event(state,v);
         if(v.close){v.host.closed=false;v.close=false;v.dirty=true;}
@@ -39,13 +82,23 @@ fn main(){
         duo.Tick(games,state,v);
         editor.TickWindows(state,v,sync);
         if(sync){check=Time.NowMs();}
-        if(v.dirty && v.width>0 && v.height>0){
+        if(state.NeedsDraw(v) && v.width>0 && v.height>0){
+            if(state.TakePictureReload()){v.path="";}
             gui.guard(v,editor.Busy(state));
             editor.Draw(state,v);
-            if(smoke!=""){break;}
+            if(hd){
+                Io.Println("Workspace "+ToString(v.width)+"x"+ToString(v.height)+" hits="+ToString(v.hits.Len())+" nodes="+ToString(state.shapes.Len())+" font="+v.host.typeface+" layers="+ToString(state.primitives.preview.data.layers.Len()));
+                if(!desktop.CaptureFits(os.platform(),v.width,v.height) || v.hits.Len()==0 || state.shapes.Len()==0){
+                    captureError="Workspace geometry is incomplete";
+                }else if(p.demo=="demo3d" && state.primitives.preview.error!=""){
+                    captureError="Scene material preview: "+state.primitives.preview.error;
+                }
+            }
+            if(smoke!="" && !host.Refactoring(state.task)){break;}
         }
         Time.SleepMs(12);
     }
     duo.Shutdown(games,state,v);
     editor.Shutdown(state);gui.shutdown(v);
+    if(captureError!=""){project.Error(captureError,2);}
 }

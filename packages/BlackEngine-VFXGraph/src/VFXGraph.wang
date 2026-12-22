@@ -1,0 +1,134 @@
+import vfx;
+import "GraphFile.wang" as file;
+@Version("1")
+
+pub fn Sparks()->string{
+    return r#"{"format":"be.vfxgraph/1","space":"canvas","capacity":256,"seed":739,"nodes":[
+        {"id":1,"kind":"Event","name":"Hit","next":2},
+        {"id":2,"kind":"Spawn","count":42,"next":3},
+        {"id":3,"kind":"Initialize","life":40,"lift":65,"spread":90,"next":4},
+        {"id":4,"kind":"Update","gravity":6,"next":5},
+        {"id":5,"kind":"Output","size":86,"color":16775626,"endColor":16734307}
+    ]}"#;
+}
+
+// A sequence is local to one event node. Its stable node ID breaks ties
+// independently of declaration order or packet arrival order.
+pub class Instance {
+    graph:file.Program;
+    ok:bool;error:string;stream:List<float64>;world:vfx.VfxHelper;
+    pub fn Send(event:string,tick:int64,sequence:int64,x:int64,y:int64,z:int64)->bool{
+        if(!self.ok || sequence<1 || sequence>1562499 || !self.graph.names.Has(event)){return false;}
+        let id=self.graph.names.Get(event);let route=self.graph.routes.Get(id);
+        return vfx.VfxSubmit(self.world,tick,sequence*64+id,x,y,z,route.count,route.life,route.color);
+    }
+
+    pub fn Hash()->int64{
+        if(!self.ok){return 0;}
+        return file.Mix(self.graph.hash,vfx.VfxHash(self.world));
+    }
+
+    pub fn Reload(raw:string)->bool{
+        let candidate=file.Compile(raw);
+        if(candidate.error!=""){self.error=candidate.error;return false;}
+        let fresh=vfx.VfxNew(candidate.capacity,candidate.seed);
+        vfx.VfxCanvas(fresh,candidate.canvas);
+        self.world=fresh;self.graph=candidate;
+        self.ok=true;self.error="";self.stream.Clear();
+        return true;
+    }
+
+    pub fn Active()->int64{return self.world.Active;}
+    pub fn Step(ticks:int64)->bool{return self.ok && vfx.VfxStep(self.world,ticks);}
+
+    pub fn Draw(alpha:int64)->bool{
+        if(!self.ok || alpha<0 || alpha>1000){return false;}
+        self.stream.Clear();
+        let world=self.world;var i:int32=0;
+        let n=world.BurstCount();
+        while(i<n){
+            let burst=world.Slots.Get(world.BurstIndex(i));
+            if(burst.Tick>world.Tick){break;}
+            let id=burst.Seq%64;
+            let route=self.graph.routes.Get(id as int32);
+            let age=world.Tick-burst.Tick;
+            let elapsed=Math.Imax(0,age*1000+alpha-1000);
+            let duration=burst.Life*1000;
+            let opacity=(duration-elapsed) as float64 / (duration as float64);
+            let diameter=(route.size as float64)*opacity;
+            let tint=Gradient(burst.Rgb,route.endColor,elapsed,duration);
+            let span=2*route.spread+1;
+            var rng=file.Mix(file.Mix(world.Seed,burst.Tick),burst.Seq);
+            var k:int64=0;
+            while(k<burst.Count){
+                rng=Scatter(rng);let vx=rng%span-route.spread;
+                rng=Scatter(rng);let vy=route.lift+rng%(route.spread+1);
+                rng=Scatter(rng);let vz=rng%span-route.spread;
+                let x=Sample(burst.X,vx,0,age,alpha);
+                let y=Sample(burst.Y,vy,route.gravity,age,alpha);
+                if(world.Canvas){
+                    self.stream.Push(1.0);self.stream.Push(x*100.0);self.stream.Push(y* -100.0);
+                    self.stream.Push(0.0);self.stream.Push(diameter/10.0);
+                }else{
+                    self.stream.Push(0.0);self.stream.Push(x);self.stream.Push(y);
+                    self.stream.Push(Sample(burst.Z,vz,0,age,alpha));self.stream.Push(diameter/1000.0);
+                }
+                self.stream.Push(tint as float64);self.stream.Push(opacity);
+                k+=1;
+            }
+            i+=1;
+        }
+        return true;
+    }
+}
+
+fn Scatter(seed:int64)->int64{return (seed*48271+1)%2147483647;}
+
+fn Sample(origin:int64,speed:int64,gravity:int64,age:int64,alpha:int64)->float64{
+    let at=origin+speed*age-gravity*age*(age+1)/2;
+    var delta:int64=0;
+    if(age>0){delta=speed-gravity*age;}
+    let micro=at*1000-delta*(1000-alpha);
+    return (micro as float64)/1000000.0;
+}
+
+fn Channel(a:int64,b:int64,t:int64,duration:int64)->int64{
+    return ((a%256)*(duration-t)+(b%256)*t)/duration;
+}
+fn Gradient(a:int64,b:int64,t:int64,duration:int64)->int64{
+    return Channel(a/65536,b/65536,t,duration)*65536+
+        Channel(a/256,b/256,t,duration)*256+Channel(a,b,t,duration);
+}
+
+pub fn Read(raw:string)->Instance{
+    let p=file.Compile(raw);
+    let world=vfx.VfxNew(p.capacity,p.seed);
+    vfx.VfxCanvas(world,p.canvas);
+    return new Instance{ok:p.error=="",error:p.error,stream:List.New(),world:world,graph:p};
+}
+
+pub class Revision {ok:bool;error:string;text:string;}
+fn Rejected(text:string,error:string)->Revision{return new Revision{ok:false,error:error,text:text};}
+
+pub fn Edit(raw:string,id:int64,field:string,value:int64)->Revision{
+    let p=file.Compile(raw);
+    if(p.error!=""){return Rejected(raw,p.error);}
+    if(id<1 || id>63 || !p.index.Has(id as int32)){return Rejected(raw,"unknown node");}
+    let target=p.index.Get(id as int32);
+    let doc=Json.Parse(raw);let rows=Json.Get(doc,"nodes");let changed=Json.Array();
+    var i:int32=0;
+    while(i<Json.Len(rows)){
+        let row=Json.Get(rows,"["+ToString(i)+"]");
+        if(i==target){
+            if(field=="id" || field=="kind" || field=="name" || !Json.Has(row,field)){
+                return Rejected(raw,"expected an editable numeric field");
+            }
+            Json.Put(row,field,Json.FromI64(value));
+        }
+        Json.Push(changed,row);i+=1;
+    }
+    Json.Put(doc,"nodes",changed);
+    let text=Json.Stringify(doc);let candidate=file.Compile(text);
+    if(candidate.error!=""){return Rejected(raw,candidate.error);}
+    return new Revision{ok:true,error:"",text:text};
+}

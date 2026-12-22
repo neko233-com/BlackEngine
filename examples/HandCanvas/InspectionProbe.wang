@@ -1,0 +1,682 @@
+// Native AppKit queue and OpenGL readback. Only the first frame of each
+// artwork is saved. The second uses a fixed clock, independent of PNG time.
+import gui;
+import os;
+import checksum;
+import png;
+import "src/Window.wang" as host;
+import "src/Battle.wang" as battle;
+import "Duel.wang" as duel;
+import "src/Board.wang" as board;
+import "src/Portrait.wang" as portrait;
+import "InspectionLayout.wang" as layout;
+import "PointerEvents.wang" as pointer;
+import "../input/AppKitEvents.wang" as events;
+import "../ChronoArena/src/Capture.wang" as capture;
+@Version("1")
+
+fn CheckState(v: gui.Ui,w: host.Window,slot: int64,opened: bool) {
+    let s=w.system;
+    Assert(!v.close && s.active && s.view.ok && s.cursor==slot);
+    Assert(s.owner== -1 && !gui.has_capture(v) && !v.host.drag_samples);
+    Assert(s.gold==4 && s.moves==0 && s.played==0 && s.message=="Choose a card");
+    Assert(s.Item(slot)==slot-93 && w.inspect.open==opened);
+    if (opened) { Assert(w.inspect.item==s.Item(slot)); }
+    else { Assert(w.inspect.item==0); }
+    Assert(!w.inspect.enter && !w.inspect.reset);
+}
+
+fn Key(v: gui.Ui,w: host.Window,code: int64,key: int64,slot: int64,opened: bool) {
+    events.QueueKey(code);
+    w.Poll(v);
+    let s=w.system;
+    if (v.key!=key || !s.active || s.cursor!=slot || w.inspect.open!=opened || v.close) {
+        Io.Println("inspection route code={code} key={v.key}/{key} active={s.active} close={v.close} slot={s.cursor}/{slot} open={w.inspect.open}/{opened}");
+    }
+    Assert(v.key==key);
+    CheckState(v,w,slot,opened);
+}
+
+fn DismissClick(v: gui.Ui,w: host.Window,slot: int64) {
+    // If the dismissal leaks to the board, this click would play another card.
+    let rect=w.system.pixels.Get(w.system.Index(108));
+    let x=rect.x as int64;
+    let y=rect.y as int64;
+    let h=rect.h as int64;
+    // Repeat the closing down before release. The second down must not
+    // capture the card underneath after the close-up has disappeared.
+    pointer.Queue(v,1,x+4,y+h/2);
+    w.Poll(v);
+    Assert(v.key==513);
+    CheckState(v,w,slot,false);
+    // Still holding the dismissing click. No keyboard action may escape.
+    Key(v,w,36,13,slot,false);
+    Key(v,w,15,82,slot,false);
+    Key(v,w,49,32,slot,false);
+    Key(v,w,124,39,slot,false);
+    var kind: int64=1;
+    while (kind<=2) {
+        pointer.Queue(v,kind,x+4,y+h/2);
+        w.Poll(v);
+        Assert(v.key==512+kind && v.host.x==x+4 && v.host.y==y+h/2);
+        CheckState(v,w,slot,false);
+        Assert(w.system.Item(108)==15);
+        kind+=1;
+    }
+}
+
+fn Read(v: gui.Ui,label: string,save: bool) -> bytes {
+    gui.clip(v,0,0,0,0);
+    let pixels=capture.Read(v.width,v.height,label,save);
+    gui.present(v);
+    return pixels;
+}
+
+fn Hand(v: gui.Ui,t: gui.Texture,w: host.Window,p: gui.MeshShader) -> int64 {
+    let s=w.system;
+    board.Draw(v,t,s,p,0);
+    let first=Read(v,"board-before",false);
+    board.Draw(v,t,s,p,1000000);
+    let second=Read(v,"board-moving",false);
+    var slot: int64=101;
+    var total: int64=0;
+    while (slot<=108) {
+        let r=s.pixels.Get(s.Index(slot));
+        let size=r.w as int64;
+        let pad=Math.Imax(4,size/25);
+        let left=(r.x as int64)+pad;
+        let top=(r.y as int64)+pad;
+        let side=size-2*pad;
+        var right=left+side;
+        if (slot<108) {
+            let next=s.pixels.Get(s.Index(slot+1));
+            right=Math.Imin(right,next.x as int64);
+        }
+        var changed: int64=0;
+        var y=top;
+        while (y<top+side) {
+            var x=left;
+            while (x<right) {
+                let i=((y*v.width+x)*4) as int32;
+                if (first[i]!=second[i] || first[i+1]!=second[i+1] || first[i+2]!=second[i+2]) { changed+=1; }
+                x+=1;
+            }
+            y+=1;
+        }
+        Io.Println("slot={slot} exposed motion={changed}");
+        Assert(changed>0);
+        total+=changed;
+        slot+=1;
+    }
+    // The eight visible patches are disjoint. Any extra changed pixel is
+    // motion leaking into the UI, the stack edges or the shop/inventory.
+    var all: int64=0;
+    var i: int32=0;
+    while (i<v.width*v.height*4) {
+        if (first[i]!=second[i] || first[i+1]!=second[i+1] || first[i+2]!=second[i+2]) { all+=1; }
+        i+=4;
+    }
+    Io.Println("hand changed={all} exposed={total}");
+    Assert(total==all && s.moves==0 && s.gold==4);
+    return checksum.crc32(first);
+}
+
+// Test a small subject patch independently of atmospheric particles.
+// Compare bottom-up GL rows against the original top-down capture.
+fn Subject(v: gui.Ui,first: bytes,f: layout.Frame,style: int64,looped: bool) {
+    var cx: int64=352;
+    var cy: int64=242;
+    if (style==2) { cx=198; cy=351; }
+    if (style==3) { cx=343; cy=201; }
+    if (style==4) { cx=395; cy=198; }
+    let x=f.artX+cx*f.side/625-8;
+    let y=f.artY+cy*f.side/625-8;
+    let raw=Ptr.Alloc(16*16*4);
+    gui.clip(v,0,0,0,0);
+    Ptr.CallVoid(gui.gl_proc("glReadPixels"),x,v.height-y-16,16,16,6408,5121,raw);
+    var changed: int64=0;
+    var i: int64=0;
+    while (i<256) {
+        let src=((y+15-i/16)*v.width+x+i%16)*4;
+        var diff: int64=0;
+        var ch: int64=0;
+        while (ch<3) {
+            let delta=(first[(src+ch) as int32] as int64)-Ptr.LoadU8(Ptr.Add(raw,i*4+ch));
+            if (delta<0) { diff-=delta; } else { diff+=delta; }
+            ch+=1;
+        }
+        if (looped) { Assert(diff==0); }
+        if (diff>24) { changed+=1; }
+        i+=1;
+    }
+    Ptr.Free(raw);
+    gui.present(v);
+    if (!looped) {
+        Io.Println("subject style={style} changed={changed}/256");
+        Assert(changed>=12);
+    }
+}
+
+// Regions are defined in the original painting. Compare against the same
+// frame with one material feature removed, before swapping buffers.
+fn Patch(v: gui.Ui,f: layout.Frame,first: bytes,x0: int64,y0: int64,x1: int64,y1: int64,detail: bool) -> int64 {
+    return PatchFrom(v,f,first,x0,y0,x1,y1,detail,0,0,v.width,v.height);
+}
+
+fn PatchFrom(v: gui.Ui,f: layout.Frame,first: bytes,x0: int64,y0: int64,x1: int64,y1: int64,
+             detail: bool,left: int64,top: int64,stride: int64,rows: int64) -> int64 {
+    let x=f.artX+x0*f.side/625;
+    let y=f.artY+y0*f.side/625;
+    let w=(x1-x0)*f.side/625;
+    let h=(y1-y0)*f.side/625;
+    Assert(w>1 && h>1 && x+w<=v.width && y+h<=v.height);
+    Assert(x>=left && y>=top && x+w<=left+stride && y+h<=top+rows);
+    let raw=Ptr.Alloc(w*h*4);
+    gui.clip(v,0,0,0,0);
+    Ptr.CallVoid(gui.gl_proc("glReadPixels"),x,v.height-y-h,w,h,6408,5121,raw);
+    var changed: int64=0;
+    var energy: int64=0;
+    var control: int64=0;
+    var i: int64=0;
+    while (i<w*h) {
+        let dst=4*((y-top+h-1-i/w)*stride+x-left+i%w);
+        var diff: int64=0;
+        var ch: int64=0;
+        while (ch<3) {
+            let a=first[(dst+ch) as int32] as int64;
+            let b=Ptr.LoadU8(Ptr.Add(raw,i*4+ch));
+            if (a>b) { diff+=a-b; } else { diff+=b-a; }
+            if (detail && i%w!=0) {
+                let da=a-(first[(dst+ch-4) as int32] as int64);
+                let db=b-Ptr.LoadU8(Ptr.Add(raw,i*4+ch-4));
+                energy+=da*da;
+                control+=db*db;
+            }
+            ch+=1;
+        }
+        if (diff>0) { changed+=1; }
+        i+=1;
+    }
+    Ptr.Free(raw);
+    if (detail) {
+        Io.Println("detail side={f.side} gradient2={energy} linear={control} changed={changed}");
+        Assert(control>0);
+        if (f.side>625) { Assert(changed>0 && energy>control); }
+        else { Assert(changed==0 && energy==control); }
+    }
+    return changed;
+}
+
+// Compare a fixed crop against identical input with both independent layers
+// off. Ignore the diffuse glow to count high-contrast wing and body pixels.
+// The two instants have nearly equal flight height but opposite wing phases.
+fn WingArea(v: gui.Ui,w: host.Window,t: gui.Texture,p: gui.MeshShader,plain: gui.MeshShader,
+            f: layout.Frame,us: int64,prefix: string) -> int64 {
+    let left=f.artX+50*f.side/625;
+    let bottom=v.height-f.artY-566*f.side/625;
+    let width=228*f.side/625;
+    let height=218*f.side/625;
+    let label=prefix+"Moth-"+ToString(us);
+    portrait.Draw(v,plain,t,w.system,w.inspect.item,us);
+    gui.clip(v,0,0,0,0);
+    let base=capture.Region(left,bottom,width,height,label+"-plain",false);
+    portrait.Draw(v,p,t,w.system,w.inspect.item,us);
+    gui.clip(v,0,0,0,0);
+    let final=capture.Region(left,bottom,width,height,label,true);
+    gui.present(v);
+    var area: int64=0;
+    var i: int32=0;
+    while (i<width*height*4) {
+        var j: int32=0;
+        var sum: int64=0;
+        while (j<3) {
+            let delta=(final[i+j] as int64)-(base[i+j] as int64);
+            if (delta<0) { sum-=delta; } else { sum+=delta; }
+            j+=1;
+        }
+        // The RGB sum of the diffuse violet glow is at most 203.
+        if (sum>210) { area+=1; }
+        i+=4;
+    }
+    return area;
+}
+
+fn Eclipse(v: gui.Ui,w: host.Window,t: gui.Texture,p: gui.MeshShader,plain: gui.MeshShader,
+           f: layout.Frame,first: bytes,prefix: string) {
+    portrait.Draw(v,plain,t,w.system,w.inspect.item,0);
+    let orbit=Patch(v,f,first,540,118,604,218,false);
+    let visor=Patch(v,f,first,288,148,403,235,false);
+    let beak=Patch(v,f,first,408,318,433,340,false);
+    let wing=Patch(v,f,first,69,367,228,511,false);
+    gui.present(v);
+    let enamel=portrait.Finish(v,true,true,false);
+    portrait.Draw(v,enamel,t,w.system,w.inspect.item,0);
+    let scales=Patch(v,f,first,45,330,255,551,false);
+    let offWing=Patch(v,f,first,288,148,403,235,false);
+    gui.present(v);
+    portrait.Release(v,enamel);
+    Io.Println("ECLIPSE scales={scales} offWing={offWing}");
+    Assert(offWing==0);
+    if (f.side==472) { Assert(scales==0); }
+    if (f.side==1250) { Assert(scales>1500); }
+    let folded=WingArea(v,w,t,p,plain,f,300000,prefix);
+    let spread=WingArea(v,w,t,p,plain,f,900000,prefix);
+    Io.Println("ECLIPSE side={f.side} orbit={orbit} visor={visor} beak={beak} wing={wing} folded={folded} spread={spread}");
+    Assert(visor==0 && beak==0 && orbit>100 && wing>750);
+    Assert(folded>400 && spread*10>folded*12);
+    portrait.Draw(v,p,t,w.system,w.inspect.item,6000000);
+    let last=Read(v,prefix+"Eclipse-loop",false);
+    Assert(checksum.crc32(first)==checksum.crc32(last));
+}
+
+// At 0.5 and 5.5 seconds the root position and head angle agree. Count
+// coverage against the matching painting, not color changes from highlights.
+fn Pectoral(v: gui.Ui,w: host.Window,t: gui.Texture,p: gui.MeshShader,plain: gui.MeshShader,
+            f: layout.Frame,us: int64) -> int64 {
+    portrait.Draw(v,p,t,w.system,w.inspect.item,us);
+    let span=f.side-f.side/2;
+    let left=f.artX+f.side/2;
+    let top=f.artY+f.side/2;
+    gui.clip(v,0,0,0,0);
+    let pose=capture.Region(left,v.height-top-span,span,span,"koi-fin",false);
+    portrait.Draw(v,plain,t,w.system,w.inspect.item,us);
+    let eye=PatchFrom(v,f,pose,417,410,426,419,false,left,top,span,span);
+    let fin=PatchFrom(v,f,pose,409,449,426,479,false,left,top,span,span);
+    gui.present(v);
+    Io.Println("SOLAR us={us} eye={eye} nearFin={fin}");
+    Assert(eye>20);
+    return fin;
+}
+
+// Locate the dark slit inside the green iris, clear of both eyelids.
+// Measure in tenths of a screen pixel, relative to the painted eye.
+fn Pupil(pixels:bytes,width:int64,f:layout.Frame) -> int64 {
+    let cx=f.artX+395*f.side/625;
+    let cy=f.artY+198*f.side/625;
+    var count:int64=0;
+    var moment:int64=0;
+    var x:int64=cx;
+    while (x<cx+15*f.side/625) {
+        var y:int64=cy+(x-cx)*38/100;
+        let end=y+4*f.side/625;
+        while (y<end) {
+            let offset=((y*width+x)*4) as int32;
+            if (pixels[offset+1]<83 && pixels[offset]<69) {
+                moment+=x-cx;
+                count+=1;
+            }
+            y+=1;
+        }
+        x+=1;
+    }
+    Assert(count>0);
+    return moment*10/count;
+}
+
+// Freeze only the dragon. The light sweep, particles, koi and framing
+// receive identical inputs on both draws. Remove the koi independently
+// to prove that a moving whisker really passes behind its head.
+fn Dragon(v: gui.Ui,w: host.Window,t: gui.Texture,p: gui.MeshShader,plain: gui.MeshShader,
+          f: layout.Frame,first: bytes,prefix: string) {
+    let item=w.inspect.item;
+    let held=portrait.HeldDragon(v,true);
+    portrait.Draw(v,held,t,w.system,item,0);
+    let iris=Patch(v,f,first,378,187,415,210,false);
+    let horn=Patch(v,f,first,164,42,290,131,false);
+    let whisker=Patch(v,f,first,258,305,390,445,false);
+    let flame=Patch(v,f,first,533,265,615,381,false);
+    let masked=Patch(v,f,first,414,397,425,407,false);
+    gui.present(v);
+    portrait.Release(v,held);
+    let bare=portrait.HeldDragon(v,false);
+    portrait.Draw(v,bare,t,w.system,item,0);
+    let side=f.side/4;
+    let left=f.artX+f.side/2;
+    let top=f.artY+f.side/2;
+    gui.clip(v,0,0,0,0);
+    let crop=capture.Region(left,v.height-top-side,side,side,"whisker",false);
+    portrait.Draw(v,plain,t,w.system,item,0);
+    let exposed=PatchFrom(v,f,crop,414,397,425,407,false,left,top,side,side);
+    gui.present(v);
+    portrait.Release(v,bare);
+    Io.Println("DRAGON iris={iris} horn={horn} whisker={whisker} flame={flame} underKoi={masked} exposed={exposed}");
+    Assert(iris>65 && whisker>200 && flame>250 && horn==0);
+    Assert(exposed>8 && masked==0);
+    portrait.Draw(v,p,t,w.system,item,3000000);
+    let inhale=Read(v,prefix+"Inhale",f.side==472);
+    let leap=Pupil(first,v.width,f);
+    let dive=Pupil(inhale,v.width,f);
+    Io.Println("DRAGON pupilX10 leap={leap} dive={dive}");
+    Assert(dive>leap+2*f.side/100);
+}
+
+// Use the same atlas and clock for both sides of each comparison. The
+// painted wave at the lower right must survive even when the carp dives.
+fn Solar(v: gui.Ui,w: host.Window,t: gui.Texture,p: gui.MeshShader,plain: gui.MeshShader,
+         f: layout.Frame,first: bytes,prefix: string) {
+    let item=w.inspect.item;
+    Dragon(v,w,t,p,plain,f,first,prefix);
+    portrait.Draw(v,plain,t,w.system,item,0);
+    let face=Patch(v,f,first,351,161,453,252,false);
+    let head=Patch(v,f,first,401,386,434,425,false);
+    let tail=Patch(v,f,first,478,448,545,507,false);
+    let surf=Patch(v,f,first,463,539,565,589,false);
+    gui.present(v);
+    Io.Println("SOLAR side={f.side} head={head} tail={tail} face={face} surf={surf}");
+    Assert(head>200 && tail>50 && face==0 && surf==0);
+    let smooth=portrait.Finish(v,true,true,false);
+    portrait.Draw(v,smooth,t,w.system,item,0);
+    let scales=Patch(v,f,first,397,398,508,505,false);
+    let offBody=Patch(v,f,first,346,302,393,384,false);
+    gui.present(v);
+    portrait.Release(v,smooth);
+    Io.Println("SOLAR side={f.side} engraving={scales} offBody={offBody}");
+    Assert(offBody==0);
+    if (f.side==472) { Assert(scales==0); }
+    if (f.side==1250) { Assert(scales>600); }
+    portrait.Draw(v,p,t,w.system,item,3000000);
+    let span=f.side-f.side/2;
+    let left=f.artX+f.side/2;
+    let top=f.artY;
+    gui.clip(v,0,0,0,0);
+    let dive=capture.Region(left,v.height-top-f.side,span,f.side,prefix+"Dive",false);
+    portrait.Draw(v,plain,t,w.system,item,3000000);
+    let submerged=PatchFrom(v,f,dive,449,543,554,612,false,left,top,span,f.side);
+    let above=PatchFrom(v,f,dive,401,386,434,425,false,left,top,span,f.side);
+    gui.present(v);
+    let cutaway=portrait.Layered(v,true,true,true,false);
+    portrait.Draw(v,cutaway,t,w.system,item,3000000);
+    let hidden=PatchFrom(v,f,dive,449,543,554,612,false,left,top,span,f.side);
+    let clear=PatchFrom(v,f,dive,351,161,453,252,false,left,top,span,f.side);
+    gui.present(v);
+    portrait.Release(v,cutaway);
+    Io.Println("SOLAR side={f.side} submerged={submerged} behindCrest={hidden} oldHead={above} faceLeak={clear}");
+    Assert(submerged==0 && hidden>700 && above<head/3 && clear==0);
+    let swept=Pectoral(v,w,t,p,plain,f,500000);
+    let back=Pectoral(v,w,t,p,plain,f,5500000);
+    Assert(swept>back+60);
+    portrait.Draw(v,p,t,w.system,item,6000000);
+    let last=Read(v,prefix+"Loop",false);
+    Assert(checksum.crc32(first)==checksum.crc32(last));
+}
+
+fn Layers(v: gui.Ui,f: layout.Frame,first: bytes) {
+    // This sector of the dial crosses both the hat and the open sky.
+    let hat=Patch(v,f,first,383,17,421,39,false);
+    let water=Patch(v,f,first,546,240,595,290,false);
+    let face=Patch(v,f,first,264,163,378,256,false);
+    let jewel=Patch(v,f,first,166,368,237,395,false);
+    Io.Println("TIDE side={f.side} dial={water} hat={hat} face={face} pendant={jewel}");
+    Assert(hat==0 && face==0 && water>80 && jewel>15);
+    gui.present(v);
+}
+
+fn Compare(a: bytes,b: bytes,width: int64,height: int64,f: layout.Frame,item: int64,style: int64) {
+    Assert(f.ok && f.side>0 && f.artX>f.x && f.artY>f.y);
+    Assert(f.artX+f.side<f.x+f.w && f.artY+f.side<f.y+f.h);
+    Assert(f.x>=0 && f.y>=0 && f.x+f.w<=width && f.y+f.h<=height);
+    var inside: int64=0;
+    var outside: int64=0;
+    // This patch of the painting is below faces and away from edge sparks.
+    // A whole-image pan, warp or tint must not pass as local motion.
+    let patchX=f.artX+f.side*45/100;
+    let patchY=f.artY+f.side*80/100;
+    let span=f.side/10;
+    Assert(span>0);
+    var patchChanges: int64=0;
+    var y: int64=0;
+    var i: int32=0;
+    while (y<height) {
+        var x: int64=0;
+        while (x<width) {
+            if (a[i]!=b[i] || a[i+1]!=b[i+1] || a[i+2]!=b[i+2]) {
+                if (x>=f.artX && x<f.artX+f.side && y>=f.artY && y<f.artY+f.side) { inside+=1; }
+                else { outside+=1; }
+                if (x>=patchX && x<patchX+span && y>=patchY && y<patchY+span) { patchChanges+=1; }
+            }
+            x+=1;
+            i+=4;
+        }
+        y+=1;
+    }
+    // Every pixel in the frame, title and background must stay fixed.
+    Io.Println("inspect style={style} item={item} side={f.side} changed={inside} outside={outside} patchChanges={patchChanges}");
+    Assert(inside>0 && outside==0 && patchChanges==0);
+}
+
+// Reuse this one HD surface for the two changed input routes. AppKit events
+// go to this process only. No system pointer or application focus is set.
+fn InputHandoff(v:gui.Ui,w:host.Window) {
+    let s=w.system;
+    events.QueueKey(36);
+    w.Poll(v);
+    Assert(s.moves==1 && s.Item(104)==0);
+    let rect=s.pixels.Get(s.Index(108));
+    let x=(rect.x as int64)+4;
+    let y=(rect.y as int64)+(rect.h as int64)/2;
+    pointer.Queue(v,1,x,y); w.Poll(v);
+    Assert(s.source==108 && s.owner==0 && gui.has_capture(v));
+    events.QueueKey(15); w.Poll(v);
+    Assert(v.key==82 && !w.inspect.reset && s.owner==0 && s.moves==1 && gui.has_capture(v));
+    pointer.Queue(v,2,x,y); w.Poll(v);
+    Assert(s.owner<0 && !gui.has_capture(v) && s.Item(108)==0 && s.moves==2);
+    Io.Println("ember_reset during_drag=blocked moves={s.moves} gold={s.gold}");
+
+    let play=battle.New();
+    play.Poll(v);
+    let a=play.board;
+    var i:int64=0;
+    while (i<4) {
+        events.QueueKey(124); play.Poll(v);
+        Assert(play.active && v.key==39 && play.keys.active);
+        i+=1;
+    }
+    a.Tick(250000);
+    Assert(a.hover==4 && a.cards.Pick(a.game.hand,0,668,650)==5);
+    pointer.Queue(v,1,668,650); play.Poll(v);
+    Assert(!play.keys.active && a.held==4 && gui.has_capture(v));
+    pointer.Queue(v,2,640,390); play.Poll(v);
+    let expected=duel.New();
+    Assert(expected.Play(4,0) && !gui.has_capture(v) && !a.Dragging());
+    let actual=duel.Hash(a.game);
+    AssertEq(actual,duel.Hash(expected));
+    Io.Println("ember_handoff card=4 under=5 hash={actual}");
+}
+
+// Keep encoding and filesystem waits out of the foreground event sequence.
+fn StoreFrame(v:gui.Ui,pixels:bytes,label:string) {
+    let width=v.width as int32;
+    let height=v.height as int32;
+    Assert(pixels.Len()==width*height*4);
+    let out=png.encode_rgba8(pixels,0,width,height,width*4,33554432);
+    Assert(out.ok && Json.AsBool(Json.Get(Sys.FsWriteByteBuf("build/"+label+".png",out.data),"ok")));
+}
+
+fn Ember(v:gui.Ui,w:host.Window,t:gui.Texture,p:gui.MeshShader) {
+    let s=w.system;
+    board.Draw(v,t,s,p,0);
+    let original=checksum.crc32(Read(v,"ember-table",false));
+    Key(v,w,124,39,105,false);
+    Key(v,w,124,39,106,false);
+    Key(v,w,49,32,106,true);
+    let item=w.inspect.item;
+    Assert(item==13);
+    let f=layout.Fit(s.panelX,s.panelY,s.panelW,s.panelH);
+    let plain=portrait.Material(v,true,false);
+    portrait.Draw(v,p,t,s,item,0);
+    let first=Read(v,"ember-start",false);
+    portrait.Draw(v,p,t,s,item,1500000);
+    let rear=Read(v,"ember-rear",false);
+    portrait.Draw(v,plain,t,s,item,1500000);
+    let leaf=Patch(v,f,rear,84,55,123,138,false);
+    let ear=Patch(v,f,rear,142,71,161,118,false);
+    Io.Println("ember rear={leaf} ear={ear}");
+    Assert(leaf>15 && ear==0);
+    portrait.Draw(v,p,t,s,item,2120000);
+    let near=Read(v,"Ember-HD-Leaf",false);
+    Compare(first,near,v.width,v.height,f,item,1);
+    portrait.Draw(v,plain,t,s,item,2120000);
+    let muzzle=Patch(v,f,near,470,225,535,304,false);
+    let eye=Patch(v,f,near,328,223,379,260,false);
+    let cheek=Patch(v,f,near,329,282,401,339,false);
+    Io.Println("ember muzzle={muzzle} eye={eye} cheek={cheek}");
+    Assert(muzzle>100 && eye>40 && cheek==0);
+    portrait.Draw(v,p,t,s,item,2291831);
+    Subject(v,near,f,1,false);
+    portrait.Draw(v,p,t,s,item,3040000);
+    let risen=Read(v,"Ember-HD-Gust",false);
+    portrait.Draw(v,plain,t,s,item,3040000);
+    let high=Patch(v,f,risen,530,95,610,178,false);
+    let whiskers=Patch(v,f,risen,525,236,603,370,false);
+    let gone=Patch(v,f,risen,470,226,524,251,false);
+    Io.Println("ember risen={high} whiskers={whiskers} cleared={gone}");
+    Assert(high>40 && whiskers>25 && gone==0);
+    portrait.Draw(v,p,t,s,item,6000000);
+    let loop=checksum.crc32(Read(v,"ember-loop",false));
+    Assert(loop==checksum.crc32(first));
+    Key(v,w,53,27,106,false);
+    Key(v,w,123,37,105,false);
+    Key(v,w,123,37,104,false);
+    board.Draw(v,t,s,p,6000000);
+    Assert(checksum.crc32(Read(v,"ember-table-after",false))==original);
+    Assert(Ptr.CallI32(gui.gl_proc("glGetError"))==0);
+    portrait.Release(v,plain);
+    InputHandoff(v,w);
+    StoreFrame(v,near,"Ember-HD-Leaf");
+    StoreFrame(v,risen,"Ember-HD-Gust");
+    Io.Println("Ember PASS {v.width}x{v.height} loop={loop} restored={original}");
+}
+
+fn main() {
+    if (os.platform()!="macos") { Io.Println("Requires macOS"); os.exit(1); }
+    let args=Os.Args();
+    let ember=args.Len()==1 && args.Get(0)=="--ember";
+    let solar=args.Len()==1 && (args.Get(0)=="--solar" || args.Get(0)=="--solar-4k");
+    let handOnly=args.Len()==1 && (args.Get(0)=="--hand" || args.Get(0)=="--hand-4k");
+    let uhd=args.Len()==1 && (args.Get(0)=="--4k" || args.Get(0)=="--solar-4k" || args.Get(0)=="--hand-4k");
+    Assert(args.Len()==0 || uhd || solar || handOnly || ember);
+    var width: int64=1280;
+    var height: int64=720;
+    var prefix="Inspect-";
+    if (uhd) { width=3840; height=2160; prefix="Inspect4K-"; }
+    let v=gui.window("Starfall    /    Inspection replay",width,height);
+    let w=host.New();
+    events.WaitWindow(w.foreground,v);
+    w.Poll(v);
+    if (uhd && (v.width!=width || v.height!=height)) {
+        pointer.RequestContentSize(v,width,height);
+        w.Poll(v);
+    }
+    Io.Println("InspectionProbe viewport {v.width}x{v.height} requested {width}x{height}");
+    if (v.width!=width || v.height!=height) { gui.shutdown(v); os.exit(1); }
+    let t=host.Atlas(v);
+    let p=portrait.New(v);
+    let s=w.system;
+    CheckState(v,w,104,false);
+    if (ember) {
+        Ember(v,w,t,p);
+        portrait.Release(v,p);
+        gui.release_texture_for(v,t);
+        gui.shutdown(v);
+        return;
+    }
+    let original=Hand(v,t,w,p);
+    if (handOnly) {
+        board.Draw(v,t,s,p,6000000);
+        Assert(checksum.crc32(Read(v,"board-after",false))==original);
+        CheckState(v,w,104,false);
+        portrait.Release(v,p);
+        gui.release_texture_for(v,t);
+        gui.shutdown(v);
+        Io.Println("Hand motion PASS {width}x{height}");
+        return;
+    }
+    let plain=portrait.Material(v,true,false);
+    let linear=portrait.Material(v,false,true);
+    var slot: int64=104;
+    var end: int64=107;
+    if (solar) {
+        slot=105;
+        end=105;
+        prefix="Solar-HD-";
+        if (uhd) { prefix="Solar-4K-"; }
+    }
+    while (slot<=end) {
+        if (slot>104) { Key(v,w,124,39,slot,false); }
+        let item=s.Item(slot);
+        let style=(item-1)%4+1;
+        Key(v,w,49,32,slot,true);
+        Assert(w.inspect.item==item);
+        Key(v,w,36,13,slot,true);
+        Key(v,w,15,82,slot,true);
+        Key(v,w,124,39,slot,true);
+        Key(v,w,126,38,slot,true);
+        Assert(v.width==width && v.height==height);
+        let frame=layout.Fit(s.panelX,s.panelY,s.panelW,s.panelH);
+        let label=prefix+ToString(style);
+        portrait.Draw(v,p,t,s,w.inspect.item,0);
+        if (solar && uhd) {
+            let side=frame.side;
+            gui.clip(v,0,0,0,0);
+            capture.Region(frame.artX+side/2,v.height-frame.artY-side,side/2,side/2,prefix+"Detail",true);
+        }
+        let first=Read(v,label,true);
+        if (style==2) {
+            portrait.Draw(v,plain,t,s,item,0);
+            Layers(v,frame,first);
+        } else if (style==3) {
+            Eclipse(v,w,t,p,plain,frame,first,prefix);
+        } else if (style==4) {
+            Solar(v,w,t,p,plain,frame,first,prefix);
+        }
+        var cx: int64=352;
+        var cy: int64=242;
+        if (style==2) { cx=300; cy=198; }
+        if (style==3) { cx=343; cy=201; }
+        if (style==4) { cx=395; cy=198; }
+        portrait.Draw(v,linear,t,s,item,0);
+        Patch(v,frame,first,cx-52,cy-35,cx+52,cy+35,true);
+        gui.present(v);
+        portrait.Draw(v,p,t,s,w.inspect.item,1000000);
+        let second=Read(v,label+"-1s",false);
+        Compare(first,second,width,height,frame,item,style);
+        // Phase 2.4 radians closes the eyelids and swings the pendant.
+        portrait.Draw(v,p,t,s,item,2291831);
+        Subject(v,first,frame,style,false);
+        portrait.Draw(v,p,t,s,item,6000000);
+        Subject(v,first,frame,style,true);
+        if (slot%2==0) { Key(v,w,53,27,slot,false); }
+        else { DismissClick(v,w,slot); }
+        slot+=1;
+    }
+    // Restore the initial focus using board navigation, then compare the
+    // complete board to catch leaked shader state as well as changed content.
+    slot=end;
+    while (slot>104) {
+        slot-=1;
+        Key(v,w,123,37,slot,false);
+    }
+    board.Draw(v,t,w.system,p,6000000);
+    Assert(checksum.crc32(Read(v,"board-after",false))==original);
+    // A second, independent click at the same location must still
+    // capture slot 108, then play it exactly once after release.
+    Key(v,w,49,32,104,true);
+    DismissClick(v,w,104);
+    let card=s.pixels.Get(s.Index(108));
+    let x=(card.x as int64)+4;
+    let y=(card.y as int64)+(card.h as int64)/2;
+    pointer.Queue(v,1,x,y);
+    w.Poll(v);
+    Assert(v.key==513 && s.source==108 && gui.has_capture(v) && s.moves==0);
+    pointer.Queue(v,2,x,y);
+    w.Poll(v);
+    Assert(v.key==514 && s.owner<0 && !gui.has_capture(v) && !v.host.drag_samples);
+    Assert(s.Item(108)==0 && s.Item(104)==11 && s.moves==1 && s.played==1 && s.gold==5);
+    Io.Println("fresh click after repeated dismissal moves={s.moves} played={s.played} gold={s.gold}");
+    portrait.Release(v,plain);
+    portrait.Release(v,linear);
+    portrait.Release(v,p);
+    gui.release_texture_for(v,t);
+    gui.shutdown(v);
+    Io.Println("InspectionProbe PASS {width}x{height} solarOnly={solar}, keyboard and click dismissal, board restored");
+}

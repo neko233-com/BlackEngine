@@ -1,0 +1,138 @@
+// Shared by macOS examples. The caller checks the front window once per poll
+// before sampling any held keys. Selectors and NSApplication are borrowed.
+import gui;
+import os;
+
+@Version("1")
+
+fn Select(register: ptr, name: string) -> ptr {
+    let text = Ptr.ToCstr(name);
+    let selector = Ptr.CallPtr(register, text);
+    Ptr.Free(text);
+    return selector;
+}
+
+fn Objc(symbol: string) -> ptr {
+    return Ptr.Resolve("/usr/lib/libobjc.A.dylib", symbol);
+}
+
+pub class MacInput {
+    msg: ptr;
+    app: ptr;
+    running: ptr;
+    current: ptr;
+    active: ptr;
+    keyWindow: ptr;
+    ordered: ptr;
+    windows: ptr;
+    count: ptr;
+    visible: ptr;
+    first: ptr;
+    canKey: ptr;
+    mini: ptr;
+    pushPool: ptr;
+    popPool: ptr;
+    down: ptr;
+    profile: bool;
+    singleWindowTrial: bool;
+    lookupUs: int64;
+    activeUs: int64;
+    orderUs: int64;
+    singlePolls: int64;
+
+    fn Connect() {
+        if (!Ptr.IsNull(self.down)) { return; }
+        if (os.platform() != "macos") {
+            Io.Println("platform: held-key input requires the macOS window backend");
+            os.exit(1);
+        }
+        let reg = Objc("sel_registerName");
+        self.msg = Objc("objc_msgSend");
+        self.pushPool = Objc("objc_autoreleasePoolPush");
+        self.popPool = Objc("objc_autoreleasePoolPop");
+        let cls = Select(Objc("objc_getClass"), "NSApplication");
+        self.app = Ptr.CallPtr(self.msg, cls, Select(reg, "sharedApplication"));
+        self.running = Select(Objc("objc_getClass"), "NSRunningApplication");
+        self.current = Select(reg, "currentApplication");
+        self.active = Select(reg, "isActive");
+        self.keyWindow = Select(reg, "keyWindow");
+        self.ordered = Select(reg, "orderedWindows");
+        if (self.profile && self.singleWindowTrial) {
+            self.windows = Select(reg, "windows");
+            self.count = Select(reg, "count");
+            self.visible = Select(reg, "isVisible");
+        }
+        self.first = Select(reg, "firstObject");
+        self.canKey = Select(reg, "canBecomeKeyWindow");
+        self.mini = Select(reg, "isMiniaturized");
+        self.down = Ptr.Resolve("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics", "CGEventSourceKeyState");
+        if (Ptr.IsNull(self.down) || Ptr.IsNull(self.app)) {
+            Io.Println("platform: AppKit or CoreGraphics keyboard input unavailable");
+            os.exit(1);
+        }
+    }
+
+    fn Foreground(window: ptr) -> bool {
+        // wang-gui 0.3.3 drains AppKit activation events without sendEvent:.
+        // NSApplication.keyWindow can consequently remain nil. Require the
+        // active process and the frontmost eligible window in this app.
+        var start: int64=0;
+        if (self.profile) { start=gui.micros(); self.orderUs=0; }
+        let running = Ptr.CallPtr(self.msg, self.running, self.current);
+        if (self.profile) {
+            let now=gui.micros();
+            self.lookupUs=now-start;
+            start=now;
+        }
+        let active=Ptr.CallI32(self.msg, running, self.active) % 256 == 1;
+        if (self.profile) { self.activeUs=gui.micros()-start; }
+        if (!active) { return false; }
+        if (Ptr.CallI32(self.msg, window, self.mini) % 256 != 0) { return false; }
+        let key = Ptr.CallPtr(self.msg, self.app, self.keyWindow);
+        if (!Ptr.IsNull(key)) { return key == window; }
+        if (self.profile) { start=gui.micros(); }
+        // Explicit timing trial only. Keep the ordinary orderedWindows
+        // path: the trial increased the count of frames over 16.67 ms.
+        var front=Ptr.Null();
+        if (self.profile && self.singleWindowTrial && !Ptr.IsNull(self.windows)) {
+            // Never cache foreground state or infer a single window by
+            // filtering out hidden windows. Ambiguity requires full order.
+            let all=Ptr.CallPtr(self.msg,self.app,self.windows);
+            if (!Ptr.IsNull(all) && Ptr.CallI64(self.msg,all,self.count)==1
+                    && Ptr.CallPtr(self.msg,all,self.first)==window
+                    && Ptr.CallI32(self.msg,window,self.visible)%256==1) {
+                front=window;
+                self.singlePolls+=1;
+            }
+        }
+        if (Ptr.IsNull(front)) {
+            let ordered = Ptr.CallPtr(self.msg, self.app, self.ordered);
+            front=Ptr.CallPtr(self.msg,ordered,self.first);
+        }
+        if (self.profile) { self.orderUs=gui.micros()-start; }
+        return front == window
+            && Ptr.CallI32(self.msg, window, self.canKey) % 256 == 1;
+    }
+
+    pub fn CanRead(v: gui.Ui) -> bool {
+        if (v.close || v.host.closed || Ptr.IsNull(v.host.hwnd)) { return false; }
+        self.Connect();
+        let pool = Ptr.CallPtr(self.pushPool);
+        let focused = self.Foreground(v.host.hwnd);
+        Ptr.CallI64(self.popPool, pool);
+        return focused;
+    }
+
+    pub fn Held(physical: int64) -> bool {
+        return !Ptr.IsNull(self.down) && Ptr.CallI32(self.down, 0, physical) % 256 == 1;
+    }
+}
+
+pub fn New() -> MacInput {
+    return new MacInput { msg: Ptr.Null(), app: Ptr.Null(), running: Ptr.Null(),
+            current: Ptr.Null(), active: Ptr.Null(), keyWindow: Ptr.Null(),
+            ordered: Ptr.Null(), windows:Ptr.Null(), count:Ptr.Null(), visible:Ptr.Null(),
+            first: Ptr.Null(), canKey: Ptr.Null(), mini: Ptr.Null(),
+            pushPool: Ptr.Null(), popPool: Ptr.Null(), down: Ptr.Null(),
+            profile:false,singleWindowTrial:false,lookupUs:0,activeUs:0,orderUs:0,singlePolls:0 };
+}

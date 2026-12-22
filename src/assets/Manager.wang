@@ -50,6 +50,205 @@ pub class AssetManager {
     requests: List<AssetRequest>;
     events: List<AssetEvent>;
     next_request: int64;
+
+    fn AppendEntry(path: string, present: bool, bytes: int64, err: string) -> int64 {
+        let id = self.entries.Len() as int64;
+        var generation: int64 = 0;
+        if (present) { generation = 1; }
+        self.entries.Push(new AssetEntry {
+            path: path, refs: generation, loaded: present, bytes: bytes, err: err,
+            stamp: 0, hash: 0, generation: generation, present: present, watched: false,
+        });
+        self.index.Set(path, id);
+        return id;
+    }
+
+    fn Load(path: string, exists: bool, bytes: int64) -> int64 {
+        let hit = FindEntry(self, path);
+        if (hit >= 0) {
+            let e = self.entries.Get(hit as int32);
+            self.hits += 1;
+            if (e.loaded) {
+                e.refs += 1;
+                return hit;
+            }
+            if (!exists) {
+                e.present = false;
+                e.err = "missing: " + path;
+                return hit;
+            }
+            self.disk_reads += 1;
+            e.present = true;
+            e.loaded = true;
+            e.bytes = bytes;
+            e.err = "";
+            e.generation += 1;
+            e.refs += 1;
+            return hit;
+        }
+        self.misses += 1;
+        if (!exists) { return self.AppendEntry(path, false, 0, "missing: " + path); }
+        self.disk_reads += 1;
+        return self.AppendEntry(path, true, bytes, "");
+    }
+
+    fn Acquire(h: int64) {
+        let e = self.entries.Get(h as int32);
+        e.refs += 1;
+    }
+
+    fn Release(h: int64) {
+        let e = self.entries.Get(h as int32);
+        if (e.refs > 0) {
+            e.refs -= 1;
+        }
+        if (e.refs == 0) {
+            e.loaded = false;
+            e.bytes = 0;
+        }
+    }
+
+    fn RequestAsync(path: string, priority: int64) -> int64 {
+        var i: int64 = 0;
+        while (i < self.requests.Len()) {
+            let r = self.requests.Get(i as int32);
+            if (r.path == path && r.state == "queued") { return r.id; }
+            i += 1;
+        }
+        let id = self.next_request;
+        self.next_request += 1;
+        let hit = FindEntry(self, path);
+        if (hit >= 0 && self.entries.Get(hit as int32).loaded) {
+            self.hits += 1;
+            self.entries.Get(hit as int32).refs += 1;
+            self.requests.Push(new AssetRequest {
+                id: id, path: path, priority: priority, state: "done", handle: hit, error: "",
+            });
+            return id;
+        }
+        self.requests.Push(new AssetRequest {
+            id: id, path: path, priority: priority, state: "queued", handle: -1, error: "",
+        });
+        return id;
+    }
+
+    fn CompleteAsync(id: int64, exists: bool, bytes: int64, stamp: int64, hash: int64) -> bool {
+        let ri = RequestIndex(self, id);
+        if (ri < 0) { return false; }
+        let r = self.requests.Get(ri as int32);
+        if (r.state != "queued") { return false; }
+        if (!exists) {
+            let h = ManagerLoad(self, r.path, false, 0);
+            r.state = "failed";
+            r.handle = -1;
+            r.error = "missing: " + r.path;
+            self.events.Push(new AssetEvent { kind: "failed", path: r.path, handle: h, generation: 0 });
+            return false;
+        }
+        let h = ManagerLoad(self, r.path, true, bytes);
+        let e = self.entries.Get(h as int32);
+        e.stamp = stamp;
+        e.hash = hash;
+        e.present = true;
+        if (e.generation == 0) { e.generation = 1; }
+        r.state = "done";
+        r.handle = h;
+        r.error = "";
+        self.events.Push(new AssetEvent { kind: "loaded", path: r.path, handle: h, generation: e.generation });
+        return true;
+    }
+
+    fn FailAsync(id: int64, error: string) -> bool {
+        let ri = RequestIndex(self, id);
+        if (ri < 0) { return false; }
+        let r = self.requests.Get(ri as int32);
+        if (r.state != "queued") { return false; }
+        r.state = "failed";
+        r.handle = -1;
+        r.error = error;
+        self.events.Push(new AssetEvent { kind: "failed", path: r.path, handle: -1, generation: 0 });
+        return true;
+    }
+
+    fn CancelAsync(id: int64) -> bool {
+        let ri = RequestIndex(self, id);
+        if (ri < 0) { return false; }
+        let r = self.requests.Get(ri as int32);
+        if (r.state != "queued") { return false; }
+        r.state = "cancelled";
+        r.handle = -1;
+        self.events.Push(new AssetEvent { kind: "cancelled", path: r.path, handle: -1, generation: 0 });
+        return true;
+    }
+
+    fn Watch(path: string, exists: bool, bytes: int64, stamp: int64, hash: int64) -> int64 {
+        let h = EnsureEntry(self, path);
+        let e = self.entries.Get(h as int32);
+        e.watched = true;
+        e.present = exists;
+        if (exists) {
+            e.bytes = bytes;
+            e.stamp = stamp;
+            e.hash = hash;
+            if (e.generation == 0) { e.generation = 1; }
+        } else {
+            e.loaded = false;
+            e.err = "missing: " + path;
+        }
+        return h;
+    }
+
+    fn Poll(path: string, exists: bool, bytes: int64, stamp: int64, hash: int64) -> int32 {
+        let hit = FindEntry(self, path);
+        if (hit < 0) { return -1; }
+        let e = self.entries.Get(hit as int32);
+        if (!e.watched) { return -1; }
+        if (e.present && exists) {
+            // Fast path: identical metadata avoids hashing; equal hash is a touch.
+            if (e.stamp == stamp && e.bytes == bytes) {
+                if (hash == 0 || hash == e.hash) { return 0; }
+            }
+            if (hash != 0 && hash == e.hash) {
+                e.stamp = stamp;
+                return 0;
+            }
+            e.present = true;
+            e.bytes = bytes;
+            e.stamp = stamp;
+            e.hash = hash;
+            e.err = "";
+            e.generation += 1;
+            if (e.refs > 0) { e.loaded = true; }
+            self.reloads += 1;
+            self.events.Push(new AssetEvent { kind: "changed", path: path, handle: hit, generation: e.generation });
+            return 1;
+        }
+        if (e.present && !exists) {
+            e.present = false;
+            e.loaded = false;
+            e.bytes = 0;
+            e.err = "missing: " + path;
+            e.stamp = stamp;
+            e.hash = 0;
+            e.generation += 1;
+            self.reloads += 1;
+            self.events.Push(new AssetEvent { kind: "missing", path: path, handle: hit, generation: e.generation });
+            return 2;
+        }
+        if (!e.present && exists) {
+            e.present = true;
+            e.bytes = bytes;
+            e.stamp = stamp;
+            e.hash = hash;
+            e.err = "";
+            e.generation += 1;
+            if (e.refs > 0) { e.loaded = true; }
+            self.reloads += 1;
+            self.events.Push(new AssetEvent { kind: "appeared", path: path, handle: hit, generation: e.generation });
+            return 3;
+        }
+        return 0;
+    }
 }
 
 pub fn ManagerNew() -> AssetManager {
@@ -73,62 +272,15 @@ fn FindEntry(mgr: AssetManager, path: string) -> int64 {
     return -1;
 }
 
-fn AddEntry(mgr: AssetManager, e: AssetEntry) -> int64 {
-    mgr.entries.Push(e);
-    let id = mgr.entries.Len() - 1;
-    mgr.index.Set(e.path, id);
-    return id;
-}
-
 fn EnsureEntry(mgr: AssetManager, path: string) -> int64 {
     let hit = FindEntry(mgr, path);
     if (hit >= 0) { return hit; }
-    let e = new AssetEntry {
-        path: path, refs: 0, loaded: false, bytes: 0, err: "",
-        stamp: 0, hash: 0, generation: 0, present: false, watched: false,
-    };
-    return AddEntry(mgr, e);
+    return mgr.AppendEntry(path, false, 0, "");
 }
 
 // Sync Load (or cache hit). Hosts on web should prefer request_async.
 pub fn ManagerLoad(mgr: AssetManager, path: string, exists: bool, bytes: int64) -> int64 {
-    let hit = FindEntry(mgr, path);
-    if (hit >= 0) {
-        let e = mgr.entries.Get(hit as int32);
-        mgr.hits += 1;
-        if (e.loaded) {
-            e.refs += 1;
-            return hit;
-        }
-        if (!exists) {
-            e.present = false;
-            e.err = "missing: " + path;
-            return hit;
-        }
-        mgr.disk_reads += 1;
-        e.present = true;
-        e.loaded = true;
-        e.bytes = bytes;
-        e.err = "";
-        e.generation += 1;
-        e.refs += 1;
-        return hit;
-    }
-    mgr.misses += 1;
-    var e = new AssetEntry {
-        path: path, refs: 0, loaded: false, bytes: 0, err: "",
-        stamp: 0, hash: 0, generation: 0, present: exists, watched: false,
-    };
-    if (!exists) {
-        e.err = "missing: " + path;
-        return AddEntry(mgr, e);
-    }
-    mgr.disk_reads += 1;
-    e.loaded = true;
-    e.bytes = bytes;
-    e.refs = 1;
-    e.generation = 1;
-    return AddEntry(mgr, e);
+    return mgr.Load(path, exists, bytes);
 }
 
 pub fn ManagerLoadSync(mgr: AssetManager, path: string, exists: bool, bytes: int64) -> int64 {
@@ -136,19 +288,11 @@ pub fn ManagerLoadSync(mgr: AssetManager, path: string, exists: bool, bytes: int
 }
 
 pub fn ManagerAcquire(mgr: AssetManager, h: int64) {
-    let e = mgr.entries.Get(h as int32);
-    e.refs += 1;
+    mgr.Acquire(h);
 }
 
 pub fn ManagerRelease(mgr: AssetManager, h: int64) {
-    let e = mgr.entries.Get(h as int32);
-    if (e.refs > 0) {
-        e.refs -= 1;
-    }
-    if (e.refs == 0) {
-        e.loaded = false;
-        e.bytes = 0;
-    }
+    mgr.Release(h);
 }
 
 pub fn ManagerIsLoaded(mgr: AssetManager, h: int64) -> bool {
@@ -190,27 +334,7 @@ fn RequestIndex(mgr: AssetManager, id: int64) -> int64 {
 // Async request: cached entries complete immediately (acquiring one ref);
 // otherwise a queued request is deduplicated by path. Web hosts drive it.
 pub fn ManagerRequestAsync(mgr: AssetManager, path: string, priority: int64) -> int64 {
-    var i: int64 = 0;
-    while (i < mgr.requests.Len()) {
-        let r = mgr.requests.Get(i as int32);
-        if (r.path == path && r.state == "queued") { return r.id; }
-        i += 1;
-    }
-    let id = mgr.next_request;
-    mgr.next_request += 1;
-    let hit = FindEntry(mgr, path);
-    if (hit >= 0 && mgr.entries.Get(hit as int32).loaded) {
-        mgr.hits += 1;
-        mgr.entries.Get(hit as int32).refs += 1;
-        mgr.requests.Push(new AssetRequest {
-            id: id, path: path, priority: priority, state: "done", handle: hit, error: "",
-        });
-        return id;
-    }
-    mgr.requests.Push(new AssetRequest {
-        id: id, path: path, priority: priority, state: "queued", handle: -1, error: "",
-    });
-    return id;
+    return mgr.RequestAsync(path, priority);
 }
 
 pub fn ManagerPendingCount(mgr: AssetManager) -> int64 {
@@ -268,124 +392,26 @@ pub fn ManagerRequestPath(mgr: AssetManager, id: int64) -> string {
 }
 
 pub fn ManagerCompleteAsync(mgr: AssetManager, id: int64, exists: bool, bytes: int64, stamp: int64, hash: int64) -> bool {
-    let ri = RequestIndex(mgr, id);
-    if (ri < 0) { return false; }
-    let r = mgr.requests.Get(ri as int32);
-    if (r.state != "queued") { return false; }
-    if (!exists) {
-        let h = ManagerLoad(mgr, r.path, false, 0);
-        r.state = "failed";
-        r.handle = -1;
-        r.error = "missing: " + r.path;
-        mgr.events.Push(new AssetEvent { kind: "failed", path: r.path, handle: h, generation: 0 });
-        return false;
-    }
-    let h = ManagerLoad(mgr, r.path, true, bytes);
-    let e = mgr.entries.Get(h as int32);
-    e.stamp = stamp;
-    e.hash = hash;
-    e.present = true;
-    if (e.generation == 0) { e.generation = 1; }
-    r.state = "done";
-    r.handle = h;
-    r.error = "";
-    mgr.events.Push(new AssetEvent { kind: "loaded", path: r.path, handle: h, generation: e.generation });
-    return true;
+    return mgr.CompleteAsync(id, exists, bytes, stamp, hash);
 }
 
 pub fn ManagerFailAsync(mgr: AssetManager, id: int64, error: string) -> bool {
-    let ri = RequestIndex(mgr, id);
-    if (ri < 0) { return false; }
-    let r = mgr.requests.Get(ri as int32);
-    if (r.state != "queued") { return false; }
-    r.state = "failed";
-    r.handle = -1;
-    r.error = error;
-    mgr.events.Push(new AssetEvent { kind: "failed", path: r.path, handle: -1, generation: 0 });
-    return true;
+    return mgr.FailAsync(id, error);
 }
 
 pub fn ManagerCancelAsync(mgr: AssetManager, id: int64) -> bool {
-    let ri = RequestIndex(mgr, id);
-    if (ri < 0) { return false; }
-    let r = mgr.requests.Get(ri as int32);
-    if (r.state != "queued") { return false; }
-    r.state = "cancelled";
-    r.handle = -1;
-    mgr.events.Push(new AssetEvent { kind: "cancelled", path: r.path, handle: -1, generation: 0 });
-    return true;
+    return mgr.CancelAsync(id);
 }
 
 // Start watching a path and record its current content baseline.
 pub fn ManagerWatch(mgr: AssetManager, path: string, exists: bool, bytes: int64, stamp: int64, hash: int64) -> int64 {
-    let h = EnsureEntry(mgr, path);
-    let e = mgr.entries.Get(h as int32);
-    e.watched = true;
-    e.present = exists;
-    if (exists) {
-        e.bytes = bytes;
-        e.stamp = stamp;
-        e.hash = hash;
-        if (e.generation == 0) { e.generation = 1; }
-    } else {
-        e.loaded = false;
-        e.err = "missing: " + path;
-    }
-    return h;
+    return mgr.Watch(path, exists, bytes, stamp, hash);
 }
 
 // FileWatcher pump: 0 unchanged, 1 changed/reloaded, 2 missing,
 // 3 appeared, -1 path is not watched. Handles and refs stay stable.
 pub fn ManagerPoll(mgr: AssetManager, path: string, exists: bool, bytes: int64, stamp: int64, hash: int64) -> int32 {
-    let hit = FindEntry(mgr, path);
-    if (hit < 0) { return -1; }
-    let e = mgr.entries.Get(hit as int32);
-    if (!e.watched) { return -1; }
-    if (e.present && exists) {
-        // Fast path: identical metadata avoids hashing; equal hash is a touch.
-        if (e.stamp == stamp && e.bytes == bytes) {
-            if (hash == 0 || hash == e.hash) { return 0; }
-        }
-        if (hash != 0 && hash == e.hash) {
-            e.stamp = stamp;
-            return 0;
-        }
-        e.present = true;
-        e.bytes = bytes;
-        e.stamp = stamp;
-        e.hash = hash;
-        e.err = "";
-        e.generation += 1;
-        if (e.refs > 0) { e.loaded = true; }
-        mgr.reloads += 1;
-        mgr.events.Push(new AssetEvent { kind: "changed", path: path, handle: hit, generation: e.generation });
-        return 1;
-    }
-    if (e.present && !exists) {
-        e.present = false;
-        e.loaded = false;
-        e.bytes = 0;
-        e.err = "missing: " + path;
-        e.stamp = stamp;
-        e.hash = 0;
-        e.generation += 1;
-        mgr.reloads += 1;
-        mgr.events.Push(new AssetEvent { kind: "missing", path: path, handle: hit, generation: e.generation });
-        return 2;
-    }
-    if (!e.present && exists) {
-        e.present = true;
-        e.bytes = bytes;
-        e.stamp = stamp;
-        e.hash = hash;
-        e.err = "";
-        e.generation += 1;
-        if (e.refs > 0) { e.loaded = true; }
-        mgr.reloads += 1;
-        mgr.events.Push(new AssetEvent { kind: "appeared", path: path, handle: hit, generation: e.generation });
-        return 3;
-    }
-    return 0;
+    return mgr.Poll(path, exists, bytes, stamp, hash);
 }
 
 pub fn ManagerWatchCount(mgr: AssetManager) -> int64 {
@@ -404,5 +430,6 @@ pub fn ManagerEvent(mgr: AssetManager, i: int64) -> AssetEvent {
     if (i < 0 || i >= mgr.events.Len()) {
         return new AssetEvent { kind: "", path: "", handle: -1, generation: 0 };
     }
-    return mgr.events.Get(i as int32);
+    let e = mgr.events.Get(i as int32);
+    return new AssetEvent { kind: e.kind, path: e.path, handle: e.handle, generation: e.generation };
 }

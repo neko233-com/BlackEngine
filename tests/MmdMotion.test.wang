@@ -1,0 +1,186 @@
+import "../packages/wang-mmd/tests/Fixtures.wang" as fx;
+import "../packages/wang-gltf/src/SkinPose.wang" as runtime;
+import "../src/render/MmdSkin.wang" as skin;
+import "../src/render/MmdMotion.wang" as motion;
+import binary;
+@Version("1")
+
+fn Near(a:float64,b:float64) { Assert(Math.Abs(a-b)<0.000001); }
+
+fn Sail(data:bytes) {
+    let images:List<bytes> = List.New();
+    let model=skin.Import(data,images,false);
+    let binding=motion.Bind(model,fx.Vmd());
+    if (!binding.ok) { Panic(binding.error); }
+    let a=model.asset;
+    let p=runtime.TryNew(a);
+    Assert(p.ok && binding.nodes.Get(0)==0 && binding.nodes.Get(1)==1);
+    Assert(binding.Sample(a,p,0.5,1.0));
+    Near(p.local.Get(0),0.5);
+    Near(p.local.Get(11),1.0);
+    Near(p.local.Get(15),0.382683432365);
+    Near(p.Coordinate(a,0,0),0.0-0.5);
+    Near(p.Coordinate(a,2,0),1.60355339059);
+    Near(p.Coordinate(a,2,1),0.25);
+    Assert(binding.Sample(a,p,1.0,1.0));
+    Near(p.Coordinate(a,2,0),2.0);
+    Near(p.Coordinate(a,2,1),0.5);
+    p.Hold();
+    Assert(binding.Sample(a,p,0.0,0.5));
+    Near(p.local.Get(0),0.5); Near(p.local.Get(15),0.382683432365);
+    Near(p.Coordinate(a,2,0),1.60355339059);
+    Near(p.Coordinate(a,2,1),0.25);
+    // Starting another blend here uses the interrupted local pose.
+    p.Hold();
+    Assert(binding.Sample(a,p,0.0,0.5));
+    Near(p.local.Get(0),0.25); Near(p.local.Get(15),0.195090322016);
+}
+
+@Test
+fn MotionPreviewSamplesWithoutOpeningUntrustedTextureNames() {
+    let bytesIn=fx.TwoParts();
+    let model=skin.MotionPreview(bytesIn);
+    let a=model.asset;
+    Assert(a.ok && model.animationReady && model.missingDiffuse==1 && a.textures.Len()==0);
+    Assert(a.fingerprint!=skin.Preview(bytesIn).asset.fingerprint);
+    let b=motion.Bind(model,fx.Vmd());
+    let p=runtime.TryNew(a);
+    Assert(b.ok && p.ok && b.Sample(a,p,0.5,1.0));
+    Near(p.Coordinate(a,2,0),1.60355339059);
+    Assert(!skin.MotionPreview(fx.Pmx21()).asset.ok);
+    Assert(!motion.Bind(skin.Preview(bytesIn),fx.Vmd()).ok);
+}
+
+@Test
+fn MmdMotionSharesPaletteAndHeldBlendForPmxAndPmd() {
+    Sail(fx.Pmx()); Sail(fx.Pmd()); Sail(fx.EnglishPmd());
+}
+
+@Test
+fn MmdMotionReflectsTheZAxisForPositionAndQuaternion() {
+    let images:List<bytes> = List.New();
+    let model=skin.Import(fx.Pmx(),images,false);
+    let data=fx.Vmd();
+    binary.write_le(data,54+27,4,0x3f800000);
+    binary.write_le(data,165+31,4,0x3f3504f3);
+    binary.write_le(data,165+39,4,0);
+    let b=motion.Bind(model,data);
+    let a=model.asset;
+    let p=runtime.New(a);
+    Assert(b.Sample(a,p,1.0,1.0));
+    Near(p.local.Get(2),0.0-1.0); Near(p.local.Get(13),0.0-0.707106781187);
+    Near(p.Coordinate(a,2,2),0.0-0.75);
+}
+
+@Test
+fn MmdMotionStopsMissingAmbiguousOrPreviewBindings() {
+    let images:List<bytes> = List.New();
+    let preview=skin.Preview(fx.Pmx21());
+    Assert(preview.asset.ok && preview.sdefVertices==1 && preview.qdefVertices==1);
+    let blocked=motion.Bind(preview,fx.Vmd());
+    Assert(!blocked.ok && blocked.error.Contains("preview"));
+    Assert(!blocked.Sample(preview.asset,runtime.New(preview.asset),0.5,1.0));
+    let model=skin.Import(fx.Pmx(),images,false);
+    let b=motion.Bind(model,fx.Vmd());
+    let other=skin.Preview(fx.Pmx());
+    Assert(b.ok && !b.Sample(other.asset,runtime.New(other.asset),0.5,1.0));
+    let wrong=fx.Vmd();
+    wrong[165]=88;
+    let missing=motion.Bind(model,wrong);
+    Assert(!missing.ok && missing.error.Contains("unmapped") && missing.nodes.Len()==0);
+    let duplicate=fx.EnglishPmd();
+    // The first bone's English alias collides with the second's source.
+    let tip="Tip".AsBytes();
+    Assert(binary.copy(duplicate,852,tip,0,3));
+    duplicate[855]=0;
+    let clash=motion.Bind(skin.Import(duplicate,images,false),fx.Vmd());
+    Assert(!clash.ok && clash.error.Contains("ambiguous"));
+    Assert(!motion.Bind(model,Bytes.New(0)).ok);
+}
+
+@Test
+fn MmdMotionFailedSecondTrackAndInvalidWeightNeverPublish() {
+    let images:List<bytes> = List.New();
+    let model=skin.Import(fx.Pmx(),images,false);
+    let a=model.asset;
+    let p=runtime.New(a);
+    let b=motion.Bind(model,fx.Vmd());
+    Assert(b.Sample(a,p,0.5,1.0));
+    p.Hold();
+    Assert(!b.Sample(a,p,1.0,1.5));
+    Assert(!p.Commit(a,1.0));
+    Assert(!b.Sample(a,p,0.0-1.0,1.0));
+    // Inject a bad second channel after decoding. The first bone must not
+    // escape the pending buffer, nor can a second Commit recover it.
+    let key=b.motion.tracks.Get(1).keys.Get(1);
+    key.x=1.0e40;
+    Assert(!b.Sample(a,p,1.0,1.0) && !p.Commit(a,1.0));
+    Near(p.local.Get(0),0.5); Near(p.held.Get(0),0.5);
+    Near(p.world.data.Get(12),0.5); Near(p.Coordinate(a,2,0),1.60355339059);
+    key.x=0.0;
+    Assert(b.Sample(a,p,1.0,1.0));
+    Near(p.local.Get(0),1.0);
+    Assert(p.Prepare(a,-1,0.0));
+    Assert(!p.SetLocalTR(a,0,0.0,0.0,0.0,0.0,0.0,0.0,0.0));
+    Assert(!p.Commit(a,1.0));
+    Near(p.local.Get(0),1.0);
+}
+
+@Test
+fn MmdMotionMappedLegacyBytesResolveOnceToUnicodePmx() {
+    let images:List<bytes> = List.New();
+    let source=fx.Pmx();
+    let target="あ".AsBytes();
+    Assert(binary.copy(source,335,target,0,target.Len()));
+    let model=skin.Import(source,images,false);
+    Assert(model.asset.ok && model.asset.nodes.Get(1).name=="あ");
+    let data=fx.Vmd();
+    data[165]=0x82; data[166]=0xa0; data[167]=0;
+    data[387]=0x82; data[388]=0xa0; data[389]=0;
+    let automatic=motion.Bind(model,data);
+    Assert(automatic.ok && automatic.nodes.Get(1)==1);
+    let label=automatic.motion.tracks.Get(1).name;
+    Assert(label.ToLower()=="%82%a0");
+    let aliases:Map<string,string> = Map.New();
+    aliases.Set(label,"あ");
+    let b=motion.BindMapped(model,data,aliases);
+    if (!b.ok) { Panic(b.error); }
+    aliases.Set(label,"Mast");
+    let p=runtime.New(model.asset);
+    Assert(b.Sample(model.asset,p,0.5,1.0));
+    Near(p.local.Get(15),0.382683432365);
+    Near(p.Coordinate(model.asset,2,0),1.60355339059);
+    let conflict=motion.BindMapped(model,data,aliases);
+    Assert(!conflict.ok && conflict.error.Contains("ambiguous") && conflict.nodes.Len()==0);
+    aliases.Set(label,"absent");
+    let unknown=motion.BindMapped(model,data,aliases);
+    Assert(!unknown.ok && unknown.error.Contains("unknown model bone"));
+    aliases.Set(label,"あ");
+    aliases.Set("spurious","Mast");
+    let extra=motion.BindMapped(model,data,aliases);
+    Assert(!extra.ok && extra.error.Contains("unknown VMD track"));
+}
+
+@Test
+fn MmdMotionPmxJapaneseBoneAndTruncatedShiftJis() {
+    let source=fx.Pmx();
+    let name="腕".AsBytes();
+    Assert(binary.copy(source,335,name,0,3));
+    let model=skin.MotionPreview(source);
+    let a=model.asset;
+    let raw=fx.Vmd();
+    raw[165]=0x98; raw[166]=0x72; raw[167]=0;
+    raw[387]=0x98; raw[388]=0x72; raw[389]=0;
+    let b=motion.Bind(model,raw);
+    let p=runtime.TryNew(a);
+    Assert(b.ok && p.ok && b.nodes.Get(1)==1);
+    Assert(b.Sample(a,p,0.5,1.0));
+    Near(p.Coordinate(a,2,0),1.60355339059);
+    let label=b.motion.tracks.Get(1).name;
+    model.sourceNames.Set(0,label);
+    let collision=motion.Bind(model,raw);
+    Assert(!collision.ok && collision.error.Contains("ambiguous") && collision.nodes.Len()==0);
+    raw[166]=0; raw[388]=0;
+    let truncated=motion.Bind(model,raw);
+    Assert(!truncated.ok && truncated.error.Contains("CP932") && truncated.samples.Len()==0);
+}

@@ -1,0 +1,104 @@
+import "../src/render/SkinUpload.wang" as upload;
+import "../packages/wang-gltf/src/SkinnedAsset.wang" as glb;
+import "../packages/wang-gltf/tests/SkinnedFixture.wang" as fx;
+@Version("1")
+
+@Test
+fn PreparedDrawsAndDecodedSlotsBelongToTheSameRig() {
+    let a=glb.Read(fx.PaintedFile(fx.Painted(),false));
+    Assert(a.ok && a.fingerprint!="");
+    let p=upload.TryPrepare(a,1);
+    if (!p.ok) { Panic(p.error); }
+    Assert(p.limit==1 && p.error=="" && p.plan.ok && p.decoded.ok && p.rest.ok);
+    Assert(p.plan.source==a.fingerprint && p.decoded.source==a.fingerprint && p.rest.source==a.fingerprint);
+    Assert(p.plan.vertices==9 && p.plan.triangles==3 && p.plan.parts.Len()==3);
+    Assert(p.plan.parts.Get(0).texture==1 && p.plan.parts.Get(1).texture== -1 && p.plan.parts.Get(2).texture==0);
+    Assert(p.decoded.pixels==2 && p.decoded.images.Len()==2);
+    AssertEq(Crypto.HexEncode(p.decoded.images.Get(1).data),"ff8000ff");
+    Assert(p.rest.palette.data.Len()==16 && p.rest.Coordinate(a,1,0)==1.0);
+}
+
+@Test
+fn StreamedPreparationDoesNotPublishFakeDecodedImages(){
+    let a=glb.Read(fx.PaintedFile(fx.Painted(),true));
+    let p=upload.TryPrepareStream(a,60,2);
+    Assert(p.ok && p.rest.ok && p.plan.ok && p.streamPixels==2);
+    Assert(!p.decoded.ok && p.decoded.images.Len()==0 && p.decoded.source==a.fingerprint);
+    Assert(!upload.TryPrepareStream(a,60,0).ok && !upload.TryPrepareStream(a,60,83886081).ok);
+    Assert(p.ReleaseStaging()==0 && !p.ok && p.rest.ok);
+    let keep=upload.TryPrepareBudget(a,60,2);
+    Assert(keep.ok && keep.decoded.ok && keep.streamPixels==0 && keep.ReleaseStaging()==8);
+}
+
+@Test
+fn RetireStagingDoesNotInvalidateLiveSkeletonOrImmutableAsset(){
+    let a=glb.Read(fx.PaintedFile(fx.Painted(),false));
+    let prepared=upload.TryPrepare(a,60);
+    Assert(prepared.ok && prepared.plan.parts.Len()>0 && prepared.decoded.images.Len()>0);
+    let expected=prepared.decoded.pixels*4;
+    Assert(prepared.ReleaseStaging()==expected);
+    Assert(!prepared.ok && !prepared.decoded.ok && !prepared.plan.ok);
+    Assert(prepared.decoded.images.Len()==0 && prepared.plan.parts.Len()==0);
+    Assert(prepared.rest.ok && prepared.rest.Sample(a,-1,0.0,1.0));
+    Assert(prepared.ReleaseStaging()==0);
+    Assert(upload.TryPrepare(a,60).decoded.pixels*4==expected);
+}
+
+@Test
+fn TriangleCannotSplitAcrossInsufficientPaletteSlots() {
+    // Give the second vertex a different live joint in the same triangle.
+    let model=fx.Model().Replace(r#""joints":[0],"inverseBindMatrices":5"#,r#""joints":[0,2]"#);
+    let wire=fx.Fixture(model);
+    wire[wire.Len()-280+76]=1;
+    let a=glb.Read(wire);
+    Assert(a.ok && a.joints.Len()==2);
+    let small=upload.TryPrepare(a,1);
+    Assert(!small.ok && !small.plan.ok && small.plan.parts.Len()==0);
+    AssertEq(small.error,"triangle exceeds skin palette capacity");
+    let exact=upload.TryPrepare(a,2);
+    Assert(exact.ok && exact.limit==2 && exact.plan.parts.Len()==1);
+    Assert(exact.plan.parts.Get(0).joints.Len()==2 && exact.rest.palette.data.Len()==32);
+    Assert(exact.decoded.ok && exact.decoded.images.Len()==0 && exact.decoded.pixels==0);
+}
+
+@Test
+fn ValidHeaderCorruptImageFailsAtUploadPreparation() {
+    let wire=fx.PaintedFile(fx.Painted(),true);
+    // Keep the PNG header and all GLB offsets valid. Only damage the IDAT.
+    wire[wire.Len()-76+49]=0;
+    let a=glb.Read(wire);
+    Assert(a.ok && a.textures.Len()==2);
+    let p=upload.TryPrepare(a,60);
+    Assert(!p.ok && !p.decoded.ok && p.decoded.images.Len()==0 && p.decoded.pixels==0);
+    AssertEq(p.error,"texture 0 png_crc");
+}
+
+@Test
+fn ComposedRestOutsideFloat32PreventsPreparation() {
+    // Each authored local transform fits in float32. Their product does not.
+    let model=fx.Model().Replace(r#""name":"Hand""#,r#""name":"Hand","scale":[1e30,1,1]"#)
+        .Replace(r#""children":[0]"#,r#""children":[0],"scale":[1e30,1,1]"#);
+    let a=glb.Read(fx.Fixture(model));
+    Assert(a.ok);
+    let p=upload.TryPrepare(a,1);
+    Assert(!p.ok && !p.rest.ok && p.error==p.rest.error && p.error.Contains("rest pose"));
+    // A secondary failure must not hide the original pose diagnostic.
+    let badLimit=upload.TryPrepare(a,0);
+    Assert(!badLimit.ok && badLimit.error==p.error);
+}
+
+@Test
+fn RejectIncompleteVertexStreamsAndInvalidImport() {
+    let a=glb.Read(fx.Fixture(fx.Model()));
+    Assert(a.ok);
+    a.normals.Clear();
+    let p=upload.TryPrepare(a,1);
+    Assert(!p.ok && p.error.Contains("normal"));
+    let b=glb.Read(fx.Fixture(fx.Model()));
+    b.colors.Clear();
+    let q=upload.TryPrepare(b,1);
+    Assert(!q.ok && q.error.Contains("RGBA"));
+    let invalid=glb.Read(b"not a GLB");
+    let failed=upload.TryPrepare(invalid,1);
+    Assert(!failed.ok && failed.error!="" && failed.error==invalid.error);
+}

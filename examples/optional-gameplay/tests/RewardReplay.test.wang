@@ -1,0 +1,113 @@
+import camera;
+import input;
+import inventory;
+import "../src/Reward.wang" as reward;
+
+@Version("1")
+
+// One input step is Encounter.Tick's 16 ms. The first attempt needs two
+// slots in a stack with room for one. Freeing space while held must not
+// replay the consumed press. The retry is a tap entirely inside tick 4.
+fn Feed(game: reward.Encounter, tick: int64, retry: bool, repeat: bool) {
+    if (retry && tick == 0) {
+        Assert(input.Press(game.Controls, "Space"));
+        if (repeat) { Assert(input.Press(game.Controls, "Space")); }
+    }
+    if (retry && tick == 1) {
+        AssertEq(inventory.RemoveItem(game.Bag, "deck", "comet", 1), 1);
+    }
+    if (retry && tick == 2) { Assert(input.Release(game.Controls, "Space")); }
+    if (tick == 3) {
+        camera.SetPosition(game.View, 444, 204);
+        Assert(camera.SetZoom(game.View, 200));
+    }
+    if (tick == 4 || (repeat && (tick == 5 || tick == 21))) {
+        Assert(input.Press(game.Controls, "Space"));
+        Assert(input.Release(game.Controls, "Space"));
+    }
+    // An already settled card stays at the UI anchor when the camera moves.
+    if (tick == 20) { camera.SetPosition(game.View, 500, 250); }
+}
+
+fn CheckPosition(p: reward.Point, x: float64, y: float64) {
+    Assert(Math.Abs(p.X - x) < 0.000001);
+    Assert(Math.Abs(p.Y - y) < 0.000001);
+}
+
+// Replay with a fresh encounter each time. Retain the transaction trace
+// independently of the number of presentation samples taken between taps.
+fn Replay(retry: bool, repeat: bool, sparse: bool) -> List<string> {
+    let game = reward.New();
+    var initial: int32 = 1;
+    if (retry) { initial = 2; }
+    AssertEq(inventory.AddItem(game.Bag, "deck", "comet", initial), initial);
+    let trace: List<string> = List.New();
+    var claimedAt: int64 = -1;
+    var tick: int64 = 0;
+    while (tick < 22) {
+        Feed(game, tick, retry, repeat);
+        let result = game.Tick();
+        if (retry && tick == 0) {
+            AssertEq(result, "full");
+            AssertEq(game.Count(), 2);
+        } else if (tick == 4) {
+            AssertEq(result, "collected");
+            Assert(!input.IsDown(game.Controls, "Collect"));
+            Assert(input.WasReleased(game.Controls, "Collect"));
+            claimedAt = tick;
+        } else if (repeat && (tick == 5 || tick == 21)) {
+            AssertEq(result, "claimed");
+        } else {
+            AssertEq(result, "idle");
+        }
+        if (retry && tick == 1) { Assert(input.IsDown(game.Controls, "Collect")); }
+        Assert(!input.WasPressed(game.Controls, "Collect"));
+        Assert(game.Claimed == (tick >= 4));
+        if (tick > 0 && tick < 4) { AssertEq(game.Count(), 1); }
+        if (tick >= 4) { AssertEq(game.Count(), 3); }
+        trace.Push(result + "/" + ToString(game.Count()));
+
+        // 80 and 160 ms are 1/3 and 2/3 through the 240 ms flight.
+        // Quadratic ease-out covers 5/9 and 8/9 of the remaining distance.
+        if (!sparse || tick == 3 || tick % 5 == 4 || tick == 21) {
+            let card = reward.CardPosition(game, (tick - claimedAt) * 16);
+            if (tick < 3) { CheckPosition(card, 240.0, 120.0); }
+            if (tick == 3 || tick == 4) { CheckPosition(card, 232.0, 132.0); }
+            if (tick == 9) { CheckPosition(card, 432.0, 232.0); }
+            if (tick == 14) { CheckPosition(card, 552.0, 292.0); }
+            if (tick >= 19) { CheckPosition(card, 592.0, 312.0); }
+        }
+        tick += 1;
+    }
+    AssertEq(claimedAt, 4);
+    AssertEq(game.Count(), 3);
+    AssertEq(inventory.CanAdd(game.Bag, "deck", "comet", 1), 0);
+    return trace;
+}
+
+fn SameFrom(a: List<string>, b: List<string>, start: int32) {
+    Assert(a.Len() == 22 && b.Len() == 22);
+    var tick = start;
+    while (tick < a.Len()) {
+        AssertEq(a.Get(tick), b.Get(tick));
+        tick += 1;
+    }
+}
+
+@Test
+fn RepeatedTapePreservesEveryTransactionAcrossRenderCadences() {
+    let original = Replay(true, true, false);
+    SameFrom(Replay(true, true, false), original, 0);
+    SameFrom(Replay(true, true, true), original, 0);
+}
+
+@Test
+fn RetriedAndCleanClaimsConvergeAfterSpaceIsFreed() {
+    let retry = Replay(true, false, false);
+    let clean = Replay(false, false, false);
+    AssertEq(retry.Get(0), "full/2");
+    AssertEq(clean.Get(0), "idle/1");
+    // Only the first step differs. Both traces retain every subsequent
+    // result and count, including the held step before the retry.
+    SameFrom(retry, clean, 1);
+}

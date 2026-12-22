@@ -1,0 +1,218 @@
+// Startup-only overrides for ChronoArena's logical actions. Keep the host
+// keyboard/gamepad masks and the tokens recorded in existing tapes intact.
+import "../../../src/input/Actions.wang" as actions;
+@Version("1")
+
+let NAMES: string="MoveLeft MoveRight MoveUp MoveDown Attack Dodge Slow Field Parry Reset Flash Quit";
+let BUTTONS: string=" left right up down south east west north lb rb lt rt ls rs aimLeft aimRight aimUp aimDown ";
+let LIMIT: int64=4096;
+
+pub class Profile {
+    ok: bool;
+    error: string;
+    keys: Map<string,string>;
+    buttons: Map<string,string>;
+
+    pub fn Key(action: string) -> string {
+        if (!self.keys.Has(action)) { return ""; }
+        return self.keys.Get(action);
+    }
+
+    pub fn Button(action: string) -> string {
+        if (!self.buttons.Has(action)) { return ""; }
+        return self.buttons.Get(action);
+    }
+
+    fn Assign(name: string, token: string, pad: bool) -> string {
+        if (pad) {
+            if (!BUTTONS.Contains(" "+token+" ")) { return "invalid gamepad button "+token; }
+            self.buttons.Set(name,token);
+        } else {
+            if (token!="SPACE" && (token.Len()!=1 || !"ABCDEFGHIJKLMNOPQRSTUVWXYZ".Contains(token))) {
+                return "invalid keyboard key "+token;
+            }
+            self.keys.Set(name,token);
+        }
+        return "";
+    }
+
+    pub fn Keyboard() -> actions.ActionMap {
+        let map=actions.MapNew("ChronoArena.Keyboard");
+        let names=NAMES.Split(" ");
+        var i: int32=0;
+        while (i<names.Len()) {
+            let name=names.Get(i);
+            actions.MapBindKey(map,name,self.Key(name));
+            i+=1;
+        }
+        return map;
+    }
+
+    pub fn Gamepad() -> actions.ActionMap {
+        let map=actions.MapNew("ChronoArena.Gamepad");
+        let names=NAMES.Split(" ");
+        var lb=false;
+        var rb=false;
+        var i: int32=0;
+        while (i<names.Len()) {
+            let name=names.Get(i);
+            let button=self.Button(name);
+            if (button!="") { actions.MapBindButton(map,name,button); }
+            if (button=="lb") { lb=true; }
+            if (button=="rb") { rb=true; }
+            i+=1;
+        }
+        // Shoulder aliases are available until assigned as primary buttons.
+        if (!lb) { actions.MapBindButton(map,"Attack","lb"); }
+        if (!rb) { actions.MapBindButton(map,"Dodge","rb"); }
+        // These bits were already mapped to actions by the legacy host.
+        actions.MapBindButton(map,"MoveLeft","legacyLeft");
+        actions.MapBindButton(map,"MoveRight","legacyRight");
+        actions.MapBindButton(map,"MoveUp","legacyUp");
+        actions.MapBindButton(map,"MoveDown","legacyDown");
+        actions.MapBindButton(map,"Attack","legacyAttack");
+        actions.MapBindButton(map,"Dodge","legacyDodge");
+        actions.MapBindButton(map,"Slow","legacySlow");
+        return map;
+    }
+}
+
+pub fn Defaults() -> Profile {
+    let p=new Profile {ok:true,error:"",keys:Map.New(),buttons:Map.New()};
+    let names=NAMES.Split(" ");
+    let keys="A D W S J SPACE Q E K R F ESC".Split(" ");
+    let buttons="left right up down west north south rt east reset".Split(" ");
+    var i: int32=0;
+    while (i<names.Len()) {
+        p.keys.Set(names.Get(i),keys.Get(i));
+        if (i<buttons.Len()) { p.buttons.Set(names.Get(i),buttons.Get(i)); }
+        i+=1;
+    }
+    return p;
+}
+
+fn Invalid(reason: string) -> Profile {
+    // A rejected swap must never expose a partially applied map.
+    let p=Defaults();
+    p.ok=false;
+    p.error="controls.json: "+reason;
+    return p;
+}
+
+// Json.Parse aborts on malformed input and can collapse duplicate keys.
+// Consume exactly two object levels with literal ASCII names and tokens.
+class Reader {
+    data: bytes;
+    pos: int32;
+
+    fn Space() {
+        while (self.pos<self.data.Len()) {
+            let c=self.data[self.pos];
+            if (c!=32 && c!=9 && c!=10 && c!=13) { return; }
+            self.pos+=1;
+        }
+    }
+
+    fn Take(c: int64) -> bool {
+        self.Space();
+        if (self.pos>=self.data.Len() || self.data[self.pos]!=c) { return false; }
+        self.pos+=1;
+        return true;
+    }
+
+    fn Word() -> string {
+        if (!self.Take(34)) { return ""; }
+        let start=self.pos;
+        while (self.pos<self.data.Len()) {
+            let c=self.data[self.pos];
+            if (c==34) {
+                let token=self.data.Slice(start,self.pos).AsString();
+                self.pos+=1;
+                return token;
+            }
+            if (!(c>=65 && c<=90) && !(c>=97 && c<=122)) { return ""; }
+            self.pos+=1;
+        }
+        return "";
+    }
+}
+
+fn Section(reader: Reader, p: Profile, device: string) -> string {
+    if (!reader.Take(123)) { return "expected object for "+device; }
+    if (reader.Take(125)) { return ""; }
+    let seen: Map<string,bool> = Map.New();
+    let pad=device=="gamepad";
+    while (true) {
+        let name=reader.Word();
+        if (!p.keys.Has(name)) { return "unknown "+device+" action "+name; }
+        if (seen.Has(name)) { return "duplicate "+device+" action "+name; }
+        if (name=="Flash" || name=="Quit" || (pad && name=="Reset")) {
+            return "fixed or unavailable "+device+" action "+name;
+        }
+        seen.Set(name,true);
+        if (!reader.Take(58)) { return "expected colon after "+name; }
+        let token=reader.Word();
+        if (token=="") { return "expected string token for "+device+"."+name; }
+        let problem=p.Assign(name,token,pad);
+        if (problem!="") { return problem; }
+        if (reader.Take(125)) { break; }
+        if (!reader.Take(44)) { return "expected comma or end of "+device; }
+    }
+    // Only the final assignment must be unique. A swap can temporarily
+    // overlap, and an untouched default can still collide with a new key.
+    let assigned: Map<string,string> = Map.New();
+    let names=NAMES.Split(" ");
+    var i: int32=0;
+    while (i<names.Len()) {
+        let name=names.Get(i);
+        var token=p.Key(name);
+        if (pad) { token=p.Button(name); }
+        if (token!="") {
+            if (assigned.Has(token)) {
+                return device+" conflict on "+token+" between "+assigned.Get(token)+" and "+name;
+            }
+            assigned.Set(token,name);
+        }
+        i+=1;
+    }
+    return "";
+}
+
+pub fn Decode(raw: string) -> Profile {
+    if (raw.Len()>LIMIT) { return Invalid("file too large"); }
+    let reader=new Reader {data:raw.AsBytes(),pos:0};
+    if (!reader.Take(123)) { return Invalid("expected object"); }
+    let p=Defaults();
+    let seen: Map<string,bool> = Map.New();
+    if (!reader.Take(125)) {
+        while (true) {
+            let device=reader.Word();
+            if (device!="keyboard" && device!="gamepad") { return Invalid("unknown device "+device); }
+            if (seen.Has(device)) { return Invalid("duplicate "+device); }
+            seen.Set(device,true);
+            if (!reader.Take(58)) { return Invalid("expected colon after "+device); }
+            let problem=Section(reader,p,device);
+            if (problem!="") { return Invalid(problem); }
+            if (reader.Take(125)) { break; }
+            if (!reader.Take(44)) { return Invalid("expected comma or end of object"); }
+        }
+    }
+    reader.Space();
+    if (reader.pos!=reader.data.Len()) { return Invalid("unexpected trailing data"); }
+    return p;
+}
+
+pub fn Load(root: string) -> Profile {
+    let path=root+"/controls.json";
+    let stat=Sys.FsStat(path,false);
+    if (!Json.AsBool(Json.Get(stat,"ok"))) {
+        if (Json.AsString(Json.Get(stat,"kind"))=="NotFound") { return Defaults(); }
+        return Invalid("cannot inspect file");
+    }
+    let file=Json.Get(stat,"value");
+    if (!Json.AsBool(Json.Get(file,"is_file"))) { return Invalid("expected regular file"); }
+    if (Json.AsI64(Json.Get(file,"size"))>LIMIT) { return Invalid("file too large"); }
+    let read=Sys.FsReadText(path);
+    if (!Json.AsBool(Json.Get(read,"ok"))) { return Invalid("cannot read file"); }
+    return Decode(Json.AsString(Json.Get(read,"value")));
+}

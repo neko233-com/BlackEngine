@@ -5,14 +5,13 @@ $ErrorActionPreference='Stop'
 if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
     throw 'Editor: only Windows x64 has a tested Wang GPU host'
 }
-. "$PSScriptRoot/../scripts/guard.ps1"
+. "$PSScriptRoot/tools/resolve-compiler.ps1"
+$Wang=Resolve-EditorCompiler $Wang
 $guiRoot=Get-BeGuiRoot
-if (!$Wang) { $Wang=Get-Wang }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
 $run=New-BeRunCache
 Push-Location -LiteralPath $PSScriptRoot
 try {
-    Invoke-BeProcess $Wang @('check','src/main.wang') 120
+    Invoke-BeProcess $Wang @('check','src/main.wang','--ownership') 120 -SlotWaitSeconds 30
     $out=[IO.Directory]::CreateDirectory("$($run.FullName)/release")
     & "$PSScriptRoot/tools/native-editor.ps1" -Wang $Wang -OutDir $out.FullName
     $file=Join-Path $out.FullName 'BlackEngine-Editor.exe'

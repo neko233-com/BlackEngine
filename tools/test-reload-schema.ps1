@@ -13,7 +13,7 @@ function Refuse([scriptblock]$Run,[string]$Why) {
     }
     throw "Expected refusal: $Why"
 }
-function Scan { & "$PSScriptRoot/reload-schema.ps1" -Source $src }
+function Scan { & "$PSScriptRoot/reload-schema.ps1" -Source $src -PackageRoot $project }
 function Write-Source([string]$Text) { [IO.File]::WriteAllText($file,$Text) }
 try {
     foreach ($id in 'demo2d','demo3d') {
@@ -23,8 +23,13 @@ try {
         $file="$src/gameplay.wang"
         $text=[IO.File]::ReadAllText($file)
         $initial=Scan
-        $quick=& "$PSScriptRoot/reload-schema.ps1" -Source $src -DigestOnly
+        $quick=& "$PSScriptRoot/reload-schema.ps1" -Source $src -PackageRoot $project -DigestOnly
         if ($quick.Digest -cne $initial.Digest -or $quick.Files -ne $initial.Files) { throw 'Inconsistent fast path' }
+        $stage="$base/stage-$id"
+        [void][IO.Directory]::CreateDirectory("$stage/src")
+        & "$PSScriptRoot/stage-game.ps1" -Project $project -Stage $stage -ModuleSourcesOnly
+        $staged=& "$PSScriptRoot/reload-schema.ps1" -Source "$stage/src/project" -PackageRoot $stage
+        if ($staged.Schema -cne $initial.Schema -or $staged.Digest -cne $initial.Digest) { throw 'Staged layout/digest mismatch' }
         $addition=@'
 // var ignored = "unsafe"; class Ignored {}
 let TUNE: int64 = 7;
@@ -70,6 +75,57 @@ var local = "class var ptr"; /* import xyz; */
         if ((Scan).Digest -cne $initial.Digest) { throw 'Guard wrote to sources' }
         "$id files=$($initial.Files) schema=$($initial.Schema)"
     }
+    # A method may contain nested blocks, constructors and literal delimiters.
+    # Ensure a later member cannot disappear from the field fingerprint.
+    $project="$base/Methods"
+    $src="$project/src"
+    $file="$src/gameplay.wang"
+    [void][IO.Directory]::CreateDirectory($src)
+    $plain='pub class Session { speed: int64; points: List<int64>; }'
+    Write-Source $plain
+    $data=Scan
+    $body=@'
+    pub fn Apply(
+        n: int64, values: List<int64>
+    ) -> int64 {
+        let a = "escaped quote \" } ([ class Drop { ";
+        let b = r#"literal } class Fake { fn Break() { unsafe "#;
+        /* } class Ignored { import x; */
+        let other = new Session { speed: n, points: values };
+        var i: int64 = 0;
+        while (i < n) {
+            if (n > 0) { self.points.Push(values.Get(i as int32)); }
+            i += 1;
+        }
+        return 8;
+    }
+    fn Clear() { self.points.Clear(); }
+'@
+    $methods=$plain.Replace('points:', $body+[char]10+'points:')
+    Write-Source $methods
+    $current=Scan
+    if ($current.Schema -cne $data.Schema -or $current.Digest -ceq $data.Digest) { throw 'Instance methods changed stored layout' }
+    Write-Source ($methods.Replace('return 8','return 9'))
+    $revised=Scan
+    if ($revised.Schema -cne $current.Schema -or $revised.Digest -ceq $current.Digest) { throw 'Method edit was not isolated' }
+    foreach ($field in 'points: List<int32>;','score: int64; points: List<int64>;','other: List<int64>;','') {
+        Write-Source ($methods.Replace('points: List<int64>;',$field))
+        if ((Scan).Schema -ceq $current.Schema) { throw "Trailing field change was lost: $field" }
+    }
+    Write-Source 'pub class Session { points: List<int64>; speed: int64; }'
+    if ((Scan).Schema -ceq $current.Schema) { throw 'Field order was lost' }
+    foreach ($member in 'fn Empty();','fn Bad(n:) {}','fn Broken() { ([)] }','fn Bad() { class Nested {} }',
+        'fn Open() {','fn X() {} static x: int64;', 'var x: int64;', 'thing: int64 = 3;', 'ptrs: List<ptr>;',
+        'thing: Map<string,int64>;', 'opaque: bytes;', 'thing: fw.Handle;', 'fn Later() { task.spawn(f); }') {
+        Write-Source ($methods.Replace('points: List<int64>;',$member))
+        Refuse { Scan } 'Unsupported reload class|Unsupported reload construct|Unbalanced reload source'
+    }
+    Write-Source ($methods.Replace('return 8;',('{'*130)+('}'*130)))
+    Refuse { Scan } 'Excessive reload nesting'
+    Write-Source ($methods.Replace('return 8;','f();'*65537))
+    Refuse { Scan } 'Excessive reload tokens'
+    Write-Source $methods
+    if ((Scan).Schema -cne $current.Schema) { throw 'Instance method recovery failed' }
     # Validate both halves of the boundary independently of the framework
     # checkout. In particular, an inert vendor folder cannot opt a game in.
     $project="$base/带副本"
@@ -92,7 +148,8 @@ var local = "class var ptr"; /* import xyz; */
     $body='pub class Input { held: int64; } pub fn threshold() -> int64 { return 9; }'
     $body | Set-Content $dep
     Write-Source 'pub class Session { speed: int64; }'
-    if ((With-Package).Digest -cne (Scan).Digest -or (With-Package).Schema -cne (Scan).Schema) {
+    $standalone=& "$PSScriptRoot/reload-schema.ps1" -Source $src
+    if ((With-Package).Digest -cne $standalone.Digest -or (With-Package).Schema -cne $standalone.Schema) {
         throw 'Unrequested dependency changed the project'
     }
     Write-Source 'import fw;'

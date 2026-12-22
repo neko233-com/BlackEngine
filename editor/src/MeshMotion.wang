@@ -1,9 +1,24 @@
-// Root-only .clip sampled in fixed milliseconds, matching Animator.wang.
+// Root .clip and skeletal VMD share one millisecond preview clock.
 // The Inspector drives the clock separately from the project and simulation.
 @Version("1")
-pub class Key {ms:int64;x:int64;y:int64;z:int64;yaw:int64;}
+pub class Key {
+    ms:int64;x:int64;y:int64;z:int64;yaw:int64;
+    fn SeekTime(at:int64){self.ms=at;}
+    fn Interpolate(a:Key,b:Key,at:int64,duration:int64){
+        self.ms=at;
+        let u=Rounded((at-a.ms)*1000,b.ms-a.ms);
+        self.x=a.x+Rounded((b.x-a.x)*u,1000);
+        self.y=a.y+Rounded((b.y-a.y)*u,1000);
+        self.z=a.z+Rounded((b.z-a.z)*u,1000);
+        self.yaw=Wrap(a.yaw+Rounded(Wrap(b.yaw-a.yaw)*u,1000));
+        if(at==0){self.yaw=a.yaw;}
+        if(at==duration){self.yaw=b.yaw;}
+    }
+}
 pub class Clip {
     keys:List<Key>;duration:int64;pose:Key;playing:bool;loop:bool;error:string;
+    fn SetPlaying(value:bool){self.playing=value;}
+    fn ToggleLoop(){self.loop=!self.loop;}
 }
 fn Key()->Key{return new Key{ms:0,x:0,y:0,z:0,yaw:0};}
 pub fn Empty()->Clip{
@@ -11,6 +26,15 @@ pub fn Empty()->Clip{
 }
 pub fn Invalid()->Clip{
     let c=Empty();c.error="Invalid root clip";return c;
+}
+// Positive duration without root keys is a VMD timeline. Stepping uses
+// absolute 30 Hz frame boundaries without allocating one key per frame.
+pub fn VmdTime(frame:int64)->int64{return (frame*1000+15)/30;}
+pub fn VmdFrame(ms:int64)->int64{return (ms*30+500)/1000;}
+pub fn VmdClock(frames:int64)->Clip{
+    let c=Empty();
+    if(frames<1 || frames>4294967295){c.error="VMD has no playable time range";return c;}
+    c.duration=VmdTime(frames);return c;
 }
 fn Integer(s:string,signed:bool)->int64{
     var i:int32=0;var sign:int64=1;
@@ -36,20 +60,14 @@ fn Wrap(value:int64)->int64{
 }
 pub fn Seek(c:Clip,ms:int64){
     if(c.duration<=0){return;}
-    let out=c.pose;out.ms=Math.Imax(0,Math.Imin(ms,c.duration));
+    let at=Math.Imax(0,Math.Imin(ms,c.duration));
+    if(c.keys.Len()==0){c.pose.SeekTime(at);return;}
     var lo:int32=0;var hi=c.keys.Len()-1;
     while(lo+1<hi){
         let mid=(lo+hi)/2;
-        if(c.keys.Get(mid).ms<out.ms){lo=mid;}else{hi=mid;}
+        if(c.keys.Get(mid).ms<at){lo=mid;}else{hi=mid;}
     }
-    let a=c.keys.Get(lo);let b=c.keys.Get(hi);
-    let u=Rounded((out.ms-a.ms)*1000,b.ms-a.ms);
-    out.x=a.x+Rounded((b.x-a.x)*u,1000);
-    out.y=a.y+Rounded((b.y-a.y)*u,1000);
-    out.z=a.z+Rounded((b.z-a.z)*u,1000);
-    out.yaw=Wrap(a.yaw+Rounded(Wrap(b.yaw-a.yaw)*u,1000));
-    if(out.ms==0){out.yaw=a.yaw;}
-    if(out.ms==c.duration){out.yaw=b.yaw;}
+    c.pose.Interpolate(c.keys.Get(lo),c.keys.Get(hi),at,c.duration);
 }
 pub fn Parse(text:string)->Clip{
     if(text.Len()>32768 || text.AsBytes().Len()>32768){return Invalid();}
@@ -72,12 +90,19 @@ pub fn Advance(c:Clip,dt_ms:int64)->bool{
     if(!c.playing || c.duration<=0 || dt_ms<=0){return false;}
     var t=c.pose.ms;
     if(c.loop){t=(t+dt_ms%c.duration)%c.duration;}
-    else if(dt_ms>=c.duration-t){t=c.duration;c.playing=false;}
+    else if(dt_ms>=c.duration-t){t=c.duration;c.SetPlaying(false);}
     else{t+=dt_ms;}
     Seek(c,t);return true;
 }
 pub fn Step(c:Clip,next:bool){
-    c.playing=false;
+    c.SetPlaying(false);
+    if(c.duration>0 && c.keys.Len()==0){
+        var frame=VmdFrame(c.pose.ms);
+        let at=VmdTime(frame);
+        if(next && at<=c.pose.ms){frame+=1;}
+        if(!next && at>=c.pose.ms && frame>0){frame-=1;}
+        Seek(c,VmdTime(frame));return;
+    }
     var t:int64=0;var i:int32=0;
     while(i<c.keys.Len()){
         let ms=c.keys.Get(i).ms;

@@ -1,0 +1,229 @@
+import "../src/SceneAssets.wang" as scene;
+import "../src/Library.wang" as lib;
+@Version("1")
+
+class Cache implements scene.Host {
+    live: Map<int64,string>;
+    reject: string;
+    attempts: int64;
+    released: int64;
+    lastReleased: int64;
+
+    fn Acquire(handle: int64, path: string) -> bool {
+        Assert(handle > 0 && !self.live.Has(handle));
+        self.attempts += 1;
+        if (path == self.reject) { return false; }
+        self.live.Set(handle,path);
+        return true;
+    }
+
+    fn Release(handle: int64, path: string) {
+        Assert(self.live.Has(handle));
+        AssertEq(self.live.Get(handle),path);
+        self.live.Remove(handle);
+        self.released += 1;
+        self.lastReleased = handle;
+    }
+}
+
+fn NewCache() -> Cache {
+    return new Cache { live:Map.New(), reject:"", attempts:0, released:0, lastReleased:0 };
+}
+
+fn Index(modelPrefix: string) -> lib.Group {
+    let tail = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef".Substr(2,62);
+    let rows = "model\t"+modelPrefix+tail+".glb\natlas\tbb"+tail+".png\n";
+    let ui = "font\tcc"+tail+".png\ncaption\tcc"+tail+".png\n";
+    let g = lib.Create();
+    Assert(lib.Read(g,"game","arena","level","WAL1\tarena\tlevel\t1\n"+rows+ui));
+    return g;
+}
+
+@Test
+fn SharedAliasesReleaseOnceAndReentryInvalidatesOldHandles() {
+    let s = scene.Create();
+    let cache = NewCache();
+    let g = Index("aa");
+    Assert(scene.Load(s,"arena",g,["model","font","caption"],cache));
+    let font = scene.Handle(s,"arena","font");
+    let model = scene.Handle(s,"arena","model");
+    AssertEq(scene.Handle(s,"arena","caption"),font);
+    AssertEq(scene.Refs(s,font),1);
+    Assert(scene.Load(s,"hud",g,["atlas","caption"],cache));
+    AssertEq(scene.Handle(s,"hud","caption"),font);
+    AssertEq(scene.Refs(s,font),2);
+    AssertEq(cache.attempts,3);
+    Assert(scene.Unload(s,"arena",cache));
+    AssertEq(cache.released,1);
+    AssertEq(cache.lastReleased,model);
+    AssertEq(scene.Handle(s,"arena","font"),0);
+    Assert(scene.IsAlive(s,font) && scene.Refs(s,font)==1);
+    Assert(scene.Unload(s,"hud",cache));
+    Assert(!scene.Unload(s,"hud",cache));
+    AssertEq(cache.released,3);
+    AssertEq(scene.LiveCount(s),0);
+    Assert(scene.Load(s,"arena",g,["model","font"],cache));
+    Assert(!scene.IsAlive(s,font) && !scene.IsAlive(s,model));
+    AssertEq(scene.Refs(s,font),0);
+    Assert(scene.Unload(s,"arena",cache));
+    AssertEq(cache.released,5);
+}
+
+@Test
+fn FailedReplacementRetainsOldDigestAndRollsBackNewObjects() {
+    let s = scene.Create();
+    let cache = NewCache();
+    let first = Index("aa");
+    let next = Index("dd");
+    Assert(scene.Load(s,"main",first,["model","font"],cache));
+    let model = scene.Handle(s,"main","model");
+    let font = scene.Handle(s,"main","font");
+    cache.reject = lib.Path(next,"atlas");
+    let ids: [string] = ["font","model","atlas"];
+    Assert(!scene.Load(s,"main",next,ids,cache));
+    Assert(scene.LastError(s)!="");
+    AssertEq(cache.attempts,4);
+    AssertEq(cache.released,1);
+    let rolledBack = cache.lastReleased;
+    Assert(!scene.IsAlive(s,rolledBack));
+    AssertEq(scene.LiveCount(s),2);
+    AssertEq(scene.Handle(s,"main","atlas"),0);
+    AssertEq(scene.Handle(s,"main","model"),model);
+    AssertEq(cache.live.Get(model),lib.Path(first,"model"));
+    AssertEq(scene.Refs(s,font),1);
+    cache.reject = "";
+    // An overlay can still display the previous revision during the switch.
+    Assert(scene.Load(s,"preview",first,["model"],cache));
+    Assert(scene.Load(s,"main",next,ids,cache));
+    AssertEq(scene.Handle(s,"preview","model"),model);
+    AssertEq(scene.Refs(s,model),1);
+    Assert(scene.Handle(s,"main","model") != model);
+    AssertEq(cache.released,1);
+    Assert(scene.Unload(s,"preview",cache));
+    Assert(!scene.IsAlive(s,model) && !scene.IsAlive(s,rolledBack));
+    AssertEq(cache.live.Get(scene.Handle(s,"main","model")),lib.Path(next,"model"));
+    AssertEq(scene.Handle(s,"main","font"),font);
+    AssertEq(cache.released,2);
+    AssertEq(cache.attempts,6);
+    Assert(scene.Unload(s,"main",cache));
+    AssertEq(cache.released,5);
+    AssertEq(scene.LiveCount(s),0);
+}
+
+@Test
+fn InvalidRequestsKeepCurrentSlot() {
+    let s = scene.Create();
+    let cache = NewCache();
+    let g = Index("aa");
+    let empty: [string] = [];
+    Assert(scene.Load(s,"main",g,["font"],cache));
+    let font = scene.Handle(s,"main","font");
+    Assert(!scene.Load(s,"",g,["model"],cache));
+    Assert(!scene.Load(s,"main",g,empty,cache));
+    Assert(!scene.Load(s,"main",g,["model","model"],cache));
+    Assert(!scene.Load(s,"main",g,["model","absent"],cache));
+    Assert(scene.LastError(s).Contains("absent"));
+    AssertEq(cache.attempts,1);
+    lib.Clear(g);
+    AssertEq(scene.Handle(s,"main","font"),font);
+    AssertEq(scene.LiveCount(s),1);
+    Assert(scene.Unload(s,"main",cache));
+    AssertEq(cache.released,cache.attempts);
+}
+
+@Test
+fn FirstFailureLeavesNoSlotAndSameDigestInAnotherRootIsIndependent() {
+    let s = scene.Create();
+    let cache = NewCache();
+    let g = Index("aa");
+    let key = g.entries.Get("font");
+    cache.reject = lib.Path(g,"font");
+    Assert(!scene.Load(s,"main",g,["font"],cache));
+    Assert(!scene.Unload(s,"main",cache));
+    AssertEq(cache.released,0);
+    AssertEq(scene.LiveCount(s),0);
+    cache.reject = "";
+    Assert(scene.Load(s,"main",g,["font"],cache));
+    let first = scene.Handle(s,"main","font");
+    Assert(scene.Load(s,"main",g,["caption"],cache));
+    AssertEq(scene.Handle(s,"main","font"),0);
+    AssertEq(scene.Handle(s,"main","caption"),first);
+    AssertEq(cache.attempts,2);
+    Assert(lib.Read(g,"other","arena","level","WAL1\tarena\tlevel\t1\nfont\t"+key+"\n"));
+    Assert(scene.Load(s,"hud",g,["font"],cache));
+    let other = scene.Handle(s,"hud","font");
+    Assert(first != other);
+    AssertEq(scene.LiveCount(s),2);
+    Assert(scene.Unload(s,"main",cache));
+    Assert(!scene.IsAlive(s,first) && scene.IsAlive(s,other));
+    Assert(scene.Unload(s,"hud",cache));
+    AssertEq(cache.released,2);
+    AssertEq(scene.LiveCount(s),0);
+}
+
+// Both callbacks may query the store. Neither may recursively mutate it.
+class Observer implements scene.Host {
+    store: scene.Store;
+    expected: int64;
+    reject: string;
+    released: List<int64>;
+
+    fn Acquire(handle: int64, path: string) -> bool {
+        Assert(!scene.IsAlive(self.store,handle));
+        AssertEq(scene.Handle(self.store,"main","model"),self.expected);
+        Assert(!scene.Unload(self.store,"main",self));
+        return path != self.reject;
+    }
+
+    fn Release(handle: int64, path: string) {
+        Assert(!scene.IsAlive(self.store,handle));
+        AssertEq(scene.Handle(self.store,"main","model"),self.expected);
+        Assert(!scene.Unload(self.store,"main",self));
+        self.released.Push(handle);
+    }
+}
+
+@Test
+fn CallbacksSeeOnlyPublishedStateAndRollbackRunsInReverse() {
+    let cache = new Observer { store:scene.Create(), expected:0, reject:"", released:List.New() };
+    let g = Index("aa");
+    let next = Index("dd");
+    Assert(scene.Load(cache.store,"main",g,["model"],cache));
+    cache.expected = scene.Handle(cache.store,"main","model");
+    cache.reject = lib.Path(next,"font");
+    Assert(!scene.Load(cache.store,"main",next,["model","atlas","font"],cache));
+    AssertEq(cache.released.Len(),2);
+    Assert(cache.released.Get(0) > cache.released.Get(1));
+    Assert(scene.LastError(cache.store).Contains(cache.reject));
+    cache.expected = 0;
+    Assert(scene.Unload(cache.store,"main",cache));
+    AssertEq(cache.released.Len(),3);
+}
+
+@Test
+fn RepeatedSwapKeepsSharedBytesAndRetiresEveryPrivateHandle() {
+    let s = scene.Create();
+    let cache = NewCache();
+    let a = Index("aa");
+    let b = Index("dd");
+    Assert(scene.Load(s,"main",a,["font","model"],cache));
+    let shared = scene.Handle(s,"main","font");
+    var i: int32 = 0;
+    while (i < 8) {
+        let before = scene.Handle(s,"main","model");
+        Assert(scene.Load(s,"main",b,["caption","model"],cache));
+        let middle = scene.Handle(s,"main","model");
+        Assert(!scene.IsAlive(s,before));
+        AssertEq(scene.Handle(s,"main","caption"),shared);
+        Assert(scene.Load(s,"main",a,["font","model"],cache));
+        Assert(!scene.IsAlive(s,before) && !scene.IsAlive(s,middle));
+        AssertEq(scene.Refs(s,shared),1);
+        AssertEq(scene.LiveCount(s),2);
+        i += 1;
+    }
+    AssertEq(cache.attempts,18);
+    AssertEq(cache.released,16);
+    Assert(scene.Unload(s,"main",cache));
+    AssertEq(cache.released,18);
+    AssertEq(scene.LiveCount(s),0);
+}

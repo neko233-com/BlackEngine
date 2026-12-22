@@ -1,13 +1,13 @@
 # 验收审计：host-only、wang-gui、CLI/MCP、BuildWorld/Jenkins（2026-12-20）
 
-本文件记录剩余未验证项的审计结论：能执行的已实跑，不能执行的给出确切环境依赖或不可行证明，不留“下一步”开发项。
+本页归档 2026-12-20 各批次的运行结果、当时的工具链和验证缺口。不同批次的用例数不可相加。当前开发在宿主机原生进行，通过 [guard.ps1](../scripts/guard.ps1) 的 `Get-Wang` 选择本机 Release。历史 Kiri 记录只说明交叉环境的结果。本轮未重新执行这里的全量验证。
 
 ## 1. host-only Windows 测试与 Kiri Windows x86 替代
 
 Linux 上 `scripts/test.ps1` 自动跳过并列出 15 个 `host-only: Windows` 测试文件：
 `CanvasGl`、`Desktop`、`EngineFrame`、`Gdi`、`GpuDepth`、`GpuPost`、`GpuScene`、`GpuShadow`、`GpuUi`、`GraphicsBackends`、`RtProbe`、`TextFieldView`、`UrpPipeline`、`WindowText`、`WindowWin32`（`*.test.wang`）。这些测试直接依赖 Win32/WGL/D3D12/GDI 主机 ABI，Linux 上没有可执行宿主；`-IncludeHostOnly` 可强制尝试，但预期因缺 Windows ABI 失败，不用于 Linux 门禁。
 
-可执行替代：`scripts/verify-kiri.ps1 -Scope Windows` 在 Kiri 容器内用 `x86_64-w64-mingw32-gcc` 编译 `scripts/kiri/windows-smoke.wang` 并以 Wine 执行 Windows x86_64 产物。既有 Mac mini（macOS arm64，Kiri 0.3.3 Linux VM）全量记录为 `status=passed`：`windows-x86-mingw-wine` 产出 `PE32+ executable (console) x86-64`，Wine 6.0.3 执行输出 `kiri-wine-ok total = 45`（rc=0），证据 `/Users/solarisneko/Projects/BlackEngine-dev/build/ci/kiri-macmini-all.json` 与 `docs/kiri.md`。本云主机 VM（Ubuntu 22.04，Kata sandbox）复核：`kiri 0.3.3` 无 rootless/免 cgroup 模式，Linux daemon 必须 uid 0 且需可写 cgroup2；嵌套 user+cgroup namespace 下 remount/新挂 cgroup2 全部 EPERM，`kiri raw run` 亦因 cgroup `/sys/fs/cgroup/kiri/<id>` 与 rlimit/ip_forward/netlink 权限失败；`verify-kiri.ps1 -Scope All -AllowBlocked` 输出 `status=blocked`，证据 `build/ci/kiri-vm-recheck.json` 与 `docs/kiri.md`。确切环境依赖：Linux 宿主可写 cgroup2（非只读/非嵌套 userns），或 macOS/Windows 上的 Kiri 自带 Linux VM；这属外部宿主权限项，不是未完成开发项。
+可执行替代：`scripts/verify-kiri.ps1 -Scope Windows` 在 Kiri 容器内用 `x86_64-w64-mingw32-gcc` 编译 `scripts/kiri/windows-smoke.wang` 并以 Wine 执行 Windows x86_64 产物。既有 Mac mini（macOS arm64，Kiri 0.3.3 Linux VM）全量记录为 `status=passed`：`windows-x86-mingw-wine` 产出 `PE32+ executable (console) x86-64`，Wine 6.0.3 执行输出 `kiri-wine-ok total = 45`（rc=0），证据 `build/ci/kiri-macmini-all.json` 与 `docs/kiri.md`。本云主机 VM（Ubuntu 22.04，Kata sandbox）复核：`kiri 0.3.3` 无 rootless/免 cgroup 模式，Linux daemon 必须 uid 0 且需可写 cgroup2；嵌套 user+cgroup namespace 下 remount/新挂 cgroup2 全部 EPERM，`kiri raw run` 亦因 cgroup `/sys/fs/cgroup/kiri/<id>` 与 rlimit/ip_forward/netlink 权限失败；`verify-kiri.ps1 -Scope All -AllowBlocked` 输出 `status=blocked`，证据 `build/ci/kiri-vm-recheck.json` 与 `docs/kiri.md`。确切环境依赖：Linux 宿主可写 cgroup2（非只读/非嵌套 userns），或 macOS/Windows 上的 Kiri 自带 Linux VM；这属外部宿主权限项，不是未完成开发项。
 
 ## 2. wang-gui 非真实硬件项
 
@@ -24,7 +24,7 @@ Linux 上 `scripts/test.ps1` 自动跳过并列出 15 个 `host-only: Windows` �
 ## 4. BuildWorld 运行验证与 Jenkins 支持/兼容口径
 
 - **Jenkins 支持/兼容口径**：CI 统一走 `neko233-com/buildworld` + `ci/buildworld/pipelines/*.pipeline.ts` + `ci/blackengine-ci.ps1`。BuildWorld 已实际跑通，即验证了 Jenkins 支持/兼容能力；后续不再反复验证 BuildWorld，只保留必要的运行验证入口（`ci/buildworld/verify-buildworld.ps1`、`plan-buildworld.ps1`、`register-projects.ps1` 与 `ci/test-ci.ps1` 静态审计）。原 `ci/jenkins/Jenkinsfile.*` 已迁移为 BuildWorld 流水线，仅保留为历史记录。
-- **BuildWorld 运行验证（已执行，不再反复验证）**：2026-12-20 在 `/home/user/Projects/buildworld` 真实构建 `bin/buildworld` 与隔离 smoke 服务端（独立 SQLite/工作区，端口 18765），完成 `bin/buildworld --help/version`、`GET /api/health`、登录、`verify-buildworld.ps1 -ServerUrl`（8/8 流水线 `valid=true`、108 checks/0 failed）、`plan-buildworld.ps1`（24 项目 0 failed，3 个 release 编排器）、24 项目幂等注册、`BlackEngine-linux-dev` 真实 builtin build 成功（shader-lint 1m6.88s）与 release 空选择按预期失败。长期生产实例/分布式 Worker/Windows/macOS/iOS/Android 真机调度属外部环境项（见 `docs/ci-cd.md` §8），不重跑本 VM 一次性验证。
+- **BuildWorld 运行验证（已执行，不再反复验证）**：2026-12-20 在 BuildWorld 源码目录 真实构建 `bin/buildworld` 与隔离 smoke 服务端（独立 SQLite/工作区，端口 18765），完成 `bin/buildworld --help/version`、`GET /api/health`、登录、`verify-buildworld.ps1 -ServerUrl`（8/8 流水线 `valid=true`、108 checks/0 failed）、`plan-buildworld.ps1`（24 项目 0 failed，3 个 release 编排器）、24 项目幂等注册、`BlackEngine-linux-dev` 真实 builtin build 成功（shader-lint 1m6.88s）与 release 空选择按预期失败。长期生产实例/分布式 Worker/Windows/macOS/iOS/Android 真机调度属外部环境项（见 `docs/ci-cd.md` §8），不重跑本 VM 一次性验证。
 
 ## 5. 最终复跑记录（2026-12-20，`wang` release `ea821cc`）
 
@@ -66,6 +66,7 @@ Linux 上 `scripts/test.ps1` 自动跳过并列出 15 个 `host-only: Windows` �
 - **PackageManager 安装落盘（`3dcc56d`）**：`PublishInstall` 将缓存纯 Wang 复制到 `Assets/Plugins/<name>`（跳过 `.git`、1024 文件/64 MiB 预算、符号链接/非法名拒绝、同根 staging+rename/backup 原子替换、失败清理）；`Cli.wang` add/update/remove 接入并修复 `ArgValue` 类型；`tests/PackageManager.test.wang` 8/8、`tests/PackageInstall.test.wang` 8/8、`PackageClone` 4/4 VM+native；`docs/package-manager.md`/`docs/unity-parity.md` 同步。
 - **最终回归**：`scripts/test.ps1 -Jobs 4` all gates green（interpreter **1277 passed / 0 skipped / 0 failed**；native **1277 passed / 0 failed / 0 unsupported**，182 files）；`ci/test-ci.ps1` **221/0**；`scripts/test-agent.ps1` **13/0**；日志 `build/ci/final6-full.out`、`final6-ci.out`、`final6-agent.out`。并行车道 `00b24d7`（SmartPack plan 自动生成 / 小游戏 runtime Manager / importer 摘要）已合并入远端并纳入本轮回归。
 - **未验证/外部项**：Windows/macOS 原生宿主与 GUI 整窗、真机 GPU、Kiri 需可写 cgroup2、Android/iOS 工具链；SRP 真实签名/平台 SDK 与 strip 仍 blocked/planned；Gesture 尚未接主输入管线（标未验证）。
+
 ## 9. 第四批增量验证（2026-12-20 晚）
 
 - **Perf 火焰图（`616eb05`）**：`tests/PerfDebugger.test.wang` 9/9 VM+native；折叠栈 4 个 metric 正确、ASCII 宽度 20/行数 10 条精确条形、`width=999→80`、`maxRows=2` 截断、空 profiler 稳定输出、双跑逐字节一致。

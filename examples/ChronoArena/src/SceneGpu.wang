@@ -1,0 +1,208 @@
+// One WAL1 host per native GL context. A scene release revokes the logical
+// handle immediately. Raw GL names stay owned until a safe batch boundary.
+import gui;
+import "ResidentMesh.wang" as mesh;
+import "SceneFences.wang" as fences;
+import "../../../packages/asset-library/src/Retirement.wang" as retirement;
+import "OrbitType.wang" as typography;
+import "../../../src/scene/DataAssetYaml.wang" as data;
+import "../../../packages/asset-library/src/SceneAssets.wang" as scene;
+@Version("1")
+
+fn Gl(name:string) -> ptr {
+    let f=gui.gl_proc(name);
+    if (Ptr.IsNull(f)) { Panic("SceneGpu: missing OpenGL function "+name); }
+    return f;
+}
+
+pub fn BufferAlive(id:int64) -> bool { return Ptr.CallI32(Gl("glIsBuffer"),id)%256!=0; }
+pub fn TextureAlive(id:int64) -> bool { return Ptr.CallI32(Gl("glIsTexture"),id)%256!=0; }
+pub fn Check() { Assert(Ptr.CallI32(Gl("glGetError"))==0); }
+
+// Reuse the native HUD font and its CoreText rasterizer. This probe host
+// accepts only a short, single-line SceneCaption asset for this texture.
+fn Caption(v:gui.Ui,path:string) -> gui.Texture {
+    let tex=gui.blank();
+    let file=Sys.FsReadText(path);
+    if (!Json.AsBool(Json.Get(file,"ok"))) { return tex; }
+    let body=Json.AsString(Json.Get(file,"value"));
+    if (body.Len()>512) { return tex; }
+    // Reject malformed numeric scalars before the YAML number conversion.
+    let rows=body.Split("\n");
+    if (rows.Len()!=9 || rows.Get(2)!="version: 1" || rows.Get(6)!="    num: 0.000000" ||
+        !rows.Get(0).StartsWith("id: ") || !rows.Get(1).StartsWith("type: ") ||
+        rows.Get(3)!="fields:" || !rows.Get(4).StartsWith("  - name: ") ||
+        !rows.Get(5).StartsWith("    type: ") || !rows.Get(7).StartsWith("    text: ") ||
+        rows.Get(8)!="") { return tex; }
+    let doc=data.Read(body);
+    if (doc.type_name!="SceneCaption" || doc.fields.Len()!=1 || data.Write(doc)!=body) { return tex; }
+    let f=doc.fields.Get(0);
+    if (f.name!="label" || f.type_name!="string" || f.text.Len()<1 || f.text.Len()>9) { return tex; }
+    let codes=f.text.AsBytes();
+    var i:int32=0;
+    while (i<codes.Len()) {
+        let n=codes[i];
+        if ((n<65 || n>90) && (n<97 || n>122)) { return tex; }
+        i+=1;
+    }
+    let sheet=typography.New(v.host.font,3,1);
+    sheet.Paint(0,f.text,0xf3d894);
+    tex.image.id=sheet.Upload();
+    tex.image.owner=v.host.rc;
+    tex.image.w=sheet.width;
+    tex.image.h=sheet.height;
+    tex.width=sheet.width;
+    tex.height=sheet.height;
+    return tex;
+}
+
+fn UploadTexture(v:gui.Ui,path:string) -> gui.Texture {
+    if (path.EndsWith(".asset")) { return Caption(v,path); }
+    if (path.EndsWith(".png")) { return gui.texture_for(v,path); }
+    return gui.blank();
+}
+
+pub class Cache {
+    owner:ptr;
+    meshes:Map<int64,mesh.Mesh>;
+    textures:Map<int64,gui.Texture>;
+    retired:List<int64>;
+    batches:retirement.Queue;
+    signals:fences.Signals;
+    objectLimit:int32;
+    peakPending:int32;
+    denied:int64;
+    meshUploads:int64;
+    textureUploads:int64;
+    meshDeletes:int64;
+    textureDeletes:int64;
+    barriers:int64;
+
+    fn Ready(v:gui.Ui) -> bool {
+        return self.owner==v.host.rc && !Ptr.IsNull(self.owner) &&
+            v.host.region_id==0 && v.host.vertices==0 && gui.activate(v);
+    }
+
+    fn Upload(v:gui.Ui,handle:int64,path:string) -> bool {
+        if (!self.Ready(v)) { return false; }
+        // Reserve retirement space at acquisition, including provisional
+        // uploads. Release must always succeed, even in an open GL batch.
+        if (self.objectLimit>0 && self.meshes.Len()+self.textures.Len()>=self.objectLimit) {
+            self.denied+=1;
+            return false;
+        }
+        if (!Fs.Exists(path)) { return false; }
+        Check();
+        if (path.EndsWith(".glb")) {
+            let m=mesh.Upload(path);
+            if (m.id==0) { return false; }
+            Assert(BufferAlive(m.id));
+            self.meshes.Set(handle,m);
+            self.meshUploads+=1;
+            return true;
+        }
+        let tex=UploadTexture(v,path);
+        let error=Ptr.CallI32(Gl("glGetError"));
+        if (tex.image.id==0) { return false; }
+        Assert(gui.owns_texture(v,tex));
+        if (error!=0 || tex.width<=0 || tex.height<=0 || !TextureAlive(tex.image.id)) {
+            Assert(gui.release_texture_for(v,tex));
+            return false;
+        }
+        self.textures.Set(handle,tex);
+        self.textureUploads+=1;
+        return true;
+    }
+
+    pub fn EnableDeferred(v:gui.Ui,objects:int32,batches:int32) -> bool {
+        if (objects<1 || objects>4096 || batches<1 || batches>32 || self.objectLimit!=0 ||
+            self.meshes.Len()!=0 || self.textures.Len()!=0 || !self.Ready(v)) { return false; }
+        if (!self.signals.Open(batches)) { return false; }
+        self.batches=retirement.Create(batches);
+        self.objectLimit=objects;
+        return true;
+    }
+
+    fn DeletePrefix(v:gui.Ui,n:int32) {
+        if (n==0) { return; }
+        let total=self.retired.Len();
+        Assert(n>0 && n<=total);
+        var i:int32=0;
+        while (i<n) {
+            let h=self.retired.Get(i);
+            if (self.meshes.Has(h)) {
+                let m=self.meshes.Get(h);
+                let id=m.id;
+                Assert(BufferAlive(id));
+                mesh.Delete(m);
+                Assert(m.id==0 && !BufferAlive(id));
+                self.meshes.Remove(h);
+                self.meshDeletes+=1;
+            } else {
+                let tex=self.textures.Get(h);
+                let id=tex.image.id;
+                Assert(TextureAlive(id) && gui.release_texture_for(v,tex));
+                Assert(tex.image.id==0 && !TextureAlive(id));
+                self.textures.Remove(h);
+                self.textureDeletes+=1;
+            }
+            i+=1;
+        }
+        Check();
+        if (n==total) { self.retired.Clear(); return; }
+        while (i<total) {
+            self.retired.Set(i-n,self.retired.Get(i));
+            i+=1;
+        }
+        while (self.retired.Len()>total-n) { self.retired.Remove(self.retired.Len()-1); }
+    }
+
+    // Zero-timeout service. Poll only old markers, then cover the tail
+    // released since the previous submission. True does not mean empty.
+    pub fn Service(v:gui.Ui) -> bool {
+        if (self.objectLimit==0 || !self.Ready(v)) { return false; }
+        if (self.retired.Len()==0) { return true; }
+        Check();
+        let n=self.batches.Poll(self.signals);
+        self.DeletePrefix(v,n);
+        return self.batches.Seal(self.signals,self.retired.Len());
+    }
+
+    // Explicit wait for shutdown, unsupported contexts, or backpressure.
+    // Includes both previously sealed objects and the unsubmitted tail.
+    pub fn Drain(v:gui.Ui) -> bool {
+        if (self.retired.Len()==0) { return true; }
+        if (!self.Ready(v)) { return false; }
+        Check();
+        Ptr.CallVoid(Gl("glFinish"));
+        Check();
+        self.barriers+=1;
+        self.batches.AfterFinish(self.signals);
+        self.DeletePrefix(v,self.retired.Len());
+        return true;
+    }
+}
+
+pub fn Create(v:gui.Ui) -> Cache {
+    Assert(!Ptr.IsNull(v.host.rc));
+    return new Cache {owner:v.host.rc,meshes:Map.New(),textures:Map.New(),retired:List.New(),
+        batches:retirement.Create(1),signals:fences.New(),objectLimit:0,peakPending:0,denied:0,
+        meshUploads:0,textureUploads:0,meshDeletes:0,textureDeletes:0,barriers:0};
+}
+
+pub class Host implements scene.Host {
+    view:gui.Ui;
+    cache:Cache;
+
+    fn Acquire(handle:int64,path:string) -> bool {
+        return self.cache.Upload(self.view,handle,path);
+    }
+
+    fn Release(handle:int64,path:string) {
+        Assert(self.cache.meshes.Has(handle) || self.cache.textures.Has(handle));
+        self.cache.retired.Push(handle);
+        let n=self.cache.retired.Len();
+        if (n>self.cache.peakPending) { self.cache.peakPending=n; }
+        Assert(self.cache.objectLimit==0 || n<=self.cache.objectLimit);
+    }
+}

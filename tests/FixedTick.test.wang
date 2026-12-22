@@ -11,6 +11,7 @@ import "../src/render/FixedTick.wang" as ft;
 // Cross-end proof: measured on interpreter and native AOT, then pinned.
 let EXPECTED_TRACE_HASH: int64 = 1836825504;
 let EXPECTED_INTERP_HASH: int64 = 729289364;
+let I64_MAX: int64 = 9223372036854775807;
 
 fn RunHz(hz: int64, tickMs: int64) -> int64 {
     let s = ft.StepperNew(tickMs, 8);
@@ -121,6 +122,173 @@ fn DroppedFramesCatchUpThenOverflowIsDiscarded() {
 }
 
 @Test
+fn StepperLiveRetainsFractionAndOnlyDropsExcessWholeTicks() {
+    let tick=ft.DtFromFps(120);
+    let s=ft.StepperNew(tick,8);
+    // Reconstruct the observed 69,984 us host interval from zero phase.
+    let dt=69984*ft.MsScale()/1000;
+    let late=ft.StepperAdvanceLive(s,dt,tick);
+    Assert(late.Ok && !late.Overflow && late.Steps==8 && late.Alpha==398000);
+    Assert(s.Accumulator==2388 && s.Dropped==0 && s.Overflows==0);
+    let legacy=ft.StepperNew(tick,8);
+    Assert(ft.StepperAdvance(legacy,dt,tick).Overflow && legacy.Dropped==2388);
+    Assert(ft.StepperAdvanceLive(s,3612,tick).Steps==1 && s.Accumulator==0);
+    Assert(ft.StepperAdvanceLive(s,2500,tick).Steps==0);
+    let hard=ft.StepperAdvanceLive(s,11*tick+1000,tick);
+    Assert(hard.Steps==8 && hard.Overflow && s.Overflows==1);
+    Assert(s.Accumulator==3500 && s.Dropped==3*tick);
+    AssertEq(s.Tick*tick+s.Accumulator+s.Dropped,dt+3612+2500+11*tick+1000);
+}
+
+@Test
+fn StepperLiveWideDurationAndCounterRollback() {
+    let max:int64=9223372036854775807;
+    let s=ft.StepperNew(10,2);
+    Assert(ft.StepperAdvanceLive(s,9,10).Steps==0);
+    let frame=ft.StepperAdvanceLive(s,max,10);
+    Assert(frame.Ok && frame.Overflow && frame.Steps==2 && frame.Alpha==600000);
+    AssertEq(s.Dropped,max-17);
+    let before=ft.StepperHash(s);
+    Assert(!ft.StepperAdvanceLive(s,40,10).Ok);
+    Assert(!ft.StepperAdvanceLive(s,-1,10).Ok);
+    Assert(!ft.StepperAdvanceLive(s,1,12).Ok);
+    AssertEq(ft.StepperHash(s),before);
+    AssertEq(ft.StepperAdvanceLive(s,4,10).Steps,1);
+}
+
+@Test
+fn StepperEntryPointsShareState() {
+    let tickMs = ft.DtFromFps(120);
+    let s = ft.StepperNew(tickMs, 2);
+    let half = ft.StepperAdvance(s, tickMs / 2, tickMs);
+    AssertEq(half.Steps, 0);
+    AssertEq(s.Accumulator, tickMs / 2);
+    AssertEq(s.AlphaQ, ft.AlphaScale() / 2);
+    AssertEq(s.Advance(tickMs / 2, tickMs).Steps, 1);
+    AssertEq(s.Tick, 1);
+    let capped = ft.StepperAdvance(s, 3 * tickMs, tickMs);
+    AssertEq(capped.Overflow, true);
+    AssertEq(s.Tick, 3);
+    AssertEq(s.Dropped, tickMs);
+    AssertEq(s.Overflows, 1);
+    AssertEq(s.AlphaQ, 0);
+    let before = ft.StepperHash(s);
+    AssertEq(ft.StepperAdvance(s, tickMs, tickMs + 1).Ok, false);
+    AssertEq(ft.StepperAdvance(s, -1, tickMs).Ok, false);
+    AssertEq(ft.StepperHash(s), before);
+}
+
+@Test
+fn StepperInt64ResidualAndClamp() {
+    let s = ft.StepperNew(10, 2);
+    AssertEq(s.Advance(9, 10).Alpha, 900000);
+    let r = ft.StepperAdvance(s, I64_MAX, 10);
+    Assert(r.Ok && r.Overflow && r.Steps == 2 && r.TickDelta == 2);
+    AssertEq(s.Dropped, I64_MAX - 11);
+    Assert(s.Accumulator == 0 && s.AlphaQ == 0 && s.Overflows == 1);
+    AssertEq(ft.StepperValidate(s), "");
+}
+
+@Test
+fn StepperInt64WideCap() {
+    // The mathematical cap is 2^63. Exactly reaching it is not a dropped frame.
+    let capSteps = I64_MAX / 4 + 1;
+    let exact = ft.StepperNew(4, capSteps);
+    AssertEq(exact.Advance(1, 4).Alpha, 250000);
+    let a = exact.Advance(I64_MAX, 4);
+    Assert(a.Ok && !a.Overflow && a.Steps == capSteps && exact.Accumulator == 0);
+    let over = ft.StepperNew(4, capSteps);
+    AssertEq(over.Advance(3, 4).Steps, 0);
+    let b = over.Advance(I64_MAX, 4);
+    Assert(b.Ok && b.Overflow && b.Steps == capSteps && over.Dropped == 2);
+    AssertEq(ft.StepperValidate(over), "");
+}
+
+@Test
+fn StepperInt64Fraction() {
+    let s = ft.StepperNew(I64_MAX, 1);
+    AssertEq(s.Advance(I64_MAX / 2, I64_MAX).Alpha, 499999);
+    AssertEq(s.Advance(1, I64_MAX).Alpha, 500000);
+    AssertEq(s.Advance(I64_MAX / 2 - 1, I64_MAX).Alpha, 999999);
+    let r = s.Advance(1, I64_MAX);
+    Assert(r.Ok && !r.Overflow && r.Steps == 1 && r.Alpha == 0);
+    AssertEq(ft.StepperValidate(s), "");
+}
+
+fn AssertCounterFailure(s: ft.FixedStepper, dt: int64, expected: string) {
+    let tick = s.Tick;
+    let dropped = s.Dropped;
+    let count = s.Overflows;
+    let acc = s.Accumulator;
+    let alpha = s.AlphaQ;
+    let r = ft.StepperAdvance(s, dt, s.TickMs);
+    Assert(!r.Ok && !r.Overflow && r.TickDelta == 0 && r.Steps == 0 && r.Alpha == 0);
+    AssertEq(r.Error, expected);
+    Assert(s.Tick == tick && s.Dropped == dropped && s.Overflows == count);
+    Assert(s.Accumulator == acc && s.AlphaQ == alpha);
+    AssertEq(ft.StepperValidate(s), "");
+}
+
+@Test
+fn StepperInt64TickLimit() {
+    let s = ft.StepperNew(1, I64_MAX);
+    AssertEq(s.Advance(I64_MAX, 1).Steps, I64_MAX);
+    AssertCounterFailure(s, 1, "fixed_tick: tick counter overflow");
+    Assert(s.Advance(0, 1).Ok);
+}
+
+@Test
+fn StepperInt64DroppedLimit() {
+    let s = ft.StepperNew(2, 1);
+    Assert(s.Advance(I64_MAX, 2).Ok && s.Advance(4, 2).Ok);
+    AssertEq(s.Dropped, I64_MAX);
+    AssertEq(s.Advance(1, 2).Alpha, 500000);
+    AssertCounterFailure(s, 2, "fixed_tick: dropped time overflow");
+    AssertEq(s.Advance(1, 2).Steps, 1);
+}
+
+@Test
+fn StepperInt64OverflowLimit() {
+    let s = ft.StepperNew(3, 1);
+    s.Overflows = I64_MAX - 1;
+    Assert(s.Advance(4, 3).Ok && s.Overflows == I64_MAX);
+    AssertCounterFailure(s, 4, "fixed_tick: overflow counter overflow");
+    AssertEq(s.Advance(3, 3).Steps, 1);
+}
+
+@Test
+fn InterpolatorOwnsSnapshotPairAndLiveReadsBorrowEndpoints() {
+    let a = ft.SnapshotNew(7, 10, 0, 0, 0, 0);
+    let b = ft.SnapshotNew(7, 11, 0, 0, 0, 0);
+    let pair = ft.InterpolatorNew(a, b, ft.ModeClamp());
+    a.XQ = 10;
+    b.XQ = 30;
+    AssertEq(ft.InterpolateSnap(pair, ft.AlphaScale() / 2).XQ, 0);
+    AssertEq(ft.InterpolatePair(a, b, ft.ModeClamp(), ft.AlphaScale() / 2).XQ, 20);
+    pair.From.YQ = 32;
+    pair.To.YQ = 64;
+    AssertEq(ft.InterpolateSnap(pair, ft.AlphaScale() / 2).YQ, 48);
+    AssertEq(a.YQ, 0);
+    AssertEq(b.YQ, 0);
+
+    a.Tick = -1;
+    b.Tick = -2;
+    let invalid = ft.InterpolatorNew(a, b, 99);
+    AssertEq(invalid.Ok, false);
+    AssertEq(invalid.Error, "fixed_tick: unknown interpolation mode");
+    AssertEq(ft.InterpolatorNew(a, b, ft.ModeClamp()).Error, "fixed_tick: snapshot tick out of range");
+    a.Tick = 10;
+    AssertEq(ft.InterpolatorNew(a, b, ft.ModeClamp()).Error, "fixed_tick: snapshot tick out of range");
+    b.Tick = 11;
+    AssertEq(invalid.From.Tick, -1);
+    AssertEq(invalid.To.Tick, -2);
+    AssertEq(pair.From.Tick, 10);
+    AssertEq(pair.To.Tick, 11);
+    AssertEq(ft.InterpolatePair(a, b, 99, 0).Error, invalid.Error);
+    AssertEq(ft.InterpolatePair(b, a, ft.ModeClamp(), 0).Error, "fixed_tick: snapshot ticks must increase");
+}
+
+@Test
 fn SnapshotInterpolationDeterministicClampAndExtrapolate() {
     let a = ft.SnapshotNew(7, 10, 0, 0, 0, 0);
     a.Extra0Q = 1000000;
@@ -160,6 +328,9 @@ fn SnapshotInterpolationDeterministicClampAndExtrapolate() {
 
     let h1 = ft.InterpHash(ft.InterpolateSnap(clampIt, q / 3));
     let h2 = ft.InterpHash(ft.InterpolateSnap(clampIt, q / 3));
+    AssertEq(ft.InterpHash(ft.InterpolatePair(a,b,ft.ModeClamp(),q / 3)), h1);
+    AssertEq(ft.InterpHash(ft.InterpolatePair(a,b,ft.ModeExtrapolate(),q * 2)),
+        ft.InterpHash(ft.InterpolateSnap(ext,q * 2)));
     AssertEq(h1, h2);
     AssertEq(h1, EXPECTED_INTERP_HASH);
     AssertEq(h1 > 0, true);

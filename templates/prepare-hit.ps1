@@ -3,9 +3,9 @@
 param([Parameter(Mandatory)][string]$Stage)
 $ErrorActionPreference='Stop'
 if ([IO.Path]::GetFileName($Stage) -cnotmatch '^\.be-create-[a-f0-9]{32}$') {throw 'Expected a new gameplay staging directory'}
-$file="$Stage/src/main.wang"
+$file="$Stage/src/Rules.wang"
 $rules=[IO.File]::ReadAllText($file).Replace("`r`n","`n")
-if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($rules))) -cne 'A68B86CA8CAFF86632927D9624B3CC9E299C451404AB40A68C999405E55775F7') {
+if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($rules))) -cne 'A744B335E87A78BF1768D9B20AB1413A94BBCBC213DE6861B3EAB7205EF25F03') {
     throw 'Review the 2D hit feedback before changing the demo revision'
 }
 $rules=$rules.Replace('    cd: int64;', "    cd: int64;`n    flash: int64;`n    uid: int64;")
@@ -32,13 +32,29 @@ fn CopyState(prev: GameState, step: bool) -> GameState {
 '@)
 $rules=$rules.Replace('es.Push(new Enemy { x: e.x, y: e.y, kind: e.kind, hp: e.hp, hp_max: e.hp_max, cd: e.cd });','es.Push(CloneEnemy(e, advance));')
 $rules=$rules.Replace("CopyState(prev);`n    if (s.status != `"play`"", "CopyState(prev, true);`n    if (s.status != `"play`"").Replace('CopyState(prev);','CopyState(prev, false);')
-$rules=$rules.Replace('    let e = s.enemies.Get(ei as int32);\n    e.hp = e.hp - dmg;',@'
-    if (e.hp <= 0 || dmg <= 0) { return; }
-    e.flash = 6;
-    e.hp = e.hp - dmg;
-    if (e.hp <= 0) {
-        if (s.flashes.Len() >= 96) { s.flashes.Remove(0 as int32); }
-        s.flashes.Push(e);
-    }
+$damage = '        e.hp = e.hp - dmg;'
+if ($rules.Split($damage,[StringSplitOptions]::None).Length -ne 2) { throw 'Expected one Demo2D damage site' }
+$rules=$rules.Replace($damage,@'
+        if (e.hp <= 0 || dmg <= 0) { return; }
+        e.flash = 6;
+        e.hp = e.hp - dmg;
+        if (e.hp <= 0) {
+            let ghost = CloneEnemy(e, false);
+            if (self.flashes.Len() < 96) {
+                self.flashes.Push(ghost);
+            } else {
+                // Keep the latest 96 in draw order, reusing the bounded list.
+                var at: int32 = 1;
+                while (at < self.flashes.Len()) {
+                    let dst = self.flashes.Get(at - 1);
+                    let src = self.flashes.Get(at);
+                    dst.x = src.x; dst.y = src.y; dst.kind = src.kind;
+                    dst.hp = src.hp; dst.hp_max = src.hp_max; dst.cd = src.cd;
+                    dst.flash = src.flash; dst.uid = src.uid;
+                    at += 1;
+                }
+                self.flashes.Set(at - 1, ghost);
+            }
+        }
 '@)
 [IO.File]::WriteAllText($file,$rules.Replace("`r`n","`n"))

@@ -1,0 +1,239 @@
+// Original PMD / PMX and PNG byte buffers. The Inspector never opens these names.
+import "../../packages/wang-mmd/tests/Fixtures.wang" as fx;
+import "../../src/core/Png.wang" as png;
+import "../src/MeshMmd.wang" as mmd;
+import "../src/MeshData.wang" as data;
+import "../src/MeshRaster.wang" as raster;
+import "../src/MeshMotion.wang" as motion;
+import "../src/MeshMmdMotion.wang" as skeletal;
+import binary;
+@Version("1")
+
+fn Image(w:int64,h:int64,rgba:bytes)->bytes{
+    let channels:List<int64> = List.New();
+    var i:int32=0;
+    while(i<rgba.Len()){channels.Push(rgba[i] as int64);i+=1;}
+    let encoded=png.EncodeRgba(w,h,channels);
+    let out=Bytes.New(encoded.Len());i=0;
+    while(i<encoded.Len()){out[i]=encoded.Get(i) as int32;i+=1;}
+    return out;
+}
+fn Pattern()->bytes{
+    // Transparent red, green / blue, white. Alpha is intentionally ignored.
+    return Image(2,2,Crypto.HexDecodeBytes("ff00000000ff00ff0000ffffffffffff"));
+}
+fn Triangle()->bytes{
+    let raw=fx.Pmd();
+    Assert(binary.copy(raw,465,"map.png*env.sph".AsBytes(),0,15));
+    return raw;
+}
+fn Draw(s:raster.Surface,m:data.Mesh,mode:int32)->int64{
+    if(!raster.Render(s,m,65,65,0.0,0.0,1.0,mode)){Panic(s.error);}
+    Assert(s.covered>0);
+    return s.hash;
+}
+fn At(s:raster.Surface,x:int32,y:int32)->int64{return s.pixels.Get(y*65+x);}
+
+@Test
+fn MapsOrientPmdUvsAndPreserveDiagnosticModes(){
+    let m=mmd.Decode(Triangle(),"Sail.pmd").mesh;
+    if(!m.ok){Panic(m.error);}
+    AssertEq(m.textureSlots.Len(),1);
+    AssertEq(m.textureSlots.Get(0),0);
+    AssertEq(m.diffuse.Get(0).texture,0);
+    AssertEq(m.uvs.Len(),6);
+    AssertEq(m.uvs.Get(0),0.0);AssertEq(m.uvs.Get(1),1.0);
+    let s=raster.Surface();
+    let before=Draw(s,m,0);
+    let tint=At(s,32,32);
+    let wire=Draw(s,m,1);
+    let normals=Draw(s,m,2);
+    let inputs:List<bytes> = List.New();inputs.Push(Pattern());
+    AssertEq(m.AttachMaps(inputs),"");
+    let mapped=Draw(s,m,0);
+    Assert(mapped!=before && s.covered>100);
+    AssertEq(mapped,1280736561);
+    AssertEq(before,1951993339);
+    // Top row is red/green, bottom row is blue/white. U grows rightwards.
+    let upper=At(s,32,25);let left=At(s,19,39);let right=At(s,45,39);
+    Io.Println("MMD maps hash="+ToString(mapped)+" plain="+ToString(before)+" wire="+ToString(wire)+
+        " normals="+ToString(normals)+" top="+ToString(upper)+" left="+ToString(left)+" right="+ToString(right));
+    Assert(upper/65536>35 && upper/256%256>55 && upper%256<15);
+    Assert(left/65536<12 && left/256%256<12 && left%256>150);
+    Assert(right/65536>80 && right/256%256>120 && right%256>150);
+    AssertEq(Draw(s,m,1),wire);AssertEq(Draw(s,m,2),normals);
+    // Constant texture coordinates exercise exact texel centres and both
+    // wrapped seam neighbours independently of the triangle's winding.
+    var i:int32=0;
+    while(i<6){m.uvs.Set(i,0.25);m.uvs.Set(i+1,0.25);i+=2;}
+    Draw(s,m,0);AssertEq(At(s,32,32),tint/65536*65536);
+    i=0;
+    while(i<6){m.uvs.Set(i,0.0-0.25);m.uvs.Set(i+1,1.75);i+=2;}
+    AssertEq(Draw(s,m,0),before);
+    i=0;
+    while(i<6){m.uvs.Set(i,0.0);m.uvs.Set(i+1,0.25);i+=2;}
+    let seam=Draw(s,m,0);
+    let mix=At(s,32,32);
+    Assert(mix/65536>=tint/65536/2 && mix/65536<=tint/65536/2+1);
+    Assert(mix/256%256>=tint/256%256/2 && mix/256%256<=tint/256%256/2+1 && mix%256==0);
+    i=0;
+    while(i<6){m.uvs.Set(i,1.0);i+=2;}
+    AssertEq(Draw(s,m,0),seam);
+    i=0;
+    while(i<6){m.uvs.Set(i,0.25);m.uvs.Set(i+1,0.0);i+=2;}
+    let horizontal=Draw(s,m,0);
+    Assert(At(s,32,32)/256%256==0 && At(s,32,32)%256==82);
+    i=1;
+    while(i<6){m.uvs.Set(i,0.0-1.0);i+=2;}
+    AssertEq(Draw(s,m,0),horizontal);
+    m.DetachMaps();
+    AssertEq(Draw(s,m,0),before);
+    AssertEq(m.textureSlots.Len(),1);
+}
+
+// Extend TwoParts with two more texture slots. The first material uses slot
+// one and a sphere map in slot two. The second diffuse map uses slot zero.
+fn Swatches(first:int32)->bytes{
+    let src=fx.TwoParts();
+    let raw=Bytes.New(src.Len()+24);
+    Assert(binary.copy(raw,0,src,0,205));
+    binary.write_le(raw,189,4,3);
+    binary.write_le(raw,205,4,8);
+    Assert(binary.copy(raw,209,"rain.png".AsBytes(),0,8));
+    binary.write_le(raw,217,4,8);
+    Assert(binary.copy(raw,221,"halo.sph".AsBytes(),0,8));
+    Assert(binary.copy(raw,229,src,205,src.Len()-205));
+    raw[233+77]=first;raw[233+78]=2;raw[233+79]=1;
+    return raw;
+}
+
+@Test
+fn MapsCompactPmxSlotsAndPublishAtomically(){
+    let repeated=mmd.Decode(Swatches(0),"Sail.pmx").mesh;
+    if(!repeated.ok){Panic(repeated.error);}
+    AssertEq(repeated.textureSlots.Len(),1);
+    AssertEq(repeated.diffuse.Get(0).texture,0);AssertEq(repeated.diffuse.Get(1).texture,0);
+    let solid=mmd.Decode(Swatches(255),"Sail.pmx").mesh;
+    Assert(solid.ok && solid.textureSlots.Len()==1 && solid.diffuse.Get(0).texture== -1);
+    let m=mmd.Decode(Swatches(1),"Sail.pmx").mesh;
+    Assert(m.ok && m.textureSlots.Len()==2);
+    AssertEq(m.textureSlots.Get(0),1);AssertEq(m.textureSlots.Get(1),0);
+    AssertEq(m.diffuse.Get(0).texture,0);AssertEq(m.diffuse.Get(1).texture,1);
+    let maps:List<bytes> = List.New();
+    Assert(m.AttachMaps(maps)!="");
+    let red=Image(1,1,Crypto.HexDecodeBytes("ff0000ff"));
+    let blue=Image(1,1,Crypto.HexDecodeBytes("0000ffff"));
+    maps.Push(red);maps.Push(blue);
+    AssertEq(m.AttachMaps(maps),"");
+    let s=raster.Surface();
+    // Both PMX triangles overlap at equal depth. The larger RGB wins.
+    let saved=Draw(s,m,0);
+    Assert(At(s,32,32)>65535 && At(s,32,32)%65536==0);
+    maps.Set(0,blue);maps.Set(1,b"bad");
+    Assert(m.AttachMaps(maps).Contains("slot 0: png_signature"));
+    AssertEq(Draw(s,m,0),saved);
+    maps.Pop();
+    Assert(m.AttachMaps(maps)!="");
+    AssertEq(Draw(s,m,0),saved);
+    maps.Push(blue);
+    AssertEq(m.AttachMaps(maps),"");
+    Assert(Draw(s,m,0)!=saved && At(s,32,32)>0 && At(s,32,32)<256);
+    m.uvs.Pop();
+    Assert(!raster.Render(s,m,16,16,0.0,0.0,1.0,0));
+    Assert(s.pixels.Len()==0 && s.error.Contains("bindings"));
+    Assert(!data.Finish(m));
+}
+
+@Test
+fn MapsIncrementalSetRejectsInvalidBatchAndReservesUnchangedPixels(){
+    let m=mmd.Decode(Swatches(1),"Sail.pmx").mesh;
+    let inputs:List<bytes> = List.New();
+    let red=Image(1,1,Crypto.HexDecodeBytes("ff0000ff"));
+    let grid=Pattern();
+    inputs.Push(red);inputs.Push(Bytes.New(0));
+    Assert(m.UpdateMaps(inputs)!="" && m.maps.Len()==0);
+    inputs.Set(1,grid);
+    AssertEq(m.UpdateMaps(inputs),"");
+    let s=raster.Surface();
+    let before=Draw(s,m,0);
+    inputs.Set(0,grid);inputs.Set(1,b"bad");
+    Assert(m.UpdateMaps(inputs).Contains("png_signature"));
+    AssertEq(m.maps.Get(0).width,1);AssertEq(m.maps.Get(1).width,2);
+    AssertEq(Draw(s,m,0),before);
+    inputs.Set(1,Bytes.New(0));
+    Assert(m.AttachMaps(inputs)!="");
+    AssertEq(Draw(s,m,0),before);
+    AssertEq(m.UpdateMaps(inputs),"");
+    AssertEq(m.maps.Get(0).width,2);AssertEq(m.maps.Get(1).width,2);
+    let after=Draw(s,m,0);Assert(after!=before);
+    inputs.Set(0,Bytes.New(0));
+    AssertEq(m.UpdateMaps(inputs),"");AssertEq(Draw(s,m,0),after);
+    // Preflight must account for the unchanged 2x2 map before decoding
+    // the replacement. No allocation of the declared 4096x4096 image.
+    let huge=red.Slice(0,red.Len());
+    binary.write_be(huge,16,4,4096);binary.write_be(huge,20,4,4096);
+    inputs.Set(0,huge);
+    Assert(m.UpdateMaps(inputs).Contains("png_pixel_limit"));
+    // Inspector MMD sets have a separate budget. A 4096-square candidate now
+    // reaches its bad CRC without inflating a dummy image. Width never grows.
+    Assert(m.StudioMaps(inputs,true).Contains("png_crc"));
+    binary.write_be(huge,16,4,4097);
+    Assert(m.StudioMaps(inputs,true).Contains("png_pixel_limit"));
+    AssertEq(m.GeometryLimit(),262144);
+    AssertEq(data.Empty().GeometryLimit(),65536);
+    AssertEq(m.textureLabels.Len(),2);
+    AssertEq(m.textureLabels.Get(0),"rain.png");
+    AssertEq(m.textureLabels.Get(1),"sail.png");
+    AssertEq(Draw(s,m,0),after);
+    inputs.Set(0,Bytes.New(0));inputs.Set(1,red);
+    AssertEq(m.UpdateMaps(inputs),"");
+    AssertEq(m.maps.Get(0).width,2);AssertEq(m.maps.Get(1).width,1);
+    AssertEq(Draw(s,m,0),before);
+    m.DetachMaps();
+    Assert(m.UpdateMaps(inputs)!="" && m.maps.Len()==0);
+}
+
+@Test
+fn MapsFollowVmdAndReturnToTheBindFrame(){
+    let p=skeletal.Bind(Triangle(),"Sail.pmd",fx.Vmd());
+    if(p.active.Len()!=1){Panic(p.clip.error);}
+    let inputs:List<bytes> = List.New();inputs.Push(Pattern());
+    AssertEq(p.mesh.AttachMaps(inputs),"");
+    let s=raster.Surface();
+    let bind=Draw(s,p.mesh,0);
+    motion.Seek(p.clip,500);p.Sample();
+    Assert(Draw(s,p.mesh,0)!=bind && p.mesh.maps.Len()==1);
+    motion.Seek(p.clip,0);p.Sample();
+    AssertEq(Draw(s,p.mesh,0),bind);
+}
+
+@Test
+fn MapsRejectMissingOrExcessSlotsAndInvalidRasterData(){
+    let none=mmd.Decode(fx.Pmx(),"Sail.pmx").mesh;
+    Assert(none.ok && none.textureSlots.Len()==0 && none.diffuse.Get(0).texture== -1);
+    let inputs:List<bytes> = List.New();
+    Assert(none.AttachMaps(inputs)!="");
+    let m=mmd.Decode(Triangle(),"Sail.pmd").mesh;
+    let grid=Pattern();
+    inputs.Push(grid);
+    AssertEq(m.AttachMaps(inputs),"");
+    let s=raster.Surface();
+    let lit=Draw(s,m,0);let wire=Draw(s,m,1);
+    let mat=m.diffuse.Get(0);
+    mat.texture=3;
+    Assert(!raster.Render(s,m,65,65,0.0,0.0,1.0,0));
+    Assert(s.pixels.Len()==0 && s.error.Contains("index"));
+    AssertEq(Draw(s,m,1),wire);
+    mat.texture=0;
+    let map=m.maps.Get(0);
+    map.width=4097;
+    Assert(!raster.Render(s,m,65,65,0.0,0.0,1.0,0));
+    Assert(s.pixels.Len()==0 && s.error.Contains("data"));
+    map.width=2;
+    AssertEq(Draw(s,m,0),lit);
+    m.DetachMaps();
+    var i:int32=1;
+    while(i<17){m.textureSlots.Push(i);inputs.Push(grid);i+=1;}
+    Assert(m.AttachMaps(inputs).Contains("1..16"));
+    Assert(m.maps.Len()==0);
+}

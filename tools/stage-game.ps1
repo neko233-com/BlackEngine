@@ -2,8 +2,8 @@
 # Only use in a fresh, isolated engine profile. No manifest or build hooks
 # from the project are copied. As for any native build, use trusted code.
 param([Parameter(Mandatory)][string]$Project,[Parameter(Mandatory)][string]$Stage,
-      [Parameter(Mandatory)][string]$Entry,[ValidateRange(1,4)][int]$Speed=1,
-      [switch]$GameplayOnly)
+      [string]$Entry,[ValidateRange(1,4)][int]$Speed=1,
+      [switch]$GameplayOnly,[switch]$ModuleSourcesOnly,[string[]]$ModuleFiles)
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/player-boundary.ps1"
 function Copy-GameSource($src,$dst) {
@@ -15,6 +15,7 @@ function Copy-GameSource($src,$dst) {
         if ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing a linked game source' }
         if ($f.PSIsContainer) { Copy-GameSource $f.FullName "$dst/$($f.Name)" }
         elseif ($f.Extension -ceq '.wang') {
+            if ($ModuleFiles -and [IO.Path]::GetRelativePath($Project,$f.FullName).Replace('\','/') -cnotin $ModuleFiles) { continue }
             Assert-BePlayerInput $f.FullName
             [IO.File]::Copy($f.FullName,"$dst/$($f.Name)")
         }
@@ -25,8 +26,10 @@ $projectInfo = Get-Content -LiteralPath "$Project/blackengine.project.json" -Raw
 $gameplayRel = [string]$projectInfo.gameplay
 if ($gameplayRel -cnotin @('src/gameplay.wang','src/GamePlay.wang')) { throw "Invalid gameplay entry: $gameplayRel" }
 $gameplayFile = Split-Path -Leaf $gameplayRel
-$unit = Get-Item -LiteralPath $Entry
-if ($unit.DirectoryName -ne $dir -or $unit.Name -cnotin 'PlayerGeometry.wang','WindowsPlayer.wang' -or $unit.LinkType) { throw 'Invalid staged player entry' }
+if (!$ModuleSourcesOnly) {
+    $unit = Get-Item -LiteralPath $Entry
+    if ($unit.DirectoryName -ne $dir -or $unit.Name -cnotin 'PlayerGeometry.wang','WindowsPlayer.wang' -or $unit.LinkType) { throw 'Invalid staged player entry' }
+}
 if ([IO.Path]::Exists("$dir/project")) { throw 'Project already staged' }
 Copy-GameSource "$Project/src" "$dir/project"
 if (![IO.File]::Exists("$dir/project/$gameplayFile")) { throw "Project requires $gameplayRel" }
@@ -36,6 +39,7 @@ if ([IO.Path]::Exists("$Project/src/damage_binding.wang") -or [IO.Path]::Exists(
     [IO.File]::WriteAllText("$dir/project/damage_binding.wang",$binding)
 }
 & "$PSScriptRoot/stage-framework.ps1" -Project $Project -Stage $Stage
+if ($ModuleSourcesOnly) { return }
 $source = [IO.File]::ReadAllText($unit.FullName)
 # Keep project imports ahead of optional renderer modules: gameplay-only
 # reload DLLs and simulation benchmarks have no renderer dependency.
@@ -74,6 +78,7 @@ pub fn project_duo(session: gameplay.Session, tick: int64, p1: int64, p2: int64)
 if (!$GameplayOnly) {
     $fx=& "$PSScriptRoot/read-particle-settings.ps1" -Project $Project -Sprites:($projectInfo.template -ceq 'demo2d')
     if ($fx -and $fx.enabled) {
+        & "$PSScriptRoot/stage-vfx.ps1" -Stage $Stage
         $canvas=if ($fx.canvas) { 'true' } else { 'false' }
         $imports += 'import "particles/PlayerEmitter.wang" as emitter;' + [char]10
         $source += @"
@@ -84,14 +89,14 @@ pub fn project_vfx_defaults() -> List<int64> {
 }
 pub fn project_vfx_create(canvas: int64, seed: int64, count: int64, life: int64, interval: int64,
                           x: int64, y: int64, z: int64, rgb: int64) -> emitter.Emitter {
-    return emitter.create(seed, canvas == 1, interval, count, life, x, y, z, rgb);
+    return emitter.Create(seed, canvas == 1, interval, count, life, x, y, z, rgb);
 }
 pub fn project_vfx_advance(e: emitter.Emitter, ticks: int64, speed: int64) -> int64 {
-    if (speed == 0) { return emitter.advance(e, ticks * $Speed); }
-    return emitter.advance(e, ticks * speed);
+    if (speed == 0) { return emitter.Advance(e, ticks * $Speed); }
+    return emitter.Advance(e, ticks * speed);
 }
-pub fn project_vfx_draw(e: emitter.Emitter) -> List<float64> { return emitter.draw(e); }
-pub fn project_vfx_hash(e: emitter.Emitter) -> int64 { return emitter.hash(e); }
+pub fn project_vfx_draw(e: emitter.Emitter) -> List<float64> { return emitter.Draw(e); }
+pub fn project_vfx_hash(e: emitter.Emitter) -> int64 { return emitter.Hash(e); }
 pub fn project_vfx_canvas() -> int64 {
     if ($canvas) { return 1; }
     return 0;

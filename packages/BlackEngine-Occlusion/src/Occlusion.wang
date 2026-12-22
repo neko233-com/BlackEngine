@@ -1,0 +1,81 @@
+// A slot belongs to one conservative proxy. The host increments viewRevision
+// for camera, viewport, depth-producer, or occluder changes and objectRevision
+// for a changed proxy. Bypass near-plane intersections and uncertain bounds.
+@Version("1")
+
+pub interface Queries {
+    // Nonnegative sample count, -1 still pending, below -1 means device failure.
+    fn Samples(slot:int32)->int64;
+    fn Begin(slot:int32)->bool;
+    fn End()->bool;
+}
+class Entry {
+    inFlight:bool;disabled:bool;issued:int64;view:int64;revision:int64;
+    zeros:int32;checked:int64;draw:bool;eligible:bool;
+}
+pub class Visibility {
+    ok:bool;error:string;entries:List<Entry>;frame:int64;view:int64;active:int32;
+    tested:int32;culled:int32;pending:int32;issued:int32;accepted:int32;
+    pub fn Frame(frame:int64,viewRevision:int64)->bool{
+        if(!self.ok || self.active>=0 || frame<0 || frame<=self.frame || viewRevision<0){return false;}
+        self.frame=frame;self.view=viewRevision;
+        self.tested=0;self.culled=0;self.pending=0;self.issued=0;self.accepted=0;
+        return true;
+    }
+    // Evaluate cuts before submission. The next query is issued even while
+    // culled so disocclusion never depends on drawing the expensive material.
+    pub fn Visible(gpu:Queries,slot:int32,objectRevision:int64,eligible:bool)->bool{
+        if(self.frame<0 || slot<0 || slot>=self.entries.Len() || self.active>=0){return true;}
+        let e=self.entries.Get(slot);
+        if(e.disabled){return true;}
+        if(e.checked==self.frame){
+            if(!eligible || objectRevision!=e.revision){
+                if(!e.draw){self.culled-=1;}
+                e.eligible=false;e.draw=true;e.zeros=0;
+            }
+            return e.draw;
+        }
+        self.tested+=1;
+        e.checked=self.frame;e.draw=true;e.eligible=false;
+        let valid=eligible && objectRevision>=0;
+        if(e.inFlight){
+            let n=gpu.Samples(slot);
+            if(n== -1){e.zeros=0;self.pending+=1;return true;}
+            e.inFlight=false;
+            if(n<0){e.disabled=true;e.zeros=0;self.error="query read failed: "+ToString(slot);return true;}
+            if(valid && e.issued==self.frame-1 && e.view==self.view && e.revision==objectRevision){
+                self.accepted+=1;
+                if(n==0){if(e.zeros<2){e.zeros+=1;}}else{e.zeros=0;}
+            }else{e.zeros=0;}
+        }else{e.zeros=0;}
+        e.eligible=valid;e.revision=objectRevision;e.view=self.view;
+        if(valid && e.zeros>=2){e.draw=false;self.culled+=1;}
+        return e.draw;
+    }
+    pub fn BeginBounds(gpu:Queries,slot:int32)->bool{
+        if(self.frame<0 || self.active>=0 || slot<0 || slot>=self.entries.Len()){return false;}
+        let e=self.entries.Get(slot);
+        if(!e.eligible || e.disabled || e.checked!=self.frame || e.inFlight){return false;}
+        e.eligible=false;
+        if(!gpu.Begin(slot)){e.disabled=true;self.error="query begin failed: "+ToString(slot);return false;}
+        self.active=slot;return true;
+    }
+    pub fn EndBounds(gpu:Queries)->bool{
+        if(self.active<0){return false;}
+        let id=self.active;self.active= -1;
+        let e=self.entries.Get(id);
+        if(!gpu.End()){e.disabled=true;self.error="query end failed: "+ToString(id);return false;}
+        e.inFlight=true;e.issued=self.frame;self.issued+=1;
+        return true;
+    }
+}
+pub fn New(capacity:int32)->Visibility{
+    let api=new Visibility{ok:false,error:"",entries:List.New(),frame:-1,view:-1,active:-1,
+        tested:0,culled:0,pending:0,issued:0,accepted:0};
+    if(capacity<1 || capacity>4096){api.error="query capacity must be 1..4096";return api;}
+    for i in 0..capacity{
+        api.entries.Push(new Entry{inFlight:false,disabled:false,issued:-1,view:-1,revision:-1,
+            zeros:0,checked:-1,draw:true,eligible:false});
+    }
+    api.ok=true;return api;
+}

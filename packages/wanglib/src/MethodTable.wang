@@ -31,6 +31,10 @@ pub fn KeyRaw(image: int64, owner: int64, name_hash: int64, sig_hash: int64) -> 
     return new MethodKey { image: image, owner: owner, name_hash: name_hash, sig_hash: sig_hash };
 }
 
+fn CopyKey(key: MethodKey) -> MethodKey {
+    return KeyRaw(key.image, key.owner, key.name_hash, key.sig_hash);
+}
+
 fn KeyEqual(a: MethodKey, b: MethodKey) -> bool {
     return a.image == b.image && a.owner == b.owner && a.name_hash == b.name_hash && a.sig_hash == b.sig_hash;
 }
@@ -47,6 +51,42 @@ pub class MethodEntry {
 pub class MethodTable {
     entries: List<MethodEntry>;
     history: List<MethodEntry>;
+
+    fn Declare(key: MethodKey) -> int64 {
+        let existing = KeyIndex(self, key);
+        if (existing >= 0) { return existing; }
+        self.entries.Push(new MethodEntry {
+            key: CopyKey(key), generation: 0, impl_kind: IMPL_UNRESOLVED, entry: 0, unit: 0, method: 0,
+        });
+        return self.entries.Len() - 1;
+    }
+
+    fn BindGeneration(handle: int64, generation: int64, impl_kind: int64, entry: int64, unit: int64, method: int64) -> TableResult {
+        if (handle < 0 || handle >= self.entries.Len()) { return TFail("invalid handle"); }
+        if (impl_kind == IMPL_UNRESOLVED) { return TFail("unbound method"); }
+        if (generation <= 0) { return TFail("invalid generation"); }
+        let e = self.entries.Get(handle as int32);
+        if (e.impl_kind != IMPL_UNRESOLVED) { return TFail("duplicate key"); }
+        self.entries.Set(handle as int32, new MethodEntry {
+            key: CopyKey(e.key), generation: generation, impl_kind: impl_kind, entry: entry, unit: unit, method: method,
+        });
+        return new TableResult { ok: true, error: "", handle: handle, generation: generation, impl_kind: impl_kind, entry: entry, unit: unit, method: method };
+    }
+
+    fn Rebind(handle: int64, generation: int64, impl_kind: int64, entry: int64, unit: int64, method: int64) -> TableResult {
+        if (handle < 0 || handle >= self.entries.Len()) { return TFail("invalid handle"); }
+        if (impl_kind == IMPL_UNRESOLVED) { return TFail("unbound method"); }
+        let e = self.entries.Get(handle as int32);
+        if (generation <= e.generation) { return TFail("stale generation"); }
+        self.history.Push(new MethodEntry {
+            key: CopyKey(e.key), generation: e.generation, impl_kind: e.impl_kind,
+            entry: e.entry, unit: e.unit, method: e.method,
+        });
+        self.entries.Set(handle as int32, new MethodEntry {
+            key: CopyKey(e.key), generation: generation, impl_kind: impl_kind, entry: entry, unit: unit, method: method,
+        });
+        return new TableResult { ok: true, error: "", handle: handle, generation: generation, impl_kind: impl_kind, entry: entry, unit: unit, method: method };
+    }
 }
 
 pub fn NewTable() -> MethodTable {
@@ -77,32 +117,15 @@ fn KeyIndex(t: MethodTable, key: MethodKey) -> int64 {
 
 // Declare a stable slot for the key; idempotent.
 pub fn Declare(t: MethodTable, key: MethodKey) -> int64 {
-    let existing = KeyIndex(t, key);
-    if (existing >= 0) { return existing; }
-    t.entries.Push(new MethodEntry {
-        key: key, generation: 0, impl_kind: IMPL_UNRESOLVED, entry: 0, unit: 0, method: 0,
-    });
-    return t.entries.Len() - 1;
+    return t.Declare(key);
 }
 
 pub fn HandleOf(t: MethodTable, key: MethodKey) -> int64 { return KeyIndex(t, key); }
 
-fn EntryAt(t: MethodTable, handle: int64) -> MethodEntry {
-    return t.entries.Get(handle as int32);
-}
-
 // First bind with an explicit generation (used by WyABI AOT auto-entry, where
 // the metadata carries the declared generation).
 pub fn BindGeneration(t: MethodTable, handle: int64, generation: int64, impl_kind: int64, entry: int64, unit: int64, method: int64) -> TableResult {
-    if (handle < 0 || handle >= t.entries.Len()) { return TFail("invalid handle"); }
-    if (impl_kind == IMPL_UNRESOLVED) { return TFail("unbound method"); }
-    if (generation <= 0) { return TFail("invalid generation"); }
-    let e = EntryAt(t, handle);
-    if (e.impl_kind != IMPL_UNRESOLVED) { return TFail("duplicate key"); }
-    t.entries.Set(handle as int32, new MethodEntry {
-        key: e.key, generation: generation, impl_kind: impl_kind, entry: entry, unit: unit, method: method,
-    });
-    return new TableResult { ok: true, error: "", handle: handle, generation: generation, impl_kind: impl_kind, entry: entry, unit: unit, method: method };
+    return t.BindGeneration(handle, generation, impl_kind, entry, unit, method);
 }
 
 // First bind: slot must be Unresolved; writes generation 1.
@@ -113,15 +136,7 @@ pub fn Bind(t: MethodTable, handle: int64, impl_kind: int64, entry: int64, unit:
 // Hot rebind: generation must be strictly greater than the current one.
 // The previous implementation is retained in `history` for old frames.
 pub fn Rebind(t: MethodTable, handle: int64, generation: int64, impl_kind: int64, entry: int64, unit: int64, method: int64) -> TableResult {
-    if (handle < 0 || handle >= t.entries.Len()) { return TFail("invalid handle"); }
-    if (impl_kind == IMPL_UNRESOLVED) { return TFail("unbound method"); }
-    let e = EntryAt(t, handle);
-    if (generation <= e.generation) { return TFail("stale generation"); }
-    t.history.Push(e);
-    t.entries.Set(handle as int32, new MethodEntry {
-        key: e.key, generation: generation, impl_kind: impl_kind, entry: entry, unit: unit, method: method,
-    });
-    return new TableResult { ok: true, error: "", handle: handle, generation: generation, impl_kind: impl_kind, entry: entry, unit: unit, method: method };
+    return t.Rebind(handle, generation, impl_kind, entry, unit, method);
 }
 
 // Resolve a slot at a specific generation: old frames keep running the old
@@ -136,7 +151,7 @@ pub fn Resolve(t: MethodTable, handle: int64, generation: int64) -> TableResult 
         }
         i += 1;
     }
-    let e = EntryAt(t, handle);
+    let e = t.entries.Get(handle as int32);
     return new TableResult { ok: true, error: "", handle: handle, generation: e.generation, impl_kind: e.impl_kind, entry: e.entry, unit: e.unit, method: e.method };
 }
 

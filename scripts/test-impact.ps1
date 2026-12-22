@@ -7,7 +7,11 @@ function Get-BeImports([string]$Root,[string]$Path) {
     foreach ($hit in [regex]::Matches($body,'(?m)^[ \t]*import\s+"([^"\r\n]+\.wang)"')) {
         $full=[IO.Path]::GetFullPath($hit.Groups[1].Value,[IO.Path]::GetDirectoryName($file))
         $rel=[IO.Path]::GetRelativePath($Root,$full).Replace('\','/')
-        if ($rel -cnotmatch '^(src|tests|packages)/') { throw "Import outside engine inputs in $Path" }
+        # DataCommand and its test share the editor's pure sidecar parser.
+        # Keep the rest of the editor outside focused engine staging.
+        if ($rel -cnotmatch '^(src|tests|packages)/' -and $rel -cne 'editor/src/AssetGuid.wang') {
+            throw "Import outside engine inputs in $Path"
+        }
         $rel
     }
 }

@@ -5,6 +5,8 @@ import "MeshData.wang" as data;
 import "MeshMotion.wang" as motion;
 import "MeshObj.wang" as obj;
 import "MeshGlb.wang" as glb;
+import "MeshMmd.wang" as mmd;
+import "MeshMmdMotion.wang" as skeletal;
 import "MeshRaster.wang" as raster;
 import "Host.wang" as host;
 import "Browser.wang" as browser;
@@ -21,6 +23,243 @@ pub class View {
     paint:css.Style;last:int64;drag:string;startX:int64;startY:int64;
     oldYaw:int64;oldPitch:int64;oldMs:int64;screenW:int64;screenH:int64;
     barX:int64;barW:int64;renders:int64;
+    bones:int32;materials:int32;repaint:bool;vmd:skeletal.Player;
+    mapFiles:List<string>;mapInfo:List<browser.PictureInfo>;appliedInfo:List<browser.PictureInfo>;
+    mapError:string;mapReads:int64;mapSelectionError:string;namedMaps:bool;appliedNamed:bool;
+    fn ResetModel(reason:string){
+        self.mesh=data.Fail(reason);self.bones=0;self.materials=0;self.vmd=skeletal.Empty();
+        self.mapFiles.Clear();self.mapInfo.Clear();self.appliedInfo.Clear();self.mapError="";self.mapReads=0;
+        self.mapSelectionError="";self.namedMaps=false;self.appliedNamed=false;
+    }
+    fn MapsChanged(group:browser.MapGroup)->bool{
+        if(self.mapSelectionError!=group.error || self.namedMaps!=group.named || self.mapFiles.Len()!=group.files.Len()){return true;}
+        var i:int32=0;
+        while(i<self.mapFiles.Len()){
+            if(self.mapFiles.Get(i)!=group.files.Get(i) || !Same(self.mapInfo.Get(i),group.info.Get(i))){return true;}
+            i+=1;
+        }
+        return false;
+    }
+    // Read all stamps before opening a single PNG. A change during the
+    // snapshot or a failed decode never replaces an earlier complete set.
+    fn BindMaps(b:browser.View)->string{
+        if(self.mapSelectionError!=""){return self.mapSelectionError;}
+        var i:int32=0;
+        var missing:int32=0;
+        var total:int64=0;
+        while(i<self.mapFiles.Len()){
+            let info=self.mapInfo.Get(i);
+            if(info.bytes== -2){missing+=1;}
+            else if(info.bytes>0){total+=info.bytes;}
+            i+=1;
+        }
+        if(missing==self.mapFiles.Len()){
+            if(self.appliedNamed){return "Missing textures directory";}
+            self.mesh.DetachMaps();self.appliedInfo.Clear();return "";
+        }
+        if(total>33554432){return "Diffuse PNG set exceeds 32 MiB";}
+        i=0;
+        while(i<self.mapInfo.Len()){
+            let n=self.mapInfo.Get(i).bytes;
+            if(n== -2){return "Missing "+self.mapFiles.Get(i);}
+            if(n<=0 || n>16777216){return "Invalid, linked or oversized "+self.mapFiles.Get(i);}
+            i+=1;
+        }
+        let inputs:List<bytes> = List.New();
+        let update=self.appliedNamed==self.namedMaps && self.appliedInfo.Len()==self.mapFiles.Len() &&
+            self.mesh.maps.Len()==self.mapFiles.Len();
+        i=0;
+        while(i<self.mapFiles.Len()){
+            // Compare against the last applied group, not the last rejected
+            // snapshot. A failed batch must not silently lose an earlier edit.
+            if(update && Same(self.appliedInfo.Get(i),self.mapInfo.Get(i))){
+                inputs.Push(Bytes.New(0));
+            }else{
+                let file=self.mapFiles.Get(i);let info=self.mapInfo.Get(i);
+                var raw=Bytes.New(0);
+                if(self.namedMaps){raw=TakeBytes(browser.NamedMapSnapshot(b,self.file,file,info));}
+                else{raw=TakeBytes(browser.ModelSnapshot(b,file,info));}
+                self.mapReads+=1;
+                if(raw.Len()!=self.mapInfo.Get(i).bytes){return "PNG changed while reading "+self.mapFiles.Get(i);}
+                inputs.Push(raw);
+            }
+            i+=1;
+        }
+        if(self.MapsChanged(browser.DiffuseGroup(b,self.file,self.mesh.textureSlots,self.mesh.textureLabels))){
+            return "Diffuse PNG set changed during import";
+        }
+        let issue=self.mesh.StudioMaps(inputs,update);
+        if(issue!=""){return issue;}
+        self.appliedNamed=self.namedMaps;
+        self.appliedInfo.Clear();
+        i=0;
+        while(i<self.mapInfo.Len()){
+            let item=self.mapInfo.Get(i);
+            self.appliedInfo.Push(new browser.PictureInfo{bytes:item.bytes,stamp:item.stamp});
+            i+=1;
+        }
+        return "";
+    }
+    fn LoadMaps(b:browser.View){
+        self.mapFiles.Clear();self.mapInfo.Clear();self.appliedInfo.Clear();self.mapError="";self.mapReads=0;
+        self.mapSelectionError="";self.namedMaps=false;self.appliedNamed=false;
+        if(!self.mesh.ok || self.mesh.textureSlots.Len()==0){return;}
+        if(self.mesh.textureSlots.Len()>16){self.mapError="More than 16 diffuse PNG slots";return;}
+        self.RefreshMaps(b);
+    }
+    fn RefreshMaps(b:browser.View)->bool{
+        if(!self.mesh.ok || self.mesh.textureSlots.Len()<1 || self.mesh.textureSlots.Len()>16){return false;}
+        let group=browser.DiffuseGroup(b,self.file,self.mesh.textureSlots,self.mesh.textureLabels);
+        if(!self.MapsChanged(group)){return false;}
+        self.mapFiles=group.files;self.mapInfo=group.info;
+        self.mapSelectionError=group.error;self.namedMaps=group.named;
+        self.mapError=self.BindMaps(b);
+        self.dirty=true;self.repaint=true;
+        return true;
+    }
+    fn LoadMmd(b:browser.View,raw:bytes){
+        if(self.track!=""){
+            let source=browser.ModelSnapshot(b,self.track,self.source);
+            let player=skeletal.Bind(raw,self.file,TakeBytes(source));
+            self.mesh=player.mesh;self.clip=player.clip;
+            self.bones=player.bones;self.materials=player.materials;self.vmd=player;
+            return;
+        }
+        let preview=mmd.Decode(raw,self.file);
+        self.mesh=preview.mesh;self.bones=preview.bones;self.materials=preview.materials;
+    }
+    fn UpdatePose(){
+        if(self.vmd.active.Len()>0){self.vmd.Sample();}
+        self.dirty=true;
+    }
+    fn Fit(){self.yaw=24;self.pitch=17;self.zoom=100;self.dirty=true;}
+    fn Close(){
+        if(self.path==""){return;}
+        self.path="";self.file="";self.track="";self.name="";self.clip=motion.Empty();
+        self.info=Unknown();self.source=Unknown();self.ResetModel("");self.surface=raster.Surface();
+        self.drag="";self.repaint=false;self.part=0;self.last=0;self.mode=0;self.renders=0;self.grid=true;self.Fit();
+    }
+    fn LoadPart(b:browser.View,index:int32){
+        self.clip.SetPlaying(false);self.dirty=true;raster.Invalidate(self.surface);
+        let blob=browser.ModelSnapshot(b,self.file,self.info);
+        if(Ptr.IsNull(blob.data)){
+            self.ResetModel("File changed, inaccessible or over size limit");return;
+        }
+        self.part=index;
+        if(browser.MmdPath(self.file)){
+            self.LoadMmd(b,TakeBytes(blob));self.LoadMaps(b);return;
+        }
+        if(self.file.ToLower().EndsWith(".glb")){self.mesh=glb.Decode(blob,index);}
+        else{self.mesh=obj.Decode(host.DecodeText(blob,true));}
+        Ptr.Free(blob.data);
+    }
+    fn Sidecar(b:browser.View){
+        self.source=browser.ModelInfo(b,self.track);
+        if(self.source.bytes<0 && self.path!=self.track && host.Absent(b.root+"/"+self.track)){return;}
+        let blob=browser.ModelSnapshot(b,self.track,self.source);
+        if(Ptr.IsNull(blob.data)){self.clip=motion.Invalid();return;}
+        self.clip=motion.Parse(host.DecodeText(blob,true));Ptr.Free(blob.data);
+    }
+    fn Select(b:browser.View,path:string){
+        self.Close();
+        if(!browser.ModelPath(path)){return;}
+        self.path=path;self.file=path;
+        let names=path.Split("/");self.name=names.Get(names.Len()-1);
+        if(path.ToLower().EndsWith(".clip")){
+            self.track=path;let stem=path.Substr(0,path.Len()-5);
+            let text=browser.ModelInfo(b,stem+".obj");let binary=browser.ModelInfo(b,stem+".glb");
+            if((text.bytes<0)==(binary.bytes<0)){
+                self.ResetModel("Select a matching OBJ or GLB file");return;
+            }
+            self.file=stem+".obj";if(binary.bytes>=0){self.file=stem+".glb";}
+        }else if(browser.MmdPath(path)){
+            let sidecar=VmdPath(path);
+            self.source=browser.ModelInfo(b,sidecar);
+            if(self.source.bytes!= -2){self.track=sidecar;}
+        }else{self.track=path.Substr(0,path.Len()-4)+".clip";}
+        self.info=browser.ModelInfo(b,self.file);
+        self.LoadPart(b,0);
+        if(self.track!="" && !browser.MmdPath(self.file)){self.Sidecar(b);}
+    }
+    fn Advance(now:int64,visible:bool)->bool{
+        // Workspace consumes the redraw request after Event and before Draw.
+        let repaint=self.repaint;self.repaint=false;
+        if(!self.clip.playing){return repaint;}
+        if(!visible){self.clip.SetPlaying(false);return true;}
+        let dt=now-self.last;
+        if(dt<0){self.last=now;return repaint;}
+        if(dt<33){return repaint;}
+        self.last=now;
+        if(motion.Advance(self.clip,dt)){self.UpdatePose();return true;}
+        return repaint;
+    }
+    fn Toggle(){
+        let c=self.clip;
+        if(c.duration==0 || !self.mesh.ok){return;}
+        if(c.pose.ms==c.duration){motion.Seek(c,0);self.UpdatePose();if(self.clip.duration==0){return;}}
+        c.SetPlaying(!c.playing);self.last=Time.NowMs();
+    }
+    fn Render(w:int32,h:int32){
+        let s=self.surface;
+        if(!self.dirty && ((s.w==w && s.h==h) || s.error!="")){return;}
+        let p=self.clip.pose;
+        let ok=raster.RenderPose(s,self.mesh,w,h,self.yaw as float64,self.pitch as float64,
+            (self.zoom as float64)/100.0,self.mode,(p.x as float64)/1260.0,(p.y as float64)/1260.0,
+            (p.z as float64)/1260.0,(p.yaw as float64)/1000.0);
+        if(!ok){self.clip.SetPlaying(false);}
+        self.renders+=1;self.dirty=false;
+    }
+    fn Rotate(yaw:int64,pitch:int64){
+        self.yaw=((yaw%360)+360)%360;self.pitch=Math.Imax(-90,Math.Imin(90,pitch));self.dirty=true;
+    }
+    fn Zoom(steps:int64){
+        self.zoom=Math.Imax(25,Math.Imin(400,self.zoom+10*steps));self.dirty=true;
+    }
+    fn Sample(px:int64,py:int64,abort:bool,release:bool){
+        if(self.drag==""){return;}
+        self.repaint=true;
+        if(abort){
+            self.Rotate(self.oldYaw,self.oldPitch);motion.Seek(self.clip,self.oldMs);self.UpdatePose();
+        }else if(self.drag=="time"){
+            let x=Math.Imax(0,Math.Imin(self.barW,px-self.barX));
+            motion.Seek(self.clip,(x*self.clip.duration+self.barW/2)/self.barW);self.UpdatePose();
+        }else{self.Rotate(self.oldYaw+(px-self.startX)/2,self.oldPitch+(py-self.startY)/2);}
+        if(abort || release){self.drag="";}
+    }
+    fn Drag(v:gui.Ui){
+        let abort=v.close || v.key==27 || v.key==516 || !mouse.Owns(v) || !mouse.Foreground(v) ||
+            (v.key==0 && !mouse.Pressed(v,1)) || self.screenW!=v.width || self.screenH!=v.height;
+        if(!abort && v.key!=512 && v.key!=514){return;}
+        self.Sample(v.host.x,v.host.y,abort,v.key==514);
+        if(self.drag!=""){return;}
+        gui.drag_samples(v,false);if(mouse.Owns(v)){mouse.Release(v);}
+    }
+    fn Start(v:gui.Ui,id:string){
+        if(!mouse.Pressed(v,1)){return;}
+        mouse.Capture(v);if(!mouse.Owns(v)){return;}
+        self.BeginDrag(v.host.x,v.host.y,v.width,v.height,id=="mesh:time");
+        if(self.drag==""){mouse.Release(v);return;}
+        gui.drag_samples(v,true);
+    }
+    fn BeginDrag(x:int64,y:int64,width:int64,height:int64,scrub:bool){
+        if(scrub && (self.barW<=0 || self.clip.duration<=0)){return;}
+        self.startX=x;self.startY=y;self.screenW=width;self.screenH=height;
+        self.oldYaw=self.yaw;self.oldPitch=self.pitch;self.oldMs=self.clip.pose.ms;
+        self.drag="orbit";
+        if(scrub){self.drag="time";self.clip.SetPlaying(false);self.Sample(x,y,false,false);}
+    }
+    fn Timeline(x:int64,w:int64){self.barX=x;self.barW=w;}
+    fn SetMode(mode:int32){self.mode=mode;self.dirty=true;}
+    fn ToggleGrid(){self.grid=!self.grid;}
+    fn Step(next:bool){motion.Step(self.clip,next);self.UpdatePose();}
+}
+fn VmdPath(path:string)->string{return path.Substr(0,path.Len()-4)+".vmd";}
+fn TakeBytes(blob:host.Blob)->bytes{
+    if(Ptr.IsNull(blob.data)){return Bytes.New(0);}
+    let raw=Bytes.New(blob.size as int32);
+    var i:int64=0;
+    while(i<blob.size){raw[i as int32]=Ptr.LoadU8(Ptr.Add(blob.data,i)) as int32;i+=1;}
+    Ptr.Free(blob.data);return raw;
 }
 fn Unknown()->browser.PictureInfo{return new browser.PictureInfo{bytes:-1,stamp:0};}
 pub fn View()->View{
@@ -28,80 +267,27 @@ pub fn View()->View{
         mesh:data.Empty(),part:0,surface:raster.Surface(),clip:motion.Empty(),
         yaw:24,pitch:17,zoom:100,mode:0,dirty:true,grid:true,paint:css.Style(),last:0,
         drag:"",startX:0,startY:0,oldYaw:0,oldPitch:0,oldMs:0,screenW:0,screenH:0,
-        barX:0,barW:0,renders:0};
+        barX:0,barW:0,renders:0,bones:0,materials:0,repaint:false,vmd:skeletal.Empty(),
+        mapFiles:List.New(),mapInfo:List.New(),appliedInfo:List.New(),mapError:"",mapReads:0,
+        mapSelectionError:"",namedMaps:false,appliedNamed:false};
 }
-fn Fit(a:View){a.yaw=24;a.pitch=17;a.zoom=100;a.dirty=true;}
-pub fn Close(a:View){
-    if(a.path==""){return;}
-    a.path="";a.file="";a.track="";a.name="";a.clip=motion.Empty();
-    a.info=Unknown();a.source=Unknown();a.mesh=data.Empty();a.surface=raster.Surface();
-    a.drag="";a.part=0;a.last=0;a.mode=0;a.renders=0;a.grid=true;Fit(a);
-}
-fn LoadPart(a:View,b:browser.View,index:int32){
-    a.clip.playing=false;a.dirty=true;raster.Invalidate(a.surface);
-    let blob=browser.ModelSnapshot(b,a.file,a.info);
-    if(Ptr.IsNull(blob.data)){
-        a.mesh=data.Fail("File changed, inaccessible or over size limit");return;
-    }
-    a.part=index;
-    if(a.file.ToLower().EndsWith(".glb")){a.mesh=glb.Decode(blob,index);}
-    else{a.mesh=obj.Decode(host.DecodeText(blob,true));}
-    Ptr.Free(blob.data);
-}
-fn Sidecar(a:View,b:browser.View){
-    a.source=browser.ModelInfo(b,a.track);
-    if(a.source.bytes<0 && a.path!=a.track && host.Absent(b.root+"/"+a.track)){return;}
-    let blob=browser.ModelSnapshot(b,a.track,a.source);
-    if(Ptr.IsNull(blob.data)){a.clip=motion.Invalid();return;}
-    a.clip=motion.Parse(host.DecodeText(blob,true));Ptr.Free(blob.data);
-}
-pub fn Select(a:View,b:browser.View,path:string){
-    Close(a);
-    if(!browser.ModelPath(path)){return;}
-    a.path=path;a.file=path;
-    let names=path.Split("/");a.name=names.Get(names.Len()-1);
-    if(path.ToLower().EndsWith(".clip")){
-        a.track=path;let stem=path.Substr(0,path.Len()-5);
-        let text=browser.ModelInfo(b,stem+".obj");let binary=browser.ModelInfo(b,stem+".glb");
-        if((text.bytes<0)==(binary.bytes<0)){
-            a.mesh=data.Fail("Select a matching OBJ or GLB file");return;
-        }
-        a.file=stem+".obj";if(binary.bytes>=0){a.file=stem+".glb";}
-    }else{a.track=path.Substr(0,path.Len()-4)+".clip";}
-    a.info=browser.ModelInfo(b,a.file);
-    LoadPart(a,b,0);Sidecar(a,b);
-}
+pub fn Close(a:View){a.Close();}
+pub fn Select(a:View,b:browser.View,path:string){a.Select(b,path);}
 fn Same(x:browser.PictureInfo,y:browser.PictureInfo)->bool{
     return x.bytes==y.bytes && x.stamp==y.stamp;
 }
 pub fn Refresh(a:View,b:browser.View)->bool{
     if(a.path=="" || a.drag!="" || a.file==a.track){return false;}
-    if(Same(a.info,browser.ModelInfo(b,a.file)) && Same(a.source,browser.ModelInfo(b,a.track))){return false;}
+    var track=a.track;
+    if(browser.MmdPath(a.file)){track=VmdPath(a.file);}
+    if(Same(a.info,browser.ModelInfo(b,a.file)) && (track=="" || Same(a.source,browser.ModelInfo(b,track)))){
+        return a.RefreshMaps(b);
+    }
     let path=a.path;Select(a,b,path);return true;
 }
 pub fn Tick(a:View,v:gui.Ui,visible:bool)->bool{
-    if(!a.clip.playing){return false;}
-    if(!visible || !mouse.Foreground(v)){a.clip.playing=false;return true;}
-    let now=Time.NowMs();let dt=now-a.last;
-    if(dt<0){a.last=now;return false;}
-    if(dt<33){return false;}
-    a.last=now;a.dirty=motion.Advance(a.clip,dt);return a.dirty;
-}
-fn Toggle(a:View){
-    let c=a.clip;
-    if(c.duration==0 || !a.mesh.ok){return;}
-    if(c.pose.ms==c.duration){motion.Seek(c,0);a.dirty=true;}
-    c.playing=!c.playing;a.last=Time.NowMs();
-}
-fn Render(a:View,w:int32,h:int32){
-    let s=a.surface;
-    if(!a.dirty && ((s.w==w && s.h==h) || s.error!="")){return;}
-    let p=a.clip.pose;
-    let ok=raster.RenderPose(s,a.mesh,w,h,a.yaw as float64,a.pitch as float64,
-        (a.zoom as float64)/100.0,a.mode,(p.x as float64)/1260.0,(p.y as float64)/1260.0,
-        (p.z as float64)/1260.0,(p.yaw as float64)/1000.0);
-    if(!ok){a.clip.playing=false;}
-    a.renders+=1;a.dirty=false;
+    if(!a.clip.playing){return a.Advance(0,false);}
+    return a.Advance(Time.NowMs(),visible && mouse.Foreground(v));
 }
 let BASE:int64=0x323232;
 let TEXT:int64=0xe6eaf0;
@@ -125,7 +311,7 @@ fn Metric(v:gui.Ui,x:int64,y:int64,w:int64,title:string,value:string){
 fn Canvas(a:View,v:gui.Ui,x:int64,y:int64,w:int64,h:int64,zh:bool){
     let s=a.surface;
     let width=Math.Imin(w-8,512);let height=h-8;
-    Render(a,width as int32,height as int32);
+    a.Render(width as int32,height as int32);
     chrome.Fill(v,x,y,w,h,11,0x171e27,BASE,false);
     gui.hit(v,"mesh:canvas",x,y,w,h);
     let left=x+(w-width)/2;let top=y+4;
@@ -157,16 +343,20 @@ fn Canvas(a:View,v:gui.Ui,x:int64,y:int64,w:int64,h:int64,zh:bool){
 }
 fn Clock(a:View,v:gui.Ui,sheet:css.Sheet,zh:bool,x:int64,y:int64,w:int64){
     let c=a.clip;
-    gui.label(v,x,y,w-112,lang.Pick(zh,"根节点动画","Root motion"),TEXT,BASE);
+    let skeletalClip=browser.MmdPath(a.file);
+    var heading=lang.Pick(zh,"根节点动画","Root motion");
+    if(skeletalClip){heading=lang.Pick(zh,"骨骼动画 · VMD","VMD bones");}
+    gui.label(v,x,y,w-112,heading,TEXT,BASE);
     if(c.duration<=0){
         if(c.error!=""){gui.label(v,x,y+28,w,c.error,0xfab97d,BASE);}
+        else if(skeletalClip){gui.label(v,x,y+28,w,lang.Pick(zh,"添加同名 .vmd 文件以预览动作","Add a matching .vmd to preview"),SOFT,BASE);}
         else{gui.label(v,x,y+28,w,lang.Pick(zh,"添加同名 .clip 文件以预览动画","Add a matching .clip to preview"),SOFT,BASE);}
         return;
     }
     gui.label(v,x+w-124,y,124,ToString(c.pose.ms)+" / "+ToString(c.duration)+" ms",SKY,BASE);
     chrome.Fill(v,x,y+31,w,40,8,0x22252b,BASE,false);
     let first=x+12;let length=w-24;
-    a.barX=first+v.origin_x;a.barW=length;
+    a.Timeline(first+v.origin_x,length);
     let cursor=first+length*c.pose.ms/c.duration;
     gui.box(v,first,y+50,length,2,0x505a65);gui.box(v,first,y+50,cursor-first,2,SKY);
     var i:int32=0;var previous:int64= -10;
@@ -187,6 +377,11 @@ fn Clock(a:View,v:gui.Ui,sheet:css.Sheet,zh:bool,x:int64,y:int64,w:int64){
     Button(a,v,sheet,"play",label,x+b+5,y+80,b,c.playing);
     Button(a,v,sheet,"next","›",x+2*b+10,y+80,b,false);
     Button(a,v,sheet,"loop",lang.Pick(zh,"循环","Loop"),x+3*b+15,y+80,w-3*b-15,c.loop);
+    if(skeletalClip){
+        gui.label(v,x,y+122,w,lang.Pick(zh,"帧    ","Frame    ")+ToString(motion.VmdFrame(c.pose.ms))+"  /  "+
+            ToString(motion.VmdFrame(c.duration))+"   ·   30 fps",SOFT,BASE);
+        return;
+    }
     let p=c.pose;
     gui.label(v,x,y+122,w,"XYZ    "+ToString(p.x)+"    "+ToString(p.y)+"    "+ToString(p.z),SOFT,BASE);
     gui.label(v,x,y+146,w,lang.Pick(zh,"朝向    ","Yaw    ")+ToString((p.yaw as float64)/1000.0)+"°",SOFT,BASE);
@@ -205,6 +400,12 @@ pub fn Draw(a:View,v:gui.Ui,sheet:css.Sheet,zh:bool,x:int64){
     gui.label(v,x+56,98,w-56,a.name,TEXT,BASE);
     var caption=lang.Pick(zh,"模型","Model")+"   /   OBJ";
     if(a.file.ToLower().EndsWith(".glb")){caption=lang.Pick(zh,"模型","Model")+"   /   GLB";}
+    if(browser.MmdPath(a.file)){
+        var format="PMX";if(a.file.ToLower().EndsWith(".pmd")){format="PMD";}
+        caption=lang.Pick(zh,"静态网格","Static mesh")+"   /   "+format;
+        if(a.vmd.active.Len()>0){caption=lang.Pick(zh,"骨骼动画","Skeletal")+"   /   "+format+" + VMD";}
+        if(a.mesh.alphaIgnored){caption+=lang.Pick(zh," · 不透明预览"," · Opaque preview");}
+    }
     if(a.info.bytes>=0){caption+="    "+browser.Size(a.info.bytes);}
     gui.label(v,x+56,123,w-56,caption,SOFT,BASE);
     let m=a.mesh;
@@ -217,8 +418,21 @@ pub fn Draw(a:View,v:gui.Ui,sheet:css.Sheet,zh:bool,x:int64){
     if(!m.ok){
         gui.label(v,x,y+8,w,lang.Pick(zh,"无法预览模型","Model unavailable"),0xffb27e,BASE);
         gui.label(v,x,y+36,w,m.error,SOFT,BASE);
-        gui.label(v,x,y+63,w,"OBJ  4 MiB    /    GLB  16 MiB",SOFT,BASE);
+        var limit="OBJ  4 MiB    /    GLB  16 MiB";
+        if(browser.MmdPath(a.file)){limit="PMX / PMD  16 MiB";}
+        gui.label(v,x,y+63,w,limit,SOFT,BASE);
         Button(a,v,sheet,"reload",lang.Pick(zh,"重新载入","Reload"),x,y+103,110,false);return;
+    }
+    if(m.textureSlots.Len()>0){
+        let label=lang.Pick(zh,"漫反射贴图  ","Diffuse maps  ")+ToString(m.maps.Len())+" / "+ToString(m.textureSlots.Len());
+        if(a.mapError!=""){
+            var notice=lang.Pick(zh,"沿用材质色","Material tint");
+            if(m.maps.Len()>0){notice=lang.Pick(zh,"保留上次贴图","Kept previous maps");}
+            gui.label(v,x,y,w,notice+"   ·   "+a.mapError,0xffb27e,BASE);
+        }else if(m.maps.Len()==0 && a.mapFiles.Len()>0){
+            gui.label(v,x,y,w,label+"   ·   "+a.name+"."+ToString(m.textureSlots.Get(0))+".png",SOFT,BASE);
+        }else{gui.label(v,x,y,w,label+"   ·   RGB",SKY,BASE);}
+        y+=26;
     }
     let b=(w-10)/3;
     Button(a,v,sheet,"lit",lang.Pick(zh,"光照","Lit"),x,y,b,a.mode==0);
@@ -236,74 +450,53 @@ pub fn Draw(a:View,v:gui.Ui,sheet:css.Sheet,zh:bool,x:int64){
     Metric(v,x,y+73,half,lang.Pick(zh,"顶点","Vertices"),ToString(m.xyz.Len()/3));
     Metric(v,x+half+6,y+73,w-half-6,lang.Pick(zh,"三角形","Triangles"),ToString(m.indices.Len()/3));
     gui.box(v,x,y+144,w,1,0x202020);
+    if(browser.MmdPath(a.file)){
+        Clock(a,v,sheet,zh,x,y+159,w);
+        var row=y+226;
+        if(a.clip.duration>0){row=y+310;}
+        Metric(v,x,row,half,lang.Pick(zh,"骨骼","Bones"),ToString(a.bones));
+        Metric(v,x+half+6,row,w-half-6,lang.Pick(zh,"材质","Materials"),ToString(a.materials));
+        return;
+    }
     Clock(a,v,sheet,zh,x,y+159,w);
 }
-fn Rotate(a:View,yaw:int64,pitch:int64){
-    a.yaw=((yaw%360)+360)%360;a.pitch=Math.Imax(-90,Math.Imin(90,pitch));a.dirty=true;
-}
-fn Zoom(a:View,steps:int64){
-    a.zoom=Math.Imax(25,Math.Imin(400,a.zoom+10*steps));a.dirty=true;
-}
-fn Sample(a:View,v:gui.Ui){
-    if(a.drag=="time"){
-        let x=Math.Imax(0,Math.Imin(a.barW,v.host.x-a.barX));
-        motion.Seek(a.clip,(x*a.clip.duration+a.barW/2)/a.barW);a.dirty=true;
-    }else{Rotate(a,a.oldYaw+(v.host.x-a.startX)/2,a.oldPitch+(v.host.y-a.startY)/2);}
-}
-pub fn Drag(a:View,v:gui.Ui){
-    let abort=v.close || v.key==27 || v.key==516 || !mouse.Owns(v) || !mouse.Foreground(v) ||
-        (v.key==0 && !mouse.Pressed(1)) || a.screenW!=v.width || a.screenH!=v.height;
-    if(!abort && v.key!=512 && v.key!=514){return;}
-    v.dirty=true;
-    if(abort){Rotate(a,a.oldYaw,a.oldPitch);motion.Seek(a.clip,a.oldMs);}
-    else{Sample(a,v);if(v.key!=514){return;}}
-    a.drag="";gui.drag_samples(v,false);if(mouse.Owns(v)){mouse.Release();}
-}
-fn Start(a:View,v:gui.Ui,id:string){
-    if(!mouse.Pressed(1)){return;}
-    mouse.Capture(v);if(!mouse.Owns(v)){return;}
-    gui.drag_samples(v,true);
-    a.startX=v.host.x;a.startY=v.host.y;a.screenW=v.width;a.screenH=v.height;
-    a.oldYaw=a.yaw;a.oldPitch=a.pitch;a.oldMs=a.clip.pose.ms;
-    a.drag="orbit";
-    if(id=="mesh:time"){a.drag="time";a.clip.playing=false;Sample(a,v);}
-}
+pub fn Drag(a:View,v:gui.Ui){a.Drag(v);}
 pub fn Event(a:View,b:browser.View,v:gui.Ui,focused:bool)->bool{
     if(a.path==""){return false;}
     if(v.wheel!=0 || v.key==513){
         let id=v.target;
         if(!id.StartsWith("mesh:")){return false;}
-        if(v.wheel!=0){if(id!="mesh:canvas"){return false;}Zoom(a,v.wheel);return true;}
+        if(v.wheel!=0){if(id!="mesh:canvas"){return false;}a.Zoom(v.wheel);return true;}
         if(id=="mesh:close"){Close(a);return true;}
         if(id=="mesh:reload"){let path=a.path;Select(a,b,path);return true;}
         if(id=="mesh:back" || id=="mesh:forward"){
             let n=a.mesh.parts;if(n<=1){return true;}
             var next=a.part+1;if(id=="mesh:back"){next=a.part-1;}
-            LoadPart(a,b,(next+n)%n);return true;
+            a.LoadPart(b,(next+n)%n);return true;
         }
         if(!a.mesh.ok){return true;}
-        if(id=="mesh:canvas" || id=="mesh:time"){Start(a,v,id);}
-        else if(id=="mesh:grid"){a.grid=!a.grid;}
-        else if(id=="mesh:fit"){Fit(a);}
-        else if(id=="mesh:lit"){a.mode=0;a.dirty=true;}
-        else if(id=="mesh:wire"){a.mode=1;a.dirty=true;}
-        else if(id=="mesh:normals"){a.mode=2;a.dirty=true;}
-        else if(id=="mesh:play"){Toggle(a);}
-        else if(id=="mesh:loop"){a.clip.loop=!a.clip.loop;}
-        else if(id=="mesh:prev" || id=="mesh:next"){motion.Step(a.clip,id=="mesh:next");a.dirty=true;}
+        if(id=="mesh:canvas" || id=="mesh:time"){a.Start(v,id);}
+        else if(id=="mesh:grid"){a.ToggleGrid();}
+        else if(id=="mesh:fit"){a.Fit();}
+        else if(id=="mesh:lit"){a.SetMode(0);}
+        else if(id=="mesh:wire"){a.SetMode(1);}
+        else if(id=="mesh:normals"){a.SetMode(2);}
+        else if(id=="mesh:play"){a.Toggle();}
+        else if(id=="mesh:loop"){a.clip.ToggleLoop();}
+        else if(id=="mesh:prev" || id=="mesh:next"){a.Step(id=="mesh:next");}
         return true;
     }
-    if(!focused || v.ctrl || mouse.Pressed(18) || !a.mesh.ok){return false;}
-    if(v.key==32 && a.clip.duration>0){Toggle(a);return true;}
-    if(v.key==36){Fit(a);return true;}
+    if(!focused || v.ctrl || mouse.Pressed(v,18) || !a.mesh.ok){return false;}
+    if(v.key==32 && a.clip.duration>0){a.Toggle();return true;}
+    if(v.key==36){a.Fit();return true;}
     if(v.key==37 || v.key==39){
         var delta:int64=10;if(v.key==37){delta= -10;}
-        if(mouse.Pressed(16)){motion.Step(a.clip,v.key==39);a.dirty=true;}
-        else{Rotate(a,a.yaw+delta,a.pitch);}
+        if(mouse.Pressed(v,16)){a.Step(v.key==39);}
+        else{a.Rotate(a.yaw+delta,a.pitch);}
         return true;
     }
-    if(v.key==38){Rotate(a,a.yaw,a.pitch-10);return true;}
-    if(v.key==40){Rotate(a,a.yaw,a.pitch+10);return true;}
+    if(v.key==38){a.Rotate(a.yaw,a.pitch-10);return true;}
+    if(v.key==40){a.Rotate(a.yaw,a.pitch+10);return true;}
     return false;
 }
 fn Put(j:json,key:string,n:int64){Json.Put(j,key,Json.FromI64(n));}
@@ -315,6 +508,30 @@ pub fn Diagnostics(a:View)->json{
     Json.Put(j,"error",Json.FromString(err));Json.Put(j,"clipError",Json.FromString(c.error));
     Put(j,"part",a.part);Put(j,"parts",a.mesh.parts);Put(j,"vertices",a.mesh.xyz.Len()/3);
     Put(j,"triangles",a.mesh.indices.Len()/3);Put(j,"mode",a.mode);Put(j,"zoomPercent",a.zoom);
+    if(browser.MmdPath(a.file)){
+        Json.Put(j,"staticPreview",Json.FromBool(a.vmd.active.Len()==0));
+        Json.Put(j,"motionFile",Json.FromString(a.track));
+        Json.Put(j,"alphaIgnored",Json.FromBool(a.mesh.alphaIgnored));
+        Put(j,"diffuseRanges",a.mesh.diffuse.Len());
+        Put(j,"diffuseSlots",a.mesh.textureSlots.Len());Put(j,"loadedTextures",a.mesh.maps.Len());
+        Put(j,"textureReads",a.mapReads);
+        Json.Put(j,"namedMaps",Json.FromBool(a.namedMaps));
+        Json.Put(j,"textureError",Json.FromString(a.mapError));
+        Json.Put(j,"retainedMaps",Json.FromBool(a.mapError!="" && a.mesh.maps.Len()>0));
+        let slots=Json.Array();
+        var i:int32=0;
+        while(i<a.mapFiles.Len()){
+            let f=Json.Object();Put(f,"slot",a.mesh.textureSlots.Get(i));
+            Json.Put(f,"path",Json.FromString(a.mapFiles.Get(i)));
+            if(i<a.mesh.maps.Len()){
+                Put(f,"width",a.mesh.maps.Get(i).width);Put(f,"height",a.mesh.maps.Get(i).height);
+            }
+            Json.Push(slots,f);i+=1;
+        }
+        Json.Put(j,"diffuseFiles",slots);
+        Put(j,"vmdFrame",motion.VmdFrame(c.pose.ms));
+        Put(j,"bones",a.bones);Put(j,"materials",a.materials);
+    }
     Put(j,"yaw",a.yaw);Put(j,"pitch",a.pitch);
     if(!a.dirty){Put(j,"pixels",s.covered);Put(j,"frameHash",s.hash);Put(j,"width",s.w);Put(j,"height",s.h);}
     Put(j,"timeMs",c.pose.ms);Put(j,"durationMs",c.duration);

@@ -533,9 +533,19 @@ fn BlankAttachment() -> Attachment {
     };
 }
 
+// Attachments are shared and mutable (for example runtime wardrobe swaps).
+// Retain their list once at skin creation, never per lookup.
+class AttachmentStore { items: List<Attachment>; }
+
 pub class SkinDef {
+    store: Rc<AttachmentStore>;
     name: string;
     attachments: List<Attachment>;
+}
+
+pub fn NewSkin(name: string) -> SkinDef {
+    let list = new AttachmentStore { items: List.New() };
+    return new SkinDef { name: name, store: Rc.New(list), attachments: list.items };
 }
 
 pub class Key {
@@ -620,7 +630,7 @@ pub fn AttachmentAt(skel: Skeleton, slot: int64, name: string) -> Attachment {
         while (i < skin.attachments.Len()) {
             let a = skin.attachments.Get(i as int32);
             if (a.name == name && a.slot_name == skel.slots.Get(slot as int32).name) {
-                return a;
+                return skin.store.Get().items.Get(i as int32);
             }
             i += 1;
         }
@@ -1100,7 +1110,7 @@ fn LoadJson(text: string, bounded: bool) -> LoadResult {
                 PFail(p, "spine43: skin entry must be an object");
                 break;
             }
-            let skin = new SkinDef { name: Js(p, sk, "name", "default"), attachments: List.New() };
+            let skin = NewSkin(Js(p, sk, "name", "default"));
             RejectFeature(p, sk, "sequences", "sequence attachments");
             if (Jhas(sk, "attachments")) {
                 let atts = Json.Get(sk, "attachments");
@@ -1422,11 +1432,68 @@ pub class LocalPose {
     shear_y: float64;
 }
 
+class WorldStore { items: List<bmath.Mat4>; }
+
 pub class Pose {
+    matrices: Rc<WorldStore>;
     local: List<LocalPose>;
     world: List<bmath.Mat4>;
     local_m: bmath.Mat4;
     error: string;
+
+    fn LocalMatrix(l: LocalPose, relative: bool) {
+        let m = self.local_m;
+        if (relative) {
+            let rx = bmath.Rad(l.rotation + l.shear_x);
+            let ry = bmath.Rad(l.rotation + l.shear_y);
+            m.m.Set(0, Math.Cos(rx) * l.scale_x);
+            m.m.Set(1, Math.Sin(rx) * l.scale_x);
+            m.m.Set(4, -Math.Sin(ry) * l.scale_y);
+            m.m.Set(5, Math.Cos(ry) * l.scale_y);
+        } else {
+            let r = bmath.Rad(l.rotation);
+            let c = Math.Cos(r);
+            let s = Math.Sin(r);
+            m.m.Set(0, c * l.scale_x - s * l.shear_y);
+            m.m.Set(1, s * l.scale_x + c * l.shear_y);
+            m.m.Set(4, c * l.shear_x - s * l.scale_y);
+            m.m.Set(5, s * l.shear_x + c * l.scale_y);
+        }
+        m.m.Set(2, 0.0);
+        m.m.Set(3, 0.0);
+        m.m.Set(6, 0.0);
+        m.m.Set(7, 0.0);
+        m.m.Set(8, 0.0);
+        m.m.Set(9, 0.0);
+        m.m.Set(10, 1.0);
+        m.m.Set(11, 0.0);
+        m.m.Set(12, l.x);
+        m.m.Set(13, l.y);
+        m.m.Set(14, 0.0);
+        m.m.Set(15, 1.0);
+    }
+
+    fn MatCopy(iBone: int32, src: bmath.Mat4) {
+        let dst = self.world.Get(iBone);
+        var i: int64 = 0;
+        while (i < 16) {
+            dst.m.Set(i as int32, src.m.Get(i as int32));
+            i += 1;
+        }
+    }
+
+    fn Reset(skel: Skeleton) {
+        var i: int64 = 0;
+        while (i < skel.bones.Len()) {
+            let b = skel.bones.Get(i as int32);
+            let l = self.local.Get(i as int32);
+            l.x = b.x; l.y = b.y; l.rotation = b.rotation;
+            l.scale_x = b.scale_x; l.scale_y = b.scale_y;
+            l.shear_x = b.shear_x; l.shear_y = b.shear_y;
+            i += 1;
+        }
+        self.error = "";
+    }
 }
 
 pub class Track {
@@ -1455,14 +1522,6 @@ fn BlankMat() -> bmath.Mat4 {
     return new bmath.Mat4 { m: m };
 }
 
-fn MatCopy(dst: bmath.Mat4, src: bmath.Mat4) {
-    var i: int64 = 0;
-    while (i < 16) {
-        dst.m.Set(i as int32, src.m.Get(i as int32));
-        i += 1;
-    }
-}
-
 pub fn PoseNew(skel: Skeleton) -> Pose {
     let locals: List<LocalPose> = List.New();
     let worlds: List<bmath.Mat4> = List.New();
@@ -1472,65 +1531,25 @@ pub fn PoseNew(skel: Skeleton) -> Pose {
         worlds.Push(BlankMat());
         i += 1;
     }
-    return new Pose { local: locals, world: worlds, local_m: BlankMat(), error: "" };
+    let store = new WorldStore { items: worlds };
+    return new Pose { local: locals, matrices: Rc.New(store), world: store.items, local_m: BlankMat(), error: "" };
 }
 
 pub fn PoseReset(pose: Pose, skel: Skeleton) {
-    var i: int64 = 0;
-    while (i < skel.bones.Len()) {
-        let b = skel.bones.Get(i as int32);
-        let l = pose.local.Get(i as int32);
-        l.x = b.x; l.y = b.y; l.rotation = b.rotation;
-        l.scale_x = b.scale_x; l.scale_y = b.scale_y;
-        l.shear_x = b.shear_x; l.shear_y = b.shear_y;
-        i += 1;
-    }
-    pose.error = "";
-}
-
-fn LocalMatrix(pose: Pose, l: LocalPose, relative: bool) -> bmath.Mat4 {
-    let m = pose.local_m;
-    if (relative) {
-        let rx = bmath.Rad(l.rotation + l.shear_x);
-        let ry = bmath.Rad(l.rotation + l.shear_y);
-        m.m.Set(0, Math.Cos(rx) * l.scale_x);
-        m.m.Set(1, Math.Sin(rx) * l.scale_x);
-        m.m.Set(4, -Math.Sin(ry) * l.scale_y);
-        m.m.Set(5, Math.Cos(ry) * l.scale_y);
-    } else {
-        let r = bmath.Rad(l.rotation);
-        let c = Math.Cos(r);
-        let s = Math.Sin(r);
-        m.m.Set(0, c * l.scale_x - s * l.shear_y);
-        m.m.Set(1, s * l.scale_x + c * l.shear_y);
-        m.m.Set(4, c * l.shear_x - s * l.scale_y);
-        m.m.Set(5, s * l.shear_x + c * l.scale_y);
-    }
-    m.m.Set(2, 0.0);
-    m.m.Set(3, 0.0);
-    m.m.Set(6, 0.0);
-    m.m.Set(7, 0.0);
-    m.m.Set(8, 0.0);
-    m.m.Set(9, 0.0);
-    m.m.Set(10, 1.0);
-    m.m.Set(11, 0.0);
-    m.m.Set(12, l.x);
-    m.m.Set(13, l.y);
-    m.m.Set(14, 0.0);
-    m.m.Set(15, 1.0);
-    return m;
+    pose.Reset(skel);
 }
 
 pub fn PoseUpdateWorld(pose: Pose, skel: Skeleton) {
     var i: int64 = 0;
     while (i < skel.bones.Len()) {
-        let lm = LocalMatrix(pose, pose.local.Get(i as int32), skel.setup_relative);
+        pose.LocalMatrix(pose.local.Get(i as int32), skel.setup_relative);
+        let lm = pose.local_m;
         let parent = skel.bones.Get(i as int32).parent;
         if (parent < 0) {
-            MatCopy(pose.world.Get(i as int32), lm);
+            pose.MatCopy(i as int32, lm);
         } else {
             let prod = bmath.Mat4Mul(pose.world.Get(parent as int32), lm);
-            MatCopy(pose.world.Get(i as int32), prod);
+            pose.MatCopy(i as int32, prod);
         }
         i += 1;
     }
@@ -1538,7 +1557,7 @@ pub fn PoseUpdateWorld(pose: Pose, skel: Skeleton) {
 
 pub fn WorldMatrix(pose: Pose, skel: Skeleton, bone: int64) -> bmath.Mat4 {
     PoseUpdateWorld(pose, skel);
-    return pose.world.Get(bone as int32);
+    return pose.matrices.Get().items.Get(bone as int32);
 }
 
 fn AngleDelta(from: float64, to: float64) -> float64 {
@@ -2011,7 +2030,7 @@ fn Tint(a: int64, b: int64, unit: int64) -> int64 {
 }
 
 fn WorldRange(v: float64) -> bool {
-    return v >= -10000000.0 && v <= 10000000.0;
+    return Math.Abs(v) <= 10000000.0;
 }
 
 fn TransformRegion(q: Quad, att: Attachment, bone: bmath.Mat4) -> bool {

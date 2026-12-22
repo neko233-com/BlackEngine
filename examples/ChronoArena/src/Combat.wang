@@ -1,0 +1,597 @@
+// One call is one 120 Hz input tick. All positions use 1000 units/metre.
+// Host -> world -> enemy clocks carry their own fractional-quarter phases.
+import "../../../packages/action-timing/src/ActionTiming.wang" as action;
+@Version("1")
+
+pub let FIELD_RADIUS: int64 = 2200;
+pub let ATTACK_RANGE: int64 = 1750;
+pub let BURST_RADIUS: int64 = 1700;
+pub let WINDUP_TICKS: int64 = 54;
+pub let MAX_HP: int64 = 100;
+pub let MAX_ENEMY_HP: int64 = 120;
+pub let DEFAULT_ENEMY_DAMAGE: int64 = 20;
+pub let DEFAULT_ENEMY_HIT_STOP: int64 = 7;
+pub let MAX_ENEMY_HIT_STOP: int64 = 24;
+pub let DEFAULT_DODGE_BUFFER: int64 = 20;
+pub let ATTACK_TICKS: int64 = 24;
+pub let DEFAULT_STRIKE_OFFSET: int64 = 6;
+pub let MAX_STRIKE_OFFSET: int64 = ATTACK_TICKS-2;
+pub let SECOND_CONTACT_FRAME: int64 = 16;
+pub let PARRY_COOLDOWN:int64 = 36;
+pub let RIPOSTE_TICKS:int64 = 36;
+let ATTACK_BUFFER: int64 = 20;
+
+fn Dec(n: int64) -> int64 {
+    if (n > 0) { return n - 1; }
+    return 0;
+}
+
+fn Clamp(value: int64, bound: int64) -> int64 {
+    if (value < -bound) { return -bound; }
+    if (value > bound) { return bound; }
+    return value;
+}
+
+fn DistanceSq(x: int64, z: int64, tx: int64, tz: int64) -> int64 {
+    let dx = tx - x;
+    let dz = tz - z;
+    return dx*dx + dz*dz;
+}
+
+// Integer Newton iteration, starting above the arena diagonal.
+fn Length(squared: int64) -> int64 {
+    if (squared < 2) { return squared; }
+    var n: int64 = 16384;
+    var next = (n + squared / n) / 2;
+    while (next < n) {
+        n = next;
+        next = (n + squared / n) / 2;
+    }
+    return n;
+}
+
+pub class State {
+    x: int64; z: int64; ex: int64; ez: int64;
+    hp: int64; enemyHp: int64; enemyDamage: int64; enemyHitStop: int64; result: int64;
+    faceX: int64; faceZ: int64; efaceX: int64; efaceZ: int64;
+    tick: int64; worldTick: int64; enemyTick: int64;
+    worldPhase: int64; enemyPhase: int64;
+    stop: int64; slow: int64; slowCd: int64;
+    field: int64; fieldX: int64; fieldZ: int64; fieldCd: int64;
+    dodge: int64; dodgeCd: int64; dodgeX: int64; dodgeZ: int64; dodgeBuffer: int64;
+    attack: int64; strikeOffset: int64; windup: int64; recovery: int64;
+    secondOffset: int64; cancelOpen: int64; cancelClose: int64;
+    activeStart:int64; activeEnd:int64; pulseEvery:int64; notify:int64; parryTicks:int64;
+    stage:int64; notifyAge:int64; notifications:int64;
+    queuedParry:int64; parry:int64; parryLag:int64; parryCd:int64; parries:int64; riposte:int64;
+    hurt: int64; enemyHurt: int64; burst: int64; counter: int64;
+    hits: int64; counters: int64;
+    queuedAttack: int64; queuedDodge: int64; queuedSlow: int64; queuedField: int64;
+    queuedFollowup:int64; queuedFinisher:int64;
+    queuedX: int64; queuedZ: int64; moveX: int64; moveZ: int64;
+
+    // Record input even on frozen ticks. Dodge snapshots the press direction.
+    fn ReadInput(dx: int64, dz: int64, slash: bool, evade: bool, time: bool, zone: bool) {
+        if (dx != 0 || dz != 0) {
+            self.moveX = Clamp(dx,1);
+            self.moveZ = Clamp(dz,1);
+        }
+        if (slash) {
+            // The entire three-tap sequence can arrive during hitstop.
+            // Each edge keeps its own lifetime. Never extend a prior edge.
+            if (self.activeStart>0 && self.queuedAttack>0 && self.dodge==0 &&
+                (self.stage==0 || self.stage==1 || self.stage==4)) {
+                if (self.queuedFollowup==0) { self.queuedFollowup=ATTACK_BUFFER; }
+                else if (self.stage==0 && self.queuedFinisher==0) { self.queuedFinisher=ATTACK_BUFFER; }
+            } else {
+                self.queuedAttack = ATTACK_BUFFER;
+                if (self.dodge > 0) { self.queuedAttack = self.dodgeBuffer; }
+            }
+        }
+        if (evade) {
+            self.queuedDodge = 12;
+            self.queuedX = Clamp(dx,1);
+            self.queuedZ = Clamp(dz,1);
+        }
+        if (time && self.slowCd == 0) { self.queuedSlow = 1; }
+        if (zone && self.fieldCd == 0) { self.queuedField = 1; }
+        if (self.stop > 0) { return; }
+        if (self.queuedSlow > 0) {
+            self.queuedSlow = 0;
+            self.slow = 240;
+            self.slowCd = 600;
+        }
+        if (self.queuedField > 0) {
+            self.queuedField = 0;
+            self.fieldX = self.x;
+            self.fieldZ = self.z;
+            self.field = 360;
+            self.fieldCd = 600;
+        }
+    }
+
+    fn Aim() {
+        let dx = self.ex - self.x;
+        let dz = self.ez - self.z;
+        let distance = Length(dx*dx + dz*dz);
+        if (distance > 0) {
+            let nx = dx * 1000 / distance;
+            let nz = dz * 1000 / distance;
+            if (self.attack == 0 && self.dodge == 0) {
+                self.faceX = nx;
+                self.faceZ = nz;
+            }
+        }
+    }
+
+    fn BeginDodge() {
+        // Include the starting world step. A waiting attack can lose
+        // remaining time here, but the dodge never renews its lifetime.
+        if (self.queuedAttack > self.dodgeBuffer) { self.queuedAttack = self.dodgeBuffer; }
+        self.dodge = 16;
+        self.dodgeCd = 42;
+        self.queuedDodge = 0;
+        self.attack = 0;
+        self.stage=0; self.notifyAge= -1; self.queuedParry=0;
+        self.queuedFollowup=0; self.queuedFinisher=0;
+        var speed: int64 = 120;
+        if (self.queuedX != 0 && self.queuedZ != 0) { speed = 85; }
+        self.dodgeX = self.queuedX * speed;
+        self.dodgeZ = self.queuedZ * speed;
+        if (self.queuedX == 0 && self.queuedZ == 0) {
+            self.dodgeX = -self.faceX * 120 / 1000;
+            self.dodgeZ = -self.faceZ * 120 / 1000;
+        }
+    }
+
+    fn Strike(stage:int64,finishing:bool) {
+        let dx = self.ex - self.x;
+        let dz = self.ez - self.z;
+        if (dx*dx + dz*dz > ATTACK_RANGE * ATTACK_RANGE ||
+            dx*self.faceX + dz*self.faceZ < 0) { return; }
+        var damage: int64 = 15;
+        if (stage==2) { damage=18; }
+        if (stage==3) {
+            damage=6;
+            if (finishing) { damage=18; }
+        }
+        if (stage==4) { damage=36; }
+        if (self.counter > 0 || (self.windup > 0 && self.windup <= 18)) {
+            if (damage<30) { damage=30; }
+            self.counter = 0;
+            self.counters += 1;
+            self.windup = 0;
+            self.recovery = 60;
+        }
+        self.hits += 1;
+        self.enemyHurt = 12;
+        self.stop = 7;
+        if (stage==3 && !finishing) { self.stop=2; }
+        self.enemyHp -= damage;
+        if (self.enemyHp <= 0) {
+            self.enemyHp = 0;
+            self.result = 1;
+            self.windup = 0;
+        }
+    }
+
+    pub fn StrikeDelta() -> int64 {
+        return action.EventDelta(ATTACK_TICKS-self.attack,self.strikeOffset);
+    }
+
+    pub fn ContactIndex() -> int64 {
+        if (self.stage==3) {
+            return action.PulseIndex(ATTACK_TICKS-self.attack,self.activeStart,self.activeEnd,self.pulseEvery);
+        }
+        return action.ContactIndex(ATTACK_TICKS-self.attack,self.strikeOffset,self.secondOffset);
+    }
+
+    pub fn CanBranch() -> bool {
+        if (self.attack==0) { return true; }
+        var first=self.strikeOffset;
+        var second=self.secondOffset;
+        if (self.stage==3) { first=self.activeEnd; second=0; }
+        return action.CanCancel(ATTACK_TICKS-self.attack,ATTACK_TICKS-1,first,second,
+            self.cancelOpen,self.cancelClose);
+    }
+
+    // Estimate in advancing player steps, not input ticks. Inside the
+    // field the enemy's residual quarter-step phase matters. If the field
+    // expires early the burst can only arrive sooner.
+    pub fn ParryLead() -> int64 {
+        if (self.windup<=0 || self.parryTicks==0 || self.parryCd>0 || self.dodge>0 ||
+            self.attack>0 || self.result!=0 || !InBurst(self)) { return 0; }
+        if (self.field>0 && DistanceSq(self.ex,self.ez,self.fieldX,self.fieldZ)<=FIELD_RADIUS*FIELD_RADIUS) {
+            return self.windup*4-self.enemyPhase;
+        }
+        return self.windup;
+    }
+
+    fn ShiftAttack() {
+        self.queuedAttack=self.queuedFollowup;
+        self.queuedFollowup=self.queuedFinisher;
+        self.queuedFinisher=0;
+        if (self.queuedAttack==0 && self.queuedFollowup>0) {
+            self.queuedAttack=self.queuedFollowup;
+            self.queuedFollowup=0;
+        }
+    }
+
+    fn BeginSlash() {
+        if (self.activeStart>0) {
+            if (self.riposte>0) { self.stage=4; self.riposte=0; }
+            else if (self.stage==1 || self.stage==4) { self.stage=2; }
+            else if (self.stage==2) { self.stage=3; }
+            else { self.stage=1; }
+        }
+        self.attack=ATTACK_TICKS;
+        self.ShiftAttack();
+        self.notifyAge= -1;
+    }
+
+    fn BeginParry() {
+        self.parry=self.parryTicks;
+        self.parryCd=PARRY_COOLDOWN;
+        self.queuedParry=0;
+        self.queuedFollowup=0; self.queuedFinisher=0;
+        self.attack=0; self.stage=0; self.notifyAge= -1;
+    }
+
+    fn PlayerStep() {
+        self.dodge = Dec(self.dodge);
+        self.dodgeCd = Dec(self.dodgeCd);
+        self.attack = Dec(self.attack);
+        if (self.activeStart>0) {
+            self.parryCd=Dec(self.parryCd);
+            self.parryLag=Dec(self.parryLag);
+            if (self.parry==1) { self.parryLag=12; }
+            self.parry=Dec(self.parry);
+            if (self.attack==0) { self.stage=0; self.notifyAge= -1; }
+        }
+        self.counter = Dec(self.counter);
+        self.burst = Dec(self.burst);
+        self.hurt = Dec(self.hurt);
+        self.enemyHurt = Dec(self.enemyHurt);
+        self.Aim();
+        // Evade cancels recovery but never deletes a pending impact.
+        if (self.parry==0 && self.parryLag==0 && self.dodge==0 && self.CanBranch()) {
+            if (self.queuedDodge>0 && self.dodgeCd==0) { self.BeginDodge(); }
+            else if (self.queuedParry>0 && self.parryCd==0) { self.BeginParry(); }
+            else if (self.queuedAttack>0 && (self.attack==0 || self.stage==1 || self.stage==2 || self.stage==4)) {
+                self.BeginSlash();
+            }
+        }
+        if (self.stage>0) {
+            let age=ATTACK_TICKS-self.attack;
+            if (action.Crossed(age-1,age,self.notify)) {
+                self.notifications+=1;
+                self.notifyAge=0;
+            } else if (self.notifyAge>=0) { self.notifyAge+=1; }
+        }
+        // A grant made by EnemyStep is available for all 36 subsequent
+        // world steps, including the last one advertised by the HUD.
+        self.riposte=Dec(self.riposte);
+        self.queuedParry=Dec(self.queuedParry);
+        self.queuedAttack = Dec(self.queuedAttack);
+        if (self.queuedFollowup>0) {
+            self.queuedFollowup=Dec(self.queuedFollowup);
+            self.queuedFinisher=Dec(self.queuedFinisher);
+            if (self.queuedAttack==0) { self.ShiftAttack(); }
+        }
+        self.queuedDodge = Dec(self.queuedDodge);
+        var speed: int64 = 56;
+        if (self.moveX != 0 && self.moveZ != 0) { speed = 40; }
+        if (self.attack > 0) { speed = speed / 2; }
+        var vx = self.moveX * speed;
+        var vz = self.moveZ * speed;
+        if (self.dodge > 0) {
+            vx = self.dodgeX;
+            vz = self.dodgeZ;
+        }
+        self.x = Clamp(self.x + vx,5400);
+        self.z = Clamp(self.z + vz,3000);
+        self.moveX = 0;
+        self.moveZ = 0;
+        if (self.ContactIndex()!=0) { self.Strike(self.stage,ATTACK_TICKS-self.attack==self.activeEnd); }
+    }
+
+    // Flankers share the player's world step. Keep a separate enemy phase,
+    // windup and recovery in each slot. The previous pose stays available for
+    // interpolation even when a frozen tick follows a strike in the same frame.
+    pub fn CopyFlank(from: State) {
+        self.ex=from.ex; self.ez=from.ez;
+        self.efaceX=from.efaceX; self.efaceZ=from.efaceZ;
+        self.enemyTick=from.enemyTick; self.enemyPhase=from.enemyPhase;
+        self.enemyHp=from.enemyHp; self.enemyHurt=from.enemyHurt;
+        self.enemyDamage=from.enemyDamage; self.enemyHitStop=from.enemyHitStop;
+        self.dodgeBuffer=from.dodgeBuffer;
+        self.strikeOffset=from.strikeOffset;
+        self.secondOffset=from.secondOffset; self.cancelOpen=from.cancelOpen; self.cancelClose=from.cancelClose;
+        self.activeStart=from.activeStart; self.activeEnd=from.activeEnd; self.pulseEvery=from.pulseEvery;
+        self.notify=from.notify; self.parryTicks=from.parryTicks;
+        self.windup=from.windup; self.recovery=from.recovery; self.burst=from.burst;
+        self.worldTick=from.worldTick;
+    }
+
+    fn ReceiveStrike(flank: State) {
+        self.counter=flank.counter;
+        self.hits=flank.hits;
+        self.counters=flank.counters;
+        if (flank.stop>0) { self.stop=flank.stop; }
+    }
+
+    fn ReceiveBurst(flank: State) {
+        self.hp=flank.hp;
+        self.hurt=flank.hurt;
+        self.counter=flank.counter;
+        self.stop=flank.stop;
+        self.result=flank.result;
+        self.parry=flank.parry; self.riposte=flank.riposte; self.parries=flank.parries;
+    }
+
+    pub fn StepFlank(player: State) {
+        if (self.worldTick==player.worldTick || player.result!=0 || self.enemyHp==0) { return; }
+        self.worldTick=player.worldTick;
+        self.enemyHurt=Dec(self.enemyHurt);
+        self.burst=Dec(self.burst);
+        self.x=player.x; self.z=player.z;
+        self.hp=player.hp; self.dodge=player.dodge;
+        self.parry=player.parry; self.riposte=player.riposte; self.parries=player.parries;
+        self.faceX=player.faceX; self.faceZ=player.faceZ;
+        self.counter=player.counter; self.hurt=player.hurt;
+        self.hits=player.hits; self.counters=player.counters;
+        self.stop=0; self.result=0;
+        if (player.ContactIndex()!=0) {
+            self.Strike(player.stage,ATTACK_TICKS-player.attack==player.activeEnd);
+            player.ReceiveStrike(self);
+        }
+        if (player.stop>0) { return; }
+        if (player.field>0 && DistanceSq(self.ex,self.ez,player.fieldX,player.fieldZ)<=FIELD_RADIUS*FIELD_RADIUS) {
+            self.enemyPhase+=1;
+        } else { self.enemyPhase+=4; }
+        if (self.enemyPhase>=4) {
+            self.enemyPhase-=4;
+            self.EnemyStep();
+            player.ReceiveBurst(self);
+        }
+    }
+
+    fn EnemyStep() {
+        self.enemyTick += 1;
+        if (self.recovery > 0) {
+            self.recovery -= 1;
+            return;
+        }
+        if (self.windup > 0) {
+            self.windup -= 1;
+            if (self.windup == 0) {
+                self.burst = 12;
+                self.recovery = 60;
+                if (InBurst(self)) {
+                    if (self.dodge > 0) {
+                        self.counter = 36;
+                    } else if (self.parry>0) {
+                        self.parry=0;
+                        self.parries+=1;
+                        self.riposte=RIPOSTE_TICKS;
+                        self.stop=6;
+                        self.recovery=84;
+                    } else {
+                        self.hp -= self.enemyDamage;
+                        self.stop = self.enemyHitStop;
+                        self.hurt = 15;
+                        if (self.hp <= 0) {
+                            self.hp = 0;
+                            self.result = -1;
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let d2 = DistanceSq(self.x,self.z,self.ex,self.ez);
+        let distance = Length(d2);
+        if (distance > 0) {
+            self.efaceX = (self.x-self.ex)*1000/distance;
+            self.efaceZ = (self.z-self.ez)*1000/distance;
+        }
+        if (d2 <= 1450*1450) {
+            self.windup = WINDUP_TICKS;
+            return;
+        }
+        self.ex += (self.x-self.ex) * 28 / distance;
+        self.ez += (self.z-self.ez) * 28 / distance;
+    }
+}
+
+pub fn New() -> State {
+    return NewWithDamage(DEFAULT_ENEMY_DAMAGE);
+}
+
+pub fn NewWithDamage(damage: int64) -> State {
+    return NewWithEnemy(damage,DEFAULT_ENEMY_HIT_STOP);
+}
+
+pub fn NewWithEnemy(damage: int64, hitStop: int64) -> State {
+    return NewWithCombat(damage,hitStop,DEFAULT_DODGE_BUFFER);
+}
+
+pub fn NewWithCombat(damage: int64, hitStop: int64, dodgeBuffer: int64) -> State {
+    return NewWithStrike(damage,hitStop,dodgeBuffer,DEFAULT_STRIKE_OFFSET);
+}
+
+pub fn Restart(s: State) -> State {
+    return NewWithSkill(s.enemyDamage,s.enemyHitStop,s.dodgeBuffer,s.strikeOffset,
+        s.secondOffset,s.cancelOpen,s.cancelClose,s.activeStart,s.activeEnd,s.pulseEvery,s.notify,s.parryTicks);
+}
+
+pub fn NewWithStrike(damage: int64, hitStop: int64, dodgeBuffer: int64, strikeOffset: int64) -> State {
+    return NewWithCombo(damage,hitStop,dodgeBuffer,strikeOffset,0,0,ATTACK_TICKS-1);
+}
+
+pub fn NewWithCombo(damage:int64,hitStop:int64,dodgeBuffer:int64,strikeOffset:int64,
+                    secondOffset:int64,cancelOpen:int64,cancelClose:int64) -> State {
+    return NewWithSkill(damage,hitStop,dodgeBuffer,strikeOffset,secondOffset,cancelOpen,cancelClose,0,0,0,0,0);
+}
+
+pub fn NewWithSkill(damage:int64,hitStop:int64,dodgeBuffer:int64,strikeOffset:int64,
+                    secondOffset:int64,cancelOpen:int64,cancelClose:int64,activeStart:int64,
+                    activeEnd:int64,pulseEvery:int64,notify:int64,parryTicks:int64) -> State {
+    Assert(damage>=1 && damage<=MAX_HP);
+    Assert(hitStop>=1 && hitStop<=MAX_ENEMY_HIT_STOP);
+    Assert(dodgeBuffer>=1 && dodgeBuffer<=ATTACK_BUFFER);
+    Assert(action.ValidCombo(ATTACK_TICKS-1,strikeOffset,secondOffset,cancelOpen,cancelClose));
+    if (activeStart==0) { Assert(activeEnd==0 && pulseEvery==0 && notify==0 && parryTicks==0); }
+    else {
+        Assert(action.ValidSkill(ATTACK_TICKS-1,strikeOffset,secondOffset,cancelOpen,cancelClose,
+            activeStart,activeEnd,pulseEvery,notify,parryTicks));
+    }
+    return new State {
+        x: -2100, z: 0, ex: 2100, ez: 0,
+        hp: MAX_HP, enemyHp: MAX_ENEMY_HP, enemyDamage: damage, enemyHitStop: hitStop, result: 0,
+        faceX: 1000, faceZ: 0, efaceX: -1000, efaceZ: 0,
+        tick: 0, worldTick: 0, enemyTick: 0, worldPhase: 0, enemyPhase: 0,
+        stop: 0, slow: 0, slowCd: 0, field: 0, fieldX: 0, fieldZ: 0, fieldCd: 0,
+        dodge: 0, dodgeCd: 0, dodgeX: 0, dodgeZ: 0, dodgeBuffer: dodgeBuffer,
+        attack: 0, strikeOffset: strikeOffset, windup: 0, recovery: 0,
+        secondOffset:secondOffset,cancelOpen:cancelOpen,cancelClose:cancelClose,
+        activeStart:activeStart,activeEnd:activeEnd,pulseEvery:pulseEvery,notify:notify,parryTicks:parryTicks,
+        stage:0,notifyAge: -1,notifications:0,queuedParry:0,parry:0,parryLag:0,parryCd:0,parries:0,riposte:0,
+        hurt: 0, enemyHurt: 0, burst: 0, counter: 0,
+        hits: 0, counters: 0, queuedAttack: 0, queuedFollowup:0, queuedFinisher:0,
+        queuedDodge: 0, queuedSlow: 0, queuedField: 0,
+        queuedX: 0, queuedZ: 0, moveX: 0, moveZ: 0
+    };
+}
+
+fn Snapshot(s: State) -> State {
+    return new State {
+        x: s.x, z: s.z, ex: s.ex, ez: s.ez,
+        hp: s.hp, enemyHp: s.enemyHp, enemyDamage: s.enemyDamage, enemyHitStop: s.enemyHitStop, result: s.result,
+        faceX: s.faceX, faceZ: s.faceZ, efaceX: s.efaceX, efaceZ: s.efaceZ,
+        tick: s.tick, worldTick: s.worldTick, enemyTick: s.enemyTick,
+        worldPhase: s.worldPhase, enemyPhase: s.enemyPhase,
+        stop: s.stop, slow: s.slow, slowCd: s.slowCd,
+        field: s.field, fieldX: s.fieldX, fieldZ: s.fieldZ, fieldCd: s.fieldCd,
+        dodge: s.dodge, dodgeCd: s.dodgeCd, dodgeX: s.dodgeX, dodgeZ: s.dodgeZ, dodgeBuffer: s.dodgeBuffer,
+        attack: s.attack, strikeOffset: s.strikeOffset, windup: s.windup, recovery: s.recovery,
+        secondOffset:s.secondOffset,cancelOpen:s.cancelOpen,cancelClose:s.cancelClose,
+        activeStart:s.activeStart,activeEnd:s.activeEnd,pulseEvery:s.pulseEvery,notify:s.notify,parryTicks:s.parryTicks,
+        stage:s.stage,notifyAge:s.notifyAge,notifications:s.notifications,queuedParry:s.queuedParry,
+        parry:s.parry,parryLag:s.parryLag,parryCd:s.parryCd,parries:s.parries,riposte:s.riposte,
+        hurt: s.hurt, enemyHurt: s.enemyHurt, burst: s.burst, counter: s.counter,
+        hits: s.hits, counters: s.counters,
+        queuedAttack: s.queuedAttack, queuedFollowup:s.queuedFollowup, queuedFinisher:s.queuedFinisher,
+        queuedDodge: s.queuedDodge,
+        queuedSlow: s.queuedSlow, queuedField: s.queuedField,
+        queuedX: s.queuedX, queuedZ: s.queuedZ, moveX: s.moveX, moveZ: s.moveZ
+    };
+}
+
+// The telegraph, the defender's animation and the hit use the same closed disc.
+pub fn InBurst(s: State) -> bool {
+    return DistanceSq(s.x,s.z,s.ex,s.ez) <= BURST_RADIUS*BURST_RADIUS;
+}
+
+pub fn InField(s: State) -> bool {
+    return s.field > 0 && DistanceSq(s.ex,s.ez,s.fieldX,s.fieldZ) <= FIELD_RADIUS*FIELD_RADIUS;
+}
+
+// Preserve prior traces for default values. Each override has its own
+// code range, including the player window shared by the combat snapshots.
+fn CombatSeed(seed: int64, s: State) -> int64 {
+    var h=seed;
+    if (s.enemyDamage!=DEFAULT_ENEMY_DAMAGE) { h=Add(h,s.enemyDamage); }
+    if (s.enemyHitStop!=DEFAULT_ENEMY_HIT_STOP) { h=Add(h,MAX_HP+s.enemyHitStop); }
+    if (s.dodgeBuffer!=DEFAULT_DODGE_BUFFER) { h=Add(h,MAX_HP+MAX_ENEMY_HIT_STOP+s.dodgeBuffer); }
+    if (s.strikeOffset!=DEFAULT_STRIKE_OFFSET) { h=Add(h,MAX_HP+MAX_ENEMY_HIT_STOP+ATTACK_BUFFER+s.strikeOffset); }
+    if (s.secondOffset!=0 || s.cancelOpen!=0 || s.cancelClose!=ATTACK_TICKS-1) {
+        h=Add(h,MAX_HP+MAX_ENEMY_HIT_STOP+ATTACK_BUFFER+ATTACK_TICKS);
+        h=Add(h,s.secondOffset); h=Add(h,s.cancelOpen); h=Add(h,s.cancelClose);
+    }
+    if (s.activeStart>0) {
+        h=Add(h,s.activeStart); h=Add(h,s.activeEnd); h=Add(h,s.pulseEvery); h=Add(h,s.parryTicks);
+    }
+    return h;
+}
+
+pub fn FlankHash(s: State) -> int64 {
+    var h=CombatSeed(Add(7,s.worldTick),s);
+    h=Add(h,s.ex); h=Add(h,s.ez); h=Add(h,s.efaceX); h=Add(h,s.efaceZ);
+    h=Add(h,s.enemyTick); h=Add(h,s.enemyPhase);
+    h=Add(h,s.enemyHp); h=Add(h,s.enemyHurt);
+    h=Add(h,s.windup); h=Add(h,s.recovery);
+    return Add(h,s.burst);
+}
+
+pub fn Step(s: State, dx: int64, dz: int64, attack: bool, dodge: bool, slow: bool, field: bool) -> State {
+    return StepSkill(s,dx,dz,attack,dodge,slow,field,false);
+}
+
+pub fn StepSkill(s:State,dx:int64,dz:int64,attack:bool,dodge:bool,slow:bool,field:bool,parry:bool) -> State {
+    let n = Snapshot(s);
+    if (n.result != 0) {
+        if (n.stop > 0) { n.tick += 1; n.stop -= 1; }
+        return n;
+    }
+    n.tick += 1;
+    if (n.stop == 0) {
+        n.slow = Dec(n.slow);
+        n.slowCd = Dec(n.slowCd);
+        n.field = Dec(n.field);
+        n.fieldCd = Dec(n.fieldCd);
+    }
+    n.ReadInput(dx,dz,attack,dodge,slow,field);
+    // PlayerStep spends one cooldown tick before considering the edge.
+    if (parry && n.activeStart>0 && n.parryCd<=1) { n.queuedParry=8; }
+    if (n.stop > 0) {
+        n.stop -= 1;
+        return n;
+    }
+    if (n.slow > 0) { n.worldPhase += 1; } else { n.worldPhase += 4; }
+    if (n.worldPhase < 4) { return n; }
+    n.worldPhase -= 4;
+    n.worldTick += 1;
+    n.PlayerStep();
+    if (n.result != 0 || n.stop > 0) { return n; }
+    if (InField(n)) { n.enemyPhase += 1; } else { n.enemyPhase += 4; }
+    if (n.enemyPhase >= 4) {
+        n.enemyPhase -= 4;
+        n.EnemyStep();
+    }
+    return n;
+}
+
+// Same single-integer hash recurrence as FixedTick, including negative inputs.
+// Include all residual phases and buffered commands for a replay checkpoint.
+fn Add(h: int64, value: int64) -> int64 {
+    var v = value % 2147483647;
+    if (v < 0) { v += 2147483647; }
+    return (h*1000003 + v) % 2147483647;
+}
+
+pub fn Hash(s: State) -> int64 {
+    var h=CombatSeed(7,s);
+    h = Add(h,s.x); h = Add(h,s.z); h = Add(h,s.ex); h = Add(h,s.ez);
+    h = Add(h,s.hp); h = Add(h,s.enemyHp); h = Add(h,s.result);
+    h = Add(h,s.faceX); h = Add(h,s.faceZ); h = Add(h,s.efaceX); h = Add(h,s.efaceZ);
+    h = Add(h,s.tick); h = Add(h,s.worldTick); h = Add(h,s.enemyTick);
+    h = Add(h,s.worldPhase); h = Add(h,s.enemyPhase);
+    h = Add(h,s.stop); h = Add(h,s.slow); h = Add(h,s.slowCd);
+    h = Add(h,s.field); h = Add(h,s.fieldX); h = Add(h,s.fieldZ); h = Add(h,s.fieldCd);
+    h = Add(h,s.dodge); h = Add(h,s.dodgeCd); h = Add(h,s.dodgeX); h = Add(h,s.dodgeZ);
+    h = Add(h,s.attack); h = Add(h,s.windup); h = Add(h,s.recovery);
+    h = Add(h,s.hurt); h = Add(h,s.enemyHurt); h = Add(h,s.burst); h = Add(h,s.counter);
+    h = Add(h,s.hits); h = Add(h,s.counters);
+    h = Add(h,s.queuedAttack); h = Add(h,s.queuedDodge);
+    h = Add(h,s.queuedSlow); h = Add(h,s.queuedField);
+    h = Add(h,s.queuedX); h = Add(h,s.queuedZ);
+    h = Add(h,s.moveX); h = Add(h,s.moveZ);
+    // Animation cue timing and delivery counters never affect combat.
+    if (s.activeStart>0) {
+        h=Add(h,s.stage); h=Add(h,s.queuedParry); h=Add(h,s.parry); h=Add(h,s.parryLag);
+        h=Add(h,s.parryCd); h=Add(h,s.parries); h=Add(h,s.riposte);
+        if (s.queuedFollowup>0) { h=Add(h,s.queuedFollowup); h=Add(h,s.queuedFinisher); }
+    }
+    return h;
+}

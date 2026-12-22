@@ -10,12 +10,25 @@ import "Host.wang" as host;
 @Version("1")
 
 pub class Info {
-    audio:json;clientW:int64;clientH:int64;template:string;selected:string;
+    audioText:string;audio:json;clientW:int64;clientH:int64;template:string;selected:string;
     sceneDirty:bool;gameDirty:bool;errors:int64;warnings:int64;
     samples:int64;lastTick:int64;tools:int64;layout:string;zoom:float64;perspective:bool;
+    pub fn Update(audio:string,template:string,selected:string,sceneDirty:bool,gameDirty:bool,
+        errors:int64,warnings:int64,samples:int64,lastTick:int64,tools:int64,layout:string,zoom:float64,perspective:bool){
+        // Shared monitors change only on snapshot selection, never per repaint.
+        if(self.audioText!=audio){
+            self.audioText=audio;
+            if(audio==""){self.audio=Json.Object();}else{self.audio=Json.Parse(audio);}
+        }
+        self.template=template;self.selected=selected;
+        self.sceneDirty=sceneDirty;self.gameDirty=gameDirty;
+        self.errors=errors;self.warnings=warnings;self.samples=samples;self.lastTick=lastTick;
+        self.tools=tools;self.layout=layout;self.zoom=zoom;self.perspective=perspective;
+    }
 }
 class Slot {x:int64;y:int64;w:int64;h:int64;hit:string;column:int64;row:int64;span:int64;}
 pub class View {
+    source:Rc<manifest.Book>;metrics:Rc<Info>;
     book:manifest.Book;revision:string;epoch:int64;usable:bool;error:string;
     page:int32;focus:int32;info:Info;paint:css.Style;cards:grid.Cards;
     slots:List<Slot>;width:int64;offset:int64;content:int64;visible:int64;
@@ -23,6 +36,344 @@ pub class View {
     boxWidth:int64;boxHeight:int64;metricColumns:int64;buttonColumns:int64;
     spans:List<int64>;spanning:int64;fullRows:int64;styleRevision:int64;
     embedded:bool;prefix:string;closed:Map<string,int32>;visibleCount:int64;groupCount:int64;maxDepth:int64;
+    pub fn ShareInfo(live:View){
+        self.metrics=live.metrics.Clone();self.info=self.metrics.Get();
+    }
+    fn ShareBook(live:View){
+        self.source=live.source.Clone();self.book=self.source.Get();
+    }
+    pub fn BindWindow(live:View,id:string){
+        let old=self.closed;
+        let offset=self.offset;
+        self.embedded=true;self.prefix="ext:";
+        self.ShareInfo(live);self.ShareBook(live);self.revision=live.revision;
+        self.usable=live.usable;self.error=live.error;
+        self.Choose(id);
+        self.closed=Map.New();self.offset=offset;
+        let items=self.book.panels.Get(self.page).items;
+        self.groupCount=0;
+        var i:int32=0;
+        while(i<items.Len()){
+            let row=items.Get(i);
+            if(row.kind=="group"){self.groupCount+=1;}
+            if(row.kind=="group" && old.Has(row.id) && old.Get(row.id)==1){self.closed.Set(row.id,1);}
+            i+=1;
+        }
+    }
+    pub fn MountInspector(live:View)->bool{
+        self.embedded=true;self.prefix="ins-ext:";self.usable=live.usable;
+        if(live.book.version!=2 || manifest.Index(live.book,"inspector")<0){Invalidate(self);return false;}
+        self.ShareInfo(live);self.ShareBook(live);self.revision=live.revision;
+        return Choose(self,"inspector");
+    }
+    pub fn Choose(id:string)->bool{
+        let index=manifest.Index(self.book,id);
+        if(index<0){return false;}
+        self.page=index;self.focus= -1;self.width= -1;self.offset=0;self.epoch+=1;
+        return true;
+    }
+    fn Update(revision:string,source:string)->bool{
+        if(self.revision==revision){return false;}
+        self.revision=revision;self.epoch+=1;self.width= -1;self.focus= -1;
+        var next=self.book;
+        if(revision==""){next=BuiltIn();}
+        else if(source==""){
+            self.usable=false;self.error="Cannot read Editor/panels.beui (64 KiB UTF-8)";return true;
+        }else{next=manifest.Parse(source);}
+        if(!next.ok){self.error=next.error;self.usable=false;return true;}
+        let id=Active(self);
+        // Retain only folds whose stable group ids survived the new manifest.
+        let old=self.closed;let keep:Map<string,int32> = Map.New();
+        var page:int32=0;
+        while(page<next.panels.Len()){
+            let items=next.panels.Get(page).items;
+            var i:int32=0;
+            while(i<items.Len()){
+                let item=items.Get(i);
+                if(item.kind=="group" && old.Has(item.id) && old.Get(item.id)==1){keep.Set(item.id,1);}
+                i+=1;
+            }
+            page+=1;
+        }
+        self.closed=keep;
+        self.source=Rc.New(next);self.book=self.source.Get();self.usable=true;self.error="";
+        if(!Choose(self,id)){Choose(self,self.book.panels.Get(0).id);}
+        return true;
+    }
+    pub fn Invalidate(){
+        self.width= -1;self.epoch+=1;
+    }
+    pub fn Fold(index:int32,collapse:bool)->bool{
+        let items=self.book.panels.Get(self.page).items;
+        if(index<0 || index>=items.Len()){return false;}
+        let group=items.Get(index);
+        if(group.kind!="group" || Folded(self,group.id)==collapse){return false;}
+        var value:int32=0;
+        if(collapse){
+            value=1;
+            if(self.focus>index && self.focus<group.subtreeEnd){self.focus=index;}
+        }
+        self.closed.Set(group.id,value);Invalidate(self);return true;
+    }
+    fn Arrange(theme:css.Sheet,w:int64,pad:int64,gap:int64,columnGap:int64,columns:int64){
+        // Spacing can change on a theme refresh without a dock resize. Keep
+        // focus on the same item, but retire hits from the previous grid.
+        if(self.width>=0){self.epoch+=1;}
+        let items=self.book.panels.Get(self.page).items;
+        self.metricColumns=0;self.buttonColumns=0;self.spanning=0;self.fullRows=0;
+        self.styleRevision=theme.revision;
+        let pageId=Active(self);
+        self.visibleCount=0;self.groupCount=0;self.maxDepth=0;
+        var n:int32=0;
+        while(n<items.Len()){
+            let slot=self.slots.Get(n);
+            slot.h=0;slot.w=0;slot.hit="";slot.span=0;slot.column=0;slot.row=0;
+            let child=items.Get(n);
+            if(child.kind=="group"){self.groupCount+=1;}
+            self.maxDepth=Math.Imax(self.maxDepth,child.depth);
+            n+=1;
+        }
+        var firstRow:int64=0;
+        var i:int32=0;var y=gap;
+        while(i<items.Len()){
+            let current=items.Get(i);let kind=current.kind;var last=i+1;
+            let indent=Math.Imin(w/3,12*(current.depth as int64));
+            let room=w-indent;
+            var parent=pageId;var parentClass="panel";
+            if(current.parent>=0){parent=items.Get(current.parent).id;parentClass="group";}
+            var height:int64=26;var minWidth=room;
+            if(kind=="group"){height=28;}
+            if(kind=="divider"){height=9;}
+            if(kind=="metric" || kind=="button"){
+                while(last<items.Len() && items.Get(last).kind==kind && items.Get(last).parent==current.parent){last+=1;}
+                minWidth=Math.Imin(142,room);height=34;
+                if(kind=="metric"){height=60;}
+            }
+            // Only homogeneous runs form tracks. Section headings, captions and
+            // dividers keep the full line even when a project fixes its grid.
+            var tracks:int64=0;
+            if(kind=="metric" || kind=="button"){tracks=columns;}
+            let useSpans=theme.hasSpans && (kind=="metric" || kind=="button");
+            var ok=false;
+            if(useSpans){
+                var classes=kind;if(kind=="button"){classes="button extension";}
+                var k=i;
+                while(k<last){
+                    css.ResolveBox(theme,self.paint,"panel",self.boxWidth,self.boxHeight,parent,parentClass,items.Get(k).id,classes,false,false,false,false);
+                    self.spans.Set(k,self.paint.columnSpan);
+                    k+=1;
+                }
+                ok=grid.FitSpans(self.cards,pad+indent,y,room,minWidth,height,columnGap,gap,last-i,tracks,self.spans,i);
+            }else{
+                ok=grid.FitColumns(self.cards,pad+indent,y,room,minWidth,height,columnGap,gap,last-i,tracks);
+            }
+            if(!ok){Panic("Invalid extension grid");}
+            if(kind=="metric"){self.metricColumns=Math.Imax(self.metricColumns,self.cards.columns);}
+            if(kind=="button"){self.buttonColumns=Math.Imax(self.buttonColumns,self.cards.columns);}
+            var j=i;
+            while(j<last){
+                let s=self.slots.Get(j);let rect=grid.Card(self.cards,j-i);
+                s.x=rect.x;s.y=rect.y;s.w=rect.w;s.h=rect.h;
+                s.column=rect.column;s.row=firstRow+rect.row;s.span=rect.span;
+                if(useSpans && self.spans.Get(j)==0){self.fullRows+=1;}
+                else if(rect.span>1){self.spanning+=1;}
+                s.hit=self.prefix+ToString(self.epoch)+":"+items.Get(j).id;
+                j+=1;
+            }
+            self.visibleCount+=last-i;
+            firstRow+=self.cards.rows;y+=self.cards.height+gap;
+            if(kind=="group" && Folded(self,current.id)){last=current.subtreeEnd;}
+            i=last;
+        }
+        self.width=w;self.content=y;self.padding=pad;self.gap=gap;self.columnGap=columnGap;self.columns=columns;
+    }
+    fn Scroll(delta:int64){
+        self.offset=Math.Imax(0,Math.Imin(self.content-self.visible,self.offset+delta));
+    }
+    fn Navigate(forward:bool){
+        let items=self.book.panels.Get(self.page).items;
+        var index=self.focus;var seen:int32=0;
+        while(seen<items.Len()){
+            if(forward){index+=1;if(index>=items.Len()){index=0;}}
+            else{index-=1;if(index<0){index=items.Len()-1;}}
+            let item=items.Get(index);
+            if(self.slots.Get(index).h>0 && (item.kind=="button" || item.kind=="group")){self.focus=index;Reveal(self);return;}
+            seen+=1;
+        }
+        var delta:int64=60;if(!forward){delta= -60;}Scroll(self,delta);
+    }
+    fn Render(v:gui.Ui,theme:css.Sheet,zh:bool,focused:bool,interactive:bool,w:int64,y:int64,h:int64,design:bool){
+        if(w<120 || h<66){return;}
+        let page=self.book.panels.Get(self.page);
+        let t=self.paint;
+        let spanChange=theme.hasSpans && (self.boxWidth!=w || self.boxHeight!=h || self.styleRevision!=theme.revision);
+        self.boxWidth=w;self.boxHeight=h;
+        css.ResolveBox(theme,t,"panel",w,h,"","",page.id,"panel",false,false,false,false);
+        let bg=t.bg;var fg=t.fg;
+        // Reserve five pixels at the right for the scroll indicator. The
+        // selection marker in the designer needs four on the opposite side.
+        let pad=Math.Imin(Math.Imin(48,w/5),Math.Imax(4,t.padding));
+        let gap=Math.Imin(36,t.rowGap);let columnGap=Math.Imin(36,t.columnGap);
+        let columns=t.columns;
+        let width=w-2*pad-5;
+        chrome.Paint(v,t,0,y,w,h,0x313131,false);
+        if(!design){gui.hit(v,self.prefix+"body",0,y,w,h);}
+        let pages=self.book.panels.Len();
+        var title=lang.Pick(zh,page.zh,page.en);
+        if(!self.usable){title=lang.Pick(zh,"面板配置无效","Invalid panel file");fg=0xffb075;}
+        var titleW=w-23;
+        if(!self.embedded && pages>1 && w>=160){
+            titleW-=100;
+            gui.label(v,w-73,y+6,42,ToString(self.page+1)+"/"+ToString(pages),fg,bg);
+            var x=w-102;
+            for k in 0..2{
+                var id="ext:prev";var arrow="‹";if(k==1){id="ext:next";arrow="›";x=w-32;}
+                let hover=interactive && chrome.Over(v,x,y+3,26,28);
+                var classes="button navigation previous";
+                if(k==1){classes="button navigation next";}
+                css.ResolveBox(theme,t,"panel",w,h,page.id,"panel","",classes,hover,false,false,false);
+                chrome.Paint(v,t,x,y+3,26,28,bg,false);
+                gui.label(v,x+9,y+5,14,arrow,t.fg,t.bg);if(!design){gui.hit(v,id,x,y+3,26,28);}
+            }
+        }
+        if(!self.embedded && !design && self.usable){
+            var bw:int64=78;var caption=lang.Pick(zh,"编辑面板","Design");
+            if(titleW<195){bw=30;caption="✎";}
+            titleW-=bw+5;
+            let left=titleW+15;
+            css.ResolveBox(theme,t,"panel",w,h,page.id,"panel","","button navigation design",interactive && chrome.Over(v,left,y+3,bw,28),false,false,false);
+            chrome.Paint(v,t,left,y+3,bw,28,bg,false);
+            gui.label(v,left+7,y+5,bw-9,caption,t.fg,t.bg);
+            gui.hit(v,"ext:design",left,y+3,bw,28);
+        }
+        if(titleW>0){gui.label(v,10,y+6,titleW,title,fg,bg);}
+        css.ResolveBox(theme,t,"panel",w,h,page.id,"panel","","divider",false,false,false,false);
+        gui.box(v,pad,y+35,w-2*pad,1,t.fg);
+        let top=y+37;let bottom=y+h;
+        let reflow=spanChange || self.width!=width || self.padding!=pad || self.gap!=gap || self.columnGap!=columnGap || self.columns!=columns;
+        let changed=reflow || self.visible!=h-37;
+        if(reflow){Arrange(self,theme,width,pad,gap,columnGap,columns);}
+        self.visible=h-37;Scroll(self,0);
+        if(changed && focused){Reveal(self);}
+        gui.clip(v,0,top,w,bottom-top);
+        var i:int32=0;
+        while(i<page.items.Len()){
+            let item=page.items.Get(i);let s=self.slots.Get(i);let at=top+s.y-self.offset;
+            i+=1;
+            if(s.h<=0 || at+s.h<=top || at>=bottom){continue;}
+            if(design){
+                let from=Math.Imax(top,at);let until=Math.Imin(bottom,at+s.h);
+                gui.hit(v,"pd:preview:"+ToString(i-1),s.x,from,s.w,until-from);
+                if(i-1==self.focus){gui.box(v,s.x-4,from,3,until-from,0x55afff);}
+            }
+            let name=lang.Pick(zh,item.zh,item.en);
+            let command=item.kind=="button";
+            var classes=item.kind;if(command){classes="button extension";}
+            let start=Math.Imax(top,at);let end=Math.Imin(bottom,at+s.h);
+            let hover=interactive && chrome.Over(v,s.x,start,s.w,end-start);
+            let selected=focused && self.focus==i-1;
+            var parent=page.id;var parentClass="panel";
+            if(item.parent>=0){
+                parent=page.items.Get(item.parent).id;parentClass="group";
+                gui.box(v,s.x-7,at-gap,1,s.h+gap,0x53565a);
+            }
+            css.ResolveBox(theme,t,"panel",w,h,parent,parentClass,item.id,classes,hover,false,selected,command && !self.usable);
+            if(item.kind=="group"){
+                chrome.Paint(v,t,s.x,at,s.w,s.h,bg,false);
+                let ax=s.x+8;let ay=at+13;
+                if(Folded(self,item.id)){
+                    for j in 0..5{gui.box(v,ax+j,ay-4+j,1,9-j*2,t.fg);}
+                }else{
+                    for j in 0..5{gui.box(v,ax-2+j,ay-2+j,9-j*2,1,t.fg);}
+                }
+                gui.label(v,s.x+22,at+2,s.w-25,name,t.fg,t.bg);
+                if(!design && end>start){gui.hit(v,s.hit,s.x,start,s.w,end-start);}
+                continue;
+            }
+            if(item.kind=="divider"){
+                let cut=Math.Imin(s.w/4,t.margin);
+                gui.box(v,s.x+cut,at+4,s.w-2*cut,1,t.fg);continue;
+            }
+            // Keep pointer targets independent of :hover margins. Never shrink
+            // a button below one line or a metric below two lines.
+            let margin=Math.Imin(4,t.margin);
+            let inset=Math.Imin(s.w/4,Math.Imax(4,margin+Math.Imax(t.padding,t.borderWidth+2)));
+            if(command || item.kind=="metric"){
+                chrome.Paint(v,t,s.x+margin,at+margin,s.w-2*margin,s.h-2*margin,bg,false);
+            }
+            if(command){
+                gui.label(v,s.x+inset,at+5,s.w-2*inset,name,t.fg,t.bg);
+                if(self.usable && !design){
+                    if(end>start){gui.hit(v,s.hit,s.x,start,s.w,end-start);}
+                }
+            }else if(item.kind=="metric"){
+                let surface=t.bg;let ink=t.fg;
+                css.ResolveBox(theme,t,"panel",w,h,parent,parentClass,item.id,"caption",hover,false,selected,false);
+                gui.label(v,s.x+inset,at+5,s.w-2*inset,name,t.fg,surface);
+                gui.label(v,s.x+inset,at+29,s.w-2*inset,Metric(self.info,item.value,zh),ink,surface);
+            }else{
+                gui.label(v,s.x+inset,at+1,s.w-2*inset,name,t.fg,bg);
+            }
+        }
+        gui.clip(v,0,0,0,0);
+        if(self.content>self.visible){
+            let len=Math.Imax(12,self.visible*self.visible/self.content);
+            let bar=top+(self.visible-len)*self.offset/(self.content-self.visible);
+            gui.box(v,w-6,bar,3,len,0x888888);
+        }
+    }
+    pub fn Event(v:gui.Ui,shift:bool)->string{
+        if(v.wheel!=0){self.focus= -1;Scroll(self,-42*v.wheel);return "";}
+        if((v.key==37 || v.key==39) && self.focus>=0){
+            let current=self.book.panels.Get(self.page).items.Get(self.focus);
+            if(v.key==37){
+                if(current.kind=="group" && !Folded(self,current.id)){Fold(self,self.focus,true);return "";}
+                if(current.parent>=0){self.focus=current.parent;Reveal(self);return "";}
+            }else if(current.kind=="group"){
+                if(Folded(self,current.id)){Fold(self,self.focus,false);}
+                else{
+                    let items=self.book.panels.Get(self.page).items;
+                    var child=self.focus+1;
+                    while(child<current.subtreeEnd){
+                        let kind=items.Get(child).kind;
+                        if(self.slots.Get(child).h>0 && (kind=="button" || kind=="group")){self.focus=child;Reveal(self);break;}
+                        child+=1;
+                    }
+                }
+                return "";
+            }
+        }
+        if(self.embedded && (v.key==37 || v.key==39)){return "";}
+        if((v.key==513 && v.target=="ext:prev") || v.key==37){PageStep(self,-1);return "";}
+        if((v.key==513 && v.target=="ext:next") || v.key==39){PageStep(self,1);return "";}
+        if(v.key>=33 && v.key<=36){
+            self.focus= -1;
+            if(v.key==33){Scroll(self,-self.visible);}
+            if(v.key==34){Scroll(self,self.visible);}
+            if(v.key==35){Scroll(self,self.content);}
+            if(v.key==36){self.offset=0;}
+            return "";
+        }
+        if(v.key==38 || v.key==40 || v.key==9){Navigate(self,v.key==40 || (v.key==9 && !shift));return "";}
+        if(!self.usable){return "";}
+        let items=self.book.panels.Get(self.page).items;
+        if(v.key==513){
+            if(!v.target.StartsWith(self.prefix+ToString(self.epoch)+":")){return "";}
+            self.focus= -1;
+            var i:int32=0;
+            while(i<items.Len()){
+                if(v.target==self.slots.Get(i).hit && (items.Get(i).kind=="button" || items.Get(i).kind=="group")){self.focus=i;break;}
+                i+=1;
+            }
+        }
+        if(self.focus<0 || (v.key!=513 && v.key!=13 && v.key!=32)){return "";}
+        let target=items.Get(self.focus);
+        if(target.kind=="group"){Fold(self,self.focus,!Folded(self,target.id));return "";}
+        if(target.kind!="button" || self.slots.Get(self.focus).h<=0){return "";}
+        let action=target.value;
+        if(!self.embedded && action.StartsWith("panel:")){Choose(self,action.Substr(6,action.Len()-6));return "";}
+        return action;
+    }
 }
 fn BuiltIn()->manifest.Book{
     return manifest.Parse("BEPANEL1\n"+
@@ -48,59 +399,22 @@ fn BuiltIn()->manifest.Book{
 pub fn View()->View{
     let book=BuiltIn();
     if(!book.ok){Panic(book.error);}
-    let info=new Info{audio:Json.Object(),clientW:0,clientH:0,template:"",selected:"",sceneDirty:false,gameDirty:false,
+    let info=new Info{audioText:"",audio:Json.Object(),clientW:0,clientH:0,template:"",selected:"",sceneDirty:false,gameDirty:false,
         errors:0,warnings:0,samples:0,lastTick:-1,tools:0,layout:"",zoom:1.0,perspective:false};
     let slots:List<Slot> = List.New();
     var i:int32=0;
     let spans:List<int64> = List.New();
     while(i<64){slots.Push(new Slot{x:0,y:0,w:0,h:0,hit:"",column:0,row:0,span:0});spans.Push(1);i+=1;}
-    return new View{book:book,revision:"",epoch:0,usable:true,error:"",page:0,focus:-1,info:info,
+    return new View{source:Rc.New(book),metrics:Rc.New(info),book:book,revision:"",epoch:0,usable:true,error:"",page:0,focus:-1,info:info,
         paint:css.Style(),cards:grid.Cards(),slots:slots,width:-1,offset:0,content:0,visible:0,padding:0,gap:0,
         columnGap:0,columns:0,boxWidth:0,boxHeight:0,metricColumns:0,buttonColumns:0,spans:spans,spanning:0,fullRows:0,styleRevision: -1,embedded:false,prefix:"ext:",closed:Map.New(),visibleCount:0,groupCount:0,maxDepth:0};
 }
 // The Inspector shares the reviewed manifest and immutable data bindings,
  // with independent focus, scroll, hit IDs and fold state.
-pub fn MountInspector(p:View,live:View)->bool{
-    p.embedded=true;p.prefix="ins-ext:";p.usable=live.usable;
-    if(live.book.version!=2 || manifest.Index(live.book,"inspector")<0){Invalidate(p);return false;}
-    p.book=live.book;p.info=live.info;p.revision=live.revision;
-    return Choose(p,"inspector");
-}
+pub fn MountInspector(p:View,live:View)->bool{return p.MountInspector(live);}
 pub fn Active(p:View)->string{return p.book.panels.Get(p.page).id;}
-pub fn Choose(p:View,id:string)->bool{
-    let index=manifest.Index(p.book,id);
-    if(index<0){return false;}
-    p.page=index;p.focus= -1;p.width= -1;p.offset=0;p.epoch+=1;
-    return true;
-}
-fn Update(p:View,revision:string,source:string)->bool{
-    if(p.revision==revision){return false;}
-    p.revision=revision;p.epoch+=1;p.width= -1;p.focus= -1;
-    var next=p.book;
-    if(revision==""){next=BuiltIn();}
-    else if(source==""){
-        p.usable=false;p.error="Cannot read Editor/panels.beui (64 KiB UTF-8)";return true;
-    }else{next=manifest.Parse(source);}
-    if(!next.ok){p.error=next.error;p.usable=false;return true;}
-    let id=Active(p);
-    // Retain only folds whose stable group ids survived the new manifest.
-    let old=p.closed;let keep:Map<string,int32> = Map.New();
-    var page:int32=0;
-    while(page<next.panels.Len()){
-        let items=next.panels.Get(page).items;
-        var i:int32=0;
-        while(i<items.Len()){
-            let item=items.Get(i);
-            if(item.kind=="group" && old.Has(item.id) && old.Get(item.id)==1){keep.Set(item.id,1);}
-            i+=1;
-        }
-        page+=1;
-    }
-    p.closed=keep;
-    p.book=next;p.usable=true;p.error="";
-    if(!Choose(p,id)){Choose(p,next.panels.Get(0).id);}
-    return true;
-}
+pub fn Choose(p:View,id:string)->bool{return p.Choose(id);}
+fn Update(p:View,revision:string,source:string)->bool{return p.Update(revision,source);}
 pub fn Refresh(p:View,root:string)->bool{
     let folder=root+"/Editor";let path=folder+"/panels.beui";
     if(!host.Safe(path)){
@@ -152,22 +466,9 @@ fn Metric(info:Info,key:string,zh:bool)->string{
 }
 // Replacing a sheet can change only child selectors, leaving parent metrics
 // and viewport revision unchanged. Retire old hit IDs before the next draw.
-pub fn Invalidate(p:View){
-    p.width= -1;p.epoch+=1;
-}
+pub fn Invalidate(p:View){p.Invalidate();}
 pub fn Folded(p:View,id:string)->bool{return p.closed.Has(id) && p.closed.Get(id)==1;}
-pub fn Fold(p:View,index:int32,collapse:bool)->bool{
-    let items=p.book.panels.Get(p.page).items;
-    if(index<0 || index>=items.Len()){return false;}
-    let group=items.Get(index);
-    if(group.kind!="group" || Folded(p,group.id)==collapse){return false;}
-    var value:int32=0;
-    if(collapse){
-        value=1;
-        if(p.focus>index && p.focus<group.subtreeEnd){p.focus=index;}
-    }
-    p.closed.Set(group.id,value);Invalidate(p);return true;
-}
+pub fn Fold(p:View,index:int32,collapse:bool)->bool{return p.Fold(index,collapse);}
 pub fn UnfoldPath(p:View,index:int32){
     let items=p.book.panels.Get(p.page).items;
     if(index<0 || index>=items.Len()){return;}
@@ -177,99 +478,15 @@ pub fn UnfoldPath(p:View,index:int32){
         parent=items.Get(parent).parent;
     }
 }
-fn Arrange(p:View,theme:css.Sheet,w:int64,pad:int64,gap:int64,columnGap:int64,columns:int64){
-    // Spacing can change on a theme refresh without a dock resize. Keep
-    // focus on the same item, but retire hits from the previous grid.
-    if(p.width>=0){p.epoch+=1;}
-    let items=p.book.panels.Get(p.page).items;
-    p.metricColumns=0;p.buttonColumns=0;p.spanning=0;p.fullRows=0;
-    p.styleRevision=theme.revision;
-    let pageId=Active(p);
-    p.visibleCount=0;p.groupCount=0;p.maxDepth=0;
-    var n:int32=0;
-    while(n<items.Len()){
-        let slot=p.slots.Get(n);
-        slot.h=0;slot.w=0;slot.hit="";slot.span=0;slot.column=0;slot.row=0;
-        let child=items.Get(n);
-        if(child.kind=="group"){p.groupCount+=1;}
-        p.maxDepth=Math.Imax(p.maxDepth,child.depth);
-        n+=1;
-    }
-    var firstRow:int64=0;
-    var i:int32=0;var y=gap;
-    while(i<items.Len()){
-        let current=items.Get(i);let kind=current.kind;var last=i+1;
-        let indent=Math.Imin(w/3,12*(current.depth as int64));
-        let room=w-indent;
-        var parent=pageId;var parentClass="panel";
-        if(current.parent>=0){parent=items.Get(current.parent).id;parentClass="group";}
-        var height:int64=26;var minWidth=room;
-        if(kind=="group"){height=28;}
-        if(kind=="divider"){height=9;}
-        if(kind=="metric" || kind=="button"){
-            while(last<items.Len() && items.Get(last).kind==kind && items.Get(last).parent==current.parent){last+=1;}
-            minWidth=Math.Imin(142,room);height=34;
-            if(kind=="metric"){height=60;}
-        }
-        // Only homogeneous runs form tracks. Section headings, captions and
-        // dividers keep the full line even when a project fixes its grid.
-        var tracks:int64=0;
-        if(kind=="metric" || kind=="button"){tracks=columns;}
-        let useSpans=theme.hasSpans && (kind=="metric" || kind=="button");
-        var ok=false;
-        if(useSpans){
-            var classes=kind;if(kind=="button"){classes="button extension";}
-            var k=i;
-            while(k<last){
-                css.ResolveBox(theme,p.paint,"panel",p.boxWidth,p.boxHeight,parent,parentClass,items.Get(k).id,classes,false,false,false,false);
-                p.spans.Set(k,p.paint.columnSpan);
-                k+=1;
-            }
-            ok=grid.FitSpans(p.cards,pad+indent,y,room,minWidth,height,columnGap,gap,last-i,tracks,p.spans,i);
-        }else{
-            ok=grid.FitColumns(p.cards,pad+indent,y,room,minWidth,height,columnGap,gap,last-i,tracks);
-        }
-        if(!ok){Panic("Invalid extension grid");}
-        if(kind=="metric"){p.metricColumns=Math.Imax(p.metricColumns,p.cards.columns);}
-        if(kind=="button"){p.buttonColumns=Math.Imax(p.buttonColumns,p.cards.columns);}
-        var j=i;
-        while(j<last){
-            let s=p.slots.Get(j);let rect=grid.Card(p.cards,j-i);
-            s.x=rect.x;s.y=rect.y;s.w=rect.w;s.h=rect.h;
-            s.column=rect.column;s.row=firstRow+rect.row;s.span=rect.span;
-            if(useSpans && p.spans.Get(j)==0){p.fullRows+=1;}
-            else if(rect.span>1){p.spanning+=1;}
-            s.hit=p.prefix+ToString(p.epoch)+":"+items.Get(j).id;
-            j+=1;
-        }
-        p.visibleCount+=last-i;
-        firstRow+=p.cards.rows;y+=p.cards.height+gap;
-        if(kind=="group" && Folded(p,current.id)){last=current.subtreeEnd;}
-        i=last;
-    }
-    p.width=w;p.content=y;p.padding=pad;p.gap=gap;p.columnGap=columnGap;p.columns=columns;
-}
-fn Scroll(p:View,delta:int64){
-    p.offset=Math.Imax(0,Math.Imin(p.content-p.visible,p.offset+delta));
-}
+fn Arrange(p:View,theme:css.Sheet,w:int64,pad:int64,gap:int64,columnGap:int64,columns:int64){p.Arrange(theme,w,pad,gap,columnGap,columns);}
+fn Scroll(p:View,delta:int64){p.Scroll(delta);}
 fn Reveal(p:View){
     if(p.focus<0){return;}
     let s=p.slots.Get(p.focus);
     if(s.y<p.offset){Scroll(p,s.y-p.offset-3);}
     else if(s.y+s.h>p.offset+p.visible){Scroll(p,s.y+s.h-p.offset-p.visible+3);}
 }
-fn Navigate(p:View,forward:bool){
-    let items=p.book.panels.Get(p.page).items;
-    var index=p.focus;var seen:int32=0;
-    while(seen<items.Len()){
-        if(forward){index+=1;if(index>=items.Len()){index=0;}}
-        else{index-=1;if(index<0){index=items.Len()-1;}}
-        let item=items.Get(index);
-        if(p.slots.Get(index).h>0 && (item.kind=="button" || item.kind=="group")){p.focus=index;Reveal(p);return;}
-        seen+=1;
-    }
-    var delta:int64=60;if(!forward){delta= -60;}Scroll(p,delta);
-}
+fn Navigate(p:View,forward:bool){p.Navigate(forward);}
 
 fn PageStep(p:View,delta:int32){
     let n=p.book.panels.Len();
@@ -283,126 +500,7 @@ pub fn Preview(p:View,v:gui.Ui,theme:css.Sheet,zh:bool,w:int64,h:int64){
     Render(p,v,theme,zh,true,false,w,0,h,true);
 }
 pub fn Pan(p:View,wheel:int64){Scroll(p,-42*wheel);}
-fn Render(p:View,v:gui.Ui,theme:css.Sheet,zh:bool,focused:bool,interactive:bool,w:int64,y:int64,h:int64,design:bool){
-    if(w<120 || h<66){return;}
-    let page=p.book.panels.Get(p.page);
-    let t=p.paint;
-    let spanChange=theme.hasSpans && (p.boxWidth!=w || p.boxHeight!=h || p.styleRevision!=theme.revision);
-    p.boxWidth=w;p.boxHeight=h;
-    css.ResolveBox(theme,t,"panel",w,h,"","",page.id,"panel",false,false,false,false);
-    let bg=t.bg;var fg=t.fg;
-    // Reserve five pixels at the right for the scroll indicator. The
-    // selection marker in the designer needs four on the opposite side.
-    let pad=Math.Imin(Math.Imin(48,w/5),Math.Imax(4,t.padding));
-    let gap=Math.Imin(36,t.rowGap);let columnGap=Math.Imin(36,t.columnGap);
-    let columns=t.columns;
-    let width=w-2*pad-5;
-    chrome.Paint(v,t,0,y,w,h,0x313131,false);
-    if(!design){gui.hit(v,p.prefix+"body",0,y,w,h);}
-    let pages=p.book.panels.Len();
-    var title=lang.Pick(zh,page.zh,page.en);
-    if(!p.usable){title=lang.Pick(zh,"面板配置无效","Invalid panel file");fg=0xffb075;}
-    var titleW=w-23;
-    if(!p.embedded && pages>1 && w>=160){
-        titleW-=100;
-        gui.label(v,w-73,y+6,42,ToString(p.page+1)+"/"+ToString(pages),fg,bg);
-        var x=w-102;
-        for k in 0..2{
-            var id="ext:prev";var arrow="‹";if(k==1){id="ext:next";arrow="›";x=w-32;}
-            let hover=interactive && chrome.Over(v,x,y+3,26,28);
-            var classes="button navigation previous";
-            if(k==1){classes="button navigation next";}
-            css.ResolveBox(theme,t,"panel",w,h,page.id,"panel","",classes,hover,false,false,false);
-            chrome.Paint(v,t,x,y+3,26,28,bg,false);
-            gui.label(v,x+9,y+5,14,arrow,t.fg,t.bg);if(!design){gui.hit(v,id,x,y+3,26,28);}
-        }
-    }
-    if(!p.embedded && !design && p.usable){
-        var bw:int64=78;var caption=lang.Pick(zh,"编辑面板","Design");
-        if(titleW<195){bw=30;caption="✎";}
-        titleW-=bw+5;
-        let left=titleW+15;
-        css.ResolveBox(theme,t,"panel",w,h,page.id,"panel","","button navigation design",interactive && chrome.Over(v,left,y+3,bw,28),false,false,false);
-        chrome.Paint(v,t,left,y+3,bw,28,bg,false);
-        gui.label(v,left+7,y+5,bw-9,caption,t.fg,t.bg);
-        gui.hit(v,"ext:design",left,y+3,bw,28);
-    }
-    if(titleW>0){gui.label(v,10,y+6,titleW,title,fg,bg);}
-    css.ResolveBox(theme,t,"panel",w,h,page.id,"panel","","divider",false,false,false,false);
-    gui.box(v,pad,y+35,w-2*pad,1,t.fg);
-    let top=y+37;let bottom=y+h;
-    let reflow=spanChange || p.width!=width || p.padding!=pad || p.gap!=gap || p.columnGap!=columnGap || p.columns!=columns;
-    let changed=reflow || p.visible!=h-37;
-    if(reflow){Arrange(p,theme,width,pad,gap,columnGap,columns);}
-    p.visible=h-37;Scroll(p,0);
-    if(changed && focused){Reveal(p);}
-    gui.clip(v,0,top,w,bottom-top);
-    var i:int32=0;
-    while(i<page.items.Len()){
-        let item=page.items.Get(i);let s=p.slots.Get(i);let at=top+s.y-p.offset;
-        i+=1;
-        if(s.h<=0 || at+s.h<=top || at>=bottom){continue;}
-        if(design){
-            let from=Math.Imax(top,at);let until=Math.Imin(bottom,at+s.h);
-            gui.hit(v,"pd:preview:"+ToString(i-1),s.x,from,s.w,until-from);
-            if(i-1==p.focus){gui.box(v,s.x-4,from,3,until-from,0x55afff);}
-        }
-        let name=lang.Pick(zh,item.zh,item.en);
-        let command=item.kind=="button";
-        var classes=item.kind;if(command){classes="button extension";}
-        let start=Math.Imax(top,at);let end=Math.Imin(bottom,at+s.h);
-        let hover=interactive && chrome.Over(v,s.x,start,s.w,end-start);
-        let selected=focused && p.focus==i-1;
-        var parent=page.id;var parentClass="panel";
-        if(item.parent>=0){
-            parent=page.items.Get(item.parent).id;parentClass="group";
-            gui.box(v,s.x-7,at-gap,1,s.h+gap,0x53565a);
-        }
-        css.ResolveBox(theme,t,"panel",w,h,parent,parentClass,item.id,classes,hover,false,selected,command && !p.usable);
-        if(item.kind=="group"){
-            chrome.Paint(v,t,s.x,at,s.w,s.h,bg,false);
-            let ax=s.x+8;let ay=at+13;
-            if(Folded(p,item.id)){
-                for j in 0..5{gui.box(v,ax+j,ay-4+j,1,9-j*2,t.fg);}
-            }else{
-                for j in 0..5{gui.box(v,ax-2+j,ay-2+j,9-j*2,1,t.fg);}
-            }
-            gui.label(v,s.x+22,at+2,s.w-25,name,t.fg,t.bg);
-            if(!design && end>start){gui.hit(v,s.hit,s.x,start,s.w,end-start);}
-            continue;
-        }
-        if(item.kind=="divider"){
-            let cut=Math.Imin(s.w/4,t.margin);
-            gui.box(v,s.x+cut,at+4,s.w-2*cut,1,t.fg);continue;
-        }
-        // Keep pointer targets independent of :hover margins. Never shrink
-        // a button below one line or a metric below two lines.
-        let margin=Math.Imin(4,t.margin);
-        let inset=Math.Imin(s.w/4,Math.Imax(4,margin+Math.Imax(t.padding,t.borderWidth+2)));
-        if(command || item.kind=="metric"){
-            chrome.Paint(v,t,s.x+margin,at+margin,s.w-2*margin,s.h-2*margin,bg,false);
-        }
-        if(command){
-            gui.label(v,s.x+inset,at+5,s.w-2*inset,name,t.fg,t.bg);
-            if(p.usable && !design){
-                if(end>start){gui.hit(v,s.hit,s.x,start,s.w,end-start);}
-            }
-        }else if(item.kind=="metric"){
-            let surface=t.bg;let ink=t.fg;
-            css.ResolveBox(theme,t,"panel",w,h,parent,parentClass,item.id,"caption",hover,false,selected,false);
-            gui.label(v,s.x+inset,at+5,s.w-2*inset,name,t.fg,surface);
-            gui.label(v,s.x+inset,at+29,s.w-2*inset,Metric(p.info,item.value,zh),ink,surface);
-        }else{
-            gui.label(v,s.x+inset,at+1,s.w-2*inset,name,t.fg,bg);
-        }
-    }
-    gui.clip(v,0,0,0,0);
-    if(p.content>p.visible){
-        let len=Math.Imax(12,p.visible*p.visible/p.content);
-        let bar=top+(p.visible-len)*p.offset/(p.content-p.visible);
-        gui.box(v,w-6,bar,3,len,0x888888);
-    }
-}
+fn Render(p:View,v:gui.Ui,theme:css.Sheet,zh:bool,focused:bool,interactive:bool,w:int64,y:int64,h:int64,design:bool){p.Render(v,theme,zh,focused,interactive,w,y,h,design);}
 // Snapshots are built only on demand for F8 and recorded acceptance frames.
 pub fn Diagnostics(p:View)->json{
     let o=Json.Object();
@@ -441,55 +539,4 @@ pub fn Handles(v:gui.Ui,focused:bool)->bool{
 }
 // The host checks the file revision before activation. Epochs also reject
 // stale geometry between page switches. Tab keys wrap within active controls.
-pub fn Event(p:View,v:gui.Ui,shift:bool)->string{
-    if(v.wheel!=0){p.focus= -1;Scroll(p,-42*v.wheel);return "";}
-    if((v.key==37 || v.key==39) && p.focus>=0){
-        let current=p.book.panels.Get(p.page).items.Get(p.focus);
-        if(v.key==37){
-            if(current.kind=="group" && !Folded(p,current.id)){Fold(p,p.focus,true);return "";}
-            if(current.parent>=0){p.focus=current.parent;Reveal(p);return "";}
-        }else if(current.kind=="group"){
-            if(Folded(p,current.id)){Fold(p,p.focus,false);}
-            else{
-                let items=p.book.panels.Get(p.page).items;
-                var child=p.focus+1;
-                while(child<current.subtreeEnd){
-                    let kind=items.Get(child).kind;
-                    if(p.slots.Get(child).h>0 && (kind=="button" || kind=="group")){p.focus=child;Reveal(p);break;}
-                    child+=1;
-                }
-            }
-            return "";
-        }
-    }
-    if(p.embedded && (v.key==37 || v.key==39)){return "";}
-    if((v.key==513 && v.target=="ext:prev") || v.key==37){PageStep(p,-1);return "";}
-    if((v.key==513 && v.target=="ext:next") || v.key==39){PageStep(p,1);return "";}
-    if(v.key>=33 && v.key<=36){
-        p.focus= -1;
-        if(v.key==33){Scroll(p,-p.visible);}
-        if(v.key==34){Scroll(p,p.visible);}
-        if(v.key==35){Scroll(p,p.content);}
-        if(v.key==36){p.offset=0;}
-        return "";
-    }
-    if(v.key==38 || v.key==40 || v.key==9){Navigate(p,v.key==40 || (v.key==9 && !shift));return "";}
-    if(!p.usable){return "";}
-    let items=p.book.panels.Get(p.page).items;
-    if(v.key==513){
-        if(!v.target.StartsWith(p.prefix+ToString(p.epoch)+":")){return "";}
-        p.focus= -1;
-        var i:int32=0;
-        while(i<items.Len()){
-            if(v.target==p.slots.Get(i).hit && (items.Get(i).kind=="button" || items.Get(i).kind=="group")){p.focus=i;break;}
-            i+=1;
-        }
-    }
-    if(p.focus<0 || (v.key!=513 && v.key!=13 && v.key!=32)){return "";}
-    let target=items.Get(p.focus);
-    if(target.kind=="group"){Fold(p,p.focus,!Folded(p,target.id));return "";}
-    if(target.kind!="button" || p.slots.Get(p.focus).h<=0){return "";}
-    let action=target.value;
-    if(!p.embedded && action.StartsWith("panel:")){Choose(p,action.Substr(6,action.Len()-6));return "";}
-    return action;
-}
+pub fn Event(p:View,v:gui.Ui,shift:bool)->string{return p.Event(v,shift);}

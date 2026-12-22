@@ -22,6 +22,7 @@ import "../render/Raster.wang" as raster;
 import "../ui/Batch.wang" as batch;
 import "../ui/Event.wang" as event;
 import "../ui/Text.wang" as text;
+import "../ui/FontHotLoader.wang" as fonts;
 import "SceneIo.wang" as io;
 import "SceneIoYaml.wang" as sy;
 import "Layout.wang" as layout;
@@ -32,7 +33,6 @@ import "../camera/VirtualCamera.wang" as vcam;
 import "../camera/CameraComponent.wang" as ccam;
 import "../render/Post.wang" as post;
 import "../render/AutoGi.wang" as autogi;
-import stopwatch;
 
 @Version("1")
 
@@ -40,7 +40,20 @@ import stopwatch;
 // state
 // ---------------------------------------------------------------------------
 
+pub class EditorTextLayer {
+    text: string;
+    x: int64;
+    y: int64;
+    size: int64;
+    maxWidth: int64;
+    rgb: int64;
+}
+
+class GiBinding { owner: Rc<autogi.AutoGiVolume>; }
+
 pub class EditorState {
+    font_owner: Rc<fonts.FontStore>;
+    gi_binding: GiBinding;
     doc: io.Doc;
     selected: int64;
     mode: string;
@@ -59,9 +72,208 @@ pub class EditorState {
     gizmo_mode: string;
     components: component.ComponentRegistry;
     post_on: bool;
+    fonts: fonts.FontStore;
+    locale: string;
+    text_layers: List<EditorTextLayer>;
     gi_on: bool;
     gi_volume: autogi.AutoGiVolume;
     gi_t: float64;
+
+    pub fn SelectChanged(id: int64) {
+        self.selected = id;
+        self.MarkDirty();
+    }
+
+    fn TogglePost() { self.post_on = !self.post_on; }
+    fn FocusPanel(name: string) { self.active_panel = name; }
+    fn PanelsReady() { self.panel_dirty = false; }
+
+    fn BakeGi(cfg: autogi.AutoGiConfig) -> autogi.AutoGiVolume {
+        let v = autogi.AutoGiBake(self.doc.sc, cfg);
+        if (!v.ok) { return v; }
+        self.gi_binding = new GiBinding { owner: Rc.New(v) };
+        self.gi_volume = self.gi_binding.owner.Get();
+        self.gi_on = true;
+        self.panel_dirty = true;
+        return self.gi_binding.owner.Get();
+    }
+
+    fn DisableGi() {
+        self.gi_on = false;
+        self.panel_dirty = true;
+    }
+
+    fn SetGiTime(t: float64) -> bool {
+        if (!(t >= 0.0 && t <= 1.0)) { return false; }
+        self.gi_t = t;
+        self.panel_dirty = true;
+        return true;
+    }
+
+    fn SetLocale(locale: string) -> bool {
+        let code = fonts.FontStoreLocale(locale);
+        if (code == "") { return false; }
+        self.locale = code;
+        return true;
+    }
+
+    fn AddText(text: string, x: int64, y: int64, size: int64,
+        maxWidth: int64, rgb: int64) -> int64 {
+        if (text == "" || size < 4 || size > 512 || maxWidth < 0) { return -1; }
+        self.text_layers.Push(new EditorTextLayer {
+            text: text, x: x, y: y, size: size, maxWidth: maxWidth, rgb: rgb,
+        });
+        return (self.text_layers.Len() - 1) as int64;
+    }
+
+    fn ClearText() {
+        self.text_layers.Clear();
+    }
+
+    fn Log(msg: string) {
+        self.logs.Push(msg);
+        while (self.logs.Len() > 24) {
+            self.logs.Remove(0 as int32);
+        }
+        self.panel_dirty = true;
+    }
+
+    fn MarkDirty() {
+        self.dirty = true;
+        self.panel_dirty = true;
+    }
+
+    fn Move(dx: float64, dy: float64, dz: float64) {
+        let idx = SelectedIndex(self);
+        if (idx < 0) {
+            EditorLog(self, "move: nothing selected");
+            return;
+        }
+        let e = self.doc.sc.entities.Get(idx as int32);
+        history.HistoryPush(self.history, history.HistoryEntry(e.id, self.selected, e.transform));
+        var nx = e.transform.position.x + dx;
+        var ny = e.transform.position.y + dy;
+        var nz = e.transform.position.z + dz;
+        if (self.snap) {
+            nx = SnapOne(nx, self.snap_step);
+            ny = SnapOne(ny, self.snap_step);
+            nz = SnapOne(nz, self.snap_step);
+        }
+        e.transform.position = bmath.V3(nx, ny, nz);
+        SyncEntityCamera(self, e);
+        MarkDirty(self);
+    }
+
+    fn SetColor(r: int64, g: int64, b: int64) {
+        let idx = SelectedIndex(self);
+        if (idx < 0) {
+            EditorLog(self, "color: nothing selected");
+            return;
+        }
+        let e = self.doc.sc.entities.Get(idx as int32);
+        history.HistoryPush(self.history, history.EntityEntry(e, self.selected));
+        e.material.albedo = io.IoPack(r, g, b);
+        MarkDirty(self);
+        EditorLog(self, "color set " + e.name);
+    }
+
+    fn TogglePlay() {
+        if (self.mode == "play") {
+            // exiting Play: restore the captured baseline bitwise, report diffs
+            let diffs = playback.PlaybackDiff(self.doc, self.playback);
+            playback.PlaybackRestore(self.doc, self.playback);
+            var index: int32 = 0;
+            while (index < self.doc.sc.entities.Len()) {
+                SyncEntityCamera(self, self.doc.sc.entities.Get(index));
+                index += 1;
+            }
+            self.mode = "edit";
+            if (diffs.Len() > 0) {
+                EditorLog(self, "exit Play: rolled back " + IntText(diffs.Len()) + " Change(s)");
+                var j: int64 = 0;
+                while (j < diffs.Len()) {
+                    EditorLog(self, "  " + diffs.Get(j as int32));
+                    j += 1;
+                }
+            } else {
+                EditorLog(self, "mode -> edit");
+            }
+        } else {
+            self.playback = playback.PlaybackCapture(self.doc);
+            self.mode = "play";
+            EditorLog(self, "mode -> Play (baseline captured)");
+        }
+        MarkDirty(self);
+    }
+
+    fn ToggleSnap() {
+        self.snap = !self.snap;
+        MarkDirty(self);
+        if (self.snap) {
+            EditorLog(self, "snap on 0.5");
+        } else {
+            EditorLog(self, "snap off");
+        }
+    }
+
+    fn SetGizmoMode(mode: string) {
+        if (mode == "translate" || mode == "rotate" || mode == "scale") {
+            self.gizmo_mode = mode;
+            MarkDirty(self);
+            EditorLog(self, "gizmo -> " + mode);
+        }
+    }
+
+    fn DragGizmo(dx: float64, dy: float64, dz: float64) {
+        let idx = SelectedIndex(self);
+        if (idx < 0) {
+            EditorLog(self, "gizmo: nothing selected");
+            return;
+        }
+        let e = self.doc.sc.entities.Get(idx as int32);
+
+        if (self.gizmo_mode == "translate") {
+            EditorMove(self, dx, dy, dz);
+            return;
+        }
+
+        history.HistoryPush(self.history, history.HistoryEntry(e.id, self.selected, e.transform));
+        if (self.gizmo_mode == "rotate") {
+            e.transform.rotation = bmath.V3(
+                e.transform.rotation.x + dx,
+                e.transform.rotation.y + dy,
+                e.transform.rotation.z + dz);
+        } else {
+            e.transform.scale = bmath.V3(
+                e.transform.scale.x * (1.0 + dx),
+                e.transform.scale.y * (1.0 + dy),
+                e.transform.scale.z * (1.0 + dz));
+        }
+        MarkDirty(self);
+    }
+
+    fn Save(path: string) -> int64 {
+        let n = sy.DocSaveAny(self.doc, path);
+        self.dirty = false;
+        EditorLog(self, "saved " + path + " (" + IntText(n) + " chars)");
+        return n;
+    }
+
+    fn Load(path: string) {
+        self.doc = sy.DocLoadAny(path);
+        self.history = history.HistoryNew(self.history.depth);
+        self.components = component.RegNew();
+        self.SelectChanged(-1);
+        EditorLog(self, "loaded " + path);
+    }
+
+    fn LoadText(text: string) {
+        self.doc = sy.DocFromAnyText(text);
+        self.history = history.HistoryNew(self.history.depth);
+        self.components = component.RegNew();
+        self.SelectChanged(-1);
+        EditorLog(self, "scene text applied");
+    }
 }
 
 pub class EditorStats {
@@ -169,7 +381,11 @@ pub fn EditorNew(w: int64, h: int64) -> EditorState {
     var logs: List<string> = List.New();
     logs.Push("editor ready");
 
+    let store = fonts.FontStoreNew();
+    let gi = new GiBinding { owner: Rc.New(autogi.AutoGiNone()) };
     return new EditorState {
+        font_owner: Rc.New(store),
+        gi_binding: gi,
         doc: d,
         selected: -1,
         mode: "edit",
@@ -188,24 +404,26 @@ pub fn EditorNew(w: int64, h: int64) -> EditorState {
         gizmo_mode: "translate",
         components: component.RegNew(),
         post_on: false,
+        fonts: store,
+        locale: "en-us",
+        text_layers: List.New(),
         gi_on: false,
-        gi_volume: autogi.AutoGiNone(),
+        gi_volume: gi.owner.Get(),
         gi_t: 0.0,
     };
 }
 
 // ---------------------------------------------------------------------------
-// logging / dirty bookkeeping
+// dynamic font / localized text host wiring (opt-in overlays)
 // ---------------------------------------------------------------------------
+
+pub fn EditorFontStore(st: EditorState) -> fonts.FontStore {
+    return st.font_owner.Get();
+}
 
 // Optional AutoGi viewport shading. Default stays off.
 pub fn EditorBakeGi(st: EditorState, cfg: autogi.AutoGiConfig) -> autogi.AutoGiVolume {
-    let v = autogi.AutoGiBake(st.doc.sc, cfg);
-    if (!v.ok) { return v; }
-    st.gi_volume = v;
-    st.gi_on = true;
-    st.panel_dirty = true;
-    return v;
+    return st.BakeGi(cfg);
 }
 
 pub fn EditorEnableGi(st: EditorState, cfg: autogi.AutoGiConfig) -> bool {
@@ -214,8 +432,7 @@ pub fn EditorEnableGi(st: EditorState, cfg: autogi.AutoGiConfig) -> bool {
 }
 
 pub fn EditorDisableGi(st: EditorState) {
-    st.gi_on = false;
-    st.panel_dirty = true;
+    st.DisableGi();
 }
 
 pub fn EditorGiEnabled(st: EditorState) -> bool {
@@ -223,23 +440,65 @@ pub fn EditorGiEnabled(st: EditorState) -> bool {
 }
 
 pub fn EditorSetGiTime(st: EditorState, t: float64) -> bool {
-    if (!(t >= 0.0 && t <= 1.0)) { return false; }
-    st.gi_t = t;
-    st.panel_dirty = true;
-    return true;
+    return st.SetGiTime(t);
 }
 
-pub fn EditorLog(st: EditorState, msg: string) {
-    st.logs.Push(msg);
-    while (st.logs.Len() > 24) {
-        st.logs.Remove(0 as int32);
+pub fn EditorLoadFont(st: EditorState, key: string, path: string, revision: int64) -> fonts.FontLoadResult {
+    return fonts.FontStoreLoad(st.fonts, key, path, revision);
+}
+
+pub fn EditorLoadFontChecked(st: EditorState, key: string, path: string, revision: int64,
+    expectedChecksum: int64) -> fonts.FontLoadResult {
+    return fonts.FontStoreLoadChecked(st.fonts, key, path, revision, expectedChecksum);
+}
+
+pub fn EditorBindLocale(st: EditorState, locale: string, keys: List<string>) -> bool {
+    return fonts.FontStoreBind(st.fonts, locale, keys);
+}
+
+pub fn EditorSetLocale(st: EditorState, locale: string) -> bool {
+    return st.SetLocale(locale);
+}
+
+pub fn EditorLocale(st: EditorState) -> string {
+    return st.locale;
+}
+
+pub fn EditorAddText(st: EditorState, text: string, x: int64, y: int64, size: int64,
+    maxWidth: int64, rgb: int64) -> int64 {
+    return st.AddText(text, x, y, size, maxWidth, rgb);
+}
+
+pub fn EditorClearText(st: EditorState) {
+    st.ClearText();
+}
+
+pub fn EditorTextCount(st: EditorState) -> int64 {
+    return st.text_layers.Len() as int64;
+}
+
+pub fn EditorDrawTextLayers(st: EditorState, img: image.Image) -> int64 {
+    var drawn: int64 = 0;
+    var i: int32 = 0;
+    while (i < st.text_layers.Len()) {
+        let layer = st.text_layers.Get(i);
+        drawn += fonts.FontStoreDrawText(st.fonts, st.locale, layer.text,
+            layer.size, img, layer.x, layer.y, layer.maxWidth, layer.rgb);
+        i += 1;
     }
-    st.panel_dirty = true;
+    return drawn;
+}
+
+// ---------------------------------------------------------------------------
+// logging / dirty bookkeeping
+// ---------------------------------------------------------------------------
+
+pub fn EditorLog(st: EditorState, msg: string) {
+    st.Log(msg);
 }
 
 fn MarkDirty(st: EditorState) {
-    st.dirty = true;
-    st.panel_dirty = true;
+    st.MarkDirty();
 }
 
 // ---------------------------------------------------------------------------
@@ -254,8 +513,7 @@ pub fn EditorSelect(st: EditorState, id: int64) {
     let idx = io.DocFind(st.doc, id);
     if (idx >= 0) {
         history.HistoryPush(st.history, history.HistorySelectionEntry(st.selected));
-        st.selected = id;
-        MarkDirty(st);
+        st.SelectChanged(id);
         let e = st.doc.sc.entities.Get(idx as int32);
         SyncEntityCamera(st, e);
         EditorLog(st, "select " + e.name);
@@ -321,24 +579,7 @@ fn SnapOne(v: float64, step: float64) -> float64 {
 }
 
 pub fn EditorMove(st: EditorState, dx: float64, dy: float64, dz: float64) {
-    let idx = SelectedIndex(st);
-    if (idx < 0) {
-        EditorLog(st, "move: nothing selected");
-        return;
-    }
-    let e = st.doc.sc.entities.Get(idx as int32);
-    history.HistoryPush(st.history, history.HistoryEntry(e.id, st.selected, e.transform));
-    var nx = e.transform.position.x + dx;
-    var ny = e.transform.position.y + dy;
-    var nz = e.transform.position.z + dz;
-    if (st.snap) {
-        nx = SnapOne(nx, st.snap_step);
-        ny = SnapOne(ny, st.snap_step);
-        nz = SnapOne(nz, st.snap_step);
-    }
-    e.transform.position = bmath.V3(nx, ny, nz);
-    SyncEntityCamera(st, e);
-    MarkDirty(st);
+    st.Move(dx, dy, dz);
 }
 
 pub fn EditorDeleteSelected(st: EditorState) {
@@ -353,8 +594,7 @@ pub fn EditorDeleteSelected(st: EditorState) {
     entry.structural = "entity";
     SwapStructure(st, entry);
     history.HistoryPush(st.history, entry);
-    st.selected = -1;
-    MarkDirty(st);
+    st.SelectChanged(-1);
     EditorLog(st, "delete " + e.name);
 }
 
@@ -378,8 +618,7 @@ fn InsertNew(st: EditorState, e: scene.Entity) {
     entry.structural = "entity";
     history.HistoryPush(st.history, entry);
     scene.SceneAdd(st.doc.sc, e);
-    st.selected = e.id;
-    MarkDirty(st);
+    st.SelectChanged(e.id);
 }
 
 pub fn EditorAddCube(st: EditorState) -> int64 {
@@ -404,9 +643,10 @@ pub fn EditorDuplicate(st: EditorState) -> int64 {
     let src = st.doc.sc.entities.Get(idx as int32);
     let id = NextId(st);
     let m = src.material;
-    let mat = new scene.Material {
-        albedo: m.albedo, emissive: m.emissive, roughness: m.roughness, alpha: m.alpha, texture: m.texture,
-    };
+    let mat = scene.MatTextured(m.albedo, m.texture);
+    mat.emissive = m.emissive;
+    mat.roughness = m.roughness;
+    mat.alpha = m.alpha;
     let e = scene.EntityNew(id, src.name + "_" + ToString(id), src.mesh, mat);
     e.visible = src.visible;
     let t = src.transform;
@@ -427,45 +667,11 @@ pub fn EditorDuplicate(st: EditorState) -> int64 {
 }
 
 pub fn EditorSetColor(st: EditorState, r: int64, g: int64, b: int64) {
-    let idx = SelectedIndex(st);
-    if (idx < 0) {
-        EditorLog(st, "color: nothing selected");
-        return;
-    }
-    let e = st.doc.sc.entities.Get(idx as int32);
-    history.HistoryPush(st.history, history.EntityEntry(e, st.selected));
-    e.material.albedo = io.IoPack(r, g, b);
-    MarkDirty(st);
-    EditorLog(st, "color set " + e.name);
+    st.SetColor(r, g, b);
 }
 
 pub fn EditorTogglePlay(st: EditorState) {
-    if (st.mode == "play") {
-        // exiting Play: restore the captured baseline bitwise, report diffs
-        let diffs = playback.PlaybackDiff(st.doc, st.playback);
-        playback.PlaybackRestore(st.doc, st.playback);
-        var index: int32 = 0;
-        while (index < st.doc.sc.entities.Len()) {
-            SyncEntityCamera(st, st.doc.sc.entities.Get(index));
-            index += 1;
-        }
-        st.mode = "edit";
-        if (diffs.Len() > 0) {
-            EditorLog(st, "exit Play: rolled back " + IntText(diffs.Len()) + " Change(s)");
-            var j: int64 = 0;
-            while (j < diffs.Len()) {
-                EditorLog(st, "  " + diffs.Get(j as int32));
-                j += 1;
-            }
-        } else {
-            EditorLog(st, "mode -> edit");
-        }
-    } else {
-        st.playback = playback.PlaybackCapture(st.doc);
-        st.mode = "play";
-        EditorLog(st, "mode -> Play (baseline captured)");
-    }
-    MarkDirty(st);
+    st.TogglePlay();
 }
 
 pub fn EditorStep(st: EditorState) {
@@ -478,13 +684,7 @@ pub fn EditorStep(st: EditorState) {
 }
 
 pub fn EditorToggleSnap(st: EditorState) {
-    st.snap = !st.snap;
-    MarkDirty(st);
-    if (st.snap) {
-        EditorLog(st, "snap on 0.5");
-    } else {
-        EditorLog(st, "snap off");
-    }
+    st.ToggleSnap();
 }
 
 // ---------------------------------------------------------------------------
@@ -492,57 +692,108 @@ pub fn EditorToggleSnap(st: EditorState) {
 // ---------------------------------------------------------------------------
 
 // Preserve order on both lists, including when the last id has been reused.
-fn SwapStructure(st: EditorState, e: history.HistoryEntry) {
-    let r = st.components;
-    let entities = st.doc.sc.entities;
-    if (e.structural == "prefab") {
-        // A single append operation. Subsequent edits have already been
-        // unwound when we reach this entry. Reverse twice to preserve order.
-        if (e.detached.Len() == 0) {
-            while (entities.Len() > e.entity_slot) {
-                let tail = entities.Len() - 1;
-                e.detached.Push(entities.Remove(tail as int32));
+// Undo/redo exchange references for one edit only. No mesh, texture or
+// component is cloned and no back reference is retained by either stack.
+class HistoryExchange {
+    state: Rc<EditorState>;
+    entry: Rc<history.HistoryEntry>;
+
+    fn SwapStructure() {
+        let st = self.state.Get();
+        let e = self.entry.Get();
+        let r = st.components;
+        let entities = st.doc.sc.entities;
+        if (e.structural == "prefab") {
+            // A single append operation. Subsequent edits have already been
+            // unwound when we reach this entry. Reverse twice to preserve order.
+            if (e.detached.Len() == 0) {
+                while (entities.Len() > e.entity_slot) {
+                    let tail = entities.Len() - 1;
+                    e.detached.Push(entities.Remove(tail as int32));
+                }
+            } else {
+                while (e.detached.Len() > 0) {
+                    let tail = e.detached.Len() - 1;
+                    scene.SceneAdd(st.doc.sc, e.detached.Remove(tail as int32));
+                }
             }
-        } else {
-            while (e.detached.Len() > 0) {
-                let tail = e.detached.Len() - 1;
-                entities.Push(e.detached.Remove(tail as int32));
+            return;
+        }
+        if (e.structural == "entity") {
+            if (e.detached.Len() == 0) {
+                let pos = io.DocFind(st.doc, e.id);
+                if (pos < 0) { return; }
+                e.entity_slot = pos;
+                e.detached.Push(entities.Remove(pos as int32));
+            } else {
+                let obj = e.detached.Remove(0);
+                var j = entities.Len();
+                scene.SceneAdd(st.doc.sc, obj);
+                while (j > e.entity_slot) {
+                    entities.Set(j as int32, entities.Get((j - 1) as int32));
+                    j -= 1;
+                }
+                entities.Set(j as int32, obj);
             }
         }
-        return;
-    }
-    if (e.structural == "entity") {
-        if (e.detached.Len() == 0) {
-            let pos = io.DocFind(st.doc, e.id);
-            if (pos < 0) { return; }
-            e.entity_slot = pos;
-            e.detached.Push(entities.Remove(pos as int32));
+        if (e.camera.Len() == 0) {
+            e.camera_slot = component.RegFind(r, e.id, "camera");
+            if (e.camera_slot >= 0) {
+                e.camera.Push(component.RegAt(r, e.camera_slot));
+                component.RegDetach(r, e.id, "camera");
+            }
         } else {
-            let obj = e.detached.Remove(0);
-            var j = entities.Len();
-            entities.Push(obj);
-            while (j > e.entity_slot) {
-                entities.Set(j as int32, entities.Get((j - 1) as int32));
+            let cam = e.camera.Remove(0);
+            var j = component.RegAttach(r, cam);
+            while (j > e.camera_slot) {
+                r.items.Set(j as int32, r.items.Get((j - 1) as int32));
                 j -= 1;
             }
-            entities.Set(j as int32, obj);
+            r.items.Set(j as int32, cam);
         }
     }
-    if (e.camera.Len() == 0) {
-        e.camera_slot = component.RegFind(r, e.id, "camera");
-        if (e.camera_slot >= 0) {
-            e.camera.Push(component.RegAt(r, e.camera_slot));
-            component.RegDetach(r, e.id, "camera");
+
+    fn ApplyEntry() {
+        let st = self.state.Get();
+        let e = self.entry.Get();
+        if (e.structural != "") {
+            self.SwapStructure();
+        } else if (e.id >= 0) {
+            let idx = io.DocFind(st.doc, e.id);
+            if (idx >= 0) {
+                let ent = st.doc.sc.entities.Get(idx as int32);
+                // Undo and redo transfer this same entry between stacks. Exchange
+                // values so the destination stack holds the inverse operation.
+                let t = ent.transform;
+                let pos = t.position;
+                let rot = t.rotation;
+                let scale = t.scale;
+                if (e.properties) {
+                    let visible = ent.visible;
+                    let color = ent.material.albedo;
+                    ent.visible = e.visible;
+                    ent.material.albedo = e.albedo;
+                    e.visible = visible;
+                    e.albedo = color;
+                }
+                ent.transform.position = bmath.V3(e.px, e.py, e.pz);
+                ent.transform.rotation = bmath.V3(e.rx, e.ry, e.rz);
+                ent.transform.scale = bmath.V3(e.sx, e.sy, e.sz);
+                e.px = pos.x; e.py = pos.y; e.pz = pos.z;
+                e.rx = rot.x; e.ry = rot.y; e.rz = rot.z;
+                e.sx = scale.x; e.sy = scale.y; e.sz = scale.z;
+                SyncEntityCamera(st, ent);
+            }
         }
-    } else {
-        let cam = e.camera.Remove(0);
-        var j = component.RegAttach(r, cam);
-        while (j > e.camera_slot) {
-            r.items.Set(j as int32, r.items.Get((j - 1) as int32));
-            j -= 1;
-        }
-        r.items.Set(j as int32, cam);
+        let before = st.selected;
+        st.selected = e.selected;
+        e.selected = before;
     }
+}
+
+fn SwapStructure(st: EditorState, e: history.HistoryEntry) {
+    let change = new HistoryExchange { state: Rc.New(st), entry: Rc.New(e) };
+    change.SwapStructure();
 }
 
 pub fn EditorToggleCamera(st: EditorState) {
@@ -559,38 +810,8 @@ pub fn EditorToggleCamera(st: EditorState) {
 }
 
 fn ApplyEntry(st: EditorState, e: history.HistoryEntry) {
-    if (e.structural != "") {
-        SwapStructure(st, e);
-    } else if (e.id >= 0) {
-        let idx = io.DocFind(st.doc, e.id);
-        if (idx >= 0) {
-            let ent = st.doc.sc.entities.Get(idx as int32);
-            // Undo and redo transfer this same entry between stacks. Exchange
-            // values so the destination stack holds the inverse operation.
-            let t = ent.transform;
-            let pos = t.position;
-            let rot = t.rotation;
-            let scale = t.scale;
-            if (e.properties) {
-                let visible = ent.visible;
-                let color = ent.material.albedo;
-                ent.visible = e.visible;
-                ent.material.albedo = e.albedo;
-                e.visible = visible;
-                e.albedo = color;
-            }
-            ent.transform.position = bmath.V3(e.px, e.py, e.pz);
-            ent.transform.rotation = bmath.V3(e.rx, e.ry, e.rz);
-            ent.transform.scale = bmath.V3(e.sx, e.sy, e.sz);
-            e.px = pos.x; e.py = pos.y; e.pz = pos.z;
-            e.rx = rot.x; e.ry = rot.y; e.rz = rot.z;
-            e.sx = scale.x; e.sy = scale.y; e.sz = scale.z;
-            SyncEntityCamera(st, ent);
-        }
-    }
-    let before = st.selected;
-    st.selected = e.selected;
-    e.selected = before;
+    let change = new HistoryExchange { state: Rc.New(st), entry: Rc.New(e) };
+    change.ApplyEntry();
 }
 
 pub fn EditorUndo(st: EditorState) -> bool {
@@ -626,66 +847,25 @@ pub fn EditorGizmoMode(st: EditorState) -> string {
 }
 
 pub fn EditorSetGizmoMode(st: EditorState, mode: string) {
-    if (mode == "translate" || mode == "rotate" || mode == "scale") {
-        st.gizmo_mode = mode;
-        MarkDirty(st);
-        EditorLog(st, "gizmo -> " + mode);
-    }
+    st.SetGizmoMode(mode);
 }
 
 // Apply a gizmo drag delta. Translate snaps to the 0.5 grid; Rotate adds euler
 // deltas (radians); Scale multiplies component-wise.
 pub fn EditorDragGizmo(st: EditorState, dx: float64, dy: float64, dz: float64) {
-    let idx = SelectedIndex(st);
-    if (idx < 0) {
-        EditorLog(st, "gizmo: nothing selected");
-        return;
-    }
-    let e = st.doc.sc.entities.Get(idx as int32);
-
-    if (st.gizmo_mode == "translate") {
-        EditorMove(st, dx, dy, dz);
-        return;
-    }
-
-    history.HistoryPush(st.history, history.HistoryEntry(e.id, st.selected, e.transform));
-    if (st.gizmo_mode == "rotate") {
-        e.transform.rotation = bmath.V3(
-            e.transform.rotation.x + dx,
-            e.transform.rotation.y + dy,
-            e.transform.rotation.z + dz);
-    } else {
-        e.transform.scale = bmath.V3(
-            e.transform.scale.x * (1.0 + dx),
-            e.transform.scale.y * (1.0 + dy),
-            e.transform.scale.z * (1.0 + dz));
-    }
-    MarkDirty(st);
+    st.DragGizmo(dx, dy, dz);
 }
 
 pub fn EditorSave(st: EditorState, path: string) -> int64 {
-    let n = sy.DocSaveAny(st.doc, path);
-    st.dirty = false;
-    EditorLog(st, "saved " + path + " (" + IntText(n) + " chars)");
-    return n;
+    return st.Save(path);
 }
 
 pub fn EditorLoad(st: EditorState, path: string) {
-    st.doc = sy.DocLoadAny(path);
-    st.history = history.HistoryNew(st.history.depth);
-    st.components = component.RegNew();
-    st.selected = -1;
-    MarkDirty(st);
-    EditorLog(st, "loaded " + path);
+    st.Load(path);
 }
 
 pub fn EditorLoadText(st: EditorState, text: string) {
-    st.doc = sy.DocFromAnyText(text);
-    st.history = history.HistoryNew(st.history.depth);
-    st.components = component.RegNew();
-    st.selected = -1;
-    MarkDirty(st);
-    EditorLog(st, "scene text applied");
+    st.LoadText(text);
 }
 
 // ---------------------------------------------------------------------------
@@ -780,7 +960,7 @@ pub fn EditorKey(st: EditorState, key: string) -> string {
         EditorToggleSnap(st);
         return "toggle snap";
     } else if (key == "p") {
-        st.post_on = !st.post_on;
+        st.TogglePost();
         MarkDirty(st);
         if (st.post_on) { return "post on"; }
         return "post off";
@@ -814,13 +994,13 @@ pub fn EditorKey(st: EditorState, key: string) -> string {
     } else if (key == "tab") {
         // cycle panel focus: viewport -> hierarchy -> inspector -> console
         if (st.active_panel == "viewport") {
-            st.active_panel = "hierarchy";
+            st.FocusPanel("hierarchy");
         } else if (st.active_panel == "hierarchy") {
-            st.active_panel = "inspector";
+            st.FocusPanel("inspector");
         } else if (st.active_panel == "inspector") {
-            st.active_panel = "console";
+            st.FocusPanel("console");
         } else {
-            st.active_panel = "viewport";
+            st.FocusPanel("viewport");
         }
         MarkDirty(st);
         return "panel -> " + st.active_panel;
@@ -1073,7 +1253,7 @@ fn DrawPanels(st: EditorState, img: image.Image) -> [int64] {
         FeedProject(st, st.batch);
         FeedConsole(st, st.batch);
         calls = batch.BatchFlush(st.batch, img);
-        st.panel_dirty = false;
+        st.PanelsReady();
         rebuilt = 1;
     } else {
         calls = batch.BatchFlush(st.batch, img);
@@ -1093,7 +1273,7 @@ fn DrawPanels(st: EditorState, img: image.Image) -> [int64] {
 pub fn EditorRender(st: EditorState, frame: image.Image) -> EditorStats {
     // fixed step: simulation stays a pure (state, dt) function
     EditorTickComponents(st, 1.0 / 60.0);
-    let watch = stopwatch.start_new();
+    let frameStarted = Time.NowMs();
     let vrect = ViewportRect(st);
     let vw = vrect.w as int64;
     let vh = vrect.h as int64;
@@ -1101,7 +1281,7 @@ pub fn EditorRender(st: EditorState, frame: image.Image) -> EditorStats {
     // 1) offscreen 3D render
     let vp_img = image.ImageNew(vw, vh);
     image.Clear(vp_img, 36, 42, 54);
-    let vwatch = stopwatch.start_new();
+    let viewportStarted = Time.NowMs();
     let rst = pipeline.RenderStatsNew();
     if (st.gi_on) {
         pipeline.RenderSceneGi(st.doc.sc, st.doc.cam, vp_img, rst, st.gi_volume, st.gi_t);
@@ -1111,7 +1291,7 @@ pub fn EditorRender(st: EditorState, frame: image.Image) -> EditorStats {
     let vp = ViewProj(st, vw, vh);
     DrawGrid(st, vp_img, vp, vw, vh);
     DrawGizmo(st, vp_img, vp, vw, vh);
-    vwatch.stop();
+    let viewportMs = Time.NowMs() - viewportStarted;
 
     // 2) composite viewport into the main frame rectangle
     var y: int64 = 0;
@@ -1127,11 +1307,12 @@ pub fn EditorRender(st: EditorState, frame: image.Image) -> EditorStats {
     }
 
     // 3) panels (batch合批, dirty skip)
-    let pwatch = stopwatch.start_new();
+    let panelStarted = Time.NowMs();
     let panel = DrawPanels(st, frame);
-    pwatch.stop();
+    EditorDrawTextLayers(st, frame);
+    let panelMs = Time.NowMs() - panelStarted;
 
-    watch.stop();
+    let frameMs = Time.NowMs() - frameStarted;
 
     if (st.post_on) {
         let scratch = image.ImageNew(frame.w, frame.h);
@@ -1139,9 +1320,9 @@ pub fn EditorRender(st: EditorState, frame: image.Image) -> EditorStats {
     }
 
     return new EditorStats {
-        frame_ms: watch.elapsed_ms(),
-        panel_ms: pwatch.elapsed_ms(),
-        viewport_ms: vwatch.elapsed_ms(),
+        frame_ms: frameMs,
+        panel_ms: panelMs,
+        viewport_ms: viewportMs,
         draw_calls: panel[0],
         triangles: rst.triangles,
         drawn: rst.drawn,

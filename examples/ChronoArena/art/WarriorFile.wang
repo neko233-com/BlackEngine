@@ -1,0 +1,261 @@
+// Offline glTF 2.0 writer. Positions and joint origins are model-space
+// metres. All local rest rotations are identity.
+import binary;
+@Version("1")
+
+pub class Bone {
+    name:string; parent:int32; x:float64; y:float64; z:float64;
+}
+
+class Vertex {
+    x:float64; y:float64; z:float64;
+    nx:float64; ny:float64; nz:float64;
+    u:float64; v:float64;
+    a:int32; b:int32; weight:float64; color:int64;
+}
+
+fn Triple(x:float64,y:float64,z:float64)->json {
+    let a=Json.Array();
+    Json.Push(a,Json.FromF64(x)); Json.Push(a,Json.FromF64(y)); Json.Push(a,Json.FromF64(z));
+    return a;
+}
+
+fn Put(o:json,k:string,n:int32) { Json.Put(o,k,Json.FromI64(n as int64)); }
+
+pub class Asset {
+    bones:List<Bone>; vertices:List<Vertex>; indices:List<int32>;
+    views:json; access:json; clips:json;
+    data:bytes; pos:int32; start:int32; next:int32;
+    minX:float64; minY:float64; minZ:float64; maxX:float64; maxY:float64; maxZ:float64;
+    soft:int32;
+
+    pub fn Joint(name:string,parent:int32,x:float64,y:float64,z:float64) {
+        Assert(parent<self.bones.Len() && (parent>=0 || self.bones.Len()==0));
+        self.bones.Push(new Bone{name:name,parent:parent,x:x,y:y,z:z});
+    }
+
+    pub fn V(x:float64,y:float64,z:float64,nx:float64,ny:float64,nz:float64,
+             a:int32,b:int32,weight:float64,color:int64,u:float64,v:float64) {
+        Assert(a>=0 && a<self.bones.Len() && b>=0 && b<self.bones.Len());
+        Assert(weight>=0.0 && weight<=1.0);
+        Assert(u>=0.0 && u<=1.0 && v>=0.0 && v<=1.0);
+        let norm=Math.Sqrt(nx*nx+ny*ny+nz*nz);
+        Assert(norm>0.0000001);
+        var w=weight; var first=a; var second=b;
+        if (w==1.0) { first=b; w=0.0; }
+        if (a==b) { w=0.0; }
+        if (w==0.0) { second=0; }
+        else { self.soft+=1; }
+        self.vertices.Push(new Vertex{x:x,y:y,z:z,nx:nx/norm,ny:ny/norm,nz:nz/norm,
+            a:first,b:second,weight:w,color:color,u:u,v:v});
+        self.minX=Math.Min(self.minX,x); self.maxX=Math.Max(self.maxX,x);
+        self.minY=Math.Min(self.minY,y); self.maxY=Math.Max(self.maxY,y);
+        self.minZ=Math.Min(self.minZ,z); self.maxZ=Math.Max(self.maxZ,z);
+    }
+
+    pub fn Tri(i:int32,j:int32,k:int32) {
+        self.indices.Push(i); self.indices.Push(j); self.indices.Push(k);
+    }
+
+    pub fn U16(n:int32) {
+        Assert(n>=0 && n<65536);
+        self.data[self.pos]=n%256; self.data[self.pos+1]=n/256; self.pos+=2;
+    }
+
+    pub fn Float(x:float64) {
+        let n=Math.Float32ToBits(x as float32) as int64;
+        let p=self.pos;
+        self.data[p]=(n%256) as int32;
+        self.data[p+1]=(n/256%256) as int32;
+        self.data[p+2]=(n/65536%256) as int32;
+        self.data[p+3]=(n/16777216%256) as int32;
+        self.pos+=4;
+    }
+
+    pub fn Vector(x:float64,y:float64,z:float64) {
+        self.Float(x); self.Float(y); self.Float(z);
+    }
+
+    pub fn View(kind:string,component:int32,count:int32,last:float64) -> int32 {
+        let index=self.next;
+        let v=Json.Object();
+        Put(v,"buffer",0); Put(v,"byteOffset",self.start); Put(v,"byteLength",self.pos-self.start);
+        if (index<6 || index==7) {
+            var target:int32=34962;
+            if (index==2) { target=34963; }
+            Put(v,"target",target);
+        }
+        Json.Push(self.views,v);
+        let a=Json.Object();
+        Put(a,"bufferView",index); Put(a,"byteOffset",0); Put(a,"componentType",component);
+        Put(a,"count",count); Json.Put(a,"type",Json.FromString(kind));
+        if (index==0) {
+            Json.Put(a,"min",Triple(self.minX,self.minY,self.minZ));
+            Json.Put(a,"max",Triple(self.maxX,self.maxY,self.maxZ));
+        }
+        if (last>0.0) {
+            let hi=Json.Array(); Json.Push(hi,Json.FromF64(last));
+            Json.Put(a,"min",Json.Parse("[0]")); Json.Put(a,"max",hi);
+        }
+        Json.Push(self.access,a);
+        self.next+=1;
+        while (self.pos%4!=0) { self.pos+=1; }
+        self.start=self.pos;
+        return index;
+    }
+
+    pub fn Geometry() {
+        let n=self.vertices.Len();
+        Assert(n>0 && n<65536 && self.soft>0 && self.bones.Len()<=60);
+        var i:int32=0;
+        while (i<n) {
+            let p=self.vertices.Get(i); self.Vector(p.x,p.y,p.z); i+=1;
+        }
+        self.View("VEC3",5126,n,0.0);
+        i=0;
+        while (i<n) {
+            let p=self.vertices.Get(i); self.Vector(p.nx,p.ny,p.nz); i+=1;
+        }
+        self.View("VEC3",5126,n,0.0);
+        i=0;
+        while (i<self.indices.Len()) {
+            let index=self.indices.Get(i); Assert(index<n); self.U16(index); i+=1;
+        }
+        self.View("SCALAR",5123,self.indices.Len(),0.0);
+        i=0;
+        while (i<n) {
+            let p=self.vertices.Get(i);
+            self.U16(p.a); self.U16(p.b); self.U16(0); self.U16(0); i+=1;
+        }
+        self.View("VEC4",5123,n,0.0);
+        i=0;
+        while (i<n) {
+            let w=self.vertices.Get(i).weight;
+            self.Vector(1.0-w,w,0.0); self.Float(0.0); i+=1;
+        }
+        self.View("VEC4",5126,n,0.0);
+        i=0;
+        while (i<n) {
+            let c=self.vertices.Get(i).color;
+            self.Vector(((c/65536%256) as float64)/255.0,((c/256%256) as float64)/255.0,
+                ((c%256) as float64)/255.0);
+            self.Float(1.0); i+=1;
+        }
+        self.View("VEC4",5126,n,0.0);
+        i=0;
+        while (i<self.bones.Len()) {
+            let b=self.bones.Get(i);
+            self.Vector(1.0,0.0,0.0); self.Float(0.0);
+            self.Vector(0.0,1.0,0.0); self.Float(0.0);
+            self.Vector(0.0,0.0,1.0); self.Float(0.0);
+            self.Vector(-b.x,-b.y,-b.z); self.Float(1.0); i+=1;
+        }
+        self.View("MAT4",5126,self.bones.Len(),0.0);
+        i=0;
+        while (i<n) {
+            let p=self.vertices.Get(i);
+            self.Float(p.u); self.Float(p.v); i+=1;
+        }
+        Assert(self.View("VEC2",5126,n,0.0)==7);
+        i=0;
+        while (i<self.indices.Len()) {
+            let a=self.vertices.Get(self.indices.Get(i));
+            let b=self.vertices.Get(self.indices.Get(i+1));
+            let c=self.vertices.Get(self.indices.Get(i+2));
+            Assert(Math.Abs((b.u-a.u)*(c.v-a.v)-(b.v-a.v)*(c.u-a.u))>0.00000001);
+            i+=3;
+        }
+    }
+
+    fn Document() -> string {
+        let doc=Json.Parse(r#"{"asset":{"version":"2.0","generator":"BlackEngine / Warrior"},"scene":0,"meshes":[{"name":"Azure Sentinel","primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"JOINTS_0":3,"WEIGHTS_0":4,"COLOR_0":5,"TEXCOORD_0":7},"indices":2,"mode":4,"material":0}]}],"materials":[{"name":"Enamel","alphaMode":"OPAQUE","pbrMetallicRoughness":{"metallicFactor":0.28,"roughnessFactor":0.48,"baseColorTexture":{"index":0,"texCoord":0}}}],"textures":[{"sampler":0,"source":0}],"samplers":[{"magFilter":9729,"minFilter":9729,"wrapS":10497,"wrapT":10497}]}"#);
+        let image=Json.Parse(r#"{"name":"Tide and silk","mimeType":"image/png"}"#);
+        Put(image,"bufferView",self.next);
+        let images=Json.Array(); Json.Push(images,image); Json.Put(doc,"images",images);
+        let nodes=Json.Array();
+        let joints=Json.Array();
+        var i:int32=0;
+        while (i<self.bones.Len()) {
+            let b=self.bones.Get(i);
+            let node=Json.Object();
+            Json.Put(node,"name",Json.FromString(b.name));
+            var x=b.x; var y=b.y; var z=b.z;
+            if (b.parent>=0) {
+                let p=self.bones.Get(b.parent);
+                x-=p.x; y-=p.y; z-=p.z;
+            }
+            Json.Put(node,"translation",Triple(x,y,z));
+            let children=Json.Array();
+            var j=i+1;
+            while (j<self.bones.Len()) {
+                if (self.bones.Get(j).parent==i) { Json.Push(children,Json.FromI64(j as int64)); }
+                j+=1;
+            }
+            if (Json.Len(children)>0) { Json.Put(node,"children",children); }
+            Json.Push(nodes,node); Json.Push(joints,Json.FromI64(i as int64)); i+=1;
+        }
+        Json.Push(nodes,Json.Parse(r#"{"name":"Warrior","mesh":0,"skin":0}"#));
+        Json.Put(doc,"nodes",nodes);
+        let armature=Json.Parse(r#"{"name":"Sentinel","skeleton":0,"inverseBindMatrices":6}"#);
+        Json.Put(armature,"joints",joints);
+        let skins=Json.Array(); Json.Push(skins,armature); Json.Put(doc,"skins",skins);
+        Json.Put(doc,"scenes",Json.Parse(r#"[{"nodes":[0,"#+ToString(i)+"]\}]"));
+        Json.Put(doc,"buffers",Json.Parse(r#"[{"byteLength":"#+ToString(self.pos)+"\}]"));
+        Json.Put(doc,"bufferViews",self.views); Json.Put(doc,"accessors",self.access);
+        Json.Put(doc,"animations",self.clips);
+        return Json.Stringify(doc);
+    }
+
+    pub fn Save(path:string,texture:bytes) {
+        // Embedded image bytes have a bufferView, never an accessor or
+        // vertex/index target. The trailing alignment is outside the PNG.
+        let offset=self.pos;
+        Assert(offset%4==0 && offset+texture.Len()+3<=self.data.Len());
+        let view=Json.Object();
+        Put(view,"buffer",0); Put(view,"byteOffset",offset); Put(view,"byteLength",texture.Len());
+        Json.Push(self.views,view);
+        var i:int32=0;
+        while (i<texture.Len()) { self.data[self.pos]=texture[i]; self.pos+=1; i+=1; }
+        while (self.pos%4!=0) { self.pos+=1; }
+        let text=self.Document().AsBytes();
+        let size=(text.Len()+3)/4*4;
+        let length=28+size+self.pos;
+        let out=Bytes.New(length);
+        Word(out,0,0x46546c67); Word(out,4,2); Word(out,8,length);
+        Word(out,12,size); Word(out,16,0x4e4f534a);
+        i=0;
+        while (i<text.Len()) { out[20+i]=text[i]; i+=1; }
+        while (i<size) { out[20+i]=32; i+=1; }
+        Word(out,20+size,self.pos); Word(out,24+size,0x004e4942);
+        i=0;
+        while (i<self.pos) { out[28+size+i]=self.data[i]; i+=1; }
+        Assert(Json.AsBool(Json.Get(Sys.FsWriteByteBuf(path,out),"ok")));
+        let saved=Sys.FsReadByteBuf(path);
+        Assert(saved.Len()==length && binary.read_le(saved,8,4)==length);
+        let root=Json.Parse(saved.Slice(20,20+size).AsString());
+        let count=Json.Len(Json.Get(root,"animations"));
+        Assert(count==9);
+        Assert(Json.Len(Json.Get(root,"skins[0].joints"))==self.bones.Len());
+        Assert(Json.AsI64(Json.Get(root,"images[0].bufferView"))==self.next);
+        Assert(Json.Len(Json.Get(root,"bufferViews"))==self.next+1);
+        Assert(Json.AsI64(Json.Get(root,"meshes[0].primitives[0].attributes.TEXCOORD_0"))==7);
+        let start=28+size+offset;
+        i=0;
+        while (i<texture.Len()) { Assert(saved[start+i]==texture[i]); i+=1; }
+        let points=self.vertices.Len();
+        let faces=self.indices.Len()/3;
+        let joints=self.bones.Len();
+        Io.Println("Warrior {length} bytes joints={joints} vertices={points} soft={self.soft} triangles={faces} clips={count}");
+    }
+}
+
+fn Word(out:bytes,p:int32,n:int32) {
+    binary.write_le(out,p,4,n as int64);
+}
+
+pub fn New()->Asset {
+    return new Asset{bones:List.New(),vertices:List.New(),indices:List.New(),
+        views:Json.Array(),access:Json.Array(),clips:Json.Array(),data:Bytes.New(8388608),
+        pos:0,start:0,next:0,soft:0,minX:100.0,minY:100.0,minZ:100.0,
+        maxX:-100.0,maxY:-100.0,maxZ:-100.0};
+}

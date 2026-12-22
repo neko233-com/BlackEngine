@@ -16,28 +16,402 @@ import "Chrome.wang" as chrome;
 @Version("1")
 
 pub class Session {
+    repaint:bool;
+    pub fn TakeRepaint()->bool{
+        let dirty=self.repaint;self.repaint=false;return dirty;
+    }
     root:string;path:string;name:string;doc:draft.Draft;form:ui.View;layout:geo.View;
-    spans:List<int64>;previous:List<int32>;cached:string;step:int32;hash:int64;
+    buffer:inspector.SpanBuffer;cached:string;step:int32;hash:int64;
     width:int64;height:int64;drag:string;px:int64;py:int64;published:bool;renders:int64;watchCount:int64;conflict:bool;debug:bool;
     orderConfirmed:bool;target:device.Target;
     live:List<asset.Asset>;lastTick:int64;lastMs:int64;remainder:int64;
     draftSlot:recovery.Slot;draftKey:string;recovered:bool;
+    pub fn Shutdown(){
+        self.form.playing=false;device.Close(self.target);self.live.Clear();
+    }
+    pub fn Advance(nowMs:int64)->bool{
+        let u=self.form;
+        if(!u.playing){return false;}
+        let elapsed=nowMs-self.lastMs;
+        self.lastMs=nowMs;
+        if(self.drag!="" || u.field!="" || u.confirm!="" || elapsed<=0){return false;}
+        let units=Math.Imin(elapsed,1000)*60+self.remainder;
+        self.remainder=units%1000;
+        if(units<1000){return false;}
+        u.tick=Math.Imin(2147483647,u.tick+units/1000);
+        if(u.tick==2147483647){u.playing=false;}
+        return true;
+    }
+    fn Cache(){
+        let u=self.form;
+        if(self.doc.nextUid==0){u.playing=false;u.tick=0;}
+        if(self.cached!=self.doc.body || self.live.Len()==0){
+            self.live.Clear();self.buffer.spans.Clear();self.hash=0;self.lastTick= -1;
+            let fresh=asset.Decode(self.doc.body);
+            if(fresh.error!=""){self.doc.error=fresh.error;u.playing=false;return;}
+            self.live.Push(fresh);self.cached=self.doc.body;
+        }
+        if(self.lastTick==u.tick){return;}
+        let a=self.live.Get(0);
+        if(self.lastTick>=0 && a.emitters.Len()==0){self.lastTick=u.tick;return;}
+        self.buffer.spans.Clear();self.lastTick=u.tick;
+        if(!asset.Seek(a,u.tick)){self.doc.error="Invalid particle tick";u.playing=false;self.hash=0;return;}
+        if(!device.Render(self.target,a.panel)){
+            self.hash=0;u.playing=false;self.debug=true;return;
+        }
+        let img=a.panel.texture;
+        self.step=1;
+        while(!self.buffer.Encode(img,self.step,a.panel.radius)){
+            self.step*=2;
+        }
+        self.hash=image.FrameHash(img);self.renders+=1;
+    }
+    fn Reveal(v:gui.Ui){
+        Arrange(self,v);
+        if(self.doc.selected<0){self.form.child=false;}
+        ui.Reveal(self.form,self.layout,self.doc.selected,v.height);
+    }
+    pub fn Draw(v:gui.Ui,zh:bool){
+        if(v.width<1000 || v.height<700){
+            gui.box(v,0,0,v.width,v.height,0x191c22);
+            gui.label(v,16,24,600,lang.Pick(zh,"请最大化窗口继续编辑","Maximize the window to continue editing"),0xf1f7ff,0x191c22);
+            return;
+        }
+        Arrange(self,v);Cache(self);
+        if(self.conflict && self.form.note=="" && self.doc.error==""){
+            self.form.note=lang.Pick(zh,"磁盘版本有变化，重新载入前请保留本地改动","Disk version changed. Preserve local edits before reload.");
+            self.form.warning=true;
+        }
+        if(self.recovered){self.form.note=lang.Pick(zh,"已恢复未保存草稿，保存后写入磁盘","Recovered unsaved draft. Save to keep it.");self.recovered=false;}
+        ui.Draw(v,self.form,self.doc,self.layout,self.name,zh);Board(self,v,zh);
+        let t=self.target;
+        if(t.error!="" && !self.debug){
+            gui.label(v,368,106,500,lang.Pick(zh,"GPU 绘制失败。按 F8 查看详情。","GPU render failed. Press F8 for details."),0xffb898,0x191c22);
+        }
+        if(self.debug){
+            let x=v.width-750;let y:int64=88;
+            chrome.Fill(v,x,y,340,176,12,0x242e3d,0x191c22,false);
+            gui.label(v,x+16,y+12,308,lang.Pick(zh,"画布诊断    /    F8","Canvas diagnostics    /    F8"),0xd7e7fc,0x242e3d);
+            var mode="CPU";var caption=lang.Pick(zh,"使用 GPU","Use GPU");
+            if(t.hardware){mode="GPU";caption=lang.Pick(zh,"使用 CPU","Use CPU");}
+            if(t.error==""){
+                gui.label(v,x+16,y+43,308,"RGB   "+ToString(self.hash),0x85d8ff,0x242e3d);
+                var count=lang.Pick(zh,"批次 ","Batches ");
+                if(t.hardware){count=lang.Pick(zh,"绘制调用 ","Draw calls ");}
+                let stats=mode+"    "+count+ToString(t.calls)+lang.Pick(zh,"     四边形 ","     Quads ")+ToString(t.quads);
+                gui.label(v,x+16,y+68,308,stats,0xe0ecfc,0x242e3d);
+            }else{
+                gui.label(v,x+16,y+43,308,lang.Pick(zh,"GPU 未能生成当前帧","GPU frame unavailable"),0xffb898,0x242e3d);
+                gui.label(v,x+16,y+68,308,t.error,0xffb898,0x242e3d);
+            }
+            gui.label(v,x+16,y+93,308,lang.Pick(zh,"总帧数   ","Total frames   ")+ToString(self.renders)+lang.Pick(zh,"     重载   ","     Reloads   ")+ToString(self.watchCount),0xb3c6dd,0x242e3d);
+            chrome.Fill(v,x+16,y+128,122,34,8,0x35649a,0x242e3d,false);
+            chrome.Fill(v,x+146,y+128,178,34,8,0x364e68,0x242e3d,false);
+            gui.label(v,x+31,y+134,100,caption,0xffffff,0x35649a);
+            gui.label(v,x+158,y+134,158,lang.Pick(zh,"复制诊断 JSON","Copy JSON"),0xd7e7fc,0x364e68);
+            if(self.form.confirm==""){
+                gui.hit(v,"cd:card",x,y,340,176);gui.hit(v,"cd:copy",x+146,y+128,178,34);
+                gui.hit(v,"cd:gpu",x+16,y+128,122,34);
+            }
+        }
+    }
+    fn Clear(){
+        let u=self.form;
+        u.field="";u.buffer="";u.replace=false;u.note="";u.warning=false;self.doc.error="";
+    }
+    fn Input(v:gui.Ui){
+        let u=self.form;
+        if(v.key==13 || v.key==9){Apply(self);return;}
+        if(v.ctrl && v.key==65){u.replace=true;return;}
+        var value=u.buffer;
+        if(u.replace){value="";}
+        if(v.key==8 || (v.key==46 && u.replace)){
+            if(value.Len()>0){value=value.Substr(0,value.Len()-1);}
+        }else{
+            var more="";
+            if(v.key==258){more=v.text;}else if(v.ctrl && v.key==86){more=gui.paste();}
+            if(more==""){return;}
+            if(more.Len()>96-value.Len()){self.doc.error="Maximum 96 characters";return;}
+            let bytes=more.AsBytes();var i:int32=0;
+            while(i<bytes.Len()){
+                if(bytes[i]<32 || bytes[i]>126){self.doc.error="Expected printable ASCII";return;}
+                i+=1;
+            }
+            value+=more;
+        }
+        u.buffer=value;u.replace=false;self.doc.error="";
+    }
+    fn Save(zh:bool){
+        let d=self.doc;
+        let text=draft.SaveText(d);
+        if(text==""){return;}
+        let file=files.SaveCanvas(self.root,self.path,d.saved,text);
+        if(!file.ok){d.error=file.error;if(d.error.Contains("changed")){self.conflict=true;}return;}
+        draft.Saved(d);self.published=true;self.conflict=false;
+        self.form.note=lang.Pick(zh,"画布已保存","Canvas saved");
+    }
+    fn ClearDrop(){
+        let u=self.form;
+        u.dragId= -1;u.beforeId= -1;u.after=false;
+    }
+    fn ReplaceDraft(body:string)->string{
+        let candidate=draft.Open(body);
+        if(!candidate.valid){return candidate.error;}
+        let d=self.doc;
+        if(candidate.nextUid>0 && d.nextUid>0){
+            candidate.selected= -1;
+            if(d.selected>=0){
+                candidate.selected=draft.Resolve(candidate,d.rows.Get(d.selected).uid);
+            }
+            candidate.uidFloor=Math.Imax(candidate.uidFloor,d.uidFloor);
+        }
+        Clear(self);self.doc=candidate;self.conflict=false;self.layout.fitted=true;return "";
+    }
+    fn Reload(v:gui.Ui){
+        let file=files.ReadCanvas(self.root,self.path);
+        if(!file.ok){self.doc.error=file.error;return;}
+        let reason=self.ReplaceDraft(file.text);
+        if(reason!=""){self.doc.error=reason;return;}
+        self.published=true;Reveal(self,v);
+    }
+    pub fn External(a:inspector.View,v:gui.Ui,zh:bool){
+        let u=self.form;
+        if(a.source==self.doc.saved && a.preview.error==""){
+            if(self.conflict){u.note="";u.warning=false;}
+            self.conflict=false;return;
+        }
+        self.conflict=true;u.warning=true;
+        if(a.preview.error!=""){u.note=lang.Pick(zh,"磁盘画布无效，保留当前草稿","Invalid file on disk. Current draft retained.");return;}
+        if(Dirty(self) || self.drag!="" || u.field!="" || u.confirm!=""){
+            u.note=lang.Pick(zh,"磁盘内容已改变，保留当前草稿。重新载入将放弃改动。","File changed on disk. Reload to discard local changes.");return;
+        }
+        let verified=files.ReadCanvas(self.root,self.path);
+        if(!verified.ok || verified.text!=a.source){
+            u.note=lang.Pick(zh,"无法确认新版本，请手动重新载入","Could not verify this revision. Reload manually.");return;
+        }
+        let reason=self.ReplaceDraft(verified.text);
+        if(reason!=""){u.note=reason;return;}
+        self.watchCount+=1;
+        u.note=lang.Pick(zh,"已热重载磁盘画布","Canvas reloaded from disk");Reveal(self,v);
+    }
+    fn OrderLayers(v:gui.Ui,action:string,consent:bool){
+        let u=self.form;let d=self.doc;
+        var delta:int32= -1;if(action=="later"){delta=1;}
+        if(u.beforeId<0 && !draft.CanMove(d,delta)){return;}
+        if(d.nextUid==0 && !self.orderConfirmed && !consent){u.confirm=action;return;}
+        var moved=false;
+        if(u.beforeId>=0){moved=draft.MoveTo(d,u.beforeId,u.after);}
+        else{moved=draft.MoveSibling(d,delta);}
+        self.ClearDrop();
+        if(moved){self.orderConfirmed=true;}
+        Reveal(self,v);
+    }
+    fn BeginLayer(v:gui.Ui,id:int64){
+        let d=self.doc;let u=self.form;
+        if(id<0 || id>=d.rows.Len() || id!=ui.RowAt(u,self.layout,v.host.x,v.host.y) ||
+            !mouse.Pressed(v,1) || !mouse.Foreground(v)){return;}
+        mouse.Capture(v);
+        if(!mouse.Owns(v)){return;}
+        self.ClearDrop();d.selected=id as int32;u.dragId=d.selected;
+        self.drag="layer";self.width=v.width;self.height=v.height;gui.drag_samples(v,true);
+    }
+    fn Drag(v:gui.Ui){
+        let u=self.form;let g=self.layout;
+        let abort=v.close || v.key==27 || v.key==516 || !mouse.Owns(v) || !mouse.Foreground(v) ||
+            v.width!=self.width || v.height!=self.height || (v.key==0 && !mouse.Pressed(v,1));
+        let layer=self.drag=="layer";
+        if(!abort && v.key!=512 && v.key!=514 && !(layer && v.wheel!=0)){return;}
+        self.repaint=true;
+        if(!abort){
+            if(layer){
+                if(v.wheel!=0){ScrollLayers(self,v);}
+                PreviewDrop(self,v);
+            }else if(self.drag=="pan"){
+                geo.Pan(g,v.host.x-self.px,v.host.y-self.py);self.px=v.host.x;self.py=v.host.y;
+            }else{
+                var grid:int64=1;if(u.snap){grid=4;}
+                geo.Update(g,v.host.x,v.host.y,grid);
+            }
+        }
+        if(!abort && v.key!=514){return;}
+        gui.drag_samples(v,false);if(mouse.Owns(v)){mouse.Release(v);}
+        self.drag="";
+        if(layer){
+            if(abort || u.beforeId<0){self.ClearDrop();Reveal(self,v);return;}
+            var action="earlier";if(u.beforeId>u.dragId){action="later";}
+            u.dragId= -1;
+            OrderLayers(self,v,action,false);return;
+        }
+        if(!abort && g.dragging && g.changed){
+            let r=g.rect;draft.SetRect(self.doc,r.x,r.y,r.w,r.h);
+        }
+        geo.Cancel(g);Reveal(self,v);
+    }
+    fn Begin(v:gui.Ui){
+        let g=self.layout;let d=self.doc;
+        self.px=v.host.x;self.py=v.host.y;
+        if(!self.form.pan && !geo.Begin(g,d,self.px,self.py)){Reveal(self,v);return;}
+        Reveal(self,v);
+        if(mouse.Pressed(v,1)){mouse.Capture(v);}
+        if(!mouse.Owns(v)){geo.Cancel(g);return;}
+        self.drag="rect";if(self.form.pan){self.drag="pan";}
+        self.width=v.width;self.height=v.height;gui.drag_samples(v,true);
+    }
+    pub fn Event(v:gui.Ui,zh:bool)->bool{
+        let d=self.doc;let g=self.layout;let u=self.form;
+        if(self.drag!=""){Drag(self,v);return false;}
+        if(v.key==0 && !v.close && v.wheel==0){return false;}
+        self.repaint=true;
+        var id="";
+        if(v.key==513 && v.target.StartsWith("cd:")){id=v.target.Substr(3,v.target.Len()-3);}
+        if(u.confirm!=""){
+            if(v.key==27 || id=="no"){u.confirm="";self.ClearDrop();Reveal(self,v);return false;}
+            if(id!="yes"){return false;}
+            let action=u.confirm;u.confirm="";
+            if(action=="close"){return true;}
+            if(action=="reload"){Reload(self,v);return false;}
+            if(action=="earlier" || action=="later"){OrderLayers(self,v,action,true);return false;}
+            if(action=="upgrade"){draft.Upgrade(d);Reveal(self,v);}
+            if(action=="delete"){draft.Remove(d);Reveal(self,v);}
+            return false;
+        }
+        if(!v.close && (v.key==119 || (self.debug && v.key==27))){self.debug=!self.debug;return false;}
+        if(id=="gpu" && self.debug){device.Toggle(self.target);self.cached="";return false;}
+        if(id=="card"){return false;}
+        if(id=="copy"){
+            if(gui.copy(Json.Stringify(Diagnostics(self)))){u.note=lang.Pick(zh,"已复制诊断","Diagnostics copied");}
+            else{u.note=lang.Pick(zh,"复制失败","Copy failed");}
+            return false;
+        }
+        if(v.key==27 && u.field!="" && !v.close){Clear(self);return false;}
+        if(v.close || v.key==27 || id=="close"){
+            if(!Dirty(self)){return true;}
+            u.confirm="close";return false;
+        }
+        if(id=="reload"){
+            if(Dirty(self)){u.confirm="reload";}else{Reload(self,v);}
+            return false;
+        }
+        if(v.wheel!=0){
+            if(v.target=="cd:board"){geo.Zoom(g,v.host.x,v.host.y,v.wheel);}
+            else{ScrollLayers(self,v);}
+            return false;
+        }
+        if(v.ctrl && v.key==83){id="save";}
+        else if(v.ctrl && v.key==90){id="undo";}
+        else if(v.ctrl && v.key==89){id="redo";}
+        else if(u.field!="" && v.key!=513){Input(self,v);return false;}
+        else if(v.ctrl && v.key==68){id="duplicate";}
+        else if(v.key==46){id="delete";}
+        else if(v.key>=37 && v.key<=40){id="move";}
+        if(id==""){return false;}
+        if(id=="undo" && u.field!="" && u.buffer!=ui.Value(d,u.field)){Clear(self);return false;}
+        if(!Apply(self)){return false;}
+        if(id=="upgrade" && d.nextUid==0){u.confirm="upgrade";return false;}
+        if(d.nextUid>0 && (id=="play" || id=="prev" || id=="next" || id=="rewind")){
+            if(id=="play"){
+                u.playing=!u.playing;self.lastMs=Time.NowMs();self.remainder=0;
+                if(u.tick==2147483647){u.tick=0;}
+            }else{
+                u.playing=false;
+                if(id=="prev"){u.tick=Math.Imax(0,u.tick-1);}
+                else if(id=="next"){u.tick=Math.Imin(2147483647,u.tick+1);}
+                else{u.tick=0;}
+            }
+            return false;
+        }
+        if(id=="blend"){
+            var mode="add";if(ui.Value(d,"blend")=="add"){mode="alpha";}
+            Emission(d,"blend",mode);
+        }
+        else if(id=="save"){Save(self,zh);}
+        else if(id=="undo"){draft.Undo(d);}
+        else if(id=="redo"){draft.Redo(d);}
+        else if(id=="fit"){g.fitted=true;}
+        else if(id=="snap"){u.snap=!u.snap;}
+        else if(id=="child"){u.child=!u.child;}
+        else if(id=="pan"){u.pan=!u.pan;}
+        else if(id=="board"){Begin(self,v);return false;}
+        else if(id.StartsWith("drag:")){BeginLayer(self,v,ParseI64(id.Substr(5,id.Len()-5)));return false;}
+        else if(id=="earlier" || id=="later"){self.ClearDrop();OrderLayers(self,v,id,false);return false;}
+        else if(id=="move"){Nudge(self,v,v.key);}
+        else if(id=="duplicate"){draft.Duplicate(d);}
+        else if(id=="delete" && d.selected>=0){u.confirm="delete";}
+        else if(id=="panel" || id=="button" || id=="text" || id=="particles"){
+            var parent:int32= -1;if(u.child){parent=d.selected;}
+            draft.Append(d,id,parent);
+        }else if(id.StartsWith("row:")){
+            let n=ParseI64(id.Substr(4,id.Len()-4));
+            if(n>=0 && n<d.rows.Len()){d.selected=n as int32;}
+        }else if(id.StartsWith("field:")){
+            u.field=id.Substr(6,id.Len()-6);u.buffer=ui.Value(d,u.field);u.replace=true;
+        }
+        Reveal(self,v);return false;
+    }
+    fn Apply()->bool{
+        let u=self.form;let d=self.doc;let id=u.field;let value=u.buffer;
+        if(id=="" || ui.Value(d,id)==value){Clear(self);return true;}
+        if(id=="background"){draft.SetCanvas(d,d.radius,value);}
+        else if(id=="color" || id=="label"){
+            let r=d.rows.Get(d.selected);
+            if(id=="color"){draft.SetStyle(d,value,r.label);}
+            else{draft.SetStyle(d,r.color,value);}
+        }else{
+            if(!Integer(value)){
+                d.error="Enter a whole number without leading zeros";return false;
+            }
+            let n=ParseI64(value);
+            if(id=="radius"){draft.SetCanvas(d,n,d.background);}
+            else if(ui.ParticleIndex(id)>0){Emission(d,id,value);}
+            else{
+                let r=d.rows.Get(d.selected);
+                var x=r.x;var y=r.y;var w=r.w;var h=r.h;
+                if(id=="x"){x=n;}else if(id=="y"){y=n;}else if(id=="w"){w=n;}else if(id=="h"){h=n;}
+                draft.SetRect(d,x,y,w,h);
+            }
+        }
+        if(d.error!=""){return false;}
+        Clear(self);return true;
+    }
+    fn ScrollLayers(v:gui.Ui){
+        let u=self.form;
+        if(v.host.x>=u.listX && v.host.x<u.listX+u.listW && v.host.y>=u.listY && v.host.y<u.listY+u.listH){
+            u.scroll-=v.wheel as int32;ui.ClampScroll(u,self.layout,v.height);
+        }
+    }
+    fn PreviewDrop(v:gui.Ui){
+        let u=self.form;let d=self.doc;let source=u.dragId;
+        u.beforeId= -1;u.after=false;
+        let target=ui.RowAt(u,self.layout,v.host.x,v.host.y);
+        if(source!=d.selected || source<0 || source>=d.rows.Len() || target<0 || target>=d.rows.Len() || target==source){return;}
+        let parent=d.rows.Get(source).parent;
+        if(d.rows.Get(target).parent!=parent){return;}
+        let after=ui.LowerHalf(u,v.host.y);
+        // The gap next to the source is a no-op. Skip intervening child
+        // records, which need not be contiguous in the asset.
+        if((after && target<source) || (!after && target>source)){
+            var step:int32=1;if(after){step= -1;}
+            var i=source+step;
+            while(i!=target && d.rows.Get(i).parent!=parent){i+=step;}
+            if(i==target){return;}
+        }
+        u.beforeId=target;u.after=after;
+    }
 }
 pub fn Open(root:string,a:inspector.View)->Session{
     let file=files.ReadCanvas(root,a.path);
     let d=draft.Open(a.source);
     if(!file.ok){d.error=file.error;}
     else if(file.text!=a.source){d.error="The file changed. Reload the Inspector before editing.";}
-    let s=new Session{root:root,path:a.path,name:a.name,doc:d,form:ui.View(),layout:geo.View(),
-        spans:List.New(),previous:List.New(),cached:"",step:1,hash:0,
+    let s=new Session{repaint:false,root:root,path:a.path,name:a.name,doc:d,form:ui.View(),layout:geo.View(),
+        buffer:inspector.Buffer(),cached:"",step:1,hash:0,
         width:0,height:0,drag:"",px:0,py:0,published:false,renders:0,watchCount:0,conflict:false,debug:false,
         orderConfirmed:false,target:device.Target(),live:List.New(),lastTick: -1,lastMs:0,remainder:0,
         draftSlot:recovery.Slot(),draftKey:"draft/canvas/"+a.path,recovered:false};
     if(file.ok && d.valid && d.error==""){
         let body=recovery.LoadText(s.draftSlot,root,s.draftKey,Crypto.Sha256(d.saved));
         if(body!=""){
-            let candidate=draft.Open(body);
-            if(candidate.valid){ReplaceDraft(s,candidate);s.recovered=true;}
+            if(s.ReplaceDraft(body)==""){s.recovered=true;}
         }
     }
     return s;
@@ -54,56 +428,15 @@ pub fn Dirty(s:Session)->bool{
     return draft.Dirty(s.doc) || (s.layout.dragging && s.layout.changed) ||
         (u.field!="" && u.buffer!=ui.Value(s.doc,u.field));
 }
-pub fn Shutdown(s:Session){
-    s.form.playing=false;device.Close(s.target);s.live.Clear();
-}
+pub fn Shutdown(s:Session){s.Shutdown();}
 // The host supplies presentation time. Sampling is indexed by absolute
 // 60 Hz animation ticks. Skip missed frames instead of replaying a backlog.
-pub fn Advance(s:Session,nowMs:int64)->bool{
-    let u=s.form;
-    if(!u.playing){return false;}
-    let elapsed=nowMs-s.lastMs;
-    s.lastMs=nowMs;
-    if(s.drag!="" || u.field!="" || u.confirm!="" || elapsed<=0){return false;}
-    let units=Math.Imin(elapsed,1000)*60+s.remainder;
-    s.remainder=units%1000;
-    if(units<1000){return false;}
-    u.tick=Math.Imin(2147483647,u.tick+units/1000);
-    if(u.tick==2147483647){u.playing=false;}
-    return true;
-}
-fn Cache(s:Session){
-    let u=s.form;
-    if(s.doc.nextUid==0){u.playing=false;u.tick=0;}
-    if(s.cached!=s.doc.body || s.live.Len()==0){
-        s.live.Clear();s.spans.Clear();s.hash=0;s.lastTick= -1;
-        let fresh=asset.Decode(s.doc.body);
-        if(fresh.error!=""){s.doc.error=fresh.error;u.playing=false;return;}
-        s.live.Push(fresh);s.cached=s.doc.body;
-    }
-    if(s.lastTick==u.tick){return;}
-    let a=s.live.Get(0);
-    if(s.lastTick>=0 && a.emitters.Len()==0){s.lastTick=u.tick;return;}
-    s.spans.Clear();s.lastTick=u.tick;
-    if(!asset.Seek(a,u.tick)){s.doc.error="Invalid particle tick";u.playing=false;s.hash=0;return;}
-    if(!device.Render(s.target,a.panel)){
-        s.hash=0;u.playing=false;s.debug=true;return;
-    }
-    let img=a.panel.texture;
-    s.step=1;
-    while(!inspector.EncodeSpans(img,s.spans,s.previous,s.step,a.panel.radius)){
-        s.step*=2;
-    }
-    s.hash=image.FrameHash(img);s.renders+=1;
-}
+pub fn Advance(s:Session,nowMs:int64)->bool{return s.Advance(nowMs);}
+fn Cache(s:Session){s.Cache();}
 fn Arrange(s:Session,v:gui.Ui){
     geo.Arrange(s.layout,s.doc,356,96,v.width-752,v.height-176);
 }
-fn Reveal(s:Session,v:gui.Ui){
-    Arrange(s,v);
-    if(s.doc.selected<0){s.form.child=false;}
-    ui.Reveal(s.form,s.layout,s.doc.selected,v.height);
-}
+fn Reveal(s:Session,v:gui.Ui){s.Reveal(v);}
 fn ClippedBox(v:gui.Ui,g:geo.View,x:int64,y:int64,w:int64,h:int64,ink:int64){
     let a=g.viewport;
     let l=Math.Imax(a.x,x);let t=Math.Imax(a.y,y);
@@ -130,7 +463,7 @@ fn Board(s:Session,v:gui.Ui,zh:bool){
     if(dy<0){dy+=unit;}
     while(dy<h){gui.box(v,x,y+dy,w,1,0x22262e);dy+=unit;}
     let b=geo.Full(g,-1);
-    let spans=s.spans;var i:int32=0;
+    let spans=s.buffer.spans;var i:int32=0;
     while(i<spans.Len()){
         let l=spans.Get(i);let r=Math.Imin(s.doc.width,spans.Get(i+1));
         let t=spans.Get(i+2);let bottom=Math.Imin(s.doc.height,spans.Get(i+3));
@@ -160,54 +493,8 @@ fn Board(s:Session,v:gui.Ui,zh:bool){
         gui.label(v,x+12,y+6,280,lang.Pick(zh,"密集画面采样间隔 ","Dense preview sample step ")+ToString(s.step),0xfebd7a,0x191c22);
     }
 }
-pub fn Draw(s:Session,v:gui.Ui,zh:bool){
-    if(v.width<1000 || v.height<700){
-        gui.box(v,0,0,v.width,v.height,0x191c22);
-        gui.label(v,16,24,600,lang.Pick(zh,"请最大化窗口继续编辑","Maximize the window to continue editing"),0xf1f7ff,0x191c22);
-        return;
-    }
-    Arrange(s,v);Cache(s);
-    if(s.conflict && s.form.note=="" && s.doc.error==""){
-        s.form.note=lang.Pick(zh,"磁盘版本有变化，重新载入前请保留本地改动","Disk version changed. Preserve local edits before reload.");
-        s.form.warning=true;
-    }
-    if(s.recovered){s.form.note=lang.Pick(zh,"已恢复未保存草稿，保存后写入磁盘","Recovered unsaved draft. Save to keep it.");s.recovered=false;}
-    ui.Draw(v,s.form,s.doc,s.layout,s.name,zh);Board(s,v,zh);
-    let t=s.target;
-    if(t.error!="" && !s.debug){
-        gui.label(v,368,106,500,lang.Pick(zh,"GPU 绘制失败。按 F8 查看详情。","GPU render failed. Press F8 for details."),0xffb898,0x191c22);
-    }
-    if(s.debug){
-        let x=v.width-750;let y:int64=88;
-        chrome.Fill(v,x,y,340,176,12,0x242e3d,0x191c22,false);
-        gui.label(v,x+16,y+12,308,lang.Pick(zh,"画布诊断    /    F8","Canvas diagnostics    /    F8"),0xd7e7fc,0x242e3d);
-        var mode="CPU";var caption=lang.Pick(zh,"使用 GPU","Use GPU");
-        if(t.hardware){mode="GPU";caption=lang.Pick(zh,"使用 CPU","Use CPU");}
-        if(t.error==""){
-            gui.label(v,x+16,y+43,308,"RGB   "+ToString(s.hash),0x85d8ff,0x242e3d);
-            var count=lang.Pick(zh,"批次 ","Batches ");
-            if(t.hardware){count=lang.Pick(zh,"绘制调用 ","Draw calls ");}
-            let stats=mode+"    "+count+ToString(t.calls)+lang.Pick(zh,"     四边形 ","     Quads ")+ToString(t.quads);
-            gui.label(v,x+16,y+68,308,stats,0xe0ecfc,0x242e3d);
-        }else{
-            gui.label(v,x+16,y+43,308,lang.Pick(zh,"GPU 未能生成当前帧","GPU frame unavailable"),0xffb898,0x242e3d);
-            gui.label(v,x+16,y+68,308,t.error,0xffb898,0x242e3d);
-        }
-        gui.label(v,x+16,y+93,308,lang.Pick(zh,"总帧数   ","Total frames   ")+ToString(s.renders)+lang.Pick(zh,"     重载   ","     Reloads   ")+ToString(s.watchCount),0xb3c6dd,0x242e3d);
-        chrome.Fill(v,x+16,y+128,122,34,8,0x35649a,0x242e3d,false);
-        chrome.Fill(v,x+146,y+128,178,34,8,0x364e68,0x242e3d,false);
-        gui.label(v,x+31,y+134,100,caption,0xffffff,0x35649a);
-        gui.label(v,x+158,y+134,158,lang.Pick(zh,"复制诊断 JSON","Copy JSON"),0xd7e7fc,0x364e68);
-        if(s.form.confirm==""){
-            gui.hit(v,"cd:card",x,y,340,176);gui.hit(v,"cd:copy",x+146,y+128,178,34);
-            gui.hit(v,"cd:gpu",x+16,y+128,122,34);
-        }
-    }
-}
-fn Clear(s:Session){
-    let u=s.form;
-    u.field="";u.buffer="";u.replace=false;u.note="";u.warning=false;s.doc.error="";
-}
+pub fn Draw(s:Session,v:gui.Ui,zh:bool){s.Draw(v,zh);}
+fn Clear(s:Session){s.Clear();}
 fn Integer(value:string)->bool{
     if(value=="" || value.Len()>5){return false;}
     let raw=value.AsBytes();var i:int32=0;
@@ -233,296 +520,33 @@ fn Emission(d:draft.Draft,id:string,value:string)->bool{
     }
     return draft.SetStyle(d,r.color,fields.Join(","));
 }
-fn Apply(s:Session)->bool{
-    let u=s.form;let d=s.doc;let id=u.field;let value=u.buffer;
-    if(id=="" || ui.Value(d,id)==value){Clear(s);return true;}
-    if(id=="background"){draft.SetCanvas(d,d.radius,value);}
-    else if(id=="color" || id=="label"){
-        let r=d.rows.Get(d.selected);
-        if(id=="color"){draft.SetStyle(d,value,r.label);}
-        else{draft.SetStyle(d,r.color,value);}
-    }else{
-        if(!Integer(value)){
-            d.error="Enter a whole number without leading zeros";return false;
-        }
-        let n=ParseI64(value);
-        if(id=="radius"){draft.SetCanvas(d,n,d.background);}
-        else if(ui.ParticleIndex(id)>0){Emission(d,id,value);}
-        else{
-            let r=d.rows.Get(d.selected);
-            var x=r.x;var y=r.y;var w=r.w;var h=r.h;
-            if(id=="x"){x=n;}else if(id=="y"){y=n;}else if(id=="w"){w=n;}else if(id=="h"){h=n;}
-            draft.SetRect(d,x,y,w,h);
-        }
-    }
-    if(d.error!=""){return false;}
-    Clear(s);return true;
-}
-fn Input(s:Session,v:gui.Ui){
-    let u=s.form;
-    if(v.key==13 || v.key==9){Apply(s);return;}
-    if(v.ctrl && v.key==65){u.replace=true;return;}
-    var value=u.buffer;
-    if(u.replace){value="";}
-    if(v.key==8 || (v.key==46 && u.replace)){
-        if(value.Len()>0){value=value.Substr(0,value.Len()-1);}
-    }else{
-        var more="";
-        if(v.key==258){more=v.text;}else if(v.ctrl && v.key==86){more=gui.paste();}
-        if(more==""){return;}
-        if(more.Len()>96-value.Len()){s.doc.error="Maximum 96 characters";return;}
-        let bytes=more.AsBytes();var i:int32=0;
-        while(i<bytes.Len()){
-            if(bytes[i]<32 || bytes[i]>126){s.doc.error="Expected printable ASCII";return;}
-            i+=1;
-        }
-        value+=more;
-    }
-    u.buffer=value;u.replace=false;s.doc.error="";
-}
-fn Save(s:Session,zh:bool){
-    let d=s.doc;
-    let text=draft.SaveText(d);
-    if(text==""){return;}
-    let file=files.SaveCanvas(s.root,s.path,d.saved,text);
-    if(!file.ok){d.error=file.error;if(d.error.Contains("changed")){s.conflict=true;}return;}
-    draft.Saved(d);s.published=true;s.conflict=false;
-    s.form.note=lang.Pick(zh,"画布已保存","Canvas saved");
-}
+fn Apply(s:Session)->bool{return s.Apply();}
+fn Input(s:Session,v:gui.Ui){s.Input(v);}
+fn Save(s:Session,zh:bool){s.Save(zh);}
 // Restore focus by UID only. The old row can now refer to another control.
-fn ReplaceDraft(s:Session,candidate:draft.Draft){
-    let d=s.doc;
-    if(candidate.nextUid>0 && d.nextUid>0){
-        candidate.selected= -1;
-        if(d.selected>=0){
-            candidate.selected=draft.Resolve(candidate,d.rows.Get(d.selected).uid);
-        }
-        candidate.uidFloor=Math.Imax(candidate.uidFloor,d.uidFloor);
-    }
-    Clear(s);s.doc=candidate;s.conflict=false;s.layout.fitted=true;
-}
-fn Reload(s:Session,v:gui.Ui){
-    let file=files.ReadCanvas(s.root,s.path);
-    if(!file.ok){s.doc.error=file.error;return;}
-    let candidate=draft.Open(file.text);
-    if(!candidate.valid){s.doc.error=candidate.error;return;}
-    ReplaceDraft(s,candidate);s.published=true;Reveal(s,v);
-}
+fn Reload(s:Session,v:gui.Ui){s.Reload(v);}
 // Called only after the file metadata changed. An active field, any
 // capture, a confirmation or a dirty draft takes precedence over reload.
-pub fn External(s:Session,a:inspector.View,v:gui.Ui,zh:bool){
-    let u=s.form;
-    if(a.source==s.doc.saved && a.preview.error==""){
-        if(s.conflict){u.note="";u.warning=false;}
-        s.conflict=false;return;
-    }
-    s.conflict=true;u.warning=true;
-    if(a.preview.error!=""){u.note=lang.Pick(zh,"磁盘画布无效，保留当前草稿","Invalid file on disk. Current draft retained.");return;}
-    if(Dirty(s) || s.drag!="" || u.field!="" || u.confirm!=""){
-        u.note=lang.Pick(zh,"磁盘内容已改变，保留当前草稿。重新载入将放弃改动。","File changed on disk. Reload to discard local changes.");return;
-    }
-    let verified=files.ReadCanvas(s.root,s.path);
-    if(!verified.ok || verified.text!=a.source){
-        u.note=lang.Pick(zh,"无法确认新版本，请手动重新载入","Could not verify this revision. Reload manually.");return;
-    }
-    let candidate=draft.Open(verified.text);
-    if(!candidate.valid){u.note=candidate.error;return;}
-    ReplaceDraft(s,candidate);s.watchCount+=1;
-    u.note=lang.Pick(zh,"已热重载磁盘画布","Canvas reloaded from disk");Reveal(s,v);
-}
-fn ScrollLayers(s:Session,v:gui.Ui){
-    let u=s.form;
-    if(v.host.x>=u.listX && v.host.x<u.listX+u.listW && v.host.y>=u.listY && v.host.y<u.listY+u.listH){
-        u.scroll-=v.wheel as int32;ui.ClampScroll(u,s.layout,v.height);
-    }
-}
-fn ClearDrop(u:ui.View){
-    u.dragId= -1;u.beforeId= -1;u.after=false;
-}
+pub fn External(s:Session,a:inspector.View,v:gui.Ui,zh:bool){s.External(a,v,zh);}
+fn ScrollLayers(s:Session,v:gui.Ui){s.ScrollLayers(v);}
 // Once the pointer is released the modal owns the destination. No editing
 // or external reload can renumber the selected or destination IDs until yes/no.
-fn OrderLayers(s:Session,v:gui.Ui,action:string,consent:bool){
-    let u=s.form;let d=s.doc;
-    var delta:int32= -1;if(action=="later"){delta=1;}
-    if(u.beforeId<0 && !draft.CanMove(d,delta)){return;}
-    if(d.nextUid==0 && !s.orderConfirmed && !consent){u.confirm=action;return;}
-    var moved=false;
-    if(u.beforeId>=0){moved=draft.MoveTo(d,u.beforeId,u.after);}
-    else{moved=draft.MoveSibling(d,delta);}
-    ClearDrop(u);
-    if(moved){s.orderConfirmed=true;}
-    Reveal(s,v);
-}
-fn BeginLayer(s:Session,v:gui.Ui,id:int64){
-    let d=s.doc;let u=s.form;
-    if(id<0 || id>=d.rows.Len() || id!=ui.RowAt(u,s.layout,v.host.x,v.host.y) ||
-        !mouse.Pressed(1) || !mouse.Foreground(v)){return;}
-    mouse.Capture(v);
-    if(!mouse.Owns(v)){return;}
-    ClearDrop(u);d.selected=id as int32;u.dragId=d.selected;
-    s.drag="layer";s.width=v.width;s.height=v.height;gui.drag_samples(v,true);
-}
-fn PreviewDrop(s:Session,v:gui.Ui){
-    let u=s.form;let d=s.doc;let source=u.dragId;
-    u.beforeId= -1;u.after=false;
-    let target=ui.RowAt(u,s.layout,v.host.x,v.host.y);
-    if(source!=d.selected || source<0 || source>=d.rows.Len() || target<0 || target>=d.rows.Len() || target==source){return;}
-    let parent=d.rows.Get(source).parent;
-    if(d.rows.Get(target).parent!=parent){return;}
-    let after=ui.LowerHalf(u,v.host.y);
-    // The gap next to the source is a no-op. Skip intervening child
-    // records, which need not be contiguous in the asset.
-    if((after && target<source) || (!after && target>source)){
-        var step:int32=1;if(after){step= -1;}
-        var i=source+step;
-        while(i!=target && d.rows.Get(i).parent!=parent){i+=step;}
-        if(i==target){return;}
-    }
-    u.beforeId=target;u.after=after;
-}
-fn Drag(s:Session,v:gui.Ui){
-    let u=s.form;let g=s.layout;
-    let abort=v.close || v.key==27 || v.key==516 || !mouse.Owns(v) || !mouse.Foreground(v) ||
-        v.width!=s.width || v.height!=s.height || (v.key==0 && !mouse.Pressed(1));
-    let layer=s.drag=="layer";
-    if(!abort && v.key!=512 && v.key!=514 && !(layer && v.wheel!=0)){return;}
-    v.dirty=true;
-    if(!abort){
-        if(layer){
-            if(v.wheel!=0){ScrollLayers(s,v);}
-            PreviewDrop(s,v);
-        }else if(s.drag=="pan"){
-            geo.Pan(g,v.host.x-s.px,v.host.y-s.py);s.px=v.host.x;s.py=v.host.y;
-        }else{
-            var grid:int64=1;if(u.snap){grid=4;}
-            geo.Update(g,v.host.x,v.host.y,grid);
-        }
-    }
-    if(!abort && v.key!=514){return;}
-    gui.drag_samples(v,false);if(mouse.Owns(v)){mouse.Release();}
-    s.drag="";
-    if(layer){
-        if(abort || u.beforeId<0){ClearDrop(u);Reveal(s,v);return;}
-        var action="earlier";if(u.beforeId>u.dragId){action="later";}
-        u.dragId= -1;
-        OrderLayers(s,v,action,false);return;
-    }
-    if(!abort && g.dragging && g.changed){
-        let r=g.rect;draft.SetRect(s.doc,r.x,r.y,r.w,r.h);
-    }
-    geo.Cancel(g);Reveal(s,v);
-}
-fn Begin(s:Session,v:gui.Ui){
-    let g=s.layout;let d=s.doc;
-    s.px=v.host.x;s.py=v.host.y;
-    if(!s.form.pan && !geo.Begin(g,d,s.px,s.py)){Reveal(s,v);return;}
-    Reveal(s,v);
-    if(mouse.Pressed(1)){mouse.Capture(v);}
-    if(!mouse.Owns(v)){geo.Cancel(g);return;}
-    s.drag="rect";if(s.form.pan){s.drag="pan";}
-    s.width=v.width;s.height=v.height;gui.drag_samples(v,true);
-}
-fn Nudge(s:Session,key:int64){
+fn OrderLayers(s:Session,v:gui.Ui,action:string,consent:bool){s.OrderLayers(v,action,consent);}
+fn BeginLayer(s:Session,v:gui.Ui,id:int64){s.BeginLayer(v,id);}
+fn PreviewDrop(s:Session,v:gui.Ui){s.PreviewDrop(v);}
+fn Drag(s:Session,v:gui.Ui){s.Drag(v);}
+fn Begin(s:Session,v:gui.Ui){s.Begin(v);}
+fn Nudge(s:Session,v:gui.Ui,key:int64){
     let d=s.doc;
     if(d.selected<0){return;}
     let r=d.rows.Get(d.selected);
-    var step:int64=1;if(mouse.Pressed(16)){step=10;}
+    var step:int64=1;if(mouse.Pressed(v,16)){step=10;}
     var x=r.x;var y=r.y;
     if(key==37){x-=step;}else if(key==39){x+=step;}
     else if(key==38){y-=step;}else{y+=step;}
     draft.SetRect(d,x,y,r.w,r.h);
 }
-pub fn Event(s:Session,v:gui.Ui,zh:bool)->bool{
-    let d=s.doc;let g=s.layout;let u=s.form;
-    if(s.drag!=""){Drag(s,v);return false;}
-    if(v.key==0 && !v.close && v.wheel==0){return false;}
-    v.dirty=true;
-    var id="";
-    if(v.key==513 && v.target.StartsWith("cd:")){id=v.target.Substr(3,v.target.Len()-3);}
-    if(u.confirm!=""){
-        if(v.key==27 || id=="no"){u.confirm="";ClearDrop(u);Reveal(s,v);return false;}
-        if(id!="yes"){return false;}
-        let action=u.confirm;u.confirm="";
-        if(action=="close"){return true;}
-        if(action=="reload"){Reload(s,v);return false;}
-        if(action=="earlier" || action=="later"){OrderLayers(s,v,action,true);return false;}
-        if(action=="upgrade"){draft.Upgrade(d);Reveal(s,v);}
-        if(action=="delete"){draft.Remove(d);Reveal(s,v);}
-        return false;
-    }
-    if(!v.close && (v.key==119 || (s.debug && v.key==27))){s.debug=!s.debug;return false;}
-    if(id=="gpu" && s.debug){device.Toggle(s.target);s.cached="";return false;}
-    if(id=="card"){return false;}
-    if(id=="copy"){
-        if(gui.copy(Json.Stringify(Diagnostics(s)))){u.note=lang.Pick(zh,"已复制诊断","Diagnostics copied");}
-        else{u.note=lang.Pick(zh,"复制失败","Copy failed");}
-        return false;
-    }
-    if(v.key==27 && u.field!="" && !v.close){Clear(s);return false;}
-    if(v.close || v.key==27 || id=="close"){
-        if(!Dirty(s)){return true;}
-        u.confirm="close";return false;
-    }
-    if(id=="reload"){
-        if(Dirty(s)){u.confirm="reload";}else{Reload(s,v);}
-        return false;
-    }
-    if(v.wheel!=0){
-        if(v.target=="cd:board"){geo.Zoom(g,v.host.x,v.host.y,v.wheel);}
-        else{ScrollLayers(s,v);}
-        return false;
-    }
-    if(v.ctrl && v.key==83){id="save";}
-    else if(v.ctrl && v.key==90){id="undo";}
-    else if(v.ctrl && v.key==89){id="redo";}
-    else if(u.field!="" && v.key!=513){Input(s,v);return false;}
-    else if(v.ctrl && v.key==68){id="duplicate";}
-    else if(v.key==46){id="delete";}
-    else if(v.key>=37 && v.key<=40){id="move";}
-    if(id==""){return false;}
-    if(id=="undo" && u.field!="" && u.buffer!=ui.Value(d,u.field)){Clear(s);return false;}
-    if(!Apply(s)){return false;}
-    if(id=="upgrade" && d.nextUid==0){u.confirm="upgrade";return false;}
-    if(d.nextUid>0 && (id=="play" || id=="prev" || id=="next" || id=="rewind")){
-        if(id=="play"){
-            u.playing=!u.playing;s.lastMs=Time.NowMs();s.remainder=0;
-            if(u.tick==2147483647){u.tick=0;}
-        }else{
-            u.playing=false;
-            if(id=="prev"){u.tick=Math.Imax(0,u.tick-1);}
-            else if(id=="next"){u.tick=Math.Imin(2147483647,u.tick+1);}
-            else{u.tick=0;}
-        }
-        return false;
-    }
-    if(id=="blend"){
-        var mode="add";if(ui.Value(d,"blend")=="add"){mode="alpha";}
-        Emission(d,"blend",mode);
-    }
-    else if(id=="save"){Save(s,zh);}
-    else if(id=="undo"){draft.Undo(d);}
-    else if(id=="redo"){draft.Redo(d);}
-    else if(id=="fit"){g.fitted=true;}
-    else if(id=="snap"){u.snap=!u.snap;}
-    else if(id=="child"){u.child=!u.child;}
-    else if(id=="pan"){u.pan=!u.pan;}
-    else if(id=="board"){Begin(s,v);return false;}
-    else if(id.StartsWith("drag:")){BeginLayer(s,v,ParseI64(id.Substr(5,id.Len()-5)));return false;}
-    else if(id=="earlier" || id=="later"){ClearDrop(u);OrderLayers(s,v,id,false);return false;}
-    else if(id=="move"){Nudge(s,v.key);}
-    else if(id=="duplicate"){draft.Duplicate(d);}
-    else if(id=="delete" && d.selected>=0){u.confirm="delete";}
-    else if(id=="panel" || id=="button" || id=="text" || id=="particles"){
-        var parent:int32= -1;if(u.child){parent=d.selected;}
-        draft.Append(d,id,parent);
-    }else if(id.StartsWith("row:")){
-        let n=ParseI64(id.Substr(4,id.Len()-4));
-        if(n>=0 && n<d.rows.Len()){d.selected=n as int32;}
-    }else if(id.StartsWith("field:")){
-        u.field=id.Substr(6,id.Len()-6);u.buffer=ui.Value(d,u.field);u.replace=true;
-    }
-    Reveal(s,v);return false;
-}
+pub fn Event(s:Session,v:gui.Ui,zh:bool)->bool{return s.Event(v,zh);}
 pub fn Diagnostics(s:Session)->json{
     let j=Json.Object();let d=s.doc;let g=s.layout;
     Json.Put(j,"asset",Json.FromString(s.path));

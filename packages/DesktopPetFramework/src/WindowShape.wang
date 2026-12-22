@@ -1,0 +1,142 @@
+// Scan-line regions for Cinder. The geometric pass uses the same coordinates
+// as the brush. A clipped window's previous back buffer is not a valid mask.
+import "DesktopPet.wang" as pet;
+@Version("1")
+
+pub fn Backend(platform:string,display:string,session:string,wayland:string)->string {
+    if(platform=="windows"){return "win32";}
+    if(platform=="macos"){return "appkit";}
+    if(platform!="linux"){return "unsupported";}
+    if(session.ToLower()=="wayland" || wayland!=""){return "wayland-unsupported";}
+    if(display.Trim()==""){return "x11-unavailable";}
+    return "x11";
+}
+
+// GUI capture belongs to the caller. Return the desired state. Linux GUI
+// releases the pointer before delivering the actual button-up message.
+pub fn Pointer(p:pet.Pet,s:pet.Screens,code:int64,x:int64,y:int64,captured:bool)->bool {
+    let px=p.x+x;let py=p.y+y;
+    if(code==513) {
+        if(p.held){p.Cancel();return false;}
+        return p.Down(px,py);
+    }
+    if(code==514){p.Up(s,px,py);return false;}
+    if(p.held && !captured){p.Cancel();return false;}
+    if(code==512 && p.held && !p.Move(s,px,py)){p.Cancel();}
+    return p.held;
+}
+
+fn First(x:float64)->int64 { return Math.Ceil(x-0.5) as int64; }
+fn Cross(y:float64,x1:float64,y1:float64,x2:float64,y2:float64)->float64 {
+    return x1+(x2-x1)*(y-y1)/(y2-y1);
+}
+fn Intersects(y:float64,a:float64,b:float64)->bool {
+    return (a<=y && b>y) || (b<=y && a>y);
+}
+
+pub class Mask {
+    size:int64;ok:bool;count:int64;
+    rows:List<int64>;runs:List<int64>;
+
+    pub fn Begin(size:int64)->bool {
+        self.size=0;self.count=0;self.ok=false;
+        if(size<100 || size>400){return false;}
+        if(self.rows.Len()==0){
+            var i:int32=0;
+            while(i<400){self.rows.Push(0);i+=1;}
+            i=0;
+            while(i<6400){self.runs.Push(0);i+=1;}
+        }
+        var y:int32=0;
+        while(y<size){self.rows.Set(y,0);y+=1;}
+        self.size=size;self.ok=true;return true;
+    }
+
+    pub fn Length(y:int64)->int64 {return self.rows.Get(y as int32);}
+    pub fn Left(y:int64,index:int64)->int64 {
+        let n=y*16+index;
+        return self.runs.Get(n as int32)/512;
+    }
+    pub fn Right(y:int64,index:int64)->int64 {
+        let n=y*16+index;
+        return self.runs.Get(n as int32)%512;
+    }
+    pub fn Contains(x:int64,y:int64)->bool {
+        if(!self.ok || x<0 || y<0 || x>=self.size || y>=self.size){return false;}
+        var i:int64=0;
+        while(i<self.Length(y)){
+            if(x>=self.Left(y,i) && x<self.Right(y,i)){return true;}
+            i+=1;
+        }
+        return false;
+    }
+
+    // Sorted, non-overlapping [left,right) runs. Touching spans merge. Stop on
+    // overflow rather than filling an empty gap that should accept a click.
+    pub fn Span(y:int64,x0:int64,x1:int64) {
+        if(!self.ok || y<0 || y>=self.size){return;}
+        var l=Math.Imax(0,x0);var r=Math.Imin(self.size,x1);
+        if(l>=r){return;}
+        let n=self.Length(y);
+        var a:int64=0;
+        while(a<n && self.Right(y,a)<l){a+=1;}
+        var b=a;
+        while(b<n && self.Left(y,b)<=r){
+            l=Math.Imin(l,self.Left(y,b));r=Math.Imax(r,self.Right(y,b));b+=1;
+        }
+        let after=n+1-(b-a);
+        if(after>16){self.ok=false;return;}
+        let base=y*16;
+        if(after>n){
+            var i=n;
+            while(i>a){
+                let dst=base+i;let src=dst-1;
+                self.runs.Set(dst as int32,self.runs.Get(src as int32));i-=1;
+            }
+        }else if(after<n){
+            var i=b;
+            while(i<n){
+                let dst=base+i+after-n;let src=base+i;
+                self.runs.Set(dst as int32,self.runs.Get(src as int32));i+=1;
+            }
+        }
+        let pos=base+a;
+        self.runs.Set(pos as int32,l*512+r);
+        self.rows.Set(y as int32,after);self.count+=after-n;
+    }
+
+    pub fn Oval(cx:float64,cy:float64,rx:float64,ry:float64) {
+        if(!self.ok || rx<=0.0 || ry<=0.0){return;}
+        var y=Math.Imax(0,First(cy-ry));
+        let end=Math.Imin(self.size,First(cy+ry));
+        while(y<end){
+            let t=((y as float64)+0.5-cy)/ry;
+            if(t>= -1.0 && t<=1.0){
+                let extent=rx*Math.Sqrt(1.0-t*t);
+                self.Span(y,First(cx-extent),First(cx+extent));
+            }
+            y+=1;
+        }
+    }
+
+    pub fn Triangle(x1:float64,y1:float64,x2:float64,y2:float64,x3:float64,y3:float64) {
+        if(!self.ok){return;}
+        var row=Math.Imax(0,Math.Imin(First(y1),Math.Imin(First(y2),First(y3))));
+        let end=Math.Imin(self.size,Math.Imax(First(y1),Math.Imax(First(y2),First(y3))));
+        while(row<end){
+            let y=(row as float64)+0.5;
+            var a=0.0;var b=0.0;
+            if(Intersects(y,y1,y2)){a=Cross(y,x1,y1,x2,y2);}
+            else{a=Cross(y,x1,y1,x3,y3);}
+            if(Intersects(y,y2,y3)){b=Cross(y,x2,y2,x3,y3);}
+            else{b=Cross(y,x1,y1,x3,y3);}
+            if(a<b){self.Span(row,First(a),First(b));}
+            else{self.Span(row,First(b),First(a));}
+            row+=1;
+        }
+    }
+}
+
+pub fn New()->Mask {
+    return new Mask{size:0,ok:false,count:0,rows:List.New(),runs:List.New()};
+}

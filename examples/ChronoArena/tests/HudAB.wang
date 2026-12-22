@@ -1,0 +1,160 @@
+// Test entry only. Keep one foreground window and one swap policy for all runs.
+import gui;
+import os;
+import "AppEvents.wang" as events;
+import "../../../src/render/FixedTick.wang" as fixed;
+import "../src/Combat.wang" as game;
+import "../src/Arena.wang" as arena;
+import "../src/Input.wang" as input;
+import "../src/Replay.wang" as replay;
+import "../src/Impact.wang" as impact;
+import "../src/Presentation.wang" as presentation;
+
+@Version("1")
+
+let LENGTH: int32=180;
+let BLOCKS: int32=6;
+
+class Sample {
+    interval: int64;
+    draw: int64;
+    hud: int64;
+    present: int64;
+    batches: int64;
+    pending: int64;
+}
+
+fn Grouped(block: int32) -> bool {
+    // Three matched pairs, reversing the middle pair to reduce order bias.
+    return block==1 || block==2 || block==5;
+}
+
+fn Report(data: List<Sample>,block: int32,grouped: bool) {
+    let interval: List<int64> = List.New();
+    let draw: List<int64> = List.New();
+    let hud: List<int64> = List.New();
+    let present: List<int64> = List.New();
+    let combined: List<int64> = List.New();
+    var low: int64=1000;
+    var high: int64=0;
+    var tail: int64=0;
+    var i: int32=0;
+    while (i<data.Len()) {
+        let current=i/LENGTH;
+        if ((block<0 || block==current) && Grouped(current)==grouped) {
+            let s=data.Get(i);
+            Assert(s.draw>=s.hud && s.present>=0 && s.interval>=s.draw+s.present);
+            interval.Push(s.interval);
+            draw.Push(s.draw);
+            hud.Push(s.hud);
+            present.Push(s.present);
+            combined.Push(s.draw+s.present);
+            if (s.batches<low) { low=s.batches; }
+            if (s.batches>high) { high=s.batches; }
+            if (s.pending>0) { tail+=1; }
+        }
+        i+=1;
+    }
+    var name="A";
+    if (grouped) { name="B"; }
+    if (block>=0) {
+        Assert(interval.Len()==LENGTH);
+        name=name+ToString(block+1);
+    } else {
+        Assert(interval.Len()==LENGTH*3);
+        Io.Println("{name} shape_batches={low}..{high} frames_with_pending_shapes={tail}");
+    }
+    presentation.Report(interval,name+"_interval");
+    presentation.Report(draw,name+"_draw_cpu");
+    presentation.Report(present,name+"_present_cpu");
+    presentation.Report(hud,name+"_hud_cpu");
+    presentation.Report(combined,name+"_draw_and_present");
+}
+
+fn main() {
+    if (os.platform()!="macos") { Io.Println("HudAB requires macOS AppKit"); os.exit(1); }
+    let data: List<Sample> = List.New();
+    while (data.Len()<LENGTH*BLOCKS) {
+        data.Push(new Sample { interval:0,draw:0,hud:0,present:0,batches:0,pending:0 });
+    }
+    let v=gui.window("Chrono Arena   /   HUD comparison",1280,720);
+    let scene=arena.New(v);
+    let post=impact.New(v);
+    let renderer=presentation.New(true);
+    let focus=input.New();
+    events.WaitFocused(focus,v);
+    var block: int32=0;
+    while (block<BLOCKS) {
+        renderer.groupBars=Grouped(block);
+        let c=input.New();
+        let tape=replay.New();
+        let tick=fixed.DtFromFps(120);
+        let clock=fixed.StepperNew(tick,8);
+        let elapsed=fixed.DtFromFps(60);
+        var prior=game.New();
+        var state=game.New();
+        var hit: int64= -1000000;
+        var last=gui.micros();
+        var i: int32=0;
+        while (i<LENGTH*2) {
+            if (i==LENGTH) {
+                Assert(state.tick==360 && game.Hash(state)==458928876);
+                state=game.New();
+                prior=game.New();
+                hit= -1000000;
+            }
+            gui.poll(v);
+            input.Poll(focus,v);
+            Assert(!v.close && focus.focused && !focus.quit && v.width==1280 && v.height==720);
+            let index=i%LENGTH;
+            let visual=(index as int64)*1000000/60;
+            let step=fixed.StepperAdvance(clock,elapsed,tick);
+            Assert(step.Ok && !step.Overflow && step.Steps==2);
+            var j: int64=0;
+            while (j<step.Steps) {
+                tape.Feed(c,state.tick);
+                let next=game.Step(state,c.dx,c.dz,c.attack,c.dodge,c.slow,c.field);
+                if (next.hp<state.hp || next.enemyHp<state.enemyHp) { hit=visual; }
+                prior=state;
+                state=next;
+                input.Consume(c);
+                j+=1;
+            }
+            let labels=v.labels.Len();
+            let start=gui.micros();
+            renderer.Draw(v,scene,post,prior,state,step.Alpha,(visual-hit)/1000,0,true);
+            let pending=v.host.vertices;
+            let swap=gui.micros();
+            gui.present(v);
+            let end=gui.micros();
+            if (i>=LENGTH) {
+                Assert(v.labels.Len()==labels && labels<320);
+                let s=data.Get(block*LENGTH+i-LENGTH);
+                s.interval=end-last;
+                s.draw=swap-start;
+                s.hud=swap-renderer.postEnd;
+                s.present=end-swap;
+                s.batches=v.host.batches;
+                s.pending=pending;
+            }
+            last=end;
+            i+=1;
+        }
+        Assert(state.tick==360 && game.Hash(state)==458928876);
+        input.Release(c);
+        block+=1;
+    }
+    let device=v.host.renderer;
+    input.Release(focus);
+    impact.Release(v,post);
+    arena.Release(v,scene);
+    gui.shutdown(v);
+    Io.Println("HudAB {device} 1280x720 AB BA AB warm={LENGTH} measured={LENGTH} hash=458928876");
+    block=0;
+    while (block<BLOCKS) {
+        Report(data,block,Grouped(block));
+        block+=1;
+    }
+    Report(data,-1,false);
+    Report(data,-1,true);
+}

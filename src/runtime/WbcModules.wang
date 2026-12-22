@@ -1,0 +1,584 @@
+// Read-only build-lib WANGWBC1 module inventory. No loading or execution.
+// ok describes framing, hashes and table consistency, not installability.
+// A skipped source function has no program row. The caller must also bind
+// the compiler's execution report to sha256 and enforce its release policy.
+import binary;
+@Version("1")
+
+pub class Report {
+    ok:bool;
+    error:string;
+    abi:int32;
+    target:string;
+    modules:List<string>;
+    entry:string;
+    edges:List<string>; // Only explicit WBC import IDs, never inferred from source.
+    methods:int32;
+    globalInit:bool; // Compiler-generated method, not counted in pack.stats.lowered.
+    globalsHash:string; // Program globals table and initializer ID.
+    declarations:int32; // Verified virtual interface slots, no executable code.
+    unresolved:int32; // Other absent code indices, conservatively including externs.
+    unresolvedMethods:List<string>; // First 32 module::method labels in program order.
+    nativeSlab:bool;
+    source:bool;
+    sha256:string; // Whole file, including its trailer.
+    metadataHash:string; // Entire WANGMETA payload, not solely type layouts.
+}
+
+fn Reject(error:string)->Report {
+    return new Report {ok:false,error:error,abi:0,target:"",modules:List.New(),entry:"",
+        edges:List.New(),methods:0,globalInit:false,globalsHash:"",declarations:0,unresolved:0,
+        unresolvedMethods:List.New(),nativeSlab:false,source:false,sha256:"",metadataHash:""};
+}
+
+fn Hash(data:bytes,start:int32,end:int32)->string {
+    return Crypto.Sha256Hex(Crypto.HexEncode(data.Slice(start,end)));
+}
+
+class TypeRow {
+    id:int64; name:string; kind:int64; generic:int64;
+    bases:int32; count:int32;
+}
+
+class MethodRow {
+    owner:int64; name:string; params:int32; code:int64; declaration:bool;
+    signature:int32; stop:int32;
+}
+
+// Scalar register representation of build-lib type refs. Bool occupies
+// an I64 register, both floating-point widths use F64.
+fn Register(tag:int32)->int32 {
+    if (tag==0) { return 0; }
+    if (tag==12) { return 5; }
+    if (tag==10 || tag==11) { return 3; }
+    if (tag==1 || tag==5 || tag==9) { return 2; }
+    return 1;
+}
+
+// Each read stays within one hashed section. Once an overrun occurs all
+// further reads fail closed, including loop counts. No u32 is narrowed first.
+class Reader {
+    data:bytes;
+    pos:int32;
+    end:int32;
+    bad:bool;
+    methods:int32;
+    declarations:int32;
+    types:List<TypeRow>;
+    ids:Map<int64,int32>;
+    rows:List<MethodRow>;
+    headers:List<int32>;
+    globalInit:bool;
+    globalsHash:string;
+    unresolved:int32;
+    unresolvedMethods:List<string>;
+    modules:List<string>;
+    entry:string;
+    edges:List<string>;
+
+    fn Skip(n:int32) {
+        if (self.bad || n<0 || n>self.end-self.pos) { self.bad=true; return; }
+        self.pos+=n;
+    }
+
+    fn Num(width:int32)->int64 {
+        let at=self.pos;
+        self.Skip(width);
+        if (self.bad) { return 0; }
+        return binary.read_le(self.data,at,width);
+    }
+
+    fn Bounded(limit:int32)->int32 {
+        let n=self.Num(4);
+        if (n>limit) { self.bad=true; return 0; }
+        return n as int32;
+    }
+
+    fn Count()->int32 { return self.Bounded(1048576); }
+
+    fn Text(limit:int32)->string {
+        let n=self.Bounded(limit);
+        let at=self.pos;
+        self.Skip(n);
+        if (self.bad) { return ""; }
+        let raw=self.data.Slice(at,self.pos);
+        if (!Bytes.IsValidUtf8(raw)) { self.bad=true; return ""; }
+        return raw.AsString();
+    }
+
+    fn TypeRef() {
+        // Array and fixed-array tags wrap another type. Avoid recursion.
+        while (!self.bad) {
+            let tag=self.Num(1);
+            if (tag==15) { self.Skip(4); }
+            else if (tag!=14) {
+                if (tag==12) { self.Skip(4); }
+                else if (tag==13) { self.Skip(2); }
+                else if (tag>15) { self.bad=true; }
+                return;
+            }
+        }
+    }
+
+    fn AbiMatches(tag:int32)->bool {
+        if (tag==0) { return self.Num(1)==0; }
+        if (tag==12) { return self.Num(1)==2; }
+        return self.Num(1)==1 && self.Num(1)==tag-1;
+    }
+
+    fn ReadTypes()->bool {
+        let n=self.Bounded(65536);
+        if (n<self.modules.Len()) { return false; }
+        var i:int32=0;
+        while (i<n && !self.bad) {
+            let id=self.Num(4);
+            let name=self.Text(4096);
+            let kind=self.Num(1);
+            if (name=="" || self.ids.Has(id) || kind>3 || (kind==2 && self.Num(1)>10)) { return false; }
+            let generic=self.Num(2);
+            // Compiler-generated module owners are also tagged Interface.
+            if (i<self.modules.Len()) {
+                if (id!=i || kind!=3 || name!=self.modules.Get(i)) { return false; }
+            } else if (id==4294967294) {
+                if (name!="String" || kind!=1) { return false; }
+            } else if (id<self.modules.Len() || id>=4294967294) { return false; }
+            var fields=self.Count();
+            if (kind==3 && (fields!=0 || generic!=0)) { return false; }
+            while (fields>0 && !self.bad) {
+                self.Text(16777216);
+                self.TypeRef();
+                self.Skip(8);
+                fields-=1;
+            }
+            let count=self.Bounded(n);
+            let bases=self.pos;
+            if (count>0) {
+                if (kind!=1) { return false; }
+                let used:Map<int64,bool> = Map.New();
+                var j:int32=0;
+                while (j<count && !self.bad) {
+                    let parent=self.Num(4);
+                    if (parent<self.modules.Len() || !self.ids.Has(parent) || used.Has(parent) ||
+                        self.types.Get(self.ids.Get(parent)).kind!=3) { return false; }
+                    used.Set(parent,true);
+                    j+=1;
+                }
+            }
+            self.Skip(8);
+            self.Skip(self.Count()*4+32);
+            self.ids.Set(id,i);
+            self.types.Push(new TypeRow{id:id,name:name,kind:kind,generic:generic,bases:bases,count:count});
+            i+=1;
+        }
+        return !self.bad;
+    }
+
+    fn ReadMethod()->bool {
+        if (self.Num(4)!=self.rows.Len()) { return false; }
+        let owner=self.Num(4);
+        let name=self.Text(4096);
+        if (name=="" || !self.ids.Has(owner) || owner==4294967294) { return false; }
+        let typ=self.types.Get(self.ids.Get(owner));
+        let params=self.Bounded(255);
+        let signature=self.pos;
+        var receiver:int64= -1;
+        var i:int32=0;
+        while (i<=params && !self.bad) {
+            let tag=self.Num(1);
+            if (tag>12 || (tag==0 && i<params)) { return false; }
+            if (tag==12) {
+                let id=self.Num(4);
+                if (!self.ids.Has(id)) { return false; }
+                if (i==0 && params>0) { receiver=id; }
+            }
+            i+=1;
+        }
+        let stop=self.pos;
+        let flags=self.Num(4);
+        let present=self.Num(1);
+        var code:int64=4294967295;
+        if (present==1) {
+            if (self.Num(4)!=0) { return false; }
+            code=self.Num(4);
+            if (code>=65536) { return false; }
+        } else if (present!=0) { return false; }
+        let declaration=owner>=self.modules.Len() && typ.kind==3;
+        if (owner<self.modules.Len()) {
+            if (flags!=1 && flags!=13 && flags!=17 && flags!=33) { return false; }
+            if ((flags==17 || flags==33) && present!=0) { return false; }
+        } else {
+            if (flags!=2 || receiver!=owner) { return false; }
+            if (declaration) {
+                if (present!=0 || name.Contains(".")) { return false; }
+            } else if (typ.kind!=1 || !name.StartsWith(typ.name+".")) { return false; }
+        }
+        if (self.Count()!=params) { return false; }
+        var at=signature;
+        while (at<stop && !self.bad) {
+            let tag=self.data[at] as int32;
+            if (!self.AbiMatches(tag)) { return false; }
+            at+=1;
+            if (tag==12) { at+=4; }
+        }
+        if (self.bad) { return false; }
+        self.rows.Push(new MethodRow {owner:owner,name:name,params:params,code:code,
+            declaration:declaration,signature:signature,stop:stop});
+        return true;
+    }
+
+    // A class may advertise a slot only when it supplies a matching method.
+    // Both receivers were checked against their respective owners already.
+    fn ImplementationSignatures(names:Map<string,int32>,heads:Map<int64,int32>,links:List<int32>)->bool {
+        var budget:int32=16777216;
+        for i in 0..self.types.Len() {
+            let t=self.types.Get(i);
+            var j:int32=0;
+            while (j<t.count) {
+                let parent=binary.read_le(self.data,t.bases+4*j,4);
+                var index=heads.GetOr(parent,-1);
+                while (index>=0) {
+                    let slot=self.rows.Get(index);
+                    let length=slot.stop-slot.signature;
+                    budget-=t.name.Len()+slot.name.Len()+length;
+                    if (budget<0) { return false; }
+                    let target=names.GetOr(ToString(t.id)+"|"+t.name+"."+slot.name,-1);
+                    if (target<0) { return false; }
+                    let row=self.rows.Get(target);
+                    if (row.params!=slot.params || row.stop-row.signature!=length) { return false; }
+                    var at:int32=5;
+                    while (at<length) {
+                        if (self.data[slot.signature+at]!=self.data[row.signature+at]) { return false; }
+                        at+=1;
+                    }
+                    index=links.Get(index);
+                }
+                j+=1;
+            }
+        }
+        return true;
+    }
+
+    // Follow the metadata method table independently of the program table.
+    // An unresolved method must not disappear by omitting a program row.
+    fn Metadata()->bool {
+        if (self.Num(4)!=0x474e4157 || self.Num(4)!=0x4154454d ||
+            self.Num(4)!=1 || self.Num(4)!=1) { return false; }
+        self.Skip(12);
+        if (!self.ReadTypes()) { return false; }
+        let names:Map<string,int32> = Map.New();
+        let heads:Map<int64,int32> = Map.New();
+        let links:List<int32> = List.New();
+        var n=self.Bounded(131072);
+        while (n>0 && !self.bad) {
+            if (!self.ReadMethod()) { return false; }
+            let row=self.rows.Get(self.rows.Len()-1);
+            let key=ToString(row.owner)+"|"+row.name;
+            if (names.Has(key)) { return false; }
+            let index=self.rows.Len()-1;
+            names.Set(key,index);
+            links.Push(heads.GetOr(row.owner,-1));
+            if (row.declaration) { heads.Set(row.owner,index); }
+            n-=1;
+        }
+        if (self.bad || !self.ImplementationSignatures(names,heads,links)) { return false; }
+        n=self.Count();
+        while (n>0 && !self.bad) {
+            self.Text(16777216);
+            if (self.Num(1)>1) { return false; }
+            self.Skip(4);
+            n-=1;
+        }
+        self.Skip(self.Count()*24);
+        return !self.bad && self.pos==self.end;
+    }
+
+    fn Constants(program:bool) {
+        var n=self.Count();
+        while (n>0 && !self.bad) {
+            let tag=self.Num(1);
+            if (tag<2) { self.Skip(8); }
+            else if (tag==2) { self.Text(16777216); }
+            else if (tag==3) { self.Skip(self.Bounded(16777216)); }
+            else if (program && tag<=5) { self.Skip(4); }
+            else { self.bad=true; }
+            n-=1;
+        }
+    }
+
+    fn Code()->bool {
+        self.methods=self.Bounded(65536);
+        var n=self.methods;
+        while (n>0 && !self.bad) {
+            self.headers.Push(self.pos);
+            self.Skip(2);
+            let params=self.Num(2) as int32;
+            self.Skip(params+1);
+            let length=self.Count();
+            if (length==0) { return false; }
+            self.Skip(length*8);
+            self.Constants(false);
+            self.Skip(self.Count()*21);
+            n-=1;
+        }
+        return !self.bad && self.pos==self.end;
+    }
+
+    fn StackMaps()->bool {
+        var n=self.Count();
+        if (n!=self.methods) { return false; }
+        while (n>0 && !self.bad) {
+            let size=self.Bounded(self.end-self.pos);
+            let stop=self.pos+size;
+            if (self.Num(4)!=1) { return false; }
+            var points=self.Count();
+            self.Skip(4);
+            while (points>0 && !self.bad) {
+                self.Skip(4);
+                self.Skip(self.Count()*2);
+                let types=self.Num(2) as int32;
+                self.Skip(types*4);
+                points-=1;
+            }
+            if (self.pos!=stop) { return false; }
+            n-=1;
+        }
+        return !self.bad && self.pos==self.end;
+    }
+
+    fn Modules()->bool {
+        let count=self.Bounded(65536);
+        let names:Map<string,bool> = Map.New();
+        let from:List<int32> = List.New();
+        let to:List<int32> = List.New();
+        var i:int32=0;
+        while (i<count && !self.bad) {
+            // build-lib emits dense IDs in wire order.
+            if (self.Num(4)!=i) { return false; }
+            let name=self.Text(4096);
+            if (name=="" || name.Contains(">") || names.Has(name)) { return false; }
+            names.Set(name,true);
+            self.modules.Push(name);
+            let flag=self.Num(1);
+            if (flag>1 || (flag==1 && self.entry!="")) { return false; }
+            if (flag==1) { self.entry=name; }
+            var imports=self.Bounded(count);
+            if (imports>262144-from.Len()) { return false; }
+            while (imports>0 && !self.bad) {
+                from.Push(i);
+                to.Push(self.Bounded(count-1));
+                imports-=1;
+            }
+            self.Skip(32);
+            i+=1;
+        }
+        if (self.bad || self.entry=="") { return false; }
+        i=0;
+        var budget:int32=16777216;
+        while (i<from.Len()) {
+            let a=self.modules.Get(from.Get(i));
+            let b=self.modules.Get(to.Get(i));
+            budget-=a.AsBytes().Len()+b.AsBytes().Len()+1;
+            if (budget<0) { return false; }
+            self.edges.Push(a+">"+b);
+            i+=1;
+        }
+        return true;
+    }
+
+    fn MirrorTypes()->bool {
+        if (self.Count()!=self.types.Len()) { return false; }
+        var i:int32=0;
+        while (i<self.types.Len() && !self.bad) {
+            let t=self.types.Get(i);
+            if (self.Num(4)!=t.id || self.Text(4096)!=t.name || self.Num(2)!=t.generic ||
+                self.Count()!=t.count) { return false; }
+            var j:int32=0;
+            while (j<t.count && !self.bad) {
+                if (self.Num(4)!=binary.read_le(self.data,t.bases+4*j,4)) { return false; }
+                j+=1;
+            }
+            if (self.Num(4)!=t.id) { return false; }
+            i+=1;
+        }
+        return !self.bad;
+    }
+
+    fn CodeMatches(row:MethodRow,regs:int64)->bool {
+        let header=self.headers.Get(row.code as int32);
+        if (binary.read_le(self.data,header,2)!=regs ||
+            binary.read_le(self.data,header+2,2)!=row.params) { return false; }
+        var at=row.signature;
+        var reg=header+4;
+        while (at<row.stop) {
+            let tag=self.data[at] as int32;
+            if (Register(tag)!=self.data[reg]) { return false; }
+            if (tag==12) { at+=4; }
+            at+=1;
+            reg+=1;
+        }
+        return true;
+    }
+
+    fn Program()->bool {
+        if (!self.MirrorTypes()) { return false; }
+        let functions=self.Count();
+        if (functions!=self.rows.Len()) { return false; }
+        let owners:Map<int64,int64> = Map.New();
+        let seen=Bytes.New(self.methods);
+        var lastName="";
+        var i:int32=0;
+        while (i<functions && !self.bad) {
+            if (self.Num(4)!=i) { return false; }
+            let row=self.rows.Get(i);
+            let moduleId=self.Num(4);
+            if (moduleId>=self.modules.Len() || (row.owner<self.modules.Len() && row.owner!=moduleId)) { return false; }
+            if (owners.Has(row.owner) && owners.Get(row.owner)!=moduleId) { return false; }
+            owners.Set(row.owner,moduleId);
+            lastName=self.Text(4096);
+            if (lastName!=row.name || self.Count()!=row.params) { return false; }
+            var j:int32=0;
+            while (j<row.params) {
+                if (self.Num(1)!=j) { return false; }
+                j+=1;
+            }
+            let regs=self.Num(2);
+            if (regs<row.params || regs>256) { return false; }
+            let code=self.Num(4);
+            if (code!=row.code) { return false; }
+            if (row.declaration) {
+                if (regs!=row.params) { return false; }
+                self.declarations+=1;
+            } else if (code==4294967295) {
+                if (regs!=row.params) { return false; }
+                self.unresolved+=1;
+                if (self.unresolvedMethods.Len()<32) {
+                    var name=lastName;
+                    if (name.Len()>256) { name=name.Substr(0,253)+"..."; }
+                    self.unresolvedMethods.Push(self.modules.Get(moduleId as int32)+"::"+name);
+                }
+            }
+            else {
+                if (code>=self.methods || seen[code as int32]!=0 || !self.CodeMatches(row,regs)) { return false; }
+                seen[code as int32]=1;
+            }
+            self.Skip(8);
+            i+=1;
+        }
+        if (functions-self.unresolved-self.declarations!=self.methods) { return false; }
+        self.Constants(true);
+        var n=self.Count();
+        while (n>0 && !self.bad) {
+            self.Skip(4);
+            self.Text(16777216);
+            self.Text(16777216);
+            self.Skip(16);
+            n-=1;
+        }
+        n=self.Count();
+        while (n>0 && !self.bad) {
+            if (self.Num(4)>=functions) { return false; }
+            self.Skip(self.Count()*20);
+            n-=1;
+        }
+        n=self.Count();
+        while (n>0 && !self.bad) {
+            if (self.Num(4)>=functions) { return false; }
+            self.Skip(4);
+            self.Skip(self.Count()+2);
+            n-=1;
+        }
+        let debug=self.Num(1);
+        if (debug>1) { return false; }
+        if (debug==1) {
+            n=self.Count();
+            while (n>0 && !self.bad) {
+                self.Skip(4);
+                self.Text(16777216);
+                self.Skip(8);
+                n-=1;
+            }
+            n=self.Count();
+            while (n>0 && !self.bad) {
+                self.Skip(1);
+                self.Text(16777216);
+                n-=1;
+            }
+        }
+        let start=self.pos;
+        let globals=self.Count();
+        i=0;
+        while (i<globals && !self.bad) {
+            if (self.Num(4)!=i || self.Num(4)>=self.modules.Len()) { return false; }
+            self.Text(16777216);
+            if (self.Num(1)>3 || self.Num(1)>3) { return false; }
+            i+=1;
+        }
+        let init=self.Num(4);
+        if (self.bad || self.pos!=self.end) { return false; }
+        if (init==4294967295) { if (globals>0) { return false; } }
+        else {
+            // In build-lib the synthetic method is appended to both tables.
+            if (globals==0 || functions==0 || self.methods==0 || init!=functions-1 ||
+                lastName!="__wang_globals_init" || self.rows.Get(functions-1).code!=self.methods-1) {
+                return false;
+            }
+            self.globalInit=true;
+        }
+        self.globalsHash=Hash(self.data,start,self.end);
+        return true;
+    }
+}
+
+pub fn Inspect(data:bytes)->Report {
+    if (data.Len()<48 || data.Len()>16777216) { return Reject("wbc_size"); }
+    if (Crypto.HexEncode(data.Slice(0,8))!="57414e4757424331") { return Reject("wbc_magic"); }
+    let end=data.Len()-32;
+    if (Hash(data,0,end)!=Crypto.HexEncode(data.Slice(end,data.Len()))) { return Reject("wbc_digest"); }
+    let modules:List<string> = List.New();
+    let edges:List<string> = List.New();
+    let unresolvedMethods:List<string> = List.New();
+    let r=new Reader {data:data,pos:8,end:end,bad:false,methods:0,declarations:0,types:List.New(),ids:Map.New(),
+        rows:List.New(),headers:List.New(),globalInit:false,globalsHash:"",
+        unresolved:0,unresolvedMethods:unresolvedMethods,modules:modules,entry:"",edges:edges};
+    if (r.Num(4)!=1) { return Reject("wbc_abi"); }
+    let target=r.Text(7);
+    if (target!="server" && target!="app" && target!="android" && target!="ios") {
+        return Reject("wbc_target");
+    }
+    let starts:List<int32> = List.New();
+    let stops:List<int32> = List.New();
+    while (starts.Len()<13) { starts.Push(0); stops.Push(0); }
+    var metadata="";
+    while (r.pos<end) {
+        let id=r.Num(1) as int32;
+        if (id<1 || id==5 || id>12) { return Reject("wbc_section"); }
+        if (starts.Get(id)!=0) { return Reject("wbc_duplicate_section"); }
+        let length=r.Bounded(end-r.pos);
+        let digest=r.pos;
+        r.Skip(32);
+        let start=r.pos;
+        r.Skip(length);
+        if (r.bad) { return Reject("wbc_section_size"); }
+        let hash=Hash(data,start,r.pos);
+        if (hash!=Crypto.HexEncode(data.Slice(digest,start))) { return Reject("wbc_section_digest"); }
+        if (id==1) { metadata=hash; }
+        starts.Set(id,start);
+        stops.Set(id,r.pos);
+    }
+    if (starts.Get(6)==0) { return Reject("wbc_missing_program"); }
+    r.pos=starts.Get(6); r.end=stops.Get(6);
+    if (r.Num(4)!=1 || !r.Modules()) { return Reject("wbc_program"); }
+    let rest=r.pos;
+    r.pos=starts.Get(1); r.end=stops.Get(1);
+    if (!r.Metadata()) { return Reject("wbc_metadata"); }
+    r.pos=starts.Get(2); r.end=stops.Get(2);
+    if (!r.Code()) { return Reject("wbc_code"); }
+    r.pos=starts.Get(3); r.end=stops.Get(3);
+    if (!r.StackMaps()) { return Reject("wbc_stackmap"); }
+    r.pos=rest; r.end=stops.Get(6);
+    if (!r.Program()) { return Reject("wbc_program"); }
+    return new Report {ok:true,error:"",abi:1,target:target,modules:modules,entry:r.entry,
+        edges:edges,methods:r.methods,globalInit:r.globalInit,globalsHash:r.globalsHash,
+        declarations:r.declarations,unresolved:r.unresolved,unresolvedMethods:unresolvedMethods,nativeSlab:starts.Get(7)!=0,
+        source:starts.Get(4)!=0,sha256:Hash(data,0,data.Len()),metadataHash:metadata};
+}

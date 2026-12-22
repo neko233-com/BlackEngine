@@ -1,0 +1,155 @@
+// Deterministic runtime module selection. Resolve the complete graph first;
+// never publish a partially traversed or unsatisfied deployment plan.
+import "Asmdef.wang" as asm;
+@Version("1")
+
+pub class Plan {
+    ok:bool;
+    error:string;
+    retained:List<string>;
+    excluded:List<string>;
+    reasons:List<string>; // One per graph definition, in registration order.
+}
+
+fn Failure(reason:string)->Plan {
+    return new Plan {ok:false,error:reason,retained:List.New(),excluded:List.New(),reasons:List.New()};
+}
+
+class Selection {
+    index:Map<string,int32>;
+    roles:Map<string,string>;
+    reasons:List<string>;
+    retained:List<bool>;
+    queue:List<int32>;
+
+    fn Configure(names:List<string>,role:string)->string {
+        var i:int32=0;
+        while (i<names.Len()) {
+            let name=names.Get(i);
+            if (!self.index.Has(name)) { return "unknown "+role+" module: "+name; }
+            if (self.roles.Has(name)) {
+                return "duplicate module configuration: "+name+" ("+self.roles.Get(name)+", "+role+")";
+            }
+            self.roles.Set(name,role);
+            i+=1;
+        }
+        return "";
+    }
+
+    // Roots always win. If a dependency is both optional and required,
+    // identify its first required parent. No module enters the queue twice.
+    fn Keep(i:int32,reason:string) {
+        if (!self.retained.Get(i)) {
+            self.retained.Set(i,true);
+            self.reasons.Set(i,reason);
+            self.queue.Push(i);
+        } else if (reason.StartsWith("required:") && self.reasons.Get(i).StartsWith("optional:")) {
+            self.reasons.Set(i,reason);
+        }
+    }
+
+    fn Seed(g:asm.AsmGraph,level:string,platform:string,defines:List<string>)->string {
+        var i:int32=0;
+        while (i<g.defs.Len()) {
+            let d=g.defs.Get(i);
+            let role=self.roles.GetOr(d.name,"");
+            var block="";
+            if (role=="exclude") { block="exclude"; }
+            else if (d.test_assembly) { block="testAssembly"; }
+            else if (!asm.PlatformMatches(d,platform)) { block="platform"; }
+            else if (!asm.ConstraintsSatisfied(d,defines)) { block="define"; }
+            self.retained.Push(false);
+            self.reasons.Push("unreachable");
+            if (block!="") {
+                if (role=="entry" || role=="preserve") {
+                    return role+" module unavailable: "+d.name+" ("+block+")";
+                }
+                self.reasons.Set(i,block);
+            } else if (role!="") { self.Keep(i,role); }
+            else if (level=="disabled") { self.Keep(i,"disabled"); }
+            i+=1;
+        }
+        return "";
+    }
+
+    fn Expand(g:asm.AsmGraph,level:string)->string {
+        var head:int32=0;
+        while (head<self.queue.Len()) {
+            let id=self.queue.Get(head);
+            let d=g.defs.Get(id);
+            head+=1;
+            var j:int32=0;
+            while (j<d.references.Len()) {
+                let name=d.references.Get(j);
+                // Resolve already verified existence. An inapplicable target
+                // cannot satisfy a retained module, even in disabled mode.
+                let target=self.index.Get(name);
+                let why=self.reasons.Get(target);
+                if (!self.retained.Get(target) && why!="unreachable") {
+                    return "required module unavailable: "+d.name+" -> "+name+" ("+why+")";
+                }
+                self.Keep(target,"required:"+d.name);
+                j+=1;
+            }
+            let role=self.reasons.Get(id);
+            if (level=="low" || (level=="medium" && (role=="entry" || role=="preserve"))) {
+                j=0;
+                while (j<d.optional_refs.Len()) {
+                    let target=self.index.GetOr(d.optional_refs.Get(j),-1);
+                    if (target>=0 && self.reasons.Get(target)=="unreachable") {
+                        self.Keep(target,"optional:"+d.name);
+                    }
+                    j+=1;
+                }
+            }
+        }
+        return "";
+    }
+}
+
+pub fn Select(g:asm.AsmGraph,level:string,platform:string,defines:List<string>,
+              entries:List<string>,preserve:List<string>,exclude:List<string>)->Plan {
+    if (level!="disabled" && level!="low" && level!="medium" && level!="high") {
+        return Failure("unknown stripping level: "+level);
+    }
+    if (platform=="" || platform.Trim()!=platform) { return Failure("invalid platform"); }
+    if (level!="disabled" && entries.Len()==0 && preserve.Len()==0) {
+        return Failure("expected at least one entry or preserve module");
+    }
+    let seen:Map<string,bool> = Map.New();
+    var i:int32=0;
+    while (i<defines.Len()) {
+        let name=defines.Get(i);
+        if (name=="" || name.Trim()!=name || name.StartsWith("!")) { return Failure("invalid define: "+name); }
+        if (seen.Has(name)) { return Failure("duplicate define: "+name); }
+        seen.Set(name,true);
+        i+=1;
+    }
+    let s=new Selection {index:Map.New(),roles:Map.New(),reasons:List.New(),retained:List.New(),queue:List.New()};
+    i=0;
+    while (i<g.defs.Len()) {
+        let name=g.defs.Get(i).name;
+        if (name=="" || name.Trim()!=name) { return Failure("invalid module name: "+name); }
+        if (s.index.Has(name)) { return Failure("duplicate module name: "+name); }
+        s.index.Set(name,i);
+        i+=1;
+    }
+    var issue=s.Configure(entries,"entry");
+    if (issue=="") { issue=s.Configure(preserve,"preserve"); }
+    if (issue=="") { issue=s.Configure(exclude,"exclude"); }
+    if (issue!="") { return Failure(issue); }
+    let resolved=asm.Resolve(g);
+    if (!resolved.ok) { return Failure(resolved.errors.Get(0)); }
+    issue=s.Seed(g,level,platform,defines);
+    if (issue=="") { issue=s.Expand(g,level); }
+    if (issue!="") { return Failure(issue); }
+    let plan=new Plan {ok:true,error:"",retained:List.New(),excluded:List.New(),reasons:s.reasons};
+    i=0;
+    while (i<g.defs.Len()) {
+        let name=g.defs.Get(i).name;
+        if (s.retained.Get(i)) { plan.retained.Push(name); }
+        else { plan.excluded.Push(name); }
+        i+=1;
+    }
+    return plan;
+}

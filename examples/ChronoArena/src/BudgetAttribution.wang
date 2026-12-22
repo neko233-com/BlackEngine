@@ -1,0 +1,131 @@
+// Offline only. These are host intervals between present returns, including
+// any waiting inside the CPU call. No GPU or display timestamps are implied.
+import "FrameProfile.wang" as profile;
+@Version("1")
+
+pub let LIMIT: int64=8330;
+
+// Format a mean or difference of means once, to the nearest 0.1 us.
+fn Value(sum: int64,count: int64,base: int64,baseCount: int64) -> string {
+    let x=(sum as float64)/(count as float64);
+    var delta=x;
+    if (baseCount>0) { delta-=(base as float64)/(baseCount as float64); }
+    let rounded=Math.Abs(delta)*10.0+0.5;
+    let tenths=rounded as int64;
+    var sign="";
+    if (delta<0.0 && tenths>0) { sign="-"; }
+    return sign+ToString(tenths/10)+"."+ToString(tenths%10);
+}
+
+// Exact sums in microseconds. Draw is already split into submit/post/HUD.
+pub class Group {
+    count: int64;
+    book: int64; input: int64; sim: int64; camera: int64; geometry: int64;
+    submit: int64; post: int64; hud: int64; present: int64; interval: int64;
+
+    fn Add(b: profile.Block,i: int32) {
+        self.count+=1;
+        self.book+=b.books.Get(i);
+        self.input+=b.inputs.Get(i);
+        self.sim+=b.sims.Get(i);
+        self.camera+=b.cameras.Get(i);
+        self.geometry+=b.geometries.Get(i);
+        self.submit+=b.submits.Get(i);
+        self.post+=b.posts.Get(i);
+        self.hud+=b.huds.Get(i);
+        self.present+=b.presents.Get(i);
+        self.interval+=b.intervals.Get(i);
+    }
+
+    pub fn StageSum() -> int64 {
+        return self.book+self.input+self.sim+self.camera+self.geometry+
+               self.submit+self.post+self.hud+self.present;
+    }
+
+    fn Fields(base: Group,compare: bool) -> string {
+        let n=self.count;
+        var m: int64=0;
+        if (compare) { m=base.count; }
+        if (n==0 || (compare && m==0)) { return "n/a"; }
+        let book=Value(self.book,n,base.book,m);
+        let input=Value(self.input,n,base.input,m);
+        let sim=Value(self.sim,n,base.sim,m);
+        let camera=Value(self.camera,n,base.camera,m);
+        let geometry=Value(self.geometry,n,base.geometry,m);
+        let submit=Value(self.submit,n,base.submit,m);
+        let post=Value(self.post,n,base.post,m);
+        let hud=Value(self.hud,n,base.hud,m);
+        let present=Value(self.present,n,base.present,m);
+        let interval=Value(self.interval,n,base.interval,m);
+        return "book_us={book} input_us={input} sim_us={sim} camera_us={camera} geometry_us={geometry} submit_us={submit} post_us={post} hud_us={hud} present_us={present} interval_us={interval}";
+    }
+
+    pub fn Means() -> string { return self.Fields(self,false); }
+}
+
+fn Empty() -> Group {
+    return new Group {count:0,book:0,input:0,sim:0,camera:0,geometry:0,
+                      submit:0,post:0,hud:0,present:0,interval:0};
+}
+
+pub class Attribution {
+    within: Group; over: Group;
+    priorToSwap: Group; atSwap: Group;
+    before: int64; during: int64;
+    excess: int64; beforeExcess: int64; duringExcess: int64;
+
+    // The count split is exclusive. A frame already over budget before
+    // present can contribute time to both parts of the excess.
+    fn Accumulate(b: profile.Block) {
+        var i: int32=0;
+        while (i<b.count) {
+            let interval=b.intervals.Get(i);
+            if (interval<=LIMIT) {
+                self.within.Add(b,i);
+            } else {
+                self.over.Add(b,i);
+                let extra=interval-LIMIT;
+                let call=b.presents.Get(i);
+                self.excess+=extra;
+                if (extra>call) {
+                    self.priorToSwap.Add(b,i);
+                    self.before+=1;
+                    self.beforeExcess+=extra-call;
+                    self.duringExcess+=call;
+                } else {
+                    self.atSwap.Add(b,i);
+                    self.during+=1;
+                    self.duringExcess+=extra;
+                }
+            }
+            i+=1;
+        }
+        Assert(self.within.count+self.over.count==b.count);
+        Assert(self.within.StageSum()==self.within.interval);
+        Assert(self.over.StageSum()==self.over.interval);
+        Assert(self.before+self.during==self.over.count);
+        Assert(self.priorToSwap.count==self.before && self.atSwap.count==self.during);
+        Assert(self.priorToSwap.interval+self.atSwap.interval==self.over.interval);
+        Assert(self.excess==self.beforeExcess+self.duringExcess);
+    }
+
+    // Conditional mean differences describe association, not causation.
+    pub fn Difference() -> string { return self.over.Fields(self.within,true); }
+}
+
+pub fn Analyze(b: profile.Block) -> Attribution {
+    let a=new Attribution {within:Empty(),over:Empty(),priorToSwap:Empty(),atSwap:Empty(),before:0,during:0,
+                           excess:0,beforeExcess:0,duringExcess:0};
+    a.Accumulate(b);
+    return a;
+}
+
+pub fn Report(b: profile.Block,label: string) {
+    let a=Analyze(b);
+    Io.Println("{label} cpu_budget_us={LIMIT} samples={b.count} over_before_present={a.before} crossed_in_present={a.during} total_excess_us={a.excess} before_present_excess_us={a.beforeExcess} in_present_excess_us={a.duringExcess}");
+    Io.Println("{label} cpu_mean within samples={a.within.count} "+a.within.Means());
+    Io.Println("{label} cpu_mean over samples={a.over.count} "+a.over.Means());
+    Io.Println(label+" cpu_mean over_minus_within "+a.Difference());
+    Io.Println(label+" cpu_mean over_before_present "+a.priorToSwap.Means());
+    Io.Println(label+" cpu_mean crossed_in_present "+a.atSwap.Means());
+}

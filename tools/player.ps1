@@ -5,6 +5,7 @@ param(
     [string]$Scene = "$PSScriptRoot/../assets/player.scene.json",
     [string]$Graph,
     [string]$Project,
+    [ValidateSet('default','disabled','low','medium','high')][string]$StripLevel='default',
     [string]$IconSvg,
     [string]$Device,
     [ValidateRange(240,8192)][int]$Width=1920,
@@ -37,6 +38,9 @@ foreach ($path in $Graph,$Scene,$IconSvg,$Texture,$Audio,$PublicKey) { Assert-Be
 $root = Split-Path -Parent $PSScriptRoot
 $comparison=$PSBoundParameters.ContainsKey('CompareProject')
 $audit=@{}
+if ($PSBoundParameters.ContainsKey('StripLevel') -and (!$Project -or $WatchCode -or $ReadbackOnly -or $comparison)) {
+    throw 'StripLevel requires a project distribution build without trusted source reload, comparison or readback-only mode'
+}
 if($PSBoundParameters.ContainsKey('AuditProfile')){
     if(!$Project -or !$AuditProfile -or $Bundle -or $WatchCode -or $UpdateUrl -or $PublicKey -or $comparison -or $ReadbackOnly){
         throw 'AuditProfile requires a project and a fixed local asset set without live updates, comparison or readback-only mode'
@@ -316,17 +320,18 @@ try {
     if ($Target -eq 'windows') { $entry = "$stage/src/WindowsPlayer.wang" }
     if ($Project) {
         if ($WatchCode) { $before = & "$PSScriptRoot/reload-schema.ps1" -Source "$Project/src" -PackageRoot $Project }
-        # All distribution targets use the same generated Wang emitter.
-        & "$PSScriptRoot/stage-game.ps1" -Project $Project -Stage $stage -Entry $entry -Speed $settings.speed
-        # Archive the staged gameplay as a hot-reloadable wanglib/2 .wanglib next to
-        # the player package (format 2 only; format 1 fallback removed).
-        $libTarget = if ($Target -in 'android', 'ios') { $Target } else { 'server' }
-        $libOut = Join-Path $dest ($identity.applicationId + '-gameplay.wanglib')
-        [void][IO.Directory]::CreateDirectory($dest)
-        & "$PSScriptRoot/build-wanglib.ps1" -Source $stage -Out $libOut -Target $libTarget | Out-Null
-        # Stable sidecar name consumed by Player startup auto-load (Wang has no
-        # process-executable path builtin; env BE_WANGLIB overrides this probe).
-        Copy-Item -LiteralPath $libOut -Destination (Join-Path $dest 'gameplay.wanglib') -Force
+        if ($WatchCode -or $comparison) {
+            # Development source reloading and dual-project comparisons keep
+            # the entire original source tree and never publish a WBC receipt.
+            & "$PSScriptRoot/stage-game.ps1" -Project $Project -Stage $stage -Entry $entry -Speed $settings.speed
+        } else {
+            $moduleDir=Join-Path $stage 'gameplay-modules'
+            $receipt=& "$PSScriptRoot/build-wanglib.ps1" -Source $Project -Action Build -Out $moduleDir -Platform $Target -StripLevel $StripLevel -PlayerEntry $entry -Speed $settings.speed | ConvertFrom-Json -DateKind String
+            if ($receipt.applicationId -cne $identity.applicationId -or $receipt.version -cne $identity.version -or
+                $receipt.build -ne $identity.build) { throw 'Player identity changed during WBC staging' }
+            if (!$receipt.wbcComplete) { Write-Warning "WBC update blocked: $($receipt.blocked)" }
+            $asset.ModuleDirectory=$moduleDir
+        }
         if ($comparison) {
             # Compile B as a second gameplay-only module. A owns the GPU, assets,
             # particle emitter, input history and project settings for both sides.
@@ -365,8 +370,7 @@ try {
         if ($Target -in 'android','ios','web') { $asset.PostDigest = [string]$postDigest }
         if ($Target -ne 'android') { $asset.Identity = $identity }
     }
-    & (Get-Wang) check $entry
-    if ($LASTEXITCODE) { throw 'Scene compilation failed' }
+    Invoke-BeProcess (Get-Wang) @('check',$entry) 120 -SlotWaitSeconds 30 | ForEach-Object { Write-Verbose $_ }
     $feed = @{ UpdateUrl=$UpdateUrl; PublicKey=$PublicKey }
     if ($Bundle) { $feed.Bundle = $true }
     # A local palette chooses embedded content only, not the remote selector.

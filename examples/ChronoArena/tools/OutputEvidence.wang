@@ -1,0 +1,103 @@
+import "FlashMetrics.wang" as metrics;
+@Version("1")
+
+fn Int(row: json,key: string) -> int64 {
+    let value=Json.Get(row,key);
+    if (Json.Type(value)!="int") { return -1; }
+    return Json.AsI64(value);
+}
+
+fn Trace(row: json) -> bool {
+    return Json.Type(row)=="object" && Int(row,"ticks")==600 && Int(row,"trace")==1628930922
+        && Json.Has(row,"sameMode") && Json.AsBool(Json.Get(row,"sameMode"));
+}
+
+fn Series(host: json,key: string) -> bool {
+    let row=Json.Get(host,key);
+    if (Json.Type(row)!="object") { return false; }
+    let median=Int(row,"p50");
+    let high=Int(row,"p95");
+    let tail=Int(row,"p99");
+    return median>=0 && high>=median && tail>=high && Int(row,"max")>=tail;
+}
+
+fn Mode(screen: json) -> bool {
+    return Json.Type(screen)=="object" && Int(screen,"windowWidth")==1280 && Int(screen,"windowHeight")==720
+        && Int(screen,"modeWidth")>0 && Int(screen,"modeHeight")>0
+        && Int(screen,"pixelWidth")>0 && Int(screen,"pixelHeight")>0 && Json.Has(screen,"refreshHz")
+        && Json.AsString(Json.Get(screen,"backend"))=="OpenGL"
+        && Json.AsString(Json.Get(screen,"renderer"))!="" && Json.AsString(Json.Get(screen,"glVersion"))!="";
+}
+
+fn Host(data: json) -> bool {
+    return Json.Type(data)=="object" && Int(data,"samples")==240 && Int(data,"warmup")==60
+        && Series(data,"beforePresentUs") && Series(data,"presentCallUs") && Series(data,"returnIntervalUs")
+        && Series(data,"eventPollUs") && Series(data,"foregroundInputUs");
+}
+
+fn Image(probe: json,analyze: bool) -> bool {
+    let c=Json.Get(probe,"composite");
+    var frames: int64=0;
+    if (analyze) { frames=72; }
+    return Json.Type(c)=="object" && Int(probe,"fullPulseStarts")==7 && Int(probe,"offPulseStarts")==0
+        && Int(c,"firstChangedPixels")>100000 && Int(c,"layeredChangedPixels")>100000
+        && Int(c,"restored")==5 && Int(c,"hints")==4 && Int(c,"expired")==1
+        && Int(c,"suppressed")==2 && Int(c,"framesPerStream")==frames;
+}
+
+fn Read(name: string) -> json {
+    let f=Sys.FsReadText(name+".metrics");
+    if (!Json.AsBool(Json.Get(f,"ok"))) { return metrics.Summarize("",72); }
+    return metrics.Summarize(Json.AsString(Json.Get(f,"value")),72);
+}
+
+pub fn LoadMetrics(e: json) {
+    if (Json.Has(e,"ffmpegSha256")) {
+        Json.Put(e,"offMetrics",Read("off"));
+        Json.Put(e,"fullMetrics",Read("full"));
+    }
+}
+
+fn Complete(row: json) -> bool {
+    return Json.Type(row)=="object" && Int(row,"frames")==72 && Json.Has(row,"ok") && Json.AsBool(Json.Get(row,"ok"));
+}
+
+pub fn Append(e: json,report: json) -> bool {
+    let timed=Json.Get(e,"hostProbe");
+    let visual=Json.Get(e,"compositeProbe");
+    let analyze=Json.Has(e,"ffmpegSha256");
+    let timedOk=Trace(timed) && !Json.Has(e,"hostError");
+    let modeOk=timedOk && Mode(Json.Get(timed,"screen"));
+    let hostOk=timedOk && Host(Json.Get(timed,"host"));
+    let imageOk=Trace(visual) && Image(visual,analyze) && Mode(Json.Get(visual,"screen"));
+    let matched=modeOk && imageOk && Json.Stringify(Json.Get(visual,"screen"))==Json.Stringify(Json.Get(timed,"screen"));
+    Json.Put(report,"modeRead",Json.FromBool(modeOk));
+    Json.Put(report,"hostSample",Json.FromBool(hostOk));
+    Json.Put(report,"finalComposite",Json.FromBool(imageOk));
+    Json.Put(report,"sameOutputMode",Json.FromBool(matched));
+    if (Json.Has(e,"hostProbe")) { Json.Put(report,"hostProbe",timed); }
+    if (Json.Has(e,"compositeProbe")) { Json.Put(report,"compositeProbe",visual); }
+    // No timestamp source for completion, scanout or missed refreshes.
+    // A nominal mode, even at 120 Hz, supplies none of those measurements.
+    Json.Put(report,"presentWaitUs",Json.Null());
+    Json.Put(report,"gpuCompletionUs",Json.Null());
+    Json.Put(report,"displayIntervalUs",Json.Null());
+    Json.Put(report,"missedRefreshes",Json.Null());
+    Json.Put(report,"photosensitivityCompliance",Json.FromString("unverified"));
+    var status="unavailable";
+    if (Json.Has(e,"analysisError")) { status="failed"; }
+    if (analyze) {
+        status="failed";
+        let off=Json.Get(e,"offMetrics");
+        let full=Json.Get(e,"fullMetrics");
+        if (imageOk && Complete(off) && Complete(full) && !Json.Has(e,"outputError")) { status="measured"; }
+        Json.Put(report,"ffmpegSha256",Json.Get(e,"ffmpegSha256"));
+        Json.Put(report,"analysisInputFps",Json.FromI64(60));
+        Json.Put(report,"analysisFirstTick",Json.FromI64(22));
+        Json.Put(report,"analysisLastTick",Json.FromI64(164));
+        Json.Put(report,"offMetrics",off);
+        Json.Put(report,"fullMetrics",full);
+    }
+    Json.Put(report,"photosensitivityAnalysis",Json.FromString(status));
+    return matched && hostOk && status!="failed" && !Json.Has(e,"outputError");
+}

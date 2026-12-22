@@ -2,7 +2,9 @@
 
 在实际游戏中使用请先看 [各端 Player 粒子配置、检查器与验证](player-particles.md)。下文介绍底层 API 和独立演示。
 
-引擎内引入 `src/particles/Vfx.wang`。外部项目可在 wang.toml 的 `[dependencies]` 声明 `vfx = { path = "../BlackEngine/packages/vfx" }` 后 `import vfx;`。框架项目直接使用 fw 入口，不同时加载镜像。经典 `particles/Sim.wang` 仍是浮点可变 dt 模拟，不参与此协议。
+[唯一实现](../packages/vfx/src/Vfx.wang) 位于 `packages/vfx/src/Vfx.wang`。外部项目可在 wang.toml 的 `[dependencies]` 声明 `vfx = { path = "../BlackEngine/packages/vfx" }` 后 `import vfx;`。框架项目直接使用 fw 入口，不同时加载镜像。经典 `particles/Sim.wang` 仍是浮点可变 dt 模拟，不参与此协议。
+
+**导入迁移**　`src/particles/Vfx.wang` 保留下列八个函数并直接转发，调用者使用类型推断时可保留旧路径。Wang 不允许通过 `pub import` 重导出类型。显式使用 `vfx.VfxHelper` 或 `vfx.VfxBurst` 的工程应改用上述包导入，引擎仓内也可直接相对导入唯一实现。复制源码时须保留相对目录，玩家和独立参考测试统一使用 [stage-vfx.ps1](../tools/stage-vfx.ps1)。
 
 ```wang
 import vfx;
@@ -24,7 +26,22 @@ fn main() {
 - `VfxSnapshot(h)` 返回独立 List<int64>：魔数 1447450673（VFX1）、容量、种子、tick、命令链、按键排序的 8 元组（参数同 Submit，存活粒子 count 已裁剪）、末尾校验值。最大 36870 个元素。只传给同协议、容量、种子的 `VfxRestore(h,data)`。校验失败不修改世界，成功也不更改本地 Canvas。网络来源需业务层自行鉴权。
 - `VfxDraw(h,alpha)` 不推进模拟，alpha 为前帧 0 到当前帧 1000 的定点插值因子，越界返回空列表。每个粒子输出七个 float64：`[space,x,y,z,diameter,rgb24,opacity]`。默认 0 为世界 3D，Y 向上，接摄像机朝向四边形批次；勾选 Canvas 时调用 `VfxCanvas(h,true)`，space=1，X/Y 是相对调用方锚点的局部像素，Y 向下，100 px/单位，Z=0，直径换算为像素。关闭时 false。此 API 只生成绘制流，渲染器负责相机、锚点、排序、材质与 GPU 提交，不会自动显示。按需调用以避免无用的列表分配。
 
-验证：`wang test tests/Vfx.test.wang -j 1 -v` 和同命令加 `--native`。两端 3/3，乱序、截断、快照回放与单步/批量到达 tick 13 都得到 2010254607；运动样本 (1.021,2.152,-2.993)，切换空间不改哈希。这组测试只覆盖模拟，不包含网络传输和终端显示。
+在根目录复验模拟和玩家暂存。
+
+```powershell
+. ./scripts/guard.ps1
+$wang = Get-Wang
+foreach ($entry in 'tests/Vfx.test.wang','tests/PlayerEmitter.test.wang') {
+    Invoke-BeProcess $wang @('check',$entry,'--ownership') 60
+    Invoke-BeProcess $wang @('test',$entry,'--strict','-j','1') 75
+    Invoke-BeProcess $wang @('test',$entry,'--strict','--native','-j','1') 75
+}
+pwsh -NoProfile -File ./tools/test-stage-vfx.ps1
+```
+
+macOS 上的严格 VM 和 native 分别通过 Vfx 4 项、PlayerEmitter 6 项。乱序、截断、快照回放与单步或批量到达 tick 13 都得到 2010254607。新增用例核对压缩后的八字段、挂起事件、对象身份和快照恢复，未测网络传输或终端显示。
+
+`build-lib --target server` 目前可转换 19 个方法中的 18 个。按序提交使用 `List.Insert`。过期时仍用 `List.Swap` 保持存活对象身份和线性复杂度，该操作只可用于 AOT。严格所有权拒绝把 `Pop()` 或 `Get()` 的借用引用再存入容器。完整 WBC 发布未通过。
 
 ## 从绘制流到屏幕
 

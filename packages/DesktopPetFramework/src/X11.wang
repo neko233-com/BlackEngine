@@ -1,0 +1,72 @@
+// Xlib LP64 only. The drawable is read from the caller's current GUI GLX
+// context, never from an XID supplied on the command line or a window search.
+import os;
+import "DesktopPet.wang" as pet;
+import "WindowShape.wang" as shape;
+@Version("1")
+
+fn X(symbol:string)->ptr {return Ptr.Resolve("libX11.so.6",symbol);}
+fn Ext(symbol:string)->ptr {return Ptr.Resolve("libXext.so.6",symbol);}
+fn GL(symbol:string)->ptr {return Ptr.Resolve("libGL.so.1",symbol);}
+
+pub fn Attach(msg:ptr,display:ptr,buffer:ptr)->int64 {
+    if(os.platform()!="linux" || Ptr.IsNull(msg) || Ptr.IsNull(display)){return 0;}
+    let drawable=GL("glXGetCurrentDrawable");let current=GL("glXGetCurrentDisplay");
+    let available=Ext("XShapeQueryExtension");
+    if(Ptr.IsNull(available) || Ptr.IsNull(Ext("XShapeCombineRectangles")) ||
+        Ptr.IsNull(drawable) || Ptr.IsNull(current) || Ptr.CallPtr(current)!=display){return 0;}
+    let xid=Ptr.CallI64(drawable);
+    // The pinned wang-gui v0.4.0 Host.msg starts with the Xlib Window ID.
+    if(xid==0 || xid!=Ptr.LoadI64(msg) || Ptr.CallI32(available,display,buffer,Ptr.Add(buffer,4))==0){return 0;}
+    let root=Ptr.CallI64(X("XDefaultRootWindow"),display);
+    if(root==0 || root==xid){return 0;}
+    // Request an unmanaged borderless preview, restacking it only once.
+    // LP64 XSetWindowAttributes.override_redirect is at byte offset 88.
+    Ptr.StoreI32(Ptr.Add(buffer,88),1);
+    Ptr.CallI32(X("XUnmapWindow"),display,xid);
+    Ptr.CallI32(X("XChangeWindowAttributes"),display,xid,512,buffer);
+    Ptr.CallI32(X("XReparentWindow"),display,xid,root,0,0);
+    Ptr.CallI32(X("XSetWindowBorderWidth"),display,xid,0);
+    Ptr.CallI32(X("XSync"),display,0);
+    return xid;
+}
+
+pub fn Refresh(display:ptr,displays:pet.Screens)->bool {
+    let screen=Ptr.CallI32(X("XDefaultScreen"),display);
+    let w=Ptr.CallI32(X("XDisplayWidth"),display,screen);
+    let h=Ptr.CallI32(X("XDisplayHeight"),display,screen);
+    if(w<100 || h<100 || w>32767 || h>32767){return false;}
+    displays.Clear();
+    return displays.Add("x11-root",0,0,w,h);
+}
+
+pub fn Place(display:ptr,xid:int64,p:pet.Pet)->bool {
+    return Ptr.CallI32(X("XMoveResizeWindow"),display,xid,p.x,p.y,p.size,p.size)!=0;
+}
+
+// XRectangle: two signed shorts followed by two unsigned shorts. All
+// coordinates are local and nonnegative, and the target ABI is little endian.
+pub fn Encode(mask:shape.Mask,buffer:ptr)->int64 {
+    if(!mask.ok || mask.count<1 || mask.count>6400 || Ptr.IsNull(buffer)){return 0;}
+    var offset:int64=0;var y:int64=0;
+    while(y<mask.size){
+        var i:int64=0;
+        while(i<mask.Length(y)){
+            let x=mask.Left(y,i);let width=mask.Right(y,i)-x;
+            Ptr.StoreI32(Ptr.Add(buffer,offset),x+y*65536);
+            Ptr.StoreI32(Ptr.Add(buffer,offset+4),width+65536);
+            offset+=8;i+=1;
+        }
+        y+=1;
+    }
+    return offset;
+}
+
+pub fn Apply(display:ptr,xid:int64,buffer:ptr,mask:shape.Mask,first:bool)->bool {
+    if(Encode(mask,buffer)==0){return false;}
+    // ShapeBounding also clips the default input shape. Ordering YXSorted.
+    Ptr.CallVoid(Ext("XShapeCombineRectangles"),display,xid,0,0,0,buffer,mask.count,0,2);
+    if(first){Ptr.CallI32(X("XMapRaised"),display,xid);}
+    Ptr.CallI32(X("XFlush"),display);
+    return true;
+}

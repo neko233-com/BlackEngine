@@ -1,4 +1,5 @@
-#requires -Version 7.5
+#requires -Version 7.7
+. "$PSScriptRoot/desktop-distribution.ps1"
 # Plan generation and WiX authoring are pure. Only Publish-BeWindowsMsi calls WiX.
 function Find-BeWixCompiler([string]$Root) {
     $candidates = [Collections.Generic.List[string]]::new()
@@ -25,9 +26,20 @@ function Find-BeWixCompiler([string]$Root) {
     return $null
 }
 
+# Preserve explicit opt-outs without overriding the shared Full defaults.
+function Get-BeWindowsAppOverrides([Collections.IDictionary]$Options) {
+    $selected=@{}
+    foreach ($key in 'WithModel','WithDownloader') {
+        if ($key -in $Options.Keys) { $selected[$key]=[bool]$Options[$key] }
+    }
+    $selected
+}
+
 function Get-BeWindowsReleasePlan {
-    param([Parameter(Mandatory)][string]$Version,[switch]$Msi)
+    param([Parameter(Mandatory)][string]$Version,[switch]$Msi,[switch]$WithDownloader,[switch]$WithModel)
     if ($Version -cnotmatch '\A[0-9]+(\.[0-9]+){2}(-[a-zA-Z0-9.-]+)?\z') { throw "Invalid version: $Version" }
+    $selection=Get-BeWindowsAppOverrides $PSBoundParameters
+    $desktop=Get-BeDesktopPlan -Target windows-x64 -Profile Full @selection
     $name="blackengine-$Version-windows-x64"
     $kind='zip'
     $installer=$null
@@ -54,26 +66,15 @@ function Get-BeWindowsReleasePlan {
     [pscustomobject]@{
         product='BlackEngine Tools'; version=$Version; name=$name
         format=$kind; msi=[bool]$Msi; portable=!$Msi; install=$false
-        artifact="dist/$name.$kind"; checksum='dist/SHA256SUMS.txt'; launcher='studio.ps1'
+        artifact="dist/$name.$kind"; checksum='dist/SHA256SUMS.txt'; launcher=$desktop.launcher
         installer=$installer
-        # Git pathspecs only. Never enumerate the caller's project or a previous dist tree.
-        inputs=@('README.md','wang.toml','docs','scripts','tools','assets','packages','src',
-            'templates','web','minigame','examples/preview','examples/input','editor/examples',
-            'editor/docs','editor/src','editor/tools','editor/tests/headless','editor/build.ps1','editor/wang.toml',
-            'editor/wang.lock','pm/README.md','pm/docs','pm/skills')
-        required=@('studio.ps1','blackengine.exe','blackengine-studio.exe','BlackEngine-Editor.exe',
-            'pm/blackengine-PM.exe','pm/pm.html','fonts/NotoSansSC-Regular.ttf','fonts/NotoSerifSC-Regular.ttf',
-            'fonts/OFL-NotoSansSC.txt','fonts/OFL-NotoSerifSC.txt','assets/branding/default/app.ico',
-            'scripts/editor.ps1','scripts/guard.ps1','tools/be.ps1','tools/templates.ps1','templates/catalog.json',
-            'tools/asset-library.ps1','packages/ui-presets/wang.toml','packages/ui-presets/src/Presets.wang',
-            'packages/ui-presets/wang.assets.json','packages/ui-presets/assets/minimap.catalog.json',
-            'packages/ui-presets/assets/inventory.catalog.json','packages/ui-presets/assets/audio.catalog.json',
-            'packages/ui-presets/assets/art/terrain.png','packages/ui-presets/assets/art/items.png',
-            'packages/ui-presets/assets/audio/select.wav','packages/shader2d/wang.toml',
-            'packages/shader2d/src/Shader2d.wang','packages/shader2d/wang.lock',
-            'packages/asset-library/wang.toml','packages/asset-library/src/Library.wang',
-            'tools/preview-field-guide.ps1','packages/asset-library/examples/field-guide/wang.toml',
-            'packages/asset-library/examples/field-guide/wang.lock','packages/asset-library/examples/field-guide/src/main.wang')
+        inputs=$desktop.inputs
+        required=$desktop.files
+        target=$desktop.target
+        profile=$desktop.profile
+        withDownloader=$desktop.withDownloader
+        withModel=$desktop.withModel
+        release=$desktop.release
     }
 }
 
@@ -81,7 +82,7 @@ function Assert-BeWindowsPayload($Plan,[string[]]$Files) {
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($rel in $Files) {
         if ($rel -match '(^|/)(\.{1,2}|\.git|)(/|$)|[\x00-\x1f:\\*?"<>|]|[. ](/|$)|\$\(|!\(' -or
-            $rel -match '^(build|dist|\.wang-tmp)/|\.(zip|msi|pfx|p12|key)$' -or !$seen.Add($rel)) {
+            $rel -match '^(build|dist|\.wang-tmp)/|\.(msi|pfx|p12|key)$' -or $rel -cnotin $Plan.required -or !$seen.Add($rel)) {
             throw "Unsafe or duplicate release path: $rel"
         }
     }
@@ -91,25 +92,12 @@ function Assert-BeWindowsPayload($Plan,[string[]]$Files) {
 }
 
 function Get-BeWindowsPayload($release,[string]$root) {
-    $git=Get-BeGuiGit
-    $paths=$release.inputs
-    $inputs=@(& $git -C $root -c core.quotePath=false ls-files -- @paths)
-    if ($LASTEXITCODE -or !$inputs) { throw 'Cannot enumerate engine source inputs' }
-    $entries = @(
-        @{ Src = "src\main.wang";              Out = "build\pack-main";   Exe = "blackengine.exe" },
-        @{ Src = "src\editor\Desktop.wang";    Out = "build\pack-studio"; Exe = "blackengine-studio.exe"; Backend = "vm" }
-    )
-    $mario = Join-Path $root "src\game\RunMario.wang"
-    if (Test-Path -LiteralPath $mario) {
-        $entries += @{ Src = "src\game\RunMario.wang"; Out = "build\pack-mario"; Exe = "blackengine-mario.exe" }
+    Assert-BeWindowsPayload $release $release.required
+    foreach ($name in $release.inputs) {
+        Assert-BeRuntimePath "$root/$name"
+        if (![IO.File]::Exists("$root/$name")) {throw "Missing release input: $name"}
     }
-
-    $payload=@($inputs)+@($entries.Exe)+@('BlackEngine-Editor.exe','studio.ps1','pm/blackengine-PM.exe','pm/pm.html')
-    foreach ($family in 'Sans','Serif') {
-        $payload+=@("fonts/Noto${family}SC-Regular.ttf","fonts/OFL-Noto${family}SC.txt")
-    }
-    Assert-BeWindowsPayload $release $payload
-    [pscustomobject]@{inputs=$inputs;entries=$entries;files=$payload}
+    [pscustomobject]@{inputs=$release.inputs;files=$release.required}
 }
 
 function Add-BeWixNode([Xml.XmlElement]$Parent,[string]$Name,[hashtable]$Attributes) {
@@ -129,15 +117,6 @@ function New-BeWindowsInstallerSource($Plan,[string[]]$Files) {
     <MediaTemplate EmbedCab="yes" />
     <Icon Id="Studio.ico" SourceFile="$(var.Payload)\assets\branding\default\app.ico" />
     <Property Id="ARPPRODUCTICON" Value="Studio.ico" />
-    <Property Id="BE_PWSH">
-      <DirectorySearch Id="PwshDirectory" Path="[ProgramFiles64Folder]PowerShell\7" Depth="0">
-        <FileSearch Id="PwshBinary" Name="pwsh.exe" />
-      </DirectorySearch>
-      <DirectorySearch Id="PwshStoreDirectory" Path="[LocalAppDataFolder]Microsoft\WindowsApps" Depth="0">
-        <FileSearch Id="PwshStoreAlias" Name="pwsh.exe" />
-      </DirectorySearch>
-    </Property>
-    <Launch Condition="Installed OR BE_PWSH" Message="Install PowerShell 7.7 or newer (Program Files\PowerShell\7 or Microsoft Store) first." />
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="Programs" Name="Programs">
         <Directory Id="INSTALLFOLDER" Name="BlackEngine" />
@@ -145,8 +124,7 @@ function New-BeWindowsInstallerSource($Plan,[string[]]$Files) {
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder">
       <Component Id="StudioMenu" Guid="A266B4A1-F245-4D5A-A690-AFA33151E224">
-        <Shortcut Id="StudioLink" Target="[BE_PWSH]"
-                  Arguments="-NoProfile -File &quot;[#StudioLauncher]&quot;" WorkingDirectory="INSTALLFOLDER" Icon="Studio.ico" />
+        <Shortcut Id="StudioLink" Target="[#StudioLauncher]" WorkingDirectory="INSTALLFOLDER" Icon="Studio.ico" />
         <RegistryValue Root="HKCU" Key="Software\neko233\BlackEngineTools" Name="Menu" Type="integer" Value="1" KeyPath="yes" />
       </Component>
     </StandardDirectory>
@@ -212,8 +190,8 @@ function Publish-BeWindowsMsi($Plan,[string[]]$Files,[string]$Stage,[string]$Out
         $pkg.GetAttribute('Scope') -cne $Plan.installer.scope -or
         $pkg.GetAttribute('Version') -cne $Plan.installer.version -or
         [guid]$pkg.GetAttribute('UpgradeCode') -ne [guid]$Plan.installer.upgradeCode -or
-        $link.GetAttribute('Target') -cne '[BE_PWSH]' -or
-        $link.GetAttribute('Arguments') -cne '-NoProfile -File "[#StudioLauncher]"' -or
+        $link.GetAttribute('Target') -cne '[#StudioLauncher]' -or
+        $link.GetAttribute('Arguments') -or
         $link.GetAttribute('WorkingDirectory') -cne 'INSTALLFOLDER') { throw 'MSI identity or shortcut mismatch' }
     $items=@(Get-ChildItem -LiteralPath "$dir/expanded/File" -File -Force)
     if ($items.Count -ne $Files.Count) { throw 'Incomplete MSI payload' }

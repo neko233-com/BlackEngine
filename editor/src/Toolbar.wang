@@ -18,6 +18,238 @@ pub class Tools {
     groupItems:List<Button>; groupKeys:List<string>;
     anchorX:int64; anchorY:int64;
     feed:host.TaskHandle; sync:host.TaskHandle; duo_mode:string;
+    fn ClearMenu(){
+        self.labels.Clear();self.actions.Clear();self.groupItems.Clear();self.groupKeys.Clear();
+    }
+    pub fn Parse(text:string)->bool{
+        // Retain the last layout on error but never use its commands or choices.
+        self.usable=false;self.pending="";ClearMenu(self);
+        if(text.Len()>65536 || !text.StartsWith("BEUI1\n")){return false;}
+        var body=text;
+        if(body.EndsWith("\n")){body=body.Substr(0,body.Len()-1);}
+        let rows=body.Split("\n");
+        if(rows.Len()<2 || rows.Len()>129){return false;}
+        let list:List<Button> = List.New();
+        var i:int32=1;
+        while(i<rows.Len()){
+            let row=rows.Get(i).Split("\t");
+            if(row.Len()!=5 && row.Len()!=6){return false;}
+            var zone="top";
+            if(row.Len()==6){zone=row.Get(5);}
+            let laneZone=zone=="top" || zone=="left" || zone=="right" || zone=="scene" || zone=="game" || zone=="inspector";
+            let code=row.Get(2);
+            var parentId="";
+            if(code=="Dropdown"){
+                if(row.Len()!=6 || !laneZone){return false;}
+            }else{
+                if(!Valid(code)){return false;}
+                if(zone.StartsWith("group:") && zone.Len()>6){parentId=zone.Substr(6,zone.Len()-6);}
+                else if(!laneZone && zone!="menu" && zone!="hidden"){return false;}
+            }
+            let id=row.Get(0);
+            let color=Tint(row.Get(1));
+            let en=row.Get(3);let zh=row.Get(4);
+            let letters="abcdefghijklmnopqrstuvwxyz";
+            if(id.Len()<1 || id.Len()>32 || !Matches(id.Substr(0,1),letters) || !Matches(id,letters+"0123456789_") ||
+            color==0 || en.Trim()=="" || zh.Trim()=="" || en.Len()>40 || zh.Len()>40){return false;}
+            // Resolve membership only against prior declarations, not a previous
+            // snapshot. Children need not be contiguous with their parent.
+            var parent:int32=-1;
+            var j:int32=0;
+            while(j<list.Len()){
+                let earlier=list.Get(j);
+                if(earlier.id==id){return false;}
+                if(earlier.id==parentId && earlier.action=="Dropdown"){
+                    parent=j;earlier.hasItems=true;
+                }
+                j+=1;
+            }
+            if(parentId!="" && parent<0){return false;}
+            var classes="tool "+row.Get(1);
+            if(zone=="top"){classes+=" toptool";}
+            if(code=="Dropdown"){classes+=" dropdown";}
+            list.Push(new Button{id:id,color:color,action:code,en:en,zh:zh,zone:zone,parent:parent,hasItems:false,classes:classes});
+            i+=1;
+        }
+        i=0;
+        while(i<list.Len()){
+            let b=list.Get(i);
+            if(b.action=="Dropdown" && !b.hasItems){return false;}
+            i+=1;
+        }
+        self.items=list;self.usable=true;
+        return true;
+    }
+    pub fn Refresh(root:string)->int64{
+        let path=root+"/Editor/toolbar.beui";
+        if(!host.Safe(path)){
+            if(self.revision==""){return 0;}
+            self.items.Clear();self.usable=false;self.revision="";self.pending="";ClearMenu(self);
+            return 1;
+        }
+        let b=host.BoundedSnapshot(path,65536,true,1);
+        var text="";
+        if(!Ptr.IsNull(b.data)){text=host.DecodeText(b,false);Ptr.Free(b.data);}
+        let digest=Crypto.Sha256(text);
+        if(digest==self.revision){return 0;}
+        self.revision=digest;
+        self.pending="";self.usable=false;
+        if(!Parse(self,text)){return -1;}
+        return 1;
+    }
+    pub fn Anchor(v:gui.Ui,group:string)->bool{
+        if(GroupTitle(self,group,false)==""){return false;}
+        var i:int32=v.hits.Len()-1;
+        while(i>=0){
+            let r=v.hits.Get(i);
+            if(r.id==group){self.anchorX=r.x;self.anchorY=r.y+r.h;return true;}
+            i-=1;
+        }
+        return false;
+    }
+    fn Add(group:string,section:string,code:string,label:string){
+        if(group=="All" || section==group){self.actions.Push(code);self.labels.Push(label);}
+    }
+    pub fn Populate(group:string,zh:bool){
+        ClearMenu(self);
+        if(group=="Dock"){
+            Add(self,group,"Dock","Project",lang.Pick(zh,"项目","Project")+"      Ctrl+5");
+            Add(self,group,"Dock","Console",lang.Pick(zh,"控制台","Console")+"      Ctrl+Shift+C");
+            Add(self,group,"Dock","Performance",lang.Pick(zh,"性能分析","Performance Debugger")+"      Ctrl+7");
+            Add(self,group,"Dock","Agent","Agent");
+            Add(self,group,"Dock","BindIDE",lang.Pick(zh,"关联外部编辑器…","External Script Editor…"));
+            Add(self,group,"Dock","Identity",lang.Pick(zh,"应用标识与版本","Player Settings"));
+            Add(self,group,"Dock","MaxDock",lang.Pick(zh,"最大化 / 还原","Maximize / Restore")+"      Shift+Space");
+            return;
+        }
+        let scoped=group.StartsWith("group:");
+        if(scoped && !self.usable){return;}
+        var i:int32=0;
+        while(self.usable && i<self.items.Len()){
+            let b=self.items.Get(i);
+            i+=1;
+            if(b.zone=="hidden" || b.action=="Dropdown"){continue;}
+            if(scoped && b.zone!=group){continue;}
+            var title=lang.Pick(zh,b.zh,b.en);
+            if(!scoped && b.parent>=0){
+                let p=self.items.Get(b.parent);
+                title=lang.Pick(zh,p.zh,p.en)+" / "+title;
+            }
+            let label=title+"      /      Editor · "+b.id;
+            if(scoped){
+                // A menu keeps its rows stable until dismissed or rebuilt.
+                self.groupItems.Push(new Button{id:b.id,color:b.color,action:b.action,en:b.en,zh:b.zh,
+                    zone:b.zone,parent:b.parent,hasItems:b.hasItems,classes:b.classes});
+                self.groupKeys.Push(b.en+" "+b.zh+" "+b.id);
+                Add(self,group,group,Action(b),label);
+            }else{Add(self,group,"Tools",Action(b),label);}
+        }
+        if(scoped){return;}
+        Add(self,group,"File","Save",lang.Pick(zh,"保存","Save")+"      Ctrl+S");
+        Add(self,group,"File","Reload",lang.Pick(zh,"从磁盘重载","Reload from disk"));
+        Add(self,group,"File","Identity",lang.Pick(zh,"应用标识与版本","Player settings"));
+        Add(self,group,"File","BuildSettings",lang.Pick(zh,"构建设置…","Build Settings…")+"      Ctrl+Shift+B");
+        Add(self,group,"Edit","ProjectSettings",lang.Pick(zh,"项目设置…","Project Settings…")+"      Ctrl+,");
+        Add(self,group,"File","Build",lang.Pick(zh,"构建","Build")+"      Ctrl+B");
+        Add(self,group,"File","RecoverScene",lang.Pick(zh,"恢复本机场景草稿","Recover scene draft"));
+        Add(self,group,"File","RecoverGame",lang.Pick(zh,"恢复本机游戏设置草稿","Recover game settings draft"));
+        Add(self,group,"File","RecoverInput",lang.Pick(zh,"恢复未提交输入","Recover pending input"));
+        Add(self,group,"Assets","Project",lang.Pick(zh,"项目资源","Project browser")+"      Ctrl+5");
+        Add(self,group,"Assets","Sprites",lang.Pick(zh,"图片导入与九宫格","Sprite import / 9-slice"));
+        Add(self,group,"Edit","PlayMode",lang.Pick(zh,"播放 / 停止","Play / Stop")+"      Ctrl+P");
+        Add(self,group,"Edit","Pause",lang.Pick(zh,"暂停 / 继续","Pause / Resume")+"      Ctrl+Shift+P");
+        Add(self,group,"Edit","Step",lang.Pick(zh,"单帧","Step")+"      Ctrl+Alt+P");
+        // A blank row or the + button offers creation only. A batch keeps
+        // selection commands, but must not rename just its primary object.
+        let hierarchy=group=="Hierarchy" || group=="HierarchyBatch";
+        var objectGroup="GameObject";
+        if(hierarchy){objectGroup=group;}
+        var createGroup=objectGroup;
+        if(group=="Create"){createGroup=group;}
+        Add(self,group,createGroup,"Cube",lang.Pick(zh,"新建立方体","Create Cube"));
+        Add(self,group,createGroup,"Plane",lang.Pick(zh,"新建平面","Create Plane"));
+        Add(self,group,createGroup,"Pyramid",lang.Pick(zh,"新建棱锥","Create Pyramid"));
+        if(group!="HierarchyBatch"){Add(self,group,objectGroup,"Rename",lang.Pick(zh,"重命名","Rename")+"      F2");}
+        Add(self,group,objectGroup,"Duplicate",lang.Pick(zh,"创建副本","Duplicate")+"      Ctrl+D");
+        Add(self,group,objectGroup,"Delete",lang.Pick(zh,"删除","Delete")+"      Del");
+        if(hierarchy){Add(self,group,group,"Focus",lang.Pick(zh,"聚焦所选对象","Frame Selected")+"      F");}
+        Add(self,group,"GameObject","Pan",lang.Pick(zh,"视图平移","View tool")+"      Q");
+        Add(self,group,"GameObject","Move",lang.Pick(zh,"移动","Move")+"      W");
+        Add(self,group,"GameObject","Rotate",lang.Pick(zh,"旋转","Rotate")+"      E");
+        Add(self,group,"GameObject","Scale",lang.Pick(zh,"缩放","Scale")+"      R");
+        Add(self,group,"GameObject","Focus",lang.Pick(zh,"聚焦所选对象","Frame Selected")+"      F");
+        Add(self,group,"Edit","Undo",lang.Pick(zh,"撤销","Undo")+"      Ctrl+Z");
+        Add(self,group,"Edit","Redo",lang.Pick(zh,"重做","Redo")+"      Ctrl+Y");
+        Add(self,group,"Edit","SelectVisible",lang.Pick(zh,"全选层级搜索结果","Select All Hierarchy Results")+"      Ctrl+A");
+        Add(self,group,"Edit","Find",lang.Pick(zh,"查找节点","Find node")+"      Ctrl+K");
+        Add(self,group,"Edit","Language",lang.Pick(zh,"English","简体中文"));
+        Add(self,group,"Edit","font:BlackEngine Sans",lang.Pick(zh,"字体   /   BlackEngine Sans   黑体","Font   /   BlackEngine Sans"));
+        Add(self,group,"Edit","font:BlackEngine Serif",lang.Pick(zh,"字体   /   BlackEngine Serif   宋体","Font   /   BlackEngine Serif"));
+        if(group=="Window"){
+            Add(self,group,"Window","ProjectSettings",lang.Pick(zh,"项目设置…","Project Settings…")+"      Ctrl+,");
+            Add(self,group,"Window","BuildSettings",lang.Pick(zh,"构建设置…","Build Settings…")+"      Ctrl+Shift+B");
+        }
+        Add(self,group,"Window","Layout",lang.Pick(zh,"工作区布局…","Workspace Layout…"));
+        Add(self,group,"Window","ResetLayout",lang.Pick(zh,"还原默认布局","Reset Layout"));
+        Add(self,group,"Window","Scene",lang.Pick(zh,"场景","Scene")+"      Ctrl+1");
+        Add(self,group,"Window","Game",lang.Pick(zh,"游戏","Game")+"      Ctrl+2");
+        Add(self,group,"Window","Inspector",lang.Pick(zh,"检查器","Inspector")+"      Ctrl+3");
+        Add(self,group,"Window","Hierarchy",lang.Pick(zh,"层级","Hierarchy")+"      Ctrl+4");
+        Add(self,group,"Window","Project",lang.Pick(zh,"项目","Project")+"      Ctrl+5");
+        Add(self,group,"Window","Console",lang.Pick(zh,"控制台","Console")+"      Ctrl+Shift+C");
+        Add(self,group,"Window","Performance",lang.Pick(zh,"性能分析","Performance Debugger")+"      Ctrl+7");
+        Add(self,group,"Window","Sprites",lang.Pick(zh,"图片导入与九宫格","Sprite import / 9-slice"));
+        Add(self,group,"Window","GameSettings",lang.Pick(zh,"游戏设置检查器","Game Settings Inspector"));
+        Add(self,group,"Window","Devices",lang.Pick(zh,"设备模拟","Devices"));
+        if(group=="Window"){Add(self,group,"Window","Diagnostics",lang.Pick(zh,"实时诊断","Live Diagnostics")+"      F8");}
+        Add(self,group,"Tools","register",lang.Pick(zh,"注册工具栏","Register toolbar")+"      Editor/Toolbar.wang");
+        Add(self,group,"Component","TransformMenu",lang.Pick(zh,"变换操作…","Transform…"));
+        Add(self,group,"Component","MaterialMenu",lang.Pick(zh,"基础色操作…","Base Color…"));
+        Add(self,group,"Component","InspectorSearch",lang.Pick(zh,"搜索属性","Find Property")+"      Ctrl+Shift+F");
+        var feed=lang.Pick(zh,"启动资源服务器","Start update feed");
+        var sync=lang.Pick(zh,"启动联机服务器","Start sync server");
+        if(host.Running(self.feed)){feed=lang.Pick(zh,"停止资源服务器","Stop update feed");}
+        if(host.Running(self.sync)){sync=lang.Pick(zh,"停止联机服务器","Stop sync server");}
+        Add(self,group,"Tools","Feed",feed+"      http://127.0.0.1:17840/");
+        Add(self,group,"Tools","Sync",sync+"      ws://127.0.0.1:17841/sync");
+        // The + menu has no implicit target. Child and group commands require
+        // a selection and also live in GameObject, row menus and command search.
+        Add(self,group,createGroup,"Empty",lang.Pick(zh,"新建空物体","Create Empty")+"      Ctrl+Shift+N");
+        Add(self,group,objectGroup,"EmptyChild",lang.Pick(zh,"新建空子物体","Create Empty Child"));
+        Add(self,group,objectGroup,"EmptyParent",lang.Pick(zh,"新建空父物体","Create Empty Parent")+"      Ctrl+Shift+G");
+        Add(self,group,objectGroup,"ToggleActive",lang.Pick(zh,"切换对象启用状态","Toggle Active State")+"      Shift+Alt+A");
+        // Append to the object menus and global search, not the project's
+        // command registry or button lanes. Preserve existing menu indices.
+        Add(self,group,objectGroup,"ToggleHidden",lang.Pick(zh,"隐藏 / 显示所选对象","Hide / Show Selected")+"      H");
+        Add(self,group,objectGroup,"Isolate",lang.Pick(zh,"隔离所选对象 / 退出隔离","Isolate Selected / Exit Isolation")+"      Shift+H");
+        Add(self,group,objectGroup,"TogglePicking",lang.Pick(zh,"切换所选对象的拾取权限","Toggle Picking for Selection"));
+        Add(self,group,objectGroup,"Visibility",lang.Pick(zh,"暂时显示全部 / 恢复可见性","Temporarily Show All / Restore Visibility"));
+        Add(self,group,objectGroup,"ShowAll",lang.Pick(zh,"显示全部对象","Show All Objects"));
+        Add(self,group,objectGroup,"PickAll",lang.Pick(zh,"允许拾取全部对象","Allow Picking for All Objects"));
+        // Edit and row context share one registration so All lists each action
+        // exactly once. Keep blank-space creation and project menus unchanged.
+        var rowGroup="Edit";
+        if(hierarchy){rowGroup=group;}
+        Add(self,group,rowGroup,"CopyObjects",lang.Pick(zh,"复制对象","Copy Objects")+"      Ctrl+C");
+        Add(self,group,rowGroup,"PasteObjects",lang.Pick(zh,"粘贴对象","Paste Objects")+"      Ctrl+V");
+        Add(self,group,rowGroup,"MoveEarlier",lang.Pick(zh,"上移一行","Move Up")+"      Ctrl+Up");
+        Add(self,group,rowGroup,"MoveLater",lang.Pick(zh,"下移一行","Move Down")+"      Ctrl+Down");
+        Add(self,group,rowGroup,"CutObjects",lang.Pick(zh,"剪切对象","Cut Objects")+"      Ctrl+X");
+        Add(self,group,objectGroup,"FirstSibling",lang.Pick(zh,"设为第一个同级对象","Set as First Sibling"));
+        Add(self,group,objectGroup,"LastSibling",lang.Pick(zh,"设为最后一个同级对象","Set as Last Sibling"));
+        // The narrower Edit and context popups reserve a right-hand shortcut
+        // column. Keep full searchable transform names in the wider palette.
+        if(group=="Edit" || hierarchy || group=="All"){
+            var localLabel=lang.Pick(zh,"粘贴为子项（局部变换）","Paste as Child (Local)");
+            var worldLabel=lang.Pick(zh,"粘贴为子项（世界变换）","Paste as Child (World)");
+            if(group=="All"){
+                localLabel=lang.Pick(zh,"粘贴为子项（保留局部变换）","Paste as Child (Keep Local Transform)");
+                worldLabel=lang.Pick(zh,"粘贴为子项（保留世界变换）","Paste as Child (Keep World Transform)");
+            }
+            Add(self,group,rowGroup,"PasteChildLocal",localLabel+"      Ctrl+Shift+V");
+            Add(self,group,rowGroup,"PasteChildWorld",worldLabel);
+        }
+    }
 }
 pub fn Tools()->Tools{
     let items:List<Button> = List.New();
@@ -28,9 +260,7 @@ pub fn Tools()->Tools{
     return new Tools{theme:css.Parse(themes.Source("unity")),paint:css.Style(),items:items,revision:"",pending:"",usable:false,labels:labels,actions:actions,
         groupItems:groupItems,groupKeys:groupKeys,anchorX:0,anchorY:0,feed:host.Task(),sync:host.Task(),duo_mode:""};
 }
-fn ClearMenu(t:Tools){
-    t.labels.Clear();t.actions.Clear();t.groupItems.Clear();t.groupKeys.Clear();
-}
+fn ClearMenu(t:Tools){t.ClearMenu();}
 fn Matches(id:string,alphabet:string)->bool{
     if(id.Len()==0){return false;}
     var i:int32=0;
@@ -51,82 +281,8 @@ fn Valid(a:string)->bool{
     if(a.StartsWith("node") && a.Len()>4 && a.Len()<14){return Matches(a.Substr(4,a.Len()-4),"0123456789");}
     return a=="Find" || a=="Scene" || a=="Game" || a=="Project" || a=="Console" || a=="Identity" || a=="Devices" || a=="Run";
 }
-pub fn Parse(t:Tools,text:string)->bool{
-    // Retain the last layout on error but never use its commands or choices.
-    t.usable=false;t.pending="";ClearMenu(t);
-    if(text.Len()>65536 || !text.StartsWith("BEUI1\n")){return false;}
-    var body=text;
-    if(body.EndsWith("\n")){body=body.Substr(0,body.Len()-1);}
-    let rows=body.Split("\n");
-    if(rows.Len()<2 || rows.Len()>129){return false;}
-    let list:List<Button> = List.New();
-    var i:int32=1;
-    while(i<rows.Len()){
-        let row=rows.Get(i).Split("\t");
-        if(row.Len()!=5 && row.Len()!=6){return false;}
-        var zone="top";
-        if(row.Len()==6){zone=row.Get(5);}
-        let laneZone=zone=="top" || zone=="left" || zone=="right" || zone=="scene" || zone=="game" || zone=="inspector";
-        let code=row.Get(2);
-        var parentId="";
-        if(code=="Dropdown"){
-            if(row.Len()!=6 || !laneZone){return false;}
-        }else{
-            if(!Valid(code)){return false;}
-            if(zone.StartsWith("group:") && zone.Len()>6){parentId=zone.Substr(6,zone.Len()-6);}
-            else if(!laneZone && zone!="menu" && zone!="hidden"){return false;}
-        }
-        let id=row.Get(0);
-        let color=Tint(row.Get(1));
-        let en=row.Get(3);let zh=row.Get(4);
-        let letters="abcdefghijklmnopqrstuvwxyz";
-        if(id.Len()<1 || id.Len()>32 || !Matches(id.Substr(0,1),letters) || !Matches(id,letters+"0123456789_") ||
-        color==0 || en.Trim()=="" || zh.Trim()=="" || en.Len()>40 || zh.Len()>40){return false;}
-        // Resolve membership only against prior declarations, not a previous
-        // snapshot. Children need not be contiguous with their parent.
-        var parent:int32=-1;
-        var j:int32=0;
-        while(j<list.Len()){
-            let earlier=list.Get(j);
-            if(earlier.id==id){return false;}
-            if(earlier.id==parentId && earlier.action=="Dropdown"){
-                parent=j;earlier.hasItems=true;
-            }
-            j+=1;
-        }
-        if(parentId!="" && parent<0){return false;}
-        var classes="tool "+row.Get(1);
-        if(zone=="top"){classes+=" toptool";}
-        if(code=="Dropdown"){classes+=" dropdown";}
-        list.Push(new Button{id:id,color:color,action:code,en:en,zh:zh,zone:zone,parent:parent,hasItems:false,classes:classes});
-        i+=1;
-    }
-    i=0;
-    while(i<list.Len()){
-        let b=list.Get(i);
-        if(b.action=="Dropdown" && !b.hasItems){return false;}
-        i+=1;
-    }
-    t.items=list;t.usable=true;
-    return true;
-}
-pub fn Refresh(t:Tools,root:string)->int64{
-    let path=root+"/Editor/toolbar.beui";
-    if(!host.Safe(path)){
-        if(t.revision==""){return 0;}
-        t.items.Clear();t.usable=false;t.revision="";t.pending="";ClearMenu(t);
-        return 1;
-    }
-    let b=host.BoundedSnapshot(path,65536,true,1);
-    var text="";
-    if(!Ptr.IsNull(b.data)){text=host.DecodeText(b,false);Ptr.Free(b.data);}
-    let digest=Crypto.Sha256(text);
-    if(digest==t.revision){return 0;}
-    t.revision=digest;
-    t.pending="";t.usable=false;
-    if(!Parse(t,text)){return -1;}
-    return 1;
-}
+pub fn Parse(t:Tools,text:string)->bool{return t.Parse(text);}
+pub fn Refresh(t:Tools,root:string)->int64{return t.Refresh(root);}
 pub fn Command(t:Tools,id:string)->bool{
     if(!t.usable){return false;}
     var i:int32=0;
@@ -154,157 +310,9 @@ pub fn GroupTitle(t:Tools,group:string,zh:bool)->string{
 }
 // Resolve the actual previous-frame hit rather than recomputing lane widths
 // from a mouse coordinate, especially when a service indicator is visible.
-pub fn Anchor(t:Tools,v:gui.Ui,group:string)->bool{
-    if(GroupTitle(t,group,false)==""){return false;}
-    var i:int32=v.hits.Len()-1;
-    while(i>=0){
-        let r=v.hits.Get(i);
-        if(r.id==group){t.anchorX=r.x;t.anchorY=r.y+r.h;return true;}
-        i-=1;
-    }
-    return false;
-}
-fn Add(t:Tools,group:string,section:string,code:string,label:string){
-    if(group=="All" || section==group){t.actions.Push(code);t.labels.Push(label);}
-}
-pub fn Populate(t:Tools,group:string,zh:bool){
-    ClearMenu(t);
-    if(group=="Dock"){
-        Add(t,group,"Dock","Project",lang.Pick(zh,"项目","Project")+"      Ctrl+5");
-        Add(t,group,"Dock","Console",lang.Pick(zh,"控制台","Console")+"      Ctrl+Shift+C");
-        Add(t,group,"Dock","Performance",lang.Pick(zh,"性能分析","Performance Debugger")+"      Ctrl+7");
-        Add(t,group,"Dock","Agent","Agent");
-        Add(t,group,"Dock","BindIDE",lang.Pick(zh,"关联外部编辑器…","External Script Editor…"));
-        Add(t,group,"Dock","Identity",lang.Pick(zh,"应用标识与版本","Player Settings"));
-        Add(t,group,"Dock","MaxDock",lang.Pick(zh,"最大化 / 还原","Maximize / Restore")+"      Shift+Space");
-        return;
-    }
-    let scoped=group.StartsWith("group:");
-    if(scoped && !t.usable){return;}
-    var i:int32=0;
-    while(t.usable && i<t.items.Len()){
-        let b=t.items.Get(i);
-        i+=1;
-        if(b.zone=="hidden" || b.action=="Dropdown"){continue;}
-        if(scoped && b.zone!=group){continue;}
-        var title=lang.Pick(zh,b.zh,b.en);
-        if(!scoped && b.parent>=0){
-            let p=t.items.Get(b.parent);
-            title=lang.Pick(zh,p.zh,p.en)+" / "+title;
-        }
-        let label=title+"      /      Editor · "+b.id;
-        if(scoped){
-            t.groupItems.Push(b);
-            t.groupKeys.Push(b.en+" "+b.zh+" "+b.id);
-            Add(t,group,group,Action(b),label);
-        }else{Add(t,group,"Tools",Action(b),label);}
-    }
-    if(scoped){return;}
-    Add(t,group,"File","Save",lang.Pick(zh,"保存","Save")+"      Ctrl+S");
-    Add(t,group,"File","Reload",lang.Pick(zh,"从磁盘重载","Reload from disk"));
-    Add(t,group,"File","Identity",lang.Pick(zh,"应用标识与版本","Player settings"));
-    Add(t,group,"File","BuildSettings",lang.Pick(zh,"构建设置…","Build Settings…")+"      Ctrl+Shift+B");
-    Add(t,group,"Edit","ProjectSettings",lang.Pick(zh,"项目设置…","Project Settings…")+"      Ctrl+,");
-    Add(t,group,"File","Build",lang.Pick(zh,"构建","Build")+"      Ctrl+B");
-    Add(t,group,"File","RecoverScene",lang.Pick(zh,"恢复本机场景草稿","Recover scene draft"));
-    Add(t,group,"File","RecoverGame",lang.Pick(zh,"恢复本机游戏设置草稿","Recover game settings draft"));
-    Add(t,group,"File","RecoverInput",lang.Pick(zh,"恢复未提交输入","Recover pending input"));
-    Add(t,group,"Assets","Project",lang.Pick(zh,"项目资源","Project browser")+"      Ctrl+5");
-    Add(t,group,"Assets","Sprites",lang.Pick(zh,"图片导入与九宫格","Sprite import / 9-slice"));
-    Add(t,group,"Edit","PlayMode",lang.Pick(zh,"播放 / 停止","Play / Stop")+"      Ctrl+P");
-    Add(t,group,"Edit","Pause",lang.Pick(zh,"暂停 / 继续","Pause / Resume")+"      Ctrl+Shift+P");
-    Add(t,group,"Edit","Step",lang.Pick(zh,"单帧","Step")+"      Ctrl+Alt+P");
-    // A blank row or the + button offers creation only. A batch keeps
-    // selection commands, but must not rename just its primary object.
-    let hierarchy=group=="Hierarchy" || group=="HierarchyBatch";
-    var objectGroup="GameObject";
-    if(hierarchy){objectGroup=group;}
-    var createGroup=objectGroup;
-    if(group=="Create"){createGroup=group;}
-    Add(t,group,createGroup,"Cube",lang.Pick(zh,"新建立方体","Create Cube"));
-    Add(t,group,createGroup,"Plane",lang.Pick(zh,"新建平面","Create Plane"));
-    Add(t,group,createGroup,"Pyramid",lang.Pick(zh,"新建棱锥","Create Pyramid"));
-    if(group!="HierarchyBatch"){Add(t,group,objectGroup,"Rename",lang.Pick(zh,"重命名","Rename")+"      F2");}
-    Add(t,group,objectGroup,"Duplicate",lang.Pick(zh,"创建副本","Duplicate")+"      Ctrl+D");
-    Add(t,group,objectGroup,"Delete",lang.Pick(zh,"删除","Delete")+"      Del");
-    if(hierarchy){Add(t,group,group,"Focus",lang.Pick(zh,"聚焦所选对象","Frame Selected")+"      F");}
-    Add(t,group,"GameObject","Pan",lang.Pick(zh,"视图平移","View tool")+"      Q");
-    Add(t,group,"GameObject","Move",lang.Pick(zh,"移动","Move")+"      W");
-    Add(t,group,"GameObject","Rotate",lang.Pick(zh,"旋转","Rotate")+"      E");
-    Add(t,group,"GameObject","Scale",lang.Pick(zh,"缩放","Scale")+"      R");
-    Add(t,group,"GameObject","Focus",lang.Pick(zh,"聚焦所选对象","Frame Selected")+"      F");
-    Add(t,group,"Edit","Undo",lang.Pick(zh,"撤销","Undo")+"      Ctrl+Z");
-    Add(t,group,"Edit","Redo",lang.Pick(zh,"重做","Redo")+"      Ctrl+Y");
-    Add(t,group,"Edit","SelectVisible",lang.Pick(zh,"全选层级搜索结果","Select All Hierarchy Results")+"      Ctrl+A");
-    Add(t,group,"Edit","Find",lang.Pick(zh,"查找节点","Find node")+"      Ctrl+K");
-    Add(t,group,"Edit","Language",lang.Pick(zh,"English","简体中文"));
-    Add(t,group,"Edit","font:BlackEngine Sans",lang.Pick(zh,"字体   /   BlackEngine Sans   黑体","Font   /   BlackEngine Sans"));
-    Add(t,group,"Edit","font:BlackEngine Serif",lang.Pick(zh,"字体   /   BlackEngine Serif   宋体","Font   /   BlackEngine Serif"));
-    if(group=="Window"){
-        Add(t,group,"Window","ProjectSettings",lang.Pick(zh,"项目设置…","Project Settings…")+"      Ctrl+,");
-        Add(t,group,"Window","BuildSettings",lang.Pick(zh,"构建设置…","Build Settings…")+"      Ctrl+Shift+B");
-    }
-    Add(t,group,"Window","Layout",lang.Pick(zh,"工作区布局…","Workspace Layout…"));
-    Add(t,group,"Window","ResetLayout",lang.Pick(zh,"还原默认布局","Reset Layout"));
-    Add(t,group,"Window","Scene",lang.Pick(zh,"场景","Scene")+"      Ctrl+1");
-    Add(t,group,"Window","Game",lang.Pick(zh,"游戏","Game")+"      Ctrl+2");
-    Add(t,group,"Window","Inspector",lang.Pick(zh,"检查器","Inspector")+"      Ctrl+3");
-    Add(t,group,"Window","Hierarchy",lang.Pick(zh,"层级","Hierarchy")+"      Ctrl+4");
-    Add(t,group,"Window","Project",lang.Pick(zh,"项目","Project")+"      Ctrl+5");
-    Add(t,group,"Window","Console",lang.Pick(zh,"控制台","Console")+"      Ctrl+Shift+C");
-    Add(t,group,"Window","Performance",lang.Pick(zh,"性能分析","Performance Debugger")+"      Ctrl+7");
-    Add(t,group,"Window","Sprites",lang.Pick(zh,"图片导入与九宫格","Sprite import / 9-slice"));
-    Add(t,group,"Window","GameSettings",lang.Pick(zh,"游戏设置检查器","Game Settings Inspector"));
-    Add(t,group,"Window","Devices",lang.Pick(zh,"设备模拟","Devices"));
-    if(group=="Window"){Add(t,group,"Window","Diagnostics",lang.Pick(zh,"实时诊断","Live Diagnostics")+"      F8");}
-    Add(t,group,"Tools","register",lang.Pick(zh,"注册工具栏","Register toolbar")+"      Editor/Toolbar.wang");
-    Add(t,group,"Component","TransformMenu",lang.Pick(zh,"变换操作…","Transform…"));
-    Add(t,group,"Component","MaterialMenu",lang.Pick(zh,"基础色操作…","Base Color…"));
-    Add(t,group,"Component","InspectorSearch",lang.Pick(zh,"搜索属性","Find Property")+"      Ctrl+Shift+F");
-    var feed=lang.Pick(zh,"启动资源服务器","Start update feed");
-    var sync=lang.Pick(zh,"启动联机服务器","Start sync server");
-    if(host.Running(t.feed)){feed=lang.Pick(zh,"停止资源服务器","Stop update feed");}
-    if(host.Running(t.sync)){sync=lang.Pick(zh,"停止联机服务器","Stop sync server");}
-    Add(t,group,"Tools","Feed",feed+"      http://127.0.0.1:17840/");
-    Add(t,group,"Tools","Sync",sync+"      ws://127.0.0.1:17841/sync");
-    // The + menu has no implicit target. Child and group commands require
-    // a selection and also live in GameObject, row menus and command search.
-    Add(t,group,createGroup,"Empty",lang.Pick(zh,"新建空物体","Create Empty")+"      Ctrl+Shift+N");
-    Add(t,group,objectGroup,"EmptyChild",lang.Pick(zh,"新建空子物体","Create Empty Child"));
-    Add(t,group,objectGroup,"EmptyParent",lang.Pick(zh,"新建空父物体","Create Empty Parent")+"      Ctrl+Shift+G");
-    Add(t,group,objectGroup,"ToggleActive",lang.Pick(zh,"切换对象启用状态","Toggle Active State")+"      Shift+Alt+A");
-    // Append to the object menus and global search, not the project's
-    // command registry or button lanes. Preserve existing menu indices.
-    Add(t,group,objectGroup,"ToggleHidden",lang.Pick(zh,"隐藏 / 显示所选对象","Hide / Show Selected")+"      H");
-    Add(t,group,objectGroup,"Isolate",lang.Pick(zh,"隔离所选对象 / 退出隔离","Isolate Selected / Exit Isolation")+"      Shift+H");
-    Add(t,group,objectGroup,"TogglePicking",lang.Pick(zh,"切换所选对象的拾取权限","Toggle Picking for Selection"));
-    Add(t,group,objectGroup,"Visibility",lang.Pick(zh,"暂时显示全部 / 恢复可见性","Temporarily Show All / Restore Visibility"));
-    Add(t,group,objectGroup,"ShowAll",lang.Pick(zh,"显示全部对象","Show All Objects"));
-    Add(t,group,objectGroup,"PickAll",lang.Pick(zh,"允许拾取全部对象","Allow Picking for All Objects"));
-    // Edit and row context share one registration so All lists each action
-    // exactly once. Keep blank-space creation and project menus unchanged.
-    var rowGroup="Edit";
-    if(hierarchy){rowGroup=group;}
-    Add(t,group,rowGroup,"CopyObjects",lang.Pick(zh,"复制对象","Copy Objects")+"      Ctrl+C");
-    Add(t,group,rowGroup,"PasteObjects",lang.Pick(zh,"粘贴对象","Paste Objects")+"      Ctrl+V");
-    Add(t,group,rowGroup,"MoveEarlier",lang.Pick(zh,"上移一行","Move Up")+"      Ctrl+Up");
-    Add(t,group,rowGroup,"MoveLater",lang.Pick(zh,"下移一行","Move Down")+"      Ctrl+Down");
-    Add(t,group,rowGroup,"CutObjects",lang.Pick(zh,"剪切对象","Cut Objects")+"      Ctrl+X");
-    Add(t,group,objectGroup,"FirstSibling",lang.Pick(zh,"设为第一个同级对象","Set as First Sibling"));
-    Add(t,group,objectGroup,"LastSibling",lang.Pick(zh,"设为最后一个同级对象","Set as Last Sibling"));
-    // The narrower Edit and context popups reserve a right-hand shortcut
-    // column. Keep full searchable transform names in the wider palette.
-    if(group=="Edit" || hierarchy || group=="All"){
-        var localLabel=lang.Pick(zh,"粘贴为子项（局部变换）","Paste as Child (Local)");
-        var worldLabel=lang.Pick(zh,"粘贴为子项（世界变换）","Paste as Child (World)");
-        if(group=="All"){
-            localLabel=lang.Pick(zh,"粘贴为子项（保留局部变换）","Paste as Child (Keep Local Transform)");
-            worldLabel=lang.Pick(zh,"粘贴为子项（保留世界变换）","Paste as Child (Keep World Transform)");
-        }
-        Add(t,group,rowGroup,"PasteChildLocal",localLabel+"      Ctrl+Shift+V");
-        Add(t,group,rowGroup,"PasteChildWorld",worldLabel);
-    }
-}
+pub fn Anchor(t:Tools,v:gui.Ui,group:string)->bool{return t.Anchor(v,group);}
+fn Add(t:Tools,group:string,section:string,code:string,label:string){t.Add(group,section,code,label);}
+pub fn Populate(t:Tools,group:string,zh:bool){t.Populate(group,zh);}
 pub fn PreviewOptions(t:Tools,group:string,zh:bool,gameplay:bool){
     if(group!="Tools" && group!="All"){return;}
     if(gameplay){

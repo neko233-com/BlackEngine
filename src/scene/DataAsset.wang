@@ -20,6 +20,7 @@
 // version. Missing paths produce an explicit error Record (or -1 from reload);
 // nothing panics.
 
+import "DataAssetYaml.wang" as yaml;
 @Version("1")
 
 pub class DataField {
@@ -34,6 +35,40 @@ pub class DataAsset {
     type_name: string;
     version: int64;
     fields: List<DataField>;
+
+    // A partial update preserves the other value on a previously held field.
+    fn SetField(name: string, kind: string, setNum: bool, num: float64, setText: bool, text: string) {
+        let i = DataAssetFieldFind(self, name);
+        if (i >= 0) {
+            let f = self.fields.Get(i as int32);
+            f.type_name = kind;
+            if (setNum) { f.num = num; }
+            if (setText) { f.text = text; }
+            return;
+        }
+        self.fields.Push(new DataField { name: name, type_name: kind, num: num, text: text });
+    }
+
+    // Copy fields into an existing Asset (safe even when self == src).
+    fn CopyFrom(src: DataAsset) {
+        let src_id = src.id;
+        let src_type = src.type_name;
+        var tmp: List<DataField> = List.New();
+        var i: int32 = 0;
+        while (i < src.fields.Len()) {
+            let f = src.fields.Get(i);
+            tmp.Push(new DataField { name: f.name, type_name: f.type_name, num: f.num, text: f.text });
+            i += 1;
+        }
+        self.id = src_id;
+        self.type_name = src_type;
+        self.fields.Clear();
+        i = 0;
+        while (i < tmp.Len()) {
+            self.fields.Push(tmp.Get(i));
+            i += 1;
+        }
+    }
 }
 
 pub class AssetRecord {
@@ -43,121 +78,79 @@ pub class AssetRecord {
     loaded: bool;
     version: int64;
     err: string;
+
+    // Load one document into a record and bump its monotonic version.
+    fn Load(asset: DataAsset) {
+        self.asset.CopyFrom(asset);
+        if (self.version == 0) {
+            self.version = asset.version;
+            if (self.version == 0) {
+                self.version = 1;
+            }
+        } else {
+            self.version += 1;
+        }
+        self.asset.version = self.version;
+        self.loaded = true;
+        self.err = "";
+    }
+
+    fn Acquire() {
+        self.refs += 1;
+        if (self.err == "") { self.loaded = true; }
+    }
+
+    fn Release() {
+        if (self.refs > 0) { self.refs -= 1; }
+        if (self.refs == 0) { self.loaded = false; }
+    }
 }
 
 pub class AssetDatabase {
     records: List<AssetRecord>;
     loads: int64;
     reloads: int64;
-}
 
-// ---------------------------------------------------------------------------
-// text helpers (self-contained, same shape as core/Component.wang)
-// ---------------------------------------------------------------------------
-
-pub fn IText(v: int64) -> string {
-    var x = v;
-    var neg = false;
-    if (x < 0) {
-        neg = true;
-        x = -x;
-    }
-    if (x == 0) {
-        return "0";
-    }
-    let digits = "0123456789";
-    var parts: List<int64> = List.New();
-    while (x > 0) {
-        parts.Push(x % 10);
-        x = x / 10;
-    }
-    var out = "";
-    if (neg) {
-        out = "-";
-    }
-    var k = parts.Len() - 1;
-    while (k >= 0) {
-        out = out + digits.Substr(parts.Get(k as int32) as int32, 1);
-        k -= 1;
-    }
-    return out;
-}
-
-// Fixed 6-decimal text, round-half-up on the sixth decimal.
-pub fn Fmt6(v: float64) -> string {
-    var neg = false;
-    var x = v;
-    if (x < 0.0) {
-        neg = true;
-        x = -x;
-    }
-    let whole = x as int64;
-    let frac_f = (x - (whole as float64)) * 1000000.0;
-    var frac = frac_f as int64;
-    if ((frac_f - (frac as float64)) >= 0.5) {
-        frac += 1;
-    }
-    var w = whole;
-    if (frac >= 1000000) {
-        frac -= 1000000;
-        w += 1;
-    }
-    var fs = IText(frac);
-    while (fs.Len() < 6) {
-        fs = "0" + fs;
-    }
-    var s = "";
-    if (neg) {
-        s = "-";
-    }
-    return s + IText(w) + "." + fs;
-}
-
-// YAML double-quoted scalar. Backslash first, then newline, then quote.
-fn Quote(s: string) -> string {
-    var q = s.Replace("\\", "\\\\");
-    q = q.Replace("\n", "\\n");
-    q = q.Replace("\"", "\\\"");
-    return "\"" + q + "\"";
-}
-
-fn Unquote(s: string) -> string {
-    let t = s.Trim();
-    if (t.Len() < 2) {
-        return t;
-    }
-    let first = t.Substr(0 as int32, 1);
-    if (first != "\"") {
-        return t;
-    }
-    let body = t.Substr(1 as int32, t.Len() - 2);
-    var out = "";
-    var i: int64 = 0;
-    while (i < body.Len()) {
-        let ch = body.Substr(i as int32, 1);
-        if (ch == "\\" && i + 1 < body.Len()) {
-            let j = i + 1;
-            let nx = body.Substr(j as int32, 1);
-            if (nx == "n") {
-                out = out + "\n";
-            } else {
-                out = out + nx;
-            }
-            i += 2;
-        } else {
-            out = out + ch;
-            i += 1;
+    fn Register(path: string, asset: DataAsset, exists: bool) -> int64 {
+        var h = DbFind(self, path);
+        if (h < 0) {
+            // The original asset and the record must see the same reloads.
+            let rec = new AssetRecord { path: path, asset: asset, refs: 0, loaded: false, version: 0, err: "" };
+            self.records.Push(rec);
+            let n = self.records.Len();
+            h = n as int64 - 1;
         }
+        let entry = self.records.Get(h as int32);
+        if (!entry.loaded) {
+            if (!exists) {
+                entry.err = "missing: " + path;
+                return h;
+            }
+            entry.Load(asset);
+            self.loads += 1;
+        }
+        entry.Acquire();
+        return h;
     }
-    return out;
+
+    fn Reload(h: int64, asset: DataAsset) -> int64 {
+        let rec = self.records.Get(h as int32);
+        rec.Load(asset);
+        self.reloads += 1;
+        return rec.version;
+    }
+
+    fn RemoveRecord(h: int64) {
+        self.records.Remove(h as int32);
+    }
 }
 
-// Value after a "key:" prefix on a trimmed line.
-fn After(line: string, key: string) -> string {
-    let n = key.Len();
-    let rest = line.Substr(n as int32, line.Len() - n);
-    return rest.Trim();
-}
+// ---------------------------------------------------------------------------
+// Keep public formatting helpers compatible with the wire codec.
+// ---------------------------------------------------------------------------
+
+pub fn IText(v: int64) -> string { return yaml.IText(v); }
+pub fn Fmt6(v: float64) -> string { return yaml.Fmt6(v); }
 
 // ---------------------------------------------------------------------------
 // DataAsset construction / field access
@@ -183,37 +176,15 @@ pub fn DataAssetHas(a: DataAsset, name: string) -> bool {
 }
 
 pub fn DataAssetSetNum(a: DataAsset, name: string, type_name: string, v: float64) {
-    let i = DataAssetFieldFind(a, name);
-    if (i >= 0) {
-        let f = a.fields.Get(i as int32);
-        f.type_name = type_name;
-        f.num = v;
-        return;
-    }
-    a.fields.Push(new DataField { name: name, type_name: type_name, num: v, text: "" });
+    a.SetField(name, type_name, true, v, false, "");
 }
 
 pub fn DataAssetSetText(a: DataAsset, name: string, type_name: string, s: string) {
-    let i = DataAssetFieldFind(a, name);
-    if (i >= 0) {
-        let f = a.fields.Get(i as int32);
-        f.type_name = type_name;
-        f.text = s;
-        return;
-    }
-    a.fields.Push(new DataField { name: name, type_name: type_name, num: 0.0, text: s });
+    a.SetField(name, type_name, false, 0.0, true, s);
 }
 
 pub fn DataAssetSet(a: DataAsset, name: string, type_name: string, num: float64, text: string) {
-    let i = DataAssetFieldFind(a, name);
-    if (i >= 0) {
-        let f = a.fields.Get(i as int32);
-        f.type_name = type_name;
-        f.num = num;
-        f.text = text;
-        return;
-    }
-    a.fields.Push(new DataField { name: name, type_name: type_name, num: num, text: text });
+    a.SetField(name, type_name, true, num, true, text);
 }
 
 pub fn DataAssetNum(a: DataAsset, name: string) -> float64 {
@@ -257,81 +228,24 @@ pub fn DataAssetFieldName(a: DataAsset, i: int64) -> string {
 // ---------------------------------------------------------------------------
 
 pub fn DataAssetToYaml(a: DataAsset) -> string {
-    var out = "id: " + Quote(a.id) + "\n";
-    out = out + "type: " + Quote(a.type_name) + "\n";
-    out = out + "version: " + IText(a.version) + "\n";
-    if (a.fields.Len() == 0) {
-        out = out + "fields: []\n";
-        return out;
-    }
-    out = out + "fields:\n";
-    var i: int64 = 0;
+    var out = yaml.Header(a.id, a.type_name, a.version, a.fields.Len() == 0);
+    var i: int32 = 0;
     while (i < a.fields.Len()) {
-        let f = a.fields.Get(i as int32);
-        out = out + "  - name: " + Quote(f.name) + "\n";
-        out = out + "    type: " + Quote(f.type_name) + "\n";
-        out = out + "    num: " + Fmt6(f.num) + "\n";
-        out = out + "    text: " + Quote(f.text) + "\n";
+        let f = a.fields.Get(i);
+        out = out + yaml.FieldText(f.name, f.type_name, f.num, f.text);
         i += 1;
     }
     return out;
 }
 
-// ---------------------------------------------------------------------------
-// Deserialize (subset parser: same grammar the writer emits)
-// ---------------------------------------------------------------------------
-
-fn ApplyFieldLine(f: DataField, line: string) {
-    if (line.StartsWith("name:")) {
-        f.name = Unquote(After(line, "name:"));
-    } else if (line.StartsWith("type:")) {
-        f.type_name = Unquote(After(line, "type:"));
-    } else if (line.StartsWith("num:")) {
-        f.num = After(line, "num:").ToF64();
-    } else if (line.StartsWith("text:")) {
-        f.text = Unquote(After(line, "text:"));
-    }
-}
-
 pub fn DataAssetFromYaml(text: string) -> DataAsset {
-    let a = DataAssetNew("", "");
-    let lines: [string] = text.Split("\n");
-    var section = "root";
-    var cur: int64 = -1;
-    var i: int64 = 0;
-    while (i < lines.Len()) {
-        let line = lines[i].Trim();
-        if (line.Len() == 0) {
-            i += 1;
-            continue;
-        }
-        if (line == "fields:" || line == "fields: []") {
-            section = "fields";
-            cur = -1;
-            i += 1;
-            continue;
-        }
-        if (line.StartsWith("- ")) {
-            let rest = line.Substr(2 as int32, line.Len() - 2);
-            a.fields.Push(new DataField { name: "", type_name: "", num: 0.0, text: "" });
-            let nl = a.fields.Len();
-            cur = nl as int64 - 1;
-            ApplyFieldLine(a.fields.Get(cur as int32), rest);
-            i += 1;
-            continue;
-        }
-        if (section == "fields" && cur >= 0) {
-            ApplyFieldLine(a.fields.Get(cur as int32), line);
-            i += 1;
-            continue;
-        }
-        if (line.StartsWith("id:")) {
-            a.id = Unquote(After(line, "id:"));
-        } else if (line.StartsWith("type:")) {
-            a.type_name = Unquote(After(line, "type:"));
-        } else if (line.StartsWith("version:")) {
-            a.version = After(line, "version:").ToI64();
-        }
+    let doc = yaml.Read(text);
+    let a = DataAssetNew(doc.id, doc.type_name);
+    a.version = doc.version;
+    var i: int32 = 0;
+    while (i < doc.fields.Len()) {
+        let f = doc.fields.Get(i);
+        a.fields.Push(new DataField { name: f.name, type_name: f.type_name, num: f.num, text: f.text });
         i += 1;
     }
     return a;
@@ -365,72 +279,8 @@ pub fn DbFind(db: AssetDatabase, path: string) -> int64 {
     return -1;
 }
 
-// Copy fields into an existing Asset (safe even when dst == src).
-fn CopyAsset(dst: DataAsset, src: DataAsset) {
-    let src_id = src.id;
-    let src_type = src.type_name;
-    var tmp: List<DataField> = List.New();
-    var i: int32 = 0;
-    while (i < src.fields.Len()) {
-        let f = src.fields.Get(i);
-        tmp.Push(new DataField { name: f.name, type_name: f.type_name, num: f.num, text: f.text });
-        i += 1;
-    }
-    dst.id = src_id;
-    dst.type_name = src_type;
-    dst.fields.Clear();
-    i = 0;
-    while (i < tmp.Len()) {
-        dst.fields.Push(tmp.Get(i));
-        i += 1;
-    }
-}
-
-// Load one document into a record and bump its monotonic version.
-fn RecLoad(rec: AssetRecord, asset: DataAsset) {
-    CopyAsset(rec.asset, asset);
-    if (rec.version == 0) {
-        rec.version = asset.version;
-        if (rec.version == 0) {
-            rec.version = 1;
-        }
-    } else {
-        rec.version += 1;
-    }
-    rec.asset.version = rec.version;
-    rec.loaded = true;
-    rec.err = "";
-}
-
 pub fn DbRegister(db: AssetDatabase, path: string, asset: DataAsset, exists: bool) -> int64 {
-    let hit = DbFind(db, path);
-    if (hit >= 0) {
-        let rec = db.records.Get(hit as int32);
-        if (rec.loaded) {
-            rec.refs += 1;
-            return hit;
-        }
-        if (!exists) {
-            rec.err = "missing: " + path;
-            return hit;
-        }
-        RecLoad(rec, asset);
-        rec.refs += 1;
-        db.loads += 1;
-        return hit;
-    }
-    let rec = new AssetRecord { path: path, asset: asset, refs: 0, loaded: false, version: 0, err: "" };
-    db.records.Push(rec);
-    let n = db.records.Len();
-    let h = n as int64 - 1;
-    if (!exists) {
-        rec.err = "missing: " + path;
-        return h;
-    }
-    RecLoad(rec, asset);
-    rec.refs = 1;
-    db.loads += 1;
-    return h;
+    return db.Register(path, asset, exists);
 }
 
 pub fn DbRegisterText(db: AssetDatabase, path: string, text: string) -> int64 {
@@ -438,27 +288,11 @@ pub fn DbRegisterText(db: AssetDatabase, path: string, text: string) -> int64 {
 }
 
 pub fn DbAcquire(db: AssetDatabase, h: int64) {
-    if (!DbValid(db, h)) {
-        return;
-    }
-    let rec = db.records.Get(h as int32);
-    rec.refs += 1;
-    if (rec.err == "") {
-        rec.loaded = true;
-    }
+    if (DbValid(db, h)) { db.records.Get(h as int32).Acquire(); }
 }
 
 pub fn DbRelease(db: AssetDatabase, h: int64) {
-    if (!DbValid(db, h)) {
-        return;
-    }
-    let rec = db.records.Get(h as int32);
-    if (rec.refs > 0) {
-        rec.refs -= 1;
-    }
-    if (rec.refs == 0) {
-        rec.loaded = false;
-    }
+    if (DbValid(db, h)) { db.records.Get(h as int32).Release(); }
 }
 
 pub fn DbRefs(db: AssetDatabase, h: int64) -> int64 {
@@ -515,10 +349,7 @@ pub fn DbReloadAsset(db: AssetDatabase, h: int64, asset: DataAsset) -> int64 {
     if (!DbValid(db, h)) {
         return -1;
     }
-    let rec = db.records.Get(h as int32);
-    RecLoad(rec, asset);
-    db.reloads += 1;
-    return rec.version;
+    return db.Reload(h, asset);
 }
 
 pub fn DbReloadText(db: AssetDatabase, h: int64, text: string) -> int64 {
@@ -542,7 +373,7 @@ pub fn DbUnregister(db: AssetDatabase, path: string) -> bool {
     if (h < 0) {
         return false;
     }
-    db.records.Remove(h as int32);
+    db.RemoveRecord(h);
     return true;
 }
 

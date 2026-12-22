@@ -34,6 +34,19 @@ pub class Lib2Image {
     code: codeunit.CodeUnit;
     stackmaps: List<stackmap.StackMap>;
     source: string;
+
+    pub fn Snapshot() -> Lib2Image {
+        let maps: List<stackmap.StackMap> = List.New();
+        var i: int32 = 0;
+        while (i < self.stackmaps.Len()) {
+            maps.Push(self.stackmaps.Get(i).Snapshot());
+            i += 1;
+        }
+        return new Lib2Image {
+            target: self.target, image: self.image.Snapshot(), code: self.code.Snapshot(),
+            stackmaps: maps, source: self.source,
+        };
+    }
 }
 
 pub class LibResult {
@@ -81,23 +94,13 @@ fn ValidTarget(tag: string) -> bool {
     return tag == "app" || tag == "server" || tag == "android" || tag == "ios";
 }
 
-fn SectionPayload(sections: List<List<int64>>, ids: List<int64>, want: int64) -> List<int64> {
-    var i: int64 = 0;
+fn SectionIndex(ids: List<int64>, want: int64) -> int32 {
+    var i: int32 = 0;
     while (i < ids.Len()) {
-        if (ids.Get(i as int32) == want) { return sections.Get(i as int32); }
+        if (ids.Get(i) == want) { return i; }
         i += 1;
     }
-    var empty: List<int64> = List.New();
-    return empty;
-}
-
-fn HasSection(ids: List<int64>, want: int64) -> bool {
-    var i: int64 = 0;
-    while (i < ids.Len()) {
-        if (ids.Get(i as int32) == want) { return true; }
-        i += 1;
-    }
-    return false;
+    return -1;
 }
 
 pub fn Encode(lib: Lib2Image) -> LibResult {
@@ -185,7 +188,7 @@ pub fn Encode(lib: Lib2Image) -> LibResult {
         wi += 1;
     }
 
-    return new LibResult { ok: true, error: "", lib: lib, bytes: w.bytes };
+    return new LibResult { ok: true, error: "", lib: lib.Snapshot(), bytes: w.bytes };
 }
 
 pub fn Decode(bytes: List<int64>) -> LibResult {
@@ -217,7 +220,7 @@ pub fn Decode(bytes: List<int64>) -> LibResult {
     }
     if (digest.Sha256Hex(body) != digest.BytesToHex(trailer)) { return LFail("digest mismatch"); }
 
-    let r = wire.ReaderNew(body);
+    let r = new wire.Reader { data: body, pos: 0, ok: true, err: "" };
     wire.Take(r, 8); // magic
     let abi_version = wire.GetU32(r);
     let target = wire.GetStr(r);
@@ -249,21 +252,25 @@ pub fn Decode(bytes: List<int64>) -> LibResult {
         ids.Push(id);
     }
 
-    if (!HasSection(ids, SECTION_META)) { return LFail("missing meta"); }
-    if (!HasSection(ids, SECTION_CODE)) { return LFail("missing code"); }
-    if (!HasSection(ids, SECTION_STACKMAP)) { return LFail("missing stackmap"); }
+    let metaIndex = SectionIndex(ids, SECTION_META);
+    let codeIndex = SectionIndex(ids, SECTION_CODE);
+    let mapIndex = SectionIndex(ids, SECTION_STACKMAP);
+    let sourceIndex = SectionIndex(ids, SECTION_SOURCE);
+    if (metaIndex < 0) { return LFail("missing meta"); }
+    if (codeIndex < 0) { return LFail("missing code"); }
+    if (mapIndex < 0) { return LFail("missing stackmap"); }
 
-    let image = meta.Decode(SectionPayload(sections, ids, SECTION_META));
+    let image = meta.Decode(sections.Get(metaIndex));
     let iv = meta.Validate(image);
     if (!iv.ok) { return LFail("image: " + iv.error); }
     if (image.abi_version != abi_version) { return LFail("image abi mismatch"); }
 
-    let code = codeunit.Decode(SectionPayload(sections, ids, SECTION_CODE));
-    if (code.methods.Len() == 0 && SectionPayload(sections, ids, SECTION_CODE).Len() > 0) {
+    let code = codeunit.Decode(sections.Get(codeIndex));
+    if (code.methods.Len() == 0 && sections.Get(codeIndex).Len() > 0) {
         return LFail("code decode failed");
     }
 
-    let sm_reader = wire.ReaderNew(SectionPayload(sections, ids, SECTION_STACKMAP));
+    let sm_reader = new wire.Reader { data: sections.Get(mapIndex), pos: 0, ok: true, err: "" };
     let map_count = wire.GetU32(sm_reader);
     if (!sm_reader.ok) { return LFail("stackmap truncated"); }
     if (map_count != code.methods.Len()) { return LFail("stackmap count mismatch"); }
@@ -281,8 +288,8 @@ pub fn Decode(bytes: List<int64>) -> LibResult {
     if (wire.Remaining(sm_reader) != 0) { return LFail("stackmap trailing"); }
 
     var source: string = "";
-    if (HasSection(ids, SECTION_SOURCE)) {
-        let src = SectionPayload(sections, ids, SECTION_SOURCE);
+    if (sourceIndex >= 0) {
+        let src = sections.Get(sourceIndex);
         var si: int64 = 0;
         while (si < src.Len()) {
             source = source + CharByte(src.Get(si as int32));
@@ -293,7 +300,13 @@ pub fn Decode(bytes: List<int64>) -> LibResult {
     let lib = new Lib2Image {
         target: target, image: image, code: code, stackmaps: stackmaps, source: source,
     };
-    return new LibResult { ok: true, error: "", lib: lib, bytes: bytes };
+    // Reuse the authenticated body for the owned byte result.
+    var tail: int32 = 0;
+    while (tail < trailer.Len()) {
+        body.Push(trailer.Get(tail));
+        tail += 1;
+    }
+    return new LibResult { ok: true, error: "", lib: lib, bytes: body };
 }
 
 fn CharByte(v: int64) -> string {

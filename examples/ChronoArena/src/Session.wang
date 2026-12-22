@@ -1,0 +1,139 @@
+// The host supplies one foreground sample and one wall-clock delta per frame.
+// Only the caller's fixed stepper can turn the returned duration into ticks.
+import gui;
+import "Input.wang" as input;
+import "Pad.wang" as pad;
+import "Combat.wang" as game;
+import "ActionBindings.wang" as bindings;
+import "ControllerSource.wang" as source;
+import "../../../src/render/FixedTick.wang" as fixed;
+@Version("1")
+
+// A new duel starts with a published tick-zero snapshot. Loading, the
+// initial menu and first shader use cannot advance an unseen fight.
+// Subsequent samples include all intervening work, including slow frames.
+pub class SceneClock {
+    started:bool; previousUs:int64;
+
+    pub fn Poll(nowUs:int64)->int64 {
+        if (!self.started || nowUs<=self.previousUs) { return 0; }
+        let elapsed=nowUs-self.previousUs;
+        self.previousUs=nowUs;
+        return elapsed;
+    }
+
+    pub fn Presented(nowUs:int64) {
+        if (!self.started) { self.started=true; self.previousUs=nowUs; }
+    }
+}
+
+pub fn NewSceneClock()->SceneClock {
+    return new SceneClock {started:false,previousUs:0};
+}
+
+pub class Session {
+    keys: input.Controls;
+    controller: pad.Pad;
+    paused: bool;
+    selected: int64;
+    remainder: int64;
+    ordinal:int64;
+
+    // Keep the selected device identity and the sub-tick remainder. Losing
+    // focus cancels host edges only, never a request already in Combat.
+    pub fn Blur() {
+        input.Release(self.keys);
+        self.controller.Blur();
+        self.paused=true;
+    }
+
+    // Only an explicit return to the menu can abandon a missing pad.
+    pub fn LeaveDuel() {
+        self.Blur();
+        self.selected= -1;
+    }
+
+    fn Capture() {
+        self.ordinal+=1;
+        self.keys.capture=self.ordinal;
+        self.controller.controls.capture=self.ordinal;
+    }
+
+    fn Elapsed(device: int64,us: int64) -> int64 {
+        if (!self.keys.focused) {
+            // Read already cleared the keyboard on window loss.
+            if (self.controller.device>=0) { self.controller.Blur(); }
+            self.paused=true;
+            return 0;
+        }
+        let resumed=self.paused;
+        let swapped=self.selected>=0 && device!=self.selected;
+        // A keyboard-only session never waits for an absent controller.
+        // A stale defensive tap cannot cross a disconnect or device swap.
+        // Keep other keyboard edges and requests already committed to Combat.
+        self.paused=self.selected>=0 && device<0;
+        if (swapped) { self.keys.ClearParry(); }
+        if (self.paused) { return 0; }
+        self.selected=device;
+        if (resumed || swapped || us<=0) { return 0; }
+        // Convert microseconds to MS_Q without overflowing on a long gap.
+        let fraction=(us%1000)*fixed.MsScale()+self.remainder;
+        self.remainder=fraction%1000;
+        return (us/1000)*fixed.MsScale()+fraction/1000;
+    }
+
+    pub fn Poll(v: gui.Ui,device: int64,mask: int64,us: int64) -> int64 {
+        if (v.width<1 || v.height<1) { self.Blur(); return 0; }
+        self.Capture();
+        self.keys.Read(v,self.paused);
+        if (self.keys.focused) { self.controller.Sample(device,mask); }
+        return self.Elapsed(device,us);
+    }
+
+    pub fn Feed(tokens: List<string>,device: int64,mask: int64,us: int64) -> int64 {
+        self.Capture();
+        self.keys.Accept(tokens,self.paused);
+        self.controller.Sample(device,mask);
+        return self.Elapsed(device,us);
+    }
+
+    pub fn FeedButtons(tokens:List<string>,device:int64,buttons:List<string>,us:int64) -> int64 {
+        self.Capture();
+        self.keys.Accept(tokens,self.paused);
+        self.controller.SampleButtons(device,buttons);
+        return self.Elapsed(device,us);
+    }
+
+    pub fn PollSource(v:gui.Ui,host:source.Source,us:int64) -> int64 {
+        if (v.width<1 || v.height<1) { host.Blur(); self.Blur(); return 0; }
+        self.Capture();
+        self.keys.Read(v,self.paused);
+        if (self.keys.focused) {
+            host.Poll();
+            self.controller.SampleButtons(host.device,host.buttons);
+        } else { host.Blur(); }
+        return self.Elapsed(host.device,us);
+    }
+
+    pub fn Step(state: game.State) -> game.State {
+        Assert(!self.paused);
+        if (self.controller.device>=0) { return self.controller.Step(state,self.keys); }
+        let c=self.keys;
+        if (c.reset) {
+            input.Consume(c);
+            return game.Restart(state);
+        }
+        let next=game.StepSkill(state,c.dx,c.dz,c.attack,c.dodge,c.slow,c.field,c.parry);
+        input.Consume(c);
+        return next;
+    }
+}
+
+pub fn New() -> Session {
+    return WithProfile(bindings.Defaults());
+}
+
+pub fn WithProfile(profile:bindings.Profile) -> Session {
+    return new Session { keys:input.Mapped(profile,false),controller:pad.Mapped(profile),
+        paused:false,selected: -1,remainder:0,ordinal:0 };
+}

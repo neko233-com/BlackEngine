@@ -1,0 +1,261 @@
+// The pinned Demo3D owns movement, yaw, target lifetime and scoring.
+// Cutaways affect geometry submission only. The same walls are still present
+// when the camera moves around the board or the lock changes.
+import gui;
+import "Arena.wang" as arena;
+import "Court.wang" as court;
+import "OrbitHud.wang" as hud;
+import "Input.wang" as input;
+import "Impact.wang" as impact;
+import "../../../templates/sources/demo3d/src/Demo3d.wang" as game;
+import "../../../templates/sources/demo3d/src/Wmath.wang" as wm;
+import "../../../src/camera/Occlusion.wang" as camera;
+
+@Version("1")
+
+let WALL_HEIGHT: float64=1.55;
+
+pub class Play {
+    state: game.State;
+    labels: hud.Labels;
+    lastX: float64; lastZ: float64;
+    lastYaw: float64; lastSpin: float64;
+    heading: float64; priorHeading: float64;
+    stride: float64; priorStride: float64;
+    desired: float64;
+    target: int32;
+
+    fn Remember() {
+        self.lastX=self.state.px; self.lastZ=self.state.pz;
+        self.lastYaw=self.state.cam_yaw; self.lastSpin=self.state.yaw;
+        self.priorHeading=self.heading; self.priorStride=self.stride;
+    }
+
+    pub fn Tick(c: input.Controls) {
+        self.Remember();
+        if (c.reset) {
+            self.state=game.InitialState();
+            self.heading=0.0; self.stride=0.0;
+            self.Remember();
+            self.desired=0.0;
+        } else {
+            if (c.slow) { self.desired-=Math.Pi()*0.5; }
+            if (c.field) { self.desired+=Math.Pi()*0.5; }
+            let yaw=self.state.cam_yaw;
+            // A quarter turn takes 12 ticks. Opposite edges reverse from
+            // the current angle without snapping the interpolated frame.
+            let turn=wm.Clampf(self.desired-yaw,-Math.Pi()/24.0,Math.Pi()/24.0);
+            let x=c.dx as float64;
+            let z=c.dz as float64;
+            let dx=Math.Sin(yaw)*x+Math.Cos(yaw)*z;
+            let dz=-Math.Cos(yaw)*x+Math.Sin(yaw)*z;
+            self.state=game.Step(self.state,game.Input(dx,dz,turn*60.0/1.6,c.attack),1.0/60.0);
+            // Follow actual displacement. A blocked character keeps the
+            // previous heading and settles instead of snapping to +X.
+            let mx=self.state.px-self.lastX;
+            let mz=self.state.pz-self.lastZ;
+            let speed=Math.Min(1.0,12.0*Math.Sqrt(mx*mx+mz*mz));
+            if (speed>0.001) {
+                let delta=Math.Atan2(mz,mx)-self.heading;
+                self.heading+=wm.Clampf(Math.Atan2(Math.Sin(delta),Math.Cos(delta)),-0.36,0.36);
+            }
+            self.stride+=wm.Clampf(speed-self.stride,-0.2,0.2);
+        }
+        self.target=0;
+        while (self.target<self.state.targets.Len() && self.state.targets.Get(self.target).taken) { self.target+=1; }
+        input.Consume(c);
+    }
+}
+
+pub fn New() -> Play {
+    let initial=game.InitialState();
+    return new Play { state:initial,labels:hud.NewLabels(),lastX:initial.px,lastZ:initial.pz,
+        lastYaw:initial.cam_yaw,lastSpin:initial.yaw,heading:0.0,priorHeading:0.0,
+        stride:0.0,priorStride:0.0,desired:0.0,target:0 };
+}
+
+pub fn Release(v: gui.Ui,p: Play) { hud.Release(v,p.labels); }
+
+pub fn Board(a: arena.View) {
+    if (a.stagePass.Len()==0) { court.Stone(a); }
+    let b=a.stage;
+    b.Reset();
+    b.At(0.0,0.0,0.0,1.0,0.0,1.0);
+    b.Tile(0.0,-0.035,0.0,3.68,3.68,0xbf915f);
+    court.Terrace(b);
+    b.At(0.0,0.0,0.0,1.0,0.0,1.0);
+    var i: int64=0;
+    while (i<36) {
+        let x=i/6;
+        let z=i%6;
+        var color: int64=0x24283f;
+        if ((x+z)%2==0) { color=0x323551; }
+        b.Tile(-3.0+1.2*(x as float64),0.0,-3.0+1.2*(z as float64),0.6,0.6,color);
+        i+=1;
+    }
+    i=0;
+    while (i<48) {
+        let angle=(i as float64)*Math.Pi()/24.0;
+        b.At(0.0,0.0,0.0,Math.Cos(angle),Math.Sin(angle),1.0);
+        if (i%6==0) {
+            b.Tile(2.74,0.014,0.0,0.09,0.035,0xffdd93);
+            b.V(0.16,0.01,0.0,0xe3bd85,255); b.V(0.86,0.01,0.11,0x876379,255); b.V(0.86,0.01,-0.11,0x876379,255);
+        } else { b.Tile(2.78,0.014,0.0,0.045,0.016,0x996f68); }
+        i+=1;
+    }
+}
+
+fn Blocked(eye: wm.Vec3,x: float64,z: float64,x0: float64,z0: float64,x1: float64,z1: float64) -> bool {
+    return camera.WallBlocks(eye.x,eye.y,eye.z,x,0.25,z,x0,z0,x1,z1,WALL_HEIGHT,0.32);
+}
+
+fn Walls(b: arena.Batch,eye: wm.Vec3,x: float64,z: float64,tx: float64,tz: float64,cutaway: bool) -> int64 {
+    var cut: int64=0;
+    var side: int64=0;
+    while (side<4) {
+        let angle=(side as float64)*Math.Pi()*0.5;
+        let u=Math.Cos(angle);
+        let v=Math.Sin(angle);
+        let cx=3.6*u;
+        let cz=3.6*v;
+        let x0=cx+3.6*v;
+        let z0=cz-3.6*u;
+        let x1=cx-3.6*v;
+        let z1=cz+3.6*u;
+        var top=WALL_HEIGHT;
+        if (cutaway && (Blocked(eye,x,z,x0,z0,x1,z1) || Blocked(eye,tx,tz,x0,z0,x1,z1))) {
+            top=0.085;
+            cut+=1;
+        }
+        b.At(cx,0.0,cz,u,v,1.0);
+        var j: int64=0;
+        while (j<6) {
+            let k=(j as float64)*1.2-3.6;
+            let l=k+1.2;
+            var ink: int64=0x28233f;
+            if (j%2==0) { ink=0x332844; }
+            b.V(0.0,0.0,k,ink,255); b.V(0.0,0.0,l,ink,255); b.V(0.0,top,l,0x72506a,255);
+            b.V(0.0,0.0,k,ink,255); b.V(0.0,top,l,0x72506a,255); b.V(0.0,top,k,0x72506a,255);
+            b.Tile(0.0,top,k+0.6,0.055,0.60,0xffbb73);
+            if (top==WALL_HEIGHT) {
+                court.Bay(b,k+0.6);
+            }
+            b.Hull(0.0,0.0,k,0.0,top+0.04,k,0.065,0.055,1.0,4,0xbd774b);
+            j+=1;
+        }
+        side+=1;
+    }
+    return cut;
+}
+
+pub fn Draw(v: gui.Ui,a: arena.View,post: impact.Pass,p: Play,alpha: float64,cutaway: bool) -> int64 {
+    let count=Stage(v,a,p,alpha,cutaway,0);
+    Finish(v,post,p);
+    return count;
+}
+
+// Separate the opaque court from its post pass so a skinned player can
+// share projection, obstacle clipping, depth, edge resolve and HUD.
+pub fn Stage(v: gui.Ui,a: arena.View,p: Play,alpha: float64,cutaway: bool,shot: int64) -> int64 {
+    let s=p.state;
+    let x=p.lastX+(s.px-p.lastX)*alpha;
+    let z=p.lastZ+(s.pz-p.lastZ)*alpha;
+    let yaw=p.lastYaw+(s.cam_yaw-p.lastYaw)*alpha;
+    let spin=p.lastSpin+(s.yaw-p.lastSpin)*alpha;
+    var tx=x;
+    var tz=z;
+    let locked=p.target<s.targets.Len();
+    if (locked) {
+        let t=s.targets.Get(p.target);
+        tx=t.x; tz=t.z;
+    }
+    let cx=(x+tx)*0.5;
+    let cz=(z+tz)*0.5;
+    let aspect=(v.width as float64)/(v.height as float64);
+    let arm=7.2*Math.Max(1.0,1.30/aspect);
+    var eye=wm.V3(cx+Math.Cos(yaw)*arm*Math.Cos(0.46),0.85+arm*Math.Sin(0.46),cz+Math.Sin(yaw)*arm*Math.Cos(0.46));
+    var look=wm.V3(cx,0.85,cz);
+    var fov=58.0;
+    if (shot>0) {
+        var distance=3.90*Math.Max(1.0,1.30/aspect);
+        var height=1.46;
+        var focus=0.83;
+        if (shot==2) { distance=1.34; height=1.53; focus=1.39; }
+        let angle=yaw+0.37;
+        eye=wm.V3(x+Math.Cos(angle)*distance,height,z+Math.Sin(angle)*distance);
+        look=wm.V3(x,focus,z);
+        fov=39.0;
+    }
+    let view=wm.Mat4LookAt(eye,look,wm.V3(0.0,1.0,0.0));
+    arena.SetProjection(a,wm.Mat4Mul(wm.Mat4Perspective(wm.Rad(fov),aspect,0.1,70.0),view));
+    let b=a.figures;
+    b.Reset(); a.mist.Reset();
+    var cut:int64=0;
+    if (shot==0) { cut=Walls(b,eye,x,z,tx,tz,cutaway); }
+    else {
+        var side:int64=0;
+        while (side<4) {
+            let radians=(side as float64)*Math.Pi()*0.5;
+            let c=Math.Cos(radians); let s=Math.Sin(radians);
+            b.At(c*3.6,0.0,s*3.6,c,s,1.0);
+            if (eye.x*c+eye.z*s<3.55) {
+                var j:int64=0;
+                while (j<6) {
+                    court.Rail(b,-3.0+(j as float64)*1.2,j%2==0);
+                    j+=1;
+                }
+            } else { cut+=1; }
+            side+=1;
+        }
+    }
+    a.SetEye(eye.x,eye.y,eye.z);
+    let walk=p.priorStride+(p.stride-p.priorStride)*alpha;
+    let facing=p.priorHeading+(p.heading-p.priorHeading)*alpha+0.15*(1.0-walk)*Math.Sin(spin);
+    b.At(x,0.0,z,Math.Cos(facing),Math.Sin(facing),1.0);
+    a.mist.At(x,0.0,z,1.0,0.0,1.0);
+    if (shot==0) { court.Courier(b,a.mist,spin,walk); }
+    var i: int32=0;
+    while (i<s.targets.Len()) {
+        let t=s.targets.Get(i);
+        if (!t.taken && shot!=2) {
+            b.At(t.x,0.0,t.z,1.0,0.0,1.0);
+            // Float the collectible above a nearby pawn without moving
+            // its pickup trigger. The ground ring marks the exact anchor.
+            let gap=Math.Sqrt((x-t.x)*(x-t.x)+(z-t.z)*(z-t.z));
+            let lift=wm.Clampf((1.8-gap)/0.9,0.0,1.0);
+            let cy=t.y+1.15*lift*lift*(3.0-2.0*lift);
+            if (shot==0) { court.Shard(b,cy,spin); }
+            else {
+                let front=(t.x-x)*Math.Cos(yaw+0.37)+(t.z-z)*Math.Sin(yaw+0.37);
+                let across=Math.Abs((t.z-z)*Math.Cos(yaw+0.37)-(t.x-x)*Math.Sin(yaw+0.37));
+                // Keep a pickup ring when the floating crystal would cross the actor.
+                b.Ring(0.0,0.025,0.0,0.29,0.30,0.0,6.2831853,0xffcd75,255,255);
+                if (front<1.6 && (front< -0.4 || across>0.62)) {
+                    b.At(t.x,0.46,t.z,1.0,0.0,0.47);
+                    court.Shard(b,0.06*Math.Sin(spin),spin);
+                }
+            }
+            if (p.target==i && shot==0) {
+                b.Ring(0.0,0.025,0.0,0.54,0.58,0.0,6.2831853,0xffcd75,255,255);
+                // A camera-facing kite keeps the active target identifiable
+                // even when its solid intersects the pawn before pickup.
+                b.At(t.x,cy+0.94,t.z,Math.Sin(yaw),-Math.Cos(yaw),1.0);
+                b.V(-0.15,0.0,0.0,0xffdd88,255); b.V(0.0,0.22,0.0,0xffdd88,255); b.V(0.15,0.0,0.0,0xffdd88,255);
+                b.V(-0.15,0.0,0.0,0xffdd88,255); b.V(0.0,-0.22,0.0,0xffdd88,255); b.V(0.15,0.0,0.0,0xffdd88,255);
+            }
+        }
+        i+=1;
+    }
+    gui.begin(v);
+    arena.SubmitSky(v,a,shot>0);
+    return cut;
+}
+
+pub fn Finish(v: gui.Ui,post: impact.Pass,p: Play) {
+    impact.Resolve(v,post,1000,0);
+    Hud(v,p);
+}
+
+pub fn Hud(v:gui.Ui,p:Play) {
+    hud.Draw(v,p.labels,p.state.score,p.target<p.state.targets.Len());
+}

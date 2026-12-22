@@ -1,9 +1,91 @@
 #requires -Version 7.5
-param([switch]$CreateOnly)
+[CmdletBinding(DefaultParameterSetName='Templates')]
+param(
+    [Parameter(ParameterSetName='Templates')][switch]$CreateOnly,
+    [Parameter(Mandatory,ParameterSetName='ModulePlayer')][ValidateSet('demo2d','demo3d')][string]$ModulePlayer,
+    [Parameter(ParameterSetName='ModulePlayer')][switch]$WithPackages
+)
 $ErrorActionPreference='Stop'
 $engine=Split-Path -Parent $PSScriptRoot
 $cli="$PSScriptRoot/templates.ps1"
 . "$engine/scripts/guard.ps1"
+if ($ModulePlayer) {
+    # A single staged Player boundary in an isolated lease. No graphics SDK,
+    # window, download, installer or export. The project is generated here.
+    . "$PSScriptRoot/player-boundary.ps1"
+    $run=New-BeRunCache
+    try {
+        $wang=Get-Wang
+        $project=Join-Path $run.FullName 'Project'
+        $stage=Join-Path $run.FullName 'Player'
+        $entry="$stage/src/PlayerGeometry.wang"
+        $set="$stage/modules"
+        [void][IO.Directory]::CreateDirectory("$stage/tests")
+        $null=& $cli -Action Create -Project $project -Id $ModulePlayer -ScenePreset gameplay
+        $fixtures="$engine/tests/fixtures/module-stripping"
+        if ($WithPackages) {
+            $proposal=& "$PSScriptRoot/be.ps1" package plan $project action_timing motion | ConvertFrom-Json -DateKind String
+            if (!$proposal.ok) { throw 'Missing optional package proposal' }
+            [IO.File]::AppendAllText("$project/wang.toml",[string][char]10+$proposal.dependencyToml)
+            [IO.File]::WriteAllText("$project/wang.lock",$proposal.lockCandidate)
+        }
+        $null=& "$PSScriptRoot/be.ps1" modules init $project
+        if ($WithPackages) {
+            $policy=Get-Content -LiteralPath "$project/game.modules.json" -Raw | ConvertFrom-Json -AsHashtable
+            foreach ($name in 'Clock','DamageHud') {
+                [IO.File]::Copy("$fixtures/$name.wang.in","$project/src/$name.wang")
+                $policy.modules+=@(@{name=$name;file="src/$name.wang"})
+            }
+            $policy.preserve=@('Clock')
+            $game=$policy.modules | Where-Object { $_.file -ceq 'src/gameplay.wang' }
+            $game.optionalReferences=@('DamageHud')
+            [IO.File]::WriteAllText("$project/game.modules.json",($policy | ConvertTo-Json -Depth 12))
+        }
+        Copy-Item -LiteralPath "$engine/wang.toml" -Destination $stage
+        $inputGraph=Invoke-BeProcess $wang @('package-graph',"$engine/src/PlayerGeometry.wang",'--json') 45 | ConvertFrom-Json -Depth 80
+        foreach ($dep in $inputGraph.graph.modules) {
+            if ($dep.kind -eq 'embedded') { continue }
+            if ($dep.kind -cne 'local' -or $dep.file -cnotmatch '\Asrc/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.wang\z') {
+                throw "Unexpected geometry dependency: $($dep.file)"
+            }
+            $output=Join-Path $stage $dep.file
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($output))
+            [IO.File]::Copy((Join-Path $engine $dep.file),$output)
+        }
+        $case=if ($WithPackages) { 'Clock' } else { 'PlayerFrame' }
+        Copy-Item -LiteralPath "$fixtures/$case.test.wang.in" -Destination "$stage/tests/$case.test.wang"
+        $receipt=& "$PSScriptRoot/build-wanglib.ps1" -WangExe $wang -Action Build -Source $project -Platform web -PlayerEntry $entry -StripLevel high -Out $set | ConvertFrom-Json
+        Assert-BePublishedModules $set $receipt
+        if (!$receipt.wbcComplete -or $receipt.plan.level -cne 'high') { throw "Incomplete gameplay WBC: $($receipt.blocked)" }
+        $graph=Invoke-BeProcess $wang @('package-graph',$entry,'--json') 45 | ConvertFrom-Json -Depth 80
+        $actual=@($graph.graph.modules.file | Where-Object { $_ -cmatch '^src/(project/|BeGameModules_)' })
+        $expected=@($receipt.compiled | Where-Object { $_ -cmatch '^src/' })
+        if (!$actual.Count -or @(Compare-Object $actual $expected -CaseSensitive).Count) { throw 'Different staged and compiled gameplay modules' }
+        if ($WithPackages) {
+            $kept='vendor/action-timing/src/ActionTiming.wang'
+            $dropped='vendor/damage-motion/src/Lib.wang'
+            if ($receipt.compiled -cnotcontains $kept -or ![IO.File]::Exists("$stage/$kept") -or
+                $receipt.compiled -ccontains $dropped -or [IO.Path]::Exists("$stage/vendor/damage-motion") -or
+                [IO.File]::Exists("$stage/src/project/DamageHud.wang")) { throw 'Package mismatch in Player stage' }
+            $medium="$($run.FullName)/medium"
+            $other=& "$PSScriptRoot/be.ps1" modules build $project $medium medium web | ConvertFrom-Json
+            if (!$other.wbcComplete -or $other.compiled -cnotcontains $dropped -or $other.compiled -cnotcontains $kept) {
+                throw 'Medium level did not retain both packages'
+            }
+            try { $null=& "$PSScriptRoot/be.ps1" modules check-update $set $medium; throw 'Accepted dropped modules' }
+            catch { if ($_ -notmatch 'module_not_in_player') { throw } }
+            "PASS high keeps timing only, medium adds damage motion, incompatible update refused"
+        }
+        Push-Location $stage
+        try {
+            $test=@('test',"tests/$case.test.wang",'--strict','-j','1')
+            Invoke-BeProcess $wang $test 60
+            Invoke-BeProcess $wang ($test+@('--native','--native-cache-dir',"$engine/build/native-tests")) 90
+        } finally { Pop-Location }
+        "PASS $ModulePlayer gameplay boundary on host VM/native, web WBC modules=$($actual.Count) methods=$($receipt.methods)"
+    } finally { Close-BeRunCache $run }
+    return
+}
 function Get-SourceSnapshot([string]$Path) {
     Get-ChildItem -LiteralPath $Path -Force -Recurse -File | Sort-Object FullName |
         ForEach-Object { "$($_.FullName) $((Get-FileHash -LiteralPath $_.FullName).Hash)" }
@@ -53,6 +135,19 @@ function Test-TemplateProject([string]$root,$row) {
     foreach ($action in $actions) {
         & $cli -Action $action -Project $dir
         if ($LASTEXITCODE) { throw "$action failed" }
+        if ($action -eq 'Test') {
+            foreach ($tag in 'start','mid','end') {
+                $shot = Join-Path $dir "build/shots/$($row.id)-$tag.png"
+                $header = [byte[]]::new(24)
+                $stream = [IO.File]::OpenRead($shot)
+                try { $stream.ReadExactly($header,0,$header.Length) } finally { $stream.Dispose() }
+                $width = [System.Buffers.Binary.BinaryPrimitives]::ReadUInt32BigEndian([byte[]]$header[16..19])
+                $height = [System.Buffers.Binary.BinaryPrimitives]::ReadUInt32BigEndian([byte[]]$header[20..23])
+                if ($width -ne $settings.width -or $height -ne $settings.height) {
+                    throw "Replay size ${width}x${height} differs from project settings in $shot"
+                }
+            }
+        }
     }
     if (Compare-Object $before (Get-SourceSnapshot $row.source)) { throw 'Template source changed' }
 }

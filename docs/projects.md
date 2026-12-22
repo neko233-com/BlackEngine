@@ -2,7 +2,7 @@
 
 ## 从模板开始
 
-以下命令在 BlackEngine 根目录运行。私有仓库内已包含 2D、3D 模板及资源，Windows 上用 PowerShell 7.7+ 即可离线列出和创建项目。List 和 Create 不调用 Git、Wang、npm 或网络。试玩另需 Wang release CLI、Windows SDK、MSVC x64、Node 22.15+ 以及图标生成器依赖。
+以下命令在 BlackEngine 根目录运行。公开的 BlackEngine 主仓内已包含 2D、3D 模板及资源，Windows 上用 PowerShell 7.7+ 即可离线列出和创建项目。List 和 Create 不调用 Git、Wang、npm 或网络。试玩另需 Wang release CLI、Windows SDK、MSVC x64、Node 22.15+ 以及图标生成器依赖。
 
 ```powershell
 pwsh -NoProfile -File tools/templates.ps1 -Action List
@@ -48,7 +48,7 @@ pwsh -NoProfile -File tools/templates.ps1 -Action Play -Project $game
 
 表中以 `../` 开头的目录都是同级独立工程，不是引擎子模块。先读目标工程的 AGENTS.md；BlackEngine 当前使用 OpenSpec，Wang 工具链的规格位于 `agent-rule/`，OpenAgentRule 不是运行或构建依赖。不要自动 init、commit、push 或递归更新。
 
-更新模板时，在私有仓库内一并评审 templates/sources/、校验清单、catalog.json、预览、模板适配和 tools/templates.ps1 中的版本及清单摘要。List 将缺失或改动过的源码标为不可用。Create 再次核验并只复制清单列出的字节，不带 .git、旧 build 或额外文件。Demo2D 的 PNG 修正只应用于生成的项目，见 templates/prepare.ps1。可选伤害示例的 -Arcade 另需已审核的 templates/sources/arcade 扩展，缺失时显式报错。
+更新模板时，在公开的 BlackEngine 主仓内一并评审 templates/sources/、校验清单、catalog.json、预览、模板适配和 tools/templates.ps1 中的版本及清单摘要。List 将缺失或改动过的源码标为不可用。Create 再次核验并只复制清单列出的字节，不带 .git、旧 build 或额外文件。Demo2D 的 PNG 修正只应用于生成的项目，见 templates/prepare.ps1。可选伤害示例的 -Arcade 另需已审核的 templates/sources/arcade 扩展，缺失时显式报错。
 
 Check、Replay、Test 通过 scripts/guard.ps1 限时启动 Wang。Replay 及模板测试在受管目录中创建临时文件，完成时释放占用并清理。重放的三张 PNG 保留在项目的 build/shots 目录。
 

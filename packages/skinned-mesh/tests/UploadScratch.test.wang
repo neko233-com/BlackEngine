@@ -1,0 +1,100 @@
+import "../src/SkinnedMeshRenderer.wang" as mesh;
+import "../../../src/render/SkinBatches.wang" as batches;
+import "../../../src/render/SkinUpload.wang" as upload;
+import "../../../src/render/MmdSkin.wang" as mmd;
+import "../../wang-mmd/tests/MapFixtures.wang" as fixture;
+import "../../wang-mmd/tests/Fixtures.wang" as sample;
+@Version("1")
+
+@Test
+fn ReuseAcrossTextureSeams(){
+    let images:List<bytes> = [fixture.Red(),Bytes.New(0),fixture.Blue()];
+    let model=mmd.Import(fixture.Sail(),images,false);
+    let a=model.asset;
+    let plan=batches.Build(a,60);
+    Assert(plan.ok && plan.parts.Len()==2);
+    let temp=mesh.NewUploadScratch(plan);
+    Assert(temp.allocations==1 && temp.peakBytes==240);
+    let base=temp.data;
+    var oldCalls:int64=0;
+    var total:int64=0;
+    var peak:int64=0;
+    var i:int32=0;
+    while(i<plan.parts.Len()){
+        let part=plan.parts.Get(i);
+        // Reproduce the former two sequential allocations per part.
+        let v=part.vertices.Len()*80;
+        let vertices=Ptr.Alloc(v);
+        Assert(!Ptr.IsNull(vertices));
+        Ptr.Free(vertices);oldCalls+=1;
+        let n=part.indices.Len()*4;
+        let indices=Ptr.Alloc(n);
+        Assert(!Ptr.IsNull(indices));
+        Ptr.Free(indices);oldCalls+=1;
+        peak=Math.Imax(peak,Math.Imax(v,n));
+        Assert(temp.Vertices(a,part)==v && temp.data==base);
+        let expected=Math.Float32ToBits(a.positions.Get(part.vertices.Get(0)*3) as float32);
+        Assert(Ptr.LoadI32(base) as uint32==expected);
+        let uv=Math.Float32ToBits(a.uvs.Get(part.vertices.Get(2)*2+1) as float32);
+        Assert(Ptr.LoadI32(Ptr.Add(base,236)) as uint32==uv);
+        Assert(temp.Indices(part)==n && temp.data==base);
+        Assert(Ptr.LoadI32(base)==0 && Ptr.LoadI32(Ptr.Add(base,8))==2);
+        total+=v+n;
+        i+=1;
+    }
+    Assert(oldCalls==4 && peak==temp.peakBytes && total==504);
+    temp.Close();temp.Close();
+    Assert(Ptr.IsNull(temp.data) && temp.releases==1);
+    Assert(temp.Vertices(a,plan.parts.Get(0))==0 && temp.Indices(plan.parts.Get(0))==0);
+    Io.Println("scratch calls {oldCalls} -> {temp.allocations}, peak {peak}, geometry bytes {total}");
+}
+
+@Test
+fn IndexStreamCanBeLargerThanVertices(){
+    let a=mmd.Preview(sample.Pmx()).asset;
+    let plan=batches.Build(a,60);
+    Assert(plan.ok && plan.triangles==1);
+    let part=plan.parts.Get(0);
+    var i:int32=0;
+    while(i<20){
+        part.indices.Push(0);part.indices.Push(1);part.indices.Push(2);
+        plan.triangles+=1;i+=1;
+    }
+    let block=mesh.NewUploadScratch(plan);
+    let other=mesh.NewUploadScratch(plan);
+    Assert(block.peakBytes==252 && other.peakBytes==252 && block.data!=other.data);
+    Assert(block.Indices(part)==252 && Ptr.LoadI32(Ptr.Add(block.data,248))==2);
+    Assert(block.Vertices(a,part)==240);
+    // The untextured last vertex overwrites the previous nonzero index data.
+    Assert(Ptr.LoadI64(Ptr.Add(block.data,232))==0);
+    // Bytes beyond the vertex prefix are never submitted for this stream.
+    Assert(Ptr.LoadI32(Ptr.Add(block.data,248))==2);
+    block.Close();
+    Assert(other.Indices(part)==252);
+    part.indices.Push(0);part.indices.Push(1);part.indices.Push(2);
+    Assert(other.Indices(part)==0);
+    other.Close();
+    Assert(block.releases==1 && other.releases==1);
+}
+
+@Test
+fn RejectCorruptionAndReleaseOnce(){
+    let a=mmd.Preview(sample.Pmx()).asset;
+    let ready=upload.TryPrepare(a,60);
+    Assert(ready.ok);
+    let part=ready.plan.parts.Get(0);
+    let block=mesh.NewUploadScratch(ready.plan);
+    part.vertices.Set(2,a.positions.Len()/3);
+    Assert(block.Vertices(a,part)==0);
+    part.indices.Set(2,-1);
+    Assert(block.Indices(part)==0);
+    block.Close();block.Close();
+    Assert(block.allocations==1 && block.releases==1 && block.transferred==0 && block.calls==0);
+    part.slots.Clear();
+    let invalid=mesh.NewUploadScratch(ready.plan);
+    Assert(Ptr.IsNull(invalid.data) && invalid.allocations==0 && invalid.peakBytes==0);
+    invalid.Close();
+    Assert(invalid.releases==0);
+    let result=mesh.TryCreate(a,ready,1,"vertex","fragment");
+    Assert(!result.ok && result.items.Len()==0 && result.error=="invalid mesh upload plan");
+}

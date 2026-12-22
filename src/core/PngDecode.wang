@@ -1,214 +1,218 @@
-// BlackEngine core — pure Wang 8-bit PNG fallback decoder.
-//
-// The builtin png_compressed.decode_rgba8 path handles color type 6 (RGBA)
-// with strict budgets. This module fills the gap for stdlib-unsupported
-// non-interlaced 8-bit PNGs: color types 0 (gray), 2 (RGB), 3 (palette),
-// 4 (gray+alpha), 6 (RGBA). It validates signature, chunk CRCs, IHDR fields,
-// zlib inflate, scanline filters (0..4) and output/work budgets.
-
-import "Png.wang" as png;
-import "Inflate.wang" as inflate;
-
+// Non-interlaced truecolor PNG. Pixels are top row first, straight RGBA8.
+import "../../packages/asset-library/src/Gzip.wang" as zip;
+import binary;
+import checksum;
 @Version("1")
 
-pub class PngDecResult {
+pub class Image {
     ok: bool;
     error: string;
-    w: int64;
-    h: int64;
-    rgba: List<int64>;
-}
+    width: int32;
+    height: int32;
+    data: bytes;
 
-fn FailPngDec(msg: string) -> PngDecResult {
-    return new PngDecResult { ok: false, error: msg, w: 0, h: 0, rgba: List.New() };
-}
-
-fn U32BE(data: bytes, at: int64) -> int64 {
-    return (data[at as int32] as int64) * 16777216
-        + (data[(at + 1) as int32] as int64) * 65536
-        + (data[(at + 2) as int32] as int64) * 256
-        + (data[(at + 3) as int32] as int64);
-}
-
-fn Crc32(data: bytes, start: int64, len: int64) -> int64 {
-    var crc: int64 = 4294967295;
-    var i: int64 = 0;
-    while (i < len) {
-        crc = png.Xor32(crc, data[(start + i) as int32] as int64);
-        var k: int64 = 0;
-        while (k < 8) {
-            if (crc % 2 == 1) {
-                crc = png.Xor32(crc / 2, 3988292384);
-            } else {
-                crc = crc / 2;
+    // RGBA uses its final pixel buffer as the DEFLATE prefix. Removing a
+    // filter byte per row keeps every write strictly behind the next unread
+    // source byte until we reach the separate h-byte tail. For RGB, align
+    // the filtered (3*w+1)*h bytes to the END of the 4*w*h plane. Each
+    // row uses w-1 bytes of headroom. After the filter byte and last blue
+    // channel have been read, even the final alpha write is safe.
+    fn Defilter(raw: bytes,tail: bytes,channels: int32,key: int32) -> bool {
+        let out=self.data;
+        let stride=self.width*4;
+        var source=raw;
+        let stopPixels=stride*self.height;
+        var boundary=stopPixels;
+        var src: int32=0;
+        if (channels==3) { src=(self.width-1)*self.height; }
+        var dst: int32=0;
+        while (dst<stopPixels) {
+            if (src==boundary) { source=tail; boundary=tail.Len(); src=0; }
+            let filter=source[src] as int32;
+            src+=1;
+            if (filter>4) { return false; }
+            let start=dst;
+            let end=start+stride;
+            while (dst<end) {
+                // The boundary may bisect a pixel. Predict from the complete
+                // destination row, never from the partial source span.
+                if (src==boundary) { source=tail; boundary=tail.Len(); src=0; }
+                var stop=end;
+                if (channels==4 && boundary-src<end-dst) {
+                    stop=dst+boundary-src;
+                }
+                if (filter==0 && channels==4) {
+                    if (!binary.copy(out,dst,source,src,stop-dst)) { return false; }
+                    src+=stop-dst;
+                    dst=stop;
+                } else {
+                    while (dst<stop) {
+                        // Handle alpha once per RGB pixel. An RGBA span can
+                        // end mid-pixel when the inflater crosses its tail.
+                        var next=stop;
+                        if (channels==3) { next=dst+3; }
+                        while (dst<next) {
+                            var prediction: int32=0;
+                            if (filter!=0) {
+                                var left: int32=0;
+                                var above: int32=0;
+                                if (dst>=start+4) { left=out[dst-4] as int32; }
+                                if (start>0) { above=out[dst-stride] as int32; }
+                                if (filter==1) { prediction=left; }
+                                else if (filter==2) { prediction=above; }
+                                else if (filter==3) { prediction=(left+above)/2; }
+                                else {
+                                    var corner: int32=0;
+                                    if (start>0 && dst>=start+4) { corner=out[dst-stride-4] as int32; }
+                                    prediction=Paeth(left,above,corner);
+                                }
+                            }
+                            out[dst]=(prediction+(source[src] as int32))%256;
+                            src+=1;
+                            dst+=1;
+                        }
+                        if (channels==3) {
+                            out[dst]=255;
+                            if (key>=0 && binary.read_be(out,dst-3,3)==key) { out[dst]=0; }
+                            dst+=1;
+                        }
+                    }
+                }
             }
-            k += 1;
         }
-        i += 1;
+        return true;
     }
-    return png.Xor32(crc, 4294967295);
 }
 
-fn Paeth(a: int64, b: int64, c: int64) -> int64 {
-    let p = a + b - c;
-    let pa = Math.Iabs(p - a);
-    let pb = Math.Iabs(p - b);
-    let pc = Math.Iabs(p - c);
-    if (pa <= pb && pa <= pc) { return a; }
-    if (pb <= pc) { return b; }
+fn Fail(error: string) -> Image {
+    return new Image {ok:false,error:error,width:0,height:0,data:Bytes.New(0)};
+}
+
+fn Magnitude(n: int32) -> int32 {
+    if (n<0) { return -n; }
+    return n;
+}
+
+fn Paeth(a: int32,b: int32,c: int32) -> int32 {
+    let da=Magnitude(b-c);
+    let db=Magnitude(a-c);
+    let dc=Magnitude(a+b-c-c);
+    if (da<=db && da<=dc) { return a; }
+    if (db<=dc) { return b; }
     return c;
 }
 
-pub fn Decode(data: bytes, max_output: int64, max_work: int64) -> PngDecResult {
-    let total = data.Len() as int64;
-    if (total < 8) { return FailPngDec("truncated"); }
-    let sig = [137, 80, 78, 71, 13, 10, 26, 10];
-    var si: int64 = 0;
-    while (si < 8) {
-        if ((data[si as int32] as int64) != sig.Get(si as int32)) {
-            return FailPngDec("bad_signature");
-        }
-        si += 1;
+// The first pass validates consecutive chunks and their total length. For
+// multiple IDATs, join once with no per-chunk allocation or growing list.
+fn Inflate(input: bytes,start: int32,end: int32,total: int32,size: int32,tail: int32,pad:int32,work:zip.Buffer) -> zip.SplitResult {
+    if (end-start==total+12) { return zip.DecodeZlibBuffered(input,start+8,total,size,tail,pad,work); }
+    let stream=Bytes.New(total);
+    var p=start;
+    var offset: int32=0;
+    while (p<end) {
+        let n=binary.read_be(input,p,4) as int32;
+        binary.copy(stream,offset,input,p+8,n);
+        offset+=n;
+        p+=12+n;
     }
-    var w: int64 = 0;
-    var h: int64 = 0;
-    var depth: int64 = 0;
-    var ctype: int64 = -1;
-    var interlace: int64 = 0;
-    var saw_ihdr = false;
-    var saw_iend = false;
-    var idat: List<int64> = List.New();
-    var plte: List<int64> = List.New();
-    var pos: int64 = 8;
-    while (pos + 12 <= total) {
-        let len = U32BE(data, pos);
-        if (len < 0 || pos + 12 + len > total) { return FailPngDec("truncated"); }
-        let tp = pos + 4;
-        let dp = pos + 8;
-        let kind = (data[(tp + 0) as int32] as int64) * 16777216
-            + (data[(tp + 1) as int32] as int64) * 65536
-            + (data[(tp + 2) as int32] as int64) * 256
-            + (data[(tp + 3) as int32] as int64);
-        let stored = U32BE(data, dp + len);
-        let actual = Crc32(data, tp, 4 + len);
-        if (stored != actual) { return FailPngDec("checksum_mismatch"); }
-        if (kind == 1229472850) {
-            if (len != 13) { return FailPngDec("bad_ihdr"); }
-            w = U32BE(data, dp);
-            h = U32BE(data, dp + 4);
-            depth = data[(dp + 8) as int32] as int64;
-            ctype = data[(dp + 9) as int32] as int64;
-            let comp = data[(dp + 10) as int32] as int64;
-            let filt = data[(dp + 11) as int32] as int64;
-            interlace = data[(dp + 12) as int32] as int64;
-            if (comp != 0 || filt != 0) { return FailPngDec("unsupported_format"); }
-            if (depth != 8 || interlace != 0) { return FailPngDec("unsupported_format"); }
-            if (ctype != 0 && ctype != 2 && ctype != 3 && ctype != 4 && ctype != 6) {
-                return FailPngDec("unsupported_format");
-            }
-            saw_ihdr = true;
-        } else if (kind == 1347179589) {
-            var i: int64 = 0;
-            while (i < len) {
-                plte.Push(data[(dp + i) as int32] as int64);
-                i += 1;
-            }
-        } else if (kind == 1229209940) {
-            var i: int64 = 0;
-            while (i < len) {
-                idat.Push(data[(dp + i) as int32] as int64);
-                i += 1;
-            }
-        } else if (kind == 1229278788) {
-            saw_iend = true;
-            pos = pos + 12 + len;
-            break;
-        }
-        pos = pos + 12 + len;
-    }
-    if (!saw_ihdr || !saw_iend) { return FailPngDec("truncated"); }
-    if (w <= 0 || h <= 0 || w > 1048576 || h > 1048576) { return FailPngDec("invalid_dimensions"); }
-    if (idat.Len() == 0) { return FailPngDec("truncated"); }
-    var ch: int64 = 1;
-    if (ctype == 2) { ch = 3; }
-    else if (ctype == 3) { ch = 1; }
-    else if (ctype == 4) { ch = 2; }
-    else if (ctype == 6) { ch = 4; }
-    let stride = w * ch;
-    let raw_len = h * (stride + 1);
-    if (raw_len > 1073741824) { return FailPngDec("invalid_dimensions"); }
-    if (w * h * 4 > max_output) { return FailPngDec("output_limit"); }
-    if (max_work < raw_len) { return FailPngDec("work_limit"); }
-    let inf = inflate.ZlibDecompress(idat, raw_len + 1);
-    if (!inf.ok) { return FailPngDec("decode_error"); }
-    if (inf.data.Len() != raw_len as int32) { return FailPngDec("truncated"); }
-    // Unfilter into contiguous pixel bytes (no filter byte per row).
-    var pix: List<int64> = List.New();
-    var py: int64 = 0;
-    while (py < h) {
-        let rowAt = py * (stride + 1);
-        let ft = inf.data.Get(rowAt as int32);
-        if (ft < 0 || ft > 4) { return FailPngDec("bad_filter"); }
-        var px: int64 = 0;
-        while (px < stride) {
-            let x = inf.data.Get((rowAt + 1 + px) as int32);
-            var lft: int64 = 0;
-            if (px >= ch) { lft = pix.Get((py * stride + px - ch) as int32); }
-            var upv: int64 = 0;
-            if (py > 0) { upv = pix.Get((py * stride + px - stride) as int32); }
-            var ul: int64 = 0;
-            if (py > 0 && px >= ch) { ul = pix.Get((py * stride + px - stride - ch) as int32); }
-            var v = x;
-            if (ft == 1) { v = x + lft; }
-            else if (ft == 2) { v = x + upv; }
-            else if (ft == 3) { v = x + (lft + upv) / 2; }
-            else if (ft == 4) { v = x + Paeth(lft, upv, ul); }
-            pix.Push(v % 256);
-            px += 1;
-        }
-        py += 1;
-    }
-    var rgba: List<int64> = List.New();
-    let npix = w * h;
-    var i: int64 = 0;
-    while (i < npix) {
-        let base = i * ch;
-        if (ctype == 0) {
-            let g = pix.Get(base as int32);
-            rgba.Push(g); rgba.Push(g); rgba.Push(g); rgba.Push(255);
-        } else if (ctype == 2) {
-            rgba.Push(pix.Get(base as int32));
-            rgba.Push(pix.Get((base + 1) as int32));
-            rgba.Push(pix.Get((base + 2) as int32));
-            rgba.Push(255);
-        } else if (ctype == 3) {
-            let idx = pix.Get(base as int32);
-            if (idx * 3 + 2 >= plte.Len() as int64) { return FailPngDec("bad_palette"); }
-            rgba.Push(plte.Get((idx * 3) as int32));
-            rgba.Push(plte.Get((idx * 3 + 1) as int32));
-            rgba.Push(plte.Get((idx * 3 + 2) as int32));
-            rgba.Push(255);
-        } else if (ctype == 4) {
-            let g = pix.Get(base as int32);
-            rgba.Push(g); rgba.Push(g); rgba.Push(g);
-            rgba.Push(pix.Get((base + 1) as int32));
-        } else {
-            rgba.Push(pix.Get(base as int32));
-            rgba.Push(pix.Get((base + 1) as int32));
-            rgba.Push(pix.Get((base + 2) as int32));
-            rgba.Push(pix.Get((base + 3) as int32));
-        }
-        i += 1;
-    }
-    return new PngDecResult { ok: true, error: "", w: w, h: h, rgba: rgba };
+    return zip.DecodeZlibBuffered(stream,0,total,size,tail,pad,work);
 }
 
-// Minimal palette/gray/RGB/gray-alpha helper for `Png.wang` output validation.
-pub fn ColorTypeName(ctype: int64) -> string {
-    if (ctype == 0) { return "gray"; }
-    if (ctype == 2) { return "rgb"; }
-    if (ctype == 3) { return "palette"; }
-    if (ctype == 4) { return "gray_alpha"; }
-    if (ctype == 6) { return "rgba"; }
-    return "unknown";
+fn ValidTag(input: bytes,p: int32) -> bool {
+    var i: int32=0;
+    while (i<4) {
+        let b=input[p+i];
+        if ((b<65 || b>90) && (i==2 || b<97 || b>122)) { return false; }
+        i+=1;
+    }
+    return true;
+}
+
+// Decode returns an independent image with an exact-sized RGBA buffer.
+pub fn Decode(input: bytes,maxPixels: int32) -> Image {
+    return Read(input,maxPixels,zip.NewBuffer());
+}
+
+// A streaming image borrows the prefix [0,width*height*4) of this decoder.
+// Its contents expire on the next call, including a failed attempt.
+pub class Decoder {
+    work:zip.Buffer;
+    pub fn Decode(input:bytes,maxPixels:int32)->Image {
+        return Read(input,maxPixels,self.work);
+    }
+}
+
+pub fn NewDecoder()->Decoder {
+    return new Decoder{work:zip.NewBuffer()};
+}
+
+fn Read(input:bytes,maxPixels:int32,work:zip.Buffer)->Image {
+    if (input.Len()>zip.MaxInput) { return Fail("png_input_limit"); }
+    if (input.Len()<33 || binary.read_be(input,0,4)!=0x89504e47 || binary.read_be(input,4,4)!=0x0d0a1a0a) {
+        return Fail("png_signature");
+    }
+    if (binary.read_be(input,8,4)!=13 || binary.read_be(input,12,4)!=0x49484452) { return Fail("png_ihdr"); }
+    let width=binary.read_be(input,16,4);
+    let height=binary.read_be(input,20,4);
+    // Check dimensions before multiplying or narrowing. 4096² caps the raw
+    // image at 16 Mi pixels even when the caller supplies a larger budget.
+    if (width<1 || height<1 || width>4096 || height>4096 || width*height>maxPixels) {
+        return Fail("png_pixel_limit");
+    }
+    if (input[24]!=8 || (input[25]!=2 && input[25]!=6) || input[26]!=0 || input[27]!=0 || input[28]!=0) {
+        return Fail("png_format");
+    }
+    let w=width as int32;
+    let h=height as int32;
+    var channels: int32=3;
+    if (input[25]==6) { channels=4; }
+    let size=(w*channels+1)*h;
+    let crc=checksum.new_crc32();
+    var p: int32=8;
+    var first: int32=0;
+    var end: int32=0;
+    var total: int32=0;
+    var palette=false;
+    var key: int32=-1;
+    while (input.Len()-p>=12) {
+        let span=binary.read_be(input,p,4);
+        if (span>input.Len()-p-12) { return Fail("png_chunk_size"); }
+        let n=span as int32;
+        let tag=binary.read_be(input,p+4,4);
+        if (!ValidTag(input,p+4)) { return Fail("png_chunk_type"); }
+        crc.reset();
+        if (!crc.write_window(input,p+4,n+4) || crc.sum()!=binary.read_be(input,p+8+n,4)) {
+            return Fail("png_crc");
+        }
+        if (tag==0x49484452) {
+            if (p!=8) { return Fail("png_ihdr"); }
+        } else if (tag==0x49444154) {
+            if (first==0) { first=p; }
+            else if (end!=p) { return Fail("png_idat_order"); }
+            end=p+n+12;
+            total+=n;
+            if (total>2*size+65536) { return Fail("png_idat_limit"); }
+        } else if (tag==0x504c5445) {
+            if (palette || key>=0 || first!=0 || n<3 || n>768 || n%3!=0) { return Fail("png_plte"); }
+            palette=true;
+        } else if (tag==0x74524e53) {
+            if (key>=0 || channels!=3 || first!=0 || n!=6 || input[p+8]!=0 || input[p+10]!=0 || input[p+12]!=0) {
+                return Fail("png_trns");
+            }
+            key=(input[p+9] as int32)*65536+(input[p+11] as int32)*256+(input[p+13] as int32);
+        } else if (tag==0x49454e44) {
+            if (n!=0 || input.Len()-p!=12) { return Fail("png_iend"); }
+            if (total<8) { return Fail("png_idat"); }
+            var tail: int32=0;
+            if (channels==4) { tail=h; }
+            let pad=w*h*4+tail-size;
+            let decoded=Inflate(input,first,end,total,size,tail,pad,work);
+            if (!decoded.ok) { return Fail("png_zlib_"+decoded.error); }
+            let image=new Image {ok:true,error:"",width:w,height:h,data:decoded.data};
+            if (!image.Defilter(decoded.data,decoded.tail,channels,key)) { return Fail("png_filter"); }
+            return image;
+        } else if (input[p+4]<97) { return Fail("png_critical_chunk"); }
+        p+=12+n;
+    }
+    return Fail("png_iend");
 }

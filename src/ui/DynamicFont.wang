@@ -1,0 +1,2739 @@
+// BlackEngine — runtime TrueType/OpenType CFF (glyf or Type 2 charstrings,
+// cmap 4/12) text renderer.
+//
+// Unlike the offline BEF1 bitmap atlas, this module reads a TTF/OTF file at
+// runtime, lays glyphs out on demand, rasterizes crisp anti-aliased coverage
+// bitmaps and caches them. No static per-project atlas is required. It accepts
+// bytes or a path (fs.read_byte_buf) and supports TrueType `glyf` and OpenType
+// `CFF ` outlines (CFF2 is rejected transactionally).
+//
+// Preserves the legacy 5x7 Text.wang and BEF1 FontAtlas.wang contracts.
+import "../core/Image.wang" as image;
+import fs;
+@Version("1")
+
+pub class OutlinePoint {
+    x: float64;
+    y: float64;
+    on: bool;
+}
+
+pub class GlyphOutline {
+    valid: bool;
+    glyphId: int64;
+    advance: int64;
+    xMin: int64;
+    yMin: int64;
+    xMax: int64;
+    yMax: int64;
+    points: List<OutlinePoint>;
+    ends: List<int64>;
+
+    fn AppendTransformed(child: GlyphOutline, baseCount: int64,
+        a: float64, b: float64, c: float64, d: float64, dx: float64, dy: float64) {
+        var i: int64 = 0;
+        while (i < child.points.Len() as int64) {
+            let p = child.points.Get(i as int32);
+            let nx = a * p.x + c * p.y + dx;
+            let ny = b * p.x + d * p.y + dy;
+            self.points.Push(new OutlinePoint { x: nx, y: ny, on: p.on });
+            i += 1;
+        }
+        i = 0;
+        while (i < child.ends.Len() as int64) {
+            self.ends.Push(child.ends.Get(i as int32) + baseCount);
+            i += 1;
+        }
+    }
+
+    fn Snapshot() -> GlyphOutline {
+        let out = new GlyphOutline {
+            valid: self.valid, glyphId: self.glyphId, advance: self.advance,
+            xMin: self.xMin, yMin: self.yMin, xMax: self.xMax, yMax: self.yMax,
+            points: List.New(), ends: List.New(),
+        };
+        var i: int32 = 0;
+        while (i < self.points.Len()) {
+            let p = self.points.Get(i);
+            out.points.Push(new OutlinePoint { x: p.x, y: p.y, on: p.on });
+            i += 1;
+        }
+        i = 0;
+        while (i < self.ends.Len()) { out.ends.Push(self.ends.Get(i)); i += 1; }
+        return out;
+    }
+}
+
+pub class GlyphBitmap {
+    valid: bool;
+    glyphId: int64;
+    size: int64;
+    width: int64;
+    height: int64;
+    offsetX: int64;
+    offsetY: int64;
+    advance: int64;
+    pixels: List<int64>;
+
+    fn Snapshot() -> GlyphBitmap {
+        let out = new GlyphBitmap {
+            valid: self.valid, glyphId: self.glyphId, size: self.size,
+            width: self.width, height: self.height, offsetX: self.offsetX,
+            offsetY: self.offsetY, advance: self.advance, pixels: List.New(),
+        };
+        var i: int32 = 0;
+        while (i < self.pixels.Len()) { out.pixels.Push(self.pixels.Get(i)); i += 1; }
+        return out;
+    }
+}
+
+pub class DynamicPlaced {
+    ch: string;
+    glyphId: int64;
+    x: int64;
+    y: int64;
+    advance: int64;
+}
+
+pub class DynamicRun {
+    width: int64;
+    height: int64;
+    lines: int64;
+    missing: int64;
+    ascent: int64;
+    lineHeight: int64;
+    glyphs: List<DynamicPlaced>;
+}
+
+pub class LigatureMatch {
+    found: bool;
+    glyphId: int64;
+    components: int64;
+}
+
+class CffTopInfo {
+    charStrings: int64;
+    privateSize: int64;
+    privateOffset: int64;
+    fdArray: int64;
+    fdSelect: int64;
+    isCid: bool;
+    hasPrivate: bool;
+}
+
+pub class DynamicFont {
+    valid: bool;
+    error: string;
+    data: bytes;
+    bytes: int64;
+    checksum: int64;
+    unitsPerEm: int64;
+    ascender: int64;
+    descender: int64;
+    lineGap: int64;
+    numGlyphs: int64;
+    numHMetrics: int64;
+    locFormat: int64;
+    headOffset: int64;
+    hheaOffset: int64;
+    hmtxOffset: int64;
+    maxpOffset: int64;
+    locaOffset: int64;
+    glyfOffset: int64;
+    glyfLength: int64;
+    cffOffset: int64;
+    cffLength: int64;
+    cffCharStrings: int64;
+    cffGlobalSubrs: int64;
+    cffLocalSubrs: int64;
+    cffFdSelect: int64;
+    cffIsCid: bool;
+    cffLocalSubrsList: List<int64>;
+    cmapFormat: int64;
+    cmapSegCount: int64;
+    cmapStarts: List<int64>;
+    cmapEnds: List<int64>;
+    cmapDeltas: List<int64>;
+    cmapRangeOffsets: List<int64>;
+    cmapRangeBase: int64;
+    cmapGroupsStart: List<int64>;
+    cmapGroupsEnd: List<int64>;
+    cmapGroupsGlyph: List<int64>;
+    gposOffset: int64;
+    gposLength: int64;
+    kernLookups: List<int64>;
+    kernCache: Map<string, int64>;
+    gsubOffset: int64;
+    gsubLength: int64;
+    ligatureLookups: List<int64>;
+    outlineCache: Map<string, GlyphOutline>;
+    bitmapCache: Map<string, GlyphBitmap>;
+    indexCache: Map<string, int64>;
+
+    fn ParseCmap4(off: int64) -> bool {
+        let data = self.data;
+        let length = U16(data, off + 2);
+        if (length < 16 || off + length > data.Len() as int64) { self.error = "cmap4_range"; return false; }
+        let segCountX2 = U16(data, off + 6);
+        if (segCountX2 <= 0 || segCountX2 > 8192 || segCountX2 % 2 != 0) { self.error = "cmap4_segments"; return false; }
+        let segCount = segCountX2 / 2;
+        let endBase = off + 14;
+        let startBase = endBase + segCountX2 + 2;
+        let deltaBase = startBase + segCountX2;
+        let rangeBase = deltaBase + segCountX2;
+        if (rangeBase + segCountX2 > off + length) { self.error = "cmap4_arrays"; return false; }
+        self.cmapFormat = 4;
+        self.cmapSegCount = segCount;
+        self.cmapRangeBase = rangeBase;
+        var i: int64 = 0;
+        while (i < segCount) {
+            self.cmapEnds.Push(U16(data, endBase + i * 2));
+            self.cmapStarts.Push(U16(data, startBase + i * 2));
+            self.cmapDeltas.Push(I16(data, deltaBase + i * 2));
+            self.cmapRangeOffsets.Push(U16(data, rangeBase + i * 2));
+            i += 1;
+        }
+        return true;
+    }
+
+    fn ParseCmap12(off: int64) -> bool {
+        let data = self.data;
+        let length = U32(data, off + 4);
+        if (length < 16 || off + length > data.Len() as int64) { self.error = "cmap12_range"; return false; }
+        let n = U32(data, off + 12);
+        if (n <= 0 || n > 65536) { self.error = "cmap12_groups"; return false; }
+        let base = off + 16;
+        if (base + n * 12 > off + length) { self.error = "cmap12_arrays"; return false; }
+        self.cmapFormat = 12;
+        var i: int64 = 0;
+        while (i < n) {
+            self.cmapGroupsStart.Push(U32(data, base + i * 12));
+            self.cmapGroupsEnd.Push(U32(data, base + i * 12 + 4));
+            self.cmapGroupsGlyph.Push(U32(data, base + i * 12 + 8));
+            i += 1;
+        }
+        return true;
+    }
+
+    fn LoadCmap(cmapOff: int64, cmapLen: int64) -> bool {
+        let data = self.data;
+        if (cmapLen < 4 || cmapOff + cmapLen > data.Len() as int64) { self.error = "cmap_range"; return false; }
+        let count = U16(data, cmapOff + 2);
+        if (count <= 0 || count > 256) { self.error = "cmap_records"; return false; }
+        var bestOff: int64 = -1;
+        var bestFormat: int64 = 0;
+        var bestRank: int64 = -1;
+        var i: int64 = 0;
+        while (i < count) {
+            let rec = cmapOff + 4 + i * 8;
+            if (rec + 8 > cmapOff + cmapLen) { self.error = "cmap_record"; return false; }
+            let platform = U16(data, rec);
+            let encoding = U16(data, rec + 2);
+            let subRel = U32(data, rec + 4);
+            let subOff = cmapOff + subRel;
+            if (subOff + 4 <= cmapOff + cmapLen) {
+                let fmt = U16(data, subOff);
+                var rank: int64 = -1;
+                if (fmt == 12) {
+                    rank = 4;
+                    if (platform == 3 && encoding == 10) { rank = 8; }
+                    else if (platform == 0 && encoding == 4) { rank = 7; }
+                    else if (platform == 0) { rank = 5; }
+                } else if (fmt == 4) {
+                    rank = 2;
+                    if (platform == 3 && encoding == 1) { rank = 6; }
+                    else if (platform == 0) { rank = 3; }
+                }
+                if (rank > bestRank) { bestRank = rank; bestFormat = fmt; bestOff = subOff; }
+            }
+            i += 1;
+        }
+        if (bestOff < 0) { self.error = "cmap_no_supported_subtable"; return false; }
+        if (bestFormat == 12) { return self.ParseCmap12(bestOff); }
+        if (bestFormat == 4) { return self.ParseCmap4(bestOff); }
+        self.error = "cmap_format";
+        return false;
+    }
+
+    fn ParseGposKern(off: int64, len: int64) {
+        let data = self.data;
+        let end = off + len;
+        let featureListRel = U16(data, off + 6);
+        let lookupListRel = U16(data, off + 8);
+        if (featureListRel <= 0 || lookupListRel <= 0) { return; }
+        let featureList = off + featureListRel;
+        let lookupList = off + lookupListRel;
+        if (featureList + 2 > end || lookupList + 2 > end) { return; }
+        if (!FontInBounds(data, featureList, 2) || !FontInBounds(data, lookupList, 2)) { return; }
+        let featureCount = U16(data, featureList);
+        let lookupCount = U16(data, lookupList);
+        if (featureCount <= 0 || featureCount > 4096 || lookupCount <= 0 || lookupCount > 4096) { return; }
+        if (featureList + 2 + featureCount * 6 > end || lookupList + 2 + lookupCount * 2 > end) { return; }
+        var fi: int64 = 0;
+        while (fi < featureCount) {
+            let rec = featureList + 2 + fi * 6;
+            if (TagAt(data, rec) == "kern") {
+                let featureRel = U16(data, rec + 4);
+                let feature = featureList + featureRel;
+                if (featureRel > 0 && feature + 4 <= end && FontInBounds(data, feature, 4)) {
+                    let lookupIndices = U16(data, feature + 2);
+                    if (lookupIndices <= 4096 && feature + 4 + lookupIndices * 2 <= end &&
+                        FontInBounds(data, feature + 4, lookupIndices * 2)) {
+                        var li: int64 = 0;
+                        while (li < lookupIndices) {
+                            let lookupIndex = U16(data, feature + 4 + li * 2);
+                            if (lookupIndex < lookupCount) {
+                                let lookupRel = U16(data, lookupList + 2 + lookupIndex * 2);
+                                let lookup = lookupList + lookupRel;
+                                if (lookupRel > 0 && lookup >= lookupList && lookup < end &&
+                                    FontInBounds(data, lookup, 6)) {
+                                    let lookupType = U16(data, lookup);
+                                    if (lookupType == 2 || lookupType == 9) {
+                                        var seen = false;
+                                        var k: int64 = 0;
+                                        while (k < self.kernLookups.Len() as int64) {
+                                            if (self.kernLookups.Get(k as int32) == lookup) { seen = true; }
+                                            k += 1;
+                                        }
+                                        if (!seen) { self.kernLookups.Push(lookup); }
+                                    }
+                                }
+                            }
+                            li += 1;
+                        }
+                    }
+                }
+            }
+            fi += 1;
+        }
+    }
+
+    fn AddUniqueLookup(lookup: int64) {
+        let list = self.ligatureLookups;
+        var seen = false;
+        var i: int64 = 0;
+        while (i < list.Len() as int64) {
+            if (list.Get(i as int32) == lookup) { seen = true; }
+            i += 1;
+        }
+        if (!seen) { list.Push(lookup); }
+    }
+
+    fn ParseGsubLigatures(off: int64, len: int64) {
+        let data = self.data;
+        let end = off + len;
+        let featureListRel = U16(data, off + 6);
+        let lookupListRel = U16(data, off + 8);
+        if (featureListRel <= 0 || lookupListRel <= 0) { return; }
+        let featureList = off + featureListRel;
+        let lookupList = off + lookupListRel;
+        if (featureList + 2 > end || lookupList + 2 > end) { return; }
+        if (!FontInBounds(data, featureList, 2) || !FontInBounds(data, lookupList, 2)) { return; }
+        let featureCount = U16(data, featureList);
+        let lookupCount = U16(data, lookupList);
+        if (featureCount <= 0 || featureCount > 4096 || lookupCount <= 0 || lookupCount > 4096) { return; }
+        if (featureList + 2 + featureCount * 6 > end || lookupList + 2 + lookupCount * 2 > end) { return; }
+        var fi: int64 = 0;
+        while (fi < featureCount) {
+            let rec = featureList + 2 + fi * 6;
+            if (IsLigatureFeature(TagAt(data, rec))) {
+                let featureRel = U16(data, rec + 4);
+                let feature = featureList + featureRel;
+                if (featureRel > 0 && feature + 4 <= end && FontInBounds(data, feature, 4)) {
+                    let lookupIndices = U16(data, feature + 2);
+                    if (lookupIndices <= 4096 && feature + 4 + lookupIndices * 2 <= end &&
+                        FontInBounds(data, feature + 4, lookupIndices * 2)) {
+                        var li: int64 = 0;
+                        while (li < lookupIndices) {
+                            let lookupIndex = U16(data, feature + 4 + li * 2);
+                            if (lookupIndex < lookupCount) {
+                                let lookupRel = U16(data, lookupList + 2 + lookupIndex * 2);
+                                let lookup = lookupList + lookupRel;
+                                if (lookupRel > 0 && lookup >= lookupList && lookup < end &&
+                                    FontInBounds(data, lookup, 6)) {
+                                    let lookupType = U16(data, lookup);
+                                    if (lookupType == 4 || lookupType == 7) {
+                                        self.AddUniqueLookup(lookup);
+                                    }
+                                }
+                            }
+                            li += 1;
+                        }
+                    }
+                }
+            }
+            fi += 1;
+        }
+    }
+
+    fn ParseCff(cffOff: int64, cffLen: int64) -> bool {
+        let data = self.data;
+        let n = data.Len() as int64;
+        let cffEnd = cffOff + cffLen;
+        if (cffLen < 4 || cffOff < 0 || cffEnd > n) { return false; }
+        let major = U8(data, cffOff);
+        let hdrSize = U8(data, cffOff + 2);
+        if (major != 1 || hdrSize < 4 || cffOff + hdrSize > cffEnd) { return false; }
+        var pos = cffOff + hdrSize;
+        let nameEnd = CffIndexEnd(data, pos);
+        if (nameEnd < 0 || nameEnd > cffEnd) { return false; }
+        pos = nameEnd;
+        if (CffIndexCount(data, pos) != 1) { return false; }
+        let topItem = CffIndexItemBounds(data, pos, 0);
+        if (topItem.Get(0) < 0) { return false; }
+        let top = ParseCffTopDict(data, topItem.Get(0), topItem.Get(1));
+        let topEnd = CffIndexEnd(data, pos);
+        if (topEnd < 0 || topEnd > cffEnd) { return false; }
+        pos = topEnd;
+        let strEnd = CffIndexEnd(data, pos);
+        if (strEnd < 0 || strEnd > cffEnd) { return false; }
+        pos = strEnd;
+        let globalSubrs = pos;
+        let globalEnd = CffIndexEnd(data, globalSubrs);
+        if (globalEnd < 0 || globalEnd > cffEnd) { return false; }
+        if (top.charStrings < 0) { return false; }
+        let charStrings = cffOff + top.charStrings;
+        if (charStrings < cffOff || charStrings >= cffEnd || !CffIndexValid(data, charStrings)) { return false; }
+        if (CffIndexCount(data, charStrings) != self.numGlyphs) { return false; }
+        self.cffOffset = cffOff;
+        self.cffLength = cffLen;
+        self.cffCharStrings = charStrings;
+        self.cffGlobalSubrs = globalSubrs;
+        self.cffLocalSubrs = 0;
+        self.cffIsCid = top.isCid;
+        self.cffFdSelect = -1;
+        self.cffLocalSubrsList.Clear();
+        if (top.isCid) {
+            if (top.fdArray < 0 || top.fdSelect < 0) { return false; }
+            let fdPos = cffOff + top.fdArray;
+            if (fdPos < cffOff || fdPos >= cffEnd || !CffIndexValid(data, fdPos)) { return false; }
+            let fdEnd = CffIndexEnd(data, fdPos);
+            if (fdEnd < 0 || fdEnd > cffEnd) { return false; }
+            let fdCount = CffIndexCount(data, fdPos);
+            if (fdCount <= 0 || fdCount > 256) { return false; }
+            var i: int64 = 0;
+            while (i < fdCount) {
+                let b = CffIndexItemBounds(data, fdPos, i);
+                if (b.Get(0) < 0) { return false; }
+                let fdInfo = ParseCffTopDict(data, b.Get(0), b.Get(1));
+                var subrsPos: int64 = 0;
+                if (fdInfo.hasPrivate && fdInfo.privateSize > 0) {
+                    let pStart = cffOff + fdInfo.privateOffset;
+                    let pEnd = pStart + fdInfo.privateSize;
+                    if (pStart < cffOff || pEnd > cffEnd) { return false; }
+                    let rel = CffPrivateSubrsRel(data, pStart, pEnd);
+                    if (rel >= 0) {
+                        subrsPos = pStart + rel;
+                        if (subrsPos < cffOff || subrsPos >= cffEnd || !CffIndexValid(data, subrsPos)) { return false; }
+                    }
+                }
+                self.cffLocalSubrsList.Push(subrsPos);
+                i += 1;
+            }
+            let fdSel = cffOff + top.fdSelect;
+            if (fdSel < cffOff || fdSel >= cffEnd) { return false; }
+            let fmt = U8(data, fdSel);
+            if (fmt != 0 && fmt != 3) { return false; }
+            self.cffFdSelect = fdSel;
+        } else if (top.hasPrivate && top.privateSize > 0) {
+            let pStart = cffOff + top.privateOffset;
+            let pEnd = pStart + top.privateSize;
+            if (pStart < cffOff || pEnd > cffEnd) { return false; }
+            let rel = CffPrivateSubrsRel(data, pStart, pEnd);
+            if (rel >= 0) {
+                let subrsPos = pStart + rel;
+                if (subrsPos < cffOff || subrsPos >= cffEnd || !CffIndexValid(data, subrsPos)) { return false; }
+                self.cffLocalSubrs = subrsPos;
+            }
+        }
+        return true;
+    }
+
+    fn Parse() {
+        let data = self.data;
+        self.bytes = data.Len() as int64;
+        let n = data.Len() as int64;
+        if (n < 12) { self.error = "too_short"; return; }
+        if (n > 134217728) { self.error = "too_large"; return; }
+        let sfnt = U32(data, 0);
+        // 0x00010000 TrueType, 'true', 'typ1' or 'OTTO' (OpenType CFF/CFF2).
+        let isOtto = sfnt == 1330926671;
+        if (sfnt != 65536 && sfnt != 1953658213 && sfnt != 1954115633 && !isOtto) {
+            self.error = "not_truetype";
+            return;
+        }
+        let numTables = U16(data, 4);
+        if (numTables <= 0 || numTables > 128) { self.error = "table_count"; return; }
+        if (12 + numTables * 16 > n) { self.error = "truncated_directory"; return; }
+        var cmapOff: int64 = -1;
+        var cmapLen: int64 = 0;
+        var gposOff: int64 = -1;
+        var gposLen: int64 = 0;
+        var gsubOff: int64 = -1;
+        var gsubLen: int64 = 0;
+        var cffOff: int64 = -1;
+        var cffLen: int64 = 0;
+        var hasCff2 = false;
+        var hasHead = false;
+        var hasHhea = false;
+        var hasHmtx = false;
+        var hasMaxp = false;
+        var hasLoca = false;
+        var hasGlyf = false;
+        var i: int64 = 0;
+        while (i < numTables) {
+            let rec = 12 + i * 16;
+            let tag = TagAt(data, rec);
+            let off = U32(data, rec + 8);
+            let len = U32(data, rec + 12);
+            if (tag == "head") {
+                self.headOffset = off; hasHead = true;
+            } else if (tag == "hhea") {
+                self.hheaOffset = off; hasHhea = true;
+            } else if (tag == "hmtx") {
+                self.hmtxOffset = off; hasHmtx = true;
+            } else if (tag == "maxp") {
+                self.maxpOffset = off; hasMaxp = true;
+            } else if (tag == "loca") {
+                self.locaOffset = off; hasLoca = true;
+            } else if (tag == "glyf") {
+                self.glyfOffset = off; self.glyfLength = len; hasGlyf = true;
+            } else if (tag == "CFF ") {
+                cffOff = off; cffLen = len;
+            } else if (tag == "CFF2") {
+                hasCff2 = true;
+            } else if (tag == "cmap") {
+                cmapOff = off; cmapLen = len;
+            } else if (tag == "GPOS") {
+                gposOff = off; gposLen = len;
+            } else if (tag == "GSUB") {
+                gsubOff = off; gsubLen = len;
+            }
+            if (off < 0 || len < 0 || off + len > n) { self.error = "table_out_of_range"; return; }
+            i += 1;
+        }
+        let hasGlyfSource = hasLoca && hasGlyf;
+        let hasCffSource = cffOff >= 0;
+        if (!hasHead || !hasHhea || !hasHmtx || !hasMaxp || cmapOff < 0) {
+            self.error = "missing_table";
+            return;
+        }
+        if (isOtto) {
+            if (!hasCffSource) {
+                if (hasCff2) { self.error = "cff2_outlines_unsupported"; return; }
+                if (!hasGlyfSource) { self.error = "missing_table"; return; }
+            }
+        } else if (!hasGlyfSource && !hasCffSource) {
+            if (hasCff2) { self.error = "cff2_outlines_unsupported"; return; }
+            self.error = "missing_table";
+            return;
+        }
+        if (self.headOffset + 54 > n || self.hheaOffset + 36 > n || self.maxpOffset + 6 > n) {
+            self.error = "truncated_table";
+            return;
+        }
+        let magic = U32(data, self.headOffset + 12);
+        if (magic != 1594834165) { self.error = "head_magic"; return; } // 0x5F0F3CF5
+        self.unitsPerEm = U16(data, self.headOffset + 18);
+        self.locFormat = I16(data, self.headOffset + 50);
+        if (self.unitsPerEm < 16 || self.unitsPerEm > 16384) {
+            self.error = "head_metrics";
+            return;
+        }
+        if (hasGlyfSource && self.locFormat != 0 && self.locFormat != 1) {
+            self.error = "head_metrics";
+            return;
+        }
+        self.descender = I16(data, self.hheaOffset + 6);
+        self.ascender = I16(data, self.hheaOffset + 4);
+        self.lineGap = I16(data, self.hheaOffset + 8);
+        if (self.ascender <= 0 || self.ascender > 16384 || self.descender > 0 || self.descender < -16384) {
+            self.error = "hhea_metrics";
+            return;
+        }
+        self.numHMetrics = U16(data, self.hheaOffset + 34);
+        self.numGlyphs = U16(data, self.maxpOffset + 4);
+        if (self.numGlyphs <= 0 || self.numGlyphs > 65535 || self.numHMetrics <= 0 || self.numHMetrics > self.numGlyphs) {
+            self.error = "metrics_counts";
+            return;
+        }
+        if (self.hmtxOffset + self.numHMetrics * 4 > n) { self.error = "hmtx_range"; return; }
+        if (hasCffSource) {
+            if (!self.ParseCff(cffOff, cffLen)) { self.error = "cff_invalid"; return; }
+        } else {
+            if (!hasGlyfSource) { self.error = "missing_table"; return; }
+            var locaNeed = (self.numGlyphs + 1) * 4;
+            if (self.locFormat == 0) { locaNeed = (self.numGlyphs + 1) * 2; }
+            if (self.locaOffset + locaNeed > n) { self.error = "loca_range"; return; }
+            if (self.glyfOffset + self.glyfLength > n) { self.error = "glyf_range"; return; }
+        }
+        if (!self.LoadCmap(cmapOff, cmapLen)) { return; }
+        self.gposOffset = gposOff;
+        self.gposLength = gposLen;
+        if (gposOff >= 0 && gposLen >= 10) { self.ParseGposKern(gposOff, gposLen); }
+        self.gsubOffset = gsubOff;
+        self.gsubLength = gsubLen;
+        if (gsubOff >= 0 && gsubLen >= 10) { self.ParseGsubLigatures(gsubOff, gsubLen); }
+        self.checksum = FontChecksum(data);
+        self.valid = true;
+        self.error = "";
+    }
+
+    fn GlyphIndex(ch: string) -> int64 {
+        if (!self.valid) { return 0; }
+        if (self.indexCache.Has(ch)) { return self.indexCache.Get(ch); }
+        let cp = DynamicFontCodepoint(ch);
+        if (cp < 0) { self.indexCache.Set(ch, 0); return 0; }
+        var gid: int64 = 0;
+        if (self.cmapFormat == 12) {
+            var lo: int64 = 0;
+            var hi: int64 = self.cmapGroupsStart.Len() - 1;
+            while (lo <= hi) {
+                let mid = (lo + hi) / 2;
+                let s = self.cmapGroupsStart.Get(mid as int32);
+                let e = self.cmapGroupsEnd.Get(mid as int32);
+                if (cp < s) { hi = mid - 1; }
+                else if (cp > e) { lo = mid + 1; }
+                else {
+                    gid = self.cmapGroupsGlyph.Get(mid as int32) + (cp - s);
+                    lo = hi + 1;
+                }
+            }
+        } else if (self.cmapFormat == 4 && cp <= 65535) {
+            var lo: int64 = 0;
+            var hi: int64 = self.cmapSegCount - 1;
+            var found: int64 = -1;
+            while (lo <= hi) {
+                let mid = (lo + hi) / 2;
+                let e = self.cmapEnds.Get(mid as int32);
+                if (cp > e) { lo = mid + 1; }
+                else { found = mid; hi = mid - 1; }
+            }
+            if (found >= 0 && cp >= self.cmapStarts.Get(found as int32)) {
+                let ro = self.cmapRangeOffsets.Get(found as int32);
+                let delta = self.cmapDeltas.Get(found as int32);
+                if (ro == 0) {
+                    gid = (cp + delta) % 65536;
+                } else {
+                    let addr = self.cmapRangeBase + found * 2 + ro + (cp - self.cmapStarts.Get(found as int32)) * 2;
+                    let raw = U16(self.data, addr);
+                    if (raw != 0) { gid = (raw + delta) % 65536; }
+                }
+            }
+        }
+        if (gid < 0 || gid >= self.numGlyphs) { gid = 0; }
+        self.indexCache.Set(ch, gid);
+        return gid;
+    }
+
+    fn KerningGid(leftGid: int64, rightGid: int64) -> int64 {
+        if (!self.valid || self.unitsPerEm <= 0 || leftGid <= 0 || rightGid <= 0) { return 0; }
+        let key = ToString(leftGid) + ":" + ToString(rightGid);
+        if (self.kernCache.Has(key)) { return self.kernCache.Get(key); }
+        var total: int64 = 0;
+        var i: int64 = 0;
+        while (i < self.kernLookups.Len() as int64) {
+            total += KerningLookupValue(self.data, self.kernLookups.Get(i as int32), leftGid, rightGid);
+            i += 1;
+        }
+        self.kernCache.Set(key, total);
+        return total;
+    }
+
+    // Cache owned data here. The draw path borrows cached entries for this call only.
+    fn OutlineKey(gid: int64) -> string {
+        if (!self.valid || gid <= 0 || gid >= self.numGlyphs) { return ""; }
+        let key = ToString(gid);
+        if (!self.outlineCache.Has(key)) {
+            if (self.cffOffset >= 0) {
+                self.outlineCache.Set(key, ParseCffGlyph(self, gid));
+            } else {
+                self.outlineCache.Set(key, ParseGlyph(self, gid, 0));
+            }
+        }
+        return key;
+    }
+
+    fn BitmapKey(gid: int64, size: int64) -> string {
+        if (!self.valid || size < 4 || size > 512 || gid <= 0 || gid >= self.numGlyphs) { return ""; }
+        let key = ToString(gid) + "@" + ToString(size);
+        if (!self.bitmapCache.Has(key)) {
+            let glyph = self.OutlineKey(gid);
+            let outline = self.outlineCache.Get(glyph);
+            let bmp = RasterizeOutline(outline, (size as float64) / (self.unitsPerEm as float64));
+            bmp.size = size;
+            self.bitmapCache.Set(key, bmp);
+        }
+        return key;
+    }
+
+    fn Paint(gid: int64, fallback: string, size: int64, img: image.Image,
+        x: int64, baseline: int64, r: int64, g: int64, b: int64) -> bool {
+        var key = self.BitmapKey(gid, size);
+        if (fallback != "" && (key == "" || !self.bitmapCache.Get(key).valid)) {
+            var id = self.GlyphIndex(fallback);
+            if (id == 0) { id = self.GlyphIndex("?"); }
+            key = self.BitmapKey(id, size);
+        }
+        if (key == "") { return false; }
+        let bmp = self.bitmapCache.Get(key);
+        if (!bmp.valid || bmp.width <= 0 || bmp.height <= 0) { return false; }
+        var py: int64 = 0;
+        while (py < bmp.height) {
+            var px: int64 = 0;
+            while (px < bmp.width) {
+                let a = bmp.pixels.Get((py * bmp.width + px) as int32);
+                if (a > 0) {
+                    image.Blend(img, x + bmp.offsetX + px, baseline + bmp.offsetY + py, r, g, b, a);
+                }
+                px += 1;
+            }
+            py += 1;
+        }
+        return true;
+    }
+}
+
+fn ErrorFont(reason: string) -> DynamicFont {
+    return new DynamicFont {
+        valid: false, error: reason, data: Bytes.New(0), bytes: 0, checksum: 0,
+        unitsPerEm: 0, ascender: 0, descender: 0, lineGap: 0,
+        numGlyphs: 0, numHMetrics: 0, locFormat: 0,
+        headOffset: 0, hheaOffset: 0, hmtxOffset: 0, maxpOffset: 0,
+        locaOffset: 0, glyfOffset: 0, glyfLength: 0,
+        cffOffset: -1, cffLength: 0, cffCharStrings: -1, cffGlobalSubrs: 0,
+        cffLocalSubrs: 0, cffFdSelect: -1, cffIsCid: false, cffLocalSubrsList: List.New(),
+        cmapFormat: 0, cmapSegCount: 0,
+        cmapStarts: List.New(), cmapEnds: List.New(), cmapDeltas: List.New(),
+        cmapRangeOffsets: List.New(), cmapRangeBase: 0,
+        cmapGroupsStart: List.New(), cmapGroupsEnd: List.New(), cmapGroupsGlyph: List.New(),
+        gposOffset: -1, gposLength: 0, kernLookups: List.New(), kernCache: Map.New(),
+        gsubOffset: -1, gsubLength: 0, ligatureLookups: List.New(),
+        outlineCache: Map.New(), bitmapCache: Map.New(), indexCache: Map.New(),
+    };
+}
+
+fn U8(data: bytes, off: int64) -> int64 {
+    let n = data.Len() as int64;
+    if (off < 0 || off >= n) { return 0; }
+    return data[off as int32] as int64;
+}
+
+fn U16(data: bytes, off: int64) -> int64 {
+    return U8(data, off) * 256 + U8(data, off + 1);
+}
+
+fn I16(data: bytes, off: int64) -> int64 {
+    let v = U16(data, off);
+    if (v >= 32768) { return v - 65536; }
+    return v;
+}
+
+fn U32(data: bytes, off: int64) -> int64 {
+    return U16(data, off) * 65536 + U16(data, off + 2);
+}
+
+fn I32(data: bytes, off: int64) -> int64 {
+    let v = U32(data, off);
+    if (v >= 2147483648) { return v - 4294967296; }
+    return v;
+}
+
+fn TagAt(data: bytes, off: int64) -> string {
+    if (off < 0 || off + 4 > data.Len() as int64) { return ""; }
+    return data.Slice(off as int32, (off + 4) as int32).AsString();
+}
+
+fn F2Dot14(data: bytes, off: int64) -> float64 {
+    return (I16(data, off) as float64) / 16384.0;
+}
+
+fn ClampInt(v: int64, lo: int64, hi: int64) -> int64 {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+fn AbsF(v: float64) -> float64 {
+    if (v < 0.0) { return -v; }
+    return v;
+}
+
+// Deterministic polynomial checksum over font bytes, bounded to header + key
+// tables. Cheap enough for runtime reloads and sufficient change detection.
+fn FontChecksum(data: bytes) -> int64 {
+    var h: int64 = 1469598103934665603;
+    let n = data.Len() as int64;
+    let mod: int64 = 1000000007;
+    var step: int64 = 1;
+    if (n > 262144) { step = n / 262144; }
+    var i: int64 = 0;
+    while (i < n) {
+        h = (h * 131 + (data[i as int32] as int64) + 1) % mod;
+        i += step;
+    }
+    return h + n * 1000;
+}
+
+// UTF-8 first scalar of a string. Returns -1 for empty/invalid.
+pub fn DynamicFontCodepoint(ch: string) -> int64 {
+    if (ch == "") { return -1; }
+    let b = ch.AsBytes();
+    if (b.Len() == 0) { return -1; }
+    let b0 = b[0] as int64;
+    if (b0 < 128) { return b0; }
+    if (b0 >= 240 && b.Len() >= 4) {
+        return (b0 % 8) * 262144 + (b[1] as int64 % 64) * 4096 +
+            (b[2] as int64 % 64) * 64 + (b[3] as int64 % 64);
+    }
+    if (b0 >= 224 && b.Len() >= 3) {
+        return (b0 % 16) * 4096 + (b[1] as int64 % 64) * 64 + (b[2] as int64 % 64);
+    }
+    if (b0 >= 192 && b.Len() >= 2) {
+        return (b0 % 32) * 64 + (b[1] as int64 % 64);
+    }
+    return -1;
+}
+
+// Public: look up Unicode scalar -> glyph id (0 = missing).
+pub fn DynamicFontGlyphIndex(f: DynamicFont, ch: string) -> int64 {
+    return f.GlyphIndex(ch);
+}
+
+fn EmptyOutline(gid: int64) -> GlyphOutline {
+    return new GlyphOutline {
+        valid: false, glyphId: gid, advance: 0, xMin: 0, yMin: 0, xMax: 0, yMax: 0,
+        points: List.New(), ends: List.New(),
+    };
+}
+
+pub fn DynamicFontOutline(f: DynamicFont, ch: string) -> GlyphOutline {
+    let gid = DynamicFontGlyphIndex(f, ch);
+    if (gid == 0) { return EmptyOutline(0); }
+    return DynamicFontOutlineGid(f, gid);
+}
+
+// Public: outline for a glyph id; empty/missing returns valid=false.
+pub fn DynamicFontOutlineGid(f: DynamicFont, gid: int64) -> GlyphOutline {
+    let key = f.OutlineKey(gid);
+    if (key == "") { return EmptyOutline(gid); }
+    return f.outlineCache.Get(key).Snapshot();
+}
+
+fn GlyphAdvance(f: DynamicFont, gid: int64) -> int64 {
+    if (f.numHMetrics <= 0) { return 0; }
+    var idx = gid;
+    if (idx >= f.numHMetrics) { idx = f.numHMetrics - 1; }
+    if (idx < 0) { idx = 0; }
+    return U16(f.data, f.hmtxOffset + idx * 4);
+}
+
+fn GlyphRange(f: DynamicFont, gid: int64) -> List<int64> {
+    let out: List<int64> = List.New();
+    out.Push(-1); out.Push(-1);
+    if (gid < 0 || gid >= f.numGlyphs) { return out; }
+    var start: int64 = 0;
+    var end: int64 = 0;
+    if (f.locFormat == 0) {
+        start = U16(f.data, f.locaOffset + gid * 2) * 2;
+        end = U16(f.data, f.locaOffset + (gid + 1) * 2) * 2;
+    } else {
+        start = U32(f.data, f.locaOffset + gid * 4);
+        end = U32(f.data, f.locaOffset + (gid + 1) * 4);
+    }
+    if (start < 0 || end < start || end > f.glyfLength || start > f.glyfLength) { return out; }
+    out.Set(0, start);
+    out.Set(1, end);
+    return out;
+}
+
+fn SimpleGlyph(f: DynamicFont, gid: int64, glyphOff: int64, contourCount: int64,
+    xMin: int64, yMin: int64, xMax: int64, yMax: int64) -> GlyphOutline {
+    let data = f.data;
+    let out = new GlyphOutline {
+        valid: false, glyphId: gid, advance: GlyphAdvance(f, gid),
+        xMin: xMin, yMin: yMin, xMax: xMax, yMax: yMax,
+        points: List.New(), ends: List.New(),
+    };
+    if (contourCount <= 0 || contourCount > 256) { return out; }
+    var pos = glyphOff + 10;
+    var i: int64 = 0;
+    var lastEnd: int64 = -1;
+    while (i < contourCount) {
+        let e = U16(data, pos + i * 2);
+        if (e < lastEnd || e > 16383) { return out; }
+        out.ends.Push(e);
+        lastEnd = e;
+        i += 1;
+    }
+    let nPoints = lastEnd + 1;
+    if (nPoints <= 0 || nPoints > 16384) { return out; }
+    pos += contourCount * 2;
+    let instrLen = U16(data, pos);
+    pos += 2 + instrLen;
+    let flags: List<int64> = List.New();
+    i = 0;
+    while (i < nPoints) {
+        let flag = U8(data, pos);
+        pos += 1;
+        flags.Push(flag);
+        i += 1;
+        if ((flag / 8) % 2 == 1) {
+            let repeat = U8(data, pos);
+            pos += 1;
+            var r: int64 = 0;
+            while (r < repeat && i < nPoints) {
+                flags.Push(flag);
+                i += 1;
+                r += 1;
+            }
+        }
+    }
+    let xs: List<int64> = List.New();
+    let ys: List<int64> = List.New();
+    var cx: int64 = 0;
+    i = 0;
+    while (i < nPoints) {
+        let flag = flags.Get(i as int32);
+        if ((flag / 2) % 2 == 1) {
+            var d = U8(data, pos);
+            pos += 1;
+            if ((flag / 16) % 2 == 0) { d = -d; }
+            cx += d;
+        } else if ((flag / 16) % 2 == 0) {
+            cx += I16(data, pos);
+            pos += 2;
+        }
+        xs.Push(cx);
+        i += 1;
+    }
+    var cy: int64 = 0;
+    i = 0;
+    while (i < nPoints) {
+        let flag = flags.Get(i as int32);
+        if ((flag / 4) % 2 == 1) {
+            var d = U8(data, pos);
+            pos += 1;
+            if ((flag / 32) % 2 == 0) { d = -d; }
+            cy += d;
+        } else if ((flag / 32) % 2 == 0) {
+            cy += I16(data, pos);
+            pos += 2;
+        }
+        ys.Push(cy);
+        let on = flag % 2 == 1;
+        out.points.Push(new OutlinePoint { x: xs.Get(i as int32) as float64, y: ys.Get(i as int32) as float64, on: on });
+        i += 1;
+    }
+    out.valid = true;
+    return out;
+}
+
+fn CompositeGlyph(f: DynamicFont, gid: int64, glyphOff: int64, depth: int64) -> GlyphOutline {
+    let data = f.data;
+    let out = new GlyphOutline {
+        valid: false, glyphId: gid, advance: GlyphAdvance(f, gid),
+        xMin: 0, yMin: 0, xMax: 0, yMax: 0,
+        points: List.New(), ends: List.New(),
+    };
+    if (depth > 8) { return out; }
+    var pos = glyphOff + 10;
+    var count: int64 = 0;
+    var more = true;
+    while (more && count < 32) {
+        let flags = U16(data, pos);
+        let compGid = U16(data, pos + 2);
+        pos += 4;
+        var dx: int64 = 0;
+        var dy: int64 = 0;
+        let argsAreXY = (flags / 2) % 2 == 1;
+        if ((flags / 1) % 2 == 1) {
+            if (argsAreXY) { dx = I16(data, pos); dy = I16(data, pos + 2); }
+            pos += 4;
+        } else {
+            if (argsAreXY) {
+                dx = U8(data, pos);
+                if (dx >= 128) { dx -= 256; }
+                dy = U8(data, pos + 1);
+                if (dy >= 128) { dy -= 256; }
+            }
+            pos += 2;
+        }
+        var a: float64 = 1.0;
+        var b: float64 = 0.0;
+        var c: float64 = 0.0;
+        var d: float64 = 1.0;
+        if ((flags / 8) % 2 == 1) {
+            let sc = F2Dot14(data, pos);
+            pos += 2;
+            a = sc; d = sc;
+        } else if ((flags / 64) % 2 == 1) {
+            a = F2Dot14(data, pos);
+            d = F2Dot14(data, pos + 2);
+            pos += 4;
+        } else if ((flags / 128) % 2 == 1) {
+            a = F2Dot14(data, pos);
+            b = F2Dot14(data, pos + 2);
+            c = F2Dot14(data, pos + 4);
+            d = F2Dot14(data, pos + 6);
+            pos += 8;
+        }
+        let child = ParseGlyph(f, compGid, depth + 1);
+        if (!child.valid) { return out; }
+        let base = out.points.Len() as int64;
+        out.AppendTransformed(child, base, a, b, c, d, dx as float64, dy as float64);
+        if (count == 0) {
+            out.xMin = child.xMin; out.yMin = child.yMin;
+            out.xMax = child.xMax; out.yMax = child.yMax;
+        }
+        more = (flags / 32) % 2 == 1;
+        count += 1;
+    }
+    if (count == 0 || out.points.Len() == 0) { return out; }
+    out.valid = true;
+    return out;
+}
+
+fn ParseGlyph(f: DynamicFont, gid: int64, depth: int64) -> GlyphOutline {
+    let empty = new GlyphOutline {
+        valid: false, glyphId: gid, advance: GlyphAdvance(f, gid), xMin: 0, yMin: 0, xMax: 0, yMax: 0,
+        points: List.New(), ends: List.New(),
+    };
+    if (gid < 0 || gid >= f.numGlyphs) { return empty; }
+    let range = GlyphRange(f, gid);
+    let start = range.Get(0 as int32);
+    let end = range.Get(1 as int32);
+    if (start < 0) { return empty; }
+    if (end <= start) {
+        // Empty outline (space, NBSP): valid for metrics/layout, no ink.
+        empty.valid = true;
+        return empty;
+    }
+    let glyphOff = f.glyfOffset + start;
+    let contourCount = I16(f.data, glyphOff);
+    let xMin = I16(f.data, glyphOff + 2);
+    let yMin = I16(f.data, glyphOff + 4);
+    let xMax = I16(f.data, glyphOff + 6);
+    let yMax = I16(f.data, glyphOff + 8);
+    if (contourCount >= 0) {
+        return SimpleGlyph(f, gid, glyphOff, contourCount, xMin, yMin, xMax, yMax);
+    }
+    return CompositeGlyph(f, gid, glyphOff, depth);
+}
+
+// ---------------------------------------------------------------------------
+// GPOS kerning (kern feature PairPos format 1/2, including Extension lookups)
+// ---------------------------------------------------------------------------
+
+fn FontInBounds(data: bytes, off: int64, need: int64) -> bool {
+    if (off < 0 || need < 0) { return false; }
+    return off + need <= data.Len() as int64;
+}
+
+fn CoverageGlyphIndex(data: bytes, base: int64, rel: int64, gid: int64) -> int64 {
+    if (rel <= 0) { return -1; }
+    let cov = base + rel;
+    if (!FontInBounds(data, cov, 4)) { return -1; }
+    let format = U16(data, cov);
+    if (format == 1) {
+        let count = U16(data, cov + 2);
+        if (!FontInBounds(data, cov + 4, count * 2)) { return -1; }
+        var lo: int64 = 0;
+        var hi: int64 = count - 1;
+        while (lo <= hi) {
+            let mid = (lo + hi) / 2;
+            let g = U16(data, cov + 4 + mid * 2);
+            if (g == gid) { return mid; }
+            if (g < gid) { lo = mid + 1; } else { hi = mid - 1; }
+        }
+        return -1;
+    }
+    if (format == 2) {
+        let count = U16(data, cov + 2);
+        if (count <= 0 || count > 65535) { return -1; }
+        if (!FontInBounds(data, cov + 4, count * 6)) { return -1; }
+        var lo: int64 = 0;
+        var hi: int64 = count - 1;
+        while (lo <= hi) {
+            let mid = (lo + hi) / 2;
+            let rec = cov + 4 + mid * 6;
+            let start = U16(data, rec);
+            let end = U16(data, rec + 2);
+            if (gid < start) { hi = mid - 1; }
+            else if (gid > end) { lo = mid + 1; }
+            else { return U16(data, rec + 4) + (gid - start); }
+        }
+        return -1;
+    }
+    return -1;
+}
+
+fn ClassDefValue(data: bytes, base: int64, rel: int64, gid: int64) -> int64 {
+    if (rel <= 0) { return 0; }
+    let cd = base + rel;
+    if (!FontInBounds(data, cd, 4)) { return 0; }
+    let format = U16(data, cd);
+    if (format == 1) {
+        let start = U16(data, cd + 2);
+        let count = U16(data, cd + 4);
+        if (gid < start || gid >= start + count) { return 0; }
+        if (!FontInBounds(data, cd + 6, count * 2)) { return 0; }
+        return U16(data, cd + 6 + (gid - start) * 2);
+    }
+    if (format == 2) {
+        let count = U16(data, cd + 2);
+        if (count <= 0 || count > 65535) { return 0; }
+        if (!FontInBounds(data, cd + 4, count * 6)) { return 0; }
+        var lo: int64 = 0;
+        var hi: int64 = count - 1;
+        while (lo <= hi) {
+            let mid = (lo + hi) / 2;
+            let rec = cd + 4 + mid * 6;
+            let start = U16(data, rec);
+            let end = U16(data, rec + 2);
+            if (gid < start) { hi = mid - 1; }
+            else if (gid > end) { lo = mid + 1; }
+            else { return U16(data, rec + 4); }
+        }
+    }
+    return 0;
+}
+
+fn ValueRecordBytes(format: int64) -> int64 {
+    var bytes = 0;
+    var bit = 1;
+    var i: int64 = 0;
+    while (i < 8) {
+        if ((format / bit) % 2 == 1) { bytes += 2; }
+        bit *= 2;
+        i += 1;
+    }
+    return bytes;
+}
+
+// Horizontal advance delta from a ValueRecord (xAdvance bit 0x0004).
+fn ValueRecordXAdvance(data: bytes, off: int64, format: int64) -> int64 {
+    var pos = off;
+    if ((format / 1) % 2 == 1) { pos += 2; }
+    if ((format / 2) % 2 == 1) { pos += 2; }
+    if ((format / 4) % 2 == 1) { return I16(data, pos); }
+    return 0;
+}
+
+fn PairPosValue(data: bytes, sub: int64, leftGid: int64, rightGid: int64) -> int64 {
+    if (!FontInBounds(data, sub, 10)) { return 0; }
+    let format = U16(data, sub);
+    let covRel = U16(data, sub + 2);
+    let covIndex = CoverageGlyphIndex(data, sub, covRel, leftGid);
+    if (covIndex < 0) { return 0; }
+    let vf1 = U16(data, sub + 4);
+    let vf2 = U16(data, sub + 6);
+    let size1 = ValueRecordBytes(vf1);
+    let size2 = ValueRecordBytes(vf2);
+    if (format == 1) {
+        let pairSetCount = U16(data, sub + 8);
+        if (covIndex >= pairSetCount) { return 0; }
+        if (!FontInBounds(data, sub + 10, pairSetCount * 2)) { return 0; }
+        let setRel = U16(data, sub + 10 + covIndex * 2);
+        if (setRel <= 0) { return 0; }
+        let pairSet = sub + setRel;
+        if (!FontInBounds(data, pairSet, 2)) { return 0; }
+        let pairCount = U16(data, pairSet);
+        let recSize = 2 + size1 + size2;
+        if (pairCount <= 0 || pairCount > 65535 || recSize <= 2) { return 0; }
+        if (!FontInBounds(data, pairSet + 2, pairCount * recSize)) { return 0; }
+        var lo: int64 = 0;
+        var hi: int64 = pairCount - 1;
+        while (lo <= hi) {
+            let mid = (lo + hi) / 2;
+            let rec = pairSet + 2 + mid * recSize;
+            let second = U16(data, rec);
+            if (second < rightGid) { lo = mid + 1; }
+            else if (second > rightGid) { hi = mid - 1; }
+            else {
+                return ValueRecordXAdvance(data, rec + 2, vf1) +
+                    ValueRecordXAdvance(data, rec + 2 + size1, vf2);
+            }
+        }
+        return 0;
+    }
+    if (format == 2) {
+        if (!FontInBounds(data, sub, 16)) { return 0; }
+        let cd1Rel = U16(data, sub + 8);
+        let cd2Rel = U16(data, sub + 10);
+        let class1Count = U16(data, sub + 12);
+        let class2Count = U16(data, sub + 14);
+        let recSize = size1 + size2;
+        if (class1Count <= 0 || class2Count <= 0 || recSize <= 0) { return 0; }
+        if (class1Count * class2Count > 16777216) { return 0; }
+        let class1 = ClassDefValue(data, sub, cd1Rel, leftGid);
+        let class2 = ClassDefValue(data, sub, cd2Rel, rightGid);
+        if (class1 < 0 || class1 >= class1Count || class2 < 0 || class2 >= class2Count) { return 0; }
+        let rec = sub + 16 + (class1 * class2Count + class2) * recSize;
+        if (!FontInBounds(data, rec, recSize)) { return 0; }
+        return ValueRecordXAdvance(data, rec, vf1) +
+            ValueRecordXAdvance(data, rec + size1, vf2);
+    }
+    return 0;
+}
+
+fn KerningLookupValue(data: bytes, lookup: int64, leftGid: int64, rightGid: int64) -> int64 {
+    if (!FontInBounds(data, lookup, 6)) { return 0; }
+    let lookupType = U16(data, lookup);
+    if (lookupType != 2 && lookupType != 9) { return 0; }
+    let subCount = U16(data, lookup + 4);
+    if (subCount <= 0 || subCount > 4096) { return 0; }
+    if (!FontInBounds(data, lookup + 6, subCount * 2)) { return 0; }
+    var i: int64 = 0;
+    while (i < subCount) {
+        let rel = U16(data, lookup + 6 + i * 2);
+        if (rel > 0) {
+            let sub = lookup + rel;
+            var pairSub = sub;
+            var usable = true;
+            if (lookupType == 9) {
+                if (!FontInBounds(data, sub, 8)) { usable = false; }
+                else if (U16(data, sub + 2) != 2) { usable = false; }
+                else {
+                    pairSub = sub + U32(data, sub + 4);
+                    if (!FontInBounds(data, pairSub, 4)) { usable = false; }
+                }
+            } else if (!FontInBounds(data, pairSub, 4)) {
+                usable = false;
+            }
+            if (usable) {
+                let format = U16(data, pairSub);
+                if (format == 1 || format == 2) {
+                    let value = PairPosValue(data, pairSub, leftGid, rightGid);
+                    if (value != 0) { return value; }
+                }
+            }
+        }
+        i += 1;
+    }
+    return 0;
+}
+
+// ---------------------------------------------------------------------------
+// GSUB ligature shaping (default liga/rlig feature lookup type 4 + Extension 7)
+// ---------------------------------------------------------------------------
+
+fn IsLigatureFeature(tag: string) -> bool {
+    return tag == "liga" || tag == "rlig";
+}
+
+fn EmptyLigatureMatch() -> LigatureMatch {
+    return new LigatureMatch { found: false, glyphId: 0, components: 0 };
+}
+
+fn MatchLigatureLookup(data: bytes, lookup: int64, firstGid: int64,
+    nextGids: List<int64>) -> LigatureMatch {
+    let empty = EmptyLigatureMatch();
+    if (!FontInBounds(data, lookup, 6)) { return empty; }
+    let lookupType = U16(data, lookup);
+    if (lookupType != 4 && lookupType != 7) { return empty; }
+    let subCount = U16(data, lookup + 4);
+    if (subCount <= 0 || subCount > 4096) { return empty; }
+    if (!FontInBounds(data, lookup + 6, subCount * 2)) { return empty; }
+    var i: int64 = 0;
+    while (i < subCount) {
+        let rel = U16(data, lookup + 6 + i * 2);
+        if (rel > 0) {
+            let sub = lookup + rel;
+            var ligSub = sub;
+            var usable = true;
+            if (lookupType == 7) {
+                if (!FontInBounds(data, sub, 8)) { usable = false; }
+                else if (U16(data, sub + 2) != 4) { usable = false; }
+                else {
+                    ligSub = sub + U32(data, sub + 4);
+                    if (!FontInBounds(data, ligSub, 4)) { usable = false; }
+                }
+            } else if (!FontInBounds(data, ligSub, 4)) {
+                usable = false;
+            }
+            if (usable && U16(data, ligSub) == 1) {
+                let covIndex = CoverageGlyphIndex(data, ligSub, U16(data, ligSub + 2), firstGid);
+                let setCount = U16(data, ligSub + 4);
+                if (covIndex >= 0 && covIndex < setCount &&
+                    FontInBounds(data, ligSub + 6, setCount * 2)) {
+                    let setRel = U16(data, ligSub + 6 + covIndex * 2);
+                    let ligSet = ligSub + setRel;
+                    if (setRel > 0 && FontInBounds(data, ligSet, 2)) {
+                        let ligCount = U16(data, ligSet);
+                        if (ligCount > 0 && ligCount <= 4096 &&
+                            FontInBounds(data, ligSet + 2, ligCount * 2)) {
+                            var l: int64 = 0;
+                            while (l < ligCount) {
+                                let ligRel = U16(data, ligSet + 2 + l * 2);
+                                let lig = ligSet + ligRel;
+                                if (ligRel > 0 && FontInBounds(data, lig, 4)) {
+                                    let ligGlyph = U16(data, lig);
+                                    let compCount = U16(data, lig + 2);
+                                    if (compCount >= 2 && compCount <= 16 &&
+                                        compCount - 1 <= nextGids.Len() as int64 &&
+                                        FontInBounds(data, lig + 4, (compCount - 1) * 2)) {
+                                        var ok = true;
+                                        var c: int64 = 0;
+                                        while (c < compCount - 1) {
+                                            if (U16(data, lig + 4 + c * 2) != nextGids.Get(c as int32)) {
+                                                ok = false;
+                                            }
+                                            c += 1;
+                                        }
+                                        if (ok) {
+                                            return new LigatureMatch {
+                                                found: true, glyphId: ligGlyph, components: compCount,
+                                            };
+                                        }
+                                    }
+                                }
+                                l += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    return empty;
+}
+
+// Public: first matching GSUB ligature for a first glyph and following glyph IDs.
+pub fn DynamicFontMatchLigature(f: DynamicFont, firstGid: int64,
+    nextGids: List<int64>) -> LigatureMatch {
+    if (!f.valid || firstGid <= 0 || nextGids.Len() <= 0) { return EmptyLigatureMatch(); }
+    var i: int64 = 0;
+    while (i < f.ligatureLookups.Len() as int64) {
+        let match = MatchLigatureLookup(f.data, f.ligatureLookups.Get(i as int32), firstGid, nextGids);
+        if (match.found) { return match; }
+        i += 1;
+    }
+    return EmptyLigatureMatch();
+}
+
+pub fn DynamicFontHasLigatures(f: DynamicFont) -> bool {
+    return f.valid && f.ligatureLookups.Len() > 0;
+}
+
+pub fn DynamicFontLigatureLookupCount(f: DynamicFont) -> int64 {
+    if (!f.valid) { return 0; }
+    return f.ligatureLookups.Len() as int64;
+}
+
+// Public: GPOS kerning adjustment in font units for adjacent glyph IDs.
+pub fn DynamicFontKerningGid(f: DynamicFont, leftGid: int64, rightGid: int64) -> int64 {
+    return f.KerningGid(leftGid, rightGid);
+}
+
+// Public: GPOS kerning adjustment in font units for an adjacent pair.
+pub fn DynamicFontKerning(f: DynamicFont, leftCh: string, rightCh: string) -> int64 {
+    if (!f.valid || f.unitsPerEm <= 0) { return 0; }
+    let leftGid = DynamicFontGlyphIndex(f, leftCh);
+    if (leftGid <= 0) { return 0; }
+    let rightGid = DynamicFontGlyphIndex(f, rightCh);
+    if (rightGid <= 0) { return 0; }
+    return DynamicFontKerningGid(f, leftGid, rightGid);
+}
+
+// Public: kerning in pixels, rounded symmetrically like glyph advances.
+pub fn DynamicFontKerningGidPx(f: DynamicFont, leftGid: int64, rightGid: int64, size: int64) -> int64 {
+    if (!f.valid || f.unitsPerEm <= 0 || size < 4 || size > 512) { return 0; }
+    let kern = DynamicFontKerningGid(f, leftGid, rightGid);
+    if (kern == 0) { return 0; }
+    let scaled = kern * size;
+    if (scaled >= 0) { return (scaled + f.unitsPerEm / 2) / f.unitsPerEm; }
+    return -((0 - scaled + f.unitsPerEm / 2) / f.unitsPerEm);
+}
+
+pub fn DynamicFontKerningPx(f: DynamicFont, leftCh: string, rightCh: string, size: int64) -> int64 {
+    if (!f.valid || f.unitsPerEm <= 0 || size < 4 || size > 512) { return 0; }
+    let leftGid = DynamicFontGlyphIndex(f, leftCh);
+    if (leftGid <= 0) { return 0; }
+    let rightGid = DynamicFontGlyphIndex(f, rightCh);
+    if (rightGid <= 0) { return 0; }
+    return DynamicFontKerningGidPx(f, leftGid, rightGid, size);
+}
+
+pub fn DynamicFontHasKerning(f: DynamicFont) -> bool {
+    return f.valid && f.kernLookups.Len() > 0;
+}
+
+pub fn DynamicFontKerningLookupCount(f: DynamicFont) -> int64 {
+    if (!f.valid) { return 0; }
+    return f.kernLookups.Len() as int64;
+}
+
+// ---------------------------------------------------------------------------
+// OpenType CFF (Type 2 charstrings, cubic curves, subroutines, CID FDSelect)
+// ---------------------------------------------------------------------------
+
+fn CffIndexCount(data: bytes, pos: int64) -> int64 {
+    if (!FontInBounds(data, pos, 2)) { return 0; }
+    return U16(data, pos);
+}
+
+fn CffIndexOffset(data: bytes, pos: int64, i: int64) -> int64 {
+    if (!FontInBounds(data, pos, 3)) { return -1; }
+    let count = U16(data, pos);
+    let os = U8(data, pos + 2);
+    if (os < 1 || os > 4 || i < 0 || i > count) { return -1; }
+    let p = pos + 3 + i * os;
+    if (!FontInBounds(data, p, os)) { return -1; }
+    var v: int64 = 0;
+    var k: int64 = 0;
+    while (k < os) {
+        v = v * 256 + U8(data, p + k);
+        k += 1;
+    }
+    return v;
+}
+
+fn CffIndexValid(data: bytes, pos: int64) -> bool {
+    if (!FontInBounds(data, pos, 2)) { return false; }
+    let count = U16(data, pos);
+    if (count == 0) { return true; }
+    if (!FontInBounds(data, pos, 3)) { return false; }
+    let os = U8(data, pos + 2);
+    if (os < 1 || os > 4) { return false; }
+    if ((count + 1) * os > 400000) { return false; }
+    if (!FontInBounds(data, pos + 3, (count + 1) * os)) { return false; }
+    let last = CffIndexOffset(data, pos, count);
+    if (last < 1) { return false; }
+    let end = pos + 2 + (count + 1) * os + last;
+    if (end < pos || end > data.Len() as int64) { return false; }
+    return true;
+}
+
+fn CffIndexEnd(data: bytes, pos: int64) -> int64 {
+    if (!FontInBounds(data, pos, 2)) { return -1; }
+    let count = U16(data, pos);
+    if (count == 0) { return pos + 2; }
+    if (!CffIndexValid(data, pos)) { return -1; }
+    let os = U8(data, pos + 2);
+    let last = CffIndexOffset(data, pos, count);
+    if (last < 0) { return -1; }
+    return pos + 2 + (count + 1) * os + last;
+}
+
+fn CffIndexItemBounds(data: bytes, pos: int64, i: int64) -> List<int64> {
+    let out: List<int64> = List.New();
+    out.Push(-1);
+    out.Push(-1);
+    if (!CffIndexValid(data, pos)) { return out; }
+    let count = U16(data, pos);
+    if (i < 0 || i >= count) { return out; }
+    let os = U8(data, pos + 2);
+    let o0 = CffIndexOffset(data, pos, i);
+    let o1 = CffIndexOffset(data, pos, i + 1);
+    if (o0 < 1 || o1 < o0) { return out; }
+    let base = pos + 2 + (count + 1) * os;
+    let s = base + o0;
+    let e = base + o1;
+    if (s < 0 || e > data.Len() as int64 || s > e) { return out; }
+    out.Set(0, s);
+    out.Set(1, e);
+    return out;
+}
+
+fn CffTopInfoNew() -> CffTopInfo {
+    return new CffTopInfo {
+        charStrings: -1, privateSize: 0, privateOffset: -1,
+        fdArray: -1, fdSelect: -1, isCid: false, hasPrivate: false,
+    };
+}
+
+fn ParseCffTopDict(data: bytes, start: int64, end: int64) -> CffTopInfo {
+    let info = CffTopInfoNew();
+    let stack: List<float64> = List.New();
+    var pos = start;
+    while (pos < end) {
+        let b0 = U8(data, pos);
+        if (b0 >= 32 && b0 <= 246) {
+            stack.Push((b0 - 139) as float64);
+            pos += 1;
+        } else if (b0 >= 247 && b0 <= 250) {
+            if (pos + 2 > end) { return info; }
+            stack.Push(((b0 - 247) * 256 + U8(data, pos + 1) + 108) as float64);
+            pos += 2;
+        } else if (b0 >= 251 && b0 <= 254) {
+            if (pos + 2 > end) { return info; }
+            stack.Push((-(b0 - 251) * 256 - U8(data, pos + 1) - 108) as float64);
+            pos += 2;
+        } else if (b0 == 28) {
+            if (pos + 3 > end) { return info; }
+            stack.Push(I16(data, pos + 1) as float64);
+            pos += 3;
+        } else if (b0 == 29) {
+            if (pos + 5 > end) { return info; }
+            stack.Push(I32(data, pos + 1) as float64);
+            pos += 5;
+        } else if (b0 == 30) {
+            pos += 1;
+            var done = false;
+            while (!done && pos < end) {
+                let x = U8(data, pos);
+                pos += 1;
+                if (x / 16 == 15 || x % 16 == 15) { done = true; }
+            }
+            stack.Push(0.0);
+        } else {
+            if (pos + 1 > end) { return info; }
+            var op = b0;
+            pos += 1;
+            if (b0 == 12) {
+                if (pos >= end) { return info; }
+                op = 1200 + U8(data, pos);
+                pos += 1;
+            }
+            let count = stack.Len() as int64;
+            if (op == 17 && count >= 1) {
+                info.charStrings = stack.Get((count - 1) as int32) as int64;
+            } else if (op == 18 && count >= 2) {
+                info.privateSize = stack.Get((count - 2) as int32) as int64;
+                info.privateOffset = stack.Get((count - 1) as int32) as int64;
+                info.hasPrivate = true;
+            } else if (op == 1230) {
+                info.isCid = true;
+            } else if (op == 1236 && count >= 1) {
+                info.fdArray = stack.Get((count - 1) as int32) as int64;
+            } else if (op == 1237 && count >= 1) {
+                info.fdSelect = stack.Get((count - 1) as int32) as int64;
+            }
+            stack.Clear();
+        }
+    }
+    return info;
+}
+
+fn CffPrivateSubrsRel(data: bytes, start: int64, end: int64) -> int64 {
+    let stack: List<float64> = List.New();
+    var pos = start;
+    while (pos < end) {
+        let b0 = U8(data, pos);
+        if (b0 >= 32 && b0 <= 246) {
+            stack.Push((b0 - 139) as float64);
+            pos += 1;
+        } else if (b0 >= 247 && b0 <= 250) {
+            if (pos + 2 > end) { return -1; }
+            stack.Push(((b0 - 247) * 256 + U8(data, pos + 1) + 108) as float64);
+            pos += 2;
+        } else if (b0 >= 251 && b0 <= 254) {
+            if (pos + 2 > end) { return -1; }
+            stack.Push((-(b0 - 251) * 256 - U8(data, pos + 1) - 108) as float64);
+            pos += 2;
+        } else if (b0 == 28) {
+            if (pos + 3 > end) { return -1; }
+            stack.Push(I16(data, pos + 1) as float64);
+            pos += 3;
+        } else if (b0 == 29) {
+            if (pos + 5 > end) { return -1; }
+            stack.Push(I32(data, pos + 1) as float64);
+            pos += 5;
+        } else if (b0 == 30) {
+            pos += 1;
+            var done = false;
+            while (!done && pos < end) {
+                let x = U8(data, pos);
+                pos += 1;
+                if (x / 16 == 15 || x % 16 == 15) { done = true; }
+            }
+            stack.Push(0.0);
+        } else {
+            if (pos + 1 > end) { return -1; }
+            var op = b0;
+            pos += 1;
+            if (b0 == 12) {
+                if (pos >= end) { return -1; }
+                op = 1200 + U8(data, pos);
+                pos += 1;
+            }
+            if (op == 19 && stack.Len() > 0) {
+                return stack.Get((stack.Len() - 1) as int32) as int64;
+            }
+            stack.Clear();
+        }
+    }
+    return -1;
+}
+
+fn CffLocalSubrsForGid(f: DynamicFont, gid: int64) -> int64 {
+    if (!f.cffIsCid) { return f.cffLocalSubrs; }
+    if (f.cffFdSelect < 0 || f.cffLocalSubrsList.Len() == 0) { return 0; }
+    let data = f.data;
+    let sel = f.cffFdSelect;
+    let fmt = U8(data, sel);
+    var fd: int64 = 0;
+    if (fmt == 0) {
+        fd = U8(data, sel + 1 + gid);
+    } else if (fmt == 3) {
+        let nRanges = U16(data, sel + 1);
+        var i: int64 = 0;
+        var found = false;
+        while (i < nRanges && !found) {
+            let rec = sel + 3 + i * 3;
+            let first = U16(data, rec);
+            let nextFirst = U16(data, rec + 3);
+            if (gid >= first && gid < nextFirst) {
+                fd = U8(data, rec + 2);
+                found = true;
+            }
+            i += 1;
+        }
+    }
+    if (fd < 0 || fd >= f.cffLocalSubrsList.Len() as int64) { return 0; }
+    return f.cffLocalSubrsList.Get(fd as int32);
+}
+
+fn CffCubicCoord(a: float64, b: float64, c: float64, d: float64, t: float64) -> float64 {
+    let mt = 1.0 - t;
+    return mt * mt * mt * a + 3.0 * mt * mt * t * b + 3.0 * mt * t * t * c + t * t * t * d;
+}
+
+fn CffCubicDelta(a: float64, b: float64, c: float64, d: float64, t: float64) -> float64 {
+    let mt = 1.0 - t;
+    return 3.0 * mt * mt * (b - a) + 6.0 * mt * t * (c - b) + 3.0 * t * t * (d - c);
+}
+
+fn CffSubrBias(count: int64) -> int64 {
+    if (count < 1240) { return 107; }
+    if (count < 33900) { return 1131; }
+    return 32768;
+}
+
+class CffState {
+    data: bytes;
+    outline: GlyphOutline;
+    stack: List<float64>;
+    retPos: List<int64>;
+    retEnd: List<int64>;
+    pos: int64;
+    end: int64;
+    x: float64;
+    y: float64;
+    minX: float64;
+    minY: float64;
+    maxX: float64;
+    maxY: float64;
+    curOpen: bool;
+    hintCount: int64;
+    widthDone: bool;
+    localSubrs: int64;
+    globalSubrs: int64;
+    failed: bool;
+    finished: bool;
+
+    fn StackPush(v: float64) {
+        if (self.stack.Len() >= 48) { self.failed = true; return; }
+        self.stack.Push(v);
+    }
+
+    fn StackPop() -> float64 {
+        let n = self.stack.Len();
+        if (n <= 0) { return 0.0; }
+        let v = self.stack.Get(n - 1);
+        self.stack.Remove(n - 1);
+        return v;
+    }
+
+    fn StackAt(i: int32) -> float64 {
+        if (i < 0 || i >= self.stack.Len()) { return 0.0; }
+        return self.stack.Get(i);
+    }
+
+    fn AddPoint(x: float64, y: float64, on: bool) {
+        if (self.failed) { return; }
+        if (self.outline.points.Len() >= 16384) { self.failed = true; return; }
+        self.outline.points.Push(new OutlinePoint { x: x, y: y, on: on });
+        if (x < self.minX) { self.minX = x; }
+        if (x > self.maxX) { self.maxX = x; }
+        if (y < self.minY) { self.minY = y; }
+        if (y > self.maxY) { self.maxY = y; }
+    }
+
+    fn EndContour() {
+        if (self.curOpen) {
+            let pts = self.outline.points.Len() as int64;
+            if (pts > 0) { self.outline.ends.Push(pts - 1); }
+            self.curOpen = false;
+        }
+    }
+
+    fn MoveTo(nx: float64, ny: float64) {
+        if (self.failed) { return; }
+        self.EndContour();
+        self.x = nx;
+        self.y = ny;
+        self.AddPoint(nx, ny, true);
+        self.curOpen = true;
+    }
+
+    fn LineTo(nx: float64, ny: float64) {
+        if (self.failed) { return; }
+        if (!self.curOpen) { self.MoveTo(nx, ny); return; }
+        self.x = nx;
+        self.y = ny;
+        self.AddPoint(nx, ny, true);
+    }
+
+    // Convert a cubic segment into eight quadratic sub-segments (outline stores
+    // TrueType-style on/off-curve points so the same AA rasterizer is reused).
+    fn CurveTo(x1: float64, y1: float64, x2: float64, y2: float64,
+        x3: float64, y3: float64) {
+        if (self.failed) { return; }
+        if (!self.curOpen) { self.MoveTo(self.x, self.y); }
+        let x0 = self.x;
+        let y0 = self.y;
+        let pieces: int64 = 8;
+        var i: int64 = 0;
+        while (i < pieces && !self.failed) {
+            let t0 = (i as float64) / (pieces as float64);
+            let t1 = ((i + 1) as float64) / (pieces as float64);
+            let h = t1 - t0;
+            let ax = CffCubicCoord(x0, x1, x2, x3, t0);
+            let ay = CffCubicCoord(y0, y1, y2, y3, t0);
+            let bx = CffCubicCoord(x0, x1, x2, x3, t1);
+            let by = CffCubicCoord(y0, y1, y2, y3, t1);
+            let dax = CffCubicDelta(x0, x1, x2, x3, t0);
+            let day = CffCubicDelta(y0, y1, y2, y3, t0);
+            let dbx = CffCubicDelta(x0, x1, x2, x3, t1);
+            let dby = CffCubicDelta(y0, y1, y2, y3, t1);
+            let c1x = ax + dax * h / 3.0;
+            let c1y = ay + day * h / 3.0;
+            let c2x = bx - dbx * h / 3.0;
+            let c2y = by - dby * h / 3.0;
+            let qx = (3.0 * c1x + 3.0 * c2x - ax - bx) / 4.0;
+            let qy = (3.0 * c1y + 3.0 * c2y - ay - by) / 4.0;
+            self.AddPoint(qx, qy, false);
+            self.AddPoint(bx, by, true);
+            i += 1;
+        }
+        self.x = x3;
+        self.y = y3;
+    }
+
+    fn CallSubr(rawIndex: float64, global: bool) {
+        if (self.retPos.Len() >= 16) { self.failed = true; return; }
+        var pos = self.localSubrs;
+        if (global) { pos = self.globalSubrs; }
+        if (pos <= 0) { self.failed = true; return; }
+        let count = CffIndexCount(self.data, pos);
+        if (count <= 0) { self.failed = true; return; }
+        let idx = (rawIndex as int64) + CffSubrBias(count);
+        if (idx < 0 || idx >= count) { self.failed = true; return; }
+        let b = CffIndexItemBounds(self.data, pos, idx);
+        if (b.Get(0) < 0) { self.failed = true; return; }
+        self.retPos.Push(self.pos);
+        self.retEnd.Push(self.end);
+        self.pos = b.Get(0);
+        self.end = b.Get(1);
+    }
+
+    fn StemWidth() {
+        if (!self.widthDone) {
+            self.widthDone = true;
+            if (self.stack.Len() % 2 == 1) { self.stack.Remove(0); }
+        }
+    }
+
+    fn MoveWidth(expected: int64) {
+        if (!self.widthDone) {
+            self.widthDone = true;
+            if ((self.stack.Len() as int64) > expected) { self.stack.Remove(0); }
+        }
+    }
+
+    fn AlternatingCurve(horizontalStart: bool) {
+        let n = self.stack.Len() as int64;
+        var i: int64 = 0;
+        var horizontal = horizontalStart;
+        while (i + 4 <= n && !self.failed) {
+            let a = self.stack.Get(i as int32);
+            let b = self.stack.Get((i + 1) as int32);
+            let c = self.stack.Get((i + 2) as int32);
+            let d = self.stack.Get((i + 3) as int32);
+            i += 4;
+            var extra: float64 = 0.0;
+            if (i == n - 1) {
+                extra = self.stack.Get(i as int32);
+                i += 1;
+            }
+            let x0 = self.x;
+            let y0 = self.y;
+            if (horizontal) {
+                self.CurveTo(x0 + a, y0, x0 + a + b, y0 + c, x0 + a + b + extra, y0 + c + d);
+            } else {
+                self.CurveTo(x0, y0 + a, x0 + b, y0 + a + c, x0 + b + d, y0 + a + c + extra);
+            }
+            horizontal = !horizontal;
+        }
+        self.stack.Clear();
+    }
+
+    fn Hhcurveto() {
+        let n = self.stack.Len() as int64;
+        var i: int64 = 0;
+        var dy1: float64 = 0.0;
+        if (n % 4 == 1) {
+            dy1 = self.stack.Get(0);
+            i = 1;
+        }
+        var first = true;
+        while (i + 3 < n && !self.failed) {
+            let dx1 = self.stack.Get(i as int32);
+            let dx2 = self.stack.Get((i + 1) as int32);
+            let dy2 = self.stack.Get((i + 2) as int32);
+            let dx3 = self.stack.Get((i + 3) as int32);
+            i += 4;
+            let x0 = self.x;
+            let y0 = self.y;
+            var c1y = y0;
+            if (first) { c1y = y0 + dy1; }
+            first = false;
+            self.CurveTo(x0 + dx1, c1y, x0 + dx1 + dx2, c1y + dy2, x0 + dx1 + dx2 + dx3, c1y + dy2);
+        }
+        self.stack.Clear();
+    }
+
+    fn Vvcurveto() {
+        let n = self.stack.Len() as int64;
+        var i: int64 = 0;
+        var dx1: float64 = 0.0;
+        if (n % 4 == 1) {
+            dx1 = self.stack.Get(0);
+            i = 1;
+        }
+        var first = true;
+        while (i + 3 < n && !self.failed) {
+            let dy1 = self.stack.Get(i as int32);
+            let dx2 = self.stack.Get((i + 1) as int32);
+            let dy2 = self.stack.Get((i + 2) as int32);
+            let dy3 = self.stack.Get((i + 3) as int32);
+            i += 4;
+            let x0 = self.x;
+            let y0 = self.y;
+            var c1x = x0;
+            if (first) { c1x = x0 + dx1; }
+            first = false;
+            self.CurveTo(c1x, y0 + dy1, c1x + dx2, y0 + dy1 + dy2, c1x + dx2, y0 + dy1 + dy2 + dy3);
+        }
+        self.stack.Clear();
+    }
+
+    fn ExecOp(op: int64) {
+        if (self.failed || self.finished) { return; }
+        let n = self.stack.Len() as int64;
+        if (op == 1 || op == 3 || op == 18 || op == 23) {
+            self.StemWidth();
+            self.hintCount += (self.stack.Len() as int64) / 2;
+            self.stack.Clear();
+            return;
+        }
+        if (op == 19 || op == 20) {
+            if (self.stack.Len() > 0) {
+                self.StemWidth();
+                self.hintCount += (self.stack.Len() as int64) / 2;
+                self.stack.Clear();
+            } else {
+                self.widthDone = true;
+            }
+            let maskBytes = (self.hintCount + 7) / 8;
+            if (self.pos + maskBytes > self.end) { self.failed = true; return; }
+            self.pos += maskBytes;
+            return;
+        }
+        if (op == 4) {
+            self.MoveWidth(1);
+            let dy = self.StackAt(0);
+            self.MoveTo(self.x, self.y + dy);
+            self.stack.Clear();
+            return;
+        }
+        if (op == 22) {
+            self.MoveWidth(1);
+            let dx = self.StackAt(0);
+            self.MoveTo(self.x + dx, self.y);
+            self.stack.Clear();
+            return;
+        }
+        if (op == 21) {
+            self.MoveWidth(2);
+            let dx = self.StackAt(0);
+            let dy = self.StackAt(1);
+            self.MoveTo(self.x + dx, self.y + dy);
+            self.stack.Clear();
+            return;
+        }
+        if (op == 5) {
+            var i: int64 = 0;
+            while (i + 1 < n && !self.failed) {
+                let dx = self.stack.Get(i as int32);
+                let dy = self.stack.Get((i + 1) as int32);
+                self.LineTo(self.x + dx, self.y + dy);
+                i += 2;
+            }
+            self.stack.Clear();
+            return;
+        }
+        if (op == 6) {
+            var i: int64 = 0;
+            while (i < n && !self.failed) {
+                let v = self.stack.Get(i as int32);
+                if (i % 2 == 0) { self.LineTo(self.x + v, self.y); }
+                else { self.LineTo(self.x, self.y + v); }
+                i += 1;
+            }
+            self.stack.Clear();
+            return;
+        }
+        if (op == 7) {
+            var i: int64 = 0;
+            while (i < n && !self.failed) {
+                let v = self.stack.Get(i as int32);
+                if (i % 2 == 0) { self.LineTo(self.x, self.y + v); }
+                else { self.LineTo(self.x + v, self.y); }
+                i += 1;
+            }
+            self.stack.Clear();
+            return;
+        }
+        if (op == 8) {
+            var i: int64 = 0;
+            while (i + 5 < n && !self.failed) {
+                let x0 = self.x;
+                let y0 = self.y;
+                let dx1 = self.stack.Get(i as int32);
+                let dy1 = self.stack.Get((i + 1) as int32);
+                let dx2 = self.stack.Get((i + 2) as int32);
+                let dy2 = self.stack.Get((i + 3) as int32);
+                let dx3 = self.stack.Get((i + 4) as int32);
+                let dy3 = self.stack.Get((i + 5) as int32);
+                self.CurveTo(x0 + dx1, y0 + dy1, x0 + dx1 + dx2, y0 + dy1 + dy2,
+                    x0 + dx1 + dx2 + dx3, y0 + dy1 + dy2 + dy3);
+                i += 6;
+            }
+            self.stack.Clear();
+            return;
+        }
+        if (op == 24) {
+            var i: int64 = 0;
+            while (n - i >= 8 && !self.failed) {
+                let x0 = self.x;
+                let y0 = self.y;
+                let dx1 = self.stack.Get(i as int32);
+                let dy1 = self.stack.Get((i + 1) as int32);
+                let dx2 = self.stack.Get((i + 2) as int32);
+                let dy2 = self.stack.Get((i + 3) as int32);
+                let dx3 = self.stack.Get((i + 4) as int32);
+                let dy3 = self.stack.Get((i + 5) as int32);
+                self.CurveTo(x0 + dx1, y0 + dy1, x0 + dx1 + dx2, y0 + dy1 + dy2,
+                    x0 + dx1 + dx2 + dx3, y0 + dy1 + dy2 + dy3);
+                i += 6;
+            }
+            if (n - i >= 2) {
+                let dx = self.stack.Get(i as int32);
+                let dy = self.stack.Get((i + 1) as int32);
+                self.LineTo(self.x + dx, self.y + dy);
+            }
+            self.stack.Clear();
+            return;
+        }
+        if (op == 25) {
+            var i: int64 = 0;
+            while (n - i >= 8 && !self.failed) {
+                let dx = self.stack.Get(i as int32);
+                let dy = self.stack.Get((i + 1) as int32);
+                self.LineTo(self.x + dx, self.y + dy);
+                i += 2;
+            }
+            if (n - i >= 6) {
+                let x0 = self.x;
+                let y0 = self.y;
+                let dx1 = self.stack.Get(i as int32);
+                let dy1 = self.stack.Get((i + 1) as int32);
+                let dx2 = self.stack.Get((i + 2) as int32);
+                let dy2 = self.stack.Get((i + 3) as int32);
+                let dx3 = self.stack.Get((i + 4) as int32);
+                let dy3 = self.stack.Get((i + 5) as int32);
+                self.CurveTo(x0 + dx1, y0 + dy1, x0 + dx1 + dx2, y0 + dy1 + dy2,
+                    x0 + dx1 + dx2 + dx3, y0 + dy1 + dy2 + dy3);
+            }
+            self.stack.Clear();
+            return;
+        }
+        if (op == 26) { self.Vvcurveto(); return; }
+        if (op == 27) { self.Hhcurveto(); return; }
+        if (op == 30) { self.AlternatingCurve(false); return; }
+        if (op == 31) { self.AlternatingCurve(true); return; }
+        if (op == 1234) { // hflex
+            if (n >= 7) {
+                let dx1 = self.stack.Get(0);
+                let dx2 = self.stack.Get(1);
+                let dy2 = self.stack.Get(2);
+                let dx3 = self.stack.Get(3);
+                let dx4 = self.stack.Get(4);
+                let dx5 = self.stack.Get(5);
+                let dx6 = self.stack.Get(6);
+                let x0 = self.x;
+                let y0 = self.y;
+                self.CurveTo(x0 + dx1, y0, x0 + dx1 + dx2, y0 + dy2, x0 + dx1 + dx2 + dx3, y0 + dy2);
+                let ex = self.x;
+                let ey = self.y;
+                self.CurveTo(ex + dx4, ey, ex + dx4 + dx5, y0, ex + dx4 + dx5 + dx6, y0);
+            }
+            self.stack.Clear();
+            return;
+        }
+        if (op == 1235) { // flex (last arg flex depth ignored)
+            if (n >= 13) {
+                let x0 = self.x;
+                let y0 = self.y;
+                let dx1 = self.stack.Get(0); let dy1 = self.stack.Get(1);
+                let dx2 = self.stack.Get(2); let dy2 = self.stack.Get(3);
+                let dx3 = self.stack.Get(4); let dy3 = self.stack.Get(5);
+                self.CurveTo(x0 + dx1, y0 + dy1, x0 + dx1 + dx2, y0 + dy1 + dy2,
+                    x0 + dx1 + dx2 + dx3, y0 + dy1 + dy2 + dy3);
+                let xa = self.x;
+                let ya = self.y;
+                let dx4 = self.stack.Get(6); let dy4 = self.stack.Get(7);
+                let dx5 = self.stack.Get(8); let dy5 = self.stack.Get(9);
+                let dx6 = self.stack.Get(10); let dy6 = self.stack.Get(11);
+                self.CurveTo(xa + dx4, ya + dy4, xa + dx4 + dx5, ya + dy4 + dy5,
+                    xa + dx4 + dx5 + dx6, ya + dy4 + dy5 + dy6);
+            }
+            self.stack.Clear();
+            return;
+        }
+        if (op == 1236) { // hflex1
+            if (n >= 9) {
+                let dx1 = self.stack.Get(0); let dy1 = self.stack.Get(1);
+                let dx2 = self.stack.Get(2); let dy2 = self.stack.Get(3);
+                let dx3 = self.stack.Get(4);
+                let dx4 = self.stack.Get(5);
+                let dx5 = self.stack.Get(6); let dy5 = self.stack.Get(7);
+                let dx6 = self.stack.Get(8);
+                let x0 = self.x;
+                let y0 = self.y;
+                self.CurveTo(x0 + dx1, y0 + dy1, x0 + dx1 + dx2, y0 + dy1 + dy2,
+                    x0 + dx1 + dx2 + dx3, y0 + dy1 + dy2);
+                let ex = self.x;
+                let ey = self.y;
+                self.CurveTo(ex + dx4, ey, ex + dx4 + dx5, ey + dy5, ex + dx4 + dx5 + dx6, y0);
+            }
+            self.stack.Clear();
+            return;
+        }
+        if (op == 1237) { // flex1
+            if (n >= 11) {
+                let x0 = self.x;
+                let y0 = self.y;
+                let dx1 = self.stack.Get(0); let dy1 = self.stack.Get(1);
+                let dx2 = self.stack.Get(2); let dy2 = self.stack.Get(3);
+                let dx3 = self.stack.Get(4); let dy3 = self.stack.Get(5);
+                let dx4 = self.stack.Get(6); let dy4 = self.stack.Get(7);
+                let dx5 = self.stack.Get(8); let dy5 = self.stack.Get(9);
+                let d6 = self.stack.Get(10);
+                self.CurveTo(x0 + dx1, y0 + dy1, x0 + dx1 + dx2, y0 + dy1 + dy2,
+                    x0 + dx1 + dx2 + dx3, y0 + dy1 + dy2 + dy3);
+                let xa = self.x;
+                let ya = self.y;
+                self.CurveTo(xa + dx4, ya + dy4, xa + dx4 + dx5, ya + dy4 + dy5,
+                    xa + dx4 + dx5, ya + dy4 + dy5);
+                let c2x = self.x;
+                let c2y = self.y;
+                let totalDx = dx1 + dx2 + dx3 + dx4 + dx5;
+                let totalDy = dy1 + dy2 + dy3 + dy4 + dy5;
+                if (Math.Abs(totalDx) > Math.Abs(totalDy)) {
+                    self.x = c2x + d6;
+                    self.y = y0;
+                } else {
+                    self.x = x0;
+                    self.y = c2y + d6;
+                }
+            }
+            self.stack.Clear();
+            return;
+        }
+        if (op == 11) { // return
+            let r = self.retPos.Len();
+            if (r > 0) {
+                self.pos = self.retPos.Get(r - 1);
+                self.end = self.retEnd.Get(r - 1);
+                self.retPos.Remove(r - 1);
+                self.retEnd.Remove(r - 1);
+            } else {
+                self.finished = true;
+            }
+            return;
+        }
+        if (op == 10) { // callsubr
+            let idx = self.StackPop();
+            self.CallSubr(idx, false);
+            return;
+        }
+        if (op == 29) { // callgsubr
+            let idx = self.StackPop();
+            self.CallSubr(idx, true);
+            return;
+        }
+        if (op == 14) { // endchar (width and legacy seac args consumed)
+            if (!self.widthDone) {
+                self.widthDone = true;
+                if (self.stack.Len() == 1 || self.stack.Len() == 5) { self.stack.Remove(0); }
+            }
+            self.stack.Clear();
+            self.finished = true;
+            return;
+        }
+        if (op == 1233) { // setcurrentpoint
+            self.x = self.StackAt(0);
+            self.y = self.StackAt(1);
+            self.stack.Clear();
+            return;
+        }
+        if (op == 1209) {
+            self.StackPush(Math.Abs(self.StackPop()));
+            return;
+        }
+        if (op == 1210) {
+            let b = self.StackPop();
+            let a = self.StackPop();
+            self.StackPush(a + b);
+            return;
+        }
+        if (op == 1211) {
+            let b = self.StackPop();
+            let a = self.StackPop();
+            self.StackPush(a - b);
+            return;
+        }
+        if (op == 1212) {
+            let b = self.StackPop();
+            let a = self.StackPop();
+            if (b == 0.0) { self.failed = true; return; }
+            self.StackPush(a / b);
+            return;
+        }
+        if (op == 1214) { self.StackPush(-self.StackPop()); return; }
+        if (op == 1215) {
+            let b = self.StackPop();
+            let a = self.StackPop();
+            if (a == b) { self.StackPush(1.0); } else { self.StackPush(0.0); }
+            return;
+        }
+        if (op == 1203) {
+            let b = self.StackPop();
+            let a = self.StackPop();
+            if (a != 0.0 && b != 0.0) { self.StackPush(1.0); } else { self.StackPush(0.0); }
+            return;
+        }
+        if (op == 1204) {
+            let b = self.StackPop();
+            let a = self.StackPop();
+            if (a != 0.0 || b != 0.0) { self.StackPush(1.0); } else { self.StackPush(0.0); }
+            return;
+        }
+        if (op == 1205) {
+            let a = self.StackPop();
+            if (a == 0.0) { self.StackPush(1.0); } else { self.StackPush(0.0); }
+            return;
+        }
+        if (op == 1218) { self.StackPop(); return; }
+        if (op == 1224) {
+            let b = self.StackPop();
+            let a = self.StackPop();
+            self.StackPush(a * b);
+            return;
+        }
+        if (op == 1226) {
+            let a = self.StackPop();
+            if (a < 0.0) { self.failed = true; return; }
+            self.StackPush(Math.Sqrt(a));
+            return;
+        }
+        if (op == 1227) {
+            if (self.stack.Len() <= 0) { self.failed = true; return; }
+            self.StackPush(self.stack.Get(self.stack.Len() - 1));
+            return;
+        }
+        if (op == 1228) {
+            let b = self.StackPop();
+            let a = self.StackPop();
+            self.StackPush(b);
+            self.StackPush(a);
+            return;
+        }
+        if (op == 1229) {
+            let idx0 = (self.StackPop() as int64);
+            var idx = idx0;
+            if (idx < 0) { idx = 0; }
+            let len = self.stack.Len() as int64;
+            if (idx >= len) { self.failed = true; return; }
+            self.StackPush(self.stack.Get((len - 1 - idx) as int32));
+            return;
+        }
+        if (op == 1200) { // dotsection / reserved no-op
+            self.stack.Clear();
+            return;
+        }
+        self.stack.Clear();
+    }
+
+    fn Interpret() {
+        var steps: int64 = 0;
+        while (!self.failed && !self.finished && steps < 16384) {
+            steps += 1;
+            if (self.pos < 0 || self.pos >= self.end) { break; }
+            let b0 = U8(self.data, self.pos);
+            if (b0 >= 32 && b0 <= 246) {
+                self.StackPush((b0 - 139) as float64);
+                self.pos += 1;
+            } else if (b0 >= 247 && b0 <= 250) {
+                if (self.pos + 2 > self.end) { self.failed = true; break; }
+                self.StackPush(((b0 - 247) * 256 + U8(self.data, self.pos + 1) + 108) as float64);
+                self.pos += 2;
+            } else if (b0 >= 251 && b0 <= 254) {
+                if (self.pos + 2 > self.end) { self.failed = true; break; }
+                self.StackPush((-(b0 - 251) * 256 - U8(self.data, self.pos + 1) - 108) as float64);
+                self.pos += 2;
+            } else if (b0 == 28) {
+                if (self.pos + 3 > self.end) { self.failed = true; break; }
+                self.StackPush(I16(self.data, self.pos + 1) as float64);
+                self.pos += 3;
+            } else if (b0 == 255) {
+                if (self.pos + 5 > self.end) { self.failed = true; break; }
+                self.StackPush((I32(self.data, self.pos + 1) as float64) / 65536.0);
+                self.pos += 5;
+            } else {
+                self.pos += 1;
+                var op = b0;
+                if (b0 == 12) {
+                    if (self.pos >= self.end) { self.failed = true; break; }
+                    op = 1200 + U8(self.data, self.pos);
+                    self.pos += 1;
+                }
+                self.ExecOp(op);
+            }
+        }
+    }
+}
+
+fn ParseCffGlyph(f: DynamicFont, gid: int64) -> GlyphOutline {
+    let empty = EmptyOutline(gid);
+    if (f.cffOffset < 0 || gid < 0 || gid >= f.numGlyphs) { return empty; }
+    let bounds = CffIndexItemBounds(f.data, f.cffCharStrings, gid);
+    if (bounds.Get(0) < 0) { return empty; }
+    let out = new GlyphOutline {
+        valid: false, glyphId: gid, advance: GlyphAdvance(f, gid),
+        xMin: 0, yMin: 0, xMax: 0, yMax: 0, points: List.New(), ends: List.New(),
+    };
+    let st = new CffState {
+        data: f.data, outline: out, stack: List.New(),
+        retPos: List.New(), retEnd: List.New(),
+        pos: bounds.Get(0), end: bounds.Get(1),
+        x: 0.0, y: 0.0, minX: 0.0, minY: 0.0, maxX: 0.0, maxY: 0.0,
+        curOpen: false, hintCount: 0, widthDone: false,
+        localSubrs: CffLocalSubrsForGid(f, gid), globalSubrs: f.cffGlobalSubrs,
+        failed: false, finished: false,
+    };
+    st.Interpret();
+    if (st.failed) { return empty; }
+    st.EndContour();
+    if (out.points.Len() > 0) {
+        out.xMin = Math.Floor(st.minX) as int64;
+        out.yMin = Math.Floor(st.minY) as int64;
+        out.xMax = Math.Ceil(st.maxX) as int64;
+        out.yMax = Math.Ceil(st.maxY) as int64;
+    }
+    out.valid = true;
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Loading / validation
+// ---------------------------------------------------------------------------
+
+pub fn DynamicFontLoadBytes(data: bytes) -> DynamicFont {
+    let f = ErrorFont("not_loaded");
+    f.bytes = data.Len() as int64;
+    if (f.bytes > 134217728) { f.error = "too_large"; return f; }
+    // Caller buffers are mutable. Retain one owned copy only on the byte API.
+    f.data = data.Slice(0, data.Len());
+    f.Parse();
+    return f;
+}
+
+// Public path loader. Uses raw byte buffer, no hex expansion.
+pub fn DynamicFontLoad(path: string) -> DynamicFont {
+    if (path == "" || path.Len() > 1024) { return ErrorFont("invalid_path"); }
+    if (!fs.exists(path)) { return ErrorFont("file_missing"); }
+    let f = ErrorFont("not_loaded");
+    f.data = fs.read_byte_buf(path);
+    f.Parse();
+    return f;
+}
+
+pub fn DynamicFontBytes(f: DynamicFont) -> int64 { return f.bytes; }
+pub fn DynamicFontChecksum(f: DynamicFont) -> int64 { return f.checksum; }
+pub fn DynamicFontValid(f: DynamicFont) -> bool { return f.valid; }
+pub fn DynamicFontError(f: DynamicFont) -> string { return f.error; }
+pub fn DynamicFontIsCff(f: DynamicFont) -> bool { return f.valid && f.cffOffset >= 0; }
+
+// ---------------------------------------------------------------------------
+// Rasterization
+// ---------------------------------------------------------------------------
+
+fn TransformPoint(p: OutlinePoint, scale: float64,
+    offX: int64, offY: int64) -> List<float64> {
+    let out: List<float64> = List.New();
+    let px = p.x * scale - (offX as float64);
+    let py = -p.y * scale - (offY as float64);
+    out.Push(px);
+    out.Push(py);
+    return out;
+}
+
+class RasterHit {
+    x: float64;
+    dir: int64;
+}
+
+class RasterBuffer {
+    edges: List<float64>;
+    cov: List<float64>;
+
+    fn AddEdge(x0: float64, y0: float64, x1: float64, y1: float64) {
+        if (AbsF(x1 - x0) < 0.000001 && AbsF(y1 - y0) < 0.000001) { return; }
+        if (AbsF(y1 - y0) < 0.000001) { return; }
+        self.edges.Push(x0); self.edges.Push(y0); self.edges.Push(x1); self.edges.Push(y1);
+    }
+
+    fn AddQuad(x0: float64, y0: float64,
+        cx: float64, cy: float64, x1: float64, y1: float64) {
+        let len = AbsF(cx - x0) + AbsF(cy - y0) + AbsF(cx - x1) + AbsF(cy - y1);
+        var steps = Math.Ceil(len / 3.0) as int64;
+        if (steps < 4) { steps = 4; }
+        if (steps > 24) { steps = 24; }
+        var px = x0;
+        var py = y0;
+        var i: int64 = 1;
+        while (i <= steps) {
+            let t = (i as float64) / (steps as float64);
+            let mt = 1.0 - t;
+            let qx = mt * mt * x0 + 2.0 * mt * t * cx + t * t * x1;
+            let qy = mt * mt * y0 + 2.0 * mt * t * cy + t * t * y1;
+            self.AddEdge(px, py, qx, qy);
+            px = qx; py = qy;
+            i += 1;
+        }
+    }
+
+    fn AddContourEdges(pts: List<OutlinePoint>,
+        startIdx: int64, endIdx: int64, scale: float64, offX: int64, offY: int64) {
+        let n = endIdx - startIdx + 1;
+        if (n <= 0) { return; }
+        // Index the borrowed contour in place. Off-curve endpoints share a
+        // virtual closing point half-way between them, at virtual index n.
+        if (startIdx < 0 || endIdx >= pts.Len() as int64) { return; }
+        var start = pts.Get(startIdx as int32);
+        let b = pts.Get(endIdx as int32);
+        var startPos: int64 = 0;
+        var total = n;
+        if (!start.on) {
+            if (b.on) {
+                start = b;
+                startPos = n - 1;
+            } else {
+                start = new OutlinePoint { x: (start.x + b.x) / 2.0, y: (start.y + b.y) / 2.0, on: true };
+                startPos = n;
+                total += 1;
+            }
+        }
+        let startP = TransformPoint(start, scale, offX, offY);
+        var cx = startP.Get(0 as int32);
+        var cy = startP.Get(1 as int32);
+        var step: int64 = 1;
+        while (step <= total) {
+            let idx = (startPos + step) % total;
+            // An implicit endpoint only closes the final off-curve segment.
+            if (idx == n) { self.AddEdge(cx, cy, startP.Get(0), startP.Get(1)); break; }
+            let p = pts.Get((startIdx + idx) as int32);
+            if (p.on) {
+                let tp = TransformPoint(p, scale, offX, offY);
+                self.AddEdge(cx, cy, tp.Get(0 as int32), tp.Get(1 as int32));
+                cx = tp.Get(0 as int32); cy = tp.Get(1 as int32);
+                step += 1;
+            } else {
+                let nextIdx = (startPos + step + 1) % total;
+                if (nextIdx == n) {
+                    let ctrl = TransformPoint(p, scale, offX, offY);
+                    self.AddQuad(cx, cy, ctrl.Get(0), ctrl.Get(1), startP.Get(0), startP.Get(1));
+                    break;
+                }
+                let q = pts.Get((startIdx + nextIdx) as int32);
+                if (q.on) {
+                    let endP = TransformPoint(q, scale, offX, offY);
+                    let ctrl = TransformPoint(p, scale, offX, offY);
+                    self.AddQuad(cx, cy, ctrl.Get(0 as int32), ctrl.Get(1 as int32),
+                        endP.Get(0 as int32), endP.Get(1 as int32));
+                    cx = endP.Get(0 as int32); cy = endP.Get(1 as int32);
+                    step += 2;
+                } else {
+                    let midX = (p.x + q.x) / 2.0;
+                    let midY = (p.y + q.y) / 2.0;
+                    let mid = new OutlinePoint { x: midX, y: midY, on: true };
+                    let ctrl = TransformPoint(p, scale, offX, offY);
+                    let endP = TransformPoint(mid, scale, offX, offY);
+                    self.AddQuad(cx, cy, ctrl.Get(0 as int32), ctrl.Get(1 as int32),
+                        endP.Get(0 as int32), endP.Get(1 as int32));
+                    cx = endP.Get(0 as int32); cy = endP.Get(1 as int32);
+                    step += 1;
+                }
+            }
+        }
+    }
+
+    fn AddSpan(row: int64, w: int64, xa: float64, xb: float64, inv: float64) {
+        var a = xa;
+        var b = xb;
+        if (a < 0.0) { a = 0.0; }
+        if (b > w as float64) { b = w as float64; }
+        if (b <= a) { return; }
+        let f = Math.Floor(a);
+        let ce = Math.Ceil(b);
+        var first = f as int64;
+        var last = ce as int64 - 1;
+        if (first < 0) { first = 0; }
+        if (last >= w) { last = w - 1; }
+        var px = first;
+        while (px <= last) {
+            let left = px as float64;
+            let right = left + 1.0;
+            var lo = left;
+            if (a > left) { lo = a; }
+            var hi = right;
+            if (b < right) { hi = b; }
+            let overlap = hi - lo;
+            if (overlap > 0.0) {
+                let at = (row * w + px) as int32;
+                self.cov.Set(at, self.cov.Get(at) + overlap * inv);
+            }
+            px += 1;
+        }
+    }
+}
+
+fn RasterizeOutline(outline: GlyphOutline, scale: float64) -> GlyphBitmap {
+    let empty = new GlyphBitmap {
+        valid: false, glyphId: outline.glyphId, size: 0, width: 0, height: 0,
+        offsetX: 0, offsetY: 0, advance: 0, pixels: List.New(),
+    };
+    if (!outline.valid) { return empty; }
+    if (outline.points.Len() == 0) {
+        empty.valid = true;
+        return empty;
+    }
+    let pad: int64 = 1;
+    let leftF = Math.Floor((outline.xMin as float64) * scale);
+    let rightF = Math.Ceil((outline.xMax as float64) * scale);
+    let bottomF = Math.Floor((outline.yMin as float64) * scale);
+    let topF = Math.Ceil((outline.yMax as float64) * scale);
+    let left = leftF as int64;
+    let right = rightF as int64;
+    let bottom = bottomF as int64;
+    let top = topF as int64;
+    var w = right - left + pad * 2;
+    var h = top - bottom + pad * 2;
+    if (w < 1) { w = 1; }
+    if (h < 1) { h = 1; }
+    if (w > 2048 || h > 2048) { return empty; }
+    let offX = left - pad;
+    let offY = -top - pad;
+    let raster = new RasterBuffer { edges: List.New(), cov: List.New() };
+    let edges = raster.edges;
+    var c: int64 = 0;
+    var start: int64 = 0;
+    while (c < outline.ends.Len() as int64) {
+        let endIdx = outline.ends.Get(c as int32);
+        if (endIdx >= start) {
+            raster.AddContourEdges(outline.points, start, endIdx, scale, offX, offY);
+        }
+        start = endIdx + 1;
+        c += 1;
+    }
+    if (edges.Len() == 0) {
+        empty.valid = true;
+        return empty;
+    }
+    let total = w * h;
+    let cov = raster.cov;
+    var i: int64 = 0;
+    while (i < total) { cov.Push(0.0); i += 1; }
+    let subY: int64 = 8;
+    let inv = 1.0 / (subY as float64);
+    let edgeCount = edges.Len() / 4;
+    var row: int64 = 0;
+    while (row < h) {
+        var sy: int64 = 0;
+        while (sy < subY) {
+            let y = (row as float64) + ((sy as float64) + 0.5) * inv;
+            let hits: List<RasterHit> = List.New();
+            var e: int64 = 0;
+            while (e < edgeCount) {
+                let base = e * 4;
+                let x0 = edges.Get(base as int32);
+                let y0 = edges.Get((base + 1) as int32);
+                let x1 = edges.Get((base + 2) as int32);
+                let y1 = edges.Get((base + 3) as int32);
+                var crosses = false;
+                var dir: int64 = 0;
+                if (y0 <= y && y < y1) { crosses = true; dir = 1; }
+                else if (y1 <= y && y < y0) { crosses = true; dir = -1; }
+                if (crosses) {
+                    let x = x0 + (y - y0) * (x1 - x0) / (y1 - y0);
+                    // Insertion sort by x: grow list, then shift right.
+                    let size = hits.Len();
+                    hits.Push(new RasterHit { x: x, dir: dir });
+                    var at = size;
+                    while (at > 0 && hits.Get((at - 1) as int32).x > x) {
+                        let prev = hits.Get((at - 1) as int32);
+                        hits.Set(at as int32, prev);
+                        at -= 1;
+                    }
+                    hits.Set(at as int32, new RasterHit { x: x, dir: dir });
+                }
+                e += 1;
+            }
+            var winding: int64 = 0;
+            var spanStart: float64 = 0.0;
+            var k: int64 = 0;
+            while (k < hits.Len() as int64) {
+                let hit = hits.Get(k as int32);
+                let before = winding;
+                winding += hit.dir;
+                if (before == 0 && winding != 0) {
+                    spanStart = hit.x;
+                } else if (before != 0 && winding == 0) {
+                    raster.AddSpan(row, w, spanStart, hit.x, inv);
+                }
+                k += 1;
+            }
+            sy += 1;
+        }
+        row += 1;
+    }
+    let pixels: List<int64> = List.New();
+    i = 0;
+    while (i < total) {
+        var v = cov.Get(i as int32);
+        if (v < 0.0) { v = 0.0; }
+        if (v > 1.0) { v = 1.0; }
+        let scaled = v * 255.0 + 0.5;
+        pixels.Push(ClampInt(Math.Floor(scaled) as int64, 0, 255));
+        i += 1;
+    }
+    return new GlyphBitmap {
+        valid: true, glyphId: outline.glyphId, size: 0, width: w, height: h,
+        offsetX: offX, offsetY: offY, advance: outline.advance, pixels: pixels,
+    };
+}
+
+fn InvalidBitmap(gid: int64, size: int64) -> GlyphBitmap {
+    return new GlyphBitmap {
+        valid: false, glyphId: gid, size: size, width: 0, height: 0,
+        offsetX: 0, offsetY: 0, advance: 0, pixels: List.New(),
+    };
+}
+
+// Public: on-demand cached AA glyph bitmap at pixel size by glyph id.
+pub fn DynamicFontBitmapGid(f: DynamicFont, gid: int64, size: int64) -> GlyphBitmap {
+    let key = f.BitmapKey(gid, size);
+    if (key == "") { return InvalidBitmap(gid, size); }
+    return f.bitmapCache.Get(key).Snapshot();
+}
+
+// Public: on-demand cached AA glyph bitmap at pixel size by character.
+pub fn DynamicFontBitmap(f: DynamicFont, ch: string, size: int64) -> GlyphBitmap {
+    if (!f.valid || size < 4 || size > 512) {
+        return InvalidBitmap(0, size);
+    }
+    var gid = DynamicFontGlyphIndex(f, ch);
+    if (gid == 0) {
+        gid = DynamicFontGlyphIndex(f, "?");
+    }
+    if (gid == 0) {
+        return InvalidBitmap(0, size);
+    }
+    return DynamicFontBitmapGid(f, gid, size);
+}
+
+// ---------------------------------------------------------------------------
+// Layout / draw
+// ---------------------------------------------------------------------------
+
+pub fn DynamicFontAscent(f: DynamicFont, size: int64) -> int64 {
+    if (!f.valid || f.unitsPerEm <= 0) { return size; }
+    return (f.ascender * size + f.unitsPerEm / 2) / f.unitsPerEm;
+}
+
+pub fn DynamicFontLineHeight(f: DynamicFont, size: int64) -> int64 {
+    if (!f.valid || f.unitsPerEm <= 0) { return size + 4; }
+    let height = f.ascender - f.descender + f.lineGap;
+    var out = (height * size + f.unitsPerEm / 2) / f.unitsPerEm;
+    if (out < size) { out = size; }
+    return out;
+}
+
+pub fn DynamicFontAdvanceGidPx(f: DynamicFont, gid: int64, size: int64) -> int64 {
+    if (!f.valid || gid <= 0 || gid >= f.numGlyphs || f.unitsPerEm <= 0) { return 0; }
+    let adv = GlyphAdvance(f, gid);
+    return (adv * size + f.unitsPerEm / 2) / f.unitsPerEm;
+}
+
+pub fn DynamicFontAdvancePx(f: DynamicFont, ch: string, size: int64) -> int64 {
+    let gid = DynamicFontGlyphIndex(f, ch);
+    if (gid == 0 || f.unitsPerEm <= 0) { return 0; }
+    return DynamicFontAdvanceGidPx(f, gid, size);
+}
+
+fn LookaheadGlyphs(f: DynamicFont, chars: [string], start: int32, maxNext: int64) -> List<int64> {
+    let out: List<int64> = List.New();
+    var j: int32 = start;
+    var probes: int64 = 0;
+    var keep = true;
+    while (j < chars.Len() && probes < maxNext && keep) {
+        let nc = chars.Get(j);
+        if (nc == "\n" || nc == "\t") {
+            keep = false;
+        } else {
+            let ng = DynamicFontGlyphIndex(f, nc);
+            if (ng <= 0) {
+                keep = false;
+            } else {
+                out.Push(ng);
+                j += 1;
+                probes += 1;
+            }
+        }
+    }
+    return out;
+}
+
+pub fn DynamicFontLayout(f: DynamicFont, text: string, size: int64, maxWidth: int64) -> DynamicRun {
+    let run = new DynamicRun {
+        width: 0, height: 0, lines: 0, missing: 0,
+        ascent: DynamicFontAscent(f, size), lineHeight: DynamicFontLineHeight(f, size),
+        glyphs: List.New(),
+    };
+    if (!f.valid || size < 4 || size > 512 || maxWidth < 0 || text == "" || text.Len() > 65536) {
+        return run;
+    }
+    let chars = text.Replace("\r\n", "\n").Replace("\r", "\n").Split("");
+    run.lines = 1;
+    var pen: int64 = 0;
+    var prevGid: int64 = 0;
+    var i: int32 = 0;
+    while (i < chars.Len()) {
+        let start = i;
+        var ch = chars.Get(start);
+        if (ch == "\n") {
+            pen = 0;
+            run.lines += 1;
+            prevGid = 0;
+            i = start + 1;
+            continue;
+        }
+        var copies: int64 = 1;
+        if (ch == "\t") { ch = " "; copies = 4; }
+        var resolvedMissing = false;
+        var gid = DynamicFontGlyphIndex(f, ch);
+        if (gid == 0) {
+            run.missing += 1;
+            resolvedMissing = true;
+            ch = "?";
+            gid = DynamicFontGlyphIndex(f, ch);
+        }
+        var cluster = ch;
+        var consumed: int32 = 1;
+        if (copies == 1 && gid > 0 && !resolvedMissing) {
+            let nextGids = LookaheadGlyphs(f, chars, start + 1, 15);
+            if (nextGids.Len() > 0) {
+                let match = DynamicFontMatchLigature(f, gid, nextGids);
+                if (match.found && match.components >= 2) {
+                    gid = match.glyphId;
+                    consumed = match.components as int32;
+                    var joined = ch;
+                    var k: int32 = 1;
+                    while (k < consumed) {
+                        joined = joined + chars.Get(start + k);
+                        k += 1;
+                    }
+                    cluster = joined;
+                }
+            }
+        }
+        let single = copies == 1;
+        var kern: int64 = 0;
+        if (single && prevGid > 0 && gid > 0) {
+            kern = DynamicFontKerningGidPx(f, prevGid, gid, size);
+        }
+        let adv = DynamicFontAdvanceGidPx(f, gid, size) * copies;
+        if (maxWidth > 0 && pen > 0 && pen + kern + adv > maxWidth) {
+            pen = 0;
+            run.lines += 1;
+            kern = 0;
+            prevGid = 0;
+        }
+        if (single && prevGid > 0 && gid > 0) { pen += kern; }
+        if (gid > 0) {
+            run.glyphs.Push(new DynamicPlaced {
+                ch: cluster, glyphId: gid, x: pen, y: (run.lines - 1) * run.lineHeight, advance: adv,
+            });
+        }
+        pen += adv;
+        if (pen > run.width) { run.width = pen; }
+        if (single && gid > 0) { prevGid = gid; } else { prevGid = 0; }
+        i = start + consumed;
+    }
+    run.height = run.lines * run.lineHeight;
+    return run;
+}
+
+// The draw entry takes the pixel size explicitly so cached bitmaps and layout
+// share one scale. Returns the number of non-empty glyphs processed.
+pub fn DynamicFontDrawAt(f: DynamicFont, run: DynamicRun, size: int64, img: image.Image,
+    x: int64, y: int64, rgb: int64) -> int64 {
+    if (!f.valid) { return 0; }
+    let r = (rgb / 65536) % 256;
+    let g = (rgb / 256) % 256;
+    let b = rgb % 256;
+    var drawn: int64 = 0;
+    let baseY = y + run.ascent;
+    var gi: int32 = 0;
+    while (gi < run.glyphs.Len()) {
+        let placed = run.glyphs.Get(gi);
+        if (f.Paint(placed.glyphId, placed.ch, size, img, x + placed.x, baseY + placed.y, r, g, b)) {
+            drawn += 1;
+        }
+        gi += 1;
+    }
+    return drawn;
+}
+
+pub fn DynamicFontDrawText(f: DynamicFont, text: string, size: int64, img: image.Image,
+    x: int64, y: int64, maxWidth: int64, rgb: int64) -> int64 {
+    let run = DynamicFontLayout(f, text, size, maxWidth);
+    return DynamicFontDrawAt(f, run, size, img, x, y, rgb);
+}
+
+// Bounding box coverage hash for deterministic tests / diagnostics.
+pub fn DynamicBitmapHash(bmp: GlyphBitmap) -> int64 {
+    var h: int64 = 7;
+    var i: int32 = 0;
+    while (i < bmp.pixels.Len()) {
+        h = (h * 131 + bmp.pixels.Get(i)) % 1000000007;
+        i += 1;
+    }
+    return h;
+}

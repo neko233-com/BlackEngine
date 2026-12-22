@@ -1,0 +1,131 @@
+// Run from a fresh project after importing ui-presets minimap and inventory.
+import "../src/Library.wang" as lib;
+import "../src/SceneAssets.wang" as scene;
+import wav;
+@Version("1")
+
+class Payload {
+    handle: int64;
+    path: string;
+    data: bytes;
+}
+
+// Keep the actual imported bytes until the last scene releases its handle.
+// This tiny host measures owned bytes, not process RSS or driver allocations.
+class Cache implements scene.Host {
+    resident: List<Payload>;
+    reads: int64;
+    wavReads: int64;
+    failedReads: int64;
+    releases: int64;
+    peakBytes: int64;
+
+    fn Acquire(handle: int64, path: string) -> bool {
+        // The imported fixture is immutable for the duration of this readback.
+        if (!Fs.Exists(path)) {
+            self.failedReads += 1;
+            return false;
+        }
+        let data = Sys.FsReadByteBuf(path);
+        self.reads += 1;
+        if (path.EndsWith(".wav")) {
+            let sound = wav.inspect_pcm16(data, 0, data.Len(), 16777216, 256);
+            if (!sound.ok || sound.frames != 7680 || sound.sample_rate != 48000) { return false; }
+            self.wavReads += 1;
+        } else {
+            if (!path.EndsWith(".png") || data.Len() < 24 || data[0] != 137 ||
+                data[1] != 80 || data[2] != 78 || data[3] != 71) { return false; }
+        }
+        self.resident.Push(new Payload { handle:handle, path:path, data:data });
+        let held = self.HeldBytes();
+        if (held > self.peakBytes) { self.peakBytes = held; }
+        return true;
+    }
+
+    fn Release(handle: int64, path: string) {
+        var i: int32 = 0;
+        while (i < self.resident.Len()) {
+            if (self.resident.Get(i).handle == handle) {
+                AssertEq(self.resident.Get(i).path, path);
+                self.resident.Remove(i);
+                self.releases += 1;
+                return;
+            }
+            i += 1;
+        }
+        Panic("Release of unknown or already released scene handle");
+    }
+
+    fn HeldBytes() -> int64 {
+        var total: int64 = 0;
+        var i: int32 = 0;
+        while (i < self.resident.Len()) {
+            total += self.resident.Get(i).data.Len() as int64;
+            i += 1;
+        }
+        return total;
+    }
+}
+
+fn main() {
+    let root = Os.Args().Get(0);
+    let bank = "blackengine-ui-presets";
+    let map = lib.Create();
+    let bag = lib.Create();
+    Assert(lib.Load(map, root, bank, "minimap"));
+    Assert(lib.Load(bag, root, bank, "inventory"));
+    AssertEq(lib.Path(map, "select"), lib.Path(bag, "select"));
+    let mapIds: [string] = ["terrain", "select"];
+    let bagIds: [string] = ["select", "items"];
+    let cache = new Cache { resident:List.New(), reads:0, wavReads:0, failedReads:0, releases:0, peakBytes:0 };
+    let s = scene.Create();
+    Assert(scene.Load(s, "main", map, mapIds, cache));
+    let terrain = scene.Handle(s, "main", "terrain");
+    let sound = scene.Handle(s, "main", "select");
+    Assert(terrain > 0 && sound > 0 && terrain != sound);
+    let mapBytes = cache.HeldBytes();
+    AssertEq(mapBytes, 196947 + 15404);
+
+    // A valid index with a missing third object exercises real I/O rollback.
+    // Stage the real items PNG first. The failed object has no host allocation.
+    let candidate = lib.Create();
+    let absent = "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.png";
+    let rows = "WAL1\t" + bank + "\tcandidate\t1\nselect\t" + bag.entries.Get("select")
+        + "\nitems\t" + bag.entries.Get("items") + "\nabsent\t" + absent + "\n";
+    Assert(lib.Read(candidate, root, bank, "candidate", rows));
+    let failedIds: [string] = ["select", "items", "absent"];
+    Assert(!scene.Load(s, "main", candidate, failedIds, cache));
+    Assert(scene.LastError(s).Contains(absent));
+    AssertEq(cache.failedReads, 1);
+    AssertEq(cache.releases, 1);
+    AssertEq(cache.peakBytes, mapBytes + 10460);
+    AssertEq(cache.HeldBytes(), mapBytes);
+    AssertEq(scene.Handle(s, "main", "terrain"), terrain);
+    AssertEq(scene.Handle(s, "main", "select"), sound);
+    AssertEq(scene.Refs(s, sound), 1);
+    AssertEq(scene.LiveCount(s), 2);
+
+    Assert(scene.Load(s, "main", bag, bagIds, cache));
+    let items = scene.Handle(s, "main", "items");
+    Assert(scene.IsAlive(s, items) && !scene.IsAlive(s, terrain));
+    AssertEq(scene.Handle(s, "main", "select"), sound);
+    AssertEq(cache.HeldBytes(), 10460 + 15404);
+    Assert(scene.Load(s, "main", map, mapIds, cache));
+    Assert(!scene.IsAlive(s, items) && !scene.IsAlive(s, terrain));
+    Assert(scene.Handle(s, "main", "terrain") != terrain);
+    AssertEq(scene.Handle(s, "main", "select"), sound);
+    AssertEq(cache.HeldBytes(), mapBytes);
+    Assert(scene.Unload(s, "main", cache));
+    Assert(!scene.IsAlive(s, sound));
+    AssertEq(scene.LiveCount(s), 0);
+    AssertEq(cache.reads, 5);
+    AssertEq(cache.wavReads, 1);
+    AssertEq(cache.releases, cache.reads);
+    AssertEq(cache.resident.Len(), 0);
+    AssertEq(cache.peakBytes, 222811);
+    AssertEq(cache.HeldBytes(), 0);
+    Io.Println("Scene readback PASS reads=" + ToString(cache.reads) + " wav=" + ToString(cache.wavReads)
+        + " missing=" + ToString(cache.failedReads) + " releases=" + ToString(cache.releases)
+        + " peakBytes=" + ToString(cache.peakBytes)
+        + " heldBytes=" + ToString(cache.HeldBytes()));
+}

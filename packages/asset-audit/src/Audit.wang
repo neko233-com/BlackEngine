@@ -9,6 +9,61 @@ pub class Index {
     enabled:bool; valid:bool; region:string; vendor:string;
     entries:List<Entry>; heads:List<int32>; count:int32;
     error:string; line:int32;
+
+    fn Reject(reason:string,line:int32)->bool{
+        self.entries.Clear();self.heads.Clear();self.count=0;
+        self.region="";self.vendor="";
+        self.enabled=false;self.valid=false;
+        self.error=reason;self.line=line;
+        return false;
+    }
+
+    // An explicitly requested but invalid profile must never resolve to the
+    // default artwork or leave a previous storefront's mappings in effect.
+    fn Load(region:string,vendor:string,body:string)->bool{
+        if(!Symbol(region) || !Symbol(vendor)){return self.Reject("profile",0);}
+        let header="BEAUDIT1\t"+region+"\t"+vendor+"\n";
+        if(!body.StartsWith(header)){return self.Reject("header",1);}
+        if(body.Len()>16777216){return self.Reject("size",0);}
+        let raw=body.AsBytes();
+        if(raw.Len()>16777216){return self.Reject("size",0);}
+        let pending:List<Entry> = List.New();
+        let heads:List<int32> = List.New();
+        var buckets=raw.Len()/32+1;
+        if(buckets>65537){buckets=65537;}
+        while(heads.Len()<buckets){heads.Push(-1);}
+        var count:int32=0;
+        // Scan one bounded row at a time, even for a file full of separators.
+        // Header symbols are ASCII, so its character and byte offsets agree.
+        var start=header.Len();
+        var i=start;
+        var tab:int32= -1;
+        while(i<raw.Len()){
+            let c=raw[i];
+            if(c==10){
+                if(count>=65536){return self.Reject("count",count+2);}
+                if(tab<=start || tab+1>=i){return self.Reject("row",count+2);}
+                let original=Bytes.SnapshotUtf8Window(raw,start,tab);
+                let target=Bytes.SnapshotUtf8Window(raw,tab+1,i);
+                if(Variant(original)!=target){return self.Reject("variant",count+2);}
+                let key=original.ToLower();
+                let slot=Bucket(key,buckets);
+                let head=heads.Get(slot);
+                if(Find(pending,head,key)>=0){return self.Reject("duplicate",count+2);}
+                pending.Push(new Entry{key:key,original:original,target:target,next:head});
+                heads.Set(slot,count);
+                count+=1;start=i+1;tab= -1;
+            }else if(c==9 && tab<0){tab=i;}
+            else if(c<32 || i-start>2*4096*3){return self.Reject("row",count+2);}
+            i+=1;
+        }
+        if(start!=i){return self.Reject("row",count+2);}
+        if(count==0){return self.Reject("empty",0);}
+        self.entries=pending;self.heads=heads;self.count=count;
+        self.region=region;self.vendor=vendor;
+        self.enabled=true;self.valid=true;self.error="";self.line=0;
+        return true;
+    }
 }
 
 pub fn Create()->Index{
@@ -57,20 +112,26 @@ fn Component(name:string)->bool{
         "0123456789¹²³".Contains(stem.Substr(3,1)));
 }
 
-fn Relative(value:string,limit:int32)->bool{
+fn Relative(value:string,reserve:int32)->bool{
+    let limit=4096-reserve;
     var units=value.Len();
     if(!value.StartsWith("assets/") || units>limit){return false;}
     let raw=value.AsBytes();
+    var leaf:int32=0;
     var i:int32=7;
     while(i<raw.Len()){
         let c=raw[i];
         // Match the build tool's UTF-16 path budget on every target.
-        if(c>=240){units+=1;if(units>limit){return false;}}
+        if(c==47){leaf=0;}
+        else if(c<128 || c>=192){leaf+=1;}
+        if(c>=240){units+=1;leaf+=1;if(units>limit){return false;}}
+        if(leaf>255){return false;}
         if(c<32 || c==127 || c==34 || c==42 || c==58 || c==60 || c==62 ||
            c==63 || c==92 || c==124){return false;}
         if(c==194 && i+1<raw.Len() && raw[i+1]<=159){return false;}
         i+=1;
     }
+    if(leaf+reserve>255){return false;}
     let parts=value.Split("/");
     i=1;
     while(i<parts.Len()){
@@ -82,7 +143,7 @@ fn Relative(value:string,limit:int32)->bool{
 
 // Only the last extension moves. Earlier dots belong to the original stem.
 pub fn Variant(original:string)->string{
-    if(!Relative(original,234)){return "";}
+    if(!Relative(original,6)){return "";}
     let parts=original.Split("/");
     let file=parts.Get(parts.Len()-1);
     var dot=file.Len()-1;
@@ -99,69 +160,18 @@ pub fn Variant(original:string)->string{
     return original.Substr(0,original.Len()-ext.Len()-1)+"_audit."+ext;
 }
 
-fn Reject(index:Index,reason:string,line:int32)->bool{
-    index.entries.Clear();index.heads.Clear();index.count=0;
-    index.region="";index.vendor="";
-    index.enabled=false;index.valid=false;
-    index.error=reason;index.line=line;
-    return false;
-}
-
-// An explicitly requested but invalid profile must never resolve to the
-// default artwork or leave a previous storefront's mappings in effect.
 pub fn Read(index:Index,region:string,vendor:string,body:string)->bool{
-    if(!Symbol(region) || !Symbol(vendor)){return Reject(index,"profile",0);}
-    let header="BEAUDIT1\t"+region+"\t"+vendor+"\n";
-    if(!body.StartsWith(header)){return Reject(index,"header",1);}
-    if(body.Len()>16777216){return Reject(index,"size",0);}
-    let raw=body.AsBytes();
-    if(raw.Len()>16777216){return Reject(index,"size",0);}
-    let pending:List<Entry> = List.New();
-    let heads:List<int32> = List.New();
-    var buckets=raw.Len()/32+1;
-    if(buckets>65537){buckets=65537;}
-    while(heads.Len()<buckets){heads.Push(-1);}
-    var count:int32=0;
-    // Scan one bounded row at a time, even for a file full of separators.
-    // Header symbols are ASCII, so its character and byte offsets agree.
-    var start=header.Len();
-    var i=start;
-    var tab:int32= -1;
-    while(i<raw.Len()){
-        let c=raw[i];
-        if(c==10){
-            if(count>=65536){return Reject(index,"count",count+2);}
-            if(tab<=start || tab+1>=i){return Reject(index,"row",count+2);}
-            let original=raw.Slice(start,tab).AsString();
-            let target=raw.Slice(tab+1,i).AsString();
-            if(Variant(original)!=target){return Reject(index,"variant",count+2);}
-            let key=original.ToLower();
-            let slot=Bucket(key,buckets);
-            let head=heads.Get(slot);
-            if(Find(pending,head,key)>=0){return Reject(index,"duplicate",count+2);}
-            pending.Push(new Entry{key:key,original:original,target:target,next:head});
-            heads.Set(slot,count);
-            count+=1;start=i+1;tab= -1;
-        }else if(c==9 && tab<0){tab=i;}
-        else if(c<32 || i-start>1920){return Reject(index,"row",count+2);}
-        i+=1;
-    }
-    if(start!=i){return Reject(index,"row",count+2);}
-    if(count==0){return Reject(index,"empty",0);}
-    index.entries=pending;index.heads=heads;index.count=count;
-    index.region=region;index.vendor=vendor;
-    index.enabled=true;index.valid=true;index.error="";index.line=0;
-    return true;
+    return index.Load(region,vendor,body);
 }
 
 pub fn Path(index:Index,original:string)->string{
-    if(!index.valid || original.Len()>240){return "";}
+    if(!index.valid || original.Len()>4096){return "";}
     if(index.enabled){
         let key=original.ToLower();
         let slot=Bucket(key,index.heads.Len());
         let pos=Find(index.entries,index.heads.Get(slot),key);
         if(pos>=0 && index.entries.Get(pos).original==original){return index.entries.Get(pos).target;}
     }
-    if(!Relative(original,240)){return "";}
+    if(!Relative(original,0)){return "";}
     return original;
 }

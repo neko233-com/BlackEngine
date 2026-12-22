@@ -1,0 +1,138 @@
+// Test executable only. Compare foreground AppKit edges and an offline
+// GameController snapshot using the profile resolved by Player.Open().
+import gui;
+import "OfflinePad.wang" as mock;
+import "../src/main.wang" as player;
+import "../src/ControllerSource.wang" as controller;
+import "../src/Capture.wang" as capture;
+import "AppEvents.wang" as events;
+import "../src/Combat.wang" as game;
+import "../src/EnemyAsset.wang" as enemy;
+import "../src/Input.wang" as input;
+import "../src/Session.wang" as session;
+import "../src/Presentation.wang" as presentation;
+import "../src/Arena.wang" as arena;
+import "../src/BodyTrial.wang" as trial;
+import "../src/Impact.wang" as impact;
+@Version("1")
+
+fn main() {
+    let cfg=enemy.Load(".");
+    Assert(cfg.ok && cfg.activeStart==6 && cfg.activeEnd==14 && cfg.pulseEvery==4);
+    var s=game.NewWithSkill(cfg.damage,cfg.hitStop,cfg.dodgeBuffer,cfg.strikeOffset,cfg.secondOffset,
+        cfg.cancelOpen,cfg.cancelClose,cfg.activeStart,cfg.activeEnd,cfg.pulseEvery,cfg.notify,cfg.parryTicks);
+    let app=player.Open();
+    let v=app.window;
+    let swapped=app.controls.Key("Attack")=="K";
+    Assert(swapped==Fs.Exists("controls.json"));
+    var keyGuard:int64=40;
+    var keySlash:int64=38;
+    var buttonGuard="buttonB";
+    var buttonSlash="buttonX";
+    if (swapped) {
+        keyGuard=38; keySlash=40; buttonGuard="buttonX"; buttonSlash="buttonB";
+    }
+    let scene=app.scene;
+    Assert(scene.bodies.Len()==1);
+    let actors=scene.bodies.Get(0).actors;
+    let hero=actors.hero;
+    let foe=actors.foe;
+    let tip=actors.tip*16+12;
+    let post=impact.New(v);
+    let view=presentation.New(false);
+    let live=session.WithProfile(app.controls);
+    let pad=session.WithProfile(app.controls);
+    let empty:List<string> = List.New();
+    var other=game.Restart(s);
+    let source=controller.New();
+    Assert(source.supported);
+    let pool=Ptr.CallPtr(source.push);
+    let offline=Ptr.CallPtr(source.msg,source.gc,mock.Sel("controllerWithExtendedGamepad"));
+    Assert(Ptr.CallI32(source.msg,offline,mock.Sel("isSnapshot"))%256==1);
+    let list=Ptr.CallPtr(source.msg,mock.ClassRef("NSArray"),mock.Sel("arrayWithObject:"),offline);
+    let profile=Ptr.CallPtr(source.msg,offline,source.profile);
+    view.Configure(app.controls,true);
+    events.WaitFocused(live.keys,v);
+    var tick:int64=1;
+    var held:int64=0;
+    while (tick<=214) {
+        let guard=tick==149;
+        let slash=tick==155 || tick==168 || tick==182;
+        if (guard) { events.QueueKey(keyGuard); mock.Set(source,profile,buttonGuard,1); }
+        if (slash) { events.QueueKey(keySlash); mock.Set(source,profile,buttonSlash,1); }
+        if (tick==150) { mock.Set(source,profile,buttonGuard,0); }
+        if (tick==156 || tick==169 || tick==183) { mock.Set(source,profile,buttonSlash,0); }
+        source.ReadAttached(list);
+        pad.FeedButtons(empty,source.device,source.buttons,8333);
+        other=pad.Step(other);
+        gui.poll(v);
+        live.Poll(v,-1,0,8333);
+        Assert(!v.close && live.keys.focused && !live.paused && v.width==1280 && v.height==720);
+        Assert(live.keys.parry==guard && live.keys.attack==slash);
+        let next=live.Step(s);
+        AssertEq(game.Hash(other),game.Hash(next));
+        // Both input paths agree before the ordinary scene consumes one
+        // accepted step. The two HUD renders below must never step the cast.
+        let heroTime=hero.seconds;
+        let foeTime=foe.seconds;
+        let heroX=hero.pose.world.data.Get(tip);
+        let foeX=foe.pose.world.data.Get(tip);
+        let head=actors.trail.head;
+        actors.Observe(s,next);
+        Assert(hero.tick==next.worldTick && foe.tick==next.enemyTick);
+        Assert(hero.events==next.notifications && hero.eventAge==next.notifyAge && foe.events==0);
+        if (s.stop>0) {
+            held+=1;
+            Assert(next.worldTick==s.worldTick && next.enemyTick==s.enemyTick);
+            Assert(hero.seconds==heroTime && foe.seconds==foeTime && actors.trail.head==head);
+            Assert(hero.pose.world.data.Get(tip)==heroX && foe.pose.world.data.Get(tip)==foeX);
+        }
+        if (guard) { Assert(next.parry==6); }
+        if (slash) { Assert(next.queuedAttack>0); }
+        // Guard starts one tick earlier than BodyTrial. From the catch on,
+        // reuse its exact stop, buffer, notification and damage milestones.
+        if (tick>=154) { trial.Observe(1,next); }
+        if (tick==154) {
+            Assert(next.parries==1 && next.stop==6);
+            Assert(hero.ctrl.current==actors.parry && foe.ctrl.current==actors.deflected && actors.rebounding);
+            Assert(hero.seconds==0.06 && foe.seconds==0.06 && hero.weight==1.0 && foe.weight==1.0);
+        }
+        if (tick==161) { Assert(next.stage==4 && hero.ctrl.current==actors.riposte); }
+        if (tick==175) { Assert(next.stage==2 && hero.ctrl.current==actors.rising); }
+        if (tick==189) { Assert(next.stage==3 && hero.ctrl.current==actors.finisher); }
+        if (next.hits>s.hits) {
+            Assert(hero.weight==1.0 && actors.trail.count==6);
+            Assert(actors.trail.xyz.Get(actors.trail.Offset(0)+3)==hero.pose.world.data.Get(tip));
+        }
+        if (tick%2==0) {
+            view.DrawSession(v,scene,post,s,other,0,1000,1000,0,true,false);
+            if (tick==156) {
+                capture.RequireBackBuffer(v);
+                let shot=capture.Read(1280,720,"actions-pad",true);
+                Assert(shot.Len()>0);
+                let padCrc=capture.BackCrc(v,"actions-pad-hud");
+                view.Configure(app.controls,false);
+                view.DrawSession(v,scene,post,s,next,0,1000,1000,0,true,false);
+                Assert(padCrc!=capture.BackCrc(v,"actions-keys-hud"));
+                view.Configure(app.controls,true);
+            }
+            gui.present(v);
+        }
+        s=next;
+        tick+=1;
+    }
+    Assert(s.hp==100 && s.enemyHp==36 && s.hits==5 && s.notifications==3);
+    Assert(held==31 && hero.events==3 && hero.tick==183);
+    let hash=game.Hash(s);
+    Assert(hash==656576313);
+    Io.Println("appkit_skill synthetic 1280x720 snapshot=true swapped={swapped} ticks=214 parries={s.parries} hits={s.hits} hp={s.hp} enemy={s.enemyHp} hash={hash}");
+    Io.Println("skill_glb swapped={swapped} catch=154 riposte=161 rising=175 finisher=189 world={hero.tick} held={held} events={hero.events}");
+    source.Close();
+    Ptr.CallVoid(source.pop,pool);
+    pad.Blur();
+    app.menu.Release(v);
+    input.Release(live.keys);
+    impact.Release(v,post);
+    arena.Release(v,scene);
+    gui.shutdown(v);
+}

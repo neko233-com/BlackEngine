@@ -13,9 +13,9 @@ Set-StrictMode -Version Latest
 if (!$MuMu -or !$IsWindows) {throw 'Use -MuMu on Windows to run isolated Android installations and local GPU tests'}
 $root=Split-Path $PSScriptRoot
 . "$PSScriptRoot/wang.ps1"
-if (!$env:WANG_EXE) { $env:WANG_EXE=(Get-Item -LiteralPath "$root/../wang/target/release/wang.exe").FullName }
-$env:WANG_EXE=Get-Wang
-$compiler=(Get-FileHash -LiteralPath $env:WANG_EXE).Hash
+$priorWang=$env:WANG_EXE
+$wangPath=Get-Wang
+$compiler=(Get-FileHash -LiteralPath $wangPath).Hash
 $run=[IO.Directory]::CreateDirectory("$root/build/frame-runs/$([guid]::NewGuid().ToString('N'))").FullName
 "Frame matrix: $run"
 
@@ -34,6 +34,7 @@ function Measure-Profile([string]$Name,[string]$Prefix,[string]$Parent,[string[]
 }
 Push-Location $root
 try {
+    $env:WANG_EXE=$wangPath
     # Fail fast on missing optional browser tooling, before installing anything.
     & node --input-type=module -e "import {createRequire} from 'node:module';createRequire(new URL('./web/verify-frame-budget.mjs',import.meta.url))('playwright-core');"
     if ($LASTEXITCODE) {throw 'Expected Node 22.15+ with playwright-core available to web/ (see NODE_PATH)'}
@@ -59,4 +60,4 @@ try {
         "$($row.platform)/$($row.template) p95Ms=$($row.p95Ms) over16.67=$($row.overBudget) growthBytes=$($row.growthBytes)"
     }
     "PASS: $run/summary.json"
-} finally { Pop-Location }
+} finally { $env:WANG_EXE=$priorWang; Pop-Location }

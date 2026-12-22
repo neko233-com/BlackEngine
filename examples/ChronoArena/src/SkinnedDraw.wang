@@ -1,0 +1,251 @@
+// The GL 2.1 player uses a local bone palette per draw. Vertices keep
+// their source control-point influences across UV and normal seams.
+import gui;
+import "../../../packages/asset-library/src/FbxRig.wang" as rig;
+import "../../../packages/asset-library/src/FbxMesh.wang" as mesh;
+import "CharacterArt.wang" as assets;
+import "CharacterShader.wang" as shader;
+@Version("1")
+
+fn Gl(name:string)->ptr {
+    let address=gui.gl_proc(name);
+    if (Ptr.IsNull(address)) { Panic("Missing GL function "+name); }
+    return address;
+}
+
+fn Location(program:int64,name:string)->int64 {
+    let key=Ptr.ToCstr(name);
+    let loc=Ptr.CallI32(Gl("glGetUniformLocation"),program,key);
+    Ptr.Free(key);
+    if (loc<0) { Panic("Missing skinned material uniform "+name); }
+    return loc;
+}
+
+fn Float(p:ptr,x:float64) {
+    Ptr.StoreI32(p,Math.Float32ToBits(x as float32) as int64);
+}
+
+// Cache procedure addresses per renderer/context. Resolving GL symbols
+// inside the batch loop can dominate the cost of skinning on AppKit.
+class Layout {
+    upload:ptr; enable:ptr; position:ptr; normal:ptr; select:ptr; coords:ptr; parameter:ptr;
+}
+
+class Draw {
+    vertices:ptr; count:int64; palette:List<int32>;
+    texture:int32; normal:int32; gloss:int32;
+    flat:float64; overlay:bool; threshold:float64;
+
+    fn Upload(m:List<float64>,buffer:ptr,loc:int64,layout:Layout) {
+        var i:int32=0;
+        while (i<self.palette.Len()) {
+            let base=self.palette.Get(i)*16;
+            var r:int32=0;
+            while (r<3) {
+                let dst=Ptr.Add(buffer,(i as int64)*48+(r as int64)*16);
+                Float(dst,m.Get(base+r));
+                Float(Ptr.Add(dst,4),m.Get(base+r+4));
+                Float(Ptr.Add(dst,8),m.Get(base+r+8));
+                Float(Ptr.Add(dst,12),m.Get(base+r+12));
+                r+=1;
+            }
+            i+=1;
+        }
+        Ptr.CallVoid(layout.upload,loc,self.palette.Len()*3,buffer);
+    }
+
+    fn Arrange(layout:Layout) {
+        let enable=layout.enable;
+        Ptr.CallVoid(enable,32884);
+        Ptr.CallVoid(layout.position,3,5126,64,self.vertices);
+        Ptr.CallVoid(enable,32885);
+        Ptr.CallVoid(layout.normal,5126,64,Ptr.Add(self.vertices,12));
+        let select=layout.select;
+        let coords=layout.coords;
+        Ptr.CallVoid(select,0x84c0);
+        Ptr.CallVoid(enable,32888);
+        Ptr.CallVoid(coords,2,5126,64,Ptr.Add(self.vertices,24));
+        Ptr.CallVoid(select,0x84c1);
+        Ptr.CallVoid(enable,32888);
+        Ptr.CallVoid(coords,4,5126,64,Ptr.Add(self.vertices,32));
+        Ptr.CallVoid(select,0x84c2);
+        Ptr.CallVoid(enable,32888);
+        Ptr.CallVoid(coords,4,5126,64,Ptr.Add(self.vertices,48));
+        Ptr.CallVoid(select,0x84c0);
+    }
+}
+
+pub class Renderer {
+    draws:List<Draw>; program:gui.MeshShader; layout:Layout;
+    scratch:ptr; loc:int64; normalLoc:int64; glossLoc:int64;
+
+    pub fn Add(v:gui.Ui,art:assets.Art,part:mesh.Part,weights:rig.Mesh) {
+        let tex=art.Texture(v,part.texture);
+        var normal:int32= -1;
+        var gloss:int32= -1;
+        var flat=0.0;
+        var threshold=0.35;
+        var overlay=false;
+        let material=part.material.ToLower();
+        if (material=="body" || material=="hair") {
+            normal=art.Texture(v,material+"_01_NRM.tga");
+            gloss=art.Texture(v,material+"_01_SPEC.tga");
+        } else {
+            flat=0.65;
+            if (material.Contains("eye") || material.Contains("cheek")) {
+                flat=1.0; overlay=true; threshold=0.04;
+            }
+        }
+        var start:int32=0;
+        let n=part.points.Len();
+        Assert(n>0 && n%3==0 && n<=3000000);
+        while (start<n) {
+            let palette:List<int32> = List.New();
+            let slots:Map<int32,int32> = Map.New();
+            var end=start;
+            // A triangle references at most 12 more slots. Split only
+            // between triangles, before the uniform capacity can overflow.
+            while (end<n && palette.Len()<=60) {
+                var k:int32=0;
+                while (k<3) {
+                    let point=part.points.Get(end+k)*4;
+                    var j:int32=0;
+                    while (j<4) {
+                        let bone=weights.joints.Get(point+j);
+                        if (weights.weights.Get(point+j)>0.0 && !slots.Has(bone)) {
+                            slots.Set(bone,palette.Len());
+                            palette.Push(bone);
+                        }
+                        j+=1;
+                    }
+                    k+=1;
+                }
+                end+=3;
+            }
+            Assert(palette.Len()>0 && palette.Len()<=72);
+            let count=(end-start) as int64;
+            let data=Ptr.Alloc(count*64);
+            var i=start;
+            while (i<end) {
+                let p=Ptr.Add(data,((i-start) as int64)*64);
+                let point=part.points.Get(i)*4;
+                var j:int32=0;
+                while (j<4) {
+                    let offset=(j as int64)*4;
+                    if (j<3) {
+                        Float(Ptr.Add(p,offset),part.positions.Get(i*3+j));
+                        Float(Ptr.Add(p,12+offset),part.normals.Get(i*3+j));
+                    }
+                    if (j<2) { Float(Ptr.Add(p,24+offset),part.uv.Get(i*2+j)); }
+                    let value=weights.weights.Get(point+j);
+                    var slot:int32=0;
+                    if (value>0.0) { slot=slots.Get(weights.joints.Get(point+j)); }
+                    Float(Ptr.Add(p,32+offset),slot as float64);
+                    Float(Ptr.Add(p,48+offset),value);
+                    j+=1;
+                }
+                i+=1;
+            }
+            self.draws.Push(new Draw{vertices:data,count:count,palette:palette,texture:tex,normal:normal,gloss:gloss,
+                flat:flat,overlay:overlay,threshold:threshold});
+            start=end;
+        }
+    }
+
+    pub fn Submit(art:assets.Art,m:List<float64>,projection:ptr,x:float64,z:float64,angle:float64,scale:float64,
+                   ex:float64,ey:float64,ez:float64) {
+        Ptr.CallVoid(Gl("glPushAttrib"),0x000fffff);
+        let mode=Gl("glMatrixMode");
+        Ptr.CallVoid(mode,5889);
+        Ptr.CallVoid(Gl("glPushMatrix"));
+        Ptr.CallVoid(Gl("glLoadMatrixd"),projection);
+        Ptr.CallVoid(mode,5888);
+        Ptr.CallVoid(Gl("glPushMatrix"));
+        Ptr.CallVoid(Gl("glLoadIdentity"));
+        Ptr.CallVoid(Gl("glEnable"),2929);
+        Ptr.CallVoid(Gl("glDepthFunc"),515);
+        Ptr.CallVoid(Gl("glDisable"),2884);
+        let pass=self.program;
+        gui.begin_shader(pass,art.textures.Get(0));
+        gui.mesh_uniform(pass,"placement",x,0.0,z,scale);
+        gui.mesh_uniform(pass,"eye",ex,ey,ez,1.0);
+        Ptr.CallVoid(Gl("glUniform1i"),self.normalLoc,1);
+        Ptr.CallVoid(Gl("glUniform1i"),self.glossLoc,2);
+        let select=Gl("glActiveTexture");
+        let bind=Gl("glBindTexture");
+        // Even uniform-disabled shader branches need complete sampler units
+        // on Apple's GL driver. Bind the resident base before the first draw.
+        Ptr.CallVoid(select,0x84c1);
+        Ptr.CallVoid(bind,3553,art.textures.Get(0).image.id);
+        Ptr.CallVoid(select,0x84c2);
+        Ptr.CallVoid(bind,3553,art.textures.Get(0).image.id);
+        Ptr.CallVoid(select,0x84c0);
+        let submit=Gl("glDrawArrays");
+        var layer:int32=0;
+        while (layer<3) {
+            var cast=0.0;
+            var alpha=0.0;
+            if (layer==0) {
+                cast=1.0;
+                Ptr.CallVoid(Gl("glDepthMask"),0);
+                Ptr.CallVoid(Gl("glEnable"),3042);
+                Ptr.CallVoid(Gl("glBlendEquation"),0x8007);
+            } else if (layer==1) {
+                Ptr.CallVoid(Gl("glBlendEquation"),0x8006);
+                Ptr.CallVoid(Gl("glDisable"),3042);
+                Ptr.CallVoid(Gl("glDepthMask"),1);
+            } else {
+                alpha=1.0;
+                Ptr.CallVoid(Gl("glEnable"),3042);
+                Ptr.CallVoid(Gl("glBlendFunc"),1,771);
+                Ptr.CallVoid(Gl("glDepthMask"),0);
+            }
+            gui.mesh_uniform(pass,"facing",Math.Cos(angle),Math.Sin(angle),cast,0.0);
+            var i:int32=0;
+            while (i<self.draws.Len()) {
+                let batch=self.draws.Get(i);
+                i+=1;
+                if ((layer==2)!=batch.overlay) { continue; }
+                batch.Upload(m,self.scratch,self.loc,self.layout);
+                var mapped=0.0;
+                if (batch.normal>=0) {
+                    mapped=1.0;
+                    Ptr.CallVoid(select,0x84c1);
+                    Ptr.CallVoid(bind,3553,art.textures.Get(batch.normal).image.id);
+                    Ptr.CallVoid(select,0x84c2);
+                    Ptr.CallVoid(bind,3553,art.textures.Get(batch.gloss).image.id);
+                    Ptr.CallVoid(select,0x84c0);
+                }
+                gui.mesh_uniform(pass,"style",mapped,batch.flat,alpha,batch.threshold);
+                Ptr.CallVoid(bind,3553,art.textures.Get(batch.texture).image.id);
+                Ptr.CallVoid(self.layout.parameter,3553,10241,9987);
+                batch.Arrange(self.layout);
+                Ptr.CallVoid(submit,4,0,batch.count);
+            }
+            layer+=1;
+        }
+        gui.end_shader(pass);
+        Ptr.CallVoid(Gl("glPopMatrix"));
+        Ptr.CallVoid(mode,5889);
+        Ptr.CallVoid(Gl("glPopMatrix"));
+        Ptr.CallVoid(mode,5888);
+        Ptr.CallVoid(Gl("glPopAttrib"));
+    }
+
+    pub fn Dispose() {
+        gui.release_shader(self.program);
+        Ptr.Free(self.scratch);
+        var i:int32=0;
+        while (i<self.draws.Len()) { Ptr.Free(self.draws.Get(i).vertices); i+=1; }
+    }
+}
+
+pub fn New()->Renderer {
+    let program=gui.mesh_shader(shader.Vertex(),shader.Fragment());
+    if (program.error!="") { Panic("Skinned material "+program.error); }
+    let id=program.program.id;
+    let layout=new Layout{upload:Gl("glUniform4fv"),enable:Gl("glEnableClientState"),position:Gl("glVertexPointer"),
+        normal:Gl("glNormalPointer"),select:Gl("glClientActiveTexture"),coords:Gl("glTexCoordPointer"),parameter:Gl("glTexParameteri")};
+    return new Renderer{draws:List.New(),program:program,layout:layout,scratch:Ptr.Alloc(72*48),
+        loc:Location(id,"bones[0]"),normalLoc:Location(id,"normalMap"),glossLoc:Location(id,"glossMap")};
+}

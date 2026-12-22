@@ -4,9 +4,11 @@
 //   wang test tests\Demo3d.test.wang -j 1 --native
 
 import "../src/Demo3d.wang" as demo;
+import "../src/main.wang" as replay;
 import "../src/Anime3d.wang" as anime;
 import "../src/Frame.wang" as frame;
 import "../src/ShotCheck.wang" as shot_check;
+import "../src/Png.wang" as png;
 
 @Version("1")
 
@@ -29,14 +31,56 @@ fn TinyAnime(st: demo.State, pal: anime.AnimePalette, out: anime.AnimeOutline) -
     return new AnimeResult { img: img, stats: stt, anime: a };
 }
 
-fn PushUnique(dst: List<int64>, v: int64) {
-    var seen = false;
-    var i: int64 = 0;
-    while (i < dst.Len()) {
-        if (dst.Get(i as int32) == v) { seen = true; }
-        i += 1;
-    }
-    if (seen == false) { dst.Push(v); }
+@Test("zero or negative drive preserves the snapshot without aliasing targets")
+fn DriveEmptySnapshot() {
+    let original = demo.InitialState();
+    let input = demo.Input(1.0, 1.0, 1.0, true);
+    let zero = demo.Drive(original, 0, input, 1.0 / 60.0);
+    let negative = demo.Drive(original, -1, input, 1.0 / 60.0);
+    AssertEq(zero.px, original.px);
+    AssertEq(negative.cam_yaw, original.cam_yaw);
+    AssertEq(zero.targets.Len(), 3);
+    let target = zero.targets.Get(0);
+    target.taken = true;
+    Assert(zero.targets.Get(0).taken);
+    Assert(!original.targets.Get(0).taken && !negative.targets.Get(0).taken);
+}
+
+@Test("depth reset and covered sample counts preserve overdraw")
+fn FrameDepthAndCoverage() {
+    let img = frame.ImageNew(4, 4);
+    let stats = frame.StatsNew();
+    frame.DrawTriangle(img, 0.0,0.0,0.2, 3.0,0.0,0.2, 0.0,3.0,0.2, 0,255,0, stats);
+    let first = stats.pixels;
+    Assert(first > 0);
+    frame.DrawTriangle(img, 0.0,0.0,0.8, 3.0,0.0,0.8, 0.0,3.0,0.8, 255,0,0, stats);
+    AssertEq(stats.pixels, first * 2);
+    AssertEq(stats.triangles, 2);
+    AssertEq(stats.drawn, 2);
+    AssertEq(frame.GetPixel(img,0,0), 0x00ff00);
+    frame.ClearDepth(img);
+    AssertEq(frame.GetPixel(img,0,0), 0x00ff00);
+    frame.PlotDepth(img,0,0,0.8,255,0,0);
+    AssertEq(frame.GetPixel(img,0,0), 0xff0000);
+    frame.Clear(img,0,0,0);
+    AssertEq(frame.Nonblack(img),0);
+    frame.PlotDepth(img,0,0,0.9,0,0,255);
+    AssertEq(frame.GetPixel(img,0,0), 0x0000ff);
+}
+
+@Test("coplanar halves share one highlight and adjacent tiles remain distinct")
+fn FloorHighlightContinuity() {
+    // Mid-orbit view, 16:9. These are the projected triangle centroids
+    // of tiles 25 and 31, the two faces straddling the specular threshold.
+    let mid = demo.ScenarioStates().Get(1);
+    let img = frame.ImageNew(96, 54);
+    let result = anime.Anime3DRender(img, demo.ToAnimeScene(mid), frame.StatsNew(),
+        anime.Anime3DPalette(0), anime.Anime3DOutline(false, 1));
+    let dark = frame.GetPixel(img, 67, 35);
+    let lit = frame.GetPixel(img, 74, 41);
+    AssertEq(dark, frame.GetPixel(img, 63, 34));
+    AssertEq(lit, frame.GetPixel(img, 69, 39));
+    Assert(result.specFaces > 0 && frame.Red(lit) - frame.Red(dark) > 100);
 }
 
 @Test("Step(state, dt) is deterministic for identical input streams")
@@ -123,8 +167,8 @@ fn ShotsValid() {
         let path = "build/shots/demo3d-" + names.Get(i as int32) + ".png";
         let hd = shot_check.InspectHeader(path);
         AssertEq(hd.ok, true);
-        AssertEq(hd.w, 96);
-        AssertEq(hd.h, 72);
+        AssertEq(hd.w, replay.ShotWidth());
+        AssertEq(hd.h, replay.ShotHeight());
         Assert(hd.bytes > 57);
         AssertEq(hd.error, "");
         let name = path;
@@ -171,10 +215,14 @@ fn AnimeToonRampLevels() {
     var i: int64 = 0;
     while (i < 21) {
         let v = (i as float64) / 20.0;
-        PushUnique(bands4, anime.Anime3DToonLevel(v, cyber.levels));
-        PushUnique(shade4, anime.Anime3DShade(base, v, cyber.levels));
-        PushUnique(bands3, anime.Anime3DToonLevel(v, forest.levels));
-        PushUnique(shade3, anime.Anime3DShade(base, v, forest.levels));
+        let band4 = anime.Anime3DToonLevel(v, cyber.levels);
+        let color4 = anime.Anime3DShade(base, v, cyber.levels);
+        let band3 = anime.Anime3DToonLevel(v, forest.levels);
+        let color3 = anime.Anime3DShade(base, v, forest.levels);
+        if (!bands4.Contains(band4)) { bands4.Push(band4); }
+        if (!shade4.Contains(color4)) { shade4.Push(color4); }
+        if (!bands3.Contains(band3)) { bands3.Push(band3); }
+        if (!shade3.Contains(color3)) { shade3.Push(color3); }
         i += 1;
     }
     AssertEq(bands4.Len(), 4);
@@ -244,4 +292,29 @@ fn AnimeHitSparks() {
     AssertEq(frame.FrameHash(a.img), frame.FrameHash(b.img));
     let sp = a.anime.sparkPixels;
     Io.Println("anime_sparks px={sp}");
+}
+
+@Test
+fn DefaultOutputIsLandscape() {
+    AssertEq(replay.ShotWidth(), 1920);
+    AssertEq(replay.ShotHeight(), 1080);
+}
+
+@Test
+fn StoredRgbBufferAndTruncation() {
+    let channels: List<int64> = List.New();
+    channels.Push(0); channels.Push(0); channels.Push(0);
+    channels.Push(1); channels.Push(2); channels.Push(3);
+    let encoded = png.Encode(2,1,channels);
+    let data = Bytes.New(encoded.Len());
+    var i: int32 = 0;
+    while (i < encoded.Len()) {
+        data[i] = encoded.Get(i) as int32;
+        i += 1;
+    }
+    let info = shot_check.InspectData("buffer",data);
+    Assert(info.ok && info.w == 2 && info.h == 1 && info.nonblack == 1);
+    data[39] = 0;
+    Assert(!shot_check.InspectData("buffer",data).ok);
+    Assert(!shot_check.InspectData("buffer",Bytes.New(7)).ok);
 }

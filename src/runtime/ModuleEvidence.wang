@@ -1,0 +1,189 @@
+// Bind a local build-lib sidecar to its actual WBC image. Neither a matching
+// digest nor a compatible inventory authenticates a publisher or installs code.
+import "WbcModules.wang" as wbc;
+import jsonwire;
+@Version("1")
+
+pub class Evidence {
+    ok:bool;
+    error:string;
+    report:wbc.Report;
+    packageName:string;
+    version:string;
+    complete:bool;
+    blocked:string;
+}
+
+// Index only direct object members. The scanner rejects malformed JSON;
+// decoded keys also reject duplicate aliases such as "image" and "\u0069mage".
+class Fields {
+    doc:jsonwire.Scan;
+    values:Map<string,int32>;
+
+    fn Decode(at:int32)->string {
+        let t=self.doc.tokens.Get(at);
+        let value=jsonwire.decode_string_window(self.doc.data,t.start,t.end-t.start,4096,4096);
+        if (!value.ok) { return ""; }
+        return value.data.AsString();
+    }
+
+    fn Index()->bool {
+        if (!self.doc.ok || self.doc.tokens.Len()==0 || self.doc.tokens.Get(0).kind!="object_start") {
+            return false;
+        }
+        let stack:List<int32> = List.New();
+        var i:int32=0;
+        while (i<self.doc.tokens.Len()) {
+            let kind=self.doc.tokens.Get(i).kind;
+            if (kind=="object_start" || kind=="array_start") { stack.Push(i); }
+            else if (kind=="object_end" || kind=="array_end") { stack.Pop(); }
+            else if (kind=="key") {
+                let name=self.Decode(i);
+                if (name=="") { return false; }
+                let key=ToString(stack.Get(stack.Len()-1))+"|"+name;
+                if (self.values.Has(key)) { return false; }
+                self.values.Set(key,i+2);
+            }
+            i+=1;
+        }
+        return true;
+    }
+
+    fn Field(parent:int32,key:string)->int32 {
+        return self.values.GetOr(ToString(parent)+"|"+key,-1);
+    }
+
+    fn Text(parent:int32,key:string)->string {
+        let at=self.Field(parent,key);
+        if (at<0 || self.doc.tokens.Get(at).kind!="string") { return ""; }
+        return self.Decode(at);
+    }
+
+    fn Count(parent:int32,key:string)->int64 {
+        let at=self.Field(parent,key);
+        if (at<0) { return -1; }
+        let t=self.doc.tokens.Get(at);
+        if (t.kind!="number" || t.end-t.start>10) { return -1; }
+        let value=jsonwire.read_i64_window(self.doc.data,t.start,t.end-t.start);
+        if (!value.ok || value.value<0) { return -1; }
+        return value.value;
+    }
+
+    fn Is(parent:int32,key:string,kind:string)->bool {
+        let at=self.Field(parent,key);
+        return at>=0 && self.doc.tokens.Get(at).kind==kind;
+    }
+
+    fn Bool(parent:int32,key:string,value:bool)->bool {
+        if (value) { return self.Is(parent,key,"true"); }
+        return self.Is(parent,key,"false");
+    }
+
+    fn Verify(report:wbc.Report,size:int32)->string {
+        if (self.Text(0,"format")!="wang-pack/1" || self.Text(0,"archive")!="wanglib/1" ||
+            self.Count(0,"archive_format")!=1 || self.Text(0,"runtime")!="wbc/1" ||
+            self.Text(0,"mode")!="lib" || self.Text(0,"compiler_version")=="") {
+            return "pack_format";
+        }
+        let name=self.Text(0,"package");
+        let version=self.Text(0,"package_version");
+        if (name=="" || name.Trim()!=name || version=="" || version.Trim()!=version) {
+            return "pack_identity";
+        }
+        if (self.Text(0,"target")!="wanglib-"+report.target) { return "pack_target"; }
+        let image=self.Field(0,"image");
+        if (self.Count(image,"bytes")!=size || self.Text(image,"sha256")!=report.sha256) {
+            return "pack_image";
+        }
+        let entry=self.Count(0,"entry_module");
+        if (self.Count(0,"source_files")!=report.modules.Len() || entry<0 ||
+            entry>=report.modules.Len() || report.modules.Get(entry as int32)!=report.entry) {
+            return "pack_modules";
+        }
+        let stats=self.Field(0,"stats");
+        let run=self.Field(0,"execution");
+        let methods=self.Count(run,"wbc_methods");
+        let missing=self.Count(run,"unresolved_methods");
+        let skipped=self.Count(run,"skipped_functions");
+        // Interface declarations have no code and do not count toward
+        // either sidecar total. All other missing slots remain unresolved.
+        var lowered=report.methods;
+        if (report.globalInit) { lowered-=1; }
+        if (methods!=lowered || missing!=report.unresolved || skipped<0 ||
+            self.Count(stats,"lowered")!=methods || self.Count(stats,"aot_only")!=missing ||
+            self.Count(stats,"skipped")!=skipped) { return "pack_counts"; }
+        let full=methods>0 && missing==0 && skipped==0;
+        if (!self.Bool(run,"wbc_complete",full) || !self.Bool(run,"native_slab_present",report.nativeSlab) ||
+            !self.Bool(run,"apple_pure_interpreter_required",report.target=="ios") ||
+            !self.Bool(run,"hot_update_native_allowed",false)) { return "pack_execution"; }
+        let mode=self.Text(run,"requested");
+        // build-lib labels even pure WBC archives hybrid-aot-wbc. This check
+        // concerns available contents, not the download execution mode.
+        if (mode!="wbc" && mode!="hybrid-aot-wbc") { return "pack_mode"; }
+        return "";
+    }
+
+    fn Block(report:wbc.Report)->string {
+        if (report.nativeSlab) { return "native_slab"; }
+        if (report.source) { return "source_section"; }
+        if (report.unresolved!=0) { return "unresolved_methods"; }
+        let run=self.Field(0,"execution");
+        if (self.Count(run,"skipped_functions")!=0) { return "skipped_functions"; }
+        if (self.Count(run,"wbc_methods")==0) { return "empty_wbc"; }
+        return "";
+    }
+}
+
+pub fn Read(data:bytes,pack:string)->Evidence {
+    let report=wbc.Inspect(data);
+    let result=new Evidence {ok:false,error:report.error,report:report,packageName:"",
+        version:"",complete:false,blocked:""};
+    if (!report.ok) { return result; }
+    result.error="pack_json";
+    if (pack.Len()>1048576) { return result; }
+    let raw=pack.AsBytes();
+    let fields=new Fields {doc:jsonwire.scan_window(raw,0,raw.Len(),1048576,32,65536),values:Map.New()};
+    if (!fields.Index()) { return result; }
+    result.error=fields.Verify(report,data.Len());
+    if (result.error!="") { return result; }
+    result.packageName=fields.Text(0,"package");
+    result.version=fields.Text(0,"package_version");
+    result.blocked=fields.Block(report);
+    result.complete=result.blocked=="";
+    result.ok=true;
+    return result;
+}
+
+fn SameModules(a:List<string>,b:List<string>)->bool {
+    if (a.Len()!=b.Len()) { return false; }
+    let names:Map<string,bool> = Map.New();
+    var i:int32=0;
+    while (i<a.Len()) { names.Set(a.Get(i),true); i+=1; }
+    i=0;
+    while (i<b.Len()) {
+        if (!names.GetOr(b.Get(i),false)) { return false; }
+        names.Set(b.Get(i),false);
+        i+=1;
+    }
+    return true;
+}
+
+// Inputs must come from Read. Version ordering, target platform policy,
+// publisher authentication and rollback protection belong to the caller.
+pub fn Compatible(base:Evidence,candidate:Evidence)->string {
+    if (!base.ok || !base.report.ok) { return "base_invalid"; }
+    if (!candidate.ok || !candidate.report.ok) { return "candidate_invalid"; }
+    if (!base.complete) { return "base_blocked:"+base.blocked; }
+    if (!candidate.complete) { return "candidate_blocked:"+candidate.blocked; }
+    if (base.packageName!=candidate.packageName) { return "package_changed"; }
+    let a=base.report;
+    let b=candidate.report;
+    if (a.target!=b.target) { return "target_changed"; }
+    if (a.abi!=b.abi) { return "abi_changed"; }
+    if (a.entry!=b.entry) { return "entry_changed"; }
+    if (!SameModules(a.modules,b.modules)) { return "modules_changed"; }
+    if (a.declarations!=b.declarations) { return "declarations_changed"; }
+    if (a.metadataHash!=b.metadataHash) { return "metadata_changed"; }
+    if (a.globalsHash!=b.globalsHash) { return "globals_changed"; }
+    return "";
+}

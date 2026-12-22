@@ -18,11 +18,41 @@ pub class AsmDef {
     platforms: List<string>;   // include 平台；空 = 全部
     exclude_platforms: List<string>; // exclude 平台；优先于 include
     allow_unsafe: bool;        // 纯文档字段：本引擎无 unsafe，记录但不改行为
-    test_assembly: bool;       // 测试程序集标记；裁剪时无特殊语义
+    test_assembly: bool;       // Prune 仅做可达性检查，ModuleStrip 排除测试程序集
+
+    fn AddRef(name: string) {
+        if (!Contains(self.references,name)) { self.references.Push(name); }
+    }
+
+    fn AddOptional(name: string) {
+        if (!Contains(self.optional_refs,name)) { self.optional_refs.Push(name); }
+    }
+
+    fn AddConstraint(expr: string) {
+        if (!Contains(self.define_constraints,expr)) { self.define_constraints.Push(expr); }
+    }
+
+    fn ApplyField(section: string, key: string, value: string) {
+        if (section == "platforms") {
+            if (key == "include") { self.platforms = SplitCsv(value); return; }
+            if (key == "exclude") { self.exclude_platforms = SplitCsv(value); return; }
+            return;
+        }
+        if (section.Len() > 0) { return; }
+        if (key == "name") { self.name = value; return; }
+        if (key == "root") { self.root = value; return; }
+        if (key == "references") { self.references = SplitCsv(value); return; }
+        if (key == "optionalReferences") { self.optional_refs = SplitCsv(value); return; }
+        if (key == "defineConstraints") { self.define_constraints = SplitCsv(value); return; }
+        if (key == "allowUnsafe") { self.allow_unsafe = BoolOf(value); return; }
+        if (key == "testAssembly") { self.test_assembly = BoolOf(value); return; }
+    }
 }
 
 pub class AsmGraph {
     defs: List<AsmDef>;        // 注册序；所有输出按此顺序，确定性
+
+    fn Append(d: AsmDef) { self.defs.Push(Snapshot(d)); }
 }
 
 pub class ResolveResult {
@@ -59,8 +89,22 @@ fn Contains(xs: List<string>, s: string) -> bool {
     return false;
 }
 
-fn PushUnique(xs: List<string>, s: string) {
-    if (Contains(xs, s) == false) { xs.Push(s); }
+fn CopyNames(xs: List<string>) -> List<string> {
+    let copy:List<string> = List.New();
+    var i:int32=0;
+    while (i<xs.Len()) { copy.Push(xs.Get(i)); i+=1; }
+    return copy;
+}
+
+// Register and DefAt cross an ownership boundary. Copy each list, without
+// serializing the original spelling or normalizing any of its entries.
+fn Snapshot(d: AsmDef) -> AsmDef {
+    return new AsmDef {
+        name:d.name,root:d.root,allow_unsafe:d.allow_unsafe,test_assembly:d.test_assembly,
+        references:CopyNames(d.references),optional_refs:CopyNames(d.optional_refs),
+        define_constraints:CopyNames(d.define_constraints),platforms:CopyNames(d.platforms),
+        exclude_platforms:CopyNames(d.exclude_platforms)
+    };
 }
 
 fn ListEq(a: List<string>, b: List<string>) -> bool {
@@ -162,34 +206,18 @@ pub fn DefEq(a: AsmDef, b: AsmDef) -> bool {
 }
 
 pub fn DefAddRef(d: AsmDef, name: string) {
-    PushUnique(d.references, name);
+    d.AddRef(name);
 }
 
 pub fn DefAddOptionalRef(d: AsmDef, name: string) {
-    PushUnique(d.optional_refs, name);
+    d.AddOptional(name);
 }
 
 pub fn DefAddConstraint(d: AsmDef, expr: string) {
-    PushUnique(d.define_constraints, expr);
+    d.AddConstraint(expr);
 }
 
 // ---- parse / serialize --------------------------------------------------------
-
-fn ApplyField(d: AsmDef, section: string, key: string, value: string) {
-    if (section == "platforms") {
-        if (key == "include") { d.platforms = SplitCsv(value); return; }
-        if (key == "exclude") { d.exclude_platforms = SplitCsv(value); return; }
-        return;
-    }
-    if (section.Len() > 0) { return; } // 未知段：忽略，不静默改字段
-    if (key == "name") { d.name = value; return; }
-    if (key == "root") { d.root = value; return; }
-    if (key == "references") { d.references = SplitCsv(value); return; }
-    if (key == "optionalReferences") { d.optional_refs = SplitCsv(value); return; }
-    if (key == "defineConstraints") { d.define_constraints = SplitCsv(value); return; }
-    if (key == "allowUnsafe") { d.allow_unsafe = BoolOf(value); return; }
-    if (key == "testAssembly") { d.test_assembly = BoolOf(value); return; }
-}
 
 /// 从确定性文本子集解析 .asmdef。整行/行内 # 为注释；空行跳过；
 /// [section] 切段；key: value；列表用逗号。未知键/段忽略。
@@ -212,7 +240,7 @@ pub fn ParseAsmdef(text: string) -> AsmDef {
         if (colon <= 0) { i += 1; continue; }
         let key = line.Substr(0, colon).Trim();
         let value = line.Substr(colon + 1, line.Len() - colon - 1).Trim();
-        ApplyField(d, section, key, value);
+        d.ApplyField(section, key, value);
         i += 1;
     }
     return d;
@@ -254,7 +282,7 @@ pub fn Register(g: AsmGraph, d: AsmDef) -> string {
     if (Find(g, d.name) >= 0) {
         return "duplicate asmdef name: `" + d.name + "`";
     }
-    g.defs.Push(d);
+    g.Append(d);
     return "";
 }
 
@@ -268,7 +296,7 @@ pub fn DefCount(g: AsmGraph) -> int64 {
 }
 
 pub fn DefAt(g: AsmGraph, i: int64) -> AsmDef {
-    return g.defs.Get(i as int32);
+    return Snapshot(g.defs.Get(i as int32));
 }
 
 pub fn DefNames(g: AsmGraph) -> List<string> {
@@ -291,34 +319,39 @@ fn ChildAt(d: AsmDef, i: int64) -> string {
 }
 
 /// 迭代 DFS 找环（不递归，AOT 安全）。color: 0 未访问 / 1 在栈 / 2 完成。
-fn DfsCycle(g: AsmGraph, start: int64, color: List<int64>, errs: List<string>) {
-    var nodes: List<int64> = List.New();
-    var cursors: List<int64> = List.New();
-    nodes.Push(start);
-    cursors.Push(0);
-    color.Set(start as int32, 1);
-    while (nodes.Len() > 0) {
-        let top = nodes.Len() - 1;
-        let node = nodes.Get(top as int32);
-        let cur = cursors.Get(top as int32);
-        let d = g.defs.Get(node as int32);
-        if (cur >= ChildCount(d)) {
-            color.Set(node as int32, 2);
-            nodes.Pop();
-            cursors.Pop();
-            continue;
-        }
-        cursors.Set(top as int32, cur + 1);
-        let name = ChildAt(d, cur);
-        let ti = Find(g, name);
-        if (ti < 0) { continue; } // 缺失引用由 resolve 单独报，不在此重复
-        let tc = color.Get(ti as int32);
-        if (tc == 1) {
-            errs.Push("cycle detected: `" + d.name + "` -> `" + name + "`");
-        } else if (tc == 0) {
-            color.Set(ti as int32, 1);
-            nodes.Push(ti);
-            cursors.Push(0);
+class CycleSearch {
+    color: List<int64>;
+    errors: List<string>;
+
+    fn DfsCycle(g: AsmGraph, start: int64) {
+        var nodes: List<int64> = List.New();
+        var cursors: List<int64> = List.New();
+        nodes.Push(start);
+        cursors.Push(0);
+        self.color.Set(start as int32, 1);
+        while (nodes.Len() > 0) {
+            let top = nodes.Len() - 1;
+            let node = nodes.Get(top as int32);
+            let cur = cursors.Get(top as int32);
+            let d = g.defs.Get(node as int32);
+            if (cur >= ChildCount(d)) {
+                self.color.Set(node as int32, 2);
+                nodes.Pop();
+                cursors.Pop();
+                continue;
+            }
+            cursors.Set(top as int32, cur + 1);
+            let name = ChildAt(d, cur);
+            let ti = Find(g, name);
+            if (ti < 0) { continue; } // 缺失引用由 resolve 单独报，不在此重复
+            let tc = self.color.Get(ti as int32);
+            if (tc == 1) {
+                self.errors.Push("cycle detected: `" + d.name + "` -> `" + name + "`");
+            } else if (tc == 0) {
+                self.color.Set(ti as int32, 1);
+                nodes.Push(ti);
+                cursors.Push(0);
+            }
         }
     }
 }
@@ -346,12 +379,13 @@ pub fn Resolve(g: AsmGraph) -> ResolveResult {
         color.Push(0);
         i += 1;
     }
+    let search=new CycleSearch {color:color,errors:errs};
     i = 0;
     while (i < g.defs.Len()) {
-        if (color.Get(i as int32) == 0) { DfsCycle(g, i, color, errs); }
+        if (search.color.Get(i as int32) == 0) { search.DfsCycle(g,i); }
         i += 1;
     }
-    return new ResolveResult { ok: errs.Len() == 0, errors: errs };
+    return new ResolveResult { ok: search.errors.Len() == 0, errors: search.errors };
 }
 
 /// 平台匹配：exclude 命中即拒绝；include 非空且未命中即拒绝；include 空 = 全部。
@@ -402,51 +436,55 @@ pub fn Validate(g: AsmGraph, platform: string, defines: List<string>) -> Validat
 }
 // ---- reachability / pruning ---------------------------------------------------
 
-fn TryEnqueue(g: AsmGraph, name: string, disabled: List<string>, mark: List<int64>, queue: List<int64>) {
-    if (Contains(disabled, name)) { return; } // 手动禁用优先于引用
-    let idx = Find(g, name);
-    if (idx < 0) { return; } // 缺失引用由 validate 拒绝；这里跳过
-    if (mark.Get(idx as int32) != 0) { return; }
-    mark.Set(idx as int32, 1);
-    queue.Push(idx);
+class Reachable {
+    mark: List<int64>;
+    queue: List<int64>;
+
+    fn TryEnqueue(g: AsmGraph, name: string, disabled: List<string>) {
+        if (Contains(disabled, name)) { return; } // 手动禁用优先于引用
+        let idx = Find(g, name);
+        if (idx < 0) { return; } // 缺失引用由 validate 拒绝；这里跳过
+        if (self.mark.Get(idx as int32) != 0) { return; }
+        self.mark.Set(idx as int32, 1);
+        self.queue.Push(idx);
+    }
 }
 
 /// BFS 可达性：入口集合 -> retained；其余 excluded。
 /// disabled 命中即 excluded 且不展开其依赖；retained/excluded 按注册序输出。
 pub fn Prune(g: AsmGraph, entries: List<string>, disabled: List<string>) -> PruneResult {
     let n = g.defs.Len();
-    var mark: List<int64> = List.New();
-    var queue: List<int64> = List.New();
+    let reach=new Reachable {mark:List.New(),queue:List.New()};
     var i: int64 = 0;
     while (i < n) {
-        mark.Push(0);
+        reach.mark.Push(0);
         i += 1;
     }
     var hits: List<string> = List.New();
     i = 0;
     while (i < disabled.Len()) {
         let nm = disabled.Get(i as int32);
-        if (Find(g, nm) >= 0) { PushUnique(hits, nm); }
+        if (Find(g, nm) >= 0 && !Contains(hits,nm)) { hits.Push(nm); }
         i += 1;
     }
     i = 0;
     while (i < entries.Len()) {
-        TryEnqueue(g, entries.Get(i as int32), disabled, mark, queue);
+        reach.TryEnqueue(g,entries.Get(i as int32),disabled);
         i += 1;
     }
     var head: int64 = 0;
-    while (head < queue.Len()) {
-        let idx = queue.Get(head as int32);
+    while (head < reach.queue.Len()) {
+        let idx = reach.queue.Get(head as int32);
         head += 1;
         let d = g.defs.Get(idx as int32);
         var j: int64 = 0;
         while (j < d.references.Len()) {
-            TryEnqueue(g, d.references.Get(j as int32), disabled, mark, queue);
+            reach.TryEnqueue(g,d.references.Get(j as int32),disabled);
             j += 1;
         }
         j = 0;
         while (j < d.optional_refs.Len()) {
-            TryEnqueue(g, d.optional_refs.Get(j as int32), disabled, mark, queue);
+            reach.TryEnqueue(g,d.optional_refs.Get(j as int32),disabled);
             j += 1;
         }
     }
@@ -455,7 +493,7 @@ pub fn Prune(g: AsmGraph, entries: List<string>, disabled: List<string>) -> Prun
     i = 0;
     while (i < n) {
         let nm = g.defs.Get(i as int32).name;
-        if (mark.Get(i as int32) == 1) {
+        if (reach.mark.Get(i as int32) == 1) {
             retained.Push(nm);
         } else {
             excluded.Push(nm);

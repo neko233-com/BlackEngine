@@ -45,25 +45,6 @@ if ($Repos) {
     if (!$selected.Count) { throw 'No demo repositories selected' }
 }
 
-function Resolve-WangPath {
-    if ($Wang) {
-        if (!(Test-Path -LiteralPath $Wang -PathType Leaf)) { throw "Wang CLI not found: $Wang" }
-        return (Get-Item -LiteralPath $Wang).FullName
-    }
-    if ($env:WANG_EXE -and (Test-Path -LiteralPath $env:WANG_EXE -PathType Leaf)) {
-        return (Get-Item -LiteralPath $env:WANG_EXE).FullName
-    }
-    $sibling = Join-Path (Split-Path $engine -Parent) 'wang'
-    $suffix = if ($IsWindows) { '.exe' } else { '' }
-    foreach ($relative in @("target/release/wang$suffix", "target/debug/wang$suffix")) {
-        $candidate = Join-Path $sibling $relative
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return (Get-Item -LiteralPath $candidate).FullName }
-    }
-    $command = Get-Command wang -ErrorAction SilentlyContinue
-    if ($command) { return $command.Source }
-    throw 'Missing Wang CLI: pass -Wang <path>, set WANG_EXE, or build ../wang'
-}
-
 function Invoke-Git([string[]]$GitArgs, [string]$WorkingLabel) {
     & git @GitArgs
     if ($LASTEXITCODE -ne 0) { throw "git failed for $WorkingLabel (exit $LASTEXITCODE)" }
@@ -111,8 +92,7 @@ if ($Action -eq 'Pull') {
     return
 }
 
-if ($Action -eq 'Check') {
-    $wangPath = Resolve-WangPath
+function Invoke-DemoChecks([string]$WangPath) {
     $summary = @()
     $failed = 0
     foreach ($repo in $selected) {
@@ -128,15 +108,13 @@ if ($Action -eq 'Check') {
             } else {
                 Push-Location -LiteralPath $dir
                 try {
-                    & $wangPath check src/main.wang | Out-Host
-                    if ($LASTEXITCODE -ne 0) { throw "wang check failed (exit $LASTEXITCODE)" }
+                    Invoke-BeProcess $WangPath @('check','src/main.wang') 120 -SlotWaitSeconds 30 | Out-Host
                     $checked = 1
                     if ($Test) {
                         foreach ($file in @(Get-ChildItem -LiteralPath (Join-Path $dir 'tests') -Filter '*.test.wang' -File -ErrorAction SilentlyContinue | Sort-Object Name)) {
                             $testArgs = @('test', "tests/$($file.Name)", '-j', '1')
                             if ($Native) { $testArgs += '--native' }
-                            & $wangPath @testArgs | Out-Host
-                            if ($LASTEXITCODE -ne 0) { throw "wang test failed: $($file.Name) (exit $LASTEXITCODE)" }
+                            Invoke-BeProcess $WangPath $testArgs 300 -SlotWaitSeconds 30 | Out-Host
                             $checked += 1
                         }
                     }
@@ -155,7 +133,7 @@ if ($Action -eq 'Check') {
     return
 }
 
-if ($Action -eq 'Export') {
+function Invoke-DemoExports {
     $stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
     $summary = @()
     $failed = 0
@@ -192,4 +170,16 @@ if ($Action -eq 'Export') {
     $summary
     if ($failed) { throw "Demo export failed: $failed platform(s)" }
     return
+}
+
+. "$PSScriptRoot/wang.ps1"
+$priorWang=$env:WANG_EXE
+try {
+    $compiler=Get-Wang -WangExe $Wang
+    # Downstream template and export scripts select through Get-Wang too.
+    if ($Wang -and !(Get-BeInstalledBundle)) { $env:WANG_EXE=$compiler }
+    if ($Action -eq 'Check') { Invoke-DemoChecks $compiler }
+    else { Invoke-DemoExports }
+} finally {
+    $env:WANG_EXE=$priorWang
 }

@@ -2,9 +2,9 @@
 //
 // Pure Wang cannot call an arbitrary native code address, so DirectNative /
 // ToNative WyABI entries are routed through a host-provided `NativeCallout`
-// (implemented by the embedding host or a test double). The CLI and Player
-// startup call `AutoLoadFromEnv()` so a sidecar `.whm` metadata file and a
-// gameplay `.wanglib` archive are installed through the real runtime entry.
+// (implemented by the embedding host or a test double). Only the explicit
+// Agent CLI migration diagnostic opts into old .whm and .wanglib sidecars.
+// Player startup never probes the environment or CWD for these files.
 
 import "WanglibRuntime.wang" as rt;
 import "../../packages/wanglib/src/AotEntry.wang" as aot;
@@ -47,7 +47,13 @@ pub class HostNativeEntry implements rt.NativeEntry {
     }
 }
 
+// A concrete binding lets the host retain an interface across later dispatches.
+class CalloutBinding {
+    target: NativeCallout;
+}
+
 pub class HostState {
+    binding: Rc<CalloutBinding>;
     runtime: rt.WanglibRuntime;
     hot_state: rt.WanglibHotState;
     callout: NativeCallout;
@@ -57,10 +63,86 @@ pub class HostState {
     lib_loaded: bool;
     native_bound: int64;
     error: string;
+
+    fn Reset() {
+        rt.CloseRuntime(self.runtime);
+        self.hot_state = rt.HotStateNew();
+        self.whm_path = "";
+        self.lib_path = "";
+        self.whm_loaded = false;
+        self.lib_loaded = false;
+        self.native_bound = 0;
+        self.error = "";
+    }
+
+    fn BindNatives() -> int64 {
+        var bound: int64 = 0;
+        var i: int64 = 0;
+        while (i < self.runtime.aot_entries.Len()) {
+            let e = self.runtime.aot_entries.Get(i as int32);
+            if (e.trampoline != aot.TRAMP_TO_INTERPRETER) {
+                let entry = new HostNativeEntry {
+                    aot_handle: e.handle, generation: e.generation,
+                    trampoline: e.trampoline, entry_offset: e.entry_offset,
+                    callout: self.callout,
+                };
+                let b = rt.BindAotNativeEntry(self.runtime, e.handle, entry);
+                if (b.ok) {
+                    bound += 1;
+                } else {
+                    self.error = b.error;
+                    return bound;
+                }
+            }
+            i += 1;
+        }
+        return bound;
+    }
+
+    fn SetCallout(callout: NativeCallout) -> int64 {
+        self.binding = Rc.New(new CalloutBinding { target: callout });
+        self.callout = self.binding.Get().target;
+        self.native_bound = self.BindNatives();
+        return self.native_bound;
+    }
+
+    fn ReadWhm(path: string) -> bool {
+        let bytes = ReadBytes(path);
+        if (bytes.Len() == 0) {
+            self.error = "whm not found or empty: " + path;
+            return false;
+        }
+        let res = rt.HotInstallMetadata(self.hot_state, self.runtime, bytes);
+        if (!res.ok) {
+            self.error = res.error;
+            return false;
+        }
+        self.whm_path = path;
+        self.whm_loaded = true;
+        self.native_bound = self.BindNatives();
+        return true;
+    }
+
+    fn ReadLib(path: string) -> bool {
+        let bytes = ReadBytes(path);
+        if (bytes.Len() == 0) {
+            self.error = "wanglib not found or empty: " + path;
+            return false;
+        }
+        let res = rt.HotInstall(self.hot_state, self.runtime, bytes);
+        if (!res.ok) {
+            self.error = res.error;
+            return false;
+        }
+        self.lib_path = path;
+        self.lib_loaded = true;
+        return true;
+    }
 }
 
 pub fn HostNew() -> HostState {
-    return new HostState {
+    let h = new HostState {
+        binding: Rc.New(new CalloutBinding { target: new FailNativeCallout {} }),
         runtime: rt.NewRuntime(),
         hot_state: rt.HotStateNew(),
         callout: new FailNativeCallout {},
@@ -71,19 +153,14 @@ pub fn HostNew() -> HostState {
         native_bound: 0,
         error: "",
     };
+    h.callout = h.binding.Get().target;
+    return h;
 }
 
 // Clear runtime/hot state before an explicit fresh load (CLI `wanglib whm` /
 // `wanglib lib`). Auto-load starts from HostNew and does not need this.
 pub fn HostReset(h: HostState) {
-    rt.CloseRuntime(h.runtime);
-    h.hot_state = rt.HotStateNew();
-    h.whm_path = "";
-    h.lib_path = "";
-    h.whm_loaded = false;
-    h.lib_loaded = false;
-    h.native_bound = 0;
-    h.error = "";
+    h.Reset();
 }
 
 fn ReadBytes(path: string) -> List<int64> {
@@ -99,69 +176,18 @@ fn ReadBytes(path: string) -> List<int64> {
     return out;
 }
 
-fn BindHostNatives(h: HostState) -> int64 {
-    var bound: int64 = 0;
-    var i: int64 = 0;
-    while (i < h.runtime.aot_entries.Len()) {
-        let e = h.runtime.aot_entries.Get(i as int32);
-        if (e.trampoline != aot.TRAMP_TO_INTERPRETER) {
-            let entry = new HostNativeEntry {
-                aot_handle: e.handle, generation: e.generation,
-                trampoline: e.trampoline, entry_offset: e.entry_offset,
-                callout: h.callout,
-            };
-            let b = rt.BindAotNativeEntry(h.runtime, e.handle, entry);
-            if (b.ok) {
-                bound += 1;
-            } else {
-                h.error = b.error;
-                return bound;
-            }
-        }
-        i += 1;
-    }
-    return bound;
-}
-
 // Replace the host callout and rebind all auto-loaded DirectNative/ToNative
 // entries so InvokeAot reaches the new host callback.
 pub fn HostSetCallout(h: HostState, callout: NativeCallout) -> int64 {
-    h.callout = callout;
-    h.native_bound = BindHostNatives(h);
-    return h.native_bound;
+    return h.SetCallout(callout);
 }
 
 pub fn LoadWhm(h: HostState, path: string) -> bool {
-    let bytes = ReadBytes(path);
-    if (bytes.Len() == 0) {
-        h.error = "whm not found or empty: " + path;
-        return false;
-    }
-    let res = rt.HotInstallMetadata(h.hot_state, h.runtime, bytes);
-    if (!res.ok) {
-        h.error = res.error;
-        return false;
-    }
-    h.whm_path = path;
-    h.whm_loaded = true;
-    h.native_bound = BindHostNatives(h);
-    return true;
+    return h.ReadWhm(path);
 }
 
 pub fn LoadLib(h: HostState, path: string) -> bool {
-    let bytes = ReadBytes(path);
-    if (bytes.Len() == 0) {
-        h.error = "wanglib not found or empty: " + path;
-        return false;
-    }
-    let res = rt.HotInstall(h.hot_state, h.runtime, bytes);
-    if (!res.ok) {
-        h.error = res.error;
-        return false;
-    }
-    h.lib_path = path;
-    h.lib_loaded = true;
-    return true;
+    return h.ReadLib(path);
 }
 
 fn ProbeEnvOrFile(env_name: string, fixed: List<string>) -> string {
@@ -183,7 +209,7 @@ fn ProbeEnvOrFile(env_name: string, fixed: List<string>) -> string {
     return "";
 }
 
-// Startup auto-load for the engine CLI and Player. Resolution order:
+// Legacy CLI diagnostic lookup order:
 //   1. explicit env path (`BE_WHM`, `BE_WANGLIB`), missing path reported;
 //   2. fixed sidecar names next to the working directory / package:
 //      `.whm`: blackengine.whm, Player.whm, AgentCli.whm, build/blackengine.whm

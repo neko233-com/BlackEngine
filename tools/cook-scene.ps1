@@ -56,9 +56,52 @@ try {
     } finally { $stream.Dispose() }
     if ($deps.Count) {
         $doc.nodes = $allNodes
-        $doc.digests = $digests
-        $errors = $doc | ConvertTo-Json -Compress -Depth 8 | & node "$PSScriptRoot/model-import.mjs" $root $tmp 2>&1
-        if ($LASTEXITCODE) {
+        $modelRoot = $root
+        $modelStage = $null
+        try {
+            if ($deps -imatch '\.pm[dx]\z') {
+                # Keep the project GUID, .meta and dependency digests on the
+                # source. Only the private, world-space cook uses derived GLBs.
+                . "$PSScriptRoot/gltf-tool.ps1"
+                $converter=Get-GltfInspectTool -Mmd
+                $modelStage=New-BeRunCache
+                $modelRoot=$modelStage.FullName
+                $paths=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+                $derived=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
+                foreach ($source in $deps) {
+                    $relative=[IO.Path]::GetRelativePath($root,$source).Replace('\','/')
+                    $modelName="mesh-$($paths.Count).glb"
+                    $paths.Add($relative,$modelName)
+                    $output=Join-Path $modelRoot $modelName
+                    $digest=$digests[$relative]
+                    if ($source -imatch '\.pm[dx]\z') {
+                        $reason=''
+                        try {
+                            $digest=Invoke-BeProcess $converter @($source,'--static-glb',$digest,$output) 60 -SlotWaitSeconds 30 | ForEach-Object {
+                                if (!$reason -and $_ -match 'Invalid MMD: (.+)$') { $reason=$Matches[1] }
+                                $_
+                            }
+                        } catch {
+                            if (!$reason) { $reason=$_.Exception.Message }
+                            throw "Static MMD import rejected ($relative): $reason"
+                        }
+                        if ($digest -isnot [string] -or $digest -cnotmatch '^[0-9a-f]{64}$') { throw "Invalid static MMD conversion ($relative)" }
+                    } else {
+                        [IO.File]::Copy($source,$output)
+                    }
+                    $derived.Add($modelName,$digest)
+                }
+                foreach ($node in $doc.nodes) {
+                    if ($node.Contains('meshIndex')) { $node.mesh=$paths[$node.mesh] }
+                }
+                $doc.digests=$derived
+            } else { $doc.digests=$digests }
+            $errors = $doc | ConvertTo-Json -Compress -Depth 8 | & node "$PSScriptRoot/model-import.mjs" $modelRoot $tmp 2>&1
+            $modelExit=$LASTEXITCODE
+        } finally {
+            if ($modelStage) { Close-BeRunCache $modelStage }
+        }
+        if ($modelExit) {
             $reason = $errors | Where-Object { "$_" -match '^Error: GLB:' } | Select-Object -First 1
             if (!$reason) { $reason = $errors | Select-Object -First 1 }
             throw "GLB import failed: $reason"

@@ -1,4 +1,4 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # Pure plans and in-memory WiX XML only. No compiler, archive, installer or stage.
 param([switch]$Source)
 $ErrorActionPreference='Stop'
@@ -20,6 +20,32 @@ function Read-BeTestPlan([hashtable]$Options) {
 $zip=Read-BeTestPlan @{}
 $off=Read-BeTestPlan @{Msi=$false}
 $msi=Read-BeTestPlan @{Msi=$true}
+function Assert-BeFullSelection($Release,[bool]$Model,[bool]$Downloader) {
+    if ($Release.profile -cne 'Full' -or $Release.withModel -ne $Model -or $Release.withDownloader -ne $Downloader) {
+        throw 'Windows Full component selection mismatch'
+    }
+    $bin='bootstrap/windows-x64/bin'
+    foreach ($path in "$bin/Model.exe","$bin/MmdInspect.exe",'tools/model-preview.ps1') {
+        if (($path -cin $Release.required) -ne $Model) {throw "Wrong Model selection: $path"}
+    }
+    foreach ($path in "$bin/WangFetch.exe",'tools/plugin.ps1') {
+        if (($path -cin $Release.required) -ne $Downloader) {throw "Wrong downloader selection: $path"}
+    }
+    foreach ($path in "$bin/Reef.exe","$bin/Dungeon.exe",'tools/asset-guid.ps1','tools/asset-guid-map.ps1') {
+        if ($path -cnotin $Release.required) {throw "Full profile lost $path"}
+    }
+}
+Assert-BeFullSelection $zip $true $true
+Assert-BeFullSelection $msi $true $true
+Assert-BeFullSelection (Get-BeWindowsReleasePlan -Version $zip.version) $true $true
+Assert-BeFullSelection (Read-BeTestPlan @{WithModel=$false}) $false $true
+Assert-BeFullSelection (Read-BeTestPlan @{Msi=$true; WithDownloader=$false}) $true $false
+$trimmed=Read-BeTestPlan @{Msi=$true; WithModel=$false; WithDownloader=$false}
+Assert-BeFullSelection $trimmed $false $false
+Assert-BePlanRejected { Assert-BeWindowsPayload $trimmed $zip.required } 'Unsafe or duplicate'
+Assert-BePlanRejected { Assert-BeWindowsPayload $zip $trimmed.required } 'Missing release input'
+$full=Get-BeDesktopPlan -Target windows-x64 -Profile Full
+if (($full.files -join '|') -cne ($zip.required -join '|')) {throw 'Desktop and Windows Full default plans disagree'}
 if ($zip.format -cne 'zip' -or !$zip.portable -or $zip.install -or $zip.msi -or $null -ne $zip.installer -or
     $zip.artifact -cne "dist/blackengine-$($zip.version)-windows-x64.zip" -or $off.artifact -cne $zip.artifact) {
     throw 'Default and explicit false must select the portable ZIP'
@@ -29,20 +55,25 @@ if ($msi.format -cne 'msi' -or $msi.portable -or $msi.install -or !$msi.msi -or
     ($zip.inputs -join '|') -cne ($msi.inputs -join '|') -or ($zip.required -join '|') -cne ($msi.required -join '|')) {
     throw 'Installer must select the same engine, editor and tool inputs'
 }
-foreach ($file in 'BlackEngine-Editor.exe','studio.ps1','scripts/guard.ps1','scripts/editor.ps1',
+if ($zip.launcher -cne 'bootstrap/windows-x64/bin/Editor.exe' -or $zip.launcher -cne $msi.launcher) {throw 'Expected a prebuilt native launcher'}
+foreach ($file in $zip.launcher,'bootstrap/windows-x64/bin/DesktopRuntimeProbe.exe','bootstrap/windows-x64/bin/Reef.exe',
+    'bootstrap/windows-x64/bin/Pet.exe','bootstrap/windows-x64/bin/Dungeon.exe','bootstrap/windows-x64/blackengine-wang-windows-x64.exe',
+    'distribution.json','Projects/Demo3D/blackengine.project.json','BlackEngine-Editor.exe','studio.ps1','scripts/guard.ps1','scripts/editor.ps1',
     'pm/blackengine-PM.exe','pm/pm.html','tools/asset-library.ps1','packages/asset-library/src/Library.wang',
     'packages/ui-presets/wang.assets.json','packages/ui-presets/assets/art/items.png',
-    'packages/ui-presets/assets/audio/select.wav','packages/shader2d/wang.toml') {
+    'packages/ui-presets/assets/audio/select.wav','packages/shader2d/wang.toml','tools/windows/preview.ps1',
+    'tools/player.ps1','tools/stage-game.ps1','src/tools/ModulePack.wang','src/WindowsPlayer.wang') {
     if ($file -cnotin $zip.required) { throw "Missing required input $file" }
-    if ($file -match '^(scripts|tools|packages)/' -and $Matches[1] -notin $zip.inputs) { throw "Outside tracked inputs: $file" }
+    if ($file -match '^(scripts|tools|packages)/' -and $file -cnotin $zip.inputs) { throw "Outside tracked inputs: $file" }
 }
 foreach ($path in 'dist','build','pm/build.ps1','.') {
     if ($path -in $zip.inputs) { throw "Unexpected source root: $path" }
 }
-$files=@($zip.required)+@('templates/sources/demo2d/src/main.wang','tools/path with spaces/a&b.ps1')
+$files=@($zip.required)
 Assert-BeWindowsPayload $zip $files
 Assert-BePlanRejected { Assert-BeWindowsPayload $zip ($files -cne 'pm/pm.html') } 'Missing release input'
-foreach ($bad in '../x','dist/cache.dat','tools/x.msi','x/private.pfx','STUDIO.ps1','examples/./file','x/$(var.Source)') {
+foreach ($bad in '../x','dist/cache.dat','tools/x.msi','x/private.pfx','STUDIO.ps1','examples/./file','x/$(var.Source)',
+    'bootstrap/windows-x64/unknown.zip','editor/tests/headless/Backend.wang','templates/sprites.test.wang.in','assets/user.pmx') {
     Assert-BePlanRejected { Assert-BeWindowsPayload $zip ($files + $bad) } 'Unsafe or duplicate'
 }
 Assert-BePlanRejected { New-BeWindowsInstallerSource $zip $files } 'Installer authoring requires'
@@ -65,10 +96,10 @@ if ($pkg.GetAttribute('Scope') -cne 'perUser' -or $pkg.GetAttribute('Name') -cne
     throw 'Unrelated installer identity or wrong per-user root'
 }
 $link=$xml.SelectSingleNode("//*[@Id='ProgramMenuFolder']//*[@Id='StudioLink']")
-if ($link.GetAttribute('Target') -cne '[BE_PWSH]' -or
-    $link.GetAttribute('Arguments') -cne '-NoProfile -File "[#StudioLauncher]"' -or
+if ($link.GetAttribute('Target') -cne '[#StudioLauncher]' -or $link.GetAttribute('Arguments') -or
     $link.GetAttribute('WorkingDirectory') -cne 'INSTALLFOLDER' -or
-    $xml.SelectSingleNode("//*[@Id='StudioLauncher']").GetAttribute('Name') -cne 'studio.ps1' -or
+    $xml.SelectSingleNode("//*[@Id='StudioLauncher']").GetAttribute('Source') -cne '$(var.Payload)\bootstrap\windows-x64\bin\Editor.exe' -or
+    $xml.SelectSingleNode("//*[@Id='BE_PWSH']") -or
     $xml.SelectSingleNode("//*[local-name()='CustomAction']")) { throw 'Unexpected launch or install action' }
 $all=$xml.SelectNodes("//*[local-name()='File']")
 if ($all.Count -ne $files.Count) { throw 'Lost installer files' }

@@ -15,9 +15,188 @@ pub class Draft {
     uidFloor:int64;
     valid:bool;lines:List<string>;endings:List<string>;past:List<Revision>;future:List<Revision>;
     order:List<int32>;positions:List<int32>;
+    fn Remember(future:bool){
+        var stack=self.past;
+        if(future){stack=self.future;}
+        if(stack.Len()==32){
+            var i:int32=1;
+            while(i<32){stack.Swap(i-1,i);i+=1;}
+            stack.Pop();
+        }
+        stack.Push(new Revision{body:self.body,selected:self.selected});
+    }
+    fn Restore(redo:bool)->bool{
+        var from=self.past;
+        if(redo){from=self.future;}
+        if(!self.valid || from.Len()==0){return false;}
+        let rev=from.Get(from.Len()-1);
+        self.Remember(!redo);
+        Publish(self,rev.body,rev.selected);from.Pop();return true;
+    }
+    pub fn Select(index:int32){
+        if(index>= -1 && index<self.rows.Len()){self.selected=index;}
+    }
+    fn Reject(reason:string)->bool{self.error=reason;return false;}
+    fn Publish(body:string,selected:int32){
+        let parts=body.Split("\n");
+        var n=parts.Len();
+        if(parts.Get(n-1)==""){n-=1;}
+        self.lines.Clear();self.endings.Clear();self.rows.Clear();
+        var i:int32=0;
+        while(i<n){
+            var line=parts.Get(i);
+            var ending="\n";
+            if(line.EndsWith("\r")){line=line.Substr(0,line.Len()-1);ending="\r\n";}
+            else if(i+1==n && !body.EndsWith("\n")){ending="";}
+            self.lines.Push(line);self.endings.Push(ending);
+            let f=line.Split("\t");
+            if(i==0){
+                self.width=ParseI64(f.Get(1));self.height=ParseI64(f.Get(2));
+                self.radius=ParseI64(f.Get(3));self.background=f.Get(4);
+                self.nextUid=0;
+                if(f.Get(0)=="BECANVAS2"){
+                    self.nextUid=ParseI64(f.Get(5));
+                    self.uidFloor=Math.Imax(self.uidFloor,self.nextUid);
+                }
+            }else{
+                let parent=ParseI64(f.Get(1));
+                var uid:int64=0;
+                if(self.nextUid>0){uid=ParseI64(f.Get(8));}
+                self.rows.Push(new Row{kind:f.Get(0),parent:parent as int32,
+                    x:ParseI64(f.Get(2)),y:ParseI64(f.Get(3)),w:ParseI64(f.Get(4)),h:ParseI64(f.Get(5)),
+                    color:f.Get(6),label:f.Get(7),uid:uid});
+            }
+            i+=1;
+        }
+        self.valid=true;self.body=body;self.selected=selected;self.error="";
+        if(self.rows.Len()==0){self.selected= -1;}
+    }
+    fn Commit(text:string,selected:int32)->bool{
+        // Swapping identical siblings can change only the selected row.
+        if(text==self.body && selected==self.selected){self.error="";return false;}
+        let reason=asset.Decode(text).error;
+        if(reason!=""){return Reject(self,reason);}
+        self.Remember(false);self.future.Clear();
+        Publish(self,text,selected);return true;
+    }
+    pub fn Saved(){
+        let text=SaveText(self);
+        if(text==""){return;}
+        if(text!=self.body){Publish(self,text,self.selected);}
+        self.saved=text;
+        if(self.nextUid==0){return;}
+        // A published V2 document can already have external UID references.
+        // Never let undo strip them. Keep all edits since the upgrade.
+        var kept:int32=0;var i:int32=0;
+        while(i<self.past.Len()){
+            let rev=self.past.Get(i);
+            if(rev.body.StartsWith("BECANVAS2\t")){
+                if(i!=kept){self.past.Swap(kept,i);}
+                kept+=1;
+            }
+            i+=1;
+        }
+        while(self.past.Len()>kept){self.past.Pop();}
+    }
+    pub fn Upgrade()->bool{
+        if(!self.valid){return false;}
+        if(self.nextUid!=0){self.error="";return false;}
+        let next=self.uidFloor+self.rows.Len();
+        if(next>2147483647){return Reject(self,"Canvas UID space exhausted");}
+        let out:List<string> = List.New();
+        out.Push(Patch(self.lines.Get(0),0,1,"BECANVAS2")+"\t"+ToString(next));
+        out.Push(self.endings.Get(0));
+        var i:int32=0;
+        while(i<self.rows.Len()){
+            out.Push(self.lines.Get(i+1)+"\t"+ToString(self.uidFloor+i));
+            out.Push(self.endings.Get(i+1));i+=1;
+        }
+        return Commit(self,out.Join(""),self.selected);
+    }
+    fn Edit(line:int32,first:int32,end:int32,value:string)->bool{
+        let replacement=Patch(self.lines.Get(line),first,end,value);
+        if(replacement==self.lines.Get(line)){self.error="";return false;}
+        let out:List<string> = List.New();var i:int32=0;
+        while(i<self.lines.Len()){
+            var row=self.lines.Get(i);
+            if(i==line){row=replacement;}
+            if(i==0){row=BranchHeader(self,row);}
+            out.Push(row);
+            out.Push(self.endings.Get(i));i+=1;
+        }
+        return Commit(self,out.Join(""),self.selected);
+    }
+    fn PlanMove(gap:int32)->bool{
+        let n=self.rows.Len();
+        self.positions.Clear();self.order.Clear();
+        var i:int32=0;
+        while(i<n){
+            let p=self.rows.Get(i).parent;
+            var carry:int32=0;
+            if(i==self.selected || (i<gap && p>=0 && self.positions.Get(p)==1)){carry=1;}
+            self.positions.Push(carry);i+=1;
+        }
+        i=0;
+        while(i<=n){
+            if(i==gap){
+                var j=self.selected;
+                while(j<n){
+                    if(self.positions.Get(j)==1){self.order.Push(j);}
+                    j+=1;
+                }
+            }
+            if(i<n && self.positions.Get(i)==0){self.order.Push(i);}
+            i+=1;
+        }
+        // Replace the temporary carry flags with the inverse permutation.
+        i=0;
+        while(i<n){self.positions.Set(self.order.Get(i),i);i+=1;}
+        var bytes=self.body.Len()+BranchGrowth(self);
+        if(bytes+2*n<=32768){return true;}
+        i=0;
+        while(i<n){
+            let p=self.rows.Get(i).parent;
+            if(p>=0){bytes+=Digits(self.positions.Get(p))-Digits(p);}
+            i+=1;
+        }
+        return bytes<=32768;
+    }
+    pub fn MoveTo(target:int32,after:bool)->bool{
+        if(!SelectedRow(self)){return false;}
+        let n=self.rows.Len();
+        if(target<0 || target>=n || self.rows.Get(target).parent!=self.rows.Get(self.selected).parent){
+            return Reject(self,"Choose a sibling of the selected element");
+        }
+        self.error="";
+        if(target==self.selected || (after && Sibling(self,-1)==target) || (!after && Sibling(self,1)==target)){
+            return false;
+        }
+        var gap=target;
+        if(after){gap+=1;}
+        if(!PlanMove(self,gap)){return Reject(self,"Canvas file exceeds 32768 bytes");}
+        let out:List<string> = List.New();
+        out.Push(BranchHeader(self,self.lines.Get(0)));out.Push(self.endings.Get(0));
+        var i:int32=0;
+        while(i<n){
+            let id=self.order.Get(i);
+            let p=self.rows.Get(id).parent;
+            var line=self.lines.Get(id+1);
+            if(p>=0 && p!=self.positions.Get(p)){line=Patch(line,1,2,ToString(self.positions.Get(p)));}
+            out.Push(line);
+            // Preserve each row's own terminator. If the old final row had
+            // none, exchange its terminator with the new final row's.
+            var ending=self.endings.Get(id+1);
+            if(self.endings.Get(n)==""){
+                if(i+1==n){ending="";}
+                else if(id+1==n){ending=self.endings.Get(self.order.Get(n-1)+1);}
+            }
+            out.Push(ending);i+=1;
+        }
+        return Commit(self,out.Join(""),self.positions.Get(self.selected));
+    }
 }
 
-fn Reject(d:Draft,reason:string)->bool {d.error=reason;return false;}
+fn Reject(d:Draft,reason:string)->bool {return d.Reject(reason);}
 fn SelectedRow(d:Draft)->bool {
     if(!d.valid){return false;}
     if(d.selected<0 || d.selected>=d.rows.Len()){return Reject(d,"Select a canvas element");}
@@ -26,40 +205,7 @@ fn SelectedRow(d:Draft)->bool {
 
 // Only called on a validated string or a snapshot of one. The line ending
 // belongs to its own source line, including a possible unterminated last row.
-fn Publish(d:Draft,body:string,selected:int32){
-    let parts=body.Split("\n");
-    var n=parts.Len();
-    if(parts.Get(n-1)==""){n-=1;}
-    d.lines.Clear();d.endings.Clear();d.rows.Clear();
-    var i:int32=0;
-    while(i<n){
-        var line=parts.Get(i);
-        var ending="\n";
-        if(line.EndsWith("\r")){line=line.Substr(0,line.Len()-1);ending="\r\n";}
-        else if(i+1==n && !body.EndsWith("\n")){ending="";}
-        d.lines.Push(line);d.endings.Push(ending);
-        let f=line.Split("\t");
-        if(i==0){
-            d.width=ParseI64(f.Get(1));d.height=ParseI64(f.Get(2));
-            d.radius=ParseI64(f.Get(3));d.background=f.Get(4);
-            d.nextUid=0;
-            if(f.Get(0)=="BECANVAS2"){
-                d.nextUid=ParseI64(f.Get(5));
-                d.uidFloor=Math.Imax(d.uidFloor,d.nextUid);
-            }
-        }else{
-            let parent=ParseI64(f.Get(1));
-            var uid:int64=0;
-            if(d.nextUid>0){uid=ParseI64(f.Get(8));}
-            d.rows.Push(new Row{kind:f.Get(0),parent:parent as int32,
-                x:ParseI64(f.Get(2)),y:ParseI64(f.Get(3)),w:ParseI64(f.Get(4)),h:ParseI64(f.Get(5)),
-                color:f.Get(6),label:f.Get(7),uid:uid});
-        }
-        i+=1;
-    }
-    d.valid=true;d.body=body;d.selected=selected;d.error="";
-    if(d.rows.Len()==0){d.selected= -1;}
-}
+fn Publish(d:Draft,body:string,selected:int32){d.Publish(body,selected);}
 pub fn Open(text:string)->Draft {
     let d=new Draft{body:text,saved:text,error:"",selected: -1,rows:List.New(),valid:false,
         width:0,height:0,radius:0,background:"",nextUid:0,uidFloor:1,lines:List.New(),endings:List.New(),
@@ -81,31 +227,10 @@ pub fn Dirty(d:Draft)->bool {return d.body!=d.saved;}
 pub fn UndoCount(d:Draft)->int32 {return d.past.Len();}
 pub fn RedoCount(d:Draft)->int32 {return d.future.Len();}
 
-fn Remember(stack:List<Revision>,d:Draft){
-    if(stack.Len()==32){
-        var i:int32=1;
-        while(i<32){stack.Set(i-1,stack.Get(i));i+=1;}
-        stack.Pop();
-    }
-    stack.Push(new Revision{body:d.body,selected:d.selected});
-}
-fn Restore(d:Draft,from:List<Revision>,to:List<Revision>)->bool {
-    if(!d.valid || from.Len()==0){return false;}
-    let rev=from.Get(from.Len()-1);
-    Remember(to,d);from.Pop();
-    Publish(d,rev.body,rev.selected);return true;
-}
-pub fn Undo(d:Draft)->bool {return Restore(d,d.past,d.future);}
-pub fn Redo(d:Draft)->bool {return Restore(d,d.future,d.past);}
+pub fn Undo(d:Draft)->bool{return d.Restore(false);}
+pub fn Redo(d:Draft)->bool{return d.Restore(true);}
 
-fn Commit(d:Draft,text:string,selected:int32)->bool {
-    // Swapping identical siblings can change only the selected row.
-    if(text==d.body && selected==d.selected){d.error="";return false;}
-    let reason=asset.Decode(text).error;
-    if(reason!=""){return Reject(d,reason);}
-    Remember(d.past,d);d.future.Clear();
-    Publish(d,text,selected);return true;
-}
+fn Commit(d:Draft,text:string,selected:int32)->bool {return d.Commit(text,selected);}
 
 // Preserve every token outside [first,end), including case and spaces.
 fn Patch(line:string,first:int32,end:int32,value:string)->string {
@@ -134,53 +259,9 @@ pub fn SaveText(d:Draft)->string {
     }
     return text;
 }
-pub fn Saved(d:Draft){
-    let text=SaveText(d);
-    if(text==""){return;}
-    if(text!=d.body){Publish(d,text,d.selected);}
-    d.saved=text;
-    if(d.nextUid==0){return;}
-    // A published V2 document can already have external UID references.
-    // Never let undo strip them. Keep all edits since the upgrade.
-    var kept:int32=0;var i:int32=0;
-    while(i<d.past.Len()){
-        let rev=d.past.Get(i);
-        if(rev.body.StartsWith("BECANVAS2\t")){
-            if(i!=kept){d.past.Set(kept,rev);}
-            kept+=1;
-        }
-        i+=1;
-    }
-    while(d.past.Len()>kept){d.past.Pop();}
-}
-pub fn Upgrade(d:Draft)->bool {
-    if(!d.valid){return false;}
-    if(d.nextUid!=0){d.error="";return false;}
-    let next=d.uidFloor+d.rows.Len();
-    if(next>2147483647){return Reject(d,"Canvas UID space exhausted");}
-    let out:List<string> = List.New();
-    out.Push(Patch(d.lines.Get(0),0,1,"BECANVAS2")+"\t"+ToString(next));
-    out.Push(d.endings.Get(0));
-    var i:int32=0;
-    while(i<d.rows.Len()){
-        out.Push(d.lines.Get(i+1)+"\t"+ToString(d.uidFloor+i));
-        out.Push(d.endings.Get(i+1));i+=1;
-    }
-    return Commit(d,out.Join(""),d.selected);
-}
-fn Edit(d:Draft,line:int32,first:int32,end:int32,value:string)->bool {
-    let replacement=Patch(d.lines.Get(line),first,end,value);
-    if(replacement==d.lines.Get(line)){d.error="";return false;}
-    let out:List<string> = List.New();var i:int32=0;
-    while(i<d.lines.Len()){
-        var row=d.lines.Get(i);
-        if(i==line){row=replacement;}
-        if(i==0){row=BranchHeader(d,row);}
-        out.Push(row);
-        out.Push(d.endings.Get(i));i+=1;
-    }
-    return Commit(d,out.Join(""),d.selected);
-}
+pub fn Saved(d:Draft){d.Saved();}
+pub fn Upgrade(d:Draft)->bool {return d.Upgrade();}
+fn Edit(d:Draft,line:int32,first:int32,end:int32,value:string)->bool {return d.Edit(line,first,end,value);}
 // Reject delimiters before encoding: a field must not inject another valid row.
 fn Field(s:string,limit:int64)->bool {
     return s.Len()<=limit && !s.Contains("\r") && !s.Contains("\n") && !s.Contains("\t");
@@ -209,18 +290,12 @@ fn Extend(d:Draft,lines:List<string>,copied:bool)->bool {
     let count=d.rows.Len();
     if(count+lines.Len()>256){return Reject(d,"Canvas supports at most 256 elements");}
     var base=d.body;
+    var suffix="";
     if(d.nextUid>0){
         let next=d.uidFloor+lines.Len();
         if(next>2147483647){return Reject(d,"Canvas UID space exhausted");}
         let header=d.lines.Get(0);
         base=Patch(header,5,6,ToString(next))+d.body.Substr(header.Len(),d.body.Len()-header.Len());
-        var i:int32=0;
-        while(i<lines.Len()){
-            let uid=ToString(d.uidFloor+i);
-            if(copied){lines.Set(i,Patch(lines.Get(i),8,9,uid));}
-            else{lines.Set(i,lines.Get(i)+"\t"+uid);}
-            i+=1;
-        }
     }
     let ending=d.endings.Get(count);
     var sep=ending;
@@ -228,7 +303,18 @@ fn Extend(d:Draft,lines:List<string>,copied:bool)->bool {
     if(sep==""){sep="\n";}
     var prefix="";
     if(ending==""){prefix=sep;}
-    return Commit(d,base+prefix+lines.Join(sep)+ending,count);
+    if(d.nextUid>0){
+        let withIds:List<string> = List.New();
+        var i:int32=0;
+        while(i<lines.Len()){
+            let uid=ToString(d.uidFloor+i);
+            if(copied){withIds.Push(Patch(lines.Get(i),8,9,uid));}
+            else{withIds.Push(lines.Get(i)+"\t"+uid);}
+            i+=1;
+        }
+        suffix=withIds.Join(sep);
+    }else{suffix=lines.Join(sep);}
+    return Commit(d,base+prefix+suffix+ending,count);
 }
 pub fn Append(d:Draft,kind:string,parent:int32)->bool {
     if(!d.valid){return false;}
@@ -268,41 +354,7 @@ fn Digits(id:int32)->int64 {
 // earlier is always safe. Moving it later must carry every descendant
 // crossed by the destination gap, even when other branches intervene.
 // Keep later rows in place to avoid renumbering unrelated nodes.
-fn PlanMove(d:Draft,gap:int32)->bool {
-    let n=d.rows.Len();
-    d.positions.Clear();d.order.Clear();
-    var i:int32=0;
-    while(i<n){
-        let p=d.rows.Get(i).parent;
-        var carry:int32=0;
-        if(i==d.selected || (i<gap && p>=0 && d.positions.Get(p)==1)){carry=1;}
-        d.positions.Push(carry);i+=1;
-    }
-    i=0;
-    while(i<=n){
-        if(i==gap){
-            var j=d.selected;
-            while(j<n){
-                if(d.positions.Get(j)==1){d.order.Push(j);}
-                j+=1;
-            }
-        }
-        if(i<n && d.positions.Get(i)==0){d.order.Push(i);}
-        i+=1;
-    }
-    // Replace the temporary carry flags with the inverse permutation.
-    i=0;
-    while(i<n){d.positions.Set(d.order.Get(i),i);i+=1;}
-    var bytes=d.body.Len()+BranchGrowth(d);
-    if(bytes+2*n<=32768){return true;}
-    i=0;
-    while(i<n){
-        let p=d.rows.Get(i).parent;
-        if(p>=0){bytes+=Digits(d.positions.Get(p))-Digits(p);}
-        i+=1;
-    }
-    return bytes<=32768;
-}
+fn PlanMove(d:Draft,gap:int32)->bool {return d.PlanMove(gap);}
 fn BranchGrowth(d:Draft)->int64 {
     if(d.nextUid==0 || d.uidFloor==d.nextUid){return 0;}
     return ToString(d.uidFloor).Len()-ToString(d.nextUid).Len();
@@ -314,39 +366,7 @@ pub fn CanMove(d:Draft,delta:int32)->bool {
     if(delta>0){gap+=1;}
     return PlanMove(d,gap);
 }
-pub fn MoveTo(d:Draft,target:int32,after:bool)->bool {
-    if(!SelectedRow(d)){return false;}
-    let n=d.rows.Len();
-    if(target<0 || target>=n || d.rows.Get(target).parent!=d.rows.Get(d.selected).parent){
-        return Reject(d,"Choose a sibling of the selected element");
-    }
-    d.error="";
-    if(target==d.selected || (after && Sibling(d,-1)==target) || (!after && Sibling(d,1)==target)){
-        return false;
-    }
-    var gap=target;
-    if(after){gap+=1;}
-    if(!PlanMove(d,gap)){return Reject(d,"Canvas file exceeds 32768 bytes");}
-    let out:List<string> = List.New();
-    out.Push(BranchHeader(d,d.lines.Get(0)));out.Push(d.endings.Get(0));
-    var i:int32=0;
-    while(i<n){
-        let id=d.order.Get(i);
-        let p=d.rows.Get(id).parent;
-        var line=d.lines.Get(id+1);
-        if(p>=0 && p!=d.positions.Get(p)){line=Patch(line,1,2,ToString(d.positions.Get(p)));}
-        out.Push(line);
-        // Preserve each row's own terminator. If the old final row had
-        // none, exchange its terminator with the new final row's.
-        var ending=d.endings.Get(id+1);
-        if(d.endings.Get(n)==""){
-            if(i+1==n){ending="";}
-            else if(id+1==n){ending=d.endings.Get(d.order.Get(n-1)+1);}
-        }
-        out.Push(ending);i+=1;
-    }
-    return Commit(d,out.Join(""),d.positions.Get(d.selected));
-}
+pub fn MoveTo(d:Draft,target:int32,after:bool)->bool {return d.MoveTo(target,after);}
 pub fn MoveSibling(d:Draft,delta:int32)->bool {
     let target=Sibling(d,delta);
     if(target<0){return false;}

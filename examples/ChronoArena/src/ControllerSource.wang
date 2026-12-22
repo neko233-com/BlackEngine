@@ -1,0 +1,201 @@
+// Single-player GameController adapter. Only the foreground player polls.
+// No discovery, background flag, pairing, callbacks or controller writes.
+import os;
+@Version("1")
+
+fn Objc(name:string) -> ptr { return Ptr.Resolve("/usr/lib/libobjc.A.dylib",name); }
+
+fn Lookup(function:string,name:string) -> ptr {
+    let text=Ptr.ToCstr(name);
+    let item=Ptr.CallPtr(Objc(function),text);
+    Ptr.Free(text);
+    return item;
+}
+
+fn Sel(name:string) -> ptr { return Lookup("sel_registerName",name); }
+
+// GCController reports Float. 0.35f widens to 0.3499999940395355.
+// Keep each signed axis separate from the D-pad and from the other stick.
+pub fn Axis(old:int64,value:float64) -> int64 {
+    let magnitude=Math.Abs(value);
+    if (!(magnitude<=1.0)) { return 0; }
+    var direction:int64=1;
+    if (value<0.0) { direction= -1; }
+    if (magnitude>=0.3499999940395355 || (old==direction && magnitude>0.25)) { return direction; }
+    return 0;
+}
+
+pub class Source {
+    device:int64; buttons:List<string>; supported:bool; status:string; connected:int64;
+    serial:int64; retry:int64; selected:ptr;
+    x:int64; y:int64; aimX:int64; aimY:int64; lt:int64; rt:int64;
+    msg:ptr; retain:ptr; release:ptr; push:ptr; pop:ptr;
+    gc:ptr; controllers:ptr; count:ptr; item:ptr; profile:ptr;
+    dpad:ptr; leftStick:ptr; rightStick:ptr; xAxis:ptr; yAxis:ptr;
+    pressed:ptr; key:ptr; valueForKey:ptr; number:ptr; slots:List<ptr>;
+
+    fn Open() {
+        if (os.platform()!="macos") { self.status="unsupported-platform"; return; }
+        self.status="framework-unavailable";
+        let framework=Ptr.Resolve("/System/Library/Frameworks/GameController.framework/GameController",
+                                  "GCControllerDidConnectNotification");
+        if (Ptr.IsNull(framework)) { return; }
+        self.gc=Lookup("objc_getClass","GCController");
+        if (Ptr.IsNull(self.gc)) { return; }
+        self.msg=Objc("objc_msgSend");
+        self.retain=Objc("objc_retain"); self.release=Objc("objc_release");
+        self.push=Objc("objc_autoreleasePoolPush"); self.pop=Objc("objc_autoreleasePoolPop");
+        self.controllers=Sel("controllers"); self.count=Sel("count"); self.item=Sel("objectAtIndex:");
+        self.profile=Sel("extendedGamepad"); self.dpad=Sel("dpad");
+        self.leftStick=Sel("leftThumbstick"); self.rightStick=Sel("rightThumbstick");
+        self.xAxis=Sel("xAxis"); self.yAxis=Sel("yAxis"); self.pressed=Sel("isPressed");
+        self.valueForKey=Sel("valueForKey:"); self.number=Sel("doubleValue");
+        let pool=Ptr.CallPtr(self.push);
+        let text=Ptr.ToCstr("value");
+        let str=Ptr.CallPtr(self.msg,Lookup("objc_getClass","NSString"),Sel("alloc"));
+        self.key=Ptr.CallPtr(self.msg,str,Sel("initWithUTF8String:"),text);
+        Ptr.Free(text);
+        Ptr.CallVoid(self.pop,pool);
+        if (Ptr.IsNull(self.key)) { return; }
+        self.slots.Push(Sel("left")); self.slots.Push(Sel("right"));
+        self.slots.Push(Sel("up")); self.slots.Push(Sel("down"));
+        self.slots.Push(Sel("buttonA")); self.slots.Push(Sel("buttonB"));
+        self.slots.Push(Sel("buttonX")); self.slots.Push(Sel("buttonY"));
+        self.slots.Push(Sel("leftShoulder")); self.slots.Push(Sel("rightShoulder"));
+        self.slots.Push(Sel("leftTrigger")); self.slots.Push(Sel("rightTrigger"));
+        self.slots.Push(Sel("leftThumbstickButton")); self.slots.Push(Sel("rightThumbstickButton"));
+        self.slots.Push(Sel("buttonMenu")); self.slots.Push(Sel("buttonOptions"));
+        self.status="ready"; self.supported=true;
+    }
+
+    // Retaining just the selected controller prevents address reuse during
+    // replacement. The game sees a connection generation, never a pointer.
+    fn Select(which:ptr) {
+        if (self.selected==which) { return; }
+        if (!Ptr.IsNull(self.selected)) { Ptr.CallVoid(self.release,self.selected); }
+        self.selected=Ptr.Null();
+        self.device= -1;
+        self.Blur();
+        if (!Ptr.IsNull(which)) {
+            self.selected=Ptr.CallPtr(self.retain,which);
+            self.serial+=1;
+            self.device=self.serial;
+        }
+    }
+
+    // Drop held state without touching the framework in the background.
+    // Next foreground poll rechecks identity, even during idle backoff.
+    pub fn Blur() {
+        self.buttons.Clear();
+        self.retry=0;
+        self.x=0; self.y=0; self.aimX=0; self.aimY=0; self.lt=0; self.rt=0;
+    }
+
+    fn Down(parent:ptr,index:int32) -> bool {
+        let button=Ptr.CallPtr(self.msg,parent,self.slots.Get(index));
+        return !Ptr.IsNull(button) && Ptr.CallI32(self.msg,button,self.pressed)%256==1;
+    }
+
+    fn Read(parent:ptr,selector:ptr,old:int64) -> int64 {
+        // value returns a C float. Calling it as a double corrupts the
+        // result on arm64. KVC boxes the public property as NSNumber.
+        let axis=Ptr.CallPtr(self.msg,parent,selector);
+        if (Ptr.IsNull(axis)) { return 0; }
+        let boxed=Ptr.CallPtr(self.msg,axis,self.valueForKey,self.key);
+        if (Ptr.IsNull(boxed)) { return 0; }
+        return Axis(old,Ptr.CallF64(self.msg,boxed,self.number));
+    }
+
+    fn Profile(pad:ptr) {
+        let arrows=Ptr.CallPtr(self.msg,pad,self.dpad);
+        let move=Ptr.CallPtr(self.msg,pad,self.leftStick);
+        let aim=Ptr.CallPtr(self.msg,pad,self.rightStick);
+        self.x=self.Read(move,self.xAxis,self.x); self.y=self.Read(move,self.yAxis,self.y);
+        self.aimX=self.Read(aim,self.xAxis,self.aimX); self.aimY=self.Read(aim,self.yAxis,self.aimY);
+        self.lt=self.Read(pad,self.slots.Get(10),self.lt);
+        self.rt=self.Read(pad,self.slots.Get(11),self.rt);
+        if (self.x<0 || self.Down(arrows,0)) { self.buttons.Push("left"); }
+        if (self.x>0 || self.Down(arrows,1)) { self.buttons.Push("right"); }
+        if (self.y>0 || self.Down(arrows,2)) { self.buttons.Push("up"); }
+        if (self.y<0 || self.Down(arrows,3)) { self.buttons.Push("down"); }
+        if (self.Down(pad,4)) { self.buttons.Push("south"); }
+        if (self.Down(pad,5)) { self.buttons.Push("east"); }
+        if (self.Down(pad,6)) { self.buttons.Push("west"); }
+        if (self.Down(pad,7)) { self.buttons.Push("north"); }
+        if (self.Down(pad,8)) { self.buttons.Push("lb"); }
+        if (self.Down(pad,9)) { self.buttons.Push("rb"); }
+        if (self.lt>0) { self.buttons.Push("lt"); }
+        if (self.rt>0) { self.buttons.Push("rt"); }
+        if (self.Down(pad,12)) { self.buttons.Push("ls"); }
+        if (self.Down(pad,13)) { self.buttons.Push("rs"); }
+        if (self.aimX<0) { self.buttons.Push("aimLeft"); }
+        if (self.aimX>0) { self.buttons.Push("aimRight"); }
+        if (self.aimY>0) { self.buttons.Push("aimUp"); }
+        if (self.aimY<0) { self.buttons.Push("aimDown"); }
+        if (self.Down(pad,14)) { self.buttons.Push("start"); }
+        if (self.Down(pad,15)) { self.buttons.Push("back"); }
+    }
+
+    // Borrow one NSArray<GCController *> for this call only. Also accepts
+    // a list of offline GCController snapshots for the native adapter test.
+    pub fn ReadAttached(list:ptr) {
+        if (!self.supported) { return; }
+        self.buttons.Clear();
+        self.connected=Ptr.CallI64(self.msg,list,self.count);
+        var which=Ptr.Null();
+        var pad=Ptr.Null();
+        var i:int64=0;
+        while (i<self.connected) {
+            let candidate=Ptr.CallPtr(self.msg,list,self.item,i);
+            let profile=Ptr.CallPtr(self.msg,candidate,self.profile);
+            if (!Ptr.IsNull(profile) && (Ptr.IsNull(which) || candidate==self.selected)) {
+                which=candidate; pad=profile;
+                if (which==self.selected) { break; }
+            }
+            i+=1;
+        }
+        self.Select(which);
+        if (Ptr.IsNull(pad)) {
+            self.status="no-device";
+            if (self.connected>0) { self.status="unsupported-profile"; }
+            self.retry=14;
+            return;
+        }
+        self.retry=0;
+        self.status="connected";
+        self.Profile(pad);
+    }
+
+    pub fn Poll() {
+        if (!self.supported) { return; }
+        // Skip all FFI while waiting for a first connection. An attached
+        // device, including its disconnect, is sampled on every call.
+        if (self.retry>0) { self.retry-=1; return; }
+        let pool=Ptr.CallPtr(self.push);
+        self.ReadAttached(Ptr.CallPtr(self.msg,self.gc,self.controllers));
+        Ptr.CallVoid(self.pop,pool);
+    }
+
+    pub fn Close() {
+        self.Select(Ptr.Null());
+        if (!Ptr.IsNull(self.key)) { Ptr.CallVoid(self.release,self.key); self.key=Ptr.Null(); }
+        self.buttons.Clear(); self.connected=0; self.supported=false; self.status="closed";
+    }
+}
+
+pub fn Inactive() -> Source {
+    return new Source {
+        device: -1,buttons:List.New(),supported:false,status:"inactive",connected:0,
+        serial:0,retry:0,selected:Ptr.Null(),x:0,y:0,aimX:0,aimY:0,lt:0,rt:0,
+        msg:Ptr.Null(),retain:Ptr.Null(),release:Ptr.Null(),push:Ptr.Null(),pop:Ptr.Null(),
+        gc:Ptr.Null(),controllers:Ptr.Null(),count:Ptr.Null(),item:Ptr.Null(),profile:Ptr.Null(),
+        dpad:Ptr.Null(),leftStick:Ptr.Null(),rightStick:Ptr.Null(),xAxis:Ptr.Null(),yAxis:Ptr.Null(),
+        pressed:Ptr.Null(),key:Ptr.Null(),valueForKey:Ptr.Null(),number:Ptr.Null(),slots:List.New()
+    };
+}
+
+pub fn New() -> Source {
+    let source=Inactive();
+    source.Open();
+    return source;
+}

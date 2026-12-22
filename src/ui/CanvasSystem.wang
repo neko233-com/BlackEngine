@@ -45,6 +45,7 @@ pub class CanvasElement {
     canvas_id: int64;
     parent_id: int64;          // -1 = root of its canvas
     rt: canvas.RectTransform;
+    transformOwner: Rc<canvas.RectTransform>;
     kind: string;              // panel | image | button | text | particles
     first:int64; next:int64; effect:int32;
     color: int64;
@@ -55,13 +56,27 @@ pub class CanvasElement {
     clip_rect: bmath.Rect;     // effective inherited clip
     draw_rect: bmath.Rect;     // rect ∩ clip, used by render + hit test
     eff_visible: bool;         // self && ancestors && canvas.enabled
+
+    fn Solve(unit:canvas.Canvas,parent:bmath.Rect,inherited:bmath.Rect,visibleParent:bool){
+        self.rect=canvas.RtSolve(unit,parent,self.rt);
+        if(self.clip){
+            self.clip_rect=Intersect(inherited,self.rect);
+        }else{
+            self.clip_rect.x=inherited.x;self.clip_rect.y=inherited.y;
+            self.clip_rect.w=inherited.w;self.clip_rect.h=inherited.h;
+        }
+        self.draw_rect=Intersect(self.rect,self.clip_rect);
+        self.eff_visible=self.visible && visibleParent;
+    }
 }
 
 pub class ParticleBinding {
     node:int64; source:pool.Pool; additive:bool;
+    sourceOwner:Rc<pool.Pool>;
 }
 
 pub class CanvasSystem {
+    pointerIds:List<int64>; pointerRects:List<bmath.Rect>;
     siblings:List<int64>; layers:List<int64>; effects:List<ParticleBinding>;
     last_particles:int64;
     canvases: List<CanvasLayer>;
@@ -71,6 +86,236 @@ pub class CanvasSystem {
     layout_dirty: bool;
     last_calls: int64;
     last_drawn: int64;
+
+    fn AddCanvas(w: int64, h: int64, scale: float64, sorting_order: int64, mode: string) -> int64 {
+        let id = self.canvases.Len();
+        self.canvases.Push(new CanvasLayer {
+            id: id, w: w, h: h, scale: scale, sorting_order: sorting_order, mode: mode,
+            origin_x: 0.0, origin_y: 0.0, enabled: true, first: -1,
+        });
+        self.layout_dirty = true;
+        return id;
+    }
+
+    fn SetOrigin(canvas_id: int64, x: float64, y: float64) {
+        if (canvas_id >= 0 && canvas_id < self.canvases.Len()) {
+            let c = self.canvases.Get(canvas_id as int32);
+            c.origin_x = x;
+            c.origin_y = y;
+            self.layout_dirty = true;
+        }
+    }
+
+    fn AddElement(
+        canvas_id: int64, parent_id: int64,
+        rt: canvas.RectTransform, kind: string, color: int64, text_value: string, clip: bool,
+    ) -> int64 {
+        let id = self.elements.Len();
+        self.siblings.Push(id);
+        let el=new CanvasElement {
+            first: -1,next: -1,effect: -1,
+            id: id, canvas_id: canvas_id, parent_id: parent_id, rt:canvas.RtFill(), transformOwner:Rc.New(rt),
+            kind: kind, color: color, text: text_value, visible: true, clip: clip,
+            rect: EmptyRect(), clip_rect: EmptyRect(), draw_rect: EmptyRect(), eff_visible: true,
+        };
+        el.rt=el.transformOwner.Get();
+        self.elements.Push(el);
+        self.layout_dirty = true;
+        return id;
+    }
+
+    fn SetSiblingIndex(id:int64,index:int64)->bool {
+        if(id<0 || id>=self.elements.Len() || index<0){return false;}
+        let e=self.elements.Get(id as int32);
+        var from:int32= -1;var dest:int32= -1;var n:int64=0;var i:int32=0;
+        while(i<self.siblings.Len()){
+            let other=self.elements.Get(self.siblings.Get(i) as int32);
+            if(other.canvas_id==e.canvas_id && other.parent_id==e.parent_id){
+                if(other.id==id){from=i;}
+                if(n==index){dest=i;}
+                n+=1;
+            }
+            i+=1;
+        }
+        if(dest<0 || from<0){return false;}
+        if(dest==from){return true;}
+        var step:int32=1;
+        if(dest<from){step= -1;}
+        while(from!=dest){
+            self.siblings.Set(from,self.siblings.Get(from+step));from+=step;
+        }
+        self.siblings.Set(dest,id);self.layout_dirty=true;return true;
+    }
+
+    fn AddParticles(layer:int64,parent:int64,rt:canvas.RectTransform,p:pool.Pool,additive:bool)->int64 {
+        if(layer<0 || layer>=self.canvases.Len() || parent< -1 || parent>=self.elements.Len()){return -1;}
+        if(parent>=0 && self.elements.Get(parent as int32).canvas_id!=layer){return -1;}
+        let id=self.AddElement(layer,parent,rt,"particles",0,"",true);
+        let n=self.effects.Len();
+        self.elements.Get(id as int32).effect=n as int32;
+        // The emitter owns simulation. Pin its live source once at registration.
+        let binding=new ParticleBinding{node:id,source:pool.PoolNew(0),sourceOwner:Rc.New(p),additive:additive};
+        binding.source=binding.sourceOwner.Get();
+        self.effects.Push(binding);
+        return id;
+    }
+
+    fn SetVisible(id: int64, visible: bool) {
+        if (id >= 0 && id < self.elements.Len()) {
+            self.elements.Get(id as int32).visible = visible;
+            self.layout_dirty = true;
+        }
+    }
+
+    fn Layout() {
+        if (!self.layout_dirty) { return; }
+        self.order.Clear();
+
+        // Canvases ordered by SortingOrder, stable by insertion id.
+        let nc = self.canvases.Len();
+        let cids=self.layers;cids.Clear();
+        var i:int64=0;
+        while(i<nc){
+            let layer=self.canvases.Get(i as int32);
+            layer.first= -1;
+            cids.Push(i);
+            var k=i;
+            while(k>0){
+                let prior=cids.Get((k-1) as int32);
+                if(self.canvases.Get(prior as int32).sorting_order<=layer.sorting_order){break;}
+                cids.Set(k as int32,prior);k-=1;
+            }
+            cids.Set(k as int32,i);i+=1;
+        }
+        // Rebuild the child chains in linear time. Reverse prepending keeps
+        // the requested sibling order even for non-contiguous descendants.
+        i=self.elements.Len();
+        while(i>0){
+            i-=1;let el=self.elements.Get(i as int32);
+            el.first= -1;el.next= -1;el.eff_visible=false;
+        }
+        i=self.siblings.Len();
+        while(i>0){
+            i-=1;let id=self.siblings.Get(i as int32);
+            let el=self.elements.Get(id as int32);
+            if(el.canvas_id<0 || el.canvas_id>=nc){continue;}
+            if(el.parent_id== -1){
+                let layer=self.canvases.Get(el.canvas_id as int32);
+                el.next=layer.first;layer.first=id;
+            }else if(el.parent_id>=0 && el.parent_id<id){
+                let parent=self.elements.Get(el.parent_id as int32);
+                if(parent.canvas_id==el.canvas_id){el.next=parent.first;parent.first=id;}
+            }
+        }
+
+        // unit canvas => parent rects stay in pixels; offsets are pixels, anchors
+        // are fractions. Only the root applies the layer scale.
+        let unit = canvas.CanvasNew(0, 0, 1.0);
+        let ne = self.elements.Len();
+
+        var ci: int64 = 0;
+        while (ci < nc) {
+            let cid = cids.Get(ci as int32);
+            let layer = self.canvases.Get(cid as int32);
+            let wf: float64 = layer.w as float64;
+            let hf: float64 = layer.h as float64;
+            let root = new bmath.Rect {
+                x: layer.origin_x, y: layer.origin_y,
+                w: wf * layer.scale, h: hf * layer.scale,
+            };
+
+            var idx=layer.first;
+            while(idx>=0){
+                let el = self.elements.Get(idx as int32);
+                self.order.Push(idx);
+
+                if (el.parent_id >= 0 && el.parent_id < ne) {
+                    let parent = self.elements.Get(el.parent_id as int32);
+                    el.Solve(unit,parent.rect,parent.clip_rect,parent.eff_visible);
+                } else {
+                    el.Solve(unit,root,root,layer.enabled);
+                }
+
+                idx=el.first;
+                if(idx<0){
+                    var cursor=el;
+                    while(cursor.next<0 && cursor.parent_id>=0){
+                        cursor=self.elements.Get(cursor.parent_id as int32);
+                    }
+                    idx=cursor.next;
+                }
+            }
+            ci += 1;
+        }
+        self.layout_dirty = false;
+    }
+
+    // Only the topmost target is needed. Keep one owned rectangle for
+    // dispatch instead of allocating two full lists for every pointer.
+    fn RoutePointer(p:event.Pointer)->event.UiEvent {
+        let id=CanvasHitTest(self,p.x,p.y);
+        let copy=self.pointerRects.Get(0);
+        self.pointerIds.Set(0,id);
+        if(id<0){copy.w=0.0;copy.h=0.0;}
+        else{
+            let r=self.elements.Get(id as int32).draw_rect;
+            copy.x=r.x;copy.y=r.y;copy.w=r.w;copy.h=r.h;
+        }
+        return event.Dispatch(p,self.pointerIds,self.pointerRects);
+    }
+
+    fn FeedParticles(e:CanvasElement) {
+        let fx=self.effects.Get(e.effect);let p=fx.source;let r=e.draw_rect;
+        var i:int64=0;var left=p.active;
+        while(i<p.capacity && left>0){
+            let slot=i as int32;i+=1;
+            if(p.state.Get(slot)==0){continue;}
+            left-=1;
+            let id=i-1;
+            let size=curves.CurveSize(p,id);
+            let alpha=Channel(curves.CurveA(p,id));
+            if(alpha==0 || size<=0.0){continue;}
+            var x=e.rect.x+p.px.Get(slot)-size*0.5;
+            var y=e.rect.y+p.py.Get(slot)-size*0.5;
+            var right=x+size;var bottom=y+size;
+            if(x<r.x){x=r.x;}if(y<r.y){y=r.y;}
+            if(right>r.x+r.w){right=r.x+r.w;}if(bottom>r.y+r.h){bottom=r.y+r.h;}
+            if(!(right>x && bottom>y)){continue;}
+            let color=image.PackRgb(Channel(curves.CurveR(p,id)),Channel(curves.CurveG(p,id)),Channel(curves.CurveB(p,id)));
+            batch.BatchTintedQuad(self.batch,x,y,right-x,bottom-y,color,-1,alpha,fx.additive);
+            self.last_particles+=1;
+        }
+    }
+
+    fn Prepare() -> int64 {
+        self.Layout();
+        batch.BatchBegin(self.batch);
+        self.last_particles=0;
+        var drawn: int64 = 0;
+        var i: int64 = 0;
+        while (i < self.order.Len()) {
+            let idx = self.order.Get(i as int32);
+            let el = self.elements.Get(idx as int32);
+            i += 1;
+            if (el.eff_visible && el.draw_rect.w > 0.0 && el.draw_rect.h > 0.0) {
+                let r = el.draw_rect;
+                if(el.effect>=0){
+                    let prior=self.last_particles;
+                    self.FeedParticles(el);
+                    if(prior==self.last_particles){continue;}
+                }else if (el.kind == "text") {
+                    FeedText(self.batch, el, r);
+                } else {
+                    batch.BatchQuad(self.batch, r.x, r.y, r.w, r.h, el.color, -1);
+                }
+                drawn += 1;
+            }
+        }
+        let calls = batch.BatchPrepare(self.batch);
+        self.last_calls = calls;
+        self.last_drawn = drawn;
+        return calls;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -132,32 +377,23 @@ fn FeedText(b: batch.BatchBuilder, e: CanvasElement, r: bmath.Rect) {
 // overlay but preserved in stats for diagnostics.
 pub fn CanvasNew(w: int64, h: int64, scale: float64, sorting_order: int64, mode: string) -> CanvasSystem {
     let sys = new CanvasSystem {
+        pointerIds:List.New(),pointerRects:List.New(),
         siblings:List.New(),layers:List.New(),effects:List.New(),last_particles:0,
         canvases: List.New(), elements: List.New(), order: List.New(),
         batch: batch.BatchNew(), layout_dirty: true, last_calls: 0, last_drawn: 0,
     };
+    sys.pointerIds.Push(-1);sys.pointerRects.Push(EmptyRect());
     CanvasAddCanvas(sys, w, h, scale, sorting_order, mode);
     return sys;
 }
 
 pub fn CanvasAddCanvas(sys: CanvasSystem, w: int64, h: int64, scale: float64, sorting_order: int64, mode: string) -> int64 {
-    let id = sys.canvases.Len();
-    sys.canvases.Push(new CanvasLayer {
-        id: id, w: w, h: h, scale: scale, sorting_order: sorting_order, mode: mode,
-        origin_x: 0.0, origin_y: 0.0, enabled: true, first: -1,
-    });
-    sys.layout_dirty = true;
-    return id;
+    return sys.AddCanvas(w,h,scale,sorting_order,mode);
 }
 
 // Shift the layer root in local pixels before world projection.
 pub fn CanvasSetOrigin(sys: CanvasSystem, canvas_id: int64, x: float64, y: float64) {
-    if (canvas_id >= 0 && canvas_id < sys.canvases.Len()) {
-        let c = sys.canvases.Get(canvas_id as int32);
-        c.origin_x = x;
-        c.origin_y = y;
-        sys.layout_dirty = true;
-    }
+    sys.SetOrigin(canvas_id,x,y);
 }
 
 // Adds an element to the explicit hierarchy. Returns its id (== slot index).
@@ -166,53 +402,19 @@ pub fn CanvasAddElement(
     sys: CanvasSystem, canvas_id: int64, parent_id: int64,
     rt: canvas.RectTransform, kind: string, color: int64, text_value: string, clip: bool,
 ) -> int64 {
-    let id = sys.elements.Len();
-    sys.siblings.Push(id);
-    sys.elements.Push(new CanvasElement {
-        first: -1,next: -1,effect: -1,
-        id: id, canvas_id: canvas_id, parent_id: parent_id, rt: rt,
-        kind: kind, color: color, text: text_value, visible: true, clip: clip,
-        rect: EmptyRect(), clip_rect: EmptyRect(), draw_rect: EmptyRect(), eff_visible: true,
-    });
-    sys.layout_dirty = true;
-    return id;
+    return sys.AddElement(canvas_id,parent_id,rt,kind,color,text_value,clip);
 }
 
 // Sibling order is independent of stable node ids. Move only within a
 // parent, preserving the relative order of all other siblings and subtrees.
 pub fn CanvasSetSiblingIndex(sys:CanvasSystem,id:int64,index:int64)->bool {
-    if(id<0 || id>=sys.elements.Len() || index<0){return false;}
-    let e=sys.elements.Get(id as int32);
-    var from:int32= -1;var dest:int32= -1;var n:int64=0;var i:int32=0;
-    while(i<sys.siblings.Len()){
-        let other=sys.elements.Get(sys.siblings.Get(i) as int32);
-        if(other.canvas_id==e.canvas_id && other.parent_id==e.parent_id){
-            if(other.id==id){from=i;}
-            if(n==index){dest=i;}
-            n+=1;
-        }
-        i+=1;
-    }
-    if(dest<0 || from<0){return false;}
-    if(dest==from){return true;}
-    var step:int32=1;
-    if(dest<from){step= -1;}
-    while(from!=dest){
-        sys.siblings.Set(from,sys.siblings.Get(from+step));from+=step;
-    }
-    sys.siblings.Set(dest,id);sys.layout_dirty=true;return true;
+    return sys.SetSiblingIndex(id,index);
 }
 
 // Coordinates are in local UI pixels. Simulation and pool lifetime belong
 // to the caller. Effects inherit clipping but never consume pointer events.
 pub fn CanvasAddParticles(sys:CanvasSystem,layer:int64,parent:int64,rt:canvas.RectTransform,p:pool.Pool,additive:bool)->int64 {
-    if(layer<0 || layer>=sys.canvases.Len() || parent< -1 || parent>=sys.elements.Len()){return -1;}
-    if(parent>=0 && sys.elements.Get(parent as int32).canvas_id!=layer){return -1;}
-    let id=CanvasAddElement(sys,layer,parent,rt,"particles",0,"",true);
-    let n=sys.effects.Len();
-    sys.elements.Get(id as int32).effect=n as int32;
-    sys.effects.Push(new ParticleBinding{node:id,source:p,additive:additive});
-    return id;
+    return sys.AddParticles(layer,parent,rt,p,additive);
 }
 
 // Refresh while a visible emitter is alive, and once after its last
@@ -230,10 +432,7 @@ pub fn CanvasDynamic(sys:CanvasSystem)->bool {
 
 // A hidden parent hides its whole subtree (Unity SetActive semantics).
 pub fn CanvasSetVisible(sys: CanvasSystem, id: int64, visible: bool) {
-    if (id >= 0 && id < sys.elements.Len()) {
-        sys.elements.Get(id as int32).visible = visible;
-        sys.layout_dirty = true;
-    }
+    sys.SetVisible(id,visible);
 }
 
 // ---------------------------------------------------------------------------
@@ -241,99 +440,7 @@ pub fn CanvasSetVisible(sys: CanvasSystem, id: int64, visible: bool) {
 // ---------------------------------------------------------------------------
 
 pub fn CanvasLayout(sys: CanvasSystem) {
-    if (!sys.layout_dirty) { return; }
-    sys.order.Clear();
-
-    // Canvases ordered by SortingOrder, stable by insertion id.
-    let nc = sys.canvases.Len();
-    let cids=sys.layers;cids.Clear();
-    var i:int64=0;
-    while(i<nc){
-        let layer=sys.canvases.Get(i as int32);
-        layer.first= -1;
-        cids.Push(i);
-        var k=i;
-        while(k>0){
-            let prior=cids.Get((k-1) as int32);
-            if(sys.canvases.Get(prior as int32).sorting_order<=layer.sorting_order){break;}
-            cids.Set(k as int32,prior);k-=1;
-        }
-        cids.Set(k as int32,i);i+=1;
-    }
-    // Rebuild the child chains in linear time. Reverse prepending keeps
-    // the requested sibling order even for non-contiguous descendants.
-    i=sys.elements.Len();
-    while(i>0){
-        i-=1;let el=sys.elements.Get(i as int32);
-        el.first= -1;el.next= -1;el.eff_visible=false;
-    }
-    i=sys.siblings.Len();
-    while(i>0){
-        i-=1;let id=sys.siblings.Get(i as int32);
-        let el=sys.elements.Get(id as int32);
-        if(el.canvas_id<0 || el.canvas_id>=nc){continue;}
-        if(el.parent_id== -1){
-            let layer=sys.canvases.Get(el.canvas_id as int32);
-            el.next=layer.first;layer.first=id;
-        }else if(el.parent_id>=0 && el.parent_id<id){
-            let parent=sys.elements.Get(el.parent_id as int32);
-            if(parent.canvas_id==el.canvas_id){el.next=parent.first;parent.first=id;}
-        }
-    }
-
-    // unit canvas => parent rects stay in pixels; offsets are pixels, anchors
-    // are fractions. Only the root applies the layer scale.
-    let unit = canvas.CanvasNew(0, 0, 1.0);
-    let ne = sys.elements.Len();
-
-    var ci: int64 = 0;
-    while (ci < nc) {
-        let cid = cids.Get(ci as int32);
-        let layer = sys.canvases.Get(cid as int32);
-        let wf: float64 = layer.w as float64;
-        let hf: float64 = layer.h as float64;
-        let root = new bmath.Rect {
-            x: layer.origin_x, y: layer.origin_y,
-            w: wf * layer.scale, h: hf * layer.scale,
-        };
-
-        var idx=layer.first;
-        while(idx>=0){
-            let el = sys.elements.Get(idx as int32);
-            sys.order.Push(idx);
-
-            var parent_rect = root;
-            var parent_clip = root;
-            var parent_vis = layer.enabled;
-            if (el.parent_id >= 0 && el.parent_id < ne) {
-                let pe = sys.elements.Get(el.parent_id as int32);
-                if (pe.canvas_id == cid) {
-                    parent_rect = pe.rect;
-                    parent_clip = pe.clip_rect;
-                    parent_vis = pe.eff_visible;
-                }
-            }
-
-            let solved = canvas.RtSolve(unit, parent_rect, el.rt);
-            var clip = parent_clip;
-            if (el.clip) { clip = Intersect(parent_clip, solved); }
-            el.rect = solved;
-            el.clip_rect = clip;
-            el.draw_rect = Intersect(solved, clip);
-            el.eff_visible = el.visible && parent_vis;
-
-            idx=el.first;
-            if(idx<0){
-                var cursor=el;
-                while(cursor.next<0 && cursor.parent_id>=0){
-                    cursor=sys.elements.Get(cursor.parent_id as int32);
-                }
-                idx=cursor.next;
-            }
-        }
-        ci += 1;
-    }
-    sys.layout_dirty = false;
+    sys.Layout();
 }
 
 // ---------------------------------------------------------------------------
@@ -356,24 +463,9 @@ pub fn CanvasHitTest(sys: CanvasSystem, px: int64, py: int64) -> int64 {
     return -1;
 }
 
-// Builds a bottom-to-top id/rect list of drawable elements and hands it to
-// Event.wang Dispatch (read-only). dispatch walks back-to-front, so the
-// topmost element receives press/click/drag/hover.
+// Test in painter order, then let the shared dispatcher classify the event.
 pub fn CanvasRoutePointer(sys: CanvasSystem, p: event.Pointer) -> event.UiEvent {
-    CanvasLayout(sys);
-    let ids: List<int64> = List.New();
-    let rects: List<bmath.Rect> = List.New();
-    var i: int64 = 0;
-    while (i < sys.order.Len()) {
-        let idx = sys.order.Get(i as int32);
-        let el = sys.elements.Get(idx as int32);
-        if (el.effect<0 && el.eff_visible && el.draw_rect.w > 0.0 && el.draw_rect.h > 0.0) {
-            ids.Push(el.id);
-            rects.Push(el.draw_rect);
-        }
-        i += 1;
-    }
-    return event.Dispatch(p, ids, rects);
+    return sys.RoutePointer(p);
 }
 
 // ---------------------------------------------------------------------------
@@ -385,60 +477,12 @@ fn Channel(value:float64)->int64 {
     if(value>0.0){return value as int64;}
     return 0;
 }
-fn FeedParticles(sys:CanvasSystem,e:CanvasElement) {
-    let fx=sys.effects.Get(e.effect);let p=fx.source;let r=e.draw_rect;
-    var i:int64=0;var left=p.active;
-    while(i<p.capacity && left>0){
-        let slot=i as int32;i+=1;
-        if(p.state.Get(slot)==0){continue;}
-        left-=1;
-        let id=i-1;
-        let size=curves.CurveSize(p,id);
-        let alpha=Channel(curves.CurveA(p,id));
-        if(alpha==0 || size<=0.0){continue;}
-        var x=e.rect.x+p.px.Get(slot)-size*0.5;
-        var y=e.rect.y+p.py.Get(slot)-size*0.5;
-        var right=x+size;var bottom=y+size;
-        if(x<r.x){x=r.x;}if(y<r.y){y=r.y;}
-        if(right>r.x+r.w){right=r.x+r.w;}if(bottom>r.y+r.h){bottom=r.y+r.h;}
-        if(!(right>x && bottom>y)){continue;}
-        let color=image.PackRgb(Channel(curves.CurveR(p,id)),Channel(curves.CurveG(p,id)),Channel(curves.CurveB(p,id)));
-        batch.BatchTintedQuad(sys.batch,x,y,right-x,bottom-y,color,-1,alpha,fx.additive);
-        sys.last_particles+=1;
-    }
-}
 
 // Layout is cached independently. Colors, text and live particles may have
 // changed without a layout change, so collect their current values each frame.
 // The resulting sys.batch is ready for submission without a CPU framebuffer.
 pub fn CanvasPrepare(sys: CanvasSystem) -> int64 {
-    CanvasLayout(sys);
-    batch.BatchBegin(sys.batch);
-    sys.last_particles=0;
-    var drawn: int64 = 0;
-    var i: int64 = 0;
-    while (i < sys.order.Len()) {
-        let idx = sys.order.Get(i as int32);
-        let el = sys.elements.Get(idx as int32);
-        i += 1;
-        if (el.eff_visible && el.draw_rect.w > 0.0 && el.draw_rect.h > 0.0) {
-            let r = el.draw_rect;
-            if(el.effect>=0){
-                let prior=sys.last_particles;
-                FeedParticles(sys,el);
-                if(prior==sys.last_particles){continue;}
-            }else if (el.kind == "text") {
-                FeedText(sys.batch, el, r);
-            } else {
-                batch.BatchQuad(sys.batch, r.x, r.y, r.w, r.h, el.color, -1);
-            }
-            drawn += 1;
-        }
-    }
-    let calls = batch.BatchPrepare(sys.batch);
-    sys.last_calls = calls;
-    sys.last_drawn = drawn;
-    return calls;
+    return sys.Prepare();
 }
 
 pub fn CanvasRender(sys: CanvasSystem, img: image.Image) -> int64 {

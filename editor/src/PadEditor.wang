@@ -9,6 +9,10 @@ import "Recovery.wang" as recovery;
 let ROWS:int64=9;
 pub fn Rows()->int64{return ROWS;}
 class Step {values:List<int64>;}
+fn Snapshot(file:data.File)->data.File{
+    return new data.File{values:Copy(file.values),valid:file.valid,exists:file.exists,
+        root:file.root,revision:file.revision,keyboard:file.keyboard,flat:file.flat};
+}
 pub class View {
     source:data.File; keys:List<string>; base:List<int64>;
     values:List<int64>; selected:int32; search:gui.Search;
@@ -17,6 +21,190 @@ pub class View {
     conflict:bool; editing:bool; replace:bool; swap:int32;
     message:string; confirm:bool; locating:bool;
     root:string; draftSlot:recovery.Slot;
+    pub fn Filter(q:string){
+        if(q.Len()>48 || q.Contains("\n") || q.Contains("\r") || q.Contains("\t")){return;}
+        let s=self.search;
+        s.active=self.selected;
+        gui.filter(s,self.labels,q);
+        s.first=0;
+        if(s.index.Len()>0){
+            self.selected=s.index.Get(s.selected as int32) as int32;
+            gui.select_index(s,self.selected,ROWS);
+        }
+    }
+    pub fn Begin(file:data.File){
+        self.source=Snapshot(file);self.conflict=!file.valid;
+        self.values=Copy(file.values);
+        self.history.Clear();self.history.Push(new Step{values:Copy(file.values)});
+        self.index=0;self.changed=false;self.swap=-1;self.locating=false;
+        self.editing=false;self.replace=false;self.confirm=false;self.message="";
+        Filter(self,"");
+    }
+    pub fn Open(root:string){
+        self.selected=0;self.root=root;
+        Begin(self,data.LoadFor(root,self.source.keyboard,self.source.flat));
+        let _=RestoreDraft(self);
+    }
+    pub fn RestoreDraft()->bool{
+        if(!DraftAvailable(self)){return false;}
+        let key=DraftKey(self.source);
+        let text=recovery.LoadText(self.draftSlot,self.root,key,self.source.revision);
+        let values=data.DecodeFor(self.source,text);
+        if(values.Len()!=self.keys.Len() || data.EncodeFor(self.source,values)!=text){return false;}
+        let saved:List<int64> = Copy(self.source.values);
+        self.values=Copy(values);
+        let h:List<Step> = List.New();
+        h.Push(new Step{values:saved});
+        h.Push(new Step{values:values});
+        self.history=h;self.index=1;self.changed=true;
+        self.editing=false;self.replace=false;self.swap=-1;self.confirm=false;self.message="";
+        return true;
+    }
+    pub fn CanLeave()->bool{
+        self.confirm=false;self.swap=-1;self.editing=false;self.locating=false;
+        if(self.changed){self.message="pending";return false;}
+        return true;
+    }
+    pub fn Select(index:int32){
+        if(index<0 || index>=self.keys.Len()){return;}
+        if(gui.select_index(self.search,index,ROWS)){self.selected=index;}
+    }
+    fn Use(index:int32){
+        self.index=index;self.values=Copy(self.history.Get(index).values);
+        self.changed=!Same(self.values,self.source.values);
+        self.message="";self.confirm=false;self.swap=-1;
+    }
+    fn Commit(next:List<int64>){
+        if(Same(next,self.values)){return;}
+        while(self.history.Len()>self.index+1){self.history.Pop();}
+        if(self.history.Len()>=49){self.history.Remove(0);}
+        self.history.Push(new Step{values:Copy(next)});
+        Use(self,self.history.Len()-1);
+    }
+    pub fn Pick(index:int32){
+        if(!self.source.valid || index<0 || index>=self.keys.Len()){return;}
+        if(!gui.select_index(self.search,index,ROWS)){return;}
+        self.selected=index;
+        if(self.swap>=0){
+            let a=Copy(self.values);
+            a.Set(self.swap,self.values.Get(index));a.Set(index,self.values.Get(self.swap));
+            self.swap=-1;Commit(self,a);
+        }
+        self.message="";self.editing=false;self.confirm=false;
+    }
+    pub fn Edit(cmd:string){
+        if(!self.source.valid){return;}
+        self.confirm=false;self.editing=false;
+        if(cmd=="swap"){
+            if(self.swap>=0){self.swap=-1;}else{self.swap=self.selected;}
+            return;
+        }
+        self.swap=-1;
+        if(cmd=="undo" && self.index>0){Use(self,self.index-1);}
+        if(cmd=="redo" && self.index+1<self.history.Len()){Use(self,self.index+1);}
+        if(cmd=="reset"){Commit(self,Copy(self.base));}
+        if(self.search.index.Len()==0){return;}
+        if(cmd=="default" || cmd=="clear"){
+            let a=Copy(self.values);
+            if(cmd=="default"){a.Set(self.selected,self.base.Get(self.selected));}else{a.Set(self.selected,0);}
+            Commit(self,a);
+        }
+    }
+    pub fn Save(root:string){
+        self.confirm=false;self.editing=false;self.swap=-1;
+        if(!self.changed || self.conflict || !self.source.valid){return;}
+        if(!data.Save(root,self.source,self.values)){self.conflict=true;self.message="conflict";return;}
+        self.changed=false;self.message="saved";
+    }
+    pub fn Reload(root:string){
+        self.editing=false;self.swap=-1;
+        if(self.changed && !self.confirm){self.confirm=true;return;}
+        Begin(self,data.LoadFor(root,self.source.keyboard,self.source.flat));
+        ClearDraft(self);
+    }
+    pub fn Keyboard(key:int64,ctrl:bool,text:string,root:string)->bool{
+        if(self.locating){
+            if(key==27){self.locating=false;self.message="";return true;}
+            if(ctrl || key<=0 || key>=256 || key==16 || key==17 || key==18){return true;}
+            let index=kb.Locate(key);
+            if(index<0){self.message="unsupported";return true;}
+            self.locating=false;
+            Filter(self,"");
+            Pick(self,index);
+            return true;
+        }
+        if(key==27){
+            self.confirm=false;
+            if(self.editing || self.search.query!=""){
+                self.editing=false;self.replace=false;Filter(self,"");return true;
+            }
+            if(self.swap>=0){self.swap=-1;return true;}
+            return !CanLeave(self);
+        }
+        if(!self.source.valid){return true;}
+        // Hover, key release and paint events between the two clicks must not
+        // cancel an explicit Reload confirmation.
+        if(key==0 || key==16 || key==17 || key==18 || key==257 || key>258){return true;}
+        self.confirm=false;
+        if(ctrl && key!=258){
+            if(key==83){Save(self,root);}
+            if(key==90){Edit(self,"undo");}
+            if(key==89){Edit(self,"redo");}
+            if(key==70 || (key==65 && self.editing)){self.editing=true;self.replace=self.search.query!="";}
+            return true;
+        }
+        if(key==38){Move(self,-1);}
+        if(key==40){Move(self,1);}
+        if(key==33){Move(self,-ROWS);}
+        if(key==34){Move(self,ROWS);}
+        if(key==36){Move(self,-self.keys.Len());}
+        if(key==35){Move(self,self.keys.Len());}
+        if(key==13 && self.search.index.Len()>0){Pick(self,self.selected);return true;}
+        if(self.editing){
+            var q=self.search.query;
+            if(key==8 || key==46){
+                if(self.replace){q="";}else if(key==8 && q.Len()>0){q=q.Substr(0,q.Len()-1);}
+                Filter(self,q);self.replace=false;
+            }
+            if(key==258 && text!=""){
+                if(self.replace){q="";}
+                Filter(self,q+text);self.replace=false;
+            }
+        }
+        return true;
+    }
+    pub fn Click(cmd:string,root:string){
+        let was_locating=self.locating;
+        self.locating=false;
+        if(cmd=="reload"){Reload(self,root);return;}
+        self.confirm=false;
+        if(!self.source.valid){return;}
+        self.editing=cmd=="search";self.replace=self.editing && self.search.query!="";
+        if(self.editing){return;}
+        if(cmd=="locate" && self.source.keyboard){self.locating=!was_locating;self.message="";return;}
+        if(cmd.StartsWith("control:")){
+            var i:int32=0;
+            while(i<self.keys.Len()){
+                if(cmd=="control:"+self.keys.Get(i)){Pick(self,i);break;}
+                i+=1;
+            }
+            return;
+        }
+        if(cmd.StartsWith("bit:")){
+            var bit:int64=1;
+            while(bit<=64){
+                if(cmd=="bit:"+ToString(bit)){Toggle(self,bit);break;}
+                bit*=2;
+            }
+            return;
+        }
+        if(cmd=="save"){Save(self,root);return;}
+        Edit(self,cmd);
+    }
+    fn Wheel(steps:int64){
+        let s=self.search;
+        s.first=Math.Imax(0,Math.Imin(s.index.Len()-ROWS,s.first-steps*3));
+    }
 }
 pub fn View()->View{return Create(data.Empty());}
 pub fn KeyboardView(flat:bool)->View{return Create(data.Blank(true,flat));}
@@ -37,7 +225,7 @@ fn Create(file:data.File)->View{
         if(!file.keyboard && i<4){label=label+" dpad left stick move "+name;}
         labels.Push(label);i+=1;
     }
-    return new View{source:file,keys:names,base:data.DefaultsFor(file),labels:labels,en:en,cn:cn,
+    return new View{source:Snapshot(file),keys:names,base:data.DefaultsFor(file),labels:labels,en:en,cn:cn,
         values:Copy(file.values),selected:0,search:gui.search(),history:history,index:0,changed:false,
         conflict:false,editing:false,replace:false,swap:-1,message:"",confirm:false,locating:false,
         root:"",draftSlot:recovery.Slot()};
@@ -54,30 +242,9 @@ fn Same(a:List<int64>,b:List<int64>)->bool{
     while(i<a.Len()){if(a.Get(i)!=b.Get(i)){return false;}i+=1;}
     return true;
 }
-pub fn Filter(m:View,q:string){
-    if(q.Len()>48 || q.Contains("\n") || q.Contains("\r") || q.Contains("\t")){return;}
-    let s=m.search;
-    s.active=m.selected;
-    gui.filter(s,m.labels,q);
-    s.first=0;
-    if(s.index.Len()>0){
-        m.selected=s.index.Get(s.selected as int32) as int32;
-        gui.select_index(s,m.selected,ROWS);
-    }
-}
-pub fn Begin(m:View,file:data.File){
-    m.source=file;m.conflict=!file.valid;
-    m.values=Copy(file.values);
-    m.history.Clear();m.history.Push(new Step{values:m.values});
-    m.index=0;m.changed=false;m.swap=-1;m.locating=false;
-    m.editing=false;m.replace=false;m.confirm=false;m.message="";
-    Filter(m,"");
-}
-pub fn Open(m:View,root:string){
-    m.selected=0;m.root=root;
-    Begin(m,data.LoadFor(root,m.source.keyboard,m.source.flat));
-    let _=RestoreDraft(m);
-}
+pub fn Filter(m:View,q:string){m.Filter(q);}
+pub fn Begin(m:View,file:data.File){m.Begin(file);}
+pub fn Open(m:View,root:string){m.Open(root);}
 fn DraftKey(file:data.File)->string{
     if(file.keyboard){return "draft/device/keyboard/"+ToString(file.flat);}
     return "draft/device/gamepad";
@@ -96,21 +263,7 @@ pub fn Checkpoint(m:View)->bool{
 pub fn DraftAvailable(m:View)->bool{
     return m.root!="" && m.source.valid && recovery.TextAvailable(m.root,DraftKey(m.source),m.source.revision);
 }
-pub fn RestoreDraft(m:View)->bool{
-    if(!DraftAvailable(m)){return false;}
-    let key=DraftKey(m.source);
-    let text=recovery.LoadText(m.draftSlot,m.root,key,m.source.revision);
-    let values=data.DecodeFor(m.source,text);
-    if(values.Len()!=m.keys.Len() || data.EncodeFor(m.source,values)!=text){return false;}
-    let saved:List<int64> = Copy(m.source.values);
-    m.values=values;
-    let h:List<Step> = List.New();
-    h.Push(new Step{values:saved});
-    h.Push(new Step{values:values});
-    m.history=h;m.index=1;m.changed=true;
-    m.editing=false;m.replace=false;m.swap=-1;m.confirm=false;m.message="";
-    return true;
-}
+pub fn RestoreDraft(m:View)->bool{return m.RestoreDraft();}
 fn ClearDraft(m:View){
     if(m.root=="" || !m.source.valid){return;}
     let key=DraftKey(m.source);
@@ -118,39 +271,17 @@ fn ClearDraft(m:View){
     let cleared=recovery.CheckpointText(m.draftSlot,m.root,key,m.source.revision,"",false);
 }
 pub fn Dirty(m:View)->bool{return m.changed;}
-pub fn CanLeave(m:View)->bool{
-    m.confirm=false;m.swap=-1;m.editing=false;m.locating=false;
-    if(m.changed){m.message="pending";return false;}
-    return true;
-}
-pub fn Select(m:View,index:int32){
-    if(index<0 || index>=m.keys.Len()){return;}
-    if(gui.select_index(m.search,index,ROWS)){m.selected=index;}
-}
+pub fn CanLeave(m:View)->bool{return m.CanLeave();}
+pub fn Select(m:View,index:int32){m.Select(index);}
 pub fn Move(m:View,delta:int64){
     if(m.search.index.Len()==0){return;}
     gui.scroll(m.search,ROWS,delta);
     Select(m,m.search.index.Get(m.search.selected as int32) as int32);
 }
 // Scrolling a list should not change the binding being edited.
-pub fn Wheel(m:View,steps:int64){
-    let s=m.search;
-    s.first=Math.Imax(0,Math.Imin(s.index.Len()-ROWS,s.first-steps*3));
-}
-fn Use(m:View,index:int32){
-    m.index=index;m.values=m.history.Get(index).values;
-    m.changed=!Same(m.values,m.source.values);
-    m.message="";m.confirm=false;m.swap=-1;
-}
-fn Commit(m:View,next:List<int64>){
-    if(Same(next,m.values)){return;}
-    let h:List<Step> = List.New();
-    var i:int32=0;
-    if(m.index>=48){i=m.index-47;}
-    while(i<=m.index){h.Push(m.history.Get(i));i+=1;}
-    h.Push(new Step{values:next});
-    m.history=h;Use(m,h.Len()-1);
-}
+pub fn Wheel(m:View,steps:int64){m.Wheel(steps);}
+fn Use(m:View,index:int32){m.Use(index);}
+fn Commit(m:View,next:List<int64>){m.Commit(next);}
 pub fn Has(mask:int64,bit:int64)->bool{return bit>0 && mask/bit%2==1;}
 pub fn BitIndex(bit:int64)->bool{
     return bit==1 || bit==2 || bit==4 || bit==8 || bit==16 || bit==32 || bit==64;
@@ -161,126 +292,12 @@ pub fn Toggle(m:View,bit:int64){
     if(Has(old,bit)){a.Set(m.selected,old-bit);}else{a.Set(m.selected,old+bit);}
     Commit(m,a);
 }
-pub fn Pick(m:View,index:int32){
-    if(!m.source.valid || index<0 || index>=m.keys.Len()){return;}
-    if(!gui.select_index(m.search,index,ROWS)){return;}
-    m.selected=index;
-    if(m.swap>=0){
-        let a=Copy(m.values);
-        a.Set(m.swap,m.values.Get(index));a.Set(index,m.values.Get(m.swap));
-        m.swap=-1;Commit(m,a);
-    }
-    m.message="";m.editing=false;m.confirm=false;
-}
-pub fn Edit(m:View,cmd:string){
-    if(!m.source.valid){return;}
-    m.confirm=false;m.editing=false;
-    if(cmd=="swap"){
-        if(m.swap>=0){m.swap=-1;}else{m.swap=m.selected;}
-        return;
-    }
-    m.swap=-1;
-    if(cmd=="undo" && m.index>0){Use(m,m.index-1);}
-    if(cmd=="redo" && m.index+1<m.history.Len()){Use(m,m.index+1);}
-    if(cmd=="reset"){Commit(m,Copy(m.base));}
-    if(m.search.index.Len()==0){return;}
-    if(cmd=="default" || cmd=="clear"){
-        let a=Copy(m.values);
-        if(cmd=="default"){a.Set(m.selected,m.base.Get(m.selected));}else{a.Set(m.selected,0);}
-        Commit(m,a);
-    }
-}
-pub fn Save(m:View,root:string){
-    m.confirm=false;m.editing=false;m.swap=-1;
-    if(!m.changed || m.conflict || !m.source.valid){return;}
-    if(!data.Save(root,m.source,m.values)){m.conflict=true;m.message="conflict";return;}
-    m.changed=false;m.message="saved";
-}
-pub fn Reload(m:View,root:string){
-    m.editing=false;m.swap=-1;
-    if(m.changed && !m.confirm){m.confirm=true;return;}
-    Begin(m,data.LoadFor(root,m.source.keyboard,m.source.flat));
-    ClearDraft(m);
-}
+pub fn Pick(m:View,index:int32){m.Pick(index);}
+pub fn Edit(m:View,cmd:string){m.Edit(cmd);}
+pub fn Save(m:View,root:string){m.Save(root);}
+pub fn Reload(m:View,root:string){m.Reload(root);}
 
 // Navigation keys act on filtered indices. WM_CHAR is text, even when
 // the host retains the preceding Ctrl+F modifier sample.
-pub fn Keyboard(m:View,key:int64,ctrl:bool,text:string,root:string)->bool{
-    if(m.locating){
-        if(key==27){m.locating=false;m.message="";return true;}
-        if(ctrl || key<=0 || key>=256 || key==16 || key==17 || key==18){return true;}
-        let index=kb.Locate(key);
-        if(index<0){m.message="unsupported";return true;}
-        m.locating=false;
-        Filter(m,"");
-        Pick(m,index);
-        return true;
-    }
-    if(key==27){
-        m.confirm=false;
-        if(m.editing || m.search.query!=""){
-            m.editing=false;m.replace=false;Filter(m,"");return true;
-        }
-        if(m.swap>=0){m.swap=-1;return true;}
-        return !CanLeave(m);
-    }
-    if(!m.source.valid){return true;}
-    // Hover, key release and paint events between the two clicks must not
-    // cancel an explicit Reload confirmation.
-    if(key==0 || key==16 || key==17 || key==18 || key==257 || key>258){return true;}
-    m.confirm=false;
-    if(ctrl && key!=258){
-        if(key==83){Save(m,root);}
-        if(key==90){Edit(m,"undo");}
-        if(key==89){Edit(m,"redo");}
-        if(key==70 || (key==65 && m.editing)){m.editing=true;m.replace=m.search.query!="";}
-        return true;
-    }
-    if(key==38){Move(m,-1);}
-    if(key==40){Move(m,1);}
-    if(key==33){Move(m,-ROWS);}
-    if(key==34){Move(m,ROWS);}
-    if(key==36){Move(m,-m.keys.Len());}
-    if(key==35){Move(m,m.keys.Len());}
-    if(key==13 && m.search.index.Len()>0){Pick(m,m.selected);return true;}
-    if(m.editing){
-        var q=m.search.query;
-        if(key==8 || key==46){
-            if(m.replace){q="";}else if(key==8 && q.Len()>0){q=q.Substr(0,q.Len()-1);}
-            Filter(m,q);m.replace=false;
-        }
-        if(key==258 && text!=""){
-            if(m.replace){q="";}
-            Filter(m,q+text);m.replace=false;
-        }
-    }
-    return true;
-}
-pub fn Click(m:View,cmd:string,root:string){
-    let was_locating=m.locating;
-    m.locating=false;
-    if(cmd=="reload"){Reload(m,root);return;}
-    m.confirm=false;
-    if(!m.source.valid){return;}
-    m.editing=cmd=="search";m.replace=m.editing && m.search.query!="";
-    if(m.editing){return;}
-    if(cmd=="locate" && m.source.keyboard){m.locating=!was_locating;m.message="";return;}
-    if(cmd.StartsWith("control:")){
-        var i:int32=0;
-        while(i<m.keys.Len()){
-            if(cmd=="control:"+m.keys.Get(i)){Pick(m,i);break;}
-            i+=1;
-        }
-        return;
-    }
-    if(cmd.StartsWith("bit:")){
-        var bit:int64=1;
-        while(bit<=64){
-            if(cmd=="bit:"+ToString(bit)){Toggle(m,bit);break;}
-            bit*=2;
-        }
-        return;
-    }
-    if(cmd=="save"){Save(m,root);return;}
-    Edit(m,cmd);
-}
+pub fn Keyboard(m:View,key:int64,ctrl:bool,text:string,root:string)->bool{return m.Keyboard(key,ctrl,text,root);}
+pub fn Click(m:View,cmd:string,root:string){m.Click(cmd,root);}

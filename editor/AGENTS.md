@@ -53,7 +53,7 @@
 
 - Scene 显隐见 `openspec/changes/scene-visibility`，使用用户本地稳定 ID，绝不写入工程、参与玩法或打包。执行 `pwsh -NoProfile -File tests/scene_visibility.ps1`（窗口输入及重启）、`tests/scene_mask_gpu.ps1`（重叠几何及 GLB）、`tests/scene_storage.ps1`（存储隔离）和 `tests/visibility_matrix.ps1`（双投影 GPU 拾取）。矩阵按唯一输入计数，不能将每次读回算作独立功能、安装或端到端 UI 用例。
 
-Windows x64 Wang AOT。遵循根 AGENTS.md，只用私有 BlackEngine 的 main。先读 openspec/changes/desktop-editor 与根 openspec/changes/unified-editor-workspace。
+Windows x64 Wang AOT。遵循根 AGENTS.md，只用公开仓库 `neko233-com/BlackEngine` 的 `main`。先读 openspec/changes/desktop-editor 与根 openspec/changes/unified-editor-workspace。
 
 - 打开工程绝不构建、执行源码或按工程声明搜索 SDK；只有用户显式触发才启动可信引擎的固定脚本，逐个传参。
 - 场景与游戏设置编辑目标为 game.settings.json 和 assets/main.scene；仅未声明 scene 且无 main.scene 的旧工程沿用 assets/game.scene.json。Scene 投影与漫游见 openspec/changes/perspective-scene，修改后运行 tests/perspective.ps1、tests/grid.ps1 和 verify-authoring.ps1。按稳定 ID，保存前检查原始字节 SHA-256，外部冲突保留本地草稿和磁盘内容。保留撤销与重做。

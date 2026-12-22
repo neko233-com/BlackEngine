@@ -1,0 +1,172 @@
+import gui;
+import "Preview.wang" as preview;
+import os;
+import "../src/DesktopPet.wang" as pet;
+import "../src/AppKit.wang" as app;
+import "Art.wang" as art;
+import "Proof.wang" as proof;
+import "Shaped.wang" as shaped;
+@Version("1")
+
+fn Status()->string {
+    let platform=os.platform();
+    if(platform=="macos"){return "macos hd=AppKit/OpenGL desktop=AppKit/NSOpenGLContext shaped=unsupported";}
+    if(platform=="windows"){return "windows hd=Win32/WGL desktop=unsupported shaped=SetWindowRgn alpha=no verified=no";}
+    if(platform=="linux"){
+        let backend=shaped.Backend();
+        if(backend!="x11"){return "linux hd=X11-only desktop=unsupported shaped="+backend+" wayland=unsupported";}
+        return "linux hd=X11/GLX desktop=unsupported shaped=X11/SHAPE alpha=no verified=no";
+    }
+    return platform+" hd=unsupported desktop=unsupported";
+}
+
+fn Input(v:gui.Ui,p:pet.Pet,s:pet.Screens,panel:app.Panel)->bool {
+    if(v.close || v.key==27 || v.key==516){return false;}
+    var px=v.host.x;var py=v.host.y;
+    if(panel.appKit){
+        panel.Mouse();
+        px+=p.x;py+=p.y;
+        if(p.held && v.key!=514){px=panel.px;py=panel.py;}
+    }
+    if(v.key==513){
+        if(p.held){p.Cancel();gui.release_pointer(v);}
+        else if(p.Down(px,py) && !gui.capture_pointer(v)){p.Cancel();}
+    }else if(v.key==514){
+        p.Up(s,px,py);gui.release_pointer(v);
+    }else if(p.held){
+        if(!gui.has_capture(v) || (panel.appKit && !panel.primary)){
+            p.Cancel();gui.release_pointer(v);
+        }else if(v.key==512 || panel.appKit){p.Move(s,px,py);}
+    }
+    if(!p.held && v.wheel!=0){
+        var scale=p.scale+10;
+        if(v.wheel<0){scale=p.scale-10;}
+        p.SetScale(s,scale);
+    }
+    return true;
+}
+
+fn Run(v:gui.Ui,panel:app.Panel,desktop:bool,passEnabled:bool,probe:bool,path:string)->bool {
+    let p=pet.New();
+    let stage=pet.Displays();
+    if(desktop){
+        if(!panel.Open(v.host.hwnd,v.host.rc,passEnabled)){Io.Println(panel.error);return false;}
+        let first=panel.displays.items.Get(0);
+        if(!p.Restore(panel.displays,first.id,first.x+first.w-300,first.y+first.h-232,100)){return false;}
+        if(probe && passEnabled){
+            if(!panel.ProbePassThrough()){return false;}
+            Io.Println("pet.appkit ignoresMouseEvents=true,false workAreas="+ToString(panel.displays.items.Len()));
+        }
+        if(!probe){panel.Mouse();}
+        if(!panel.Sync(p)){return false;}
+    }else{
+        if(!preview.Start(stage,p)){return false;}
+    }
+    let brush=art.New();
+    var frames:int64=0;
+    let start=gui.micros();
+    var last=start;
+    var refreshAt=start+2000000;
+    var limit:int64=60000000;
+    if(probe){limit=3000000;}
+    var sampled=false;
+    while(true){
+        let before=gui.micros();
+        if(before-start>=limit || before<last || frames>=3600){break;}
+        gui.poll(v);
+        if(v.close || v.key==27 || v.key==516){break;}
+        if(desktop){
+            if(before>=refreshAt){
+                if(!panel.Refresh() || !p.Reconcile(panel.displays)){return false;}
+                if(!p.held && gui.has_capture(v)){gui.release_pointer(v);}
+                refreshAt=before+2000000;
+            }
+            if(!probe && !Input(v,p,panel.displays,panel)){break;}
+            p.Advance(panel.displays,before-last);
+            if(!panel.Sync(p)){Io.Println(panel.error);return false;}
+        }else{
+            let area=stage.items.Get(0);
+            if(v.width!=area.w || v.height!=area.h){
+                if(v.width<100 || v.height<100){
+                    p.Cancel();gui.release_pointer(v);Time.SleepMs(16);last=before;continue;
+                }
+                stage.Clear();
+                if(!stage.Add("preview",0,0,v.width,v.height) || !p.Reconcile(stage)){return false;}
+                if(!p.held && gui.has_capture(v)){gui.release_pointer(v);}
+            }
+            if(!probe && !Input(v,p,stage,panel)){break;}
+            p.Advance(stage,before-last);
+        }
+        last=before;
+        gui.begin(v);
+        brush.Paint(p,v.width,v.height,desktop);
+        if(!desktop && v.width>=570 && v.height>=160){
+            let left=(v.width-512)/2;
+            gui.box(v,left,v.height-58,512,32,0x192D48);
+            gui.label(v,left+14,v.height-52,481,"Drag to move  /  Tap to wave  /  Scroll to zoom  /  Esc",0xFBEBCD,0x192D48);
+        }
+        if(probe && frames==12){
+            if(!proof.Read(v,desktop,path)){Io.Println("pet.readback failed");return false;}
+            sampled=true;
+        }
+        gui.present(v);
+        frames+=1;
+        if(probe && frames>=36){break;}
+        let cost=gui.micros()-before;
+        if(cost>=0 && cost<16000){
+            let sleepMs=(16000-cost)/1000;
+            Time.SleepMs(sleepMs as int32);
+        }
+    }
+    Io.Println("pet.exit frames="+ToString(frames)+" ticks="+ToString(p.tick)+" taps="+ToString(p.taps)+
+        " dropped="+ToString(p.dropped)+" elapsedUs="+ToString(gui.micros()-start));
+    return !probe || sampled;
+}
+
+fn main(){
+    let args=Os.Args();
+    var mode="--status";
+    if(args.Len()>0){mode=args.Get(0);}
+    Io.Println(Status());
+    if(mode=="--status"){return;}
+    if(mode=="--smoke" || mode=="--desktop-shaped"){
+        if(args.Len()!=1){Io.Println("expected one mode");os.exit(2);return;}
+        let backend=shaped.Backend();
+        if(mode=="--desktop-shaped" && backend!="win32" && backend!="x11"){
+            Io.Println("shaped preview requires Win32 or X11: "+backend);os.exit(2);return;
+        }
+        let buffer=Ptr.Alloc(102432);
+        if(Ptr.IsNull(buffer)){Io.Println("region storage unavailable");os.exit(1);return;}
+        if(mode=="--smoke"){
+            let passed=shaped.Smoke(buffer);
+            Ptr.Free(buffer);
+            if(!passed){Io.Println("pet.smoke failed");os.exit(1);}
+            return;
+        }
+        let window=gui.window("Cinder / right-click to exit / 60 s",200,200);
+        let problem=shaped.Run(window,backend,buffer);
+        if(gui.has_capture(window)){gui.release_pointer(window);}
+        gui.shutdown(window);
+        Ptr.Free(buffer);
+        if(problem!=""){Io.Println(problem);os.exit(1);}
+        return;
+    }
+    let desktop=mode=="--desktop" || mode=="--desktop-solid" || mode=="--proof-desktop";
+    let probe=mode=="--proof-hd" || mode=="--proof-desktop";
+    if(!desktop && mode!="--hd" && !probe){Io.Println("invalid mode");os.exit(2);}
+    if(desktop && os.platform()!="macos"){Io.Println("transparent desktop requires AppKit");os.exit(2);}
+    if(os.platform()=="linux" && shaped.Env("DISPLAY").Trim()==""){Io.Println("HD preview requires an X11 display");os.exit(2);}
+    if(os.platform()!="macos" && os.platform()!="windows" && os.platform()!="linux"){os.exit(2);}
+    var path="";
+    if(probe && args.Len()==2){path=args.Get(1);}
+    if(args.Len()>1 && (path=="" || !path.EndsWith(".png"))){Io.Println("expected a PNG output path");os.exit(2);}
+    var w=preview.Width;var h=preview.Height;
+    if(desktop){w=200;h=200;}
+    let panel=app.New();
+    let v=gui.window("Cinder    /    Right-click to exit    /    60 s",w,h);
+    let ok=Run(v,panel,desktop,mode!="--desktop-solid",probe,path);
+    if(gui.has_capture(v)){gui.release_pointer(v);}
+    panel.Close();
+    gui.shutdown(v);
+    if(!ok){os.exit(1);}
+}

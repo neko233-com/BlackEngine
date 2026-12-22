@@ -7,7 +7,7 @@ Set-StrictMode -Version Latest
 . "$PSScriptRoot/player-boundary.ps1"
 $directories=[Collections.Generic.Dictionary[string,object]]::new([StringComparer]::Ordinal)
 function Assert-AuditName([string]$Name){
-    if(!$Name -or $Name -match '[\p{Cc}<>:"/\\|?*]|[. ]\z' -or
+    if(!$Name -or $Name.Length -gt 255 -or $Name -match '[\p{Cc}<>:"/\\|?*]|[. ]\z' -or
         $Name.Split('.')[0].Trim() -match '\A(con|aux|nul|prn|conin\$|conout\$|(?:com|lpt)[0-9¹²³])\z'){
         throw "Unsafe audit path component $Name"
     }
@@ -70,14 +70,14 @@ if($spec.Contains('source')){
 }
 $names=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
 function Add-AuditSource([string]$Path){
-    if($Path.Length -gt 234 -or $Path -cnotmatch '\Aassets/(?:[^/]+/)*[^/]+\.[a-zA-Z0-9]{1,12}\z' -or
+    if($Path.Length -gt 4090 -or [IO.Path]::GetFileName($Path).Length -gt 249 -or $Path -cnotmatch '\Aassets/(?:[^/]+/)*[^/]+\.[a-zA-Z0-9]{1,12}\z' -or
        $Path -match '_audit\.[^.]+\z' -or !$names.Add($Path) -or $names.Count -gt 65536){throw "Invalid or duplicate audit source $Path"}
 }
 foreach($kind in 'files','folders'){
     if(!$spec.Contains($kind)){continue}
     if($spec[$kind] -isnot [array]){throw "Expected array for $kind"}
     foreach($path in $spec[$kind]){
-        if($path -isnot [string] -or $path -cnotmatch '\Aassets(?:/|\z)' -or $path.Length -gt 234){throw 'Expected relative assets path'}
+        if($path -isnot [string] -or $path -cnotmatch '\Aassets(?:/|\z)' -or $path.Length -gt 4090){throw 'Expected relative assets path'}
         if($kind -eq 'files'){Add-AuditSource $path;continue}
         $null=Get-AuditInput $path $true
         $queue=[Collections.Generic.Queue[string]]::new()

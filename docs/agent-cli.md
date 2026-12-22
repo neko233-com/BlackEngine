@@ -1,44 +1,134 @@
-# Agent 接口：引擎 CLI + 内置工具面 + skills
+# Agent 的工程编辑与引擎命令
 
-实现：`src/tools/ToolRegistry.wang`（内置工具注册表/执行器接口）、`src/editor/EditorTools.wang`（编辑器工具与执行器）、`src/agent/ContextPack.wang`（确定性上下文包）、`src/AgentCli.wang`（唯一引擎 CLI 入口）、`scripts/test-agent.ps1`（CLI 验收）。状态口径见 `docs/unity-parity.md`。
+要修改已有工程，使用 `be editor inspect`、`preview` 和 `patch`。它们在创建原生窗口前返回。要在同一个进程里拼装 Prefab、撤销和重做，使用 [`be agent batch`](#拼装-prefab)。两条路径都从 [tools/be.ps1](../tools/be.ps1) 进入。
+
+## 在工程里定位节点并试改
+
+在 Full 压缩包的解压目录或源码仓库根目录用 pwsh 7.7+ 运行。将 `./MyGame` 换成 Demo2D 或 Demo3D 工程目录。先读取当前 Editor 的 `be.agent/1` 能力表，再查询场景。`fields` 列出允许修改的字段，`query` 描述支持的查询选项。
+
+```powershell
+$be = './tools/be.ps1'
+$project = './MyGame'
+$api = & $be editor inspect $project agent | ConvertFrom-Json
+$api.fields
+$api.query
+$page = & $be editor inspect $project scene --query cube --limit 10 --offset 0 | ConvertFrom-Json -DateKind String
+$page.items | Select-Object id,name,mesh,parent
+if ($null -ne $page.nextOffset) {
+    $next = & $be editor inspect $project scene --query cube --limit 10 --offset $page.nextOffset --expect $page.revision | ConvertFrom-Json -DateKind String
+}
+```
+
+`--query` 在名称和网格字段中查找字面子串，支持中文，英文忽略大小写。按源文件顺序返回匹配项，`total` 是匹配总数。`--limit` 默认 25，范围 1–100。`--offset` 默认 0，范围 0–16384。末页的 `nextOffset` 为 `null`。翻页时传入第一页的 `revision`，发生冲突就重新查询。节点 `id` 与父节点 `parent` 保留整数精度，根节点的 `parent` 为 `null`。`--node` 与 `--query` 互斥，同时省略时返回完整场景。
+
+### 先预览一个节点
+
+从结果中确认目标，用稳定的 `id` 读取节点详情。下面以第一页首项为例，只试改名称。场景数字 ID 作用于当前场景，跨文件引用使用[资产 GUID](asset-guid.md)。
+
+```powershell
+if (!$page.items.Count) { throw '请更换关键词' }
+$id = [string]$page.items[0].id
+$node = & $be editor inspect $project scene --node $id | ConvertFrom-Json -DateKind String
+if ($node.revision -cne $page.revision) { throw '场景已改变，请重新定位节点' }
+$edit = @('--node', $id, '--expect', $node.revision, '--name', '入口灯')
+$trial = & $be editor preview $project scene @edit | ConvertFrom-Json -DateKind String
+$trial | Select-Object file,revision,nextRevision,changed,changedFields,value
+```
+
+`preview` 检查候选内容，保留工程文件和撤销历史。`value` 只返回选中节点或游戏设置，`revision` 与 `nextRevision` 分别是当前和预计保存后的**完整文档** SHA-256。`changedFields` 显示实际变化的字段。不要从响应中的局部 JSON 重算文档版本。
+
+### 确认后保存
+
+下段会写入工程。复用预览时的字段和原始版本，跳过无变化的提交。`patch` 重新验证文档并在保存时检查磁盘基线。每条命令只针对一份文档。
+
+```powershell
+if ($trial.changed) {
+    $saved = & $be editor patch $project scene @edit | ConvertFrom-Json -DateKind String
+    if ($saved.revision -cne $trial.nextRevision) { throw '请回读场景核对保存结果' }
+}
+```
+
+### 工程源文件与构建产物
+
+| 入口 | 对应文件与操作 |
+|---|---|
+| `editor inspect PROJECT agent` | 读取当前版本的命令和字段。工程入口由 `blackengine.project.json` 指定。 |
+| `editor inspect PROJECT scene` | 新工程主场景为 `assets/main.scene`。用响应的 `file` 确认实际路径。预览和保存都需要 `--node ID`，可修改 `name`、`rgb`、`position`、`scale`、`yaw`、`actor`。 |
+| `editor inspect PROJECT game` | `game.settings.json` 使用独立版本。用该版本执行 `editor preview PROJECT game --expect REV --speed 4`，确认后把 `preview` 换成 `patch`。 |
+| `editor inspect PROJECT player` | 只读 `player.settings.json` 中的应用身份。`library` 也只读。`production` 有单独的 `--op` 操作。 |
+| `modules build PROJECT NEW_DIRECTORY high web` | 在新目录生成 `modules.json`、`gameplay.pack.json` 和 `gameplay.wanglib`。工程预览和保存不会重建这些文件，也不会更新已发布的 Player。 |
+
+### 处理命令失败
+
+外部进程可以直接调用 `pwsh -NoProfile -File ./tools/be.ps1 editor inspect ./MyGame scene --query cube --limit 10 --offset 0`。当原生 Editor 已返回结果时，标准输出为一行 JSON。成功退出码为 0。参数或字段非法返回 2。版本冲突返回 3 和 `{"error":"Revision conflict"}`，保存冲突或写入失败也可能返回 3。先回读磁盘状态，再合并改动并重新预览。启动前的路径校验或构建错误可能没有 Editor JSON。
+
+在另一份 PowerShell 脚本里通过 `& $be editor …` 调用时，失败抛出异常，用 `try/catch` 处理。原生返回码可从 `$_.Exception.Data['BlackEngine.EditorExit']` 读取。macOS 本机已通过 [source_project.ps1](../editor/tests/source_project.ps1) 验证旧版本和非法字段各只返回一行 JSON、退出码分别为 3 和 2，工程设置摘要保持不变。更多字段约束和检索实测见[编辑器局部修改](../editor/docs/agent-local-edit.md)。
+
+## 项目文件与构建命令
+
+以下命令通过 `tools/be.ps1` 调用本机 Wang 工具。项目路径相对于当前目录。它们独立于进程中的 `agent batch` 注册表。
+
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 asset mmd ./MyGame assets/Sail.pmx --motion assets/Sail.vmd --textures
+pwsh -NoProfile -File ./tools/be.ps1 package list
+pwsh -NoProfile -File ./tools/be.ps1 package plan ./MyGame mmd tiled ui
+pwsh -NoProfile -File ./tools/be.ps1 package verify ./MyGame
+pwsh -NoProfile -File ./tools/be.ps1 modules init ./MyGame
+pwsh -NoProfile -File ./tools/be.ps1 modules plan ./MyGame high web
+pwsh -NoProfile -File ./tools/be.ps1 modules build ./MyGame ./Candidate high web
+pwsh -NoProfile -File ./tools/be.ps1 modules verify ./Player
+pwsh -NoProfile -File ./tools/be.ps1 modules check-update ./Player ./Candidate
+```
+
+[MMD 检查](mmd-models.md) 成功后补齐工程 GUID。[依赖计划](optional-packages.md) 只输出建议，`verify` 检查实际声明及锁。[模块配置](player-modules.md) 的 `init` 只允许初次写入，`plan` 只预览，`build` 需要新的模块目录。最后一条检查已知基础包和候选的模块兼容性，不安装更新。
 
 ## 1. 架构：引擎内置能力，统一走 CLI
 
-参考 Unity 的 CLI/Editor 集成路线：自动化只有一个入口，直接在引擎进程/编辑器会话里执行工具。
+以下命令使用进程内的 `be agent` 注册表。相关实现见 [ToolRegistry](../src/tools/ToolRegistry.wang)、[EditorTools](../src/editor/EditorTools.wang)、[ContextPack](../src/agent/ContextPack.wang) 和 [AgentCli](../src/AgentCli.wang)。[CLI 验收](../scripts/test-agent.ps1) 与[功能状态](unity-parity.md) 分开记录。
 
 - 引擎拥有**注册表 + 执行器**：`ToolRegistry` 声明工具 schema，`ToolExecutor` 动态派发到真实 `EditorState`。
-- AI / 编辑器自动化统一走 `src/AgentCli.wang`（本地脚本用 `tools/be.ps1 agent ...` 包装）。
+- `src/AgentCli.wang` 通过 `tools/be.ps1 agent ...` 调用。要将改动写入指定工程，请选择上面的 `editor patch`，或使用对应的 DataAsset 文件命令。
 - 仓库**不再包含独立 MCP server 进程、NDJSON 传输、JSON-RPC 信封或相关文档/测试**；`batch` 在同一个 `EditorState` 上连续执行多个工具调用，覆盖原来的多请求会话能力。
 - Wang 没有函数指针，但有 `interface` 动态派发，工具面是纯数据、无时钟/随机、可确定性测试。
 
 ## 2. 引擎 CLI
 
-```bash
-"$WANG_EXE" run src/AgentCli.wang -- tools
-"$WANG_EXE" run src/AgentCli.wang -- resources
-"$WANG_EXE" run src/AgentCli.wang -- resource blackengine://scene
-"$WANG_EXE" run src/AgentCli.wang -- stats
-"$WANG_EXE" run src/AgentCli.wang -- call editor.scene.list
-"$WANG_EXE" run src/AgentCli.wang -- call editor.select '{"id":1}'
-"$WANG_EXE" run src/AgentCli.wang -- batch '[{"tool":"editor.entity.add","args":{}},{"tool":"editor.stats","args":{}}]'
-"$WANG_EXE" run src/AgentCli.wang -- pack        # 上下文包 JSON
-"$WANG_EXE" run src/AgentCli.wang -- pack text   # 上下文包纯文本
-"$WANG_EXE" run src/AgentCli.wang -- wanglib     # 自动装载状态 JSON
-"$WANG_EXE" run src/AgentCli.wang -- wanglib whm tests/fixtures/wanglib-e2e/wyabi_probe.whm
-"$WANG_EXE" run src/AgentCli.wang -- wanglib probe tests/fixtures/wanglib-e2e/wyabi_probe.whm 77
-```
+Full 版的 `be agent` 使用包内的原生程序。执行下列命令无需预先安装 Wang 或 Git。源码开发时同一入口运行 `src/AgentCli.wang`。
 
-PowerShell 包装：`pwsh -NoProfile -File tools/be.ps1 agent tools`（其余参数原样透传）。
+```powershell
+$be = './tools/be.ps1'
+& $be agent tools
+& $be agent resources
+& $be agent resource blackengine://scene
+& $be agent stats
+& $be agent call editor.scene.list
+& $be agent call editor.select '{"id":1}'
+& $be agent pack text
+```
 
 行为约定：
 
 - `tools` / `resources` 返回单个 JSON 对象（`{"tools":[...]}` / `{"resources":[...]}`），按注册顺序，无 JSON-RPC 信封。
 - `call <tool> [json-args]` 直接返回执行器结果；未知工具或非对象参数返回 `{"ok":false,"error":"..."}`，不进入执行器。
-- `batch <json-array>` 依次执行 `{"tool":"...","args":{...}}`，返回结果 JSON 数组；同一批次共享一个 `EditorState`。
+- `batch <json-array>` 接受 `{"tool":"...","args":{...}}` 数组，按输入顺序返回结果。场景批次共享一个 `EditorState`。文件批次只接受下述 data.set-int。
 - `resource <uri>` 经 `ResourceReader` 读取实时内容，返回 `{"ok":true,"uri","mimeType","text"}`。
 - `stats` 输出 `tools=<n> calls=<n> rejected=<n>`；`pack text` 与 usage 为纯文本。
-- 启动时 `src/runtime/WanglibHost.wang` 的 `AutoLoadFromEnv()` 自动装载可选 `.whm`/`.wanglib` sidecar（`BE_WHM`/`BE_WANGLIB` 优先）并把 DirectNative/ToNative 绑定到宿主 `NativeCallout`；`wanglib` 子命令：默认返回状态 JSON，`whm <path>`/`lib <path>` 重置并装载，`callout <value>` 重绑宿主回调，`probe <whm> <value>` 一次完成装载+回调+经真实运行时分派调用首个 native 入口，`invoke-native` 调当前宿主已加载入口。
+- 源码开发入口显式执行 `be agent wanglib` 时才读取旧版 `.whm` 与 `.wanglib` 诊断数据。该命令只用于受信任的开发夹具。Full 版的 `be agent` 不提供此子命令。
 - 输出为单行 `Json.Stringify`（键排序），可逐字节断言；纯入口 `CliRun(args) -> string` 可被测试直接调用，`main` 只负责打印。
+
+### 修改 DataAsset 整数
+
+在受信的项目目录运行 `be agent data set-int <path.asset> <field> <integer> [assets/<group>.catalog.json]`。示例见 [ChronoArena 的改值与重导入](../examples/ChronoArena/EnemyData.md)。这是文件命令，不创建场景或编辑器撤销记录。
+
+路径从当前项目的 `assets/` 开始。只修改规范 YAML 中已有的 int 字段，要求 id 与 be.asset/1 侧车一致，整数范围为 ±9007199254740991。传入目录时要求每行只有 id、file、sha256 三个无转义字符串，目标 GUID 和原摘要各自唯一。省略目录只改资产，原摘要失效后导入会拒绝。
+
+调用方检查返回 JSON 的 `ok`。成功返回 path、guid、field、value、sha256 和可选 catalog。失败返回 error。文件分别原子替换，目录写入失败时，只有资产和侧车仍与预期一致才尝试回滚。遇到冲突或进程中断时先核对两份文件，再运行 `be library verify`。
+
+### 批量编辑 DataAsset
+
+在受信项目中执行 `pwsh -NoProfile -File ../../tools/be.ps1 agent batch (Get-Content ./tests/CombatBatch.json -Raw)` 可直接改写源文件。这里使用 [ChronoArena 的示例路径](../examples/ChronoArena/tests/CombatBatch.json)。每项 tool 为 `data.set-int`，args 恰好包含 path、field、value、catalog 四个字符串。整数写作 `"37"`。禁止重复指定同一资产的同一字段，或混入场景工具。
+
+CLI 先检查整批参数和源文件。预检失败的元素提供 error，其他元素返回 ok=false 和 skipped=true。写入阶段遇错停止，先前写入的源文件可能保留。调用方须检查每一项的 ok。文件批次不会创建 EditorState 或导入资源。需要检查游戏数值范围和整组发布时，用 [ChronoArena 预览与应用](../examples/ChronoArena/EnemyData.md)。
 
 ## 3. 编辑器工具（共 18 个）
 
@@ -59,13 +149,21 @@ PowerShell 包装：`pwsh -NoProfile -File tools/be.ps1 agent tools`（其余参
 | `editor.undo` | — | 撤销最近一条记录的编辑器动作（返回 `undone`） |
 | `editor.redo` | — | 重做最近被撤销的动作（返回 `redone`） |
 | `editor.snap.toggle` | — | 切换网格吸附；返回新的 `snap` 状态与 `step` |
-| `editor.step` | — | Play 模式下一帧步进；Edit 模式下无动作 |
+| `editor.step` | — | 在 Play 模式记录一次步进请求，CLI 不推进游戏模拟时钟 |
 | `editor.load` | `path:string` | 从文件加载场景文档（清空历史） |
 | `editor.prefab.compose` | `name, gameObjects, offset?, dryRun?` | 预检或一次放置多物件 Prefab，返回 ID 映射 |
 
 ### 拼装 Prefab
 
-从仓库根目录运行。下面的同一个 batch 新建两张牌，撤销后重做，再读回第二张牌。
+在已解压的 Full 版中可以直接拼装一个物体。以下四条命令共用一份内存场景。撤销后有四个物体，重做后有五个，最后选中编号 4。另一次调用会打开新场景。
+
+```powershell
+$plan = '[{"tool":"editor.prefab.compose","args":{"name":"Deck","gameObjects":[{"localId":9,"name":"Ace","mesh":"cube"}]}},{"tool":"editor.undo"},{"tool":"editor.redo"},{"tool":"editor.stats"}]'
+$result = & ./tools/be.ps1 agent batch $plan | ConvertFrom-Json
+$result | Select-Object ok,selected,entities,undone,redone
+```
+
+源码仓库另有一个示例。下面的同一个 batch 新建两张牌，撤销后重做，再读回第二张牌。
 
 ```powershell
 $plan = Get-Content examples/agent/Hand.json -Raw
@@ -107,38 +205,17 @@ pwsh -NoProfile -File ./tools/be.ps1 agent batch $plan
 | 上下文包确定性 | done | `tests/ContextPack.test.wang`（VM + native） |
 | AOT 独立入口 | done | `wang build-bin src/AgentCli.wang --no-plugins`（Linux x64） |
 | BuildWorld `agent` 阶段 | done | `ci/test-ci.ps1` 静态审计 + `ci/blackengine-ci.ps1 run -Stage agent` |
-| Windows / macOS / ARM 真机复跑 | planned | 当前只在 Linux x64 实测 |
+| macOS arm64 | 已抽验 | M4 上用严格原生 AgentCli 验证本文的创建、撤销、重做与状态查询。Windows 同轮未验证。 |
 
-### 6.1 Linux x64 实测记录
+### 6.1 开发时复验
 
-环境：Linux x86_64，`WANG_EXE=/home/user/Projects/wang/target/release/wang`（wang 1.0.0，含 AOT stdin 修复），`DISPLAY=:99.0`，PATH 含 `/home/user/tools/pwsh`。
-
-```bash
-"$WANG_EXE" test tests/ToolRegistry.test.wang --strict --quiet -j 4          # 8 passed
-"$WANG_EXE" test tests/ToolRegistry.test.wang --strict --quiet -j 4 --native # 8 passed, 0 unsupported
-"$WANG_EXE" test tests/EditorTools.test.wang --strict --quiet -j 4           # 6 passed
-"$WANG_EXE" test tests/EditorTools.test.wang --strict --quiet -j 4 --native  # 6 passed, 0 unsupported
-"$WANG_EXE" test tests/ContextPack.test.wang --strict --quiet -j 4           # 4 passed
-"$WANG_EXE" test tests/ContextPack.test.wang --strict --quiet -j 4 --native  # 4 passed, 0 unsupported
-"$WANG_EXE" test tests/AgentCli.test.wang --strict --quiet -j 4              # 12 passed
-"$WANG_EXE" test tests/AgentCli.test.wang --strict --quiet -j 4 --native     # 12 passed, 0 unsupported
-
-"$WANG_EXE" build-bin src/AgentCli.wang -o build/aot-cli --no-plugins        # 36 modules
-./build/aot-cli/blackengine tools
-./build/aot-cli/blackengine call editor.stats
-./build/aot-cli/blackengine batch '[{"tool":"editor.entity.add","args":{}},{"tool":"editor.stats","args":{}}]'
-
-pwsh -NoProfile -File tools/be.ps1 agent tools
-pwsh -NoProfile -File scripts/test-agent.ps1                                 # 13 passed, 0 failed
-pwsh -NoProfile -File ci/blackengine-ci.ps1 run -Stage agent                 # succeeded 23.01s
-pwsh -NoProfile -File ci/test-ci.ps1                                         # 221 passed, 0 failed
-```
+用 `pwsh -NoProfile -File ./tools/be.ps1 test agent_cli:BatchKeeps` 仅复验批次状态。完整桌面包的发布前检查见[桌面分发](desktop-distribution.md)。早期 Linux x64 的测试记录保留在 Git 历史中。
 
 ## 7. 边界与限制
 
-- 每次 CLI 进程启动都是新的 `EditorState`；需要多步状态联动时用 `batch`，或在外部用 `editor.save` / `editor.load` 显式持久化。
+- 每次调用场景工具都从新的 `EditorState` 开始。需要多步状态联动时用同一 `batch`，或用 `editor.save` / `editor.load` 显式持久化。
 - 不提供 daemon、socket、HTTP/SSE 或 stdio 常驻协议；生命周期由调用方进程管理。
 - Wang 无 try/catch：CLI 参数中的非法 JSON 会让进程直接退出；工具业务错误以 `{"ok":false,"error":...}` 返回。
 - 没有反射：工具表显式注册，执行器显式 if 链；新增工具必须同时加 schema、执行分支和测试。
 - 资源/工具名按小写精确字节匹配；路径原样交给文件层。
-- 未在 Windows / macOS / ARM 本机复跑；结论仅覆盖 Linux x64。
+- 本轮仅验证 macOS arm64。Windows 和 Linux 上的完整分发包仍需分别验收。

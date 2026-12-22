@@ -1,0 +1,145 @@
+import "../src/DuelWall.wang" as wall;
+import "../src/Framing.wang" as framing;
+import "../src/Replay.wang" as replay;
+import "../src/Input.wang" as input;
+import "../src/Combat.wang" as game;
+import "../../../src/render/FixedTick.wang" as fixed;
+import "../../../src/camera/Occlusion.wang" as camera;
+@Version("1")
+
+fn Near(value: float64, expected: float64) {
+    Assert(Math.Abs(value-expected)<0.000001);
+}
+
+fn Blocked(bank: wall.Bank,i: int64,height: float64,x: float64,y: float64,z: float64) -> bool {
+    let center=wall.Center(i);
+    return camera.WallBlocks(bank.eyeX,bank.eyeY,bank.eyeZ,x,y,z,
+        center-wall.HALF,wall.Z-wall.DEPTH,center+wall.HALF,wall.Z+wall.DEPTH,height,0.0);
+}
+
+@Test
+fn EyeFollowsSubmittedPerspectiveAndDistance() {
+    let bank=wall.New();
+    bank.Update(framing.Project(1.5,-0.75,4.0/3.0,1.5),0.0,0.0,0.0,0.0);
+    Near(bank.eyeX,1.5);
+    Near(bank.eyeY,6.91);
+    Near(bank.eyeZ,8.4);
+    bank.Update(framing.Pair(-2.1,0.0,2.1,0.0,16.0/9.0),-2.1,0.0,2.1,0.0);
+    Near(bank.eyeX,0.0);
+    Near(bank.eyeY,4.91);
+    Near(bank.eyeZ,6.1);
+    Near(wall.Center(0),-3.0);
+    Near(wall.Center(wall.COUNT-1),3.0);
+    AssertEq(bank.Mask(2),1);
+    AssertEq(bank.Mask(3),2);
+    AssertEq(bank.Mask(0),0);
+    AssertEq(bank.Mask(5),0);
+    AssertEq(bank.cuts,4);
+}
+
+@Test
+fn NearWallAndRecoveryUseUncutHeight() {
+    let bank=wall.New();
+    let near=framing.Pair(-0.4,3.1,0.4,3.1,16.0/9.0);
+    bank.Update(near,-0.4,3.1,0.4,3.1);
+    Assert(Blocked(bank,2,wall.HIGH,-0.4,1.0,3.1));
+    Assert(Blocked(bank,3,wall.HIGH,0.4,1.25,3.1));
+    Assert(!Blocked(bank,2,bank.Height(2),-0.4,1.0,3.1));
+    Assert(!Blocked(bank,3,bank.Height(3),0.4,1.25,3.1));
+    Assert(bank.Height(2)<0.05 && bank.Height(3)<0.05);
+    Assert(!Blocked(bank,2,bank.Height(2),-0.4,0.07,3.1));
+    let cuts=bank.cuts;
+    bank.Update(near,-0.4,3.1,0.4,3.1);
+    AssertEq(bank.cuts,cuts);
+    // The same wall is behind both fighters here.
+    bank.Update(framing.Pair(-0.4,4.5,0.4,4.5,16.0/9.0),-0.4,4.5,0.4,4.5);
+    AssertEq(bank.cuts,0);
+    AssertEq(bank.Height(2),wall.HIGH);
+    AssertEq(bank.Height(3),wall.HIGH);
+}
+
+@Test
+fn CancelReplayClearsBothTorsoRaysAndRestoresPanels() {
+    let bank=wall.New();
+    let controls=input.New();
+    let tape=replay.New();
+    let audit=replay.NewAudit();
+    let dt=fixed.DtFromFps(120);
+    let clock=fixed.StepperNew(dt,8);
+    var prior=game.New();
+    var state=game.New();
+    var frames: int64=0;
+    var hero: int64=0;
+    var enemy: int64=0;
+    var shared: int64=0;
+    var restored: int64=0;
+    var previous: int64=0;
+    let last: List<int64> = List.New();
+    while (last.Len()<wall.COUNT) { last.Push(0); }
+    while (state.tick<replay.CANCEL_TICKS) {
+        let frame=fixed.StepperAdvance(clock,fixed.DtFromFps(60),dt);
+        Assert(frame.Ok && frame.Steps==2 && !frame.Overflow);
+        var k: int64=0;
+        while (k<frame.Steps) {
+            tape.FeedCancel(controls,state.tick);
+            let next=game.Step(state,controls.dx,controls.dz,controls.attack,controls.dodge,controls.slow,controls.field);
+            input.Consume(controls);
+            audit.Observe(state,next);
+            prior=state;
+            state=next;
+            k+=1;
+        }
+        let x=framing.Metres(prior.x,state.x,frame.Alpha);
+        let z=framing.Metres(prior.z,state.z,frame.Alpha);
+        let ex=framing.Metres(prior.ex,state.ex,frame.Alpha);
+        let ez=framing.Metres(prior.ez,state.ez,frame.Alpha);
+        let vp=framing.Pair(x,z,ex,ez,16.0/9.0);
+        bank.Update(vp,x,z,ex,ez);
+        Assert(bank.cuts>0 && bank.cuts<wall.COUNT);
+        var hiddenHero=false;
+        var hiddenEnemy=false;
+        var both=false;
+        var i: int64=0;
+        var code: int64=0;
+        while (i<wall.COUNT) {
+            let mask=bank.Mask(i);
+            let height=bank.Height(i);
+            if (Blocked(bank,i,wall.HIGH,x,1.0,z)) {
+                hiddenHero=true;
+                Assert(mask==1 || mask==3);
+            }
+            if (Blocked(bank,i,wall.HIGH,ex,1.25,ez)) {
+                hiddenEnemy=true;
+                Assert(mask==2 || mask==3);
+            }
+            Assert(!Blocked(bank,i,height,x,1.0,z));
+            Assert(!Blocked(bank,i,height,ex,1.25,ez));
+            if (mask==0) {
+                AssertEq(height,wall.HIGH);
+                if (last.Get(i as int32)!=0) { restored+=1; }
+            } else { AssertEq(height,wall.LOW); }
+            if (mask==3) { both=true; }
+            last.Set(i as int32,mask);
+            code=code*10+mask;
+            i+=1;
+        }
+        if (hiddenHero) { hero+=1; }
+        if (hiddenEnemy) { enemy+=1; }
+        if (both) { shared+=1; }
+        if (code!=previous) {
+            Io.Println("tick={state.tick} masks={code} cuts={bank.cuts} x={x} ex={ex}");
+            previous=code;
+        }
+        // Fixed HD tape, one digit per panel from -X to +X.
+        if (state.tick<12) { AssertEq(code,11220); }
+        else if (state.tick<16) { AssertEq(code,1220); }
+        else if (state.tick<68) { AssertEq(code,1320); }
+        else if (state.tick<80) { AssertEq(code,320); }
+        else { AssertEq(code,330); }
+        frames+=1;
+    }
+    input.Release(controls);
+    audit.Verify(state);
+    Io.Println("duel wall frames={frames} hero={hero} target={enemy} shared={shared} restored={restored}");
+    Assert(frames==240 && hero==frames && enemy==frames && shared==233 && restored==2);
+}

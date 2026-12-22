@@ -1,0 +1,99 @@
+import "../src/VFXGraph.wang" as graph;
+@Version("1")
+
+fn Shared()->string{
+    return r#"{"format":"be.vfxgraph/1","space":"canvas","capacity":4,"seed":37,"nodes":[
+        {"id":1,"kind":"Event","name":"Hit","next":2},
+        {"id":2,"kind":"Spawn","count":3,"next":3},
+        {"id":3,"kind":"Initialize","life":4,"lift":40,"spread":0,"next":4},
+        {"id":4,"kind":"Update","gravity":10,"next":5},
+        {"id":5,"kind":"Output","size":100,"color":16711680,"endColor":255},
+        {"id":6,"kind":"Event","name":"Block","next":7},
+        {"id":7,"kind":"Spawn","count":2,"next":3}
+    ]}"#;
+}
+
+@Test
+fn CompileNamedRoutesAndExpireBeforeAdmission(){
+    let fx=graph.Read(Shared());Assert(fx.ok);
+    Assert(!fx.Send("Unknown",1,1,0,0,0));
+    Assert(!fx.Send("Hit",0,1,0,0,0));Assert(!fx.Send("Hit",65,1,0,0,0));
+    Assert(fx.Send("Hit",1,2,2000,0,0));Assert(!fx.Send("Hit",1,2,2000,0,0));
+    Assert(fx.Send("Block",1,1,1000,0,0));Assert(fx.Send("Block",5,3,3000,0,0));
+    Assert(fx.Step(1));AssertEq(fx.Active(),4);
+    Assert(fx.Draw(1000));AssertEq(fx.stream.Len(),28);
+    AssertEq(fx.stream.Get(1),100.0);AssertEq(fx.stream.Get(15),200.0);
+    Assert(fx.Step(4));AssertEq(fx.Active(),2);
+    Assert(fx.Draw(1000));AssertEq(fx.stream.Get(1),300.0);
+    Assert(fx.Step(4));AssertEq(fx.Active(),0);Assert(fx.Draw(1000));AssertEq(fx.stream.Len(),0);
+}
+
+@Test
+fn FixedTickGravityRampAndDisplayInterpolation(){
+    let fx=graph.Read(Shared());
+    Assert(fx.Send("Hit",1,1,1000,0,300));Assert(fx.Step(3));Assert(fx.Draw(1000));
+    let before=fx.Hash();
+    AssertEq(fx.stream.Get(0),1.0);AssertEq(fx.stream.Get(1),100.0);
+    AssertEq(fx.stream.Get(2),-5.0);AssertEq(fx.stream.Get(3),0.0);
+    AssertEq(fx.stream.Get(4),5.0);AssertEq(fx.stream.Get(5),8323199.0);
+    AssertEq(fx.stream.Get(6),0.5);
+    Assert(fx.Draw(0));AssertEq(fx.stream.Get(2),-3.0);
+    Assert(!fx.Draw(1001));AssertEq(fx.Hash(),before);
+    Assert(!fx.Step(-1));AssertEq(fx.Hash(),before);
+}
+
+@Test
+fn GraphEditsRejectInvalidEdgesAndKeepLiveState(){
+    let text=Shared();let fx=graph.Read(text);
+    Assert(fx.Send("Hit",1,1,0,0,0));Assert(fx.Send("Block",5,1,0,0,0));
+    Assert(fx.Step(2));Assert(fx.Draw(1000));let h=fx.Hash();
+    let bad=graph.Edit(text,4,"next",1);
+    Assert(!bad.ok && bad.error.Contains("cycle"));AssertEq(bad.text,text);
+    Assert(!graph.Edit(text,2,"next",55).ok);Assert(!graph.Edit(text,3,"life",0).ok);
+    Assert(!graph.Edit(text,1,"next",7).ok);Assert(!graph.Edit(text,3,"count",1).ok);
+    Assert(!fx.Reload(text.Replace("\"next\":5","\"next\":1")));
+    Assert(fx.ok && fx.error!="");AssertEq(fx.Hash(),h);AssertEq(fx.stream.Len(),21);
+    Assert(fx.Step(3));AssertEq(fx.Active(),2);
+    let good=graph.Edit(text,2,"count",1);Assert(good.ok && good.text!=text);
+    Assert(fx.Reload(good.text));AssertEq(fx.Active(),0);AssertEq(fx.stream.Len(),0);
+    Assert(fx.Send("Hit",1,1,0,0,0));Assert(fx.Step(1));AssertEq(fx.Active(),1);
+}
+
+@Test
+fn DuplicateKeysAndOutOfBoundsDataFailClosed(){
+    let text=Shared();
+    // A key after the node array still belongs to the root object.
+    let duplicate=text.Replace("]\}","],\"seed\":2\}");
+    Assert(duplicate!=text);Assert(!graph.Read(duplicate).ok);
+    Assert(!graph.Read(text.Replace("\"id\":1","\"id\":1,\"id\":1")).ok);
+    Assert(!graph.Read(text.Replace("\"id\":7","\"id\":2")).ok);
+    Assert(!graph.Read(text.Replace("\"Block\"","\"Hit\"")).ok);
+    Assert(!graph.Read(text.Replace("\"gravity\":10","\"gravity\":10.5")).ok);
+    Assert(!graph.Read(text.Replace("\"count\":3","\"count\":4097")).ok);
+    Assert(!graph.Read(text.Replace("\"capacity\":4","\"capacity\":0")).ok);
+    Assert(!graph.Read(text.Replace("\"seed\":37","\"seed\":2147483647")).ok);
+    Assert(!graph.Read(text.Replace("\"next\":5","\"next\":63")).ok);
+    Assert(!graph.Read(text.Replace("\"kind\":\"Spawn\"","\"kind\":\"Output\"")).ok);
+    Assert(!graph.Read(text.Replace("\"gravity\":10","\"gravity\":10,\"script\":\"bad\"")).ok);
+    Assert(!graph.Read("invalid").ok);
+}
+
+@Test
+fn StepPartitionAndSeededWorldPacketsAreReproducible(){
+    let raw=graph.Sparks().Replace("canvas","world");
+    let a=graph.Read(raw);let b=graph.Read(raw);
+    let other=graph.Read(raw.Replace("739","740"));
+    Assert(a.ok && b.ok && other.ok);
+    Assert(a.Send("Hit",6,2,0,500,120));Assert(a.Send("Hit",1,1,0,500,120));
+    Assert(b.Send("Hit",1,1,0,500,120));Assert(b.Send("Hit",6,2,0,500,120));
+    Assert(other.Send("Hit",1,1,0,500,120));Assert(other.Send("Hit",6,2,0,500,120));
+    Assert(a.Step(12));Assert(other.Step(12));
+    var t:int32=0;
+    while(t<12){Assert(b.Step(1));Assert(b.Draw(300));t+=1;}
+    Assert(a.Draw(750));Assert(b.Draw(750));Assert(other.Draw(750));
+    AssertEq(a.Hash(),b.Hash());Assert(a.Hash()!=other.Hash());
+    AssertEq(a.Active(),84);AssertEq(a.stream.Len(),588);
+    AssertEq(a.stream.Get(0),0.0);Assert(a.stream.Get(1)!=other.stream.Get(1));
+    var i:int32=0;
+    while(i<a.stream.Len()){AssertEq(a.stream.Get(i),b.stream.Get(i));i+=1;}
+}

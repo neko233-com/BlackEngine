@@ -1,65 +1,446 @@
 #requires -Version 7.5
-# Build a hot-reloadable wanglib/2 (`.wanglib`, `WANGLIB\x02`) archive for a
-# staged gameplay package.
-#
-# wanglib/2 is the only supported archive format and is now the upstream
-# `wang build-lib` default (`--format 2`; format 1 is deprecated/rejected by
-# BlackEngine). The wrapper no longer forwards an explicit `--format 2` hack;
-# it verifies the CLI help advertises default 2 and fails hard otherwise.
-# Legacy format 1 (source archive) and its fallback path are removed.
-#
-# The CLI default output (`build/<name>.wanglib`) is preserved unless -Out is
-# given. No Python; child processes stay hidden via the shared process guard.
-
+# WANGWBC1 orchestration only. Module selection, graph/bytecode inspection,
+# inventory generation and update compatibility all run in ModulePack.wang.
 param(
     [Parameter(Mandatory)][string]$Source,
     [string]$Out,
-    # Kept for callers that pass the flag explicitly; format 1 is rejected.
-    [ValidateSet(2)][int]$Format = 2,
-    # build-lib CLI accepts only server/android/ios (app is a self-contained VM
-    # archive role, not a library target); keep the gate in step with the CLI.
-    [ValidateSet('server', 'android', 'ios')][string]$Target = 'server',
+    [ValidateSet('Archive','Plan','Build','Init','Verify','CheckUpdate')][string]$Action='Archive',
+    [ValidateSet(1)][int]$Format=1,
+    [ValidateSet('server','android','ios')][string]$Target='server',
+    [ValidateSet('windows','macos','linux','android','ios','web','server')][string]$Platform='server',
+    [ValidateSet('default','disabled','low','medium','high')][string]$StripLevel='default',
+    [string]$Candidate,
+    [string]$PlayerEntry,
+    [ValidateRange(1,4)][int]$Speed=1,
     [switch]$DryRun,
-    [string]$WangExe
+    [ref]$CacheStatus,
+    [string]$WangExe,
+    [ref]$BuildTimings,
+    [object]$CacheLease
 )
-
-$ErrorActionPreference = 'Stop'
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
 . "$PSScriptRoot/wang.ps1"
-
-if ($env:BE_WANGLIB_FORMAT -and $env:BE_WANGLIB_FORMAT -ne '2') {
-    throw "Unsupported BE_WANGLIB_FORMAT=$($env:BE_WANGLIB_FORMAT): format 1 was removed; wanglib/2 is the only format"
+$engine=Split-Path -Parent $PSScriptRoot
+$Target=$Target.ToLowerInvariant()
+$wang=Get-Wang -WangExe $WangExe
+if ($env:BE_WANGLIB_FORMAT -and $env:BE_WANGLIB_FORMAT -ne '1') {
+    throw 'Only wanglib/1 WANGWBC1 is supported. Remove obsolete BE_WANGLIB_FORMAT.'
 }
-
-$wang = if ($WangExe) { $WangExe } else { Get-Wang }
-
-# Probe that this CLI build defaults `build-lib --format` to 2; old CLIs
-# (default 1) are a hard error so we never silently emit a legacy archive.
-$help = ''
-try { $help = (& $wang build-lib --help 2>&1 | Out-String) } catch { $help = '' }
-$supportsFormat = ($help -match '--format') -and ($help -match 'default:\s*2')
-if (-not $supportsFormat) {
-    throw 'wang CLI build-lib --format does not default to 2; upgrade the compiler (format 1 is not supported)'
+$Source=(Get-Item -LiteralPath $Source -Force).FullName
+if ($Out) { $Out=[IO.Path]::GetFullPath($Out,(Get-Location).Path) }
+if ($Action -eq 'Archive' -and $DryRun) {
+    $argsList=@('build-lib',$Source)
+    if ($Out) { $argsList+=@('-o',$Out) }
+    return [pscustomobject]@{Wang=$wang;Source=$Source;Out=$Out;Format=1;Magic='WANGWBC1';Args=$argsList+@('--target',$Target)}
 }
-
-$argvList = @('build-lib', $Source)
-if ($Out) { $argvList += @('-o', $Out) }
-$argvList += @('--target', $Target)
-
-if ($DryRun) {
-    return [pscustomobject]@{
-        Wang           = $wang
-        Source         = $Source
-        Out            = $Out
-        Format         = 2
-        SupportsFormat = $true
-        Args           = $argvList
+if ($DryRun) { throw 'Use Plan for a project dry run' }
+function Assert-LocalModuleFile([string]$Path,[long]$Limit) {
+    $item=Get-Item -LiteralPath $Path -Force
+    if ($item.PSIsContainer -or $item.Length -lt 1 -or $item.Length -gt $Limit -or
+        ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Linked, empty or oversized module input: $Path" }
+}
+function Assert-ModuleSet([string]$Dir) {
+    $folder=Get-Item -LiteralPath $Dir -Force
+    if (!$folder.PSIsContainer -or $folder.LinkType) { throw "Invalid module directory: $Dir" }
+    Assert-LocalModuleFile "$Dir/gameplay.wanglib" 16MB
+    Assert-LocalModuleFile "$Dir/gameplay.pack.json" 1MB
+    Assert-LocalModuleFile "$Dir/modules.json" 4MB
+}
+function Get-ModuleWebDigest([string]$Dir) {
+    # Either the three files on their own or a complete Web player.
+    foreach ($name in 'index.html','gameplay.wasm','gameplay.mjs','game.mjs') {
+        if ([IO.Path]::Exists("$Dir/$name")) {
+            Assert-LocalModuleFile "$Dir/index.html" 1MB
+            Assert-LocalModuleFile "$Dir/gameplay.wasm" 256MB
+            return Get-BeSha256File "$Dir/gameplay.wasm"
+        }
+    }
+    return '-'
+}
+function Invoke-ModuleTool([string[]]$Argv) {
+    $reason=''
+    if ($BuildTimings) { $callTimer=[Diagnostics.Stopwatch]::StartNew() }
+    try {
+        $lines=@(Invoke-BeProcess $tool $Argv 45 -SlotWaitSeconds 20 | ForEach-Object {
+            if ($_ -like '{"ok":false,*') { $reason=($_|ConvertFrom-Json -DateKind String).error }
+            $_
+        })
+    } catch {
+        if ($reason) { throw "Module preflight rejected: $reason" }
+        throw
+    }
+    $json=@($lines|Where-Object { $_ -like '{*}' })
+    if ($json.Count -ne 1) { throw 'Expected a single module report' }
+    if ($BuildTimings) {
+        $timings[$Argv[0]]+=$callTimer.Elapsed.TotalMilliseconds
+        $timings.calls++
+    }
+    return $json[0]
+}
+function Invoke-ArchiveCompiler([string]$InputDirectory,[string]$Image,[string]$WbcTarget) {
+    if ($BuildTimings) { $compileTimer=[Diagnostics.Stopwatch]::StartNew() }
+    Invoke-BeProcess $wang @('build-lib',$InputDirectory,'-o',$Image,'--target',$WbcTarget) 180 -SlotWaitSeconds 30 | ForEach-Object { Write-Verbose $_ }
+    if ($BuildTimings) { $timings.compile+=$compileTimer.Elapsed.TotalMilliseconds }
+    Assert-LocalModuleFile $Image 16MB
+    Assert-LocalModuleFile ([IO.Path]::ChangeExtension($Image,'pack.json')) 1MB
+}
+function Publish-ModuleData([string]$From,[string]$To) {
+    $parent=[IO.Path]::GetDirectoryName($To)
+    [void][IO.Directory]::CreateDirectory($parent)
+    if ((Get-Item -LiteralPath $parent -Force).LinkType -or
+        ([IO.Path]::Exists($To) -and (Get-Item -LiteralPath $To -Force).LinkType)) { throw "Refusing linked module output: $To" }
+    $file=Join-Path $parent ('.be-wbc-'+[guid]::NewGuid().ToString('N'))
+    try {
+        [IO.File]::Copy($From,$file,$false)
+        [IO.File]::Move($file,$To,$true)
+    } finally { [IO.File]::Delete($file) }
+}
+function Copy-ModuleSet([string]$From,[string]$To) {
+    foreach ($name in 'gameplay.wanglib','gameplay.pack.json','modules.json') {
+        [IO.File]::Copy("$From/$name","$To/$name",$false)
     }
 }
-
-$timeout = 600
-Invoke-BeProcess $wang $argvList $timeout | ForEach-Object { Write-Host $_ }
-
-[pscustomobject]@{
-    Out    = $Out
-    Format = 2
+function Copy-PlayerLibrary($Item,[string]$Profile) {
+    # The catalog returns the official source, never a project-provided path.
+    # Only local files reachable from its declared entry cross this boundary.
+    $indirect=$Item.state -ceq 'indirect' -and $Item.alias -cin 'vfx','rendergraph'
+    $sibling=($Item.alias -ceq 'srp' -and $Item.requires -ceq 'rendergraph' -and $Item.source -ceq 'packages/BlackEngine-SRP') -or
+             ($Item.alias -ceq 'vfx_graph' -and $Item.requires -ceq 'vfx' -and $Item.source -ceq 'packages/BlackEngine-VFXGraph')
+    if ($Item.alias -cnotmatch '\A[a-z][a-z0-9_]*\z' -or $Item.scope -cne 'path' -or
+        ($Item.state -cne 'declared' -and !$indirect) -or !$Item.playerCandidate -or ($Item.requires -and !$sibling) -or
+        $Item.source -cnotmatch '\Apackages/([a-z0-9-]+|DesktopPetFramework|BlackEngine-(?:APV|Dungeon2D|LipSync|Live2D|Occlusion|PostFX|RenderGraph|SRP|Vegetation|VFXGraph))\z') {
+        throw 'Invalid Player library selection'
+    }
+    $folder=$Matches[1]
+    $sourceDir=Join-Path $engine $Item.source
+    foreach ($dir in "$engine/packages",$sourceDir,"$sourceDir/src") {
+        $directory=Get-Item -LiteralPath $dir -Force
+        if (!$directory.PSIsContainer -or $directory.LinkType) { throw "Linked Player library: $dir" }
+    }
+    Assert-LocalModuleFile "$sourceDir/wang.toml" 256KB
+    if ($sibling) {
+        # The compiler's portable root must enclose both packages. Copy
+        # only the Wang catalog's exact files, then verify the single graph
+        # at the common $lib root before the normal cache/build steps.
+        $files=@($Item.stagedFiles)
+        if ($files.Count -notin 1,2 -or $files[0] -cne $Item.entry) { throw "Unexpected library entry: $folder" }
+    } else {
+        $dependency=& "$PSScriptRoot/package-graph.ps1" -Path $sourceDir -WangExe $wang -Portable | ConvertFrom-Json -Depth 80
+        if ($dependency.graph.entry.file -cne $Item.entry -or $dependency.graph.entry.root -cne '.') { throw "Unexpected library entry: $folder" }
+        $files=foreach ($row in $dependency.graph.modules) {
+            $module=$row.identity
+            if ($module.kind -ceq 'embedded') { continue }
+            if ($module.kind -cne 'local' -or $module.root -cne '.') { throw "External import in Player library: $folder" }
+            $module.file
+        }
+    }
+    $dest="$Profile/vendor/$folder"
+    if ([IO.Path]::Exists($dest)) { throw "Duplicate Player library: $folder" }
+    [void][IO.Directory]::CreateDirectory("$dest/src")
+    [IO.File]::Copy("$sourceDir/wang.toml","$dest/wang.toml")
+    foreach ($file in $files) {
+        if ($file -cnotmatch '\Asrc/[A-Za-z0-9_-]+\.wang\z') { throw "External import in Player library: $folder" }
+        $path=Join-Path $sourceDir $file
+        Assert-LocalModuleFile $path 4MB
+        [IO.File]::Copy($path,(Join-Path $dest $file))
+    }
+    if ($indirect) { return }
+    return $Item.alias+' = { path = "vendor/'+$folder+'" }'
 }
+function Publish-ArchivePair([string]$Image,[string]$To) {
+    # The generic archive interface uses two adjacent names. Serialize writers,
+    # stage on the same volume and roll back the sidecar if the image swap fails.
+    $dir=[IO.Path]::GetDirectoryName($To)
+    $report=[IO.Path]::ChangeExtension($To,'pack.json')
+    if ([IO.Directory]::CreateDirectory($dir).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing linked archive output' }
+    $name='BlackEngineWbc_'+(Get-BeSha256Text $To.ToUpperInvariant())
+    $mutex=[Threading.Mutex]::new($false,$name)
+    $held=$false
+    $tempDir=Join-Path $dir ('.be-archive-'+[guid]::NewGuid().ToString('N'))
+    try {
+        try { $held=$mutex.WaitOne(15000) } catch [Threading.AbandonedMutexException] { $held=$true }
+        if (!$held) { throw 'Timed out waiting for archive output' }
+        foreach ($dest in $To,$report) {
+            if ([IO.Path]::Exists($dest) -and ([IO.Directory]::Exists($dest) -or
+                ([IO.File]::GetAttributes($dest) -band [IO.FileAttributes]::ReparsePoint))) { throw "Invalid archive destination: $dest" }
+        }
+        $replace=[IO.File]::Exists($To)
+        if ($replace -ne [IO.File]::Exists($report)) { throw 'Incomplete existing archive pair. Choose a fresh output name.' }
+        [void][IO.Directory]::CreateDirectory($tempDir)
+        [IO.File]::Copy($Image,"$tempDir/next.wanglib")
+        [IO.File]::Copy([IO.Path]::ChangeExtension($Image,'pack.json'),"$tempDir/next.pack")
+        if ($replace) { [IO.File]::Replace("$tempDir/next.pack",$report,"$tempDir/last.pack",$true) }
+        else { [IO.File]::Move("$tempDir/next.pack",$report) }
+        try { [IO.File]::Move("$tempDir/next.wanglib",$To,$replace) }
+        catch {
+            if ($replace) { [IO.File]::Move("$tempDir/last.pack",$report,$true) }
+            else { [IO.File]::Delete($report) }
+            throw
+        }
+        [IO.File]::Delete("$tempDir/last.pack")
+    } finally {
+        if ($held) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+        if ([IO.Directory]::Exists($tempDir)) {
+            [IO.File]::Delete("$tempDir/next.wanglib")
+            [IO.File]::Delete("$tempDir/next.pack")
+            if ([IO.File]::Exists("$tempDir/last.pack")) { Write-Warning "Archive rollback requires recovery from $tempDir/last.pack" }
+            else { [IO.Directory]::Delete($tempDir) }
+        }
+    }
+}
+$cacheBase=Join-Path (Get-BeCacheRoot) 'wbc1'
+$toolOut="$engine/build/module-tools"
+$toolCache=@{}
+if ($CacheLease) {
+    # The focused benchmark must not replace the user's compiler or WBC slots.
+    $owner=Join-Path $CacheLease.FullName '.be-owner'
+    if ($CacheLease.Lease -isnot [IO.FileStream] -or !$CacheLease.Lease.CanWrite -or
+        $CacheLease.Lease.Name -cne $owner) { throw 'Expected an active build cache lease' }
+    $cacheBase=Join-Path $CacheLease.FullName 'wbc1'
+    Assert-BeWbcCacheRoot $cacheBase
+    $toolOut=Join-Path $CacheLease.FullName 'module-tools'
+    $toolCache.CacheRoot=Join-Path $CacheLease.FullName 'tool-cache'
+}
+if ($BuildTimings) {
+    if ($Action -ne 'Build') { throw 'BuildTimings requires a gameplay archive build' }
+    $timings=[ordered]@{tool=0.0;calls=0;stage=0.0;libraries=0.0;graph=0.0;key=0.0;probe=0.0;compile=0.0;manifest=0.0;verify=0.0}
+    $toolTimer=[Diagnostics.Stopwatch]::StartNew()
+}
+$built=Invoke-BeBuildBin -Wang $wang -Entry "$engine/src/tools/ModulePack.wang" -Root $engine -OutDir $toolOut -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 150 @toolCache
+if ($BuildTimings) { $timings.tool=$toolTimer.Elapsed.TotalMilliseconds }
+$tool=$built.Exe.FullName
+if ($Action -in 'Verify','CheckUpdate') {
+    $snapshot=$null
+    try {
+        if ([IO.File]::Exists($Source)) {
+            $snapshot=New-BeRunCache
+            if ([IO.Path]::GetExtension($Source) -eq '.exe') {
+                Assert-LocalModuleFile $Source 256MB
+                $receipt=Invoke-ModuleTool @('read-windows',$Source,$snapshot.FullName)
+            } else {
+                Assert-LocalModuleFile $Source 2GB
+                . "$PSScriptRoot/player-boundary.ps1"
+                $id=Copy-BeMobileModuleSet $Source $snapshot.FullName
+                $receipt=Invoke-ModuleTool @('verify',$snapshot.FullName)
+                $parsed=$receipt|ConvertFrom-Json -DateKind String
+                if ($parsed.platform -cne $id.Platform -or $parsed.applicationId -cne $id.ApplicationId -or
+                    $parsed.version -cne $id.Version -or $parsed.build -ne $id.Build) {
+                    throw 'Player package identity differs from the module inventory'
+                }
+            }
+            if ($Action -eq 'Verify') { return $receipt }
+            $Source=$snapshot.FullName
+        }
+        Assert-ModuleSet $Source
+        $baseWeb=Get-ModuleWebDigest $Source
+        if ($Action -eq 'Verify') { return Invoke-ModuleTool @('verify',$Source,$baseWeb) }
+        $next=(Get-Item -LiteralPath $Candidate -Force).FullName
+        Assert-ModuleSet $next
+        return Invoke-ModuleTool @('check-update',$Source,$next,$baseWeb,(Get-ModuleWebDigest $next))
+    } finally { if ($snapshot) { Close-BeRunCache $snapshot } }
+}
+$lease=New-BeRunCache
+try {
+    $temp=$lease.FullName
+    if ($Action -eq 'Archive') {
+        # Keep the CLI default path for generic non-player library callers.
+        $file="$temp/verified.wanglib"
+        Invoke-ArchiveCompiler $Source $file $Target
+        $proof=Invoke-ModuleTool @('archive',$file,"$temp/verified.pack.json",$Target) | ConvertFrom-Json -DateKind String
+        $pack=Get-Content -LiteralPath "$temp/verified.pack.json" -Raw | ConvertFrom-Json -DateKind String
+        if (!$Out) {
+            if ($pack.package -cnotmatch '\A[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}\z') { throw 'Expected a portable package name or -Out' }
+            $Out=Join-Path $Source "build/$($pack.package).wanglib"
+        }
+        if ([IO.Path]::GetExtension($Out) -cne '.wanglib') { throw 'Expected .wanglib output' }
+        Publish-ArchivePair $file $Out
+        return [pscustomobject]@{Out=$Out;Format=1;Proof=$proof}
+    }
+    $Platform=$Platform.ToLowerInvariant()
+    $StripLevel=$StripLevel.ToLowerInvariant()
+    $identity=& "$PSScriptRoot/player-identity.ps1" -Project $Source
+    $meta=Get-Content -LiteralPath "$Source/blackengine.project.json" -Raw | ConvertFrom-Json -DateKind String
+    $policy='-'
+    $policyFile="$Source/game.modules.json"
+    if ([IO.Path]::Exists($policyFile)) {
+        Assert-LocalModuleFile $policyFile 256KB
+        $policy="$temp/game.modules.json"
+        [IO.File]::Copy($policyFile,$policy)
+    }
+    $hostRoots='standard'
+    if (($Action -eq 'Init' -or $Platform -eq 'windows') -and [IO.File]::Exists("$Source/src/Duo.wang")) {
+        Assert-LocalModuleFile "$Source/src/Duo.wang" 4MB
+        if ($Action -eq 'Init') { $Platform='windows' }
+        $hostRoots='duo'
+    }
+    $inputs=@($policy,$meta.gameplay,$Platform,$StripLevel,$identity.applicationId,$identity.version,$hostRoots)
+    if ($Action -eq 'Plan') { return Invoke-ModuleTool (@('plan')+$inputs) }
+    if ($Action -eq 'Init') {
+        if ($policy -ne '-' -or $PlayerEntry -or $StripLevel -ne 'default') { throw 'Initialization requires a project without game.modules.json and no overrides' }
+    } elseif (!$Out) { throw 'Build requires a module output directory' }
+    $Target=if ($Platform -in 'android','ios') { $Platform } else { 'server' }
+    $lib="$temp/lib"
+    $payload="$temp/ready"
+    [void][IO.Directory]::CreateDirectory("$lib/src")
+    [void][IO.Directory]::CreateDirectory($payload)
+    # stage already returns the exact plan used by its generated entry.
+    # Keep that profile aside while stage-framework checks the clean stage.
+    $plan=Invoke-ModuleTool (@('stage')+$inputs+@($lib)) | ConvertFrom-Json -DateKind String
+    [IO.File]::Move("$lib/wang.toml","$temp/gameplay.toml")
+    $filter=@{}
+    if ($plan.managed) { $filter.ModuleFiles=$plan.files }
+    if ($PlayerEntry) {
+        # The normal Player and the WBC build consume one immutable snapshot.
+        $playerFile=Get-Item -LiteralPath $PlayerEntry -Force
+        $stage=$playerFile.Directory.Parent.FullName
+        & "$PSScriptRoot/stage-game.ps1" -Project $Source -Stage $stage -Entry $playerFile.FullName -Speed $Speed @filter
+        Copy-Item -LiteralPath "$stage/src/project" -Destination "$lib/src/project" -Recurse
+        if ([IO.Path]::Exists("$stage/vendor")) { Copy-Item -LiteralPath "$stage/vendor" -Destination $lib -Recurse }
+    } else {
+        & "$PSScriptRoot/stage-game.ps1" -Project $Source -Stage $lib -ModuleSourcesOnly @filter
+    }
+    if (!$PlayerEntry -and [IO.Path]::Exists("$lib/vendor")) { [IO.File]::Move("$lib/wang.toml","$temp/framework.toml") }
+    [IO.File]::Move("$temp/gameplay.toml","$lib/wang.toml")
+    if ([IO.Path]::Exists("$lib/vendor")) {
+        # Only the exact framework allowed by stage-framework may enter the profile.
+        $profile=if ($PlayerEntry) { "$stage/wang.toml" } else { "$temp/framework.toml" }
+        $fwLine=Get-Content -LiteralPath $profile | Where-Object { $_ -cmatch '^fw = \{ path = "vendor/Framework233-BlackEngine" \}$' }
+        if (!$fwLine) { throw 'Missing staged framework dependency' }
+        Add-Content -LiteralPath "$lib/wang.toml" -Value $fwLine -Encoding utf8NoBOM
+    }
+    $libraries=@()
+    if (($plan.managed -or $Action -eq 'Init') -and [IO.File]::Exists("$Source/wang.toml")) {
+        Assert-LocalModuleFile "$Source/wang.toml" 256KB
+        if ([IO.Path]::Exists("$Source/wang.lock")) { Assert-LocalModuleFile "$Source/wang.lock" 256KB }
+        $cacheHome=if ($env:WANG_HOME) { $env:WANG_HOME } else { Join-Path $HOME '.wang' }
+        Push-Location $engine
+        try {
+            $installed=Invoke-ModuleTool @('libraries',$Source,$cacheHome) | ConvertFrom-Json -DateKind String
+            $libraries=@($installed.packages)
+        } finally { Pop-Location }
+        foreach ($item in $libraries) {
+            $line=Copy-PlayerLibrary $item $lib
+            if ($line) { Add-Content -LiteralPath "$lib/wang.toml" -Value $line -Encoding utf8NoBOM }
+        }
+    }
+    $graph="$temp/portable.json"
+    if ($BuildTimings) { $graphTimer=[Diagnostics.Stopwatch]::StartNew() }
+    $null=& "$PSScriptRoot/package-graph.ps1" -Path $lib -Portable -OutFile $graph -WangExe $wang
+    if ($BuildTimings) { $timings.graph=$graphTimer.Elapsed.TotalMilliseconds }
+    if ($Action -eq 'Init') {
+        $draft="$temp/draft.json"
+        $report=Invoke-ModuleTool (@('init')+$inputs+@($graph,$draft))
+        Assert-LocalModuleFile $draft 256KB
+        $pending=Join-Path $Source ('.be-modules-'+[guid]::NewGuid().ToString('N')+'.tmp')
+        try {
+            [IO.File]::Copy($draft,$pending,$false)
+            [IO.File]::Move($pending,$policyFile,$false)
+        } finally { [IO.File]::Delete($pending) }
+        return $report
+    }
+    $image="$payload/gameplay.wanglib"
+    $hostKey=[Runtime.InteropServices.RuntimeInformation]::RuntimeIdentifier
+    $compiler=Get-BeSha256File $wang
+    $keyArgs=$inputs+@($graph,$lib,$compiler,$hostKey)
+    # One replaceable slot per application, platform and effective level.
+    # Rehash both artifacts after copying, then re-check the actual WBC.
+    $slotName=Get-BeSha256Text "$($identity.applicationId)|$Platform|$($plan.level)"
+    $slotLock=Enter-BeWbcCacheSlot -CacheRoot $cacheBase -Key $slotName
+    try {
+        $slot=Join-Path $cacheBase $slotName
+        if ([IO.Directory]::CreateDirectory($slot).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing linked WBC cache' }
+        $hit=$false
+        $cacheKey=''
+        $receipt=''
+        if ([IO.File]::Exists("$slot/key.json")) {
+            try {
+                Assert-LocalModuleFile "$slot/key.json" 4096
+                $c=Get-Content -LiteralPath "$slot/key.json" -Raw | ConvertFrom-Json -DateKind String
+                if ($c.owner -ceq 'be.wbc-cache/1' -and $c.slot -ceq $slotName -and
+                    $c.key -is [string] -and $c.key -cmatch '\A[0-9a-f]{64}\z') {
+                    Assert-LocalModuleFile "$slot/gameplay.wanglib" 16MB
+                    Assert-LocalModuleFile "$slot/gameplay.pack.json" 1MB
+                    [IO.File]::Copy("$slot/gameplay.wanglib",$image)
+                    [IO.File]::Copy("$slot/gameplay.pack.json","$payload/gameplay.pack.json")
+                    if ($c.image -ceq (Get-BeSha256File $image) -and $c.pack -ceq (Get-BeSha256File "$payload/gameplay.pack.json")) {
+                        $probe=Invoke-ModuleTool (@('probe')+$keyArgs+@($c.key,$payload,[string]$identity.build)) | ConvertFrom-Json
+                        if ($probe.hit -isnot [bool] -or $probe.hit -ne ($probe.key -ceq $c.key)) {
+                            throw 'Inconsistent WBC cache probe'
+                        }
+                        if ($probe.hit) {
+                            Assert-ModuleSet $payload
+                            $receipt=[IO.File]::ReadAllText("$payload/modules.json").Trim()
+                            $hit=$true
+                        }
+                        $cacheKey=$probe.key
+                    }
+                }
+            } catch { Write-Verbose "Ignoring invalid WBC cache entry: $_" }
+        }
+        # An absent/damaged pair still requires a complete import audit and
+        # source key. If a probe failed, this also propagates invalid graphs.
+        if (!$cacheKey) { $cacheKey=(Invoke-ModuleTool (@('key')+$keyArgs)|ConvertFrom-Json).key }
+        if ($cacheKey -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Invalid gameplay archive key' }
+        if (!$hit) {
+            [IO.File]::Delete($image)
+            [IO.File]::Delete("$payload/gameplay.pack.json")
+            Invoke-ArchiveCompiler $lib $image $Target
+            $receipt=Invoke-ModuleTool (@('manifest')+$inputs+@($graph,$payload,[string]$identity.build))
+            Assert-ModuleSet $payload
+            $cache=@{owner='be.wbc-cache/1';slot=$slotName;key=$cacheKey;image=(Get-BeSha256File $image);pack=(Get-BeSha256File "$payload/gameplay.pack.json")}
+            [IO.File]::WriteAllText("$temp/key.json",($cache|ConvertTo-Json -Compress))
+            Publish-ModuleData $image "$slot/gameplay.wanglib"
+            Publish-ModuleData "$payload/gameplay.pack.json" "$slot/gameplay.pack.json"
+            Publish-ModuleData "$temp/key.json" "$slot/key.json"
+        }
+        [IO.Directory]::SetLastWriteTimeUtc($slot,[DateTime]::UtcNow)
+    } finally { $slotLock.Dispose() }
+    try { Invoke-BeWbcCachePrune -CacheRoot $cacheBase -KeepKey $slotName }
+    catch { Write-Verbose "WBC prune deferred: $_" }
+    if ($CacheStatus) { $CacheStatus.Value=$hit }
+    Write-Verbose "WBC cache hit=$hit key=$cacheKey"
+    Assert-ModuleSet $payload
+    if ($PlayerEntry -and $plan.managed) {
+        # The compiler may ignore a declared dependency after its only
+        # importer is stripped. Do not forward an unused tree to the Player.
+        if ($libraries.Count) {
+            $compiled=($receipt | ConvertFrom-Json -DateKind String).compiled
+            foreach ($item in $libraries) {
+                $folder=[IO.Path]::GetFileName($item.source)
+                if (!($compiled -clike "vendor/$folder/src/*")) { continue }
+                [void][IO.Directory]::CreateDirectory("$stage/vendor")
+                Copy-Item -LiteralPath "$lib/vendor/$folder" -Destination "$stage/vendor/$folder" -Recurse
+                if ($item.state -ceq 'indirect') { continue }
+                $line=$item.alias+' = { path = "vendor/'+$folder+'" }'
+                Add-Content -LiteralPath "$stage/wang.toml" -Value $line -Encoding utf8NoBOM
+            }
+        }
+        $name="BeGameModules_$Platform.wang"
+        [IO.File]::Copy("$lib/src/$name","$stage/src/$name",$false)
+        $import='import "'+$name+'" as be_game_modules;'+[char]10
+        [IO.File]::WriteAllText($playerFile.FullName,$import+[IO.File]::ReadAllText($playerFile.FullName))
+    }
+    if ([IO.Path]::Exists($Out)) {
+        Assert-ModuleSet $Out
+        $existing=Invoke-ModuleTool @('verify',$Out,(Get-ModuleWebDigest $Out))
+        if ($receipt -cne $existing) { throw 'Choose a new module output directory. The existing build is unchanged.' }
+    } else {
+        $parent=[IO.Path]::GetDirectoryName($Out)
+        [void][IO.Directory]::CreateDirectory($parent)
+        $publish=Join-Path $parent ('.be-modules-'+[guid]::NewGuid().ToString('N'))
+        [void][IO.Directory]::CreateDirectory($publish)
+        try {
+            Copy-ModuleSet $payload $publish
+            [IO.Directory]::Move($publish,$Out)
+        } finally {
+            if ([IO.Directory]::Exists($publish)) {
+                foreach ($leaf in 'gameplay.wanglib','gameplay.pack.json','modules.json') { [IO.File]::Delete("$publish/$leaf") }
+                [IO.Directory]::Delete($publish)
+            }
+        }
+    }
+    if ($BuildTimings) { $BuildTimings.Value=$timings }
+    return $receipt
+} finally { Close-BeRunCache $lease }

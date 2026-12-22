@@ -1,0 +1,126 @@
+// Prepare a complete edit without opening a file. The project host owns
+// identity checks, the short writer lease, and the final atomic replacement.
+import "../src/VFXGraph.wang" as graph;
+@Version("1")
+
+pub fn Failure(reason:string)->json {
+    let row=Json.Object();
+    Json.Put(row,"ok",Json.FromBool(false));
+    Json.Put(row,"error",Json.FromString(reason));
+    return row;
+}
+
+fn Integer(text:string)->int64 {
+    let digits=text.AsBytes();
+    if(digits.Len()==0 || digits.Len()>10){return -1;}
+    var n:int64=0;
+    var i:int32=0;
+    while(i<digits.Len()){
+        let c=digits[i] as int64;
+        if(c<48 || c>57){return -1;}
+        n=n*10+c-48;
+        i+=1;
+    }
+    return n;
+}
+
+fn Sample(fx:graph.Instance,event:string,ticks:int64)->json {
+    if(!fx.Send(event,1,1,0,0,0)){return Failure("unknown VFX event");}
+    if(!fx.Step(ticks) || !fx.Draw(1000) || fx.stream.Len() as int64!=fx.Active()*7){
+        return Failure("VFX replay failed");
+    }
+    let row=Json.Object();
+    Json.Put(row,"ok",Json.FromBool(true));
+    Json.Put(row,"particles",Json.FromI64(fx.Active()));
+    Json.Put(row,"values",Json.FromI64(fx.stream.Len() as int64));
+    Json.Put(row,"hash",Json.FromI64(fx.Hash()));
+    return row;
+}
+
+pub fn Evaluate(raw:string,args:List<string>)->json {
+    if(args.Len()>11){return Failure("too many VFX options");}
+    var ticks:int64=12;
+    var timed=false;
+    var event="";
+    var id:int64=0;
+    var field="";
+    var value:int64=0;
+    var expected="";
+    var apply=false;
+    var i:int32=0;
+    while(i<args.Len()){
+        let key=args.Get(i);i+=1;
+        if(key=="--set" && id==0 && i+2<args.Len()){
+            id=Integer(args.Get(i));field=args.Get(i+1);value=Integer(args.Get(i+2));
+            if(id<1 || id>63 || field=="" || value<0){return Failure("expected --set ID FIELD INTEGER");}
+            i+=3;
+        }else if(key=="--event" && event=="" && i<args.Len()){
+            event=args.Get(i);i+=1;
+            if(event=="" || event.StartsWith("--")){return Failure("expected event name");}
+        }else if(key=="--ticks" && !timed && i<args.Len()){
+            timed=true;ticks=Integer(args.Get(i));i+=1;
+            if(ticks<1 || ticks>4096){return Failure("ticks must be in 1..4096");}
+        }else if(key=="--apply" && !apply){
+            apply=true;
+        }else if(key=="--expect" && expected=="" && i<args.Len()){
+            expected=args.Get(i).ToLower();i+=1;
+            if(expected.Len()!=64){return Failure("expected SHA256 of original graph");}
+        }else{return Failure("unknown, incomplete or repeated VFX option");}
+    }
+    if(apply!=(expected!="") || (apply && id==0)){return Failure("apply requires --set, --apply and --expect SHA256 together");}
+    if(raw=="" || raw.AsBytes().Len()>65536){return Failure("expected 1..65536 bytes of graph JSON");}
+    let sha=Crypto.Sha256(raw);
+    if(apply && sha.ToLower()!=expected){return Failure("graph SHA256 conflict; preview again");}
+    let original=graph.Read(raw);
+    if(!original.ok){return Failure(original.error);}
+    let rows=Json.Get(Json.Parse(raw),"nodes");
+    var previous:int64=0;
+    i=0;
+    while(i<Json.Len(rows)){
+        let node=Json.Get(rows,"["+ToString(i)+"]");
+        if(event=="" && Json.AsString(Json.Get(node,"kind"))=="Event"){
+            event=Json.AsString(Json.Get(node,"name"));
+        }
+        if(Json.AsI64(Json.Get(node,"id"))==id && Json.Has(node,field)){
+            let param=Json.Get(node,field);
+            if(Json.Type(param)=="int" || Json.Type(param)=="number"){previous=Json.AsI64(param);}
+        }
+        i+=1;
+    }
+    let before=Sample(original,event,ticks);
+    if(!Json.AsBool(Json.Get(before,"ok"))){return before;}
+    let result=Json.Object();
+    var mode="inspect";
+    var candidate=raw;
+    if(id!=0){
+        let edit=graph.Edit(raw,id,field,value);
+        if(!edit.ok){return Failure(edit.error);}
+        mode="preview";
+        if(value!=previous){candidate=edit.text;}
+        let changed=graph.Read(candidate);
+        if(!changed.ok || changed.graph.seed!=original.graph.seed){return Failure("invalid VFX edit");}
+        let after=Sample(changed,event,ticks);
+        if(!Json.AsBool(Json.Get(after,"ok"))){return after;}
+        Json.Put(result,"after",after);
+        Json.Put(result,"node",Json.FromI64(id));
+        Json.Put(result,"field",Json.FromString(field));
+        Json.Put(result,"from",Json.FromI64(previous));
+        Json.Put(result,"to",Json.FromI64(value));
+        if(apply){
+            mode="apply";
+            Json.Put(result,"payload",Json.FromString(candidate));
+        }
+    }else{
+        Json.Put(result,"after",Json.Parse(Json.Stringify(before)));
+    }
+    Json.Put(result,"ok",Json.FromBool(true));
+    Json.Put(result,"format",Json.FromString("be.vfxgraph-edit/1"));
+    Json.Put(result,"mode",Json.FromString(mode));
+    Json.Put(result,"event",Json.FromString(event));
+    Json.Put(result,"ticks",Json.FromI64(ticks));
+    Json.Put(result,"seed",Json.FromI64(original.graph.seed));
+    Json.Put(result,"before",before);
+    Json.Put(result,"sha256",Json.FromString(sha));
+    Json.Put(result,"candidateSha256",Json.FromString(Crypto.Sha256(candidate)));
+    return result;
+}

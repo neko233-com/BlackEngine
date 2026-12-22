@@ -3,6 +3,8 @@ import gui;
 import os;
 import "Source.wang" as src;
 import "AssetGuid.wang" as asset_guid;
+import "BuildStripping.wang" as strip;
+import "ProjectPaths.wang" as limits;
 @Version("1")
 pub fn Args()->List<string>{
     return os.args();
@@ -29,46 +31,136 @@ fn PosixDir(path:string)->bool{
     Ptr.CallI32(Ptr.Resolve(PosixLib(),"closedir"),d);
     return true;
 }
-fn PosixLStat(path:string)->ptr{
-    let buf=Ptr.Alloc(144);
+// Linux UAPI <linux/stat.h> struct statx, on little-endian x64/arm64.
+// Input owns 256 bytes. Normalize into five int64 slots in the same storage
+// (kind, nlink, size, ns, inode). Keep inode bits opaque for watcher identity.
+pub fn DecodeLinuxStatx(buf:ptr)->string{
+    if(Ptr.IsNull(buf)){return "unsupported: Linux statx unavailable";}
+    let mask=Ptr.LoadU8(buf)+Ptr.LoadU8(Ptr.Add(buf,1))*256;
+    // STATX_TYPE | STATX_NLINK | STATX_MTIME | STATX_INO | STATX_SIZE.
+    if(mask%2!=1 || mask/4%2!=1 || mask/64%2!=1 || mask/256%2!=1 || mask/512%2!=1){
+        return "unsupported: Linux statx incomplete fields";
+    }
+    let kind=Ptr.LoadU8(Ptr.Add(buf,29))/16;
+    var links=Ptr.LoadI32(Ptr.Add(buf,16));
+    if(links<0){links+=4294967296;}
+    let size=Ptr.LoadI64(Ptr.Add(buf,40));
+    let sec=Ptr.LoadI64(Ptr.Add(buf,112));
+    let ns=Ptr.LoadI32(Ptr.Add(buf,120));
+    if(size<0 || ns<0 || ns>=1000000000 || sec< -9223372037 || sec>9223372036
+        || (sec==9223372036 && ns>854775807) || (sec== -9223372037 && ns<145224192)){
+        return "unsupported: Linux statx value out of range";
+    }
+    var stamp:int64=0;
+    if(sec== -9223372037){stamp=(sec+1)*1000000000+(ns-1000000000);}
+    else{stamp=sec*1000000000+ns;}
+    Ptr.StoreI64(buf,kind);
+    Ptr.StoreI64(Ptr.Add(buf,8),links);
+    Ptr.StoreI64(Ptr.Add(buf,16),size);
+    Ptr.StoreI64(Ptr.Add(buf,24),stamp);
+    return "";
+}
+fn StatReader()->ptr{
+    if(os.platform()=="macos"){return Ptr.Resolve(PosixLib(),"lstat");}
+    if(os.platform()!="linux"){return Ptr.Null();}
+    // Ptr.Resolve caches loaded libraries but aborts on absent symbols.
+    // Ask dlsym(RTLD_DEFAULT, ...) for the optional libc entry instead.
+    let name=Ptr.ToCstr("statx");
+    let reader=Ptr.CallPtr(Ptr.Resolve("libdl.so.2","dlsym"),Ptr.Null(),name);
+    Ptr.Free(name);
+    return reader;
+}
+fn StatBuffer()->ptr{
+    if(os.platform()=="macos"){return Ptr.Alloc(144);}
+    return Ptr.Alloc(256);
+}
+fn ReadStat(path:string,reader:ptr,buf:ptr)->string{
+    if(Ptr.IsNull(reader)){return "unsupported: Linux libc statx unavailable";}
     let c=Ptr.ToCstr(path);
-    let r=Ptr.CallI32(Ptr.Resolve(PosixLib(),"lstat"),c,buf);
+    if(os.platform()=="macos"){
+        let status=Ptr.CallI32(reader,c,buf);
+        Ptr.Free(c);
+        if(status!=0){return "missing";}
+        return "";
+    }
+    let errno=Ptr.CallPtr(Ptr.Resolve(PosixLib(),"__errno_location"));
+    // AT_FDCWD, AT_SYMLINK_NOFOLLOW, and exactly the five required fields.
+    let r=Ptr.CallI32(reader,-100,c,256,837,buf);
+    let code=Ptr.LoadI32(errno);
     Ptr.Free(c);
-    if(r!=0){Ptr.Free(buf);return Ptr.Null();}
+    if(r==0){return DecodeLinuxStatx(buf);}
+    if(code==2){return "missing";}
+    if(code==38 || code==95){return "unsupported: Linux statx errno "+ToString(code);}
+    return "error: Linux statx errno "+ToString(code);
+}
+fn PosixLStat(path:string,reader:ptr)->ptr{
+    let buf=StatBuffer();
+    if(ReadStat(path,reader,buf)!=""){Ptr.Free(buf);return Ptr.Null();}
     return buf;
 }
-pub fn LStatKind(path:string)->string{
-    if(IsWindows()){return "other";}
-    let buf=PosixLStat(path);
-    if(Ptr.IsNull(buf)){return "missing";}
-    let mode=Ptr.LoadU8(Ptr.Add(buf,4))+Ptr.LoadU8(Ptr.Add(buf,5))*256;Ptr.Free(buf);
-    let kind=mode/4096;
+fn StatKind(buf:ptr)->string{
+    var kind=Ptr.LoadI64(buf);
+    if(os.platform()=="macos"){kind=Ptr.LoadU8(Ptr.Add(buf,5))/16;}
     if(kind==8){return "file";}
     if(kind==4){return "dir";}
     if(kind==10){return "link";}
     return "other";
 }
+fn KindWithReader(path:string,reader:ptr)->string{
+    let buf=StatBuffer();
+    let status=ReadStat(path,reader,buf);
+    if(status!=""){Ptr.Free(buf);return status;}
+    let kind=StatKind(buf);Ptr.Free(buf);return kind;
+}
+pub fn LStatKind(path:string)->string{
+    if(IsWindows()){return "other";}
+    return KindWithReader(path,StatReader());
+}
 pub fn LStatNlink(path:string)->int64{
     if(IsWindows()){return 0;}
-    let buf=PosixLStat(path);
+    let buf=PosixLStat(path,StatReader());
     if(Ptr.IsNull(buf)){return 0;}
-    let n=(Ptr.LoadU8(Ptr.Add(buf,6))+Ptr.LoadU8(Ptr.Add(buf,7))*256) as int64;Ptr.Free(buf);return n;
+    let n=StatNlink(buf);
+    Ptr.Free(buf);return n;
+}
+fn StatNlink(buf:ptr)->int64{
+    var n=Ptr.LoadI64(Ptr.Add(buf,8));
+    if(os.platform()=="macos"){n=(Ptr.LoadU8(Ptr.Add(buf,6))+Ptr.LoadU8(Ptr.Add(buf,7))*256) as int64;}
+    return n;
+}
+fn StatSize(buf:ptr)->int64{
+    if(os.platform()=="macos"){return Ptr.LoadI64(Ptr.Add(buf,96));}
+    return Ptr.LoadI64(Ptr.Add(buf,16));
 }
 pub fn LStatSize(path:string)->int64{
     if(IsWindows()){return -1;}
-    let buf=PosixLStat(path);
+    let buf=PosixLStat(path,StatReader());
     if(Ptr.IsNull(buf)){return -1;}
-    let n=Ptr.LoadI64(Ptr.Add(buf,96));Ptr.Free(buf);return n;
+    let n=StatSize(buf);Ptr.Free(buf);return n;
+}
+fn StatStamp(buf:ptr)->int64{
+    if(os.platform()=="macos"){return Ptr.LoadI64(Ptr.Add(buf,48))*1000000000+Ptr.LoadI64(Ptr.Add(buf,56));}
+    return Ptr.LoadI64(Ptr.Add(buf,24));
 }
 pub fn LStatStamp(path:string)->int64{
     if(IsWindows()){return 0;}
-    let buf=PosixLStat(path);
+    let buf=PosixLStat(path,StatReader());
     if(Ptr.IsNull(buf)){return 0;}
-    var sec:int64=0;var nsec:int64=0;
-    if(os.platform()=="macos"){sec=Ptr.LoadI64(Ptr.Add(buf,48));nsec=Ptr.LoadI64(Ptr.Add(buf,56));}
-    else{sec=Ptr.LoadI64(Ptr.Add(buf,88));nsec=Ptr.LoadI64(Ptr.Add(buf,96));}
-    Ptr.Free(buf);
-    return sec*1000000000+nsec;
+    let stamp=StatStamp(buf);Ptr.Free(buf);return stamp;
+}
+// One metadata sample for the material watcher. Include file identity so an
+// atomic replacement with an unchanged timestamp and size still invalidates.
+pub fn LStatVersion(path:string)->string{
+    if(IsWindows()){return "";}
+    let buf=PosixLStat(path,StatReader());
+    if(Ptr.IsNull(buf)){return "";}
+    var version="";
+    if(StatKind(buf)=="file" && StatNlink(buf)==1){
+        var inode:int64=32;
+        if(os.platform()=="macos"){inode=8;}
+        version=ToString(StatStamp(buf))+":"+ToString(StatSize(buf))+":"+ToString(Ptr.LoadI64(Ptr.Add(buf,inode)));
+    }
+    Ptr.Free(buf);return version;
 }
 pub fn CreateExclusive(path:string,text:string)->bool{
     if(IsWindows()){return false;}
@@ -94,37 +186,68 @@ pub fn CreateExclusive(path:string,text:string)->bool{
     }
     return true;
 }
+// A directory may span several Project dock ticks. Each Next() consumes
+// at most one entry, including skipped links, dot entries and special files.
+pub class PosixDirectory {
+    handle:ptr; read:ptr; statReader:ptr; offset:int64; path:string;
+    name:string; folder:bool; size:int64; stamp:int64;
+
+    pub fn Close(){
+        if(!Ptr.IsNull(self.handle)){
+            Ptr.CallI32(Ptr.Resolve(PosixLib(),"closedir"),self.handle);
+            self.handle=Ptr.Null();
+        }
+        self.name="";self.path="";self.statReader=Ptr.Null();
+    }
+    pub fn Open(path:string)->bool{
+        self.Close();
+        if(IsWindows() || path==""){return false;}
+        let reader=StatReader();
+        if(KindWithReader(path,reader)!="dir"){return false;}
+        let lib=PosixLib();
+        let c=Ptr.ToCstr(path);
+        self.handle=Ptr.CallPtr(Ptr.Resolve(lib,"opendir"),c);
+        Ptr.Free(c);
+        if(Ptr.IsNull(self.handle)){return false;}
+        self.read=Ptr.Resolve(lib,"readdir");
+        self.statReader=reader;
+        self.offset=19;
+        if(os.platform()=="macos"){self.offset=21;}
+        self.path=path;
+        return true;
+    }
+    pub fn Next()->bool{
+        if(Ptr.IsNull(self.handle)){return false;}
+        let ent=Ptr.CallPtr(self.read,self.handle);
+        if(Ptr.IsNull(ent)){self.Close();return false;}
+        self.name="";
+        let name=Ptr.ReadCstr(Ptr.Add(ent,self.offset));
+        if(name=="" || name=="." || name==".."){return true;}
+        let stat=PosixLStat(self.path+"/"+name,self.statReader);
+        if(Ptr.IsNull(stat)){return true;}
+        let kind=StatKind(stat);
+        if(kind=="dir" || kind=="file"){
+            self.name=name;self.folder=kind=="dir";self.size=0;
+            if(!self.folder){self.size=StatSize(stat);}
+            self.stamp=StatStamp(stat);
+        }
+        Ptr.Free(stat);
+        return true;
+    }
+}
+pub fn DirectoryCursor()->PosixDirectory{
+    return new PosixDirectory{handle:Ptr.Null(),read:Ptr.Null(),statReader:Ptr.Null(),offset:0,path:"",
+        name:"",folder:false,size:0,stamp:0};
+}
 pub fn ListDir(path:string)->List<string>{
     let out:List<string> = List.New();
-    if(IsWindows()){return out;}
-    let lib=PosixLib();
-    let c=Ptr.ToCstr(path);
-    let d=Ptr.CallPtr(Ptr.Resolve(lib,"opendir"),c);
-    Ptr.Free(c);
-    if(Ptr.IsNull(d)){return out;}
-    let readdir=Ptr.Resolve(lib,"readdir");
-    var off:int64=19;
-    if(os.platform()=="macos"){off=21;}
-    while(true){
-        let ent=Ptr.CallPtr(readdir,d);
-        if(Ptr.IsNull(ent)){break;}
-        let name=Ptr.ReadCstr(Ptr.Add(ent,off));
-        if(name=="" || name=="." || name==".."){continue;}
-        let full=path+"/"+name;
-        let folder=PosixDir(full);
-        var size:int64=0;
-        if(!folder){
-            let p=Ptr.ToCstr(full);let m=Ptr.ToCstr("rb");
-            let fp=Ptr.CallPtr(Ptr.Resolve(lib,"fopen"),p,m);
-            Ptr.Free(p);Ptr.Free(m);
-            if(!Ptr.IsNull(fp)){
-                if(Ptr.CallI32(Ptr.Resolve(lib,"fseek"),fp,0,2)==0){size=Ptr.CallI64(Ptr.Resolve(lib,"ftell"),fp);}
-                Ptr.CallI32(Ptr.Resolve(lib,"fclose"),fp);
-            }
-        }
-        if(folder){out.Push("1\t0\t"+name);}else{out.Push("0\t"+ToString(size)+"\t"+name);}
+    let cursor=DirectoryCursor();
+    if(!cursor.Open(path)){return out;}
+    while(cursor.Next()){
+        if(cursor.name==""){continue;}
+        if(cursor.folder){out.Push("1\t0\t"+cursor.name);}
+        else{out.Push("0\t"+ToString(cursor.size)+"\t"+cursor.name);}
     }
-    Ptr.CallI32(Ptr.Resolve(lib,"closedir"),d);
     return out;
 }
 pub fn DirExists(path:string)->bool{
@@ -206,7 +329,7 @@ pub fn Exit(code:int64){
 }
 pub fn Exists(path:string)->bool{
     if(!IsWindows()){return PosixExists(path);}
-    let name=gui.to_utf16(path);
+    let name=gui.to_utf16(limits.Local(path));
     let att=Ptr.CallI32(Kernel("GetFileAttributesW"),name);
     Ptr.Free(name);
     return att>=0 && att/1024%2==0;
@@ -221,7 +344,7 @@ pub fn Safe(path:string)->bool{
         }
         return PosixExists(path);
     }
-    if(path.Len()<3 || path.Substr(1,1)!=":" || (path.Substr(2,1)!="/" && path.Substr(2,1)!="\\") || path.IndexOf("..")>=0 || path.IndexOf("\"")>=0){return false;}
+    if(limits.Local(path)==""){return false;}
     var i:int32=3;
     while(i<path.Len()){
         let c=path.Substr(i,1);
@@ -245,7 +368,7 @@ pub fn Absent(path:string)->bool{
         Ptr.Free(c);
         return attrs!=0 && code==2;
     }
-    let name=gui.to_utf16(path);
+    let name=gui.to_utf16(limits.Local(path));
     let error=Kernel("GetLastError");
     let attrs=Ptr.CallI32(Kernel("GetFileAttributesW"),name);
     let code=Ptr.CallI32(error);
@@ -273,18 +396,208 @@ pub fn Manifest(root:string)->string{
     Ptr.Free(b.data);
     return text;
 }
+// An absent field denotes a software project. Never infer gameplay from a
+// stray source file or let case-insensitive hosts mask an incorrect manifest.
+pub fn GameplayPath(root:string,meta:string)->string{
+    if(root=="" || !src.Valid(meta) || src.Str(meta,"format")!="blackengine.project/1"){return "invalid";}
+    if(src.Raw(meta,"gameplay")==""){return "";}
+    let entry=src.Str(meta,"gameplay");
+    if(entry!="src/gameplay.wang" && entry!="src/GamePlay.wang"){return "invalid";}
+    let path=root+"/"+entry;
+    if(!Safe(path)){return "invalid";}
+    let leaf=entry.Substr(4,entry.Len()-4);
+    if(!IsWindows()){
+        let cursor=DirectoryCursor();
+        if(!cursor.Open(root+"/src")){return "invalid";}
+        while(cursor.Next()){
+            if(cursor.name==leaf && !cursor.folder){cursor.Close();return entry;}
+        }
+        return "invalid";
+    }
+    let name=gui.to_utf16(limits.Local(path));
+    let item=Ptr.Alloc(604);
+    let h=Ptr.CallPtr(Kernel("FindFirstFileW"),name,item);
+    Ptr.Free(name);
+    let raw=Ptr.Alloc(8);Ptr.StorePtr(raw,h);
+    var result="invalid";
+    if(Ptr.LoadI64(raw)!=-1){
+        let attr=Ptr.LoadI32(item);
+        if(attr/16%2==0 && attr/1024%2==0 && gui.from_utf16(Ptr.Add(item,44))==leaf){result=entry;}
+        Ptr.CallI32(Kernel("FindClose"),h);
+    }
+    Ptr.Free(raw);Ptr.Free(item);
+    return result;
+}
 pub fn CurrentScene(root:string)->string{
     return ScenePath(root,Manifest(root));
+}
+// An installed launcher must never infer its location from the working
+// directory, project input, PATH, or BLACKENGINE_ROOT.
+pub fn ExecutablePath()->string{
+    var capacity:int64=8196;
+    if(IsWindows()){capacity=65536;}
+    let buf=Ptr.Alloc(capacity);
+    if(Ptr.IsNull(buf)){return "";}
+    var path="";
+    if(IsWindows()){
+        let size=Ptr.CallI32(Kernel("GetModuleFileNameW"),0,buf,32768);
+        if(size>0 && size<32768){path=PathText(buf);}
+    }else{
+        let lib=PosixLib();
+        if(os.platform()=="macos"){
+            let count=Ptr.Add(buf,8192);
+            Ptr.StoreI32(count,8192);
+            if(Ptr.CallI32(Ptr.Resolve(lib,"_NSGetExecutablePath"),buf,count)==0){
+                let resolved=Ptr.Alloc(8192);
+                if(!Ptr.IsNull(resolved)){
+                    if(!Ptr.IsNull(Ptr.CallPtr(Ptr.Resolve(lib,"realpath"),buf,resolved))){path=Ptr.ReadCstr(resolved);}
+                    Ptr.Free(resolved);
+                }
+            }
+        }else if(os.platform()=="linux"){
+            let file=Ptr.ToCstr("/proc/self/exe");
+            let n=Ptr.CallI64(Ptr.Resolve(lib,"readlink"),file,buf,8192);
+            Ptr.Free(file);
+            if(n>0 && n<8192){Ptr.StoreI32(Ptr.Add(buf,n),0);path=Ptr.ReadCstr(buf);}
+        }
+    }
+    Ptr.Free(buf);
+    return path;
+}
+pub fn PlainDirectory(path:string)->bool{
+    if(!IsWindows()){return LStatKind(path)=="dir";}
+    let name=gui.to_utf16(limits.Local(path));
+    let flags=Ptr.CallI32(Kernel("GetFileAttributesW"),name);
+    Ptr.Free(name);
+    return flags>=0 && flags/1024%2==0 && flags/16%2==1;
+}
+// Installed entry only, after the profile and every project ancestor have
+// been validated. Keep an explicit Wang root (even a relative one) intact.
+pub fn EnterStarterProject(root:string)->bool{
+    if(!Safe(root) || !PlainDirectory(root)){return false;}
+    if(Getenv("WANG_SANDBOX")!=""){return true;}
+    if(IsWindows()){
+        let path=gui.to_utf16(root);
+        let changed=Ptr.CallI32(Kernel("SetCurrentDirectoryW"),path)!=0;
+        Ptr.Free(path);return changed;
+    }
+    let name=Ptr.ToCstr(root);
+    let changed=Ptr.CallI32(Ptr.Resolve(PosixLib(),"chdir"),name)==0;
+    Ptr.Free(name);return changed;
+}
+fn NewPrivateDirectory(path:string)->bool{
+    if(IsWindows()){
+        let name=gui.to_utf16(limits.Local(path));
+        let ok=Ptr.CallI32(Kernel("CreateDirectoryW"),name,0)!=0;
+        Ptr.Free(name);return ok;
+    }
+    let c=Ptr.ToCstr(path);
+    let ok=Ptr.CallI32(Ptr.Resolve(PosixLib(),"mkdir"),c,448)==0;
+    Ptr.Free(c);return ok;
+}
+fn ExclusiveBlob(path:string,data:ptr,size:int64)->bool{
+    if(IsWindows()){
+        let name=gui.to_utf16(limits.Local(path));
+        let h=Ptr.CallPtr(Kernel("CreateFileW"),name,1073741824,0,0,1,128,0);
+        Ptr.Free(name);
+        if(Ptr.CallI32(Kernel("GetFileType"),h)!=1){return false;}
+        let written=Ptr.Alloc(4);
+        let ok=Ptr.CallI32(Kernel("WriteFile"),h,data,size,written,0)!=0 &&
+            Ptr.LoadI32(written)==size && Ptr.CallI32(Kernel("FlushFileBuffers"),h)!=0;
+        Ptr.Free(written);
+        Ptr.CallI32(Kernel("CloseHandle"),h);
+        return ok;
+    }
+    let lib=PosixLib();
+    let c=Ptr.ToCstr(path);let mode=Ptr.ToCstr("wbx");
+    let file=Ptr.CallPtr(Ptr.Resolve(lib,"fopen"),c,mode);
+    Ptr.Free(c);Ptr.Free(mode);
+    if(Ptr.IsNull(file)){return false;}
+    let n=Ptr.CallI64(Ptr.Resolve(lib,"fwrite"),data,1,size,file);
+    let closed=Ptr.CallI32(Ptr.Resolve(lib,"fclose"),file);
+    return n==size && closed==0;
+}
+// Ordinary rename may replace an existing empty directory. Fail closed if
+// the platform has no atomic no-replacement primitive.
+fn PublishDirectory(stage:string,destination:string)->bool{
+    if(IsWindows()){
+        let a=gui.to_utf16(limits.Local(stage));let b=gui.to_utf16(limits.Local(destination));
+        let ok=Ptr.CallI32(Kernel("MoveFileW"),a,b)!=0;
+        Ptr.Free(a);Ptr.Free(b);return ok;
+    }
+    let a=Ptr.ToCstr(stage);let b=Ptr.ToCstr(destination);
+    let lib=PosixLib();
+    var ok=false;
+    if(os.platform()=="macos"){
+        let move=Ptr.Resolve(lib,"renamex_np");
+        if(!Ptr.IsNull(move)){ok=Ptr.CallI32(move,a,b,4)==0;}
+    }else if(os.platform()=="linux"){
+        let move=Ptr.Resolve(lib,"renameat2");
+        if(!Ptr.IsNull(move)){ok=Ptr.CallI32(move,-100,a,-100,b,1)==0;}
+    }
+    Ptr.Free(a);Ptr.Free(b);
+    return ok;
+}
+fn RemoveStageEntry(path:string,dir:bool){
+    if(IsWindows()){
+        let name=gui.to_utf16(limits.Local(path));
+        if(dir){Ptr.CallI32(Kernel("RemoveDirectoryW"),name);}
+        else{Ptr.CallI32(Kernel("DeleteFileW"),name);}
+        Ptr.Free(name);return;
+    }
+    if(!dir){RemovePath(path);return;}
+    let c=Ptr.ToCstr(path);
+    Ptr.CallI32(Ptr.Resolve(PosixLib(),"rmdir"),c);
+    Ptr.Free(c);
+}
+// Only the installed starter can populate this fixed destination. Source
+// paths come from the Editor's reviewed allowlist, never a project script.
+pub fn SeedDemo(seed:string,profile:string,files:List<string>,marker:string)->bool{
+    let base=profile+"/BlackEngine";
+    let parent=base+"/Projects";
+    let dest=parent+"/Demo3D";
+    if(!Safe(profile) || !Safe(seed) || !PlainDirectory(profile) || !PlainDirectory(seed)){return false;}
+    if(!PlainDirectory(base) && (!NewPrivateDirectory(base) || !PlainDirectory(base))){return false;}
+    if(!PlainDirectory(parent) && (!NewPrivateDirectory(parent) || !PlainDirectory(parent))){return false;}
+    let nonce=NewRoom();
+    if(nonce.Len()!=32 || !Absent(dest)){return false;}
+    let stage=parent+"/.Demo3D-"+nonce;
+    if(!NewPrivateDirectory(stage)){return false;}
+    let dirs=["assets","assets/models","src"];
+    var count:int32=0;
+    while(count<dirs.Len() && NewPrivateDirectory(stage+"/"+dirs.Get(count))){count+=1;}
+    var ok=count==dirs.Len();
+    var done:int32=0;
+    var budget:int64=67108864;
+    while(ok && done<files.Len()){
+        let leaf=files.Get(done);
+        if(leaf=="" || leaf.StartsWith("/") || leaf.Contains("..") || leaf.Contains("\\") || leaf.Contains(":")){ok=false;break;}
+        let blob=BoundedSnapshot(seed+"/"+leaf,Math.Imin(16777216,budget),true,1);
+        if(Ptr.IsNull(blob.data)){ok=false;break;}
+        budget-=blob.size;
+        ok=ExclusiveBlob(stage+"/"+leaf,blob.data,blob.size);
+        Ptr.Free(blob.data);
+        done+=1;
+    }
+    let mark=stage+"/.blackengine-starter";
+    if(ok){
+        let body=Ptr.ToCstr(marker);
+        ok=ExclusiveBlob(mark,body,marker.AsBytes().Len());
+        Ptr.Free(body);
+        if(ok && PublishDirectory(stage,dest)){return true;}
+        RemoveStageEntry(mark,false);
+    }
+    while(done>0){done-=1;RemoveStageEntry(stage+"/"+files.Get(done),false);}
+    while(count>0){count-=1;RemoveStageEntry(stage+"/"+dirs.Get(count),true);}
+    RemoveStageEntry(stage,true);
+    return false;
 }
 pub fn Engine(arg:string)->string {
     if(arg!=""){return arg;}
     if(!IsWindows()){return Getenv("BLACKENGINE_ROOT");}
     let env=Getenv("BLACKENGINE_ROOT");
     if(env!=""){return env;}
-    let buffer=Ptr.Alloc(8192);
-    Ptr.CallI32(Kernel("GetModuleFileNameW"),0,buffer,4096);
-    let file=gui.from_utf16(buffer);
-    Ptr.Free(buffer);
+    let file=ExecutablePath();
     var i:int32=file.Len()-1;
     while(i>2){
         if(file.Substr(i,1)=="\\"){
@@ -353,18 +666,141 @@ pub fn Release(handle:ptr){
     Ptr.CallI32(Kernel("ReleaseMutex"),handle);
     Ptr.CallI32(Kernel("CloseHandle"),handle);
 }
+// Ordinary native Wang tasks accept four captures. Cross the boundary with
+// immutable paths, one JSON request and a single terminal result, never a UI
+// pointer, a mutable argv list, or a command line to be parsed a second time.
+class RefactorJob {
+    task:Task;
+    reply:Channel<string>;
+}
+fn RefactorWorker(program:string,engine:string,request:string,reply:Channel<string>){
+    let data=Json.Parse(request);
+    let args:List<string> =List.New();
+    args.Push("-NoProfile");args.Push("-NonInteractive");args.Push("-File");
+    args.Push(engine+"/tools/asset-guid.ps1");
+    args.Push("-Action");args.Push(Json.AsString(Json.Get(data,"action")));
+    args.Push("-Project");args.Push(Json.AsString(Json.Get(data,"project")));
+    args.Push("-Source");args.Push(Json.AsString(Json.Get(data,"source")));
+    // Keep a leading '-' in a filename from becoming a named script parameter.
+    args.Push("-Target:"+Json.AsString(Json.Get(data,"target")));
+    let output=Sys.Exec(program,args,engine);
+    let code=Json.AsI64(Json.Get(output,"code"));
+    var lines=Json.AsString(Json.Get(output,"stdout"));
+    let error=Json.AsString(Json.Get(output,"stderr"));
+    if(error!=""){
+        if(lines!="" && !lines.EndsWith("\n")){lines+="\n";}
+        lines+=error;
+    }
+    if(lines.Len()>12000){lines=lines.Substr(lines.Len()-9000,9000);}
+    let result=Json.Object();
+    Json.Put(result,"code",Json.FromI64(code));
+    Json.Put(result,"lines",Json.FromString(lines));
+    reply.Send(Json.Stringify(result));
+}
+
 pub class TaskHandle{
+    pub fn DrainTail(last:string,done:bool)->string{
+        self.delta="";
+        if(!done && last.Len()<=4096){self.carry=last;return "";}
+        self.carry="";return last.Trim();
+    }
     process:ptr;
     pipe:ptr;
     job:ptr;
     scratch:ptr;
     status:int64; deadline:int64;
     lines:string; delta:string; carry:string;
+    refactors:List<RefactorJob>;
+    closePending:bool;
+    // Retry the ordinary close once after collecting the terminal reply. The
+    // workspace still checks dirty documents before honoring that request.
+    pub fn DeferClose()->bool{
+        if(self.refactors.Len()==0){return false;}
+        self.closePending=true;
+        return true;
+    }
+    pub fn TakeDeferredClose()->bool{
+        if(!self.closePending || self.refactors.Len()!=0){return false;}
+        self.closePending=false;
+        return true;
+    }
+
+    fn StartRefactor(program:string,engine:string,request:string){
+        let reply:Channel<string> =Channel.Create(1);
+        let worker=Task.Launch(RefactorWorker,program,engine,request,reply);
+        self.refactors.Push(new RefactorJob{task:worker,reply:reply});
+        self.lines="";self.delta="";self.carry="";self.status=259;self.deadline=0;
+    }
+    fn CollectRefactor()->bool{
+        let job=self.refactors.Get(0);
+        if(!job.task.IsDone()){return false;}
+        let joined=job.task.Join();
+        job.reply.Close();
+        self.status=-1;self.lines="Asset refactor worker did not return a result";
+        if(joined && job.reply.Len()==1){
+            let result=Json.Parse(job.reply.Receive());
+            self.status=Json.AsI64(Json.Get(result,"code"));
+            self.lines=Json.AsString(Json.Get(result,"lines"));
+        }
+        self.delta=self.lines;
+        self.refactors.Clear();
+        return true;
+    }
+
+    // Take responsibility for all three handles together, before ResumeThread.
+    fn Attach(process:ptr,input:ptr,job:ptr){
+        self.process=process;self.pipe=input;self.job=job;
+        self.lines="";self.delta="";self.carry="";self.status=259;self.deadline=0;
+    }
+    fn LimitScript(){
+        self.deadline=Ptr.CallI64(Kernel("GetTickCount64"))+3600000;
+    }
+    fn Detach(){
+        Ptr.CallI32(Kernel("CloseHandle"),self.job);
+        Ptr.CallI32(Kernel("CloseHandle"),self.process);
+        Ptr.CallI32(Kernel("CloseHandle"),self.pipe);
+        self.process=Ptr.Null();self.pipe=Ptr.Null();self.job=Ptr.Null();self.deadline=0;
+    }
+    fn Drain()->bool{
+        let buf=self.scratch;
+        let count=Ptr.Add(buf,4100);
+        self.delta="";
+        var changed=false;
+        var budget:int64=8;
+        while(budget>0 && Ptr.CallI32(Kernel("PeekNamedPipe"),self.pipe,0,0,0,count,0)!=0 && Ptr.LoadI32(count)>0){
+            if(Ptr.CallI32(Kernel("ReadFile"),self.pipe,buf,4092,count,0)==0 || Ptr.LoadI32(count)==0){break;}
+            Ptr.StoreI32(Ptr.Add(buf,Ptr.LoadI32(count)),0);
+            let text=Ptr.ReadCstr(buf);
+            self.delta+=text;
+            self.lines+=text;
+            budget-=1;
+            if(self.lines.Len()>12000){self.lines=self.lines.Substr(self.lines.Len()-9000,9000);}
+            changed=true;
+        }
+        // An exit status of 259 is legal. Test the handle even when a
+        // descendant still writes to the inherited pipe after its parent exits.
+        let wait=Ptr.CallI32(Kernel("WaitForSingleObject"),self.process,0);
+        if(wait!=258){
+            self.status=1;
+            if(wait==0 && Ptr.CallI32(Kernel("GetExitCodeProcess"),self.process,count)!=0){self.status=Ptr.LoadI32(count);}
+            self.Detach();
+            return true;
+        }
+        if(self.deadline>0 && Ptr.CallI64(Kernel("GetTickCount64"))>=self.deadline){
+            self.status=124;
+            let notice="\nBlackEngine task timed out after 3600s\n";
+            self.delta+=notice;self.lines+=notice;
+            self.Detach();
+            return true;
+        }
+        return changed;
+    }
 }
 pub fn Task()->TaskHandle{
-    return new TaskHandle{process:Ptr.Null(),pipe:Ptr.Null(),job:Ptr.Null(),scratch:Ptr.Alloc(4104),status:0,deadline:0,lines:"",delta:"",carry:""};
+    return new TaskHandle{process:Ptr.Null(),pipe:Ptr.Null(),job:Ptr.Null(),scratch:Ptr.Alloc(4104),status:0,deadline:0,lines:"",delta:"",carry:"",refactors:List.New(),closePending:false};
 }
-pub fn Running(t:TaskHandle)->bool{return !Ptr.IsNull(t.process);}
+pub fn Refactoring(t:TaskHandle)->bool{return t.refactors.Len()>0;}
+pub fn Running(t:TaskHandle)->bool{return Refactoring(t) || !Ptr.IsNull(t.process);}
 pub fn SyncReady(t:TaskHandle)->bool{
     return Running(t) && t.lines.Trim()=="READY ws://127.0.0.1:17841/sync";
 }
@@ -384,13 +820,69 @@ pub fn LocalCdn(t:TaskHandle,engine:string,root:string,port:int64,mode:string)->
     let pid=Ptr.CallI32(Kernel("GetCurrentProcessId"));
     return ScriptTask(t,engine,script," -Project "+Quoted(root)+" -Port "+ToString(port)+" -Mode "+mode+" -OwnerPid "+ToString(pid));
 }
+fn RefactorTarget(action:string,source:string,target:string)->string{
+    if(action!="rename" && action!="move"){return "";}
+    // Both prompts retain full project paths. Only the rename command takes a leaf.
+    if(asset_guid.MoveTarget(source,target)==""){return "";}
+    var argument=target;
+    if(action=="rename"){
+        let parts=target.Split("/");
+        let leaf=parts.Get(parts.Len()-1);
+        if(asset_guid.RenameTarget(source,leaf)!=target){return "";}
+        argument=leaf;
+    }
+    return argument;
+}
+pub fn AssetRefactorPaths(action:string,source:string,target:string)->string{
+    let argument=RefactorTarget(action,source,target);
+    if(argument==""){return "";}
+    return " -Source "+Quoted(source)+" -Target "+Quoted(argument);
+}
+
+// Safe() checks existence on POSIX. Refactors also reject symlink components
+// and require the launcher-supplied absolute physical pwsh, never PATH or cwd.
+fn PhysicalPath(path:string,kind:string)->bool{
+    if(!Safe(path) || path.EndsWith("/") || path.Contains("//") || path.Contains("/./")){return false;}
+    let bytes=path.AsBytes();
+    var i:int32=0;
+    while(i<bytes.Len()){
+        if(bytes[i]<32 || bytes[i]==127){return false;}
+        i+=1;
+    }
+    let parts=path.Split("/");
+    var part="";
+    i=1;
+    while(i<parts.Len()-1){
+        part+="/"+parts.Get(i);
+        if(LStatKind(part)!="dir"){return false;}
+        i+=1;
+    }
+    return LStatKind(path)==kind;
+}
+fn StartRefactor(t:TaskHandle,engine:string,root:string,action:string,source:string,target:string)->bool{
+    let argument=RefactorTarget(action,source,target);
+    if(argument=="" || (os.platform()!="macos" && os.platform()!="linux")){return false;}
+    let program=Getenv("BLACKENGINE_PWSH");
+    if(!program.EndsWith("/pwsh") || program.ToLower().StartsWith(root.ToLower()+"/") ||
+       !PhysicalPath(program,"file") || !PhysicalPath(root,"dir") ||
+       !PhysicalPath(engine+"/tools/asset-guid.ps1","file") ||
+       !PhysicalPath(engine+"/tools/player-boundary.ps1","file")){return false;}
+    let data=Json.Object();
+    Json.Put(data,"action",Json.FromString(action));
+    Json.Put(data,"project",Json.FromString(root));
+    Json.Put(data,"source",Json.FromString(source));
+    Json.Put(data,"target",Json.FromString(argument));
+    t.StartRefactor(program,engine,Json.Stringify(data));
+    return true;
+}
 pub fn AssetRefactor(t:TaskHandle,engine:string,root:string,action:string,source:string,target:string)->bool{
     if(Running(t) || !Safe(engine) || !Safe(root)){return false;}
-    if(action!="rename" && action!="move"){return false;}
-    if(!asset_guid.SafeAssetPath(source) || !asset_guid.SafeAssetPath(target)){return false;}
+    if(!IsWindows()){return StartRefactor(t,engine,root,action,source,target);}
+    let paths=AssetRefactorPaths(action,source,target);
+    if(paths==""){return false;}
     let script=engine+"\\tools\\asset-guid.ps1";
     if(!Safe(script)){return false;}
-    return ScriptTask(t,engine,script," -Action "+action+" -Project "+Quoted(root)+" -Source "+Quoted(source)+" -Target "+Quoted(target));
+    return ScriptTask(t,engine,script," -Action "+action+" -Project "+Quoted(root)+paths);
 }
 pub fn Extension(t:TaskHandle,engine:string,root:string,id:string)->bool{
     if(Running(t) || !Safe(engine) || !Safe(root) || id.Len()<1 || id.Len()>32){return false;}
@@ -415,19 +907,48 @@ pub fn SupportsBrowser(engine:string)->bool{
 pub fn SupportsMiniWebgpu(engine:string)->bool{
     return Safe(engine+"/minigame/runtime/webgpu.js") && Safe(engine+"/tools/mini-game.ps1");
 }
+// The module builder owns schema validation. Only offer overrides for an
+// existing project-local file within its size budget, never a linked file.
+pub fn HasModulePolicy(project:string)->bool{
+    if(project==""){return false;}
+    let file=BoundedSnapshot(project+"/game.modules.json",262144,true,1);
+    if(Ptr.IsNull(file.data)){return false;}
+    Ptr.Free(file.data);
+    return true;
+}
+pub fn ModulePolicyState(project:string)->string{
+    if(project==""){return "invalid";}
+    if(HasModulePolicy(project)){return "ready";}
+    let file=project+"/game.modules.json";
+    if(Absent(file) && (IsWindows() || LStatKind(file)=="missing")){return "missing";}
+    return "invalid";
+}
 pub fn Launch(t:TaskHandle,engine_dir:string,project:string,action:string,graphics:string)->bool {
+    return LaunchWithStrip(t,engine_dir,project,action,graphics,"default");
+}
+pub fn LaunchWithStrip(t:TaskHandle,engine_dir:string,project:string,action:string,graphics:string,level:string)->bool {
     if(Running(t) || !Safe(engine_dir) || !Safe(project)){return false;}
     if(graphics!="" && graphics!="wgl" && graphics!="d3d12"){return false;}
+    let entry=GameplayPath(project,Manifest(project));
+    if(entry=="invalid"){return false;}
+    let gameplay=entry!="";
+    if(action=="InitModules"){
+        if(!IsWindows() || !gameplay || graphics!="" || level!="default" || ModulePolicyState(project)!="missing"){return false;}
+        return ScriptTask(t,engine_dir,engine_dir+"\\tools\\be.ps1"," modules init "+Quoted(project));
+    }
+    let configured=level!="default" && gameplay && HasModulePolicy(project);
+    let option=strip.Argument(action,level,configured);
+    if(!option.ok){return false;}
     if(action=="apk" || action=="aab" || action=="ios"){
-        if(graphics!="" || !SupportsMobile(engine_dir,action) || !Safe(project+"/src/gameplay.wang")){return false;}
-        return ScriptTask(t,engine_dir,engine_dir+"\\tools\\export-mobile.ps1"," -Project "+Quoted(project)+" -Format "+action);
+        if(graphics!="" || !SupportsMobile(engine_dir,action) || !gameplay){return false;}
+        return ScriptTask(t,engine_dir,engine_dir+"\\tools\\export-mobile.ps1"," -Project "+Quoted(project)+" -Format "+action+option.suffix);
     }
     if(action=="web"){
-        if(graphics!="" || !SupportsBrowser(engine_dir) || !Safe(project+"/src/gameplay.wang")){return false;}
-        return ScriptTask(t,engine_dir,engine_dir+"\\tools\\export-web.ps1"," -Project "+Quoted(project));
+        if(graphics!="" || !SupportsBrowser(engine_dir) || !gameplay){return false;}
+        return ScriptTask(t,engine_dir,engine_dir+"\\tools\\export-web.ps1"," -Project "+Quoted(project)+option.suffix);
     }
     if(action=="wechat" || action=="douyin"){
-        if(graphics!="" || !SupportsMiniWebgpu(engine_dir) || !Safe(project+"/src/gameplay.wang")){return false;}
+        if(graphics!="" || !SupportsMiniWebgpu(engine_dir) || !gameplay){return false;}
         var backend="webgpu";
         if(action=="wechat"){backend="auto";}
         return ScriptTask(t,engine_dir,engine_dir+"\\tools\\mini-game.ps1"," -Project "+Quoted(project)+" -Platform "+action+" -GraphicsBackend "+backend);
@@ -442,7 +963,7 @@ pub fn Launch(t:TaskHandle,engine_dir:string,project:string,action:string,graphi
     if(action=="Live" || action=="CodeLive"){
         if(!Safe(project+"/assets/game.graph.json") || CurrentScene(project)==""){return false;}
         script=engine_dir+"\\tools\\live-graph.ps1";
-        if(Safe(project+"/src/gameplay.wang")){
+        if(gameplay){
             args=" -Project "+Quoted(project)+" -Launch";
             if(action=="CodeLive"){args=args+" -WatchCode";}
         }else{
@@ -452,17 +973,18 @@ pub fn Launch(t:TaskHandle,engine_dir:string,project:string,action:string,graphi
     }
     if(action=="Build" || action=="Play" || action=="Verify" || action=="Profiles" || action=="Live" || action=="CodeLive"){
         // Require reopening after the project changes between software and GPU.
-        if((graphics!="")!=Safe(project+"/src/gameplay.wang")){return false;}
+        if((graphics!="")!=gameplay){return false;}
         if(graphics!=""){
             // Earlier scripts may ignore unknown options instead of failing.
             if(graphics=="d3d12" && !SupportsGraphics(engine_dir)){return false;}
             args=args+" -GraphicsBackend "+graphics;
         }
     }
+    if(action=="Build"){args=args+option.suffix;}
     return ScriptTask(t,engine_dir,script,args);
 }
 fn ScriptTask(t:TaskHandle,engine_dir:string,script:string,args:string)->bool{
-    if(!Safe(script)){return false;}
+    if(!IsWindows() || !Safe(script)){return false;}
     let shell=gui.to_utf16("pwsh.exe");
     let path=gui.to_utf16(Getenv("PATH"));
     let found=Ptr.CallI32(Kernel("SearchPathW"),path,shell,0,2048,t.scratch,0);
@@ -474,7 +996,7 @@ fn ScriptTask(t:TaskHandle,engine_dir:string,script:string,args:string)->bool{
     if(!script.EndsWith("\\serve-sync.ps1") && !script.EndsWith("\\serve-feed.ps1") &&
        !script.EndsWith("\\hot-server.ps1") &&
        !script.EndsWith("\\live-graph.ps1") && !args.StartsWith(" -Action Play ")){
-        t.deadline=Ptr.CallI64(Kernel("GetTickCount64"))+3600000;
+        t.LimitScript();
     }
     return true;
 }
@@ -528,8 +1050,10 @@ pub fn EditorPlayArgs(session:string,graphics:string)->string{
 }
 pub fn StartEditorPlay(t:TaskHandle,engine:string,project:string,session:string,graphics:string)->bool{
     let flags=EditorPlayArgs(session,graphics);
-    if(flags=="" || Running(t) || !Safe(engine) || !Safe(project) || !Safe(project+"/src/gameplay.wang") ||
+    if(flags=="" || Running(t) || !Safe(engine) || !Safe(project) ||
         !Safe(project+"/assets/game.graph.json") || CurrentScene(project)==""){return false;}
+    let entry=GameplayPath(project,Manifest(project));
+    if(entry=="" || entry=="invalid"){return false;}
     if(graphics=="d3d12" && !SupportsGraphics(engine)){return false;}
     return ScriptTask(t,engine,engine+"\\tools\\live-graph.ps1"," -Project "+Quoted(project)+flags);
 }
@@ -570,7 +1094,7 @@ pub fn EditorPlayProcess(t:TaskHandle,engine:string,session:string,pid:int64)->p
     let ok=Ptr.CallI32(Kernel("IsProcessInJob"),child,t.job,Ptr.Add(info,4))!=0 &&
         Ptr.LoadI32(Ptr.Add(info,4))!=0 &&
         Ptr.CallI32(Kernel("QueryFullProcessImageNameW"),child,0,path,info)!=0 &&
-        gui.from_utf16(path).ToLower()==expected.ToLower() &&
+        PathText(path).ToLower()==expected.ToLower() &&
         Ptr.CallI32(Kernel("WaitForSingleObject"),child,0)==258;
     Ptr.Free(path);Ptr.Free(info);
     if(!ok){Ptr.CallI32(Kernel("CloseHandle"),child);return Ptr.Null();}
@@ -586,6 +1110,7 @@ pub fn StartGame(t:TaskHandle,project:string,id:string,root:string,mode:string,r
     return Spawn(t,file,args,dir,true);
 }
 fn Spawn(t:TaskHandle,app:string,args:string,directory:string,hidden:bool)->bool{
+    if(!IsWindows()){return false;}
     let executable=gui.to_utf16(app);
     let command=gui.to_utf16(Quoted(app)+args);
     let cwd=gui.to_utf16(directory);
@@ -619,54 +1144,21 @@ fn Spawn(t:TaskHandle,app:string,args:string,directory:string,hidden:bool)->bool
         Ptr.CallI32(Kernel("CloseHandle"),input);Ptr.CallI32(Kernel("CloseHandle"),job);
         return false;
     }
-    t.process=process;t.pipe=input;t.job=job;t.lines="";t.delta="";t.carry="";t.status=259;
-    t.deadline=0;
+    t.Attach(process,input,job);
     let resumed=Ptr.CallI32(Kernel("ResumeThread"),thread);
     Ptr.CallI32(Kernel("CloseHandle"),thread);
     if(resumed!=1){Stop(t);return false;}
     return true;
 }
 pub fn Stop(t:TaskHandle){
-    if(!Running(t)){return;}
-    Ptr.CallI32(Kernel("CloseHandle"),t.job);
-    Ptr.CallI32(Kernel("CloseHandle"),t.process);
-    Ptr.CallI32(Kernel("CloseHandle"),t.pipe);
-    t.process=Ptr.Null();t.pipe=Ptr.Null();t.job=Ptr.Null();t.deadline=0;
+    // Asset and .meta writes compensate in the script. Never interrupt them.
+    if(Refactoring(t) || !Running(t)){return;}
+    t.Detach();
 }
 pub fn Update(t:TaskHandle)->bool {
+    if(Refactoring(t)){return t.CollectRefactor();}
     if(!Running(t)){return false;}
-    let buf=t.scratch;
-    let count=Ptr.Add(buf,4100);
-    t.delta="";
-    var changed=false;
-    var budget:int64=8;
-    while(budget>0 && Ptr.CallI32(Kernel("PeekNamedPipe"),t.pipe,0,0,0,count,0)!=0 && Ptr.LoadI32(count)>0){
-        if(Ptr.CallI32(Kernel("ReadFile"),t.pipe,buf,4092,count,0)==0 || Ptr.LoadI32(count)==0){break;}
-        Ptr.StoreI32(Ptr.Add(buf,Ptr.LoadI32(count)),0);
-        let text=Ptr.ReadCstr(buf);
-        t.delta=t.delta+text;
-        t.lines=t.lines+text;
-        budget-=1;
-        if(t.lines.Len()>12000){t.lines=t.lines.Substr(t.lines.Len()-9000,9000);}
-        changed=true;
-    }
-    // A real exit status of 259 is legal. Test the handle, including when
-    // descendants keep writing to an inherited pipe after the parent exits.
-    let wait=Ptr.CallI32(Kernel("WaitForSingleObject"),t.process,0);
-    if(wait!=258){
-        t.status=1;
-        if(wait==0 && Ptr.CallI32(Kernel("GetExitCodeProcess"),t.process,count)!=0){t.status=Ptr.LoadI32(count);}
-        Stop(t);
-        return true;
-    }
-    if(t.deadline>0 && Ptr.CallI64(Kernel("GetTickCount64"))>=t.deadline){
-        t.status=124;
-        let notice="\nBlackEngine task timed out after 3600s\n";
-        t.delta+=notice;t.lines+=notice;
-        Stop(t);
-        return true;
-    }
-    return changed;
+    return t.Drain();
 }
 
 pub fn Getenv(name:string)->string{
@@ -709,13 +1201,35 @@ pub fn DecodeText(b:Blob,allowCR:bool)->string{
     }
     return chunks.Join("");
 }
-fn SameFile(h:ptr,path:string)->bool{
-    let buf=Ptr.Alloc(8192);
-    let size=Ptr.CallI32(Kernel("GetFinalPathNameByHandleW"),h,buf,4096,0);
+// For NUL-terminated output from Windows path APIs. WC_ERR_INVALID_CHARS
+// rejects malformed UTF-16. DecodeText chunks UTF-8 at scalar boundaries.
+pub fn PathText(path:ptr)->string{
+    if(!IsWindows() || Ptr.IsNull(path)){return "";}
+    let convert=Kernel("WideCharToMultiByte");
+    let size=Ptr.CallI32(convert,65001,128,path,-1,0,0,0,0);
+    if(size<2 || size>98302){return "";}
+    let data=Ptr.Alloc(size+4);
+    if(Ptr.IsNull(data)){return "";}
+    var result="";
+    if(Ptr.CallI32(convert,65001,128,path,-1,data,size,0,0)==size){
+        result=DecodeText(new Blob{data:data,size:size-1},false);
+    }
+    Ptr.Free(data);
+    return result;
+}
+// Match the whole final name as UTF-16, avoiding narrow GUI text buffers.
+pub fn SameFile(h:ptr,path:string)->bool{
+    let full=limits.Local(path);
+    if(full==""){return false;}
+    let units=limits.Units(full);
+    let buf=Ptr.Alloc(2*(units+1));
+    if(Ptr.IsNull(buf)){return false;}
+    let size=Ptr.CallI32(Kernel("GetFinalPathNameByHandleW"),h,buf,units+1,0);
     var same=false;
-    if(size>0 && size<4096){
-        let actual=gui.from_utf16(buf).ToLower();
-        same=actual=="\\\\?\\"+path.Replace("/","\\").ToLower();
+    if(size==units){
+        let expected=gui.to_utf16(full);
+        same=Ptr.CallI32(Kernel("CompareStringOrdinal"),buf,size,expected,units,1)==2;
+        Ptr.Free(expected);
     }
     Ptr.Free(buf);
     return same;
@@ -756,7 +1270,7 @@ pub fn BoundedSnapshot(path:string,budget:int64,single_link:bool,minimum:int64)-
         return PosixSnapshot(path,budget,minimum);
     }
     if(!Safe(path)){return blob;}
-    let file=gui.to_utf16(path);
+    let file=gui.to_utf16(limits.Local(path));
     let h=Ptr.CallPtr(Kernel("CreateFileW"),file,-2147483648,1,0,3,2097280,0);
     Ptr.Free(file);
     let stat=Ptr.Alloc(56);

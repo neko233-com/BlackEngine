@@ -1,0 +1,471 @@
+// BlackEngine - oriented trail ribbon renderer.
+//
+// Trail.wang keeps the simulation (ring of TrailPoint samples). This module
+// turns those samples into an extruded ribbon: an ordered centerline with a
+// left/right vertex pair per sample, miter-clamped joins, arc-length UVs and a
+// per-vertex colour/alpha fade. It also rasterizes the ribbon into an
+// image.Image with alpha blending.
+//
+// The old TrailDrawInto path (axis-aligned stamped quads into the UI Batch) is
+// unchanged; this is additive. A TrailRibbon is fixed capacity: TrailRibbonNew
+// preallocates every vertex and segment flag, TrailRibbonBuild only rewrites
+// existing slots, so a long-lived ribbon never grows.
+//
+// Determinism: no clock, no randomness, no globals. The same Trail state builds
+// bit-identical geometry on every call and on both VM/native backends.
+
+import "Trail.wang" as trail;
+import "../core/Image.wang" as image;
+
+@Version("1")
+
+pub class TrailRibbonVertex {
+    x: float64;
+    y: float64;
+    u: float64; // arc length along the centerline, 0..1
+    v: float64; // 0 = left edge, 1 = right edge
+    width: float64; // faded per-point width
+    color: int64; // packed RGB, already faded
+    alpha: int64; // 0..255, already faded
+}
+
+pub class TrailRibbon {
+    capacity: int64; // max centerline points kept from the trail
+    count: int64; // points built this call (<= capacity)
+    segments: int64; // non-degenerate quads (segments)
+    triangles: int64; // 2 * segments
+    total_length: float64; // centerline arc length of the built points
+    max_miter: float64; // miter scale clamp (>= 1)
+    verts: List<TrailRibbonVertex>; // 2 * capacity, reused
+    valid: List<int64>; // capacity segment flags, reused
+}
+
+pub fn TrailRibbonNew(capacity: int64) -> TrailRibbon {
+    var cap = capacity;
+    if (cap < 1) {
+        cap = 1;
+    }
+    var verts: List<TrailRibbonVertex> = List.New();
+    var i: int64 = 0;
+    while (i < cap * 2) {
+        verts.Push(new TrailRibbonVertex {
+            x: 0.0, y: 0.0, u: 0.0, v: 0.0, width: 0.0, color: 0, alpha: 0,
+        });
+        i += 1;
+    }
+    var valid: List<int64> = List.New();
+    var j: int64 = 0;
+    while (j < cap) {
+        valid.Push(0);
+        j += 1;
+    }
+    return new TrailRibbon {
+        capacity: cap,
+        count: 0,
+        segments: 0,
+        triangles: 0,
+        total_length: 0.0,
+        max_miter: 2.0,
+        verts: verts,
+        valid: valid,
+    };
+}
+
+// Convenience: size the ribbon for the trail's own ring capacity.
+pub fn TrailRibbonNewFor(t: trail.Trail) -> TrailRibbon {
+    return TrailRibbonNew(trail.TrailCapacity(t));
+}
+
+pub fn TrailRibbonCapacity(r: TrailRibbon) -> int64 {
+    return r.capacity;
+}
+
+pub fn TrailRibbonCount(r: TrailRibbon) -> int64 {
+    return r.count;
+}
+
+pub fn TrailRibbonSegmentCount(r: TrailRibbon) -> int64 {
+    return r.segments;
+}
+
+pub fn TrailRibbonTriangles(r: TrailRibbon) -> int64 {
+    return r.triangles;
+}
+
+pub fn TrailRibbonTotalLength(r: TrailRibbon) -> float64 {
+    return r.total_length;
+}
+
+// Clamp the miter scale into [1, 8]; 1 disables extension, higher values allow
+// longer spikes on sharp turns. Default is 2.
+pub fn TrailRibbonSetMaxMiter(r: TrailRibbon, m: float64) {
+    var v = m;
+    if (v < 1.0) {
+        v = 1.0;
+    }
+    if (v > 8.0) {
+        v = 8.0;
+    }
+    r.max_miter = v;
+}
+
+// 0-based vertex index in [0, 2 * count). Left/right pairs sit at 2k / 2k+1.
+pub fn TrailRibbonVertexAt(r: TrailRibbon, i: int64) -> TrailRibbonVertex {
+    var k = i;
+    let last = r.count * 2 - 1;
+    if (k < 0) {
+        k = 0;
+    }
+    if (k > last) {
+        k = last;
+    }
+    if (last < 0) {
+        k = 0;
+    }
+    return r.verts.Get(k as int32);
+}
+
+// Whether segment `s` (between points s and s+1) is drawable.
+pub fn TrailRibbonSegmentValid(r: TrailRibbon, s: int64) -> bool {
+    if (s < 0 || s >= r.count - 1) {
+        return false;
+    }
+    return r.valid.Get(s as int32) == 1;
+}
+
+fn SetVertex(r: TrailRibbon, idx: int64, x: float64, y: float64, u: float64,
+             v: float64, width: float64, color: int64, alpha: int64) {
+    let p = r.verts.Get(idx as int32);
+    p.x = x;
+    p.y = y;
+    p.u = u;
+    p.v = v;
+    p.width = width;
+    p.color = color;
+    p.alpha = alpha;
+}
+
+fn Dist(ax: float64, ay: float64, bx: float64, by: float64) -> float64 {
+    let dx = bx - ax;
+    let dy = by - ay;
+    return Math.Sqrt(dx * dx + dy * dy);
+}
+
+// Build oriented ribbon geometry from the newest `capacity` live points.
+// Returns the segment count. Never allocates: all slots exist from New.
+pub fn TrailRibbonBuild(t: trail.Trail, r: TrailRibbon) -> int64 {
+    r.count = 0;
+    r.segments = 0;
+    r.triangles = 0;
+    r.total_length = 0.0;
+
+    let total = trail.TrailCount(t);
+    if (total <= 0) {
+        return 0;
+    }
+    var n = total;
+    if (n > r.capacity) {
+        n = r.capacity;
+    }
+    let start = total - n;
+
+    // Pass 1: total centerline arc length (used for u).
+    var len = 0.0;
+    var k: int64 = 1;
+    while (k < n) {
+        let a = trail.TrailPointAt(t, start + k - 1);
+        let b = trail.TrailPointAt(t, start + k);
+        len += Dist(a.x, a.y, b.x, b.y);
+        k += 1;
+    }
+    r.total_length = len;
+
+    // Pass 2: emit left/right vertices and segment validity.
+    var cum = 0.0;
+    var prev_x = 0.0;
+    var prev_y = 0.0;
+    var prev_w = 0.0;
+    k = 0;
+    while (k < n) {
+        let p = trail.TrailPointAt(t, start + k);
+        let fade = trail.TrailPointFade(p);
+        var w = p.width * fade;
+        if (w < 0.0) {
+            w = 0.0;
+        }
+        let half = w * 0.5;
+
+        // Incoming / outgoing unit tangents. Duplicate points leave the
+        // corresponding flag false so joins fall back instead of going NaN.
+        var dpx = 0.0;
+        var dpy = 0.0;
+        var has_prev = false;
+        if (k > 0) {
+            let a = trail.TrailPointAt(t, start + k - 1);
+            let dx = p.x - a.x;
+            let dy = p.y - a.y;
+            let d = Math.Sqrt(dx * dx + dy * dy);
+            if (d > 1e-9) {
+                dpx = dx / d;
+                dpy = dy / d;
+                has_prev = true;
+            }
+        }
+        var dnx = 0.0;
+        var dny = 0.0;
+        var has_next = false;
+        if (k < n - 1) {
+            let b = trail.TrailPointAt(t, start + k + 1);
+            let dx = b.x - p.x;
+            let dy = b.y - p.y;
+            let d = Math.Sqrt(dx * dx + dy * dy);
+            if (d > 1e-9) {
+                dnx = dx / d;
+                dny = dy / d;
+                has_next = true;
+            }
+        }
+
+        // Miter join: average the two segment normals, scale by 1/cos(theta/2)
+        // and clamp the scale so a sharp turn cannot spike to infinity.
+        var ox = 0.0;
+        var oy = 0.0;
+        if (has_prev && has_next) {
+            let npx = -dpy;
+            let npy = dpx;
+            let nnx = -dny;
+            let nny = dnx;
+            var mx = npx + nnx;
+            var my = npy + nny;
+            let ml = Math.Sqrt(mx * mx + my * my);
+            if (ml < 1e-9) {
+                // Exact reversal: no meaningful miter, use the outgoing normal.
+                ox = nnx * half;
+                oy = nny * half;
+            } else {
+                mx = mx / ml;
+                my = my / ml;
+                var denom = mx * nnx + my * nny;
+                if (denom < 1e-9) {
+                    denom = 1e-9;
+                }
+                var scale = 1.0 / denom;
+                if (scale < 1.0) {
+                    scale = 1.0;
+                }
+                if (scale > r.max_miter) {
+                    scale = r.max_miter;
+                }
+                ox = mx * half * scale;
+                oy = my * half * scale;
+            }
+        } else if (has_next) {
+            ox = -dny * half;
+            oy = dnx * half;
+        } else if (has_prev) {
+            ox = -dpy * half;
+            oy = dpx * half;
+        } else {
+            // Fully collapsed centerline: a deterministic vertical fallback.
+            ox = 0.0;
+            oy = half;
+        }
+
+        var uu = 0.0;
+        if (len > 0.0) {
+            uu = cum / len;
+        } else if (n > 1) {
+            uu = (k as float64) / ((n - 1) as float64);
+        }
+        if (uu < 0.0) {
+            uu = 0.0;
+        }
+        if (uu > 1.0) {
+            uu = 1.0;
+        }
+
+        let col = trail.TrailColorFade(p.color, fade);
+        let af = fade * 255.0;
+        var alpha = af as int64;
+        if (alpha < 0) {
+            alpha = 0;
+        }
+        if (alpha > 255) {
+            alpha = 255;
+        }
+
+        let li = k * 2;
+        SetVertex(r, li, p.x + ox, p.y + oy, uu, 0.0, w, col, alpha);
+        SetVertex(r, li + 1, p.x - ox, p.y - oy, uu, 1.0, w, col, alpha);
+
+        if (k > 0) {
+            let seg_len = Dist(prev_x, prev_y, p.x, p.y);
+            var ok: int64 = 0;
+            if (seg_len > 1e-9 && (prev_w > 0.0 || w > 0.0)) {
+                ok = 1;
+                r.segments += 1;
+            }
+            r.valid.Set((k - 1) as int32, ok);
+        }
+
+        prev_x = p.x;
+        prev_y = p.y;
+        prev_w = w;
+
+        if (k < n - 1) {
+            let b = trail.TrailPointAt(t, start + k + 1);
+            cum += Dist(p.x, p.y, b.x, b.y);
+        }
+        k += 1;
+    }
+
+    r.count = n;
+    r.triangles = r.segments * 2;
+    return r.segments;
+}
+
+fn Edge(ax: float64, ay: float64, bx: float64, by: float64, px: float64, py: float64) -> float64 {
+    return (bx - ax) * (py - ay) - (by - ay) * (px - ax);
+}
+
+fn Lerp3(c0: int64, c1: int64, c2: int64, l0: float64, l1: float64, l2: float64) -> int64 {
+    let v = (c0 as float64) * l0 + (c1 as float64) * l1 + (c2 as float64) * l2;
+    return v as int64;
+}
+
+// Blend one barycentric sample of a triangle into the image. `w0/w1/w2` are
+// the edge functions for the pixel centre; denom is their sum.
+fn BlendTri(img: image.Image, x: int64, y: int64,
+            a: TrailRibbonVertex, b: TrailRibbonVertex, c: TrailRibbonVertex,
+            w0: float64, w1: float64, w2: float64) {
+    let denom = w0 + w1 + w2;
+    if (denom == 0.0) {
+        return;
+    }
+    let l0 = w0 / denom;
+    let l1 = w1 / denom;
+    let l2 = w2 / denom;
+    let ar = a.color / 65536 % 256;
+    let ag = a.color / 256 % 256;
+    let ab = a.color % 256;
+    let br = b.color / 65536 % 256;
+    let bg = b.color / 256 % 256;
+    let bb = b.color % 256;
+    let cr = c.color / 65536 % 256;
+    let cg = c.color / 256 % 256;
+    let cb = c.color % 256;
+    let r = Lerp3(ar, br, cr, l0, l1, l2);
+    let g = Lerp3(ag, bg, cg, l0, l1, l2);
+    let bl = Lerp3(ab, bb, cb, l0, l1, l2);
+    var al = Lerp3(a.alpha, b.alpha, c.alpha, l0, l1, l2);
+    if (al < 0) {
+        al = 0;
+    }
+    if (al > 255) {
+        al = 255;
+    }
+    image.Blend(img, x, y, r, g, bl, al);
+}
+
+fn TriInside(ax: float64, ay: float64, bx: float64, by: float64,
+             cx: float64, cy: float64, px: float64, py: float64) -> bool {
+    let w0 = Edge(bx, by, cx, cy, px, py);
+    let w1 = Edge(cx, cy, ax, ay, px, py);
+    let w2 = Edge(ax, ay, bx, by, px, py);
+    if (w0 >= 0.0 && w1 >= 0.0 && w2 >= 0.0) {
+        return true;
+    }
+    if (w0 <= 0.0 && w1 <= 0.0 && w2 <= 0.0) {
+        return true;
+    }
+    return false;
+}
+
+// Rasterize one ribbon segment as two triangles (l0,r0,r1) and (l0,r1,l1).
+// Each pixel is blended once: triangle A wins on the shared diagonal, so an
+// alpha ribbon does not darken along the seam. Returns the pixel count.
+fn RasterSegment(img: image.Image, l0: TrailRibbonVertex, r0: TrailRibbonVertex,
+                 r1: TrailRibbonVertex, l1: TrailRibbonVertex) -> int64 {
+    var min_x = l0.x;
+    if (r0.x < min_x) { min_x = r0.x; }
+    if (r1.x < min_x) { min_x = r1.x; }
+    if (l1.x < min_x) { min_x = l1.x; }
+    var max_x = l0.x;
+    if (r0.x > max_x) { max_x = r0.x; }
+    if (r1.x > max_x) { max_x = r1.x; }
+    if (l1.x > max_x) { max_x = l1.x; }
+    var min_y = l0.y;
+    if (r0.y < min_y) { min_y = r0.y; }
+    if (r1.y < min_y) { min_y = r1.y; }
+    if (l1.y < min_y) { min_y = l1.y; }
+    var max_y = l0.y;
+    if (r0.y > max_y) { max_y = r0.y; }
+    if (r1.y > max_y) { max_y = r1.y; }
+    if (l1.y > max_y) { max_y = l1.y; }
+
+    var x0 = min_x as int64;
+    if (x0 < 0) { x0 = 0; }
+    var x1 = max_x as int64;
+    if (x1 >= img.w) { x1 = img.w - 1; }
+    var y0 = min_y as int64;
+    if (y0 < 0) { y0 = 0; }
+    var y1 = max_y as int64;
+    if (y1 >= img.h) { y1 = img.h - 1; }
+    if (x1 < x0 || y1 < y0) {
+        return 0;
+    }
+
+    var pixels: int64 = 0;
+    var py = y0;
+    while (py <= y1) {
+        let cy = (py as float64) + 0.5;
+        var px = x0;
+        while (px <= x1) {
+            let cx = (px as float64) + 0.5;
+            if (TriInside(l0.x, l0.y, r0.x, r0.y, r1.x, r1.y, cx, cy)) {
+                let w0 = Edge(r0.x, r0.y, r1.x, r1.y, cx, cy);
+                let w1 = Edge(r1.x, r1.y, l0.x, l0.y, cx, cy);
+                let w2 = Edge(l0.x, l0.y, r0.x, r0.y, cx, cy);
+                BlendTri(img, px, py, l0, r0, r1, w0, w1, w2);
+                pixels += 1;
+            } else if (TriInside(l0.x, l0.y, r1.x, r1.y, l1.x, l1.y, cx, cy)) {
+                let w0 = Edge(r1.x, r1.y, l1.x, l1.y, cx, cy);
+                let w1 = Edge(l1.x, l1.y, l0.x, l0.y, cx, cy);
+                let w2 = Edge(l0.x, l0.y, r1.x, r1.y, cx, cy);
+                BlendTri(img, px, py, l0, r1, l1, w0, w1, w2);
+                pixels += 1;
+            }
+            px += 1;
+        }
+        py += 1;
+    }
+    return pixels;
+}
+
+// Draw the geometry already built by TrailRibbonBuild. Returns triangles
+// submitted (2 per valid segment), matching TrailRibbonTriangles after Build.
+pub fn TrailRibbonDraw(r: TrailRibbon, img: image.Image) -> int64 {
+    if (r.count < 2) {
+        return 0;
+    }
+    var tris: int64 = 0;
+    var s: int64 = 0;
+    while (s < r.count - 1) {
+        if (r.valid.Get(s as int32) == 1) {
+            let l0 = r.verts.Get((s * 2) as int32);
+            let r0 = r.verts.Get((s * 2 + 1) as int32);
+            let r1 = r.verts.Get((s * 2 + 3) as int32);
+            let l1 = r.verts.Get((s * 2 + 2) as int32);
+            RasterSegment(img, l0, r0, r1, l1);
+            tris += 2;
+        }
+        s += 1;
+    }
+    return tris;
+}
+
+// Build then draw. Returns triangles submitted.
+pub fn TrailRibbonDrawImage(t: trail.Trail, r: TrailRibbon, img: image.Image) -> int64 {
+    TrailRibbonBuild(t, r);
+    return TrailRibbonDraw(r, img);
+}

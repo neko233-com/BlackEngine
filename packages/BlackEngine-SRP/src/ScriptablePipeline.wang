@@ -1,0 +1,164 @@
+// Data selects operations registered by the host. It cannot load plugins or
+// supply shader source. Renderers may implement arbitrary application passes.
+import rendergraph;
+import jsonwire;
+@Version("1")
+
+fn Field(obj:json,key:string)->string{
+    let value=Json.Get(obj,key);
+    if(Json.Type(value)!="string"){return "";}
+    return Json.AsString(value);
+}
+fn Keys(obj:json,allowed:string)->bool{
+    if(Json.Type(obj)!="object"){return false;}
+    let names=Json.Keys(obj);
+    var i:int32=0;
+    while(i<names.Len()){
+        let key=names.Get(i);
+        if(key.Contains("|") || !allowed.Contains("|"+key+"|")){return false;}
+        i+=1;
+    }
+    return true;
+}
+fn At(rows:json,index:int32)->json{return Json.Get(rows,"["+ToString(index)+"]");}
+fn Flag(obj:json,key:string)->bool{return !Json.Has(obj,key) || Json.Type(Json.Get(obj,key))=="bool";}
+fn Enabled(obj:json,key:string)->bool{return Json.Has(obj,key) && Json.AsBool(Json.Get(obj,key));}
+
+// Validate the original stream before the JSON decoder can discard duplicate
+// keys. Only one object level is legal below each top-level array.
+fn KeyCount(text:string)->int32{
+    if(text=="" || text.Len()>131072){return -1;}
+    let data=text.AsBytes();
+    let scan=jsonwire.scan_window(data,0,data.Len(),131072,5,16384);
+    if(!scan.ok || scan.tokens.Len()==0 || scan.tokens.Get(0).kind!="object_start"){return -1;}
+    var keys:int32=0;
+    var i:int32=0;
+    while(i<scan.tokens.Len()){
+        let token=scan.tokens.Get(i);
+        if(token.kind=="key"){keys+=1;}
+        if(token.kind=="string" || token.kind=="key"){
+            let decoded=jsonwire.decode_string_window(data,token.start,token.end-token.start,768,240);
+            if(!decoded.ok){return -1;}
+            var b:int32=0;
+            while(b<decoded.data.Len()){
+                if(decoded.data[b]<32 || decoded.data[b]==127){return -1;}
+                b+=1;
+            }
+        }
+        i+=1;
+    }
+    return keys;
+}
+fn Texture(g:rendergraph.Graph,row:json,w:int32,h:int32)->string{
+    if(!Keys(row,"|name|format|scale|import|export|") || !Flag(row,"import") || !Flag(row,"export")){
+        return "texture fields";
+    }
+    let name=Field(row,"name");let format=Field(row,"format");
+    var scale:int32=1;
+    if(Json.Has(row,"scale")){
+        let value=Json.Stringify(Json.Get(row,"scale"));
+        if(value=="2"){scale=2;}else if(value=="4"){scale=4;}
+        else if(value!="1"){return "texture scale: "+name;}
+    }
+    let width=(w+scale-1)/scale;
+    let height=(h+scale-1)/scale;
+    if(Enabled(row,"import")){
+        if(!g.Import(name,format,width,height)){return g.error;}
+    }else if(!g.Target(name,format,width,height)){return g.error;}
+    if(Enabled(row,"export") && !g.Export(name)){return g.error;}
+    return "";
+}
+fn Connect(g:rendergraph.Graph,row:json,name:string,key:string)->string{
+    if(!Json.Has(row,key)){return "";}
+    let values=Json.Get(row,key);
+    if(Json.Type(values)!="array" || Json.Len(values)>32){return "invalid "+key+": "+name;}
+    var i:int32=0;
+    while(i<Json.Len(values)){
+        let value=At(values,i);
+        if(Json.Type(value)!="string"){return "resource name: "+name;}
+        let field=Json.AsString(value);
+        if(key=="reads"){if(!g.Read(name,field)){return g.error;}}
+        else if(!g.Write(name,field)){return g.error;}
+        i+=1;
+    }
+    return "";
+}
+fn Configure(g:rendergraph.Graph,row:json,known:Map<string,bool>)->string{
+    if(!Keys(row,"|name|kind|reads|writes|effect|params|") || !Flag(row,"effect")){return "pass fields";}
+    let name=Field(row,"name");let kind=Field(row,"kind");
+    if(!known.Has(kind)){return "unregistered operation: "+kind;}
+    if(!g.Pass(name,Enabled(row,"effect"))){return g.error;}
+    let args:List<float64> = List.New();
+    if(Json.Has(row,"params")){
+        let values=Json.Get(row,"params");
+        if(Json.Type(values)!="array" || Json.Len(values)>4){return "pass parameters: "+name;}
+        var i:int32=0;
+        while(i<Json.Len(values)){
+            let n=At(values,i);let t=Json.Type(n);
+            if(t!="float" && t!="number" && t!="int"){return "expected number: "+name;}
+            args.Push(Json.AsF64(n));i+=1;
+        }
+    }
+    if(!g.Configure(name,kind,args)){return g.error;}
+    let issue=Connect(g,row,name,"reads");if(issue!=""){return issue;}
+    return Connect(g,row,name,"writes");
+}
+fn Decode(g:rendergraph.Graph,text:string,w:int32,h:int32,known:Map<string,bool>)->string{
+    let count=KeyCount(text);if(count<0){return "invalid or oversized pipeline document";}
+    let o=Json.Parse(text);
+    if(!Keys(o,"|format|textures|passes|") || Field(o,"format")!="blackengine.srp/1"){return "invalid pipeline format";}
+    let textures=Json.Get(o,"textures");let passes=Json.Get(o,"passes");
+    if(Json.Type(textures)!="array" || Json.Len(textures)>256){return "texture count";}
+    if(Json.Type(passes)!="array" || Json.Len(passes)<1 || Json.Len(passes)>128){return "pass count";}
+    var keys:int32=3;
+    var i:int32=0;
+    while(i<Json.Len(textures)){
+        let row=At(textures,i);
+        let err=Texture(g,row,w,h);
+        if(err!=""){return "textures["+ToString(i)+"] "+err;}
+        keys+=Json.Keys(row).Len();i+=1;
+    }
+    i=0;
+    while(i<Json.Len(passes)){
+        let row=At(passes,i);
+        let err=Configure(g,row,known);
+        if(err!=""){return "passes["+ToString(i)+"] "+err;}
+        keys+=Json.Keys(row).Len();i+=1;
+    }
+    if(keys!=count){return "duplicate property";}
+    return "";
+}
+pub class Pipeline {
+    source:string;width:int32;height:int32;revision:int64;error:string;
+    known:Map<string,bool>;plan:rendergraph.Plan;
+    pub fn Register(kind:string)->bool{
+        if(kind.Trim()!=kind || kind=="" || kind.Len()>120 || self.known.Has(kind) || self.plan.executing){return false;}
+        self.known.Set(kind,true);return true;
+    }
+    pub fn Apply(text:string,width:int32,height:int32,budgetBytes:int64)->bool{
+        if(self.plan.executing){self.error="frame in progress";return false;}
+        if(width<1 || height<1 || width>16384 || height>16384 || budgetBytes<0){self.error="invalid viewport or budget";return false;}
+        if(self.revision>0 && self.source==text && self.width==width && self.height==height){
+            if(self.plan.bytes>budgetBytes){self.error="frame budget";return false;}
+            self.error="";return true;
+        }
+        let g=rendergraph.New();
+        let issue=Decode(g,text,width,height,self.known);
+        if(issue!=""){self.error=issue;return false;}
+        let candidate=rendergraph.Compile(g,budgetBytes);
+        if(!candidate.ok){self.error=candidate.error;return false;}
+        self.source=text;self.width=width;self.height=height;
+        self.plan=candidate;self.revision+=1;self.error="";
+        return true;
+    }
+    pub fn Resize(width:int32,height:int32,budgetBytes:int64)->bool{
+        return self.Apply(self.source,width,height,budgetBytes);
+    }
+    pub fn Render(renderer:rendergraph.Renderer)->bool{
+        return self.plan.Execute(renderer);
+    }
+}
+pub fn New()->Pipeline{
+    return new Pipeline{source:"",width:0,height:0,revision:0,error:"",known:Map.New(),
+        plan:rendergraph.Compile(rendergraph.New(),0)};
+}

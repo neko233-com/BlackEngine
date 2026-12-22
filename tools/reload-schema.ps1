@@ -43,6 +43,20 @@ $utf=[Text.UTF8Encoding]::new($false,$true)
 function Sha([byte[]]$Bytes) { [Convert]::ToHexStringLower([SHA256]::HashData($Bytes)) }
 $tree=[Text.StringBuilder]::new()
 $shape=[Text.StringBuilder]::new('BE-game-schema/1')
+# Match the whole class before omitting any methods. Only named fields,
+# ordinary instance methods and the template's data types are supported.
+$id='[a-zA-Z_][a-zA-Z0-9_]*'
+$typeName="(?!(?:List|Map|bytes|json|any|void|handle|Handle|fn)\b)$id"
+$atom="$typeName(?:\.$typeName)?"
+$dataType=$atom
+for ($i=0;$i -lt 4;$i++) { $dataType="(?:$atom|List\s*<\s*$dataType\s*>)" }
+$named="$id\s*:\s*$dataType"
+$signature="(?:pub\s+)?fn\s+$id\s*\(\s*(?:$named(?:\s*,\s*$named)*\s*)?\)(?:\s*->\s*$dataType)?"
+# A .NET balancing group pairs only braces inside this method. The first
+# unmatched close terminates it, so any subsequent field remains visible.
+$body='\{(?>[^{}]+|\{(?<block>)|\}(?<-block>))*(?(block)(?!))\}'
+$timeout=[TimeSpan]::FromSeconds(2)
+$classesPattern=[regex]::new("\bclass\s+$id\s*\{(?>\s+|$named\s*;|(?<method>$signature\s*$body))*\}",'CultureInvariant',$timeout)
 function Add-Source([string]$Name,[byte[]]$Bytes,[string]$Directory,[switch]$Dependency) {
     [void]$tree.Append($Name).Append(':').Append((Sha $Bytes)).Append([char]10)
     if ($DigestOnly) { return }
@@ -60,25 +74,38 @@ function Add-Source([string]$Name,[byte[]]$Bytes,[string]$Directory,[switch]$Dep
             throw "Unsupported literal or comment in reload source: $Name"
         }
         return $v
-    })
+    },'CultureInvariant',$timeout)
     $plain=[regex]::Replace($clean,'"(?:[^"\\]|\\.)*"','""')
     if ($plain -cmatch '\b(?:extern|ptr|Ptr|unsafe|async|await|task|Task|Thread|thread|channel|Channel|spawn|hot|interface|enum|struct|type)\b') {
         throw "Unsupported reload construct in $Name : $($Matches[0])"
     }
     # A function-local var can start in column zero. Conversely, indentation
     # or a preceding declaration must not hide a mutable module global.
-    $depth=0
-    foreach ($token in [regex]::Matches($plain,'[{}]|\bvar\b')) {
-        if ($token.Value -ceq '{') { $depth++ }
-        elseif ($token.Value -ceq '}') {
-            $depth--
-            if ($depth -lt 0) { throw "Unbalanced reload source: $Name" }
-        } elseif (!$depth) { throw "Mutable reload global in $Name" }
+    $closers=@{'{'='}';'('=')';'['=']'}
+    $nesting=[Stack[string]]::new()
+    $braces=0
+    $tokens='[{}()\[\]]|\bvar\b|\bclass\b'
+    # Bound the MatchCollection before allocating one object per delimiter.
+    if ([regex]::Count($plain,$tokens) -gt 131072) { throw "Excessive reload tokens: $Name" }
+    foreach ($token in [regex]::Matches($plain,$tokens)) {
+        $symbol=$token.Value
+        if ($symbol -ceq 'var') {
+            if (!$braces) { throw "Mutable reload global in $Name" }
+        } elseif ($symbol -ceq 'class') {
+            if ($nesting.Count) { throw "Unsupported reload class: $Name" }
+        } elseif ($closers.ContainsKey($symbol)) {
+            if ($nesting.Count -ge 128) { throw "Excessive reload nesting: $Name" }
+            $nesting.Push($closers[$symbol])
+            if ($symbol -ceq '{') { $braces++ }
+        } else {
+            if (!$nesting.Count -or $nesting.Pop() -cne $symbol) { throw "Unbalanced reload source: $Name" }
+            if ($symbol -ceq '}') { $braces-- }
+        }
     }
-    if ($depth) { throw "Unbalanced reload source: $Name" }
+    if ($nesting.Count) { throw "Unbalanced reload source: $Name" }
     [void]$shape.Append('file:').Append($Name).Append([char]10)
 
-    $imports=[regex]::Matches($clean,'(?m)^\s*import\s+(?:"(?<path>[a-zA-Z0-9_./-]+\.wang)"|(?<lib>[a-zA-Z0-9_]+))(?:\s+as\s+[a-zA-Z0-9_]+)?\s*;')
+    $imports=[regex]::Matches($clean,'(?m)^[ \t]*import\s+(?:"(?<path>[a-zA-Z0-9_./-]+\.wang)"|(?<lib>[a-zA-Z0-9_]+))(?:\s+as\s+[a-zA-Z0-9_]+)?\s*;','CultureInvariant',$timeout)
     if ($imports.Count -ne [regex]::Matches($plain,'\bimport\b').Count) { throw "Unsupported reload import: $Name" }
     foreach ($m in $imports) {
         $rel=$m.Groups['path'].Value
@@ -96,10 +123,17 @@ function Add-Source([string]$Name,[byte[]]$Bytes,[string]$Directory,[switch]$Dep
         } elseif ($m.Groups['lib'].Value -cnotin 'fs','datetime','cron') { throw 'Unsupported package for live code' }
         [void]$shape.Append($m.Value.Trim()).Append([char]10)
     }
-    $classes=[regex]::Matches($plain,'\bclass\s+[A-Za-z_][A-Za-z0-9_]*\s*\{[^{}]*\}')
+    $classes=$classesPattern.Matches($plain)
     if ($classes.Count -ne [regex]::Matches($plain,'\bclass\b').Count) { throw "Unsupported reload class: $Name" }
     foreach ($m in $classes) {
-        [void]$shape.Append([regex]::Replace($m.Value,'\s+',' ')).Append([char]10)
+        $layout=[Text.StringBuilder]::new()
+        $start=$m.Index
+        foreach ($method in $m.Groups['method'].Captures) {
+            [void]$layout.Append($plain,$start,($method.Index-$start))
+            $start=$method.Index+$method.Length
+        }
+        [void]$layout.Append($plain,$start,($m.Index+$m.Length-$start))
+        [void]$shape.Append([regex]::Replace($layout.ToString(),'\s+',' ')).Append([char]10)
     }
 }
 foreach ($pair in $files.GetEnumerator()) {

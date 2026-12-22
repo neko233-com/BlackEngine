@@ -116,13 +116,18 @@ fn I16(d: bytes, p: int32) -> int64 { return binary.read_signed_le(d, p, 2); }
 fn U32(d: bytes, p: int32) -> int64 { return binary.read_le(d, p, 4); }
 fn U8(d: bytes, p: int32) -> int64 { return binary.read_le(d, p, 1); }
 
-fn ReadString(d: bytes, p: int32, end: int32, next: List<int32>) -> string {
-    if (p + 2 > end) { next[0] = -1; return ""; }
-    let n = U16(d, p) as int32;
-    if (p + 2 + n > end) { next[0] = -1; return ""; }
-    next[0] = p + 2 + n;
-    if (n == 0) { return ""; }
-    return d.Slice(p + 2, p + 2 + n).AsString();
+class StringCursor {
+    pos: int32;
+
+    fn Read(d: bytes, p: int32, end: int32) -> string {
+        self.pos = -1;
+        if (p + 2 > end) { return ""; }
+        let n = U16(d, p) as int32;
+        if (p + 2 + n > end) { return ""; }
+        self.pos = p + 2 + n;
+        if (n == 0) { return ""; }
+        return d.Slice(p + 2, self.pos).AsString();
+    }
 }
 
 fn BadDoc(err: string) -> Document {
@@ -164,9 +169,8 @@ fn ParseLayer(d: bytes, p: int32, end: int32) -> Layer {
     let dh = U16(d, p + 8);
     let blend = U16(d, p + 10);
     let opacity = U8(d, p + 12);
-    let next: List<int32> = List.New();
-    next.Push(-1);
-    let name = ReadString(d, p + 16, end, next);
+    let next = new StringCursor { pos: -1 };
+    let name = next.Read(d, p + 16, end);
     return new Layer {
         Name: name, Flags: flags, Type: ltype, ChildLevel: child,
         DefaultWidth: dw, DefaultHeight: dh, BlendMode: blend,
@@ -347,15 +351,14 @@ fn ParseTags(d: bytes, p: int32, end: int32) -> List<Tag> {
         let r = U8(d, cur + 13);
         let g = U8(d, cur + 14);
         let b = U8(d, cur + 15);
-        let next: List<int32> = List.New();
-        next.Push(-1);
-        let name = ReadString(d, cur + 17, end, next);
-        if (next[0] < 0) { return out; }
+        let next = new StringCursor { pos: -1 };
+        let name = next.Read(d, cur + 17, end);
+        if (next.pos < 0) { return out; }
         out.Push(new Tag {
             Name: name, From: from, To: to, Direction: dir,
             Repeat: repeat, ColorR: r, ColorG: g, ColorB: b
         });
-        cur = next[0];
+        cur = next.pos;
         i += 1;
     }
     return out;
@@ -376,11 +379,10 @@ fn ParsePalette(d: bytes, p: int32, end: int32) -> List<PaletteEntry> {
         var name = "";
         cur += 6;
         if ((flags % 2) == 1) {
-            let next: List<int32> = List.New();
-            next.Push(-1);
-            name = ReadString(d, cur, end, next);
-            if (next[0] < 0) { return out; }
-            cur = next[0];
+            let next = new StringCursor { pos: -1 };
+            name = next.Read(d, cur, end);
+            if (next.pos < 0) { return out; }
+            cur = next.pos;
         }
         out.Push(new PaletteEntry { R: r, G: g, B: b, A: a, Name: name });
         i += 1;
@@ -397,11 +399,10 @@ fn ParseSlices(d: bytes, p: int32, end: int32) -> List<Slice> {
     var cur = p + 12;
     var i: int32 = 0;
     while (i < count && cur + 18 <= end) {
-        let next: List<int32> = List.New();
-        next.Push(-1);
-        let name = ReadString(d, cur, end, next);
-        if (next[0] < 0) { return out; }
-        cur = next[0];
+        let next = new StringCursor { pos: -1 };
+        let name = next.Read(d, cur, end);
+        if (next.pos < 0) { return out; }
+        cur = next.pos;
         if (cur + 16 > end) { return out; }
         let x = U32(d, cur);
         let y = U32(d, cur + 4);
@@ -516,31 +517,33 @@ pub fn Parse(data: bytes) -> Document {
     };
 }
 
-fn CelForLayer(frame: Frame, layerIndex: int32) -> Cel {
-    var i: int32 = 0;
-    while (i < frame.Cels.Len()) {
-        let c = frame.Cels.Get(i);
-        if (c.LayerIndex as int32 == layerIndex) { return c; }
-        i += 1;
-    }
-    return BadCel(layerIndex, "no_cel");
-}
+// Keep only indices into the document. A linked cel never owns a second
+// copy of its source pixels, and missing or invalid links stay invisible.
+class CelCursor {
+    frame: int32;
+    index: int32;
 
-// Resolve linked cel chains across frames with a bounded depth.
-fn ResolvedCel(doc: Document, frameIndex: int32, layerIndex: int32) -> Cel {
-    var fi = frameIndex;
-    var steps: int32 = 0;
-    while (steps < 64) {
-        let frame = doc.Frames.Get(fi);
-        let c = CelForLayer(frame, layerIndex);
-        if (c.Type != 1) { return c; }
-        if (c.LinkFrame < 0 || c.LinkFrame >= doc.Frames.Len() as int64) {
-            return BadCel(layerIndex, "bad_link_frame");
+    fn Resolve(doc: Document, frameIndex: int32, layerIndex: int32) -> bool {
+        self.frame = frameIndex;
+        var steps: int32 = 0;
+        while (steps < 64) {
+            let cels = doc.Frames.Get(self.frame).Cels;
+            var i: int32 = 0;
+            while (i < cels.Len() && cels.Get(i).LayerIndex as int32 != layerIndex) {
+                i += 1;
+            }
+            if (i == cels.Len()) { return false; }
+            let c = cels.Get(i);
+            if (c.Type != 1) {
+                self.index = i;
+                return true;
+            }
+            if (c.LinkFrame < 0 || c.LinkFrame >= doc.Frames.Len() as int64) { return false; }
+            self.frame = c.LinkFrame as int32;
+            steps += 1;
         }
-        fi = c.LinkFrame as int32;
-        steps += 1;
+        return false;
     }
-    return BadCel(layerIndex, "linked_cel_cycle");
 }
 
 fn PixelRGBA(doc: Document, frame: Frame, cel: Cel, idx: int32) -> List<int64> {
@@ -662,12 +665,14 @@ pub fn CompositeFrame(doc: Document, frameIndex: int64) -> Composite {
     let total = (w as int64) * (h as int64) * 4;
     if (total <= 0 || total > 1073741824) { return BadComposite("canvas_too_large"); }
     let pixels = Bytes.New(total as int32);
+    let cursor = new CelCursor { frame: 0, index: 0 };
     var li: int32 = 0;
     while (li < layers.Len()) {
         let layer = layers.Get(li);
         if (layer.Visible && !layer.Group) {
             if (!BlendModeSupported(layer.BlendMode)) { return BadComposite("unsupported_blend_mode"); }
-            let cel = ResolvedCel(doc, frameIndex as int32, li);
+            if (!cursor.Resolve(doc, frameIndex as int32, li)) { li += 1; continue; }
+            let cel = doc.Frames.Get(cursor.frame).Cels.Get(cursor.index);
             if (cel.PixelsOk && cel.Width > 0 && cel.Height > 0) {
                 var cy: int32 = 0;
                 while (cy < cel.Height as int32) {
@@ -744,7 +749,13 @@ fn BadComposite(err: string) -> Composite {
 pub fn TagByName(doc: Document, name: string) -> Tag {
     var i: int32 = 0;
     while (i < doc.Tags.Len()) {
-        if (doc.Tags.Get(i).Name == name) { return doc.Tags.Get(i); }
+        let tag = doc.Tags.Get(i);
+        if (tag.Name == name) {
+            return new Tag {
+                Name: tag.Name, From: tag.From, To: tag.To, Direction: tag.Direction,
+                Repeat: tag.Repeat, ColorR: tag.ColorR, ColorG: tag.ColorG, ColorB: tag.ColorB
+            };
+        }
         i += 1;
     }
     return new Tag {

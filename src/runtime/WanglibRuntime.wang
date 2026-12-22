@@ -42,10 +42,25 @@ pub class UnboundNativeEntry implements NativeEntry {
     }
 }
 
+// Retain each callback for its generation, including native dispatch from old frames.
+class NativeBinding {
+    target: NativeEntry;
+}
+
 pub class NativeSlot {
+    binding: Rc<NativeBinding>;
     handle: int64;
     generation: int64;
     entry: NativeEntry;
+}
+
+fn MakeNativeSlot(handle: int64, generation: int64, entry: NativeEntry) -> NativeSlot {
+    let slot = new NativeSlot {
+        binding: Rc.New(new NativeBinding { target: entry }),
+        handle: handle, generation: generation, entry: new UnboundNativeEntry {},
+    };
+    slot.entry = slot.binding.Get().target;
+    return slot;
 }
 
 pub class InstallResult {
@@ -70,6 +85,246 @@ pub class WanglibRuntime {
     aot_entries: List<aot.AotEntry>;
     aot_stackmaps: List<aot.AotStackMapEntry>;
     codes: List<codeunit.CodeUnit>;   // per accepted generation, index = generation - 1
+
+    // Compact surviving entries in order. Only moved slots need a fresh owner.
+    fn MoveNative(index: int64, slot: NativeSlot) {
+        self.natives.Set(index as int32, MakeNativeSlot(slot.handle, slot.generation, slot.entry));
+    }
+
+    fn SetError(message: string) { self.last_error = message; }
+    fn RecordExport(handle: int64) { self.exports.Push(handle); }
+
+    fn Publish(lib: wl.Lib2Image, next: int64) {
+        // Snapshot only on admission. The caller can reuse its decode buffers,
+        // and an old frame keeps only its own verified code after the next install.
+        let chosen = lib.Snapshot();
+        self.generation = next;
+        self.has_old = true;
+        self.old_image = chosen.image;
+        self.codes.Push(chosen.code);
+        self.current = chosen;
+        self.last_error = "";
+    }
+
+    fn Attach(handle: int64, generation: int64, entry: NativeEntry) {
+        self.natives.Push(MakeNativeSlot(handle, generation, entry));
+    }
+
+    fn Retire(generation: int64) -> int64 {
+        var active: int64 = self.generation;
+        var ai: int64 = 0;
+        while (ai < self.table.entries.Len()) {
+            let eg = self.table.entries.Get(ai as int32).generation;
+            if (eg > active) { active = eg; }
+            ai += 1;
+        }
+        ai = 0;
+        while (ai < self.natives.Len()) {
+            let ng = self.natives.Get(ai as int32).generation;
+            if (ng > active) { active = ng; }
+            ai += 1;
+        }
+        ai = 0;
+        while (ai < self.aot_entries.Len()) {
+            let ag = self.aot_entries.Get(ai as int32).generation;
+            if (ag > active) { active = ag; }
+            ai += 1;
+        }
+        if (generation <= 0 || generation >= active) {
+            self.last_error = "retire requires an older generation (0 < generation < active)";
+            return -1;
+        }
+        var reclaimed: int64 = 0;
+        var kept_history: int64 = 0;
+        var i: int64 = 0;
+        while (i < self.table.history.Len()) {
+            let h = self.table.history.Get(i as int32);
+            if (h.generation <= generation) {
+                reclaimed += 1;
+            } else {
+                if (kept_history != i) {
+                    self.table.history.Set(kept_history as int32, new mt.MethodEntry {
+                        key: mt.KeyRaw(h.key.image, h.key.owner, h.key.name_hash, h.key.sig_hash),
+                        generation: h.generation, impl_kind: h.impl_kind,
+                        entry: h.entry, unit: h.unit, method: h.method,
+                    });
+                }
+                kept_history += 1;
+            }
+            i += 1;
+        }
+        while (self.table.history.Len() > kept_history) { self.table.history.Pop(); }
+        var kept_natives: int64 = 0;
+        i = 0;
+        while (i < self.natives.Len()) {
+            let ns = self.natives.Get(i as int32);
+            if (ns.generation <= generation) {
+                reclaimed += 1;
+            } else {
+                if (kept_natives != i) { self.MoveNative(kept_natives, ns); }
+                kept_natives += 1;
+            }
+            i += 1;
+        }
+        while (self.natives.Len() > kept_natives) { self.natives.Pop(); }
+        let code_idx = generation - 1;
+        if (code_idx >= 0 && code_idx < self.codes.Len()) {
+            let old_unit = self.codes.Get(code_idx as int32);
+            if (old_unit.methods.Len() > 0) {
+                self.codes.Set(code_idx as int32, codeunit.NewUnit());
+                reclaimed += 1;
+            }
+        }
+        var kept_entries: int64 = 0;
+        i = 0;
+        while (i < self.aot_entries.Len()) {
+            let ae = self.aot_entries.Get(i as int32);
+            var gen = ae.generation;
+            if (gen <= 0) { gen = 1; }
+            if (gen <= generation) {
+                reclaimed += 1;
+            } else {
+                if (kept_entries != i) { self.aot_entries.Set(kept_entries as int32, SnapshotEntry(ae)); }
+                kept_entries += 1;
+            }
+            i += 1;
+        }
+        var kept_maps: int64 = 0;
+        i = 0;
+        while (i < self.aot_stackmaps.Len()) {
+            let sm = self.aot_stackmaps.Get(i as int32);
+            var live_entry: bool = false;
+            var k: int64 = 0;
+            while (k < kept_entries) {
+                if (self.aot_entries.Get(k as int32).handle == sm.handle) { live_entry = true; }
+                k += 1;
+            }
+            if (live_entry) {
+                if (kept_maps != i) {
+                    self.aot_stackmaps.Set(kept_maps as int32, new aot.AotStackMapEntry {
+                        handle: sm.handle, map: sm.map.Snapshot(),
+                    });
+                }
+                kept_maps += 1;
+            } else {
+                reclaimed += 1;
+            }
+            i += 1;
+        }
+        while (self.aot_entries.Len() > kept_entries) { self.aot_entries.Pop(); }
+        while (self.aot_stackmaps.Len() > kept_maps) { self.aot_stackmaps.Pop(); }
+        self.last_error = "";
+        return reclaimed;
+    }
+
+    fn BindAot(aot_handle: int64, entry: NativeEntry) -> mt.TableResult {
+        let res = ResolveAot(self, aot_handle);
+        if (!res.ok) { self.last_error = res.error; return res; }
+        if (res.impl_kind != mt.IMPL_NATIVE) {
+            self.last_error = "AOT entry is not a native slot";
+            return TableFail("AOT entry is not a native slot");
+        }
+        // Replace an existing callback for the same handle+generation (rebinding
+        // a host callout) instead of shadowing it with a stale first entry.
+        var kept: int64 = 0;
+        var i: int64 = 0;
+        while (i < self.natives.Len()) {
+            let ns = self.natives.Get(i as int32);
+            if (ns.handle != res.handle || ns.generation != res.generation) {
+                if (kept != i) { self.MoveNative(kept, ns); }
+                kept += 1;
+            }
+            i += 1;
+        }
+        while (self.natives.Len() > kept) { self.natives.Pop(); }
+        self.Attach(res.handle, res.generation, entry);
+        self.last_error = "";
+        return res;
+    }
+
+    fn InstallMetadata(bytes: List<int64>) -> AotInstallResult {
+        let meta = aot.DecodeHybrid(bytes);
+        if (!meta.ok) {
+            self.last_error = "aot metadata rejected: " + meta.error;
+            return AotFail("aot metadata rejected: " + meta.error);
+        }
+        // Precheck generations before mutating the MethodTable.
+        var i: int64 = 0;
+        while (i < meta.entries.Len()) {
+            let e = meta.entries.Get(i as int32);
+            let key = mt.KeyRaw(e.image, e.owner, e.name_hash, e.sig_hash);
+            let existing = mt.HandleOf(self.table, key);
+            if (existing >= 0) {
+                let probe = mt.Resolve(self.table, existing, 0);
+                var gen = e.generation;
+                if (gen <= 0) { gen = 1; }
+                if (probe.impl_kind != mt.IMPL_UNRESOLVED && gen <= probe.generation) {
+                    self.last_error = "aot entry generation regression";
+                    return AotFail("aot entry generation regression at handle " + IntText(e.handle));
+                }
+            }
+            i += 1;
+        }
+        var bound: int64 = 0;
+        var native_count: int64 = 0;
+        var interp_count: int64 = 0;
+        i = 0;
+        while (i < meta.entries.Len()) {
+            let e = meta.entries.Get(i as int32);
+            let key = mt.KeyRaw(e.image, e.owner, e.name_hash, e.sig_hash);
+            let handle = mt.Declare(self.table, key);
+            let probe = mt.Resolve(self.table, handle, 0);
+            var gen = e.generation;
+            if (gen <= 0) { gen = 1; }
+            var res = new mt.TableResult { ok: false, error: "", handle: -1, generation: 0, impl_kind: 0, entry: 0, unit: 0, method: 0 };
+            if (e.trampoline == aot.TRAMP_TO_INTERPRETER) {
+                if (probe.impl_kind == mt.IMPL_UNRESOLVED) {
+                    res = mt.BindGeneration(self.table, handle, gen, mt.IMPL_INTERPRETED, 0, e.unit, e.method);
+                } else {
+                    res = mt.Rebind(self.table, handle, gen, mt.IMPL_INTERPRETED, 0, e.unit, e.method);
+                }
+                interp_count += 1;
+            } else {
+                var entry_value = e.entry_offset;
+                if (e.trampoline == aot.TRAMP_TO_NATIVE) { entry_value = e.native_entry; }
+                if (probe.impl_kind == mt.IMPL_UNRESOLVED) {
+                    res = mt.BindGeneration(self.table, handle, gen, mt.IMPL_NATIVE, entry_value, 0, 0);
+                } else {
+                    res = mt.Rebind(self.table, handle, gen, mt.IMPL_NATIVE, entry_value, 0, 0);
+                }
+                native_count += 1;
+            }
+            if (!res.ok) {
+                self.last_error = "aot entry bind rejected: " + res.error;
+                return AotFail("aot entry bind rejected: " + res.error);
+            }
+            bound += 1;
+            i += 1;
+        }
+        self.aot_entries = meta.entries;
+        self.aot_stackmaps = meta.stackmaps;
+        self.last_error = "";
+        return new AotInstallResult {
+            ok: true, error: "", entries: self.aot_entries.Len(), bound: bound,
+            native: native_count, interpreted: interp_count,
+        };
+    }
+
+    fn Close() {
+        self.table = mt.NewTable();
+        self.handles = ht.NewHandles();
+        self.generation = 0;
+        self.exports = List.New();
+        self.has_old = false;
+        self.old_image = meta.NewImage(0, 0, 0);
+        self.current = EmptyLib();
+        self.last_error = "";
+        self.natives = List.New();
+        self.objects = obheap.NewHeap();
+        self.aot_entries = List.New();
+        self.aot_stackmaps = List.New();
+        self.codes = List.New();
+    }
 }
 
 fn EmptyLib() -> wl.Lib2Image {
@@ -111,21 +366,21 @@ pub fn InstallCandidate(rt: WanglibRuntime, lib: wl.Lib2Image) -> InstallResult 
     // generation (and its installed image) untouched.
     let vf = verifier.VerifyWithMaps(lib.code, lib.stackmaps);
     if (!vf.ok) {
-        rt.last_error = "code verify rejected: " + vf.error;
+        rt.SetError("code verify rejected: " + vf.error);
         return IFail("code verify rejected: " + vf.error);
     }
 
     if (rt.has_old) {
         let compat = boundary.MigrationCompatible(rt.old_image, img);
         if (!compat.ok) {
-            rt.last_error = compat.error;
+            rt.SetError(compat.error);
             return IFail("migration rejected: " + compat.error);
         }
     }
 
     var new_generation: int64 = rt.generation + 1;
     if (img.generation != 0 && img.generation <= rt.generation) {
-        rt.last_error = "generation regression";
+        rt.SetError("generation regression");
         return IFail("generation regression");
     }
 
@@ -145,21 +400,16 @@ pub fn InstallCandidate(rt: WanglibRuntime, lib: wl.Lib2Image) -> InstallResult 
                 res = mt.Rebind(rt.table, handle, new_generation, impl_kind, 0, meth.unit, meth.method);
             }
             if (!res.ok) {
-                rt.last_error = res.error;
+                rt.SetError(res.error);
                 return IFail("method bind rejected: " + res.error);
             }
-            rt.exports.Push(meth.handle);
+            rt.RecordExport(meth.handle);
             bound += 1;
         }
         m += 1;
     }
 
-    rt.generation = new_generation;
-    rt.has_old = true;
-    rt.old_image = img;
-    rt.current = lib;
-    rt.codes.Push(lib.code);
-    rt.last_error = "";
+    rt.Publish(lib, new_generation);
     return new InstallResult { ok: true, error: "", generation: new_generation, bound: bound, format: 2 };
 }
 
@@ -170,16 +420,16 @@ pub fn InstallCandidate(rt: WanglibRuntime, lib: wl.Lib2Image) -> InstallResult 
 pub fn InstallBytes(rt: WanglibRuntime, bytes: List<int64>) -> InstallResult {
     let version = wl.PeekVersion(bytes);
     if (version == wl.VERSION_V1) {
-        rt.last_error = "unsupported wanglib v1 archive (wanglib/2 required)";
+        rt.SetError("unsupported wanglib v1 archive (wanglib/2 required)");
         return IFail("unsupported wanglib v1 archive (wanglib/2 required)");
     }
     if (version != wl.VERSION_V2) {
-        rt.last_error = "unknown or unrecognized wanglib archive";
+        rt.SetError("unknown or unrecognized wanglib archive");
         return IFail("unknown or unrecognized wanglib archive");
     }
     let decoded = wl.Decode(bytes);
     if (!decoded.ok) {
-        rt.last_error = "wanglib decode rejected: " + decoded.error;
+        rt.SetError("wanglib decode rejected: " + decoded.error);
         return IFail("wanglib decode rejected: " + decoded.error);
     }
     return InstallCandidate(rt, decoded.lib);
@@ -252,96 +502,7 @@ pub fn GcCollectFrame(rt: WanglibRuntime, map: stackmap.StackMap, pc: int64, fra
 // data are untouched. Returns the number of reclaimed artifacts, or -1 when
 // the generation is invalid/active.
 pub fn RetireGeneration(rt: WanglibRuntime, generation: int64) -> int64 {
-    var active: int64 = rt.generation;
-    var ai: int64 = 0;
-    while (ai < rt.table.entries.Len()) {
-        let eg = rt.table.entries.Get(ai as int32).generation;
-        if (eg > active) { active = eg; }
-        ai += 1;
-    }
-    ai = 0;
-    while (ai < rt.natives.Len()) {
-        let ng = rt.natives.Get(ai as int32).generation;
-        if (ng > active) { active = ng; }
-        ai += 1;
-    }
-    ai = 0;
-    while (ai < rt.aot_entries.Len()) {
-        let ag = rt.aot_entries.Get(ai as int32).generation;
-        if (ag > active) { active = ag; }
-        ai += 1;
-    }
-    if (generation <= 0 || generation >= active) {
-        rt.last_error = "retire requires an older generation (0 < generation < active)";
-        return -1;
-    }
-    var reclaimed: int64 = 0;
-    var kept_history: List<mt.MethodEntry> = List.New();
-    var i: int64 = 0;
-    while (i < rt.table.history.Len()) {
-        let h = rt.table.history.Get(i as int32);
-        if (h.generation <= generation) {
-            reclaimed += 1;
-        } else {
-            kept_history.Push(h);
-        }
-        i += 1;
-    }
-    rt.table.history = kept_history;
-    var kept_natives: List<NativeSlot> = List.New();
-    i = 0;
-    while (i < rt.natives.Len()) {
-        let ns = rt.natives.Get(i as int32);
-        if (ns.generation <= generation) {
-            reclaimed += 1;
-        } else {
-            kept_natives.Push(ns);
-        }
-        i += 1;
-    }
-    rt.natives = kept_natives;
-    let code_idx = generation - 1;
-    if (code_idx >= 0 && code_idx < rt.codes.Len()) {
-        let old_unit = rt.codes.Get(code_idx as int32);
-        if (old_unit.methods.Len() > 0) {
-            rt.codes.Set(code_idx as int32, codeunit.NewUnit());
-            reclaimed += 1;
-        }
-    }
-    var kept_entries: List<aot.AotEntry> = List.New();
-    i = 0;
-    while (i < rt.aot_entries.Len()) {
-        let ae = rt.aot_entries.Get(i as int32);
-        var gen = ae.generation;
-        if (gen <= 0) { gen = 1; }
-        if (gen <= generation) {
-            reclaimed += 1;
-        } else {
-            kept_entries.Push(ae);
-        }
-        i += 1;
-    }
-    rt.aot_entries = kept_entries;
-    var kept_maps: List<aot.AotStackMapEntry> = List.New();
-    i = 0;
-    while (i < rt.aot_stackmaps.Len()) {
-        let sm = rt.aot_stackmaps.Get(i as int32);
-        var live_entry: bool = false;
-        var k: int64 = 0;
-        while (k < kept_entries.Len()) {
-            if (kept_entries.Get(k as int32).handle == sm.handle) { live_entry = true; }
-            k += 1;
-        }
-        if (live_entry) {
-            kept_maps.Push(sm);
-        } else {
-            reclaimed += 1;
-        }
-        i += 1;
-    }
-    rt.aot_stackmaps = kept_maps;
-    rt.last_error = "";
-    return reclaimed;
+    return rt.Retire(generation);
 }
 
 // One-call frame-exit boundary: collect unreachable handles/objects from the
@@ -414,8 +575,8 @@ pub fn BindNativeEntry(rt: WanglibRuntime, key: mt.MethodKey, generation: int64,
     } else {
         res = mt.Rebind(rt.table, handle, generation, mt.IMPL_NATIVE, 0, 0, 0);
     }
-    if (!res.ok) { rt.last_error = res.error; return res; }
-    rt.natives.Push(new NativeSlot { handle: handle, generation: res.generation, entry: entry });
+    if (!res.ok) { rt.SetError(res.error); return res; }
+    rt.Attach(handle, res.generation, entry);
     return res;
 }
 
@@ -517,71 +678,7 @@ fn AotFail(msg: string) -> AotInstallResult {
 // their AOT entry offset/native entry. Metadata is also retained so AOT
 // safepoint stack maps can drive GC (`GcCollectAot`).
 pub fn InstallAotMetadata(rt: WanglibRuntime, bytes: List<int64>) -> AotInstallResult {
-    let meta = aot.DecodeHybrid(bytes);
-    if (!meta.ok) {
-        rt.last_error = "aot metadata rejected: " + meta.error;
-        return AotFail("aot metadata rejected: " + meta.error);
-    }
-    // Precheck generations before mutating the MethodTable.
-    var i: int64 = 0;
-    while (i < meta.entries.Len()) {
-        let e = meta.entries.Get(i as int32);
-        let key = mt.KeyRaw(e.image, e.owner, e.name_hash, e.sig_hash);
-        let existing = mt.HandleOf(rt.table, key);
-        if (existing >= 0) {
-            let probe = mt.Resolve(rt.table, existing, 0);
-            var gen = e.generation;
-            if (gen <= 0) { gen = 1; }
-            if (probe.impl_kind != mt.IMPL_UNRESOLVED && gen <= probe.generation) {
-                rt.last_error = "aot entry generation regression";
-                return AotFail("aot entry generation regression at handle " + IntText(e.handle));
-            }
-        }
-        i += 1;
-    }
-    var bound: int64 = 0;
-    var native_count: int64 = 0;
-    var interp_count: int64 = 0;
-    i = 0;
-    while (i < meta.entries.Len()) {
-        let e = meta.entries.Get(i as int32);
-        let key = mt.KeyRaw(e.image, e.owner, e.name_hash, e.sig_hash);
-        let handle = mt.Declare(rt.table, key);
-        let probe = mt.Resolve(rt.table, handle, 0);
-        var gen = e.generation;
-        if (gen <= 0) { gen = 1; }
-        var res = new mt.TableResult { ok: false, error: "", handle: -1, generation: 0, impl_kind: 0, entry: 0, unit: 0, method: 0 };
-        if (e.trampoline == aot.TRAMP_TO_INTERPRETER) {
-            if (probe.impl_kind == mt.IMPL_UNRESOLVED) {
-                res = mt.BindGeneration(rt.table, handle, gen, mt.IMPL_INTERPRETED, 0, e.unit, e.method);
-            } else {
-                res = mt.Rebind(rt.table, handle, gen, mt.IMPL_INTERPRETED, 0, e.unit, e.method);
-            }
-            interp_count += 1;
-        } else {
-            var entry_value = e.entry_offset;
-            if (e.trampoline == aot.TRAMP_TO_NATIVE) { entry_value = e.native_entry; }
-            if (probe.impl_kind == mt.IMPL_UNRESOLVED) {
-                res = mt.BindGeneration(rt.table, handle, gen, mt.IMPL_NATIVE, entry_value, 0, 0);
-            } else {
-                res = mt.Rebind(rt.table, handle, gen, mt.IMPL_NATIVE, entry_value, 0, 0);
-            }
-            native_count += 1;
-        }
-        if (!res.ok) {
-            rt.last_error = "aot entry bind rejected: " + res.error;
-            return AotFail("aot entry bind rejected: " + res.error);
-        }
-        bound += 1;
-        i += 1;
-    }
-    rt.aot_entries = meta.entries;
-    rt.aot_stackmaps = meta.stackmaps;
-    rt.last_error = "";
-    return new AotInstallResult {
-        ok: true, error: "", entries: meta.entries.Len(), bound: bound,
-        native: native_count, interpreted: interp_count,
-    };
+    return rt.InstallMetadata(bytes);
 }
 
 pub fn AotEntryCount(rt: WanglibRuntime) -> int64 { return rt.aot_entries.Len(); }
@@ -591,7 +688,19 @@ pub fn AotEntryAt(rt: WanglibRuntime, index: int64) -> aot.AotEntry {
     if (index < 0 || index >= rt.aot_entries.Len()) {
         return aot.AotEntryDefault();
     }
-    return rt.aot_entries.Get(index as int32);
+    // A diagnostic snapshot must remain valid after retirement.
+    return SnapshotEntry(rt.aot_entries.Get(index as int32));
+}
+
+fn SnapshotEntry(e: aot.AotEntry) -> aot.AotEntry {
+    return new aot.AotEntry {
+        handle: e.handle, image: e.image, owner: e.owner,
+        name_hash: e.name_hash, sig_hash: e.sig_hash, generation: e.generation,
+        trampoline: e.trampoline, unit: e.unit, method: e.method, native_entry: e.native_entry,
+        entry_offset: e.entry_offset, param_count: e.param_count, ret_type_tag: e.ret_type_tag,
+        ret_location: e.ret_location, gpr_used: e.gpr_used, fpr_used: e.fpr_used,
+        stack_bytes: e.stack_bytes, total_arg_slots: e.total_arg_slots,
+    };
 }
 
 fn TableFail(msg: string) -> mt.TableResult {
@@ -621,25 +730,7 @@ pub fn ResolveAot(rt: WanglibRuntime, aot_handle: int64) -> mt.TableResult {
 // Attach a host NativeEntry callback to an auto-bound native WyABI slot.
 // The metadata's generation is kept; the callback is usable by InvokeAot.
 pub fn BindAotNativeEntry(rt: WanglibRuntime, aot_handle: int64, entry: NativeEntry) -> mt.TableResult {
-    let res = ResolveAot(rt, aot_handle);
-    if (!res.ok) { rt.last_error = res.error; return res; }
-    if (res.impl_kind != mt.IMPL_NATIVE) {
-        rt.last_error = "AOT entry is not a native slot";
-        return TableFail("AOT entry is not a native slot");
-    }
-    // Replace an existing callback for the same handle+generation (rebinding
-    // a host callout) instead of shadowing it with a stale first entry.
-    var kept: List<NativeSlot> = List.New();
-    var i: int64 = 0;
-    while (i < rt.natives.Len()) {
-        let ns = rt.natives.Get(i as int32);
-        if (ns.handle != res.handle || ns.generation != res.generation) { kept.Push(ns); }
-        i += 1;
-    }
-    rt.natives = kept;
-    rt.natives.Push(new NativeSlot { handle: res.handle, generation: res.generation, entry: entry });
-    rt.last_error = "";
-    return res;
+    return rt.BindAot(aot_handle, entry);
 }
 
 // Invoke a WHM1 automatic entry through the runtime: ToInterpreter executes
@@ -699,6 +790,63 @@ pub class WanglibHotState {
     active_version: string;
     last_status: string;
     last_error: string;
+
+    fn RecordCollection(before: int64, after: int64, freed: int64) {
+        self.gc_runs += 1;
+        self.gc_freed_handles += freed;
+        if (before > after) { self.gc_freed_objects += before - after; }
+    }
+
+    fn MissingMap(handle: int64) {
+        self.last_error = "no AOT stack map for handle " + IntText(handle);
+    }
+
+    fn Install(rt: WanglibRuntime, bytes: List<int64>) -> InstallResult {
+        let res = InstallBytes(rt, bytes);
+        if (res.ok) {
+            self.reload_count += 1;
+            self.active_version = "gen-" + IntText(res.generation);
+            self.last_status = "ok";
+            self.last_error = "";
+        } else {
+            self.reject_count += 1;
+            self.last_status = "rejected";
+            self.last_error = res.error;
+        }
+        return res;
+    }
+
+    fn InstallMetadata(rt: WanglibRuntime, bytes: List<int64>) -> AotInstallResult {
+        let res = InstallAotMetadata(rt, bytes);
+        if (res.ok) {
+            self.aot_install_count += 1;
+            self.last_status = "aot-ok";
+            self.last_error = "";
+        } else {
+            self.reject_count += 1;
+            self.last_status = "aot-rejected";
+            self.last_error = res.error;
+        }
+        return res;
+    }
+
+    fn Shutdown(rt: WanglibRuntime) {
+        CloseRuntime(rt);
+        self.active_version = "";
+        self.last_status = "stopped";
+        self.last_error = "";
+    }
+
+    fn Retire(rt: WanglibRuntime, generation: int64) -> int64 {
+        let n = RetireGeneration(rt, generation);
+        if (n < 0) {
+            self.last_error = rt.last_error;
+            return -1;
+        }
+        self.last_status = "retired-" + IntText(generation);
+        self.last_error = "";
+        return n;
+    }
 }
 
 pub fn HotStateNew() -> WanglibHotState {
@@ -719,28 +867,14 @@ pub fn HotStateNew() -> WanglibHotState {
 // active version; a rejection keeps the old module and the old version, and
 // records the reason on the state.
 pub fn HotInstall(st: WanglibHotState, rt: WanglibRuntime, bytes: List<int64>) -> InstallResult {
-    let res = InstallBytes(rt, bytes);
-    if (res.ok) {
-        st.reload_count += 1;
-        st.active_version = "gen-" + IntText(res.generation);
-        st.last_status = "ok";
-        st.last_error = "";
-    } else {
-        st.reject_count += 1;
-        st.last_status = "rejected";
-        st.last_error = res.error;
-    }
-    return res;
+    return st.Install(rt, bytes);
 }
 
 // Runtime lifecycle: run a stack-map-rooted GC and accumulate state counters.
 pub fn HotCollect(st: WanglibHotState, rt: WanglibRuntime, map: stackmap.StackMap, pc: int64, frame_words: List<int64>) -> int64 {
     let before = ObjectCount(rt);
     let freed = GcCollect(rt, map, pc, frame_words);
-    let after = ObjectCount(rt);
-    st.gc_runs += 1;
-    st.gc_freed_handles += freed;
-    if (before > after) { st.gc_freed_objects += before - after; }
+    st.RecordCollection(before, ObjectCount(rt), freed);
     return freed;
 }
 
@@ -748,13 +882,10 @@ pub fn HotCollectAot(st: WanglibHotState, rt: WanglibRuntime, aot_handle: int64,
     let before = ObjectCount(rt);
     let freed = GcCollectAot(rt, aot_handle, pc, frame_words);
     if (freed < 0) {
-        st.last_error = "no AOT stack map for handle " + IntText(aot_handle);
+        st.MissingMap(aot_handle);
         return -1;
     }
-    let after = ObjectCount(rt);
-    st.gc_runs += 1;
-    st.gc_freed_handles += freed;
-    if (before > after) { st.gc_freed_objects += before - after; }
+    st.RecordCollection(before, ObjectCount(rt), freed);
     return freed;
 }
 
@@ -769,42 +900,17 @@ pub fn HotInstallWithGc(st: WanglibHotState, rt: WanglibRuntime, bytes: List<int
 
 // Install WHM1/WYA1/WSM1 metadata through the hot state.
 pub fn HotInstallMetadata(st: WanglibHotState, rt: WanglibRuntime, bytes: List<int64>) -> AotInstallResult {
-    let res = InstallAotMetadata(rt, bytes);
-    if (res.ok) {
-        st.aot_install_count += 1;
-        st.last_status = "aot-ok";
-        st.last_error = "";
-    } else {
-        st.reject_count += 1;
-        st.last_status = "aot-rejected";
-        st.last_error = res.error;
-    }
-    return res;
+    return st.InstallMetadata(rt, bytes);
 }
 
 // Full runtime shutdown: release heap objects, handles, code units, native
 // callbacks and AOT metadata (engine teardown after all frames have exited).
 pub fn CloseRuntime(rt: WanglibRuntime) {
-    rt.table = mt.NewTable();
-    rt.handles = ht.NewHandles();
-    rt.generation = 0;
-    rt.exports = List.New();
-    rt.has_old = false;
-    rt.old_image = meta.NewImage(0, 0, 0);
-    rt.current = EmptyLib();
-    rt.last_error = "";
-    rt.natives = List.New();
-    rt.objects = obheap.NewHeap();
-    rt.aot_entries = List.New();
-    rt.aot_stackmaps = List.New();
-    rt.codes = List.New();
+    rt.Close();
 }
 
 pub fn HotShutdown(st: WanglibHotState, rt: WanglibRuntime) {
-    CloseRuntime(rt);
-    st.active_version = "";
-    st.last_status = "stopped";
-    st.last_error = "";
+    st.Shutdown(rt);
 }
 
 // Hot-state wrappers for explicit frame-exit collection and generation
@@ -813,22 +919,12 @@ pub fn HotFrameExit(st: WanglibHotState, rt: WanglibRuntime, map: stackmap.Stack
                     frame_words: List<int64>, retired_generation: int64) -> int64 {
     let before = ObjectCount(rt);
     let freed = FrameExit(rt, map, pc, frame_words, retired_generation);
-    let after = ObjectCount(rt);
-    st.gc_runs += 1;
-    st.gc_freed_handles += freed;
-    if (before > after) { st.gc_freed_objects += before - after; }
+    st.RecordCollection(before, ObjectCount(rt), freed);
     return freed;
 }
 
 pub fn HotRetireGeneration(st: WanglibHotState, rt: WanglibRuntime, generation: int64) -> int64 {
-    let n = RetireGeneration(rt, generation);
-    if (n < 0) {
-        st.last_error = rt.last_error;
-        return -1;
-    }
-    st.last_status = "retired-" + IntText(generation);
-    st.last_error = "";
-    return n;
+    return st.Retire(rt, generation);
 }
 
 fn IntText(v: int64) -> string {

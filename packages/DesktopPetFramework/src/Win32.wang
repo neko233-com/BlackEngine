@@ -1,0 +1,72 @@
+// Win32 only. CS_OWNDC WGL windows use an HRGN, not layered-window alpha.
+import os;
+import "DesktopPet.wang" as pet;
+import "WindowShape.wang" as shape;
+@Version("1")
+
+fn User(symbol:string)->ptr { return Ptr.Resolve("user32.dll",symbol); }
+
+pub fn Attach(hwnd:ptr,dc:ptr)->bool {
+    if(os.platform()!="windows" || Ptr.IsNull(hwnd) || Ptr.IsNull(dc)){return false;}
+    let tid=Ptr.CallI32(Ptr.Resolve("kernel32.dll","GetCurrentThreadId"));
+    if(tid==0 || tid!=Ptr.CallI32(User("GetWindowThreadProcessId"),hwnd,0) ||
+       Ptr.CallPtr(User("WindowFromDC"),dc)!=hwnd ||
+       Ptr.CallPtr(Ptr.Resolve("opengl32.dll","wglGetCurrentDC"))!=dc){return false;}
+    // WS_POPUP | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS.
+    if(Ptr.CallI32(User("SetWindowLongW"),hwnd,-16,0x96000000)==0){return false;}
+    return true;
+}
+
+pub fn Refresh(displays:pet.Screens,buffer:ptr)->bool {
+    // SPI_GETWORKAREA returns the primary monitor's work area in screen units.
+    if(Ptr.CallI32(User("SystemParametersInfoW"),48,0,buffer,0)==0){return false;}
+    let left=Ptr.LoadI32(buffer);let top=Ptr.LoadI32(Ptr.Add(buffer,4));
+    let right=Ptr.LoadI32(Ptr.Add(buffer,8));let bottom=Ptr.LoadI32(Ptr.Add(buffer,12));
+    displays.Clear();
+    return displays.Add("primary",left,top,right-left,bottom-top);
+}
+
+pub fn Place(hwnd:ptr,p:pet.Pet,first:bool)->bool {
+    var flags:int64=0x14; // preserve Z order, never request activation
+    if(first){flags=0x30;} // apply the new frame and HWND_TOPMOST
+    return Ptr.CallI32(User("SetWindowPos"),hwnd,-1,p.x,p.y,p.size,p.size,flags)!=0;
+}
+
+// RGNDATAHEADER followed by disjoint, top-to-bottom half-open RECTs.
+// Caller owns a 32 + 400*16*16 byte buffer, reused across animation frames.
+pub fn Encode(mask:shape.Mask,buffer:ptr)->int64 {
+    if(!mask.ok || mask.count<1 || mask.count>6400 || Ptr.IsNull(buffer)){return 0;}
+    var offset:int64=32;
+    var left=mask.size;var top=mask.size;var right:int64=0;var bottom:int64=0;
+    var y:int64=0;
+    while(y<mask.size){
+        var i:int64=0;
+        while(i<mask.Length(y)){
+            let l=mask.Left(y,i);let r=mask.Right(y,i);
+            Ptr.StoreI32(Ptr.Add(buffer,offset),l);
+            Ptr.StoreI32(Ptr.Add(buffer,offset+4),y);
+            Ptr.StoreI32(Ptr.Add(buffer,offset+8),r);
+            Ptr.StoreI32(Ptr.Add(buffer,offset+12),y+1);
+            offset+=16;i+=1;
+            left=Math.Imin(left,l);right=Math.Imax(right,r);
+            top=Math.Imin(top,y);bottom=y+1;
+        }
+        y+=1;
+    }
+    Ptr.StoreI32(buffer,32);Ptr.StoreI32(Ptr.Add(buffer,4),1);
+    Ptr.StoreI32(Ptr.Add(buffer,8),mask.count);Ptr.StoreI32(Ptr.Add(buffer,12),offset-32);
+    Ptr.StoreI32(Ptr.Add(buffer,16),left);Ptr.StoreI32(Ptr.Add(buffer,20),top);
+    Ptr.StoreI32(Ptr.Add(buffer,24),right);Ptr.StoreI32(Ptr.Add(buffer,28),bottom);
+    return offset;
+}
+
+pub fn Apply(hwnd:ptr,buffer:ptr,mask:shape.Mask)->bool {
+    let length=Encode(mask,buffer);
+    if(length==0){return false;}
+    let region=Ptr.CallPtr(Ptr.Resolve("gdi32.dll","ExtCreateRegion"),0,length,buffer);
+    if(Ptr.IsNull(region)){return false;}
+    // On success USER owns the region, including disposal on replacement.
+    if(Ptr.CallI32(User("SetWindowRgn"),hwnd,region,1)!=0){return true;}
+    Ptr.CallI32(Ptr.Resolve("gdi32.dll","DeleteObject"),region);
+    return false;
+}

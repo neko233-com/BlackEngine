@@ -42,20 +42,24 @@ class Quad {
     additive: bool;
 }
 
-// Decoded glyph sprite: the 5x7 ink mask is decoded once from the baked atlas
-// and reused by every control and frame that draws the same glyph at the same
-// size and color treatment. ink holds flat offsets y*5+x for each ink cell.
-// Cache lives on the BatchBuilder (no top-level mutable state); the batch is
-// reused across frames by the CanvasSystem, so sprites survive frames.
+// Immutable after baking. Ink offsets are y * 5 + x, independent of tint.
 pub class GlyphSprite {
     glyph: int64;
-    font: int64;   // 0 = builtin 5x7 bitmap; reserved for future faces
-    size: int64;    // pixel size; current batch path is size 1
-    policy: int64;  // 0 opaque; reserved for alpha/additive treatment
+    font: int64;
+    size: int64;
+    policy: int64;
     ink: List<int64>;
 }
 
+// A single owner pins all mutable records across clears of the active lists.
+class BatchStorage {
+    vertex_pool: List<UiVertex>;
+    quad_pool: List<Quad>;
+    batch_pool: List<DrawBatch>;
+}
+
 pub class BatchBuilder {
+    storage: Rc<BatchStorage>;
     verts: List<UiVertex>;
     batches: List<DrawBatch>;
     dirty: bool;
@@ -72,315 +76,313 @@ pub class BatchBuilder {
     sprite_index: Map<int64, int64>;
     sprite_hits: int64;
     sprite_misses: int64;
+
+    // The baked atlas has 95 cells. Preserve the font/size/policy/glyph
+    // key for builtin face 0, size 1, opaque 0. Never return a borrowed mask.
+    fn SpriteIndex(glyph: int64) -> int32 {
+        let key = 1024 + glyph;
+        if (self.sprite_index.Has(key)) {
+            self.sprite_hits += 1;
+            return self.sprite_index.Get(key) as int32;
+        }
+        let ink: List<int64> = List.New();
+        for rr in 0..7 {
+            let row = text.AtlasGlyphRow(self.atlas, glyph, rr);
+            var divisor: int64 = 16;
+            for c in 0..5 {
+                if ((row / divisor) % 2 == 1) { ink.Push(rr * 5 + c); }
+                divisor = divisor / 2;
+            }
+        }
+        let index = self.sprite_pool.Len();
+        self.sprite_pool.Push(new GlyphSprite { glyph:glyph, font:0, size:1, policy:0, ink:ink });
+        self.sprite_index.Set(key, index);
+        self.sprite_misses += 1;
+        return index as int32;
+    }
+
+    // Public lists contain only the current frame. Their elements are borrowed
+    // from independent high-water pools and may change after the next begin.
+    fn Begin() {
+        self.verts.Clear();
+        self.batches.Clear();
+        self.quads.Clear();
+        self.dirty = true;
+        self.raster_pending = false;
+        self.geom_calls = 0;
+        self.text_calls = 0;
+    }
+
+    fn PushVert(x: float64, y: float64, u: float64, v: float64, color: int64, alpha: int64) {
+        let index = self.verts.Len();
+        if (index == self.vertex_pool.Len()) {
+            self.vertex_pool.Push(new UiVertex { x: x, y: y, u: u, v: v, color: color, alpha: alpha });
+        }
+        let p = self.storage.Get().vertex_pool.Get(index as int32);
+        p.x = x; p.y = y; p.u = u; p.v = v; p.color = color; p.alpha = alpha;
+        self.verts.Push(p);
+    }
+
+    fn Submit(x: float64, y: float64, w: float64, h: float64,
+              color: int64, atlas_id: int64, alpha: int64, additive: bool, glyph: int64) {
+        let index = self.quads.Len();
+        if (index == self.quad_pool.Len()) {
+            self.quad_pool.Push(new Quad { x: x, y: y, w: w, h: h, color: color,
+                atlas_id: atlas_id, glyph: glyph, alpha: alpha, additive: additive });
+        }
+        let q = self.storage.Get().quad_pool.Get(index as int32);
+        q.x = x; q.y = y; q.w = w; q.h = h; q.color = color;
+        q.atlas_id = atlas_id; q.glyph = glyph; q.alpha = alpha; q.additive = additive;
+        let x1 = x + w;
+        let y1 = y + h;
+        self.PushVert(x, y, 0.0, 0.0, color, alpha);
+        self.PushVert(x1, y, 1.0, 0.0, color, alpha);
+        self.PushVert(x1, y1, 1.0, 1.0, color, alpha);
+        self.PushVert(x, y1, 0.0, 1.0, color, alpha);
+        self.quads.Push(q);
+        self.dirty = true;
+    }
+
+    // Prepare draw runs without touching a render target. Repeated calls return
+    // the cached count until another submission or batch_begin.
+    // Unified stats: geom_calls = batches holding >=1 solid quad, text_calls =
+    // batches holding >=1 glyph quad, total = batches.Len(). Glyphs ride the same
+    // atlas as solids, so on a single-atlas screen all three read 1.
+    fn Prepare() -> int64 {
+        if (!self.dirty) {
+            return self.batches.Len();
+        }
+        self.batches.Clear();
+        self.geom_calls = 0;
+        self.text_calls = 0;
+        let n = self.quads.Len();
+        var i: int64 = 0;
+        while (i < n) {
+            let q = self.quads.Get(i as int32);
+            let atlas = q.atlas_id;
+            var has_solid: bool = false;
+            var has_glyph: bool = false;
+            var j: int64 = i;
+            // Keep painter's order, even when a previous run used the same atlas.
+            while (j < n) {
+                let next = self.quads.Get(j as int32);
+                if (next.atlas_id != atlas || next.additive != q.additive) {
+                    break;
+                }
+                if (next.glyph >= 0) {
+                    has_glyph = true;
+                } else {
+                    has_solid = true;
+                }
+                j += 1;
+            }
+            let index = self.batches.Len();
+            if (index == self.batch_pool.Len()) {
+                self.batch_pool.Push(new DrawBatch { atlas_id: atlas, start: i * 4, count: (j - i) * 4, additive: q.additive });
+            }
+            let run = self.storage.Get().batch_pool.Get(index as int32);
+            run.atlas_id = atlas; run.start = i * 4; run.count = (j - i) * 4; run.additive = q.additive;
+            self.batches.Push(run);
+            if (has_solid) {
+                self.geom_calls += 1;
+            }
+            if (has_glyph) {
+                self.text_calls += 1;
+            }
+            i = j;
+        }
+        self.dirty = false;
+        self.raster_pending = n > 0;
+        self.rebuilds += 1;
+        return self.batches.Len();
+    }
+
+    fn Replayed() { self.raster_pending = false; }
 }
 
 pub fn BatchNew() -> BatchBuilder {
-    return new BatchBuilder { verts: List.New(), batches: List.New(), dirty: false, raster_pending: false, rebuilds: 0,
+    let pools=new BatchStorage {vertex_pool:List.New(),quad_pool:List.New(),batch_pool:List.New()};
+    return new BatchBuilder { storage:Rc.New(pools), verts: List.New(), batches: List.New(), dirty: false, raster_pending: false, rebuilds: 0,
         quads: List.New(), atlas: text.GlyphAtlasNew(), geom_calls: 0, text_calls: 0,
-        vertex_pool: List.New(), quad_pool: List.New(), batch_pool: List.New(),
+        vertex_pool: pools.vertex_pool, quad_pool: pools.quad_pool, batch_pool: pools.batch_pool,
         sprite_pool: List.New(), sprite_index: Map.New(), sprite_hits: 0, sprite_misses: 0 };
 }
 
-// Cache key: font (4 bits) / size (4 bits) / treatment policy (3 bits) / glyph
-// index (7 bits). The vertex tint still rides the quad; only the treatment
-// policy (opaque vs reserved blend) participates in the key, not the RGB.
-fn SpriteKey(glyph: int64, size: int64, policy: int64) -> int64 {
-    return (((0 * 16 + size) * 8 + policy) * 128 + glyph);
-}
-
-// Resolve the decoded sprite for a glyph, baking the ink mask on first use.
-// Hits/misses are observable counters for bench and diagnostics.
-fn ResolveSprite(b: BatchBuilder, glyph: int64, size: int64, policy: int64) -> GlyphSprite {
-    let key = SpriteKey(glyph, size, policy);
-    if (b.sprite_index.Has(key)) {
-        b.sprite_hits += 1;
-        return b.sprite_pool.Get(b.sprite_index.Get(key) as int32);
-    }
-    b.sprite_misses += 1;
-    var ink: List<int64> = List.New();
-    var rr: int64 = 0;
-    while (rr < 7) {
-        let row = text.AtlasGlyphRow(b.atlas, glyph, rr);
-        var c: int64 = 0;
-        var divisor: int64 = 16;
-        while (c < 5) {
-            let bit = (row / divisor) % 2;
-            divisor = divisor / 2;
-            if (bit == 1) {
-                ink.Push(rr * 5 + c);
-            }
-            c += 1;
-        }
-        rr += 1;
-    }
-    let sprite = new GlyphSprite { glyph: glyph, font: 0, size: size, policy: policy, ink: ink };
-    b.sprite_pool.Push(sprite);
-    b.sprite_index.Set(key, b.sprite_pool.Len() - 1);
-    return sprite;
-}
-
-// Public lists contain only the current frame. Their elements are borrowed
-// from independent high-water pools and may change after the next begin.
-pub fn BatchBegin(b: BatchBuilder) {
-    b.verts.Clear();
-    b.batches.Clear();
-    b.quads.Clear();
-    b.dirty = true;
-    b.raster_pending = false;
-    b.geom_calls = 0;
-    b.text_calls = 0;
-}
-
-fn PushVert(b: BatchBuilder, x: float64, y: float64, u: float64, v: float64, color: int64, alpha: int64) {
-    let index = b.verts.Len();
-    if (index == b.vertex_pool.Len()) {
-        b.vertex_pool.Push(new UiVertex { x: x, y: y, u: u, v: v, color: color, alpha: alpha });
-    }
-    let p = b.vertex_pool.Get(index as int32);
-    p.x = x; p.y = y; p.u = u; p.v = v; p.color = color; p.alpha = alpha;
-    b.verts.Push(p);
-}
-
-fn Submit(b: BatchBuilder, x: float64, y: float64, w: float64, h: float64,
-          color: int64, atlas_id: int64, alpha: int64, additive: bool, glyph: int64) {
-    let index = b.quads.Len();
-    if (index == b.quad_pool.Len()) {
-        b.quad_pool.Push(new Quad { x: x, y: y, w: w, h: h, color: color,
-            atlas_id: atlas_id, glyph: glyph, alpha: alpha, additive: additive });
-    }
-    let q = b.quad_pool.Get(index as int32);
-    q.x = x; q.y = y; q.w = w; q.h = h; q.color = color;
-    q.atlas_id = atlas_id; q.glyph = glyph; q.alpha = alpha; q.additive = additive;
-    let x1 = x + w;
-    let y1 = y + h;
-    PushVert(b, x, y, 0.0, 0.0, color, alpha);
-    PushVert(b, x1, y, 1.0, 0.0, color, alpha);
-    PushVert(b, x1, y1, 1.0, 1.0, color, alpha);
-    PushVert(b, x, y1, 0.0, 1.0, color, alpha);
-    b.quads.Push(q);
-    b.dirty = true;
-}
+pub fn BatchBegin(b: BatchBuilder) { b.Begin(); }
 
 pub fn BatchTintedQuad(b: BatchBuilder, x: float64, y: float64, w: float64, h: float64,
                          color: int64, atlas_id: int64, alpha: int64, additive: bool) {
     if (alpha <= 0) { return; }
-    Submit(b, x, y, w, h, color, atlas_id, Math.Imin(alpha, 255), additive, -1);
+    b.Submit(x, y, w, h, color, atlas_id, Math.Imin(alpha, 255), additive, -1);
 }
 
 pub fn BatchQuad(b: BatchBuilder, x: float64, y: float64, w: float64, h: float64, color: int64, atlas_id: int64) {
-    Submit(b, x, y, w, h, color, atlas_id, 255, false, -1);
+    b.Submit(x, y, w, h, color, atlas_id, 255, false, -1);
 }
 
 // A glyph quad: the source is the baked GlyphAtlas cell `glyph`; tint rides on
 // the vertex color. Same atlas_id (-1) as solid quads so the whole screen folds
 // into one merged batch.
 pub fn BatchGlyphQuad(b: BatchBuilder, x: float64, y: float64, w: float64, h: float64, color: int64, glyph: int64) {
-    Submit(b, x, y, w, h, color, -1, 255, false, glyph);
+    b.Submit(x, y, w, h, color, -1, 255, false, glyph);
 }
 
-// Opaque fast path: clip once, then write each row span straight into the RGB
-// buffer. No per-pixel boundary test, no alpha blend, no redundant index
-// recompute. Alpha and additive draws use integer RGB8 with nearest rounding.
-fn RasterSolid(img: image.Image, q: Quad) {
-    let r = q.color / 65536 % 256;
-    let g = q.color / 256 % 256;
-    let bl = q.color % 256;
+// The destination is borrowed only for this replay. Never retain it in the
+// builder's high-water pools, which outlive individual render targets.
+class RasterPass {
+    img: image.Image;
 
-    let x0f = q.x;
-    let y0f = q.y;
-    let x1f = q.x + q.w;
-    let y1f = q.y + q.h;
+    // Opaque fast path: clip once, then write each row span straight into the RGB
+    // buffer. No per-pixel boundary test, no alpha blend, no redundant index
+    // recompute. Alpha and additive draws use integer RGB8 with nearest rounding.
+    fn RasterSolid(q: Quad) {
+        let r = q.color / 65536 % 256;
+        let g = q.color / 256 % 256;
+        let bl = q.color % 256;
 
-    var x0: int64 = x0f as int64;
-    var y0: int64 = y0f as int64;
-    var x1: int64 = x1f as int64;
-    var y1: int64 = y1f as int64;
-    if (x0 < 0) {
-        x0 = 0;
-    }
-    if (y0 < 0) {
-        y0 = 0;
-    }
-    if (x1 > img.w) {
-        x1 = img.w;
-    }
-    if (y1 > img.h) {
-        y1 = img.h;
-    }
-    if (x1 <= x0 || y1 <= y0) {
-        return;
-    }
+        let x0f = q.x;
+        let y0f = q.y;
+        let x1f = q.x + q.w;
+        let y1f = q.y + q.h;
 
-    let buf = img.rgb;
-    let w = img.w;
-    var y: int64 = y0;
-    if (q.additive || q.alpha < 255) {
-        // Straight alpha over an opaque destination. Additive retains the
-        // entire destination; both paths round only once per component.
-        var keep = 255 - q.alpha;
-        if (q.additive) { keep = 255; }
-        let sr = r * q.alpha + 127;
-        let sg = g * q.alpha + 127;
-        let sb = bl * q.alpha + 127;
+        var x0: int64 = x0f as int64;
+        var y0: int64 = y0f as int64;
+        var x1: int64 = x1f as int64;
+        var y1: int64 = y1f as int64;
+        if (x0 < 0) {
+            x0 = 0;
+        }
+        if (y0 < 0) {
+            y0 = 0;
+        }
+        if (x1 > self.img.w) {
+            x1 = self.img.w;
+        }
+        if (y1 > self.img.h) {
+            y1 = self.img.h;
+        }
+        if (x1 <= x0 || y1 <= y0) {
+            return;
+        }
+
+        let buf = self.img.rgb;
+        let w = self.img.w;
+        var y: int64 = y0;
+        if (q.additive || q.alpha < 255) {
+            // Straight alpha over an opaque destination. Additive retains the
+            // entire destination; both paths round only once per component.
+            var keep = 255 - q.alpha;
+            if (q.additive) { keep = 255; }
+            let sr = r * q.alpha + 127;
+            let sg = g * q.alpha + 127;
+            let sb = bl * q.alpha + 127;
+            while (y < y1) {
+                var k = ((y * w + x0) * 3) as int32;
+                let end = ((y * w + x1) * 3) as int32;
+                while (k < end) {
+                    buf.Set(k, Math.Imin(255, (buf.Get(k) * keep + sr) / 255));
+                    buf.Set(k + 1, Math.Imin(255, (buf.Get(k + 1) * keep + sg) / 255));
+                    buf.Set(k + 2, Math.Imin(255, (buf.Get(k + 2) * keep + sb) / 255));
+                    k += 3;
+                }
+                y += 1;
+            }
+            return;
+        }
         while (y < y1) {
-            var k = ((y * w + x0) * 3) as int32;
-            let end = ((y * w + x1) * 3) as int32;
-            while (k < end) {
-                buf.Set(k, Math.Imin(255, (buf.Get(k) * keep + sr) / 255));
-                buf.Set(k + 1, Math.Imin(255, (buf.Get(k + 1) * keep + sg) / 255));
-                buf.Set(k + 2, Math.Imin(255, (buf.Get(k + 2) * keep + sb) / 255));
-                k += 3;
+            var base = (y * w + x0) * 3;
+            var x: int64 = x0;
+            while (x < x1) {
+                buf.Set(base as int32, r);
+                buf.Set((base + 1) as int32, g);
+                buf.Set((base + 2) as int32, bl);
+                base += 3;
+                x += 1;
             }
             y += 1;
         }
-        return;
-    }
-    while (y < y1) {
-        var base = (y * w + x0) * 3;
-        var x: int64 = x0;
-        while (x < x1) {
-            buf.Set(base as int32, r);
-            buf.Set((base + 1) as int32, g);
-            buf.Set((base + 2) as int32, bl);
-            base += 3;
-            x += 1;
-        }
-        y += 1;
-    }
-}
-
-// Glyph blit: sample the baked atlas cell; ink pixels take the vertex tint,
-// transparent pixels keep the framebuffer. 5x7 source at size 1. The decoded
-// ink mask is cached per glyph/size/treatment so repeated labels do not
-// re-decode the row bits per control. Any non-5x7 quad falls back to the
-// direct atlas decode (reserved for future scaled glyphs).
-fn RasterGlyph(img: image.Image, b: BatchBuilder, q: Quad) {
-    let r = q.color / 65536 % 256;
-    let g = q.color / 256 % 256;
-    let bl = q.color % 256;
-    let buf = img.rgb;
-    let w = img.w;
-    let h = img.h;
-
-    let ox: int64 = q.x as int64;
-    let oy: int64 = q.y as int64;
-
-    if (q.w == 5.0 && q.h == 7.0) {
-        let sprite = ResolveSprite(b, q.glyph, 1, 0);
-        var k: int64 = 0;
-        let n = sprite.ink.Len();
-        while (k < n) {
-            let off = sprite.ink.Get(k as int32);
-            let px = ox + off % 5;
-            let py = oy + off / 5;
-            if (px >= 0 && px < w && py >= 0 && py < h) {
-                let pb = (py * w + px) * 3;
-                buf.Set(pb as int32, r);
-                buf.Set((pb + 1) as int32, g);
-                buf.Set((pb + 2) as int32, bl);
-            }
-            k += 1;
-        }
-        return;
     }
 
-    var rr: int64 = 0;
-    while (rr < 7) {
-        let row = text.AtlasGlyphRow(b.atlas, q.glyph, rr);
-        var c: int64 = 0;
-        var divisor: int64 = 16;
-        while (c < 5) {
-            let bit = (row / divisor) % 2;
-            divisor = divisor / 2;
-            if (bit == 1) {
-                let px = ox + c;
-                let py = oy + rr;
+    // Glyph blit: sample the baked atlas cell; ink pixels take the vertex tint,
+    // transparent pixels keep the framebuffer. 5x7 source at size 1.
+    fn RasterGlyph(b: BatchBuilder, q: Quad) {
+        if (q.glyph >= b.atlas.count) { return; }
+        let r = q.color / 65536 % 256;
+        let g = q.color / 256 % 256;
+        let bl = q.color % 256;
+        let buf = self.img.rgb;
+        let w = self.img.w;
+        let h = self.img.h;
+
+        let ox: int64 = q.x as int64;
+        let oy: int64 = q.y as int64;
+        if (q.w == 5.0 && q.h == 7.0) {
+            let index = b.SpriteIndex(q.glyph);
+            let ink = b.sprite_pool.Get(index).ink;
+            let n = ink.Len();
+            var k: int32 = 0;
+            while (k < n) {
+                let off = ink.Get(k);
+                let px = ox + off % 5;
+                let py = oy + off / 5;
                 if (px >= 0 && px < w && py >= 0 && py < h) {
                     let pb = (py * w + px) * 3;
                     buf.Set(pb as int32, r);
                     buf.Set((pb + 1) as int32, g);
                     buf.Set((pb + 2) as int32, bl);
                 }
+                k += 1;
             }
-            c += 1;
+            return;
         }
-        rr += 1;
+        // Preserve direct decoding for nonstandard quad dimensions.
+        var rr: int64 = 0;
+        while (rr < 7) {
+            let row = text.AtlasGlyphRow(b.atlas, q.glyph, rr);
+            var c: int64 = 0;
+            var divisor: int64 = 16;
+            while (c < 5) {
+                let bit = (row / divisor) % 2;
+                divisor = divisor / 2;
+                if (bit == 1) {
+                    let px = ox + c;
+                    let py = oy + rr;
+                    if (px >= 0 && px < w && py >= 0 && py < h) {
+                        let pb = (py * w + px) * 3;
+                        buf.Set(pb as int32, r);
+                        buf.Set((pb + 1) as int32, g);
+                        buf.Set((pb + 2) as int32, bl);
+                    }
+                }
+                c += 1;
+            }
+            rr += 1;
+        }
+    }
+
+    fn RasterQuad(b: BatchBuilder, q: Quad) {
+        if (q.glyph >= 0) {
+            self.RasterGlyph(b, q);
+        } else {
+            self.RasterSolid(q);
+        }
     }
 }
 
-fn RasterQuad(img: image.Image, b: BatchBuilder, q: Quad) {
-    if (q.glyph >= 0) {
-        RasterGlyph(img, b, q);
-    } else {
-        RasterSolid(img, q);
-    }
-}
-
-// Prepare draw runs without touching a render target. Repeated calls return
-// the cached count until another submission or batch_begin.
-// Unified stats: geom_calls = batches holding >=1 solid quad, text_calls =
-// batches holding >=1 glyph quad, total = batches.Len(). Glyphs ride the same
-// atlas as solids, so on a single-atlas screen all three read 1.
-pub fn BatchPrepare(b: BatchBuilder) -> int64 {
-    if (!b.dirty) {
-        return b.batches.Len();
-    }
-    b.batches.Clear();
-    b.geom_calls = 0;
-    b.text_calls = 0;
-    let n = b.quads.Len();
-    var i: int64 = 0;
-    while (i < n) {
-        let q = b.quads.Get(i as int32);
-        let atlas = q.atlas_id;
-        var has_solid: bool = false;
-        var has_glyph: bool = false;
-        var j: int64 = i;
-        // Keep painter's order, even when a previous run used the same atlas.
-        while (j < n) {
-            let next = b.quads.Get(j as int32);
-            if (next.atlas_id != atlas || next.additive != q.additive) {
-                break;
-            }
-            if (next.glyph >= 0) {
-                has_glyph = true;
-            } else {
-                has_solid = true;
-            }
-            j += 1;
-        }
-        let index = b.batches.Len();
-        if (index == b.batch_pool.Len()) {
-            b.batch_pool.Push(new DrawBatch { atlas_id: atlas, start: i * 4, count: (j - i) * 4, additive: q.additive });
-        }
-        let run = b.batch_pool.Get(index as int32);
-        run.atlas_id = atlas; run.start = i * 4; run.count = (j - i) * 4; run.additive = q.additive;
-        b.batches.Push(run);
-        if (has_solid) {
-            b.geom_calls += 1;
-        }
-        if (has_glyph) {
-            b.text_calls += 1;
-        }
-        i = j;
-    }
-    b.dirty = false;
-    b.raster_pending = n > 0;
-    b.rebuilds += 1;
-    return b.batches.Len();
-}
+pub fn BatchPrepare(b: BatchBuilder) -> int64 { return b.Prepare(); }
 
 // Draw over the caller's destination even when geometry has not changed.
 // Only the active quads participate, regardless of the high-water pool size.
 pub fn BatchReplay(b: BatchBuilder, img: image.Image) -> int64 {
     let calls = BatchPrepare(b);
+    let pass = new RasterPass { img: img };
     let n = b.quads.Len();
     var i: int32 = 0;
     while (i < n) {
-        RasterQuad(img, b, b.quads.Get(i));
+        pass.RasterQuad(b, b.quads.Get(i));
         i += 1;
     }
-    b.raster_pending = false;
+    b.Replayed();
     return calls;
 }
 

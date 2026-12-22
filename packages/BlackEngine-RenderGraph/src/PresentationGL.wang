@@ -1,0 +1,88 @@
+// Desktop GL compatibility. The final frame has a fixed pixel size even if
+// the window manager constrains the drawable. Preview only after readback.
+import "BackBufferGL.wang" as graph;
+@Version("1")
+
+pub class Rect {ok:bool;x:int64;y:int64;width:int64;height:int64;}
+
+pub fn Fit(w:int64,h:int64,clientW:int64,clientH:int64)->Rect{
+    let r=new Rect{ok:false,x:0,y:0,width:0,height:0};
+    if(w<1 || h<1 || w>16384 || h>16384 || clientW<1 || clientH<1 ||
+       clientW>65536 || clientH>65536){return r;}
+    r.width=clientW;r.height=clientH;
+    if(w*clientH>h*clientW){r.height=clientW*h/w;}
+    else{r.width=clientH*w/h;}
+    r.x=(clientW-r.width)/2;r.y=(clientH-r.height)/2;
+    r.ok=r.width>0 && r.height>0;return r;
+}
+
+pub class Surface {
+    pool:graph.Pool;ready:bool;error:string;width:int32;height:int32;
+    viewport:ptr;disable:ptr;push:ptr;pop:ptr;preview:bool;
+
+    pub fn Begin(depth:bool)->bool{
+        if(!self.ready || self.preview || !self.pool.BeginTarget(0,depth)){return false;}
+        Ptr.CallVoid(self.push,0x80800);
+        Ptr.CallVoid(self.disable,0x0c11);
+        Ptr.CallVoid(self.viewport,0,0,self.width,self.height);
+        return true;
+    }
+    pub fn ReadyForRead()->bool{
+        if(!self.ready || !self.pool.TargetActive()){return false;}
+        Ptr.CallVoid(self.pool.read,0x8ca6,self.pool.scratch);
+        let draw=Ptr.LoadI32(self.pool.scratch);
+        Ptr.CallVoid(self.pool.read,0x8caa,self.pool.scratch);
+        let read=Ptr.LoadI32(self.pool.scratch);
+        let code=Ptr.CallI32(self.pool.fault);
+        if(draw==self.pool.framebuffer && read==draw && code==0){return true;}
+        self.error="expected final framebuffer "+ToString(self.pool.framebuffer)+
+            " draw="+ToString(draw)+" read="+ToString(read)+" GL="+ToString(code);
+        return false;
+    }
+    fn Restore()->bool{
+        Ptr.CallVoid(self.pop);
+        return self.pool.EndTarget();
+    }
+    pub fn End()->bool{
+        if(!self.ready || !self.pool.TargetActive()){return false;}
+        let ok=self.ReadyForRead();
+        if(!self.Restore()){self.error=self.pool.error;return false;}
+        return ok;
+    }
+    // A compatibility shader samples the completed texture for the client.
+    // Offscreen exports and pixel tests never depend on the client size.
+    pub fn BeginPreview(clientW:int64,clientH:int64,sampler:int64)->bool{
+        if(!self.ready || self.preview || self.pool.TargetActive()){return false;}
+        let r=Fit(self.width,self.height,clientW,clientH);
+        if(!r.ok || !self.pool.Sample(0,0,sampler)){return false;}
+        Ptr.CallVoid(self.push,0x80800);
+        Ptr.CallVoid(self.disable,0x0c11);
+        Ptr.CallVoid(self.viewport,r.x,r.y,r.width,r.height);
+        self.preview=true;return true;
+    }
+    pub fn EndPreview()->bool{
+        if(!self.preview){return false;}
+        self.preview=false;Ptr.CallVoid(self.pop);
+        return self.pool.Restore();
+    }
+    pub fn Dispose(){
+        if(self.preview){self.EndPreview();}
+        if(self.pool.TargetActive()){self.Restore();}
+        if(self.pool.leases==1){self.pool.Release(0);}
+        self.pool.Dispose();self.ready=false;
+    }
+}
+
+pub fn Open(loader:graph.Loader,width:int32,height:int32)->Surface{
+    let pool=graph.Open(loader,1);
+    let s=new Surface{pool:pool,width:width,height:height,ready:false,error:"",
+        viewport:loader.Proc("glViewport"),disable:loader.Proc("glDisable"),
+        push:loader.Proc("glPushAttrib"),pop:loader.Proc("glPopAttrib"),preview:false};
+    if(Ptr.IsNull(s.viewport) || Ptr.IsNull(s.disable) || Ptr.IsNull(s.push) ||
+       Ptr.IsNull(s.pop)){
+        s.error="desktop viewport required";
+    }else if(!pool.ready || !pool.PrepareTargets(loader) || !pool.Acquire(0,"rgba8",width,height)){
+        s.error="presentation target unavailable "+pool.error;
+    }else{s.ready=true;return s;}
+    s.Dispose();return s;
+}

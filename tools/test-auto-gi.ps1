@@ -5,10 +5,6 @@ $root = Split-Path -Parent $PSScriptRoot
 Push-Location $root
 try {
     . ./scripts/guard.ps1
-    if (!$env:WANG_EXE) {
-        $candidate = Join-Path $root "../wang/target/release/wang"
-        if (Test-Path -LiteralPath $candidate) { $env:WANG_EXE = (Resolve-Path $candidate).Path }
-    }
     $w = Get-Wang
     Invoke-BeProcess $w @("check", "src/render/AutoGi.wang", "--no-ownership") 60 -SlotWaitSeconds 30 | Out-Null
     $vm = @()

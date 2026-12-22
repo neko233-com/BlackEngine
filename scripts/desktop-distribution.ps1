@@ -1,0 +1,268 @@
+#requires -Version 7.7
+. "$PSScriptRoot/../tools/resolve-gui.ps1"
+. "$PSScriptRoot/../tools/bootstrap/runtime.ps1"
+. "$PSScriptRoot/../tools/bootstrap/apps.ps1"
+
+function Get-BeDesktopSeedFiles {
+    'blackengine.project.json','game.settings.json','player.settings.json','wang.toml',
+    'assets/devices.json','assets/game.graph.json','assets/icon.svg','assets/main.scene','assets/night.scene.json',
+    'assets/player.audio.json','assets/player.texture.json','assets/preview.png','assets/stone.texture.json',
+    'assets/warm.layers.json','assets/models/lunar.glb','assets/models/orbit.glb',
+    'src/Anime3d.wang','src/Bits.wang','src/Demo3d.wang','src/Frame.wang','src/gameplay.wang','src/ImageIo.wang',
+    'src/main.wang','src/Png.wang','src/ShotCheck.wang','src/Wmath.wang'
+}
+
+function Copy-BeDesktopFile([string]$From,[string]$To) {
+    Assert-BeRuntimePath $From
+    Assert-BeRuntimePath $To
+    $item=Get-Item -LiteralPath $From -Force
+    if ($item.PSIsContainer -or (!$IsWindows -and $item.UnixStat.ItemType -ne 'File')) {throw "Unexpected desktop source: $From"}
+    $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($To))
+    [IO.File]::Copy($From,$To,$false)
+}
+
+function Copy-BeDesktopSeed([string]$Root,[string]$Dest,[string]$Work) {
+    $project="$Work/Demo3D"
+    $null=& "$Root/tools/templates.ps1" -Action Create -Project $project -Id demo3d -ScenePreset gameplay
+    foreach ($name in Get-BeDesktopSeedFiles) {
+        Copy-BeDesktopFile "$project/$name" "$Dest/Projects/Demo3D/$name"
+    }
+}
+
+function Get-BeDesktopInputs([string]$Root) {
+    'wang.toml','editor/wang.toml','editor/wang.lock','assets/branding/default/app.ico','assets/branding/app.svg',
+    'scripts/guard.ps1','scripts/build-cache.ps1','scripts/platform.ps1','scripts/editor.ps1',
+    'tools/wang.ps1','tools/be.ps1','tools/resolve-gui.ps1','tools/desktop-runtime.ps1','tools/bootstrap.ps1',
+    'tools/bootstrap/runtime.ps1','tools/bootstrap/apps.ps1','tools/bootstrap/overlay.ps1',
+    'tools/templates.ps1','tools/player-identity.ps1','tools/read-game-settings.ps1','tools/player-boundary.ps1','tools/project-graph.ps1',
+    'tools/read-graph.ps1','tools/read-scene.ps1','tools/asset-audit.ps1','tools/gltf-tool.ps1',
+    'tools/asset-guid.ps1','tools/asset-guid-map.ps1',
+    'templates/prepare.ps1','templates/prepare-hit.ps1','templates/catalog.json','templates/PROJECT-AGENTS.md',
+    'templates/gameplay.wang.in','templates/sprites.wang.in','templates/sprites.graph.json','templates/devices.json',
+    'templates/previews/demo2d.png','templates/previews/demo3d.png','templates/previews/gameplay.png','templates/previews/sprites.png',
+    'assets/player.audio.json','assets/player.texture.json','assets/stone.texture.json','assets/warm.layers.json','assets/player.scene.json',
+    'assets/sprites.png','assets/sprites-night.png','assets/models/orbit.glb','assets/models/lunar.glb'
+    foreach ($preset in 'models','gameplay','behavior') {
+        "assets/$preset.scene.json","assets/$preset-night.scene.json","assets/$preset.graph.json"
+    }
+    foreach ($id in 'demo2d','demo3d') {
+        $file="templates/sources/$id.sha256"
+        $file
+        Assert-BeRuntimePath "$Root/$file"
+        foreach ($line in [IO.File]::ReadAllLines("$Root/$file")) {
+            if ($line -cmatch '^[A-F0-9]{64}  tests/[\w-]+\.test\.wang$') { continue }
+            if ($line -cnotmatch '^[A-F0-9]{64}  ((?:src/[\w-]+\.wang|docs/[\w-]+\.md|README\.md|wang\.toml))$') {throw 'Unexpected template source'}
+            "templates/sources/$id/$($Matches[1])"
+        }
+    }
+}
+
+function Get-BeDesktopPlan {
+    param([string]$Target,[ValidateSet('Core','Full')][string]$Profile='Core',[switch]$WithModel=($Profile -eq 'Full'),[switch]$WithDownloader=($Profile -eq 'Full'))
+    $root=Split-Path $PSScriptRoot
+    if (!$Target) { $Target=Get-BeBootstrapTarget }
+    if ($Target -cnotmatch '\A(windows|macos|linux)-(x64|arm64)\z') {throw "Unsupported desktop target: $Target"}
+    $ext=if ($Target.StartsWith('windows-')) {'.exe'} else {''}
+    $pin=Read-BeGuiPin ([IO.File]::ReadAllText("$root/editor/wang.toml")) ([IO.File]::ReadAllText("$root/editor/wang.lock"))
+    $release=[regex]::Match([IO.File]::ReadAllText("$root/wang.toml"),'(?m)^version\s*=\s*"([^"]+)"\s*$').Groups[1].Value
+    $bundle="bootstrap/$Target"
+    $apps=[ordered]@{editor='editor/src/main.wang';probe='editor/tests/DesktopRuntimeProbe.wang';pet='packages/DesktopPetFramework/demo/main.wang'}
+    $inputs=@(Get-BeDesktopInputs $root)
+    if ($Profile -eq 'Full') {
+        $apps.agent='src/AgentCli.wang'
+        $apps.reef='examples/TidalGarden/src/main.wang'
+        $apps.dungeon='packages/BlackEngine-Dungeon2D/demo/main.wang'
+    }
+    if ($WithModel) {
+        $apps.model='examples/ModelStudio/src/main.wang'
+        $apps['mmd-inspect']='src/tools/MmdInspect.wang'
+        $inputs+='tools/model-preview.ps1'
+    }
+    if ($WithDownloader) { $apps.fetch='../wang/tools/wang-fetch/src/main.wang';$inputs+='tools/plugin.ps1' }
+    $fonts=@('NotoSansSC-Regular.ttf','NotoSerifSC-Regular.ttf','OFL-NotoSansSC.txt','OFL-NotoSerifSC.txt')
+    $files=@('distribution.json','licenses/Wang-MIT.txt',"$bundle/runtime.json","$bundle/blackengine-wang-$Target$ext","$bundle/$(Get-BeRuntimeAsset gui $Target $pin)")
+    foreach ($name in $apps.Keys) {
+        $file=[IO.Path]::GetFileNameWithoutExtension((Get-BeAppFile $name))
+        $files+="$bundle/bin/$file$ext"
+    }
+    foreach ($font in $fonts) { $files+="$bundle/bin/fonts/$font" }
+    foreach ($name in Get-BeDesktopSeedFiles) { $files+="Projects/Demo3D/$name" }
+    if ($Target -ceq 'windows-x64' -and $Profile -eq 'Full') {
+        $inputs+=@(Get-BeWindowsToolInputs)
+        $files+=@('blackengine.exe','blackengine-studio.exe','BlackEngine-Editor.exe','studio.ps1','pm/blackengine-PM.exe','pm/pm.html')
+        if ([IO.File]::Exists("$root/src/game/RunMario.wang")) { $files+='blackengine-mario.exe' }
+        foreach ($font in $fonts) { $files+="fonts/$font" }
+    }
+    $files+=$inputs
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in $files) {
+        if ($name -match '(^|/)(\.{1,2}|\.git|tests?|dist|build|)(/|$)|\.test\.wang|[:\\]|[. ](/|$)|\.(pmx|pmd|fbx|vmd|pem|key|p12|pfx|msi)$' -or !$seen.Add($name)) {
+            throw "Invalid desktop path: $name"
+        }
+    }
+    [pscustomobject]@{schema='be.desktop-plan/1';release=$release;target=$Target;profile=$Profile;withModel=[bool]$WithModel
+        withDownloader=[bool]$WithDownloader;install=$false;launcher="$bundle/bin/Editor$ext";bundle=$bundle;apps=$apps;inputs=$inputs;fonts=$fonts;files=$files}
+}
+
+function New-BeDesktopApps($Plan,[string]$Root,[string]$Work,[string]$Wang) {
+    $apps=[ordered]@{}
+    foreach ($name in $Plan.apps.Keys) {
+        $path=$Plan.apps[$name]
+        $opts=@{Wang=$Wang;Root=$Root;OutDir="$Work/bin-$name";Entry="$Root/$path";RequireOwnership=$true
+            TimeoutSeconds=420;SlotWaitSeconds=30;ExtraArgs=@('--backend','native','--no-plugins')}
+        if ($name -in 'editor','probe') {
+            $folder="$Root/editor"
+            $opts.Root=$folder
+            $opts.LockedEditor=$true
+        } elseif ($name -in 'agent','mmd-inspect') {
+            $folder=$Root
+        } elseif ($name -eq 'fetch') {
+            . "$Root/tools/plugin.ps1"
+            $apps[$name]=New-BePluginSourceClient $Work $Wang
+            continue
+        } else {
+            $folder=Split-Path "$Root/$path"
+            if ((Split-Path -Leaf $folder) -ceq 'src') { $folder=Split-Path $folder }
+            $opts.LockedGui=$true
+        }
+        Push-Location -LiteralPath $folder
+        try { $built=Invoke-BeBuildBin @opts } finally { Pop-Location }
+        $digest=$built.Sha256
+        if ($IsWindows) {
+            # Only the fresh native output copy, never the build-cache object,
+            # third-party compiler or externally supplied downloader.
+            . "$Root/tools/windows/long-path.ps1"
+            $digest=Set-BeWindowsLongPath -File $built.Exe.FullName -Wang $Wang -Root $Root -Work $Work
+        }
+        $apps[$name]=@{path=$built.Exe.FullName;sha256=$digest}
+    }
+    $apps
+}
+
+# ../wang/LICENSE, Git blob c48c8fd54fdf20d1a7fc203ea587300e6e0301f1.
+# Accept the checked-in LF text and its Git for Windows CRLF checkout only.
+# Verify the shipped bytes independently of distribution.json and ../wang.
+function Assert-BeDesktopWangLicense([string]$File) {
+    Assert-BeRuntimePath $File
+    $item=Get-Item -LiteralPath $File -Force -ErrorAction SilentlyContinue
+    if (!$item -or $item.PSIsContainer -or (!$IsWindows -and $item.UnixStat.ItemType -ne 'File') -or
+        $item.Length -notin 1068,1089 -or (Get-BeRuntimeHash $File) -cnotin @(
+            '87beca26fe32aab3f58a3bac3aa1c8e44bc2c04d216f7632039297a5a8f6a67c',
+            'ffd3ea941cf05c1fdc562e318f4c72e5e0e297f593c29f93b0b943a24e965221'
+        )) {throw "Missing or unreviewed Wang MIT licence: $File"}
+}
+
+function Copy-BeDesktopWangLicense([string]$Root,[string]$Dest) {
+    $source=Join-Path (Split-Path -Parent $Root) 'wang/LICENSE'
+    Assert-BeDesktopWangLicense $source
+    $notice=Join-Path $Dest 'licenses/Wang-MIT.txt'
+    Copy-BeDesktopFile $source $notice
+    Assert-BeDesktopWangLicense $notice
+}
+
+function Copy-BeDesktopInputs($Plan,[string]$Root,[string]$Dest) {
+    Copy-BeDesktopWangLicense $Root $Dest
+    foreach ($path in $Plan.inputs) { Copy-BeDesktopFile "$Root/$path" "$Dest/$path" }
+    $source="$Dest/tools/templates.ps1"
+    $body=[IO.File]::ReadAllText($source)
+    $anchor='$desktopTemplates = $false'
+    if ($body.Split($anchor,[StringSplitOptions]::None).Length -ne 2) {throw 'Template staging flag not found'}
+    [IO.File]::WriteAllText($source,$body.Replace($anchor,'$desktopTemplates = $true'))
+    $templates=& $source -Action List | ConvertFrom-Json
+    if ($templates.Count -ne 2 -or $templates.available -contains $false) {throw 'Installed template integrity check failed'}
+}
+
+
+function Get-BeWindowsToolInputs {
+    # Reviewed authoring dependencies only. No Git walk or project glob.
+    $index="$PSScriptRoot/windows-authoring.txt"
+    Assert-BeRuntimePath $index
+    foreach ($item in [IO.File]::ReadAllLines($index)) {
+        if ($item -cnotmatch '\A(?:assets|packages|src|tools|pm/skills|minigame/runtime|web)/(?:[a-zA-Z0-9_-]+/)*[a-zA-Z0-9._-]+\z' -or
+            $item -match '\.(zip|exe|dll|so|dylib|glb|obj|pdb|pem|crt)$') {throw "Unexpected Windows authoring file: $item"}
+        $item
+    }
+    'scripts/bmp.ps1','tools/asset-library.ps1','tools/preview-field-guide.ps1',
+    'packages/ui-presets/wang.toml','packages/ui-presets/src/Presets.wang','packages/ui-presets/wang.assets.json',
+    'packages/ui-presets/assets/minimap.catalog.json','packages/ui-presets/assets/inventory.catalog.json',
+    'packages/ui-presets/assets/audio.catalog.json','packages/ui-presets/assets/art/terrain.png',
+    'packages/ui-presets/assets/art/items.png','packages/ui-presets/assets/audio/select.wav',
+    'packages/shader2d/wang.toml','packages/shader2d/src/Shader2d.wang','packages/shader2d/wang.lock',
+    'packages/asset-library/wang.toml','packages/asset-library/src/Library.wang',
+    'packages/asset-library/examples/field-guide/wang.toml','packages/asset-library/examples/field-guide/wang.lock',
+    'packages/asset-library/examples/field-guide/src/main.wang','packages/asset-library/examples/field-guide/src/Guide.wang'
+}
+
+function New-BeWindowsTools($Plan,[string]$Root,[string]$Dest,[string]$Work,[string]$Wang) {
+    if (!$IsWindows) { throw 'Native Windows tools require the Windows host' }
+    . "$Root/tools/windows/long-path.ps1"
+    $entries=[ordered]@{'blackengine.exe'='src/main.wang';'blackengine-studio.exe'='src/editor/Desktop.wang'}
+    if ('blackengine-mario.exe' -cin $Plan.files) { $entries['blackengine-mario.exe']='src/game/RunMario.wang' }
+    foreach ($name in $entries.Keys) {
+        $backend=if ($name -eq 'blackengine-studio.exe') {'vm'} else {'native'}
+        $app=Invoke-BeBuildBin -Wang $Wang -Root $Root -Entry "$Root/$($entries[$name])" -OutDir "$Work/$name-bin" -ExtraArgs @('--backend',$backend,'--no-plugins') -TimeoutSeconds 600
+        Copy-BeDesktopFile $app.Exe.FullName "$Dest/$name"
+        # The VM bundle carries an overlay. Preserve the upstream runner.
+        if ($backend -ceq 'native') {
+            $null=Set-BeWindowsLongPath -File "$Dest/$name" -Wang $Wang -Root $Root -Work $Work -Stage $Dest
+        }
+    }
+    Copy-BeDesktopFile "$Dest/$($Plan.launcher)" "$Dest/BlackEngine-Editor.exe"
+    Copy-BeDesktopFile "$Root/scripts/studio.ps1" "$Dest/studio.ps1"
+    foreach ($leaf in $Plan.fonts) { Copy-BeDesktopFile "$Dest/$($Plan.bundle)/bin/fonts/$leaf" "$Dest/fonts/$leaf" }
+    $null=& "$Root/pm/build.ps1" -OutDir "$Work/pm" -WangExe $Wang
+    foreach ($file in 'blackengine-PM.exe','pm.html') { Copy-BeDesktopFile "$Work/pm/$file" "$Dest/pm/$file" }
+    $null=Set-BeWindowsLongPath -File "$Dest/pm/blackengine-PM.exe" -Wang $Wang -Root $Root -Work $Work -Stage $Dest
+    $version=Invoke-BeProcess "$Dest/blackengine.exe" @('--mode','version') 60
+    if ("$version".Trim() -cne "blackengine $($Plan.release)") { throw 'Engine version mismatch' }
+}
+
+function Assert-BeDesktopTree($Plan,[string]$Dest) {
+    Assert-BeRuntimePath $Dest
+    $expected=[Collections.Generic.HashSet[string]]::new([string[]]$Plan.files,[StringComparer]::Ordinal)
+    $directories=[Collections.Generic.Stack[string]]::new()
+    $directories.Push($Dest)
+    while ($directories.Count) {
+        foreach ($path in [IO.Directory]::EnumerateFileSystemEntries($directories.Pop())) {
+            $relative=[IO.Path]::GetRelativePath($Dest,$path).Replace('\','/')
+            $attributes=[IO.File]::GetAttributes($path)
+            if ($attributes -band [IO.FileAttributes]::ReparsePoint) {throw "Unexpected desktop link: $relative"}
+            if ($attributes -band [IO.FileAttributes]::Directory) {
+                if (!$Plan.files.Where({$_.StartsWith($relative+'/',[StringComparison]::Ordinal)},'First').Count) {throw "Unexpected desktop folder: $relative"}
+                $directories.Push($path)
+            } elseif (!$expected.Remove($relative) -or (!$IsWindows -and (Get-Item -Force -LiteralPath $path).UnixStat.ItemType -ne 'File')) {
+                throw "Unexpected desktop file: $relative"
+            }
+        }
+    }
+    if ($expected.Count) {throw "Missing desktop files: $($expected -join ', ')"}
+}
+
+function Get-BeDesktopManifest($Plan,[string]$Dest) {
+    $hashes=[ordered]@{}
+    foreach ($path in $Plan.files) {
+        if ($path -cne 'distribution.json') { $hashes[$path]=Get-BeRuntimeHash "$Dest/$path" }
+    }
+    [ordered]@{schema='be.desktop-distribution/1';release=$Plan.release;target=$Plan.target;profile=$Plan.profile
+        withModel=$Plan.withModel;withDownloader=$Plan.withDownloader;launcher=$Plan.launcher;files=$hashes} | ConvertTo-Json -Depth 4 -Compress
+}
+
+function Test-BeDesktopInstallation($Plan,[string]$Dest) {
+    Assert-BeDesktopTree $Plan $Dest
+    Assert-BeDesktopWangLicense "$Dest/licenses/Wang-MIT.txt"
+    $path="$Dest/distribution.json"
+    if (([IO.FileInfo]$path).Length -gt 1MB -or [IO.File]::ReadAllText($path) -cne (Get-BeDesktopManifest $Plan $Dest)) {throw 'Desktop file mismatch'}
+    $bundle="$Dest/$($Plan.bundle)"
+    $lock=Read-BeRuntimeLock $bundle "$Dest/editor"
+    if ($lock.release -cne $Plan.release -or $lock.apps.Count -ne $Plan.apps.Count) {throw 'Desktop runtime release mismatch'}
+    foreach ($name in $Plan.apps.Keys) {
+        if (!(Read-BeRuntimeApp $bundle $lock $name)) {throw "Desktop application missing: $name"}
+    }
+    foreach ($asset in $lock.wang,$lock.gui) {
+        $file="$bundle/$($asset.file)"
+        if (([IO.FileInfo]$file).Length -ne $asset.bytes -or (Get-BeRuntimeHash $file) -cne $asset.sha256) {throw "Desktop runtime mismatch: $file"}
+    }
+    Assert-BeNativeTarget "$bundle/$($lock.wang.file)"
+    [ordered]@{ok=$true;target=$Plan.target;profile=$Plan.profile;files=$Plan.files.Count;apps=@($Plan.apps.Keys)
+        launcher=$Plan.launcher;sha256=Get-BeRuntimeHash $path;compiler=$lock.wang.sha256;installed=$false}
+}

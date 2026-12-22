@@ -1,0 +1,179 @@
+// A fixed-resolution final target. Offscreen acceptance owns an independent
+// context. Interactive display samples the completed frame, preserving aspect.
+import os;
+import gui;
+import "SkinnedMeshRenderer.wang" as mesh;
+import "../../../src/graphics/DesktopGL.wang" as desktop;
+import "../../../src/graphics/OffscreenGL.wang" as offscreen;
+import "../../BlackEngine-RenderGraph/src/BackBufferGL.wang" as graph;
+import "../../BlackEngine-RenderGraph/src/PresentationGL.wang" as target;
+@Version("1")
+
+class Loader implements graph.Loader {fn Proc(name:string)->ptr{return desktop.Proc(name);}}
+
+pub fn ValidPixels(w:int32,h:int32)->bool{return w>0 && h>0 && w<=3840 && h<=2160;}
+pub fn Mode(host:string,proof:bool)->string {
+    if(proof && offscreen.AvailableOn(host)){return "offscreen";}
+    if(host=="macos" || host=="windows" || host=="linux"){return "window";}
+    return "";
+}
+
+pub fn Gl(name:string)->ptr{
+    let p=desktop.Proc(name);
+    if(Ptr.IsNull(p)){Panic("preview requires "+name);}
+    return p;
+}
+pub fn Vertex()->string {
+    return r#"#version 120
+void main(){
+    gl_TexCoord[0]=vec4(gl_Vertex.xy*.5+.5,0.,1.);
+    gl_Position=gl_Vertex;
+}
+"#;
+}
+fn Pixel()->string{
+    return r#"#version 120
+uniform sampler2D preview;
+void main(){gl_FragColor=texture2D(preview,gl_TexCoord[0].xy);}
+"#;
+}
+
+pub class Host {
+    context:offscreen.Context;
+    windows:List<gui.Ui>;
+    canvas:target.Surface;
+    blank:gui.Texture;
+    finalPass:List<gui.MeshShader>;
+    sampler:int64;
+    begin:ptr;vertex:ptr;end:ptr;disable:ptr;push:ptr;pop:ptr;
+    clientWidth:int64;clientHeight:int64;
+    pub fn Poll()->bool{
+        if(self.windows.Len()==0){return self.context.Current();}
+        let v=self.windows.Get(0);
+        gui.poll(v);
+        self.clientWidth=v.width;self.clientHeight=v.height;
+        return !v.close && v.key!=27 && gui.activate(v);
+    }
+    pub fn Begin(depth:bool){
+        if(self.windows.Len()>0){
+            let v=self.windows.Get(0);gui.begin(v);gui.begin_mesh(v);
+        }else{Assert(self.context.Current());}
+        if(!self.canvas.Begin(depth)){Panic("begin final target "+self.canvas.pool.error);}
+    }
+    pub fn Quad(){
+        Ptr.CallVoid(self.begin,5);
+        Ptr.CallVoid(self.vertex,-1,-1);Ptr.CallVoid(self.vertex,1,-1);
+        Ptr.CallVoid(self.vertex,-1,1);Ptr.CallVoid(self.vertex,1,1);
+        Ptr.CallVoid(self.end);
+    }
+    pub fn End(){
+        if(!self.canvas.End()){Panic("finish final target "+self.canvas.error);}
+        if(self.windows.Len()==0){return;}
+        let v=self.windows.Get(0);
+        let pass=self.finalPass.Get(0);
+        Ptr.CallVoid(self.push,0x6108);
+        Ptr.CallVoid(self.disable,0x0be2);Ptr.CallVoid(self.disable,0x0b71);
+        Ptr.CallVoid(self.disable,0x0b44);Ptr.CallVoid(self.disable,0x0bc0);
+        gui.begin_shader(pass,self.blank);
+        Assert(self.canvas.BeginPreview(v.width,v.height,self.sampler));
+        self.Quad();
+        Assert(self.canvas.EndPreview());
+        gui.end_shader(pass);
+        Ptr.CallVoid(self.pop);
+        gui.end_mesh();
+        gui.present(v);
+    }
+    pub fn Release(renderer:mesh.Renderer)->bool{
+        if(self.windows.Len()>0){return renderer.DisposeFor(self.windows.Get(0));}
+        return renderer.DisposeForContext(self.context);
+    }
+    pub fn Close(){
+        self.canvas.Dispose();
+        Assert(self.canvas.pool.deleted==1 && self.canvas.pool.error=="");
+        if(self.windows.Len()>0){
+            gui.release_shader(self.finalPass.Get(0));
+            gui.shutdown(self.windows.Get(0));
+        }else{Assert(self.context.Close());}
+    }
+}
+
+// One reusable, readable RGBA8 intermediate. The caller begins the host's
+// final surface before Begin, then composites back to it before Host.End.
+// The shader samples 'preview' and gets (1/w,1/h,strength,0) in 'pixel'.
+pub class Filter {
+    input:target.Surface;shader:gui.MeshShader;sampler:int64;
+    pub fn Begin(){
+        if(!self.input.Begin(true)){Panic("filter begin "+self.input.pool.error);}
+    }
+    pub fn Resolve(h:Host,strength:float64){
+        Assert(self.input.width==h.canvas.width && self.input.height==h.canvas.height);
+        if(!self.input.End()){Panic("filter end "+self.input.error);}
+        Assert(h.canvas.ReadyForRead());
+        Ptr.CallVoid(h.push,0x6108);
+        Ptr.CallVoid(h.disable,3042);Ptr.CallVoid(h.disable,2929);Ptr.CallVoid(h.disable,2884);
+        Ptr.CallVoid(h.disable,0x0bd0);Ptr.CallVoid(h.disable,0x0bc0);
+        gui.begin_shader(self.shader,h.blank);
+        Assert(self.input.pool.Sample(0,0,self.sampler));
+        gui.mesh_uniform(self.shader,"pixel",1.0/(self.input.width as float64),
+            1.0/(self.input.height as float64),strength,0.0);
+        h.Quad();
+        Assert(self.input.pool.Restore());
+        gui.end_shader(self.shader);
+        Ptr.CallVoid(h.pop);
+    }
+    pub fn Close(){
+        self.input.Dispose();
+        Assert(self.input.pool.deleted==1 && self.input.pool.error=="");
+        gui.release_shader(self.shader);
+    }
+}
+
+pub fn NewFilter(w:int32,h:int32,fragment:string)->Filter{
+    Assert(ValidPixels(w,h));
+    let shader=gui.mesh_shader(Vertex(),fragment);
+    if(shader.error!=""){Panic(shader.error);}
+    let key=Ptr.ToCstr("preview");
+    let location=Ptr.CallI32(Gl("glGetUniformLocation"),shader.program.id,key);
+    Ptr.Free(key);Assert(location>=0);
+    let input=target.Open(new Loader{},w,h);
+    if(!input.ready){Panic(input.error);}
+    return new Filter{input:input,shader:shader,sampler:location};
+}
+
+pub fn Open(title:string,w:int32,h:int32,proof:bool)->Host{
+    return OpenWithLog(title,w,h,proof,true);
+}
+
+pub fn OpenWithLog(title:string,w:int32,h:int32,proof:bool,log:bool)->Host{
+    Assert(ValidPixels(w,h));
+    let mode=Mode(os.platform(),proof);
+    var context=offscreen.Empty();
+    let windows:List<gui.Ui> = List.New();
+    let passes:List<gui.MeshShader> = List.New();
+    var location:int64= -1;
+    var cw:int64=0;var ch:int64=0;
+    if(mode=="offscreen"){
+        context=offscreen.OpenForGui();
+        if(!context.ok || !context.Current()){Panic("preview offscreen "+context.error);}
+    }else if(mode=="window"){
+        let v=gui.window(title,w,h);
+        gui.poll(v);
+        Assert(gui.activate(v) && v.width>0 && v.height>0);
+        cw=v.width;ch=v.height;
+        let pass=gui.mesh_shader(Vertex(),Pixel());
+        if(pass.error!=""){Panic(pass.error);}
+        let key=Ptr.ToCstr("preview");
+        location=Ptr.CallI32(Gl("glGetUniformLocation"),pass.program.id,key);
+        Ptr.Free(key);Assert(location>=0);
+        passes.Push(pass);windows.Push(v);
+    }else{Panic("unsupported desktop preview host");}
+    let renderer=Ptr.CallPtr(Gl("glGetString"),0x1f01);
+    Assert(!Ptr.IsNull(renderer));
+    if(log){Io.Println("native "+Ptr.ReadCstr(renderer)+" "+mode+" client="+ToString(cw)+"x"+ToString(ch)+
+        " target="+ToString(w)+"x"+ToString(h));}
+    let surface=target.Open(new Loader{},w,h);
+    if(!surface.ready){Panic(surface.error);}
+    return new Host{context:context,windows:windows,canvas:surface,clientWidth:cw,clientHeight:ch,
+        finalPass:passes,sampler:location,blank:gui.blank(),begin:Gl("glBegin"),vertex:Gl("glVertex2i"),
+        end:Gl("glEnd"),disable:Gl("glDisable"),push:Gl("glPushAttrib"),pop:Gl("glPopAttrib")};
+}

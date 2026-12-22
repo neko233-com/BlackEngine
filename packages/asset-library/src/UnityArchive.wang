@@ -1,0 +1,295 @@
+// Read the bounded, uncompressed tar subset used by Unity packages.
+// Offsets address the caller's original bytes. Never extract archive names.
+import utf8;
+@Version("1")
+
+pub class Entry {
+    guid: string;
+    path: string;
+    offset: int32;
+    size: int32;
+}
+
+pub class Result {
+    ok: bool;
+    error: string;
+    entries: List<Entry>;
+}
+
+fn Zero(data: bytes, start: int32, end: int32) -> bool {
+    var i = start;
+    while (i < end) {
+        if (data[i] != 0) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// Octal only. A twelve-byte field fits int64 even before bounds checking.
+fn Octal(data: bytes, start: int32, width: int32) -> int64 {
+    let end = start + width;
+    var i = start;
+    while (i < end && data[i] == 32) { i += 1; }
+    let digits = i;
+    var value: int64 = 0;
+    while (i < end && data[i] >= 48 && data[i] <= 55) {
+        value = value * 8 + (data[i] as int64) - 48;
+        i += 1;
+    }
+    if (digits == i) { return -1; }
+    while (i < end) {
+        if (data[i] != 0 && data[i] != 32) { return -1; }
+        i += 1;
+    }
+    return value;
+}
+
+fn Header(data: bytes, h: int32) -> string {
+    var sum: int64 = 8*32;
+    var i: int32 = 0;
+    while (i < 512) {
+        if (i < 148 || i >= 156) { sum += data[h+i] as int64; }
+        i += 1;
+    }
+    if (Octal(data,h+148,8) != sum) { return "bad checksum"; }
+    let kind = data[h+156];
+    if (kind == 49 || kind == 50 || !Zero(data,h+157,h+257)) { return "links are forbidden"; }
+    if (kind != 0 && kind != 48 && kind != 53) { return "unsupported member type"; }
+    // Accept old tar, POSIX ustar, and the common GNU ustar signature.
+    let m = h+257;
+    if (!Zero(data,m,m+8)) {
+        if (data[m]!=117 || data[m+1]!=115 || data[m+2]!=116 || data[m+3]!=97 || data[m+4]!=114 ||
+            !((data[m+5]==0 && ((data[m+6]==48 && data[m+7]==48) || Zero(data,m+6,m+8))) ||
+              (data[m+5]==32 && data[m+6]==32 && data[m+7]==0))) { return "bad tar signature"; }
+    }
+    // GUID/member names fit in 100 bytes. Reject prefix and sparse extensions
+    // rather than silently dropping an alternate path or storage layout.
+    if (!Zero(data,h+345,h+500)) { return "unsupported prefix or extension"; }
+    return "";
+}
+
+fn Name(data: bytes, h: int32) -> string {
+    var end = h;
+    while (end < h+100 && data[end] != 0) {
+        if (data[end] < 33 || data[end] > 126) { return ""; }
+        end += 1;
+    }
+    if (!Zero(data,end,h+100)) { return ""; }
+    return Bytes.SnapshotUtf8Window(data,h,end);
+}
+
+fn Guid(s: string) -> bool {
+    if (s.Len()!=32) { return false; }
+    let b = s.AsBytes();
+    var i: int32 = 0;
+    while (i<32) {
+        let c = b[i];
+        if ((c<48 || c>57) && (c<97 || c>102)) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn Reserved(part: string) -> bool {
+    let stem = part.Split(".").Get(0).Trim().ToLower();
+    if (stem=="con" || stem=="nul" || stem=="aux" || stem=="prn" ||
+        stem=="conin$" || stem=="conout$") { return true; }
+    if (!stem.StartsWith("com") && !stem.StartsWith("lpt")) { return false; }
+    let suffix = stem.Substr(3,stem.Len()-3);
+    return suffix!="" && ("123456789¹²³".Contains(suffix) && suffix.Len()==1);
+}
+
+fn Path(data: bytes, start: int32, size: int32) -> string {
+    var end = start+size;
+    if (end>start && data[end-1]==10) {
+        end -= 1;
+        if (end>start && data[end-1]==13) { end -= 1; }
+    }
+    var begin = start;
+    if (end-begin>=2 && data[begin]==46 && data[begin+1]==47) { begin += 2; }
+    let valid = utf8.validator();
+    if (end-begin<8 || !valid.feed_window(data,begin,end-begin) || !valid.finish()) { return ""; }
+    var i = begin;
+    var component = begin;
+    var depth: int32 = 0;
+    while (i<end) {
+        let c = data[i];
+        if (c<32 || c==127 || c==34 || c==42 || c==58 || c==60 || c==62 ||
+            c==63 || c==92 || c==124) { return ""; }
+        if (c==47 || i==end-1) {
+            var stop = i;
+            if (c!=47) { stop += 1; }
+            if (stop==component || stop-component>255 || data[stop-1]==46 || data[stop-1]==32) { return ""; }
+            if (Reserved(Bytes.SnapshotUtf8Window(data,component,stop))) { return ""; }
+            depth += 1;
+            if (depth>64) { return ""; }
+            component = i+1;
+        }
+        i += 1;
+    }
+    if (data[end-1]==47) { return ""; }
+    let path = Bytes.SnapshotUtf8Window(data,begin,end);
+    if (!path.StartsWith("Assets/")) { return ""; }
+    return path;
+}
+
+// A folder can legitimately have no asset. Only recognize a complete
+// top-level marker, never an indented importer setting or a partial line.
+fn Folder(data: bytes, start: int32, size: int32) -> bool {
+    var limit = size;
+    if (limit>4096) { limit=4096; }
+    var i = start;
+    var line = start;
+    while (i<=start+limit) {
+        if (i==start+size || (i<start+limit && data[i]==10)) {
+            var stop = i;
+            if (stop>line && data[stop-1]==13) { stop -= 1; }
+            if (stop-line==16 && data[line]==102) {
+                var n: int32 = 0;
+                let marker = "folderAsset: yes".AsBytes();
+                while (n<16 && data[line+n]==marker[n]) { n+=1; }
+                if (n==16) { return true; }
+            }
+            line = i+1;
+        }
+        i += 1;
+    }
+    return false;
+}
+
+class Parts {
+    guid: string;
+    path: string;
+    offset: int32;
+    size: int32;
+    metadata: bool;
+    folder: bool;
+    preview: bool;
+    directory: bool;
+}
+
+class Catalog {
+    rows: List<Parts>;
+    guids: Map<string,int64>;
+    paths: Map<string,int64>;
+    pathBytes: int64;
+    root: bool;
+
+    fn Add(data: bytes, h: int32, size: int32) -> string {
+        var name = Name(data,h);
+        let directory = data[h+156]==53;
+        if (directory && size!=0) { return "nonempty directory"; }
+        if (directory && (name=="." || name=="./")) {
+            if (self.root) { return "duplicate root"; }
+            self.root=true;
+            return "";
+        }
+        if (name.StartsWith("./")) { name=name.Substr(2,name.Len()-2); }
+        if (name.Len()<32) { return "invalid GUID member"; }
+        let id = name.Substr(0,32).ToLower();
+        if (!Guid(id)) { return "invalid GUID"; }
+        let member = name.Substr(32,name.Len()-32);
+        if (directory && member!="" && member!="/") { return "invalid GUID directory"; }
+        if (!self.guids.Has(id)) {
+            if (self.rows.Len()>=65536) { return "too many GUIDs"; }
+            self.guids.Set(id,self.rows.Len() as int64);
+            self.rows.Push(new Parts {guid:id,path:"",offset:-1,size:0,
+                metadata:false,folder:false,preview:false,directory:false});
+        }
+        let slot = self.guids.Get(id) as int32;
+        let row = self.rows.Get(slot);
+        let start = h+512;
+        if (directory) {
+            if (row.directory) { return "duplicate directory "+id; }
+            row.directory=true;
+        } else if (member=="/asset") {
+            if (row.offset>=0) { return "duplicate asset "+id; }
+            row.offset=start;
+            row.size=size;
+        } else if (member=="/pathname") {
+            if (row.path!="") { return "duplicate pathname "+id; }
+            self.pathBytes+=size as int64;
+            if (size>4096 || self.pathBytes>8388608) { return "pathname limit exceeded"; }
+            let path = Path(data,start,size);
+            if (path=="") { return "unsafe pathname "+id; }
+            let key = path.ToLower();
+            if (self.paths.Has(key)) { return "duplicate path "+path; }
+            self.paths.Set(key,slot as int64);
+            row.path=path;
+        } else if (member=="/asset.meta") {
+            if (row.metadata) { return "duplicate asset.meta "+id; }
+            row.metadata=true;
+            row.folder=Folder(data,start,size);
+        } else if (member=="/preview.png" || member=="/preview") {
+            if (row.preview) { return "duplicate preview "+id; }
+            row.preview=true;
+        } else { return "unsupported GUID member "+id; }
+        return "";
+    }
+
+    fn Validate() -> string {
+        var i: int32 = 0;
+        while (i<self.rows.Len()) {
+            let row = self.rows.Get(i);
+            if (row.path=="") { return "missing pathname "+row.guid; }
+            if (row.folder && row.offset>=0) { return "folder with asset "+row.guid; }
+            if (!row.folder && row.offset<0) { return "missing asset "+row.guid; }
+            let names = row.path.ToLower().Split("/");
+            var parent = "assets";
+            var p: int32 = 1;
+            while (p<names.Len()-1) {
+                parent=parent+"/"+names.Get(p);
+                if (self.paths.Has(parent) && !self.rows.Get(self.paths.Get(parent) as int32).folder) {
+                    return "file used as directory "+parent;
+                }
+                p+=1;
+            }
+            i+=1;
+        }
+        return "";
+    }
+}
+
+fn Fail(reason: string) -> Result {
+    return new Result {ok:false,error:"unity tar: "+reason,entries:List.New()};
+}
+
+pub fn Read(data: bytes) -> Result {
+    let length = data.Len();
+    if (length>268435456) { return Fail("archive exceeds 256 MiB"); }
+    if (length%512!=0) { return Fail("unaligned archive"); }
+    let catalog = new Catalog {rows:List.New(),guids:Map.New(),paths:Map.New(),pathBytes:0,root:false};
+    var h: int32 = 0;
+    while (true) {
+        if (length-h<1024) { return Fail("truncated end marker"); }
+        if (Zero(data,h,h+512)) {
+            if (!Zero(data,h+512,length)) { return Fail("data after end marker"); }
+            break;
+        }
+        let error = Header(data,h);
+        if (error!="") { return Fail(error+" at byte "+ToString(h)); }
+        let size = Octal(data,h+124,12);
+        if (size<0) { return Fail("bad size at byte "+ToString(h)); }
+        let start = h+512;
+        if (size>((length-start) as int64)) { return Fail("truncated member at byte "+ToString(h)); }
+        let n = size as int32;
+        let end = start+n;
+        let next = start+((n+511)/512)*512;
+        if (!Zero(data,end,next)) { return Fail("nonzero member padding at byte "+ToString(end)); }
+        let problem = catalog.Add(data,h,n);
+        if (problem!="") { return Fail(problem+" at byte "+ToString(h)); }
+        h=next;
+    }
+    let problem = catalog.Validate();
+    if (problem!="") { return Fail(problem); }
+    let result = new Result {ok:true,error:"",entries:List.New()};
+    var i: int32 = 0;
+    while (i<catalog.rows.Len()) {
+        let row = catalog.rows.Get(i);
+        if (!row.folder) {
+            result.entries.Push(new Entry {guid:row.guid,path:row.path,offset:row.offset,size:row.size});
+        }
+        i+=1;
+    }
+    return result;
+}

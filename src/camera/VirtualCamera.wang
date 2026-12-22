@@ -20,6 +20,10 @@ import "../core/Scene.wang" as scene;
 @Version("1")
 
 // Resolved camera output. Value type: copied, never heap-allocated per frame.
+fn VectorCopy(v: bmath.Vec3) -> bmath.Vec3 {
+    return bmath.V3(v.x, v.y, v.z);
+}
+
 pub class Shot {
     position: bmath.Vec3;
     look: bmath.Vec3;
@@ -29,6 +33,31 @@ pub class Shot {
     far: float64;
     ortho: bool;
     ortho_size: float64;
+
+    // A timeline frame freezes its vectors. Live camera selection keeps identity.
+    fn Snapshot() -> Shot {
+        return new Shot {
+            position: VectorCopy(self.position), look: VectorCopy(self.look), up: VectorCopy(self.up),
+            fov: self.fov, near: self.near, far: self.far, ortho: self.ortho, ortho_size: self.ortho_size,
+        };
+    }
+
+    fn CopyFrom(s: Shot) {
+        self.position.x = s.position.x;
+        self.position.y = s.position.y;
+        self.position.z = s.position.z;
+        self.look.x = s.look.x;
+        self.look.y = s.look.y;
+        self.look.z = s.look.z;
+        self.up.x = s.up.x;
+        self.up.y = s.up.y;
+        self.up.z = s.up.z;
+        self.fov = s.fov;
+        self.near = s.near;
+        self.far = s.far;
+        self.ortho = s.ortho;
+        self.ortho_size = s.ortho_size;
+    }
 }
 
 // One scalar critically damped spring step result.
@@ -44,6 +73,18 @@ pub class NoiseProfile {
     amplitude: bmath.Vec3;
     frequency: bmath.Vec3;
     seed: int64;
+
+    fn SetEnabled(on: bool) {
+        self.enabled = on;
+    }
+
+    fn SetAmplitude(x: float64, y: float64, z: float64) {
+        self.amplitude = bmath.V3(x, y, z);
+    }
+
+    fn SetFrequency(x: float64, y: float64, z: float64) {
+        self.frequency = bmath.V3(x, y, z);
+    }
 }
 
 pub class VirtualCamera {
@@ -79,10 +120,88 @@ pub class VirtualCamera {
     // deterministic procedural shake (disabled by default)
     noise: NoiseProfile;
     noise_time: float64;
+
+    fn SetFollow(p: bmath.Vec3) {
+        self.follow = VectorCopy(p);
+        self.has_follow = true;
+    }
+
+    fn SetLookAt(p: bmath.Vec3) {
+        self.look_at = VectorCopy(p);
+        self.has_look = true;
+    }
+
+    fn SetOffset(p: bmath.Vec3) {
+        self.offset = VectorCopy(p);
+    }
+
+    fn SetAimOffset(p: bmath.Vec3) {
+        self.aim_offset = VectorCopy(p);
+    }
+
+    fn SetDamping(x: float64, y: float64, z: float64) {
+        self.damping = bmath.V3(x, y, z);
+    }
+
+    fn SetDeadZone(w: float64, h: float64) {
+        self.dead_w = w;
+        self.dead_h = h;
+    }
+
+    fn SetPriority(p: int64) {
+        self.priority = p;
+    }
+
+    fn SetActive(on: bool) {
+        self.active = on;
+    }
+
+    fn Snap() {
+        self.pos = bmath.V3Add(self.follow, self.offset);
+        self.look = bmath.V3Add(self.look_at, self.aim_offset);
+        self.vel_pos = Zero3();
+        self.vel_look = Zero3();
+    }
+
+    fn AddImpulse(x: float64, y: float64, z: float64) {
+        self.impulse = bmath.V3Add(self.impulse, bmath.V3(x, y, z));
+    }
+
+    fn Tick(dt: float64) {
+        if (self.has_follow) {
+            let goal = bmath.V3Add(self.follow, self.offset);
+            let dx = DeadZoneAxis(self.pos.x, goal.x, self.dead_w);
+            let dy = DeadZoneAxis(self.pos.y, goal.y, self.dead_h);
+            let dz = DeadZoneAxis(self.pos.z, goal.z, self.dead_w);
+            let sx = SmoothDamp(self.pos.x, dx, self.vel_pos.x, self.damping.x, dt);
+            let sy = SmoothDamp(self.pos.y, dy, self.vel_pos.y, self.damping.y, dt);
+            let sz = SmoothDamp(self.pos.z, dz, self.vel_pos.z, self.damping.z, dt);
+            self.pos = bmath.V3(sx.value, sy.value, sz.value);
+            self.vel_pos = bmath.V3(sx.velocity, sy.velocity, sz.velocity);
+        }
+        if (self.has_look) {
+            let aim = bmath.V3Add(self.look_at, self.aim_offset);
+            let lx = SmoothDamp(self.look.x, aim.x, self.vel_look.x, self.damping.x, dt);
+            let ly = SmoothDamp(self.look.y, aim.y, self.vel_look.y, self.damping.y, dt);
+            let lz = SmoothDamp(self.look.z, aim.z, self.vel_look.z, self.damping.z, dt);
+            self.look = bmath.V3(lx.value, ly.value, lz.value);
+            self.vel_look = bmath.V3(lx.velocity, ly.velocity, lz.velocity);
+        }
+        if (self.impulse_decay > 0.0 && dt > 0.0) {
+            var k = 1.0 - dt * self.impulse_decay;
+            if (k < 0.0) { k = 0.0; }
+            self.impulse = bmath.V3Scale(self.impulse, k);
+        }
+        self.noise_time += dt;
+    }
+}
+
+class CameraBinding {
+    owner: Rc<VirtualCamera>;
 }
 
 pub class CameraBrain {
-    vcams: List<VirtualCamera>;
+    vcams: List<CameraBinding>;
     active_id: int64;
     out: Shot;
     prev: Shot;
@@ -92,6 +211,66 @@ pub class CameraBrain {
     blend_elapsed: float64;
     blend_style: string; // linear | ease_in | ease_out | smooth
     switches: int64;
+
+    fn Add(v: VirtualCamera) {
+        self.vcams.Push(new CameraBinding { owner: Rc.New(v) });
+        if (self.active_id < 0) {
+            self.active_id = v.id;
+        }
+    }
+
+    fn SetActive(id: int64) {
+        let i = BrainFind(self, id);
+        if (i < 0) {
+            return;
+        }
+        let v = self.vcams.Get(i as int32).owner.Get();
+        v.active = true;
+        // force the next tick to treat this as a switch
+        self.active_id = -2;
+        var j: int64 = 0;
+        while (j < self.vcams.Len()) {
+            let c = self.vcams.Get(j as int32).owner.Get();
+            if (c.id != id) {
+                c.priority = 0;
+            }
+            j += 1;
+        }
+        v.priority = 1;
+    }
+
+    fn Tick(dt: float64) -> Shot {
+        if (self.vcams.Len() == 0) {
+            return self.out.Snapshot();
+        }
+        let best = BrainBest(self);
+        if (best.id != self.active_id) {
+            if (self.has_out) {
+                self.prev.CopyFrom(self.out);
+                self.has_prev = true;
+            }
+            self.active_id = best.id;
+            self.blend_elapsed = 0.0;
+            self.switches += 1;
+            if (self.blend_time <= 0.0) {
+                self.has_prev = false;
+            }
+        }
+        VcamTick(best, dt);
+        var result = VcamShot(best);
+        if (self.has_prev && self.blend_elapsed < self.blend_time) {
+            self.blend_elapsed += dt;
+            if (self.blend_elapsed >= self.blend_time) {
+                self.has_prev = false;
+            } else {
+                let t = self.blend_elapsed / self.blend_time;
+                result = ShotLerp(self.prev, result, Ease(self.blend_style, t));
+            }
+        }
+        self.out.CopyFrom(result);
+        self.has_out = true;
+        return result;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -175,79 +354,49 @@ pub fn VcamNew(id: int64, name: string) -> VirtualCamera {
 }
 
 pub fn VcamSetFollow(v: VirtualCamera, p: bmath.Vec3) {
-    v.follow = p;
-    v.has_follow = true;
+    v.SetFollow(p);
 }
 
 pub fn VcamSetLookAt(v: VirtualCamera, p: bmath.Vec3) {
-    v.look_at = p;
-    v.has_look = true;
+    v.SetLookAt(p);
 }
 
 pub fn VcamSetOffset(v: VirtualCamera, p: bmath.Vec3) {
-    v.offset = p;
+    v.SetOffset(p);
 }
 
 pub fn VcamSetAimOffset(v: VirtualCamera, p: bmath.Vec3) {
-    v.aim_offset = p;
+    v.SetAimOffset(p);
 }
 
 pub fn VcamSetDamping(v: VirtualCamera, x: float64, y: float64, z: float64) {
-    v.damping = bmath.V3(x, y, z);
+    v.SetDamping(x, y, z);
 }
 
 pub fn VcamSetDeadZone(v: VirtualCamera, w: float64, h: float64) {
-    v.dead_w = w;
-    v.dead_h = h;
+    v.SetDeadZone(w, h);
 }
 
 pub fn VcamSetPriority(v: VirtualCamera, p: int64) {
-    v.priority = p;
+    v.SetPriority(p);
 }
 
 pub fn VcamSetActive(v: VirtualCamera, on: bool) {
-    v.active = on;
+    v.SetActive(on);
 }
 
 // Jump the camera to its targets and clear spring velocity (scene load / teleport).
 pub fn VcamSnap(v: VirtualCamera) {
-    v.pos = bmath.V3Add(v.follow, v.offset);
-    v.look = bmath.V3Add(v.look_at, v.aim_offset);
-    v.vel_pos = Zero3();
-    v.vel_look = Zero3();
+    v.Snap();
 }
 
 pub fn VcamAddImpulse(v: VirtualCamera, x: float64, y: float64, z: float64) {
-    v.impulse = bmath.V3Add(v.impulse, bmath.V3(x, y, z));
+    v.AddImpulse(x, y, z);
 }
 
 // One deterministic step. Advances follow/look springs, then decays impulse.
 pub fn VcamTick(v: VirtualCamera, dt: float64) {
-    if (v.has_follow) {
-        let goal = bmath.V3Add(v.follow, v.offset);
-        let dx = DeadZoneAxis(v.pos.x, goal.x, v.dead_w);
-        let dy = DeadZoneAxis(v.pos.y, goal.y, v.dead_h);
-        let dz = DeadZoneAxis(v.pos.z, goal.z, v.dead_w);
-        let sx = SmoothDamp(v.pos.x, dx, v.vel_pos.x, v.damping.x, dt);
-        let sy = SmoothDamp(v.pos.y, dy, v.vel_pos.y, v.damping.y, dt);
-        let sz = SmoothDamp(v.pos.z, dz, v.vel_pos.z, v.damping.z, dt);
-        v.pos = bmath.V3(sx.value, sy.value, sz.value);
-        v.vel_pos = bmath.V3(sx.velocity, sy.velocity, sz.velocity);
-    }
-    if (v.has_look) {
-        let aim = bmath.V3Add(v.look_at, v.aim_offset);
-        let lx = SmoothDamp(v.look.x, aim.x, v.vel_look.x, v.damping.x, dt);
-        let ly = SmoothDamp(v.look.y, aim.y, v.vel_look.y, v.damping.y, dt);
-        let lz = SmoothDamp(v.look.z, aim.z, v.vel_look.z, v.damping.z, dt);
-        v.look = bmath.V3(lx.value, ly.value, lz.value);
-        v.vel_look = bmath.V3(lx.velocity, ly.velocity, lz.velocity);
-    }
-    if (v.impulse_decay > 0.0 && dt > 0.0) {
-        var k = 1.0 - dt * v.impulse_decay;
-        if (k < 0.0) { k = 0.0; }
-        v.impulse = bmath.V3Scale(v.impulse, k);
-    }
-    v.noise_time += dt;
+    v.Tick(dt);
 }
 
 // Resolve the current Shot (position includes impulse + noise, look does not).
@@ -255,7 +404,7 @@ pub fn VcamShot(v: VirtualCamera) -> Shot {
     let n = NoiseSample(v.noise, v.noise_time);
     return new Shot {
         position: bmath.V3Add(bmath.V3Add(v.pos, v.impulse), n),
-        look: v.look,
+        look: VectorCopy(v.look),
         up: bmath.V3(0.0, 1.0, 0.0),
         fov: v.fov,
         near: v.near,
@@ -287,9 +436,9 @@ pub fn ShotLerp(a: Shot, b: Shot, t: float64) -> Shot {
 // Fields (the rasterizer is perspective-only; see docs/virtual-camera.md).
 pub fn ShotToCamera(s: Shot) -> scene.Camera {
     return new scene.Camera {
-        position: s.position,
-        target: s.look,
-        up: s.up,
+        position: VectorCopy(s.position),
+        target: VectorCopy(s.look),
+        up: VectorCopy(s.up),
         fov_deg: s.fov,
         near: s.near,
         far: s.far,
@@ -316,16 +465,13 @@ pub fn BrainNew() -> CameraBrain {
 }
 
 pub fn BrainAdd(b: CameraBrain, v: VirtualCamera) {
-    b.vcams.Push(v);
-    if (b.active_id < 0) {
-        b.active_id = v.id;
-    }
+    b.Add(v);
 }
 
 pub fn BrainFind(b: CameraBrain, id: int64) -> int64 {
     var i: int64 = 0;
     while (i < b.vcams.Len()) {
-        if (b.vcams.Get(i as int32).id == id) {
+        if (b.vcams.Get(i as int32).owner.Get().id == id) {
             return i;
         }
         i += 1;
@@ -338,15 +484,15 @@ pub fn BrainGet(b: CameraBrain, id: int64) -> VirtualCamera {
     if (i < 0) {
         return VcamNew(-1, "missing");
     }
-    return b.vcams.Get(i as int32);
+    return b.vcams.Get(i as int32).owner.Get();
 }
 
 // Highest-priority active camera; first one wins ties.
 fn BrainBest(b: CameraBrain) -> VirtualCamera {
-    var best = b.vcams.Get(0 as int32);
+    var best = b.vcams.Get(0 as int32).owner.Get();
     var i: int64 = 1;
     while (i < b.vcams.Len()) {
-        let c = b.vcams.Get(i as int32);
+        let c = b.vcams.Get(i as int32).owner.Get();
         if (c.active && c.priority > best.priority) {
             best = c;
         }
@@ -367,58 +513,12 @@ fn Ease(style: string, t: float64) -> float64 {
 }
 
 pub fn BrainSetActive(b: CameraBrain, id: int64) {
-    let i = BrainFind(b, id);
-    if (i < 0) {
-        return;
-    }
-    let v = b.vcams.Get(i as int32);
-    v.active = true;
-    // force the next tick to treat this as a switch
-    b.active_id = -2;
-    var j: int64 = 0;
-    while (j < b.vcams.Len()) {
-        let c = b.vcams.Get(j as int32);
-        if (c.id != id) {
-            c.priority = 0;
-        }
-        j += 1;
-    }
-    v.priority = 1;
+    b.SetActive(id);
 }
 
 // One deterministic frame: select, tick, blend.
 pub fn BrainTick(b: CameraBrain, dt: float64) -> Shot {
-    if (b.vcams.Len() == 0) {
-        return b.out;
-    }
-    let best = BrainBest(b);
-    if (best.id != b.active_id) {
-        if (b.has_out) {
-            b.prev = b.out;
-            b.has_prev = true;
-        }
-        b.active_id = best.id;
-        b.blend_elapsed = 0.0;
-        b.switches += 1;
-        if (b.blend_time <= 0.0) {
-            b.has_prev = false;
-        }
-    }
-    VcamTick(best, dt);
-    let target = VcamShot(best);
-    if (b.has_prev && b.blend_elapsed < b.blend_time) {
-        b.blend_elapsed += dt;
-        let t = b.blend_elapsed / b.blend_time;
-        b.out = ShotLerp(b.prev, target, Ease(b.blend_style, t));
-        if (b.blend_elapsed >= b.blend_time) {
-            b.has_prev = false;
-            b.out = target;
-        }
-    } else {
-        b.out = target;
-    }
-    b.has_out = true;
-    return b.out;
+    return b.Tick(dt);
 }
 
 pub fn BrainBlending(b: CameraBrain) -> bool {
@@ -472,15 +572,15 @@ pub fn NoiseNew(seed: int64) -> NoiseProfile {
 }
 
 pub fn NoiseSetEnabled(n: NoiseProfile, on: bool) {
-    n.enabled = on;
+    n.SetEnabled(on);
 }
 
 pub fn NoiseSetAmplitude(n: NoiseProfile, x: float64, y: float64, z: float64) {
-    n.amplitude = bmath.V3(x, y, z);
+    n.SetAmplitude(x, y, z);
 }
 
 pub fn NoiseSetFrequency(n: NoiseProfile, x: float64, y: float64, z: float64) {
-    n.frequency = bmath.V3(x, y, z);
+    n.SetFrequency(x, y, z);
 }
 
 // Deterministic lattice hash in [0, 1). Multiplicative, masked to 31 bits.
@@ -520,12 +620,33 @@ pub class ClearShot {
     duration: float64;
     style: string;
     active: bool;
+
+    fn Start(from: Shot, to: Shot, duration: float64, style: string) {
+        self.from = from.Snapshot();
+        self.to = to.Snapshot();
+        self.elapsed = 0.0;
+        self.duration = duration;
+        self.style = style;
+        self.active = true;
+        if (duration <= 0.0) { self.active = false; }
+    }
+
+    fn Update(dt: float64) -> Shot {
+        if (!self.active) { return self.to.Snapshot(); }
+        self.elapsed += dt;
+        if (self.elapsed >= self.duration) {
+            self.active = false;
+            return self.to.Snapshot();
+        }
+        let k = self.elapsed / self.duration;
+        return ShotLerp(self.from, self.to, Ease(self.style, k));
+    }
 }
 
 pub fn ClearShotNew(from: Shot) -> ClearShot {
     return new ClearShot {
-        from: from,
-        to: from,
+        from: from.Snapshot(),
+        to: from.Snapshot(),
         elapsed: 0.0,
         duration: 0.0,
         style: "smooth",
@@ -536,25 +657,12 @@ pub fn ClearShotNew(from: Shot) -> ClearShot {
 // Restart the blend from an explicit current shot. Calling mid-blend interrupts
 // the previous one: pass the currently visible shot as `from` to resume there.
 pub fn ClearShotStart(c: ClearShot, from: Shot, to: Shot, duration: float64, style: string) {
-    c.from = from;
-    c.to = to;
-    c.elapsed = 0.0;
-    c.duration = duration;
-    c.style = style;
-    c.active = true;
-    if (duration <= 0.0) { c.active = false; }
+    c.Start(from, to, duration, style);
 }
 
 // Advance the blend; returns the current shot. Pure function of (state, dt).
 pub fn ClearShotUpdate(c: ClearShot, dt: float64) -> Shot {
-    if (!c.active) { return c.to; }
-    c.elapsed += dt;
-    if (c.elapsed >= c.duration) {
-        c.active = false;
-        return c.to;
-    }
-    let k = c.elapsed / c.duration;
-    return ShotLerp(c.from, c.to, Ease(c.style, k));
+    return c.Update(dt);
 }
 
 pub fn ClearShotBlending(c: ClearShot) -> bool {
@@ -566,42 +674,50 @@ pub fn ClearShotBlending(c: ClearShot) -> bool {
 // ---------------------------------------------------------------------------
 
 pub class StateDrivenCamera {
-    cams: Map<string, VirtualCamera>;
-    fallback: VirtualCamera;
+    cams: Map<string, CameraBinding>;
+    fallback: Rc<VirtualCamera>;
     current: string;
     has_current: bool;
+
+    fn Register(key: string, v: VirtualCamera) {
+        self.cams.Set(key, new CameraBinding { owner: Rc.New(v) });
+    }
+
+    fn Select(key: string) {
+        if (self.cams.Has(key)) {
+            self.current = key;
+            self.has_current = true;
+        } else {
+            self.current = "";
+            self.has_current = false;
+        }
+    }
 }
 
 pub fn StateDrivenNew(fallback: VirtualCamera) -> StateDrivenCamera {
     return new StateDrivenCamera {
         cams: Map.New(),
-        fallback: fallback,
+        fallback: Rc.New(fallback),
         current: "",
         has_current: false,
     };
 }
 
 pub fn StateDrivenRegister(s: StateDrivenCamera, key: string, v: VirtualCamera) {
-    s.cams.Set(key, v);
+    s.Register(key, v);
 }
 
 // Switch to a registered key. An unknown key drops to the explicit missing
 // state: Active() then resolves to the fallback camera.
 pub fn StateDrivenSelect(s: StateDrivenCamera, key: string) {
-    if (s.cams.Has(key)) {
-        s.current = key;
-        s.has_current = true;
-    } else {
-        s.current = "";
-        s.has_current = false;
-    }
+    s.Select(key);
 }
 
 pub fn StateDrivenActive(s: StateDrivenCamera) -> VirtualCamera {
     if (s.has_current && s.cams.Has(s.current)) {
-        return s.cams.Get(s.current);
+        return s.cams.Get(s.current).owner.Get();
     }
-    return s.fallback;
+    return s.fallback.Get();
 }
 
 pub fn StateDrivenShot(s: StateDrivenCamera) -> Shot {
@@ -621,33 +737,43 @@ pub class Timeline {
     keys: List<TimelineKey>;
     style: string;
     sorted: bool;
+    order: List<int32>;
+
+    fn Add(time: float64, shot: Shot) {
+        let k = new TimelineKey { time: time, shot: shot.Snapshot() };
+        self.order.Push(self.keys.Len());
+        self.keys.Push(k);
+        self.sorted = false;
+    }
+
+    fn EnsureSorted() {
+        if (self.sorted) { return; }
+        let n = self.keys.Len();
+        var i: int64 = 1;
+        while (i < n) {
+            let key = self.order.Get(i as int32);
+            var j: int64 = i - 1;
+            while (j >= 0 && self.keys.Get(self.order.Get(j as int32)).time > self.keys.Get(key).time) {
+                self.order.Set((j + 1) as int32, self.order.Get(j as int32));
+                j -= 1;
+            }
+            self.order.Set((j + 1) as int32, key);
+            i += 1;
+        }
+        self.sorted = true;
+    }
 }
 
 pub fn TimelineNew(style: string) -> Timeline {
-    return new Timeline { keys: List.New(), style: style, sorted: true };
+    return new Timeline { keys: List.New(), style: style, sorted: true, order: List.New() };
 }
 
 pub fn TimelineAdd(t: Timeline, time: float64, shot: Shot) {
-    var k = new TimelineKey { time: time, shot: shot };
-    t.keys.Push(k);
-    t.sorted = false;
+    t.Add(time, shot);
 }
 
 fn TimelineEnsureSorted(t: Timeline) {
-    if (t.sorted) { return; }
-    let n = t.keys.Len();
-    var i: int64 = 1;
-    while (i < n) {
-        let key = t.keys.Get(i as int32);
-        var j: int64 = i - 1;
-        while (j >= 0 && t.keys.Get(j as int32).time > key.time) {
-            t.keys.Set((j + 1) as int32, t.keys.Get(j as int32));
-            j -= 1;
-        }
-        t.keys.Set((j + 1) as int32, key);
-        i += 1;
-    }
-    t.sorted = true;
+    t.EnsureSorted();
 }
 
 // Sample at time t. Out-of-range clamps to the first/last key; any timestamp
@@ -659,14 +785,14 @@ pub fn TimelineSample(t: Timeline, time: float64) -> Shot {
     }
     TimelineEnsureSorted(t);
     let n = t.keys.Len();
-    let first = t.keys.Get(0 as int32);
-    let last = t.keys.Get((n - 1) as int32);
-    if (time <= first.time) { return first.shot; }
-    if (time >= last.time) { return last.shot; }
+    let first = t.keys.Get(t.order.Get(0 as int32));
+    let last = t.keys.Get(t.order.Get((n - 1) as int32));
+    if (time <= first.time) { return first.shot.Snapshot(); }
+    if (time >= last.time) { return last.shot.Snapshot(); }
     var i: int64 = 0;
     while (i < n - 1) {
-        let a = t.keys.Get(i as int32);
-        let b = t.keys.Get((i + 1) as int32);
+        let a = t.keys.Get(t.order.Get(i as int32));
+        let b = t.keys.Get(t.order.Get((i + 1) as int32));
         if (time >= a.time && time <= b.time) {
             let span = b.time - a.time;
             var k = 0.0;
@@ -675,5 +801,5 @@ pub fn TimelineSample(t: Timeline, time: float64) -> Shot {
         }
         i += 1;
     }
-    return last.shot;
+    return last.shot.Snapshot();
 }

@@ -1,0 +1,189 @@
+// Import once, outside the frame loop. Never open a path from an MMD file.
+// Coordinates use the same conversion as the native editor mesh inspector.
+import "../../packages/wang-mmd/src/Mmd.wang" as mmd;
+import "../../packages/wang-gltf/src/SkinnedAsset.wang" as rig;
+import "MmdSpace.wang" as space;
+import checksum;
+import binary;
+@Version("1")
+
+pub class Result {
+    asset:rig.Asset; animationReady:bool;
+    format:string; name:string;
+    sourceVertices:int32; materials:int32;
+    sourceNames:List<string>; textureNames:List<string>; textureSources:List<int32>; missingDiffuse:int32;
+    sdefVertices:int32; qdefVertices:int32;
+
+    // MMD stores world-space bind translations. Derive parent-local offsets
+    // and the inverse of the *world* transform. Preserve original joint IDs.
+    fn Skeleton(m:mmd.Model)->string {
+        let a=self.asset;
+        let count=m.bones.Len();
+        if (count<1 || count>8192) { return "MMD runtime requires 1..8192 bones"; }
+        let first:List<int32> = List.New();
+        let next:List<int32> = List.New();
+        var i:int32=0;
+        while (i<count) { first.Push(-1); next.Push(-1); i+=1; }
+        // Reverse insertion gives ascending child IDs for each parent.
+        while (i>0) {
+            i-=1;
+            let p=m.bones.Get(i).parent;
+            if (p>=0) { next.Set(i,first.Get(p)); first.Set(p,i); }
+        }
+        while (i<count) {
+            let b=m.bones.Get(i);
+            let node=new rig.Node {name:b.name,parent:b.parent,trs:List.New(),matrix:List.New()};
+            var x=b.x; var y=b.y; var z=b.z;
+            if (b.parent>=0) {
+                let parent=m.bones.Get(b.parent);
+                x-=parent.x; y-=parent.y; z-=parent.z;
+            } else { a.order.Push(i); }
+            node.trs.Push(x); node.trs.Push(y); node.trs.Push(space.Z(z));
+            node.trs.Push(0.0); node.trs.Push(0.0); node.trs.Push(0.0); node.trs.Push(1.0);
+            node.trs.Push(1.0); node.trs.Push(1.0); node.trs.Push(1.0);
+            self.sourceNames.Push(b.sourceName);
+            a.nodes.Push(node);
+            a.joints.Push(i);
+            var k:int32=0;
+            while (k<12) {
+                if (k%5==0) { a.inverse.Push(1.0); } else { a.inverse.Push(0.0); }
+                k+=1;
+            }
+            a.inverse.Push(0.0-b.x); a.inverse.Push(0.0-b.y); a.inverse.Push(b.z); a.inverse.Push(1.0);
+            i+=1;
+        }
+        i=0;
+        while (i<a.order.Len()) {
+            var child=first.Get(a.order.Get(i));
+            while (child>=0) { a.order.Push(child); child=next.Get(child); }
+            i+=1;
+        }
+        if (a.order.Len()!=count) { return "invalid MMD hierarchy"; }
+        return "";
+    }
+
+    fn Vertex(m:mmd.Model,s:int32,mat:mmd.Material) {
+        let a=self.asset;
+        let j=3*s;
+        a.positions.Push(m.positions.Get(j)); a.positions.Push(m.positions.Get(j+1));
+        a.positions.Push(space.Z(m.positions.Get(j+2)));
+        a.normals.Push(m.normals.Get(j)); a.normals.Push(m.normals.Get(j+1));
+        a.normals.Push(space.Z(m.normals.Get(j+2)));
+        a.uvs.Push(m.uvs.Get(2*s)); a.uvs.Push(m.uvs.Get(2*s+1));
+        a.colors.Push(mat.r); a.colors.Push(mat.g); a.colors.Push(mat.b); a.colors.Push(mat.a);
+        var total=0.0;
+        var k:int32=0;
+        while (k<4) { total+=m.weights.Get(s*4+k); k+=1; }
+        k=0;
+        while (k<4) {
+            a.bones.Push(m.joints.Get(s*4+k));
+            a.weights.Push(m.weights.Get(s*4+k)/total);
+            k+=1;
+        }
+    }
+
+    fn Geometry(m:mmd.Model,images:List<bytes>,preview:bool)->string {
+        let a=self.asset;
+        let mapped:List<int32> = List.New();
+        let owner:List<int32> = List.New();
+        let textures:List<int32> = List.New();
+        var i:int32=0;
+        while (i<self.sourceVertices) { mapped.Push(-1); owner.Push(-1); i+=1; }
+        i=0;
+        while (i<m.textures.Len()) { textures.Push(-1); self.textureNames.Push(m.textures.Get(i)); i+=1; }
+        if (!preview && images.Len()!=textures.Len()) { return "expected one explicit PNG slot per MMD texture name"; }
+        var at:int32=0;
+        var bytesUsed:int64=0;
+        i=0;
+        while (i<m.materials.Len()) {
+            let mat=m.materials.Get(i);
+            var image:int32= -1;
+            if (mat.texture>=0 && mat.count>0) {
+                if (preview) { self.missingDiffuse+=1; }
+                else {
+                    image=textures.Get(mat.texture);
+                    if (image<0) {
+                        let png=images.Get(mat.texture);
+                        bytesUsed+=png.Len() as int64;
+                        if (png.Len()<8 || bytesUsed>67108864) { return "invalid or oversized diffuse texture "+ToString(mat.texture); }
+                        image=a.textures.Len(); textures.Set(mat.texture,image);
+                        // The draw order can differ from the PMX texture table.
+                        self.textureSources.Push(mat.texture);
+                        let owned=Bytes.New(png.Len());
+                        if (!binary.copy(owned,0,png,0,png.Len())) { return "PNG buffer copy failed"; }
+                        a.textures.Push(new rig.Texture {data:owned,mag:9729,min:9729,wrapS:10497,wrapT:10497});
+                        a.fingerprint=a.fingerprint+"."+ToString(checksum.crc32(png));
+                    }
+                }
+            }
+            let end=at+mat.count;
+            while (at<end) {
+                if (at%3==0) { a.triangleTextures.Push(image); }
+                let s=m.indices.Get(space.Corner(at));
+                if (owner.Get(s)!=i) {
+                    // Share within each material, split only at material boundaries.
+                    let v=a.positions.Len()/3;
+                    if (v>=500000) { return "MMD material split vertex budget"; }
+                    owner.Set(s,i); mapped.Set(s,v);
+                    self.Vertex(m,s,mat);
+                }
+                a.indices.Push(mapped.Get(s));
+                at+=1;
+            }
+            i+=1;
+        }
+        if (at!=m.indices.Len()) { return "MMD material spans do not cover all faces"; }
+        return "";
+    }
+}
+
+fn Empty(reason:string)->rig.Asset {
+    return new rig.Asset {ok:false,error:reason,fingerprint:"",nodes:List.New(),order:List.New(),
+        joints:List.New(),inverse:List.New(),positions:List.New(),normals:List.New(),colors:List.New(),
+        indices:List.New(),bones:List.New(),weights:List.New(),clips:List.New(),
+        uvs:List.New(),triangleTextures:List.New(),textures:List.New()};
+}
+
+fn Convert(data:bytes,images:List<bytes>,preview:bool,allowLinear:bool)->Result {
+    let m=mmd.Read(data);
+    let r=new Result {asset:Empty(m.error),animationReady:false,format:m.format,name:m.name,sourceVertices:m.positions.Len()/3,
+        materials:m.materials.Len(),sourceNames:List.New(),textureNames:List.New(),textureSources:List.New(),missingDiffuse:0,
+        sdefVertices:m.sdefVertices,qdefVertices:m.qdefVertices};
+    if (!m.ok) { return r; }
+    if (!allowLinear && (r.sdefVertices>0 || r.qdefVertices>0)) {
+        r.asset.error="SDEF/QDEF require explicit linear approximation for animation";
+        return r;
+    }
+    let err=r.Skeleton(m);
+    if (err!="") { r.asset=Empty(err); return r; }
+    r.asset.fingerprint=m.format+"-"+ToString(data.Len())+"-"+ToString(checksum.crc32(data));
+    if (preview) { r.asset.fingerprint=r.asset.fingerprint+".preview"; }
+    let why=r.Geometry(m,images,preview);
+    if (why!="") { r.asset=Empty(why); return r; }
+    r.asset.ok=true;
+    r.animationReady=!preview;
+    return r;
+}
+
+// A bind-pose preview deliberately uses diffuse colour only. Inspect the
+// diagnostics before selecting a texture or deformation policy for runtime.
+pub fn Preview(data:bytes)->Result {
+    let empty:List<bytes> = List.New();
+    return Convert(data,empty,true,true);
+}
+
+// Bone motion can be inspected without authorizing texture paths. Unlike a
+// static preview this must reject unsupported deformation, never approximate.
+pub fn MotionPreview(data:bytes)->Result {
+    let empty:List<bytes> = List.New();
+    let result=Convert(data,empty,true,false);
+    if (result.asset.ok) {
+        result.asset.fingerprint=result.asset.fingerprint+".motion";
+        result.animationReady=true;
+    }
+    return result;
+}
+
+pub fn Import(data:bytes,images:List<bytes>,allowLinear:bool)->Result {
+    return Convert(data,images,false,allowLinear);
+}

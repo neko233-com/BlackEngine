@@ -1,10 +1,10 @@
 # .asmdef 模块定义与可达性裁剪
 
-`src/tools/Asmdef.wang` —— Unity 风格 `.asmdef`，但纯 Wang、不依赖 builtin json。目标：**库不用就能裁掉**，减小首包。
+[Asmdef.wang](../src/tools/Asmdef.wang) 提供 Unity 风格的模块定义和可达性分析。可用它预览无需放入首包的库。
 
 - 模块定义：名字 / root 命名空间 / 必需与可选引用 / define 约束 / 平台 include-exclude / `allowUnsafe`（纯文档）/ `testAssembly`（标记）。
 - 文本格式：确定性子集，固定键序可往返；`#` 注释、`key: value`、逗号列表、`[section]`。
-- 图：`register` / `resolve` / `validate`，重复名、缺失引用、循环依赖、平台不匹配显式拒绝。
+- 图：`Register` / `Resolve` / `Validate`，重复名、缺失引用、循环依赖、平台不匹配显式拒绝。
 - 裁剪：入口名集合 BFS → `retained` / `excluded`；`disabled` 列表优先于引用（手动关掉，且不再展开其依赖）。
 - 无全局可变状态（AOT 安全）：图与结果都是对象参数传递；无顶层 `var`，无跨调用全局单例。
 
@@ -24,25 +24,25 @@ include: windows, android # 空 = 全部平台
 exclude: web              # 优先于 include
 ```
 
-解析规则：按 `\n` 切行 → `trim()` → 截去首个 `#` 及其后内容 → 空行跳过 → `[section]` 切段 → `key: value` 按首个 `:` 切 → 值按 `,` 切、逐项 `trim`、丢弃空项。未知键 / 未知段忽略（不静默改已知字段）。`serialize_asmdef` 输出固定键序与固定段序；`parse(serialize(d))` 与 `d` 逐字段相等，且二次序列化字节一致。
+解析规则：按 `\n` 切行 → `trim()` → 截去首个 `#` 及其后内容 → 空行跳过 → `[section]` 切段 → `key: value` 按首个 `:` 切 → 值按 `,` 切、逐项 `trim`、丢弃空项。未知键 / 未知段忽略（不静默改已知字段）。`SerializeAsmdef` 输出固定键序与固定段序；`ParseAsmdef(SerializeAsmdef(d))` 与 `d` 逐字段相等，且二次序列化字节一致。
 
 ## 图语义
 
 | 操作 | 行为 |
 |---|---|
-| `register(g, def)` | 空名或重复名 → 返回错误串，图不变；否则追加到注册序末尾。成功返回 `""`。 |
-| `register_text(g, text)` | 解析后 `register`。 |
-| `resolve(g)` | `{ ok, errors }`：必需引用指向图中不存在的名字 → `missing reference: <模块> -> <名字>`；迭代 DFS 三色找环 → `cycle detected: <模块> -> <名字>`。可选引用缺失不报错。 |
-| `platform_matches(def, platform)` | `platform` 空 = 不检查；exclude 命中 → false；include 非空且未命中 → false；否则 true。 |
-| `constraints_satisfied(def, defines)` | 每条约束必须满足：`!X` 要求 `X` 不在 `defines`；`X` 要求 `X` 在 `defines`。 |
-| `validate(g, platform, defines)` | `{ ok, errors }`：先收 `resolve` 错误，再按注册序追加平台不匹配与 define 约束不满足。传 `platform=""` 跳过平台检查。一次性门禁。 |
+| `Register(g, def)` | 空名或重复名 → 返回错误串，图不变；否则追加到注册序末尾。成功返回 `""`。 |
+| `RegisterText(g, text)` | 解析后 `Register`。 |
+| `Resolve(g)` | `{ ok, errors }`：必需引用指向图中不存在的名字 → `missing reference: <模块> -> <名字>`；迭代 DFS 三色找环 → `cycle detected: <模块> -> <名字>`。可选引用缺失不报错。 |
+| `PlatformMatches(def, platform)` | `platform` 空 = 不检查；exclude 命中 → false；include 非空且未命中 → false；否则 true。 |
+| `ConstraintsSatisfied(def, defines)` | 每条约束必须满足：`!X` 要求 `X` 不在 `defines`；`X` 要求 `X` 在 `defines`。 |
+| `Validate(g, platform, defines)` | `{ ok, errors }`：先收 `Resolve` 错误，再按注册序追加平台不匹配与 define 约束不满足。传 `platform=""` 跳过平台检查。一次性门禁。 |
 
-- 循环检测为**迭代 DFS**（显式节点 / 游标栈），不递归，AOT 安全；只走图中存在的边（缺失边由 `resolve` 单独报，不重复）。
+- 循环检测为**迭代 DFS**（显式节点 / 游标栈），不递归，AOT 安全；只走图中存在的边（缺失边由 `Resolve` 单独报，不重复）。
 - 所有错误与列表按**注册序**输出，双跑逐字节一致。
 
 ## 可达性裁剪
 
-`prune(g, entries, disabled) -> PruneResult { retained, excluded, disabled_hits }`
+`Prune(g, entries, disabled) -> PruneResult { retained, excluded, disabled_hits }`
 
 1. `entries` 中存在于图、且不在 `disabled` 的模块入队（BFS 根）。
 2. 出队时展开必需引用 + 可选引用中存在于图且未被禁用的名字。
@@ -50,7 +50,7 @@ exclude: web              # 优先于 include
 4. `retained` / `excluded` 按**注册序**输出（不是发现序），确定性。
 5. `disabled_hits` 为 `disabled` 中确实存在于图里的名字，按 `disabled` 顺序去重。
 
-`prune_stats(g, res) -> AsmStats { total, retained, excluded, disabled }`；`stats_text` → `modules=N retained=N excluded=N disabled=N`；`prune_summary` 追加三段名单。
+`PruneStats(g, res) -> AsmStats { total, retained, excluded, disabled }`；`StatsText` → `modules=N retained=N excluded=N disabled=N`；`PruneSummary` 追加三段名单。
 
 平台 / define 过滤**不参与** `prune`（它们属 `validate` 门禁）；这样裁剪只由引用与手动禁用决定，职责单一。
 
@@ -62,35 +62,35 @@ exclude: web              # 优先于 include
 
 ## 命令行（`be asmdef`）
 
-`src/tools/AsmdefCli.wang` 是纯 Wang 入口，经 `tools/asmdef.ps1` 走内容寻址构建缓存编译为原生二进制；`tools/be.ps1` 注册 `asmdef` 子命令。CLI 只读：不创建、修改或删除扫描目录下的任何文件。
+[AsmdefCli.wang](../src/tools/AsmdefCli.wang) 由 [asmdef.ps1](../tools/asmdef.ps1) 通过构建缓存编译为原生工具。扫描只读取目标目录。
 
-```
-be asmdef validate <dir> [--platform P] [--define D,D]
-be asmdef prune    <dir> --entries a,b [--disabled x,y]
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 asmdef validate ./MyGame --platform windows --define CLIENT,DESKTOP
+pwsh -NoProfile -File ./tools/be.ps1 asmdef prune ./MyGame --entries app --disabled tilemap
 ```
 
 - 递归扫描 `<dir>` 下所有 `*.asmdef`（按相对路径排序，确定性），逐个解析注册。
-- `validate`：门禁。注册错误（空名 / 重复名）+ `resolve` 错误（缺失必需引用 / 循环依赖）+ 平台不匹配 + define 约束不满足，逐条写入 `errors`；`ok=false` 时退出码 1。
+- `validate`：门禁。注册错误（空名 / 重复名）+ `Resolve` 错误（缺失必需引用 / 循环依赖）+ 平台不匹配 + define 约束不满足，逐条写入 `errors`；`ok=false` 时退出码 1。
 - `prune`：入口集合 BFS 可达性裁剪。输出 `retained` / `excluded` / `disabledHits` 与 `stats { total, retained, excluded, disabled }`。平台 / define 过滤不参与 prune（职责属 validate 门禁）。
 - 未知动作、未知参数、缺失目录、缺失必需参数、注册失败：输出 `ok:false` 信封并以非零退出码退出；全程不写盘。
 
 输出为一行 JSON（`format: blackengine.asmdef/1`）。validate 信封：
 
 ```json
-{ "action":"validate", "dir":"...", "ok":true, "files":4, "modules":4, "errors":[] }
+{ "format":"blackengine.asmdef/1", "action":"validate", "dir":"...", "ok":true, "files":4, "modules":4, "errors":[] }
 ```
 
 prune 信封：
 
 ```json
-{ "action":"prune", "dir":"...", "ok":true, "entries":["app"], "disabled":["tilemap"],
+{ "format":"blackengine.asmdef/1", "action":"prune", "dir":"...", "ok":true, "entries":["app"], "disabled":["tilemap"],
   "retained":["app","tween"], "excluded":["tilemap","be_math"], "disabledHits":["tilemap"],
   "stats":{ "total":4, "retained":2, "excluded":2, "disabled":1 } }
 ```
 
 失败信封：`{ "format":"blackengine.asmdef/1", "ok":false, "error":"..." }`。
 
-## 公开接口（供 docs/interface-lock.md 收录）
+## 公开接口
 
 ```wang
 // src/tools/Asmdef.wang
@@ -100,52 +100,52 @@ pub class ResolveResult { ok: bool; errors: List<string>; }
 pub class ValidateResult { ok: bool; errors: List<string>; }
 pub class PruneResult { retained: List<string>; excluded: List<string>; disabled_hits: List<string>; }
 pub class AsmStats { total: int64; retained: int64; excluded: int64; disabled: int64; }
-pub fn int_text(v: int64) -> string
-pub fn def_new(name: string, root: string) -> AsmDef
-pub fn def_eq(a: AsmDef, b: AsmDef) -> bool
-pub fn def_add_ref(d: AsmDef, name: string)
-pub fn def_add_optional_ref(d: AsmDef, name: string)
-pub fn def_add_constraint(d: AsmDef, expr: string)
-pub fn parse_asmdef(text: string) -> AsmDef
-pub fn serialize_asmdef(d: AsmDef) -> string
-pub fn graph_new() -> AsmGraph
-pub fn find(g: AsmGraph, name: string) -> int64          // -1 when absent
-pub fn register(g: AsmGraph, d: AsmDef) -> string        // "" ok
-pub fn register_text(g: AsmGraph, text: string) -> string
-pub fn def_count(g: AsmGraph) -> int64
-pub fn def_at(g: AsmGraph, i: int64) -> AsmDef
-pub fn def_names(g: AsmGraph) -> List<string>
-pub fn resolve(g: AsmGraph) -> ResolveResult
-pub fn platform_matches(d: AsmDef, platform: string) -> bool
-pub fn constraints_satisfied(d: AsmDef, defines: List<string>) -> bool
-pub fn validate(g: AsmGraph, platform: string, defines: List<string>) -> ValidateResult
-pub fn prune(g: AsmGraph, entries: List<string>, disabled: List<string>) -> PruneResult
-pub fn prune_stats(g: AsmGraph, res: PruneResult) -> AsmStats
-pub fn stats_text(s: AsmStats) -> string
-pub fn prune_summary(g: AsmGraph, res: PruneResult) -> string
+pub fn IntText(v: int64) -> string
+pub fn DefNew(name: string, root: string) -> AsmDef
+pub fn DefEq(a: AsmDef, b: AsmDef) -> bool
+pub fn DefAddRef(d: AsmDef, name: string)
+pub fn DefAddOptionalRef(d: AsmDef, name: string)
+pub fn DefAddConstraint(d: AsmDef, expr: string)
+pub fn ParseAsmdef(text: string) -> AsmDef
+pub fn SerializeAsmdef(d: AsmDef) -> string
+pub fn GraphNew() -> AsmGraph
+pub fn Find(g: AsmGraph, name: string) -> int64          // -1 when absent
+pub fn Register(g: AsmGraph, d: AsmDef) -> string        // "" ok
+pub fn RegisterText(g: AsmGraph, text: string) -> string
+pub fn DefCount(g: AsmGraph) -> int64
+pub fn DefAt(g: AsmGraph, i: int64) -> AsmDef
+pub fn DefNames(g: AsmGraph) -> List<string>
+pub fn Resolve(g: AsmGraph) -> ResolveResult
+pub fn PlatformMatches(d: AsmDef, platform: string) -> bool
+pub fn ConstraintsSatisfied(d: AsmDef, defines: List<string>) -> bool
+pub fn Validate(g: AsmGraph, platform: string, defines: List<string>) -> ValidateResult
+pub fn Prune(g: AsmGraph, entries: List<string>, disabled: List<string>) -> PruneResult
+pub fn PruneStats(g: AsmGraph, res: PruneResult) -> AsmStats
+pub fn StatsText(s: AsmStats) -> string
+pub fn PruneSummary(g: AsmGraph, res: PruneResult) -> string
 
 // src/tools/AsmdefCli.wang（CLI 入口）
-pub fn split_csv_list(v: string) -> List<string>
-pub fn run(args: List<string>) -> string   // 纯入口：参数 -> 一行 JSON 信封
+pub fn SplitCsvList(v: string) -> List<string>
+pub fn Run(args: List<string>) -> string   // 纯入口：参数 -> 一行 JSON 信封
 ```
 
 ## 验证
 
-```powershell
-# 纯逻辑模块 + CLI 入口 + CLI 纯函数测试
-& $w check src\tools\Asmdef.wang
-& $w check src\tools\AsmdefCli.wang
-& $w test tests\Asmdef.test.wang -j 1
-& $w test tests\Asmdef.test.wang -j 1 --native
-& $w test tests\AsmdefCli.test.wang -j 1
-& $w test tests\AsmdefCli.test.wang -j 1 --native
+在仓库根目录使用 pwsh 7.7。`Get-Wang` 默认选择兄弟仓库的宿主机 Release 编译器。
 
-# 端到端（Linux VM，pwsh 7.7）：fixture 覆盖 validate 正常 / 平台与 include-exclude /
-# define 约束 / 缺失引用 / 循环 / prune 保留-排除-禁用截断 / 坏文件拒绝 / 未知输入
-pwsh -File tools\test-asmdef.ps1
+```powershell
+. ./scripts/guard.ps1
+$w = Get-Wang
+foreach ($name in 'Asmdef','AsmdefCli') {
+    Invoke-BeProcess $w @('check',"src/tools/$name.wang") 90 -SlotWaitSeconds 30
+    $case = @('test',"tests/$name.test.wang",'-j','1','--strict')
+    Invoke-BeProcess $w $case 90 -SlotWaitSeconds 30
+    Invoke-BeProcess $w ($case + '--native') 90 -SlotWaitSeconds 30
+}
+pwsh -NoProfile -File ./tools/test-asmdef.ps1
 ```
 
-结果（2026-12-20 Linux VM 实测）：
+以下是 [2026-12-20 Linux VM 记录](verification-audit.md)，含当时的编译统计。当前 Release 未在本轮重跑该批测试。
 
 | 命令 | 结果 |
 |---|---|
@@ -165,5 +165,4 @@ pwsh -File tools\test-asmdef.ps1
 - CLI 只做目录扫描与内存内图运算；不写盘（无 sidecar、无清单落盘、不生成 `.asmdef`）。
 - `--platform` 取单个值；`--define` / `--entries` / `--disabled` 均为逗号分隔列表。
 - 传入路径是文件而非目录、或目录不可读时由宿主 IO 报错；CLI 内未做 stat 类型预判。
-- `docs/interface-lock.md` 未在本车道更新；上方已列全量签名，整合者需追加。
-- 未跑 `be test` 全仓套件（单文件 VM + native 与端到端已覆盖；全仓整合由主 agent 执行）。
+- [Player 模块裁切](player-modules.md) 另有平台、测试程序集与强制排除规则。上述 `Prune` 只计算图可达性，不生成 WBC。

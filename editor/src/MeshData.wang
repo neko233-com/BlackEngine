@@ -1,35 +1,135 @@
 // Private, owned geometry for the asset Inspector. The scene and importers
 // keep no references to these arrays or to the source file after decoding.
+import "../../src/core/PngDecode.wang" as png;
+import "../../src/render/MmdTextures.wang" as textures;
 @Version("1")
 
+// A contiguous span ends at the exclusive index offset, not a vertex ID.
+// Neighbouring faces can share vertices and still have different colours.
+pub class Diffuse {
+    end:int32;r:float64;g:float64;b:float64;
+    texture:int32; // Compact map index or -1 for a solid colour.
+}
 pub class Mesh {
     xyz:List<float64>;indices:List<int32>;parts:int32;
+    diffuse:List<Diffuse>;alphaIgnored:bool;
+    uvs:List<float64>;textureSlots:List<int32>;textureLabels:List<string>;maps:List<png.Image>;
+    studioMmd:bool;
+    pub fn GeometryLimit()->int32{
+        if(self.studioMmd){return 262144;}
+        return 65536;
+    }
     cx:float64;cy:float64;cz:float64;radius:float64;
     dx:float64;dy:float64;dz:float64;
     ok:bool;error:string;
+    fn Reject(message:string)->bool{
+        self.ok=false;self.error=message;return false;
+    }
+    fn Bounds(lx:float64,ly:float64,lz:float64,hx:float64,hy:float64,hz:float64){
+        self.cx=(lx+hx)*0.5;self.cy=(ly+hy)*0.5;self.cz=(lz+hz)*0.5;
+        self.dx=hx-lx;self.dy=hy-ly;self.dz=hz-lz;
+    }
+    fn Ready(extent:float64)->bool{
+        self.radius=Math.Sqrt(extent);self.error="";self.ok=true;return true;
+    }
+    // Asset paths are resolved by the Inspector. Publish only a complete set
+    // of decoded maps in first-use order, independent of unused texture slots.
+    pub fn AttachMaps(inputs:List<bytes>)->string{
+        return self.BindMaps(inputs,false,16777216);
+    }
+    // Empty input means unchanged only for an already complete set. The
+    // Inspector checks total on-disk bytes, including unchanged inputs.
+    pub fn UpdateMaps(inputs:List<bytes>)->string{
+        return self.BindMaps(inputs,true,16777216);
+    }
+    pub fn StudioMaps(inputs:List<bytes>,incremental:bool)->string{
+        if(!self.studioMmd){return "Expected an MMD preview";}
+        return self.BindMaps(inputs,incremental,textures.StudioPixels);
+    }
+    fn BindMaps(inputs:List<bytes>,incremental:bool,capacity:int32)->string{
+        if(!self.ok){return "Mesh is not ready";}
+        let count=self.textureSlots.Len();
+        if(count<1 || count>16 || inputs.Len()!=count){return "Expected 1..16 PNG maps matching diffuse texture slots";}
+        var total:int64=0;
+        var remaining=capacity;
+        var i:int32=0;
+        while(i<count){
+            let n=inputs.Get(i).Len();
+            if(n==0 && incremental){
+                if(self.maps.Len()!=count){return "Missing previous diffuse PNG set";}
+                let old=self.maps.Get(i);
+                if(!old.ok || old.width<1 || old.width>4096 || old.height<1 || old.height>4096 ||
+                   old.data.Len()!=old.width*old.height*4){return "Invalid previous diffuse PNG";}
+                remaining-=old.width*old.height;
+                if(remaining<0){return "Diffuse maps exceed "+ToString(capacity/1048576)+" Mi pixels";}
+            }else{
+                if(n<1 || n>16777216){return "Diffuse PNG must be 1 byte to 16 MiB";}
+                total+=n;
+                if(total>33554432){return "Diffuse PNG files exceed 32 MiB";}
+            }
+            i+=1;
+        }
+        let decoded:List<png.Image> = List.New();
+        i=0;
+        while(i<count){
+            let input=inputs.Get(i);
+            if(input.Len()!=0){
+                let map=png.Decode(input,remaining);
+                if(!map.ok){return "Diffuse PNG slot "+ToString(self.textureSlots.Get(i))+": "+map.error;}
+                remaining-=map.width*map.height;
+                decoded.Push(map);
+            }
+            i+=1;
+        }
+        if(decoded.Len()==count){self.maps=decoded;return "";}
+        var changed:int32=0;
+        i=0;
+        while(i<count){
+            if(inputs.Get(i).Len()!=0){
+                self.maps.Set(i,decoded.Get(changed));
+                changed+=1;
+            }
+            i+=1;
+        }
+        return "";
+    }
+    pub fn DetachMaps(){self.maps.Clear();}
 }
 pub fn Empty()->Mesh{
-    return new Mesh{xyz:List.New(),indices:List.New(),parts:1,
+    return new Mesh{xyz:List.New(),indices:List.New(),parts:1,diffuse:List.New(),alphaIgnored:false,
+        uvs:List.New(),textureSlots:List.New(),textureLabels:List.New(),studioMmd:false,maps:List.New(),
         cx:0.0,cy:0.0,cz:0.0,radius:0.0,dx:0.0,dy:0.0,dz:0.0,ok:false,error:""};
 }
 pub fn Fail(message:string)->Mesh{
     let m=Empty();m.error=message;return m;
 }
-fn Reject(m:Mesh,message:string)->bool{
-    m.ok=false;m.error=message;return false;
-}
 // Only referenced vertices influence framing. An unused exporter helper at
 // the origin must not force a tiny model to occupy a fraction of a pixel.
 pub fn Finish(m:Mesh)->bool{
-    m.ok=false;m.error="";
     let n=m.xyz.Len()/3;
-    if(n<3 || n>65536 || m.xyz.Len()%3!=0 || m.indices.Len()<3 ||
-        m.indices.Len()>196608 || m.indices.Len()%3!=0 || m.parts<1 || m.parts>4096){
-        return Reject(m,"Invalid geometry or mesh budget exceeded");
+    let limit=m.GeometryLimit();
+    if(n<3 || n>limit || m.xyz.Len()%3!=0 || m.indices.Len()<3 ||
+        m.indices.Len()>limit*3 || m.indices.Len()%3!=0 || m.parts<1 || m.parts>4096){
+        return m.Reject("Invalid geometry or mesh budget exceeded");
     }
     var i:int32=0;
+    if((m.uvs.Len()!=0 || m.textureSlots.Len()!=0) && m.uvs.Len()!=n*2){
+        return m.Reject("Invalid diffuse UV buffer");
+    }
+    var end:int32=0;
+    while(i<m.diffuse.Len()){
+        let span=m.diffuse.Get(i);
+        if(span.end<=end || span.end%3!=0 || span.end>m.indices.Len() ||
+           span.texture< -1 || span.texture>=m.textureSlots.Len() ||
+           !(span.r>=0.0 && span.r<=1.0 && span.g>=0.0 && span.g<=1.0 && span.b>=0.0 && span.b<=1.0)){
+            return m.Reject("Invalid diffuse material range");
+        }
+        end=span.end;i+=1;
+    }
+    if(end!=0 && end!=m.indices.Len()){return m.Reject("Incomplete diffuse material coverage");}
+    i=0;
     while(i<m.xyz.Len()){
-        if(!(Math.Abs(m.xyz.Get(i))<=10000.0)){return Reject(m,"Coordinate out of range");}
+        if(!(Math.Abs(m.xyz.Get(i))<=10000.0)){return m.Reject("Coordinate out of range");}
         i+=1;
     }
     var lx=10000.0;var ly=lx;var lz=lx;
@@ -37,21 +137,20 @@ pub fn Finish(m:Mesh)->bool{
     i=0;
     while(i<m.indices.Len()){
         let index=m.indices.Get(i);
-        if(index<0 || index>=n){return Reject(m,"Vertex index out of bounds");}
+        if(index<0 || index>=n){return m.Reject("Vertex index out of bounds");}
         let at=index*3;
         let x=m.xyz.Get(at);let y=m.xyz.Get(at+1);let z=m.xyz.Get(at+2);
         lx=Math.Min(lx,x);ly=Math.Min(ly,y);lz=Math.Min(lz,z);
         hx=Math.Max(hx,x);hy=Math.Max(hy,y);hz=Math.Max(hz,z);
         i+=1;
     }
-    m.cx=(lx+hx)*0.5;m.cy=(ly+hy)*0.5;m.cz=(lz+hz)*0.5;
-    m.dx=hx-lx;m.dy=hy-ly;m.dz=hz-lz;
+    m.Bounds(lx,ly,lz,hx,hy,hz);
     var extent=0.0;i=0;
     while(i<m.indices.Len()){
         let at=m.indices.Get(i)*3;
         let x=m.xyz.Get(at)-m.cx;let y=m.xyz.Get(at+1)-m.cy;let z=m.xyz.Get(at+2)-m.cz;
         extent=Math.Max(extent,x*x+y*y+z*z);i+=1;
     }
-    if(!(extent>1.0e-20)){return Reject(m,"Mesh has no spatial extent");}
-    m.radius=Math.Sqrt(extent);m.ok=true;return true;
+    if(!(extent>1.0e-20)){return m.Reject("Mesh has no spatial extent");}
+    return m.Ready(extent);
 }

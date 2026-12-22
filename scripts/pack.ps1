@@ -1,15 +1,11 @@
-#requires -Version 7.5
-# One fresh payload. Portable ZIP by default, per-user MSI only on request.
-# Each entry carries its own script:
-#   blackengine.exe         hub: platform matrix + deterministic 3D frame
-#   BlackEngine-Editor.exe  integrated native desktop editor
-#   pm/blackengine-PM.exe   independent production planner with offline HTML
-#   blackengine-studio.exe  interactive Windows editor (VM, Win32 FFI)
-#   blackengine-mario.exe   3D platformer sample
+#requires -Version 7.7
+# The portable ZIP and optional MSI share the verified Full desktop payload.
 [CmdletBinding()]
 param(
     [string]$Version = "",
     [switch]$Msi,
+    [switch]$WithDownloader,
+    [switch]$WithModel,
     [switch]$Plan
 )
 
@@ -23,7 +19,8 @@ if (-not $Version) {
 }
 
 . "$PSScriptRoot/windows-release.ps1"
-$release=Get-BeWindowsReleasePlan -Version $Version -Msi:$Msi
+$overrides=Get-BeWindowsAppOverrides $PSBoundParameters
+$release=Get-BeWindowsReleasePlan -Version $Version -Msi:$Msi @overrides
 if ($Plan) { $release | ConvertTo-Json -Depth 5 -Compress; return }
 if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
     throw 'Windows x64 release tooling requires a Windows x64 host.'
@@ -31,8 +28,8 @@ if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchite
 . "$root/tools/wang.ps1"
 . "$root/tools/resolve-gui.ps1"
 $selection=Get-BeWindowsPayload $release $root
-$inputs=$selection.inputs
-$entries=$selection.entries
+$apps=@{WithDownloader=$release.withDownloader;WithModel=$release.withModel}
+if ($Version -cne $release.release) { throw "Version mismatch: expected $Version, got $($release.release)" }
 $payload=$selection.files
 if ($Msi) {
     $candidate = Find-BeWixCompiler $root
@@ -54,59 +51,11 @@ try {
     $stage = Join-Path $run.FullName $pkgName
     New-Item -ItemType Directory -Force -Path $dist | Out-Null
     if ((Get-Item -LiteralPath (Join-Path $root "build") -ErrorAction SilentlyContinue).LinkType) { throw "Unsafe build directory" }
-    New-Item -ItemType Directory -Force -Path $stage | Out-Null
-
-    foreach ($e in $entries) {
-        $src = Join-Path $root $e.Src
-        $out = Join-Path $run.FullName $e.Out
-        # Only the interactive studio explicitly requests VM for its Win32 FFI.
-        # A native build error must never cause another entry to change backend.
-        $backend = $e.Backend ?? 'native'
-        "  $($e.Src) backend=$backend"
-        $build = Invoke-BeBuildBin -Wang $wang -Entry $src -OutDir $out -Root $root `
-            -ExtraArgs @('--backend', $backend, '--no-plugins') -TimeoutSeconds 600
-        $build.Lines | ForEach-Object { "  $_" }
-        $exe = $build.Exe
-        Copy-Item -LiteralPath $exe.FullName -Destination (Join-Path $stage $e.Exe)
-        "  built $($e.Exe)"
+    $result=& "$root/tools/desktop-distribution.ps1" -Action Stage -Profile Full -Target $release.target -Out $stage -WangExe $wang @apps | ConvertFrom-Json
+    if (!$result.ok -or $result.files -ne $payload.Count -or $result.launcher -cne $release.launcher) {
+        throw 'Staged desktop and Windows plans differ'
     }
-
-    # Bundle the editor that actually opens and builds 2D/3D projects. Only
-    # ship tracked engine inputs. Never harvest project folders or local builds.
-    & "$root/editor/build.ps1" -Wang $wang
-    Copy-Item -LiteralPath "$root/editor/dist/BlackEngine-Editor.exe" -Destination $stage
-    # PM ships with the authoring tools. Keep project reports, local workspaces
-    # and untracked skills out of the distribution.
-    & "$root/pm/build.ps1"
-    [void][IO.Directory]::CreateDirectory("$stage/pm")
-    foreach($leaf in 'blackengine-PM.exe','pm.html'){
-        $built=Get-Item -LiteralPath "$root/build/pm/$leaf"
-        if($built.PSIsContainer -or $built.LinkType){throw "Unexpected PM output $leaf"}
-        [IO.File]::Copy($built.FullName,"$stage/pm/$leaf")
-    }
-    $fonts=[IO.Directory]::CreateDirectory("$stage/fonts")
-    foreach ($family in 'Sans','Serif') {
-        foreach ($leaf in "Noto${family}SC-Regular.ttf","OFL-Noto${family}SC.txt") {
-            Copy-Item -LiteralPath "$root/editor/dist/fonts/$leaf" -Destination $fonts.FullName
-        }
-    }
-    foreach ($rel in $inputs) {
-        $src=Get-Item -LiteralPath "$root/$rel" -Force
-        if ($src.PSIsContainer -or $src.LinkType) { throw "Unexpected package input $rel" }
-        $folder=$src.Directory
-        while($folder.FullName -ne $root){
-            if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked input directory: $folder" }
-            $folder=$folder.Parent
-        }
-        $target=Join-Path $stage $rel
-        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
-        [IO.File]::Copy($src.FullName,$target)
-    }
-    Copy-Item -LiteralPath "$PSScriptRoot/studio.ps1" -Destination $stage
-
-    # Smoke only the freshly compiled version command. Neither format installs anything.
-    $hub=Invoke-BeProcess "$stage/blackengine.exe" @('--mode','version') 60
-    if ("$hub".Trim() -cne "blackengine $Version") { throw "Version mismatch: expected $Version, got $hub" }
+    Assert-BeDesktopTree (Get-BeDesktopPlan -Target $release.target -Profile Full @apps) $stage
     $target=Join-Path $root $release.artifact
     $leaf=Split-Path $target -Leaf
     $archive=Join-Path $run.FullName $leaf

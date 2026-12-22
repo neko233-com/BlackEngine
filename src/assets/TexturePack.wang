@@ -1,11 +1,12 @@
 // Offline KTX 1.0 compressed linear 2D textures. Opaque textures use
-// ASTC/ETC2/BC1/BC7; BC7 mode 6 and BC1 punchthrough preserve alpha with
-// alpha-weighted mips. A single packed byte buffer holds the output,
-// including every mip to 1x1.
+// ASTC/ETC2/BC1/BC7. BC1 keeps punchthrough transparency and all use
+// alpha-weighted mips. ETC2 switches to RGBA8_EAC 16-byte blocks when alpha
+// is present. A single packed byte buffer holds the output, including every
+// mip to 1x1.
 import "../core/TextureAstc.wang" as astc;
 import "../core/TextureEtc2.wang" as etc2;
-import "../core/TextureBc7.wang" as bc7;
 import "../core/TextureBc.wang" as bc1;
+import "../core/TextureBc7.wang" as bc7;
 @Version("1")
 
 pub class Packed {
@@ -13,33 +14,54 @@ pub class Packed {
     reason:string;
     levels:int64;
     data:bytes;
+
+    fn U32(at:int32,n:int64){
+        var value=n;
+        var i:int32=0;
+        while (i<4) {
+            let lane=value%256;
+            self.data[at+i]=lane as int32;
+            value=value/256;
+            i+=1;
+        }
+    }
+
+    fn Write(at:int32,block:List<int64>)->int32{
+        var j:int32=0;
+        while (j<block.Len()){
+            let value=block.Get(j);
+            self.data[at+j]=value as int32;
+            j+=1;
+        }
+        return at+j;
+    }
+
+    // Flat blocks already in the output remain valid for the whole mip.
+    fn Repeat(at:int32,source:int32,size:int32)->int32{
+        var j:int32=0;
+        while (j<size){
+            self.data[at+j]=self.data[source+j];
+            j+=1;
+        }
+        return at+j;
+    }
 }
 
 fn Failure(reason:string)->Packed{
     return new Packed{ok:false,reason:reason,levels:0,data:Bytes.New(0)};
 }
 
-fn U32(dst:bytes,at:int32,n:int64){
-    var value=n;
-    var i:int32=0;
-    while (i<4) {
-        let lane=value%256;
-        dst[at+i]=lane as int32;
-        value=value/256;
-        i+=1;
-    }
-}
-fn Header(dst:bytes,w:int64,h:int64,gl:int64,levels:int64){
+fn Header(dst:Packed,w:int64,h:int64,gl:int64,levels:int64){
     // KTX 11 identifier, little endian. Compressed textures set glType and
     // glFormat to 0, glTypeSize to 1. One face, no volume or array layers.
-    U32(dst,0,0x58544bab);U32(dst,4,0xbb313120);U32(dst,8,0x0a1a0a0d);
-    U32(dst,12,0x04030201);U32(dst,20,1);U32(dst,28,gl);
-    if (gl==0x9274) {U32(dst,32,0x1907);}else{U32(dst,32,0x1908);}
-    U32(dst,36,w);U32(dst,40,h);U32(dst,52,1);U32(dst,56,levels);
+    dst.U32(0,0x58544bab);dst.U32(4,0xbb313120);dst.U32(8,0x0a1a0a0d);
+    dst.U32(12,0x04030201);dst.U32(20,1);dst.U32(28,gl);
+    if (gl==0x9274) {dst.U32(32,0x1907);}else{dst.U32(32,0x1908);}
+    dst.U32(36,w);dst.U32(40,h);dst.U32(52,1);dst.U32(56,levels);
     // KTXorientation\0S=r,T=d\0 and two padding bytes.
-    U32(dst,60,28);U32(dst,64,22);
-    U32(dst,68,0x6f58544b);U32(dst,72,0x6e656972);U32(dst,76,0x69746174);
-    U32(dst,80,0x53006e6f);U32(dst,84,0x542c723d);U32(dst,88,0x643d);
+    dst.U32(60,28);dst.U32(64,22);
+    dst.U32(68,0x6f58544b);dst.U32(72,0x6e656972);dst.U32(76,0x69746174);
+    dst.U32(80,0x53006e6f);dst.U32(84,0x542c723d);dst.U32(88,0x643d);
 }
 
 fn NextSize(n:int64)->int64{
@@ -111,14 +133,15 @@ fn Encode(px:List<int64>,gl:int64)->List<int64>{
     return bc7.Bc7EncodeBlock(px);
 }
 
-fn Blocks(src:bytes,w:int64,h:int64,red:int32,gl:int64,dst:bytes,start:int32){
+fn Blocks(src:bytes,w:int64,h:int64,red:int32,gl:int64,dst:Packed,start:int32){
     let blue=2-red;
     let px:List<int64> = List.New();
     var at=start;
     var y:int64=0;
     // Avoid re-encoding runs of identical flat blocks, common on atlases.
     var cached:int64=-1;
-    var constant:List<int64> = List.New();
+    var cachedAt:int32=0;
+    var cachedSize:int32=0;
     while (y<h) {
         var x:int64=0;
         while (x<w) {
@@ -140,16 +163,12 @@ fn Blocks(src:bytes,w:int64,h:int64,red:int32,gl:int64,dst:bytes,start:int32){
                 }
                 dy+=1;
             }
-            var compressed=constant;
-            if (!flat || cached!=first) {
-                compressed=Encode(px,gl);
-                if (flat) {cached=first;constant=compressed;}
-            }
-            var j:int32=0;
-            while (j<compressed.Len()){
-                let value=compressed.Get(j);
-                dst[at]=value as int32;
-                at+=1;j+=1;
+            if (flat && cached==first) {
+                at=dst.Repeat(at,cachedAt,cachedSize);
+            } else {
+                let begin=at;
+                at=dst.Write(at,Encode(px,gl));
+                if (flat) {cached=first;cachedAt=begin;cachedSize=at-begin;}
             }
             x+=4;
         }
@@ -157,13 +176,21 @@ fn Blocks(src:bytes,w:int64,h:int64,red:int32,gl:int64,dst:bytes,start:int32){
     }
 }
 
-fn BlocksRgba(src:bytes,w:int64,h:int64,red:int32,format:string,dst:bytes,start:int32){
+fn EncodeRgba(px:List<int64>,gl:int64)->List<int64>{
+    if (gl==0x93b0) {return astc.AstcEncodeBlockRgba(px);}
+    if (gl==0x9278) {return etc2.Etc2EncodeBlockRgba(px);}
+    if (gl==0x83f1) {return bc1.EncodeBc1BlockRgba(px);}
+    return bc7.Bc7EncodeBlockRgba(px);
+}
+
+fn BlocksRgba(src:bytes,w:int64,h:int64,red:int32,gl:int64,dst:Packed,start:int32){
     let blue=2-red;
     let px:List<int64> = List.New();
     var at=start;
     var y:int64=0;
     var cached:int64=-1;
-    var constant:List<int64> = List.New();
+    var cachedAt:int32=0;
+    var cachedSize:int32=0;
     while (y<h) {
         var x:int64=0;
         while (x<w) {
@@ -185,17 +212,12 @@ fn BlocksRgba(src:bytes,w:int64,h:int64,red:int32,format:string,dst:bytes,start:
                 }
                 dy+=1;
             }
-            var compressed=constant;
-            if (!flat || cached!=first) {
-                if (format=="bc1") {compressed=bc1.EncodeBc1BlockRgba(px);}
-                else {compressed=bc7.Bc7EncodeBlockRgba(px);}
-                if (flat) {cached=first;constant=compressed;}
-            }
-            var j:int32=0;
-            while (j<compressed.Len()){
-                let value=compressed.Get(j);
-                dst[at]=value as int32;
-                at+=1;j+=1;
+            if (flat && cached==first) {
+                at=dst.Repeat(at,cachedAt,cachedSize);
+            } else {
+                let begin=at;
+                at=dst.Write(at,EncodeRgba(px,gl));
+                if (flat) {cached=first;cachedAt=begin;cachedSize=at-begin;}
             }
             x+=4;
         }
@@ -208,8 +230,8 @@ fn Pack(src:bytes,w:int64,h:int64,format:string,red:int32)->Packed{
     var block:int64=16;
     if (format=="astc") {gl=0x93b0;}
     else if (format=="bc7") {gl=0x8e8c;}
-    else if (format=="etc2") {gl=0x9274;block=8;}
     else if (format=="bc1") {gl=0x83f1;block=8;}
+    else if (format=="etc2") {gl=0x9274;block=8;}
     else {return Failure("unsupported_format");}
     if (w<1 || h<1 || w>8192 || h>8192) {return Failure("invalid_dimensions");}
     if (src.Len()!=w*h*4) {return Failure("invalid_length");}
@@ -219,10 +241,9 @@ fn Pack(src:bytes,w:int64,h:int64,format:string,red:int32)->Packed{
         if (src[alpha]!=255) {hasAlpha=true;}
         alpha+=4;
     }
-    // BC7 mode 6 carries independent RGBA endpoints; BC1 carries binary
-    // punchthrough alpha. ASTC/ETC2 encoders in this slice remain opaque-only
-    // and reject non-opaque input explicitly.
-    if (hasAlpha && format!="bc7" && format!="bc1") {return Failure("non_opaque_alpha");}
+    // ETC2 with alpha uses the RGBA8 EAC layout (16-byte blocks):
+    // 8-byte EAC alpha block followed by an 8-byte ETC2 colour block.
+    if (hasAlpha && format=="etc2") {gl=0x9278;block=16;}
 
     var width=w;var height=h;
     var levels:int64=1;
@@ -232,7 +253,7 @@ fn Pack(src:bytes,w:int64,h:int64,format:string,red:int32)->Packed{
         levels+=1;
         width=NextSize(width);height=NextSize(height);
     }
-    let out=Bytes.New(length as int32);
+    let out=new Packed{ok:true,reason:"",levels:levels,data:Bytes.New(length as int32)};
     Header(out,w,h,gl,levels);
     width=w;height=h;
     var pixels=src;
@@ -240,8 +261,8 @@ fn Pack(src:bytes,w:int64,h:int64,format:string,red:int32)->Packed{
     var at:int32=92;
     while (i<levels) {
         let size=LevelSize(width,height,block);
-        U32(out,at,size);
-        if ((format=="bc7" || format=="bc1") && hasAlpha) {BlocksRgba(pixels,width,height,red,format,out,at+4);}
+        out.U32(at,size);
+        if (hasAlpha) {BlocksRgba(pixels,width,height,red,gl,out,at+4);}
         else {Blocks(pixels,width,height,red,gl,out,at+4);}
         at+=4+(size as int32);
         i+=1;
@@ -250,7 +271,7 @@ fn Pack(src:bytes,w:int64,h:int64,format:string,red:int32)->Packed{
             width=NextSize(width);height=NextSize(height);
         }
     }
-    return new Packed{ok:true,reason:"",levels:levels,data:out};
+    return out;
 }
 
 pub fn PackRgba(src:bytes,w:int64,h:int64,format:string)->Packed{

@@ -12,7 +12,7 @@ import "Png.wang" as png;
 import fs;
 import png_compressed;
 
-import "PngDecode.wang" as pngdec;
+import "PngPalette.wang" as palette;
 @Version("1")
 
 // Balanced range concatenation: O(n log n) in the AOT string runtime and no
@@ -80,14 +80,9 @@ fn HexPair(v: int64) -> string {
 }
 
 // ---------------------------------------------------------------------------
-// PNG load (8-bit RGBA8 only)
-//
-// Decoding goes through the builtin `png_compressed.decode_rgba8` decoder,
-// which handles real zlib/DEFLATE IDAT streams and enforces byte, output and
-// work budgets. Restrictions inherited from that decoder:
-//   * bit depth 8, color type 6 (RGBA); RGB / gray / palette / 16-bit PNGs are
-//     rejected with `unsupported_format`;
-//   * no GPU upload, no gamma / color-profile handling.
+// Non-interlaced 8-bit PNG. Keep the stdlib RGBA path and its independent
+// byte, output and work budgets. Other supported color types use the CPU
+// compatibility reader. No GPU upload or color profile conversion.
 // On any failure the result is `ok = false` with a plain `error` code and an
 // empty pixel list; malformed input must not panic.
 
@@ -105,7 +100,22 @@ fn FailPng(error: string) -> PngImage {
     return new PngImage { ok: false, error: error, w: 0, h: 0, rgba: List.New() };
 }
 
-// Read `path` and decode an 8-bit RGBA8 PNG.
+fn Pixels(data:bytes,w:int64,h:int64,opaqueRgb:bool)->PngImage {
+    let rgba:List<int64> = List.New();
+    // File API expansion preserves stored RGB and ignores tRNS for RGB,
+    // even when the renderer uses a transparent color key on the same bytes.
+    var i:int32=0;
+    while(i<data.Len()){
+        rgba.Push(data[i] as int64);
+        rgba.Push(data[i+1] as int64);
+        rgba.Push(data[i+2] as int64);
+        if(opaqueRgb){rgba.Push(255);}else{rgba.Push(data[i+3] as int64);}
+        i+=4;
+    }
+    return new PngImage{ok:true,error:"",w:w,h:h,rgba:rgba};
+}
+
+// Read an 8-bit PNG and return straight RGBA8.
 //   max_bytes: cap on the accepted on-disk file size;
 //   max_output_bytes: cap on the decoded pixel buffer (RGBA bytes);
 //   max_work: budget of decode work units (container scan + filtering + inflate).
@@ -118,38 +128,34 @@ pub fn LoadPng(path: string, max_bytes: int64, max_output_bytes: int64, max_work
     if (max_bytes > 2147483647 || max_output_bytes > 2147483647) {
         return FailPng("invalid_limit");
     }
-    if (fs.exists(path) == false) {
-        return FailPng("file_missing");
+    let stat=Sys.FsStat(path,false);
+    let file=Json.Get(stat,"value");
+    if (!Json.AsBool(Json.Get(stat,"ok")) || !Json.AsBool(Json.Get(file,"is_file")) ||
+        Json.AsBool(Json.Get(file,"is_symlink"))) {return FailPng("file_missing");}
+    let size=Json.AsI64(Json.Get(file,"size"));
+    if (size<0 || size>max_bytes) {return FailPng("byte_limit");}
+    var data=Bytes.New(0);
+    if (size<=1048576) {
+        let read=fs.read_byte_buf_limited(path,size);
+        if (!read.ok){return FailPng("read_failed");}
+        data=read.data;
+    } else {
+        // The bounded desktop primitive currently supports up to 1 MiB.
+        data=fs.read_byte_buf(path);
     }
-    let data = fs.read_byte_buf(path);
-    if ((data.Len() as int64) > max_bytes) {
-        return FailPng("byte_limit");
-    }
+    if (data.Len()!=size){return FailPng("read_failed");}
     let dec = png_compressed.decode_rgba8(
         data, 0, data.Len(),
         max_bytes as int32, max_output_bytes as int32, max_work);
     if (dec.ok == false) {
         if (dec.code == "unsupported_format") {
-            let fb = pngdec.Decode(data, max_output_bytes, max_work);
-            if (fb.ok) {
-                return new PngImage { ok: true, error: "", w: fb.w, h: fb.h, rgba: fb.rgba };
-            }
+            let fb=palette.Decode(data,max_output_bytes,max_work);
+            if (fb.ok) {return Pixels(fb.data,fb.width,fb.height,data[25]==2);}
             return FailPng(fb.error);
         }
         return FailPng(dec.code);
     }
-    // bytes -> List<int64> by loop only: no List.Join / bulk conversion that
-    // the native AOT runtime does not implement.
-    var rgba: List<int64> = List.New();
-    var k: int32 = 0;
-    while (k < dec.data.Len()) {
-        rgba.Push(dec.data[k] as int64);
-        k += 1;
-    }
-    return new PngImage {
-        ok: true, error: "",
-        w: dec.width as int64, h: dec.height as int64, rgba: rgba,
-    };
+    return Pixels(dec.data,dec.width,dec.height,false);
 }
 
 // Image result of LoadPngImage. On failure `img` is a zero-sized empty Image.

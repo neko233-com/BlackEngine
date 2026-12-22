@@ -1,0 +1,340 @@
+// Compile once on graph edits or resize. Frame execution only visits the
+// retained schedule. A target is single-assignment. Use a new name per version.
+@Version("1")
+
+fn PixelBytes(format:string)->int64{
+    if(format=="r8"){return 1;}
+    if(format=="r16f" || format=="rg8"){return 2;}
+    if(format=="rgba8" || format=="srgb8a8" || format=="depth24" ||
+        format=="depth32f" || format=="rg16f" || format=="r32f"){return 4;}
+    if(format=="rgba16f" || format=="rg32f"){return 8;}
+    if(format=="rgba32f"){return 16;}
+    return 0;
+}
+fn Valid(name:string)->bool{
+    return name.Len()>0 && name.Len()<=120 && name.Trim()==name &&
+        !name.Contains("\n") && !name.Contains("\r") && !name.Contains("\t");
+}
+class Resource {
+    name:string;format:string;width:int32;height:int32;external:bool;output:bool;writer:int32;
+}
+class Node {
+    name:string;operation:string;sideEffect:bool;
+    reads:List<int32>;writes:List<int32>;parameters:List<float64>;
+}
+fn Includes(values:List<int32>,value:int32)->bool{
+    var i:int32=0;
+    while(i<values.Len()){if(values.Get(i)==value){return true;}i+=1;}
+    return false;
+}
+pub class Graph {
+    error:string;
+    nodes:List<Node>;resources:List<Resource>;
+    passes:Map<string,int32>;names:Map<string,int32>;
+    fn Reject(reason:string)->bool{if(self.error==""){self.error=reason;}return false;}
+    fn Add(name:string,format:string,w:int32,h:int32,external:bool)->bool{
+        if(self.error!=""){return false;}
+        if(self.resources.Len()>=256){return self.Reject("resource limit");}
+        if(!Valid(name) || self.names.Has(name)){return self.Reject("invalid or duplicate resource: "+name);}
+        if(w<1 || h<1 || w>16384 || h>16384 || PixelBytes(format)==0){
+            return self.Reject("invalid descriptor: "+name);
+        }
+        self.names.Set(name,self.resources.Len());
+        self.resources.Push(new Resource{name:name,format:format,width:w,height:h,
+            external:external,output:false,writer:-1});
+        return true;
+    }
+    pub fn Import(name:string,format:string,w:int32,h:int32)->bool{return self.Add(name,format,w,h,true);}
+    pub fn Target(name:string,format:string,w:int32,h:int32)->bool{return self.Add(name,format,w,h,false);}
+    pub fn Export(name:string)->bool{
+        if(self.error!=""){return false;}
+        if(!self.names.Has(name)){return self.Reject("unknown export: "+name);}
+        let r=self.resources.Get(self.names.Get(name));
+        if(r.external || r.output){return self.Reject("invalid export: "+name);}
+        r.output=true;return true;
+    }
+    pub fn Pass(name:string,sideEffect:bool)->bool{
+        if(self.error!=""){return false;}
+        if(self.nodes.Len()>=128){return self.Reject("pass limit");}
+        if(!Valid(name) || self.passes.Has(name)){return self.Reject("invalid or duplicate pass: "+name);}
+        self.passes.Set(name,self.nodes.Len());
+        self.nodes.Push(new Node{name:name,operation:name,sideEffect:sideEffect,reads:List.New(),writes:List.New(),parameters:List.New()});
+        return true;
+    }
+    pub fn Configure(name:string,operation:string,params:List<float64>)->bool{
+        if(self.error!=""){return false;}
+        if(!self.passes.Has(name) || !Valid(operation) || params.Len()>4){return self.Reject("invalid handler: "+name);}
+        let node=self.nodes.Get(self.passes.Get(name));
+        node.operation=operation;node.parameters.Clear();
+        var i:int32=0;
+        while(i<params.Len()){
+            let value=params.Get(i);
+            if(!(Math.Abs(value)<=1000000.0)){return self.Reject("parameter out of range: "+name);}
+            node.parameters.Push(value);i+=1;
+        }
+        return true;
+    }
+    fn Connect(pass:string,name:string,write:bool)->bool{
+        if(self.error!=""){return false;}
+        if(!self.passes.Has(pass)){return self.Reject("unknown pass: "+pass);}
+        if(!self.names.Has(name)){return self.Reject("unknown resource: "+name);}
+        let id=self.passes.Get(pass);let rid=self.names.Get(name);
+        let node=self.nodes.Get(id);let r=self.resources.Get(rid);
+        if(write){
+            if(r.external){return self.Reject("import is read-only: "+name);}
+            if(r.writer>=0){return self.Reject("multiple writers: "+name);}
+            if(Includes(node.reads,rid)){return self.Reject("read/write overlap: "+name);}
+            if(node.writes.Len()>=8){return self.Reject("attachment limit: "+pass);}
+            r.writer=id;node.writes.Push(rid);
+        }else{
+            if(r.writer==id){return self.Reject("read/write overlap: "+name);}
+            if(Includes(node.reads,rid)){return self.Reject("duplicate read: "+name);}
+            if(node.reads.Len()>=32){return self.Reject("read limit: "+pass);}
+            node.reads.Push(rid);
+        }
+        return true;
+    }
+    pub fn Write(pass:string,name:string)->bool{return self.Connect(pass,name,true);}
+    pub fn Read(pass:string,name:string)->bool{return self.Connect(pass,name,false);}
+}
+pub fn New()->Graph{
+    return new Graph{nodes:List.New(),resources:List.New(),passes:Map.New(),names:Map.New(),error:""};
+}
+
+class Lifetime {name:string;format:string;width:int32;height:int32;first:int32;last:int32;slot:int32;}
+class Surface {format:string;width:int32;height:int32;until:int32;}
+class Step {operation:string;parameters:List<float64>;reads:List<int32>;writes:List<int32>;}
+// An acquisition grants temporary use for this frame. Release may return a
+// handle to a pool or enqueue it for safe retirement after a completion fence.
+pub interface Renderer {
+    fn Acquire(slot:int32,format:string,w:int32,h:int32)->bool;
+    fn Pass(plan:Plan,index:int32)->bool;
+    fn Release(slot:int32);
+}
+pub class Plan {
+    ok:bool;error:string;order:List<string>;slotCount:int32;bytes:int64;
+    resources:List<Lifetime>;names:Map<string,int32>;pool:List<Surface>;steps:List<Step>;
+    executing:bool;executionError:string;
+    pub fn Execute(renderer:Renderer)->bool{
+        if(self.executing){return false;}
+        if(!self.ok){self.executionError=self.error;return false;}
+        self.executing=true;self.executionError="";
+        var acquired:int32=0;
+        while(acquired<self.slotCount){
+            let desc=self.pool.Get(acquired);
+            if(!renderer.Acquire(acquired,desc.format,desc.width,desc.height)){
+                self.executionError="acquire: "+ToString(acquired);break;
+            }
+            acquired+=1;
+        }
+        if(acquired==self.slotCount){
+            var index:int32=0;
+            while(index<self.order.Len()){
+                if(!renderer.Pass(self,index)){self.executionError="pass: "+self.order.Get(index);break;}
+                index+=1;
+            }
+        }
+        while(acquired>0){acquired-=1;renderer.Release(acquired);}
+        self.executing=false;
+        return self.executionError=="";
+    }
+    pub fn Physical(name:string)->int32{
+        if(!self.ok || !self.names.Has(name)){return -2;}
+        return self.resources.Get(self.names.Get(name)).slot;
+    }
+    pub fn AcceptsImport(name:string,format:string,w:int32,h:int32)->bool{
+        if(self.Physical(name)!= -1){return false;}
+        let resource=self.resources.Get(self.names.Get(name));
+        return resource.format==format && resource.width==w && resource.height==h;
+    }
+    pub fn Format(slot:int32)->string{
+        if(!self.ok || slot<0 || slot>=self.pool.Len()){return "";}
+        return self.pool.Get(slot).format;
+    }
+    pub fn Width(slot:int32)->int32{
+        if(!self.ok || slot<0 || slot>=self.pool.Len()){return 0;}
+        return self.pool.Get(slot).width;
+    }
+    pub fn Height(slot:int32)->int32{
+        if(!self.ok || slot<0 || slot>=self.pool.Len()){return 0;}
+        return self.pool.Get(slot).height;
+    }
+    pub fn Operation(index:int32)->string{
+        if(!self.ok || index<0 || index>=self.steps.Len()){return "";}
+        return self.steps.Get(index).operation;
+    }
+    pub fn ParameterCount(index:int32)->int32{
+        if(!self.ok || index<0 || index>=self.steps.Len()){return 0;}
+        return self.steps.Get(index).parameters.Len();
+    }
+    pub fn Parameter(index:int32,n:int32)->float64{
+        if(n<0 || n>=self.ParameterCount(index)){return 0.0;}
+        return self.steps.Get(index).parameters.Get(n);
+    }
+    pub fn Inputs(index:int32)->int32{
+        if(!self.ok || index<0 || index>=self.steps.Len()){return 0;}
+        return self.steps.Get(index).reads.Len();
+    }
+    pub fn Outputs(index:int32)->int32{
+        if(!self.ok || index<0 || index>=self.steps.Len()){return 0;}
+        return self.steps.Get(index).writes.Len();
+    }
+    pub fn ReadName(index:int32,port:int32)->string{
+        if(port<0 || port>=self.Inputs(index)){return "";}
+        return self.resources.Get(self.steps.Get(index).reads.Get(port)).name;
+    }
+    pub fn WriteName(index:int32,port:int32)->string{
+        if(port<0 || port>=self.Outputs(index)){return "";}
+        return self.resources.Get(self.steps.Get(index).writes.Get(port)).name;
+    }
+    pub fn ReadSlot(index:int32,port:int32)->int32{
+        if(port<0 || port>=self.Inputs(index)){return -2;}
+        return self.resources.Get(self.steps.Get(index).reads.Get(port)).slot;
+    }
+    pub fn WriteSlot(index:int32,port:int32)->int32{
+        if(port<0 || port>=self.Outputs(index)){return -2;}
+        return self.resources.Get(self.steps.Get(index).writes.Get(port)).slot;
+    }
+    fn Include(g:Graph,id:int32){
+        let row=g.nodes.Get(id);
+        let step=new Step{reads:List.New(),writes:List.New(),operation:row.operation,parameters:List.New()};
+        for k in 0..row.parameters.Len(){step.parameters.Push(row.parameters.Get(k as int32));}
+        let index=self.order.Len();
+        self.order.Push(row.name);
+        var j:int32=0;
+        while(j<row.reads.Len()){
+            let rid=row.reads.Get(j);
+            step.reads.Push(rid);
+            let r=self.resources.Get(rid);
+            if(r.first<0){r.first=index;}
+            r.last=index;j+=1;
+        }
+        j=0;
+        while(j<row.writes.Len()){
+            let rid=row.writes.Get(j);
+            step.writes.Push(rid);
+            let r=self.resources.Get(rid);
+            r.first=index;r.last=index;j+=1;
+        }
+        self.steps.Push(step);
+    }
+    fn Assign(g:Graph,budget:int64)->bool{
+        var i:int32=0;
+        while(i<self.steps.Len()){
+            let writes=self.steps.Get(i).writes;
+            var j:int32=0;
+            while(j<writes.Len()){
+                let id=writes.Get(j);
+                let r=g.resources.Get(id);let life=self.resources.Get(id);
+                if(r.output){life.last=self.steps.Len();}
+                var slot:int32=0;
+                while(slot<self.pool.Len()){
+                    let s=self.pool.Get(slot);
+                    if(s.until<life.first && s.format==r.format && s.width==r.width && s.height==r.height){break;}
+                    slot+=1;
+                }
+                if(slot==self.pool.Len()){
+                    let cost=PixelBytes(r.format)*(r.width as int64)*(r.height as int64);
+                    if(cost>budget-self.bytes){self.error="budget: "+r.name;return false;}
+                    self.pool.Push(new Surface{format:r.format,width:r.width,height:r.height,until:life.last});
+                    self.bytes+=cost;
+                }else{self.pool.Get(slot).until=life.last;}
+                life.slot=slot;j+=1;
+            }
+            i+=1;
+        }
+        self.slotCount=self.pool.Len();return true;
+    }
+}
+fn Blank(msg:string)->Plan{
+    return new Plan{ok:false,error:msg,order:List.New(),steps:List.New(),slotCount:0,bytes:0,executing:false,executionError:"",
+        resources:List.New(),names:Map.New(),pool:List.New()};
+}
+pub fn Compile(g:Graph,budget:int64)->Plan{
+    if(g.error!=""){return Blank(g.error);}
+    if(budget<0){return Blank("negative budget");}
+    let result=Blank("");
+    let used:List<bool> = List.New();
+    let sorted:List<int32> = List.New();
+    let emitted:List<bool> = List.New();
+    var i:int32=0;
+    while(i<g.nodes.Len()){
+        let p=g.nodes.Get(i);
+        used.Push(p.sideEffect);emitted.Push(false);
+        var j:int32=0;
+        while(j<p.reads.Len()){
+            let r=g.resources.Get(p.reads.Get(j));
+            if(!r.external && r.writer<0){return Blank("no writer: "+r.name);}
+            j+=1;
+        }
+        i+=1;
+    }
+    i=0;
+    while(i<g.resources.Len()){
+        let r=g.resources.Get(i);
+        if(r.output){
+            if(r.writer<0){return Blank("no writer: "+r.name);}
+            used.Set(r.writer,true);
+        }
+        var slot:int32= -2;if(r.external){slot= -1;}
+        result.names.Set(r.name,i);
+        result.resources.Push(new Lifetime{name:r.name,format:r.format,width:r.width,height:r.height,first:-1,last:-1,slot:slot});
+        i+=1;
+    }
+    // Stable registration order breaks ties. Check even disconnected cycles.
+    while(sorted.Len()<g.nodes.Len()){
+        var ready:int32= -1;
+        var blocked="";
+        i=0;
+        while(i<g.nodes.Len()){
+            if(!emitted.Get(i)){
+                let node=g.nodes.Get(i);
+                if(blocked==""){blocked=node.name;}
+                var j:int32=0;
+                while(j<node.reads.Len()){
+                    let source=g.resources.Get(node.reads.Get(j)).writer;
+                    if(source>=0 && !emitted.Get(source)){break;}
+                    j+=1;
+                }
+                if(j==node.reads.Len()){ready=i;break;}
+            }
+            i+=1;
+        }
+        if(ready<0){return Blank("cycle: "+blocked);}
+        emitted.Set(ready,true);sorted.Push(ready);
+    }
+    i=sorted.Len();
+    while(i>0){
+        i-=1;let id=sorted.Get(i);
+        if(used.Get(id)){
+            let reads=g.nodes.Get(id).reads;
+            var j:int32=0;
+            while(j<reads.Len()){
+                let producer=g.resources.Get(reads.Get(j)).writer;
+                if(producer>=0){used.Set(producer,true);}
+                j+=1;
+            }
+        }
+    }
+    i=0;
+    while(i<sorted.Len()){
+        let id=sorted.Get(i);
+        if(used.Get(id)){result.Include(g,id);}
+        i+=1;
+    }
+    if(result.order.Len()==0){return Blank("no output or side effect");}
+    if(!result.Assign(g,budget)){return Blank(result.error);}
+    result.ok=true;return result;
+}
+pub class Pipeline {
+    plan:Plan;generation:int64;error:string;
+    pub fn Apply(g:Graph,budget:int64)->bool{
+        if(self.plan.executing){self.error="busy";return false;}
+        let candidate=Compile(g,budget);
+        if(!candidate.ok){self.error=candidate.error;return false;}
+        self.plan=candidate;self.generation+=1;self.error="";return true;
+    }
+}
+pub fn NewPipeline()->Pipeline{
+    return new Pipeline{plan:Blank("no plan"),generation:0,error:""};
+}

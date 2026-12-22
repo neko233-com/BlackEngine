@@ -1,0 +1,121 @@
+// Host wiring: Player and Editor surfaces hold a transactional FontStore and
+// opt-in localized text layers; existing default frames stay unchanged until a
+// layer is added.
+import "../src/Player.wang" as player;
+import "../src/editor/Editor.wang" as editor;
+import "../src/ui/FontHotLoader.wang" as fonts;
+import "../src/core/Image.wang" as image;
+
+@Version("1")
+
+fn CountMagenta(img: image.Image) -> int64 {
+    var n: int64 = 0;
+    var i: int32 = 0;
+    while (i + 2 < img.rgb.Len()) {
+        let r = img.rgb.Get(i);
+        let g = img.rgb.Get(i + 1);
+        let b = img.rgb.Get(i + 2);
+        if (r > 180 && g < 90 && b > 180) { n += 1; }
+        i += 3;
+    }
+    return n;
+}
+
+fn OneKey(key: string) -> List<string> {
+    let keys: List<string> = List.New();
+    keys.Push(key);
+    return keys;
+}
+
+@Test
+fn PlayerHostLoadsFontsSwitchesLocaleAndHotReloadsTransactionally() {
+    let p = player.PlayerOpenSized(128, 96);
+    AssertEq(player.PlayerLocale(p), "en-us");
+    let r1 = player.PlayerLoadFont(p, "sans", "assets/fonts/NotoSansSC-Regular.ttf", 1);
+    Assert(r1.ok);
+    AssertEq(r1.revision, 1);
+    Assert(player.PlayerSetLocale(p, "zh_Hans_CN"));
+    AssertEq(player.PlayerLocale(p), "zh-hans-cn");
+    AssertEq(player.PlayerSetLocale(p, "bad locale!"), false);
+    AssertEq(player.PlayerLocale(p), "zh-hans-cn");
+    Assert(player.PlayerBindLocale(p, "zh-Hans-CN", OneKey("sans")));
+    AssertEq(fonts.FontStoreResolvedKey(player.PlayerFontStore(p), player.PlayerLocale(p), "中"), "sans");
+
+    let col = image.PackRgb(255, 0, 255);
+    AssertEq(player.PlayerAddText(p, "", 4, 4, 28, 120, col), -1);
+    AssertEq(player.PlayerAddText(p, "A", 4, 4, 2, 120, col), -1);
+    AssertEq(player.PlayerAddText(p, "A中 你好", 4, 4, 28, 120, col), 0);
+    AssertEq(player.PlayerTextCount(p), 1);
+
+    player.PlayerDraw(p, 0, 16014144);
+    let withText = image.FrameHash(p.frame);
+    let ink = CountMagenta(p.frame);
+    Assert(ink > 20);
+
+    // Bad newer revision keeps the old face and identical rendered frame.
+    let stale = player.PlayerLoadFont(p, "sans", "assets/fonts/NotoSansSC-Regular.ttf", 1);
+    Assert(!stale.ok);
+    AssertEq(stale.error, "stale_revision");
+    let missing = player.PlayerLoadFont(p, "sans", "assets/fonts/not-there.ttf", 2);
+    Assert(!missing.ok);
+    AssertEq(missing.error, "file_missing");
+    AssertEq(fonts.FontStoreRevision(player.PlayerFontStore(p), "sans"), 1);
+    player.PlayerDraw(p, 0, 16014144);
+    AssertEq(image.FrameHash(p.frame), withText);
+
+    // Clearing layers restores the original scene frame deterministically.
+    player.PlayerClearText(p);
+    AssertEq(player.PlayerTextCount(p), 0);
+    player.PlayerDraw(p, 0, 16014144);
+    let bare = image.FrameHash(p.frame);
+    Assert(bare != withText);
+    Assert(CountMagenta(p.frame) < ink);
+
+    // Default PlayerOpen path (no layers/fonts) still runs unchanged.
+    let q = player.PlayerOpen();
+    AssertEq(player.PlayerTextCount(q), 0);
+    AssertEq(player.PlayerDrawText(q), 0);
+}
+
+@Test
+fn EditorHostDrawsLocalizedOverlayAndReplacesFontOnNewerRevision() {
+    let st = editor.EditorNew(160, 120);
+    AssertEq(editor.EditorLocale(st), "en-us");
+    let r1 = editor.EditorLoadFont(st, "sans", "assets/fonts/NotoSansSC-Regular.ttf", 1);
+    Assert(r1.ok);
+    Assert(editor.EditorSetLocale(st, "zh_Hant_TW"));
+    AssertEq(editor.EditorLocale(st), "zh-hant-tw");
+    Assert(editor.EditorBindLocale(st, "zh-Hant-TW", OneKey("sans")));
+    AssertEq(fonts.FontStoreResolvedKey(editor.EditorFontStore(st), editor.EditorLocale(st), "中"), "sans");
+
+    let col = image.PackRgb(255, 0, 255);
+    AssertEq(editor.EditorAddText(st, "", 4, 4, 28, 0, col), -1);
+    AssertEq(editor.EditorAddText(st, "A", 4, 4, 10, -1, col), -1);
+    AssertEq(editor.EditorAddText(st, "A中", 6, 6, 28, 0, col), 0);
+    AssertEq(editor.EditorTextCount(st), 1);
+
+    let img = image.ImageNew(160, 96);
+    AssertEq(editor.EditorDrawTextLayers(st, img), 2);
+    let drawnHash = image.FrameHash(img);
+    let ink = CountMagenta(img);
+    Assert(ink > 20);
+
+    // Missing newer revision fails without replacing the active face.
+    let bad = editor.EditorLoadFont(st, "sans", "assets/fonts/not-there.ttf", 2);
+    Assert(!bad.ok);
+    AssertEq(bad.error, "file_missing");
+    AssertEq(fonts.FontStoreRevision(editor.EditorFontStore(st), "sans"), 1);
+    let img2 = image.ImageNew(160, 96);
+    AssertEq(editor.EditorDrawTextLayers(st, img2), 2);
+    AssertEq(image.FrameHash(img2), drawnHash);
+
+    // A valid higher revision replaces the face atomically.
+    let r2 = editor.EditorLoadFont(st, "sans", "assets/fonts/NotoSansSC-Regular.ttf", 2);
+    Assert(r2.ok);
+    AssertEq(r2.revision, 2);
+    AssertEq(fonts.FontStoreRevision(editor.EditorFontStore(st), "sans"), 2);
+    editor.EditorClearText(st);
+    let blank = image.ImageNew(160, 96);
+    AssertEq(editor.EditorDrawTextLayers(st, blank), 0);
+    AssertEq(CountMagenta(blank), 0);
+}

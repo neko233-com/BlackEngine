@@ -1,0 +1,293 @@
+import "../src/tools/OptionalPackages.wang" as packages;
+import fs;
+@Version("1")
+
+fn Empty()->List<string> {
+    let items:List<string> = List.New();
+    return items;
+}
+
+fn Names(raw:string)->List<string> {
+    let values=Empty();
+    let parts=raw.Split(",");
+    var i:int32=0;
+    while (i<parts.Len()) { values.Push(parts.Get(i)); i+=1; }
+    return values;
+}
+
+fn Good(r:json) {
+    AssertEq(Json.AsString(Json.Get(r,"error")),"");
+    Assert(Json.AsBool(Json.Get(r,"ok")));
+}
+
+fn Reject(r:json,reason:string) {
+    Assert(!Json.AsBool(Json.Get(r,"ok")));
+    AssertEq(Json.AsString(Json.Get(r,"error")),reason);
+}
+
+fn Rows(r:json)->json { return Json.Get(r,"packages"); }
+
+fn Row(r:json,alias:string)->json {
+    let a=Rows(r);
+    var i:int64=0;
+    while (i<Json.Len(a)) {
+        let row=Json.Get(a,"["+ToString(i)+"]");
+        if (Json.AsString(Json.Get(row,"alias"))==alias) { return row; }
+        i+=1;
+    }
+    Panic("missing package "+alias);
+    return Json.Object();
+}
+
+@Test
+fn PlanLocalPathsWithoutChangingTemplate() {
+    let project="templates/sources/demo3d";
+    let before=fs.read_text(project+"/wang.toml");
+    let names=Names("gltf,mmd,skinned_mesh,ui");
+    let r=packages.Inspect("plan",project,names,"");
+    Good(r);
+    Assert(!Json.AsBool(Json.Get(r,"lockVerified")));
+    AssertEq(Json.Len(Rows(r)),5);
+    AssertEq(Json.AsString(Json.Get(Row(r,"skinned_mesh"),"scope")),"engine-tree");
+    AssertEq(Json.AsString(Json.Get(Row(r,"gui"),"state")),"required");
+    AssertEq(Json.AsString(Json.Get(Row(r,"gui"),"tag")),"v0.4.0");
+    AssertEq(Json.AsString(Json.Get(Row(r,"gltf"),"cache")),"present");
+    AssertEq(Json.AsString(Json.Get(Row(r,"mmd"),"cache")),"present");
+    AssertEq(Json.AsString(Json.Get(Row(r,"ui"),"scope")),"path");
+    AssertEq(fs.read_text(project+"/wang.toml"),before);
+    Good(packages.Inspect("verify",project,Empty(),""));
+}
+
+@Test
+fn MatchBothGuiPinsAndRejectVersionCollision() {
+    let r=packages.Inspect("plan","packages/asset-library/examples/field-guide",Names("ui"),"");
+    Good(r);
+    Assert(Json.AsBool(Json.Get(r,"lockVerified")));
+    AssertEq(Json.AsString(Json.Get(Row(r,"gui"),"tag")),"v0.3.3");
+    AssertEq(Json.AsString(Json.Get(Row(r,"fx"),"cache")),"present");
+    let project="examples/ChronoArena";
+    let a=packages.Inspect("plan",project,Names("gui"),"");
+    Good(a);
+    Assert(Json.AsBool(Json.Get(a,"lockVerified")));
+    AssertEq(Json.AsString(Json.Get(Row(a,"gui"),"tag")),"v0.4.0");
+    Reject(packages.Inspect("plan",project,Names("fx"),""),"incompatible gui pins: fx");
+    Reject(packages.Inspect("plan","templates/sources/demo2d",Names("skinned_mesh,fx"),""),"incompatible gui pins: fx");
+}
+
+@Test
+fn OfficialGameplayPinsRequireSharedJsonOnlyOnce() {
+    let p="examples/optional-gameplay";
+    let r=packages.Inspect("plan",p,Names("input,tween"),"");
+    Good(r);
+    Assert(Json.AsBool(Json.Get(r,"lockVerified")));
+    AssertEq(Json.Len(Rows(r)),5);
+    AssertEq(Json.AsString(Json.Get(Row(r,"wjson"),"state")),"indirect");
+    Assert(Json.Has(Row(r,"input"),"warning"));
+    let a=packages.Inspect("plan","templates/sources/demo2d",Names("tween,camera"),"");
+    Good(a);
+    AssertEq(Json.Len(Rows(a)),3);
+    AssertEq(Json.AsString(Json.Get(Row(a,"wjson"),"state")),"required");
+    let absent=packages.Inspect("verify",p,Empty(),"");
+    Reject(absent,"outside_scope: camera");
+    Assert(Json.AsBool(Json.Get(absent,"lockVerified")) && !Json.AsBool(Json.Get(absent,"cacheVerified")));
+}
+
+@Test
+fn RejectWrongOriginCommitAndMissingTransitiveLock() {
+    let p="examples/optional-gameplay";
+    let text=fs.read_text(p+"/wang.toml");
+    let lock=fs.read_text(p+"/wang.lock");
+    let stale=lock.Replace("50bd0e57","51bd0e57");
+    Reject(packages.Review("verify",p,text,stale,Empty(),""),"lock mismatch: wjson");
+    Reject(packages.Review("verify",p,text.Replace("BlackEngine-Input","Other-Input"),lock,Empty(),""),"source or tag mismatch: input");
+    let rows=lock.Split("[[packages]]");
+    let missing=lock.Replace("[[packages]]"+rows.Get(2),"");
+    Reject(packages.Review("plan",p,text,missing,Names("wjson"),""),"missing lock: wjson");
+    Reject(packages.Review("verify",p,text,lock+"[[packages]]"+rows.Get(2),Empty(),""),"invalid or unsupported wang.lock");
+    Reject(packages.Review("verify",p,text,lock.Replace("selector = \"tag\"","selector = \"branch\""),Empty(),""),"lock mismatch: camera");
+}
+
+@Test
+fn RejectAmbiguousRequestsAndLocalSubstitution() {
+    let p="templates/sources/demo2d";
+    Reject(packages.Inspect("plan",p,Names("ui,ui"),""),"duplicate request: ui");
+    Reject(packages.Inspect("plan",p,Names("bogus"),""),"unknown package: bogus");
+    let bad=fs.read_text(p+"/wang.toml")+"\nui = \{ path = \"../../../packages/wang-mmd\" \}\n";
+    Reject(packages.Review("verify",p,bad,"",Empty(),""),"project path mismatch: ui");
+    Reject(packages.Review("plan",p,bad.Replace("packages/wang-mmd","../other-root"),"",Names("obj"),""),"project path mismatch: ui");
+    Reject(packages.Review("verify",p,bad+bad,"",Empty(),""),"invalid or unsupported wang.toml");
+    let r=packages.Inspect("list","",Empty(),"");
+    Good(r);
+    AssertEq(Json.Len(Rows(r)),41);
+}
+
+@Test
+fn PreviewLocalCatalogEntriesAndRequiredEngineFiles() {
+    let p="templates/sources/demo2d";
+    let r=packages.Inspect("plan",p,Names("action_timing,i18n,image_view,text_animation,vfx,vfx_render,video,aseprite,obj,tiled,asset_audit"),"");
+    Good(r);
+    Assert(Json.AsBool(Json.Get(r,"cacheVerified")));
+    AssertEq(Json.Len(Rows(r)),11);
+    AssertEq(Json.AsString(Json.Get(Row(r,"image_view"),"scope")),"engine-tree");
+    AssertEq(Json.AsString(Json.Get(Row(r,"video"),"scope")),"engine-tree");
+    AssertEq(Json.AsString(Json.Get(Row(r,"vfx_render"),"scope")),"engine-tree");
+    AssertEq(Json.AsString(Json.Get(Row(r,"vfx"),"scope")),"path");
+    AssertEq(Json.AsString(Json.Get(Row(r,"vfx"),"entry")),"src/Vfx.wang");
+    AssertEq(Json.AsString(Json.Get(Row(r,"obj"),"scope")),"path");
+    let text=fs.read_text(p+"/wang.toml")+"\n"+Json.AsString(Json.Get(r,"dependencyToml"));
+    Good(packages.Review("verify",p,text,Json.AsString(Json.Get(r,"lockCandidate")),Empty(),""));
+}
+
+@Test
+fn LocalPlanRoundTripsWithoutDuplicatingSectionOrAlias() {
+    let p="templates/sources/demo2d";
+    let plan=packages.Inspect("plan",p,Names("ui,mmd,emitter"),"");
+    Good(plan);
+    let delta=Json.AsString(Json.Get(plan,"dependencyToml"));
+    AssertEq(delta,"emitter = \{ path = \"../../../packages/player-emitter\" \}\n"+
+        "mmd = \{ path = \"../../../packages/wang-mmd\" \}\n"+
+        "ui = \{ path = \"../../../packages/ui-presets\" \}\n");
+    let lock=Json.AsString(Json.Get(plan,"lockCandidate"));
+    AssertEq(lock,"version = 2\n\n[[packages]]\nname = \"emitter\"\n\n[[packages]]\nname = \"mmd\"\n\n[[packages]]\nname = \"ui\"\n");
+    AssertEq(Json.Stringify(Json.Get(plan,"lockOrder")),r#"["emitter","mmd","ui"]"#);
+    let text=fs.read_text(p+"/wang.toml")+"\n"+delta;
+    Good(packages.Review("verify",p,text,lock,Empty(),""));
+    let again=packages.Review("plan",p,text,lock,Names("emitter,ui"),"");
+    Good(again);
+    AssertEq(Json.AsString(Json.Get(again,"dependencyToml")),"");
+    AssertEq(Json.AsString(Json.Get(again,"lockCandidate")),lock);
+}
+
+@Test
+fn MissingSectionSiblingAndAncestorPaths() {
+    let r=packages.Inspect("plan","packages/ui-presets",Names("mmd"),"");
+    Good(r);
+    AssertEq(Json.AsString(Json.Get(r,"dependencyToml")),"[dependencies]\nmmd = \{ path = \"../wang-mmd\" \}\n");
+    let a=packages.Review("plan","packages/asset-library/examples/field-guide",
+        fs.read_text("packages/ui-presets/wang.toml"),"",Names("lib"),"");
+    Good(a);
+    AssertEq(Json.AsString(Json.Get(a,"dependencyToml")),"[dependencies]\nlib = \{ path = \"../..\" \}\n");
+    let cycle=packages.Inspect("plan","packages/wang-mmd",Names("mmd"),"");
+    Reject(cycle,"self dependency: mmd");
+    Assert(!Json.Has(cycle,"dependencyToml") && !Json.Has(cycle,"lockCandidate"));
+    Reject(packages.Inspect("plan","../.outside-empty",Names("mmd"),""),"outside_scope: project");
+}
+
+@Test
+fn LockCandidatesMatchRealWangPinsAndDepthFirstOrder() {
+    let p="examples/optional-gameplay";
+    let original=fs.read_text(p+"/wang.lock").Replace("\r\n","\n");
+    let plan=packages.Inspect("plan","templates/sources/demo3d",Names("tween,input,camera,inventory"),"");
+    Good(plan);
+    AssertEq(Json.AsString(Json.Get(plan,"lockCandidate")),original);
+    AssertEq(Json.Stringify(Json.Get(plan,"lockOrder")),r#"["camera","wjson","input","inventory","tween"]"#);
+    let direct=packages.Inspect("plan",p,Names("wjson,input"),"");
+    Good(direct);
+    AssertEq(Json.AsString(Json.Get(direct,"dependencyToml")),
+        "wjson = \{ git = \"https://github.com/neko233-com/wang-json\", tag = \"v0.1.0\" \}\n");
+    AssertEq(Json.AsString(Json.Get(direct,"lockCandidate")),original);
+    let guide="packages/asset-library/examples/field-guide";
+    let fx=packages.Inspect("plan",guide,Names("fx"),"");
+    Good(fx);
+    AssertEq(Json.AsString(Json.Get(fx,"lockCandidate")),fs.read_text(guide+"/wang.lock").Replace("\r\n","\n"));
+    let arena="examples/ChronoArena";
+    let gui=packages.Inspect("plan",arena,Names("gui"),"");
+    Good(gui);
+    AssertEq(Json.AsString(Json.Get(gui,"lockCandidate")),fs.read_text(arena+"/wang.lock").Replace("\r\n","\n"));
+}
+
+@Test
+fn PlayerPathsOnlyIncludeReviewedLocalSources() {
+    let paths=packages.PlayerPaths();
+    AssertEq(paths.Len(),24);
+    AssertEq(paths.Get("action_timing"),"action-timing");
+    AssertEq(paths.Get("ui"),"ui-presets");
+    AssertEq(paths.Get("mmd"),"wang-mmd");
+    AssertEq(paths.Get("tiled"),"wang-tiled");
+    Assert(!paths.Has("image_view") && !paths.Has("emitter") && !paths.Has("skinned_mesh"));
+    Assert(!paths.Has("gui") && !paths.Has("fx") && !paths.Has("input"));
+    Assert(!paths.Has("ide_common") && !paths.Has("openidea") && !paths.Has("vscode"));
+    AssertEq(paths.Get("vfx_graph"),"BlackEngine-VFXGraph");
+    Assert(!paths.Has("vfx_render"));
+    AssertEq(paths.Get("vfx"),"vfx");
+    AssertEq(paths.Get("srp"),"BlackEngine-SRP");
+    AssertEq(paths.Get("apv"),"BlackEngine-APV");
+    AssertEq(paths.Get("live2d"),"BlackEngine-Live2D");
+    AssertEq(paths.Get("rendergraph"),"BlackEngine-RenderGraph");
+    AssertEq(paths.Get("occlusion"),"BlackEngine-Occlusion");
+    let aliases=Names("gltf,mmd,ui,lib,motion,action_timing,i18n,text_animation,aseprite,obj,tiled,asset_audit,dungeon2d,postfx,desktop_pet,vegetation,lipsync,occlusion,rendergraph,vfx,vfx_graph,live2d,apv,srp");
+    let plan=packages.Inspect("plan","templates/sources/demo3d",aliases,"");
+    Good(plan);
+    AssertEq(Json.Len(Rows(plan)),paths.Len());
+    var i:int32=0;
+    while (i<aliases.Len()) {
+        let alias=aliases.Get(i);
+        let row=Row(plan,alias);
+        AssertEq(Json.AsString(Json.Get(row,"source")),"packages/"+paths.Get(alias));
+        var leaf="";
+        if (alias=="srp") { leaf="rendergraph"; }
+        if (alias=="vfx_graph") { leaf="vfx"; }
+        AssertEq(Json.AsString(Json.Get(row,"requires")),leaf);
+        Assert(Json.AsString(Json.Get(row,"entry")).StartsWith("src/"));
+        i+=1;
+    }
+}
+
+@Test
+fn LocalSrpTransitiveOrderAndExactCase() {
+    let project="templates/sources/demo3d";
+    let plan=packages.Inspect("plan",project,Names("srp"),"");
+    Good(plan);
+    AssertEq(Json.AsString(Json.Get(Row(plan,"rendergraph"),"state")),"required");
+    let delta=Json.AsString(Json.Get(plan,"dependencyToml"));
+    Assert(delta.Contains("packages/BlackEngine-SRP") && !delta.Contains("rendergraph"));
+    let lock=Json.AsString(Json.Get(plan,"lockCandidate"));
+    AssertEq(lock,"version = 2\n\n[[packages]]\nname = \"srp\"\n\n[[packages]]\nname = \"rendergraph\"\n");
+    let text=fs.read_text(project+"/wang.toml")+"\n"+delta;
+    let ok=packages.Review("verify",project,text,lock,Empty(),"");
+    Good(ok);
+    AssertEq(Json.AsString(Json.Get(Row(ok,"rendergraph"),"state")),"indirect");
+    Reject(packages.Review("verify",project,text.Replace("BlackEngine-SRP","BlackEngine-Srp"),lock,Empty(),""),"project path mismatch: srp");
+    Reject(packages.Review("plan",project,text,lock.Replace("\n[[packages]]\nname = \"rendergraph\"\n",""),Names("rendergraph"),""),"missing lock: rendergraph");
+    let add=packages.Review("plan",project,text,lock,Names("rendergraph"),"");
+    Good(add);
+    Assert(Json.AsString(Json.Get(add,"dependencyToml")).Contains("packages/BlackEngine-RenderGraph"));
+    AssertEq(Json.Len(Json.Get(add,"lockOrder")),2);
+}
+
+@Test
+fn LocalIdeAndVfxGraphKeepTheirOwnScopes() {
+    let project="templates/sources/demo2d";
+    let plan=packages.Inspect("plan",project,Names("openidea,vscode,vfx_graph"),"");
+    Good(plan);
+    AssertEq(Json.Len(Rows(plan)),5);
+    AssertEq(Json.AsString(Json.Get(Row(plan,"ide_common"),"scope")),"tools");
+    AssertEq(Json.AsString(Json.Get(Row(plan,"openidea"),"requires")),"ide_common");
+    AssertEq(Json.AsString(Json.Get(Row(plan,"vfx_graph"),"scope")),"path");
+    AssertEq(Json.AsString(Json.Get(Row(plan,"vfx"),"state")),"required");
+    let text=fs.read_text(project+"/wang.toml")+"\n"+Json.AsString(Json.Get(plan,"dependencyToml"));
+    Good(packages.Review("verify",project,text,Json.AsString(Json.Get(plan,"lockCandidate")),Empty(),""));
+}
+
+@Test
+fn CatalogReportsPlayerEvidenceBoundaries() {
+    let plan=packages.Inspect("plan","templates/sources/demo3d",Names("srp,occlusion,apv,live2d,mmd,vfx_graph,desktop_pet,lipsync,vegetation,dungeon2d,postfx,ide_common"),"");
+    Good(plan);
+    let added=Names("srp,apv,live2d,vfx_graph");
+    var i:int32=0;
+    while (i<added.Len()) {
+        let row=Row(plan,added.Get(i));
+        Assert(Json.AsBool(Json.Get(row,"playerCandidate")));
+        AssertEq(Json.AsString(Json.Get(row,"playerBlock")),"");
+        i+=1;
+    }
+    AssertEq(Json.AsString(Json.Get(Row(plan,"rendergraph"),"playerBlock")),"");
+    Assert(Json.AsBool(Json.Get(Row(plan,"occlusion"),"playerCandidate")));
+    AssertEq(Json.AsString(Json.Get(Row(plan,"vfx"),"playerBlock")),"");
+    Assert(Json.AsBool(Json.Get(Row(plan,"vfx"),"playerCandidate")));
+    AssertEq(Json.AsString(Json.Get(Row(plan,"mmd"),"playerBlock")),"");
+    Assert(Json.AsBool(Json.Get(Row(plan,"mmd"),"playerCandidate")));
+    Assert(!Json.AsBool(Json.Get(Row(plan,"ide_common"),"playerCandidate")));
+    Assert(Json.AsBool(Json.Get(Row(plan,"postfx"),"playerCandidate")));
+    Assert(Json.AsBool(Json.Get(Row(plan,"dungeon2d"),"playerCandidate")));
+}

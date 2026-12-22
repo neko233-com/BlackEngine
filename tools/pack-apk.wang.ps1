@@ -3,7 +3,7 @@
 # live only in a fresh temporary directory; no web runtime participates.
 [CmdletBinding()]
 param(
-    [string]$Entry, [switch]$Game, [switch]$Sprites, [string]$BaseScene, [string]$BaseTexture, [string]$BaseAudio,
+    [string]$Entry, [string]$ModuleDirectory, [switch]$Game, [switch]$Sprites, [string]$BaseScene, [string]$BaseTexture, [string]$BaseAudio,
     [ValidatePattern('\A[A-Za-z0-9_-]+\z')][string]$Name = 'blackengine-game',
     [ValidatePattern('\A[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+\z')]
     [string]$Package = 'com.neko233.blackengine.game',
@@ -652,6 +652,17 @@ Java_com_blackengine_player_ParticleBatch_hash(JNIEnv*,jclass,jlong fx) {
         $record = $archive.CreateEntry('assets/player.identity.json', 'NoCompression').Open()
         try { $record.Write([Text.Encoding]::UTF8.GetBytes(($info | ConvertTo-Json -Compress))) }
         finally { $record.Dispose() }
+        if ($ModuleDirectory) {
+            if (!$Game -or $ComparisonEntry) { throw 'Module inventory requires one project player' }
+            $set=Read-BePlayerModules $ModuleDirectory 'android' $Package $VersionName $VersionCode
+            $expectedModules=$set.Manifest
+            foreach ($moduleLeaf in $set.Files.Keys) {
+                $path="assets/modules/$moduleLeaf"
+                if ($archive.GetEntry($path)) { throw "Duplicate player module file: $path" }
+                $content=$archive.CreateEntry($path,'NoCompression').Open()
+                try { $content.Write($set.Files[$moduleLeaf]) } finally { $content.Dispose() }
+            }
+        }
         if ($archive.GetEntry('assets/base.bemesh') -or $archive.GetEntry('assets/main.bemesh')) { throw 'Unexpected staged scene' }
         # Bundletool imports exactly these same APK assets into the base module.
         if ($archive.GetEntry('assets/post.vert') -or $archive.GetEntry('assets/post.frag')) { throw 'Unexpected staged post shaders' }
@@ -702,6 +713,7 @@ Java_com_blackengine_player_ParticleBatch_hash(JNIEnv*,jclass,jlong fx) {
         $final = Join-Path $output "$Name.aab"
         $partial = Join-Path $output ('.aab-' + [guid]::NewGuid().ToString('N'))
         try {
+            if ($ModuleDirectory) { Assert-BePublishedModules "$work/signed.aab" $expectedModules }
             [IO.File]::Copy("$work/signed.aab",$partial)
             Confirm-AndroidPost
             [IO.File]::Move($partial,$final,$true)
@@ -722,6 +734,7 @@ Java_com_blackengine_player_ParticleBatch_hash(JNIEnv*,jclass,jlong fx) {
     Invoke-Tool $java ($signer + 'sign' + $auth + @('--out',"$work/signed.apk","$work/aligned.apk"))
     Invoke-Tool $java ($signer + @('verify','--verbose',"$work/signed.apk"))
     Invoke-Tool "$bt/zipalign.exe" @('-c','-P','16','4',"$work/signed.apk")
+    if ($ModuleDirectory) { Assert-BePublishedModules "$work/signed.apk" $expectedModules }
     $final = Join-Path $OutDir "$Name.apk"
     if ($comparison) {
         $null=& "$PSScriptRoot/android/preview/output.ps1" -OutDir $OutDir

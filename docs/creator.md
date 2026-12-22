@@ -36,7 +36,7 @@ node web/verify-display.mjs dist/web build/portrait/web build/display
 
 - Windows 玩家按工作区等比缩小初始客户区，按实际客户区像素绘制，不放大验证专用的 320×180 读回。Web 按设计比例、可视区和 DPR 创建颜色与深度缓冲，受 GPU 上限与 8192 像素上限约束。
 - Android 和 iOS 使用方向配置和系统提供的原生绘制表面，不强制改变设备屏幕分辨率。设备档只模拟像素尺寸和方向，**不模拟操作系统、DPI、刘海、折痕、安全区或设备性能**。
-- [原生模板游戏](demo-player.md)是单独路径：原版 2D 像素画和 3D 软件光栅分别为 160×90、320×240；最近邻显示减少模糊但不会增加细节。不要将放大后的窗口等同于 1080p 内部渲染。
+- [原生模板游戏](demo-player.md)是单独路径：新建 2D 和 3D 工程的默认输出均为 1920×1080 横屏。2D 在目标画布重绘几何，3D 按 16:9 投影。保留用户指定的显示尺寸。游戏界面默认读取系统 UI 语言。
 
 设备表覆盖 2022–2026 年的 66 个手机和平板档位；年份按所选市场上市年，地区和型号之间可能不同。核对来源：[Apple 设备屏幕汇总](https://iosref.com/res)、[iPhone Pro](https://support.apple.com/en-euro/148590)、[iPad Pro](https://support.apple.com/en-ie/119891)、[Samsung 手机](https://www.samsung.com/uk/mobile-phone-buying-guide/best-phone-display/)、[S 系列](https://www.samsung.com/uk/mobile-phone-buying-guide/introducing-samsung-galaxy-s26/)、[Galaxy Tab](https://www.samsung.com/us/tablets/compare/)、[Xiaomi 15](https://www.mi.com/global/product/xiaomi-15/specs/)、[Xiaomi 17](https://www.mi.com/uk/product/xiaomi-17/specs/)、[Pad 7](https://www.mi.com/global/product/xiaomi-pad-7/specs/)、[Pad 8](https://www.mi.com/global/product/xiaomi-pad-8/specs/)。
 

@@ -84,7 +84,7 @@ $requiredFonts=@('fonts/NotoSansSC-Regular.ttf','fonts/NotoSerifSC-Regular.ttf',
 $requiredEmitter=@(
     'Sources/BlackEngine/packages/player-emitter/wang.toml'
     'Sources/BlackEngine/src/particles/PlayerEmitter.wang'
-    'Sources/BlackEngine/src/particles/Vfx.wang'
+    'Sources/BlackEngine/packages/vfx/src/Vfx.wang'
 )
 $requiredMotion=@(
     'Sources/BlackEngine/packages/damage-motion/wang.toml'
@@ -97,9 +97,34 @@ $requiredSpine=@(
     'Sources/BlackEngine/src/core/Image.wang'
     'Sources/BlackEngine/src/core/Png.wang'
 )
+$requiredInspectors=@(
+    'Sources/BlackEngine/packages/wang-mmd/src/Mmd.wang'
+    'Sources/BlackEngine/packages/wang-mmd/src/LegacyName.wang'
+    'Sources/BlackEngine/src/render/MmdSpace.wang'
+    'Sources/BlackEngine/src/render/MmdStatic.wang'
+    'Sources/BlackEngine/packages/wang-aseprite/src/lib.wang'
+    'Sources/BlackEngine/packages/wang-aseprite/src/Zlib.wang'
+    'Sources/BlackEngine/packages/BlackEngine-IDE-OpenIdea/src/Arguments.wang'
+    'Sources/BlackEngine/packages/BlackEngine-IDE-VSCode/src/Arguments.wang'
+    'Sources/BlackEngine/src/core/Deflate.wang'
+)
+$requiredMmdMotion=@(
+    'Sources/BlackEngine-Editor/src/MeshMmdMotion.wang'
+    'Sources/BlackEngine/src/render/MmdSkin.wang'
+    'Sources/BlackEngine/src/render/MmdMotion.wang'
+    'Sources/BlackEngine/packages/wang-mmd/src/Vmd.wang'
+    'Sources/BlackEngine/packages/wang-mmd/src/Cp932.wang'
+    'Sources/BlackEngine/packages/wang-gltf/src/lib.wang'
+    'Sources/BlackEngine/packages/wang-gltf/src/SkinnedAsset.wang'
+    'Sources/BlackEngine/packages/wang-gltf/src/SkinPose.wang'
+)
+$requiredMeshPng=@(
+    'Sources/BlackEngine/src/core/PngDecode.wang'
+    'Sources/BlackEngine/packages/asset-library/src/Gzip.wang'
+)
 $toolbarRoot='Sources/BlackEngine-Editor/examples/Editor'
 $toolbarFiles=@("$toolbarRoot/wang.toml","$toolbarRoot/ToolbarApi.wang","$toolbarRoot/Toolbar.wang","$toolbarRoot/Commands/Report.wang")
-foreach ($asset in ($requiredFonts + $requiredEmitter + $requiredSpine + $requiredMotion + $toolbarFiles)) {No-Link (Join-Path $dest $asset)}
+foreach ($asset in ($requiredFonts + $requiredEmitter + $requiredSpine + $requiredMotion + $requiredInspectors + $requiredMmdMotion + $requiredMeshPng + $toolbarFiles)) {No-Link (Join-Path $dest $asset)}
 $report=[ordered]@{product=$product;version=$version;exe=$exe;shortcut=$link;arguments=$expected;verified=$false}
 if ($DryRun) {$report | ConvertTo-Json;return}
 if (!$VerifyOnly) {
@@ -128,6 +153,7 @@ $digests=[Collections.Generic.List[string]]::new()
 $known=@{}
 foreach ($entry in $manifest.files) {
     if ($entry.path -cnotin $requiredFonts -and $entry.path -cnotin $requiredEmitter -and $entry.path -cnotin $requiredMotion -and $entry.path -cnotin $requiredSpine -and $entry.path -cnotin $toolbarFiles -and
+        $entry.path -cnotin $requiredInspectors -and $entry.path -cnotin $requiredMmdMotion -and $entry.path -cnotin $requiredMeshPng -and
         $entry.path -cnotmatch '\A(?:BlackEngine-Editor\.exe|Sources/(?:BlackEngine-Editor|wang-gui)/(?:wang\.toml|src/[a-zA-Z0-9_-]+\.wang))\z') {throw 'Invalid manifest path'}
     $path=Join-Path $dest $entry.path
     No-Link $path
@@ -155,6 +181,26 @@ if ($known.ContainsKey('Sources/BlackEngine-Editor/src/RigPreview.wang') -or @($
 if ($known.ContainsKey('Sources/BlackEngine-Editor/src/DamagePreview.wang') -or @($requiredMotion | Where-Object { $known.ContainsKey($_) }).Count) {
     foreach ($name in $requiredMotion) {
         if (!$known.ContainsKey($name)) { throw "Missing installed damage animation source: $name" }
+    }
+}
+# Earlier releases predate MMD. New inspector sources must arrive together.
+$meshUnit='Sources/BlackEngine-Editor/src/MeshMmd.wang'
+$hasMotion=@($requiredMmdMotion | Where-Object { $known.ContainsKey($_) }).Count
+if ($hasMotion -and $hasMotion -ne $requiredMmdMotion.Count) { throw 'Incomplete MMD animation inspector sources' }
+if ($hasMotion -or $known.ContainsKey($meshUnit) -or @($requiredInspectors | Where-Object { $known.ContainsKey($_) }).Count) {
+    foreach ($name in ($requiredInspectors + $meshUnit + 'Sources/BlackEngine-Editor/src/Models.wang' + 'Sources/BlackEngine-Editor/src/Importer.wang' + 'Sources/BlackEngine/src/core/Png.wang')) {
+        if (!$known.ContainsKey($name)) { throw "Missing installed inspector source: $name" }
+    }
+}
+# Older mesh inspectors did not import the texture decoder.
+$meshData='Sources/BlackEngine-Editor/src/MeshData.wang'
+$meshPngCount=@($requiredMeshPng | Where-Object { $known.ContainsKey($_) }).Count
+$usesMeshPng=$known.ContainsKey($meshData) -and
+    (Select-String -LiteralPath (Join-Path $dest $meshData) -CaseSensitive -Quiet -Pattern '^\s*import\s+"[^"]*/PngDecode\.wang"')
+if ($meshPngCount -or $usesMeshPng) {
+    if ($meshPngCount -ne $requiredMeshPng.Count -or !$usesMeshPng -or
+        !(Select-String -LiteralPath (Join-Path $dest $meshData) -CaseSensitive -SimpleMatch -Quiet -Pattern 'import "../../BlackEngine/src/core/PngDecode.wang"')) {
+        throw 'Incomplete mesh texture inspector sources'
     }
 }
 # Earlier 0.1.0 releases did not ship this example. Never accept a partial copy.

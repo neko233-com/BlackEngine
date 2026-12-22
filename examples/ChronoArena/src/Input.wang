@@ -1,0 +1,246 @@
+// Foreground-only game controls. Poll once per rendered frame, Consume once
+// after each fixed tick. Synthetic and window samples share the action map.
+import gui;
+import "../../input/AppKitFocus.wang" as focus;
+import "../../../src/input/Actions.wang" as actions;
+import "ActionBindings.wang" as bindings;
+
+@Version("1")
+
+// UI edges are available even when gameplay is suspended.
+let PARRY_KEY: int32 = 5;
+let FLASH_KEY: int32 = 6;
+let QUIT_KEY: int32 = 7;
+
+class Key {
+    token: string;
+    physical: int64;
+    virtualKey: int64;
+}
+
+class Edge {
+    action:string;
+    samples:List<int64>;
+
+    fn Ready(ordinal:int64) -> bool {
+        return self.samples.Len()>0 && self.samples.Get(0)==ordinal;
+    }
+
+    fn Consume(ordinal:int64) {
+        if (self.Ready(ordinal)) { self.samples.Remove(0); }
+    }
+}
+
+class Direction {
+    x: int64;
+    z: int64;
+}
+
+pub class Controls {
+    dx: int64;
+    dz: int64;
+    attack: bool;
+    dodge: bool;
+    slow: bool;
+    field: bool;
+    parry: bool;
+    reset: bool;
+    flash: bool;
+    quit: bool;
+    focused: bool;
+    map: actions.ActionMap;
+    bindings: List<Key>;
+    edges:List<Edge>;
+    capture:int64;
+    oldest:int64;
+    sample: List<string>;
+    heldX: int64;
+    heldZ: int64;
+    dodges: List<Direction>;
+    mac: focus.MacInput;
+    profile: bool;
+    focusEnd: int64;
+    keysEnd: int64;
+
+    fn Bind(token:string) {
+        var physical:int64=49;
+        var virtualKey:int64=32;
+        if (token=="ESC") { physical=53; virtualKey=27; }
+        else if (token!="SPACE") {
+            // ANSI positions on the AppKit keyboard, including the unused
+            // punctuation and number positions. Only poll bound keys.
+            let index="ASDFHGZXCV.BQWERYT.............OU.IP.LJ.K....NM".IndexOf(token);
+            physical=index as int64;
+            let letter="ABCDEFGHIJKLMNOPQRSTUVWXYZ".IndexOf(token);
+            Assert(physical>=0 && letter>=0);
+            virtualKey=65+(letter as int64);
+        }
+        self.bindings.Push(new Key { token:token,physical:physical,virtualKey:virtualKey });
+    }
+
+    fn Add(action:string) {
+        self.edges.Push(new Edge { action:action,samples:List.New() });
+    }
+
+    fn Publish() {
+        // Session sets a positive capture ordinal. Direct one-tick tapes
+        // use ordinal zero, so simultaneous actions remain simultaneous.
+        self.oldest=0;
+        var i:int32=0;
+        while (i<FLASH_KEY) {
+            let pending=self.edges.Get(i).samples;
+            if (pending.Len()>0 && (self.oldest==0 || pending.Get(0)<self.oldest)) {
+                self.oldest=pending.Get(0);
+            }
+            i+=1;
+        }
+        self.attack=self.edges.Get(0).Ready(self.oldest);
+        self.dodge=self.edges.Get(1).Ready(self.oldest);
+        self.slow=self.edges.Get(2).Ready(self.oldest);
+        self.field=self.edges.Get(3).Ready(self.oldest);
+        self.reset=self.edges.Get(4).Ready(self.oldest);
+        self.parry=self.edges.Get(PARRY_KEY).Ready(self.oldest);
+        self.flash=self.edges.Get(FLASH_KEY).Ready(0);
+        self.quit=self.edges.Get(QUIT_KEY).Ready(0);
+        self.dx = self.heldX;
+        self.dz = self.heldZ;
+        // A buffered dodge must retain the direction at the instant of the
+        // press. On the following tick, movement resumes from the latest sample.
+        if (self.dodge) {
+            let direction = self.dodges.Get(0);
+            self.dx = direction.x;
+            self.dz = direction.z;
+        }
+    }
+
+    pub fn Accept(keys: List<string>, waitingPad: bool) {
+        actions.MapUpdate(self.map, keys);
+        self.heldX = 0;
+        self.heldZ = 0;
+        if (actions.MapHeld(self.map, "MoveLeft")) { self.heldX -= 1; }
+        if (actions.MapHeld(self.map, "MoveRight")) { self.heldX += 1; }
+        if (actions.MapHeld(self.map, "MoveUp")) { self.heldZ -= 1; }
+        if (actions.MapHeld(self.map, "MoveDown")) { self.heldZ += 1; }
+        // Reacquiring focus establishes a baseline. A held action must be
+        // released and pressed again before it can affect the simulation.
+        if (self.focused) {
+            // Keep Escape usable while waiting for a controller. Baseline
+            // other keys without erasing edges from the disconnect frame.
+            var i: int32 = 0;
+            if (waitingPad) { i=QUIT_KEY; }
+            while (i <= QUIT_KEY) {
+                let edge=self.edges.Get(i);
+                if (actions.MapPressed(self.map,edge.action)) {
+                    var ordinal=self.capture;
+                    if (i>=FLASH_KEY) { ordinal=0; }
+                    edge.samples.Push(ordinal);
+                }
+                i += 1;
+            }
+            if (!waitingPad && actions.MapPressed(self.map, "Dodge")) {
+                self.dodges.Push(new Direction { x: self.heldX, z: self.heldZ });
+            }
+        }
+        self.focused = true;
+        self.capture=0;
+        self.Publish();
+    }
+
+    pub fn Read(v: gui.Ui, waitingPad: bool) {
+        if (!self.mac.CanRead(v)) { self.Blur(); return; }
+        if (self.profile) { self.focusEnd=gui.micros(); }
+        self.sample.Clear();
+        var i: int32 = 0;
+        while (i < self.bindings.Len()) {
+            let binding = self.bindings.Get(i);
+            // Only the bound controls are queried, and only for this
+            // application's key window. Keep a fast keyDown between samples.
+            if (v.key == binding.virtualKey || self.mac.Held(binding.physical)) {
+                self.sample.Push(binding.token);
+            }
+            i += 1;
+        }
+        if (self.profile) { self.keysEnd=gui.micros(); }
+        self.Accept(self.sample,waitingPad);
+    }
+
+    fn ConsumeTick() {
+        if (self.dodge) { self.dodges.Remove(0); }
+        var i: int32 = 0;
+        while (i <= QUIT_KEY) {
+            var ordinal=self.oldest;
+            if (i>=FLASH_KEY) { ordinal=0; }
+            self.edges.Get(i).Consume(ordinal);
+            i += 1;
+        }
+        self.Publish();
+    }
+
+    // Menu/UI commands do not share the gameplay FIFO. In a mixed tick
+    // an older controller edge must not replay a keyboard toggle.
+    pub fn ConsumeUi() {
+        self.edges.Get(FLASH_KEY).Consume(0);
+        self.edges.Get(QUIT_KEY).Consume(0);
+        self.Publish();
+    }
+
+    // A defensive tap must not fire after an indefinite device pause.
+    // Keep the held baseline so a fresh press requires a release.
+    pub fn ClearParry() {
+        self.edges.Get(PARRY_KEY).samples.Clear();
+        self.Publish();
+    }
+
+    pub fn PendingReset() -> bool {
+        return self.edges.Get(4).samples.Len()>0;
+    }
+
+    fn Blur() {
+        actions.MapReset(self.map);
+        self.heldX = 0;
+        self.heldZ = 0;
+        self.dodges.Clear();
+        self.focused = false;
+        self.sample.Clear();
+        var i: int32 = 0;
+        while (i <= QUIT_KEY) {
+            self.edges.Get(i).samples.Clear();
+            i += 1;
+        }
+        self.Publish();
+    }
+}
+
+pub fn New() -> Controls {
+    return Mapped(bindings.Defaults(),false);
+}
+
+pub fn Mapped(profile:bindings.Profile,gamepad:bool) -> Controls {
+    Assert(profile.ok);
+    var map=profile.Keyboard();
+    if (gamepad) { map=profile.Gamepad(); }
+    let c = new Controls {
+        dx: 0, dz: 0, attack: false, dodge: false, slow: false, field: false, parry: false,
+        reset: false, flash: false, quit: false, focused: true,
+        map:map, bindings:List.New(), sample:List.New(),edges:List.New(),capture:0,oldest:0,
+        heldX: 0, heldZ: 0, dodges: List.New(),
+        mac: focus.New(), profile:false, focusEnd:0, keysEnd:0
+    };
+    c.Add("Attack"); c.Add("Dodge"); c.Add("Slow"); c.Add("Field");
+    c.Add("Reset"); c.Add("Parry"); c.Add("Flash"); c.Add("Quit");
+    if (!gamepad) {
+        var i:int32=0;
+        while (i<c.map.actions.Len()) {
+            c.Bind(profile.Key(c.map.actions.Get(i).name));
+            i+=1;
+        }
+    }
+    return c;
+}
+
+pub fn Poll(c: Controls, v: gui.Ui) { c.Read(v,false); }
+pub fn Feed(c: Controls, keys: List<string>) { c.Accept(keys,false); }
+pub fn Consume(c: Controls) { c.ConsumeTick(); }
+
+// No hooks or owned OS handles. Objective-C selectors and the app are borrowed.
+pub fn Release(c: Controls) { c.Blur(); }

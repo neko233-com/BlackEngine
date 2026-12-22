@@ -4,10 +4,17 @@ param(
     [Parameter(Mandatory)][ValidateSet('list','verify','import')][string]$Action,
     [Parameter(Mandatory)][string]$Package,
     [string]$Group,
-    [string]$Project
+    [string]$Project,
+    [string]$ExpectedIndexSha256,
+    [switch]$RequireGuid
 )
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
+$checkIndex=$PSBoundParameters.ContainsKey('ExpectedIndexSha256')
+if($checkIndex){
+    if($Action -ne 'import'){throw 'ExpectedIndexSha256 is only valid for import'}
+    if($ExpectedIndexSha256 -cnotmatch '\A[0-9a-f]{64}\z'){throw 'ExpectedIndexSha256 must be 64 lowercase hexadecimal characters'}
+}
 
 function Assert-LibraryId($Value) {
     if($Value -isnot [string] -or $Value -cnotmatch '\A[a-z][a-z0-9_-]{0,63}\z' -or
@@ -80,9 +87,8 @@ function Read-LibraryGuidMap([string]$Assets){
             if($entry.Name.EndsWith('~',[StringComparison]::Ordinal)){continue}
             if($entry.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Linked asset metadata path'}
             $rel=[IO.Path]::GetRelativePath($Assets,$entry.FullName).Replace('\','/')
-            if($rel.Length -gt 240){throw 'Asset metadata path too long'}
+            if ($rel.Length -gt 4089 -or $entry.Name.Length -gt 255) { throw 'Asset metadata path too long' } # assets/ + relative <= 4096 UTF-16 units
             if($entry.PSIsContainer){
-                if($rel.Length -gt 200){throw 'Asset metadata path too deep'}
                 $stack.Push($entry.FullName);continue
             }
             if(!$entry.Name.EndsWith('.meta',[StringComparison]::Ordinal)){continue}
@@ -138,12 +144,15 @@ if($rows -isnot [array] -or !$rows.Count -or $rows.Count -gt 65536){throw 'Expec
 $entries=[Collections.Generic.SortedDictionary[string,string]]::new([StringComparer]::Ordinal)
 $objects=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
 $sources=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
-$types='png','jpg','jpeg','webp','bmp','ogg','wav','flac','mp3','glb','betex'
+$types='png','jpg','jpeg','webp','bmp','ogg','wav','flac','mp3','glb','betex','asset'
 [long]$bytes=0
 foreach($row in $rows){
     if($row -isnot [Collections.IDictionary] -or $row.Count -ne 3 -or $row['sha256'] -isnot [string] -or
        $row.sha256 -cnotmatch '\A[0-9a-f]{64}\z' -or $row['file'] -isnot [string]){throw 'Invalid asset entry'}
     Assert-LibraryId $row['id']
+    if($RequireGuid -and !$row.file.StartsWith('guid:',[StringComparison]::Ordinal)){
+        throw "Missing GUID reference: $($row.id)"
+    }
     $resolved=Resolve-LibraryAssetFile $assets $row.file
     $ext=[IO.Path]::GetExtension($resolved).TrimStart('.').ToLowerInvariant()
     if($ext -cnotin $types){throw "Unsupported asset type: $ext"}
@@ -184,6 +193,11 @@ try {
     $data=[Text.StringBuilder]::new()
     [void]$data.Append("$prefix$version`n")
     foreach($entry in $entries.GetEnumerator()){[void]$data.Append("$($entry.Key)`t$($entry.Value)`n")}
+    if($checkIndex){
+        # Match the BOM-free UTF-8 bytes written by File.WriteAllText below.
+        $digest=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($data.ToString())))
+        if($digest -cne $ExpectedIndexSha256){throw "WAL1 index SHA-256 mismatch for $name/$Group, expected $ExpectedIndexSha256, got $digest"}
+    }
     foreach($pair in $objects.GetEnumerator()){
         $key=$pair.Key
         $hash=$key.Substring(0,64)

@@ -17,7 +17,7 @@ int be_initialize(void) { return main(0, (char **)0); }
 // Single render thread. Slots: persistent view; two complete snapshots;
 // scratch. Never transfer a reference from scratch into another slot.
 static void *slots[4];
-static fs_size_t sizes[4] = {16<<20, 2<<20, 2<<20, 16<<20};
+static fs_size_t sizes[4] = {512<<20, 2<<20, 2<<20, 128<<20};
 static int selected=-1;
 int be_begin(int i) {
     if (selected>=0 && fs_arena!=slots[selected]) return 0;
@@ -59,14 +59,12 @@ extern "C" {
     Handle wang_m0__initial();
     Handle wang_m0__tick(Handle,int64_t,int64_t,int64_t,int64_t);
     Handle wang_m0__view(int64_t);
-    Handle wang_m0__pixels(Handle,Handle);
+    int64_t wang_m0__pixels(Handle,Handle,void*,int64_t);
     int64_t wang_m0__mode(Handle);
     int64_t wang_m0__option(Handle,int64_t);
     int64_t wang_m0__pilot(Handle);
     int64_t wang_m0__score(Handle);
     double wang_m0__position(Handle);
-    int64_t wang_list_len(Handle);
-    int64_t wang_list_get(Handle,int64_t);
 }
 static void require(bool ok,const char* what) {
     if (!ok) throw std::runtime_error(what);
@@ -74,7 +72,7 @@ static void require(bool ok,const char* what) {
 static void scope(int slot) {
     require(be_begin(slot)!=0,"Wang snapshot exceeded its allocation budget");
 }
-constexpr int W=gameKind==2 ? 160 : 320, H=gameKind==2 ? 90 : 240;
+constexpr int W=1920, H=1080;
 
 struct Surface {
     HDC dc{};
@@ -152,17 +150,11 @@ struct Player {
     }
     void render() {
         scope(3);
-        const Handle rgb=wang_m0__pixels(state,views[style]);
-        require(rgb && wang_list_len(rgb)==3*W*H,"Unexpected Wang RGB size");
+        GdiFlush();
+        require(wang_m0__pixels(state,views[style],src.bits,W*H)==W*H,"Unexpected Wang RGB size");
         mode=int(wang_m0__mode(state)); points=wang_m0__score(state);
         for (int j=0;j<3;++j) choices[j]=wang_m0__option(state,j);
         renderBytes=std::max(renderBytes,be_bytes());
-        GdiFlush();
-        for (int p=0;p<W*H;++p) {
-            int at=p*3;
-            src.bits[p]=(DWORD(wang_list_get(rgb,at))<<16) |
-                        (DWORD(wang_list_get(rgb,at+1))<<8) | DWORD(wang_list_get(rgb,at+2));
-        }
     }
 };
 static const wchar_t* upgrade(int64_t i) {

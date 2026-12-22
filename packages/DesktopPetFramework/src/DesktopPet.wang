@@ -1,0 +1,228 @@
+// Screen coordinates are logical desktop points, top-left origin, Y down.
+// The host owns all event capture and reads the clock outside this module.
+@Version("1")
+
+fn Bound(x:int64, lo:int64, hi:int64)->int64 {
+    if(x<lo){return lo;}
+    if(x>hi){return hi;}
+    return x;
+}
+
+fn Position(x:int64)->bool { return x>= -1048576 && x<=1048576; }
+
+pub class Area {
+    id:string; x:int64; y:int64; w:int64; h:int64;
+}
+
+pub class Screens {
+    items:List<Area>;
+
+    pub fn Clear(){self.items.Clear();}
+
+    pub fn Add(id:string,x:int64,y:int64,w:int64,h:int64)->bool {
+        if(self.items.Len()>=32 || id=="" || id.Len()>128 || !Position(x) || !Position(y) ||
+           w<100 || h<100 || w>65536 || h>65536 ||
+           !Position(x+w-1) || !Position(y+h-1) || self.Find(id)>=0){return false;}
+        self.items.Push(new Area{id:id,x:x,y:y,w:w,h:h});
+        return true;
+    }
+
+    pub fn Find(id:string)->int32 {
+        var i:int32=0;
+        while(i<self.items.Len()){
+            if(self.items.Get(i).id==id){return i;}
+            i+=1;
+        }
+        return -1;
+    }
+
+    // Equal distances prefer the first enumerated display. Work areas can
+    // have negative origins, gaps, or overlap on mirrored displays.
+    fn Nearest(px:int64,py:int64)->int32 {
+        var best:int32= -1;
+        var distance:int64=0;
+        var i:int32=0;
+        while(i<self.items.Len()){
+            let a=self.items.Get(i);
+            let dx=px-Bound(px,a.x,a.x+a.w-1);
+            let dy=py-Bound(py,a.y,a.y+a.h-1);
+            let d=dx*dx+dy*dy;
+            if(best<0 || d<distance){best=i;distance=d;}
+            i+=1;
+        }
+        return best;
+    }
+}
+
+pub fn Displays()->Screens {return new Screens{items:List.New()};}
+
+// Phase and pose are functions of tick. The renderer and hit testing share
+// the same logical 200 by 200 coordinate system and bob displacement.
+fn Triangle(t:int64,period:int64)->int64 {
+    let phase=t%period;
+    if(phase<period/2){return phase;}
+    return period-phase;
+}
+
+pub class Pet {
+    screen:string; x:int64; y:int64; size:int64; scale:int64;
+    tick:int64; mode:string; direction:int64; taps:int64; dropped:int64;
+    phase:int64; waveUntil:int64; paused:bool;
+    held:bool; moved:bool; grabX:int64; grabY:int64; downX:int64; downY:int64;
+
+    fn Place(area:Area,x:int64,y:int64,scale:int64){
+        self.screen=area.id;
+        self.scale=scale;
+        self.size=Bound(scale*2,100,Math.Imin(area.w,area.h));
+        self.x=Bound(x,area.x,area.x+area.w-self.size);
+        self.y=Bound(y,area.y,area.y+area.h-self.size);
+    }
+
+    pub fn Restore(s:Screens,id:string,x:int64,y:int64,scale:int64)->bool {
+        if(!Position(x) || !Position(y) || scale<50 || scale>200){return false;}
+        var i=s.Find(id);
+        if(i<0){i=s.Nearest(x+scale,y+scale);}
+        if(i<0){return false;}
+        self.Cancel();
+        self.Place(s.items.Get(i),x,y,scale);
+        return true;
+    }
+
+    pub fn Reconcile(s:Screens)->bool {
+        // A periodic refresh must not steal an in-progress drag. Only
+        // re-anchor when the screen vanishes or no longer fits this pet.
+        let i=s.Find(self.screen);
+        if(i>=0){
+            let a=s.items.Get(i);
+            if(self.x>=a.x && self.y>=a.y && self.x+self.size<=a.x+a.w &&
+               self.y+self.size<=a.y+a.h && self.size==Math.Imin(self.scale*2,Math.Imin(a.w,a.h))){
+                return true;
+            }
+        }
+        return self.Restore(s,self.screen,self.x,self.y,self.scale);
+    }
+
+    pub fn SetScale(s:Screens,percent:int64)->bool {
+        if(self.held || percent<50 || percent>200){return false;}
+        let i=s.Find(self.screen);
+        if(i<0){return false;}
+        let area=s.items.Get(i);
+        let next=Math.Imin(percent*2,Math.Imin(area.w,area.h));
+        self.Place(area,self.x+(self.size-next)/2,self.y+self.size-next,percent);
+        return true;
+    }
+
+    pub fn Bob()->int64 {
+        if(self.held){return 0;}
+        if(self.mode=="wave"){return 0-Triangle(self.tick,24);}
+        if(self.mode=="walk"){return 0-Triangle(self.tick,12);}
+        return 0-Triangle(self.tick,96)/12;
+    }
+
+    pub fn Hit(px:int64,py:int64)->bool {
+        if(self.screen=="" || px<self.x || px>=self.x+self.size ||
+           py<self.y || py>=self.y+self.size){return false;}
+        let u=(px-self.x)*200/self.size-100;
+        let v=(py-self.y)*200/self.size-self.Bob();
+        // Face, body, and two ear triangles. The tail and floating sparkles
+        // stay decorative so small distant details never steal a click.
+        if(InEllipse(u,v-89,65,52) || InEllipse(u,v-140,48,41)){return true;}
+        var side=u;
+        if(side<0){side=0-side;}
+        return v>=18 && v<=76 && side>=55-(v-18)*4/5 && side<=55+(v-18)/7;
+    }
+
+    pub fn PassThrough(px:int64,py:int64)->bool {
+        return !self.held && !self.Hit(px,py);
+    }
+
+    pub fn CaptureRequired()->bool{return self.held;}
+
+    pub fn Down(px:int64,py:int64)->bool {
+        if(self.held || !self.Hit(px,py)){return false;}
+        self.held=true;
+        self.moved=false;
+        self.downX=px;self.downY=py;
+        self.grabX=px-self.x;self.grabY=py-self.y;
+        self.mode="drag";
+        return true;
+    }
+
+    pub fn Move(s:Screens,px:int64,py:int64)->bool {
+        if(!self.held || !Position(px) || !Position(py)){return false;}
+        let i=s.Nearest(px,py);
+        if(i<0){return false;}
+        let dx=px-self.downX;let dy=py-self.downY;
+        if(dx*dx+dy*dy>=16){self.moved=true;}
+        if(self.moved){self.Place(s.items.Get(i),px-self.grabX,py-self.grabY,self.scale);}
+        return true;
+    }
+
+    pub fn Up(s:Screens,px:int64,py:int64)->bool {
+        if(!self.Move(s,px,py)){self.Cancel();return false;}
+        let tap=!self.moved;
+        self.Cancel();
+        if(tap){
+            self.taps+=1;
+            self.waveUntil=self.tick+72;
+            self.mode="wave";
+        }
+        return true;
+    }
+
+    pub fn Cancel(){
+        if(self.held){self.mode="idle";}
+        self.held=false;self.moved=false;
+    }
+
+    pub fn Pause(on:bool){
+        self.paused=on;
+        self.phase=0;
+        self.Cancel();
+    }
+
+    pub fn Step(s:Screens){
+        if(self.paused){return;}
+        let i=s.Find(self.screen);
+        if(i<0){return;}
+        self.tick+=1;
+        if(self.held){return;}
+        if(self.tick<self.waveUntil){self.mode="wave";return;}
+        let cycle=self.tick%480;
+        if(cycle<120 || cycle>=390){self.mode="idle";return;}
+        self.mode="walk";
+        let area=s.items.Get(i);
+        let right=area.x+area.w-self.size;
+        if(self.x<=area.x){self.direction=1;}
+        if(self.x>=right){self.direction= -1;}
+        self.x=Bound(self.x+self.direction,area.x,right);
+    }
+
+    // Accumulate elapsed microseconds exactly at 60 Hz. After a stall,
+    // consume at most eight ticks, retaining the fractional remainder.
+    pub fn Advance(s:Screens,elapsedUs:int64)->int64 {
+        if(self.paused || elapsedUs<=0 || s.Find(self.screen)<0){return 0;}
+        let bounded=Bound(elapsedUs,0,60000000);
+        let whole=(elapsedUs-bounded)/1000000;
+        self.phase+=(bounded+(elapsedUs-bounded)%1000000)*60;
+        let due=self.phase/1000000;
+        self.phase%=1000000;
+        let count=Math.Imin(due,8);
+        self.dropped+=whole*60+due-count;
+        var i:int64=0;
+        while(i<count){self.Step(s);i+=1;}
+        return count;
+    }
+}
+
+fn InEllipse(x:int64,y:int64,rx:int64,ry:int64)->bool {
+    return x*x*ry*ry+y*y*rx*rx<=rx*rx*ry*ry;
+}
+
+pub fn New()->Pet {
+    return new Pet{
+        screen:"",x:0,y:0,size:200,scale:100,tick:0,mode:"idle",direction:1,
+        taps:0,dropped:0,phase:0,waveUntil:0,paused:false,
+        held:false,moved:false,grabX:0,grabY:0,downX:0,downY:0
+    };
+}

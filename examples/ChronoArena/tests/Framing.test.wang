@@ -1,0 +1,118 @@
+import "../src/Framing.wang" as framing;
+import "../src/Replay.wang" as replay;
+import "../src/Input.wang" as input;
+import "../src/Combat.wang" as game;
+import "../../../src/render/FixedTick.wang" as fixed;
+@Version("1")
+
+fn Sample(shot: framing.Shot,prior: game.State,state: game.State,alpha: int64) {
+    let x=framing.Metres(prior.x,state.x,alpha);
+    let z=framing.Metres(prior.z,state.z,alpha);
+    let ex=framing.Metres(prior.ex,state.ex,alpha);
+    let ez=framing.Metres(prior.ez,state.ez,alpha);
+    let matrix=framing.Pair(x,z,ex,ez,shot.hero.w/shot.hero.h);
+    shot.Measure(matrix,prior,state,alpha);
+}
+
+// Pixel-space regression tolerance for this 1280x720 tape, not a speed
+// limit for other aspect ratios or presentation cadences.
+fn Pixel(actual: float64,expected: float64) {
+    Assert(Math.Abs(actual-expected)<0.01);
+}
+
+@Test
+fn CancelTapeAtSixtyFramesPerSecond() {
+    let controls=input.New();
+    let tape=replay.New();
+    let audit=replay.NewAudit();
+    let shot=framing.New(1280,720);
+    let turn=framing.New(1280,720);
+    let evade=framing.New(1280,720);
+    let tick=fixed.DtFromFps(120);
+    let clock=fixed.StepperNew(tick,8);
+    var state=game.New();
+    var prior=game.New();
+    while (state.tick<replay.CANCEL_TICKS) {
+        let interval=fixed.StepperAdvance(clock,fixed.DtFromFps(60),tick);
+        Assert(interval.Ok && interval.Steps==2 && !interval.Overflow);
+        var i: int64=0;
+        while (i<interval.Steps) {
+            tape.FeedCancel(controls,state.tick);
+            let next=game.Step(state,controls.dx,controls.dz,controls.attack,controls.dodge,controls.slow,controls.field);
+            input.Consume(controls);
+            audit.Observe(state,next);
+            prior=state;
+            state=next;
+            i+=1;
+        }
+        let turns=shot.turns;
+        Sample(shot,prior,state,interval.Alpha);
+        if (shot.turns>turns) { Sample(turn,prior,state,interval.Alpha); }
+        if (state.dodge>0) { Sample(evade,prior,state,interval.Alpha); }
+    }
+    audit.Verify(state);
+    input.Release(controls);
+    Io.Println(shot.Summary());
+    Io.Println("turn "+turn.Summary());
+    Io.Println("evade "+evade.Summary());
+    Assert(shot.Valid() && shot.frames==240 && shot.dodgeFrames==32 && shot.turns==1);
+    Assert(turn.Valid() && turn.frames==1 && evade.Valid() && evade.frames==32);
+    Pixel(shot.hero.left,254.11); Pixel(shot.hero.right,800.60);
+    Pixel(shot.hero.top,219.66); Pixel(shot.hero.bottom,479.96);
+    Pixel(shot.target.left,503.61); Pixel(shot.target.right,1043.94);
+    Pixel(shot.target.top,163.77); Pixel(shot.target.bottom,479.96);
+    Pixel(shot.hero.peak,9.8551);
+    Pixel(shot.target.peak,9.5233);
+    Pixel(shot.anchor.peak,10.5487);
+    Pixel(turn.hero.left,574.92); Pixel(turn.target.right,739.66);
+    Pixel(evade.hero.left,445.89); Pixel(evade.target.right,854.63);
+    Pixel(evade.anchor.peak,7.1219);
+}
+
+@Test
+fn FacingFlipDoesNotRetargetOrMoveTheCamera() {
+    let shot=framing.New(960,720);
+    let s=game.New();
+    Sample(shot,s,s,0);
+    s.faceX= -1000;
+    s.efaceX=1000;
+    Sample(shot,s,s,0);
+    AssertEq(shot.turns,1);
+    AssertEq(shot.hero.peak,0.0);
+    AssertEq(shot.anchor.peak,0.0);
+    let dodge=game.Step(s,0,1,false,true,false,false);
+    Assert(dodge.dodge>0);
+    Sample(shot,s,dodge,fixed.AlphaScale()/2);
+    Assert(shot.Valid() && shot.dodgeFrames==1);
+    Assert(shot.hero.peak>0.0 && shot.anchor.peak>0.0);
+}
+
+@Test
+fn RejectClippedOrHudCoveredBodies() {
+    let s=game.New();
+    let clipped=framing.New(1280,720);
+    Assert(!clipped.Valid());
+    let vp=framing.Project(0.0,0.0,16.0/9.0,1.0);
+    // Zero clip W cannot be projected. A later good frame cannot hide it.
+    vp.m.Set(3,0.0); vp.m.Set(7,0.0); vp.m.Set(11,0.0); vp.m.Set(15,0.0);
+    clipped.Measure(vp,s,s,0);
+    Sample(clipped,s,s,0);
+    Assert(!clipped.Valid() && clipped.hero.rejected>0);
+    let tiny=framing.New(256,144);
+    Sample(tiny,s,s,0);
+    Assert(!tiny.Valid() && tiny.hero.rejected==0);
+}
+
+@Test
+fn RejectNonFiniteMatrixEntries() {
+    let s=game.New();
+    let vp=framing.Project(0.0,0.0,16.0/9.0,1.0);
+    let invalid=framing.New(1280,720);
+    vp.m.Set(12,Math.Float64FromBits(0x7ff8_0000_0000_0000));
+    invalid.Measure(vp,s,s,0);
+    Assert(!invalid.Valid() && invalid.anchor.rejected==1);
+    vp.m.Set(12,0.0);
+    vp.m.Set(15,Math.Float64FromBits(0x7ff0_0000_0000_0000));
+    invalid.Measure(vp,s,s,0);
+    Assert(!invalid.Valid() && invalid.anchor.rejected==2);
+}

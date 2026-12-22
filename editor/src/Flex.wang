@@ -19,47 +19,288 @@ pub class Item {
     // Scratch. The first item of each line also stores its exclusive end.
     slot:int32; nextVisible:int32; base:int64; extent:int64; breadth:int64; endIndex:int32; lineSize:int64;
 }
+// Attached items remain observable by their creator as layout changes.
+class Attachment { item:Rc<Item>; }
 pub class Box {
+    attached:List<Attachment>;
     items:List<Item>; direction:string; wrap:bool; wrapReverse:bool;
     justify:string; align:string; content:string;
     gap:int64; lineGap:int64; top:int64; right:int64; bottom:int64; left:int64;
     lines:int32; tracks:int64; overflowMain:int64; overflowCross:int64; error:string;
+    pub fn Padding(top:int64,right:int64,bottom:int64,left:int64){
+        self.top=top;self.right=right;self.bottom=bottom;self.left=left;
+    }
+    fn Fail(reason:string)->bool{self.error=reason;return false;}
+    pub fn Add(t:Item)->bool{
+        if(t.slot!=-1 || t.id=="" || t.id.Len()>128 || self.items.Len()>=256){
+            return Fail(self,"Invalid item, item already attached or container full");
+        }
+        var i:int32=0;
+        while(i<self.items.Len()){
+            if(self.items.Get(i).id==t.id){return Fail(self,"Duplicate item id");}
+            i+=1;
+        }
+        let pin=new Attachment{item:Rc.New(t)};
+        self.attached.Push(pin);
+        let item=pin.item.Get();
+        item.slot=i;
+        self.items.Push(item);
+        self.error="";
+        return true;
+    }
+    fn Measure(first:int32,main:int64,lineGap:int64)->int64{
+        var natural:int64=0;
+        var start=first;
+        while(start<self.items.Len()){
+            let line=self.items.Get(start);
+            var used:int64=0;
+            var tallest:int64=0;
+            // Carry subpixel percentages across the line. Two 50% items must
+            // share an odd width without wrapping the second onto a new line.
+            var fraction:int64=5000;
+            var i=start;
+            while(i<self.items.Len()){
+                let t=self.items.Get(i);
+                t.base=t.basis;
+                if(t.basisPoints>=0){
+                    let exact=t.basisPoints*main+fraction;
+                    t.base=exact/10000;
+                    fraction=exact%10000;
+                }
+                t.extent=Clamp(t.base,t.minMain,t.maxMain);
+                if(i>start){
+                    if(self.wrap && used+self.gap+t.extent>main){break;}
+                    used+=self.gap;
+                }
+                used+=t.extent;
+                t.breadth=Clamp(t.cross,t.minCross,t.maxCross);
+                tallest=Math.Imax(tallest,t.breadth);
+                t.line=self.lines;
+                i=t.nextVisible;
+            }
+            line.endIndex=i;
+            line.lineSize=tallest;
+            if(self.lines>0){natural+=lineGap;}
+            natural+=tallest;
+            self.lines+=1;
+            start=i;
+        }
+        return natural;
+    }
+    fn PositionLine(start:int32,main:int64,cross:int64,origin:int64,size:int64,x:int64,y:int64){
+        let endIndex=self.items.Get(start).endIndex;
+        var count:int64=0;
+        var margins:int64=0;
+        var free=main;
+        var i=start;
+        while(i<endIndex){
+            let t=self.items.Get(i);
+            free-=t.extent;
+            if(t.autoStart){margins+=1;}
+            if(t.autoEnd){margins+=1;}
+            count+=1;
+            i=t.nextVisible;
+        }
+        free-=(count-1)*self.gap;
+        free=Distribute(self,start,endIndex,free);
+        self.overflowMain=Math.Imax(self.overflowMain,0-free);
+        let reverse=self.direction=="row-reverse" || self.direction=="column-reverse";
+        let row=self.direction=="row" || self.direction=="row-reverse";
+        var cursor:int64=0;
+        var before:int64=0;
+        var index:int64=0;
+        i=start;
+        while(i<endIndex){
+            let t=self.items.Get(i);
+            // Flex first. Positive space left over is consumed by auto margins
+            // before justification. Cumulative shares keep odd remainders exact.
+            var a=cursor;
+            if(margins>0 && free>0){
+                if(t.autoStart){before+=1;}
+                a+=free*before/margins;
+                if(t.autoEnd){before+=1;}
+            }else{a+=Offset(self.justify,index,count,free);}
+            if(reverse){a=main-a-t.extent;}
+            var align=t.alignSelf;
+            if(align=="auto"){align=self.align;}
+            if(align=="stretch" && t.cross==-1){t.breadth=Clamp(size,t.minCross,t.maxCross);}
+            var c=origin+Offset(align,0,1,size-t.breadth);
+            if(self.wrap && self.wrapReverse){c=cross-c-t.breadth;}
+            if(row){t.x=x+a;t.y=y+c;t.w=t.extent;t.h=t.breadth;}
+            else{t.x=x+c;t.y=y+a;t.w=t.breadth;t.h=t.extent;}
+            cursor+=t.extent+self.gap;
+            index+=1;
+            i=t.nextVisible;
+        }
+    }
+    pub fn Layout(x:int64,y:int64,w:int64,h:int64)->bool{
+        if(!Valid(self,x,y,w,h)){return false;}
+        self.error="";self.lines=0;self.tracks=0;self.overflowMain=0;self.overflowCross=0;
+        let first=Prepare(self);
+        if(first==self.items.Len()){return true;}
+        var main=Math.Imax(0,w-self.left-self.right);
+        var cross=Math.Imax(0,h-self.top-self.bottom);
+        if(self.direction=="column" || self.direction=="column-reverse"){
+            let width=main;main=cross;cross=width;
+        }
+        var lineGap=self.lineGap;
+        if(lineGap==-1){lineGap=self.gap;}
+        let natural=Measure(self,first,main,lineGap);
+        let extra=Math.Imax(0,cross-natural);
+        self.overflowCross=Math.Imax(0,natural-cross);
+        var origin:int64=0;
+        var start=first;
+        while(start<self.items.Len()){
+            let line=self.items.Get(start);
+            var size=line.lineSize;
+            var shift:int64=0;
+            if(!self.wrap){size=cross;}
+            else if(self.content=="stretch"){
+                size+=extra*(line.line+1)/self.lines-extra*line.line/self.lines;
+            }else{shift=Offset(self.content,line.line,self.lines,extra);}
+            PositionLine(self,start,main,cross,origin+shift,size,x+self.left,y+self.top);
+            origin+=size+lineGap;
+            start=line.endIndex;
+        }
+        return true;
+    }
+    pub fn AdminLayout(x:int64,y:int64,w:int64,h:int64,columns:int64,columnGap:int64,rowGap:int64,pad:int64)->bool{
+        if(!Valid(self,x,y,w,h)){return false;}
+        if(self.direction!="row" || self.items.Len()!=4 || columns<0 || columns>12 || w<176 ||
+            !Length(columnGap) || !Length(rowGap) || !Length(pad)){return Fail(self,"Invalid dashboard bounds or columns");}
+        var grid=columns>0;
+        var i:int32=0;
+        while(i<4){
+            let card=self.items.Get(i);
+            if(card.hidden){return Fail(self,"Missing dashboard card");}
+            if(card.columnSpan<0 || card.columnSpan>12){return Fail(self,"Invalid dashboard span");}
+            if(card.columnSpan!=1){grid=true;}
+            i+=1;
+        }
+        let side=Math.Imin(Math.Imin(pad,24),(w-176)/2);
+        let gap=Math.Imin(32,columnGap);
+        let inner=w-2*side;
+        var tracks=Math.Imin(columns,(inner+gap)/(176+gap));
+        if(columns==0){tracks=Math.Imax(1,(inner+gap)/(272+gap));}
+        tracks=Math.Imin(4,tracks);
+        // Measure before changing any rectangles. The first line may contain
+        // just one card even though the grid has several tracks.
+        var rows:int64=1;
+        var col:int64=0;
+        i=0;
+        while(i<4){
+            let span=CardSpan(self.items.Get(i),tracks);
+            if(col+span>tracks){rows+=1;col=0;}
+            col+=span;
+            i+=1;
+        }
+        let compact=(tracks==1 && inner>=432) || (tracks>1 && h<rows*138 && rows>2);
+        var height:int64=138;
+        if(compact){height=60;}
+        let room=h-rows*height;
+        if(room<0){return Fail(self,"Insufficient dashboard height");}
+        var between=Math.Imin(32,rowGap);
+        if(rows>1){between=Math.Imin(between,room/(rows-1));}
+        let top=Math.Imin(side,(room-(rows-1)*between)/2);
+        if(compact){height=Math.Imin(96,(h-2*top-(rows-1)*between)/rows);}
+        self.gap=gap;self.lineGap=between;
+        self.wrap=true;self.wrapReverse=false;self.content="start";self.justify="center";
+        if(grid){self.justify="start";}
+        Padding(self,top,side,top,side);
+        let available=inner-(tracks-1)*gap;
+        col=0;i=0;
+        while(i<4){
+            let card=self.items.Get(i);
+            card.basisPoints=-1;card.minMain=176;card.cross=height;
+            card.minCross=0;card.maxCross=65535;card.autoStart=false;card.autoEnd=false;
+            card.shrink=1;
+            if(!grid){
+                card.basis=272;card.maxMain=384;card.grow=1;
+            }else{
+                let span=CardSpan(card,tracks);
+                if(col+span>tracks){col=0;}
+                // Cumulative boundaries distribute odd pixels once, including
+                // internal track gaps in the spanning card's clickable area.
+                card.basis=available*(col+span)/tracks-available*col/tracks+(span-1)*gap;
+                col+=span;
+                card.maxMain=65535;card.grow=0;
+            }
+            i+=1;
+        }
+        if(!Layout(self,x,y,w,h)){return false;}
+        self.tracks=tracks;
+        return true;
+    }
+    fn Clear(){
+        var i:int32=0;
+        while(i<self.items.Len()){self.items.Get(i).slot=-1;i+=1;}
+        self.items.Clear();self.attached.Clear();
+        self.lines=0;self.tracks=0;self.overflowMain=0;self.overflowCross=0;self.error="";
+    }
+    fn Prepare()->int32{
+        var first=self.items.Len();
+        var i=first;
+        while(i>0){
+            i-=1;
+            let t=self.items.Get(i);
+            t.nextVisible=first;
+            if(t.hidden){
+                t.x=0;t.y=0;t.w=0;t.h=0;t.line=-1;
+                t.base=0;t.extent=0;t.breadth=0;t.endIndex=0;t.lineSize=0;
+            }else{first=i;}
+        }
+        return first;
+    }
+    fn Distribute(start:int32,endIndex:int32,free:int64)->int64{
+        let growing=free>0;
+        var remaining=Math.Iabs(free);
+        var pass:int32=0;
+        while(remaining>0 && pass<endIndex-start){
+            var total:int64=0;
+            var i=start;
+            while(i<endIndex){
+                let t=self.items.Get(i);
+                total+=Weight(t,growing);
+                i=t.nextVisible;
+            }
+            if(total==0){break;}
+            let pool=remaining;
+            var cumulative:int64=0;
+            var previous:int64=0;
+            i=start;
+            while(i<endIndex){
+                let t=self.items.Get(i);
+                cumulative+=Weight(t,growing);
+                let share=pool*cumulative/total;
+                let delta=share-previous;
+                previous=share;
+                let before=t.extent;
+                if(growing){t.extent=Math.Imin(t.maxMain,before+delta);}
+                else{t.extent=Math.Imax(t.minMain,before-delta);}
+                remaining-=Math.Iabs(t.extent-before);
+                i=t.nextVisible;
+            }
+            pass+=1;
+        }
+        if(growing){return remaining;}
+        return 0-remaining;
+    }
 }
 pub fn Box(direction:string)->Box{
-    return new Box{items:List.New(),direction:direction,wrap:false,wrapReverse:false,
+    return new Box{attached:List.New(),items:List.New(),direction:direction,wrap:false,wrapReverse:false,
         justify:"start",align:"stretch",content:"stretch",gap:0,lineGap:-1,
         top:0,right:0,bottom:0,left:0,lines:0,tracks:0,overflowMain:0,overflowCross:0,error:""};
 }
-pub fn Padding(b:Box,top:int64,right:int64,bottom:int64,left:int64){
-    b.top=top;b.right=right;b.bottom=bottom;b.left=left;
-}
+pub fn Padding(b:Box,top:int64,right:int64,bottom:int64,left:int64){b.Padding(top,right,bottom,left);}
 pub fn Item(id:string,basis:int64,cross:int64)->Item{
     return new Item{id:id,basis:basis,basisPoints:-1,cross:cross,columnSpan:1,
         minMain:0,maxMain:65535,minCross:0,maxCross:65535,
         grow:0,shrink:1,alignSelf:"auto",hidden:false,autoStart:false,autoEnd:false,
         x:0,y:0,w:0,h:0,line:0,slot:-1,nextVisible:0,base:0,extent:0,breadth:0,endIndex:0,lineSize:0};
 }
-fn Fail(b:Box,reason:string)->bool{b.error=reason;return false;}
-pub fn Add(b:Box,t:Item)->bool{
-    if(t.slot!=-1 || t.id=="" || t.id.Len()>128 || b.items.Len()>=256){
-        return Fail(b,"Invalid item, item already attached or container full");
-    }
-    var i:int32=0;
-    while(i<b.items.Len()){
-        if(b.items.Get(i).id==t.id){return Fail(b,"Duplicate item id");}
-        i+=1;
-    }
-    t.slot=i;
-    b.items.Push(t);
-    b.error="";
-    return true;
-}
-pub fn Clear(b:Box){
-    var i:int32=0;
-    while(i<b.items.Len()){b.items.Get(i).slot=-1;i+=1;}
-    b.items.Clear();
-    b.lines=0;b.tracks=0;b.overflowMain=0;b.overflowCross=0;b.error="";
-}
+fn Fail(b:Box,reason:string)->bool{return b.Fail(reason);}
+pub fn Add(b:Box,t:Item)->bool{return b.Add(t);}
+pub fn Clear(b:Box){b.Clear();}
 fn Distribution(s:string)->bool{
     return s=="start" || s=="end" || s=="center" || s=="space-between" ||
         s=="space-evenly" || s=="space-around";
@@ -95,20 +336,7 @@ fn Valid(b:Box,x:int64,y:int64,w:int64,h:int64)->bool{
 fn Clamp(n:int64,lo:int64,hi:int64)->int64{return Math.Imax(lo,Math.Imin(hi,n));}
 // Thread the visible indices once so all subsequent passes skip hidden
 // items without allocating an auxiliary list or disturbing source order.
-fn Prepare(b:Box)->int32{
-    var first=b.items.Len();
-    var i=first;
-    while(i>0){
-        i-=1;
-        let t=b.items.Get(i);
-        t.nextVisible=first;
-        if(t.hidden){
-            t.x=0;t.y=0;t.w=0;t.h=0;t.line=-1;
-            t.base=0;t.extent=0;t.breadth=0;t.endIndex=0;t.lineSize=0;
-        }else{first=i;}
-    }
-    return first;
-}
+fn Prepare(b:Box)->int32{return b.Prepare();}
 fn Weight(t:Item,growing:bool)->int64{
     if(growing){
         if(t.extent<t.maxMain){return t.grow;}
@@ -117,40 +345,7 @@ fn Weight(t:Item,growing:bool)->int64{
 }
 // Cumulative integer shares conserve every pixel. A pass either consumes
 // the pool or freezes at least one more constrained item; at most N passes.
-fn Distribute(b:Box,start:int32,endIndex:int32,free:int64)->int64{
-    let growing=free>0;
-    var remaining=Math.Iabs(free);
-    var pass:int32=0;
-    while(remaining>0 && pass<endIndex-start){
-        var total:int64=0;
-        var i=start;
-        while(i<endIndex){
-            let t=b.items.Get(i);
-            total+=Weight(t,growing);
-            i=t.nextVisible;
-        }
-        if(total==0){break;}
-        let pool=remaining;
-        var cumulative:int64=0;
-        var previous:int64=0;
-        i=start;
-        while(i<endIndex){
-            let t=b.items.Get(i);
-            cumulative+=Weight(t,growing);
-            let share=pool*cumulative/total;
-            let delta=share-previous;
-            previous=share;
-            let before=t.extent;
-            if(growing){t.extent=Math.Imin(t.maxMain,before+delta);}
-            else{t.extent=Math.Imax(t.minMain,before-delta);}
-            remaining-=Math.Iabs(t.extent-before);
-            i=t.nextVisible;
-        }
-        pass+=1;
-    }
-    if(growing){return remaining;}
-    return 0-remaining;
-}
+fn Distribute(b:Box,start:int32,endIndex:int32,free:int64)->int64{return b.Distribute(start,endIndex,free);}
 fn Offset(mode:string,index:int64,count:int64,space:int64)->int64{
     if(space<=0){return 0;}
     if(mode=="end"){return space;}
@@ -162,124 +357,11 @@ fn Offset(mode:string,index:int64,count:int64,space:int64)->int64{
 }
 // Greedy wrapping uses the clamped hypothetical size before flexing. A
 // single oversized item still occupies a line and may shrink on that line.
-fn Measure(b:Box,first:int32,main:int64,lineGap:int64)->int64{
-    var natural:int64=0;
-    var start=first;
-    while(start<b.items.Len()){
-        let line=b.items.Get(start);
-        var used:int64=0;
-        var tallest:int64=0;
-        // Carry subpixel percentages across the line. Two 50% items must
-        // share an odd width without wrapping the second onto a new line.
-        var fraction:int64=5000;
-        var i=start;
-        while(i<b.items.Len()){
-            let t=b.items.Get(i);
-            t.base=t.basis;
-            if(t.basisPoints>=0){
-                let exact=t.basisPoints*main+fraction;
-                t.base=exact/10000;
-                fraction=exact%10000;
-            }
-            t.extent=Clamp(t.base,t.minMain,t.maxMain);
-            if(i>start){
-                if(b.wrap && used+b.gap+t.extent>main){break;}
-                used+=b.gap;
-            }
-            used+=t.extent;
-            t.breadth=Clamp(t.cross,t.minCross,t.maxCross);
-            tallest=Math.Imax(tallest,t.breadth);
-            t.line=b.lines;
-            i=t.nextVisible;
-        }
-        line.endIndex=i;
-        line.lineSize=tallest;
-        if(b.lines>0){natural+=lineGap;}
-        natural+=tallest;
-        b.lines+=1;
-        start=i;
-    }
-    return natural;
-}
-fn PositionLine(b:Box,start:int32,main:int64,cross:int64,origin:int64,size:int64,x:int64,y:int64){
-    let endIndex=b.items.Get(start).endIndex;
-    var count:int64=0;
-    var margins:int64=0;
-    var free=main;
-    var i=start;
-    while(i<endIndex){
-        let t=b.items.Get(i);
-        free-=t.extent;
-        if(t.autoStart){margins+=1;}
-        if(t.autoEnd){margins+=1;}
-        count+=1;
-        i=t.nextVisible;
-    }
-    free-=(count-1)*b.gap;
-    free=Distribute(b,start,endIndex,free);
-    b.overflowMain=Math.Imax(b.overflowMain,0-free);
-    let reverse=b.direction=="row-reverse" || b.direction=="column-reverse";
-    let row=b.direction=="row" || b.direction=="row-reverse";
-    var cursor:int64=0;
-    var before:int64=0;
-    var index:int64=0;
-    i=start;
-    while(i<endIndex){
-        let t=b.items.Get(i);
-        // Flex first. Positive space left over is consumed by auto margins
-        // before justification. Cumulative shares keep odd remainders exact.
-        var a=cursor;
-        if(margins>0 && free>0){
-            if(t.autoStart){before+=1;}
-            a+=free*before/margins;
-            if(t.autoEnd){before+=1;}
-        }else{a+=Offset(b.justify,index,count,free);}
-        if(reverse){a=main-a-t.extent;}
-        var align=t.alignSelf;
-        if(align=="auto"){align=b.align;}
-        if(align=="stretch" && t.cross==-1){t.breadth=Clamp(size,t.minCross,t.maxCross);}
-        var c=origin+Offset(align,0,1,size-t.breadth);
-        if(b.wrap && b.wrapReverse){c=cross-c-t.breadth;}
-        if(row){t.x=x+a;t.y=y+c;t.w=t.extent;t.h=t.breadth;}
-        else{t.x=x+c;t.y=y+a;t.w=t.breadth;t.h=t.extent;}
-        cursor+=t.extent+b.gap;
-        index+=1;
-        i=t.nextVisible;
-    }
-}
+fn Measure(b:Box,first:int32,main:int64,lineGap:int64)->int64{return b.Measure(first,main,lineGap);}
+fn PositionLine(b:Box,start:int32,main:int64,cross:int64,origin:int64,size:int64,x:int64,y:int64){b.PositionLine(start,main,cross,origin,size,x,y);}
 // Invalid parameters leave the previous rectangles intact. If minimum sizes
 // do not fit, preserve them and report overflow for scrolling or clipping.
-pub fn Layout(b:Box,x:int64,y:int64,w:int64,h:int64)->bool{
-    if(!Valid(b,x,y,w,h)){return false;}
-    b.error="";b.lines=0;b.tracks=0;b.overflowMain=0;b.overflowCross=0;
-    let first=Prepare(b);
-    if(first==b.items.Len()){return true;}
-    var main=Math.Imax(0,w-b.left-b.right);
-    var cross=Math.Imax(0,h-b.top-b.bottom);
-    if(b.direction=="column" || b.direction=="column-reverse"){
-        let width=main;main=cross;cross=width;
-    }
-    var lineGap=b.lineGap;
-    if(lineGap==-1){lineGap=b.gap;}
-    let natural=Measure(b,first,main,lineGap);
-    let extra=Math.Imax(0,cross-natural);
-    b.overflowCross=Math.Imax(0,natural-cross);
-    var origin:int64=0;
-    var start=first;
-    while(start<b.items.Len()){
-        let line=b.items.Get(start);
-        var size=line.lineSize;
-        var shift:int64=0;
-        if(!b.wrap){size=cross;}
-        else if(b.content=="stretch"){
-            size+=extra*(line.line+1)/b.lines-extra*line.line/b.lines;
-        }else{shift=Offset(b.content,line.line,b.lines,extra);}
-        PositionLine(b,start,main,cross,origin+shift,size,x+b.left,y+b.top);
-        origin+=size+lineGap;
-        start=line.endIndex;
-    }
-    return true;
-}
+pub fn Layout(b:Box,x:int64,y:int64,w:int64,h:int64)->bool{return b.Layout(x,y,w,h);}
 
 // Example editor toolbar. Only Search flexes, down to its readable minimum.
 pub fn Toolbar()->Box{
@@ -313,73 +395,7 @@ fn CardSpan(t:Item,tracks:int64)->int64{
 // Four settings cards below a fixed-height header. Without a grid request
 // the automatic preset retains its flex growth and centering. Grid placement
 // advances in source order, never backfilling gaps on a previous line.
-pub fn AdminLayout(b:Box,x:int64,y:int64,w:int64,h:int64,columns:int64,columnGap:int64,rowGap:int64,pad:int64)->bool{
-    if(!Valid(b,x,y,w,h)){return false;}
-    if(b.direction!="row" || b.items.Len()!=4 || columns<0 || columns>12 || w<176 ||
-        !Length(columnGap) || !Length(rowGap) || !Length(pad)){return Fail(b,"Invalid dashboard bounds or columns");}
-    var grid=columns>0;
-    var i:int32=0;
-    while(i<4){
-        let card=b.items.Get(i);
-        if(card.hidden){return Fail(b,"Missing dashboard card");}
-        if(card.columnSpan<0 || card.columnSpan>12){return Fail(b,"Invalid dashboard span");}
-        if(card.columnSpan!=1){grid=true;}
-        i+=1;
-    }
-    let side=Math.Imin(Math.Imin(pad,24),(w-176)/2);
-    let gap=Math.Imin(32,columnGap);
-    let inner=w-2*side;
-    var tracks=Math.Imin(columns,(inner+gap)/(176+gap));
-    if(columns==0){tracks=Math.Imax(1,(inner+gap)/(272+gap));}
-    tracks=Math.Imin(4,tracks);
-    // Measure before changing any rectangles. The first line may contain
-    // just one card even though the grid has several tracks.
-    var rows:int64=1;
-    var col:int64=0;
-    i=0;
-    while(i<4){
-        let span=CardSpan(b.items.Get(i),tracks);
-        if(col+span>tracks){rows+=1;col=0;}
-        col+=span;
-        i+=1;
-    }
-    let compact=(tracks==1 && inner>=432) || (tracks>1 && h<rows*138 && rows>2);
-    var height:int64=138;
-    if(compact){height=60;}
-    let room=h-rows*height;
-    if(room<0){return Fail(b,"Insufficient dashboard height");}
-    var between=Math.Imin(32,rowGap);
-    if(rows>1){between=Math.Imin(between,room/(rows-1));}
-    let top=Math.Imin(side,(room-(rows-1)*between)/2);
-    if(compact){height=Math.Imin(96,(h-2*top-(rows-1)*between)/rows);}
-    b.gap=gap;b.lineGap=between;
-    b.wrap=true;b.wrapReverse=false;b.content="start";b.justify="center";
-    if(grid){b.justify="start";}
-    Padding(b,top,side,top,side);
-    let available=inner-(tracks-1)*gap;
-    col=0;i=0;
-    while(i<4){
-        let card=b.items.Get(i);
-        card.basisPoints=-1;card.minMain=176;card.cross=height;
-        card.minCross=0;card.maxCross=65535;card.autoStart=false;card.autoEnd=false;
-        card.shrink=1;
-        if(!grid){
-            card.basis=272;card.maxMain=384;card.grow=1;
-        }else{
-            let span=CardSpan(card,tracks);
-            if(col+span>tracks){col=0;}
-            // Cumulative boundaries distribute odd pixels once, including
-            // internal track gaps in the spanning card's clickable area.
-            card.basis=available*(col+span)/tracks-available*col/tracks+(span-1)*gap;
-            col+=span;
-            card.maxMain=65535;card.grow=0;
-        }
-        i+=1;
-    }
-    if(!Layout(b,x,y,w,h)){return false;}
-    b.tracks=tracks;
-    return true;
-}
+pub fn AdminLayout(b:Box,x:int64,y:int64,w:int64,h:int64,columns:int64,columnGap:int64,rowGap:int64,pad:int64)->bool{return b.AdminLayout(x,y,w,h,columns,columnGap,rowGap,pad);}
 
 // Move by one logical line, wrapping at the ends. In a grid prefer the
 // track under the current midpoint, even when its card spans several cells.

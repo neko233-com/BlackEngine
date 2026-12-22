@@ -62,6 +62,12 @@ function Get-BeGuiGit {
 function Get-BeGuiRoot([string]$Editor="$PSScriptRoot/../editor") {
     $pin=Read-BeGuiPin ([IO.File]::ReadAllText("$Editor/wang.toml")) ([IO.File]::ReadAllText("$Editor/wang.lock"))
     $store=if($env:WANG_HOME){$env:WANG_HOME}else{"$HOME/.wang"}
+    if ($store -cmatch '[/\\]be-runtime-[a-f0-9]{64}-[a-f0-9]{32}[/\\]wang-home[/\\]?$') {
+        . "$PSScriptRoot/bootstrap/runtime.ps1"
+        $verified=Get-BeBundledGuiRoot -Editor $Editor -WangHome $store -Bundle $env:BLACKENGINE_BUNDLE
+        if (!$verified) {throw 'Invalid installed GUI path'}
+        return $verified
+    }
     $root=[IO.Path]::GetFullPath((Join-Path "$store/pkg" (Get-BeGuiSlot $pin)))
     if(![IO.Directory]::Exists("$root/.git")){throw "Missing wang-gui $($pin.Tag). Run tools/prepare-gui.ps1 first."}
     $git=Get-BeGuiGit

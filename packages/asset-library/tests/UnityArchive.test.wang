@@ -1,0 +1,263 @@
+import "../src/UnityArchive.wang" as archive;
+@Version("1")
+
+let A: string = "0123456789abcdef0123456789abcdef";
+let B: string = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+let C: string = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+// In-memory tar fixture. Each test owns its bytes and can damage a single
+// field before resealing the header, independently of the reader.
+class Tar {
+    data: bytes;
+    pos: int32;
+
+    fn Text(at: int32, text: string) {
+        let b = text.AsBytes();
+        var i: int32 = 0;
+        while (i<b.Len()) {
+            self.data[at+i]=b[i] as int32;
+            i+=1;
+        }
+    }
+
+    fn Digits(at: int32, width: int32, number: int32) {
+        var value = number;
+        var i = width;
+        while (i>0) {
+            i-=1;
+            self.data[at+i]=48+value%8;
+            value=value/8;
+        }
+        AssertEq(value,0);
+    }
+
+    fn Seal(h: int32) {
+        self.Text(h+148,"        ");
+        var sum: int32 = 0;
+        var i: int32 = 0;
+        while (i<512) {
+            sum+=self.data[h+i] as int32;
+            i+=1;
+        }
+        self.Digits(h+148,6,sum);
+        self.data[h+154]=0;
+    }
+
+    fn Header(name: string, kind: int32, n: int32) -> int32 {
+        let h=self.pos;
+        Assert(name.AsBytes().Len()<100);
+        self.Text(h,name);
+        self.Digits(h+124,11,n);
+        self.data[h+156]=kind;
+        self.Text(h+257,"ustar");
+        self.Text(h+263,"00");
+        self.Seal(h);
+        self.pos=h+512+((n+511)/512)*512;
+        Assert(self.pos<=self.data.Len());
+        return h+512;
+    }
+
+    fn File(name: string, text: string) {
+        let start=self.Header(name,48,text.AsBytes().Len());
+        self.Text(start,text);
+    }
+}
+
+fn New(blocks: int32) -> Tar {
+    return new Tar {data:Bytes.New(blocks*512),pos:0};
+}
+
+fn Reject(t: Tar, reason: string) {
+    let result=archive.Read(t.data);
+    Assert(!result.ok);
+    AssertEq(result.entries.Len(),0);
+    if (!result.error.StartsWith("unity tar: "+reason)) { Panic(result.error); }
+}
+
+fn One(path: string) -> Tar {
+    let t=New(6);
+    t.File(A+"/asset","data");
+    t.File(A+"/pathname",path);
+    return t;
+}
+
+@Test
+fn MixedOrderDirectoriesUtf8AndAssetWindows() {
+    let t=New(24);
+    t.Header("./",53,0);
+    t.Header("./"+B+"/",53,0);
+    t.Header(C,53,0);
+    t.File("./"+A+"/pathname","Assets/角色");
+    t.File(C+"/pathname","./Assets/角色/空文件.cs\n");
+    t.File(B+"/preview.png","picture");
+    let start=t.Header("./AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/asset",48,513);
+    t.data[start]=255;
+    t.data[start+512]=127;
+    t.File(A+"/asset.meta","fileFormatVersion: 2\r\nfolderAsset: yes\r\nDefaultImporter:\r\n");
+    t.File(B+"/asset.meta","guid: "+B+"\n");
+    let empty=t.Header(C+"/asset",0,0);
+    t.File(B+"/pathname","Assets/角色/青 鸟.png\r\n");
+    let r=archive.Read(t.data);
+    if (!r.ok) { Panic(r.error); }
+    AssertEq(r.error,"");
+    AssertEq(r.entries.Len(),2);
+    let first=r.entries.Get(0);
+    AssertEq(first.guid,B);
+    AssertEq(first.path,"Assets/角色/青 鸟.png");
+    AssertEq(first.offset,start);
+    AssertEq(first.size,513);
+    AssertEq(t.data[first.offset] as int32,255);
+    AssertEq(t.data[first.offset+first.size-1] as int32,127);
+    let second=r.entries.Get(1);
+    AssertEq(second.guid,C);
+    AssertEq(second.path,"Assets/角色/空文件.cs");
+    AssertEq(second.offset,empty);
+    AssertEq(second.size,0);
+}
+
+@Test
+fn ExactBlockAndClassicTar() {
+    let t=New(6);
+    t.File(A+"/pathname","Assets/Unit.prefab");
+    let start=t.Header(A+"/asset",0,512);
+    t.data[start+511]=7;
+    var i: int32=257;
+    while (i<265) { t.data[1024+i]=0; i+=1; }
+    t.Seal(1024);
+    let r=archive.Read(t.data);
+    Assert(r.ok);
+    AssertEq(r.entries.Len(),1);
+    AssertEq(r.entries.Get(0).offset,1536);
+    AssertEq(r.entries.Get(0).size,512);
+}
+
+@Test
+fn HeaderIntegritySizeBoundsAndTrailer() {
+    let t=One("Assets/a.png");
+    t.data[100]=1;
+    Reject(t,"bad checksum");
+    t.data[100]=0;
+    t.data[257]=122;
+    t.Seal(0);
+    Reject(t,"bad tar signature");
+    t.Text(257,"ustar");
+    t.Text(124,"00000000008");
+    t.Seal(0);
+    Reject(t,"bad size");
+    t.Text(124,"77777777777");
+    t.Seal(0);
+    Reject(t,"truncated member");
+    t.Digits(124,11,4);
+    t.Seal(0);
+    t.data[516]=1;
+    Reject(t,"nonzero member padding");
+    t.data[516]=0;
+    t.data[2560]=1;
+    Reject(t,"data after end marker");
+    let cut=New(5);
+    cut.File(A+"/asset","data");
+    cut.File(A+"/pathname","Assets/a");
+    Reject(cut,"truncated end marker");
+    let partial=new Tar {data:Bytes.New(1025),pos:0};
+    Reject(partial,"unaligned archive");
+}
+
+@Test
+fn LinksUntrustedNamesAndHiddenPrefix() {
+    let t=New(4);
+    t.Header(A+"/asset",50,0);
+    Reject(t,"links are forbidden");
+    t.data[156]=49;
+    t.Seal(0);
+    Reject(t,"links are forbidden");
+    t.data[156]=120;
+    t.Seal(0);
+    Reject(t,"unsupported member type");
+    t.data[156]=48;
+    t.Text(345,"..");
+    t.Seal(0);
+    Reject(t,"unsupported prefix");
+    let bad=New(4);
+    bad.Header("../"+A+"/asset",48,0);
+    Reject(bad,"invalid GUID");
+    let hidden=New(4);
+    hidden.Header(A+"/asset",48,0);
+    hidden.data[66]=65;
+    hidden.Seal(0);
+    Reject(hidden,"invalid GUID");
+}
+
+@Test
+fn UnsafePathsAndInvalidUtf8() {
+    let unsafe="Assets/|./../Assets/a|/Assets/a|Assets//x|Assets/./a|Assets/a/../b|Assets/a/|Assets/x:y|Assets/a\\b|Assets/x. |Assets/end.|Assets/NUL.png|Assets/COM2/dir|Assets/a\nb|Assets/hello*".Split("|");
+    var i: int32=0;
+    while (i<unsafe.Len()) {
+        Reject(One(unsafe.Get(i)),"unsafe pathname");
+        i+=1;
+    }
+    let broken=One("Assets/abc");
+    broken.data[1543]=255;
+    Reject(broken,"unsafe pathname");
+    broken.data[1543]=0;
+    Reject(broken,"unsafe pathname");
+    let huge=New(14);
+    huge.Header(A+"/pathname",48,4097);
+    Reject(huge,"pathname limit");
+}
+
+@Test
+fn PortablePathComponentsAndDepthLimits() {
+    Reject(One("Assets/COM¹.txt"),"unsafe pathname");
+    Reject(One("Assets/nul .wav"),"unsafe pathname");
+    Reject(One("Assets/AuX/ok.jpg"),"unsafe pathname");
+    var segment="abcde";
+    var i: int32=0;
+    while (i<50) { segment+="abcde"; i+=1; }
+    Assert(archive.Read(One("Assets/"+segment).data).ok);
+    Reject(One("Assets/"+segment+"a"),"unsafe pathname");
+    var path="Assets";
+    i=0;
+    while (i<63) { path+="/a"; i+=1; }
+    Assert(archive.Read(One(path).data).ok);
+    Reject(One(path+"/a"),"unsafe pathname");
+}
+
+@Test
+fn MissingDuplicateAndPathCollisionRejectWholeArchive() {
+    let missing=New(6);
+    missing.File(A+"/asset","data");
+    Reject(missing,"missing pathname");
+    let incomplete=New(12);
+    incomplete.File(A+"/asset","data");
+    incomplete.File(A+"/pathname","Assets/a");
+    incomplete.File(B+"/pathname","Assets/b");
+    incomplete.File(B+"/asset.meta","  folderAsset: yes\n");
+    Reject(incomplete,"missing asset");
+    let folder=New(8);
+    folder.File(A+"/asset","");
+    folder.File(A+"/asset.meta","folderAsset: yes");
+    folder.File(A+"/pathname","Assets/folder");
+    Reject(folder,"folder with asset");
+    let members="asset|asset.meta|preview.png|pathname".Split("|");
+    var i: int32=0;
+    while (i<members.Len()) {
+        let t=New(6);
+        let name=A+"/"+members.Get(i);
+        t.File(name,"Assets/a");
+        t.File("./"+name,"Assets/b");
+        Reject(t,"duplicate "+members.Get(i).Split(".png").Get(0));
+        i+=1;
+    }
+    let collision=New(10);
+    collision.File(A+"/pathname","Assets/Name.png");
+    collision.File(A+"/asset","a");
+    collision.File(B+"/pathname","Assets/name.png");
+    collision.File(B+"/asset","b");
+    Reject(collision,"duplicate path");
+    let conflict=New(10);
+    conflict.File(A+"/pathname","Assets/Sub/child");
+    conflict.File(A+"/asset","a");
+    conflict.File(B+"/pathname","Assets/sub");
+    conflict.File(B+"/asset","b");
+    Reject(conflict,"file used as directory");
+}

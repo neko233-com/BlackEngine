@@ -6,114 +6,185 @@ pub class Frame {
     id:int64; interval:int64; host:int64; sim:int64; prepare:int64; draw:int64; present:int64;
     memory:int64; width:int64; height:int64; d3d:bool; sprites:bool; canvas:bool; post:bool;
     vertices:int64; particles:int64; tick:int64; gpuNs:int64;
+    fn CopyFrom(sample:Frame){
+        self.id=sample.id;self.interval=sample.interval;
+        self.host=sample.host;self.sim=sample.sim;self.prepare=sample.prepare;
+        self.draw=sample.draw;self.present=sample.present;self.memory=sample.memory;
+        self.width=sample.width;self.height=sample.height;self.d3d=sample.d3d;
+        self.sprites=sample.sprites;self.canvas=sample.canvas;self.post=sample.post;
+        self.vertices=sample.vertices;self.particles=sample.particles;
+        self.tick=sample.tick;self.gpuNs=sample.gpuNs;
+    }
+    fn Decode(n:int64,a:ptr,flags:int64){
+        self.id=n;self.interval=Ptr.LoadI64(Ptr.Add(a,8));self.host=Ptr.LoadI64(Ptr.Add(a,16));
+        self.sim=Ptr.LoadI64(Ptr.Add(a,24));self.prepare=Ptr.LoadI64(Ptr.Add(a,32));
+        self.draw=Ptr.LoadI64(Ptr.Add(a,40));self.present=Ptr.LoadI64(Ptr.Add(a,48));
+        self.memory=Ptr.LoadI64(Ptr.Add(a,56));self.width=Ptr.LoadI64(Ptr.Add(a,64));
+        self.height=Ptr.LoadI64(Ptr.Add(a,72));self.d3d=flags%2==1;self.sprites=flags%4>=2;
+        self.canvas=flags%8>=4;self.post=flags>=8;self.vertices=Ptr.LoadI64(Ptr.Add(a,88));
+        self.particles=Ptr.LoadI64(Ptr.Add(a,96));self.tick=Ptr.LoadI64(Ptr.Add(a,104));self.gpuNs=0;
+    }
 }
+fn EmptyFrame()->Frame{
+    return new Frame{id:0,interval:0,host:0,sim:0,prepare:0,draw:0,present:0,memory:0,
+        width:0,height:0,d3d:false,sprites:false,canvas:false,post:false,vertices:0,particles:0,tick:0,gpuNs:0};
+}
+// Readers in the inspector and floating windows share these bounded slots.
+// A slot is valid through its 256-frame window. Its sequence is the identity.
+class Samples { slots:List<Frame>; }
+
 pub class Stream {
     pid:int64; view:ptr; scratch:ptr; copy:ptr; next:int64;
-    frames:List<Frame>; head:int64; count:int64; selected:int64; paused:bool;
+    samples:Rc<Samples>; incoming:Frame; head:int64; count:int64; selected:int64; paused:bool;
     cursor:int64; dropped:int64;
     replay:bool; stage:int64; applied:int64; sent:int64; deadline:int64; checkAt:int64;
+    pub fn Inspect(target:int64,now:int64){
+        self.sent=target;self.applied=0;self.deadline=now+2000;self.checkAt=now+16;
+    }
+    pub fn Applied(now:int64){self.applied=self.stage;self.checkAt=now+250;}
+    pub fn RetryAt(time:int64){self.checkAt=time;}
+    pub fn Released(){self.sent=0;}
+    pub fn SelectFrame(index:int64){
+        if(index<0 || index>=self.count){return;}
+        if(self.replay && self.selected!=index){self.applied=0;}
+        self.selected=index;
+        self.paused=true;
+    }
+    pub fn Leave(){
+        if(!self.replay){return;}
+        // Keep sent until the dock has acknowledged release.
+        self.replay=false;self.stage=0;self.applied=0;self.checkAt=0;
+        self.paused=false;self.selected=self.count-1;self.next=0;
+    }
+    pub fn Request(stage:int64){
+        if(!self.replay || stage<1 || (stage>4 && stage!=6)){return;}
+        if(stage!=self.stage){self.applied=0;}
+        self.stage=stage;
+    }
+    pub fn Preview(){
+        if(self.pid<=0 || self.count==0){return;}
+        if(self.replay){Leave(self);return;}
+        if(!self.paused){
+            // The tail generally has no GPU result yet. Only choose a recent
+            // resolved sample, never jump far back on an unsupported device.
+            var i=self.count-1;
+            while(i>=0 && i>=self.count-16){
+                if(At(self,i).gpuNs>0){self.selected=i;break;}
+                i-=1;
+            }
+        }
+        self.paused=true;self.replay=true;self.applied=0;self.stage=2;self.checkAt=0;
+    }
+    pub fn Toggle(){
+        if(self.replay){Leave(self);return;}
+        if(self.pid<=0 || self.count==0){return;}
+        self.paused=!self.paused;
+        if(!self.paused){self.selected=self.count-1;self.next=0;}
+    }
+    fn Detach(){
+        if(!Ptr.IsNull(self.view)){Ptr.CallI32(Kernel("UnmapViewOfFile"),self.view);self.view=Ptr.Null();}
+        if(!Ptr.IsNull(self.scratch)){Ptr.Free(self.scratch);self.scratch=Ptr.Null();}
+    }
+    pub fn Stop(){
+        Detach(self);
+        self.replay=false;self.sent=0;self.stage=0;self.applied=0;self.deadline=0;self.checkAt=0;
+        self.pid=0;
+        self.paused=self.count>0;
+    }
+    pub fn Reset(){
+        Stop(self);
+        self.head=0;self.count=0;self.cursor=0;self.dropped=0;self.next=0;self.selected=-1;self.paused=false;
+    }
+    fn Attach()->bool{
+        let name=gui.to_utf16("Local\\BlackEngine.Perf.1."+ToString(self.pid));
+        let file=Ptr.CallPtr(Kernel("OpenFileMappingW"),4,0,name);
+        Ptr.Free(name);
+        if(Ptr.IsNull(file)){return false;}
+        // Never derive the mapping length or address arithmetic from shared data.
+        self.view=Ptr.CallPtr(Kernel("MapViewOfFile"),file,4,0,0,32832);
+        Ptr.CallI32(Kernel("CloseHandle"),file);
+        if(Ptr.IsNull(self.view)){return false;}
+        self.scratch=Ptr.Alloc(128);
+        self.copy=Ptr.Resolve("msvcrt.dll","memcpy");
+        if(!Header(self.view,self.pid) || Ptr.IsNull(self.scratch) || Ptr.IsNull(self.copy)){Detach(self);return false;}
+        return true;
+    }
+    pub fn Accept(f:Frame)->bool{
+        if(self.paused || f.id<=self.cursor || f.id>9007199254740991){return false;}
+        if(!Duration(f.interval) || !Duration(f.host) || !Duration(f.sim) || !Duration(f.prepare) ||
+            !Duration(f.draw) || !Duration(f.present)){return false;}
+        if(f.width<=0 || f.width>65536 || f.height<=0 || f.height>65536 || f.memory<0 || f.memory>1099511627776 ||
+            f.vertices<=0 || f.vertices>2147483647 || f.vertices%3!=0 || f.particles<0 || f.particles>4096 ||
+            f.tick< -1 || f.tick>9007199254740991 || (f.canvas && f.particles==0)){return false;}
+        if(f.sprites && (f.vertices%6!=0 || f.vertices>6144)){return false;}
+        self.dropped+=f.id-self.cursor-1;
+        self.cursor=f.id;
+        let slots=self.samples.Get().slots;
+        if(self.count<256){
+            if(self.count==slots.Len()){slots.Push(EmptyFrame());}
+            slots.Get(self.count as int32).CopyFrom(f);
+            self.count+=1;
+        }else{
+            slots.Get(self.head as int32).CopyFrom(f);
+            self.head=(self.head+1)%256;
+        }
+        self.selected=self.count-1;
+        return true;
+    }
+    pub fn Poll(pid:int64,now:int64)->bool{
+        if(pid<=0){return false;}
+        let changed=self.pid!=pid;
+        if(changed){Reset(self);self.pid=pid;}
+        if(self.paused || (now<self.next && self.next-now<=500)){return changed;}
+        self.next=now+66;
+        if(Ptr.IsNull(self.view) && !Attach(self)){self.next=now+500;return changed;}
+        if(!Header(self.view,pid)){Detach(self);return changed;}
+        let end=Ptr.LoadI64(Ptr.Add(self.view,32));
+        if(end<=self.cursor || end>9007199254740991){return changed;}
+        let previous=self.cursor;
+        var n=Math.Imax(self.cursor+1,end-255);
+        while(n<=end){
+            let slot=Ptr.Add(self.view,64+((n-1)%256)*128);
+            // One aligned x64 sequence on either side of a foreign copy. If the
+            // producer laps this slot, discard it; never spin on the window thread.
+            if(Ptr.LoadI64(slot)==n){
+                Ptr.CallPtr(self.copy,self.scratch,slot,128);
+                if(Ptr.LoadI64(slot)==n && Ptr.LoadI64(self.scratch)==n && Ptr.LoadI64(self.view)==0x42455031){
+                    Decode(self,n);
+                }
+            }
+            n+=1;
+        }
+        return changed || self.cursor!=previous;
+    }
 }
 pub fn Stream()->Stream{
-    return new Stream{pid:0,view:Ptr.Null(),scratch:Ptr.Null(),copy:Ptr.Null(),next:0,frames:List.New(),
+    return new Stream{pid:0,view:Ptr.Null(),scratch:Ptr.Null(),copy:Ptr.Null(),next:0,
+        samples:Rc.New(new Samples{slots:List.New()}),incoming:EmptyFrame(),
         head:0,count:0,selected:-1,paused:false,cursor:0,dropped:0,replay:false,stage:0,applied:0,sent:0,deadline:0,checkAt:0};
 }
 pub fn Total(f:Frame)->int64{return f.host+f.sim+f.prepare+f.draw+f.present;}
 pub fn At(p:Stream,index:int64)->Frame{
     if(index<0 || index>=p.count){Panic("No such performance frame");}
-    return p.frames.Get(((p.head+index)%256) as int32);
+    return p.samples.Get().slots.Get(((p.head+index)%256) as int32);
 }
-pub fn SelectFrame(p:Stream,index:int64){
-    if(index<0 || index>=p.count){return;}
-    if(p.replay && p.selected!=index){p.applied=0;}
-    p.selected=index;
-    p.paused=true;
-}
-pub fn Leave(p:Stream){
-    if(!p.replay){return;}
-    // Keep sent until the dock has acknowledged release.
-    p.replay=false;p.stage=0;p.applied=0;p.checkAt=0;
-    p.paused=false;p.selected=p.count-1;p.next=0;
-}
-pub fn Request(p:Stream,stage:int64){
-    if(!p.replay || stage<1 || (stage>4 && stage!=6)){return;}
-    if(stage!=p.stage){p.applied=0;}
-    p.stage=stage;
-}
-pub fn Preview(p:Stream){
-    if(p.pid<=0 || p.count==0){return;}
-    if(p.replay){Leave(p);return;}
-    if(!p.paused){
-        // The tail generally has no GPU result yet. Only choose a recent
-        // resolved sample, never jump far back on an unsupported device.
-        var i=p.count-1;
-        while(i>=0 && i>=p.count-16){
-            if(At(p,i).gpuNs>0){p.selected=i;break;}
-            i-=1;
-        }
-    }
-    p.paused=true;p.replay=true;p.applied=0;p.stage=2;p.checkAt=0;
-}
-pub fn Toggle(p:Stream){
-    if(p.replay){Leave(p);return;}
-    if(p.pid<=0 || p.count==0){return;}
-    p.paused=!p.paused;
-    if(!p.paused){p.selected=p.count-1;p.next=0;}
-}
+pub fn SelectFrame(p:Stream,index:int64){p.SelectFrame(index);}
+pub fn Leave(p:Stream){p.Leave();}
+pub fn Request(p:Stream,stage:int64){p.Request(stage);}
+pub fn Preview(p:Stream){p.Preview();}
+pub fn Toggle(p:Stream){p.Toggle();}
 
 fn Kernel(name:string)->ptr{return Ptr.Resolve("kernel32.dll",name);}
-fn Detach(p:Stream){
-    if(!Ptr.IsNull(p.view)){Ptr.CallI32(Kernel("UnmapViewOfFile"),p.view);p.view=Ptr.Null();}
-    if(!Ptr.IsNull(p.scratch)){Ptr.Free(p.scratch);p.scratch=Ptr.Null();}
-}
-pub fn Stop(p:Stream){
-    Detach(p);
-    p.replay=false;p.sent=0;p.stage=0;p.applied=0;p.deadline=0;p.checkAt=0;
-    p.pid=0;
-    p.paused=p.count>0;
-}
-pub fn Reset(p:Stream){
-    Stop(p);
-    p.head=0;p.count=0;p.frames=List.New();p.cursor=0;p.dropped=0;p.next=0;p.selected=-1;p.paused=false;
-}
+fn Detach(p:Stream){p.Detach();}
+pub fn Stop(p:Stream){p.Stop();}
+pub fn Reset(p:Stream){p.Reset();}
 fn Header(view:ptr,pid:int64)->bool{
     return Ptr.LoadI64(view)==0x42455031 && Ptr.LoadI64(Ptr.Add(view,8))==pid &&
         Ptr.LoadI64(Ptr.Add(view,16))==256 && Ptr.LoadI64(Ptr.Add(view,24))==128;
 }
-fn Attach(p:Stream)->bool{
-    let name=gui.to_utf16("Local\\BlackEngine.Perf.1."+ToString(p.pid));
-    let file=Ptr.CallPtr(Kernel("OpenFileMappingW"),4,0,name);
-    Ptr.Free(name);
-    if(Ptr.IsNull(file)){return false;}
-    // Never derive the mapping length or address arithmetic from shared data.
-    p.view=Ptr.CallPtr(Kernel("MapViewOfFile"),file,4,0,0,32832);
-    Ptr.CallI32(Kernel("CloseHandle"),file);
-    if(Ptr.IsNull(p.view)){return false;}
-    p.scratch=Ptr.Alloc(128);
-    p.copy=Ptr.Resolve("msvcrt.dll","memcpy");
-    if(!Header(p.view,p.pid) || Ptr.IsNull(p.scratch) || Ptr.IsNull(p.copy)){Detach(p);return false;}
-    return true;
-}
+fn Attach(p:Stream)->bool{return p.Attach();}
 fn Duration(n:int64)->bool{return n>=0 && n<=86400000000;}
-pub fn Accept(p:Stream,f:Frame)->bool{
-    if(p.paused || f.id<=p.cursor || f.id>9007199254740991){return false;}
-    if(!Duration(f.interval) || !Duration(f.host) || !Duration(f.sim) || !Duration(f.prepare) ||
-        !Duration(f.draw) || !Duration(f.present)){return false;}
-    if(f.width<=0 || f.width>65536 || f.height<=0 || f.height>65536 || f.memory<0 || f.memory>1099511627776 ||
-        f.vertices<=0 || f.vertices>2147483647 || f.vertices%3!=0 || f.particles<0 || f.particles>4096 ||
-        f.tick< -1 || f.tick>9007199254740991 || (f.canvas && f.particles==0)){return false;}
-    if(f.sprites && (f.vertices%6!=0 || f.vertices>6144)){return false;}
-    p.dropped+=f.id-p.cursor-1;
-    p.cursor=f.id;
-    if(p.count<256){
-        p.frames.Push(f);
-        p.count+=1;
-    }else{
-        p.frames.Set(p.head as int32,f);
-        p.head=(p.head+1)%256;
-    }
-    p.selected=p.count-1;
-    return true;
-}
+pub fn Accept(p:Stream,f:Frame)->bool{return p.Accept(f);}
 // Missing slots need not be consecutive; always match the sequence, not
 // the array offset. A late/duplicate or invalid pair cannot replace a result.
 pub fn GpuSample(p:Stream,source:int64,ns:int64)->bool{
@@ -135,36 +206,7 @@ fn Decode(p:Stream,n:int64){
     let a=p.scratch;
     let flags=Ptr.LoadI64(Ptr.Add(a,80));
     if(flags<0 || flags>15){return;}
-    let f=new Frame{id:n,interval:Ptr.LoadI64(Ptr.Add(a,8)),host:Ptr.LoadI64(Ptr.Add(a,16)),
-        sim:Ptr.LoadI64(Ptr.Add(a,24)),prepare:Ptr.LoadI64(Ptr.Add(a,32)),draw:Ptr.LoadI64(Ptr.Add(a,40)),
-        present:Ptr.LoadI64(Ptr.Add(a,48)),memory:Ptr.LoadI64(Ptr.Add(a,56)),width:Ptr.LoadI64(Ptr.Add(a,64)),
-        height:Ptr.LoadI64(Ptr.Add(a,72)),d3d:flags%2==1,sprites:flags%4>=2,canvas:flags%8>=4,post:flags>=8,
-        vertices:Ptr.LoadI64(Ptr.Add(a,88)),particles:Ptr.LoadI64(Ptr.Add(a,96)),tick:Ptr.LoadI64(Ptr.Add(a,104)),gpuNs:0};
-    if(Accept(p,f)){GpuSample(p,Ptr.LoadI64(Ptr.Add(a,112)),Ptr.LoadI64(Ptr.Add(a,120)));}
+    p.incoming.Decode(n,a,flags);
+    if(Accept(p,p.incoming)){GpuSample(p,Ptr.LoadI64(Ptr.Add(a,112)),Ptr.LoadI64(Ptr.Add(a,120)));}
 }
-pub fn Poll(p:Stream,pid:int64,now:int64)->bool{
-    if(pid<=0){return false;}
-    let changed=p.pid!=pid;
-    if(changed){Reset(p);p.pid=pid;}
-    if(p.paused || (now<p.next && p.next-now<=500)){return changed;}
-    p.next=now+66;
-    if(Ptr.IsNull(p.view) && !Attach(p)){p.next=now+500;return changed;}
-    if(!Header(p.view,pid)){Detach(p);return changed;}
-    let end=Ptr.LoadI64(Ptr.Add(p.view,32));
-    if(end<=p.cursor || end>9007199254740991){return changed;}
-    let previous=p.cursor;
-    var n=Math.Imax(p.cursor+1,end-255);
-    while(n<=end){
-        let slot=Ptr.Add(p.view,64+((n-1)%256)*128);
-        // One aligned x64 sequence on either side of a foreign copy. If the
-        // producer laps this slot, discard it; never spin on the window thread.
-        if(Ptr.LoadI64(slot)==n){
-            Ptr.CallPtr(p.copy,p.scratch,slot,128);
-            if(Ptr.LoadI64(slot)==n && Ptr.LoadI64(p.scratch)==n && Ptr.LoadI64(p.view)==0x42455031){
-                Decode(p,n);
-            }
-        }
-        n+=1;
-    }
-    return changed || p.cursor!=previous;
-}
+pub fn Poll(p:Stream,pid:int64,now:int64)->bool{return p.Poll(pid,now);}

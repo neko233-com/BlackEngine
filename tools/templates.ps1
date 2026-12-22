@@ -7,13 +7,17 @@ param(
     [string]$Project,
     [string]$ApplicationId,
     [ValidateSet('behavior','models','gameplay')][string]$ScenePreset='behavior',
-    [ValidateSet('wgl','d3d12')][string]$GraphicsBackend='wgl'
+    [ValidateSet('wgl','d3d12')][string]$GraphicsBackend='wgl',
+    [ValidateSet('default','disabled','low','medium','high')][string]$StripLevel='default'
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ($Action -ne 'Create' -and $PSBoundParameters.ContainsKey('ScenePreset')) { throw 'ScenePreset is only valid for Create' }
 if ($PSBoundParameters.ContainsKey('GraphicsBackend') -and $Action -notin 'Build','Play','Verify') {
     throw 'GraphicsBackend requires a gameplay Build, Play or Verify action'
+}
+if ($PSBoundParameters.ContainsKey('StripLevel') -and $Action -ne 'Build') {
+    throw 'StripLevel requires a gameplay Build action'
 }
 $ScenePreset=$ScenePreset.ToLowerInvariant()
 $identityOptions = @{}
@@ -22,6 +26,9 @@ if ($PSBoundParameters.ContainsKey('ApplicationId')) {
     $identityOptions.ApplicationId = $ApplicationId
 }
 $engine = Split-Path $PSScriptRoot
+# Only the installed copy has this flag set by the desktop staging script.
+# Never infer it from a missing file, a project option or the environment.
+$desktopTemplates = $false
 $catalog = Get-Content -LiteralPath "$engine/templates/catalog.json" -Raw | ConvertFrom-Json -DateKind String
 if ($catalog.format -cne 'blackengine.templates/1' -or ($catalog.templates.id -join ',') -cne 'demo2d,demo3d') {
     throw 'Unsupported catalog'
@@ -30,11 +37,11 @@ if ($catalog.format -cne 'blackengine.templates/1' -or ($catalog.templates.id -j
 $pins = @{
     demo2d = @{
         revision = 'f60e3906d08d3048f8e6c15f2a6c6b5b81b81edd'
-        manifest = '6BAD53889B46EA4215303155DDD80765970284F37E2EA909E00FE0F4604A90B4'
+        manifest = '9928FF9CA5FC30C43492190D6574A73DFC4A47B3DC311B314B3F2AD42A6A01F9'
     }
     demo3d = @{
         revision = 'f9b541a406c63b11ec42c9849e5071852d42b26f'
-        manifest = '6C932897402F59693E841411C0FB974BC5484DFCD2C3BA176AFF1A461571A307'
+        manifest = 'EC7D50591A413FCE362234818B577D985AE9A34CA0C3A326E0820DFCCF9EF6C2'
     }
 }
 function Read-TemplateBytes([string]$File,[string]$Digest) {
@@ -51,7 +58,9 @@ function Read-TemplateBytes([string]$File,[string]$Digest) {
 function Copy-TemplateSource([string]$Key,[string]$Destination) {
     $base = "$engine/templates/sources"
     $source = "$base/$Key"
-    foreach ($dir in "$engine/templates",$base,$source,"$source/docs","$source/src","$source/tests") {
+    $dirs=@("$engine/templates",$base,$source,"$source/docs","$source/src")
+    if (!$desktopTemplates) { $dirs+="$source/tests" }
+    foreach ($dir in $dirs) {
         if (![IO.Directory]::Exists($dir) -or [IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) {
             throw "Expected a local template directory: $dir"
         }
@@ -62,6 +71,7 @@ function Copy-TemplateSource([string]$Key,[string]$Destination) {
             throw "Unexpected template entry: $line"
         }
         $relative = $Matches[2]
+        if ($desktopTemplates -and $relative.StartsWith('tests/',[StringComparison]::Ordinal)) { continue }
         $bytes = Read-TemplateBytes "$source/$relative" $Matches[1]
         if ($Destination) {
             $target = "$Destination/$relative"
@@ -116,7 +126,7 @@ function New-TemplateProject($Template,[string]$Path) {
         if ($ScenePreset -eq 'gameplay') {
             $play = if ($sprites) { 'sprites' } else { 'gameplay' }
             [IO.File]::Copy("$engine/templates/$play.wang.in","$staging/src/gameplay.wang")
-            [IO.File]::Copy("$engine/templates/$play.test.wang.in","$staging/tests/gameplay.test.wang")
+            if (!$desktopTemplates) { [IO.File]::Copy("$engine/templates/$play.test.wang.in","$staging/tests/gameplay.test.wang") }
         }
         if (!$sprites -and $ScenePreset -in 'models','gameplay') {
             [void][IO.Directory]::CreateDirectory("$assets/models")
@@ -195,12 +205,28 @@ if ($meta.format -cne 'blackengine.project/1' -or $meta.template -cnotin 'demo2d
     throw 'Expected a BlackEngine game project'
 }
 $entryPlan = & "$PSScriptRoot/project-graph.ps1" -Project $path
-$gameEntry = [IO.File]::Exists("$path/src/gameplay.wang")
+$gameEntry = $null -ne $meta.PSObject.Properties['gameplay']
+if ($gameEntry) {
+    if ($meta.gameplay -isnot [string] -or $meta.gameplay -cnotin 'src/gameplay.wang','src/GamePlay.wang') {
+        throw 'Missing or invalid project gameplay entry; refusing software fallback'
+    }
+    $gameSource=Get-Item -LiteralPath "$path/src" -Force
+    if (!$gameSource.PSIsContainer -or $gameSource.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'Expected a regular project source directory'
+    }
+    $leaf=[IO.Path]::GetFileName($meta.gameplay)
+    $match=@(Get-ChildItem -LiteralPath $gameSource.FullName -Filter $leaf -Force | Where-Object { $_.Name -ceq $leaf })
+    if ($match.Count -ne 1 -or $match[0].PSIsContainer -or $match[0].Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'Missing or invalid project gameplay entry; refusing software fallback'
+    }
+}
 if (!$gameEntry -and $PSBoundParameters.ContainsKey('GraphicsBackend')) {
     throw 'GraphicsBackend requires a GPU gameplay project, not a software demo'
 }
-if ($meta.PSObject.Properties['gameplay'] -and (!$gameEntry -or $meta.gameplay -cne 'src/gameplay.wang')) {
-    throw 'Missing or invalid project gameplay entry; refusing software fallback'
+$moduleOptions = @{}
+if ($PSBoundParameters.ContainsKey('StripLevel')) {
+    if (!$gameEntry -or !$meta.PSObject.Properties['gameplay']) { throw 'StripLevel requires a GPU gameplay project' }
+    $moduleOptions.StripLevel = $StripLevel
 }
 if ($Action -eq 'Info') {
     $identity = & "$PSScriptRoot/player-identity.ps1" -Project $path
@@ -231,7 +257,7 @@ try {
     if ($Action -eq 'Check') {
         if ($gameEntry) { $null = & "$engine/tools/player-identity.ps1" -Project $path }
         Invoke-Wang @('check','src/main.wang')
-        if ($gameEntry) { Invoke-Wang @('check','src/gameplay.wang') }
+        if ($gameEntry) { Invoke-Wang @('check',$meta.gameplay) }
         return
     }
     foreach ($dir in 'build','build/player','build/replay','build/shots') {
@@ -272,7 +298,7 @@ try {
         return
     }
     if ($gameEntry) {
-        & "$PSScriptRoot/windows/preview.ps1" -Project $path -GraphicsBackend $GraphicsBackend -NoLaunch:($Action -ne 'Play')
+        & "$PSScriptRoot/windows/preview.ps1" -Project $path -GraphicsBackend $GraphicsBackend -NoLaunch:($Action -ne 'Play') @moduleOptions
         return
     }
     $game = "$path/build/player/Game.exe"

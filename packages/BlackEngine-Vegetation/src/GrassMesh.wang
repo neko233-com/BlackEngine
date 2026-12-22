@@ -1,0 +1,123 @@
+// Rebuild only after a selection/LOD change. One visible blade is a ribbon
+// of 4, 2 or 1 quads. Its tip can be displaced in the vertex shader without
+// another CPU upload. Data is 4 tightly packed vec4s, 64 bytes per vertex.
+import "Vegetation.wang" as veg;
+@Version("1")
+
+fn Blades(n:int32,lod:int32)->int32{
+    if(lod==0){return n;}
+    if(lod==1){return (n+1)/2;}
+    return 1;
+}
+fn Quads(lod:int32)->int32{
+    if(lod==0){return 4;}
+    if(lod==1){return 2;}
+    return 1;
+}
+pub fn Required(p:veg.Patch,budget:int32)->int32 {
+    if(!p.ok || budget<0 || budget>1048576){return -1;}
+    var count:int32=0;var i:int32=0;
+    while(i<p.batches.Len()){
+        let b=p.batches.Get(i);
+        if(b.lod<0 || b.lod>2 || b.count<0 || b.count>b.indices.Len()){return -1;}
+        var j:int32=0;
+        while(j<b.count){
+            let index=b.indices.Get(j);
+            if(index<0 || index>=p.instances.Len()){return -1;}
+            let plant=p.instances.Get(index);
+            if(plant.blades<1 || plant.blades>64 || plant.lod!=b.lod){return -1;}
+            count+=6*Quads(b.lod)*Blades(plant.blades,b.lod);
+            if(count>budget){return -1;}
+            j+=1;
+        }
+        i+=1;
+    }
+    return count;
+}
+
+fn F(p:ptr,v:float64){Ptr.StoreI32(p,Math.Float32ToBits(v as float32) as int64);}
+
+pub class Buffer {
+    data:ptr;capacity:int32;vertices:int32;used:int64;ok:bool;
+
+    fn Vertex(item:veg.Instance,angle:float64,scale:float64,edge:float64,t:float64){
+        let q=Ptr.Add(self.data,self.used);
+        F(q,item.x);F(Ptr.Add(q,4),item.y);F(Ptr.Add(q,8),item.z);F(Ptr.Add(q,12),t);
+        F(Ptr.Add(q,16),((item.rgb/65536) as float64)/255.0);
+        F(Ptr.Add(q,20),((item.rgb/256%256) as float64)/255.0);
+        F(Ptr.Add(q,24),((item.rgb%256) as float64)/255.0);
+        F(Ptr.Add(q,28),1.0);
+        F(Ptr.Add(q,32),angle);F(Ptr.Add(q,36),item.height*scale);
+        F(Ptr.Add(q,40),item.width);F(Ptr.Add(q,44),edge);
+        F(Ptr.Add(q,48),item.phase);F(Ptr.Add(q,52),item.flex);
+        F(Ptr.Add(q,56),item.species as float64);F(Ptr.Add(q,60),item.height);
+        self.vertices+=1;self.used+=64;
+    }
+    fn Ribbon(item:veg.Instance,k:int32,count:int32,segments:int32){
+        let f=(k as float64)/(count as float64);
+        let angle=item.yaw+6.28318530718*f;
+        let scale=0.72+0.28*Math.Sin(item.phase+angle*2.3);
+        var i:int32=0;
+        while(i<segments){
+            let a=(i as float64)/(segments as float64);
+            let b=((i+1) as float64)/(segments as float64);
+            self.Vertex(item,angle,scale,-1.0,a);self.Vertex(item,angle,scale,1.0,a);self.Vertex(item,angle,scale,1.0,b);
+            self.Vertex(item,angle,scale,-1.0,a);self.Vertex(item,angle,scale,1.0,b);self.Vertex(item,angle,scale,-1.0,b);
+            i+=1;
+        }
+    }
+    pub fn Fill(p:veg.Patch)->bool {
+        if(!self.ok || Required(p,self.capacity)<0){return false;}
+        self.used=0;self.vertices=0;
+        var i:int32=0;
+        while(i<p.batches.Len()){
+            let b=p.batches.Get(i);
+            var j:int32=0;
+            while(j<b.count){
+                let item=p.instances.Get(b.indices.Get(j));
+                let n=Blades(item.blades,b.lod);
+                var k:int32=0;
+                while(k<n){self.Ribbon(item,k,n,Quads(b.lod));k+=1;}
+                j+=1;
+            }
+            i+=1;
+        }
+        return true;
+    }
+    pub fn Dispose(){
+        if(!Ptr.IsNull(self.data)){Ptr.Free(self.data);self.data=Ptr.Null();}
+        self.ok=false;self.vertices=0;self.used=0;
+    }
+}
+pub fn New(capacity:int32)->Buffer{
+    let stream=new Buffer{data:Ptr.Null(),capacity:capacity,vertices:0,used:0,ok:false};
+    if(capacity>0 && capacity<=1048576){
+        stream.data=Ptr.Alloc((capacity as int64)*64);
+        stream.ok= !Ptr.IsNull(stream.data);
+    }
+    return stream;
+}
+
+// Attribute layout: Position, Color, TexCoord0 and TexCoord1 (all float4).
+// This is the same gust formula as Patch.Flow. Displacement is zero at roots.
+pub fn Deform()->string{
+    return r#"
+vec3 grassPosition(vec4 base,vec4 shape,vec4 motion,vec3 flow){
+    float t=base.w;
+    float phase=motion.x;
+    float swell=sin(flow.x*1.65+base.x*.86+base.z*.47+phase*.21);
+    float ripple=sin(flow.x*3.07+phase);
+    float k=motion.w*motion.y*(.52+.34*swell+.14*ripple);
+    vec2 axis=vec2(cos(shape.x),sin(shape.x));
+    vec2 perp=vec2(axis.y,-axis.x);
+    float broad=step(1.5,motion.z);
+    float width=shape.z*mix(.060,.146,broad)*(.82+.57*sin(3.14*t))*(1.-t*t*.98);
+    vec3 root=base.xyz;
+    root.xz+=axis*shape.z*(.08+t*t*.22);
+    root.xz+=perp*(shape.w*width+.06*shape.z*t*sin(phase+t*5.+flow.x*2.));
+    root.y+=shape.y*t;
+    root.xz+=flow.yz*k*t*t;
+    return root;
+}
+"#;
+}

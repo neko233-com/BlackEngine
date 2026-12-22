@@ -11,7 +11,7 @@ param(
 $ErrorActionPreference='Stop'
 $root=(Get-Item "$PSScriptRoot/../..").FullName
 . "$root/tools/wang.ps1"
-if (!$env:WANG_EXE) { $env:WANG_EXE=(Get-Item "$root/../wang/target/release/wang.exe").FullName }
+$particleCompiler=Get-Wang
 $run=[IO.Directory]::CreateDirectory("$root/build/mumu-particles/$([guid]::NewGuid().ToString('N'))").FullName
 Write-Host "MuMu particle evidence: $run"
 if ($Live) { . "$PSScriptRoot/tests/live-particles.ps1" }
@@ -94,23 +94,23 @@ function New-Reference {
     # Integer VFX1 hash intentionally excludes the presentation space. Neither
     # the Android projection nor a host-side port computes these expectations.
     $ref=[IO.Directory]::CreateDirectory("$run/reference").FullName
-    Copy-Item -LiteralPath "$root/src/particles/Vfx.wang","$root/src/particles/PlayerEmitter.wang" -Destination $ref
+    & "$root/tools/stage-vfx.ps1" -Stage $ref
     @'
-import "PlayerEmitter.wang" as emitter;
-@version("1")
+import "src/particles/PlayerEmitter.wang" as emitter;
+@Version("1")
 fn main() {
-    let e = emitter.create(233, false, 24, 48, 48, 0, 1000, 0, 16758861);
-    Io.Println(emitter.hash(e));
+    let e = emitter.Create(233, false, 24, 48, 48, 0, 1000, 0, 16758861);
+    Io.Println(emitter.Hash(e));
     var i: int64 = 0;
     while (i < 1024) {
-        i = emitter.advance(e, 1);
+        i = emitter.Advance(e, 1);
         if (i < 0) { return; }
-        Io.Println(emitter.hash(e));
+        Io.Println(emitter.Hash(e));
     }
 }
 '@ | Set-Content -LiteralPath "$ref/reference.wang" -Encoding utf8NoBOM
-    $values=@(& (Get-Wang) run "$ref/reference.wang")
-    if ($LASTEXITCODE -or $values.Count -ne 1025 -or ($values -cnotmatch '^\d+$')) { throw 'Invalid Wang particle reference' }
+    $values=@(Invoke-BeProcess $particleCompiler @('run',"$ref/reference.wang") 180)
+    if ($values.Count -ne 1025 -or ($values -cnotmatch '^\d+$')) { throw 'Invalid Wang particle reference' }
     $values | Set-Content -LiteralPath "$ref/hashes.txt" -Encoding ascii
     return $values
 }
@@ -305,8 +305,8 @@ $hashes=@(New-Reference)
 if ($Live) {
     $source=[IO.File]::ReadAllText("$run/reference/reference.wang").Replace('233, false','234, true')
     [IO.File]::WriteAllText("$run/reference/updated.wang",$source)
-    $replacement=@(& (Get-Wang) run "$run/reference/updated.wang")
-    if ($LASTEXITCODE -or $replacement.Count -ne 1025 -or $replacement[8] -eq $hashes[8]) { throw 'Missing second VFX1 reference' }
+    $replacement=@(Invoke-BeProcess $particleCompiler @('run',"$run/reference/updated.wang") 180)
+    if ($replacement.Count -ne 1025 -or $replacement[8] -eq $hashes[8]) { throw 'Missing second VFX1 reference' }
     $replacement | Set-Content -LiteralPath "$run/reference/updated.txt" -Encoding ascii
 }
 $modes=$Live ? @('disabled','world3d','canvas2d') : @('disabled','world3d','canvas3d','canvas2d','upgrade2d')

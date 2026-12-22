@@ -1,0 +1,280 @@
+// Container checks only. No file access, URI resolution, script loading or
+// claims about renderability. Every parser is confined to the supplied span.
+import binary;
+import checksum;
+import jsonwire;
+import png;
+import utf8;
+import wav;
+import "Tga.wang" as tga;
+import "../../wang-obj/src/lib.wang" as obj;
+@Version("1")
+
+pub class Result { ok: bool; kind: string; error: string; }
+
+fn Fail(reason: string) -> Result {
+    return new Result { ok:false, kind:"", error:reason };
+}
+
+fn Checked(ok: bool, kind: string, ext: string) -> Result {
+    if (!ok) { return Fail("invalid_"+ext); }
+    return new Result { ok:true, kind:kind, error:"" };
+}
+
+fn Fits(w: int64,h: int64) -> bool {
+    return w>0 && h>0 && w<=67108864/h;
+}
+
+// jsonwire scans a bounded window without throwing on malformed JSON. Read
+// only direct members of an object. A nested version is not asset.version.
+fn Member(doc: jsonwire.Scan,start: int32,key: string) -> int32 {
+    let tokens=doc.tokens;
+    if (start<0 || start>=tokens.Len() || tokens.Get(start).kind!="object_start") { return -1; }
+    var depth: int32=1;
+    var i=start+1;
+    var result: int32= -1;
+    while (i<tokens.Len() && depth>0) {
+        let t=tokens.Get(i);
+        if (t.kind=="object_start" || t.kind=="array_start") { depth+=1; }
+        if (t.kind=="object_end" || t.kind=="array_end") { depth-=1; }
+        if (depth==1 && t.kind=="key" && doc.data.Slice(t.start,t.end).AsString()==key) {
+            if (result>=0) { return -2; }
+            result=i+2;
+        }
+        i+=1;
+    }
+    return result;
+}
+
+fn Glb(data: bytes,off: int32,n: int32) -> bool {
+    if (n<24 || n%4!=0 || binary.read_le(data,off,4)!=0x46546c67 ||
+        binary.read_le(data,off+4,4)!=2 || binary.read_le(data,off+8,4)!=n ||
+        binary.read_le(data,off+16,4)!=0x4e4f534a) { return false; }
+    let length=binary.read_le(data,off+12,4);
+    if (length<4 || length%4!=0 || length>n-20) { return false; }
+    let doc=jsonwire.scan_window(data,off+20,length as int32,16777216,96,524288);
+    if (!doc.ok) { return false; }
+    let asset=Member(doc,0,"\"asset\"");
+    let version=Member(doc,asset,"\"version\"");
+    if (version<0) { return false; }
+    let token=doc.tokens.Get(version);
+    if (doc.data.Slice(token.start,token.end).AsString()!="\"2.0\"") { return false; }
+
+    // Self-contained exports have either no buffer or a first, embedded
+    // buffer followed by at most three alignment bytes in the BIN chunk.
+    let p=off+20+(length as int32);
+    let remaining=off+n-p;
+    let buffers=Member(doc,0,"\"buffers\"");
+    if (buffers== -1) { return remaining==0; }
+    if (buffers<0 || doc.tokens.Get(buffers).kind!="array_start" || remaining<8) { return false; }
+    let index=Member(doc,buffers+1,"\"byteLength\"");
+    if (index<0 || Member(doc,buffers+1,"\"uri\"")!= -1) { return false; }
+    let b=doc.tokens.Get(index);
+    let span=jsonwire.read_i64_window(doc.data,b.start,b.end-b.start);
+    let bin=binary.read_le(data,p,4);
+    return binary.read_le(data,p+4,4)==0x004e4942 && bin==remaining-8 &&
+        span.ok && span.value>0 && span.value<=bin && bin-span.value<4;
+}
+
+// png.inspect_rgba8_container handles the standard three-chunk atlas.
+// Artists' RGB8 images and consecutive IDAT chunks need a wider container
+// check. Validate every CRC without inflating or allocating a pixel buffer.
+fn Png(data: bytes,off: int32,n: int32) -> bool {
+    if (png.inspect_rgba8_container(data,off,n,n,67108864).ok) { return true; }
+    if (n<63 || binary.read_be(data,off,4)!=0x89504e47 || binary.read_be(data,off+4,4)!=0x0d0a1a0a ||
+        binary.read_be(data,off+8,4)!=13 || binary.read_be(data,off+12,4)!=0x49484452 ||
+        !Fits(binary.read_be(data,off+16,4),binary.read_be(data,off+20,4)) ||
+        data[off+24]!=8 || (data[off+25]!=2 && data[off+25]!=6) ||
+        data[off+26]!=0 || data[off+27]!=0 || data[off+28]!=0) { return false; }
+    let crc=checksum.new_crc32();
+    var p=off+8;
+    let end=off+n;
+    var idat: int32=0;
+    var started=false;
+    var closed=false;
+    while (end-p>=12) {
+        let span=binary.read_be(data,p,4);
+        if (span>end-p-12) { return false; }
+        let size=span as int32;
+        let tag=binary.read_be(data,p+4,4);
+        crc.reset();
+        if (!crc.write_window(data,p+4,size+4) || crc.sum()!=binary.read_be(data,p+8+size,4)) { return false; }
+        if (tag==0x49454e44) { return size==0 && p==end-12 && idat>=6; }
+        if (tag==0x49444154) {
+            if (closed) { return false; }
+            idat+=size; started=true;
+        } else if (p!=off+8) {
+            if (tag==0x504c5445) {
+                if (started || size==0 || size>768 || size%3!=0) { return false; }
+            } else if (data[p+4]<97 || data[p+4]>122) { return false; }
+            closed=started;
+        }
+        p+=12+size;
+    }
+    return false;
+}
+
+// JPEG marker lengths include the length field itself. Require a valid
+// frame header, at least one scan with payload, and a terminal EOI.
+fn Jpeg(data: bytes,off: int32,n: int32) -> bool {
+    let end=off+n;
+    if (n<16 || binary.read_be(data,off,2)!=0xffd8 || binary.read_be(data,end-2,2)!=0xffd9) { return false; }
+    var p=off+2;
+    var channels: int32=0;
+    var segments: int32=0;
+    while (end-p>=6 && segments<2048) {
+        if (data[p]!=255) { return false; }
+        while (p<end && data[p]==255) { p+=1; }
+        if (end-p<5) { return false; }
+        let marker=data[p];
+        p+=1; segments+=1;
+        let len=binary.read_be(data,p,2);
+        if (len<2 || len>end-p-2) { return false; }
+        if (marker>=192 && marker<=194) {
+            if (channels!=0 || len<11 || data[p+2]!=8 ||
+                !Fits(binary.read_be(data,p+5,2),binary.read_be(data,p+3,2))) { return false; }
+            channels=data[p+7] as int32;
+            if (channels<1 || channels>4 || len!=8+3*channels) { return false; }
+        } else if (marker==218) {
+            if (channels==0 || len<8) { return false; }
+            let components=data[p+2] as int32;
+            return components>0 && components<=channels && len==6+2*components && len<end-p-2;
+        } else if (marker<192 || (marker>=208 && marker<=217)) { return false; }
+        p+=len as int32;
+    }
+    return false;
+}
+
+fn Fbx(data: bytes,off: int32,n: int32) -> bool {
+    if (n<40) { return false; }
+    if (data.Slice(off,off+20)==b"Kaydara FBX Binary  ") {
+        if (data[off+20]!=0 || data[off+21]!=26 || data[off+22]!=0) { return false; }
+        let version=binary.read_le(data,off+23,4);
+        if (version<7000 || version>=8000) { return false; }
+        // 7.5 switched to 64-bit offsets. The supplied span is int32, so
+        // high words of node end and property byte count must be zero.
+        var width: int32=4;
+        if (version>=7500) { width=8; }
+        let header=width*3+1;
+        var p: int32=27;
+        var nodes: int32=0;
+        while (n-p>=header && nodes<65536) {
+            let start=off+p;
+            let stop=binary.read_le(data,start,4);
+            if (stop==0) {
+                var j: int32=0;
+                while (j<header) { if (data[start+j]!=0) { return false; } j+=1; }
+                return nodes>0;
+            }
+            if (width==8 && (binary.read_le(data,start+4,4)!=0 ||
+                binary.read_le(data,start+12,4)!=0 || binary.read_le(data,start+20,4)!=0)) { return false; }
+            let name=data[start+header-1] as int64;
+            let properties=binary.read_le(data,start+width*2,4);
+            if (name==0 || stop>n || stop<p+header+name+properties) { return false; }
+            p=stop as int32;
+            nodes+=1;
+        }
+        return false;
+    }
+    if (n>16777216 || data.Slice(off,off+5)!=b"; FBX") { return false; }
+    let body=data.Slice(off,off+n);
+    if (!utf8.valid(body)) { return false; }
+    let text=body.AsString();
+    return text.IndexOf("FBXHeaderExtension:")>0 && text.IndexOf("Objects:")>0 &&
+        text.IndexOf(r#"{"#)>0 && text.IndexOf(r#"}"#)>0;
+}
+
+// The OBJ reader converts numeric tokens directly. Reject malformed values
+// before those conversions, including integer indices outside int32.
+fn Number(text: string,integer: bool) -> bool {
+    let b=text.AsBytes();
+    let n=b.Len();
+    if (n==0 || n>48) { return false; }
+    var i: int32=0;
+    if (b[0]==45 || b[0]==43) { i+=1; }
+    if (integer && n-i>9) { return false; }
+    var point=false;
+    var digits: int32=0;
+    while (i<n) {
+        let c=b[i]; i+=1;
+        if (c>=48 && c<=57) { digits+=1; }
+        else if (!integer && !point && c==46) { point=true; }
+        else if (!integer && digits>0 && (c==69 || c==101)) {
+            if (i<n && (b[i]==43 || b[i]==45)) { i+=1; }
+            if (i==n || n-i>3) { return false; }
+            var power: int32=0;
+            while (i<n) {
+                if (b[i]<48 || b[i]>57) { return false; }
+                power=power*10+(b[i] as int32)-48; i+=1;
+            }
+            return power<=250;
+        } else { return false; }
+    }
+    return digits>0;
+}
+
+fn Obj(data: bytes,off: int32,n: int32) -> bool {
+    if (n<12 || n>16777216) { return false; }
+    let bytesIn=data.Slice(off,off+n);
+    if (!utf8.valid(bytesIn)) { return false; }
+    let text=bytesIn.AsString().Replace("\t"," ");
+    let lines=text.Split("\n");
+    var i: int32=0;
+    while (i<lines.Len()) {
+        let pieces=lines.Get(i).Trim().Split(" ");
+        let tag=pieces.Get(0);
+        if (tag=="v" || tag=="vn" || tag=="vt" || tag=="f") {
+            var fields: int32=0;
+            var j: int32=1;
+            while (j<pieces.Len()) {
+                let token=pieces.Get(j); j+=1;
+                if (token!="") {
+                    if (tag=="f") {
+                        let refs=token.Split("/");
+                        if (refs.Len()>3 || !Number(refs.Get(0),true)) { return false; }
+                        var k: int32=1;
+                        while (k<refs.Len()) {
+                            if (refs.Get(k)!="" && !Number(refs.Get(k),true)) { return false; }
+                            k+=1;
+                        }
+                    } else if (!Number(token,false)) { return false; }
+                    fields+=1;
+                }
+            }
+            if (fields<2 || (tag!="vt" && fields<3)) { return false; }
+        }
+        i+=1;
+    }
+    let model=obj.Parse(text);
+    if (model.Positions.Len()<3 || obj.TriangleCount(model)<1) { return false; }
+    i=0;
+    while (i<model.Faces.Len()) {
+        let face=model.Faces.Get(i);
+        var j: int32=0;
+        while (j<face.V.Len()) {
+            if (face.V.Get(j)<0 || face.V.Get(j)>=model.Positions.Len() ||
+                face.Vt.Get(j)< -1 || face.Vt.Get(j)>=model.TexCoords.Len() ||
+                face.Vn.Get(j)< -1 || face.Vn.Get(j)>=model.Normals.Len()) { return false; }
+            j+=1;
+        }
+        i+=1;
+    }
+    return true;
+}
+
+pub fn Inspect(path: string,data: bytes,offset: int32,size: int32) -> Result {
+    let name=path.ToLower();
+    if (name.EndsWith(".uasset") || name.EndsWith(".umap")) { return Fail("unreal_native"); }
+    if (offset<0 || size<0 || offset>data.Len() || size>data.Len()-offset) { return Fail("invalid_window"); }
+    if (name.EndsWith(".glb")) { return Checked(Glb(data,offset,size),"model/glb","glb"); }
+    if (name.EndsWith(".png")) { return Checked(Png(data,offset,size),"image/png","png"); }
+    if (name.EndsWith(".jpg") || name.EndsWith(".jpeg")) { return Checked(Jpeg(data,offset,size),"image/jpeg","jpeg"); }
+    if (name.EndsWith(".wav")) {
+        let info=wav.inspect_pcm16(data,offset,size,1073741823,4096);
+        return Checked(info.ok && info.frames>0,"audio/wav","wav");
+    }
+    if (name.EndsWith(".fbx")) { return Checked(Fbx(data,offset,size),"source/fbx","fbx"); }
+    if (name.EndsWith(".obj")) { return Checked(Obj(data,offset,size),"source/obj","obj"); }
+    if (name.EndsWith(".tga")) { return Checked(tga.Valid(data,offset,size),"source/tga","tga"); }
+    return Fail("unsupported");
+}

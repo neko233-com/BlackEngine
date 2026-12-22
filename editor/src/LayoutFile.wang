@@ -2,12 +2,13 @@
 import gui;
 import "Host.wang" as host;
 import "Layouts.wang" as sizes;
+import "ProjectPaths.wang" as limits;
 @Version("1")
 
 fn K(name:string)->ptr{return Ptr.Resolve("kernel32.dll",name);}
 
 fn Component(name:string)->bool{
-    if(name=="" || name.Trim()!=name || name.EndsWith(".")){return false;}
+    if(name=="" || limits.Units(name)>255 || name.Trim()!=name || name.EndsWith(".")){return false;}
     let stem=name.Split(".").Get(0).Trim().ToLower();
     if(stem=="con" || stem=="aux" || stem=="prn" || stem=="nul" || stem=="conin$" || stem=="conout$"){return false;}
     return !(stem.Len()==4 && (stem.StartsWith("com") || stem.StartsWith("lpt")) &&
@@ -16,20 +17,25 @@ fn Component(name:string)->bool{
 
 // Open each parent itself without FILE_SHARE_DELETE, refusing reparse points
 // and short-name aliases. Hold all handles until the read or rename finishes.
-fn Pin(handles:List<ptr>,path:string,buf:ptr)->bool{
-    let name=gui.to_utf16(path);
-    let h=Ptr.CallPtr(K("CreateFileW"),name,128,3,0,3,35651584,0);
-    Ptr.Free(name);
-    if(Ptr.CallI32(K("GetFileType"),h)!=1){return false;}
-    handles.Push(h);
-    if(Ptr.CallI32(K("GetFileInformationByHandle"),h,buf)==0){return false;}
-    let attrs=Ptr.LoadI32(buf);
-    if(attrs/1024%2!=0 || attrs/16%2!=1){return false;}
-    let n=Ptr.CallI32(K("GetFinalPathNameByHandleW"),h,buf,4096,0);
-    return n>0 && n<4096 && gui.from_utf16(buf).ToLower()=="\\\\?\\"+path.ToLower();
+class DirectoryPins {
+    held:List<ptr>;
+    fn Pin(path:string,buf:ptr)->bool{
+        let name=gui.to_utf16(limits.Local(path));
+        let h=Ptr.CallPtr(K("CreateFileW"),name,128,3,0,3,35651584,0);
+        Ptr.Free(name);
+        if(Ptr.CallI32(K("GetFileType"),h)!=1){return false;}
+        self.held.Push(h);
+        if(Ptr.CallI32(K("GetFileInformationByHandle"),h,buf)==0){return false;}
+        let attrs=Ptr.LoadI32(buf);
+        if(attrs/1024%2!=0 || attrs/16%2!=1){return false;}
+        return host.SameFile(h,path);
+    }
+    fn Close(){
+        while(self.held.Len()>0){Ptr.CallI32(K("CloseHandle"),self.held.Pop());}
+    }
 }
-fn Prepare(handles:List<ptr>,path:string,buf:ptr)->bool{
-    if(path.Len()<8 || path.Len()>4095 || path.Substr(1,2)!=":\\" ||
+fn Prepare(handles:DirectoryPins,path:string,buf:ptr)->bool{
+    if(path.Len()<8 || limits.Local(path)=="" || path.Substr(1,2)!=":\\" ||
        !"abcdefghijklmnopqrstuvwxyz".Contains(path.Substr(0,1).ToLower()) ||
        !path.ToLower().EndsWith(".bel") || path.Contains("..") || path.Contains("\\\\")){return false;}
     let bytes=path.AsBytes();
@@ -48,7 +54,7 @@ fn Prepare(handles:List<ptr>,path:string,buf:ptr)->bool{
     i=3;
     while(i<path.Len()){
         if(path.Substr(i,1)=="\\"){
-            if(!Component(path.Substr(start,i-start)) || !Pin(handles,path.Substr(0,i),buf)){return false;}
+            if(!Component(path.Substr(start,i-start)) || !handles.Pin(path.Substr(0,i),buf)){return false;}
             start=i+1;
         }
         i+=1;
@@ -68,7 +74,7 @@ fn Load(path:string)->string{
 // FILE_RENAME_INFO on Windows x64. ReplaceIfExists stays FALSE, including
 // when another process creates the destination after we started writing.
 fn Publish(h:ptr,path:string)->bool{
-    let name=gui.to_utf16(path);
+    let name=gui.to_utf16(limits.Local(path));
     let n=Ptr.CallI32(K("lstrlenW"),name)*2;
     let info=Ptr.Alloc(24+n);
     if(Ptr.IsNull(info)){Ptr.Free(name);return false;}
@@ -87,7 +93,7 @@ fn Create(path:string,body:string,buf:ptr)->bool{
     let data=Ptr.ToCstr(body);
     if(Ptr.IsNull(data)){return false;}
     if(host.CStrLen(data)!=(n as int64)){Ptr.Free(data);return false;}
-    let name=gui.to_utf16(path+"."+id+".tmp");
+    let name=gui.to_utf16(limits.Local(limits.Sibling(path,id,"\\")));
     // GENERIC_WRITE | DELETE, no sharing, CREATE_NEW, OPEN_REPARSE_POINT.
     let h=Ptr.CallPtr(K("CreateFileW"),name,1073807360,0,0,1,2097280,0);
     Ptr.Free(name);
@@ -109,13 +115,13 @@ fn Access(path:string,body:string)->string{
     let target=path.Replace("/","\\");
     let buf=Ptr.Alloc(8192);
     if(Ptr.IsNull(buf)){return "";}
-    let handles:List<ptr> = List.New();
+    let handles=new DirectoryPins{held:List.New()};
     var result="";
     if(Prepare(handles,target,buf)){
         if(body==""){result=Load(target);}
         else if(Create(target,body,buf)){result=body;}
     }
-    while(handles.Len()>0){Ptr.CallI32(K("CloseHandle"),handles.Pop());}
+    handles.Close();
     Ptr.Free(buf);
     return result;
 }
@@ -124,7 +130,7 @@ fn PosixNormalize(path:string)->string{
     return path.Replace("\\","/");
 }
 fn PosixValidPath(path:string)->bool{
-    if(path.Len()<6 || path.Len()>240 || !path.StartsWith("/")){return false;}
+    if(path.Len()<6 || limits.Units(path)>4096 || !path.StartsWith("/")){return false;}
     if(path.Contains("..") || path.Contains("//")){return false;}
     if(!path.ToLower().EndsWith(".bel")){return false;}
     let parts=path.Split("/");

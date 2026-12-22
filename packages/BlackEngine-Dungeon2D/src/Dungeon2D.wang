@@ -1,0 +1,308 @@
+// A cell ID is y*width+x. The whole tile layer, including its wall border,
+// is copied once. Published maps are read-only and reusable by many players.
+@Version("1")
+
+pub class Config {
+    seed:int64;cols:int32;rows:int32;span:int32;minSize:int32;maxSize:int32;
+}
+
+pub fn Defaults()->Config {
+    return new Config{seed:233,cols:5,rows:3,span:11,minSize:5,maxSize:7};
+}
+
+// Park-Miller state in [1,2147483646]. All products fit in signed int64.
+class Random {
+    state:int64;
+    fn Pick(count:int32)->int32 {
+        self.state=(self.state*48271)%2147483647;
+        return (self.state%count) as int32;
+    }
+}
+
+pub class Room {
+    id:int32; parent:int32; depth:int32; center:int32;
+    x:int32; y:int32; width:int32; height:int32;
+
+    fn Attach(parent:int32,depth:int32) {self.parent=parent;self.depth=depth;}
+}
+
+class Frontier {
+    edges:List<int32>;
+    // Room IDs fit into 6 bits each. Each room contributes at most four edges.
+    fn Expand(id:int32,cfg:Config) {
+        let base=id*64+id;
+        if (id>=cfg.cols) {self.edges.Push(base-cfg.cols);}
+        if (id%cfg.cols<cfg.cols-1) {self.edges.Push(base+1);}
+        if (id<(cfg.rows-1)*cfg.cols) {self.edges.Push(base+cfg.cols);}
+        if (id%cfg.cols>0) {self.edges.Push(base-1);}
+    }
+    fn Take(rng:Random)->int32 {
+        let pos=rng.Pick(self.edges.Len());
+        let edge=self.edges.Get(pos);
+        let tail=self.edges.Pop();
+        if (pos<self.edges.Len()) {self.edges.Set(pos,tail);}
+        return edge;
+    }
+}
+
+// Reuse queue storage between the two progression checks.
+class Search {
+    prev:List<int32>;queue:List<int32>;
+
+    fn Visit(m:Map,src:int32,dst:int32,unlocked:bool) {
+        if (dst>=0 && dst<self.prev.Len() && self.prev.Get(dst)<0 && m.Walkable(dst,unlocked)) {
+            self.prev.Set(dst,src);
+            self.queue.Push(dst);
+        }
+    }
+
+    fn Flood(m:Map,origin:int32,unlocked:bool) {
+        self.queue.Clear();self.prev.Clear();
+        var n:int32=0;
+        while (n<m.cells.Len()) {self.prev.Push(-1);n+=1;}
+        self.prev.Set(origin,origin);self.queue.Push(origin);
+        var i:int32=0;
+        while (i<self.queue.Len()) {
+            let c=self.queue.Get(i);i+=1;
+            // The validated outer wall makes all four neighbours in-bounds.
+            self.Visit(m,c,c-m.width,unlocked);
+            self.Visit(m,c,c+1,unlocked);
+            self.Visit(m,c,c+m.width,unlocked);
+            self.Visit(m,c,c-1,unlocked);
+        }
+    }
+}
+
+pub class Map {
+    ok:bool;error:string;width:int32;height:int32;
+    start:int32;key:int32;door:int32;exit:int32;
+    rooms:List<Room>;cells:bytes;digest:int64;
+
+    pub fn Tile(x:int32,y:int32)->int32 {
+        if (!self.ok || x<0 || y<0 || x>=self.width || y>=self.height) {return -1;}
+        return self.cells[y*self.width+x];
+    }
+
+    fn Walkable(cell:int32,unlocked:bool)->bool {
+        if (cell<0 || cell>=self.cells.Len()) {return false;}
+        let tile=self.cells[cell];
+        return tile>0 && (tile!=4 || unlocked);
+    }
+
+    pub fn CanEnter(cell:int32,unlocked:bool)->bool {
+        return self.ok && self.Walkable(cell,unlocked);
+    }
+
+    // Includes both endpoints. This query has fixed inventory; to collect a
+    // key, request one path to the key and a second unlocked path from it.
+    pub fn Path(origin:int32,target:int32,unlocked:bool)->List<int32> {
+        let path:List<int32> = List.New();
+        if (!self.CanEnter(origin,unlocked) || !self.CanEnter(target,unlocked)) {return path;}
+        let s=new Search{prev:List.New(),queue:List.New()};
+        s.Flood(self,origin,unlocked);
+        if (s.prev.Get(target)<0) {return path;}
+        var c=target;
+        while (c!=origin) {path.Push(c);c=s.prev.Get(c);}
+        path.Push(origin);
+        var a:int32=0;var b=path.Len()-1;
+        while (a<b) {
+            let temp=path.Get(a);path.Set(a,path.Get(b));path.Set(b,temp);
+            a+=1;b-=1;
+        }
+        return path;
+    }
+
+    pub fn Hash()->int64 {return self.digest;}
+
+    fn CarveRooms(cfg:Config,rng:Random) {
+        let choices=(cfg.maxSize-cfg.minSize)/2+1;
+        var i:int32=0;
+        while (i<cfg.cols*cfg.rows) {
+            let cx=(i%cfg.cols)*cfg.span+cfg.span/2;
+            let cy=(i/cfg.cols)*cfg.span+cfg.span/2;
+            let w=cfg.minSize+2*rng.Pick(choices);
+            let h=cfg.minSize+2*rng.Pick(choices);
+            let x=cx-w/2;let y=cy-h/2;
+            self.rooms.Push(new Room{id:i,parent: -1,depth: -1,center:cy*self.width+cx,
+                x:x,y:y,width:w,height:h});
+            var row=y;
+            while (row<y+h) {
+                var col=x;
+                while (col<x+w) {self.cells[row*self.width+col]=1;col+=1;}
+                row+=1;
+            }
+            i+=1;
+        }
+    }
+
+    fn Connect(cfg:Config,rng:Random) {
+        let f=new Frontier{edges:List.New()};
+        let root=rng.Pick(self.rooms.Len());
+        self.rooms.Get(root).Attach(-1,0);
+        f.Expand(root,cfg);
+        var last=root;
+        while (f.edges.Len()>0) {
+            let edge=f.Take(rng);
+            let child=self.rooms.Get(edge%64);
+            if (child.depth<0) {
+                let parent=self.rooms.Get(edge/64);
+                child.Attach(parent.id,parent.depth+1);
+                if (child.depth>self.rooms.Get(last).depth) {last=child.id;}
+                f.Expand(child.id,cfg);
+                let step=(child.center-parent.center)/cfg.span;
+                var cell=parent.center+step;
+                while (cell!=child.center) {self.cells[cell]=1;cell+=step;}
+            }
+        }
+
+        // The deepest chamber is a leaf. Only its incoming corridor enters
+        // that slot. Choose a key off the exit path unless the tree is linear.
+        let goal=self.rooms.Get(last);
+        let branch=Bytes.New(self.rooms.Len());
+        var id=last;
+        while (id>=0) {branch[id]=1;id=self.rooms.Get(id).parent;}
+        var bestDepth:int32=0;
+        var keyRoom=goal.parent;
+        var i:int32=0;
+        while (i<self.rooms.Len()) {
+            let room=self.rooms.Get(i);
+            if (branch[i]==0 && room.depth>bestDepth) {
+                bestDepth=room.depth;keyRoom=i;
+            }
+            i+=1;
+        }
+        // Advance in whole cells. Averaging IDs offsets a vertical doorway
+        // by half a row because neighbouring room centres are an odd span apart.
+        let stride=(self.rooms.Get(goal.parent).center-goal.center)/cfg.span;
+        let midpoint=goal.center+stride*(cfg.span/2);
+        self.cells[self.rooms.Get(root).center]=2;
+        self.cells[self.rooms.Get(keyRoom).center]=3;
+        self.cells[midpoint]=4;
+        self.cells[goal.center]=5;
+    }
+
+    fn Build(cfg:Config)->string {
+        let rng=new Random{state:cfg.seed+1};
+        self.width=cfg.cols*cfg.span;self.height=cfg.rows*cfg.span;
+        self.cells=Bytes.New(self.width*self.height);
+        self.CarveRooms(cfg,rng);
+        self.Connect(cfg,rng);
+        return self.Commit();
+    }
+
+    // Validate geometry before any unguarded neighbour access.
+    fn Markers()->string {
+        self.start= -1;self.key= -1;self.door= -1;self.exit= -1;
+        var i:int32=0;
+        while (i<self.cells.Len()) {
+            let value=self.cells[i];
+            let col=i%self.width;
+            if (value!=0 && (col==0 || col==self.width-1 ||
+                i<self.width || i>=self.cells.Len()-self.width)) {return "open_border";}
+            if (value==2) {
+                if (self.start>=0) {return "duplicate_start";}
+                self.start=i;
+            } else if (value==3) {
+                if (self.key>=0) {return "duplicate_key";}
+                self.key=i;
+            } else if (value==4) {
+                if (self.door>=0) {return "duplicate_door";}
+                self.door=i;
+            } else if (value==5) {
+                if (self.exit>=0) {return "duplicate_exit";}
+                self.exit=i;
+            }
+            i+=1;
+        }
+        if (self.start<0) {return "missing_start";}
+        if (self.key<0) {return "missing_key";}
+        if (self.door<0) {return "missing_door";}
+        if (self.exit<0) {return "missing_exit";}
+        return "";
+    }
+
+    fn Progression()->string {
+        let s=new Search{prev:List.New(),queue:List.New()};
+        s.Flood(self,self.start,false);
+        if (s.prev.Get(self.key)<0) {return "key_unreachable";}
+        if (s.prev.Get(self.exit)>=0) {return "door_bypass";}
+        s.Flood(self,self.key,true);
+        if (s.prev.Get(self.exit)<0) {return "exit_unreachable";}
+        var i:int32=0;
+        while (i<self.cells.Len()) {
+            if (self.cells[i]>0 && s.prev.Get(i)<0) {return "disconnected_floor";}
+            i+=1;
+        }
+        return "";
+    }
+
+    pub fn Check()->string {
+        if (!self.ok) {return self.error;}
+        return self.Progression();
+    }
+
+    fn Commit()->string {
+        let reason=self.Markers();
+        if (reason!="") {return reason;}
+        let issue=self.Progression();
+        if (issue!="") {return issue;}
+        var h:int64=self.width*257+self.height;
+        var i:int32=0;
+        while (i<self.cells.Len()) {h=(h*257+self.cells[i])%1000000007;i+=1;}
+        self.digest=h;self.ok=true;
+        return "";
+    }
+}
+
+fn Empty(reason:string)->Map {
+    return new Map{ok:false,error:reason,width:0,height:0,start: -1,key: -1,
+        door: -1,exit: -1,rooms:List.New(),cells:Bytes.New(0),digest:0};
+}
+
+pub fn Generate(cfg:Config)->Map {
+    if (cfg.seed<0 || cfg.seed>2147483645) {return Empty("invalid_seed");}
+    if (cfg.cols<2 || cfg.cols>8 || cfg.rows<2 || cfg.rows>8) {return Empty("invalid_grid");}
+    if (cfg.span<7 || cfg.span>21 || cfg.span%2!=1) {return Empty("invalid_span");}
+    if (cfg.cols*cfg.span>128 || cfg.rows*cfg.span>128) {return Empty("grid_limit");}
+    if (cfg.minSize<3 || cfg.minSize%2!=1 || cfg.maxSize<cfg.minSize ||
+        cfg.maxSize%2!=1 || cfg.maxSize>cfg.span-4) {return Empty("invalid_room_size");}
+    let m=Empty("");
+    let reason=m.Build(cfg);
+    if (reason!="") {return Empty(reason);}
+    return m;
+}
+
+pub fn FromTiles(width:int64,height:int64,gids:List<int32>)->Map {
+    if (width<3 || width>128 || height<3 || height>128) {return Empty("invalid_dimensions");}
+    if (width*height!=gids.Len()) {return Empty("tile_count");}
+    let m=Empty("");
+    m.width=width as int32;m.height=height as int32;m.cells=Bytes.New(gids.Len());
+    var i:int32=0;
+    while (i<gids.Len()) {
+        let tile=gids.Get(i);
+        if (tile<0 || tile>5) {return Empty("invalid_tile");}
+        m.cells[i]=tile;i+=1;
+    }
+    let reason=m.Commit();
+    if (reason!="") {return Empty(reason);}
+    return m;
+}
+
+pub class Player {
+    ok:bool;digest:int64;cell:int32;steps:int64;hasKey:bool;escaped:bool;
+
+    pub fn Move(m:Map,dx:int32,dy:int32)->bool {
+        if (!self.ok || self.escaped || !m.ok || self.digest!=m.Hash()) {return false;}
+        if (!((dx==0 && (dy==1 || dy== -1)) || (dy==0 && (dx==1 || dx== -1)))) {return false;}
+        let next=self.cell+dy*m.width+dx;
+        if (!m.CanEnter(next,self.hasKey)) {return false;}
+        self.cell=next;self.steps+=1;
+        if (next==m.key) {self.hasKey=true;}
+        if (next==m.exit) {self.escaped=true;}
+        return true;
+    }
+}
+
+pub fn Spawn(m:Map)->Player {
+    return new Player{ok:m.ok,digest:m.Hash(),cell:m.start,steps:0,hasKey:false,escaped:false};
+}

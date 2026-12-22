@@ -1,0 +1,371 @@
+// A single native window for untimed image checks and the AB / BA pair.
+// No desktop event injection. Simulated keys use the ordinary cancel tape.
+import gui;
+import os;
+import "FinalFrames.wang" as output;
+import "../src/Pulse.wang" as pulse;
+import checksum;
+import "AppEvents.wang" as events;
+import "../../../src/render/FixedTick.wang" as fixed;
+import "../src/Combat.wang" as game;
+import "../src/Arena.wang" as arena;
+import "../src/Input.wang" as input;
+import "../src/Replay.wang" as replay;
+import "../src/Impact.wang" as impact;
+import "../src/Presentation.wang" as presentation;
+import "../src/Framing.wang" as camera;
+import "../src/FrameStats.wang" as stats;
+import "../src/Capture.wang" as capture;
+@Version("1")
+
+class Timings {
+    interval: List<int64>;
+    submit: List<int64>;
+    swap: List<int64>;
+    count: int32;
+    ticks:List<int64>;
+    fn Put(last: int64,drawn: int64,end: int64,tick:int64) {
+        Assert(last<=drawn && drawn<=end);
+        self.ticks.Set(self.count,tick);
+        self.interval.Set(self.count,end-last);
+        self.submit.Set(self.count,drawn-last);
+        self.swap.Set(self.count,end-drawn);
+        self.count+=1;
+    }
+    fn Report(name: string) {
+        Assert(self.count==480);
+        stats.Report(self.interval,name+" interval");
+        stats.Report(self.submit,name+" before_present");
+        stats.Report(self.swap,name+" present_cpu");
+        var i:int32=0;
+        var peak:int32=0;
+        var slow:int64=0;
+        while (i<self.count) {
+            let us=self.interval.Get(i);
+            if (us>self.interval.Get(peak)) { peak=i; }
+            if (us>16670) {
+                if (slow<5) { Io.Println("slow {name} frame="+ToString(i+1)+" tick="+ToString(self.ticks.Get(i))+
+                    " interval_us="+ToString(us)+" before_us="+ToString(self.submit.Get(i))+" swap_us="+ToString(self.swap.Get(i))); }
+                slow+=1;
+            }
+            i+=1;
+        }
+        Io.Println("longest {name} frame="+ToString(peak+1)+" tick="+ToString(self.ticks.Get(peak))+
+            " before_us="+ToString(self.submit.Get(peak))+" swap_us="+ToString(self.swap.Get(peak))+" slow="+ToString(slow));
+    }
+}
+
+fn Samples() -> Timings {
+    let p=new Timings { interval:List.New(),submit:List.New(),swap:List.New(),ticks:List.New(),count:0 };
+    while (p.interval.Len()<480) {
+        p.interval.Push(0); p.submit.Push(0); p.swap.Push(0); p.ticks.Push(0);
+    }
+    return p;
+}
+
+fn Read(v: gui.Ui,name: string,save: bool) -> bytes {
+    gui.clip(v,0,0,0,0);
+    return capture.Read(v.width,v.height,name,save);
+}
+
+fn GL(name: string) -> ptr {
+    let address=gui.gl_proc(name);
+    if (Ptr.IsNull(address)) { Panic("Rig visibility needs "+name); }
+    return address;
+}
+
+// Use the actual submitted positions and depth buffer. Measure each actor
+// alone and then both together. Never present these flat ID passes.
+fn Visibility(v: gui.Ui,scene: arena.View,tick: int64) {
+    let hand=scene.heroEnd;
+    let count=scene.figures.n;
+    Assert(hand>0 && hand<count && hand%3==0 && count%3==0);
+    gui.begin(v);
+    gui.clip(v,0,0,0,0);
+    Ptr.CallVoid(GL("glPushAttrib"),0x000fffff);
+    Ptr.CallVoid(GL("glPushClientAttrib"),2);
+    let mode=GL("glMatrixMode");
+    Ptr.CallVoid(mode,5889);
+    Ptr.CallVoid(GL("glPushMatrix"));
+    Ptr.CallVoid(GL("glLoadMatrixd"),scene.matrix);
+    Ptr.CallVoid(mode,5888);
+    Ptr.CallVoid(GL("glPushMatrix"));
+    Ptr.CallVoid(GL("glLoadIdentity"));
+    Ptr.CallVoid(GL("glDisable"),3553);
+    Ptr.CallVoid(GL("glDisable"),3042);
+    Ptr.CallVoid(GL("glEnable"),2929);
+    Ptr.CallVoid(GL("glDepthMask"),1);
+    Ptr.CallVoid(GL("glEnableClientState"),32884);
+    Ptr.CallVoid(GL("glDisableClientState"),32886);
+    Ptr.CallVoid(GL("glVertexPointer"),3,5130,32,scene.figures.data);
+    let tint=GL("glColor3ub");
+    let draw=GL("glDrawArrays");
+    let pixels=Ptr.Alloc(1280*720*4);
+    var hero: int64=0;
+    var enemy: int64=0;
+    var bothHero:int64=0;
+    var bothEnemy:int64=0;
+    var occluded:int64=0;
+    var passes:int64=3;
+    if (scene.barrier.Len()>0) { passes=5; }
+    var pass: int64=0;
+    while (pass<passes) {
+        Ptr.CallVoid(GL("glClear"),0x4100);
+        if (pass!=1) {
+            Ptr.CallVoid(tint,255,0,0);
+            Ptr.CallVoid(draw,4,0,hand);
+        }
+        if (pass!=0) {
+            Ptr.CallVoid(tint,0,0,255);
+            Ptr.CallVoid(draw,4,hand,count-hand);
+        }
+        if (pass>=3) {
+            scene.BuildBarrier(pass==3);
+            Ptr.CallVoid(tint,0,255,0);
+            scene.DrawBarrier();
+            Ptr.CallVoid(GL("glVertexPointer"),3,5130,32,scene.figures.data);
+        }
+        Ptr.CallVoid(GL("glReadPixels"),0,0,1280,720,6408,5121,pixels);
+        var red: int64=0;
+        var blue: int64=0;
+        var n: int64=0;
+        while (n<1280*720*4) {
+            let px=Ptr.Add(pixels,n);
+            if (Ptr.LoadU8(px)==255 && Ptr.LoadU8(Ptr.Add(px,2))==0) { red+=1; }
+            if (Ptr.LoadU8(Ptr.Add(px,2))==255 && Ptr.LoadU8(px)==0) { blue+=1; }
+            n+=4;
+        }
+        if (pass==0) { hero=red; Assert(blue==0); }
+        if (pass==1) { enemy=blue; Assert(red==0); }
+        if (pass==2) {
+            Io.Println("visibility tick={tick} hero={red}/{hero} target={blue}/{enemy}");
+            Assert(red>0 && red<=hero && blue>0 && blue<=enemy);
+            if (scene.follow && tick==140) { Assert(red*10>=hero*7); }
+            bothHero=red; bothEnemy=blue;
+        }
+        if (pass==3) { occluded=red+blue; }
+        if (pass==4) {
+            Io.Println("wall tick={tick} cuts={scene.panels.cuts} full_visible={occluded} hero={red}/{bothHero} target={blue}/{bothEnemy}");
+            Assert(scene.panels.cuts>0 && scene.panels.cuts<6 && red+blue>occluded);
+            Assert(red*10>=bothHero*9 && blue*10>=bothEnemy*9);
+        }
+        pass+=1;
+    }
+    Ptr.Free(pixels);
+    Ptr.CallVoid(GL("glPopMatrix"));
+    Ptr.CallVoid(mode,5889);
+    Ptr.CallVoid(GL("glPopMatrix"));
+    Ptr.CallVoid(GL("glPopClientAttrib"));
+    Ptr.CallVoid(GL("glPopAttrib"));
+}
+
+// Isolate the ribbon and the shadow on the very same pose. The binary
+// footprint includes final AA, so it is not the caster's triangle area.
+fn Compare(v: gui.Ui,scene: arena.View,post: impact.Pass,renderer: presentation.Renderer,
+           prior: game.State,state: game.State,alpha: int64,age: int64) -> int64 {
+    var label="rig-"+ToString(state.tick);
+    if (scene.follow) { label="counter-"+ToString(state.tick); }
+    let final=Read(v,label,true);
+    Visibility(v,scene,state.tick);
+    scene.Rigged(true,false);
+    renderer.Draw(v,scene,post,prior,state,alpha,age,0,true);
+    let clear=Read(v,label+"-no-shadow",false);
+    scene.Rigged(false,false);
+    renderer.Draw(v,scene,post,prior,state,alpha,age,0,true);
+    let base=Read(v,label+"-base",!scene.follow);
+    var shade: int64=0;
+    var cloth: int64=0;
+    var sumX: int64=0;
+    var light: int64=0;
+    var i: int32=0;
+    while (i<1280*720*4) {
+        let r=clear[i] as int64;
+        let g=clear[i+1] as int64;
+        let b=clear[i+2] as int64;
+        let delta=r+g+b-(final[i] as int64)-(final[i+1] as int64)-(final[i+2] as int64);
+        if (delta>15) {
+            shade+=1;
+            sumX+=(i/4)%1280;
+            Assert(i/4/1280>=86 && i/4/1280<634);
+        }
+        if (delta< -15) { light+=1; }
+        if (clear[i]!=base[i] || clear[i+1]!=base[i+1] || clear[i+2]!=base[i+2]) { cloth+=1; }
+        i+=4;
+    }
+    Assert(shade>150 && shade>light*5 && cloth>25);
+    let center=sumX/shade;
+    Io.Println("rig tick={state.tick} face={state.faceX} dodge={state.dodge} shadow_dark={shade} lighter={light} centroid_x={center} cloth={cloth}");
+    scene.Rigged(true,true);
+    renderer.Draw(v,scene,post,prior,state,alpha,age,0,true);
+    Assert(checksum.crc32(final)==checksum.crc32(Read(v,label+"-restored",false)));
+    return center;
+}
+
+// Additional rendering-only boundary condition at the player's maximum Z.
+// The authored input tape and its final hash are unchanged.
+fn Boundary(v:gui.Ui,scene:arena.View,post:impact.Pass,r:presentation.Renderer) {
+    let s=game.New();
+    s.x= -700; s.z=3000; s.ex=900; s.ez=2600;
+    r.Draw(v,scene,post,s,s,0,1000,0,true);
+    let frame=Read(v,"counter-wall",true);
+    Visibility(v,scene,0);
+    r.Draw(v,scene,post,s,s,0,1000,0,true);
+    Assert(checksum.crc32(frame)==checksum.crc32(Read(v,"wall-restored",false)));
+}
+
+// Positions of every emitted triangle, including the sash and the blade.
+// A frozen actor must retain its actual submitted pose as well as its timers.
+fn Vertices(scene:arena.View)->int64 {
+    var n:int64=0;
+    var hash:int64=7;
+    while (n<scene.figures.n) {
+        var j:int64=0;
+        while (j<24) {
+            let x=Ptr.LoadF64(Ptr.Add(scene.figures.data,n*32+j));
+            let q=(x*100000.0) as int64;
+            hash=(hash*1000003+q)%2147483647;
+            j+=8;
+        }
+        n+=1;
+    }
+    return hash;
+}
+
+fn Block(v: gui.Ui,scene: arena.View,post: impact.Pass,renderer: presentation.Renderer,
+         focus: input.Controls,data: Timings,variant: bool,proof: bool) {
+    let combo=scene.barrier.Len()>0;
+    if (combo) { scene.CounterDemo(variant); }
+    else { scene.Rigged(variant,variant); }
+    let gate=pulse.New();
+    var frozen:int64=0;
+    var same:int64=0;
+    var held:int64=0;
+    var local:int64=0;
+    var attacks:int64=0;
+    var priorPitch=0.0;
+    let c=input.New();
+    let tape=replay.New();
+    let audit=replay.NewAudit();
+    let tick=fixed.DtFromFps(120);
+    let elapsed=fixed.DtFromFps(60);
+    let clock=fixed.StepperNew(tick,8);
+    let shot=camera.New(1280,720);
+    var prior=game.New();
+    var state=game.New();
+    var hit: int64= -1000000;
+    var frame: int64=0;
+    var center: int64= -1;
+    var changed=false;
+    let begin=data.count;
+    var last=gui.micros();
+    while (frame<240) {
+        gui.poll(v);
+        input.Poll(focus,v);
+        Assert(!v.close && !focus.quit && focus.focused && v.width==1280 && v.height==720);
+        input.Consume(focus);
+        let visual=frame*1000000/60;
+        let step=fixed.StepperAdvance(clock,elapsed,tick);
+        Assert(step.Ok && !step.Overflow && step.Steps==2);
+        var j: int64=0;
+        while (j<2) {
+            tape.FeedCancel(c,state.tick);
+            let next=game.Step(state,c.dx,c.dz,c.attack,c.dodge,c.slow,c.field);
+            audit.Observe(state,next);
+            if (next.hp<state.hp || next.enemyHp<state.enemyHp) {
+                hit=visual;
+                Assert(!gate.Hit(visual,0));
+            }
+            if (combo) {
+                scene.Observe(next);
+                if (proof) {
+                    if (next.tick==51) { Assert(scene.pose.active && next.dodge==16); }
+                    if (next.tick==114) { priorPitch=scene.pose.pitch; Assert(next.dodge==1); }
+                    if (next.tick==115) { Assert(next.attack==24 && scene.pose.active && scene.pose.pitch==priorPitch); }
+                    if (next.worldTick!=state.worldTick && scene.pose.active && next.attack>0) { attacks+=1; }
+                    if (next.slow>0 && game.InField(next) && next.worldTick>state.worldTick &&
+                            next.stop==0 && next.enemyTick==state.enemyTick) { local+=1; }
+                    if (next.slow>0 && next.stop==0 && state.stop==0 && scene.pose.active &&
+                            next.worldTick==state.worldTick) { held+=1; }
+                }
+            }
+            prior=state;
+            state=next;
+            input.Consume(c);
+            j+=1;
+        }
+        let age=(visual-hit)/1000;
+        let pulseAge=gate.Age(visual);
+        Assert(pulseAge==1000);
+        renderer.DrawPulse(v,scene,post,prior,state,step.Alpha,age,pulseAge,0,true);
+        if (proof) {
+            shot.Observe(scene.matrix,prior,state,step.Alpha);
+            if (combo && state.tick>=140 && state.tick<=146) {
+                let shape=Vertices(scene);
+                if (state.tick==140) {
+                    Io.Println("impact tick={state.tick} age={age} stop={state.stop} slow={state.slow} field={state.field} inside="+ToString(game.InField(state))+" pitch={scene.pose.pitch} trail={scene.pose.trail}");
+                    Assert(age==0 && state.stop==6 && state.slow>0 && game.InField(state));
+                    frozen=shape;
+                    output.DisabledDuel(v,renderer,scene,post,prior,state,step.Alpha);
+                } else { Assert(shape==frozen); same+=1; }
+            }
+            if (state.tick==12 || state.tick==80 || (!combo && state.tick==138) ||
+                (combo && (state.tick==116 || state.tick==140))) {
+                let cx=Compare(v,scene,post,renderer,prior,state,step.Alpha,age);
+                if (center>=0 && Math.Abs((cx as float64)-(center as float64))>2.0) { changed=true; }
+                center=cx;
+            }
+        }
+        let drawn=gui.micros();
+        gui.present(v);
+        let end=gui.micros();
+        if (!proof) { data.Put(last,drawn,end,state.tick); }
+        last=end;
+        frame+=1;
+    }
+    audit.Verify(state);
+    Assert(clock.Overflows==0 && !renderer.groupBars);
+    if (proof) {
+        Io.Println(shot.Summary());
+        if (combo) {
+            Io.Println("trace={audit.digest} stopped={audit.stopped} pose_repeat={same} slowed_holds={held} field_holds={local} linked_attack_steps={attacks}");
+            Assert(same==3 && local>0 && held>0 && attacks==24);
+            scene.pose.Reset();
+            Boundary(v,scene,post,renderer);
+        }
+        Assert(shot.Valid() && shot.turns==1 && shot.dodgeFrames==32 && changed);
+    } else {
+        let part: List<int64> = List.New();
+        var i=begin;
+        while (i<data.count) { part.Push(data.interval.Get(i)); i+=1; }
+        stats.Report(part,"variant={variant} counter_test={combo} trace={audit.digest}");
+    }
+    input.Release(c);
+}
+
+fn main() {
+    let v=gui.window("Chrono Arena   /   Pose and camera",1280,720);
+    let scene=arena.New(v);
+    let args=Os.Args();
+    if (args.Len()==1 && args.Get(0)=="--counter") {
+        scene.CounterDemo(true);
+        Io.Println("A=standard B=linked both=rig+shadow+wall");
+    } else { Assert(args.Len()==0); }
+    let post=impact.New(v);
+    let renderer=presentation.New(false);
+    let focus=input.New();
+    events.WaitFocused(focus,v);
+    let a=Samples();
+    let b=Samples();
+    Block(v,scene,post,renderer,focus,b,true,true);
+    Io.Println("HD 1280x720 AB BA, 480 ticks/block, 240 untimed warmup frames, flash=off");
+    Block(v,scene,post,renderer,focus,a,false,false);
+    Block(v,scene,post,renderer,focus,b,true,false);
+    Block(v,scene,post,renderer,focus,b,true,false);
+    Block(v,scene,post,renderer,focus,a,false,false);
+    input.Release(focus);
+    impact.Release(v,post);
+    arena.Release(v,scene);
+    gui.shutdown(v);
+    a.Report("A");
+    b.Report("B");
+}

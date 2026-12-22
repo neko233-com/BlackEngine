@@ -1,0 +1,138 @@
+import "../src/Replay.wang" as replay;
+import "../src/Input.wang" as input;
+import "../src/Combat.wang" as game;
+import "../../../src/render/FixedTick.wang" as fixed;
+@Version("1")
+
+// Capture the complete sequence, not just the state of the last render frame.
+class Reference {
+    hashes: List<int64>;
+
+    fn Run(hz: int64) -> int64 {
+        let c=input.New();
+        let tape=replay.New();
+        let audit=replay.NewAudit();
+        let tick=fixed.DtFromFps(120);
+        let clock=fixed.StepperNew(tick,8);
+        var state=game.New();
+        var frame: int64=0;
+        var sampled=false;
+        var early=false;
+        var catchUp=false;
+        while (state.tick<replay.CANCEL_TICKS) {
+            Assert(frame<2000);
+            var elapsed=tick;
+            if (hz>0) { elapsed=fixed.DtFromFps(hz); }
+            // One empty frame at the first stop, followed by a full catch-up.
+            if (hz==0 && frame==40) { elapsed=0; }
+            if (hz==0 && frame==41) { elapsed=tick*8; }
+            let step=fixed.StepperAdvance(clock,elapsed,tick);
+            Assert(step.Ok && !step.Overflow);
+            if (step.Steps==0 && !sampled) {
+                tape.FeedCancel(c,state.tick);
+                sampled=true;
+                if (state.tick==40) {
+                    Assert(c.dodge && c.dx==1 && c.attack && c.slow && c.field);
+                    early=true;
+                }
+            }
+            if (step.Steps==8) { catchUp=true; }
+            var i: int64=0;
+            while (i<step.Steps) {
+                if (!sampled) { tape.FeedCancel(c,state.tick); }
+                sampled=false;
+                let next=game.Step(state,c.dx,c.dz,c.attack,c.dodge,c.slow,c.field);
+                input.Consume(c);
+                audit.Observe(state,next);
+                let hash=game.Hash(next);
+                if (hz==120) { self.hashes.Push(hash); }
+                else { AssertEq(self.hashes.Get(state.tick as int32),hash); }
+                state=next;
+                i+=1;
+            }
+            frame+=1;
+        }
+        Assert(clock.Overflows==0 && clock.Tick==replay.CANCEL_TICKS);
+        audit.Verify(state);
+        if (hz==240 || hz==0) { Assert(early); }
+        if (hz==0) { Assert(catchUp); }
+        let final=game.Hash(state);
+        Io.Println("hz={hz} frames={frame} trace={audit.digest} final={final} world={state.worldTick} enemy={state.enemyTick} frozen={audit.stopped} hp={state.hp}");
+        input.Release(c);
+        return audit.digest;
+    }
+}
+
+@Test
+fn ReplayEveryInputTickAcrossCadences() {
+    let reference=new Reference { hashes:List.New() };
+    let digest=reference.Run(120);
+    AssertEq(reference.Run(60),digest);
+    AssertEq(reference.Run(144),digest);
+    AssertEq(reference.Run(240),digest);
+    AssertEq(reference.Run(0),digest);
+}
+
+fn Step(c: input.Controls,state: game.State) -> game.State {
+    let next=game.Step(state,c.dx,c.dz,c.attack,c.dodge,c.slow,c.field);
+    input.Consume(c);
+    return next;
+}
+
+@Test
+fn PauseOnlyDiscardsUnconsumedHostEdges() {
+    let tape=replay.New();
+    let c=input.New();
+    var state=game.New();
+    while (state.tick<40) {
+        tape.FeedCancel(c,state.tick);
+        state=Step(c,state);
+    }
+    Assert(state.stop==7);
+    tape.FeedCancel(c,40);
+    Assert(c.dodge && c.attack && c.slow && c.field);
+    // Lost the viewport before the next simulation tick.
+    input.Release(c);
+    let empty: List<string> = List.New();
+    input.Feed(c,empty);
+    let discarded=Step(c,state);
+    Assert(discarded.stop==6 && discarded.queuedAttack==0 && discarded.queuedDodge==0);
+    Assert(discarded.queuedField==0 && discarded.queuedSlow==0);
+
+    // The same loss one tick later must preserve the committed combat queue.
+    tape.FeedCancel(c,40);
+    let accepted=Step(c,state);
+    Assert(accepted.queuedAttack==20 && accepted.queuedDodge==12);
+    input.Release(c);
+    input.Feed(c,empty);
+    var resumed=Step(c,accepted);
+    while (resumed.tick<139) { resumed=Step(c,resumed); }
+    AssertEq(game.Hash(resumed),1539597658);
+    input.Release(c);
+}
+
+@Test
+fn LocalFieldOutlivesGlobalSlowAndRestoresEnemyCadence() {
+    let tape=replay.New();
+    let c=input.New();
+    var state=game.New();
+    while (state.tick<294) {
+        tape.FeedCancel(c,state.tick);
+        state=Step(c,state);
+    }
+    Assert(state.slow==1 && state.field==121 && state.worldTick==100);
+    let boundary=Step(c,state);
+    Assert(boundary.slow==0 && boundary.field==120 && game.InField(boundary));
+    // World advances at full rate again. The enemy still spends four
+    // world ticks per enemy tick and carries its fractional phase.
+    var local=Step(c,boundary);
+    while (local.tick<414) { local=Step(c,local); }
+    Assert(local.field==1 && local.worldTick-state.worldTick==120);
+    Assert(local.enemyTick-state.enemyTick==30 && local.enemyPhase==state.enemyPhase);
+    let out=Step(c,local);
+    Assert(out.field==0 && !game.InField(out));
+    Assert(out.enemyTick==local.enemyTick+1 && out.enemyPhase==local.enemyPhase);
+    let full=Step(c,out);
+    Assert(full.enemyTick==out.enemyTick+1 && full.worldTick==out.worldTick+1);
+    input.Release(c);
+}

@@ -29,6 +29,142 @@ pub class Session {
     task:host.TaskHandle; readyUrl:string; clearAt:int64;
     editing:bool; draft:string; replace:bool; focused:bool;
     message:string;
+    fn LoadConfig(){
+        if(self.project=="" || !host.Safe(self.project+"/.local-cdn-server/"+CONFIG_NAME)){return;}
+        let blob=host.BoundedSnapshot(self.project+"/.local-cdn-server/"+CONFIG_NAME,4096,true,1);
+        if(Ptr.IsNull(blob.data)){return;}
+        let text=host.Ascii(blob.data,blob.size);
+        Ptr.Free(blob.data);
+        let trimmed=text.Trim();
+        if(!trimmed.StartsWith("\{") || !trimmed.EndsWith("\}")){return;}
+        let data=Json.Parse(trimmed);
+        if(Json.AsString(Json.Get(data,"format"))!="be.localcdn/1"){return;}
+        let port=Json.AsI64(Json.Get(data,"port"));
+        let mode=Json.AsString(Json.Get(data,"mode"));
+        if(port>=1024 && port<=65535){self.port=port;}
+        if(ValidMode(mode)){self.mode=mode;}
+    }
+    pub fn Tick()->bool{
+        if(!host.Running(self.task)){return false;}
+        var changed=host.Update(self.task);
+        if(!host.Running(self.task)){
+            if(self.starting || self.running){
+                self.starting=false;self.running=false;self.failed=true;
+                var reason=LastMessage(self.task.lines);
+                if(reason==""){reason="Server exited unexpectedly";}
+                self.error=reason;changed=true;
+            }
+            return changed;
+        }
+        if(self.starting){
+            let ready=ReadyIn(self.task.lines);
+            if(ready!=""){
+                self.readyUrl=ready;self.running=true;self.starting=false;self.failed=false;self.error="";changed=true;
+            }
+        }
+        return changed;
+    }
+    fn StopServer(){
+        if(host.Running(self.task)){host.Stop(self.task);}
+        self.running=false;self.starting=false;self.failed=false;self.error="";self.message="stopped";
+    }
+    fn StartServer(){
+        if(host.Running(self.task)){return;}
+        self.running=false;self.starting=true;self.failed=false;self.error="";self.readyUrl="";
+        self.clearAt=0;self.focused=true;self.message="";
+        if(!host.LocalCdn(self.task,self.engine,self.project,self.port,self.mode)){
+            self.starting=false;self.failed=true;
+            self.error="Unable to launch built-in hot server (check engine tools/hot-server.ps1)";
+        }
+    }
+    fn ApplyDraft()->bool{
+        let port=ParsePort(self.draft);
+        if(port<0){self.message="invalid";return false;}
+        self.port=port;self.editing=false;self.replace=false;self.draft=ToString(port);
+        self.message="saved";
+        if(!SaveConfig(self)){self.message="config_failed";}
+        return true;
+    }
+    pub fn Shutdown(){
+        if(host.Running(self.task)){host.Stop(self.task);}
+        Ptr.Free(self.task.scratch);
+        self.running=false;self.starting=false;
+    }
+    pub fn Input(v:gui.Ui,zh:bool)->bool{
+        if(v.key==513){
+            self.focused=true;
+            let target=v.target;
+            if(self.editing && target!="Cdn:Port"){
+                self.editing=false;self.draft=ToString(self.port);self.replace=false;
+            }
+            if(target=="Cdn:Toggle"){
+                if(self.running || self.starting){
+                    StopServer(self);
+                }else{
+                    if(self.editing && !ApplyDraft(self)){return true;}
+                    StartServer(self);
+                }
+                return true;
+            }
+            if(target=="Cdn:Port"){
+                if(self.running || self.starting){self.message="busy";}
+                else{
+                    self.editing=true;self.draft=ToString(self.port);self.replace=true;self.message="";
+                }
+                return true;
+            }
+            if(target=="Cdn:CopyUrl"){
+                self.message="copy_failed";
+                if(gui.copy(Url(self))){self.message="copied";}
+                return true;
+            }
+            if(target=="Cdn:CopyRoot"){
+                self.message="copy_failed";
+                if(self.root!="" && gui.copy(self.root)){self.message="copied";}
+                return true;
+            }
+            if(target=="Cdn:ClearLog"){
+                self.clearAt=self.task.lines.Len();
+                return true;
+            }
+            if(target.StartsWith("Cdn:Mode:")){
+                if(self.running || self.starting){self.message="busy";}
+                else{
+                    let mode=target.Substr(9,target.Len()-9);
+                    if(ValidMode(mode)){
+                        self.mode=mode;self.message="saved";
+                        if(!SaveConfig(self)){self.message="config_failed";}
+                    }
+                }
+                return true;
+            }
+            return true;
+        }
+        if(!self.editing){return false;}
+        if(v.key==27){
+            self.editing=false;self.draft=ToString(self.port);self.replace=false;self.message="";return true;
+        }
+        if(v.key==13 || v.key==9){ApplyDraft(self);return true;}
+        if(v.ctrl && v.key==65){self.replace=true;return true;}
+        if(v.key==8){
+            if(self.replace){self.draft="";self.replace=false;}
+            else if(self.draft.Len()>0){self.draft=self.draft.Substr(0,self.draft.Len()-1);}
+            self.message="";return true;
+        }
+        var more="";
+        if(v.key==258){more=v.text;}
+        else if(v.ctrl && v.key==86){more=gui.paste();}
+        if(more!=""){
+            let digits=DigitsOnly(more);
+            if(digits!=""){
+                if(self.replace){self.draft="";self.replace=false;}
+                if(self.draft.Len()+digits.Len()<=5){self.draft=self.draft+digits;}
+                self.message="";
+            }
+            return true;
+        }
+        return v.key!=0;
+    }
 }
 pub fn Create(engine:string,project:string)->Session{
     var proj=project.Replace("/","\\");
@@ -100,21 +236,7 @@ fn EnsureDir(path:string)->bool{
 fn Encode(s:Session)->string{
     return "\{\n  \"format\": \"be.localcdn/1\",\n  \"port\": "+ToString(s.port)+",\n  \"mode\": \""+s.mode+"\"\n\}\n";
 }
-fn LoadConfig(s:Session){
-    if(s.project=="" || !host.Safe(s.project+"/.local-cdn-server/"+CONFIG_NAME)){return;}
-    let blob=host.BoundedSnapshot(s.project+"/.local-cdn-server/"+CONFIG_NAME,4096,true,1);
-    if(Ptr.IsNull(blob.data)){return;}
-    let text=host.Ascii(blob.data,blob.size);
-    Ptr.Free(blob.data);
-    let trimmed=text.Trim();
-    if(!trimmed.StartsWith("\{") || !trimmed.EndsWith("\}")){return;}
-    let data=Json.Parse(trimmed);
-    if(Json.AsString(Json.Get(data,"format"))!="be.localcdn/1"){return;}
-    let port=Json.AsI64(Json.Get(data,"port"));
-    let mode=Json.AsString(Json.Get(data,"mode"));
-    if(port>=1024 && port<=65535){s.port=port;}
-    if(ValidMode(mode)){s.mode=mode;}
-}
+fn LoadConfig(s:Session){s.LoadConfig();}
 fn SaveConfig(s:Session)->bool{
     if(s.project=="" || !host.Safe(s.project)){return false;}
     if(!EnsureDir(s.root)){return false;}
@@ -193,131 +315,16 @@ pub fn LastMessage(text:string)->string{
     if(picked.Len()>220){picked=picked.Substr(0,220);}
     return picked;
 }
-pub fn Tick(s:Session)->bool{
-    if(!host.Running(s.task)){return false;}
-    var changed=host.Update(s.task);
-    if(!host.Running(s.task)){
-        if(s.starting || s.running){
-            s.starting=false;s.running=false;s.failed=true;
-            var reason=LastMessage(s.task.lines);
-            if(reason==""){reason="Server exited unexpectedly";}
-            s.error=reason;changed=true;
-        }
-        return changed;
-    }
-    if(s.starting){
-        let ready=ReadyIn(s.task.lines);
-        if(ready!=""){
-            s.readyUrl=ready;s.running=true;s.starting=false;s.failed=false;s.error="";changed=true;
-        }
-    }
-    return changed;
-}
-fn StopServer(s:Session){
-    if(host.Running(s.task)){host.Stop(s.task);}
-    s.running=false;s.starting=false;s.failed=false;s.error="";s.message="stopped";
-}
-fn StartServer(s:Session){
-    if(host.Running(s.task)){return;}
-    s.running=false;s.starting=true;s.failed=false;s.error="";s.readyUrl="";
-    s.clearAt=0;s.focused=true;s.message="";
-    if(!host.LocalCdn(s.task,s.engine,s.project,s.port,s.mode)){
-        s.starting=false;s.failed=true;
-        s.error="Unable to launch built-in hot server (check engine tools/hot-server.ps1)";
-    }
-}
-fn ApplyDraft(s:Session)->bool{
-    let port=ParsePort(s.draft);
-    if(port<0){s.message="invalid";return false;}
-    s.port=port;s.editing=false;s.replace=false;s.draft=ToString(port);
-    s.message="saved";
-    if(!SaveConfig(s)){s.message="config_failed";}
-    return true;
-}
+pub fn Tick(s:Session)->bool{return s.Tick();}
+fn StopServer(s:Session){s.StopServer();}
+fn StartServer(s:Session){s.StartServer();}
+fn ApplyDraft(s:Session)->bool{return s.ApplyDraft();}
 pub fn Start(s:Session){StartServer(s);}
 pub fn Stop(s:Session){StopServer(s);}
 pub fn Save(s:Session)->bool{return SaveConfig(s);}
-pub fn Shutdown(s:Session){
-    if(host.Running(s.task)){host.Stop(s.task);}
-    Ptr.Free(s.task.scratch);
-    s.running=false;s.starting=false;
-}
+pub fn Shutdown(s:Session){s.Shutdown();}
 
-pub fn Input(s:Session,v:gui.Ui,zh:bool)->bool{
-    if(v.key==513){
-        s.focused=true;
-        let target=v.target;
-        if(s.editing && target!="Cdn:Port"){
-            s.editing=false;s.draft=ToString(s.port);s.replace=false;
-        }
-        if(target=="Cdn:Toggle"){
-            if(s.running || s.starting){
-                StopServer(s);
-            }else{
-                if(s.editing && !ApplyDraft(s)){return true;}
-                StartServer(s);
-            }
-            return true;
-        }
-        if(target=="Cdn:Port"){
-            if(s.running || s.starting){s.message="busy";}
-            else{
-                s.editing=true;s.draft=ToString(s.port);s.replace=true;s.message="";
-            }
-            return true;
-        }
-        if(target=="Cdn:CopyUrl"){
-            s.message="copy_failed";
-            if(gui.copy(Url(s))){s.message="copied";}
-            return true;
-        }
-        if(target=="Cdn:CopyRoot"){
-            s.message="copy_failed";
-            if(s.root!="" && gui.copy(s.root)){s.message="copied";}
-            return true;
-        }
-        if(target=="Cdn:ClearLog"){
-            s.clearAt=s.task.lines.Len();
-            return true;
-        }
-        if(target.StartsWith("Cdn:Mode:")){
-            if(s.running || s.starting){s.message="busy";}
-            else{
-                let mode=target.Substr(9,target.Len()-9);
-                if(ValidMode(mode)){
-                    s.mode=mode;s.message="saved";
-                    if(!SaveConfig(s)){s.message="config_failed";}
-                }
-            }
-            return true;
-        }
-        return true;
-    }
-    if(!s.editing){return false;}
-    if(v.key==27){
-        s.editing=false;s.draft=ToString(s.port);s.replace=false;s.message="";return true;
-    }
-    if(v.key==13 || v.key==9){ApplyDraft(s);return true;}
-    if(v.ctrl && v.key==65){s.replace=true;return true;}
-    if(v.key==8){
-        if(s.replace){s.draft="";s.replace=false;}
-        else if(s.draft.Len()>0){s.draft=s.draft.Substr(0,s.draft.Len()-1);}
-        s.message="";return true;
-    }
-    var more="";
-    if(v.key==258){more=v.text;}
-    else if(v.ctrl && v.key==86){more=gui.paste();}
-    if(more!=""){
-        let digits=DigitsOnly(more);
-        if(digits!=""){
-            if(s.replace){s.draft="";s.replace=false;}
-            if(s.draft.Len()+digits.Len()<=5){s.draft=s.draft+digits;}
-            s.message="";
-        }
-        return true;
-    }
-    return v.key!=0;
-}
+pub fn Input(s:Session,v:gui.Ui,zh:bool)->bool{return s.Input(v,zh);}
 fn Hover(v:gui.Ui,x:int64,y:int64,w:int64,h:int64)->bool{
     return v.host.hover_x>=x && v.host.hover_x<x+w && v.host.hover_y>=y && v.host.hover_y<y+h;
 }

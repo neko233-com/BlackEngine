@@ -1,0 +1,169 @@
+// Headless native Editor probe. No window, external assets or GPU context.
+import "../src/MeshInspector.wang" as inspector;
+import "../src/Browser.wang" as browser;
+import "../src/Host.wang" as host;
+import "../../packages/wang-mmd/tests/Fixtures.wang" as fx;
+import "../../packages/wang-mmd/tests/MapFixtures.wang" as maps;
+import png;
+import os;
+import binary;
+@Version("1")
+
+fn Done(r:json) {
+    if(!Json.AsBool(Json.Get(r,"ok"))){Panic(Json.Stringify(r));}
+}
+
+fn Tile(red:int32)->bytes {
+    let rgba=Bytes.New(4);
+    rgba[0]=red;rgba[1]=255;rgba[3]=255;
+    let encoded=png.encode_rgba8(rgba,0,1,1,4,4096);
+    Assert(encoded.ok);return encoded.data;
+}
+
+fn Frame(a:inspector.View)->int64 {
+    Assert(a.mesh.ok && a.clip.duration==1000 && a.clip.playing && a.clip.pose.ms==500);
+    a.Render(96,96);
+    Assert(a.surface.error=="" && a.surface.covered>0);
+    return a.surface.hash;
+}
+
+fn RefuseLink(b:browser.View,a:inspector.View,root:string,slot:string) {
+    if(host.IsWindows()){return;}
+    var lib="libc.so.6";
+    if(os.platform()=="macos"){lib="libSystem.B.dylib";}
+    let target=Ptr.ToCstr(root+"/"+slot);
+    let other=Ptr.ToCstr(root+"/assets/other.png");
+    let n=a.mapReads;
+    let made=Ptr.CallI32(Ptr.Resolve(lib,"symlink"),other,target)==0;
+    let rejected=inspector.Refresh(a,b) && a.mapError!="" && a.mapReads==n;
+    let removed=made && Ptr.CallI32(Ptr.Resolve(lib,"unlink"),target)==0;
+    Ptr.Free(target);Ptr.Free(other);
+    Assert(removed && rejected && inspector.Refresh(a,b) && a.mapError=="");
+}
+
+// Preserve the original sparse material layout and replace only the three
+// PMX labels. The unused middle texture must not be opened.
+fn NamedSail(duplicate:bool)->bytes{
+    let src=maps.Sail();
+    let raw=Bytes.New(src.Len()+24);
+    Assert(binary.copy(raw,0,src,0,193));
+    for i in 0..3{
+        let at=193+20*i;
+        binary.write_le(raw,at,4,16);
+        Assert(binary.copy(raw,at+4,"textures/red.png".AsBytes(),0,16));
+        if(i==1){raw[at+13]=122;}
+        if(i==2 && !duplicate){raw[at+13]=98;}
+    }
+    Assert(binary.copy(raw,253,src,229,src.Len()-229));
+    return raw;
+}
+
+fn NamedBatch(b:browser.View,a:inspector.View,root:string){
+    let model="assets/Fish.pmx";
+    let red="assets/textures/red.png";
+    let blue="assets/textures/bed.png";
+    Done(Sys.FsMkdir("assets/textures"));
+    Done(Sys.FsWriteByteBuf(model,NamedSail(false)));
+    Done(Sys.FsWriteByteBuf(red,maps.Red()));
+    Done(Sys.FsWriteByteBuf(blue,maps.Blue()));
+    inspector.Select(a,b,model);
+    if(a.mapError!=""){Panic(a.mapError);}
+    Assert(a.namedMaps && a.mapReads==2 && a.mesh.maps.Len()==2);
+    Assert(a.mapFiles.Get(0)==blue && a.mapFiles.Get(1)==red);
+    a.Render(96,96);let hash=a.surface.hash;
+    Assert(a.surface.covered>0 && !inspector.Refresh(a,b));
+    Done(Sys.FsRename(blue,"assets/textures/Case.tmp"));
+    Done(Sys.FsRename("assets/textures/Case.tmp","assets/textures/BED.png"));
+    Assert(inspector.Refresh(a,b) && a.mapError!="" && a.mapReads==2);
+    a.Render(96,96);AssertEq(a.surface.hash,hash);
+    Done(Sys.FsRename("assets/textures/BED.png","assets/textures/Case.tmp"));
+    Done(Sys.FsRename("assets/textures/Case.tmp",blue));
+    Assert(inspector.Refresh(a,b) && a.mapError=="");
+    Done(Sys.FsWriteByteBuf(model+".0.png",maps.Blue()));
+    Assert(inspector.Refresh(a,b) && !a.namedMaps && a.mapError!="" && a.appliedNamed);
+    a.Render(96,96);AssertEq(a.surface.hash,hash);
+    Done(Sys.FsWriteByteBuf(model+".2.png",maps.Red()));
+    Assert(inspector.Refresh(a,b) && a.mapError=="" && !a.appliedNamed);
+    Done(Sys.FsRename(model+".0.png","assets/zero.png"));
+    Done(Sys.FsRename(model+".2.png","assets/two.png"));
+    Assert(inspector.Refresh(a,b) && a.appliedNamed && a.mapError=="");
+    Done(Sys.FsRename("assets/textures","assets/hold"));
+    Assert(inspector.Refresh(a,b) && a.mapError!="" && a.mesh.maps.Len()==2);
+    if(!host.IsWindows()){
+        var lib="libc.so.6";
+        if(os.platform()=="macos"){lib="libSystem.B.dylib";}
+        let link=Ptr.ToCstr(root+"/assets/textures");
+        let target=Ptr.ToCstr(root+"/assets/hold");
+        let before=a.mapReads;
+        let made=Ptr.CallI32(Ptr.Resolve(lib,"symlink"),target,link)==0;
+        let rejected=inspector.Refresh(a,b) && a.mapError!="" && a.mapReads==before;
+        let removed=made && Ptr.CallI32(Ptr.Resolve(lib,"unlink"),link)==0;
+        Ptr.Free(link);Ptr.Free(target);Assert(removed && rejected);
+    }
+    Done(Sys.FsRename("assets/hold","assets/textures"));
+    Assert(inspector.Refresh(a,b) && a.mapError=="");
+    Done(Sys.FsWriteByteBuf("assets/Duplicate.pmx",NamedSail(true)));
+    inspector.Select(a,b,"assets/Duplicate.pmx");
+    Assert(a.mapError.Contains("duplicate") && a.mapReads==0 && a.mesh.maps.Len()==0);
+    Io.Println("named/numbered transitions, spelling, duplicate and rollback passed");
+}
+
+fn main() {
+    let dir=Sys.FsTempDir("editor-mmd-maps");Done(dir);
+    let root=Json.AsString(Json.Get(dir,"value"));
+    Assert(root!="" && root!=Json.AsString(Json.Get(Sys.FsRoot(),"value")));
+    Done(Sys.FsSetRoot(root));Done(Sys.FsMkdir("assets"));
+    let file="assets/Fleet.Sail.PMX";
+    let zero=file+".0.png";let two=file+".2.png";
+    Done(Sys.FsWriteByteBuf(file,maps.Sail()));
+    Done(Sys.FsWriteByteBuf("assets/Fleet.Sail.vmd",fx.Vmd()));
+    // Ignore an unused source slot and the model's own untrusted path names.
+    Done(Sys.FsWriteByteBuf(file+".1.png",b"not a png"));
+    Done(Sys.FsWriteByteBuf("assets/aail.png",maps.Red()));
+    let b=browser.View();browser.Open(b,root);
+    let a=inspector.View();inspector.Select(a,b,file);
+    if(!a.mesh.ok || a.clip.error!=""){Panic(a.mesh.error+" "+a.clip.error);}
+    Assert(!browser.ModelPath(two) && a.mesh.textureSlots.Len()==2 && a.mesh.maps.Len()==0);
+    Assert(a.mapFiles.Get(0)==two && a.mapFiles.Get(1)==zero && a.mapError=="" && a.mapReads==0);
+    a.Toggle();Assert(a.Advance(a.last+500,true));
+    let tint=Frame(a);
+    Done(Sys.FsWriteByteBuf(zero,maps.Red()));
+    Assert(inspector.Refresh(a,b) && a.mapError.IndexOf(two)>=0 && a.mapReads==0);
+    Assert(!inspector.Refresh(a,b) && tint==Frame(a));
+    Done(Sys.FsWriteByteBuf(two,maps.Blue()));
+    Assert(inspector.Refresh(a,b));
+    if(a.mapError!=""){Panic(a.mapError);}
+    let paired=Frame(a);
+    Assert(paired!=tint && a.mesh.maps.Len()==2 && a.mapReads==2);
+    Assert(a.mesh.maps.Get(0).height==2 && a.mesh.maps.Get(1).width==2);
+    let d=inspector.Diagnostics(a);
+    Assert(Json.AsI64(Json.Get(d,"loadedTextures"))==2 && Json.Len(Json.Get(d,"diffuseFiles"))==2);
+    Assert(!inspector.Refresh(a,b) && a.mapReads==2);
+    // The two fixture faces coincide. Edit the red face, which wins
+    // the deterministic colour tie over blue at the same depth.
+    Done(Sys.FsWriteByteBuf(zero,Tile(0)));
+    Assert(inspector.Refresh(a,b) && a.mapError=="" && a.mapReads==3);
+    let edited=Frame(a);
+    Assert(edited!=paired && a.mesh.maps.Get(0).height==2 && a.mesh.maps.Get(1).width==1);
+    // Both inputs change, then only the broken one is rewritten. Do not
+    // lose the valid edit from the first, rejected candidate.
+    Done(Sys.FsWriteByteBuf(two,Tile(255)));
+    Done(Sys.FsWriteByteBuf(zero,b"broken"));
+    Assert(inspector.Refresh(a,b) && a.mapError!="" && a.mapReads==5);
+    Assert(Json.AsBool(Json.Get(inspector.Diagnostics(a),"retainedMaps")));
+    Assert(edited==Frame(a) && a.mesh.maps.Get(0).height==2 && !inspector.Refresh(a,b));
+    Done(Sys.FsWriteByteBuf(zero,maps.Blue()));
+    Assert(inspector.Refresh(a,b) && a.mapError=="" && a.mapReads==7);
+    let fixed=Frame(a);
+    Assert(a.mesh.maps.Get(0).height==1 && a.mesh.maps.Get(1).height==2 && fixed!=edited && fixed!=paired);
+    Done(Sys.FsRename(two,"assets/other.png"));
+    Assert(inspector.Refresh(a,b) && a.mapError!="" && Frame(a)==fixed);
+    Done(Sys.FsRename(zero,"assets/paused.png"));
+    Assert(inspector.Refresh(a,b) && a.mapError=="" && a.mesh.maps.Len()==0 && Frame(a)==tint);
+    RefuseLink(b,a,root,zero);
+    Io.Println("MMD slot order 2,0 reads="+ToString(a.mapReads)+" VMD="+ToString(a.clip.pose.ms)+
+        "ms tint="+ToString(tint)+" pair="+ToString(paired)+" edit="+ToString(edited)+" retry="+ToString(fixed));
+    NamedBatch(b,a,root);
+    inspector.Close(a);browser.Close(b);
+    Assert(a.mapFiles.Len()==0 && a.mesh.maps.Len()==0 && a.mapReads==0);
+}

@@ -1,0 +1,217 @@
+// The player resolves only the installed WAL1 group. Authoring paths and
+// sidecars are intentionally outside this module's loading contract.
+import "../../../packages/asset-library/src/Library.wang" as library;
+import "../../../packages/action-timing/src/ActionTiming.wang" as action;
+import "../../../src/scene/DataAssetYaml.wang" as data;
+import "Combat.wang" as game;
+@Version("1")
+
+let ONI_ID: string="37fe15d2c9aa4908a4f64907d63180de";
+let IMPACT_ID: string="62b23a384c74445db54810936506ec21";
+let DODGE_ID: string="09f220fab9c244b8879b9e6b2fe3fc2c";
+let STRIKE_ID: string="33797f837beb4965ad256fae7cff8c78";
+let INVALID_COMBO: string="invalid hit order or cancel window";
+let INVALID_SKILL: string="invalid skill timeline";
+
+pub class Config {
+    ok: bool;
+    damage: int64;
+    hitStop: int64;
+    dodgeBuffer: int64;
+    strikeOffset: int64;
+    secondOffset: int64;
+    cancelOpen: int64;
+    cancelClose: int64;
+    activeStart: int64;
+    activeEnd: int64;
+    pulseEvery: int64;
+    notify: int64;
+    parryTicks: int64;
+    error: string;
+}
+
+// Skill timing stays disabled for v1/v2 and all unrelated single-object reads.
+fn EmptyConfig() -> Config {
+    return new Config { ok:true,damage:0,hitStop:0,dodgeBuffer:0,strikeOffset:0,
+        secondOffset:0,cancelOpen:0,cancelClose:0,activeStart:0,activeEnd:0,
+        pulseEvery:0,notify:0,parryTicks:0,error:"" };
+}
+
+fn Failure(id: string,reason: string) -> Config {
+    let cfg=EmptyConfig();
+    cfg.ok=false;
+    cfg.error="combat/"+id+" "+reason;
+    return cfg;
+}
+
+fn StrikeField(index: int32) -> string {
+    if (index==1) { return "secondOffsetTicks"; }
+    if (index==2) { return "cancelOpenTicks"; }
+    if (index==3) { return "cancelCloseTicks"; }
+    if (index==4) { return "activeStartTicks"; }
+    if (index==5) { return "activeEndTicks"; }
+    if (index==6) { return "pulseEveryTicks"; }
+    if (index==7) { return "notifyTicks"; }
+    return "parryTicks";
+}
+
+// The YAML reader converts raw scalars with ToI64/ToF64. A malformed
+// number would abort the VM before we could return a diagnostic.
+fn NumericError(body: string,firstName: string,limit: int64,strike: bool) -> string {
+    let rows=body.Split("\n");
+    var i: int32=0;
+    var count: int32=0;
+    while (i<rows.Len()) {
+        var line=rows.Get(i).Trim();
+        i+=1;
+        if (line.StartsWith("- ")) { line=line.Substr(2,line.Len()-2); }
+        if (line.StartsWith("version:") && line!="version: 1") {
+            if (!strike) { return "expected version 1"; }
+            if (line!="version: 2" && line!="version: 3") { return "expected version 1, 2 or 3"; }
+        }
+        if (!line.StartsWith("num:")) { continue; }
+        var name=firstName;
+        let extra=strike && count>0;
+        if (extra) { name=StrikeField(count); }
+        count+=1;
+        let value=line.Substr(4,line.Len()-4).Trim();
+        if (!value.EndsWith(".000000")) { return "noncanonical "+name+", expected an integer"; }
+        let digits=value.Len()-7;
+        if (extra && (digits>3 || value.StartsWith("-"))) {
+            if (count>4) { return INVALID_SKILL; }
+            return INVALID_COMBO;
+        }
+        if (digits<1 || digits>3) { return "expected "+name+" in 1.."+ToString(limit); }
+        var j: int32=0;
+        while (j<digits) {
+            if ("0123456789".IndexOf(value.Substr(j,1))<0) { return "invalid "+name+" number"; }
+            j+=1;
+        }
+    }
+    return "";
+}
+
+fn DecodeField(key: string,body: string,id: string,guid: string,kind: string,name: string,limit: int64) -> Config {
+    if (!key.EndsWith(".asset")) { return Failure(id,"expected an .asset object"); }
+    if (body.Len()>4096) { return Failure(id,"object exceeds 4096 bytes"); }
+    if (Crypto.Sha256(body)+".asset"!=key) { return Failure(id,"object SHA-256 mismatch"); }
+    let strike=id=="player-strike";
+    let problem=NumericError(body,name,limit,strike);
+    if (problem!="") { return Failure(id,problem); }
+    let asset=data.Read(body);
+    if (asset.id!=guid) { return Failure(id,"wrong asset GUID, expected "+guid); }
+    if (asset.type_name!=kind) { return Failure(id,"expected "+kind); }
+    let skill=strike && asset.version==3;
+    let combo=strike && (asset.version==2 || skill);
+    if (combo) {
+        if (skill && asset.fields.Len()!=9) { return Failure(id,"expected nine ordered int fields in version 3"); }
+        if (!skill && asset.fields.Len()!=4) { return Failure(id,"expected four ordered int fields in version 2"); }
+        var i: int32=1;
+        while (i<asset.fields.Len()) {
+            let extra=asset.fields.Get(i);
+            if (extra.name!=StrikeField(i) || extra.type_name!="int") {
+                return Failure(id,"expected int field named "+StrikeField(i));
+            }
+            if (extra.text!="") { return Failure(id,extra.name+" text must be empty"); }
+            i+=1;
+        }
+    } else if (asset.fields.Len()!=1) { return Failure(id,"expected exactly one int field named "+name); }
+    let field=asset.fields.Get(0);
+    if (field.name!=name || field.type_name!="int") {
+        return Failure(id,"expected int field named "+name);
+    }
+    if (field.text!="") { return Failure(id,name+" text must be empty"); }
+    let n=field.num;
+    if (!(n>=1.0 && n<=limit as float64)) { return Failure(id,name+" outside 1.."+ToString(limit)); }
+    let value=n as int64;
+    if ((value as float64)!=n) { return Failure(id,name+" must be an integer"); }
+    // The general DataAsset reader tolerates unknown lines and defaulted
+    // fields. Only accept the exact serialized asset produced by the editor.
+    if (data.Write(asset)!=body) { return Failure(id,"noncanonical DataAsset"); }
+    let cfg=EmptyConfig();
+    if (strike) {
+        cfg.strikeOffset=value;
+        // v1 always allowed cancellation through recovery. Keep zero as the
+        // authored automatic start so moving the last hit still moves it.
+        let last=game.ATTACK_TICKS-1;
+        cfg.cancelClose=last;
+        if (combo) {
+            cfg.secondOffset=asset.fields.Get(1).num as int64;
+            cfg.cancelOpen=asset.fields.Get(2).num as int64;
+            cfg.cancelClose=asset.fields.Get(3).num as int64;
+        }
+        if (!action.ValidCombo(last,value,cfg.secondOffset,cfg.cancelOpen,cfg.cancelClose)) {
+            return Failure(id,INVALID_COMBO);
+        }
+        if (skill) {
+            cfg.activeStart=asset.fields.Get(4).num as int64;
+            cfg.activeEnd=asset.fields.Get(5).num as int64;
+            cfg.pulseEvery=asset.fields.Get(6).num as int64;
+            cfg.notify=asset.fields.Get(7).num as int64;
+            cfg.parryTicks=asset.fields.Get(8).num as int64;
+            if (!action.ValidSkill(last,value,cfg.secondOffset,cfg.cancelOpen,cfg.cancelClose,
+                    cfg.activeStart,cfg.activeEnd,cfg.pulseEvery,cfg.notify,cfg.parryTicks)) {
+                return Failure(id,INVALID_SKILL);
+            }
+        }
+    }
+    else if (id=="dodge-link") { cfg.dodgeBuffer=value; }
+    else if (id=="oni-impact") { cfg.hitStop=value; }
+    else { cfg.damage=value; }
+    return cfg;
+}
+
+// Single-object decodes leave unrelated fields unset. Only Load publishes
+// the complete combat configuration.
+pub fn Decode(key: string,body: string) -> Config {
+    return DecodeField(key,body,"oni",ONI_ID,"EnemyStats","damage",100);
+}
+
+pub fn DecodeImpact(key: string,body: string) -> Config {
+    return DecodeField(key,body,"oni-impact",IMPACT_ID,"EnemyImpact","hitStopTicks",24);
+}
+
+pub fn DecodeDodge(key: string,body: string) -> Config {
+    return DecodeField(key,body,"dodge-link",DODGE_ID,"DodgeLink","dodgeBufferTicks",20);
+}
+
+pub fn DecodeStrike(key: string,body: string) -> Config {
+    return DecodeField(key,body,"player-strike",STRIKE_ID,"PlayerStrike","strikeOffsetTicks",game.MAX_STRIKE_OFFSET);
+}
+
+fn LoadEntry(group: library.Group,index: string,id: string) -> Config {
+    let path=library.Path(group,id);
+    if (path=="") { return Failure(id,"missing entry in "+index); }
+    let key=group.entries.Get(id);
+    if (!key.EndsWith(".asset")) { return Failure(id,"expected an .asset object in "+index); }
+    let object=Sys.FsReadText(path);
+    if (!Json.AsBool(Json.Get(object,"ok"))) { return Failure(id,"missing or unreadable object "+path); }
+    let body=Json.AsString(Json.Get(object,"value"));
+    if (id=="player-strike") { return DecodeStrike(key,body); }
+    if (id=="dodge-link") { return DecodeDodge(key,body); }
+    if (id=="oni-impact") { return DecodeImpact(key,body); }
+    return Decode(key,body);
+}
+
+pub fn Load(root: string) -> Config {
+    let index=root+"/assets/libraries/chrono-arena/combat.tsv";
+    let file=Sys.FsReadText(index);
+    if (!Json.AsBool(Json.Get(file,"ok"))) { return Failure("oni","missing or unreadable WAL1 index "+index); }
+    let group=library.Create();
+    if (!library.Read(group,root,"chrono-arena","combat",Json.AsString(Json.Get(file,"value")))) {
+        return Failure("oni","invalid WAL1 index "+index);
+    }
+    let stats=LoadEntry(group,index,"oni");
+    if (!stats.ok) { return stats; }
+    let impact=LoadEntry(group,index,"oni-impact");
+    if (!impact.ok) { return impact; }
+    let dodge=LoadEntry(group,index,"dodge-link");
+    if (!dodge.ok) { return dodge; }
+    let strike=LoadEntry(group,index,"player-strike");
+    if (!strike.ok) { return strike; }
+    if (group.count!=4) { return Failure("oni","unexpected entries in combat group"); }
+    strike.damage=stats.damage;
+    strike.hitStop=impact.hitStop;
+    strike.dodgeBuffer=dodge.dodgeBuffer;
+    return strike;
+}

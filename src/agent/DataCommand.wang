@@ -1,0 +1,340 @@
+// A project-relative edit of an existing typed asset and optional catalog pin.
+// The GUID sidecar is always read-only.
+import "../scene/DataAssetYaml.wang" as da;
+import "../../editor/src/AssetGuid.wang" as identity;
+@Version("1")
+
+pub class Edit {
+    err: string;
+    body: string;
+    guid: string;
+    value: int64;
+}
+
+fn Reject(reason: string) -> Edit {
+    return new Edit { err:reason, body:"", guid:"", value:0 };
+}
+
+// DataAsset stores numeric fields as float64. Reject input that cannot
+// survive that conversion exactly, including decimal and exponent syntax.
+fn Integer(token: string) -> bool {
+    if (token.Len()==0 || token.Len()>17) { return false; }
+    var i: int32=0;
+    if (token.StartsWith("-")) { i=1; }
+    if (i==token.Len()) { return false; }
+    while (i<token.Len()) {
+        if ("0123456789".IndexOf(token.Substr(i,1))<0) { return false; }
+        i+=1;
+    }
+    let n=token.ToI64();
+    return n>= -9007199254740991 && n<=9007199254740991 && da.IText(n)==token;
+}
+
+// A bad numeric conversion aborts the VM. Check the writer's fixed-point
+// syntax before asking the common DataAsset reader to convert any scalar.
+fn ValidScalars(text: string) -> bool {
+    let lines=text.Split("\n");
+    var i: int32=0;
+    while (i<lines.Len()) {
+        var line=lines.Get(i).Trim();
+        i+=1;
+        if (line.StartsWith("- ")) { line=line.Substr(2,line.Len()-2).Trim(); }
+        if (line.StartsWith("version:") && !Integer(line.Substr(8,line.Len()-8).Trim())) { return false; }
+        if (line.StartsWith("num:")) {
+            var value=line.Substr(4,line.Len()-4).Trim();
+            if (value.StartsWith("-")) { value=value.Substr(1,value.Len()-1); }
+            let parts=value.Split(".");
+            if (parts.Len()!=2 || !Integer(parts.Get(0)) || parts.Get(1).Len()!=6) { return false; }
+            if (!Integer("1"+parts.Get(1))) { return false; }
+        }
+    }
+    return true;
+}
+
+pub fn Prepare(text: string,meta: string,field: string,token: string) -> Edit {
+    let guid=identity.ParseMeta(meta);
+    if (guid=="") { return Reject("invalid be.asset/1 sidecar"); }
+    if (!Integer(token)) { return Reject("expected a canonical, exactly representable integer"); }
+    if (!ValidScalars(text)) { return Reject("invalid DataAsset numeric scalar"); }
+    let doc=da.Read(text);
+    if (doc.id!=guid) { return Reject("DataAsset id does not match sidecar GUID"); }
+    if (doc.type_name=="" || doc.version<1 || da.Write(doc)!=text) {
+        return Reject("expected canonical DataAsset YAML");
+    }
+    let seen: Map<string,bool> = Map.New();
+    var target: int32= -1;
+    var i: int32=0;
+    while (i<doc.fields.Len()) {
+        let f=doc.fields.Get(i);
+        if (f.name=="" || seen.Has(f.name)) { return Reject("empty or duplicate DataAsset field"); }
+        seen.Set(f.name,true);
+        if (f.name==field) { target=i; }
+        i+=1;
+    }
+    if (target<0) { return Reject("missing DataAsset field: "+field); }
+    if (doc.fields.Get(target).type_name!="int") { return Reject("expected int field: "+field); }
+    let before=doc.fields.Get(target).num;
+    if (Math.Floor(before)!=before) { return Reject("fractional int field: "+field); }
+    let value=token.ToI64();
+    doc.SetNumber(target,value as float64);
+    let body=da.Write(doc);
+    let checked=da.Read(body);
+    if (da.Write(checked)!=body || checked.fields.Len()!=doc.fields.Len() ||
+        checked.fields.Get(target).name!=field || checked.fields.Get(target).num!=value as float64) {
+        return Reject("DataAsset value failed serialization");
+    }
+    return new Edit { err:"",body:body,guid:guid,value:value };
+}
+
+fn Failure(message: string) -> json {
+    let r=Json.Object();
+    Json.Put(r,"ok",Json.FromBool(false));
+    Json.Put(r,"error",Json.FromString(message));
+    return r;
+}
+
+fn Error(message: string) -> string {
+    return Json.Stringify(Failure(message));
+}
+
+fn Matches(path: string,text: string) -> bool {
+    let r=Sys.FsReadText(path);
+    return Json.AsBool(Json.Get(r,"ok")) && Json.AsString(Json.Get(r,"value"))==text;
+}
+
+pub class Pin {
+    err: string;
+    body: string;
+}
+
+// Json.Parse aborts the VM on malformed input. Accept the importer's flat
+// three-string rows with literal (unescaped) keys and values only. Splitting
+// at quotes keeps whitespace around punctuation separate from field content.
+fn Punctuation(s: string) -> string {
+    return s.Replace(" ","").Replace("\n","").Replace("\r","").Replace("\t","");
+}
+
+pub fn PrepareCatalog(text: string,guid: string,oldHash: string,newHash: string) -> Pin {
+    let target=identity.Reference(guid);
+    if (target=="" || text.Len()>16777216 || text.Contains("\\")) {
+        return new Pin { err:"invalid catalog or GUID",body:"" };
+    }
+    let parts=text.Split("\"");
+    let end=parts.Len()-1;
+    // Each "key":"value" contributes four quotes, with three pairs per row.
+    if (end<12 || end%12!=0 || end>65536*12 || Punctuation(parts.Get(end))!="\}]") {
+        return new Pin { err:"invalid catalog array",body:"" };
+    }
+    var bound: string="";
+    var i: int32=0;
+    var start: string="[\{";
+    while (i<end) {
+        if (Punctuation(parts.Get(i))!=start) { return new Pin { err:"invalid catalog row",body:"" }; }
+        start="\},\{";
+        let fields: Map<string,string> = Map.New();
+        var n: int32=0;
+        while (n<3) {
+            let key=parts.Get(i+1);
+            let value=parts.Get(i+3);
+            if ((n>0 && Punctuation(parts.Get(i))!=",") || Punctuation(parts.Get(i+2))!=":" ||
+                (key!="id" && key!="file" && key!="sha256") || fields.Has(key) || value=="" ||
+                Json.Stringify(Json.FromString(value))!="\""+value+"\"") {
+                return new Pin { err:"invalid catalog field",body:"" };
+            }
+            fields.Set(key,value);
+            n+=1;
+            i+=4;
+        }
+        if (fields.Get("file")==target) {
+            if (bound!="") { return new Pin { err:"duplicate catalog GUID",body:"" }; }
+            bound=fields.Get("sha256");
+        }
+    }
+    if (bound=="") { return new Pin { err:"missing catalog GUID",body:"" }; }
+    if (bound!=oldHash) { return new Pin { err:"stale catalog sha256",body:"" }; }
+    // Keep whitespace, key order and all other rows byte-for-byte intact.
+    let needle=Json.Stringify(Json.FromString(oldHash));
+    if (text.Split(needle).Len()!=2) {
+        return new Pin { err:"ambiguous or escaped catalog sha256",body:"" };
+    }
+    let body=text.Replace(needle,Json.Stringify(Json.FromString(newHash)));
+    return new Pin { err:"",body:body };
+}
+
+// Two atomic replacements are not a two-file transaction. Restore only
+// while both the observed sidecar and our freshly written content still match.
+fn Rollback(path: string,meta: string,text: string,body: string) -> string {
+    if (text==body) { return "DataAsset unchanged"; }
+    if (!Matches(path+".meta",meta) || !Matches(path,body)) {
+        return "DataAsset rollback skipped (concurrent change or read failure)";
+    }
+    let restore=Sys.FsWriteTextAtomic(path,text);
+    if (!Json.AsBool(Json.Get(restore,"ok")) || !Matches(path,text)) {
+        return "DataAsset rollback failed";
+    }
+    return "DataAsset restored";
+}
+
+fn ValidPath(path: string,suffix: string) -> bool {
+    return identity.SafeAssetPath(path) && path.EndsWith(suffix);
+}
+
+pub fn Run(args: [string]) -> string {
+    return EditFile(args,true);
+}
+
+// A validation pass returns an empty string on success. It reads the exact
+// same sidecar, field and catalog as the subsequent guarded replacement.
+fn EditFile(args: [string],commit: bool) -> string {
+    if ((args.Len()!=5 && args.Len()!=6) || args.Get(0)!="data" || args.Get(1)!="set-int") {
+        return Error("usage: data set-int <path.asset> <field> <integer> [assets/<group>.catalog.json]");
+    }
+    let path=args.Get(2);
+    let field=args.Get(3);
+    if (!ValidPath(path,".asset")) {
+        return Error("expected a project-relative assets/ path ending in .asset");
+    }
+    var catalog: string="";
+    if (args.Len()==6) {
+        catalog=args.Get(5);
+        if (!ValidPath(catalog,".catalog.json")) {
+            return Error("expected a project-relative assets/ path ending in .catalog.json");
+        }
+    }
+    let raw=Sys.FsReadText(path);
+    if (!Json.AsBool(Json.Get(raw,"ok"))) { return Error("cannot read DataAsset: "+path); }
+    let side=Sys.FsReadText(path+".meta");
+    if (!Json.AsBool(Json.Get(side,"ok"))) { return Error("cannot read sidecar: "+path+".meta"); }
+    let text=Json.AsString(Json.Get(raw,"value"));
+    let meta=Json.AsString(Json.Get(side,"value"));
+    let edit=Prepare(text,meta,field,args.Get(4));
+    if (edit.err!="") { return Error(edit.err+" ("+path+")"); }
+    let hash=Crypto.Sha256(edit.body);
+    var original: string="";
+    var replacement: string="";
+    if (catalog!="") {
+        let read=Sys.FsReadText(catalog);
+        if (!Json.AsBool(Json.Get(read,"ok"))) { return Error("cannot read catalog: "+catalog); }
+        original=Json.AsString(Json.Get(read,"value"));
+        let pin=PrepareCatalog(original,edit.guid,Crypto.Sha256(text),hash);
+        if (pin.err!="") { return Error(pin.err+" ("+catalog+")"); }
+        replacement=pin.body;
+        if (!Matches(catalog,original)) { return Error("catalog changed during edit: "+catalog); }
+    }
+    if (!commit) { return ""; }
+    if (text!=edit.body) {
+        if (!Matches(path,text) || !Matches(path+".meta",meta)) {
+            return Error("DataAsset or sidecar changed during edit: "+path);
+        }
+        let write=Sys.FsWriteTextAtomic(path,edit.body);
+        if (!Json.AsBool(Json.Get(write,"ok"))) { return Error("cannot replace DataAsset: "+path); }
+    }
+    if (!Matches(path,edit.body) || !Matches(path+".meta",meta)) {
+        return Error("DataAsset readback failed: "+path);
+    }
+    if (catalog!="") {
+        if (!Matches(catalog,original)) {
+            return Error("catalog changed during edit: "+catalog+", "+Rollback(path,meta,text,edit.body));
+        }
+        if (original!=replacement) {
+            let saved=Sys.FsWriteTextAtomic(catalog,replacement);
+            if (!Json.AsBool(Json.Get(saved,"ok"))) {
+                return Error("cannot replace catalog: "+catalog+", "+Rollback(path,meta,text,edit.body));
+            }
+        }
+        if (!Matches(catalog,replacement) || !Matches(path,edit.body) || !Matches(path+".meta",meta)) {
+            return Error("catalog or DataAsset readback failed, verify both files: "+catalog);
+        }
+    }
+    let result=Json.Object();
+    Json.Put(result,"ok",Json.FromBool(true));
+    Json.Put(result,"path",Json.FromString(path));
+    Json.Put(result,"guid",Json.FromString(edit.guid));
+    Json.Put(result,"field",Json.FromString(field));
+    Json.Put(result,"value",Json.FromI64(edit.value));
+    Json.Put(result,"sha256",Json.FromString(hash));
+    if (catalog!="") { Json.Put(result,"catalog",Json.FromString(catalog)); }
+    return Json.Stringify(result);
+}
+
+// Detect edits anywhere in the array before dispatching even the first tool.
+pub fn HasEdits(items: json) -> bool {
+    var i: int64=0;
+    while (i<Json.Len(items)) {
+        let item=Json.Get(items,"["+ToString(i)+"]");
+        if (Json.Type(item)=="object" && Json.AsString(Json.Get(item,"tool"))=="data.set-int") { return true; }
+        i+=1;
+    }
+    return false;
+}
+
+fn EditError(item: json) -> string {
+    if (Json.Type(item)!="object" || Json.AsString(Json.Get(item,"tool"))!="data.set-int") {
+        return "data.set-int batches cannot include other tools";
+    }
+    let args=Json.Get(item,"args");
+    if (Json.Keys(item).Len()!=2 || Json.Type(args)!="object" || Json.Keys(args).Len()!=4 ||
+        Json.Type(Json.Get(args,"path"))!="string" || Json.Type(Json.Get(args,"field"))!="string" ||
+        Json.Type(Json.Get(args,"value"))!="string" || Json.Type(Json.Get(args,"catalog"))!="string") {
+        return "expected exactly tool and args with string path, field, value and catalog";
+    }
+    if (!ValidPath(Json.AsString(Json.Get(args,"path")),".asset")) { return "invalid assets/ path for .asset"; }
+    if (!ValidPath(Json.AsString(Json.Get(args,"catalog")),".catalog.json")) { return "invalid assets/ path for .catalog.json"; }
+    if (Json.AsString(Json.Get(args,"field")).Trim()=="") { return "empty field"; }
+    if (!Integer(Json.AsString(Json.Get(args,"value")))) { return "expected a canonical, exactly representable integer"; }
+    return "";
+}
+
+fn EditItem(args: json,commit: bool) -> string {
+    return EditFile(["data","set-int",Json.AsString(Json.Get(args,"path")),
+        Json.AsString(Json.Get(args,"field")),Json.AsString(Json.Get(args,"value")),
+        Json.AsString(Json.Get(args,"catalog"))],commit);
+}
+
+// Reject malformed plans before IO and check every input before writing
+// any file. Filesystem failures during replacement can still leave earlier
+// source edits committed. Runtime publication is a separate WAL1 operation.
+pub fn Batch(items: json) -> string {
+    let seen: Map<string,bool> = Map.New();
+    var failed: int64= -1;
+    var error="";
+    var i: int64=0;
+    while (i<Json.Len(items)) {
+        let item=Json.Get(items,"["+ToString(i)+"]");
+        error=EditError(item);
+        if (error!="") { failed=i; break; }
+        let args=Json.Get(item,"args");
+        // SafeAssetPath rejects tabs. Fields retain case-sensitive identity.
+        let key=Json.AsString(Json.Get(args,"path")).ToLower()+"\t"+Json.AsString(Json.Get(args,"field"));
+        if (seen.Has(key)) { failed=i; error="duplicate asset field"; break; }
+        seen.Set(key,true);
+        i+=1;
+    }
+    i=0;
+    while (failed<0 && i<Json.Len(items)) {
+        let problem=EditItem(Json.Get(items,"["+ToString(i)+"].args"),false);
+        if (problem!="") {
+            failed=i;
+            error=Json.AsString(Json.Get(Json.Parse(problem),"error"));
+        }
+        i+=1;
+    }
+    let results=Json.Array();
+    i=0;
+    while (i<Json.Len(items)) {
+        if (failed==i) {
+            Json.Push(results,Failure(error));
+        } else if (failed>=0) {
+            let skipped=Failure("not executed due to batch error at index "+ToString(failed));
+            Json.Put(skipped,"skipped",Json.FromBool(true));
+            Json.Push(results,skipped);
+        } else {
+            let args=Json.Get(items,"["+ToString(i)+"].args");
+            let result=Json.Parse(EditItem(args,true));
+            Json.Push(results,result);
+            if (!Json.AsBool(Json.Get(result,"ok"))) { failed=i; }
+        }
+        i+=1;
+    }
+    return Json.Stringify(results);
+}

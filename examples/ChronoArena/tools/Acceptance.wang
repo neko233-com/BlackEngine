@@ -1,0 +1,116 @@
+// Local acceptance consumes actual guarded process results. The normal
+// native emitter may succeed even when the ownership checker exits nonzero.
+import "../src/EnemyAsset.wang" as enemy;
+import "../src/Combat.wang" as game;
+import "OutputEvidence.wang" as output;
+@Version("1")
+
+fn Text(e: json, key: string) -> string {
+    if (!Json.Has(e,key)) { return ""; }
+    return Json.AsString(Json.Get(e,key));
+}
+
+fn Locations(report: json, log: string, guiSlot: string) -> int64 {
+    let engine=Json.Array();
+    let gui=Json.Array();
+    let builtin=Json.Array();
+    let other=Json.Array();
+    var pending=false;
+    var count: int64=0;
+    let rows=log.Split("\n");
+    var i: int32=0;
+    while (i<rows.Len()) {
+        let row=rows.Get(i).Trim();
+        i+=1;
+        if (row.StartsWith("error:")) {
+            pending=row.Contains("[E_BORROW_ESCAPE]");
+            if (pending) { count+=1; }
+        }
+        if (!pending || !row.StartsWith("--> ")) { continue; }
+        pending=false;
+        let path=row.Replace("\\","/");
+        let parts=path.Split("/");
+        let site=Json.FromString(parts.Get(parts.Len()-1));
+        if (path.Contains("<wang-stdlib>/")) { Json.Push(builtin,site); }
+        else if (guiSlot!="" && path.Contains("/pkg/"+guiSlot+"/src/")) { Json.Push(gui,site); }
+        else if (path.Contains("/src/input/Actions.wang:") || path.Contains("/src/render/FixedTick.wang:")) {
+            Json.Push(engine,site);
+        } else { Json.Push(other,site); }
+    }
+    Json.Put(report,"engine",engine);
+    Json.Put(report,"lockedGui",gui);
+    Json.Put(report,"stdlib",builtin);
+    Json.Put(report,"unclassified",other);
+    Json.Put(report,"borrowEscapes",Json.FromI64(count));
+    return count;
+}
+
+fn Stable(e: json, key: string, after: string) -> bool {
+    let digest=Text(e,key);
+    return digest.Len()==64 && digest==Text(e,after);
+}
+
+pub fn Evaluate(e: json, log: string, expectedHit: string) -> string {
+    let report=Json.Object();
+    let count=Locations(report,log,Text(e,"guiSlot"));
+    let strict=Json.AsBool(Json.Get(e,"checkOk")) && count==0;
+    let built=Json.AsBool(Json.Get(e,"buildOk"));
+    let stable=Stable(e,"compilerSha256","finalCompiler") && Stable(e,"lockSha256","finalLock");
+    let rejection=Text(e,"rejection");
+    let probe="\n"+Text(e,"enemy-probe").Replace("\r","")+"\n";
+    let replay=Text(e,"replay").Replace("\r","")+"\n";
+    let hit=built && expectedHit!="" && probe.Contains("\n"+expectedHit+"\n");
+    let rollback=hit && !Json.Has(e,"contentError") && Stable(e,"before","after")
+        && rejection.Contains("combat/oni-impact missing entry");
+    let tape=built && replay.Contains(" tick=480 ") && replay.Contains(" hash=28441775 dropped=0\n")
+        && replay.Contains("cancel_replay trace=1367817846 ");
+    let focus="\n"+Text(e,"focusProbe").Replace("\r","")+"\n";
+    let recovery=!Json.Has(e,"focusError") && focus.Contains(" 1280x720 focus=")
+        && focus.Contains("\nsession_replay appkit=1 mappedReconnect=1 tick=480 trace=1367817846 hash=28441775 dropped=0\n");
+    Json.Put(report,"compilerSha256",Json.FromString(Text(e,"compilerSha256")));
+    Json.Put(report,"lockSha256",Json.FromString(Text(e,"lockSha256")));
+    Json.Put(report,"inputsStable",Json.FromBool(stable));
+    Json.Put(report,"strictCheck",Json.FromBool(strict));
+    Json.Put(report,"nativeBuild",Json.FromBool(built));
+    Json.Put(report,"strictBuild",Json.FromBool(strict && built && stable));
+    Json.Put(report,"firstHit",Json.FromBool(hit));
+    Json.Put(report,"rollback",Json.FromBool(rollback));
+    Json.Put(report,"replay480",Json.FromBool(tape));
+    Json.Put(report,"focusAndMappedReconnect",Json.FromBool(recovery));
+    let verified=output.Append(e,report);
+    Json.Put(report,"automatedPassed",Json.FromBool(stable && strict && rollback && tape && recovery && verified));
+    Json.Put(report,"physicalInput",Json.FromString("unverified"));
+    Json.Put(report,"sustained120Hz",Json.FromString("unverified"));
+    Json.Put(report,"displayLatency",Json.FromString("unverified"));
+    if (hit) { Json.Put(report,"probe",Json.FromString(expectedHit)); }
+    if (tape) {
+        Json.Put(report,"replayHash",Json.FromI64(28441775));
+        Json.Put(report,"replayTrace",Json.FromI64(1367817846));
+    }
+    if (rollback) { Json.Put(report,"preservedIndex",Json.FromString(Text(e,"after"))); }
+    if (!verified || !stable || !built || !rollback || !tape || !recovery || (!strict && count==0)) {
+        Json.Put(report,"details",e);
+    }
+    return Json.Stringify(report);
+}
+
+fn main() {
+    let evidence=Json.Parse(Os.Args().Get(0));
+    output.LoadMetrics(evidence);
+    let read=Sys.FsReadText("strict.log");
+    var log="";
+    if (Json.AsBool(Json.Get(read,"ok"))) { log=Text(read,"value"); }
+    else {
+        Json.Put(evidence,"checkOk",Json.FromBool(false));
+        Json.Put(evidence,"logError",Json.FromString("missing strict.log"));
+    }
+    let cfg=enemy.Load("./bin");
+    var expected="";
+    if (cfg.ok) {
+        let hp=game.MAX_HP-cfg.damage;
+        let damage=cfg.damage;
+        let stop=cfg.hitStop;
+        expected="enemy_probe combat/oni damage={damage} hp={hp} tick=154 hitStopTicks={stop}";
+    }
+    Io.Println(Evaluate(evidence,log,expected));
+}

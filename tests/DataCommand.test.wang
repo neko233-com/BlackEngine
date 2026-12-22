@@ -1,0 +1,182 @@
+import "../src/agent/DataCommand.wang" as command;
+import "../src/scene/DataAsset.wang" as da;
+import "../editor/src/AssetGuid.wang" as identity;
+@Version("1")
+
+let ID: string="c4ab4264fd95430da577e3877aa473d6";
+
+fn Document() -> string {
+    let a=da.DataAssetNew(ID,"Unit");
+    da.DataAssetSetNum(a,"hp","int",120.0);
+    da.DataAssetSetText(a,"name","string","Two\nLines");
+    da.DataAssetSetNum(a,"rate","float",1.25);
+    return da.DataAssetToYaml(a);
+}
+
+@Test
+fn ReplaceExactlyOneInteger() {
+    let text=Document();
+    let meta=identity.FormatMeta(ID);
+    let e=command.Prepare(text,meta,"hp","93");
+    AssertEq(e.err,"");
+    AssertEq(e.guid,ID);
+    AssertEq(e.value,93);
+    AssertEq(e.body,text.Replace("120.000000","93.000000"));
+    AssertEq(command.Prepare(e.body,meta,"hp","93").body,e.body);
+    AssertEq(command.Prepare(e.body,meta,"hp","120").body,text);
+}
+
+@Test
+fn ExactIntegerLimits() {
+    let text=Document();
+    let meta=identity.FormatMeta(ID);
+    AssertEq(command.Prepare(text,meta,"hp","0").err,"");
+    AssertEq(command.Prepare(text,meta,"hp","-9007199254740991").err,"");
+    AssertEq(command.Prepare(text,meta,"hp","9007199254740991").err,"");
+    let rejected=["","02","-0","+3","2.9","1e4","-","0 ","9007199254740992","-9007199254740992"];
+    var i: int32=0;
+    while (i<rejected.Len()) {
+        let e=command.Prepare(text,meta,"hp",rejected.Get(i));
+        Assert(e.err!="" && e.body=="");
+        i+=1;
+    }
+}
+
+@Test
+fn RejectMalformedNumericScalarsBeforeConversion() {
+    let text=Document();
+    let meta=identity.FormatMeta(ID);
+    Assert(command.Prepare(text.Replace("version: 1","version: x"),meta,"hp","3").err!="");
+    Assert(command.Prepare(text.Replace("1.250000","1.2x0000"),meta,"hp","3").err!="");
+    Assert(command.Prepare(text+"- num: broken\n",meta,"hp","3").err!="");
+    Assert(command.Prepare(text.Replace("1.250000","-0.250000"),meta,"hp","3").err=="");
+}
+
+@Test
+fn NeverAddOrRetypeFields() {
+    let text=Document();
+    let meta=identity.FormatMeta(ID);
+    Assert(command.Prepare(text,meta,"absent","3").err!="");
+    Assert(command.Prepare(text,meta,"rate","3").err!="");
+    Assert(command.Prepare(text,meta,"name","3").err!="");
+    Assert(command.Prepare(text.Replace("rate","hp"),meta,"hp","3").err!="");
+    Assert(command.Prepare(text.Replace("120.000000","120.500000"),meta,"hp","3").err!="");
+}
+
+@Test
+fn IdentityAndCanonicalBytesAreRequired() {
+    let text=Document();
+    let meta=identity.FormatMeta(ID);
+    let other=identity.FormatMeta("00000000000040008000000000000001");
+    Assert(command.Prepare(text,other,"hp","3").err!="");
+    Assert(command.Prepare(text,"","hp","3").err!="");
+    Assert(command.Prepare(text+"unknown: key\n",meta,"hp","3").err!="");
+    Assert(command.Prepare(text.Trim(),meta,"hp","3").err!="");
+}
+
+@Test
+fn RejectInvalidArgumentsBeforeFileAccess() {
+    let bad=Json.Parse(command.Run(["data","set-int","assets/Unit.asset","hp","3","assets/../a.catalog.json"]));
+    Assert(Json.AsString(Json.Get(bad,"error")).Contains(".catalog.json"));
+    let usage=Json.Parse(command.Run(["data","set-int"]));
+    Assert(!Json.AsBool(Json.Get(usage,"ok")));
+    Assert(Json.AsString(Json.Get(usage,"error")).Contains("usage"));
+    let paths=["/tmp/file.asset","assets/../file.asset","assets/file.asset.meta","file.asset","assets/file.png"];
+    var i: int32=0;
+    while (i<paths.Len()) {
+        let reply=Json.Parse(command.Run(["data","set-int",paths.Get(i),"hp","3"]));
+        Assert(!Json.AsBool(Json.Get(reply,"ok")));
+        Assert(Json.AsString(Json.Get(reply,"error")).Contains("project-relative"));
+        i+=1;
+    }
+}
+
+fn Entry(hash: string) -> string {
+    let row=r#"{"id":"oni", "file":"guid:GUID", "sha256": "HASH"}"#;
+    return row.Replace("GUID",ID).Replace("HASH",hash);
+}
+
+@Test
+fn CatalogPreservesUnrelatedBytes() {
+    let prev=Crypto.Sha256(Document());
+    let next=Crypto.Sha256("new");
+    let other=Entry(Crypto.Sha256("unrelated")).Replace("oni","other").Replace(ID,"00000000000040008000000000000001");
+    let text="[\r\n  "+other+",\r\n  "+Entry(prev)+"\r\n]\r\n";
+    let pin=command.PrepareCatalog(text,ID,prev,next);
+    AssertEq(pin.err,"");
+    AssertEq(pin.body,text.Replace(prev,next));
+    AssertEq(command.PrepareCatalog(text,ID,prev,prev).body,text);
+}
+
+@Test
+fn CatalogRejectsMissingDuplicateAndStaleBindings() {
+    let prev=Crypto.Sha256(Document());
+    let next=Crypto.Sha256("new");
+    let row=Entry(prev);
+    let other=row.Replace("oni","other").Replace(ID,"00000000000040008000000000000001");
+    Assert(command.PrepareCatalog("["+row+"]",ID,next,prev).err.Contains("stale"));
+    Assert(command.PrepareCatalog("["+other+"]",ID,prev,next).err.Contains("missing"));
+    Assert(command.PrepareCatalog("["+row+","+Entry(next)+"]",ID,prev,next).err.Contains("duplicate"));
+    Assert(command.PrepareCatalog("["+row+","+other+"]",ID,prev,next).err.Contains("ambiguous"));
+    Assert(command.PrepareCatalog(row,ID,prev,next).err!="");
+    Assert(command.PrepareCatalog("[",ID,prev,next).err!="");
+}
+
+fn EditItem() -> string {
+    return r#"{"tool":"data.set-int","args":{"path":"assets/BatchMissing.asset","field":"hp","value":"37","catalog":"assets/combat.catalog.json"}}"#;
+}
+
+fn RejectPair(first: string,second: string,at: int64,reason: string) {
+    let items=Json.Parse("["+first+","+second+"]");
+    Assert(command.HasEdits(items));
+    let results=Json.Parse(command.Batch(items));
+    Assert(Json.Len(results)==2);
+    let error=Json.Get(results,"["+ToString(at)+"]");
+    let skipped=Json.Get(results,"["+ToString(1-at)+"]");
+    Assert(!Json.AsBool(Json.Get(error,"ok")) && !Json.Has(error,"skipped"));
+    Assert(Json.AsString(Json.Get(error,"error")).Contains(reason));
+    Assert(!Json.AsBool(Json.Get(skipped,"ok")) && Json.AsBool(Json.Get(skipped,"skipped")));
+}
+
+@Test
+fn PreflightDetectsMixedBatchesInBothOrders() {
+    let scene=r#"{"tool":"editor.entity.add","args":{}}"#;
+    Assert(!command.HasEdits(Json.Parse("["+scene+"]")));
+    Assert(!command.HasEdits(Json.Array()));
+    RejectPair(scene,EditItem(),0,"other tools");
+    RejectPair(EditItem(),scene,1,"other tools");
+    RejectPair(EditItem(),"null",1,"other tools");
+}
+
+@Test
+fn PreflightRejectsBadShapeAndDuplicateTargetsBeforeReading() {
+    let edit=EditItem();
+    RejectPair(edit,edit,1,"duplicate");
+    RejectPair(edit,edit.Replace("BatchMissing","batchmissing"),1,"duplicate");
+    RejectPair(edit,edit.Replace("assets/Batch","assets/../Batch"),1,".asset");
+    RejectPair(edit,edit.Replace("assets/combat","assets/../combat"),1,".catalog.json");
+    RejectPair(edit,edit.Replace("hp"," "),1,"empty field");
+    RejectPair(edit,edit.Replace("37","037"),1,"canonical");
+    RejectPair(edit,edit.Replace("\"37\"","37"),1,"string");
+    RejectPair(edit,edit.Replace("\"value\":\"37\",",""),1,"string");
+    RejectPair(edit,edit.Replace("\"value\":","\"extra\":0,\"value\":"),1,"string");
+    RejectPair(edit,edit.Replace("\"tool\":","\"extra\":0,\"tool\":"),1,"string");
+}
+
+@Test
+fn BatchRuntimeFailureSkipsEveryLaterEdit() {
+    let first=EditItem();
+    let otherField=first.Replace("hp","armor");
+    let otherFile=first.Replace("BatchMissing","AnotherMissing");
+    let result=Json.Parse(command.Batch(Json.Parse("["+first+","+otherField+","+otherFile+"]")));
+    Assert(Json.Len(result)==3);
+    let error=Json.Get(result,"[0]");
+    Assert(!Json.AsBool(Json.Get(error,"ok")));
+    Assert(Json.AsString(Json.Get(error,"error")).Contains("cannot read DataAsset: assets/BatchMissing.asset"));
+    var i: int64=1;
+    while (i<3) {
+        let item=Json.Get(result,"["+ToString(i)+"]");
+        Assert(!Json.AsBool(Json.Get(item,"ok")) && Json.AsBool(Json.Get(item,"skipped")));
+        i+=1;
+    }
+}

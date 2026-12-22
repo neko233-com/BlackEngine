@@ -23,7 +23,7 @@
     as status=blocked and exits 0; strict default exits 1.
 
 .EXAMPLE
-    pwsh -NoProfile -File scripts/verify-kiri.ps1 -Scope All -DockerContext kiri -WangExe ./build/wang-linux-x64 -OutFile build/ci/kiri-verify.json
+    pwsh -NoProfile -File scripts/verify-kiri.ps1 -Scope All -DockerContext kiri -WangExe ../wang/target/x86_64-unknown-linux-musl/release/wang -OutFile build/ci/kiri-verify.json
 #>
 param(
     [ValidateSet('Smoke', 'Linux', 'Windows', 'All')]
@@ -161,22 +161,23 @@ Add-Check 'text-asset-test' (Test-Path -LiteralPath (Join-Path $root 'tools/test
 Add-Check save-codec-tool (Test-Path -LiteralPath (Join-Path $root src/tools/SaveCodec.wang)) SaveCodec.wang
 Add-Check save-codec-test (Test-Path -LiteralPath (Join-Path $root tools/test-save-codec.ps1)) test-save-codec.ps1
 
-if (-not $WangExe) {
-    if ($env:WANG_EXE) { $WangExe = $env:WANG_EXE }
-    elseif (Test-Path -LiteralPath '/home/user/Projects/wang/target/release/wang') { $WangExe = '/home/user/Projects/wang/target/release/wang' }
-}
 $wangResolved = ''
-if ($WangExe) {
-    if (Test-Path -LiteralPath $WangExe -PathType Leaf) { $wangResolved = (Resolve-Path -LiteralPath $WangExe).Path }
-    else { $WangExe = '' }
-}
-if (-not $wangResolved) {
-    $wc = Get-Command wang -ErrorAction SilentlyContinue
-    if ($wc) { $wangResolved = $wc.Path }
-}
-$result.wangExe = $wangResolved
 if ($Scope -in @('Linux', 'Windows', 'All')) {
-    Add-Check 'wang-linux-binary' ([bool]$wangResolved) $(if ($wangResolved) { $wangResolved } else { 'set -WangExe or WANG_EXE to a Linux x86_64 wang CLI' })
+    # Both cross targets execute Wang inside Linux. Only use an explicit path.
+    if (!$WangExe) { $WangExe = $env:WANG_LINUX_EXE }
+    if (!$WangExe) { $WangExe = $env:WANG_EXE }
+    $detail = 'Pass -WangExe or set WANG_LINUX_EXE to a Linux x86_64 Release such as ../wang/target/x86_64-unknown-linux-musl/release/wang. For a native host build use pwsh -NoProfile -File ./tools/be.ps1 build.'
+    if ($WangExe) {
+        $item = Get-Item -LiteralPath $WangExe -ErrorAction SilentlyContinue
+        if ($item -is [IO.FileInfo]) {
+            $wangResolved = $item.FullName
+            $detail = $wangResolved
+        } else {
+            $detail = "Invalid Linux Wang binary: $WangExe. $detail"
+        }
+    }
+    $result.wangExe = $wangResolved
+    Add-Check 'wang-linux-binary' ([bool]$wangResolved) $detail
 }
 
 # Build the planned container commands (used by both -DryRun and real runs).
@@ -228,7 +229,7 @@ if ($Scope -in @('Linux', 'All')) {
     Add-Planned -Exe 'pwsh' -Arguments $linuxPlan
 }
 
-if ($DryRun) {
+if ($DryRun -or ($Scope -ne 'Smoke' -and !$wangResolved)) {
     $result.status = if ($failedReasons.Count -eq 0) { 'passed' } else { 'failed' }
     $result.checks = @($checks)
     $result.failedReasons = @($failedReasons)
@@ -236,7 +237,7 @@ if ($DryRun) {
     $result.finishedAt = (Get-Date).ToUniversalTime().ToString('o')
     $json = $result | ConvertTo-Json -Depth 10
     Set-Content -LiteralPath $out -Value $json -Encoding utf8NoBOM
-    Write-Host "[kiri] dry-run status=$($result.status) scope=$Scope -> $out"
+    Write-Host "[kiri] preflight status=$($result.status) scope=$Scope -> $out"
     foreach ($f in $failedReasons) { Write-Host "[kiri] FAILED $f" }
     if ($result.status -eq 'passed') { exit 0 } else { exit 1 }
 }

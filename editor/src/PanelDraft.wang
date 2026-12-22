@@ -8,6 +8,54 @@ pub class Draft {
     book:manifest.Book;page:int32;selected:int32;
     text:string;original:string;error:string;
     past:List<Revision>;future:List<Revision>;
+    pub fn Saved(){self.original=self.text;}
+    fn Remember(future:bool){
+        var stack=self.past;
+        if(future){stack=self.future;}
+        if(stack.Len()==64){
+            var i:int32=1;
+            while(i<64){stack.Swap(i-1,i);i+=1;}
+            stack.Pop();
+        }
+        stack.Push(new Revision{text:self.text,page:self.page,selected:self.selected});
+    }
+    fn Restore(redo:bool)->bool{
+        var from=self.past;
+        if(redo){from=self.future;}
+        if(!Ready(self) || from.Len()==0){return false;}
+        let item=from.Get(from.Len()-1);
+        let parsed=manifest.Parse(item.text);
+        if(!parsed.ok){return Reject(self,parsed.error);}
+        if(!Valid(parsed,item.page,item.selected)){return Reject(self,"invalid history selection");}
+        self.Remember(!redo);
+        self.book=parsed;self.text=item.text;self.page=item.page;self.selected=item.selected;self.error="";
+        from.Pop();
+        return true;
+    }
+    fn Reject(message:string)->bool{
+        self.error=message;
+        return false;
+    }
+    pub fn Select(page:int32,index:int32)->bool{
+        if(!self.book.ok){return Reject(self,self.book.error);}
+        if(!Valid(self.book,page,index)){return Reject(self,"invalid panel or item index");}
+        self.page=page;self.selected=index;self.error="";
+        return true;
+    }
+    fn Commit(b:manifest.Book,page:int32,index:int32)->bool{
+        var sep="\n";
+        if(self.text.Contains("\r\n") && !self.text.Replace("\r\n","").Contains("\n")){sep="\r\n";}
+        let text=Lines(b,sep,self.text.EndsWith("\n"));
+        if(text==""){return Reject(self,"invalid panel field or size");}
+        if(text==self.text){return false;}
+        let parsed=manifest.Parse(text);
+        if(!parsed.ok){return Reject(self,parsed.error);}
+        if(!Valid(parsed,page,index)){return Reject(self,"invalid panel or item index");}
+        self.Remember(false);
+        self.future.Clear();
+        self.book=parsed;self.text=text;self.page=page;self.selected=index;self.error="";
+        return true;
+    }
 }
 
 pub fn Open(text:string,page:int32)->Draft{
@@ -21,7 +69,7 @@ pub fn Open(text:string,page:int32)->Draft{
     return d;
 }
 pub fn Dirty(d:Draft)->bool{return d.text!=d.original;}
-pub fn Saved(d:Draft){d.original=d.text;}
+pub fn Saved(d:Draft){d.Saved();}
 pub fn CanUndo(d:Draft)->bool{return d.past.Len()>0;}
 pub fn CanRedo(d:Draft)->bool{return d.future.Len()>0;}
 
@@ -67,77 +115,35 @@ pub fn Encode(book:manifest.Book)->string{
     if(text=="" || !manifest.Parse(text).ok){return "";}
     return text;
 }
-fn Reject(d:Draft,message:string)->bool{
-    d.error=message;
-    return false;
-}
+fn Reject(d:Draft,message:string)->bool{return d.Reject(message);}
 fn Valid(b:manifest.Book,page:int32,index:int32)->bool{
     return b.ok && page>=0 && page<b.panels.Len() && index>=0 &&
         index<b.panels.Get(page).items.Len();
 }
-pub fn Select(d:Draft,page:int32,index:int32)->bool{
-    if(!d.book.ok){return Reject(d,d.book.error);}
-    if(!Valid(d.book,page,index)){return Reject(d,"invalid panel or item index");}
-    d.page=page;d.selected=index;d.error="";
-    return true;
-}
+pub fn Select(d:Draft,page:int32,index:int32)->bool{return d.Select(page,index);}
 fn Ready(d:Draft)->bool{return Select(d,d.page,d.selected);}
 
-// Copy only the two lists being edited. Existing items are never mutated.
-// The parser builds a fully independent graph before we publish a change.
+// Each edit owns its candidate. The source graph stays valid until commit.
+fn CopyItem(item:manifest.Item)->manifest.Item{
+    return new manifest.Item{id:item.id,kind:item.kind,en:item.en,zh:item.zh,value:item.value,
+        depth:item.depth,parent:item.parent,subtreeEnd:item.subtreeEnd};
+}
 fn Candidate(d:Draft)->manifest.Book{
     let b=new manifest.Book{ok:true,error:"",line:0,version:d.book.version,panels:List.New()};
     var i:int32=0;
     while(i<d.book.panels.Len()){
         let p=d.book.panels.Get(i);
-        if(i==d.page){
-            let copy=new manifest.Panel{id:p.id,en:p.en,zh:p.zh,items:List.New()};
-            var j:int32=0;
-            while(j<p.items.Len()){copy.items.Push(p.items.Get(j));j+=1;}
-            b.panels.Push(copy);
-        }else{b.panels.Push(p);}
+        let copy=new manifest.Panel{id:p.id,en:p.en,zh:p.zh,items:List.New()};
+        var j:int32=0;
+        while(j<p.items.Len()){copy.items.Push(CopyItem(p.items.Get(j)));j+=1;}
+        b.panels.Push(copy);
         i+=1;
     }
     return b;
 }
-fn Remember(stack:List<Revision>,d:Draft){
-    if(stack.Len()==64){
-        var i:int32=1;
-        while(i<64){stack.Set(i-1,stack.Get(i));i+=1;}
-        stack.Pop();
-    }
-    stack.Push(new Revision{text:d.text,page:d.page,selected:d.selected});
-}
-fn Publish(d:Draft,b:manifest.Book,text:string,page:int32,index:int32){
-    d.book=b;d.text=text;d.page=page;d.selected=index;d.error="";
-}
-fn Commit(d:Draft,b:manifest.Book,page:int32,index:int32)->bool{
-    var sep="\n";
-    if(d.text.Contains("\r\n") && !d.text.Replace("\r\n","").Contains("\n")){sep="\r\n";}
-    let text=Lines(b,sep,d.text.EndsWith("\n"));
-    if(text==""){return Reject(d,"invalid panel field or size");}
-    if(text==d.text){return false;}
-    let parsed=manifest.Parse(text);
-    if(!parsed.ok){return Reject(d,parsed.error);}
-    if(!Valid(parsed,page,index)){return Reject(d,"invalid panel or item index");}
-    Remember(d.past,d);
-    d.future.Clear();
-    Publish(d,parsed,text,page,index);
-    return true;
-}
-fn Restore(d:Draft,from:List<Revision>,to:List<Revision>)->bool{
-    if(!Ready(d) || from.Len()==0){return false;}
-    let item=from.Get(from.Len()-1);
-    let parsed=manifest.Parse(item.text);
-    if(!parsed.ok){return Reject(d,parsed.error);}
-    if(!Valid(parsed,item.page,item.selected)){return Reject(d,"invalid history selection");}
-    Remember(to,d);
-    from.Pop();
-    Publish(d,parsed,item.text,item.page,item.selected);
-    return true;
-}
-pub fn Undo(d:Draft)->bool{return Restore(d,d.past,d.future);}
-pub fn Redo(d:Draft)->bool{return Restore(d,d.future,d.past);}
+fn Commit(d:Draft,b:manifest.Book,page:int32,index:int32)->bool{return d.Commit(b,page,index);}
+pub fn Undo(d:Draft)->bool{return d.Restore(false);}
+pub fn Redo(d:Draft)->bool{return d.Restore(true);}
 
 // Both panel and item IDs occupy one namespace. At most 256 declarations
 // are valid, so one of these 257 deterministic candidates must be free.
@@ -153,16 +159,16 @@ fn Occupied(b:manifest.Book)->Map<string,bool>{
     }
     return ids;
 }
-fn Reserve(ids:Map<string,bool>,prefix:string)->string{
+fn Available(ids:Map<string,bool>,prefix:string)->string{
     var i:int32=1;
     while(i<=257){
         let id=prefix+"_"+ToString(i);
-        if(!ids.Has(id)){ids.Set(id,true);return id;}
+        if(!ids.Has(id)){return id;}
         i+=1;
     }
     return "";
 }
-fn Fresh(b:manifest.Book,prefix:string)->string{return Reserve(Occupied(b),prefix);}
+fn Fresh(b:manifest.Book,prefix:string)->string{return Available(Occupied(b),prefix);}
 
 // "at" is the insertion boundary in the original preorder. Only depth is
 // serialized. Parsing the transaction recomputes all parent links and extents.
@@ -185,13 +191,13 @@ fn Relocate(d:Draft,at:int32,depth:int32,clone:bool)->bool{
             while(j<limit){
                 let a=original.Get(j);
                 var id=a.id;
-                if(clone){id=Reserve(ids,a.kind);}
+                if(clone){id=Available(ids,a.kind);ids.Set(id,true);}
                 items.Push(new manifest.Item{id:id,kind:a.kind,en:a.en,zh:a.zh,value:a.value,
                     depth:a.depth-root.depth+depth,parent:-1,subtreeEnd:0});
                 j+=1;
             }
         }
-        if(i<original.Len() && (clone || i<d.selected || i>=limit)){items.Push(original.Get(i));}
+        if(i<original.Len() && (clone || i<d.selected || i>=limit)){items.Push(CopyItem(original.Get(i)));}
         i+=1;
     }
     return Commit(d,b,d.page,selected);
@@ -308,9 +314,9 @@ pub fn AddPage(d:Draft)->bool{
     b.panels.Push(p);
     return Commit(d,b,b.panels.Len()-1,0);
 }
-fn AudioRow(b:manifest.Book,p:manifest.Panel,kind:string,en:string,zh:string,key:string){
+fn AudioRow(b:manifest.Book,kind:string,en:string,zh:string,key:string)->manifest.Item{
     let id=Fresh(b,"audio");
-    p.items.Push(new manifest.Item{id:id,kind:kind,en:en,zh:zh,value:key,depth:0,parent:-1,subtreeEnd:0});
+    return new manifest.Item{id:id,kind:kind,en:en,zh:zh,value:key,depth:0,parent:-1,subtreeEnd:0};
 }
 // Add a complete preset in one revision, including collision-free IDs.
 pub fn AudioPage(d:Draft)->bool{
@@ -319,23 +325,23 @@ pub fn AudioPage(d:Draft)->bool{
     let b=Candidate(d);
     let p=new manifest.Panel{id:Fresh(b,"mix"),en:"Audio snapshot",zh:"音频快照",items:List.New()};
     b.panels.Push(p);
-    AudioRow(b,p,"section","F8 snapshot  /  PCM peaks  L · R","F8 快照  /  PCM 峰值  左 · 右","");
-    AudioRow(b,p,"metric","Master","总线","audioMaster");
-    AudioRow(b,p,"metric","BGM","背景音乐","audioBgm");
-    AudioRow(b,p,"metric","Effects","音效","audioSfx");
-    AudioRow(b,p,"metric","Narration","配音","audioNarration");
-    AudioRow(b,p,"metric","Voice chat","队伍语音","audioVoice");
-    AudioRow(b,p,"metric","Clipped","削波","audioClipped");
-    AudioRow(b,p,"section","Session & devices","会话和设备","");
-    AudioRow(b,p,"metric","Block","采样块","audioBlock");
-    AudioRow(b,p,"metric","Active sources","活跃音源","audioActive");
-    AudioRow(b,p,"metric","Talking","讲话人数","audioTalkers");
-    AudioRow(b,p,"metric","Sending","发送路数","audioSending");
-    AudioRow(b,p,"metric","Queued","排队","audioQueued");
-    AudioRow(b,p,"metric","Lost","丢失","audioLost");
-    AudioRow(b,p,"metric","Capture errors","采集错误","audioCaptureErrors");
-    AudioRow(b,p,"metric","Output errors","输出错误","audioOutputErrors");
-    AudioRow(b,p,"button","Open audio monitor","打开音频诊断","AudioMonitor");
+    p.items.Push(AudioRow(b,"section","F8 snapshot  /  PCM peaks  L · R","F8 快照  /  PCM 峰值  左 · 右",""));
+    p.items.Push(AudioRow(b,"metric","Master","总线","audioMaster"));
+    p.items.Push(AudioRow(b,"metric","BGM","背景音乐","audioBgm"));
+    p.items.Push(AudioRow(b,"metric","Effects","音效","audioSfx"));
+    p.items.Push(AudioRow(b,"metric","Narration","配音","audioNarration"));
+    p.items.Push(AudioRow(b,"metric","Voice chat","队伍语音","audioVoice"));
+    p.items.Push(AudioRow(b,"metric","Clipped","削波","audioClipped"));
+    p.items.Push(AudioRow(b,"section","Session & devices","会话和设备",""));
+    p.items.Push(AudioRow(b,"metric","Block","采样块","audioBlock"));
+    p.items.Push(AudioRow(b,"metric","Active sources","活跃音源","audioActive"));
+    p.items.Push(AudioRow(b,"metric","Talking","讲话人数","audioTalkers"));
+    p.items.Push(AudioRow(b,"metric","Sending","发送路数","audioSending"));
+    p.items.Push(AudioRow(b,"metric","Queued","排队","audioQueued"));
+    p.items.Push(AudioRow(b,"metric","Lost","丢失","audioLost"));
+    p.items.Push(AudioRow(b,"metric","Capture errors","采集错误","audioCaptureErrors"));
+    p.items.Push(AudioRow(b,"metric","Output errors","输出错误","audioOutputErrors"));
+    p.items.Push(AudioRow(b,"button","Open audio monitor","打开音频诊断","AudioMonitor"));
     return Commit(d,b,b.panels.Len()-1,0);
 }
 pub fn RemovePage(d:Draft)->bool{

@@ -1,0 +1,460 @@
+import "../src/ui/DynamicFont.wang" as dyn;
+import "../src/ui/FontHotLoader.wang" as fontstore;
+import "../src/core/Image.wang" as image;
+import "../src/core/ImageIo.wang" as image_io;
+import "../packages/i18n/src/Lib.wang" as i18n;
+import fs;
+
+@Version("1")
+
+fn CountNonZero(b: dyn.GlyphBitmap) -> int64 {
+    var n: int64 = 0;
+    var i: int32 = 0;
+    while (i < b.pixels.Len()) {
+        if (b.pixels.Get(i) > 0) { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+fn ImageNonZero(img: image.Image) -> int64 {
+    var n: int64 = 0;
+    var i: int32 = 0;
+    while (i < img.rgb.Len()) {
+        if (img.rgb.Get(i) != 0) { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+@Test
+fn DynamicFontLoadsRealTtfAndMapsGlyphs() {
+    let f = dyn.DynamicFontLoad("assets/fonts/NotoSansSC-Regular.ttf");
+    Assert(f.valid);
+    AssertEq(f.error, "");
+    AssertEq(f.unitsPerEm, 1000);
+    AssertEq(f.cmapFormat, 12);
+    Assert(f.numGlyphs > 1000);
+    Assert(dyn.DynamicFontChecksum(f) > 0);
+    Assert(dyn.DynamicFontGlyphIndex(f, "A") > 0);
+    Assert(dyn.DynamicFontGlyphIndex(f, "中") > 0);
+    AssertEq(dyn.DynamicFontGlyphIndex(f, "😀"), 0);
+    AssertEq(dyn.DynamicFontCodepoint("中"), 20013);
+    let o = dyn.DynamicFontOutline(f, "A");
+    Assert(o.valid);
+    Assert(o.points.Len() > 4);
+    Assert(o.ends.Len() >= 1);
+    Assert(o.advance > 0);
+    Assert(!dyn.DynamicFontOutline(f, "😀").valid);
+    // Empty outline (space) is valid but has no ink.
+    let sp = dyn.DynamicFontOutline(f, " ");
+    Assert(sp.valid);
+    AssertEq(sp.points.Len(), 0);
+    let bad = dyn.DynamicFontLoadBytes(Bytes.New(0));
+    Assert(!bad.valid);
+    AssertEq(bad.error, "too_short");
+}
+
+@Test
+fn DynamicFontRasterIsCrispAndDeterministic() {
+    let f = dyn.DynamicFontLoad("assets/fonts/NotoSansSC-Regular.ttf");
+    let a = dyn.DynamicFontBitmap(f, "A", 64);
+    Assert(a.valid);
+    Assert(a.width > 8 && a.height > 8);
+    Assert(a.advance > 0);
+    Assert(CountNonZero(a) > 20);
+    var partial: int64 = 0;
+    var i: int32 = 0;
+    while (i < a.pixels.Len()) {
+        let v = a.pixels.Get(i);
+        Assert(v >= 0 && v <= 255);
+        if (v > 0 && v < 255) { partial += 1; }
+        i += 1;
+    }
+    Assert(partial > 10);
+    let c = dyn.DynamicFontBitmap(f, "中", 64);
+    Assert(c.valid && c.width > 8 && c.height > 8);
+    Assert(CountNonZero(c) > 40);
+    let f2 = dyn.DynamicFontLoad("assets/fonts/NotoSansSC-Regular.ttf");
+    let smallA = dyn.DynamicFontBitmap(f, "A", 32);
+    let smallA2 = dyn.DynamicFontBitmap(f2, "A", 32);
+    AssertEq(dyn.DynamicBitmapHash(smallA), dyn.DynamicBitmapHash(smallA2));
+    let img = image.ImageNew(200, 100);
+    let run = dyn.DynamicFontLayout(f, "A中 B\nHi 世界", 32, 0);
+    AssertEq(run.lines, 2);
+    AssertEq(run.missing, 0);
+    Assert(run.width > 0);
+    let drawn = dyn.DynamicFontDrawAt(f, run, 32, img, 4, 4, 16777215);
+    Assert(drawn >= 7);
+    Assert(ImageNonZero(img) > 200);
+    let hash = image.FrameHash(img);
+    let img2 = image.ImageNew(200, 100);
+    let run2 = dyn.DynamicFontLayout(f2, "A中 B\nHi 世界", 32, 0);
+    AssertEq(dyn.DynamicFontDrawAt(f2, run2, 32, img2, 4, 4, 16777215), drawn);
+    AssertEq(image.FrameHash(img2), hash);
+}
+
+@Test
+fn DynamicFontLayoutWrapsAndHandlesMissing() {
+    let f = dyn.DynamicFontLoad("assets/fonts/NotoSansSC-Regular.ttf");
+    AssertEq(dyn.DynamicFontLayout(f, "", 32, 0).lines, 0);
+    let one = dyn.DynamicFontLayout(f, "AB中", 32, 0);
+    AssertEq(one.lines, 1);
+    Assert(one.height >= 32);
+    Assert(one.width >= 32);
+    Assert(one.glyphs.Len() >= 3);
+    let narrow = dyn.DynamicFontLayout(f, "AB中", 32, 28);
+    Assert(narrow.lines > 1);
+    AssertEq(narrow.height, narrow.lines * narrow.lineHeight);
+    let miss = dyn.DynamicFontLayout(f, "A😀B", 32, 0);
+    AssertEq(miss.missing, 1);
+    AssertEq(miss.glyphs.Get(1).ch, "?");
+    Assert(dyn.DynamicFontAdvancePx(f, "A", 32) > 0);
+    Assert(dyn.DynamicFontAscent(f, 32) > 0);
+    Assert(dyn.DynamicFontLineHeight(f, 32) >= 32);
+    let tab = dyn.DynamicFontLayout(f, "A\tB", 32, 0);
+    Assert(tab.width > dyn.DynamicFontLayout(f, "AB", 32, 0).width);
+}
+
+@Test
+fn HotLoaderResolvesRegionalStacks() {
+    let store = fontstore.FontStoreNew();
+    let serif = fontstore.FontStoreLoad(store, "serif", "assets/fonts/NotoSerifSC-Regular.ttf", 1);
+    Assert(serif.ok);
+    let sans = fontstore.FontStoreAdd(store, "sans", "assets/fonts/NotoSansSC-Regular.ttf");
+    Assert(sans.ok);
+    AssertEq(fontstore.FontStoreCount(store), 2);
+    AssertEq(fontstore.FontStoreDefaultKey(store), "serif");
+    let kZh: List<string> = List.New();
+    kZh.Push("sans");
+    Assert(fontstore.FontStoreBind(store, "zh-Hans-CN", kZh));
+    let kTw: List<string> = List.New();
+    kTw.Push("serif");
+    Assert(fontstore.FontStoreBind(store, "zh-Hant-TW", kTw));
+    AssertEq(fontstore.FontStoreLocale("zh_Hant_TW"), "zh-hant-tw");
+    AssertEq(fontstore.FontStoreResolvedKey(store, "zh-Hans-CN", "中"), "sans");
+    AssertEq(fontstore.FontStoreResolvedKey(store, "zh-Hant-TW", "中"), "serif");
+    AssertEq(fontstore.FontStoreResolvedKey(store, "zh-Hant", "中"), "serif");
+    // Unbound locale walks its parents then the default key.
+    AssertEq(fontstore.FontStoreResolvedKey(store, "zh-Hant-HK", "中"), "serif");
+    Assert(fontstore.FontStoreHas(store, "sans"));
+    AssertEq(fontstore.FontStoreRevision(store, "sans"), 1);
+    Assert(fontstore.FontStoreChecksum(store, "sans") != fontstore.FontStoreChecksum(store, "serif"));
+    let badKeys: List<string> = List.New();
+    badKeys.Push("missing");
+    Assert(!fontstore.FontStoreBind(store, "en", badKeys));
+    Assert(fontstore.FontStoreErrorCount(store) >= 1);
+    let img = image.ImageNew(240, 90);
+    let drawn = fontstore.FontStoreDrawText(store, "zh-Hant-TW", "A中", 48, img, 4, 4, 0, 16777215);
+    AssertEq(drawn, 2);
+    Assert(ImageNonZero(img) > 50);
+    AssertEq(fontstore.FontStoreResolve(store, "zh-Hans-CN", "中").valid, true);
+}
+
+@Test
+fn HotReloadKeepsOldFaceOnBadOrStaleUpdates() {
+    let store = fontstore.FontStoreNew();
+    let r1 = fontstore.FontStoreLoad(store, "main", "assets/fonts/NotoSansSC-Regular.ttf", 1);
+    Assert(r1.ok);
+    let sum1 = r1.checksum;
+    let rev1 = fontstore.FontStoreRevision(store, "main");
+    AssertEq(rev1, 1);
+    let stale = fontstore.FontStoreLoad(store, "main", "assets/fonts/NotoSansSC-Regular.ttf", 1);
+    Assert(!stale.ok);
+    AssertEq(stale.error, "stale_revision");
+    AssertEq(fontstore.FontStoreRevision(store, "main"), 1);
+    let tmp = fs.temp_dir("dynfont");
+    let badPath = fs.join(tmp, "bad.ttf");
+    fs.write_bytes(badPath, "0001000000000000");
+    let bad = fontstore.FontStoreLoad(store, "main", badPath, 2);
+    Assert(!bad.ok);
+    AssertEq(fontstore.FontStoreRevision(store, "main"), 1);
+    AssertEq(fontstore.FontStoreChecksum(store, "main"), sum1);
+    let wrong = fontstore.FontStoreLoadChecked(store, "main", "assets/fonts/NotoSerifSC-Regular.ttf", 2, sum1);
+    Assert(!wrong.ok);
+    AssertEq(wrong.error, "checksum_mismatch");
+    AssertEq(fontstore.FontStoreRevision(store, "main"), 1);
+    let swapped = fontstore.FontStoreLoad(store, "main", "assets/fonts/NotoSerifSC-Regular.ttf", 2);
+    Assert(swapped.ok);
+    AssertEq(fontstore.FontStoreRevision(store, "main"), 2);
+    Assert(fontstore.FontStoreChecksum(store, "main") != sum1);
+    AssertEq(fontstore.FontStoreBytes(store, "main"), swapped.bytes);
+    let gone = fontstore.FontStoreLoad(store, "main", fs.join(tmp, "none.ttf"), 3);
+    Assert(!gone.ok);
+    AssertEq(gone.error, "file_missing");
+    AssertEq(fontstore.FontStoreRevision(store, "main"), 2);
+}
+
+@Test
+fn ExplicitSnapshotsAreIndependentAndDrawsReuseCaches() {
+    let path = "assets/fonts/STIXGeneral.otf";
+    let raw = fs.read_byte_buf(path);
+    let loaded = dyn.DynamicFontLoadBytes(raw);
+    Assert(loaded.valid);
+    raw[0] = 0;
+    AssertEq(loaded.data[0], 79);
+    Assert(!dyn.DynamicFontLoadBytes(raw).valid);
+
+    let store = fontstore.FontStoreNew();
+    Assert(fontstore.FontStoreLoad(store, "test", path, 1).ok);
+    let saved = fontstore.FontStoreFace(store, "test");
+    let live = store.faces.Get("test").face;
+    let first = image.ImageNew(40, 40);
+    AssertEq(fontstore.FontStoreDrawText(store, "en", "A", 24, first, 1, 1, 0, 16777215), 1);
+    Assert(ImageNonZero(first) > 20);
+    AssertEq(live.bitmapCache.Len(), 1);
+    AssertEq(live.outlineCache.Len(), 1);
+    AssertEq(saved.bitmapCache.Len(), 0);
+
+    let bitmap = dyn.DynamicFontBitmap(live, "A", 24);
+    let outline = dyn.DynamicFontOutline(live, "A");
+    let hash = dyn.DynamicBitmapHash(bitmap);
+    bitmap.pixels.Clear();
+    outline.points.Clear();
+    AssertEq(dyn.DynamicBitmapHash(dyn.DynamicFontBitmap(live, "A", 24)), hash);
+    Assert(dyn.DynamicFontOutline(live, "A").points.Len() > 50);
+    Assert(!dyn.DynamicFontBitmapGid(live, 34, 513).valid);
+    Assert(!dyn.DynamicFontBitmapGid(live, live.numGlyphs, 24).valid);
+
+    // Poison only this fixture's sfnt header. A reload or full snapshot would
+    // fail validation. Both drawing APIs must still use the warm glyph.
+    live.data[0] = 0;
+    AssertEq(saved.data[0], 79);
+    Assert(!fontstore.FontStoreFace(store, "test").valid);
+    let second = image.ImageNew(40, 40);
+    AssertEq(fontstore.FontStoreDrawText(store, "en", "A", 24, second, 1, 1, 0, 16777215), 1);
+    AssertEq(image.FrameHash(first), image.FrameHash(second));
+    let third = image.ImageNew(40, 40);
+    Assert(fontstore.FontStoreDrawChar(store, "en", "A", 24, third, 1, 1, 16777215) > 0);
+    AssertEq(image.FrameHash(first), image.FrameHash(third));
+    AssertEq(live.bitmapCache.Len(), 1);
+    AssertEq(live.outlineCache.Len(), 1);
+}
+
+@Test
+fn I18nFontStackFeedsDynamicFontLoader() {
+    let book = i18n.FontBookNew();
+    Assert(i18n.FontAdd(book, "sans", "assets/fonts/NotoSansSC-Regular.ttf", "Noto Sans SC", "Hani", "", 500, 1));
+    let keys: List<string> = List.New();
+    keys.Push("sans");
+    Assert(i18n.FontBind(book, "zh-Hans", "Hani", keys));
+    let stack = i18n.FontResolveChar(book, "zh-Hans-CN", "中");
+    Assert(stack.Len() >= 1);
+    AssertEq(i18n.FontStackText(stack), "sans");
+    let face = stack.Get(0);
+    AssertEq(face.path, "assets/fonts/NotoSansSC-Regular.ttf");
+    let store = fontstore.FontStoreNew();
+    Assert(fontstore.FontStoreAdd(store, face.key, face.path).ok);
+    let img = image.ImageNew(96, 64);
+    Assert(fontstore.FontStoreDrawText(store, "zh-Hans-CN", "中", 40, img, 4, 4, 0, 16777215) == 1);
+    Assert(ImageNonZero(img) > 20);
+    let loaded = fontstore.FontStoreResolve(store, "zh-Hans-CN", "中");
+    Assert(loaded.valid && dyn.DynamicFontGlyphIndex(loaded, "中") > 0);
+}
+
+@Test
+fn DynamicFontAppliesGposKerningInLayoutAndStore() {
+    let sans = dyn.DynamicFontLoad("assets/fonts/NotoSansSC-Regular.ttf");
+    Assert(dyn.DynamicFontHasKerning(sans));
+    Assert(dyn.DynamicFontKerningLookupCount(sans) >= 1);
+    AssertEq(dyn.DynamicFontKerning(sans, "A", "V"), -18);
+    AssertEq(dyn.DynamicFontKerning(sans, "T", "o"), -76);
+    AssertEq(dyn.DynamicFontKerning(sans, "A", "V"), -18);
+    AssertEq(dyn.DynamicFontKerning(sans, "A", "😀"), 0);
+    AssertEq(dyn.DynamicFontKerning(sans, "中", "A"), 0);
+    let serif = dyn.DynamicFontLoad("assets/fonts/NotoSerifSC-Regular.ttf");
+    Assert(dyn.DynamicFontHasKerning(serif));
+    AssertEq(dyn.DynamicFontKerning(serif, "A", "V"), -118);
+    AssertEq(dyn.DynamicFontKerningPx(sans, "A", "V", 100), -2);
+    AssertEq(dyn.DynamicFontKerningPx(sans, "A", "V", 2), 0);
+    let advA = dyn.DynamicFontAdvancePx(sans, "A", 100);
+    let advV = dyn.DynamicFontAdvancePx(sans, "V", 100);
+    let av = dyn.DynamicFontLayout(sans, "AV", 100, 0);
+    AssertEq(av.lines, 1);
+    AssertEq(av.glyphs.Get(0).x, 0);
+    AssertEq(av.glyphs.Get(1).x, advA - 2);
+    AssertEq(av.width, advA - 2 + advV);
+    let split = dyn.DynamicFontLayout(sans, "A\nV", 100, 0);
+    AssertEq(split.lines, 2);
+    AssertEq(split.glyphs.Get(1).x, 0);
+    let wrapped = dyn.DynamicFontLayout(sans, "AV", 100, advA + advV - 3);
+    AssertEq(wrapped.lines, 2);
+    AssertEq(wrapped.glyphs.Get(1).x, 0);
+    AssertEq(wrapped.width, advA);
+    let img = image.ImageNew(200, 140);
+    AssertEq(dyn.DynamicFontDrawAt(sans, av, 100, img, 4, 4, 16777215), 2);
+    let raw = image.ImageNew(200, 140);
+    let runA = dyn.DynamicFontLayout(sans, "A", 100, 0);
+    let runV = dyn.DynamicFontLayout(sans, "V", 100, 0);
+    AssertEq(dyn.DynamicFontDrawAt(sans, runA, 100, raw, 4, 4, 16777215), 1);
+    AssertEq(dyn.DynamicFontDrawAt(sans, runV, 100, raw, 4 + advA, 4, 16777215), 1);
+    Assert(image.FrameHash(img) != image.FrameHash(raw));
+    let store = fontstore.FontStoreNew();
+    Assert(fontstore.FontStoreAdd(store, "sans", "assets/fonts/NotoSansSC-Regular.ttf").ok);
+    let storeImg = image.ImageNew(200, 140);
+    AssertEq(fontstore.FontStoreDrawText(store, "en-US", "AV", 100, storeImg, 4, 4, 0, 16777215), 2);
+    AssertEq(image.FrameHash(storeImg), image.FrameHash(img));
+    let rawStore = image.ImageNew(200, 140);
+    AssertEq(fontstore.FontStoreDrawText(store, "en-US", "A", 100, rawStore, 4, 4, 0, 16777215), 1);
+    AssertEq(fontstore.FontStoreDrawChar(store, "en-US", "V", 100, rawStore, 4 + advA, 4, 16777215), advV);
+    Assert(image.FrameHash(rawStore) != image.FrameHash(storeImg));
+}
+
+@Test
+fn DynamicFontAppliesGsubLigaturesInLayoutAndStore() {
+    let sans = dyn.DynamicFontLoad("assets/fonts/NotoSansSC-Regular.ttf");
+    Assert(dyn.DynamicFontHasLigatures(sans));
+    Assert(dyn.DynamicFontLigatureLookupCount(sans) >= 1);
+    let fGid = dyn.DynamicFontGlyphIndex(sans, "f");
+    let iGid = dyn.DynamicFontGlyphIndex(sans, "i");
+    let aGid = dyn.DynamicFontGlyphIndex(sans, "A");
+    let vGid = dyn.DynamicFontGlyphIndex(sans, "V");
+    let nextFi: List<int64> = List.New();
+    nextFi.Push(iGid);
+    let matchFi = dyn.DynamicFontMatchLigature(sans, fGid, nextFi);
+    Assert(matchFi.found);
+    AssertEq(matchFi.glyphId, 29617);
+    AssertEq(matchFi.components, 2);
+    let nextFfi: List<int64> = List.New();
+    nextFfi.Push(fGid);
+    nextFfi.Push(iGid);
+    let matchFfi = dyn.DynamicFontMatchLigature(sans, fGid, nextFfi);
+    Assert(matchFfi.found);
+    AssertEq(matchFfi.glyphId, 29619);
+    AssertEq(matchFfi.components, 3);
+    Assert(!dyn.DynamicFontMatchLigature(sans, 0, nextFi).found);
+    let fi = dyn.DynamicFontLayout(sans, "fi", 100, 0);
+    AssertEq(fi.glyphs.Len(), 1);
+    AssertEq(fi.glyphs.Get(0).ch, "fi");
+    AssertEq(fi.glyphs.Get(0).glyphId, 29617);
+    let advFi = dyn.DynamicFontAdvanceGidPx(sans, 29617, 100);
+    AssertEq(fi.width, advFi);
+    AssertEq(fi.glyphs.Get(0).advance, advFi);
+    Assert(dyn.DynamicFontBitmapGid(sans, 29617, 100).valid);
+    Assert(!dyn.DynamicFontBitmapGid(sans, 0, 100).valid);
+    let ffi = dyn.DynamicFontLayout(sans, "ffi", 100, 0);
+    AssertEq(ffi.glyphs.Len(), 1);
+    AssertEq(ffi.glyphs.Get(0).glyphId, 29619);
+    AssertEq(ffi.glyphs.Get(0).ch, "ffi");
+    let split = dyn.DynamicFontLayout(sans, "f\ni", 100, 0);
+    AssertEq(split.glyphs.Len(), 2);
+    AssertEq(split.glyphs.Get(0).ch, "f");
+    AssertEq(split.glyphs.Get(1).ch, "i");
+    AssertEq(dyn.DynamicFontAdvanceGidPx(sans, aGid, 100), dyn.DynamicFontAdvancePx(sans, "A", 100));
+    AssertEq(dyn.DynamicFontKerningGid(sans, aGid, vGid), -18);
+    AssertEq(dyn.DynamicFontKerningGidPx(sans, aGid, vGid, 100), -2);
+    let img = image.ImageNew(200, 140);
+    AssertEq(dyn.DynamicFontDrawAt(sans, fi, 100, img, 4, 4, 16777215), 1);
+    Assert(ImageNonZero(img) > 10);
+    let serif = dyn.DynamicFontLoad("assets/fonts/NotoSerifSC-Regular.ttf");
+    Assert(dyn.DynamicFontHasLigatures(serif));
+    AssertEq(dyn.DynamicFontLayout(serif, "fi", 100, 0).glyphs.Get(0).glyphId, 29642);
+    AssertEq(dyn.DynamicFontLayout(serif, "ffl", 100, 0).glyphs.Get(0).glyphId, 29645);
+    let store = fontstore.FontStoreNew();
+    Assert(fontstore.FontStoreAdd(store, "sans", "assets/fonts/NotoSansSC-Regular.ttf").ok);
+    let storeImg = image.ImageNew(200, 140);
+    AssertEq(fontstore.FontStoreDrawText(store, "en-US", "fi", 100, storeImg, 4, 4, 0, 16777215), 1);
+    AssertEq(image.FrameHash(storeImg), image.FrameHash(img));
+}
+
+@Test
+fn DynamicFontLoadsCffOpenTypeAndShapes() {
+    let ttf = dyn.DynamicFontLoad("assets/fonts/NotoSansSC-Regular.ttf");
+    Assert(ttf.valid);
+    Assert(!dyn.DynamicFontIsCff(ttf));
+    let f = dyn.DynamicFontLoad("assets/fonts/STIXGeneral.otf");
+    Assert(f.valid);
+    AssertEq(f.error, "");
+    Assert(dyn.DynamicFontIsCff(f));
+    AssertEq(f.unitsPerEm, 1000);
+    AssertEq(f.cmapFormat, 12);
+    Assert(f.numGlyphs > 3000);
+    AssertEq(dyn.DynamicFontGlyphIndex(f, "A"), 34);
+    AssertEq(dyn.DynamicFontGlyphIndex(f, "B"), 35);
+    AssertEq(dyn.DynamicFontGlyphIndex(f, "😀"), 0);
+    AssertEq(dyn.DynamicFontAdvancePx(f, "A", 100), 72);
+    AssertEq(dyn.DynamicFontAdvancePx(f, "B", 100), 67);
+    let o = dyn.DynamicFontOutline(f, "A");
+    Assert(o.valid);
+    AssertEq(o.glyphId, 34);
+    Assert(o.points.Len() > 50);
+    AssertEq(o.ends.Len(), 2);
+    AssertEq(o.xMin, 0);
+    AssertEq(o.yMin, 0);
+    AssertEq(o.xMax, 707);
+    AssertEq(o.yMax, 674);
+    var offCurve: int64 = 0;
+    var i: int32 = 0;
+    while (i < o.points.Len()) {
+        if (!o.points.Get(i).on) { offCurve += 1; }
+        i += 1;
+    }
+    Assert(offCurve > 20);
+    let sp = dyn.DynamicFontOutline(f, " ");
+    Assert(sp.valid);
+    AssertEq(sp.points.Len(), 0);
+    Assert(!dyn.DynamicFontOutline(f, "😀").valid);
+    let a = dyn.DynamicFontBitmap(f, "A", 64);
+    Assert(a.valid);
+    AssertEq(a.width, 48);
+    AssertEq(a.height, 46);
+    Assert(a.advance > 0);
+    Assert(CountNonZero(a) > 400);
+    var partial: int64 = 0;
+    i = 0;
+    while (i < a.pixels.Len()) {
+        let v = a.pixels.Get(i);
+        Assert(v >= 0 && v <= 255);
+        if (v > 0 && v < 255) { partial += 1; }
+        i += 1;
+    }
+    Assert(partial > 20);
+    let f2 = dyn.DynamicFontLoad("assets/fonts/STIXGeneral.otf");
+    let a2 = dyn.DynamicFontBitmap(f2, "A", 64);
+    AssertEq(dyn.DynamicBitmapHash(a), dyn.DynamicBitmapHash(a2));
+    let b = dyn.DynamicFontBitmap(f, "B", 64);
+    Assert(b.valid);
+    Assert(CountNonZero(b) > 500);
+    let fi = dyn.DynamicFontLayout(f, "fi", 100, 0);
+    AssertEq(fi.glyphs.Len(), 1);
+    AssertEq(fi.glyphs.Get(0).ch, "fi");
+    AssertEq(fi.glyphs.Get(0).glyphId, 2302);
+    AssertEq(fi.width, dyn.DynamicFontAdvanceGidPx(f, 2302, 100));
+    AssertEq(fi.width, 56);
+    AssertEq(dyn.DynamicFontKerning(f, "A", "V"), -83);
+    AssertEq(dyn.DynamicFontKerningPx(f, "A", "V", 100), -8);
+    let av = dyn.DynamicFontLayout(f, "AV", 100, 0);
+    AssertEq(av.glyphs.Len(), 2);
+    AssertEq(av.glyphs.Get(1).x, 72 - 8);
+    AssertEq(av.width, 72 - 8 + 72);
+    let img = image.ImageNew(320, 140);
+    let run = dyn.DynamicFontLayout(f, "fi AV B", 64, 0);
+    AssertEq(run.missing, 0);
+    AssertEq(dyn.DynamicFontDrawAt(f, run, 64, img, 6, 8, 16777215), 4);
+    Assert(ImageNonZero(img) > 1000);
+    let hash = image.FrameHash(img);
+    let img2 = image.ImageNew(320, 140);
+    let run2 = dyn.DynamicFontLayout(f2, "fi AV B", 64, 0);
+    AssertEq(dyn.DynamicFontDrawAt(f2, run2, 64, img2, 6, 8, 16777215), 4);
+    AssertEq(image.FrameHash(img2), hash);
+    let pngPath = fs.join(fs.temp_dir("dynfont-cff"), "cff-dynamic-font.png");
+    image_io.SavePng(img, pngPath);
+    Assert(fs.read_byte_buf(pngPath).Len() > 8);
+    let store = fontstore.FontStoreNew();
+    Assert(fontstore.FontStoreAdd(store, "stix", "assets/fonts/STIXGeneral.otf").ok);
+    let storeImg = image.ImageNew(320, 140);
+    AssertEq(fontstore.FontStoreDrawText(store, "en-US", "fi AV B", 64, storeImg, 6, 8, 0, 16777215), 4);
+    // Direct and store draws both rasterize the same CFF glyph ids.
+    let direct = image.ImageNew(320, 140);
+    AssertEq(dyn.DynamicFontDrawAt(f2, run2, 64, direct, 6, 8, 16777215), 4);
+    AssertEq(image.FrameHash(storeImg), image.FrameHash(direct));
+    // Truncated CFF OTF is rejected transactionally before producing a face.
+    let raw = fs.read_byte_buf("assets/fonts/STIXGeneral.otf");
+    let cut = dyn.DynamicFontLoadBytes(raw.Slice(0, raw.Len() - 12));
+    Assert(!cut.valid);
+    AssertEq(cut.error, "table_out_of_range");
+    Assert(!dyn.DynamicFontIsCff(cut));
+    let bad = dyn.DynamicFontLoadBytes(Bytes.New(0));
+    Assert(!bad.valid);
+    AssertEq(bad.error, "too_short");
+}

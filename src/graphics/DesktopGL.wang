@@ -12,28 +12,91 @@ pub fn Usable(address:ptr)->bool {
     Ptr.Free(box);return valid;
 }
 
+// Ptr.Resolve is for mandatory entry points and exits on absent exports.
+// Probe each optional dependency with a balanced loader reference instead.
+fn Loader()->string{
+    if(os.platform()=="macos"){return "/usr/lib/libSystem.B.dylib";}
+    return "libdl.so.2";
+}
+fn Open(library:string)->ptr{
+    let text=Ptr.ToCstr(library);
+    var handle=Ptr.Null();
+    if(os.platform()=="windows"){
+        // Only ASCII system DLL names from the engine dependency table.
+        handle=Ptr.CallPtr(Ptr.Resolve("kernel32.dll","LoadLibraryExA"),text,Ptr.Null(),2048);
+    }else{
+        var flags=2;
+        if(os.platform()=="macos"){flags=6;}
+        handle=Ptr.CallPtr(Ptr.Resolve(Loader(),"dlopen"),text,flags);
+    }
+    Ptr.Free(text);
+    return handle;
+}
+fn Symbol(handle:ptr,name:string)->ptr{
+    let text=Ptr.ToCstr(name);
+    var address=Ptr.Null();
+    if(os.platform()=="windows"){
+        address=Ptr.CallPtr(Ptr.Resolve("kernel32.dll","GetProcAddress"),handle,text);
+    }else{
+        address=Ptr.CallPtr(Ptr.Resolve(Loader(),"dlsym"),handle,text);
+    }
+    Ptr.Free(text);
+    return address;
+}
+fn Close(handle:ptr){
+    if(os.platform()=="windows"){
+        Ptr.CallI32(Ptr.Resolve("kernel32.dll","FreeLibrary"),handle);
+    }else{
+        Ptr.CallI32(Ptr.Resolve(Loader(),"dlclose"),handle);
+    }
+}
+pub fn Available(library:string,name:string)->bool{
+    if(library=="" || name==""){return false;}
+    let handle=Open(library);
+    if(Ptr.IsNull(handle)){return false;}
+    let found=!Ptr.IsNull(Symbol(handle,name));
+    Close(handle);
+    return found;
+}
+
 fn Query(resolve:ptr,name:string)->ptr{
     if(Ptr.IsNull(resolve)){return Ptr.Null();}
     let text=Ptr.ToCstr(name);
     let address=Ptr.CallPtr(resolve,text);
     Ptr.Free(text);
-    if(!Usable(address)){return Ptr.Null();}
+    if(os.platform()=="windows" && !Usable(address)){return Ptr.Null();}
     return address;
 }
 
 pub fn Proc(name:string)->ptr{
     if(!name.StartsWith("gl") || name.Len()<3 || name.Len()>160){return Ptr.Null();}
     let host=os.platform();
-    if(host=="macos"){return Ptr.Resolve("/System/Library/Frameworks/OpenGL.framework/OpenGL",name);}
+    if(host=="macos"){
+        // Pin the framework in Wang's mandatory-symbol cache. Only the
+        // temporary lookup reference is closed, even when a symbol is absent.
+        let lib="/System/Library/Frameworks/OpenGL.framework/OpenGL";
+        let handle=Open(lib);
+        if(Ptr.IsNull(handle)){return Ptr.Null();}
+        let address=Symbol(handle,name);
+        if(!Ptr.IsNull(address)){Ptr.Resolve(lib,"CGLGetCurrentContext");}
+        Close(handle);
+        return address;
+    }
     if(host=="linux"){
-        let direct=Ptr.Resolve("libGL.so.1",name);
-        if(!Ptr.IsNull(direct)){return direct;}
+        // GLX supplies both base and extension addresses. Feature support
+        // must still be checked against the current context by the caller.
         return Query(Ptr.Resolve("libGL.so.1","glXGetProcAddressARB"),name);
     }
     if(host=="windows"){
-        let direct=Ptr.Resolve("opengl32.dll",name);
-        if(!Ptr.IsNull(direct)){return direct;}
-        return Query(Ptr.Resolve("opengl32.dll","wglGetProcAddress"),name);
+        let resolve=Ptr.Resolve("opengl32.dll","wglGetProcAddress");
+        let text=Ptr.ToCstr("opengl32.dll");
+        let handle=Ptr.CallPtr(Ptr.Resolve("kernel32.dll","GetModuleHandleA"),text);
+        Ptr.Free(text);
+        if(!Ptr.IsNull(handle)){
+            let direct=Symbol(handle,name);
+            if(!Ptr.IsNull(direct)){return direct;}
+        }
+        return Query(resolve,name);
     }
     return Ptr.Null();
 }

@@ -1,0 +1,145 @@
+import "../src/PortableAsset.wang" as portable;
+import binary;
+import fs;
+import png;
+import wav;
+@Version("1")
+
+fn Accept(path: string,data: bytes,kind: string) {
+    let window=Bytes.New(data.Len()+9);
+    Assert(binary.copy(window,4,data,0,data.Len()));
+    let result=portable.Inspect(path,window,4,data.Len());
+    AssertEq(result.error,"");
+    Assert(result.ok);
+    AssertEq(result.kind,kind);
+}
+
+fn Reject(path: string,data: bytes,error: string) {
+    let result=portable.Inspect(path,data,0,data.Len());
+    Assert(!result.ok && result.kind=="");
+    AssertEq(result.error,error);
+}
+
+@Test
+fn UnknownScriptsAndNativeUnrealPackagesAreNotPortable() {
+    Reject("Source/Editor.wang",b"fn main() {}","unsupported");
+    Reject("Content/Art.png.exe",b"PNG","unsupported");
+    Reject("Content/A.uasset",b"glTF","unreal_native");
+    Reject("Content/A.UMAP",b"glTF","unreal_native");
+    AssertEq(portable.Inspect("x.png",b"abc",1,2147483647).error,"invalid_window");
+    AssertEq(portable.Inspect("x.obj",b"abc",-1,2).error,"invalid_window");
+    AssertEq(portable.Inspect("x.wav",b"abc",0,-1).error,"invalid_window");
+}
+
+fn Glb(body: string) -> bytes {
+    let text=body.AsBytes();
+    let n=(text.Len()+3)/4*4;
+    let raw=Bytes.New(32+n);
+    binary.write_le(raw,0,4,0x46546c67);
+    binary.write_le(raw,4,4,2);
+    binary.write_le(raw,8,4,raw.Len());
+    binary.write_le(raw,12,4,n);
+    binary.write_le(raw,16,4,0x4e4f534a);
+    Assert(binary.copy(raw,20,text,0,text.Len()));
+    var i=text.Len();
+    while (i<n) { raw[20+i]=32; i+=1; }
+    binary.write_le(raw,20+n,4,4);
+    binary.write_le(raw,24+n,4,0x004e4942);
+    return raw;
+}
+
+@Test
+fn GlbChecksJsonAndBinInsideSubrange() {
+    let model=Glb(r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":4}]}"#);
+    Accept("Rocks.GLB",model,"model/glb");
+    AssertEq(portable.Inspect("x.glb",model,0,model.Len()-1).error,"invalid_glb");
+    Reject("x.glb",Glb(r#"{bad"#),"invalid_glb");
+    Reject("x.glb",Glb(r#"{"asset":{"nested":{"version":"2.0"}},"buffers":[{"byteLength":4}]}"#),"invalid_glb");
+    Reject("x.glb",Glb(r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":5}]}"#),"invalid_glb");
+    Reject("x.glb",Glb(r#"{"asset":{"version":"2.0"},"buffers":[{"byteLength":4,"uri":"other.bin"}]}"#),"invalid_glb");
+    binary.write_le(model,12,4,4294967295);
+    Reject("x.glb",model,"invalid_glb");
+}
+
+@Test
+fn AtlasCrcAndPcmLengthAreValidated() {
+    let art=png.encode_rgba8(b"abcd",0,1,1,4,256);
+    Assert(art.ok);
+    Accept("Textures/A.PNG",art.data,"image/png");
+    art.data[8]=255;
+    Reject("A.png",art.data,"invalid_png");
+    art.data[8]=0; art.data[41]=0;
+    Reject("A.png",art.data,"invalid_png");
+    let sound=wav.encode_pcm16(b"abcd",0,2,1,48000,256);
+    Assert(sound.ok);
+    Accept("Select.wav",sound.data,"audio/wav");
+    AssertEq(portable.Inspect("a.wav",sound.data,0,sound.data.Len()-1).error,"invalid_wav");
+    Reject("x.wav",b"RIFF1234WAVE","invalid_wav");
+}
+
+@Test
+fn JpegNeedsFrameScanAndEndMarkers() {
+    // Synthetic marker layout for a single component. This tests structural
+    // admission only, not Huffman or scan decoding.
+    let jpeg=Bytes.New(28);
+    binary.write_be(jpeg,0,4,0xffd8ffc0);
+    binary.write_be(jpeg,4,2,11);
+    jpeg[6]=8; jpeg[8]=2; jpeg[10]=3; jpeg[11]=1; jpeg[12]=1; jpeg[13]=17;
+    binary.write_be(jpeg,15,4,0xffda0008);
+    jpeg[19]=1; jpeg[20]=1; jpeg[23]=63; jpeg[25]=7;
+    binary.write_be(jpeg,26,2,0xffd9);
+    Accept("a.JPG",jpeg,"image/jpeg");
+    Accept("a.jpeg",jpeg,"image/jpeg");
+    jpeg[8]=0;
+    Reject("a.jpeg",jpeg,"invalid_jpeg");
+    jpeg[8]=2; jpeg[18]=255;
+    Reject("a.jpg",jpeg,"invalid_jpeg");
+    jpeg[18]=8; jpeg[27]=0;
+    Reject("a.jpg",jpeg,"invalid_jpeg");
+}
+
+@Test
+fn PreserveOnlyValidatedSourceModelsAndTga() {
+    Accept("a.obj",b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf -3 -2 -1\n","source/obj");
+    Reject("a.obj",b"v 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 4\n","invalid_obj");
+    Reject("a.obj",b"v bad 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n","invalid_obj");
+    let ascii=r#"; FBX 7.4.0 project file
+FBXHeaderExtension: { FBXVersion: 7400 }
+Objects: { Geometry: 1, "Geometry::Triangle", "Mesh" {} }
+"#;
+    Accept("mesh.fbx",ascii.AsBytes(),"source/fbx");
+    let fbx=Bytes.New(54);
+    Assert(binary.copy(fbx,0,b"Kaydara FBX Binary  ",0,20));
+    fbx[21]=26;
+    binary.write_le(fbx,23,4,7400);
+    binary.write_le(fbx,27,4,41);
+    fbx[39]=1; fbx[40]=65;
+    Accept("mesh.fbx",fbx,"source/fbx");
+    fbx[27]=255;
+    Reject("mesh.fbx",fbx,"invalid_fbx");
+    let tga=Bytes.New(22);
+    tga[2]=2; tga[12]=1; tga[14]=1; tga[16]=32;
+    Accept("diffuse.TGA",tga,"source/tga");
+    tga[2]=10; tga[12]=2; tga[16]=24; tga[18]=129;
+    Accept("diffuse.TGA",tga,"source/tga");
+    tga[18]=130;
+    Reject("diffuse.tga",tga,"invalid_tga");
+}
+
+// Run this file as a program from the repository root to sample checked-in
+// exports. Unit tests above also run from the asset-library package alone.
+fn Sample(path: string,kind: string) {
+    let data=fs.read_byte_buf(path);
+    let result=portable.Inspect(path,data,0,data.Len());
+    Io.Println("{path} {result.kind} {result.error}");
+    Assert(result.ok && result.kind==kind);
+}
+
+fn main() {
+    Sample("assets/models/orbit.glb","model/glb");
+    Sample("assets/models/lunar.glb","model/glb");
+    Sample("assets/branding/default/icon-24.png","image/png");
+    Sample("packages/ui-presets/assets/art/items.png","image/png");
+    Sample("packages/ui-presets/assets/audio/select.wav","audio/wav");
+    Sample("examples/preview/beacon.obj","source/obj");
+}

@@ -1,0 +1,490 @@
+// A close-up uses one quad and the same atlas as the collection. All masks
+// use the original 625-pixel tile coordinates, independent of window size.
+import gui;
+import "../../../packages/shader2d/src/Shader2d.wang" as fx;
+import "../EventSystem.wang" as ui;
+import "../InspectionLayout.wang" as layout;
+import "Inscription.wang" as lettering;
+import "Ember.wang" as ember;
+import "Eclipse.wang" as eclipse;
+import "Solar.wang" as solar;
+import "Dragon.wang" as dragon;
+import "CardFoil.wang" as foil;
+import "CardParticles.wang" as particles;
+import "../Fan.wang" as fan;
+@Version("1")
+
+fn Surface(detail: bool,layers: bool,etch: bool,crest: bool,held: bool) -> string {
+    var header="#version 120\n";
+    if (held) { header+="#define HOLD_DRAGON\n"; }
+    if (detail) { header+="#define DETAIL\n"; }
+    if (layers) { header+="#define LAYERS\n"; }
+    if (etch) { header+="#define ENGRAVE\n"; }
+    if (crest) { header+="#define CREST\n"; }
+    return header+r#"
+uniform sampler2D atlas;
+uniform vec4 panel;  // width, height, tile index, loop phase
+uniform vec4 frame;  // local art origin, side, full card height
+uniform vec4 finishView; // local look vector, lift, one-shot sweep
+uniform vec4 finishLayers; // depth, particles, foil
+varying vec2 uv;
+const float TAU=6.28318530718;
+
+vec3 sampleTile(vec2 p) {
+    vec2 tile=vec2(mod(panel.z,2.0),floor(panel.z*0.5));
+    return texture2D(atlas,(tile*627.0+1.0+clamp(p,vec2(0.5),vec2(624.5)))/1254.0).rgb;
+}
+// Each output pixel covers a square in the source tile. Pair consecutive
+// texels into one bilinear tap per axis, retaining fractional edge coverage.
+vec4 footprint(vec2 start,vec2 lo,vec2 hi) {
+    vec2 a=clamp(min(start+1.0,hi)-max(start,lo),0.0,1.0);
+    vec2 b=clamp(min(start+2.0,hi)-max(start+1.0,lo),0.0,1.0);
+    return vec4(start+0.5+b/max(a+b,vec2(0.00001)),a+b);
+}
+vec3 row(vec4 a,vec4 b,vec4 c,vec4 d,float y,int pairs) {
+    vec3 color=sampleTile(vec2(a.x,y))*a.z+sampleTile(vec2(b.x,y))*b.z;
+    if (pairs>2) color+=sampleTile(vec2(c.x,y))*c.z;
+    if (pairs>3) color+=sampleTile(vec2(d.x,y))*d.z;
+    return color;
+}
+vec3 shrink(vec2 p,float span) {
+    // Very small slots use a bounded quadrature instead of an unbounded
+    // per-fragment loop. Tap centers stay inside this tile at every scale.
+    if (span>7.0) {
+        vec3 color=vec3(0.0);
+        for (int j=0;j<4;j++) for (int i=0;i<4;i++)
+            color+=sampleTile(p+(vec2(float(i),float(j))-1.5)*(span*0.25));
+        return color*0.0625;
+    }
+    vec2 lo=p-span*0.5;
+    vec2 hi=p+span*0.5;
+    vec2 origin=floor(lo);
+    vec4 a=footprint(origin,lo,hi);
+    vec4 b=footprint(origin+2.0,lo,hi);
+    vec4 c=footprint(origin+4.0,lo,hi);
+    vec4 d=footprint(origin+6.0,lo,hi);
+    int pairs=span>5.0?4:(span>3.0?3:2);
+    vec3 color=row(a,b,c,d,a.y,pairs)*a.w+row(a,b,c,d,b.y,pairs)*b.w;
+    if (pairs>2) color+=row(a,b,c,d,c.y,pairs)*c.w;
+    if (pairs>3) color+=row(a,b,c,d,d.y,pairs)*d.w;
+    return color/(span*span);
+}
+// Magnification only. Positive inner weights use hardware interpolation.
+// Never borrow a neighbouring portrait, even at the four corners.
+vec3 paint(vec2 p) {
+#ifdef DETAIL
+    if (frame.w<=frame.z && frame.z<625.0) return shrink(p,625.0/frame.z);
+    if (frame.z>625.0) {
+        vec2 a=floor(p-0.5)+0.5;
+        vec2 u=p-a;
+        vec2 l=-0.5*u*(1.0-u)*(1.0-u);
+        vec2 r=-0.5*u*u*(1.0-u);
+        vec2 inner=1.0-l-r;
+        vec2 mid=a+(u*(0.5+u*(2.0-1.5*u)))/inner;
+        vec3 lo=sampleTile(a-1.0)*l.x+sampleTile(vec2(mid.x,a.y-1.0))*inner.x+sampleTile(vec2(a.x+2.0,a.y-1.0))*r.x;
+        vec3 center=sampleTile(vec2(a.x-1.0,mid.y))*l.x+sampleTile(mid)*inner.x+sampleTile(vec2(a.x+2.0,mid.y))*r.x;
+        vec3 hi=sampleTile(vec2(a.x-1.0,a.y+2.0))*l.x+sampleTile(vec2(mid.x,a.y+2.0))*inner.x+sampleTile(a+2.0)*r.x;
+        vec3 cubic=lo*l.y+center*inner.y+hi*r.y;
+        // Constrain negative lobes to the four contributing source texels.
+        vec3 c00=sampleTile(a);
+        vec3 c01=sampleTile(a+vec2(0.,1.));
+        vec3 c10=sampleTile(a+vec2(1.,0.));
+        vec3 c11=sampleTile(a+1.);
+        return clamp(cubic,min(min(c00,c01),min(c10,c11)),max(max(c00,c01),max(c10,c11)));
+    }
+#endif
+    return sampleTile(p);
+}
+float band(float d,float w) {
+    return 1.0-smoothstep(w,w+625.0/frame.z,abs(d));
+}
+float disk(vec2 p,float r) {
+    return 1.0-smoothstep(r-0.8,r+0.8,length(p));
+}
+float falloff(vec2 p,float r) {
+    return exp(-dot(p,p)/(r*r));
+}
+float star(vec2 p) {
+    vec2 a=abs(p);
+    return falloff(p,3.4)+0.62*max(exp(-a.x*1.1-a.y*0.14),exp(-a.y*1.1-a.x*0.14));
+}
+vec2 turn(vec2 p,float a) {
+    return mat2(cos(a),sin(a),-sin(a),cos(a))*p;
+}
+vec3 tint() {
+    if (panel.z<0.5) return vec3(1.0,0.27,0.09);
+    if (panel.z<1.5) return vec3(0.06,0.85,0.86);
+    if (panel.z<2.5) return vec3(0.68,0.33,1.0);
+    return vec3(1.0,0.61,0.10);
+}
+
+// A stationary face with an articulated upper lid and separate catchlight.
+// The lid occludes the iris, leaving the painted eye corners in place.
+vec3 eye(vec3 c,vec2 q,vec2 radius,vec3 lid,float blink,float glance) {
+    vec2 d=q/radius;
+    float arch=max(0.0,1.0-d.x*d.x);
+    float top=arch*(2.0*blink-1.0);
+    float mask=(1.0-smoothstep(0.84,1.03,abs(d.x)))*
+        (1.0-smoothstep(arch,arch+0.09,abs(d.y)));
+    float closed=mask*(1.0-smoothstep(top-0.065,top+0.065,d.y));
+    vec3 open=c+vec3(1.0,0.84,0.6)*star(q-vec2(4.0*glance,-3.0));
+    vec3 result=mix(c,open,mask);
+    result=mix(result,lid*(0.89+0.11*arch),closed);
+    return mix(result,lid*0.25,mask*band((d.y-top)*radius.y,0.9));
+}
+
+// Right-hand outline of the hat, curls and coat in the TIDE source tile.
+// Keep the fine flyaways in front of the celestial instrument. These knots
+// describe an occlusion matte only; the atlas itself never moves.
+float ocean(vec2 p) {
+    float y=p.y;
+    float x=449.0-40.0*smoothstep(0.,120.,y)
+        +75.0*smoothstep(118.,166.,y)
+        +60.0*smoothstep(199.,239.,y)
+        -70.0*smoothstep(264.,300.,y)
+        +92.0*smoothstep(310.,358.,y)
+        -32.0*smoothstep(397.,428.,y)
+        +6.0*smoothstep(427.,452.,y)
+        -61.0*smoothstep(466.,551.,y)
+        +125.0*smoothstep(555.,629.,y);
+    return smoothstep(x+5.,x+12.,p.x);
+}
+
+// Etched brass and enamel. The dial and needle have independent periods,
+// both dividing six seconds. Derivatives soften fractional-pixel engravings.
+vec3 chronometer(vec3 c,vec2 p,float t,vec2 view) {
+    vec2 q=p-vec2(320.,260.)+view*14.;
+    float r=length(q);
+    float angle=atan(q.y,max(q.x,0.001));
+    float a=angle-t;
+    float aa=max(0.42,625.0/frame.z);
+    float spoke=abs(sin(a*36.))*r/36.;
+    float major=abs(sin(a*6.))*r/6.;
+    float marks=(1.-smoothstep(.50,.50+aa,spoke))*step(246.,r)*step(r,254.);
+    marks+=band(major,1.15)*step(235.,r)*step(r,254.);
+    float rail=band(r-260.,2.0)+band(r-229.,.85)+marks;
+    float bed=smoothstep(226.,230.,r)*(1.-smoothstep(260.,264.,r));
+    vec3 gilt=mix(vec3(.90,.44,.13),vec3(1.,.94,.60),.5+.5*sin(6.*a));
+    vec3 brass=mix(c,vec3(.01,.09,.16),bed*.69);
+    brass=mix(brass,gilt,clamp(rail,0.,1.));
+    vec2 tip=turn(q,-2.*t)-vec2(245.,0.);
+    float shape=min(abs(tip.x)*.29+abs(tip.y),abs(tip.y)*.49+abs(tip.x));
+    brass=mix(brass,vec3(.03,.14,.21),1.-smoothstep(10.,10.+aa,shape));
+    brass=mix(brass,gilt,1.-smoothstep(8.,8.+aa,shape));
+    brass+=vec3(.45,1.,1.)*star(tip*.48);
+    return mix(c,brass,ocean(p));
+}
+
+// The sea captain's pendant is an independent rigid layer. The stud stays
+// pinned. The chain and nacre swing about it, with a moving specular glint.
+vec3 pearl(vec3 c,vec2 p,float t) {
+    vec2 anchor=vec2(201.5,318.0);
+    vec2 q=p-anchor;
+    if (abs(q.x)>37.0 || q.y<0.0 || q.y>78.0) return c;
+    float cover=max(disk(q-vec2(-3.0,32.5),15.8),disk(q-vec2(0.0,12.0),5.0));
+    c=mix(c,vec3(0.10,0.052,0.035),cover);
+    vec2 u=turn(q,-0.29*sin(2.0*t)-0.08*sin(4.0*t));
+    float link=band(u.x,1.4)*step(0.0,u.y)*step(u.y,23.0);
+    c=mix(c,vec3(0.98,0.7,0.28),link);
+    vec2 d=u-vec2(0.0,33.0);
+#ifdef LAYERS
+    // A second joint follows the moving mount with a phase lag. The drop
+    // crosses the coat, in front of the fixed painting but behind the pearl.
+    vec2 chain=turn(u-vec2(0.,44.),-.40*sin(2.*t-.70)-.16*sin(4.*t-.35));
+    float wire=band(chain.x,.73)*step(0.,chain.y)*step(chain.y,14.);
+    c=mix(c,vec3(1.,.73,.28),wire);
+    vec2 drop=chain-vec2(0.,19.);
+    float diamond=.94*abs(drop.x)+.56*abs(drop.y);
+    c=mix(c,vec3(.96,.63,.24),1.-smoothstep(5.8,6.6,diamond));
+    vec3 jewel=mix(vec3(.005,.24,.39),vec3(.12,.94,.94),smoothstep(-4.,4.,drop.x));
+    c=mix(c,jewel,1.-smoothstep(4.0,4.7,diamond));
+    c+=vec3(.78,1.,1.)*falloff(drop-vec2(1.,-2.),1.9);
+    c=mix(c,vec3(.98,.74,.27),band(length(d)-14.5,.75));
+#endif
+    vec3 n=vec3(d/14.0,sqrt(max(0.0,1.0-dot(d,d)/196.0)));
+    vec3 l=normalize(vec3(-0.43+0.2*sin(t),-0.6,0.8));
+    float light=max(dot(n,l),0.0);
+    vec3 shell=mix(vec3(0.60,0.34,0.20),vec3(1.0,0.96,0.89),0.15+0.85*light);
+    shell+=0.48*pow(light,24.0)+0.32*pow(1.0-n.z,3.0);
+    return mix(c,shell,disk(d,14.0));
+}
+
+"#+ember.Source()+eclipse.Source()+solar.Source()+dragon.Source()+particles.Source()+foil.Source()+r#"
+vec2 cardView() {
+    vec2 drift=vec2(.26*sin(panel.w),.21*sin(2.*panel.w+.7));
+    return finishLayers.x*clamp(finishView.xy+drift,vec2(-1.),vec2(1.));
+}
+
+vec3 portrait(vec2 p,vec2 view,bool token) {
+    float t=panel.w;
+    vec3 c=paint(p);
+    if (frame.w<0.0) return c;
+    vec3 hue=tint();
+    float blink=1.0-smoothstep(0.0,0.14,abs(t-2.4));
+    float glow=0.5+0.5*sin(t*2.0);
+    vec2 light;
+    // The sky moves behind the unshifted silhouette masks.
+    if (panel.z<0.5) {
+        vec2 sun=p-vec2(479.0,148.0)+view*22.;
+        float sky=smoothstep(0.21,0.54,c.r-c.g)*smoothstep(450.0,507.0,p.x);
+        c+=sky*hue*band(length(sun)-154.0+5.0*sin(t),1.5)*0.80;
+        c+=sky*vec3(1.0,0.5,0.2)*falloff(sun-vec2(78.0*cos(t),60.0*sin(t)),75.0)*0.38;
+#ifdef LAYERS
+        if (frame.w>frame.z) {
+            c=emberSky(c,p,t,view);
+            c=amberEye(c,turn(p-vec2(352.,242.),-.37),1.,blink);
+            c=amberEye(c,turn(p-vec2(451.,264.),-.25),.45,blink);
+            c=foxWhiskers(c,p,t);
+            c=emberFront(c,p,t,view);
+        } else
+#endif
+        {
+            c=eye(c,turn(p-vec2(352.0,242.0),-0.37),vec2(29.0,9.0),vec3(0.89,0.68,0.56),blink,sin(t));
+            c=eye(c,turn(p-vec2(451.0,264.0),-0.25),vec2(10.0,6.0),vec3(0.85,0.61,0.49),blink,sin(t));
+        }
+        light=vec2(402.0,199.0);
+    } else if (panel.z<1.5) {
+        float sea=smoothstep(0.10,0.32,c.g-c.r)*ocean(p);
+        vec2 water=p+view*20.;
+        c+=sea*vec3(0.48,0.86,1.0)*pow(0.5+0.5*sin(water.y*0.060+sin(water.x*0.037)+3.0*t),5.0)*0.39;
+#ifdef LAYERS
+        c=chronometer(c,p,t,view);
+#endif
+        c=pearl(c,p,t);
+        c=eye(c,turn(p-vec2(300.0,198.0),-0.09),vec2(26.0,6.5),vec3(0.52,0.24,0.11),blink,sin(t));
+        light=vec2(256.0,85.0);
+    } else if (panel.z<2.5) {
+        vec2 moon=p-vec2(410.0,163.0)+view*21.;
+        float sky=smoothstep(465.0,482.0,p.x)+1.0-smoothstep(17.0,27.0,p.y);
+        vec2 comet=141.0*vec2(cos(t),sin(t));
+        c+=min(sky,1.0)*hue*(0.7*falloff(moon-comet,32.0)+star((moon-comet)*0.30));
+#ifdef LAYERS
+        if (frame.w>frame.z) c=occultation(c,p,t);
+#endif
+        vec2 visor=turn(p-vec2(343.0,201.0),-0.46);
+        c+=vec3(0.56,0.16,0.95)*(0.15+glow)*falloff(visor*vec2(0.45,1.7),16.0);
+        c+=vec3(0.7,0.55,0.87)*star(visor-vec2(13.0*sin(t),0.0));
+        light=vec2(434.0,226.0);
+    } else if (frame.w>frame.z) {
+        c=dragon(c,p,t);
+#ifdef LAYERS
+        c=solarRiver(c,p,t);
+#endif
+        return c;
+    } else {
+        // Fire traces a curve out from between the upper and lower fangs.
+        vec2 breath=p-vec2(500.0,307.0);
+        float x=clamp(breath.x/125.0,0.0,1.0);
+        float y=breath.y-x*(26.0+13.0*sin(3.0*t+5.0*x));
+        float width=2.0+x*(14.0+6.0*sin(16.0*x-6.0*t));
+        float flame=(1.0-smoothstep(0.0,width,abs(y)))*smoothstep(1.0,19.0,breath.x);
+        c+=flame*vec3(1.0,0.70,0.21)*(0.4+glow);
+        c+=falloff(breath,42.0)*vec3(1.0,0.25,0.03)*glow*0.65;
+        c=eye(c,turn(p-vec2(395.0,198.0),-0.38),vec2(23.0,8.4),vec3(0.93,0.55,0.09),blink,sin(t));
+        light=vec2(395.0,198.0);
+    }
+    c+=hue*(0.1+0.3*glow)*falloff(p-light,29.0);
+    // Foreground sparks stay at the edges, clear of faces. A whole number
+    // of traversals and a fade at each boundary make the six-second loop seamless.
+    if (token && (p.x<156.0 || p.x>469.0)) {
+        for (int i=0;i<9;i++) {
+            float j=float(i);
+            float a=fract(j*0.38197+t/TAU);
+            vec2 pos=vec2(73.0+40.0*sin(13.4*j+2.0*t)+21.0*cos(j*6.7+t),625.0*(1.0-a));
+            if (mod(j,2.0)>0.5) pos.x=625.0-pos.x;
+            vec2 d=turn(p-pos,t+j);
+            float fade=sin(a*3.14159);
+            c+=fade*(star(d*0.45)+0.17*falloff(d,14.0))*(hue+vec3(0.48));
+        }
+    }
+#ifdef LAYERS
+    // Inspection only. The small stacked cards keep the simpler material.
+    if (panel.z==2. && frame.w>frame.z) c=moonMoth(c,p,t);
+#endif
+    return c;
+}
+
+vec3 cardArt(vec2 p,vec2 view,bool cropped) {
+    // Only the duel has spare artwork outside the aperture. Translate
+    // the painting and all attached joints together, never warp the face.
+    vec2 source=p;
+    if (cropped) source-=view*vec2(10.,6.);
+    vec3 c=portrait(source,view,false);
+    if (frame.w<0.) return c;
+    if (finishLayers.y>.5) c=cardParticles(c,p,panel.w,view,finishView.z);
+    if (finishLayers.z>.5) {
+        // The lower part of the full illustration is matte. Keep the
+        // embossed sheen on the upper subject and its surrounding light.
+        float gloss=cropped?1.:1.-smoothstep(405.,492.,p.y);
+        c=mix(c,cardFoil(c,p,panel.w,view,finishView.z,finishView.w),gloss);
+    }
+    return c;
+}
+
+"#;
+}
+
+pub fn BattleMaterial(v: gui.Ui,body: string) -> gui.MeshShader {
+    Assert(gui.activate(v));
+    let shader=gui.mesh_shader(fx.VertexSource(),Surface(true,false,false,false,false)+body);
+    if (shader.error!="" || shader.program.id==0) { Panic("Duel shader: "+shader.error); }
+    return shader;
+}
+
+fn Fragment(detail: bool,layers: bool,etch: bool,crest: bool,held: bool) -> string {
+    return Surface(detail,layers,etch,crest,held)+r#"
+void main() {
+    vec2 pixel=uv*panel.xy;
+    vec2 p=(pixel-frame.xy)*625.0/frame.z;
+    if (min(p.x,p.y)>=0.0 && max(p.x,p.y)<625.0) {
+        gl_FragColor=vec4(cardArt(p,cardView(),false),1.0);
+        return;
+    }
+    vec2 q=(pixel-panel.xy*0.5)*625.0/frame.z;
+    vec2 halfCard=vec2(frame.w*0.79,frame.w)*312.5/frame.z;
+    vec2 edge=halfCard-abs(q);
+    float d=min(min(edge.x,edge.y),(edge.x+edge.y-16.0)*0.7071);
+    float radius=length(q);
+    vec3 hue=tint();
+    vec3 gold=mix(vec3(0.50,0.29,0.12),vec3(1.0,0.86,0.54),0.55+0.45*cos(q.x*0.009+q.y*0.005));
+    vec3 bg=vec3(0.024,0.033,0.071)+0.15*hue*falloff(q,517.0);
+    float halo=band(radius-400.0,0.50)+0.6*band(radius-412.0,0.24);
+    float rays=pow(abs(cos(atan(q.y,q.x)*60.0)),24.0);
+    bg+=gold*0.42*(halo+0.8*rays*band(radius-406.0,3.0));
+    vec3 metal=vec3(0.035,0.047,0.081)+hue*0.075*falloff(q-vec2(0,390),260.0);
+    metal+=gold*(band(d-2.5,2.1)+0.74*band(d-9.0,0.68)+0.48*band(d-13.0,0.36));
+    float inset=max(abs(p.x-312.5),abs(p.y-312.5))-312.5;
+    metal+=gold*(band(inset-2.4,2.0)+0.58*band(inset-7.0,0.6));
+    vec2 gem=vec2(q.x,p.y-659.0);
+    float facet=abs(gem.x)*0.76+abs(gem.y);
+    metal+=gold*band(facet-10.0,1.0);
+    metal+=hue*(1.0-smoothstep(6.0,7.0,facet))*(0.84-0.034*gem.y);
+    metal+=gold*band(gem.y,0.6)*smoothstep(18.0,23.0,abs(q.x))*(1.0-smoothstep(135.0,235.0,abs(q.x)));
+    gl_FragColor=vec4(mix(bg,metal,smoothstep(-0.6,0.6,d)),1.0);
+}
+"#;
+}
+
+fn Compile(v: gui.Ui,detail: bool,layers: bool,etch: bool,crest: bool,held: bool) -> gui.MeshShader {
+    Assert(gui.activate(v));
+    let shader=gui.mesh_shader(fx.VertexSource(),Fragment(detail,layers,etch,crest,held));
+    if (shader.error!="" || shader.program.id==0) { Panic("Portrait shader: "+shader.error); }
+    return shader;
+}
+
+// Matched-time control for subject motion, with optional foreground koi.
+pub fn HeldDragon(v: gui.Ui,layers: bool) -> gui.MeshShader {
+    return Compile(v,true,layers,true,true,true);
+}
+
+pub fn Layered(v: gui.Ui,detail: bool,layers: bool,etch: bool,crest: bool) -> gui.MeshShader {
+    return Compile(v,detail,layers,etch,crest,false);
+}
+
+pub fn Finish(v: gui.Ui,detail: bool,layers: bool,etch: bool) -> gui.MeshShader {
+    return Layered(v,detail,layers,etch,true);
+}
+
+pub fn Material(v: gui.Ui,detail: bool,layers: bool) -> gui.MeshShader {
+    return Finish(v,detail,layers,true);
+}
+
+pub fn New(v: gui.Ui) -> gui.MeshShader {
+    return Material(v,true,true);
+}
+
+fn Render(v: gui.Ui,shader: gui.MeshShader,t: gui.Texture,item: int64,us: int64,
+        x: int64,y: int64,w: int64,h: int64,left: int64,top: int64,side: int64,card: int64,
+        viewX:int64,viewY:int64) {
+    Assert(item>0 && us>=0 && shader.program.owner==v.host.rc && gui.owns_texture(v,t));
+    let tile=(item-1)%4;
+    let elapsed=us%6000000;
+    let phase=(elapsed as float64)*6.283185307179586/6000000.0;
+    gui.begin_mesh(v);
+    gui.begin_shader(shader,t);
+    gui.mesh_uniform(shader,"panel",w as float64,h as float64,tile as float64,phase);
+    gui.mesh_uniform(shader,"frame",left as float64,top as float64,side as float64,card as float64);
+    gui.mesh_uniform(shader,"finishLayers",1.0,1.0,1.0,0.0);
+    gui.mesh_uniform(shader,"finishView",(viewX as float64)*0.001,(viewY as float64)*0.001,0.0,1.0);
+    if (tile==0 && card>side) {
+        let seconds=ember.Seconds(elapsed);
+        gui.mesh_uniform(shader,"emberWind",ember.LeafX(seconds),ember.LeafY(seconds),ember.Gust(seconds),ember.RearX(seconds));
+    }
+    gui.regions_begin(v,t,false);
+    gui.region(v,t,0,0,t.width,t.height,x,y,w,h);
+    gui.regions_end(v);
+    gui.end_shader(shader);
+    gui.end_mesh();
+}
+
+// The shop, bag and focus preview share the hand's downsampling. A
+// negative card height selects the painted source without animated effects.
+pub fn Still(v: gui.Ui,shader: gui.MeshShader,t: gui.Texture,item: int64,x: int64,y: int64,side: int64) {
+    Render(v,shader,t,item,0,x,y,side,side,0,0,side,-1,0,0);
+}
+
+// Draw directly in the card's normal stack order. Rendering all moving
+// quads last would cover the neighbouring cards' frames and hit targets.
+pub fn Thumbnail(v: gui.Ui,shader: gui.MeshShader,t: gui.Texture,item: int64,us: int64,x: int64,y: int64,side: int64) {
+    let offset=(item%8)*731000;
+    Render(v,shader,t,item,us%6000000+offset,x,y,side,side,0,0,side,side,0,0);
+}
+
+pub fn Draw(v: gui.Ui,shader: gui.MeshShader,t: gui.Texture,s: ui.EventSystem,item: int64,us: int64) {
+    let f=layout.Fit(s.panelX,s.panelY,s.panelW,s.panelH);
+    Panel(v,shader,t,item,us,s.panelX,s.panelY,s.panelW,s.panelH,f,0,0);
+}
+
+fn Panel(v:gui.Ui,shader:gui.MeshShader,t:gui.Texture,item:int64,us:int64,
+         x:int64,y:int64,w:int64,h:int64,f:layout.Frame,dx:int64,dy:int64) {
+    Assert(f.ok);
+    gui.begin(v);
+    gui.box(v,0,0,v.width,v.height,0x101828);
+    Render(v,shader,t,item,us,x,y,w,h,f.artX-x,f.artY-y,f.side,f.h,dx,dy);
+    lettering.Draw(v,item,f.artX+f.side/2,f.artY+f.side+f.side*15/100,f.side);
+}
+
+// One per window. The modal never writes to the table or collection.
+pub class Viewer {
+    item:int64; us:int64; x:int64; y:int64; w:int64; h:int64;
+    targetX:int64; targetY:int64; dx:int64; dy:int64;
+    horizontal:fan.Spring; vertical:fan.Spring;
+    bounds:layout.Frame;
+
+    pub fn Open(id:int64,x:int64,y:int64,w:int64,h:int64) {
+        self.bounds=layout.Fit(x,y,w,h);
+        self.item=0;
+        if (!self.bounds.ok) { return; }
+        self.item=id; self.us=0;
+        self.x=x; self.y=y; self.w=w; self.h=h;
+        self.targetX=0; self.targetY=0;
+        self.dx=self.horizontal.Snap(0); self.dy=self.vertical.Snap(0);
+    }
+
+    pub fn Close() { self.item=0; }
+
+    pub fn Tick(v:gui.Ui,dt:int64) {
+        if (self.item==0) { return; }
+        if (v.host.hover) {
+            let f=self.bounds;
+            self.targetX=Math.Imax(-900,Math.Imin(900,(v.host.hover_x-f.artX-f.side/2)*1800/f.side));
+            self.targetY=Math.Imax(-900,Math.Imin(900,(v.host.hover_y-f.artY-f.side/2)*1800/f.side));
+        }
+        self.dx=self.horizontal.Step(self.targetX,dt);
+        self.dy=self.vertical.Step(self.targetY,dt);
+        self.us=(self.us+dt)%6000000;
+    }
+
+    pub fn Draw(v:gui.Ui,p:gui.MeshShader,t:gui.Texture) {
+        Panel(v,p,t,self.item,self.us,self.x,self.y,self.w,self.h,self.bounds,self.dx,self.dy);
+    }
+}
+
+pub fn NewViewer() -> Viewer {
+    return new Viewer {item:0,us:0,x:0,y:0,w:0,h:0,targetX:0,targetY:0,dx:0,dy:0,
+        horizontal:fan.Channel(),vertical:fan.Channel(),bounds:layout.Fit(0,0,0,0)};
+}
+
+pub fn Release(v: gui.Ui,shader: gui.MeshShader) {
+    Assert(fx.Release(v,shader));
+}

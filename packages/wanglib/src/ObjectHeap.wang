@@ -33,12 +33,98 @@ pub class HeapObject {
     fields: List<HeapField>;
     occupied: bool;
     marked: bool;
+    fn SetMarked(value: bool) { self.marked = value; }
 }
 
 pub class ObjectHeap {
     slots: List<HeapObject>;
     free: List<int64>;
     live: int64;
+
+    fn Alloc(ty: int64) -> OpResult {
+        self.live += 1;
+        if (self.free.Len() > 0) {
+            let index = self.free.Get(self.free.Len() - 1);
+            self.free.Set(self.free.Len() - 1, 0);
+            self.free.Truncate(self.free.Len() - 1);
+            let old = self.slots.Get(index as int32);
+            let gen = NextGeneration(old.generation);
+            self.slots.Set(index as int32, new HeapObject {
+                generation: gen, ty: ty, fields: List.New(), occupied: true, marked: false,
+            });
+            return OpOk(Pack(index, gen));
+        }
+        let index = self.slots.Len();
+        self.slots.Push(new HeapObject {
+            generation: 1, ty: ty, fields: List.New(), occupied: true, marked: false,
+        });
+        return OpOk(Pack(index, 1));
+    }
+
+    fn Set(ref: int64, field: int64, value: int64) -> OpResult {
+        if (ref == 0) { return OpFail("null reference"); }
+        let index = ResolveIndex(self, ref);
+        if (index < 0) { return OpFail("stale or invalid object reference"); }
+        let obj = self.slots.Get(index as int32);
+        let fi = FindField(obj, field);
+        if (fi < 0) {
+            obj.fields.Push(new HeapField { field: field, value: value, kind: 0 });
+        } else {
+            let kind = obj.fields.Get(fi as int32).kind;
+            obj.fields.Set(fi as int32, new HeapField { field: field, value: value, kind: kind });
+        }
+        return OpOk(value);
+    }
+
+    fn SetTyped(ref: int64, field: int64, value: int64, kind: int64) -> OpResult {
+        if (ref == 0) { return OpFail("null reference"); }
+        if (kind < 0 || kind > 2) { return OpFail("invalid field kind"); }
+        let index = ResolveIndex(self, ref);
+        if (index < 0) { return OpFail("stale or invalid object reference"); }
+        let obj = self.slots.Get(index as int32);
+        let fi = FindField(obj, field);
+        if (fi < 0) {
+            obj.fields.Push(new HeapField { field: field, value: value, kind: kind });
+        } else {
+            obj.fields.Set(fi as int32, new HeapField { field: field, value: value, kind: kind });
+        }
+        return OpOk(value);
+    }
+
+    fn BeginGc() {
+        var i: int64 = 0;
+        while (i < self.slots.Len()) {
+            let o = self.slots.Get(i as int32);
+            if (o.marked) { o.SetMarked(false); }
+            i += 1;
+        }
+    }
+
+    fn Mark(ref: int64) -> bool {
+        let index = ResolveIndex(self, ref);
+        if (index < 0) { return false; }
+        let o = self.slots.Get(index as int32);
+        if (!o.marked) { o.SetMarked(true); }
+        return true;
+    }
+
+    fn Sweep() -> int64 {
+        var removed: int64 = 0;
+        var i: int64 = 0;
+        while (i < self.slots.Len()) {
+            let o = self.slots.Get(i as int32);
+            if (o.occupied && !o.marked) {
+                self.slots.Set(i as int32, new HeapObject {
+                    generation: o.generation, ty: 0, fields: List.New(), occupied: false, marked: false,
+                });
+                self.free.Push(i);
+                self.live -= 1;
+                removed += 1;
+            }
+            i += 1;
+        }
+        return removed;
+    }
 }
 
 pub fn NewHeap() -> ObjectHeap {
@@ -74,23 +160,7 @@ pub fn IsValidRef(h: ObjectHeap, ref: int64) -> bool {
 
 // Allocate a zero-field object of type handle `ty`; returns the packed ref.
 pub fn Alloc(h: ObjectHeap, ty: int64) -> OpResult {
-    h.live += 1;
-    if (h.free.Len() > 0) {
-        let index = h.free.Get(h.free.Len() - 1);
-        h.free.Set(h.free.Len() - 1, 0);
-        h.free.Truncate(h.free.Len() - 1);
-        let old = h.slots.Get(index as int32);
-        let gen = NextGeneration(old.generation);
-        h.slots.Set(index as int32, new HeapObject {
-            generation: gen, ty: ty, fields: List.New(), occupied: true, marked: false,
-        });
-        return OpOk(Pack(index, gen));
-    }
-    let index = h.slots.Len();
-    h.slots.Push(new HeapObject {
-        generation: 1, ty: ty, fields: List.New(), occupied: true, marked: false,
-    });
-    return OpOk(Pack(index, 1));
+    return h.Alloc(ty);
 }
 
 fn FindField(obj: HeapObject, field: int64) -> int64 {
@@ -118,35 +188,13 @@ pub fn Get(h: ObjectHeap, ref: int64, field: int64) -> OpResult {
 // write preserves an existing field's explicit kind and defaults new fields to
 // 0 (conservative GC tracing).
 pub fn Set(h: ObjectHeap, ref: int64, field: int64, value: int64) -> OpResult {
-    if (ref == 0) { return OpFail("null reference"); }
-    let index = ResolveIndex(h, ref);
-    if (index < 0) { return OpFail("stale or invalid object reference"); }
-    let obj = h.slots.Get(index as int32);
-    let fi = FindField(obj, field);
-    if (fi < 0) {
-        obj.fields.Push(new HeapField { field: field, value: value, kind: 0 });
-    } else {
-        let kind = obj.fields.Get(fi as int32).kind;
-        obj.fields.Set(fi as int32, new HeapField { field: field, value: value, kind: kind });
-    }
-    return OpOk(value);
+    return h.Set(ref, field, value);
 }
 
 // Write a field with an explicit kind: 1 scalar (never traced), 2 reference
 // (traced as an object reference), 0 untyped/conservative.
 pub fn SetTyped(h: ObjectHeap, ref: int64, field: int64, value: int64, kind: int64) -> OpResult {
-    if (ref == 0) { return OpFail("null reference"); }
-    if (kind < 0 || kind > 2) { return OpFail("invalid field kind"); }
-    let index = ResolveIndex(h, ref);
-    if (index < 0) { return OpFail("stale or invalid object reference"); }
-    let obj = h.slots.Get(index as int32);
-    let fi = FindField(obj, field);
-    if (fi < 0) {
-        obj.fields.Push(new HeapField { field: field, value: value, kind: kind });
-    } else {
-        obj.fields.Set(fi as int32, new HeapField { field: field, value: value, kind: kind });
-    }
-    return OpOk(value);
+    return h.SetTyped(ref, field, value, kind);
 }
 
 pub fn SetRef(h: ObjectHeap, ref: int64, field: int64, target: int64) -> OpResult {
@@ -185,26 +233,11 @@ pub fn Live(h: ObjectHeap) -> int64 { return h.live; }
 // ---------------------------------------------------------------------------
 
 pub fn BeginGc(h: ObjectHeap) {
-    var i: int64 = 0;
-    while (i < h.slots.Len()) {
-        let o = h.slots.Get(i as int32);
-        h.slots.Set(i as int32, new HeapObject {
-            generation: o.generation, ty: o.ty, fields: o.fields, occupied: o.occupied, marked: false,
-        });
-        i += 1;
-    }
+    h.BeginGc();
 }
 
 pub fn Mark(h: ObjectHeap, ref: int64) -> bool {
-    let index = ResolveIndex(h, ref);
-    if (index < 0) { return false; }
-    let o = h.slots.Get(index as int32);
-    if (!o.marked) {
-        h.slots.Set(index as int32, new HeapObject {
-            generation: o.generation, ty: o.ty, fields: o.fields, occupied: true, marked: true,
-        });
-    }
-    return true;
+    return h.Mark(ref);
 }
 
 // Conservative transitive closure: field words that are valid references to
@@ -239,19 +272,5 @@ pub fn MarkTransitive(h: ObjectHeap) {
 
 // Reclaim unmarked occupied objects; returns the number reclaimed.
 pub fn Sweep(h: ObjectHeap) -> int64 {
-    var removed: int64 = 0;
-    var i: int64 = 0;
-    while (i < h.slots.Len()) {
-        let o = h.slots.Get(i as int32);
-        if (o.occupied && !o.marked) {
-            h.slots.Set(i as int32, new HeapObject {
-                generation: o.generation, ty: 0, fields: List.New(), occupied: false, marked: false,
-            });
-            h.free.Push(i);
-            h.live -= 1;
-            removed += 1;
-        }
-        i += 1;
-    }
-    return removed;
+    return h.Sweep();
 }

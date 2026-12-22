@@ -1,0 +1,399 @@
+// One native context, two independently released WAL1 slots. The readback
+// frame is deliberately separate from the frame used to test retirement.
+import gui;
+import os;
+import checksum;
+import "../src/SceneGpu.wang" as gpu;
+import "../src/ResidentMesh.wang" as mesh;
+import "../src/Capture.wang" as capture;
+import "SwitchTimes.wang" as timing;
+import "../../../packages/asset-library/src/SceneAssets.wang" as scene;
+import "../../../packages/asset-library/src/Library.wang" as lib;
+@Version("1")
+
+fn Begin(v:gui.Ui) {
+    gui.begin(v);
+    gui.box(v,0,0,1280,720,0x0b1628);
+    gui.box(v,96,112,488,496,0x12233a);
+    gui.box(v,656,112,528,496,0x12233a);
+    gui.box(v,712,302,416,2,0xdab673);
+    gui.clip(v,0,0,0,0);
+    Assert(v.host.vertices==0);
+}
+
+fn Icons(v:gui.Ui,t:gui.Texture) {
+    Assert(t.width==144 && t.height==24 && gui.owns_texture(v,t));
+    gui.regions_begin(v,t,false);
+    var i:int64=0;
+    while (i<6) {
+        gui.region(v,t,i*24,0,24,24,728+i*66,364,54,54);
+        i+=1;
+    }
+    gui.regions_end(v);
+}
+
+fn Title(v:gui.Ui,t:gui.Texture,caption:gui.Texture) {
+    Assert(t.width==182 && t.height==9 && gui.owns_texture(v,t));
+    let codes="ORBIT".AsBytes();
+    gui.regions_begin(v,t,true);
+    var i:int32=0;
+    while (i<codes.Len()) {
+        let letter=(codes[i] as int64)-65;
+        gui.region(v,t,letter*7+1,1,5,7,837+(i as int64)*36,228,25,35);
+        i+=1;
+    }
+    gui.regions_end(v);
+    Assert(caption.width==384 && caption.height==72 && gui.owns_texture(v,caption));
+    gui.regions_begin(v,caption,false);
+    gui.region(v,caption,0,0,384,72,832,448,320,60);
+    gui.regions_end(v);
+}
+
+// All three samples lie completely inside flat panels, away from decoration.
+fn Ink(pixels:bytes,x:int64,y:int64,w:int64,h:int64) -> int64 {
+    var count:int64=0;
+    var row:int64=0;
+    while (row<h) {
+        var i=(((row+y)*1280+x)*4) as int32;
+        let end=i+(w as int32)*4;
+        while (i<end) {
+            if (pixels[i]!=18 || pixels[i+1]!=35 || pixels[i+2]!=58) { count+=1; }
+            i+=4;
+        }
+        row+=1;
+    }
+    return count;
+}
+
+fn CheckHud(view:gui.Ui,frame:bytes,label:string) {
+    capture.RequireBackBuffer(view);
+    let overlay=capture.Region(728,720-508,424,280,label,false);
+    var y:int32=0;
+    while (y<280) {
+        var x:int32=0;
+        while (x<424*4) {
+            Assert(overlay[y*424*4+x]==frame[((y+228)*1280+728)*4+x]);
+            x+=1;
+        }
+        y+=1;
+    }
+    gpu.Check();
+}
+
+class Sample { handle:int64; crc:int64; }
+
+// Functional verification only. Keep calls bounded even if a driver stops
+// making progress. The timed route services once per switch, without sleeps.
+fn Complete(view:gui.Ui,c:gpu.Cache) {
+    if (c.objectLimit==0) { Assert(c.Drain(view)); return; }
+    let pending=c.retired.Len();
+    let deletes=c.meshDeletes+c.textureDeletes;
+    Assert(pending>0 && c.Service(view));
+    Assert(c.batches.covered==pending && c.retired.Len()==pending);
+    var attempts:int32=0;
+    while (c.retired.Len()>0 && attempts<100) {
+        Assert(c.Service(view));
+        if (c.retired.Len()>0) {
+            Assert(deletes==c.meshDeletes+c.textureDeletes);
+            Time.SleepMs(1);
+        }
+        attempts+=1;
+    }
+    Assert(c.retired.Len()==0 && c.batches.count==0);
+    Assert(deletes+pending==c.meshDeletes+c.textureDeletes && c.barriers==0);
+    Assert(c.Service(view) && c.signals.deleted==c.signals.submitted);
+}
+
+fn Cycle(host:gpu.Host,s:scene.Store,g:lib.Group,round:int64,prior:int64) -> Sample {
+    let view=host.view;
+    let cache=host.cache;
+    let before=cache.barriers;
+    var waits:int64=1;
+    if (cache.objectLimit>0) { waits=0; }
+    Assert(scene.Load(s,"world",g,["orbit","items","font","caption"],host));
+    let model=scene.Handle(s,"world","orbit");
+    let items=scene.Handle(s,"world","items");
+    let font=scene.Handle(s,"world","font");
+    Assert(model>prior && !scene.IsAlive(s,prior));
+    let caption=scene.Handle(s,"world","caption");
+    Assert(scene.Load(s,"hud",g,["items","font","caption"],host));
+    Assert(scene.Handle(s,"hud","items")==items && scene.Handle(s,"hud","font")==font);
+    Assert(scene.Refs(s,model)==1 && scene.Refs(s,items)==2 && scene.Refs(s,font)==2);
+    Assert(scene.Refs(s,caption)==2 && scene.Handle(s,"hud","caption")==caption);
+    Assert(cache.meshUploads==round+1 && cache.textureUploads==3*(round+1));
+    let m=cache.meshes.Get(model);
+    let icons=cache.textures.Get(items);
+    let title=cache.textures.Get(font);
+    let label=cache.textures.Get(caption);
+    let c=label.image.id;
+    let vbo=m.id;
+    let a=icons.image.id;
+    let b=title.image.id;
+    Assert(a!=b && gpu.BufferAlive(vbo) && gpu.TextureAlive(a) && gpu.TextureAlive(b));
+    Assert(m.vertices==8496);
+
+    Begin(view);
+    mesh.Draw(m);
+    Icons(view,icons);
+    Title(view,title,label);
+    capture.RequireBackBuffer(view);
+    let frame=capture.Read(1280,720,"scene-gpu",round==0);
+    let crc=checksum.crc32(frame);
+    let modelPixels=Ink(frame,140,160,400,400);
+    let iconPixels=Ink(frame,728,364,384,54);
+    let glyphPixels=Ink(frame,837,228,169,35);
+    let labelPixels=Ink(frame,832,448,320,60);
+    Io.Println("cycle={round} mesh={modelPixels} icons={iconPixels} glyphs={glyphPixels} coreText={labelPixels}");
+    Assert(labelPixels>100 && labelPixels<320*60);
+    Assert(modelPixels>1000 && modelPixels<160000);
+    Assert(iconPixels>500 && iconPixels<384*54 && glyphPixels>500 && glyphPixels<169*35);
+    gpu.Check();
+    gui.present(view);
+
+    // No present, readback or completion barrier between draw and unload.
+    Begin(view);
+    mesh.Draw(m);
+    gui.regions_begin(view,icons,false);
+    gui.region(view,icons,0,0,24,24,100,112,24,24);
+    Assert(scene.Unload(s,"world",host));
+    Assert(!scene.IsAlive(s,model) && cache.retired.Len()==1);
+    Assert(!cache.Service(view) && !cache.Drain(view) && cache.barriers==before);
+    Assert(cache.batches.count==0 && cache.meshDeletes==round);
+    gui.regions_end(view);
+    Assert(gpu.BufferAlive(vbo) && scene.Refs(s,items)==1 && scene.Refs(s,font)==1);
+    Complete(view,cache);
+    Assert(cache.barriers==before+waits);
+    Assert(!gpu.BufferAlive(vbo) && gpu.TextureAlive(a) && gpu.TextureAlive(b) && gpu.TextureAlive(c));
+    // Both resources are still drawable by the surviving UI.
+    Icons(view,icons);
+    Title(view,title,label);
+    CheckHud(view,frame,"surviving-hud");
+    gui.present(view);
+
+    if (round==2) {
+        // Reject the replacement after staging a real VBO. The HUD's live
+        // texture handles must not be part of the rollback batch.
+        let bad=lib.Create();
+        let missing="ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff.png";
+        let rows="WAL1\tresidency\tbroken\t1\nitems\t"+g.entries.Get("items")+
+            "\norbit\t"+g.entries.Get("orbit")+"\nmissing\t"+missing+"\n";
+        Assert(lib.Read(bad,".","residency","broken",rows));
+        Assert(!scene.Load(s,"hud",bad,["items","orbit","missing"],host));
+        Assert(scene.LastError(s).Contains(missing) && cache.retired.Len()==1);
+        Assert(scene.Handle(s,"hud","caption")==caption && scene.Refs(s,font)==1);
+        Assert(cache.meshUploads==4 && cache.meshDeletes==3 && scene.LiveCount(s)==3);
+        Complete(view,cache);
+        Assert(cache.meshDeletes==4);
+        Assert(gpu.TextureAlive(a) && gpu.TextureAlive(b) && gpu.TextureAlive(c));
+        Begin(view);
+        Icons(view,cache.textures.Get(scene.Handle(s,"hud","items")));
+        Title(view,cache.textures.Get(scene.Handle(s,"hud","font")),cache.textures.Get(scene.Handle(s,"hud","caption")));
+        CheckHud(view,frame,"rollback-hud");
+        gui.present(view);
+    }
+    let last=cache.barriers;
+    Begin(view);
+    Icons(view,icons);
+    Title(view,title,label);
+    Assert(scene.Unload(s,"hud",host));
+    Assert(scene.LiveCount(s)==0 && cache.retired.Len()==3);
+    Assert(gpu.TextureAlive(a) && gpu.TextureAlive(b) && gpu.TextureAlive(c));
+    Complete(view,cache);
+    Assert(cache.barriers==last+waits);
+    Assert(!gpu.TextureAlive(a) && !gpu.TextureAlive(b) && !gpu.TextureAlive(c));
+    Assert(cache.Drain(view) && cache.barriers==last+waits);
+    Assert(cache.textures.Len()==0 && cache.meshes.Len()==0 && cache.retired.Len()==0);
+    Assert(cache.meshDeletes==cache.meshUploads && cache.textureDeletes==cache.textureUploads);
+    gui.present(view);
+    return new Sample {handle:model,crc:crc};
+}
+
+// Do not poll between releases. This deliberately leaves one sealed VBO
+// and an unsealed suffix of three textures, even on an idle device.
+fn Pressure(view:gui.Ui,g:lib.Group) {
+    let c=gpu.Create(view);
+    Assert(c.EnableDeferred(view,4,1));
+    let host=new gpu.Host {view:view,cache:c};
+    let s=scene.Create();
+    Assert(scene.Load(s,"world",g,["orbit","items","font","caption"],host));
+    Assert(scene.Load(s,"hud",g,["items","font","caption"],host));
+    Begin(view);
+    mesh.Draw(c.meshes.Get(scene.Handle(s,"world","orbit")));
+    Assert(scene.Unload(s,"world",host) && c.Service(view));
+    Assert(c.batches.covered==1 && c.meshDeletes==0);
+    // Three live textures plus one retiring mesh already occupy the budget.
+    Assert(!scene.Load(s,"hud",g,["items","orbit"],host));
+    Assert(c.denied==1 && c.meshUploads==1 && scene.LiveCount(s)==3);
+    Icons(view,c.textures.Get(scene.Handle(s,"hud","items")));
+    Title(view,c.textures.Get(scene.Handle(s,"hud","font")),c.textures.Get(scene.Handle(s,"hud","caption")));
+    Assert(scene.Unload(s,"hud",host));
+    Assert(c.retired.Len()==4 && c.batches.covered==1);
+    Assert(!scene.Load(s,"world",g,["items"],host) && c.denied==2);
+    Assert(c.Drain(view) && c.Drain(view) && c.barriers==1);
+    Assert(c.signals.deleted==1 && c.meshDeletes==1 && c.textureDeletes==3);
+    Assert(c.retired.Len()==0 && c.batches.count==0 && c.batches.covered==0);
+    Assert(scene.Load(s,"world",g,["items"],host));
+    Assert(scene.Unload(s,"world",host) && c.Drain(view));
+    Assert(c.textureDeletes==4 && c.textures.Len()==0 && c.meshes.Len()==0);
+    gui.present(view);
+    Io.Println("pressure limit=4 sealed=1 unsealed=3 rejected=2 retry=ok");
+}
+
+// Re-enter the exact same path before reclaiming its old GL generation.
+fn Reenter(view:gui.Ui,g:lib.Group) {
+    let c=gpu.Create(view);
+    Assert(c.EnableDeferred(view,2,1));
+    let host=new gpu.Host {view:view,cache:c};
+    let s=scene.Create();
+    Assert(scene.Load(s,"icons",g,["items"],host));
+    let old=scene.Handle(s,"icons","items");
+    let oldId=c.textures.Get(old).image.id;
+    Begin(view);
+    Icons(view,c.textures.Get(old));
+    gui.box(view,24,24,8,8,0xffffff);
+    Assert(scene.Unload(s,"icons",host));
+    Assert(view.host.vertices>0 && !c.Service(view) && !c.Drain(view));
+    Assert(c.signals.submitted==0 && c.textureDeletes==0);
+    gui.clip(view,0,0,0,0);
+    Assert(c.Service(view) && c.batches.covered==1);
+    Assert(scene.Load(s,"icons",g,["items"],host));
+    let fresh=scene.Handle(s,"icons","items");
+    let freshId=c.textures.Get(fresh).image.id;
+    Assert(old!=fresh && oldId!=freshId && !scene.IsAlive(s,old));
+    Assert(gpu.TextureAlive(oldId) && gpu.TextureAlive(freshId));
+    var i:int32=0;
+    while (c.retired.Len()>0 && i<100) {
+        Assert(c.Service(view));
+        if (c.retired.Len()>0) { Time.SleepMs(1); }
+        i+=1;
+    }
+    Assert(c.textureDeletes==1 && !gpu.TextureAlive(oldId) && gpu.TextureAlive(freshId));
+    Icons(view,c.textures.Get(fresh));
+    Assert(scene.Unload(s,"icons",host));
+    Complete(view,c);
+    Assert(!gpu.TextureAlive(freshId) && c.textureDeletes==2 && c.signals.deleted==2);
+    gui.present(view);
+    Io.Println("reenter old_and_new=2 deleted=2 pending=0");
+}
+
+fn Block(view:gui.Ui,g:lib.Group,deferred:bool) -> timing.Samples {
+    let results=timing.New(16);
+    let c=gpu.Create(view);
+    if (deferred) { Assert(c.EnableDeferred(view,16,3)); }
+    let host=new gpu.Host {view:view,cache:c};
+    let s=scene.Create();
+    let ids:[string]=["orbit","items","font","caption"];
+    let shared:[string]=["items","font","caption"];
+    var i:int32=0;
+    var previous=gui.micros();
+    while (i<20) {
+        gui.poll(view);
+        Assert(!view.close && view.width==1280 && view.height==720);
+        Assert(scene.Load(s,"world",g,ids,host));
+        Assert(scene.Load(s,"hud",g,shared,host));
+        Begin(view);
+        mesh.Draw(c.meshes.Get(scene.Handle(s,"world","orbit")));
+        Icons(view,c.textures.Get(scene.Handle(s,"hud","items")));
+        Title(view,c.textures.Get(scene.Handle(s,"hud","font")),c.textures.Get(scene.Handle(s,"hud","caption")));
+        let start=gui.micros();
+        Assert(scene.Unload(s,"world",host) && scene.Unload(s,"hud",host));
+        if (deferred) {
+            if (!c.Service(view)) {
+                Assert(!c.batches.faulted && c.batches.count==3);
+                Assert(c.Drain(view));
+            }
+        } else { Assert(c.Drain(view)); }
+        let submitted=gui.micros();
+        gui.present(view);
+        let end=gui.micros();
+        if (i>=4) { results.Add(end-previous,submitted-start,end-submitted); }
+        previous=end;
+        i+=1;
+    }
+    let cleanup=gui.micros();
+    Assert(c.Drain(view));
+    results.tail=gui.micros()-cleanup;
+    Assert(c.meshDeletes==20 && c.meshUploads==20 && c.textureDeletes==60 && c.textureUploads==60);
+    Assert(scene.LiveCount(s)==0 && c.retired.Len()==0 && c.meshes.Len()==0 && c.textures.Len()==0);
+    Assert(c.signals.submitted==c.signals.deleted && c.batches.count==0 && c.denied==0);
+    Assert(c.peakPending<=16 && c.batches.peak<=3);
+    results.barriers=c.barriers;
+    results.issued=c.signals.submitted;
+    results.signalled=c.signals.completed;
+    results.timeouts=c.signals.timeouts;
+    results.peakObjects=c.peakPending;
+    results.peakBatches=c.batches.peak;
+    results.full=c.batches.full;
+    return results;
+}
+
+fn Compare(view:gui.Ui,g:lib.Group,reference:int64,reverse:bool) {
+    let c=gpu.Create(view);
+    if (!c.EnableDeferred(view,16,3)) { Panic("SceneGpu: GL_ARB_sync unavailable, use the blocking probe"); }
+    let host=new gpu.Host {view:view,cache:c};
+    let s=scene.Create();
+    var prior:int64=0;
+    var i:int64=0;
+    while (i<3) {
+        let sample=Cycle(host,s,g,i,prior);
+        prior=sample.handle;
+        Assert(sample.crc==reference);
+        i+=1;
+    }
+    Assert(c.barriers==0 && c.signals.completed==7 && c.signals.deleted==7);
+    let pending=c.signals.timeouts;
+    Io.Println("deferred proof completed=7 dropped=7 waits=0 timeouts={pending} crc={reference}");
+    Pressure(view,g);
+    Reenter(view,g);
+    let outer1=Block(view,g,reverse);
+    let inner1=Block(view,g,!reverse);
+    let inner2=Block(view,g,!reverse);
+    let outer2=Block(view,g,reverse);
+    var outer="blocking";
+    var inner="deferred";
+    if (reverse) { outer="deferred"; inner="blocking"; }
+    outer1.Report(outer+"1"); inner1.Report(inner+"1");
+    inner2.Report(inner+"2"); outer2.Report(outer+"2");
+    timing.Both(outer,outer1,outer2);
+    timing.Both(inner,inner1,inner2);
+}
+
+fn main() {
+    if (os.platform()!="macos") { Panic("Scene GPU probe requires the macOS OpenGL player"); }
+    let args=Os.Args();
+    let reverse=args.Len()==1 && args.Get(0)=="--compare-reverse";
+    let compare=reverse || (args.Len()==1 && args.Get(0)=="--compare");
+    Assert(args.Len()==0 || compare);
+    let g=lib.Create();
+    Assert(lib.Load(g,".","residency","world"));
+    let view=gui.window("BlackEngine / Scene residency",1280,720);
+    gui.poll(view);
+    Assert(view.width==1280 && view.height==720 && gui.activate(view));
+    let cell=Ptr.Alloc(4);
+    Ptr.CallVoid(gui.gl_proc("glGetIntegerv"),0x0d56,cell);
+    let depth=Ptr.LoadI32(cell);
+    Ptr.Free(cell);
+    Assert(depth>0);
+    Io.Println("SceneGpu depthBits={depth}");
+    let c=gpu.Create(view);
+    let host=new gpu.Host {view:view,cache:c};
+    let s=scene.Create();
+    var prior:int64=0;
+    var first:int64=0;
+    var i:int64=0;
+    while (i<3) {
+        let sample=Cycle(host,s,g,i,prior);
+        prior=sample.handle;
+        if (i==0) { first=sample.crc; }
+        Assert(sample.crc==first);
+        i+=1;
+    }
+    let buffers=c.meshDeletes;
+    let textures=c.textureDeletes;
+    let barriers=c.barriers;
+    Assert(buffers==4 && textures==9 && barriers==7);
+    if (compare) { Compare(view,g,first,reverse); }
+    gpu.Check();
+    gui.shutdown(view);
+    Io.Println("SceneGpu PASS cycles=3 buffers={buffers} textures={textures} barriers={barriers} pending=0");
+}

@@ -1,0 +1,186 @@
+// Optional, absolute-time idle for upright MmdSkin A poses. Use this OR
+// MmdMotion for a given frame. Never modify bind transforms or twist bones.
+import "../../packages/wang-gltf/src/SkinnedAsset.wang" as rig;
+import "../../packages/wang-gltf/src/SkinPose.wang" as skin;
+import "../../packages/wang-mmd/src/LegacyName.wang" as legacy;
+@Version("1")
+
+// Build the lookup once per identification. Re-evaluating every string
+// literal for each helper bone creates thousands of temporary native strings.
+class Aliases {
+    roles:Map<string,string>;
+
+    fn Add(role:string,labels:List<string>){
+        for i in 0..labels.Len(){self.roles.Set(labels.Get(i),role);}
+    }
+
+    fn Load(){
+        self.Add("head",["頭","头","head"]);
+        self.Add("neck",["首","脖子","颈","頸","neck"]);
+        self.Add("torso",["上半身","上身","upperbody","spine"]);
+        self.Add("chest",["上半身2","上半身２","上身2","upperbody2","chest"]);
+        self.Add("leftArm",["左腕","左上臂","左臂","leftarm","leftupperarm","arml","upperarml","larm"]);
+        self.Add("rightArm",["右腕","右上臂","右臂","rightarm","rightupperarm","armr","upperarmr","rarm"]);
+        self.Add("leftElbow",["左ひじ","左肘","左前臂","leftelbow","leftforearm","左手肘","elbowl","forearml","lelbow"]);
+        self.Add("rightElbow",["右ひじ","右肘","右前臂","rightelbow","rightforearm","右手肘","elbowr","forearmr","relbow"]);
+        self.Add("leftWrist",["左手首","左手腕","左手","leftwrist","lefthand","wristl","handl","lwrist"]);
+        self.Add("rightWrist",["右手首","右手腕","右手","rightwrist","righthand","wristr","handr","rwrist"]);
+    }
+}
+
+// MmdSkin keeps the original IDs in the palette. Its inverse binds contain
+// only a translation, so their negation gives the rest joint coordinates.
+fn At(a:rig.Asset,id:int32,axis:int32)->float64{
+    return 0.0-a.inverse.Get(id*16+12+axis);
+}
+fn Delta(a:rig.Asset,id:int32,parent:int32,axis:int32)->float64{
+    return At(a,id,axis)-At(a,parent,axis);
+}
+
+fn ValidBind(a:rig.Asset,id:int32)->bool{
+    let node=a.nodes.Get(id);
+    let t=node.trs;
+    if(node.matrix.Len()!=0 || t.Len()!=10 || a.joints.Get(id)!=id){return false;}
+    for k in 0..12{
+        var expected=0.0;
+        if(k%5==0){expected=1.0;}
+        if(a.inverse.Get(16*id+k)!=expected){return false;}
+    }
+    if(a.inverse.Get(16*id+15)!=1.0){return false;}
+    for i in 0..3{
+        if(t.Get(i+3)!=0.0 || t.Get(i+7)!=1.0){return false;}
+        let position=At(a,id,i);
+        var offset=position;
+        if(node.parent>=0){offset-=At(a,node.parent,i);}
+        let error=offset-t.Get(i);
+        if(!(error-error==0.0) || Math.Abs(error)>0.00001){return false;}
+    }
+    return t.Get(6)==1.0;
+}
+
+// Walk parent links, allowing PMX shoulder helpers and twist joints but
+// never crossing another selected articulation on the way to the parent.
+fn Branch(a:rig.Asset,child:int32,parent:int32,selected:bytes)->bool{
+    var id=a.nodes.Get(child).parent;
+    while(id>=0){
+        if(id==parent){return true;}
+        if(selected[id]!=0){return false;}
+        id=a.nodes.Get(id).parent;
+    }
+    return false;
+}
+
+fn Lower(a:rig.Asset,arm:int32,elbow:int32,wrist:int32,chest:int32,side:float64,span:float64)->float64{
+    let upper=side*Delta(a,elbow,arm,0);
+    let lower=side*Delta(a,wrist,elbow,0);
+    let drop=Delta(a,arm,elbow,1);
+    let fore=Delta(a,elbow,wrist,1);
+    // Do not reinterpret a T pose, an already hanging arm, reversed axes,
+    // or a forearm that is already bent towards/away from the camera.
+    if(side*Delta(a,arm,chest,0)<0.1*span || drop<0.1*span || fore<0.1*span ||
+       upper<0.32*drop || upper>1.3*drop || lower<0.25*fore || lower>1.4*fore ||
+       Math.Abs(Delta(a,elbow,arm,2))>0.30*drop || Math.Abs(Delta(a,wrist,elbow,2))>0.30*fore){return 0.0;}
+    // Leave the hand outside the hips. Cap both upper and lower changes so
+    // neither segment folds back across the body. Angles below are radians.
+    let margin=Math.Min(Math.Atan2(upper,drop),Math.Atan2(lower,fore));
+    return Math.Min(0.48,Math.Max(0.04,margin-0.405));
+}
+
+fn Orient(a:rig.Asset,p:skin.Pose,id:int32,dy:float64,x:float64,y:float64,z:float64)->bool{
+    if(id<0 || id>=a.nodes.Len()){return false;}
+    let t=a.nodes.Get(id).trs;
+    let sx=Math.Sin(x*0.5);let cx=Math.Cos(x*0.5);
+    let sy=Math.Sin(y*0.5);let cy=Math.Cos(y*0.5);
+    let sz=Math.Sin(z*0.5);let cz=Math.Cos(z*0.5);
+    return p.SetLocalTR(a,id,t.Get(0),t.Get(1)+dy,t.Get(2),
+        cz*cy*sx-sz*sy*cx,cz*sy*cx+sz*cy*sx,sz*cy*cx-cz*sy*sx,cz*cy*cx+sz*sy*sx);
+}
+
+pub class Rig {
+    ok:bool;source:string;count:int32;
+    chest:int32;neck:int32;head:int32;
+    leftArm:int32;rightArm:int32;leftElbow:int32;rightElbow:int32;leftWrist:int32;rightWrist:int32;
+    leftDrop:float64;rightDrop:float64;lift:float64;
+
+    fn Matches(a:rig.Asset,p:skin.Pose)->bool{
+        return self.ok && a.ok && p.ok && self.source==a.fingerprint && p.source==self.source &&
+            self.count==a.nodes.Len() && a.joints.Len()==self.count;
+    }
+
+    // Time is in seconds. SkinPose.Hold() once before a transition. Each
+    // call starts from the bind pose, and publishes only the full result.
+    pub fn Blend(a:rig.Asset,p:skin.Pose,t:float64,weight:float64)->bool{
+        let phase=t*1.5707963267948966;
+        if(!self.Matches(a,p) || !(phase-phase==0.0 && weight-weight==0.0) ||
+           t<0.0 || weight<0.0 || weight>1.0 || !p.Prepare(a,-1,0.0)){return false;}
+        let breath=Math.Sin(phase);
+        let sway=Math.Cos(phase)*0.007;
+        let bend=0.0-0.193-breath*0.01;
+        return Orient(a,p,self.chest,self.lift*breath,0.007*breath,0.0,0.0) &&
+            Orient(a,p,self.neck,0.0,0.0-0.004*breath,0.009,0.0) &&
+            Orient(a,p,self.head,0.0,0.008*breath,0.060+sway,0.0-0.064) &&
+            Orient(a,p,self.leftArm,0.0,0.0-0.012,0.0,sway-self.leftDrop+0.012) &&
+            Orient(a,p,self.rightArm,0.0,0.004,0.0,self.rightDrop-sway+0.010) &&
+            Orient(a,p,self.leftElbow,0.0,bend-0.021,0.0,0.0) &&
+            Orient(a,p,self.rightElbow,0.0,bend+0.013,0.0,0.0) &&
+            p.Commit(a,weight);
+    }
+
+    pub fn Pose(a:rig.Asset,p:skin.Pose,t:float64)->bool{return self.Blend(a,p,t,1.0);}
+    pub fn Reset(a:rig.Asset,p:skin.Pose)->bool{
+        return self.Matches(a,p) && p.Sample(a,-1,0.0,1.0);
+    }
+}
+
+pub fn Identify(a:rig.Asset)->Rig{
+    let n=a.nodes.Len();
+    let h=new Rig{ok:false,source:a.fingerprint,count:n,head:-1,neck:-1,chest:-1,leftArm:-1,rightArm:-1,
+        leftElbow:-1,rightElbow:-1,leftWrist:-1,rightWrist:-1,leftDrop:0.0,rightDrop:0.0,lift:0.0};
+    if(!a.ok || n<9 || n>8192 || a.order.Len()!=n || a.joints.Len()!=n || a.inverse.Len()!=16*n ||
+       !(a.fingerprint.StartsWith("pmx-") || a.fingerprint.StartsWith("pmd-")) || a.fingerprint.EndsWith(".preview")){return h;}
+    let seen=Bytes.New(n);
+    let selected=Bytes.New(n);
+    let names:Map<string,int32> = Map.New();
+    let aliases=new Aliases{roles:Map.New()};
+    aliases.Load();
+    let pmd=a.fingerprint.StartsWith("pmd-");
+    let space=" ";let underscore="_";let dash="-";let dot=".";let empty="";let percent="%";
+    for i in 0..n{
+        let id=a.order.Get(i);
+        if(id<0 || id>=n || seen[id]!=0){return h;}
+        let b=a.nodes.Get(id);
+        if(b.parent< -1 || b.parent>=n || (b.parent>=0 && seen[b.parent]==0) || !ValidBind(a,id)){return h;}
+        seen[id]=1;
+        var label=b.name;
+        if(label.Len()>128){continue;}
+        if(pmd && label.Contains(percent)){label=legacy.Decode(label);}
+        let key=label.ToLower().Replace(space,empty).Replace(underscore,empty).Replace(dash,empty).Replace(dot,empty);
+        if(aliases.roles.Has(key)){
+            let role=aliases.roles.Get(key);
+            if(names.Has(role)){return h;}
+            names.Set(role,id);selected[id]=1;
+        }
+    }
+    if(!names.Has("chest") && names.Has("torso")){names.Set("chest",names.Get("torso"));}
+    let keys=["chest","neck","head","leftArm","rightArm","leftElbow","rightElbow","leftWrist","rightWrist"];
+    for i in 0..keys.Len(){if(!names.Has(keys.Get(i))){return h;}}
+    let chest=names.Get("chest");let neck=names.Get("neck");let head=names.Get("head");
+    let la=names.Get("leftArm");let ra=names.Get("rightArm");
+    let le=names.Get("leftElbow");let re=names.Get("rightElbow");
+    let lw=names.Get("leftWrist");let rw=names.Get("rightWrist");
+    if(!Branch(a,head,neck,selected) || !Branch(a,neck,chest,selected) ||
+       !Branch(a,la,chest,selected) || !Branch(a,ra,chest,selected) ||
+       !Branch(a,le,la,selected) || !Branch(a,re,ra,selected) ||
+       !Branch(a,lw,le,selected) || !Branch(a,rw,re,selected)){return h;}
+    let span=Delta(a,head,chest,1);
+    if(span<0.00001 || Delta(a,head,neck,1)<=0.0 || Delta(a,neck,chest,1)<=0.0 ||
+       Math.Abs(Delta(a,head,chest,0))>0.25*span || Math.Abs(Delta(a,head,chest,2))>0.5*span){return h;}
+    let left=Lower(a,la,le,lw,chest,1.0,span);
+    let right=Lower(a,ra,re,rw,chest,0.0-1.0,span);
+    if(left<=0.0 || right<=0.0 || Math.Abs(left-right)>0.2){return h;}
+    h.chest=chest;h.neck=neck;h.head=head;
+    h.leftArm=la;h.leftElbow=le;h.leftWrist=lw;
+    h.rightArm=ra;h.rightElbow=re;h.rightWrist=rw;
+    h.leftDrop=left;h.rightDrop=right;h.lift=span*0.012;h.ok=true;
+    return h;
+}

@@ -1,0 +1,300 @@
+// OpenGL UVs start at the lower left. RGB is linear, alpha is normalized
+// linear view depth. Caller owns all textures and the final history swap.
+@Version("1")
+
+// Spatial finishing pass for an opaque, already tone-mapped image. A
+// staircase has a single high contrast neighbour on each axis, both on
+// the same side of the centre luminance. Keep straight lines unfiltered.
+pub fn EdgeCoverage(center:float64,left:float64,right:float64,up:float64,down:float64)->float64 {
+    let l=left-center;let r=right-center;let u=up-center;let d=down-center;
+    var x=l;var y=u;
+    if(Math.Abs(r)>Math.Abs(l)){x=r;}
+    if(Math.Abs(d)>Math.Abs(u)){y=d;}
+    if(x*y<=0.0){return 0.0;}
+    let contrast=Math.Min(Math.Abs(x),Math.Abs(y));
+    let other=Math.Max(Math.Min(Math.Abs(l),Math.Abs(r)),Math.Min(Math.Abs(u),Math.Abs(d)));
+    let t=Clamp((contrast-other-0.04)/0.19,0.0,1.0);
+    return 0.32*t*t*(3.0-2.0*t);
+}
+
+// One nearest-filtered texture, one output. pixel.xy are reciprocal
+// dimensions, z is strength [0,1]. Alpha is not a coverage channel.
+pub fn EdgeFragment()->string {
+    return r##"#version 120
+uniform sampler2D preview;
+uniform vec4 pixel;
+const vec3 luma=vec3(.2126,.7152,.0722);
+void main(){
+    vec2 v=gl_TexCoord[0].xy;
+    vec4 c=texture2D(preview,v);
+    if(pixel.z<=0.){gl_FragColor=c;return;}
+    vec2 h=vec2(pixel.x,0.), k=vec2(0.,pixel.y);
+    vec3 a=texture2D(preview,v-h).rgb-c.rgb;
+    vec3 b=texture2D(preview,v+h).rgb-c.rgb;
+    vec3 e=texture2D(preview,v+k).rgb-c.rgb;
+    vec3 f=texture2D(preview,v-k).rgb-c.rgb;
+    vec4 delta=vec4(dot(luma,a),dot(luma,b),dot(luma,e),dot(luma,f));
+    vec4 mag=abs(delta);
+    vec3 x=mag.x>=mag.y?a:b;
+    vec3 y=mag.z>=mag.w?e:f;
+    float contrast=min(max(mag.x,mag.y),max(mag.z,mag.w));
+    float other=max(min(mag.x,mag.y),min(mag.z,mag.w));
+    float aa=dot(luma,x)*dot(luma,y)>0. ? smoothstep(.04,.23,contrast-other) : 0.;
+    gl_FragColor=vec4(c.rgb+.16*clamp(pixel.z,0.,1.)*aa*(x+y),c.a);
+}
+"##;
+}
+
+pub fn Fragment()->string {
+    return r##"#version 120
+uniform sampler2D uCurrent;
+uniform sampler2D uHistory;
+uniform sampler2D uMotion;
+uniform vec4 uFrame;
+uniform vec4 uTune;
+uniform vec4 uFlags;
+
+void main() {
+    vec2 uv=gl_TexCoord[0].xy;
+    vec4 center=texture2D(uCurrent,uv);
+    vec2 texel=uFrame.xy;
+    float spatial=clamp(uTune.x,0.0,1.0);
+    float temporal=clamp(uTune.y,0.0,1.0);
+    float threshold=clamp(uTune.z,0.0,1.0);
+    bool reuse=uTune.w>0.5 && temporal>0.0;
+    if((!reuse && spatial==0.0) || !(center.a>=0.0 && center.a<=1.0) ||
+       !(texel.x>0.0 && texel.y>0.0)) {
+        gl_FragColor=center;
+        return;
+    }
+    vec3 lo=center.rgb;
+    vec3 hi=center.rgb;
+    vec3 sum=center.rgb*4.0;
+    float weight=4.0;
+    vec2 halfStep=texel*0.5;
+    for(int y=-1;y<=1;++y){
+        for(int x=-1;x<=1;++x){
+            if(x==0 && y==0) continue;
+            vec2 q=clamp(uv+vec2(float(x),float(y))*texel,halfStep,vec2(1.0)-halfStep);
+            vec4 s=texture2D(uCurrent,q);
+            if(!(s.a>=0.0 && s.a<=1.0 && abs(s.a-center.a)<=threshold)) continue;
+            lo=min(lo,s.rgb);hi=max(hi,s.rgb);
+            float delta=dot(abs(s.rgb-center.rgb),vec3(0.2126,0.7152,0.0722));
+            float tap=(x==0 || y==0) ? 2.0 : 1.0;
+            float w=tap/(1.0+8.0*delta);
+            sum+=w*s.rgb;weight+=w;
+        }
+    }
+    vec3 result=mix(center.rgb,sum/weight,spatial);
+    if(reuse){
+        vec2 velocity=uFrame.zw;
+        float expected=center.a;
+        if(uFlags.x>0.5){
+            vec4 field=texture2D(uMotion,uv);
+            velocity=field.rg;
+            if(uFlags.y>0.5)expected=field.b;
+        }
+        vec2 old=uv-velocity;
+        if(expected>=0.0 && expected<=1.0 && old.x>=0.0 && old.y>=0.0 && old.x<=1.0 && old.y<=1.0){
+            vec2 texPos=old/texel-vec2(0.5);
+            vec2 base=floor(texPos);
+            vec2 fraction=texPos-base;
+            vec3 color=vec3(0.0);
+            float coverage=0.0;
+            for(int y=0;y<2;++y){
+                for(int x=0;x<2;++x){
+                    vec2 p=base+vec2(float(x),float(y))+vec2(0.5);
+                    vec2 q=clamp(p*texel,halfStep,vec2(1.0)-halfStep);
+                    vec4 sampleOld=texture2D(uHistory,q);
+                    if(!(sampleOld.a>=0.0 && sampleOld.a<=1.0 &&
+                         abs(sampleOld.a-expected)<=threshold)) continue;
+                    float wx=x==0 ? 1.0-fraction.x : fraction.x;
+                    float wy=y==0 ? 1.0-fraction.y : fraction.y;
+                    float w=wx*wy;
+                    color+=w*sampleOld.rgb;coverage+=w;
+                }
+            }
+            if(coverage>0.00001) result=mix(result,clamp(color/coverage,lo,hi),temporal);
+        }
+    }
+    gl_FragColor=vec4(result,center.a);
+}
+"##;
+}
+
+pub class History {
+    width:int64; height:int64; camera:int64; frame:int64; pending:bool; valid:bool;
+
+    // Begin invalidates old ownership immediately. Only Commit after the
+    // resolve and successful ping-pong swap can re-enable reuse next frame.
+    pub fn Begin(width:int64,height:int64,camera:int64,frame:int64,enabled:bool)->bool {
+        let next=enabled && width>0 && height>0 && frame>=0;
+        let use=next && self.valid && self.width==width && self.height==height &&
+            self.camera==camera && frame>0 && frame-1==self.frame;
+        self.width=width;self.height=height;self.camera=camera;self.frame=frame;
+        self.valid=false;self.pending=next;
+        return use;
+    }
+
+    pub fn Commit(){
+        if(self.pending){self.pending=false;self.valid=true;}
+    }
+
+    pub fn Reset(){self.valid=false;self.pending=false;}
+}
+
+pub fn NewHistory()->History {
+    return new History{width:0,height:0,camera:0,frame:0,pending:false,valid:false};
+}
+
+fn Unit(x:float64)->bool {return x>=0.0 && x<=1.0;}
+fn Clamp(x:float64,low:float64,high:float64)->float64 {
+    if(x<low){return low;}
+    if(x>high){return high;}
+    return x;
+}
+fn Channel(history:float64,base:float64,strength:float64)->float64 {
+    return base+strength*(history-base);
+}
+
+// Small CPU reference tiles, one preallocated linear RGBA list per image.
+// x=0,y=0 is the bottom left texel, like the shader. A depth of -1 marks
+// history holes when the host uses floating-point textures.
+pub class Image {
+    width:int64; height:int64; rgba:List<float64>;
+
+    fn Offset(x:int64,y:int64)->int32 {
+        let col=Math.Imin(self.width-1,Math.Imax(0,x));
+        let row=Math.Imin(self.height-1,Math.Imax(0,y));
+        return ((row*self.width+col)*4) as int32;
+    }
+
+    pub fn Set(x:int64,y:int64,r:float64,g:float64,b:float64,depth:float64)->bool {
+        if(!Unit(r) || !Unit(g) || !Unit(b)){return false;}
+        return self.SetLinear(x,y,r,g,b,depth);
+    }
+    pub fn SetLinear(x:int64,y:int64,r:float64,g:float64,b:float64,depth:float64)->bool {
+        if(x<0 || y<0 || x>=self.width || y>=self.height ||
+           !(r>=0.0 && r<=65504.0 && g>=0.0 && g<=65504.0 && b>=0.0 && b<=65504.0) ||
+           (!Unit(depth) && depth!=0.0-1.0)){return false;}
+        let pos=self.Offset(x,y);
+        self.rgba.Set(pos,r);self.rgba.Set(pos+1,g);self.rgba.Set(pos+2,b);self.rgba.Set(pos+3,depth);
+        return true;
+    }
+}
+
+pub fn NewImage(width:int64,height:int64)->Image {
+    let data:List<float64> = List.New();
+    if(width<1 || height<1 || width>4096 || height>4096 || width*height>2097152){
+        return new Image{width:0,height:0,rgba:data};
+    }
+    var i:int64=0;
+    while(i<width*height){
+        data.Push(0.0);data.Push(0.0);data.Push(0.0);data.Push(0.0-1.0);
+        i+=1;
+    }
+    return new Image{width:width,height:height,rgba:data};
+}
+
+pub class Pixel {
+    r:float64; g:float64; b:float64; depth:float64; accepted:bool;
+
+    // dx,dy are signed currentUV - previousUV for this pixel. The caller
+    // can supply one uniform velocity or values from a motion-vector field.
+    pub fn Resolve(current:Image,history:Image,x:int64,y:int64,dx:float64,dy:float64,
+                   spatial:float64,temporal:float64,threshold:float64,valid:bool)->bool {
+        if(x<0 || y<0 || x>=current.width || y>=current.height){self.accepted=false;return false;}
+        let depth=current.rgba.Get(current.Offset(x,y)+3);
+        return self.ResolveProjected(current,history,x,y,dx,dy,spatial,temporal,threshold,valid,depth);
+    }
+    // Projected depth may differ from today's depth on a skinned surface.
+    // A negative previous depth means the surface has no valid correspondence.
+    pub fn ResolveProjected(current:Image,history:Image,x:int64,y:int64,dx:float64,dy:float64,
+                   spatial:float64,temporal:float64,threshold:float64,valid:bool,previousDepth:float64)->bool {
+        self.accepted=false;
+        if(x<0 || x>=current.width || y<0 || y>=current.height ||
+           !Unit(spatial) || !Unit(temporal) || !Unit(threshold)){return false;}
+        let center=current.Offset(x,y);
+        let r=current.rgba.Get(center);
+        let g=current.rgba.Get(center+1);
+        let b=current.rgba.Get(center+2);
+        self.depth=current.rgba.Get(center+3);
+        self.r=r;self.g=g;self.b=b;
+        let reuse=valid && Unit(previousDepth) && temporal>0.0 && history.width==current.width && history.height==current.height;
+        if(!Unit(self.depth) || (spatial==0.0 && !reuse)){return true;}
+        var lr=r;var lg=g;var lb=b;
+        var hr=r;var hg=g;var hb=b;
+        var sr=r*4.0;var sg=g*4.0;var sb=b*4.0;var sum=4.0;
+        var j:int64= -1;
+        while(j<=1){
+            var i:int64= -1;
+            while(i<=1){
+                let offset=current.Offset(x+i,y+j);
+                let depth=current.rgba.Get(offset+3);
+                if((i!=0 || j!=0) && Unit(depth) && Math.Abs(depth-self.depth)<=threshold){
+                    let red=current.rgba.Get(offset);
+                    let green=current.rgba.Get(offset+1);
+                    let blue=current.rgba.Get(offset+2);
+                    if(red<lr){lr=red;}
+                    if(red>hr){hr=red;}
+                    if(green<lg){lg=green;}
+                    if(green>hg){hg=green;}
+                    if(blue<lb){lb=blue;}
+                    if(blue>hb){hb=blue;}
+                    let delta=0.2126*Math.Abs(red-r)+0.7152*Math.Abs(green-g)+0.0722*Math.Abs(blue-b);
+                    var tap=1.0;
+                    if(i==0 || j==0){tap=2.0;}
+                    let w=tap/(1.0+8.0*delta);
+                    sr+=w*red;sg+=w*green;sb+=w*blue;sum+=w;
+                }
+                i+=1;
+            }
+            j+=1;
+        }
+        self.r=Channel(sr/sum,r,spatial);
+        self.g=Channel(sg/sum,g,spatial);
+        self.b=Channel(sb/sum,b,spatial);
+        if(!reuse){return true;}
+
+        let width=current.width as float64;let height=current.height as float64;
+        let u=((x as float64)+0.5)/width-dx;
+        let v=((y as float64)+0.5)/height-dy;
+        if(!Unit(u) || !Unit(v)){return true;}
+        let sx=u*width-0.5;let sy=v*height-0.5;
+        let bx=Math.Floor(sx);let by=Math.Floor(sy);
+        let baseX=bx as int64;let baseY=by as int64;
+        let fx=sx-bx;let fy=sy-by;
+        var coverage=0.0;sr=0.0;sg=0.0;sb=0.0;
+        j=0;
+        while(j<2){
+            var i:int64=0;
+            while(i<2){
+                let offset=history.Offset(baseX+i,baseY+j);
+                let depth=history.rgba.Get(offset+3);
+                if(Unit(depth) && Math.Abs(depth-previousDepth)<=threshold){
+                    var wx=fx;var wy=fy;
+                    if(i==0){wx=1.0-fx;}
+                    if(j==0){wy=1.0-fy;}
+                    let w=wx*wy;
+                    sr+=w*history.rgba.Get(offset);
+                    sg+=w*history.rgba.Get(offset+1);
+                    sb+=w*history.rgba.Get(offset+2);
+                    coverage+=w;
+                }
+                i+=1;
+            }
+            j+=1;
+        }
+        if(coverage>0.00001){
+            self.accepted=true;
+            self.r=Channel(Clamp(sr/coverage,lr,hr),self.r,temporal);
+            self.g=Channel(Clamp(sg/coverage,lg,hg),self.g,temporal);
+            self.b=Channel(Clamp(sb/coverage,lb,hb),self.b,temporal);
+        }
+        return true;
+    }
+}
+
+pub fn NewPixel()->Pixel {
+    return new Pixel{r:0.0,g:0.0,b:0.0,depth:0.0,accepted:false};
+}

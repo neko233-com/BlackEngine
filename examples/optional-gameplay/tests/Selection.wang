@@ -1,0 +1,144 @@
+// Run from the engine root. Only a guard-owned temporary project may be
+// staged. The caller seeds it with the original lock and invokes plain get.
+@Version("1")
+
+let SAMPLE: string = "examples/optional-gameplay/";
+
+fn Read(path: string) -> string {
+    let result = Sys.FsReadText(path);
+    Assert(Json.AsBool(Json.Get(result, "ok")));
+    return Json.AsString(Json.Get(result, "value")).Replace("\r\n", "\n");
+}
+
+fn Write(path: string, text: string) {
+    Assert(Json.AsBool(Json.Get(Sys.FsWriteTextAtomic(path, text), "ok")));
+}
+
+fn Guarded(dir: string) -> bool {
+    if (!dir.StartsWith(".wang-tmp/be-guard/run-") || dir.IndexOf("..") >= 0) { return false; }
+    let entries = Sys.FsWalk(dir);
+    if (!Json.AsBool(Json.Get(entries, "ok"))) { return false; }
+    let files = Json.Get(entries, "value");
+    var i: int64 = 0;
+    while (i < Json.Len(files)) {
+        let file = Json.AsString(Json.Get(files, "[" + ToString(i) + "]"));
+        if (file == ".be-owner") { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+// Keep each retained test body unchanged. Every fixture has exactly one
+// package import. A missing test cannot be replaced with an empty program.
+fn Stage(dir: string, omit: string) {
+    AssertEq(Read(dir + "/wang.lock"), Read(SAMPLE + "wang.lock"));
+    let lines = Read(SAMPLE + "wang.toml").Split("\n");
+    var manifest = "";
+    var imports = "";
+    var tests = "";
+    var count = 0;
+    var i: int32 = 0;
+    while (i < lines.Len()) {
+        let line = lines.Get(i);
+        i += 1;
+        if (line.StartsWith("entry = ")) {
+            manifest += "entry = \"Main.test.wang\"\n";
+        } else if (line.IndexOf("git = ") >= 0) {
+            let name = line.Split(" ").Get(0);
+            if (name != omit) {
+                Assert(name == "camera" || name == "input" || name == "inventory" || name == "tween");
+                let fixture = Read(SAMPLE + "tests/modules/" + name + ".test.wang");
+                let parts = fixture.Split("@Version(\"1\")");
+                AssertEq(parts.Len(), 2);
+                AssertEq(parts.Get(0).Trim(), "import " + name + ";");
+                Assert(parts.Get(1).Trim().StartsWith("@Test"));
+                imports += parts.Get(0);
+                tests += parts.Get(1);
+                manifest += line + "\n";
+                count += 1;
+            }
+        } else {
+            manifest += line + "\n";
+        }
+    }
+    if (omit == "none") { AssertEq(count, 4); }
+    else { AssertEq(count, 3); }
+    Write(dir + "/wang.toml", manifest);
+    Write(dir + "/Main.test.wang", imports + "@Version(\"1\")\n" + tests);
+}
+
+// get may reorder rows. Compare whole stanzas to protect the origin,
+// selector, tag and full commit, including the transitive JSON dependency.
+fn Verify(dir: string, omit: string) {
+    let original = Read(SAMPLE + "wang.lock").Split("[[packages]]");
+    let actual = Read(dir + "/wang.lock").Split("[[packages]]");
+    AssertEq(original.Get(0).Trim(), actual.Get(0).Trim());
+    var matched: int32 = 1;
+    var i: int32 = 1;
+    while (i < original.Len()) {
+        let row = original.Get(i).Trim();
+        i += 1;
+        if (!row.StartsWith("name = \"" + omit + "\"\n")) {
+            var hits = 0;
+            var j: int32 = 1;
+            while (j < actual.Len()) {
+                if (actual.Get(j).Trim() == row) { hits += 1; }
+                j += 1;
+            }
+            AssertEq(hits, 1);
+            matched += 1;
+        }
+    }
+    AssertEq(actual.Len(), matched);
+    if (omit == "none") { AssertEq(matched, 6); }
+    else { AssertEq(matched, 5); }
+    Io.Println("omitted={omit} lockedPackages={matched - 1}");
+}
+
+// Offline source comparison only. The normal stage/verify pair still
+// requires the original Git pins. All six manifests are private copies.
+fn LocalEdge(text: string, alias: string, repo: string) -> string {
+    let old = alias + r#" = { git = "https://github.com/neko233-com/"# + repo + r#"", tag = "v0.1.0" }"#;
+    AssertEq(text.Split(old).Len(), 2);
+    return text.Replace(old, alias + r#" = { path = "../"# + alias + r#"" }"#);
+}
+
+fn LocalLibrary(dir: string, alias: string) {
+    let path = dir + "/" + alias + "/wang.toml";
+    let text = LocalEdge(Read(path), "wjson", "wang-json");
+    Assert(text.IndexOf("git =") < 0);
+    Write(path, text);
+}
+
+fn Candidate(dir: string) {
+    let path = dir + "/reward/wang.toml";
+    let original = Read(SAMPLE + "wang.toml");
+    AssertEq(Read(path), original);
+    AssertEq(Read(dir + "/reward/src/main.wang"), Read(SAMPLE + "src/main.wang"));
+    AssertEq(Read(dir + "/reward/src/Reward.wang"), Read(SAMPLE + "src/Reward.wang"));
+    AssertEq(Read(dir + "/reward/tests/RewardReplay.test.wang"), Read(SAMPLE + "tests/RewardReplay.test.wang"));
+    Assert(Read(dir + "/wjson/wang.toml").IndexOf("git =") < 0);
+    var manifest = LocalEdge(original, "camera", "BlackEngine-Camera2D");
+    manifest = LocalEdge(manifest, "input", "BlackEngine-Input");
+    manifest = LocalEdge(manifest, "inventory", "BlackEngine-Inventory");
+    manifest = LocalEdge(manifest, "tween", "BlackEngine-Tween");
+    Assert(manifest.IndexOf("git =") < 0);
+    LocalLibrary(dir, "camera");
+    LocalLibrary(dir, "input");
+    LocalLibrary(dir, "inventory");
+    LocalLibrary(dir, "tween");
+    Write(path, manifest);
+    Io.Println("source candidate only: four local libraries, one local wang-json");
+}
+
+fn main() {
+    let args = Os.Args();
+    AssertEq(args.Len(), 3);
+    let dir = args.Get(0);
+    let omit = args.Get(1);
+    Assert(Guarded(dir));
+    Assert(omit == "none" || omit == "camera" || omit == "input" || omit == "inventory" || omit == "tween");
+    if (args.Get(2) == "candidate") { AssertEq(omit, "none"); Candidate(dir); }
+    else if (args.Get(2) == "stage") { Stage(dir, omit); }
+    else { AssertEq(args.Get(2), "verify"); Verify(dir, omit); }
+}

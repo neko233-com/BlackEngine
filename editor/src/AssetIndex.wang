@@ -23,6 +23,65 @@ pub class Index {
     entries:List<Entry>;
     revision:int64;
     updated_at:int64;
+    pub fn Upsert(path:string,hash:string,size:int64,stamp:int64,kind:string)->string{
+        if(path==""){return "rejected";}
+        let e=new Entry{path:path,hash:hash,size:size,stamp:stamp,kind:kind};
+        let at=IndexOf(self,path);
+        if(at>=0){
+            let old=self.entries.Get(at);
+            if(Same(old,e)){return "unchanged";}
+            self.entries.Set(at,e);
+            self.revision+=1;
+            return "updated";
+        }
+        let key=LowerPath(path);
+        var lo:int32=0;
+        var hi:int32=self.entries.Len();
+        while(lo<hi){
+            let mid:int32=lo+(hi-lo)/2;
+            if(LowerPath(self.entries.Get(mid).path)<key){lo=mid+1;}else{hi=mid;}
+        }
+        self.entries.Insert(lo,e);
+        self.revision+=1;
+        return "added";
+    }
+    pub fn Apply(scan:List<Entry>,now:int64)->Delta{
+        let seen:Map<string,bool> = Map.New();
+        var added:int64=0;var updated:int64=0;var unchanged:int64=0;
+        var i:int32=0;
+        while(i<scan.Len()){
+            let e=scan.Get(i);
+            if(e.path!=""){
+                let key=LowerPath(e.path);
+                if(!seen.Has(key)){
+                    seen.Set(key,true);
+                    let status=Upsert(self,e.path,e.hash,e.size,e.stamp,e.kind);
+                    if(status=="added"){added+=1;}else if(status=="updated"){updated+=1;}else if(status=="unchanged"){unchanged+=1;}
+                }
+            }
+            i+=1;
+        }
+        var removed:int64=0;
+        var j:int32=self.entries.Len()-1;
+        while(j>=0){
+            let path=self.entries.Get(j).path;
+            if(!seen.Has(LowerPath(path))){
+                self.entries.Remove(j);
+                self.revision+=1;
+                removed+=1;
+            }
+            j-=1;
+        }
+        self.updated_at=now;
+        return new Delta{added:added,updated:updated,unchanged:unchanged,removed:removed};
+    }
+    pub fn Remove(path:string)->bool{
+        let at=IndexOf(self,path);
+        if(at<0){return false;}
+        self.entries.Remove(at);
+        self.revision+=1;
+        return true;
+    }
 }
 
 pub fn New()->Index{
@@ -52,77 +111,25 @@ fn Same(a:Entry,b:Entry)->bool{
 pub fn Len(ix:Index)->int32{return ix.entries.Len();}
 pub fn Revision(ix:Index)->int64{return ix.revision;}
 pub fn UpdatedAt(ix:Index)->int64{return ix.updated_at;}
+// Readers may retain a page across rescans. Keep the index exclusively mutable.
+fn Snapshot(e:Entry)->Entry{
+    return new Entry{path:e.path,hash:e.hash,size:e.size,stamp:e.stamp,kind:e.kind};
+}
 pub fn Get(ix:Index,path:string)->Entry{
     let at=IndexOf(ix,path);
     if(at<0){return new Entry{path:"",hash:"",size:0,stamp:0,kind:""};}
-    return ix.entries.Get(at);
+    return Snapshot(ix.entries.Get(at));
 }
 pub fn Has(ix:Index,path:string)->bool{return IndexOf(ix,path)>=0;}
 
 // Returns "added", "updated" or "unchanged". Revision advances only on change.
-pub fn Upsert(ix:Index,path:string,hash:string,size:int64,stamp:int64,kind:string)->string{
-    if(path==""){return "rejected";}
-    let e=new Entry{path:path,hash:hash,size:size,stamp:stamp,kind:kind};
-    let at=IndexOf(ix,path);
-    if(at>=0){
-        let old=ix.entries.Get(at);
-        if(Same(old,e)){return "unchanged";}
-        ix.entries.Set(at,e);
-        ix.revision+=1;
-        return "updated";
-    }
-    let key=LowerPath(path);
-    var lo:int32=0;
-    var hi:int32=ix.entries.Len();
-    while(lo<hi){
-        let mid:int32=lo+(hi-lo)/2;
-        if(LowerPath(ix.entries.Get(mid).path)<key){lo=mid+1;}else{hi=mid;}
-    }
-    ix.entries.Insert(lo,e);
-    ix.revision+=1;
-    return "added";
-}
+pub fn Upsert(ix:Index,path:string,hash:string,size:int64,stamp:int64,kind:string)->string{return ix.Upsert(path,hash,size,stamp,kind);}
 
-pub fn Remove(ix:Index,path:string)->bool{
-    let at=IndexOf(ix,path);
-    if(at<0){return false;}
-    ix.entries.Remove(at);
-    ix.revision+=1;
-    return true;
-}
+pub fn Remove(ix:Index,path:string)->bool{return ix.Remove(path);}
 
 // Applies a fresh scan. Missing paths are deleted, unchanged files skip work,
 // and new/changed files update in place; returns counts for diagnostics.
-pub fn Apply(ix:Index,scan:List<Entry>,now:int64)->Delta{
-    let seen:Map<string,bool> = Map.New();
-    var added:int64=0;var updated:int64=0;var unchanged:int64=0;
-    var i:int32=0;
-    while(i<scan.Len()){
-        let e=scan.Get(i);
-        if(e.path!=""){
-            let key=LowerPath(e.path);
-            if(!seen.Has(key)){
-                seen.Set(key,true);
-                let status=Upsert(ix,e.path,e.hash,e.size,e.stamp,e.kind);
-                if(status=="added"){added+=1;}else if(status=="updated"){updated+=1;}else if(status=="unchanged"){unchanged+=1;}
-            }
-        }
-        i+=1;
-    }
-    var removed:int64=0;
-    var j:int32=ix.entries.Len()-1;
-    while(j>=0){
-        let path=ix.entries.Get(j).path;
-        if(!seen.Has(LowerPath(path))){
-            ix.entries.Remove(j);
-            ix.revision+=1;
-            removed+=1;
-        }
-        j-=1;
-    }
-    ix.updated_at=now;
-    return new Delta{added:added,updated:updated,unchanged:unchanged,removed:removed};
-}
+pub fn Apply(ix:Index,scan:List<Entry>,now:int64)->Delta{return ix.Apply(scan,now);}
 
 pub fn Matches(e:Entry,query:string,kind:string)->bool{
     if(kind!="" && e.kind!=kind){return false;}
@@ -146,7 +153,7 @@ pub fn PageOf(ix:Index,offset:int32,limit:int32)->Page{
     if(lim>1000){lim=1000;}
     let items:List<Entry> = List.New();
     var i:int32=off;
-    while(i<ix.entries.Len() && items.Len()<lim){items.Push(ix.entries.Get(i));i+=1;}
+    while(i<ix.entries.Len() && items.Len()<lim){items.Push(Snapshot(ix.entries.Get(i)));i+=1;}
     return new Page{items:items,offset:off,limit:lim,total:ix.entries.Len(),has_more:off+items.Len()<ix.entries.Len()};
 }
 
@@ -162,7 +169,7 @@ pub fn Search(ix:Index,query:string,kind:string,offset:int32,limit:int32)->Page{
     while(i<ix.entries.Len()){
         let e=ix.entries.Get(i);
         if(Matches(e,query,kind)){
-            if(seen>=off && items.Len()<lim){items.Push(e);}
+            if(seen>=off && items.Len()<lim){items.Push(Snapshot(e));}
             total+=1;
             seen+=1;
         }

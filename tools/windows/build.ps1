@@ -1,5 +1,5 @@
 #requires -Version 7.5
-param([string]$Entry, [string]$Version, [string]$OutDir, [switch]$VerifyInstall,
+param([string]$Entry, [string]$ModuleDirectory, [string]$Version, [string]$OutDir, [switch]$VerifyInstall,
       [string]$BaseTexture, [string]$BaseAudio, [string]$Scene, [string]$GraphRgb,
     [ValidateRange(240,8192)][int]$Width=1920,
     [ValidateRange(240,8192)][int]$Height=1080,
@@ -101,7 +101,15 @@ $temp = [IO.Directory]::CreateTempSubdirectory('be-win-').FullName
 try {
     $resources = @("/DBE_WIDTH=$Width","/DBE_HEIGHT=$Height")
     Copy-Item -LiteralPath "$IconDir/app.ico" -Destination "$temp/app.ico"
-    $rcLines = @('101 ICON "app.ico"')
+    Copy-Item -LiteralPath "$PSScriptRoot/BlackEngine.manifest" -Destination "$temp/BlackEngine.manifest"
+    $rcLines = @('1 24 "BlackEngine.manifest"','101 ICON "app.ico"')
+    if ($ModuleDirectory) {
+        if (!$Game -or !$Identity) { throw 'Module inventory requires a project player' }
+        $set=Read-BePlayerModules $ModuleDirectory 'windows' $Identity.applicationId $Identity.version $Identity.build
+        $expectedModules=$set.Manifest
+        foreach ($name in $set.Files.Keys) { [IO.File]::WriteAllBytes("$temp/$name",$set.Files[$name]) }
+        $rcLines+='311 RCDATA "modules.json"','312 RCDATA "gameplay.pack.json"','313 RCDATA "gameplay.wanglib"'
+    }
     if ($BaseTexture) {
         # RCDATA keeps the exact BE3 bytes inside the PE. No separate file
         # to locate, install or accidentally leave behind on a downgrade.
@@ -261,11 +269,12 @@ try {
         '/nologo','/std:c++17','/O2','/DNDEBUG','/DWANG_MODE_APP','/MT','/utf-8','/EHsc','/guard:cf'
         "/I$vc/include", "/I$include/ucrt", "/I$include/shared", "/I$include/um", "/I$include/winrt"
         "/Fo$temp/player.obj", "/Fe$exe", $unit[0].FullName
-        '/link','/SUBSYSTEM:WINDOWS','/MACHINE:X64','/OPT:REF','/OPT:ICF','/DYNAMICBASE','/NXCOMPAT','/HIGHENTROPYVA','/GUARD:CF'
+        '/link','/MANIFEST:NO','/SUBSYSTEM:WINDOWS','/MACHINE:X64','/OPT:REF','/OPT:ICF','/DYNAMICBASE','/NXCOMPAT','/HIGHENTROPYVA','/GUARD:CF'
         "/LIBPATH:$vc/lib/x64", "/LIBPATH:$lib/ucrt/x64", "/LIBPATH:$lib/um/x64", 'user32.lib','gdi32.lib'
     )
     & "$vc/bin/Hostx64/x64/cl.exe" @resources @flags
     if ($LASTEXITCODE) { throw 'Windows player native compile/link failed' }
+    if ($ModuleDirectory) { Assert-BePublishedModules $exe $expectedModules }
     if ($Game) {
         $currentKeys=& $keyLoader -Project $Project -Sprites:$Sprites
         if (($currentKeys -join ',') -cne ($keys -join ',')) { throw 'Project keyboard bindings changed during native generation' }

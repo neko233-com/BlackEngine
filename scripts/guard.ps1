@@ -54,42 +54,74 @@ if ($RunChild) {
 
 . (Join-Path $PSScriptRoot 'platform.ps1')
 
+function Get-BeInstalledBundle {
+    $explicit=$env:BLACKENGINE_BUNDLE
+    if (!$explicit -and ![IO.Directory]::Exists("$PSScriptRoot/../bootstrap")) {return ''}
+    if ($explicit -and ![IO.Path]::IsPathFullyQualified($explicit)) {throw 'BLACKENGINE_BUNDLE must be an absolute trusted local installation directory'}
+    . "$PSScriptRoot/../tools/bootstrap/runtime.ps1"
+    $bundle=Get-BeRuntimeBundle $explicit
+    Assert-BeRuntimePath $bundle
+    if (![IO.File]::Exists("$bundle/runtime.json")) {throw "Incomplete BlackEngine installation for $(Get-BeBootstrapTarget): missing runtime.json"}
+    return $bundle
+}
+
+function Get-BeInstalledData {
+    if ($env:BLACKENGINE_RUNTIME_ROOT) {
+        if (![IO.Path]::IsPathFullyQualified($env:BLACKENGINE_RUNTIME_ROOT)) {throw 'BLACKENGINE_RUNTIME_ROOT must be an absolute private path'}
+        $private=[IO.Path]::GetFullPath($env:BLACKENGINE_RUNTIME_ROOT)
+    } else {
+        $local=[Environment]::GetFolderPath('LocalApplicationData','DoNotVerify')
+        if (!$local) {throw 'No user storage available. Set BLACKENGINE_RUNTIME_ROOT to a private directory.'}
+        $private=Join-Path $local 'BlackEngine/toolchains'
+    }
+    . "$PSScriptRoot/../tools/bootstrap/runtime.ps1"
+    Assert-BeRuntimePath $private
+    return $private
+}
+
+function Get-BeInstalledApp([string]$Name) {
+    $bundle=Get-BeInstalledBundle
+    if (!$bundle) {return $null}
+    . "$PSScriptRoot/../tools/resolve-gui.ps1"
+    . "$PSScriptRoot/../tools/bootstrap/runtime.ps1"
+    . "$PSScriptRoot/../tools/bootstrap/apps.ps1"
+    Get-BeBundledApp -Name $Name -Bundle $bundle
+}
+
+function Initialize-BeToolchain {
+    param([string]$Mirror=$env:BLACKENGINE_MIRROR,[switch]$Offline,[switch]$Verify,[ValidateRange(1,4)][int]$Jobs=2)
+    $bundle=Get-BeInstalledBundle
+    if (!$bundle) {throw 'No desktop runtime manifest in this source tree. Use an engine installation or a trusted local bundle.'}
+    $options=@{Bundle=$bundle;Root=Get-BeInstalledData;Mirror=$Mirror;Action='Prepare';Jobs=$Jobs;Offline=($Offline -or $env:BLACKENGINE_OFFLINE -ceq '1')}
+    if ($Verify) {$options.Action='Verify'}
+    $report=& "$PSScriptRoot/../tools/bootstrap.ps1" @options | ConvertFrom-Json -DateKind String
+    if (!$report.ok -or !$report.wangExe -or !$report.wangHome) {throw 'No verified Wang runtime available'}
+    $env:WANG_HOME=$report.wangHome
+    return $report
+}
+
 function Get-Wang {
-    param()
-    if ($env:WANG_EXE) {
-        if (!(Test-Path -LiteralPath $env:WANG_EXE -PathType Leaf)) { throw "Invalid WANG_EXE: $env:WANG_EXE" }
-        return (Get-Item -LiteralPath $env:WANG_EXE).FullName
+    # A missing target capability must never switch compiler selection.
+    param([string]$WangExe)
+    if (Get-BeInstalledBundle) {
+        return (Initialize-BeToolchain).wangExe
     }
-    $workflows = Join-Path $PSScriptRoot '../build/toolchain/workflows/wang.exe'
-    if (Test-Path -LiteralPath $workflows -PathType Leaf) {
-        if ((Get-FileHash -LiteralPath $workflows -Algorithm SHA256).Hash -ne '141377185BDE008133C7BC79DAC8CFB88EB133962FA32C8B6D044CF70034002B') {
-            throw 'Workflow compiler hash mismatch. Select a trusted compiler with WANG_EXE.'
-        }
-        return (Get-Item -LiteralPath $workflows).FullName
+    if (!$WangExe) { $WangExe=$env:WANG_EXE }
+    if ($WangExe) {
+        $file=Get-Item -LiteralPath $WangExe -ErrorAction SilentlyContinue
+        if ($file -isnot [IO.FileInfo] -or !$file.Exists) { throw "Invalid WANG_EXE: $WangExe" }
+        return $file.FullName
     }
-    $local = Join-Path $PSScriptRoot '../build/toolchain/wang.exe'
-    if (Test-Path -LiteralPath $local -PathType Leaf) {
-        $digest = (Get-FileHash -LiteralPath $local -Algorithm SHA256).Hash
-        if ($digest -ne '269F9B8B4F9DEE4D1E62D8D959142FD9EEA4C0ECB604CC1586C1AFA6C2948478') {
-            throw 'Local compiler hash mismatch. Set WANG_EXE explicitly to select another compiler.'
-        }
-        return (Get-Item -LiteralPath $local).FullName
+    $release=[IO.Path]::GetFullPath("$PSScriptRoot/../../wang/target/release/$(Get-BeExecutableName wang)")
+    if (![IO.File]::Exists($release)) {
+        throw "Missing Wang release compiler at $release. Build the sibling wang release or set WANG_EXE explicitly."
     }
-    foreach ($repo in @("$PSScriptRoot/../../wang", "$HOME/Desktop/Code/neko233-Projects/wang")) {
-        foreach ($profile in 'release', 'debug') {
-            foreach ($name in 'wang.exe', 'wang') {
-                $candidate = Join-Path $repo "target/$profile/$name"
-                if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-                    return (Get-Item -LiteralPath $candidate).FullName
-                }
-            }
-        }
-    }
-    throw 'wang not found. Set WANG_EXE to the compiler executable.'
+    return $release
 }
 
 function Get-BeCacheRoot {
     $path = Split-Path -Parent $PSScriptRoot
+    if (Get-BeInstalledBundle) {$path=Get-BeInstalledData}
     foreach ($name in '.wang-tmp', 'be-guard') {
         $path = Join-Path $path $name
         $dir = [IO.Directory]::CreateDirectory($path)
@@ -263,7 +295,8 @@ function Invoke-BeProcess {
         [string]$InputFile,
         [string]$ErrorFile,
         [object[]]$TestQueue,
-        [ValidateRange(0, 30)][int]$SlotWaitSeconds = 0
+        [ValidateRange(0, 30)][int]$SlotWaitSeconds = 0,
+        [switch]$EditorShell
     )
     $ErrorActionPreference = 'Stop'
     if ($PSVersionTable.PSVersion -lt [version]'7.7') { throw 'BlackEngine process guard requires pwsh 7.7+' }
@@ -317,6 +350,14 @@ function Invoke-BeProcess {
         }
         if ($null -ne $info.PSObject.Properties['KillOnParentExit']) { $info.KillOnParentExit = $true }
         $info.WorkingDirectory = $PWD.Path
+        if ($EditorShell) {
+            # A project may control its working directory and PATH. Hand
+            # the Editor our exact pwsh, only in this child's environment.
+            $exe=[IO.FileInfo]::new($pwshHost)
+            if ($exe.LinkTarget) {$exe=$exe.ResolveLinkTarget($true)}
+            if (!$exe -or !$exe.Exists -or $exe -isnot [IO.FileInfo]) {throw 'Editor requires the current pwsh executable'}
+            $info.Environment['BLACKENGINE_PWSH']=$exe.FullName
+        }
         $info.Environment['BE_CHILD_REQUEST'] = ConvertTo-Json -Compress -Depth 5 -InputObject @{
             exe = $FilePath; argv = $ArgumentList; timeout = $TimeoutSeconds; inputFile = $InputFile
             testQueue = $TestQueue
@@ -356,7 +397,11 @@ function Invoke-BeProcess {
                 $reads[$n] = $streams[$n].ReadLineAsync()
             }
         }
-        if ($process.ExitCode -ne 0) { throw "$FilePath failed with exit code $($process.ExitCode)" }
+        if ($process.ExitCode -ne 0) {
+            $failure=[InvalidOperationException]::new("$FilePath failed with exit code $($process.ExitCode)")
+            if ($EditorShell) { $failure.Data['BlackEngine.EditorExit']=$process.ExitCode }
+            throw $failure
+        }
     } finally {
         try {
             if ($process -and !$process.HasExited) {

@@ -216,15 +216,21 @@ if (Test-Path -LiteralPath $bwPlanFile) {
 $bwStaticText = (& $pwsh -NoProfile -NonInteractive -File (Join-Path $buildworldDir 'verify-buildworld.ps1') -StaticOnly 2>&1 | Out-String)
 Check 'buildworld static verification exits 0' ($LASTEXITCODE -eq 0) $bwStaticText
 
-# ---- wanglib/2 only: wrapper defaults, no format-1 fallback, v1 archives rejected ----
+# Current gameplay payloads use wanglib/1 WANGWBC1. Keep migration fixtures separate.
 $buildLibText = Get-Content -LiteralPath (Join-Path $root 'tools/build-wanglib.ps1') -Raw
-Check 'build-wanglib Format defaults to 2 only' ($buildLibText -match 'ValidateSet\(2\)\]\[int\]\$Format\s*=\s*2') $buildLibText.Substring(0, [Math]::Min(200, $buildLibText.Length))
-Check 'build-wanglib verifies upstream default format 2' ($buildLibText.Contains('default:\s*2'))
-Check 'build-wanglib has no explicit --format hack' ($buildLibText -notmatch '\$argvList.*--format')
-Check 'build-wanglib rejects non-2 BE_WANGLIB_FORMAT' ($buildLibText -match 'BE_WANGLIB_FORMAT.*-ne\s+''2''')
-Check 'build-wanglib has no format-1 fallback or provenance' ($buildLibText -notmatch '--provenance|Fallback\s*=|\$argvList.*''--format'',\s*''1''')
+Check 'build-wanglib accepts wanglib/1 only' ($buildLibText -match 'ValidateSet\(1\)\]\[int\]\$Format\s*=\s*1')
+Check 'build-wanglib verifies the compiler WBC output' ($buildLibText.Contains('WANGWBC1') -and $buildLibText.Contains('Invoke-BeProcess $wang @(''build-lib''') -and $buildLibText.Contains("Invoke-ModuleTool @('archive'"))
+Check 'build-wanglib uses the selected compiler for the portable graph' ($buildLibText -match 'package-graph\.ps1.*-Portable.*-WangExe \$wang')
+Check 'build-wanglib rejects non-1 BE_WANGLIB_FORMAT' ($buildLibText -match 'BE_WANGLIB_FORMAT.*-ne\s+''1''')
+Check 'build-wanglib does not override compiler format or add provenance' ($buildLibText -notmatch '--provenance|--format|Fallback\s*=')
 $playerText = Get-Content -LiteralPath (Join-Path $root 'tools/player.ps1') -Raw
-Check 'player invokes build-wanglib using default format 2' (($playerText -match 'build-wanglib\.ps1.*-Source') -and ($playerText -notmatch 'build-wanglib\.ps1.*-Format 2'))
+Check 'player builds the inventory from the staged gameplay entry' (($playerText -match 'build-wanglib\.ps1.*-Action Build.*-StripLevel \$StripLevel.*-PlayerEntry \$entry') -and $playerText.Contains('$asset.ModuleDirectory=$moduleDir'))
+foreach ($unit in 'src/Player.wang','src/PlayerGeometry.wang','src/WindowsPlayer.wang','web/Player.wang') {
+    $startup=Get-Content -LiteralPath (Join-Path $root $unit) -Raw
+    Check "player startup ignores legacy sidecars ($unit)" ($startup -notmatch 'WanglibHost|AutoLoadFromEnv|BE_WHM|BE_WANGLIB')
+}
+Check 'player omits the migration package' (!$playerText.Contains('packages/wanglib'))
+# Historical container tests below are not a supported Player packaging route.
 $containerText = Get-Content -LiteralPath (Join-Path $root 'packages/wanglib/src/Container.wang') -Raw
 Check 'Container defines WANGLIB v1 as rejected version' ($containerText -match 'VERSION_V1' -and $containerText -match 'WANGLIB\\x02')
 $containerTestText = Get-Content -LiteralPath (Join-Path $root 'tests/WanglibContainer.test.wang') -Raw

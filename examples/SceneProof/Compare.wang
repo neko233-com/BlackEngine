@@ -1,0 +1,114 @@
+// Read back actual files. Keep the VM replay independent of large buffers.
+import "Encounter.wang" as encounter;
+import "Orbit.wang" as orbit;
+import "../../templates/sources/demo3d/src/Wmath.wang" as wm;
+import png;
+import checksum;
+import fs;
+import os;
+
+@Version("1")
+
+fn Read(scene: string, profile: string, w: int32, h: int32, camera: string) -> bytes {
+    let base = "build/scene-proof/" + scene + "-" + profile;
+    let file = Sys.FsReadByteBuf(base + ".png");
+    let decoded = png.decode_rgba8(file, 0, file.Len(), 33554432, w*h*4);
+    if (!decoded.ok) { Panic(base + " decode failed: " + decoded.code); }
+    Assert(decoded.width == w && decoded.height == h && decoded.data.Len() == w*h*4);
+    let record = fs.read_text(base + ".txt");
+    let expected = "{scene} {w}x{h} rgbaCRC={checksum.crc32(decoded.data)} " + camera;
+    if (!record.StartsWith(expected)) { Panic(base + " pixels or camera do not match replay"); }
+    return decoded.data;
+}
+
+fn RgbAt(data: bytes, w: int32, h: int32, vp: wm.Mat4, point: wm.Vec3) -> int32 {
+    let q = wm.Mat4Point(vp,point);
+    if (q.w <= 0.001) { return -1; }
+    let x = ((0.5+0.5*q.x/q.w)*(w as float64)) as int32;
+    let y = ((0.5-0.5*q.y/q.w)*(h as float64)) as int32;
+    if (x<0 || y<0 || x>=w || y>=h) { return -1; }
+    let i = (y*w+x)*4;
+    return data[i]*65536 + data[i+1]*256 + data[i+2];
+}
+
+// Recreate the old per-triangle specular decision to locate the two
+// vulnerable quads. Check the actual pixels, including the outline pass.
+fn CheckHighlights(hd: bytes, uhd: bytes) {
+    let yaw = orbit.Snapshot().cam_yaw;
+    let eye = wm.V3(7.2*Math.Cos(yaw)*Math.Cos(0.46),0.6+7.2*Math.Sin(0.46),
+        7.2*Math.Sin(yaw)*Math.Cos(0.46));
+    let vp = wm.Mat4Mul(wm.Mat4Perspective(wm.Rad(58.0),16.0/9.0,0.1,100.0),
+        wm.Mat4LookAt(eye,wm.V3(0.0,0.55,0.0),wm.V3(0.0,1.0,0.0)));
+    let light = wm.V3Norm(wm.V3(-0.35,1.0,0.45));
+    var splits: int64 = 0;
+    var dark: int32 = -1;
+    var lit: int32 = -1;
+    var tile: int64 = 0;
+    while (tile < 36) {
+        let x = -3.6+((tile/6) as float64)*1.2;
+        let z = -3.6+((tile%6) as float64)*1.2;
+        let a = wm.V3(x+0.8,0.0,z+0.4);
+        let b = wm.V3(x+0.4,0.0,z+0.8);
+        let ha = wm.V3Norm(wm.V3Add(light,wm.V3Norm(wm.V3Sub(eye,a))));
+        let hb = wm.V3Norm(wm.V3Add(light,wm.V3Norm(wm.V3Sub(eye,b))));
+        if ((ha.y > 0.82) != (hb.y > 0.82)) {
+            splits += 1;
+            let first = RgbAt(hd,1280,720,vp,a);
+            let second = RgbAt(hd,1280,720,vp,b);
+            let first4k = RgbAt(uhd,3840,2160,vp,a);
+            let second4k = RgbAt(uhd,3840,2160,vp,b);
+            if (first < 0 || first != second || first != first4k || first != second4k) {
+                Panic("floor tile {tile} RGB mismatch hd={first}/{second} 4k={first4k}/{second4k}");
+            }
+            if (tile == 25) { dark = first; }
+            if (tile == 31) { lit = first; }
+        }
+        tile += 1;
+    }
+    // Suppressing all specular highlights would hide the seam too.
+    Assert(splits == 2 && dark >= 0 && lit/65536 - dark/65536 > 100);
+    Io.Println("3d floorQuads=36 vulnerableQuads={splits} splitPairs=0 tile25RGB={dark} tile31RGB={lit}");
+}
+
+fn Check(scene: string, camera: string) {
+    let hd = Read(scene, "hd", 1280, 720, camera);
+    let uhd = Read(scene, "4k", 3840, 2160, camera);
+    // An integer 3x nearest-neighbor enlargement cannot vary inside any
+    // aligned 3x3 block. Compare the upper-left and center samples.
+    var changed: int64 = 0;
+    var y: int32 = 0;
+    while (y < 720) {
+        var x: int32 = 0;
+        while (x < 1280) {
+            let i = (y*3840 + x)*12;
+            let j = i + 3840*4 + 4;
+            Assert(hd[(y*1280+x)*4+3] == 255 && uhd[j+3] == 255);
+            if (uhd[i] != uhd[j] || uhd[i+1] != uhd[j+1] || uhd[i+2] != uhd[j+2]) {
+                changed += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    if (changed == 0) { Panic(scene + " lacks any subpixel detail"); }
+    Io.Println("{scene} png=2 replay=match distinctCornerCenter={changed}/921600");
+    if (scene == "3d") { CheckHighlights(hd,uhd); }
+}
+
+fn main() {
+    let args = Os.Args();
+    var mode = "";
+    if (args.Len() > 0) { mode = args.Get(0); }
+    if (args.Len() > 1 || (args.Len() == 1 && mode != "--files" && mode != "--2d" && mode != "--3d" && mode != "--state-3d")) {
+        Panic("usage: Compare [--files|--2d|--3d|--state-3d]");
+    }
+    if (mode == "" || mode == "--files" || mode == "--2d") {
+        let flat = encounter.Describe(encounter.Snapshot());
+        Io.Println(flat);
+        if (mode == "--files" || mode == "--2d") { Check("2d", flat); }
+        if (mode == "--2d") { return; }
+    }
+    let spatial = orbit.Describe(orbit.Snapshot());
+    Io.Println(spatial);
+    if (mode == "--files" || mode == "--3d") { Check("3d", spatial); }
+}

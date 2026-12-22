@@ -1,6 +1,41 @@
 # 编辑器生产验证与差距
 
-2026-12-18，本轮覆盖 Windows x64、Wang native AOT、锁定的 wang-gui v0.2.0 和临时 2D / 3D 项目。适合在受控工程中试用。以下数据不足以证明完整的生产可用性。
+## 编辑器入口与编译器
+
+macOS arm64 上的本轮检查使用[源码树默认 Release](fast-dev.md#选择-wang-编译器)，SHA-256 为 `DDB5D058041CF9B4A0AD36F05790B3DF0F9F921CE8D64C1FB5475DEB7E77829F`。[编辑器依赖锁](../editor/wang.lock)固定 `wang-gui v0.4.0`，提交为 `d5f037eefcd5cc2ed35bdf85750c167936e8bda3`。该摘要用于复现实测，后续升级须记录新值。
+
+| 检查 | 证据 | 范围 |
+| --- | --- | --- |
+| 主入口所有权 | `src/main.wang --ownership` 通过，210 个模块、5,289 个函数、486 个结构，0 条所有权诊断 | 覆盖当前编辑器入口可达的引擎、GUI 与内置依赖。未执行编辑器全量测试 |
+| 桌面 Full 暂存 | [本地验收脚本](../tools/test-desktop-ready.ps1)在临时目录暂存 122 个文件、8 个应用。消费端 PATH 指向空目录，连续两次 `be editor startup-check` 共 1,693 ms，首次创建 Demo3D 工程，第二次复用 | 此处 Full 指[桌面分发配置](desktop-distribution.md)。未安装到用户目录，未计交互窗口首帧 |
+| 离线工具链与图形 | `be setup --offline --jobs 2` 与 `be setup --offline --verify` 合计 373 ms，编译器摘要与暂存时相同。外部编译器路径未覆盖安装版。独立的 `be doctor --context` 返回 `rgba8` | 完成无窗口上下文读回。界面输入、前台渲染和长时稳定性另验 |
+
+早期 macOS 诊断记录有 4,602 条，包含 4,378 条借入写入、168 条借入值逃逸和 56 条移动后使用。上一版主入口已在 209 个模块、5,243 个函数上清零。当前入口的模块数与编译器均有变化，以上两组数值分别留档。面板通过 `TakeRepaint()` 交给 [Workspace](../editor/src/Workspace.wang) 请求重绘，窗口管理器自行处理 `BlockInput`。迁移过程见[所有权变更记录](../openspec/changes/editor-wang-ownership/design.md)。
+
+### 定向复验
+
+在已备好锁定 GUI 的源码树中，从仓库根目录进入 pwsh 7.7+，按需执行主入口检查或 [Host 参数测试](../editor/tests/Host.test.wang)。
+
+```powershell
+. ./scripts/guard.ps1
+. ./tools/resolve-gui.ps1
+$wang = Get-Wang
+$null = Get-BeGuiRoot
+Push-Location ./editor
+try {
+    Invoke-BeProcess $wang @('check','src/main.wang','--ownership') 120 -SlotWaitSeconds 30
+    Invoke-BeProcess $wang @('test','tests/Host.test.wang','--strict','AssetRefactor') 90 -SlotWaitSeconds 30
+    Invoke-BeProcess $wang @('test','tests/Host.test.wang','--strict','--native','AssetRefactor') 90 -SlotWaitSeconds 30
+} finally {
+    Pop-Location
+}
+```
+
+此前在 macOS 上，Host 的四个参数用例在 VM、native 各通过 4 项。Project 面板提交完整的工程相对路径，[Host.AssetRefactorPaths](../editor/src/Host.wang) 核对源、目标和 `.meta` 预算后，F2 仅向脚本传同目录的新文件名，移动操作传完整目标路径。测试覆盖中文、空格、深目录、仅改变大小写和非法目标。未模拟物理按键。编辑器启动外部脚本目前只接通 Windows，实际 Windows 窗口与脚本联动仍待验。macOS 和 Linux 可使用[资产命令行](windows-long-paths.md#编辑器重命名与移动)。
+
+## 历史验证
+
+2026-12-18 的记录覆盖 Windows x64、Wang native AOT、当时锁定的 wang-gui v0.2.0 和临时 2D / 3D 项目。以下数据不足以证明完整的生产可用性。
 
 2026-12-19 Linux x64 补充：资源索引/导入队列模块在 VM（解释器）、`--native` AOT 测试宿主与独立 `build-bin` AOT 三种模式过测（`AssetIndex.test.wang` 6/6、`ImportQueue.test.wang` 5/5、`AssetIndexStress.test.wang` 1/1）。队列路径已按大小写与反斜杠/正斜杠归一化，与索引口径一致。整窗 UI、长时编辑与真实工程导入仍未覆盖。
 
@@ -39,7 +74,7 @@
 
 | 优先级 | 范围 | 已知缺口或尚需验证 |
 | --- | --- | --- |
-| P0 | 工程打开与数据安全 | 原生 Sys.FsSetRoot 仍拒绝中文目录。文档支持中文正文。外部程序在保存检查与替换之间写入、断电、满盘、断网盘、多实例合并、工程迁移和整库备份恢复尚未完整验证。 |
+| P0 | 工程打开与数据安全 | 历史 Windows 记录曾遇到原生 Sys.FsSetRoot 拒绝中文目录。当前编译器仍需单独复验 Windows 中文长根、侧车读写及真实窗口重构。外部程序在保存检查与替换之间写入、断电、满盘、断网盘、多实例合并、工程迁移和整库备份恢复尚未完整验证。 |
 | P0 | 长时编辑 | 解决上述工作集增长。历史正文上限每文档 4 MiB / 49 版本。本机草稿已扩到画布/面板设计器（按保存基线校验，打开时自动恢复未保存草稿）与工作区内联未提交输入（文件菜单“恢复未提交输入”）；素材与设备设置草稿窗口尚未接入。 |
 | P0 | 大工程 | 场景上限已提到 262144 字符、16384 节点（同时生效，通常先到字符上限；读取/草稿/预览预算 1～2 MiB，撤销历史 4 MiB，读场景与选点深度编码同步扩到 16384）。4096 行基准的首版完整 JSON 负载超时尚未解决；首层目录最多扫描 16384 项，树最多 32768 项，后台搜索最多 2048 个目录与 131072 步。持久增量索引（`editor/src/AssetIndex.wang`）、确定性导入队列（`editor/src/ImportQueue.wang`）、目录接线（`editor/src/LibraryIndex.wang`，Production `--inspect library` + Workspace Project 面板 tick）与缓存失效已落地，含 3000 条增量/分页/搜索/JSON 回环压力测试；仍需分区加载、流送与超大工程整窗 UI 压力测试。 |
 | P1 | 窗口和创作 | 副窗上限 8。本轮验证单个 Console 分离、轮询、回停与主上下文恢复。跨显示器混合 DPI、移除屏幕、焦点捕获、原生拖动、IME、无障碍、设备丢失和多窗口并发仍需实机验证。 |

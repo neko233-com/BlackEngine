@@ -1,0 +1,88 @@
+// Command semantics only. The trusted host must validate physical paths.
+import ide_common as common;
+import openidea;
+import vscode;
+import jsonwire;
+@Version("1")
+
+pub fn Error(reason:string)->json {
+    let out=Json.Object();
+    Json.Put(out,"ok",Json.FromBool(false));Json.Put(out,"error",Json.FromString(reason));
+    return out;
+}
+
+fn Launch(plan:common.Launch)->json {
+    if (!plan.ok) {return Error(plan.error);}
+    let args=Json.Array();
+    var i:int32=0;
+    while (i<plan.args.Len()) {Json.Push(args,Json.FromString(plan.args.Get(i)));i+=1;}
+    let result=Json.Object();
+    Json.Put(result,"ok",Json.FromBool(true));Json.Put(result,"error",Json.FromString(""));
+    Json.Put(result,"exe",Json.FromString(plan.exe));
+    Json.Put(result,"document",Json.FromString(plan.document));Json.Put(result,"args",args);
+    return result;
+}
+
+fn Position(tokens:List<string>,index:int32)->int64 {
+    if (index>=tokens.Len()) {return 1;}
+    let text=tokens.Get(index);
+    if (text=="" || text.Len()>10) {return 0;}
+    let data=text.AsBytes();
+    var n:int64=0;var i:int32=0;
+    while (i<data.Len()) {
+        let b=data[i];
+        if (b<48 || b>57) {return 0;}
+        n=n*10+(b as int64)-48;
+        i+=1;
+    }
+    return n;
+}
+
+pub fn Plan(tokens:List<string>,manifest:string)->json {
+    if (tokens.Len()<4 || tokens.Len()>6) {return Error("expected mode, project, document and executable");}
+    let kind=tokens.Get(0);let root=tokens.Get(1);
+    let file=tokens.Get(2);let exe=tokens.Get(3);
+    if (kind=="tasks") {
+        if (tokens.Len()!=4) {return Error("tasks does not take a position");}
+        let tasks=vscode.Tasks(root,manifest,file,exe);
+        if (!tasks.ok) {return Error(tasks.error);}
+        return tasks.value;
+    }
+    let line=Position(tokens,4);let column=Position(tokens,5);
+    if (kind=="vscode") {return Launch(vscode.Plan(root,manifest,file,exe,line,column));}
+    if (kind=="openidea") {return Launch(openidea.Plan(root,manifest,file,exe,line,column));}
+    return Error("expected vscode, openidea or tasks");
+}
+
+// Validate both relative read targets before the CLI looks up their contents.
+// Physical component, symlink and byte-size checks are the host's responsibility.
+pub fn DiagnosticRequest(tokens:List<string>,manifest:string)->bool {
+    if (tokens.Len()<6 || tokens.Len()>7 || tokens.Get(4)!="--diagnostic") {return false;}
+    let kind=tokens.Get(0);
+    if (kind!="openidea" && kind!="vscode") {return false;}
+    let selected=Position(tokens,6);
+    if (selected<1 || selected>2147483647 || !tokens.Get(2).EndsWith(".wang")) {return false;}
+    let report=tokens.Get(5);
+    if (report.Len()>512 || !report.EndsWith(".json") || report.Contains("\\") || report.Contains(":")) {return false;}
+    let parts=report.Split("/");
+    var i:int32=0;
+    while (i<parts.Len()) {
+        let component=parts.Get(i);
+        if (component=="" || component.StartsWith(".") || component.Trim()!=component) {return false;}
+        i+=1;
+    }
+    return common.Prepare(tokens.Get(1),manifest,tokens.Get(2),tokens.Get(3),1,1,kind).ok;
+}
+
+pub fn Diagnostic(tokens:List<string>,manifest:string,source:string,report:string)->json {
+    if (!DiagnosticRequest(tokens,manifest)) {return Error("expected a Wang file, relative report.json and optional one-based index");}
+    let data=report.AsBytes();
+    if (!jsonwire.scan_window(data,0,data.Len(),2097152,32,65536).ok) {return Error("invalid or oversized Wang report");}
+    let value=Json.Parse(report);
+    let root=tokens.Get(1);let file=tokens.Get(2);let exe=tokens.Get(3);
+    let selected=Position(tokens,6)-1;
+    if (tokens.Get(0)=="vscode") {
+        return Launch(vscode.Diagnostic(root,manifest,file,exe,value,selected as int32,source));
+    }
+    return Launch(openidea.Diagnostic(root,manifest,file,exe,value,selected as int32,source));
+}

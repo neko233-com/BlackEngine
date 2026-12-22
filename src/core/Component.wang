@@ -34,6 +34,90 @@ pub interface Component {
     fn ToData() -> string;
 }
 
+// ---- deterministic archetype signatures ------------------------------------
+// Wang has no user generics/class downcasts, so "archetype" here is a
+// deterministic signature view (sorted kinds per entity) with derived queries,
+// not a SoA storage rewrite. Components remain in attach order for ticking.
+
+fn SortedStrs(xs: List<string>) -> List<string> {
+    var out: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < xs.Len()) {
+        let cur = xs.Get(i);
+        out.Push(cur);
+        var j: int32 = i;
+        while (j > 0 && StrBefore(cur, out.Get(j - 1))) {
+            out.Set(j, out.Get(j - 1));
+            j -= 1;
+        }
+        out.Set(j, cur);
+        i += 1;
+    }
+    return out;
+}
+
+fn StrBefore(a: string, b: string) -> bool {
+    let ab = a.AsBytes();
+    let bb = b.AsBytes();
+    var n = ab.Len();
+    if (bb.Len() < n) { n = bb.Len(); }
+    var i: int32 = 0;
+    while (i < n) {
+        let x = ab[i] as int64;
+        let y = bb[i] as int64;
+        if (x != y) { return x < y; }
+        i += 1;
+    }
+    return ab.Len() < bb.Len();
+}
+
+pub fn RegSignature(r: ComponentRegistry, entity: int64) -> string {
+    let kinds = SortedStrs(RegKinds(r, entity));
+    var out = "";
+    var i: int32 = 0;
+    while (i < kinds.Len()) {
+        if (i > 0) { out = out + ","; }
+        out = out + kinds.Get(i);
+        i += 1;
+    }
+    return out;
+}
+
+pub fn RegSignatures(r: ComponentRegistry) -> List<string> {
+    var out: List<string> = List.New();
+    let ents = RegEntities(r);
+    var i: int32 = 0;
+    while (i < ents.Len()) {
+        let sig = RegSignature(r, ents.Get(i));
+        if (!out.Contains(sig)) { out.Push(sig); }
+        i += 1;
+    }
+    return SortedStrs(out);
+}
+
+pub fn RegArchetypeCount(r: ComponentRegistry, sig: string) -> int64 {
+    var cnt: int64 = 0;
+    let ents = RegEntities(r);
+    var i: int32 = 0;
+    while (i < ents.Len()) {
+        if (RegSignature(r, ents.Get(i)) == sig) { cnt += 1; }
+        i += 1;
+    }
+    return cnt;
+}
+
+pub fn RegArchetypeEntities(r: ComponentRegistry, sig: string) -> List<int64> {
+    var out: List<int64> = List.New();
+    let ents = RegEntities(r);
+    var i: int32 = 0;
+    while (i < ents.Len()) {
+        let e = ents.Get(i);
+        if (RegSignature(r, e) == sig) { out.Push(e); }
+        i += 1;
+    }
+    return out;
+}
+
 // Returned by reg_get when (entity, kind) is absent. No null in Wang.
 pub class NullComponent implements Component {
     id: int64;
@@ -50,17 +134,78 @@ pub class NullComponent implements Component {
     fn ToData() -> string { return ""; }
 }
 
+// The native backend retains concrete values in Rc. Keep the dynamic
+// component behind a concrete owner without copying its live state on reads.
+class ComponentValue {
+    value: Component;
+}
+
+class ComponentSlot {
+    owner: Rc<ComponentValue>;
+}
+
+pub class ComponentList {
+    slots: List<ComponentSlot>;
+
+    fn Len() -> int32 { return self.slots.Len(); }
+    fn Get(i: int32) -> Component { return self.slots.Get(i).owner.Get().value; }
+    fn Set(i: int32, value: Component) {
+        self.slots.Set(i, new ComponentSlot { owner: Rc.New(new ComponentValue { value: value }) });
+    }
+    fn Push(value: Component) {
+        self.slots.Push(new ComponentSlot { owner: Rc.New(new ComponentValue { value: value }) });
+    }
+    fn Remove(i: int32) { self.slots.Remove(i); }
+    fn Clear() { self.slots.Clear(); }
+}
+
 pub class ComponentRegistry {
-    items: List<Component>;
+    items: ComponentList;
     attached: int64;
     detached: int64;
     replaced: int64;
     ticks: int64;
+
+    fn Attach(c: Component) -> int64 {
+        let i = RegFind(self, c.Entity(), c.Kind());
+        if (i >= 0) {
+            self.items.Set(i as int32, c);
+            self.replaced += 1;
+            return i;
+        }
+        self.items.Push(c);
+        self.attached += 1;
+        let n = self.items.Len();
+        return n as int64 - 1;
+    }
+
+    fn Detach(entity: int64, kind: string) -> bool {
+        let i = RegFind(self, entity, kind);
+        if (i < 0) {
+            return false;
+        }
+        self.items.Remove(i as int32);
+        self.detached += 1;
+        return true;
+    }
+
+    fn Tick(dt: float64) {
+        var i: int32 = 0;
+        let n = self.items.Len();
+        while (i < n) {
+            let c = self.items.Get(i);
+            if (c.Enabled()) {
+                c.Tick(dt);
+            }
+            i += 1;
+        }
+        self.ticks += 1;
+    }
 }
 
 pub fn RegNew() -> ComponentRegistry {
     return new ComponentRegistry {
-        items: List.New(),
+        items: new ComponentList { slots: List.New() },
         attached: 0,
         detached: 0,
         replaced: 0,
@@ -70,26 +215,11 @@ pub fn RegNew() -> ComponentRegistry {
 
 // Attach or replace. Returns the list slot.
 pub fn RegAttach(r: ComponentRegistry, c: Component) -> int64 {
-    let i = RegFind(r, c.Entity(), c.Kind());
-    if (i >= 0) {
-        r.items.Set(i as int32, c);
-        r.replaced += 1;
-        return i;
-    }
-    r.items.Push(c);
-    r.attached += 1;
-    let n = r.items.Len();
-    return n as int64 - 1;
+    return r.Attach(c);
 }
 
 pub fn RegDetach(r: ComponentRegistry, entity: int64, kind: string) -> bool {
-    let i = RegFind(r, entity, kind);
-    if (i < 0) {
-        return false;
-    }
-    r.items.Remove(i as int32);
-    r.detached += 1;
-    return true;
+    return r.Detach(entity, kind);
 }
 
 pub fn RegFind(r: ComponentRegistry, entity: int64, kind: string) -> int64 {
@@ -182,16 +312,7 @@ pub fn RegKinds(r: ComponentRegistry, entity: int64) -> List<string> {
 
 // One deterministic frame over every enabled component, in attach order.
 pub fn RegTick(r: ComponentRegistry, dt: float64) {
-    var i: int32 = 0;
-    let n = r.items.Len();
-    while (i < n) {
-        let c = r.items.Get(i);
-        if (c.Enabled()) {
-            c.Tick(dt);
-        }
-        i += 1;
-    }
-    r.ticks += 1;
+    r.Tick(dt);
 }
 
 // Portable snapshot for hot reload: one line per component, attach order.
@@ -272,89 +393,6 @@ pub fn IText(v: int64) -> string {
     while (k >= 0) {
         out = out + digits.Substr(parts.Get(k as int32) as int32, 1);
         k -= 1;
-    }
-    return out;
-}
-
-// ---- deterministic archetype signatures ------------------------------------
-// Wang has no user generics/class downcasts, so "archetype" here is a
-// deterministic signature view (sorted kinds per entity) with derived queries,
-// not a SoA storage rewrite. Components remain in attach order for ticking.
-
-fn SortStrs(xs: List<string>) {
-    var i: int32 = 1;
-    while (i < xs.Len()) {
-        let cur = xs.Get(i);
-        var j: int32 = i - 1;
-        while (j >= 0 && StrBefore(cur, xs.Get(j))) {
-            xs.Set(j + 1, xs.Get(j));
-            j -= 1;
-        }
-        xs.Set(j + 1, cur);
-        i += 1;
-    }
-}
-
-fn StrBefore(a: string, b: string) -> bool {
-    let ab = a.AsBytes();
-    let bb = b.AsBytes();
-    var n = ab.Len();
-    if (bb.Len() < n) { n = bb.Len(); }
-    var i: int32 = 0;
-    while (i < n) {
-        let x = ab[i] as int64;
-        let y = bb[i] as int64;
-        if (x != y) { return x < y; }
-        i += 1;
-    }
-    return ab.Len() < bb.Len();
-}
-
-pub fn RegSignature(r: ComponentRegistry, entity: int64) -> string {
-    let kinds = RegKinds(r, entity);
-    SortStrs(kinds);
-    var out = "";
-    var i: int32 = 0;
-    while (i < kinds.Len()) {
-        if (i > 0) { out = out + ","; }
-        out = out + kinds.Get(i);
-        i += 1;
-    }
-    return out;
-}
-
-pub fn RegSignatures(r: ComponentRegistry) -> List<string> {
-    var out: List<string> = List.New();
-    let ents = RegEntities(r);
-    var i: int32 = 0;
-    while (i < ents.Len()) {
-        let sig = RegSignature(r, ents.Get(i));
-        if (!out.Contains(sig)) { out.Push(sig); }
-        i += 1;
-    }
-    SortStrs(out);
-    return out;
-}
-
-pub fn RegArchetypeCount(r: ComponentRegistry, sig: string) -> int64 {
-    var cnt: int64 = 0;
-    let ents = RegEntities(r);
-    var i: int32 = 0;
-    while (i < ents.Len()) {
-        if (RegSignature(r, ents.Get(i)) == sig) { cnt += 1; }
-        i += 1;
-    }
-    return cnt;
-}
-
-pub fn RegArchetypeEntities(r: ComponentRegistry, sig: string) -> List<int64> {
-    var out: List<int64> = List.New();
-    let ents = RegEntities(r);
-    var i: int32 = 0;
-    while (i < ents.Len()) {
-        let e = ents.Get(i);
-        if (RegSignature(r, e) == sig) { out.Push(e); }
-        i += 1;
     }
     return out;
 }

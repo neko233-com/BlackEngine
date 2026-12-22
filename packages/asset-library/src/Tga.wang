@@ -1,0 +1,112 @@
+// True-color BGR/BGRA and grayscale TGA, raw or run-length encoded.
+// Source-only inspection can admit larger images without allocating pixels.
+import binary;
+@Version("1")
+
+let MAX_SOURCE_PIXELS: int64=67108864;
+let MAX_DECODE_PIXELS: int64=16777216;
+
+pub class Result {
+    ok: bool; error: string;
+    width: int32; height: int32; pixels: bytes;
+
+    // A single packet walk handles both validation and expansion. The first
+    // pass checks the entire image before Decode allocates its RGBA buffer.
+    fn Walk(data: bytes,start: int32,end: int32,stride: int32,rle: bool,descriptor: int32,write: bool) -> bool {
+        var xStep: int32=4;
+        var xStart: int32=0;
+        if (descriptor/16%2==1) { xStep= -4; xStart=4*(self.width-1); }
+        var rowStep=4*self.width;
+        var row: int32=0;
+        if (descriptor/32%2==0) { row=rowStep*(self.height-1); rowStep= -rowStep; }
+        var x: int32=0;
+        var p=start;
+        var left=self.width*self.height;
+        while (left>0) {
+            var count=left;
+            var srcStep=stride;
+            if (rle) {
+                if (p>=end) { return false; }
+                let code=data[p] as int32;
+                p+=1;
+                count=code%128+1;
+                if (code>=128) { srcStep=0; }
+            }
+            if (count>left) { return false; }
+            let required=stride+(count-1)*srcStep;
+            if (required>end-p) { return false; }
+            if (write) {
+                var source=p;
+                var i: int32=0;
+                while (i<count) {
+                    let dst=row+xStart+x*xStep;
+                    let b=data[source];
+                    if (stride==1) {
+                        self.pixels[dst]=b; self.pixels[dst+1]=b;
+                    } else {
+                        self.pixels[dst]=data[source+2]; self.pixels[dst+1]=data[source+1];
+                    }
+                    self.pixels[dst+2]=b;
+                    // Preserve stored alpha even for older BGRA exporters
+                    // declaring zero attribute bits. No premultiplication.
+                    if (stride==4) { self.pixels[dst+3]=data[source+3]; }
+                    else { self.pixels[dst+3]=255; }
+                    x+=1;
+                    if (x==self.width) { row+=rowStep; x=0; }
+                    source+=srcStep;
+                    i+=1;
+                }
+            }
+            p+=required;
+            left-=count;
+        }
+        // TGA 2.0 may append extension/developer data before its footer.
+        return p==end || (end-p>=26 && data[end-1]==0 &&
+            data.Slice(end-18,end-1)==b"TRUEVISION-XFILE.");
+    }
+}
+
+fn Fail(error: string) -> Result {
+    return new Result { ok:false,error:error,width:0,height:0,pixels:Bytes.New(0) };
+}
+
+fn Read(data: bytes,off: int32,n: int32,decode: bool) -> Result {
+    if (off<0 || n<0 || off>data.Len() || n>data.Len()-off) { return Fail("invalid_window"); }
+    if (n<18) { return Fail("invalid_tga"); }
+    let format=data[off+2];
+    let bits=data[off+16] as int32;
+    let descriptor=data[off+17] as int32;
+    let attributes=descriptor%16;
+    // No color maps or interleaved scanlines. Bits 4 and 5 select the
+    // horizontal and vertical file origin independently of the image ID.
+    if (data[off+1]!=0 || descriptor>=64 ||
+        (attributes!=0 && (bits!=32 || attributes!=8))) { return Fail("unsupported_tga"); }
+    if (format==2 || format==10) {
+        if (bits!=24 && bits!=32) { return Fail("unsupported_tga"); }
+    } else if ((format!=3 && format!=11) || bits!=8) { return Fail("unsupported_tga"); }
+    let w=binary.read_le(data,off+12,2);
+    let h=binary.read_le(data,off+14,2);
+    if (w==0 || h==0) { return Fail("invalid_tga"); }
+    let count=w*h;
+    if (count>MAX_SOURCE_PIXELS || (decode && count>MAX_DECODE_PIXELS)) { return Fail("pixel_limit"); }
+    let header=18+(data[off] as int32);
+    if (header>n) { return Fail("invalid_tga"); }
+    let image=new Result { ok:true,error:"",width:w as int32,height:h as int32,pixels:Bytes.New(0) };
+    let stride=bits/8;
+    let rle=format==10 || format==11;
+    if (!image.Walk(data,off+header,off+n,stride,rle,descriptor,false)) { return Fail("invalid_tga"); }
+    if (decode) {
+        image.pixels=Bytes.New((count as int32)*4);
+        if (!image.Walk(data,off+header,off+n,stride,rle,descriptor,true)) { return Fail("invalid_tga"); }
+    }
+    return image;
+}
+
+pub fn Valid(data: bytes,off: int32,n: int32) -> bool {
+    return Read(data,off,n,false).ok;
+}
+
+// Tightly packed RGBA8, left to right and top to bottom, at most 64 MiB.
+pub fn Decode(data: bytes,off: int32,n: int32) -> Result {
+    return Read(data,off,n,true);
+}

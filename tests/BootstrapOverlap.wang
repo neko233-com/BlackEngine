@@ -1,0 +1,61 @@
+// Bounded by Invoke-BeProcess. No certificate or response is supplied. Hold
+// the first loopback request open until the second starts, then close both.
+import os;
+@Version("1")
+
+fn Drive(shell:string,script:string,addr:string,reply:Channel<string>){
+    let argv:List<string> = List.New();
+    argv.Push("-NoProfile");argv.Push("-NonInteractive");argv.Push("-File");argv.Push(script);
+    argv.Push("-Loopback");argv.Push(addr);
+    let result=Sys.Exec(shell,argv,"");
+    // Terminate the listener after the entire script (including reuse) exits.
+    let stop=Net.TcpConnect(addr);
+    Net.TcpSend(stop,"!");
+    Net.Close(stop);
+    reply.Send(Json.Stringify(result));
+}
+
+fn main(){
+    let args=os.args();
+    Assert(args.Len()==2);
+    let listener=Net.TcpListen("127.0.0.1:0");
+    let address=Net.LocalAddr(listener);
+    let reply:Channel<string> = Channel.Create(1);
+    let driver=Task.Launch(Drive,args.Get(0),args.Get(1),address,reply);
+    var pending:int64=0;
+    var requests:int32=0;
+    var overlap=false;
+    let first=Bytes.New(1);
+    while(true){
+        let client=Net.TcpAccept(listener);
+        Net.SetTimeout(client,3000);
+        Assert(Net.TcpRecvInto(client,first,0,1)==1);
+        if(first[0]==33){Net.Close(client);break;}
+        // Only count the record type (TLS handshake). No application data.
+        Assert(first[0]==22);
+        requests+=1;
+        if(requests==1){pending=client;}
+        else{
+            if(pending!=0){
+                overlap=Net.PeerAddr(pending)!=Net.PeerAddr(client);
+                Net.Close(pending);pending=0;
+            }
+            Net.Close(client);
+        }
+    }
+    if(pending!=0){Net.Close(pending);}
+    Net.Close(listener);
+    Assert(driver.Join());
+    reply.Close();
+    let result=Json.Parse(reply.Receive());
+    if(Json.AsI64(Json.Get(result,"code"))!=0){
+        Io.Println(Json.AsString(Json.Get(result,"stderr")));
+        os.exit(1);return;
+    }
+    let rows=Json.Parse(Json.AsString(Json.Get(result,"stdout")).Trim());
+    Assert(Json.AsBool(Json.Get(rows,"ok")));
+    Assert(overlap && requests==2);
+    Json.Put(rows,"tlsStarts",Json.FromI64(requests as int64));
+    Json.Put(rows,"overlap",Json.FromBool(overlap));
+    Io.Println(Json.Stringify(rows));
+}

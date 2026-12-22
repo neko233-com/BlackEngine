@@ -1,0 +1,152 @@
+// Animator owns the transition clock. The GLB sampler owns an actor's local
+// pose and palette. The immutable source asset is borrowed on each step.
+import "Animator.wang" as anim;
+import "../../packages/wang-gltf/src/SkinnedAsset.wang" as glb;
+import "../../packages/wang-gltf/src/SkinPose.wang" as skin;
+@Version("1")
+
+// GLB names are optional and need not be unique. A named binding must be
+// unambiguous. Index-based consumers can still play unnamed animations.
+pub fn Clip(asset:glb.Asset,name:string)->int32 {
+    var i:int32=0;
+    var found:int32= -1;
+    while (i<asset.clips.Len()) {
+        if (asset.clips.Get(i).name==name) {
+            if (found>=0) { return -2; }
+            found=i;
+        }
+        i+=1;
+    }
+    return found;
+}
+
+pub fn Node(asset:glb.Asset,name:string)->int32 {
+    var i:int32=0;
+    var found:int32= -1;
+    while (i<asset.nodes.Len()) {
+        if (asset.nodes.Get(i).name==name) {
+            if (found>=0) { return -2; }
+            found=i;
+        }
+        i+=1;
+    }
+    return found;
+}
+
+// Convert the absolute time before differencing. At 120 Hz this advances
+// by 8, 8, 9 ms instead of losing 40 ms per second to truncation.
+fn Millis(tick:int64,rate:int64)->int64 {
+    return (tick/rate)*1000+(tick%rate)*1000/rate;
+}
+
+// GLB timestamps are binary32. Preserve the original millisecond samples
+// when the authored period is indistinguishable from an integral ms (e.g.
+// 0.6f). Otherwise wrap the absolute clip age by the unrounded period.
+// This is a visual sample only. Events and fades stay on the tick clock.
+fn LoopSample(duration:float64,tick:int64,started:int64,rate:int64)->float64 {
+    if (duration<=0.0) { return 0.0; }
+    let rounded=duration*1000.0+0.5;
+    let ms=rounded as int64;
+    let nominal=(ms as float64)*0.001;
+    if (ms>0 && Math.Float32ToBits(duration as float32)==Math.Float32ToBits(nominal as float32)) {
+        let phase=(Millis(tick,rate)-Millis(started,rate))%ms;
+        return (phase as float64)*0.001;
+    }
+    let elapsed=((tick-started) as float64)/(rate as float64);
+    let phase=elapsed-Math.Floor(elapsed/duration)*duration;
+    if (phase<0.0 || phase>=duration) { return 0.0; }
+    return phase;
+}
+
+pub class Player {
+    ok:bool; error:string;
+    ctrl:anim.AnimatorController; clock:anim.AnimatorState;
+    pose:skin.Pose; input:Map<string,int64>;
+    tick:int64; started:int64; rate:int64; seconds:float64; weight:float64;
+    events:int64; eventAge:int64;
+
+    pub fn Reset(asset:glb.Asset,initial:int32)->bool {
+        if (!self.ok || initial<0 || initial>=asset.clips.Len()) { return false; }
+        if (!self.pose.PrepareBlend(asset,initial,0.0,1.0,false)) { return false; }
+        if (!anim.AnimatorPlay(self.clock,self.ctrl,initial as int64,0)) { return false; }
+        if (!self.pose.PublishPrepared(asset)) { return false; }
+        self.tick=0; self.started=0; self.events=0; self.eventAge= -1;
+        self.seconds=0.0; self.weight=1.0;
+        return true;
+    }
+
+    // One call per advancing fixed step. Re-observing a held tick is
+    // idempotent. seconds=-1 loops from the accepted start tick. For an action,
+    // pass the authored visual phase (seconds) and the logic event edge.
+    pub fn Advance(asset:glb.Asset,tick:int64,id:int32,seconds:float64,
+                   fadeTicks:int64,restart:bool,notify:bool)->bool {
+        if (!self.ok || !asset.ok || asset.fingerprint!=self.pose.source || id<0 || id>=asset.clips.Len() || fadeTicks<0 || fadeTicks>60000 ||
+            !(seconds-seconds==0.0) || (seconds<0.0 && seconds!= -1.0)) { return false; }
+        if (tick==self.tick) { return true; }
+        if (tick!=self.tick+1) { return false; }
+        let time=Millis(tick,self.rate);
+        let delta=time-Millis(self.tick,self.rate);
+        let change=restart || self.ctrl.current!=id;
+        var started=self.started;
+        if (change) { started=tick; }
+        var sample=seconds;
+        if (sample<0.0) {
+            sample=LoopSample(asset.clips.Get(id).duration,tick,started,self.rate);
+        }
+        let fade=Millis(tick+fadeTicks,self.rate)-time;
+        var mix=anim.AnimatorNextBlendWeight(self.ctrl,delta);
+        if (change) {
+            mix=1000;
+            if (fade>0) { mix=0; }
+        }
+        let u=(mix as float64)*0.001;
+        let weight=u*u*(3.0-2.0*u);
+        // Validate the *blended* hierarchy and the uploaded numeric range
+        // before committing any clock, event or transition. Interrupted fades
+        // start at the displayed pose and update held only after validation.
+        if (!self.pose.PrepareBlend(asset,id,sample,weight,change)) { return false; }
+        if (change) {
+            if (!anim.AnimatorPlay(self.clock,self.ctrl,id as int64,fade)) { return false; }
+        } else {
+            anim.AnimatorAdvance(self.clock,self.ctrl,delta,self.input);
+            if (self.clock.error!="") { return false; }
+        }
+        if (!self.pose.PublishPrepared(asset)) { return false; }
+        self.seconds=sample; self.weight=weight; self.tick=tick; self.started=started;
+        if (change) { self.eventAge= -1; }
+        if (notify) { self.events+=1; self.eventAge=0; }
+        else if (self.eventAge>=0) { self.eventAge+=1; }
+        return true;
+    }
+}
+
+pub fn TryNew(asset:glb.Asset,initial:int32,rate:int64)->Player {
+    let pose=skin.TryNew(asset);
+    var error=pose.error;
+    if (pose.ok) {
+        if (initial<0 || initial>=asset.clips.Len()) { error="initial animation out of range"; }
+        else if (rate<=0 || rate>1000) { error="expected 1..1000 ticks per second"; }
+        else if (!pose.Sample(asset,initial,0.0,1.0)) { error="invalid initial animation pose"; }
+    }
+    let machine=anim.MachineNew();
+    var i:int32=0;
+    while (pose.ok && error=="" && i<asset.clips.Len()) {
+        let take=asset.clips.Get(i);
+        var name=take.name;
+        if (name=="") { name=ToString(i); }
+        let clip=anim.ClipNew(name);
+        let ms=take.duration*1000.0+0.5;
+        clip.duration_ms=Math.Imax(1,ms as int64);
+        if (anim.MachineAddNode(machine,ToString(i),clip,true)!=i) { error="failed to bind animation "+name; }
+        i+=1;
+    }
+    return new Player {ok:pose.ok && error=="",error:error,
+        ctrl:anim.ControllerNew(machine,initial as int64),clock:anim.AnimatorStateNew(machine),
+        pose:pose,input:Map.New(),tick:0,started:0,rate:rate,seconds:0.0,weight:1.0,events:0,eventAge:-1};
+}
+
+pub fn New(asset:glb.Asset,initial:int32,rate:int64)->Player {
+    let p=TryNew(asset,initial,rate);
+    if (!p.ok) { Panic("SkeletalAnimator "+p.error); }
+    return p;
+}

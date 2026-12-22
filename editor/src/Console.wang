@@ -2,7 +2,11 @@
 // never a destructive write policy. IDs are never reused, even after Clear.
 @Version("1")
 pub class Row { id:int64; text:string; lower:string; level:int64; count:int64; }
+// The ring owns rows. Grouping and filtering only rebuild indexes of
+// references into the same store, even when the search text changes.
+class RowStore { rows:List<Row>; grouped:List<Row>; view:List<Row>; }
 pub class Buffer {
+    store:Rc<RowStore>;
     rows:List<Row>; next:int64; size:int64; total:int64; offset:int64;
     collapse:bool; filter:int64; query:string; editing:bool; used:bool;
     grouped:List<Row>; view:List<Row>; stale:bool; grouped_mode:bool;
@@ -10,10 +14,177 @@ pub class Buffer {
     info:int64; warnings:int64; errors:int64; serial:int64;
     pause_errors:bool; requested:bool; focused:bool; replace:bool;
     choice:int64; index:int64; page:int64; detail:int64; max_detail:int64; copied:int64;
+    pub fn RestoreWindow(offset:int64,page:int64,focused:bool,editing:bool,replace:bool){
+        self.offset=offset;self.page=page;self.focused=focused;
+        self.editing=editing;self.replace=replace;
+    }
+    pub fn Blur(){
+        self.editing=false;self.focused=false;self.replace=false;
+    }
+    pub fn SetQuery(text:string){
+        var q=text.Replace("\r","").Replace("\n","").Replace("\t"," ");
+        if(q.Len()>100){q=q.Substr(0,100);}
+        self.query=q;self.offset=0;self.replace=false;
+    }
+    pub fn Move(key:int64){
+        self.Refresh();
+        let last=self.view.Len()-1;
+        if(last<0){return;}
+        var index=self.index;
+        if(index<0){index=self.offset;}
+        else if(key==38){index+=1;}
+        else if(key==40){index-=1;}
+        else if(key==33){index+=self.page;}
+        else if(key==34){index-=self.page;}
+        if(key==36){index=last;}
+        if(key==35){index=0;}
+        self.Choose(Math.Imax(0,Math.Imin(last,index)));
+    }
+    pub fn DetailScroll(delta:int64){
+        self.detail=Math.Imax(0,Math.Imin(self.max_detail,self.detail+delta));
+    }
+    pub fn Shortcut(key:int64,ctrl:bool,text:string)->bool{
+        if(!self.focused){return false;}
+        if(ctrl && key==70){self.editing=true;self.replace=true;return true;}
+        if(key==27){
+            if(self.editing){self.SetQuery("");self.editing=false;}
+            else{self.Deselect();self.Blur();}
+            return true;
+        }
+        if(self.editing){
+            if(ctrl && key==65){self.replace=true;return true;}
+            if(key==13){self.editing=false;self.replace=false;self.Move(35);return true;}
+            if(key==8 || key==46){
+                if(self.replace || key==46){self.SetQuery("");}
+                else if(self.query.Len()>0){self.SetQuery(self.query.Substr(0,self.query.Len()-1));}
+            }
+            if(key==258 || (ctrl && key==86)){
+                if(self.replace){self.SetQuery(text);}else{self.SetQuery(""+self.query+text);}
+            }
+            return true;
+        }
+        if(key==38 || key==40 || (key>=33 && key<=36)){
+            self.Move(key);return true;
+        }
+        if(key==37 || key==39){
+            if(key==37){self.DetailScroll(-1);}else{self.DetailScroll(1);}
+            return true;
+        }
+        if(key==13){self.Move(13);return true;}
+        return false;
+    }
+    pub fn Focus(search:bool){self.focused=true;self.editing=search;self.replace=false;}
+    pub fn ToggleCollapse(){self.collapse=!self.collapse;self.offset=0;}
+    pub fn TogglePause(){self.pause_errors=!self.pause_errors;self.requested=false;}
+    pub fn Copied(ok:bool){self.copied=-1;if(ok){self.copied=1;}}
+    pub fn DetailLimit(limit:int64){self.max_detail=limit;self.DetailScroll(0);}
+    pub fn PageSize(rows:int64){
+        if(self.page!=rows && self.index>=self.offset+rows){self.offset=self.index-rows+1;}
+        self.page=rows;self.Scroll(0);
+    }
+    fn CountLine(level:int64,delta:int64){
+        if(level==3){self.errors+=delta;}
+        else if(level==2){self.warnings+=delta;}
+        else{self.info+=delta;}
+    }
+    pub fn TakePause()->bool{
+        let pending=self.requested;
+        self.requested=false;
+        return pending;
+    }
+    pub fn Push(line:string){
+        if(line==""){return;}
+        var text=line;
+        if(text.Len()>2048){text=text.Substr(0,2047)+"…";}
+        self.total+=1;self.serial+=1;self.used=true;self.stale=true;
+        let lower=text.ToLower();
+        let level=Severity(lower);
+        if(level==3 && self.pause_errors){self.requested=true;}
+        CountLine(self,level,1);
+        let slot=new Row{id:self.serial,text:text,lower:lower,level:level,count:1};
+        if(self.size<4096){self.rows.Push(slot);self.size+=1;}
+        else{
+            CountLine(self,self.rows.Get(self.next as int32).level,-1);
+            self.rows.Set(self.next as int32,slot);
+        }
+        self.next=(self.next+1)%4096;
+    }
+    pub fn Deselect(){
+        self.choice=0;self.index=-1;self.detail=0;self.max_detail=0;self.copied=0;
+    }
+    pub fn Clear(){
+        self.rows.Clear();self.grouped.Clear();self.view.Clear();self.stale=true;
+        self.next=0;self.size=0;self.total=0;self.offset=0;self.used=true;
+        self.info=0;self.warnings=0;self.errors=0;self.requested=false;Deselect(self);
+    }
+    fn GroupRows(){
+        let seen:Map<string,int32> = Map.New();
+        self.grouped.Clear();
+        var age:int64=0;
+        while(age<self.size){
+            let item=self.store.Get().rows.Get(((self.next+4095-age)%4096) as int32);
+            if(self.collapse && seen.Has(item.text)){
+                let latest=self.grouped.Get(seen.Get(item.text));
+                latest.count+=1;
+                if(item.id==self.choice){self.choice=latest.id;}
+            }else{
+                item.count=1;
+                if(self.collapse){seen.Set(item.text,self.grouped.Len() as int32);}
+                self.grouped.Push(item);
+            }
+            age+=1;
+        }
+        self.grouped_mode=self.collapse;self.stale=false;
+    }
+    pub fn Toggle(level:int64){
+        if(level<1 || level>3){return;}
+        var bit:int64=1;
+        if(level==2){bit=2;}
+        if(level==3){bit=4;}
+        if(Enabled(self,level)){self.mask-=bit;}else{self.mask+=bit;}
+        self.filter=0;self.offset=0;
+    }
+    pub fn Refresh(){
+        let regroup=self.stale || self.grouped_mode!=self.collapse;
+        let changed=self.old_mask!=self.mask || self.old_filter!=self.filter || self.old_query!=self.query;
+        if(!regroup && !changed){return;}
+        var anchor:int64=0;
+        if(changed){self.offset=0;}
+        else if(self.offset>0 && self.offset<self.view.Len()){anchor=self.view.Get(self.offset as int32).id;}
+        if(regroup){GroupRows(self);}
+        self.old_mask=self.mask;self.old_filter=self.filter;self.old_query=self.query;
+        let q=self.query.ToLower();
+        self.view.Clear();self.index=-1;
+        var i:int32=0;
+        while(i<self.grouped.Len()){
+            let r=self.store.Get().grouped.Get(i);
+            if(Enabled(self,r.level) && (self.filter==0 || self.filter==r.level) && (q=="" || r.lower.Contains(q))){
+                if(r.id==self.choice){self.index=self.view.Len() as int64;}
+                if(r.id==anchor){self.offset=self.view.Len() as int64;}
+                self.view.Push(r);
+            }
+            i+=1;
+        }
+        if(self.index<0){Deselect(self);}
+        self.offset=Math.Imax(0,Math.Imin(self.offset,self.view.Len()-1));
+    }
+    pub fn Scroll(delta:int64){
+        Refresh(self);
+        self.offset=Math.Imax(0,Math.Imin(self.view.Len()-self.page,self.offset+delta));
+    }
+    pub fn Choose(index:int64){
+        Refresh(self);
+        if(index<0 || index>=self.view.Len()){return;}
+        self.index=index;self.choice=self.view.Get(index as int32).id;
+        self.detail=0;self.max_detail=0;self.copied=0;
+        if(index<self.offset){self.offset=index;}
+        if(index>=self.offset+self.page){self.offset=index-self.page+1;}
+    }
 }
 pub fn Buffer()->Buffer{
-    return new Buffer{rows:List.New(),next:0,size:0,total:0,offset:0,collapse:true,filter:0,query:"",editing:false,used:false,
-        grouped:List.New(),view:List.New(),stale:true,grouped_mode:true,mask:7,old_mask:7,old_filter:0,old_query:"",
+    let store=Rc.New(new RowStore{rows:List.New(),grouped:List.New(),view:List.New()});
+    return new Buffer{store:store.Clone(),rows:store.Get().rows,next:0,size:0,total:0,offset:0,collapse:true,filter:0,query:"",editing:false,used:false,
+        grouped:store.Get().grouped,view:store.Get().view,stale:true,grouped_mode:true,mask:7,old_mask:7,old_filter:0,old_query:"",
         info:0,warnings:0,errors:0,serial:0,pause_errors:false,requested:false,focused:false,replace:false,
         choice:0,index:-1,page:4,detail:0,max_detail:0,copied:0};
 }
@@ -24,125 +195,37 @@ fn Severity(lower:string)->int64{
     if(s.Contains("warn") || s.Contains("警告")){return 2;}
     return 1;
 }
-fn CountLine(b:Buffer,level:int64,delta:int64){
-    if(level==3){b.errors+=delta;}
-    else if(level==2){b.warnings+=delta;}
-    else{b.info+=delta;}
-}
-pub fn TakePause(b:Buffer)->bool{
-    let pending=b.requested;
-    b.requested=false;
-    return pending;
-}
-pub fn Push(b:Buffer,line:string){
-    if(line==""){return;}
-    var text=line;
-    if(text.Len()>2048){text=text.Substr(0,2047)+"…";}
-    b.total+=1;b.serial+=1;b.used=true;b.stale=true;
-    let lower=text.ToLower();
-    let level=Severity(lower);
-    if(level==3 && b.pause_errors){b.requested=true;}
-    CountLine(b,level,1);
-    let slot=new Row{id:b.serial,text:text,lower:lower,level:level,count:1};
-    if(b.size<4096){b.rows.Push(slot);b.size+=1;}
-    else{
-        CountLine(b,b.rows.Get(b.next as int32).level,-1);
-        b.rows.Set(b.next as int32,slot);
-    }
-    b.next=(b.next+1)%4096;
-}
+fn CountLine(b:Buffer,level:int64,delta:int64){b.CountLine(level,delta);}
+pub fn TakePause(b:Buffer)->bool{return b.TakePause();}
+pub fn Push(b:Buffer,line:string){b.Push(line);}
 pub fn Add(b:Buffer,text:string){
     let lines=text.Split("\n");
     var i:int32=0;
     while(i<lines.Len()){Push(b,lines.Get(i).Trim());i+=1;}
 }
-pub fn Deselect(b:Buffer){
-    b.choice=0;b.index=-1;b.detail=0;b.max_detail=0;b.copied=0;
-}
-pub fn Clear(b:Buffer){
-    b.rows.Clear();b.grouped.Clear();b.view.Clear();b.stale=true;
-    b.next=0;b.size=0;b.total=0;b.offset=0;b.used=true;
-    b.info=0;b.warnings=0;b.errors=0;b.requested=false;Deselect(b);
-}
-fn GroupRows(b:Buffer){
-    let seen:Map<string,int32> = Map.New();
-    b.grouped.Clear();
-    var age:int64=0;
-    while(age<b.size){
-        let item=b.rows.Get(((b.next+4095-age)%4096) as int32);
-        if(b.collapse && seen.Has(item.text)){
-            let latest=b.grouped.Get(seen.Get(item.text));
-            latest.count+=1;
-            if(item.id==b.choice){b.choice=latest.id;}
-        }else{
-            item.count=1;
-            if(b.collapse){seen.Set(item.text,b.grouped.Len() as int32);}
-            b.grouped.Push(item);
-        }
-        age+=1;
-    }
-    b.grouped_mode=b.collapse;b.stale=false;
-}
+pub fn Deselect(b:Buffer){b.Deselect();}
+pub fn Clear(b:Buffer){b.Clear();}
+fn GroupRows(b:Buffer){b.GroupRows();}
 pub fn Enabled(b:Buffer,level:int64)->bool{
     if(level==1){return b.mask%2==1;}
     if(level==2){return b.mask/2%2==1;}
     return b.mask/4%2==1;
 }
-pub fn Toggle(b:Buffer,level:int64){
-    if(level<1 || level>3){return;}
-    var bit:int64=1;
-    if(level==2){bit=2;}
-    if(level==3){bit=4;}
-    if(Enabled(b,level)){b.mask-=bit;}else{b.mask+=bit;}
-    b.filter=0;b.offset=0;
-}
-pub fn Refresh(b:Buffer){
-    let regroup=b.stale || b.grouped_mode!=b.collapse;
-    let changed=b.old_mask!=b.mask || b.old_filter!=b.filter || b.old_query!=b.query;
-    if(!regroup && !changed){return;}
-    var anchor:int64=0;
-    if(changed){b.offset=0;}
-    else if(b.offset>0 && b.offset<b.view.Len()){anchor=b.view.Get(b.offset as int32).id;}
-    if(regroup){GroupRows(b);}
-    b.old_mask=b.mask;b.old_filter=b.filter;b.old_query=b.query;
-    let q=b.query.ToLower();
-    b.view.Clear();b.index=-1;
-    var i:int32=0;
-    while(i<b.grouped.Len()){
-        let r=b.grouped.Get(i);
-        if(Enabled(b,r.level) && (b.filter==0 || b.filter==r.level) && (q=="" || r.lower.Contains(q))){
-            if(r.id==b.choice){b.index=b.view.Len() as int64;}
-            if(r.id==anchor){b.offset=b.view.Len() as int64;}
-            b.view.Push(r);
-        }
-        i+=1;
-    }
-    if(b.index<0){Deselect(b);}
-    b.offset=Math.Imax(0,Math.Imin(b.offset,b.view.Len()-1));
-}
+pub fn Toggle(b:Buffer,level:int64){b.Toggle(level);}
+pub fn Refresh(b:Buffer){b.Refresh();}
 pub fn Row(b:Buffer,age:int64)->Row{
     Refresh(b);
-    return b.grouped.Get(age as int32);
+    return b.store.Get().grouped.Get(age as int32);
 }
 pub fn Visible(b:Buffer,limit:int64)->List<Row>{
     Refresh(b);
     let out:List<Row> = List.New();
     var age=b.offset;
-    while(age<b.view.Len() && out.Len()<limit){out.Push(b.view.Get(age as int32));age+=1;}
+    while(age<b.view.Len() && out.Len()<limit){out.Push(b.store.Get().view.Get(age as int32));age+=1;}
     return out;
 }
-pub fn Scroll(b:Buffer,delta:int64){
-    Refresh(b);
-    b.offset=Math.Imax(0,Math.Imin(b.view.Len()-b.page,b.offset+delta));
-}
-pub fn Choose(b:Buffer,index:int64){
-    Refresh(b);
-    if(index<0 || index>=b.view.Len()){return;}
-    b.index=index;b.choice=b.view.Get(index as int32).id;
-    b.detail=0;b.max_detail=0;b.copied=0;
-    if(index<b.offset){b.offset=index;}
-    if(index>=b.offset+b.page){b.offset=index-b.page+1;}
-}
+pub fn Scroll(b:Buffer,delta:int64){b.Scroll(delta);}
+pub fn Choose(b:Buffer,index:int64){b.Choose(index);}
 pub fn Selected(b:Buffer)->string{
     Refresh(b);
     if(b.index<0){return "";}

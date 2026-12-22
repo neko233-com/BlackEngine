@@ -8,12 +8,11 @@
 - **纯 Wang 流程编排。** live：`copy` 真实读/写文件，`compress` 真实 raw LZ4 封装；
   `strip` 显式 `[blocked]` 拒绝。
 - `[planned]`：真实签名、web/wasm 打包、平台 SDK 调用尚未接线。
-- `[blocked]`：strip（本车道无 PE/ELF 符号/调试信息写入器）、Android APK/NDK、
+- `[blocked]`：strip（当前缺少 PE/ELF 符号/调试信息写入器）、Android APK/NDK、
   iOS Xcode codesign；显式报错，不静默降级、不做假比例收缩。
 - 无全局可变状态：顶层只有不可变字面量；所有状态经参数/返回值传递（AOT 安全）。
 - 无墙钟、无随机源。live 字节数 = 真实文件长度 / 封装长度；dry-run 用确定性内存估算，不触碰磁盘。
-- 只读参考：`src/tools/Distribution.wang`、`tools/be.ps1`、`scripts/pack.ps1` 未修改；
-  未接入 `main.wang` / CLI；未改 `docs/interface-lock.md`（本车道只新增 API，不改既有签名）。
+- 此处的 `strip` 指 PE/ELF 符号剥离。工程的 [Player 模块裁切](player-modules.md) 根据模块依赖图选择玩法源码，独立于该处理器。
 
 ## 数据流
 
@@ -99,7 +98,7 @@ SrpReportText(report) / SrpManifestText(report) -> string    // 确定性序列�
 |---|---|---|---|---|---|
 | `windows` | true | true | copy/compress/prune/rename/manifest；strip `[blocked]` | false | x64 native package 可落盘；真实 Authenticode `[planned]`；PE 符号/调试剥离 `[blocked]` |
 | `linux` | true | true | copy/compress/prune/rename/manifest；strip `[blocked]` | false | x64 native package 可落盘；签名 `[planned]`；ELF 符号/调试剥离 `[blocked]` |
-| `android` | true | false | 同上（strip `[blocked]`） | false | `[blocked]` 需 Android SDK + NDK，本车道未接线 |
+| `android` | true | false | 同上（strip `[blocked]`） | false | `[blocked]` 需 Android SDK + NDK，当前未接线 |
 | `ios` | true | false | 同上（strip `[blocked]`） | false | `[blocked]` 需 Xcode/codesign，本车道未接线 |
 | `web` | true | false | 同上（strip `[blocked]`） | false | `[planned]` wasm bundle 打包未接线 |
 | 其它 | false | false | 全部不可用 | false | 直接报 `unsupported platform` |
@@ -142,7 +141,7 @@ params:
 ## 确定性 / 落盘规则
 
 - 同一 `BuildContext` + `SrpPipeline` 双跑：`SrpReportText` 与 `SrpManifestText` 同字节
-  （测试 `same_context_twice_yields_identical_report_bytes`、`RepeatedLiveRunYieldsIdenticalReportBytes`）。
+  （测试 `SameContextTwiceYieldsIdenticalReportBytes`、`RepeatedLiveRunYieldsIdenticalReportBytes`）。
   报告/清单不写墙钟、不写随机值；live 路径来自 ctx 与步骤参数，重复执行稳定。
 - `dry_run=true`：不读不写磁盘；`wrote=false`、`output_file=""`，测试用 `fs.exists` 断言文件不存在。
 - live 且平台 `can_package=true`：所有产物落 `ctx.output`——压缩产物写 `BE-LZ4-1` 封装字节，
@@ -151,9 +150,22 @@ params:
 - 字节统计：`bytes_in` 是输入桩的确定性估算；`bytes_out` 是结束时全部产物字节和；
   `StepResult.bytes_before/after` 记录每步变化。
 
-## 验证（本车道，未跑全量）
+## 增量复验与历史结果
 
-编译器：`/home/user/Projects/wang/target/release/wang`
+在仓库根目录运行。`Get-Wang` 默认从兄弟仓库的 `target/release` 选择宿主机 Release 编译器。只运行本模块和直接关联的落盘测试。
+
+```powershell
+. ./scripts/guard.ps1
+$w = Get-Wang
+Invoke-BeProcess $w @('check','src/tools/Srp.wang') 90 -SlotWaitSeconds 30
+foreach ($file in 'tests/Srp.test.wang','tests/SrpLive.test.wang') {
+    $case = @('test',$file,'--strict','-j','1')
+    Invoke-BeProcess $w $case 90 -SlotWaitSeconds 30
+    Invoke-BeProcess $w ($case + '--native') 90 -SlotWaitSeconds 30
+}
+```
+
+以下是 [2026-12-20 第三批记录](verification-audit.md) 对应提交 `5b0da4d` 的历史结果。本轮文档合并未用当前 Release 重跑。
 
 ```
 wang check src/tools/Srp.wang
@@ -175,7 +187,7 @@ wang test tests/SrpLive.test.wang --native --quiet
 覆盖：解析往返、依赖顺序、循环/未知依赖拒绝、禁用步骤跳过、dry-run 不读不写、
 失败不静默、双跑报告/清单字节一致、平台 capability、全处理器 if 链、live 真实 copy +
 LZ4 封装落盘与解压回原文、缺失源/目录源/路径逃逸显式拒绝、strip 显式 `[blocked]`、
-live 清单落盘 + sign 阻塞。未跑 `be test` 全量（整合者负责）。
+live 清单落盘 + sign 阻塞。
 
 ## 接线状态
 
@@ -183,4 +195,4 @@ live 清单落盘 + sign 阻塞。未跑 `be test` 全量（整合者负责）�
   live 真实 copy 读写 / 真实 raw LZ4 `BE-LZ4-1` 封装与产物落盘。
 - `[planned]` 真实签名、web wasm 打包、平台 SDK 调用。
 - `[blocked]` strip（PE/ELF 符号/调试剥离写入器）、Android NDK、iOS Xcode 工具链。
-- 未接入 `tools/be.ps1` / `scripts/pack.ps1` / `src/main.wang`；本车道未做 git 写操作。
+- 未接入 `tools/be.ps1` / `scripts/pack.ps1` / `src/main.wang`。

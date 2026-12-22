@@ -1,0 +1,350 @@
+// Original pelagic ray for Tidal Garden. Work in renderer
+// coordinates (+Z forward) and reflect only at the PMX/VMD wire boundary.
+import binary;
+@Version("1")
+
+let PI:float64=3.141592653589793;
+
+fn Ease(t:float64)->float64{
+    let v=Math.Max(0.0,Math.Min(1.0,t));
+    return v*v*(3.0-2.0*v);
+}
+
+class Point {
+    x:float64;y:float64;z:float64;
+    nx:float64;ny:float64;nz:float64;
+    first:int32;second:int32;weight:float64;
+
+    fn Add(x:float64,y:float64,z:float64){
+        self.nx+=x;self.ny+=y;self.nz+=z;
+    }
+    // Consecutive tapered BDEF2 bands. Adjacent bands meet at the same
+    // fully weighted joint, including the shoulder and caudal peduncle.
+    fn Band(start:int32,along:float64){
+        let u=Math.Min(3.999999,Math.Max(0.0,along));
+        let i=Math.Floor(u) as int32;
+        self.second=start+i;
+        if(i>0){self.first=self.second-1;}
+        self.weight=1.0-Ease(u-(i as float64));
+    }
+}
+
+class Paint {
+    name:string;r:float64;g:float64;b:float64;faces:List<int32>;
+    fn Push(a:int32,b:int32,c:int32){
+        // One reflection changes the handedness of the face.
+        self.faces.Push(a);self.faces.Push(c);self.faces.Push(b);
+    }
+}
+
+class Shape {
+    points:List<Point>;paints:List<Paint>;
+    fn Material(name:string,r:float64,g:float64,b:float64){
+        self.paints.Push(new Paint{name:name,r:r,g:g,b:b,faces:List.New()});
+    }
+    fn Add(x:float64,y:float64,z:float64,rig:int32,along:float64){
+        let p=new Point{x:x,y:y,z:z,nx:0.0,ny:0.0,nz:0.0,first:0,second:0,weight:1.0};
+        if(rig==1 || rig==5 || rig==9){p.Band(rig,along);}
+        if(rig==13 || rig==14){p.second=rig;p.weight=1.0-Ease(along);}
+        self.points.Push(p);
+    }
+    fn Face(mat:int32,a:int32,b:int32,c:int32){
+        if(a==b || b==c || c==a){return;}
+        let p=self.points.Get(a);let q=self.points.Get(b);let r=self.points.Get(c);
+        let x=q.x-p.x;let y=q.y-p.y;let z=q.z-p.z;
+        let u=r.x-p.x;let v=r.y-p.y;let w=r.z-p.z;
+        let nx=y*w-z*v;let ny=z*u-x*w;let nz=x*v-y*u;
+        // Area-weighted smooth normals also cross the dorsal/ventral seam.
+        p.Add(nx,ny,nz);q.Add(nx,ny,nz);r.Add(nx,ny,nz);
+        self.paints.Get(mat).Push(a,b,c);
+    }
+    // Every stroke is a closed stack of rings with one vertex at each pole.
+    fn Join(prev:int32,next:int32,n:int32,row:int32,last:int32,top:int32,under:int32,flip:bool){
+        if(row==0){return;}
+        var j:int32=0;
+        while(j<n){
+            var mat=top;
+            if(j>=n/2){mat=under;}
+            let k=(j+1)%n;
+            var a=prev+j;var b=prev+k;var c=next+k;var d=next+j;
+            if(row==1){a=prev;b=prev;}
+            if(row==last){c=next;d=next;}
+            if(flip){self.Face(mat,a,c,d);self.Face(mat,a,b,c);}
+            else{self.Face(mat,a,d,c);self.Face(mat,a,c,b);}
+            j+=1;
+        }
+    }
+
+    // A continuous airfoil from tip to tip. Round the central trunk, draw
+    // the leading edge back and let the trailing edge scallop into the tail.
+    fn Disc(rows:int32,n:int32){
+        var prev:int32=0;var i:int32=0;
+        while(i<=rows){
+            let next=self.points.Len();
+            let x=6.0*(i as float64)/(rows as float64)-3.0;
+            let span=Math.Abs(x);let t=span/3.0;
+            let root=Math.Exp(0.0-3.0*x*x);
+            let sweep=Math.Sin(PI*t);
+            let mid=0.27-0.59*t+0.15*sweep-0.33*root;
+            let chord=(1.0-t)*(1.16+0.24*root+0.14*sweep);
+            let arch=0.075*Math.Sin(2.0*PI*t)-0.063*sweep+0.11*t*t*t*t;
+            let thick=0.064*(1.0-t)+0.233*root;
+            var rig:int32=1;
+            if(x>0.0){rig=5;}
+            var count=n;
+            if(i==0 || i==rows){count=1;}
+            var j:int32=0;
+            while(j<count){
+                let a=2.0*PI*(j as float64)/(n as float64);
+                let s=Math.Sin(a);let c=Math.Cos(a);
+                let y=arch+thick*s*(1.0+0.17*c)+0.056*root*s*s+0.042*sweep*c;
+                self.Add(x,y,mid+chord*c,rig,(span-0.58)/0.60);
+                j+=1;
+            }
+            self.Join(prev,next,n,i,rows,0,1,false);
+            prev=next;i+=1;
+        }
+    }
+
+    // A long, independently articulated whip and the short swept dorsal keel.
+    fn Tail(rows:int32,n:int32,keel:bool){
+        var prev:int32=0;var i:int32=0;
+        while(i<=rows){
+            let next=self.points.Len();
+            let t=(i as float64)/(rows as float64);
+            let root=1.0-t;
+            let cap=Ease(t*16.0)*Ease(root*16.0);
+            let radius=(0.013+0.031*root+0.128*root*root*root*root*root)*cap;
+            var x=0.103*Math.Sin(2.0*PI*t)*t;
+            var y=0.013+0.055*t*Math.Sin(PI*t);
+            var z=0.0-0.935-2.465*t;
+            var rx=radius;var ry=radius*0.79;
+            if(keel){
+                x=0.0;z=0.0-0.76-0.68*t;
+                let fin=Math.Sin(PI*t);
+                // Sink the whole base into the tail, even at the trailing edge.
+                rx=0.050*fin;ry=0.220*fin*t;
+                y=0.071+0.213*fin*t;
+            }
+            var count=n;
+            if(i==0 || i==rows){count=1;}
+            var j:int32=0;
+            while(j<count){
+                let a=2.0*PI*(j as float64)/(n as float64);
+                self.Add(x+rx*Math.Cos(a),y+ry*Math.Sin(a),z,9,(0.0-z-1.14)/0.56);
+                j+=1;
+            }
+            self.Join(prev,next,n,i,rows,2,2,false);
+            prev=next;i+=1;
+        }
+    }
+
+    // Fold the paired feeding fins up and out from the sides of the mouth.
+    fn Horn(side:float64,rows:int32,n:int32){
+        var rig:int32=13;
+        if(side>0.0){rig=14;}
+        var prev:int32=0;var i:int32=0;
+        while(i<=rows){
+            let next=self.points.Len();
+            let t=(i as float64)/(rows as float64);
+            let width=(0.156-0.113*t)*Math.Sqrt(Math.Sin(PI*t));
+            let x=side*(0.341+0.106*t+0.056*Math.Sin(PI*t));
+            let z=0.90+0.57*t;
+            let y=0.048+0.173*t*t-0.055*Math.Sin(PI*t);
+            var count=n;
+            if(i==0 || i==rows){count=1;}
+            var j:int32=0;
+            while(j<count){
+                let a=2.0*PI*(j as float64)/(n as float64);
+                let u=Math.Cos(a);
+                self.Add(x+width*u,y+width*(0.44*Math.Sin(a)+0.57*u*u+0.27*side*u),z,rig,(t-0.25)/0.54);
+                j+=1;
+            }
+            self.Join(prev,next,n,i,rows,2,1,true);
+            prev=next;i+=1;
+        }
+    }
+
+    // Eye layers face both forward and upwards. Local X is tangent to the
+    // orbit and local Z follows its normal, mirrored for the opposite side.
+    fn Oval(mat:int32,side:float64,x:float64,y:float64,z:float64,
+            rx:float64,ry:float64,rz:float64,rows:int32,n:int32){
+        var prev:int32=0;var i:int32=0;
+        while(i<=rows){
+            let next=self.points.Len();
+            let t=PI*(i as float64)/(rows as float64);
+            let w=0.0-rz*Math.Cos(t);
+            var count=n;
+            if(i==0 || i==rows){count=1;}
+            var j:int32=0;
+            while(j<count){
+                let a=2.0*PI*(j as float64)/(n as float64);
+                let u=rx*Math.Cos(a)*Math.Sin(t);let v=ry*Math.Sin(a)*Math.Sin(t);
+                if(side==0.0){self.Add(x+u,y+v,z+w,0,0.0);}
+                else{
+                    self.Add(x+0.70710678*u+0.5*side*(w-v),y+0.70710678*(v+w),
+                             z-0.70710678*side*u+0.5*(w-v),0,0.0);
+                }
+                j+=1;
+            }
+            self.Join(prev,next,n,i,rows,mat,mat,true);
+            prev=next;i+=1;
+        }
+    }
+    fn Eye(s:float64,n:int32){
+        self.Oval(2,0.0,s*0.489,0.137,0.926,0.148,0.090,0.182,n/2,n);
+        self.Oval(3,s,s*0.525,0.184,0.984,0.115,0.092,0.066,n/2,n);
+        self.Oval(4,s,s*0.545,0.212,1.004,0.088,0.073,0.043,n/2,n);
+        self.Oval(3,s,s*0.556,0.228,1.015,0.046,0.055,0.032,n/2,n);
+        self.Oval(5,s,s*0.550,0.263,1.037,0.017,0.017,0.014,n/2,n);
+    }
+}
+
+fn Name(id:int32)->string{
+    if(id==0){return "Body";}
+    if(id<5){return "WingL"+ToString(id);}
+    if(id<9){return "WingR"+ToString(id-4);}
+    if(id<13){return "Tail"+ToString(id-8);}
+    if(id==13){return "HornL";}
+    return "HornR";
+}
+
+class Stream {
+    data:bytes;at:int32;
+    fn Put(n:int32,v:int64){binary.write_le(self.data,self.at,n,v);self.at+=n;}
+    fn Float(v:float64){
+        let bits=Math.Float32ToBits(v as float32);
+        self.Put(4,bits as int64);
+    }
+    fn Fixed(text:string,n:int32){
+        let value=text.AsBytes();
+        Assert(value.Len()<=n && binary.copy(self.data,self.at,value,0,value.Len()));
+        self.at+=n;
+    }
+    fn Text(text:string){
+        self.Put(4,text.Len());
+        if(text!=""){self.Fixed(text,text.Len());}
+    }
+    fn Vertex(p:Point){
+        self.Float(p.x);self.Float(p.y);self.Float(0.0-p.z);
+        let len=Math.Sqrt(p.nx*p.nx+p.ny*p.ny+p.nz*p.nz);
+        Assert(len>0.0);
+        self.Float(p.nx/len);self.Float(p.ny/len);self.Float(0.0-p.nz/len);
+        self.Float(0.5+p.x/6.0);self.Float((1.6-p.z)/4.0);
+        self.Put(1,1);self.Put(1,p.first);self.Put(1,p.second);
+        self.Float(p.weight);self.Float(1.0);
+    }
+    fn Bone(i:int32){
+        var parent:int32=0;
+        var x=0.0;var y=0.0;var z=0.0;
+        if(i==0){parent=255;}
+        else if(i<9){
+            let part=(i-1)%4;
+            if(part!=0){parent=i-1;}
+            x=0.82+0.60*(part as float64);
+            if(i<5){x=0.0-x;}
+        }else if(i<13){
+            if(i>9){parent=i-1;}
+            z=0.0-1.39-0.56*((i-9) as float64);
+        }else{
+            x=0.441;if(i==13){x=0.0-x;}
+            y=0.05;z=1.18;
+        }
+        self.Text(Name(i));self.Text("");
+        self.Float(x);self.Float(y);self.Float(0.0-z);
+        self.Put(1,parent);self.Put(4,0);self.Put(2,26);self.at+=12;
+    }
+    fn Encode(mesh:Shape){
+        self.Put(4,0x20584d50);self.Float(2.0);
+        self.Put(1,8);self.Put(1,1);self.Put(1,0);self.Put(1,2);
+        var i:int32=0;
+        while(i<5){self.Put(1,1);i+=1;}
+        self.Text("TideRay");self.Text("");self.Text("BlackEngine pelagic ray");self.Text("");
+        self.Put(4,mesh.points.Len());
+        i=0;
+        while(i<mesh.points.Len()){self.Vertex(mesh.points.Get(i));i+=1;}
+        let countAt=self.at;self.at+=4;
+        i=0;
+        while(i<mesh.paints.Len()){
+            let faces=mesh.paints.Get(i).faces;
+            var j:int32=0;
+            while(j<faces.Len()){self.Put(2,faces.Get(j));j+=1;}
+            i+=1;
+        }
+        binary.write_le(self.data,countAt,4,(self.at-countAt-4)/2);
+        self.Put(4,1);self.Text("TideRay.png");self.Put(4,mesh.paints.Len());
+        i=0;
+        while(i<mesh.paints.Len()){
+            let m=mesh.paints.Get(i);
+            self.Text(m.name);self.Text("");
+            self.Float(m.r);self.Float(m.g);self.Float(m.b);self.Float(1.0);
+            self.at+=28;self.Put(1,14);self.at+=20;
+            if(i==0){self.Put(1,0);}else{self.Put(1,255);}
+            self.Put(1,255);self.Put(1,0);self.Put(1,1);self.Put(1,0);self.Text("");
+            self.Put(4,m.faces.Len());
+            i+=1;
+        }
+        self.Put(4,15);
+        i=0;
+        while(i<15){self.Bone(i);i+=1;}
+        self.at+=16;
+    }
+    fn Key(id:int32,frame:int32){
+        let phase=2.0*PI*((frame%90) as float64)/90.0;
+        var bob=0.0;var ax=0.0;var ay=0.0;var az=0.0;
+        if(id==0){bob=0.067*Math.Sin(phase);ax=0.038*Math.Cos(phase);}
+        else if(id<9){
+            let segment=((id-1)%4) as float64;
+            az=(0.204+segment*0.030)*Math.Sin(phase+0.70-segment*0.78);
+            if(id<5){az=0.0-az;}
+        }else if(id<13){
+            let segment=(id-9) as float64;
+            ay=(0.104+0.035*segment)*Math.Sin(phase*2.0-segment*0.84);
+        }else{ax=0.095*Math.Sin(phase+1.2);}
+        self.Fixed(Name(id),15);self.Put(4,frame);
+        self.Float(0.0);self.Float(bob);self.Float(0.0);
+        self.Float(0.0-Math.Sin(0.5*ax));self.Float(0.0-Math.Sin(0.5*ay));self.Float(Math.Sin(0.5*az));
+        self.Float(Math.Cos(0.5*(ax+ay+az)));
+        // Diagonal Bezier controls and the standard shifted copies.
+        var off:int32=0;
+        while(off<64){
+            let field=off%16+off/16;
+            if(field<8){self.Put(1,20);}
+            else if(field<16){self.Put(1,107);}
+            else{self.Put(1,0);}
+            off+=1;
+        }
+    }
+}
+
+pub fn Model()->bytes{
+    let mesh=new Shape{points:List.New(),paints:List.New()};
+    mesh.Material("Mantle",1.0,1.0,1.0);
+    mesh.Material("Pearl",0.785,0.953,0.907);
+    mesh.Material("Reef",0.075,0.257,0.339);
+    mesh.Material("Midnight",0.013,0.031,0.082);
+    mesh.Material("Amber",1.0,0.603,0.105);
+    mesh.Material("Glint",1.0,1.0,0.929);
+    mesh.Disc(96,64);
+    mesh.Tail(48,16,false);mesh.Tail(18,14,true);
+    mesh.Horn(0.0-1.0,20,20);mesh.Horn(1.0,20,20);
+    mesh.Eye(0.0-1.0,20);mesh.Eye(1.0,20);
+    let stream=new Stream{data:Bytes.New(800000),at:0};
+    stream.Encode(mesh);
+    return stream.data.Slice(0,stream.at);
+}
+
+pub fn Motion()->bytes{
+    let stream=new Stream{data:Bytes.New(54+15*31*111+20),at:0};
+    stream.Fixed("Vocaloid Motion Data 0002",30);
+    stream.Fixed("TideRay",20);stream.Put(4,15*31);
+    var i:int32=0;
+    while(i<15){
+        var frame:int32=0;
+        while(frame<=90){stream.Key(i,frame);frame+=3;}
+        i+=1;
+    }
+    stream.at+=20;
+    AssertEq(stream.at,stream.data.Len());
+    return stream.data;
+}

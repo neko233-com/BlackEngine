@@ -4,15 +4,356 @@
 import "SplitSteps.wang" as steps;
 @Version("1")
 
-pub class Rect {x:int64;y:int64;w:int64;h:int64;}
+pub class Rect {x:int64;y:int64;w:int64;h:int64;
+    fn SetRect(x:int64,y:int64,w:int64,h:int64){
+        self.x=x;self.y=y;self.w=w;self.h=h;
+    }
+}
 class Node {
     a:int32;b:int32;across:bool;ratio:int64;
     minW:int64;minH:int64;area:Rect;divider:Rect;seen:bool;
+    fn Replace(old:int32,next:int32){
+        if(self.a==old){self.a=next;}else{self.b=next;}
+    }
 }
 class Tab {gid:int32;rank:int32;chosen:bool;}
+// The tree owns the live geometry. Pane and Seam expose the same slots
+// across resizes, without copying rectangles on every layout query.
+class Geometry { nodes:List<Node>; none:Rect; }
 pub class Tree {
+    geometry:Rc<Geometry>;
     nodes:List<Node>;root:int32;ready:bool;none:Rect;
     tools:List<Tab>;limit:int32;
+    fn ResetTools(){
+        self.limit=9;
+        var i:int32=0;
+        while(i<5){
+            let a=self.tools.Get(i);
+            a.gid=0;a.rank=i;a.chosen=i==0;
+            i+=1;
+        }
+    }
+    fn Append(w:int64,h:int64){
+        self.nodes.Push(new Node{a:-1,b:-1,across:false,ratio:50000,minW:w,minH:h,
+            area:Blank(),divider:Blank(),seen:false});
+    }
+    pub fn Copy(src:Tree){
+        self.root=src.root;self.ready=src.ready;self.limit=src.limit;
+        var i:int32=0;
+        while(i<5){
+            let a=self.tools.Get(i);let b=src.tools.Get(i);
+            a.gid=b.gid;a.rank=b.rank;a.chosen=b.chosen;
+            i+=1;
+        }
+        i=0;
+        while(i<17){
+            let a=self.nodes.Get(i);let b=src.nodes.Get(i);
+            a.a=b.a;a.b=b.b;a.across=b.across;a.ratio=b.ratio;
+            a.minW=b.minW;a.minH=b.minH;a.seen=b.seen;
+            Assign(a.area,b.area);Assign(a.divider,b.divider);
+            i+=1;
+        }
+    }
+    pub fn Seed(order:int64,left:int64,right:int64,treeWidth:int64,bottom:int64,w:int64,h:int64){
+        if(order<0 || order>=24 || w<1 || w>65535 || h<1 || h>65535 || left<0 || right<0 ||
+            treeWidth<0 || left>w || right>w || treeWidth>w || bottom<0 || bottom>h){return;}
+        var one:int32=8;var two=Tool(order,0);var three=Tool(order,1);var four=Tool(order,2);
+        if(order%12>=6){one=two;two=three;three=four;four=8;}
+        let dock=w-left-right-treeWidth-10;
+        let first=Width(one,left,right,treeWidth,dock);
+        let middle=Width(two,left,right,treeWidth,dock);
+        let last=Width(three,left,right,treeWidth,dock);
+        ResetTools(self);
+        self.root=5;
+        Link(self,5,one,6,false,Ratio(first,w-4));
+        Link(self,6,two,7,false,Ratio(middle,w-first-6));
+        Link(self,7,three,four,false,Ratio(last,w-first-middle-10));
+        if(order>=12){Link(self,8,1,0,true,Ratio(bottom-56,h-88));}
+        else{Link(self,8,0,1,true,Ratio(bottom-56,h-88));}
+        Arrange(self,0,56,w,h-84);
+    }
+    fn Valid()->bool{
+        if(self.nodes.Len()!=17 || self.tools.Len()!=5 || self.limit<9 || self.limit>13 || self.root<5 || self.root>=self.limit){return false;}
+        var i:int32=0;
+        while(i<17){self.nodes.Get(i).seen=false;i+=1;}
+        if(!Visit(self,self.root)){return false;}
+        i=0;
+        while(i<self.limit){if(!self.nodes.Get(i).seen){return false;}i+=1;}
+        if(self.limit>9){
+            i=1;
+            while(i<5){
+                if(self.nodes.Get(DockId(i)).seen!=(Size(self,i)>0)){return false;}
+                i+=1;
+            }
+        }
+        return true;
+    }
+    pub fn Arrange(x:int64,y:int64,w:int64,h:int64)->bool{
+        self.ready=false;
+        if(w<=0 || w>65535 || h<=0 || h>65535 || x< -1000000000 || x>1000000000 ||
+            y< -1000000000 || y>1000000000 || !Valid(self)){return false;}
+        let root=self.nodes.Get(self.root);
+        if(w<root.minW || h<root.minH){return false;}
+        Place(self,self.root,x,y,w,h);
+        self.ready=true;
+        return true;
+    }
+    fn Detach(split:int32,slot:int32){
+        let n=self.nodes.Get(split);
+        var sibling=n.a;
+        if(sibling==slot){sibling=n.b;}
+        if(split==self.root){self.root=sibling;}
+        else{Replace(self.nodes.Get(Parent(self,split)),split,sibling);}
+    }
+    fn Wrap(split:int32,slot:int32,edge:string){
+        let across=edge=="top" || edge=="bottom";
+        if(edge=="left" || edge=="top"){Link(self,split,slot,self.root,across,25000);}
+        else{Link(self,split,self.root,slot,across,75000);}
+        self.root=split;
+    }
+    pub fn Move(source:string,target:string,edge:string)->bool{
+        let a=Leaf(source);let b=Leaf(target);
+        if(a<0 || a==b || !Valid(self)){return false;}
+        let from=Parent(self,a);
+        if(from<0){return false;}
+        let origin=self.nodes.Get(from);
+        if(target=="Workspace"){
+            if(!Side(edge)){return false;}
+            if(from==self.root && origin.across==(edge=="top" || edge=="bottom") &&
+                (origin.a==a)==(edge=="left" || edge=="top")){return false;}
+            Detach(self,from,a);
+            Wrap(self,from,a,edge);
+            self.ready=false;
+            return true;
+        }
+        if(b<0){return false;}
+        let to=Parent(self,b);
+        if(to<0){return false;}
+        if(edge=="center"){
+            if(from==to){let tmp=origin.a;origin.a=origin.b;origin.b=tmp;}
+            else{Replace(origin,a,b);Replace(self.nodes.Get(to),b,a);}
+        }else{
+            if(!Side(edge)){return false;}
+            let across=edge=="top" || edge=="bottom";
+            var first=a;var last=b;
+            if(edge=="right" || edge=="bottom"){first=b;last=a;}
+            var fraction:int64=50000;
+            if(from==to){
+                if(origin.across==across){
+                    if(origin.a==first){return false;}
+                    fraction=origin.ratio;
+                }
+            }else{
+                Detach(self,from,a);
+                Replace(self.nodes.Get(to),b,from);
+            }
+            Link(self,from,first,last,across,fraction);
+        }
+        self.ready=false;
+        return true;
+    }
+    fn Collapse(slot:int32){
+        let p=Parent(self,slot);
+        let n=self.nodes.Get(p);
+        Detach(self,p,slot);
+        n.a=-1;n.b=-1;
+        let last=self.limit-1;
+        if(p!=last){
+            if(last==self.root){self.root=p;}
+            else{Replace(self.nodes.Get(Parent(self,last)),last,p);}
+            let tail=self.nodes.Get(last);
+            Link(self,p,tail.a,tail.b,tail.across,tail.ratio);
+        }
+        self.limit=last;
+    }
+    pub fn Merge(source:string,target:string,before:string)->bool{
+        let src=Gid(source);let dest=Gid(target);
+        if(src<0 || dest<0 || src==dest || !Valid(self)){return false;}
+        let n=Size(self,src);
+        if(n==0 || Size(self,dest)==0){return false;}
+        let at=Insertion(self,dest,before);
+        if(at<0){return false;}
+        Collapse(self,DockId(src));
+        var i:int32=0;
+        while(i<5){
+            let a=self.tools.Get(i);
+            if(a.gid==src){
+                a.gid=dest;a.rank+=at;
+            }else if(a.gid==dest){
+                if(a.rank>=at){a.rank+=n;}
+                a.chosen=false;
+            }
+            i+=1;
+        }
+        AnchorProject(self);
+        self.ready=false;
+        return true;
+    }
+    fn Relocate(id:int32,dest:int32,at:int32,n:int32){
+        let moved=self.tools.Get(id);
+        let src=moved.gid;let old=moved.rank;
+        var next=old;
+        if(next==n-1){next-=1;}
+        var i:int32=0;
+        while(i<5){
+            let a=self.tools.Get(i);
+            if(i!=id){
+                if(a.gid==src){
+                    if(a.rank>old){a.rank-=1;}
+                    if(moved.chosen){a.chosen=a.rank==next;}
+                }
+                if(a.gid==dest){
+                    if(a.rank>=at){a.rank+=1;}
+                    a.chosen=false;
+                }
+            }
+            i+=1;
+        }
+        moved.gid=dest;moved.rank=at;moved.chosen=true;
+        AnchorProject(self);
+        self.ready=false;
+    }
+    pub fn Transfer(tab:string,target:string,edge:string,before:string)->bool{
+        let id=ToolId(tab);let dest=Leaf(target);
+        if(id<0 || !Valid(self)){return false;}
+        if(target!="Workspace" && (dest<0 || !self.nodes.Get(dest).seen)){return false;}
+        let moved=self.tools.Get(id);
+        let src=moved.gid;let n=Size(self,src);
+        if(edge=="tab"){
+            let g=Gid(target);
+            if(g<0){return false;}
+            var at=Insertion(self,g,before);
+            if(at<0){return false;}
+            if(g==src){
+                if(at>moved.rank){at-=1;}
+                if(at==moved.rank){return false;}
+            }else if(n==1){Collapse(self,DockId(src));}
+            Relocate(self,id,g,at,n);
+            return true;
+        }
+        if(before!="" || !Side(edge)){return false;}
+        if(n==1){return Move(self,Group(src),target,edge);}
+        var free:int32=1;
+        while(free<5 && Size(self,free)>0){free+=1;}
+        if(free>=5 || self.limit>=13){return false;}
+        let split=self.limit;
+        let slot=DockId(free);
+        if(target=="Workspace"){Wrap(self,split,slot,edge);}
+        else{
+            let p=Parent(self,dest);
+            if(p<0){return false;}
+            let across=edge=="top" || edge=="bottom";
+            Replace(self.nodes.Get(p),dest,split);
+            if(edge=="left" || edge=="top"){Link(self,split,slot,dest,across,50000);}
+            else{Link(self,split,dest,slot,across,50000);}
+        }
+        self.limit+=1;
+        Relocate(self,id,free,0,n);
+        return true;
+    }
+    fn ReadTools(text:string)->bool{
+        var i:int32=0;
+        while(i<5){self.tools.Get(i).gid=-1;i+=1;}
+        i=1;
+        var prev:int32=-1;
+        var rank:int32=0;
+        var groups:int32=0;
+        var chosen=false;
+        while(i<11){
+            let g=Digit(text,i);let code=Digit(text,i+1);
+            if(g<0 || g>4 || g<prev || code<0){return false;}
+            if(g!=prev){
+                if(prev>=0 && !chosen){return false;}
+                prev=g;rank=0;chosen=false;groups+=1;
+            }
+            let id=code%5;
+            let a=self.tools.Get(id as int32);
+            if(a.gid>=0 || (chosen && code>=5)){return false;}
+            a.gid=g;a.rank=rank;a.chosen=code>=5;
+            if(a.chosen){chosen=true;}
+            rank+=1;i+=2;
+        }
+        return chosen && groups==self.limit-8 && self.tools.Get(0).gid==0 && Extended(self);
+    }
+    fn Activate(tab:string)->bool{
+        let id=ToolId(tab);
+        if(id<0){return false;}
+        let g=self.tools.Get(id).gid;
+        var i:int32=0;
+        while(i<5){
+            let a=self.tools.Get(i);
+            if(a.gid==g){a.chosen=i==id;}
+            i+=1;
+        }
+        return true;
+    }
+    fn Link(id:int32,a:int32,b:int32,across:bool,fraction:int64){
+        let n=self.nodes.Get(id);
+        n.a=a;n.b=b;n.across=across;n.ratio=fraction;
+    }
+    fn Visit(id:int32)->bool{
+        if(id<0 || id>=17 || (id>=self.limit && id<13)){return false;}
+        let n=self.nodes.Get(id);
+        if(n.seen){return false;}
+        n.seen=true;
+        if(id<5 || id>=13){return true;}
+        if(n.ratio<=0 || n.ratio>=100000 || !Visit(self,n.a) || !Visit(self,n.b)){return false;}
+        let a=self.nodes.Get(n.a);let b=self.nodes.Get(n.b);
+        let g=Gap(id,n.across);
+        if(n.across){
+            n.minW=Math.Imax(a.minW,b.minW);n.minH=a.minH+g+b.minH;
+        }else{
+            n.minW=a.minW+g+b.minW;n.minH=Math.Imax(a.minH,b.minH);
+        }
+        return true;
+    }
+    fn ResizeStep(index:int32,dx:int64,dy:int64,snap:bool)->bool{
+        if(!self.ready || index<0 || index>=self.limit-5){return false;}
+        let id=index+5;
+        let n=self.nodes.Get(id);
+        let a=self.nodes.Get(n.a);let b=self.nodes.Get(n.b);
+        var before=a.area.w;var total=before+b.area.w;var delta=dx;
+        var lo=a.minW;var hi=b.minW;
+        if(n.across){
+            before=a.area.h;total=before+b.area.h;delta=dy;
+            lo=a.minH;hi=b.minH;
+        }
+        if(delta==0){return false;}
+        var requested=before+Math.Imax(-65535,Math.Imin(65535,delta));
+        if(snap){requested=steps.Snap(requested,total);}
+        let next=Math.Imax(lo,Math.Imin(total-hi,requested));
+        if(next==before){return false;}
+        n.ratio=Ratio(next,total);
+        // Store the exact share so a wider viewport cannot amplify pixel rounding.
+        if(snap && next==requested){n.ratio=steps.Snap(n.ratio,100000);}
+        Place(self,id,n.area.x,n.area.y,n.area.w,n.area.h);
+        return true;
+    }
+    fn Balance(index:int32)->bool{
+        if(!self.ready || index<0 || index>=self.limit-5){return false;}
+        let id=index+5;
+        let n=self.nodes.Get(id);
+        if(n.ratio==50000){return false;}
+        n.ratio=50000;
+        Place(self,id,n.area.x,n.area.y,n.area.w,n.area.h);
+        return true;
+    }
+    fn AnchorProject(){
+        let g=self.tools.Get(0).gid;
+        if(g==0){return;}
+        let id=DockId(g);
+        var i:int32=0;
+        while(i<5){
+            let a=self.tools.Get(i);
+            a.gid=SwapId(a.gid,0,g);
+            i+=1;
+        }
+        while(i<self.limit){
+            let n=self.nodes.Get(i);
+            n.a=SwapId(n.a,3,id);n.b=SwapId(n.b,3,id);
+            i+=1;
+        }
+    }
 }
 pub fn Group(i:int32)->string{
     if(i==0){return "Dock";}
@@ -84,18 +425,7 @@ pub fn Active(t:Tree,groupName:string)->string{
     }
     return "";
 }
-pub fn Activate(t:Tree,tab:string)->bool{
-    let id=ToolId(tab);
-    if(id<0){return false;}
-    let g=t.tools.Get(id).gid;
-    var i:int32=0;
-    while(i<5){
-        let a=t.tools.Get(i);
-        if(a.gid==g){a.chosen=i==id;}
-        i+=1;
-    }
-    return true;
-}
+pub fn Activate(t:Tree,tab:string)->bool{return t.Activate(tab);}
 pub fn Extended(t:Tree)->bool{
     if(t.limit!=9){return true;}
     var i:int32=0;
@@ -105,26 +435,14 @@ pub fn Extended(t:Tree)->bool{
     }
     return false;
 }
-fn ResetTools(t:Tree){
-    t.limit=9;
-    var i:int32=0;
-    while(i<5){
-        let a=t.tools.Get(i);
-        a.gid=0;a.rank=i;a.chosen=i==0;
-        i+=1;
-    }
-}
+fn ResetTools(t:Tree){t.ResetTools();}
 fn Blank()->Rect{return new Rect{x:0,y:0,w:0,h:0};}
-fn SetRect(r:Rect,x:int64,y:int64,w:int64,h:int64){
-    r.x=x;r.y=y;r.w=w;r.h=h;
-}
+fn SetRect(r:Rect,x:int64,y:int64,w:int64,h:int64){r.SetRect(x,y,w,h);}
 fn Assign(dst:Rect,src:Rect){SetRect(dst,src.x,src.y,src.w,src.h);}
-fn Append(t:Tree,w:int64,h:int64){
-    t.nodes.Push(new Node{a:-1,b:-1,across:false,ratio:50000,minW:w,minH:h,
-        area:Blank(),divider:Blank(),seen:false});
-}
+fn Append(t:Tree,w:int64,h:int64){t.Append(w,h);}
 fn Allocate()->Tree{
-    let t=new Tree{nodes:List.New(),root:5,ready:false,none:Blank(),tools:List.New(),limit:9};
+    let geometry=new Geometry{nodes:List.New(),none:Blank()};
+    let t=new Tree{geometry:Rc.New(geometry),nodes:geometry.nodes,root:5,ready:false,none:geometry.none,tools:List.New(),limit:9};
     Append(t,552,250);Append(t,552,250);Append(t,194,210);
     Append(t,236,210);Append(t,320,300);
     while(t.nodes.Len()<13){Append(t,0,0);}
@@ -149,33 +467,17 @@ fn Leaf(name:string)->int32{
 }
 pub fn Pane(t:Tree,name:string)->Rect{
     let id=Leaf(name);
-    if(!t.ready || id<0 || !t.nodes.Get(id).seen){return t.none;}
-    return t.nodes.Get(id).area;
+    if(!t.ready || id<0 || !t.nodes.Get(id).seen){return t.geometry.Get().none;}
+    return t.geometry.Get().nodes.Get(id).area;
 }
 pub fn Seam(t:Tree,index:int32)->Rect{
-    if(!t.ready || index<0 || index>=t.limit-5){return t.none;}
-    return t.nodes.Get(index+5).divider;
+    if(!t.ready || index<0 || index>=t.limit-5){return t.geometry.Get().none;}
+    return t.geometry.Get().nodes.Get(index+5).divider;
 }
 pub fn Horizontal(t:Tree,index:int32)->bool{
     return index>=0 && index<t.limit-5 && t.nodes.Get(index+5).across;
 }
-pub fn Copy(dst:Tree,src:Tree){
-    dst.root=src.root;dst.ready=src.ready;dst.limit=src.limit;
-    var i:int32=0;
-    while(i<5){
-        let a=dst.tools.Get(i);let b=src.tools.Get(i);
-        a.gid=b.gid;a.rank=b.rank;a.chosen=b.chosen;
-        i+=1;
-    }
-    i=0;
-    while(i<17){
-        let a=dst.nodes.Get(i);let b=src.nodes.Get(i);
-        a.a=b.a;a.b=b.b;a.across=b.across;a.ratio=b.ratio;
-        a.minW=b.minW;a.minH=b.minH;a.seen=b.seen;
-        Assign(a.area,b.area);Assign(a.divider,b.divider);
-        i+=1;
-    }
-}
+pub fn Copy(dst:Tree,src:Tree){dst.Copy(src);}
 fn Gap(id:int32,across:bool)->int64{
     // The middle vertical seam of the legacy layout is two client pixels.
     if(id==6 && !across){return 2;}
@@ -185,10 +487,7 @@ fn Ratio(pixels:int64,total:int64)->int64{
     if(total<=0){return 50000;}
     return Math.Imax(1,Math.Imin(99999,(pixels*100000+total/2)/total));
 }
-fn Link(t:Tree,id:int32,a:int32,b:int32,across:bool,fraction:int64){
-    let n=t.nodes.Get(id);
-    n.a=a;n.b=b;n.across=across;n.ratio=fraction;
-}
+fn Link(t:Tree,id:int32,a:int32,b:int32,across:bool,fraction:int64){t.Link(id,a,b,across,fraction);}
 // The same six tool permutations as BEL5. Slot 8 is the view pair.
 fn Tool(order:int64,index:int32)->int32{
     let n=order%6;
@@ -213,59 +512,12 @@ fn Width(id:int32,left:int64,right:int64,treeWidth:int64,dock:int64)->int64{
     return right;
 }
 // w/h include the editor's header and status bar. bottom is a client y.
-pub fn Seed(t:Tree,order:int64,left:int64,right:int64,treeWidth:int64,bottom:int64,w:int64,h:int64){
-    if(order<0 || order>=24 || w<1 || w>65535 || h<1 || h>65535 || left<0 || right<0 ||
-        treeWidth<0 || left>w || right>w || treeWidth>w || bottom<0 || bottom>h){return;}
-    var one:int32=8;var two=Tool(order,0);var three=Tool(order,1);var four=Tool(order,2);
-    if(order%12>=6){one=two;two=three;three=four;four=8;}
-    let dock=w-left-right-treeWidth-10;
-    let first=Width(one,left,right,treeWidth,dock);
-    let middle=Width(two,left,right,treeWidth,dock);
-    let last=Width(three,left,right,treeWidth,dock);
-    ResetTools(t);
-    t.root=5;
-    Link(t,5,one,6,false,Ratio(first,w-4));
-    Link(t,6,two,7,false,Ratio(middle,w-first-6));
-    Link(t,7,three,four,false,Ratio(last,w-first-middle-10));
-    if(order>=12){Link(t,8,1,0,true,Ratio(bottom-56,h-88));}
-    else{Link(t,8,0,1,true,Ratio(bottom-56,h-88));}
-    Arrange(t,0,56,w,h-84);
-}
+pub fn Seed(t:Tree,order:int64,left:int64,right:int64,treeWidth:int64,bottom:int64,w:int64,h:int64){t.Seed(order,left,right,treeWidth,bottom,w,h);}
 
 // Reject duplicate children, cycles, missing nodes and out-of-range edges
 // before visiting any geometry. Compute minimum extents bottom-up.
-fn Visit(t:Tree,id:int32)->bool{
-    if(id<0 || id>=17 || (id>=t.limit && id<13)){return false;}
-    let n=t.nodes.Get(id);
-    if(n.seen){return false;}
-    n.seen=true;
-    if(id<5 || id>=13){return true;}
-    if(n.ratio<=0 || n.ratio>=100000 || !Visit(t,n.a) || !Visit(t,n.b)){return false;}
-    let a=t.nodes.Get(n.a);let b=t.nodes.Get(n.b);
-    let g=Gap(id,n.across);
-    if(n.across){
-        n.minW=Math.Imax(a.minW,b.minW);n.minH=a.minH+g+b.minH;
-    }else{
-        n.minW=a.minW+g+b.minW;n.minH=Math.Imax(a.minH,b.minH);
-    }
-    return true;
-}
-fn Valid(t:Tree)->bool{
-    if(t.nodes.Len()!=17 || t.tools.Len()!=5 || t.limit<9 || t.limit>13 || t.root<5 || t.root>=t.limit){return false;}
-    var i:int32=0;
-    while(i<17){t.nodes.Get(i).seen=false;i+=1;}
-    if(!Visit(t,t.root)){return false;}
-    i=0;
-    while(i<t.limit){if(!t.nodes.Get(i).seen){return false;}i+=1;}
-    if(t.limit>9){
-        i=1;
-        while(i<5){
-            if(t.nodes.Get(DockId(i)).seen!=(Size(t,i)>0)){return false;}
-            i+=1;
-        }
-    }
-    return true;
-}
+fn Visit(t:Tree,id:int32)->bool{return t.Visit(id);}
+fn Valid(t:Tree)->bool{return t.Valid();}
 fn Divide(total:int64,fraction:int64,lo:int64,hi:int64)->int64{
     return Math.Imax(lo,Math.Imin(total-hi,(total*fraction+50000)/100000));
 }
@@ -287,16 +539,7 @@ fn Place(t:Tree,id:int32,x:int64,y:int64,w:int64,h:int64){
         Place(t,n.b,x+first+g,y,w-first-g,h);
     }
 }
-pub fn Arrange(t:Tree,x:int64,y:int64,w:int64,h:int64)->bool{
-    t.ready=false;
-    if(w<=0 || w>65535 || h<=0 || h>65535 || x< -1000000000 || x>1000000000 ||
-        y< -1000000000 || y>1000000000 || !Valid(t)){return false;}
-    let root=t.nodes.Get(t.root);
-    if(w<root.minW || h<root.minH){return false;}
-    Place(t,t.root,x,y,w,h);
-    t.ready=true;
-    return true;
-}
+pub fn Arrange(t:Tree,x:int64,y:int64,w:int64,h:int64)->bool{return t.Arrange(x,y,w,h);}
 fn AxisPixels(t:Tree,index:int32,leading:bool)->int64{
     if(!t.ready || index<0 || index>=t.limit-5){return 0;}
     let n=t.nodes.Get(index+5);
@@ -311,39 +554,10 @@ pub fn TrailingPixels(t:Tree,index:int32)->int64{return AxisPixels(t,index,false
 pub fn Resize(t:Tree,index:int32,dx:int64,dy:int64)->bool{
     return ResizeStep(t,index,dx,dy,false);
 }
-pub fn ResizeStep(t:Tree,index:int32,dx:int64,dy:int64,snap:bool)->bool{
-    if(!t.ready || index<0 || index>=t.limit-5){return false;}
-    let id=index+5;
-    let n=t.nodes.Get(id);
-    let a=t.nodes.Get(n.a);let b=t.nodes.Get(n.b);
-    var before=a.area.w;var total=before+b.area.w;var delta=dx;
-    var lo=a.minW;var hi=b.minW;
-    if(n.across){
-        before=a.area.h;total=before+b.area.h;delta=dy;
-        lo=a.minH;hi=b.minH;
-    }
-    if(delta==0){return false;}
-    var requested=before+Math.Imax(-65535,Math.Imin(65535,delta));
-    if(snap){requested=steps.Snap(requested,total);}
-    let next=Math.Imax(lo,Math.Imin(total-hi,requested));
-    if(next==before){return false;}
-    n.ratio=Ratio(next,total);
-    // Store the exact share so a wider viewport cannot amplify pixel rounding.
-    if(snap && next==requested){n.ratio=steps.Snap(n.ratio,100000);}
-    Place(t,id,n.area.x,n.area.y,n.area.w,n.area.h);
-    return true;
-}
+pub fn ResizeStep(t:Tree,index:int32,dx:int64,dy:int64,snap:bool)->bool{return t.ResizeStep(index,dx,dy,snap);}
 // Reset a local split independently of sibling and descendant requests.
 // Store the equal share even when a minimum prevents equal pixels today.
-pub fn Balance(t:Tree,index:int32)->bool{
-    if(!t.ready || index<0 || index>=t.limit-5){return false;}
-    let id=index+5;
-    let n=t.nodes.Get(id);
-    if(n.ratio==50000){return false;}
-    n.ratio=50000;
-    Place(t,id,n.area.x,n.area.y,n.area.w,n.area.h);
-    return true;
-}
+pub fn Balance(t:Tree,index:int32)->bool{return t.Balance(index);}
 fn Parent(t:Tree,id:int32)->int32{
     var i:int32=5;
     while(i<t.limit){
@@ -353,88 +567,22 @@ fn Parent(t:Tree,id:int32)->int32{
     }
     return -1;
 }
-fn Replace(n:Node,old:int32,next:int32){
-    if(n.a==old){n.a=next;}else{n.b=next;}
-}
+fn Replace(n:Node,old:int32,next:int32){n.Replace(old,next);}
 fn Side(edge:string)->bool{
     return edge=="left" || edge=="right" || edge=="top" || edge=="bottom";
 }
 // The sibling keeps its subtree. The caller reuses or retires the split.
-fn Detach(t:Tree,split:int32,slot:int32){
-    let n=t.nodes.Get(split);
-    var sibling=n.a;
-    if(sibling==slot){sibling=n.b;}
-    if(split==t.root){t.root=sibling;}
-    else{Replace(t.nodes.Get(Parent(t,split)),split,sibling);}
-}
+fn Detach(t:Tree,split:int32,slot:int32){t.Detach(split,slot);}
 // A workspace edge wraps every remaining pane. Store a quarter of the usable
 // extent and let arrange enforce the minimum on each side at the current size.
-fn Wrap(t:Tree,split:int32,slot:int32,edge:string){
-    let across=edge=="top" || edge=="bottom";
-    if(edge=="left" || edge=="top"){Link(t,split,slot,t.root,across,25000);}
-    else{Link(t,split,t.root,slot,across,75000);}
-    t.root=split;
-}
+fn Wrap(t:Tree,split:int32,slot:int32,edge:string){t.Wrap(split,slot,edge);}
 // Reuse the source split at its new location. Unrelated ratios are retained.
 // A move changes the topology only; the caller chooses the new bounds.
-pub fn Move(t:Tree,source:string,target:string,edge:string)->bool{
-    let a=Leaf(source);let b=Leaf(target);
-    if(a<0 || a==b || !Valid(t)){return false;}
-    let from=Parent(t,a);
-    if(from<0){return false;}
-    let origin=t.nodes.Get(from);
-    if(target=="Workspace"){
-        if(!Side(edge)){return false;}
-        if(from==t.root && origin.across==(edge=="top" || edge=="bottom") &&
-            (origin.a==a)==(edge=="left" || edge=="top")){return false;}
-        Detach(t,from,a);
-        Wrap(t,from,a,edge);
-        t.ready=false;
-        return true;
-    }
-    if(b<0){return false;}
-    let to=Parent(t,b);
-    if(to<0){return false;}
-    if(edge=="center"){
-        if(from==to){let tmp=origin.a;origin.a=origin.b;origin.b=tmp;}
-        else{Replace(origin,a,b);Replace(t.nodes.Get(to),b,a);}
-    }else{
-        if(!Side(edge)){return false;}
-        let across=edge=="top" || edge=="bottom";
-        var first=a;var last=b;
-        if(edge=="right" || edge=="bottom"){first=b;last=a;}
-        var fraction:int64=50000;
-        if(from==to){
-            if(origin.across==across){
-                if(origin.a==first){return false;}
-                fraction=origin.ratio;
-            }
-        }else{
-            Detach(t,from,a);
-            Replace(t.nodes.Get(to),b,from);
-        }
-        Link(t,from,first,last,across,fraction);
-    }
-    t.ready=false;
-    return true;
-}
+pub fn Move(t:Tree,source:string,target:string,edge:string)->bool{return t.Move(source,target,edge);}
 
 // Collapse the redundant split. Move the last live seam into its slot so
 // callers can always address 0..3, even if a legacy group moved or merged.
-fn Collapse(t:Tree,slot:int32){
-    let p=Parent(t,slot);
-    let n=t.nodes.Get(p);
-    Detach(t,p,slot);
-    n.a=-1;n.b=-1;
-    let last=t.limit-1;
-    if(p!=last){
-        if(last==t.root){t.root=p;}
-        else{Replace(t.nodes.Get(Parent(t,last)),last,p);}
-        let tail=t.nodes.Get(last);
-        Link(t,p,tail.a,tail.b,tail.across,tail.ratio);
-    }
-    t.limit=last;
-}
+fn Collapse(t:Tree,slot:int32){t.Collapse(slot);}
 // Renaming the two groups and their references keeps every tab in the
 // intended physical pane, including when the previous Dock disappeared.
 fn SwapId(id:int32,a:int32,b:int32)->int32{
@@ -442,22 +590,7 @@ fn SwapId(id:int32,a:int32,b:int32)->int32{
     if(id==b){return a;}
     return id;
 }
-fn AnchorProject(t:Tree){
-    let g=t.tools.Get(0).gid;
-    if(g==0){return;}
-    let id=DockId(g);
-    var i:int32=0;
-    while(i<5){
-        let a=t.tools.Get(i);
-        a.gid=SwapId(a.gid,0,g);
-        i+=1;
-    }
-    while(i<t.limit){
-        let n=t.nodes.Get(i);
-        n.a=SwapId(n.a,3,id);n.b=SwapId(n.b,3,id);
-        i+=1;
-    }
-}
+fn AnchorProject(t:Tree){t.AnchorProject();}
 fn Insertion(t:Tree,g:int32,before:string)->int32{
     if(before==""){return Size(t,g);}
     let key=ToolId(before);
@@ -467,93 +600,11 @@ fn Insertion(t:Tree,g:int32,before:string)->int32{
 // Insert the entire strip in one pass. Individual transfers could rename the
 // destination after moving Project, or select the last moved tab instead of
 // the active one. Validate the destination before detaching any geometry.
-pub fn Merge(t:Tree,source:string,target:string,before:string)->bool{
-    let src=Gid(source);let dest=Gid(target);
-    if(src<0 || dest<0 || src==dest || !Valid(t)){return false;}
-    let n=Size(t,src);
-    if(n==0 || Size(t,dest)==0){return false;}
-    let at=Insertion(t,dest,before);
-    if(at<0){return false;}
-    Collapse(t,DockId(src));
-    var i:int32=0;
-    while(i<5){
-        let a=t.tools.Get(i);
-        if(a.gid==src){
-            a.gid=dest;a.rank+=at;
-        }else if(a.gid==dest){
-            if(a.rank>=at){a.rank+=n;}
-            a.chosen=false;
-        }
-        i+=1;
-    }
-    AnchorProject(t);
-    t.ready=false;
-    return true;
-}
+pub fn Merge(t:Tree,source:string,target:string,before:string)->bool{return t.Merge(source,target,before);}
 // Remove and insert without growing any lists. Select the successor of an
 // active tab on removal, or its predecessor if it was the final tab.
-fn Relocate(t:Tree,id:int32,dest:int32,at:int32,n:int32){
-    let moved=t.tools.Get(id);
-    let src=moved.gid;let old=moved.rank;
-    var next=old;
-    if(next==n-1){next-=1;}
-    var i:int32=0;
-    while(i<5){
-        let a=t.tools.Get(i);
-        if(i!=id){
-            if(a.gid==src){
-                if(a.rank>old){a.rank-=1;}
-                if(moved.chosen){a.chosen=a.rank==next;}
-            }
-            if(a.gid==dest){
-                if(a.rank>=at){a.rank+=1;}
-                a.chosen=false;
-            }
-        }
-        i+=1;
-    }
-    moved.gid=dest;moved.rank=at;moved.chosen=true;
-    AnchorProject(t);
-    t.ready=false;
-}
-pub fn Transfer(t:Tree,tab:string,target:string,edge:string,before:string)->bool{
-    let id=ToolId(tab);let dest=Leaf(target);
-    if(id<0 || !Valid(t)){return false;}
-    if(target!="Workspace" && (dest<0 || !t.nodes.Get(dest).seen)){return false;}
-    let moved=t.tools.Get(id);
-    let src=moved.gid;let n=Size(t,src);
-    if(edge=="tab"){
-        let g=Gid(target);
-        if(g<0){return false;}
-        var at=Insertion(t,g,before);
-        if(at<0){return false;}
-        if(g==src){
-            if(at>moved.rank){at-=1;}
-            if(at==moved.rank){return false;}
-        }else if(n==1){Collapse(t,DockId(src));}
-        Relocate(t,id,g,at,n);
-        return true;
-    }
-    if(before!="" || !Side(edge)){return false;}
-    if(n==1){return Move(t,Group(src),target,edge);}
-    var free:int32=1;
-    while(free<5 && Size(t,free)>0){free+=1;}
-    if(free>=5 || t.limit>=13){return false;}
-    let split=t.limit;
-    let slot=DockId(free);
-    if(target=="Workspace"){Wrap(t,split,slot,edge);}
-    else{
-        let p=Parent(t,dest);
-        if(p<0){return false;}
-        let across=edge=="top" || edge=="bottom";
-        Replace(t.nodes.Get(p),dest,split);
-        if(edge=="left" || edge=="top"){Link(t,split,slot,dest,across,50000);}
-        else{Link(t,split,dest,slot,across,50000);}
-    }
-    t.limit+=1;
-    Relocate(t,id,free,0,n);
-    return true;
-}
+fn Relocate(t:Tree,id:int32,dest:int32,at:int32,n:int32){t.Relocate(id,dest,at,n);}
+pub fn Transfer(t:Tree,tab:string,target:string,edge:string,before:string)->bool{return t.Transfer(tab,target,edge,before);}
 
 // One root symbol and fixed-length records: X/Y, two child indices and a
 // five-digit fraction. Legacy indices remain exactly the original digits.
@@ -591,30 +642,7 @@ pub fn Encode(t:Tree)->string{
     return text;
 }
 fn Digit(s:string,i:int32)->int32{return "0123456789".IndexOf(s.Substr(i,1));}
-fn ReadTools(t:Tree,text:string)->bool{
-    var i:int32=0;
-    while(i<5){t.tools.Get(i).gid=-1;i+=1;}
-    i=1;
-    var prev:int32=-1;
-    var rank:int32=0;
-    var groups:int32=0;
-    var chosen=false;
-    while(i<11){
-        let g=Digit(text,i);let code=Digit(text,i+1);
-        if(g<0 || g>4 || g<prev || code<0){return false;}
-        if(g!=prev){
-            if(prev>=0 && !chosen){return false;}
-            prev=g;rank=0;chosen=false;groups+=1;
-        }
-        let id=code%5;
-        let a=t.tools.Get(id as int32);
-        if(a.gid>=0 || (chosen && code>=5)){return false;}
-        a.gid=g;a.rank=rank;a.chosen=code>=5;
-        if(a.chosen){chosen=true;}
-        rank+=1;i+=2;
-    }
-    return chosen && groups==t.limit-8 && t.tools.Get(0).gid==0 && Extended(t);
-}
+fn ReadTools(t:Tree,text:string)->bool{return t.ReadTools(text);}
 pub fn Decode(t:Tree,text:string)->bool{
     let n=text.Len();
     if(n!=33 && (n<44 || n>76 || (n-44)%8!=0 || !text.StartsWith("T"))){return false;}

@@ -2,6 +2,40 @@
 
 Frozen contract for parallel lanes. **Do not change a signature here without editing this file in the same commit.**
 
+### 0.4.0 · 发布、编辑和所有权
+
+- `Get-Wang [-WangExe <路径>]` 选择 Release 编译器。`Invoke-BeProcess -EditorShell` 保留 `BlackEngine.EditorExit`，外层脚本用 2 表示参数或数据被拒，3 表示版本冲突。分发和开发入口见[桌面包](desktop-distribution.md)。
+- [工程编辑](agent-cli.md)的发现格式为 `be.agent/1`。`AgentEdit.Capabilities()`、`Query(path,scene,keyword,limit,offset)` 和 `Plan(target,document,id,fields,devices)` 由无窗口编辑器调用。页码跨完整文档版本时拒绝继续。`be agent batch` 在一次调用内共享临时场景，`editor.prefab.compose` 产生一条可撤销历史。
+- `EditorWindows.Attach(m:Manager,v:Rc<gui.Ui>)`、`CanvasInspector.SpanBuffer.Encode(img,stride,radius)`、`GameToolbar.Gesture(s,v)` 与 `Pan(s,v,stop)` 显式传递 UI 或复用缓冲。`Desktop.HdCapture(platform,smoke)` 决定验收截图规格。`Host.ExecutablePath()`、`PlainDirectory(path)`、`EnterStarterProject(root)`、`SeedDemo(seed,profile,files,marker)` 与 `InstalledStartup.WindowsAliasRoot(executable,distribution,runtime)` 用于随包启动。`Host.LStatKind`、`LStatVersion` 在 Linux 使用 `DecodeLinuxStatx`。
+- `DesktopGL.Available(library,name)`、`DesktopRuntime.SessionError(connected,glx)` 与 `Report.Diagnostic()` 区分库、符号和显示会话不可用。`Image.StoreChannel(i,value)`、`Vec3.NormalizeInto(x,y,z)`、`Vec4.OrthoPoint(width,height,scale)` 和粒子池 `SetMotion(i,px,py,pz,vx,vy,vz)` 写回接收者。
+- PNG 低层接口变更。`PngDecode.Decode(input:bytes,maxPixels:int32) -> Image` 返回紧密排列的 RGBA8 `bytes`。原先使用三参数、`PngDecResult` 或 `List<int64>` 的源码须迁移。需要文件上限、输出字节及工作量预算时，调用 `ImageIo.LoadPng(path,max_bytes,max_output_bytes,max_work)`。调色板解码使用 `PngPalette.Decode(input,maxOutput,maxWork)`。
+- 场景中用 `Scene.RemoveAt(index)` 同步删除实体和持有引用，`Entity.SetMesh(mesh)` 同步更新网格及其持有引用。Prefab 和实例共享网格，变换按实例复制。`ManagerEvent` 返回值快照。`RegGet` 和 `RegAt` 返回可操作的组件。`ComponentRegistry.items` 改用 `ComponentList`，保留 `Len/Get/Set/Push/Remove/Clear`。`BrainGet` 和 `StateDrivenActive` 保持实时相机身份，`Shot.Snapshot()` 与时间线取样复制向量。
+- 推荐使用原有工厂创建相机、组件、Prefab、编辑器、撤销历史和布局。直接构造内部记录的代码需同步持有字段。`EditorState` 新增 `font_owner` 和 `gi_binding`，`History` 与 `PanelLayout` 新增 `owner`。`EditorExecutor`、`EditorResourceReader`、`HostState` 和 `NativeSlot` 使用 `binding`。`EditorState.SelectChanged(id)` 更新选择和脏标志，撤销记录仍由上层事务创建。
+- `OptionalPackages.PlayerCompanion(root:string)` 解析可选库随附的玩家入口。`WbcModules.Report.declarations` 单独计接口声明。历史诊断包的 `Reader.Fail(msg)` 报告解码错误，`MethodCode`、`CodeUnit`、`StackMap`、`WangImage` 和 `Lib2Image` 提供独立 `Snapshot()`。装载旧诊断镜像时复制一次。线上格式仍受 `WANGWBC1` 准入约束。
+
+### 2026-12-22 · 角色图像和 GPU 暂存生命周期
+
+- `Gzip.NewBuffer() -> Buffer` 持有可增长的独立输出存储。`DecodeZlibBuffered(data,offset,length,size,tailSize,pad,work) -> SplitResult` 仅提交 `data[pad..pad+size-tailSize)` 和 `tail`。输入必须独立，下一次使用同一 work 前消费完结果。历史距离与 Adler-32 只覆盖当前流。`DecodeZlibSplit` 仍返回独立、等长的前部和尾部。
+- `PngDecode.NewDecoder() -> Decoder` 的 `Decode(input,maxPixels) -> Image` 借用缓冲的前 `width*height*4` 个字节，下一次调用后失效。独立 `PngDecode.Decode` 和 `SkinTextures.DecodeBudget` 继续提供精确大小、互不覆盖的像素。
+- `SkinTextures.Open(asset,pixels) -> Cursor` 的 `Read(asset)` 按槽位消费，`Done()` 仅在完整成功时成立。`Inspect(asset,pixels) -> Cursor` 在无窗口路径实际解码全部图片。`SkinUpload.TryPrepareStream(asset,limit,pixels) -> Prepared` 只备好网格和姿势，`streamPixels>0` 且 `decoded.ok=false`。调用方还需 `Inspect` 或 `SkinnedMeshRenderer.TryCreate`。`Prepared.ReleaseStaging()` 一次性分离网格和已持有的 CPU 图像，流式模式返回 0 字节。
+- `SkinTexturesGL.NewSource(asset,decoded,streamPixels) -> TextureSet` 在 0 时沿用独立图像，否则逐槽解码上传。失败回收整组句柄，恢复 GL unpack 状态。`TextureSet` 的 `decodedPixels`、`largestDecodedImageBytes`、`decodeAllocations`、`decodeAllocatedBytes` 与 mesh/texture 的 `uploadAllocations`、`uploadPeakBytes`、`uploadBytes`、`uploadCalls` 分开计数。`Renderer.SetMapParameters(slot,y,z,w)` 在有效槽位写材质参数。`PreviewGL.NewFilter` 管理一张可重用的颜色目标。见 [复验](model-memory.md)。
+
+### 2026-12-22 · MMD、模块裁切与可选包
+
+- [MMD 数据包](../packages/wang-mmd/README.md) 的 `Mmd.Read(data:bytes) -> Model`、`LegacyName.Decode(label:string) -> string`、`Vmd.Read(data:bytes) -> Motion` 和 `Vmd.NewPose() -> Pose` 不访问工程目录。骨 ID、UV 和外部纹理名保留原始语义。`MmdSpace.Z` 和 `Corner` 负责转为引擎坐标及绕序。
+- [运行时](mmd-models.md) 的 `MmdSkin.Preview(data)`、`MotionPreview(data)`、`Import(data:bytes,images:List<bytes>,allowLinear:bool) -> Result` 分别生成静态预览、运动预览及显式 PNG 绑定。`images` 按源槽号排列。`MmdMotion.Bind(model,data)` 与 `BindMapped(model,data,aliases:Map<string,string>) -> Binding` 一次性建立映射，`Binding.Sample(asset,pose,seconds,weight) -> bool` 复用姿势。`SkinPose.Pose.SetLocalTR(asset,node,x,y,z,qx,qy,qz,qw) -> bool` 在 `Prepare` 与 `Commit` 之间写入局部平移和旋转。`MmdStatic.Encode(data:bytes) -> Result` 仅提交静态场景几何。
+- 编辑器使用 `Browser.MmdPath(path)`、`MeshMmd.Decode(raw,path) -> Preview` 和 `MeshMmdMotion.Bind(raw,path,track) -> Player`。`MeshMotion.VmdClock(frames)`、`VmdTime(frame)` 和 `VmdFrame(ms)` 在 30 帧时间基准和毫秒间转换。`MeshData.Mesh.textureSlots` 按实际使用顺序保存源槽号，`Diffuse.texture` 指向紧凑的 `maps` 下标。`AttachMaps(inputs)` 要求完整图组，`UpdateMaps(inputs)` 的空字节表示沿用对应槽，返回非空错误时保留旧组。`DetachMaps()` 恢复材质色。
+- `Models.Inspect(blob:host.Blob,index:int32) -> Selection` 返回 `total` 与 `batches`，替代写出参数。读批次内指针时必须保持源 Blob 存活。`Host.DirectoryCursor() -> PosixDirectory` 的调用方按 `Open(path)`、`Next()`、`Close()` 管理目录句柄。
+- [模块选择](player-modules.md) 的 `Asmdef.Register` 和 `DefAt` 采用独立快照。`ModulePolicy.ReadProject(text,gameplay,platform,overrideLevel,windowsDuo) -> Selection` 负责工程入口，`Read` 省略 Duo。`ModuleStrip.Select(graph,level,platform,defines,entries,preserve,exclude) -> Plan` 计算保留集合。`BuildStripping.Defaults()` 返回的选择只属于当前工程，`Host.HasModulePolicy(project)` 与 `LaunchWithStrip(task,engine,project,action,graphics,level)` 不改配置文件。
+- `WbcModules.Inspect(data:bytes) -> Report` 解析 `WANGWBC1`。`ModuleEvidence.Read(data:bytes,pack:string) -> Evidence` 与 `ModuleInventory.Inspect(selection,portableGraph) -> Audit` 分别读取产物和导入图。`Draft(selection,audit)` 生成初稿。`Manifest(selection,id,build:string,audit,evidence)` 将十进制构建号 1–9999 写作 JSON 整数。`Verify(evidence,text)`、`WebBinding(receipt,html,wasmSha256)`、`Compatible(base,installed,next,update)` 成功均返回空串。`PlayerResources.Read(data:bytes)` 仅读取 Windows PE 资源。预检不执行字节码或激活更新。
+- [可选包](optional-packages.md) 的 `OptionalPackages.Inspect(action,project,names,home) -> json` 返回目录、依赖建议或核验结果。`PlayerPaths() -> Map<string,string>` 与 `PlayerLibraries(project,home) -> json` 约束可暂存的本地来源。`ui.Query(m)` 后通过 `m.markers.Get(m.visible.Get(i))` 读取标记。`ui.Surface(w,h,rgb)` 拷贝输入，调用方自有缓冲可用结构体初始化。`FontStoreFace` 与 `FontStoreResolve` 返回独立快照，帧内使用 `FontStoreDrawChar` 或 `FontStoreDrawText`。`Deflate.Adler32(data:List<int64>) -> int64` 与 `Inflate.ZlibDecompress` 共用校验口径。
+
+### Ownership migration for input and interpolation
+
+- [Actions](input-actions.md) exposes `RouterPush(r: ActionRouter, name: string) -> int32`. The router constructs the map. Read the live map through `r.maps.Get(slot)`. `MapBind(m: ActionMap, action: string, b: Binding) -> int32` copies a binding. `MapSetBindingScale(m: ActionMap, action: string, slot: int32, scale: float64) -> bool` updates that copy.
+- [FixedTick](fixed-tick.md) keeps `InterpolatorNew(from: Snapshot, to: Snapshot, mode: int64) -> Interpolator` and takes independent snapshots. `InterpolatePair(from: Snapshot, to: Snapshot, mode: int64, alphaQ: int64) -> InterpolatedState` borrows current endpoints for a single sample.
+- The Editor and ChronoArena pin [wang-gui v0.4.0](https://github.com/neko233-com/wang-gui/tree/v0.4.0). Use checked dock and cache indices, `tracks_append` and `replay(window,cache,id)`. Standalone packages keep their own version locks.
+
 Status labels are mandatory on every capability claim:
 `[implemented]` (runs on this machine, command in the report) · `[partial]` (runs with a named limit) ·
 `[planned]` (designed, absent) · `[blocked]` (implemented up to a missing Wang/OS capability — always name it).
@@ -278,7 +312,7 @@ pub fn dispatch(pointer: Pointer, ids: List<int64>, rects: List<Rect>) -> UiEven
 pub class RectTransform { anchor_min: Vec2; anchor_max: Vec2; offset_min: Vec2; offset_max: Vec2; pivot: Vec2; }
 pub class Canvas { w: int64; h: int64; scale: float64; }
 pub fn rt_fill() -> RectTransform                        // stretch anchors
-pub fn rt_anchored(min: Vec2, max: Vec2, off_min: Vec2, off_max: Vec2) -> RectTransform
+pub fn rt_anchored(min: Vec2, max: Vec2, off_min: Vec2, off_max: Vec2) -> RectTransform // snapshots each Vec2 independently
 pub fn rt_solve(canvas: Canvas, parent: Rect, rt: RectTransform) -> Rect
 
 // Widgets.wang
@@ -583,6 +617,39 @@ pub fn EditorResourceReader(st: EditorState) -> EditorResourceReader
 // AgentCli.wang
 pub fn CliRun(args: [string]) -> string
 ```
+
+`data set-int <path.asset> <field> <integer> [assets/<group>.catalog.json]` 从项目工作目录编辑已有 int 字段，返回 JSON 的 ok、path、guid、field、value、sha256 和可选 catalog，失败返回 ok=false 与 error。见 [DataAsset 编辑约束](agent-cli.md#修改-dataasset-整数)。WAL1 允许摘要键后缀 `.asset`，索引格式保持不变。
+
+`agent/DataCommand.wang` 的 `HasEdits(items: json) -> bool` 检测文件编辑。`Batch(items: json) -> string` 接受纯 data.set-int 数组，返回同序 JSON 结果。path、field、value 和 catalog 均为必填字符串。预检失败时其余项 skipped=true。文件逐项写入。见 [批量编辑](agent-cli.md#批量编辑-dataasset)。
+
+`tools/asset-library.ps1` 的 verify 和 import 可用 `-RequireGuid` 要求全部引用带 GUID。import 可用 `-ExpectedIndexSha256` 锁定待生成的 WAL1 索引摘要。ChronoArena 的 `preview-combat` 返回 ok、damage、hitStopTicks、indexSha256，`import-combat` 按同一规则校验并切换索引。两者都接受可选 `-Batch`。见 [本地预览](../examples/ChronoArena/EnemyData.md)。
+
+ChronoArena 的 `run.ps1 -Mode acceptance` 输出一行 JSON。strictBuild 要求 strictCheck、nativeBuild 和 inputsStable 均为 true。automatedPassed 还要求 rollback、replay480 和 focusAndMappedReconnect 通过，失败返回非零。physicalInput、displayLatency、sustained120Hz 单列为 unverified。诊断位置按 engine、lockedGui、stdlib 和 unclassified 分组。见 [验收入口与证据](../examples/ChronoArena/Ownership.md)。
+
+该入口还要求 modeRead、hostSample、finalComposite、sameOutputMode 通过。hostProbe 和 compositeProbe 来自两个独立进程。presentWaitUs、gpuCompletionUs、displayIntervalUs、missedRefreshes 没有实际时间戳时为 null。photosensitivityAnalysis 为 unavailable、measured 或 failed，failed 会阻止自动验收，photosensitivityCompliance 保持 unverified。可用 BE_FFMPEG 指定本机可执行文件。见[输出验收](../examples/ChronoArena/Output.md)。
+
+ChronoArena 的 `run.ps1 -Mode stress` 接受 `-Enemies 3..96`、`-Rounds 4..24`、`-Flash 0|50`，默认 24、12、0。示例内部 `Arena.DrawMelee(v,scene,prior,state,alpha,squad)` 接收完整的 Melee.Encounter，`Arena.WithCapacity` 在预热前按敌人数分配顶点缓冲。默认玩家和三敌人模式保留原容量。帧间隔、present 调用均为 CPU 计时，GPU 完成与显示间隔不可用。见[压力回放](../examples/ChronoArena/Pressure.md)。
+
+ChronoArena 的 `run.ps1 -Mode pressure-proof` 单独验证 3、15、17、18 敌人的预录输入和 Apple M4 原生 1280×720 参考帧。固定使用五个取样 tick，不接受压力参数。渲染器不符或摘要错误会返回非零。此探针不进入正常玩家，也不提供性能结果。见[压力画面验收](../examples/ChronoArena/GeometryAB.md)。
+
+ChronoArena 的 [Session](../examples/ChronoArena/src/Session.wang) 通过 Poll(window,device,mask,us) 或 Feed(tokens,device,mask,us) 返回 FixedStepper 接收的 MS_Q 整数时间。未接入设备传 (-1,0)。暂停及恢复首帧返回 0。每个已放行的固定步调用一次 Step(state)。独立 `-Mode focus-probe` 只验证 AppKit 双窗口和映射掩码，见[测试边界](../examples/ChronoArena/Acceptance.md)。
+
+ChronoArena 的[物理按钮映射](../examples/ChronoArena/ActionMapping.md) 与八位掩码入口共用公共 `Actions.ActionMap`。以下新增接口限本示例。
+
+- `ActionBindings.Defaults() / Decode(raw:string) / Load(root:string) -> Profile` 返回 ok、error 及经验证的键表。Key、Button 以逻辑名查询主绑定。Keyboard、Gamepad 各建独立动作映射。可选 controls.json 位于运行根，历史回放固定默认表。
+- `ControllerSource.New() / Inactive() -> Source`。macOS 交互玩家在前台 Poll，读取 device、buttons、status、connected，Blur 清理轴迟滞，Close 释放所持引用。device 为连接代次，-1 表示无设备。
+- `Session.WithProfile(profile) -> Session`。`FeedButtons(tokens:List<string>,device:int64,buttons:List<string>,us:int64) -> int64` 和 `PollSource(v:gui.Ui,host:ControllerSource.Source,us:int64) -> int64` 同步标记两设备采集顺序，返回 MS_Q。采集不推进战斗。Step 每次只消费最早的非空组。Controls.PendingReset() 包括尚未轮到的重置，Pad.ResetPending(keyboard) 只判断当前步。LeaveDuel 放弃设备选择并重建基线。Renderer.Configure(profile,pad) 更新提示。
+- Combat.State 新增 queuedFollowup 和 queuedFinisher 两个 int64，已提交的按键独立计时，随快照复制，非空时参与回放哈希。行动停顿与全局时缓的未推进步不消耗寿命。
+
+[Occlusion.WallBlocks](../src/camera/Occlusion.wang) 的参数依次为 eyeX、eyeY、eyeZ、aimX、aimY、aimZ、x0、z0、x1、z1、height、padding，均为 float64。返回 bool，检测闭线段是否接触沿六面扩展的轴对齐包围盒，原始高度从 0 到 height。负高度或负扩展量返回 false。
+
+[Canvas.ReferenceScale](../src/ui/Canvas.wang) 接收 w、h、refW、refH 四个 int64，返回 float64 的较小轴比例。尺寸无效时返回 0，RtSolve 的像素偏移语义不变。
+
+[Demo3D 原生入口](../examples/ChronoArena/Orbit.md) 使用 ChronoArena 的 `-Mode demo3d` 和 `-Mode demo3d-proof`。示例内部复用 Arena.Batch 的 At、V、Reset、Hull、Tile、Ring，SetProjection(view, vp) 写入列主序矩阵，Submit(ui, view) 提交绘制，缓冲仍由 Arena.Release 释放。
+
+[ChronoArena 输入分项](../examples/ChronoArena/InputProfile.md) 的 `-Mode input-profile` 和 `-Mode input-profile-single` 固定 18 敌人、300 帧预热和 300 帧采样。后者仅在测量进程中尝试单窗口判断。两个模式均输出 split 阶段微秒统计及 peak_host、peak_frame 同帧明细。FrameProfile.Series(size: int64) 返回预分配的 List<int64>，Stage(values: List<int64>, label: string) 在测量后报告分位数。
+
+`scene/DataAssetYaml.wang` 的 `Read(text) -> Document` 每次分配独立字段，`Write(document) -> string` 保留字段顺序与六位小数。入口负责先验证数字格式和业务范围。原 `scene/DataAsset.wang` 的 DataAsset 与 Db 系列签名保持不变，注册者与 DbAsset 持有者共享热重载后的对象。
 
 `CallTool` 拒绝未知工具与非对象参数（返回 `{ok:false,error}`，不进入执行器）；`ReadResource` 返回 `{ok:true,uri,mimeType,text}`。CLI 子命令：`tools` / `resources` / `resource <uri>` / `stats` / `call <tool> [json-args]` / `batch <json-array>` / `pack [text]`。
 `editor/PrefabComposer.wang` 公开 `Schema() -> json` 和 `Compose(st: EditorState, args: json) -> json`。`editor.prefab.compose` 将 `name`、`gameObjects`、可选 `offset` 和 `dryRun` 转为一组普通实体，返回按输入顺序的 `mapping[{localId,id}]` 与 `selected`。只允许编辑模式，整组写入一条 `prefab` 历史。输入限制与示例见 [Agent CLI](agent-cli.md#拼装-prefab)。
@@ -1477,45 +1544,107 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - grid_layout.fit_spans(c,x,y,width,minWidth,height,columnGap,rowGap,count,columns,spans,first) 返回 bool。spans 为 List<int64>，从 first 起取 count 项，0 表示全行，1..12 对应列跨度。stylesheet.Style.columnSpan 默认 1。回放使用 window、capture window、expect windows、expect grid 和 expect cell。
 - [内置字库](../assets/fonts/README.md)由 tools/cook-font.ps1 从 assets/fonts 读取 Sans 或 Serif 及其许可。保留 BEF1 输出和 Wang 运行时接口。
 
-## 2026-12-18 工具发行与可选游戏库
+## 2026-12-22 可选库源码候选
 
-- [Windows 工具发行](windows-release.md) 的 `scripts/pack.ps1 [-Version X] [-Msi] [-Plan]` 默认生成 ZIP。`-Msi` 单独选择安装版，`-Plan` 只返回 JSON。入口为 `be pack [plan] [msi]`。旧工具包装器的 `-Player` 分支仍由游戏端负责。
-- [资源库](asset-library.md) 提供 `be library list PACKAGE`、`verify PACKAGE GROUP`、`import PACKAGE GROUP PROJECT`。组目录版本为 `wang.assets/1`。项目索引以制表符分隔，首行依次为 WAL1、包名、组名、包版本，后续每行是 ID 和小写 SHA-256 加扩展名。项目消费端用 `lib.create()`、`lib.load(g,root,name,group)`、`lib.read(g,root,name,group,text)`、`lib.path(g,id)` 和 `lib.clear(g)`。查无 ID 返回空串。
-- [UI 预设](ui-presets.md) 通过 `minimap`、`hud`、`inventory` 创建独立状态，`query` 复用当前地图可见标记，`pick` 返回稳定 ID。像素区域左闭右开，缩放值 1000 代表全图。可使用 `paint_map`、`paint_hud`、`paint_bag` 或由应用渲染。
-- [2D Shader](shader2d.md) 使用 `options()`、`valid(o)`、`create(v)`、`draw(v,s,t,o,sx,sy,sw,sh,x,y,w,h)` 与 `release(v,s)`。shader 和纹理必须属于传入的窗口。着色效果走 Windows WGL，未改变游戏 Player 着色器或项目模板。
+[四库迁移](../examples/optional-gameplay/Ownership.md)仅适用于未发布源候选。Input.FindState 与 Inventory.FindItem、FindContainer、FindRecipe 返回快照。JSON 的 Get、At、Pointer、Push 和 Set 使用独立值。Tween 不再提供 AddListener 或 World.Listeners，改用 `UpdateWith(w,dt,listener)`、`UpdateFixedWith(w,step,count,listener)`、`CompleteWith(w,handle,listener)`。原 Update、UpdateFixed、Complete 保留。已发布 Git 锁和默认引擎依赖不变。
 
-## 2026-12-18 编辑器可靠性、资源审核和媒体组件
+## 2026-12-22 HandCanvas 对战桌
 
-- [生产验证](editor-production.md) 的 `be goals pending` 返回 `blackengine.pending/1`。items 含 area、name、path、line 和 text，withoutChecklists 列出缺少有效清单的专项。`goals report` 输出 Markdown，`goals json` 保持原协议。
-- [文档](../editor/docs/document-history.md) 用 `project.draft(path,text)` 构造内存文档，Document 增加 baseline 和 sizes。工作区持有 sceneDraft、gameDraft 和 rowCache，`recovery.checkpoint(slot,doc)` 比较写入，`workspace.recover_document(s,v,isScene)` 显式恢复，`workspace.allow_close(s,v)` 检查关闭请求。BED1 按行保存标识、工程与路径哈希、原件哈希、草稿哈希和原始正文。仅有标识和 LF 表示已清空。窗口管理器 `attach(manager,ui)` 保存主上下文引用，关闭副窗和轮询后恢复主窗口。
-- [区域审核](asset-audit.md) 提供 `be audit check PROJECT REGION/VENDOR` 和 `be audit stage PROJECT REGION/VENDOR NEW_DIRECTORY`。项目图与 player 可选 `-AuditProfile region/vendor`。清单首行 BEAUDIT1、地区、渠道，后续原路径、替代路径，均以制表符分列、LF 结行。Wang 库使用 `create/read/path/variant`，读取失败关闭解析。原件不修改。
-- [Text Animation Component](../packages/text-animation/README.md) 用 `create/register/set_text/set_plain/typewriter/sample/skip/restart`，按绝对 tick 采样，结果在 glyphs 与 calls。扩展效果由宿主按 ID 消费。
-- [Image View](../packages/image-view/README.md) 用 `camera/wants/request/publish/grab` 管理 front 与 back，`view/crop/mask_alpha/mask_rgba/mask_luma/draw/display` 组合遮罩，WGL 适配器按窗口 `stream/upload/paint/release`。不改变核心 Image ABI。
-- [Windows 视频](../packages/video/README.md) 用 `open/read/seek/close` 或 `player/advance/restart`。帧时间单位为微秒。read 返回 1、0、-1 分别表示新帧、结束和错误。播放器拥有可复用的 front 与 back，解码线程负责 close。
+[卡面与输入](../examples/HandCanvas/Duel.md#卡面视差和键盘对战) 属于示例。新增 `DuelKeys.New() -> Cursor`，`Key(table,k)` 使用 GUI 键码，`Clear(table)` 只撤回键盘选择。`Duel.Find(row,uid) -> int32` 找不到返回 -1。Table 的 FocusCard、FocusAlly、PreviewSlot、PreviewTarget、DismissFocus 管理展示状态，`focusedUnit` 存 UID，`keyboardSlot` 未指定时为 -1。确认沿用 Release。
 
-## 2026-12-18 资产 GUID 与重构
+`Pieces.Finish` 在原 Draw 参数后追加五个 int64。viewX、viewY 使用正负千分位，emphasis 和 sweep 使用 0–1000。layers 为视差 1、粒子 2、彩箔 4 之和。牌背与棋子忽略这五个参数。`Portrait.NewViewer() -> Viewer` 提供 Open、Tick、Draw、Close，单窗口独享，调用者释放共享材质。`Display.Preset(v) -> bool` 在空闲时处理 AppKit 客户区尺寸请求，实际绘制使用下一轮窗口上报的尺寸。
 
-- [资产 GUID](asset-guid.md) 侧车 `<资产>.meta` 为 UTF-8 无 BOM 的 `{"format":"be.asset/1","guid":"<32位小写UUIDv4>"}\n`。范围是工程 `assets/` 下全部普通文件，资产路径最长 235。命令 `be asset ensure PROJECT`、`verify PROJECT`、`resolve PROJECT ASSET_OR_GUID`、`refs PROJECT [ASSET_OR_GUID]`、`rename PROJECT ASSET NEW_NAME`、`move PROJECT ASSET NEW_PATH` 输出一行 `blackengine.asset/1` JSON：ensure 含 assets/guids/created/existing；verify 含 assets/guids/references/files；resolve 含 guid/path；refs 含 count/references[{file,field,target,guid,value}]；rename/move 含 guid/from/to/references/files。重构保持 GUID 与侧车字节，原子改写 `blackengine.project.json` 的 entry/scene/graph/preview/gameplay、图的 assets.<id>.scene/texture/audio、图层的 layers[].source、`*.catalog.json` 的 file 与 `be.scene/1` 的 nodes[].mesh 路径并重基被移动文档内部引用；固定启动场景与资源图不可移动；预检失败或写入/复检失败整体回滚。详见 [文档](asset-guid.md)。
-- 资源图 `blackengine.graph/1` 的 scene/texture/audio 叶子、材质层 `be.layers/1` 的 layers[].source、目录清单 `*.catalog.json` 的 file 与场景 `be.scene/1` 的 `.glb` nodes[].mesh 支持 `guid:<32位小写UUIDv4>`；`read-graph.ps1`、`tools/texture-import.mjs`、`tools/asset-library.ps1` 与 `tools/read-scene.ps1` 仅在含 GUID 引用时扫描文档目录资产 `.meta` 侧车并解析为实际路径（分别交给既有 Source-File、layerPath、Get-LibraryFile/SHA-256 与模型路径/预算校验），侧车格式/重复/未知 GUID 与畸形引用显式拒绝，旧路径行为不变。`be asset pin PROJECT [ASSET_OR_GUID]` 输出一行 `blackengine.asset/1` JSON（action=pin, references, files），原子改写图、材质层、目录清单与场景的路径叶子为 GUID 引用，失败回滚；rename/move 不改写 GUID 引用，verify/refs 支持四类 GUID 引用。manifest 保持字面路径合同：`entry`/`scene`/`graph`/`preview`/`gameplay` 中的 `guid:` 值被 `verify` 显式拒绝，`project-graph.ps1` 仍固定 `assets/main.scene` 与 `assets/game.graph.json`。
-- Editor：`editor/src/AssetGuid.wang` 提供 `valid(guid)`、`parse_meta(text)`、`format_meta(guid)`、`reference(guid)`、`caption(zh,guid)`、`safe_asset_path(path)`、`rename_target(path,name)`、`move_target(path,path)`；`editor/src/Browser.wang` 提供 `selected_path(b)`、`guid_at(b,path)`、`copy_guid(b)`、`begin_rename(b)`、`begin_move(b)`、`prompt_key(b,code,ctrl,shift,text)`、`prompt_submit(b)`、`cancel_prompt(b)`、`clear_refactor(b)`、`refresh_after_refactor(b)`，Project 面板对高亮文件有有效侧车时显示 `GUID <guid>` 与 `br:copyguid`，`F2`/`Ctrl+Shift+M` 打开重命名/移动提示，确认后经 `host.asset_refactor(t,engine,root,action,source,target)` 启动可信 `tools/asset-guid.ps1` 并在任务完成后刷新。无窗口编译、4 项 asset_guid 单测与 62 项 browser 单测通过；前台像素/剪贴板/真实按键与 Editor 内重构完成未验。
-- Editor 场景读取器：`editor/src/Source.wang` 的 `glb_path(s)` 接受 `guid:<uuid>`；`editor/src/Models.wang` 在加载 GUID 网格时以 `Sys.FsWalk(root/assets)` 查找 `.glb.meta`、经 `host.snapshot(...,1024,true)` 与 `asset_guid.parse_meta` 校验，保留 GUID 作为 `Mesh.path` 键并按解析出的实际 `.glb` 读取/计预算，缺失/坏/重复侧车拒绝。`wang check src/main.wang` 175 模块/3492 函数/315 结构、`Document.test.wang` 8/8 通过；可见窗口模型预览未验。
+[HandCanvas](../examples/HandCanvas/Duel.md) 无参数运行对战练习，`--collection` 保留收藏页。`Duel.State.Play(card,index)` 按手牌 ID 插入新棋，`Strike(uid,enemyUid)` 只接受棋子身份，`NextTurn()` 恢复法力与攻击权。`Table.Press/Point/Release/Cancel` 使用 1280×720 逻辑坐标。`Fan.Solve` 按微秒更新独立姿态，`Fan.Pick` 命中返回牌 ID 或 0。`Portrait.BattleMaterial(v,body)` 向示例内卡牌与棋子复用既有插画着色代码。对战不使用收藏存档。引擎 Shader2d 的 Report 内部记录诊断，公开签名不变。
 
-## 2026-12-18 异步资产加载、FileWatcher 与多场景
+## 2026-12-22 HandCanvas 存档与缩图
 
-- [资产加载与多场景](asset-loading.md)：
-- `src/assets/Texture.wang` 新增 `tex_request_async(st,path,priority)`、`tex_complete_async(st,request,img,ok,exists,bytes,stamp,hash,error)`、`tex_present`、`tex_watch`、`tex_poll(st,i,exists,bytes,stamp,hash,img) -> 0/1/2/3/-1`；内容变化在稳定句柄/引用上重编码，Web `web/player.mjs` 的 `asset(path)` 已通过 `createAssetLoader` 异步拉取并缓存。
-- `web/texture_runtime.mjs` 提供 `createTextureRuntime({upload,destroy,onSwap})` → `swap(decoded,label,notify)`（latest-wins 异步上传、销毁过期/旧纹理、失败保留旧纹理并计数）、`replace(next,label,notify)`、`close()`、`stats()` 与 `current/generation/version`；`web/player.mjs` 用它管理 WebGPU/WebGL2 纹理换代，并支持 `?watch=assets` 每 1s 经 `assetCache.pollWatches()` 拉取 `base.betex` 变化后重新校验/上传替换。
-- `src/assets/Manager.wang` 保留原有同步 API，新增 Map 路径索引与统计（`manager_lookup/hits/misses/reload_count/generation/stamp/hash/present/watched`）、宿主驱动异步队列（`manager_request_async`、`manager_next_request`、`manager_complete_async`、`manager_fail_async`、`manager_cancel_async`、`manager_pending_count`、`manager_request_state/error/handle/path`）、事件（`AssetEvent`、`manager_event_count/event`）与监听轮询（`manager_watch`、`manager_poll` 返回 0/1/2/3/-1、`manager_watch_count`）。内容变化保留句柄/引用并递增 generation/reloads；预算/失败不改旧内容。
-- `web/asset_cache.mjs` 提供 `createAssetLoader({fetch,maxBytes,maxEntries,now})` → `load(path,{signal,force})`（始终 Promise、单飞去重、LRU）、`getSync/peekSync`（仅缓存、不 I/O）、`refresh`（内容哈希变化才 reload）、`invalidate/clear`、`watch(path,listener)`、`pollWatches({signal})`、`stats()`、`entryAt`；无隐藏定时器，由宿主帧循环驱动。
-- `src/scene/SceneStack.wang` 提供可选附加场景栈：`stack_new(max_active,max_bytes)`、`stack_add(stack,id,path,group,order,enabled)`、`stack_set_enabled/set_group_enabled/set_order`、`stack_load_sync`、`stack_request_async/next_request/complete_async/fail_async/cancel_async`、`stack_refresh_sync`、`stack_unload`、`stack_compose`、`stack_slot_state/error/generation/revision/bytes`、`stack_event_count/event`、`stack_active_count/total_bytes/version`。多场景按 (order, 插入序) 稳定合并，可选组开关自动卸载；大世界分块继续用可选 `src/scene/WorldStream.wang`。
+[收藏存档](../examples/HandCanvas/Collection.md)限定在示例内。`Collection.Encode(s) -> string` 与 `Restore(s,raw) -> bool` 校验 HandCanvas/1 记录。完整校验后由 `EventSystem.ApplyCollection(items,cursor,gold,played,moves)` 更新当前局。`SaveKeys.Gate.Sample(ready,k,saveDown,loadDown)` 返回 0、1、2，分别表示无动作、保存和读取。`SaveSlot.Save(s) -> bool` 原子写入运行根的 `Starfall.save`，`Load(s) -> string` 返回状态文本。普通玩家只在 S、L 有效边沿访问文件。
 
+`Portrait.Still(v,shader,t,item,x,y,side)` 使用静态插画。它与动态 `Thumbnail` 在 detail 模式下按像素覆盖面积缩小，关闭 detail 保留线性对照。独立的放大特写不走此路径。图集、UI 命中边界和引擎公共事件接口保持不变。
 
+## 2026-12-22 HandCanvas 特写
 
-## 2026-12-23 内置可选自动 GI（AutoGi）
+[狐与枫叶](../examples/HandCanvas/README.md#狐与枫叶) 使用示例内 `Ember.Source() -> string` 与 `Seconds(us)`、`LeafX(s)`、`LeafY(s)`、`Gust(s)`、`RearX(s)`。`DuelKeys.Cursor.Handoff(a:table.Table)` 委托 `Table.Handoff()` 清理键盘预览，在实际鼠标命中前保留抬起层。v1 存档保持原格式，恢复前核对每个槽位的物品 ID。
 
-[自动全局光照](auto-gi.md) 参考 MagicDawn 静态烘焙管线，但采用更适合纯 Wang 引擎的 CPU 确定性方案：`src/render/AutoGi.wang` 默认关闭，显式 `enabled=true` 或 `PlayerEnableGi`/`EditorEnableGi`/`RenderSceneGi` 开启。自动从可见场景网格推导包围盒、遮挡、平均反照率和探针；太阳/天空直接光、阴影遮罩、多次漫反射反弹、昼夜 `t` 混合、可选方向反射与六向 cubemap 查询、自动 lightmap 图集（逐三角形展开、shelf 打包、边界膨胀、昼夜两张图）。预算超限自动放大间距并置 `degraded=true`，非法配置/三角形或图集超限显式拒绝。渲染管线新增 `RenderSceneGi`/`RenderBandGi` 顶点消费 lightmap/探针/阴影/反射；Player `PlayerEnableGi`/`PlayerDisableGi`/`PlayerSetGiTime`、编辑器 `EditorEnableGi`/`EditorDisableGi`/`EditorSetGiTime` 默认关闭、开启时产生可验证画面差异、关闭恢复默认帧哈希。2026-12-23 macOS arm64：`tests/AutoGi.test.wang` 9/9 与 `tests/AutoGiRender.test.wang` 3/3 在 VM/native 均通过且逐行输出一致，`wang check src/render/AutoGi.wang --ownership` 通过；`tools/auto-gi-debug.ps1` 输出 VM/native 一致的诊断 dump 并落盘昼夜图集。边界：未实现 GPU compute、UV2/LUV 编辑器展平、接缝修复、纹理压缩编码、PRT/高阶球谐、反射 cubemap 纹理与云烘焙；默认渲染帧未改。
+[对战桌移动命中](../examples/HandCanvas/Duel.md#抽牌让位与移动命中) 局限于示例。Fan 的 `Channel() -> Spring`、`Spring.Snap(target: int64) -> int64` 和 `Spring.Step(target: int64, dtUs: int64) -> int64` 供棋子复用。Table 以 UID 保存 Formation.Pose，`AllyX(index: int64)` 与 `AllyY(index: int64)` 返回当前逻辑坐标。示例 `Felt.Draw(v, p, t, drop: bool, slotX: int64)` 末参为合法位置横坐标，零表示隐藏。Duel 规则和引擎输入协议保持不变。
 
-`AutoGiBake(sc: scene.Scene, cfg: AutoGiConfig) -> AutoGiVolume`；`AutoGiSample(v,x,y,z,nx,ny,nz,t)->int64`；`AutoGiShade(v,x,y,z,nx,ny,nz,albedo,t)->int64`；`AutoGiShadowFactor(v,x,y,z,nx,ny,nz)->int64`；`AutoGiReflection(v,x,y,z,dx,dy,dz,t)->int64`；`AutoGiReflectionCubemap(v,x,y,z,t)->List<int64>`；`AutoGiVertexShade(v,x,y,z,nx,ny,nz,tri,t,camx,camy,camz)->float64`；`AutoGiNone()->AutoGiVolume`；`AutoGiDebugDump(v,max_probes)->string`；`AutoGiDebugProbe(v,ix,iy,iz)->string`；`AutoGiBake` 在 `cfg.lightmap=true` 时生成 `AutoGiLightmap{ok,day,night,charts,width,height,texel,dilated,hash}`，`AutoGiLightmapSample(v,chart,x,y,z,t)->int64`；`AutoGiDescribe(v)->string` / `AutoGiLightmapDescribe(lm)->string`。配置字段：`enabled,spacing,max_probes,max_triangles,bounces,sky_color,night_sky_color,shadow_mask,reflections,lightmap,lightmap_size,lightmap_texel,lightmap_dilate`。`pipeline.RenderSceneGi(sc,cam,img,stats,volume,t)->bool`、`RenderBandGi(...,fullHeight,offsetY,volume,t)->bool`；`PlayerBakeGi/EnableGi/DisableGi/GiEnabled/SetGiTime`；`EditorBakeGi/EnableGi/DisableGi/GiEnabled/SetGiTime`。
+[金龙特写](../examples/HandCanvas/README.md#金龙特写) 的示例材质通过 `Dragon.Source() -> string` 复用锦鲤位置。回读对照入口 `Portrait.HeldDragon(v: gui.Ui, layers: bool) -> gui.MeshShader` 只固定金龙的动画相位，`layers` 控制锦鲤等原有附加层。调用方使用 `Portrait.Release` 释放材质。普通玩家沿用 `Portrait.New`。
+
+[金鳞入水](../examples/HandCanvas/README.md#金鳞入水) 的示例材质入口 `Portrait.Layered(v: gui.Ui, detail: bool, layers: bool, etch: bool, crest: bool) -> gui.MeshShader` 通过 `Solar.Source()` 加入独立锦鲤。最后一项控制 SOLAR 的前景遮挡，`Finish` 始终将其打开。仅在对照回读时关闭。左键关闭特写至抬起期间，`Inspect.Gate.Sample` 消费键盘和指针事件，失焦或重新布局会取消该手势。
+
+[月蛾与日蚀](../examples/HandCanvas/README.md#月蛾与日蚀) 使用示例内 `Portrait.Finish(v: gui.Ui, detail: bool, layers: bool, etch: bool)` 编译材质。三个参数分别控制放大插值、附加图层和翼面鳞纹。原 `Material` 入口默认允许鳞纹，按投影行距启用。通过 `Portrait.Release` 释放。特写关闭手势仅在示例 `Inspect.Gate` 内维护，不变更引擎事件协议。
+
+## 2026-12-22 ChronoArena 闪避接招窗口
+
+[闪避接上挑](../examples/ChronoArena/DodgeLink.md) 在示例内复用 WAL1 combat 组。新增必需的 `dodge-link`，DataAsset 类型为 DodgeLink v1，唯一整数字段 `dodgeBufferTicks` 为 1–20 个世界步。旧双对象目录升级时重新导入。示例内 `EnemyAsset.DecodeDodge(key: string, body: string) -> Config` 解析单对象，`Load(root)` 校验完整四对象组。预览 JSON 增加 `dodgeBufferTicks`。`Combat.NewWithCombat(damage: int64, hitStop: int64, dodgeBuffer: int64) -> State` 沿用默认出刀偏移 6，原构造器和历史回放沿用 20。Config、Player 与 State 的字段为 `dodgeBuffer`。运行 `run.ps1 -Mode dodge-proof` 在隔离副本执行批次和普通玩家的 `--dodge-proof`，不改动开发工程数据。
+
+## 2026-12-22 单次动作事件
+
+[ActionTiming](../packages/action-timing/src/ActionTiming.wang) 的 `ValidEvent(last, eventTick) -> bool` 要求零起点和末帧之间有一个事件。整数 `EventDelta(elapsed, eventTick) -> int64` 的负、零、正分别表示蓄力、判定和恢复。只在推进的逻辑步消费。视觉专用的 `PlaybackFrame(elapsed, last, eventTick, referenceTick) -> float64` 以事件为分界映射两段动画，首尾钳制，两个事件都须合法。所有参数均为 int64。
+
+[出刀配置](../examples/ChronoArena/StrikeTiming.md) 使用 WAL1 的第四个必需对象 `player-strike`。示例的 `EnemyAsset.DecodeStrike(key: string, body: string) -> Config` 校验 PlayerStrike v1，预览字段 `strikeOffsetTicks` 为 1–22。Config、Player、State 对应 `strikeOffset: int64`。新增 `Combat.NewWithStrike(damage, hitStop, dodgeBuffer, strikeOffset) -> State`，四参数为 int64。`Restart(s: State) -> State` 保留全部四值，`State.StrikeDelta() -> int64` 按攻击剩余步数计算事件差。旧回放固定 6。升级旧目录重新构建并导入。隔离试验用 `run.ps1 -Mode strike-proof`。
+
+## 2026-12-22 双段命中与取消窗口
+
+[ActionTiming](../packages/action-timing/src/ActionTiming.wang) 以下参数全部为 int64。`ValidCombo(last, first, second, openTick, closeTick) -> bool` 在导入时校验一个或两个严格递增的内部事件和末次事件之后的闭区间。second 为 0 表示单击。`RecoveryStart(first, second, openTick) -> int64` 将 0 开窗值解析为末次事件后一拍。仅对已验证的配置调用 `ContactIndex(elapsed, first, second) -> int64`（无事件 0，否则 1 或 2）及 `CanCancel(elapsed, last, first, second, openTick, closeTick) -> bool`。事件只在世界步推进时分发一次。视觉专用 `PlaybackCombo(elapsed, last, first, second, referenceTick, referenceSecond) -> float64` 对齐首尾与两个参考姿势，单击时沿用 PlaybackFrame。
+
+[PlayerStrike v2](../examples/ChronoArena/ComboTiming.md) 沿用原 GUID。Config、Player、State 追加 int64 的 secondOffset、cancelOpen、cancelClose。预览字段依次为 secondOffsetTicks、cancelOpenTicks、cancelCloseTicks。v1 单字段读取时补 0、0、23。示例新增 `Combat.NewWithCombo(damage, hitStop, dodgeBuffer, strikeOffset, secondOffset, cancelOpen, cancelClose) -> State`、`State.ContactIndex() -> int64`。Restart 和侧翼快照保留全部配置，StrikeDelta 只相对第一击。`CounterPose.AttackFrame(attack, first, second) -> float64` 映射到姿势 6、16。仅 `--combo-proof` 读取双击测试轨迹。
+
+## 2026-12-22 Animator、全身 GLB 与原生蒙皮
+
+[Animator](../src/animation/Animator.wang) 和 [Timeline](../src/animation/Timeline.wang) 的公开读值允许调用方保留跨帧快照。帧内只读当前姿态可直接遍历 `st.pose.entries` 的有效前缀。`AnimatorPose(st)` 返回独立快照。`MachineNodeAt(m,i)` 返回含独立片段的节点快照。控制器在创建时固定机器内容，后续编辑应重建控制器。
+
+- `AnimatorPlay(st,ctrl,id:int64,fade_ms:int64) -> bool` 显式切换或重启。`AnimatorAdvance(st,ctrl,dt_ms:int64,input:Map<string,int64>) -> int64` 按注册顺序选择至多一条可用过渡并推进整数毫秒时钟，返回触发数。内置通道采样沿用 `AnimatorUpdate`。
+- `AnimatorNextTime(st,ctrl,dt_ms)` 与 `AnimatorNextBlendWeight(ctrl,dt_ms)` 只预测当前播放和混合，不检查新转移。`AnimatorBlendWeight(ctrl)` 及预测结果使用千分制。中断以当前已显示的姿态为起点。首尾权重保留原通道集合，旋转走最短弧。
+- `TimelineSample(tl,st,out:TimelineBuffer) -> int64` 的第三个参数从裸列表迁到 `TimelineBufferNew(capacity:int64)` 的返回值。取 `out.values` 中前返回值项。用同一实例连续采样。`TimelineSeek(st,time_ms:int64) -> bool` 清除旧事件窗口、循环计数及不足 1 ms 的余量。正反向多圈按首次跨越顺序，每个事件键每次推进至多一次。
+- [FixedTick.StepperAdvanceLive(s:FixedStepper,dtSecondsMs:int64,tickMs:int64)](fixed-tick.md) 使用 MS_Q，单次最多处理 `MaxSteps` 个完整步，只丢弃超额整步，保留不足一步的插值余量。原 `StepperAdvance` 与 `s.Advance` 继续使用严格时长上限。
+- 决斗示例的 [Combat.InBurst(s:State) -> bool](../examples/ChronoArena/src/Combat.wang) 用整数距离平方做闭圆盘判定。弹反提示、动作预判和实际接触共用这一判定。防御成功与否以逻辑接触步为准。
+
+项目资源通过 [Agent CLI](gltf-import.md#蒙皮-glb-预检) 预检。`Library.Matches(group,id,data:bytes) -> bool` 与 [ReadVerified(group,id,maxBytes:int64)](../packages/asset-library/src/Library.wang) 依据受信 WAL1 索引比对对象字节 SHA-256。读取上限取 1 到 67108864，返回 `ObjectBytes{ok,error,data}`，失败时无可用字节。索引身份认证仍由分发层负责。
+
+- [SkinnedAsset.Read(data:bytes)](../packages/wang-gltf/src/SkinnedAsset.wang) 返回 `Asset`，检查 `ok/error`。不同角色只共享只读源。每个角色用 [SkinPose.TryNew(asset)](../packages/wang-gltf/src/SkinPose.wang) 独立分配局部、世界和关节矩阵。`Sample(asset,clip:int32,seconds:float64,weight:float64) -> bool` 以秒采样。`PrepareBlend(asset,clip,seconds,weight,useCurrentAsBlendOrigin)` 和 `PublishPrepared(asset)` 在验证完整姿态后提交一次。`-1` 片段代表绑定姿态。矩阵为列主序，`palette[slot] = world[joints[slot]] * inverseBind[slot]`，外层摆放应用一次。
+- [SkeletalAnimator.TryNew(asset,initial:int32,rate:int64)](../src/animation/SkeletalAnimator.wang) 返回 `Player`，`rate` 为每秒 1–1000 步。`Clip(asset,name)`、`Node(asset,name)` 返回零基索引，缺失 -1，重名 -2。`Reset(asset,initial)` 重置两个时钟和事件。`Advance(asset,tick:int64,id:int32,seconds:float64,fadeTicks:int64,restart:bool,notify:bool) -> bool` 输入角色逻辑步、目标片段和视觉秒数。`seconds=-1` 从动作起步循环，非整毫秒周期按原始时长计算。重复当前步幂等，跳步、倒退和错误样本拒绝。`notify` 只在新步上接收一次。`eventAge=-1` 表示没有有效通知。
+- [PngDecode.Decode(data,maxPixels:int32)](../src/core/PngDecode.wang) 解码非交错 RGB8/RGBA8，输出左上起始的 RGBA8。`SkinTextures.Decode(asset)` 整组解码，`SkinBatches.Build(asset,limit:int32)` 逐三角形做关节槽重映射。`SkinUpload.TryPrepare(asset,limit)` 组合静止姿态、批次和纹理预检，无需 GL 上下文。
+- [SkinnedMeshRenderer](../packages/skinned-mesh/README.md) 为可选桌面 GL 组件。`New(asset,prepared,capacity)` 使用默认材质，`TryCreate(asset,prepared,capacity,vertexSource,fragmentSource)` 使用可信项目着色器，失败返回空集合。`Stage(pose)` 返回帧内槽号，0 为绑定姿态，-1 表示拒绝。`Begin/Draw/End` 能在 `Finish` 前多次使用同一姿态。`DisposeFor(window)` 只接受所属上下文。见[原生 HD 实测](../examples/ChronoArena/FullBody.md)。
+
+## 2026-12-22 持续攻击、动画通知和弹反
+
+[程序化关节](../packages/asset-library/src/FbxRig.wang) 使用 `Procedural() -> Rig` 创建空骨架。`Rig.Joint(name:string,parent:int32,x:float64,y:float64,z:float64) -> bool` 按父先子后添加，根为 -1，绑定偏移为父空间坐标。输出按关节顺序每组 16 个列主序数值，作用于关节局部顶点。`Rig.Key(joint:int32,axis:int32,us:int64,value:float64) -> bool` 按通道递增写入绝对局部值，0–2 为 XYZ 平移，3–5 为 XYZ 欧拉角度，时间为非负整数微秒。运行时 `Sample` 与 `CrossFade` 使用秒。`Rig.SameJoints(other:Rig) -> bool` 检查格式、名称、层级和旋转顺序，未比较绑定长度。`Rig.HoldPose(source:Rig) -> bool` 将程序化骨架的最近局部姿态锁存到同构的无曲线骨架，可原地锁存。
+
+[RigPlayback](../packages/asset-library/src/RigPlayback.wang) 的 `New() -> Player` 由调用者初始化 `output` 为无曲线骨架。`Player.Advance(world:int64,id:int64,take:Rig,seconds:float64,fadeTicks:int64,restart:bool,notify:bool) -> bool` 每世界步传入一次已接受的动作与通知边沿。首次直接采样，同步重复调用不改姿态，跳步或倒退返回 false。不同片段使用不同 id，同片段重启显式传 restart。通知年龄 eventAge 为 -1 表示未触发，0 表示刚触发。重开调用 `Reset()`。参考[持剑手](../examples/ChronoArena/WeaponArm.md)。
+
+[ActionTiming](../packages/action-timing/src/ActionTiming.wang) 新增以下纯整数接口，入参均为 int64。
+
+- `ValidInterval(last, startTick, endTick, every) -> bool` 校验内部闭区间和可整除的正间隔。`PulseIndex(elapsed, startTick, endTick, every) -> int64` 返回从 1 起的释放序号，非释放步返回 0。只在推进时结算。
+- `Crossed(previous, current, eventTick) -> bool` 判断事件是否落在左开右闭区间。首步以 -1 为前值。
+- `ValidSkill(last, first, second, openTick, closeTick, activeStart, activeEnd, pulseEvery, notify, parryTicks) -> bool` 复用双击与闭区间校验。显式开窗必须晚于普通招和终结技的全部判定。通知不得晚于任一招首击，弹反为 1–12 步。
+
+[技能配置](../examples/ChronoArena/SkillTiming.md) 的 PlayerStrike v3 在 v2 后依次追加 activeStartTicks、activeEndTicks、pulseEveryTicks、notifyTicks、parryTicks。Config、Player、State 对应 activeStart、activeEnd、pulseEvery、notify、parryTicks。全零为 v1/v2 兼容路径。普通入口和 Agent CLI 复用校验。旧 Step 仍可调用。
+
+- `Combat.NewWithSkill(damage, hitStop, dodgeBuffer, strikeOffset, secondOffset, cancelOpen, cancelClose, activeStart, activeEnd, pulseEvery, notify, parryTicks) -> State` 均为 int64。Restart 复用配置。由 `StepSkill(s, dx, dz, attack, dodge, slow, field, parry) -> State` 消费布尔弹反边沿。Input.Controls.parry 绑定 K，手柄协议不变。
+- `State.CanBranch() -> bool` 只判定当前动作的取消时段，冷却与锁定另判。`State.ParryLead() -> int64` 返回当前场速下到蓄力结束的世界步估计，不可提示时为 0。PARRY_COOLDOWN 和 RIPOSTE_TICKS 各 36。stage 为 0 空闲、1 斩击、2 回斩、3 终结、4 追击。notifyAge 在未发出时为 -1，触发时为 0。notifications 记录次数。视觉通知与采样值不进战斗哈希。
+
+## 2026-12-22 ChronoArena 玩家菜单
+
+[菜单与本地配置](../examples/ChronoArena/Menu.md)仅用于普通交互玩家、飘带和上挑模式。示例内 `PlayerSettings.Load() -> Settings` 返回 `strength` 与 `status`，`Decode(raw: string)` 使用同一记录格式，`Save(strength: int64) -> bool` 只接受 0、50、100。启动时从 Wang 文件根读取 `ChronoArena.settings`。普通入口和 AppKit 夹具共用 `Open() -> Player` 与 `Run(app: Player)`。战斗中 Esc 返回菜单，菜单中 Esc 退出。`run.ps1 -Mode menu-proof` 只使用隔离配置。回放保持固定强度与原有摘要。
+
+## 2026-12-22 ChronoArena 独立玩家
+
+[本地候选](../examples/ChronoArena/Candidate.md) 通过 `run.ps1 -Mode candidate` 检查，`-KeepCandidate` 只保留通过的七文件目录。原生玩家增加非计时的 `--verify-player`，要求原版伤害与停顿，固定使用原版接招窗口和出刀偏移。WAL1 和背景都从 Wang 运行根加载。示例内 `Arena.WithBackdrop(v: gui.Ui, enemies: int64, path: string) -> View` 接受指定的原图路径，`WithCapacity` 保留原默认值。`Capture.RequireBackBuffer(v)`、`Capture.MarkerWidth(v, expected: int64)` 与 `Capture.BackCrc(v, label: string) -> int64` 只用于显式读回，不更改普通回放的采样范围。
+
+## 2026-12-22 ChronoArena 逐帧预算
+
+[预算回放](../examples/ChronoArena/BudgetAttribution.md) 使用 `budget-profile`、`budget-input`、`budget-ab` 与独立 `budget-proof`，固定三名敌人。示例内 `BudgetAttribution.Analyze(b: FrameProfile.Block)` 只统计已写入的帧，预算内包含 8330 µs。`Report(b, label)` 在采集后输出各组均值及超额。输入计时使用 `InputProfile.Samples.Before(b)` 关联已在 present 前越线的相同帧，order 是 focus 的子项。
+
+`BudgetTrial.Early(frame)` 接受从零开始且包含预热的帧号，`Split(src, early)` 仅接受预热后连续四轮的完整块。实验先在当前窗口调用 `Presentation.Renderer.PrepareFlush(v)`，仅 B 开启 `earlyFlush`。额外调用耗时计入后处理，默认关闭。报告中的 present 包含 GUI 尾部提交，未提供 GPU 时间戳。
+
+## 2026-12-22 ChronoArena 闪避接斩
+
+[接续验收](../examples/ChronoArena/Counter.md) 在 `play`、`replay`、`rig-proof`、`stress` 提供独立选项 `-Counter`，与 `-Rigged` 互斥。双人玩家参数为 `--counter` 或 `--counter-replay`。压力玩家使用 `--stress-rig` 和 `--stress-counter`，沿用人数、轮数、强度三个位置参数和多目标场地。独立的 [counter-proof](../examples/ChronoArena/CounterDelivery.md) 验证三条输入和关闪提示，事件注入仅在测试入口。
+
+示例内 `CounterPose.Pose.ObserveState(s: Combat.State)` 统一世界步去重和近身调整。`Pulse.Gate.Feedback(visualUs: int64, pulseUs: int64, strength: int64) -> bool` 写入提示时间并返回脉冲是否触发。`HintAge(visualUs: int64) -> int64` 返回毫秒，未开始时返回 1000。`ClearHint()` 清提示并保留闪光冷却，`Cancel()` 只关闪。
+
+示例内 `Arena.View.CounterDemo(animated: bool)` 启用分段墙、双关节飘带和投影，参数只选择接续动作。每个已执行的固定步后调用 `View.Observe(state: Combat.State)`。它按世界步去重，调用 `CounterPose.Pose.Observe(dodge: int64, attack: int64, worldTick: int64)` 后才应用一次近身调整。重开对局重置姿态。渲染使用同一视图投影矩阵更新 `DuelWall.Bank`，墙高和姿态均不写回战斗状态。
 
 ## 2026-12-23 桌面绘制、相机与水体
 
@@ -1552,6 +1681,101 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 通用 `Fbx.Read(data:bytes) -> Document` 读取 binary 7400。输入上限 512 MiB，深度 64，节点 2,097,152，属性 8,388,608，数组 1,048,576。单数组最多 33,554,432 个元素、256 MiB，单个 zlib 压缩窗 128 MiB，数组解码累计 1 GiB，单字符串 4 MiB。另按输入、节点、属性和载荷累计 2 GiB 加权预算，各上限不能保证同时达到，实际内存另计。超限返回 `ok=false`、错误原因与空节点表。下游 `FbxMesh.Read` 原有 3,000,000 展开顶点限制独立生效。
 
 新增 `Fbx.ReadMesh(data:bytes) -> Document` 只供 `FbxMesh.Read` 获取静态几何。检查被跳过对象的外层范围，略过动画、姿势、变形器和 Shape 子树的内部载荷，不验证被略过内容。完整校验和骨骼采样须使用 `Read`。验收见 [AnimGirl](../openspec/changes/add-anim-girl-template/tasks.md)。
+
+[角色复验](../examples/ChronoArena/Character.md) 使用 `packages/asset-library/src/Fbx.Read(bytes)`、`FbxMesh.Read(model)`、`FbxRig.Read(model,clip)`。输入为 binary 7400。用 `Geometry(rig,id)` 以 int64 ID 查网格，返回 -1 表示缺失。权重按原控制点连续排列，每点四个，索引指向列主序 4×4 矩阵。Sample 的时间单位为秒，起点为首关键帧。Bind 恢复绑定姿势，CrossFade 在兼容的同模型动作间混合，输出到第一个 Rig 的矩阵表。
+
+玩家 `-Mode demo3d-character` 和 `-Mode demo3d-character-proof` 使用本地暂存目录和 OrbitPlayer。OrbitScene.Stage 在后处理前提交庭院，shot 0 为原机位、1 为角色机位、2 为单独特写。Arena.SubmitSky 控制背景取景，Impact.ResolveCharacter 保留亮部，Capture.Region 使用左下角缓冲坐标。原有 Draw、Submit、Resolve、Read 签名不变。
+
+## 2026-12-22 跨场景资源释放
+
+[非阻塞退役](scene-gpu.md#有界非阻塞退役) 为可选路径。空缓存上调用 `Cache.EnableDeferred(v: gui.Ui, objects: int32, batches: int32) -> bool`，范围分别为 1–4096、1–32。失败保留原配置。`Cache.Service(v: gui.Ui) -> bool` 在绘制批次关闭后轮询已提交批次并提交新尾部。返回 true 表示本次服务成功，队列仍可能非空。未启用、绘制中、上下文错误、队满或信号错误时返回 false。回收队列未排空前不得销毁上下文。
+
+独立 Wang 模块 `packages/asset-library/src/Retirement.wang` 通过 `Timeline.Submit(slot: int32) -> bool`、`Test(slot: int32) -> int32`、`Drop(slot: int32)` 管理完成标记。Test 返回 1 表示完成，0 表示暂未完成，其他值触发故障保护。`Create(maxBatches: int32) -> Queue` 创建定长环。`Queue.Seal(driver: Timeline, pending: int32) -> bool` 传入待释放对象总数。`Poll(driver: Timeline) -> int32` 返回调用者应从队首移除的数量。`AfterFinish(driver: Timeline)` 仅在宿主已确认全部提交完成后清理标记。
+
+示例 [SceneGpu](scene-gpu.md) 的 `Create(v: gui.Ui) -> Cache` 绑定当前上下文，`Host { view: gui.Ui, cache: Cache }` 实现下方 Host 接口。`Cache.Drain(v: gui.Ui) -> bool` 有待删对象且上下文不符、纹理批次打开或顶点未提交时返回 false。关闭所有绘制批次后再调用。示例内 `ResidentMesh.Upload(path: string) -> Mesh` 用 id 为零表示拒绝，`Draw(m: Mesh)` 提交，`Delete(m: Mesh)` 只在完成等待后执行。
+
+可选 [SceneAssets](scene-assets.md) 消费已验证的 WAL1 Group。每个 Store 对应一个宿主缓存，加载和卸载时同步借用同一 Host。场景名相同则原子替换，不同则叠加。别名按完整对象路径合并，每个场景各持一份引用。零句柄表示缺失，正句柄仅在所属 Store 内有效，最后一次释放后永久失效。
+
+```wang
+// packages/asset-library/src/SceneAssets.wang
+pub interface Host {
+    fn Acquire(handle: int64, path: string) -> bool;
+    fn Release(handle: int64, path: string);
+}
+pub fn Create() -> Store
+pub fn Load(s: Store, name: string, group: lib.Group, ids: [string], host: Host) -> bool
+pub fn Unload(s: Store, name: string, host: Host) -> bool
+pub fn Handle(s: Store, name: string, id: string) -> int64
+pub fn IsAlive(s: Store, handle: int64) -> bool
+pub fn Refs(s: Store, handle: int64) -> int64
+pub fn LiveCount(s: Store) -> int64
+pub fn LastError(s: Store) -> string
+```
+
+## 2026-12-22 可移植美术资源
+
+[美术导入](portable-art.md) 的 `be art inspect FILE`、`stage FILE NAME NEW_DIRECTORY`、`import FILE NAME PROJECT` 返回 JSON。accepted 为可入库文件数，其中 converted 为 TGA 转 PNG 数，sources 为仅保留的源文件数，skipped 为未复制数。stage 输出 report.json 和可选的 wang.assets/1 包。import 复用 WAL1 的 art 组，单文件 ID 为 main，Unity ID 为 u 加原始 32 位十六进制 GUID 小写形式。失败返回非零，不替换已有索引。
+
+## 2026-12-18 工具发行与可选游戏库
+
+- [Windows 工具发行](windows-release.md) 的 `scripts/pack.ps1 [-Version X] [-Msi] [-Plan]` 默认生成 ZIP。`-Msi` 单独选择安装版，`-Plan` 只返回 JSON。入口为 `be pack [plan] [msi]`。旧工具包装器的 `-Player` 分支仍由游戏端负责。
+- [资源库](asset-library.md) 提供 `be library list PACKAGE`、`verify PACKAGE GROUP`、`import PACKAGE GROUP PROJECT`。组目录版本为 `wang.assets/1`。项目索引以制表符分隔，首行依次为 WAL1、包名、组名、包版本，后续每行是 ID 和小写 SHA-256 加扩展名。项目消费端用 `lib.create()`、`lib.load(g,root,name,group)`、`lib.read(g,root,name,group,text)`、`lib.path(g,id)` 和 `lib.clear(g)`。查无 ID 返回空串。
+- [UI 预设](ui-presets.md) 通过 `minimap`、`hud`、`inventory` 创建独立状态，`query` 复用当前地图可见标记，`pick` 返回稳定 ID。像素区域左闭右开，缩放值 1000 代表全图。可使用 `paint_map`、`paint_hud`、`paint_bag` 或由应用渲染。
+- [2D Shader](shader2d.md) 使用 `options()`、`valid(o)`、`create(v)`、`draw(v,s,t,o,sx,sy,sw,sh,x,y,w,h)` 与 `release(v,s)`。shader 和纹理必须属于传入的窗口。着色效果走 Windows WGL，未改变游戏 Player 着色器或项目模板。
+
+## 2026-12-18 编辑器可靠性、资源审核和媒体组件
+
+- [生产验证](editor-production.md) 的 `be goals pending` 返回 `blackengine.pending/1`。items 含 area、name、path、line 和 text，withoutChecklists 列出缺少有效清单的专项。`goals report` 输出 Markdown，`goals json` 保持原协议。
+- [文档](../editor/docs/document-history.md) 用 `project.draft(path,text)` 构造内存文档，Document 增加 baseline 和 sizes。工作区持有 sceneDraft、gameDraft 和 rowCache，`recovery.checkpoint(slot,doc)` 比较写入，`workspace.recover_document(s,v,isScene)` 显式恢复，`workspace.allow_close(s,v)` 检查关闭请求。BED1 按行保存标识、工程与路径哈希、原件哈希、草稿哈希和原始正文。仅有标识和 LF 表示已清空。窗口管理器 `attach(manager,ui)` 保存主上下文引用，关闭副窗和轮询后恢复主窗口。
+- [区域审核](asset-audit.md) 提供 `be audit check PROJECT REGION/VENDOR` 和 `be audit stage PROJECT REGION/VENDOR NEW_DIRECTORY`。项目图与 player 可选 `-AuditProfile region/vendor`。清单首行 BEAUDIT1、地区、渠道，后续原路径、替代路径，均以制表符分列、LF 结行。Wang 库使用 `create/read/path/variant`，读取失败关闭解析。原件不修改。
+- [Text Animation Component](../packages/text-animation/README.md) 使用 `Create`、`Register`、`SetText`、`SetPlain`、`Typewriter`、`Sample`、`Skip` 和 `Restart`。按绝对 tick 采样，结果在 glyphs 与 calls。扩展效果由宿主按 ID 消费，`Glyph.Offset(dx,dy)` 添加偏移。
+- [Image View](../packages/image-view/README.md) 用 `camera/wants/request/publish/grab` 管理 front 与 back，`view/crop/mask_alpha/mask_rgba/mask_luma/draw/display` 组合遮罩，WGL 适配器按窗口 `stream/upload/paint/release`。不改变核心 Image ABI。
+- [Windows 视频](../packages/video/README.md) 用 `open/read/seek/close` 或 `player/advance/restart`。帧时间单位为微秒。read 返回 1、0、-1 分别表示新帧、结束和错误。播放器拥有可复用的 front 与 back，解码线程负责 close。
+
+## 2026-12-18 资产 GUID 与重构
+
+- [资产 GUID](asset-guid.md) 侧车 `<资产>.meta` 为 UTF-8 无 BOM 的 `{"format":"be.asset/1","guid":"<32位小写UUIDv4>"}\n`。范围是工程 `assets/` 下全部普通文件，资产路径最长 235。命令 `be asset ensure PROJECT`、`verify PROJECT`、`resolve PROJECT ASSET_OR_GUID`、`refs PROJECT [ASSET_OR_GUID]`、`rename PROJECT ASSET NEW_NAME`、`move PROJECT ASSET NEW_PATH` 输出一行 `blackengine.asset/1` JSON：ensure 含 assets/guids/created/existing；verify 含 assets/guids/references/files；resolve 含 guid/path；refs 含 count/references[{file,field,target,guid,value}]；rename/move 含 guid/from/to/references/files。重构保持 GUID 与侧车字节，原子改写 `blackengine.project.json` 的 entry/scene/graph/preview/gameplay、图的 assets.<id>.scene/texture/audio、图层的 layers[].source、`*.catalog.json` 的 file 与 `be.scene/1` 的 nodes[].mesh 路径并重基被移动文档内部引用；固定启动场景与资源图不可移动；预检失败或写入/复检失败整体回滚。详见 [文档](asset-guid.md)。
+- 资源图 `blackengine.graph/1` 的 scene/texture/audio 叶子、材质层 `be.layers/1` 的 layers[].source、目录清单 `*.catalog.json` 的 file 与场景 `be.scene/1` 的 `.glb` nodes[].mesh 支持 `guid:<32位小写UUIDv4>`；`read-graph.ps1`、`tools/texture-import.mjs`、`tools/asset-library.ps1` 与 `tools/read-scene.ps1` 仅在含 GUID 引用时扫描文档目录资产 `.meta` 侧车并解析为实际路径（分别交给既有 Source-File、layerPath、Get-LibraryFile/SHA-256 与模型路径/预算校验），侧车格式/重复/未知 GUID 与畸形引用显式拒绝，旧路径行为不变。`be asset pin PROJECT [ASSET_OR_GUID]` 输出一行 `blackengine.asset/1` JSON（action=pin, references, files），原子改写图、材质层、目录清单与场景的路径叶子为 GUID 引用，失败回滚；rename/move 不改写 GUID 引用，verify/refs 支持四类 GUID 引用。manifest 保持字面路径合同：`entry`/`scene`/`graph`/`preview`/`gameplay` 中的 `guid:` 值被 `verify` 显式拒绝，`project-graph.ps1` 仍固定 `assets/main.scene` 与 `assets/game.graph.json`。
+- Editor：`editor/src/AssetGuid.wang` 提供 `valid(guid)`、`parse_meta(text)`、`format_meta(guid)`、`reference(guid)`、`caption(zh,guid)`、`safe_asset_path(path)`、`rename_target(path,name)`、`move_target(path,path)`；`editor/src/Browser.wang` 提供 `selected_path(b)`、`guid_at(b,path)`、`copy_guid(b)`、`begin_rename(b)`、`begin_move(b)`、`prompt_key(b,code,ctrl,shift,text)`、`prompt_submit(b)`、`cancel_prompt(b)`、`clear_refactor(b)`、`refresh_after_refactor(b)`，Project 面板对高亮文件有有效侧车时显示 `GUID <guid>` 与 `br:copyguid`，`F2`/`Ctrl+Shift+M` 打开重命名/移动提示，确认后经 `host.asset_refactor(t,engine,root,action,source,target)` 启动可信 `tools/asset-guid.ps1` 并在任务完成后刷新。无窗口编译、4 项 asset_guid 单测与 62 项 browser 单测通过；前台像素/剪贴板/真实按键与 Editor 内重构完成未验。
+- Editor 场景读取器：`editor/src/Source.wang` 的 `glb_path(s)` 接受 `guid:<uuid>`；`editor/src/Models.wang` 在加载 GUID 网格时以 `Sys.FsWalk(root/assets)` 查找 `.glb.meta`、经 `host.snapshot(...,1024,true)` 与 `asset_guid.parse_meta` 校验，保留 GUID 作为 `Mesh.path` 键并按解析出的实际 `.glb` 读取/计预算，缺失/坏/重复侧车拒绝。`wang check src/main.wang` 175 模块/3492 函数/315 结构、`Document.test.wang` 8/8 通过；可见窗口模型预览未验。
+
+## 2026-12-18 异步资产加载、FileWatcher 与多场景
+
+- [资产加载与多场景](asset-loading.md)：
+- `src/assets/Texture.wang` 新增 `tex_request_async(st,path,priority)`、`tex_complete_async(st,request,img,ok,exists,bytes,stamp,hash,error)`、`tex_present`、`tex_watch`、`tex_poll(st,i,exists,bytes,stamp,hash,img) -> 0/1/2/3/-1`；内容变化在稳定句柄/引用上重编码，Web `web/player.mjs` 的 `asset(path)` 已通过 `createAssetLoader` 异步拉取并缓存。
+- `web/texture_runtime.mjs` 提供 `createTextureRuntime({upload,destroy,onSwap})` → `swap(decoded,label,notify)`（latest-wins 异步上传、销毁过期/旧纹理、失败保留旧纹理并计数）、`replace(next,label,notify)`、`close()`、`stats()` 与 `current/generation/version`；`web/player.mjs` 用它管理 WebGPU/WebGL2 纹理换代，并支持 `?watch=assets` 每 1s 经 `assetCache.pollWatches()` 拉取 `base.betex` 变化后重新校验/上传替换。
+- `src/assets/Manager.wang` 保留原有同步 API，新增 Map 路径索引与统计（`manager_lookup/hits/misses/reload_count/generation/stamp/hash/present/watched`）、宿主驱动异步队列（`manager_request_async`、`manager_next_request`、`manager_complete_async`、`manager_fail_async`、`manager_cancel_async`、`manager_pending_count`、`manager_request_state/error/handle/path`）、事件（`AssetEvent`、`manager_event_count/event`）与监听轮询（`manager_watch`、`manager_poll` 返回 0/1/2/3/-1、`manager_watch_count`）。内容变化保留句柄/引用并递增 generation/reloads；预算/失败不改旧内容。
+- `web/asset_cache.mjs` 提供 `createAssetLoader({fetch,maxBytes,maxEntries,now})` → `load(path,{signal,force})`（始终 Promise、单飞去重、LRU）、`getSync/peekSync`（仅缓存、不 I/O）、`refresh`（内容哈希变化才 reload）、`invalidate/clear`、`watch(path,listener)`、`pollWatches({signal})`、`stats()`、`entryAt`；无隐藏定时器，由宿主帧循环驱动。
+- `src/scene/SceneStack.wang` 提供可选附加场景栈：`stack_new(max_active,max_bytes)`、`stack_add(stack,id,path,group,order,enabled)`、`stack_set_enabled/set_group_enabled/set_order`、`stack_load_sync`、`stack_request_async/next_request/complete_async/fail_async/cancel_async`、`stack_refresh_sync`、`stack_unload`、`stack_compose`、`stack_slot_state/error/generation/revision/bytes`、`stack_event_count/event`、`stack_active_count/total_bytes/version`。多场景按 (order, 插入序) 稳定合并，可选组开关自动卸载；大世界分块继续用可选 `src/scene/WorldStream.wang`。
+
+
+
+## 2026-12-23 内置可选自动 GI（AutoGi）
+
+[自动全局光照](auto-gi.md) 参考 MagicDawn 静态烘焙管线，但采用更适合纯 Wang 引擎的 CPU 确定性方案：`src/render/AutoGi.wang` 默认关闭，显式 `enabled=true` 或 `PlayerEnableGi`/`EditorEnableGi`/`RenderSceneGi` 开启。自动从可见场景网格推导包围盒、遮挡、平均反照率和探针；太阳/天空直接光、阴影遮罩、多次漫反射反弹、昼夜 `t` 混合、可选方向反射与六向 cubemap 查询、自动 lightmap 图集（逐三角形展开、shelf 打包、边界膨胀、昼夜两张图）。预算超限自动放大间距并置 `degraded=true`，非法配置/三角形或图集超限显式拒绝。渲染管线新增 `RenderSceneGi`/`RenderBandGi` 顶点消费 lightmap/探针/阴影/反射；Player `PlayerEnableGi`/`PlayerDisableGi`/`PlayerSetGiTime`、编辑器 `EditorEnableGi`/`EditorDisableGi`/`EditorSetGiTime` 默认关闭、开启时产生可验证画面差异、关闭恢复默认帧哈希。2026-12-23 macOS arm64：`tests/AutoGi.test.wang` 8/8 与 `tests/AutoGiRender.test.wang` 3/3 在 VM/native 均通过且逐行输出一致，`wang check src/render/AutoGi.wang --ownership` 通过。边界：未实现 GPU compute、UV2/LUV 编辑器展平、接缝修复、纹理压缩编码、PRT/高阶球谐、反射 cubemap 纹理与云烘焙；默认渲染帧未改。
+
+`AutoGiBake(sc: scene.Scene, cfg: AutoGiConfig) -> AutoGiVolume`；`AutoGiSample(v,x,y,z,nx,ny,nz,t)->int64`；`AutoGiShade(v,x,y,z,nx,ny,nz,albedo,t)->int64`；`AutoGiShadowFactor(v,x,y,z,nx,ny,nz)->int64`；`AutoGiReflection(v,x,y,z,dx,dy,dz,t)->int64`；`AutoGiReflectionCubemap(v,x,y,z,t)->List<int64>`；`AutoGiVertexShade(v,x,y,z,nx,ny,nz,tri,t,camx,camy,camz)->float64`；`AutoGiNone()->AutoGiVolume`；`AutoGiBake` 在 `cfg.lightmap=true` 时生成 `AutoGiLightmap{ok,day,night,charts,width,height,texel,dilated,hash}`，`AutoGiLightmapSample(v,chart,x,y,z,t)->int64`；`AutoGiDescribe(v)->string` / `AutoGiLightmapDescribe(lm)->string`。配置字段：`enabled,spacing,max_probes,max_triangles,bounces,sky_color,night_sky_color,shadow_mask,reflections,lightmap,lightmap_size,lightmap_texel,lightmap_dilate`。`pipeline.RenderSceneGi(sc,cam,img,stats,volume,t)->bool`、`RenderBandGi(...,fullHeight,offsetY,volume,t)->bool`；`PlayerBakeGi/EnableGi/DisableGi/GiEnabled/SetGiTime`；`EditorBakeGi/EnableGi/DisableGi/GiEnabled/SetGiTime`。
+
+## 2026-12-21 纹理补全、拖尾丝带、TextAnimation、动态字体与 i18n、依赖图 JSON
+
+- **BC7/ASTC/ETC2**（`src/core/TextureBc7.wang`、`TextureBc7Tables.wang`、`TextureAstc.wang`、`TextureEtc2.wang`、`src/assets/TexturePack.wang`）：
+  - `Bc7DecodeBlockRgba(bytes:List<int64>)->List<int64>` / `Bc7DecodeBlock(bytes)->List<int64>` 解码全部 mode 0–7；`Bc7Mode(bytes)->int64`。编码（均返回 16 字节块）：`Bc7EncodeBlockRgba(px)` / `Bc7EncodeBlock(px)`（mode 6 默认）、`Bc7EncodeMode5Rgba(px)`，以及逐模式入口 `Bc7EncodeMode0Rgb(px)`、`Bc7EncodeMode1Rgb(px)`、`Bc7EncodeMode2Rgb(px)`、`Bc7EncodeMode3Rgb(px)`、`Bc7EncodeMode4Rgba(px)`、`Bc7EncodeMode7Rgba(px)`（mode 0–3 入参为打包 RGB 像素，mode 4/5/7 为打包 RGBA 像素）；`Bc7EncodeBlockBestRgba(px)` / `Bc7EncodeBlockBest(px)` 保留 mode 5/6 误差选优（mode 6 赢平局）；`Bc7EncodeBlockOptimalRgba(px)` / `Bc7EncodeBlockOptimal(px)` 全模式候选按解码平方误差选优（非不透明不丢 alpha）。
+  - ASTC：`AstcDecodeBlockRgba(bytes)->List<int64>`、`AstcDecodeBlockHdr16(bytes)` / `AstcDecodeBlockHdr(bytes)`、`AstcEncodeBlockRgba(px)->List<int64>`（单分区单平面 LDR，搜索 4×4/4×3/3×4/4×2/2×4/3×3/2×3/3×2 权重网格 9 配置取最低平方误差）、`AstcEncodeBlockGridRgba(px,wx:int64,wy:int64)->List<int64>`（指定网格；不支持返回空表）、`AstcEncodeGridSupported(wx:int64,wy:int64)->bool`；`AstcHeader(bytes)->AstcHeader`、`AstcDecodeWeights(bytes)->AstcWeights` 等诊断保留。`AstcEncodeBlock(px)` 保留不透明入口。
+  - ETC2：`Etc2Mode/Etc2BlockValid/Etc2DecodeBlock/Etc2EncodeBlock/Etc2EncodeImage/Etc2ImageMae` 保留（不透明编码现在覆盖 individual/differential/T/H/planar 选优）；新增 `Etc2EncodeTBlock(px)->List<int64>`、`Etc2EncodeHBlock(px)->List<int64>`、`Etc2EncodePlanarBlock(px)->List<int64>`（均返回 8 字节扩展模式块）、`Etc2DecodeAlphaBlock(bytes)->List<int64>`（16 个 alpha 值）、`Etc2EncodeAlphaBlock(alpha)->List<int64>`（8 字节）、`Etc2SizeRgba(w,h)->int64`、`Etc2DecodeBlockRgba(bytes)->List<int64>`（16 字节块：8 B EAC alpha + 8 B ETC2 color）、`Etc2EncodeBlockRgba(px)->List<int64>`。
+  - `TexturePack.PackRgba/PackBgra(src:bytes,w:int64,h:int64,format:string)->Packed`：BC7、ASTC、ETC2 均支持非不透明 alpha，生成预乘 alpha 加权 mip；ETC2 不透明块保持 `0x9274`（8 B/块），非不透明写 `GL_COMPRESSED_RGBA8_ETC2_EAC`（`0x9278`，16 B/块，base `0x1908`）。`Packed{ok,reason,levels,data}`。
+- **有向拖尾**（`src/game/TrailRibbon.wang`，旧 `Trail.wang` 未改）：`TrailRibbonNew(capacity:int64)->TrailRibbon`、`TrailRibbonNewFor(t:trail.Trail)`、`TrailRibbonBuild(t,r)->int64`、`TrailRibbonVertexAt(r,i)->TrailRibbonVertex`、`TrailRibbonSegmentValid(r,s)->bool`、`TrailRibbonCount/SegmentCount/Triangles/Capacity(r)->int64`、`TrailRibbonTotalLength(r)->float64`、`TrailRibbonSetMaxMiter(r,m:float64)`、`TrailRibbonDraw(r,img)->int64`、`TrailRibbonDrawImage(t,r,img)->int64`。`TrailRibbonVertex{x,y,u,v,width,color,alpha}`；`TrailRibbon{capacity,count,segments,triangles,total_length,max_miter,verts,valid}`。
+- **TextAnimation 扩展**（`packages/text-animation/src/Lib.wang`，原 API/字段保留）：新增标签 `[fadeout]`、`[scale]`、`[slide]`、`[jitter]`、`[rainbow]`、`[uppercase]`、`[lowercase]`；`Glyph` 新增 `age`，`Component` 新增 `revealProgress/milestones/words`，`Effect` 新增 `active/progress`；新增 `Milestone{tick,index,kind}`、`Word{first,last}` 与 `GlyphMilestone()/WordMilestone()/CompleteMilestone()`、`NextMilestone(c,tick)->int32`、`MilestonesAtOrBefore(c,tick)->int32`。`[scale from to duration]` 千分比，`[slide dx dy duration]` 偏移，`[jitter amp period seed]`，`[rainbow period step phase]`；`Skip` 将时间型效果落到终态。
+- **动态 TTF 文本**（`src/ui/DynamicFont.wang`，旧 `Text.wang`/`FontAtlas.wang` 保留）：
+  - `DynamicFontLoad(path:string)->DynamicFont`、`DynamicFontLoadBytes(data:bytes)->DynamicFont`、`DynamicFontIsCff(f)->bool`；失败 `valid=false`、`error` 为 `too_short/not_truetype/cff2_outlines_unsupported/missing_table/cmap_*` 等。读取 `fs.read_byte_buf` 原始字节。支持 TrueType `glyf` 与 OpenType CFF1 (`CFF `, Type 2 charstrings、局部/全局子程序 bias、CID FDArray/FDSelect 0/3、三次曲线转二次近似)。
+  - `DynamicFontGlyphIndex(f,ch)->int64`、`DynamicFontOutline(f,ch)->GlyphOutline`、`DynamicFontOutlineGid(f,gid)->GlyphOutline`、`DynamicFontBitmap(f,ch,size:int64)->GlyphBitmap`（size 4..512，8 子行抗锯齿，按 glyph+size 缓存）；`DynamicBitmapHash(bmp)->int64`。
+  - `DynamicFontLayout(f,text,size,maxWidth)->DynamicRun`、`DynamicFontDrawAt(f,run,size,img,x,y,rgb)->int64`、`DynamicFontDrawText(...)`、`DynamicFontAscent/LineHeight/AdvancePx/AdvanceGidPx/Checksum/Bytes/Valid/Error`。布局与 `FontStoreDrawText` 先应用 GSUB 连字，再在同行相邻字形间应用 GPOS `kern` 字距；`DynamicPlaced.ch` 对连字为输入簇字符串、`glyphId` 为实际字形，绘制按 `glyphId` 取位图。结构体：`OutlinePoint{x,y,on}`、`GlyphOutline{valid,glyphId,advance,xMin,yMin,xMax,yMax,points,ends}`、`GlyphBitmap{valid,glyphId,size,width,height,offsetX,offsetY,advance,pixels}`、`DynamicPlaced{ch,glyphId,x,y,advance}`、`DynamicRun{width,height,lines,missing,ascent,lineHeight,glyphs}`。
+  - GPOS 字距：`DynamicFontKerning(f,leftCh,rightCh)->int64`、`DynamicFontKerningGid(f,leftGid,rightGid)->int64`（字体单位，glyph pair 缓存）、`DynamicFontKerningPx(f,leftCh,rightCh,size)->int64`、`DynamicFontKerningGidPx(f,leftGid,rightGid,size)->int64`（像素对称舍入）、`DynamicFontHasKerning(f)->bool`、`DynamicFontKerningLookupCount(f)->int64`；解析 `GPOS` 的 `kern` Feature LookupList，支持 PairPos format 1/2（Coverage 1/2、ClassDef 1/2）及 Extension lookup type 9，累加 ValueRecord `xAdvance`。
+  - GSUB 连字：`DynamicFontMatchLigature(f,firstGid,nextGids)->LigatureMatch`（`LigatureMatch{found,glyphId,components}`）、`DynamicFontHasLigatures(f)->bool`、`DynamicFontLigatureLookupCount(f)->int64`、`DynamicFontBitmapGid(f,gid,size)->GlyphBitmap`、`DynamicFontAdvanceGidPx(f,gid,size)->int64`；解析 `GSUB` 默认 `liga`/`rlig` Feature 的 lookup type 4（LigatureSubst format 1）与 Extension type 7，Coverage 1/2，最多 16 组件。
+- **区域字体热加载**（`src/ui/FontHotLoader.wang`）：`FontStoreNew()`、`FontStoreAdd(store,key,path)->FontLoadResult`、`FontStoreLoad(store,key,path,revision)->FontLoadResult`、`FontStoreLoadChecked(...,expectedChecksum)->FontLoadResult`、`FontStoreBind(store,locale,keys:List<string>)->bool`、`FontStoreStackFor/ResolvedKey/Resolve/DrawChar/DrawText`（`FontStoreDrawText` 对同字体相邻字符应用 GSUB 连字与 GPOS 字距）、`FontStoreCount/KeyAt/Has/Face/Path/Revision/Checksum/Bytes/RevisionAll/DefaultKey/SetDefault/Error/ErrorCount/ResetCounters/Summary`、`FontStoreLocale(locale)->string`。`FontLoadResult{ok,key,revision,checksum,bytes,error}`；旧 key 的 `revision` 必须严格递增，失败不改旧字体。
+- **i18n 包**（`packages/i18n`，`blackengine-i18n 0.1.0`，无引擎/IO 依赖）：目录 `CatalogNew/Add/AddWithFallback/Set/SetActive/Load/LoadReplace/ApplyPack*/Lookup*/Format*/Plural*/Coverage*/MissingKeys`；参数 `ArgsNew/Set/SetInt`、`FormatText`/`FormatTextDiag`/`EscapeText`、`NormalizeCode/LanguageOf/LocaleRegion/LocaleScript/Checksum`；字体描述符 `FontBookNew/FontAdd/FontBind/FontUnbind/FontResolve/FontResolveChar/ScriptOfChar/FontStackText/FontLoad/FontLoadChecked/FontSummary` 等。公共 API 全表见 `packages/i18n/README.md`。宿主用 `FontResolveChar` 取描述符路径交给 `FontStoreLoad`。
+- **动态字体宿主接线**：`src/Player.wang` 的 `Surface` 新增 `fonts:FontStore`、`locale:string`、`textLayers:List<PlayerTextLayer>`；新增 `PlayerOpenSized(w,h)->Surface`、`PlayerFontStore(surface)->FontStore`、`PlayerLoadFont/PlayerLoadFontChecked(surface,key,path,revision[,expectedChecksum])->FontLoadResult`、`PlayerBindLocale(surface,locale,keys:List<string>)->bool`、`PlayerSetLocale(surface,locale)->bool`、`PlayerLocale(surface)->string`、`PlayerAddText(surface,text,x,y,size,maxWidth,rgb)->int64`（非法返回 `-1`）、`PlayerClearText(surface)`、`PlayerTextCount(surface)->int64`、`PlayerDrawText(surface)->int64`；`PlayerDraw` 追加绘制文本层。`src/editor/Editor.wang` 的 `EditorState` 新增 `fonts:FontStore`、`locale:string`、`text_layers:List<EditorTextLayer>`；新增 `EditorFontStore(st)`、`EditorLoadFont/EditorLoadFontChecked(...)`、`EditorBindLocale(st,locale,keys)`、`EditorSetLocale(st,locale)`、`EditorLocale(st)`、`EditorAddText(st,text,x,y,size,maxWidth,rgb)->int64`、`EditorClearText(st)`、`EditorTextCount(st)->int64`、`EditorDrawTextLayers(st,img)->int64`；`EditorRender` 在面板后叠加文本层。默认 `locale="en-us"`，无效 locale/字体热更回滚保持旧状态；无文本层时既有渲染输出不变。
+- **依赖图 JSON**（工具）：Wang CLI `wang package-graph PATH --json [--portable] [--declarations]` 输出 `wang-package-graph/1`、`wang-package-graph/portable-1`（位置身份）、`wang-package-graph/declarations-1`（`--portable` 与 `--declarations` 互斥）。仓库包装 `tools/package-graph.ps1 -Path PATH [-Portable] [-Declarations] [-OutFile FILE]` 与 `be deps [PATH] [-Portable] [-Declarations] [-OutFile FILE]` 严格校验 JSON 无重复键、格式/唯一性/entry/import 目标；失败非零退出。测试 `tools/test-package-graph.ps1` 25 断言。
+- 文档：`docs/texture-compression.md`、`docs/trail-ribbon.md`、`docs/dynamic-font.md`、`docs/package-graph.md`、`packages/i18n/README.md`。
 
 ## 2026-12-23 默认渲染倍率和动画采样
 

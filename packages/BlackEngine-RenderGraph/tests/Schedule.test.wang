@@ -1,0 +1,59 @@
+import "../src/RenderGraph.wang" as graph;
+@Version("1")
+
+fn Chain()->graph.Graph{
+    let g=graph.New();
+    Assert(g.Import("camera","rgba8",16,8));
+    Assert(g.Target("a","rgba8",16,8));
+    Assert(g.Target("b","rgba8",16,8));
+    Assert(g.Target("c","rgba8",16,8));
+    Assert(g.Target("debug","rgba16f",4096,4096));
+    // Reverse registration order, unrelated debug branch, persistent side effect.
+    Assert(g.Pass("composite",false));Assert(g.Read("composite","b"));Assert(g.Write("composite","c"));
+    Assert(g.Pass("histogram",true));Assert(g.Read("histogram","camera"));
+    Assert(g.Pass("filter",false));Assert(g.Read("filter","a"));Assert(g.Write("filter","b"));
+    Assert(g.Pass("unused",false));Assert(g.Write("unused","debug"));
+    Assert(g.Pass("opaque",false));Assert(g.Read("opaque","camera"));Assert(g.Write("opaque","a"));
+    Assert(g.Export("c"));return g;
+}
+@Test
+fn DataDependenciesCullDeadPassesAndAliasOnlyDisjointLifetimes(){
+    let p=graph.Compile(Chain(),1024);
+    Assert(p.ok);AssertEq(p.order.Join(","),"histogram,opaque,filter,composite");
+    AssertEq(p.Physical("camera"),-1);AssertEq(p.Physical("debug"),-2);
+    AssertEq(p.Physical("a"),p.Physical("c"));
+    Assert(p.Physical("a")!=p.Physical("b"));
+    AssertEq(p.slotCount,2);AssertEq(p.bytes,1024);
+    AssertEq(p.ReadSlot(2,0),p.Physical("a"));AssertEq(p.WriteSlot(2,0),p.Physical("b"));
+    AssertEq(p.ReadSlot(0,0),-1);AssertEq(p.ReadName(0,0),"camera");
+    AssertEq(graph.Compile(Chain(),1023).error,"budget: b");
+}
+@Test
+fn InvalidEditsCannotReplaceAWorkingPlan(){
+    let active=graph.NewPipeline();
+    Assert(active.Apply(Chain(),1024));
+    let g=graph.New();
+    Assert(g.Target("water","rgba8",8,8));Assert(g.Target("sky","rgba8",8,8));
+    Assert(g.Pass("refract",false));Assert(g.Pass("reflect",false));
+    Assert(g.Read("refract","sky"));Assert(g.Write("refract","water"));
+    Assert(g.Read("reflect","water"));Assert(g.Write("reflect","sky"));
+    Assert(g.Export("sky"));
+    Assert(!active.Apply(g,2000));
+    Assert(active.error.StartsWith("cycle:"));AssertEq(active.generation,1);
+    AssertEq(active.plan.order.Join(","),"histogram,opaque,filter,composite");
+    let other=Chain();Assert(!other.Write("filter","a"));
+    Assert(!active.Apply(other,4000));Assert(active.error.StartsWith("multiple writers"));
+    Assert(!active.Apply(Chain(),1023));AssertEq(active.generation,1);
+}
+@Test
+fn RejectBrokenResourcesAndMissingProducers(){
+    let bad=graph.New();Assert(!bad.Target("color","???",16,8));
+    Assert(!graph.Compile(bad,4096).ok);
+    let g=graph.New();Assert(g.Target("missing","depth24",1,1));Assert(g.Pass("draw",true));
+    Assert(g.Read("draw","missing"));AssertEq(graph.Compile(g,12).error,"no writer: missing");
+    let ro=graph.New();Assert(ro.Import("atlas","rgba8",8,8));Assert(ro.Pass("upload",true));
+    Assert(!ro.Write("upload","atlas"));Assert(!graph.Compile(ro,256).ok);
+    let loop=graph.New();Assert(loop.Target("x","r8",1,1));Assert(loop.Pass("tap",true));
+    Assert(loop.Write("tap","x"));Assert(!loop.Read("tap","x"));
+    let border=graph.New();Assert(!border.Target("large","rgba8",32768,32));
+}

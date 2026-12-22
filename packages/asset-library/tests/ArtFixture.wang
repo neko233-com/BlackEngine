@@ -1,0 +1,206 @@
+// Integration fixture only. Run in a disposable directory with a copy of
+// assets/models/orbit.glb. Both code-like files contain plain text.
+import os;
+import binary;
+import checksum;
+import "../src/Gzip.wang" as gzip;
+import "../src/UnityArchive.wang" as archive;
+import "../src/PortableAsset.wang" as portable;
+import "../src/Library.wang" as library;
+@Version("1")
+
+class Tar {
+    data: bytes;
+    pos: int32;
+
+    fn Octal(at: int32, digits: int32, value: int32) {
+        var n=value;
+        var i=digits;
+        while (i>0) {
+            i-=1;
+            self.data[at+i]=48+n%8;
+            n=n/8;
+        }
+        Assert(n==0);
+    }
+
+    // Reserve zero-filled space directly in the archive for large fixtures.
+    fn Reserve(name: string, length: int32) -> int32 {
+        let h=self.pos;
+        let key=name.AsBytes();
+        Assert(key.Len()<100 && binary.copy(self.data,h,key,0,key.Len()));
+        self.Octal(h+100,7,420);
+        self.Octal(h+108,7,0);
+        self.Octal(h+116,7,0);
+        self.Octal(h+124,11,length);
+        self.Octal(h+136,11,0);
+        Assert(binary.copy(self.data,h+148,b"        0",0,9));
+        Assert(binary.copy(self.data,h+257,b"ustar",0,5));
+        Assert(binary.copy(self.data,h+263,b"00",0,2));
+        var sum: int32=0;
+        var i: int32=0;
+        while (i<512) {
+            sum+=self.data[h+i] as int32;
+            i+=1;
+        }
+        self.Octal(h+148,6,sum);
+        self.data[h+154]=0;
+        self.pos=h+512+((length+511)/512)*512;
+        Assert(self.pos<=self.data.Len());
+        return h+512;
+    }
+
+    fn File(name: string, body: bytes) {
+        let offset=self.Reserve(name,body.Len());
+        Assert(binary.copy(self.data,offset,body,0,body.Len()));
+    }
+
+    fn Metadata(id: string, path: string) {
+        let prefix="./"+id+"/";
+        self.File(prefix+"asset.meta",("fileFormatVersion: 2\nguid: "+id+"\n").AsBytes());
+        self.File(prefix+"pathname",path.AsBytes());
+    }
+
+    fn Asset(id: string, path: string, data: bytes) {
+        self.File("./"+id+"/asset",data);
+        self.Metadata(id,path);
+    }
+}
+
+// RFC 1952, one member, split stored blocks at the 16-bit length limit.
+fn Stored(data: bytes) -> bytes {
+    let n=data.Len();
+    let out=Bytes.New(n+18+5*((n+65534)/65535));
+    out[0]=31;
+    out[1]=139;
+    out[2]=8;
+    out[9]=255;
+    var offset: int32=0;
+    var p: int32=10;
+    while (offset<n) {
+        var takeBytes=n-offset;
+        if (takeBytes>65535) { takeBytes=65535; }
+        else { out[p]=1; }
+        binary.write_le(out,p+1,2,takeBytes);
+        binary.write_le(out,p+3,2,65535-takeBytes);
+        Assert(binary.copy(out,p+5,data,offset,takeBytes));
+        p+=5+takeBytes;
+        offset+=takeBytes;
+    }
+    Assert(p+8==out.Len());
+    binary.write_le(out,p,4,checksum.crc32(data));
+    binary.write_le(out,p+4,4,n);
+    return out;
+}
+
+fn Triangle() -> bytes {
+    let fbx=r#"; FBX 7.4.0 project file
+FBXHeaderExtension: {
+    FBXHeaderVersion: 1003
+    FBXVersion: 7400
+}
+Objects: {
+    Geometry: 1, "Geometry::Triangle", "Mesh" {
+        Vertices: *9 { a: 0,0,0,1,0,0,0,1,0 }
+        PolygonVertexIndex: *3 { a: 0,1,-3 }
+    }
+}
+"#;
+    return fbx.AsBytes();
+}
+
+// One 108 MiB inert payload followed by a small source asset. Keep one tar
+// buffer and one gzip buffer. The importer under test does all decoding.
+fn LargeMember() -> bytes {
+    let length: int32=108*1024*1024;
+    let tar=new Tar {data:Bytes.New(length+8192),pos:0};
+    let id="4123456789abcdef0123456789abcdef";
+    tar.Reserve("./"+id+"/asset",length);
+    tar.Metadata(id,"Assets/Notes/Placeholder.txt");
+    tar.Asset("1123456789abcdef0123456789abcdef","Assets/Models/Triangle.fbx",Triangle());
+    Assert(tar.pos+1024<=tar.data.Len());
+    return Stored(tar.data);
+}
+
+fn Write(glb: bytes, bad: bool) {
+    var output="sample.unitypackage";
+    var last="Assets/Plugins/Sample.dll";
+    if (bad) {
+        output="bad.unitypackage";
+        last="Assets/../Sample.dll";
+    }
+    let tar=new Tar {data:Bytes.New(glb.Len()+16384),pos:0};
+    tar.Asset("0123456789abcdef0123456789abcdef","Assets/Models/Orbit.glb",glb);
+    tar.Asset("1123456789abcdef0123456789abcdef","Assets/Models/Triangle.fbx",Triangle());
+    tar.Asset("2123456789abcdef0123456789abcdef","Assets/Scripts/Example.cs",b"inert script fixture");
+    tar.Asset("3123456789abcdef0123456789abcdef",last,b"inert plugin fixture");
+    let packed=Stored(tar.data.Slice(0,tar.pos+1024));
+    let unpacked=gzip.Decode(packed,tar.pos+1024);
+    if (!unpacked.ok) { Panic(unpacked.error); }
+    let result=archive.Read(unpacked.data);
+    if (bad) {
+        Assert(!result.ok && result.entries.Len()==0 && result.error.StartsWith("unity tar: unsafe pathname"));
+    } else {
+        if (!result.ok) { Panic(result.error); }
+        Assert(result.entries.Len()==4);
+        var i: int32=0;
+        while (i<4) {
+            let item=result.entries.Get(i);
+            let check=portable.Inspect(item.path,unpacked.data,item.offset,item.size);
+            if (i==0) { Assert(check.ok && check.kind=="model/glb" && item.size==glb.Len()); }
+            if (i==1 && (!check.ok || check.kind!="source/fbx")) {
+                Panic(item.path+" "+check.error+" kind="+check.kind);
+            }
+            if (i>=2) { Assert(!check.ok && check.error=="unsupported"); }
+            i+=1;
+        }
+    }
+    let saved=Sys.FsWriteByteBuf(output,packed);
+    if (!Json.AsBool(Json.Get(saved,"ok"))) { Panic("Cannot write "+output); }
+    Io.Println(output+" bytes="+ToString(packed.Len())+" entries="+ToString(result.entries.Len())+" "+result.error);
+}
+
+fn ReadGlb(path: string) -> bytes {
+    let input=Sys.FsReadBytes(path);
+    if (!Json.AsBool(Json.Get(input,"ok"))) { Panic("Cannot read GLB in working directory: "+path); }
+    let hex=Json.AsString(Json.Get(input,"value"));
+    if (hex.Len()==0 || hex.Len()>2097152) { Panic("Expected a GLB up to 1 MiB"); }
+    return Crypto.HexDecodeBytes(hex);
+}
+
+// Verify the runtime group through public Library APIs after be art import.
+fn Verify() {
+    let group=library.Create();
+    Assert(library.Load(group,"project","demoart","art"));
+    AssertEq(group.count,1);
+    let path=library.Path(group,"u0123456789abcdef0123456789abcdef");
+    Assert(path.EndsWith(".glb"));
+    AssertEq(library.Path(group,"u1123456789abcdef0123456789abcdef"),"");
+    AssertEq(library.Path(group,"u2123456789abcdef0123456789abcdef"),"");
+    AssertEq(library.Path(group,"u3123456789abcdef0123456789abcdef"),"");
+    let original=ReadGlb("orbit.glb");
+    let loaded=ReadGlb(path);
+    AssertEq(loaded.Len(),original.Len());
+    var i: int32=0;
+    while (i<original.Len()) {
+        if (loaded[i]!=original[i]) { Panic("GLB differs at byte "+ToString(i)); }
+        i+=1;
+    }
+    Io.Println("demoart/art count=1 GLB identical bytes="+ToString(i)+" FBX/CS/DLL absent");
+}
+
+fn main() {
+    let args=Os.Args();
+    if (args.Len()!=1) { Panic("ArtFixture expects one GLB path, --large or --verify"); }
+    if (args.Get(0)=="--verify") { Verify(); return; }
+    if (args.Get(0)=="--large") {
+        let data=LargeMember();
+        let saved=Sys.FsWriteByteBuf("large.unitypackage",data);
+        if (!Json.AsBool(Json.Get(saved,"ok"))) { Panic("Cannot write large.unitypackage"); }
+        Io.Println("large.unitypackage bytes="+ToString(data.Len()));
+        return;
+    }
+    let glb=ReadGlb(args.Get(0));
+    Write(glb,false);
+    Write(glb,true);
+}

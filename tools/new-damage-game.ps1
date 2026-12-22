@@ -42,10 +42,14 @@ try {
         throw 'Review the pinned Demo2D revision before exporting damage text'
     }
     $src="$work/src"
-    $rules=ReviewedText "$src/main.wang" 'C6E2809CCFE3832E33C6EB65E0FD0E304093E5CCDC7A66D588BC823F81D449B0'
-    $adapter=ReviewedText "$src/gameplay.wang" '4FB03C25CC75E4076E1CE32D0CB8B7F2170540543CF9B66E49D454BDEA99ECEA'
+    $null=ReviewedText "$src/main.wang" 'C5CE7A6ACDDE818C299C2E887320CDC873B7319F5EFF6EC72AD165F9876EEE75'
+    $rulesPath="$src/Rules.wang"
+    $rules=ReviewedText $rulesPath '069C365367F707149195F1E57AC7E278DB8937F43D30D109AE6CFBAFC6327109'
+    $adapter=ReviewedText "$src/gameplay.wang" 'C66F4038CA011E4C85331F7C7A2631F8F7FB38DEC8A9104C5A695DAB233B640C'
     if ($Arcade) {
         # The optional overlay has independent hashes and never changes the pinned base.
+        $rulesPath="$src/main.wang"
+        $adapter=$adapter.Replace('import "Rules.wang" as game;','import "main.wang" as game;')
         $rules=ReviewedText "$demo/src/main.wang" 'B887BE73FB8930988D2DC9679F64F5815B68C7AADE007258B6FD946005ECE7CD'
         $anime=ReviewedText "$demo/src/Anime.wang" '7104E03222471A83AF02EA6B8B3E90B95568CBBF5C569687F8455D1CCB4AB412'
         [IO.File]::WriteAllText("$src/Anime.wang",$anime)
@@ -98,33 +102,25 @@ try {
     } else {
         # Record the position before the simulation removes the defeated enemy.
         # Preserve constants, input, random state and scoring.
-        $step='pub fn Step(prev: GameState, inp: InputState, dt: float64) -> GameState {'
-        $rules=$rules.Replace($step,@'
-pub fn Step(prev: GameState, inp: InputState, dt: float64) -> GameState {
-    let unused: List<float64> = List.New();
-    return StepWithHits(prev, inp, dt, unused);
-}
-
-pub fn StepWithHits(prev: GameState, inp: InputState, dt: float64, hits: List<float64>) -> GameState {
-    hits.Clear();
-'@)
-        $rules=$rules.Replace('fn damage_enemy(s: GameState, ei: int64, dmg: int64) {','fn damage_enemy(s: GameState, ei: int64, dmg: int64, hits: List<float64>) {')
-        $rules=$rules.Replace('damage_enemy(s, ei, 1);','damage_enemy(s, ei, 1, hits);')
-        $rules=$rules.Replace('    e.hp = e.hp - dmg;',@'
-    if (e.hp > 0 && dmg > 0) {
-        hits.Push(e.x);
-        hits.Push(e.y);
-        hits.Push(dmg as float64);
-    }
-    e.hp = e.hp - dmg;
+        # The next simulation snapshot owns its events. The adapter reads
+        # this tick's triples without passing a borrowed list into Step.
+        $rules=$rules.Replace('    flashes: List<Enemy>;', "    hitPoints: List<float64>;`n    flashes: List<Enemy>;")
+        $rules=$rules.Replace('        enemies: none,',"        hitPoints: List.New(),`n        enemies: none,")
+        $rules=$rules.Replace('        enemies: es, flashes:',"        hitPoints: List.New(),`n        enemies: es, flashes:")
+        $rules=$rules.Replace('        e.flash = 6;',@'
+        self.hitIds.Push(e.uid);
+        self.hitPoints.Push(e.x);
+        self.hitPoints.Push(e.y);
+        self.hitPoints.Push(dmg as float64);
+        e.flash = 6;
 '@)
     }
     # The parallel ID stream preserves the public position / amount triples.
     $rules=$rules.Replace('    flashes: List<Enemy>;', "    hitIds: List<int64>;`n    flashes: List<Enemy>;")
     $rules=$rules.Replace('        enemies: none,',"        hitIds: List.New(),`n        enemies: none,")
     $rules=$rules.Replace('        enemies: es, flashes:',"        hitIds: List.New(),`n        enemies: es, flashes:")
-    $rules=$rules.Replace('hits.Push(e.x);','s.hitIds.Push(e.uid); hits.Push(e.x);')
-    [IO.File]::WriteAllText("$src/main.wang",$rules)
+    if ($Arcade) { $rules=$rules.Replace('hits.Push(e.x);','s.hitIds.Push(e.uid); hits.Push(e.x);') }
+    [IO.File]::WriteAllText($rulesPath,$rules)
     # The GPU adapter owns a separate binding and reusable event buffer per session.
     $adapter=$adapter.Replace('@version("1")',('import "damage_binding.wang" as damage;'+[char]10+'import "BattleNumberHelper.wang" as numbers;'+[char]10+'@version("1")'))
     $adapter=$adapter.Replace('    state: game.GameState;',@'
@@ -160,18 +156,45 @@ pub fn StepWithHits(prev: GameState, inp: InputState, dt: float64, hits: List<fl
     damage.emit(p.damageText, p.batch, camera(p.state.x, 240.0, p.w), camera(p.state.y, 144.0, p.h), p.w, p.h);
     hud(p);
 '@)
+    if (!$Arcade) {
+        $adapter=$adapter.Replace('p.state = game.StepWithHits(p.state, input, 1.0 / 60.0, hits);',@'
+p.state = game.Step(p.state, input, 1.0 / 60.0);
+                hits.Clear();
+                var point: int32 = 0;
+                while (point < p.state.hitPoints.Len()) {
+                    hits.Push(p.state.hitPoints.Get(point));
+                    point += 1;
+                }
+'@)
+    }
     [IO.File]::WriteAllText("$src/gameplay.wang",$adapter)
     [IO.File]::Copy("$templates/battle-number.wang.in","$src/BattleNumberHelper.wang")
-    [IO.File]::Copy("$templates/battle-number.test.wang.in","$work/tests/battle_number.test.wang")
+    $test=[IO.File]::ReadAllText("$templates/battle-number.test.wang.in")
+    if (!$Arcade) { $test=$test.Replace('import "../src/main.wang" as game;','import "../src/Rules.wang" as game;') }
+    [IO.File]::WriteAllText("$work/tests/battle_number.test.wang",$test)
     [IO.File]::Copy("$templates/damage-component.wang.in","$src/BMFontComp233.wang")
     [IO.File]::Copy("$PSScriptRoot/../packages/damage-motion/src/Lib.wang","$src/damage_motion.wang")
-    [IO.File]::Copy("$templates/damage-component.test.wang.in","$work/tests/damage.test.wang")
+    $test=[IO.File]::ReadAllText("$templates/damage-component.test.wang.in")
+    if (!$Arcade) { $test=$test.Replace('import "../src/main.wang" as game;','import "../src/Rules.wang" as game;') }
+    [IO.File]::WriteAllText("$work/tests/damage.test.wang",$test)
     [IO.File]::WriteAllText("$work/assets/damage.prefab",'{"format":"blackengine.damage-prefab/1","node":1,"script":"BMFontComp233","enabled":true,"digits":[32,33,34,35,36,37,38,39,40,41],"color":"FFD45C","duration":45,"size":5,"tween":"punch","power":100}')
     $binding=& "$PSScriptRoot/stage-damage-prefab.ps1" -Project $work -SourceDirectory $src
     [IO.File]::WriteAllText("$src/damage_binding.wang",$binding)
     [IO.File]::Copy("$PSScriptRoot/../docs/damage-game.md","$work/DAMAGE.md")
     [IO.File]::AppendAllText("$work/AGENTS.md","`n- See DAMAGE.md. Keep assets/damage.prefab, src/BMFontComp233.wang, src/damage_motion.wang and the tick hooks in src/gameplay.wang together. Player staging regenerates damage_binding.wang only in its isolated source copy.`n")
-    $null=& "$PSScriptRoot/templates.ps1" -Action Check -Project $work
+    # Report source diagnostics before discarding the unpublished project.
+    # Keep successful CLI output limited to the original project JSON.
+    $diagnostics=[Collections.Generic.List[string]]::new()
+    try {
+        & "$PSScriptRoot/templates.ps1" -Action Check -Project $work | ForEach-Object {
+            if ($diagnostics.Count -lt 8 -and $_ -match '^error:|^\s*--> ') {
+                $diagnostics.Add(([string]$_).Replace($work,'<project>'))
+            }
+        }
+    } catch {
+        if (!$diagnostics.Count) { throw }
+        throw "Damage template check failed before project creation.`n$($diagnostics -join [char]10)"
+    }
     [IO.Directory]::Move($work,$Project)
     $info
 } finally {

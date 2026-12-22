@@ -1,0 +1,156 @@
+// Test-only. AppKit focus and GPU readback are real. Key events stay in
+// this process. Controller identity, masks and frame times are scripted.
+import gui;
+import os;
+import checksum;
+import "AppEvents.wang" as events;
+import "../src/Session.wang" as session;
+import "../src/Combat.wang" as game;
+import "../src/Input.wang" as input;
+import "../src/Replay.wang" as playback;
+import "../src/Arena.wang" as arena;
+import "../src/Impact.wang" as impact;
+import "../src/Presentation.wang" as presentation;
+import "../src/Capture.wang" as capture;
+import "../../../src/render/FixedTick.wang" as fixed;
+@Version("1")
+
+fn Sample(v: gui.Ui,s: session.Session,clock: fixed.FixedStepper,
+          device: int64,mask: int64,us: int64,steps: int64) {
+    gui.poll(v);
+    Assert(!v.close && v.width==1280 && v.height==720);
+    let dt=s.Poll(v,device,mask,us);
+    let result=fixed.StepperAdvance(clock,dt,clock.TickMs);
+    Assert(result.Ok && !result.Overflow && result.Steps==steps);
+    if (s.paused) { Assert(dt==0 && steps==0); }
+}
+
+// Hold presentation age constant so that only the pause indicator changes.
+fn Draw(v: gui.Ui,scene: arena.View,post: impact.Pass,renderer: presentation.Renderer,
+        s: session.Session,prior: game.State,state: game.State,alpha: int64,label: string) -> int64 {
+    Assert(gui.activate(v));
+    renderer.DrawSession(v,scene,post,prior,state,alpha,200,1000,0,s.keys.focused,s.paused);
+    var crc: int64=0;
+    if (label!="") {
+        gui.clip(v,0,0,0,0);
+        let pixels=capture.Read(v.width,v.height,label,true);
+        crc=checksum.crc32(pixels);
+        Assert(crc!=0);
+    }
+    gui.present(v);
+    return crc;
+}
+
+fn main() {
+    if (os.platform()!="macos") { Io.Println("FocusProbe requires AppKit"); os.exit(1); }
+    let v=gui.window("Chrono Arena  /  Focus recovery",1280,720);
+    let scene=arena.New(v);
+    let post=impact.New(v);
+    let renderer=presentation.New(false);
+    let s=session.New();
+    let clock=fixed.StepperNew(fixed.DtFromFps(120),8);
+    let reference=input.New();
+    let tape=playback.New();
+    let audit=playback.NewAudit();
+    var state=game.New();
+    var prior=game.New();
+    var oracle=game.New();
+    events.WaitFocused(s.keys,v);
+    Sample(v,s,clock,7,0,0,0);
+    var focusCrc: int64=0;
+    var padCrc: int64=0;
+    while (state.tick<playback.CANCEL_TICKS) {
+        let t=state.tick;
+        // Integer ceiling boundaries give exactly one 120 Hz step each.
+        let us=((t+1)*1000000+119)/120-(t*1000000+119)/120;
+        if (t==40) {
+            Assert(state.stop==7 && clock.Accumulator==0);
+            events.QueueKey(38);
+            Sample(v,s,clock,7,114,4166,0);
+            Assert(s.keys.attack && s.controller.controls.dodge && s.controller.controls.dx==1);
+            events.QueueKey(15);
+            Sample(v,s,clock,7,114,0,0);
+            // The later reset is queued behind attack. Neither sample has
+            // reached a tick yet. Losing focus must clear both of them.
+            Assert(s.keys.attack && !s.keys.reset && s.keys.PendingReset() && clock.AlphaQ==500000);
+            let before=fixed.StepperHash(clock);
+            let hash=game.Hash(state);
+            let active=Draw(v,scene,post,renderer,s,prior,state,clock.AlphaQ,"before-blur");
+            let other=gui.window("Focus transfer",320,180);
+            let second=input.New();
+            events.WaitFocused(second,other);
+            events.QueueKey(38);
+            gui.poll(other);
+            input.Poll(second,other);
+            Assert(second.attack);
+            Sample(v,s,clock,7,114,3000001,0);
+            Assert(!s.keys.focused && s.paused && !s.keys.attack && !s.keys.reset && !s.keys.PendingReset());
+            Assert(s.controller.device== -1 && !s.controller.controls.dodge && !s.controller.controls.attack);
+            Assert(s.controller.controls.dx==0 && !s.controller.controls.slow);
+            focusCrc=Draw(v,scene,post,renderer,s,prior,state,clock.AlphaQ,"paused-focus");
+            Assert(active!=focusCrc);
+            Sample(v,s,clock,7,240,3000001,0);
+            Assert(!s.keys.focused && s.paused);
+            events.FocusWindow(v);
+            Assert(gui.activate(v));
+            events.QueueKey(38);
+            Sample(v,s,clock,7,240,3000001,0);
+            Assert(v.key==74 && s.keys.focused && !s.paused && !s.keys.attack);
+            Assert(!s.controller.controls.reset && !s.controller.controls.dodge && !s.controller.controls.attack);
+            Assert(fixed.StepperHash(clock)==before && game.Hash(state)==hash && s.remainder==0);
+            let resumed=Draw(v,scene,post,renderer,s,prior,state,clock.AlphaQ,"resumed-focus");
+            Assert(active==resumed);
+            input.Release(second);
+            gui.shutdown(other);
+            Assert(gui.activate(v));
+            Sample(v,s,clock,7,0,0,0);
+            // Re-enter the authored action on release and a fresh press.
+            events.QueueKey(14);
+            Sample(v,s,clock,7,114,0,0);
+            Assert(s.keys.field && s.controller.controls.dodge && s.controller.controls.attack);
+            Sample(v,s,clock,7,0,us-4166,1);
+        } else if (t==41) {
+            Assert(state.stop==6 && state.queuedDodge==12 && state.queuedAttack==20);
+            let accepted=game.Hash(state);
+            let before=fixed.StepperHash(clock);
+            let fraction=s.remainder;
+            Sample(v,s,clock,7,128,0,0);
+            Assert(s.controller.controls.reset);
+            Sample(v,s,clock,-1,0,5000001,0);
+            Assert(s.keys.focused && s.paused && !s.controller.controls.reset);
+            padCrc=Draw(v,scene,post,renderer,s,prior,state,clock.AlphaQ,"paused-pad");
+            Sample(v,s,clock,-1,0,5000001,0);
+            Sample(v,s,clock,9,240,5000001,0);
+            Assert(!s.paused && s.controller.device==9);
+            Assert(!s.controller.controls.attack && !s.controller.controls.dodge && !s.controller.controls.reset);
+            Assert(fixed.StepperHash(clock)==before && s.remainder==fraction && game.Hash(state)==accepted);
+            let resumed=Draw(v,scene,post,renderer,s,prior,state,clock.AlphaQ,"resumed-pad");
+            Assert(resumed!=padCrc && focusCrc!=padCrc);
+            Sample(v,s,clock,9,240,us,1);
+        } else if (t<33) { Sample(v,s,clock,7,2,us,1); }
+        else if (t==33) { Sample(v,s,clock,7,16,us,1); }
+        else if (t<40) { Sample(v,s,clock,7,0,us,1); }
+        else { Sample(v,s,clock,9,0,us,1); }
+        Assert(!s.paused && s.keys.focused && clock.Tick==t+1);
+        tape.FeedCancel(reference,t);
+        oracle=game.Step(oracle,reference.dx,reference.dz,reference.attack,
+                         reference.dodge,reference.slow,reference.field);
+        input.Consume(reference);
+        let next=s.Step(state);
+        Assert(game.Hash(next)==game.Hash(oracle));
+        audit.Observe(state,next);
+        prior=state;
+        state=next;
+        Draw(v,scene,post,renderer,s,prior,state,clock.AlphaQ,"");
+    }
+    audit.Verify(state);
+    Assert(clock.Overflows==0 && clock.Dropped==0 && clock.Accumulator==0 && s.remainder==0);
+    let rendererName=v.host.renderer;
+    s.Blur();
+    input.Release(reference);
+    impact.Release(v,post);
+    arena.Release(v,scene);
+    gui.shutdown(v);
+    Io.Println("focus_probe {rendererName} 1280x720 focus={focusCrc} pad={padCrc}");
+    Io.Println("session_replay appkit=1 mappedReconnect=1 tick={state.tick} trace={audit.digest} hash="+ToString(game.Hash(state))+" dropped=0");
+}

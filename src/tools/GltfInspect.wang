@@ -1,10 +1,12 @@
 // Offline glTF 2.0 / GLB inspector built on the official wang-gltf package.
-// Usage: gltf-inspect <input.gltf|input.glb>
+// Usage: gltf-inspect <input.gltf|input.glb> [--skinned]
 // Prints one deterministic JSON summary; exits non-zero on invalid input,
 // malformed GLB containers, missing external buffers or invalid buffer sizes.
 import os;
 import fs;
 import "../../packages/wang-gltf/src/lib.wang" as gltf;
+import "../../packages/wang-gltf/src/SkinnedAsset.wang" as skin;
+import "../render/SkinUpload.wang" as upload;
 @Version("1")
 
 class Loaded {
@@ -42,11 +44,10 @@ fn JoinDir(input: string, uri: string) -> string {
     return input.Substr(0, slash + 1) + uri;
 }
 
-fn Load(input: string) -> Loaded {
-    let bytes = fs.read_byte_buf(input);
-    let isGlb = bytes.Len() >= 4 && bytes[0] == 0x67 && bytes[1] == 0x6c && bytes[2] == 0x54 && bytes[3] == 0x46;
+fn Load(input: string, data: bytes) -> Loaded {
+    let isGlb = data.Len() >= 4 && data[0] == 0x67 && data[1] == 0x6c && data[2] == 0x54 && data[3] == 0x46;
     if (isGlb) {
-        let glb = gltf.ParseGlb(bytes);
+        let glb = gltf.ParseGlb(data);
         if (!glb.Ok) { Panic("Invalid GLB: " + glb.Error); }
         return new Loaded { Doc: glb.Document, Bin: glb.Bin, Container: "glb" };
     }
@@ -81,49 +82,48 @@ fn PrimitiveStat(doc: gltf.Document, prim: gltf.Primitive) -> int64 {
     return 0;
 }
 
-fn MaterialJson(m: gltf.Material) -> string {
-    var bc = "[";
+// The runtime importer validates all tracks. Bound the additional sample work
+// and CLI output independently of the number and length of authored names.
+fn InspectSkinned(data: bytes) -> string {
+    let asset = skin.Read(data);
+    if (!asset.ok) { Panic("Invalid skinned GLB: " + asset.error); }
+    let ready = upload.TryPrepare(asset,60);
+    if (!ready.ok) { Panic("Invalid skinned GLB: " + ready.error); }
+    let p=ready.rest;
+    let maps=ready.decoded;
+    let plan=ready.plan;
+    var clips = "[";
     var i: int32 = 0;
-    while (i < m.Pbr.BaseColorFactor.Len()) {
-        if (i > 0) { bc = bc + ","; }
-        bc = bc + ToString(m.Pbr.BaseColorFactor.Get(i));
+    while (i < asset.clips.Len() && i < 32) {
+        if (!p.Sample(asset, i, 0.0, 1.0)) {
+            Panic("Invalid skinned GLB: failed start pose at clip " + ToString(i));
+        }
+        let clip = asset.clips.Get(i);
+        var name = clip.name;
+        let omitted = name.Len() > 128;
+        if (omitted) { name = ""; }
+        if (i > 0) { clips += ","; }
+        clips += "\{\"index\":" + ToString(i) + ",\"name\":" + Json.Stringify(Json.FromString(name)) +
+            ",\"nameOmitted\":" + ToString(omitted) + ",\"durationSeconds\":" + ToString(clip.duration) + "}";
         i += 1;
     }
-    bc = bc + "]";
-    var ds: string = "false";
-    if (m.DoubleSided) { ds = "true"; }
-    return "\{\"name\":\"" + Esc(m.Name) + "\",\"baseColorFactor\":" + bc +
-        ",\"baseColorTexture\":" + ToString(m.Pbr.BaseColorTexture) +
-        ",\"metallic\":" + ToString(m.Pbr.MetallicFactor) +
-        ",\"roughness\":" + ToString(m.Pbr.RoughnessFactor) +
-        ",\"metallicRoughnessTexture\":" + ToString(m.Pbr.MetallicRoughnessTexture) +
-        ",\"normalTexture\":" + ToString(m.NormalTexture) +
-        ",\"occlusionTexture\":" + ToString(m.OcclusionTexture) +
-        ",\"emissiveTexture\":" + ToString(m.EmissiveTexture) +
-        ",\"alphaMode\":\"" + Esc(m.AlphaMode) + "\",\"alphaCutoff\":" + ToString(m.AlphaCutoff) +
-        ",\"doubleSided\":" + ds + "}";
-}
-
-fn Esc(s: string) -> string {
-    var out = "";
-    var i: int32 = 0;
-    while (i < s.Len()) {
-        let c = s.Substr(i, 1);
-        if (c == "\"") { out = out + "\\\""; }
-        else if (c == "\\") { out = out + "\\\\"; }
-        else { out = out + c; }
-        i += 1;
-    }
-    return out;
+    return ",\"skinned\":true,\"joints\":" + ToString(asset.joints.Len()) +
+        ",\"texturePixels\":" + ToString(maps.pixels) + ",\"drawsAt60Joints\":" + ToString(plan.parts.Len()) +
+        ",\"fingerprint\":\"" + asset.fingerprint + "\",\"clips\":" + clips + "]" +
+        ",\"sampledClips\":" + ToString(i) + ",\"clipsTruncated\":" + ToString(i < asset.clips.Len());
 }
 
 fn main() {
     let args = Os.Args();
-    if (args.Len() < 1) {
-        Panic("Usage: gltf-inspect <input.gltf|input.glb>");
+    if (args.Len() < 1 || args.Len() > 2 || (args.Len() == 2 && args.Get(1) != "--skinned")) {
+        Panic("Usage: gltf-inspect <input.gltf|input.glb> [--skinned]");
     }
     let input = args.Get(0);
-    let loaded = Load(input);
+    let content = fs.read_byte_buf(input);
+    var extra = "";
+    // Reject unsupported GLBs before any general-purpose external URI reads.
+    if (args.Len() == 2) { extra = InspectSkinned(content); }
+    let loaded = Load(input, content);
     let doc = loaded.Doc;
     let external: List<bytes> = List.New();
     var externalBuffers: int64 = 0;
@@ -162,18 +162,11 @@ fn main() {
         }
         mi += 1;
     }
-    var materialJson = "[";
-    var mj: int32 = 0;
-    while (mj < doc.Materials.Len()) {
-        if (mj > 0) { materialJson = materialJson + ","; }
-        materialJson = materialJson + MaterialJson(doc.Materials.Get(mj));
-        mj += 1;
-    }
-    materialJson = materialJson + "]";
-    let out = "\{\"format\":\"blackengine.gltf-inspect/1\",\"ok\":true,\"input\":\"" + Esc(input) +
-        "\",\"container\":\"" + loaded.Container +
-        "\",\"version\":\"" + Esc(doc.Version) + "\",\"generator\":\"" + Esc(doc.Generator) +
-        "\",\"scene\":" + ToString(doc.Scene as int64) +
+    let out = "\{\"format\":\"blackengine.gltf-inspect/1\",\"ok\":true,\"input\":" + Json.Stringify(Json.FromString(input)) +
+        ",\"container\":\"" + loaded.Container +
+        "\",\"version\":" + Json.Stringify(Json.FromString(doc.Version)) +
+        ",\"generator\":" + Json.Stringify(Json.FromString(doc.Generator)) +
+        ",\"scene\":" + ToString(doc.Scene as int64) +
         ",\"scenes\":" + ToString(doc.Scenes.Len() as int64) +
         ",\"nodes\":" + ToString(doc.Nodes.Len() as int64) +
         ",\"meshes\":" + ToString(doc.Meshes.Len() as int64) +
@@ -181,7 +174,6 @@ fn main() {
         ",\"vertices\":" + ToString(vertices) +
         ",\"triangles\":" + ToString(triangles) +
         ",\"materials\":" + ToString(doc.Materials.Len() as int64) +
-        ",\"materialSummaries\":" + materialJson +
         ",\"textures\":" + ToString(doc.Textures.Len() as int64) +
         ",\"images\":" + ToString(doc.Images.Len() as int64) +
         ",\"samplers\":" + ToString(doc.Samplers.Len() as int64) +
@@ -190,6 +182,6 @@ fn main() {
         ",\"cameras\":" + ToString(doc.Cameras.Len() as int64) +
         ",\"accessors\":" + ToString(doc.Accessors.Len() as int64) +
         ",\"buffers\":" + ToString(doc.Buffers.Len() as int64) +
-        ",\"externalBuffers\":" + ToString(externalBuffers) + "}";
+        ",\"externalBuffers\":" + ToString(externalBuffers) + extra + "}";
     Io.Println(out);
 }

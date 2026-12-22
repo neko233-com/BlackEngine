@@ -1,0 +1,213 @@
+// Windowless desktop deployment diagnostics. Resolving GL symbols alone
+// never establishes that a driver has created a usable context.
+import "DesktopGL.wang" as gl;
+import os;
+@Version("1")
+
+pub fn Backend(host:string)->string {
+    if(host=="macos"){return "AppKit/CGL";}
+    if(host=="linux"){return "X11/GLX";}
+    if(host=="windows"){return "Win32/WGL";}
+    return "";
+}
+
+pub fn StartError(host:string,display:bool,missingSystem:bool,missingRuntime:bool)->string {
+    if(Backend(host)==""){return "unsupported";}
+    if(missingSystem){return "system";}
+    if(missingRuntime){return "runtime";}
+    if(host=="linux" && !display){return "display";}
+    return "";
+}
+
+pub fn SessionError(connected:bool,glx:bool)->string {
+    if(!connected){return "display";}
+    if(!glx){return "glx";}
+    return "";
+}
+
+pub fn Recovery(code:string)->string {
+    if(code==""){return "";}
+    if(code=="arguments"){return "Use --status or --context.";}
+    if(code=="gui"){return "Verify the GUI runtime and the platform GL loader.";}
+    if(code=="unsupported"){return "Use a supported desktop host.";}
+    if(code=="system"){return "Repair the OS graphical runtime or graphics driver. Check missingSystem.";}
+    if(code=="runtime"){return "Restore the matching architecture's text/image runtime libraries. Check missingRuntime.";}
+    if(code=="display"){return "Start an X11 or XWayland desktop session with a valid DISPLAY.";}
+    if(code=="glx"){return "Use an X11 display with the GLX extension enabled.";}
+    if(code=="unavailable"){return "Check an existing WGL or GLX context with InspectCurrent.";}
+    if(code=="no-context"){return "Make the host GL context current before checking it.";}
+    if(code=="restore" || code=="not-current" || code=="destroy"){return "Close contexts on the creating thread in reverse order.";}
+    return "Check the graphics driver or OS update and use an accelerated desktop GL 2.1 compatibility context.";
+}
+
+pub fn DriverError(version:string,renderer:string)->string {
+    if(version=="" || renderer==""){return "no-context";}
+    let lower=renderer.ToLower();
+    if(lower.Contains("software") || lower.Contains("swiftshader") || lower.Contains("llvmpipe") ||
+       lower.Contains("softpipe") || lower.Contains("basic render") || lower.Contains("gdi generic")){
+        return "software";
+    }
+    let v=version.AsBytes();
+    if(v.Len()<3 || v[0]<50 || v[0]>57 || v[1]!=46 || v[2]<48 || v[2]>57 ||
+       (v[0]==50 && v[2]==48)){return "version";}
+    if(version.ToLower().Contains("core profile")){return "profile";}
+    return "";
+}
+
+fn Strings(values:List<string>)->json {
+    let result=Json.Array();
+    var i:int32=0;
+    while(i<values.Len()){
+        Json.Push(result,Json.FromString(values.Get(i)));i+=1;
+    }
+    return result;
+}
+
+pub class Report {
+    host:string;code:string;session:string;context:string;readback:string;renderer:string;version:string;
+    system:List<string>;runtime:List<string>;missingSystem:List<string>;missingRuntime:List<string>;
+
+    pub fn JsonReport()->json {
+        let row=Json.Object();
+        Json.Put(row,"format",Json.FromString("be.desktop-runtime/1"));
+        Json.Put(row,"ok",Json.FromBool(self.code==""));
+        Json.Put(row,"platform",Json.FromString(self.host));
+        Json.Put(row,"backend",Json.FromString(Backend(self.host)));
+        Json.Put(row,"system",Strings(self.system));
+        Json.Put(row,"runtime",Strings(self.runtime));
+        Json.Put(row,"missingSystem",Strings(self.missingSystem));
+        Json.Put(row,"missingRuntime",Strings(self.missingRuntime));
+        Json.Put(row,"session",Json.FromString(self.session));
+        Json.Put(row,"context",Json.FromString(self.context));
+        Json.Put(row,"version",Json.FromString(self.version));
+        Json.Put(row,"renderer",Json.FromString(self.renderer));
+        Json.Put(row,"readback",Json.FromString(self.readback));
+        Json.Put(row,"code",Json.FromString(self.code));
+        Json.Put(row,"recovery",Json.FromString(Recovery(self.code)));
+        return row;
+    }
+
+    pub fn Diagnostic()->string {
+        if(self.code==""){return "";}
+        var detail="platform: backend "+Backend(self.host)+" unavailable ("+self.code+"). "+Recovery(self.code);
+        var i:int32=0;
+        while(i<self.missingSystem.Len()){detail+=" "+self.missingSystem.Get(i);i+=1;}
+        i=0;
+        while(i<self.missingRuntime.Len()){detail+=" "+self.missingRuntime.Get(i);i+=1;}
+        return detail;
+    }
+
+    fn Require(lib:string,symbol:string,extra:bool){
+        let missing=!gl.Available(lib,symbol);
+        if(extra){
+            if(!self.runtime.Contains(lib)){self.runtime.Push(lib);}
+            if(missing){self.missingRuntime.Push(lib+"!"+symbol);}
+        }else{
+            if(!self.system.Contains(lib)){self.system.Push(lib);}
+            if(missing){self.missingSystem.Push(lib+"!"+symbol);}
+        }
+    }
+
+    fn Preflight(){
+        var display=true;
+        if(self.host=="macos"){
+            self.Require("/usr/lib/libobjc.A.dylib","objc_msgSend",false);
+            self.Require("/usr/lib/libSystem.B.dylib","clock_gettime",false);
+            self.Require("/System/Library/Frameworks/AppKit.framework/AppKit","NSApplicationMain",false);
+            self.Require("/System/Library/Frameworks/CoreText.framework/CoreText","CTLineDraw",false);
+            self.Require("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics","CGContextDrawImage",false);
+            self.Require("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation","CFRelease",false);
+            self.Require("/System/Library/Frameworks/OpenGL.framework/OpenGL","CGLGetCurrentContext",false);
+            self.Require("/System/Library/Frameworks/OpenGL.framework/OpenGL","glGetString",false);
+        }else if(self.host=="windows"){
+            self.Require("kernel32.dll","QueryPerformanceCounter",false);
+            self.Require("user32.dll","CreateWindowExW",false);
+            self.Require("gdi32.dll","ChoosePixelFormat",false);
+            self.Require("dwmapi.dll","DwmSetWindowAttribute",false);
+            self.Require("gdiplus.dll","GdiplusStartup",false);
+            self.Require("opengl32.dll","wglCreateContext",false);
+            self.Require("opengl32.dll","glGetString",false);
+            self.Require("opengl32.dll","wglGetProcAddress",false);
+            self.Require("opengl32.dll","wglGetCurrentContext",false);
+        }else if(self.host=="linux"){
+            self.Require("libc.so.6","clock_gettime",false);
+            self.Require("libX11.so.6","XOpenDisplay",false);
+            self.Require("libX11.so.6","XCloseDisplay",false);
+            self.Require("libGL.so.1","glXQueryExtension",false);
+            self.Require("libGL.so.1","glXGetCurrentContext",false);
+            self.Require("libGL.so.1","glXGetProcAddressARB",false);
+            self.Require("libGL.so.1","glXCreateContext",false);
+            self.Require("libGL.so.1","glGetString",false);
+            self.Require("libXft.so.2","XftFontOpenName",true);
+            self.Require("libfontconfig.so.1","FcConfigGetCurrent",true);
+            self.Require("libgdk_pixbuf-2.0.so.0","gdk_pixbuf_new_from_file",true);
+            self.Require("libgobject-2.0.so.0","g_object_unref",true);
+            self.Require("libglib-2.0.so.0","g_error_free",true);
+            let env=Sys.OsEnv("DISPLAY");
+            display=Json.AsBool(Json.Get(env,"ok")) && Json.AsString(Json.Get(env,"value")).Trim()!="";
+        }
+        self.code=StartError(self.host,display,self.missingSystem.Len()>0,self.missingRuntime.Len()>0);
+        if(self.host=="linux" && self.code==""){self.CheckDisplay();}
+    }
+
+    // Query the real server without creating a context or a native window.
+    fn CheckDisplay(){
+        self.session="failed";
+        let display=Ptr.CallPtr(Ptr.Resolve("libX11.so.6","XOpenDisplay"),Ptr.Null());
+        if(Ptr.IsNull(display)){self.code=SessionError(false,false);return;}
+        let out=Ptr.Alloc(8);
+        if(Ptr.IsNull(out)){self.code="memory";}else{
+            let glx=Ptr.CallI32(Ptr.Resolve("libGL.so.1","glXQueryExtension"),display,out,Ptr.Add(out,4))!=0;
+            self.code=SessionError(true,glx);
+            Ptr.Free(out);
+        }
+        Ptr.CallI32(Ptr.Resolve("libX11.so.6","XCloseDisplay"),display);
+        if(self.code==""){self.session="glx";}
+    }
+
+    // Metadata only. Do not acquire another context, change GL state or
+    // consume a caller's pending GL errors while inspecting an active one.
+    pub fn InspectCurrent()->bool {
+        if(self.code!="" && self.context=="untested"){return false;}
+        self.context="failed";self.readback="untested";self.version="";self.renderer="";
+        let current=CurrentProc();
+        if(Ptr.IsNull(current) || Ptr.IsNull(Ptr.CallPtr(current))){self.code="no-context";return false;}
+        let get=gl.Proc("glGetString");
+        if(Ptr.IsNull(get)){self.code="system";return false;}
+        let v=Ptr.CallPtr(get,7938);
+        let r=Ptr.CallPtr(get,7937);
+        if(!Ptr.IsNull(v)){self.version=Ptr.ReadCstr(v);}
+        if(!Ptr.IsNull(r)){self.renderer=Ptr.ReadCstr(r);}
+        self.code=DriverError(self.version,self.renderer);
+        if(self.code!=""){return false;}
+        if(Ptr.IsNull(gl.Proc("glBegin")) || Ptr.IsNull(gl.Proc("glCreateShader")) ||
+           Ptr.IsNull(gl.Proc("glGenBuffers"))){self.code="feature";return false;}
+        self.context="current";
+        return true;
+    }
+
+    pub fn Failure(reason:string){self.code=reason;}
+    pub fn PixelRead(ok:bool){
+        self.readback="failed";
+        if(ok){self.readback="rgba8";}else{self.code="readback";}
+    }
+}
+
+fn CurrentProc()->ptr {
+    let host=os.platform();
+    if(host=="macos"){return Ptr.Resolve("/System/Library/Frameworks/OpenGL.framework/OpenGL","CGLGetCurrentContext");}
+    if(host=="windows"){return Ptr.Resolve("opengl32.dll","wglGetCurrentContext");}
+    if(host=="linux"){return Ptr.Resolve("libGL.so.1","glXGetCurrentContext");}
+    return Ptr.Null();
+}
+
+pub fn New(host:string)->Report {
+    return new Report{host:host,code:"unchecked",session:"untested",context:"untested",readback:"untested",renderer:"",version:"",
+        system:List.New(),runtime:List.New(),missingSystem:List.New(),missingRuntime:List.New()};
+}
+
+pub fn Check()->Report {
+    let report=New(os.platform());
+    report.Preflight();
+    return report;
+}

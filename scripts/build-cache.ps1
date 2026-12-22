@@ -2,7 +2,8 @@
 # Content-addressed native incremental build cache for Wang build-bin.
 # Safe by construction:
 #   - key covers compiler binary, host/target, flags, wang.toml/lock and every
-#     local module. Locked or ownership-checked builds query the exact entry;
+#     local module reported by `wang symbols` for the requested entry. The
+#     locked Editor has its own reviewed external path allowlist;
 #   - cached executable is re-hashed before reuse and never trusted on size alone;
 #   - compile happens in a private stage dir and publishes atomically;
 #   - no historical backups: stale keys are pruned by a small bounded LRU.
@@ -38,41 +39,152 @@ function Resolve-BeRegularFile([string]$Path, [string]$Base) {
     return $full
 }
 
-function Get-BePackageGraphModules {
-    param([string]$Wang, [string]$EntryPath, [string]$Root, [int]$TimeoutSeconds = 60)
-    $entryRel = [IO.Path]::GetRelativePath($Root, $EntryPath).Replace('\','/')
-    $psi = [Diagnostics.ProcessStartInfo]::new($Wang)
-    foreach ($arg in @('package-graph', $entryRel)) { $psi.ArgumentList.Add($arg) }
-    $psi.WorkingDirectory = $Root
-    $psi.UseShellExecute = $false
-    $psi.CreateNoWindow = $true
-    $psi.RedirectStandardOutput = $true
-    $psi.RedirectStandardError = $true
-    $psi.StandardOutputEncoding = [Text.Encoding]::UTF8
-    $psi.StandardErrorEncoding = [Text.Encoding]::UTF8
-    $child = [Diagnostics.Process]::Start($psi)
-    $outTask = $child.StandardOutput.ReadToEndAsync()
-    $errTask = $child.StandardError.ReadToEndAsync()
-    if (!$child.WaitForExit($TimeoutSeconds * 1000)) {
-        try { $child.Kill($true) } catch {}
-        return $null
+function Get-BeNativeInputHash([string]$Root,[string]$Name,$Hasher=$null,[string]$LockedGuiRoot='') {
+    if ($Name.StartsWith('@gui/',[StringComparison]::Ordinal)) {
+        if (!$LockedGuiRoot) {return $null}
+        $file=Resolve-BeEditorInput $Root $LockedGuiRoot $Name
+        if (!$file) {return $null}
+        return Get-BeSha256File $file $Hasher
     }
-    $outText = $outTask.GetAwaiter().GetResult()
-    $errText = $errTask.GetAwaiter().GetResult()
-    $exitCode = $child.ExitCode
-    $child.Dispose()
-    if ($exitCode -ne 0 -or !$outText.Trim()) { return $null }
-    try { $graph = $outText | ConvertFrom-Json -Depth 20 -ErrorAction Stop } catch { return $null }
-    if ($graph.format -cne 'wang-package-graph/1' -or !$graph.ok -or !$graph.graph.modules) { return $null }
-    $files = [Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
-    foreach ($module in $graph.graph.modules) {
-        $file = [string]$module.file
-        if (!$file) { continue }
-        $full = [IO.Path]::GetFullPath($file, $Root)
-        if ([IO.File]::Exists($full)) { [void]$files.Add($full) }
+    # Apply exactly the same rules to compiler output and a saved index.
+    # Never follow a linked parent or resolve an input above the caller's root.
+    if (!$Name -or $Name -cmatch '(?:[\\\x00-\x1f:]|^/|//|(?:^|/)\.\.?(?:/|$))') { return $null }
+    $metadata=$Name -cmatch '(?:^|/)wang\.(?:toml|lock)$'
+    if (!$metadata -and !$Name.EndsWith('.wang',[StringComparison]::Ordinal)) { return $null }
+    $file=$Root
+    foreach ($component in $Name.Split('/')) {
+        $file=[IO.Path]::Combine($file,$component)
+        if (![IO.Path]::Exists($file)) {
+            if ($metadata -and $component -cin 'wang.toml','wang.lock' -and
+                $file -ceq [IO.Path]::GetFullPath($Name,$Root) -and ![IO.FileInfo]::new($file).LinkTarget) {
+                return 'absent'
+            }
+            return $null
+        }
+        if ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint) { return $null }
     }
-    [void]$files.Add($EntryPath)
-    return @($files)
+    if (![IO.File]::Exists($file)) {return $null}
+    return Get-BeSha256File $file $Hasher
+}
+
+function Get-BeNativeInputNames {
+    param([string]$Wang, [string]$EntryPath, [string]$Root, [int]$TimeoutSeconds = 60, [string]$LockedGuiRoot='')
+    # package-graph can select manifest.entry instead of the requested file,
+    # and reports dependency files relative to per-package roots that may be
+    # null. Ask the compiler which absolute modules this exact entry loaded.
+    # Use the same cwd as build-bin, not the potentially wider cache boundary.
+    $entry=[IO.Path]::GetRelativePath($Root,$EntryPath).Replace('\','/')
+    if ($entry.StartsWith('../') -or [IO.Path]::IsPathRooted($entry)) {return $null}
+    $report=Invoke-BeProcess $Wang @('symbols',$EntryPath,'--json') $TimeoutSeconds -SlotWaitSeconds 30 |
+        ConvertFrom-Json -AsHashtable -Depth 90 -DateKind String
+    if ($report.format -cne 'wang-symbols/1' -or !$report.ok -or !$report.modules) {return $null}
+    $names=[Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+    $dirs=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($module in $report.modules) {
+        $file=[string]$module.file
+        if ($file -cmatch '^<wang-stdlib>/[\w/.-]+\.wang$') {continue}
+        if (![IO.Path]::IsPathFullyQualified($file)) {return $null}
+        if ($LockedGuiRoot) {
+            $rel=[IO.Path]::GetRelativePath($LockedGuiRoot,$file).Replace('\','/')
+            if ($rel.StartsWith('src/',[StringComparison]::Ordinal)) {
+                $bound='@gui/'+$rel
+                if ((Resolve-BeEditorInput $Root $LockedGuiRoot $bound) -cne $file) {return $null}
+                [void]$names.Add('@gui/wang.toml')
+                [void]$names.Add($bound)
+                continue
+            }
+        }
+        $name=[IO.Path]::GetRelativePath($Root,$file).Replace('\','/')
+        if ($name.StartsWith('../') -or $name.StartsWith('@gui/') -or [IO.Path]::IsPathRooted($name)) {return $null}
+        [void]$names.Add($name)
+        # Remember absence too. Adding a closer manifest or newly generated
+        # lock must force a fresh query even when all sources are unchanged.
+        $prefix=$name.Substring(0,$name.LastIndexOf('/')+1)
+        while ($dirs.Add($prefix)) {
+            [void]$names.Add($prefix+'wang.toml')
+            [void]$names.Add($prefix+'wang.lock')
+            if (!$prefix) {break}
+            $prefix=$prefix.Substring(0,$prefix.LastIndexOf('/',$prefix.Length-2)+1)
+        }
+    }
+    if ($LockedGuiRoot -and !$names.Contains('@gui/src/gui.wang')) {return $null}
+    if (!$names.Contains($entry)) {return $null}
+    return @($names)
+}
+
+function Resolve-BeEditorInput([string]$Root,[string]$Gui,[string]$Name) {
+    # No absolute paths or parent segments in the reusable index. The only
+    # non-project roots are the adjacent engine and the verified locked GUI.
+    if (!$Gui -or !$Name -or $Name -cmatch '(?:\\|[\x00-\x1f:]|//|(?:^|/)\.\.?(?:/|$))') { return $null }
+    if ($Name -cmatch '^@gui/(src/[^/]+\.wang|wang\.toml)$') {
+        $base=$Gui; $local=$Matches[1]
+    } elseif ($Name -cmatch '^@engine/((?:src|packages)/.+\.wang|packages/[^/]+/wang\.(?:toml|lock))$') {
+        $base=[IO.Path]::GetDirectoryName($Root); $local=$Matches[1]
+    } elseif ($Name -cmatch '^(src|tests)/.+\.wang$') {
+        $base=$Root; $local=$Name
+    } else { return $null }
+    $path=$base
+    foreach ($part in $local.Split('/')) {
+        $path=Join-Path $path $part
+        if (![IO.Path]::Exists($path) -or ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)) { return $null }
+    }
+    if (![IO.File]::Exists($path)) { return $null }
+    return $path
+}
+
+function Get-BeEditorInputHash([string]$Root,[string]$Gui,[string]$Name,$Hasher=$null) {
+    # Only a referenced engine package's own manifest or lock may be
+    # absent. Keep the native index's component checks and absence marker.
+    if ($Gui -and $Name -cmatch '\A@engine/(packages/[^/]+/wang\.(?:toml|lock))\z') {
+        return Get-BeNativeInputHash ([IO.Path]::GetDirectoryName($Root)) $Matches[1] $Hasher
+    }
+    $path=Resolve-BeEditorInput $Root $Gui $Name
+    if (!$path) {return $null}
+    return Get-BeSha256File $path $Hasher
+}
+
+function Get-BeEditorBuildInfo([string]$Wang,[string]$Entry,[string]$Root,[string]$Gui,$Common,[string]$InputRoot=$Root,[string]$InputGui=$Gui) {
+    # Query symbols in the build directory. Hash original inputs even when
+    # the compiler uses an authenticated, private offline dependency tree.
+    Push-Location -LiteralPath $Root
+    try {
+        $report=Invoke-BeProcess $Wang @('symbols',$Entry,'--json') 180 -SlotWaitSeconds 30 |
+            ConvertFrom-Json -AsHashtable -Depth 90 -DateKind String
+    } finally { Pop-Location }
+    if ($report.format -cne 'wang-symbols/1' -or !$report.ok -or !$report.modules) { throw 'Incomplete Editor compiler module list' }
+    $names=[Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+    [void]$names.Add('@gui/wang.toml')
+    $engine=[IO.Path]::GetDirectoryName($Root)
+    foreach($unit in $report.modules) {
+        $file=[string]$unit.file
+        if ($file -cmatch '^<wang-stdlib>/[\w/.-]+\.wang$') { continue }
+        if (!$file) { throw 'Unidentified Editor module' }
+        $path=[IO.Path]::GetFullPath($file,$Root)
+        $name=[IO.Path]::GetRelativePath($Root,$path).Replace('\','/')
+        if ($name.StartsWith('../') -or [IO.Path]::IsPathRooted($name)) {
+            $dep=[IO.Path]::GetRelativePath($Gui,$path).Replace('\','/')
+            if ($dep -cmatch '^src/') { $name='@gui/'+$dep }
+            else { $name='@engine/'+[IO.Path]::GetRelativePath($engine,$path).Replace('\','/') }
+        }
+        if ((Resolve-BeEditorInput $Root $Gui $name) -cne $path) { throw "Unreviewed Editor source $file" }
+        [void]$names.Add($name)
+        if ($name -cmatch '^@engine/(packages/[^/]+)/') {
+            $package=$Matches[1]
+            [void]$names.Add("@engine/$package/wang.toml")
+            [void]$names.Add("@engine/$package/wang.lock")
+        }
+    }
+    if (!$names.Contains([IO.Path]::GetRelativePath($Root,$Entry).Replace('\','/'))) { throw 'No Editor entry in module report' }
+    $parts=[Collections.Generic.List[string]]::new()
+    $modules=[Collections.Generic.List[object]]::new()
+    foreach ($p in $Common.Parts) { $parts.Add($p) }
+    foreach ($name in $names) {
+        $sha=Get-BeEditorInputHash $InputRoot $InputGui $name
+        if (!$sha) { throw "Missing or linked Editor input $name" }
+        $parts.Add("module=$name"+':'+$sha)
+        $modules.Add([pscustomobject]@{path=$name;sha=$sha})
+    }
+    return [pscustomobject]@{Key=Get-BeSha256Text ($parts -join "`n");BaseKey=$Common.BaseKey;Modules=$modules.ToArray()}
 }
 
 function Get-BeBuildKeyParts {
@@ -81,7 +193,8 @@ function Get-BeBuildKeyParts {
         [Parameter(Mandatory)][string]$EntryPath,
         [Parameter(Mandatory)][string]$Root,
         [string[]]$ExtraArgs = @(),
-        [string]$ArtifactName = ''
+        [string]$ArtifactName = '',
+        [switch]$NativeInputs
     )
     $parts = [Collections.Generic.List[string]]::new()
     $parts.Add('be-build-cache-v1')
@@ -95,9 +208,18 @@ function Get-BeBuildKeyParts {
         $val = [Environment]::GetEnvironmentVariable($envName)
         if ($val) { $parts.Add("env:$envName=$val") }
     }
-    foreach ($cfg in @('wang.toml','wang.lock')) {
-        $path = Join-Path $Root $cfg
-        if ([IO.File]::Exists($path)) { $parts.Add('cfg=' + $cfg + ':' + (Get-BeSha256File $path)) }
+    if ($NativeInputs) {
+        # Previous package-graph indexes could silently omit dependencies.
+        # The native index includes all manifest/lock checks, even at root.
+        $parts.Add('native-entry-inputs-v2')
+        $homePath=if ($env:WANG_HOME) {$env:WANG_HOME} else {Join-Path $HOME '.wang'}
+        $parts.Add('wangHome='+[IO.Path]::GetFullPath($homePath,$PWD.Path))
+        $parts.Add('cwd='+$PWD.Path)
+    } else {
+        foreach ($cfg in @('wang.toml','wang.lock')) {
+            $path = Join-Path $Root $cfg
+            if ([IO.File]::Exists($path)) { $parts.Add('cfg=' + $cfg + ':' + (Get-BeSha256File $path)) }
+        }
     }
     return [pscustomobject]@{ Parts = [string[]]$parts.ToArray(); BaseKey = (Get-BeSha256Text ($parts -join "`n")) }
 }
@@ -108,18 +230,23 @@ function Get-BeIncrementalBuildInfo {
         [Parameter(Mandatory)][string]$EntryPath,
         [Parameter(Mandatory)][string]$Root,
         [string[]]$ExtraArgs = @(),
-        [string]$ArtifactName = ''
+        [string]$ArtifactName = '',
+        $Common = $null,
+        [string]$LockedGuiRoot = '',
+        [string]$InputRoot = $Root,
+        [string]$InputGui = $LockedGuiRoot
     )
-    $common = Get-BeBuildKeyParts -Wang $Wang -EntryPath $EntryPath -Root $Root -ExtraArgs $ExtraArgs -ArtifactName $ArtifactName
-    $graphModules = Get-BePackageGraphModules -Wang $Wang -EntryPath $EntryPath -Root $Root
-    if (!$graphModules) { return $null }
+    if (!$Common) {
+        $Common = Get-BeBuildKeyParts -Wang $Wang -EntryPath $EntryPath -Root $Root -ExtraArgs $ExtraArgs -ArtifactName $ArtifactName -NativeInputs
+    }
+    $names=Get-BeNativeInputNames $Wang $EntryPath $Root -LockedGuiRoot $LockedGuiRoot
+    if (!$names) {return $null}
     $parts = [Collections.Generic.List[string]]::new()
     foreach ($p in $common.Parts) { $parts.Add($p) }
     $modules = [Collections.Generic.List[object]]::new()
-    foreach ($file in $graphModules) {
-        if (![IO.File]::Exists($file)) { return $null }
-        $rel = [IO.Path]::GetRelativePath($Root, $file).Replace('\','/')
-        $sha = Get-BeSha256File $file
+    foreach ($rel in $names) {
+        $sha=Get-BeNativeInputHash $InputRoot $rel -LockedGuiRoot $InputGui
+        if (!$sha) {return $null}
         $parts.Add('module=' + $rel + ':' + $sha)
         $modules.Add([pscustomobject]@{ path = $rel; sha = $sha })
     }
@@ -129,78 +256,8 @@ function Get-BeIncrementalBuildInfo {
     }
 }
 
-# For a multi-entry project the manifest default is not necessarily the
-# program being built. Keep all inputs relative to the caller's workspace
-# except the explicitly verified GUI, and hash missing manifests as well.
-function Get-BeEntryInputHash([string]$Root,[string]$Gui,[string]$Name,$Hasher=$null) {
-    if (!$Name -or $Name -cmatch '(?:[\\\x00-\x1f:]|^/|//|(?:^|/)\.\.?(?:/|$))') { return $null }
-    if ($Name.StartsWith('@gui/',[StringComparison]::Ordinal)) {
-        if (!$Gui -or $Name -cnotmatch '^@gui/(src/.+\.wang|wang\.toml)$') { return $null }
-        $Root=$Gui
-        $Name=$Name.Substring(5)
-    }
-    $meta=$Name -cmatch '(?:^|/)wang\.(toml|lock)$'
-    if (!$meta -and !$Name.EndsWith('.wang',[StringComparison]::Ordinal)) { return $null }
-    $file=$Root
-    foreach ($part in $Name.Split('/')) {
-        $file=[IO.Path]::Combine($file,$part)
-        if (![IO.Path]::Exists($file)) {
-            if ($meta -and $file -ceq [IO.Path]::GetFullPath($Name,$Root) -and ![IO.FileInfo]::new($file).LinkTarget) {
-                return 'absent'
-            }
-            return $null
-        }
-        if ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint) { return $null }
-    }
-    if (![IO.File]::Exists($file)) { return $null }
-    return Get-BeSha256File $file $Hasher
-}
-
-function Get-BeEntryBuildInfo([string]$Wang,[string]$EntryPath,[string]$Root,[string]$Gui,$Common,[int]$Wait) {
-    $report=Invoke-BeProcess $Wang @('symbols',$EntryPath,'--json') 60 -SlotWaitSeconds $Wait |
-        ConvertFrom-Json -AsHashtable -Depth 90 -DateKind String
-    if ($report.format -cne 'wang-symbols/1' -or !$report.ok -or !$report.modules) { return $null }
-    $names=[Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
-    $dirs=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-    foreach ($module in $report.modules) {
-        $file=[string]$module.file
-        if ($file -cmatch '^<wang-stdlib>/[\w/.-]+\.wang$') { continue }
-        if (![IO.Path]::IsPathFullyQualified($file)) { return $null }
-        if ($Gui) {
-            $rel=[IO.Path]::GetRelativePath($Gui,$file).Replace('\','/')
-            if ($rel.StartsWith('src/',[StringComparison]::Ordinal)) {
-                [void]$names.Add('@gui/wang.toml')
-                [void]$names.Add('@gui/'+$rel)
-                continue
-            }
-        }
-        $name=[IO.Path]::GetRelativePath($Root,$file).Replace('\','/')
-        if ($name.StartsWith('../') -or $name.StartsWith('@gui/') -or [IO.Path]::IsPathRooted($name)) { return $null }
-        [void]$names.Add($name)
-        $prefix=$name.Substring(0,$name.LastIndexOf('/')+1)
-        while ($dirs.Add($prefix)) {
-            [void]$names.Add($prefix+'wang.toml')
-            [void]$names.Add($prefix+'wang.lock')
-            if (!$prefix) { break }
-            $prefix=$prefix.Substring(0,$prefix.LastIndexOf('/',$prefix.Length-2)+1)
-        }
-    }
-    if (!$names.Contains([IO.Path]::GetRelativePath($Root,$EntryPath).Replace('\','/'))) { return $null }
-    $parts=[Collections.Generic.List[string]]::new()
-    $parts.AddRange([string[]]$Common.Parts)
-    $modules=[Collections.Generic.List[object]]::new()
-    foreach ($name in $names) {
-        $sha=Get-BeEntryInputHash $Root $Gui $name
-        if (!$sha) { return $null }
-        $parts.Add('module='+$name+':'+$sha)
-        $modules.Add([pscustomobject]@{path=$name;sha=$sha})
-    }
-    return [pscustomobject]@{Key=(Get-BeSha256Text ($parts -join "`n"));BaseKey=$Common.BaseKey;Modules=$modules.ToArray()}
-}
-
 function Get-BeIndexedBuildKey {
-    param([string]$CacheRoot, [string]$BaseKey, [string[]]$CommonParts, [string]$Root,
-          [switch]$ExactEntry, [string]$GuiRoot='')
+    param([string]$CacheRoot, [string]$BaseKey, [string[]]$CommonParts, [string]$Root, [string]$EditorGui='', [string]$LockedGuiRoot='')
     $path = Join-Path $CacheRoot "index/$BaseKey.idx"
     if (![IO.File]::Exists($path)) { return $null }
     try {
@@ -208,7 +265,6 @@ function Get-BeIndexedBuildKey {
         $lines = [IO.File]::ReadAllLines($path)
         if ($lines.Length -lt 4 -or $lines[0] -cne 'be-build-index-v2' -or $lines[1] -cne $BaseKey -or !$lines[2]) { return $null }
         $expectedKey = $lines[2]
-        $rootPrefix = $Root.TrimEnd([IO.Path]::DirectorySeparatorChar, [IO.Path]::AltDirectorySeparatorChar) + [IO.Path]::DirectorySeparatorChar
         $parts = [Collections.Generic.List[string]]::new()
         foreach ($p in $CommonParts) { $parts.Add($p) }
         $hasher = [Security.Cryptography.SHA256]::Create()
@@ -219,15 +275,13 @@ function Get-BeIndexedBuildKey {
                 if ($tab -le 0) { return $null }
                 $rel = $line.Substring(0, $tab)
                 $want = $line.Substring($tab + 1)
-                if ($ExactEntry) {
-                    $sha=Get-BeEntryInputHash $Root $GuiRoot $rel $hasher
+                if ([IO.Path]::IsPathRooted($rel)) { return $null }
+                if ($EditorGui) {
+                    $sha=Get-BeEditorInputHash $Root $EditorGui $rel $hasher
                     if (!$sha) { return $null }
                 } else {
-                    if ([IO.Path]::IsPathRooted($rel)) { return $null }
-                    $full = [IO.Path]::GetFullPath($rel, $Root)
-                    if (!$full.StartsWith($rootPrefix, [StringComparison]::Ordinal)) { return $null }
-                    if (![IO.File]::Exists($full)) { return $null }
-                    $sha = Get-BeSha256File $full $hasher
+                    $sha=Get-BeNativeInputHash $Root $rel $hasher $LockedGuiRoot
+                    if (!$sha) {return $null}
                 }
                 if ($sha -cne $want) { return $null }
                 $parts.Add('module=' + $rel + ':' + $sha)
@@ -306,7 +360,7 @@ function Test-BeCachedBuild([string]$CacheRoot, [string]$Key, [string]$ExeName =
     if (![IO.Directory]::Exists($entryDir)) { return $null }
     Test-BeCachePath $entryDir
     $manifest = Read-BeBuildManifest (Join-Path $entryDir 'manifest.tsv')
-    if (!$manifest -or !$manifest.key) { return $null }
+    if (!$manifest -or $manifest.key -cne $Key) { return $null }
     if ($manifest.exe -notmatch '^[A-Za-z0-9._-]+$') { return $null }
     if ($ExeName -and $manifest.exe -cne $ExeName) { return $null }
     $exePath = Join-Path $entryDir $manifest.exe
@@ -413,10 +467,11 @@ function Invoke-BeBuildBin {
         [string]$Root = '',
         [string]$CacheRoot = '',
         [string]$CacheScope = '',
-        [switch]$Force,
-        [switch]$NoCache,
+        [switch]$LockedEditor,
         [switch]$LockedGui,
-        [switch]$RequireOwnership
+        [switch]$RequireOwnership,
+        [switch]$Force,
+        [switch]$NoCache
     )
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $projectRoot = if ($Root) { [IO.Path]::GetFullPath($Root) } else { [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')) }
@@ -429,37 +484,91 @@ function Invoke-BeBuildBin {
     $overrideCacheRoot = $CacheRoot
     $cacheRoot = $null
     $key = $null
-    $guiRoot=''
-    $exactEntry=$LockedGui -or $RequireOwnership
-    $bypass=if ($NoCache) { 'disabled' } else { '' }
+    $editorGui=''
+    $lockedGuiRoot=''
     if ($LockedGui) {
-        $entryRel=[IO.Path]::GetRelativePath($PWD.Path,$entryPath).Replace('\','/')
-        $bound=[IO.Path]::GetRelativePath($projectRoot,$PWD.Path).Replace('\','/')
-        if ($entryRel.StartsWith('../') -or [IO.Path]::IsPathRooted($entryRel) -or
-            $bound.StartsWith('../') -or $bound -ceq '..' -or [IO.Path]::IsPathRooted($bound) -or
-            !(Resolve-BeRegularFile 'wang.toml' $PWD.Path) -or !(Resolve-BeRegularFile 'wang.lock' $PWD.Path)) {
+        if ($LockedEditor) {throw 'Choose exactly one binding, LockedGui or LockedEditor'}
+        $boundProject=$PWD.Path
+        $localEntry=[IO.Path]::GetRelativePath($boundProject,$entryPath).Replace('\','/')
+        $projectPath=[IO.Path]::GetRelativePath($projectRoot,$boundProject).Replace('\','/')
+        if ($localEntry.StartsWith('../') -or [IO.Path]::IsPathRooted($localEntry) -or
+            $projectPath.StartsWith('../') -or $projectPath -ceq '..' -or [IO.Path]::IsPathRooted($projectPath) -or
+            !(Resolve-BeRegularFile 'wang.toml' $boundProject) -or !(Resolve-BeRegularFile 'wang.lock' $boundProject)) {
             throw 'LockedGui requires the consuming project as the working directory'
         }
         . "$PSScriptRoot/../tools/resolve-gui.ps1"
-        $guiRoot=Get-BeGuiRoot -Editor $PWD.Path
+        $lockedGuiRoot=Get-BeGuiRoot -Editor $boundProject
     }
-    $graphMs = 0; $keyMs = 0; $compileMs = 0; $publishMs = 0
+    if ($LockedEditor) {
+        if ($projectRoot -cne [IO.Path]::GetFullPath("$PSScriptRoot/../editor")) {
+            throw 'LockedEditor requires the BlackEngine editor project'
+        }
+        . "$PSScriptRoot/../tools/resolve-gui.ps1"
+        $boundProject=$projectRoot
+        $editorGui=Get-BeGuiRoot -Editor $projectRoot
+    }
+    $offlineGui=''
+    if (($editorGui -or $lockedGuiRoot) -and $env:WANG_HOME -cmatch '[/\\]be-runtime-[a-f0-9]{64}-[a-f0-9]{32}[/\\]wang-home[/\\]?$') {
+        . "$PSScriptRoot/../tools/bootstrap/overlay.ps1"
+        $offlineGui=if ($editorGui) {$editorGui} else {$lockedGuiRoot}
+    }
+    if (!$overrideCacheRoot -and !$NoCache -and (Get-BeInstalledBundle)) {
+        $overrideCacheRoot=Join-Path (Get-BeInstalledData) 'build-cache'
+    }
+    $overlay=$null
+    $lock=$null
+    $pushed=$false
+    $stageRoot=$null
+    try {
+    $bypass=if ($NoCache) {'disabled'} else {''}
+    $keyMs = 0; $compileMs = 0; $publishMs = 0
     if (!$NoCache) {
         $t0 = [Diagnostics.Stopwatch]::StartNew()
         $scope = if ($CacheScope) { $CacheScope } elseif ($env:BE_BUILD_CACHE_SCOPE) { $env:BE_BUILD_CACHE_SCOPE } else { '' }
         $cacheRoot = Get-BeBuildCacheRoot $projectRoot $overrideCacheRoot $scope
-        $common = Get-BeBuildKeyParts -Wang $Wang -EntryPath $entryPath -Root $projectRoot -ExtraArgs $ExtraArgs -ArtifactName $ArtifactName
-        if ($exactEntry) {
-            $common.Parts+=@('exact-entry-v1','cwd='+$PWD.Path,'gui='+$guiRoot,'ownership='+[bool]$RequireOwnership)
+        $common = Get-BeBuildKeyParts -Wang $Wang -EntryPath $entryPath -Root $projectRoot -ExtraArgs $ExtraArgs -ArtifactName $ArtifactName -NativeInputs:(!$editorGui)
+        # Fast path: dependency list from the last successful graph scan, verified
+        # module-by-module by content hash. Any edit forces a fresh query.
+        if ($editorGui) {
+            $common.Parts+=@("locked-editor-v2=$editorGui")
             $common.BaseKey=Get-BeSha256Text ($common.Parts -join "`n")
         }
-        $key = Get-BeIndexedBuildKey -CacheRoot $cacheRoot -BaseKey $common.BaseKey -CommonParts $common.Parts -Root $projectRoot -ExactEntry:$exactEntry -GuiRoot $guiRoot
+        if ($lockedGuiRoot) {
+            $common.Parts+=@("locked-gui-v1=$lockedGuiRoot")
+            $common.BaseKey=Get-BeSha256Text ($common.Parts -join "`n")
+        }
+        if ($RequireOwnership) {
+            $common.Parts+=@('entry-check=ownership-v1')
+            $common.BaseKey=Get-BeSha256Text ($common.Parts -join "`n")
+        }
+        if ($offlineGui) {
+            $bindingHash=Get-BeSha256File "$PSScriptRoot/../tools/bootstrap/overlay.ps1"
+            $common.Parts+=@("verified-gui-overlay-v1=$bindingHash")
+            $common.BaseKey=Get-BeSha256Text ($common.Parts -join "`n")
+        }
+        $key = Get-BeIndexedBuildKey -CacheRoot $cacheRoot -BaseKey $common.BaseKey -CommonParts $common.Parts -Root $projectRoot -EditorGui $editorGui -LockedGuiRoot $lockedGuiRoot
         if (!$key) {
-            if ($exactEntry) {
-                $info=Get-BeEntryBuildInfo $Wang $entryPath $projectRoot $guiRoot $common $SlotWaitSeconds
-                if (!$info) { $bypass='unresolved-native-inputs' }
+            if ($offlineGui) {
+                $overlay=New-BeGuiOverlay -Root $projectRoot -Project $boundProject -Entry $entryPath -Gui $offlineGui
+                Push-Location -LiteralPath $overlay.Project
+                $pushed=$true
+                if ($editorGui) {
+                    $info=Get-BeEditorBuildInfo $Wang $overlay.Entry $overlay.Root $overlay.Gui $common -InputRoot $projectRoot -InputGui $editorGui
+                } else {
+                    $info=Get-BeIncrementalBuildInfo $Wang $overlay.Entry $overlay.Root -Common $common -LockedGuiRoot $overlay.Gui -InputRoot $projectRoot -InputGui $lockedGuiRoot
+                }
+                if (!$info) {throw 'Failed to resolve the verified offline build topology'}
+                Assert-BeGuiOverlay $overlay
+            } elseif ($editorGui) {
+                $info=Get-BeEditorBuildInfo $Wang $entryPath $projectRoot $editorGui $common
             } else {
-                $info = Get-BeIncrementalBuildInfo -Wang $Wang -EntryPath $entryPath -Root $projectRoot -ExtraArgs $ExtraArgs -ArtifactName $ArtifactName
+                try {
+                    $info=Get-BeIncrementalBuildInfo $Wang $entryPath $projectRoot -Common $common -LockedGuiRoot $lockedGuiRoot
+                } catch {
+                    Write-Verbose "Cannot resolve the complete native entry: $($_.Exception.Message)"
+                    $info=$null
+                }
+                if (!$info) { $bypass='unresolved-native-inputs' }
             }
             if ($info) {
                 $key = $info.Key
@@ -468,9 +577,7 @@ function Invoke-BeBuildBin {
         }
         $t0.Stop(); $keyMs = [int]$t0.ElapsedMilliseconds
     }
-    $lock = $null
     $lockPath = $null
-    try {
         if ($key) {
             $lockPath = Join-Path $cacheRoot "locks/$key.lock"
             Test-BeCachePath (Join-Path $cacheRoot 'locks')
@@ -505,11 +612,20 @@ function Invoke-BeBuildBin {
                 }
             }
         }
+        if ($offlineGui) {
+            if (!$overlay) {
+                $overlay=New-BeGuiOverlay -Root $projectRoot -Project $boundProject -Entry $entryPath -Gui $offlineGui
+                Push-Location -LiteralPath $overlay.Project
+                $pushed=$true
+            }
+            $entryPath=$overlay.Entry
+            Assert-BeGuiOverlay $overlay
+        }
         if ($RequireOwnership) {
             $diagnostics=[Collections.Generic.List[string]]::new()
             try {
-                Invoke-BeProcess $Wang @('check',$entryPath,'--ownership') $TimeoutSeconds -SlotWaitSeconds $SlotWaitSeconds |
-                    ForEach-Object { if ($diagnostics.Count -lt 24) { $diagnostics.Add([string]$_) } }
+                Invoke-BeProcess -FilePath $Wang -ArgumentList @('check',$entryPath,'--ownership') -TimeoutSeconds $TimeoutSeconds -SlotWaitSeconds $SlotWaitSeconds |
+                    ForEach-Object {if ($diagnostics.Count -lt 24){$diagnostics.Add([string]$_)}}
             } catch {
                 throw ($_.Exception.Message+"`n"+($diagnostics -join "`n"))
             }
@@ -530,6 +646,7 @@ function Invoke-BeBuildBin {
             throw
         }
         $tCompile.Stop(); $compileMs = [int]$tCompile.ElapsedMilliseconds
+        if ($overlay) {Assert-BeGuiOverlay $overlay}
         if ($ArtifactName) {
             if (![IO.File]::Exists((Join-Path $stageOut $ArtifactName))) { throw "build-bin reported success but no $ArtifactName in $stageOut" }
             $built = [IO.FileInfo]::new((Join-Path $stageOut $ArtifactName))
@@ -577,5 +694,96 @@ function Invoke-BeBuildBin {
         # Keep the lock file: on Unix unlinking while another process waits can
         # create a second inode and break mutual exclusion.
         if ($lock) { $lock.Dispose() }
+        if ($pushed) {Pop-Location}
+        if ($overlay) {Close-BeGuiOverlay $overlay}
+        if ($stageRoot -and [IO.Directory]::Exists($stageRoot)) {
+            try {[IO.Directory]::Delete($stageRoot,$true)} catch {Write-Verbose 'Native compile stage cleanup deferred'}
+        }
+    }
+}
+
+# WBC uses replaceable three-file slots, not the native entries/index layout.
+# Only the guard's cache or an isolated run lease may host a sweep.
+function Assert-BeWbcCacheRoot([string]$CacheRoot) {
+    $guard = Get-BeCacheRoot
+    $parent = [IO.Path]::GetDirectoryName($CacheRoot)
+    if ($parent -cne $guard) {
+        if ([IO.Path]::GetDirectoryName($parent) -cne $guard -or
+            [IO.Path]::GetFileName($parent) -cnotmatch '\Arun-[0-9a-f]{32}\z') { throw 'Expected guarded WBC cache' }
+        Test-BeCachePath $parent
+        if (![IO.File]::Exists((Join-Path $parent '.be-owner'))) { throw 'Expected WBC test lease' }
+    }
+    if ($CacheRoot -cne [IO.Path]::Combine($parent, 'wbc1')) { throw 'Invalid WBC cache path' }
+    if ([IO.Directory]::CreateDirectory($CacheRoot).Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'Refusing linked WBC cache'
+    }
+}
+
+# Keep at most 256 permanent lock files outside the evictable directories.
+# A build holds one lock from before slot creation through its last access.
+function Enter-BeWbcCacheSlot([string]$CacheRoot, [string]$Key, [switch]$NoWait) {
+    if ($Key -cnotmatch '\A[0-9a-f]{64}\z') { throw 'Invalid WBC slot name' }
+    Assert-BeWbcCacheRoot $CacheRoot
+    $file = [IO.FileInfo]::new([IO.Path]::Combine($CacheRoot, '.be-slot-' + $Key.Substring(0,2) + '.lock'))
+    if ($file.LinkTarget) { throw 'Refusing linked WBC lock' }
+    $timer = [Diagnostics.Stopwatch]::StartNew()
+    while ($true) {
+        try {
+            return [IO.File]::Open($file.FullName, 'OpenOrCreate', 'ReadWrite', 'None')
+        } catch [IO.IOException] {
+            if ($NoWait) { return $null }
+            if ($timer.Elapsed.TotalSeconds -ge 300) { throw "Timed out waiting for WBC cache lock: $Key" }
+            Start-Sleep -Milliseconds 100
+        }
+    }
+}
+
+function Invoke-BeWbcCachePrune([string]$CacheRoot, [string]$KeepKey,
+        [ValidateRange(1,2147483647)][int]$MaxEntries = 48, [ValidateRange(1,[long]::MaxValue)][long]$MaxBytes = 1GB) {
+    Assert-BeWbcCacheRoot $CacheRoot
+    $slots = @([IO.DirectoryInfo]::new($CacheRoot).EnumerateDirectories() | Where-Object {
+        $_.Name -cmatch '\A[0-9a-f]{64}\z' -and !($_.Attributes -band [IO.FileAttributes]::ReparsePoint)
+    })
+    # Normal builds stay below both limits without opening any cache files.
+    if ($slots.Count -le $MaxEntries -and $slots.Count * (17MB + 4096L) -le $MaxBytes) { return }
+    $limits = [ordered]@{'gameplay.wanglib'=16MB; 'gameplay.pack.json'=1MB; 'key.json'=4096}
+    $ordered = $slots | Sort-Object @{Expression={ $_.Name -ceq $KeepKey };Descending=$true}, @{Expression='LastWriteTimeUtc';Descending=$true}
+    [long]$bytes = 0
+    $kept = 0
+    foreach ($dir in $ordered) {
+        $lock = $null
+        try {
+            $lock = Enter-BeWbcCacheSlot $CacheRoot $dir.Name -NoWait
+            if (!$lock) { continue }
+            $stamp = $dir.LastWriteTimeUtc
+            $dir.Refresh()
+            if (!$dir.Exists -or $dir.LastWriteTimeUtc -ne $stamp -or ($dir.Attributes -band [IO.FileAttributes]::ReparsePoint)) { continue }
+            $files = $dir.GetFileSystemInfos()
+            if ($files.Length -ne $limits.Count) { continue }
+            $size = 0L
+            foreach ($file in $files) {
+                if ($file -isnot [IO.FileInfo] -or $file.Name -cnotin $limits.Keys -or
+                    ($file.Attributes -band [IO.FileAttributes]'ReparsePoint,ReadOnly') -or
+                    $file.Length -lt 1 -or $file.Length -gt $limits[$file.Name]) { $size = 0; break }
+                $size += $file.Length
+            }
+            if (!$size) { continue }
+            $record = [IO.File]::ReadAllText([IO.Path]::Combine($dir.FullName, 'key.json')) |
+                ConvertFrom-Json -AsHashtable -Depth 2 -ErrorAction Stop
+            if ($record -isnot [Collections.IDictionary] -or $record.owner -isnot [string] -or
+                $record.owner -cne 'be.wbc-cache/1' -or $record.slot -isnot [string] -or
+                $record.slot -cne $dir.Name) { continue }
+            if ($dir.Name -ceq $KeepKey -or ($kept -lt $MaxEntries -and $bytes + $size -le $MaxBytes)) {
+                $bytes += $size
+                $kept++
+                continue
+            }
+            foreach ($leaf in $limits.Keys) { [IO.File]::Delete([IO.Path]::Combine($dir.FullName,$leaf)) }
+            [IO.Directory]::Delete($dir.FullName, $false)
+        } catch {
+            Write-Verbose "Deferred WBC cache cleanup for $($dir.Name): $_"
+        } finally {
+            if ($lock) { $lock.Dispose() }
+        }
     }
 }

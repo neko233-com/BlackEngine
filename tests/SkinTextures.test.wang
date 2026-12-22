@@ -1,0 +1,108 @@
+import "../src/render/SkinTextures.wang" as textures;
+import "../packages/wang-gltf/src/SkinnedAsset.wang" as glb;
+import "../packages/wang-gltf/tests/SkinnedFixture.wang" as fixture;
+@Version("1")
+
+@Test
+fn SkinTexturesNoTexturesPreservesSource() {
+    let a=glb.Read(fixture.Fixture(fixture.Model()));
+    Assert(a.ok && a.textures.Len()==0);
+    let result=textures.Decode(a);
+    Assert(result.ok && result.error=="" && result.source==a.fingerprint);
+    Assert(result.images.Len()==0 && result.pixels==0);
+}
+
+@Test
+fn StreamCountsSlotsAndEnforcesCombinedBudget() {
+    let a=glb.Read(fixture.PaintedFile(fixture.Painted(),true));
+    let pass=textures.Open(a,2);
+    Assert(pass.error=="" && pass.pixels==0 && !pass.Done());
+    AssertEq(Crypto.HexEncode(pass.Read(a).data),"ff8000ff");
+    Assert(pass.index==1 && pass.pixels==1 && pass.peakBytes==4 && !pass.Done());
+    AssertEq(Crypto.HexEncode(pass.Read(a).data),"ff8000ff");
+    Assert(pass.Done() && pass.index==2 && pass.pixels==2 && pass.peakBytes==4);
+    Assert(pass.decoder.work.allocations==1 && pass.decoder.work.allocatedBytes==4);
+    let retained=textures.DecodeBudget(a,2);
+    retained.images.Get(0).data[0]=2;
+    AssertEq(retained.images.Get(1).data[0],255);
+    let under=textures.Inspect(a,1);
+    Assert(!under.Done() && under.index==1 && under.pixels==1);
+    AssertEq(under.error,"texture 1 png_pixel_limit");
+    Assert(!under.Read(a).ok && under.index==1 && under.error=="texture 1 png_pixel_limit");
+    Assert(!textures.Open(a,0).Done() && textures.Open(a,83886081).error!="");
+}
+
+@Test
+fn StreamRejectsStaleAndLateCorruptionThenRestarts() {
+    let a=glb.Read(fixture.PaintedFile(fixture.Painted(),false));
+    let fresh=textures.Open(a,2);
+    let other=glb.Read(fixture.Fixture(fixture.Model()));
+    Assert(!fresh.Read(other).ok && !fresh.Done() && fresh.index==0);
+    let empty=textures.Inspect(other,1);
+    Assert(empty.Done() && empty.peakBytes==0 && empty.pixels==0);
+    let second=a.textures.Get(1);
+    second.data=second.data.Slice(0,second.data.Len());
+    let saved=second.data[49] as int32;
+    second.data[49]=0;
+    let partial=textures.Inspect(a,2);
+    Assert(!partial.Done() && partial.index==1 && partial.error=="texture 1 png_crc");
+    second.data[49]=saved;
+    let retried=textures.Inspect(a,2);
+    Assert(retried.Done() && retried.error=="" && retried.index==2);
+    Assert(!textures.Inspect(glb.Read(b"invalid"),1).Done());
+}
+
+fn FailedSet(result:textures.Set,reason:string) {
+    Assert(!result.ok && result.images.Len()==0 && result.pixels==0 && result.source=="");
+    AssertEq(result.error,reason);
+}
+
+@Test
+fn SkinTexturesSharedPngKeepsBothSamplerSlots() {
+    let a=glb.Read(fixture.PaintedFile(fixture.Painted(),true));
+    Assert(a.ok && a.textures.Len()==2 && a.textures.Get(0).mag!=a.textures.Get(1).mag);
+    let result=textures.Decode(a);
+    Assert(result.ok && result.error=="" && result.source==a.fingerprint);
+    Assert(result.images.Len()==2 && result.pixels==2);
+    var i:int32=0;
+    while (i<2) {
+        let img=result.images.Get(i);
+        Assert(img.ok && img.width==1 && img.height==1);
+        AssertEq(Crypto.HexEncode(img.data),"ff8000ff");
+        i+=1;
+    }
+    // The shared compressed bytes may change after a successful publication.
+    // This cannot invalidate either already decoded image.
+    let source=a.textures.Get(0).data;
+    source[0]=0;
+    AssertEq(a.textures.Get(1).data[0],0);
+    FailedSet(textures.Decode(a),"texture 0 png_signature");
+    AssertEq(Crypto.HexEncode(result.images.Get(0).data),"ff8000ff");
+    AssertEq(Crypto.HexEncode(result.images.Get(1).data),"ff8000ff");
+}
+
+@Test
+fn SkinTexturesCorruptSecondSlotRejectsWholeSetAndCanRetry() {
+    let a=glb.Read(fixture.PaintedFile(fixture.Painted(),false));
+    Assert(a.ok && a.textures.Len()==2);
+    // Separate only slot 1 so the first slot decodes successfully. Damage
+    // IDAT after the importer's IHDR checks, keeping the PNG header valid.
+    let second=a.textures.Get(1);
+    second.data=second.data.Slice(0,second.data.Len());
+    let saved=second.data[49] as int32;
+    second.data[49]=0;
+    AssertEq(a.textures.Get(0).data[49],255);
+    FailedSet(textures.Decode(a),"texture 1 png_crc");
+    second.data[49]=saved;
+    let retried=textures.Decode(a);
+    Assert(retried.ok && retried.source==a.fingerprint && retried.error=="");
+    Assert(retried.pixels==2 && retried.images.Len()==2);
+    AssertEq(Crypto.HexEncode(retried.images.Get(1).data),"ff8000ff");
+}
+
+@Test
+fn SkinTexturesInvalidAssetNeverPublishesAnEmptySuccess() {
+    let a=glb.Read(b"not a GLB");
+    Assert(!a.ok && a.textures.Len()==0);
+    FailedSet(textures.Decode(a),"invalid skinned asset");
+}

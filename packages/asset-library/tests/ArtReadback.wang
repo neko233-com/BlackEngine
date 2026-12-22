@@ -1,0 +1,81 @@
+// Run from the imported project's root. Only Library.Path resolves objects.
+import "../src/Library.wang" as lib;
+import os;
+import png;
+
+@Version("1")
+
+fn Digest(data:bytes)->string {
+    return Crypto.Sha256Hex(Crypto.HexEncode(data));
+}
+
+fn ReadReport(path:string,group:lib.Group)->Map<string,string> {
+    let expected:Map<string,string> = Map.New();
+    let local=path.Replace("\\","/");
+    if (local=="" || local.StartsWith("/") || local.Contains(":") || ("/"+local+"/").Contains("/../")) {
+        Panic("expected a project-relative report");
+    }
+    let read=Sys.FsReadText(local);
+    if (!Json.AsBool(Json.Get(read,"ok"))) { Panic("report read failed"); }
+    let rows=Json.Parse(Json.AsString(Json.Get(read,"value")));
+    if (Json.Type(rows)!="array") { Panic("invalid import report"); }
+    var i:int32=0;
+    while (i<Json.Len(rows)) {
+        let row=Json.Get(rows,"["+ToString(i)+"]");
+        let kind=Json.Get(row,"kind");
+        if (Json.Type(kind)!="string") { Panic("missing import kind"); }
+        if (Json.AsString(kind)=="image/tga") {
+            let id=Json.AsString(Json.Get(row,"id"));
+            let rgba=Json.AsString(Json.Get(row,"rgbaSha256"));
+            if (!group.entries.Has(id) || expected.Has(id) || rgba.Len()!=64) {
+                Panic("invalid TGA report entry");
+            }
+            expected.Set(id,rgba);
+        }
+        i+=1;
+    }
+    return expected;
+}
+
+fn Verify(group:lib.Group,id:string,expected:Map<string,string>)->int64 {
+    let path=lib.Path(group,id);
+    let key=group.entries.Get(id);
+    if (path=="" || !path.EndsWith("/"+key)) { Panic("library object path mismatch"); }
+    let data=Sys.FsReadByteBuf(path);
+    if (data.Len()==0) { Panic("missing or empty library object"); }
+    let parts=path.Split(".");
+    let ext="."+parts.Get(parts.Len()-1);
+    if (Digest(data)+ext!=key) { Panic("library object SHA-256 mismatch"); }
+    if (expected.Has(id)) {
+        if (ext!=".png") { Panic("converted TGA is not a PNG"); }
+        let image=png.decode_rgba8(data,0,data.Len(),data.Len(),67108864);
+        if (!image.ok) { Panic("TGA PNG decode failed: "+image.code); }
+        if (Digest(image.data)!=expected.Get(id)) { Panic("TGA pixel SHA-256 mismatch"); }
+    }
+    return data.Len() as int64;
+}
+
+fn main() {
+    let args=Os.Args();
+    if (args.Len()<1 || args.Len()>2) { Panic("usage: ArtReadback library [report.json]"); }
+    let group=lib.Create();
+    if (!lib.Load(group,".",args.Get(0),"art")) { Panic("invalid art library index"); }
+    var expected:Map<string,string> = Map.New();
+    if (args.Len()==2) { expected=ReadReport(args.Get(1),group); }
+    let ids=group.entries.Keys();
+    var total:int64=0;
+    var converted:int64=0;
+    var i:int32=0;
+    while (i<ids.Len()) {
+        let id=ids[i];
+        total+=Verify(group,id,expected);
+        if (expected.Has(id)) { converted+=1; }
+        i+=1;
+    }
+    Assert(i==group.count && converted==expected.Len());
+    let stats=Json.Object();
+    Json.Put(stats,"objects",Json.FromI64(group.count));
+    Json.Put(stats,"bytes",Json.FromI64(total));
+    Json.Put(stats,"tga",Json.FromI64(converted));
+    Io.Println(Json.Stringify(stats));
+}

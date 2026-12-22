@@ -1,15 +1,15 @@
 # glTF / GLB 资产导入校验
 
-`packages/wang-gltf` 是官方 `neko233-com/wang-gltf` v0.3.0（tag `9fb5739`）的 vendored 副本，纯 Wang、零文件/网络 I/O：支持 glTF 2.0 JSON 与 GLB 2.0 容器、scenes/nodes（TRS/矩阵）、meshes/primitives、accessors（byteStride、归一化整数、sparse）、bufferViews/buffers、PBR 材质、纹理/图像/采样器、动画/蒙皮/相机、data URI、GLB BIN 与宿主提供的外部 buffer 解析。
+`packages/wang-gltf` 的通用解析层基于 `neko233-com/wang-gltf` v0.3.0（tag `9fb5739`）。本仓修改了所有权和数据解码，增加了纯 Wang 的 `SkinnedAsset` 与 `SkinPose`。通用层能解析 glTF 2.0 JSON、GLB 2.0、场景和节点、网格、访问器、材质、纹理、动画、蒙皮和相机等元数据。外部文件由宿主提供。
 
 离线核心工具：`src/tools/GltfInspect.wang`
 
-```bash
-wang build-bin src/tools/GltfInspect.wang --no-plugins -o build/gltf-inspect
-./build/gltf-inspect/blackengine model.glb
+```powershell
+. ./tools/gltf-tool.ps1
+Invoke-GltfInspect ./model.glb
 ```
 
-- 参数：`<input.gltf|input.glb>`；外部 buffer URI 按输入文件所在目录读取（仅本地路径，缺失/截断/非法长度返回非零）。
+- 普通模式使用 `<input.gltf|input.glb>`。外部 buffer URI 按输入文件所在目录读取，仅支持本地路径，缺失、截断或非法长度会返回非零。
 - 标准输出单行 JSON：`format=blackengine.gltf-inspect/1`、`ok`、`input`、`container(gltf|glb)`、`version`、`generator`、`scene`、`scenes`、`nodes`、`meshes`、`primitives`、`vertices`、`triangles`、`materials`、`textures`、`images`、`samplers`、`animations`、`skins`、`cameras`、`accessors`、`buffers`、`externalBuffers`（外部 buffer 计数）。
 - 坏版本/坏 JSON/坏 GLB 容器或缺失 buffer 以 `Invalid glTF` / `Invalid GLB` / `Invalid glTF buffers` 失败。
 
@@ -17,20 +17,36 @@ wang build-bin src/tools/GltfInspect.wang --no-plugins -o build/gltf-inspect
 
 ```powershell
 pwsh -NoProfile -File ./tools/be.ps1 asset gltf PROJECT assets/models/hero.glb
+pwsh -NoProfile -File ./tools/be.ps1 asset gltf PROJECT assets/Warrior.glb --skinned
 ```
 
 - 输入必须是工程 `assets/` 下的 `.gltf` 或 `.glb` 普通文件，拒绝链接、`..`、`~` 结尾路径组件，单文件上限 64 MiB。
 - 外部 buffer 必须位于 `assets/` 内、为普通文件且无链接，拒绝绝对路径/盘符/`..`/反斜杠/空段/`~` 段，单文件与合计均不超过 64 MiB；GLB 携带外部 buffer 直接拒绝。
 - 首次使用或 Wang 源码/wang-gltf 更新时自动把 `GltfInspect.wang` 以 native AOT 构建到 `build/gltf-inspect/blackengine`，随后复用缓存。
-- 校验成功后自动执行 `asset-guid.ps1 -Action ensure` 补齐 `.meta` 侧车；校验失败不会写入任何 `.meta`。
+- 校验成功后自动执行 `asset-guid.ps1 -Action ensure` 补齐工程内的 `.meta` 侧车。校验失败不会启动 ensure，已有 GUID 保留。
 - 标准输出单行 JSON：`format=blackengine.gltf/1`、`action=inspect`、`asset`、`guid`、`bytes`、`sha256`、`container`、`version`、`generator` 以及 tool 的全部计数摘要。
+
+## 蒙皮 GLB 预检
+
+显式传入 `--skinned` 后，工具和玩家共用 `SkinnedAsset.Read` 与 [SkinUpload.TryPrepare](../src/render/SkinUpload.wang)。要求自包含 GLB、单个内嵌 BIN、一个 skin、至少一个蒙皮网格且每个网格只实例化一次、至少一段动画。允许多个网格和图元。JSON 块上限 4 MiB。仅支持四权重、法线、不透明基色、顶点色以及 UV0 引用的内嵌 RGB8/RGBA8 非交错 PNG。预检会验证静止姿态、生成绘制批次并解码完整图片。静态混合网格、外部资源、额外权重集、变形目标、JPEG 和不支持的贴图会明确报错。详见[格式和限制](../packages/wang-gltf/README.md)。普通 `.gltf` 和 `.glb` 检查仍按原路径执行。
+
+成功时在原有几何计数和 `animations` 总数之外追加以下字段。
+
+- `skinned=true`、`joints` 和 `fingerprint`。指纹按运行时的文件长度与 CRC32 生成，用于匹配姿态数据。工程身份用 `guid`，文件摘要用 `sha256`。
+- `texturePixels` 为各纹理槽累计的解码像素数。`drawsAt60Joints` 给出单次绘制最多 60 个关节时的批次数。CLI 不创建图形窗口。
+- `clips` 按资源顺序列出至多 32 段的零基 `index`、`name`、`nameOmitted` 和 `durationSeconds`。名字长度超过 Wang 的 `Len() > 128` 限制时返回空串并设置 `nameOmitted=true`。
+- `sampledClips` 是实际以完整权重采样第 0 秒的片段数。超过 32 段时 `clipsTruncated=true`，其余片段仍由导入器检查轨道数据。片段起点采样不能覆盖整段插值或 GPU 渲染。
 
 ## 测试
 
 ```powershell
 pwsh -NoProfile -File ./tools/test-gltf-asset.ps1
-pwsh -NoProfile -File ./tools/test-cross-windows.ps1
-pwsh -NoProfile -File ./tools/test-cross-linux.ps1
+```
+
+macOS 原生测试使用隔离副本，连同普通资产和场景预算共验证 13 项拒绝。首次成功检查前已验证未知选项、对外部 buffer 的 `.gltf` 使用蒙皮选项、对普通静态 `.glb` 使用蒙皮选项三项拒绝，工程未产生 `.meta`。另在仓根对真实工程执行以下命令，复查后原 `.meta` 字节不变。实测 29 个关节、4,174 个顶点、3,728 个三角形、9 段起始姿态、65,536 个纹理像素、1 个绘制批次。详见[原生 HD 渲染验收](../examples/ChronoArena/FullBody.md)。Windows 和 Linux 未验证。
+
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 asset gltf examples/ChronoArena assets/Warrior.glb --skinned
 ```
 
 2026-12-20 macOS：`tools/test-gltf-asset.ps1` 对隔离工程中的外部 `.bin` glTF 与嵌 BIN `.glb` 校验成功（均 3 顶点/1 三角形）、`.meta` 补齐、重复检查 GUID/SHA-256 不变、`be asset verify` 3 资产/3 GUID；7 项资产拒绝（错误扩展名、`..`、目录/文件 `~` 结尾、缺失文件、坏 glTF、buffer URI `../` 穿越且不写 `.meta`）。Wang 单测 `tests/GltfOfficialPackage.test.wang` 覆盖 vendored 包 8/8 VM+native；交叉 suite 在 Windows PE + Wine、Linux ELF 与 macOS Mach-O arm64 三端输出一致（Windows 812,183 B/0.77 MB、Linux 143,824 B/0.14 MB、macOS 272,232 B/0.26 MB）。

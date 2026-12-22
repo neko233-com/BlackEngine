@@ -9,6 +9,10 @@ import "Source.wang" as src;
 pub class Catalog {
     valid:bool; labels:List<string>; paths:List<string>; error:string;
     tint:int64; width:int64; height:int64;
+    fn Add(path:string){
+        self.labels.Push(ToString(self.paths.Len())+" · "+Leaf(path));
+        self.paths.Push(path);
+    }
 }
 pub fn Catalog(error:string)->Catalog{
     let c=new Catalog{valid:error=="",labels:List.New(),paths:List.New(),error:error,tint:-1,width:0,height:0};
@@ -19,10 +23,7 @@ fn Leaf(path:string)->string{
     let parts=path.Split("/");
     return parts.Get(parts.Len()-1);
 }
-fn Add(c:Catalog,path:string){
-    c.labels.Push(ToString(c.paths.Len())+" · "+Leaf(path));
-    c.paths.Push(path);
-}
+fn Add(c:Catalog,path:string){c.Add(path);}
 // Use the editor's duplicate-key rejecting scanner and literal string subset.
 // Never feed partially validated project strings to throwing Json.Parse.
 fn Checked(text:string)->bool{
@@ -61,56 +62,62 @@ fn Asset(path:string,kind:string)->bool{
 
 // Fold the dependency DAG from the leaves up. Each slot stores the original
 // asset index, so diamond dependencies agree but two distinct leaves conflict.
-class Node { value:string; slots:List<int32>; users:List<int32>; pending:int32; }
+class Node { value:string; slots:List<int32>; users:List<int32>; pending:int32;
+    fn BindLeaf(index:int32,raw:string)->bool{
+        let f=src.Fields(raw);
+        if(f.names.Len()!=1){return false;}
+        let kind=Literal(f.names.Get(0));
+        let value=Literal(f.values.Get(0));
+        let kinds=["rgb","scene","texture","audio"];
+        var i:int32=0;
+        while(i<kinds.Len() && kind!=kinds.Get(i)){i+=1;}
+        if(i==kinds.Len()){return false;}
+        if(i==0){
+            if(src.Color(value)<0){return false;}
+            self.value=value;
+        }else{
+            self.value="assets/"+value;
+            if(!Asset(self.value,kind)){return false;}
+        }
+        self.slots.Set(i,index);
+        return true;
+    }
+}
 fn Node()->Node{
     let n=new Node{value:"",slots:List.New(),users:List.New(),pending:0};
     while(n.slots.Len()<4){n.slots.Push(-1);}
     return n;
 }
-fn BindLeaf(n:Node,index:int32,raw:string)->bool{
-    let f=src.Fields(raw);
-    if(f.names.Len()!=1){return false;}
-    let kind=Literal(f.names.Get(0));
-    let value=Literal(f.values.Get(0));
-    let kinds=["rgb","scene","texture","audio"];
-    var i:int32=0;
-    while(i<kinds.Len() && kind!=kinds.Get(i)){i+=1;}
-    if(i==kinds.Len()){return false;}
-    if(i==0){
-        if(src.Color(value)<0){return false;}
-        n.value=value;
-    }else{
-        n.value="assets/"+value;
-        if(!Asset(n.value,kind)){return false;}
-    }
-    n.slots.Set(i,index);
-    return true;
-}
-fn Resolve(nodes:List<Node>,ready:List<int32>)->bool{
-    var done:int32=0;
-    while(ready.Len()>0){
-        let n=nodes.Get(ready.Pop());
-        done+=1;
-        var j:int32=0;
-        while(j<n.users.Len()){
-            let index=n.users.Get(j);
-            let dest=nodes.Get(index);
-            var k:int32=0;
-            while(k<4){
-                let slot=n.slots.Get(k);
-                if(slot>=0){
-                    let other=dest.slots.Get(k);
-                    if(other>=0 && other!=slot){return false;}
-                    dest.slots.Set(k,slot);
+fn BindLeaf(n:Node,index:int32,raw:string)->bool{return n.BindLeaf(index,raw);}
+class Resolver {
+    nodes:List<Node>;ready:List<int32>;
+    fn Resolve()->bool{
+        let nodes=self.nodes;let ready=self.ready;
+        var done:int32=0;
+        while(ready.Len()>0){
+            let n=nodes.Get(ready.Pop());
+            done+=1;
+            var j:int32=0;
+            while(j<n.users.Len()){
+                let index=n.users.Get(j);
+                let dest=nodes.Get(index);
+                var k:int32=0;
+                while(k<4){
+                    let slot=n.slots.Get(k);
+                    if(slot>=0){
+                        let other=dest.slots.Get(k);
+                        if(other>=0 && other!=slot){return false;}
+                        dest.slots.Set(k,slot);
+                    }
+                    k+=1;
                 }
-                k+=1;
+                dest.pending-=1;
+                if(dest.pending==0){ready.Push(index);}
+                j+=1;
             }
-            dest.pending-=1;
-            if(dest.pending==0){ready.Push(index);}
-            j+=1;
         }
+        return done==nodes.Len();
     }
-    return done==nodes.Len();
 }
 pub class Binding { path:string; tint:int64; }
 pub fn Binding(graph:string,scene:string)->Binding{
@@ -123,9 +130,10 @@ pub fn Binding(graph:string,scene:string)->Binding{
     if(group!="main" || (scene!="assets/main.scene" && scene!="assets/game.scene.json")){return result;}
     let assets=src.Fields(src.Field(doc,"assets"));
     let packages=src.Fields(src.Field(doc,"packages"));
-    let nodes:List<Node> = List.New();
+    let plan=new Resolver{nodes:List.New(),ready:List.New()};
+    let nodes=plan.nodes;
     let ids:Map<string,int32> = Map.New();
-    let ready:List<int32> = List.New();
+    let ready=plan.ready;
     let count=assets.names.Len()+packages.names.Len();
     if(count>512){return result;}
     var i:int32=0;
@@ -160,7 +168,7 @@ pub fn Binding(graph:string,scene:string)->Binding{
         p.pending=refs.Len();
         i+=1;
     }
-    if(!Resolve(nodes,ready)){return result;}
+    if(!plan.Resolve()){return result;}
     let slots=nodes.Get(ids.Get(group)).slots;
     // An incomplete graph is not the player's no-texture white fallback.
     if(slots.Get(0)<0 || slots.Get(1)<0 || slots.Get(2)<0 ||
@@ -173,39 +181,70 @@ pub fn TexturePath(graph:string,scene:string)->string{
     return Binding(graph,scene).path;
 }
 
-class Size { w:int64; h:int64; }
-fn Palette(doc:src.Fields,size:Size)->bool{
-    if(doc.names.Len()!=3 || src.Field(doc,"format")!="\"be.texture/1\""){return false;}
-    let colors=src.Fields(src.Field(doc,"palette"));
-    if(colors.names.Len()==0 || colors.names.Len()>94){return false;}
-    var keys="";
-    var i:int32=0;
-    while(i<colors.names.Len()){
-        let key=Literal(colors.names.Get(i));
-        let hex=Literal(colors.values.Get(i));
-        if(key.Len()!=1 || hex.Len()!=8 || src.Color(hex.Substr(0,6))<0 ||
-           src.Color("0000"+hex.Substr(6,2))<0){return false;}
-        let bytes=key.AsBytes();
-        if(bytes[0]<33 || bytes[0]>126){return false;}
-        keys+=key;i+=1;
-    }
-    let rows=src.Parts(src.Field(doc,"rows"));
-    if(rows.Len()<1 || rows.Len()>2048){return false;}
-    size.h=rows.Len();size.w=Literal(rows.Get(0)).Len();
-    if(size.w<1 || size.w>2048){return false;}
-    i=0;
-    while(i<rows.Len()){
-        let row=Literal(rows.Get(i));
-        if(row.Len()!=size.w){return false;}
-        var x:int32=0;
-        while(x<size.w){
-            if(!keys.Contains(row.Substr(x,1))){return false;}
-            x+=1;
+class Size { w:int64; h:int64;
+    fn Palette(doc:src.Fields)->bool{
+        if(doc.names.Len()!=3 || src.Field(doc,"format")!="\"be.texture/1\""){return false;}
+        let colors=src.Fields(src.Field(doc,"palette"));
+        if(colors.names.Len()==0 || colors.names.Len()>94){return false;}
+        var keys="";
+        var i:int32=0;
+        while(i<colors.names.Len()){
+            let key=Literal(colors.names.Get(i));
+            let hex=Literal(colors.values.Get(i));
+            if(key.Len()!=1 || hex.Len()!=8 || src.Color(hex.Substr(0,6))<0 ||
+               src.Color("0000"+hex.Substr(6,2))<0){return false;}
+            let bytes=key.AsBytes();
+            if(bytes[0]<33 || bytes[0]>126){return false;}
+            keys+=key;i+=1;
         }
-        i+=1;
+        let rows=src.Parts(src.Field(doc,"rows"));
+        if(rows.Len()<1 || rows.Len()>2048){return false;}
+        self.h=rows.Len();self.w=Literal(rows.Get(0)).Len();
+        if(self.w<1 || self.w>2048){return false;}
+        i=0;
+        while(i<rows.Len()){
+            let row=Literal(rows.Get(i));
+            if(row.Len()!=self.w){return false;}
+            var x:int32=0;
+            while(x<self.w){
+                if(!keys.Contains(row.Substr(x,1))){return false;}
+                x+=1;
+            }
+            i+=1;
+        }
+        return true;
     }
-    return true;
+    fn PngSize(buf:ptr)->bool{
+        if(Be32(buf,0)!=2303741511 || Be32(buf,4)!=218765834 || Be32(buf,8)!=13 || Be32(buf,12)!=1229472850 ||
+           Ptr.LoadU8(Ptr.Add(buf,24))!=8 || (Ptr.LoadU8(Ptr.Add(buf,25))!=2 && Ptr.LoadU8(Ptr.Add(buf,25))!=6) ||
+           Ptr.LoadU8(Ptr.Add(buf,26))!=0 || Ptr.LoadU8(Ptr.Add(buf,27))!=0 || Ptr.LoadU8(Ptr.Add(buf,28))!=0){return false;}
+        self.w=Be32(buf,16);self.h=Be32(buf,20);
+        return self.w>=1 && self.w<=2048 && self.h>=1 && self.h<=2048;
+    }
+    fn Png(path:string)->bool{
+        if(!host.Safe(path)){return false;}
+        if(!host.IsWindows()){
+            let snapshot=host.BoundedSnapshot(path,33554432,true,57);
+            if(Ptr.IsNull(snapshot.data)){return false;}
+            let valid=self.PngSize(snapshot.data);
+            Ptr.Free(snapshot.data);return valid;
+        }
+        let name=gui.to_utf16(path);
+        let h=Ptr.CallPtr(K("CreateFileW"),name,-2147483648,1,0,3,2097280,0);
+        Ptr.Free(name);
+        let buf=Ptr.Alloc(8192);
+        let n=Ptr.CallI32(K("GetFinalPathNameByHandleW"),h,buf,4096,0);
+        let count=Ptr.Add(buf,64);
+        let ok=n>0 && n<4096 && gui.from_utf16(buf).ToLower()=="\\\\?\\"+path.Replace("/","\\").ToLower() &&
+            Ptr.CallI32(K("GetFileType"),h)==1 && Ptr.CallI32(K("GetFileInformationByHandle"),h,buf)!=0 &&
+            Ptr.LoadI32(buf)/1024%2==0 && Ptr.LoadI32(buf)/16%2==0 && Ptr.LoadI32(Ptr.Add(buf,40))==1 &&
+            Ptr.CallI32(K("GetFileSizeEx"),h,count)!=0 && Ptr.LoadI64(count)>=57 && Ptr.LoadI64(count)<=33554432 &&
+            Ptr.CallI32(K("ReadFile"),h,buf,33,count,0)!=0 && Ptr.LoadI32(count)==33 && self.PngSize(buf);
+        Ptr.Free(buf);Ptr.CallI32(K("CloseHandle"),h);
+        return ok;
+    }
 }
+fn Palette(doc:src.Fields,size:Size)->bool{return size.Palette(doc);}
 // Pure mapping only. load additionally checks every referenced file before
 // exposing a single layer to the Inspector.
 pub fn Parse(path:string,text:string)->Catalog{
@@ -262,44 +301,59 @@ fn Decode(b:host.Blob)->string{
     }
     return text;
 }
-class Reader { root:string; remaining:int64; }
-fn Read(r:Reader,path:string)->string{
-    let b=host.BoundedSnapshot(r.root+"/"+path,Math.Imin(r.remaining,262144),true,1);
-    if(Ptr.IsNull(b.data)){return "";}
-    r.remaining-=b.size;
-    let text=Decode(b);
-    Ptr.Free(b.data);
-    return text;
+class Reader { root:string; remaining:int64;
+    fn Read(path:string)->string{
+        let b=host.BoundedSnapshot(self.root+"/"+path,Math.Imin(self.remaining,262144),true,1);
+        if(Ptr.IsNull(b.data)){return "";}
+        self.remaining-=b.size;
+        let text=Decode(b);
+        Ptr.Free(b.data);
+        return text;
+    }
 }
+fn Read(r:Reader,path:string)->string{return r.Read(path);}
 fn Be32(p:ptr,i:int64)->int64{
     return Ptr.LoadU8(Ptr.Add(p,i))*16777216+Ptr.LoadU8(Ptr.Add(p,i+1))*65536+
         Ptr.LoadU8(Ptr.Add(p,i+2))*256+Ptr.LoadU8(Ptr.Add(p,i+3));
 }
-// Same link and final-path checks as host.bounded_snapshot, but only read
-// the PNG signature and IHDR, not up to 32 MiB of data per layer.
-fn Png(path:string,size:Size)->bool{
-    if(!host.Safe(path)){return false;}
-    let name=gui.to_utf16(path);
-    let h=Ptr.CallPtr(K("CreateFileW"),name,-2147483648,1,0,3,2097280,0);
-    Ptr.Free(name);
-    let buf=Ptr.Alloc(8192);
-    let n=Ptr.CallI32(K("GetFinalPathNameByHandleW"),h,buf,4096,0);
-    let count=Ptr.Add(buf,64);
-    let ok=n>0 && n<4096 && gui.from_utf16(buf).ToLower()=="\\\\?\\"+path.Replace("/","\\").ToLower() &&
-        Ptr.CallI32(K("GetFileType"),h)==1 && Ptr.CallI32(K("GetFileInformationByHandle"),h,buf)!=0 &&
-        Ptr.LoadI32(buf)/1024%2==0 && Ptr.LoadI32(buf)/16%2==0 && Ptr.LoadI32(Ptr.Add(buf,40))==1 &&
-        Ptr.CallI32(K("GetFileSizeEx"),h,count)!=0 && Ptr.LoadI64(count)>=57 && Ptr.LoadI64(count)<=33554432 &&
-        Ptr.CallI32(K("ReadFile"),h,buf,33,count,0)!=0 && Ptr.LoadI32(count)==33 &&
-        Be32(buf,0)==2303741511 && Be32(buf,4)==218765834 && Be32(buf,8)==13 && Be32(buf,12)==1229472850 &&
-        Ptr.LoadU8(Ptr.Add(buf,24))==8 && (Ptr.LoadU8(Ptr.Add(buf,25))==2 || Ptr.LoadU8(Ptr.Add(buf,25))==6) &&
-        Ptr.LoadU8(Ptr.Add(buf,26))==0 && Ptr.LoadU8(Ptr.Add(buf,27))==0 && Ptr.LoadU8(Ptr.Add(buf,28))==0;
-    if(ok){size.w=Be32(buf,16);size.h=Be32(buf,20);}
-    Ptr.Free(buf);Ptr.CallI32(K("CloseHandle"),h);
-    return ok && size.w>=1 && size.w<=2048 && size.h>=1 && size.h<=2048;
-}
+// Inspect the signature and IHDR. Windows reads only the requested header.
+fn Png(path:string,size:Size)->bool{return size.Png(path);}
 // Stamp each input BEFORE reading it, including failed loads. The periodic
 // poll never reads file contents, and sees replacements even at the same size.
-pub class Watch { root:string; paths:List<string>; stamps:List<string>; }
+pub class Watch { root:string; paths:List<string>; stamps:List<string>;
+    fn Track(path:string){
+        if(self.root==""){return;}
+        let file=self.root+"/"+path;
+        self.paths.Push(file);self.stamps.Push(Stamp(file));
+    }
+    pub fn Preview()->Catalog{
+        self.paths.Clear();self.stamps.Clear();
+        if(self.root==""){return Catalog("No project");}
+        Track(self,"blackengine.project.json");
+        let text=Read(new Reader{root:self.root,remaining:16384},"blackengine.project.json");
+        if(!src.Valid(text)){return Catalog("Check project manifest");}
+        let doc=src.Fields(text);
+        // project-graph.ps1 treats manifest Keys (unlike graph IDs) as
+        // case-insensitive when checking for duplicates.
+        let seen:Map<string,int32> = Map.New();
+        var i:int32=0;
+        while(i<doc.names.Len()){
+            let name=doc.names.Get(i).ToLower();
+            if(seen.Has(name)){return Catalog("Check project manifest");}
+            seen.Set(name,1);i+=1;
+        }
+        if(src.Field(doc,"format")!="\"blackengine.project/1\"" ||
+           src.Field(doc,"graph")!="\"assets/game.graph.json\""){return Catalog("Check project graph path");}
+        var scene="assets/main.scene";
+        Track(self,scene);
+        if(src.Field(doc,"scene")==""){
+            if(!host.Safe(self.root+"/assets") || !host.Absent(self.root+"/"+scene)){return Catalog("Check startup scene");}
+            scene="assets/game.scene.json";
+            Track(self,scene);
+        }else if(src.Field(doc,"scene")!="\"assets/main.scene\""){return Catalog("Check startup scene");}
+        return LoadChecked(self.root,scene,self);
+    }
+}
 pub fn Watch(root:string)->Watch{
     return new Watch{root:root,paths:List.New(),stamps:List.New()};
 }
@@ -311,6 +365,7 @@ fn Stamp(path:string)->string{
            host.Absent(path)){return "absent";}
         return "";
     }
+    if(!host.IsWindows()){return host.LStatVersion(path);}
     let name=gui.to_utf16(path);
     // Metadata only; this poll must not lock out a concurrent save/rename.
     let file=Ptr.CallPtr(K("CreateFileW"),name,128,7,0,3,2097280,0);
@@ -326,11 +381,7 @@ fn Stamp(path:string)->string{
     Ptr.Free(stat);Ptr.CallI32(K("CloseHandle"),file);
     return version;
 }
-fn Track(w:Watch,path:string){
-    if(w.root==""){return;}
-    let file=w.root+"/"+path;
-    w.paths.Push(file);w.stamps.Push(Stamp(file));
-}
+fn Track(w:Watch,path:string){w.Track(path);}
 pub fn Changed(w:Watch)->bool{
     var i:int32=0;
     while(i<w.paths.Len()){
@@ -343,33 +394,7 @@ pub fn Changed(w:Watch)->bool{
 pub fn Load(root:string,scene:string)->Catalog{
     return LoadChecked(root,scene,Watch(""));
 }
-pub fn Preview(w:Watch)->Catalog{
-    w.paths.Clear();w.stamps.Clear();
-    if(w.root==""){return Catalog("No project");}
-    Track(w,"blackengine.project.json");
-    let text=Read(new Reader{root:w.root,remaining:16384},"blackengine.project.json");
-    if(!src.Valid(text)){return Catalog("Check project manifest");}
-    let doc=src.Fields(text);
-    // project-graph.ps1 treats manifest Keys (unlike graph IDs) as
-    // case-insensitive when checking for duplicates.
-    let seen:Map<string,int32> = Map.New();
-    var i:int32=0;
-    while(i<doc.names.Len()){
-        let name=doc.names.Get(i).ToLower();
-        if(seen.Has(name)){return Catalog("Check project manifest");}
-        seen.Set(name,1);i+=1;
-    }
-    if(src.Field(doc,"format")!="\"blackengine.project/1\"" ||
-       src.Field(doc,"graph")!="\"assets/game.graph.json\""){return Catalog("Check project graph path");}
-    var scene="assets/main.scene";
-    Track(w,scene);
-    if(src.Field(doc,"scene")==""){
-        if(!host.Safe(w.root+"/assets") || !host.Absent(w.root+"/"+scene)){return Catalog("Check startup scene");}
-        scene="assets/game.scene.json";
-        Track(w,scene);
-    }else if(src.Field(doc,"scene")!="\"assets/main.scene\""){return Catalog("Check startup scene");}
-    return LoadChecked(w.root,scene,w);
-}
+pub fn Preview(w:Watch)->Catalog{return w.Preview();}
 fn LoadChecked(root:string,scene:string,w:Watch)->Catalog{
     let r=new Reader{root:root,remaining:1048576};
     Track(w,"assets/game.graph.json");

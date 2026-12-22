@@ -1,0 +1,133 @@
+// Two independent AppKit processes. Only run from the marked scratch root.
+import gui;
+import os;
+import "src/Window.wang" as host;
+import "src/Board.wang" as board;
+import "src/Portrait.wang" as portrait;
+import "Collection.wang" as collection;
+import "PointerEvents.wang" as pointer;
+import "../input/AppKitEvents.wang" as events;
+import "../ChronoArena/src/Capture.wang" as capture;
+import checksum;
+@Version("1")
+
+fn Read(path: string) -> string {
+    let file=Sys.FsReadText(path);
+    Assert(Json.AsBool(Json.Get(file,"ok")));
+    return Json.AsString(Json.Get(file,"value"));
+}
+
+fn Key(v: gui.Ui,w: host.Window,code: int64,expected: int64) {
+    events.QueueKey(code);
+    w.Poll(v);
+    Assert(w.system.active && v.key==expected);
+}
+
+fn Point(v: gui.Ui,w: host.Window,kind: int64,slot: int64) {
+    let s=w.system;
+    let r=s.pixels.Get(s.Index(slot));
+    pointer.Queue(v,kind,(r.x as int64)+4,(r.y as int64)+(r.h as int64)/2);
+    w.Poll(v);
+    Assert(s.active);
+    if (kind==1) { Assert(v.key==513 && s.owner==0 && gui.has_capture(v)); }
+    if (kind==2) { Assert(v.key==514 && s.owner== -1 && !gui.has_capture(v)); }
+}
+
+fn Start(v: gui.Ui,w: host.Window) {
+    let s=w.system;
+    Assert(!Json.AsBool(Json.Get(Sys.FsExists("Starfall.save"),"value")));
+    let initial=collection.Encode(s);
+    Key(v,w,37,76);
+    Assert(s.message=="No save" && collection.Encode(s)==initial);
+    // One hand opening, a purchase to a chosen bag slot, then keyboard equip.
+    Key(v,w,124,39);
+    Key(v,w,36,13);
+    Assert(s.moves==1 && s.Item(105)==0 && s.gold==5);
+    Point(v,w,1,302);
+    Point(v,w,2,204);
+    Assert(s.moves==2 && s.cursor==204 && s.Item(204)==2 && s.gold==3);
+    Key(v,w,76,110);
+    Assert(s.moves==3 && s.Item(105)==2 && s.cursor==105);
+    Key(v,w,1,83);
+    Assert(s.message=="Saved" && Read("Starfall.save")==collection.Encode(s));
+}
+
+fn Resume(v: gui.Ui,w: host.Window) {
+    let s=w.system;
+    let original=Read("Starfall.save");
+    Key(v,w,49,32);
+    Assert(w.inspect.open);
+    Key(v,w,1,83);
+    Key(v,w,37,76);
+    Assert(w.inspect.open && s.moves==0 && Read("Starfall.save")==original);
+    Key(v,w,49,32);
+    Point(v,w,1,104);
+    Key(v,w,37,76);
+    Key(v,w,1,83);
+    Assert(s.owner==0 && s.moves==0 && Read("Starfall.save")==original);
+    Point(v,w,2,204);
+    Assert(s.moves==0 && s.gold==4);
+    Key(v,w,37,76);
+    Assert(s.message=="Loaded" && collection.Encode(s)==original);
+}
+
+fn main() {
+    if (os.platform()!="macos") { Io.Println("Requires macOS"); os.exit(1); }
+    let args=Os.Args();
+    Assert(args.Len()==2);
+    let write=args.Get(0)=="--save";
+    let uhd=args.Get(1)=="--4k";
+    Assert((write || args.Get(0)=="--resume") && (uhd || args.Get(1)=="--hd"));
+    Assert(Read(".hand-save-probe")=="isolated");
+    var width: int64=1280;
+    var height: int64=720;
+    if (uhd) { width=3840; height=2160; }
+    let v=gui.window("Starfall    /    Resume a collection",width,height);
+    let w=host.New();
+    let t=host.Atlas(v);
+    events.WaitWindow(w.foreground,v);
+    w.Poll(v);
+    if (uhd && (v.width!=width || v.height!=height)) {
+        pointer.RequestContentSize(v,width,height);
+        w.Poll(v);
+    }
+    let s=w.system;
+    Assert(v.width==width && v.height==height && s.active && s.wide);
+    Assert(s.moves==0 && s.gold==4 && s.cursor==104 && s.Item(105)==12);
+    if (write) { Start(v,w); }
+    else { Resume(v,w); }
+    Assert(s.moves==3 && s.played==1 && s.cursor==105 && s.gold==3);
+    Assert(s.Item(302)==0 && s.Item(204)==0 && s.Item(105)==2);
+    let prior=Read("Starfall.save");
+    let shader=portrait.New(v);
+    board.Draw(v,t,s,shader,1200000);
+    gui.clip(v,0,0,0,0);
+    capture.RequireBackBuffer(v);
+    let first=s.pixels.Get(s.Index(101));
+    let last=s.pixels.Get(s.Index(108));
+    let x=first.x as int64;
+    let y=first.y as int64;
+    let span=(last.x as int64)+(last.w as int64)-x;
+    let h=first.h as int64;
+    let strip=capture.Region(x,height-y-h,span,h,"hand",false);
+    let crc=checksum.crc32(strip);
+    Assert(crc!=0);
+    if (!write) {
+        let all=capture.Read(width,height,"Restored",true);
+        Assert(checksum.crc32(all)!=0);
+    }
+    Assert(Ptr.CallI32(gui.gl_proc("glGetError"))==0);
+    gui.present(v);
+    Key(v,w,36,13);
+    Assert(s.moves==4 && s.played==2 && s.Item(105)==0 && s.gold==4);
+    let next=collection.Encode(s);
+    Assert(next!="" && next!=prior && Read("Starfall.save")==prior);
+    let result="{width}x{height} hand={crc} next="+Crypto.Sha256(next);
+    if (write) {
+        Assert(Json.AsBool(Json.Get(Sys.FsWriteTextAtomic("continuation",result),"ok")));
+    } else { Assert(Read("continuation")==result); }
+    portrait.Release(v,shader);
+    gui.release_texture_for(v,t);
+    gui.shutdown(v);
+    Io.Println("HandCanvas save={write} {result}");
+}

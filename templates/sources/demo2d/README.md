@@ -15,15 +15,16 @@ wall clock, no random source.
 
 ## Run
 
+From the BlackEngine root, set `$project` to the generated project directory.
+
 ```powershell
-$w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\main.wang
-& $w run src\main.wang
-& $w test tests\Demo2d.test.wang -j 1
-& $w test tests\Demo2d.test.wang -j 1 --native
+pwsh -NoProfile -File ./tools/templates.ps1 -Action Check -Project $project
+pwsh -NoProfile -File ./tools/templates.ps1 -Action Replay -Project $project
+pwsh -NoProfile -File ./tools/templates.ps1 -Action Test -Project $project
 ```
 
-`run` / `test` produce three deterministic frames in `build/shots/`:
+The native replay produces three deterministic 1920×1080 frames in
+`build/shots/`. Small test renders use `build/probes/` separately.
 
 - `demo2d-start.png` — initial state, no enemies, score 0
 - `demo2d-mid.png` — combat: enemy crowd, bullet spread, XP gems
@@ -31,7 +32,7 @@ $w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
 
 ## Gameplay contract
 
-- Top-down arena, 30x18 tiles (8 px), viewport 160x90, camera clamps/follows.
+- Top-down arena, 30×18 tiles (8 world units), 160×90 logical viewport, camera clamps/follows.
 - `Step(state, input, dt)` is pure; `time` comes only from accumulated `dt`;
   RNG is an explicit LCG seed inside the state. No wall clock, no global random.
 - Auto attack fires at the nearest enemy; bullets, orbiting orbs, lifesteal and
@@ -56,8 +57,8 @@ palettes (`HOT` / `DAY`). `AnimePngEncode` returns bytes as a pure list.
 
 The simulation and renderer are pure Wang over integer lists and never link
 platform graphics FFI. An Android-host action bridge can feed `InputState` into
-`Step` and blit `AnimeRenderScene`'s framebuffer. **Do not call `RunDemo` or
-`save_png` on-device** — PNG file IO is proof-layer only (`fs.write_bytes` in
+`Step` and draw scenes with a reusable `AnimeRasterNew(160,90,12)`. **Do not call `RunDemo` or
+`save_png` on-device** — PNG file IO is proof-layer only (`Sys.FsWriteByteBuf` in
 `main.wang`, tests re-read files). Actual APK packaging / adb / MuMu validation
 is [blocked] not installed on this machine.
 

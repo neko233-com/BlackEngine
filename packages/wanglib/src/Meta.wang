@@ -178,6 +178,61 @@ pub class ImportReq {
     sig_hash: int64;
 }
 
+// Images retain independent definitions. Preserve stored hashes and all raw
+// tags when taking a snapshot, so validation still sees malformed input.
+fn CopyTypeRef(t: TypeRef) -> TypeRef {
+    return new TypeRef { tag: t.tag, handle: t.handle, generic: t.generic, fixed: t.fixed };
+}
+
+fn CopyAbi(t: AbiType) -> AbiType {
+    return new AbiType { tag: t.tag, scalar: t.scalar, size: t.size, align: t.align };
+}
+
+fn CopyWords(values: List<int64>) -> List<int64> {
+    let copy: List<int64> = List.New();
+    var i: int32 = 0;
+    while (i < values.Len()) {
+        copy.Push(values.Get(i));
+        i += 1;
+    }
+    return copy;
+}
+
+fn CopyType(t: TypeDef) -> TypeDef {
+    let fields: List<FieldDef> = List.New();
+    var i: int32 = 0;
+    while (i < t.fields.Len()) {
+        let f = t.fields.Get(i);
+        fields.Push(new FieldDef { name: f.name, ty: CopyTypeRef(f.ty), offset: f.offset, size: f.size });
+        i += 1;
+    }
+    return new TypeDef {
+        id: t.id, name: t.name, kind: t.kind, scalar: t.scalar, generic_params: t.generic_params,
+        fields: fields, interfaces: CopyWords(t.interfaces), size_bytes: t.size_bytes, align_bytes: t.align_bytes,
+        ref_offsets: CopyWords(t.ref_offsets), layout_hash: t.layout_hash,
+    };
+}
+
+fn CopyMethod(m: MethodDef) -> MethodDef {
+    let params: List<TypeRef> = List.New();
+    let abi: List<AbiType> = List.New();
+    var i: int32 = 0;
+    while (i < m.params.Len()) {
+        params.Push(CopyTypeRef(m.params.Get(i)));
+        i += 1;
+    }
+    i = 0;
+    while (i < m.abi_params.Len()) {
+        abi.Push(CopyAbi(m.abi_params.Get(i)));
+        i += 1;
+    }
+    return new MethodDef {
+        handle: m.handle, owner: m.owner, name: m.name, params: params, ret: CopyTypeRef(m.ret),
+        flags: m.flags, has_code: m.has_code, unit: m.unit, method: m.method,
+        abi_params: abi, abi_ret: CopyAbi(m.abi_ret), name_hash: m.name_hash, sig_hash: m.sig_hash,
+    };
+}
+
 pub class WangImage {
     image_id: int64;
     generation: int64;
@@ -187,6 +242,67 @@ pub class WangImage {
     methods: List<MethodDef>;
     exports: List<ExportEntry>;
     imports: List<ImportReq>;
+
+    pub fn Snapshot() -> WangImage {
+        let copy = NewImage(self.image_id, self.generation, self.compiler_abi);
+        copy.abi_version = self.abi_version;
+        var i: int32 = 0;
+        while (i < self.types.Len()) {
+            copy.types.Push(CopyType(self.types.Get(i)));
+            i += 1;
+        }
+        i = 0;
+        while (i < self.methods.Len()) {
+            copy.methods.Push(CopyMethod(self.methods.Get(i)));
+            i += 1;
+        }
+        i = 0;
+        while (i < self.exports.Len()) {
+            let e = self.exports.Get(i);
+            copy.AddExport(e.name, e.kind, e.handle);
+            i += 1;
+        }
+        i = 0;
+        while (i < self.imports.Len()) {
+            let r = self.imports.Get(i);
+            copy.AddImport(r.image, r.owner, r.name_hash, r.sig_hash);
+            i += 1;
+        }
+        return copy;
+    }
+
+    fn AddType(id: int64, name: string, kind: int64, scalar: int64, generic_params: int64, fields: List<FieldDef>, interfaces: List<int64>, size: int64, align: int64, refs: List<int64>) -> TypeDef {
+        let hash = ComputeLayoutHash(name, kind, scalar, size, align, refs, fields);
+        let t = new TypeDef {
+            id: id, name: name, kind: kind, scalar: scalar, generic_params: generic_params,
+            fields: fields, interfaces: interfaces, size_bytes: size, align_bytes: align,
+            ref_offsets: refs, layout_hash: hash,
+        };
+        let owned = CopyType(t);
+        self.types.Push(owned);
+        return owned;
+    }
+
+    fn AddMethod(handle: int64, owner: int64, name: string, params: List<TypeRef>, ret: TypeRef, flags: int64, has_code: bool, unit: int64, method: int64, abi_params: List<AbiType>, abi_ret: AbiType) -> MethodDef {
+        let name_hash = digest.Fnv1a64(name);
+        let sig_hash = digest.DigestLeU64(digest.Sha256Hex(AbiCanonical(abi_params, abi_ret)));
+        let m = new MethodDef {
+            handle: handle, owner: owner, name: name, params: params, ret: ret,
+            flags: flags, has_code: has_code, unit: unit, method: method,
+            abi_params: abi_params, abi_ret: abi_ret, name_hash: name_hash, sig_hash: sig_hash,
+        };
+        let owned = CopyMethod(m);
+        self.methods.Push(owned);
+        return owned;
+    }
+
+    fn AddExport(name: string, kind: int64, handle: int64) {
+        self.exports.Push(new ExportEntry { name: name, kind: kind, handle: handle });
+    }
+
+    fn AddImport(image: int64, owner: int64, name_hash: int64, sig_hash: int64) {
+        self.imports.Push(new ImportReq { image: image, owner: owner, name_hash: name_hash, sig_hash: sig_hash });
+    }
 }
 
 pub fn NewImage(image_id: int64, generation: int64, compiler_abi: int64) -> WangImage {
@@ -242,14 +358,7 @@ pub fn ComputeLayoutHash(name: string, kind: int64, scalar: int64, size: int64, 
 }
 
 pub fn AddType(img: WangImage, id: int64, name: string, kind: int64, scalar: int64, generic_params: int64, fields: List<FieldDef>, interfaces: List<int64>, size: int64, align: int64, refs: List<int64>) -> TypeDef {
-    let hash = ComputeLayoutHash(name, kind, scalar, size, align, refs, fields);
-    let t = new TypeDef {
-        id: id, name: name, kind: kind, scalar: scalar, generic_params: generic_params,
-        fields: fields, interfaces: interfaces, size_bytes: size, align_bytes: align,
-        ref_offsets: refs, layout_hash: hash,
-    };
-    img.types.Push(t);
-    return t;
+    return img.AddType(id, name, kind, scalar, generic_params, fields, interfaces, size, align, refs);
 }
 
 fn AbiCanonical(params: List<AbiType>, ret: AbiType) -> List<int64> {
@@ -266,23 +375,15 @@ fn AbiCanonical(params: List<AbiType>, ret: AbiType) -> List<int64> {
 }
 
 pub fn AddMethod(img: WangImage, handle: int64, owner: int64, name: string, params: List<TypeRef>, ret: TypeRef, flags: int64, has_code: bool, unit: int64, method: int64, abi_params: List<AbiType>, abi_ret: AbiType) -> MethodDef {
-    let name_hash = digest.Fnv1a64(name);
-    let sig_hash = digest.DigestLeU64(digest.Sha256Hex(AbiCanonical(abi_params, abi_ret)));
-    let m = new MethodDef {
-        handle: handle, owner: owner, name: name, params: params, ret: ret,
-        flags: flags, has_code: has_code, unit: unit, method: method,
-        abi_params: abi_params, abi_ret: abi_ret, name_hash: name_hash, sig_hash: sig_hash,
-    };
-    img.methods.Push(m);
-    return m;
+    return img.AddMethod(handle, owner, name, params, ret, flags, has_code, unit, method, abi_params, abi_ret);
 }
 
 pub fn AddExport(img: WangImage, name: string, kind: int64, handle: int64) {
-    img.exports.Push(new ExportEntry { name: name, kind: kind, handle: handle });
+    img.AddExport(name, kind, handle);
 }
 
 pub fn AddImport(img: WangImage, image: int64, owner: int64, name_hash: int64, sig_hash: int64) {
-    img.imports.Push(new ImportReq { image: image, owner: owner, name_hash: name_hash, sig_hash: sig_hash });
+    img.AddImport(image, owner, name_hash, sig_hash);
 }
 
 // ---------------------------------------------------------------------------
@@ -375,7 +476,7 @@ pub fn Validate(img: WangImage) -> ValidateResult {
 fn PushMagic(w: wire.Buf, tag: string) {
     var mi: int64 = 0;
     while (mi < tag.AsBytes().Len()) {
-        w.bytes.Push(tag.AsBytes()[mi] % 256);
+        wire.PutU8(w, tag.AsBytes()[mi] % 256);
         mi += 1;
     }
 }
@@ -488,7 +589,7 @@ pub fn Encode(img: WangImage) -> List<int64> {
 }
 
 pub fn Decode(data: List<int64>) -> WangImage {
-    let r = wire.ReaderNew(data);
+    let r = new wire.Reader { data: data, pos: 0, ok: true, err: "" };
     var magic: List<int64> = List.New();
     var mi: int64 = 0;
     let mg = "WANGMETA";

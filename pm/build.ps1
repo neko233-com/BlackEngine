@@ -1,8 +1,11 @@
 #requires -Version 7.7
+param([string]$OutDir,[string]$WangExe)
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/../scripts/guard.ps1"
-$wang=Get-Wang
-$out=[IO.Directory]::CreateDirectory("$PSScriptRoot/../build/pm").FullName
+$wang=Get-Wang -WangExe $WangExe
+if (!$OutDir) { $OutDir="$PSScriptRoot/../build/pm" }
+elseif ([IO.Path]::Exists($OutDir)) { throw 'PM staging requires a new output directory' }
+$out=[IO.Directory]::CreateDirectory($OutDir).FullName
 $lease=New-BeRunCache
 try {
     Push-Location -LiteralPath $PSScriptRoot

@@ -139,9 +139,8 @@ function Resolve-SceneGuidAsset([string]$Base, [string]$Guid) {
             foreach ($entry in Get-ChildItem -LiteralPath $dir -Force) {
                 if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'No model links' }
                 $rel = [IO.Path]::GetRelativePath($Base,$entry.FullName).Replace('\','/')
-                if ($rel.Length -gt 240) { throw 'Asset metadata path too long' }
+                if ($rel.Length -gt 4089 -or $entry.Name.Length -gt 255) { throw 'Asset metadata path too long' } # assets/ + relative <= 4096 UTF-16 units
                 if ($entry.PSIsContainer) {
-                    if ($rel.Length -gt 200) { throw 'Asset metadata path too deep' }
                     $stack.Push($entry.FullName)
                     continue
                 }
@@ -245,25 +244,29 @@ foreach ($node in $doc.nodes) {
         $node.tint = $false
     }
     if ($node['rgb'] -isnot [string] -or $node.rgb -cnotmatch '\A[0-9a-fA-F]{6}\z') { throw "Invalid node $($node.id)" }
+    $mmdSource=$false
     if ($node.mesh.StartsWith('guid:', [StringComparison]::Ordinal)) {
         if ($node.mesh -cnotmatch '\Aguid:([0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15})\z') { throw "Invalid GUID source for node $($node.id)" }
         $guidName = $Matches[1]
         $resolved = Resolve-SceneGuidAsset $file.DirectoryName $guidName
-        if ($resolved -cnotmatch '\.glb\z') { throw 'Invalid model path' }
+        $mmdSource=$resolved -imatch '\.pm[dx]\z'
+        if (!$mmdSource -and $resolved -cnotmatch '\.glb\z') { throw 'Invalid model path' }
         $node.mesh = $resolved
     }
-    if ($node.mesh -cmatch '\.glb\z') {
+    if ($mmdSource -or $node.mesh -cmatch '\.glb\z') {
         if (!$node.Contains('meshIndex')) { $node.meshIndex = 0L }
         if ($node.meshIndex -isnot [long] -or $node.meshIndex -lt 0 -or $node.meshIndex -gt 4095) { throw 'Invalid meshIndex' }
+        if ($mmdSource -and $node.meshIndex -ne 0) { throw 'MMD scene meshIndex must be zero' }
         if (!$models.ContainsKey($node.mesh)) {
             $path = $file.DirectoryName
             foreach ($part in $node.mesh.Split('/')) {
                 if ($part -cnotmatch '\A[\p{L}\p{N}_-][\p{L}\p{N}_. -]*\z' -or $part -match '[. ]\z' -or
-                    $part -match '\A(con|prn|aux|nul|com[1-9]|lpt[1-9])(\.|\z)') { throw 'Invalid model path' }
+                    $part -match '\A(con|prn|aux|nul|conin\$|conout\$|(?:com|lpt)[0-9¹²³])\s*(\.|\z)') { throw 'Invalid model path' }
                 $path = [IO.Path]::Combine($path,$part)
                 if ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint) { throw 'No model links' }
             }
             $source = [IO.FileInfo]::new($path)
+            if ($mmdSource -and $source.Length -gt 16MB) { throw 'MMD source exceeds 16 MiB' }
             $modelBytes += $source.Length
             if ($source.Length -gt 33554432 -or $modelBytes -gt 67108864 -or $models.Count -ge 64) { throw 'GLB source budget exceeded' }
             $models.Add($node.mesh,$path)
@@ -283,7 +286,13 @@ if ($InspectGltf) {
     $totalVertices = 0L
     $totalTriangles = 0L
     foreach ($modelRel in $models.Keys) {
-        try { $summary = Invoke-GltfInspect $models[$modelRel] }
+        try {
+            if ($modelRel -imatch '\.pm[dx]\z') {
+                $summary=Invoke-MmdInspect $models[$modelRel]
+                $summary.vertices=$summary.sourceVertices
+                if ($summary.vertices -gt 65536 -or $summary.triangles -gt 65536) { throw 'Static MMD scene geometry exceeds limits' }
+            } else { $summary = Invoke-GltfInspect $models[$modelRel] }
+        }
         catch { throw "GLB geometry inspect failed: $modelRel`n$($_.Exception.Message)" }
         if ($summary.vertices -isnot [long] -or $summary.vertices -lt 0 -or $summary.triangles -isnot [long] -or $summary.triangles -lt 0) {
             throw "Invalid GLB geometry summary: $modelRel"

@@ -4,27 +4,23 @@
 param([string]$FrameworkRoot="$PSScriptRoot/../../Framework233-BlackEngine")
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
-$wangName=if ($IsWindows) { 'wang.exe' } else { 'wang' }
-$cli=if ($env:WANG_EXE) { $env:WANG_EXE } else { "$PSScriptRoot/../../wang/target/release/$wangName" }
+. "$PSScriptRoot/wang.ps1"
+$cli=Get-Wang
 $root=[IO.Directory]::CreateDirectory("$PSScriptRoot/../build/framework-project/$([guid]::NewGuid().ToString('N'))").FullName
 function Test-Wang([string]$Path) {
-    & $cli test $Path
-    if ($LASTEXITCODE) { throw "Interpreter failed: $Path" }
-    & $cli test $Path --native
-    if ($LASTEXITCODE) { throw "Native failed: $Path" }
+    Invoke-BeProcess $cli @('test',$Path) 180 -SlotWaitSeconds 30
+    Invoke-BeProcess $cli @('test',$Path,'--native') 300 -SlotWaitSeconds 30
 }
 foreach ($template in 'demo2d','demo3d') {
     $project="$root/$template 本地"
     & "$PSScriptRoot/new-framework-game.ps1" -Template $template -Project $project -FrameworkRoot $FrameworkRoot
-    & $cli check "$project/src/gameplay.wang"
-    if ($LASTEXITCODE) { throw 'Invalid gameplay source' }
+    Invoke-BeProcess $cli @('check',"$project/src/gameplay.wang") 120 -SlotWaitSeconds 30
     Push-Location -LiteralPath $project
     try {
         # The upstream 3D suite reads the three shots produced by its entry point.
         if ($template -eq 'demo3d') {
             [void][IO.Directory]::CreateDirectory("$project/build/shots")
-            & $cli run src/main.wang
-            if ($LASTEXITCODE) { throw 'Failed to generate 3D shot fixtures' }
+            Invoke-BeProcess $cli @('run','src/main.wang') 300 -SlotWaitSeconds 30
         }
         Test-Wang tests
     } finally { Pop-Location }

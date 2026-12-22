@@ -2,17 +2,31 @@
 # All cache fixtures live inside a disposable run. No compiler required.
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/guard.ps1"
+$bundle = $env:BLACKENGINE_BUNDLE
 $sandbox = New-BeRunCache
 try {
+    # Only the disposable copy may run the zero-retention sweep.
+    $env:BLACKENGINE_BUNDLE = $null
     $scripts = New-Item (Join-Path $sandbox.FullName 'scripts') -ItemType Directory
-    Copy-Item -LiteralPath "$PSScriptRoot/guard.ps1" -Destination $scripts.FullName
+    foreach ($file in 'guard.ps1','platform.ps1','build-cache.ps1') {
+        Copy-Item -LiteralPath (Join-Path $PSScriptRoot $file) -Destination $scripts.FullName
+    }
     & {
         . (Join-Path $scripts.FullName 'guard.ps1')
-        $pwsh = Join-Path $PSHOME 'pwsh.exe'
-        $probe = @'
-$child = Start-Process pwsh -ArgumentList '-NoProfile -Command Start-Sleep -Seconds 25' -PassThru -WindowStyle Hidden
+        $rootPath = Get-BeCacheRoot
+        if ($rootPath -cne [IO.Path]::Combine($sandbox.FullName,'.wang-tmp','be-guard')) {
+            throw 'Guard test requires an isolated cache'
+        }
+        $pwsh = Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })
+        # Every host exercises ordinary exit and the watchdog. Only Windows
+        # promises job cleanup of a grandchild after its parent exits.
+        $probe = '$PID'
+        if ($IsWindows) {
+            $probe = @'
+$child = Start-Process (Join-Path $PSHOME 'pwsh.exe') -ArgumentList '-NoProfile -Command Start-Sleep -Seconds 25' -PassThru -WindowStyle Hidden
 $child.Id
 '@
+        }
         foreach ($mode in 'exit', 'timeout') {
             $command = $probe
             if ($mode -eq 'timeout') { $command += '; Start-Sleep -Seconds 25' }
@@ -25,41 +39,61 @@ $child.Id
                 if ($mode -ne 'timeout' -or $_ -notlike '*timed out*') { throw }
             }
             if (!$childId) { throw "no probe process observed ($mode)" }
-            Start-Sleep -Milliseconds 200
-            if (Get-Process -Id $childId -ErrorAction SilentlyContinue) { throw "orphan $childId ($mode)" }
-            "ok $mode left no child running"
+            $observed = Get-Process -Id $childId -ErrorAction SilentlyContinue
+            if ($observed) {
+                try {
+                    if (!$observed.WaitForExit(2000)) { throw "orphan $childId ($mode)" }
+                } finally { $observed.Dispose() }
+            }
+            "ok $mode left no observed process running"
         }
-        # Terminate only the owning shell. The descendant must go away even
-        # though that shell never executes its PowerShell finally block.
-        $info = [Diagnostics.ProcessStartInfo]::new($pwsh)
-        $info.WorkingDirectory = $sandbox.FullName
-        $info.RedirectStandardOutput = $true
-        $info.KillOnParentExit = $true
-        $info.ArgumentList.Add('-NoProfile')
-        $info.ArgumentList.Add('-Command')
-        $info.ArgumentList.Add(@'
+        if ($IsWindows) {
+            # Terminate only the owning shell. The descendant must go away even
+            # though that shell never executes its PowerShell finally block.
+            $info = [Diagnostics.ProcessStartInfo]::new($pwsh)
+            $info.WorkingDirectory = $sandbox.FullName
+            $info.RedirectStandardOutput = $true
+            $info.KillOnParentExit = $true
+            $info.ArgumentList.Add('-NoProfile')
+            $info.ArgumentList.Add('-Command')
+            $info.ArgumentList.Add(@'
 . ./scripts/guard.ps1
 Invoke-BeProcess (Join-Path $PSHOME 'pwsh.exe') @('-NoProfile','-Command','$PID; Start-Sleep -Seconds 25') 30
 '@)
-        $owner = [Diagnostics.Process]::Start($info)
-        try {
-            $line = $owner.StandardOutput.ReadLineAsync().WaitAsync([TimeSpan]::FromSeconds(10))
-            $descendant = [int]$line.GetAwaiter().GetResult()
-            if (!$descendant) { throw 'no owned probe process' }
-            $owner.Kill()
-            [void]$owner.WaitForExit(2000)
-            Start-Sleep -Milliseconds 250
-            if (Get-Process -Id $descendant -ErrorAction SilentlyContinue) { throw "orphan $descendant" }
-            if ((Invoke-BeCacheMaintenance -RetentionHours 0).Removed -ne 1) { throw 'unreleased owner lease' }
-            'ok forced parent exit released process tree and lease'
-        } finally { $owner.Dispose() }
-        try {
-            Invoke-BeProcess $pwsh @('-NoProfile','-Command','exit 7')
-            throw 'nonzero exit lost'
-        } catch {
-            if ($_ -notlike '*failed with exit code 7*') { throw }
+            $owner = [Diagnostics.Process]::Start($info)
+            try {
+                $line = $owner.StandardOutput.ReadLineAsync().WaitAsync([TimeSpan]::FromSeconds(10))
+                $descendant = [int]$line.GetAwaiter().GetResult()
+                if (!$descendant) { throw 'no owned probe process' }
+                $owner.Kill()
+                if (!$owner.WaitForExit(2000)) { throw 'owning shell did not terminate' }
+                Start-Sleep -Milliseconds 250
+                if (Get-Process -Id $descendant -ErrorAction SilentlyContinue) { throw "orphan $descendant" }
+                if ((Invoke-BeCacheMaintenance -RetentionHours 0).Removed -ne 1) { throw 'unreleased owner lease' }
+                'ok forced parent exit released process tree and lease'
+            } finally {
+                try {
+                    if (!$owner.HasExited) {
+                        $owner.Kill()
+                        [void]$owner.WaitForExit(2000)
+                    }
+                } finally { $owner.Dispose() }
+            }
+        } else {
+            'skip Windows job cleanup after forced parent exit'
         }
-        'ok nonzero exit detected'
+        foreach ($editor in $false,$true) {
+            try {
+                Invoke-BeProcess $pwsh @('-NoProfile','-Command','exit 7') 15 -EditorShell:$editor
+                throw 'nonzero exit lost'
+            } catch {
+                if ($_ -notlike '*failed with exit code 7*') { throw }
+                $data = $_.Exception.Data
+                if ($data.Contains('BlackEngine.EditorExit') -ne $editor) { throw 'Incorrect editor exit marker' }
+                if ($editor -and $data['BlackEngine.EditorExit'] -ne 7) { throw 'Incorrect editor exit code' }
+            }
+        }
+        'ok nonzero exit detected, only EditorShell carries BlackEngine.EditorExit=7'
         $stdin=Join-Path $sandbox.FullName 'input.json'
         $stderr=Join-Path $sandbox.FullName 'errors.log'
         $body='{"asset":"场景/灯光"}'
@@ -77,7 +111,6 @@ Invoke-BeProcess (Join-Path $PSHOME 'pwsh.exe') @('-NoProfile','-Command','$PID;
         }
         'ok UTF-8 input and separate stderr, no overwrite'
 
-        $rootPath = Get-BeCacheRoot
         $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($rootPath))
         $floor = [int][Math]::Ceiling($drive.AvailableFreeSpace / 1MB) + 1024
         try {
@@ -115,4 +148,7 @@ Invoke-BeProcess (Join-Path $PSHOME 'pwsh.exe') @('-NoProfile','-Command','$PID;
             'ok stale, recent, active and unowned caches'
         } finally { Close-BeRunCache $active }
     }
-} finally { Close-BeRunCache $sandbox }
+} finally {
+    $env:BLACKENGINE_BUNDLE = $bundle
+    Close-BeRunCache $sandbox
+}

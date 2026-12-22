@@ -1,0 +1,1834 @@
+// BlackEngine — optional pure-Wang i18n package.
+// Locale catalog, fallback chains, placeholders, plural categories,
+// transactional hot reload and a regional font stack registry.
+// No clock, no IO, no globals. All state is passed explicitly.
+@Version("1")
+
+pub fn Version() -> string { return "0.1.0"; }
+
+// Limits are public so hosts can show the same numbers in diagnostics.
+pub fn MaxLocales() -> int64 { return 256; }
+pub fn MaxMessagesPerLocale() -> int64 { return 8192; }
+pub fn MaxTextLines() -> int64 { return 4096; }
+pub fn MaxKeyLen() -> int64 { return 128; }
+pub fn MaxValueLen() -> int64 { return 8192; }
+pub fn MaxFonts() -> int64 { return 256; }
+pub fn MaxBindings() -> int64 { return 512; }
+pub fn MaxFallbackSteps() -> int64 { return 16; }
+
+// ---------------------------------------------------------------------------
+// ASCII / code helpers
+// ---------------------------------------------------------------------------
+
+fn IsAlpha(s: string) -> bool {
+    let b = s.AsBytes();
+    if (b.Len() == 0) { return false; }
+    var i: int32 = 0;
+    while (i < b.Len()) {
+        let c = b.Get(i);
+        if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122))) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn IsDigits(s: string) -> bool {
+    let b = s.AsBytes();
+    if (b.Len() == 0) { return false; }
+    var i: int32 = 0;
+    while (i < b.Len()) {
+        let c = b.Get(i);
+        if (c < 48 || c > 57) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn IsAlphaNum(s: string) -> bool {
+    let b = s.AsBytes();
+    if (b.Len() == 0) { return false; }
+    var i: int32 = 0;
+    while (i < b.Len()) {
+        let c = b.Get(i);
+        let alpha = (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+        let digit = c >= 48 && c <= 57;
+        if (!alpha && !digit) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn HasWhitespace(s: string) -> bool {
+    let b = s.AsBytes();
+    var i: int32 = 0;
+    while (i < b.Len()) {
+        let c = b.Get(i);
+        if (c == 32 || c == 9 || c == 10 || c == 13) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn TitleCase(s: string) -> string {
+    if (s.Len() == 0) { return ""; }
+    if (s.Len() == 1) { return s.ToUpper(); }
+    return s.Substr(0, 1).ToUpper() + s.Substr(1, s.Len() - 1).ToLower();
+}
+
+fn IsRegionToken(s: string) -> bool {
+    if (s.Len() == 2 && IsAlpha(s)) { return true; }
+    if (s.Len() == 3 && IsDigits(s)) { return true; }
+    return false;
+}
+
+fn IsValidScript(s: string) -> bool {
+    if (s == "") { return true; }
+    if (s.Len() != 4) { return false; }
+    return IsAlpha(s);
+}
+
+fn NormScript(s: string) -> string {
+    let t = s.Trim();
+    if (t == "") { return ""; }
+    return TitleCase(t);
+}
+
+fn NormRegion(s: string) -> string {
+    let t = s.Trim();
+    if (t == "") { return ""; }
+    return t.ToUpper();
+}
+
+// BCP47-like canonical form: language lower, script Title, region UPPER,
+// remaining subtags lower. Accepts "-" and "_" separators.
+pub fn NormalizeCode(raw: string) -> string {
+    var s = raw.Trim();
+    if (s == "") { return ""; }
+    s = s.Replace("_", "-");
+    let parts = s.Split("-");
+    if (parts.Len() == 0 || parts.Len() > 4) { return ""; }
+    var out = "";
+    var i: int32 = 0;
+    while (i < parts.Len()) {
+        let p = parts.Get(i).Trim();
+        if (p == "" || p.Len() > 8) { return ""; }
+        if (i == 0) {
+            if (p.Len() == 4 || p.Len() < 2 || !IsAlpha(p)) { return ""; }
+            out = p.ToLower();
+        } else if (i == 1 && p.Len() == 4 && IsAlpha(p)) {
+            out = out + "-" + TitleCase(p);
+        } else if (IsRegionToken(p)) {
+            out = out + "-" + p.ToUpper();
+        } else if (IsAlphaNum(p)) {
+            out = out + "-" + p.ToLower();
+        } else {
+            return "";
+        }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn LanguageOf(code: string) -> string {
+    let norm = NormalizeCode(code);
+    if (norm == "") { return ""; }
+    let parts = norm.Split("-");
+    return parts.Get(0);
+}
+
+fn ParentOf(code: string) -> string {
+    var last: int32 = -1;
+    var i: int32 = 0;
+    while (i < code.Len()) {
+        if (code.Substr(i, 1) == "-") { last = i; }
+        i += 1;
+    }
+    if (last <= 0) { return ""; }
+    return code.Substr(0, last);
+}
+
+pub fn LocaleRegion(code: string) -> string {
+    let norm = NormalizeCode(code);
+    if (norm == "") { return ""; }
+    let parts = norm.Split("-");
+    if (parts.Len() < 2) { return ""; }
+    let last = parts.Get(parts.Len() - 1);
+    if (IsRegionToken(last)) { return last.ToUpper(); }
+    return "";
+}
+
+pub fn LocaleScript(code: string) -> string {
+    let norm = NormalizeCode(code);
+    if (norm == "") { return ""; }
+    let parts = norm.Split("-");
+    var i: int32 = 1;
+    while (i < parts.Len()) {
+        let p = parts.Get(i);
+        if (p.Len() == 4 && IsAlpha(p)) { return TitleCase(p); }
+        i += 1;
+    }
+    return "";
+}
+
+// Deterministic checksum used by hot reload. 0 is reserved for "no check".
+pub fn Checksum(text: string) -> int64 {
+    let b = text.AsBytes();
+    var h: int64 = 5381;
+    var i: int32 = 0;
+    while (i < b.Len()) {
+        let bv = b.Get(i);
+        let v: int64 = bv as int64;
+        h = (h * 33 + v) % 1000000007;
+        i += 1;
+    }
+    return h;
+}
+
+fn AbsInt(n: int64) -> int64 {
+    if (n < 0) { return 0 - n; }
+    return n;
+}
+
+// ---------------------------------------------------------------------------
+// Format arguments and placeholder formatting
+// ---------------------------------------------------------------------------
+
+pub class Args {
+    kv: Map<string, string>;
+
+    fn Put(key: string, v: string) {
+        self.kv.Set(key, v);
+    }
+}
+
+pub fn ArgsNew() -> Args { return new Args { kv: Map.New() }; }
+
+pub fn ArgsSet(a: Args, key: string, v: string) {
+    if (key == "") { return; }
+    a.Put(key, v);
+}
+
+pub fn ArgsSetInt(a: Args, key: string, v: int64) {
+    if (key == "") { return; }
+    a.Put(key, ToString(v));
+}
+
+pub fn ArgsCount(a: Args) -> int64 { return a.kv.Len() as int64; }
+
+pub class FormattedText {
+    text: string;
+    replaced: int64;
+    unresolved: int64;
+    error: string;
+}
+
+fn IsPlaceholderName(s: string) -> bool {
+    if (s == "" || s.Len() > 64) { return false; }
+    let b = s.AsBytes();
+    var i: int32 = 0;
+    while (i < b.Len()) {
+        let c = b.Get(i);
+        let alpha = (c >= 65 && c <= 90) || (c >= 97 && c <= 122);
+        let digit = c >= 48 && c <= 57;
+        let sym = c == 95 || c == 45 || c == 46;
+        if (!alpha && !digit && !sym) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// Named placeholders {name}. "{{" and "}}" are literal braces, "\{" and "\}"
+// are literal braces too. Unknown placeholders stay visible and are counted.
+pub fn FormatTextDiag(text: string, a: Args) -> FormattedText {
+    let n = text.Len();
+    var out = "";
+    var replaced: int64 = 0;
+    var unresolved: int64 = 0;
+    var err = "";
+    var i: int32 = 0;
+    while (i < n) {
+        let c = text.Substr(i, 1);
+        if (c == "\\") {
+            if (i + 1 >= n) {
+                if (err == "") { err = "dangling escape"; }
+                out = out + c;
+                i += 1;
+                continue;
+            }
+            let e = text.Substr(i + 1, 1);
+            if (e == "\\") {
+                out = out + "\\";
+            } else if (e == "n") {
+                out = out + "\n";
+            } else if (e == "r") {
+                out = out + "\r";
+            } else if (e == "t") {
+                out = out + "\t";
+            } else if (e == "\{") {
+                out = out + "\{";
+            } else if (e == "\}") {
+                out = out + "\}";
+            } else if (e == "\"") {
+                out = out + "\"";
+            } else {
+                if (err == "") { err = "unknown escape: \\" + e; }
+                out = out + e;
+            }
+            i += 2;
+            continue;
+        }
+        if (c == "\{") {
+            if (i + 1 < n && text.Substr(i + 1, 1) == "\{") {
+                out = out + "\{";
+                i += 2;
+                continue;
+            }
+            var j: int32 = i + 1;
+            var close: int32 = -1;
+            while (j < n && j - i <= 64) {
+                if (text.Substr(j, 1) == "\}") { close = j; break; }
+                j += 1;
+            }
+            if (close > i + 1) {
+                let name = text.Substr(i + 1, close - i - 1);
+                if (IsPlaceholderName(name)) {
+                    if (a.kv.Has(name)) {
+                        out = out + a.kv.Get(name);
+                        replaced += 1;
+                    } else {
+                        unresolved += 1;
+                        out = out + text.Substr(i, close - i + 1);
+                    }
+                } else {
+                    out = out + text.Substr(i, close - i + 1);
+                }
+                i = close + 1;
+                continue;
+            }
+            out = out + c;
+            i += 1;
+            continue;
+        }
+        if (c == "\}") {
+            if (i + 1 < n && text.Substr(i + 1, 1) == "\}") {
+                out = out + "\}";
+                i += 2;
+                continue;
+            }
+            out = out + c;
+            i += 1;
+            continue;
+        }
+        out = out + c;
+        i += 1;
+    }
+    return new FormattedText { text: out, replaced: replaced, unresolved: unresolved, error: err };
+}
+
+pub fn FormatText(text: string, a: Args) -> string {
+    return FormatTextDiag(text, a).text;
+}
+
+// Escape a literal string for storage in a key=value pack.
+pub fn EscapeText(v: string) -> string {
+    let n = v.Len();
+    var out = "";
+    var i: int32 = 0;
+    while (i < n) {
+        let c = v.Substr(i, 1);
+        if (c == "\\") {
+            out = out + "\\\\";
+        } else if (c == "\n") {
+            out = out + "\\n";
+        } else if (c == "\r") {
+            out = out + "\\r";
+        } else if (c == "\t") {
+            out = out + "\\t";
+        } else if (c == "\{") {
+            out = out + "\\\{";
+        } else if (c == "\}") {
+            out = out + "\\\}";
+        } else {
+            out = out + c;
+        }
+        i += 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Locale catalog
+// ---------------------------------------------------------------------------
+
+pub class LocaleEntry {
+    code: string;
+    fallback: string;
+    table: Map<string, string>;
+    revision: int64;
+    checksum: int64;
+
+    // Check the combined size before changing any live message.
+    fn Merge(table: Map<string, string>) -> string {
+        let keys = table.Keys();
+        var added: int64 = 0;
+        var i: int32 = 0;
+        while (i < keys.Len()) {
+            if (!self.table.Has(keys.Get(i))) { added += 1; }
+            i += 1;
+        }
+        let have = self.table.Len() as int64;
+        if (have + added > MaxMessagesPerLocale()) {
+            return "message limit reached: " + ToString(MaxMessagesPerLocale());
+        }
+        i = 0;
+        while (i < keys.Len()) {
+            let k = keys.Get(i);
+            self.table.Set(k, table.Get(k));
+            i += 1;
+        }
+        return "";
+    }
+}
+
+pub class Catalog {
+    locales: Map<string, LocaleEntry>;
+    order: List<string>;
+    defaultCode: string;
+    active: string;
+    missing: int64;
+    errors: int64;
+    error: string;
+
+    fn Fail(msg: string) {
+        self.errors += 1;
+        self.error = msg;
+    }
+
+    fn AddEntry(norm: string, fallback: string) -> bool {
+        if (self.locales.Has(norm)) {
+            self.Fail("duplicate locale: " + norm);
+            return false;
+        }
+        if (self.locales.Len() >= MaxLocales()) {
+            self.Fail("locale limit reached: " + ToString(MaxLocales()));
+            return false;
+        }
+        self.locales.Set(norm, new LocaleEntry {
+            code: norm, fallback: fallback, table: Map.New(), revision: 0, checksum: 0,
+        });
+        self.order.Push(norm);
+        return true;
+    }
+
+    fn ResetCounters() {
+        self.missing = 0;
+        self.errors = 0;
+        self.error = "";
+    }
+
+    fn Miss() { self.missing += 1; }
+
+    fn SetActive(code: string) -> bool {
+        let norm = NormalizeCode(code);
+        if (norm == "") {
+            self.Fail("invalid active locale: " + code);
+            return false;
+        }
+        if (!self.locales.Has(norm)) {
+            self.Fail("unknown active locale: " + norm);
+            return false;
+        }
+        self.active = norm;
+        return true;
+    }
+
+    fn SetMessage(code: string, key: string, text: string) -> bool {
+        let norm = NormalizeCode(code);
+        if (norm == "") {
+            self.Fail("invalid locale code: " + code);
+            return false;
+        }
+        if (!self.locales.Has(norm)) {
+            self.Fail("unknown locale: " + norm);
+            return false;
+        }
+        if (key == "") {
+            self.Fail("empty message key");
+            return false;
+        }
+        if (key.Len() > MaxKeyLen()) {
+            self.Fail("message key too long");
+            return false;
+        }
+        if (text.Len() > MaxValueLen()) {
+            self.Fail("message value too long");
+            return false;
+        }
+        let e = self.locales.Get(norm);
+        if (!e.table.Has(key) && e.table.Len() >= MaxMessagesPerLocale()) {
+            self.Fail("message limit reached: " + ToString(MaxMessagesPerLocale()));
+            return false;
+        }
+        e.table.Set(key, text);
+        return true;
+    }
+
+    fn Load(code: string, text: string, replace: bool) -> LoadResult {
+        let norm = NormalizeCode(code);
+        if (norm == "") {
+            self.Fail("invalid locale code: " + code);
+            return new LoadResult { ok: false, error: self.error, count: 0, line: 0 };
+        }
+        if (!self.locales.Has(norm)) {
+            self.Fail("unknown locale: " + norm);
+            return new LoadResult { ok: false, error: self.error, count: 0, line: 0 };
+        }
+        let parsed = ParseMessages(text);
+        if (!parsed.ok) {
+            self.Fail("load " + norm + ": " + parsed.error);
+            return new LoadResult { ok: false, error: self.error, count: parsed.count, line: parsed.line };
+        }
+        let e = self.locales.Get(norm);
+        if (replace) {
+            e.table = parsed.table;
+        } else {
+            let merged = e.Merge(parsed.table);
+            if (merged != "") {
+                self.Fail("load " + norm + ": " + merged);
+                return new LoadResult { ok: false, error: self.error, count: parsed.count, line: 0 };
+            }
+        }
+        return new LoadResult { ok: true, error: "", count: parsed.count, line: 0 };
+    }
+
+    fn ApplyPackInternal(code: string, revision: int64, expected: int64,
+                         text: string, replace: bool) -> ReloadResult {
+        let norm = NormalizeCode(code);
+        if (norm == "") {
+            return Rejected(self, "invalid locale code: " + code, 0, 0, 0);
+        }
+        if (revision < 0) {
+            return Rejected(self, "invalid revision: " + ToString(revision), 0, 0, 0);
+        }
+        let sum = Checksum(text);
+        if (expected != 0 && expected != sum) {
+            return Rejected(self, "checksum mismatch: " + norm, sum, 0, 0);
+        }
+        let parsed = ParseMessages(text);
+        if (!parsed.ok) {
+            return Rejected(self, "pack " + norm + ": " + parsed.error, sum, parsed.count, parsed.line);
+        }
+        if (self.locales.Has(norm)) {
+            let cur = self.locales.Get(norm).revision;
+            if (revision <= cur) {
+                return Rejected(self, "stale revision: " + ToString(revision) + " <= " + ToString(cur), sum, 0, 0);
+            }
+        }
+        if (!self.locales.Has(norm)) {
+            if (!CatalogAdd(self, norm)) {
+                return new ReloadResult {
+                    ok: false, applied: false, error: self.error, revision: 0,
+                    checksum: sum, count: 0, line: 0,
+                };
+            }
+        }
+        let e = self.locales.Get(norm);
+        if (replace) {
+            e.table = parsed.table;
+        } else {
+            let merged = e.Merge(parsed.table);
+            if (merged != "") {
+                return Rejected(self, "pack " + norm + ": " + merged, sum, parsed.count, 0);
+            }
+        }
+        e.revision = revision;
+        e.checksum = sum;
+        return new ReloadResult {
+            ok: true, applied: true, error: "", revision: revision,
+            checksum: sum, count: parsed.count, line: 0,
+        };
+    }
+}
+
+pub class MessageHit {
+    ok: bool;
+    text: string;
+    code: string;
+    fallback: bool;
+}
+
+pub class Coverage {
+    code: string;
+    total: int64;
+    own: int64;
+    resolved: int64;
+}
+
+pub class LoadResult {
+    ok: bool;
+    error: string;
+    count: int64;
+    line: int64;
+}
+
+pub class ReloadResult {
+    ok: bool;
+    applied: bool;
+    error: string;
+    revision: int64;
+    checksum: int64;
+    count: int64;
+    line: int64;
+}
+
+pub fn CatalogNew(defaultCode: string) -> Catalog {
+    let c = new Catalog {
+        locales: Map.New(), order: List.New(), defaultCode: "", active: "",
+        missing: 0, errors: 0, error: "",
+    };
+    let norm = NormalizeCode(defaultCode);
+    if (norm == "") {
+        c.Fail("invalid default locale: " + defaultCode);
+        return c;
+    }
+    c.defaultCode = norm;
+    c.active = norm;
+    c.AddEntry(norm, "");
+    return c;
+}
+
+// Auto fallback: exact region -> language -> default.
+pub fn CatalogAdd(cat: Catalog, code: string) -> bool {
+    let norm = NormalizeCode(code);
+    if (norm == "") {
+        cat.Fail("invalid locale code: " + code);
+        return false;
+    }
+    if (cat.locales.Has(norm)) {
+        cat.Fail("duplicate locale: " + norm);
+        return false;
+    }
+    var fb = "";
+    let p = ParentOf(norm);
+    if (p != "" && cat.locales.Has(p)) {
+        fb = p;
+    } else if (norm != cat.defaultCode && cat.defaultCode != "" && cat.locales.Has(cat.defaultCode)) {
+        fb = cat.defaultCode;
+    }
+    return cat.AddEntry(norm, fb);
+}
+
+pub fn CatalogAddWithFallback(cat: Catalog, code: string, fallback: string) -> bool {
+    let norm = NormalizeCode(code);
+    if (norm == "") {
+        cat.Fail("invalid locale code: " + code);
+        return false;
+    }
+    if (cat.locales.Has(norm)) {
+        cat.Fail("duplicate locale: " + norm);
+        return false;
+    }
+    // Empty fallback means an explicit chain stop ("-" sentinel); otherwise
+    // the fallback must already be registered and cannot be the locale itself.
+    var fb = "-";
+    if (fallback != "") {
+        fb = NormalizeCode(fallback);
+        if (fb == "") {
+            cat.Fail("invalid fallback code: " + fallback);
+            return false;
+        }
+        if (fb == norm) {
+            cat.Fail("locale cannot fall back to itself: " + norm);
+            return false;
+        }
+        if (!cat.locales.Has(fb)) {
+            cat.Fail("fallback not registered: " + fb);
+            return false;
+        }
+    }
+    return cat.AddEntry(norm, fb);
+}
+
+pub fn CatalogHas(cat: Catalog, code: string) -> bool {
+    let norm = NormalizeCode(code);
+    if (norm == "") { return false; }
+    return cat.locales.Has(norm);
+}
+
+pub fn CatalogCount(cat: Catalog) -> int64 { return cat.order.Len() as int64; }
+
+pub fn CatalogCodeAt(cat: Catalog, i: int64) -> string {
+    if (i < 0 || i >= cat.order.Len()) { return ""; }
+    return cat.order.Get(i as int32);
+}
+
+pub fn CatalogDefault(cat: Catalog) -> string { return cat.defaultCode; }
+pub fn CatalogActive(cat: Catalog) -> string { return cat.active; }
+pub fn CatalogError(cat: Catalog) -> string { return cat.error; }
+pub fn CatalogErrorCount(cat: Catalog) -> int64 { return cat.errors; }
+pub fn CatalogMissingCount(cat: Catalog) -> int64 { return cat.missing; }
+
+pub fn CatalogResetCounters(cat: Catalog) {
+    cat.ResetCounters();
+}
+
+pub fn CatalogSetActive(cat: Catalog, code: string) -> bool {
+    return cat.SetActive(code);
+}
+
+pub fn CatalogSet(cat: Catalog, code: string, key: string, text: string) -> bool {
+    return cat.SetMessage(code, key, text);
+}
+
+pub fn CatalogHasKey(cat: Catalog, code: string, key: string) -> bool {
+    let norm = NormalizeCode(code);
+    if (norm == "" || !cat.locales.Has(norm)) { return false; }
+    return cat.locales.Get(norm).table.Has(key);
+}
+
+pub fn CatalogFallback(cat: Catalog, code: string) -> string {
+    let norm = NormalizeCode(code);
+    if (norm == "" || !cat.locales.Has(norm)) { return ""; }
+    let fb = cat.locales.Get(norm).fallback;
+    if (fb == "-") { return ""; }
+    return fb;
+}
+
+pub fn CatalogRevision(cat: Catalog, code: string) -> int64 {
+    let norm = NormalizeCode(code);
+    if (norm == "" || !cat.locales.Has(norm)) { return 0; }
+    return cat.locales.Get(norm).revision;
+}
+
+pub fn CatalogChecksum(cat: Catalog, code: string) -> int64 {
+    let norm = NormalizeCode(code);
+    if (norm == "" || !cat.locales.Has(norm)) { return 0; }
+    return cat.locales.Get(norm).checksum;
+}
+
+// ---------------------------------------------------------------------------
+// Lookup with fallback chain
+// ---------------------------------------------------------------------------
+
+fn ChainStep(cat: Catalog, cur: string) -> string {
+    if (!cat.locales.Has(cur)) {
+        // Unregistered code: walk its BCP47 parents, then the default locale.
+        let up = ParentOf(cur);
+        if (up != "") { return up; }
+        if (cur != cat.defaultCode && cat.defaultCode != "" && cat.locales.Has(cat.defaultCode)) {
+            return cat.defaultCode;
+        }
+        return "";
+    }
+    let e = cat.locales.Get(cur);
+    if (e.fallback == "-") { return ""; }
+    if (e.fallback != "") { return e.fallback; }
+    let p = ParentOf(cur);
+    if (p != "" && cat.locales.Has(p)) { return p; }
+    if (cur != cat.defaultCode && cat.defaultCode != "" && cat.locales.Has(cat.defaultCode)) {
+        return cat.defaultCode;
+    }
+    return "";
+}
+
+fn Probe(cat: Catalog, code: string, key: string) -> bool {
+    var cur = NormalizeCode(code);
+    if (cur == "") { cur = cat.active; }
+    var steps: int64 = 0;
+    while (cur != "" && steps < MaxFallbackSteps()) {
+        if (cat.locales.Has(cur)) {
+            if (cat.locales.Get(cur).table.Has(key)) { return true; }
+        }
+        let nxt = ChainStep(cat, cur);
+        if (nxt == cur) { cur = ""; } else { cur = nxt; }
+        steps += 1;
+    }
+    return false;
+}
+
+pub fn LookupIn(cat: Catalog, code: string, key: string) -> MessageHit {
+    var cur = NormalizeCode(code);
+    if (cur == "") { cur = cat.active; }
+    let start = cur;
+    var steps: int64 = 0;
+    while (cur != "" && steps < MaxFallbackSteps()) {
+        if (cat.locales.Has(cur)) {
+            let e = cat.locales.Get(cur);
+            if (e.table.Has(key)) {
+                return new MessageHit {
+                    ok: true, text: e.table.Get(key), code: cur, fallback: cur != start,
+                };
+            }
+        }
+        let nxt = ChainStep(cat, cur);
+        if (nxt == cur) { cur = ""; } else { cur = nxt; }
+        steps += 1;
+    }
+    cat.Miss();
+    return new MessageHit { ok: false, text: "!" + key, code: "", fallback: false };
+}
+
+pub fn Lookup(cat: Catalog, key: string) -> MessageHit {
+    return LookupIn(cat, cat.active, key);
+}
+
+pub fn FormatIn(cat: Catalog, code: string, key: string, a: Args) -> string {
+    let hit = LookupIn(cat, code, key);
+    return FormatText(hit.text, a);
+}
+
+pub fn Format(cat: Catalog, key: string, a: Args) -> string {
+    return FormatIn(cat, cat.active, key, a);
+}
+
+// ---------------------------------------------------------------------------
+// Plural categories
+// ---------------------------------------------------------------------------
+
+fn LangIn(lang: string, list: string) -> bool {
+    let parts = list.Split(",");
+    var i: int32 = 0;
+    while (i < parts.Len()) {
+        if (parts.Get(i) == lang) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn PluralCategory(code: string, count: int64) -> string {
+    let lang = LanguageOf(code);
+    let n = AbsInt(count);
+    if (lang == "ar") {
+        if (n == 0) { return "zero"; }
+        if (n == 1) { return "one"; }
+        if (n == 2) { return "two"; }
+        if (n >= 3 && n <= 10) { return "few"; }
+        if (n >= 11 && n <= 99) { return "many"; }
+        return "other";
+    }
+    if (LangIn(lang, "ru,uk,be,pl,sr,hr,bs")) {
+        let m10 = n % 10;
+        let m100 = n % 100;
+        if (m10 == 1 && m100 != 11) { return "one"; }
+        if (m10 >= 2 && m10 <= 4 && !(m100 >= 12 && m100 <= 14)) { return "few"; }
+        if (m10 == 0 || (m10 >= 5 && m10 <= 9) || (m100 >= 11 && m100 <= 14)) { return "many"; }
+        return "other";
+    }
+    if (LangIn(lang, "cs,sk")) {
+        if (n == 1) { return "one"; }
+        if (n >= 2 && n <= 4) { return "few"; }
+        return "other";
+    }
+    if (LangIn(lang, "fr,pt")) {
+        if (n == 0 || n == 1) { return "one"; }
+        return "other";
+    }
+    if (LangIn(lang, "zh,ja,ko,th,vi,id,ms,tr,fa")) { return "other"; }
+    if (n == 1) { return "one"; }
+    return "other";
+}
+
+pub class PluralHit {
+    ok: bool;
+    text: string;
+    key: string;
+    category: string;
+    code: string;
+    fallback: bool;
+}
+
+fn PickInEntry(cat: Catalog, code: string, key: string, category: string) -> string {
+    if (!cat.locales.Has(code)) { return ""; }
+    let e = cat.locales.Get(code);
+    if (e.table.Has(key + "." + category)) { return key + "." + category; }
+    if (e.table.Has(key + ".other")) { return key + ".other"; }
+    if (e.table.Has(key)) { return key; }
+    return "";
+}
+
+pub fn PluralHitIn(cat: Catalog, code: string, key: string, count: int64, a: Args) -> PluralHit {
+    var cur = NormalizeCode(code);
+    if (cur == "") { cur = cat.active; }
+    let start = cur;
+    let category = PluralCategory(cur, count);
+    var steps: int64 = 0;
+    while (cur != "" && steps < MaxFallbackSteps()) {
+        let picked = PickInEntry(cat, cur, key, category);
+        if (picked != "") {
+            let e = cat.locales.Get(cur);
+            ArgsSetInt(a, "n", count);
+            return new PluralHit {
+                ok: true, text: FormatText(e.table.Get(picked), a), key: picked,
+                category: category, code: cur, fallback: cur != start,
+            };
+        }
+        let nxt = ChainStep(cat, cur);
+        if (nxt == cur) { cur = ""; } else { cur = nxt; }
+        steps += 1;
+    }
+    cat.Miss();
+    return new PluralHit {
+        ok: false, text: "!" + key, key: "", category: category, code: "", fallback: false,
+    };
+}
+
+pub fn PluralIn(cat: Catalog, code: string, key: string, count: int64, a: Args) -> string {
+    return PluralHitIn(cat, code, key, count, a).text;
+}
+
+pub fn Plural(cat: Catalog, key: string, count: int64, a: Args) -> string {
+    return PluralIn(cat, cat.active, key, count, a);
+}
+
+// ---------------------------------------------------------------------------
+// Message pack parsing and transactional loads
+// ---------------------------------------------------------------------------
+
+class ParsedMessages {
+    ok: bool;
+    error: string;
+    count: int64;
+    line: int64;
+    table: Map<string, string>;
+}
+
+fn EscapesOk(v: string) -> bool {
+    let n = v.Len();
+    var i: int32 = 0;
+    while (i < n) {
+        if (v.Substr(i, 1) == "\\") {
+            if (i + 1 >= n) { return false; }
+            let e = v.Substr(i + 1, 1);
+            if (!(e == "\\" || e == "n" || e == "r" || e == "t" || e == "\{" || e == "\}" || e == "\"")) {
+                return false;
+            }
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn ParseMessages(text: string) -> ParsedMessages {
+    let raw = text.Split("\n");
+    var table: Map<string, string> = Map.New();
+    var count: int64 = 0;
+    var ln: int32 = 0;
+    while (ln < raw.Len()) {
+        var line = raw.Get(ln);
+        let lineNo32 = ln + 1;
+        let lineNo: int64 = lineNo32 as int64;
+        ln += 1;
+        if (line.EndsWith("\r")) { line = line.Substr(0, line.Len() - 1); }
+        let t = line.Trim();
+        if (t == "" || t.StartsWith("#")) { continue; }
+        let eq = t.IndexOf("=");
+        if (eq <= 0) {
+            return new ParsedMessages {
+                ok: false, error: "line " + ToString(lineNo) + ": missing '='",
+                count: count, line: lineNo, table: Map.New(),
+            };
+        }
+        let key = t.Substr(0, eq).Trim();
+        let valRaw = t.Substr(eq + 1, t.Len() - eq - 1).Trim();
+        if (key == "") {
+            return new ParsedMessages {
+                ok: false, error: "line " + ToString(lineNo) + ": empty key",
+                count: count, line: lineNo, table: Map.New(),
+            };
+        }
+        if (key.Len() > MaxKeyLen()) {
+            return new ParsedMessages {
+                ok: false, error: "line " + ToString(lineNo) + ": key too long",
+                count: count, line: lineNo, table: Map.New(),
+            };
+        }
+        if (HasWhitespace(key)) {
+            return new ParsedMessages {
+                ok: false, error: "line " + ToString(lineNo) + ": key contains whitespace",
+                count: count, line: lineNo, table: Map.New(),
+            };
+        }
+        if (valRaw.Len() > MaxValueLen()) {
+            return new ParsedMessages {
+                ok: false, error: "line " + ToString(lineNo) + ": value too long",
+                count: count, line: lineNo, table: Map.New(),
+            };
+        }
+        if (!EscapesOk(valRaw)) {
+            return new ParsedMessages {
+                ok: false, error: "line " + ToString(lineNo) + ": bad escape",
+                count: count, line: lineNo, table: Map.New(),
+            };
+        }
+        table.Set(key, valRaw);
+        count += 1;
+        if (count > MaxTextLines()) {
+            return new ParsedMessages {
+                ok: false, error: "line " + ToString(lineNo) + ": entry limit reached",
+                count: count, line: lineNo, table: Map.New(),
+            };
+        }
+    }
+    return new ParsedMessages { ok: true, error: "", count: count, line: 0, table: table };
+}
+
+pub fn CatalogLoad(cat: Catalog, code: string, text: string) -> LoadResult {
+    return cat.Load(code, text, false);
+}
+
+pub fn CatalogLoadReplace(cat: Catalog, code: string, text: string) -> LoadResult {
+    return cat.Load(code, text, true);
+}
+
+fn Rejected(cat: Catalog, msg: string, sum: int64, count: int64, line: int64) -> ReloadResult {
+    cat.Fail(msg);
+    return new ReloadResult {
+        ok: false, applied: false, error: msg, revision: 0,
+        checksum: sum, count: count, line: line,
+    };
+}
+
+pub fn ApplyPack(cat: Catalog, code: string, revision: int64, text: string) -> ReloadResult {
+    return cat.ApplyPackInternal(code, revision, 0, text, false);
+}
+
+pub fn ApplyPackChecked(cat: Catalog, code: string, revision: int64,
+                        expected: int64, text: string) -> ReloadResult {
+    return cat.ApplyPackInternal(code, revision, expected, text, false);
+}
+
+pub fn ApplyPackReplace(cat: Catalog, code: string, revision: int64, text: string) -> ReloadResult {
+    return cat.ApplyPackInternal(code, revision, 0, text, true);
+}
+
+pub fn ApplyPackReplaceChecked(cat: Catalog, code: string, revision: int64,
+                               expected: int64, text: string) -> ReloadResult {
+    return cat.ApplyPackInternal(code, revision, expected, text, true);
+}
+
+// ---------------------------------------------------------------------------
+// Coverage and diagnostics
+// ---------------------------------------------------------------------------
+
+fn StrLess(a: string, b: string) -> bool {
+    let ab = a.AsBytes();
+    let bb = b.AsBytes();
+    var i: int32 = 0;
+    while (i < ab.Len() && i < bb.Len()) {
+        if (ab.Get(i) != bb.Get(i)) { return ab.Get(i) < bb.Get(i); }
+        i += 1;
+    }
+    return ab.Len() < bb.Len();
+}
+
+pub fn CatalogKeys(cat: Catalog, code: string) -> List<string> {
+    let out: List<string> = List.New();
+    let norm = NormalizeCode(code);
+    if (norm == "" || !cat.locales.Has(norm)) { return out; }
+    let ks = cat.locales.Get(norm).table.Keys();
+    var i: int32 = 0;
+    while (i < ks.Len()) {
+        let v = ks.Get(i);
+        out.Push(v);
+        var j: int32 = i - 1;
+        var keep = true;
+        while (j >= 0 && keep) {
+            if (StrLess(v, out.Get(j))) {
+                out.Set(j + 1, out.Get(j));
+                j -= 1;
+            } else {
+                keep = false;
+            }
+        }
+        out.Set(j + 1, v);
+        i += 1;
+    }
+    return out;
+}
+
+pub fn CoverageIn(cat: Catalog, code: string) -> Coverage {
+    let norm = NormalizeCode(code);
+    let keys = CatalogKeys(cat, cat.defaultCode);
+    let c = new Coverage { code: norm, total: keys.Len() as int64, own: 0, resolved: 0 };
+    if (norm == "" || !cat.locales.Has(norm)) { return c; }
+    c.own = cat.locales.Get(norm).table.Len() as int64;
+    var i: int32 = 0;
+    while (i < keys.Len()) {
+        if (Probe(cat, norm, keys.Get(i))) { c.resolved += 1; }
+        i += 1;
+    }
+    return c;
+}
+
+pub fn CoverageText(c: Coverage) -> string {
+    var pct: int64 = 0;
+    if (c.total > 0) { pct = (c.resolved * 100) / c.total; }
+    return c.code + ": " + ToString(c.resolved) + "/" + ToString(c.total) +
+        " (" + ToString(pct) + "%), own " + ToString(c.own);
+}
+
+pub fn MissingKeys(cat: Catalog, code: string) -> List<string> {
+    let out: List<string> = List.New();
+    let norm = NormalizeCode(code);
+    let keys = CatalogKeys(cat, cat.defaultCode);
+    var i: int32 = 0;
+    while (i < keys.Len()) {
+        let k = keys.Get(i);
+        if (!Probe(cat, norm, k)) { out.Push(k); }
+        i += 1;
+    }
+    return out;
+}
+
+pub fn CatalogSummary(cat: Catalog) -> string {
+    return "locales=" + ToString(CatalogCount(cat)) + " default=" + cat.defaultCode +
+        " active=" + cat.active + " missing=" + ToString(cat.missing) +
+        " errors=" + ToString(cat.errors);
+}
+
+// ---------------------------------------------------------------------------
+// Font descriptor registry and regional stacks
+// ---------------------------------------------------------------------------
+
+pub class FontFace {
+    key: string;
+    path: string;
+    family: string;
+    script: string;
+    region: string;
+    weight: int64;
+    priority: int64;
+    order: int64;
+}
+
+pub class FontBinding {
+    code: string;
+    script: string;
+    keys: List<string>;
+}
+
+pub class FontBook {
+    faces: List<FontFace>;
+    bindings: List<FontBinding>;
+    revision: int64;
+    checksum: int64;
+    errors: int64;
+    error: string;
+
+    fn Fail(msg: string) {
+        self.errors += 1;
+        self.error = msg;
+    }
+
+    fn ResetCounters() {
+        self.errors = 0;
+        self.error = "";
+    }
+
+    fn Add(key: string, path: string, family: string,
+           script: string, region: string, weight: int64, priority: int64) -> bool {
+        if (!ValidFontKey(key)) {
+            self.Fail("invalid font key: " + key);
+            return false;
+        }
+        if (path == "" || path.Len() > 512) {
+            self.Fail("invalid font path for: " + key);
+            return false;
+        }
+        if (family.Len() > 128) {
+            self.Fail("font family too long: " + key);
+            return false;
+        }
+        if (!IsValidScript(script)) {
+            self.Fail("invalid script for: " + key);
+            return false;
+        }
+        if (region != "" && !IsRegionToken(region)) {
+            self.Fail("invalid region for: " + key);
+            return false;
+        }
+        if (weight < 0 || weight > 1000) {
+            self.Fail("invalid weight for: " + key);
+            return false;
+        }
+        if (priority < 0 || priority > 100000) {
+            self.Fail("invalid priority for: " + key);
+            return false;
+        }
+        if (FaceIndex(self, key) >= 0) {
+            self.Fail("duplicate font key: " + key);
+            return false;
+        }
+        if (self.faces.Len() >= MaxFonts()) {
+            self.Fail("font limit reached: " + ToString(MaxFonts()));
+            return false;
+        }
+        self.faces.Push(new FontFace {
+            key: key, path: path, family: family, script: NormScript(script),
+            region: NormRegion(region), weight: weight, priority: priority,
+            order: self.faces.Len() as int64,
+        });
+        return true;
+    }
+
+    fn Bind(code: string, script: string, keys: List<string>) -> bool {
+        let norm = NormalizeCode(code);
+        if (norm == "") {
+            self.Fail("invalid binding locale: " + code);
+            return false;
+        }
+        if (!IsValidScript(script)) {
+            self.Fail("invalid binding script: " + script);
+            return false;
+        }
+        if (!ValidKeys(self, keys)) {
+            self.Fail("invalid binding keys for: " + norm);
+            return false;
+        }
+        let sc = NormScript(script);
+        let idx = BindingIndex(self, norm, sc);
+        if (idx >= 0) {
+            self.bindings.Get(idx).keys = CopyKeys(keys);
+            return true;
+        }
+        if (self.bindings.Len() >= MaxBindings()) {
+            self.Fail("binding limit reached: " + ToString(MaxBindings()));
+            return false;
+        }
+        self.bindings.Push(new FontBinding { code: norm, script: sc, keys: CopyKeys(keys) });
+        return true;
+    }
+
+    fn Unbind(code: string, script: string) -> bool {
+        let norm = NormalizeCode(code);
+        if (norm == "" || !IsValidScript(script)) { return false; }
+        let idx = BindingIndex(self, norm, NormScript(script));
+        if (idx < 0) { return false; }
+        self.bindings.RemoveAt(idx);
+        return true;
+    }
+
+    fn Load(revision: int64, expected: int64, text: string) -> FontLoadResult {
+        if (revision < 0) {
+            return FontRejected(self, "invalid font revision: " + ToString(revision), 0, 0);
+        }
+        let sum = Checksum(text);
+        if (expected != 0 && expected != sum) {
+            return FontRejected(self, "font checksum mismatch", sum, 0);
+        }
+        if (revision <= self.revision) {
+            return FontRejected(self,
+                "font stale revision: " + ToString(revision) + " <= " + ToString(self.revision), sum, 0);
+        }
+        let parsed = ParseFonts(text);
+        if (!parsed.ok) {
+            return FontRejected(self, "font pack: " + parsed.error, sum, parsed.count);
+        }
+        self.faces = parsed.faces;
+        self.bindings = parsed.bindings;
+        self.revision = revision;
+        self.checksum = sum;
+        return new FontLoadResult {
+            ok: true, applied: true, error: "", revision: revision, checksum: sum,
+            count: parsed.count, bindings: parsed.bindings.Len() as int64,
+        };
+    }
+}
+
+pub class FontLoadResult {
+    ok: bool;
+    applied: bool;
+    error: string;
+    revision: int64;
+    checksum: int64;
+    count: int64;
+    bindings: int64;
+}
+
+pub fn FontBookNew() -> FontBook {
+    return new FontBook {
+        faces: List.New(), bindings: List.New(), revision: 0, checksum: 0,
+        errors: 0, error: "",
+    };
+}
+
+fn EmptyFace() -> FontFace {
+    return new FontFace {
+        key: "", path: "", family: "", script: "", region: "",
+        weight: 0, priority: 0, order: 0,
+    };
+}
+
+fn FaceIndex(book: FontBook, key: string) -> int32 {
+    return FaceIndexIn(book.faces, key);
+}
+
+fn FaceIndexIn(faces: List<FontFace>, key: string) -> int32 {
+    var i: int32 = 0;
+    while (i < faces.Len()) {
+        if (faces.Get(i).key == key) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+// Only publish snapshots. Callers may retain the result across a font reload.
+fn CopyFace(f: FontFace) -> FontFace {
+    return new FontFace {
+        key: f.key, path: f.path, family: f.family, script: f.script, region: f.region,
+        weight: f.weight, priority: f.priority, order: f.order,
+    };
+}
+
+fn CopyKeys(keys: List<string>) -> List<string> {
+    let out: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < keys.Len()) {
+        out.Push(keys.Get(i));
+        i += 1;
+    }
+    return out;
+}
+
+pub fn FontFind(book: FontBook, key: string) -> FontFace {
+    let idx = FaceIndex(book, key);
+    if (idx < 0) { return EmptyFace(); }
+    return CopyFace(book.faces.Get(idx));
+}
+
+pub fn FontCount(book: FontBook) -> int64 { return book.faces.Len() as int64; }
+
+pub fn FontKeyAt(book: FontBook, i: int64) -> string {
+    if (i < 0 || i >= book.faces.Len()) { return ""; }
+    return book.faces.Get(i as int32).key;
+}
+
+pub fn FontError(book: FontBook) -> string { return book.error; }
+pub fn FontErrorCount(book: FontBook) -> int64 { return book.errors; }
+pub fn FontRevision(book: FontBook) -> int64 { return book.revision; }
+pub fn FontChecksum(book: FontBook) -> int64 { return book.checksum; }
+pub fn FontBindingCount(book: FontBook) -> int64 { return book.bindings.Len() as int64; }
+
+pub fn FontResetCounters(book: FontBook) {
+    book.ResetCounters();
+}
+
+fn ValidFontKey(key: string) -> bool {
+    if (key == "" || key.Len() > 64) { return false; }
+    if (HasWhitespace(key)) { return false; }
+    if (key.StartsWith("bind.")) { return false; }
+    return true;
+}
+
+pub fn FontAdd(book: FontBook, key: string, path: string, family: string,
+               script: string, region: string, weight: int64, priority: int64) -> bool {
+    return book.Add(key, path, family, script, region, weight, priority);
+}
+
+fn BindingIndex(book: FontBook, code: string, script: string) -> int32 {
+    var i: int32 = 0;
+    while (i < book.bindings.Len()) {
+        let b = book.bindings.Get(i);
+        if (b.code == code && b.script == script) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+fn ValidKeys(book: FontBook, keys: List<string>) -> bool {
+    if (keys.Len() == 0 || keys.Len() > 32) { return false; }
+    var i: int32 = 0;
+    while (i < keys.Len()) {
+        let k = keys.Get(i);
+        if (k == "" || FaceIndex(book, k) < 0) { return false; }
+        var j: int32 = 0;
+        while (j < i) {
+            if (keys.Get(j) == k) { return false; }
+            j += 1;
+        }
+        i += 1;
+    }
+    return true;
+}
+
+pub fn FontBind(book: FontBook, code: string, script: string, keys: List<string>) -> bool {
+    return book.Bind(code, script, keys);
+}
+
+pub fn FontUnbind(book: FontBook, code: string, script: string) -> bool {
+    return book.Unbind(code, script);
+}
+
+pub fn FontBindingAt(book: FontBook, i: int64) -> FontBinding {
+    if (i < 0 || i >= book.bindings.Len()) {
+        return new FontBinding { code: "", script: "", keys: List.New() };
+    }
+    let b = book.bindings.Get(i as int32);
+    return new FontBinding { code: b.code, script: b.script, keys: CopyKeys(b.keys) };
+}
+
+fn ScriptGroup(s: string) -> string {
+    if (s == "Hani" || s == "Hans" || s == "Hant" || s == "Jpan" || s == "Kore" || s == "Kana") {
+        return "CJK";
+    }
+    return s;
+}
+
+fn ScriptRank(faceScript: string, requested: string) -> int64 {
+    if (faceScript == "") {
+        if (requested == "") { return 2; }
+        return 0;
+    }
+    if (requested == "") {
+        if (faceScript == "Latn") { return 1; }
+        return 0;
+    }
+    if (faceScript == requested) { return 2; }
+    if (ScriptGroup(faceScript) == ScriptGroup(requested)) { return 1; }
+    return -1;
+}
+
+fn ScriptHint(code: string) -> string {
+    let fromCode = LocaleScript(code);
+    if (fromCode != "") { return fromCode; }
+    let lang = LanguageOf(code);
+    if (lang == "zh" || lang == "ja") { return "Hani"; }
+    if (lang == "ko") { return "Hang"; }
+    if (LangIn(lang, "ru,uk,bg,sr,mk,be")) { return "Cyrl"; }
+    if (LangIn(lang, "ar,fa,ur")) { return "Arab"; }
+    if (lang == "he" || lang == "yi") { return "Hebr"; }
+    if (lang == "th") { return "Thai"; }
+    if (lang == "hi" || lang == "mr" || lang == "ne") { return "Deva"; }
+    if (lang == "el") { return "Grek"; }
+    return "";
+}
+
+// Decode the first scalar and map it to a script. Returns "" for unknown,
+// inherited combining marks and emoji so the locale default stack applies.
+pub fn ScriptOfChar(ch: string) -> string {
+    if (ch == "") { return ""; }
+    let b = ch.Substr(0, 1).AsBytes();
+    if (b.Len() == 0) { return ""; }
+    let b0 = b.Get(0);
+    var cp: int64 = 0;
+    if (b0 < 128) {
+        cp = b0 as int64;
+    } else if (b0 >= 240 && b.Len() >= 4) {
+        let v0: int64 = b0 % 8;
+        let v1: int64 = b.Get(1) % 64;
+        let v2: int64 = b.Get(2) % 64;
+        let v3: int64 = b.Get(3) % 64;
+        cp = v0 * 262144 + v1 * 4096 + v2 * 64 + v3;
+    } else if (b0 >= 224 && b.Len() >= 3) {
+        let v0: int64 = b0 % 16;
+        let v1: int64 = b.Get(1) % 64;
+        let v2: int64 = b.Get(2) % 64;
+        cp = v0 * 4096 + v1 * 64 + v2;
+    } else if (b0 >= 192 && b.Len() >= 2) {
+        let v0: int64 = b0 % 32;
+        let v1: int64 = b.Get(1) % 64;
+        cp = v0 * 64 + v1;
+    } else {
+        return "";
+    }
+    if (cp >= 0xAC00 && cp <= 0xD7AF) { return "Hang"; }
+    if (cp >= 0x1100 && cp <= 0x11FF) { return "Hang"; }
+    if (cp >= 0x3040 && cp <= 0x30FF) { return "Kana"; }
+    if (cp >= 0x3400 && cp <= 0x4DBF) { return "Hani"; }
+    if (cp >= 0x4E00 && cp <= 0x9FFF) { return "Hani"; }
+    if (cp >= 0xF900 && cp <= 0xFAFF) { return "Hani"; }
+    if (cp >= 0x0400 && cp <= 0x04FF) { return "Cyrl"; }
+    if (cp >= 0x0370 && cp <= 0x03FF) { return "Grek"; }
+    if (cp >= 0x0590 && cp <= 0x05FF) { return "Hebr"; }
+    if (cp >= 0x0600 && cp <= 0x06FF) { return "Arab"; }
+    if (cp >= 0x0750 && cp <= 0x077F) { return "Arab"; }
+    if (cp >= 0x0E00 && cp <= 0x0E7F) { return "Thai"; }
+    if (cp >= 0x0900 && cp <= 0x097F) { return "Deva"; }
+    if (cp >= 0x0041 && cp <= 0x024F) { return "Latn"; }
+    if (cp >= 0x0300 && cp <= 0x036F) { return ""; }
+    if (cp >= 0x1F300 && cp <= 0x1FAFF) { return ""; }
+    return "";
+}
+
+fn BetterFace(a: FontFace, sa: int64, b: FontFace, sb: int64) -> bool {
+    if (sa != sb) { return sa > sb; }
+    if (a.priority != b.priority) { return a.priority < b.priority; }
+    return a.order < b.order;
+}
+
+pub fn FontResolve(book: FontBook, code: string, script: string) -> List<FontFace> {
+    let out: List<FontFace> = List.New();
+    let norm = NormalizeCode(code);
+    if (norm == "") { return out; }
+    var req = "";
+    if (script != "") {
+        if (!IsValidScript(script)) { return out; }
+        req = NormScript(script);
+    }
+    if (req == "") { req = ScriptHint(norm); }
+    let region = LocaleRegion(norm);
+
+    // Explicit bindings win, walking exact -> language -> default-less parents.
+    var cur = norm;
+    var steps: int64 = 0;
+    while (cur != "" && steps < MaxFallbackSteps()) {
+        var idx = BindingIndex(book, cur, req);
+        if (idx < 0 && req != "") { idx = BindingIndex(book, cur, ""); }
+        if (idx < 0 && cur == norm) {
+            let hint = ScriptHint(norm);
+            if (hint != "" && hint != req) { idx = BindingIndex(book, cur, hint); }
+        }
+        if (idx >= 0) {
+            let b = book.bindings.Get(idx);
+            var i: int32 = 0;
+            while (i < b.keys.Len()) {
+                let f = FontFind(book, b.keys.Get(i));
+                if (f.key != "") { out.Push(f); }
+                i += 1;
+            }
+            return out;
+        }
+        cur = ParentOf(cur);
+        steps += 1;
+    }
+
+    let scores: List<int64> = List.New();
+    var i: int32 = 0;
+    while (i < book.faces.Len()) {
+        let f = book.faces.Get(i);
+        let sr = ScriptRank(f.script, req);
+        if (sr < 0) { i += 1; continue; }
+        var rr: int64 = 0;
+        if (f.region != "") {
+            if (region == "" || f.region != region) { i += 1; continue; }
+            rr = 1;
+        }
+        out.Push(CopyFace(f));
+        scores.Push(sr * 2 + rr);
+        i += 1;
+    }
+
+    var n: int32 = 1;
+    while (n < out.Len()) {
+        let vf = out.Get(n);
+        let vs = scores.Get(n);
+        var j: int32 = n - 1;
+        var keep = true;
+        while (j >= 0 && keep) {
+            if (BetterFace(vf, vs, out.Get(j), scores.Get(j))) {
+                out.Set(j + 1, out.Get(j));
+                scores.Set(j + 1, scores.Get(j));
+                j -= 1;
+            } else {
+                keep = false;
+            }
+        }
+        out.Set(j + 1, vf);
+        scores.Set(j + 1, vs);
+        n += 1;
+    }
+    return out;
+}
+
+pub fn FontResolveChar(book: FontBook, code: string, ch: string) -> List<FontFace> {
+    return FontResolve(book, code, ScriptOfChar(ch));
+}
+
+pub fn FontStackText(stack: List<FontFace>) -> string {
+    var out = "";
+    var i: int32 = 0;
+    while (i < stack.Len()) {
+        if (i > 0) { out = out + ","; }
+        out = out + stack.Get(i).key;
+        i += 1;
+    }
+    return out;
+}
+
+pub fn FontSummary(book: FontBook) -> string {
+    return "fonts=" + ToString(FontCount(book)) + " bindings=" + ToString(FontBindingCount(book)) +
+        " revision=" + ToString(book.revision) + " checksum=" + ToString(book.checksum) +
+        " errors=" + ToString(book.errors);
+}
+
+// ---------------------------------------------------------------------------
+// Font pack parsing and transactional hot swap
+// ---------------------------------------------------------------------------
+
+class IntResult {
+    ok: bool;
+    value: int64;
+}
+
+fn ParseIntText(s: string, min: int64, max: int64) -> IntResult {
+    let t = s.Trim();
+    if (t == "" || t.Len() > 9) { return new IntResult { ok: false, value: 0 }; }
+    var neg = false;
+    var i: int32 = 0;
+    if (t.Substr(0, 1) == "-") {
+        neg = true;
+        i = 1;
+        if (t.Len() == 1) { return new IntResult { ok: false, value: 0 }; }
+    }
+    var v: int64 = 0;
+    while (i < t.Len()) {
+        let c = t.Substr(i, 1);
+        if (c < "0" || c > "9") { return new IntResult { ok: false, value: 0 }; }
+        let d = c.ToI64();
+        v = v * 10 + d;
+        i += 1;
+    }
+    if (neg) { v = 0 - v; }
+    if (v < min || v > max) { return new IntResult { ok: false, value: 0 }; }
+    return new IntResult { ok: true, value: v };
+}
+
+class ParsedFonts {
+    ok: bool;
+    error: string;
+    line: int64;
+    count: int64;
+    faces: List<FontFace>;
+    bindings: List<FontBinding>;
+}
+
+fn BindingKeyExists(bindings: List<FontBinding>, code: string, script: string) -> bool {
+    var i: int32 = 0;
+    while (i < bindings.Len()) {
+        let b = bindings.Get(i);
+        if (b.code == code && b.script == script) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn ParseFonts(text: string) -> ParsedFonts {
+    let raw = text.Split("\n");
+    let faces: List<FontFace> = List.New();
+    let bindings: List<FontBinding> = List.New();
+    var ln: int32 = 0;
+    while (ln < raw.Len()) {
+        var line = raw.Get(ln);
+        let lineNo32 = ln + 1;
+        let lineNo: int64 = lineNo32 as int64;
+        ln += 1;
+        if (line.EndsWith("\r")) { line = line.Substr(0, line.Len() - 1); }
+        let t = line.Trim();
+        if (t == "" || t.StartsWith("#")) { continue; }
+        if (t.StartsWith("bind.")) {
+            let rest = t.Substr(5, t.Len() - 5);
+            let eq = rest.IndexOf("=");
+            if (eq <= 0) {
+                return new ParsedFonts {
+                    ok: false, error: "line " + ToString(lineNo) + ": binding missing '='",
+                    line: lineNo, count: faces.Len() as int64, faces: List.New(), bindings: List.New(),
+                };
+            }
+            let lhs = rest.Substr(0, eq).Trim();
+            let rhs = rest.Substr(eq + 1, rest.Len() - eq - 1);
+            let lp = lhs.Split(".");
+            if (lp.Len() == 0 || lp.Len() > 2) {
+                return new ParsedFonts {
+                    ok: false, error: "line " + ToString(lineNo) + ": bad binding key",
+                    line: lineNo, count: faces.Len() as int64, faces: List.New(), bindings: List.New(),
+                };
+            }
+            let code = NormalizeCode(lp.Get(0));
+            if (code == "") {
+                return new ParsedFonts {
+                    ok: false, error: "line " + ToString(lineNo) + ": bad binding locale",
+                    line: lineNo, count: faces.Len() as int64, faces: List.New(), bindings: List.New(),
+                };
+            }
+            var script = "";
+            if (lp.Len() == 2) {
+                let rawScript = lp.Get(1).Trim();
+                if (rawScript == "" || !IsValidScript(rawScript)) {
+                    return new ParsedFonts {
+                        ok: false, error: "line " + ToString(lineNo) + ": bad binding script",
+                        line: lineNo, count: faces.Len() as int64, faces: List.New(), bindings: List.New(),
+                    };
+                }
+                script = NormScript(rawScript);
+            }
+            let ks = rhs.Split(",");
+            if (ks.Len() == 0 || ks.Len() > 32) {
+                return new ParsedFonts {
+                    ok: false, error: "line " + ToString(lineNo) + ": bad binding list",
+                    line: lineNo, count: faces.Len() as int64, faces: List.New(), bindings: List.New(),
+                };
+            }
+            let keys: List<string> = List.New();
+            var ki: int32 = 0;
+            while (ki < ks.Len()) {
+                let k = ks.Get(ki).Trim();
+                if (k == "") {
+                    return new ParsedFonts {
+                        ok: false, error: "line " + ToString(lineNo) + ": empty binding font",
+                        line: lineNo, count: faces.Len() as int64, faces: List.New(), bindings: List.New(),
+                    };
+                }
+                if (keys.Contains(k)) {
+                    return new ParsedFonts {
+                        ok: false, error: "line " + ToString(lineNo) + ": duplicate binding font",
+                        line: lineNo, count: faces.Len() as int64, faces: List.New(), bindings: List.New(),
+                    };
+                }
+                keys.Push(k);
+                ki += 1;
+            }
+            if (BindingKeyExists(bindings, code, script)) {
+                return new ParsedFonts {
+                    ok: false, error: "line " + ToString(lineNo) + ": duplicate binding",
+                    line: lineNo, count: faces.Len() as int64, faces: List.New(), bindings: List.New(),
+                };
+            }
+            bindings.Push(new FontBinding { code: code, script: script, keys: keys });
+            if (bindings.Len() > MaxBindings()) {
+                return new ParsedFonts {
+                    ok: false, error: "line " + ToString(lineNo) + ": binding limit reached",
+                    line: lineNo, count: faces.Len() as int64, faces: List.New(), bindings: List.New(),
+                };
+            }
+            continue;
+        }
+
+        let eq = t.IndexOf("=");
+        if (eq <= 0) {
+            return new ParsedFonts {
+                ok: false, error: "line " + ToString(lineNo) + ": missing '='",
+                line: lineNo, count: faces.Len() as int64, faces: List.New(), bindings: List.New(),
+            };
+        }
+        let key = t.Substr(0, eq).Trim();
+        if (!ValidFontKey(key)) {
+            return new ParsedFonts {
+                ok: false, error: "line " + ToString(lineNo) + ": bad font key",
+                line: lineNo, count: faces.Len() as int64, faces: List.New(), bindings: List.New(),
+            };
+        }
+        if (FaceIndexIn(faces, key) >= 0) {
+            return new ParsedFonts {
+                ok: false, error: "line " + ToString(lineNo) + ": duplicate font key",
+                line: lineNo, count: faces.Len() as int64, faces: List.New(), bindings: List.New(),
+            };
+        }
+        let rest = t.Substr(eq + 1, t.Len() - eq - 1);
+        let parts = rest.Split(";");
+        if (parts.Len() == 0 || parts.Len() > 6) {
+            return new ParsedFonts {
+                ok: false, error: "line " + ToString(lineNo) + ": bad font fields",
+                line: lineNo, count: faces.Len() as int64, faces: List.New(), bindings: List.New(),
+            };
+        }
+        let path = parts.Get(0).Trim();
+        if (path == "" || path.Len() > 512) {
+            return new ParsedFonts {
+                ok: false, error: "line " + ToString(lineNo) + ": bad font path",
+                line: lineNo, count: faces.Len() as int64, faces: List.New(), bindings: List.New(),
+            };
+        }
+        var family = "";
+        if (parts.Len() >= 2) { family = parts.Get(1).Trim(); }
+        if (family.Len() > 128) {
+            return new ParsedFonts {
+                ok: false, error: "line " + ToString(lineNo) + ": font family too long",
+                line: lineNo, count: faces.Len() as int64, faces: List.New(), bindings: List.New(),
+            };
+        }
+        var script = "";
+        if (parts.Len() >= 3) {
+            let rawScript = parts.Get(2).Trim();
+            if (!IsValidScript(rawScript)) {
+                return new ParsedFonts {
+                    ok: false, error: "line " + ToString(lineNo) + ": bad font script",
+                    line: lineNo, count: faces.Len() as int64, faces: List.New(), bindings: List.New(),
+                };
+            }
+            script = NormScript(rawScript);
+        }
+        var region = "";
+        if (parts.Len() >= 4) {
+            let rawRegion = parts.Get(3).Trim();
+            if (rawRegion != "" && !IsRegionToken(rawRegion)) {
+                return new ParsedFonts {
+                    ok: false, error: "line " + ToString(lineNo) + ": bad font region",
+                    line: lineNo, count: faces.Len() as int64, faces: List.New(), bindings: List.New(),
+                };
+            }
+            region = NormRegion(rawRegion);
+        }
+        var weight: int64 = 400;
+        if (parts.Len() >= 5 && parts.Get(4).Trim() != "") {
+            let r = ParseIntText(parts.Get(4), 0, 1000);
+            if (!r.ok) {
+                return new ParsedFonts {
+                    ok: false, error: "line " + ToString(lineNo) + ": bad font weight",
+                    line: lineNo, count: faces.Len() as int64, faces: List.New(), bindings: List.New(),
+                };
+            }
+            weight = r.value;
+        }
+        var priority: int64 = 100;
+        if (parts.Len() >= 6 && parts.Get(5).Trim() != "") {
+            let r = ParseIntText(parts.Get(5), 0, 100000);
+            if (!r.ok) {
+                return new ParsedFonts {
+                    ok: false, error: "line " + ToString(lineNo) + ": bad font priority",
+                    line: lineNo, count: faces.Len() as int64, faces: List.New(), bindings: List.New(),
+                };
+            }
+            priority = r.value;
+        }
+        faces.Push(new FontFace {
+            key: key, path: path, family: family, script: script, region: region,
+            weight: weight, priority: priority, order: faces.Len() as int64,
+        });
+        if (faces.Len() > MaxFonts()) {
+            return new ParsedFonts {
+                ok: false, error: "line " + ToString(lineNo) + ": font limit reached",
+                line: lineNo, count: faces.Len() as int64, faces: List.New(), bindings: List.New(),
+            };
+        }
+    }
+
+    // Bindings must reference fonts in the same pack: mismatched packs are rejected.
+    var bi: int32 = 0;
+    while (bi < bindings.Len()) {
+        let b = bindings.Get(bi);
+        var ki: int32 = 0;
+        while (ki < b.keys.Len()) {
+            if (FaceIndexIn(faces, b.keys.Get(ki)) < 0) {
+                return new ParsedFonts {
+                    ok: false, error: "binding " + b.code + " references unknown font: " + b.keys.Get(ki),
+                    line: 0, count: faces.Len() as int64, faces: List.New(), bindings: List.New(),
+                };
+            }
+            ki += 1;
+        }
+        bi += 1;
+    }
+    return new ParsedFonts {
+        ok: true, error: "", line: 0, count: faces.Len() as int64,
+        faces: faces, bindings: bindings,
+    };
+}
+
+fn FontRejected(book: FontBook, msg: string, sum: int64, count: int64) -> FontLoadResult {
+    book.Fail(msg);
+    return new FontLoadResult {
+        ok: false, applied: false, error: msg, revision: 0,
+        checksum: sum, count: count, bindings: 0,
+    };
+}
+
+pub fn FontLoad(book: FontBook, revision: int64, text: string) -> FontLoadResult {
+    return book.Load(revision, 0, text);
+}
+
+pub fn FontLoadChecked(book: FontBook, revision: int64, expected: int64,
+                       text: string) -> FontLoadResult {
+    return book.Load(revision, expected, text);
+}

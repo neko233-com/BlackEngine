@@ -1,4 +1,7 @@
 # be — BlackEngine one-stop local CLI (no CI, no MSVC required for the Cranelift path).
+#   be modules init PROJECT | plan PROJECT [LEVEL [PLATFORM]] | build PROJECT NEW_DIRECTORY [LEVEL [PLATFORM]]
+#   be modules verify PLAYER_OR_DIR | check-update PLAYER_OR_DIR CANDIDATE_DIRECTORY
+#   be package list | plan PROJECT ALIAS ... | verify PROJECT
 #   be pm build|test|open PROJECT    standalone production planner
 #   be build    native AOT build of src/main.wang
 #   be sync | impact [src/file.wang ...] | dev [test selectors ...]
@@ -6,24 +9,41 @@
 #   be shader [verify|lint|sources|probe] [-RequireGpu]   2D shader suite / diagnostics (host-routed)
 #   be hot [-IncludeLive] [-IncludeSchema] [-Project P]   local signed hot-update verification loop
 #   be unit tab_strip:drag_scroll,docktree:group_merge    reviewed editor units
+#   be demo reef|dungeon|pet [check|play|proof] [reef-profile.json]
+#   be demo pet status|desktop|solid|shaped
+#   be model check|proof|play FILE.pmx|FILE.pmd [--motion FILE.vmd]
+#   be ide [open] vscode|openidea PROJECT SCRIPT EXE [LINE [COLUMN] | --diagnostic REPORT.json [INDEX]]
+#   be ide tasks PROJECT SCRIPT WANG_EXE
+#   be asset vfx PROJECT assets/Hit.vfxgraph.json [--event NAME] [--ticks N] [--set ID FIELD VALUE [--apply --expect SHA256]]
+#   be asset live2d PROJECT assets/hero.model3.json [--sample MS]
+#   be editor inspect PROJECT agent|game|scene|player|library|production [--node ID]
+#   be editor preview PROJECT game|scene --expect REVISION --FIELD VALUE ...
+#   be editor patch PROJECT game|scene --expect REVISION --FIELD VALUE ...
 #   be render   run the packed binary: demo | editor | game | bench
 #   be pack [plan] [msi]     portable ZIP by default, plan creates no artifacts
-#   be library list PACKAGE | verify PACKAGE GROUP | import PACKAGE GROUP PROJECT
-#   be asset ensure PROJECT | verify PROJECT | resolve PROJECT ID | refs PROJECT [ID] | pin PROJECT [ID] | rename PROJECT ASSET NAME | move PROJECT ASSET PATH | aseprite PROJECT ASSET [FRAME] | gltf PROJECT ASSET
+#   be library list PACKAGE | verify PACKAGE GROUP | import PACKAGE GROUP PROJECT | export PACKAGE NEW_DIRECTORY [RESOURCE ...]
+#   be art inspect FILE | stage FILE NAME NEW_DIRECTORY | import FILE NAME PROJECT
+#   be asset ensure PROJECT | verify PROJECT | resolve PROJECT ID | refs PROJECT [ID] | pin PROJECT [ID] | rename PROJECT ASSET NAME | move PROJECT ASSET PATH | aseprite PROJECT ASSET [FRAME] | gltf PROJECT ASSET [--skinned] | mmd PROJECT ASSET [--motion assets/clip.vmd] [--textures]
 #   be shots    render reference frames into build\shots
 #   be serve -Project DIR | -Root DIR [-Mode feed|cdn|auto|static] [-Port 6570] | -Mount [mode:]PREFIX=DIR ...   local hot-update/CDN server
+#   be asmdef validate DIR [--platform P] [--define D,D] | prune DIR --entries a,b [--disabled x,y]
 #   be agent tools|resources|resource URI|stats|call TOOL [JSON]|batch JSON|pack [text]   engine automation CLI
-#   be asmdef validate DIR [--platform P] [--define D,D] | prune DIR --entries a,b [--disabled x,y]   .asmdef scan / validate gate / reachability prune
+#   be agent data set-int assets/PATH.asset FIELD INTEGER [assets/GROUP.catalog.json]   run from the project directory
 #   be cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]    hardware UI readback
 #   be preview input STEPS.tsv | be cui input STEPS.tsv    hidden Win32 text + pointer replay
 #   be cui layout FILE.bel [matrix]   preview and verify a portable workspace
 #   be cui panels PROJECT/Editor [STEPS.tsv] [matrix]    check panel breakpoints
 #   be cui styles PROJECT/Editor [matrix]   inspect workspace and admin CSS
 #   be cui docking STEPS.tsv [matrix]   full editor layout recording
+#   be setup [--mirror HTTPS_BASE_OR_DIR] [--jobs 1..4] [--offline] [--verify]
+#   be plugin inspect|fetch URL [--tag TAG | --branch BRANCH] [--mirror URL] [--commit SHA --into DIR]
+#   be plugin batch LOCK.json --into DIR [--jobs 1..4]
+#   be plugin verify LOCK.json --into DIR
+#   be doctor [--context]
 #   be status   environment + capability report
 param(
     [Parameter(Position = 0)][string]$Command = "status",
-    [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest
+    [Parameter(ValueFromRemainingArguments = $true)][string[]]$Rest = @()
 )
 
 $ErrorActionPreference = "Stop"
@@ -41,6 +61,127 @@ function Invoke-BeStudio([string]$Mode) {
     } finally { Pop-Location }
 }
 switch ($Command.ToLower()) {
+    "plugin" {
+        if (![IO.File]::Exists("$root/tools/plugin.ps1")) { throw 'Downloader unavailable. Select Full or include -WithDownloader in the desktop build.' }
+        . "$root/tools/plugin.ps1"
+        Invoke-BePluginClient $Rest
+    }
+    "setup" {
+        $options=@{}
+        for ($i=0;$i -lt $Rest.Count;$i++) {
+            if ($Rest[$i] -ceq '--offline' -and !$options.ContainsKey('Offline')) {$options.Offline=$true}
+            elseif ($Rest[$i] -ceq '--verify' -and !$options.ContainsKey('Verify')) {$options.Verify=$true}
+            elseif ($Rest[$i] -ceq '--jobs' -and !$options.ContainsKey('Jobs') -and $i+1 -lt $Rest.Count -and $Rest[$i+1] -cmatch '^[1-4]$') {
+                $i++
+                $options.Jobs=[int]$Rest[$i]
+            }
+            elseif ($Rest[$i] -ceq '--mirror' -and !$options.ContainsKey('Mirror') -and $i+1 -lt $Rest.Count) {
+                $i++
+                if (!$Rest[$i] -or $Rest[$i].StartsWith('--')) {throw 'Expected an HTTPS or local mirror'}
+                $options.Mirror=$Rest[$i]
+            } else {throw 'Usage: be setup [--mirror HTTPS_BASE_OR_DIR] [--jobs 1..4] [--offline] [--verify]'}
+        }
+        Initialize-BeToolchain @options | ConvertTo-Json -Compress -Depth 5
+    }
+    "doctor" {
+        if ($Rest.Count -gt 1 -or ($Rest.Count -and $Rest[0] -cne '--context')) {throw 'Usage: be doctor [--context]'}
+        $options=@{Context=($Rest.Count -eq 1)}
+        $app=Get-BeInstalledApp 'probe'
+        if ($app) {$options.Probe=$app.path;$options.Sha256=$app.sha256}
+        & "$root/tools/desktop-runtime.ps1" @options
+    }
+    "model" {
+        if (![IO.File]::Exists("$root/tools/model-preview.ps1")) { throw 'Model Studio unavailable. Select Full or include -WithModel in the desktop build.' }
+        if ($Rest.Count -notin 2,4 -or $Rest[0] -cnotin 'check','proof','play' -or
+            ($Rest.Count -eq 4 -and ($Rest[2] -cne '--motion' -or !$Rest[3]))) {
+            throw 'Usage: be model check|proof|play FILE.pmx|FILE.pmd [--motion FILE.vmd]'
+        }
+        $options=@{Mode=$Rest[0];Model=$Rest[1]}
+        if ($Rest.Count -eq 4) {$options.Motion=$Rest[3]}
+        & "$root/tools/model-preview.ps1" @options
+    }
+    "demo" {
+        $usage='Usage: be demo reef|dungeon|pet [check|play|proof] [reef-profile.json] or be demo pet status|desktop|solid|shaped'
+        if ($Rest.Count -lt 1 -or $Rest.Count -gt 3 -or $Rest[0] -cnotin 'reef','dungeon','pet') {throw $usage}
+        $id=$Rest[0]
+        $mode=if ($Rest.Count -ge 2) {$Rest[1]} else {'check'}
+        $folder="$root/examples/TidalGarden";$entry='src/main.wang';$smoke='--check';$play='--hd'
+        if ($id -eq 'dungeon') {$folder="$root/packages/BlackEngine-Dungeon2D/demo";$entry='main.wang';$smoke='--smoke';$play='--play'}
+        if ($id -eq 'pet') {$folder="$root/packages/DesktopPetFramework/demo";$entry='main.wang';$smoke='--smoke'}
+        $modes=@{check=$smoke;play=$play;proof='--proof-hd'}
+        if ($id -eq 'pet') {
+            $modes+=@{status='--status';desktop='--desktop';solid='--desktop-solid';shaped='--desktop-shaped'}
+        }
+        if ($mode -cnotin $modes.Keys) {throw $usage}
+        $profile=$null
+        if ($Rest.Count -eq 3) {
+            if ($id -cne 'reef' -or $Rest[2] -cnotmatch '\.json$') {throw $usage}
+            $profile=Resolve-BeRegularFile $Rest[2] $PWD.Path
+            if (!$profile -or [IO.FileInfo]::new($profile).Length -gt 65536) {throw 'Expected a regular SRP profile up to 64 KiB'}
+        }
+        $run=New-BeRunCache
+        try {
+            $work=$run.FullName
+            $native=Get-BeInstalledApp $id
+            if ($native) {
+                $app=[pscustomobject]@{Exe=[IO.FileInfo]::new($native.path);Cached=$false;CacheBypass='prebuilt';ElapsedMs=0;CompileMs=0;Sha256=$native.sha256}
+            } else {
+                if (!(Resolve-BeRegularFile $entry $folder)) {throw "This installation does not include $id. Select the complete desktop profile."}
+                $wang=Get-Wang
+                Push-Location -LiteralPath $folder
+                try {
+                    $app=Invoke-BeBuildBin -Wang $wang -Root $root -Entry $entry -OutDir "$work/bin" -LockedGui -RequireOwnership -SlotWaitSeconds 30 -TimeoutSeconds 300 -ExtraArgs @('--backend','native','--no-plugins')
+                } finally {Pop-Location}
+            }
+            $parameters=@($modes[$mode])
+            if ($profile) {
+                [IO.File]::Copy($profile,"$work/profile.json")
+                $parameters+='profile.json'
+            }
+            if ($mode -eq 'proof') {
+                [void][IO.Directory]::CreateDirectory("$work/build")
+                if ($id -ne 'reef') {$parameters+="build/$id-HD.png"}
+            }
+            Push-Location -LiteralPath $work
+            try {
+                # Reef preflights the loaded scene before creating its window.
+                # Dungeon proofs replay the campaign before requesting a window.
+                if ($mode -cnotin 'check','status' -and ($id -ceq 'pet' -or ($id -ceq 'dungeon' -and $mode -ceq 'play'))) {
+                    Invoke-BeProcess $app.Exe.FullName @($smoke) 45 -SlotWaitSeconds 30 | Out-Null
+                }
+                $limit=if ($mode -cin 'check','status','proof') {90} else {28800}
+                $lines=[Collections.Generic.List[string]]::new()
+                try {
+                    Invoke-BeProcess $app.Exe.FullName $parameters $limit -SlotWaitSeconds 30 | ForEach-Object {$lines.Add([string]$_)}
+                } catch {
+                    throw ($_.Exception.Message+"`n"+(($lines|Select-Object -Last 12) -join "`n"))
+                }
+            } finally {Pop-Location}
+            $proof=@()
+            if ($mode -eq 'proof') {
+                $pictures=if ($id -ceq 'reef') {@('TidalGarden-HD.png','TidalGarden-Wing-HD.png','TidalGarden-Resolved-HD.png')} else {@("$id-HD.png")}
+                foreach ($file in $pictures) {
+                    if (!(Resolve-BeRegularFile $file "$work/build")) {throw "Missing proof: $file"}
+                }
+                $storage=if (Get-BeInstalledBundle) {Get-BeInstalledData} else {$root}
+                $out="$storage/build/proofs/$id-$([Guid]::NewGuid().ToString('N'))"
+                Test-BeCachePath "$storage/build"
+                Test-BeCachePath "$storage/build/proofs"
+                [void][IO.Directory]::CreateDirectory($out)
+                [IO.File]::WriteAllText("$out/.be-owner","be.demo.proof/1")
+                foreach ($file in $pictures) {
+                    [IO.File]::Copy("$work/build/$file","$out/$file")
+                    $proof+="$out/$file"
+                }
+            }
+            [ordered]@{ok=$true;demo=$id;mode=$mode;headless=($mode -cin 'check','status');ownership=$(if(!$native){$true});prebuilt=[bool]$native
+                cacheHit=$app.Cached;bypass=$app.CacheBypass;buildMs=$app.ElapsedMs;compileMs=$app.CompileMs
+                sha256=$app.Sha256;report=$lines.ToArray();pictures=$proof}|ConvertTo-Json -Compress
+        } finally {Close-BeRunCache $run}
+    }
+    "ide" {
+        & "$root/tools/ide.ps1" -Tokens $Rest
+    }
     "audit" {
         if(($Rest.Count -eq 3 -and $Rest[0] -ceq 'check') -or ($Rest.Count -eq 4 -and $Rest[0] -ceq 'stage')){
             $opts=@{Action=$Rest[0];Project=$Rest[1];Profile=$Rest[2]}
@@ -48,8 +189,99 @@ switch ($Command.ToLower()) {
             & "$root/tools/asset-audit.ps1" @opts
         }else{throw 'Usage: be audit check PROJECT REGION/VENDOR | stage PROJECT REGION/VENDOR NEW_DIRECTORY'}
     }
+    "art" {
+        $usage='Usage: be art inspect FILE | stage FILE NAME NEW_DIRECTORY | import FILE NAME PROJECT'
+        if(!$Rest.Count -or $Rest[0] -cnotin 'inspect','stage','import'){throw $usage}
+        $action=$Rest[0]
+        $name='preview'
+        if($action -ceq 'inspect'){
+            if($Rest.Count -ne 2){throw $usage}
+        }else{
+            if($Rest.Count -ne 4){throw $usage}
+            $name=$Rest[2]
+            if($name -cnotmatch '\A[a-z][a-z0-9_-]{0,63}\z' -or $name -match '\A(con|prn|aux|nul|com[0-9]|lpt[0-9])\z'){throw 'Invalid library name'}
+            $dest=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Rest[3])
+            if($action -ceq 'stage' -and ([IO.Path]::Exists($dest) -or ![IO.Directory]::Exists([IO.Path]::GetDirectoryName($dest)))){
+                throw 'Stage requires a new directory under an existing parent'
+            }
+        }
+        $item=Get-Item -LiteralPath $Rest[1] -Force
+        if($item -isnot [IO.FileInfo] -or $item.LinkType -or $item.Length -lt 1 -or $item.Length -gt 128MB){
+            throw 'Expected a regular art file of 1 byte to 128 MiB'
+        }
+        $lease=New-BeRunCache
+        try {
+            $dir=$lease.FullName
+            [IO.File]::Copy($item.FullName,"$dir/input.bin")
+            Push-Location $root
+            try {
+                $build=Invoke-BeBuildBin -Wang (Get-Wang) -Entry 'packages/asset-library/src/ArtImport.wang' -OutDir "$dir/bin" -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 180
+            } finally { Pop-Location }
+            $mode=if($action -ceq 'inspect'){'inspect'}else{'stage'}
+            Push-Location $dir
+            try {
+                $line=Invoke-BeProcess $build.Exe.FullName @($mode,$item.Name,$name) 150
+                $report=$line | ConvertFrom-Json -AsHashtable
+            } finally { Pop-Location }
+            if(!$report.ok){
+                if($report.error -ceq 'unreal_native'){throw 'Native Unreal assets require export from Unreal Editor to GLB, PNG or WAV first'}
+                throw "Art rejected $line"
+            }
+            if($action -ceq 'stage'){
+                if($report.accepted){& "$root/tools/asset-library.ps1" -Action verify -Package "$dir/out" -Group art | Out-Null}
+                [IO.Directory]::Move("$dir/out",$dest)
+                $report.directory=$dest
+            }elseif($action -ceq 'import'){
+                if(!$report.accepted){throw 'Source files only. Use be art stage to keep them for conversion.'}
+                $report.library=(& "$root/tools/asset-library.ps1" -Action import -Package "$dir/out" -Group art -Project $dest | ConvertFrom-Json -AsHashtable)
+            }
+            $report | ConvertTo-Json -Compress -Depth 8
+        } finally { Close-BeRunCache $lease }
+    }
+    "modules" {
+        $usage='Usage: be modules init PROJECT | plan PROJECT [LEVEL [PLATFORM]] | build PROJECT NEW_DIRECTORY [LEVEL [PLATFORM]] | verify PLAYER_OR_DIR | check-update PLAYER_OR_DIR CANDIDATE_DIR'
+        if ($Rest.Count -lt 2) { throw $usage }
+        $opts=@{Source=$Rest[1]}
+        if ($Rest[0] -ceq 'init' -and $Rest.Count -eq 2) { $opts.Action='Init' }
+        elseif ($Rest[0] -cin 'plan','build') {
+            $opts.Action=$Rest[0]
+            $index=2
+            if ($Rest[0] -ceq 'build') {
+                if ($Rest.Count -lt 3) { throw $usage }
+                $opts.Out=$Rest[2]
+                $index=3
+            }
+            if ($Rest.Count -gt $index+2) { throw $usage }
+            if ($Rest.Count -gt $index) { $opts.StripLevel=$Rest[$index] }
+            if ($Rest.Count -gt $index+1) { $opts.Platform=$Rest[$index+1] }
+            elseif ($IsMacOS) { $opts.Platform='macos' }
+            elseif ($IsWindows) { $opts.Platform='windows' }
+            else { $opts.Platform='linux' }
+        } elseif ($Rest[0] -ceq 'verify' -and $Rest.Count -eq 2) { $opts.Action='Verify' }
+        elseif ($Rest[0] -ceq 'check-update' -and $Rest.Count -eq 3) {
+            $opts.Action='CheckUpdate'
+            $opts.Candidate=$Rest[2]
+        } else { throw $usage }
+        & "$root/tools/build-wanglib.ps1" @opts
+    }
+    "package" {
+        if (!$Rest.Count -or !(($Rest[0] -ceq 'list' -and $Rest.Count -eq 1) -or
+            ($Rest[0] -ceq 'verify' -and $Rest.Count -eq 2) -or ($Rest[0] -ceq 'plan' -and $Rest.Count -ge 3))) {
+            throw 'Usage: be package list | plan PROJECT ALIAS ... | verify PROJECT'
+        }
+        if ($Rest.Count -gt 1) { $Rest[1]=[IO.Path]::GetFullPath($Rest[1],(Get-Location).Path) }
+        $bin=Invoke-BeBuildBin -Wang (Get-Wang) -Root $root -Entry "$root/src/tools/PackageInspect.wang" -OutDir "$root/build/package-tools" -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 120
+        Push-Location $root
+        try { Invoke-BeProcess $bin.Exe.FullName $Rest 40 } finally { Pop-Location }
+    }
     "library" {
-        $usage='Usage: be library list PACKAGE | verify PACKAGE GROUP | import PACKAGE GROUP PROJECT'
+        $usage='Usage: be library list PACKAGE | verify PACKAGE GROUP | import PACKAGE GROUP PROJECT | export PACKAGE NEW_DIRECTORY [RESOURCE ...]'
+        if($Rest.Count -gt 0 -and $Rest[0] -ceq 'export'){
+            if($Rest.Count -lt 3){throw $usage}
+            $resources=[string[]]@($Rest | Select-Object -Skip 3)
+            & "$root/tools/library-export.ps1" -Source $Rest[1] -Out $Rest[2] -Resource $resources
+            return
+        }
         if(!$Rest.Count -or $Rest[0] -cnotin 'list','verify','import'){throw $usage}
         $count=@{list=2;verify=3;import=4}[$Rest[0]]
         if($Rest.Count -ne $count){throw $usage}
@@ -59,8 +291,8 @@ switch ($Command.ToLower()) {
         & "$root/tools/asset-library.ps1" @options
     }
     "asset" {
-        $usage='Usage: be asset ensure PROJECT | verify PROJECT | resolve PROJECT ASSET_OR_GUID | refs PROJECT [ASSET_OR_GUID] | pin PROJECT [ASSET_OR_GUID] | rename PROJECT ASSET NEW_NAME | move PROJECT ASSET NEW_PATH | aseprite PROJECT ASSET [FRAME] | gltf PROJECT ASSET | obj PROJECT ASSET | tiled PROJECT ASSET'
-        if(!$Rest.Count -or $Rest[0] -cnotin @('ensure','verify','resolve','refs','pin','rename','move','aseprite','gltf','obj','tiled')){throw $usage}
+        $usage='Usage: be asset ensure PROJECT | verify PROJECT | resolve PROJECT ASSET_OR_GUID | refs PROJECT [ASSET_OR_GUID] | pin PROJECT [ASSET_OR_GUID] | rename PROJECT ASSET NEW_NAME | move PROJECT ASSET NEW_PATH | aseprite PROJECT ASSET [FRAME] | gltf PROJECT ASSET [--skinned] | mmd PROJECT ASSET [--motion assets/clip.vmd] [--textures] | live2d PROJECT ASSET [--sample MS] | vfx PROJECT ASSET [--event NAME] [--ticks N] [--set ID FIELD VALUE [--apply --expect SHA256]] | obj PROJECT ASSET | tiled PROJECT ASSET'
+        if(!$Rest.Count -or $Rest[0] -cnotin @('ensure','verify','resolve','refs','pin','rename','move','aseprite','gltf','mmd','live2d','vfx','obj','tiled')){throw $usage}
         $action=$Rest[0]
         if($action -ceq 'aseprite'){
             if($Rest.Count -notin 3,4){throw $usage}
@@ -69,9 +301,36 @@ switch ($Command.ToLower()) {
             & "$root/tools/aseprite-import.ps1" @options
             return
         }
+        if($action -ceq 'vfx'){
+            if($Rest.Count -lt 3 -or $Rest.Count -gt 14){throw $usage}
+            $tail=[string[]]@($Rest | Select-Object -Skip 3)
+            & "$root/tools/vfx-graph.ps1" -Project $Rest[1] -Asset $Rest[2] -Options $tail
+            return
+        }
+        if($action -ceq 'live2d'){
+            if($Rest.Count -notin 3,5 -or ($Rest.Count -eq 5 -and $Rest[3] -cne '--sample')){throw $usage}
+            $options=@{Project=$Rest[1];Asset=$Rest[2]}
+            if($Rest.Count -eq 5){$options.SampleMs=$Rest[4]}
+            & "$root/tools/live2d-asset.ps1" @options
+            return
+        }
+        if($action -ceq 'mmd'){
+            if($Rest.Count -lt 3 -or $Rest.Count -gt 6){throw $usage}
+            $opts=@{}
+            for($i=3;$i -lt $Rest.Count;$i++){
+                if($Rest[$i] -ceq '--textures' -and !$opts.ContainsKey('Textures')){ $opts.Textures=$true }
+                elseif($Rest[$i] -ceq '--motion' -and !$opts.ContainsKey('Motion') -and $i+1 -lt $Rest.Count){
+                    $i++
+                    if(!$Rest[$i] -or $Rest[$i].StartsWith('--')){throw $usage}
+                    $opts.Motion=$Rest[$i]
+                } else {throw $usage}
+            }
+            & "$root/tools/gltf-asset.ps1" -Mmd -Project $Rest[1] -Asset $Rest[2] @opts
+            return
+        }
         if($action -ceq 'gltf'){
-            if($Rest.Count -ne 3){throw $usage}
-            & "$root/tools/gltf-asset.ps1" -Project $Rest[1] -Asset $Rest[2]
+            if($Rest.Count -ne 3 -and !($Rest.Count -eq 4 -and $Rest[3] -ceq '--skinned')){throw $usage}
+            & "$root/tools/gltf-asset.ps1" -Project $Rest[1] -Asset $Rest[2] -Skinned:($Rest.Count -eq 4)
             return
         }
         if($action -cin @('obj','tiled')){
@@ -118,7 +377,7 @@ switch ($Command.ToLower()) {
     }
     { $_ -in 'preview','cui' } {
         if($Command -eq 'cui' -and $Rest.Count -and $Rest[0] -eq 'texture'){
-            if($Rest.Count -ne 4){throw 'Usage: be cui texture INPUT.png astc|etc2|bc7 OUTPUT.ktx'}
+            if($Rest.Count -ne 4){throw 'Usage: be cui texture INPUT.png astc|etc2|bc1|bc7 OUTPUT.ktx'}
             & "$scripts/texture-pack.ps1" -Source $Rest[1] -Format $Rest[2] -Output $Rest[3]
             exit $LASTEXITCODE
         }
@@ -189,6 +448,21 @@ switch ($Command.ToLower()) {
     }
     { $_ -in 'studio','editor' } {
         if ($Rest.Count -and $Rest[0] -in 'admin','shots') { Invoke-BeStudio $Rest[0]; return }
+        if ($Rest.Count -and $Rest[0] -cin 'inspect','preview','patch','check') {
+            try {
+                & "$scripts/editor.ps1" -Project $Rest[0] -HeadlessArgs @($Rest | Select-Object -Skip 1)
+            } catch {
+                # For the outer CLI, the editor has already emitted its one JSON
+                # response. Keep native validation and revision-conflict codes.
+                # Calls from another PowerShell script still get an exception.
+                $code=$_.Exception.Data['BlackEngine.EditorExit']
+                if ($code -in 2,3 -and !$MyInvocation.ScriptName -and $MyInvocation.InvocationName -notin '&','.') {
+                    exit $code
+                }
+                throw
+            }
+            return
+        }
         & "$scripts/editor.ps1" @Rest
     }
     "sandbox" { if ($Rest.Count) { Invoke-BeStudio $Rest[0] } else { Invoke-BeStudio "editor" } }
@@ -244,7 +518,18 @@ switch ($Command.ToLower()) {
     }
     "agent" {
         if (!$Rest.Count) { $Rest=@('tools') }
-        Invoke-BeProcess (Get-Wang) (@('run','src/AgentCli.wang','--') + $Rest) 600
+        if ((Get-BeInstalledBundle) -or [IO.File]::Exists("$root/distribution.json")) {
+            # Do not fall back to a compiler or sources for an incomplete installation.
+            $agent=Get-BeInstalledApp 'agent'
+            if (!$agent) {throw 'Agent CLI unavailable. Use an intact Full desktop installation.'}
+            if ($Rest[0] -eq 'wanglib') {throw 'Legacy wanglib diagnostics require a trusted source checkout.'}
+            if ($Rest[0] -cnotin 'tools','resources','resource','stats','call','batch','pack','data') {
+                throw 'Usage: be agent tools|resources|resource URI|stats|call TOOL [JSON]|batch JSON|pack [text]|data set-int ...'
+            }
+            Invoke-BeProcess $agent.path $Rest 600 -SlotWaitSeconds 30
+        } else {
+            Invoke-BeProcess (Get-Wang) (@('run',(Join-Path $root 'src/AgentCli.wang'),'--') + $Rest) 600
+        }
     }
     "test" {
         $automatic=$Rest.Count -eq 1 -and $Rest[0] -ceq 'auto'
@@ -291,6 +576,21 @@ switch ($Command.ToLower()) {
         }
         & "$root/tools/verify-hot-update.ps1" @opts
         return
+    }
+    "deps" {
+        $options=@{}
+        $i=0
+        while($i -lt $Rest.Count){
+            switch($Rest[$i]){
+                '-Portable' {$options.Portable=$true}
+                '-Declarations' {$options.Declarations=$true}
+                '-OutFile' { if($i+1 -ge $Rest.Count){throw 'Usage: be deps [PATH] [-Portable] [-Declarations] [-OutFile FILE]'}; $options.OutFile=$Rest[$i+1]; $i+=1 }
+                default { if($options.ContainsKey('Path')){throw 'Usage: be deps [PATH] [-Portable] [-Declarations] [-OutFile FILE]'}; $options.Path=$Rest[$i] }
+            }
+            $i+=1
+        }
+        if(!$options.ContainsKey('Path')){$options.Path=$root}
+        & "$root/tools/package-graph.ps1" @options
     }
     "shader" {
         $usage='Usage: be shader [verify|lint|sources|probe] [-RequireGpu]'
@@ -341,6 +641,6 @@ switch ($Command.ToLower()) {
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }
     default {
-        "usage: be <audit check PROJECT REGION/VENDOR|audit stage PROJECT REGION/VENDOR NEW_DIRECTORY|library list|verify|import ...|assetbundle pack|list|read ...|serve -Project DIR [-Mode feed|cdn|auto|static] [-Port 6570]|-Root DIR [-Port 6570]|pm [build|test|open PROJECT]|goals [open|all|json|pending|report]|table WORKBOOK.xlsx SHEET|cui texture INPUT.png FORMAT NEW.ktx|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|sync|push|impact [SOURCE ...]|dev [SELECTOR ...]|unit SELECTOR ...|test auto/SELECTOR ...|shader [verify|lint|sources|probe]|hot [-IncludeLive] [-IncludeSchema] [-Project P]|agent tools|resources|resource URI|stats|call TOOL [JSON]|batch JSON|pack [text]|asmdef validate DIR [--platform P] [--define D,D]|asmdef prune DIR --entries a,b [--disabled x,y]|render [mode]|pack [plan] [msi]|shots|verify-shots|status>"
+        "usage: be <editor inspect PROJECT agent|editor inspect PROJECT scene --query TEXT|editor preview PROJECT game|scene --expect SHA ...|asmdef validate DIR|asmdef prune DIR --entries a,b|demo reef|dungeon|pet [check|play|proof]|ide [open] vscode|openidea ...|ide tasks ...|asset vfx PROJECT ASSET ...|asset live2d PROJECT ASSET [--sample MS]|audit check PROJECT REGION/VENDOR|audit stage PROJECT REGION/VENDOR NEW_DIRECTORY|library list|verify|import|export ...|assetbundle pack|list|read ...|serve -Project DIR [-Mode feed|cdn|auto|static] [-Port 6570]|-Root DIR [-Port 6570]|pm [build|test|open PROJECT]|goals [open|all|json|pending|report]|table WORKBOOK.xlsx SHEET|cui texture INPUT.png FORMAT NEW.ktx|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|sync|push|impact [SOURCE ...]|dev [SELECTOR ...]|unit SELECTOR ...|test auto/SELECTOR ...|shader [verify|lint|sources|probe]|hot [-IncludeLive] [-IncludeSchema] [-Project P]|agent tools|resources|resource URI|stats|call TOOL [JSON]|batch JSON|pack [text]|render [mode]|pack [plan] [msi]|shots|verify-shots|status>"
     }
 }

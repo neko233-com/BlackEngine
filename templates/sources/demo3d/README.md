@@ -47,31 +47,27 @@
 | `src/Frame.wang` | RGB8 帧缓冲 + 深度三角形填充 + 色彩工具 | 参考 `src/core/Image.wang`，自写最小光栅 |
 | `src/Anime3d.wang` | cel 渲染：toon / 描边 / rim / 高光 / 天穹 / 火花 | 新代码，纯计算 |
 | `src/Png.wang` | 纯 Wang PNG 编码（stored DEFLATE） | 参考 `src/core/Png.wang` |
-| `src/ImageIo.wang` | `fs.write_bytes` 落盘 | 参考 `src/core/ImageIo.wang` |
+| `src/ImageIo.wang` | `Sys.FsWriteByteBuf` 落盘 | 参考 `src/core/ImageIo.wang` |
 | `src/ShotCheck.wang` | PNG 签名 / IHDR / 非黑像素校验 | 参考 `src/tools/VisualVerify.wang` |
 | `src/Demo3d.wang` | 玩法 + `run_demo` + 渲染接线 | 新代码 |
 
 未使用 BlackEngine 的 GPU / Vulkan 路径；**无可选 GPU 分支**，因此无需 `vk.linked()` 保护。
 若将来接入 GPU，必须显式保护 `if !vk.linked() { return; }`，且不得静默降级。
 
-## 命令（仓库根目录，PowerShell）
+## 验证命令
+
+在 BlackEngine 根目录将 `$project` 设为新建工程目录。Replay 用本机 AOT 渲染三个场景。Test 会再次生成回放，并检查同一目录的图像。
 
 ```powershell
-$w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-
-& $w check src\main.wang
-& $w run src\main.wang                         # 解释器跑，落三张 PNG + 打印玩法/渲染证据
-& $w build-bin src\main.wang --backend native --no-plugins -o build\demo3d
-& .\build\demo3d\blackengine-demo3d.exe         # native AOT 跑（更快）
-
-& $w test tests\Demo3d.test.wang -j 1           # 解释器套件
-& $w test tests\Demo3d.test.wang -j 1 --native   # native 套件（见限制）
+pwsh -NoProfile -File ./tools/templates.ps1 -Action Check -Project $project
+pwsh -NoProfile -File ./tools/templates.ps1 -Action Replay -Project $project
+pwsh -NoProfile -File ./tools/templates.ps1 -Action Test -Project $project
 ```
 
 ## 视觉证据
 
 `build/shots/demo3d-start.png`（起始）、`demo3d-mid.png`（旋转/移动后）、
-`demo3d-end.png`（目标命中后，得分 1）。尺寸 96x72，8-bit RGB PNG。
+`demo3d-end.png`（目标命中后，得分 1）。尺寸 1920×1080，8-bit RGB PNG。
 测试校验：三张 PNG 签名 + IHDR 尺寸（解释器快速路径）、起始帧 IDAT 完整解码后非黑像素 > 0、三帧 framebuffer 非黑像素 > 0、双跑 `frame_hash` 一致且三帧互不相同。
 二次元断言：toon 色阶数恰为 4 / 3（`Anime3DToonLevel` 与 `Anime3DShade` 各扫 21 点）、
 渲染 `toonBands>=3`、描边像素 > 0 且关闭描边后为 0、描边开关改变 hash、
@@ -113,6 +109,6 @@ MuMu 侧需在「设置 → ADB」开启调试；若端口不同以模拟器显�
 
 ## 限制
 
-- native AOT：[blocked] wang 1.0.0 AOT 不支持内建 `Math.Cos` / `Math.Sin`（实测 0 passed, 1 unsupported）；解释器套件为权威证据
+- native AOT：macOS 上已编译回放入口，尺寸、RGB 缓冲、命中火花和渲染特征用例通过。其他宿主未验证。
 - 描边为简化屏幕空间边缘检测，非 inverted hull，无抗锯齿
 - PNG 为 stored DEFLATE（无压缩），只在测试 / `run_demo` 落盘，渲染核心不读 fs

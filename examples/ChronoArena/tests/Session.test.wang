@@ -1,0 +1,155 @@
+import "../src/Session.wang" as session;
+import "../src/Combat.wang" as game;
+import "../../../src/render/FixedTick.wang" as fixed;
+@Version("1")
+
+fn Keys(token: string) -> List<string> {
+    let keys: List<string> = List.New();
+    if (token!="") { keys.Push(token); }
+    return keys;
+}
+
+@Test
+fn OpeningFrameKeepsShortPressAndLaterStallsAreCharged() {
+    let host=session.NewSceneClock();
+    let s=session.New();
+    let tick=fixed.DtFromFps(120);
+    let clock=fixed.StepperNew(tick,8);
+    let held=Keys("J");
+    let released=Keys("");
+    AssertEq(host.Poll(100),0);
+    AssertEq(s.Feed(held,-1,0,host.Poll(1000000)),0);
+    Assert(s.keys.attack);
+    // A 200 ms first draw must not consume a buffered press or tick.
+    host.Presented(1200000);
+    let a=fixed.StepperAdvanceLive(clock,s.Feed(released,-1,0,host.Poll(1204167)),tick);
+    Assert(a.Steps==0 && !a.Overflow && s.keys.attack);
+    host.Presented(1207200);
+    let b=fixed.StepperAdvanceLive(clock,s.Feed(released,-1,0,host.Poll(1208334)),tick);
+    Assert(b.Steps==1 && !b.Overflow && clock.Dropped==0);
+    let slash=s.Step(game.New());
+    Assert(slash.tick==1 && slash.attack==24 && !s.keys.attack);
+    AssertEq(host.Poll(1208200),0);
+    let late=fixed.StepperAdvanceLive(clock,s.Feed(released,-1,0,host.Poll(1408334)),tick);
+    Assert(late.Overflow && late.Steps==8 && clock.Overflows==1 && clock.Dropped==16*tick);
+}
+
+@Test
+fn KeyboardOnlyKeepsMovingAndRearmsAfterBlur() {
+    let s=session.New();
+    let right=Keys("D");
+    let held=Keys("J");
+    held.Push("D");
+    let start=game.New();
+    AssertEq(s.Feed(right,-1,0,8334),6000);
+    Assert(!s.paused);
+    let moved=s.Step(start);
+    Assert(moved.tick==1 && moved.x==start.x+56);
+    AssertEq(s.Feed(held,-1,0,0),0);
+    Assert(s.keys.attack);
+    s.Blur();
+    Assert(!s.keys.attack && s.keys.dx==0);
+    AssertEq(s.Feed(held,-1,0,9000001),0);
+    Assert(!s.paused && !s.keys.attack && s.keys.dx==1);
+    AssertEq(s.Feed(right,-1,0,0),0);
+    AssertEq(s.Feed(held,-1,0,8334),6000);
+    let slash=s.Step(moved);
+    Assert(slash.attack==24 && !s.keys.attack);
+}
+
+@Test
+fn WaitingForPadDoesNotTrapEscapeOrQueueFreshCommands() {
+    let s=session.New();
+    let empty=Keys("");
+    s.Feed(empty,1,0,0);
+    AssertEq(s.Feed(empty,-1,0,20000),0);
+    let keys=Keys("ESC");
+    keys.Push("J");
+    keys.Push("SPACE");
+    keys.Push("R");
+    AssertEq(s.Feed(keys,-1,0,20000),0);
+    Assert(s.paused && s.keys.focused && s.keys.quit);
+    Assert(!s.keys.attack && !s.keys.dodge && !s.keys.reset);
+    s.Blur();
+    AssertEq(s.Feed(keys,1,0,20000),0);
+    Assert(!s.keys.quit && !s.keys.attack && !s.keys.dodge && !s.keys.reset);
+}
+
+@Test
+fn SameDeviceReconnectPreservesHalfTickAndKeyboardEdge() {
+    let s=session.New();
+    let tick=fixed.DtFromFps(120);
+    let clock=fixed.StepperNew(tick,8);
+    let empty=Keys("");
+    let held=Keys("R");
+    held.Push("J");
+    // First attachment contributes time. A 4167 us frame leaves half a
+    // simulation tick and a distinct 240/1000 MS_Q conversion remainder.
+    let half=s.Feed(empty,5,0,4167);
+    AssertEq(fixed.StepperAdvance(clock,half,tick).Steps,0);
+    Assert(clock.Accumulator==tick/2 && s.remainder==240);
+    AssertEq(s.Feed(empty,5,16,0),0);
+    Assert(s.controller.controls.attack);
+    AssertEq(s.Feed(Keys("E"),-1,0,5000001),0);
+    Assert(s.paused && s.keys.field && !s.controller.controls.attack);
+    AssertEq(s.Feed(held,-1,0,7000001),0);
+    Assert(s.paused && s.keys.field && !s.keys.attack && !s.keys.reset);
+    AssertEq(s.Feed(held,5,240,9000001),0);
+    Assert(!s.paused && s.remainder==240 && s.keys.field);
+    let resumed=s.Feed(held,5,240,4167);
+    let step=fixed.StepperAdvance(clock,resumed,tick);
+    Assert(step.Ok && step.Steps==1 && clock.Accumulator==0 && clock.Overflows==0);
+    AssertEq(s.remainder,480);
+    let next=s.Step(game.New());
+    Assert(next.tick==1 && next.field==360 && !s.keys.field);
+    Assert(next.attack==0 && next.dodge==0 && next.slow==0);
+}
+
+@Test
+fn DirectSwapDropsOldEvadeAndRequiresFreshPress() {
+    let s=session.New();
+    let empty=Keys("");
+    AssertEq(s.Feed(empty,3,0,0),0);
+    AssertEq(s.Feed(empty,3,34,0),0);
+    Assert(s.controller.controls.dodge && s.controller.controls.dx==1);
+    // No intervening disconnected sample. The new device holds left + evade.
+    AssertEq(s.Feed(empty,4,33,5000001),0);
+    Assert(!s.paused && !s.controller.controls.dodge);
+    AssertEq(s.Feed(empty,4,33,8334),6000);
+    let start=game.New();
+    let walk=s.Step(start);
+    Assert(walk.dodge==0 && walk.x==start.x-56);
+    AssertEq(s.Feed(empty,4,0,0),0);
+    AssertEq(s.Feed(empty,4,33,8334),6000);
+    let evade=s.Step(walk);
+    Assert(evade.dodge==16 && evade.x==walk.x-120);
+}
+
+@Test
+fn BlurDuringHitStopDoesNotForgetAttachedDevice() {
+    let s=session.New();
+    let empty=Keys("");
+    let held=Keys("R");
+    let start=game.NewWithEnemy(37,11);
+    start.stop=11;
+    AssertEq(s.Feed(empty,2,0,0),0);
+    AssertEq(s.Feed(empty,2,16,8334),6000);
+    let frozen=s.Step(start);
+    Assert(frozen.stop==10 && frozen.queuedAttack==20);
+    AssertEq(s.Feed(held,2,34,0),0);
+    Assert(s.keys.reset && s.controller.controls.dodge);
+    s.Blur();
+    Assert(!s.keys.reset && !s.controller.controls.dodge);
+    // The device disappeared while the window was inactive. Regaining
+    // focus alone cannot resume combat or spend a tick of hit stop.
+    AssertEq(s.Feed(held,-1,0,3000001),0);
+    AssertEq(s.Feed(held,-1,0,4000001),0);
+    Assert(s.paused && !s.keys.reset);
+    AssertEq(s.Feed(held,2,32,5000001),0);
+    Assert(!s.paused && !s.controller.controls.dodge);
+    AssertEq(s.Feed(held,2,32,8334),6000);
+    let resumed=s.Step(frozen);
+    Assert(resumed.tick==2 && resumed.stop==9 && resumed.worldTick==0);
+    Assert(resumed.queuedAttack==20 && resumed.queuedDodge==0);
+    Assert(resumed.enemyDamage==37 && resumed.enemyHitStop==11);
+}

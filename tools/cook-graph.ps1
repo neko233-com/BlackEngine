@@ -11,7 +11,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/wang.ps1"
-. "$PSScriptRoot/player-boundary.ps1"
+. "$PSScriptRoot/texture-source.ps1"
 function File-Hash([string]$Path) {
     $stream = [IO.File]::Open($Path,'Open','Read','Read')
     try { return [Convert]::ToHexStringLower([SHA256]::HashData($stream)) }
@@ -42,6 +42,8 @@ function Recipe([string]$Type) {
                 File-Hash "$PSScriptRoot/read-scene.ps1"
                 File-Hash "$PSScriptRoot/model-import.mjs"
                 Add-Module "$PSScriptRoot/../src/tools/CookScene.wang" ([HashSet[string]]::new([StringComparer]::Ordinal))
+            } elseif ($Type -eq 'texture') {
+                Get-BeTextureRecipe
             } else {
                 & node --version
                 if ($LASTEXITCODE) { throw 'Node importer unavailable' }
@@ -56,19 +58,12 @@ function Input-Hash([string]$Path) {
     if (!$inputs.ContainsKey($Path)) { $inputs.Add($Path,(File-Hash $Path)) }
     return $inputs[$Path]
 }
-function Child-Inputs([string]$Path,[string]$Type) {
-    # A descriptor can be unchanged while one of its WAVs, PNGs or palettes was edited.
-    if ($Type -eq 'audio' -and [IO.FileInfo]::new($Path).Length -gt 131072) { throw 'Oversized audio bank source' }
+function Audio-Inputs([string]$Path) {
+    if ([IO.FileInfo]::new($Path).Length -gt 131072) { throw 'Oversized audio bank source' }
     $doc = [Text.Json.JsonDocument]::Parse([IO.File]::ReadAllText($Path))
     try {
-        if ($Type -eq 'texture') {
-            if ($doc.RootElement.GetProperty('format').GetString() -cne 'be.layers/1') { return }
-            $items = $doc.RootElement.GetProperty('layers')
-            $field = 'source'; $allowed = '\.(png|json)\z'; $max = 33554432; $kind = 'layer'
-        } else {
-            $items = $doc.RootElement.GetProperty('clips')
-            $field = 'wav'; $allowed = '\.wav\z'; $max = 2097152; $kind = 'WAV'
-        }
+        $items = $doc.RootElement.GetProperty('clips')
+        $field = 'wav'; $allowed = '\.wav\z'; $max = 2097152; $kind = 'WAV'
         if ($items.GetArrayLength() -notin 1..64) { throw "Invalid $kind count" }
         foreach ($item in $items.EnumerateArray()) {
             $entry = [Text.Json.JsonElement]::new()
@@ -99,6 +94,14 @@ function Cached-Output([string]$Path,[string]$Pointer,[int]$Limit) {
 function Cook-Snapshot([string]$Type,[string]$Source,[string]$Dest,[array]$Dependencies) {
     # Guard against a save during import poisoning the old recipe key. Even if
     # the final input check fails, the cached artifact came from these bytes.
+    if ($Type -eq 'texture') {
+        $files = @($Source)
+        if ($Dependencies.Count) { $files=$Dependencies }
+        $data = Invoke-BeTextureCook $files $inputs
+        if ((File-Hash $Source) -cne $inputs[$Source]) { throw "Source changed while cooking: $Source" }
+        Write-BeTextureFile $Dest $data
+        return
+    }
     $tmp = [IO.Directory]::CreateTempSubdirectory('be-cook-')
     try {
         $root = [IO.Path]::GetDirectoryName($Source)
@@ -140,15 +143,21 @@ foreach ($item in $plan.Assets.GetEnumerator()) {
     $deps = @()
     if ($type -eq 'scene') {
         $null = & "$PSScriptRoot/read-scene.ps1" -Scene $leaf.Value -Dependencies ([ref]$deps)
-    } elseif ($type -in 'audio','texture' -and $leaf.Value -match '\.json\z') {
-        $deps = @(Child-Inputs $leaf.Value $type)
+    } elseif ($type -eq 'texture') {
+        $slices = @(Get-BeTextureSources $leaf.Value (Input-Hash $leaf.Value))
+        if ($slices.Count -gt 1) { $deps=$slices }
+    } elseif ($type -eq 'audio' -and $leaf.Value -match '\.json\z') {
+        $deps = @(Audio-Inputs $leaf.Value)
     }
     foreach ($dep in $deps) { Assert-BePlayerInput $dep }
     $parts = @(
         Recipe $type
         [IO.Path]::GetExtension($leaf.Value).ToLowerInvariant()
         Input-Hash $leaf.Value
-        foreach ($dep in $deps) { Input-Hash $dep }
+        foreach ($dep in $deps) {
+            if ($type -eq 'texture') { [IO.Path]::GetExtension($dep).ToLowerInvariant() }
+            Input-Hash $dep
+        }
     )
     $key = Text-Hash ($parts -join ':')
     $dest = Join-Path $base.FullName "$key.$($extensions[$type])"

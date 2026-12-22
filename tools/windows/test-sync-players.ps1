@@ -25,24 +25,24 @@ if ($Particles) {
     # both players against it as well as comparing their whole common prefix.
     . "$root/tools/wang.ps1"
     $refDir=[IO.Directory]::CreateDirectory("$run/reference").FullName
-    Copy-Item -LiteralPath "$root/src/particles/Vfx.wang","$root/src/particles/PlayerEmitter.wang" -Destination $refDir
+    & "$root/tools/stage-vfx.ps1" -Stage $refDir
     $canvas=$Sprites ? 'true' : 'false'
     @"
-import "PlayerEmitter.wang" as emitter;
-@version("1")
+import "src/particles/PlayerEmitter.wang" as emitter;
+@Version("1")
 fn main() {
-    let e = emitter.create(233, $canvas, 24, 48, 48, 0, 1000, 0, $([Convert]::ToInt32('FFB84D',16)));
-    Io.Println(emitter.hash(e));
+    let e = emitter.Create(233, $canvas, 24, 48, 48, 0, 1000, 0, $([Convert]::ToInt32('FFB84D',16)));
+    Io.Println(emitter.Hash(e));
     var i: int64 = 0;
     while (i < 512) {
-        i = emitter.advance(e, 1);
+        i = emitter.Advance(e, 1);
         if (i < 0) { return; }
-        Io.Println(emitter.hash(e));
+        Io.Println(emitter.Hash(e));
     }
 }
 "@ | Set-Content -LiteralPath "$refDir/reference.wang" -Encoding utf8NoBOM
-    $vfxHashes=@(& (Get-Wang) run "$refDir/reference.wang")
-    if ($LASTEXITCODE -or $vfxHashes.Count -ne 513 -or ($vfxHashes -cnotmatch '^\d+$')) { throw 'Invalid Wang particle reference' }
+    $vfxHashes=@(Invoke-BeProcess (Get-Wang) @('run',"$refDir/reference.wang") 120)
+    if ($vfxHashes.Count -ne 513 -or ($vfxHashes -cnotmatch '^\d+$')) { throw 'Invalid Wang particle reference' }
     $vfxHashes | Set-Content -LiteralPath "$refDir/hashes.txt" -Encoding ascii
 }
 if ($CustomDuo) {

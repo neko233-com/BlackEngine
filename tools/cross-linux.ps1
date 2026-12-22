@@ -48,15 +48,7 @@ function Resolve-WangLinuxExe {
         if (!(Test-Path -LiteralPath $env:WANG_LINUX_EXE -PathType Leaf)) { throw "Invalid WANG_LINUX_EXE: $($env:WANG_LINUX_EXE)" }
         return (Get-Item -LiteralPath $env:WANG_LINUX_EXE).FullName
     }
-    $candidates = @(
-        (Join-Path $root 'build/wang-linux-x64'),
-        (Join-Path $HOME 'Projects/wang-bin/wang-linux-x64'),
-        (Join-Path $HOME 'Desktop/Code/Wang-Projects/wang/target/x86_64-unknown-linux-musl/release/wang')
-    )
-    foreach ($candidate in $candidates) {
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return (Get-Item -LiteralPath $candidate).FullName }
-    }
-    throw 'Linux x86_64 wang compiler not found. Set WANG_LINUX_EXE or pass -WangLinux.'
+    throw 'Pass -WangLinux or set WANG_LINUX_EXE to a Linux x86_64 Release such as ../wang/target/x86_64-unknown-linux-musl/release/wang. For a native host build use pwsh -NoProfile -File ./tools/be.ps1 build.'
 }
 
 function Resolve-RepoPath([string]$Path, [string]$Base, [string]$Label) {
@@ -115,14 +107,14 @@ if ($WorkingDir) {
     $containerWorkDir = if ($workingRel -eq '.') { '/work' } else { "/work/$workingRel" }
 }
 
+$mounts = @('--mount', "type=bind,source=$root,target=/work")
+if (!$NoBuild) {
+    $wangL = Resolve-WangLinuxExe
+    $wangDir = Split-Path -Parent $wangL
+    $wangName = Split-Path -Leaf $wangL
+    $mounts += @('--mount', "type=bind,source=$wangDir,target=/opt/wang,readonly")
+}
 $kiriExe = Resolve-KiriExe
-$wangL = Resolve-WangLinuxExe
-$wangDir = Split-Path -Parent $wangL
-$wangName = Split-Path -Leaf $wangL
-$mounts = @(
-    '--mount', "type=bind,source=$root,target=/work",
-    '--mount', "type=bind,source=$wangDir,target=/opt/wang,readonly"
-)
 
 function Invoke-Kiri([string[]]$KiriArgs) {
     $raw = & $kiriExe @KiriArgs 2>&1

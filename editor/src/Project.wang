@@ -1,4 +1,5 @@
 import "Source.wang" as src;
+import "AgentEdit.wang" as agent;
 import "Models.wang" as models;
 import "Production.wang" as production;
 import "Host.wang" as oswin;
@@ -15,9 +16,61 @@ pub fn Read(path:string)->string{
     return Json.AsString(Json.Get(result,"value"));
 }
 pub class Document {
+    pub fn SetConflict(active:bool){self.conflict=active;}
     geometry:models.Library;
     root:string; path:string; text:string; baseline:string; revision:string;
     history:List<string>; sizes:List<int32>; index:int32; conflict:bool;
+    pub fn Change(value:string)->bool{
+        if(value=="" || !Prepare(self,value,false)){return false;}
+        if(value==self.text){return true;}
+        // Keep a contiguous suffix up to the cursor, never the redo branch.
+        // sel.record uses prior-index+1 to drop the same number of edges.
+        let size=value.AsBytes().Len();
+        var remaining=4194304-size;
+        var i=self.index+1;
+        while(i>0 && self.index+1-i<48 && self.sizes.Get(i-1)<=remaining){
+            i-=1;
+            remaining-=self.sizes.Get(i);
+        }
+        let list:List<string> = List.New();
+        let sizes:List<int32> = List.New();
+        while(i<=self.index){list.Push(self.history.Get(i));sizes.Push(self.sizes.Get(i));i+=1;}
+        list.Push(value);sizes.Push(size);
+        self.history=list;self.sizes=sizes;
+        self.index=self.history.Len()-1;
+        self.text=value;
+        return true;
+    }
+    pub fn Undo(offset:int32){
+        if(offset<0-self.index || offset>=self.history.Len()-self.index){return;}
+        let pos=self.index+offset;
+        // Same-size edits can activate a whole branch or exchange meshes.
+        if(!Prepare(self,self.history.Get(pos),false)){return;}
+        self.index=pos;
+        self.text=self.history.Get(pos);
+    }
+    pub fn Reload()->bool{
+        if(!Bound(self)){return false;}
+        let s=DiskText(self.root,self.path);
+        if(!Checked(self,s)){return false;}
+        self.history.Clear();self.history.Push(s);self.index=0;
+        self.sizes.Clear();self.sizes.Push(s.AsBytes().Len());
+        self.revision=Crypto.Sha256(s);self.baseline=s;self.text=s;self.conflict=false;
+        return true;
+    }
+    pub fn Save()->bool{
+        if(self.root=="" || !Checked(self,self.text) || !Writable(self.text)){return false;}
+        let gate=oswin.Lock(self.root+"/"+self.path);
+        if(Ptr.IsNull(gate)){return false;}
+        self.conflict=Stale(self);
+        if(self.conflict){oswin.Release(gate);return false;}
+        let result=Sys.FsWriteTextAtomic(self.path,self.text);
+        let done=Json.AsBool(Json.Get(result,"ok")) && Bound(self) && DiskText(self.root,self.path)==self.text;
+        if(done){self.revision=Crypto.Sha256(self.text);self.baseline=self.text;}
+        else{self.conflict=Stale(self);}
+        oswin.Release(gate);
+        return done;
+    }
 }
 // A draft has no filesystem binding. The saved text stays pinned even if
 // it falls off the undo stack. Comparing immutable strings avoids hashing
@@ -64,50 +117,15 @@ fn Prepare(d:Document,value:string,refresh:bool)->bool{
 pub fn Checked(d:Document,value:string)->bool{
     return Prepare(d,value,true);
 }
-pub fn Change(d:Document,value:string)->bool{
-    if(value=="" || !Prepare(d,value,false)){return false;}
-    if(value==d.text){return true;}
-    // Keep a contiguous suffix up to the cursor, never the redo branch.
-    // sel.record uses prior-index+1 to drop the same number of edges.
-    let size=value.AsBytes().Len();
-    var remaining=4194304-size;
-    var i=d.index+1;
-    while(i>0 && d.index+1-i<48 && d.sizes.Get(i-1)<=remaining){
-        i-=1;
-        remaining-=d.sizes.Get(i);
-    }
-    let list:List<string> = List.New();
-    let sizes:List<int32> = List.New();
-    while(i<=d.index){list.Push(d.history.Get(i));sizes.Push(d.sizes.Get(i));i+=1;}
-    list.Push(value);sizes.Push(size);
-    d.history=list;d.sizes=sizes;
-    d.index=list.Len()-1;
-    d.text=value;
-    return true;
-}
-pub fn Undo(d:Document,offset:int32){
-    if(offset<0-d.index || offset>=d.history.Len()-d.index){return;}
-    let pos=d.index+offset;
-    // Same-size edits can activate a whole branch or exchange meshes.
-    if(!Prepare(d,d.history.Get(pos),false)){return;}
-    d.index=pos;
-    d.text=d.history.Get(pos);
-}
+pub fn Change(d:Document,value:string)->bool{return d.Change(value);}
+pub fn Undo(d:Document,offset:int32){d.Undo(offset);}
 fn Bound(d:Document)->bool{
     // Atomic writes use the process sandbox. A document opened before a
     // root switch must never overwrite the same path in another project.
     if(d.root=="" || SandboxRoot()!=d.root.Replace("/","\\").ToLower()){return false;}
     return d.path=="game.settings.json" || (d.path!="" && oswin.CurrentScene(d.root)==d.path);
 }
-pub fn Reload(d:Document)->bool{
-    if(!Bound(d)){return false;}
-    let s=DiskText(d.root,d.path);
-    if(!Checked(d,s)){return false;}
-    d.history.Clear();d.history.Push(s);d.index=0;
-    d.sizes.Clear();d.sizes.Push(s.AsBytes().Len());
-    d.revision=Crypto.Sha256(s);d.baseline=s;d.text=s;d.conflict=false;
-    return true;
-}
+pub fn Reload(d:Document)->bool{return d.Reload();}
 pub fn Stale(d:Document)->bool{
     return !Bound(d) || d.baseline=="" || DiskText(d.root,d.path)!=d.baseline;
 }
@@ -123,19 +141,7 @@ fn Writable(text:string)->bool{
     }
     return true;
 }
-pub fn Save(d:Document)->bool{
-    if(d.root=="" || !Checked(d,d.text) || !Writable(d.text)){return false;}
-    let gate=oswin.Lock(d.root+"/"+d.path);
-    if(Ptr.IsNull(gate)){return false;}
-    d.conflict=Stale(d);
-    if(d.conflict){oswin.Release(gate);return false;}
-    let result=Sys.FsWriteTextAtomic(d.path,d.text);
-    let done=Json.AsBool(Json.Get(result,"ok")) && Bound(d) && DiskText(d.root,d.path)==d.text;
-    if(done){d.revision=Crypto.Sha256(d.text);d.baseline=d.text;}
-    else{d.conflict=Stale(d);}
-    oswin.Release(gate);
-    return done;
-}
+pub fn Save(d:Document)->bool{return d.Save();}
 // Do not turn this file into a Document: no undo, patch or save path.
 pub fn PlayerText(root:string)->string{
     let b=oswin.Snapshot(root+"/player.settings.json",4096,true);
@@ -146,9 +152,15 @@ pub fn PlayerText(root:string)->string{
 }
 pub class Project {
     player:identity.Player;
-    gameplay:bool;
+    gameplay:bool; gameplayPath:string;
     root:string; name:string; demo:string; engine:string;
     scene:Document; game:Document;
+    pub fn SyncPlayer()->bool{
+        let current=PlayerText(self.root);
+        if(current==self.player.text){return false;}
+        self.player=identity.Parse(current);
+        return true;
+    }
 }
 pub fn Open(root:string,engine:string)->Project{
     if(!oswin.Safe(root) || !oswin.Safe(root+"/blackengine.project.json") || !oswin.Safe(root+"/game.settings.json") || !oswin.Safe(root+"/assets/game.graph.json") || !oswin.Safe(root+"/src/main.wang")){Error("工程不存在、路径不安全或缺少源码",2);}
@@ -163,18 +175,13 @@ pub fn Open(root:string,engine:string)->Project{
     let game=Doc(root,"game.settings.json");
     if(!Checked(scene,scene.text)){Error("场景或 GLB 数据无效、路径不安全或超出编辑器限制",2);}
     if(!Checked(game,game.text)){Error("游戏设置无效",2);}
-    let gameplay=oswin.Safe(root+"/src/gameplay.wang");
-    if(src.Raw(meta,"gameplay")!="" && (!gameplay || src.Str(meta,"gameplay")!="src/gameplay.wang")){
+    let entry=oswin.GameplayPath(root,meta);
+    if(entry=="invalid"){
         Error("游戏工程入口缺失或不安全",2);
     }
-    return new Project{player:identity.Parse(PlayerText(root)),gameplay:gameplay,root:root,name:src.Str(meta,"name"),demo:demo,engine:engine,scene:scene,game:game};
+    return new Project{player:identity.Parse(PlayerText(root)),gameplay:entry!="",gameplayPath:entry,root:root,name:src.Str(meta,"name"),demo:demo,engine:engine,scene:scene,game:game};
 }
-pub fn SyncPlayer(p:Project)->bool{
-    let current=PlayerText(p.root);
-    if(current==p.player.text){return false;}
-    p.player=identity.Parse(current);
-    return true;
-}
+pub fn SyncPlayer(p:Project)->bool{return p.SyncPlayer();}
 pub fn Option(args:List<string>,name:string)->string{
     var i:int32=0;
     while(i+1<args.Len()){if(args.Get(i)==name){return args.Get(i+1);}i+=2;}
@@ -183,9 +190,13 @@ pub fn Option(args:List<string>,name:string)->string{
 pub fn Command(p:Project,args:List<string>)->bool{
     let patch=Option(args,"--patch");
     let inspect=Option(args,"--inspect");
+    let preview=Option(args,"--preview");
     var mode=patch;
     if(mode==""){mode=inspect;}
+    if(mode==""){mode=preview;}
     var pos:int32=0;
+    var actions=0;
+    var search=false;
     while(pos<args.Len()){
         let key=args.Get(pos);
         var prev:int32=0;
@@ -193,10 +204,44 @@ pub fn Command(p:Project,args:List<string>)->bool{
             if(args.Get(prev)==key){Error("Duplicate argument "+key,2);}
             prev+=2;
         }
+        if(key=="--inspect" || key=="--patch" || key=="--preview"){actions+=1;}
+        if(key=="--query" || key=="--limit" || key=="--offset"){search=true;}
         if(mode=="" && key!="--project" && key!="--engine" && key!="--smoke"){Error("Unknown argument "+key,2);}
         pos+=2;
     }
     if(mode==""){return false;}
+    if(actions!=1){Error("ambiguous command",2);}
+    if(search && (mode=="scene" || mode=="game")){
+        if(inspect!="scene"){Error("Query requires --inspect scene",2);}
+        var limit="25";
+        var offset="0";
+        var j:int32=0;
+        while(j<args.Len()){
+            let key=args.Get(j);
+            let value=args.Get(j+1);
+            if(key=="--limit"){limit=value;}
+            else if(key=="--offset"){offset=value;}
+            else if(key=="--expect"){if(value!=p.scene.revision){Error("Revision conflict",3);}}
+            else if(key!="--project" && key!="--engine" && key!="--inspect" && key!="--query"){Error("Unknown scene query option "+key,2);}
+            j+=2;
+        }
+        let result=agent.Query(p.scene.path,p.scene.text,Option(args,"--query"),limit,offset);
+        if(result==""){Error("Expected --query KEYWORD [--limit 1..100] [--offset 0.."+ToString(src.MaxSceneNodes())+"]",2);}
+        Io.Println(result);
+        return true;
+    }
+    if(preview!="" && mode!="game" && mode!="scene"){Error("Preview requires game or scene",2);}
+    if(mode=="agent"){
+        if(inspect==""){Error("Agent discovery is read-only",2);}
+        var j:int32=0;
+        while(j<args.Len()){
+            let key=args.Get(j);
+            if(key!="--project" && key!="--engine" && key!="--inspect"){Error("Unknown agent option",2);}
+            j+=2;
+        }
+        Io.Println(agent.Capabilities());
+        return true;
+    }
     if(mode=="production" || mode=="library"){
         let issue=production.Command(p.root,args,patch!="",mode=="library");
         if(issue!=""){if(issue=="Revision conflict"){Error(issue,3);}Error(issue,2);}
@@ -211,77 +256,48 @@ pub fn Command(p:Project,args:List<string>)->bool{
             j+=2;
         }
         if(!p.player.valid){Error("Invalid player.settings.json; repair it or, if absent, run tools/player-identity.ps1 -Project <path> -Initialize",2);}
-        Io.Println("\{\"file\":\"player.settings.json\",\"readOnly\":true,\"revision\":\""+Crypto.Sha256(p.player.text)+"\",\"value\":"+p.player.text.Trim()+"\}");
+        Io.Println("\{\"file\":\"player.settings.json\",\"readOnly\":true,\"revision\":\""+Crypto.Sha256(p.player.text)+"\",\"value\":"+agent.WireValue(p.player.text)+"\}");
         return true;
     }
     if(mode!="game" && mode!="scene"){Error("target: game | scene",2);}
-    if(inspect!="" && patch!=""){Error("ambiguous command",2);}
     var d=p.scene;
     if(mode=="game"){d=p.game;}
     let id=Option(args,"--node");
     if((mode=="game" && id!="") || (mode=="scene" && id!="" && src.Row(d.text,id)=="")){Error("Unknown node id",2);}
-    var s=d.text;
-    var count=0;
+    let fields:List<string> = List.New();
     var i:int32=0;
     while(i<args.Len()){
         let key=args.Get(i);
-        let value=args.Get(i+1);
-        if(key!="--project" && key!="--engine" && key!="--node" && key!="--inspect" && key!="--patch" && key!="--expect"){
-            if(patch=="" || key.Len()<3 || key.Substr(0,2)!="--"){Error("Unknown option "+key,2);}
-            let field=key.Substr(2,key.Len()-2);
-            if(mode=="game"){
-                if(field!="device" && field!="orientation"){s=src.GameEdit(s,field,value);}
-                else if(value==""){Error("Missing device or orientation",2);}
-            }else{s=src.SceneEdit(s,id,field,value);}
-            if(s==""){Error("Invalid field or value: "+field,2);}
-            count+=1;
+        if(key!="--project" && key!="--engine" && key!="--node" && key!="--inspect" && key!="--patch" && key!="--preview" && key!="--expect"){
+            if(inspect!="" || key.Len()<3 || key.Substr(0,2)!="--"){Error("Unknown option "+key,2);}
+            fields.Push(key.Substr(2,key.Len()-2));
+            fields.Push(args.Get(i+1));
         }
         i+=2;
     }
-    if(patch!=""){
-        let device=Option(args,"--device");
-        let orient=Option(args,"--orientation");
-        if(mode=="game" && (device!="" || orient!="")){
-            s=Display(s,device,orient);
-        }
-        if(count==0 || !Change(d,s)){Error("Invalid edit",2);}
+    if(patch!="" || preview!=""){
         if(Option(args,"--expect")!=d.revision){Error("Revision conflict",3);}
+        var devices="";
+        if(mode=="game" && Option(args,"--device")!=""){devices=Read("assets/devices.json");}
+        let edit=agent.Plan(mode,d.text,id,fields,devices);
+        if(edit.error!=""){Error(edit.error,2);}
+        if(preview!=""){
+            // Validate the same source and geometry as Save, without changing
+            // the open document, adding history or acquiring a write lock.
+            let draft=Draft(d.path,edit.text);
+            draft.root=d.root;
+            let valid=Writable(edit.text) && Checked(draft,edit.text);
+            models.Release(draft.geometry);
+            if(!valid){Error("Invalid edit",2);}
+            if(Stale(d)){Error("Revision conflict",3);}
+            Io.Println(edit.Preview(d.path,d.text,id));
+            return true;
+        }
+        if(!Change(d,edit.text)){Error("Invalid edit",2);}
         if(!Save(d)){Error("Save conflict or write failure",3);}
     }
+    var s=d.text;
     if(id!=""){s=src.Row(s,id);}
-    Io.Println("\{\"file\":"+src.Quote(d.path)+",\"revision\":\""+d.revision+"\",\"value\":"+s.Trim()+"\}");
+    Io.Println("\{\"file\":"+src.Quote(d.path)+",\"revision\":\""+d.revision+"\",\"value\":"+agent.WireValue(s)+"\}");
     return true;
-}
-fn Display(text:string,device:string,orientation:string)->string{
-    var w=src.Raw(text,"width");
-    var h=src.Raw(text,"height");
-    var landscape=ParseI64(w)>=ParseI64(h);
-    if(orientation!=""){
-        if(orientation!="portrait" && orientation!="landscape"){Error("Expected landscape or portrait",2);}
-        landscape=orientation=="landscape";
-    }
-    if(device!=""){
-        let devices=Json.Get(Json.Parse(Read("assets/devices.json")),"devices");
-        var i:int64=0;
-        var matched=false;
-        while(i<Json.Len(devices) && i<4096){
-            let item=Json.Get(devices,"["+ToString(i)+"]");
-            if(Json.AsString(Json.Get(item,"id"))==device){
-                if(matched){Error("Ambiguous device ID",2);}
-                w=ToString(Json.AsI64(Json.Get(item,"width")));
-                h=ToString(Json.AsI64(Json.Get(item,"height")));
-                matched=true;
-            }
-            i+=1;
-        }
-        if(!matched){Error("Unknown device ID",2);}
-    }
-    if((ParseI64(w)>ParseI64(h))!=landscape){
-        let tmp=w;
-        w=h;
-        h=tmp;
-    }
-    let result=src.GameEdit(text,"width",w);
-    if(result==""){Error("Invalid display width",2);}
-    return src.GameEdit(result,"height",h);
 }

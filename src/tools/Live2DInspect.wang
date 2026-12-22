@@ -1,0 +1,285 @@
+// Read-only native inspection. The CLI checks exact names and links before
+// authorizing this process to resolve the model's declared inventory.
+import "../../packages/BlackEngine-Live2D/src/Live2D.wang" as live;
+import "../../packages/BlackEngine-Live2D/src/Document.wang" as document;
+import "../core/PngDecode.wang" as png;
+import fs;
+import os;
+import wav;
+@Version("1")
+
+fn Failure(reason:string)->json {
+    let row=Json.Object();
+    Json.Put(row,"ok",Json.FromBool(false));
+    Json.Put(row,"error",Json.FromString(reason));
+    return row;
+}
+
+fn Ok()->json {
+    let row=Json.Object();
+    Json.Put(row,"ok",Json.FromBool(true));
+    return row;
+}
+
+pub fn Allowed(path:string)->bool {
+    if (!path.StartsWith("assets/") || !path.EndsWith(".model3.json") || path.Len()>1024 ||
+        path.Contains("\\") || path.Contains(":") || path.Contains("%") || path.Contains("#") ||
+        path.Contains("?") || path.Contains("*") || path.Contains("\"") || path.Contains("<") ||
+        path.Contains(">") || path.Contains("|")) { return false; }
+    let parts=path.Split("/");
+    if (parts.Len()<2 || parts.Len()>32 || parts.Get(parts.Len()-1)==".model3.json") { return false; }
+    var i:int32=0;
+    while (i<parts.Len()) {
+        let part=parts.Get(i);
+        if (part=="" || part!=part.Trim() || part.EndsWith(".") || part.EndsWith("~")) { return false; }
+        let bytesText=part.AsBytes();
+        var j:int32=0;
+        while (j<bytesText.Len()) {
+            if (bytesText[j]<32 || bytesText[j]==127) { return false; }
+            j+=1;
+        }
+        i+=1;
+    }
+    return true;
+}
+
+pub fn Motion(raw:string,ms:int64)->json {
+    if (ms<0 || ms>86400000) { return Failure("expected sample time in 0..86400000 ms"); }
+    let motion=live.ReadMotion(raw);
+    if (!motion.ok) { return Failure(motion.error); }
+    let state=live.Parameters();
+    if (!state.Sample(motion,(ms as float64)/1000.0)) { return Failure(state.error); }
+    let row=Ok();
+    Json.Put(row,"duration",Json.FromF64(motion.duration));
+    Json.Put(row,"fps",Json.FromF64(motion.fps));
+    Json.Put(row,"loop",Json.FromBool(motion.loop));
+    let values=Json.Array();
+    var i:int32=0;
+    while (i<motion.curves.Len()) {
+        let c=motion.curves.Get(i);
+        let point=Json.Object();
+        Json.Put(point,"target",Json.FromString(c.target));
+        Json.Put(point,"id",Json.FromString(c.id));
+        var value=state.Get(c.id);
+        if (c.target=="Model") { value=state.ModelValue(c.id); }
+        else if (c.target=="PartOpacity") { value=state.PartValue(c.id); }
+        Json.Put(point,"value",Json.FromF64(value));
+        Json.Push(values,point);
+        i+=1;
+    }
+    Json.Put(row,"values",values);
+    return row;
+}
+
+pub fn Expression(raw:string)->json {
+    let expr=live.ReadExpression(raw);
+    if (!expr.ok) { return Failure(expr.error); }
+    let state=live.Parameters();
+    if (!state.Apply(expr,1.0)) { return Failure(state.error); }
+    let row=Ok();
+    let ops=Json.Array();
+    var i:int32=0;
+    while (i<expr.parameters.Len()) {
+        let op=expr.parameters.Get(i);
+        let point=Json.Object();
+        Json.Put(point,"id",Json.FromString(op.id));
+        Json.Put(point,"blend",Json.FromString(op.blend));
+        Json.Put(point,"value",Json.FromF64(op.value));
+        Json.Put(point,"sample",Json.FromF64(state.Get(op.id)));
+        Json.Push(ops,point);
+        i+=1;
+    }
+    Json.Put(row,"operations",ops);
+    return row;
+}
+
+fn Strings(items:List<string>)->json {
+    let values=Json.Array();
+    var i:int32=0;
+    while (i<items.Len()) { Json.Push(values,Json.FromString(items.Get(i)));i+=1; }
+    return values;
+}
+
+fn Size(path:string)->int64 {
+    let result=Sys.FsStat(path,false);
+    if (!Json.AsBool(Json.Get(result,"ok"))) { return 0; }
+    let stat=Json.Get(result,"value");
+    if (!Json.AsBool(Json.Get(stat,"is_file")) || Json.AsBool(Json.Get(stat,"is_symlink"))) { return 0; }
+    return Json.AsI64(Json.Get(stat,"size"));
+}
+
+fn ReadText(path:string,size:int64)->string {
+    if (size<1 || size>4194304) { return ""; }
+    let r=Sys.FsReadText(path);
+    if (!Json.AsBool(Json.Get(r,"ok"))) { return ""; }
+    let raw=Json.AsString(Json.Get(r,"value"));
+    if (raw.AsBytes().Len()!=size) { return ""; }
+    return raw;
+}
+
+fn Audio(path:string,file:string,size:int64)->json {
+    let data=fs.read_byte_buf(path);
+    if (data.Len()!=size || size<4) { return Failure("invalid audio size"); }
+    let row=Ok();
+    Json.Put(row,"path",Json.FromString(file));
+    Json.Put(row,"bytes",Json.FromI64(size));
+    if (file.ToLower().EndsWith(".wav")) {
+        let meta=wav.inspect_pcm16(data,0,data.Len(),16777216,256);
+        if (!meta.ok || meta.frames<1) { return Failure("invalid PCM16 WAV: "+meta.code); }
+        Json.Put(row,"check",Json.FromString("pcm16"));
+        Json.Put(row,"channels",Json.FromI64(meta.channels));
+        Json.Put(row,"frames",Json.FromI64(meta.frames));
+        Json.Put(row,"sampleRate",Json.FromI64(meta.sample_rate));
+    } else {
+        if (file.ToLower().EndsWith(".ogg")) {
+            if (size<27 || data[0]!=79 || data[1]!=103 || data[2]!=103 || data[3]!=83 || data[4]!=0) {
+                return Failure("invalid OGG signature");
+            }
+        } else if (!(size>=10 && data[0]==73 && data[1]==68 && data[2]==51) &&
+            !(data[0]==255 && (data[1]==251 || data[1]==250 || data[1]==243 ||
+                data[1]==242 || data[1]==227 || data[1]==226))) { return Failure("invalid MP3 signature"); }
+        Json.Put(row,"check",Json.FromString("signature"));
+    }
+    return row;
+}
+
+fn Inspect(root:string,model:live.Model,ms:int64)->json {
+    let textures=Json.Array();let audio=Json.Array();
+    let motions=Json.Array();let expressions=Json.Array();
+    let samples:Map<string,string> = Map.New();
+    var total:int64=0;
+    var pixels:int64=0;
+    var sizeReport:int64=0;
+    var i:int32=0;
+    while (i<model.files.Len()) {
+        let file=model.files.Get(i);
+        let path=root+file;
+        let key=file.ToLower();
+        let size=Size(path);
+        total+=size;
+        if (size<1 || size>134217728 || total>268435456) { return Failure("missing or oversized file: "+file); }
+        if (file==model.moc) {
+            // Opaque existence/length check only. Do not open the model binary.
+        } else if (key.EndsWith(".png")) {
+            if (size>16777216 || pixels>=33554432) { return Failure("texture budget exceeded: "+file); }
+            let data=fs.read_byte_buf(path);
+            if (data.Len()!=size) { return Failure("changed texture: "+file); }
+            let remaining=33554432-pixels;
+            let image=png.Decode(data,remaining as int32);
+            if (!image.ok) { return Failure(file+": "+image.error); }
+            pixels+=image.width*image.height;
+            let tex=Json.Object();
+            Json.Put(tex,"path",Json.FromString(file));
+            Json.Put(tex,"width",Json.FromI64(image.width));
+            Json.Put(tex,"height",Json.FromI64(image.height));
+            Json.Push(textures,tex);
+        } else if (key.EndsWith(".json")) {
+            let raw=ReadText(path,size);
+            if (raw=="") { return Failure("empty, unreadable or oversized JSON: "+file); }
+            var sample=Ok();
+            if (key.EndsWith(".motion3.json")) { sample=Motion(raw,ms); }
+            else if (key.EndsWith(".exp3.json")) { sample=Expression(raw); }
+            else {
+                let aux=document.Read(raw);
+                if (aux.error!="") { return Failure(file+": "+aux.error); }
+                i+=1;
+                continue;
+            }
+            if (!Json.AsBool(Json.Get(sample,"ok"))) { return Failure(file+": "+Json.AsString(Json.Get(sample,"error"))); }
+            let encoded=Json.Stringify(sample);
+            sizeReport+=encoded.AsBytes().Len();
+            if (sizeReport>4194304) { return Failure("sample report exceeds 4 MiB"); }
+            samples.Set(file,encoded);
+        } else {
+            if (size>33554432) { return Failure("oversized audio: "+file); }
+            let sound=Audio(path,file,size);
+            if (!Json.AsBool(Json.Get(sound,"ok"))) { return Failure(file+": "+Json.AsString(Json.Get(sound,"error"))); }
+            Json.Push(audio,sound);
+        }
+        i+=1;
+    }
+    // Preserve declared groups and order, including repeated files in different
+    // groups, without loading or evaluating the same curve data twice.
+    sizeReport=0;
+    i=0;
+    while (i<model.motions.Len()+model.expressions.Len()) {
+        let motion=i<model.motions.Len();
+        var refIndex=i;
+        if (!motion) { refIndex-=model.motions.Len(); }
+        var file="";var name="";var sound="";
+        if (motion) {
+            let ref=model.motions.Get(refIndex);
+            file=ref.file;name=ref.name;sound=ref.sound;
+        } else {
+            let ref=model.expressions.Get(refIndex);
+            file=ref.file;name=ref.name;
+        }
+        let encoded=samples.Get(file);
+        sizeReport+=encoded.AsBytes().Len();
+        if (sizeReport>4194304) { return Failure("grouped sample report exceeds 4 MiB"); }
+        let row=Json.Parse(encoded);
+        Json.Put(row,"file",Json.FromString(file));
+        if (motion) {
+            Json.Put(row,"group",Json.FromString(name));
+            Json.Put(row,"sound",Json.FromString(sound));
+            Json.Push(motions,row);
+        } else {
+            Json.Put(row,"name",Json.FromString(name));
+            Json.Push(expressions,row);
+        }
+        i+=1;
+    }
+    let out=Ok();
+    Json.Put(out,"sampleMs",Json.FromI64(ms));
+    Json.Put(out,"core",Json.FromBool(false));
+    Json.Put(out,"moc",Json.FromString(model.moc));
+    Json.Put(out,"textures",textures);Json.Put(out,"audio",audio);
+    Json.Put(out,"motions",motions);Json.Put(out,"expressions",expressions);
+    Json.Put(out,"eyeBlink",Strings(model.eyeBlink));Json.Put(out,"lipSync",Strings(model.lipSync));
+    return out;
+}
+
+fn Run(args:List<string>)->json {
+    if (args.Len()!=2 && args.Len()!=4) { return Failure("expected a project asset and inspection mode"); }
+    let asset=args.Get(0);
+    if (!Allowed(asset)) { return Failure("expected assets/.../name.model3.json"); }
+    if (!Json.AsBool(Json.Get(Sys.FsSetRoot("."),"ok"))) { return Failure("project directory unavailable"); }
+    let marker="blackengine.project.json";
+    let project=document.Read(ReadText(marker,Size(marker)));
+    if (project.error!="" || project.Text(project.Field(0,"format"))!="blackengine.project/1") {
+        return Failure("invalid blackengine.project.json");
+    }
+    let raw=ReadText(asset,Size(asset));
+    if (raw=="") { return Failure("unreadable model declaration"); }
+    let digest=Crypto.Sha256(raw);
+    let model=live.ReadModel(raw);
+    if (!model.ok) { return Failure(model.error); }
+    var out=Ok();
+    if (args.Len()==4 && args.Get(1)=="--inspect") {
+        if (args.Get(2)!=digest) { return Failure("model changed after inventory approval"); }
+        let time=args.Get(3).AsBytes();
+        var ms:int64=0;
+        if (time.Len()==0 || time.Len()>8) { return Failure("invalid sample time"); }
+        var i:int32=0;
+        while (i<time.Len()) {
+            let c=time[i] as int64;
+            if (c<48 || c>57) { return Failure("invalid sample time"); }
+            ms=ms*10+c-48;
+            i+=1;
+        }
+        if (ms>86400000) { return Failure("sample time exceeds 86400000 ms"); }
+        let parts=asset.Split("/");
+        let leaf=parts.Get(parts.Len()-1);
+        out=Inspect(asset.Substr(0,asset.Len()-leaf.Len()),model,ms);
+        if (!Json.AsBool(Json.Get(out,"ok"))) { return out; }
+    } else if (args.Len()!=2 || args.Get(1)!="--inventory") { return Failure("invalid inspection mode"); }
+    Json.Put(out,"format",Json.FromString("be.live2d-inspect/1"));
+    Json.Put(out,"asset",Json.FromString(asset));
+    Json.Put(out,"modelSha256",Json.FromString(digest));
+    Json.Put(out,"files",Strings(model.files));
+    return out;
+}
+
+fn main() {
+    Io.Println(Json.Stringify(Run(os.args())));
+}

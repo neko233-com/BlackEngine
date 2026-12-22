@@ -48,7 +48,7 @@ try {
     }
     $log=$err.GetAwaiter().GetResult().Trim()
     $null=$copy.GetAwaiter().GetResult()
-    $w,$h=if ($Kind -eq 2) { 160,90 } else { 320,240 }
+    $w,$h=1920,1080
     $status="demo$($Kind)D keyboard=ok score=[1-9]\d* speed=$Speed stepX=\S+ palette=$Palette title=ok nearest=ok raster=$($w)x$h output=$($Width)x$Height "
     if ($proc.ExitCode -or $log -notmatch $status) { throw "Native probe failed ($($proc.ExitCode)): $log" }
     $tags=@('start','display','idle','move','pause','blur','action','restart','palette')

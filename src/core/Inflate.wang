@@ -2,6 +2,7 @@
 // no FFI. Supports stored blocks, fixed Huffman blocks and dynamic Huffman
 // blocks, bounded output. Pair of Deflate.wang (encoder).
 
+import "Deflate.wang" as deflate;
 @Version("1")
 
 pub class Inflated {
@@ -15,6 +16,79 @@ class BitReader {
     pos: int64;
     bit: int64;
     failed: bool;
+
+    fn ReadBit() -> int64 {
+        if (self.failed) { return 0; }
+        if (self.pos >= self.data.Len()) {
+            self.failed = true;
+            return 0;
+        }
+        let byte = self.data.Get(self.pos as int32);
+        var shift = self.bit;
+        var p: int64 = 1;
+        var i: int64 = 0;
+        while (i < shift) {
+            p = p * 2;
+            i += 1;
+        }
+        let bit = (byte / p) % 2;
+        self.bit = self.bit + 1;
+        if (self.bit >= 8) {
+            self.bit = 0;
+            self.pos = self.pos + 1;
+        }
+        return bit;
+    }
+
+    fn ReadBits(count: int64) -> int64 {
+        var v: int64 = 0;
+        var p: int64 = 1;
+        var i: int64 = 0;
+        while (i < count) {
+            let b = self.ReadBit();
+            v = v + b * p;
+            p = p * 2;
+            i += 1;
+        }
+        return v;
+    }
+
+    fn AlignByte() {
+        if (self.bit != 0) {
+            self.bit = 0;
+            self.pos = self.pos + 1;
+        }
+    }
+
+    fn DecodeSym(tree: HuffTree) -> int64 {
+        if (!tree.valid) {
+            self.failed = true;
+            return -1;
+        }
+        var code: int64 = 0;
+        var first: int64 = 0;
+        var index: int64 = 0;
+        var len: int64 = 1;
+        while (len <= tree.maxLen) {
+            let bit = self.ReadBit();
+            if (self.failed) { return -1; }
+            code = code * 2 + bit;
+            let count = tree.counts.Get(len as int32);
+            if (code - first < count) {
+                let idx = index + (code - first);
+                if (idx < 0 || idx >= tree.symbols.Len() as int64) {
+                    self.failed = true;
+                    return -1;
+                }
+                return tree.symbols.Get(idx as int32);
+            }
+            index = index + count;
+            first = (first + count) * 2;
+            len += 1;
+        }
+        self.failed = true;
+        return -1;
+    }
 }
 
 class HuffTree {
@@ -22,53 +96,6 @@ class HuffTree {
     symbols: List<int64>;
     maxLen: int64;
     valid: bool;
-}
-
-fn Fail(err: string, data: List<int64>) -> Inflated {
-    return new Inflated { ok: false, error: err, data: data };
-}
-
-fn ReadBit(r: BitReader) -> int64 {
-    if (r.failed) { return 0; }
-    if (r.pos >= r.data.Len()) {
-        r.failed = true;
-        return 0;
-    }
-    let byte = r.data.Get(r.pos as int32);
-    var shift = r.bit;
-    var p: int64 = 1;
-    var i: int64 = 0;
-    while (i < shift) {
-        p = p * 2;
-        i += 1;
-    }
-    let bit = (byte / p) % 2;
-    r.bit = r.bit + 1;
-    if (r.bit >= 8) {
-        r.bit = 0;
-        r.pos = r.pos + 1;
-    }
-    return bit;
-}
-
-fn ReadBits(r: BitReader, count: int64) -> int64 {
-    var v: int64 = 0;
-    var p: int64 = 1;
-    var i: int64 = 0;
-    while (i < count) {
-        let b = ReadBit(r);
-        v = v + b * p;
-        p = p * 2;
-        i += 1;
-    }
-    return v;
-}
-
-fn AlignByte(r: BitReader) {
-    if (r.bit != 0) {
-        r.bit = 0;
-        r.pos = r.pos + 1;
-    }
 }
 
 fn BuildTree(lengths: List<int64>) -> HuffTree {
@@ -118,36 +145,6 @@ fn BuildTree(lengths: List<int64>) -> HuffTree {
         len += 1;
     }
     return new HuffTree { counts: counts, symbols: symbols, maxLen: maxLen, valid: true };
-}
-
-fn DecodeSym(r: BitReader, tree: HuffTree) -> int64 {
-    if (!tree.valid) {
-        r.failed = true;
-        return -1;
-    }
-    var code: int64 = 0;
-    var first: int64 = 0;
-    var index: int64 = 0;
-    var len: int64 = 1;
-    while (len <= tree.maxLen) {
-        let bit = ReadBit(r);
-        if (r.failed) { return -1; }
-        code = code * 2 + bit;
-        let count = tree.counts.Get(len as int32);
-        if (code - first < count) {
-            let idx = index + (code - first);
-            if (idx < 0 || idx >= tree.symbols.Len() as int64) {
-                r.failed = true;
-                return -1;
-            }
-            return tree.symbols.Get(idx as int32);
-        }
-        index = index + count;
-        first = (first + count) * 2;
-        len += 1;
-    }
-    r.failed = true;
-    return -1;
 }
 
 fn LengthBase(sym: int64) -> int64 {
@@ -235,45 +232,45 @@ fn DistExtra(sym: int64) -> int64 {
     return 13;
 }
 
-// Decompresses a zlib (RFC 1950) stream. maxOutput bounds decoded bytes.
+// Decompresses exactly one zlib (RFC 1950) stream. maxOutput bounds decoded bytes.
 pub fn ZlibDecompress(data: List<int64>, maxOutput: int64) -> Inflated {
-    var out: List<int64> = List.New();
+    let result = new Inflated { ok: false, error: "", data: List.New() };
     if (data.Len() < 6) {
-        return Fail("too_short", out);
+        result.error = "too_short"; return result;
     }
     let cmf = data.Get(0);
     let flg = data.Get(1);
     if (cmf % 16 != 8) {
-        return Fail("bad_method", out);
+        result.error = "bad_method"; return result;
     }
     if ((cmf * 256 + flg) % 31 != 0) {
-        return Fail("bad_header", out);
+        result.error = "bad_header"; return result;
     }
     if ((flg / 32) % 2 == 1) {
-        return Fail("preset_dictionary", out);
+        result.error = "preset_dictionary"; return result;
     }
     let r = new BitReader { data: data, pos: 2, bit: 0, failed: false };
     var final = false;
     while (!final) {
-        if (r.failed) { return Fail("truncated", out); }
-        final = ReadBit(r) == 1;
-        let btype = ReadBits(r, 2);
+        if (r.failed) { result.error = "truncated"; return result; }
+        final = r.ReadBit() == 1;
+        let btype = r.ReadBits(2);
         if (btype == 0) {
-            AlignByte(r);
-            if (r.pos + 4 > data.Len()) { return Fail("truncated_stored", out); }
+            r.AlignByte();
+            if (r.pos + 4 > data.Len()) { result.error = "truncated_stored"; return result; }
             let lo = data.Get(r.pos as int32);
             let hi = data.Get((r.pos + 1) as int32);
             let len = lo + hi * 256;
             let nlo = data.Get((r.pos + 2) as int32);
             let nhi = data.Get((r.pos + 3) as int32);
             let nlen = nlo + nhi * 256;
-            if (len + nlen != 65535) { return Fail("bad_stored_length", out); }
+            if (len + nlen != 65535) { result.error = "bad_stored_length"; return result; }
             r.pos = r.pos + 4;
-            if (r.pos + len > data.Len()) { return Fail("truncated_stored", out); }
-            if ((out.Len() as int64) + len > maxOutput) { return Fail("limit", out); }
+            if (r.pos + len > data.Len()) { result.error = "truncated_stored"; return result; }
+            if ((result.data.Len() as int64) + len > maxOutput) { result.error = "limit"; return result; }
             var i: int64 = 0;
             while (i < len) {
-                out.Push(data.Get((r.pos + i) as int32));
+                result.data.Push(data.Get((r.pos + i) as int32));
                 i += 1;
             }
             r.pos = r.pos + len;
@@ -299,11 +296,11 @@ pub fn ZlibDecompress(data: List<int64>, maxOutput: int64) -> Inflated {
                 litTree = BuildTree(litLens);
                 distTree = BuildTree(distLens);
             } else {
-                let hlit = ReadBits(r, 5) + 257;
-                let hdist = ReadBits(r, 5) + 1;
-                let hclen = ReadBits(r, 4) + 4;
-                if (r.failed) { return Fail("truncated_header", out); }
-                if (hlit > 286 || hdist > 30) { return Fail("bad_counts", out); }
+                let hlit = r.ReadBits(5) + 257;
+                let hdist = r.ReadBits(5) + 1;
+                let hclen = r.ReadBits(4) + 4;
+                if (r.failed) { result.error = "truncated_header"; return result; }
+                if (hlit > 286 || hdist > 30) { result.error = "bad_counts"; return result; }
                 var order: List<int64> = List.New();
                 order.Push(16); order.Push(17); order.Push(18); order.Push(0);
                 order.Push(8); order.Push(7); order.Push(9); order.Push(6);
@@ -318,46 +315,46 @@ pub fn ZlibDecompress(data: List<int64>, maxOutput: int64) -> Inflated {
                 }
                 var k: int64 = 0;
                 while (k < hclen) {
-                    let v = ReadBits(r, 3);
+                    let v = r.ReadBits(3);
                     clLens.Set(order.Get(k as int32) as int32, v);
                     k += 1;
                 }
                 let clTree = BuildTree(clLens);
-                if (!clTree.valid) { return Fail("bad_cl_tree", out); }
+                if (!clTree.valid) { result.error = "bad_cl_tree"; return result; }
                 var lens: List<int64> = List.New();
                 let total = hlit + hdist;
                 while ((lens.Len() as int64) < total) {
-                    let sym = DecodeSym(r, clTree);
-                    if (r.failed || sym < 0) { return Fail("bad_code_lengths", out); }
+                    let sym = r.DecodeSym(clTree);
+                    if (r.failed || sym < 0) { result.error = "bad_code_lengths"; return result; }
                     if (sym <= 15) {
                         lens.Push(sym);
                     } else if (sym == 16) {
-                        if (lens.Len() == 0) { return Fail("bad_repeat", out); }
+                        if (lens.Len() == 0) { result.error = "bad_repeat"; return result; }
                         let prev = lens.Get(lens.Len() - 1);
-                        let rep = ReadBits(r, 2) + 3;
+                        let rep = r.ReadBits(2) + 3;
                         var j: int64 = 0;
                         while (j < rep) {
                             lens.Push(prev);
                             j += 1;
                         }
                     } else if (sym == 17) {
-                        let rep = ReadBits(r, 3) + 3;
+                        let rep = r.ReadBits(3) + 3;
                         var j2: int64 = 0;
                         while (j2 < rep) {
                             lens.Push(0);
                             j2 += 1;
                         }
                     } else {
-                        let rep2 = ReadBits(r, 7) + 11;
+                        let rep2 = r.ReadBits(7) + 11;
                         var j3: int64 = 0;
                         while (j3 < rep2) {
                             lens.Push(0);
                             j3 += 1;
                         }
                     }
-                    if ((lens.Len() as int64) > total) { return Fail("code_length_overflow", out); }
+                    if ((lens.Len() as int64) > total) { result.error = "code_length_overflow"; return result; }
                 }
-                if (r.failed) { return Fail("truncated_codes", out); }
+                if (r.failed) { result.error = "truncated_codes"; return result; }
                 var litLens2: List<int64> = List.New();
                 var di: int64 = 0;
                 while (di < hlit) {
@@ -372,41 +369,57 @@ pub fn ZlibDecompress(data: List<int64>, maxOutput: int64) -> Inflated {
                 }
                 litTree = BuildTree(litLens2);
                 distTree = BuildTree(distLens2);
-                if (!litTree.valid) { return Fail("bad_lit_tree", out); }
+                if (!litTree.valid) { result.error = "bad_lit_tree"; return result; }
                 // A single-distance-code stream may have zero lengths (no matches).
             }
             while (true) {
-                let sym = DecodeSym(r, litTree);
-                if (r.failed || sym < 0) { return Fail("bad_symbol", out); }
+                let sym = r.DecodeSym(litTree);
+                if (r.failed || sym < 0) { result.error = "bad_symbol"; return result; }
                 if (sym < 256) {
-                    if ((out.Len() as int64) >= maxOutput) { return Fail("limit", out); }
-                    out.Push(sym);
+                    if ((result.data.Len() as int64) >= maxOutput) { result.error = "limit"; return result; }
+                    result.data.Push(sym);
                 } else if (sym == 256) {
                     break;
                 } else {
-                    if (sym > 285) { return Fail("bad_length_symbol", out); }
-                    let length = LengthBase(sym) + ReadBits(r, LengthExtra(sym));
-                    let dsym = DecodeSym(r, distTree);
-                    if (r.failed || dsym < 0 || dsym > 29) { return Fail("bad_distance_symbol", out); }
-                    let dist = DistBase(dsym) + ReadBits(r, DistExtra(dsym));
-                    if (r.failed) { return Fail("truncated_match", out); }
-                    if (dist <= 0 || dist > (out.Len() as int64)) { return Fail("bad_distance", out); }
-                    if ((out.Len() as int64) + length > maxOutput) { return Fail("limit", out); }
+                    if (sym > 285) { result.error = "bad_length_symbol"; return result; }
+                    let length = LengthBase(sym) + r.ReadBits(LengthExtra(sym));
+                    let dsym = r.DecodeSym(distTree);
+                    if (r.failed || dsym < 0 || dsym > 29) { result.error = "bad_distance_symbol"; return result; }
+                    let dist = DistBase(dsym) + r.ReadBits(DistExtra(dsym));
+                    if (r.failed) { result.error = "truncated_match"; return result; }
+                    if (dist <= 0 || dist > (result.data.Len() as int64)) { result.error = "bad_distance"; return result; }
+                    if ((result.data.Len() as int64) + length > maxOutput) { result.error = "limit"; return result; }
                     var m: int64 = 0;
                     while (m < length) {
-                        let src = (out.Len() as int64) - dist;
-                        out.Push(out.Get(src as int32));
+                        let src = (result.data.Len() as int64) - dist;
+                        result.data.Push(result.data.Get(src as int32));
                         m += 1;
                     }
                 }
             }
         } else {
-            return Fail("bad_block_type", out);
+            result.error = "bad_block_type"; return result;
         }
     }
-    // Trailing Adler32 (4 bytes after byte-aligned stream end; ignore exact
-    // padding bits already aligned by bit reader? zlib trailer is byte aligned
-    // after final block; we verify only presence).
-    return new Inflated { ok: true, error: "", data: out };
+    // The trailer starts at the first complete byte after the final block.
+    // Taking the last four bytes alone would allow a gap before the checksum.
+    r.AlignByte();
+    let remaining = (data.Len() as int64) - r.pos;
+    if (remaining < 4) { result.error = "truncated_adler"; return result; }
+    if (remaining > 4) { result.error = "trailing_deflate"; return result; }
+    var expected: int64 = 0;
+    var pos = r.pos;
+    while (pos < data.Len()) {
+        let byte = data.Get(pos as int32);
+        if (byte < 0 || byte > 255) { result.error = "adler_mismatch"; return result; }
+        expected = expected * 256 + byte;
+        pos += 1;
+    }
+    if (deflate.Adler32(result.data) != expected) {
+        result.error = "adler_mismatch";
+        return result;
+    }
+    result.ok = true;
+    return result;
 }
 

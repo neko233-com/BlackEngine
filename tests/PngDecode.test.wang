@@ -1,0 +1,286 @@
+import "../src/core/PngDecode.wang" as png;
+import "../packages/asset-library/src/Gzip.wang" as zip;
+import binary;
+import checksum;
+@Version("1")
+
+fn Refused(input: bytes,limit: int32,reason: string) {
+    let result=png.Decode(input,limit);
+    Assert(!result.ok && result.width==0 && result.height==0 && result.data.Len()==0);
+    AssertEq(result.error,reason);
+}
+
+fn Repair(data: bytes,at: int32) {
+    let length=binary.read_be(data,at,4) as int32;
+    let crc=checksum.new_crc32();
+    Assert(crc.write_window(data,at+4,length+4));
+    binary.write_be(data,at+8+length,4,crc.sum());
+}
+
+fn Chunk(tag: bytes,body: bytes) -> bytes {
+    let data=Bytes.New(12+body.Len());
+    binary.write_be(data,0,4,body.Len());
+    Assert(binary.copy(data,4,tag,0,4));
+    Assert(binary.copy(data,8,body,0,body.Len()));
+    Repair(data,0);
+    return data;
+}
+
+fn Join(a: bytes,b: bytes) -> bytes {
+    let data=Bytes.New(a.Len()+b.Len());
+    Assert(binary.copy(data,0,a,0,a.Len()));
+    Assert(binary.copy(data,a.Len(),b,0,b.Len()));
+    return data;
+}
+
+fn Stored(raw: bytes) -> bytes {
+    let data=Bytes.New(11+raw.Len());
+    data[0]=120; data[1]=1; data[2]=1;
+    binary.write_le(data,3,2,raw.Len());
+    binary.write_le(data,5,2,65535-raw.Len());
+    Assert(binary.copy(data,7,raw,0,raw.Len()));
+    binary.write_be(data,7+raw.Len(),4,checksum.adler32(raw));
+    return data;
+}
+
+fn File(width: int64,height: int64,color: int32,body: bytes) -> bytes {
+    let header=Bytes.New(13);
+    binary.write_be(header,0,4,width);
+    binary.write_be(header,4,4,height);
+    header[8]=8;
+    header[9]=color;
+    let start=Join(Crypto.HexDecodeBytes("89504e470d0a1a0a"),Chunk(b"IHDR",header));
+    return Join(Join(start,body),Chunk(b"IEND",Bytes.New(0)));
+}
+
+fn Rgb() -> bytes {
+    // Two pixels per row. Sub wraps red, Up adds a negative green delta.
+    return Chunk(b"IDAT",Stored(Crypto.HexDecodeBytes("01fa05070afe010201ff0304fe04")));
+}
+
+@Test
+fn BufferedZlibWindowObeysDistanceAndGuards(){
+    let work=zip.NewBuffer();
+    let input=Crypto.HexDecodeBytes("789c6315905633b4710f8a1d65000075d432b9");
+    let first=zip.DecodeZlibBuffered(input,0,input.Len(),267,0,19,work);
+    Assert(first.ok && first.data.Len()==286 && work.allocations==1);
+    for i in 0..19 { Assert(first.data[i]==0); }
+    for i in 0..267 { Assert(first.data[i+19]==(i%9)*11+5); }
+    let stored=Stored(b"ABCDEFGH");
+    let short=zip.DecodeZlibBuffered(stored,0,stored.Len(),8,2,24,work);
+    Assert(short.ok && work.allocations==1 && short.tail==b"GH");
+    AssertEq(short.data.Slice(24,30),b"ABCDEF");
+    AssertEq(short.data[23],49);AssertEq(short.data[30],27);
+    // A fixed-code length 3 / distance 1 before any literal. Padding and
+    // data from the previous decode must never become DEFLATE history.
+    let early=Crypto.HexDecodeBytes("780103020000000001");
+    AssertEq(zip.DecodeZlibBuffered(early,0,early.Len(),3,0,128,work).error,"invalid_distance");
+    Assert(!zip.DecodeZlibBuffered(input,0,input.Len(),267,0,-1,work).ok);
+    Assert(!zip.DecodeZlibBuffered(input,0,input.Len(),267,0,2147483647,work).ok);
+    Assert(!zip.DecodeZlibBuffered(input,0,input.Len(),266,1,1,work).ok);
+    Assert(work.allocations==1 && work.allocatedBytes==286);
+}
+
+@Test
+fn ReuseLargerPlaneForSmallRgbAndRgba(){
+    let decoder=png.NewDecoder();
+    let a=File(2,2,2,Rgb());
+    let eager=png.Decode(a,4);
+    let first=decoder.Decode(a,4);
+    Assert(first.ok && first.data.Len()==16 && first.data==eager.data);
+    let b=File(1,2,6,Chunk(b"IDAT",Stored(Crypto.HexDecodeBytes("00ff000001000000ff02"))));
+    let next=decoder.Decode(b,2);
+    Assert(next.ok && next.width==1 && next.height==2);
+    AssertEq(Crypto.HexEncode(next.data.Slice(0,8)),"ff0000010000ff02");
+    Assert(first.data[0]==255 && eager.data[0]==250);
+    let c=File(1,2,2,Chunk(b"IDAT",Stored(Crypto.HexDecodeBytes("0001020302040506"))));
+    let small=decoder.Decode(c,2);
+    Assert(small.ok && small.width==1 && small.height==2);
+    AssertEq(Crypto.HexEncode(small.data.Slice(0,8)),"010203ff050709ff");
+    Assert(!decoder.Decode(a,3).ok);
+    Assert(decoder.Decode(a,4).data==eager.data && decoder.work.allocations==1);
+}
+
+@Test
+fn SplitZlibBoundariesAndFailure() {
+    // One nine-byte literal period and an overlapping 258-byte match.
+    let input=Crypto.HexDecodeBytes("789c6315905633b4710f8a1d65000075d432b9");
+    let tails: List<int32> = [0,1,8,9,10,33,257,258,259,266,267];
+    for i in 0..tails.Len() {
+        let n=tails.Get(i);
+        let result=zip.DecodeZlibSplit(input,0,input.Len(),267,n);
+        Assert(result.ok && result.data.Len()==267-n && result.tail.Len()==n);
+        let combined=Join(result.data,result.tail);
+        for k in 0..267 { AssertEq(combined[k] as int32,(k%9)*11+5); }
+    }
+    AssertEq(zip.DecodeZlibSplit(input,0,input.Len(),267,268).error,"split_limit");
+    AssertEq(zip.DecodeZlibSplit(input,0,input.Len(),267,-1).error,"split_limit");
+    AssertEq(zip.DecodeZlibSplit(input,0,input.Len(),8192,4097).error,"split_limit");
+    AssertEq(zip.DecodeZlibSplit(input,0,input.Len(),266,1).error,"size_mismatch");
+    input[input.Len()-1]=0;
+    let bad=zip.DecodeZlibSplit(input,0,input.Len(),267,33);
+    Assert(!bad.ok && bad.error=="adler_mismatch" && bad.data.Len()==0 && bad.tail.Len()==0);
+}
+
+@Test
+fn RgbaSplitAllFilterPhases() {
+    // At width one a five-byte row lands at every possible split phase.
+    // Constant pixels make the nonzero deltas independent of the decoder.
+    for height in 1..17 {
+        let h=height as int32;
+        let raw=Bytes.New(5*h);
+        let expected=Bytes.New(4*h);
+        for y in 0..h {
+            let filter=(y+h)%5;
+            raw[y*5]=filter;
+            for c in 0..4 {
+                let pixel=(c+1)*41;
+                var above: int32=0;
+                if (y>0 && filter>=2) { above=pixel; }
+                if (filter==3) { above/=2; }
+                raw[y*5+c+1]=pixel-above;
+                expected[y*4+c]=pixel;
+            }
+        }
+        let original=File(1,h,6,Chunk(b"IDAT",Stored(raw)));
+        let before=checksum.crc32(original);
+        let decoded=png.Decode(original,h);
+        Assert(decoded.ok);
+        AssertEq(decoded.data,expected);
+        AssertEq(checksum.crc32(original),before);
+    }
+}
+
+@Test
+fn SplitDynamicAfterStoredPrefix() {
+    // The first block stores three bytes. A dynamic block produces one A
+    // and an overlapping distance-one match of length 258. Exercise a
+    // boundary in the stored block, at EOB, and in the dynamic match.
+    let z=Crypto.HexDecodeBytes("789c000300fcff000000edc081000000008020b6fca516390b00000000");
+    let raw=Bytes.New(262);
+    for i in 3..262 { raw[i]=65; }
+    binary.write_be(z,z.Len()-4,4,checksum.adler32(raw));
+    let tails: List<int32> = [1,17,258,259,260,262];
+    for j in 0..tails.Len() {
+        let n=tails.Get(j);
+        let result=zip.DecodeZlibSplit(z,0,z.Len(),262,n);
+        Assert(result.ok && result.data.Len()==262-n && result.tail.Len()==n);
+        AssertEq(Join(result.data,result.tail),raw);
+    }
+}
+
+@Test
+fn RgbAveragePaethAndRgbaRawRows() {
+    let raw=Crypto.HexDecodeBytes("00020406080a0c0300000000000004020406000000");
+    let rgb=png.Decode(File(2,3,2,Chunk(b"IDAT",Stored(raw))),6);
+    Assert(rgb.ok);
+    AssertEq(Crypto.HexEncode(rgb.data),"020406ff080a0cff010203ff040607ff030609ff040609ff");
+    let rows=Crypto.HexDecodeBytes("00000102030405060708090a0b0c0d0e0f00101112131415161718191a1b1c1d1e1f");
+    let rgba=png.Decode(File(4,2,6,Chunk(b"IDAT",Stored(rows))),8);
+    Assert(rgba.ok);
+    AssertEq(Crypto.HexEncode(rgba.data),"000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f");
+}
+
+@Test
+fn RgbOpaqueAndTransparentKey() {
+    let body=Rgb();
+    let image=png.Decode(File(2,2,2,body),4);
+    Assert(image.ok && image.error=="" && image.width==2 && image.height==2);
+    AssertEq(Crypto.HexEncode(image.data),"fa0507ff040308fffb040aff08010cff");
+    let key=Chunk(b"tRNS",Crypto.HexDecodeBytes("000400030008"));
+    let prefix=Join(Chunk(b"PLTE",b"rgb"),key);
+    let transparent=png.Decode(File(2,2,2,Join(prefix,body)),4);
+    Assert(transparent.ok);
+    AssertEq(Crypto.HexEncode(transparent.data),"fa0507ff04030800fb040aff08010cff");
+    Refused(File(2,2,6,Join(key,body)),4,"png_trns");
+    Refused(File(2,2,2,Join(body,key)),4,"png_trns");
+}
+
+@Test
+fn RgbaFixedSplitAndAllFilters() {
+    // Independent fixed-Huffman stream from Wang's PNG conformance vectors.
+    // Four IDATs split the zlib header and trailer. Five filters repeat 4x.
+    let input=Crypto.HexDecodeBytes("89504e470d0a1a0a0000000d4948445200000002000000140806000000a739eca200000001494441547876e684e60000000949444154da63f8c5f88c8155eba7e1d75c0000002f49444154c47f469688939c37569aff64fa7d79e2f71b6f44ff32376ebef17fb9da9bff2c3e51bf184f06f8fe67181c8a01f0c6c8dde0f700000002494441545ed5ae7aeb3b0000000049454e44ae426082");
+    let before=checksum.crc32(input);
+    let image=png.Decode(input,40);
+    Assert(image.ok && image.width==2 && image.height==20 && image.data.Len()==160);
+    var i: int32=0;
+    while (i<4) {
+        AssertEq(Crypto.HexEncode(image.data.Slice(i*40,i*40+40)),
+            "fa01e600052ac8ff0458c909dc010002ff2b5a00b4ed15ff00c805ff0100f9fe4c22ff0015504cff");
+        i+=1;
+    }
+    AssertEq(checksum.crc32(input),before);
+}
+
+@Test
+fn RgbMixedStoredAndDynamic() {
+    // A non-final stored prefix (filter + two channels), then a dynamic
+    // literal 'A' and an overlapping distance-one match of 258 bytes.
+    let z=Crypto.HexDecodeBytes("789c000300fcff000000edc081000000008020b6fca516390b00000000");
+    let raw=Bytes.New(262);
+    var i: int32=3;
+    while (i<262) { raw[i]=65; i+=1; }
+    binary.write_be(z,z.Len()-4,4,checksum.adler32(raw));
+    let image=png.Decode(File(87,1,2,Chunk(b"IDAT",z)),87);
+    Assert(image.ok && image.data.Len()==348);
+    i=0;
+    while (i<348) {
+        if (i<2) { AssertEq(image.data[i],0); }
+        else if (i%4==3) { AssertEq(image.data[i],255); }
+        else { AssertEq(image.data[i],65); }
+        i+=1;
+    }
+}
+
+@Test
+fn RefuseInvalidDimensionsAndStreams() {
+    let data=Rgb();
+    let valid=File(2,2,2,data);
+    Refused(valid,3,"png_pixel_limit");
+    Refused(valid,-1,"png_pixel_limit");
+    Refused(File(0,2,2,data),4,"png_pixel_limit");
+    Refused(File(4097,1,2,data),2147483647,"png_pixel_limit");
+    Refused(File(1,4097,2,data),2147483647,"png_pixel_limit");
+    Refused(File(4294967295,4294967295,2,data),2147483647,"png_pixel_limit");
+    Refused(File(4096,4096,2,data),16777215,"png_pixel_limit");
+    Refused(File(2,2,3,data),4,"png_format");
+    valid[28]=1; Repair(valid,8);
+    Refused(valid,4,"png_format");
+    Refused(File(2,1,2,data),4,"png_zlib_size_mismatch");
+    Refused(File(2,3,2,data),6,"png_zlib_size_mismatch");
+    Refused(File(1,1,2,Chunk(b"IDAT",Bytes.New(65545))),1,"png_idat_limit");
+    let bad=Stored(Crypto.HexDecodeBytes("000102030405060708050908070605040302"));
+    Refused(File(2,2,6,Chunk(b"IDAT",bad)),4,"png_filter");
+    bad[bad.Len()-1]=0;
+    Refused(File(2,2,6,Chunk(b"IDAT",bad)),4,"png_zlib_adler_mismatch");
+}
+
+@Test
+fn RejectCorruptChunksBeforeInflate() {
+    let data=Rgb();
+    let valid=File(2,2,2,data);
+    Refused(valid.Slice(0,31),4,"png_signature");
+    Refused(valid.Slice(0,valid.Len()-1),4,"png_iend");
+    Refused(Join(valid,b"x"),4,"png_iend");
+    Refused(File(2,2,2,Bytes.New(0)),4,"png_idat");
+    Refused(File(2,2,2,Join(valid.Slice(8,33),data)),4,"png_ihdr");
+    Refused(File(2,2,2,Join(Chunk(b"ABCD",b""),data)),4,"png_critical_chunk");
+    Refused(File(2,2,2,Join(Chunk(b"abcd",b""),data)),4,"png_chunk_type");
+    let optional=Chunk(b"abCd",b"x");
+    Assert(png.Decode(File(2,2,2,Join(optional,data)),4).ok);
+    Refused(File(2,2,2,Join(data,Join(optional,data))),4,"png_idat_order");
+    Refused(File(2,2,2,Join(data,Chunk(b"PLTE",b"rgb"))),4,"png_plte");
+    optional[8]=0;
+    Refused(File(2,2,2,Join(optional,data)),4,"png_crc");
+    let brokenEnd=File(2,2,2,data);
+    brokenEnd[brokenEnd.Len()-1]=0;
+    Refused(brokenEnd,4,"png_crc");
+    let brokenData=File(2,2,2,data);
+    brokenData[43]=0;
+    Refused(brokenData,4,"png_crc");
+    binary.write_be(brokenData,33,4,4294967295);
+    Refused(brokenData,4,"png_chunk_size");
+    valid[29]=(1+(valid[29] as int32))%256;
+    Refused(valid,4,"png_crc");
+}

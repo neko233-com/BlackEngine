@@ -183,70 +183,89 @@ fn Successors(ins: codeunit.Instruction, pc: int64, n: int64) -> List<int64> {
     return out;
 }
 
-fn Enqueue(queue: List<int64>, queued: List<bool>, pc: int64) {
-    if (!queued.Get(pc as int32)) {
-        queued.Set(pc as int32, true);
-        queue.Push(pc);
-    }
-}
+// Each fixed-point pass owns its queue and its incoming register rows.
+class Worklist {
+    queue: List<int64>;
+    queued: List<bool>;
+    ready: List<bool>;
+    in_types: List<List<int64>>;
+    assigned: List<List<bool>>;
 
-// Merge `src` into `in_types[succ]`. Returns 1 when changed, 0 when stable,
-// -1 on a concrete type conflict.
-fn MergeTypes(in_types: List<List<int64>>, ready: List<bool>, queued: List<bool>, queue: List<int64>, succ: int64, src: List<int64>) -> int64 {
-    if (!ready.Get(succ as int32)) {
-        ready.Set(succ as int32, true);
-        in_types.Set(succ as int32, CloneTypes(src));
-        Enqueue(queue, queued, succ);
-        return 1;
+    fn Enqueue(pc: int64) {
+        if (!self.queued.Get(pc as int32)) {
+            self.queued.Set(pc as int32, true);
+            self.queue.Push(pc);
+        }
     }
-    let dest = in_types.Get(succ as int32);
-    var changed: bool = false;
-    var i: int64 = 0;
-    while (i < dest.Len()) {
-        let a = dest.Get(i as int32);
-        let b = src.Get(i as int32);
-        if (b != T_UNINIT) {
-            if (a == T_UNINIT) {
-                dest.Set(i as int32, b);
-                changed = true;
-            } else if (a != b) {
-                if (a == T_ANY || b == T_ANY) {
-                    if (a != T_ANY) { dest.Set(i as int32, T_ANY); changed = true; }
-                } else {
-                    return -1;
+
+    // Merge `src` into `in_types[succ]`. Returns 1 when changed, 0 when stable,
+    // -1 on a concrete type conflict.
+    fn MergeTypes(succ: int64, src: List<int64>) -> int64 {
+        if (!self.ready.Get(succ as int32)) {
+            self.ready.Set(succ as int32, true);
+            self.in_types.Set(succ as int32, CloneTypes(src));
+            self.Enqueue(succ);
+            return 1;
+        }
+        let dest = self.in_types.Get(succ as int32);
+        var changed: bool = false;
+        var i: int64 = 0;
+        while (i < dest.Len()) {
+            let a = dest.Get(i as int32);
+            let b = src.Get(i as int32);
+            if (b != T_UNINIT) {
+                if (a == T_UNINIT) {
+                    dest.Set(i as int32, b);
+                    changed = true;
+                } else if (a != b) {
+                    if (a == T_ANY || b == T_ANY) {
+                        if (a != T_ANY) { dest.Set(i as int32, T_ANY); changed = true; }
+                    } else {
+                        return -1;
+                    }
                 }
             }
+            i += 1;
         }
-        i += 1;
+        if (changed) { self.Enqueue(succ); }
+        return 0;
     }
-    if (changed) { Enqueue(queue, queued, succ); }
-    return 0;
-}
 
-// Merge definite-assignment `src` into `assigned[succ]` with AND semantics.
-fn MergeAssigned(assigned: List<List<bool>>, ready: List<bool>, queued: List<bool>, queue: List<int64>, succ: int64, src: List<bool>) -> bool {
-    if (!ready.Get(succ as int32)) {
-        ready.Set(succ as int32, true);
-        assigned.Set(succ as int32, CloneBools(src));
-        Enqueue(queue, queued, succ);
+    // Merge definite-assignment `src` into `assigned[succ]` with AND semantics.
+    fn MergeAssigned(succ: int64, src: List<bool>) -> bool {
+        if (!self.ready.Get(succ as int32)) {
+            self.ready.Set(succ as int32, true);
+            self.assigned.Set(succ as int32, CloneBools(src));
+            self.Enqueue(succ);
+            return true;
+        }
+        let dest = self.assigned.Get(succ as int32);
+        var changed: bool = false;
+        var i: int64 = 0;
+        while (i < dest.Len()) {
+            if (dest.Get(i as int32) && !src.Get(i as int32)) {
+                dest.Set(i as int32, false);
+                changed = true;
+            }
+            i += 1;
+        }
+        if (changed) { self.Enqueue(succ); }
         return true;
     }
-    let dest = assigned.Get(succ as int32);
-    var changed: bool = false;
-    var i: int64 = 0;
-    while (i < dest.Len()) {
-        if (dest.Get(i as int32) && !src.Get(i as int32)) {
-            dest.Set(i as int32, false);
-            changed = true;
-        }
-        i += 1;
+}
+
+// An instruction can define at most one register. Reuse this result across PCs.
+class TypeWrite {
+    defined: bool;
+    tag: int64;
+    fn Set(tag: int64) {
+        self.tag = tag;
+        self.defined = true;
     }
-    if (changed) { Enqueue(queue, queued, succ); }
-    return true;
 }
 
 // Apply one instruction to the type lattice; writes result into `out`.
-fn ApplyTypes(unit: codeunit.CodeUnit, mc: codeunit.MethodCode, state: List<int64>, out: List<int64>, ins: codeunit.Instruction) -> string {
+fn ApplyTypes(unit: codeunit.CodeUnit, mc: codeunit.MethodCode, state: List<int64>, out: TypeWrite, ins: codeunit.Instruction) -> string {
     let a = ins.a;
     let b = ins.b;
     let c = ins.c;
@@ -257,78 +276,78 @@ fn ApplyTypes(unit: codeunit.CodeUnit, mc: codeunit.MethodCode, state: List<int6
     if (ins.op == codeunit.OP_MOV) {
         e = ReadKnownErr(state, b);
         if (e != "") { return e; }
-        out.Set(a as int32, state.Get(b as int32));
+        out.Set(state.Get(b as int32));
         return "";
     }
     if (ins.op == codeunit.OP_CONST32) {
-        out.Set(a as int32, codeunit.REG_I32);
+        out.Set(codeunit.REG_I32);
         return "";
     }
     if (ins.op == codeunit.OP_CONST64) {
         if (ins.imm < 0 || ins.imm >= mc.pool.Len()) { return "pool index out of range"; }
-        if (mc.pool.Get(ins.imm as int32).tag == 1) { out.Set(a as int32, codeunit.REG_F64); }
-        else { out.Set(a as int32, codeunit.REG_I64); }
+        if (mc.pool.Get(ins.imm as int32).tag == 1) { out.Set(codeunit.REG_F64); }
+        else { out.Set(codeunit.REG_I64); }
         return "";
     }
     if (ins.op >= codeunit.OP_ADD_I32 && ins.op <= codeunit.OP_DIV_I32 || ins.op == codeunit.OP_MOD_I32) {
         e = ReadErr(state, b, codeunit.REG_I32); if (e != "") { return e; }
         e = ReadErr(state, c, codeunit.REG_I32); if (e != "") { return e; }
-        out.Set(a as int32, codeunit.REG_I32);
+        out.Set(codeunit.REG_I32);
         return "";
     }
     if ((ins.op >= codeunit.OP_ADD_I64 && ins.op <= codeunit.OP_DIV_I64) || ins.op == codeunit.OP_MOD_I64 || ins.op == codeunit.OP_AND_I64 || ins.op == codeunit.OP_OR_I64) {
         e = ReadErr(state, b, codeunit.REG_I64); if (e != "") { return e; }
         e = ReadErr(state, c, codeunit.REG_I64); if (e != "") { return e; }
-        out.Set(a as int32, codeunit.REG_I64);
+        out.Set(codeunit.REG_I64);
         return "";
     }
     if (ins.op >= codeunit.OP_ADD_F64 && ins.op <= codeunit.OP_DIV_F64) {
         e = ReadErr(state, b, codeunit.REG_F64); if (e != "") { return e; }
         e = ReadErr(state, c, codeunit.REG_F64); if (e != "") { return e; }
-        out.Set(a as int32, codeunit.REG_F64);
+        out.Set(codeunit.REG_F64);
         return "";
     }
     if (ins.op == codeunit.OP_EQ_I64 || ins.op == codeunit.OP_NE_I64 || ins.op == codeunit.OP_LT_I64 || ins.op == codeunit.OP_LE_I64 || ins.op == codeunit.OP_GT_I64 || ins.op == codeunit.OP_GE_I64) {
         e = ReadErr(state, b, codeunit.REG_I64); if (e != "") { return e; }
         e = ReadErr(state, c, codeunit.REG_I64); if (e != "") { return e; }
-        out.Set(a as int32, codeunit.REG_I64);
+        out.Set(codeunit.REG_I64);
         return "";
     }
     if (ins.op == codeunit.OP_EQ_I32 || ins.op == codeunit.OP_NE_I32 || ins.op == codeunit.OP_LT_I32 || ins.op == codeunit.OP_LE_I32 || ins.op == codeunit.OP_GT_I32 || ins.op == codeunit.OP_GE_I32) {
         e = ReadErr(state, b, codeunit.REG_I32); if (e != "") { return e; }
         e = ReadErr(state, c, codeunit.REG_I32); if (e != "") { return e; }
         // Comparisons produce an i64 0/1 result (Rust RegType::I64).
-        out.Set(a as int32, codeunit.REG_I64);
+        out.Set(codeunit.REG_I64);
         return "";
     }
     if (ins.op == codeunit.OP_NEG_I32 || ins.op == codeunit.OP_WRAP_I32) {
         e = ReadErr(state, b, codeunit.REG_I32); if (e != "") { return e; }
-        out.Set(a as int32, codeunit.REG_I32);
+        out.Set(codeunit.REG_I32);
         return "";
     }
     if (ins.op == codeunit.OP_INC_I32) {
         e = ReadErr(state, a, codeunit.REG_I32); if (e != "") { return e; }
-        out.Set(a as int32, codeunit.REG_I32);
+        out.Set(codeunit.REG_I32);
         return "";
     }
     if (ins.op == codeunit.OP_TRUNC_I64_TO_I32) {
         e = ReadErr(state, b, codeunit.REG_I64); if (e != "") { return e; }
-        out.Set(a as int32, codeunit.REG_I32);
+        out.Set(codeunit.REG_I32);
         return "";
     }
     if (ins.op == codeunit.OP_WIDEN_I32_TO_I64) {
         e = ReadErr(state, b, codeunit.REG_I32); if (e != "") { return e; }
-        out.Set(a as int32, codeunit.REG_I64);
+        out.Set(codeunit.REG_I64);
         return "";
     }
     if (ins.op == codeunit.OP_NEG_I64 || ins.op == codeunit.OP_NOT_I64 || ins.op == codeunit.OP_WRAP_I64) {
         e = ReadErr(state, b, codeunit.REG_I64); if (e != "") { return e; }
-        out.Set(a as int32, codeunit.REG_I64);
+        out.Set(codeunit.REG_I64);
         return "";
     }
     if (ins.op == codeunit.OP_INC_I64) {
         e = ReadErr(state, a, codeunit.REG_I64); if (e != "") { return e; }
-        out.Set(a as int32, codeunit.REG_I64);
+        out.Set(codeunit.REG_I64);
         return "";
     }
     if (ins.op == codeunit.OP_JZ || ins.op == codeunit.OP_JNZ) {
@@ -348,12 +367,12 @@ fn ApplyTypes(unit: codeunit.CodeUnit, mc: codeunit.MethodCode, state: List<int6
             if (e != "") { return e; }
             k += 1;
         }
-        if (callee.ret != codeunit.REG_VOID) { out.Set(a as int32, callee.ret); }
+        if (callee.ret != codeunit.REG_VOID) { out.Set(callee.ret); }
         return "";
     }
     if (ins.op == codeunit.OP_CALL_NATIVE) {
         // No native signature table in the Wang slice: result type is ANY.
-        out.Set(a as int32, T_ANY);
+        out.Set(T_ANY);
         return "";
     }
     if (ins.op == codeunit.OP_RET) {
@@ -364,12 +383,12 @@ fn ApplyTypes(unit: codeunit.CodeUnit, mc: codeunit.MethodCode, state: List<int6
         return ReadErr(state, a, mc.ret);
     }
     if (ins.op == codeunit.OP_NEW_OBJ) {
-        out.Set(a as int32, codeunit.REG_REF);
+        out.Set(codeunit.REG_REF);
         return "";
     }
     if (ins.op == codeunit.OP_GET_FIELD) {
         e = ReadErr(state, b, codeunit.REG_REF); if (e != "") { return e; }
-        out.Set(a as int32, T_ANY);
+        out.Set(T_ANY);
         return "";
     }
     if (ins.op == codeunit.OP_SET_FIELD) {
@@ -378,7 +397,7 @@ fn ApplyTypes(unit: codeunit.CodeUnit, mc: codeunit.MethodCode, state: List<int6
     }
     if (ins.op == codeunit.OP_IS_NULL) {
         e = ReadErr(state, b, codeunit.REG_REF); if (e != "") { return e; }
-        out.Set(a as int32, codeunit.REG_I64);
+        out.Set(codeunit.REG_I64);
         return "";
     }
     if (ins.op == codeunit.OP_THROW) {
@@ -387,7 +406,7 @@ fn ApplyTypes(unit: codeunit.CodeUnit, mc: codeunit.MethodCode, state: List<int6
     return "unknown opcode";
 }
 
-fn AssignedStep(state: List<bool>, out: List<bool>, ins: codeunit.Instruction) -> string {
+fn AssignedStep(state: List<bool>, ins: codeunit.Instruction) -> string {
     if (ins.op == codeunit.OP_CALL_LOCAL || ins.op == codeunit.OP_CALL_NATIVE) {
         var k: int64 = 0;
         while (k < ins.c) {
@@ -407,7 +426,6 @@ fn AssignedStep(state: List<bool>, out: List<bool>, ins: codeunit.Instruction) -
         if (ReadsB(ins.op) && !state.Get(ins.b as int32)) { return "read uninitialized register"; }
         if (ReadsC(ins.op) && !state.Get(ins.c as int32)) { return "read uninitialized register"; }
     }
-    if (WritesA(ins.op)) { out.Set(ins.a as int32, true); }
     return "";
 }
 
@@ -524,6 +542,8 @@ fn VerifyMethod(unit: codeunit.CodeUnit, method: int64, mc: codeunit.MethodCode)
     }
     t_queued.Set(0, true);
     t_queue.Push(0);
+    let types = new Worklist { queue: t_queue, queued: t_queued, ready: t_ready, in_types: t_state, assigned: List.New() };
+    let write = new TypeWrite { defined: false, tag: 0 };
     var t_head: int64 = 0;
     var t_steps: int64 = 0;
     let t_limit = n * 64 + 1024;
@@ -534,14 +554,16 @@ fn VerifyMethod(unit: codeunit.CodeUnit, method: int64, mc: codeunit.MethodCode)
         t_head += 1;
         t_queued.Set(pc as int32, false);
         let state = t_state.Get(pc as int32);
-        let out = CloneTypes(state);
+        write.defined = false;
         let ins = mc.code.Get(pc as int32);
-        let e = ApplyTypes(unit, mc, state, out, ins);
+        let e = ApplyTypes(unit, mc, state, write, ins);
         if (e != "") { return VFail(e); }
+        let out = CloneTypes(state);
+        if (write.defined) { out.Set(ins.a as int32, write.tag); }
         let succs = Successors(ins, pc, n);
         var si: int64 = 0;
         while (si < succs.Len()) {
-            let m = MergeTypes(t_state, t_ready, t_queued, t_queue, succs.Get(si as int32), out);
+            let m = types.MergeTypes(succs.Get(si as int32), out);
             if (m < 0) { return VFail("register type conflict at control-flow join"); }
             si += 1;
         }
@@ -576,6 +598,7 @@ fn VerifyMethod(unit: codeunit.CodeUnit, method: int64, mc: codeunit.MethodCode)
     }
     a_queued.Set(0, true);
     a_queue.Push(0);
+    let assignment = new Worklist { queue: a_queue, queued: a_queued, ready: a_ready, in_types: List.New(), assigned: a_state };
     var a_head: int64 = 0;
     var a_steps: int64 = 0;
     while (a_head < a_queue.Len()) {
@@ -585,14 +608,15 @@ fn VerifyMethod(unit: codeunit.CodeUnit, method: int64, mc: codeunit.MethodCode)
         a_head += 1;
         a_queued.Set(pc as int32, false);
         let state = a_state.Get(pc as int32);
-        let out = CloneBools(state);
         let ins = mc.code.Get(pc as int32);
-        let e = AssignedStep(state, out, ins);
+        let e = AssignedStep(state, ins);
         if (e != "") { return VFail(e); }
+        let out = CloneBools(state);
+        if (WritesA(ins.op)) { out.Set(ins.a as int32, true); }
         let succs = Successors(ins, pc, n);
         var si: int64 = 0;
         while (si < succs.Len()) {
-            MergeAssigned(a_state, a_ready, a_queued, a_queue, succs.Get(si as int32), out);
+            assignment.MergeAssigned(succs.Get(si as int32), out);
             si += 1;
         }
     }

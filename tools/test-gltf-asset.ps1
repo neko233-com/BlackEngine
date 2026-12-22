@@ -31,6 +31,12 @@ try {
     Copy-Item -LiteralPath (Join-Path $p "$($fx.Base)/gltf/tri.bin") -Destination "$p/assets/models/tri.bin"
     Copy-Item -LiteralPath (Join-Path $p "$($fx.Glb)") -Destination "$p/assets/models/tri.glb"
 
+    # Validate before the first successful project-wide ensure can create any sidecars.
+    Assert-Fails { Invoke-Be @('asset', 'gltf', $p, 'assets/models/tri.glb', '--skin') } 'Usage: be asset'
+    Assert-Fails { Invoke-Be @('asset', 'gltf', $p, 'assets/models/tri.gltf', '--skinned') } '--skinned requires a \.glb'
+    Assert-Fails { Invoke-Be @('asset', 'gltf', $p, 'assets/models/tri.glb', '--skinned') } 'Invalid skinned GLB: .*skin'
+    Assert-True (@(Get-ChildItem -LiteralPath "$p/assets" -Recurse -Filter '*.meta').Count -eq 0) 'Rejected skin created sidecars'
+
     $gltf = Invoke-Be @('asset', 'gltf', $p, 'assets/models/tri.gltf')
     Assert-True ($gltf.format -ceq 'blackengine.gltf/1' -and $gltf.action -ceq 'inspect' -and $gltf.asset -ceq 'assets/models/tri.gltf' -and
         $gltf.container -ceq 'gltf' -and $gltf.version -ceq '2.0' -and $gltf.generator -ceq 'be-gltf-inspect-test' -and
@@ -51,6 +57,21 @@ try {
 
     $again = Invoke-Be @('asset', 'gltf', $p, 'assets/models/tri.gltf')
     Assert-True ($again.guid -ceq $gltf.guid -and $again.sha256 -ceq $gltf.sha256) 'Repeat glTF inspect changed identity or digest'
+
+    Copy-Item -LiteralPath "$PSScriptRoot/../examples/ChronoArena/assets/Warrior.glb" -Destination "$p/assets/models/Warrior.glb"
+    $skinArgs = @('asset', 'gltf', $p, 'assets/models/Warrior.glb', '--skinned')
+    $skin = Invoke-Be $skinArgs
+    Assert-True ($skin.skinned -and $skin.container -ceq 'glb' -and $skin.externalBuffers -eq 0 -and
+        $skin.skins -eq 1 -and $skin.joints -eq 29 -and $skin.vertices -eq 4174 -and $skin.triangles -eq 3728 -and
+        $skin.images -eq 1 -and $skin.textures -eq 1 -and $skin.texturePixels -eq 65536 -and $skin.drawsAt60Joints -eq 1 -and
+        $skin.animations -eq 9 -and $skin.sampledClips -eq 9 -and !$skin.clipsTruncated -and $skin.clips.Count -eq 9 -and
+        $skin.clips[0].index -eq 0 -and $skin.clips[0].name -ceq 'Idle' -and !$skin.clips[0].nameOmitted -and
+        $skin.clips[0].durationSeconds -eq 1 -and $skin.clips[8].index -eq 8 -and $skin.clips[8].name -ceq 'Deflected' -and
+        $skin.fingerprint -cmatch "^$($skin.bytes)-[0-9]+$" -and (Test-Path -LiteralPath "$p/assets/models/Warrior.glb.meta" -PathType Leaf)
+    ) "Wrong skinned GLB inspect result: $($skin | ConvertTo-Json -Depth 6 -Compress)"
+    $repeat = Invoke-Be $skinArgs
+    Assert-True ($repeat.guid -ceq $skin.guid -and $repeat.sha256 -ceq $skin.sha256 -and $repeat.fingerprint -ceq $skin.fingerprint
+    ) 'Repeat skinned inspect changed identity or digest'
 
     Assert-Fails { Invoke-Be @('asset', 'gltf', $p, 'assets/models/tri.bin') } 'Expected a \.gltf or \.glb asset'
     Assert-Fails { Invoke-Be @('asset', 'gltf', $p, 'assets/../tri.gltf') } 'Invalid asset path'
@@ -78,7 +99,8 @@ try {
     Assert-Fails { & "$PSScriptRoot/read-scene.ps1" -Scene "$p/assets/main.scene" -InspectGltf } 'GLB geometry inspect failed|Invalid glTF'
 
     [ordered]@{ format = 'blackengine.gltf-asset-test/1'; ok = $true; gltfTriangles = $gltf.triangles; glbTriangles = $glb.triangles;
-        gltfBytes = $gltf.bytes; guid = $gltf.guid; rejections = $rejections } | ConvertTo-Json -Compress
+        gltfBytes = $gltf.bytes; guid = $gltf.guid; skinnedJoints = $skin.joints; sampledClips = $skin.sampledClips;
+        fingerprint = $skin.fingerprint; skinnedGuid = $skin.guid; rejections = $rejections } | ConvertTo-Json -Compress
 } finally {
     Close-BeRunCache $run
 }

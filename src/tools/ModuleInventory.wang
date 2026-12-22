@@ -1,0 +1,477 @@
+// An inventory is derived from the compiler's portable import graph and
+// the actual WBC module table, never from pack.json.source_files alone.
+import "ModulePolicy.wang" as policy;
+import "OptionalPackages.wang" as optional;
+import "../runtime/ModuleEvidence.wang" as evidence;
+@Version("1")
+
+pub fn Target(platform:string)->string {
+    if (platform=="android" || platform=="ios") { return platform; }
+    if (policy.IsPlatform(platform)) { return "server"; }
+    return "";
+}
+
+pub fn Entry(platform:string)->string { return "src/BeGameModules_"+platform+".wang"; }
+pub fn Package(id:string)->string { return "be-"+id.Replace(".","-"); }
+
+fn Approved()->Map<string,string> {
+    let paths=optional.PlayerEntryFiles();
+    paths.Set("vendor/Framework233-BlackEngine","");
+    return paths;
+}
+
+fn Allowed(root:string,file:string,approved:Map<string,string>)->bool {
+    if (!approved.Has(root) || !policy.SafePath(file)) { return false; }
+    let entry=approved.Get(root);
+    return entry=="" || entry==file || file==optional.PlayerCompanion(root);
+}
+
+fn Identity(obj:json,approved:Map<string,string>)->string {
+    let file=policy.Field(obj,"file");
+    let kind=policy.Field(obj,"kind");
+    let root=policy.Field(obj,"root");
+    if (kind=="local" && root=="." && policy.SafePath(file)) { return file; }
+    if (kind=="local" && Allowed(root,file,approved)) {
+        return root+"/"+file;
+    }
+    if (kind=="embedded" && !file.StartsWith("src/") && !file.StartsWith("vendor/")) { return file; }
+    return "";
+}
+
+fn SourceIndex(s:policy.Selection,path:string)->int32 {
+    if (!path.StartsWith("src/project/")) { return -1; }
+    var i:int32=0;
+    while (i<s.graph.defs.Len()) {
+        if (policy.StageName(s.graph.defs.Get(i).root)==path) { return i; }
+        i+=1;
+    }
+    return -1;
+}
+
+fn Declared(s:policy.Selection,from:string,to:string)->string {
+    let target=SourceIndex(s,to);
+    if (target<0) { return "unlisted source: "+to; }
+    let name=s.graph.defs.Get(target).name;
+    if (!policy.Has(s.retained,name)) { return "excluded module imported: "+name; }
+    if (from==Entry(s.platform)) { return ""; }
+    let source=SourceIndex(s,from);
+    if (source<0) { return "unlisted importer: "+from; }
+    let owner=s.graph.defs.Get(source);
+    if (!policy.Has(owner.references,name) && !policy.Has(owner.optional_refs,name)) {
+        return "undeclared import: "+owner.name+" -> "+name;
+    }
+    return "";
+}
+
+pub class Audit {
+    ok:bool; error:string; modules:List<string>; edges:List<string>;
+    selectionHash:string;
+
+    fn Graph(s:policy.Selection,text:string)->string {
+        if (!s.ok || Target(s.platform)=="") { return "invalid module plan or platform"; }
+        if (!policy.ObjectText(text,4194304)) { return "invalid or oversized compiler graph"; }
+        let obj=Json.Parse(text);
+        let graph=Json.Get(obj,"graph");
+        let rows=Json.Get(graph,"modules");
+        let root=Entry(s.platform);
+        let approved=Approved();
+        let vendor=VendorImports();
+        if (policy.Field(obj,"format")!="wang-package-graph/portable-1" || Json.Type(Json.Get(obj,"ok"))!="bool" ||
+            !Json.AsBool(Json.Get(obj,"ok")) || Json.Type(rows)!="array" || Json.Len(rows)<2 || Json.Len(rows)>4096 ||
+            Identity(Json.Get(graph,"entry"),approved)!=root) { return "invalid compiler graph or entry"; }
+        let seen:Map<string,bool> = Map.New();
+        var i:int32=0;
+        while (i<Json.Len(rows)) {
+            let row=policy.At(rows,i);
+            let id=Json.Get(row,"identity");
+            let from=Identity(id,approved);
+            let local=policy.Field(id,"kind")=="local";
+            if (from=="" || from.IndexOf(">")>=0 || seen.Has(from) || from.IndexOf("..")>=0 ||
+                from.IndexOf("\\")>=0 || from.IndexOf(":")>=0 || from.StartsWith("/")) {
+                return "unresolved or duplicate module: "+from;
+            }
+            if (local && !policy.SafePath(from) && !from.StartsWith("vendor/")) { return "nonportable source: "+from; }
+            if (local && s.managed && from!=root && !from.StartsWith("vendor/")) {
+                let problem=Declared(s,root,from);
+                if (problem!="") { return problem; }
+            }
+            seen.Set(from,true); self.modules.Push(from);
+            let imports=Json.Get(row,"imports");
+            if (Json.Type(imports)!="array") { return "missing imports: "+from; }
+            var j:int32=0;
+            while (j<Json.Len(imports)) {
+                let dep=Json.Get(policy.At(imports,j),"target");
+                let to=Identity(dep,approved);
+                if (to=="") { return "unresolved import from "+from; }
+                if (!vendor.Record(from,to)) { return "unexpected package import: "+from+">"+to; }
+                if (s.managed && policy.Field(dep,"kind")=="local" && !to.StartsWith("vendor/")) {
+                    let problem=Declared(s,from,to);
+                    if (problem!="") { return problem; }
+                }
+                if (self.edges.Len()>=8192) { return "too many imports"; }
+                self.edges.Push(from+">"+to);
+                j+=1;
+            }
+            i+=1;
+        }
+        if (!seen.Has(root)) { return "missing compiler root"; }
+        let issue=CheckVendor(self.modules,approved,vendor);
+        if (issue!="") { return issue; }
+        i=0;
+        while (i<s.files.Len()) {
+            let path=policy.StageName(s.files.Get(i));
+            if (!seen.Has(path) || !policy.Has(self.edges,root+">"+path)) { return "selected module missing: "+path; }
+            i+=1;
+        }
+        i=0;
+        while (i<self.edges.Len()) {
+            let edge=self.edges.Get(i);
+            let at=edge.IndexOf(">");
+            if (!seen.Has(edge.Substr(at+1,edge.Len()-at-1))) { return "unresolved compiler edge: "+edge; }
+            i+=1;
+        }
+        return "";
+    }
+
+    pub fn Match(e:evidence.Evidence)->string {
+        if (!self.ok) { return self.error; }
+        if (!e.ok) { return e.error; }
+        if (e.report.modules.Len()!=self.modules.Len()) { return "WBC module count differs from graph"; }
+        let seen:Map<string,bool> = Map.New();
+        var i:int32=0;
+        while (i<self.modules.Len()) { seen.Set(self.modules.Get(i),true); i+=1; }
+        i=0;
+        while (i<e.report.modules.Len()) {
+            let path=e.report.modules.Get(i);
+            if (!seen.GetOr(path,false)) { return "unexpected WBC module: "+path; }
+            seen.Set(path,false);
+            i+=1;
+        }
+        return "";
+    }
+}
+
+// Summary describes the result, not the allowed imports. In disabled mode
+// removing a declared dependency can leave that result byte-for-byte equal.
+fn SelectionHash(s:policy.Selection,summary:string)->string {
+    let parts:List<string> = List.New();
+    parts.Push(summary);
+    var i:int32=0;
+    while (i<s.graph.defs.Len()) {
+        let d=s.graph.defs.Get(i);
+        parts.Push(policy.Strings(d.references));
+        parts.Push(policy.Strings(d.optional_refs));
+        i+=1;
+    }
+    return Digest(parts.Join("\n"));
+}
+
+pub fn Inspect(s:policy.Selection,text:string)->Audit {
+    let r=new Audit {ok:false,error:"",modules:List.New(),edges:List.New(),selectionHash:""};
+    r.error=r.Graph(s,text);
+    r.ok=r.error=="";
+    if (r.ok) { r.selectionHash=SelectionHash(s,s.Summary()); }
+    return r;
+}
+
+// Match player-identity.ps1's integer range. Never silently coerce a
+// fractional, quoted, missing or zero-padded build number to an integer.
+fn BuildNumber(s:string)->bool {
+    if (s.Len()<1 || s.Len()>4 || s.StartsWith("0")) { return false; }
+    var i:int32=0;
+    while (i<s.Len()) {
+        if ("0123456789".IndexOf(s.Substr(i,1))<0) { return false; }
+        i+=1;
+    }
+    return true;
+}
+
+fn Header(id:string,platform:string,build:string,e:evidence.Evidence)->string {
+    let r=e.report;
+    var slots="";
+    if (r.declarations>0) { slots=",\"declarations\":"+ToString(r.declarations); }
+    return "\{\"format\":\"be.player-modules/1\",\"scope\":\"gameplay-wbc\",\"applicationId\":"+policy.Quote(id)+
+        ",\"platform\":"+policy.Quote(platform)+",\"target\":"+policy.Quote(r.target)+",\"abi\":"+ToString(r.abi)+
+        ",\"package\":"+policy.Quote(e.packageName)+",\"version\":"+policy.Quote(e.version)+",\"build\":"+build+
+        ",\"sha256\":"+policy.Quote(r.sha256)+",\"metadataHash\":"+policy.Quote(r.metadataHash)+
+        ",\"globalsHash\":"+policy.Quote(r.globalsHash)+",\"entry\":"+policy.Quote(r.entry)+
+        ",\"wbcComplete\":"+ToString(e.complete)+",\"blocked\":"+policy.Quote(e.blocked)+
+        ",\"methods\":"+ToString(r.methods)+slots+",\"unresolved\":"+ToString(r.unresolved)+
+        ",\"unresolvedMethods\":"+policy.Strings(r.unresolvedMethods)+",\"compiled\":"+policy.Strings(r.modules);
+}
+
+fn Bind(id:string,platform:string,e:evidence.Evidence)->bool {
+    return e.ok && id!="" && e.packageName==Package(id) && Target(platform)!="" &&
+        e.report.target==Target(platform) && e.report.entry==Entry(platform);
+}
+
+pub fn Digest(text:string)->string {
+    return Crypto.Sha256Hex(Crypto.HexEncode(text.AsBytes()));
+}
+
+// This checksum detects accidental edits to the adjacent plan and edges.
+// It never authenticates the build. Sign and pin the whole inventory separately.
+pub fn Manifest(s:policy.Selection,id:string,build:string,g:Audit,e:evidence.Evidence)->string {
+    if (!s.ok || !g.ok || !BuildNumber(build) || !Bind(id,s.platform,e) || g.Match(e)!="") { return ""; }
+    let summary=s.Summary();
+    if (g.selectionHash!=SelectionHash(s,summary)) { return ""; }
+    let body=Header(id,s.platform,build,e)+",\"plan\":"+summary+",\"imports\":"+policy.Strings(g.edges);
+    return body+",\"inventorySha256\":"+policy.Quote(Digest(body))+"}";
+}
+
+// Track only the exact reviewed dependency edges. Checking presence in
+// both directions prevents an omitted import from being concealed by a
+// direct project import of the same leaf. Used for build and readback.
+class VendorEdges {
+    parent:Map<string,string>;
+    children:List<string>;
+    seen:Map<string,bool>;
+
+    fn Require(from:string,to:string) {
+        self.children.Push(to);
+        self.parent.Set(to,from);
+    }
+
+    fn Record(from:string,to:string)->bool {
+        if (!to.StartsWith("vendor/")) { return true; }
+        let root="vendor/"+to.Split("/").Get(1);
+        let companion=optional.PlayerCompanion(root);
+        if (from.StartsWith("src/project/")) {
+            if (companion!="" && to==root+"/"+companion) { return false; }
+            self.seen.Set(to,true);
+            return true;
+        }
+        if (self.parent.GetOr(to,"")==from) {
+            self.seen.Set(from+">"+to,true);
+            self.seen.Set(to,true);
+            return true;
+        }
+        // Keep pre-existing internal imports of graph-selected packages.
+        return from.StartsWith(root+"/") && !root.StartsWith("vendor/BlackEngine-") &&
+            root!="vendor/DesktopPetFramework" && root!="vendor/vfx";
+    }
+}
+
+fn VendorImports()->VendorEdges {
+    let v=new VendorEdges {parent:Map.New(),children:List.New(),seen:Map.New()};
+    let graph="vendor/BlackEngine-VFXGraph/src/VFXGraph.wang";
+    let live="vendor/BlackEngine-Live2D";
+    v.Require(graph,"vendor/vfx/src/Vfx.wang");
+    v.Require("vendor/BlackEngine-SRP/src/ScriptablePipeline.wang","vendor/BlackEngine-RenderGraph/src/RenderGraph.wang");
+    v.Require(graph,"vendor/BlackEngine-VFXGraph/"+optional.PlayerCompanion("vendor/BlackEngine-VFXGraph"));
+    v.Require(live+"/src/Live2D.wang",live+"/"+optional.PlayerCompanion(live));
+    return v;
+}
+
+fn CheckVendor(files:List<string>,approved:Map<string,string>,vendor:VendorEdges)->string {
+    var c:int32=0;
+    while (c<vendor.children.Len()) {
+        let child=vendor.children.Get(c);
+        let parent=vendor.parent.Get(child);
+        if (vendor.seen.Has(parent) && !vendor.seen.Has(parent+">"+child)) {
+            return "missing package dependency: "+parent+">"+child;
+        }
+        c+=1;
+    }
+    var i:int32=0;
+    while (i<files.Len()) {
+        let path=files.Get(i);
+        i+=1;
+        if (!path.StartsWith("vendor/")) { continue; }
+        let sep=path.IndexOf("/src/");
+        if (sep<0) { return "invalid vendor module: "+path; }
+        let root=path.Substr(0,sep);
+        let file=path.Substr(sep+1,path.Len()-sep-1);
+        if (!Allowed(root,file,approved)) { return "unknown vendor module: "+path; }
+        if (approved.Get(root)!="" && !vendor.seen.Has(path)) { return "unreferenced player package: "+path; }
+    }
+    return "";
+}
+
+// The generated entry directly imports exactly the plan's files. Managed
+// plans also enumerate every transitive project source. Embedded modules and
+// the staged framework have their own identities outside src/project/.
+fn CheckFiles(plan:json,imports:json,e:evidence.Evidence)->string {
+    let files=Json.Get(plan,"files");
+    let mode=Json.Get(plan,"managed");
+    let gameplay=policy.Field(plan,"gameplay");
+    let level=policy.Field(plan,"level");
+    if (Json.Type(mode)!="bool" || Json.Len(files)<1 || Json.Len(files)>512 || Json.Len(imports)>8192 ||
+        (gameplay!="src/gameplay.wang" && gameplay!="src/GamePlay.wang") ||
+        (level!="disabled" && level!="low" && level!="medium" && level!="high")) { return "invalid module plan"; }
+    let managed=Json.AsBool(mode);
+    if (!managed && level!="disabled") { return "unmanaged stripping level"; }
+    let selected:Map<string,bool> = Map.New();
+    var i:int32=0;
+    while (i<Json.Len(files)) {
+        let value=policy.At(files,i);
+        if (Json.Type(value)!="string") { return "invalid selected file"; }
+        let file=Json.AsString(value);
+        if (!policy.SafePath(file)) { return "invalid selected file: "+file; }
+        if (!managed && file!=gameplay && !(file=="src/Duo.wang" && policy.Field(plan,"platform")=="windows")) {
+            return "unexpected unmanaged root: "+file;
+        }
+        let path=policy.StageName(file);
+        if (selected.Has(path)) { return "duplicate selected file: "+file; }
+        selected.Set(path,false);
+        i+=1;
+    }
+    if (!selected.Has(policy.StageName(gameplay))) { return "missing gameplay root"; }
+    let compiled:Map<string,bool> = Map.New();
+    i=0;
+    while (i<e.report.modules.Len()) {
+        let path=e.report.modules.Get(i);
+        if (managed && path.StartsWith("src/project/") && !selected.Has(path)) {
+            return "unselected project module: "+path;
+        }
+        compiled.Set(path,true);
+        i+=1;
+    }
+    let vendor=VendorImports();
+    var remaining=Json.Len(files);
+    i=0;
+    while (i<Json.Len(imports)) {
+        let edge=policy.At(imports,i);
+        if (Json.Type(edge)!="string") { return "invalid source import"; }
+        let pair=Json.AsString(edge).Split(">");
+        if (pair.Len()!=2 || !compiled.Has(pair.Get(0)) || !compiled.Has(pair.Get(1))) {
+            return "source import absent from archive";
+        }
+        if (!vendor.Record(pair.Get(0),pair.Get(1))) { return "unexpected package import: "+Json.AsString(edge); }
+        if (pair.Get(0)==e.report.entry) {
+            let to=pair.Get(1);
+            if (!selected.Has(to) || selected.Get(to)) { return "unexpected entry import: "+to; }
+            selected.Set(to,true);
+            remaining-=1;
+        }
+        i+=1;
+    }
+    if (remaining!=0) { return "missing entry import"; }
+    return CheckVendor(e.report.modules,Approved(),vendor);
+}
+
+pub fn Verify(e:evidence.Evidence,text:string)->string {
+    if (!e.ok) { return "archive: "+e.error; }
+    if (!policy.ObjectText(text,4194304)) { return "invalid module inventory"; }
+    let obj=Json.Parse(text);
+    let id=policy.Field(obj,"applicationId");
+    let platform=policy.Field(obj,"platform");
+    if (!Bind(id,platform,e)) { return "inventory identity or platform mismatch"; }
+    if (!Json.Has(obj,"build")) { return "missing player build"; }
+    let build=Json.Stringify(Json.Get(obj,"build"));
+    if (!BuildNumber(build)) { return "invalid player build"; }
+    let head=Header(id,platform,build,e)+",\"plan\":";
+    if (!text.StartsWith(head)) { return "inventory does not match archive"; }
+    let plan=Json.Get(obj,"plan");
+    if (policy.Field(plan,"format")!="be.module-plan/1" || policy.Field(plan,"platform")!=platform ||
+        Json.Type(Json.Get(plan,"files"))!="array" || Json.Type(Json.Get(obj,"imports"))!="array") {
+        return "missing module plan or import edges";
+    }
+    let marker=",\"inventorySha256\":";
+    let at=text.IndexOf(marker);
+    if (at<=head.Len()) { return "missing inventory digest"; }
+    let body=text.Substr(0,at);
+    if (text!=body+marker+policy.Quote(Digest(body))+"}") { return "inventory checksum mismatch"; }
+    return CheckFiles(plan,Json.Get(obj,"imports"),e);
+}
+
+// Compare only attributes generated by pack-web, without loading the page
+// or interpreting any of its scripts. The receipt must pass Verify first.
+fn Attribute(tag:string,key:string,value:string)->bool {
+    let prefix=" "+key+"=";
+    return tag.Split(prefix).Len()==2 && tag.IndexOf(prefix+policy.Quote(value)+" ")>=0;
+}
+
+pub fn WebBinding(receipt:string,html:string,wasmSha256:string)->string {
+    if (wasmSha256.Len()!=64 || html.Len()>1048576) { return "invalid Web player input"; }
+    let pages=html.Split("<canvas ");
+    if (pages.Len()!=2) { return "expected one Web player canvas"; }
+    let tail=pages.Get(1);
+    let end=tail.IndexOf(">");
+    if (end<=0 || end>32768) { return "invalid Web canvas header"; }
+    let tag=" "+tail.Substr(0,end)+" ";
+    let obj=Json.Parse(receipt);
+    if (policy.Field(obj,"platform")!="web" ||
+        !Attribute(tag,"data-application-id",policy.Field(obj,"applicationId")) ||
+        !Attribute(tag,"data-app-version",policy.Field(obj,"version")) ||
+        !Attribute(tag,"data-app-build",Json.Stringify(Json.Get(obj,"build")))) {
+        return "Web player identity differs from module inventory";
+    }
+    if (!Attribute(tag,"data-modules",policy.Field(obj,"inventorySha256"))) { return "Web module inventory mismatch"; }
+    if (!Attribute(tag,"data-game",wasmSha256)) { return "Web gameplay.wasm mismatch"; }
+    return "";
+}
+
+// Compare the immutable player inventory with a freshly built candidate.
+// Never install from the candidate or allow it to choose the base.
+pub fn Compatible(base:evidence.Evidence,installed:string,next:evidence.Evidence,update:string)->string {
+    let a=Verify(base,installed);
+    if (a!="") { return "base: "+a; }
+    let b=Verify(next,update);
+    if (b!="") { return "candidate: "+b; }
+    let x=Json.Parse(installed); let y=Json.Parse(update);
+    if (policy.Field(x,"applicationId")!=policy.Field(y,"applicationId")) { return "application_changed"; }
+    if (policy.Field(x,"platform")!=policy.Field(y,"platform")) { return "platform_changed"; }
+    var i:int32=0;
+    while (i<next.report.modules.Len()) {
+        let file=next.report.modules.Get(i);
+        if (!policy.Has(base.report.modules,file)) { return "module_not_in_player: "+file; }
+        i+=1;
+    }
+    let why=evidence.Compatible(base,next);
+    if (why!="") { return why; }
+    if (Json.Stringify(Json.Get(x,"imports"))!=Json.Stringify(Json.Get(y,"imports"))) { return "source_imports_changed"; }
+    if (Json.Stringify(Json.Get(x,"plan"))!=Json.Stringify(Json.Get(y,"plan"))) { return "selection_changed"; }
+    return "";
+}
+
+// Draft only the files actually reached from the project gameplay entry.
+// Optional, reflective and editor-only modules require an author's decision.
+pub fn Draft(s:policy.Selection,g:Audit)->string {
+    if (!s.ok || s.managed || !g.ok || g.selectionHash!=SelectionHash(s,s.Summary())) { return ""; }
+    let names:Map<string,string> = Map.New();
+    let resolved:List<string> = List.New();
+    var i:int32=0;
+    while (i<g.modules.Len()) {
+        let path=g.modules.Get(i);
+        if (path.StartsWith("src/project/")) {
+            let relative=path.Substr(12,path.Len()-12);
+            let name=relative.Substr(0,relative.Len()-5).Replace("/",".");
+            if (name=="" || name.Len()>96) { return ""; }
+            names.Set(path,name); resolved.Push(path);
+        }
+        i+=1;
+    }
+    if (resolved.Len()<1 || resolved.Len()>512) { return ""; }
+    var text=r#"{"format":"be.modules/1","level":"disabled","defines":[],"preserve":[],"exclude":[],"modules":["#;
+    i=0;
+    while (i<resolved.Len()) {
+        let owner=resolved.Get(i);
+        let imports:List<string> = List.New();
+        var j:int32=0;
+        while (j<g.edges.Len()) {
+            let edge=g.edges.Get(j);
+            if (edge.StartsWith(owner+">")) {
+                let to=edge.Substr(owner.Len()+1,edge.Len()-owner.Len()-1);
+                let name=names.GetOr(to,"");
+                if (name!="" && !policy.Has(imports,name)) { imports.Push(name); }
+            }
+            j+=1;
+        }
+        if (i>0) { text+=","; }
+        text+="\n  \{\"name\":"+policy.Quote(names.GetOr(owner,""))+
+            ",\"file\":"+policy.Quote("src/"+owner.Substr(12,owner.Len()-12))+
+            ",\"references\":"+policy.Strings(imports)+",\"optionalReferences\":[]";
+        if (owner=="src/project/Duo.wang" && policy.Has(s.files,"src/Duo.wang")) {
+            text+=",\"includePlatforms\":[\"windows\"]";
+        }
+        text+="}";
+        i+=1;
+    }
+    text+="\n]}";
+    // Re-read the exact text before it can be published. Case collisions
+    // and path aliases must never silently change a generated selection.
+    let plan=policy.ReadProject(text,s.gameplay,s.platform,"",policy.Has(s.files,"src/Duo.wang"));
+    if (!plan.ok || plan.files.Len()!=resolved.Len()) { return ""; }
+    return text;
+}

@@ -1,0 +1,100 @@
+// Preserve fixed-width Shift-JIS labels in PMD and VMD without treating
+// arbitrary legacy bytes as UTF-8. Escape percent and both bytes of a pair.
+import "Cp932.wang" as cp932;
+import binary;
+@Version("1")
+
+pub fn Field(data:bytes,start:int32,size:int32) -> string {
+    if (start<0 || size<=0 || size>data.Len()-start) { return ""; }
+    var end=start;
+    var escaped=false;
+    while (end<start+size && data[end]!=0) {
+        let ch=data[end];
+        if (ch>=127 || ch<32 || ch==37) { escaped=true; }
+        end+=1;
+    }
+    if (!escaped) { return Bytes.SnapshotUtf8Window(data,start,end); }
+    let hex=Crypto.HexEncode(data.Slice(start,end));
+    var result="";
+    var i=start;
+    var trail=false;
+    while (i<end) {
+        let v=data[i];
+        if (trail || v>=127 || v<32 || v==37) {
+            result+="%"+hex.Substr((i-start)*2,2);
+        } else { result+=Bytes.SnapshotUtf8Window(data,i,i+1); }
+        trail=!trail && ((v>=129 && v<=159) || (v>=224 && v<=252));
+        i+=1;
+    }
+    return result;
+}
+
+fn HexDigit(c:int32)->int32 {
+    if (c>=48 && c<=57) { return c-48; }
+    if (c>=65 && c<=70) { return c-55; }
+    if (c>=97 && c<=102) { return c-87; }
+    return -1;
+}
+
+fn Pair(lead:int32,trail:int32)->int32 {
+    if (trail<64 || trail==127 || trail>252) { return 0; }
+    var index=trail-64;
+    if (trail>127) { index-=1; }
+    if (lead>=240 && lead<=249) { return 0xe000+(lead-240)*188+index; }
+    let row=cp932.Page(lead).AsBytes();
+    if (row.Len()!=564) { return 0; }
+    let i=index*3;
+    let a=row[i] as int32;
+    let b=row[i+1] as int32;
+    let c=row[i+2] as int32;
+    return (a-48)*1681+(b-48)*41+c-48;
+}
+
+// Convert only the reversible Field spelling. Keep that spelling as the
+// source identity because multiple Windows-932 byte pairs can name one glyph.
+pub fn Decode(label:string)->string {
+    let input=label.AsBytes();
+    // Every non-ASCII input byte is %HH. All mapped scalars fit in the BMP.
+    let output=Bytes.New(input.Len());
+    var pos:int32=0;
+    var lead:int32=0;
+    var i:int32=0;
+    while (i<input.Len()) {
+        var v=input[i] as int32;
+        i+=1;
+        if (v==37) {
+            if (input.Len()-i<2) { return ""; }
+            let hi=HexDigit(input[i] as int32);
+            let lo=HexDigit(input[i+1] as int32);
+            if (hi<0 || lo<0) { return ""; }
+            v=hi*16+lo;
+            i+=2;
+        } else if (lead!=0 || v<32 || v>=127) { return ""; }
+        if (v==0) { return ""; }
+        var code=v;
+        if (lead!=0) {
+            code=Pair(lead,v);
+            if (code==0) { return ""; }
+            lead=0;
+        } else if ((v>=129 && v<=159) || (v>=224 && v<=252)) {
+            lead=v;
+            continue;
+        } else if (v>=161 && v<=223) { code=0xff61+v-161; }
+        else if (v==160) { code=0xf8f0; }
+        else if (v>=253) { code=0xf8f1+v-253; }
+        let cp=code as int64;
+        if (cp<128) { binary.write_le(output,pos,1,cp); pos+=1; }
+        else {
+            if (cp<2048) { binary.write_le(output,pos,1,192+cp/64); pos+=1; }
+            else {
+                binary.write_le(output,pos,1,224+cp/4096);
+                binary.write_le(output,pos+1,1,128+cp/64%64);
+                pos+=2;
+            }
+            binary.write_le(output,pos,1,128+cp%64);
+            pos+=1;
+        }
+    }
+    if (lead!=0) { return ""; }
+    return Bytes.SnapshotUtf8Window(output,0,pos);
+}

@@ -6,6 +6,7 @@ import "PanelManifest.wang" as manifest;
 import "ProjectBoard.wang" as board;
 import "Browser.wang" as browser;
 import "../../src/ui/CanvasAsset.wang" as canvas_asset;
+import "ProjectPaths.wang" as limits;
 @Version("1")
 
 pub class Snapshot {ok:bool;missing:bool;text:string;error:string;}
@@ -19,17 +20,22 @@ fn K(name:string)->ptr{return Ptr.Resolve("kernel32.dll",name);}
 
 // Pin each existing ancestor against replacement. OPEN_REPARSE_POINT and
 // the normalized final path check also reject a redirected or aliased root.
-fn Pin(handles:List<ptr>,path:string,buf:ptr)->bool{
-    let name=gui.to_utf16(path);
-    let h=Ptr.CallPtr(K("CreateFileW"),name,128,3,0,3,35651584,0);
-    Ptr.Free(name);
-    if(Ptr.CallI32(K("GetFileType"),h)!=1){return false;}
-    handles.Push(h);
-    if(Ptr.CallI32(K("GetFileInformationByHandle"),h,buf)==0){return false;}
-    let attrs=Ptr.LoadI32(buf);
-    if(attrs/1024%2!=0 || attrs/16%2!=1){return false;}
-    let n=Ptr.CallI32(K("GetFinalPathNameByHandleW"),h,buf,4096,0);
-    return n>0 && n<4096 && gui.from_utf16(buf).ToLower()=="\\\\?\\"+path.ToLower();
+class DirectoryPins {
+    held:List<ptr>;
+    fn Pin(path:string,buf:ptr)->bool{
+        let name=gui.to_utf16(limits.Local(path));
+        let h=Ptr.CallPtr(K("CreateFileW"),name,128,3,0,3,35651584,0);
+        Ptr.Free(name);
+        if(Ptr.CallI32(K("GetFileType"),h)!=1){return false;}
+        self.held.Push(h);
+        if(Ptr.CallI32(K("GetFileInformationByHandle"),h,buf)==0){return false;}
+        let attrs=Ptr.LoadI32(buf);
+        if(attrs/1024%2!=0 || attrs/16%2!=1){return false;}
+        return host.SameFile(h,path);
+    }
+    fn Close(){
+        while(self.held.Len()>0){Ptr.CallI32(K("CloseHandle"),self.held.Pop());}
+    }
 }
 fn Raw(path:string)->string{
     var limit:int64=65536;
@@ -58,7 +64,7 @@ fn Current(path:string)->Snapshot{
 // FILE_RENAME_INFO on Windows x64. Finish preparing the destination before
 // the final byte comparison. Creation uses ReplaceIfExists = FALSE.
 fn Publish(h:ptr,path:string,expected:string,buf:ptr)->bool{
-    let name=gui.to_utf16(path);
+    let name=gui.to_utf16(limits.Local(path));
     let n=Ptr.CallI32(K("lstrlenW"),name)*2;
     let info=Ptr.Alloc(24+n);
     if(Ptr.IsNull(info)){Ptr.Free(name);return false;}
@@ -90,7 +96,7 @@ fn Write(path:string,expected:string,text:string,buf:ptr)->bool{
     let data=Ptr.ToCstr(text);
     if(Ptr.IsNull(data)){return false;}
     if(host.CStrLen(data)!=(n as int64)){Ptr.Free(data);return false;}
-    let name=gui.to_utf16(path+"."+id+".tmp");
+    let name=gui.to_utf16(limits.Local(limits.Sibling(path,id,"\\")));
     // GENERIC_WRITE | DELETE, no sharing, CREATE_NEW, OPEN_REPARSE_POINT.
     let h=Ptr.CallPtr(K("CreateFileW"),name,1073807360,0,0,1,2097280,0);
     Ptr.Free(name);
@@ -108,26 +114,26 @@ fn Write(path:string,expected:string,text:string,buf:ptr)->bool{
     Ptr.CallI32(K("CloseHandle"),h);Ptr.Free(data);
     return ok;
 }
-fn Locked(handles:List<ptr>,buf:ptr,project:string,folder:string,path:string,asset:string,
+fn Locked(handles:DirectoryPins,buf:ptr,project:string,folder:string,path:string,asset:string,
           writing:bool,expected:string,text:string)->Snapshot{
     var i:int32=3;
     while(i<project.Len()){
-        if(project.Substr(i,1)=="\\" && !Pin(handles,project.Substr(0,i),buf)){
+        if(project.Substr(i,1)=="\\" && !handles.Pin(project.Substr(0,i),buf)){
             return Failed("Unsafe project directory");
         }
         i+=1;
     }
-    if(!Pin(handles,project,buf)){return Failed("Cannot lock project directory");}
+    if(!handles.Pin(project,buf)){return Failed("Cannot lock project directory");}
     if(asset!=""){return LockedCanvas(handles,buf,project,path,asset,writing,expected,text);}
     if(host.Absent(folder)){
         if(!writing){return Found("");}
         if(expected!=""){return Failed("Editor document was removed");}
-        let name=gui.to_utf16(folder);
+        let name=gui.to_utf16(limits.Local(folder));
         let created=Ptr.CallI32(K("CreateDirectoryW"),name,0)!=0;
         Ptr.Free(name);
         if(!created){return Failed("Cannot create Editor directory");}
     }
-    if(!Pin(handles,folder,buf)){return Failed("Unsafe or inaccessible Editor directory");}
+    if(!handles.Pin(folder,buf)){return Failed("Unsafe or inaccessible Editor directory");}
     let before=Current(path);
     if(!before.ok || !writing){return before;}
     if(before.text!=expected){return Failed("Editor document changed externally");}
@@ -138,7 +144,7 @@ fn Locked(handles:List<ptr>,buf:ptr,project:string,folder:string,path:string,ass
 // FindFirstFileW returns the stored long name. Reject alternate casing and
 // DOS short names for every asset component, including the filename itself.
 fn ExactEntry(path:string,part:string,buf:ptr)->bool{
-    let name=gui.to_utf16(path);
+    let name=gui.to_utf16(limits.Local(path));
     let h=Ptr.CallPtr(K("FindFirstFileW"),name,buf);
     Ptr.Free(name);
     let slot=Ptr.Add(buf,608);
@@ -146,7 +152,7 @@ fn ExactEntry(path:string,part:string,buf:ptr)->bool{
     if(Ptr.LoadI64(slot)==-1 || Ptr.CallI32(K("FindClose"),h)==0){return false;}
     return Ptr.LoadI32(buf)/1024%2==0 && gui.from_utf16(Ptr.Add(buf,44))==part;
 }
-fn LockedCanvas(handles:List<ptr>,buf:ptr,project:string,path:string,relative:string,
+fn LockedCanvas(handles:DirectoryPins,buf:ptr,project:string,path:string,relative:string,
                  writing:bool,expected:string,text:string)->Snapshot{
     let parts=relative.Split("/");
     var entry=project;
@@ -155,7 +161,7 @@ fn LockedCanvas(handles:List<ptr>,buf:ptr,project:string,path:string,relative:st
         let part=parts.Get(i);
         entry+="\\"+part;
         if(!ExactEntry(entry,part,buf)){return Failed("Missing, unsafe or aliased canvas path");}
-        if(i+1<parts.Len() && !Pin(handles,entry,buf)){return Failed("Unsafe canvas directory");}
+        if(i+1<parts.Len() && !handles.Pin(entry,buf)){return Failed("Unsafe canvas directory");}
         i+=1;
     }
     if(entry!=path){return Failed("Invalid canvas path");}
@@ -184,16 +190,16 @@ fn Access(root:string,writing:bool,expected:string,text:string,production:bool,a
     if(Ptr.IsNull(gate)){return Failed("Editor document is busy");}
     let buf=Ptr.Alloc(8192);
     if(Ptr.IsNull(buf)){host.Release(gate);return Failed("Cannot allocate directory information");}
-    let handles:List<ptr> = List.New();
+    let handles=new DirectoryPins{held:List.New()};
     let result=Locked(handles,buf,project,folder,path,asset,writing,expected,text);
-    while(handles.Len()>0){Ptr.CallI32(K("CloseHandle"),handles.Pop());}
+    handles.Close();
     Ptr.Free(buf);host.Release(gate);
     return result;
 }
 fn PosixWrite(path:string,expected:string,text:string)->bool{
     if(expected!="" && Raw(path)!=expected){return false;}
-    let temp=path+"."+host.NewRoom()+".tmp";
-    if(!host.CreateExclusive(temp,text)){return false;}
+    let temp=limits.Sibling(path,host.NewRoom(),"/");
+    if(temp=="" || !host.CreateExclusive(temp,text)){return false;}
     if(!host.RenamePath(temp,path)){
         host.RemovePath(temp);
         return false;
@@ -301,7 +307,7 @@ pub fn SaveBoard(root:string,expected:string,text:string)->Snapshot{
     return Access(root,true,expected,text,true,"");
 }
 fn CanvasPath(root:string,path:string)->bool{
-    if(root.Len()>4095 || path.Len()>240 || !path.StartsWith("assets/") ||
+    if(!limits.Fits(path,0) || !path.StartsWith("assets/") ||
        path.Contains("//") || !browser.CanvasPath(path)){return false;}
     // Validate before any conversion to a NUL-terminated Win32 path.
     let rawPath=(root+"/"+path).AsBytes();

@@ -1,0 +1,134 @@
+// A slot plan contains only validated inventory keys. The host checks all
+// directory entries before selecting either numbered or named maps.
+import os;
+import fs;
+import "../render/MmdMaps.wang" as inventory;
+import "../render/MmdSkin.wang" as mmd;
+import "../render/MmdTextures.wang" as paths;
+import "../render/MmdMotion.wang" as motion;
+import "../../packages/wang-gltf/src/SkinPose.wang" as runtime;
+import "../render/MmdStatic.wang" as scene;
+import "../render/SkinUpload.wang" as upload;
+@Version("1")
+
+fn Report(maps:inventory.Maps,ready:upload.Prepared)->json{
+    if(ready.decoded.images.Len()!=maps.slots.Len()){Panic("Invalid MMD: diffuse upload count mismatch");}
+    let rows=Json.Array();
+    var i:int32=0;
+    while(i<maps.slots.Len()){
+        let slot=maps.slots.Get(i);
+        let img=ready.decoded.images.Get(i);
+        let raw=maps.images.Get(slot);
+        let row=Json.Object();
+        Json.Put(row,"slot",Json.FromI64(slot));
+        Json.Put(row,"width",Json.FromI64(img.width));
+        Json.Put(row,"height",Json.FromI64(img.height));
+        Json.Put(row,"bytes",Json.FromI64(raw.Len()));
+        Json.Put(row,"sha256",Json.FromString(Crypto.Sha256Hex(Crypto.HexEncode(raw))));
+        Json.Push(rows,row);
+        i+=1;
+    }
+    return rows;
+}
+
+fn main(){
+    let args=Os.Args();
+    let withMotion=args.Len()>=3 && args.Get(1)=="--motion";
+    var next:int32=1;
+    if(withMotion){next=3;}
+    let scan=args.Len()==2 && args.Get(1)=="--texture-slots";
+    let textures=args.Len()==next+2 && args.Get(next)=="--textures";
+    let cook=args.Len()==4 && args.Get(1)=="--static-glb";
+    if(args.Len()!=next && !scan && !textures && !cook){
+        Panic("Usage: mmd-inspect MODEL [--motion FILE.vmd] [--textures SHA256] | --texture-slots | --static-glb SHA256 OUTPUT.glb");
+    }
+    let path=args.Get(0);
+    let lower=path.ToLower();
+    if(!lower.EndsWith(".pmx") && !lower.EndsWith(".pmd")){Panic("Invalid MMD: expected PMX or PMD");}
+    let data=fs.read_byte_buf(path);
+    let sha=Crypto.Sha256Hex(Crypto.HexEncode(data));
+    if(cook){
+        if(sha!=args.Get(2)){Panic("Invalid MMD: source changed during cook");}
+        let output=args.Get(3);
+        if(!output.EndsWith(".glb")){Panic("Invalid MMD: expected private GLB destination");}
+        let baked=scene.Encode(data);
+        if(!baked.ok){Panic("Invalid MMD: "+baked.error);}
+        if(!lower.EndsWith("."+baked.format)){Panic("Invalid MMD: file extension and header disagree");}
+        fs.write_byte_buf(output,baked.glb);
+        Io.Println(Crypto.Sha256Hex(Crypto.HexEncode(baked.glb)));
+        return;
+    }
+    let maps=inventory.New();
+    if(scan || textures){
+        if(textures && sha!=args.Get(next+1)){Panic("Invalid MMD: source changed during diffuse preflight");}
+        let problem=maps.Scan(data);
+        if(problem!=""){Panic("Invalid MMD: "+problem);}
+        if(scan){
+            let plan=Json.Object();let slots=Json.Array();let keys=Json.Array();
+            var i:int32=0;
+            while(i<maps.slots.Len()){
+                Json.Push(slots,Json.FromI64(maps.slots.Get(i)));
+                Json.Push(keys,Json.FromString(maps.keys.Get(i)));i+=1;
+            }
+            Json.Put(plan,"slots",slots);
+            Json.Put(plan,"keys",keys);
+            Json.Put(plan,"sha256",Json.FromString(sha));
+            Io.Println(Json.Stringify(plan));
+            return;
+        }
+        let reason=maps.Load(path);
+        if(reason!=""){Panic("Invalid MMD: "+reason);}
+    }
+    let result=Preview(data,withMotion,textures,maps.images);
+    let asset=result.asset;
+    if(!asset.ok){Panic("Invalid MMD: "+asset.error);}
+    if(!lower.EndsWith("."+result.format)){Panic("Invalid MMD: file extension and header disagree");}
+    let ready=upload.TryPrepareBudget(asset,60,paths.StudioPixels);
+    if(!ready.ok){Panic("Invalid MMD: "+ready.error);}
+    let report=Json.Object();
+    Json.Put(report,"format",Json.FromString("blackengine.mmd-inspect/1"));
+    Json.Put(report,"ok",Json.FromBool(true));
+    Json.Put(report,"container",Json.FromString(result.format));
+    Json.Put(report,"previewOnly",Json.FromBool(true));
+    Json.Put(report,"sourceVertices",Json.FromI64(result.sourceVertices));
+    Json.Put(report,"vertices",Json.FromI64(asset.positions.Len()/3));
+    Json.Put(report,"triangles",Json.FromI64(asset.indices.Len()/3));
+    Json.Put(report,"materials",Json.FromI64(result.materials));
+    Json.Put(report,"textures",Json.FromI64(result.textureNames.Len()));
+    Json.Put(report,"loadedTextures",Json.FromI64(asset.textures.Len()));
+    Json.Put(report,"missingDiffuse",Json.FromI64(result.missingDiffuse));
+    Json.Put(report,"sdefVertices",Json.FromI64(result.sdefVertices));
+    Json.Put(report,"qdefVertices",Json.FromI64(result.qdefVertices));
+    Json.Put(report,"joints",Json.FromI64(asset.joints.Len()));
+    Json.Put(report,"drawsAt60Joints",Json.FromI64(ready.plan.parts.Len()));
+    Json.Put(report,"fingerprint",Json.FromString(asset.fingerprint));
+    Json.Put(report,"sha256",Json.FromString(sha));
+    if(textures){Json.Put(report,"diffuseMaps",Report(maps,ready));}
+    if (withMotion) {
+        if (!args.Get(2).ToLower().EndsWith(".vmd")) { Panic("Invalid MMD: expected VMD"); }
+        let raw=fs.read_byte_buf(args.Get(2));
+        let binding=motion.Bind(result,raw);
+        if (!binding.ok) { Panic("Invalid MMD: "+binding.error); }
+        let pose=runtime.TryNew(asset);
+        let track=binding.motion;
+        if (!pose.ok || !binding.Sample(asset,pose,0.0,1.0) ||
+            !binding.Sample(asset,pose,track.duration*0.5,1.0) ||
+            !binding.Sample(asset,pose,track.duration,1.0)) { Panic("Invalid MMD: VMD pose sampling failed"); }
+        Json.Put(report,"motionSha256",Json.FromString(Crypto.Sha256Hex(Crypto.HexEncode(raw))));
+        Json.Put(report,"boneTracks",Json.FromI64(binding.nodes.Len()));
+        Json.Put(report,"durationSeconds",Json.FromF64(track.duration));
+        Json.Put(report,"poseSamples",Json.FromI64(3));
+        Json.Put(report,"ignoredMorphs",Json.FromI64(track.morphs));
+        Json.Put(report,"ignoredCameras",Json.FromI64(track.cameras));
+        Json.Put(report,"ignoredLights",Json.FromI64(track.lights));
+        Json.Put(report,"ignoredShadows",Json.FromI64(track.shadows));
+        Json.Put(report,"ignoredIkFrames",Json.FromI64(track.ikFrames));
+    }
+    Io.Println(Json.Stringify(report));
+}
+
+fn Preview(raw:bytes,withMotion:bool,textures:bool,images:List<bytes>)->mmd.Result {
+    if (textures) { return mmd.Import(raw,images,false); }
+    if (withMotion) { return mmd.MotionPreview(raw); }
+    return mmd.Preview(raw);
+}

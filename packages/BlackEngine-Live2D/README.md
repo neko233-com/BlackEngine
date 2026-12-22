@@ -1,0 +1,108 @@
+# BlackEngine-Live2D
+
+纯 Wang 的 Cubism 3 数据包。可核对模型引用，读取表情、动作并采样参数。没有文件、网络、图形或原生库依赖。所有测试使用原创信号和虚构文件名，无角色素材。
+
+**模型边界**　本包只保留 `.moc3` 路径。它不解析二进制模型、不生成网格，也不执行物理、蒙版、口型分析或渲染。文件清单核对不能证明模型内部的参数 ID、范围或可绘制对象有效。
+
+## 在项目中使用
+
+以下声明适用于与 `BlackEngine-Live2D` 同级的 Wang 工程。根据项目的 `wang.toml` 所在位置调整路径。
+
+```toml
+[dependencies]
+live2d = { path = "../BlackEngine-Live2D" }
+```
+
+```wang
+import live2d;
+@Version("1")
+
+@Test
+fn FlagAtHalfSecond() {
+    let p=live2d.New();
+    let files:List<string> = List.New();
+    files.Push("kite.moc3");
+    files.Push("cloth.png");
+    files.Push("wind.motion3.json");
+    let manifest=r#"{"Version":3,"FileReferences":{"Moc":"kite.moc3","Textures":["cloth.png"],"Motions":{"Wind":[{"File":"wind.motion3.json"}]}}}"#;
+    Assert(p.LoadModel(manifest,files));
+    let wind=r#"{"Version":3,"Meta":{"Duration":1,"Fps":30,"Loop":true,"CurveCount":1,"TotalSegmentCount":1,"TotalPointCount":2},"Curves":[{"Target":"Parameter","Id":"Flag","Segments":[0,0,0,1,8]}]}"#;
+    Assert(p.LoadMotion(wind));
+    Assert(p.LoadExpression(r#"{"Type":"Live2D Expression","Parameters":[{"Id":"Flag","Value":2}]}"#));
+    let pose=live2d.Parameters();
+    Assert(pose.Sample(p.motion,0.5));
+    Assert(pose.Apply(p.expression,0.5));
+    AssertEq(pose.Get("Flag"),5.0);
+}
+```
+
+`New()` 返回持有模型、动作与表情的 `Player`。三个 `Load` 方法各自验证候选，失败返回 `false` 并设置 `error`，保留旧内容。成功换模型会清空旧动作与表情。它们是独立操作。要整组切换，请在另一个 `Player` 中完成全部校验，成功后再交给游戏。直接使用各 `Read` 方法时，先检查 `ok`，失败只读取 `error`。加载成功的数据请按只读使用。
+
+## 支持范围
+
+| 入口 | 数据与限制 |
+|---|---|
+| `ReadModel(raw:string) -> Model` | 要求版本 3、`FileReferences.Moc` 与 `Textures` 数组。保留纹理顺序、命名表情、动作组和声音。空组名及名称中的点、方括号都按字面处理。返回的 `files` 按首次出现去重，包括声明的 Physics、Pose、UserData、DisplayInfo、MotionSync 文件。后五种只登记路径。|
+| `Check(model,files) -> string` | 传入相对模型目录的实际文件清单，成功返回空字符串。逐项核对大小写并拒绝重复或冲突项。只接受正斜线分隔的相对路径，拒绝目录回退、驱动器名、URI、反斜线、控制符、百分号和常见设备名。宿主须先核验真实目录、链接和普通文件。|
+| `ReadExpression(raw:string) -> Expression` | `Type` 为 `Live2D Expression`，省略 Version 视为 3。支持 Add（默认）、Multiply、Overwrite。同一表情中 ID 必须唯一。可读 `fadeIn` 和 `fadeOut` 秒数，未设置为 -1。|
+| `ReadMotion(raw:string) -> Motion` | 版本 3，必须有正时长、帧率、曲线数、段数和点数。核对实际计数并拒绝空曲线、重复目标、时间倒退、残段和未知段号。支持线性、三次贝塞尔、阶梯、反向阶梯。贝塞尔时间控制点须不递减，受限模式检查分段的三等分时间（允许 1 毫秒舍入误差），自由模式二分求时间。|
+| `Parameters() -> State` | `Set(id,value)` 写参数基值，`Get(id)` 取 Parameter，`PartValue(id)` 取 PartOpacity，`ModelValue(id)` 取模型 EyeBlink、LipSync 和 Opacity。未赋值的通道返回 0。模型组 ID 从 `model.eyeBlink`、`model.lipSync` 读取。口型组另接受 MouthOpen 作为别名。|
+
+每帧由调用者准备基础参数，传入 `Sample(motion,seconds)` 的是绝对播放秒数（0 至 10⁹）。单次播放停在末值，`Meta.Loop` 缺省为假，启用后在整周期处回到起点。曲线段使用左闭右开区间，最后一点取末值。采样只覆盖当前动作的目标，不清空无关通道。可帧间复用同一状态，按时间二分查找预解析的曲线段。
+
+`Apply(expression,weight)` 将当前参数与完整运算结果按 0 到 1 权重线性混合，提交前检查全部结果。不要在上一帧叠加后的值上重复叠加同一表情。非动作控制的通道须由调用方每帧恢复基值。权重、淡入淡出、眨眼与口型组映射都交给宿主处理。事件内容不执行，其他布局和显示元数据不参与采样。
+
+每个 JSON 最多 4 MiB、32 层、262144 个词法单元，字符串解码后最多 4096 字节。模型上限为 256 个纹理槽、1024 个表情、4096 个动作引用、4096 个去重文件。文件清单最多 65536 项。每个表情或动作最多 4096 个通道，参数绝对值上限 1000000。动作时长为 0.000001 至 86400 秒，帧率大于 0 且不超过 1000。超限输入或不支持的路径与曲线返回错误。
+
+## 只读检查项目
+
+引擎仓库中的 [Agent 入口](../../tools/live2d-asset.ps1) 从目标项目启动[原生检查器](../../src/tools/Live2DInspect.wang)。项目必须有 `blackengine.project/1` 格式的 `blackengine.project.json`。在引擎根目录执行，示例中的工程和模型路径需换成已有文件。
+
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 asset live2d ./MyProject assets/hero/hero.model3.json --sample 500
+```
+
+省略 `--sample` 时从 0 毫秒取样，支持 0 至 86400000 的整数。模型文件位于 `assets/` 下，引用以模型目录为根，路径大小写须匹配，目录和文件均拒绝链接。第一遍只解析工程标记与模型声明，宿主逐一核对路径，第二遍核对模型 SHA-256 后检查资源。返回前再次检查长度及修改时间。命令不创建 GUID、`.meta` 或导入缓存到工程内。请在本地稳定副本上运行，两次检查之间没有文件系统事务保证。
+
+成功时输出一行 `be.live2d-inspect/1` JSON。查看 `files` 获取去重后的相对路径，`motions` 按声明顺序报告分组、文件、声音及各通道值。每个 `expressions` 项独立报告运算、操作数与从零初值按权重 1 得到的示例值，未叠加到动作上。`eyeBlink`、`lipSync` 列出组内参数。报告固定为 `core:false`。
+
+- `textures` 来自实际 PNG 解码。只接受 RGB8 或 RGBA8 非交错图，每张不超过 16 MiB，长宽各不超过 4096，总像素数不超过 33554432。
+- `audio` 对 PCM16 WAV 报告声道、采样率和帧数。MP3 与 OGG 仅核对签名，单文件上限 32 MiB。辅助 JSON 只检查对象结构。
+- `.moc3` 仅检查普通非空文件及尺寸，最多 128 MiB。引用文件总量上限 256 MiB，动作与表情样本的累计编码上限 4 MiB。缺失、陈旧或非法输入都会报错。
+
+## 验证
+
+在 BlackEngine 根目录使用本机已准备的 Wang 编译器。只运行受影响的文件。
+
+```powershell
+. ./scripts/guard.ps1
+$wang = Get-Wang
+$pkg = 'packages/BlackEngine-Live2D'
+Invoke-BeProcess $wang @('check',"$pkg/src/Live2D.wang",'--ownership') 45 -SlotWaitSeconds 15
+foreach ($suite in 'Model','Playback') {
+    $entry = "$pkg/tests/$suite.test.wang"
+    Invoke-BeProcess $wang @('check',$entry,'--ownership') 45 -SlotWaitSeconds 15
+    Invoke-BeProcess $wang @('test',$entry,'--strict','-j','1') 45 -SlotWaitSeconds 15
+    Invoke-BeProcess $wang @('test',$entry,'--strict','--native','-j','1') 60 -SlotWaitSeconds 15
+}
+```
+
+macOS arm64 实测入口与两组测试通过所有权检查。[模型清单](tests/Model.test.wang) 3 项和[参数回放](tests/Playback.test.wang) 6 项在 VM 和 native 各通过 9 项。包含跨目录拒绝、同名冲突、循环边界、非线性时间、控制点约束、无效替换与越界运算不部分写入。未测第三方模型、官方运行时对照、窗口或其他平台。
+
+检查器的定向验证也在仓库根目录执行。
+
+```powershell
+. ./scripts/guard.ps1
+$wang = Get-Wang
+$entry = 'tests/Live2DInspect.test.wang'
+Invoke-BeProcess $wang @('check',$entry,'--ownership') 60
+Invoke-BeProcess $wang @('test',$entry,'--strict','-j','1') 85
+Invoke-BeProcess $wang @('test',$entry,'--strict','--native','-j','1') 85
+pwsh -NoProfile -File ./tools/test-live2d-asset.ps1
+```
+
+macOS arm64 的检查器与测试通过所有权检查，VM 与 native 各通过 2 项。临时项目使用原创 1×1 PNG、2 帧 WAV 和占位文件，含中文与空格路径。实际 `be asset live2d` 读取 5 个去重文件，在默认时间与 500 毫秒分别得到 0 和 4，独立表情值为 2。11 个反例包括错误时间、越界引用、大小写不符、缺失、两类链接、四类损坏文件和过期的清单摘要。项目文件名与哈希前后一致。压缩音频、Windows 与 Linux 未实测。
+
+## 格式依据
+
+字段和段号参见 Live2D 发布的 [model3.json](https://github.com/Live2D/CubismSpecs/blob/master/FileFormats/model3.json.md)、[exp3.json](https://github.com/Live2D/CubismSpecs/blob/master/FileFormats/exp3.json.md) 和 [motion3.json](https://github.com/Live2D/CubismSpecs/blob/master/FileFormats/motion3.json.md)。计算语义参考 [Expression Motion](https://docs.live2d.com/en/cubism-sdk-manual/expression/) 与 [Motion](https://docs.live2d.com/en/cubism-sdk-manual/motion/)。官方工程的资源组织示例见[添加模型](https://docs.live2d.com/en/cubism-sdk-tutorials/model-add-to-sample-project/)。

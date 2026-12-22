@@ -15,6 +15,168 @@ pub class View {
     active:bool; flat:bool; ready:bool; conflict:bool;
     values:List<string>; history:List<string>; index:int32; revision:string; baseline:string;
     edit:int32; draft:string; caret:int32; selected:bool; status:string; confirm:string;
+    fn Reload(root:string){
+        let text=Read(root);
+        var a=cfg.Defaults(self.flat);
+        if(text!=""){a=cfg.Decode(text,self.flat);}
+        if(a.Len()!=10){
+            self.conflict=true;self.status="invalid";return;
+        }
+        self.values=a;self.revision="";self.status="new";
+        if(text!=""){self.revision=Crypto.Sha256(text);self.status="loaded";}
+        self.baseline=cfg.Encode(self.values,self.flat);
+        self.history.Clear();self.history.Push(self.baseline);self.index=0;
+        self.edit=-1;self.conflict=false;self.ready=true;
+    }
+    pub fn Open(root:string,flat:bool){
+        if(self.active){return;}
+        self.live=false;self.stripped=false;self.published="";
+        self.active=true;self.flat=flat;self.ready=false;self.confirm="";self.edit=-1;
+        preview.Seek(self.player,16);
+        Reload(self,root);
+    }
+    pub fn Publication(running:bool,output:string){
+        self.live=running;
+        if(!running){self.published="";self.stripped=false;return;}
+        if(output.Contains("live-emitter=0\r\n") || output.Contains("live-emitter=0\n")){self.stripped=true;}
+        self.published=src.LiveSummary(output);
+    }
+    fn Save(root:string){
+        let next=cfg.Encode(self.values,self.flat);
+        if(!self.active || !self.ready || self.conflict || next=="" || (self.revision!="" && !Dirty(self))){return;}
+        self.status="failed";
+        let gate=host.Lock(root+"/"+PATH);
+        if(Ptr.IsNull(gate)){return;}
+        if(Matches(self,root) && Publish(self,root,next)){
+            self.baseline=next;self.revision=Crypto.Sha256(next);self.status="saved";
+        }else if(!Matches(self,root)){self.conflict=true;self.status="conflict";}
+        host.Release(gate);
+    }
+    fn Record(){
+        let text=cfg.Encode(self.values,self.flat);
+        if(self.history.Get(self.index)==text){return;}
+        let next:List<string> = List.New();
+        var i:int32=0;
+        if(self.index>=48){i=self.index-47;}
+        while(i<=self.index){next.Push(self.history.Get(i));i+=1;}
+        next.Push(text);self.history=next;self.index=self.history.Len()-1;self.status="";
+    }
+    fn Undo(delta:int32){
+        let i=self.index+delta;
+        if(i>=0 && i<self.history.Len()){
+            self.index=i;self.values=cfg.Decode(self.history.Get(i),self.flat);self.status="";
+        }
+    }
+    fn Begin(i:int32){
+        self.edit=i;self.selected=true;self.draft=self.values.Get(i);self.caret=self.draft.Len();self.status="";
+    }
+    fn Apply()->bool{
+        if(self.edit<0){return true;}
+        if(!cfg.Acceptable(self.edit,self.draft,self.flat)){self.status="range";return false;}
+        self.values.Set(self.edit,self.draft);
+        self.edit=-1;self.status="";Record(self);return true;
+    }
+    fn Input(v:gui.Ui){
+        if(v.ctrl && v.key==65){self.selected=true;return;}
+        if(v.ctrl && v.key==67 && self.selected){gui.copy(self.draft);return;}
+        let n=self.draft.Len();
+        if(v.key==35 || v.key==36 || v.key==37 || v.key==39){
+            if(v.key==36 || (v.key==37 && self.selected)){self.caret=0;}
+            else if(v.key==35 || (v.key==39 && self.selected)){self.caret=n;}
+            else if(v.key==37 && self.caret>0){self.caret-=1;}
+            else if(v.key==39 && self.caret<n){self.caret+=1;}
+            self.selected=false;return;
+        }
+        var lo=self.caret;var hi=self.caret;var added="";
+        if(self.selected){lo=0;hi=n;}
+        if(v.key==8){if(lo==hi && lo>0){lo-=1;}}
+        else if(v.key==46){if(lo==hi && hi<n){hi+=1;}}
+        else if(v.ctrl && v.key==86){added=gui.paste().Trim();}
+        else if(v.key==258){added=v.text;}
+        else{return;}
+        if(n+added.Len()-hi+lo>16 || added.Contains("\n") || added.Contains("\r") || added.Contains("\t")){return;}
+        self.draft=self.draft.Substr(0,lo)+added+self.draft.Substr(hi,n-hi);
+        self.caret=lo+added.Len();self.selected=false;self.status="";
+    }
+    pub fn Event(v:gui.Ui,root:string){
+        var id="";
+        if(v.key==513){
+            if(!v.target.StartsWith("fx:") && !v.target.StartsWith("edit:fx")){return;}
+            id=v.target;
+        }
+        if(v.key==27){
+            if(self.confirm!=""){self.confirm="";return;}
+            if(self.edit>=0){self.edit=-1;self.status="";return;}
+            id="fx:close";
+        }
+        if(id=="fx:close" || id=="fx:reload"){
+            if(Dirty(self) && self.confirm!=id){self.confirm=id;return;}
+            self.confirm="";
+            if(id=="fx:close"){self.active=false;self.player=preview.Preview();}
+            else{Reload(self,root);}
+            return;
+        }
+        if(!self.ready){return;}
+        if(v.key==513 || v.key==256 || v.key==258 || (v.key>0 && v.key<256)){self.confirm="";}
+        if(self.values.Get(8)=="true"){
+            // These controls never submit an unfinished edit or change undo state.
+            let p=self.player;
+            if(self.edit<0 && !v.ctrl){
+                if(v.key==32){id="fx:play";}
+                if(v.key==37){id="fx:prev";}
+                if(v.key==39){id="fx:next";}
+                if(v.key==36){id="fx:zero";}
+                if(v.key==35){preview.Seek(p,120);return;}
+            }
+            if(id=="fx:play"){preview.Toggle(p,Time.NowMs());return;}
+            if(id=="fx:prev"){preview.Seek(p,p.cursor-1);return;}
+            if(id=="fx:next"){preview.Seek(p,p.cursor+1);return;}
+            if(id=="fx:zero"){preview.Seek(p,0);return;}
+            if(id=="fx:seek"){
+                preview.Seek(p,(v.host.x-(v.width-900)/2-34+1)/2);return;
+            }
+        }
+        if(v.ctrl && v.key==83){id="fx:save";}
+        if(v.ctrl && v.key==90){id="fx:undo";}
+        if(v.ctrl && v.key==89){id="fx:redo";}
+        if(id=="fx:undo" || id=="fx:redo"){
+            if(self.edit>=0){self.edit=-1;self.status="";return;}
+            if(id=="fx:undo"){Undo(self,-1);}else{Undo(self,1);}
+            return;
+        }
+        if(v.key==9 || v.key==13){
+            let i=self.edit;
+            if(Apply(self) && v.key==9){
+                // Follow the rendered order: emission, color, then XYZ.
+                var next=i+1;
+                if(i==3){next=7;}
+                if(i==7){next=4;}
+                if(i==6){next=0;}
+                Begin(self,next);
+            }
+            return;
+        }
+        if(id==""){if(self.edit>=0){Input(self,v);}return;}
+        if(!Apply(self)){return;}
+        if(id=="fx:save"){Save(self,root);return;}
+        if(id=="fx:copy"){
+            self.status="failed";
+            if(gui.copy(cfg.Encode(self.values,self.flat))){self.status="copied";}
+            return;
+        }
+        var i:int32=0;
+        while(i<8){
+            if(id=="edit:fx"+ToString(i)){Begin(self,i);return;}
+            i+=1;
+        }
+        if(id=="fx:enabled" || (id=="fx:canvas" && !self.flat)){
+            var flag:int32=8;
+            if(id=="fx:canvas"){flag=9;}
+            var value="true";
+            if(self.values.Get(flag)=="true"){value="false";}
+            self.values.Set(flag,value);Record(self);
+        }
+    }
 }
 pub fn View()->View{
     let h:List<string> = List.New();
@@ -38,33 +200,10 @@ fn Read(root:string)->string{
     if(text==""){return "!";}
     return text;
 }
-fn Reload(m:View,root:string){
-    let text=Read(root);
-    var a=cfg.Defaults(m.flat);
-    if(text!=""){a=cfg.Decode(text,m.flat);}
-    if(a.Len()!=10){
-        m.conflict=true;m.status="invalid";return;
-    }
-    m.values=a;m.revision="";m.status="new";
-    if(text!=""){m.revision=Crypto.Sha256(text);m.status="loaded";}
-    m.baseline=cfg.Encode(a,m.flat);
-    m.history.Clear();m.history.Push(m.baseline);m.index=0;
-    m.edit=-1;m.conflict=false;m.ready=true;
-}
-pub fn Open(m:View,root:string,flat:bool){
-    if(m.active){return;}
-    m.live=false;m.stripped=false;m.published="";
-    m.active=true;m.flat=flat;m.ready=false;m.confirm="";m.edit=-1;
-    preview.Seek(m.player,16);
-    Reload(m,root);
-}
+fn Reload(m:View,root:string){m.Reload(root);}
+pub fn Open(m:View,root:string,flat:bool){m.Open(root,flat);}
 // A successful save is not an acknowledgement from the signed publisher.
-pub fn Publication(m:View,running:bool,output:string){
-    m.live=running;
-    if(!running){m.published="";m.stripped=false;return;}
-    if(output.Contains("live-emitter=0\r\n") || output.Contains("live-emitter=0\n")){m.stripped=true;}
-    m.published=src.LiveSummary(output);
-}
+pub fn Publication(m:View,running:bool,output:string){m.Publication(running,output);}
 fn Matches(m:View,root:string)->bool{
     let current=Read(root);
     if(current=="!"){return false;}
@@ -91,146 +230,17 @@ fn Publish(m:View,root:string,next:string)->bool{
     Ptr.Free(tmp);Ptr.Free(dest);
     return ok && Read(root)==next;
 }
-fn Save(m:View,root:string){
-    let next=cfg.Encode(m.values,m.flat);
-    if(!m.active || !m.ready || m.conflict || next=="" || (m.revision!="" && !Dirty(m))){return;}
-    m.status="failed";
-    let gate=host.Lock(root+"/"+PATH);
-    if(Ptr.IsNull(gate)){return;}
-    if(Matches(m,root) && Publish(m,root,next)){
-        m.baseline=next;m.revision=Crypto.Sha256(next);m.status="saved";
-    }else if(!Matches(m,root)){m.conflict=true;m.status="conflict";}
-    host.Release(gate);
-}
-fn Record(m:View){
-    let text=cfg.Encode(m.values,m.flat);
-    if(m.history.Get(m.index)==text){return;}
-    let next:List<string> = List.New();
-    var i:int32=0;
-    if(m.index>=48){i=m.index-47;}
-    while(i<=m.index){next.Push(m.history.Get(i));i+=1;}
-    next.Push(text);m.history=next;m.index=next.Len()-1;m.status="";
-}
-fn Undo(m:View,delta:int32){
-    let i=m.index+delta;
-    if(i>=0 && i<m.history.Len()){
-        m.index=i;m.values=cfg.Decode(m.history.Get(i),m.flat);m.status="";
-    }
-}
-fn Begin(m:View,i:int32){
-    m.edit=i;m.selected=true;m.draft=m.values.Get(i);m.caret=m.draft.Len();m.status="";
-}
-fn Apply(m:View)->bool{
-    if(m.edit<0){return true;}
-    if(!cfg.Acceptable(m.edit,m.draft,m.flat)){m.status="range";return false;}
-    m.values.Set(m.edit,m.draft);
-    m.edit=-1;m.status="";Record(m);return true;
-}
-fn Input(m:View,v:gui.Ui){
-    if(v.ctrl && v.key==65){m.selected=true;return;}
-    if(v.ctrl && v.key==67 && m.selected){gui.copy(m.draft);return;}
-    let n=m.draft.Len();
-    if(v.key==35 || v.key==36 || v.key==37 || v.key==39){
-        if(v.key==36 || (v.key==37 && m.selected)){m.caret=0;}
-        else if(v.key==35 || (v.key==39 && m.selected)){m.caret=n;}
-        else if(v.key==37 && m.caret>0){m.caret-=1;}
-        else if(v.key==39 && m.caret<n){m.caret+=1;}
-        m.selected=false;return;
-    }
-    var lo=m.caret;var hi=m.caret;var added="";
-    if(m.selected){lo=0;hi=n;}
-    if(v.key==8){if(lo==hi && lo>0){lo-=1;}}
-    else if(v.key==46){if(lo==hi && hi<n){hi+=1;}}
-    else if(v.ctrl && v.key==86){added=gui.paste().Trim();}
-    else if(v.key==258){added=v.text;}
-    else{return;}
-    if(n+added.Len()-hi+lo>16 || added.Contains("\n") || added.Contains("\r") || added.Contains("\t")){return;}
-    m.draft=m.draft.Substr(0,lo)+added+m.draft.Substr(hi,n-hi);
-    m.caret=lo+added.Len();m.selected=false;m.status="";
-}
+fn Save(m:View,root:string){m.Save(root);}
+fn Record(m:View){m.Record();}
+fn Undo(m:View,delta:int32){m.Undo(delta);}
+fn Begin(m:View,i:int32){m.Begin(i);}
+fn Apply(m:View)->bool{return m.Apply();}
+fn Input(m:View,v:gui.Ui){m.Input(v);}
 pub fn Animate(m:View)->bool{
     if(!m.active || !m.ready || !m.player.playing){return false;}
     return preview.Update(m.player,Time.NowMs());
 }
-pub fn Event(m:View,v:gui.Ui,root:string){
-    var id="";
-    if(v.key==513){
-        if(!v.target.StartsWith("fx:") && !v.target.StartsWith("edit:fx")){return;}
-        id=v.target;
-    }
-    if(v.key==27){
-        if(m.confirm!=""){m.confirm="";return;}
-        if(m.edit>=0){m.edit=-1;m.status="";return;}
-        id="fx:close";
-    }
-    if(id=="fx:close" || id=="fx:reload"){
-        if(Dirty(m) && m.confirm!=id){m.confirm=id;return;}
-        m.confirm="";
-        if(id=="fx:close"){m.active=false;m.player=preview.Preview();}
-        else{Reload(m,root);}
-        return;
-    }
-    if(!m.ready){return;}
-    if(v.key==513 || v.key==256 || v.key==258 || (v.key>0 && v.key<256)){m.confirm="";}
-    if(m.values.Get(8)=="true"){
-        // These controls never submit an unfinished edit or change undo state.
-        let p=m.player;
-        if(m.edit<0 && !v.ctrl){
-            if(v.key==32){id="fx:play";}
-            if(v.key==37){id="fx:prev";}
-            if(v.key==39){id="fx:next";}
-            if(v.key==36){id="fx:zero";}
-            if(v.key==35){preview.Seek(p,120);return;}
-        }
-        if(id=="fx:play"){preview.Toggle(p,Time.NowMs());return;}
-        if(id=="fx:prev"){preview.Seek(p,p.cursor-1);return;}
-        if(id=="fx:next"){preview.Seek(p,p.cursor+1);return;}
-        if(id=="fx:zero"){preview.Seek(p,0);return;}
-        if(id=="fx:seek"){
-            preview.Seek(p,(v.host.x-(v.width-900)/2-34+1)/2);return;
-        }
-    }
-    if(v.ctrl && v.key==83){id="fx:save";}
-    if(v.ctrl && v.key==90){id="fx:undo";}
-    if(v.ctrl && v.key==89){id="fx:redo";}
-    if(id=="fx:undo" || id=="fx:redo"){
-        if(m.edit>=0){m.edit=-1;m.status="";return;}
-        if(id=="fx:undo"){Undo(m,-1);}else{Undo(m,1);}
-        return;
-    }
-    if(v.key==9 || v.key==13){
-        let i=m.edit;
-        if(Apply(m) && v.key==9){
-            // Follow the rendered order: emission, color, then XYZ.
-            var next=i+1;
-            if(i==3){next=7;}
-            if(i==7){next=4;}
-            if(i==6){next=0;}
-            Begin(m,next);
-        }
-        return;
-    }
-    if(id==""){if(m.edit>=0){Input(m,v);}return;}
-    if(!Apply(m)){return;}
-    if(id=="fx:save"){Save(m,root);return;}
-    if(id=="fx:copy"){
-        m.status="failed";
-        if(gui.copy(cfg.Encode(m.values,m.flat))){m.status="copied";}
-        return;
-    }
-    var i:int32=0;
-    while(i<8){
-        if(id=="edit:fx"+ToString(i)){Begin(m,i);return;}
-        i+=1;
-    }
-    if(id=="fx:enabled" || (id=="fx:canvas" && !m.flat)){
-        var flag:int32=8;
-        if(id=="fx:canvas"){flag=9;}
-        var value="true";
-        if(m.values.Get(flag)=="true"){value="false";}
-        m.values.Set(flag,value);Record(m);
-    }
-}
+pub fn Event(m:View,v:gui.Ui,root:string){m.Event(v,root);}
 
 let PANEL:int64=0x313131;
 let BAR:int64=0x202020;

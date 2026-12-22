@@ -1,0 +1,153 @@
+// Build host only. The caller checks the unsigned PE, works on one exclusive
+// copy in a private directory and publishes only after resource readback.
+import os;
+import binary;
+@Version("1")
+
+fn K(name:string)->ptr{return Ptr.Resolve("kernel32.dll",name);}
+
+fn Wide(path:string)->ptr{
+    let data=Ptr.ToCstr(path);
+    if(Ptr.IsNull(data)){return Ptr.Null();}
+    let convert=K("MultiByteToWideChar");
+    let n=Ptr.CallI32(convert,65001,8,data,-1,0,0);
+    if(n<2 || n>32768 || Ptr.CallI32(K("lstrlenA"),data)!=path.AsBytes().Len()){
+        Ptr.Free(data);
+        return Ptr.Null();
+    }
+    let text=Ptr.Alloc(n*2);
+    let ok=!Ptr.IsNull(text) && Ptr.CallI32(convert,65001,8,data,-1,text,n)==n;
+    Ptr.Free(data);
+    if(!ok && !Ptr.IsNull(text)){Ptr.Free(text);return Ptr.Null();}
+    return text;
+}
+
+// Accept the reviewed UTF-8 manifest only. Preserve the checkout's line endings.
+pub fn Reviewed(xml:string)->bool{
+    return xml.Len()<=1024 && Crypto.Sha256Hex(Crypto.HexEncode(xml.Replace("\r\n","\n").AsBytes()))==
+        "ad2716dcccbc7c3f34c9726d942705120999a4b79cd5cab12758791cb0f7acae";
+}
+
+// Only the unsigned x64 native output from the Wang linker is eligible.
+// In particular a VM launcher can carry a payload after the last section.
+pub fn Blocker(h:bytes,size:int64)->string{
+    if(h.Len()<64 || binary.read_le(h,0,2)!=0x5a4d){return "Missing DOS header";}
+    let offset=binary.read_le(h,60,4);
+    if(offset<64 || offset+264>h.Len()){return "Missing PE header";}
+    let pe=offset as int32;
+    let count=binary.read_le(h,pe+6,2);
+    let flags=binary.read_le(h,pe+22,2);
+    if(binary.read_le(h,pe,4)!=0x4550 || binary.read_le(h,pe+4,2)!=0x8664 ||
+        flags/2%2!=1 || flags/8192%2!=0 || binary.read_le(h,pe+20,2)!=240 ||
+        binary.read_le(h,pe+24,2)!=0x20b || binary.read_le(h,pe+132,4)!=16 ||
+        count<1 || count>96 || pe+264+40*count>h.Len()){return "Expected native x64 PE32+ executable";}
+    let subsystem=binary.read_le(h,pe+92,2);
+    if(subsystem!=2 && subsystem!=3){return "Expected GUI or console application";}
+    if(binary.read_le(h,pe+168,4)!=0 || binary.read_le(h,pe+172,4)!=0){return "Refusing PE signature";}
+    if(binary.read_le(h,pe+152,4)!=0 || binary.read_le(h,pe+156,4)!=0){return "Refusing existing resources";}
+    if(binary.read_le(h,pe+88,4)!=0){return "Refusing existing checksum";}
+    if(binary.read_le(h,pe+248,4)!=0 || binary.read_le(h,pe+252,4)!=0){return "Refusing managed executable";}
+    var end:int64=0;
+    var i:int32=0;
+    while(i<count){
+        let section=pe+264+40*i;
+        let n=binary.read_le(h,section+16,4);
+        let at=binary.read_le(h,section+20,4);
+        if(n>0 && (at<pe+264+40*count || at+n>size)){return "Invalid section extent";}
+        if(n>0 && at+n>end){end=at+n;}
+        i+=1;
+    }
+    if(end==0 || size!=end){return "Refusing PE overlay";}
+    return "";
+}
+
+fn ReadHeader(file:ptr,buffer:ptr)->string{
+    if(Ptr.CallI32(K("GetFileInformationByHandle"),file,buffer)==0 ||
+        Ptr.LoadI32(buffer)/1024%2!=0 || Ptr.LoadI32(Ptr.Add(buffer,40))!=1 ||
+        Ptr.CallI32(K("GetFileSizeEx"),file,buffer)==0){return "Expected an unlinked file";}
+    let size=Ptr.LoadI64(buffer);
+    if(size<512 || size>536870912){return "Unexpected Windows build size";}
+    let n=Math.Imin(size,8192);
+    let read=Ptr.Add(buffer,8192);
+    if(Ptr.CallI32(K("ReadFile"),file,buffer,n,read,0)==0 || Ptr.LoadI32(read)!=n){return "Cannot read build header";}
+    let data=Bytes.New(n as int32);
+    var i:int32=0;
+    while(i<n){data[i]=Ptr.LoadU8(Ptr.Add(buffer,i)) as int32;i+=1;}
+    return Blocker(data,size);
+}
+
+fn Preflight(path:ptr)->string{
+    let buffer=Ptr.Alloc(8200);
+    if(Ptr.IsNull(buffer)){return "Cannot allocate header buffer";}
+    let file=Ptr.CallPtr(K("CreateFileW"),path,-2147483648,0,0,3,2097280,0);
+    Ptr.StorePtr(buffer,file);
+    var reason="Cannot open private executable";
+    if(!Ptr.IsNull(file) && Ptr.LoadI64(buffer)!= -1){
+        reason=ReadHeader(file,buffer);
+        Ptr.CallI32(K("CloseHandle"),file);
+    }
+    Ptr.Free(buffer);
+    return reason;
+}
+
+fn Check(file:ptr,manifest:bytes)->bool{
+    // LOAD_LIBRARY_AS_DATAFILE_EXCLUSIVE | LOAD_LIBRARY_AS_IMAGE_RESOURCE
+    // does not execute the application, load its imports or invoke DllMain.
+    let module=Ptr.CallPtr(K("LoadLibraryExW"),file,0,96);
+    if(Ptr.IsNull(module)){return false;}
+    let resource=Ptr.CallPtr(K("FindResourceW"),module,1,24);
+    var ok=false;
+    if(!Ptr.IsNull(resource) && Ptr.CallI32(K("SizeofResource"),module,resource)==manifest.Len()){
+        let handle=Ptr.CallPtr(K("LoadResource"),module,resource);
+        if(!Ptr.IsNull(handle)){
+            let address=Ptr.CallPtr(K("LockResource"),handle);
+            if(!Ptr.IsNull(address)){
+                var i:int32=0;
+                while(i<manifest.Len() && Ptr.LoadU8(Ptr.Add(address,i))==manifest[i]){i+=1;}
+                ok=i==manifest.Len();
+            }
+        }
+    }
+    return Ptr.CallI32(K("FreeLibrary"),module)!=0 && ok;
+}
+
+fn Add(file:ptr,xml:string)->bool{
+    let data=Ptr.ToCstr(xml);
+    if(Ptr.IsNull(data)){return false;}
+    let update=Ptr.CallPtr(K("BeginUpdateResourceW"),file,0);
+    if(Ptr.IsNull(update)){Ptr.Free(data);return false;}
+    // RT_MANIFEST, CREATEPROCESS_MANIFEST_RESOURCE_ID, LANG_NEUTRAL.
+    let written=Ptr.CallI32(K("UpdateResourceW"),update,24,1,0,data,xml.AsBytes().Len());
+    var discard:int32=0;
+    if(written==0){discard=1;}
+    let committed=Ptr.CallI32(K("EndUpdateResourceW"),update,discard);
+    Ptr.Free(data);
+    return written!=0 && committed!=0;
+}
+
+fn main(){
+    let args=Os.Args();
+    if(os.platform()!="windows" || args.Len()!=3 || (args.Get(0)!="verify" && args.Get(0)!="embed")){
+        Panic("Expected the Windows distribution build host");
+    }
+    let raw=Crypto.HexDecodeBytes(args.Get(1));
+    let path=raw.AsString();
+    if(!path.StartsWith("\\\\?\\") || !path.EndsWith("\\candidate.exe") || path.Contains("\\..\\")){
+        Panic("Expected a private candidate.exe");
+    }
+    let manifest=Crypto.HexDecodeBytes(args.Get(2));
+    let xml=manifest.AsString();
+    if(!Reviewed(xml)){Panic("Unreviewed Windows manifest");}
+    let file=Wide(path);
+    if(Ptr.IsNull(file)){Panic("Invalid Windows build path");}
+    if(args.Get(0)=="embed"){
+        let reason=Preflight(file);
+        if(reason!=""){Ptr.Free(file);Panic(reason);}
+    }
+    let written=args.Get(0)=="verify" || Add(file,xml);
+    let ok=written && Check(file,manifest);
+    Ptr.Free(file);
+    if(!written){Panic("Win32 manifest update failed");}
+    if(!ok){Panic("Win32 manifest readback failed");}
+    Io.Println("BE_MANIFEST_OK");
+}

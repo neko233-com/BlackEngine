@@ -1,0 +1,90 @@
+import "../src/core/ImageIo.wang" as io;
+import binary;
+import checksum;
+import fs;
+@Version("1")
+
+fn Append(input:bytes,tag:bytes,payload:bytes)->bytes{
+    let p=input.Len();
+    let n=payload.Len();
+    let out=Bytes.New(p+12+n);
+    Assert(binary.copy(out,0,input,0,p));
+    binary.write_be(out,p,4,n);
+    Assert(binary.copy(out,p+4,tag,0,4));
+    Assert(binary.copy(out,p+8,payload,0,n));
+    let crc=checksum.new_crc32();
+    Assert(crc.write_window(out,p+4,n+4));
+    binary.write_be(out,p+8+n,4,crc.sum());
+    return out;
+}
+
+fn Fixture(width:int32,height:int32,kind:int32,raw:bytes)->bytes{
+    let header=Bytes.New(13);
+    binary.write_be(header,0,4,width);
+    binary.write_be(header,4,4,height);
+    header[8]=8;
+    header[9]=kind;
+    var data=Append(Crypto.HexDecodeBytes("89504e470d0a1a0a"),b"IHDR",header);
+    if(kind==3){data=Append(data,b"PLTE",Crypto.HexDecodeBytes("102030aabbcc"));}
+    if(kind==2 && width==1){data=Append(data,b"tRNS",Crypto.HexDecodeBytes("001100220033"));}
+    let stream=Bytes.New(11+raw.Len());
+    stream[0]=120;stream[1]=1;stream[2]=1;
+    binary.write_le(stream,3,2,raw.Len());
+    binary.write_le(stream,5,2,65535-raw.Len());
+    Assert(binary.copy(stream,7,raw,0,raw.Len()));
+    binary.write_be(stream,7+raw.Len(),4,checksum.adler32(raw));
+    return Append(Append(data,b"IDAT",stream),b"IEND",Bytes.New(0));
+}
+
+@Test
+fn GrayAlphaPaletteAndWideRgb(){
+    fs.mkdir_all("build/shots");
+    let path="build/shots/image-io-formats.png";
+    // Sub and Paeth each predict against the previous unfiltered sample.
+    fs.write_byte_buf(path,Fixture(2,2,0,Crypto.HexDecodeBytes("010a03040201")));
+    let gray=io.LoadPng(path,1024,16,100000);
+    Assert(gray.ok && gray.rgba.Len()==16);
+    AssertEq(gray.rgba.Get(4),13);
+    AssertEq(gray.rgba.Get(9),12);
+    AssertEq(gray.rgba.Get(14),14);
+    AssertEq(gray.rgba.Get(15),255);
+    fs.write_byte_buf(path,Fixture(2,1,4,Crypto.HexDecodeBytes("0042277900")));
+    let alpha=io.LoadPng(path,1024,8,100000);
+    Assert(alpha.ok && alpha.rgba.Get(1)==66 && alpha.rgba.Get(3)==39 && alpha.rgba.Get(7)==0);
+    let frame=io.LoadPngImage(path,1024,8,100000);
+    Assert(frame.ok && frame.img.rgb.Get(3)==121);
+    fs.write_byte_buf(path,Fixture(2,1,3,Crypto.HexDecodeBytes("000100")));
+    let palette=io.LoadPng(path,1024,8,100000);
+    Assert(palette.ok && palette.rgba.Get(0)==170 && palette.rgba.Get(5)==32);
+    let wide=Bytes.New(4097*3+1);
+    wide[4097*3]=71;
+    fs.write_byte_buf(path,Fixture(4097,1,2,wide));
+    let rgb=io.LoadPng(path,16384,4097*4,1000000);
+    Assert(rgb.ok && rgb.w==4097 && rgb.rgba.Get(4097*4-2)==71);
+}
+
+@Test
+fn RgbKeepsOpaqueAlphaAtFileApi(){
+    fs.mkdir_all("build/shots");
+    let path="build/shots/image-io-key.png";
+    fs.write_byte_buf(path,Fixture(1,1,2,Crypto.HexDecodeBytes("00112233")));
+    let rgb=io.LoadPng(path,1024,4,100000);
+    Assert(rgb.ok && rgb.rgba.Get(0)==17 && rgb.rgba.Get(2)==51);
+    AssertEq(rgb.rgba.Get(3),255);
+}
+
+@Test
+fn RejectBadIndexAndBudget(){
+    fs.mkdir_all("build/shots");
+    let path="build/shots/image-io-reject.png";
+    let png=Fixture(1,1,3,Crypto.HexDecodeBytes("0002"));
+    fs.write_byte_buf(path,png);
+    let bad=io.LoadPng(path,1024,4,100000);
+    Assert(!bad.ok && bad.error=="bad_palette" && bad.rgba.Len()==0);
+    AssertEq(io.LoadPng(path,1024,3,100000).error,"output_limit");
+    AssertEq(io.LoadPng(path,1024,4,5).error,"work_limit");
+    AssertEq(io.LoadPng(path,png.Len()-1,4,100000).error,"byte_limit");
+    png[png.Len()-1]=0;
+    fs.write_byte_buf(path,png);
+    AssertEq(io.LoadPng(path,1024,4,100000).error,"checksum_mismatch");
+}

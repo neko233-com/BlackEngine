@@ -1,0 +1,153 @@
+// Short untimed native check. All three inputs start in a stock duel.
+// Session consumes the captured press, while a second, unrendered Combat
+// instance supplies the per-step reference without pose, HUD or post effects.
+import gui;
+import "AppEvents.wang" as events;
+import "CounterTape.wang" as tape;
+import "FinalFrames.wang" as frames;
+import "../src/Arena.wang" as arena;
+import "../src/Combat.wang" as game;
+import "../src/Impact.wang" as impact;
+import "../src/Input.wang" as input;
+import "../src/Melee.wang" as melee;
+import "../src/Presentation.wang" as presentation;
+import "../src/Pulse.wang" as pulse;
+import "../src/Session.wang" as session;
+import "../../../src/render/FixedTick.wang" as fixed;
+@Version("1")
+
+// QueueKey targets only this process. The injected single-key event
+// cannot represent a held chord, so D+Space uses the session's token path.
+// Deliver J and E independently through gui.poll + the actual window reader,
+// then sample release before advancing the tick. Neither poll advances time.
+fn WindowEdge(v:gui.Ui,live:session.Session,code:int64,key:int64) {
+    events.QueueKey(code);
+    gui.poll(v);
+    Assert(!v.close && v.key==key);
+    Assert(live.Poll(v,-1,0,0)==0);
+    Assert(!live.paused && live.keys.focused && !live.keys.reset && !live.keys.quit);
+}
+
+fn Run(v:gui.Ui,scene:arena.View,post:impact.Pass,r:presentation.Renderer,focus:input.Controls,mode:int64) {
+    let live=session.New();
+    let control=input.New();
+    let tokens: List<string> = List.New();
+    var eventsRead:int64=0;
+    let feedback=pulse.New();
+    let tick=fixed.DtFromFps(120);
+    let clock=fixed.StepperNew(tick,8);
+    let hit=tape.Impact(mode);
+    scene.pose.Reset();
+    var state=tape.New(mode);
+    var prior=tape.New(mode);
+    var refState=tape.New(mode);
+    var frame:int64=0;
+    var tap:int64=0;
+    var slide:int64=0;
+    var link:int64=0;
+    var seen:int64=0;
+    var checkedHint:int64=0;
+    var digest:int64=7;
+    // Include the end of recovery. Each frame always contains two fixed
+    // steps, so odd-tick impacts first appear one simulation tick later.
+    while (frame<80) {
+        gui.poll(v);
+        input.Poll(focus,v);
+        Assert(focus.focused && !v.close && !focus.quit && v.width==1280 && v.height==720);
+        input.Consume(focus);
+        let advance=fixed.StepperAdvance(clock,fixed.DtFromFps(60),tick);
+        Assert(advance.Ok && !advance.Overflow && advance.Steps==2);
+        let visual=frame*1000000/60;
+        var check=false;
+        var i:int64=0;
+        while (i<advance.Steps) {
+            tape.Feed(control,mode,refState.tick);
+            tokens.Clear();
+            if (control.dx==1) { tokens.Push("D"); }
+            if (control.dodge) { tokens.Push("SPACE"); }
+            Assert(live.Feed(tokens,-1,0,0)==0);
+            if (control.attack || control.field) {
+                if (control.attack) { WindowEdge(v,live,38,74); }
+                else { WindowEdge(v,live,14,69); }
+                eventsRead+=1;
+                tokens.Clear();
+                Assert(live.Feed(tokens,-1,0,0)==0);
+            }
+            Assert(live.keys.attack==control.attack && live.keys.field==control.field);
+            if (live.keys.dodge) {
+                Assert(live.keys.attack && live.keys.dx==1 && live.keys.heldX==0);
+                tap=state.tick+1;
+            }
+            prior=state;
+            state=live.Step(prior);
+            refState=game.Step(refState,control.dx,control.dz,control.attack,control.dodge,control.slow,control.field);
+            input.Consume(control);
+            scene.Observe(state);
+            if (state.dodge>prior.dodge) { slide=state.tick; }
+            if (state.attack>prior.attack) {
+                Assert(scene.pose.active && prior.dodge==1 && prior.queuedAttack>0);
+                link=state.tick;
+            }
+            if (melee.Damaged(prior,state)) {
+                Assert(!feedback.Feedback(visual,visual,0));
+                if (state.hits>prior.hits) {
+                    Assert(state.tick==hit && state.enemyHp==105 && state.stop==7);
+                    check=true;
+                }
+            }
+            let hash=game.Hash(state);
+            Assert(hash==game.Hash(refState) && state.tick==frame*2+i+1);
+            digest=(digest*1000003+hash)%2147483647;
+            i+=1;
+        }
+        let age=feedback.HintAge(visual);
+        let pulseAge=feedback.Age(visual);
+        Assert(pulseAge==1000);
+        r.DrawSession(v,scene,post,prior,state,advance.Alpha,age,pulseAge,0,true,live.paused);
+        if (check) {
+            Assert(age==0 && seen==0 && link==hit-6 && slide==link-16);
+            if (mode==1) { Assert(slide-tap==7); } else { Assert(slide==tap); }
+            seen=state.tick;
+            frames.DisabledDuel(v,r,scene,post,prior,state,advance.Alpha);
+        } else if (seen>0 && state.tick==seen+12) {
+            Assert(age==100);
+            frames.MarkerWidth(v,108);
+            checkedHint+=1;
+        } else if (seen>0 && state.tick==seen+24) {
+            Assert(age==200);
+            frames.MarkerWidth(v,0);
+            checkedHint+=1;
+        }
+        Assert(game.Hash(state)==game.Hash(refState));
+        gui.present(v);
+        frame+=1;
+        if (state.tick>=hit+26) { break; }
+    }
+    Assert(seen==hit+hit%2 && state.attack==0 && !scene.pose.active && clock.Overflows==0);
+    Assert(checkedHint==2);
+    Assert(state.hits==1 && state.counters==0 && state.enemyHp==105);
+    let hash=game.Hash(state);
+    if (mode==2) { Assert(eventsRead==2); } else { Assert(eventsRead==1); }
+    Io.Println("branch={mode} appkit_events={eventsRead} sampled={tap} dodge={slide} attack={link} hit={hit} first_draw_tick={seen} checked={state.tick} hp={state.hp}/{state.enemyHp} hash={hash} trace={digest} dropped={clock.Overflows}");
+    live.Blur();
+    input.Release(control);
+}
+
+fn main() {
+    let v=gui.window("Chrono Arena    /    Buffered cut",1280,720);
+    let scene=arena.New(v);
+    scene.CounterDemo(true);
+    let post=impact.New(v);
+    let r=presentation.New(false);
+    let focus=input.New();
+    events.WaitFocused(focus,v);
+    var mode:int64=0;
+    while (mode<3) {
+        Run(v,scene,post,r,focus,mode);
+        mode+=1;
+    }
+    input.Release(focus);
+    impact.Release(v,post);
+    arena.Release(v,scene);
+    gui.shutdown(v);
+}

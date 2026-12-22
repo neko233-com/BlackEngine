@@ -1,6 +1,6 @@
 #requires -Version 7.5
-# Pinned Demo2D's tag() writes lowercase chunk names. Its raster already
-# contains interleaved bytes, not packed RGB words. Correct the new COPY only.
+# Demo2D now writes RGB8 and uppercase PNG chunks in the reviewed source.
+# Keep the staging guard without rewriting the verified encoder.
 param([Parameter(Mandatory)][string]$Stage,[Parameter(Mandatory)][string]$Id)
 $ErrorActionPreference = 'Stop'
 if ([IO.Path]::GetFileName($Stage) -cnotmatch '^\.be-create-[a-f0-9]{32}$') { throw 'Expected a new template staging directory' }
@@ -8,14 +8,6 @@ if ($Id -ne 'demo2d') { return }
 $file = Join-Path $Stage 'src/Anime.wang'
 $text = [IO.File]::ReadAllText($file).Replace("`r`n","`n")
 $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text)))
-if ($hash -ne '3AA376EAF920BA1EA161C50216B7756DA37002DD42D09826DB595CF14C9EE26D') {
+if ($hash -ne 'D75C88197BE2DD80CF21E9104328D3C49B90548DFC8A97DC8E66662A08286E92') {
     throw 'Review the Demo2D PNG encoder before updating the template revision'
 }
-$text = $text.Replace('alpha.IndexOf(ch) + 97','alpha.IndexOf(ch) + 65')
-foreach ($item in 'g1','b2') {
-    $channel = $item[0]
-    $offset = $item[1]
-    $value = "f.rgb.Get((base + $offset) as int32)"
-    $text = $text.Replace("Chan$($channel.ToString().ToUpper())($value) % 256",$value)
-}
-[IO.File]::WriteAllText($file,$text)

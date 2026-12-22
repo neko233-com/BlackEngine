@@ -1,0 +1,118 @@
+// Opt-in attribution for the existing stress replay. Keep samples in
+// frame order and emit the slowest host poll and frame after shutdown.
+import "FrameProfile.wang" as profile;
+import "BudgetAttribution.wang" as budget;
+@Version("1")
+
+pub class Samples {
+    events: List<int64>;
+    focus: List<int64>;
+    lookup: List<int64>;
+    active: List<int64>;
+    order: List<int64>;
+    keyboard: List<int64>;
+    windowMap: List<int64>;
+    tickInput: List<int64>;
+    tickWorld: List<int64>;
+    host: List<int64>;
+    count: int32;
+    peak: int32;
+
+    pub fn Tick(index: int64,feed: int64,world: int64,consume: int64) {
+        Assert(index>=0 && index<2 && feed>=0 && world>=0 && consume>=0);
+        let n=self.count*2+(index as int32);
+        self.tickInput.Set(n,feed+consume);
+        self.tickWorld.Set(n,world);
+    }
+
+    pub fn Record(start: int64,polled: int64,reading: int64,checked: int64,
+                  sampled: int64,done: int64,hostEnd: int64,mapped: int64,
+                  lookup: int64,active: int64,order: int64) {
+        Assert(start<=polled && polled<=reading && reading<=checked && checked<=sampled && sampled<=done && done<=hostEnd);
+        let n=self.count;
+        Assert(self.tickInput.Get(n*2)+self.tickInput.Get(n*2+1)==mapped);
+        self.events.Set(n,polled-start);
+        self.focus.Set(n,checked-reading);
+        Assert(lookup+active+order<=checked-reading);
+        self.lookup.Set(n,lookup);
+        self.active.Set(n,active);
+        self.order.Set(n,order);
+        self.keyboard.Set(n,sampled-checked);
+        self.windowMap.Set(n,done-sampled);
+        self.host.Set(n,hostEnd-start);
+        if (self.host.Get(n)>self.host.Get(self.peak)) { self.peak=n; }
+        self.count+=1;
+    }
+
+    fn Row(name: string,n: int32,b: profile.Block) {
+        let host=self.host.Get(n);
+        let poll=self.events.Get(n);
+        let front=self.focus.Get(n);
+        let keys=self.keyboard.Get(n);
+        let map=self.windowMap.Get(n);
+        let other=host-poll-front-keys-map;
+        let steps=self.tickInput.Get(n*2)+self.tickInput.Get(n*2+1);
+        Assert(other>=0 && host+steps==b.inputs.Get(n));
+        let frame=b.intervals.Get(n);
+        let present=b.presents.Get(n);
+        let index=n+1;
+        Io.Println("split {name} sample={index} lookup_us={self.lookup.Get(n)} active_us={self.active.Get(n)} order_us={self.order.Get(n)}");
+        Io.Println("split {name} sample={index} frame_us={frame} host_us={host} events_us={poll} focus_us={front} keys_us={keys} map_us={map} other_us={other} tick_input_us={steps} present_us={present}");
+    }
+
+    // Inspect only frames already late at the instant before present.
+    // order is a subset of focus; never count it twice in host totals.
+    pub fn Before(b: profile.Block) -> BeforePresent {
+        Assert(self.count==b.count);
+        let row=new BeforePresent {count:0,events:0,focus:0,order:0,keys:0,input:0};
+        var i:int32=0;
+        while (i<self.count) {
+            if (b.intervals.Get(i)-b.presents.Get(i)>budget.LIMIT) {
+                let mapped=self.tickInput.Get(i*2)+self.tickInput.Get(i*2+1);
+                Assert(self.host.Get(i)+mapped==b.inputs.Get(i));
+                row.count+=1;
+                row.events+=self.events.Get(i);
+                row.focus+=self.focus.Get(i);
+                row.order+=self.order.Get(i);
+                row.keys+=self.keyboard.Get(i);
+                row.input+=b.inputs.Get(i);
+            }
+            i+=1;
+        }
+        Assert(row.order<=row.focus && row.focus+row.events+row.keys<=row.input);
+        return row;
+    }
+
+    pub fn ReportBefore(b: profile.Block) {
+        let row=self.Before(b);
+        Io.Println("split over_before_present samples={row.count} sum_input_us={row.input} sum_events_us={row.events} sum_focus_us={row.focus} of_which_order_us={row.order} sum_keys_us={row.keys}");
+    }
+
+    pub fn Report(b: profile.Block) {
+        Assert(self.count>0 && self.count==self.host.Len() && self.count==b.count);
+        profile.Stage(self.events,"split events");
+        profile.Stage(self.focus,"split focus");
+        profile.Stage(self.lookup,"split lookup");
+        profile.Stage(self.active,"split active");
+        profile.Stage(self.order,"split order");
+        profile.Stage(self.keyboard,"split keys");
+        profile.Stage(self.windowMap,"split window_map");
+        profile.Stage(self.host,"split host");
+        profile.Stage(self.tickInput,"split tick_input");
+        profile.Stage(self.tickWorld,"split tick_world");
+        self.Row("peak_host",self.peak,b);
+        self.Row("peak_frame",b.longest,b);
+    }
+}
+
+pub class BeforePresent {
+    count:int64; events:int64; focus:int64; order:int64; keys:int64; input:int64;
+}
+
+pub fn New(frames: int64) -> Samples {
+    return new Samples { events:profile.Series(frames),focus:profile.Series(frames),
+        lookup:profile.Series(frames),active:profile.Series(frames),order:profile.Series(frames),
+        keyboard:profile.Series(frames),windowMap:profile.Series(frames),
+        tickInput:profile.Series(2*frames),tickWorld:profile.Series(2*frames),
+        host:profile.Series(frames),count:0,peak:0 };
+}

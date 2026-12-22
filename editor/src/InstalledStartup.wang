@@ -1,0 +1,364 @@
+// Entry for an installed native Editor. Source checkouts always use explicit
+// arguments. Never use the launcher cwd or a project to find engine tools.
+import "Host.wang" as host;
+import "Source.wang" as src;
+import os;
+import jsonwire;
+import gui;
+import "ProjectPaths.wang" as limits;
+@Version("1")
+
+pub class Launch {
+    engine:string;root:string;error:string;created:bool;
+}
+fn Fail(message:string)->Launch{
+    return new Launch{engine:"",root:"",error:message,created:false};
+}
+fn Absolute(path:string,platform:string)->bool{
+    if(path.Len()<2 || path.EndsWith("/") || path.Contains("//") || path.Contains("..") ||
+        path.Contains("/./") || path.EndsWith("/.") || path.Contains("\"") || path.Contains("\\")){return false;}
+    if(platform=="windows"){
+        if(path.Len()<4 || path.Substr(1,2)!=":/" || path.Substr(2,path.Len()-2).Contains(":")){return false;}
+        let letter=path.Substr(0,1).ToLower().AsBytes()[0];
+        return letter>=97 && letter<=122;
+    }
+    return (platform=="macos" || platform=="linux") && path.StartsWith("/") && !path.Contains(":");
+}
+fn Normalize(path:string,platform:string)->string{
+    if(platform=="windows"){return path.Replace("\\","/");}
+    return path;
+}
+fn Program(platform:string)->string{
+    if(platform=="windows"){return "Editor.exe";}
+    return "Editor";
+}
+pub fn Engine(executable:string,platform:string)->string{
+    let path=Normalize(executable,platform);
+    if(!Absolute(path,platform)){return "";}
+    let parts=path.Split("/");
+    if(parts.Len()<6){return "";}
+    let target=parts.Get(parts.Len()-3);
+    if(target!=platform+"-x64" && target!=platform+"-arm64"){return "";}
+    let tail="/bootstrap/"+target+"/bin/"+Program(platform);
+    if(!path.EndsWith(tail)){return "";}
+    let root=path.Substr(0,path.Len()-tail.Len());
+    if(!Absolute(root,platform)){return "";}
+    return root;
+}
+// Windows Full ships a second copy of the prebuilt editor at the extraction
+// root. A name alone is not an installation. The normal bootstrap layout
+// continues to work without this compatibility copy.
+fn AliasCandidate(executable:string)->string{
+    let path=Normalize(executable,"windows");
+    let suffix="/BlackEngine-Editor.exe";
+    if(!Absolute(path,"windows") || !path.EndsWith(suffix) || limits.Local(path)==""){return "";}
+    let root=path.Substr(0,path.Len()-suffix.Len());
+    if(!Absolute(root,"windows")){return "";}
+    let parts=root.ToLower().Split("/");
+    if(parts.Len()>=3 && parts.Get(parts.Len()-3)=="bootstrap" && parts.Get(parts.Len()-1)=="bin"){return "";}
+    return root;
+}
+
+fn HashText(value:string)->bool{
+    if(value.Len()!=64){return false;}
+    let bytes=value.AsBytes();
+    for i in 0..bytes.Len(){
+        let c=bytes.Get(i);
+        if((c<48 || c>57) && (c<97 || c>102)){return false;}
+    }
+    return true;
+}
+
+// Full distributions exceed the 96-key budget of scene objects. Scan the
+// two-level inventory once, with separate keys for files and root fields.
+fn Inventory(text:string)->Map<string,string>{
+    let values:Map<string,string> = Map.New();
+    let data=text.AsBytes();
+    let scan=jsonwire.scan_window(data,0,data.Len(),1048576,2,65536);
+    if(!scan.ok || scan.tokens.Len()==0 || scan.tokens.Get(0).kind!="object_start"){return Map.New();}
+    var depth:int32=0;
+    var i:int32=0;
+    while(i<scan.tokens.Len()){
+        let token=scan.tokens.Get(i);
+        if(token.kind=="object_start"){depth+=1;}
+        else if(token.kind=="object_end"){depth-=1;}
+        else if(token.kind=="key"){
+            let key=jsonwire.decode_string_window(data,token.start,token.end-token.start,4096,4096);
+            if(!key.ok){return Map.New();}
+            var name=key.data.AsString();
+            if(name=="" || name.StartsWith("/")){return Map.New();}
+            if(depth==2){name="/"+name;}
+            if(values.Has(name)){return Map.New();}
+            let next=scan.tokens.Get(i+2);
+            if(name=="files"){
+                if(next.kind!="object_start"){return Map.New();}
+                values.Set(name,"object");
+            }else if((name=="withModel" || name=="withDownloader") && (next.kind=="true" || next.kind=="false")){
+                values.Set(name,next.kind);
+            }else{
+                if(next.kind!="string"){return Map.New();}
+                let value=jsonwire.decode_string_window(data,next.start,next.end-next.start,1024,1024);
+                if(!value.ok){return Map.New();}
+                let field=value.data.AsString();
+                if(depth==2 && !HashText(field)){return Map.New();}
+                values.Set(name,field);
+            }
+        }
+        i+=1;
+    }
+    return values;
+}
+fn Value(data:Map<string,string>,key:string)->string{
+    if(!data.Has(key)){return "";}
+    return data.Get(key);
+}
+fn AliasBytes(meta:string)->int64{
+    let raw=src.Raw(src.Raw(src.Raw(meta,"apps"),"editor"),"bytes");
+    if(raw=="" || raw.Len()>9 || raw.StartsWith("0")){return 0;}
+    let digits=raw.AsBytes();
+    for i in 0..digits.Len(){if(digits.Get(i)<48 || digits.Get(i)>57){return 0;}}
+    let n=ParseI64(raw);
+    if(n>536870912){return 0;}
+    return n;
+}
+// Match Read-BeRuntimeLock's numeric release and optional pre-release suffix.
+fn ReleaseName(text:string)->bool{
+    let bytes=text.AsBytes();
+    var dots:int32=0;
+    var digit=false;
+    var suffix=false;
+    for i in 0..bytes.Len(){
+        let c=bytes.Get(i);
+        if(c>=48 && c<=57){digit=true;}
+        else if(suffix){
+            if(c!=45 && c!=46 && (c<65 || c>90) && (c<97 || c>122)){return false;}
+        }else if(c==46 && digit && dots<2){dots+=1;digit=false;}
+        else if(c==45 && digit && dots==2 && i+1<bytes.Len()){suffix=true;}
+        else{return false;}
+    }
+    return digit && dots==2;
+}
+fn AliasMatches(data:Map<string,string>,runtime:string)->bool{
+    let bundle="/bootstrap/windows-x64/";
+    let bin=bundle+"bin/";
+    let release=Value(data,"release");
+    if(Value(data,"schema")!="be.desktop-distribution/1" || Value(data,"target")!="windows-x64" ||
+       Value(data,"profile")!="Full" || Value(data,"launcher")!="bootstrap/windows-x64/bin/Editor.exe" ||
+       !ReleaseName(release) || runtime.Len()>8192 || !src.Valid(runtime) || src.Str(runtime,"schema")!="be.desktop/1" ||
+       src.Str(runtime,"target")!="windows-x64" || src.Str(runtime,"release")!=release ||
+       Value(data,bundle+"runtime.json")!=Crypto.Sha256(runtime)){return false;}
+    let app=src.Raw(src.Raw(runtime,"apps"),"editor");
+    let hash=src.Str(app,"sha256");
+    if(src.Str(app,"file")!="Editor.exe" || !HashText(hash) || AliasBytes(runtime)==0 ||
+       Value(data,"/BlackEngine-Editor.exe")!=hash || Value(data,bin+"Editor.exe")!=hash){return false;}
+    let fonts=["fonts/NotoSansSC-Regular.ttf","fonts/NotoSerifSC-Regular.ttf"];
+    for i in 0..fonts.Len(){
+        let name=fonts.Get(i);
+        let original=Value(data,bin+name);
+        if(original=="" || Value(data,"/"+name)!=original){return false;}
+    }
+    return true;
+}
+fn CheckedAlias(executable:string,data:Map<string,string>,runtime:string)->string{
+    let root=AliasCandidate(executable);
+    if(root=="" || !AliasMatches(data,runtime)){return "";}
+    return root;
+}
+pub fn WindowsAliasRoot(executable:string,distribution:string,runtime:string)->string{
+    return CheckedAlias(executable,Inventory(distribution),runtime);
+}
+pub fn ProjectRoot(profile:string,engine:string,platform:string)->string{
+    let base=Normalize(profile,platform);
+    if(!Absolute(base,platform) || !Absolute(engine,platform)){return "";}
+    let root=base+"/BlackEngine/Projects/Demo3D";
+    let install=engine.ToLower();
+    let project=root.ToLower();
+    if(project==install || project.StartsWith(install+"/") || install.StartsWith(project+"/")){return "";}
+    return root;
+}
+pub fn Files()->List<string>{
+    return ["blackengine.project.json","game.settings.json","player.settings.json","wang.toml",
+        "assets/devices.json","assets/game.graph.json","assets/icon.svg","assets/main.scene","assets/night.scene.json",
+        "assets/player.audio.json","assets/player.texture.json","assets/preview.png","assets/stone.texture.json",
+        "assets/warm.layers.json","assets/models/lunar.glb","assets/models/orbit.glb",
+        "src/Anime3d.wang","src/Bits.wang","src/Demo3d.wang","src/Frame.wang","src/gameplay.wang","src/ImageIo.wang",
+        "src/main.wang","src/Png.wang","src/ShotCheck.wang","src/Wmath.wang"];
+}
+fn PlainTree(path:string)->bool{
+    var i:int32=1;
+    if(host.IsWindows()){i=3;}
+    while(i<path.Len()){
+        if(path.Substr(i,1)=="/" && !host.PlainDirectory(path.Substr(0,i))){return false;}
+        i+=1;
+    }
+    return host.PlainDirectory(path);
+}
+fn Read(path:string,limit:int64)->string{
+    let b=host.BoundedSnapshot(path,limit,true,1);
+    if(Ptr.IsNull(b.data)){return "";}
+    let text=host.DecodeText(b,true);
+    Ptr.Free(b.data);
+    return text;
+}
+fn ProjectValid(path:string)->bool{
+    if(!PlainTree(path+"/assets") || !PlainTree(path+"/src")){return false;}
+    let meta=host.Manifest(path);
+    return src.Valid(meta) && src.Str(meta,"format")=="blackengine.project/1" &&
+        src.Str(meta,"template")=="demo3d" && src.Str(meta,"entry")=="src/main.wang" &&
+        src.Str(meta,"graph")=="assets/game.graph.json" && host.ScenePath(path,meta)=="assets/main.scene" &&
+        host.GameplayPath(path,meta)=="src/gameplay.wang" && host.Safe(path+"/src/main.wang") &&
+        src.GameOk(Read(path+"/game.settings.json",4096)) && src.SceneOk(Read(path+"/assets/main.scene",1048576));
+}
+fn Within(root:string,path:string)->bool{
+    return root!="" && (root==path || path.StartsWith(root+"/") || (root.EndsWith("/") && path.StartsWith(root)));
+}
+// Use the system SHA-256 provider, not an allocation the size of an EXE
+// (Host.BoundedSnapshot caps its whole-file reads at 32 MiB). One handle
+// covers the identity checks, length and all reads. No extension is loaded
+// from the installation directory, and no file name comes from JSON.
+fn Kernel(name:string)->ptr{return Ptr.Resolve("kernel32.dll",name);}
+fn Cng(lib:ptr,name:string)->ptr{
+    let text=Ptr.ToCstr(name);
+    let address=Ptr.CallPtr(Kernel("GetProcAddress"),lib,text);
+    Ptr.Free(text);
+    return address;
+}
+fn MatchesBytes(lib:ptr,file:ptr,size:int64,algorithm:ptr,scratch:ptr,expected:string)->bool{
+    let state=Ptr.Add(scratch,65536);
+    let count=Ptr.Add(state,8);
+    if(Ptr.CallI32(Cng(lib,"BCryptCreateHash"),algorithm,state,0,0,0,0,0)!=0){return false;}
+    let hash=Ptr.LoadPtr(state);
+    let update=Cng(lib,"BCryptHashData");
+    let read=Kernel("ReadFile");
+    var left=size;
+    var ok=true;
+    while(left>0 && ok){
+        let chunk=Math.Imin(65536,left);
+        ok=Ptr.CallI32(read,file,scratch,chunk,count,0)!=0 && Ptr.LoadI32(count)==chunk &&
+            Ptr.CallI32(update,hash,scratch,chunk,0)==0;
+        left-=chunk;
+    }
+    if(ok){ok=Ptr.CallI32(Cng(lib,"BCryptFinishHash"),hash,scratch,32,0)==0;}
+    Ptr.CallI32(Cng(lib,"BCryptDestroyHash"),hash);
+    if(!ok){return false;}
+    let digits="0123456789abcdef";
+    var actual="";
+    for i in 0..32{
+        let b=Ptr.LoadU8(Ptr.Add(scratch,i as int64));
+        let hi=b/16;let lo=b%16;
+        actual+=digits.Substr(hi as int32,1)+digits.Substr(lo as int32,1);
+    }
+    return actual==expected;
+}
+fn AliasFile(lib:ptr,file:string,expected:string,size:int64,algorithm:ptr,scratch:ptr)->bool{
+    if(!host.Safe(file) || !HashText(expected)){return false;}
+    let wide=gui.to_utf16(limits.Local(file));
+    let h=Ptr.CallPtr(Kernel("CreateFileW"),wide,-2147483648,1,0,3,2097280,0);
+    Ptr.Free(wide);
+    Ptr.StorePtr(scratch,h);
+    if(Ptr.IsNull(h) || Ptr.LoadI64(scratch)==-1){return false;}
+    var ok=false;
+    if(Ptr.CallI32(Kernel("GetFileType"),h)==1 &&
+       Ptr.CallI32(Kernel("GetFileInformationByHandle"),h,scratch)!=0 &&
+       Ptr.LoadI32(scratch)/1024%2==0 && Ptr.LoadI32(scratch)/16%2==0 &&
+       Ptr.LoadI32(Ptr.Add(scratch,40))==1 && host.SameFile(h,file) &&
+       Ptr.CallI32(Kernel("GetFileSizeEx"),h,scratch)!=0){
+        let n=Ptr.LoadI64(scratch);
+        if(n>0 && ((size>0 && n==size) || (size==0 && n<=134217728))){
+            ok=MatchesBytes(lib,h,n,algorithm,scratch,expected);
+        }
+    }
+    Ptr.CallI32(Kernel("CloseHandle"),h);
+    return ok;
+}
+fn AliasFiles(root:string,inventory:Map<string,string>,size:int64)->bool{
+    let bin="/bootstrap/windows-x64/bin/";
+    if(!host.IsWindows() || !PlainTree(root+"/fonts") || !PlainTree(root+bin+"fonts")){return false;}
+    let dll=gui.to_utf16("bcrypt.dll");
+    let lib=Ptr.CallPtr(Kernel("LoadLibraryExW"),dll,0,2048); // LOAD_LIBRARY_SEARCH_SYSTEM32
+    Ptr.Free(dll);
+    if(Ptr.IsNull(lib)){return false;}
+    let valid=CheckAliasFiles(lib,root,bin,inventory,size);
+    Ptr.CallI32(Kernel("FreeLibrary"),lib);
+    return valid;
+}
+fn CheckAliasFiles(lib:ptr,root:string,bin:string,inventory:Map<string,string>,size:int64)->bool{
+    let required=["BCryptOpenAlgorithmProvider","BCryptCreateHash","BCryptHashData",
+        "BCryptFinishHash","BCryptDestroyHash","BCryptCloseAlgorithmProvider"];
+    for i in 0..required.Len(){if(Ptr.IsNull(Cng(lib,required.Get(i)))){return false;}}
+    let scratch=Ptr.Alloc(65552);
+    if(Ptr.IsNull(scratch)){return false;}
+    let name=gui.to_utf16("SHA256");
+    let status=Ptr.CallI32(Cng(lib,"BCryptOpenAlgorithmProvider"),scratch,name,0,0);
+    Ptr.Free(name);
+    if(status!=0){Ptr.Free(scratch);return false;}
+    let algorithm=Ptr.LoadPtr(scratch);
+    let editor=Value(inventory,"/BlackEngine-Editor.exe");
+    var ok=AliasFile(lib,root+"/BlackEngine-Editor.exe",editor,size,algorithm,scratch) &&
+        AliasFile(lib,root+bin+"Editor.exe",editor,size,algorithm,scratch);
+    let fonts=["fonts/NotoSansSC-Regular.ttf","fonts/NotoSerifSC-Regular.ttf"];
+    for i in 0..fonts.Len(){
+        let font=fonts.Get(i);
+        let hash=Value(inventory,"/"+font);
+        ok=ok && AliasFile(lib,root+"/"+font,hash,0,algorithm,scratch) && AliasFile(lib,root+bin+font,hash,0,algorithm,scratch);
+    }
+    Ptr.CallI32(Cng(lib,"BCryptCloseAlgorithmProvider"),algorithm,0);
+    Ptr.Free(scratch);
+    return ok;
+}
+pub fn Prepare()->Launch{
+    let platform=os.platform();
+    let path=Normalize(host.ExecutablePath(),platform);
+    var root=Engine(path,platform);
+    let alias=root=="" && platform=="windows";
+    var target="windows-x64";
+    if(alias){root=AliasCandidate(path);}
+    if(root==""){return Fail("Expected installed Editor location or --engine and --project arguments.");}
+    if(!alias){
+        let parts=path.Split("/");
+        target=parts.Get(parts.Len()-3);
+    }
+    let bundle=root+"/bootstrap/"+target;
+    var home=host.Getenv("HOME");
+    if(host.IsWindows()){home=Normalize(host.Getenv("USERPROFILE"),platform);}
+    let project=ProjectRoot(home,root,platform);
+    if(project==""){return Fail("Expected a local user profile outside the installation.");}
+    if(host.Getenv("WANG_SANDBOX")!=""){
+        let result=Sys.FsRoot();
+        let fence=Normalize(Json.AsString(Json.Get(result,"value")),platform);
+        if(!Json.AsBool(Json.Get(result,"ok")) || !Within(fence,root) || !Within(fence,home)){
+            return Fail("WANG_SANDBOX does not include the installation and user profile. Use an explicitly permitted project.");
+        }
+    }
+    if(!PlainTree(bundle+"/bin") || !host.Safe(root+"/tools/templates.ps1")){return Fail("Incomplete Editor installation.");}
+    let meta=Read(bundle+"/runtime.json",8192);
+    if(!src.Valid(meta) || src.Str(meta,"schema")!="be.desktop/1" || src.Str(meta,"target")!=target ||
+        src.Str(src.Raw(src.Raw(meta,"apps"),"editor"),"file")!=Program(platform)){
+        return Fail("The installed Editor and runtime manifest disagree. Repair the installation.");
+    }
+    if(alias){
+        let data=Inventory(Read(root+"/distribution.json",1048576));
+        if(CheckedAlias(path,data,meta)!=root || !AliasFiles(root,data,AliasBytes(meta))){
+            return Fail("Windows Full editor or private fonts failed verification. Restore the complete package and open bootstrap/windows-x64/bin/Editor.exe.");
+        }
+    }
+    if(!PlainTree(home)){return Fail("Expected a local user profile outside the installation.");}
+    let marker="blackengine.installed-project/1 Demo3D";
+    var created=false;
+    if(!host.PlainDirectory(project)){
+        let seed=root+"/Projects/Demo3D";
+        if(!PlainTree(seed+"/assets/models") || !ProjectValid(seed)){return Fail("Invalid installed Demo3D. Repair the installation.");}
+        created=host.SeedDemo(seed,home,Files(),marker);
+        if(!created && !host.PlainDirectory(project)){
+            return Fail("Cannot create "+project+". Check permissions, available space, conflicting paths and the installed sample.");
+        }
+    }
+    if(!PlainTree(project) || Read(project+"/.blackengine-starter",128)!=marker){
+        return Fail("Another folder occupies "+project+". Move it aside or open it explicitly. Nothing was replaced.");
+    }
+    if(!ProjectValid(project)){
+        return Fail("Cannot open "+project+". Repair it or move it aside to create a new sample. Nothing was replaced.");
+    }
+    if(!host.EnterStarterProject(project)){return Fail("Cannot enter the private project directory: "+project);}
+    return new Launch{engine:root,root:project,error:"",created:created};
+}

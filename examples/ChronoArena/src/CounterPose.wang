@@ -1,0 +1,240 @@
+// Player presentation only. All distances are in Warrior's local space,
+// with +X forward. Combat keeps its own hit test and counter damage rules.
+import "Combat.wang" as game;
+import "../../../packages/action-timing/src/ActionTiming.wang" as timing;
+@Version("1")
+
+fn Ease(x: float64) -> float64 {
+    let t=Math.Max(0.0,Math.Min(1.0,x));
+    return t*t*(3.0-2.0*t);
+}
+
+// Both sword paths use the authored frame, never the input clock. At
+// frame 11 the sword has reached its apex and the old ribbon is gone.
+let TURN: float64 = 11.0;
+
+pub fn AttackFrame(attack:int64,first:int64,second:int64) -> float64 {
+    return timing.PlaybackCombo(game.ATTACK_TICKS-attack,game.ATTACK_TICKS-1,
+        first,second,game.DEFAULT_STRIKE_OFFSET,game.SECOND_CONTACT_FRAME);
+}
+
+pub fn Returning(frame:float64,second:int64) -> bool {
+    return second>0 && frame>TURN;
+}
+
+pub fn ComboTrail(frame:float64) -> float64 {
+    if (frame<=TURN) { return Ease((TURN-frame)/5.0); }
+    return Ease((frame-TURN)/5.0)*(1.0-Ease((frame-16.0)/4.0));
+}
+
+// A standing cut travels down first. Bring the blade back up through
+// the same contact angle at frame 16, then lower it to neutral.
+pub fn SlashPitch(frame:float64,second:int64) -> float64 {
+    if (!Returning(frame,second)) { return Math.Max(-0.6,1.38-0.214*frame); }
+    return -0.6+1.392*Ease((frame-12.0)/8.0)-0.452*Ease((frame-20.0)/3.0);
+}
+
+// Clip the new ribbon to the angle already swept since the turn. The
+// standing cut starts low, so a full arc would reach under the floor.
+pub fn ReturnArc(pitch:float64,linked:bool) -> float64 {
+    var covered=pitch+0.6;
+    if (linked) { covered=1.475-pitch; }
+    return Math.Max(0.0,Math.Min(1.55,covered));
+}
+
+// The second move in a chain starts at the low end of the first cut.
+// Its authored contact angles are the same as a standing slash.
+pub fn RisingPitch(frame:float64,second:int64) -> float64 {
+    let up= -0.5+1.192*Ease((frame-2.0)/8.0)+0.625*Ease((frame-6.0)/5.0);
+    if (second==0) { return up-0.977*Ease((frame-TURN)/12.0); }
+    return up-1.79*Ease((frame-TURN)/8.0)+0.813*Ease((frame-19.0)/4.0);
+}
+
+// Sample the event already latched by Combat. A paused sample has no
+// side effects, even when several frames render between world steps.
+pub fn BladeGlow(s:game.State) -> float64 {
+    if (s.activeStart<=0 || s.attack<=0) { return 0.0; }
+    return EventGlow(s.notifyAge);
+}
+
+pub fn EventGlow(age:int64) -> float64 {
+    if (age<0) { return 0.0; }
+    return 1.0-Ease((age as float64)/12.0);
+}
+
+// Number of pulses released, including misses. Keep the last pulse
+// visible during recovery instead of inventing an extra tick of damage.
+pub fn Released(s:game.State) -> int64 {
+    if (s.activeStart<=0 || s.stage!=3 || s.attack<=0) { return 0; }
+    var elapsed=game.ATTACK_TICKS-s.attack;
+    if (elapsed<s.activeStart) { return 0; }
+    if (elapsed>s.activeEnd) { elapsed=s.activeEnd; }
+    return 1+(elapsed-s.activeStart)/s.pulseEvery;
+}
+
+pub fn WaveAge(s:game.State) -> int64 {
+    let ordinal=Released(s);
+    if (ordinal==0) { return -1; }
+    return game.ATTACK_TICKS-s.attack-s.activeStart-(ordinal-1)*s.pulseEvery;
+}
+
+pub fn FinishPitch(s:game.State) -> float64 {
+    let t=game.ATTACK_TICKS-s.attack;
+    let drop=Ease((t as float64)/(s.activeStart as float64));
+    let settle=Ease(((t-s.activeEnd) as float64)/((game.ATTACK_TICKS-1-s.activeEnd) as float64));
+    let age=WaveAge(s);
+    var recoil=0.0;
+    if (age>=0) { recoil=0.17*(1.0-Ease((age as float64)/3.0)); }
+    return 1.317-1.387*drop+0.41*settle+recoil*(1.0-settle);
+}
+
+pub class Pose {
+    // Add lean/rise to neutral lean and breathing. Replace walking stride.
+    lean: float64; rise: float64; stride: float64;
+    // Add to both the right glove and the grip, after torso motion.
+    handX: float64; handY: float64; pitch: float64; trail: float64;
+    active: bool; lastDodgeTick: int64;
+    observed: int64; armed: bool;
+
+    fn Neutral() {
+        self.lean=0.0; self.rise=0.0; self.stride=0.0;
+        self.handX=0.0; self.handY=0.0; self.pitch=0.34; self.trail=0.0;
+    }
+
+    fn Planted() {
+        self.lean=0.21; self.rise= -0.22; self.stride=0.16;
+        self.handX= -0.15; self.handY= -0.12; self.pitch= -0.40; self.trail=0.0;
+    }
+
+    fn Channels(dodge: int64,attack: int64,worldTick: int64,frame: float64) {
+        if (dodge>1) {
+            let t=(16-dodge) as float64;
+            let drop=Ease(t/6.0);
+            let plant=Ease((t-6.0)/9.0);
+            let slide=drop*(1.0-plant);
+            // Carry a little of the walking phase into the trailing foot.
+            let gait=Math.Sin(0.176*(worldTick as float64));
+            self.lean=0.31*drop-0.10*plant;
+            self.rise= -0.28*drop+0.06*plant;
+            self.stride=(0.025+0.025*gait)*slide+0.16*plant;
+            self.handX= -0.23*drop+0.08*plant;
+            self.handY=0.05*drop-0.17*plant;
+            self.pitch=0.34-0.26*drop-0.48*plant;
+            self.trail=0.0;
+            return;
+        }
+        if (dodge==1 || attack==game.ATTACK_TICKS) { self.Planted(); return; }
+        if (attack<=1 || attack>game.ATTACK_TICKS) { self.Neutral(); return; }
+
+        // The reference cut peaks at frame six. Only presentation samples
+        // the retimed curve. Link recognition still uses whole world steps.
+        self.Planted();
+        let t=frame;
+        let push=Ease(t/4.0);
+        let cut=Ease((t-3.0)/8.0);
+        let settle=Ease((t-10.0)/10.0);
+        let sheathe=Ease((t-11.0)/12.0);
+        self.lean+=0.045*push-0.35*cut+0.095*settle;
+        self.rise+=0.055*push+0.24*cut-0.075*settle;
+        self.stride+=0.025*push-0.25*cut+0.065*settle;
+        self.handX+=0.235*push-0.16*cut+0.075*sheathe;
+        self.handY+=0.455*cut-0.335*sheathe;
+        self.pitch+= -0.025*push+1.90*cut-1.135*sheathe;
+        self.trail=Ease((t-3.0)/3.0)*(1.0-Ease((t-10.0)/4.0));
+    }
+
+    // From the apex of the rising cut, transfer weight onto the front
+    // foot and lead the returning blade with the wrist. Rebuild from
+    // the same apex every sample so a held frame never adds motion.
+    fn ReturnStroke(frame:float64) {
+        let down=Ease((frame-TURN)/8.0);
+        let rest=1.0-Ease((frame-19.0)/4.0);
+        self.lean=(self.lean+0.245*down)*rest;
+        self.rise=(self.rise-0.15*down)*rest;
+        self.stride=(self.stride+0.18*down)*rest;
+        self.handX=(self.handX+0.14*down)*rest;
+        self.handY=(self.handY-0.38*down)*rest;
+        self.pitch=0.34+(self.pitch-2.02*down-0.34)*rest;
+        self.trail=ComboTrail(frame);
+    }
+
+    // Coil away from an opponent at grappling distance. Leave planted
+    // feet, collision centres and hit tests untouched. Extend the right
+    // arm slightly to retain the blade's contact through the rising cut.
+    pub fn CloseGuard(dodge:int64,attack:int64,distance:float64) {
+        self.GuardFrame(dodge,attack,distance,(game.ATTACK_TICKS-attack) as float64);
+    }
+
+    fn GuardFrame(dodge:int64,attack:int64,distance:float64,frame:float64) {
+        if (!self.active) { return; }
+        var phase=Ease((8.0-(dodge as float64))/7.0);
+        if (attack>0) {
+            let last=(game.ATTACK_TICKS-1) as float64;
+            phase=Ease((last-frame)/14.0);
+        }
+        let weight=phase*Ease((1.10-distance)/0.55);
+        self.lean-=0.50*weight;
+        self.handX+=0.21*weight;
+    }
+
+    // Read once per world step so that extra input ticks during hitstop
+    // cannot accumulate the close-range lean. Never modify combat state.
+    pub fn ObserveState(s: game.State) {
+        if (self.observed==s.worldTick) { return; }
+        var frame=0.0;
+        if (s.attack>0) { frame=AttackFrame(s.attack,s.strikeOffset,s.secondOffset); }
+        var baseFrame=frame;
+        if (Returning(frame,s.secondOffset)) { baseFrame=TURN; }
+        self.ObserveFrame(s.dodge,s.attack,s.worldTick,baseFrame);
+        if (self.active) {
+            if (s.secondOffset>0 && s.attack>1) {
+                if (frame>TURN) { self.ReturnStroke(frame); }
+                else { self.trail*=ComboTrail(frame); }
+            }
+            let dx=((s.ex-s.x) as float64)/1000.0;
+            let dz=((s.ez-s.z) as float64)/1000.0;
+            self.GuardFrame(s.dodge,s.attack,Math.Sqrt(dx*dx+dz*dz),frame);
+        }
+    }
+
+    pub fn Reset() {
+        self.active=false; self.lastDodgeTick= -1; self.observed= -1; self.armed=false;
+        self.Neutral();
+    }
+
+    // Observe each fixed step, including those between two renders. Accept
+    // only the buffered attack that immediately follows the final slide tick.
+    pub fn Observe(dodge: int64,attack: int64,worldTick: int64) {
+        self.ObserveFrame(dodge,attack,worldTick,(game.ATTACK_TICKS-attack) as float64);
+    }
+
+    fn ObserveFrame(dodge: int64,attack: int64,worldTick: int64,frame: float64) {
+        if (worldTick==self.observed) { return; }
+        if (worldTick<self.observed) { self.Reset(); }
+        self.observed=worldTick;
+        if (dodge>0) {
+            self.lastDodgeTick=worldTick;
+            self.armed=dodge==1;
+            self.active=true;
+        } else {
+            self.active=self.armed && attack>=1 && attack<=game.ATTACK_TICKS &&
+                        worldTick-self.lastDodgeTick==game.ATTACK_TICKS+1-attack;
+            self.armed=self.active;
+        }
+        if (self.active) { self.Channels(dodge,attack,worldTick,frame); }
+        else { self.Neutral(); }
+    }
+}
+
+pub fn New() -> Pose {
+    return new Pose {
+        lean:0.0,rise:0.0,stride:0.0,handX:0.0,handY:0.0,pitch:0.34,trail:0.0,
+        active:false,lastDodgeTick:-1,observed:-1,armed:false
+    };
+}
+
+// Direct sampling uses the reference clip. Live play uses ObserveState to
+// distinguish a linked attack and sample it at the configured contact time.
+pub fn Sample(p: Pose,dodge: int64,attack: int64,worldTick: int64) {
+    p.Channels(dodge,attack,worldTick,(game.ATTACK_TICKS-attack) as float64);
+}

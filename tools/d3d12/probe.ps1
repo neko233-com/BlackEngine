@@ -4,8 +4,7 @@ $ErrorActionPreference='Stop'
 if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {throw 'D3D12 probe requires Windows x64'}
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/../..")
 . "$root/tools/wang.ps1"
-if (!$Wang) { $Wang=Get-Wang }
-$Wang=(Get-Item -LiteralPath $Wang).FullName
+$Wang=Get-Wang -WangExe $Wang
 $out=[IO.Directory]::CreateDirectory("$root/build/d3d12-$([guid]::NewGuid().ToString('N'))").FullName
 "Direct3D 12 evidence: $out"
 $report=[ordered]@{format='be.d3d12/1';status='failed';backend='Direct3D 12';featureLevelRequested='12_0';timeoutMs=5000}

@@ -1,5 +1,6 @@
 // Editor/production.tsv is inert project metadata. No path resolution,
 // filesystem, clipboard, GUI, project script or wall-clock dependency.
+import "ProjectPaths.wang" as limits;
 @Version("1")
 
 pub class WorkItem {
@@ -13,7 +14,7 @@ pub class ProductionRevision {revisionName:string;decision:string;taskIds:string
 class Schedule {
     start:int64;end:int64;person:string;blocked:bool;conflict:bool;
     remaining:int32;children:List<int32>;previous:int32;
-    details:List<ProductionDetail>;
+    details:List<int32>;
 }
 pub class ProductionBoard {
     ok:bool;error:string;tasks:List<WorkItem>;assets:List<TaggedFile>;
@@ -21,6 +22,102 @@ pub class ProductionBoard {
     backend:bool;configured:bool;details:List<ProductionDetail>;flows:List<ResourceFlow>;
     byDetail:Map<string,int32>;byFlow:Map<string,int32>;
     history:List<ProductionRevision>;archived:Map<string,bool>;
+    fn ArchiveIds(taskIds:string)->bool{
+        if(taskIds=="" || taskIds.StartsWith(",") || taskIds.EndsWith(",") || taskIds.Contains(",,")){return false;}
+        let ids=taskIds.Split(",");
+        let seen:Map<string,bool> = Map.New();
+        var i:int32=0;
+        while(i<ids.Len()){
+            let id=ids.Get(i);
+            if(!ValidId(id) || seen.Has(id)){return false;}
+            seen.Set(id,true);self.archived.Set(id,true);i+=1;
+        }
+        return true;
+    }
+    fn Resolve()->string{
+        let queue:List<int32> = List.New();
+        var i:int32=0;
+        // Detail and flow records may precede their tasks. Store row indices
+        // so each report reads from the board's single detail list.
+        while(i<self.details.Len()){
+            let d=self.details.Get(i);let task=Index(self,d.taskId);
+            if(task<0){return "unknown detail task "+d.taskId;}
+            self.slots.Get(task).details.Push(i);
+            i+=1;
+        }
+        i=0;
+        while(i<self.flows.Len()){
+            let f=self.flows.Get(i);
+            if(f.task!="" && Index(self,f.task)<0){return "unknown task for flow "+f.id;}
+            i+=1;
+        }
+        i=0;
+        while(i<self.tasks.Len()){
+            let t=self.tasks.Get(i);let slot=self.slots.Get(i);
+            if(t.depends==""){queue.Push(i);}
+            else{
+                let ids=t.depends.Split(",");
+                let seen:Map<string,bool> = Map.New();
+                if(ids.Len()>=self.tasks.Len() || t.depends.StartsWith(",") || t.depends.EndsWith(",") ||
+                    t.depends.Contains(",,")){return "invalid dependencies for "+t.id;}
+                var j:int32=0;
+                while(j<ids.Len()){
+                    let id=ids.Get(j);let parent=Index(self,id);
+                    if(parent<0 || parent==i || seen.Has(id)){return "invalid dependency for "+t.id;}
+                    seen.Set(id,true);
+                    if(self.tasks.Get(parent).status!="done"){slot.blocked=true;}
+                    self.slots.Get(parent).children.Push(i);
+                    slot.remaining+=1;j+=1;
+                }
+            }
+            i+=1;
+        }
+        i=0;
+        while(i<queue.Len()){
+            let children=self.slots.Get(queue.Get(i)).children;
+            var j:int32=0;
+            while(j<children.Len()){
+                let child=children.Get(j);let slot=self.slots.Get(child);
+                slot.remaining-=1;
+                if(slot.remaining==0){queue.Push(child);}
+                j+=1;
+            }
+            i+=1;
+        }
+        if(queue.Len()!=self.tasks.Len()){return "cyclic task dependencies";}
+        // Only compare schedules belonging to the same assigned person.
+        let previous:Map<string,int32> = Map.New();
+        i=0;
+        while(i<self.slots.Len()){
+            let slot=self.slots.Get(i);
+            slot.children.Clear();
+            if(slot.person!=""){
+                if(previous.Has(slot.person)){
+                    var j=previous.Get(slot.person);slot.previous=j;
+                    while(j>=0){
+                        let other=self.slots.Get(j);
+                        if(Overlap(slot,other)){other.conflict=true;slot.conflict=true;}
+                        j=other.previous;
+                    }
+                }
+                previous.Set(slot.person,i);
+            }
+            i+=1;
+        }
+        return "";
+    }
+    fn Reject(reason:string)->bool{self.error=reason;return false;}
+    fn Commit(text:string)->bool{
+        if(text==""){return Reject(self,"invalid production field");}
+        let next=Parse(text);
+        if(!next.ok){return Reject(self,next.error);}
+        self.tasks=next.tasks;self.assets=next.assets;self.byId=next.byId;self.byPath=next.byPath;
+        self.configured=next.configured;self.backend=next.backend;
+        self.details=next.details;self.byDetail=next.byDetail;self.flows=next.flows;self.byFlow=next.byFlow;
+        self.history=next.history;self.archived=next.archived;
+        self.slots=next.slots;self.error="";
+        return true;
+    }
 }
 pub fn Blank()->WorkItem{
     return new WorkItem{id:"",role:"design",owner:"",title:"",start:"",end:"",
@@ -141,18 +238,7 @@ fn DetailValue(key:string,s:string)->bool{
 }
 // Historical IDs identify a past decision, not a live dependency. A
 // deleted work item must not invalidate an already recorded revision.
-fn ArchiveIds(b:ProductionBoard,taskIds:string)->bool{
-    if(taskIds=="" || taskIds.StartsWith(",") || taskIds.EndsWith(",") || taskIds.Contains(",,")){return false;}
-    let ids=taskIds.Split(",");
-    let seen:Map<string,bool> = Map.New();
-    var i:int32=0;
-    while(i<ids.Len()){
-        let id=ids.Get(i);
-        if(!ValidId(id) || seen.Has(id)){return false;}
-        seen.Set(id,true);b.archived.Set(id,true);i+=1;
-    }
-    return true;
-}
+fn ArchiveIds(b:ProductionBoard,taskIds:string)->bool{return b.ArchiveIds(taskIds);}
 fn Endpoint(s:string,marker:string)->bool{return s==marker || Label(s,65536);}
 // A positive YYYYMMDD key compares without locale or a time zone.
 fn Day(s:string)->int64{
@@ -181,7 +267,7 @@ fn PathOk(path:string)->bool{
     if(path=="blackengine.project.json" || path=="game.settings.json" ||
        path=="gamepad.settings.json" || path=="keyboard.settings.json" ||
        path=="player.settings.json" || path=="wang.toml"){return true;}
-    if(path.Len()>240 || !(path.StartsWith("assets/") || path.StartsWith("src/") ||
+    if(!limits.Fits(path,0) || !(path.StartsWith("assets/") || path.StartsWith("src/") ||
        path.StartsWith("Editor/")) || path.EndsWith("/") || path.Contains("//") ||
        path.Contains("..") || path.Contains("\\") || path.Contains(":") || path.Contains("\"") ||
        path.Contains("*") || path.Contains("?") || path.Contains("|") ||
@@ -216,78 +302,7 @@ fn Overlap(a:Schedule,b:Schedule)->bool{
 }
 // Resolve forward links first. A work list avoids recursive traversal of
 // long dependency chains, and each dependency edge is consumed once.
-fn Resolve(b:ProductionBoard)->string{
-    let queue:List<int32> = List.New();
-    var i:int32=0;
-    // Detail and flow records may precede their tasks. Attach the same
-    // detail instances to the reporting index without copying user text.
-    while(i<b.details.Len()){
-        let d=b.details.Get(i);let task=Index(b,d.taskId);
-        if(task<0){return "unknown detail task "+d.taskId;}
-        b.slots.Get(task).details.Push(d);
-        i+=1;
-    }
-    i=0;
-    while(i<b.flows.Len()){
-        let f=b.flows.Get(i);
-        if(f.task!="" && Index(b,f.task)<0){return "unknown task for flow "+f.id;}
-        i+=1;
-    }
-    i=0;
-    while(i<b.tasks.Len()){
-        let t=b.tasks.Get(i);let slot=b.slots.Get(i);
-        if(t.depends==""){queue.Push(i);}
-        else{
-            let ids=t.depends.Split(",");
-            let seen:Map<string,bool> = Map.New();
-            if(ids.Len()>=b.tasks.Len() || t.depends.StartsWith(",") || t.depends.EndsWith(",") ||
-                t.depends.Contains(",,")){return "invalid dependencies for "+t.id;}
-            var j:int32=0;
-            while(j<ids.Len()){
-                let id=ids.Get(j);let parent=Index(b,id);
-                if(parent<0 || parent==i || seen.Has(id)){return "invalid dependency for "+t.id;}
-                seen.Set(id,true);
-                if(b.tasks.Get(parent).status!="done"){slot.blocked=true;}
-                b.slots.Get(parent).children.Push(i);
-                slot.remaining+=1;j+=1;
-            }
-        }
-        i+=1;
-    }
-    i=0;
-    while(i<queue.Len()){
-        let children=b.slots.Get(queue.Get(i)).children;
-        var j:int32=0;
-        while(j<children.Len()){
-            let child=children.Get(j);let slot=b.slots.Get(child);
-            slot.remaining-=1;
-            if(slot.remaining==0){queue.Push(child);}
-            j+=1;
-        }
-        i+=1;
-    }
-    if(queue.Len()!=b.tasks.Len()){return "cyclic task dependencies";}
-    // Only compare schedules belonging to the same assigned person.
-    let previous:Map<string,int32> = Map.New();
-    i=0;
-    while(i<b.slots.Len()){
-        let slot=b.slots.Get(i);
-        slot.children.Clear();
-        if(slot.person!=""){
-            if(previous.Has(slot.person)){
-                var j=previous.Get(slot.person);slot.previous=j;
-                while(j>=0){
-                    let other=b.slots.Get(j);
-                    if(Overlap(slot,other)){other.conflict=true;slot.conflict=true;}
-                    j=other.previous;
-                }
-            }
-            previous.Set(slot.person,i);
-        }
-        i+=1;
-    }
-    return "";
-}
+fn Resolve(b:ProductionBoard)->string{return b.Resolve();}
 pub fn Parse(text:string)->ProductionBoard{
     if(text.Len()>65536){return Invalid(0,"production.tsv exceeds 65536 bytes");}
     let bytesIn=text.AsBytes();
@@ -446,18 +461,8 @@ fn Serialize(b:ProductionBoard,kind:string,at:int32,replacement:string)->string{
     return rows.Join("\n");
 }
 pub fn Encode(b:ProductionBoard)->string{return Serialize(b,"",-1,"");}
-fn Reject(b:ProductionBoard,reason:string)->bool{b.error=reason;return false;}
-fn Commit(b:ProductionBoard,text:string)->bool{
-    if(text==""){return Reject(b,"invalid production field");}
-    let next=Parse(text);
-    if(!next.ok){return Reject(b,next.error);}
-    b.tasks=next.tasks;b.assets=next.assets;b.byId=next.byId;b.byPath=next.byPath;
-    b.configured=next.configured;b.backend=next.backend;
-    b.details=next.details;b.byDetail=next.byDetail;b.flows=next.flows;b.byFlow=next.byFlow;
-    b.history=next.history;b.archived=next.archived;
-    b.slots=next.slots;b.error="";
-    return true;
-}
+fn Reject(b:ProductionBoard,reason:string)->bool{return b.Reject(reason);}
+fn Commit(b:ProductionBoard,text:string)->bool{return b.Commit(text);}
 pub fn Put(b:ProductionBoard,t:WorkItem)->bool{
     if(!b.ok){return false;}
     let row=TaskRow(t);
@@ -618,7 +623,7 @@ pub fn Conflict(b:ProductionBoard,t:WorkItem)->bool{
     }
     return false;
 }
-fn TaskJson(t:WorkItem,s:Schedule)->json{
+fn TaskJson(b:ProductionBoard,t:WorkItem,s:Schedule)->json{
     let row=Json.Object();
     Json.Put(row,"id",Json.FromString(t.id));
     Json.Put(row,"role",Json.FromString(t.role));
@@ -633,7 +638,7 @@ fn TaskJson(t:WorkItem,s:Schedule)->json{
     Json.Put(row,"conflict",Json.FromBool(s.conflict));
     let details=Json.Object();var i:int32=0;
     while(i<s.details.Len()){
-        let d=s.details.Get(i);Json.Put(details,d.key,Json.FromString(d.value));i+=1;
+        let d=b.details.Get(s.details.Get(i));Json.Put(details,d.key,Json.FromString(d.value));i+=1;
     }
     Json.Put(row,"details",details);
     return row;
@@ -647,7 +652,7 @@ pub fn Report(b:ProductionBoard)->json{
         let t=b.tasks.Get(i);let slot=b.slots.Get(i);
         if(slot.blocked){pending+=1;}
         if(slot.conflict){conflicts+=1;}
-        Json.Push(tasks,TaskJson(t,slot));
+        Json.Push(tasks,TaskJson(b,t,slot));
         i+=1;
     }
     i=0;

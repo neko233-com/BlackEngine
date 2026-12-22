@@ -23,12 +23,15 @@ try {
     }
     $link=(New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
     $workDir=[IO.Path]::TrimEndingDirectorySeparator($link.WorkingDirectory)
-    if(!(Test-Path -LiteralPath $link.TargetPath) -or [IO.Path]::GetFileName($link.TargetPath) -cne 'pwsh.exe' -or
-        $link.Arguments -notmatch 'studio\.ps1' -or $workDir -ne $target){
+    $editor=Join-Path $target 'bootstrap/windows-x64/bin/Editor.exe'
+    if(!(Test-Path -LiteralPath $link.TargetPath) -or $link.TargetPath -ne $editor -or
+        $link.Arguments -or $workDir -ne $target){
         throw "Installed shortcut has invalid target: $($link.TargetPath) $($link.Arguments)"
     }
-    $installedVersion="$(& (Join-Path $target 'blackengine.exe') --mode version 2>&1)"
-    if($LASTEXITCODE -ne 0 -or $installedVersion -notmatch '0\.4\.0-preview\.1'){ throw "Installed executable failed version check: $installedVersion" }
+    . "$PSScriptRoot/../scripts/guard.ps1"
+    $meta=Get-Content -LiteralPath "$target/distribution.json" -Raw | ConvertFrom-Json
+    $installedVersion="$(Invoke-BeProcess (Join-Path $target 'blackengine.exe') @('--mode','version') 60)".Trim()
+    if($installedVersion -cne "blackengine $($meta.release)"){ throw "Installed executable failed version check: $installedVersion" }
     $repair=Start-Process msiexec.exe -ArgumentList @('/i', ('"'+$file.FullName+'"'), '/qn', '/norestart', 'REINSTALL=ALL', 'REINSTALLMODE=vomus', '/l*v', (Join-Path $LogDir 'repair.log')) -Wait -PassThru
     if($repair.ExitCode -ne 0 -and $repair.ExitCode -ne 3010){ throw "MSI repair failed: $($repair.ExitCode)" }
     $uninstall=Start-Process msiexec.exe -ArgumentList @('/x', ('"'+$file.FullName+'"'), '/qn', '/norestart', '/l*v', (Join-Path $LogDir 'uninstall.log')) -Wait -PassThru

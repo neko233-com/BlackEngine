@@ -1,0 +1,112 @@
+// Indexed token ranges keep arbitrary motion-group keys (including the
+// empty string) literal. Neither dotted names nor brackets are JSON paths.
+import jsonwire;
+@Version("1")
+
+pub class Document {
+    error:string;
+    scan:jsonwire.Scan;
+    last:List<int32>;
+    fields:Map<string,int32>;
+    strings:Map<int32,string>;
+
+    fn Kind(i:int32)->string {
+        if (i<0 || i>=self.scan.tokens.Len()) { return ""; }
+        return self.scan.tokens.Get(i).kind;
+    }
+
+    fn Field(i:int32,key:string)->int32 {
+        if (i<0) { return -1; }
+        return self.fields.GetOr(ToString(i)+":"+key,-1);
+    }
+
+    fn First(i:int32)->int32 {
+        if (i<0 || self.last.Get(i)<=i+1) { return -1; }
+        return i+1;
+    }
+
+    // For object iteration pass the key. Its value starts two tokens later.
+    fn Next(i:int32)->int32 {
+        if (i<0) { return -1; }
+        var item=i;
+        if (self.Kind(i)=="key") { item+=2; }
+        let after=self.last.Get(item)+1;
+        if (self.Kind(after)!="comma") { return -1; }
+        return after+1;
+    }
+
+    fn Text(i:int32)->string { return self.strings.GetOr(i,""); }
+
+    // Out-of-range sentinel cannot be an accepted time, count or parameter.
+    fn Number(i:int32)->float64 {
+        if (self.Kind(i)!="number") { return 1000000000000.0; }
+        let t=self.scan.tokens.Get(i);
+        return Json.AsF64(Json.Parse(self.scan.data.Slice(t.start,t.end).AsString()));
+    }
+
+    fn OptionalTime(i:int32,name:string)->bool {
+        let field=self.Field(i,name);
+        if (field<0) { return true; }
+        let n=self.Number(field);
+        return n>=0.0 && n<=86400.0;
+    }
+
+    fn Index()->string {
+        if (!self.scan.ok) { return "invalid JSON: "+self.scan.code; }
+        if (self.Kind(0)!="object_start") { return "expected JSON object"; }
+        let stack:List<int32> = List.New();
+        var i:int32=0;
+        while (i<self.scan.tokens.Len()) {
+            let t=self.scan.tokens.Get(i);
+            let size=t.end-t.start;
+            self.last.Push(i);
+            if (t.kind=="object_start" || t.kind=="array_start") {
+                stack.Push(i);
+            } else if (t.kind=="object_end" || t.kind=="array_end") {
+                let start=stack.Pop();
+                self.last.Set(start,i);
+            } else if (t.kind=="string" || t.kind=="key") {
+                let raw=jsonwire.decode_string_window(self.scan.data,t.start,size,16384,4096);
+                if (!raw.ok) { return "invalid or oversized JSON string"; }
+                var k:int32=0;
+                while (k<raw.data.Len()) {
+                    if (raw.data[k]==0) { return "embedded null in JSON string"; }
+                    k+=1;
+                }
+                let value=raw.data.AsString();
+                self.strings.Set(i,value);
+                if (t.kind=="key") {
+                    let parent=stack.Get(stack.Len()-1);
+                    let name=ToString(parent)+":"+value;
+                    if (self.fields.Has(name)) { return "duplicate JSON key: "+value; }
+                    self.fields.Set(name,i+2);
+                }
+            } else if (t.kind=="number") {
+                // JSON syntax was checked by jsonwire. Bound the exponent
+                // before conversion so overflowing literals cannot abort Parse.
+                if (size>48) { return "oversized number"; }
+                var exponent:int32= -1;
+                var k=t.start;
+                while (k<t.end) {
+                    let c=self.scan.data[k] as int32;
+                    if (c==69 || c==101) { exponent=0; }
+                    else if (exponent>=0 && c>=48 && c<=57) {
+                        exponent=exponent*10+c-48;
+                        if (exponent>120) { return "unsupported exponent"; }
+                    }
+                    k+=1;
+                }
+            }
+            i+=1;
+        }
+        return "";
+    }
+}
+
+pub fn Read(raw:string)->Document {
+    let b=raw.AsBytes();
+    let doc=new Document {error:"",scan:jsonwire.scan_window(b,0,b.Len(),4194304,32,262144),
+        last:List.New(),fields:Map.New(),strings:Map.New()};
+    doc.error=doc.Index();
+    return doc;
+}

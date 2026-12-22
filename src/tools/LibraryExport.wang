@@ -1,0 +1,155 @@
+// Plan the complete portable source tree. File I/O and publication belong
+// to the host. Development folders are never walked or copied wholesale.
+import "ModulePolicy.wang" as policy;
+@Version("1")
+
+pub class Result {
+    ok:bool; error:string; entry:string; files:List<string>;
+}
+
+fn Fail(message:string)->Result {
+    return new Result {ok:false,error:message,entry:"",files:List.New()};
+}
+
+fn Development(path:string)->bool {
+    let parts=path.ToLower().Split("/");
+    for i in 0..parts.Len() {
+        let names=parts.Get(i).Split(".");
+        for j in 0..names.Len() {
+            let name=names.Get(j);
+            if ("|test|tests|testing|example|examples|demo|demos|sample|samples|fixture|fixtures|bench|benches|benchmark|benchmarks|".Contains("|"+name+"|")) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+fn Source(path:string)->bool {
+    return policy.SafePath(path) && !Development(path);
+}
+
+fn Resource(path:string)->bool {
+    if (path=="LICENSE" || path=="LICENSE.md" || path=="LICENSE.txt" ||
+        path=="NOTICE" || path=="NOTICE.md" || path=="NOTICE.txt") { return true; }
+    if (!path.StartsWith("assets/") && !path.StartsWith("resources/") && !path.StartsWith("Resources/")) { return false; }
+    if (!policy.SafePath("src/"+path+".wang") || Development(path)) { return false; }
+    let name=path.ToLower();
+    return name.EndsWith(".png") || name.EndsWith(".wav") || name.EndsWith(".ogg") ||
+        name.EndsWith(".json") || name.EndsWith(".txt");
+}
+
+// Conservative spelling check. Reject ambiguous comment separators and
+// test annotations even inside documentation instead of rewriting source.
+pub fn ProductionSource(source:string)->bool {
+    if (source=="" || source.Len()>4194304) { return false; }
+    if (!source.Contains("@")) { return true; }
+    let text=source.AsBytes();
+    var from:int32=0;
+    while (from<text.Len()) {
+        let c=text[from];
+        from+=1;
+        if (c!=64) { continue; }
+        while (from<text.Len() && text[from]<=32) { from+=1; }
+        if (from>=text.Len() || text[from]==47 || text[from]>=128) { return false; }
+        if (from<=text.Len()-4 && (text[from]==84 || text[from]==116) &&
+            (text[from+1]==69 || text[from+1]==101) && (text[from+2]==83 || text[from+2]==115) &&
+            (text[from+3]==84 || text[from+3]==116)) { return false; }
+    }
+    return true;
+}
+
+// The compiler validates TOML. Restrict metadata to a standalone package
+// profile so even unused external declarations cannot trigger wang get.
+fn Standalone(text:string,entry:string)->bool {
+    if (text.Len()==0 || text.Len()>65536) { return false; }
+    var section="";
+    var explicit=false;
+    let lines=text.Split("\n");
+    for i in 0..lines.Len() {
+        let line=lines.Get(i).Trim();
+        if (line=="" || line.StartsWith("#")) { continue; }
+        if (line=="[package]" || line=="[dependencies]") {
+            section=line;
+            continue;
+        }
+        let at=line.IndexOf("=");
+        if (section!="[package]" || at<=0) { return false; }
+        let key=line.Substr(0,at).Trim();
+        let value=line.Substr(at+1,line.Len()-at-1).Trim();
+        if (key=="entry") {
+            if (explicit || (value!=policy.Quote(entry) && value!="'"+entry+"'")) { return false; }
+            explicit=true;
+        } else if (key!="name" && key!="version" && key!="description" && key!="authors" && key!="license") {
+            return false;
+        }
+    }
+    return explicit;
+}
+
+fn Identity(item:json)->string {
+    let kind=policy.Field(item,"kind");
+    let file=policy.Field(item,"file");
+    if (kind=="embedded" && file!="") { return "@"+file; }
+    if (kind=="local" && policy.Field(item,"root")=="." && Source(file)) { return file; }
+    return "";
+}
+
+pub fn Plan(graphText:string,manifest:string,extras:List<string>)->Result {
+    if (!policy.ObjectText(graphText,4194304)) { return Fail("invalid portable graph"); }
+    let doc=Json.Parse(graphText);
+    let graph=Json.Get(doc,"graph");
+    let modules=Json.Get(graph,"modules");
+    let packages=Json.Get(graph,"packages");
+    let entry=Identity(Json.Get(graph,"entry"));
+    if (policy.Field(doc,"format")!="wang-package-graph/portable-1" ||
+        Json.Type(Json.Get(doc,"ok"))!="bool" || !Json.AsBool(Json.Get(doc,"ok")) ||
+        Json.Type(modules)!="array" || Json.Len(modules)<1 || Json.Len(modules)>2048 ||
+        Json.Type(packages)!="array" || Json.Len(packages)!=1 ||
+        policy.Field(policy.At(packages,0),"root")!="." || !Source(entry)) {
+        return Fail("expected one local package with a production src/ entry");
+    }
+    if (!Standalone(manifest,entry)) {
+        return Fail("require explicit matching entry and standalone manifest without path or Git dependencies");
+    }
+    let byName:Map<string,int32> = Map.New();
+    let used:Map<string,bool> = Map.New();
+    for i in 0..Json.Len(modules) {
+        let row=policy.At(modules,i);
+        let name=Identity(Json.Get(row,"identity"));
+        if (name=="" || used.Has(name.ToLower()) || Json.Type(Json.Get(row,"imports"))!="array") {
+            return Fail("invalid, development or duplicate module: "+policy.Field(Json.Get(row,"identity"),"file"));
+        }
+        byName.Set(name,i);
+        used.Set(name.ToLower(),true);
+    }
+    let files:List<string> = ["wang.toml"];
+    let pending:List<string> = [entry];
+    let visited:Map<string,bool> = Map.New();
+    visited.Set(entry,true);
+    var cursor:int32=0;
+    while (cursor<pending.Len()) {
+        let name=pending.Get(cursor);
+        cursor+=1;
+        if (!byName.Has(name)) { return Fail("missing module: "+name); }
+        if (!name.StartsWith("@")) { files.Push(name); }
+        let imports=Json.Get(policy.At(modules,byName.Get(name)),"imports");
+        for j in 0..Json.Len(imports) {
+            let target=Identity(Json.Get(policy.At(imports,j),"target"));
+            if (!byName.Has(target)) { return Fail("unsupported import in "+name); }
+            if (!visited.Has(target)) {
+                visited.Set(target,true);
+                pending.Push(target);
+            }
+        }
+    }
+    if (pending.Len()!=Json.Len(modules)) { return Fail("unreachable module in graph"); }
+    if (extras.Len()>64) { return Fail("too many resources"); }
+    for i in 0..extras.Len() {
+        let file=extras.Get(i);
+        if (!Resource(file) || used.Has(file.ToLower())) { return Fail("unsupported or duplicate resource: "+file); }
+        used.Set(file.ToLower(),true);
+        files.Push(file);
+    }
+    return new Result {ok:true,error:"",entry:entry,files:files};
+}

@@ -22,7 +22,15 @@ if ($build) {
     $file=Join-Path $OutDir 'BlackEngine-Editor.exe'
     if (Test-Path -LiteralPath $file) { throw 'Expected a fresh Editor build directory' }
     . "$PSScriptRoot/../../scripts/guard.ps1"
-    Invoke-BeBuildBin -Wang $Wang -Entry 'src/main.wang' -OutDir $OutDir -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins','--mode','app') -TimeoutSeconds 900 | Out-Host
+    # pack-editor invokes this original script with the staged sources as CWD.
+    # Their GUI is a path dependency, and their binary must be rebuilt from those copies.
+    $sourceRoot=$PWD.Path
+    $checkout=$sourceRoot -ceq (Split-Path $PSScriptRoot)
+    if (!$checkout -and (Split-Path $sourceRoot -Leaf) -cne 'BlackEngine-Editor') {
+        throw 'Run native-editor from the editor checkout or the staged BlackEngine-Editor project'
+    }
+    Invoke-BeBuildBin -Wang $Wang -Entry (Join-Path $sourceRoot 'src/main.wang') -OutDir $OutDir -Root $sourceRoot `
+        -LockedEditor:$checkout -NoCache:(!$checkout) -ExtraArgs @('--backend','native','--no-plugins','--mode','app') -TimeoutSeconds 900 | Out-Host
     if ((Get-Item -LiteralPath $file).LinkType) { throw 'Refusing a linked Editor binary' }
     $stream=[IO.File]::Open($file,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,[IO.FileShare]::None)
 } else {
@@ -41,3 +49,8 @@ try {
     }
     if ((Read-EditorHeaders $stream).PEHeader.Subsystem -ne 'WindowsGui') { throw 'Expected WindowsGui Editor subsystem' }
 } finally { $stream.Dispose() }
+if ($build) {
+    $engine=[IO.Path]::GetFullPath("$PSScriptRoot/../..")
+    . "$engine/tools/windows/long-path.ps1"
+    $null=Set-BeWindowsLongPath -File $file -Wang $Wang -Work $OutDir -Root $engine
+}

@@ -1,0 +1,254 @@
+import binary;
+import "LegacyName.wang" as legacy;
+@Version("1")
+
+pub class Key {
+    frame:int64;
+    x:float64; y:float64; z:float64;
+    qx:float64; qy:float64; qz:float64; qw:float64;
+    controls:bytes;
+}
+
+pub class Track {
+    name:string;
+    keys:List<Key>;
+
+    // Files often interleave bones and are not always time-sorted.
+    fn Ordered() -> bool {
+        var i:int32=1;
+        while (i<self.keys.Len()) {
+            if (self.keys.Get(i-1).frame>=self.keys.Get(i).frame) { return false; }
+            i+=1;
+        }
+        return true;
+    }
+}
+
+pub class Motion {
+    ok:bool;
+    error:string;
+    name:string;
+    duration:float64;
+    tracks:List<Track>;
+    morphs:int32; cameras:int32; lights:int32; shadows:int32; ikFrames:int32;
+}
+
+fn Cubic(a:float64,b:float64,t:float64) -> float64 {
+    let s=1.0-t;
+    return (3.0*s*s*a+3.0*s*t*b+t*t)*t;
+}
+
+// Interpolation belongs to the destination key. Curve x represents time,
+// so invert x(t) on [0,1] before evaluating the channel's y(t).
+fn Curve(ctrl:bytes,i:int32,f:float64) -> float64 {
+    if (f==0.0 || f==1.0 || (ctrl[i]==ctrl[i+4] && ctrl[i+8]==ctrl[i+12])) { return f; }
+    let a=(ctrl[i] as float64)/127.0;
+    let b=(ctrl[i+8] as float64)/127.0;
+    var lo=0.0; var hi=1.0;
+    var j:int32=0;
+    while (j<24) {
+        let mid=(lo+hi)*0.5;
+        if (Cubic(a,b,mid)<f) { lo=mid; } else { hi=mid; }
+        j+=1;
+    }
+    return Cubic((ctrl[i+4] as float64)/127.0,(ctrl[i+12] as float64)/127.0,(lo+hi)*0.5);
+}
+
+pub class Pose {
+    x:float64; y:float64; z:float64;
+    qx:float64; qy:float64; qz:float64; qw:float64;
+
+    pub fn Sample(track:Track,seconds:float64) -> bool {
+        let keys=track.keys;
+        if (keys.Len()==0 || seconds-seconds!=0.0 || seconds<0.0) { return false; }
+        let frame=seconds*30.0;
+        var lo:int32=0;
+        var hi=keys.Len()-1;
+        while (hi-lo>1) {
+            let mid=(lo+hi)/2;
+            if ((keys.Get(mid).frame as float64)<=frame) { lo=mid; }
+            else { hi=mid; }
+        }
+        let a=keys.Get(lo);
+        let b=keys.Get(hi);
+        if (b.controls.Len()!=16) { return false; }
+        var f=0.0;
+        if (frame>=(b.frame as float64)) { f=1.0; }
+        else if (frame>(a.frame as float64)) { f=(frame-(a.frame as float64))/((b.frame-a.frame) as float64); }
+        let t=Curve(b.controls,3,f);
+        let dot=a.qx*b.qx+a.qy*b.qy+a.qz*b.qz+a.qw*b.qw;
+        let d=Math.Abs(dot);
+        var first=1.0-t;
+        var last=t;
+        if (d<0.9995) {
+            let sine=Math.Sqrt(1.0-d*d);
+            let angle=Math.Atan2(sine,d);
+            first=Math.Sin((1.0-t)*angle)/sine;
+            last=Math.Sin(t*angle)/sine;
+        }
+        if (dot<0.0) { last=0.0-last; }
+        let x=first*a.qx+last*b.qx;
+        let y=first*a.qy+last*b.qy;
+        let z=first*a.qz+last*b.qz;
+        let w=first*a.qw+last*b.qw;
+        let norm=Math.Sqrt(x*x+y*y+z*z+w*w);
+        if (norm<=0.0 || norm-norm!=0.0) { return false; }
+        self.qx=x/norm; self.qy=y/norm; self.qz=z/norm; self.qw=w/norm;
+        self.x=a.x+(b.x-a.x)*Curve(b.controls,0,f);
+        self.y=a.y+(b.y-a.y)*Curve(b.controls,1,f);
+        self.z=a.z+(b.z-a.z)*Curve(b.controls,2,f);
+        return true;
+    }
+}
+
+pub fn NewPose() -> Pose {
+    return new Pose {x:0.0,y:0.0,z:0.0,qx:0.0,qy:0.0,qz:0.0,qw:1.0};
+}
+
+fn Empty(reason:string) -> Motion {
+    return new Motion {ok:false,error:reason,name:"",duration:0.0,tracks:List.New(),
+        morphs:0,cameras:0,lights:0,shadows:0,ikFrames:0};
+}
+
+class Input {
+    data:bytes;
+    at:int32;
+    issue:string;
+    motion:Motion;
+    indices:Map<string,int32>;
+
+    fn Count(limit:int32,stride:int32) -> int32 {
+        if (self.issue!="") { return 0; }
+        if (self.data.Len()-self.at<4) { self.issue="truncated VMD count"; return 0; }
+        let n=binary.read_le(self.data,self.at,4);
+        self.at+=4;
+        if (n>limit) { self.issue="VMD record limit"; return 0; }
+        if (n>(self.data.Len()-self.at)/stride) { self.issue="truncated VMD records"; return 0; }
+        return n as int32;
+    }
+
+    // Count validates the entire fixed-size bone key table before decoding.
+    fn Float() -> float64 {
+        let bits=binary.read_le(self.data,self.at,4);
+        self.at+=4;
+        if (bits%2147483648>=2139095040) { self.issue="non-finite VMD key"; return 0.0; }
+        let value=Math.Float32FromBits(bits as uint32);
+        return value as float64;
+    }
+
+    fn BoneKey() {
+        let name=legacy.Field(self.data,self.at,15);
+        if (name=="") { self.issue="unnamed VMD bone"; return; }
+        let frame=binary.read_le(self.data,self.at+15,4);
+        self.at+=19;
+        let x=self.Float(); let y=self.Float(); let z=self.Float();
+        let qx=self.Float(); let qy=self.Float(); let qz=self.Float(); let qw=self.Float();
+        if (self.issue!="") { return; }
+        let norm=Math.Sqrt(qx*qx+qy*qy+qz*qz+qw*qw);
+        if (norm<0.00000001) { self.issue="zero VMD quaternion"; return; }
+        let controls=Bytes.New(16);
+        if (!binary.copy(controls,0,self.data,self.at,16)) { self.issue="short VMD controls"; return; }
+        // MMD can clear the first row's Z and rotation X1 values. Recover
+        // the shifted duplicate for those channels if the writer supplied it.
+        if (controls[2]==0) { controls[2]=self.data[self.at+17]; }
+        if (controls[3]==0) { controls[3]=self.data[self.at+18]; }
+        self.at+=64;
+        var i:int32=0;
+        while (i<16) {
+            if (controls[i]>127) { self.issue="invalid VMD Bezier control"; return; }
+            i+=1;
+        }
+        if (!self.indices.Has(name)) {
+            if (self.motion.tracks.Len()>=65536) { self.issue="VMD track limit"; return; }
+            self.indices.Set(name,self.motion.tracks.Len());
+            self.motion.tracks.Push(new Track {name:name,keys:List.New()});
+        }
+        let track=self.motion.tracks.Get(self.indices.Get(name));
+        track.keys.Push(new Key {frame:frame,x:x,y:y,z:z,
+            qx:qx/norm,qy:qy/norm,qz:qz/norm,qw:qw/norm,controls:controls});
+        let seconds=(frame as float64)/30.0;
+        if (seconds>self.motion.duration) { self.motion.duration=seconds; }
+    }
+
+    fn SkipList(stride:int32) -> int32 {
+        let n=self.Count(1000000,stride);
+        self.at+=n*stride;
+        return n;
+    }
+
+    fn Tail() {
+        self.motion.morphs=self.SkipList(23);
+        if (self.at==self.data.Len()) { return; }
+        self.motion.cameras=self.SkipList(61);
+        self.motion.lights=self.SkipList(28);
+        if (self.at==self.data.Len()) { return; }
+        self.motion.shadows=self.SkipList(9);
+        if (self.at==self.data.Len()) { return; }
+        let n=self.Count(250000,9);
+        self.motion.ikFrames=n;
+        var i:int32=0;
+        while (i<n && self.issue=="") {
+            if (self.data.Len()-self.at<9) { self.issue="truncated VMD visibility"; return; }
+            self.at+=5;
+            self.SkipList(21);
+            i+=1;
+        }
+    }
+}
+
+pub fn Read(data:bytes) -> Motion {
+    if (data.Len()<44 || data.Len()>67108864) { return Empty("VMD file size"); }
+    let magic=legacy.Field(data,0,30);
+    var width:int32=20;
+    if (magic=="Vocaloid Motion Data file") { width=10; }
+    else if (magic!="Vocaloid Motion Data 0002") { return Empty("unknown VMD version"); }
+    let m=Empty("");
+    m.name=legacy.Field(data,30,width);
+    let r=new Input {data:data,at:30+width,issue:"",motion:m,indices:Map.New()};
+    let count=r.Count(250000,111);
+    if (r.issue!="") { return Empty(r.issue); }
+    if (count==0) { return Empty("no VMD bone keys"); }
+    var i:int32=0;
+    while (i<count) {
+        r.BoneKey();
+        if (r.issue!="") { return Empty(r.issue+" at byte "+ToString(r.at)); }
+        i+=1;
+    }
+    r.Tail();
+    if (r.issue!="") { return Empty(r.issue); }
+    if (r.at!=data.Len()) { return Empty("unexpected VMD trailing data"); }
+    i=0;
+    while (i<m.tracks.Len()) {
+        let track=m.tracks.Get(i);
+        i+=1;
+        if (track.Ordered()) { continue; }
+        // Heapify and drain in place while the decoder owns all key objects.
+        // Move a whole key with its Bezier controls once per level.
+        let keys=track.keys;
+        var end=keys.Len();
+        var root=end/2;
+        while (end>1) {
+            var key=keys.Get(0);
+            if (root>0) {
+                root-=1;
+                key=keys.Get(root);
+            } else {
+                end-=1;
+                key=keys.Get(end);
+                keys.Set(end,keys.Get(0));
+            }
+            var pos=root;
+            while (pos*2+1<end) {
+                var child=pos*2+1;
+                if (child+1<end && keys.Get(child+1).frame>keys.Get(child).frame) { child+=1; }
+                if (keys.Get(child).frame<=key.frame) { break; }
+                keys.Set(pos,keys.Get(child));
+                pos=child;
+            }
+            keys.Set(pos,key);
+            if (end<keys.Len() && keys.Get(0).frame==keys.Get(end).frame) { return Empty("duplicate VMD bone frame"); }
+        }
+    }
+    m.ok=true;
+    return m;
+}

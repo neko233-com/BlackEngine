@@ -1,0 +1,116 @@
+// Bind once per model and motion. Keep the reusable samples per player.
+import "../../packages/wang-mmd/src/Vmd.wang" as vmd;
+import "../../packages/wang-mmd/src/LegacyName.wang" as legacy;
+import "../../packages/wang-gltf/src/SkinnedAsset.wang" as rig;
+import "../../packages/wang-gltf/src/SkinPose.wang" as runtime;
+import "MmdSkin.wang" as skin;
+import "MmdSpace.wang" as space;
+@Version("1")
+
+class Names {
+    ids:Map<string,int32>;
+
+    fn Add(name:string,id:int32) {
+        if (name=="") { return; }
+        if (self.ids.Has(name) && self.ids.Get(name)!=id) { self.ids.Set(name,-1); }
+        else { self.ids.Set(name,id); }
+    }
+}
+
+pub class Binding {
+    ok:bool;
+    error:string;
+    source:string;
+    motion:vmd.Motion;
+    nodes:List<int32>;
+    samples:List<vmd.Pose>;
+
+    fn Resolve(model:skin.Result,aliases:Map<string,string>) -> string {
+        let a=model.asset;
+        if (!a.ok) { return a.error; }
+        if (!model.animationReady) { return "MMD preview cannot play animation"; }
+        if (!self.motion.ok) { return self.motion.error; }
+        if (a.nodes.Len()!=model.sourceNames.Len()) { return "missing MMD source names"; }
+        let names=new Names {ids:Map.New()};
+        let used=Bytes.New(a.nodes.Len());
+        var i:int32=0;
+        while (i<a.nodes.Len()) {
+            names.Add(a.nodes.Get(i).name,i);
+            names.Add(model.sourceNames.Get(i),i);
+            i+=1;
+        }
+        i=0;
+        var mapped:int32=0;
+        while (i<self.motion.tracks.Len()) {
+            let name=self.motion.tracks.Get(i).name;
+            var target=name;
+            if (aliases.Has(name)) {
+                target=aliases.Get(name);
+                mapped+=1;
+                if (!names.ids.Has(target)) { return "unknown model bone for VMD alias "+name; }
+            } else if (model.format=="pmx" && name.Contains("%")) {
+                // PMD and VMD already share the reversible byte label. PMX
+                // names use Unicode. Never guess between two distinct nodes.
+                let decoded=legacy.Decode(name);
+                if (decoded=="") { return "invalid CP932 VMD track "+name; }
+                if (names.ids.Has(name) && names.ids.Has(decoded) && names.ids.Get(name)!=names.ids.Get(decoded)) {
+                    return "ambiguous VMD track "+name;
+                }
+                if (names.ids.Has(decoded)) { target=decoded; }
+            }
+            if (!names.ids.Has(target)) { return "unmapped VMD track "+name; }
+            let node=names.ids.Get(target);
+            if (node<0 || used[node]!=0) { return "ambiguous VMD track "+name; }
+            used[node]=1;
+            self.nodes.Push(node);
+            self.samples.Push(vmd.NewPose());
+            i+=1;
+        }
+        if (mapped!=aliases.Len()) { return "alias for unknown VMD track"; }
+        self.source=a.fingerprint;
+        return "";
+    }
+
+    // The caller owns clip looping and the blend clock. Call pose.Hold()
+    // once at the transition boundary to retain its actual local pose.
+    pub fn Sample(asset:rig.Asset,pose:runtime.Pose,seconds:float64,weight:float64)->bool {
+        if (!self.ok || !self.motion.ok || !asset.ok || self.source!=asset.fingerprint ||
+            self.nodes.Len()!=self.motion.tracks.Len() || self.nodes.Len()!=self.samples.Len()) { return false; }
+        var i:int32=0;
+        while (i<self.nodes.Len()) {
+            let node=self.nodes.Get(i);
+            if (node<0 || node>=asset.nodes.Len() ||
+                !self.samples.Get(i).Sample(self.motion.tracks.Get(i),seconds)) { return false; }
+            i+=1;
+        }
+        if (!pose.Prepare(asset,-1,0.0)) { return false; }
+        i=0;
+        while (i<self.nodes.Len()) {
+            let node=self.nodes.Get(i);
+            let t=asset.nodes.Get(node).trs;
+            let p=self.samples.Get(i);
+            // MMD bind rotations are identity. Reflect Z in translation and
+            // conjugate the rotation by the same reflection (negate X and Y).
+            if (!pose.SetLocalTR(asset,node,t.Get(0)+p.x,t.Get(1)+p.y,t.Get(2)+space.Z(p.z),
+                                 0.0-p.qx,0.0-p.qy,p.qz,p.qw)) { return false; }
+            i+=1;
+        }
+        return pose.Commit(asset,weight);
+    }
+}
+
+// Alias keys are exact VMD track names, including any legacy byte escapes.
+// Resolve names once. No frame depends on a caller-owned mutable map.
+pub fn BindMapped(model:skin.Result,data:bytes,aliases:Map<string,string>)->Binding {
+    let result=new Binding {ok:false,error:"",source:"",motion:vmd.Read(data),
+        nodes:List.New(),samples:List.New()};
+    result.error=result.Resolve(model,aliases);
+    result.ok=result.error=="";
+    if (!result.ok) { result.nodes.Clear(); result.samples.Clear(); }
+    return result;
+}
+
+pub fn Bind(model:skin.Result,data:bytes)->Binding {
+    let aliases:Map<string,string> = Map.New();
+    return BindMapped(model,data,aliases);
+}

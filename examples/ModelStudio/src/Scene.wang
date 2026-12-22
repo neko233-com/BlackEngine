@@ -1,0 +1,187 @@
+import os;
+import gui;
+import "../../../packages/skinned-mesh/src/PreviewGL.wang" as preview;
+import "../../../packages/skinned-mesh/src/SkinnedMeshRenderer.wang" as mesh;
+import "../../../packages/BlackEngine-PostFX/src/PostFX.wang" as post;
+import "Character.wang" as character;
+import "Studio.wang" as studio;
+import "Material.wang" as material;
+import "Presentation.wang" as photo;
+import "Readback.wang" as capture;
+@Version("1")
+
+let W:int32=1920;
+let H:int32=1080;
+
+class Pass {
+    background:gui.MeshShader;renderer:mesh.Renderer;
+    finish:preview.Filter;
+    depth:ptr;clear:ptr;compare:ptr;
+
+    fn Draw(h:preview.Host,s:studio.Shot,lens:photo.Lens,yaw:float64,slot:int32){
+        self.finish.Begin();
+        let close=lens.portrait && s.head>=0;
+        let half=s.HalfHeight(W,H,close);
+        var x=s.cx;var y=s.cy;var z=s.cz;var near=0.0;
+        if(close){
+            x=s.anchorX;y=s.anchorY-s.height*0.05;z=s.anchorZ;near=1.0;
+        }
+        Ptr.CallVoid(h.push,0x6108);
+        Ptr.CallVoid(h.disable,3042);Ptr.CallVoid(h.disable,2929);Ptr.CallVoid(h.disable,2884);
+        Ptr.CallVoid(h.disable,0x0bd0);Ptr.CallVoid(h.disable,0x0bc0);
+        Ptr.CallVoid(self.depth,1);
+        Ptr.CallVoid(self.compare,0x0203);
+        Ptr.CallVoid(self.clear,0x0100);
+        gui.begin_shader(self.background,h.blank);
+        gui.mesh_uniform(self.background,"room",near,0.0-s.height*0.25/half,0.0,0.0);
+        h.Quad();gui.end_shader(self.background);
+        let body=self.renderer;
+        body.Begin();
+        var style=0.0;if(lens.stylized){style=1.0;}
+        gui.mesh_uniform(body.program,"detail",style,0.0,0.0,0.0);
+        gui.mesh_uniform(body.program,"frame",x,y,z,half);
+        gui.mesh_uniform(body.program,"orbit",Math.Cos(yaw),Math.Sin(yaw),0.45/Math.Max(s.height,s.width+s.depth),0.0);
+        body.Draw(slot,0.0,0.0,1.0,0.0,lens.textured,false);
+        body.End();
+        Ptr.CallVoid(h.pop);
+        var strength=0.0;if(lens.edgeAA){strength=1.0;}
+        self.finish.Resolve(h,strength);
+    }
+
+    fn Animate(actor:character.Character,seconds:float64,proof:bool)->int32{
+        let rest=actor.pose;
+        if(actor.tracks.Len()>0){
+            var t=photo.ClipTime(seconds,actor.duration);
+            if(proof){t=actor.duration*0.5;}
+            Assert(actor.Sample(t));
+        }else if(actor.rig.ok){
+            var t=seconds;if(proof){t=1.0;}
+            Assert(actor.rig.Pose(actor.model.asset,rest,t));
+        }else if(actor.shot.head>=0){
+            var turn=0.26*Math.Sin(seconds*1.67);
+            if(proof){turn=0.26;}
+            Assert(actor.shot.Turn(actor.model.asset,rest,turn));
+        }else{return 0;}
+        Assert(self.renderer.ReplaceSlot(1,rest));
+        return 1;
+    }
+
+    fn Record(h:preview.Host,actor:character.Character,report:json){
+        let shot=actor.shot;
+        let pixels=capture.New(W,H);
+        let lens=photo.New();
+        self.Draw(h,shot,lens,0.0,0);
+        let rest=pixels.Read(h);
+        let before=pixels.data.Slice(0,pixels.data.Len());
+        Json.Put(report,"restCrc",Json.FromI64(rest));
+        if(actor.tracks.Len()>0 || shot.head>=0){pixels.Save("ModelStudio-Rest-HD");}
+        h.End();
+        // Identical camera and geometry. Only the final spatial pass changes.
+        Assert(h.Poll());h.Begin(false);
+        lens.edgeAA=false;
+        self.Draw(h,shot,lens,0.0,0);
+        Json.Put(report,"rawCrc",Json.FromI64(pixels.Read(h)));
+        Json.Put(report,"edgePixels",Json.FromI64(photo.Changed(before,pixels.data)));
+        h.End();lens.edgeAA=true;
+        if(actor.model.asset.textures.Len()>0){
+            Assert(h.Poll());h.Begin(false);
+            lens.textured=false;
+            self.Draw(h,shot,lens,0.0,0);
+            pixels.Read(h);
+            Json.Put(report,"texturePixels",Json.FromI64(photo.Changed(before,pixels.data)));
+            h.End();lens.textured=true;
+            Assert(h.Poll());h.Begin(false);
+            lens.stylized=false;lens.edgeAA=false;
+            self.Draw(h,shot,lens,0.0,0);
+            Json.Put(report,"standardCrc",Json.FromI64(pixels.Read(h)));
+            h.End();lens.stylized=true;lens.edgeAA=true;
+        }
+        let slot=self.Animate(actor,0.0,true);
+        Assert(h.Poll());h.Begin(false);
+        self.Draw(h,shot,lens,0.0,slot);
+        Json.Put(report,"poseCrc",Json.FromI64(pixels.Read(h)));
+        Json.Put(report,"posePixels",Json.FromI64(photo.Changed(before,pixels.data)));
+        pixels.Save("ModelStudio-HD");
+        h.End();
+        if(shot.head>=0){
+            Assert(h.Poll());h.Begin(false);
+            lens.portrait=true;
+            self.Draw(h,shot,lens,0.0,slot);
+            Json.Put(report,"portraitCrc",Json.FromI64(pixels.Read(h)));
+            pixels.Save("ModelStudio-Portrait-HD");
+            h.End();
+        }
+        pixels.Close();
+    }
+
+    fn Play(h:preview.Host,actor:character.Character){
+        let lens=photo.New();
+        var prior=os.monotonic_ms();
+        var t=0.0;
+        while(true){
+            let now=os.monotonic_ms();let delta=now-prior;prior=now;
+            let v=h.windows.Get(0);lens.Key(v.key);
+            if(!lens.paused && delta>=0){t+=Math.Min(0.1,(delta as float64)*0.001);}
+            let slot=self.Animate(actor,t,false);
+            self.Draw(h,actor.shot,lens,lens.Yaw(t),slot);
+            h.End();
+            if(!h.Poll()){break;}
+            h.Begin(false);
+        }
+    }
+}
+
+pub fn Show(actor:character.Character,proof:bool,report:json)->string{
+    let host=preview.OpenWithLog("BlackEngine | Model Studio",W,H,proof,false);
+    Assert(host.Poll());host.Begin(false);
+    Json.Put(report,"renderer",Json.FromString(Ptr.ReadCstr(Ptr.CallPtr(preview.Gl("glGetString"),0x1f01))));
+    Json.Put(report,"offscreen",Json.FromBool(host.windows.Len()==0));
+    Json.Put(report,"widthPx",Json.FromI64(W));Json.Put(report,"heightPx",Json.FromI64(H));
+    let start=os.monotonic_ms();
+    let attempt=mesh.TryCreate(actor.model.asset,actor.ready,1,material.Vertex(),material.Fragment());
+    if(!attempt.ok){
+        Assert(host.canvas.End());
+        host.Close();
+        return attempt.error;
+    }
+    let r=attempt.items.Pop();
+    Json.Put(report,"prepareGpuMs",Json.FromI64(os.monotonic_ms()-start));
+    let model=actor.model;
+    let n=model.textureSources.Len();
+    Assert(n==model.asset.textures.Len());
+    Assert(!r.SetMapParameters(-1,0.0,0.0,0.0) && !r.SetMapParameters(n,0.0,0.0,0.0));
+    var i:int32=0;var faceMaps:int32=0;var detailMaps:int32=0;
+    while(i<n){
+        let kind=material.Category(model.textureNames.Get(model.textureSources.Get(i)));
+        var face=0.0;var eye=0.0;
+        if(kind==1){face=1.0;faceMaps+=1;}
+        if(kind==2){eye=1.0;detailMaps+=1;}
+        Assert(r.SetMapParameters(i,face,eye,0.0));i+=1;
+    }
+    Json.Put(report,"faceMaps",Json.FromI64(faceMaps));
+    Json.Put(report,"detailMaps",Json.FromI64(detailMaps));
+    Assert(r.Stage(actor.pose)==1);
+    Json.Put(report,"textureStagingPeak",Json.FromI64(r.maps.uploadPeakBytes));
+    Json.Put(report,"textureAllocations",Json.FromI64(r.maps.uploadAllocations));
+    Json.Put(report,"textureBytes",Json.FromI64(r.maps.uploadBytes));
+    Json.Put(report,"textureTransfers",Json.FromI64(r.maps.uploadCalls));
+    Json.Put(report,"texels",Json.FromI64(r.maps.decodedPixels));
+    Json.Put(report,"largestDecodedImageBytes",Json.FromI64(r.maps.largestDecodedImageBytes));
+    Json.Put(report,"decodeAllocations",Json.FromI64(r.maps.decodeAllocations));
+    Json.Put(report,"decodeAllocatedBytes",Json.FromI64(r.maps.decodeAllocatedBytes));
+    Json.Put(report,"meshStagingPeak",Json.FromI64(r.uploadPeakBytes));
+    Json.Put(report,"meshAllocations",Json.FromI64(r.uploadAllocations));
+    Json.Put(report,"meshBytes",Json.FromI64(r.uploadBytes));
+    Json.Put(report,"meshTransfers",Json.FromI64(r.uploadCalls));
+    let detached=actor.ready.ReleaseStaging();
+    Assert(detached==0 && (r.maps.decodedPixels*4==r.maps.uploadBytes || n==0));
+    Json.Put(report,"cpuImageBytesDetached",Json.FromI64(detached));
+    let bg=gui.mesh_shader(preview.Vertex(),material.Backdrop());
+    if(bg.error!=""){Panic(bg.error);}
+    let pass=new Pass{finish:preview.NewFilter(W,H,post.EdgeFragment()),background:bg,renderer:r,depth:preview.Gl("glDepthMask"),clear:preview.Gl("glClear"),compare:preview.Gl("glDepthFunc")};
+    if(proof){pass.Record(host,actor,report);}else{pass.Play(host,actor);}
+    r.Finish();Assert(host.Release(r));
+    pass.finish.Close();
+    gui.release_shader(bg);host.Close();
+    return "";
+}

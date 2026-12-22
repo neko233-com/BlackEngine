@@ -1,0 +1,188 @@
+// Synchronous WAL1 residency at scene boundaries. One Store per host cache.
+import "Library.wang" as lib;
+@Version("1")
+
+pub interface Host {
+    // On false, the host has already discarded this handle's partial work.
+    fn Acquire(handle: int64, path: string) -> bool;
+    // Must succeed. GPU hosts can enqueue a fence-dependent retirement here.
+    fn Release(handle: int64, path: string);
+}
+
+class Slot {
+    byId: Map<string,string>;
+    paths: List<string>;
+}
+
+pub class Store {
+    slots: Map<string,Slot>;
+    handles: Map<string,int64>;
+    refs: Map<int64,int64>;
+    next: int64;
+    busy: bool;
+    error: string;
+
+    fn AcquireCold(path: string, host: Host) -> int64 {
+        if (self.next == 9223372036854775807) {
+            self.error = "scene handle space exhausted";
+            return 0;
+        }
+        // Never recycle an ID exposed to the host, even on a failed attempt.
+        let handle = self.next;
+        self.next += 1;
+        if (host.Acquire(handle,path)) { return handle; }
+        self.error = "asset acquisition failed: " + path;
+        return 0;
+    }
+
+    // Drop all references before notifying the host. Queries during a
+    // callback see the complete committed set, including the new slot.
+    fn Retire(old: Slot, host: Host) {
+        let released: Map<string,int64> = Map.New();
+        var i = old.paths.Len();
+        while (i > 0) {
+            i -= 1;
+            let path = old.paths.Get(i);
+            let handle = self.handles.Get(path);
+            let remaining = self.refs.Get(handle) - 1;
+            if (remaining == 0) {
+                self.refs.Remove(handle);
+                self.handles.Remove(path);
+                released.Set(path,handle);
+            } else {
+                self.refs.Set(handle,remaining);
+            }
+        }
+        i = old.paths.Len();
+        while (i > 0) {
+            i -= 1;
+            let path = old.paths.Get(i);
+            if (released.Has(path)) { host.Release(released.Get(path),path); }
+        }
+    }
+
+    fn Replace(name: string, group: lib.Group, ids: [string], host: Host) -> bool {
+        if (name == "" || ids.Len() == 0 || ids.Len() > 65536) {
+            self.error = "invalid scene selection: " + name;
+            return false;
+        }
+        // Snapshot before calling the host. The caller may reuse or clear
+        // its Group, and different IDs may alias one immutable object.
+        let slot = new Slot { byId:Map.New(), paths:List.New() };
+        // Zero marks a distinct path until a cold acquisition succeeds.
+        let staged: Map<string,int64> = Map.New();
+        var i: int32 = 0;
+        while (i < ids.Len()) {
+            let id = ids[i];
+            if (slot.byId.Has(id)) {
+                self.error = "duplicate asset ID: " + id;
+                return false;
+            }
+            let path = lib.Path(group,id);
+            if (path == "") {
+                self.error = "unknown asset ID: " + id;
+                return false;
+            }
+            slot.byId.Set(id,path);
+            if (!staged.Has(path)) {
+                staged.Set(path,0);
+                slot.paths.Push(path);
+            }
+            i += 1;
+        }
+
+        i = 0;
+        while (i < slot.paths.Len()) {
+            let path = slot.paths.Get(i);
+            if (!self.handles.Has(path)) {
+                let handle = self.AcquireCold(path,host);
+                if (handle == 0) {
+                    while (i > 0) {
+                        i -= 1;
+                        let prior = slot.paths.Get(i);
+                        let acquired = staged.Get(prior);
+                        if (acquired != 0) { host.Release(acquired,prior); }
+                    }
+                    return false;
+                }
+                staged.Set(path,handle);
+            }
+            i += 1;
+        }
+
+        // The old slot remains a holder until the replacement owns its paths.
+        i = 0;
+        while (i < slot.paths.Len()) {
+            let path = slot.paths.Get(i);
+            let fresh = staged.Get(path);
+            if (fresh != 0) {
+                self.handles.Set(path,fresh);
+                self.refs.Set(fresh,1);
+            } else {
+                let handle = self.handles.Get(path);
+                self.refs.Set(handle,self.refs.Get(handle)+1);
+            }
+            i += 1;
+        }
+        if (self.slots.Has(name)) {
+            let old = self.slots.Get(name);
+            self.slots.Set(name,slot);
+            self.Retire(old,host);
+        } else {
+            self.slots.Set(name,slot);
+        }
+        return true;
+    }
+
+    fn Enter(name: string, group: lib.Group, ids: [string], host: Host) -> bool {
+        if (self.busy) { return false; }
+        self.busy = true;
+        self.error = "";
+        let ok = self.Replace(name,group,ids,host);
+        self.busy = false;
+        return ok;
+    }
+
+    fn Leave(name: string, host: Host) -> bool {
+        if (self.busy) { return false; }
+        if (!self.slots.Has(name)) {
+            self.error = "unknown scene: " + name;
+            return false;
+        }
+        self.busy = true;
+        self.error = "";
+        let old = self.slots.Get(name);
+        self.slots.Remove(name);
+        self.Retire(old,host);
+        self.busy = false;
+        return true;
+    }
+}
+
+pub fn Create() -> Store {
+    return new Store { slots:Map.New(), handles:Map.New(), refs:Map.New(),
+        next:1, busy:false, error:"" };
+}
+
+pub fn Load(s: Store, name: string, group: lib.Group, ids: [string], host: Host) -> bool {
+    return s.Enter(name,group,ids,host);
+}
+
+pub fn Unload(s: Store, name: string, host: Host) -> bool {
+    return s.Leave(name,host);
+}
+
+pub fn Handle(s: Store, name: string, id: string) -> int64 {
+    if (!s.slots.Has(name)) { return 0; }
+    let slot = s.slots.Get(name);
+    if (!slot.byId.Has(id)) { return 0; }
+    return s.handles.Get(slot.byId.Get(id));
+}
+
+pub fn IsAlive(s: Store, handle: int64) -> bool { return s.refs.Has(handle); }
+pub fn Refs(s: Store, handle: int64) -> int64 {
+    if (!s.refs.Has(handle)) { return 0; }
+    return s.refs.Get(handle);
+}
+pub fn LiveCount(s: Store) -> int64 { return s.refs.Len() as int64; }
+pub fn LastError(s: Store) -> string { return s.error; }

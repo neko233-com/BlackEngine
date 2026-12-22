@@ -4,19 +4,36 @@
 param([Parameter(Mandatory)][string]$Destination)
 $ErrorActionPreference='Stop'
 $modules=@{
-    'core'='Bmath Deflate Image Png Scene Texture TextureAstc TextureAstcWeights TextureAstcColor TextureBc TextureBc7 TextureEtc2'
-    'render'='Pipeline Raster Shade Shadow Billboard SpriteMips'
+    'core'='Bmath Deflate Image Png PngDecode Scene Texture TextureAstc TextureAstcWeights TextureAstcColor TextureBc TextureBc7 TextureBc7Tables TextureEtc2'
+    'render'='Pipeline Raster Shade Shadow Billboard SpriteMips MmdSpace MmdStatic MmdSkin MmdMotion MmdTextures'
     'particles'='Pool Sim'
-    'graphics'='CanvasGl WglContext'
+    'graphics'='CanvasGl WglContext DesktopGL DesktopRuntime'
     'ui'='CanvasAsset CanvasEmitter CanvasStage CanvasSystem Canvas WorldCanvas Event Batch Text TextField'
 }
 $base=Get-Item -LiteralPath $Destination
-if(!$base.PSIsContainer -or $base.LinkType -or (Test-Path -LiteralPath "$Destination/src")){throw 'Expected fresh staging root'}
+if(!$base.PSIsContainer -or $base.LinkType -or (Test-Path -LiteralPath "$Destination/src") -or
+    (Test-Path -LiteralPath "$Destination/packages")){throw 'Expected fresh staging root'}
 foreach($folder in $modules.Keys){
     $target=[IO.Directory]::CreateDirectory("$Destination/src/$folder")
     foreach($name in $modules[$folder].Split(' ')){
         $file=Get-Item -LiteralPath "$PSScriptRoot/../../src/$folder/$name.wang"
         if($file.PSIsContainer -or $file.LinkType){throw "Expected regular module $name"}
         Copy-Item -LiteralPath $file.FullName -Destination $target.FullName
+    }
+}
+$packages=@{
+    'asset-library'=@('Gzip.wang')
+    'wang-mmd'=@('Mmd.wang','LegacyName.wang','Cp932.wang','Vmd.wang')
+    'wang-gltf'=@('lib.wang','SkinnedAsset.wang','SkinPose.wang')
+    'wang-aseprite'=@('lib.wang','Zlib.wang')
+    'BlackEngine-IDE-OpenIdea'=@('Arguments.wang')
+    'BlackEngine-IDE-VSCode'=@('Arguments.wang')
+}
+foreach($package in $packages.Keys){
+    $target=[IO.Directory]::CreateDirectory("$Destination/packages/$package/src")
+    foreach($name in $packages[$package]){
+        $file=Get-Item -LiteralPath "$PSScriptRoot/../../packages/$package/src/$name"
+        if($file.PSIsContainer -or $file.LinkType){throw "Expected regular module $package/$name"}
+        [IO.File]::Copy($file.FullName,(Join-Path $target.FullName $name))
     }
 }

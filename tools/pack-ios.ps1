@@ -21,6 +21,7 @@ param(
     [string]$MainScene,
     [int[]]$GamepadMap,
     [string]$Project,
+    [string]$ModuleDirectory,
     [string]$PostDigest
 )
 $ErrorActionPreference = 'Stop'
@@ -50,8 +51,9 @@ if (!$Game -or !$Sprites -or !$Project) {
 if (!$BaseScene) { throw 'Project gameplay requires BaseScene' }
 if (!$Identity) { throw 'iOS project gameplay requires project identity' }
 if (!$BaseTexture) { throw 'Sprites requires Game and BaseTexture' }
-if (!(Test-Path -LiteralPath "$Project/src/gameplay.wang" -PathType Leaf)) {
-    throw "Missing Wang gameplay entry: $Project/src/gameplay.wang"
+$gameplay = (Get-Content -Raw -LiteralPath "$Project/blackengine.project.json" | ConvertFrom-Json).gameplay
+if ($gameplay -isnot [string] -or $gameplay -cnotin 'src/gameplay.wang','src/GamePlay.wang' -or !(Test-Path -LiteralPath "$Project/$gameplay" -PathType Leaf)) {
+    throw "Invalid or missing Wang gameplay entry: $gameplay"
 }
 $app = & "$PSScriptRoot/player-identity.ps1" -Identity $Identity
 if ($app.title -match '\$[({]') { throw 'iOS display name cannot contain build setting substitutions' }
@@ -61,6 +63,9 @@ $mainData = $null
 if ($PSBoundParameters.ContainsKey('MainScene')) {
     $mainData = & "$PSScriptRoot/read-main-mesh.ps1" -BaseScene $BaseScene -MainScene $MainScene
 }
+if (!$ModuleDirectory) { throw 'The iOS interpreter requires the verified WBC module set from tools/player.ps1' }
+$moduleSet=Read-BePlayerModules $ModuleDirectory 'ios' $app.applicationId $app.version $app.build
+if (!$moduleSet.Manifest.wbcComplete) { throw "iOS requires complete interpreter code: $($moduleSet.Manifest.blocked)" }
 $wang = Get-Wang
 $embedLib = $env:BE_WANG_EMBED_LIB
 if (!$embedLib) {
@@ -74,7 +79,7 @@ $dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath(
 if (!$dest.EndsWith('.zip')) { throw 'Expected a .zip destination' }
 [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest)) | Out-Null
 $temp = [IO.Directory]::CreateTempSubdirectory('be-ios-').FullName
-$zip = "$dest.$([guid]::NewGuid()).tmp"
+$zip = "$dest.$([guid]::NewGuid()).tmp.zip"
 try {
     $player = [IO.Directory]::CreateDirectory("$temp/Player").FullName
     if ($BaseAudio) {
@@ -141,7 +146,8 @@ try {
     Copy-Item -LiteralPath "$PSScriptRoot/ios/WangGame.swift" -Destination $player
     Copy-Item -LiteralPath "$PSScriptRoot/ios/WangEmbed.h" -Destination $player
     Copy-Item -LiteralPath $embedLib -Destination "$player/libwang_embed.a"
-    & $wang build-lib "$Project/src/gameplay.wang" --format 1 --target ios -o "$player/gameplay.wanglib" | Out-Null
+    # The interpreter and the manifest must refer to the same stripped bytes.
+    foreach ($leaf in $moduleSet.Files.Keys) { [IO.File]::WriteAllBytes("$player/$leaf",$moduleSet.Files[$leaf]) }
     $modules = & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform ios -OutDir $player | ConvertFrom-Json
     if (!$modules.activated -and $modules.reason -ceq "disabled") { throw "iOS platform module is disabled in blackengine.project.json" }
     if (Test-Path -LiteralPath "$Project/assets/hd/mini/manifest.json" -PathType Leaf) {
@@ -169,11 +175,12 @@ float BEYaw(int64_t elapsed);
 int64_t BEStep(int64_t cursor, int64_t ticks, int64_t event, int64_t after,
                int64_t next, int64_t primary, int64_t secondary, int64_t speed);
 '@ | Set-Content "$player/Bridge.h"
-    $spec = $spec.Replace('    betex:
-      buildPhase: resources', '    betex:
-      buildPhase: resources
-    wanglib:
-      buildPhase: resources')
+    if ($spec -cnotmatch '(?m)^    wanglib:\s*$') {
+        $spec = $spec.Replace('    betex:', "    wanglib:`n      buildPhase: resources`n    betex:")
+    }
+    if ([regex]::Matches($spec,'(?m)^    wanglib:\r?\n      buildPhase: resources\r?$').Count -ne 1) {
+        throw 'Missing or ambiguous iOS gameplay resource setting'
+    }
     $anchor = '        OTHER_LDFLAGS: "$(inherited) -lc++"'
     if (!$spec.Contains($anchor)) { throw 'Missing iOS linker setting' }
     $spec = $spec.Replace($anchor, '        LIBRARY_SEARCH_PATHS: "$(inherited) $(PROJECT_DIR)/Player"
@@ -200,6 +207,7 @@ int64_t BEStep(int64_t cursor, int64_t ticks, int64_t event, int64_t after,
     [IO.File]::WriteAllText("$temp/project.yml",$spec)
     Assert-BePlayerTree $temp
     [IO.Compression.ZipFile]::CreateFromDirectory($temp, $zip)
+    Assert-BePublishedModules $zip $moduleSet.Manifest
     if ($Project) {
         $postEnd = $null
         $null = & "$PSScriptRoot/read-post-settings.ps1" -Project $Project -Digest ([ref]$postEnd)

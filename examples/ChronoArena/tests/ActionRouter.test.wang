@@ -1,0 +1,312 @@
+import "../src/Session.wang" as session;
+import "../src/Combat.wang" as game;
+import "../src/ActionBindings.wang" as bindings;
+import "../src/SkillTrial.wang" as skill;
+@Version("1")
+
+fn Skill() -> game.State {
+    return game.NewWithSkill(20,7,20,6,0,15,18,5,13,2,2,5);
+}
+
+fn Tokens(raw:string) -> List<string> {
+    let keys: List<string> = List.New();
+    if (raw!="") {
+        let parts=raw.Split(" ");
+        var i:int32=0;
+        while (i<parts.Len()) {
+            keys.Push(parts.Get(i));
+            i+=1;
+        }
+    }
+    return keys;
+}
+
+fn Sample(live:session.Session,key:string,id:int64,pad:string,us:int64) -> int64 {
+    return live.FeedButtons(Tokens(key),id,Tokens(pad),us);
+}
+
+fn Attached() -> session.Session {
+    let live=session.New();
+    Sample(live,"",1,"",0);
+    return live;
+}
+
+@Test
+fn SimultaneousAliasesAndHeldActionsDoNotRepeat() {
+    let live=Attached();
+    Sample(live,"J",1,"west lb",8334);
+    let first=live.Step(Skill());
+    Assert(first.attack==24 && first.stage==1 && first.queuedAttack==0);
+    Sample(live,"J",1,"west lb",8334);
+    let second=live.Step(first);
+    Assert(second.attack==23 && second.queuedAttack==0);
+    Sample(live,"",1,"",8334);
+    Assert(live.Step(second).queuedAttack==0);
+}
+
+@Test
+fn TwoZeroStepTapsOfOneActionReachConsecutiveTicks() {
+    let live=Attached();
+    AssertEq(Sample(live,"J",1,"",0),0);
+    Sample(live,"",1,"",0);
+    Sample(live,"",1,"lb",0);
+    Sample(live,"",1,"",25000);
+    let first=live.Step(Skill());
+    Assert(first.attack==24 && first.queuedAttack==0);
+    let second=live.Step(first);
+    Assert(second.attack==23 && second.queuedAttack==19);
+    Assert(live.Step(second).queuedAttack==18);
+}
+
+@Test
+fn ThreeRapidTapsReachDefaultFinisherWithoutExtendingBufferLife() {
+    let live=Attached();
+    var press:int64=0;
+    while (press<3) {
+        Sample(live,"",1,"west",0);
+        Sample(live,"",1,"",0);
+        press+=1;
+    }
+    var s=game.NewWithSkill(20,7,20,6,0,0,23,6,14,4,3,6);
+    while (s.tick<15) {
+        s=live.Step(s);
+        if (s.tick==1) { Assert(s.stage==1); }
+        if (s.tick==8) { Assert(s.stage==2); }
+    }
+    Assert(s.stage==3 && s.attack==24);
+    // With a later authored window the third early tap expires before
+    // the next transition. Accepting attack two cannot renew attack three.
+    var delayed=Skill();
+    while (delayed.tick<31) {
+        if (delayed.tick<3) { Sample(live,"J",1,"",0); Sample(live,"",1,"",0); }
+        delayed=live.Step(delayed);
+    }
+    Assert(delayed.stage==2 && delayed.queuedAttack==0);
+}
+
+@Test
+fn ThreeTapsInsideParryFreezeCanChainThroughDisconnect() {
+    let live=Attached();
+    var s=game.NewWithSkill(20,7,20,6,0,0,23,6,14,4,3,6);
+    s.ex=s.x+500; s.windup=1;
+    Sample(live,"",1,"east",8334);
+    s=live.Step(s);
+    Assert(s.stop==6 && s.parries==1);
+    var press:int64=0;
+    while (press<3) {
+        Sample(live,"",1,"west",0);
+        Sample(live,"",1,"",0);
+        s=live.Step(s);
+        press+=1;
+    }
+    Assert(s.worldTick==1 && s.stop==3);
+    Sample(live,"",-1,"",100000);
+    Assert(live.paused);
+    Sample(live,"",2,"west",100000);
+    Assert(!live.paused && !live.controller.controls.attack);
+    while (s.worldTick<16 && s.tick<50) {
+        s=live.Step(s);
+        if (s.worldTick==2) { Assert(s.stage==4); }
+        if (s.worldTick==9) { Assert(s.stage==2); }
+    }
+    Assert(s.stage==3 && s.attack==24 && s.hits==2);
+}
+
+@Test
+fn EarlierPadEdgeDoesNotReplayUiOrConsumeNextReset() {
+    let live=Attached();
+    Sample(live,"",1,"west",0);
+    Sample(live,"F R",1,"",0);
+    Assert(live.keys.flash && !live.controller.ResetPending(live.keys));
+    let s=live.Step(Skill());
+    Assert(s.attack==24 && !live.keys.flash && live.controller.ResetPending(live.keys));
+    Assert(live.Step(s).tick==0);
+    Sample(live,"",-1,"",0);
+    Assert(live.paused);
+    live.LeaveDuel();
+    Sample(live,"J",-1,"",0);
+    Assert(!live.paused && !live.keys.attack && live.selected== -1);
+}
+
+@Test
+fn DistinctSamplesKeepOrderInsteadOfSharingOneTick() {
+    let a=Attached();
+    Sample(a,"J",1,"",0);
+    Sample(a,"",1,"east",0);
+    Sample(a,"",1,"",16667);
+    let attack=a.Step(Skill());
+    Assert(attack.stage==1 && attack.queuedParry==0 && attack.parry==0);
+    let late=a.Step(attack);
+    Assert(late.stage==1 && late.queuedParry==7);
+
+    let b=Attached();
+    Sample(b,"",1,"east",0);
+    Sample(b,"J",1,"",0);
+    Sample(b,"",1,"",16667);
+    let block=b.Step(Skill());
+    Assert(block.parry==5 && block.queuedAttack==0 && block.attack==0);
+    let follow=b.Step(block);
+    Assert(follow.parry==4 && follow.queuedAttack==19);
+}
+
+@Test
+fn DirectionsBelongToThePressEvenIfMovementChanges() {
+    let live=Attached();
+    Sample(live,"",1,"right rb",0);
+    Sample(live,"A",1,"",8334);
+    let start=Skill();
+    let evade=live.Step(start);
+    Assert(evade.dodge==16 && evade.x==start.x+120);
+    let other=Attached();
+    Sample(other,"W SPACE",1,"right north",0);
+    Sample(other,"",1,"",16667);
+    let tie=other.Step(start);
+    Assert(tie.dodge==16 && tie.x==start.x && tie.z==start.z-120);
+    Assert(other.Step(tie).queuedDodge==0);
+}
+
+@Test
+fn SlowAndFieldAreDistinctFromMappedMask() {
+    let live=Attached();
+    Sample(live,"",1,"rt south",8334);
+    let both=live.Step(Skill());
+    Assert(both.field==360 && both.slow==240 && both.worldTick==0);
+    let old=session.New();
+    let up=Tokens("");
+    old.Feed(up,1,0,0);
+    old.Feed(up,1,64,8334);
+    let slow=old.Step(Skill());
+    Assert(slow.slow==240 && slow.field==0 && slow.queuedParry==0);
+}
+
+@Test
+fn BlurAndReconnectRequireReleaseAndDiscardPendingPadEdges() {
+    let live=Attached();
+    Sample(live,"J",1,"east",0);
+    live.Blur();
+    AssertEq(Sample(live,"J",1,"east",9000000),0);
+    Sample(live,"J",1,"east",8334);
+    let resumed=live.Step(Skill());
+    Assert(resumed.attack==0 && resumed.parry==0 && resumed.queuedAttack==0);
+    Sample(live,"",1,"",0);
+    Sample(live,"",1,"west",0);
+    AssertEq(Sample(live,"",-1,"",8334),0);
+    Assert(live.paused);
+    AssertEq(Sample(live,"",1,"west",9000000),0);
+    Sample(live,"",1,"west",8334);
+    let back=live.Step(resumed);
+    Assert(back.attack==0 && back.parry==0);
+    Sample(live,"",1,"",0);
+    Sample(live,"",1,"east",0);
+    AssertEq(Sample(live,"",2,"east",8334),0);
+    Sample(live,"",2,"east",8334);
+    let swapped=live.Step(back);
+    Assert(swapped.parry==0 && swapped.attack==0);
+    Sample(live,"",2,"",0);
+    Sample(live,"",2,"east",8334);
+    Assert(live.Step(swapped).parry==5);
+}
+
+@Test
+fn ResetRequiresStartAndBackOnOneDeviceAndTriggersOnce() {
+    let live=Attached();
+    let start=Skill();
+    Sample(live,"",1,"start",8334);
+    let single=live.Step(start);
+    Assert(single.tick==1);
+    AssertEq(Sample(live,"",2,"back",8334),0);
+    Sample(live,"",2,"back",8334);
+    let switched=live.Step(single);
+    Assert(switched.tick==2);
+    Sample(live,"",2,"start back",8334);
+    let reset=live.Step(switched);
+    AssertEq(game.Hash(reset),game.Hash(start));
+    Sample(live,"",2,"start back",8334);
+    Assert(live.Step(reset).tick==1);
+}
+
+@Test
+fn RawNamesCannotInjectLegacyActionsOrSkipAnEarlierTap() {
+    let live=Attached();
+    Sample(live,"",1,"reset legacyAttack legacySlow legacyLeft",8334);
+    let start=Skill();
+    let idle=live.Step(start);
+    Assert(idle.tick==1 && idle.attack==0 && idle.slow==0 && idle.x==start.x);
+    Sample(live,"J",1,"",0);
+    Sample(live,"",1,"start back",16667);
+    let attack=live.Step(idle);
+    Assert(attack.tick==2 && attack.stage==1);
+    AssertEq(game.Hash(live.Step(attack)),game.Hash(start));
+}
+
+fn Swapped() -> session.Session {
+    let profile=bindings.Decode(r#"{"keyboard":{"Attack":"K","Parry":"J"},"gamepad":{"Attack":"east","Parry":"west"}}"#);
+    Assert(profile.ok);
+    return session.WithProfile(profile);
+}
+
+fn Remapped(key:string,pad:string) -> game.State {
+    let live=Swapped();
+    Sample(live,"",1,"",0);
+    Sample(live,key,1,pad,8334);
+    return live.Step(Skill());
+}
+
+@Test
+fn SwapAttackAndParryForEachDevice() {
+    let attack=Remapped("K","");
+    let parry=Remapped("J","");
+    Assert(attack.stage==1 && attack.parry==0 && attack.queuedParry==0);
+    Assert(parry.parry==5 && parry.attack==0 && parry.queuedAttack==0);
+    AssertEq(game.Hash(Remapped("","east")),game.Hash(attack));
+    AssertEq(game.Hash(Remapped("","west")),game.Hash(parry));
+}
+
+@Test
+fn AlreadyMappedAttackBitIsNotReboundToPhysicalWest() {
+    let live=Swapped();
+    let up=Tokens("");
+    live.Feed(up,1,0,0);
+    live.Feed(up,1,16,8334);
+    let slash=live.Step(Skill());
+    Assert(slash.stage==1 && slash.queuedParry==0 && slash.parry==0);
+}
+
+// Drive the real skill sequence from physical button names. Use the old
+// keyboard tape as an independent per-tick oracle, including frozen ticks.
+fn Trial(attempt:int64,expected:int64) {
+    let live=Attached();
+    let keyboard=session.New();
+    let tape=skill.New();
+    let up=Tokens("");
+    let buttons=Tokens("");
+    var s=Skill();
+    var baseline=Skill();
+    var tick:int64=1;
+    while (tick<=skill.EndTick(attempt)) {
+        buttons.Clear();
+        if (attempt==0) {
+            if (tick==150) { buttons.Push("east"); }
+            if (tick==155 || tick==168 || tick==190) { buttons.Push("west"); }
+            if (tick==227) { buttons.Push("north"); }
+        } else {
+            if (tick<=32) { buttons.Push("right"); }
+            if (tick==33 || tick==40 || tick==62) { buttons.Push("lb"); }
+        }
+        live.FeedButtons(up,1,buttons,8334);
+        let next=live.Step(s);
+        tape.Feed(keyboard.keys,attempt,tick);
+        baseline=keyboard.Step(baseline);
+        AssertEq(game.Hash(next),game.Hash(baseline));
+        skill.Observe(attempt,s,next);
+        s=next;
+        tick+=1;
+    }
+    AssertEq(game.Hash(s),expected);
+}
+
+@Test
+fn PadRiposteAndThreeStageChainMatchKeyboardEveryTick() {
+    Trial(0,2075449825);
+    Trial(2,1959412326);
+}

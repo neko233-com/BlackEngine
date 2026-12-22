@@ -12,8 +12,8 @@ explicit seed carried inside the state.
 
 | item | value / rule |
 |---|---|
-| arena | 30 x 18 tiles, 8 px tiles, world 240 x 144 |
-| viewport | 160 x 90 px, camera follows player and clamps to world |
+| arena | 30 x 18 tiles, 8-unit tiles, world 240 x 144 |
+| viewport | 160 × 90 logical units, camera follows player and clamps to world |
 | fixed clock | `dt = 1/60`; `time` is accumulated from `dt` only |
 | movement | digital `InputState { up, down, left, right }`, 46 px/s, diagonal normalized |
 | waves | spawn interval `70 - level*5` ticks (min 22); up to 3 per wave; cap 40 |
@@ -78,28 +78,20 @@ explicit seed carried inside the state.
 compares all three hashes. Tests re-read each PNG and assert signature,
 non-black pixels, 3-4 tone levels, outline pixels and palette name.
 
-## Observed result (this machine, debug compiler)
+## Output and verification
 
-```
-demo2d score=146 kills=9 level=2 time=14.816666666666983 status=upgrade frames=889
-start hash=-7507857253021007 non_black=43200 status=play  enemies=0 bullets=0 gems=0 levels=4 outline=48  palette=hot png_ok=true
-mid   hash=-6963748892294167 non_black=43200 status=play  enemies=4 bullets=1 gems=4 levels=4 outline=137 palette=hot png_ok=true
-end   hash=-1669406351414657 non_black=43200 status=upgrade enemies=5 bullets=0 gems=6 levels=4 outline=148 palette=hot png_ok=true
-hash_stable=true
-```
+The camera covers 160×90 logical units. The default raster projects geometry,
+shading, outlines and UI into 1920×1080 RGB8. Reuse `AnimeRasterNew(160,90,12)`
+and call `Draw(scene,palette)` to update its `frame`. For small regression
+inputs, `RunProbe()` uses a 1× raster in `build/probes/` so testing leaves the
+full-sized PNGs in `build/shots/` untouched.
 
-PNG files: 160x90 RGB8, stored DEFLATE, non-black = 43200/43200 pixels.
-
-## Verification commands
-
-From this repo root, with the absolute compiler path:
+From the BlackEngine root, set `$project` to the generated directory.
 
 ```powershell
-$w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w check src\main.wang
-& $w run src\main.wang
-& $w test tests\Demo2d.test.wang -j 1
-& $w test tests\Demo2d.test.wang -j 1 --native
+pwsh -NoProfile -File ./tools/templates.ps1 -Action Check -Project $project
+pwsh -NoProfile -File ./tools/templates.ps1 -Action Replay -Project $project
+pwsh -NoProfile -File ./tools/templates.ps1 -Action Test -Project $project
 ```
 
 ## Boundaries

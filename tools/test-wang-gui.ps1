@@ -15,11 +15,18 @@ if($Gui -and (Get-Item -LiteralPath $Gui).FullName -ne $guiRoot){
 # Additional imports belong to specific editor units only. Keep the standalone
 # library independent of engine sources and of editor-only platform bindings.
 $engineImports=@{
-    'Browser.wang'=@('ui/TextField')
+    'main.wang'=@('graphics/DesktopRuntime')
+    'Browser.wang'=@('ui/TextField','render/MmdTextures')
     'CanvasDesigner.wang'=@('ui/CanvasAsset','core/Image')
     'CanvasDevice.wang'=@('graphics/CanvasGl','ui/WorldCanvas')
     'CanvasDraft.wang'=@('ui/CanvasAsset')
     'CanvasInspector.wang'=@('core/Image','ui/CanvasStage')
+    'Importer.wang'=@('core/Png')
+    'MeshData.wang'=@('core/PngDecode','render/MmdTextures')
+    'Texdecode.wang'=@('core/PngDecode')
+    'MeshMmd.wang'=@('render/MmdSpace')
+    'MeshMmdMotion.wang'=@('render/MmdSkin','render/MmdMotion')
+    'Models.wang'=@('render/MmdStatic')
     'PanelStorage.wang'=@('ui/CanvasAsset')
 }
 $editorLibraries=@{
@@ -42,6 +49,10 @@ foreach ($root in $guiRoot,$editorRoot) {
         $reviewed=@()
         if ($root -eq $editorRoot -and $unit.DirectoryName -eq (Join-Path $editorRoot 'src')) {
             foreach ($path in $engineImports[$unit.Name]) { $reviewed+="../../src/$path.wang" }
+            if ($unit.Name -ceq 'MeshMmd.wang') { $reviewed+='../../packages/wang-mmd/src/Mmd.wang' }
+            if ($unit.Name -ceq 'MeshMmdMotion.wang') { $reviewed+='../../packages/wang-gltf/src/SkinPose.wang' }
+            if ($unit.Name -ceq 'Importer.wang') { $reviewed+='../../packages/wang-aseprite/src/lib.wang' }
+            if ($unit.Name -ceq 'ScriptIde.wang') { $reviewed+=@('../../packages/BlackEngine-IDE-OpenIdea/src/Arguments.wang','../../packages/BlackEngine-IDE-VSCode/src/Arguments.wang') }
             if ($editorLibraries.ContainsKey($unit.Name)) { $libs+='|'+$editorLibraries[$unit.Name] }
             if ($unit.Name -ceq 'Scene.wang') {
                 # Existing GL clear-color declaration takes float32 ABI parameters.
@@ -61,10 +72,17 @@ foreach ($root in $guiRoot,$editorRoot) {
         if ($root -eq $guiRoot) {
             $platformLibraries=[regex]::Matches($source,'Ptr\s*\.\s*Resolve\s*\(\s*"(?:/usr/lib/(?:libobjc\.A|libSystem\.B)\.dylib|/System/Library/Frameworks/(?:AppKit|Foundation|CoreText|CoreGraphics|CoreFoundation|OpenGL)\.framework/[A-Za-z]+|libSystem\.B\.dylib|libGL\.so\.1|libc\.so\.6|libX11\.so\.6|libXft\.so\.2|libfontconfig\.so\.1|libgdk_pixbuf-2\.0\.so\.0|libgobject-2\.0\.so\.0|libglib-2\.0\.so\.0)"\s*,')
         }
+        if ($root -eq $editorRoot -and $unit.DirectoryName -eq (Join-Path $editorRoot 'src') -and $unit.Name -ceq 'Texdecode.wang') {
+            # Retrieve the active NSOpenGLContext for GUI texture ownership.
+            $platformLibraries=[regex]::Matches($source,'Ptr\s*\.\s*Resolve\s*\(\s*"/usr/lib/libobjc\.A\.dylib"\s*,\s*"(?:objc_getClass|sel_registerName|objc_msgSend)"\s*\)')
+        }
+        if ($root -eq $editorRoot -and $unit.DirectoryName -eq (Join-Path $editorRoot 'src') -and $unit.Name -ceq 'Pointer.wang') {
+            $platformLibraries=[regex]::Matches($source,'Ptr\s*\.\s*Resolve\s*\(\s*(?:"/usr/lib/libobjc\.A\.dylib"\s*,\s*"(?:objc_getClass|sel_registerName|objc_msgSend)"|"/System/Library/Frameworks/CoreGraphics\.framework/CoreGraphics"\s*,\s*"CGEventSourceKeyState"|"libX11\.so\.6"\s*,\s*"(?:XGetInputFocus|XQueryPointer|XKeysymToKeycode|XQueryKeymap)")\s*\)')
+        }
         # Host.wang is the reviewed POSIX bridge: its dynamic Resolve targets
         # PosixLib() (libSystem.B.dylib on macOS, libc.so.6 on Linux) or a
-        # local `lib` alias. No other editor unit may resolve non-literal libs.
-        $posix=[regex]::Matches($source,'Ptr\s*\.\s*Resolve\s*\(\s*(?:PosixLib\(\)|lib)\s*,')
+        # local `lib` alias. Linux may also resolve dlsym in libdl.so.2. No other editor unit may resolve non-literal libs.
+        $posix=[regex]::Matches($source,'Ptr\s*\.\s*Resolve\s*\(\s*(?:(?:PosixLib\(\)|lib)\s*,|"libdl\.so\.2"\s*,\s*"dlsym"\s*\))')
         if ($root -ne $editorRoot -or $unit.Name -cne 'Host.wang') { $posix=@() }
         if ($calls.Count -ne ($allowed.Count + $posix.Count + $platformLibraries.Count)) { throw "Review non-system FFI in $unit" }
     }

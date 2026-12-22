@@ -1,0 +1,502 @@
+// CPU light probes in a right-handed, Y-up world. All RGB24 values are
+// linear intensities. Only the baker allocates, never Sample or LevelAt.
+import jsonwire;
+@Version("1")
+
+fn Finite(v:float64)->bool {return Math.Abs(v)<=1000000.0;}
+fn Color(c:int64)->bool {return c>=0 && c<=16777215;}
+fn Byte(v:float64)->int64 {
+    if(v>=255.0){return 255;}
+    if(v<=0.0){return 0;}
+    return (v+0.5) as int64;
+}
+fn R(c:int64)->float64 {return (c/65536) as float64;}
+fn G(c:int64)->float64 {return ((c/256)%256) as float64;}
+fn B(c:int64)->float64 {return (c%256) as float64;}
+
+fn ValidBounds(x:float64,y:float64,z:float64,a:float64,b:float64,c:float64)->bool {
+    return Finite(x) && Finite(y) && Finite(z) && Finite(a) && Finite(b) && Finite(c) &&
+        a-x>=0.0001 && b-y>=0.0001 && c-z>=0.0001;
+}
+
+class Solid {
+    x:float64; y:float64; z:float64; a:float64; b:float64; c:float64;
+    albedo:int64;
+
+    fn Contains(x:float64,y:float64,z:float64)->bool {
+        return x>=self.x && x<=self.a && y>=self.y && y<=self.b && z>=self.z && z<=self.c;
+    }
+
+    // Closed segment / axis-aligned box. Parallel rays never divide by zero.
+    fn Blocks(x:float64,y:float64,z:float64,a:float64,b:float64,c:float64)->bool {
+        var enter=0.0;var leave=1.0;
+        var axis:int32=0;
+        while(axis<3){
+            var low=self.x;var high=self.a;var p=x;var delta=a-x;
+            if(axis==1){low=self.y;high=self.b;p=y;delta=b-y;}
+            if(axis==2){low=self.z;high=self.c;p=z;delta=c-z;}
+            if(delta==0.0){
+                if(p<low || p>high){return false;}
+            }else{
+                var t0=(low-p)/delta;var t1=(high-p)/delta;
+                if(t0>t1){let swap=t0;t0=t1;t1=swap;}
+                if(t0>enter){enter=t0;}
+                if(t1<leave){leave=t1;}
+                if(enter>leave){return false;}
+            }
+            axis+=1;
+        }
+        return true;
+    }
+}
+
+fn Extent(x:float64,y:float64,z:float64,a:float64,b:float64,c:float64)->Solid {
+    return new Solid{x:x,y:y,z:z,a:a,b:b,c:c,albedo:0};
+}
+
+class Lamp {
+    x:float64; y:float64; z:float64; radius:float64; day:int64; night:int64;
+}
+
+// A single Lambertian patch per box face. Position is just outside the
+// surface so that the closed-segment occlusion test does not self-intersect.
+class Patch {
+    x:float64; y:float64; z:float64; nx:float64; ny:float64; nz:float64;
+    area:float64; day:int64; night:int64;
+}
+
+fn Reflected(albedo:int64,r:float64,g:float64,b:float64)->int64 {
+    return Byte(R(albedo)*r/255.0)*65536+Byte(G(albedo)*g/255.0)*256+Byte(B(albedo)*b/255.0);
+}
+
+class Probe {
+    x:float64; y:float64; z:float64; valid:bool; sky:bool;
+    // Each of +X,-X,+Y,-Y,+Z,-Z stores day RGB followed by night RGB.
+    energy:List<float64>;
+
+    fn Add(base:int32,day:int64,night:int64,weight:float64){
+        if(weight<=0.0){return;}
+        self.energy.Set(base,self.energy.Get(base)+R(day)*weight);
+        self.energy.Set(base+1,self.energy.Get(base+1)+G(day)*weight);
+        self.energy.Set(base+2,self.energy.Get(base+2)+B(day)*weight);
+        self.energy.Set(base+3,self.energy.Get(base+3)+R(night)*weight);
+        self.energy.Set(base+4,self.energy.Get(base+4)+G(night)*weight);
+        self.energy.Set(base+5,self.energy.Get(base+5)+B(night)*weight);
+    }
+
+    fn Deposit(day:int64,night:int64,dx:float64,dy:float64,dz:float64,d2:float64,power:float64){
+        if(d2<=0.000000000001){
+            var i:int32=0;
+            while(i<36){self.Add(i,day,night,power);i+=6;}
+            return;
+        }
+        let s=power/Math.Sqrt(d2);
+        self.Add(0,day,night,dx*s);self.Add(6,day,night,0.0-dx*s);
+        self.Add(12,day,night,dy*s);self.Add(18,day,night,0.0-dy*s);
+        self.Add(24,day,night,dz*s);self.Add(30,day,night,0.0-dz*s);
+    }
+
+    fn Channel(ix:int32,iy:int32,iz:int32,wx:float64,wy:float64,wz:float64,t:float64)->float64 {
+        let d=self.energy.Get(ix)*wx+self.energy.Get(iy)*wy+self.energy.Get(iz)*wz;
+        let n=self.energy.Get(ix+3)*wx+self.energy.Get(iy+3)*wy+self.energy.Get(iz+3)*wz;
+        return d+(n-d)*t;
+    }
+}
+
+class Cell {
+    x:int32; y:int32; z:int32; span:int32; level:int32;
+    first:int32; corners:List<int32>;
+}
+
+fn Gap(v:float64,lo:float64,hi:float64)->float64 {
+    if(v<lo){return lo-v;}
+    if(v>hi){return v-hi;}
+    return 0.0;
+}
+
+class Grid {
+    bounds:Solid; boxes:List<Solid>; day:int64; night:int64;
+    patches:List<Patch>;
+    dx:float64; dy:float64; dz:float64;
+    probes:List<Probe>; tree:List<Cell>; indices:Map<int32,int32>;
+    invalid:int32; degraded:bool;
+
+    fn Inside(x:float64,y:float64,z:float64)->bool {
+        var i:int32=0;
+        while(i<self.boxes.Len()){
+            if(self.boxes.Get(i).Contains(x,y,z)){return true;}
+            i+=1;
+        }
+        return false;
+    }
+
+    fn Occluded(x:float64,y:float64,z:float64,a:float64,b:float64,c:float64)->bool {
+        var i:int32=0;
+        while(i<self.boxes.Len()){
+            if(self.boxes.Get(i).Blocks(x,y,z,a,b,c)){return true;}
+            i+=1;
+        }
+        return false;
+    }
+
+    fn Face(x:float64,y:float64,z:float64,nx:float64,ny:float64,nz:float64,
+            area:float64,albedo:int64,lights:List<Lamp>){
+        if(self.Inside(x,y,z)){return;}
+        var r=0.0;var g=0.0;var b=0.0;
+        var nr=0.0;var ng=0.0;var nb=0.0;
+        if(ny>0.0 && !self.Occluded(x,y,z,x,self.bounds.b,z)){
+            r=R(self.day);g=G(self.day);b=B(self.day);
+            nr=R(self.night);ng=G(self.night);nb=B(self.night);
+        }
+        var i:int32=0;
+        while(i<lights.Len()){
+            let l=lights.Get(i);i+=1;
+            let dx=l.x-x;let dy=l.y-y;let dz=l.z-z;
+            let d2=dx*dx+dy*dy+dz*dz;let rr=l.radius*l.radius;
+            let dot=nx*dx+ny*dy+nz*dz;
+            if(dot<=0.0 || d2>=rr || self.Occluded(x,y,z,l.x,l.y,l.z)){continue;}
+            let falloff=1.0-d2/rr;
+            let power=falloff*falloff*dot/Math.Sqrt(d2);
+            r+=R(l.day)*power;g+=G(l.day)*power;b+=B(l.day)*power;
+            nr+=R(l.night)*power;ng+=G(l.night)*power;nb+=B(l.night)*power;
+        }
+        let day=Reflected(albedo,r,g,b);let night=Reflected(albedo,nr,ng,nb);
+        if(day!=0 || night!=0){
+            self.patches.Push(new Patch{x:x,y:y,z:z,nx:nx,ny:ny,nz:nz,area:area,day:day,night:night});
+        }
+    }
+
+    fn Reflect(b:Solid,lights:List<Lamp>){
+        if(b.albedo==0){return;}
+        let x=(b.x+b.a)*0.5;let y=(b.y+b.b)*0.5;let z=(b.z+b.c)*0.5;
+        let u=b.a-b.x;let v=b.b-b.y;let w=b.c-b.z;
+        let e=0.000001;let neg=0.0-1.0;
+        self.Face(b.x-e,y,z,neg,0.0,0.0,v*w,b.albedo,lights);
+        self.Face(b.a+e,y,z,1.0,0.0,0.0,v*w,b.albedo,lights);
+        self.Face(x,b.y-e,z,0.0,neg,0.0,u*w,b.albedo,lights);
+        self.Face(x,b.b+e,z,0.0,1.0,0.0,u*w,b.albedo,lights);
+        self.Face(x,y,b.z-e,0.0,0.0,neg,u*v,b.albedo,lights);
+        self.Face(x,y,b.c+e,0.0,0.0,1.0,u*v,b.albedo,lights);
+    }
+
+    fn Register(u:int32,v:int32,w:int32,lights:List<Lamp>)->int32 {
+        let key=u+33*(v+33*w);
+        if(self.indices.Has(key)){return self.indices.Get(key);}
+        let x=self.bounds.x+self.dx*(u as float64);
+        let y=self.bounds.y+self.dy*(v as float64);
+        let z=self.bounds.z+self.dz*(w as float64);
+        let p=new Probe{x:x,y:y,z:z,valid:!self.Inside(x,y,z),sky:false,energy:List.New()};
+        if(p.valid){
+            p.sky=!self.Occluded(x,y,z,x,self.bounds.b,z);
+            var i:int32=0;
+            while(i<36){p.energy.Push(0.0);i+=1;}
+            i=0;
+            while(i<lights.Len()){
+                let l=lights.Get(i);i+=1;
+                let dx=l.x-x;let dy=l.y-y;let dz=l.z-z;
+                let d2=dx*dx+dy*dy+dz*dz;
+                let rr=l.radius*l.radius;
+                if(d2>=rr || self.Occluded(x,y,z,l.x,l.y,l.z)){continue;}
+                let falloff=1.0-d2/rr;
+                p.Deposit(l.day,l.night,dx,dy,dz,d2,falloff*falloff);
+            }
+            i=0;
+            while(i<self.patches.Len()){
+                let f=self.patches.Get(i);i+=1;
+                let dx=f.x-x;let dy=f.y-y;let dz=f.z-z;
+                let outward=0.0-(dx*f.nx+dy*f.ny+dz*f.nz);
+                if(outward<=0.0 || self.Occluded(x,y,z,f.x,f.y,f.z)){continue;}
+                let d2=dx*dx+dy*dy+dz*dz;
+                let solidAngle=f.area/(f.area+3.141592653589793*d2);
+                p.Deposit(f.day,f.night,dx,dy,dz,d2,solidAngle*outward/Math.Sqrt(d2));
+            }
+        }else{self.invalid+=1;}
+        let index=self.probes.Len() as int32;
+        self.indices.Set(key,index);
+        self.probes.Push(p);
+        return index;
+    }
+
+    fn Insert(x:int32,y:int32,z:int32,span:int32,level:int32,lights:List<Lamp>){
+        let corners:List<int32> = List.New();
+        var i:int32=0;
+        while(i<8){
+            corners.Push(self.Register(x+(i%2)*span,y+(i/2%2)*span,z+(i/4)*span,lights));
+            i+=1;
+        }
+        self.tree.Push(new Cell{x:x,y:y,z:z,span:span,level:level,first:-1,corners:corners});
+    }
+
+    fn Refine(node:Cell,lights:List<Lamp>)->bool {
+        let x=self.bounds.x+self.dx*(node.x as float64);
+        let y=self.bounds.y+self.dy*(node.y as float64);
+        let z=self.bounds.z+self.dz*(node.z as float64);
+        let a=x+self.dx*(node.span as float64);
+        let b=y+self.dy*(node.span as float64);
+        let c=z+self.dz*(node.span as float64);
+        var i:int32=0;
+        var boundary=false;
+        while(i<self.boxes.Len()){
+            let box=self.boxes.Get(i);i+=1;
+            if(box.Contains(x,y,z) && box.Contains(a,b,c)){return false;}
+            if(box.x<=a && box.a>=x && box.y<=b && box.b>=y && box.z<=c && box.c>=z){boundary=true;}
+        }
+        if(boundary){return true;}
+        i=0;
+        while(i<lights.Len()){
+            let light=lights.Get(i);i+=1;
+            let u=Gap(light.x,x,a);let v=Gap(light.y,y,b);let w=Gap(light.z,z,c);
+            if(u*u+v*v+w*w<light.radius*light.radius){return true;}
+        }
+        return false;
+    }
+
+    // A split adds eight children or none. Shared lattice corners and
+    // neighbouring face probes count once against the caller's budget.
+    fn Split(index:int32,budget:int32,lights:List<Lamp>){
+        let node=self.tree.Get(index);
+        if(node.span<=1 || !self.Refine(node,lights)){return;}
+        let half=node.span/2;
+        var needed:int32=0;var i:int32=0;
+        while(i<27){
+            let key=node.x+i%3*half+33*(node.y+i/3%3*half+33*(node.z+i/9*half));
+            if(!self.indices.Has(key)){needed+=1;}
+            i+=1;
+        }
+        if(self.probes.Len()+needed>budget){self.degraded=true;return;}
+        node.first=self.tree.Len() as int32;
+        i=0;
+        while(i<8){
+            self.Insert(node.x+i%2*half,node.y+i/2%2*half,node.z+i/4*half,half,node.level+1,lights);
+            i+=1;
+        }
+    }
+
+    fn Locate(u:float64,v:float64,w:float64)->int32 {
+        var index:int32=0;
+        while(self.tree.Get(index).first>=0){
+            let cell=self.tree.Get(index);
+            let half=(cell.span as float64)*0.5;
+            index=cell.first;
+            if(u>=(cell.x as float64)+half){index+=1;}
+            if(v>=(cell.y as float64)+half){index+=2;}
+            if(w>=(cell.z as float64)+half){index+=4;}
+        }
+        return index;
+    }
+}
+
+fn Empty()->Grid {
+    return new Grid{bounds:Extent(0.0,0.0,0.0,1.0,1.0,1.0),boxes:List.New(),day:0,night:0,
+        dx:1.0,dy:1.0,dz:1.0,patches:List.New(),probes:List.New(),tree:List.New(),indices:Map.New(),invalid:0,degraded:false};
+}
+
+fn At(a:json,i:int32)->json {return Json.Get(a,"["+ToString(i)+"]");}
+fn F(a:json,i:int32)->float64 {return Json.AsF64(At(a,i));}
+fn C(a:json,i:int32)->int64 {return Json.AsI64(At(a,i));}
+
+fn Row(a:json,coords:int32,colors:int32)->bool {
+    if(Json.Type(a)!="array" || Json.Len(a)!=coords+colors){return false;}
+    var i:int32=0;
+    while(i<coords+colors){
+        let t=Json.Type(At(a,i));
+        if(i<coords){
+            if((t!="int" && t!="float") || !Finite(F(a,i))){return false;}
+        }else if(t!="int" || !Color(C(a,i))){return false;}
+        i+=1;
+    }
+    return true;
+}
+
+fn Layout(text:string)->bool {
+    if(text.Len()<2 || text.Len()>32768){return false;}
+    let bytes=text.AsBytes();
+    let scan=jsonwire.scan_window(bytes,0,bytes.Len(),32768,4,1024);
+    if(!scan.ok || scan.tokens.Len()<2 || scan.tokens.Get(0).kind!="object_start"){return false;}
+    let keys:Map<string,bool> = Map.New();
+    var count:int32=0;var i:int32=1;
+    while(i<scan.tokens.Len()){
+        let t=scan.tokens.Get(i);i+=1;
+        if(t.kind=="object_start"){return false;}
+        if(t.kind=="key"){
+            let name=bytes.Slice(t.start,t.end).AsString();
+            if(name.Contains("\\") || keys.Has(name)){return false;}
+            count+=1;keys.Set(name,true);
+        }
+        if(t.kind=="number" && t.end-t.start>24){return false;}
+    }
+    return count==4;
+}
+
+pub class Volume {
+    error:string; degraded:bool; probeCount:int32; cells:int32; invalid:int32;
+    ready:bool; live:Grid;
+    region:Solid; configured:bool; boxes:List<Solid>; lights:List<Lamp>; day:int64; night:int64;
+
+    fn Fail(reason:string)->bool {self.error=reason;return false;}
+
+    pub fn Bounds(x:float64,y:float64,z:float64,a:float64,b:float64,c:float64)->bool {
+        if(!ValidBounds(x,y,z,a,b,c)){return self.Fail("invalid probe volume bounds");}
+        self.region=Extent(x,y,z,a,b,c);
+        self.configured=true;
+        return true;
+    }
+
+    pub fn Box(x:float64,y:float64,z:float64,a:float64,b:float64,c:float64)->bool {
+        return self.DiffuseBox(x,y,z,a,b,c,0);
+    }
+
+    pub fn DiffuseBox(x:float64,y:float64,z:float64,a:float64,b:float64,c:float64,albedo:int64)->bool {
+        if(self.boxes.Len()>=32 || !ValidBounds(x,y,z,a,b,c) || !Color(albedo)){
+            return self.Fail("invalid box or box budget exceeded");
+        }
+        let box=Extent(x,y,z,a,b,c);
+        box.albedo=albedo;
+        self.boxes.Push(box);
+        return true;
+    }
+
+    pub fn Sky(day:int64,night:int64)->bool {
+        if(!Color(day) || !Color(night)){return self.Fail("expected RGB24 sky");}
+        self.day=day;self.night=night;
+        return true;
+    }
+
+    pub fn Light(x:float64,y:float64,z:float64,radius:float64,day:int64,night:int64)->bool {
+        if(self.lights.Len()>=16 || !Finite(x) || !Finite(y) || !Finite(z) ||
+           !(radius>=0.0001 && radius<=1000000.0) || !Color(day) || !Color(night)){
+            return self.Fail("invalid point light or light budget exceeded");
+        }
+        self.lights.Push(new Lamp{x:x,y:y,z:z,radius:radius,day:day,night:night});
+        return true;
+    }
+
+    pub fn Bake(depth:int32,budget:int32)->bool {
+        if(!self.configured){return self.Fail("set bounds before baking");}
+        if(depth<0 || depth>5 || budget<8 || budget>8192){return self.Fail("depth 0..5 and budget 8..8192 required");}
+        let grid=Empty();
+        let r=self.region;
+        grid.bounds=Extent(r.x,r.y,r.z,r.a,r.b,r.c);
+        grid.day=self.day;grid.night=self.night;
+        var span:int32=1;var i:int32=0;
+        while(i<depth){span*=2;i+=1;}
+        grid.dx=(r.a-r.x)/(span as float64);
+        grid.dy=(r.b-r.y)/(span as float64);
+        grid.dz=(r.c-r.z)/(span as float64);
+        i=0;
+        while(i<self.boxes.Len()){
+            let b=self.boxes.Get(i);i+=1;
+            let copy=Extent(b.x,b.y,b.z,b.a,b.b,b.c);
+            copy.albedo=b.albedo;
+            grid.boxes.Push(copy);
+        }
+        i=0;
+        while(i<grid.boxes.Len()){grid.Reflect(grid.boxes.Get(i),self.lights);i+=1;}
+        grid.Insert(0,0,0,span,0,self.lights);
+        i=0;
+        while(i<grid.tree.Len()){grid.Split(i,budget,self.lights);i+=1;}
+        if(grid.invalid==grid.probes.Len()){return self.Fail("all probes are inside solid geometry");}
+        grid.indices.Clear();
+        grid.patches.Clear();
+        self.probeCount=grid.probes.Len() as int32;self.cells=grid.tree.Len() as int32;
+        self.degraded=grid.degraded;self.invalid=grid.invalid;
+        self.live=grid;self.ready=true;self.error="";
+        return true;
+    }
+
+    fn Decode(text:string)->bool {
+        if(!Layout(text)){return self.Fail("expected a bounded APV object with unique keys");}
+        let root=Json.Parse(text);
+        let bounds=Json.Get(root,"bounds");let sky=Json.Get(root,"sky");
+        let boxes=Json.Get(root,"boxes");let lights=Json.Get(root,"lights");
+        if(!Row(bounds,6,0) || !Row(sky,0,2) || Json.Type(boxes)!="array" ||
+           Json.Type(lights)!="array" || Json.Len(boxes)>32 || Json.Len(lights)>16){
+            return self.Fail("expected bounds, sky, boxes and lights");
+        }
+        if(!self.Bounds(F(bounds,0),F(bounds,1),F(bounds,2),F(bounds,3),F(bounds,4),F(bounds,5)) ||
+           !self.Sky(C(sky,0),C(sky,1))){return false;}
+        var i:int32=0;
+        while(i<Json.Len(boxes)){
+            let b=At(boxes,i);
+            var albedo:int64=0;
+            if(Row(b,6,1)){albedo=C(b,6);}
+            else if(!Row(b,6,0)){return self.Fail("bad box at index "+ToString(i));}
+            if(!self.DiffuseBox(F(b,0),F(b,1),F(b,2),F(b,3),F(b,4),F(b,5),albedo)){return false;}
+            i+=1;
+        }
+        i=0;
+        while(i<Json.Len(lights)){
+            let l=At(lights,i);
+            if(!Row(l,4,2)){return self.Fail("bad point light at index "+ToString(i));}
+            if(!self.Light(F(l,0),F(l,1),F(l,2),F(l,3),C(l,4),C(l,5))){return false;}
+            i+=1;
+        }
+        return true;
+    }
+
+    // Authored replacements commit their input data and their baked grid
+    // together. A failed load also preserves the previous editable scene.
+    pub fn Load(text:string,depth:int32,budget:int32)->bool {
+        let candidate=New();
+        if(!candidate.Decode(text) || !candidate.Bake(depth,budget)){return self.Fail(candidate.error);}
+        self.region=candidate.region;self.configured=true;
+        self.boxes=candidate.boxes;self.lights=candidate.lights;self.day=candidate.day;self.night=candidate.night;
+        self.live=candidate.live;self.ready=true;
+        self.cells=candidate.cells;self.probeCount=candidate.probeCount;
+        self.invalid=candidate.invalid;self.degraded=candidate.degraded;self.error="";
+        return true;
+    }
+
+    pub fn LevelAt(x:float64,y:float64,z:float64)->int32 {
+        let g=self.live;let b=g.bounds;
+        if(!self.ready || !b.Contains(x,y,z)){return -1;}
+        return g.tree.Get(g.Locate((x-b.x)/g.dx,(y-b.y)/g.dy,(z-b.z)/g.dz)).level;
+    }
+
+    pub fn Sample(x:float64,y:float64,z:float64,nx:float64,ny:float64,nz:float64,t:float64)->int64 {
+        let g=self.live;let bounds=g.bounds;
+        let norm=nx*nx+ny*ny+nz*nz;
+        if(!self.ready || !bounds.Contains(x,y,z) || !(norm>=0.000000000001 && norm<=1.0e20) ||
+           !(t>=0.0 && t<=1.0) || g.Inside(x,y,z)){return -1;}
+        let u=(x-bounds.x)/g.dx;let v=(y-bounds.y)/g.dy;let w=(z-bounds.z)/g.dz;
+        let cell=g.tree.Get(g.Locate(u,v,w));
+        let span=cell.span as float64;
+        let fx=(u-(cell.x as float64))/span;
+        let fy=(v-(cell.y as float64))/span;
+        let fz=(w-(cell.z as float64))/span;
+        var ix:int32=0;var iy:int32=12;var iz:int32=24;
+        if(nx<0.0){ix+=6;}
+        if(ny<0.0){iy+=6;}
+        if(nz<0.0){iz+=6;}
+        let wx=nx*nx/norm;let wy=ny*ny/norm;let wz=nz*nz/norm;
+        var total=0.0;var sky=0.0;
+        var red=0.0;var green=0.0;var blue=0.0;
+        var i:int32=0;
+        while(i<8){
+            let p=g.probes.Get(cell.corners.Get(i));
+            var ax=fx;var ay=fy;var az=fz;
+            if(i%2==0){ax=1.0-fx;}
+            if(i/2%2==0){ay=1.0-fy;}
+            if(i/4==0){az=1.0-fz;}
+            i+=1;
+            let weight=ax*ay*az;
+            if(!p.valid || weight<=0.0 || g.Occluded(x,y,z,p.x,p.y,p.z)){continue;}
+            total+=weight;
+            if(p.sky){sky+=weight;}
+            red+=weight*p.Channel(ix,iy,iz,wx,wy,wz,t);
+            green+=weight*p.Channel(ix+1,iy+1,iz+1,wx,wy,wz,t);
+            blue+=weight*p.Channel(ix+2,iy+2,iz+2,wx,wy,wz,t);
+        }
+        if(total<=0.0){return -1;}
+        let ambient=sky*(0.6+0.4*ny/Math.Sqrt(norm));
+        red+=ambient*(R(g.day)*(1.0-t)+R(g.night)*t);
+        green+=ambient*(G(g.day)*(1.0-t)+G(g.night)*t);
+        blue+=ambient*(B(g.day)*(1.0-t)+B(g.night)*t);
+        return Byte(red/total)*65536+Byte(green/total)*256+Byte(blue/total);
+    }
+}
+
+pub fn New()->Volume {
+    return new Volume{error:"",degraded:false,probeCount:0,cells:0,invalid:0,ready:false,live:Empty(),
+        region:Extent(0.0,0.0,0.0,1.0,1.0,1.0),configured:false,boxes:List.New(),lights:List.New(),day:0,night:0};
+}

@@ -107,10 +107,12 @@ fn Blank16() -> List<int64> {
     return out;
 }
 
-fn Put(out: List<int64>, i: int64, r: int64, g: int64, b: int64) {
-    let x = i / 4;
-    let y = i % 4;
-    out.Set((y * 4 + x) as int32, r * 65536 + g * 256 + b);
+fn PixelOffset(i: int64) -> int32 {
+    return ((i % 4) * 4 + i / 4) as int32;
+}
+
+fn Modulated(base: List<int64>, m: int64) -> int64 {
+    return Clamp255(base.Get(0) + m) * 65536 + Clamp255(base.Get(1) + m) * 256 + Clamp255(base.Get(2) + m);
 }
 
 // ---------------------------------------------------------------------------
@@ -196,14 +198,11 @@ fn Etc1Pixels(bytes: List<int64>) -> List<int64> {
         if (flip == 1) {
             in_first = (i % 4) < 2;
         }
-        var base: List<int64> = c2;
-        var table = t2;
         if (in_first) {
-            base = c1;
-            table = t1;
+            out.Set(PixelOffset(i), Modulated(c1, Modifier(t1, pi)));
+        } else {
+            out.Set(PixelOffset(i), Modulated(c2, Modifier(t2, pi)));
         }
-        let m = Modifier(table, pi);
-        Put(out, i, Clamp255(base.Get(0 as int32) + m), Clamp255(base.Get(1 as int32) + m), Clamp255(base.Get(2 as int32) + m));
         i += 1;
     }
     return out;
@@ -248,7 +247,7 @@ fn EtcThMode(bytes: List<int64>, mode: string) -> List<int64> {
         r1 = r4 * 17;
         let g4 = Bits(b0, 2, 0) * 2 + Bits(b1, 4, 4);
         g1 = g4 * 17;
-        let bb4 = Bits(b1, 3, 3) + Bits(b1, 1, 0) * 2 + Bits(b2, 7, 7);
+        let bb4 = Bits(b1, 3, 3) * 8 + Bits(b1, 1, 0) * 2 + Bits(b2, 7, 7);
         b1c = bb4 * 17;
         r2 = Bits(b2, 6, 3) * 17;
         let g24 = Bits(b2, 2, 0) * 2 + Bits(b3, 7, 7);
@@ -286,7 +285,7 @@ fn EtcThMode(bytes: List<int64>, mode: string) -> List<int64> {
         let lo = Bits(iw, i, i);
         let hi = Bits(iw, 16 + i, 16 + i);
         let pi = lo + hi * 2;
-        Put(out, i, pr.Get(pi as int32), pg.Get(pi as int32), pb.Get(pi as int32));
+        out.Set(PixelOffset(i), pr.Get(pi as int32) * 65536 + pg.Get(pi as int32) * 256 + pb.Get(pi as int32));
         i += 1;
     }
     return out;
@@ -600,6 +599,7 @@ fn EncodeWithFlip(px: List<int64>, flip: int64) -> List<int64> {
     out.Push((word / 256) % 256);
     out.Push(word % 256);
     return out;
+    return out;
 }
 
 fn BlockErr(px: List<int64>, dec: List<int64>) -> int64 {
@@ -617,16 +617,439 @@ fn BlockErr(px: List<int64>, dec: List<int64>) -> int64 {
     return err;
 }
 
+fn PxChannel(c: int64, ch: int64) -> int64 {
+    if (ch == 0) { return c / 65536; }
+    if (ch == 1) { return (c / 256) % 256; }
+    return c % 256;
+}
+
+fn PackClamped(r: int64, g: int64, b: int64) -> int64 {
+    return Clamp255(r) * 65536 + Clamp255(g) * 256 + Clamp255(b);
+}
+
+fn ColorShift(c: int64, delta: int64) -> int64 {
+    return PackClamped(c / 65536 + delta, (c / 256) % 256 + delta, c % 256 + delta);
+}
+
+fn ColorDist(a: int64, b: int64) -> int64 {
+    let dr = a / 65536 - b / 65536;
+    let dg = (a / 256) % 256 - (b / 256) % 256;
+    let db = a % 256 - b % 256;
+    return dr * dr + dg * dg + db * db;
+}
+
+// Force R/G/B differential overflow signals without touching the four nibble
+// bits (4,3,1,0) that the T, H and planar payloads reuse as colour fields.
+fn ForceOverflowBits(base: int64) -> int64 {
+    let high2 = Bits(base, 4, 3);
+    let low2 = Bits(base, 1, 0);
+    if (high2 + low2 > 3) {
+        return base + 224;
+    }
+    return base + 4;
+}
+
+// Set the free bit 7 so the differential base stays inside [0,255] and does
+// not accidentally signal T (R) or H (G) when planar/H mode is intended.
+fn ForceValidHighBit(base: int64) -> int64 {
+    if (base % 8 >= 4) {
+        return base + 128;
+    }
+    return base;
+}
+
+fn IndexedBlock(b0: int64, b1: int64, b2: int64, b3: int64, word: int64) -> List<int64> {
+    let out: List<int64> = List.New();
+    out.Push(b0);
+    out.Push(b1);
+    out.Push(b2);
+    out.Push(b3);
+    out.Push(word / 16777216);
+    out.Push((word / 65536) % 256);
+    out.Push((word / 256) % 256);
+    out.Push(word % 256);
+    return out;
+}
+
+class IndexFit {
+    err: int64;
+    word: int64;
+}
+
+fn PaletteErr(px: List<int64>, c0: int64, c1: int64, c2: int64, c3: int64) -> int64 {
+    var err: int64 = 0;
+    var i: int64 = 0;
+    while (i < 16) {
+        let c = px.Get(i as int32);
+        var d0 = ColorDist(c, c0);
+        let d1 = ColorDist(c, c1);
+        if (d1 < d0) { d0 = d1; }
+        let d2 = ColorDist(c, c2);
+        if (d2 < d0) { d0 = d2; }
+        let d3 = ColorDist(c, c3);
+        if (d3 < d0) { d0 = d3; }
+        err += d0;
+        i += 1;
+    }
+    return err;
+}
+
+fn FitPaletteIndices(px: List<int64>, c0: int64, c1: int64, c2: int64, c3: int64) -> IndexFit {
+    var err: int64 = 0;
+    var word: int64 = 0;
+    var i: int64 = 0;
+    while (i < 16) {
+        let c = px.Get(i as int32);
+        let d0 = ColorDist(c, c0);
+        let d1 = ColorDist(c, c1);
+        let d2 = ColorDist(c, c2);
+        let d3 = ColorDist(c, c3);
+        var best = 0;
+        var bd = d0;
+        if (d1 < bd) { best = 1; bd = d1; }
+        if (d2 < bd) { best = 2; bd = d2; }
+        if (d3 < bd) { best = 3; bd = d3; }
+        err += bd;
+        word += (best % 2) * P2(i) + (best / 2) * P2(16 + i);
+        i += 1;
+    }
+    return new IndexFit { err: err, word: word };
+}
+
+fn NibbleCandidate(list: List<int64>, r: int64, g: int64, b: int64) -> int64 {
+    let r4 = (Clamp255(r) * 15 + 127) / 255;
+    let g4 = (Clamp255(g) * 15 + 127) / 255;
+    let b4 = (Clamp255(b) * 15 + 127) / 255;
+    let key = r4 * 256 + g4 * 16 + b4;
+    var j: int32 = 0;
+    while (j < list.Len()) {
+        if (list.Get(j) == key) { return -1; }
+        j += 1;
+    }
+    return key;
+}
+
+fn NibbleColor(key: int64) -> int64 {
+    return (key / 256) * 17 * 65536 + ((key / 16) % 16) * 17 * 256 + (key % 16) * 17;
+}
+
+fn ColorCandidates(px: List<int64>) -> List<int64> {
+    var out: List<int64> = List.New();
+    var sr: int64 = 0;
+    var sg: int64 = 0;
+    var sb: int64 = 0;
+    var i: int64 = 0;
+    while (i < 16) {
+        let c = px.Get(i as int32);
+        sr += c / 65536;
+        sg += (c / 256) % 256;
+        sb += c % 256;
+        i += 1;
+    }
+    var candidate = NibbleCandidate(out, sr / 16, sg / 16, sb / 16);
+    if (candidate >= 0) { out.Push(candidate); }
+    let c0 = px.Get(0 as int32);
+    let c15 = px.Get(15 as int32);
+    candidate = NibbleCandidate(out, c0 / 65536, (c0 / 256) % 256, c0 % 256);
+    if (candidate >= 0) { out.Push(candidate); }
+    candidate = NibbleCandidate(out, c15 / 65536, (c15 / 256) % 256, c15 % 256);
+    if (candidate >= 0) { out.Push(candidate); }
+    // Mean of the lower and upper halves covers blocks with a shared base plus
+    // a contrasting outlier better than the global mean alone.
+    var h1r: int64 = 0; var h1g: int64 = 0; var h1b: int64 = 0;
+    var h2r: int64 = 0; var h2g: int64 = 0; var h2b: int64 = 0;
+    i = 0;
+    while (i < 8) {
+        let c = px.Get(i as int32);
+        h1r += c / 65536; h1g += (c / 256) % 256; h1b += c % 256;
+        i += 1;
+    }
+    while (i < 16) {
+        let c = px.Get(i as int32);
+        h2r += c / 65536; h2g += (c / 256) % 256; h2b += c % 256;
+        i += 1;
+    }
+    candidate = NibbleCandidate(out, h1r / 8, h1g / 8, h1b / 8);
+    if (candidate >= 0) { out.Push(candidate); }
+    candidate = NibbleCandidate(out, h2r / 8, h2g / 8, h2b / 8);
+    if (candidate >= 0) { out.Push(candidate); }
+    return out;
+}
+
+pub fn Etc2EncodeTBlock(px: List<int64>) -> List<int64> {
+    let cands = ColorCandidates(px);
+    var bestErr: int64 = 1000000000000;
+    var bestB1: int64 = 0;
+    var bestB2: int64 = 0;
+    var bestDi: int64 = 0;
+    var a: int32 = 0;
+    while (a < cands.Len()) {
+        let b1 = NibbleColor(cands.Get(a));
+        var b: int32 = 0;
+        while (b < cands.Len()) {
+            let b2 = NibbleColor(cands.Get(b));
+            var di: int64 = 0;
+            while (di < 8) {
+                let d = Etc2Distance(di);
+                let er = PaletteErr(px, b1, ColorShift(b2, d), b2, ColorShift(b2, -d));
+                if (er < bestErr) {
+                    bestErr = er;
+                    bestB1 = cands.Get(a);
+                    bestB2 = cands.Get(b);
+                    bestDi = di;
+                }
+                di += 1;
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+    let fit = FitPaletteIndices(px, NibbleColor(bestB1), ColorShift(NibbleColor(bestB2), Etc2Distance(bestDi)),
+        NibbleColor(bestB2), ColorShift(NibbleColor(bestB2), -Etc2Distance(bestDi)));
+    let bestWord = fit.word;
+    let r1 = bestB1 / 256;
+    let g1 = (bestB1 / 16) % 16;
+    let b1 = bestB1 % 16;
+    let r2 = bestB2 / 256;
+    let g2 = (bestB2 / 16) % 16;
+    let b2 = bestB2 % 16;
+    let b0 = ForceOverflowBits((r1 / 4) * 8 + (r1 % 4));
+    return IndexedBlock(b0, g1 * 16 + b1, r2 * 16 + g2, b2 * 16 + (bestDi / 2) * 4 + 2 + bestDi % 2, bestWord);
+}
+
+pub fn Etc2EncodeHBlock(px: List<int64>) -> List<int64> {
+    let cands = ColorCandidates(px);
+    var bestErr: int64 = 1000000000000;
+    var bestB1: int64 = 0;
+    var bestB2: int64 = 0;
+    var bestK: int64 = 0;
+    var a: int32 = 0;
+    while (a < cands.Len()) {
+        let c1 = NibbleColor(cands.Get(a));
+        let v1 = (cands.Get(a) / 256) * 17 * 65536 + ((cands.Get(a) / 16) % 16) * 17 * 256 + (cands.Get(a) % 16) * 17;
+        var b: int32 = 0;
+        while (b < cands.Len()) {
+            let c2 = NibbleColor(cands.Get(b));
+            let v2 = (cands.Get(b) / 256) * 17 * 65536 + ((cands.Get(b) / 16) % 16) * 17 * 256 + (cands.Get(b) % 16) * 17;
+            var bit: int64 = 0;
+            if (v1 >= v2) { bit = 1; }
+            var k: int64 = 0;
+            while (k < 8) {
+                if (k % 2 == bit) {
+                    let d = Etc2Distance(k);
+                    let er = PaletteErr(px, ColorShift(c1, d), ColorShift(c1, -d),
+                        ColorShift(c2, d), ColorShift(c2, -d));
+                    if (er < bestErr) {
+                        bestErr = er;
+                        bestB1 = cands.Get(a);
+                        bestB2 = cands.Get(b);
+                        bestK = k;
+                    }
+                }
+                k += 1;
+            }
+            b += 1;
+        }
+        a += 1;
+    }
+    let bestWord = FitPaletteIndices(px, ColorShift(NibbleColor(bestB1), Etc2Distance(bestK)),
+        ColorShift(NibbleColor(bestB1), -Etc2Distance(bestK)),
+        ColorShift(NibbleColor(bestB2), Etc2Distance(bestK)),
+        ColorShift(NibbleColor(bestB2), -Etc2Distance(bestK))).word;
+    let r1 = bestB1 / 256;
+    let g1 = (bestB1 / 16) % 16;
+    let b1 = bestB1 % 16;
+    let r2 = bestB2 / 256;
+    let g2 = (bestB2 / 16) % 16;
+    let b2 = bestB2 % 16;
+    let b0 = ForceValidHighBit(r1 * 8 + g1 / 2);
+    let b1Byte = ForceOverflowBits((g1 % 2) * 16 + (b1 / 8) * 8 + ((b1 % 8) / 2));
+    let b2Byte = (b1 % 2) * 128 + r2 * 8 + g2 / 2;
+    let b3Byte = (g2 % 2) * 128 + b2 * 8 + (bestK / 4) * 4 + 2 + (bestK / 2) % 2;
+    return IndexedBlock(b0, b1Byte, b2Byte, b3Byte, bestWord);
+}
+
+// ---------------------------------------------------------------------------
+// ETC2 planar mode encoder: least-squares plane fit per channel, then local
+// coordinate descent over the quantised 6/7-bit endpoints using the exact
+// decoder interpolation formula.
+// ---------------------------------------------------------------------------
+
+class PlanarFit {
+    o: int64;
+    h: int64;
+    v: int64;
+    oc: int64;
+    hc: int64;
+    vc: int64;
+    err: int64;
+}
+
+fn PlanarExpand(q: int64, seven: bool) -> int64 {
+    if (seven) { return Rep7(q); }
+    return Rep6(q);
+}
+
+fn PlanarChannelErr(px: List<int64>, ch: int64, o: int64, h: int64, v: int64) -> int64 {
+    var err: int64 = 0;
+    var y: int64 = 0;
+    while (y < 4) {
+        var x: int64 = 0;
+        while (x < 4) {
+            let cur = Clamp255(Shr2(x * (h - o) + y * (v - o) + 4 * o + 2));
+            let d = PxChannel(px.Get((y * 4 + x) as int32), ch) - cur;
+            err += d * d;
+            x += 1;
+        }
+        y += 1;
+    }
+    return err;
+}
+
+fn FitPlanarChannel(px: List<int64>, ch: int64) -> PlanarFit {
+    var s: int64 = 0;
+    var sxv: int64 = 0;
+    var syv: int64 = 0;
+    var y: int64 = 0;
+    while (y < 4) {
+        var x: int64 = 0;
+        while (x < 4) {
+            let cur = PxChannel(px.Get((y * 4 + x) as int32), ch);
+            s += cur;
+            sxv += x * cur;
+            syv += y * cur;
+            x += 1;
+        }
+        y += 1;
+    }
+    // Exact normal-equation solution for 16 samples on the 4x4 grid:
+    // det = 4096, aNum = 2560S - 768Sxv - 768Syv,
+    // bNum = 320Sxv + 192Syv - 768S, cNum = 192Sxv + 320Syv - 768S.
+    let aNum = 2560 * s - 768 * sxv - 768 * syv;
+    let bNum = 320 * sxv + 192 * syv - 768 * s;
+    let cNum = 192 * sxv + 320 * syv - 768 * s;
+    var o = Clamp255(RoundDiv(aNum, 4096));
+    var h = Clamp255(RoundDiv(aNum + 4 * bNum, 4096));
+    var v = Clamp255(RoundDiv(aNum + 4 * cNum, 4096));
+    let seven = ch == 1;
+    var maxQ: int64 = 63;
+    if (seven) { maxQ = 127; }
+    var codes: List<int64> = List.New();
+    if (seven) {
+        codes.Push((o * 127 + 127) / 255);
+        codes.Push((h * 127 + 127) / 255);
+        codes.Push((v * 127 + 127) / 255);
+    } else {
+        codes.Push((o * 63 + 127) / 255);
+        codes.Push((h * 63 + 127) / 255);
+        codes.Push((v * 63 + 127) / 255);
+    }
+    var pass: int64 = 0;
+    while (pass < 2) {
+        var e: int64 = 0;
+        while (e < 3) {
+            let cur = codes.Get(e as int32);
+            var bestQ = cur;
+            var eo = PlanarExpand(codes.Get(0 as int32), seven);
+            var eh = PlanarExpand(codes.Get(1 as int32), seven);
+            var ev = PlanarExpand(codes.Get(2 as int32), seven);
+            var bestErr = PlanarChannelErr(px, ch, eo, eh, ev);
+            var delta: int64 = -2;
+            while (delta <= 2) {
+                let q = cur + delta;
+                if (q >= 0 && q <= maxQ) {
+                    var qo = codes.Get(0 as int32);
+                    var qh = codes.Get(1 as int32);
+                    var qv = codes.Get(2 as int32);
+                    if (e == 0) { qo = q; }
+                    if (e == 1) { qh = q; }
+                    if (e == 2) { qv = q; }
+                    let er = PlanarChannelErr(px, ch, PlanarExpand(qo, seven),
+                        PlanarExpand(qh, seven), PlanarExpand(qv, seven));
+                    if (er < bestErr) {
+                        bestErr = er;
+                        bestQ = q;
+                    }
+                }
+                delta += 1;
+            }
+            codes.Set(e as int32, bestQ);
+            e += 1;
+        }
+        pass += 1;
+    }
+    o = PlanarExpand(codes.Get(0 as int32), seven);
+    h = PlanarExpand(codes.Get(1 as int32), seven);
+    v = PlanarExpand(codes.Get(2 as int32), seven);
+    return new PlanarFit {
+        o: o, h: h, v: v,
+        oc: codes.Get(0 as int32), hc: codes.Get(1 as int32), vc: codes.Get(2 as int32),
+        err: PlanarChannelErr(px, ch, o, h, v),
+    };
+}
+
+pub fn Etc2EncodePlanarBlock(px: List<int64>) -> List<int64> {
+    let fr = FitPlanarChannel(px, 0);
+    let fg = FitPlanarChannel(px, 1);
+    let fb = FitPlanarChannel(px, 2);
+    let ro6 = fr.oc;
+    let go7 = fg.oc;
+    let bo6 = fb.oc;
+    let rh6 = fr.hc;
+    let gh7 = fg.hc;
+    let bh6 = fb.hc;
+    let rv6 = fr.vc;
+    let gv7 = fg.vc;
+    let bv6 = fb.vc;
+    let b0 = ForceValidHighBit(ro6 * 2 + go7 / 64);
+    let b1 = ForceValidHighBit((go7 % 64) * 2 + bo6 / 32);
+    let b2 = ForceOverflowBits(Bits(bo6, 4, 3) * 8 + Bits(bo6, 1, 0));
+    let b3 = (bo6 % 2) * 128 + (rh6 / 2) * 4 + 2 + rh6 % 2;
+    let b4 = gh7 * 2 + bh6 / 32;
+    let b5 = (bh6 % 32) * 8 + rv6 / 8;
+    let b6 = (rv6 % 8) * 32 + gv7 / 4;
+    let b7 = (gv7 % 4) * 64 + bv6;
+    var out: List<int64> = List.New();
+    out.Push(b0);
+    out.Push(b1);
+    out.Push(b2);
+    out.Push(b3);
+    out.Push(b4);
+    out.Push(b5);
+    out.Push(b6);
+    out.Push(b7);
+    return out;
+}
+
 // Pick the better of the two flip layouts by decoded error.
 pub fn Etc2EncodeBlock(px: List<int64>) -> List<int64> {
     let a = EncodeWithFlip(px, 0);
     let b = EncodeWithFlip(px, 1);
-    let ea = BlockErr(px, Etc2DecodeBlock(a));
+    var bestErr = BlockErr(px, Etc2DecodeBlock(a));
+    var best = a;
     let eb = BlockErr(px, Etc2DecodeBlock(b));
-    if (eb < ea) {
-        return b;
+    if (eb < bestErr) {
+        best = b;
+        bestErr = eb;
     }
-    return a;
+    let t = Etc2EncodeTBlock(px);
+    let et = BlockErr(px, Etc2DecodeBlock(t));
+    if (et < bestErr) {
+        best = t;
+        bestErr = et;
+    }
+    let h = Etc2EncodeHBlock(px);
+    let eh = BlockErr(px, Etc2DecodeBlock(h));
+    if (eh < bestErr) {
+        best = h;
+        bestErr = eh;
+    }
+    let p = Etc2EncodePlanarBlock(px);
+    let ep = BlockErr(px, Etc2DecodeBlock(p));
+    if (ep < bestErr) {
+        best = p;
+    }
+    return best;
 }
 
 pub fn Etc2EncodeImage(img: image.Image) -> List<int64> {
@@ -682,4 +1105,234 @@ pub fn Etc2ImageMae(a: image.Image, b: image.Image) -> float64 {
         i += 1;
     }
     return (sum as float64) / (n as float64);
+}
+// ---------------------------------------------------------------------------
+// ETC2_EAC alpha and RGBA8 (16-byte block: 8-byte EAC alpha + 8-byte ETC2 colour)
+// ---------------------------------------------------------------------------
+
+let EAC_MOD: [int64] = [
+    -3, -6, -9, -15, 2, 5, 8, 14,
+    -3, -7, -10, -13, 2, 6, 9, 12,
+    -2, -5, -8, -13, 1, 4, 7, 12,
+    -2, -4, -6, -13, 1, 3, 5, 12,
+    -3, -6, -8, -12, 2, 5, 7, 11,
+    -3, -7, -9, -11, 2, 6, 8, 10,
+    -4, -7, -8, -11, 3, 6, 7, 10,
+    -3, -5, -8, -11, 2, 4, 7, 10,
+    -2, -6, -8, -10, 1, 5, 7, 9,
+    -2, -5, -8, -10, 1, 4, 7, 9,
+    -2, -4, -8, -10, 1, 3, 7, 9,
+    -2, -5, -7, -10, 1, 4, 6, 9,
+    -3, -4, -7, -10, 2, 3, 6, 9,
+    -1, -2, -3, -10, 0, 1, 2, 9,
+    -4, -6, -8, -9, 3, 5, 7, 8,
+    -3, -5, -7, -9, 2, 4, 6, 8
+];
+
+fn EacMod(table: int64, idx: int64) -> int64 {
+    return EAC_MOD[(table * 8 + idx) as int32];
+}
+
+fn AlphaRoundDiv(v: int64, d: int64) -> int64 {
+    if (v >= 0) {
+        return (v + d / 2) / d;
+    }
+    return -(((-v) + d / 2) / d);
+}
+
+fn AlphaPixels(bytes: List<int64>) -> int64 {
+    var value: int64 = 0;
+    var i: int64 = 0;
+    while (i < 6) {
+        value = value * 256 + bytes.Get((i + 2) as int32);
+        i += 1;
+    }
+    return value;
+}
+
+// detex slot-to-pixel mapping: slot i writes output pixel (i%4)*4 + i/4,
+// which is the same row-major slot order the ETC2 colour decoder uses.
+fn AlphaSlotPixel(slot: int64) -> int64 {
+    return (slot % 4) * 4 + slot / 4;
+}
+
+pub fn Etc2DecodeAlphaBlock(bytes: List<int64>) -> List<int64> {
+    var out: List<int64> = List.New();
+    var i: int64 = 0;
+    while (i < 16) {
+        out.Push(0);
+        i += 1;
+    }
+    let base = bytes.Get(0 as int32);
+    let b1 = bytes.Get(1 as int32);
+    let table = b1 % 16;
+    let multiplier = b1 / 16;
+    let pixels = AlphaPixels(bytes);
+    i = 0;
+    while (i < 16) {
+        let shift = 45 - i * 3;
+        let idx = (pixels / P2(shift)) % 8;
+        let value = Clamp255(base + EacMod(table, idx) * multiplier);
+        out.Set(AlphaSlotPixel(i) as int32, value);
+        i += 1;
+    }
+    return out;
+}
+
+class AlphaFit {
+    err: int64;
+    codes: List<int64>;
+}
+
+fn FitAlphaCodes(slotAlpha: List<int64>, base: int64, table: int64, multiplier: int64) -> AlphaFit {
+    var codes: List<int64> = List.New();
+    var err: int64 = 0;
+    var i: int64 = 0;
+    while (i < 16) {
+        let target = slotAlpha.Get(i as int32);
+        var bestk: int64 = 0;
+        var bestd: int64 = -1;
+        var k: int64 = 0;
+        while (k < 8) {
+            let value = Clamp255(base + EacMod(table, k) * multiplier);
+            var d = value - target;
+            if (d < 0) { d = 0 - d; }
+            if (bestd < 0 || d < bestd) {
+                bestd = d;
+                bestk = k;
+            }
+            k += 1;
+        }
+        codes.Push(bestk);
+        err += bestd * bestd;
+        i += 1;
+    }
+    return new AlphaFit { err: err, codes: codes };
+}
+
+// Search all 16 tables and non-zero multipliers 1..15. Multiplier 0 is
+// rejected when encoding, matching detex's ENCODE flag rule.
+pub fn Etc2EncodeAlphaBlock(alpha: List<int64>) -> List<int64> {
+    var slotAlpha: List<int64> = List.New();
+    var sumAlpha: int64 = 0;
+    var si: int64 = 0;
+    while (si < 16) {
+        let v = alpha.Get(AlphaSlotPixel(si) as int32);
+        slotAlpha.Push(v);
+        sumAlpha += v;
+        si += 1;
+    }
+    let startBase = Clamp255(AlphaRoundDiv(sumAlpha, 16));
+    var bestErr: int64 = -1;
+    var bestTable: int64 = 0;
+    var bestMult: int64 = 1;
+    var bestBase: int64 = 0;
+    var t: int64 = 0;
+    while (t < 16) {
+        var m: int64 = 1;
+        while (m < 16) {
+            var b = startBase;
+            var iter: int64 = 0;
+            while (iter < 3) {
+                let fit = FitAlphaCodes(slotAlpha, b, t, m);
+                if (bestErr < 0 || fit.err < bestErr) {
+                    bestErr = fit.err;
+                    bestTable = t;
+                    bestMult = m;
+                    bestBase = b;
+                }
+                var idealSum: int64 = 0;
+                var i: int64 = 0;
+                while (i < 16) {
+                    let md = EacMod(t, fit.codes.Get(i as int32));
+                    idealSum += slotAlpha.Get(i as int32) - md * m;
+                    i += 1;
+                }
+                let next = Clamp255(AlphaRoundDiv(idealSum, 16));
+                if (next == b) {
+                    iter = 3;
+                } else {
+                    b = next;
+                    iter += 1;
+                }
+            }
+            m += 1;
+        }
+        t += 1;
+    }
+    let finalFit = FitAlphaCodes(slotAlpha, bestBase, bestTable, bestMult);
+    var out: List<int64> = List.New();
+    out.Push(bestBase);
+    out.Push(bestTable + bestMult * 16);
+    var pixels: int64 = 0;
+    var i: int64 = 0;
+    while (i < 16) {
+        pixels += finalFit.codes.Get(i as int32) * P2(45 - i * 3);
+        i += 1;
+    }
+    var byteIndex: int64 = 0;
+    while (byteIndex < 6) {
+        out.Push((pixels / P2(40 - byteIndex * 8)) % 256);
+        byteIndex += 1;
+    }
+    return out;
+}
+
+pub fn Etc2SizeRgba(w: int64, h: int64) -> int64 {
+    let bw = (w + 3) / 4;
+    let bh = (h + 3) / 4;
+    return bw * bh * 16;
+}
+
+// 16 packed RGBA pixels (r*16777216 + g*65536 + b*256 + a), matching BC7/ASTC.
+pub fn Etc2DecodeBlockRgba(bytes: List<int64>) -> List<int64> {
+    var alphaBytes: List<int64> = List.New();
+    var colorBytes: List<int64> = List.New();
+    var i: int64 = 0;
+    while (i < 8) {
+        alphaBytes.Push(bytes.Get(i as int32));
+        colorBytes.Push(bytes.Get((i + 8) as int32));
+        i += 1;
+    }
+    let alphas = Etc2DecodeAlphaBlock(alphaBytes);
+    let colors = Etc2DecodeBlock(colorBytes);
+    var out: List<int64> = List.New();
+    i = 0;
+    while (i < 16) {
+        let c = colors.Get(i as int32);
+        let a = alphas.Get(i as int32);
+        out.Push((c / 65536) * 16777216 + ((c / 256) % 256) * 65536 + (c % 256) * 256 + a);
+        i += 1;
+    }
+    return out;
+}
+
+pub fn Etc2EncodeBlockRgba(px: List<int64>) -> List<int64> {
+    var rgb: List<int64> = List.New();
+    var alphas: List<int64> = List.New();
+    var i: int64 = 0;
+    while (i < 16) {
+        let c = px.Get(i as int32);
+        let r = c / 16777216;
+        let g = (c / 65536) % 256;
+        let b = (c / 256) % 256;
+        let a = c % 256;
+        rgb.Push(r * 65536 + g * 256 + b);
+        alphas.Push(a);
+        i += 1;
+    }
+    let alphaBlock = Etc2EncodeAlphaBlock(alphas);
+    let colorBlock = Etc2EncodeBlock(rgb);
+    var out: List<int64> = List.New();
+    i = 0;
+    while (i < 8) {
+        out.Push(alphaBlock.Get(i as int32));
+        i += 1;
+    }
+    i = 0;
+    while (i < 8) {
+        out.Push(colorBlock.Get(i as int32));
+        i += 1;
+    }
+    return out;
 }

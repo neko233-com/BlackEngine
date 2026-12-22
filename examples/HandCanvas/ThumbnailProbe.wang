@@ -1,0 +1,115 @@
+// Compare static portrait sampling against exact box averages of the
+// one-to-one tile readback. The reference never calls the new filter.
+import gui;
+import os;
+import "src/Window.wang" as host;
+import "src/Portrait.wang" as portrait;
+import "PointerEvents.wang" as pointer;
+import "../input/AppKitEvents.wang" as events;
+import "../ChronoArena/src/Capture.wang" as capture;
+@Version("1")
+
+fn Read(v: gui.Ui,shader: gui.MeshShader,t: gui.Texture,item: int64,side: int64,label: string) -> bytes {
+    gui.begin(v);
+    portrait.Still(v,shader,t,item,0,0,side);
+    gui.clip(v,0,0,0,0);
+    capture.RequireBackBuffer(v);
+    let pixels=capture.Region(0,v.height-side,side,side,label,false);
+    Assert(Ptr.CallI32(gui.gl_proc("glGetError"))==0);
+    return pixels;
+}
+
+fn Distance(actual: int64,weighted: int64) -> int64 {
+    let delta=actual*625*625-weighted;
+    if (delta<0) { return -delta; }
+    return delta;
+}
+
+fn Compare(reference: bytes,a: bytes,b: bytes,side: int64,tile: int64) -> bool {
+    Assert(side>0 && side<625 && reference.Len()==625*625*4);
+    Assert(a.Len()==side*side*4 && b.Len()==a.Len());
+    var baseline: int64=0;
+    var filtered: int64=0;
+    var y: int64=0;
+    while (y<side) {
+        var x: int64=0;
+        while (x<side) {
+            // In units of 1/side source pixels the destination footprint
+            // measures exactly 625 x 625, including fractional edge texels.
+            let left=x*625; let top=y*625;
+            let right=left+625; let bottom=top+625;
+            var red: int64=0; var green: int64=0; var blue: int64=0;
+            var sy=top/side;
+            while (sy*side<bottom) {
+                let dy=Math.Imin((sy+1)*side,bottom)-Math.Imax(sy*side,top);
+                var sx=left/side;
+                while (sx*side<right) {
+                    let dx=Math.Imin((sx+1)*side,right)-Math.Imax(sx*side,left);
+                    let weight=dx*dy;
+                    let src=((sy*625+sx)*4) as int32;
+                    red+=reference[src]*weight;
+                    green+=reference[src+1]*weight;
+                    blue+=reference[src+2]*weight;
+                    sx+=1;
+                }
+                sy+=1;
+            }
+            let i=((y*side+x)*4) as int32;
+            baseline+=Distance(a[i],red)+Distance(a[i+1],green)+Distance(a[i+2],blue);
+            filtered+=Distance(b[i],red)+Distance(b[i+1],green)+Distance(b[i+2],blue);
+            x+=1;
+        }
+        y+=1;
+    }
+    let count=side*side;
+    let divisor=(count*3*625*625) as float64;
+    let before=(baseline as float64)/divisor;
+    let after=(filtered as float64)/divisor;
+    Io.Println("thumbnail tile={tile} side={side} pixels={count} baseline_mae_rgb8={before} filtered_mae_rgb8={after}");
+    return filtered<baseline;
+}
+
+fn main() {
+    let args=Os.Args();
+    Assert(os.platform()=="macos" && args.Len()==1);
+    let uhd=args.Get(0)=="--4k";
+    Assert(uhd || args.Get(0)=="--hd");
+    var width: int64=1280;
+    var height: int64=720;
+    if (uhd) { width=3840; height=2160; }
+    let v=gui.window("Starfall / Thumbnail sampling",width,height);
+    let w=host.New();
+    events.WaitWindow(w.foreground,v);
+    w.Poll(v);
+    if (uhd && (v.width!=width || v.height!=height)) {
+        pointer.RequestContentSize(v,width,height);
+        w.Poll(v);
+    }
+    Io.Println("thumbnail viewport={v.width}x{v.height}");
+    if (v.width!=width || v.height!=height) { gui.shutdown(v); os.exit(1); }
+    let t=host.Atlas(v);
+    let linear=portrait.Material(v,false,true);
+    let filter=portrait.New(v);
+    var passed: int64=0;
+    var slot: int64=104;
+    while (slot<=107) {
+        w.Poll(v);
+        Assert(!v.close && v.width==width && v.height==height && w.system.view.ok);
+        let item=w.system.Item(slot);
+        Assert(item==slot-93);
+        let tile=(item-1)%4+1;
+        let rect=w.system.pixels.Get(w.system.Index(slot));
+        let cardWidth=rect.w as int64;
+        let side=cardWidth-2*Math.Imax(4,cardWidth/25);
+        let ref=Read(v,linear,t,item,625,"tile-{tile}-source");
+        let a=Read(v,linear,t,item,side,"tile-{tile}-linear");
+        let b=Read(v,filter,t,item,side,"tile-{tile}-filtered");
+        if (Compare(ref,a,b,side,tile)) { passed+=1; }
+        slot+=1;
+    }
+    portrait.Release(v,linear);
+    portrait.Release(v,filter);
+    gui.release_texture_for(v,t);
+    gui.shutdown(v);
+    Assert(passed==4);
+}

@@ -31,7 +31,7 @@ try {
     $key=Get-BeReplayKey $base $compiler
     if ($key -cnotmatch '^[0-9A-F]{64}$') { throw 'Incomplete fixture closure' }
     $inputs='app/src/main.wang','recording/src/main.wang','app/wang.toml','gui/src/Backend.wang',
-        'src/particles/Vfx.wang','src/lib/Spine43.wang','packages/damage-motion/src/Lib.wang',
+        'packages/vfx/src/Vfx.wang','src/lib/Spine43.wang','packages/damage-motion/src/Lib.wang',
         'inputs/editor/tools/test-editor-contract.ps1','fixture-compiler'
     foreach ($name in $inputs) {
         $path="$base/$name"
