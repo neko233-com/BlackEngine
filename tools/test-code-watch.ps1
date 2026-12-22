@@ -28,7 +28,7 @@ if ($Framework) {
     $original=[IO.File]::ReadAllText($source)
     $changed=$original.Replace('ticks * session.speed','ticks * session.speed * 2')
     $layout=$original.Replace('speed: int64;','speed: int32;')
-    $trial=$original.Replace('return out;', 'out.Clear(); return out;')
+    $trial=$original.Replace('Assert(count <= 15);','Assert(count <= 15); session.poses.Clear(); return;')
 }
 if ($original -cin @($changed,$layout,$trial)) { throw 'Unexpected source for watcher test' }
 function Save-Game([string]$Body,[string]$FilePath=$source) {

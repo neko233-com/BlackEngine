@@ -1,5 +1,7 @@
 # 项目可选 Wang 库的离线预览
 
+0.4.2 桌面 Full 包自带 `PackageInspect`。在安装目录运行 `pwsh -NoProfile -File ./tools/be.ps1 package plan /path/to/project tween` 可预览 Git 依赖和锁候选，无需在 PATH 上安装 Git。命令只读取选定工程。工程外的缓存不可见时 `cacheVerified` 保持为假。`list` 同时列出源码库，选择 `gltf`、`ui` 等引擎路径库需要下述源码目录，安装版将返回 `engine source required`。
+
 在 BlackEngine 根目录执行。命令只读项目和已存在的缓存，返回一行 JSON。不会拉取依赖、安装、更新锁、执行项目构建钩子或编辑模板。素材导入仍用 `be library`，引擎插件仍用 `Packages/manifest.json`，语言库用项目的 `wang.toml` 和 `wang.lock`。插件与语言库重名时拒绝计划。
 
 ```powershell

@@ -76,7 +76,7 @@ if ($TweenMatrix) {
         let m = p.matrix.Get(k);
         let anchor = m.pool.slots.Get(0);
         label(p, names.Get(k), anchor.x, anchor.y + 1.5, 3.0, WHITE);
-        damage.emit(m, p.batch, 0.0, 0.0, p.w, p.h);
+        p.DrawNumbers(m, 0.0, 0.0);
         k += 1;
     }
 '@)

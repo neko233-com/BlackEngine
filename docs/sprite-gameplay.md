@@ -1,5 +1,7 @@
 # 2D 生存竞技场 · GPU 实战
 
+> 0.4.2 起，`frame` 与 `sprites` 更新 `Session.info` 和 `Session.batch`，调用后从实例读取。新模板用[帧接口 v2](frame-api.md)。下文依赖列表返回值的旧导出示例只适用于原接口。
+
 ![Windows 安装包同源的 WGL 画面](../templates/previews/sprites.png)
 
 在 Hub 选 **2D → GPU 实战 → 创建并打开**，在 Editor 按 Play。标准预设和 Replay 仍为独立的[软件示例](demo-player.md)，不是本页的 GPU 模式。工程是从指定 gitlink 版本导出的独立副本；不修改 Demo2D，不引入反向子模块。准备工作见[项目说明](projects.md)。

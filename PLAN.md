@@ -1,5 +1,12 @@
 # BlackEngine PLAN（2026-12-11）
 
+## 0.4.2 安装版项目开发
+
+- [x] 从 [Full 解压目录](docs/desktop-distribution.md#042-离线安装包复验)离线创建和检查 2D、3D 工程，验收 GLB 改名与 GUID、可选库规划、WBC 高档裁切与错误候选拒绝。
+- [x] [编辑器](editor/docs/agent-local-edit.md)可校验输出摘要。单节点多字段只检查最终层级。CLI 在调用前拒绝畸形 JSON。
+- [x] [模板帧接口 v2](docs/frame-api.md)通过 VM、原生入口与 Web 目标 WBC 检查，2D 为 37/37，3D 为 84/84。2D 飘字与事件分支 VM/native 各 14 项，独立 WBC 编入 63/63。
+- [ ] 旧 WValue 宿主的 v2 导出、正式 Framework233 原仓联调、Arcade 审核素材与真实 Windows/Linux 宿主仍未验收。未将本地可选库候选升级为正式标签。
+
 ## 0.4.1 场景编辑
 
 - [x] [批量预览与提交](docs/agent-cli.md#一次修改多个场景节点)支持 64 个节点。先验证完整候选并保留局部变换和未编辑源字段。单节点和设置读取均核对显式版本。

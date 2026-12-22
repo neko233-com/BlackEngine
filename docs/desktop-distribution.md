@@ -17,8 +17,8 @@ pwsh -NoProfile -File ./tools/be.ps1 demo pet check
 
 | 选择 | 预编译入口和随附文件 |
 | --- | --- |
-| Core | Editor、DesktopRuntimeProbe、Pet，私有字体及许可、Demo3D 种子、安装模板、脚本、私有 Wang 与锁定 GUI 压缩包。默认不带模型工具和下载器 |
-| Full | 在 Core 基础上增加原生 [Agent CLI](agent-cli.md)、Reef 和 Dungeon，默认带模型工具和下载器。Windows x64 另有[创作工具与兼容入口](windows-release.md) |
+| Core | Editor、DesktopRuntimeProbe、Pet、GltfInspect，私有字体及许可、Demo3D 种子、安装模板、脚本、私有 Wang 与锁定 GUI 压缩包。默认不带 MMD 查看器和下载器 |
+| Full | 在 Core 基础上增加原生 [Agent CLI](agent-cli.md)、PackageInspect、ModulePack、Reef 和 Dungeon，默认带模型工具和下载器。Windows x64 另有[创作工具与兼容入口](windows-release.md) |
 | `-WithModel` | Model、MmdInspect 和模型预览入口。模型与动作由用户在运行时选择 |
 | `-WithDownloader` | WangFetch 和插件命令入口。构建时使用同级 Wang 源码树的 `scripts/wang-fetch.ps1`，安装后只启动已校验的原生客户端 |
 
@@ -52,6 +52,31 @@ pwsh -NoProfile -File ./tools/test-desktop-ready.ps1 -Context -Model './Characte
 ```
 
 两条命令任选一条，可加 `-WangExe` 指定构建输入。默认验证首次创建和复用 Demo3D、离线准备与校验、运行环境状态、并行拉取和离线复用。加 `-Context` 才创建图形上下文并检查 RGBA8 读回。加 `-Model` 只用预编译 [Model Studio](../examples/ModelStudio/README.md) 检查用户选择的本地模型和贴图，不保存图像。第三方模型不进入发行目录。
+
+### 0.4.2 离线安装包复验
+
+Apple M4、macOS arm64，使用随包 Wang 和 v0.4.0 GUI。解压路径和工程路径均含中文、空格。消费者的工具 PATH 为空。下载器单独用回环 HTTP 测试仓库，无需访问外部代码托管服务。
+
+| 范围 | 实际结果 |
+|---|---|
+| 解压与启动 | 134 个文件，12 个应用及 Wang 的执行位与本地签名有效。首次启动复制的 `AGENTS.md` 与安装版指引字节相同。两次启动检查合计 1,356 ms |
+| 旧工程 | 从 0.4.1 升级后，应用身份、带自定义标题的设置、场景、玩法源码和自定义 `AGENTS.md` 五个文件摘要保持不变。升级后可继续预览并提交标题。旧工程的帧接口[需单独迁移](frame-api.md#升级旧工程) |
+| 编辑与冲突 | 18 个工具，两个物体组成的 Prefab 可撤销、重做。设备定义变化时拒绝旧候选，重新预览后保存 1080×1920。另验单节点、批次、无变化和读取场景，合计拒绝 5 组不匹配请求 |
+| 模板与模型 | 两个 gameplay 工程的主入口和玩法共 4 项检查通过。10 次缺少工具或测试夹具的调用在构建前拒绝。GLB 读取 8 个网格、13,584 个三角形，改到中文路径后直读和 GUID 均通过 |
+| 模块与包 | 离线预览 `tween`、`wjson`。3D 工程按 Web 目标高档裁切，WBC 83,196 字节、7 个模块、84 个方法、未解析 0。第二次构建命中缓存，拒绝损坏的候选清单，未安装热更 |
+| 工具与下载器 | 暂存 7,066 ms，离线准备与复核 309 ms。3 个引用归并成 2 个本地库，并发峰值 2，首次 1,137 ms、复用 435 ms、复用新增请求 0 |
+| 源码一致性 | 独立源树构建的 Editor、AgentCli、GltfInspect、PackageInspect、ModulePack 与发布包逐字节相同。运行后复核 134 个文件，安装树未改变 |
+
+本次针对本机离线项目、模块和编辑命令。沿用既有 HD 模型读回数据，没有重跑显示帧率矩阵。MMD 安装入口另用用户授权的本地 PMX 验证，10 张贴图的 GUID 和摘要均匹配。用户素材、截图和工具测试夹具均未随包分发。开发者签名和公证、Windows/Linux 原生分发、正式游戏导出和实体设备未验。
+
+开发者在源码仓库中把 `$full` 设为解压后的受信根目录，按改动范围选择单项执行。
+
+```powershell
+pwsh -NoProfile -File ./editor/tests/preview_guard.ps1 -Engine $full
+pwsh -NoProfile -File ./tools/test-installed-project.ps1 -Engine $full
+pwsh -NoProfile -File ./tools/test-installed-modules.ps1 -Engine $full
+pwsh -NoProfile -File ./tools/test-templates.ps1 -Installed -Gameplay -Engine $full
+```
 
 ### 0.4.1 升级复验
 
@@ -92,4 +117,4 @@ pwsh -NoProfile -File ./tools/test-windows-release.ps1 -Source
 
 macOS arm64 的分项验收覆盖 Core、旧版关闭模型与下载器后的五应用 Full、2D/3D 模板 Create 和 Info、文件篡改、额外测试文件和重复目标拒绝。下载器从源码构建后在桌面暂存复用同一摘要。
 
-macOS 上另选 `linux-x64` 核对 Core 和 Full 各自的默认值、Core 两项开启和 Full 两项关闭，四份计划均包含上述 GUID 工具。`windows-x64` Full 显式启用两项的计划确认九个原生入口。Windows 与 Linux 只核对计划。真实系统安装、签名、升级、全套桌面应用逐平台启动及玩家导出仍待独立验收。
+macOS 上另选 `linux-x64` 核对 Core 和 Full 各自的默认值、Core 两项开启和 Full 两项关闭，四份计划均包含上述 GUID 工具。当前 `windows-x64` Full 的计划含 12 个原生入口。Windows 与 Linux 只核对计划。真实系统安装、签名、升级、全套桌面应用逐平台启动及玩家导出仍待独立验收。

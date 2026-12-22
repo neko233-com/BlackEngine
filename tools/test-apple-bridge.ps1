@@ -22,7 +22,10 @@ try {
             # including failures at the very last float and writes past the instance budget.
             $file = "$project/src/gameplay.wang"
             $source = [IO.File]::ReadAllText($file)
+            $writer = '    p.Sprites(width, height);'
+            if ($source.Split($writer,[StringSplitOptions]::None).Length -ne 2) {throw 'Expected one sprite writer'}
             $cases = @'
+    p.Sprites(width, height);
     if (width == 1) { p.batch.Clear(); }
     if (width == 2) { p.batch.Push(0.0); }
     if (width == 3) { while (p.batch.Len() < 8200) { p.batch.Push(0.0); } }
@@ -32,9 +35,8 @@ try {
     if (width == 7) { p.batch.Set(2, 0.0); }
     if (width == 8) { p.batch.Set(3, -1.0); }
     if (width == 9) { p.batch.Set(p.batch.Len() - 1, 70000.0); }
-    return p.batch;
 '@
-            [IO.File]::WriteAllText($file,$source.Replace('    return p.batch;',$cases))
+            [IO.File]::WriteAllText($file,$source.Replace($writer,$cases))
         }
         & "$PSScriptRoot/player.ps1" ios -Project $project -OutDir $out
         $sample='player'

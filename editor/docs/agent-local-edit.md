@@ -43,11 +43,11 @@ if ($null -ne $page.nextOffset) {
 
 ## 确认后提交
 
-沿用原来的 `revision` 和完全相同的字段。预览不锁住工程，依赖文件也可能在两次调用之间改变。`patch` 会再次验证并按现有文档锁、磁盘基线检查、原子写入及回读流程保存。
+沿用原来的 `revision` 和完全相同的字段。预览不锁住工程。0.4.2 起，建议把 `preview.nextRevision` 传给 `--expect-next`。这会在保存前核对整份候选文档，即使 `assets/devices.json` 单独变化也能拦截未预览的尺寸。结果不同会返回 `Preview conflict`（退出码 3），请重新预览。此选项仅用于 `patch game` 或 `patch scene`，不固定素材依赖本身的字节。`patch` 会再次验证并按现有文档锁、磁盘基线检查、原子写入及回读流程保存。
 
 ```powershell
 if ($preview.changed) {
-    $saved = & $be editor patch $project scene --node 1 --expect $state.revision --name '入口灯' | ConvertFrom-Json
+    $saved = & $be editor patch $project scene --node 1 --expect $state.revision --expect-next $preview.nextRevision --name '入口灯' | ConvertFrom-Json
     if ($saved.revision -cne $preview.nextRevision) { throw '保存结果与预览不同，请重新读取场景' }
 }
 ```

@@ -1,8 +1,9 @@
 // BlackEngine:damage-tween/1
 // BlackEngine:battle-number/1
+// BlackEngine:damage-batch/2
 // BMFontComp233: project-owned bitmap digits in the existing sprite atlas.
 import "damage_motion.wang" as motion;
-@version("1")
+@Version("1")
 
 let CAPACITY: int64 = 96;
 let DRAW_LIMIT: int64 = 880; // The final 144 instances belong to the HUD.
@@ -45,6 +46,9 @@ pub class Pool {
     kind: int64;
     power: int64;
     poses: List<motion.Pose>;
+    glyphTiles: List<int64>;
+    glyphColor: int64;
+    glyphAngle: float64;
     transform: motion.Pose;
     chains: List<Chain>;
     cursor: int64;
@@ -187,97 +191,94 @@ pub class Pool {
         return 0.0;
     }
 
-    fn Emit(batch: List<float64>, ox: float64, oy: float64, w: float64, h: float64) {
-        if (!self.enabled || self.count == 0 || w <= 0.0 || h <= 22.0) { return; }
-        var i: int64 = 0;
-        while (i < self.count && batch.Len() < DRAW_LIMIT * 8) {
-            let slot = self.slots.Get(((self.head + i) % CAPACITY) as int32);
-            i += 1;
-            if (batch.Len() + slot.length * 8 > DRAW_LIMIT * 8) { continue; }
-            let anchorX = slot.x + ox;
-            let anchorY = slot.y + oy;
-            if (anchorX < -7.0 || anchorX > w + 7.0 || anchorY < -7.0 || anchorY > h + 7.0) { continue; }
-            let t = ((self.clock - slot.born) as float64) / (self.duration as float64);
-            let color = tint(self, slot.animation);
-            let prefab = slot.animation == 1 || slot.animation == 10;
-            var angle = 0.0;
-            var cos = 1.0;
-            var sin = 0.0;
-            if (!prefab) {
-                angle = self.Animate(slot, t);
-                if (angle != 0.0) {
-                    cos = Math.Cos(angle);
-                    sin = Math.Sin(angle);
-                }
-            }
-            let radius = (cos + Math.Abs(sin)) * 0.5;
-            // Measure the entire animated number in em before committing any glyph.
-            var left = 0.0;
-            var right = 0.0;
-            var top = 0.0;
-            var bottom = 0.0;
-            var j: int64 = 0;
-            while (j < slot.length) {
-                let glyph = self.poses.Get(j as int32);
-                let center = ((j as float64) - ((slot.length - 1) as float64) * 0.5) * 0.75;
-                if (prefab) {
-                    motion.Sample(glyph, self.kind, t, slot.side, j, slot.length, self.power);
-                    glyph.x += center;
-                } else {
-                    glyph.scale = self.transform.scale;
-                    glyph.alpha = self.transform.alpha;
-                    glyph.x = self.transform.x + center * glyph.scale * cos;
-                    glyph.y = self.transform.y + center * glyph.scale * sin;
-                }
-                let half = glyph.scale * radius;
-                if (j == 0 || glyph.x - half < left) { left = glyph.x - half; }
-                if (j == 0 || glyph.x + half > right) { right = glyph.x + half; }
-                if (j == 0 || glyph.y - half < top) { top = glyph.y - half; }
-                if (j == 0 || glyph.y + half > bottom) { bottom = glyph.y + half; }
-                j += 1;
-            }
-            // Fit and translate as one unit: independent clamping would pile digits
-            // on top of one another near the edges or inside the HUD.
-            var em = self.size;
-            if ((right - left) * em > w) { em = w / (right - left); }
-            if ((bottom - top) * em > h - 22.0) { em = (h - 22.0) / (bottom - top); }
-            var x = anchorX;
-            if (slot.lane % 3 != 0) {
-                let column = 1 - 2 * (slot.lane % 2);
-                x += (column as float64) * ((slot.length as float64) * 0.75 + 0.65) * em;
-            }
-            let line = slot.lane / 3;
-            let row = line as float64;
-            var y = anchorY - 7.0 - (0.5 + row * 1.4) * em;
-            if (anchorY - 7.0 - 2.0 * self.size < 11.0) {
-                y = anchorY + 7.0 + (1.5 + row * 1.4) * em;
-            }
-            if (x + left * em < 0.0) { x = -left * em; }
-            if (x + right * em > w) { x = w - right * em; }
-            if (y + top * em < 11.0) { y = 11.0 - top * em; }
-            if (y + bottom * em > h - 11.0) { y = h - 11.0 - bottom * em; }
-            var divisor = slot.divisor;
-            j = 0;
-            while (j < slot.length) {
-                let glyph = self.poses.Get(j as int32);
-                var tile = slot.sign;
-                if (j > 0 || slot.sign == 0) {
-                    var digit = (slot.value / divisor) % 10;
-                    if (digit < 0) { digit = -digit; }
-                    tile = self.tiles.Get(digit as int32);
-                    divisor = divisor / 10;
-                }
-                batch.Push((x + glyph.x * em) / w);
-                batch.Push((y + glyph.y * em) / h);
-                batch.Push(glyph.scale * em / w);
-                batch.Push(glyph.scale * em / h);
-                batch.Push(tile as float64);
-                batch.Push(color as float64);
-                batch.Push(glyph.alpha);
-                batch.Push(angle);
-                j += 1;
+    // Layout one complete number into reusable scratch. Only Session writes
+    // the sprite batch, so snapshot restore never has to preserve a list alias.
+    pub fn Measure(index: int64, used: int32, ox: float64, oy: float64, w: float64, h: float64) -> int32 {
+        if (!self.enabled || index < 0 || index >= self.count || w <= 0.0 || h <= 22.0) { return 0; }
+        let slot = self.slots.Get(((self.head + index) % CAPACITY) as int32);
+        if (used < 0 || used > DRAW_LIMIT * 8 - slot.length * 8) { return 0; }
+        let anchorX = slot.x + ox;
+        let anchorY = slot.y + oy;
+        if (anchorX < -7.0 || anchorX > w + 7.0 || anchorY < -7.0 || anchorY > h + 7.0) { return 0; }
+        let t = ((self.clock - slot.born) as float64) / (self.duration as float64);
+        let color = tint(self, slot.animation);
+        let prefab = slot.animation == 1 || slot.animation == 10;
+        var angle = 0.0;
+        var cos = 1.0;
+        var sin = 0.0;
+        if (!prefab) {
+            angle = self.Animate(slot, t);
+            if (angle != 0.0) {
+                cos = Math.Cos(angle);
+                sin = Math.Sin(angle);
             }
         }
+        let radius = (cos + Math.Abs(sin)) * 0.5;
+        // Measure the entire animated number in em before committing any glyph.
+        var left = 0.0;
+        var right = 0.0;
+        var top = 0.0;
+        var bottom = 0.0;
+        var j: int64 = 0;
+        while (j < slot.length) {
+            let glyph = self.poses.Get(j as int32);
+            let center = ((j as float64) - ((slot.length - 1) as float64) * 0.5) * 0.75;
+            if (prefab) {
+                motion.Sample(glyph, self.kind, t, slot.side, j, slot.length, self.power);
+                glyph.x += center;
+            } else {
+                glyph.scale = self.transform.scale;
+                glyph.alpha = self.transform.alpha;
+                glyph.x = self.transform.x + center * glyph.scale * cos;
+                glyph.y = self.transform.y + center * glyph.scale * sin;
+            }
+            let half = glyph.scale * radius;
+            if (j == 0 || glyph.x - half < left) { left = glyph.x - half; }
+            if (j == 0 || glyph.x + half > right) { right = glyph.x + half; }
+            if (j == 0 || glyph.y - half < top) { top = glyph.y - half; }
+            if (j == 0 || glyph.y + half > bottom) { bottom = glyph.y + half; }
+            j += 1;
+        }
+        // Fit and translate as one unit: independent clamping would pile digits
+        // on top of one another near the edges or inside the HUD.
+        var em = self.size;
+        if ((right - left) * em > w) { em = w / (right - left); }
+        if ((bottom - top) * em > h - 22.0) { em = (h - 22.0) / (bottom - top); }
+        var x = anchorX;
+        if (slot.lane % 3 != 0) {
+            let column = 1 - 2 * (slot.lane % 2);
+            x += (column as float64) * ((slot.length as float64) * 0.75 + 0.65) * em;
+        }
+        let line = slot.lane / 3;
+        let row = line as float64;
+        var y = anchorY - 7.0 - (0.5 + row * 1.4) * em;
+        if (anchorY - 7.0 - 2.0 * self.size < 11.0) {
+            y = anchorY + 7.0 + (1.5 + row * 1.4) * em;
+        }
+        if (x + left * em < 0.0) { x = -left * em; }
+        if (x + right * em > w) { x = w - right * em; }
+        if (y + top * em < 11.0) { y = 11.0 - top * em; }
+        if (y + bottom * em > h - 11.0) { y = h - 11.0 - bottom * em; }
+        var divisor = slot.divisor;
+        j = 0;
+        while (j < slot.length) {
+            let glyph = self.poses.Get(j as int32);
+            var tile = slot.sign;
+            if (j > 0 || slot.sign == 0) {
+                var digit = (slot.value / divisor) % 10;
+                if (digit < 0) { digit = -digit; }
+                tile = self.tiles.Get(digit as int32);
+                divisor = divisor / 10;
+            }
+            self.glyphTiles.Set(j as int32, tile);
+            glyph.x = x + glyph.x * em;
+            glyph.y = y + glyph.y * em;
+            glyph.scale *= em;
+            j += 1;
+        }
+        self.glyphColor = color;
+        self.glyphAngle = angle;
+        return slot.length as int32;
     }
 }
 
@@ -299,9 +300,11 @@ pub fn create(node: int64, enabled: bool, tiles: List<int64>, color: int64, dura
         chains.Push(new Chain { uid: 0, last: 0, layer: 0 });
     }
     let poses: List<motion.Pose> = List.New();
-    while (poses.Len() < 20) { poses.Push(motion.Pose()); } // 19 digits and one sign
+    let glyphTiles: List<int64> = List.New();
+    while (poses.Len() < 20) { poses.Push(motion.Pose()); glyphTiles.Push(0); } // 19 digits and one sign
     return new Pool { node: node, enabled: enabled, tiles: digits, color: color, duration: duration,
         size: size as float64, clock: 0, head: 0, count: 0, slots: slots, kind: 0, power: 100, poses: poses,
+        glyphTiles: glyphTiles, glyphColor: 0, glyphAngle: 0.0,
         transform: motion.Pose(), chains: chains, cursor: 0 };
 }
 
@@ -345,8 +348,4 @@ fn tint(p: Pool, animation: int64) -> int64 {
     if (animation == 16) { return 16748656; } // periodic damage
     if (animation == 18) { return 16770155; } // reward
     return p.color;
-}
-
-pub fn emit(p: Pool, batch: List<float64>, ox: float64, oy: float64, w: float64, h: float64) {
-    p.Emit(batch, ox, oy, w, h);
 }

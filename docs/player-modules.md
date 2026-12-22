@@ -1,5 +1,7 @@
 # 按模块裁切 Player 和检查热更依赖
 
+0.4.2 桌面 Full 包自带 `ModulePack` 和 Wang 编译器。[新建工程示例](frame-api.md)覆盖无窗口创建、高档裁切和清单回读。只读的 `plan`、`verify`、`check-update` 直接调用随包工具。下文涉及引擎路径库的构建示例仍需相应源码。
+
 从工程根目录的 `game.modules.json` 决定要编译哪些玩法模块。构建使用同一份暂存源码生成 Player 入口和 `WANGWBC1` 字节码。可以先无窗口验证裁切策略，无需安装游戏平台 SDK。
 
 ## 在已有工程启用

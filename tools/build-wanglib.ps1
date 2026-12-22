@@ -23,7 +23,13 @@ Set-StrictMode -Version Latest
 . "$PSScriptRoot/wang.ps1"
 $engine=Split-Path -Parent $PSScriptRoot
 $Target=$Target.ToLowerInvariant()
-$wang=Get-Wang -WangExe $WangExe
+$installed=(Get-BeInstalledBundle) -or [IO.File]::Exists("$engine/distribution.json")
+if ($installed) {
+    $app=Get-BeInstalledApp 'module-pack'
+    if (!$app) {throw 'ModulePack unavailable. Use an intact Full desktop installation.'}
+}
+# The native tool reads plans and inventories without a compiler or installation step.
+if (!$installed -or $Action -notin 'Plan','Verify','CheckUpdate') { $wang=Get-Wang -WangExe $WangExe }
 if ($env:BE_WANGLIB_FORMAT -and $env:BE_WANGLIB_FORMAT -ne '1') {
     throw 'Only wanglib/1 WANGWBC1 is supported. Remove obsolete BE_WANGLIB_FORMAT.'
 }
@@ -208,9 +214,13 @@ if ($BuildTimings) {
     $timings=[ordered]@{tool=0.0;calls=0;stage=0.0;libraries=0.0;graph=0.0;key=0.0;probe=0.0;compile=0.0;manifest=0.0;verify=0.0}
     $toolTimer=[Diagnostics.Stopwatch]::StartNew()
 }
-$built=Invoke-BeBuildBin -Wang $wang -Entry "$engine/src/tools/ModulePack.wang" -Root $engine -OutDir $toolOut -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 150 @toolCache
+if ($installed) {
+    $tool=$app.path
+} else {
+    $built=Invoke-BeBuildBin -Wang $wang -Entry "$engine/src/tools/ModulePack.wang" -Root $engine -OutDir $toolOut -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 150 -RequireOwnership @toolCache
+    $tool=$built.Exe.FullName
+}
 if ($BuildTimings) { $timings.tool=$toolTimer.Elapsed.TotalMilliseconds }
-$tool=$built.Exe.FullName
 if ($Action -in 'Verify','CheckUpdate') {
     $snapshot=$null
     try {

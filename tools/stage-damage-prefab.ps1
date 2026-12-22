@@ -130,6 +130,22 @@ $factory=if ($hasTween) {
     # Keep the original source bytes for unmodified projects.
     "    return new Binding { pool: $create };"
 }
+$render=@"
+pub fn emit(c: Binding, b: List<float64>, ox: float64, oy: float64, w: float64, h: float64) {
+    if ($enabled) { component.emit(c.pool, b, ox, oy, w, h); }
+}
+"@
+$impl=Read-Data "$SourceDirectory/$name.wang" 2MB
+if ($impl -cmatch '(?m)^// BlackEngine:damage-batch/2\r?$') {
+    # The frame-v2 adapter consumes the component's glyph scratch and appends
+    # directly to its own sprite buffer. Older projects keep the emit contract.
+    $render=@"
+pub fn Measure(c: Binding, index: int64, used: int32, ox: float64, oy: float64, w: float64, h: float64) -> int32 {
+    if ($enabled) { return c.pool.Measure(index, used, ox, oy, w, h); }
+    return 0;
+}
+"@
+}
 $source=@"
 import "$name.wang" as component;
 @version("1")
@@ -145,12 +161,9 @@ pub fn hit(c: Binding, x: float64, y: float64, value: int64) {
 pub fn tick(c: Binding) {
     if ($enabled) { component.tick(c.pool); }
 }
-pub fn emit(c: Binding, b: List<float64>, ox: float64, oy: float64, w: float64, h: float64) {
-    if ($enabled) { component.emit(c.pool, b, ox, oy, w, h); }
-}
+$render
 "@
 if ([IO.File]::Exists("$SourceDirectory/BattleNumberHelper.wang")) {
-    $impl=Read-Data "$SourceDirectory/$name.wang" 2MB
     $dispatch=if ($hasTween -and $impl -cmatch '(?m)^// BlackEngine:battle-number/1\r?$') {
         'return component.present(c.pool, x, y, value, style, segment, uid, critical, positive);'
     } else {

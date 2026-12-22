@@ -5,6 +5,11 @@ $ErrorActionPreference='Stop'
 if ($PSBoundParameters.ContainsKey('HotSchema') -and $HotSchema -cnotmatch '\A[a-f0-9]{64}\z') {
     throw 'Invalid gameplay reload schema'
 }
+# This historical host ABI expects an array return. A frame-v2 Player must
+# consume the Session outputs and cannot be exported by this older emitter.
+if (Select-String -LiteralPath $Unit -SimpleMatch 'fn_m0__project_frame_api(' -Quiet) {
+    throw 'Frame API 2 requires a Session-aware Wang Player. This legacy WValue export only supports list-returning projects.'
+}
 foreach ($name in 'project_create','project_frame','project_speed') {
     if (!(Select-String -LiteralPath $Unit -SimpleMatch "static WValue fn_m0__${name}(" -Quiet)) {
         throw "Missing project game entry: $name"

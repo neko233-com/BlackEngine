@@ -270,9 +270,22 @@ switch ($Command.ToLower()) {
             throw 'Usage: be package list | plan PROJECT ALIAS ... | verify PROJECT'
         }
         if ($Rest.Count -gt 1) { $Rest[1]=[IO.Path]::GetFullPath($Rest[1],(Get-Location).Path) }
-        $bin=Invoke-BeBuildBin -Wang (Get-Wang) -Root $root -Entry "$root/src/tools/PackageInspect.wang" -OutDir "$root/build/package-tools" -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 120
-        Push-Location $root
-        try { Invoke-BeProcess $bin.Exe.FullName $Rest 40 } finally { Pop-Location }
+        $packageRoot=$root
+        if ((Get-BeInstalledBundle) -or [IO.File]::Exists("$root/distribution.json")) {
+            $app=Get-BeInstalledApp 'package-inspect'
+            if (!$app) {throw 'PackageInspect unavailable. Use an intact Full desktop installation.'}
+            $packageTool=$app.path
+            if ($Rest.Count -gt 1) {
+                # Resolve this game's files in its own working directory, preserving any explicit sandbox.
+                $packageRoot=$Rest[1]
+                $Rest[0]='portable-'+$Rest[0]
+            }
+        } else {
+            $bin=Invoke-BeBuildBin -Wang (Get-Wang) -Root $root -Entry "$root/src/tools/PackageInspect.wang" -OutDir "$root/build/package-tools" -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 120 -RequireOwnership
+            $packageTool=$bin.Exe.FullName
+        }
+        Push-Location -LiteralPath $packageRoot -ErrorAction Stop
+        try { Invoke-BeProcess $packageTool $Rest 40 } finally { Pop-Location }
     }
     "library" {
         $usage='Usage: be library list PACKAGE | verify PACKAGE GROUP | import PACKAGE GROUP PROJECT | export PACKAGE NEW_DIRECTORY [RESOURCE ...]'

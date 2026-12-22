@@ -42,10 +42,10 @@ try {
         throw 'Review the pinned Demo2D revision before exporting damage text'
     }
     $src="$work/src"
-    $null=ReviewedText "$src/main.wang" 'C5CE7A6ACDDE818C299C2E887320CDC873B7319F5EFF6EC72AD165F9876EEE75'
+    $null=ReviewedText "$src/main.wang" '4733335CA20BF37F146DF852CFDC40A0FADD652B255D2EC99C48E87B5116CC52'
     $rulesPath="$src/Rules.wang"
     $rules=ReviewedText $rulesPath '069C365367F707149195F1E57AC7E278DB8937F43D30D109AE6CFBAFC6327109'
-    $adapter=ReviewedText "$src/gameplay.wang" 'C66F4038CA011E4C85331F7C7A2631F8F7FB38DEC8A9104C5A695DAB233B640C'
+    $adapter=ReviewedText "$src/gameplay.wang" '4694477D66F93E53EA8D614F71C317844265862FCE47EE38B1714C807464F226'
     if ($Arcade) {
         # The optional overlay has independent hashes and never changes the pinned base.
         $rulesPath="$src/main.wang"
@@ -97,7 +97,7 @@ try {
             }
             var choice: int32 = -1;
 '@)
-        $adapter=$adapter.Replace('    hud(p);','    if (p.state.status == "upgrade") { deck(p); return p.batch; }'+[char]10+'    hud(p);')
+        $adapter=$adapter.Replace('    hud(p);','    if (p.state.status == "upgrade") { deck(p); return; }'+[char]10+'    hud(p);')
         $adapter+="`n"+[IO.File]::ReadAllText("$templates/damage-arcade.wang.in")
     } else {
         # Record the position before the simulation removes the defeated enemy.
@@ -122,11 +122,27 @@ try {
     if ($Arcade) { $rules=$rules.Replace('hits.Push(e.x);','s.hitIds.Push(e.uid); hits.Push(e.x);') }
     [IO.File]::WriteAllText($rulesPath,$rules)
     # The GPU adapter owns a separate binding and reusable event buffer per session.
-    $adapter=$adapter.Replace('@version("1")',('import "damage_binding.wang" as damage;'+[char]10+'import "BattleNumberHelper.wang" as numbers;'+[char]10+'@version("1")'))
+    $adapter=$adapter.Replace('@Version("1")',('import "damage_binding.wang" as damage;'+[char]10+'import "BattleNumberHelper.wang" as numbers;'+[char]10+'@Version("1")'))
     $adapter=$adapter.Replace('    state: game.GameState;',@'
     state: game.GameState;
     damageText: damage.Binding;
     hits: List<float64>;
+
+    pub fn DrawNumbers(source: damage.Binding, ox: float64, oy: float64) {
+        let pool = source.pool;
+        var i: int64 = 0;
+        while (i < pool.count) {
+            let count = damage.Measure(source, i, self.batch.Len(), ox, oy, self.w, self.h);
+            var j: int32 = 0;
+            while (j < count) {
+                let glyph = pool.poses.Get(j);
+                self.Emit(pool.glyphTiles.Get(j), glyph.x, glyph.y, glyph.scale, glyph.scale,
+                    pool.glyphColor, glyph.alpha, pool.glyphAngle);
+                j += 1;
+            }
+            i += 1;
+        }
+    }
 '@)
     $adapter=$adapter.Replace('    return new Session { state:',@'
     let hits: List<float64> = List.New();
@@ -153,8 +169,8 @@ try {
                 }
 '@)
     $adapter=$adapter.Replace('    hud(p);',@'
-    damage.emit(p.damageText, p.batch, camera(p.state.x, 240.0, p.w), camera(p.state.y, 144.0, p.h), p.w, p.h);
-    hud(p);
+    p.DrawNumbers(p.damageText, camera(p.state.x, 240.0, p.w), camera(p.state.y, 144.0, p.h));
+        hud(p);
 '@)
     if (!$Arcade) {
         $adapter=$adapter.Replace('p.state = game.StepWithHits(p.state, input, 1.0 / 60.0, hits);',@'

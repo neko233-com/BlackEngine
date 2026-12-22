@@ -41,6 +41,13 @@ if ([IO.Path]::Exists("$Project/src/damage_binding.wang") -or [IO.Path]::Exists(
 & "$PSScriptRoot/stage-framework.ps1" -Project $Project -Stage $Stage
 if ($ModuleSourcesOnly) { return }
 $source = [IO.File]::ReadAllText($unit.FullName)
+# Only the staged copy can select the frame contract. Older projects with
+# list-returning callbacks keep their existing adapter and source bytes.
+$callbacks=[IO.File]::ReadAllText("$dir/project/$gameplayFile")
+$versioned=$callbacks -cmatch '(?m)^[ \t]*pub\s+fn\s+FrameApiVersion\b'
+if ($versioned -and $callbacks -cnotmatch '(?m)^[ \t]*pub\s+fn\s+FrameApiVersion\s*\(\s*\)\s*->\s*int64\s*\{\s*return\s+2\s*;\s*\}') {
+    throw 'Unsupported FrameApiVersion. Expected a literal version 2.'
+}
 # Keep project imports ahead of optional renderer modules: gameplay-only
 # reload DLLs and simulation benchmarks have no renderer dependency.
 $imports = 'import "project/' + $gameplayFile + '" as gameplay;' + [char]10
@@ -54,11 +61,39 @@ pub fn project_speed(session: gameplay.Session, value: int64) -> int64 {
     else { session.speed = value; }
     return session.speed;
 }
+"@
+if ($versioned) {
+    $buffer=if ($projectInfo.template -ceq 'demo2d') { 'info' } else { 'poses' }
+    $source += @"
+
+pub fn project_frame_api() -> int64 { return gameplay.FrameApiVersion(); }
+pub fn project_frame(session: gameplay.Session, ticks: int64, keys: int64) {
+    gameplay.frame(session, ticks, keys);
+}
+pub fn project_frame_value(session: gameplay.Session, index: int32) -> float64 {
+    return session.$buffer.Get(index);
+}
+"@
+} else {
+    $source += @'
+
 pub fn project_frame(session: gameplay.Session, ticks: int64, keys: int64) -> List<float64> {
     return gameplay.frame(session, ticks, keys);
 }
-"@
-if ($projectInfo.template -ceq 'demo2d') {
+'@
+}
+if ($projectInfo.template -ceq 'demo2d' -and $versioned) {
+    $source += @'
+
+pub fn project_sprites(session: gameplay.Session, width: int64, height: int64) -> int32 {
+    gameplay.sprites(session, width, height);
+    return session.batch.Len();
+}
+pub fn project_sprite_value(session: gameplay.Session, index: int32) -> float64 {
+    return session.batch.Get(index);
+}
+'@
+} elseif ($projectInfo.template -ceq 'demo2d') {
     $source += @'
 
 pub fn project_sprites(session: gameplay.Session, width: int64, height: int64) -> List<float64> {
@@ -68,12 +103,21 @@ pub fn project_sprites(session: gameplay.Session, width: int64, height: int64) -
 }
 if ($unit.Name -ceq 'WindowsPlayer.wang' -and [IO.File]::Exists("$dir/project/Duo.wang")) {
     $imports = 'import "project/Duo.wang" as duo;' + [char]10 + $imports
+    if ($versioned) {
+        $source += @'
+
+pub fn project_duo(session: gameplay.Session, tick: int64, p1: int64, p2: int64) {
+    duo.frame(session, tick, p1, p2);
+}
+'@
+    } else {
     $source += @'
 
 pub fn project_duo(session: gameplay.Session, tick: int64, p1: int64, p2: int64) -> List<float64> {
     return duo.frame(session, tick, p1, p2);
 }
 '@
+    }
 }
 if (!$GameplayOnly) {
     $fx=& "$PSScriptRoot/read-particle-settings.ps1" -Project $Project -Sprites:($projectInfo.template -ceq 'demo2d')

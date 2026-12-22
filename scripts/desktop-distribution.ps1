@@ -9,7 +9,7 @@ function Get-BeDesktopSeedFiles {
     'assets/player.audio.json','assets/player.texture.json','assets/preview.png','assets/stone.texture.json',
     'assets/warm.layers.json','assets/models/lunar.glb','assets/models/orbit.glb',
     'src/Anime3d.wang','src/Bits.wang','src/Demo3d.wang','src/Frame.wang','src/gameplay.wang','src/ImageIo.wang',
-    'src/main.wang','src/Png.wang','src/ShotCheck.wang','src/Wmath.wang'
+    'src/main.wang','src/Png.wang','src/ShotCheck.wang','src/Wmath.wang','AGENTS.md'
 }
 
 function Copy-BeDesktopFile([string]$From,[string]$To) {
@@ -25,7 +25,8 @@ function Copy-BeDesktopSeed([string]$Root,[string]$Dest,[string]$Work) {
     $project="$Work/Demo3D"
     $null=& "$Root/tools/templates.ps1" -Action Create -Project $project -Id demo3d -ScenePreset gameplay
     foreach ($name in Get-BeDesktopSeedFiles) {
-        Copy-BeDesktopFile "$project/$name" "$Dest/Projects/Demo3D/$name"
+        $seedFile=if ($name -ceq 'AGENTS.md') {"$Root/templates/PROJECT-DESKTOP-AGENTS.md"} else {"$project/$name"}
+        Copy-BeDesktopFile $seedFile "$Dest/Projects/Demo3D/$name"
     }
 }
 
@@ -36,8 +37,8 @@ function Get-BeDesktopInputs([string]$Root) {
     'tools/bootstrap/runtime.ps1','tools/bootstrap/apps.ps1','tools/bootstrap/overlay.ps1',
     'tools/templates.ps1','tools/player-identity.ps1','tools/read-game-settings.ps1','tools/player-boundary.ps1','tools/project-graph.ps1',
     'tools/read-graph.ps1','tools/read-scene.ps1','tools/asset-audit.ps1','tools/gltf-tool.ps1',
-    'tools/asset-guid.ps1','tools/asset-guid-map.ps1',
-    'templates/prepare.ps1','templates/prepare-hit.ps1','templates/catalog.json','templates/PROJECT-AGENTS.md',
+    'tools/asset-guid.ps1','tools/asset-guid-map.ps1','tools/gltf-asset.ps1',
+    'templates/prepare.ps1','templates/prepare-hit.ps1','templates/catalog.json','templates/PROJECT-DESKTOP-AGENTS.md',
     'templates/gameplay.wang.in','templates/sprites.wang.in','templates/sprites.graph.json','templates/devices.json',
     'templates/previews/demo2d.png','templates/previews/demo3d.png','templates/previews/gameplay.png','templates/previews/sprites.png',
     'assets/player.audio.json','assets/player.texture.json','assets/stone.texture.json','assets/warm.layers.json','assets/player.scene.json',
@@ -67,9 +68,15 @@ function Get-BeDesktopPlan {
     $release=[regex]::Match([IO.File]::ReadAllText("$root/wang.toml"),'(?m)^version\s*=\s*"([^"]+)"\s*$').Groups[1].Value
     $bundle="bootstrap/$Target"
     $apps=[ordered]@{editor='editor/src/main.wang';probe='editor/tests/DesktopRuntimeProbe.wang';pet='packages/DesktopPetFramework/demo/main.wang'}
+    # Static GLB is a built-in project format, independent of the optional MMD viewer.
+    $apps['gltf-inspect']='src/tools/GltfInspect.wang'
     $inputs=@(Get-BeDesktopInputs $root)
     if ($Profile -eq 'Full') {
         $apps.agent='src/AgentCli.wang'
+        $apps['package-inspect']='src/tools/PackageInspect.wang'
+        $apps['module-pack']='src/tools/ModulePack.wang'
+        $inputs+=@('tools/build-wanglib.ps1','tools/package-graph.ps1','tools/stage-game.ps1',
+            'tools/stage-damage-prefab.ps1','tools/stage-framework.ps1')
         $apps.reef='examples/TidalGarden/src/main.wang'
         $apps.dungeon='packages/BlackEngine-Dungeon2D/demo/main.wang'
     }
@@ -114,7 +121,7 @@ function New-BeDesktopApps($Plan,[string]$Root,[string]$Work,[string]$Wang) {
             $folder="$Root/editor"
             $opts.Root=$folder
             $opts.LockedEditor=$true
-        } elseif ($name -in 'agent','mmd-inspect') {
+        } elseif ($name -in 'agent','mmd-inspect','gltf-inspect','package-inspect','module-pack') {
             $folder=$Root
         } elseif ($name -eq 'fetch') {
             . "$Root/tools/plugin.ps1"

@@ -2,6 +2,9 @@
 [CmdletBinding(DefaultParameterSetName='Templates')]
 param(
     [Parameter(ParameterSetName='Templates')][switch]$CreateOnly,
+    [Parameter(Mandatory,ParameterSetName='Installed')][switch]$Installed,
+    [Parameter(ParameterSetName='Installed')][switch]$Gameplay,
+    [Parameter(ParameterSetName='Installed')][Alias('Engine')][ValidateNotNullOrEmpty()][string]$StagedRoot,
     [Parameter(Mandatory,ParameterSetName='ModulePlayer')][ValidateSet('demo2d','demo3d')][string]$ModulePlayer,
     [Parameter(ParameterSetName='ModulePlayer')][switch]$WithPackages
 )
@@ -9,6 +12,81 @@ $ErrorActionPreference='Stop'
 $engine=Split-Path -Parent $PSScriptRoot
 $cli="$PSScriptRoot/templates.ps1"
 . "$engine/scripts/guard.ps1"
+if ($Installed) {
+    # Exercise the same staged scripts as a real install, with no user projects
+    # or inherited development toolchain. -Engine accepts a trusted staged root.
+    . "$engine/scripts/desktop-distribution.ps1"
+    $old=@($env:PATH,$env:WANG_EXE,$env:WANG_HOME,$env:WANG_AOT_SRC,$env:BLACKENGINE_BUNDLE,
+        $env:BLACKENGINE_MIRROR,$env:BLACKENGINE_OFFLINE,$env:BLACKENGINE_RUNTIME_ROOT)
+    $run=New-BeRunCache
+    try {
+        $base=$run.FullName
+        if ($StagedRoot) {
+            $root=(Get-Item -LiteralPath $StagedRoot).FullName
+        } else {
+            $root="$base/安装 Engine"
+            $plan=Get-BeDesktopPlan -Profile Core
+            Copy-BeDesktopInputs $plan $engine $root
+            $null=& "$PSScriptRoot/bootstrap.ps1" -Action Stage -Root "$root/$($plan.bundle)" -Wang (Get-Wang)
+        }
+        $target="$root/tools/templates.ps1"
+        if (![IO.File]::Exists("$root/bootstrap/$(Get-BeBootstrapTarget)/runtime.json")) { throw 'Expected a staged engine for this host' }
+        $env:PATH=[IO.Directory]::CreateDirectory("$base/no tools").FullName
+        $env:WANG_EXE="$base/missing-wang"
+        $env:WANG_AOT_SRC=$env:PATH
+        $env:WANG_HOME=$null
+        $env:BLACKENGINE_BUNDLE=$null
+        $env:BLACKENGINE_MIRROR=$null
+        $env:BLACKENGINE_OFFLINE='1'
+        $env:BLACKENGINE_RUNTIME_ROOT="$base/私有 runtime"
+        $catalog=& $target -Action List | ConvertFrom-Json
+        if (($catalog.id -join ',') -cne 'demo2d,demo3d' -or $catalog.available -contains $false) { throw 'Invalid installed catalog' }
+        $rejected=0
+        $checks=0
+        $opts=if ($Gameplay) { @{ScenePreset='gameplay'} } else { @{} }
+        $errors=[Collections.Generic.List[string]]::new()
+        foreach ($id in 'demo2d','demo3d') {
+            $expected=if (!$Gameplay) {'software'} elseif ($id -eq 'demo2d') {'sprites'} else {'actors'}
+            $path="$base/小队 $id"
+            $null=& $target -Action Create -Id $id -Project $path @opts
+            $info=& $target -Action Info -Project $path | ConvertFrom-Json
+            if ($info.presentation -cne $expected -or $info.template -cne $id -or [IO.Path]::Exists("$path/tests")) { throw "Incorrect installed project $id" }
+            # Reject before resolving Wang. Even an older package must never
+            # accidentally start a player or a native build in this test.
+            $env:BLACKENGINE_BUNDLE="$base/unavailable"
+            $actions=@('Test','Replay')
+            if ($expected -eq 'software' -or !$IsWindows -or ![IO.File]::Exists("$root/tools/windows/preview.ps1")) { $actions+=@('Build','Play','Verify') }
+            foreach ($action in $actions) {
+                try { $null=& $target -Project $path -Action $action }
+                catch {
+                    if ($_.Exception.Message -notlike "Desktop template $action unavailable*") { throw "Unexpected $action failure for $id : $_" }
+                    if ([IO.Path]::Exists("$path/build")) { throw "$action created build for $id" }
+                    $rejected++
+                    continue
+                }
+                throw "Unexpected $action success for $id"
+            }
+            $env:BLACKENGINE_BUNDLE=$null
+            if ([IO.File]::ReadAllText("$path/AGENTS.md") -cne [IO.File]::ReadAllText("$root/templates/PROJECT-DESKTOP-AGENTS.md")) { throw "Wrong guide for $id" }
+            $result=[Collections.Generic.List[string]]::new()
+            try { & $target -Project $path -Action Check | ForEach-Object { $result.Add($_) } }
+            catch {
+                $errors.Add("Check failed for $id : $_"+[Environment]::NewLine+($result -join [Environment]::NewLine))
+                continue
+            }
+            $count=if ($expected -eq 'software') {1} else {2}
+            if (@($result -match '^ok:').Count -ne $count -or [IO.Path]::Exists("$path/build")) { throw "Check failed for $id : $result" }
+            $checks+=$count
+        }
+        if ($errors.Count) { throw ($errors -join [Environment]::NewLine) }
+        [ordered]@{ok=$true;templates=$catalog.id;gameplay=[bool]$Gameplay;checks=$checks;rejected=$rejected} | ConvertTo-Json -Compress
+    } finally {
+        $env:PATH,$env:WANG_EXE,$env:WANG_HOME,$env:WANG_AOT_SRC,$env:BLACKENGINE_BUNDLE,
+            $env:BLACKENGINE_MIRROR,$env:BLACKENGINE_OFFLINE,$env:BLACKENGINE_RUNTIME_ROOT=$old
+        Close-BeRunCache $run
+    }
+    return
+}
 if ($ModulePlayer) {
     # A single staged Player boundary in an isolated lease. No graphics SDK,
     # window, download, installer or export. The project is generated here.
@@ -53,7 +131,15 @@ if ($ModulePlayer) {
             [IO.File]::Copy((Join-Path $engine $dep.file),$output)
         }
         $case=if ($WithPackages) { 'Clock' } else { 'PlayerFrame' }
-        Copy-Item -LiteralPath "$fixtures/$case.test.wang.in" -Destination "$stage/tests/$case.test.wang"
+        $testSource=[IO.File]::ReadAllText("$fixtures/$case.test.wang.in")
+        if ($case -ceq 'PlayerFrame') {
+            $frameField=if ($ModulePlayer -ceq 'demo2d') {'info'} else {'poses'}
+            $testSource=$testSource.Replace('__FRAME_FIELD__',$frameField)
+            if ($ModulePlayer -ceq 'demo2d') {
+                $testSource+=[char]10+[IO.File]::ReadAllText("$fixtures/PlayerSprites.test.wang.in")
+            }
+        }
+        [IO.File]::WriteAllText("$stage/tests/$case.test.wang",$testSource)
         $receipt=& "$PSScriptRoot/build-wanglib.ps1" -WangExe $wang -Action Build -Source $project -Platform web -PlayerEntry $entry -StripLevel high -Out $set | ConvertFrom-Json
         Assert-BePublishedModules $set $receipt
         if (!$receipt.wbcComplete -or $receipt.plan.level -cne 'high') { throw "Incomplete gameplay WBC: $($receipt.blocked)" }

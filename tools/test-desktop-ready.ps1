@@ -57,7 +57,10 @@ try {
     $clock=[Diagnostics.Stopwatch]::StartNew()
     $build=& $dist -Action Stage -Profile Full -Out $staged -WangExe $WangExe | ConvertFrom-Json
     $buildMs=$clock.ElapsedMilliseconds
-    if (!$build.ok -or $build.apps.Count -ne 9 -or 'agent' -cnotin $build.apps -or $build.compiler -ne $selected) {throw 'Incomplete or inconsistent Full profile'}
+    if (!$build.ok -or $build.apps.Count -ne 12 -or $build.compiler -ne $selected) {throw 'Incomplete or inconsistent Full profile'}
+    foreach ($app in 'agent','gltf-inspect','package-inspect','module-pack') {
+        if ($app -cnotin $build.apps) {throw "Missing authoring app $app"}
+    }
     $bundle="$staged/bootstrap/$($build.target)"
     $roots=@((Split-Path $PSScriptRoot),$HOME,$env:USERPROFILE)
     foreach ($image in Get-ChildItem -LiteralPath "$bundle/bin" -File) {Assert-BePortableApp $image.FullName $roots}
@@ -122,6 +125,10 @@ try {
         $startMs=$clock.ElapsedMilliseconds
         if (!$first.ok -or !$first.created -or $next.created -or !$next.ok -or $first.project -cne $next.project -or
             ![IO.File]::Exists("$private/BlackEngine/Projects/Demo3D/assets/main.scene")) { throw 'First run or project reuse failed' }
+        $guide="$($first.project)/AGENTS.md"
+        if ((Get-FileHash -LiteralPath $guide).Hash -cne (Get-FileHash -LiteralPath "$staged/templates/PROJECT-DESKTOP-AGENTS.md").Hash) {
+            throw 'The seed did not provide the installed-project Agent instructions'
+        }
         # Only edit the isolated, newly created starter. The seed and installation
         # must remain byte-identical. This must work before a compiler is set up.
         $features=& $be editor inspect $first.project agent | ConvertFrom-Json
@@ -129,10 +136,10 @@ try {
         $speed=if ($settings.value.speed -eq 4) {3} else {4}
         $preview=& $be editor preview $first.project game --expect $settings.revision --speed $speed | ConvertFrom-Json
         $current=& $be editor inspect $first.project game | ConvertFrom-Json
-        if ($features.format -cne 'be.agent/1' -or !$preview.preview -or !$preview.changed -or
+        if ($features.format -cne 'be.agent/1' -or $features.expectNext -cne '--expect-next' -or !$preview.preview -or !$preview.changed -or
             $preview.changedFields.Count -ne 1 -or $preview.changedFields[0] -cne 'speed' -or
             $current.revision -cne $settings.revision) {throw 'Installed agent preview changed the project or produced an incorrect diff'}
-        $applied=& $be editor patch $first.project game --expect $settings.revision --speed $speed | ConvertFrom-Json
+        $applied=& $be editor patch $first.project game --expect $settings.revision --expect-next $preview.nextRevision --speed $speed | ConvertFrom-Json
         if ($applied.revision -cne $preview.nextRevision -or $applied.value.speed -ne $speed) {throw 'Installed agent application differs from preview'}
         # Exercise a local multi-node transaction before setup in the same
         # disposable starter. No project paths or source scripts cross the wire.
@@ -148,7 +155,7 @@ try {
         if (!$plan.preview -or !$plan.changed -or $plan.items.Count -ne 2 -or
             $plan.items[0].id -ne $page.items[1].id -or $plan.items[0].after.yaw -ne 12 -or
             (Get-FileHash -LiteralPath $scenePath).Hash -ne $page.revision) { throw 'Installed scene preview mismatch' }
-        $saved=& $be editor patch $first.project @options | ConvertFrom-Json -DateKind String
+        $saved=& $be editor patch $first.project @options --expect-next $plan.nextRevision | ConvertFrom-Json -DateKind String
         $node=& $be editor inspect $first.project scene --node $page.items[0].id --expect $plan.nextRevision | ConvertFrom-Json -DateKind String
         if ($saved.preview -or $saved.nextRevision -cne $plan.nextRevision -or $node.value.name -cne '左侧 灯' -or
             $node.revision -cne $saved.nextRevision -or (Get-FileHash -LiteralPath $scenePath).Hash -ne $saved.nextRevision) {

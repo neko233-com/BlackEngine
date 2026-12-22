@@ -28,9 +28,26 @@ foreach ($target in 'windows-x64','macos-arm64','linux-x64') {
     if (!$full.withModel -or !$full.withDownloader -or 'tools/model-preview.ps1' -cnotin $full.files -or 'tools/plugin.ps1' -cnotin $full.files) { throw "Incomplete Full tools for $target" }
     $slim=& $tool -Target $target -Profile Full -WithModel:$false -WithDownloader:$false | ConvertFrom-Json
     foreach ($variant in $plan,$full,$slim) {Assert-WangNotice $variant}
+    foreach ($variant in $plan,$full,$slim) {
+        if ($variant.apps.'gltf-inspect' -cne 'src/tools/GltfInspect.wang' -or
+            @($variant.files -ceq "bootstrap/$target/bin/GltfInspect$ext").Count -ne 1 -or
+            @($variant.files -ceq 'tools/gltf-asset.ps1').Count -ne 1 -or
+            'templates/PROJECT-DESKTOP-AGENTS.md' -cnotin $variant.files) {
+            throw "Missing offline project inspection in $target $($variant.profile)"
+        }
+    }
     $agent="bootstrap/$target/bin/AgentCli$ext"
     if ('agent' -cin $plan.apps.PSObject.Properties.Name -or $agent -cin $plan.files) {throw "Unexpected Core agent for $target"}
     foreach ($variant in $full,$slim) {
+        foreach ($toolName in 'ModulePack','PackageInspect') {
+            $file="bootstrap/$target/bin/$toolName$ext"
+            if (@($variant.files -ceq $file).Count -ne 1 -or $file -cin $plan.files) {
+                throw "Missing Full-only native application $file"
+            }
+        }
+        foreach ($script in 'build-wanglib','package-graph','stage-game','stage-framework','stage-damage-prefab') {
+            if (@($variant.files -ceq "tools/$script.ps1").Count -ne 1) {throw "Missing Full module tool $script"}
+        }
         if ('agent' -cnotin $variant.apps.PSObject.Properties.Name -or $variant.apps.agent -cne 'src/AgentCli.wang' -or
             @($variant.files -ceq $agent).Count -ne 1 -or 'src/AgentCli.wang' -cin $variant.files) {
             throw "Full needs the prebuilt agent for $target"

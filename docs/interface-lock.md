@@ -2,6 +2,14 @@
 
 Frozen contract for parallel lanes. **Do not change a signature here without editing this file in the same commit.**
 
+### 0.4.2 · 玩法帧与安装版 Agent
+
+- [新建项目](frame-api.md)的 `FrameApiVersion() -> int64` 返回 2。`frame(session: Session, ticks: int64, keys: int64)` 更新 3D 的 `poses` 或 2D 的 `info`，`sprites(session: Session, width: int64, height: int64)` 更新 `batch`。三者均由当前 Session 持有。`Duo.frame` 同样原位更新。无接口版本声明的项目继续使用已有的生成约定。
+- v2 的 `project_frame_api() -> int64`、`project_frame(session,ticks,keys)`、`project_frame_value(session,index:int32) -> float64` 供 Wang Player 调用。`project_sprites(session,width,height) -> int32` 返回浮点数的个数，`project_sprite_value(session,index:int32) -> float64` 按索引读取。`project_duo` 直接推进同一实例。
+- 新版飘字用 `damage-batch/2` 标记。`Pool.Measure(index,used,ox,oy,w,h) -> int32` 与绑定层 `Measure(binding,index,used,ox,oy,w,h) -> int32` 更新池内的字形数据，`Session.DrawNumbers` 按顺序调用 `Emit`。旧绑定保持原输出。
+- `be.agent/1` 增加 `expectNext`。`patch game` 和 `patch scene` 可同时传入 `--expect` 与 `--expect-next`，后者比较预览结果摘要，冲突退出码 3。`AgentCli.CliRun` 在 `call`、`batch` 的 JSON 无效时返回含 `ok:false` 的对象。
+- `Get-BeAppFile` 的应用名增加 `gltf-inspect`、`package-inspect` 和 `module-pack`。安装版 `package` 使用 `portable-plan` 与 `portable-verify` 读取项目的 Git 依赖。`InstalledStartup.Files()` 的启动清单新增 `AGENTS.md`，只在创建项目时复制。
+
 ### 0.4.1 · 场景批量编辑
 
 - `Source.SceneEdits(s:string,ids:List<string>,keys:List<string>,values:List<string>)->string` 按三份等长列表处理至多 384 个字段。每个 `(id,key)` 只允许一次。使用原来的编辑值格式。无法生成完整合法候选时返回空串。

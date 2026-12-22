@@ -1,5 +1,7 @@
 # 用 Wang 项目构建 3D GPU 游戏
 
+> 0.4.2 的新 gameplay 工程采用 [Session 帧接口 v2](frame-api.md)。请先按该文档在原生 Wang 入口或 WBC 模块路径验证。下文的 WValue 导出与热重载流程针对旧版列表返回接口，不能直接用于 v2。
+
 3D 模板新增 **GPU 实战** 预设。主角和目标由项目里的 Wang 程序驱动，关卡、模型、色板和音频由同一个项目的资源图驱动。原生安装包不使用浏览器、Wasm 或解释器兜底。只有 Web 构建使用 Emscripten 编译的游戏模块，交给 HTML 页的 WebGPU 渲染。
 
 可选：[将 Framework233 源码随游戏打包](project-framework.md)。普通模板不需要业务库；项目内的 fw 副本可修改、升级并重新打包。Windows **Code Live** 和 Web 本地开发预览支持[兼容的框架方法热替换](native-gameplay-reload.md)。

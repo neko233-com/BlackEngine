@@ -3,15 +3,16 @@
 . "$PSScriptRoot/wang.ps1"
 
 function Get-GltfInspectTool([switch]$Mmd) {
-    if ($Mmd) {
-        $app=Get-BeInstalledApp 'mmd-inspect'
-        if ($app) {return $app.path}
-    }
     $engine = Split-Path -Parent $PSScriptRoot
     $kind = if ($Mmd) { 'Mmd' } else { 'Gltf' }
+    if ((Get-BeInstalledBundle) -or [IO.File]::Exists("$engine/distribution.json")) {
+        $app=Get-BeInstalledApp ($kind.ToLowerInvariant()+'-inspect')
+        if (!$app) {throw "Missing $($kind)Inspect. Use a desktop package with this model inspector."}
+        return $app.path
+    }
     $binDir = [IO.Path]::Combine($engine, 'build', ($kind.ToLowerInvariant() + '-inspect'))
     $built = Invoke-BeBuildBin -Wang (Get-Wang) -Entry (Join-Path $engine "src/tools/$($kind)Inspect.wang") -OutDir $binDir `
-        -ExtraArgs @('--backend', 'native', '--no-plugins') -TimeoutSeconds 300 -Root $engine -SlotWaitSeconds 30 -RequireOwnership:$Mmd
+        -ExtraArgs @('--backend', 'native', '--no-plugins') -TimeoutSeconds 300 -Root $engine -SlotWaitSeconds 30 -RequireOwnership
     return $built.Exe.FullName
 }
 

@@ -149,7 +149,8 @@ function New-TemplateProject($Template,[string]$Path) {
         [IO.File]::Copy($preview,"$assets/preview.png")
         [IO.File]::Copy("$engine/templates/devices.json","$assets/devices.json")
         [IO.File]::Copy("$engine/assets/branding/app.svg","$assets/icon.svg")
-        [IO.File]::Copy("$engine/templates/PROJECT-AGENTS.md","$staging/AGENTS.md")
+        $guide = if ($desktopTemplates) { 'PROJECT-DESKTOP-AGENTS.md' } else { 'PROJECT-AGENTS.md' }
+        [IO.File]::Copy("$engine/templates/$guide","$staging/AGENTS.md")
         [IO.File]::WriteAllLines("$staging/.gitignore",[string[]]@('/build/','/dist/','/target/','/.wang-tmp/','*.exe','*.obj','*.pdb'))
         $projectInfo = [ordered]@{format='blackengine.project/1';name=$name;template=$Template.id;revision=$Template.revision
             entry='src/main.wang';scene='assets/main.scene';graph='assets/game.graph.json';preview='assets/preview.png'}
@@ -243,6 +244,41 @@ if ($Action -eq 'Info') {
         assets=$assets;output=if ($gameEntry) { "dist/projects/$($identity.applicationId)" } else { $null }
     } | ConvertTo-Json -Depth 4 -Compress
     return
+}
+# The installed package omits test fixtures and may omit player tooling.
+# Diagnose that boundary before preparing Wang or creating project outputs.
+if ($desktopTemplates -and $Action -ne 'Check') {
+    $missing = "Desktop template $Action unavailable. Use -Action Check for source validation."
+    if ($Action -in 'Replay','Test') {
+        if ($Action -eq 'Test' -and (![IO.Directory]::Exists("$path/tests") -or
+            !(Get-ChildItem -LiteralPath "$path/tests" -Filter '*.test.wang' -File -Recurse | Select-Object -First 1))) {
+            throw "$missing Desktop projects omit tests. Test requires the matching source checkout and its fixtures."
+        }
+        if (![IO.File]::Exists("$PSScriptRoot/check-replay.mjs") -or ![IO.File]::Exists("$PSScriptRoot/texture-import.mjs") -or
+            !(Get-Command node -CommandType Application -ErrorAction SilentlyContinue)) {
+            throw "$missing Replay requires the replay checker and Node.js."
+        }
+    } else {
+        $required = if ($gameEntry) {
+            'windows/preview.ps1','windows/preview-backend.ps1','player.ps1','windows/build.ps1','windows/check-profiles.ps1'
+        } else {
+            'demo-player/build.ps1',"demo-player/$($meta.template).wang.in",'demo-player/emit.ps1','demo-player/entry.ps1','cook-scene.ps1'
+            if ($Action -eq 'Verify') { 'demo-player/probe.ps1' }
+        }
+        if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
+            throw "$missing Player authoring requires Windows x64 Full."
+        }
+        foreach ($file in $required + 'windows/msvc.ps1') {
+            if (![IO.File]::Exists("$PSScriptRoot/$file")) { throw "$missing Windows x64 Full requires tools/$file." }
+        }
+        if (!$gameEntry) {
+            $runtime = if ($env:WANG_AOT_SRC) { [IO.Path]::GetFullPath($env:WANG_AOT_SRC,$path) }
+                       else { [IO.Path]::GetFullPath("$PSScriptRoot/../../wang/crates/wang-aot/src") }
+            foreach ($file in 'runtime.c','runtime_types.c','sync_runtime.c','log_runtime.c') {
+                if (![IO.File]::Exists("$runtime/$file")) { throw "$missing Software player requires matching Wang AOT sources ($file). Set WANG_AOT_SRC." }
+            }
+        }
+    }
 }
 . "$PSScriptRoot/wang.ps1"
 $wang = Get-Wang

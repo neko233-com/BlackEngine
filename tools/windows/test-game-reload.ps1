@@ -46,9 +46,9 @@ $source="$work/src/gameplay.wang"
 $original=[IO.File]::ReadAllText($source)
 $factor=if ($sprites) { 'ticks * p.speed' } else { 'ticks * session.speed' }
 if (!$original.Contains($factor)) { throw 'Expected the original reference gameplay source' }
-$bad=if ($sprites) { $original.Replace('return p.batch;','p.batch.Clear(); return p.batch;') }
-     else { $original.Replace('return out;','out.Clear(); return out;') }
-if ($bad -ceq $original) { throw 'Expected a reference return statement' }
+$bad=if ($sprites) { $original.Replace('p.Sprites(width, height);','p.Sprites(width, height); p.batch.Clear();') }
+     else { $original.Replace('Assert(count <= 15);','Assert(count <= 15); session.poses.Clear(); return;') }
+if ($bad -ceq $original) { throw 'Expected a reference frame writer' }
 
 & "$root/tools/player.ps1" windows -PreviewOnly -WatchCode -Project $work -OutDir $native
 $exe="$native/LivePlayer.exe"

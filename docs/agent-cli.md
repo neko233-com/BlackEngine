@@ -28,7 +28,7 @@ if ($null -ne $page.nextOffset) {
 ```powershell
 if (!$page.items.Count) { throw '请更换关键词' }
 $id = [string]$page.items[0].id
-$node = & $be editor inspect $project scene --node $id | ConvertFrom-Json -DateKind String
+$node = & $be editor inspect $project scene --node $id --expect $page.revision | ConvertFrom-Json -DateKind String
 if ($node.revision -cne $page.revision) { throw '场景已改变，请重新定位节点' }
 $edit = @('--node', $id, '--expect', $node.revision, '--name', '入口灯')
 $trial = & $be editor preview $project scene @edit | ConvertFrom-Json -DateKind String
@@ -39,11 +39,11 @@ $trial | Select-Object file,revision,nextRevision,changed,changedFields,value
 
 ### 确认后保存
 
-下段会写入工程。复用预览时的字段和原始版本，跳过无变化的提交。`patch` 重新验证文档并在保存时检查磁盘基线。每条命令只针对一份文档。
+每次提交只写一份文档。从 0.4.2 起，发现接口中的 `expectNext` 给出 `--expect-next`。请同时传入原始版本和预览给出的完整候选版本。即使原始文档未改变，设备清单等依赖也可能让同一条命令产生不同的设置。候选不一致时，编辑器在写入前返回 `Preview conflict` 和退出码 3。收到冲突后重新读取、预览和核对。旧脚本仅传 `--expect` 时仍检查原始版本。
 
 ```powershell
 if ($trial.changed) {
-    $saved = & $be editor patch $project scene @edit | ConvertFrom-Json -DateKind String
+    $saved = & $be editor patch $project scene @edit --expect-next $trial.nextRevision | ConvertFrom-Json -DateKind String
     if ($saved.revision -cne $trial.nextRevision) { throw '请回读场景核对保存结果' }
 }
 ```
@@ -71,7 +71,7 @@ $trial.items | ConvertTo-Json -Depth 6
 
 ```powershell
 if ($trial.changed) {
-    $saved = & $be editor patch $project @fields | ConvertFrom-Json -DateKind String
+    $saved = & $be editor patch $project @fields --expect-next $trial.nextRevision | ConvertFrom-Json -DateKind String
     if ($saved.nextRevision -cne $trial.nextRevision) { throw '重新检查磁盘版本' }
     & $be editor inspect $project scene --node $page.items[0].id --expect $saved.nextRevision
 }
@@ -100,21 +100,21 @@ if ($trial.changed) {
 
 ## 项目文件与构建命令
 
-以下命令通过 `tools/be.ps1` 调用本机 Wang 工具。项目路径相对于当前目录。它们独立于进程中的 `agent batch` 注册表。
+以下命令通过 `tools/be.ps1` 调用本机 Wang 工具。项目路径相对于当前目录。它们独立于进程中的 `agent batch` 注册表。0.4.2 桌面 Full 包内置 GLB、MMD、Git 依赖计划和玩法模块工具。以下命令按需要分别运行。MMD 示例要求对应的模型、动作和贴图已在工程中，未初始化的 gameplay 工程才能使用 `modules init`。
 
 ```powershell
 pwsh -NoProfile -File ./tools/be.ps1 asset mmd ./MyGame assets/Sail.pmx --motion assets/Sail.vmd --textures
 pwsh -NoProfile -File ./tools/be.ps1 package list
-pwsh -NoProfile -File ./tools/be.ps1 package plan ./MyGame mmd tiled ui
+pwsh -NoProfile -File ./tools/be.ps1 package plan ./MyGame tween
 pwsh -NoProfile -File ./tools/be.ps1 package verify ./MyGame
 pwsh -NoProfile -File ./tools/be.ps1 modules init ./MyGame
 pwsh -NoProfile -File ./tools/be.ps1 modules plan ./MyGame high web
 pwsh -NoProfile -File ./tools/be.ps1 modules build ./MyGame ./Candidate high web
-pwsh -NoProfile -File ./tools/be.ps1 modules verify ./Player
+pwsh -NoProfile -File ./tools/be.ps1 modules verify ./Candidate
 pwsh -NoProfile -File ./tools/be.ps1 modules check-update ./Player ./Candidate
 ```
 
-[MMD 检查](mmd-models.md) 成功后补齐工程 GUID。[依赖计划](optional-packages.md) 只输出建议，`verify` 检查实际声明及锁。[模块配置](player-modules.md) 的 `init` 只允许初次写入，`plan` 只预览，`build` 需要新的模块目录。最后一条检查已知基础包和候选的模块兼容性，不安装更新。
+[MMD 检查](mmd-models.md) 成功后补齐工程 GUID。[依赖计划](optional-packages.md) 只输出建议，`verify` 检查实际声明及锁。桌面安装版在所选工程内预览 Git 依赖。`mmd`、`tiled`、`ui` 等路径依赖需要同一引擎源码树，不能用工程里碰巧同名的目录代替。[模块配置](player-modules.md) 的 `init` 只允许初次写入，`plan` 只预览，`build` 需要新的模块目录。最后一条检查已知基础包和候选的模块兼容性，不安装更新。
 
 ## 1. 架构：引擎内置能力，统一走 CLI
 
@@ -249,7 +249,7 @@ pwsh -NoProfile -File ./tools/be.ps1 agent batch $plan
 
 - 每次调用场景工具都从新的 `EditorState` 开始。需要多步状态联动时用同一 `batch`，或用 `editor.save` / `editor.load` 显式持久化。
 - 不提供 daemon、socket、HTTP/SSE 或 stdio 常驻协议；生命周期由调用方进程管理。
-- Wang 无 try/catch：CLI 参数中的非法 JSON 会让进程直接退出；工具业务错误以 `{"ok":false,"error":...}` 返回。
+- `agent call` 和 `agent batch` 在分发前检查 JSON，限制 1 MiB UTF-8、64 层、65,536 个词法单元。畸形或不可表示的数字返回一行 `{"ok":false,"error":"..."}`，能定位时包含从 0 开始的 UTF-8 字节位置。检查 `ok`，不要仅根据进程退出码判定业务成功。
 - 没有反射：工具表显式注册，执行器显式 if 链；新增工具必须同时加 schema、执行分支和测试。
 - 资源/工具名按小写精确字节匹配；路径原样交给文件层。
 - 本轮仅验证 macOS arm64。Windows 和 Linux 上的完整分发包仍需分别验收。

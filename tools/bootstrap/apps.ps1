@@ -4,6 +4,9 @@ function Get-BeAppFile([string]$Name) {
     $base=switch -CaseSensitive ($Name) {
         'editor' { 'Editor' }
         'agent' { 'AgentCli' }
+        'gltf-inspect' { 'GltfInspect' }
+        'package-inspect' { 'PackageInspect' }
+        'module-pack' { 'ModulePack' }
         'probe' { 'DesktopRuntimeProbe' }
         'reef' { 'Reef' }
         'dungeon' { 'Dungeon' }
