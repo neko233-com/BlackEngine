@@ -1,0 +1,1237 @@
+// BlackEngine — built-in optional automatic global illumination.
+//
+// Reference concepts: Tencent MagicDawn (DawnUnity_Plugins) static baking
+// pipeline (automatic scene export/probe placement, sun+sky direct light,
+// multi-bounce diffuse transfer, shadow mask, day/night, directional probes).
+// This slice is a bounded, deterministic CPU probe volume; it has no host
+// plugin, no GPU compute and no UV2/lightmap atlas dependency.
+//
+// Default is OFF. Enable explicitly with AutoGiConfigDefault().enabled = true
+// or the hub flag --gi. Existing default frames are unchanged.
+
+import "../core/Bmath.wang" as bmath;
+import "../core/Scene.wang" as scene;
+import "../core/Image.wang" as image;
+
+@Version("1")
+
+pub class AutoGiConfig {
+    enabled: bool;
+    spacing: float64;
+    max_probes: int64;
+    max_triangles: int64;
+    bounces: int64;
+    sky_color: int64;
+    night_sky_color: int64;
+    shadow_mask: bool;
+    reflections: bool;
+    lightmap: bool;
+    lightmap_size: int64;
+    lightmap_texel: float64;
+    lightmap_dilate: int64;
+}
+
+pub class AutoGiProbe {
+    x: float64;
+    y: float64;
+    z: float64;
+    valid: bool;
+    // Six signed axes (+X,-X,+Y,-Y,+Z,-Z), each day RGB then night RGB.
+    energy: List<float64>;
+
+    // Base offsets: +X=0, -X=6, +Y=12, -Y=18, +Z=24, -Z=30.
+    fn AddAxis(base: int64, dr: float64, dg: float64, db: float64,
+               nr: float64, ng: float64, nb: float64, w: float64) {
+        if (w <= 0.0) { return; }
+        self.energy.Set((base) as int32, self.energy.Get((base) as int32) + dr * w);
+        self.energy.Set((base + 1) as int32, self.energy.Get((base + 1) as int32) + dg * w);
+        self.energy.Set((base + 2) as int32, self.energy.Get((base + 2) as int32) + db * w);
+        self.energy.Set((base + 3) as int32, self.energy.Get((base + 3) as int32) + nr * w);
+        self.energy.Set((base + 4) as int32, self.energy.Get((base + 4) as int32) + ng * w);
+        self.energy.Set((base + 5) as int32, self.energy.Get((base + 5) as int32) + nb * w);
+    }
+
+    fn Deposit(dx: float64, dy: float64, dz: float64,
+               dr: float64, dg: float64, db: float64,
+               nr: float64, ng: float64, nb: float64) {
+        var w = dx; if (w < 0.0) { w = 0.0; } self.AddAxis(0, dr, dg, db, nr, ng, nb, w);
+        w = 0.0 - dx; if (w < 0.0) { w = 0.0; } self.AddAxis(6, dr, dg, db, nr, ng, nb, w);
+        w = dy; if (w < 0.0) { w = 0.0; } self.AddAxis(12, dr, dg, db, nr, ng, nb, w);
+        w = 0.0 - dy; if (w < 0.0) { w = 0.0; } self.AddAxis(18, dr, dg, db, nr, ng, nb, w);
+        w = dz; if (w < 0.0) { w = 0.0; } self.AddAxis(24, dr, dg, db, nr, ng, nb, w);
+        w = 0.0 - dz; if (w < 0.0) { w = 0.0; } self.AddAxis(30, dr, dg, db, nr, ng, nb, w);
+    }
+}
+
+class AutoGiTri {
+    ax: float64; ay: float64; az: float64;
+    bx: float64; by: float64; bz: float64;
+    cx: float64; cy: float64; cz: float64;
+}
+
+pub class AutoGiChart {
+    tri: int64;
+    x: int64;
+    y: int64;
+    w: int64;
+    h: int64;
+}
+
+pub class AutoGiLightmap {
+    ok: bool;
+    error: string;
+    day: image.Image;
+    night: image.Image;
+    charts: List<AutoGiChart>;
+    width: int64;
+    height: int64;
+    texel: float64;
+    dilated: int64;
+    hash: int64;
+}
+
+fn EmptyLightmap() -> AutoGiLightmap {
+    return new AutoGiLightmap {
+        ok: false, error: "not baked",
+        day: image.ImageNew(1, 1), night: image.ImageNew(1, 1),
+        charts: List.New(), width: 0, height: 0, texel: 0.0, dilated: 0, hash: 0,
+    };
+}
+
+pub class AutoGiVolume {
+    ok: bool;
+    error: string;
+    enabled: bool;
+    min_x: float64;
+    min_y: float64;
+    min_z: float64;
+    max_x: float64;
+    max_y: float64;
+    max_z: float64;
+    nx: int64;
+    ny: int64;
+    nz: int64;
+    spacing: float64;
+    probes: List<AutoGiProbe>;
+    tris: List<AutoGiTri>;
+    bounces: int64;
+    triangles: int64;
+    degraded: bool;
+    reflections: bool;
+    shadow_mask: bool;
+    sun_x: float64;
+    sun_y: float64;
+    sun_z: float64;
+    lightmap: AutoGiLightmap;
+    hash: int64;
+}
+
+pub fn AutoGiConfigDefault() -> AutoGiConfig {
+    return new AutoGiConfig {
+        enabled: false,
+        spacing: 1.0,
+        max_probes: 128,
+        max_triangles: 4096,
+        bounces: 2,
+        sky_color: image.PackRgb(96, 112, 140),
+        night_sky_color: image.PackRgb(10, 14, 32),
+        shadow_mask: true,
+        reflections: false,
+        lightmap: false,
+        lightmap_size: 128,
+        lightmap_texel: 2.0,
+        lightmap_dilate: 1,
+    };
+}
+
+fn Finite(v: float64) -> bool { return Math.Abs(v) <= 1000000.0; }
+fn Color(c: int64) -> bool { return c >= 0 && c <= 16777215; }
+fn R(c: int64) -> float64 { return (c / 65536) as float64; }
+fn G(c: int64) -> float64 { return ((c / 256) % 256) as float64; }
+fn B(c: int64) -> float64 { return (c % 256) as float64; }
+fn Clamp01(v: float64) -> float64 {
+    if (v < 0.0) { return 0.0; }
+    if (v > 1.0) { return 1.0; }
+    return v;
+}
+fn Byte(v: float64) -> int64 {
+    if (v >= 255.0) { return 255; }
+    if (v <= 0.0) { return 0; }
+    return (v + 0.5) as int64;
+}
+fn IntText(v: int64) -> string {
+    var x = v;
+    var neg = false;
+    if (x < 0) { neg = true; x = -x; }
+    if (x == 0) { return "0"; }
+    let digits = "0123456789";
+    var parts: List<int64> = List.New();
+    while (x > 0) {
+        parts.Push(x % 10);
+        x = x / 10;
+    }
+    var out = "";
+    if (neg) { out = "-"; }
+    var k = parts.Len() - 1;
+    while (k >= 0) {
+        out = out + digits.Substr(parts.Get(k as int32) as int32, 1);
+        k -= 1;
+    }
+    return out;
+}
+
+fn Fail(msg: string) -> AutoGiVolume {
+    return new AutoGiVolume {
+        ok: false, error: msg, enabled: false,
+        min_x: 0.0, min_y: 0.0, min_z: 0.0,
+        max_x: 0.0, max_y: 0.0, max_z: 0.0,
+        nx: 0, ny: 0, nz: 0, spacing: 0.0,
+        probes: List.New(), tris: List.New(),
+        bounces: 0, triangles: 0, degraded: false,
+        reflections: false, shadow_mask: false,
+        sun_x: 0.0, sun_y: 0.0, sun_z: 0.0,
+        lightmap: EmptyLightmap(), hash: 0,
+    };
+}
+
+class AutoGiBuilder {
+    tris: List<AutoGiTri>;
+    min_x: float64; min_y: float64; min_z: float64;
+    max_x: float64; max_y: float64; max_z: float64;
+    ar: float64; ag: float64; ab: float64;
+    entities: int64;
+    triangles: int64;
+
+    fn Expand(x: float64, y: float64, z: float64) {
+        if (x < self.min_x) { self.min_x = x; }
+        if (y < self.min_y) { self.min_y = y; }
+        if (z < self.min_z) { self.min_z = z; }
+        if (x > self.max_x) { self.max_x = x; }
+        if (y > self.max_y) { self.max_y = y; }
+        if (z > self.max_z) { self.max_z = z; }
+    }
+
+    fn Extract(sc: scene.Scene, max_triangles: int64) -> string {
+        var ei: int64 = 0;
+        while (ei < sc.entities.Len()) {
+            let e = sc.entities.Get(ei as int32);
+            ei += 1;
+            if (!e.visible) { continue; }
+            let m = e.mesh;
+            let positions = m.positions;
+            let indices = m.indices;
+            let trs = bmath.Mat4Trs(e.transform.position, e.transform.rotation, e.transform.scale);
+            let col = e.material.albedo;
+            self.ar = self.ar + R(col);
+            self.ag = self.ag + G(col);
+            self.ab = self.ab + B(col);
+            self.entities += 1;
+            var ti: int64 = 0;
+            while (ti + 2 < indices.Len()) {
+                if (self.triangles >= max_triangles) {
+                    return "scene triangles exceed max_triangles";
+                }
+                let i0 = indices.Get(ti as int32);
+                let i1 = indices.Get((ti + 1) as int32);
+                let i2 = indices.Get((ti + 2) as int32);
+                ti += 3;
+                if (i0 < 0 || i1 < 0 || i2 < 0) { continue; }
+                if (i0 * 3 + 2 >= positions.Len() || i1 * 3 + 2 >= positions.Len() ||
+                    i2 * 3 + 2 >= positions.Len()) { continue; }
+                let p0 = bmath.Mat4Point(trs, bmath.V3(
+                    positions.Get((i0 * 3) as int32),
+                    positions.Get((i0 * 3 + 1) as int32),
+                    positions.Get((i0 * 3 + 2) as int32)));
+                let p1 = bmath.Mat4Point(trs, bmath.V3(
+                    positions.Get((i1 * 3) as int32),
+                    positions.Get((i1 * 3 + 1) as int32),
+                    positions.Get((i1 * 3 + 2) as int32)));
+                let p2 = bmath.Mat4Point(trs, bmath.V3(
+                    positions.Get((i2 * 3) as int32),
+                    positions.Get((i2 * 3 + 1) as int32),
+                    positions.Get((i2 * 3 + 2) as int32)));
+                if (!Finite(p0.x) || !Finite(p0.y) || !Finite(p0.z) ||
+                    !Finite(p1.x) || !Finite(p1.y) || !Finite(p1.z) ||
+                    !Finite(p2.x) || !Finite(p2.y) || !Finite(p2.z)) {
+                    return "scene contains non-finite vertex";
+                }
+                self.Expand(p0.x, p0.y, p0.z);
+                self.Expand(p1.x, p1.y, p1.z);
+                self.Expand(p2.x, p2.y, p2.z);
+                self.tris.Push(new AutoGiTri {
+                    ax: p0.x, ay: p0.y, az: p0.z,
+                    bx: p1.x, by: p1.y, bz: p1.z,
+                    cx: p2.x, cy: p2.y, cz: p2.z,
+                });
+                self.triangles += 1;
+            }
+        }
+        if (self.entities > 0) {
+            let n = self.entities as float64;
+            self.ar = self.ar / n;
+            self.ag = self.ag / n;
+            self.ab = self.ab / n;
+        }
+        return "";
+    }
+}
+
+// Moller-Trumbore. Returns t > 0 or -1 for a miss.
+fn RayTri(t: AutoGiTri, ox: float64, oy: float64, oz: float64,
+          dx: float64, dy: float64, dz: float64) -> float64 {
+    let e1x = t.bx - t.ax; let e1y = t.by - t.ay; let e1z = t.bz - t.az;
+    let e2x = t.cx - t.ax; let e2y = t.cy - t.ay; let e2z = t.cz - t.az;
+    let px = dy * e2z - dz * e2y;
+    let py = dz * e2x - dx * e2z;
+    let pz = dx * e2y - dy * e2x;
+    let det = e1x * px + e1y * py + e1z * pz;
+    if (det > 0.0 - 0.000000001 && det < 0.000000001) { return -1.0; }
+    let inv = 1.0 / det;
+    let tx = ox - t.ax; let ty = oy - t.ay; let tz = oz - t.az;
+    let u = (tx * px + ty * py + tz * pz) * inv;
+    if (u < 0.0 - 0.000001 || u > 1.000001) { return -1.0; }
+    let qx = ty * e1z - tz * e1y;
+    let qy = tz * e1x - tx * e1z;
+    let qz = tx * e1y - ty * e1x;
+    let v = (dx * qx + dy * qy + dz * qz) * inv;
+    if (v < 0.0 - 0.000001 || u + v > 1.000001) { return -1.0; }
+    let hit = (e2x * qx + e2y * qy + e2z * qz) * inv;
+    if (hit > 0.000001) { return hit; }
+    return -1.0;
+}
+
+fn RayBlocked(tris: List<AutoGiTri>, ox: float64, oy: float64, oz: float64,
+              dx: float64, dy: float64, dz: float64, max_t: float64) -> bool {
+    var i: int64 = 0;
+    while (i < tris.Len()) {
+        let hit = RayTri(tris.Get(i as int32), ox, oy, oz, dx, dy, dz);
+        if (hit > 0.0001 && hit < max_t) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn SegmentBlocked(tris: List<AutoGiTri>, ax: float64, ay: float64, az: float64,
+                  bx: float64, by: float64, bz: float64) -> bool {
+    let dx = bx - ax; let dy = by - ay; let dz = bz - az;
+    if (dx == 0.0 && dy == 0.0 && dz == 0.0) { return false; }
+    return RayBlocked(tris, ax, ay, az, dx, dy, dz, 0.9999);
+}
+
+fn HitCount(tris: List<AutoGiTri>, ox: float64, oy: float64, oz: float64,
+            dx: float64, dy: float64, dz: float64) -> int64 {
+    var n: int64 = 0;
+    var i: int64 = 0;
+    while (i < tris.Len()) {
+        let hit = RayTri(tris.Get(i as int32), ox, oy, oz, dx, dy, dz);
+        if (hit > 0.0001) { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+fn PointInside(tris: List<AutoGiTri>, x: float64, y: float64, z: float64) -> bool {
+    let hx = HitCount(tris, x, y, z, 1.0, 0.0, 0.0);
+    let hz = HitCount(tris, x, y, z, 0.0, 0.0, 1.0);
+    return (hx % 2 == 1) && (hz % 2 == 1);
+}
+
+fn Dim(span: float64, spacing: float64) -> int64 {
+    if (span <= 0.0) { return 1; }
+    var d = (Math.Floor(span / spacing) as int64) + 1;
+    if (d < 1) { d = 1; }
+    return d;
+}
+
+fn ProbeIndex(nx: int64, ny: int64, ix: int64, iy: int64, iz: int64) -> int32 {
+    return ((iz * ny + iy) * nx + ix) as int32;
+}
+
+fn ProbeAvg(flat: List<float64>, probe_index: int64, night: bool) -> float64 {
+    let base = probe_index * 36;
+    var sum: float64 = 0.0;
+    var axis: int64 = 0;
+    while (axis < 6) {
+        let o = base + axis * 6;
+        var channel: int64 = 0;
+        if (night) { channel = 3; }
+        sum = sum + flat.Get((o + channel) as int32);
+        sum = sum + flat.Get((o + channel + 1) as int32);
+        sum = sum + flat.Get((o + channel + 2) as int32);
+        axis += 1;
+    }
+    return sum / 18.0;
+}
+
+class AutoGiBasis {
+    ux: float64; uy: float64; uz: float64;
+    vx: float64; vy: float64; vz: float64;
+    nx: float64; ny: float64; nz: float64;
+    min_u: float64; min_v: float64;
+    max_u: float64; max_v: float64;
+    u1: float64; v1: float64;
+    u2: float64; v2: float64;
+    valid: bool;
+
+    fn Compute(t: AutoGiTri) {
+        let e1x = t.bx - t.ax; let e1y = t.by - t.ay; let e1z = t.bz - t.az;
+        let e2x = t.cx - t.ax; let e2y = t.cy - t.ay; let e2z = t.cz - t.az;
+        let len = Math.Sqrt(e1x * e1x + e1y * e1y + e1z * e1z);
+        let nx = e1y * e2z - e1z * e2y;
+        let ny = e1z * e2x - e1x * e2z;
+        let nz = e1x * e2y - e1y * e2x;
+        let nlen = Math.Sqrt(nx * nx + ny * ny + nz * nz);
+        self.valid = false;
+        self.min_u = 0.0; self.min_v = 0.0;
+        self.max_u = 0.0; self.max_v = 0.0;
+        self.u1 = 0.0; self.v1 = 0.0;
+        self.u2 = 0.0; self.v2 = 0.0;
+        if (len <= 0.000001 || nlen <= 0.000001) { return; }
+        self.ux = e1x / len; self.uy = e1y / len; self.uz = e1z / len;
+        self.nx = nx / nlen; self.ny = ny / nlen; self.nz = nz / nlen;
+        let vx = self.ny * self.uz - self.nz * self.uy;
+        let vy = self.nz * self.ux - self.nx * self.uz;
+        let vz = self.nx * self.uy - self.ny * self.ux;
+        let vlen = Math.Sqrt(vx * vx + vy * vy + vz * vz);
+        if (vlen <= 0.000001) { return; }
+        self.vx = vx / vlen; self.vy = vy / vlen; self.vz = vz / vlen;
+        self.u1 = e1x * self.ux + e1y * self.uy + e1z * self.uz;
+        self.v1 = e1x * self.vx + e1y * self.vy + e1z * self.vz;
+        self.u2 = e2x * self.ux + e2y * self.uy + e2z * self.uz;
+        self.v2 = e2x * self.vx + e2y * self.vy + e2z * self.vz;
+        var minU = 0.0; var maxU = 0.0;
+        var minV = 0.0; var maxV = 0.0;
+        if (self.u1 < minU) { minU = self.u1; }
+        if (self.u1 > maxU) { maxU = self.u1; }
+        if (self.u2 < minU) { minU = self.u2; }
+        if (self.u2 > maxU) { maxU = self.u2; }
+        if (self.v1 < minV) { minV = self.v1; }
+        if (self.v1 > maxV) { maxV = self.v1; }
+        if (self.v2 < minV) { minV = self.v2; }
+        if (self.v2 > maxV) { maxV = self.v2; }
+        self.min_u = minU; self.max_u = maxU;
+        self.min_v = minV; self.max_v = maxV;
+        self.valid = true;
+    }
+}
+
+fn BasisNew() -> AutoGiBasis {
+    return new AutoGiBasis {
+        ux: 1.0, uy: 0.0, uz: 0.0,
+        vx: 0.0, vy: 1.0, vz: 0.0,
+        nx: 0.0, ny: 1.0, nz: 0.0,
+        min_u: 0.0, min_v: 0.0, max_u: 0.0, max_v: 0.0,
+        u1: 0.0, v1: 0.0, u2: 0.0, v2: 0.0, valid: false,
+    };
+}
+
+fn InsideTri2(u: float64, v: float64, u1: float64, v1: float64,
+               u2: float64, v2: float64) -> bool {
+    let den = u1 * v2 - u2 * v1;
+    if (den > 0.0 - 0.000000001 && den < 0.000000001) { return false; }
+    let l1 = (u * v2 - u2 * v) / den;
+    let l2 = (u1 * v - u * v1) / den;
+    let l0 = 1.0 - l1 - l2;
+    if (l0 < 0.0 - 0.000001) { return false; }
+    if (l1 < 0.0 - 0.000001) { return false; }
+    if (l2 < 0.0 - 0.000001) { return false; }
+    return true;
+}
+
+fn BadLightmap(msg: string) -> AutoGiLightmap {
+    return new AutoGiLightmap {
+        ok: false, error: msg,
+        day: image.ImageNew(1, 1), night: image.ImageNew(1, 1),
+        charts: List.New(), width: 0, height: 0, texel: 0.0, dilated: 0, hash: 0,
+    };
+}
+
+fn BuildLightmap(v: AutoGiVolume, cfg: AutoGiConfig) -> AutoGiLightmap {
+    if (cfg.lightmap_size < 8 || cfg.lightmap_size > 512) {
+        return BadLightmap("lightmap size must be 8..512");
+    }
+    if (!Finite(cfg.lightmap_texel) || cfg.lightmap_texel <= 0.0 || cfg.lightmap_texel > 100.0) {
+        return BadLightmap("lightmap texel must be > 0 and <= 100");
+    }
+    if (cfg.lightmap_dilate < 0 || cfg.lightmap_dilate > 8) {
+        return BadLightmap("lightmap dilate must be 0..8");
+    }
+    let size = cfg.lightmap_size;
+    let day = image.ImageNew(size, size);
+    let night = image.ImageNew(size, size);
+    let charts: List<AutoGiChart> = List.New();
+    var cx: int64 = 0; var cy: int64 = 0; var row_h: int64 = 0;
+    var ti: int64 = 0;
+    while (ti < v.tris.Len()) {
+        let b = BasisNew();
+        b.Compute(v.tris.Get(ti as int32));
+        var w: int64 = 1;
+        var h: int64 = 1;
+        if (b.valid) {
+            w = (Math.Ceil((b.max_u - b.min_u) / cfg.lightmap_texel) as int64) + 1;
+            h = (Math.Ceil((b.max_v - b.min_v) / cfg.lightmap_texel) as int64) + 1;
+            if (w < 1) { w = 1; }
+            if (h < 1) { h = 1; }
+        }
+        if (w > size - 2 || h > size - 2) {
+            return BadLightmap("lightmap chart exceeds atlas size");
+        }
+        if (cx + w + 1 > size) {
+            cx = 0;
+            cy = cy + row_h + 1;
+            row_h = 0;
+        }
+        if (cy + h + 1 > size) {
+            return BadLightmap("lightmap atlas exceeds size");
+        }
+        charts.Push(new AutoGiChart { tri: ti, x: cx, y: cy, w: w, h: h });
+        cx = cx + w + 1;
+        if (h > row_h) { row_h = h; }
+        ti += 1;
+    }
+
+    var ci: int64 = 0;
+    while (ci < charts.Len()) {
+        let ch = charts.Get(ci as int32);
+        let t = v.tris.Get(ch.tri as int32);
+        let b = BasisNew();
+        b.Compute(t);
+        var py: int64 = 0;
+        while (py < ch.h) {
+            var px: int64 = 0;
+            while (px < ch.w) {
+                let u = b.min_u + (px as float64) * cfg.lightmap_texel;
+                let vv = b.min_v + (py as float64) * cfg.lightmap_texel;
+                if (b.valid && InsideTri2(u, vv, b.u1, b.v1, b.u2, b.v2)) {
+                    let wx = t.ax + b.ux * u + b.vx * vv;
+                    let wy = t.ay + b.uy * u + b.vy * vv;
+                    let wz = t.az + b.uz * u + b.vz * vv;
+                    let sx = wx + b.nx * 0.02;
+                    let sy = wy + b.ny * 0.02;
+                    let sz = wz + b.nz * 0.02;
+                    let dcol = AutoGiSample(v, sx, sy, sz, b.nx, b.ny, b.nz, 0.0);
+                    let ncol = AutoGiSample(v, sx, sy, sz, b.nx, b.ny, b.nz, 1.0);
+                    if (dcol >= 0) {
+                        image.Plot(day, ch.x + px, ch.y + py,
+                            ((dcol / 65536) % 256) as int64,
+                            ((dcol / 256) % 256) as int64,
+                            (dcol % 256) as int64);
+                    }
+                    if (ncol >= 0) {
+                        image.Plot(night, ch.x + px, ch.y + py,
+                            ((ncol / 65536) % 256) as int64,
+                            ((ncol / 256) % 256) as int64,
+                            (ncol % 256) as int64);
+                    }
+                }
+                px += 1;
+            }
+            py += 1;
+        }
+        ci += 1;
+    }
+
+    // Dilation fills empty chart borders to avoid seam bleeding when sampled.
+    var dilated: int64 = 0;
+    var pass: int64 = 0;
+    while (pass < cfg.lightmap_dilate) {
+        var c: int64 = 0;
+        while (c < charts.Len()) {
+            let ch = charts.Get(c as int32);
+            var y: int64 = 0;
+            while (y < ch.h) {
+                var x: int64 = 0;
+                while (x < ch.w) {
+                    let ax = ch.x + x; let ay = ch.y + y;
+                    if (image.GetPixel(day, ax, ay) == 0) {
+                        var sr: int64 = 0; var sg: int64 = 0; var sb: int64 = 0;
+                        var nr: int64 = 0; var ng: int64 = 0; var nb: int64 = 0;
+                        var n: int64 = 0;
+                        var dy: int64 = -1;
+                        while (dy <= 1) {
+                            var dx: int64 = -1;
+                            while (dx <= 1) {
+                                let nx2 = x + dx; let ny2 = y + dy;
+                                if ((dx != 0 || dy != 0) && nx2 >= 0 && ny2 >= 0 &&
+                                    nx2 < ch.w && ny2 < ch.h) {
+                                    let qx = ch.x + nx2; let qy = ch.y + ny2;
+                                    let dc = image.GetPixel(day, qx, qy);
+                                    if (dc != 0) {
+                                        sr += dc / 65536 % 256;
+                                        sg += dc / 256 % 256;
+                                        sb += dc % 256;
+                                        let nc = image.GetPixel(night, qx, qy);
+                                        nr += nc / 65536 % 256;
+                                        ng += nc / 256 % 256;
+                                        nb += nc % 256;
+                                        n += 1;
+                                    }
+                                }
+                                dx += 1;
+                            }
+                            dy += 1;
+                        }
+                        if (n > 0) {
+                            image.Plot(day, ax, ay, sr / n, sg / n, sb / n);
+                            image.Plot(night, ax, ay, nr / n, ng / n, nb / n);
+                            dilated += 1;
+                        }
+                    }
+                    x += 1;
+                }
+                y += 1;
+            }
+            c += 1;
+        }
+        pass += 1;
+    }
+
+    let hash = (image.FrameHash(day) * 31 + image.FrameHash(night)) % 1000000007;
+    return new AutoGiLightmap {
+        ok: true, error: "", day: day, night: night, charts: charts,
+        width: size, height: size, texel: cfg.lightmap_texel,
+        dilated: dilated, hash: hash,
+    };
+}
+
+pub fn AutoGiLightmapSample(v: AutoGiVolume, chart_index: int64,
+                            x: float64, y: float64, z: float64, t: float64) -> int64 {
+    if (!v.ok || !v.lightmap.ok || chart_index < 0 || chart_index >= v.lightmap.charts.Len()) {
+        return -1;
+    }
+    if (!Finite(x) || !Finite(y) || !Finite(z) || !Finite(t) || t < 0.0 || t > 1.0) {
+        return -1;
+    }
+    let ch = v.lightmap.charts.Get(chart_index as int32);
+    let tri = v.tris.Get(ch.tri as int32);
+    let b = BasisNew();
+    b.Compute(tri);
+    if (!b.valid) { return -1; }
+    let dx = x - tri.ax; let dy = y - tri.ay; let dz = z - tri.az;
+    let u = dx * b.ux + dy * b.uy + dz * b.uz;
+    let vv = dx * b.vx + dy * b.vy + dz * b.vz;
+    let px = Math.Floor((u - b.min_u) / v.lightmap.texel) as int64;
+    let py = Math.Floor((vv - b.min_v) / v.lightmap.texel) as int64;
+    if (px < 0 || py < 0 || px >= ch.w || py >= ch.h) { return -1; }
+    let day = image.GetPixel(v.lightmap.day, ch.x + px, ch.y + py);
+    let night = image.GetPixel(v.lightmap.night, ch.x + px, ch.y + py);
+    let dr = (day / 65536) as float64; let dg = ((day / 256) % 256) as float64; let db = (day % 256) as float64;
+    let nr = (night / 65536) as float64; let ng = ((night / 256) % 256) as float64; let nb = (night % 256) as float64;
+    return Byte(dr + (nr - dr) * t) * 65536
+        + Byte(dg + (ng - dg) * t) * 256
+        + Byte(db + (nb - db) * t);
+}
+
+pub fn AutoGiLightmapDescribe(lm: AutoGiLightmap) -> string {
+    if (!lm.ok) { return "auto-gi lightmap failed: " + lm.error; }
+    return "auto-gi lightmap atlas=" + IntText(lm.width) + "x" + IntText(lm.height)
+        + " charts=" + IntText(lm.charts.Len())
+        + " texel=" + ToString(lm.texel)
+        + " dilated=" + IntText(lm.dilated)
+        + " hash=" + IntText(lm.hash);
+}
+
+pub fn AutoGiBake(sc: scene.Scene, cfg: AutoGiConfig) -> AutoGiVolume {
+    if (!cfg.enabled) { return Fail("auto-gi disabled; enable explicitly"); }
+    if (!Finite(cfg.spacing) || cfg.spacing <= 0.0 || cfg.spacing > 1000.0) {
+        return Fail("auto-gi invalid spacing");
+    }
+    if (cfg.max_probes < 1 || cfg.max_probes > 4096) {
+        return Fail("auto-gi invalid max_probes");
+    }
+    if (cfg.max_triangles < 1 || cfg.max_triangles > 20000) {
+        return Fail("auto-gi invalid max_triangles");
+    }
+    if (cfg.bounces < 0 || cfg.bounces > 8) {
+        return Fail("auto-gi invalid bounce count");
+    }
+    if (!Color(cfg.sky_color) || !Color(cfg.night_sky_color)) {
+        return Fail("auto-gi invalid sky color");
+    }
+    if (!Finite(sc.light.intensity) || sc.light.intensity < 0.0 || !Color(sc.light.color)) {
+        return Fail("auto-gi invalid scene light");
+    }
+
+    let builder = new AutoGiBuilder {
+        tris: List.New(),
+        min_x: 1000000.0, min_y: 1000000.0, min_z: 1000000.0,
+        max_x: -1000000.0, max_y: -1000000.0, max_z: -1000000.0,
+        ar: 0.0, ag: 0.0, ab: 0.0, entities: 0, triangles: 0,
+    };
+    let err = builder.Extract(sc, cfg.max_triangles);
+    if (err != "") { return Fail("auto-gi " + err); }
+    let tris = builder.tris;
+    if (tris.Len() == 0) { return Fail("auto-gi scene has no visible triangles"); }
+
+    let min_x = builder.min_x; let min_y = builder.min_y; let min_z = builder.min_z;
+    let max_x = builder.max_x; let max_y = builder.max_y; let max_z = builder.max_z;
+    let span_x = max_x - min_x;
+    let span_y = max_y - min_y;
+    let span_z = max_z - min_z;
+
+    var spacing = cfg.spacing;
+    var nx = Dim(span_x, spacing);
+    var ny = Dim(span_y, spacing);
+    var nz = Dim(span_z, spacing);
+    var degraded = false;
+    var guard: int64 = 0;
+    while (nx * ny * nz > cfg.max_probes && guard < 64) {
+        spacing = spacing * 1.5;
+        degraded = true;
+        nx = Dim(span_x, spacing);
+        ny = Dim(span_y, spacing);
+        nz = Dim(span_z, spacing);
+        guard += 1;
+    }
+    if (nx * ny * nz > cfg.max_probes) {
+        return Fail("auto-gi probe budget cannot be satisfied");
+    }
+
+    let grid_max_x = min_x + spacing * ((nx - 1) as float64);
+    let grid_max_y = min_y + spacing * ((ny - 1) as float64);
+    let grid_max_z = min_z + spacing * ((nz - 1) as float64);
+
+    let probes: List<AutoGiProbe> = List.New();
+    var iz: int64 = 0;
+    while (iz < nz) {
+        var iy: int64 = 0;
+        while (iy < ny) {
+            var ix: int64 = 0;
+            while (ix < nx) {
+                let px = min_x + spacing * (ix as float64);
+                let py = min_y + spacing * (iy as float64);
+                let pz = min_z + spacing * (iz as float64);
+                let valid = !PointInside(tris, px, py, pz);
+                let energy: List<float64> = List.New();
+                var k: int64 = 0;
+                while (k < 36) { energy.Push(0.0); k += 1; }
+                probes.Push(new AutoGiProbe {
+                    x: px, y: py, z: pz, valid: valid, energy: energy,
+                });
+                ix += 1;
+            }
+            iy += 1;
+        }
+        iz += 1;
+    }
+
+    // Direct sky and sun lighting, with optional shadow mask.
+    let sun_len = bmath.V3Len(sc.light.dir);
+    if (sun_len <= 0.0) { return Fail("auto-gi scene light direction is zero"); }
+    let sun_toward = bmath.V3Norm(bmath.V3Scale(sc.light.dir, -1.0));
+    let sky_r = R(cfg.sky_color); let sky_g = G(cfg.sky_color); let sky_b = B(cfg.sky_color);
+    let night_r = R(cfg.night_sky_color); let night_g = G(cfg.night_sky_color); let night_b = B(cfg.night_sky_color);
+    let sun_r = R(sc.light.color) * sc.light.intensity;
+    let sun_g = G(sc.light.color) * sc.light.intensity;
+    let sun_b = B(sc.light.color) * sc.light.intensity;
+
+    var pi: int64 = 0;
+    while (pi < probes.Len()) {
+        let p = probes.Get(pi as int32);
+        pi += 1;
+        if (!p.valid) { continue; }
+        // Sky from +Y when no geometry blocks the zenith.
+        if (!RayBlocked(tris, p.x, p.y, p.z, 0.0, 1.0, 0.0, 1000.0)) {
+            p.AddAxis(12, sky_r, sky_g, sky_b, night_r, night_g, night_b, 1.0);
+        }
+        // Sun from the opposite of its travel direction.
+        if (!cfg.shadow_mask ||
+            !RayBlocked(tris, p.x, p.y, p.z, sun_toward.x, sun_toward.y, sun_toward.z, 1000.0)) {
+            p.Deposit(sun_toward.x, sun_toward.y, sun_toward.z,
+                sun_r, sun_g, sun_b, 0.0, 0.0, 0.0);
+        }
+    }
+
+    // Multi-bounce diffuse transfer between visible probes.
+    let ar = builder.ar / 255.0;
+    let ag = builder.ag / 255.0;
+    let ab = builder.ab / 255.0;
+    let radius = spacing * 2.5;
+    let radius2 = radius * radius;
+    let sp2 = spacing * spacing;
+    var bounce: int64 = 0;
+    while (bounce < cfg.bounces) {
+        let flat: List<float64> = List.New();
+        var i: int64 = 0;
+        while (i < probes.Len()) {
+            let p = probes.Get(i as int32);
+            var k: int64 = 0;
+            while (k < 36) { flat.Push(p.energy.Get(k as int32)); k += 1; }
+            i += 1;
+        }
+        var target: int64 = 0;
+        while (target < probes.Len()) {
+            let p = probes.Get(target as int32);
+            target += 1;
+            if (!p.valid) { continue; }
+            var source: int64 = 0;
+            while (source < probes.Len()) {
+                let q = probes.Get(source as int32);
+                if (source == target || !q.valid) { source += 1; continue; }
+                let dx = q.x - p.x; let dy = q.y - p.y; let dz = q.z - p.z;
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if (d2 > radius2 || d2 <= 0.0000001) { source += 1; continue; }
+                if (SegmentBlocked(tris, p.x, p.y, p.z, q.x, q.y, q.z)) {
+                    source += 1; continue;
+                }
+                let falloff = 0.35 * sp2 / (sp2 + d2);
+                let day_avg = ProbeAvg(flat, source, false) * falloff;
+                let night_avg = ProbeAvg(flat, source, true) * falloff;
+                let inv = 1.0 / Math.Sqrt(d2);
+                let dir_x = dx * inv; let dir_y = dy * inv; let dir_z = dz * inv;
+                p.Deposit(dir_x, dir_y, dir_z,
+                    day_avg * ar, day_avg * ag, day_avg * ab,
+                    night_avg * ar, night_avg * ag, night_avg * ab);
+                source += 1;
+            }
+        }
+        bounce += 1;
+    }
+
+    var hash: int64 = 7;
+    var lit: int64 = 0;
+    var idx: int64 = 0;
+    while (idx < probes.Len()) {
+        let p = probes.Get(idx as int32);
+        if (p.valid) {
+            var sum: float64 = 0.0;
+            var k: int64 = 0;
+            while (k < 36) {
+                let v = p.energy.Get(k as int32);
+                sum = sum + v;
+                hash = (hash * 131 + ((v * 100.0) as int64)) % 1000000007;
+                k += 1;
+            }
+            if (sum > 0.0) { lit += 1; }
+        }
+        idx += 1;
+    }
+    if (lit == 0) {
+        // All probes are inside solid geometry; keep the refusal explicit.
+        return Fail("auto-gi no valid lit probe");
+    }
+
+    var vol = new AutoGiVolume {
+        ok: true, error: "", enabled: true,
+        min_x: min_x, min_y: min_y, min_z: min_z,
+        max_x: grid_max_x, max_y: grid_max_y, max_z: grid_max_z,
+        nx: nx, ny: ny, nz: nz, spacing: spacing,
+        probes: probes, tris: tris, bounces: cfg.bounces,
+        triangles: tris.Len(), degraded: degraded,
+        reflections: cfg.reflections, shadow_mask: cfg.shadow_mask,
+        sun_x: sun_toward.x, sun_y: sun_toward.y, sun_z: sun_toward.z,
+        lightmap: EmptyLightmap(), hash: hash,
+    };
+    if (cfg.lightmap) {
+        let lm = BuildLightmap(vol, cfg);
+        if (!lm.ok) { return Fail("auto-gi " + lm.error); }
+        vol.lightmap = lm;
+    }
+    return vol;
+}
+
+fn AxisSample(p: AutoGiProbe, nx: float64, ny: float64, nz: float64, t: float64) -> int64 {
+    var r: float64 = 0.0; var g: float64 = 0.0; var b: float64 = 0.0;
+    var axis: int64 = 0;
+    while (axis < 6) {
+        var dx: float64 = 0.0; var dy: float64 = 0.0; var dz: float64 = 0.0;
+        if (axis == 0) { dx = 1.0; }
+        if (axis == 1) { dx = -1.0; }
+        if (axis == 2) { dy = 1.0; }
+        if (axis == 3) { dy = -1.0; }
+        if (axis == 4) { dz = 1.0; }
+        if (axis == 5) { dz = -1.0; }
+        var w = nx * dx + ny * dy + nz * dz;
+        if (w < 0.0) { w = 0.0; }
+        if (w > 0.0) {
+            let o = axis * 6;
+            let dr = p.energy.Get(o as int32);
+            let dg = p.energy.Get((o + 1) as int32);
+            let db = p.energy.Get((o + 2) as int32);
+            let nr = p.energy.Get((o + 3) as int32);
+            let ng = p.energy.Get((o + 4) as int32);
+            let nb = p.energy.Get((o + 5) as int32);
+            r = r + w * (dr + (nr - dr) * t);
+            g = g + w * (dg + (ng - dg) * t);
+            b = b + w * (db + (nb - db) * t);
+        }
+        axis += 1;
+    }
+    return Byte(r) * 65536 + Byte(g) * 256 + Byte(b);
+}
+
+pub fn AutoGiSample(v: AutoGiVolume, x: float64, y: float64, z: float64,
+                   nx: float64, ny: float64, nz: float64, t: float64) -> int64 {
+    if (!v.ok || !v.enabled || v.probes.Len() == 0) { return -1; }
+    if (!Finite(x) || !Finite(y) || !Finite(z) || !Finite(t) ||
+        !Finite(nx) || !Finite(ny) || !Finite(nz)) { return -1; }
+    if (t < 0.0 || t > 1.0) { return -1; }
+    let nl = Math.Sqrt(nx * nx + ny * ny + nz * nz);
+    if (nl <= 0.000001) { return -1; }
+    let qnx = nx / nl; let qny = ny / nl; let qnz = nz / nl;
+    if (x < v.min_x - 0.0001 || y < v.min_y - 0.0001 || z < v.min_z - 0.0001 ||
+        x > v.max_x + 0.0001 || y > v.max_y + 0.0001 || z > v.max_z + 0.0001) {
+        return -1;
+    }
+    let fx = (x - v.min_x) / v.spacing;
+    let fy = (y - v.min_y) / v.spacing;
+    let fz = (z - v.min_z) / v.spacing;
+    var ix: int64 = 0; var tx: float64 = 0.0;
+    var iy: int64 = 0; var ty: float64 = 0.0;
+    var iz: int64 = 0; var tz: float64 = 0.0;
+    if (v.nx > 1) {
+        ix = Math.Floor(fx) as int64;
+        if (ix < 0) { ix = 0; }
+        if (ix > v.nx - 2) { ix = v.nx - 2; }
+        tx = Clamp01(fx - (ix as float64));
+    }
+    if (v.ny > 1) {
+        iy = Math.Floor(fy) as int64;
+        if (iy < 0) { iy = 0; }
+        if (iy > v.ny - 2) { iy = v.ny - 2; }
+        ty = Clamp01(fy - (iy as float64));
+    }
+    if (v.nz > 1) {
+        iz = Math.Floor(fz) as int64;
+        if (iz < 0) { iz = 0; }
+        if (iz > v.nz - 2) { iz = v.nz - 2; }
+        tz = Clamp01(fz - (iz as float64));
+    }
+
+    let ox = x + qnx * 0.01; let oy = y + qny * 0.01; let oz = z + qnz * 0.01;
+    var r: float64 = 0.0; var g: float64 = 0.0; var b: float64 = 0.0;
+    var total: float64 = 0.0;
+    var dz: int64 = 0;
+    while (dz <= 1) {
+        var dy: int64 = 0;
+        while (dy <= 1) {
+            var dx: int64 = 0;
+            while (dx <= 1) {
+                var wx: float64 = 1.0 - tx;
+                var wy: float64 = 1.0 - ty;
+                var wz: float64 = 1.0 - tz;
+                if (dx == 1) { wx = tx; }
+                if (dy == 1) { wy = ty; }
+                if (dz == 1) { wz = tz; }
+                let weight = wx * wy * wz;
+                let px = ix + dx; let py = iy + dy; let pz = iz + dz;
+                if (weight > 0.000001 && px < v.nx && py < v.ny && pz < v.nz) {
+                    let p = v.probes.Get(ProbeIndex(v.nx, v.ny, px, py, pz));
+                    if (p.valid) {
+                        let blocked = SegmentBlocked(v.tris, ox, oy, oz, p.x, p.y, p.z);
+                        if (!blocked) {
+                            let col = AxisSample(p, qnx, qny, qnz, t);
+                            r = r + weight * ((col / 65536) as float64);
+                            g = g + weight * (((col / 256) % 256) as float64);
+                            b = b + weight * ((col % 256) as float64);
+                            total = total + weight;
+                        }
+                    }
+                }
+                dx += 1;
+            }
+            dy += 1;
+        }
+        dz += 1;
+    }
+    if (total <= 0.000001) { return -1; }
+    return Byte(r / total) * 65536 + Byte(g / total) * 256 + Byte(b / total);
+}
+
+pub fn AutoGiReflection(v: AutoGiVolume, x: float64, y: float64, z: float64,
+                        dx: float64, dy: float64, dz: float64, t: float64) -> int64 {
+    if (!v.ok || !v.enabled || !v.reflections) { return -1; }
+    if (!Finite(x) || !Finite(y) || !Finite(z) || !Finite(t) ||
+        !Finite(dx) || !Finite(dy) || !Finite(dz)) { return -1; }
+    if (t < 0.0 || t > 1.0) { return -1; }
+    let dl = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+    if (dl <= 0.000001) { return -1; }
+    let qdx = dx / dl; let qdy = dy / dl; let qdz = dz / dl;
+    if (x < v.min_x - 0.0001 || y < v.min_y - 0.0001 || z < v.min_z - 0.0001 ||
+        x > v.max_x + 0.0001 || y > v.max_y + 0.0001 || z > v.max_z + 0.0001) {
+        return -1;
+    }
+    var ix: int64 = 0;
+    if (v.nx > 1) {
+        ix = Math.Floor((x - v.min_x) / v.spacing) as int64;
+        if (ix < 0) { ix = 0; }
+        if (ix > v.nx - 2) { ix = v.nx - 2; }
+    }
+    var iy: int64 = 0;
+    if (v.ny > 1) {
+        iy = Math.Floor((y - v.min_y) / v.spacing) as int64;
+        if (iy < 0) { iy = 0; }
+        if (iy > v.ny - 2) { iy = v.ny - 2; }
+    }
+    var iz: int64 = 0;
+    if (v.nz > 1) {
+        iz = Math.Floor((z - v.min_z) / v.spacing) as int64;
+        if (iz < 0) { iz = 0; }
+        if (iz > v.nz - 2) { iz = v.nz - 2; }
+    }
+    var r: float64 = 0.0; var g: float64 = 0.0; var b: float64 = 0.0;
+    var total: float64 = 0.0;
+    var cz: int64 = 0;
+    while (cz <= 1) {
+        var cy: int64 = 0;
+        while (cy <= 1) {
+            var cx: int64 = 0;
+            while (cx <= 1) {
+                let px = ix + cx; let py = iy + cy; let pz = iz + cz;
+                if (px < v.nx && py < v.ny && pz < v.nz) {
+                    let p = v.probes.Get(ProbeIndex(v.nx, v.ny, px, py, pz));
+                    if (p.valid) {
+                        var w: float64 = 1.0;
+                        if (v.nx > 1) {
+                            let tx = (x - v.min_x) / v.spacing - (ix as float64);
+                            var wx: float64 = 1.0 - tx;
+                            if (cx == 1) { wx = tx; }
+                            w = w * wx;
+                        }
+                        if (v.ny > 1) {
+                            let ty = (y - v.min_y) / v.spacing - (iy as float64);
+                            var wy: float64 = 1.0 - ty;
+                            if (cy == 1) { wy = ty; }
+                            w = w * wy;
+                        }
+                        if (v.nz > 1) {
+                            let tz = (z - v.min_z) / v.spacing - (iz as float64);
+                            var wz: float64 = 1.0 - tz;
+                            if (cz == 1) { wz = tz; }
+                            w = w * wz;
+                        }
+                        if (w > 0.000001) {
+                            var rr: float64 = 0.0; var gg: float64 = 0.0; var bb: float64 = 0.0;
+                            var axis: int64 = 0;
+                            while (axis < 6) {
+                                var ax: float64 = 0.0; var ay: float64 = 0.0; var az: float64 = 0.0;
+                                if (axis == 0) { ax = 1.0; }
+                                if (axis == 1) { ax = -1.0; }
+                                if (axis == 2) { ay = 1.0; }
+                                if (axis == 3) { ay = -1.0; }
+                                if (axis == 4) { az = 1.0; }
+                                if (axis == 5) { az = -1.0; }
+                                var k = ax * qdx + ay * qdy + az * qdz;
+                                if (k < 0.0) { k = 0.0 - k; }
+                                let o = axis * 6;
+                                let dr = p.energy.Get(o as int32);
+                                let dg = p.energy.Get((o + 1) as int32);
+                                let db = p.energy.Get((o + 2) as int32);
+                                let nr = p.energy.Get((o + 3) as int32);
+                                let ng = p.energy.Get((o + 4) as int32);
+                                let nb = p.energy.Get((o + 5) as int32);
+                                rr = rr + k * (dr + (nr - dr) * t);
+                                gg = gg + k * (dg + (ng - dg) * t);
+                                bb = bb + k * (db + (nb - db) * t);
+                                axis += 1;
+                            }
+                            r = r + w * rr;
+                            g = g + w * gg;
+                            b = b + w * bb;
+                            total = total + w;
+                        }
+                    }
+                }
+                cx += 1;
+            }
+            cy += 1;
+        }
+        cz += 1;
+    }
+    if (total <= 0.000001) { return -1; }
+    return Byte(r / total) * 65536 + Byte(g / total) * 256 + Byte(b / total);
+}
+
+pub fn AutoGiShade(v: AutoGiVolume, x: float64, y: float64, z: float64,
+                   nx: float64, ny: float64, nz: float64, albedo: int64, t: float64) -> int64 {
+    let light = AutoGiSample(v, x, y, z, nx, ny, nz, t);
+    if (light < 0 || !Color(albedo)) { return -1; }
+    let lr = (light / 65536) as float64;
+    let lg = ((light / 256) % 256) as float64;
+    let lb = (light % 256) as float64;
+    return Byte(lr * R(albedo) / 255.0) * 65536
+        + Byte(lg * G(albedo) / 255.0) * 256
+        + Byte(lb * B(albedo) / 255.0);
+}
+
+pub fn AutoGiShadowFactor(v: AutoGiVolume, x: float64, y: float64, z: float64,
+                          nx: float64, ny: float64, nz: float64) -> int64 {
+    if (!v.ok || !v.enabled) { return -1; }
+    if (!Finite(x) || !Finite(y) || !Finite(z) ||
+        !Finite(nx) || !Finite(ny) || !Finite(nz)) { return -1; }
+    if (x < v.min_x - 0.0001 || y < v.min_y - 0.0001 || z < v.min_z - 0.0001 ||
+        x > v.max_x + 0.0001 || y > v.max_y + 0.0001 || z > v.max_z + 0.0001) {
+        return -1;
+    }
+    let nl = Math.Sqrt(nx * nx + ny * ny + nz * nz);
+    var qx = x; var qy = y; var qz = z;
+    if (nl > 0.000001) {
+        qx = x + (nx / nl) * 0.01;
+        qy = y + (ny / nl) * 0.01;
+        qz = z + (nz / nl) * 0.01;
+    }
+    if (!v.shadow_mask) { return 255; }
+    if (RayBlocked(v.tris, qx, qy, qz, v.sun_x, v.sun_y, v.sun_z, 1000.0)) {
+        return 0;
+    }
+    return 255;
+}
+
+pub fn AutoGiReflectionCubemap(v: AutoGiVolume, x: float64, y: float64, z: float64,
+                               t: float64) -> List<int64> {
+    let out: List<int64> = List.New();
+    if (!v.ok || !v.enabled || !v.reflections) { return out; }
+    if (!Finite(x) || !Finite(y) || !Finite(z) || !Finite(t) || t < 0.0 || t > 1.0) {
+        return out;
+    }
+    if (x < v.min_x - 0.0001 || y < v.min_y - 0.0001 || z < v.min_z - 0.0001 ||
+        x > v.max_x + 0.0001 || y > v.max_y + 0.0001 || z > v.max_z + 0.0001) {
+        return out;
+    }
+    out.Push(AutoGiReflection(v, x, y, z, 1.0, 0.0, 0.0, t));
+    out.Push(AutoGiReflection(v, x, y, z, -1.0, 0.0, 0.0, t));
+    out.Push(AutoGiReflection(v, x, y, z, 0.0, 1.0, 0.0, t));
+    out.Push(AutoGiReflection(v, x, y, z, 0.0, -1.0, 0.0, t));
+    out.Push(AutoGiReflection(v, x, y, z, 0.0, 0.0, 1.0, t));
+    out.Push(AutoGiReflection(v, x, y, z, 0.0, 0.0, -1.0, t));
+    return out;
+}
+
+pub fn AutoGiNone() -> AutoGiVolume {
+    return Fail("auto-gi disabled");
+}
+
+pub fn AutoGiVertexShade(v: AutoGiVolume, x: float64, y: float64, z: float64,
+                          nx: float64, ny: float64, nz: float64,
+                          tri_index: int64, t: float64,
+                          cam_x: float64, cam_y: float64, cam_z: float64) -> float64 {
+    if (!v.ok || !v.enabled) { return 0.0; }
+    if (!Finite(x) || !Finite(y) || !Finite(z) ||
+        !Finite(nx) || !Finite(ny) || !Finite(nz) ||
+        !Finite(t) || t < 0.0 || t > 1.0) { return 0.0; }
+    let nl = Math.Sqrt(nx * nx + ny * ny + nz * nz);
+    if (nl <= 0.000001) { return 0.0; }
+    let qnx = nx / nl; let qny = ny / nl; let qnz = nz / nl;
+    var col: int64 = -1;
+    if (v.lightmap.ok && tri_index >= 0 && tri_index < v.lightmap.charts.Len()) {
+        col = AutoGiLightmapSample(v, tri_index, x, y, z, t);
+    }
+    if (col < 0) {
+        col = AutoGiSample(v, x, y, z, qnx, qny, qnz, t);
+    }
+    if (col < 0) { return 0.0; }
+    let lr = (col / 65536) as float64;
+    let lg = ((col / 256) % 256) as float64;
+    let lb = (col % 256) as float64;
+    var lum = (0.2126 * lr + 0.7152 * lg + 0.0722 * lb) / 255.0;
+    if (v.reflections) {
+        let vx = cam_x - x; let vy = cam_y - y; let vz = cam_z - z;
+        let vl = Math.Sqrt(vx * vx + vy * vy + vz * vz);
+        if (vl > 0.000001) {
+            let ux = vx / vl; let uy = vy / vl; let uz = vz / vl;
+            let dot = ux * qnx + uy * qny + uz * qnz;
+            let rx = ux - 2.0 * dot * qnx;
+            let ry = uy - 2.0 * dot * qny;
+            let rz = uz - 2.0 * dot * qnz;
+            let rc = AutoGiReflection(v, x + qnx * 0.01, y + qny * 0.01, z + qnz * 0.01,
+                rx, ry, rz, t);
+            if (rc >= 0) {
+                let rr = (rc / 65536) as float64;
+                let rg = ((rc / 256) % 256) as float64;
+                let rb = (rc % 256) as float64;
+                let rl = (0.2126 * rr + 0.7152 * rg + 0.0722 * rb) / 255.0;
+                lum = lum * 0.85 + rl * 0.15;
+            }
+        }
+    }
+    return Clamp01(lum);
+}
+
+pub fn AutoGiDebugProbe(v: AutoGiVolume, ix: int64, iy: int64, iz: int64) -> string {
+    if (!v.ok || ix < 0 || iy < 0 || iz < 0 || ix >= v.nx || iy >= v.ny || iz >= v.nz) {
+        return "probe(" + IntText(ix) + "," + IntText(iy) + "," + IntText(iz) + ") unavailable";
+    }
+    let p = v.probes.Get(ProbeIndex(v.nx, v.ny, ix, iy, iz));
+    var s = "probe(" + IntText(ix) + "," + IntText(iy) + "," + IntText(iz) + ") valid=";
+    if (p.valid) { s = s + "true"; } else { s = s + "false"; }
+    s = s + " pos=" + ToString(p.x) + "," + ToString(p.y) + "," + ToString(p.z);
+    if (p.valid) {
+        s = s + " day=";
+        var axis: int64 = 0;
+        while (axis < 6) {
+            let o = axis * 6;
+            if (axis > 0) { s = s + "|"; }
+            s = s + ToString(p.energy.Get(o as int32)) + ","
+                + ToString(p.energy.Get((o + 1) as int32)) + ","
+                + ToString(p.energy.Get((o + 2) as int32));
+            axis += 1;
+        }
+        s = s + " night=";
+        axis = 0;
+        while (axis < 6) {
+            let o = axis * 6;
+            if (axis > 0) { s = s + "|"; }
+            s = s + ToString(p.energy.Get((o + 3) as int32)) + ","
+                + ToString(p.energy.Get((o + 4) as int32)) + ","
+                + ToString(p.energy.Get((o + 5) as int32));
+            axis += 1;
+        }
+    }
+    return s;
+}
+
+pub fn AutoGiDebugDump(v: AutoGiVolume, max_probes: int64) -> string {
+    if (!v.ok) { return "auto-gi failed: " + v.error; }
+    var limit = max_probes;
+    if (limit < 0) { limit = 0; }
+    if (limit > 64) { limit = 64; }
+    var s = AutoGiDescribe(v) + "\n"
+        + "bounds=" + ToString(v.min_x) + "," + ToString(v.min_y) + "," + ToString(v.min_z)
+        + ".." + ToString(v.max_x) + "," + ToString(v.max_y) + "," + ToString(v.max_z) + "\n"
+        + "shadow_mask=";
+    if (v.shadow_mask) { s = s + "true"; } else { s = s + "false"; }
+    s = s + " sun=" + ToString(v.sun_x) + "," + ToString(v.sun_y) + "," + ToString(v.sun_z) + "\n"
+        + AutoGiLightmapDescribe(v.lightmap) + "\n";
+    var c: int64 = 0;
+    while (c < v.lightmap.charts.Len()) {
+        let ch = v.lightmap.charts.Get(c as int32);
+        s = s + "chart " + IntText(c) + " tri=" + IntText(ch.tri)
+            + " rect=" + IntText(ch.x) + "," + IntText(ch.y) + "," + IntText(ch.w) + "," + IntText(ch.h) + "\n";
+        c += 1;
+    }
+    var shown: int64 = 0;
+    var iz: int64 = 0;
+    while (iz < v.nz && shown < limit) {
+        var iy: int64 = 0;
+        while (iy < v.ny && shown < limit) {
+            var ix: int64 = 0;
+            while (ix < v.nx && shown < limit) {
+                s = s + AutoGiDebugProbe(v, ix, iy, iz) + "\n";
+                shown += 1;
+                ix += 1;
+            }
+            iy += 1;
+        }
+        iz += 1;
+    }
+    if (shown < v.probes.Len()) {
+        s = s + "probes shown=" + IntText(shown) + "/" + IntText(v.probes.Len()) + "\n";
+    }
+    return s;
+}
+
+pub fn AutoGiDescribe(v: AutoGiVolume) -> string {
+    if (!v.ok) { return "auto-gi failed: " + v.error; }
+    var degraded = "false";
+    if (v.degraded) { degraded = "true"; }
+    var reflections = "false";
+    if (v.reflections) { reflections = "true"; }
+    return "auto-gi probes=" + IntText(v.probes.Len())
+        + " grid=" + IntText(v.nx) + "x" + IntText(v.ny) + "x" + IntText(v.nz)
+        + " bounces=" + IntText(v.bounces)
+        + " triangles=" + IntText(v.triangles)
+        + " spacing=" + ToString(v.spacing)
+        + " degraded=" + degraded
+        + " reflections=" + reflections
+        + " hash=" + IntText(v.hash);
+}
