@@ -38,7 +38,7 @@ pwsh -NoProfile -File tools/templates.ps1 -Action Play -Project $game
 | 项目 | 职责与边界 |
 |---|---|
 | ../wang | 工具链，指定 WANG_EXE 或从同级仓库定位。核心不引入窗口/GPU。 |
-| [wang-gui v0.2.0](https://github.com/neko233-com/wang-gui/tree/v0.2.0) | 独立 Wang 库。编辑器通过 Git 标签和锁文件固定版本，首次使用见[工作区指南](unified-editor.md#启动)。控件、命中、虚拟搜索、纹理缓存、窗口、OpenGL 及事件循环均由 Wang 实现。Windows 系统 ABI 通过 Ptr 调用；无自制 DLL、其他语言 GUI 桥或 WebView。 |
+| [wang-gui](https://github.com/neko233-com/wang-gui) | 独立 Wang 库。编辑器通过 [Git 标签](../editor/wang.toml) 和[锁文件](../editor/wang.lock) 固定版本，首次使用见[工作区指南](unified-editor.md#启动)。控件、命中、虚拟搜索、纹理缓存、窗口、OpenGL 及事件循环均由 Wang 实现。Windows 系统 ABI 通过 Ptr 调用；无自制 DLL、其他语言 GUI 桥或 WebView。 |
 | editor 0.1.0 | Wang 原生 AOT + wang-gui。工程、层级、Scene / Game、检查器、控制台和 Agent 协同，按文件 SHA-256 防覆盖。Scene 是几何预览，不是最终材质。嵌入式游戏支持[暂停、继续和单步](player-transport.md)。 |
 | ../BlackEngine-Hub 0.1.0 | Wang 原生 AOT + wang-gui。发现模板、创建工程、维护最近列表，通过指定路径打开 Editor，不随游戏分发。旧 WPF 工程仅供迁移参考。 |
 | ../Framework233-BlackEngine | 可选的纯 Wang 业务库，提供 Model、Socket、同步、输入、多语言、敏感词等。核心不依赖引擎或 GUI，导入不启动网络。由游戏在 wang.toml 中按需声明。 |

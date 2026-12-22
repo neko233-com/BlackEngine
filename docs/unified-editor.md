@@ -1,10 +1,12 @@
 # BlackEngine 原生编辑器
 
-Windows x64 开发入口位于仓库根目录。引擎和编辑器共用 `packages/`、`assets/`、`tools/`、`scripts/guard.ps1`。编辑器使用 `editor/src/main.wang`。旧版 Win32 工作台仅通过 `sandbox` 启动。
+使用 Apple Silicon Full 包时，直接打开 `bootstrap/macos-arm64/bin/Editor`。安装版已包含 Wang、GUI 和字体，详见[桌面发行](desktop-distribution.md)和 [Agent 局部编辑](../editor/docs/agent-local-edit.md)。
+
+下面的 Windows x64 源码开发入口位于仓库根目录。引擎和编辑器共用 `packages/`、`assets/`、`tools/`、`scripts/guard.ps1`。编辑器使用 `editor/src/main.wang`。旧版 Win32 工作台仅通过 `sandbox` 启动。
 
 ## 启动
 
-使用 pwsh 7.7+、Git for Windows 和兼容的 Wang CLI。首次使用或缺少缓存时，从仓库根目录运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`。该步骤准备 [wang-gui v0.4.0](https://github.com/neko233-com/wang-gui/tree/v0.4.0)，无需另行检出同级仓库。日常构建由 `Get-BeGuiRoot` 在本地核验来源、提交、包版本和文件状态。核验失败时会停止，先检查缓存和锁文件，避免覆盖本地修改。
+使用 pwsh 7.7+、Git for Windows 和同级 `../wang/target/release/wang.exe`。首次使用或缺少缓存时，从仓库根目录运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`。该步骤依据[清单](../editor/wang.toml)与[锁文件](../editor/wang.lock)准备 [wang-gui v0.4.0](https://github.com/neko233-com/wang-gui/tree/v0.4.0)，无需另行检出同级仓库。日常构建由 `Get-BeGuiRoot` 在本地核验来源、提交、包版本和文件状态。核验失败时会停止，先检查缓存和锁文件，避免覆盖本地修改。
 
 以下命令在仓库根目录运行。已有完整工程且已经编译时，可直接用工程绝对路径运行最后一条命令。
 

@@ -2,11 +2,15 @@
 
 [本机草稿恢复](docs/document-history.md) · [文件浏览与选择](docs/browser-scale.md) · [层级导航](docs/hierarchy-bench.md) · [整窗基准](docs/editor-bench.md) · [生产验证差距](../docs/editor-production.md)
 
-首次使用或缺少 GUI 缓存时，在引擎根目录运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`。日常运行 `pwsh -NoProfile -File ./tools/be.ps1 editor build` 编译原生程序。打开工程、主题和布局见[工作区指南](../docs/unified-editor.md)。
+[Apple Silicon Full 包](../docs/desktop-distribution.md)可直接打开 `bootstrap/macos-arm64/bin/Editor`。要让 Agent 检查工程并预览局部修改，见[局部编辑与冲突处理](docs/agent-local-edit.md)。
 
-[无窗口验收](docs/headless.md)：`pwsh -NoProfile -File tools/verify-ui-headless.ps1 -Matrix -Render`，英文三档分辨率。3D 网格的 **Material → Remove** 可移除材质组件；**+ Add Material** 重新添加，详见[操作说明](docs/desktop-review.md#3d-材质)。
+首次从源码构建或 GUI 缓存缺失时，在引擎根目录运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`。日常运行 `pwsh -NoProfile -File ./tools/be.ps1 editor build` 编译原生程序。打开工程、主题和布局见[工作区指南](../docs/unified-editor.md)。
 
-本目录是 BlackEngine 仓库的 Windows x64 原生编辑器。编辑器、窗口及 GPU 调用使用 Wang。本地引擎包位于 `../packages`，GUI 使用锁定的 Git 依赖。
+从源码仓库根目录运行 `pwsh -NoProfile -File ./editor/tests/preview_guard.ps1 -Engine $full`，检查解压后的 Full 包能否拒绝过期预览。`$full` 指向解压根目录。Windows x64 上可运行 `pwsh -NoProfile -File ./editor/tools/verify-ui-headless.ps1` 做 [HD 无窗口回放](docs/headless.md)。仅在改动涉及绘制且回放通过后追加 `-Render`。
+
+3D 网格的 **Material → Remove** 可移除材质组件；**+ Add Material** 重新添加，详见[操作说明](docs/desktop-review.md#3d-材质)。
+
+本目录包含原生编辑器源码。下文覆盖 Windows x64 工作流。编辑器、窗口及 GPU 调用使用 Wang。本地引擎包位于 `../packages`，GUI 使用锁定的 Git 依赖。
 
 **[0.1.0 工作区操作指南](docs/desktop-review.md)** · [Inspector 组件操作](docs/desktop-review.md#inspector-组件操作) · [键盘改键](docs/keyboard.md) · [手柄改键](docs/gamepad.md) · [文件与目录大小](docs/browser.md) · [字体与语言](docs/localization.md) · [业务工具栏示例](examples/Editor/Toolbar.wang) · [诊断日志](docs/journal.md)
 
@@ -28,7 +32,7 @@
 
 **[联机双开调试](docs/desktop-review.md#本机联机双开)**：手动启动 Tools → Start sync server，选择帧同步或状态同步后用 F6 双开。Ctrl+Shift+P 同时暂停两席，Ctrl+Alt+P 单步。两席标题显示确认的 tick；姿态或粒子摘要不一致时暂停检查。需要配套的引擎与联机服务。
 
-使用 pwsh 7.7+ 和兼容的 Wang CLI。[wang.toml](wang.toml) 引用 `wang-gui` 标签 `v0.2.0`，[wang.lock](wang.lock) 固定提交。原生构建、窗口测试与打包通过 `Get-BeGuiRoot` 核验本地缓存，从中读取源码和 `fonts/private` 字体。更新时按[升级流程](../docs/unified-editor.md#升级编辑器-gui-依赖)操作。工程与引擎用绝对路径。引擎依次取 `--engine`、`BLACKENGINE_ROOT`、包含 tools/templates.ps1 的上级目录，不用工程元数据指定的 SDK。打开工程不执行其代码；只有显式触发时才用受信安装中的固定脚本，通过 Win32 CreateProcessW 直接传给 pwsh -NoProfile -File，不执行拼接的 shell 表达式。构建、测试和运行可能执行工程代码，请仅对可信工程操作。未安装编译器、原生工具链或玩家时查控制台，不会回退浏览器。
+使用 pwsh 7.7+ 和当前 Wang Release 编译器。[wang.toml](wang.toml) 声明 `wang-gui` 标签，[wang.lock](wang.lock) 固定提交。原生构建、窗口测试与打包通过 `Get-BeGuiRoot` 核验本地缓存，从中读取源码和 `fonts/private` 字体。更新时按[升级流程](../docs/unified-editor.md#升级编辑器-gui-依赖)操作。工程与引擎用绝对路径。引擎依次取 `--engine`、`BLACKENGINE_ROOT`、包含 tools/templates.ps1 的上级目录，不用工程元数据指定的 SDK。打开工程不执行其代码；只有显式触发时才用受信安装中的固定脚本，通过 Win32 CreateProcessW 直接传给 pwsh -NoProfile -File，不执行拼接的 shell 表达式。构建、测试和运行可能执行工程代码，请仅对可信工程操作。未安装编译器、原生工具链或玩家时查控制台，不会回退浏览器。
 
 ## 工作流
 
