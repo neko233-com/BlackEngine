@@ -2,9 +2,9 @@
 
 BlackEngine 是用 Wang 开发的 2D / 3D 引擎和原生编辑器。引擎、编辑器、制作管理工具、离线模板和共享包在同一仓库维护。
 
-## BlackEngine 0.4.0
+## BlackEngine 0.4.1
 
-[下载 Apple Silicon 桌面 Full 包](https://github.com/neko233-com/BlackEngine/releases/download/v0.4.0/BlackEngine-0.4.0-macos-arm64.zip) · [校验文件](https://github.com/neko233-com/BlackEngine/releases/download/v0.4.0/SHA256SUMS) · [发行页](https://github.com/neko233-com/BlackEngine/releases/tag/v0.4.0)
+[下载 Apple Silicon 桌面 Full 包](https://github.com/neko233-com/BlackEngine/releases/download/v0.4.1/BlackEngine-0.4.1-macos-arm64.zip) · [校验文件](https://github.com/neko233-com/BlackEngine/releases/download/v0.4.1/SHA256SUMS) · [发行页](https://github.com/neko233-com/BlackEngine/releases/tag/v0.4.1)
 
 解压后保留目录结构。原生编辑器位于 `bootstrap/macos-arm64/bin/Editor`，随包附带 Wang、GUI、模型工具、Agent CLI 和下载器。首次创建的 Demo3D 在用户目录中，后续启动复用同一工程。此版使用本地临时签名，未经 Apple 开发者签名或公证，受管设备可能限制启动。Windows 与 Linux 本轮未发布二进制包。
 
@@ -18,7 +18,7 @@ $start = & $be editor startup-check | ConvertFrom-Json
 & $be agent tools
 ```
 
-[编辑已有工程](docs/agent-cli.md)时先定位节点、预览差异，再使用 `--expect` 校验文件版本。[桌面验收记录](docs/desktop-distribution.md)列出离线运行条件、模型检查和未验证的平台。
+[编辑已有工程](docs/agent-cli.md)时先定位节点、预览差异。使用 `--edits` 可在一次保存中更新最多 64 个节点。传入 `--expect` 校验文件版本。[桌面验收记录](docs/desktop-distribution.md)列出离线运行条件、模型检查和未验证的平台。
 
 - [PMX、PMD、VMD 与贴图导入](docs/mmd-models.md) · [可选库目录与锁预览](docs/optional-packages.md) · [Player 模块裁切与热更预检](docs/player-modules.md) · [Unity 6 及以上生态对照](docs/unity-parity.md)
 

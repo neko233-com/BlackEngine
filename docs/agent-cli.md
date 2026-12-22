@@ -48,6 +48,40 @@ if ($trial.changed) {
 }
 ```
 
+### 一次修改多个场景节点
+
+自 0.4.1 起，`editor inspect PROJECT agent` 会返回 `batch`。以下命令只查找和预览。示例使用随包 Demo3D，`$project` 是 `editor startup-check` 返回的工程路径。换工程时请先确认节点名称和 ID。
+
+```powershell
+$be = './tools/be.ps1'
+$project = (& $be editor startup-check | ConvertFrom-Json).project
+$page = & $be editor inspect $project scene --query cube --limit 2 | ConvertFrom-Json -DateKind String
+if ($page.items.Count -ne 2) { throw '当前工程需要两个匹配的节点' }
+$page.items | Select-Object id,name
+$edits = ConvertTo-Json -Compress -InputObject @(
+    @{id=$page.items[1].id; name='右侧 灯'; yaw=12}
+    @{id=$page.items[0].id; name='左侧 灯'}
+)
+$fields = @('scene','--expect',$page.revision,'--edits',$edits)
+$trial = & $be editor preview $project @fields | ConvertFrom-Json -DateKind String
+$trial.items | ConvertTo-Json -Depth 6
+```
+
+确认后使用同一组参数提交。以下命令会修改该场景。
+
+```powershell
+if ($trial.changed) {
+    $saved = & $be editor patch $project @fields | ConvertFrom-Json -DateKind String
+    if ($saved.nextRevision -cne $trial.nextRevision) { throw '重新检查磁盘版本' }
+    & $be editor inspect $project scene --node $page.items[0].id --expect $saved.nextRevision
+}
+```
+
+- `--edits` 仅用于同一场景，接受 1–64 个对象，共计不超过 16,384 个字符。每个对象使用一个未加引号的 64 位非负整数 `id`，以及至少一个字段。一个节点只出现一次。不能同时传 `--node` 或其他编辑字段。
+- `name`、`rgb` 传字符串，`position`、`scale` 传三个数的数组，`yaw`、`actor` 传数值。上下限和材质限制沿用单节点编辑。父节点与子节点的 `actor` 可以在同一批里一起修改。最终层级须合法。
+- `items` 按请求顺序列出 `id`、`changedFields`、`before` 和 `after`。明细只含变动字段。没有变化的项仍保留 ID。预览和批量提交的 `revision` 都是原版本，`nextRevision` 是预计或实际保存的整份场景版本。再次操作用 `nextRevision`。单节点提交仍用 `revision` 返回保存后的版本。
+- 任一项错误时不保存。重复应用相同内容不改写文件。版本不符返回退出码 3，重新查询后再决定怎样合并。场景、单节点及游戏设置检查均可带 `--expect`。该命令不跨文件，也不执行工程脚本。
+
 ### 工程源文件与构建产物
 
 | 入口 | 对应文件与操作 |

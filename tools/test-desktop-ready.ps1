@@ -134,6 +134,26 @@ try {
             $current.revision -cne $settings.revision) {throw 'Installed agent preview changed the project or produced an incorrect diff'}
         $applied=& $be editor patch $first.project game --expect $settings.revision --speed $speed | ConvertFrom-Json
         if ($applied.revision -cne $preview.nextRevision -or $applied.value.speed -ne $speed) {throw 'Installed agent application differs from preview'}
+        # Exercise a local multi-node transaction before setup in the same
+        # disposable starter. No project paths or source scripts cross the wire.
+        $page=& $be editor inspect $first.project scene --query cube --limit 2 | ConvertFrom-Json -DateKind String
+        if ($features.batch.option -cne '--edits' -or $page.items.Count -ne 2) { throw 'Missing scene batch capability or nodes' }
+        $edits=ConvertTo-Json -Compress -InputObject @(
+            @{id=$page.items[1].id;name='右侧 灯';yaw=12}
+            @{id=$page.items[0].id;name='左侧 灯'}
+        )
+        $options=@('scene','--expect',$page.revision,'--edits',$edits)
+        $plan=& $be editor preview $first.project @options | ConvertFrom-Json -DateKind String
+        $scenePath=Join-Path $first.project $page.file
+        if (!$plan.preview -or !$plan.changed -or $plan.items.Count -ne 2 -or
+            $plan.items[0].id -ne $page.items[1].id -or $plan.items[0].after.yaw -ne 12 -or
+            (Get-FileHash -LiteralPath $scenePath).Hash -ne $page.revision) { throw 'Installed scene preview mismatch' }
+        $saved=& $be editor patch $first.project @options | ConvertFrom-Json -DateKind String
+        $node=& $be editor inspect $first.project scene --node $page.items[0].id --expect $plan.nextRevision | ConvertFrom-Json -DateKind String
+        if ($saved.preview -or $saved.nextRevision -cne $plan.nextRevision -or $node.value.name -cne '左侧 灯' -or
+            $node.revision -cne $saved.nextRevision -or (Get-FileHash -LiteralPath $scenePath).Hash -ne $saved.nextRevision) {
+            throw 'Installed scene batch did not match the planned revision'
+        }
         $clock.Restart()
         $ready=& $be setup --offline --jobs 2 | ConvertFrom-Json
         $verified=& $be setup --offline --verify | ConvertFrom-Json
@@ -173,7 +193,7 @@ try {
     $verifiedTree=& $dist -Action Verify -Profile Full -Out $staged | ConvertFrom-Json
     if (!$verifiedTree.ok -or $verifiedTree.sha256 -cne $build.sha256) {throw 'Desktop tree changed during use'}
     [ordered]@{ok=$true;target=$build.target;compiler=$build.compiler;files=$build.files;apps=$build.apps;stageMs=$buildMs;editorTwoStartsMs=$startMs
-        projectReused=$true;agentPreviewApplied=$true;agentRefusals=2;agentTools=$tools.tools.Count;agentPrefabParts=$placed.mapping.Count;agentUndoRedo=$true;relocatable=$true;consumerPath='empty';setupAndVerifyMs=$setupMs;offline=$ready.source;graphics=$diag.context
+        projectReused=$true;agentPreviewApplied=$true;sceneBatchNodes=$saved.items.Count;agentRefusals=2;agentTools=$tools.tools.Count;agentPrefabParts=$placed.mapping.Count;agentUndoRedo=$true;relocatable=$true;consumerPath='empty';setupAndVerifyMs=$setupMs;offline=$ready.source;graphics=$diag.context
         readback=$diag.readback;fetchPeak=$state.Peak;coldMs=$cold;warmMs=$warm;warmRequests=0;model=$stats;unchanged=$true} | ConvertTo-Json -Compress -Depth 4
 } finally {
     foreach ($key in $keys) { [Environment]::SetEnvironmentVariable($key,$before[$key]) }

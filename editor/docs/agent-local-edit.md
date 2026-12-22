@@ -61,7 +61,24 @@ $settings = & $be editor inspect $project game | ConvertFrom-Json
 
 也可直接调用预编译的 `Editor`，将 `editor preview PROJECT scene` 改写成 `--engine ENGINE_ABSOLUTE --project PROJECT_ABSOLUTE --preview scene`，其他字段不变。原生程序对选项或内容错误返回退出码 2，版本冲突返回 3 和 `Revision conflict`。保存冲突或写入失败也返回 3，须重新读取磁盘。pwsh 包装器在子进程失败时抛出异常。发生冲突先重新读取、合并并预览，不要盲目覆盖。
 
+## 整组预览与版本绑定
+
+从 0.4.1 起，在 `inspect game` 和 `inspect scene --node ID` 上也可以指定 `--expect`。无效的旧版本先返回冲突，再由调用方重新定位节点，避免把其他版本的同一 ID 当作当前内容。
+
+`preview scene --edits` 和 `patch scene --edits` 接受一组同场景的节点变更。一次最多 64 个不同 ID，整个 JSON 数组上限 16384 个字符。保持节点 ID 的整数文本。参数、提交方式及返回字段见[多节点示例](../../docs/agent-cli.md#一次修改多个场景节点)。编辑器先解析完整请求再验证最终层级，允许在同一批中调整父子节点的 actor。修改通过一次 `Change` 和 `Save` 写入。内容未变化时跳过写入。批量响应中的 `nextRevision` 用于下一次读取。
+
 ## 本机证据
+
+0.4.1 在 Apple M4 上采用 Release 编译器 `889B115949EF`，批量源操作 4 项和 Agent 处理 6 项均通过严格所有权检查，VM 和 native 的结果一致。从引擎仓库根目录按需任选一项进行无窗口复验。
+
+```powershell
+pwsh -NoProfile -File ./editor/tests/source_project.ps1 -RevisionOnly
+pwsh -NoProfile -File ./editor/tests/source_project.ps1 -SceneBatch
+```
+
+首项检查 6 种版本与节点组合。第二项在临时 Demo3D 的 47 个节点中修改两处，并验证预览摘要、提交、回读、无变化时的文件时间和四个失败请求。两项都不使用已有工程。
+
+### 先前的单节点验证
 
 macOS M4，Wang Release `34E528581AFFD17634AEDD852C0F0611464FC35A9F129D60D2B53010D896DF4C`。在仓根使用以下命令只复测[本模块](../tests/AgentEdit.test.wang)。
 

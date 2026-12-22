@@ -2,6 +2,12 @@
 
 Frozen contract for parallel lanes. **Do not change a signature here without editing this file in the same commit.**
 
+### 0.4.1 · 场景批量编辑
+
+- `Source.SceneEdits(s:string,ids:List<string>,keys:List<string>,values:List<string>)->string` 按三份等长列表处理至多 384 个字段。每个 `(id,key)` 只允许一次。使用原来的编辑值格式。无法生成完整合法候选时返回空串。
+- `AgentEdit.PlanBatch(document:string,edits:string)->Batch` 把场景 JSON 数组转换为上述字段，返回 `text`、`error` 和请求顺序。`Batch.Report(path:string,before:string,preview:bool)->string` 只汇报所选节点的差异。失败时两者都不返回部分结果。
+- `be.agent/1` 增加 `batch`，允许单场景使用 `--edits` 替代 `--node` 与单项字段。批量响应保留原 `revision` 并用 `nextRevision` 表示结果。单节点与设置检查会核对显式传入的 `--expect`。退出码和冲突处理见[Agent 文档](agent-cli.md#一次修改多个场景节点)。
+
 ### 0.4.0 · 发布、编辑和所有权
 
 - `Get-Wang [-WangExe <路径>]` 选择 Release 编译器。`Invoke-BeProcess -EditorShell` 保留 `BlackEngine.EditorExit`，外层脚本用 2 表示参数或数据被拒，3 表示版本冲突。分发和开发入口见[桌面包](desktop-distribution.md)。

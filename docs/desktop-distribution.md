@@ -53,6 +53,12 @@ pwsh -NoProfile -File ./tools/test-desktop-ready.ps1 -Context -Model './Characte
 
 两条命令任选一条，可加 `-WangExe` 指定构建输入。默认验证首次创建和复用 Demo3D、离线准备与校验、运行环境状态、并行拉取和离线复用。加 `-Context` 才创建图形上下文并检查 RGBA8 读回。加 `-Model` 只用预编译 [Model Studio](../examples/ModelStudio/README.md) 检查用户选择的本地模型和贴图，不保存图像。第三方模型不进入发行目录。
 
+### 0.4.1 升级复验
+
+2026-12-22 在 Apple M4 的两个独立解压目录之间升级。先让 0.4.0 在空的受管用户目录创建 Demo3D，修改标题，再让 0.4.1 首次运行。同一工程得到复用。虽然打包时生成的两个新建模板有不同的 `applicationId`，原工程的 `player.settings.json`、场景文件及修改后的标题都被保留。随后按[多节点示例](agent-cli.md#一次修改多个场景节点)修改两处，预览的 `nextRevision`、保存结果与磁盘 SHA-256 一致。
+
+本次 Full 暂存耗时 17,464 ms。空搜索路径下的两次启动检查共 1,109 ms，离线准备与校验共 294 ms。批量变更在准备工具链前通过。两个回环库首次获取耗时 1,142 ms，并发峰值 2。复用耗时 451 ms，新增请求 0 个。解压后验证 124 项。九个预编译应用中只有 Editor 的内容发生变化，模型程序沿用上一版的 HD 验收。版本和缓存状态不同，这些单次记录只说明相应操作已经完成。
+
 ### M4 桌面验收
 
 2026-12-22 在 Apple M4 上构建 `v0.4.0`，目标为 `macos-arm64`。使用[验收脚本](../tools/test-desktop-ready.ps1)和本地 PMX 进行无窗口验收。消费端的 `PATH` 为空，`HOME`、`USERPROFILE` 和私有运行目录均隔离。Release 编译器来自 [Wang 7d7f4a0](https://github.com/neko233-com/wang-mig/commit/7d7f4a07fc5cff40afc58028ca2d2ea3947282f3)，SHA-256 为 `889B115949EF5A4DE608BC3AD17C4F1A638FDF79FE5CF24C976093BC6E6C16BA`。

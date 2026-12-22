@@ -187,6 +187,25 @@ pub fn Option(args:List<string>,name:string)->string{
     while(i+1<args.Len()){if(args.Get(i)==name){return args.Get(i+1);}i+=2;}
     return "";
 }
+fn ApplyEdit(d:Document,text:string,preview:bool){
+    if(preview){
+        // Validate geometry without changing history or acquiring a write lock.
+        let draft=Draft(d.path,text);
+        draft.root=d.root;
+        let valid=Writable(text) && Checked(draft,text);
+        models.Release(draft.geometry);
+        if(!valid){Error("Invalid edit",2);}
+        if(Stale(d)){Error("Revision conflict",3);}
+        return;
+    }
+    if(text==d.text){
+        if(Stale(d)){Error("Revision conflict",3);}
+        return;
+    }
+    if(!Change(d,text)){Error("Invalid edit",2);}
+    if(!Save(d)){Error("Save conflict or write failure",3);}
+}
+
 pub fn Command(p:Project,args:List<string>)->bool{
     let patch=Option(args,"--patch");
     let inspect=Option(args,"--inspect");
@@ -197,6 +216,9 @@ pub fn Command(p:Project,args:List<string>)->bool{
     var pos:int32=0;
     var actions=0;
     var search=false;
+    var expect=false;
+    var batch=false;
+    var node=false;
     while(pos<args.Len()){
         let key=args.Get(pos);
         var prev:int32=0;
@@ -204,6 +226,9 @@ pub fn Command(p:Project,args:List<string>)->bool{
             if(args.Get(prev)==key){Error("Duplicate argument "+key,2);}
             prev+=2;
         }
+        if(key=="--expect"){expect=true;}
+        if(key=="--node"){node=true;}
+        if(key=="--edits"){batch=true;}
         if(key=="--inspect" || key=="--patch" || key=="--preview"){actions+=1;}
         if(key=="--query" || key=="--limit" || key=="--offset"){search=true;}
         if(mode=="" && key!="--project" && key!="--engine" && key!="--smoke"){Error("Unknown argument "+key,2);}
@@ -262,8 +287,13 @@ pub fn Command(p:Project,args:List<string>)->bool{
     if(mode!="game" && mode!="scene"){Error("target: game | scene",2);}
     var d=p.scene;
     if(mode=="game"){d=p.game;}
+    // Honor revision-pinned reads too. An ID may have disappeared or been
+    // reused in a newer document, so compare the revision before resolving it.
+    if((expect || patch!="" || preview!="") && Option(args,"--expect")!=d.revision){
+        Error("Revision conflict",3);
+    }
     let id=Option(args,"--node");
-    if((mode=="game" && id!="") || (mode=="scene" && id!="" && src.Row(d.text,id)=="")){Error("Unknown node id",2);}
+    if(node && (mode!="scene" || !src.NodeId(id) || src.Row(d.text,id)=="")){Error("Unknown node id",2);}
     let fields:List<string> = List.New();
     var i:int32=0;
     while(i<args.Len()){
@@ -276,25 +306,27 @@ pub fn Command(p:Project,args:List<string>)->bool{
         i+=2;
     }
     if(patch!="" || preview!=""){
-        if(Option(args,"--expect")!=d.revision){Error("Revision conflict",3);}
+        if(batch){
+            if(mode!="scene" || node || fields.Len()!=2 || fields.Get(0)!="edits"){
+                Error("--edits requires a scene and cannot be combined with --node or other fields",2);
+            }
+            let plan=agent.PlanBatch(d.text,fields.Get(1));
+            if(plan.error!=""){Error(plan.error,2);}
+            let report=plan.Report(d.path,d.text,preview!="");
+            if(report==""){Error("Could not describe the selected node changes",2);}
+            ApplyEdit(d,plan.text,preview!="");
+            Io.Println(report);
+            return true;
+        }
         var devices="";
         if(mode=="game" && Option(args,"--device")!=""){devices=Read("assets/devices.json");}
         let edit=agent.Plan(mode,d.text,id,fields,devices);
         if(edit.error!=""){Error(edit.error,2);}
+        ApplyEdit(d,edit.text,preview!="");
         if(preview!=""){
-            // Validate the same source and geometry as Save, without changing
-            // the open document, adding history or acquiring a write lock.
-            let draft=Draft(d.path,edit.text);
-            draft.root=d.root;
-            let valid=Writable(edit.text) && Checked(draft,edit.text);
-            models.Release(draft.geometry);
-            if(!valid){Error("Invalid edit",2);}
-            if(Stale(d)){Error("Revision conflict",3);}
             Io.Println(edit.Preview(d.path,d.text,id));
             return true;
         }
-        if(!Change(d,edit.text)){Error("Invalid edit",2);}
-        if(!Save(d)){Error("Save conflict or write failure",3);}
     }
     var s=d.text;
     if(id!=""){s=src.Row(s,id);}

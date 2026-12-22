@@ -1,5 +1,10 @@
 # BlackEngine PLAN（2026-12-11）
 
+## 0.4.1 场景编辑
+
+- [x] [批量预览与提交](docs/agent-cli.md#一次修改多个场景节点)支持 64 个节点。先验证完整候选并保留局部变换和未编辑源字段。单节点和设置读取均核对显式版本。
+- [x] 在真实原生入口验证 6 组读取与 47 节点场景的双节点操作，完成[旧工程升级](docs/desktop-distribution.md#041-升级复验)。Windows 与 Linux 原生二进制仍待所在宿主验收。
+
 ## 0.4.0 桌面交付
 
 - [x] 在 macOS arm64 验证[九应用 Full 包](docs/desktop-distribution.md#m4-桌面验收)。清洁源码产出的 Editor 和 AgentCli 与 ZIP 内程序逐字节一致。随包编译器对应 [Wang 7d7f4a0](https://github.com/neko233-com/wang-mig/commit/7d7f4a07fc5cff40afc58028ca2d2ea3947282f3)。
