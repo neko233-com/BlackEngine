@@ -1,0 +1,244 @@
+// Desktop compatibility GL. All operations use the owning current context.
+// The caller draws a complete, unoccluded face between Begin and End.
+import "DesktopGL.wang" as desktop;
+import "../core/Bmath.wang" as bm;
+@Version("1")
+
+let CubeMap:int64=0x8513;
+let CubeBinding:int64=0x8514;
+let PositiveX:int64=0x8515;
+let Texture0:int64=0x84c0;
+let ActiveTexture:int64=0x84e0;
+let Framebuffer:int64=0x8d40;
+
+// GL cube lookup convention. UV (0,0) is the bottom left FBO corner.
+pub fn Source()->string {
+    return r#"
+vec3 CubeDirection(float face,vec2 uv) {
+    vec2 q=uv*2.-1.;
+    if(face<.5) return normalize(vec3( 1.,-q.y,-q.x));
+    if(face<1.5)return normalize(vec3(-1.,-q.y, q.x));
+    if(face<2.5)return normalize(vec3( q.x, 1., q.y));
+    if(face<3.5)return normalize(vec3( q.x,-1.,-q.y));
+    if(face<4.5)return normalize(vec3( q.x,-q.y, 1.));
+    return normalize(vec3(-q.x,-q.y,-1.));
+}
+"#;
+}
+
+pub fn Direction(face:int32,u:float64,v:float64)->bm.Vec3 {
+    Assert(face>=0 && face<6);
+    let x=u*2.0-1.0;
+    let y=v*2.0-1.0;
+    if (face==0) { return bm.V3Norm(bm.V3(1.0,-y,-x)); }
+    if (face==1) { return bm.V3Norm(bm.V3(-1.0,-y,x)); }
+    if (face==2) { return bm.V3Norm(bm.V3(x,1.0,y)); }
+    if (face==3) { return bm.V3Norm(bm.V3(x,-1.0,-y)); }
+    if (face==4) { return bm.V3Norm(bm.V3(x,-y,1.0)); }
+    return bm.V3Norm(bm.V3(-x,-y,-1.0));
+}
+
+pub fn BytesFor(size:int32)->int64 {
+    if (size<=0 || size>16384) { return 0; }
+    return (size as int64)*(size as int64)*48;
+}
+
+fn Required(name:string)->ptr {
+    let p=desktop.Proc(name);
+    if (Ptr.IsNull(p)) { Panic("SkyboxGL unavailable: "+name); }
+    return p;
+}
+
+fn Target(name:string)->ptr {
+    let p=desktop.Proc(name+"EXT");
+    if (!Ptr.IsNull(p)) { return p; }
+    return Required(name);
+}
+
+pub class Cube {
+    size:int32; texture:int64; target:int64;
+    active:int32; written:List<bool>; complete:int32;
+    priorDraw:int64; priorRead:int64; split:bool;
+    unit:int64; limit:int64; priorUnit:int64; priorTexture:int64;
+    scratch:ptr; get:ptr; error:ptr; viewport:ptr;
+    bindTarget:ptr; attach:ptr; status:ptr; deleteTarget:ptr;
+    select:ptr; bindTexture:ptr; sampler:ptr; deleteTexture:ptr;
+
+    fn Get(key:int64)->int64 {
+        Ptr.CallVoid(self.get,key,self.scratch);
+        return Ptr.LoadI32(self.scratch);
+    }
+
+    fn Check(stage:string) {
+        let code=Ptr.CallI32(self.error);
+        if (code!=0) { Panic("SkyboxGL "+stage+" GL error "+ToString(code)); }
+    }
+
+    fn RestoreTarget() {
+        Ptr.CallVoid(self.bindTarget,Framebuffer,self.priorDraw);
+        if (self.split && self.priorRead!=self.priorDraw) {
+            Ptr.CallVoid(self.bindTarget,0x8ca8,self.priorRead);
+        }
+        let v=Ptr.Add(self.scratch,4);
+        Ptr.CallVoid(self.viewport,Ptr.LoadI32(v),Ptr.LoadI32(Ptr.Add(v,4)),
+            Ptr.LoadI32(Ptr.Add(v,8)),Ptr.LoadI32(Ptr.Add(v,12)));
+        self.active= -1;
+    }
+
+    pub fn Begin(face:int32) {
+        if (self.texture==0 || self.active>=0 || self.unit>=0 || face<0 || face>=6) {
+            Panic("SkyboxGL invalid face or busy cube");
+        }
+        self.Check("before face");
+        self.priorDraw=self.Get(0x8ca6);
+        if (self.split) { self.priorRead=self.Get(0x8caa); }
+        Ptr.CallVoid(self.get,0x0ba2,Ptr.Add(self.scratch,4));
+        self.Check("save framebuffer and viewport");
+        Ptr.CallVoid(self.bindTarget,Framebuffer,self.target);
+        let bound=Ptr.CallI32(self.error);
+        if (bound!=0) {
+            self.RestoreTarget();
+            Panic("SkyboxGL bind framebuffer GL error "+ToString(bound));
+        }
+        Ptr.CallVoid(self.attach,Framebuffer,0x8ce0,PositiveX+face,self.texture,0);
+        let state=Ptr.CallI32(self.status,Framebuffer);
+        Ptr.CallVoid(self.viewport,0,0,self.size,self.size);
+        let code=Ptr.CallI32(self.error);
+        if (state!=0x8cd5 || code!=0) {
+            self.RestoreTarget();
+            Panic("SkyboxGL face "+ToString(face)+" status "+ToString(state)+" GL error "+ToString(code));
+        }
+        self.active=face;
+    }
+
+    pub fn End() {
+        let face=self.active;
+        if (face<0) { Panic("SkyboxGL End without Begin"); }
+        self.RestoreTarget();
+        self.Check("render face");
+        if (!self.written.Get(face)) {
+            self.written.Set(face,true);
+            self.complete+=1;
+        }
+    }
+
+    fn RestoreTexture() {
+        Ptr.CallVoid(self.select,Texture0+self.unit);
+        Ptr.CallVoid(self.bindTexture,CubeMap,self.priorTexture);
+        Ptr.CallVoid(self.select,self.priorUnit);
+        self.unit= -1;
+    }
+
+    // unit is a zero-based sampler index. The shader is already current.
+    pub fn Bind(unit:int32,location:int64) {
+        if (self.texture==0 || self.complete!=6 || self.active>=0 || self.unit>=0 ||
+            unit<0 || unit>=self.limit || location<0) { Panic("SkyboxGL invalid sampler or incomplete cube"); }
+        self.Check("before sampling");
+        self.priorUnit=self.Get(ActiveTexture);
+        self.unit=unit as int64;
+        Ptr.CallVoid(self.select,Texture0+self.unit);
+        self.priorTexture=self.Get(CubeBinding);
+        Ptr.CallVoid(self.bindTexture,CubeMap,self.texture);
+        Ptr.CallVoid(self.sampler,location,self.unit);
+        Ptr.CallVoid(self.select,self.priorUnit);
+        let code=Ptr.CallI32(self.error);
+        if (code!=0) {
+            self.RestoreTexture();
+            Panic("SkyboxGL sampler GL error "+ToString(code));
+        }
+    }
+
+    pub fn Unbind() {
+        if (self.unit<0) { Panic("SkyboxGL Unbind without Bind"); }
+        self.RestoreTexture();
+        self.Check("sample cube");
+    }
+
+    pub fn Dispose() {
+        if (Ptr.IsNull(self.scratch)) { return; }
+        if (self.active>=0) { self.RestoreTarget(); }
+        if (self.unit>=0) { self.RestoreTexture(); }
+        if (self.target!=0) {
+            Ptr.StoreI32(self.scratch,self.target);
+            Ptr.CallVoid(self.deleteTarget,1,self.scratch);
+            self.target=0;
+        }
+        if (self.texture!=0) {
+            Ptr.StoreI32(self.scratch,self.texture);
+            Ptr.CallVoid(self.deleteTexture,1,self.scratch);
+            self.texture=0;
+        }
+        Ptr.Free(self.scratch);
+        self.scratch=Ptr.Null();
+        self.Check("release");
+    }
+}
+
+pub fn New(size:int32)->Cube {
+    if (BytesFor(size)==0) { Panic("SkyboxGL invalid face size"); }
+    let strings=Required("glGetString");
+    let version=Ptr.CallPtr(strings,0x1f02);
+    if (Ptr.IsNull(version)) { Panic("SkyboxGL requires a current desktop GL context"); }
+    var split=Ptr.LoadU8(version)>=51;
+    if (!split) {
+        let extensions=Ptr.CallPtr(strings,0x1f03);
+        if (!Ptr.IsNull(extensions)) {
+            let flags=Ptr.ReadCstr(extensions);
+            split=flags.Contains("GL_EXT_framebuffer_blit") || flags.Contains("GL_ARB_framebuffer_object");
+        }
+    }
+    let genTexture=Required("glGenTextures");
+    let genTarget=Target("glGenFramebuffers");
+    let parameter=Required("glTexParameteri");
+    let image=Required("glTexImage2D");
+    let buffer=Required("glBindBuffer");
+    let cube=new Cube{size:size,texture:0,target:0,active:-1,written:List.New(),complete:0,
+        priorDraw:0,priorRead:0,split:split,unit:-1,limit:0,priorUnit:0,priorTexture:0,
+        scratch:Ptr.Null(),get:Required("glGetIntegerv"),error:Required("glGetError"),viewport:Required("glViewport"),
+        bindTarget:Target("glBindFramebuffer"),attach:Target("glFramebufferTexture2D"),
+        status:Target("glCheckFramebufferStatus"),deleteTarget:Target("glDeleteFramebuffers"),
+        select:Required("glActiveTexture"),bindTexture:Required("glBindTexture"),
+        sampler:Required("glUniform1i"),deleteTexture:Required("glDeleteTextures")};
+    cube.Check("before allocation");
+    cube.scratch=Ptr.Alloc(20);
+    if (Ptr.IsNull(cube.scratch)) { Panic("SkyboxGL allocation failed"); }
+    let max=cube.Get(0x851c);
+    cube.limit=cube.Get(0x8b4d);
+    let old=cube.Get(CubeBinding);
+    let unpack=cube.Get(0x88ef);
+    if (size>max || cube.limit<1 || Ptr.CallI32(cube.error)!=0) {
+        cube.Dispose();
+        Panic("SkyboxGL unsupported cube dimensions or texture units");
+    }
+    Ptr.StoreI32(cube.scratch,0);
+    Ptr.CallVoid(genTexture,1,cube.scratch);
+    cube.texture=Ptr.LoadI32(cube.scratch);
+    Ptr.StoreI32(cube.scratch,0);
+    Ptr.CallVoid(genTarget,1,cube.scratch);
+    cube.target=Ptr.LoadI32(cube.scratch);
+    if (cube.texture==0 || cube.target==0 || Ptr.CallI32(cube.error)!=0) {
+        cube.Dispose();
+        Panic("SkyboxGL object allocation failed");
+    }
+    if (unpack!=0) { Ptr.CallVoid(buffer,0x88ec,0); }
+    Ptr.CallVoid(cube.bindTexture,CubeMap,cube.texture);
+    Ptr.CallVoid(parameter,CubeMap,0x2800,0x2601);
+    Ptr.CallVoid(parameter,CubeMap,0x2801,0x2601);
+    Ptr.CallVoid(parameter,CubeMap,0x2802,0x812f);
+    Ptr.CallVoid(parameter,CubeMap,0x2803,0x812f);
+    Ptr.CallVoid(parameter,CubeMap,0x8072,0x812f);
+    var face:int32=0;
+    while (face<6) {
+        Ptr.CallVoid(image,PositiveX+face,0,0x881a,size,size,0,0x1908,0x1406,Ptr.Null());
+        cube.written.Push(false);
+        face+=1;
+    }
+    Ptr.CallVoid(cube.bindTexture,CubeMap,old);
+    if (unpack!=0) { Ptr.CallVoid(buffer,0x88ec,unpack); }
+    let code=Ptr.CallI32(cube.error);
+    if (code!=0) {
+        cube.Dispose();
+        Panic("SkyboxGL allocate RGBA16F GL error "+ToString(code));
+    }
+    return cube;
+}

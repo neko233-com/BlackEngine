@@ -1,0 +1,150 @@
+import gui;
+import os;
+import "Crowd.wang" as crowd;
+import "CrowdView.wang" as renderer;
+import "Arena.wang" as arena;
+import "Impact.wang" as impact;
+import "Capture.wang" as capture;
+import "FrameStats.wang" as stats;
+import "../../HandCanvas/PointerEvents.wang" as window;
+import "../../../templates/sources/demo3d/src/Wmath.wang" as wm;
+@Version("1")
+
+fn Read(v:gui.Ui,name:string,save:bool)->bytes{
+    gui.clip(v,0,0,0,0);
+    capture.RequireBackBuffer(v);
+    let data=capture.Read(v.width,v.height,name,save);
+    Assert(Ptr.CallI32(gui.gl_proc("glGetError"))==0);
+    return data;
+}
+
+// Compare disjoint torso regions to the stage without actors. A visible
+// formation requires every cell to contain a real contribution.
+fn Visibility(f:crowd.Formation,base:bytes,image:bytes){
+    let vp=crowd.Projection();
+    var i:int32=0;
+    var smallest:int32=2000;
+    while(i<f.plan.count){
+        let centre=wm.Mat4Point(vp,wm.V3(f.placement.Get(i*4),0.238,f.placement.Get(i*4+1)));
+        let x=(1.0+centre.x/centre.w)*960.0;
+        let y=(1.0-centre.y/centre.w)*540.0;
+        let cx=x as int32; let cy=y as int32;
+        Assert(cx>18 && cx<1902 && cy>18 && cy<1062);
+        var n:int32=0;
+        var j:int32= -17;
+        while(j<=17){
+            var k:int32= -17;
+            while(k<=17){
+                let at=((cy+j)*1920+cx+k)*4;
+                var c:int32=0;
+                while(c<3){
+                    let delta=(base[at+c] as int32)-(image[at+c] as int32);
+                    if(delta>18 || delta< -18){n+=1;break;}
+                    c+=1;
+                }
+                k+=1;
+            }
+            j+=1;
+        }
+        if(n<smallest){smallest=n;}
+        i+=1;
+    }
+    Io.Println("torsoRegions={i} minimumChangedPixels={smallest}");
+    Assert(smallest>=32);
+}
+
+fn CheckPixels(base:bytes,batched:bytes){
+    Assert(base.Len()==batched.Len());
+    var i:int32=0;
+    var different:int32=0;
+    while(i<base.Len()){
+        if(base[i]!=batched[i] || base[i+1]!=batched[i+1] || base[i+2]!=batched[i+2]){different+=1;}
+        i+=4;
+    }
+    Io.Println("pixelMismatch={different}");
+    Assert(different==0);
+}
+
+fn Measure(v:gui.Ui,a:arena.View,post:impact.Pass,f:crowd.Formation,d:renderer.Draw,shared:bool){
+    let frames:List<int64> = List.New();
+    let cpu:List<int64> = List.New();
+    let wait:List<int64> = List.New();
+    var label="individual";
+    if(shared){label="grouped";}
+    var i:int64=0;
+    var previous=gui.micros();
+    while(i<72){
+        gui.poll(v);
+        Assert(!v.close && v.width==1920 && v.height==1080);
+        let t=gui.micros();
+        d.Frame(v,a,post,f,i,shared,true);
+        let end=gui.micros();
+        gui.present(v);
+        let now=gui.micros();
+        if(i>=12){
+            frames.Push(now-previous); cpu.Push(end-t); wait.Push(now-end);
+        }
+        previous=now;
+        i+=1;
+    }
+    stats.Report(frames,label+"-frame");
+    stats.Report(cpu,label+"-submit");
+    stats.Report(wait,label+"-present-cpu");
+    // Separate bounded diagnostic. Includes CPU recording and driver work,
+    // never a GPU-only timestamp. Keep synchronization out of the tape.
+    let finish=gui.gl_proc("glFinish");
+    Assert(!Ptr.IsNull(finish));
+    let drained:List<int64> = List.New();
+    Ptr.CallVoid(finish);
+    i=0;
+    while(i<8){
+        gui.poll(v);
+        let t=gui.micros();
+        d.Frame(v,a,post,f,i+12,shared,true);
+        Ptr.CallVoid(finish);
+        drained.Push(gui.micros()-t);
+        gui.present(v);
+        i+=1;
+    }
+    stats.Report(drained,label+"-submit-plus-finish");
+    Assert(Ptr.CallI32(gui.gl_proc("glGetError"))==0);
+}
+
+fn main(){
+    let args=Os.Args();
+    Assert(args.Len()==1);
+    let f=crowd.New(Sys.FsReadByteBuf("assets/Warrior.glb"));
+    let v=gui.window("ChronoArena   /   240",1920,1080);
+    gui.poll(v);
+    if(v.width!=1920 || v.height!=1080){ window.RequestContentSize(v,1920,1080);gui.poll(v); }
+    Assert(v.width==1920 && v.height==1080);
+    Io.Println("renderer={v.host.renderer} size={v.width}x{v.height}");
+    let a=arena.New(v);
+    arena.SetProjection(a,crowd.Projection());
+    let post=impact.New(v);
+    let d=renderer.New(f);
+    if(args.Get(0)=="proof"){
+        d.Frame(v,a,post,f,17,false,false);
+        let empty=Read(v,"crowd-empty",false);
+        d.Frame(v,a,post,f,17,false,true);
+        let base=Read(v,"crowd-individual",false);
+        d.Frame(v,a,post,f,17,true,true);
+        let image=Read(v,"crowd-240",true);
+        gui.present(v);
+        Visibility(f,empty,image);
+        CheckPixels(base,image);
+        Measure(v,a,post,f,d,false);
+        Measure(v,a,post,f,d,true);
+    }else{
+        Assert(args.Get(0)=="play");
+        let start=gui.micros();
+        while(!v.close && gui.micros()-start<600000000){
+            gui.poll(v);
+            if(v.close){break;}
+            d.Frame(v,a,post,f,(gui.micros()-start)*60/1000000,true,true);
+            gui.present(v);
+        }
+    }
+    d.Dispose(v); impact.Release(v,post); arena.Release(v,a);
+    gui.shutdown(v);
+}

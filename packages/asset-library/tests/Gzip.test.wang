@@ -1,0 +1,169 @@
+import "../src/Gzip.wang" as gzip;
+import binary;
+import checksum;
+
+@Version("1")
+
+fn Member(body: List<int32>, crc: int64, size: int32) -> bytes {
+    let data = Bytes.New(body.Len()+18);
+    data[0] = 31; data[1] = 139; data[2] = 8; data[9] = 255;
+    var i: int32 = 0;
+    while (i < body.Len()) { data[i+10] = body.Get(i); i += 1; }
+    binary.write_le(data,i+10,4,crc);
+    binary.write_le(data,i+14,4,size);
+    return data;
+}
+
+fn Hello() -> bytes {
+    // Stored block with independent CRC32("hello world") = 0x0d4a1185.
+    return Member([1,11,0,244,255,104,101,108,108,111,32,119,111,114,108,100],222957957,11);
+}
+
+fn Reject(data: bytes, limit: int32, expected: string) {
+    let result = gzip.Decode(data,limit);
+    Assert(!result.ok && result.data.Len()==0 && result.error!="");
+    if (expected != "") { AssertEq(result.error,expected); }
+}
+
+// Fixed codes from core/Deflate.ZlibCompress. Every stream starts with one
+// literal period followed by a single match. The independent byte pattern
+// catches copying stale or phase-shifted data at overlap boundaries.
+fn Period(back: int32, length: int32, hex: string) {
+    let input=Crypto.HexDecodeBytes(hex);
+    let count=back+length;
+    let decoded=gzip.DecodeZlib(input,0,input.Len(),count);
+    Assert(decoded.ok && decoded.data.Len()==count);
+    var i: int32=0;
+    while (i<count) {
+        AssertEq(decoded.data[i] as int32,(i%back)*11+5);
+        i+=1;
+    }
+}
+
+@Test
+fn OverlapPacketPhaseAndTail() {
+    Period(1,15,"789c6345030002b80051");
+    Period(1,16,"789c63450700030e0056");
+    Period(1,31,"789c632500000a7000a1");
+    Period(1,32,"789c632504000b1600a6");
+    Period(2,17,"789c6315c0800007a700c3");
+    Period(3,31,"789c63159026800024550216");
+    Period(5,47,"789c6315905633249100008d07055c");
+    Period(7,35,"789c6315905633b471278202007efc063d");
+    Period(9,258,"789c6315905633b4710f8a1d65000075d432b9");
+    Period(15,30,"789c6315905633b4710f8acd28aeeb9c321f3f170027aa0e6b");
+    Period(15,31,"789c6315905633b4710f8acd28aeeb9c329f001700361a0e70");
+    Period(15,32,"789c6315905633b4710f8acd28aeeb9c329f101700449a0e80");
+    Period(16,16,"789c6315905633b4710f8acd28aeeb9c327f153a1f0097600af1");
+    Period(16,33,"789c6315905633b4710f8acd28aeeb9c327f15413e0076cd106e");
+    Period(17,73,"789c6315905633b4710f8acd28aeeb9c327fd556aa09000074541f69");
+}
+
+@Test
+fn PacketLimitAndAdler() {
+    let data=Crypto.HexDecodeBytes("789c6315905633b4710f8a1d65000075d432b9");
+    let tooSmall=gzip.DecodeZlib(data,0,data.Len(),266);
+    Assert(!tooSmall.ok && tooSmall.data.Len()==0 && tooSmall.error=="size_mismatch");
+    let tooLarge=gzip.DecodeZlib(data,0,data.Len(),268);
+    Assert(!tooLarge.ok && tooLarge.data.Len()==0 && tooLarge.error=="size_mismatch");
+    data[data.Len()-1]=0;
+    let damaged=gzip.DecodeZlib(data,0,data.Len(),267);
+    Assert(!damaged.ok && damaged.data.Len()==0 && damaged.error=="adler_mismatch");
+}
+
+@Test
+fn StoredEmptyAndOptionalHeader() {
+    let empty = gzip.Decode(Member([3,0],0,0),0);
+    Assert(empty.ok && empty.data.Len()==0);
+    let src = Hello();
+    let result = gzip.Decode(src,11);
+    Assert(result.ok && result.error=="");
+    AssertEq(Bytes.SnapshotUtf8Window(result.data,0,11),"hello world");
+    let tagged = Bytes.New(src.Len()+10);
+    binary.copy(tagged,0,src,0,10);
+    tagged[3] = 31;
+    tagged[10] = 2; tagged[12] = 78; tagged[13] = 0;
+    tagged[14] = 97; tagged[16] = 98;
+    let crc = checksum.new_crc32();
+    crc.write_window(tagged,0,18);
+    binary.write_le(tagged,18,2,crc.sum()%65536);
+    binary.copy(tagged,20,src,10,src.Len()-10);
+    let withHeader = gzip.Decode(tagged,11);
+    Assert(withHeader.ok);
+    AssertEq(Bytes.SnapshotUtf8Window(withHeader.data,0,11),"hello world");
+    tagged[16] = 99;
+    Reject(tagged,11,"gzip_header_crc");
+    tagged[11] = 255;
+    Reject(tagged,11,"gzip_extra");
+}
+
+@Test
+fn FixedWithLengthAndDistanceExtras() {
+    // RFC 1951 payload from core/Deflate.ZlibCompress, stripped of RFC 1950.
+    let data = Member([115,44,46,78,45,41,214,15,78,78,205,75,45,214,247,77,
+        44,73,45,202,76,204,41,214,119,202,41,77,13,201,204,73,213,43,200,75,
+        87,160,154,34,0],3996013747,110);
+    let result = gzip.Decode(data,110);
+    Assert(result.ok);
+    let path = "Assets/Scenes/Materials/BlueTile.png";
+    AssertEq(Bytes.SnapshotUtf8Window(result.data,0,110),path+" "+path+" "+path);
+}
+
+@Test
+fn DynamicOverlappingMatchAndBlockBoundary() {
+    // Alphabet {18:1,1:2,2:2}, literal lengths {65:1,256:2,285:2},
+    // distance {0:1}. Literal A, then copy 258 bytes at distance one.
+    let src = Member([237,192,129,0,0,0,0,128,32,182,252,165,22,57,11],1340387007,259);
+    let result = gzip.Decode(src,259);
+    Assert(result.ok && result.data.Len()==259);
+    var i: int32 = 0;
+    while (i<259) { AssertEq(result.data[i],65); i += 1; }
+    // Non-final stored block followed by a fixed EOB.
+    let mixed = Member([0,1,0,254,255,65,3,0],3554254475,1);
+    let single = gzip.Decode(mixed,1);
+    Assert(single.ok && single.data[0]==65);
+    src[12] = 0;
+    Reject(src,259,"dynamic_tree");
+}
+
+@Test
+fn RejectInvalidHeadersTrailersAndAdditionalMembers() {
+    let src = Hello();
+    let pair = Bytes.New(src.Len()*2);
+    binary.copy(pair,0,src,0,src.Len());
+    binary.copy(pair,src.Len(),src,0,src.Len());
+    Reject(pair,1024,"trailing_deflate");
+    var n: int32 = 0;
+    while (n < src.Len()) {
+        let prefix = Bytes.New(n);
+        binary.copy(prefix,0,src,0,n);
+        Reject(prefix,1024,"");
+        n += 1;
+    }
+    src[3] = 32; Reject(src,11,"gzip_flags");
+    src[3] = 0;
+    src[10] = 7; Reject(src,11,"reserved_block");
+    src[10] = 1;
+    src[13] = 0; Reject(src,11,"stored_length");
+    src[13] = 244;
+    src[src.Len()-8] = 0; Reject(src,11,"crc_mismatch");
+    src[src.Len()-4] = 10; Reject(src,11,"size_mismatch");
+    src[src.Len()-4] = 12; Reject(src,12,"size_mismatch");
+    Reject(Member([3,2,0],0,3),3,"invalid_distance");
+}
+
+@Test
+fn EnforceLimitsBeforeReturningData() {
+    Reject(Hello(),-1,"invalid_limit");
+    Reject(Hello(),10,"output_limit");
+    Reject(Member([3,0],0,gzip.MaxOutput+1),2147483647,"output_limit");
+    Reject(Member([3,0],0,gzip.MaxOutput),gzip.MaxOutput,"size_mismatch");
+    let body: List<int32> = List.New();
+    var i: int32 = 0;
+    while (i < 100) {
+        if (i == 99) { body.Push(1); } else { body.Push(0); }
+        body.Push(0); body.Push(0); body.Push(255); body.Push(255);
+        i += 1;
+    }
+    Reject(Member(body,0,0),0,"work_limit");
+}

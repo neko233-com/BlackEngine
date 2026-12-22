@@ -1,0 +1,86 @@
+// Decode only bounded embedded image payloads. No path resolution, files
+// or graphics context required. Pixels follow the glTF top-left UV origin.
+import "../../packages/wang-gltf/src/SkinnedAsset.wang" as glb;
+import "../core/SkinPng.wang" as png;
+@Version("1")
+
+pub class Set {
+    ok:bool; error:string; source:string;
+    images:List<png.Image>; pixels:int32;
+}
+
+fn Failure(error:string)->Set {
+    return new Set {ok:false,error:error,source:"",images:List.New(),pixels:0};
+}
+
+pub fn Decode(a:glb.Asset)->Set {
+    return DecodeBudget(a,16777216);
+}
+
+// The cursor owns one grow-only pixel buffer. Use a fresh cursor to
+// retry. Each sampler is charged, including shared PNGs.
+pub class Cursor {
+    source:string; count:int32; limit:int32;
+    index:int32; pixels:int32; peakBytes:int64; error:string;
+    decoder:png.Decoder;
+
+    pub fn Done()->bool { return self.error=="" && self.index==self.count; }
+
+    // Consume width*height*4 bytes before the next call. A smaller plane
+    // may leave unused capacity past the last pixel.
+    pub fn Read(a:glb.Asset)->png.Image {
+        return self.Next(a,self.decoder);
+    }
+
+    fn Next(a:glb.Asset,decoder:png.Decoder)->png.Image {
+        if (self.error=="") {
+            if (!a.ok || a.fingerprint!=self.source || a.textures.Len()!=self.count) {
+                self.error="stale skin texture stream";
+            } else if (self.index>=self.count) {
+                self.error="texture stream exhausted";
+            } else {
+                let slot=self.index;
+                let img=decoder.Decode(a.textures.Get(slot).data,self.limit-self.pixels);
+                if (img.ok) {
+                    self.pixels+=img.width*img.height;
+                    self.peakBytes=Math.Imax(self.peakBytes,img.data.Len() as int64);
+                    self.index+=1;
+                    return img;
+                }
+                self.error="texture {slot} "+img.error;
+            }
+        }
+        return new png.Image{ok:false,error:self.error,width:0,height:0,data:Bytes.New(0)};
+    }
+}
+
+pub fn Open(a:glb.Asset,pixels:int32)->Cursor {
+    var reason="";
+    if (!a.ok) { reason="invalid skinned asset"; }
+    else if (pixels<1 || pixels>83886080) { reason="skin texture budget outside 1..83886080 pixels"; }
+    return new Cursor{source:a.fingerprint,count:a.textures.Len(),limit:pixels,index:0,
+        pixels:0,peakBytes:0,error:reason,decoder:png.NewDecoder()};
+}
+
+// Fully inflate and check each image, including CRC, Adler and filters.
+pub fn Inspect(a:glb.Asset,pixels:int32)->Cursor {
+    let stream=Open(a,pixels);
+    while (stream.error=="" && !stream.Done()) {
+        if (!stream.Read(a).ok) { break; }
+    }
+    return stream;
+}
+
+// Independent images are still provided for tools that retain CPU pixels.
+pub fn DecodeBudget(a:glb.Asset,pixels:int32)->Set {
+    let stream=Open(a,pixels);
+    let set=Failure("");
+    while (stream.error=="" && !stream.Done()) {
+        let img=stream.Next(a,png.NewDecoder());
+        if (!img.ok) { return Failure(stream.error); }
+        set.images.Push(img);
+    }
+    if (!stream.Done()) { return Failure(stream.error); }
+    set.ok=true; set.source=a.fingerprint; set.pixels=stream.pixels;
+    return set;
+}

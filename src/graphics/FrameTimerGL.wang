@@ -1,0 +1,301 @@
+// Desktop GL_TIME_ELAPSED with a bounded FIFO. Measure disjoint *sections*
+// in one context. Do not put another timer query inside a measured section.
+// Poll reads the oldest available interval; the unit is GPU nanoseconds.
+// Finish is an explicit diagnostic barrier. The asynchronous path never calls it.
+import os;
+import "DesktopGL.wang" as gl;
+@Version("1")
+
+let Elapsed:int64=0x88bf;
+
+pub fn Flavor(version:string,extensions:string)->string {
+    let b=version.AsBytes();
+    if (b.Len()<3 || b[0]<49 || b[0]>57 || b[1]!=46 || b[2]<48 || b[2]>57){return "";}
+    if (b[0]>51 || (b[0]==51 && b[2]>=51)){return "core";}
+    let tokens=" "+extensions+" ";
+    if(tokens.Contains(" GL_ARB_timer_query ")){return "ARB";}
+    if(tokens.Contains(" GL_EXT_timer_query ")){return "EXT";}
+    return "";
+}
+
+// Metadata lives independently of the driver so tests can exercise wrap,
+// overlaps, full-queue back pressure and submission order without a window.
+pub class Queue {
+    frames:List<int64>;stages:List<int32>;
+    head:int32;tail:int32;pending:int32;active:bool;dropped:int64;
+
+    pub fn Begin(frame:int64,stage:int32)->bool {
+        if(frame<0 || stage<0 || self.active){return false;}
+        if(self.pending==self.frames.Len()){self.dropped+=1;return false;}
+        self.frames.Set(self.tail,frame);
+        self.stages.Set(self.tail,stage);
+        self.active=true;return true;
+    }
+    pub fn End()->bool {
+        if(!self.active){return false;}
+        self.active=false;
+        self.tail=(self.tail+1)%self.frames.Len();
+        self.pending+=1;return true;
+    }
+    pub fn Pop()->bool {
+        if(self.active || self.pending==0){return false;}
+        self.head=(self.head+1)%self.frames.Len();
+        self.pending-=1;return true;
+    }
+}
+
+pub fn QueueNew(count:int32)->Queue {
+    let q=new Queue{frames:List.New(),stages:List.New(),head:0,tail:0,pending:0,active:false,dropped:0};
+    if(count>=1 && count<=4096){
+        for i in 0..count{q.frames.Push(0);q.stages.Push(0);}
+    }
+    return q;
+}
+
+fn Current(host:string)->ptr {
+    if(host=="macos"){return Ptr.Resolve("/System/Library/Frameworks/OpenGL.framework/OpenGL","CGLGetCurrentContext");}
+    if(host=="windows"){return Ptr.Resolve("opengl32.dll","wglGetCurrentContext");}
+    if(host=="linux"){return gl.Proc("glXGetCurrentContext");}
+    return Ptr.Null();
+}
+
+fn Wgl(name:string)->ptr {
+    let get=Ptr.Resolve("opengl32.dll","wglGetProcAddress");
+    if(Ptr.IsNull(get)){return Ptr.Null();}
+    let id=Ptr.ToCstr(name);
+    let addr=Ptr.CallPtr(get,id);
+    Ptr.Free(id);
+    if(!gl.Usable(addr)){return Ptr.Null();}
+    return addr;
+}
+
+fn Query(name:string)->ptr {
+    let p=gl.Proc(name);
+    if(!Ptr.IsNull(p)){return p;}
+    return gl.Proc(name+"ARB");
+}
+
+pub class Timer {
+    ready:bool;error:string;backend:string;bits:int64;
+    swapKnown:bool;swapInterval:int64;swapSource:string;canFinish:bool;
+    frame:int64;stage:int32;ns:int64;
+    pending:int32;dropped:int64;completed:int64;waiting:int64;
+    queue:Queue;context:ptr;current:ptr;objects:ptr;scratch:ptr;
+    start:ptr;stop:ptr;read:ptr;read64:ptr;destroy:ptr;query:ptr;finish:ptr;fault:ptr;
+
+    fn Owner()->bool {
+        if(Ptr.IsNull(self.context) || Ptr.CallPtr(self.current)!=self.context){
+            self.error="FrameTimerGL requires the original current context";
+            return false;
+        }
+        return true;
+    }
+
+    // Getters only. A missing getter has no implied VSync policy.
+    fn Swap(host:string){
+        if(host=="macos"){
+            let get=Ptr.Resolve("/System/Library/Frameworks/OpenGL.framework/OpenGL","CGLGetParameter");
+            if(Ptr.IsNull(get)){return;}
+            if(Ptr.CallI32(get,self.context,222,self.scratch)!=0){return;}
+            self.swapInterval=Ptr.LoadI32(self.scratch);
+            self.swapSource="CGLGetParameter";
+        }else if(host=="windows"){
+            let get=Wgl("wglGetSwapIntervalEXT");
+            let dc=Ptr.Resolve("opengl32.dll","wglGetCurrentDC");
+            if(Ptr.IsNull(get) || Ptr.IsNull(dc) || Ptr.IsNull(Ptr.CallPtr(dc))){return;}
+            self.swapInterval=Ptr.CallI32(get);
+            self.swapSource="wglGetSwapIntervalEXT";
+        }else if(host=="linux"){
+            let display=gl.Proc("glXGetCurrentDisplay");
+            let drawable=gl.Proc("glXGetCurrentDrawable");
+            let screen=gl.Proc("glXQueryContext");
+            let flags=gl.Proc("glXQueryExtensionsString");
+            if(Ptr.IsNull(display)||Ptr.IsNull(drawable)||Ptr.IsNull(screen)||Ptr.IsNull(flags)){return;}
+            let dpy=Ptr.CallPtr(display);
+            let window=Ptr.CallI64(drawable);
+            if(Ptr.IsNull(dpy) || window==0){return;}
+            if(Ptr.CallI32(screen,dpy,self.context,0x800c,self.scratch)!=0){return;}
+            let raw=Ptr.CallPtr(flags,dpy,Ptr.LoadI32(self.scratch));
+            if(Ptr.IsNull(raw)){return;}
+            let tokens=" "+Ptr.ReadCstr(raw)+" ";
+            if(tokens.Contains(" GLX_EXT_swap_control ")){
+                let get=gl.Proc("glXQueryDrawable");
+                if(Ptr.IsNull(get)){return;}
+                Ptr.StoreI32(self.scratch,-1);
+                Ptr.CallVoid(get,dpy,window,0x20f1,self.scratch);
+                self.swapInterval=Ptr.LoadI32(self.scratch);
+                if(self.swapInterval<0){return;}
+                self.swapSource="glXQueryDrawable";
+            }else if(tokens.Contains(" GLX_MESA_swap_control ")){
+                let get=gl.Proc("glXGetSwapIntervalMESA");
+                if(Ptr.IsNull(get)){return;}
+                self.swapInterval=Ptr.CallI32(get);
+                self.swapSource="glXGetSwapIntervalMESA";
+            }else{return;}
+        }else{return;}
+        self.swapKnown=true;
+    }
+
+    fn Backend(get:ptr,version:string)->string {
+        let flavor=Flavor(version,"");
+        if(flavor!=""){return flavor;}
+        if(version.StartsWith("3.")){
+            // Core profiles have no GL_EXTENSIONS string.
+            let indexed=gl.Proc("glGetStringi");
+            let count=gl.Proc("glGetIntegerv");
+            if(Ptr.IsNull(indexed)||Ptr.IsNull(count)){return "";}
+            Ptr.CallVoid(count,0x821d,self.scratch);
+            let n=Ptr.LoadI32(self.scratch);
+            if(n<0 || n>65536){return "";}
+            var other="";
+            var i:int64=0;
+            while(i<n){
+                let raw=Ptr.CallPtr(indexed,0x1f03,i);
+                if(!Ptr.IsNull(raw)){
+                    let ext=Ptr.ReadCstr(raw);
+                    if(ext=="GL_ARB_timer_query"){return "ARB";}
+                    if(ext=="GL_EXT_timer_query"){other="EXT";}
+                }
+                i+=1;
+            }
+            return other;
+        }
+        let extensions=Ptr.CallPtr(get,0x1f03);
+        if(Ptr.IsNull(extensions)){return "";}
+        return Flavor(version,Ptr.ReadCstr(extensions));
+    }
+
+    fn Name(i:int32)->int64 {return Ptr.LoadI32(Ptr.Add(self.objects,(i as int64)*4));}
+
+    fn Failed(where:string)->bool {
+        let status=Ptr.CallI32(self.fault);
+        if(status==0){return false;}
+        self.ready=false;
+        self.error=where+" GL error "+ToString(status);
+        return true;
+    }
+
+    pub fn Begin(frame:int64,stage:int32)->bool {
+        if(!self.ready || !self.Owner()){return false;}
+        if(!self.queue.Begin(frame,stage)){
+            self.dropped=self.queue.dropped;
+            if(self.queue.active){self.error="timer interval already active";}
+            else if(frame<0 || stage<0){self.error="invalid frame or stage";}
+            else{self.error="timer queue full";}
+            return false;
+        }
+        self.error="";
+        Ptr.CallVoid(self.query,Elapsed,0x8865,self.scratch);
+        if(self.Failed("current query")){self.queue.active=false;return false;}
+        if(Ptr.LoadI32(self.scratch)!=0){
+            self.error="another GL_TIME_ELAPSED query is active";self.queue.active=false;return false;
+        }
+        Ptr.CallVoid(self.start,Elapsed,self.Name(self.queue.tail));
+        if(self.Failed("begin interval")){self.queue.active=false;return false;}
+        return true;
+    }
+
+    pub fn End()->bool {
+        if(!self.queue.active || !self.Owner()){return false;}
+        Ptr.CallVoid(self.stop,Elapsed);
+        if(self.Failed("end interval")){self.queue.active=false;return false;}
+        Assert(self.queue.End());
+        self.pending=self.queue.pending;
+        return true;
+    }
+
+    pub fn Poll()->bool {
+        if(!self.ready || self.queue.active || self.pending==0 || !self.Owner()){return false;}
+        let slot=self.queue.head;
+        let id=self.Name(slot);
+        Ptr.CallVoid(self.read,id,0x8867,self.scratch);
+        if(self.Failed("query availability")){return false;}
+        if(Ptr.LoadI32(self.scratch)==0){self.waiting+=1;return false;}
+        Ptr.CallVoid(self.read64,id,0x8866,self.scratch);
+        if(self.Failed("query result")){return false;}
+        let value=Ptr.LoadI64(self.scratch);
+        if(value<0){self.error="timer result exceeds int64";self.ready=false;return false;}
+        self.frame=self.queue.frames.Get(slot);
+        self.stage=self.queue.stages.Get(slot);
+        self.ns=value;
+        Assert(self.queue.Pop());
+        self.pending=self.queue.pending;
+        self.completed+=1;
+        return true;
+    }
+
+    // Only for an explicitly requested completed-work wall measurement.
+    // A caller can bracket wall-clock samples with this even without timers.
+    pub fn Finish()->bool {
+        if(!self.canFinish || self.queue.active || !self.Owner()){return false;}
+        Ptr.CallVoid(self.finish);
+        return !self.Failed("finish");
+    }
+
+    pub fn Dispose(){
+        if(!Ptr.IsNull(self.objects)){
+            if(!self.Owner()){return;}
+            if(self.queue.active){self.End();}
+            Ptr.CallVoid(self.destroy,self.queue.frames.Len(),self.objects);
+            self.Failed("delete timer queries");
+            Ptr.Free(self.objects);
+            self.objects=Ptr.Null();
+        }
+        if(!Ptr.IsNull(self.scratch)){Ptr.Free(self.scratch);self.scratch=Ptr.Null();}
+        self.ready=false;self.canFinish=false;
+        self.pending=0;self.queue.pending=0;
+    }
+}
+
+pub fn Open(capacity:int32)->Timer {
+    let q=new Timer{ready:false,error:"",backend:"",bits:0,
+        swapKnown:false,swapInterval:0,swapSource:"unavailable",canFinish:false,
+        frame:-1,stage:-1,ns:0,pending:0,dropped:0,completed:0,waiting:0,queue:QueueNew(capacity),
+        context:Ptr.Null(),current:Ptr.Null(),objects:Ptr.Null(),scratch:Ptr.Null(),
+        start:Ptr.Null(),stop:Ptr.Null(),read:Ptr.Null(),read64:Ptr.Null(),destroy:Ptr.Null(),
+        query:Ptr.Null(),finish:Ptr.Null(),fault:Ptr.Null()};
+    if(capacity<1 || capacity>4096){q.error="timer capacity must be 1..4096";return q;}
+    let host=os.platform();
+    q.current=Current(host);
+    if(Ptr.IsNull(q.current)){q.error="desktop context getter unavailable";return q;}
+    q.context=Ptr.CallPtr(q.current);
+    if(Ptr.IsNull(q.context)){q.error="no current desktop GL context";return q;}
+    let get=gl.Proc("glGetString");
+    q.fault=gl.Proc("glGetError");
+    if(Ptr.IsNull(get)||Ptr.IsNull(q.fault)){q.error="desktop GL inspection unavailable";return q;}
+    let version=Ptr.CallPtr(get,0x1f02);
+    if(Ptr.IsNull(version) || q.Failed("GL version")){q.error="desktop GL version unavailable";return q;}
+    q.finish=gl.Proc("glFinish");
+    q.canFinish=!Ptr.IsNull(q.finish);
+    q.scratch=Ptr.Alloc(8);
+    if(Ptr.IsNull(q.scratch)){q.error="timer result allocation failed";return q;}
+    q.Swap(host);
+    q.backend=q.Backend(get,Ptr.ReadCstr(version));
+    if(q.Failed("timer capabilities")){return q;}
+    if(q.backend==""){q.error="GL_TIME_ELAPSED requires GL 3.3, ARB_timer_query or EXT_timer_query";return q;}
+    let generate=Query("glGenQueries");
+    q.destroy=Query("glDeleteQueries");q.query=Query("glGetQueryiv");
+    q.start=Query("glBeginQuery");q.stop=Query("glEndQuery");
+    q.read=Query("glGetQueryObjectuiv");
+    if(q.backend=="EXT"){q.read64=gl.Proc("glGetQueryObjectui64vEXT");}
+    else{q.read64=gl.Proc("glGetQueryObjectui64v");}
+    if(Ptr.IsNull(generate)||Ptr.IsNull(q.destroy)||Ptr.IsNull(q.query)||Ptr.IsNull(q.start)||
+       Ptr.IsNull(q.stop)||Ptr.IsNull(q.read)||Ptr.IsNull(q.read64)){
+        q.error="missing desktop timer query function";return q;
+    }
+    Ptr.StoreI32(q.scratch,0);
+    Ptr.CallVoid(q.query,Elapsed,0x8864,q.scratch);
+    if(q.Failed("timer counter bits")){return q;}
+    q.bits=Ptr.LoadI32(q.scratch);
+    if(q.bits<1 || q.bits>64){q.error="GL_TIME_ELAPSED counter unavailable";return q;}
+    q.objects=Ptr.Alloc((capacity as int64)*4);
+    if(Ptr.IsNull(q.objects)){q.error="timer query allocation failed";return q;}
+    for i in 0..capacity{Ptr.StoreI32(Ptr.Add(q.objects,(i as int64)*4),0);}
+    Ptr.CallVoid(generate,capacity,q.objects);
+    if(q.Failed("generate timer queries")){return q;}
+    for i in 0..capacity{
+        if(q.Name(i)==0){q.error="invalid timer query name";return q;}
+    }
+    q.ready=true;
+    return q;
+}

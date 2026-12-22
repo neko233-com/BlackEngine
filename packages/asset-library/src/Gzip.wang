@@ -1,0 +1,452 @@
+// A single RFC 1952 member. Keep both archive buffers byte-addressed.
+// The engine's list-based zlib entry point expects an Adler32 envelope.
+import binary;
+import checksum;
+
+@Version("1")
+
+pub let MaxInput: int32 = 134217728;
+pub let MaxOutput: int32 = 268435456;
+
+pub class Result {
+    ok: bool;
+    error: string;
+    data: bytes;
+}
+
+fn Fail(reason: string) -> Result {
+    return new Result { ok: false, error: reason, data: Bytes.New(0) };
+}
+
+fn Zeros(size: int32) -> List<int32> {
+    let list: List<int32> = List.New();
+    while (list.Len() < size) { list.Push(0); }
+    return list;
+}
+
+// Canonical code lengths, as in core/Inflate. The three trees and scratch
+// arrays are reused even if the input contains thousands of small blocks.
+class Tree {
+    count: List<int32>;
+    next: List<int32>;
+    symbols: List<int32>;
+    depth: int32;
+
+    fn Build(widths: bytes, start: int32, size: int32, alphabet: bool) -> bool {
+        var i: int32 = 0;
+        while (i <= 15) { self.count.Set(i,0); i += 1; }
+        self.depth = 0;
+        i = 0;
+        while (i < size) {
+            let width = widths[start+i] as int32;
+            if (width > 0) {
+                self.count.Set(width,self.count.Get(width)+1);
+                if (width > self.depth) { self.depth = width; }
+            }
+            i += 1;
+        }
+        // Only a distance alphabet can be empty. The literals must have
+        // EOB (checked by the caller); the code-length tree must be full.
+        if (self.depth == 0) { return !alphabet; }
+        var slots: int32 = 1;
+        var offset: int32 = 0;
+        i = 1;
+        while (i <= self.depth) {
+            let n = self.count.Get(i);
+            slots = slots*2 - n;
+            if (slots < 0) { return false; }
+            self.next.Set(i,offset);
+            offset += n;
+            i += 1;
+        }
+        if (slots != 0 && (alphabet || self.depth != 1)) { return false; }
+        i = 0;
+        while (i < size) {
+            let width = widths[start+i] as int32;
+            if (width > 0) {
+                let at = self.next.Get(width);
+                self.symbols.Set(at,i);
+                self.next.Set(width,at+1);
+            }
+            i += 1;
+        }
+        return true;
+    }
+}
+
+fn NewTree(size: int32) -> Tree {
+    return new Tree { count: Zeros(16), next: Zeros(16), symbols: Zeros(size), depth: 0 };
+}
+
+class Stream {
+    input: bytes;
+    pos: int32;
+    end: int32;
+    window: int32;
+    bits: int32;
+    left: int32;
+    failed: bool;
+    output: bytes;
+    tail: bytes;
+    // Absolute output cursors. Only [base,written) is valid history.
+    base: int32;
+    prefixEnd: int32;
+    size: int32;
+    written: int32;
+    widths: bytes;
+    powers: List<int32>;
+    order: List<int32>;
+    alphabet: Tree;
+    literals: Tree;
+    distances: Tree;
+
+    // Fetch only the bytes required for the next field. pos thus points
+    // exactly past the last DEFLATE byte when the final block ends.
+    fn Read(n: int32) -> int32 {
+        while (self.left < n) {
+            if (self.pos >= self.end) { self.failed = true; return 0; }
+            self.bits += (self.input[self.pos] as int32)*self.powers.Get(self.left);
+            self.pos += 1;
+            self.left += 8;
+        }
+        let divisor = self.powers.Get(n);
+        let value = self.bits % divisor;
+        self.bits = self.bits / divisor;
+        self.left -= n;
+        return value;
+    }
+
+    fn Symbol(tree: Tree) -> int32 {
+        var code: int32 = 0;
+        var base: int32 = 0;
+        var width: int32 = 1;
+        while (width <= tree.depth) {
+            if (self.left == 0) {
+                if (self.pos >= self.end) { self.failed = true; return -1; }
+                self.bits = self.input[self.pos] as int32;
+                self.pos += 1;
+                self.left = 8;
+            }
+            code = code*2 + self.bits%2;
+            self.bits = self.bits / 2;
+            self.left -= 1;
+            let n = tree.count.Get(width);
+            if (code < n) { return tree.symbols.Get(base+code); }
+            code -= n;
+            base += n;
+            width += 1;
+        }
+        return -1;
+    }
+
+    fn Fixed() -> bool {
+        var i: int32 = 0;
+        while (i < 144) { self.widths[i] = 8; i += 1; }
+        while (i < 256) { self.widths[i] = 9; i += 1; }
+        while (i < 280) { self.widths[i] = 7; i += 1; }
+        while (i < 288) { self.widths[i] = 8; i += 1; }
+        while (i < 320) { self.widths[i] = 5; i += 1; }
+        return self.literals.Build(self.widths,0,288,false) && self.distances.Build(self.widths,288,32,false);
+    }
+
+    fn Dynamic() -> bool {
+        let nl = self.Read(5)+257;
+        let nd = self.Read(5)+1;
+        let nc = self.Read(4)+4;
+        if (self.failed || nl > 286 || nd > 30) { return false; }
+        var i: int32 = 0;
+        while (i < 19) { self.widths[i] = 0; i += 1; }
+        i = 0;
+        while (i < nc) {
+            self.widths[self.order.Get(i)] = self.Read(3);
+            i += 1;
+        }
+        if (self.failed || !self.alphabet.Build(self.widths,0,19,true)) { return false; }
+        i = 0;
+        while (i < nl+nd) {
+            var value = self.Symbol(self.alphabet);
+            if (value < 0) { return false; }
+            var run: int32 = 1;
+            if (value == 16) {
+                if (i == 0) { return false; }
+                value = self.widths[i-1] as int32;
+                run = self.Read(2)+3;
+            } else if (value == 17) {
+                value = 0;
+                run = self.Read(3)+3;
+            } else if (value == 18) {
+                value = 0;
+                run = self.Read(7)+11;
+            }
+            if (self.failed || run > nl+nd-i) { return false; }
+            while (run > 0) { self.widths[i] = value; i += 1; run -= 1; }
+        }
+        if (self.widths[256] == 0) { return false; }
+        return self.literals.Build(self.widths,0,nl,false) && self.distances.Build(self.widths,nl,nd,false);
+    }
+
+    fn Stored() -> string {
+        self.bits = 0;
+        self.left = 0;
+        if (self.end-self.pos < 4) { return "truncated_stored"; }
+        let size = binary.read_le(self.input,self.pos,2) as int32;
+        let inverse = binary.read_le(self.input,self.pos+2,2) as int32;
+        if (size+inverse != 65535) { return "stored_length"; }
+        self.pos += 4;
+        if (size > self.end-self.pos) { return "truncated_stored"; }
+        if (size > self.size-self.written) { return "size_mismatch"; }
+        var prefix = self.prefixEnd-self.written;
+        if (prefix < 0) { prefix = 0; }
+        if (prefix > size) { prefix = size; }
+        if (prefix > 0) { binary.copy(self.output,self.written,self.input,self.pos,prefix); }
+        if (prefix < size) {
+            binary.copy(self.tail,self.written+prefix-self.prefixEnd,self.input,self.pos+prefix,size-prefix);
+        }
+        self.pos += size;
+        self.written += size;
+        return "";
+    }
+
+    // Only matches touching the optional short suffix need split addressing.
+    // Forward order is essential when a match reads its own new output.
+    fn SplitMatch(back: int32, stop: int32) {
+        let end = self.prefixEnd;
+        while (self.written < stop) {
+            let from = self.written-back;
+            var value: int32 = 0;
+            if (from < end) { value = self.output[from] as int32; }
+            else { value = self.tail[from-end] as int32; }
+            if (self.written < end) { self.output[self.written] = value; }
+            else { self.tail[self.written-end] = value; }
+            self.written += 1;
+        }
+    }
+
+    fn Coded() -> string {
+        while (!self.failed) {
+            let sym = self.Symbol(self.literals);
+            if (sym < 0 || sym > 285) { return "literal_code"; }
+            if (sym == 256) { return ""; }
+            if (sym < 256) {
+                if (self.written < self.prefixEnd) { self.output[self.written] = sym; }
+                else if (self.written < self.size) { self.tail[self.written-self.prefixEnd] = sym; }
+                else { return "size_mismatch"; }
+                self.written += 1;
+            } else {
+                var length = sym-254;
+                if (sym == 285) { length = 258; }
+                else if (sym >= 265) {
+                    let extra = (sym-261)/4;
+                    length = 3 + (4+(sym-265)%4)*self.powers.Get(extra) + self.Read(extra);
+                }
+                let d = self.Symbol(self.distances);
+                if (d < 0 || d >= 30) { return "distance_code"; }
+                var back = d+1;
+                if (d >= 4) {
+                    let extra = d/2-1;
+                    back = 1 + (2+d%2)*self.powers.Get(extra) + self.Read(extra);
+                }
+                if (self.failed || back > self.written-self.base || back > self.window) { return "invalid_distance"; }
+                if (length > self.prefixEnd-self.written) {
+                    if (length > self.size-self.written) { return "size_mismatch"; }
+                    self.SplitMatch(back,self.written+length);
+                    continue;
+                }
+                // A DEFLATE match can read its own freshly generated bytes.
+                // For short periods, emit 0..15 scalar bytes first. This makes
+                // at least 16 bytes of same-phase history available. Each
+                // packet then reads only bytes written before this packet.
+                var at = self.written;
+                let stop = at+length;
+                if (length >= 16) {
+                    var distance = back;
+                    if (back < 16) { distance = (15/back+1)*back; }
+                    let prefix = at+distance-back;
+                    while (at < prefix) {
+                        self.output[at] = self.output[at-back] as int32;
+                        at += 1;
+                    }
+                    while (stop-at >= 16) {
+                        Simd.Store(self.output,at,Simd.Load(self.output,at-distance));
+                        at += 16;
+                    }
+                }
+                while (at < stop) {
+                    self.output[at] = self.output[at-back] as int32;
+                    at += 1;
+                }
+                self.written = stop;
+            }
+        }
+        return "truncated_deflate";
+    }
+
+    fn Inflate() -> string {
+        // Bits and emitted bytes are already bounded by input and ISIZE.
+        // Charge extra for empty-block churn and codebook rebuilds.
+        var budget: int64 = 4096 + ((self.end-self.pos) as int64)*16;
+        if (budget > 16777216) { budget = 16777216; }
+        var fixed = false;
+        var last: int32 = 0;
+        while (last == 0) {
+            last = self.Read(1);
+            let kind = self.Read(2);
+            if (self.failed) { return "truncated_deflate"; }
+            if (kind == 3) { return "reserved_block"; }
+            budget -= 128;
+            if (kind == 2 || (kind == 1 && !fixed)) { budget -= 1024; }
+            if (budget < 0) { return "work_limit"; }
+            var err = "";
+            if (kind == 0) {
+                err = self.Stored();
+            } else {
+                if (kind == 1 && !fixed && !self.Fixed()) { return "fixed_tree"; }
+                if (kind == 2 && !self.Dynamic()) { return "dynamic_tree"; }
+                fixed = kind == 1;
+                err = self.Coded();
+            }
+            if (err != "") { return err; }
+        }
+        if (self.pos != self.end) { return "trailing_deflate"; }
+        if (self.written != self.size) { return "size_mismatch"; }
+        return "";
+    }
+}
+
+pub fn Decode(data: bytes, limit: int32) -> Result {
+    if (limit < 0) { return Fail("invalid_limit"); }
+    if (data.Len() > MaxInput) { return Fail("input_limit"); }
+    if (data.Len() < 20 || data[0] != 31 || data[1] != 139 || data[2] != 8) { return Fail("gzip_header"); }
+    let flags = data[3] as int32;
+    if (flags >= 32) { return Fail("gzip_flags"); }
+    let trailer = data.Len()-8;
+    var pos: int32 = 10;
+    if (flags/4%2 == 1) {
+        let extra = binary.read_le(data,pos,2) as int32;
+        pos += 2+extra;
+        if (pos >= trailer) { return Fail("gzip_extra"); }
+    }
+    // Skip FNAME and FCOMMENT as opaque bytes; never interpret a path.
+    var mask: int32 = 8;
+    while (mask <= 16) {
+        if (flags/mask%2 == 1) {
+            while (pos < trailer && pos < 262144 && data[pos] != 0) { pos += 1; }
+            if (pos >= trailer || pos >= 262144) { return Fail("gzip_string"); }
+            pos += 1;
+        }
+        mask *= 2;
+    }
+    if (flags/2%2 == 1) {
+        if (trailer-pos < 2) { return Fail("gzip_header_crc"); }
+        let header = checksum.new_crc32();
+        header.write_window(data,0,pos);
+        if (header.sum()%65536 != binary.read_le(data,pos,2)) { return Fail("gzip_header_crc"); }
+        pos += 2;
+    }
+    if (trailer-pos < 2) { return Fail("truncated_deflate"); }
+    let size = binary.read_le(data,trailer+4,4);
+    if (size > limit || size > MaxOutput) { return Fail("output_limit"); }
+    let decoded=Unpack(data,pos,trailer,size as int32,32768,Bytes.New(0),0,NewBuffer());
+    if (!decoded.ok) { return decoded; }
+    if (checksum.crc32(decoded.data) != binary.read_le(data,trailer,4)) { return Fail("crc_mismatch"); }
+    return decoded;
+}
+
+// FBX arrays supply the exact uncompressed length separately. Decode a
+// single RFC 1950 window without copying its payload or accepting a dictionary.
+pub fn DecodeZlib(data: bytes, offset: int32, length: int32, size: int32) -> Result {
+    return Zlib(data,offset,length,size,Bytes.New(0),0,NewBuffer());
+}
+
+// One owned, grow-only output buffer per consumer. Only the requested
+// window is meaningful after a successful call. A new call reuses storage.
+pub class Buffer {
+    storage: Rc<Output>;
+    allocations: int32;
+    allocatedBytes: int64;
+
+    fn Reserve(length:int32)->bytes {
+        let dest=self.storage.Get();
+        if(dest.data.Len()<length){
+            dest.data=Bytes.New(length);
+            self.allocations+=1;
+            self.allocatedBytes+=length;
+        }
+        return dest.data;
+    }
+}
+
+class Output {data:bytes;}
+
+pub fn NewBuffer()->Buffer {
+    return new Buffer{storage:Rc.New(new Output{data:Bytes.New(0)}),allocations:0,allocatedBytes:0};
+}
+
+pub class SplitResult {
+    ok: bool;
+    error: string;
+    data: bytes;
+    tail: bytes;
+}
+
+// Split only the *output*. All limits, history and Adler-32 still apply
+// to one complete stream. A caller can reuse the exact-sized prefix.
+pub fn DecodeZlibSplit(data: bytes, offset: int32, length: int32, size: int32, tailSize: int32) -> SplitResult {
+    return DecodeZlibBuffered(data,offset,length,size,tailSize,0,NewBuffer());
+}
+
+// Keep the input independent of work.data. The caller consumes
+// [pad,pad+size-tailSize) and the separate tail before reusing work.
+// The unused prefix is not part of the compressed stream or its checksum.
+pub fn DecodeZlibBuffered(data:bytes,offset:int32,length:int32,size:int32,tailSize:int32,pad:int32,work:Buffer)->SplitResult {
+    if (tailSize<0 || tailSize>4096 || tailSize>size) {
+        return new SplitResult {ok:false,error:"split_limit",data:Bytes.New(0),tail:Bytes.New(0)};
+    }
+    if (size>MaxOutput || pad<0 || pad>MaxOutput-size) {
+        return new SplitResult {ok:false,error:"output_limit",data:Bytes.New(0),tail:Bytes.New(0)};
+    }
+    let tail=Bytes.New(tailSize);
+    let decoded=Zlib(data,offset,length,size,tail,pad,work);
+    if (!decoded.ok) {
+        return new SplitResult {ok:false,error:decoded.error,data:Bytes.New(0),tail:Bytes.New(0)};
+    }
+    return new SplitResult {ok:true,error:"",data:decoded.data,tail:tail};
+}
+
+fn Zlib(data: bytes, offset: int32, length: int32, size: int32, tail: bytes,pad:int32,work:Buffer) -> Result {
+    if (offset<0 || length<8 || length>MaxInput || offset>data.Len()-length) { return Fail("zlib_window"); }
+    if (size<0 || size>MaxOutput) { return Fail("output_limit"); }
+    let cmf=data[offset] as int32;
+    let flags=data[offset+1] as int32;
+    if (cmf%16!=8 || cmf>=128 || (cmf*256+flags)%31!=0 || flags/32%2==1) { return Fail("zlib_header"); }
+    var window:int32=256;
+    var step:int32=0;
+    while (step<cmf/16) { window*=2; step+=1; }
+    let trailer=offset+length-4;
+    let decoded=Unpack(data,offset+2,trailer,size,window,tail,pad,work);
+    if (!decoded.ok) { return decoded; }
+    let adler=checksum.new_adler32();
+    if (!adler.write_window(decoded.data,pad,size-tail.Len())) { return Fail("output_limit"); }
+    if (tail.Len()>0) { adler.write(tail); }
+    if (adler.sum()!=binary.read_be(data,trailer,4)) { return Fail("adler_mismatch"); }
+    return decoded;
+}
+
+fn Unpack(data: bytes, pos: int32, trailer: int32, size: int32, window: int32, tail: bytes,pad:int32,work:Buffer) -> Result {
+    // Every length/distance pair spends at least two bits for <=258 bytes.
+    // A tiny stream cannot justify a huge allocation from a forged ISIZE.
+    let compressed = trailer-pos;
+    if (size > (compressed as int64)*1032) { return Fail("size_mismatch"); }
+    let end=pad+size-tail.Len();
+    let decoded = new Result { ok: true, error: "", data: work.Reserve(end) };
+    let stream = new Stream {
+        input: data, pos: pos, end: trailer, window: window, bits: 0, left: 0, failed: false,
+        output: decoded.data, tail: tail,base:pad,prefixEnd:end,size:size+pad,written:pad,widths: Bytes.New(320),
+        powers: [1,2,4,8,16,32,64,128,256,512,1024,2048,4096,8192],
+        order: [16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15],
+        alphabet: NewTree(19), literals: NewTree(288), distances: NewTree(32)
+    };
+    let err = stream.Inflate();
+    if (err != "") { return Fail(err); }
+    return decoded;
+}

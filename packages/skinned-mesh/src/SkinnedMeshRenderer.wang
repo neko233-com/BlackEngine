@@ -1,0 +1,583 @@
+// Optional desktop GL 2.1 renderer. Geometry and material textures are
+// resident once. Each staged pose can feed any number of passes this frame.
+import gui;
+import "../../../src/graphics/DesktopGL.wang" as desktop;
+import "../../../src/graphics/InstanceGL.wang" as inst;
+import "../../../src/graphics/OffscreenGL.wang" as offscreen;
+import "../../wang-gltf/src/SkinnedAsset.wang" as glb;
+import "../../wang-gltf/src/SkinPose.wang" as skin;
+import "../../../src/render/SkinBatches.wang" as batches;
+import "../../../src/render/SkinUpload.wang" as staging;
+import "SkinTexturesGL.wang" as textures;
+import "SkinShader.wang" as shader;
+@Version("1")
+
+let STRIDE:int64=80;
+let ARRAY:int64=0x8892;
+let ELEMENT:int64=0x8893;
+
+fn Gl(name:string)->ptr {
+    let p=desktop.Proc(name);
+    if (Ptr.IsNull(p)) { Panic("SkinnedMeshRenderer missing GL entry "+name); }
+    return p;
+}
+
+fn Float(p:ptr,x:float64) { Ptr.StoreI32(p,Math.Float32ToBits(x as float32) as int64); }
+
+// Keep only the local-to-global joint map after upload. The larger CPU
+// remap tables (vertices, slots and indices) are build-time data.
+class DrawPart {
+    vertices:int64; indices:int64; count:int64;
+    joints:List<int32>; offset:int64; texture:int32;
+}
+
+fn Palette(p:ptr,pose:skin.Pose,joints:List<int32>) {
+    let m=pose.palette.data;
+    var j:int32=0;
+    while (j<joints.Len()) {
+        let base=joints.Get(j)*16;
+        var row:int32=0;
+        while (row<3) {
+            let src=base+row;
+            let dst=Ptr.Add(p,(j as int64)*48+(row as int64)*16);
+            Float(dst,m.Get(src)); Float(Ptr.Add(dst,4),m.Get(src+4));
+            Float(Ptr.Add(dst,8),m.Get(src+8)); Float(Ptr.Add(dst,12),m.Get(src+12));
+            row+=1;
+        }
+        j+=1;
+    }
+}
+
+class Uploader {
+    bind:ptr; get:ptr; buffer:ptr; size:ptr; error:ptr;
+}
+
+fn Upload(gl:Uploader,target:int64,id:int64,n:int64,bytesPtr:ptr,cell:ptr)->bool {
+    var binding:int64=0x8894;
+    if (target==ELEMENT) { binding=0x8895; }
+    Ptr.CallVoid(gl.get,binding,cell);
+    let previous=Ptr.LoadI32(cell);
+    Ptr.CallVoid(gl.bind,target,id);
+    Ptr.CallVoid(gl.buffer,target,n,bytesPtr,0x88e4);
+    Ptr.StoreI32(cell,0);
+    Ptr.CallVoid(gl.size,target,0x8764,cell);
+    let size=Ptr.LoadI32(cell);
+    Ptr.CallVoid(gl.bind,target,previous);
+    return Ptr.CallI32(gl.error)==0 && size==n;
+}
+
+// A single upload owns one block. glBufferData copies the specified prefix
+// before returning, so the next vertex OR index stream can overwrite it.
+pub class UploadScratch {
+    data:ptr; peakBytes:int64; allocations:int64; releases:int64;
+    calls:int64; transferred:int64;
+
+    pub fn Close() {
+        if (!Ptr.IsNull(self.data)) {
+            Ptr.Free(self.data);
+            self.data=Ptr.Null();
+            self.releases+=1;
+        }
+    }
+
+    // Zero means rejected. Only the returned byte range is initialized.
+    pub fn Vertices(asset:glb.Asset,part:batches.Part)->int64 {
+        let count=part.vertices.Len();
+        let size=(count as int64)*STRIDE;
+        let sourceCount=asset.positions.Len()/3;
+        if (Ptr.IsNull(self.data) || !asset.ok || size<1 || size>self.peakBytes ||
+            sourceCount<1 || sourceCount>262144 || sourceCount*3!=asset.positions.Len() ||
+            sourceCount*3!=asset.normals.Len() || sourceCount*4!=asset.colors.Len() ||
+            sourceCount*4!=asset.weights.Len() || count*4!=part.slots.Len() ||
+            part.texture< -1 || part.texture>=asset.textures.Len() ||
+            (part.texture>=0 && asset.uvs.Len()!=sourceCount*2)) { return 0; }
+        let data=self.data;
+        var i:int32=0;
+        while (i<count) {
+            let v=Ptr.Add(data,(i as int64)*STRIDE);
+            let id=part.vertices.Get(i);
+            if (id<0 || id>=sourceCount) { return 0; }
+            if (part.texture>=0) {
+                Float(Ptr.Add(v,72),asset.uvs.Get(id*2));
+                Float(Ptr.Add(v,76),asset.uvs.Get(id*2+1));
+            } else { Ptr.StoreI64(Ptr.Add(v,72),0); }
+            var k:int32=0;
+            while (k<4) {
+                let offset=(k as int64)*4;
+                if (k<3) {
+                    Float(Ptr.Add(v,offset),asset.positions.Get(id*3+k));
+                    Float(Ptr.Add(v,12+offset),asset.normals.Get(id*3+k));
+                }
+                Float(Ptr.Add(v,24+offset),asset.colors.Get(id*4+k));
+                Float(Ptr.Add(v,40+offset),part.slots.Get(i*4+k) as float64);
+                Float(Ptr.Add(v,56+offset),asset.weights.Get(id*4+k));
+                k+=1;
+            }
+            i+=1;
+        }
+        return size;
+    }
+
+    pub fn Indices(part:batches.Part)->int64 {
+        let length=(part.indices.Len() as int64)*4;
+        if (Ptr.IsNull(self.data) || length<12 || length>self.peakBytes ||
+            part.indices.Len()%3!=0 || part.indices.Len()>1048576) { return 0; }
+        let count=part.vertices.Len();
+        var i:int32=0;
+        while (i<part.indices.Len()) {
+            let index=part.indices.Get(i);
+            if (index<0 || index>=count) { return 0; }
+            Ptr.StoreI32(Ptr.Add(self.data,(i as int64)*4),index);
+            i+=1;
+        }
+        return length;
+    }
+
+    fn Send(gl:Uploader,target:int64,id:int64,n:int64,cell:ptr)->bool {
+        if (n<=0 || n>self.peakBytes || Ptr.IsNull(self.data)) { return false; }
+        self.calls+=1;
+        if (!Upload(gl,target,id,n,self.data,cell)) { return false; }
+        self.transferred+=n;
+        return true;
+    }
+}
+
+// Use the same ceilings as SkinBatches.Build before computing byte lengths.
+fn ScratchSize(plan:batches.Plan)->int64 {
+    if (!plan.ok || plan.parts.Len()<1 || plan.parts.Len()>4096) { return 0; }
+    var peak:int64=0;
+    var vertices:int64=0;
+    var indices:int64=0;
+    var i:int32=0;
+    while (i<plan.parts.Len()) {
+        let part=plan.parts.Get(i);
+        let v=part.vertices.Len();
+        let n=part.indices.Len();
+        if (v<1 || v>262144 || v>n || v*4!=part.slots.Len() ||
+            n<3 || n>1048576 || n%3!=0) { return 0; }
+        peak=Math.Imax(peak,Math.Imax((v as int64)*STRIDE,(n as int64)*4));
+        vertices+=v; indices+=n;
+        i+=1;
+    }
+    if (indices>1048576 || plan.triangles!=indices/3 || plan.vertices!=vertices) { return 0; }
+    return peak;
+}
+
+fn Reserve(size:int64)->UploadScratch {
+    let block=new UploadScratch {data:Ptr.Null(),peakBytes:0,allocations:0,releases:0,calls:0,transferred:0};
+    if (size>0) {
+        block.data=Ptr.Alloc(size);
+        if (!Ptr.IsNull(block.data)) { block.peakBytes=size; block.allocations+=1; }
+    }
+    return block;
+}
+
+// CPU staging for a previously built plan. Close when the last prefix is consumed.
+pub fn NewUploadScratch(plan:batches.Plan)->UploadScratch {
+    return Reserve(ScratchSize(plan));
+}
+
+// Cache the entry points that would otherwise be resolved per pass.
+class Layout {
+    bind:ptr; enable:ptr; disable:ptr; client:ptr; active:ptr;
+    point:ptr; normal:ptr; color:ptr; coords:ptr; upload:ptr; draw:ptr;
+    push:ptr; pop:ptr; depth:ptr; equation:ptr;
+
+    fn Arrays(vertices:int64,indices:int64) {
+        Ptr.CallVoid(self.bind,ARRAY,vertices);
+        Ptr.CallVoid(self.bind,ELEMENT,indices);
+        // With a VBO bound, the pointer arguments below are byte offsets.
+        Ptr.CallVoid(self.client,32884);
+        Ptr.CallVoid(self.point,3,5126,STRIDE,Ptr.Null());
+        Ptr.CallVoid(self.client,32885);
+        Ptr.CallVoid(self.normal,5126,STRIDE,12);
+        Ptr.CallVoid(self.client,32886);
+        Ptr.CallVoid(self.color,4,5126,STRIDE,24);
+        Ptr.CallVoid(self.active,0x84c1);
+        Ptr.CallVoid(self.client,32888);
+        Ptr.CallVoid(self.coords,4,5126,STRIDE,40);
+        Ptr.CallVoid(self.active,0x84c2);
+        Ptr.CallVoid(self.client,32888);
+        Ptr.CallVoid(self.coords,4,5126,STRIDE,56);
+        Ptr.CallVoid(self.active,0x84c0);
+        Ptr.CallVoid(self.client,32888);
+        Ptr.CallVoid(self.coords,2,5126,STRIDE,72);
+    }
+}
+
+pub fn CanReplaceSlot(slot:int32,count:int32,active:bool)->bool{
+    return !active && slot>0 && slot<=count;
+}
+
+class MapParameters {y:float64;z:float64;w:float64;}
+
+pub class Renderer {
+    source:string; program:gui.MeshShader; layout:Layout;
+    dispatch:List<inst.Device>;
+    // Successful indexed geometry upload only. Excludes poses, texture data
+    // and GL names. No pointer to the released temporary is retained.
+    uploadAllocations:int64; uploadPeakBytes:int64; uploadBytes:int64; uploadCalls:int64;
+    names:ptr; deleteBuffers:ptr; parts:List<DrawPart>;
+    maps:textures.TextureSet; parameters:List<MapParameters>;
+    loc:int64; previousLoc:int64; rows:ptr; span:int64; paletteSize:int32; capacity:int32; count:int32; active:bool;
+    blank:gui.Texture;
+
+    // Optional per-map values for custom materials. Texture presence
+    // remains mapInfo.x. Existing materials receive the original zeros.
+    pub fn SetMapParameters(index:int32,y:float64,z:float64,w:float64)->bool{
+        if(self.active || Ptr.IsNull(self.names) || index<0 || index>=self.parameters.Len() ||
+            !(Math.Abs(y)<=65504.0 && Math.Abs(z)<=65504.0 && Math.Abs(w)<=65504.0)){return false;}
+        let args=self.parameters.Get(index);
+        args.y=y;args.z=z;args.w=w;
+        return true;
+    }
+
+    pub fn PartCount()->int64 { return self.parts.Len() as int64; }
+
+    fn Pack(dest:ptr,pose:skin.Pose) {
+        Assert(pose.ok && pose.source==self.source && pose.palette.data.Len()==self.paletteSize);
+        var i:int32=0;
+        while (i<self.parts.Len()) {
+            let part=self.parts.Get(i);
+            Palette(Ptr.Add(dest,part.offset),pose,part.joints);
+            i+=1;
+        }
+    }
+
+    // Slot 0 is the rest pose. Other slots are valid until Finish.
+    // Rejected staging never changes the existing slots.
+    pub fn Stage(pose:skin.Pose)->int32 {
+        if (self.active || Ptr.IsNull(self.names) || self.count>=self.capacity ||
+            !pose.ok || pose.source!=self.source || pose.palette.data.Len()!=self.paletteSize) { return -1; }
+        self.count+=1;
+        self.Pack(Ptr.Add(self.rows,self.span*(self.count as int64)),pose);
+        return self.count;
+    }
+
+    // Overwrite an already staged pose while retaining every other slot.
+    // Alternate two slots for motion vectors. Slot 0 always means rest.
+    pub fn ReplaceSlot(slot:int32,pose:skin.Pose)->bool {
+        if (!CanReplaceSlot(slot,self.count,self.active) || Ptr.IsNull(self.names) ||
+            !pose.ok || pose.source!=self.source || pose.palette.data.Len()!=self.paletteSize){return false;}
+        self.Pack(Ptr.Add(self.rows,self.span*(slot as int64)),pose);
+        return true;
+    }
+    pub fn Begin() {
+        Assert(!Ptr.IsNull(self.names) && !self.active);
+        gui.begin_shader(self.program,self.blank);
+        self.maps.Bind(0);
+        let gl=self.layout;
+        // The host saves program, matrices, enables, texture and client
+        // arrays. Also save our depth mask, blend equation and colour state.
+        Ptr.CallVoid(gl.push,0x4100);
+        Ptr.CallVoid(gl.enable,2929);
+        Ptr.CallVoid(gl.disable,2884);
+        self.active=true;
+    }
+
+    pub fn End() {
+        Assert(self.active);
+        Ptr.CallVoid(self.layout.pop);
+        gui.end_shader(self.program);
+        self.active=false;
+    }
+
+    pub fn Finish() {
+        if (self.active) { self.End(); }
+        self.count=0;
+    }
+
+    // The default material is opaque. A custom planar shadow pass can
+    // request minimum blending with depth writes disabled. Orientation
+    // is a unit XZ direction; translation is in world units.
+    pub fn Draw(slot:int32,x:float64,z:float64,dx:float64,dz:float64,
+                sampleTexture:bool,minimumBlend:bool) {
+        self.Submit(slot,x,z,dx,dz,sampleTexture,minimumBlend,slot,x,z,dx,dz,1);
+    }
+
+    // Caller supplies a custom material with per-instance placements.
+    // All members of this draw share one exact staged skeleton and material.
+    pub fn DrawInstances(slot:int32,count:int32,sampleTexture:bool,minimumBlend:bool){
+        Assert(self.active && count>0 && self.previousLoc<0);
+        if(count>1 && self.dispatch.Len()==0){self.dispatch.Push(inst.Open());}
+        self.Submit(slot,0.0,0.0,1.0,0.0,sampleTexture,minimumBlend,slot,0.0,0.0,1.0,0.0,count);
+    }
+
+    pub fn DrawMotion(slot:int32,x:float64,z:float64,dx:float64,dz:float64,sampleTexture:bool,
+                      previous:int32,oldX:float64,oldZ:float64,oldDx:float64,oldDz:float64)->bool{
+        if(!self.active || self.previousLoc<0 || slot<0 || slot>self.count || previous<0 || previous>self.count){return false;}
+        self.Submit(slot,x,z,dx,dz,sampleTexture,false,previous,oldX,oldZ,oldDx,oldDz,1);
+        return true;
+    }
+    fn Submit(slot:int32,x:float64,z:float64,dx:float64,dz:float64,sampleTexture:bool,minimumBlend:bool,
+              previous:int32,oldX:float64,oldZ:float64,oldDx:float64,oldDz:float64,instances:int32){
+        Assert(self.active && slot>=0 && slot<=self.count);
+        let rows=Ptr.Add(self.rows,self.span*(slot as int64));
+        let prior=Ptr.Add(self.rows,self.span*(previous as int64));
+        let gl=self.layout;
+        let pass=self.program;
+        if (minimumBlend) {
+            Ptr.CallVoid(gl.depth,0);
+            Ptr.CallVoid(gl.enable,3042);
+            Ptr.CallVoid(gl.equation,0x8007);
+        } else {
+            Ptr.CallVoid(gl.depth,1);
+            Ptr.CallVoid(gl.disable,3042);
+        }
+        gui.mesh_uniform(pass,"placement",x,z,dx,dz);
+        if(self.previousLoc>=0){gui.mesh_uniform(pass,"previousPlacement",oldX,oldZ,oldDx,oldDz);}
+        var i:int32=0;
+        var bound:int32= -2;
+        while (i<self.parts.Len()) {
+            let part=self.parts.Get(i);
+            if (part.texture!=bound) {
+                if (part.texture>=0 && sampleTexture) {
+                    self.maps.Bind(part.texture);
+                    let args=self.parameters.Get(part.texture);
+                    gui.mesh_uniform(pass,"mapInfo",1.0,args.y,args.z,args.w);
+                }else{
+                    gui.mesh_uniform(pass,"mapInfo",0.0,0.0,0.0,0.0);
+                }
+                bound=part.texture;
+            }
+            Ptr.CallVoid(gl.upload,self.loc,part.joints.Len()*3,Ptr.Add(rows,part.offset));
+            if(self.previousLoc>=0){
+                Ptr.CallVoid(gl.upload,self.previousLoc,part.joints.Len()*3,Ptr.Add(prior,part.offset));
+            }
+            gl.Arrays(part.vertices,part.indices);
+            if(instances==1){Ptr.CallVoid(gl.draw,4,part.count,5125,Ptr.Null());}
+            else{self.dispatch.Get(0).Elements(4,0,part.count,instances);}
+            i+=1;
+        }
+    }
+
+    // GL object names are scoped to the context. Refuse the wrong window
+    // before changing its state or deleting a similarly numbered object.
+    pub fn DisposeFor(window:gui.Ui)->bool {
+        if (Ptr.IsNull(self.names)) { return true; }
+        if (Ptr.IsNull(window.host.rc) || window.host.rc!=self.program.program.owner ||
+            !gui.activate(window)) { return false; }
+        return self.ReleaseCurrent();
+    }
+    pub fn DisposeForContext(context:offscreen.Context)->bool {
+        if(Ptr.IsNull(self.names)){return true;}
+        if(!context.ok || Ptr.IsNull(context.owner) || context.owner!=self.program.program.owner ||
+           !context.Current()){return false;}
+        return self.ReleaseCurrent();
+    }
+    fn ReleaseCurrent()->bool {
+        self.Finish();
+        gui.release_shader(self.program);
+        self.maps.Dispose();
+        Ptr.CallVoid(self.deleteBuffers,2*self.PartCount(),self.names);
+        Ptr.Free(self.names); Ptr.Free(self.rows);
+        self.names=Ptr.Null(); self.rows=Ptr.Null();
+        self.parts.Clear(); self.capacity=0;
+        return true;
+    }
+}
+
+// The list is empty on failure, otherwise it contains a single owned
+// renderer. An unsuccessful upload leaves any previously installed renderer live.
+pub class Creation {
+    ok:bool; error:string; items:List<Renderer>;
+}
+
+fn Failure(reason:string)->Creation {
+    return new Creation {ok:false,error:reason,items:List.New()};
+}
+
+// Check the linked interface, including uniforms optimized out by the
+// driver. A valid location alone says nothing about the type or array size.
+// Only reserved, short names matter here. Longer names cannot match them.
+fn ValidateUniforms(id:int64,query:ptr,describe:ptr,required:int64,textured:bool)->string {
+    let size=Ptr.Alloc(40);
+    if (Ptr.IsNull(size)) { return "uniform reflection allocation failed"; }
+    let kind=Ptr.Add(size,4);
+    let text=Ptr.Add(size,8);
+    Ptr.StoreI32(size,0);
+    Ptr.CallVoid(query,id,0x8b86,size); // GL_ACTIVE_UNIFORMS
+    let count=Ptr.LoadI32(size);
+    var rows:int64=0;
+    var placement=false;
+    var previousRows:int64=0;var previousPlacement=false;
+    var mapInfo=false;
+    var image=false;
+    var error="";
+    var i:int64=0;
+    while (i<count && error=="") {
+        Ptr.StoreI32(text,0);
+        Ptr.CallVoid(describe,id,i,32,Ptr.Null(),size,kind,text);
+        let name=Ptr.ReadCstr(text);
+        let n=Ptr.LoadI32(size);
+        let vec4=Ptr.LoadI32(kind)==0x8b52;
+        if (name=="bones[0]" || name=="bones") {
+            if (!vec4) { error="bones must be a vec4 array"; }
+            rows=n;
+        } else if (name=="previousBones[0]" || name=="previousBones") {
+            if(!vec4){error="previousBones must be a vec4 array";}
+            previousRows=n;
+        } else if (name=="previousPlacement" || name=="previousPlacement[0]") {
+            if(!vec4 || n!=1 || name!="previousPlacement"){error="previousPlacement must be a vec4";}
+            previousPlacement=true;
+        } else if (name=="placement" || name=="placement[0]") {
+            if (!vec4 || n!=1 || name!="placement") { error="placement must be a vec4"; }
+            placement=true;
+        } else if (name=="mapInfo" || name=="mapInfo[0]") {
+            if (!vec4 || n!=1 || name!="mapInfo") { error="mapInfo must be a vec4"; }
+            mapInfo=true;
+        } else if (name=="image" || name=="image[0]") {
+            if (Ptr.LoadI32(kind)!=0x8b5e || n!=1 || name!="image") { error="image must be a sampler2D"; }
+            image=true;
+        }
+        i+=1;
+    }
+    Ptr.Free(size);
+    if (error!="") { return error; }
+    if ((previousRows>0 || previousPlacement) && (previousRows<required || !previousPlacement)) {
+        return "motion shader requires matching previousBones and previousPlacement";
+    }
+    if (rows==0) { return "missing joint palette"; }
+    if (rows<required) { return "joint palette too short: need {required} vec4 rows, found {rows}"; }
+    if (!placement) { return "missing placement"; }
+    if (textured && !mapInfo) { return "missing mapInfo"; }
+    if (textured && !image) { return "missing image"; }
+    return "";
+}
+
+// Pass only application-owned shader source. No GL calls are made for
+// invalid CPU input, mismatched content or unsupported capacity.
+pub fn TryCreate(asset:glb.Asset,data:staging.Prepared,capacity:int32,
+                 vertexSource:string,fragmentSource:string)->Creation {
+    if (!data.ok) { return Failure(data.error); }
+    if (!asset.ok || data.limit<1 || data.limit>60) { return Failure("expected a valid asset and 1..60 joints per draw"); }
+    if (capacity<1 || capacity>4096) { return Failure("expected 1..4096 pose slots"); }
+    if (vertexSource=="" || fragmentSource=="") { return Failure("missing shader source"); }
+    let plan=data.plan;
+    let decoded=data.decoded;
+    let rest=data.rest;
+    let limit=data.limit;
+    let n=plan.parts.Len();
+    if (n<1 || plan.source!=asset.fingerprint || decoded.source!=asset.fingerprint ||
+        rest.source!=asset.fingerprint || !rest.ok) { return Failure("stale prepared skin"); }
+    let scratchSize=ScratchSize(plan);
+    if (scratchSize==0) { return Failure("invalid mesh upload plan"); }
+    var span:int64=0;
+    var required:int64=0;
+    var textured=false;
+    var i:int32=0;
+    while (i<n) {
+        let part=plan.parts.Get(i);
+        if (part.joints.Len()<1 || part.joints.Len()>limit) { return Failure("invalid mesh palette"); }
+        required=Math.Imax(required,(part.joints.Len() as int64)*3);
+        if (part.texture>=0) { textured=true; }
+        span+=(part.joints.Len() as int64)*48;
+        i+=1;
+    }
+    let bytesNeeded=span*((capacity as int64)+1);
+    if (bytesNeeded>67108864) { return Failure("pose staging exceeds 64 MiB"); }
+    // Resolve every required entry point before creating any GPU object.
+    let gen=Gl("glGenBuffers");
+    let drop=Gl("glDeleteBuffers");
+    let location=Gl("glGetUniformLocation");
+    let query=Gl("glGetProgramiv");
+    let describe=Gl("glGetActiveUniform");
+    let gl=new Layout{bind:Gl("glBindBuffer"),enable:Gl("glEnable"),disable:Gl("glDisable"),
+        client:Gl("glEnableClientState"),active:Gl("glClientActiveTexture"),
+        point:Gl("glVertexPointer"),normal:Gl("glNormalPointer"),color:Gl("glColorPointer"),
+        coords:Gl("glTexCoordPointer"),upload:Gl("glUniform4fv"),draw:Gl("glDrawElements"),
+        push:Gl("glPushAttrib"),pop:Gl("glPopAttrib"),depth:Gl("glDepthMask"),equation:Gl("glBlendEquation")};
+    let upload=new Uploader {bind:gl.bind,get:Gl("glGetIntegerv"),buffer:Gl("glBufferData"),
+        size:Gl("glGetBufferParameteriv"),error:Gl("glGetError")};
+    let program=gui.mesh_shader(vertexSource,fragmentSource);
+    if (program.error!="") {
+        let reason=program.error;
+        gui.release_shader(program);
+        return Failure("shader: "+reason);
+    }
+    let problem=ValidateUniforms(program.program.id,query,describe,required,textured);
+    if (problem!="") { gui.release_shader(program); return Failure(problem); }
+    let key=Ptr.ToCstr("bones[0]");
+    if (Ptr.IsNull(key)) { gui.release_shader(program); return Failure("uniform name allocation failed"); }
+    let loc=Ptr.CallI32(location,program.program.id,key);
+    Ptr.Free(key);
+    if (loc<0) { gui.release_shader(program); return Failure("missing joint palette"); }
+    let oldKey=Ptr.ToCstr("previousBones[0]");
+    if(Ptr.IsNull(oldKey)){gui.release_shader(program);return Failure("motion uniform name allocation failed");}
+    let previousLoc=Ptr.CallI32(location,program.program.id,oldKey);
+    Ptr.Free(oldKey);
+    // One buffer-name allocation and one pose block including rest.
+    // glDeleteBuffers ignores zero and unused generated names.
+    let names=Ptr.Alloc((n as int64)*8);
+    if (Ptr.IsNull(names)) { gui.release_shader(program); return Failure("buffer name allocation failed"); }
+    let rows=Ptr.Alloc(bytesNeeded);
+    if (Ptr.IsNull(rows)) {
+        Ptr.Free(names); gui.release_shader(program);
+        return Failure("palette allocation failed");
+    }
+    let scratch=Reserve(scratchSize);
+    if (Ptr.IsNull(scratch.data)) {
+        Ptr.Free(names); Ptr.Free(rows); gui.release_shader(program);
+        return Failure("geometry upload allocation failed");
+    }
+    i=0;
+    while (i<n) { Ptr.StoreI64(Ptr.Add(names,(i as int64)*8),0); i+=1; }
+    Ptr.CallVoid(gen,2*n,names);
+    let parts:List<DrawPart> = List.New();
+    var offset:int64=0;
+    i=0;
+    while (i<n) {
+        let pair=Ptr.Add(names,(i as int64)*8);
+        let vertices=Ptr.LoadI32(pair);
+        let indices=Ptr.LoadI32(Ptr.Add(pair,4));
+        let part=plan.parts.Get(i);
+        if (vertices==0 || indices==0 ||
+            !scratch.Send(upload,ARRAY,vertices,scratch.Vertices(asset,part),rows) ||
+            !scratch.Send(upload,ELEMENT,indices,scratch.Indices(part),rows)) {
+            scratch.Close();
+            Ptr.CallVoid(drop,2*n,names);
+            Ptr.Free(names); Ptr.Free(rows); gui.release_shader(program);
+            return Failure("failed to upload indexed mesh part {i}");
+        }
+        // Only the palette remap (at most 60 slots) survives GPU upload.
+        let slots:List<int32> = List.New();
+        var j:int32=0;
+        while (j<part.joints.Len()) { slots.Push(part.joints.Get(j)); j+=1; }
+        parts.Push(new DrawPart {vertices:vertices,indices:indices,count:part.indices.Len() as int64,
+            joints:slots,offset:offset,texture:part.texture});
+        offset+=(part.joints.Len() as int64)*48;
+        i+=1;
+    }
+    scratch.Close();
+    let maps=textures.NewSource(asset,decoded,data.streamPixels);
+    if (maps.error!="") {
+        let problem=maps.error;
+        Ptr.CallVoid(drop,2*n,names);
+        Ptr.Free(names); Ptr.Free(rows); gui.release_shader(program);
+        return Failure(problem);
+    }
+    let params:List<MapParameters> = List.New();
+    while(params.Len()<asset.textures.Len()){
+        params.Push(new MapParameters{y:0.0,z:0.0,w:0.0});
+    }
+    let mesh=new Renderer {parameters:params,source:asset.fingerprint,program:program,layout:gl,loc:loc,previousLoc:previousLoc,maps:maps,
+        uploadAllocations:scratch.allocations,uploadPeakBytes:scratch.peakBytes,
+        uploadBytes:scratch.transferred,uploadCalls:scratch.calls,
+        names:names,deleteBuffers:drop,parts:parts,rows:rows,span:span,dispatch:List.New(),
+        paletteSize:asset.joints.Len()*16,capacity:capacity,count:0,active:false,blank:gui.blank()};
+    mesh.Pack(rows,rest);
+    let result=new Creation {ok:true,error:"",items:List.New()};
+    result.items.Push(mesh);
+    return result;
+}
+
+pub fn WithShader(asset:glb.Asset,data:staging.Prepared,capacity:int32,
+                  vertexSource:string,fragmentSource:string)->Renderer {
+    let created=TryCreate(asset,data,capacity,vertexSource,fragmentSource);
+    if (!created.ok) { Panic("SkinnedMeshRenderer "+created.error); }
+    return created.items.Pop();
+}
+
+pub fn New(asset:glb.Asset,data:staging.Prepared,capacity:int32)->Renderer {
+    return WithShader(asset,data,capacity,shader.Vertex(),shader.Fragment());
+}

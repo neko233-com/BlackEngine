@@ -1,5 +1,5 @@
 #requires -Version 7.5
-# Private BlackEngine only. Fetch on every call and preserve all local edits.
+# Public neko233-com/BlackEngine only. Preserve all local edits.
 [CmdletBinding()]
 param()
 
@@ -48,6 +48,19 @@ function Get-BeSyncRemote {
         '--json','nameWithOwner,visibility,defaultBranchRef') | ConvertFrom-Json -AsHashtable
 }
 
+function Assert-BeMainOrigin([string]$Git) {
+    $allowed = @('https://github.com/neko233-com/BlackEngine','https://github.com/neko233-com/BlackEngine.git')
+    $url = Invoke-BeSyncTool $Git @('remote','get-url','--all','origin')
+    $push = Invoke-BeSyncTool $Git @('remote','get-url','--push','--all','origin')
+    if ($url -cnotin $allowed -or $push -cne $url) { throw 'Unexpected origin fetch or push URL' }
+    $meta = Get-BeSyncRemote
+    if ($meta.nameWithOwner -isnot [string] -or $meta.nameWithOwner -cne 'neko233-com/BlackEngine' -or
+        $meta.visibility -isnot [string] -or $meta.visibility -cne 'PUBLIC' -or
+        $meta.defaultBranchRef.name -isnot [string] -or $meta.defaultBranchRef.name -cne 'main') {
+        throw 'Expected public neko233-com/BlackEngine with default main'
+    }
+}
+
 function Update-BeSyncTracking([string]$Git) {
     [void](Invoke-BeSyncTool $Git @('fetch','--quiet','--no-tags','--no-recurse-submodules',
         '--no-auto-maintenance','origin','refs/heads/main:refs/remotes/origin/main'))
@@ -64,13 +77,7 @@ function Sync-BeMain {
     if ($local.Count -ne 2 -or [IO.Path]::GetFullPath($local[0]) -ne $PWD.Path -or $local[1] -cne 'main') {
         throw 'Sync requires main at the BlackEngine repository root'
     }
-    $allowed = @('https://github.com/neko233-com/BlackEngine','https://github.com/neko233-com/BlackEngine.git')
-    $url = Invoke-BeSyncTool $git @('remote','get-url','--all','origin')
-    $push = Invoke-BeSyncTool $git @('remote','get-url','--push','--all','origin')
-    if ($url -cnotin $allowed -or $push -cne $url) { throw 'Unexpected origin fetch or push URL' }
-    $meta = Get-BeSyncRemote
-    if ($meta.nameWithOwner -cne 'neko233-com/BlackEngine' -or $meta.visibility -cne 'PRIVATE' -or
-        $meta.defaultBranchRef.name -cne 'main') { throw 'Expected private neko233-com/BlackEngine with default main' }
+    Assert-BeMainOrigin $git
     Update-BeSyncTracking $git
     $ids = (Invoke-BeSyncTool $git @('rev-parse','HEAD','refs/remotes/origin/main')) -split '\r?\n'
     $head,$remote = $ids

@@ -1,0 +1,219 @@
+// Bounded skin texture decoder. Leaves the core PngDecode API unchanged.
+// Non-interlaced truecolor PNG. Pixels are top row first, straight RGBA8.
+import "../../packages/asset-library/src/Gzip.wang" as zip;
+import binary;
+import checksum;
+@Version("1")
+
+pub class Image {
+    ok: bool;
+    error: string;
+    width: int32;
+    height: int32;
+    data: bytes;
+
+    // RGBA uses its final pixel buffer as the DEFLATE prefix. Removing a
+    // filter byte per row keeps every write strictly behind the next unread
+    // source byte until we reach the separate h-byte tail. For RGB, align
+    // the filtered (3*w+1)*h bytes to the END of the 4*w*h plane. Each
+    // row uses w-1 bytes of headroom. After the filter byte and last blue
+    // channel have been read, even the final alpha write is safe.
+    fn Defilter(raw: bytes,tail: bytes,channels: int32,key: int32) -> bool {
+        let out=self.data;
+        let stride=self.width*4;
+        var source=raw;
+        let stopPixels=stride*self.height;
+        var boundary=stopPixels;
+        var src: int32=0;
+        if (channels==3) { src=(self.width-1)*self.height; }
+        var dst: int32=0;
+        while (dst<stopPixels) {
+            if (src==boundary) { source=tail; boundary=tail.Len(); src=0; }
+            let filter=source[src] as int32;
+            src+=1;
+            if (filter>4) { return false; }
+            let start=dst;
+            let end=start+stride;
+            while (dst<end) {
+                // The boundary may bisect a pixel. Predict from the complete
+                // destination row, never from the partial source span.
+                if (src==boundary) { source=tail; boundary=tail.Len(); src=0; }
+                var stop=end;
+                if (channels==4 && boundary-src<end-dst) {
+                    stop=dst+boundary-src;
+                }
+                if (filter==0 && channels==4) {
+                    if (!binary.copy(out,dst,source,src,stop-dst)) { return false; }
+                    src+=stop-dst;
+                    dst=stop;
+                } else {
+                    while (dst<stop) {
+                        // Handle alpha once per RGB pixel. An RGBA span can
+                        // end mid-pixel when the inflater crosses its tail.
+                        var next=stop;
+                        if (channels==3) { next=dst+3; }
+                        while (dst<next) {
+                            var prediction: int32=0;
+                            if (filter!=0) {
+                                var left: int32=0;
+                                var above: int32=0;
+                                if (dst>=start+4) { left=out[dst-4] as int32; }
+                                if (start>0) { above=out[dst-stride] as int32; }
+                                if (filter==1) { prediction=left; }
+                                else if (filter==2) { prediction=above; }
+                                else if (filter==3) { prediction=(left+above)/2; }
+                                else {
+                                    var corner: int32=0;
+                                    if (start>0 && dst>=start+4) { corner=out[dst-stride-4] as int32; }
+                                    prediction=Paeth(left,above,corner);
+                                }
+                            }
+                            out[dst]=(prediction+(source[src] as int32))%256;
+                            src+=1;
+                            dst+=1;
+                        }
+                        if (channels==3) {
+                            out[dst]=255;
+                            if (key>=0 && binary.read_be(out,dst-3,3)==key) { out[dst]=0; }
+                            dst+=1;
+                        }
+                    }
+                }
+            }
+        }
+        return true;
+    }
+}
+
+fn Fail(error: string) -> Image {
+    return new Image {ok:false,error:error,width:0,height:0,data:Bytes.New(0)};
+}
+
+fn Magnitude(n: int32) -> int32 {
+    if (n<0) { return -n; }
+    return n;
+}
+
+fn Paeth(a: int32,b: int32,c: int32) -> int32 {
+    let da=Magnitude(b-c);
+    let db=Magnitude(a-c);
+    let dc=Magnitude(a+b-c-c);
+    if (da<=db && da<=dc) { return a; }
+    if (db<=dc) { return b; }
+    return c;
+}
+
+// The first pass validates consecutive chunks and their total length. For
+// multiple IDATs, join once with no per-chunk allocation or growing list.
+fn Inflate(input: bytes,start: int32,end: int32,total: int32,size: int32,tail: int32,pad:int32,work:zip.Buffer) -> zip.SplitResult {
+    if (end-start==total+12) { return zip.DecodeZlibBuffered(input,start+8,total,size,tail,pad,work); }
+    let stream=Bytes.New(total);
+    var p=start;
+    var offset: int32=0;
+    while (p<end) {
+        let n=binary.read_be(input,p,4) as int32;
+        binary.copy(stream,offset,input,p+8,n);
+        offset+=n;
+        p+=12+n;
+    }
+    return zip.DecodeZlibBuffered(stream,0,total,size,tail,pad,work);
+}
+
+fn ValidTag(input: bytes,p: int32) -> bool {
+    var i: int32=0;
+    while (i<4) {
+        let b=input[p+i];
+        if ((b<65 || b>90) && (i==2 || b<97 || b>122)) { return false; }
+        i+=1;
+    }
+    return true;
+}
+
+// Decode returns an independent image with an exact-sized RGBA buffer.
+pub fn Decode(input: bytes,maxPixels: int32) -> Image {
+    return Read(input,maxPixels,zip.NewBuffer());
+}
+
+// A streaming image borrows the prefix [0,width*height*4) of this decoder.
+// Its contents expire on the next call, including a failed attempt.
+pub class Decoder {
+    work:zip.Buffer;
+    pub fn Decode(input:bytes,maxPixels:int32)->Image {
+        return Read(input,maxPixels,self.work);
+    }
+}
+
+pub fn NewDecoder()->Decoder {
+    return new Decoder{work:zip.NewBuffer()};
+}
+
+fn Read(input:bytes,maxPixels:int32,work:zip.Buffer)->Image {
+    if (input.Len()>zip.MaxInput) { return Fail("png_input_limit"); }
+    if (input.Len()<33 || binary.read_be(input,0,4)!=0x89504e47 || binary.read_be(input,4,4)!=0x0d0a1a0a) {
+        return Fail("png_signature");
+    }
+    if (binary.read_be(input,8,4)!=13 || binary.read_be(input,12,4)!=0x49484452) { return Fail("png_ihdr"); }
+    let width=binary.read_be(input,16,4);
+    let height=binary.read_be(input,20,4);
+    // Check dimensions before multiplying or narrowing. 4096² caps the raw
+    // image at 16 Mi pixels even when the caller supplies a larger budget.
+    if (width<1 || height<1 || width>4096 || height>4096 || width*height>maxPixels) {
+        return Fail("png_pixel_limit");
+    }
+    if (input[24]!=8 || (input[25]!=2 && input[25]!=6) || input[26]!=0 || input[27]!=0 || input[28]!=0) {
+        return Fail("png_format");
+    }
+    let w=width as int32;
+    let h=height as int32;
+    var channels: int32=3;
+    if (input[25]==6) { channels=4; }
+    let size=(w*channels+1)*h;
+    let crc=checksum.new_crc32();
+    var p: int32=8;
+    var first: int32=0;
+    var end: int32=0;
+    var total: int32=0;
+    var palette=false;
+    var key: int32=-1;
+    while (input.Len()-p>=12) {
+        let span=binary.read_be(input,p,4);
+        if (span>input.Len()-p-12) { return Fail("png_chunk_size"); }
+        let n=span as int32;
+        let tag=binary.read_be(input,p+4,4);
+        if (!ValidTag(input,p+4)) { return Fail("png_chunk_type"); }
+        crc.reset();
+        if (!crc.write_window(input,p+4,n+4) || crc.sum()!=binary.read_be(input,p+8+n,4)) {
+            return Fail("png_crc");
+        }
+        if (tag==0x49484452) {
+            if (p!=8) { return Fail("png_ihdr"); }
+        } else if (tag==0x49444154) {
+            if (first==0) { first=p; }
+            else if (end!=p) { return Fail("png_idat_order"); }
+            end=p+n+12;
+            total+=n;
+            if (total>2*size+65536) { return Fail("png_idat_limit"); }
+        } else if (tag==0x504c5445) {
+            if (palette || key>=0 || first!=0 || n<3 || n>768 || n%3!=0) { return Fail("png_plte"); }
+            palette=true;
+        } else if (tag==0x74524e53) {
+            if (key>=0 || channels!=3 || first!=0 || n!=6 || input[p+8]!=0 || input[p+10]!=0 || input[p+12]!=0) {
+                return Fail("png_trns");
+            }
+            key=(input[p+9] as int32)*65536+(input[p+11] as int32)*256+(input[p+13] as int32);
+        } else if (tag==0x49454e44) {
+            if (n!=0 || input.Len()-p!=12) { return Fail("png_iend"); }
+            if (total<8) { return Fail("png_idat"); }
+            var tail: int32=0;
+            if (channels==4) { tail=h; }
+            let pad=w*h*4+tail-size;
+            let decoded=Inflate(input,first,end,total,size,tail,pad,work);
+            if (!decoded.ok) { return Fail("png_zlib_"+decoded.error); }
+            let image=new Image {ok:true,error:"",width:w,height:h,data:decoded.data};
+            if (!image.Defilter(decoded.data,decoded.tail,channels,key)) { return Fail("png_filter"); }
+            return image;
+        } else if (input[p+4]<97) { return Fail("png_critical_chunk"); }
+        p+=12+n;
+    }
+    return Fail("png_iend");
+}

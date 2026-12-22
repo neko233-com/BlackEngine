@@ -1,0 +1,178 @@
+// Exact packed-vertex indexing at upload time. Every four-byte lane in a
+// record is part of its identity, including UVs, joint data, signed zero,
+// NaN payloads and padding. The caller initializes every lane before use.
+@Version("1")
+
+pub class Packed {
+    unique:int64; vertexBytes:int64; indexBytes:int64; indices:ptr; sorted:bool;
+
+    // Only the index stream belongs to this result.
+    pub fn Dispose() {
+        if (!Ptr.IsNull(self.indices)) { Ptr.Free(self.indices); self.indices=Ptr.Null(); }
+    }
+}
+
+pub fn Valid(count:int64,stride:int64)->bool {
+    return count>0 && count<=16777216 && stride>=4 && stride<=4096 &&
+        stride%4==0 && count*stride<=1073741824;
+}
+
+fn Hash(p:ptr,stride:int64)->int64 {
+    // Sample position, normal, UV and a tail lane on wide layouts. This selects
+    // a bucket only. Compare still checks every byte before reusing an ID.
+    var h:int64=0;
+    if (stride>=32) {
+        h=(Ptr.LoadI32(p)*131+Ptr.LoadI32(Ptr.Add(p,4)))*131+Ptr.LoadI32(Ptr.Add(p,8));
+        let tail=(Ptr.LoadI32(Ptr.Add(p,12))*137+Ptr.LoadI32(Ptr.Add(p,24)))*137+Ptr.LoadI32(Ptr.Add(p,stride-4));
+        h=h*65537+tail;
+    } else {
+        var i:int64=0;
+        while (i<stride) { h=(h*131+Ptr.LoadI32(Ptr.Add(p,i)))%2147483647; i+=4; }
+    }
+    if (h<0) { return -h; }
+    return h;
+}
+
+fn Compare(a:ptr,b:ptr,stride:int64)->int32 {
+    var i:int64=0;
+    if (stride%8==0) {
+        while (i<stride) {
+            let left=Ptr.LoadI64(Ptr.Add(a,i));
+            let right=Ptr.LoadI64(Ptr.Add(b,i));
+            if (left<right) { return -1; }
+            if (left>right) { return 1; }
+            i+=8;
+        }
+        return 0;
+    }
+    while (i<stride) {
+        let x=Ptr.LoadI32(Ptr.Add(a,i));
+        let y=Ptr.LoadI32(Ptr.Add(b,i));
+        if (x<y) { return -1; }
+        if (x>y) { return 1; }
+        i+=4;
+    }
+    return 0;
+}
+
+fn At(table:ptr,i:int64)->int64 { return Ptr.LoadI32(Ptr.Add(table,i*4)); }
+fn Put(table:ptr,i:int64,value:int64) { Ptr.StoreI32(Ptr.Add(table,i*4),value); }
+
+// Each hash bucket stores the first matching source corner plus one.
+// Delay vertex moves until all indices are known, so a bounded probe miss
+// can safely switch to comparison sorting without a second vertex buffer.
+fn Lookup(data:ptr,count:int64,stride:int64,table:ptr,indices:ptr)->bool {
+    let capacity=count*2+1;
+    var i:int64=0;
+    while (i<capacity) { Put(table,i,0); i+=1; }
+    i=0;
+    while (i<count) {
+        let src=Ptr.Add(data,i*stride);
+        var at=Hash(src,stride)%capacity;
+        var attempts:int32=0;
+        while (true) {
+            let stored=At(table,at);
+            if (stored==0) {
+                Put(table,at,i+1);
+                Put(indices,i,i);
+                break;
+            }
+            if (Compare(src,Ptr.Add(data,(stored-1)*stride),stride)==0) {
+                Put(indices,i,stored-1);
+                break;
+            }
+            attempts+=1;
+            if (attempts>=48) { return false; }
+            at+=1;
+            if (at==capacity) { at=0; }
+        }
+        i+=1;
+    }
+    return true;
+}
+
+fn Less(data:ptr,stride:int64,a:int64,b:int64)->bool {
+    let order=Compare(Ptr.Add(data,a*stride),Ptr.Add(data,b*stride),stride);
+    return order<0 || (order==0 && a<b);
+}
+
+fn Sift(data:ptr,stride:int64,table:ptr,root:int64,n:int64) {
+    var parent=root;
+    let value=At(table,parent);
+    while (parent*2+1<n) {
+        var child=parent*2+1;
+        if (child+1<n && Less(data,stride,At(table,child),At(table,child+1))) { child+=1; }
+        if (!Less(data,stride,value,At(table,child))) { break; }
+        Put(table,parent,At(table,child));
+        parent=child;
+    }
+    Put(table,parent,value);
+}
+
+// In-place heapsort over source indices bounds pathological collisions by
+// O(n log n). Equal records are ordered by original corner for a stable ID.
+fn Sort(data:ptr,count:int64,stride:int64,table:ptr,indices:ptr) {
+    var i:int64=0;
+    while (i<count) { Put(table,i,i); i+=1; }
+    i=count/2;
+    while (i>0) { i-=1; Sift(data,stride,table,i,count); }
+    i=count-1;
+    while (i>0) {
+        let first=At(table,0);
+        Put(table,0,At(table,i));
+        Put(table,i,first);
+        Sift(data,stride,table,0,i);
+        i-=1;
+    }
+    var leader=At(table,0);
+    while (i<count) {
+        let index=At(table,i);
+        if (Compare(Ptr.Add(data,leader*stride),Ptr.Add(data,index*stride),stride)!=0) { leader=index; }
+        Put(indices,index,leader);
+        i+=1;
+    }
+}
+
+// data must own count*stride writable bytes, aligned to eight bytes for
+// strides divisible by eight and four bytes otherwise. The first
+// vertexBytes are compacted in first-use order. Positions in the uint32
+// element stream correspond exactly to original corners and batch ranges.
+pub fn Compact(data:ptr,count:int64,stride:int64)->Packed {
+    if (!Valid(count,stride) || Ptr.IsNull(data)) { Panic("Invalid packed vertex stream"); }
+    let indices=Ptr.Alloc(count*4);
+    if (Ptr.IsNull(indices)) { Panic("Mesh index allocation failed"); }
+    let table=Ptr.Alloc((count*2+1)*4);
+    if (Ptr.IsNull(table)) { Ptr.Free(indices); Panic("Mesh lookup allocation failed"); }
+    let sorted=!Lookup(data,count,stride,table,indices);
+    if (sorted) { Sort(data,count,stride,table,indices); }
+    Ptr.Free(table);
+    var unique:int64=0;
+    var i:int64=0;
+    while (i<count) {
+        let source=At(indices,i);
+        if (source==i) {
+            if (i!=unique) {
+                let to=Ptr.Add(data,unique*stride);
+                let from=Ptr.Add(data,i*stride);
+                var off:int64=0;
+                if (stride%8==0) {
+                    while (off<stride) {
+                        Ptr.StoreI64(Ptr.Add(to,off),Ptr.LoadI64(Ptr.Add(from,off)));
+                        off+=8;
+                    }
+                } else {
+                    while (off<stride) {
+                        Ptr.StoreI32(Ptr.Add(to,off),Ptr.LoadI32(Ptr.Add(from,off)));
+                        off+=4;
+                    }
+                }
+            }
+            Put(indices,i,unique);
+            unique+=1;
+        } else {
+            Put(indices,i,At(indices,source));
+        }
+        i+=1;
+    }
+    return new Packed{unique:unique,vertexBytes:unique*stride,indexBytes:count*4,indices:indices,sorted:sorted};
+}

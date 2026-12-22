@@ -1,0 +1,365 @@
+// Native desktop units: AppKit points, Win32 client coordinates, X11 pixels.
+// Only call native methods on the thread that owns the window and context.
+import os;
+@Version("1")
+
+fn Objc(name:string)->ptr{return Ptr.Resolve("/usr/lib/libobjc.A.dylib",name);}
+fn Lookup(api:string,name:string)->ptr{
+    let s=Ptr.ToCstr(name);
+    let result=Ptr.CallPtr(Objc(api),s);
+    Ptr.Free(s);return result;
+}
+fn Sel(name:string)->ptr{return Lookup("sel_registerName",name);}
+fn Class(name:string)->ptr{return Lookup("objc_getClass",name);}
+fn User(name:string)->ptr{return Ptr.Resolve("user32.dll",name);}
+fn X11(name:string)->ptr{return Ptr.Resolve("libX11.so.6",name);}
+
+// NSInvocation handles by-value NSPoint/NSSize/NSRect arguments and
+// structure-return conventions on both x86_64 and Apple Silicon.
+fn Invocation(msg:ptr,target:ptr,method:string)->ptr{
+    let sel=Sel(method);
+    let sig=Ptr.CallPtr(msg,target,Sel("methodSignatureForSelector:"),sel);
+    if(Ptr.IsNull(sig)){return Ptr.Null();}
+    let call=Ptr.CallPtr(msg,Class("NSInvocation"),Sel("invocationWithMethodSignature:"),sig);
+    if(!Ptr.IsNull(call)){
+        Ptr.CallVoid(msg,call,Sel("setTarget:"),target);
+        Ptr.CallVoid(msg,call,Sel("setSelector:"),sel);
+    }
+    return call;
+}
+
+fn Rect(msg:ptr,target:ptr,method:string,buf:ptr,arg:bool)->bool {
+    let call=Invocation(msg,target,method);
+    if(Ptr.IsNull(call)){return false;}
+    if(arg){Ptr.CallVoid(msg,call,Sel("setArgument:atIndex:"),buf,2);}
+    if(method=="frameRectForContentRect:styleMask:"){
+        Ptr.StoreI64(Ptr.Add(buf,32),15);
+        Ptr.CallVoid(msg,call,Sel("setArgument:atIndex:"),Ptr.Add(buf,32),3);
+    }
+    Ptr.CallVoid(msg,call,Sel("invoke"));
+    Ptr.CallVoid(msg,call,Sel("getReturnValue:"),buf);
+    return true;
+}
+
+fn Coord(buf:ptr,index:int64)->int64{
+    let value=Math.Floor(Ptr.LoadF64(Ptr.Add(buf,index*8))+0.5);
+    return value as int64;
+}
+fn WriteRect(buf:ptr,x:int64,y:int64,w:int64,h:int64){
+    Ptr.StoreF64(buf,x as float64);Ptr.StoreF64(Ptr.Add(buf,8),y as float64);
+    Ptr.StoreF64(Ptr.Add(buf,16),w as float64);Ptr.StoreF64(Ptr.Add(buf,24),h as float64);
+}
+
+// Xlib returns format-32 CARDINAL values as native long on LP64.
+fn Property(dpy:ptr,id:int64,name:string,start:int64,n:int64,buf:ptr)->bool{
+    let text=Ptr.ToCstr(name);
+    let atom=Ptr.CallI64(X11("XInternAtom"),dpy,text,1);
+    Ptr.Free(text);
+    if(atom==0){return false;}
+    let ret=Ptr.Add(buf,32);Ptr.StorePtr(ret,Ptr.Null());
+    let status=Ptr.CallI32(X11("XGetWindowProperty"),dpy,id,atom,start,n,0,6,
+        buf,Ptr.Add(buf,8),Ptr.Add(buf,16),Ptr.Add(buf,24),ret);
+    let data=Ptr.LoadPtr(ret);
+    if(Ptr.IsNull(data)){return false;}
+    let valid=status==0 && Ptr.LoadI64(buf)==6 && Ptr.LoadI32(Ptr.Add(buf,8))==32 && Ptr.LoadI64(Ptr.Add(buf,16))==n;
+    if(valid){
+        var i:int64=0;
+        while(i<n){Ptr.StoreI64(Ptr.Add(buf,i*8),Ptr.LoadI64(Ptr.Add(data,i*8)));i+=1;}
+    }
+    Ptr.CallVoid(X11("XFree"),data);
+    return valid;
+}
+
+fn Geometry(dpy:ptr,id:int64,buf:ptr)->bool{
+    return Ptr.CallI32(X11("XGetGeometry"),dpy,id,buf,Ptr.Add(buf,8),Ptr.Add(buf,12),
+        Ptr.Add(buf,16),Ptr.Add(buf,20),Ptr.Add(buf,24),Ptr.Add(buf,28))!=0;
+}
+
+pub class Surface{
+    ok:bool;error:string;
+    screenWidth:int64;screenHeight:int64;
+    workX:int64;workY:int64;workWidth:int64;workHeight:int64;
+    frameWidth:int64;frameHeight:int64;
+    width:int64;height:int64;scale:float64;
+    logicalWidth:int64;logicalHeight:int64;pixelWidth:int64;pixelHeight:int64;
+    cglWidth:int64;cglHeight:int64;cglStatus:int64;
+    minWidth:int64;minHeight:int64;
+    msg:ptr;factor:ptr;
+
+    fn Fail(reason:string)->bool{self.error=reason;self.ok=false;return false;}
+
+    fn Choose(margin:int64)->bool{
+        if(self.workWidth<16 || self.workWidth>1000000 || self.workHeight<9 || self.workHeight>1000000 ||
+            margin<0 || margin>100000 || self.frameWidth<0 || self.frameHeight<0 ||
+            self.frameWidth>self.workWidth || self.frameHeight>self.workHeight){
+            return self.Fail("Invalid visible work area");
+        }
+        let units=Math.Imin((self.workWidth-self.frameWidth-2*margin)/16,(self.workHeight-self.frameHeight-2*margin)/9);
+        if(units<1){return self.Fail("No 16:9 content fits in the visible work area");}
+        self.width=units*16;self.height=units*9;self.ok=true;self.error="";
+        return true;
+    }
+
+    fn Screen(screen:ptr,buf:ptr)->bool{
+        if(Ptr.IsNull(screen) || !Rect(self.msg,screen,"frame",buf,false)){return self.Fail("NSScreen.frame unavailable");}
+        self.screenWidth=Coord(buf,2);self.screenHeight=Coord(buf,3);
+        if(!Rect(self.msg,screen,"visibleFrame",buf,false)){return self.Fail("NSScreen.visibleFrame unavailable");}
+        self.workX=Coord(buf,0);self.workY=Coord(buf,1);
+        self.workWidth=Coord(buf,2);self.workHeight=Coord(buf,3);
+        self.scale=Ptr.CallF64(self.msg,screen,self.factor);
+        WriteRect(buf,0,0,960,540);
+        if(!Rect(self.msg,Class("NSWindow"),"frameRectForContentRect:styleMask:",buf,true)){
+            return self.Fail("NSWindow frame metrics unavailable");
+        }
+        self.frameWidth=Coord(buf,2)-960;self.frameHeight=Coord(buf,3)-540;
+        return self.Choose(16);
+    }
+
+    pub fn Changed(hwnd:ptr,w:int64,h:int64)->bool{
+        if(!self.ok || Ptr.IsNull(hwnd) || w!=self.logicalWidth || h!=self.logicalHeight){return true;}
+        if(!Ptr.IsNull(self.msg)){return Ptr.CallF64(self.msg,hwnd,self.factor)!=self.scale;}
+        return false;
+    }
+
+    fn MacBounds(win:ptr,view:ptr,context:ptr,buf:ptr)->bool{
+        if(Ptr.CallPtr(self.msg,win,Sel("contentView"))!=view ||
+           Ptr.CallPtr(self.msg,view,Sel("openGLContext"))!=context){return self.Fail("Window, view and GL context do not match");}
+        if(!self.Screen(Ptr.CallPtr(self.msg,win,Sel("screen")),buf)){return false;}
+        self.scale=Ptr.CallF64(self.msg,win,self.factor);
+        if(!Rect(self.msg,view,"bounds",buf,false)){return self.Fail("NSView.bounds unavailable");}
+        self.logicalWidth=Coord(buf,2);self.logicalHeight=Coord(buf,3);
+        return true;
+    }
+
+    fn MacMeasure(win:ptr,view:ptr,context:ptr,buf:ptr)->bool{
+        if(!self.MacBounds(win,view,context,buf)){return false;}
+        if(Ptr.CallI64(self.msg,view,Sel("wantsBestResolutionOpenGLSurface"))%256==0){
+            return self.Fail("NSOpenGLView best-resolution surface was not enabled");
+        }
+        Ptr.CallVoid(self.msg,context,Sel("update"));
+        if(!Rect(self.msg,view,"convertRectToBacking:",buf,true)){return self.Fail("NSView backing conversion unavailable");}
+        self.pixelWidth=Coord(buf,2);self.pixelHeight=Coord(buf,3);
+        // CGLTypes.h: kCGLCPSurfaceBackingSize (304) is a separate
+        // diagnostic. In particular a layer-backed drawable can return
+        // kCGLBadDrawable. Never substitute inferred values for this result.
+        self.cglStatus= -1;self.cglWidth=0;self.cglHeight=0;
+        let cgl=Ptr.CallPtr(self.msg,context,Sel("CGLContextObj"));
+        let get=Ptr.Resolve("/System/Library/Frameworks/OpenGL.framework/OpenGL","CGLGetParameter");
+        if(!Ptr.IsNull(cgl) && !Ptr.IsNull(get)){
+            Ptr.StoreI64(buf,0);
+            self.cglStatus=Ptr.CallI32(get,cgl,304,buf);
+            if(self.cglStatus==0){
+                self.cglWidth=Ptr.LoadI32(buf);self.cglHeight=Ptr.LoadI32(Ptr.Add(buf,4));
+            }
+        }
+        if(self.logicalWidth<1 || self.logicalHeight<1 || self.pixelWidth<1 || self.pixelHeight<1){
+            return self.Fail("Empty NSView or backing");
+        }
+        self.ok=true;self.error="";
+        return true;
+    }
+
+    fn MacResize(win:ptr,view:ptr,context:ptr,buf:ptr,w:int64,h:int64)->bool{
+        if(!self.MacBounds(win,view,context,buf)){return false;}
+        let width=Math.Imax(self.minWidth,Math.Imin(w,self.workWidth-self.frameWidth-32));
+        let height=Math.Imax(self.minHeight,Math.Imin(h,self.workHeight-self.frameHeight-32));
+        WriteRect(buf,0,0,width,height);
+        if(!Rect(self.msg,win,"frameRectForContentRect:",buf,true)){return self.Fail("Cannot calculate window frame");}
+        let outerW=Coord(buf,2);let outerH=Coord(buf,3);
+        if(outerW>self.workWidth || outerH>self.workHeight){return self.Fail("Window exceeds visible desktop");}
+        WriteRect(buf,self.workX+(self.workWidth-outerW)/2,self.workY+(self.workHeight-outerH)/2,outerW,outerH);
+        let call=Invocation(self.msg,win,"setFrame:display:");
+        if(Ptr.IsNull(call)){return self.Fail("Cannot resize window");}
+        Ptr.StoreI64(Ptr.Add(buf,32),1);
+        Ptr.CallVoid(self.msg,call,Sel("setArgument:atIndex:"),buf,2);
+        Ptr.CallVoid(self.msg,call,Sel("setArgument:atIndex:"),Ptr.Add(buf,32),3);
+        Ptr.CallVoid(self.msg,call,Sel("invoke"));
+        return self.MacMeasure(win,view,context,buf);
+    }
+
+    fn MacOpen(win:ptr,view:ptr,context:ptr,buf:ptr)->bool{
+        if(!self.MacBounds(win,view,context,buf)){return false;}
+        let min=Invocation(self.msg,win,"setContentMinSize:");
+        if(Ptr.IsNull(min)){return self.Fail("Cannot constrain window size");}
+        self.minWidth=Math.Imin(self.minWidth,self.width);self.minHeight=Math.Imin(self.minHeight,self.height);
+        Ptr.StoreF64(buf,self.minWidth as float64);Ptr.StoreF64(Ptr.Add(buf,8),self.minHeight as float64);
+        Ptr.CallVoid(self.msg,min,Sel("setArgument:atIndex:"),buf,2);
+        Ptr.CallVoid(self.msg,min,Sel("invoke"));
+        Ptr.CallVoid(self.msg,view,Sel("setWantsBestResolutionOpenGLSurface:"),1);
+        return self.MacResize(win,view,context,buf,self.logicalWidth,self.logicalHeight);
+    }
+
+    fn WinArea(win:ptr,buf:ptr)->bool{
+        let monitor=Ptr.CallPtr(User("MonitorFromWindow"),win,2);
+        Ptr.StoreI32(buf,40);
+        if(Ptr.IsNull(monitor) || Ptr.CallI32(User("GetMonitorInfoW"),monitor,buf)==0){
+            return self.Fail("GetMonitorInfoW failed");
+        }
+        self.screenWidth=Ptr.LoadI32(Ptr.Add(buf,12))-Ptr.LoadI32(Ptr.Add(buf,4));
+        self.screenHeight=Ptr.LoadI32(Ptr.Add(buf,16))-Ptr.LoadI32(Ptr.Add(buf,8));
+        self.workX=Ptr.LoadI32(Ptr.Add(buf,20));self.workY=Ptr.LoadI32(Ptr.Add(buf,24));
+        self.workWidth=Ptr.LoadI32(Ptr.Add(buf,28))-self.workX;
+        self.workHeight=Ptr.LoadI32(Ptr.Add(buf,32))-self.workY;
+        if(Ptr.IsNull(win)){
+            Ptr.StoreI64(buf,0); Ptr.StoreI64(Ptr.Add(buf,8),0);
+            if(Ptr.CallI32(User("AdjustWindowRectEx"),buf,114229248,0,0)==0){return self.Fail("AdjustWindowRectEx failed");}
+            self.frameWidth=Ptr.LoadI32(Ptr.Add(buf,8))-Ptr.LoadI32(buf);
+            self.frameHeight=Ptr.LoadI32(Ptr.Add(buf,12))-Ptr.LoadI32(Ptr.Add(buf,4));
+        }else{
+            if(!self.Client(win,buf)){return false;}
+            if(Ptr.CallI32(User("GetWindowRect"),win,buf)==0){return self.Fail("GetWindowRect failed");}
+            self.frameWidth=Ptr.LoadI32(Ptr.Add(buf,8))-Ptr.LoadI32(buf)-self.logicalWidth;
+            self.frameHeight=Ptr.LoadI32(Ptr.Add(buf,12))-Ptr.LoadI32(Ptr.Add(buf,4))-self.logicalHeight;
+        }
+        return self.Choose(16);
+    }
+
+    fn Client(win:ptr,buf:ptr)->bool{
+        if(Ptr.CallI32(User("GetClientRect"),win,buf)==0){return self.Fail("GetClientRect failed");}
+        self.logicalWidth=Ptr.LoadI32(Ptr.Add(buf,8)); self.logicalHeight=Ptr.LoadI32(Ptr.Add(buf,12));
+        self.pixelWidth=self.logicalWidth;self.pixelHeight=self.logicalHeight;
+        return true;
+    }
+
+    fn Windows(win:ptr,buf:ptr,action:int32,w:int64,h:int64)->bool{
+        if(!self.WinArea(win,buf)){return false;}
+        self.minWidth=Math.Imin(self.minWidth,self.width);self.minHeight=Math.Imin(self.minHeight,self.height);
+        if(action==0 && (Ptr.CallI32(User("IsIconic"),win)!=0 ||
+            (self.logicalWidth>=self.minWidth && self.logicalHeight>=self.minHeight))){return true;}
+        var cw=w;var ch=h;
+        if(action==1){
+            // Win32 CreateWindowEx accepts outer dimensions.
+            cw=self.logicalWidth+self.frameWidth;ch=self.logicalHeight+self.frameHeight;
+        }else if(action==0){cw=self.logicalWidth;ch=self.logicalHeight;}
+        let outerW=Math.Imin(self.workWidth-32,Math.Imax(cw,self.minWidth)+self.frameWidth);
+        let outerH=Math.Imin(self.workHeight-32,Math.Imax(ch,self.minHeight)+self.frameHeight);
+        if(Ptr.CallI32(User("SetWindowPos"),win,0,self.workX+(self.workWidth-outerW)/2,
+            self.workY+(self.workHeight-outerH)/2,outerW,outerH,20)==0){return self.Fail("SetWindowPos failed");}
+        return self.Client(win,buf);
+    }
+
+    fn LinuxArea(dpy:ptr,buf:ptr)->bool{
+        let screen=Ptr.CallI32(X11("XDefaultScreen"),dpy);
+        let root=Ptr.CallI64(X11("XDefaultRootWindow"),dpy);
+        self.screenWidth=Ptr.CallI32(X11("XDisplayWidth"),dpy,screen);
+        self.screenHeight=Ptr.CallI32(X11("XDisplayHeight"),dpy,screen);
+        var desktop:int64=0;
+        if(Property(dpy,root,"_NET_CURRENT_DESKTOP",0,1,buf)){desktop=Ptr.LoadI64(buf);}
+        if(desktop<0 || desktop>65535 || !Property(dpy,root,"_NET_WORKAREA",desktop*4,4,buf)){
+            return self.Fail("X11 window manager does not report _NET_WORKAREA");
+        }
+        self.workX=Ptr.LoadI64(buf);self.workY=Ptr.LoadI64(Ptr.Add(buf,8));
+        self.workWidth=Ptr.LoadI64(Ptr.Add(buf,16));self.workHeight=Ptr.LoadI64(Ptr.Add(buf,24));
+        // Reserve decorations until the WM publishes this window's extents.
+        self.frameWidth=16;self.frameHeight=48;
+        return self.Choose(16);
+    }
+
+    fn Linux(win:ptr,dpy:ptr,buf:ptr,action:int32,w:int64,h:int64)->bool{
+        // The pinned X11 host stores its Window XID in the first word.
+        let id=Ptr.LoadI64(win);
+        if(action!=0){
+            if(!self.LinuxArea(dpy,buf)){return false;}
+            if(Property(dpy,id,"_NET_FRAME_EXTENTS",0,4,buf)){
+                self.frameWidth=Ptr.LoadI64(buf)+Ptr.LoadI64(Ptr.Add(buf,8));
+                self.frameHeight=Ptr.LoadI64(Ptr.Add(buf,16))+Ptr.LoadI64(Ptr.Add(buf,24));
+                if(!self.Choose(16)){return false;}
+            }
+            self.minWidth=Math.Imin(self.minWidth,self.width);self.minHeight=Math.Imin(self.minHeight,self.height);
+            let hints=Ptr.CallPtr(X11("XAllocSizeHints"));
+            if(Ptr.IsNull(hints)){return self.Fail("XAllocSizeHints failed");}
+            Ptr.StoreI64(hints,16);
+            Ptr.StoreI32(Ptr.Add(hints,24),self.minWidth);Ptr.StoreI32(Ptr.Add(hints,28),self.minHeight);
+            Ptr.CallVoid(X11("XSetWMNormalHints"),dpy,id,hints);
+            Ptr.CallVoid(X11("XFree"),hints);
+            var cw=w;var ch=h;
+            if(action==1){
+                if(!Geometry(dpy,id,buf)){return self.Fail("XGetGeometry failed");}
+                cw=Ptr.LoadI32(Ptr.Add(buf,16)); ch=Ptr.LoadI32(Ptr.Add(buf,20));
+            }
+            cw=Math.Imin(self.workWidth-self.frameWidth-32,Math.Imax(cw,self.minWidth));
+            ch=Math.Imin(self.workHeight-self.frameHeight-32,Math.Imax(ch,self.minHeight));
+            Ptr.CallI32(X11("XMoveResizeWindow"),dpy,id,self.workX+(self.workWidth-cw-self.frameWidth)/2,
+                self.workY+(self.workHeight-ch-self.frameHeight)/2,cw,ch);
+            Ptr.CallI32(X11("XSync"),dpy,0);
+        }
+        if(!Geometry(dpy,id,buf)){return self.Fail("XGetGeometry failed");}
+        self.logicalWidth=Ptr.LoadI32(Ptr.Add(buf,16));self.logicalHeight=Ptr.LoadI32(Ptr.Add(buf,20));
+        self.pixelWidth=self.logicalWidth;self.pixelHeight=self.logicalHeight;
+        return true;
+    }
+
+    fn Run(hwnd:ptr,dc:ptr,rc:ptr,action:int32,w:int64,h:int64)->bool{
+        if(Ptr.IsNull(hwnd) || Ptr.IsNull(dc) || Ptr.IsNull(rc)){return self.Fail("Missing native window handles");}
+        let buf=Ptr.Alloc(128);
+        if(Ptr.IsNull(buf)){return self.Fail("Cannot allocate desktop query");}
+        var success=false;
+        if(!Ptr.IsNull(self.msg)){
+            let pool=Ptr.CallPtr(Objc("objc_autoreleasePoolPush"));
+            if(action==0){success=self.MacMeasure(hwnd,dc,rc,buf);}
+            else if(action==1){success=self.MacOpen(hwnd,dc,rc,buf);}
+            else{success=self.MacResize(hwnd,dc,rc,buf,w,h);}
+            Ptr.CallVoid(Objc("objc_autoreleasePoolPop"),pool);
+        }else if(os.platform()=="windows"){success=self.Windows(hwnd,buf,action,w,h);}
+        else if(os.platform()=="linux"){success=self.Linux(hwnd,dc,buf,action,w,h);}
+        else{self.Fail("Unsupported native desktop");}
+        Ptr.Free(buf);
+        return success;
+    }
+
+    pub fn Configure(hwnd:ptr,dc:ptr,rc:ptr,minW:int64,minH:int64)->bool{
+        if(minW<=0 || minH<=0){return self.Fail("Invalid minimum content size");}
+        self.minWidth=minW;self.minHeight=minH;
+        return self.Run(hwnd,dc,rc,1,0,0);
+    }
+
+    pub fn Measure(hwnd:ptr,dc:ptr,rc:ptr)->bool{return self.Run(hwnd,dc,rc,0,0,0);}
+
+    pub fn Resize(hwnd:ptr,dc:ptr,rc:ptr,w:int64,h:int64)->bool{
+        if(w<1 || h<1){return self.Fail("Invalid requested content size");}
+        return self.Run(hwnd,dc,rc,2,w,h);
+    }
+
+    pub fn ProbeHost(){
+        let platform=os.platform();
+        if(platform=="macos"){
+            let native=Ptr.Resolve("/System/Library/Frameworks/AppKit.framework/AppKit","NSApplicationMain");
+            if(Ptr.IsNull(native)){self.Fail("AppKit unavailable");return;}
+            let pool=Ptr.CallPtr(Objc("objc_autoreleasePoolPush"));
+            self.msg=Objc("objc_msgSend");self.factor=Sel("backingScaleFactor");
+            let screen=Ptr.CallPtr(self.msg,Class("NSScreen"),Sel("mainScreen"));
+            let buf=Ptr.Alloc(48);
+            self.Screen(screen,buf);
+            Ptr.Free(buf);Ptr.CallVoid(Objc("objc_autoreleasePoolPop"),pool);
+            return;
+        }
+        let buf=Ptr.Alloc(128);
+        if(Ptr.IsNull(buf)){self.Fail("Desktop query allocation failed");return;}
+        if(platform=="windows"){
+            self.WinArea(Ptr.Null(),buf);
+        }else if(platform=="linux"){
+            let dpy=Ptr.CallPtr(X11("XOpenDisplay"),Ptr.Null());
+            if(Ptr.IsNull(dpy)){self.Fail("X11 display unavailable");}
+            else{self.LinuxArea(dpy,buf);Ptr.CallI32(X11("XCloseDisplay"),dpy);}
+        }else{self.Fail("Desktop work area unavailable on "+platform);}
+        Ptr.Free(buf);
+    }
+}
+
+fn Empty()->Surface{
+    return new Surface{ok:false,error:"No display",screenWidth:0,screenHeight:0,
+        workX:0,workY:0,workWidth:0,workHeight:0,frameWidth:0,frameHeight:0,
+        width:0,height:0,scale:1.0,logicalWidth:0,logicalHeight:0,pixelWidth:0,pixelHeight:0,
+        cglWidth:0,cglHeight:0,cglStatus: -1,minWidth:1,minHeight:1,msg:Ptr.Null(),factor:Ptr.Null()};
+}
+
+pub fn Fit(workWidth:int64,workHeight:int64,frameWidth:int64,frameHeight:int64,margin:int64)->Surface{
+    let d=Empty();
+    d.workWidth=workWidth;d.workHeight=workHeight;d.frameWidth=frameWidth;d.frameHeight=frameHeight;
+    d.Choose(margin);
+    return d;
+}
+
+pub fn Probe()->Surface{
+    let d=Empty();d.ProbeHost();return d;
+}

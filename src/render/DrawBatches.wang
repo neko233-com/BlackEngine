@@ -1,0 +1,128 @@
+// Ordered, non-indexed submission for one pipeline/layout per run. Pass and
+// material kind must identify the remaining shading and fixed-function state.
+// Insert Barrier before changing anything outside this key. Never sort.
+import binary;
+@Version("1")
+
+let Limit:int64=2147483647;
+
+fn Whole(primitive:int32,count:int64)->bool {
+    if (count<=0 || count>Limit) { return false; }
+    if (primitive==4) { return count%3==0; }
+    if (primitive==7) { return count%4==0; }
+    if (primitive==1) { return count%2==0; }
+    // Strip and fan streams would acquire extra seam primitives.
+    return primitive==0;
+}
+
+pub class Draw {
+    start:int64; count:int64; tex:int64; kind:int32; pass:int32;
+    firstInstance:int32; instances:int32;
+    primitive:int32; geometry:int64; dynamic:bool;
+}
+
+pub class Plan {
+    // Only draws[0..used) and vertexCount*strideBytes are live. Reset
+    // overwrites records in place. Submit before starting the next frame.
+    draws:List<Draw>; used:int32; inputs:int32;
+    vertices:bytes; strideBytes:int32; vertexCount:int32;
+    barrier:bool;
+
+    pub fn Reset() {
+        self.used=0;
+        self.inputs=0;
+        self.vertexCount=0;
+        self.barrier=false;
+    }
+
+    pub fn Barrier() { self.barrier=true; }
+
+    fn Append(geometry:int64,primitive:int32,start:int64,count:int64,
+              textureId:int64,kind:int32,pass:int32,instanceIndex:int32,dynamic:bool)->bool {
+        if (!Whole(primitive,count) || start<0 || start>Limit-count || instanceIndex<0 ||
+            geometry<0 || self.inputs>=Limit) { return false; }
+        if (self.used>0 && !self.barrier) {
+            let d=self.draws.Get(self.used-1);
+            if (d.geometry==geometry && d.primitive==primitive && d.dynamic==dynamic &&
+                d.tex==textureId && d.kind==kind && d.pass==pass) {
+                if (dynamic) {
+                    if (d.start+d.count==start) {
+                        d.count+=count;
+                        self.inputs+=1;
+                        return true;
+                    }
+                } else if (d.start==start && d.count==count &&
+                           (d.firstInstance as int64)+(d.instances as int64)==instanceIndex) {
+                    d.instances+=1;
+                    self.inputs+=1;
+                    return true;
+                }
+            }
+        }
+        // Capacity failures leave prior commands and pending barriers intact.
+        if (self.used==self.draws.Len()) { return false; }
+        let next=self.draws.Get(self.used);
+        next.start=start; next.count=count; next.tex=textureId;
+        next.kind=kind; next.pass=pass; next.firstInstance=instanceIndex;
+        next.instances=1; next.primitive=primitive; next.geometry=geometry;
+        next.dynamic=dynamic;
+        self.used+=1;
+        self.inputs+=1;
+        self.barrier=false;
+        return true;
+    }
+
+    // Single shared immutable triangle stream. Shader instance data starts
+    // at firstInstance, not necessarily at zero when the input is sparse.
+    pub fn Push(start:int64,count:int64,textureId:int64,kind:int32,pass:int32,instanceIndex:int32)->bool {
+        return self.Append(0,4,start,count,textureId,kind,pass,instanceIndex,false);
+    }
+
+    pub fn PushStatic(geometry:int64,primitive:int32,start:int64,count:int64,
+                      textureId:int64,kind:int32,pass:int32,instanceIndex:int32)->bool {
+        return self.Append(geometry,primitive,start,count,textureId,kind,pass,instanceIndex,false);
+    }
+
+    // No-copy ranges in a caller-owned mapped buffer, native array or VBO.
+    // The caller bounds writes and keeps its buffer alive through submission.
+    // One positive geometry handle identifies each backing store and layout.
+    pub fn PushRange(geometry:int64,primitive:int32,start:int64,count:int64,
+                     textureId:int64,kind:int32,pass:int32)->bool {
+        if (geometry<=0) { return false; }
+        return self.Append(geometry,primitive,start,count,textureId,kind,pass,0,true);
+    }
+
+    // Pack pretransformed vertices from independent CPU meshes. A single
+    // upload uses geometry zero and vertex offsets, never byte offsets.
+    pub fn PushDynamic(data:bytes,byteOffset:int32,count:int32,textureId:int64,
+                       kind:int32,pass:int32,primitive:int32)->bool {
+        if (self.strideBytes==0 || count<=0 || byteOffset<0 || byteOffset>data.Len()) { return false; }
+        let dst=self.vertexCount*self.strideBytes;
+        let length=(count as int64)*(self.strideBytes as int64);
+        if (length>self.vertices.Len()-dst || length>data.Len()-byteOffset) { return false; }
+        if (!self.Append(0,primitive,self.vertexCount as int64,count as int64,textureId,kind,pass,0,true)) {
+            return false;
+        }
+        Assert(binary.copy(self.vertices,dst,data,byteOffset,length as int32));
+        self.vertexCount+=count;
+        return true;
+    }
+}
+
+// Allocate at upload or resize time. Static and external-only plans pass
+// zero for both dimensions. No growth, staging or sort happens in Push.
+pub fn New(maxDraws:int32,dynamicVertices:int32,strideBytes:int32)->Plan {
+    Assert(maxDraws>0 && maxDraws<=1048576);
+    Assert(dynamicVertices>=0 && strideBytes>=0 && (dynamicVertices==0)==(strideBytes==0));
+    let size=(dynamicVertices as int64)*(strideBytes as int64);
+    Assert(size<=536870912);
+    let p=new Plan{draws:List.New(),used:0,inputs:0,vertices:Bytes.New(size as int32),
+                   strideBytes:strideBytes,vertexCount:0,barrier:false};
+    var i:int32=0;
+    while (i<maxDraws) {
+        p.draws.Push(new Draw{start:0,count:0,tex:0,kind:0,pass:0,firstInstance:0,
+            instances:0,primitive:0,geometry:0,dynamic:false});
+        i+=1;
+    }
+    return p;
+}

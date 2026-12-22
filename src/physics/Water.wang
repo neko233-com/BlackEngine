@@ -1,0 +1,311 @@
+// Surface waves and ballistic spray, 60 Hz. Positions, displacement
+// and velocity/tick use signed integer micrometres. Grid centre is (0,0).
+@Version("1")
+
+fn ClampHeight(h:int64)->int64 {
+    if(h< -31750){return -31750;}
+    if(h>31750){return 31750;}
+    return h;
+}
+
+pub class Field {
+    size:int32; cell:int64;
+    grid:List<int64>; base:int32;
+    // Active simulation bounds and accumulated upload bounds are independent.
+    x0:int32; y0:int32; x1:int32; y1:int32;
+    loX:int32; loY:int32; hiX:int32; hiY:int32;
+    left:int32; top:int32; width:int32; height:int32; pixels:bytes;
+
+    fn Dirty(x:int32,y:int32,r:int32,b:int32){
+        if(x<self.loX){self.loX=x;} if(y<self.loY){self.loY=y;}
+        if(r>self.hiX){self.hiX=r;} if(b>self.hiY){self.hiY=b;}
+    }
+
+    pub fn Invalidate(){self.Dirty(0,0,self.size-1,self.size-1);}
+
+    pub fn Height(x:int32,y:int32)->int64 {
+        Assert(x>=0 && x<self.size && y>=0 && y<self.size);
+        return self.grid.Get(self.base+y*self.size+x);
+    }
+
+    pub fn Impulse(x:int64,z:int64,amount:int64)->bool {
+        let half=(self.size as int64)*self.cell/2;
+        if(amount==0 || x< -half || x>=half || z< -half || z>=half){return false;}
+        let ix=(x+half)/self.cell; let iz=(z+half)/self.cell;
+        let a=ix as int32; let b=iz as int32;
+        let n=self.size;
+        if(a<1 || b<1 || a>=n-1 || b>=n-1){return false;}
+        let value=ClampHeight(amount);
+        var y=b-1;
+        while(y<=b+1){
+            var col=a-1;
+            while(col<=a+1){
+                if(y>0 && y<n-1 && col>0 && col<n-1){
+                    let i=self.base+y*n+col;
+                    var h=value;
+                    if(col!=a){h/=2;} if(y!=b){h/=2;}
+                    self.grid.Set(i,ClampHeight(self.grid.Get(i)+h));
+                }
+                col+=1;
+            }
+            y+=1;
+        }
+        if(a-1<self.x0){self.x0=a-1;} if(b-1<self.y0){self.y0=b-1;}
+        if(a+1>self.x1){self.x1=a+1;} if(b+1>self.y1){self.y1=b+1;}
+        self.Dirty(a-1,b-1,a+1,b+1);
+        return true;
+    }
+
+    // Damped leapfrog wave equation. Courant squared = 0.265 (< 1/2).
+    // Extra damping near the fixed border attenuates reflected waves.
+    pub fn Step(){
+        if(self.x0>self.x1){return;}
+        let n=self.size;
+        var x0=self.x0-1; var y0=self.y0-1;
+        var x1=self.x1+1; var y1=self.y1+1;
+        if(x0<1){x0=1;} if(y0<1){y0=1;}
+        if(x1>n-2){x1=n-2;} if(y1>n-2){y1=n-2;}
+        let src=self.base; let dst=n*n-src;
+        let buffer=self.grid;
+        self.x0=n; self.y0=n; self.x1= -1; self.y1= -1;
+        var y=y0;
+        while(y<=y1){
+            var x=x0;
+            while(x<=x1){
+                let j=y*n+x; let i=src+j;
+                let h=buffer.Get(i);
+                let old=buffer.Get(dst+j);
+                let lap=buffer.Get(i-n)+buffer.Get(i+n)+buffer.Get(i-1)+buffer.Get(i+1)-4*h;
+                var drag:int64=980;
+                if(x<4 || y<4 || x>=n-4 || y>=n-4){drag=805;}
+                let next=ClampHeight((998*h+drag*(h-old)+265*lap)/1000);
+                buffer.Set(dst+j,next);
+                if(h!=0 || next!=0){
+                    if(x<self.x0){self.x0=x;} if(y<self.y0){self.y0=y;}
+                    if(x>self.x1){self.x1=x;} if(y>self.y1){self.y1=y;}
+                }
+                x+=1;
+            }
+            y+=1;
+        }
+        self.base=dst;
+        self.Dirty(x0,y0,x1,y1);
+    }
+
+    // Packed contiguous RGBA8 rectangle. R = current, G = preceding tick.
+    // Decode either as (channel * 255 - 128) * 0.00025 metres.
+    pub fn Pack()->bool {
+        if(self.hiX<self.loX){return false;}
+        self.left=self.loX; self.top=self.loY;
+        self.width=self.hiX-self.loX+1; self.height=self.hiY-self.loY+1;
+        let n=self.size; let previous=n*n-self.base;
+        var y=self.loY; var k:int32=0;
+        while(y<=self.hiY){
+            var x=self.loX;
+            while(x<=self.hiX){
+                let i=y*n+x;
+                self.pixels[k]=128+(self.grid.Get(self.base+i) as int32)/250;
+                self.pixels[k+1]=128+(self.grid.Get(previous+i) as int32)/250;
+                self.pixels[k+2]=0; self.pixels[k+3]=255;
+                k+=4;x+=1;
+            }
+            y+=1;
+        }
+        self.loX=n;self.loY=n;self.hiX= -1;self.hiY= -1;
+        return true;
+    }
+
+    pub fn Hash()->int64 {
+        var h=(self.cell*31+self.size)%2147483647;
+        var i:int32=0;
+        while(i<self.size*self.size){
+            h=(h*65599+self.grid.Get(self.base+i)+32768)%2147483647;
+            h=(h*65599+self.grid.Get(self.size*self.size-self.base+i)+32768)%2147483647;
+            i+=1;
+        }
+        return h;
+    }
+}
+
+pub fn Grid(size:int32,cell:int64)->Field {
+    Assert(size>=5 && size<=512 && cell>=100 && cell<=10000000);
+    let data:List<int64> = List.New();
+    while(data.Len()<2*size*size){data.Push(0);}
+    return new Field{size:size,cell:cell,grid:data,base:0,x0:size,y0:size,x1:-1,y1:-1,
+        loX:0,loY:0,hiX:size-1,hiY:size-1,left:0,top:0,width:0,height:0,pixels:Bytes.New(size*size*4)};
+}
+
+pub class Ring {x:int64;z:int64;born:int64;strength:int64;}
+pub class Drop {
+    alive:bool;x:int64;y:int64;z:int64;
+    vx:int64;vy:int64;vz:int64;size:int64;
+    fn Launch(x:int64,z:int64,dx:int64,dz:int64,up:int64,r:int64){
+        self.alive=true;self.x=x;self.y=3000;self.z=z;
+        self.vx=dx;self.vy=up;self.vz=dz;self.size=r;
+    }
+    fn Fall(){
+        self.x+=self.vx;self.z+=self.vz;
+        self.y+=self.vy-1362;self.vy-=2725;
+    }
+    fn End(){self.alive=false;}
+}
+
+// Tapered vertical colliders are tested in registration order. Axis
+// endpoints and the usable interval are independent (attachment offsets).
+pub class Target {
+    id:int32; x0:int64; z0:int64; x1:int64; z1:int64;
+    y0:int64; y1:int64; low:int64; high:int64;
+    radius:int64; taperOrigin:int64; taperDivisor:int64;
+
+    pub fn Move(x0:int64,z0:int64,x1:int64,z1:int64){
+        Assert(x0>= -1000000000 && x0<=1000000000 && x1>= -1000000000 && x1<=1000000000);
+        Assert(z0>= -1000000000 && z0<=1000000000 && z1>= -1000000000 && z1<=1000000000);
+        self.x0=x0;self.z0=z0;self.x1=x1;self.z1=z1;
+    }
+}
+
+pub fn Axis(y:int64,base:int64,top:int64,y0:int64,y1:int64)->int64{
+    return base+(top-base)*(y-y0)/(y1-y0);
+}
+
+pub class Bead {
+    dx:int64;dz:int64;y:int64;born:int64;target:int32;
+    fn Set(dx:int64,dz:int64,h:int64,t:int64,target:int32){
+        self.dx=dx;self.dz=dz;self.y=h;self.born=t;self.target=target;
+    }
+}
+
+pub class Pool {
+    tick:int64;active:int32;contacts:int64;
+    field:Field;targets:List<Target>;
+    rings:List<Ring>;drops:List<Drop>;beads:List<Bead>;
+    nextRing:int32;nextDrop:int32;nextBead:int32;
+
+    pub fn AddTarget(id:int32,y0:int64,y1:int64,low:int64,high:int64,radius:int64,taperOrigin:int64,taperDivisor:int64){
+        Assert(id>0 && self.targets.Len()<64 && y0>=0 && y1>y0 && y1<=10000000);
+        Assert(low>=0 && low<=high && high<=10000000 && radius>0 && radius<=10000000);
+        Assert(taperOrigin>=0 && taperOrigin<=10000000 && taperDivisor>=0);
+        var i:int32=0;
+        while(i<self.targets.Len()){Assert(id!=self.targets.Get(i).id);i+=1;}
+        self.targets.Push(new Target{id:id,x0:0,z0:0,x1:0,z1:0,y0:y0,y1:y1,low:low,high:high,
+            radius:radius,taperOrigin:taperOrigin,taperDivisor:taperDivisor});
+    }
+
+    pub fn Splash(x:int64,z:int64,count:int32,strength:int64){
+        Assert(count>=0 && count<=256 && strength>0 && strength<=20000);
+        Assert(x>= -1000000000 && x<=1000000000 && z>= -1000000000 && z<=1000000000);
+        let ring=self.rings.Get(self.nextRing);
+        self.nextRing=(self.nextRing+1)%8;
+        ring.x=x;ring.z=z;ring.born=self.tick;ring.strength=strength;
+        self.field.Impulse(x,z,strength*100);
+        var dx:int64=1000000;var dz:int64=0;
+        var i:int32=0;
+        while(i<count){
+            let d=self.drops.Get(self.nextDrop);
+            self.nextDrop=(self.nextDrop+1)%256;
+            if(!d.alive){self.active+=1;}
+            let seed=((i as int64)*23713+self.tick*733)%65521;
+            var speed=4800+seed%17500;
+            var up=18000+(seed*31)%55000;
+            if(strength<100){speed=speed*2/3;up=up*3/5;}
+            // Mix fine mist with a handful of taller splashes.
+            if(i%4==0){up=62000+seed%8500;}
+            d.Launch(x,z,speed*dx/1000000,speed*dz/1000000,up,3800+seed%8200);
+            let next=(dx*895163-dz*445738)/1000000;
+            dz=(dx*445738+dz*895163)/1000000;dx=next;
+            i+=1;
+        }
+    }
+
+    fn Contact(d:Drop,t:Target)->bool{
+        if(d.y<t.low || d.y>t.high){return false;}
+        let dx=d.x-Axis(d.y,t.x0,t.x1,t.y0,t.y1);
+        let dz=d.z-Axis(d.y,t.z0,t.z1,t.y0,t.y1);
+        var r=t.radius+d.size;
+        if(t.taperDivisor>0){r+=(d.y-t.taperOrigin)/t.taperDivisor;}
+        if(r<=0 || dx>r || dx< -r || dz>r || dz< -r){return false;}
+        let ds=dx*dx+dz*dz;
+        if(ds>r*r || ds==0){return false;}
+        self.beads.Get(self.nextBead).Set(dx,dz,d.y,self.tick,t.id);
+        self.nextBead=(self.nextBead+1)%16;
+        self.contacts+=1;
+        return true;
+    }
+
+    pub fn Tick(){
+        self.tick+=1;
+        self.field.Step();
+        if(self.active==0){return;}
+        var i:int32=0;
+        while(i<self.drops.Len()){
+            let d=self.drops.Get(i);i+=1;
+            if(!d.alive){continue;}
+            d.Fall();
+            var hit=d.y<=0;
+            if(hit){self.field.Impulse(d.x,d.z,d.size/10);}
+            var j:int32=0;
+            while(!hit && j<self.targets.Len()){
+                hit=self.Contact(d,self.targets.Get(j));j+=1;
+            }
+            if(hit){d.End();self.active-=1;}
+        }
+    }
+
+    pub fn WetCount()->int32{
+        var n:int32=0;
+        var i:int32=0;
+        while(i<16){
+            if(self.tick-self.beads.Get(i).born<240){n+=1;}
+            i+=1;
+        }
+        return n;
+    }
+
+    // Caller-supplied event counters can be included in the spray trace.
+    pub fn SprayHash(eventSeed:int64)->int64{
+        var h=self.tick+self.active+self.contacts*167+eventSeed;
+        var i:int32=0;
+        while(i<self.drops.Len()){
+            let d=self.drops.Get(i);
+            if(d.alive){h=(h*65599+d.x*11+d.y*7+d.z*13)%2147483647;}
+            i+=1;
+        }
+        i=0;
+        while(i<16){
+            let b=self.beads.Get(i);
+            h=(h*65599+b.dx+b.dz*17+b.y*31+b.born)%2147483647;
+            i+=1;
+        }
+        return h;
+    }
+    pub fn Hash()->int64{
+        var h=(self.SprayHash(0)*65599+self.field.Hash())%2147483647;
+        var i:int32=0;
+        while(i<self.rings.Len()){
+            let ring=self.rings.Get(i);
+            h=(h*65599+ring.x*7+ring.z*11+ring.born+ring.strength*31)%2147483647;
+            i+=1;
+        }
+        return h;
+    }
+}
+
+pub fn New(size:int32,cell:int64)->Pool {
+    let s=new Pool{tick:0,active:0,contacts:0,rings:List.New(),drops:List.New(),beads:List.New(),
+        nextRing:0,nextDrop:0,nextBead:0,field:Grid(size,cell),targets:List.New()};
+    var i:int32=0;
+    while(i<256){
+        s.drops.Push(new Drop{alive:false,x:0,y:0,z:0,vx:0,vy:0,vz:0,size:0});
+        if(i<16){s.beads.Push(new Bead{dx:0,dz:0,y:0,born: -300,target:0});}
+        if(i<8){s.rings.Push(new Ring{x:0,z:0,born: -300,strength:0});}
+        i+=1;
+    }
+    return s;
+}
+
+
+pub fn Step(pool:Pool,dt_ticks:int64){
+    Assert(dt_ticks>=0);
+    var i:int64=0;
+    while(i<dt_ticks){pool.Tick();i+=1;}
+}

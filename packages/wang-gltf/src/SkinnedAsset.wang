@@ -1,0 +1,808 @@
+// Self-contained skinned GLB. Arrays are indexed in source node, skin
+// palette and concatenated (mesh index, primitive index) order respectively.
+import "lib.wang" as gltf;
+import binary;
+import jsonwire;
+import checksum;
+@Version("1")
+
+pub class Node {
+    name:string; parent:int32; trs:List<float64>; matrix:List<float64>;
+}
+
+pub class Track {
+    node:int32; path:string; mode:string;
+    times:List<float64>; values:List<float64>;
+}
+
+pub class Clip {
+    name:string; duration:float64; tracks:List<Track>;
+}
+
+pub class Texture {
+    data:bytes; mag:int32; min:int32; wrapS:int32; wrapT:int32;
+}
+
+pub class Asset {
+    ok:bool; error:string; fingerprint:string;
+    nodes:List<Node>; order:List<int32>; joints:List<int32>; inverse:List<float64>;
+    positions:List<float64>; normals:List<float64>; colors:List<float64>;
+    indices:List<int32>; bones:List<int32>; weights:List<float64>; clips:List<Clip>;
+    uvs:List<float64>; triangleTextures:List<int32>; textures:List<Texture>;
+
+    fn Skeleton(doc:gltf.Document,buffers:List<bytes>) -> string {
+        let n=doc.Nodes.Len();
+        if (n<1 || n>8192 || doc.Skins.Len()!=1 || doc.Meshes.Len()<1) {
+            return "expected one skin, skinned meshes and 1..8192 nodes";
+        }
+        let owners:List<int32> = List.New();
+        var i:int32=0;
+        while (i<doc.Meshes.Len()) { owners.Push(-1); i+=1; }
+        i=0;
+        while (i<n) {
+            let src=doc.Nodes.Get(i);
+            if (src.Mesh!= -1 || src.Skin!= -1) {
+                if (src.Mesh<0 || src.Mesh>=owners.Len()) { return "missing or invalid mesh index on node "+ToString(i); }
+                if (src.Skin== -1) { return "static mesh unsupported on node "+ToString(i); }
+                if (src.Skin!=0) { return "invalid skin index on node "+ToString(i); }
+                let mesh=src.Mesh as int32;
+                if (owners.Get(mesh)>=0) { return "duplicate mesh instance "+ToString(mesh); }
+                owners.Set(mesh,i);
+            }
+            if (src.Translation.Len()!=3 || src.Rotation.Len()!=4 || src.Scale.Len()!=3) { return "invalid node TRS"; }
+            let norm=Squared(src.Rotation,0);
+            if (!(Math.Abs(norm-1.0)<=0.001)) { return "invalid node TRS"; }
+            // Blending normalizes rotations. Normalize the accepted rest
+            // pose once as well, so its matrix agrees at the fade endpoints.
+            let inv=1.0/Math.Sqrt(norm);
+            let node=new Node {name:src.Name,parent:-1,trs:List.New(),matrix:List.New()};
+            var k:int32=0;
+            while (k<3) { node.trs.Push(src.Translation.Get(k)); k+=1; }
+            k=0;
+            while (k<4) { node.trs.Push(src.Rotation.Get(k)*inv); k+=1; }
+            k=0;
+            while (k<3) { node.trs.Push(src.Scale.Get(k)); k+=1; }
+            if (src.HasMatrix) {
+                if (src.Matrix.Len()!=16 || !Affine(src.Matrix,0)) { return "invalid node matrix"; }
+                k=0;
+                while (k<16) { node.matrix.Push(src.Matrix.Get(k)); k+=1; }
+            }
+            self.nodes.Push(node);
+            i+=1;
+        }
+        i=0;
+        while (i<n) {
+            let children=doc.Nodes.Get(i).Children;
+            var k:int32=0;
+            while (k<children.Len()) {
+                let id=children.Get(k);
+                if (id<0 || id>=n) { return "child node out of range"; }
+                let child=self.nodes.Get(id as int32);
+                if (child.parent>=0) { return "duplicate parent or child"; }
+                child.parent=i;
+                k+=1;
+            }
+            i+=1;
+        }
+        // Use order itself as a queue. A component with no root is cyclic.
+        i=0;
+        while (i<n) {
+            if (self.nodes.Get(i).parent<0) { self.order.Push(i); }
+            i+=1;
+        }
+        i=0;
+        while (i<self.order.Len()) {
+            let children=doc.Nodes.Get(self.order.Get(i)).Children;
+            var k:int32=0;
+            while (k<children.Len()) { self.order.Push(children.Get(k) as int32); k+=1; }
+            i+=1;
+        }
+        if (self.order.Len()!=n) { return "node cycle"; }
+        let skin=doc.Skins.Get(0);
+        let count=skin.Joints.Len();
+        if (count<1 || count>n || skin.Skeleton< -1 || skin.Skeleton>=n) { return "invalid skin joint count/root"; }
+        let roots:List<int32> = List.New();
+        let under:List<bool> = List.New();
+        i=0;
+        while (i<n) { roots.Push(-1); under.Push(false); i+=1; }
+        i=0;
+        while (i<n) {
+            let j=self.order.Get(i);
+            let p=self.nodes.Get(j).parent;
+            if (p<0) { roots.Set(j,j); } else { roots.Set(j,roots.Get(p)); }
+            under.Set(j,skin.Skeleton<0 || j==skin.Skeleton || (p>=0 && under.Get(p)));
+            i+=1;
+        }
+        let used:Map<int32,bool> = Map.New();
+        i=0;
+        while (i<count) {
+            let id=skin.Joints.Get(i);
+            if (id<0 || id>=n || used.Has(id as int32)) { return "bad or duplicate skin joint"; }
+            let j=id as int32;
+            if (!under.Get(j) || (i>0 && roots.Get(j)!=roots.Get(self.joints.Get(0)))) {
+                return "skin joints must share a skeleton root";
+            }
+            used.Set(j,true);
+            self.joints.Push(j);
+            i+=1;
+        }
+        if (doc.Scene< -1 || doc.Scene>=doc.Scenes.Len()) { return "invalid scene index"; }
+        // A single subtree can own several meshes and the skeleton. Count
+        // once per binding so scene checks stay linear in the root lists.
+        let bindings:List<int32> = List.New();
+        i=0;
+        while (i<n) { bindings.Push(0); i+=1; }
+        bindings.Set(roots.Get(self.joints.Get(0)),1);
+        i=0;
+        while (i<owners.Len()) {
+            let owner=owners.Get(i);
+            if (owner<0) { return "unreferenced mesh "+ToString(i); }
+            let root=roots.Get(owner);
+            bindings.Set(root,bindings.Get(root)+1);
+            i+=1;
+        }
+        var complete=doc.Scenes.Len()==0;
+        i=0;
+        while (i<doc.Scenes.Len()) {
+            let scene=doc.Scenes.Get(i);
+            let seen:Map<int32,bool> = Map.New();
+            var reachable:int32=0;
+            var k:int32=0;
+            while (k<scene.Nodes.Len()) {
+                let root=scene.Nodes.Get(k);
+                if (root<0 || root>=n || self.nodes.Get(root as int32).parent>=0 || seen.Has(root as int32)) {
+                    return "invalid scene root";
+                }
+                seen.Set(root as int32,true);
+                reachable+=bindings.Get(root as int32);
+                k+=1;
+            }
+            if (reachable==owners.Len()+1) { complete=true; }
+            else if (doc.Scene==i) { return "default scene excludes mesh or skeleton"; }
+            i+=1;
+        }
+        if (!complete) { return "no scene contains all meshes and skeleton"; }
+        let ibm=skin.InverseBindMatrices;
+        if (ibm== -1) {
+            i=0;
+            while (i<count*16) {
+                if (i%16%5==0) { self.inverse.Push(1.0); } else { self.inverse.Push(0.0); }
+                i+=1;
+            }
+            return "";
+        }
+        // A shared accessor can have unused trailing matrices. Bound the
+        // decode separately and publish exactly one slot per skin joint.
+        if (!Format(doc,ibm,"MAT4","float",0)) { return "expected FLOAT MAT4 inverse bind per joint"; }
+        let available=doc.Accessors.Get(ibm as int32).Count;
+        if (available<count || available>8192) { return "invalid inverse bind count"; }
+        let matrices=gltf.DecodeAccessor(doc,buffers,ibm);
+        if (!matrices.Ok) { return matrices.Error; }
+        i=0;
+        while (i<count*16) {
+            if (i%16==0 && (!Affine(matrices.Values,i) || Singular(matrices.Values,i))) { return "invalid inverse bind matrix"; }
+            self.inverse.Push(matrices.Values.Get(i));
+            i+=1;
+        }
+        return "";
+    }
+
+    fn Animations(doc:gltf.Document,buffers:List<bytes>) -> string {
+        if (doc.Animations.Len()==0) { return "no animation clips"; }
+        var budget:int64=4194304;
+        var i:int32=0;
+        while (i<doc.Animations.Len()) {
+            let anim=doc.Animations.Get(i);
+            if (anim.Channels.Len()<1) { return "empty animation"; }
+            let clip=new Clip {name:anim.Name,duration:0.0,tracks:List.New()};
+            let seen:Map<string,bool> = Map.New();
+            var k:int32=0;
+            while (k<anim.Samplers.Len()) {
+                let item=anim.Samplers.Get(k);
+                if (item.Input<0 || item.Input>=doc.Accessors.Len() || item.Output<0 || item.Output>=doc.Accessors.Len()) {
+                    return "animation accessor index out of range";
+                }
+                k+=1;
+            }
+            k=0;
+            while (k<anim.Channels.Len()) {
+                let ch=anim.Channels.Get(k);
+                if (ch.TargetNode<0 || ch.TargetNode>=self.nodes.Len() ||
+                    ch.Sampler<0 || ch.Sampler>=anim.Samplers.Len()) { return "animation target/sampler out of range"; }
+                let node=ch.TargetNode as int32;
+                if (self.nodes.Get(node).matrix.Len()!=0) { return "animation targets static matrix"; }
+                let key=ToString(node)+"/"+ch.TargetPath;
+                if (seen.Has(key)) { return "duplicate animation target "+key; }
+                seen.Set(key,true);
+                let sampler=anim.Samplers.Get(ch.Sampler as int32);
+                let mode=sampler.Interpolation;
+                var factor:int64=1;
+                if (mode=="CUBICSPLINE") { factor=3; }
+                else if (mode!="LINEAR" && mode!="STEP") { return "unsupported interpolation "+mode; }
+                var kind="VEC3";
+                var role="float";
+                if (ch.TargetPath=="rotation") { kind="VEC4"; role="rotation"; }
+                else if (ch.TargetPath!="translation" && ch.TargetPath!="scale") { return "unsupported animation path "+ch.TargetPath; }
+                if (!Format(doc,sampler.Input,"SCALAR","float",0)) { return "invalid animation time accessor"; }
+                let count=doc.Accessors.Get(sampler.Input as int32).Count;
+                if (factor==3 && count<2) { return "cubic track needs at least two keys"; }
+                if (count>budget/(1+4*factor)) { return "animation key budget exceeded"; }
+                budget-=count*(1+4*factor);
+                if (!Format(doc,sampler.Output,kind,role,count*factor)) { return "invalid animation output"; }
+                let component=doc.Accessors.Get(sampler.Output as int32).ComponentType;
+                let input=gltf.DecodeAccessor(doc,buffers,sampler.Input);
+                let output=gltf.DecodeAccessor(doc,buffers,sampler.Output);
+                if (!input.Ok || !output.Ok) { return "bad animation accessor "+input.Error+output.Error; }
+                var j:int32=0;
+                var last= -1.0;
+                while (j<input.Count) {
+                    let time=input.Values.Get(j);
+                    if (!Finite(time) || time<0.0 || time<=last) { return "invalid animation time order"; }
+                    if (time>2147483.0) { return "animation time exceeds millisecond range"; }
+                    last=time;
+                    if (kind=="VEC4") {
+                        var offset=j*4;
+                        if (factor==3) { offset=j*12+4; }
+                        // Nearest 8-bit quantization can move the norm by
+                        // 1/127. Restore only the quaternion, never tangents.
+                        var tolerance=0.001;
+                        if (component==5120) { tolerance=0.016; }
+                        if (component==5121) { tolerance=0.008; }
+                        let norm=Squared(output.Values,offset);
+                        if (!Finite(norm)) { return "nonfinite animation quaternion"; }
+                        if (Math.Abs(norm-1.0)>tolerance) { return "non-unit animation quaternion"; }
+                        if (component!=5126) {
+                            let inv=1.0/Math.Sqrt(norm);
+                            var d:int32=0;
+                            while (d<4) {
+                                output.Values.Set(offset+d,output.Values.Get(offset+d)*inv);
+                                d+=1;
+                            }
+                        }
+                    }
+                    j+=1;
+                }
+                j=0;
+                while (j<output.Values.Len()) {
+                    if (!Finite(output.Values.Get(j))) { return "nonfinite animation output"; }
+                    j+=1;
+                }
+                clip.duration=Math.Max(clip.duration,last);
+                clip.tracks.Push(new Track {node:node,path:ch.TargetPath,mode:mode,times:input.Values,values:output.Values});
+                k+=1;
+            }
+            self.clips.Push(clip);
+            i+=1;
+        }
+        return "";
+    }
+
+    fn Textures(doc:gltf.Document,bin:bytes) -> string {
+        // Validate every view before allocating copies. Slot limits also
+        // apply when several samplers refer to the same compressed image.
+        var i:int32=0;
+        while (i<doc.Images.Len()) {
+            let image=doc.Images.Get(i);
+            if (image.Uri!="" || image.MimeType!="image/png" || image.BufferView<0 ||
+                image.BufferView>=doc.BufferViews.Len()) { return "expected embedded image/png bufferView"; }
+            let view=doc.BufferViews.Get(image.BufferView as int32);
+            if (view.ByteStride!=0 || view.Target!=0) { return "invalid image bufferView layout"; }
+            let issue=PngHeader(bin,view.ByteOffset as int32,view.ByteLength as int32);
+            if (issue!="") { return "image "+ToString(i)+": "+issue; }
+            i+=1;
+        }
+        let payloads:Map<int64,bytes> = Map.New();
+        var pixels:int64=16777216;
+        var encoded:int64=67108864;
+        i=0;
+        while (i<doc.Textures.Len()) {
+            let source=doc.Textures.Get(i);
+            if (source.Source<0 || source.Source>=doc.Images.Len()) { return "invalid texture source"; }
+            if (source.Sampler< -1 || source.Sampler>=doc.Samplers.Len()) { return "invalid texture sampler index"; }
+            let image=doc.Images.Get(source.Source as int32);
+            let view=doc.BufferViews.Get(image.BufferView as int32);
+            let at=view.ByteOffset as int32;
+            let size=view.ByteLength as int32;
+            pixels-=binary.read_be(bin,at+16,4)*binary.read_be(bin,at+20,4);
+            encoded-=view.ByteLength;
+            if (pixels<0 || encoded<0) { return "texture pixel or encoded byte budget exceeded"; }
+            // Exact byte ranges may be shared even through distinct image
+            // and bufferView records. Keep one owned copy per range.
+            let key=view.ByteOffset*67108864+view.ByteLength;
+            if (!payloads.Has(key)) {
+                let png=Bytes.New(size);
+                if (!binary.copy(png,0,bin,at,size)) { return "invalid PNG byte range"; }
+                payloads.Set(key,png);
+            }
+            let tex=new Texture {data:payloads.Get(key),mag:9729,min:9729,wrapS:10497,wrapT:10497};
+            if (source.Sampler>=0) {
+                let sampler=doc.Samplers.Get(source.Sampler as int32);
+                if (sampler.MagFilter!=0) { tex.mag=sampler.MagFilter as int32; }
+                if (sampler.MinFilter!=0) { tex.min=sampler.MinFilter as int32; }
+                tex.wrapS=sampler.WrapS as int32;
+                tex.wrapT=sampler.WrapT as int32;
+            }
+            self.textures.Push(tex);
+            i+=1;
+        }
+        return "";
+    }
+
+    fn Primitive(doc:gltf.Document,buffers:List<bytes>,p:gltf.Primitive) -> string {
+        if (p.Mode!=4 || p.Targets.Len()>0) { return "only TRIANGLES without morph targets"; }
+        let attrs=p.Attributes;
+        if (!attrs.Has("POSITION") || !attrs.Has("NORMAL") || !attrs.Has("JOINTS_0") || !attrs.Has("WEIGHTS_0")) {
+            return "missing POSITION/NORMAL/JOINTS_0/WEIGHTS_0";
+        }
+        if (attrs.Has("JOINTS_1") || attrs.Has("WEIGHTS_1") || attrs.Has("COLOR_1")) {
+            return "additional vertex sets unsupported";
+        }
+        let pos=attrs.Get("POSITION"); let normal=attrs.Get("NORMAL");
+        let joints=attrs.Get("JOINTS_0"); let weights=attrs.Get("WEIGHTS_0");
+        if (!Format(doc,pos,"VEC3","float",0)) { return "invalid POSITION"; }
+        let count=doc.Accessors.Get(pos as int32).Count;
+        let base=self.positions.Len()/3;
+        if (count>262144-base) { return "vertex budget exceeded"; }
+        if (!Format(doc,normal,"VEC3","float",count)) { return "invalid NORMAL"; }
+        if (!Format(doc,joints,"VEC4","joint",count)) { return "invalid JOINTS_0"; }
+        if (!Format(doc,weights,"VEC4","unit",count)) { return "invalid WEIGHTS_0"; }
+        if (p.Material< -1 || p.Material>=doc.Materials.Len()) { return "invalid material index"; }
+        var texture:int32= -1;
+        var uv=new gltf.AccessorData {Ok:true,Error:"",Count:0,Components:0,Values:List.New()};
+        if (p.Material>=0) {
+            let mat=doc.Materials.Get(p.Material as int32);
+            if (mat.Pbr.BaseColorFactor.Len()!=4 ||
+                mat.Pbr.MetallicRoughnessTexture!= -1 || mat.NormalTexture!= -1 ||
+                mat.OcclusionTexture!= -1 || mat.EmissiveTexture!= -1 || mat.AlphaMode!="OPAQUE") {
+                return "only opaque base color materials supported";
+            }
+            if (mat.Pbr.BaseColorTexture< -1 || mat.Pbr.BaseColorTexture>=self.textures.Len()) {
+                return "invalid baseColorTexture index";
+            }
+            texture=mat.Pbr.BaseColorTexture as int32;
+            if (texture>=0) {
+                if (!attrs.Has("TEXCOORD_0")) { return "missing TEXCOORD_0"; }
+                let id=attrs.Get("TEXCOORD_0");
+                if (!Format(doc,id,"VEC2","unit",count)) { return "invalid TEXCOORD_0"; }
+                uv=gltf.DecodeAccessor(doc,buffers,id);
+                if (!uv.Ok) { return "bad TEXCOORD_0 "+uv.Error; }
+            }
+        }
+        let xyz=gltf.DecodeAccessor(doc,buffers,pos);
+        let normals=gltf.DecodeAccessor(doc,buffers,normal);
+        let ids=gltf.DecodeAccessor(doc,buffers,joints);
+        let ws=gltf.DecodeAccessor(doc,buffers,weights);
+        if (!xyz.Ok || !normals.Ok || !ids.Ok || !ws.Ok) {
+            return "bad vertex accessor "+xyz.Error+normals.Error+ids.Error+ws.Error;
+        }
+        var rgba=new gltf.AccessorData {Ok:true,Error:"",Count:0,Components:0,Values:List.New()};
+        if (attrs.Has("COLOR_0")) {
+            let a=attrs.Get("COLOR_0");
+            if (!Format(doc,a,"VEC3","unit",count) && !Format(doc,a,"VEC4","unit",count)) { return "invalid COLOR_0"; }
+            rgba=gltf.DecodeAccessor(doc,buffers,a);
+            if (!rgba.Ok) { return rgba.Error; }
+        }
+        var i:int32=0;
+        while (i<count) {
+            var k:int32=0;
+            var length=0.0;
+            while (k<3) {
+                let x=xyz.Values.Get(i*3+k);
+                let n=normals.Values.Get(i*3+k);
+                if (!Finite(x) || !Finite(n)) { return "nonfinite vertex"; }
+                self.positions.Push(x); self.normals.Push(n);
+                length+=n*n;
+                k+=1;
+            }
+            if (Math.Abs(length-1.0)>0.002) { return "non-unit normal"; }
+            if (texture>=0) {
+                let u=uv.Values.Get(i*2);
+                let v=uv.Values.Get(i*2+1);
+                if (!Finite(u) || !Finite(v)) { return "nonfinite TEXCOORD_0"; }
+                self.uvs.Push(u); self.uvs.Push(v);
+            } else if (self.textures.Len()>0) {
+                self.uvs.Push(0.0); self.uvs.Push(0.0);
+            }
+            var sum=0.0;
+            k=0;
+            while (k<4) {
+                let id=ids.Values.Get(i*4+k);
+                let w=ws.Values.Get(i*4+k);
+                if (id<0.0 || id>=self.joints.Len() as float64) { return "JOINTS_0 index out of palette"; }
+                if (!Finite(w) || w<0.0 || w>1.0) { return "invalid weight"; }
+                self.bones.Push(id as int32);
+                sum+=w;
+                var color=1.0;
+                if (k<rgba.Components) { color=rgba.Values.Get(i*rgba.Components+k); }
+                if (!Finite(color) || color<0.0 || color>1.0) { return "invalid vertex color"; }
+                if (p.Material>=0) {
+                    let factor=doc.Materials.Get(p.Material as int32).Pbr.BaseColorFactor.Get(k);
+                    if (!(factor>=0.0 && factor<=1.0)) { return "invalid baseColorFactor"; }
+                    color*=factor;
+                }
+                self.colors.Push(color);
+                k+=1;
+            }
+            if (!(sum>0.0)) { return "zero weight sum"; }
+            k=0;
+            while (k<4) { self.weights.Push(ws.Values.Get(i*4+k)/sum); k+=1; }
+            i+=1;
+        }
+        i=0;
+        if (p.Indices== -1) {
+            if (count%3!=0 || count>1048576-self.indices.Len()) { return "invalid implicit triangle count"; }
+            while (i<count) { self.indices.Push(base+i); i+=1; }
+        } else {
+            if (!Format(doc,p.Indices,"SCALAR","index",0)) { return "invalid index accessor"; }
+            let size=doc.Accessors.Get(p.Indices as int32).Count;
+            if (size%3!=0) { return "invalid triangle index count"; }
+            if (size>1048576-self.indices.Len()) { return "index budget exceeded"; }
+            let tri=gltf.ReadIndices(doc,buffers,p.Indices);
+            if (!tri.Ok) { return tri.Error; }
+            while (i<tri.Values.Len()) {
+                let id=tri.Values.Get(i);
+                if (id<0 || id>=count) { return "triangle index out of range"; }
+                self.indices.Push(base+id as int32); i+=1;
+            }
+        }
+        if (self.textures.Len()>0) {
+            let end=self.indices.Len()/3;
+            while (self.triangleTextures.Len()<end) { self.triangleTextures.Push(texture); }
+        }
+        return "";
+    }
+}
+
+fn Finite(v:float64) -> bool { return v-v==0.0; }
+
+// Bounded container preflight only. A renderer must still verify the full
+// chunk stream and decode the scanlines before accepting this texture.
+fn PngHeader(bin:bytes,at:int32,size:int32) -> string {
+    if (size<63 || binary.read_be(bin,at,4)!=0x89504e47 || binary.read_be(bin,at+4,4)!=0x0d0a1a0a ||
+        binary.read_be(bin,at+8,4)!=13 || binary.read_be(bin,at+12,4)!=0x49484452) {
+        return "invalid PNG signature or IHDR";
+    }
+    let width=binary.read_be(bin,at+16,4);
+    let height=binary.read_be(bin,at+20,4);
+    if (width<1 || width>4096 || height<1 || height>4096) { return "PNG dimensions outside 1..4096"; }
+    if (bin[at+24]!=8 || (bin[at+25]!=2 && bin[at+25]!=6) || bin[at+26]!=0 ||
+        bin[at+27]!=0 || bin[at+28]!=0) { return "expected noninterlaced RGB8 or RGBA8 PNG"; }
+    let crc=checksum.new_crc32();
+    if (!crc.write_window(bin,at+12,17) || crc.sum()!=binary.read_be(bin,at+29,4)) { return "invalid PNG IHDR CRC"; }
+    return "";
+}
+
+fn Squared(v:List<float64>,i:int32) -> float64 {
+    let x=v.Get(i); let y=v.Get(i+1); let z=v.Get(i+2); let w=v.Get(i+3);
+    return x*x+y*y+z*z+w*w;
+}
+
+fn Affine(v:List<float64>,i:int32) -> bool {
+    var k:int32=0;
+    while (k<16) {
+        if (!Finite(v.Get(i+k))) { return false; }
+        k+=1;
+    }
+    return v.Get(i+3)==0.0 && v.Get(i+7)==0.0 && v.Get(i+11)==0.0 && v.Get(i+15)==1.0;
+}
+
+fn Singular(m:List<float64>,i:int32) -> bool {
+    let a=m.Get(i+5)*m.Get(i+10)-m.Get(i+6)*m.Get(i+9);
+    let b=m.Get(i+4)*m.Get(i+10)-m.Get(i+6)*m.Get(i+8);
+    let c=m.Get(i+4)*m.Get(i+9)-m.Get(i+5)*m.Get(i+8);
+    return m.Get(i)*a-m.Get(i+1)*b+m.Get(i+2)*c==0.0;
+}
+
+fn Format(doc:gltf.Document,id:int64,kind:string,role:string,count:int64) -> bool {
+    if (id<0 || id>=doc.Accessors.Len()) { return false; }
+    let a=doc.Accessors.Get(id as int32);
+    if (a.Type!=kind || a.Count<1 || (count>0 && count!=a.Count)) { return false; }
+    let t=a.ComponentType;
+    var size:int64=4;
+    if (t==5120 || t==5121) { size=1; }
+    if (t==5122 || t==5123) { size=2; }
+    if (a.ByteOffset<0 || a.ByteOffset%size!=0 || a.BufferView< -1 || a.BufferView>=doc.BufferViews.Len()) { return false; }
+    if (a.BufferView>=0 && doc.BufferViews.Get(a.BufferView as int32).ByteOffset%size!=0) { return false; }
+    if (a.BufferView<0 && (!a.HasSparse || a.ByteOffset!=0)) { return false; }
+    if (role=="float") { return t==5126 && !a.Normalized; }
+    if (role=="rotation") { return (t==5126 && !a.Normalized) || (t>=5120 && t<=5123 && a.Normalized); }
+    if (role=="unit") { return (t==5126 && !a.Normalized) || ((t==5121 || t==5123) && a.Normalized); }
+    return !a.Normalized && (t==5121 || t==5123 || (t==5125 && role=="index"));
+}
+
+fn Empty(error:string) -> Asset {
+    return new Asset {ok:false,error:error,fingerprint:"",nodes:List.New(),order:List.New(),joints:List.New(),
+        inverse:List.New(),positions:List.New(),normals:List.New(),colors:List.New(),
+        indices:List.New(),bones:List.New(),weights:List.New(),clips:List.New(),
+        uvs:List.New(),triangleTextures:List.New(),textures:List.New()};
+}
+
+// The generic reader uses -1 for an omitted reference. Check the original
+// field before that sentinel can disguise a malformed or negative index.
+fn Reference(obj:json,key:string) -> bool {
+    if (!Json.Has(obj,key)) { return true; }
+    let index=Json.Get(obj,key);
+    if (Json.Type(index)!="int" && Json.Type(index)!="float") { return false; }
+    let value=Json.AsF64(index);
+    return value>=0.0 && value<8192.0 && Math.Floor(value)==value;
+}
+
+fn SamplerValue(s:json,key:string) -> bool {
+    if (!Json.Has(s,key)) { return true; }
+    let field=Json.Get(s,key);
+    if (Json.Type(field)!="int" && Json.Type(field)!="float") { return false; }
+    let v=Json.AsF64(field);
+    if (key=="wrapS" || key=="wrapT") { return v==33071.0 || v==33648.0 || v==10497.0; }
+    if (v==9728.0 || v==9729.0) { return true; }
+    return key=="minFilter" && v>=9984.0 && v<=9987.0 && Math.Floor(v)==v;
+}
+
+// Validate fields that lib.wang intentionally defaults or elides. In
+// particular an explicit zero filter is invalid, never the missing value.
+fn TextureMetadata(root:json) -> string {
+    let images=Json.Get(root,"images");
+    var i:int32=0;
+    while (i<Json.Len(images)) {
+        let image=Json.Get(images,"["+ToString(i)+"]");
+        if (Json.Has(image,"uri")) { return "external image or data URI unsupported"; }
+        if (Json.Has(image,"extensions")) { return "image extensions unsupported"; }
+        i+=1;
+    }
+    let samplers=Json.Get(root,"samplers");
+    i=0;
+    while (i<Json.Len(samplers)) {
+        let s=Json.Get(samplers,"["+ToString(i)+"]");
+        if (Json.Type(s)!="object" || Json.Has(s,"extensions") || !SamplerValue(s,"magFilter") ||
+            !SamplerValue(s,"minFilter") || !SamplerValue(s,"wrapS") || !SamplerValue(s,"wrapT")) {
+            return "invalid or unsupported sampler "+ToString(i);
+        }
+        i+=1;
+    }
+    let textures=Json.Get(root,"textures");
+    i=0;
+    while (i<Json.Len(textures)) {
+        let t=Json.Get(textures,"["+ToString(i)+"]");
+        if (Json.Has(t,"extensions")) { return "texture extensions unsupported"; }
+        if (!Reference(t,"sampler")) { return "invalid texture sampler index"; }
+        i+=1;
+    }
+    let materials=Json.Get(root,"materials");
+    i=0;
+    while (i<Json.Len(materials)) {
+        let m=Json.Get(materials,"["+ToString(i)+"]");
+        let pbr=Json.Get(m,"pbrMetallicRoughness");
+        if (Json.Type(m)!="object" || (Json.Has(m,"pbrMetallicRoughness") && Json.Type(pbr)!="object")) {
+            return "invalid material";
+        }
+        if (Json.Has(m,"extensions") || Json.Has(pbr,"extensions")) { return "material extensions unsupported"; }
+        if (Json.Has(m,"alphaMode")) {
+            let alpha=Json.Get(m,"alphaMode");
+            if (Json.Type(alpha)!="string" || Json.AsString(alpha)!="OPAQUE") { return "only opaque materials supported"; }
+        }
+        if (Json.Has(m,"normalTexture") || Json.Has(m,"occlusionTexture") ||
+            Json.Has(m,"emissiveTexture") || Json.Has(pbr,"metallicRoughnessTexture")) {
+            return "only baseColorTexture supported";
+        }
+        if (Json.Has(pbr,"baseColorTexture")) {
+            let t=Json.Get(pbr,"baseColorTexture");
+            if (Json.Has(t,"extensions")) { return "texture transforms and texture info extensions unsupported"; }
+            if (!Json.Has(t,"index") || !Reference(t,"index") || Json.AsI64(Json.Get(t,"index"))>=Json.Len(textures)) {
+                return "invalid baseColorTexture index";
+            }
+            if (Json.Has(t,"texCoord") && (!Reference(t,"texCoord") || Json.AsI64(Json.Get(t,"texCoord"))!=0)) {
+                return "baseColorTexture requires TEXCOORD_0";
+            }
+        }
+        i+=1;
+    }
+    return "";
+}
+
+// Json.Parse reports malformed JSON by aborting the caller. Validate the
+// exact UTF-8 window first, including a safe numeric range for float32 data.
+// Check properties the general-purpose loader otherwise defaults or drops.
+fn Metadata(scan:jsonwire.Scan) -> string {
+    if (!scan.ok) { return "malformed or oversized GLB JSON"; }
+    var i:int32=0;
+    while (i<scan.tokens.Len()) {
+        let token=scan.tokens.Get(i);
+        // Json.Len also counts characters in strings. Never let a giant
+        // string masquerade as a collection in the generic document reader.
+        if (token.end-token.start>8192) { return "oversized JSON token"; }
+        if (token.kind=="number") {
+            if (token.end-token.start>64) { return "oversized JSON number"; }
+            var exponent:int32= -1;
+            var k=token.start;
+            while (k<token.end) {
+                let c=scan.data[k] as int32;
+                if (c==69 || c==101) { exponent=0; }
+                else if (exponent>=0 && c>=48 && c<=57) {
+                    exponent=10*exponent+c-48;
+                    if (exponent>240) { return "unsupported JSON exponent"; }
+                }
+                k+=1;
+            }
+        }
+        i+=1;
+    }
+    let root=Json.Parse(scan.data.AsString());
+    if (Json.Type(root)!="object") { return "GLB root must be an object"; }
+    if (Json.Has(root,"extensionsRequired") && Json.Len(Json.Get(root,"extensionsRequired"))>0) {
+        return "required glTF extensions unsupported";
+    }
+    if (Json.Has(root,"extensions") || (Json.Has(root,"extensionsUsed") && Json.Len(Json.Get(root,"extensionsUsed"))>0)) {
+        return "optional glTF extensions unsupported";
+    }
+    let fields="nodes scenes meshes skins animations accessors buffers bufferViews materials textures images samplers cameras".Split(" ");
+    i=0;
+    while (i<fields.Len()) {
+        let key=fields.Get(i);
+        if (Json.Has(root,key)) {
+            let entries=Json.Get(root,key);
+            if (Json.Type(entries)!="array" || Json.Len(entries)>8192) { return "invalid or oversized "+key; }
+        }
+        i+=1;
+    }
+    let materials=TextureMetadata(root);
+    if (materials!="") { return materials; }
+    let meshes=Json.Get(root,"meshes");
+    if (Json.Len(meshes)<1 || Json.Len(Json.Get(root,"skins"))!=1) {
+        return "expected one or more meshes and a single skin";
+    }
+    let skin=Json.Get(Json.Get(root,"skins"),"[0]");
+    if (!Reference(skin,"skeleton")) { return "invalid skin skeleton index"; }
+    if (!Reference(skin,"inverseBindMatrices")) { return "invalid inverseBindMatrices index"; }
+    if (!Reference(root,"scene")) { return "invalid scene index"; }
+    // Sparse accessors can omit the base view entirely. Only absence selects
+    // the implicit zero base; a declared view must resolve to a real entry.
+    let accessors=Json.Get(root,"accessors");
+    let views=Json.Len(Json.Get(root,"bufferViews"));
+    i=0;
+    while (i<Json.Len(accessors)) {
+        let accessor=Json.Get(accessors,"["+ToString(i)+"]");
+        if (Json.Has(accessor,"bufferView") && (!Reference(accessor,"bufferView") ||
+            Json.AsI64(Json.Get(accessor,"bufferView"))>=views)) { return "invalid accessor bufferView index"; }
+        i+=1;
+    }
+    let scenes=Json.Get(root,"scenes");
+    i=0;
+    while (i<Json.Len(scenes)) {
+        let scene=Json.Get(scenes,"["+ToString(i)+"]");
+        if (Json.Type(scene)!="object" || (Json.Has(scene,"nodes") && Json.Type(Json.Get(scene,"nodes"))!="array")) {
+            return "invalid scene root list";
+        }
+        i+=1;
+    }
+    let animations=Json.Get(root,"animations");
+    i=0;
+    while (i<Json.Len(animations)) {
+        let clip=Json.Get(animations,"["+ToString(i)+"]");
+        let samplers=Json.Get(clip,"samplers");
+        if (Json.Type(Json.Get(clip,"channels"))!="array" || Json.Type(samplers)!="array") {
+            return "invalid animation channels or samplers";
+        }
+        var k:int32=0;
+        while (k<Json.Len(samplers)) {
+            let sampler=Json.Get(samplers,"["+ToString(k)+"]");
+            if (Json.Has(sampler,"interpolation") && Json.Type(Json.Get(sampler,"interpolation"))!="string") {
+                return "invalid animation interpolation type";
+            }
+            k+=1;
+        }
+        i+=1;
+    }
+    let nodes=Json.Get(root,"nodes");
+    i=0;
+    while (i<Json.Len(nodes)) {
+        let n=Json.Get(nodes,"["+ToString(i)+"]");
+        if (Json.Type(n)!="object") { return "expected node object"; }
+        if (!Reference(n,"mesh")) { return "invalid mesh index on node "+ToString(i); }
+        if (!Reference(n,"skin")) { return "invalid skin index on node "+ToString(i); }
+        if (Json.Has(n,"camera") && (!Reference(n,"camera") ||
+            Json.AsI64(Json.Get(n,"camera"))>=Json.Len(Json.Get(root,"cameras")))) {
+            return "invalid camera index on node "+ToString(i);
+        }
+        if (Json.Has(n,"matrix") && (Json.Has(n,"translation") || Json.Has(n,"rotation") || Json.Has(n,"scale"))) {
+            return "matrix and TRS cannot coexist";
+        }
+        if (Json.Has(n,"weights") || (Json.Has(n,"children") && Json.Type(Json.Get(n,"children"))!="array")) {
+            return "unsupported node weights or invalid children";
+        }
+        i+=1;
+    }
+    var remaining:int32=8192;
+    i=0;
+    while (i<Json.Len(meshes)) {
+        let mesh=Json.Get(meshes,"["+ToString(i)+"]");
+        let parts=Json.Get(mesh,"primitives");
+        if (Json.Has(mesh,"weights")) { return "unsupported morph mesh "+ToString(i); }
+        if (Json.Type(parts)!="array" || Json.Len(parts)<1 || Json.Len(parts)>remaining) {
+            return "empty, invalid or oversized primitives in mesh "+ToString(i);
+        }
+        remaining-=Json.Len(parts);
+        let issue=Attributes(parts);
+        if (issue!="") { return "mesh "+ToString(i)+": "+issue; }
+        i+=1;
+    }
+    return "";
+}
+
+fn Attributes(parts:json) -> string {
+    var i:int32=0;
+    while (i<Json.Len(parts)) {
+        let part=Json.Get(parts,"["+ToString(i)+"]");
+        if (Json.Has(part,"extensions")) { return "primitive extensions unsupported"; }
+        if (!Reference(part,"indices")) { return "invalid primitive indices"; }
+        if (!Reference(part,"material")) { return "invalid primitive material index"; }
+        let attrs=Json.Get(part,"attributes");
+        if (Json.Type(attrs)!="object") { return "invalid primitive attributes"; }
+        let keys=Json.Keys(attrs);
+        var k:int32=0;
+        while (k<keys.Len()) {
+            let key=keys[k];
+            if ((key.StartsWith("JOINTS_") && key!="JOINTS_0") ||
+                (key.StartsWith("WEIGHTS_") && key!="WEIGHTS_0") ||
+                (key.StartsWith("COLOR_") && key!="COLOR_0")) {
+                return "unsupported vertex set "+key;
+            }
+            k+=1;
+        }
+        i+=1;
+    }
+    return "";
+}
+
+pub fn Read(data:bytes) -> Asset {
+    if (data.Len()<28 || data.Len()>67108864 || binary.read_le(data,0,4)!=0x46546c67 ||
+        binary.read_le(data,4,4)!=2 || binary.read_le(data,8,4)!=data.Len() ||
+        binary.read_le(data,12,4)>4194304 || binary.read_le(data,16,4)!=0x4e4f534a) {
+        return Empty("invalid GLB size or JSON chunk");
+    }
+    let lengthJson=binary.read_le(data,12,4);
+    if (lengthJson<4 || lengthJson%4!=0 || lengthJson>data.Len()-28) { return Empty("bad JSON chunk length"); }
+    let binAt=20+lengthJson as int32;
+    if (binary.read_le(data,binAt+4,4)!=0x004e4942 ||
+        binary.read_le(data,binAt,4)!=data.Len()-binAt-8) { return Empty("expected one embedded BIN chunk"); }
+    let syntax=jsonwire.scan_window(data,20,lengthJson as int32,4194304,64,262144);
+    let issue=Metadata(syntax);
+    if (issue!="") { return Empty(issue); }
+    let glb=gltf.ParseGlb(data);
+    if (!glb.Ok) { return Empty(glb.Error); }
+    let doc=glb.Document;
+    if (doc.Buffers.Len()!=1 || doc.Buffers.Get(0).Uri!="" || glb.Bin.Len()==0) { return Empty("expected a single embedded BIN"); }
+    let length=doc.Buffers.Get(0).ByteLength;
+    if (length<1 || length>glb.Bin.Len() || glb.Bin.Len()-length>3) { return Empty("invalid BIN length"); }
+    var i:int32=0;
+    while (i<doc.BufferViews.Len()) {
+        let v=doc.BufferViews.Get(i);
+        if (v.Buffer!=0 || v.ByteOffset<0 || v.ByteOffset>length || v.ByteLength<1 ||
+            v.ByteLength>length-v.ByteOffset || v.ByteStride<0 || v.ByteStride>252 ||
+            v.ByteStride%4!=0) { return Empty("invalid bufferView"); }
+        i+=1;
+    }
+    let buffers:List<bytes> = List.New();
+    buffers.Push(glb.Bin);
+    let asset=Empty("");
+    let images=asset.Textures(doc,glb.Bin);
+    if (images!="") { return Empty(images); }
+    let err=asset.Skeleton(doc,buffers);
+    if (err!="") { return Empty(err); }
+    i=0;
+    while (i<doc.Meshes.Len()) {
+        let parts=doc.Meshes.Get(i).Primitives;
+        var k:int32=0;
+        while (k<parts.Len()) {
+            let problem=asset.Primitive(doc,buffers,parts.Get(k));
+            if (problem!="") { return Empty("mesh "+ToString(i)+" primitive "+ToString(k)+": "+problem); }
+            k+=1;
+        }
+        i+=1;
+    }
+    let problem=asset.Animations(doc,buffers);
+    if (problem!="") { return Empty(problem); }
+    // Catch accidental asset swaps of equal-sized skeletons. This is a
+    // runtime identity hint only, never an integrity or authenticity check.
+    asset.fingerprint=ToString(data.Len())+"-"+ToString(checksum.crc32(data));
+    asset.ok=true;
+    return asset;
+}

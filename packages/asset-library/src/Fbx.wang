@@ -1,0 +1,358 @@
+// FBX binary 7400, plus bounded sections of wide-header files.
+// Node 0 is the virtual root.
+import binary;
+import binary_float;
+import utf8;
+import "Gzip.wang" as zip;
+
+@Version("1")
+
+// Only section-local indices become int32. Keep absolute offsets, header
+// products, cumulative accounting and limits in int64 until bounded.
+let MaxFileBytes:int64 = 536870912;
+pub let MaxStreamBytes:int64 = 107374182400;
+let MaxNodes:int64 = 2097152;
+let MaxProps:int64 = 8388608;
+let MaxArrays:int64 = 1048576;
+let MaxElements:int64 = 33554432;
+let MaxArrayBytes:int64 = 1073741824;
+let MaxStringBytes:int64 = 4194304;
+let MaxDepth:int64 = 64;
+// Weighted decode budget, not an RSS prediction. Charge the input once,
+// retained payloads at decoded size, plus space for objects, empty byte
+// buffers, lists and growth. Independent maxima need not fit together.
+let MaxBudget:int64 = 2147483648;
+let NodeCost:int64 = 512;
+let PropCost:int64 = 224;
+
+fn Limit(kind:string,limit:int64)->string {
+    return kind+" limit "+ToString(limit);
+}
+
+pub class Prop {
+    kind: int32;
+    s: string;
+    i: int64;
+    f: float64;
+    count: int32;
+    raw: bytes;
+}
+
+pub class Node {
+    name: string;
+    children: List<int32>;
+    props: List<Prop>;
+}
+
+pub class Document {
+    ok: bool;
+    error: string;
+    nodes: List<Node>;
+}
+
+// FBX stores one ASCII tag per property: b/c, i/f and l/d arrays.
+fn Width(tag:int32)->int32 {
+    if (tag==98 || tag==99) { return 1; }
+    if (tag==105 || tag==102) { return 4; }
+    if (tag==108 || tag==100) { return 8; }
+    return 0;
+}
+
+fn Text(data:bytes,start:int32,end:int32)->string {
+    let v=utf8.validator();
+    if (!v.feed_window(data,start,end-start) || !v.finish()) { return ""; }
+    return Bytes.SnapshotUtf8Window(data,start,end);
+}
+
+class Reader {
+    data:bytes;
+    pos:int32;
+    base:int64;
+    width:int32;
+    nodes:List<Node>;
+    props:int64;
+    expanded:int64;
+    arrays:int64;
+    visited:int64;
+    charged:int64;
+    meshOnly:bool;
+    rigOnly:bool;
+    arrayData:bytes;
+    arrayPos:int32;
+
+    fn Property(node:int32,end:int32)->string {
+        if (self.pos>=end) { return "property header"; }
+        let tag=self.data[self.pos] as int32;
+        self.pos+=1;
+        let prop=new Prop {kind:tag,s:"",i:0,f:0.0,count:0,raw:Bytes.New(0)};
+        let width=Width(tag);
+        if (width>0) {
+            if (end-self.pos<12) { return "array header"; }
+            let count=binary.read_le(self.data,self.pos,4);
+            let encoding=binary.read_le(self.data,self.pos+4,4);
+            let length=binary.read_le(self.data,self.pos+8,4);
+            self.pos+=12;
+            let size=count*(width as int64);
+            self.expanded+=size;
+            self.arrays+=1;
+            if (count>MaxElements) { return Limit("array element",MaxElements); }
+            if (self.arrays>MaxArrays) { return Limit("array count",MaxArrays); }
+            if (size>zip.MaxOutput) { return Limit("array byte",zip.MaxOutput as int64); }
+            if (encoding==1 && length>zip.MaxInput) { return Limit("compressed array byte",zip.MaxInput as int64); }
+            if (self.expanded>MaxArrayBytes) { return Limit("total array byte",MaxArrayBytes); }
+            self.charged+=size;
+            if (self.charged>MaxBudget) { return Limit("decode budget",MaxBudget); }
+            if (length>end-self.pos) { return "array bounds"; }
+            prop.count=count as int32;
+            if (self.arrayData.Len()>0) {
+                if (encoding!=0 && encoding!=1) { return "array encoding"; }
+                if (encoding==0 && length!=size) { return "array length"; }
+                if (size>self.arrayData.Len()-self.arrayPos) { return "cached array bounds"; }
+                let stop=self.arrayPos+(size as int32);
+                prop.raw=self.arrayData.Slice(self.arrayPos,stop);
+                self.arrayPos=stop;
+            } else if (encoding==0) {
+                if (length!=size) { return "array length"; }
+                prop.raw=Bytes.New(size as int32);
+                binary.copy(prop.raw,0,self.data,self.pos,size as int32);
+            } else if (encoding==1) {
+                let decoded=zip.DecodeZlib(self.data,self.pos,length as int32,size as int32);
+                if (!decoded.ok) { return "array "+decoded.error; }
+                prop.raw=decoded.data;
+            } else { return "array encoding"; }
+            self.pos+=length as int32;
+        } else if (tag==83 || tag==82) {
+            if (end-self.pos<4) { return "string header"; }
+            let length=binary.read_le(self.data,self.pos,4);
+            self.pos+=4;
+            if (length>end-self.pos) { return "string bounds"; }
+            self.charged+=length;
+            if (self.charged>MaxBudget) { return Limit("decode budget",MaxBudget); }
+            if (tag==83) {
+                if (length>MaxStringBytes) { return Limit("string byte",MaxStringBytes); }
+                var stop=self.pos;
+                while (stop<self.pos+length && self.data[stop]!=0) { stop+=1; }
+                if (stop>self.pos) {
+                    prop.s=Text(self.data,self.pos,stop);
+                    if (prop.s=="") { return "string UTF-8"; }
+                }
+            } else {
+                // Raw embedded blobs are never interpreted as paths or code.
+                prop.raw=Bytes.New(length as int32);
+                binary.copy(prop.raw,0,self.data,self.pos,length as int32);
+            }
+            self.pos+=length as int32;
+        } else {
+            var size:int32=0;
+            if (tag==67) { size=1; }
+            else if (tag==89) { size=2; }
+            else if (tag==73 || tag==70) { size=4; }
+            else if (tag==76 || tag==68) { size=8; }
+            else { return "unknown property type "+ToString(tag); }
+            if (size>end-self.pos) { return "scalar bounds"; }
+            if (tag==70 || tag==68) {
+                if (tag==70) { prop.f=binary_float.read_float32_le(self.data,self.pos) as float64; }
+                else { prop.f=binary_float.read_float64_le(self.data,self.pos); }
+                if (prop.f>-9.22e18 && prop.f<9.22e18) { prop.i=prop.f as int64; }
+            } else {
+                prop.i=binary.read_signed_le(self.data,self.pos,size);
+                if (tag==67) { prop.i=self.data[self.pos]%2; }
+                prop.f=prop.i as float64;
+            }
+            self.pos+=size;
+        }
+        self.nodes.Get(node).props.Push(prop);
+        return "";
+    }
+
+    // End offsets are absolute. Children cannot escape their parent's
+    // declared interval, even when a file has a valid outer terminator.
+    fn Children(parent:int32,limit:int32,depth:int32)->string {
+        if (depth>MaxDepth) { return Limit("node depth",MaxDepth); }
+        while (self.pos<limit) {
+            let w=self.width;
+            if (limit-self.pos<w*3+1) { return "node header"; }
+            // Reject high bits before Binary.read_le (no unsigned int64).
+            if (w==8 && (self.data[self.pos+7]>=128 || self.data[self.pos+15]>=128 || self.data[self.pos+23]>=128)) {
+                return "node field exceeds int64";
+            }
+            let absolute=binary.read_le(self.data,self.pos,w);
+            let count=binary.read_le(self.data,self.pos+w,w);
+            let length=binary.read_le(self.data,self.pos+w*2,w);
+            let size=self.data[self.pos+w*3] as int32;
+            self.pos+=w*3+1;
+            if (absolute==0) {
+                if (parent==0 && self.base!=0) { return "empty section"; }
+                if (count!=0 || length!=0 || size!=0 || (parent!=0 && self.pos!=limit)) { return "terminator"; }
+                return "";
+            }
+            let end=absolute-self.base;
+            if (parent==0 && self.base!=0 && end!=limit) { return "section bounds"; }
+            if (end>limit || size==0 || end<self.pos+size || length>end-self.pos-size || count>length) {
+                return "node bounds";
+            }
+            let id=self.nodes.Len();
+            self.visited+=1;
+            self.props+=count;
+            if (self.visited>MaxNodes) { return Limit("node count",MaxNodes); }
+            if (self.props>MaxProps) { return Limit("property count",MaxProps); }
+            self.charged+=NodeCost+(size as int64)+count*PropCost;
+            if (self.charged>MaxBudget) { return Limit("decode budget",MaxBudget); }
+            let name=Text(self.data,self.pos,self.pos+size);
+            if (name=="") { return "node name"; }
+            self.pos+=size;
+            // A mesh projection has no use for animation curves, poses or
+            // deformers. Jump only after checking the enclosing byte range.
+            // This is not a validator for the omitted payloads.
+            let objectEntry=(self.meshOnly || self.rigOnly) && depth==1 && self.nodes.Get(parent).name=="Objects";
+            if (objectEntry && (name=="Pose" || (self.meshOnly && (name.StartsWith("Animation") || name=="Deformer")))) {
+                self.pos=end as int32;
+                continue;
+            }
+            // FbxRig samples linear transform curves only. FbxMesh reads
+            // triangle indices, positions, normals, UVs and material slots.
+            if (self.rigOnly && depth==2) {
+                let owner=self.nodes.Get(parent).name;
+                if ((owner=="AnimationCurve" && name!="KeyTime" && name!="KeyValueFloat") ||
+                    (owner=="Geometry" && name!="Vertices" && name!="PolygonVertexIndex" &&
+                     name!="LayerElementNormal" && name!="LayerElementUV" && name!="LayerElementMaterial") ||
+                    owner=="AnimationCurveNode" || owner=="AnimationLayer" || owner=="AnimationStack") {
+                    self.pos=end as int32;
+                    continue;
+                }
+            }
+            self.nodes.Push(new Node {name:name,children:List.New(),props:List.New()});
+            self.nodes.Get(parent).children.Push(id);
+            let stop=self.pos+(length as int32);
+            var i:int32=0;
+            while (i<count) {
+                let err=self.Property(id,stop);
+                if (err!="") { return err; }
+                i+=1;
+            }
+            if (self.pos!=stop) { return "property length"; }
+            if (objectEntry && name=="Geometry" && count>=3 && self.nodes.Get(id).props.Get(2).s=="Shape") {
+                // Preserve the object ID for connections, omit morph arrays.
+                self.pos=end as int32;
+                continue;
+            }
+            if (self.pos<end) {
+                let nested=self.Children(id,end as int32,depth+1);
+                if (nested!="") { return nested; }
+            }
+        }
+        if (parent==0 && self.base!=0) { return ""; }
+        return "missing terminator";
+    }
+}
+
+pub fn Child(doc: Document, index: int32, name: string) -> int32 {
+    if (index<0 || index>=doc.nodes.Len()) { return -1; }
+    let ids=doc.nodes.Get(index).children;
+    var i:int32=0;
+    while (i<ids.Len()) {
+        let child=ids.Get(i);
+        if (doc.nodes.Get(child).name==name) { return child; }
+        i+=1;
+    }
+    return -1;
+}
+
+pub fn Numbers(doc: Document, index: int32) -> List<float64> {
+    let values:List<float64> = List.New();
+    if (index<0 || index>=doc.nodes.Len()) { return values; }
+    let props=doc.nodes.Get(index).props;
+    var p:int32=0;
+    while (p<props.Len()) {
+        let a=props.Get(p);
+        let width=Width(a.kind);
+        if (width!=0) {
+            var i:int32=0;
+            while (i<a.count) {
+                if (a.kind==100) { values.Push(binary_float.read_float64_le(a.raw,i*8)); }
+                else if (a.kind==102) { values.Push(binary_float.read_float32_le(a.raw,i*4) as float64); }
+                else { values.Push(binary.read_signed_le(a.raw,i*width,width) as float64); }
+                i+=1;
+            }
+            return values;
+        }
+        p+=1;
+    }
+    return values;
+}
+
+pub fn Integers(doc: Document, index: int32) -> List<int64> {
+    let values:List<int64> = List.New();
+    if (index<0 || index>=doc.nodes.Len()) { return values; }
+    let props=doc.nodes.Get(index).props;
+    var p:int32=0;
+    while (p<props.Len()) {
+        let a=props.Get(p);
+        let width=Width(a.kind);
+        if (width!=0) {
+            var i:int32=0;
+            while (i<a.count) {
+                if (a.kind==100) { values.Push(binary_float.read_float64_le(a.raw,i*8) as int64); }
+                else if (a.kind==102) { values.Push(binary_float.read_float32_le(a.raw,i*4) as int64); }
+                else { values.Push(binary.read_signed_le(a.raw,i*width,width)); }
+                i+=1;
+            }
+            return values;
+        }
+        p+=1;
+    }
+    return values;
+}
+
+fn ReadBounded(data:bytes,meshOnly:bool,rigOnly:bool,arrayData:bytes) -> Document {
+    let doc=new Document {ok:false,error:"FBX header",nodes:List.New()};
+    if (data.Len()<40) { return doc; }
+    if (data.Len()>MaxFileBytes) { doc.error=Limit("file byte",MaxFileBytes); return doc; }
+    let magic=Crypto.HexDecodeBytes("4b617964617261204642582042696e6172792020001a00");
+    var i:int32=0;
+    while (i<magic.Len()) {
+        if (magic[i]!=data[i]) { return doc; }
+        i+=1;
+    }
+    if (binary.read_le(data,23,4)!=7400) { doc.error="expected FBX 7400"; return doc; }
+    doc.nodes.Push(new Node {name:"",children:List.New(),props:List.New()});
+    let input=new Reader {data:data,pos:27,base:0,width:4,nodes:doc.nodes,props:0,expanded:0,arrays:0,
+        visited:0,charged:data.Len() as int64,meshOnly:meshOnly,rigOnly:rigOnly,arrayData:arrayData,arrayPos:0};
+    doc.error=input.Children(0,data.Len(),0);
+    if (doc.error=="" && input.arrayPos!=arrayData.Len()) { doc.error="cached array length"; }
+    doc.ok=doc.error=="";
+    if (!doc.ok) { doc.nodes.Clear(); }
+    return doc;
+}
+
+pub fn Read(data: bytes) -> Document {
+    return ReadBounded(data,false,false,Bytes.New(0));
+}
+
+// FbxCache only. This is a projection for FbxRig and FbxMesh, never a
+// complete validator. Non-empty array data requires verified local digests.
+pub fn ReadRigArrays(data:bytes,arrayData:bytes)->Document {
+    return ReadBounded(data,false,true,arrayData);
+}
+
+// Decode one complete node (including its subtree) at a known file offset.
+// No file prefix, adjacent nodes or parent terminator belong in the window.
+pub fn ReadSection(data:bytes,offset:int64,version:int64)->Document {
+    let doc=new Document {ok:false,error:"section bounds",nodes:List.New()};
+    if (data.Len()==0 || data.Len()>MaxFileBytes || offset<27 || offset>MaxStreamBytes-data.Len()) { return doc; }
+    if (version!=7400 && (version<7500 || version>=8000)) { doc.error="unsupported FBX version"; return doc; }
+    var width:int32=4;
+    if (version>=7500) { width=8; }
+    doc.nodes.Push(new Node {name:"",children:List.New(),props:List.New()});
+    let input=new Reader {data:data,pos:0,base:offset,width:width,nodes:doc.nodes,props:0,expanded:0,
+        arrays:0,visited:0,charged:data.Len() as int64,meshOnly:false,rigOnly:false,arrayData:Bytes.New(0),arrayPos:0};
+    doc.error=input.Children(0,data.Len(),0);
+    doc.ok=doc.error=="";
+    if (!doc.ok) { doc.nodes.Clear(); }
+    return doc;
+}
+
+// For FbxMesh.Read only. Do not pass this projection to a rig reader.
+pub fn ReadMesh(data:bytes) -> Document {
+    return ReadBounded(data,true,false,Bytes.New(0));
+}

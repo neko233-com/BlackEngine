@@ -1516,3 +1516,45 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 [自动全局光照](auto-gi.md) 参考 MagicDawn 静态烘焙管线，但采用更适合纯 Wang 引擎的 CPU 确定性方案：`src/render/AutoGi.wang` 默认关闭，显式 `enabled=true` 或 `PlayerEnableGi`/`EditorEnableGi`/`RenderSceneGi` 开启。自动从可见场景网格推导包围盒、遮挡、平均反照率和探针；太阳/天空直接光、阴影遮罩、多次漫反射反弹、昼夜 `t` 混合、可选方向反射与六向 cubemap 查询、自动 lightmap 图集（逐三角形展开、shelf 打包、边界膨胀、昼夜两张图）。预算超限自动放大间距并置 `degraded=true`，非法配置/三角形或图集超限显式拒绝。渲染管线新增 `RenderSceneGi`/`RenderBandGi` 顶点消费 lightmap/探针/阴影/反射；Player `PlayerEnableGi`/`PlayerDisableGi`/`PlayerSetGiTime`、编辑器 `EditorEnableGi`/`EditorDisableGi`/`EditorSetGiTime` 默认关闭、开启时产生可验证画面差异、关闭恢复默认帧哈希。2026-12-23 macOS arm64：`tests/AutoGi.test.wang` 9/9 与 `tests/AutoGiRender.test.wang` 3/3 在 VM/native 均通过且逐行输出一致，`wang check src/render/AutoGi.wang --ownership` 通过；`tools/auto-gi-debug.ps1` 输出 VM/native 一致的诊断 dump 并落盘昼夜图集。边界：未实现 GPU compute、UV2/LUV 编辑器展平、接缝修复、纹理压缩编码、PRT/高阶球谐、反射 cubemap 纹理与云烘焙；默认渲染帧未改。
 
 `AutoGiBake(sc: scene.Scene, cfg: AutoGiConfig) -> AutoGiVolume`；`AutoGiSample(v,x,y,z,nx,ny,nz,t)->int64`；`AutoGiShade(v,x,y,z,nx,ny,nz,albedo,t)->int64`；`AutoGiShadowFactor(v,x,y,z,nx,ny,nz)->int64`；`AutoGiReflection(v,x,y,z,dx,dy,dz,t)->int64`；`AutoGiReflectionCubemap(v,x,y,z,t)->List<int64>`；`AutoGiVertexShade(v,x,y,z,nx,ny,nz,tri,t,camx,camy,camz)->float64`；`AutoGiNone()->AutoGiVolume`；`AutoGiDebugDump(v,max_probes)->string`；`AutoGiDebugProbe(v,ix,iy,iz)->string`；`AutoGiBake` 在 `cfg.lightmap=true` 时生成 `AutoGiLightmap{ok,day,night,charts,width,height,texel,dilated,hash}`，`AutoGiLightmapSample(v,chart,x,y,z,t)->int64`；`AutoGiDescribe(v)->string` / `AutoGiLightmapDescribe(lm)->string`。配置字段：`enabled,spacing,max_probes,max_triangles,bounces,sky_color,night_sky_color,shadow_mask,reflections,lightmap,lightmap_size,lightmap_texel,lightmap_dilate`。`pipeline.RenderSceneGi(sc,cam,img,stats,volume,t)->bool`、`RenderBandGi(...,fullHeight,offsetY,volume,t)->bool`；`PlayerBakeGi/EnableGi/DisableGi/GiEnabled/SetGiTime`；`EditorBakeGi/EnableGi/DisableGi/GiEnabled/SetGiTime`。
+
+## 2026-12-23 桌面绘制、相机与水体
+
+### 窗口工作区与实时阴影
+
+- [DisplaySurface](../src/graphics/DisplaySurface.wang) 的 `Probe() -> Surface` 查询当前工作区和建议 16:9 逻辑窗口。先检查 `ok/error`，创建窗口后 `Configure(hwnd,dc,rc,minW,minH)`，再 `Measure(hwnd,dc,rc)`。逻辑尺寸为 logicalWidth/Height，背板为 pixelWidth/Height。窗口坐标输入不得再乘场景画质倍数。每帧可用 `Changed(hwnd,w,h)` 判断是否重新测量。macOS 单独报告 CGL 诊断，0×0 不作背板尺寸。见[显示验收](../openspec/changes/native-display-fitting/evidence.md)。
+- [ShadowMapGL](../src/graphics/ShadowMapGL.wang) 的 `New(side:int32) -> MapTarget` 在当前兼容 GL 上下文中申请 Depth24 纹理。成对调用 `Begin/End`，中间使用光源投影绘制蒙皮物体并执行透明裁剪，不采样正在写入的目标。结束后再采样 texture，关闭原上下文前 `Dispose()`。
+
+### 角色密度、顶点索引与帧耗
+
+- [MeshIndex](../src/render/MeshIndex.wang) 的 `Compact(data:ptr,count:int64,stride:int64) -> Packed` 在可写缓冲内按首遇顺序压实，所有属性位与填充均参与比较。输入最多 16,777,216 点、1 GiB，步长 4–4096 字节且为 4 的倍数，步长为 8 的倍数时要求 8 字节对齐。原缓冲前 `vertexBytes` 字节由调用方持有。`indices` 为 uint32，上传 `indexBytes` 字节后执行 `Packed.Dispose()`，不释放原缓冲。原角点范围直接交给 [InstanceGL](../src/graphics/InstanceGL.wang) 的 `Device.Elements(mode,start,count,instances)`，内部计算字节偏移，调用方绑定 EBO。
+- [ClusterMesh](../src/render/ClusterMesh.wang) 的 `New(step)` 每个材质单独使用。依原三角形顺序 `Add(point,u,v,x,y,z)`，`Build()` 返回选取的原始角点下标。区分 UV 连通分量，合并网格后删除退化和同向重复面。属于有损远景路径，空材质需跳过。与逐位去重的 MeshIndex 分开。
+- [SkinPlane](../src/render/SkinPlane.wang) 的 `New()` 后对每个正权重关节调用 `Add(slot,x,y,z)`。仅当所有关节绑定盒经列主序矩阵变换后均在裁剪面外时，`Above(m,nx,ny,nz,limit)` 才允许剔除。适用归一化非负权重的线性蒙皮，非线性变形必须扩大边界或跳过剔除。
+- [PoseAtlas](../src/render/PoseAtlas.wang) 的 `New(joints,frames,maxSide)` 规划每行一帧、每关节 4 个 RGBA32F texel。`Write(dst,capacity,slot,matrices)` 写调用方合法字节区，`Slot(instance,tick)` 返回循环相位。仅适用于可共享的动作，独立混合姿态另行上传。
+- [CrowdBatch](../src/render/CrowdBatch.wang) 的 `New(capacity,keyCount)`、`Plan.Reset/Add/Seal` 按稠密键稳定分组。键必须覆盖网格、材质、姿态及同组共享状态。透明绘制另行保序。[SkinnedMeshRenderer](../packages/skinned-mesh/src/SkinnedMeshRenderer.wang) 的 `DrawInstances(slot,count,sampleTexture,minimumBlend)` 复用姿态槽；着色器和实例数据由调用方提供。普通 Draw 和 DrawMotion 签名不变。
+- [FrameTimerGL](../src/graphics/FrameTimerGL.wang) 的 `Open(capacity)` 只查当前 GL 上下文与交换间隔。`Begin(frame,stage)` 成功才配对 `End()`，区间不可重叠。循环 `Poll()` 后读取 frame、stage 与 ns，记录 pending、dropped。不可用时检查 ready 与 error。仅诊断用 `Finish()` 的墙钟包含驱动与 CPU 开销。退出先 `Dispose()` 再关上下文。[FrameDiff](../src/graphics/FrameDiff.wang) 的 `Measure(a,b)` 比较等长 RGBA8 的 RGB 分量，保留差异像素数、峰值和均方误差。阈值通过不等于逐位一致。详见[实测](../openspec/changes/desktop-crowd-frame-budget/evidence.md)。
+
+### 绘制与分层
+
+- [DrawBatches](../src/render/DrawBatches.wang) 的 `New(maxDraws:int32,dynamicVertices:int32,strideBytes:int32) -> Plan` 预分配记录和可选字节区。`Reset()` 复用，仅读 `draws[0..used)`。`Push` 用于单一三角顶点流，`PushStatic` 只合并同几何、相同区间、连续实例号的相邻命令。`PushRange` 合并外部同一正编号缓冲的连续顶点段，所有权由调用方保留。`PushDynamic` 将紧密顶点复制到计划内缓冲。材质、图元和 pass 必须相同。变更键外状态前调用 `Barrier()`，容量不足或非法输入返回 false。透明物不重排。
+- [InstanceGL](../src/graphics/InstanceGL.wang) 的 `Open() -> Device` 绑定当前桌面兼容 GL 上下文的函数。`Preamble(flavor)` 为 GLSL 1.20 提供 BE_INSTANCE。`Draw(mode,start,count,instances)` 以顶点计数，实例数大于 1 时要求驱动支持对应扩展，缺失即报错。着色器负责分配实例数据和首实例偏移。
+- [SkyboxGL](../src/graphics/SkyboxGL.wang) 的 `New(size:int32) -> Cube` 分配六面 RGBA16F 立方体。依次 `Begin(face)` 和 `End()`，面序为 +X、−X、+Y、−Y、+Z、−Z，左下为 uv 原点。`Direction` 和 `Source()` 使用相同约定。六面写完才可 `Bind(unit,location)`，采样后 `Unbind()`，上下文关闭前 `Dispose()`。软件 Skybox 路径独立。
+- [NativeCameraStack](../src/render/NativeCameraStack.wang) 的 `NativeStackNew()` 创建原生栈。按优先级和注册序消费 `Add(layer,priority,target,clear)`、`Plan(mask)`、`Next(layer)`、`Done()`。层位 1、2、4、8 各注册一次。首层 scene 清 skybox，inherit 继承目标，screen 使用显示缓冲，叠加层不能清屏。宿主负责矩阵、纹理与后处理边界。原软件相机接口保持不变。
+- [Water](../src/physics/Water.wang) 的 `Grid(size:int32,cell:int64)` 创建定点高度场，边长 5–512，网格与位置单位微米，原点在中心。独立场使用 `Impulse`、`Step`、`Height`、`Hash`。`New(size,cell) -> Pool` 提供波场和弹道水滴，按注册顺序 `AddTarget`，再 `Splash(x,z,count,strength)`，`Step(pool,dt_ticks)` 每 tick 为 1/60 秒。首次上传调用 `field.Invalidate()`，`Pack()` 返回 true 时上传 left/top/width/height 的紧密 RGBA8 区域，R、G 分别是当前和前一 tick 高度，字节减 128 后乘 250 微米。见[实测](../openspec/changes/anim-girl-action-blending/evidence.md)。
+
+## 2026-12-22 原生 FBX 角色
+
+重复加载 binary 7400 的本地角色可用 `FbxCache.Load(data:bytes,path:string) -> Result`，其中 `doc` 为 FbxMesh 和 FbxRig 使用的投影，`hit` 表示通过摘要与结构检查的缓存命中。调用方提供独占的可写临时槽位。源文件和数组载荷分别限 128 MiB 才启用缓存，超出时仍按原有解码预算读取。缓存格式 BEFBXR01 只供本机使用，不分发。`FbxCache.Resolve(data:bytes,record:bytes) -> Result` 可在内存中校验或重建，重建后从 `record` 取得待保存内容。仅缓存实现可调用 `Fbx.ReadRigArrays(data:bytes,arrayData:bytes) -> Document`，非空数组必须先核验来源与载荷。此投影跳过未使用的形态、姿态与几何层，完整源校验继续用 `Fbx.Read`。
+
+文件入口 `FbxStream.Open(path:string) -> File` 允许 100 GiB（107,374,182,400 字节）以内的本地普通文件。路径相对 Wang 内容根，不接受符号链接或 FBX 内嵌路径。显式检查 `file.ok`、`file.error`。用 `file.Roots()`、`file.Children(entry)` 取得 `Directory{ok,error,entries}`，每项的 `start/end/children` 都是 int64 绝对偏移，目录读取按 64 KiB 分页。每目录最多 2,097,152 项。7400 文件节点偏移仍为 32 位，7500 至 7999 按 64 位节点头解释。大父节点可继续进入子目录，不必读取整个父节点。
+
+`file.Window(offset:int64,length:int64) -> bytes` 每次读 1 字节至 512 MiB，越界或读取失败后关闭句柄。`file.Decode(entry) -> Document` 对单一完整子树解码，超过 512 MiB 返回失败并允许继续选取子节点。手动读取的等价入口为 `Fbx.ReadSection(data:bytes,offset:int64,version:int64) -> Document`。退出时显式 `file.Close()`。流式目录和选段不保证跨段依赖完整，整包网格、骨骼构建仍需对应对象和连接。见 [分段验收](../openspec/changes/anim-girl-ray-interaction/tasks.md)。
+
+通用 `Fbx.Read(data:bytes) -> Document` 读取 binary 7400。输入上限 512 MiB，深度 64，节点 2,097,152，属性 8,388,608，数组 1,048,576。单数组最多 33,554,432 个元素、256 MiB，单个 zlib 压缩窗 128 MiB，数组解码累计 1 GiB，单字符串 4 MiB。另按输入、节点、属性和载荷累计 2 GiB 加权预算，各上限不能保证同时达到，实际内存另计。超限返回 `ok=false`、错误原因与空节点表。下游 `FbxMesh.Read` 原有 3,000,000 展开顶点限制独立生效。
+
+新增 `Fbx.ReadMesh(data:bytes) -> Document` 只供 `FbxMesh.Read` 获取静态几何。检查被跳过对象的外层范围，略过动画、姿势、变形器和 Shape 子树的内部载荷，不验证被略过内容。完整校验和骨骼采样须使用 `Read`。验收见 [AnimGirl](../openspec/changes/add-anim-girl-template/tasks.md)。
+
+## 2026-12-23 默认渲染倍率和动画采样
+
+[RenderDensity](../src/render/RenderDensity.wang) 的 DefaultDensity() 为 2，DefaultPercent() 为 200。ValidDensity 在乘法之前限制倍率和目标尺寸。ScaleRatio 分离窗口逻辑点、场景像素和背板像素。软件入口显式指定的预设和比例保留原意。参见 [2× 验收](../openspec/changes/engine-default-density/evidence.md)。
+
+[Timeline](../src/animation/Timeline.wang) 的 TimelineSample(tl, st, out) 现在使用 TimelineBufferNew(capacity) 创建的缓冲。旧调用应把裸列表改为这个缓冲，并读取 out.values 的有效前缀。TimelineEventList 返回独立快照。只读事件使用 TimelineEventCount 和 TimelineEventAt。TimelineSeek 清除事件窗口、循环计数和不足 1 ms 的余量。[Animator](../src/animation/Animator.wang) 的 AnimatorPose 返回独立姿态快照，实时遍历可以读取当前 pose 的有效前缀。新增 Vec3.NormalizeInto(x,y,z) 只在向量可归一化时就地更新。

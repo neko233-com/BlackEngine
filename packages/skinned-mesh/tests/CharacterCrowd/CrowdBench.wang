@@ -1,0 +1,328 @@
+// Opt-in real mesh draw experiment. Primary runs use normal presentation.
+// GPU timers and serialized wall diagnostics use separate, untimed runs.
+import gui;
+import os;
+import checksum;
+import "../../../../src/graphics/FrameDiff.wang" as diff;
+import "Character.wang" as actor;
+import "../../../../../BlackEngine-template-AnimGirl/src/Camera.wang" as cam;
+import "Crowd.wang" as crowd;
+import "../../../../../BlackEngine-template-AnimGirl/src/Cloth.wang" as cloth;
+import "../../../../../BlackEngine-template-AnimGirl/src/Studio.wang" as studio;
+import "../../../../../BlackEngine-template-AnimGirl/src/Surface.wang" as surface;
+import "../../../../../BlackEngine-template-AnimGirl/src/Spray.wang" as spray;
+import "../../../../src/core/Bmath.wang" as bm;
+import "../../../../src/graphics/FrameTimerGL.wang" as timer;
+import "../../../../examples/ChronoArena/src/FrameStats.wang" as stats;
+import "CrowdSurface.wang" as screen;
+@Version("1")
+
+class Times {
+    us:List<int64>;
+    fn Add(value:int64){self.us.Push(value);}
+    fn Report(label:string){
+        if(self.us.Len()==0){return;}
+        let s=stats.Summarize(self.us);
+        Io.Println("{label} n={s.count} p50_us={s.p50} p95_us={s.p95} max_us={s.maximum}");
+    }
+}
+fn Series()->Times{return new Times{us:List.New()};}
+
+class Trial {
+    display:screen.Window;
+    v:gui.Ui; hero:actor.Actor; stage:studio.Pass; c:cam.Camera; vp:bm.Mat4;
+    w:cloth.World; sea:surface.Pool; spray:spray.Renderer;
+    q:timer.Timer; times:List<Times>; tag:string;
+    count:int32; actors:bool; post:bool;
+    tick:int64; method:int32; warm:int32; measured:int32;
+
+    fn Setup(count:int32,path:string){
+        self.tag=ToString(count)+"-"+path;
+        self.count=count;
+        self.c=cam.New();self.c.WaterView();
+        self.actors=path!="world" && path!="world-raw";
+        self.post=path!="world-raw" && path!="no-post";
+        self.hero.columns=0;self.hero.gridRows=0;
+        if(count>5){
+            let view=crowd.New(count);
+            self.c=view.c;self.hero.columns=view.columns;self.hero.gridRows=view.rows;
+        }
+        self.hero.indexed=path!="arrays";
+        self.hero.trim=path=="trim";
+        self.hero.noOutline=path=="no-outline";
+        self.hero.noMirror=path=="no-mirror";
+        self.hero.reduced=path=="far" || path=="far-base";
+        self.hero.onlyBase=path=="base" || path=="far-base";
+        self.hero.resident=count>5 && path!="arrays" && path!="indexed";
+        self.hero.baked=false;
+        self.w=cloth.New();
+        // Reset every timeline, including the independent ocean clock.
+        // Otherwise even serial-vs-serial comparisons see different waves.
+        self.sea=surface.New();self.stage.fieldReady=false;
+        if(count>1){self.c.radius=screen.Radius(self.c.radius,self.display.width,self.display.height);}
+        self.vp=self.c.Projection(self.display.width,self.display.height);
+        self.stage.Camera(self.c);
+        self.tick=0;
+        self.times.Clear();
+        for i in 0..13{self.times.Push(Series());}
+    }
+
+    fn Begin(id:int32){
+        if(self.method==1 && self.q.ready){
+            if(!self.q.Begin(self.tick,id)){Panic(self.q.error);}
+        }
+    }
+    fn End(){
+        if(self.method==1 && self.q.ready && !self.q.End()){Panic(self.q.error);}
+        if(self.method==2){Assert(self.q.Finish());}
+    }
+    fn Collect(){
+        if(self.method!=1 || !self.q.ready){return;}
+        while(self.q.Poll()){
+            if(self.q.frame>=self.warm){self.times.Get(10+self.q.stage).Add((self.q.ns+500)/1000);}
+        }
+    }
+
+    fn Frame(save:string){
+        let first=gui.micros();
+        gui.poll(self.v);
+        if(self.v.close || self.v.width<1 || self.v.height<1 || self.display.Refresh()){
+            Panic("Crowd benchmark interrupted by a drawable size change or closure");
+        }
+        let t0=gui.micros();
+        cloth.Step(self.w,1);self.sea.Tick();
+        self.spray.Update(self.sea,1.0);
+        let t1=gui.micros();
+        self.Begin(0);
+        self.display.Begin();
+        self.stage.Water(self.spray.seconds,self.spray.rings);
+        self.stage.Field(self.sea.water.field,1.0);
+        self.stage.Begin();
+        self.End();
+        let t2=gui.micros();
+        self.Begin(1);
+        if(self.actors){self.hero.Render(self.c,self.vp,self.w,1.0,self.count,self.spray);}
+        self.End();
+        let t3=gui.micros();
+        self.Begin(2);
+        self.stage.Resolve(self.post);gui.end_mesh();
+        self.End();
+        let t4=gui.micros();
+        if(save!=""){
+            self.display.Read(save,true);
+        }
+        if(self.method!=3){gui.present(self.v);}
+        let now=gui.micros();
+        self.Collect();
+        if(self.tick>=self.warm && save==""){
+            self.times.Get(0).Add(now-first);
+            self.times.Get(1).Add(t1-t0);
+            self.times.Get(2).Add(t2-t1);
+            self.times.Get(3).Add(t3-t2);
+            self.times.Get(4).Add(t4-t3);
+            self.times.Get(5).Add(now-t4);
+            if(self.actors){
+                self.times.Get(6).Add(self.hero.poseUs);
+                self.times.Get(7).Add(self.hero.uploadUs);
+            }
+            self.times.Get(8).Add(t4-t0);
+            self.times.Get(9).Add(t0-first);
+        }
+        self.tick+=1;
+    }
+
+    fn Measure(count:int32,path:string,frames:int32,method:int32){
+        self.Setup(count,path);
+        self.method=method;
+        self.warm=8;
+        if(count>=100){self.warm=4;}
+        if(method!=0){self.warm=3;}
+        self.measured=frames;
+        if(method==1 && !self.q.ready){return;}
+        if(method==2 && !self.q.canFinish){return;}
+        if(self.q.canFinish){Assert(self.q.Finish());}
+        let start=gui.micros();
+        while(self.tick<self.warm+frames){self.Frame("");}
+        let end=gui.micros();
+        if(self.q.canFinish){Assert(self.q.Finish());}
+        self.Collect();actor.Check(self.tag);
+        let done=gui.micros();
+        let label=self.tag;
+        var tris=self.hero.triangles as int64;
+        if(self.hero.reduced){tris=self.hero.farTriangles;}
+        var calls=self.hero.calls;
+        if(!self.actors){tris=0;calls=0;}
+        if(method==1){
+            Io.Println("gpu-query {label} backend="+self.q.backend+" pending="+ToString(self.q.pending)+" dropped="+ToString(self.q.dropped));
+            self.times.Get(10).Report(label+" gpu-scene");
+            self.times.Get(11).Report(label+" gpu-mesh");
+            self.times.Get(12).Report(label+" gpu-post");
+            return;
+        }
+        if(method==2){
+            self.times.Get(2).Report(label+" sync-wall-scene");
+            self.times.Get(3).Report(label+" sync-wall-mesh");
+            self.times.Get(4).Report(label+" sync-wall-post");
+            return;
+        }
+        Io.Println("case={label} requested={count} culled="+ToString(self.hero.skipped)+" base_tris="+ToString(tris*(count as int64))+" draws={calls} warm="+ToString(self.warm)+" drain_us="+ToString(done-end)+" total_us="+ToString(done-start));
+        self.times.Get(0).Report(label+" frame");
+        self.times.Get(1).Report(label+" sim");
+        self.times.Get(2).Report(label+" scene");
+        self.times.Get(3).Report(label+" mesh");
+        self.times.Get(4).Report(label+" post");
+        self.times.Get(5).Report(label+" present");
+        self.times.Get(6).Report(label+" pose-pack");
+        self.times.Get(7).Report(label+" upload");
+        self.times.Get(8).Report(label+" submit");
+        self.times.Get(9).Report(label+" poll");
+    }
+
+    // Identical draw commands and simulation, with or without buffer swaps.
+    // Drain at series boundaries so outstanding work is charged to its run.
+    fn Throughput(n:int32,path:string,frames:int32,swap:bool){
+        if(!self.q.canFinish){return;}
+        self.Setup(n,path);
+        self.warm=8;self.method=0;
+        if(!swap){self.method=3;}
+        while(self.tick<self.warm){self.Frame("");}
+        Assert(self.q.Finish());
+        let start=gui.micros();
+        while(self.tick<self.warm+frames){self.Frame("");}
+        Assert(self.q.Finish());
+        let total=gui.micros()-start;
+        actor.Check("presentation control");
+        Io.Println("completion "+self.tag+" swap={swap} frames={frames} total_us={total} mean_us="+ToString(total/frames));
+    }
+
+    fn CountIds(n:int32,path:string){
+        self.Setup(n,path);self.method=0;self.warm=4;
+        self.hero.idPass=true;self.hero.onlyBase=true;
+        cloth.Step(self.w,1);
+        self.display.Begin();
+        Ptr.CallVoid(gui.gl_proc("glDisable"),3024);
+        Ptr.CallVoid(gui.gl_proc("glEnable"),2929);
+        Ptr.CallVoid(gui.gl_proc("glDepthFunc"),515);
+        Ptr.CallVoid(gui.gl_proc("glClear"),16640);
+        self.hero.Render(self.c,self.vp,self.w,1.0,n,self.spray);
+        gui.end_mesh();
+        let rgba=self.display.Read("ids-"+self.tag,false);
+        self.hero.idPass=false;
+        let bins:List<int32> = List.New();
+        var i:int32=0;
+        while(i<=n){bins.Push(0);i+=1;}
+        i=0;
+        while(i<rgba.Len()){
+            if(rgba[i+2]==255){
+                let id=(rgba[i] as int32)+(rgba[i+1] as int32)*256;
+                if(id>=1 && id<=n){bins.Set(id,bins.Get(id)+1);}
+            }
+            i+=4;
+        }
+        var seen:int32=0;var minimum:int32=rgba.Len()/4;
+        i=1;
+        while(i<=n){
+            if(bins.Get(i)>0){seen+=1;}
+            if(bins.Get(i)<minimum){minimum=bins.Get(i);}
+            i+=1;
+        }
+        Io.Println(self.tag+" visible={seen} min_pixels={minimum}");
+        Assert(seen==n && minimum>=8);
+        actor.Check("ids");
+    }
+
+    fn Image(n:int32,path:string,save:bool)->bytes {
+        self.Setup(n,path);self.method=0;self.warm=4;
+        self.Frame("");
+        Assert(self.w.tick==1 && self.sea.tick==1 && self.spray.seconds==1.0/60.0);
+        self.display.Begin();
+        self.stage.Water(self.spray.seconds,self.spray.rings);
+        self.stage.Begin();
+        self.hero.Render(self.c,self.vp,self.w,1.0,n,self.spray);
+        self.stage.Resolve(true);gui.end_mesh();
+        let pixels=self.display.Read("crowd-"+self.tag,save);
+        gui.present(self.v);
+        actor.Check("image");return pixels;
+    }
+}
+
+fn Difference(a:bytes,b:bytes,label:string){
+    let r=diff.Measure(a,b);
+    Io.Println("{label} mismatch={r.changed} peak={r.peak} above3={r.above3} absError={r.total} rgb_mse={r.mse}");
+    Assert(r.Within(0.065025,8));
+}
+
+fn main(){
+    let display=screen.Open("BlackEngine   /   CharacterCrowd   ·   AK-74M",true);
+    let v=display.ui;
+    let q=timer.Open(512);
+    Io.Println("renderer={v.host.renderer} client={v.width}x{v.height} physical={display.width}x{display.height} gpu={q.ready} backend={q.backend} bits={q.bits} reason={q.error} swapKnown={q.swapKnown} interval={q.swapInterval} source={q.swapSource}");
+    let hero=actor.Load(v,"build/art",true);
+    hero.profile=true;
+    let c=cam.New();
+    let s=new Trial{display:display,v:v,hero:hero,stage:studio.New(display.width as int32,display.height as int32),c:c,vp:c.Projection(display.width,display.height),
+        q:q,w:cloth.New(),sea:surface.New(),spray:spray.New(),tag:"",times:List.New(),count:1,actors:true,
+        post:true,tick:0,method:0,warm:0,measured:0};
+    let args=Os.Args();
+    let passes=args.Len()>0 && args.Get(0)=="crowd-stages";
+    let resume=args.Len()>0 && args.Get(0)=="crowd-time";
+    if(!passes){
+    if(!resume){
+    let one=s.Image(5,"arrays",true);
+    let exact=s.Image(5,"indexed",true);
+    Difference(one,exact,"5-indexing");
+    let repeatA=s.Image(5,"arrays",false);
+    Difference(one,repeatA,"5-repeat-A");
+    Assert(checksum.crc32(one)==checksum.crc32(repeatA));
+    let full=s.Image(100,"indexed",true);
+    let atlas=s.Image(100,"atlas",false);
+    Difference(full,atlas,"100-resident");
+    // Pose rows are checked bitwise in AtlasProbe. As for indexing,
+    // compare shaded pixels with the reported numeric tolerance.
+    }
+    s.CountIds(25,"indexed");s.CountIds(100,"atlas");
+    s.CountIds(256,"far-base");s.CountIds(1024,"far-base");
+    s.Image(100,"far",true);s.Image(1024,"far-base",true);
+    s.Measure(1,"world-raw",60,0);s.Measure(1,"world",60,0);
+    s.Measure(1,"indexed",60,0);s.Measure(5,"arrays",60,0);s.Measure(5,"indexed",60,0);
+    s.Measure(25,"arrays",32,0);s.Measure(25,"indexed",32,0);s.Measure(25,"atlas",32,0);
+    s.Measure(100,"arrays",24,0);s.Measure(100,"indexed",24,0);s.Measure(100,"atlas",24,0);
+    s.Measure(100,"base",24,0);s.Measure(100,"far",32,0);s.Measure(100,"far-base",32,0);
+    s.Measure(256,"far-base",32,0);s.Measure(1024,"far-base",24,0);
+    s.Measure(100,"indexed",24,0);s.Measure(100,"arrays",24,0);
+    var mode:int32=1;
+    while(mode<=2){
+        s.Measure(1,"indexed",10,mode);s.Measure(5,"indexed",10,mode);
+        s.Measure(100,"indexed",8,mode);s.Measure(100,"atlas",8,mode);
+        s.Measure(100,"far-base",10,mode);
+        mode+=1;
+    }
+    }
+    let conventional=s.Image(100,"atlas",false);
+    let trimmed=s.Image(100,"trim",false);
+    Difference(conventional,trimmed,"100-mirror-trim");
+    // Measure the repeatability floor under the exact same camera and
+    // tick. Use the same RGB gate as the other equivalent-path probes.
+    Difference(conventional,s.Image(100,"atlas",false),"100-same-path");
+    Difference(trimmed,s.Image(100,"trim",false),"100-trim-repeat");
+    Io.Println("culled mirror groups="+ToString(hero.skipped));
+    s.Measure(100,"trim",24,0);
+    s.Measure(100,"no-outline",24,0);
+    s.Measure(100,"no-mirror",24,0);
+    s.Measure(1,"trim",60,0);s.Measure(5,"trim",60,0);
+    s.Measure(100,"arrays",10,1);
+    s.Measure(100,"trim",10,1);
+    s.Measure(100,"no-outline",10,1);
+    s.Measure(100,"no-mirror",10,1);
+    s.Measure(100,"base",10,1);
+    s.Measure(100,"far",10,1);
+    s.Measure(256,"far-base",10,1);
+    s.Measure(1024,"far-base",10,1);
+    s.Measure(1,"trim",12,1);s.Measure(5,"trim",12,1);
+    s.Measure(100,"trim",8,2);
+    s.Throughput(1,"trim",90,true);s.Throughput(1,"trim",90,false);
+    s.Throughput(5,"trim",90,false);s.Throughput(5,"trim",90,true);
+    s.Throughput(100,"trim",24,true);s.Throughput(100,"trim",24,false);
+    s.Throughput(1024,"far-base",32,true);s.Throughput(1024,"far-base",32,false);
+    q.Dispose();s.spray.Dispose();s.stage.Dispose();hero.Dispose(v);gui.shutdown(v);
+}

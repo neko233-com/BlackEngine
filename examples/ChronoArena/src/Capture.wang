@@ -1,0 +1,81 @@
+// Explicit evidence only. The timed path never reads back.
+import png;
+import gui;
+import checksum;
+@Version("1")
+
+pub fn Read(w: int64,h: int64,label: string,save: bool) -> bytes {
+    return Region(0,0,w,h,label,save);
+}
+
+pub fn RequireBackBuffer(v: gui.Ui) {
+    Assert(gui.activate(v));
+    let get=gui.gl_proc("glGetIntegerv");
+    let slot=Ptr.Alloc(4);
+    Ptr.CallVoid(get,0x0c32,slot);
+    let doubleBuffered=Ptr.LoadI32(slot);
+    Ptr.CallVoid(get,0x0c01,slot);
+    let draw=Ptr.LoadI32(slot);
+    Ptr.CallVoid(get,0x0c02,slot);
+    let read=Ptr.LoadI32(slot);
+    Ptr.Free(slot);
+    // GL_BACK or GL_BACK_LEFT. Reject any front-buffer configuration.
+    Assert(doubleBuffered==1 && (draw==0x405 || draw==0x402) && (read==0x405 || read==0x402));
+}
+
+// Read the live HUD strip on subsequent frames. Require a contiguous fill
+// at the left edge, and reject a stale tail after shrinking or expiring.
+pub fn MarkerWidth(v: gui.Ui,expected: int64) {
+    Assert(v.width==1280 && v.height==720 && expected>=0 && expected<=216);
+    gui.clip(v,0,0,0,0);
+    RequireBackBuffer(v);
+    let pixels=Region(532,720-49,216,3,"counter-marker-"+ToString(expected),false);
+    Assert(Ptr.CallI32(gui.gl_proc("glGetError"))==0);
+    var i: int32=0;
+    while (i<216*3) {
+        let p=i*4;
+        let amber=pixels[p]==255 && pixels[p+1]==182 && pixels[p+2]==91;
+        Assert(amber==(i%216<expected));
+        i+=1;
+    }
+}
+
+pub fn BackCrc(v: gui.Ui,label: string) -> int64 {
+    gui.clip(v,0,0,0,0);
+    RequireBackBuffer(v);
+    let pixels=Read(v.width,v.height,label,false);
+    Assert(Ptr.CallI32(gui.gl_proc("glGetError"))==0);
+    return checksum.crc32(pixels);
+}
+
+// x,y are lower-left framebuffer coordinates. No resampling.
+pub fn Region(left:int64,bottom:int64,w:int64,h:int64,label:string,save:bool)->bytes {
+    Assert(left>=0 && bottom>=0);
+    Assert(w>0 && h>0 && w<=3840 && h<=2160 && w*h<=8294400);
+    let raw = Ptr.Alloc(w*h*4);
+    Ptr.CallVoid(gui.gl_proc("glReadPixels"),left,bottom,w,h,6408,5121,raw);
+    let width = w as int32;
+    let height = h as int32;
+    let pixels = Bytes.New(width*height*4);
+    var y: int64 = 0;
+    while (y<h) {
+        var x: int64 = 0;
+        while (x<w) {
+            let i = ((y*w+x)*4) as int32;
+            let p = Ptr.Add(raw,((h-1-y)*w+x)*4);
+            pixels[i] = Ptr.LoadU8(p) as int32;
+            pixels[i+1] = Ptr.LoadU8(Ptr.Add(p,1)) as int32;
+            pixels[i+2] = Ptr.LoadU8(Ptr.Add(p,2)) as int32;
+            pixels[i+3] = 255;
+            x+=1;
+        }
+        y+=1;
+    }
+    Ptr.Free(raw);
+    if (save) {
+        let out = png.encode_rgba8(pixels,0,width,height,width*4,33554432);
+        Assert(out.ok && Json.AsBool(Json.Get(Sys.FsWriteByteBuf("build/"+label+".png",out.data),"ok")));
+    }
+    Io.Println(label+" crc="+ToString(checksum.crc32(pixels)));
+    return pixels;
+}

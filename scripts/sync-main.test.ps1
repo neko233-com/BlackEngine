@@ -5,14 +5,18 @@ $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/sync-main.ps1"
 $git = Get-BeSyncGit
 $transport = ${function:Invoke-BeSyncTool}
-$meta = @{nameWithOwner='neko233-com/BlackEngine'; visibility='PRIVATE'; defaultBranchRef=@{name='main'}}
-$url = 'https://github.com/neko233-com/BlackEngine.git'
+$meta = @{nameWithOwner='neko233-com/BlackEngine'; visibility='PUBLIC'; defaultBranchRef=@{name='main'}}
+$canonical = 'https://github.com/neko233-com/BlackEngine'
+$url = "$canonical.git"
 $script:fetches = 0
 function Get-BeSyncRemote { return $script:meta }
 function Invoke-BeSyncTool([string]$Exe,[string[]]$Arguments) {
     if ($Exe -cne $script:git) { throw 'Unexpected executable' }
     if ($Arguments[0] -eq 'fetch') {
         # Only fetch from a local synthetic ref. Leave the validated URL untouched.
+        if ($Arguments[-2] -cne 'origin' -or $Arguments[-1] -cne 'refs/heads/main:refs/remotes/origin/main') {
+            throw 'Unexpected fetch target'
+        }
         $script:fetches++
         $Arguments = @('fetch','--no-tags','--no-auto-maintenance','.','+refs/test/source:refs/remotes/origin/main')
     }
@@ -57,15 +61,41 @@ try {
         [void](Invoke-FixtureGit update-ref refs/heads/main $a)
         [void](Invoke-FixtureGit update-ref refs/test/source $a)
         [void](Invoke-FixtureGit remote add origin $url)
+        foreach ($visibility in 'PRIVATE','INTERNAL','public','') {
+            $meta.visibility = $visibility
+            Assert-SyncRefusal 'Expected public'
+        }
         $meta.visibility = 'PUBLIC'
-        Assert-SyncRefusal 'Expected private'
-        $meta.visibility = 'PRIVATE'
-        $meta.defaultBranchRef.name = 'other'
-        Assert-SyncRefusal 'Expected private'
+        foreach ($repo in 'other/BlackEngine','neko233-com/BlackEngine-dev','neko233-com/blackengine','NEKO233-COM/BlackEngine') {
+            $meta.nameWithOwner = $repo
+            Assert-SyncRefusal 'Expected public'
+        }
+        $meta.nameWithOwner = 'neko233-com/BlackEngine'
+        foreach ($branch in 'other','Main','') {
+            $meta.defaultBranchRef.name = $branch
+            Assert-SyncRefusal 'Expected public'
+        }
         $meta.defaultBranchRef.name = 'main'
+        # Without pushurl, both endpoints follow url. Matching each other
+        # is insufficient if they both point at an unapproved repository.
+        foreach ($wrong in 'https://github.com/other/BlackEngine','https://github.com/neko233-com/blackengine') {
+            [void](Invoke-FixtureGit remote set-url origin $wrong)
+            Assert-SyncRefusal 'Unexpected origin'
+        }
+        [void](Invoke-FixtureGit remote set-url origin $canonical)
+        if ((Sync-BeMain | ConvertFrom-Json).status -cne 'current') { throw 'Canonical URL rejected' }
+        [void](Invoke-FixtureGit remote set-url --push origin $canonical)
+        [void](Invoke-FixtureGit remote set-url --add origin $url)
+        Assert-SyncRefusal 'Unexpected origin'
+        [void](Invoke-FixtureGit config --replace-all remote.origin.url $url)
+        # Both spellings are valid alone but fetch and push must match exactly.
+        Assert-SyncRefusal 'Unexpected origin'
         [void](Invoke-FixtureGit remote set-url --push origin https://example.invalid/repo)
         Assert-SyncRefusal 'Unexpected origin'
         [void](Invoke-FixtureGit remote set-url --push origin $url)
+        [void](Invoke-FixtureGit remote set-url --push --add origin $canonical)
+        Assert-SyncRefusal 'Unexpected origin'
+        [void](Invoke-FixtureGit config --replace-all remote.origin.pushurl $url)
         $draft = "$($dir.FullName)/draft"
         [IO.File]::WriteAllText($draft,'keep')
         if ((Sync-BeMain | ConvertFrom-Json).status -ne 'current') { throw 'Current dirty main rejected' }
@@ -81,7 +111,7 @@ try {
         if ((Sync-BeMain | ConvertFrom-Json).status -ne 'ahead') { throw 'Local commits not preserved' }
         [void](Invoke-FixtureGit update-ref refs/test/source $c)
         Assert-SyncRefusal 'Local main diverged' $false
-        'PASS visibility, default branch, push URL, current dirty, behind dirty, fast-forward, ahead, divergence'
+        'PASS PUBLIC, exact owner/name and default branch, single matching origin URLs, current dirty, behind dirty, fast-forward, ahead, divergence'
     } finally { Pop-Location }
 } finally {
     foreach ($name in $old.Keys) {

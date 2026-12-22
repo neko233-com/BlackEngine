@@ -1,0 +1,154 @@
+// Backend-independent skin palette partitioning. Build once, outside the
+// frame loop. Preserve primitive/triangle order and all positive influences.
+// A vertex shared across a break is duplicated only in the upload stream.
+import "../../packages/wang-gltf/src/SkinnedAsset.wang" as glb;
+@Version("1")
+
+pub class Part {
+    texture:int32;         // baseColorTexture, -1 for vertex colours alone
+    joints:List<int32>;     // local palette slot -> source skin slot
+    vertices:List<int32>;   // local vertex -> source vertex
+    slots:List<int32>;      // four local joint slots per vertex
+    indices:List<int32>;    // local triangle indices
+}
+
+pub class Plan {
+    ok:bool; error:string; source:string;
+    parts:List<Part>;
+    vertices:int64; triangles:int64;
+}
+
+fn Empty(why:string)->Plan {
+    return new Plan {ok:false,error:why,source:"",parts:List.New(),vertices:0,triangles:0};
+}
+
+fn PartNew()->Part {
+    return new Part {texture:-1,joints:List.New(),vertices:List.New(),slots:List.New(),indices:List.New()};
+}
+
+fn Unbound(count:int32)->List<int32> {
+    let ids:List<int32> = List.New();
+    var i:int32=0;
+    while (i<count) { ids.Push(-1); i+=1; }
+    return ids;
+}
+
+class Remap {
+    joint:List<int32>; vertex:List<int32>; incoming:List<int32>;
+
+    // Provisional slots de-duplicate the triangle's twelve influences
+    // without a map allocation or a scan of the entire rig.
+    fn Discover(a:glb.Asset,at:int32,used:int32)->bool {
+        self.incoming.Clear();
+        var i:int32=0;
+        while (i<3) {
+            let id=a.indices.Get(at+i);
+            if (id<0 || id>=self.vertex.Len()) { return false; }
+            var live=false;
+            var j=id*4;
+            while (j<id*4+4) {
+                let k=a.bones.Get(j); let w=a.weights.Get(j);
+                if (k<0 || k>=self.joint.Len() || !(w-w==0.0) || w<0.0) { return false; }
+                if (w>0.0) {
+                    live=true;
+                    if (self.joint.Get(k)<0) {
+                        self.joint.Set(k,used+self.incoming.Len());
+                        self.incoming.Push(k);
+                    }
+                }
+                j+=1;
+            }
+            if (!live) { return false; }
+            i+=1;
+        }
+        return true;
+    }
+
+    fn Forget(p:Part) {
+        var i:int32=0;
+        while (i<self.incoming.Len()) { self.joint.Set(self.incoming.Get(i),-1); i+=1; }
+        i=0;
+        while (i<p.joints.Len()) { self.joint.Set(p.joints.Get(i),-1); i+=1; }
+        i=0;
+        while (i<p.vertices.Len()) { self.vertex.Set(p.vertices.Get(i),-1); i+=1; }
+    }
+
+    fn Bind(id:int32,local:int32) { self.vertex.Set(id,local); }
+}
+
+class Stream {
+    part:Part;
+    fn Triangle(a:glb.Asset,at:int32,r:Remap) {
+        var i:int32=0;
+        while (i<r.incoming.Len()) {
+            self.part.joints.Push(r.incoming.Get(i));
+            i+=1;
+        }
+        i=0;
+        while (i<3) {
+            let id=a.indices.Get(at+i);
+            var local=r.vertex.Get(id);
+            if (local<0) {
+                local=self.part.vertices.Len();
+                r.Bind(id,local);
+                self.part.vertices.Push(id);
+                var j=id*4;
+                while (j<id*4+4) {
+                    // Zero-weight lanes still fetch a uniform in many GLSL
+                    // implementations. Route these to a valid local slot.
+                    var slot:int32=0;
+                    if (a.weights.Get(j)>0.0) { slot=r.joint.Get(a.bones.Get(j)); }
+                    self.part.slots.Push(slot);
+                    j+=1;
+                }
+            }
+            self.part.indices.Push(local);
+            i+=1;
+        }
+    }
+}
+
+pub fn Build(a:glb.Asset,limit:int32)->Plan {
+    if (!a.ok) { return Empty("cannot batch an invalid skinned asset"); }
+    if (limit<1 || a.joints.Len()<1 || a.joints.Len()>8192) { return Empty("invalid skin palette capacity"); }
+    let n=a.positions.Len()/3;
+    let count=a.indices.Len();
+    if (n<1 || n>262144 || n*3!=a.positions.Len() || n*4!=a.weights.Len() ||
+        n*4!=a.bones.Len() || count<3 || count>1048576 || count%3!=0) {
+        return Empty("inconsistent skin vertex or index buffers");
+    }
+    if ((a.triangleTextures.Len()>0 && a.triangleTextures.Len()!=count/3) ||
+        (a.textures.Len()>0 && (a.uvs.Len()!=n*2 || a.triangleTextures.Len()!=count/3))) {
+        return Empty("inconsistent skin texture or UV buffers");
+    }
+    let p=Empty("");
+    let map=new Remap {joint:Unbound(a.joints.Len()),vertex:Unbound(n),incoming:List.New()};
+    var stream=new Stream {part:PartNew()};
+    var i:int32=0;
+    while (i<count) {
+        let used=stream.part.joints.Len();
+        var texture:int32= -1;
+        if (a.triangleTextures.Len()>0) { texture=a.triangleTextures.Get(i/3); }
+        if (texture< -1 || texture>=a.textures.Len()) { return Empty("invalid skin texture index"); }
+        if (!map.Discover(a,i,used)) { return Empty("invalid skin vertex, weight or joint"); }
+        if (used+map.incoming.Len()>limit || (used>0 && stream.part.texture!=texture)) {
+            if (used==0) { return Empty("triangle exceeds skin palette capacity"); }
+            if (p.parts.Len()>=4095) { return Empty("skin needs more than 4096 draws"); }
+            map.Forget(stream.part);
+            p.vertices+=stream.part.vertices.Len();
+            p.parts.Push(stream.part);
+            stream=new Stream {part:PartNew()};
+            if (!map.Discover(a,i,0) || map.incoming.Len()>limit) {
+                return Empty("triangle exceeds skin palette capacity");
+            }
+        }
+        stream.part.texture=texture;
+        stream.Triangle(a,i,map);
+        i+=3;
+    }
+    p.vertices+=stream.part.vertices.Len();
+    p.parts.Push(stream.part);
+    p.triangles=count/3;
+    p.source=a.fingerprint; p.ok=true;
+    return p;
+}

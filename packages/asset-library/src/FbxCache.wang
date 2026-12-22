@@ -1,0 +1,95 @@
+// Disposable local FbxRig + FbxMesh cache for binary 7400. Store only array bytes in parser
+// order. All names, IDs, scalar values, structure and bounds come from the
+// original on every load. Never distribute this as a trusted asset.
+import binary;
+import "Fbx.wang" as fbx;
+@Version("1")
+
+let Header:int32=72;
+let MaxBody:int32=134217728;
+
+pub class Result {
+    doc:fbx.Document;
+    hit:bool;
+    record:bytes;
+}
+
+fn Digest(data:bytes)->string {
+    return Crypto.Sha256Hex(Crypto.HexEncode(data));
+}
+
+fn Pack(doc:fbx.Document,out:bytes)->int32 {
+    var total:int32=0;
+    var i:int32=1;
+    while (i<doc.nodes.Len()) {
+        let props=doc.nodes.Get(i).props;
+        var j:int32=0;
+        while (j<props.Len()) {
+            let p=props.Get(j);
+            if (p.count>0) {
+                if (p.raw.Len()>MaxBody-total) { return 0; }
+                if (out.Len()>0) { binary.copy(out,Header+total,p.raw,0,p.raw.Len()); }
+                total+=p.raw.Len();
+            }
+            j+=1;
+        }
+        i+=1;
+    }
+    return total;
+}
+
+fn Collect(doc:fbx.Document,key:string)->bytes {
+    let total=Pack(doc,Bytes.New(0));
+    if (total==0) { return Bytes.New(0); }
+    let out=Bytes.New(Header+total);
+    binary.copy(out,0,"BEFBXR01".AsBytes(),0,8);
+    binary.copy(out,8,Crypto.HexDecodeBytes(key),0,32);
+    AssertEq(Pack(doc,out),total);
+    let digest=Digest(out.Slice(Header,out.Len()));
+    binary.copy(out,40,Crypto.HexDecodeBytes(digest),0,32);
+    return out;
+}
+
+pub fn Resolve(data:bytes,record:bytes)->Result {
+    // Cap the hex digest scratch independently from the source parser.
+    if (data.Len()>MaxBody || data.Len()<40) {
+        return new Result{doc:fbx.ReadRigArrays(data,Bytes.New(0)),hit:false,record:Bytes.New(0)};
+    }
+    let key=Digest(data);
+    if (record.Len()>Header && record.Len()<=Header+MaxBody &&
+            Crypto.HexEncode(record.Slice(0,8))=="4245464258523031" &&
+            Crypto.HexEncode(record.Slice(8,40))==key) {
+        let raw=record.Slice(Header,record.Len());
+        if (Crypto.HexEncode(record.Slice(40,Header))==Digest(raw)) {
+            let cached=fbx.ReadRigArrays(data,raw);
+            if (cached.ok) { return new Result{doc:cached,hit:true,record:Bytes.New(0)}; }
+        }
+    }
+    let doc=fbx.ReadRigArrays(data,Bytes.New(0));
+    var next=Bytes.New(0);
+    if (doc.ok) { next=Collect(doc,key); }
+    return new Result{doc:doc,hit:false,record:next};
+}
+
+// One caller-owned slot. A failed publish leaves the source load usable.
+pub fn Load(data:bytes,path:string)->Result {
+    var record=Bytes.New(0);
+    let stat=Sys.FsStat(path,false);
+    if (Json.AsBool(Json.Get(stat,"ok"))) {
+        let meta=Json.Get(stat,"value");
+        let size=Json.AsI64(Json.Get(meta,"size"));
+        if (Json.AsBool(Json.Get(meta,"is_file")) && size>Header && size<=Header+MaxBody) {
+            record=Sys.FsReadByteBuf(path);
+        }
+    }
+    let result=Resolve(data,record);
+    if (result.record.Len()>0) {
+        let temp=path+"."+Uuid.New()+".tmp";
+        if (!Json.AsBool(Json.Get(Sys.FsWriteByteBuf(temp,result.record),"ok")) ||
+            !Json.AsBool(Json.Get(Sys.FsRename(temp,path),"ok"))) {
+            Io.Println("FBX cache publish failed "+path);
+        }
+        result.record=Bytes.New(0);
+    }
+    return result;
+}

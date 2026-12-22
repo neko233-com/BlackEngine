@@ -19,10 +19,10 @@
 
 ## 快速开发入口
 
-- 开工运行 `pwsh -NoProfile -File ./tools/be.ps1 dev`，仅同步私有 main 并按本地引擎改动选择测试。只同步用 `sync`。同步失败先看错误，不清理用户修改，不切分支。循环内不重复联网。
+- 开工运行 `pwsh -NoProfile -File ./tools/be.ps1 dev`，仅同步公开 main 并按本地引擎改动选择测试。只同步用 `sync`。同步失败先看错误，不清理用户修改，不切分支。循环内不重复联网。
 - 局部改动优先 `test 模块名:函数名子串`，编辑器纯单元用 `unit 单元名:函数名子串`。先用 `impact` 确认引擎影响范围。纯文档和脚本不触发引擎全量。详见[快速开发](docs/fast-dev.md)。
 - 沿用 [.opencode/skills/caveman](.opencode/skills/caveman/SKILL.md) 精简沟通。先看一行 JSON，成功只报范围、耗时、结果，失败只取相关尾部。保留关键风险、实际未验证项与必要授权信息。
-- 用户授权推送后，检查差异并提交本次文件，工作区干净时用 `pwsh -NoProfile -File ./tools/be.ps1 push`。该命令核验私有 main、正常推送并回读，不自动提交。
+- 用户授权推送后，检查差异并提交本次文件，工作区干净时用 `pwsh -NoProfile -File ./tools/be.ps1 push`。该命令核验公开 main、正常推送并回读，不自动提交。
 
 - 联机暂停见 OpenSpec `linked-tick-debugger`、接口 §4.66、docs/player-transport.md。只让 P1 控制放行；不能向两个窗口分别发送独立暂停。服务改动跑 `pwsh -NoProfile -File tools/test-sync.ps1 -HoldSoak`，玩家改动跑 test-sync-protocol、test-player-transport、test-sync-players（加 -Particles / -CustomDuo，2D 用 -Sprites）；与 editor/ 的 verify-network-duo.ps1 联调确认同 tick 及两席读回。
 
@@ -34,7 +34,7 @@
 
 ## 仓库与进程
 
-- BlackEngine 保持私有，独立库 `neko233-com/wang-gui` 公开维护。两仓都直接在现有 `main` 开发，不建工作树。推送前分别核对远端、可见性与默认分支。GUI 发布只包含独立库文件，验收后发布新标签。BlackEngine 通过 Git 标签和锁文件升级，不维护 GUI 源码副本。
+- BlackEngine 保持公开，独立库 `neko233-com/wang-gui` 公开维护。两仓都直接在现有 `main` 开发，不建工作树。推送前分别核对远端、可见性与默认分支。GUI 发布只包含独立库文件，验收后发布新标签。BlackEngine 通过 Git 标签和锁文件升级，不维护 GUI 源码副本。
 - Windows / macOS / Linux 三个开发宿主统一用 pwsh 7.7+，各自用本机 Wang 编译器原生构建。启动 Wang/warm、测试和编辑器时使用 `scripts/guard.ps1` 的 `Invoke-BeProcess`，指定期限，不按进程名批量终止；`Invoke-BeBuildBin` 默认复用通过哈希校验的增量构建产物（`-Force` 强制重编，`-NoCache` 绕过）。
 - 仅清理本工作区有归属标记且已释放的临时目录。场景、用户素材和其他版本的发布包不得当作缓存清除。
 
@@ -82,8 +82,8 @@ pwsh -NoProfile -File ./scripts/test-build-cache.ps1
 
 ## 关联工程
 
-- [工程边界](docs/projects.md) 以同一私有仓库为准。`editor/` 是原生编辑器，`editor/wang.toml` 声明 `wang-gui` 的 Git 标签，`editor/wang.lock` 固定提交。首次或缺缓存时从仓根运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`。日常构建通过 `Get-BeGuiRoot` 本地核验，禁止隐式下载、改用同级源码、手写其他语言 GUI 桥或使用 WebView。升级按[工作区指南](docs/unified-editor.md#升级编辑器-gui-依赖)核验标签和锁文件。开发验收只需编译、启动和测试。不要自动打包、安装或替换现有实例。
-- 引擎源码与测试文件名是 PascalCase；锁定 `wang-gui` v0.2.0 和编辑器 `editor/tests/headless/Backend.wang` 导出保持 snake_case。改模块清单或引擎文件时同步 `editor/tools/stage-canvas.ps1`、`tools/test-wang-gui.ps1` 的 engineImports、`templates/sources/*.sha256` 与 `tools/templates.ps1` 的 manifest 引脚；改后跑 `pwsh -NoProfile -File ./editor/tests/editor_bench.ps1 -Headless`。编辑器完善按阶段提交/push，阶段与未验证项记在 `docs/editor-production.md` 和 OpenSpec。
+- [工程边界](docs/projects.md) 以同一公开仓库为准。`editor/` 是原生编辑器，`editor/wang.toml` 声明 `wang-gui` 的 Git 标签，`editor/wang.lock` 固定提交。首次或缺缓存时从仓根运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`。日常构建通过 `Get-BeGuiRoot` 本地核验，禁止隐式下载、改用同级源码、手写其他语言 GUI 桥或使用 WebView。升级按[工作区指南](docs/unified-editor.md#升级编辑器-gui-依赖)核验标签和锁文件。开发验收只需编译、启动和测试。不要自动打包、安装或替换现有实例。
+- 引擎源码与测试文件名是 PascalCase；各项目锁定的 `wang-gui` 和编辑器 `editor/tests/headless/Backend.wang` 导出保持 snake_case。改模块清单或引擎文件时同步 `editor/tools/stage-canvas.ps1`、`tools/test-wang-gui.ps1` 的 engineImports、`templates/sources/*.sha256` 与 `tools/templates.ps1` 的 manifest 引脚；改后跑 `pwsh -NoProfile -File ./editor/tests/editor_bench.ps1 -Headless`。编辑器完善按阶段提交/push，阶段与未验证项记在 `docs/editor-production.md` 和 OpenSpec。
 - 2D 和 3D 模板在 templates/sources，使用 templates/catalog.json 和 SHA-256 校验，在受管临时副本执行 tools/test-templates.ps1。不要初始化外部子模块。
 - [图标与尺寸](docs/creator.md)：源图 assets/branding/app.svg 或项目 assets/icon.svg。编辑源 SVG，不编辑 PNG / ICO。设备清单 templates/devices.json，非系统模拟器。PSD 先看 docs/psd.md；扩展字段先看 docs/inspector-library.md。
 

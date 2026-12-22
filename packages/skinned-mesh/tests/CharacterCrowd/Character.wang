@@ -1,0 +1,386 @@
+import gui;
+import "../../../../src/graphics/DesktopGL.wang" as desktop;
+import "../../../../packages/asset-library/src/FbxRig.wang" as rig;
+import "../../../../src/core/Bmath.wang" as bm;
+import "../../../../../BlackEngine-template-AnimGirl/src/Cloth.wang" as cloth;
+import "../../../../../BlackEngine-template-AnimGirl/src/Camera.wang" as camera;
+import "../../../../../BlackEngine-template-AnimGirl/src/Model.wang" as model;
+import "Toon.wang" as toon;
+import "../../../../../BlackEngine-template-AnimGirl/src/Picking.wang" as pick;
+import "../../../../../BlackEngine-template-AnimGirl/src/Playback.wang" as playback;
+import "../../../../src/render/DrawBatches.wang" as batches;
+import "../../../../src/graphics/InstanceGL.wang" as inst;
+import "../../../../src/render/MeshIndex.wang" as index;
+import "../../../../src/render/PoseAtlas.wang" as poses;
+import "../../../../../BlackEngine-template-AnimGirl/src/VertexStream.wang" as stream;
+import "DistanceMesh.wang" as lod;
+import "../../../../../BlackEngine-template-AnimGirl/src/Visibility.wang" as clip;
+import "../../../../../BlackEngine-template-AnimGirl/src/Spray.wang" as spray;
+
+@Version("1")
+
+fn Gl(name:string)->ptr {
+    let p=desktop.Proc(name);
+    if (Ptr.IsNull(p)) { Panic("Character requires "+name); }
+    return p;
+}
+
+pub fn Check(label:string) {
+    let code=Ptr.CallI32(Gl("glGetError"));
+    if(code!=0){ Panic(label+" GL error "+ToString(code)); }
+}
+
+fn Float(p:ptr,v:float64) { Ptr.StoreI32(p,Math.Float32ToBits(v as float32) as int64); }
+
+fn Location(shader:gui.MeshShader,name:string)->int64 {
+    let s=Ptr.ToCstr(name);
+    let loc=Ptr.CallI32(Gl("glGetUniformLocation"),shader.program.id,s);
+    Ptr.Free(s);
+    if(loc<0){Panic("Missing uniform "+name);}
+    return loc;
+}
+
+class Batch {
+    tex:int64; start:int64; count:int64; kind:int32;
+}
+
+fn Buffer(target:int64,data:ptr,size:int64,cell:ptr)->int64 {
+    Ptr.CallVoid(Gl("glGenBuffers"),1,cell);
+    let id=Ptr.LoadI32(cell);
+    Assert(id>0 && size>0);
+    Ptr.CallVoid(Gl("glBindBuffer"),target,id);
+    Ptr.CallVoid(Gl("glBufferData"),target,size,data,0x88e4);
+    Ptr.CallVoid(Gl("glBindBuffer"),target,0);
+    return id;
+}
+
+pub class Actor {
+    scene:model.Scene;
+    live:playback.Player; device:inst.Device; plan:batches.Plan;
+    cachedCopies:int32; cachedMirror:bool; calls:int32; submissions:int32; instanced:bool;
+    uniform3:ptr; vertex:ptr; normal:ptr; client:ptr; coord:ptr; select:ptr; bindVbo:ptr;
+    wetLoc:int64; showWater:bool;
+    pose:rig.Rig; program:gui.MeshShader; textures:List<gui.Texture>; draws:List<Batch>;
+    raw:int64;ebo:int64;low:int64;small:List<Batch>;farTriangles:int64;
+    indexed:bool;reduced:bool;cachedReduced:bool;idPass:bool;
+    resident:bool;baked:bool;atlas:poses.Atlas;columns:int32;gridRows:int32;
+    mirrors:clip.Reflections;trim:bool;noMirror:bool;noOutline:bool;skipped:int32;
+    poseUs:int64;uploadUs:int64;profile:bool;onlyBase:bool;cachedBase:bool;
+    vbo:int64; palette:int64; rows:int32; matrices:ptr; offsets:ptr; projection:ptr;
+    hemLoc:int64; boneLoc:int64; surfaceLoc:int64;
+    bind:ptr; draw:ptr; vector:ptr; params:ptr; unit:ptr; update:ptr; mode:ptr;
+    triangles:int32;
+
+    pub fn Sample(w:cloth.World,alpha:float64,phase:float64) {
+        let t=((w.tick as float64)+alpha-1.0)/60.0+phase;
+        self.live.Sample(t,alpha);
+    }
+
+    fn Pose(w:cloth.World,alpha:float64,copies:int32) {
+        var start:int64=0;
+        if(self.profile){start=gui.micros();}
+        var count=copies;
+        if(self.resident){
+            count=self.atlas.height;
+            if(self.baked){count=0;}
+        }
+        Assert(count<=self.atlas.height);
+        if(count>0 && self.trim){self.mirrors.Reset();}
+        var k:int32=0;
+        while(k<count){
+            if(self.resident){
+                self.live.Sample((k as float64)/60.0,1.0);
+            }else if(copies>5){
+                let slot=self.atlas.Slot(k,w.tick-1);
+                self.live.Sample((slot as float64)/60.0,1.0);
+            }else{
+                let x=((k-copies/2) as float64)*0.64;
+                self.Sample(w,alpha,x*0.47);
+            }
+            Assert(self.atlas.Write(self.matrices,self.atlas.bytes,k,self.pose.matrices));
+            if(self.trim){self.mirrors.Include(self.pose.matrices);}
+            k+=1;
+        }
+        if(self.profile){self.poseUs=gui.micros()-start;start=gui.micros();}
+        Ptr.CallVoid(self.unit,0x84c1);
+        Ptr.CallVoid(self.bind,3553,self.palette);
+        if(count>0){
+            Ptr.CallVoid(self.update,3553,0,0,0,self.atlas.width,count,6408,5126,self.matrices);
+        }
+        self.baked=self.resident;
+        Ptr.CallVoid(self.unit,0x84c0);
+        if(self.profile){self.uploadUs=gui.micros()-start;}
+        var i:int32=0;
+        while(i<16){
+            let p=Ptr.Add(self.offsets,(i as int64)*12);
+            Float(p,cloth.OffsetX(w,i,alpha));
+            Float(Ptr.Add(p,4),cloth.OffsetY(w,i,alpha));
+            Float(Ptr.Add(p,8),cloth.OffsetZ(w,i,alpha));
+            i+=1;
+        }
+        Ptr.CallVoid(self.uniform3,self.hemLoc,16,self.offsets);
+    }
+
+    fn Arrays() {
+        var vertices=self.vbo;
+        var elements=self.ebo;
+        if(!self.indexed){vertices=self.raw;elements=0;Assert(vertices!=0 && !self.reduced);}
+        if(self.reduced){elements=self.low;Assert(elements!=0);}
+        Ptr.CallVoid(self.bindVbo,0x8892,vertices);
+        Ptr.CallVoid(self.bindVbo,0x8893,elements);
+        let enable=self.client;
+        Ptr.CallVoid(enable,32884);
+        Ptr.CallVoid(self.vertex,3,5126,88,Ptr.Null());
+        Ptr.CallVoid(enable,32885);
+        Ptr.CallVoid(self.normal,5126,88,12);
+        let select=self.select;
+        let coord=self.coord;
+        Ptr.CallVoid(select,0x84c0); Ptr.CallVoid(enable,32888); Ptr.CallVoid(coord,4,5126,88,24);
+        Ptr.CallVoid(select,0x84c1); Ptr.CallVoid(enable,32888); Ptr.CallVoid(coord,4,5126,88,40);
+        Ptr.CallVoid(select,0x84c2); Ptr.CallVoid(enable,32888); Ptr.CallVoid(coord,4,5126,88,56);
+        Ptr.CallVoid(select,0x84c3); Ptr.CallVoid(enable,32888); Ptr.CallVoid(coord,4,5126,88,72);
+        Ptr.CallVoid(select,0x84c0);
+    }
+
+    fn Plan(copies:int32,mirror:bool){
+        if(self.cachedCopies==copies && self.cachedMirror==mirror && self.reduced==self.cachedReduced && self.cachedBase==self.onlyBase){return;}
+        self.cachedReduced=self.reduced;self.cachedBase=self.onlyBase;
+        var parts=self.draws;
+        if(self.reduced){parts=self.small;}
+        self.cachedCopies=copies;self.cachedMirror=mirror;
+        self.plan.Reset();
+        var pass:int32=0;
+        while(pass<4){
+            if((pass==0 && !mirror) || (self.onlyBase && pass<2)){pass+=1;continue;}
+            var j:int32=0;
+            while(j<parts.Len()){
+                let batch=parts.Get(j);j+=1;
+                if(batch.count==0){continue;}
+                if((batch.kind==5)!=(pass==3)){continue;}
+                if(pass==1 && (batch.kind==1 || batch.kind==6)){continue;}
+                var slot:int32=0;
+                while(slot<copies){
+                    Assert(self.plan.PushStatic(j as int64,4,batch.start,batch.count,batch.tex,batch.kind,pass,slot));
+                    slot+=1;
+                }
+            }
+            pass+=1;
+        }
+    }
+
+    pub fn Render(c:camera.Camera,vp:bm.Mat4,w:cloth.World,alpha:float64,copies:int32,splash:spray.Renderer) {
+        Assert(copies==1 || copies==5 || (self.columns>0 && self.columns*self.gridRows==copies));
+        self.calls=0;self.submissions=0;self.skipped=0;
+        var i:int32=0;
+        while(i<16){
+            Ptr.StoreF64(Ptr.Add(self.projection,(i as int64)*8),vp.m.Get(i));
+            i+=1;
+        }
+        Ptr.CallVoid(self.mode,5889); Ptr.CallVoid(Gl("glLoadMatrixd"),self.projection);
+        Ptr.CallVoid(self.mode,5888); Ptr.CallVoid(Gl("glLoadIdentity"));
+        gui.begin_shader(self.program,self.textures.Get(0));
+        self.Arrays();
+        self.Pose(w,alpha,copies);
+        Ptr.CallVoid(Gl("glUniform1i"),self.boneLoc,1);
+        let eye=c.Eye();
+        gui.mesh_uniform(self.program,"eye",eye.x,eye.y,eye.z,self.live.gait.X(alpha));
+        var time= -1.0;
+        if(self.resident){time=((w.tick-1+120)%120) as float64;}
+        var ids=0.0;
+        if(self.idPass){ids=1.0;}
+        gui.mesh_uniform(self.program,"crowd",self.columns as float64,self.gridRows as float64,c.radius,time);
+        gui.mesh_uniform(self.program,"tableInfo",1.0/(self.atlas.width as float64),1.0/(self.atlas.height as float64),self.atlas.stride as float64,ids);
+        let at=self.live.gait.Z(alpha);
+        var live=0.0;
+        if(self.showWater && splash.contacts>0){
+            live=1.0;
+            Ptr.CallVoid(self.vector,self.wetLoc,16,splash.wet);
+        }
+        gui.mesh_uniform(self.program,"sea",at,splash.seconds,live,0.0);
+        var trace=0.0;
+        if(c.trace){trace=1.0;}
+        gui.mesh_uniform(self.program,"motion",c.lean,trace,(copies/2) as float64,0.0);
+        var deform=0.0;
+        if(c.cloth){deform=1.0;}
+        let enable=Gl("glEnable");
+        let disable=Gl("glDisable");
+        let eq=Gl("glBlendEquation");
+        let depth=Gl("glDepthMask");
+        // Combine the tinted reflection with the water using MIN blending.
+        self.Plan(copies,!self.noMirror && c.radius>=2.0 && eye.y>0.0);
+        var layer:int32=0;
+        if(self.onlyBase){layer=2;Ptr.CallVoid(disable,3042);Ptr.CallVoid(depth,1);}
+        i=0;
+        while(layer<4){
+            var kind=0.0;
+            if(layer==0){
+                if(self.noMirror || c.radius<2.0 || eye.y<=0.0){layer+=1;continue;}
+                kind=1.0;
+                Ptr.CallVoid(depth,0); Ptr.CallVoid(enable,3042); Ptr.CallVoid(eq,0x8007);
+            }else if(layer==1){
+                kind=2.0;
+                Ptr.CallVoid(eq,0x8006); Ptr.CallVoid(disable,3042); Ptr.CallVoid(depth,1);
+                Ptr.CallVoid(enable,2884); Ptr.CallVoid(Gl("glCullFace"),1028);
+            }else if(layer==2){
+                Ptr.CallVoid(disable,2884);
+            }else{
+                Ptr.CallVoid(enable,3042); Ptr.CallVoid(Gl("glBlendFunc"),1,771); Ptr.CallVoid(depth,0);
+            }
+            gui.mesh_uniform(self.program,"passInfo",kind,1.0/((self.rows as float64)*5.0),deform,c.light as float64);
+            var threshold=0.42;
+            if(layer==3){threshold=0.025;}
+            Float(Ptr.Add(self.params,4),threshold);
+            var prior:int32= -1;
+            while(i<self.plan.used){
+                let batch=self.plan.draws.Get(i);
+                if(batch.pass!=layer){break;}
+                i+=1;
+                if(layer==1 && self.noOutline){continue;}
+                if(layer==0 && self.trim && c.lean==0.0 && batch.kind!=4){
+                    let part=batch.geometry-1;
+                    if(!self.mirrors.draw.Get(part as int32)){self.skipped+=1;continue;}
+                }
+                Ptr.CallVoid(self.bind,3553,batch.tex);
+                // The serial mode reuses exactly the same palette and pass
+                // ordering for the A/B proof and isolated submission timings.
+                if(self.instanced || copies==1){
+                    if(prior!=batch.kind){
+                        Float(self.params,batch.kind as float64);
+                        Float(Ptr.Add(self.params,8),0.0);
+                        Ptr.CallVoid(self.vector,self.surfaceLoc,1,self.params);
+                        prior=batch.kind;
+                    }
+                    if(self.indexed){self.device.Elements(4,batch.start,batch.count,batch.instances);}
+                    else{self.device.Draw(4,batch.start,batch.count,batch.instances);}
+                    self.calls+=1;
+                    if(batch.instances>1){self.submissions+=1;}
+                }else{
+                    var j:int32=0;
+                    while(j<batch.instances){
+                        Float(self.params,batch.kind as float64);
+                        Float(Ptr.Add(self.params,8),j as float64);
+                        Ptr.CallVoid(self.vector,self.surfaceLoc,1,self.params);
+                        if(self.indexed){self.device.Elements(4,batch.start,batch.count,1);}
+                        else{Ptr.CallVoid(self.draw,4,batch.start,batch.count);}
+                        self.calls+=1;j+=1;
+                    }
+                }
+            }
+            layer+=1;
+        }
+        Ptr.CallVoid(depth,1); Ptr.CallVoid(disable,3042);
+        gui.end_shader(self.program);
+    }
+
+    pub fn Dispose(v:gui.Ui){
+        gui.release_shader(self.program);
+        if(self.raw!=0){Ptr.StoreI32(self.params,self.raw);Ptr.CallVoid(Gl("glDeleteBuffers"),1,self.params);}
+        if(self.low!=0){Ptr.StoreI32(self.params,self.low);Ptr.CallVoid(Gl("glDeleteBuffers"),1,self.params);}
+        Ptr.StoreI32(self.params,self.ebo);Ptr.CallVoid(Gl("glDeleteBuffers"),1,self.params);
+        Ptr.StoreI32(self.params,self.vbo); Ptr.CallVoid(Gl("glDeleteBuffers"),1,self.params);
+        Ptr.StoreI32(self.params,self.palette); Ptr.CallVoid(Gl("glDeleteTextures"),1,self.params);
+        Ptr.Free(self.params); Ptr.Free(self.matrices); Ptr.Free(self.offsets); Ptr.Free(self.projection);
+        var i:int32=0;
+        while(i<self.textures.Len()){Assert(gui.release_texture_for(v,self.textures.Get(i)));i+=1;}
+    }
+}
+
+pub fn Upload(v:gui.Ui,root:string)->Actor {return Build(v,root,false,false);}
+pub fn Formation(v:gui.Ui,root:string)->Actor {return Build(v,root,false,true);}
+pub fn Load(v:gui.Ui,root:string,diagnostics:bool)->Actor {return Build(v,root,diagnostics,diagnostics);}
+
+fn Build(v:gui.Ui,root:string,diagnostics:bool,withCrowd:bool)->Actor {
+    let live=playback.Load(root);
+    let scene=live.scene;
+    let device=inst.Open();
+    Io.Println("GL draw_instanced="+device.flavor);
+    let shader=gui.mesh_shader(toon.Vertex(inst.Preamble(device.flavor)),toon.Fragment());
+    if(shader.error!=""){Panic("Toon "+shader.error);}
+    let cell=Ptr.Alloc(16);
+    let rows=scene.pose.matrices.Len()/16;
+    Ptr.CallVoid(Gl("glGetIntegerv"),0x8b4c,cell);
+    if(Ptr.LoadI32(cell)<1){Panic("Vertex texture fetch unavailable");}
+    Ptr.CallVoid(Gl("glGenTextures"),1,cell);
+    let palette=Ptr.LoadI32(cell);
+    let bind=Gl("glBindTexture");
+    let parameter=Gl("glTexParameteri");
+    Ptr.CallVoid(bind,3553,palette);
+    Ptr.CallVoid(parameter,3553,10241,9728); Ptr.CallVoid(parameter,3553,10240,9728);
+    Ptr.CallVoid(Gl("glGetIntegerv"),0x0d33,cell);
+    var slots:int32=5;
+    if(withCrowd){slots=120;}
+    let atlas=poses.New(rows,slots,Ptr.LoadI32(cell) as int32);
+    Ptr.CallVoid(Gl("glTexImage2D"),3553,0,0x8814,atlas.width,atlas.height,0,6408,5126,Ptr.Null());
+    Check("RGBA32F joint palette");
+
+    let visibility=Sys.FsReadByteBuf("build/visibility.bin");
+    if(visibility.Len()!=scene.triangles*6){Panic("Missing ray visibility data. Run CharacterCrowd with -Mode prepare.");}
+    let bytesNeeded=(scene.triangles as int64)*3*88;
+    let vertex=pick.Point();
+    let rest=cloth.New();
+    let data=Ptr.Alloc(bytesNeeded);
+    Assert(!Ptr.IsNull(data) && palette!=0);
+    let keys:Map<string,int32> = Map.New();
+    let textures:List<gui.Texture> = List.New();
+    let draws:List<Batch> = List.New();
+    var start:int64=0;
+    var i:int32=0;
+    var skirts:int32=0;
+    while(i<scene.parts.Len()){
+        let p=scene.parts.Get(i);
+        i+=1;
+        if(!keys.Has(p.texture)){
+            let tex=gui.texture_for(v,p.texture);
+            if(tex.width<1 || tex.height<1){Panic("Texture upload failed "+p.texture);}
+            Ptr.CallVoid(bind,3553,tex.image.id);
+            Ptr.CallVoid(Gl("glGenerateMipmapEXT"),3553);
+            Ptr.CallVoid(parameter,3553,10241,9987);
+            Ptr.CallVoid(parameter,3553,10242,10497); Ptr.CallVoid(parameter,3553,10243,10497);
+            keys.Set(p.texture,textures.Len());
+            textures.Push(tex);
+        }
+        let count=p.points.Len() as int64;
+        let kind=stream.Material(p.material);
+        if(kind==4){skirts+=1;}
+        draws.Push(new Batch{tex:textures.Get(keys.Get(p.texture)).image.id,start:start,count:count,kind:kind});
+        let skin=scene.pose.meshes.Get(rig.Geometry(scene.pose,p.geometry));
+        stream.Write(data,start,kind,p,skin,visibility,vertex,rest,scene.pose.matrices);
+        start+=count;
+    }
+    Assert(start*88==bytesNeeded && skirts>0);
+    var raw:int64=0;
+    if(diagnostics){raw=Buffer(0x8892,data,bytesNeeded,cell);}
+    let packed=index.Compact(data,start,88);
+    let vbo=Buffer(0x8892,data,packed.vertexBytes,cell);
+    let ebo=Buffer(0x8893,packed.indices,packed.indexBytes,cell);
+    let small:List<Batch> = List.New();
+    var low:int64=0;var farTriangles:int64=0;
+    if(withCrowd){
+        let reduced=lod.Build(scene,packed.indices,0.045);
+        i=0;
+        while(i<draws.Len()){
+            let b=draws.Get(i);
+            small.Push(new Batch{tex:b.tex,start:reduced.first.Get(i),count:reduced.count.Get(i),kind:b.kind});
+            i+=1;
+        }
+        farTriangles=reduced.triangles as int64;
+        low=Buffer(0x8893,reduced.data,farTriangles*12,cell);
+        reduced.Dispose();
+    }
+    Io.Println("source_corners={start} unique={packed.unique} vbo={packed.vertexBytes} ebo={packed.indexBytes} far_triangles={farTriangles}");
+    packed.Dispose();
+    Ptr.Free(data);
+    Check("resident geometry and textures");
+    Io.Println("triangles={scene.triangles} parts="+ToString(draws.Len())+" textures="+ToString(textures.Len())+" palette={rows} source_bytes={bytesNeeded}");
+    return new Actor{scene:scene,pose:scene.pose,program:shader,textures:textures,draws:draws,vbo:vbo,palette:palette,rows:rows,
+        raw:raw,ebo:ebo,low:low,small:small,farTriangles:farTriangles,indexed:true,reduced:false,cachedReduced:false,idPass:false,
+        resident:false,baked:false,atlas:atlas,columns:0,gridRows:0,poseUs:0,uploadUs:0,profile:false,onlyBase:false,cachedBase:false,
+        mirrors:clip.Build(scene),trim:true,noMirror:false,noOutline:false,skipped:0,
+        matrices:Ptr.Alloc(atlas.bytes),offsets:Ptr.Alloc(192),projection:Ptr.Alloc(128),params:cell,
+        live:live,device:device,plan:batches.New(160,0,0),cachedCopies:0,cachedMirror:false,calls:0,submissions:0,instanced:true,
+        uniform3:Gl("glUniform3fv"),vertex:Gl("glVertexPointer"),normal:Gl("glNormalPointer"),client:Gl("glEnableClientState"),
+        coord:Gl("glTexCoordPointer"),select:Gl("glClientActiveTexture"),bindVbo:Gl("glBindBuffer"),wetLoc:Location(shader,"beads[0]"),showWater:true,
+        hemLoc:Location(shader,"hem[0]"),boneLoc:Location(shader,"palette"),surfaceLoc:Location(shader,"surface"),
+        bind:bind,draw:Gl("glDrawArrays"),vector:Gl("glUniform4fv"),unit:Gl("glActiveTexture"),
+        update:Gl("glTexSubImage2D"),mode:Gl("glMatrixMode"),triangles:scene.triangles};
+}

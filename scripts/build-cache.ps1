@@ -2,7 +2,7 @@
 # Content-addressed native incremental build cache for Wang build-bin.
 # Safe by construction:
 #   - key covers compiler binary, host/target, flags, wang.toml/lock and every
-#     local module reported by `wang package-graph`;
+#     local module. Locked or ownership-checked builds query the exact entry;
 #   - cached executable is re-hashed before reuse and never trusted on size alone;
 #   - compile happens in a private stage dir and publishes atomically;
 #   - no historical backups: stale keys are pruned by a small bounded LRU.
@@ -129,8 +129,78 @@ function Get-BeIncrementalBuildInfo {
     }
 }
 
+# For a multi-entry project the manifest default is not necessarily the
+# program being built. Keep all inputs relative to the caller's workspace
+# except the explicitly verified GUI, and hash missing manifests as well.
+function Get-BeEntryInputHash([string]$Root,[string]$Gui,[string]$Name,$Hasher=$null) {
+    if (!$Name -or $Name -cmatch '(?:[\\\x00-\x1f:]|^/|//|(?:^|/)\.\.?(?:/|$))') { return $null }
+    if ($Name.StartsWith('@gui/',[StringComparison]::Ordinal)) {
+        if (!$Gui -or $Name -cnotmatch '^@gui/(src/.+\.wang|wang\.toml)$') { return $null }
+        $Root=$Gui
+        $Name=$Name.Substring(5)
+    }
+    $meta=$Name -cmatch '(?:^|/)wang\.(toml|lock)$'
+    if (!$meta -and !$Name.EndsWith('.wang',[StringComparison]::Ordinal)) { return $null }
+    $file=$Root
+    foreach ($part in $Name.Split('/')) {
+        $file=[IO.Path]::Combine($file,$part)
+        if (![IO.Path]::Exists($file)) {
+            if ($meta -and $file -ceq [IO.Path]::GetFullPath($Name,$Root) -and ![IO.FileInfo]::new($file).LinkTarget) {
+                return 'absent'
+            }
+            return $null
+        }
+        if ([IO.File]::GetAttributes($file) -band [IO.FileAttributes]::ReparsePoint) { return $null }
+    }
+    if (![IO.File]::Exists($file)) { return $null }
+    return Get-BeSha256File $file $Hasher
+}
+
+function Get-BeEntryBuildInfo([string]$Wang,[string]$EntryPath,[string]$Root,[string]$Gui,$Common,[int]$Wait) {
+    $report=Invoke-BeProcess $Wang @('symbols',$EntryPath,'--json') 60 -SlotWaitSeconds $Wait |
+        ConvertFrom-Json -AsHashtable -Depth 90 -DateKind String
+    if ($report.format -cne 'wang-symbols/1' -or !$report.ok -or !$report.modules) { return $null }
+    $names=[Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
+    $dirs=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    foreach ($module in $report.modules) {
+        $file=[string]$module.file
+        if ($file -cmatch '^<wang-stdlib>/[\w/.-]+\.wang$') { continue }
+        if (![IO.Path]::IsPathFullyQualified($file)) { return $null }
+        if ($Gui) {
+            $rel=[IO.Path]::GetRelativePath($Gui,$file).Replace('\','/')
+            if ($rel.StartsWith('src/',[StringComparison]::Ordinal)) {
+                [void]$names.Add('@gui/wang.toml')
+                [void]$names.Add('@gui/'+$rel)
+                continue
+            }
+        }
+        $name=[IO.Path]::GetRelativePath($Root,$file).Replace('\','/')
+        if ($name.StartsWith('../') -or $name.StartsWith('@gui/') -or [IO.Path]::IsPathRooted($name)) { return $null }
+        [void]$names.Add($name)
+        $prefix=$name.Substring(0,$name.LastIndexOf('/')+1)
+        while ($dirs.Add($prefix)) {
+            [void]$names.Add($prefix+'wang.toml')
+            [void]$names.Add($prefix+'wang.lock')
+            if (!$prefix) { break }
+            $prefix=$prefix.Substring(0,$prefix.LastIndexOf('/',$prefix.Length-2)+1)
+        }
+    }
+    if (!$names.Contains([IO.Path]::GetRelativePath($Root,$EntryPath).Replace('\','/'))) { return $null }
+    $parts=[Collections.Generic.List[string]]::new()
+    $parts.AddRange([string[]]$Common.Parts)
+    $modules=[Collections.Generic.List[object]]::new()
+    foreach ($name in $names) {
+        $sha=Get-BeEntryInputHash $Root $Gui $name
+        if (!$sha) { return $null }
+        $parts.Add('module='+$name+':'+$sha)
+        $modules.Add([pscustomobject]@{path=$name;sha=$sha})
+    }
+    return [pscustomobject]@{Key=(Get-BeSha256Text ($parts -join "`n"));BaseKey=$Common.BaseKey;Modules=$modules.ToArray()}
+}
+
 function Get-BeIndexedBuildKey {
-    param([string]$CacheRoot, [string]$BaseKey, [string[]]$CommonParts, [string]$Root)
+    param([string]$CacheRoot, [string]$BaseKey, [string[]]$CommonParts, [string]$Root,
+          [switch]$ExactEntry, [string]$GuiRoot='')
     $path = Join-Path $CacheRoot "index/$BaseKey.idx"
     if (![IO.File]::Exists($path)) { return $null }
     try {
@@ -149,11 +219,16 @@ function Get-BeIndexedBuildKey {
                 if ($tab -le 0) { return $null }
                 $rel = $line.Substring(0, $tab)
                 $want = $line.Substring($tab + 1)
-                if ([IO.Path]::IsPathRooted($rel)) { return $null }
-                $full = [IO.Path]::GetFullPath($rel, $Root)
-                if (!$full.StartsWith($rootPrefix, [StringComparison]::Ordinal)) { return $null }
-                if (![IO.File]::Exists($full)) { return $null }
-                $sha = Get-BeSha256File $full $hasher
+                if ($ExactEntry) {
+                    $sha=Get-BeEntryInputHash $Root $GuiRoot $rel $hasher
+                    if (!$sha) { return $null }
+                } else {
+                    if ([IO.Path]::IsPathRooted($rel)) { return $null }
+                    $full = [IO.Path]::GetFullPath($rel, $Root)
+                    if (!$full.StartsWith($rootPrefix, [StringComparison]::Ordinal)) { return $null }
+                    if (![IO.File]::Exists($full)) { return $null }
+                    $sha = Get-BeSha256File $full $hasher
+                }
                 if ($sha -cne $want) { return $null }
                 $parts.Add('module=' + $rel + ':' + $sha)
             }
@@ -339,7 +414,9 @@ function Invoke-BeBuildBin {
         [string]$CacheRoot = '',
         [string]$CacheScope = '',
         [switch]$Force,
-        [switch]$NoCache
+        [switch]$NoCache,
+        [switch]$LockedGui,
+        [switch]$RequireOwnership
     )
     $sw = [Diagnostics.Stopwatch]::StartNew()
     $projectRoot = if ($Root) { [IO.Path]::GetFullPath($Root) } else { [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..')) }
@@ -352,17 +429,38 @@ function Invoke-BeBuildBin {
     $overrideCacheRoot = $CacheRoot
     $cacheRoot = $null
     $key = $null
+    $guiRoot=''
+    $exactEntry=$LockedGui -or $RequireOwnership
+    $bypass=if ($NoCache) { 'disabled' } else { '' }
+    if ($LockedGui) {
+        $entryRel=[IO.Path]::GetRelativePath($PWD.Path,$entryPath).Replace('\','/')
+        $bound=[IO.Path]::GetRelativePath($projectRoot,$PWD.Path).Replace('\','/')
+        if ($entryRel.StartsWith('../') -or [IO.Path]::IsPathRooted($entryRel) -or
+            $bound.StartsWith('../') -or $bound -ceq '..' -or [IO.Path]::IsPathRooted($bound) -or
+            !(Resolve-BeRegularFile 'wang.toml' $PWD.Path) -or !(Resolve-BeRegularFile 'wang.lock' $PWD.Path)) {
+            throw 'LockedGui requires the consuming project as the working directory'
+        }
+        . "$PSScriptRoot/../tools/resolve-gui.ps1"
+        $guiRoot=Get-BeGuiRoot -Editor $PWD.Path
+    }
     $graphMs = 0; $keyMs = 0; $compileMs = 0; $publishMs = 0
     if (!$NoCache) {
         $t0 = [Diagnostics.Stopwatch]::StartNew()
         $scope = if ($CacheScope) { $CacheScope } elseif ($env:BE_BUILD_CACHE_SCOPE) { $env:BE_BUILD_CACHE_SCOPE } else { '' }
         $cacheRoot = Get-BeBuildCacheRoot $projectRoot $overrideCacheRoot $scope
         $common = Get-BeBuildKeyParts -Wang $Wang -EntryPath $entryPath -Root $projectRoot -ExtraArgs $ExtraArgs -ArtifactName $ArtifactName
-        # Fast path: dependency list from the last successful graph scan, verified
-        # module-by-module by content hash. Any edit forces a fresh package-graph.
-        $key = Get-BeIndexedBuildKey -CacheRoot $cacheRoot -BaseKey $common.BaseKey -CommonParts $common.Parts -Root $projectRoot
+        if ($exactEntry) {
+            $common.Parts+=@('exact-entry-v1','cwd='+$PWD.Path,'gui='+$guiRoot,'ownership='+[bool]$RequireOwnership)
+            $common.BaseKey=Get-BeSha256Text ($common.Parts -join "`n")
+        }
+        $key = Get-BeIndexedBuildKey -CacheRoot $cacheRoot -BaseKey $common.BaseKey -CommonParts $common.Parts -Root $projectRoot -ExactEntry:$exactEntry -GuiRoot $guiRoot
         if (!$key) {
-            $info = Get-BeIncrementalBuildInfo -Wang $Wang -EntryPath $entryPath -Root $projectRoot -ExtraArgs $ExtraArgs -ArtifactName $ArtifactName
+            if ($exactEntry) {
+                $info=Get-BeEntryBuildInfo $Wang $entryPath $projectRoot $guiRoot $common $SlotWaitSeconds
+                if (!$info) { $bypass='unresolved-native-inputs' }
+            } else {
+                $info = Get-BeIncrementalBuildInfo -Wang $Wang -EntryPath $entryPath -Root $projectRoot -ExtraArgs $ExtraArgs -ArtifactName $ArtifactName
+            }
             if ($info) {
                 $key = $info.Key
                 Save-BeBuildIndex -CacheRoot $cacheRoot -Info $info
@@ -397,7 +495,7 @@ function Invoke-BeBuildBin {
                     $t2.Stop(); $publishMs += [int]$t2.ElapsedMilliseconds
                     $sw.Stop()
                     return [pscustomobject]@{
-                        Cached = $true; Exe = [IO.FileInfo]::new($dest); Key = $key
+                        Cached = $true; Exe = [IO.FileInfo]::new($dest); Key = $key; CacheBypass = ''
                         ElapsedMs = [int]$sw.ElapsedMilliseconds; KeyMs = $keyMs; CompileMs = 0; PublishMs = $publishMs
                         Bytes = $cached.Bytes; Sha256 = $cached.Sha256; Lines = @()
                     }
@@ -405,6 +503,15 @@ function Invoke-BeBuildBin {
                     # Corrupt/partial entry is discarded, never used as a fallback.
                     Remove-BeBuildCacheEntry -CacheRoot $cacheRoot -Key $key
                 }
+            }
+        }
+        if ($RequireOwnership) {
+            $diagnostics=[Collections.Generic.List[string]]::new()
+            try {
+                Invoke-BeProcess $Wang @('check',$entryPath,'--ownership') $TimeoutSeconds -SlotWaitSeconds $SlotWaitSeconds |
+                    ForEach-Object { if ($diagnostics.Count -lt 24) { $diagnostics.Add([string]$_) } }
+            } catch {
+                throw ($_.Exception.Message+"`n"+($diagnostics -join "`n"))
             }
         }
         # Compile into a private stage, then atomically publish to cache and caller output.
@@ -462,7 +569,7 @@ function Invoke-BeBuildBin {
         if ($key) { try { Invoke-BeBuildCachePrune -CacheRoot $cacheRoot -KeepKey $key | Out-Null } catch {} }
         $sw.Stop()
         return [pscustomobject]@{
-            Cached = $false; Exe = [IO.FileInfo]::new($dest); Key = $key
+            Cached = $false; Exe = [IO.FileInfo]::new($dest); Key = $key; CacheBypass = $bypass
             ElapsedMs = [int]$sw.ElapsedMilliseconds; KeyMs = $keyMs; CompileMs = $compileMs; PublishMs = $publishMs
             Bytes = $bytes; Sha256 = $sha; Lines = @($lines)
         }

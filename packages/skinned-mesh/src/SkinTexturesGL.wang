@@ -1,0 +1,191 @@
+// GL2.1 texture residency for the skinned material path. A TextureSet
+// belongs to the same GL context as the mesh and is released with it.
+import "../../../src/graphics/DesktopGL.wang" as desktop;
+import "../../wang-gltf/src/SkinnedAsset.wang" as glb;
+import "../../../src/render/SkinTextures.wang" as maps;
+import "../../../src/core/SkinPng.wang" as png;
+@Version("1")
+
+fn Gl(name:string)->ptr {
+    let p=desktop.Proc(name);
+    if (Ptr.IsNull(p)) { Panic("SkinTexturesGL missing GL entry "+name); }
+    return p;
+}
+
+// Never split a scanline or vary the scratch size during a material set.
+pub fn BandRows(w:int32,h:int32)->int32{
+    if(w<1 || h<1 || w>4096 || h>4096){return 0;}
+    let rows=2097152/(4*w);
+    if(rows<h){return rows;}
+    return h;
+}
+
+pub class TextureSet {
+    names:ptr; count:int32; bind:ptr; drop:ptr; error:string;
+    uploadAllocations:int64;uploadPeakBytes:int64;uploadBytes:int64;uploadCalls:int64;
+    decodedPixels:int32;largestDecodedImageBytes:int64;
+    decodeAllocations:int32;decodeAllocatedBytes:int64;
+
+    pub fn Dispose() {
+        if (Ptr.IsNull(self.names)) { return; }
+        Ptr.CallVoid(self.drop,self.count,self.names);
+        Ptr.Free(self.names);
+        self.names=Ptr.Null(); self.count=0;
+    }
+
+    pub fn Bind(slot:int32) {
+        Assert(!Ptr.IsNull(self.names) && slot>=0 && slot<self.count);
+        Ptr.CallVoid(self.bind,3553,Ptr.LoadI32(Ptr.Add(self.names,(slot as int64)*4)));
+    }
+
+    fn Upload(i:int32,s:glb.Texture,img:png.Image,raw:ptr)->bool {
+        let id=Ptr.LoadI32(Ptr.Add(self.names,(i as int64)*4));
+        let rows=BandRows(img.width,img.height);
+        if (id==0 || !img.ok || rows==0 || img.data.Len()<img.width*img.height*4 ||
+            (rows*img.width*4)>self.uploadPeakBytes || Ptr.IsNull(raw)) { return false; }
+        let mips=s.min>=9984 && s.min<=9987;
+        var generate=Ptr.Null();
+        if (mips) {
+            generate=desktop.Proc("glGenerateMipmap");
+            if (Ptr.IsNull(generate)) { generate=desktop.Proc("glGenerateMipmapEXT"); }
+            if (Ptr.IsNull(generate)) { return false; }
+        }
+        self.Bind(i);
+        let set=Gl("glTexParameteri");
+        Ptr.CallVoid(set,3553,0x2800,s.mag);
+        Ptr.CallVoid(set,3553,0x2801,s.min);
+        Ptr.CallVoid(set,3553,0x2802,s.wrapS);
+        Ptr.CallVoid(set,3553,0x2803,s.wrapT);
+        let data=img.data;
+        let create=Gl("glTexImage2D");
+        let patch=Gl("glTexSubImage2D");
+        if(rows<img.height){
+            Ptr.CallVoid(create,3553,0,0x8058,img.width,img.height,0,6408,5121,Ptr.Null());
+            if(Ptr.CallI32(Gl("glGetError"))!=0){return false;}
+        }
+        let stride=img.width*4;
+        var y:int32=0;
+        while(y<img.height){
+            var count=rows;
+            if(count>img.height-y){count=img.height-y;}
+            let begin=y*stride;
+            var p=begin;
+            let end=p+count*stride;
+            // Keep V=0 at the decoded first row. Every desktop target is
+            // little endian, so a packed word gives one straight RGBA pixel.
+            while(p<=end-16){
+                let rgba=Simd.Load(data,p);
+                let dst=Ptr.Add(raw,(p-begin) as int64);
+                Ptr.StoreI32(dst,Simd.Lane(rgba,0));
+                Ptr.StoreI32(Ptr.Add(dst,4),Simd.Lane(rgba,1));
+                Ptr.StoreI32(Ptr.Add(dst,8),Simd.Lane(rgba,2));
+                Ptr.StoreI32(Ptr.Add(dst,12),Simd.Lane(rgba,3));
+                p+=16;
+            }
+            while(p<end){
+                let rgb=(data[p] as int64)+(data[p+1] as int64)*256+(data[p+2] as int64)*65536;
+                Ptr.StoreI32(Ptr.Add(raw,(p-begin) as int64),rgb+(data[p+3] as int64)*16777216);
+                p+=4;
+            }
+            if(rows==img.height){
+                Ptr.CallVoid(create,3553,0,0x8058,img.width,img.height,0,6408,5121,raw);
+            }else{
+                Ptr.CallVoid(patch,3553,0,0,y,img.width,count,6408,5121,raw);
+            }
+            self.uploadBytes+=end-begin;self.uploadCalls+=1;
+            y+=count;
+        }
+        if (mips) { Ptr.CallVoid(generate,3553); }
+        return Ptr.CallI32(Gl("glGetError"))==0;
+    }
+}
+
+pub fn New(a:glb.Asset,decoded:maps.Set)->TextureSet {
+    return NewSource(a,decoded,0);
+}
+
+// A non-zero stream budget defers image decoding to this transaction.
+// Nothing is published until all slots have been uploaded successfully.
+pub fn NewSource(a:glb.Asset,decoded:maps.Set,streamPixels:int32)->TextureSet {
+    // Even branches that bypass texture2D share a live sampler. Some
+    // drivers validate it at draw time. Use a complete 1x1 white texture
+    // for a vertex-colour-only mesh; never stand in for a damaged image.
+    var n=a.textures.Len();
+    if (n==0) { n=1; }
+    let t=new TextureSet {names:Ptr.Null(),count:0,bind:Gl("glBindTexture"),drop:Gl("glDeleteTextures"),error:"",
+        uploadAllocations:0,uploadPeakBytes:0,uploadBytes:0,uploadCalls:0,
+        decodedPixels:0,largestDecodedImageBytes:0,decodeAllocations:0,decodeAllocatedBytes:0};
+    let streaming=streamPixels!=0;
+    if(!a.ok || a.fingerprint!=decoded.source ||
+        (!streaming && (!decoded.ok || a.textures.Len()!=decoded.images.Len())) ||
+        (streaming && (decoded.ok || decoded.images.Len()!=0))){
+        t.error="stale skin texture source";return t;
+    }
+    let stream=maps.Open(a,streamPixels);
+    if(streaming && stream.error!=""){t.error=stream.error;return t;}
+    t.names=Ptr.Alloc((n as int64)*4);
+    if (Ptr.IsNull(t.names)) { t.error="texture name allocation failed"; return t; }
+    t.count=n;
+    var i:int32=0;
+    while (i<n) { Ptr.StoreI32(Ptr.Add(t.names,(i as int64)*4),0); i+=1; }
+    var capacity:int64=4;
+    if(streaming && a.textures.Len()>0){
+        capacity=Math.Imin(2097152,(streamPixels as int64)*4);
+    }
+    i=0;
+    while(i<decoded.images.Len()){
+        let img=decoded.images.Get(i);
+        let rows=BandRows(img.width,img.height);
+        if(rows==0 || !img.ok || img.data.Len()!=img.width*img.height*4){
+            t.error="invalid decoded image";Ptr.Free(t.names);t.names=Ptr.Null();t.count=0;return t;
+        }
+        capacity=Math.Imax(capacity,(rows*img.width*4) as int64);
+        t.decodedPixels+=img.width*img.height;
+        t.largestDecodedImageBytes=Math.Imax(t.largestDecodedImageBytes,img.data.Len() as int64);
+        i+=1;
+    }
+    let scratch=Ptr.Alloc(capacity);
+    if(Ptr.IsNull(scratch)){
+        t.error="texture staging allocation failed";Ptr.Free(t.names);t.names=Ptr.Null();t.count=0;return t;
+    }
+    t.uploadPeakBytes=capacity;t.uploadAllocations=1;
+    Ptr.CallVoid(Gl("glGenTextures"),n,t.names);
+    Ptr.CallVoid(Gl("glPushAttrib"),0x40000);
+    Ptr.CallVoid(Gl("glPushClientAttrib"),1);
+    Ptr.CallVoid(Gl("glActiveTexture"),0x84c0);
+    Ptr.CallVoid(Gl("glBindBuffer"),0x88ec,0);
+    let store=Gl("glPixelStorei");
+    Ptr.CallVoid(store,0x0cf5,1);
+    Ptr.CallVoid(store,0x0cf2,0); Ptr.CallVoid(store,0x0cf3,0); Ptr.CallVoid(store,0x0cf4,0);
+    i=0;
+    if (a.textures.Len()==0) {
+        let white=new png.Image {ok:true,error:"",width:1,height:1,data:Crypto.HexDecodeBytes("ffffffff")};
+        let plain=new glb.Texture {data:Bytes.New(0),mag:9729,min:9729,wrapS:33071,wrapT:33071};
+        if (!t.Upload(0,plain,white,scratch)) { t.error="neutral sampler upload failed"; }
+        i=1;
+    }
+    while (i<n && t.error=="") {
+        var uploaded=false;
+        if(streaming){
+            let img=stream.Read(a);
+            if(!img.ok){t.error=stream.error;break;}
+            uploaded=t.Upload(i,a.textures.Get(i),img,scratch);
+        }else{
+            uploaded=t.Upload(i,a.textures.Get(i),decoded.images.Get(i),scratch);
+        }
+        if (!uploaded) { t.error="texture {i} upload or mip generation failed"; }
+        i+=1;
+    }
+    if(streaming){
+        if(t.error=="" && !stream.Done()){t.error="incomplete skin texture stream";}
+        t.decodedPixels=stream.pixels;
+        t.largestDecodedImageBytes=stream.peakBytes;
+        t.decodeAllocations=stream.decoder.work.allocations;
+        t.decodeAllocatedBytes=stream.decoder.work.allocatedBytes;
+    }
+    Ptr.Free(scratch);
+    Ptr.CallVoid(Gl("glPopClientAttrib"));
+    Ptr.CallVoid(Gl("glPopAttrib"));
+    if (t.error!="") { t.Dispose(); }
+    return t;
+}

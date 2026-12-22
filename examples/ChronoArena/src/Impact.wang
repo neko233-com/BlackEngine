@@ -1,0 +1,230 @@
+// ChronoArena hit stop. Apply after the final world draw, before UI.
+// The host owns the unscaled hit timestamp and defaults strength to zero.
+import gui;
+
+@Version("1")
+
+fn Gl(name: string) -> ptr {
+    let address = gui.gl_proc(name);
+    if (Ptr.IsNull(address)) { Panic("Impact: OpenGL function unavailable: " + name); }
+    return address;
+}
+
+fn InkShader(conditionalInk: bool) -> gui.MeshShader {
+    // Copy and sample in the same bottom-left framebuffer coordinate system.
+    // World camera and GUI projection matrices do not enter this pass.
+    let vertex = "#version 120\n" + r#"
+varying vec2 uv;
+void main() {
+    uv = gl_Vertex.xy * 0.5 + 0.5;
+    gl_Position = gl_Vertex;
+}
+"#;
+    // RGB8 luminance weights match render/PostVolume.wang. Keep thin darker
+    // details inside bright areas using a local contrast contour.
+    var header = "#version 120\n";
+    if (conditionalInk) { header+="#define CONDITIONAL_INK\n"; }
+    let fragment = header + r#"
+varying vec2 uv;
+uniform sampler2D image;
+uniform vec4 impact;
+float light(vec2 p) {
+    return dot(texture2D(image,p).rgb, vec3(54.0,183.0,19.0) / 256.0);
+}
+void main() {
+    vec4 src = texture2D(image,uv);
+    float y = dot(src.rgb, vec3(54.0,183.0,19.0) / 256.0);
+    vec2 dx = vec2(impact.y,0.0);
+    vec2 dy = vec2(0.0,impact.z);
+    float ink = 0.0;
+#ifdef CONDITIONAL_INK
+    if (impact.x > 0.0)
+#endif
+    {
+        float peak = max(max(light(uv+dx),light(uv-dx)),max(light(uv+dy),light(uv-dy)));
+        float contour = smoothstep(0.12,0.30,peak-y);
+        float paper = smoothstep(0.31,0.39,y) * (1.0-contour);
+        ink = mix(y,paper,0.92);
+    }
+    vec3 color = src.rgb;
+    if (impact.w > 0.0) {
+        // Diagonal contrast estimates the direction of a silhouette. Filter
+        // across stair steps without blurring the UI or flat painted regions.
+        float nw = light(uv-dx-dy);
+        float ne = light(uv+dx-dy);
+        float sw = light(uv-dx+dy);
+        float se = light(uv+dx+dy);
+        float lo = min(y,min(min(nw,ne),min(sw,se)));
+        float hi = max(y,max(max(nw,ne),max(sw,se)));
+        vec2 tangent = vec2((sw+se)-(nw+ne),(nw+sw)-(ne+se));
+        tangent *= impact.yz / max(0.065,max(abs(tangent.x),abs(tangent.y)));
+        vec3 edge = (texture2D(image,uv+tangent*0.85).rgb + texture2D(image,uv-tangent*0.85).rgb)*0.5;
+        color = mix(color,edge,0.52*smoothstep(0.06,0.28,hi-lo));
+        vec3 glow = vec3(0.0);
+        for (int i=1;i<=3;i++) {
+            vec2 off = impact.yz * float(i*i);
+            vec3 a = texture2D(image,uv+off).rgb + texture2D(image,uv-off).rgb;
+            off.y = -off.y;
+            a += texture2D(image,uv+off).rgb + texture2D(image,uv-off).rgb;
+            glow += max(vec3(0.0),a*0.25-vec3(0.68));
+        }
+        vec2 pos = uv-vec2(0.5);
+        if (impact.w>1.5) {
+            // Diffuse skin is already close to paper white. Reserve room
+            // for highlights and retain fine painted shadows under bloom.
+            color += (1.-color)*glow*.22;
+            color *= 1.-dot(pos,pos)*.42;
+        } else {
+            color += glow*0.25;
+            color *= 1.045-dot(pos,pos)*0.63;
+        }
+    }
+    // Glow can exceed the normalized framebuffer range. Mix the two visible
+    // endpoints so 50% stays halfway even on saturated highlights.
+    gl_FragColor = vec4(mix(clamp(color,0.0,1.0),vec3(ink),impact.x),src.a);
+}
+"#;
+    return gui.mesh_shader(vertex,fragment);
+}
+
+pub class Pass {
+    owner: ptr;
+    shader: gui.MeshShader;
+    conditionalInk: bool;
+    blank: gui.Texture;
+    texture: int64;
+    width: int64;
+    height: int64;
+    sizeLimit: int64;
+    scratch: ptr;
+
+    // Only change programs before a full warmup, never within a sample.
+    pub fn SelectInk(v: gui.Ui,conditional: bool) {
+        if (self.conditionalInk==conditional) { return; }
+        Assert(v.host.rc==self.owner && self.texture!=0 && gui.activate(v));
+        let next=InkShader(conditional);
+        if (next.error!="") { Panic("Impact: " + next.error); }
+        gui.release_shader(self.shader);
+        self.shader=next;
+        self.conditionalInk=conditional;
+    }
+
+    fn Copy(x: int64,y: int64,w: int64,h: int64) {
+        Ptr.CallVoid(Gl("glBindTexture"),3553,self.texture);
+        if (self.width!=w || self.height!=h) {
+            // Allocation and copy happen together on the first active frame
+            // and on viewport changes. No CPU image or per-frame allocation.
+            Ptr.CallVoid(Gl("glCopyTexImage2D"),3553,0,0x8058,x,y,w,h,0);
+            let param = Gl("glTexParameteri");
+            Ptr.CallVoid(param,3553,10241,9729);
+            Ptr.CallVoid(param,3553,10240,9729);
+            Ptr.CallVoid(param,3553,10242,33071);
+            Ptr.CallVoid(param,3553,10243,33071);
+            self.width=w;
+            self.height=h;
+        } else {
+            Ptr.CallVoid(Gl("glCopyTexSubImage2D"),3553,0,0,0,x,y,w,h);
+        }
+    }
+
+    fn Dispose() {
+        if (self.texture==0) { return; }
+        Ptr.StoreI32(self.scratch,self.texture);
+        Ptr.CallVoid(Gl("glDeleteTextures"),1,self.scratch);
+        gui.release_shader(self.shader);
+        Ptr.Free(self.scratch);
+        self.scratch=Ptr.Null();
+        self.texture=0;
+    }
+}
+
+pub fn New(v: gui.Ui) -> Pass {
+    Assert(!v.close && gui.activate(v));
+    let shader = InkShader(false);
+    if (shader.error!="") { Panic("Impact: " + shader.error); }
+    let scratch = Ptr.Alloc(16);
+    Ptr.CallVoid(Gl("glGetIntegerv"),0x0d33,scratch);
+    let limit = Ptr.LoadI32(scratch);
+    Ptr.CallVoid(Gl("glGenTextures"),1,scratch);
+    let texture = Ptr.LoadI32(scratch);
+    if (texture==0) {
+        gui.release_shader(shader);
+        Ptr.Free(scratch);
+        Panic("Impact: no texture name");
+    }
+    return new Pass {owner:v.host.rc,shader:shader,conditionalInk:false,blank:gui.blank(),texture:texture,
+                     width:0,height:0,sizeLimit:limit,scratch:scratch};
+}
+
+// A short crest followed by a single smooth decay. Never cycle age or
+// advance an internal animation clock while simulation ticks are frozen.
+fn Weight(ageMs: int64,strength: int64) -> float64 {
+    if (ageMs<0 || ageMs>=100 || strength==0) { return 0.0; }
+    Assert(strength==50 || strength==100);
+    let t = Math.Max(0.0,((ageMs as float64)-18.0)/82.0);
+    return (strength as float64)*0.01*(1.0-t*t*(3.0-2.0*t));
+}
+
+pub fn Apply(v: gui.Ui,p: Pass,ageMs: int64,strength: int64) {
+    let gain = Weight(ageMs,strength);
+    if (gain<=0.0) { return; }
+    Draw(v,p,gain,0.0);
+}
+
+// The player combines edge filtering with the optional ink mix in one pass.
+// Apply above remains an isolated bypassable effect for the pixel probe.
+pub fn Resolve(v: gui.Ui,p: Pass,ageMs: int64,strength: int64) {
+    Draw(v,p,Weight(ageMs,strength),1.0);
+}
+
+pub fn ResolveCharacter(v: gui.Ui,p: Pass) { Draw(v,p,0.0,2.0); }
+
+fn Draw(v: gui.Ui,p: Pass,gain: float64,style: float64) {
+    Assert(v.host.rc==p.owner && p.texture!=0 && gui.activate(v));
+    Assert(v.host.region_id==0 && v.host.vertices==0);
+    let q = p.scratch;
+    Ptr.CallVoid(Gl("glGetIntegerv"),0x0ba2,q);
+    let x = Ptr.LoadI32(q);
+    let y = Ptr.LoadI32(Ptr.Add(q,4));
+    let w = Ptr.LoadI32(Ptr.Add(q,8));
+    let h = Ptr.LoadI32(Ptr.Add(q,12));
+    if (w<=0 || h<=0) { return; }
+    if (w>p.sizeLimit || h>p.sizeLimit) { Panic("Impact: viewport exceeds GL_MAX_TEXTURE_SIZE"); }
+
+    // The compatibility mesh API saves the active program and texture unit.
+    // The outer scope also preserves blend, clip, mask, matrix mode and client
+    // arrays changed by begin_mesh/end_mesh, including an existing 3D pass.
+    Ptr.CallVoid(Gl("glPushAttrib"),0x000fffff);
+    Ptr.CallVoid(Gl("glPushClientAttrib"),2);
+    gui.begin_mesh(v);
+    gui.begin_shader(p.shader,p.blank);
+    let disable = Gl("glDisable");
+    Ptr.CallVoid(disable,2929);
+    Ptr.CallVoid(disable,3042);
+    Ptr.CallVoid(disable,2884);
+    Ptr.CallVoid(disable,2960);
+    Ptr.CallVoid(disable,3089);
+    Ptr.CallVoid(disable,3008);
+    Ptr.CallVoid(disable,3058);
+    Ptr.CallVoid(Gl("glColorMask"),1,1,1,1);
+    Ptr.CallVoid(Gl("glPolygonMode"),0x0408,0x1b02);
+    p.Copy(x,y,w,h);
+    gui.mesh_uniform(p.shader,"impact",gain,1.0/(w as float64),1.0/(h as float64),style);
+    let vertex = Gl("glVertex2i");
+    let finish = Gl("glEnd");
+    Ptr.CallVoid(Gl("glBegin"),5);
+    Ptr.CallVoid(vertex,-1,-1);
+    Ptr.CallVoid(vertex,1,-1);
+    Ptr.CallVoid(vertex,-1,1);
+    Ptr.CallVoid(vertex,1,1);
+    Ptr.CallVoid(finish);
+    gui.end_shader(p.shader);
+    gui.end_mesh();
+    Ptr.CallVoid(Gl("glPopClientAttrib"));
+    Ptr.CallVoid(Gl("glPopAttrib"));
+}
+
+pub fn Release(v: gui.Ui,p: Pass) {
+    Assert(v.host.rc==p.owner && gui.activate(v));
+    p.Dispose();
+}

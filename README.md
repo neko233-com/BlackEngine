@@ -2,7 +2,7 @@
 
 BlackEngine 是用 Wang 开发的 2D / 3D 引擎和原生编辑器。引擎、编辑器、制作管理工具、离线模板和共享包在同一仓库维护。
 
-- [3D demo 默认 HD、4K 分段渲染与截图](docs/display-profile.md)
+- [默认 2× 渲染与显式分辨率](docs/display-profile.md) · [AnimGirl 单角色模板](https://github.com/neko233-com/BlackEngine-template-AnimGirl) · [独立压力场景](packages/skinned-mesh/tests/CharacterCrowd/README.md) · [ChronoArena 240 人](examples/ChronoArena/Crowd.md)
 
 - [Starfall 八张动态手牌与 HD / 4K 实测](https://github.com/neko233-com/BlackEngine-template-CardBattle/tree/2c8350df535f5445fa69399bd26a35dc0acbf071/examples/HandWindow) · [出牌动画](https://github.com/neko233-com/BlackEngine-template-CardBattle/blob/2c8350df535f5445fa69399bd26a35dc0acbf071/examples/HandWindow/Starfall.webp) · [离屏回放](https://github.com/neko233-com/BlackEngine-template-CardBattle/blob/2c8350df535f5445fa69399bd26a35dc0acbf071/Hand.md) · [镜头与采样对照](examples/card-lighting/README.md) · [Agent 拼装 Prefab](docs/agent-cli.md#拼装-prefab)
 - [战后领牌与四个可选库](examples/optional-gameplay/README.md) · [Steam 桌面客户端](docs/steam-sdk.md) · [跨仓开发目标](openspec/changes/engine-ecosystem-goal/tasks.md)

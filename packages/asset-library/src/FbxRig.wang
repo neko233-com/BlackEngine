@@ -1,0 +1,721 @@
+// FBX skeletal animation. Points and transforms stay in the source scene's
+// units and axes. Palettes are column-major, acting on column vectors.
+// For baked, single-layer TRS clips with matching Model names. Curve
+// samples interpolate linearly. This is not a general FBX scene evaluator.
+import "Fbx.wang" as fbx;
+@Version("1")
+
+let SECOND: float64=46186158000.0;
+let RAD: float64=0.017453292519943295;
+
+class Matrix {
+    m: List<float64>;
+
+    fn Identity() {
+        var i: int32=0;
+        while (i<16) {
+            var v=0.0;
+            if (i%5==0) { v=1.0; }
+            self.m.Set(i,v); i+=1;
+        }
+    }
+
+    // All matrices are affine. Destination must be distinct from both inputs.
+    fn Product(a: Matrix,b: Matrix) {
+        var col: int32=0;
+        while (col<16) {
+            let x=b.m.Get(col); let y=b.m.Get(col+1); let z=b.m.Get(col+2);
+            var r: int32=0;
+            while (r<3) {
+                var v=a.m.Get(r)*x+a.m.Get(r+4)*y+a.m.Get(r+8)*z;
+                if (col==12) { v+=a.m.Get(r+12); }
+                self.m.Set(col+r,v);
+                r+=1;
+            }
+            col+=4;
+        }
+    }
+
+    // Left multiply a local orientation by one of the XYZ rotations.
+    fn Axis(axis: int32,degrees: float64) {
+        if (degrees==0.0) { return; }
+        let c=Math.Cos(degrees*RAD); let s=Math.Sin(degrees*RAD);
+        let a=(axis+1)%3; let b=(axis+2)%3;
+        var col: int32=0;
+        while (col<12) {
+            let x=self.m.Get(col+a); let y=self.m.Get(col+b);
+            self.m.Set(col+a,c*x-s*y);
+            self.m.Set(col+b,s*x+c*y);
+            col+=4;
+        }
+    }
+
+    fn Local(values: List<float64>,order: int32) {
+        self.Identity();
+        // T * PreXYZ * R(order) * inverse(PostXYZ) * S, with zero pivots.
+        self.Axis(2,-values.Get(14)); self.Axis(1,-values.Get(13)); self.Axis(0,-values.Get(12));
+        var a: int32=0; var b: int32=1; var c: int32=2;
+        if (order==1) { b=2; c=1; }
+        if (order==2) { a=1; b=2; c=0; }
+        if (order==3) { a=1; b=0; }
+        if (order==4) { a=2; b=0; c=1; }
+        if (order==5) { a=2; c=0; }
+        self.Axis(a,values.Get(3+a)); self.Axis(b,values.Get(3+b)); self.Axis(c,values.Get(3+c));
+        self.Axis(0,values.Get(9)); self.Axis(1,values.Get(10)); self.Axis(2,values.Get(11));
+        var i: int32=0;
+        while (i<3) {
+            self.m.Set(12+i,values.Get(i));
+            let scale=values.Get(6+i);
+            if (scale!=1.0) {
+                var j=i*4;
+                while (j<i*4+3) { self.m.Set(j,self.m.Get(j)*scale); j+=1; }
+            }
+            i+=1;
+        }
+    }
+}
+
+fn Identity() -> Matrix {
+    let result=new Matrix { m:List.New() };
+    var i: int32=0;
+    while (i<16) { result.m.Push(0.0); i+=1; }
+    result.Identity();
+    return result;
+}
+
+class Curve {
+    keys: List<int64>; values: List<float64>;
+
+    fn At(time: float64) -> float64 {
+        var lo: int32=0;
+        var hi=self.keys.Len()-1;
+        if (time<=self.keys.Get(lo) as float64) { return self.values.Get(lo); }
+        if (time>=self.keys.Get(hi) as float64) { return self.values.Get(hi); }
+        while (hi-lo>1) {
+            let mid=lo+(hi-lo)/2;
+            if (time<self.keys.Get(mid) as float64) { hi=mid; } else { lo=mid; }
+        }
+        let a=self.keys.Get(lo) as float64; let b=self.keys.Get(hi) as float64;
+        let t=(time-a)/(b-a);
+        return self.values.Get(lo)*(1.0-t)+self.values.Get(hi)*t;
+    }
+}
+
+class Bone {
+    name: string; parent: int32; order: int32;
+    local: List<float64>; channels: List<int32>;
+    world: Matrix;
+
+    fn Load(doc: fbx.Document,index: int32) -> bool {
+        let properties=fbx.Child(doc,index,"Properties70");
+        if (properties<0) { return true; }
+        let list=doc.nodes.Get(properties).children;
+        var i: int32=0;
+        while (i<list.Len()) {
+            let p=doc.nodes.Get(list.Get(i)).props;
+            i+=1;
+            if (p.Len()<5) { continue; }
+            let key=p.Get(0).s;
+            if (key=="RotationOrder") {
+                if (p.Get(4).i<0 || p.Get(4).i>5) { return false; }
+                self.order=p.Get(4).i as int32;
+            }
+            let offset=Property(key);
+            if (offset>=0) {
+                if (p.Len()<7) { return false; }
+                var j: int32=0;
+                while (j<3) { self.local.Set(offset+j,p.Get(4+j).f); j+=1; }
+            }
+            if ((key=="RotationPivot" || key=="ScalingPivot" || key=="RotationOffset" ||
+                key=="ScalingOffset") && p.Len()>=7 &&
+                (p.Get(4).f!=0.0 || p.Get(5).f!=0.0 || p.Get(6).f!=0.0)) { return false; }
+        }
+        return true;
+    }
+}
+
+// Geometric transforms apply to a Model's own vertices, never its children.
+fn GeometryOffset(doc: fbx.Document,index: int32) -> Matrix {
+    let result=Identity();
+    let properties=fbx.Child(doc,index,"Properties70");
+    if (properties<0) { return result; }
+    let list=doc.nodes.Get(properties).children;
+    let values=DefaultTransform();
+    var i: int32=0;
+    while (i<list.Len()) {
+        let p=doc.nodes.Get(list.Get(i)).props;
+        i+=1;
+        if (p.Len()<7) { continue; }
+        let key=p.Get(0).s;
+        var component: int32= -1;
+        if (key=="GeometricTranslation") { component=0; }
+        if (key=="GeometricRotation") { component=3; }
+        if (key=="GeometricScaling") { component=6; }
+        if (component<0) { continue; }
+        var j: int32=0;
+        while (j<3) { values.Set(component+j,p.Get(4+j).f); j+=1; }
+    }
+    result.Local(values,0);
+    return result;
+}
+
+fn Property(key: string) -> int32 {
+    if (key=="Lcl Translation") { return 0; }
+    if (key=="Lcl Rotation") { return 3; }
+    if (key=="Lcl Scaling") { return 6; }
+    if (key=="PreRotation") { return 9; }
+    if (key=="PostRotation") { return 12; }
+    return -1;
+}
+
+fn AxisIndex(key: string) -> int32 {
+    if (key=="d|X") { return 0; }
+    if (key=="d|Y") { return 1; }
+    if (key=="d|Z") { return 2; }
+    return -1;
+}
+
+// Keep full FBX int64 identifiers. Connections are not necessarily in
+// declaration order. Cache links before processing any clusters or curves.
+class Graph {
+    byId: Map<string,int32>;
+    parent: Map<string,int32>;
+    joint: Map<string,int32>;
+    channel: Map<string,int32>;
+    property: Map<string,string>;
+    skins: Map<string,int32>;
+
+    fn Node(id: int64) -> int32 {
+        let k=ToString(id);
+        if (!self.byId.Has(k)) { return -1; }
+        return self.byId.Get(k);
+    }
+
+    fn Load(doc: fbx.Document,objects: int32,links: int32) {
+        let ids=doc.nodes.Get(objects).children;
+        var i: int32=0;
+        while (i<ids.Len()) {
+            let id=ids.Get(i); i+=1;
+            let props=doc.nodes.Get(id).props;
+            if (props.Len()>=3) { self.byId.Set(ToString(props.Get(0).i),id); }
+        }
+        let edges=doc.nodes.Get(links).children;
+        i=0;
+        while (i<edges.Len()) {
+            let edge=doc.nodes.Get(edges.Get(i)); i+=1;
+            if (edge.name!="C" || edge.props.Len()<3) { continue; }
+            let src=self.Node(edge.props.Get(1).i);
+            let dst=self.Node(edge.props.Get(2).i);
+            if (src<0 || dst<0) { continue; }
+            let from=doc.nodes.Get(src); let to=doc.nodes.Get(dst);
+            if (edge.props.Get(0).s=="OO") {
+                if (from.name=="Model" && to.name=="Deformer" && to.props.Get(2).s=="Cluster") {
+                    self.joint.Set(ToString(dst),src);
+                } else if (((from.name=="Model" || from.name=="Geometry") && to.name=="Model") || from.name=="Deformer") {
+                    self.parent.Set(ToString(src),dst);
+                    if (from.name=="Deformer" && from.props.Get(2).s=="Skin" && to.name=="Geometry") {
+                        self.skins.Set(ToString(dst),src);
+                    }
+                }
+            } else if (edge.props.Get(0).s=="OP" && edge.props.Len()>=4 &&
+                       from.name=="AnimationCurveNode" && to.name=="Model") {
+                self.channel.Set(ToString(src),dst);
+                self.property.Set(ToString(src),edge.props.Get(3).s);
+            }
+        }
+    }
+}
+
+fn Index(doc: fbx.Document,objects: int32,links: int32) -> Graph {
+    let g=new Graph { byId:Map.New(),parent:Map.New(),joint:Map.New(),channel:Map.New(),property:Map.New(),skins:Map.New() };
+    g.Load(doc,objects,links);
+    return g;
+}
+
+fn DefaultTransform() -> List<float64> {
+    let values: List<float64> = List.New();
+    var i: int32=0;
+    while (i<15) {
+        var value=0.0;
+        if (i>=6 && i<9) { value=1.0; }
+        values.Push(value);
+        i+=1;
+    }
+    return values;
+}
+
+fn NewBone(name: string) -> Bone {
+    let bone=new Bone { name:name,parent:-1,order:0,local:DefaultTransform(),channels:List.New(),world:Identity() };
+    var i: int32=0;
+    while (i<9) { bone.channels.Push(-1); i+=1; }
+    return bone;
+}
+
+// A bone may be referenced by several meshes with different bind transforms.
+// Each cluster therefore has its own matrix index.
+class Slot { bone: int32; offset: Matrix; bind: Matrix; }
+
+pub class Mesh {
+    geometry: int64; joints: List<int32>; weights: List<float64>;
+
+    fn Add(point: int32,joint: int32,weight: float64) {
+        let base=point*4;
+        var i=base;
+        while (i<base+4 && self.weights.Get(i)>=weight) { i+=1; }
+        if (i==base+4) { return; }
+        var j=base+3;
+        while (j>i) {
+            self.weights.Set(j,self.weights.Get(j-1));
+            self.joints.Set(j,self.joints.Get(j-1));
+            j-=1;
+        }
+        self.weights.Set(i,weight); self.joints.Set(i,joint);
+    }
+
+    fn Normalize() -> bool {
+        var i: int32=0;
+        while (i<self.weights.Len()) {
+            let sum=self.weights.Get(i)+self.weights.Get(i+1)+self.weights.Get(i+2)+self.weights.Get(i+3);
+            if (!(sum>0.0)) { return false; }
+            var j=i;
+            while (j<i+4) { self.weights.Set(j,self.weights.Get(j)/sum); j+=1; }
+            i+=4;
+        }
+        return true;
+    }
+}
+
+fn NewMesh(id: int64,n: int32) -> Mesh {
+    let mesh=new Mesh { geometry:id,joints:List.New(),weights:List.New() };
+    var i: int32=0;
+    while (i<n*4) { mesh.joints.Push(0); mesh.weights.Push(0.0); i+=1; }
+    return mesh;
+}
+
+pub class Rig {
+    // start is absolute FBX time in ticks, duration is in seconds.
+    ok: bool; error: string; duration: float64; start: float64;
+    names: List<string>; matrices: List<float64>; meshes: List<Mesh>;
+    bones: List<Bone>; order: List<int32>; curves: List<Curve>;
+    slots: List<Slot>; scratch: Matrix; mixed: List<float64>;
+    // Procedural clips have unit scale, zero pivots and one rigid slot per
+    // joint. Their bind translations and last published local TR are separate
+    // from curve defaults, so interrupted blends never feed back into a clip.
+    procedural:bool; rest:List<float64>; pose:List<float64>;
+
+    fn Time(seconds:float64) -> float64 {
+        let t=Math.Max(0.0,Math.Min(self.duration,seconds));
+        if (self.procedural) { return t*1000000.0; }
+        return self.start+t*SECOND;
+    }
+
+    // Construct in parent-first order. Vertices are joint-local, so the
+    // palette contains world transforms, with no inverse bind correction.
+    pub fn Joint(name:string,parent:int32,x:float64,y:float64,z:float64) -> bool {
+        let index=self.bones.Len();
+        if (!self.procedural || !self.ok || name.Trim()=="" || parent< -1 || parent>=index ||
+            !Finite(x) || !Finite(y) || !Finite(z)) { return false; }
+        var i:int32=0;
+        while (i<index) {
+            if (self.names.Get(i)==name) { return false; }
+            i+=1;
+        }
+        let b=NewBone(name);
+        b.parent=parent;
+        b.local.Set(0,x); b.local.Set(1,y); b.local.Set(2,z);
+        let bind=Identity();
+        if (parent<0) { bind.Local(b.local,0); }
+        else {
+            self.scratch.Local(b.local,0);
+            bind.Product(self.slots.Get(parent).bind,self.scratch);
+        }
+        self.bones.Push(b); self.order.Push(index);
+        self.rest.Push(x); self.rest.Push(y); self.rest.Push(z);
+        i=0;
+        while (i<6) { self.pose.Push(0.0); i+=1; }
+        self.slots.Push(new Slot {bone:index,offset:Identity(),bind:bind});
+        self.AddPaletteEntry(index);
+        self.Publish(true);
+        return true;
+    }
+
+    // Absolute local translation (0..2) or XYZ Euler degrees (3..5).
+    // Store integer microseconds directly; no multiply by the FBX timebase.
+    pub fn Key(joint:int32,axis:int32,us:int64,value:float64) -> bool {
+        if (!self.procedural || !self.ok || joint<0 || joint>=self.bones.Len() ||
+            axis<0 || axis>5 || us<0 || us>4503599627370495 || !Finite(value)) { return false; }
+        let channels=self.bones.Get(joint).channels;
+        var index=channels.Get(axis);
+        if (index>=0) {
+            let keys=self.curves.Get(index).keys;
+            if (us<=keys.Get(keys.Len()-1)) { return false; }
+        } else {
+            index=self.curves.Len();
+            self.curves.Push(new Curve {keys:List.New(),values:List.New()});
+            channels.Set(axis,index);
+        }
+        let curve=self.curves.Get(index);
+        curve.keys.Push(us); curve.values.Push(value);
+        self.duration=Math.Max(self.duration,(us as float64)/1000000.0);
+        return true;
+    }
+
+    // Compare joint identities and rotation conventions, not clip keys.
+    pub fn SameJoints(other:Rig) -> bool {
+        if (!self.ok || !other.ok || self.procedural!=other.procedural ||
+            self.bones.Len()!=other.bones.Len()) { return false; }
+        var i:int32=0;
+        while (i<self.bones.Len()) {
+            let a=self.bones.Get(i); let b=other.bones.Get(i);
+            if (a.name!=b.name || a.parent!=b.parent || a.order!=b.order) { return false; }
+            i+=1;
+        }
+        return true;
+    }
+
+    // Capture the actual output of an interrupted fade into a reusable
+    // unkeyed clip. Preflight the whole skeleton before changing any joint.
+    pub fn HoldPose(source:Rig) -> bool {
+        if (!self.procedural || !source.procedural || !self.ok || !source.ok ||
+            self.curves.Len()!=0 || !self.SameJoints(source)) { return false; }
+        var i:int32=0;
+        while (i<self.bones.Len()) {
+            let local=self.bones.Get(i).local;
+            var k:int32=0;
+            while (k<6) { local.Set(k,source.pose.Get(i*6+k)); k+=1; }
+            i+=1;
+        }
+        self.World(0.0);
+        self.Publish(false);
+        return true;
+    }
+
+    fn AddSlot(model: fbx.Document,index: int32,bone: int32,rigid: bool) -> int32 {
+        let bind=Identity();
+        var offset=Identity();
+        if (rigid) {
+            offset=GeometryOffset(model,index);
+            bind.Product(self.bones.Get(bone).world,offset);
+        } else {
+            // In a binary FBX cluster Transform maps geometry to joint space.
+            // TransformLink is the joint's world matrix at bind time.
+            offset.m=fbx.Numbers(model,fbx.Child(model,index,"Transform"));
+            let link=new Matrix { m:fbx.Numbers(model,fbx.Child(model,index,"TransformLink")) };
+            if (offset.m.Len()!=16 || link.m.Len()!=16) { return -1; }
+            bind.Product(link,offset);
+        }
+        self.slots.Push(new Slot { bone:bone,offset:offset,bind:bind });
+        return self.AddPaletteEntry(bone);
+    }
+
+    fn AddPaletteEntry(bone:int32) -> int32 {
+        let slot=self.slots.Len()-1;
+        self.names.Push(self.bones.Get(bone).name);
+        var j: int32=0;
+        while (j<16) { self.matrices.Push(0.0); j+=1; }
+        return slot;
+    }
+
+    fn Skeleton(model: fbx.Document,objects: int32,graph: Graph) -> string {
+        let ids=model.nodes.Get(objects).children;
+        let byNode: Map<string,int32> = Map.New();
+        var i: int32=0;
+        var total: int32=0;
+        while (i<ids.Len()) {
+            let index=ids.Get(i); i+=1;
+            let n=model.nodes.Get(index);
+            if (n.name=="Geometry" && n.props.Len()>=3 && n.props.Get(2).s=="Mesh") {
+                let group=n.props.Get(0).i;
+                if (Geometry(self,group)>=0) { return "duplicate FBX mesh ID"; }
+                let points=fbx.Child(model,index,"Vertices");
+                if (points<0 || model.nodes.Get(points).props.Len()==0) { return "missing FBX control points"; }
+                let count=model.nodes.Get(points).props.Get(0).count;
+                total+=count/3;
+                if (count<=0 || count%3!=0 || total>2000000 || self.meshes.Len()>=4096) {
+                    return "invalid FBX control points";
+                }
+                self.meshes.Push(NewMesh(group,count/3));
+            }
+            if (n.name!="Model" || n.props.Len()<3) { continue; }
+            if (self.bones.Len()>=4096) { return "invalid FBX skeleton size"; }
+            let b=NewBone(n.props.Get(1).s);
+            if (!b.Load(model,index)) { return "unsupported FBX pivot/order "+b.name; }
+            byNode.Set(ToString(index),self.bones.Len());
+            self.bones.Push(b);
+        }
+        if (self.bones.Len()==0) { return "invalid FBX skeleton size"; }
+        let seen: List<bool> = List.New();
+        i=0;
+        while (i<ids.Len()) {
+            let key=ToString(ids.Get(i)); i+=1;
+            if (!byNode.Has(key)) { continue; }
+            let bone=self.bones.Get(byNode.Get(key));
+            if (graph.parent.Has(key)) {
+                let parent=ToString(graph.parent.Get(key));
+                if (!byNode.Has(parent)) { return "unknown FBX bone parent"; }
+                bone.parent=byNode.Get(parent);
+            }
+            seen.Push(false);
+        }
+        while (self.order.Len()<self.bones.Len()) {
+            let count=self.order.Len();
+            i=0;
+            while (i<self.bones.Len()) {
+                let b=self.bones.Get(i);
+                if (!seen.Get(i) && (b.parent<0 || seen.Get(b.parent))) {
+                    self.order.Push(i);
+                    seen.Set(i,true);
+                }
+                i+=1;
+            }
+            if (count==self.order.Len()) { return "cyclic FBX skeleton"; }
+        }
+
+        i=0;
+        while (i<ids.Len()) {
+            let index=ids.Get(i); i+=1;
+            let n=model.nodes.Get(index);
+            if (n.name!="Deformer" || n.props.Len()<3 || n.props.Get(2).s!="Cluster") { continue; }
+            let key=ToString(index);
+            if (!graph.parent.Has(key) || !graph.joint.Has(key)) { return "missing FBX cluster link"; }
+            let owner=graph.parent.Get(key);
+            if (model.nodes.Get(owner).props.Get(2).s!="Skin" || !graph.parent.Has(ToString(owner))) {
+                return "missing FBX skin link";
+            }
+            let geometry=graph.parent.Get(ToString(owner));
+            let target=model.nodes.Get(geometry);
+            if (target.name!="Geometry") { return "invalid FBX skin geometry"; }
+            let group=target.props.Get(0).i;
+            let mi=Geometry(self,group);
+            if (mi<0) { return "invalid FBX skin mesh"; }
+            let mesh=self.meshes.Get(mi);
+            let bone=byNode.Get(ToString(graph.joint.Get(key)));
+            let indices=fbx.Integers(model,fbx.Child(model,index,"Indexes"));
+            let weights=fbx.Numbers(model,fbx.Child(model,index,"Weights"));
+            if (indices.Len()!=weights.Len()) { return "FBX cluster weight count mismatch"; }
+            if (indices.Len()==0) { continue; }
+            let slot=self.AddSlot(model,index,bone,false);
+            if (slot<0) { return "missing FBX bind transform"; }
+            var j: int32=0;
+            while (j<indices.Len()) {
+                let point=indices.Get(j); let weight=weights.Get(j);
+                if (point<0 || point>=mesh.joints.Len()/4 || !(weight>=0.0 && weight<=1.00001)) {
+                    return "invalid FBX cluster weight";
+                }
+                if (weight>0.0) { mesh.Add(point as int32,slot,weight); }
+                j+=1;
+            }
+        }
+        if (self.slots.Len()==0) { return "no FBX skin clusters"; }
+        // Rigid meshes (e.g. eyes parented to a head) have no Skin. Give
+        // their control points one shared slot driven by the owner Model.
+        self.World(0.0);
+        i=0;
+        while (i<ids.Len()) {
+            let index=ids.Get(i); i+=1;
+            let n=model.nodes.Get(index);
+            if (n.name!="Geometry" || n.props.Len()<3 || n.props.Get(2).s!="Mesh") { continue; }
+            let group=n.props.Get(0).i;
+            let key=ToString(index);
+            if (graph.skins.Has(key)) { continue; }
+            if (!graph.parent.Has(key)) { return "missing FBX rigid mesh owner"; }
+            let owner=graph.parent.Get(key);
+            let bone=byNode.Get(ToString(owner));
+            let mesh=self.meshes.Get(Geometry(self,group));
+            let slot=self.AddSlot(model,owner,bone,true);
+            var j: int32=0;
+            while (j<mesh.joints.Len()) {
+                mesh.joints.Set(j,slot); mesh.weights.Set(j,1.0); j+=4;
+            }
+        }
+        i=0;
+        while (i<self.meshes.Len()) {
+            let mesh=self.meshes.Get(i);
+            if (!mesh.Normalize()) { return "unweighted FBX control point in "+ToString(mesh.geometry); }
+            i+=1;
+        }
+        return "";
+    }
+
+    fn Motion(clip: fbx.Document,links: int32,graph: Graph) -> string {
+        let names: Map<string,int32> = Map.New();
+        var i: int32=0;
+        while (i<self.bones.Len()) {
+            let name=self.bones.Get(i).name;
+            if (names.Has(name)) { names.Set(name,-1); }
+            else { names.Set(name,i); }
+            i+=1;
+        }
+        let edges=clip.nodes.Get(links).children;
+        var first: int64=0; var last: int64=0;
+        i=0;
+        while (i<edges.Len()) {
+            let p=clip.nodes.Get(edges.Get(i)).props;
+            i+=1;
+            if (p.Len()<4 || p.Get(0).s!="OP") { continue; }
+            let channel=ToString(graph.Node(p.Get(2).i));
+            if (!graph.channel.Has(channel)) { continue; }
+            let axis=AxisIndex(p.Get(3).s);
+            let property=Property(graph.property.Get(channel));
+            if (axis<0 || property<0 || property>=9) { continue; }
+            let name=clip.nodes.Get(graph.channel.Get(channel)).props.Get(1).s;
+            if (!names.Has(name)) { continue; }
+            if (names.Get(name)<0) { return "ambiguous FBX animation target "+name; }
+            let bone=self.bones.Get(names.Get(name));
+            let index=graph.Node(p.Get(1).i);
+            if (index<0 || clip.nodes.Get(index).name!="AnimationCurve") { continue; }
+            let keys=fbx.Integers(clip,fbx.Child(clip,index,"KeyTime"));
+            let values=fbx.Numbers(clip,fbx.Child(clip,index,"KeyValueFloat"));
+            let n=keys.Len();
+            if (n!=values.Len()) { return "FBX animation key count mismatch"; }
+            if (n==0) { continue; }
+            var j: int32=1;
+            while (j<n) {
+                if (keys.Get(j)<=keys.Get(j-1)) { return "non-increasing FBX animation keys"; }
+                j+=1;
+            }
+            if (self.curves.Len()==0 || keys.Get(0)<first) { first=keys.Get(0); }
+            if (self.curves.Len()==0 || keys.Get(n-1)>last) { last=keys.Get(n-1); }
+            if (bone.channels.Get(property+axis)>=0) { return "multiple FBX animation layers for "+name; }
+            bone.channels.Set(property+axis,self.curves.Len());
+            self.curves.Push(new Curve { keys:keys,values:values });
+        }
+        if (self.curves.Len()==0 || last<=first) { return "no matching animated FBX joints"; }
+        self.start=first as float64;
+        self.duration=((last as float64)-self.start)/SECOND;
+        return "";
+    }
+
+    fn Publish(bind: bool) {
+        var i: int32=0;
+        while (i<self.slots.Len()) {
+            let slot=self.slots.Get(i);
+            if (bind && self.procedural) {
+                var k:int32=0;
+                while (k<3) {
+                    self.pose.Set(6*i+k,self.rest.Get(3*i+k));
+                    self.pose.Set(6*i+k+3,0.0);
+                    k+=1;
+                }
+            }
+            if (!bind) { self.scratch.Product(self.bones.Get(slot.bone).world,slot.offset); }
+            var j: int32=0;
+            while (j<16) {
+                if (bind) { self.matrices.Set(i*16+j,slot.bind.m.Get(j)); }
+                else { self.matrices.Set(i*16+j,self.scratch.m.Get(j)); }
+                j+=1;
+            }
+            i+=1;
+        }
+    }
+
+    fn Place(b:Bone,local:List<float64>) {
+        if (b.parent<0) { b.world.Local(local,b.order); }
+        else {
+            self.scratch.Local(local,b.order);
+            b.world.Product(self.bones.Get(b.parent).world,self.scratch);
+        }
+    }
+
+    fn Remember(index:int32,local:List<float64>) {
+        var k:int32=0;
+        while (k<6) { self.pose.Set(6*index+k,local.Get(k)); k+=1; }
+    }
+
+    fn BlendLocal(index:int32,other:Rig,at:float64,bt:float64,weight:float64)->bool {
+        let first=self.bones.Get(index);
+        let second=other.bones.Get(index);
+        if (first.name!=second.name || first.parent!=second.parent || first.order!=second.order) { return false; }
+        var k:int32=0;
+        while (k<15) {
+            var x=first.local.Get(k);
+            if (k<9) {
+                let from=first.channels.Get(k);
+                let to=second.channels.Get(k);
+                if (from>=0) { x=self.curves.Get(from).At(at); }
+                var y=second.local.Get(k);
+                if (to>=0) { y=other.curves.Get(to).At(bt); }
+                var delta=y-x;
+                if (k>=3 && k<6) { delta-=360.0*Math.Floor((delta+180.0)/360.0); }
+                x+=weight*delta;
+            }
+            self.mixed.Set(k,x);
+            k+=1;
+        }
+        self.Place(first,self.mixed);
+        if (self.procedural) { self.Remember(index,self.mixed); }
+        return true;
+    }
+
+    fn World(seconds: float64) {
+        let time=self.Time(seconds);
+        var i: int32=0;
+        while (i<self.order.Len()) {
+            let b=self.bones.Get(self.order.Get(i));
+            var j: int32=0;
+            while (j<9) {
+                let track=b.channels.Get(j);
+                if (track>=0) { b.local.Set(j,self.curves.Get(track).At(time)); }
+                j+=1;
+            }
+            self.Place(b,b.local);
+            if (self.procedural) { self.Remember(self.order.Get(i),b.local); }
+            i+=1;
+        }
+    }
+}
+
+pub fn Geometry(rig: Rig,geometryId: int64) -> int32 {
+    var i: int32=0;
+    while (i<rig.meshes.Len()) {
+        if (rig.meshes.Get(i).geometry==geometryId) { return i; }
+        i+=1;
+    }
+    return -1;
+}
+
+// Seconds relative to the first key, clamped. Loop boundaries are the
+// player's choice (a negative-time rest key is common in motion exports).
+pub fn Sample(rig: Rig,seconds: float64) { if (rig.ok) { rig.World(seconds); rig.Publish(false); } }
+pub fn Bind(rig: Rig) { if (rig.ok) { rig.Publish(true); } }
+
+// Blend two baked takes on the same model. Work on local TRS, before
+// composing parents and the inverse bind. Preserve defaults for unkeyed axes.
+pub fn CrossFade(a:Rig,ta:float64,b:Rig,tb:float64,weight:float64)->bool {
+    if (!a.ok || !b.ok || !(weight>=0.0 && weight<=1.0) || a.bones.Len()!=b.bones.Len()) { return false; }
+    if (a.procedural!=b.procedural || (a.procedural && !a.SameJoints(b))) { return false; }
+    let at=a.Time(ta);
+    let bt=b.Time(tb);
+    var i:int32=0;
+    while (i<a.order.Len()) {
+        let index=a.order.Get(i);
+        if (!a.BlendLocal(index,b,at,bt,weight)) { return false; }
+        i+=1;
+    }
+    a.Publish(false);
+    return true;
+}
+
+fn Finite(value:float64) -> bool { return value-value==0.0; }
+
+fn EmptyRig(procedural:bool) -> Rig {
+    return new Rig { ok:procedural,error:"",duration:0.0,start:0.0,names:List.New(),matrices:List.New(),
+        meshes:List.New(),bones:List.New(),order:List.New(),curves:List.New(),slots:List.New(),scratch:Identity(),
+        mixed:DefaultTransform(),procedural:procedural,rest:List.New(),pose:List.New() };
+}
+
+pub fn Procedural() -> Rig { return EmptyRig(true); }
+
+pub fn Read(model: fbx.Document,clip: fbx.Document) -> Rig {
+    let rig=EmptyRig(false);
+    if (!model.ok || !clip.ok) { rig.error="invalid FBX document"; return rig; }
+    let objects=fbx.Child(model,0,"Objects"); let links=fbx.Child(model,0,"Connections");
+    let co=fbx.Child(clip,0,"Objects"); let cl=fbx.Child(clip,0,"Connections");
+    if (objects<0 || links<0 || co<0 || cl<0) { rig.error="missing FBX objects or connections"; return rig; }
+    rig.error=rig.Skeleton(model,objects,Index(model,objects,links));
+    if (rig.error!="") { return rig; }
+    rig.error=rig.Motion(clip,cl,Index(clip,co,cl));
+    rig.ok=rig.error=="";
+    Bind(rig);
+    return rig;
+}

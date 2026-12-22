@@ -11,7 +11,7 @@
 //   1. phase alignment: the incoming clip starts at the outgoing clip's
 //      normalized Phase (no snap to zero);
 //   2. shortest-path angle mixing for rotation channels;
-//   3. a fixed blend Window (blend_ms) that weights both clips in one pose.
+//   3. a fixed blend window (blend_ms) from the frozen displayed pose.
 //
 // All playheads and channel values are int64 in 1/1000 units.
 
@@ -120,6 +120,45 @@ pub class AnimationClip {
     name: string;
     duration_ms: int64;
     channels: List<AnimChannel>;
+
+    fn AddChannel(bone: string, property: string, times: List<int64>, xs: List<int64>,
+                  ys: List<int64>, zs: List<int64>, angles: List<int64>) -> bool {
+        if (!self.ok) { return false; }
+        let n = times.Len();
+        if (n <= 0) {
+            self.ok = false;
+            self.error = "animator: channel needs at least one key";
+            return false;
+        }
+        if (xs.Len() != n || ys.Len() != n || zs.Len() != n || angles.Len() != n) {
+            self.ok = false;
+            self.error = "animator: channel time/x/y/z/angle count mismatch";
+            return false;
+        }
+        var keys: List<ChannelKey> = List.New();
+        var i: int64 = 0;
+        var last: int64 = -1;
+        while (i < n) {
+            let t = times.Get(i as int32);
+            if (t < 0 || t <= last) {
+                self.ok = false;
+                self.error = "animator: channel times must be non-negative and strictly increasing";
+                return false;
+            }
+            keys.Push(new ChannelKey {
+                time_ms: t,
+                x: xs.Get(i as int32), y: ys.Get(i as int32), z: zs.Get(i as int32),
+                angle: angles.Get(i as int32),
+            });
+            last = t;
+            i += 1;
+        }
+        let li = i - 1;
+        let end = keys.Get(li as int32);
+        if (end.time_ms > self.duration_ms) { self.duration_ms = end.time_ms; }
+        self.channels.Push(new AnimChannel { bone: bone, property: property, keys: keys });
+        return true;
+    }
 }
 
 pub fn ClipNew(name: string) -> AnimationClip {
@@ -133,41 +172,7 @@ pub fn ClipNew(name: string) -> AnimationClip {
 pub fn ClipAddChannel(clip: AnimationClip, bone: string, property: string,
                       times: List<int64>, xs: List<int64>, ys: List<int64>,
                       zs: List<int64>, angles: List<int64>) -> bool {
-    if (!clip.ok) { return false; }
-    let n = times.Len();
-    if (n <= 0) {
-        clip.ok = false;
-        clip.error = "animator: channel needs at least one key";
-        return false;
-    }
-    if (xs.Len() != n || ys.Len() != n || zs.Len() != n || angles.Len() != n) {
-        clip.ok = false;
-        clip.error = "animator: channel time/x/y/z/angle count mismatch";
-        return false;
-    }
-    var keys: List<ChannelKey> = List.New();
-    var i: int64 = 0;
-    var last: int64 = -1;
-    while (i < n) {
-        let t = times.Get(i as int32);
-        if (t < 0 || t <= last) {
-            clip.ok = false;
-            clip.error = "animator: channel times must be non-negative and strictly increasing";
-            return false;
-        }
-        keys.Push(new ChannelKey {
-            time_ms: t,
-            x: xs.Get(i as int32), y: ys.Get(i as int32), z: zs.Get(i as int32),
-            angle: angles.Get(i as int32),
-        });
-        last = t;
-        i += 1;
-    }
-    let li = i - 1;
-    let end = keys.Get(li as int32);
-    if (end.time_ms > clip.duration_ms) { clip.duration_ms = end.time_ms; }
-    clip.channels.Push(new AnimChannel { bone: bone, property: property, keys: keys });
-    return true;
+    return clip.AddChannel(bone,property,times,xs,ys,zs,angles);
 }
 
 pub class SampleValue {
@@ -175,42 +180,6 @@ pub class SampleValue {
     y: int64;
     z: int64;
     angle: int64;
-}
-
-fn SampleChannelInto(ch: AnimChannel, time_ms: int64, out: SampleValue) {
-    let n = ch.keys.Len();
-    if (n <= 0) {
-        out.x = 0; out.y = 0; out.z = 0; out.angle = 0;
-        return;
-    }
-    let first = ch.keys.Get(0 as int32);
-    if (time_ms <= first.time_ms) {
-        out.x = first.x; out.y = first.y; out.z = first.z; out.angle = first.angle;
-        return;
-    }
-    let li = n - 1;
-    let last = ch.keys.Get(li as int32);
-    if (time_ms >= last.time_ms) {
-        out.x = last.x; out.y = last.y; out.z = last.z; out.angle = last.angle;
-        return;
-    }
-    var i: int64 = 0;
-    while (i < li) {
-        let k0 = ch.keys.Get(i as int32);
-        let ni = i + 1;
-        let k1 = ch.keys.Get(ni as int32);
-        if (time_ms >= k0.time_ms && time_ms <= k1.time_ms) {
-            let span = k1.time_ms - k0.time_ms;
-            let u = DivRound((time_ms - k0.time_ms) * AnimScale, span);
-            out.x = LerpFixed(k0.x, k1.x, u);
-            out.y = LerpFixed(k0.y, k1.y, u);
-            out.z = LerpFixed(k0.z, k1.z, u);
-            out.angle = AngleMixFixed(k0.angle, k1.angle, u);
-            return;
-        }
-        i += 1;
-    }
-    out.x = last.x; out.y = last.y; out.z = last.z; out.angle = last.angle;
 }
 
 // ---------------------------------------------------------------------------
@@ -224,11 +193,131 @@ pub class PoseChannel {
     y: int64;
     z: int64;
     angle: int64;
+
+    fn Sample(ch: AnimChannel, time_ms: int64) {
+        let n = ch.keys.Len();
+        if (n <= 0) {
+            self.x = 0; self.y = 0; self.z = 0; self.angle = 0;
+            return;
+        }
+        let first = ch.keys.Get(0 as int32);
+        if (time_ms <= first.time_ms) {
+            self.x = first.x; self.y = first.y; self.z = first.z; self.angle = first.angle;
+            return;
+        }
+        let li = n - 1;
+        let last = ch.keys.Get(li as int32);
+        if (time_ms >= last.time_ms) {
+            self.x = last.x; self.y = last.y; self.z = last.z; self.angle = last.angle;
+            return;
+        }
+        var i: int64 = 0;
+        while (i < li) {
+            let k0 = ch.keys.Get(i as int32);
+            let ni = i + 1;
+            let k1 = ch.keys.Get(ni as int32);
+            if (time_ms >= k0.time_ms && time_ms <= k1.time_ms) {
+                let span = k1.time_ms - k0.time_ms;
+                let u = DivRound((time_ms - k0.time_ms) * AnimScale, span);
+                self.x = LerpFixed(k0.x, k1.x, u);
+                self.y = LerpFixed(k0.y, k1.y, u);
+                self.z = LerpFixed(k0.z, k1.z, u);
+                self.angle = AngleMixFixed(k0.angle, k1.angle, u);
+                return;
+            }
+            i += 1;
+        }
+        self.x = last.x; self.y = last.y; self.z = last.z; self.angle = last.angle;
+    }
 }
 
 pub class AnimPose {
     entries: List<PoseChannel>;
     count: int64;
+
+    fn Ensure(n: int64) {
+        while (self.entries.Len() < n) {
+            self.entries.Push(BlankPoseChannel());
+        }
+    }
+
+    fn Copy(src: AnimPose) {
+        self.Ensure(src.count);
+        var i: int64 = 0;
+        while (i < src.count) {
+            let s = src.entries.Get(i as int32);
+            let d = self.entries.Get(i as int32);
+            d.bone = s.bone; d.property = s.property;
+            d.x = s.x; d.y = s.y; d.z = s.z; d.angle = s.angle;
+            i += 1;
+        }
+        self.count = src.count;
+    }
+
+    fn Blend(a: AnimPose, b: AnimPose, alpha: int64) {
+        let wa = ClampFixed(alpha);
+        // Endpoints preserve the authored channel set, order and raw angles.
+        if (wa==0) { self.Copy(a); return; }
+        if (wa==AnimScale) { self.Copy(b); return; }
+        let n = a.count;
+        if (n > b.count) {
+            self.Ensure(n);
+        } else {
+            self.Ensure(b.count);
+        }
+        var i: int64 = 0;
+        while (i < a.count) {
+            let s = a.entries.Get(i as int32);
+            let d = self.entries.Get(i as int32);
+            d.bone = s.bone; d.property = s.property;
+            let j = FindPoseChannel(b, s.bone, s.property);
+            if (j >= 0) {
+                let o = b.entries.Get(j as int32);
+                d.x = LerpFixed(s.x, o.x, wa);
+                d.y = LerpFixed(s.y, o.y, wa);
+                d.z = LerpFixed(s.z, o.z, wa);
+                d.angle = AngleMixFixed(s.angle, o.angle, wa);
+            } else {
+                d.x = s.x; d.y = s.y; d.z = s.z; d.angle = s.angle;
+            }
+            i += 1;
+        }
+        self.count = a.count;
+        i = 0;
+        while (i < b.count) {
+            let s = b.entries.Get(i as int32);
+            if (FindPoseChannel(a, s.bone, s.property) < 0) {
+                let ni = self.count;
+                self.Ensure(ni+1);
+                let d = self.entries.Get(ni as int32);
+                d.bone = s.bone; d.property = s.property;
+                d.x = DivRound(s.x * wa, AnimScale);
+                d.y = DivRound(s.y * wa, AnimScale);
+                d.z = DivRound(s.z * wa, AnimScale);
+                d.angle = AngleMixFixed(0,s.angle,wa);
+                self.count += 1;
+            }
+            i += 1;
+        }
+    }
+
+    fn Sample(clip: AnimationClip, time_ms: int64) -> bool {
+        if (!clip.ok) { return false; }
+        self.Ensure(clip.channels.Len());
+        self.count = 0;
+        var i: int64 = 0;
+        while (i < clip.channels.Len()) {
+            let ch = clip.channels.Get(i as int32);
+            let d = self.entries.Get(i as int32);
+            d.bone = ch.bone; d.property = ch.property;
+            d.Sample(ch,time_ms);
+            self.count += 1;
+            i += 1;
+        }
+        return true;
+    }
+
+    fn Clear() { self.count=0; }
 }
 
 fn BlankPoseChannel() -> PoseChannel {
@@ -247,12 +336,6 @@ pub fn AnimPoseNew(capacity: int64) -> AnimPose {
     return new AnimPose { entries: entries, count: 0 };
 }
 
-fn EnsurePoseCapacity(p: AnimPose, n: int64) {
-    while (p.entries.Len() < n) {
-        p.entries.Push(BlankPoseChannel());
-    }
-}
-
 fn FindPoseChannel(p: AnimPose, bone: string, property: string) -> int64 {
     var i: int64 = 0;
     while (i < p.count) {
@@ -264,86 +347,27 @@ fn FindPoseChannel(p: AnimPose, bone: string, property: string) -> int64 {
 }
 
 pub fn PoseCopy(src: AnimPose, dst: AnimPose) {
-    EnsurePoseCapacity(dst, src.count);
-    var i: int64 = 0;
-    while (i < src.count) {
-        let s = src.entries.Get(i as int32);
-        let d = dst.entries.Get(i as int32);
-        d.bone = s.bone; d.property = s.property;
-        d.x = s.x; d.y = s.y; d.z = s.z; d.angle = s.angle;
-        i += 1;
-    }
-    dst.count = src.count;
+    dst.Copy(src);
 }
 
-// Blend a (weight 1-alpha) with b (weight alpha). Channels only in a are
-// kept; channels only in b are scaled by alpha (layer overlay semantics).
+// Blend a (weight 1-alpha) with b (weight alpha). At intermediate weights
+// keep a-only channels and fade b-only channels from zero by shortest arc.
+// The endpoints are exact copies, including disjoint channel sets.
 // out must not alias a or b; callers use a scratch pose.
 pub fn PoseBlend(a: AnimPose, b: AnimPose, alpha: int64, out: AnimPose) {
-    var wa = ClampFixed(alpha);
-    let n = a.count;
-    if (n > b.count) {
-        EnsurePoseCapacity(out, n);
-    } else {
-        EnsurePoseCapacity(out, b.count);
-    }
-    var i: int64 = 0;
-    while (i < a.count) {
-        let s = a.entries.Get(i as int32);
-        let d = out.entries.Get(i as int32);
-        d.bone = s.bone; d.property = s.property;
-        let j = FindPoseChannel(b, s.bone, s.property);
-        if (j >= 0) {
-            let o = b.entries.Get(j as int32);
-            d.x = LerpFixed(s.x, o.x, wa);
-            d.y = LerpFixed(s.y, o.y, wa);
-            d.z = LerpFixed(s.z, o.z, wa);
-            d.angle = AngleMixFixed(s.angle, o.angle, wa);
-        } else {
-            d.x = s.x; d.y = s.y; d.z = s.z; d.angle = s.angle;
-        }
-        i += 1;
-    }
-    out.count = a.count;
-    i = 0;
-    while (i < b.count) {
-        let s = b.entries.Get(i as int32);
-        if (FindPoseChannel(a, s.bone, s.property) < 0) {
-            let ni = out.count;
-            let d = out.entries.Get(ni as int32);
-            d.bone = s.bone; d.property = s.property;
-            d.x = DivRound(s.x * wa, AnimScale);
-            d.y = DivRound(s.y * wa, AnimScale);
-            d.z = DivRound(s.z * wa, AnimScale);
-            d.angle = s.angle;
-            out.count += 1;
-        }
-        i += 1;
-    }
+    out.Blend(a,b,alpha);
 }
 
 pub fn ClipSamplePose(clip: AnimationClip, time_ms: int64, pose: AnimPose) -> bool {
-    if (!clip.ok) { return false; }
-    EnsurePoseCapacity(pose, clip.channels.Len());
-    pose.count = 0;
-    let scratch = new SampleValue { x: 0, y: 0, z: 0, angle: 0 };
-    var i: int64 = 0;
-    while (i < clip.channels.Len()) {
-        let ch = clip.channels.Get(i as int32);
-        SampleChannelInto(ch, time_ms, scratch);
-        let d = pose.entries.Get(i as int32);
-        d.bone = ch.bone; d.property = ch.property;
-        d.x = scratch.x; d.y = scratch.y; d.z = scratch.z; d.angle = scratch.angle;
-        pose.count += 1;
-        i += 1;
-    }
-    return true;
+    return pose.Sample(clip,time_ms);
 }
 
 pub fn AnimPoseCount(p: AnimPose) -> int64 { return p.count; }
+// Owned snapshot. Traverse p.entries directly for a frame-local view.
 pub fn AnimPoseAt(p: AnimPose, i: int64) -> PoseChannel {
     if (i < 0 || i >= p.count || i >= p.entries.Len()) { return BlankPoseChannel(); }
-    return p.entries.Get(i as int32);
+    let e=p.entries.Get(i as int32);
+    return new PoseChannel {bone:e.bone,property:e.property,x:e.x,y:e.y,z:e.z,angle:e.angle};
 }
 
 // ---------------------------------------------------------------------------
@@ -374,6 +398,78 @@ pub class AnimatorStateMachine {
     nodes: List<AnimNode>;
     transitions: List<AnimTransition>;
     sentinel: AnimNode;
+
+    fn AddNode(name: string, clip: AnimationClip, loop: bool) -> int64 {
+        if (!self.ok) { return -1; }
+        if (!clip.ok) {
+            self.error = "animator: cannot add a state with an invalid clip";
+            return -1;
+        }
+        if (MachineFind(self, name) >= 0) {
+            self.error = "animator: duplicate state name '" + name + "'";
+            return -1;
+        }
+        let id = self.nodes.Len();
+        self.nodes.Push(new AnimNode { id: id, name: name, clip: CopyClip(clip), loop: loop });
+        return id;
+    }
+
+    fn AddTransition(from: int64, to: int64, predicate: int64, key: string, value: int64,
+                     blend_ms: int64, phase_align: bool, interruptible: bool) -> bool {
+        if (!self.ok) { return false; }
+        var blend = blend_ms;
+        if (blend < 0) { blend = 0; }
+        self.transitions.Push(new AnimTransition {
+            from: from, to: to, predicate: predicate, arg_key: key, arg_value: value,
+            blend_ms: blend, phase_align: phase_align, interruptible: interruptible,
+        });
+        return true;
+    }
+}
+
+// Asset assembly owns independent clips. No configuration copies occur
+// during playhead advancement, clip sampling or pose blending.
+fn CopyClip(src: AnimationClip) -> AnimationClip {
+    let copy=ClipNew(src.name);
+    copy.ok=src.ok; copy.error=src.error; copy.duration_ms=src.duration_ms;
+    var i:int32=0;
+    while (i<src.channels.Len()) {
+        let ch=src.channels.Get(i);
+        let keys:List<ChannelKey> = List.New();
+        var j:int32=0;
+        while (j<ch.keys.Len()) {
+            let k=ch.keys.Get(j);
+            keys.Push(new ChannelKey {time_ms:k.time_ms,x:k.x,y:k.y,z:k.z,angle:k.angle});
+            j+=1;
+        }
+        copy.channels.Push(new AnimChannel {bone:ch.bone,property:ch.property,keys:keys});
+        i+=1;
+    }
+    return copy;
+}
+
+fn CopyNode(n:AnimNode) -> AnimNode {
+    return new AnimNode {id:n.id,name:n.name,clip:CopyClip(n.clip),loop:n.loop};
+}
+
+fn CopyMachine(src:AnimatorStateMachine) -> AnimatorStateMachine {
+    let m=MachineNew();
+    m.ok=src.ok; m.error=src.error;
+    var i:int32=0;
+    while (i<src.nodes.Len()) {
+        m.nodes.Push(CopyNode(src.nodes.Get(i)));
+        i+=1;
+    }
+    i=0;
+    while (i<src.transitions.Len()) {
+        let tr=src.transitions.Get(i);
+        m.transitions.Push(new AnimTransition {
+            from:tr.from,to:tr.to,predicate:tr.predicate,arg_key:tr.arg_key,arg_value:tr.arg_value,
+            blend_ms:tr.blend_ms,phase_align:tr.phase_align,interruptible:tr.interruptible,
+        });
+        i+=1;
+    }
+    return m;
 }
 
 pub fn MachineNew() -> AnimatorStateMachine {
@@ -387,18 +483,7 @@ pub fn MachineNew() -> AnimatorStateMachine {
 }
 
 pub fn MachineAddNode(m: AnimatorStateMachine, name: string, clip: AnimationClip, loop: bool) -> int64 {
-    if (!m.ok) { return -1; }
-    if (!clip.ok) {
-        m.error = "animator: cannot add a state with an invalid clip";
-        return -1;
-    }
-    if (MachineFind(m, name) >= 0) {
-        m.error = "animator: duplicate state name '" + name + "'";
-        return -1;
-    }
-    let id = m.nodes.Len();
-    m.nodes.Push(new AnimNode { id: id, name: name, clip: clip, loop: loop });
-    return id;
+    return m.AddNode(name,clip,loop);
 }
 
 pub fn MachineFind(m: AnimatorStateMachine, name: string) -> int64 {
@@ -413,21 +498,14 @@ pub fn MachineFind(m: AnimatorStateMachine, name: string) -> int64 {
 pub fn MachineAddTransition(m: AnimatorStateMachine, from: int64, to: int64,
                             predicate: int64, key: string, value: int64,
                             blend_ms: int64, phase_align: bool, interruptible: bool) -> bool {
-    if (!m.ok) { return false; }
-    var blend = blend_ms;
-    if (blend < 0) { blend = 0; }
-    m.transitions.Push(new AnimTransition {
-        from: from, to: to, predicate: predicate, arg_key: key, arg_value: value,
-        blend_ms: blend, phase_align: phase_align, interruptible: interruptible,
-    });
-    return true;
+    return m.AddTransition(from,to,predicate,key,value,blend_ms,phase_align,interruptible);
 }
 
 pub fn MachineNodeCount(m: AnimatorStateMachine) -> int64 { return m.nodes.Len(); }
 pub fn MachineTransitionCount(m: AnimatorStateMachine) -> int64 { return m.transitions.Len(); }
 pub fn MachineNodeAt(m: AnimatorStateMachine, i: int64) -> AnimNode {
-    if (i < 0 || i >= m.nodes.Len()) { return m.sentinel; }
-    return m.nodes.Get(i as int32);
+    if (i < 0 || i >= m.nodes.Len()) { return CopyNode(m.sentinel); }
+    return CopyNode(m.nodes.Get(i as int32));
 }
 
 fn PredicateKnown(p: int64) -> bool {
@@ -463,7 +541,9 @@ fn SelectTransition(ctrl: AnimatorController, input: Map<string, int64>) -> int6
     var i: int64 = 0;
     while (i < ctrl.machine.transitions.Len()) {
         let tr = ctrl.machine.transitions.Get(i as int32);
-        if (tr.from == ctrl.current) {
+        // Preserve registration order among eligible transitions. A blocked
+        // branch must not mask a later interrupt during the current fade.
+        if (tr.from == ctrl.current && (ctrl.crossfade_left_ms<=0 || tr.interruptible)) {
             if (PredicateHolds(tr.predicate, tr.arg_key, tr.arg_value, ctrl.params, input)) {
                 return i;
             }
@@ -496,6 +576,45 @@ pub class AnimatorController {
     crossfade_total_ms: int64;
     transition_count: int64;
     rejected_count: int64;
+
+    fn SetParam(key:string,value:int64) { self.params.Set(key,value); }
+
+    fn AddLayer(name: string, weight_fixed: int64) -> bool {
+        if (!self.ok) { return false; }
+        self.layer_names.Push(name);
+        self.layer_weights.Push(ClampFixed(weight_fixed));
+        return true;
+    }
+
+    fn SetLayerWeight(index: int64, weight_fixed: int64) -> bool {
+        if (!self.ok || index < 0 || index >= self.layer_weights.Len()) { return false; }
+        self.layer_weights.Set(index as int32, ClampFixed(weight_fixed));
+        return true;
+    }
+
+    fn Change(id:int64,fade:int64) {
+        self.previous=self.current;
+        self.current=id;
+        self.crossfade_total_ms=fade;
+        self.crossfade_left_ms=fade;
+        if (fade==0) { self.previous= -1; }
+        self.transition_count+=1;
+        self.error="";
+    }
+
+    fn Reject() {
+        self.rejected_count+=1;
+        self.error="animator: transition rejected (unknown predicate or out-of-range target)";
+    }
+
+    fn Elapse(dt_ms:int64) {
+        if (self.crossfade_left_ms<=0) { return; }
+        self.crossfade_left_ms-=dt_ms;
+        if (self.crossfade_left_ms<=0) {
+            self.crossfade_left_ms=0;
+            self.previous= -1;
+        }
+    }
 }
 
 pub class AnimatorState {
@@ -506,6 +625,58 @@ pub class AnimatorState {
     pose: AnimPose;        // final output
     from_pose: AnimPose;   // outgoing scratch
     to_pose: AnimPose;     // incoming scratch
+
+    fn Ready(ctrl:AnimatorController) -> bool {
+        self.error="";
+        if (!self.ok || !ctrl.ok || !ctrl.machine.ok ||
+            ctrl.current<0 || ctrl.current>=ctrl.machine.nodes.Len()) {
+            self.error="animator: invalid state or controller";
+            return false;
+        }
+        return true;
+    }
+
+    fn Switch(ctrl:AnimatorController,id:int64,fade:int64,time:int64) {
+        self.prev_time_ms=self.time_ms;
+        if (fade>0) {
+            // An interrupted blend has no single source clip. Retain the
+            // displayed mix until the new fade finishes, including dt=0.
+            if (ctrl.crossfade_left_ms>0) { PoseCopy(self.pose,self.from_pose); }
+            else {
+                let node=ctrl.machine.nodes.Get(ctrl.current as int32);
+                ClipSamplePose(node.clip,self.time_ms,self.from_pose);
+            }
+        }
+        self.time_ms=time;
+        ctrl.Change(id,fade);
+    }
+
+    fn Advance(node:AnimNode,dt_ms:int64) {
+        self.time_ms=NextTime(node,self.time_ms,dt_ms);
+    }
+}
+
+fn NextTime(node:AnimNode,now:int64,dt_ms:int64) -> int64 {
+    if (dt_ms<=0) { return now; }
+    let dur=node.clip.duration_ms;
+    if (dur<=0) { return 0; }
+    if (node.loop) {
+        let t=ModTime(now,dur);
+        let dt=ModTime(dt_ms,dur);
+        if (dt>=dur-t) { return dt-(dur-t); }
+        return t+dt;
+    }
+    if (now>=dur-dt_ms) { return dur; }
+    if (now+dt_ms<0) { return 0; }
+    return now+dt_ms;
+}
+
+// Predict the current clip only. No transition queries, fade updates,
+// diagnostics or pose writes. An invalid controller holds the playhead.
+pub fn AnimatorNextTime(st:AnimatorState,ctrl:AnimatorController,dt_ms:int64) -> int64 {
+    if (!st.ok || !ctrl.ok || !ctrl.machine.ok ||
+        ctrl.current<0 || ctrl.current>=ctrl.machine.nodes.Len()) { return st.time_ms; }
+    return NextTime(ctrl.machine.nodes.Get(ctrl.current as int32),st.time_ms,dt_ms);
 }
 
 pub fn ControllerNew(m: AnimatorStateMachine, initial: int64) -> AnimatorController {
@@ -520,7 +691,7 @@ pub fn ControllerNew(m: AnimatorStateMachine, initial: int64) -> AnimatorControl
     names.Push("base");
     weights.Push(AnimScale);
     return new AnimatorController {
-        ok: ok, error: err, machine: m, params: Map.New(),
+        ok: ok, error: err, machine: CopyMachine(m), params: Map.New(),
         layer_names: names, layer_weights: weights,
         current: initial, previous: -1,
         crossfade_left_ms: 0, crossfade_total_ms: 0,
@@ -529,11 +700,29 @@ pub fn ControllerNew(m: AnimatorStateMachine, initial: int64) -> AnimatorControl
 }
 
 pub fn AnimatorStateNew(m: AnimatorStateMachine) -> AnimatorState {
-    var cap: int64 = 1;
+    // Successive interrupts can retain channels from more than two clips.
+    // Reserve the union once, including repeated tracks within a clip.
+    let maxima:Map<string,int64> = Map.New();
+    let counts:Map<string,int64> = Map.New();
+    var cap:int64=0;
+    var incoming:int64=0;
     var i: int64 = 0;
     while (i < m.nodes.Len()) {
-        let n = m.nodes.Get(i as int32).clip.channels.Len();
-        if (n > cap) { cap = n; }
+        let channels=m.nodes.Get(i as int32).clip.channels;
+        if (channels.Len()>incoming) { incoming=channels.Len(); }
+        counts.Clear();
+        var j:int32=0;
+        while (j<channels.Len()) {
+            let ch=channels.Get(j);
+            let key=ToString(ch.bone.Len())+":"+ch.bone+ch.property;
+            let n=counts.GetOr(key,0)+1;
+            counts.Set(key,n);
+            if (n>maxima.GetOr(key,0)) {
+                maxima.Set(key,n);
+                cap+=1;
+            }
+            j+=1;
+        }
         i += 1;
     }
     return new AnimatorState {
@@ -543,12 +732,12 @@ pub fn AnimatorStateNew(m: AnimatorStateMachine) -> AnimatorState {
         prev_time_ms: 0,
         pose: AnimPoseNew(cap),
         from_pose: AnimPoseNew(cap),
-        to_pose: AnimPoseNew(cap),
+        to_pose: AnimPoseNew(incoming),
     };
 }
 
 pub fn ControllerSetParam(ctrl: AnimatorController, key: string, value: int64) {
-    ctrl.params.Set(key, value);
+    ctrl.SetParam(key,value);
 }
 
 pub fn ControllerGetParam(ctrl: AnimatorController, key: string) -> int64 {
@@ -556,16 +745,11 @@ pub fn ControllerGetParam(ctrl: AnimatorController, key: string) -> int64 {
 }
 
 pub fn ControllerAddLayer(ctrl: AnimatorController, name: string, weight_fixed: int64) -> bool {
-    if (!ctrl.ok) { return false; }
-    ctrl.layer_names.Push(name);
-    ctrl.layer_weights.Push(ClampFixed(weight_fixed));
-    return true;
+    return ctrl.AddLayer(name,weight_fixed);
 }
 
 pub fn ControllerSetLayerWeight(ctrl: AnimatorController, index: int64, weight_fixed: int64) -> bool {
-    if (!ctrl.ok || index < 0 || index >= ctrl.layer_weights.Len()) { return false; }
-    ctrl.layer_weights.Set(index as int32, ClampFixed(weight_fixed));
-    return true;
+    return ctrl.SetLayerWeight(index,weight_fixed);
 }
 
 pub fn ControllerLayerCount(ctrl: AnimatorController) -> int64 { return ctrl.layer_weights.Len(); }
@@ -576,83 +760,76 @@ pub fn ControllerLayerWeight(ctrl: AnimatorController, index: int64) -> int64 {
     return ctrl.layer_weights.Get(index as int32);
 }
 
-fn DoTransition(st: AnimatorState, ctrl: AnimatorController, tr: AnimTransition) {
-    let from_node = MachineNodeAt(ctrl.machine, ctrl.current);
-    let to_node = MachineNodeAt(ctrl.machine, tr.to);
-    st.prev_time_ms = st.time_ms;
-    ctrl.previous = ctrl.current;
-    ctrl.current = tr.to;
-    var aligned: int64 = st.time_ms; // no alignment keeps the absolute playhead
-    if (tr.phase_align && from_node.clip.duration_ms > 0) {
-        let scaled = st.prev_time_ms * to_node.clip.duration_ms;
-        aligned = scaled / from_node.clip.duration_ms;
-        if (aligned < 0) { aligned = 0; }
-        if (aligned > to_node.clip.duration_ms) { aligned = to_node.clip.duration_ms; }
-    }
-    st.time_ms = aligned;
-    ctrl.crossfade_total_ms = tr.blend_ms;
-    ctrl.crossfade_left_ms = tr.blend_ms;
-    ctrl.transition_count += 1;
-    ctrl.error = "";
+// Explicit accepted action, independent of transition predicates. Replaying
+// the same state also starts at zero. A rejected id leaves the clock intact.
+pub fn AnimatorPlay(st:AnimatorState,ctrl:AnimatorController,id:int64,fade_ms:int64) -> bool {
+    if (!st.Ready(ctrl)) { return false; }
+    if (id<0 || id>=ctrl.machine.nodes.Len()) { ctrl.Reject(); return false; }
+    var fade=fade_ms;
+    if (fade<0) { fade=0; }
+    st.Switch(ctrl,id,fade,0);
+    return true;
 }
 
-fn AdvanceTime(st: AnimatorState, ctrl: AnimatorController, dt_ms: int64) {
-    let node = MachineNodeAt(ctrl.machine, ctrl.current);
-    let dur = node.clip.duration_ms;
-    var t = st.time_ms + dt_ms;
-    if (node.loop && dur > 0) {
-        st.time_ms = ModTime(t, dur);
-    } else {
-        if (t < 0) { t = 0; }
-        if (t > dur) { t = dur; }
-        st.time_ms = t;
-    }
+// Incoming weight in thousandths. GLB callers keep their own frozen local
+// joint pose and sample the incoming clip at st.time_ms.
+pub fn AnimatorBlendWeight(ctrl:AnimatorController) -> int64 {
+    return AnimatorNextBlendWeight(ctrl,0);
 }
 
-fn SampleOutput(st: AnimatorState, ctrl: AnimatorController) {
-    let node = MachineNodeAt(ctrl.machine, ctrl.current);
-    ClipSamplePose(node.clip, st.time_ms, st.to_pose);
-    if (ctrl.crossfade_left_ms > 0 && ctrl.previous >= 0 && ctrl.crossfade_total_ms > 0) {
-        let prev_node = MachineNodeAt(ctrl.machine, ctrl.previous);
-        ClipSamplePose(prev_node.clip, st.prev_time_ms, st.from_pose);
-        let done = ctrl.crossfade_total_ms - ctrl.crossfade_left_ms;
-        let alpha = DivRound(done * AnimScale, ctrl.crossfade_total_ms);
-        PoseBlend(st.from_pose, st.to_pose, alpha, st.pose);
-    } else {
-        PoseCopy(st.to_pose, st.pose);
-    }
+// Predict the existing fade only. Do not select a transition or consume
+// time when preparing a candidate pose that may still fail validation.
+pub fn AnimatorNextBlendWeight(ctrl:AnimatorController,dt_ms:int64) -> int64 {
+    let total=ctrl.crossfade_total_ms;
+    let left=ctrl.crossfade_left_ms;
+    if (left<=0 || total<=0 || dt_ms>=left) { return AnimScale; }
+    var done=total-left;
+    if (dt_ms>0) { done+=dt_ms; }
+    return DivRound(done*AnimScale,total);
 }
 
-// Pure (state, controller, dt, input) -> state step. Returns the number of
-// transitions fired this Step (0 or 1). Input is a caller-owned integer map.
+// Select at most one transition, then advance the integer presentation
+// clock. Duration-only clips can use this path without a fixed-channel pose.
+pub fn AnimatorAdvance(st:AnimatorState,ctrl:AnimatorController,dt_ms:int64,
+                       input:Map<string,int64>) -> int64 {
+    if (!st.Ready(ctrl)) { return 0; }
+    var fired:int64=0;
+    let ti=SelectTransition(ctrl,input);
+    if (ti>=0) {
+        let tr=ctrl.machine.transitions.Get(ti as int32);
+        if (!TransitionValid(ctrl.machine,tr)) { ctrl.Reject(); }
+        else {
+            let nodes=ctrl.machine.nodes;
+            let from=nodes.Get(ctrl.current as int32).clip.duration_ms;
+            let to=nodes.Get(tr.to as int32).clip.duration_ms;
+            var aligned=st.time_ms;
+            if (tr.phase_align && from>0) {
+                aligned=st.time_ms*to/from;
+                if (aligned<0) { aligned=0; }
+                if (aligned>to) { aligned=to; }
+            }
+            st.Switch(ctrl,tr.to,tr.blend_ms,aligned);
+            fired=1;
+        }
+    }
+    if (dt_ms>0) {
+        st.Advance(ctrl.machine.nodes.Get(ctrl.current as int32),dt_ms);
+        ctrl.Elapse(dt_ms);
+    }
+    return fired;
+}
+
 pub fn AnimatorUpdate(st: AnimatorState, ctrl: AnimatorController, dt_ms: int64,
                       input: Map<string, int64>) -> int64 {
-    st.error = "";
-    if (!st.ok || !ctrl.ok || !ctrl.machine.ok) {
-        st.error = "animator: invalid state or controller";
-        return 0;
+    let fired=AnimatorAdvance(st,ctrl,dt_ms,input);
+    if (st.error!="") { return 0; }
+    let node=ctrl.machine.nodes.Get(ctrl.current as int32);
+    if (ctrl.crossfade_left_ms>0) {
+        ClipSamplePose(node.clip,st.time_ms,st.to_pose);
+        PoseBlend(st.from_pose,st.to_pose,AnimatorBlendWeight(ctrl),st.pose);
+    } else {
+        ClipSamplePose(node.clip,st.time_ms,st.pose);
     }
-    var fired: int64 = 0;
-    let ti = SelectTransition(ctrl, input);
-    if (ti >= 0) {
-        let tr = ctrl.machine.transitions.Get(ti as int32);
-        if (!TransitionValid(ctrl.machine, tr)) {
-            ctrl.rejected_count += 1;
-            ctrl.error = "animator: transition Rejected (unknown predicate or out-of-range target)";
-        } else if (ctrl.crossfade_left_ms <= 0 || tr.interruptible) {
-            DoTransition(st, ctrl, tr);
-            fired = 1;
-        }
-    }
-    if (dt_ms > 0) {
-        AdvanceTime(st, ctrl, dt_ms);
-        if (ctrl.crossfade_left_ms > 0) {
-            ctrl.crossfade_left_ms -= dt_ms;
-            if (ctrl.crossfade_left_ms < 0) { ctrl.crossfade_left_ms = 0; }
-            if (ctrl.crossfade_left_ms == 0) { ctrl.previous = -1; }
-        }
-    }
-    SampleOutput(st, ctrl);
     return fired;
 }
 
@@ -661,9 +838,15 @@ pub fn AnimatorPrevious(ctrl: AnimatorController) -> int64 { return ctrl.previou
 pub fn AnimatorCrossfadeLeft(ctrl: AnimatorController) -> int64 { return ctrl.crossfade_left_ms; }
 pub fn AnimatorBlending(ctrl: AnimatorController) -> bool { return ctrl.crossfade_left_ms > 0; }
 pub fn AnimatorTime(st: AnimatorState) -> int64 { return st.time_ms; }
-pub fn AnimatorPose(st: AnimatorState) -> AnimPose { return st.pose; }
+// Owned snapshot for retention. Read st.pose directly during the frame.
+pub fn AnimatorPose(st: AnimatorState) -> AnimPose {
+    let copy=AnimPoseNew(st.pose.count);
+    PoseCopy(st.pose,copy);
+    return copy;
+}
 pub fn AnimatorStateName(ctrl: AnimatorController) -> string {
-    return MachineNodeAt(ctrl.machine, ctrl.current).name;
+    if (ctrl.current<0 || ctrl.current>=ctrl.machine.nodes.Len()) { return ""; }
+    return ctrl.machine.nodes.Get(ctrl.current as int32).name;
 }
 
 pub fn AnimatorStats(ctrl: AnimatorController, st: AnimatorState) -> string {
@@ -680,7 +863,7 @@ pub fn AnimatorStats(ctrl: AnimatorController, st: AnimatorState) -> string {
 pub fn AnimatorBlendLayers(controllers: List<AnimatorController>,
                            states: List<AnimatorState>,
                            scratch: AnimPose, out: AnimPose) -> int64 {
-    out.count = 0;
+    out.Clear();
     let n = controllers.Len();
     if (states.Len() < n) { return 0; }
     var total: int64 = 0;

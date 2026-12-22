@@ -1,6 +1,6 @@
 # 同步和增量验证
 
-在仓库根目录用 pwsh 7.7+。每轮开工运行一次 `dev`。它核验 GitHub 私有仓库、默认分支和两个 origin 地址，只快进 main，然后检查当前工作树相对 HEAD 的本地引擎改动。已是最新或本地领先时保留未提交文件。需要快进但工作区有改动、历史分叉或远端核验失败时停止。无需验证时用 `sync`。
+在仓库根目录用 pwsh 7.7+。每轮开工运行一次 `dev`。它核验 GitHub 公开仓库、默认分支和两个 origin 地址，只快进 main，然后检查当前工作树相对 HEAD 的本地引擎改动。已是最新或本地领先时保留未提交文件。需要快进但工作区有改动、历史分叉或远端核验失败时停止。无需验证时用 `sync`。
 
 ```powershell
 pwsh -NoProfile -File ./tools/be.ps1 dev
@@ -21,7 +21,7 @@ pwsh -NoProfile -File ./tools/be.ps1 unit tab_strip:drag_scroll docktree:group_m
 
 ## 提交和推送
 
-检查本次差异、验证相关改动并提交后，在用户已授权时运行 `pwsh -NoProfile -File ./tools/be.ps1 push`。要求工作区干净。再次核验远端并同步，只推本地已提交的 main 到远端 main，回读 GitHub 默认分支、私有状态和提交 SHA。若网络中断，先回读远端再决定是否重试。
+检查本次差异、验证相关改动并提交后，在用户已授权时运行 `pwsh -NoProfile -File ./tools/be.ps1 push`。要求工作区干净。再次核验远端并同步，只推本地已提交的 main 到远端 main，回读 GitHub 默认分支、公开状态和提交 SHA。若网络中断，先回读远端再决定是否重试。
 
 同步规则的离线测试见 `scripts/sync-main.test.ps1`。选例、依赖复制、基准图和空筛选的回归见 `scripts/test-focused.test.ps1`。
 

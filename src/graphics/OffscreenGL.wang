@@ -1,0 +1,190 @@
+// Private accelerated CGL compatibility context. No default framebuffer,
+// window, event pump, capture, or presentation. Bind an FBO before drawing.
+import os;
+@Version("1")
+
+pub fn AvailableOn(host:string)->bool{return host=="macos";}
+
+fn Cgl(name:string)->ptr {
+    return Ptr.Resolve("/System/Library/Frameworks/OpenGL.framework/OpenGL",name);
+}
+
+fn Objc(name:string)->ptr{return Ptr.Resolve("/usr/lib/libobjc.A.dylib",name);}
+fn Lookup(find:ptr,name:string)->ptr {
+    let c=Ptr.ToCstr(name);
+    let value=Ptr.CallPtr(find,c);
+    Ptr.Free(c);
+    return value;
+}
+fn Sel(name:string)->ptr{return Lookup(Objc("sel_registerName"),name);}
+
+fn Attributes(memory:ptr){
+    // kCGLPFAOpenGLProfile / Legacy, Accelerated, ColorSize=24, end.
+    Ptr.StoreI32(memory,99);Ptr.StoreI32(Ptr.Add(memory,4),0x1000);
+    Ptr.StoreI32(Ptr.Add(memory,8),73);Ptr.StoreI32(Ptr.Add(memory,12),8);
+    Ptr.StoreI32(Ptr.Add(memory,16),24);Ptr.StoreI32(Ptr.Add(memory,20),0);
+}
+
+pub class Context {
+    ok:bool;error:string;owner:ptr;
+    handle:ptr;previous:ptr;get:ptr;activate:ptr;destroy:ptr;
+    previousOwner:ptr;send:ptr;ns:ptr;currentSelector:ptr;
+
+    pub fn Current()->bool {
+        if(Ptr.IsNull(self.handle) || Ptr.CallPtr(self.get)!=self.handle){return false;}
+        return Ptr.IsNull(self.owner) || Ptr.CallPtr(self.send,self.ns,self.currentSelector)==self.owner;
+    }
+
+    fn RestoreGui()->bool {
+        if(Ptr.IsNull(self.previousOwner)){
+            Ptr.CallVoid(self.send,self.ns,Sel("clearCurrentContext"));
+        }else{
+            Ptr.CallVoid(self.send,self.previousOwner,Sel("makeCurrentContext"));
+        }
+        // The previous thread binding may have been CGL-only.
+        if(Ptr.CallPtr(self.get)!=self.previous && Ptr.CallI32(self.activate,self.previous)!=0){return false;}
+        if(Ptr.CallPtr(self.get)!=self.previous ||
+           Ptr.CallPtr(self.send,self.ns,self.currentSelector)!=self.previousOwner){return false;}
+        Ptr.CallVoid(self.send,self.owner,Sel("release"));
+        if(!Ptr.IsNull(self.previousOwner)){Ptr.CallVoid(self.send,self.previousOwner,Sel("release"));}
+        self.previousOwner=Ptr.Null();self.owner=Ptr.Null();
+        self.handle=Ptr.Null();self.previous=Ptr.Null();self.ok=false;
+        return true;
+    }
+
+    // Release children first. A mistaken close on another thread or below
+    // a nested scope must not displace that thread's current context.
+    pub fn Close()->bool {
+        if(Ptr.IsNull(self.handle)){return true;}
+        if(!self.Current()){self.error="not-current";return false;}
+        if(!Ptr.IsNull(self.owner)){
+            if(!self.RestoreGui()){self.error="restore";return false;}
+            self.error="";
+            return true;
+        }
+        if(Ptr.CallI32(self.activate,self.previous)!=0 || Ptr.CallPtr(self.get)!=self.previous){
+            self.error="restore";return false;
+        }
+        self.ok=false;
+        let status=Ptr.CallI32(self.destroy,self.handle);
+        self.handle=Ptr.Null();self.previous=Ptr.Null();
+        if(status!=0){self.error="destroy";return false;}
+        self.error="";
+        return true;
+    }
+
+    fn BindGui(){
+        let memory=Ptr.Alloc(24);
+        if(Ptr.IsNull(memory)){self.error="allocation";return;}
+        Attributes(memory);
+        let formatType=Lookup(Objc("objc_getClass"),"NSOpenGLPixelFormat");
+        let alloc=Sel("alloc");
+        let format=Ptr.CallPtr(self.send,Ptr.CallPtr(self.send,formatType,alloc),Sel("initWithAttributes:"),memory);
+        Ptr.Free(memory);
+        if(Ptr.IsNull(format)){self.error="pixel-format";return;}
+        let obj=Ptr.CallPtr(self.send,Ptr.CallPtr(self.send,self.ns,alloc),Sel("initWithFormat:shareContext:"),format,Ptr.Null());
+        Ptr.CallVoid(self.send,format,Sel("release"));
+        if(Ptr.IsNull(obj)){self.error="create";return;}
+        let handle=Ptr.CallPtr(self.send,obj,Sel("CGLContextObj"));
+        if(Ptr.IsNull(handle)){Ptr.CallVoid(self.send,obj,Sel("release"));self.error="create";return;}
+        self.owner=obj;
+        // NSOpenGLContext owns its CGLContextObj. Never CGLDestroyContext it.
+        self.handle=handle;
+        self.previous=Ptr.CallPtr(self.get);
+        self.currentSelector=Sel("currentContext");
+        self.previousOwner=Ptr.CallPtr(self.send,self.ns,self.currentSelector);
+        if(!Ptr.IsNull(self.previousOwner)){Ptr.CallPtr(self.send,self.previousOwner,Sel("retain"));}
+        Ptr.CallVoid(self.send,obj,Sel("makeCurrentContext"));
+        if(!self.Current()){
+            self.error="activate";
+            if(!self.RestoreGui()){self.error="restore";}
+            return;
+        }
+        self.ok=true;self.error="";
+    }
+
+    fn CreateGui(){
+        if(!AvailableOn(os.platform())){self.error="unavailable";return;}
+        let appkit=Ptr.Resolve("/System/Library/Frameworks/AppKit.framework/AppKit","NSApplicationMain");
+        self.send=Objc("objc_msgSend");
+        self.get=Cgl("CGLGetCurrentContext");
+        self.activate=Cgl("CGLSetCurrentContext");
+        let push=Objc("objc_autoreleasePoolPush");let pop=Objc("objc_autoreleasePoolPop");
+        let find=Objc("objc_getClass");
+        if(Ptr.IsNull(appkit) || Ptr.IsNull(self.get) || Ptr.IsNull(self.activate) || Ptr.IsNull(self.send) ||
+           Ptr.IsNull(push) || Ptr.IsNull(pop) || Ptr.IsNull(find) || Ptr.IsNull(Objc("sel_registerName"))){
+            self.error="system";return;
+        }
+        self.ns=Lookup(find,"NSOpenGLContext");
+        if(Ptr.IsNull(self.ns)){self.error="system";return;}
+        let pool=Ptr.CallPtr(push);
+        self.BindGui();
+        Ptr.CallVoid(pop,pool);
+    }
+
+    fn Create(){
+        if(!AvailableOn(os.platform())){self.error="unavailable";return;}
+        let choose=Cgl("CGLChoosePixelFormat");
+        let release=Cgl("CGLDestroyPixelFormat");
+        let create=Cgl("CGLCreateContext");
+        self.destroy=Cgl("CGLDestroyContext");
+        self.get=Cgl("CGLGetCurrentContext");
+        self.activate=Cgl("CGLSetCurrentContext");
+        if(Ptr.IsNull(choose) || Ptr.IsNull(release) || Ptr.IsNull(create) ||
+           Ptr.IsNull(self.destroy) || Ptr.IsNull(self.get) || Ptr.IsNull(self.activate)){
+            self.error="system";return;
+        }
+        let memory=Ptr.Alloc(48);
+        if(Ptr.IsNull(memory)){self.error="allocation";return;}
+        Attributes(memory);
+        let formatCell=Ptr.Add(memory,24);
+        let count=Ptr.Add(memory,32);
+        let contextCell=Ptr.Add(memory,40);
+        Ptr.StorePtr(formatCell,Ptr.Null());Ptr.StorePtr(contextCell,Ptr.Null());Ptr.StoreI32(count,0);
+        let chosen=Ptr.CallI32(choose,memory,formatCell,count);
+        let format=Ptr.LoadPtr(formatCell);
+        if(chosen!=0 || Ptr.IsNull(format) || Ptr.LoadI32(count)<1){
+            if(!Ptr.IsNull(format)){Ptr.CallI32(release,format);}
+            Ptr.Free(memory);self.error="pixel-format";return;
+        }
+        self.previous=Ptr.CallPtr(self.get);
+        let created=Ptr.CallI32(create,format,Ptr.Null(),contextCell);
+        let context=Ptr.LoadPtr(contextCell);
+        let dropped=Ptr.CallI32(release,format);
+        Ptr.Free(memory);
+        if(created!=0 || Ptr.IsNull(context) || dropped!=0){
+            if(!Ptr.IsNull(context)){Ptr.CallI32(self.destroy,context);}
+            self.error="create";return;
+        }
+        self.handle=context;
+        if(Ptr.CallI32(self.activate,context)!=0 || !self.Current()){
+            if(self.Current()){
+                if(!self.Close()){return;}
+            }else{
+                Ptr.CallI32(self.destroy,context);self.handle=Ptr.Null();
+            }
+            self.error="activate";return;
+        }
+        self.ok=true;self.error="";
+    }
+}
+
+pub fn Empty()->Context {
+    return new Context{ok:false,error:"closed",handle:Ptr.Null(),previous:Ptr.Null(),owner:Ptr.Null(),
+        previousOwner:Ptr.Null(),send:Ptr.Null(),ns:Ptr.Null(),currentSelector:Ptr.Null(),
+        get:Ptr.Null(),activate:Ptr.Null(),destroy:Ptr.Null()};
+}
+
+pub fn Open()->Context {
+    let context=Empty();
+    context.Create();
+    return context;
+}
+
+// NSOpenGLContext without NSApplication, window, view or drawable. The
+// returned owner is the exact context token used by wang-gui resources.
+pub fn OpenForGui()->Context {
+    let context=Empty();
+    context.CreateGui();
+    return context;
+}

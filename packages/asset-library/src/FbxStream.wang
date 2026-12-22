@@ -1,0 +1,259 @@
+// Desktop, trusted local assets only. The standard FsReadChunk API converts
+// invalid UTF-8 to replacement characters. Keep the Wang root and access
+// checks, then use binary stdio for 64-bit positioning and exact byte reads.
+import binary;
+import fs;
+import os;
+import utf8;
+import "Fbx.wang" as fbx;
+@Version("1")
+
+let MaxWindow:int64=536870912;
+let PageBytes:int64=65536;
+
+pub fn ValidWindow(size:int64,offset:int64,length:int64)->bool {
+    return size>=0 && size<=fbx.MaxStreamBytes && offset>=0 && length>0 &&
+        length<=MaxWindow && offset<=size-length;
+}
+
+pub class Entry {
+    ok:bool; error:string; name:string;
+    start:int64; end:int64; children:int64; terminator:bool;
+}
+
+pub class Directory {
+    ok:bool; error:string; entries:List<Entry>;
+
+    fn Reject(message:string) {
+        self.ok=false;
+        self.error=message;
+        self.entries.Clear();
+    }
+}
+
+// Only the header and name are needed. limit is the absolute parent end.
+pub fn Header(data:bytes,start:int64,limit:int64,version:int64)->Entry {
+    let e=new Entry{ok:false,error:"node header",name:"",start:start,end:0,children:0,terminator:false};
+    if (version!=7400 && (version<7500 || version>=8000)) { e.error="unsupported FBX version"; return e; }
+    var w:int32=4;
+    if (version>=7500) { w=8; }
+    let h=3*w+1;
+    if (start<27 || !ValidWindow(limit,start,h as int64) || data.Len()<h) { return e; }
+    if (w==8 && (data[7]>=128 || data[15]>=128 || data[23]>=128)) {
+        e.error="node field exceeds int64";
+        return e;
+    }
+    let end=binary.read_le(data,0,w);
+    let count=binary.read_le(data,w,w);
+    let length=binary.read_le(data,2*w,w);
+    let size=data[h-1] as int32;
+    if (end==0) {
+        if (count!=0 || length!=0 || size!=0) { e.error="terminator"; return e; }
+        e.terminator=true;
+        e.end=start+h;
+    } else {
+        let props=start+h+size;
+        if (end>limit || size==0 || data.Len()<h+size || end<props || length>end-props || count>length) {
+            e.error="node bounds"; return e;
+        }
+        let valid=utf8.validator();
+        if (!valid.feed_window(data,h,size) || !valid.finish()) { e.error="node name"; return e; }
+        e.name=Bytes.SnapshotUtf8Window(data,h,h+size);
+        e.end=end;
+        e.children=props+length;
+    }
+    e.ok=true;
+    e.error="";
+    return e;
+}
+
+fn Wide(text:string)->ptr {
+    let convert=Ptr.Resolve("kernel32.dll","MultiByteToWideChar");
+    if (Ptr.IsNull(convert)) { return Ptr.Null(); }
+    let source=Ptr.ToCstr(text);
+    let count=Ptr.CallI32(convert,65001,8,source,-1,Ptr.Null(),0);
+    if (count<=0 || count>32768) { Ptr.Free(source); return Ptr.Null(); }
+    let dest=Ptr.Alloc(count*2);
+    if (!Ptr.IsNull(dest) && Ptr.CallI32(convert,65001,8,source,-1,dest,count)!=count) {
+        Ptr.Free(dest); Ptr.Free(source); return Ptr.Null();
+    }
+    Ptr.Free(source);
+    return dest;
+}
+
+pub class File {
+    ok:bool; error:string; size:int64; version:int64;
+    handle:ptr; seek:ptr; read:ptr; closeFn:ptr;
+
+    pub fn Close() {
+        if (!Ptr.IsNull(self.handle)) {
+            Ptr.CallI32(self.closeFn,self.handle);
+            self.handle=Ptr.Null();
+        }
+        self.ok=false;
+        if (self.error=="") { self.error="file closed"; }
+    }
+
+    fn Reject(message:string) {
+        self.error=message;
+        self.Close();
+    }
+
+    // Fail closed on any out-of-window, seek or short-read error.
+    pub fn Window(offset:int64,length:int64)->bytes {
+        if (!self.ok) { return Bytes.New(0); }
+        if (!ValidWindow(self.size,offset,length)) {
+            self.Reject("file window bounds"); return Bytes.New(0);
+        }
+        if (Ptr.CallI32(self.seek,self.handle,offset,0)!=0) {
+            self.Reject("file seek"); return Bytes.New(0);
+        }
+        var chunk=PageBytes;
+        if (length<chunk) { chunk=length; }
+        let scratch=Ptr.Alloc(chunk);
+        if (Ptr.IsNull(scratch)) { self.Reject("file buffer"); return Bytes.New(0); }
+        let data=Bytes.New(length as int32);
+        var done:int64=0;
+        while (done<length) {
+            if (length-done<chunk) { chunk=length-done; }
+            if (Ptr.CallI64(self.read,scratch,1,chunk,self.handle)!=chunk) {
+                Ptr.Free(scratch); self.Reject("file short read"); return Bytes.New(0);
+            }
+            var i:int64=0;
+            while (i<chunk) {
+                let index=done+i;
+                data[index as int32]=Ptr.LoadU8(Ptr.Add(scratch,i)) as int32;
+                i+=1;
+            }
+            done+=chunk;
+        }
+        Ptr.Free(scratch);
+        return data;
+    }
+
+    // Directory scans keep one bounded page and jump to each sibling.
+    // Skipped data is validated only when explicitly decoded.
+    fn Scan(start:int64,limit:int64,root:bool)->Directory {
+        let d=new Directory{ok:false,error:"directory bounds",entries:List.New()};
+        if (!self.ok) { d.error=self.error; return d; }
+        if (start<27 || limit>self.size || start>limit) { return d; }
+        if (!root && start==limit) { d.ok=true; d.error=""; return d; }
+        var pos=start;
+        var page=Bytes.New(0);
+        var base:int64=0;
+        while (pos<limit) {
+            var need=limit-pos;
+            if (need>280) { need=280; }
+            if (pos+need>base+page.Len()) {
+                base=pos;
+                var length=limit-pos;
+                if (length>PageBytes) { length=PageBytes; }
+                page=self.Window(base,length);
+                if (!self.ok) { d.Reject(self.error); return d; }
+            }
+            let first=pos-base;
+            let last=first+need;
+            let e=Header(page.Slice(first as int32,last as int32),pos,limit,self.version);
+            if (!e.ok) { d.Reject(e.error); return d; }
+            if (e.terminator) {
+                if (!root && e.end!=limit) { d.Reject("terminator"); return d; }
+                d.ok=true; d.error="";
+                return d;
+            }
+            if (d.entries.Len()>=2097152) { d.Reject("directory entry limit 2097152"); return d; }
+            pos=e.end;
+            d.entries.Push(e);
+        }
+        d.Reject("missing terminator");
+        return d;
+    }
+
+    pub fn Roots()->Directory { return self.Scan(27,self.size,true); }
+
+    pub fn Children(e:Entry)->Directory {
+        if (!e.ok || e.terminator || e.children<=e.start) {
+            return new Directory{ok:false,error:"invalid entry",entries:List.New()};
+        }
+        return self.Scan(e.children,e.end,false);
+    }
+
+    pub fn Decode(e:Entry)->fbx.Document {
+        if (!self.ok) { return new fbx.Document{ok:false,error:self.error,nodes:List.New()}; }
+        if (!e.ok || e.terminator || e.start<27 || e.end>self.size || e.end<=e.start || e.end-e.start>MaxWindow) {
+            return new fbx.Document{ok:false,error:"section bounds or >512 MiB",nodes:List.New()};
+        }
+        let data=self.Window(e.start,e.end-e.start);
+        if (!self.ok) { return new fbx.Document{ok:false,error:self.error,nodes:List.New()}; }
+        return fbx.ReadSection(data,e.start,self.version);
+    }
+}
+
+// Require canonical, relative resource keys. Never open embedded FBX paths.
+pub fn Open(path:string)->File {
+    let file=new File{ok:false,error:"expected local resource path",size:0,version:0,
+        handle:Ptr.Null(),seek:Ptr.Null(),read:Ptr.Null(),closeFn:Ptr.Null()};
+    let key=fs.virtual_path(path);
+    if (!key.ok || key.value!=path || path==".") { return file; }
+    let root=Sys.FsRoot();
+    if (!Json.AsBool(Json.Get(root,"ok"))) { file.error="file root"; return file; }
+    let parts=path.Split("/");
+    var i:int32=0;
+    var name="";
+    while (i<parts.Len()) {
+        if (i>0) { name+="/"; }
+        name+=parts.Get(i);
+        let stat=Sys.FsStat(name,false);
+        if (!Json.AsBool(Json.Get(stat,"ok"))) { file.error="file access"; return file; }
+        let meta=Json.Get(stat,"value");
+        if (Json.AsBool(Json.Get(meta,"is_symlink"))) { file.error="linked path"; return file; }
+        i+=1;
+        if (i==parts.Len()) {
+            if (!Json.AsBool(Json.Get(meta,"is_file"))) { file.error="not a regular file"; return file; }
+            file.size=Json.AsI64(Json.Get(meta,"size"));
+        } else if (!Json.AsBool(Json.Get(meta,"is_dir"))) { file.error="invalid directory"; return file; }
+    }
+    if (file.size>fbx.MaxStreamBytes) { file.error="file byte limit 107374182400"; return file; }
+    if (file.size<40) { file.error="FBX header"; return file; }
+    let host=os.platform();
+    var lib="libc.so.6";
+    var openName="fopen";
+    var seekName="fseeko";
+    if (host=="macos") { lib="/usr/lib/libSystem.B.dylib"; }
+    else if (host=="windows") { lib="ucrtbase.dll"; openName="_wfopen"; seekName="_fseeki64"; }
+    else if (host!="linux") { file.error="desktop binary file IO unavailable"; return file; }
+    let openFn=Ptr.Resolve(lib,openName);
+    file.seek=Ptr.Resolve(lib,seekName);
+    file.read=Ptr.Resolve(lib,"fread");
+    file.closeFn=Ptr.Resolve(lib,"fclose");
+    if (Ptr.IsNull(openFn) || Ptr.IsNull(file.seek) || Ptr.IsNull(file.read) || Ptr.IsNull(file.closeFn)) {
+        file.error="desktop binary file IO unavailable"; return file;
+    }
+    let full=Json.AsString(Json.Get(root,"value"))+"/"+path;
+    if (host=="windows") {
+        let wide=Wide(full.Replace("/","\\"));
+        let mode=Wide("rb");
+        if (!Ptr.IsNull(wide) && !Ptr.IsNull(mode)) { file.handle=Ptr.CallPtr(openFn,wide,mode); }
+        if (!Ptr.IsNull(wide)) { Ptr.Free(wide); }
+        if (!Ptr.IsNull(mode)) { Ptr.Free(mode); }
+    } else {
+        let native=Ptr.ToCstr(full);
+        let mode=Ptr.ToCstr("rb");
+        file.handle=Ptr.CallPtr(openFn,native,mode);
+        Ptr.Free(native); Ptr.Free(mode);
+    }
+    if (Ptr.IsNull(file.handle)) { file.error="file open"; return file; }
+    file.ok=true; file.error="";
+    let prefix=file.Window(0,27);
+    if (!file.ok) { return file; }
+    let magic=Crypto.HexDecodeBytes("4b617964617261204642582042696e6172792020001a00");
+    i=0;
+    while (i<23) {
+        if (magic[i]!=prefix[i]) { file.Reject("FBX header"); return file; }
+        i+=1;
+    }
+    file.version=binary.read_le(prefix,23,4);
+    if (file.version!=7400 && (file.version<7500 || file.version>=8000)) {
+        file.Reject("unsupported FBX version");
+    }
+    return file;
+}

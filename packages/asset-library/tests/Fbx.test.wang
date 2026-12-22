@@ -1,0 +1,132 @@
+import "../src/Fbx.wang" as fbx;
+import "../src/Gzip.wang" as zip;
+import binary;
+import binary_float;
+import checksum;
+
+@Version("1")
+
+// Parent [27,178) has three scalar properties, two leaf children, and
+// a 13-byte terminator. The virtual root ends with a second terminator.
+fn Fixture()->bytes {
+    let b=Bytes.New(191);
+    let header=Crypto.HexDecodeBytes("4b617964617261204642582042696e6172792020001a00e81c0000");
+    binary.copy(b,0,header,0,27);
+    b[27]=178; b[31]=3; b[35]=26; b[39]=3;
+    binary.copy(b,40,"Obj".AsBytes(),0,3);
+    b[43]=76;
+    binary.write_signed_le(b,44,8,9007199254740995);
+    b[52]=83; b[53]=7;
+    binary.copy(b,57,"Hip".AsBytes(),0,3);
+    b[61]=1; b[62]=88; b[63]=88;
+    b[64]=70;
+    binary_float.write_float32_le(b,65,-1.25);
+
+    // A zlib stored block with three signed int32 values.
+    b[69]=121; b[73]=1; b[77]=36; b[81]=3;
+    binary.copy(b,82,"Vec".AsBytes(),0,3);
+    b[85]=105; b[86]=3; b[90]=1; b[94]=23;
+    b[98]=120; b[99]=1; b[100]=1; b[101]=12; b[103]=243; b[104]=255;
+    let raw=Crypto.HexDecodeBytes("01000000feffffff03000000");
+    binary.copy(b,105,raw,0,12);
+    binary.write_be(b,117,4,checksum.adler32(raw));
+
+    b[121]=165; b[125]=1; b[129]=29; b[133]=2;
+    binary.copy(b,134,"XX".AsBytes(),0,2);
+    b[136]=100; b[137]=2; b[145]=16;
+    binary_float.write_float64_le(b,149,123.5);
+    binary_float.write_float64_le(b,157,-3.125);
+    return b;
+}
+
+@Test
+fn NodeHierarchyAndTypedData() {
+    let d=fbx.Read(Fixture());
+    Assert(d.ok && d.nodes.Len()==4);
+    let parent=fbx.Child(d,0,"Obj");
+    AssertEq(parent,1);
+    AssertEq(fbx.Child(d,0,"Vec"),-1);
+    AssertEq(fbx.Child(d,-1,"XX"),-1);
+    let props=d.nodes.Get(parent).props;
+    AssertEq(props.Get(0).i,9007199254740995);
+    AssertEq(props.Get(1).s,"Hip");
+    AssertEq(props.Get(2).f,-1.25);
+    let child=fbx.Child(d,parent,"Vec");
+    let indices=fbx.Integers(d,child);
+    Assert(indices.Len()==3 && indices.Get(0)==1 && indices.Get(1)==-2 && indices.Get(2)==3);
+    AssertEq(fbx.Numbers(d,child).Get(1),-2.0);
+    let values=fbx.Numbers(d,fbx.Child(d,parent,"XX"));
+    Assert(values.Len()==2 && values.Get(0)==123.5 && values.Get(1)==-3.125);
+    AssertEq(fbx.Integers(d,parent).Len(),0);
+    AssertEq(fbx.Numbers(d,99).Len(),0);
+}
+
+fn Reject(b:bytes,reason:string) {
+    let d=fbx.Read(b);
+    Assert(!d.ok && d.nodes.Len()==0);
+    AssertEq(d.error,reason);
+}
+
+@Test
+fn InvalidOffsetsNeverPublishPartialTrees() {
+    let b=Fixture();
+    b[23]=0; Reject(b,"expected FBX 7400"); b[23]=232;
+    b[69]=179; Reject(b,"node bounds"); b[69]=121;
+    b[35]=25; Reject(b,"scalar bounds"); b[35]=26;
+    b[31]=2; Reject(b,"property length"); b[31]=3;
+    b[165+8]=1; Reject(b,"terminator"); b[165+8]=0;
+    b[27]=165; Reject(b,"missing terminator"); b[27]=178;
+    Reject(b.Slice(0,190),"node header");
+}
+
+@Test
+fn ArrayLimitsAndIntegrity() {
+    let b=Fixture();
+    b[120]=1; Reject(b,"array adler_mismatch");
+    b[90]=2; Reject(b,"array encoding");
+    b[94]=24; Reject(b,"array bounds");
+    binary.write_le(b,86,4,4294967295);
+    Reject(b,"array element limit 33554432");
+    let window=Fixture();
+    binary.write_le(window,94,4,134217729);
+    Reject(window,"compressed array byte limit 134217728");
+    // Limit checks must precede allocation, preserving the bounds error
+    // for the largest allowed array with a truncated payload.
+    let large=Fixture();
+    binary.write_le(large,137,4,33554432);
+    Reject(large,"array length");
+    binary.write_le(large,137,4,33554433);
+    Reject(large,"array element limit 33554432");
+    let raw=Fixture();
+    raw[137]=3; Reject(raw,"array length");
+    raw[99]=0; Reject(raw,"array zlib_header");
+    Assert(!zip.DecodeZlib(raw,-1,23,12).ok);
+    Assert(!zip.DecodeZlib(raw,98,2147483647,12).ok);
+}
+
+@Test
+fn SelectiveMeshReadSkipsOnlyUnneededObjects() {
+    // Turn the fixture parent into Objects and its first child into Pose.
+    let source=Fixture();
+    let b=Bytes.New(196);
+    binary.copy(b,0,source,0,40);
+    b[27]=183; b[39]=7;
+    binary.copy(b,40,"Objects".AsBytes(),0,7);
+    binary.copy(b,47,source,43,39);
+    b[73]=126; b[85]=4;
+    binary.copy(b,86,"Pose".AsBytes(),0,4);
+    binary.copy(b,90,source,85,106);
+    b[126]=170;
+    let full=fbx.Read(b);
+    Assert(full.ok && full.nodes.Len()==4);
+    let view=fbx.ReadMesh(b);
+    Assert(view.ok && view.nodes.Len()==3);
+    AssertEq(fbx.Child(view,1,"Pose"),-1);
+    AssertEq(fbx.Numbers(view,fbx.Child(view,1,"XX")).Get(1),-3.125);
+    b[73]=184;
+    AssertEq(fbx.ReadMesh(b).error,"node bounds");
+    let damaged=Fixture();
+    damaged[120]=1;
+    AssertEq(fbx.ReadMesh(damaged).error,"array adler_mismatch");
+    AssertEq(fbx.Read(damaged).error,"array adler_mismatch");
+}

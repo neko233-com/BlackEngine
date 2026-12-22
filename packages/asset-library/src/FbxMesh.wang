@@ -1,0 +1,308 @@
+// FBX polygon meshes in geometry-local space. Keep the original control
+// point of every emitted corner so UV seams do not split skin weights.
+import "Fbx.wang" as fbx;
+@Version("1")
+
+fn Text(doc: fbx.Document, index: int32, property: int32) -> string {
+    if (index<0 || property>=doc.nodes.Get(index).props.Len()) { return ""; }
+    return doc.nodes.Get(index).props.Get(property).s;
+}
+
+fn Value(doc: fbx.Document, index: int32, name: string) -> string {
+    return Text(doc,fbx.Child(doc,index,name),0);
+}
+
+// Source paths often point to the author's workstation. Return only the
+// original filename including extension. No filesystem resolution here.
+fn Filename(doc: fbx.Document, node: int32) -> string {
+    var name=Value(doc,node,"RelativeFilename");
+    if (name=="") { name=Value(doc,node,"RelativeFileName"); }
+    if (name=="") { name=Value(doc,node,"FileName"); }
+    if (name=="") { name=Value(doc,node,"Filename"); }
+    if (name=="") { return ""; }
+    let parts=name.Replace("\\","/").Split("/");
+    let leaf=parts.Get(parts.Len()-1);
+    if (leaf=="." || leaf==".." || leaf.Contains(":")) { return ""; }
+    return leaf;
+}
+
+class Slots {
+    materials: List<int32>;
+}
+
+// Material slots are model connections in file order, not object order.
+class Links {
+    objects: Map<int64,int64>;
+    owner: Map<int64,int64>;
+    models: Map<int64,int64>;
+    slots: List<Slots>;
+    diffuse: Map<int64,int64>;
+    videos: Map<int64,int64>;
+
+    fn Build(doc: fbx.Document, objects: int32) -> string {
+        let ids=doc.nodes.Get(objects).children;
+        var i: int32=0;
+        while (i<ids.Len()) {
+            let index=ids.Get(i);
+            let node=doc.nodes.Get(index);
+            if (node.name=="Geometry" || node.name=="Model" || node.name=="Material" ||
+                node.name=="Video" || node.name=="Texture") {
+                if (node.props.Len()<1) { return "object without ID"; }
+                let id=node.props.Get(0).i;
+                if (self.objects.Has(id)) { return "duplicate object ID "+ToString(id); }
+                self.objects.Set(id,index as int64);
+            }
+            i+=1;
+        }
+        let connections=fbx.Child(doc,0,"Connections");
+        if (connections<0) { return ""; }
+        let edges=doc.nodes.Get(connections).children;
+        i=0;
+        while (i<edges.Len()) {
+            let node=doc.nodes.Get(edges.Get(i));
+            i+=1;
+            if (node.name!="C") { continue; }
+            if (node.props.Len()<3) { return "incomplete connection"; }
+            let kind=node.props.Get(0).s;
+            let src=node.props.Get(1).i;
+            let dst=node.props.Get(2).i;
+            if (!self.objects.Has(src) || !self.objects.Has(dst)) { continue; }
+            let index=self.objects.Get(src);
+            let from=doc.nodes.Get(index as int32).name;
+            let to=doc.nodes.Get(self.objects.Get(dst) as int32).name;
+            if (from=="Geometry" && to=="Model" && kind=="OO") {
+                if (self.owner.Has(src)) { return "instanced geometry "+ToString(src); }
+                self.owner.Set(src,dst);
+            } else if (from=="Material" && to=="Model" && kind=="OO") {
+                if (!self.models.Has(dst)) {
+                    self.models.Set(dst,self.slots.Len() as int64);
+                    self.slots.Push(new Slots {materials:List.New()});
+                }
+                self.slots.Get(self.models.Get(dst) as int32).materials.Push(index as int32);
+            } else if (from=="Texture" && to=="Material") {
+                if (kind=="OP" && node.props.Len()>=4) {
+                    let channel=node.props.Get(3).s;
+                    if (channel=="DiffuseColor" || channel=="Maya|DiffuseTexture" ||
+                        channel=="Diffuse" || channel=="BaseColor" || channel=="Base Color") {
+                        self.diffuse.Set(dst,index);
+                    }
+                } else if (kind=="OO" && !self.diffuse.Has(dst)) { self.diffuse.Set(dst,index); }
+            } else if (from=="Video" && to=="Texture" && kind=="OO") {
+                self.videos.Set(dst,index);
+            }
+        }
+        return "";
+    }
+
+    fn Material(geometry: int64, slot: int64) -> int32 {
+        if (!self.owner.Has(geometry)) { return -1; }
+        let model=self.owner.Get(geometry);
+        if (!self.models.Has(model)) { return -1; }
+        let list=self.slots.Get(self.models.Get(model) as int32).materials;
+        if (slot<0 || slot>=list.Len()) { return -1; }
+        return list.Get(slot as int32);
+    }
+
+    fn Texture(doc: fbx.Document, material: int32) -> string {
+        if (material<0) { return ""; }
+        let id=doc.nodes.Get(material).props.Get(0).i;
+        if (!self.diffuse.Has(id)) { return ""; }
+        let index=self.diffuse.Get(id) as int32;
+        let file=Filename(doc,index);
+        if (file!="") { return file; }
+        let texture=doc.nodes.Get(index).props.Get(0).i;
+        if (!self.videos.Has(texture)) { return ""; }
+        return Filename(doc,self.videos.Get(texture) as int32);
+    }
+}
+
+class Attribute {
+    mapping: string;
+    reference: string;
+    values: List<float64>;
+    indices: List<int64>;
+    width: int32;
+
+    fn Offset(point: int32, corner: int32, polygon: int32) -> int32 {
+        var at: int32=0;
+        if (self.mapping=="ByPolygonVertex") { at=corner; }
+        else if (self.mapping=="ByVertice" || self.mapping=="ByVertex" || self.mapping=="ByControlPoint") { at=point; }
+        else if (self.mapping=="ByPolygon") { at=polygon; }
+        else if (self.mapping!="AllSame") { return -1; }
+        var index=at as int64;
+        if (self.reference=="IndexToDirect" || self.reference=="Index") {
+            if (at>=self.indices.Len()) { return -1; }
+            index=self.indices.Get(at);
+        } else if (self.reference!="Direct") { return -1; }
+        if (index<0 || index>=self.values.Len()/self.width) { return -1; }
+        return (index as int32)*self.width;
+    }
+}
+
+// Prefer layer 0 even if an exporter writes a lightmap channel first.
+fn Layer(doc: fbx.Document, mesh: int32, name: string) -> int32 {
+    let children=doc.nodes.Get(mesh).children;
+    var i: int32=0;
+    while (i<children.Len()) {
+        let id=children.Get(i);
+        let n=doc.nodes.Get(id);
+        if (n.name==name && (n.props.Len()==0 || n.props.Get(0).i==0)) { return id; }
+        i+=1;
+    }
+    return -1;
+}
+
+fn Channel(doc: fbx.Document, layer: int32, field: string, width: int32) -> Attribute {
+    var index=fbx.Child(doc,layer,field+"Index");
+    if (index<0 && field=="Normals") { index=fbx.Child(doc,layer,"NormalIndex"); }
+    return new Attribute {
+        mapping:Value(doc,layer,"MappingInformationType"),
+        reference:Value(doc,layer,"ReferenceInformationType"),
+        values:fbx.Numbers(doc,fbx.Child(doc,layer,field)),
+        indices:fbx.Integers(doc,index),width:width
+    };
+}
+
+class Source {
+    xyz: List<float64>;
+    faces: List<int64>;
+    normal: Attribute;
+    tex: Attribute;
+}
+
+fn Finite(x: float64) -> bool { return x-x==0.0; }
+
+pub class Part {
+    geometry: int64;
+    material: string;
+    texture: string;
+    points: List<int32>;
+    positions: List<float64>;
+    normals: List<float64>;
+    uv: List<float64>;
+
+    fn Emit(src: Source, corner: int32, polygon: int32) -> string {
+        let raw=src.faces.Get(corner);
+        let count=src.xyz.Len()/3;
+        if (raw>=count || raw<0-count) { return "control point out of range"; }
+        var point=raw as int32;
+        if (point<0) { point= -1-point; }
+        let normal=src.normal.Offset(point,corner,polygon);
+        if (normal<0) { return "invalid normal mapping or index"; }
+        let tex=src.tex.Offset(point,corner,polygon);
+        if (tex<0) { return "invalid UV mapping or index"; }
+        self.points.Push(point);
+        var j: int32=0;
+        while (j<3) {
+            let value=src.xyz.Get(point*3+j);
+            let direction=src.normal.values.Get(normal+j);
+            if (!Finite(value) || !Finite(direction)) { return "non-finite vertex or normal"; }
+            self.positions.Push(value);
+            self.normals.Push(direction);
+            if (j<2) {
+                let coord=src.tex.values.Get(tex+j);
+                if (!Finite(coord)) { return "non-finite UV"; }
+                self.uv.Push(coord);
+            }
+            j+=1;
+        }
+        return "";
+    }
+}
+
+pub class Mesh {
+    ok: bool;
+    error: string;
+    parts: List<Part>;
+
+    fn Geometry(doc: fbx.Document, links: Links, index: int32, remaining: int32) -> string {
+        let id=doc.nodes.Get(index).props.Get(0).i;
+        let src=new Source {
+            xyz:fbx.Numbers(doc,fbx.Child(doc,index,"Vertices")),
+            faces:fbx.Integers(doc,fbx.Child(doc,index,"PolygonVertexIndex")),
+            normal:Channel(doc,Layer(doc,index,"LayerElementNormal"),"Normals",3),
+            tex:Channel(doc,Layer(doc,index,"LayerElementUV"),"UV",2)
+        };
+        if (src.xyz.Len()<9 || src.xyz.Len()%3!=0) { return "invalid control points"; }
+        if (src.normal.values.Len()==0 || src.normal.values.Len()%3!=0) { return "invalid normal layer"; }
+        if (src.tex.values.Len()==0 || src.tex.values.Len()%2!=0) { return "invalid UV layer"; }
+        let layer=Layer(doc,index,"LayerElementMaterial");
+        let mode=Value(doc,layer,"MappingInformationType");
+        let slots=fbx.Integers(doc,fbx.Child(doc,layer,"Materials"));
+        if (layer>=0 && mode!="AllSame" && mode!="ByPolygon") { return "unsupported material mapping"; }
+        let groups: Map<int64,int64> = Map.New();
+        var first: int32=0;
+        var polygon: int32=0;
+        var i: int32=0;
+        var budget=remaining;
+        while (i<src.faces.Len()) {
+            if (src.faces.Get(i)<0) {
+                if (i-first<2) { return "polygon has fewer than three corners"; }
+                var slot: int64=0;
+                if (layer>=0) {
+                    var which: int32=0;
+                    if (mode=="ByPolygon") { which=polygon; }
+                    if (which>=slots.Len()) { return "missing material slot"; }
+                    slot=slots.Get(which);
+                }
+                if (!groups.Has(slot)) {
+                    let mat=links.Material(id,slot);
+                    if (mat<0 && layer>=0) { return "unresolved material slot "+ToString(slot); }
+                    groups.Set(slot,self.parts.Len() as int64);
+                    self.parts.Push(new Part {geometry:id,material:Text(doc,mat,1),texture:links.Texture(doc,mat),
+                        points:List.New(),positions:List.New(),normals:List.New(),uv:List.New()});
+                }
+                let part=self.parts.Get(groups.Get(slot) as int32);
+                // A fan preserves the source winding and polygon-vertex indices.
+                var j=first+1;
+                while (j<i) {
+                    if (budget<3) { return "expanded vertex limit"; }
+                    budget-=3;
+                    var issue=part.Emit(src,first,polygon);
+                    if (issue=="") { issue=part.Emit(src,j,polygon); }
+                    if (issue=="") { issue=part.Emit(src,j+1,polygon); }
+                    if (issue!="") { return issue; }
+                    j+=1;
+                }
+                first=i+1;
+                polygon+=1;
+            }
+            i+=1;
+        }
+        if (first!=i || polygon==0) { return "missing polygon terminator"; }
+        return "";
+    }
+}
+
+fn Fail(reason: string) -> Mesh {
+    return new Mesh {ok:false,error:"FBX mesh: "+reason,parts:List.New()};
+}
+
+pub fn Read(model: fbx.Document) -> Mesh {
+    if (!model.ok) { return Fail(model.error); }
+    let objects=fbx.Child(model,0,"Objects");
+    if (objects<0) { return Fail("missing Objects"); }
+    let links=new Links {objects:Map.New(),owner:Map.New(),models:Map.New(),
+        slots:List.New(),diffuse:Map.New(),videos:Map.New()};
+    let issue=links.Build(model,objects);
+    if (issue!="") { return Fail(issue); }
+    let result=new Mesh {ok:true,error:"",parts:List.New()};
+    let nodes=model.nodes.Get(objects).children;
+    var remaining: int32=3000000;
+    var i: int32=0;
+    while (i<nodes.Len()) {
+        let index=nodes.Get(i);
+        i+=1;
+        if (model.nodes.Get(index).name!="Geometry" || Text(model,index,2)!="Mesh") { continue; }
+        let start=result.parts.Len();
+        let error=result.Geometry(model,links,index,remaining);
+        if (error!="") { return Fail(ToString(model.nodes.Get(index).props.Get(0).i)+" "+error); }
+        var j=start;
+        while (j<result.parts.Len()) {
+            remaining-=result.parts.Get(j).points.Len();
+            j+=1;
+        }
+    }
+    if (result.parts.Len()==0) { return Fail("no polygon mesh"); }
+    return result;
+}

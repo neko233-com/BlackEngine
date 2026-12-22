@@ -1,0 +1,115 @@
+// AppKit host only. Rasterize the window's actual CoreText face into a
+// single transparent RGBA atlas. No temporary files or installed fonts.
+import gui;
+@Version("1")
+
+fn CF(name: string) -> ptr {
+    return Ptr.Resolve("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",name);
+}
+
+fn CT(name: string) -> ptr {
+    return Ptr.Resolve("/System/Library/Frameworks/CoreText.framework/CoreText",name);
+}
+
+fn CG(name: string) -> ptr {
+    return Ptr.Resolve("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",name);
+}
+
+fn GL(name: string) -> ptr {
+    let address = gui.gl_proc(name);
+    if (Ptr.IsNull(address)) { Panic("Orbit HUD: missing OpenGL function " + name); }
+    return address;
+}
+
+pub class Sheet {
+    width: int64;
+    height: int64;
+    lineHeight: int64;
+    density: int64;
+    bits: ptr;
+    context: ptr;
+    attributes: ptr;
+
+    pub fn Paint(row: int64, text: string, rgb: int64) {
+        let top = row*self.lineHeight;
+        Assert(row>=0 && top+self.lineHeight<=self.height);
+        let bytes = Ptr.ToCstr(text);
+        let stringRef = Ptr.CallPtr(CF("CFStringCreateWithCString"),0,bytes,134217984);
+        Ptr.Free(bytes);
+        let attributed = Ptr.CallPtr(CF("CFAttributedStringCreate"),0,stringRef,self.attributes);
+        let line = Ptr.CallPtr(CT("CTLineCreateWithAttributedString"),attributed);
+        let asc = Ptr.Alloc(16);
+        let desc = Ptr.Add(asc,8);
+        let width = Ptr.CallF64(CT("CTLineGetTypographicBounds"),line,asc,desc,0);
+        let baseline = (self.height-top-self.lineHeight) as float64;
+        let y = baseline + ((self.lineHeight as float64)-Ptr.LoadF64(asc)+Ptr.LoadF64(desc))/2.0;
+        Ptr.Free(asc);
+        let left = (4*self.density) as float64;
+        if (width+left>(self.width as float64)) { Panic("Orbit HUD: label exceeds atlas row " + text); }
+        Ptr.CallVoid(CG("CGContextSetTextPosition"),self.context,left,y);
+        Ptr.CallVoid(CT("CTLineDraw"),line,self.context);
+        let release = CF("CFRelease");
+        Ptr.CallVoid(release,line);
+        Ptr.CallVoid(release,attributed);
+        Ptr.CallVoid(release,stringRef);
+
+        // GUI regions use straight alpha. Keep the coverage, tint even the
+        // transparent texels to avoid dark fringes at fractional scales.
+        let color = rgb/65536 + (rgb/256%256)*256 + (rgb%256)*65536;
+        var i = top*self.width;
+        let end = i+self.width*self.lineHeight;
+        var covered: int64 = 0;
+        while (i<end) {
+            let p = Ptr.Add(self.bits,4*i);
+            let alpha = Ptr.LoadU8(Ptr.Add(p,3));
+            covered += alpha;
+            Ptr.StoreI32(p,color+alpha*16777216);
+            i += 1;
+        }
+        if (covered==0) { Panic("Orbit HUD: empty CoreText row " + text); }
+    }
+
+    pub fn Upload() -> int64 {
+        let scratch = Ptr.Alloc(4);
+        Ptr.CallVoid(GL("glGenTextures"),1,scratch);
+        let id = Ptr.LoadI32(scratch);
+        if (id==0) { Panic("Orbit HUD: no texture name"); }
+        Ptr.CallVoid(GL("glPushAttrib"),0x40000);
+        Ptr.CallVoid(GL("glBindTexture"),3553,id);
+        Ptr.CallVoid(GL("glTexImage2D"),3553,0,6408,self.width,self.height,0,6408,5121,self.bits);
+        Ptr.CallVoid(GL("glGetTexLevelParameteriv"),3553,0,4096,scratch);
+        let uploaded = Ptr.LoadI32(scratch);
+        Ptr.CallVoid(GL("glPopAttrib"));
+        Ptr.Free(scratch);
+        Ptr.CallVoid(CF("CFRelease"),self.attributes);
+        Ptr.CallVoid(CG("CGContextRelease"),self.context);
+        Ptr.Free(self.bits);
+        if (uploaded!=self.width) { Panic("Orbit HUD: failed to allocate label atlas"); }
+        return id;
+    }
+}
+
+pub fn New(font: ptr, density: int64, rows: int64) -> Sheet {
+    if (Ptr.IsNull(font)) { Panic("Orbit HUD: AppKit window has no CoreText font"); }
+    if (density<2 || density>8) { Panic("Orbit HUD: unsupported label density " + ToString(density)); }
+    let width = 128*density;
+    let height = 24*density*rows;
+    let bits = Ptr.Alloc(width*height*4);
+    let cs = Ptr.CallPtr(CG("CGColorSpaceCreateDeviceRGB"));
+    let ctx = Ptr.CallPtr(CG("CGBitmapContextCreate"),bits,width,height,8,width*4,cs,1);
+    Ptr.CallVoid(CG("CGColorSpaceRelease"),cs);
+    if (Ptr.IsNull(ctx)) { Panic("Orbit HUD: cannot create label atlas"); }
+    Ptr.CallVoid(CG("CGContextClearRect"),ctx,0.0,0.0,width as float64,height as float64);
+    let size = Ptr.CallF64(CT("CTFontGetSize"),font)*(density as float64);
+    let face = Ptr.CallPtr(CT("CTFontCreateCopyWithAttributes"),font,size,0,0);
+    if (Ptr.IsNull(face)) { Panic("Orbit HUD: cannot scale window font"); }
+    let keys = Ptr.Alloc(16);
+    let values = Ptr.Add(keys,8);
+    Ptr.StorePtr(keys,Ptr.LoadPtr(CT("kCTFontAttributeName")));
+    Ptr.StorePtr(values,face);
+    let attrs = Ptr.CallPtr(CF("CFDictionaryCreate"),0,keys,values,1,0,CF("kCFTypeDictionaryValueCallBacks"));
+    Ptr.Free(keys);
+    Ptr.CallVoid(CF("CFRelease"),face);
+    return new Sheet {width:width,height:height,lineHeight:24*density,density:density,
+                      bits:bits,context:ctx,attributes:attrs};
+}

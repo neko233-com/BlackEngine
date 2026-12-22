@@ -1,0 +1,183 @@
+import "../src/Fbx.wang" as fbx;
+import "../src/FbxRig.wang" as skin;
+import binary;
+import binary_float;
+@Version("1")
+
+// Tiny in-memory object graph. Model and clip use different object IDs.
+class Fixture {
+    doc: fbx.Document;
+
+    fn Node(parent: int32,name: string) -> int32 {
+        let n=self.doc.nodes.Len();
+        self.doc.nodes.Push(new fbx.Node {name:name,children:List.New(),props:List.New()});
+        if (parent>=0) { self.doc.nodes.Get(parent).children.Push(n); }
+        return n;
+    }
+
+    fn Value(n: int32,s: string,i: int64) {
+        self.doc.nodes.Get(n).props.Push(new fbx.Prop {
+            kind:76,s:s,i:i,f:i as float64,count:0,raw:Bytes.New(0)
+        });
+    }
+
+    fn Object(name: string,id: int64,label: string,kind: string) -> int32 {
+        let n=self.Node(1,name);
+        self.Value(n,"",id); self.Value(n,label,0); self.Value(n,kind,0);
+        return n;
+    }
+
+    fn Link(src: int64,dst: int64,property: string) {
+        let n=self.Node(2,"C");
+        if (property=="") { self.Value(n,"OO",0); } else { self.Value(n,"OP",0); }
+        self.Value(n,"",src); self.Value(n,"",dst);
+        if (property!="") { self.Value(n,property,0); }
+    }
+
+    fn Data(parent: int32,name: string,tag: int32,count: int32) -> int32 {
+        let n=self.Node(parent,name);
+        self.doc.nodes.Get(n).props.Push(new fbx.Prop {
+            kind:tag,s:"",i:0,f:0.0,count:count,raw:Bytes.New(count*8)
+        });
+        return n;
+    }
+
+    fn Transform(parent: int32,name: string,x: float64) {
+        let n=self.Data(parent,name,100,16);
+        let a=self.doc.nodes.Get(n).props.Get(0).raw;
+        var j: int32=0;
+        while (j<16) { binary_float.write_float64_le(a,j*8,1.0); j+=5; }
+        binary_float.write_float64_le(a,96,x);
+    }
+
+    fn Vector(properties: int32,name: string,x: int64,y: int64,z: int64) {
+        let p=self.Node(properties,"P");
+        self.Value(p,name,0);
+        self.Value(p,"",0); self.Value(p,"",0); self.Value(p,"",0);
+        self.Value(p,"",x); self.Value(p,"",y); self.Value(p,"",z);
+    }
+}
+
+fn Empty() -> Fixture {
+    let f=new Fixture {doc:new fbx.Document {ok:true,error:"",nodes:List.New()}};
+    f.Node(-1,""); f.Node(0,"Objects"); f.Node(0,"Connections");
+    return f;
+}
+
+fn Model() -> Fixture {
+    let f=Empty();
+    let joint=f.Object("Model",1,"Head","LimbNode");
+    f.Vector(f.Node(joint,"Properties70"),"Lcl Translation",3,0,0);
+    let attachment=f.Object("Model",2,"Eye","Mesh");
+    let p=f.Node(attachment,"Properties70");
+    f.Vector(p,"Lcl Translation",0,2,1);
+    f.Vector(p,"GeometricTranslation",0,0,4);
+    let body=f.Object("Geometry",4294967297,"Body","Mesh");
+    let eye=f.Object("Geometry",8589934593,"Eye","Mesh");
+    f.Data(body,"Vertices",100,3); f.Data(eye,"Vertices",100,3);
+    f.Object("Deformer",5,"","Skin");
+    let cluster=f.Object("Deformer",6,"","Cluster");
+    f.Data(cluster,"Indexes",108,1);
+    let w=f.Data(cluster,"Weights",100,1);
+    binary_float.write_float64_le(f.doc.nodes.Get(w).props.Get(0).raw,0,0.5);
+    f.Transform(cluster,"Transform",-3.0);
+    f.Transform(cluster,"TransformLink",3.0);
+    f.Link(8589934593,2,""); f.Link(2,1,""); f.Link(1,6,"");
+    f.Link(6,5,""); f.Link(5,4294967297,"");
+    return f;
+}
+
+fn Clip(property: string,axis: string,first: float64,last: float64) -> Fixture {
+    let f=Empty();
+    f.Object("Model",7,"Head","LimbNode");
+    f.Object("AnimationCurveNode",8,"","");
+    let curve=f.Object("AnimationCurve",9,"","");
+    let t=f.Data(curve,"KeyTime",108,2);
+    let v=f.Data(curve,"KeyValueFloat",100,2);
+    let times=f.doc.nodes.Get(t).props.Get(0).raw;
+    binary.write_le(times,8,8,46186158000);
+    let values=f.doc.nodes.Get(v).props.Get(0).raw;
+    binary_float.write_float64_le(values,0,first);
+    binary_float.write_float64_le(values,8,last);
+    f.Link(9,8,axis); f.Link(8,7,property);
+    return f;
+}
+
+@Test
+fn ClampedLinearMotionAndRigidAttachment() {
+    let r=skin.Read(Model().doc,Clip("Lcl Translation","d|X",3.0,5.0).doc);
+    Assert(r.ok && r.duration==1.0);
+    let a=skin.Geometry(r,4294967297); let b=skin.Geometry(r,8589934593);
+    Assert(a!=b && a>=0 && b>=0 && skin.Geometry(r,1)== -1);
+    let body=r.meshes.Get(a); let eye=r.meshes.Get(b);
+    Assert(body.weights.Get(0)==1.0 && eye.weights.Get(0)==1.0);
+    let bx=body.joints.Get(0)*16+12; let ex=eye.joints.Get(0)*16+12;
+    Assert(r.matrices.Get(bx)==0.0 && r.matrices.Get(ex)==3.0);
+    skin.Sample(r,0.5);
+    Assert(r.matrices.Get(bx)==1.0 && r.matrices.Get(ex)==4.0);
+    Assert(r.matrices.Get(ex+1)==2.0 && r.matrices.Get(ex+2)==5.0);
+    skin.Sample(r,3.0);
+    Assert(r.matrices.Get(bx)==2.0 && r.matrices.Get(ex)==5.0);
+    skin.Bind(r);
+    Assert(r.matrices.Get(bx)==0.0 && r.matrices.Get(ex)==3.0);
+    skin.Sample(r,-1.0);
+    Assert(r.matrices.Get(bx)==0.0 && r.matrices.Get(ex)==3.0);
+}
+
+@Test
+fn TransitionUsesLocalSpaceAndShortArc() {
+    let a=skin.Read(Model().doc,Clip("Lcl Translation","d|X",3.0,5.0).doc);
+    let b=skin.Read(Model().doc,Clip("Lcl Translation","d|X",6.0,8.0).doc);
+    let index=a.meshes.Get(skin.Geometry(a,4294967297)).joints.Get(0)*16;
+    Assert(skin.CrossFade(a,0.5,b,0.0,0.5));
+    Assert(a.matrices.Get(index+12)==2.0);
+    Assert(!skin.CrossFade(a,0.0,b,0.0,1.2));
+    skin.Sample(a,0.0);
+    Assert(a.matrices.Get(index+12)==0.0);
+    let c=skin.Read(Model().doc,Clip("Lcl Rotation","d|Z",170.0,170.0).doc);
+    let d=skin.Read(Model().doc,Clip("Lcl Rotation","d|Z",-170.0,-170.0).doc);
+    Assert(skin.CrossFade(c,0.0,d,0.0,0.5));
+    Assert(Math.Abs(c.matrices.Get(index)+1.0)<0.0001);
+}
+
+@Test
+fn ParentRotationActsOnLocalAndGeometricOffsets() {
+    let r=skin.Read(Model().doc,Clip("Lcl Rotation","d|Z",0.0,180.0).doc);
+    Assert(r.ok);
+    skin.Sample(r,0.5);
+    let ex=r.meshes.Get(skin.Geometry(r,8589934593)).joints.Get(0)*16+12;
+    Assert(Math.Abs(r.matrices.Get(ex)-1.0)<0.000001);
+    Assert(Math.Abs(r.matrices.Get(ex+1))<0.000001);
+    Assert(Math.Abs(r.matrices.Get(ex+2)-5.0)<0.000001);
+}
+
+@Test
+fn RejectCycleAndMissingChannels() {
+    let f=Model();
+    let bad=skin.Read(f.doc,Clip("Visibility","d|X",0.0,1.0).doc);
+    Assert(!bad.ok && bad.error=="no matching animated FBX joints");
+    f.Link(1,2,"");
+    let cycle=skin.Read(f.doc,Clip("Lcl Translation","d|X",3.0,5.0).doc);
+    Assert(!cycle.ok && cycle.error=="cyclic FBX skeleton");
+}
+
+@Test
+fn RejectAmbiguousBoneNames() {
+    let f=Model();
+    f.Object("Model",11,"Head","LimbNode");
+    let r=skin.Read(f.doc,Clip("Lcl Translation","d|X",3.0,5.0).doc);
+    Assert(!r.ok && r.error=="ambiguous FBX animation target Head");
+}
+
+@Test
+fn FourStrongestWeightsRetainStableTies() {
+    let m=new skin.Mesh {geometry:1,joints:List.New(),weights:List.New()};
+    var i: int32=0;
+    while (i<4) { m.joints.Push(0); m.weights.Push(0.0); i+=1; }
+    m.Add(0,3,0.25); m.Add(0,2,0.25); m.Add(0,6,0.125);
+    m.Add(0,4,0.25); m.Add(0,5,0.25);
+    Assert(m.Normalize());
+    Assert(m.joints.Get(0)==3 && m.joints.Get(1)==2);
+    Assert(m.joints.Get(2)==4 && m.joints.Get(3)==5);
+    Assert(m.weights.Get(0)==0.25 && m.weights.Get(3)==0.25);
+}

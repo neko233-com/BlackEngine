@@ -5,7 +5,7 @@
 // (with or without a base bufferView). External buffers are supplied by the
 // host after loading their URIs; data URIs decode locally.
 
-import baseenc;
+
 import binary;
 
 pub class Buffer {
@@ -185,6 +185,61 @@ pub class AccessorData {
     Count: int32;
     Components: int32;
     Values: List<float64>;
+
+    fn ApplySparse(doc: Document, buffers: List<bytes>, acc: Accessor, comps: int32,
+        size: int32, elementSize: int64) -> string {
+        let sc = acc.SparseCount;
+        if (sc <= 0 || sc > acc.Count) { return "bad_sparse_count"; }
+        let ict = acc.SparseIndicesType;
+        var isz: int32 = 0;
+        if (ict == 5121) { isz = 1; }
+        else if (ict == 5123) { isz = 2; }
+        else if (ict == 5125) { isz = 4; }
+        else { return "bad_sparse_indices_type"; }
+        if (acc.SparseIndicesView < 0 || acc.SparseIndicesView >= doc.BufferViews.Len() as int64) {
+            return "bad_sparse_indices_view";
+        }
+        if (acc.SparseValuesView < 0 || acc.SparseValuesView >= doc.BufferViews.Len() as int64) {
+            return "bad_sparse_values_view";
+        }
+        let iv = doc.BufferViews.Get(acc.SparseIndicesView as int32);
+        let vv = doc.BufferViews.Get(acc.SparseValuesView as int32);
+        if (iv.Buffer < 0 || iv.Buffer >= buffers.Len() as int64) { return "missing_sparse_indices_buffer"; }
+        if (vv.Buffer < 0 || vv.Buffer >= buffers.Len() as int64) { return "missing_sparse_values_buffer"; }
+        let ib = buffers.Get(iv.Buffer as int32);
+        let vb = buffers.Get(vv.Buffer as int32);
+        if (acc.SparseIndicesOffset < 0 || acc.SparseValuesOffset < 0 ||
+            acc.SparseIndicesOffset>ib.Len() || acc.SparseValuesOffset>vb.Len() ||
+            iv.ByteOffset<0 || vv.ByteOffset<0 || iv.ByteOffset>ib.Len() || vv.ByteOffset>vb.Len()) {
+            return "bad_sparse_offset";
+        }
+        let iBase = iv.ByteOffset + acc.SparseIndicesOffset;
+        let vBase = vv.ByteOffset + acc.SparseValuesOffset;
+        let iEnd = iBase + sc * (isz as int64);
+        let vEnd = vBase + sc * elementSize;
+        if (iBase < 0 || vBase < 0 || iEnd > ib.Len() as int64 || vEnd > vb.Len() as int64) {
+            return "sparse_buffer_overflow";
+        }
+        if (iEnd > iv.ByteOffset + iv.ByteLength || vEnd > vv.ByteOffset + vv.ByteLength) {
+            return "sparse_view_overflow";
+        }
+        var prev: int64 = -1;
+        var j: int64 = 0;
+        while (j < sc) {
+            let index = ReadSparseIndex(ib, (iBase + j * (isz as int64)) as int32, ict);
+            if (index < 0 || index >= acc.Count || index <= prev) { return "bad_sparse_index"; }
+            prev = index;
+            let src = (vBase + j * elementSize) as int32;
+            var c: int32 = 0;
+            while (c < comps) {
+                self.Values.Set((index * (comps as int64) + (c as int64)) as int32,
+                    ComponentValue(vb, src + c * size, acc.ComponentType, acc.Normalized));
+                c += 1;
+            }
+            j += 1;
+        }
+        return "";
+    }
 }
 
 pub class IndexData {
@@ -330,33 +385,25 @@ fn ReadMesh(o: json) -> Mesh {
     return new Mesh { Name: JStr(o, "name", ""), Primitives: prims, Weights: weights };
 }
 
-fn FloatListOr(o: json, k: string, fallback: List<float64>) -> List<float64> {
-    if (!Json.Has(o, k)) { return fallback; }
-    return JList(Json.Get(o, k));
-}
-
 fn ReadNode(o: json) -> Node {
     var children: List<int64> = List.New();
     if (Json.Has(o, "children")) { children = JIntList(Json.Get(o, "children")); }
-    let ident: List<float64> = List.New();
-    ident.Push(1.0); ident.Push(0.0); ident.Push(0.0); ident.Push(0.0);
-    ident.Push(0.0); ident.Push(1.0); ident.Push(0.0); ident.Push(0.0);
-    ident.Push(0.0); ident.Push(0.0); ident.Push(1.0); ident.Push(0.0);
-    ident.Push(0.0); ident.Push(0.0); ident.Push(0.0); ident.Push(1.0);
-    let tr: List<float64> = List.New();
-    tr.Push(0.0); tr.Push(0.0); tr.Push(0.0);
-    let rot: List<float64> = List.New();
-    rot.Push(0.0); rot.Push(0.0); rot.Push(0.0); rot.Push(1.0);
-    let sc: List<float64> = List.New();
-    sc.Push(1.0); sc.Push(1.0); sc.Push(1.0);
+    var ident=IdentityMatrix();
+    var tr: List<float64> = List.New();
+    var rot: List<float64> = List.New();
+    var sc: List<float64> = List.New();
+    if (Has(o,"matrix")) { ident=JList(Json.Get(o,"matrix")); }
+    if (Has(o,"translation")) { tr=JList(Json.Get(o,"translation")); }
+    else { tr.Push(0.0); tr.Push(0.0); tr.Push(0.0); }
+    if (Has(o,"rotation")) { rot=JList(Json.Get(o,"rotation")); }
+    else { rot.Push(0.0); rot.Push(0.0); rot.Push(0.0); rot.Push(1.0); }
+    if (Has(o,"scale")) { sc=JList(Json.Get(o,"scale")); }
+    else { sc.Push(1.0); sc.Push(1.0); sc.Push(1.0); }
     return new Node {
         Name: JStr(o, "name", ""), Mesh: JI64(o, "mesh", -1),
         Skin: JI64(o, "skin", -1), Camera: JI64(o, "camera", -1),
         Children: children, HasMatrix: Has(o, "matrix"),
-        Matrix: FloatListOr(o, "matrix", ident),
-        Translation: FloatListOr(o, "translation", tr),
-        Rotation: FloatListOr(o, "rotation", rot),
-        Scale: FloatListOr(o, "scale", sc)
+        Matrix: ident, Translation: tr, Rotation: rot, Scale: sc
     };
 }
 
@@ -681,6 +728,15 @@ fn EmptyDoc(ok: bool, err: string) -> Document {
     };
 }
 
+fn Digit(c:int32) -> int32 {
+    if (c>=65 && c<=90) { return c-65; }
+    if (c>=97 && c<=122) { return c-71; }
+    if (c>=48 && c<=57) { return c+4; }
+    if (c==43) { return 62; }
+    if (c==47) { return 63; }
+    return -1;
+}
+
 // Decode a base64 data URI. Non-base64 (percent-encoded) data URIs are
 // rejected explicitly; external URIs return Ok=false with MimeType="".
 pub fn DecodeDataUri(uri: string) -> UriData {
@@ -694,13 +750,40 @@ pub fn DecodeDataUri(uri: string) -> UriData {
         return new UriData { Ok: false, MimeType: "", Bytes: Bytes.New(0) };
     }
     let mime = head.Substr(0, head.Len() - 7);
-    let payload = uri.Substr(comma + 1, uri.Len() - comma - 1);
-    let limit = 67108864;
-    let decoded = baseenc.base64(true).decode_limited(payload, limit);
-    if (!decoded.ok) {
-        return new UriData { Ok: false, MimeType: mime, Bytes: Bytes.New(0) };
+    let invalid=new UriData { Ok:false,MimeType:mime,Bytes:Bytes.New(0) };
+    let count=uri.Len()-comma-1;
+    if (count%4!=0 || count>89478488) { return invalid; }
+    let payload=Bytes.FromString(uri.Substr(comma+1,count));
+    if (payload.Len()!=count) { return invalid; }
+    var end=count;
+    if (count>0 && payload[count-1]==61) {
+        end-=1;
+        if (payload[count-2]==61) { end-=1; }
     }
-    return new UriData { Ok: true, MimeType: mime, Bytes: decoded.data };
+    let length=count/4*3-(count-end);
+    if (length>67108864) { return invalid; }
+    let decoded=Bytes.New(length);
+    var i:int32=0;
+    var j:int32=0;
+    while (i<count) {
+        var v:int32=0;
+        var k:int32=0;
+        while (k<4) {
+            v*=64;
+            if (i+k<end) {
+                let d=Digit(payload[i+k] as int32);
+                if (d<0) { return invalid; }
+                v+=d;
+            }
+            k+=1;
+        }
+        if ((i+2==end && v%65536!=0) || (i+3==end && v%256!=0)) { return invalid; }
+        binary.write_le(decoded,j,1,v/65536);
+        if (j+1<length) { binary.write_le(decoded,j+1,1,v/256%256); }
+        if (j+2<length) { binary.write_le(decoded,j+2,1,v%256); }
+        i+=4; j+=3;
+    }
+    return new UriData { Ok:true,MimeType:mime,Bytes:decoded };
 }
 
 fn ComponentCount(kind: string) -> int32 {
@@ -765,57 +848,6 @@ fn ReadSparseIndex(data: bytes, at: int32, ct: int64) -> int64 {
     return -1;
 }
 
-fn ApplySparse(doc: Document, buffers: List<bytes>, acc: Accessor, comps: int32,
-    size: int32, elementSize: int64, out: List<float64>) -> string {
-    let sc = acc.SparseCount;
-    if (sc <= 0 || sc > acc.Count) { return "bad_sparse_count"; }
-    let ict = acc.SparseIndicesType;
-    var isz: int32 = 0;
-    if (ict == 5121) { isz = 1; }
-    else if (ict == 5123) { isz = 2; }
-    else if (ict == 5125) { isz = 4; }
-    else { return "bad_sparse_indices_type"; }
-    if (acc.SparseIndicesView < 0 || acc.SparseIndicesView >= doc.BufferViews.Len() as int64) {
-        return "bad_sparse_indices_view";
-    }
-    if (acc.SparseValuesView < 0 || acc.SparseValuesView >= doc.BufferViews.Len() as int64) {
-        return "bad_sparse_values_view";
-    }
-    let iv = doc.BufferViews.Get(acc.SparseIndicesView as int32);
-    let vv = doc.BufferViews.Get(acc.SparseValuesView as int32);
-    if (iv.Buffer < 0 || iv.Buffer >= buffers.Len() as int64) { return "missing_sparse_indices_buffer"; }
-    if (vv.Buffer < 0 || vv.Buffer >= buffers.Len() as int64) { return "missing_sparse_values_buffer"; }
-    let ib = buffers.Get(iv.Buffer as int32);
-    let vb = buffers.Get(vv.Buffer as int32);
-    if (acc.SparseIndicesOffset < 0 || acc.SparseValuesOffset < 0) { return "bad_sparse_offset"; }
-    let iBase = iv.ByteOffset + acc.SparseIndicesOffset;
-    let vBase = vv.ByteOffset + acc.SparseValuesOffset;
-    let iEnd = iBase + sc * (isz as int64);
-    let vEnd = vBase + sc * elementSize;
-    if (iBase < 0 || vBase < 0 || iEnd > ib.Len() as int64 || vEnd > vb.Len() as int64) {
-        return "sparse_buffer_overflow";
-    }
-    if (iEnd > iv.ByteOffset + iv.ByteLength || vEnd > vv.ByteOffset + vv.ByteLength) {
-        return "sparse_view_overflow";
-    }
-    var prev: int64 = -1;
-    var j: int64 = 0;
-    while (j < sc) {
-        let index = ReadSparseIndex(ib, (iBase + j * (isz as int64)) as int32, ict);
-        if (index < 0 || index >= acc.Count || index <= prev) { return "bad_sparse_index"; }
-        prev = index;
-        let src = (vBase + j * elementSize) as int32;
-        var c: int32 = 0;
-        while (c < comps) {
-            out.Set((index * (comps as int64) + (c as int64)) as int32,
-                ComponentValue(vb, src + c * size, acc.ComponentType, acc.Normalized));
-            c += 1;
-        }
-        j += 1;
-    }
-    return "";
-}
-
 pub fn DecodeAccessor(doc: Document, buffers: List<bytes>, accessorIndex: int64) -> AccessorData {
     if (accessorIndex < 0 || accessorIndex >= doc.Accessors.Len() as int64) {
         return BadAccessor("bad_accessor_index");
@@ -825,6 +857,7 @@ pub fn DecodeAccessor(doc: Document, buffers: List<bytes>, accessorIndex: int64)
     if (acc.Count < 0) { return BadAccessor("negative_count"); }
     let comps = ComponentCount(acc.Type);
     if (comps == 0) { return BadAccessor("bad_accessor_type"); }
+    if (acc.Count>16777216/comps) { return BadAccessor("accessor_too_large"); }
     let size = ComponentSize(acc.ComponentType);
     if (size == 0) { return BadAccessor("bad_component_type"); }
     let elementSize: int64 = (size * comps) as int64;
@@ -844,18 +877,15 @@ pub fn DecodeAccessor(doc: Document, buffers: List<bytes>, accessorIndex: int64)
         var stride: int64 = view.ByteStride;
         if (stride == 0) { stride = elementSize; }
         if (stride < elementSize) { return BadAccessor("stride_too_small"); }
+        if (view.ByteOffset<0 || view.ByteOffset>data.Len() || acc.ByteOffset<0 ||
+            acc.ByteOffset>data.Len() || stride>2147483647 || view.ByteLength<0 ||
+            view.ByteLength>2147483647) { return BadAccessor("buffer_overflow"); }
         let base = view.ByteOffset + acc.ByteOffset;
         let lastEnd = base + (acc.Count - 1) * stride + elementSize;
         if (acc.Count > 0 && (base < 0 || lastEnd > data.Len() as int64)) {
             return BadAccessor("buffer_overflow");
         }
-        if (view.ByteLength < 0 || base + acc.Count * stride > view.ByteOffset + view.ByteLength + stride) {
-            // Allow the final element to omit trailing stride padding, but reject
-            // the accessor if the first/only element lies outside the view.
-            if (acc.Count > 0 && base + elementSize > view.ByteOffset + view.ByteLength) {
-                return BadAccessor("view_overflow");
-            }
-        }
+        if (acc.Count>0 && lastEnd>view.ByteOffset+view.ByteLength) { return BadAccessor("view_overflow"); }
         while (i < acc.Count) {
             let row = (base + i * stride) as int32;
             var c: int32 = 0;
@@ -870,14 +900,15 @@ pub fn DecodeAccessor(doc: Document, buffers: List<bytes>, accessorIndex: int64)
         let total = acc.Count * (comps as int64);
         while (n < total) { out.Push(0.0); n += 1; }
     }
-    if (acc.HasSparse) {
-        let err = ApplySparse(doc, buffers, acc, comps, size, elementSize, out);
-        if (err != "") { return BadAccessor(err); }
-    }
-    return new AccessorData {
+    let result=new AccessorData {
         Ok: true, Error: "", Count: acc.Count as int32,
         Components: comps, Values: out
     };
+    if (acc.HasSparse) {
+        let err = result.ApplySparse(doc, buffers, acc, comps, size, elementSize);
+        if (err != "") { return BadAccessor(err); }
+    }
+    return result;
 }
 
 fn BadAccessor(err: string) -> AccessorData {
@@ -1039,13 +1070,13 @@ pub fn WorldMatrices(doc: Document) -> List<List<float64>> {
             guard += 1;
         }
         if (cur >= 0 && state[cur] == 1) { cyclic = true; }
-        var m = IdentityMatrix();
-        if (!cyclic && cur >= 0) { m = worlds[cur]; }
+        if (cyclic) { cur= -1; }
         var k: int32 = chain.Len() - 1;
         while (k >= 0) {
             let idx = chain[k];
-            m = Multiply(m, locals[idx]);
-            worlds[idx] = m;
+            if (cur<0) { worlds[idx]=locals[idx]; }
+            else { worlds[idx]=Multiply(worlds[cur],locals[idx]); }
+            cur=idx;
             state[idx] = 2;
             k -= 1;
         }
@@ -1143,7 +1174,7 @@ pub fn ResolveBuffer(doc: Document, index: int64, glbBin: bytes, externalBytes: 
         if (!doc.Ok) { return BadBuffer(doc.Error); }
         if (glbBin.Len() == 0) { return BadBuffer("missing_bin_chunk"); }
         if ((glbBin.Len() as int64) < buf.ByteLength) { return BadBuffer("truncated_bin_chunk"); }
-        return new BufferResult { Ok: true, Error: "", Bytes: glbBin };
+        return new BufferResult { Ok: true, Error: "", Bytes: glbBin.Slice(0,glbBin.Len()) };
     }
     if (buf.Uri.StartsWith("data:")) {
         let decoded = DecodeDataUri(buf.Uri);
@@ -1153,7 +1184,7 @@ pub fn ResolveBuffer(doc: Document, index: int64, glbBin: bytes, externalBytes: 
     }
     if (externalBytes.Len() == 0) { return BadBuffer("external_buffer_required"); }
     if ((externalBytes.Len() as int64) < buf.ByteLength) { return BadBuffer("truncated_external_buffer"); }
-    return new BufferResult { Ok: true, Error: "", Bytes: externalBytes };
+    return new BufferResult { Ok: true, Error: "", Bytes: externalBytes.Slice(0,externalBytes.Len()) };
 }
 
 // Resolve every buffer in doc order. Host supplies external buffers by index;

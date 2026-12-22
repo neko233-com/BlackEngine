@@ -1,0 +1,300 @@
+// RGBA8 / RGBA16F render targets and snapshots for desktop GL passes. The caller supplies a current GL
+// context, a complete read buffer and a zero pixel-unpack buffer binding.
+// Release ends a lease. Repeated frames reuse the same texture names/storage.
+@Version("1")
+
+pub interface Loader {fn Proc(name:string)->ptr;}
+
+pub fn Supported(format:string,w:int32,h:int32)->bool{
+    return (format=="rgba8" || format=="rgba16f") && w>0 && h>0 && w<=16384 && h<=16384;
+}
+fn Extension(loader:Loader,name:string)->ptr{
+    let ext=loader.Proc(name+"EXT");
+    if(!Ptr.IsNull(ext)){return ext;}
+    return loader.Proc(name);
+}
+class Target {id:int64;format:string;bytes:int64;width:int32;height:int32;owned:bool;written:bool;}
+class Unit {target:int32;before:int64;}
+pub class Pool {
+    ready:bool;error:string;targets:List<Target>;units:List<Unit>;
+    firstUnit:int64;bound:int32;leases:int32;limit:int64;
+    allocations:int64;copies:int64;deleted:int64;
+    framebuffer:int64;depthBuffer:int64;beforeTarget:int64;drawing:int32;
+    second:int32;paired:bool;drawBuffers:ptr;exchanges:int64;
+    depthWidth:int32;depthHeight:int32;targetBytes:int64;
+    bindTarget:ptr;dropTarget:ptr;bindDepth:ptr;dropDepth:ptr;storage:ptr;
+    attachColor:ptr;attachDepth:ptr;status:ptr;
+    scratch:ptr;read:ptr;fault:ptr;generate:ptr;destroy:ptr;bind:ptr;
+    image:ptr;parameter:ptr;copy:ptr;selectUnit:ptr;sampler:ptr;
+
+    fn Get(key:int64)->int64{
+        Ptr.CallVoid(self.read,key,self.scratch);return Ptr.LoadI32(self.scratch);
+    }
+    fn Check(stage:string)->bool {
+        let code=Ptr.CallI32(self.fault);
+        if(code==0){return true;}
+        self.error=stage+" GL error "+ToString(code);return false;
+    }
+    fn Valid(index:int32)->bool{return self.ready && index>=0 && index<self.targets.Len();}
+    pub fn Name(index:int32)->int64{
+        if(!self.Valid(index)){return 0;}
+        return self.targets.Get(index).id;
+    }
+    // EXT_framebuffer_object and its GL 3 counterparts share the unified
+    // GL_FRAMEBUFFER target. This compatibility backend requires a single
+    // read/draw binding on entry. All draws remain on the owning context.
+    pub fn PrepareTargets(loader:Loader)->bool{
+        if(!self.ready || self.bound!=0 || self.TargetActive()){return false;}
+        if(self.framebuffer!=0){return true;}
+        self.drawBuffers=loader.Proc("glDrawBuffers");
+        if(Ptr.IsNull(self.drawBuffers)){self.drawBuffers=loader.Proc("glDrawBuffersARB");}
+        let generate=Extension(loader,"glGenFramebuffers");
+        let depth=Extension(loader,"glGenRenderbuffers");
+        self.bindTarget=Extension(loader,"glBindFramebuffer");
+        self.dropTarget=Extension(loader,"glDeleteFramebuffers");
+        self.bindDepth=Extension(loader,"glBindRenderbuffer");
+        self.dropDepth=Extension(loader,"glDeleteRenderbuffers");
+        self.storage=Extension(loader,"glRenderbufferStorage");
+        self.attachColor=Extension(loader,"glFramebufferTexture2D");
+        self.attachDepth=Extension(loader,"glFramebufferRenderbuffer");
+        self.status=Extension(loader,"glCheckFramebufferStatus");
+        if(Ptr.IsNull(generate) || Ptr.IsNull(depth) || Ptr.IsNull(self.bindTarget) ||
+           Ptr.IsNull(self.dropTarget) || Ptr.IsNull(self.bindDepth) || Ptr.IsNull(self.dropDepth) ||
+           Ptr.IsNull(self.storage) || Ptr.IsNull(self.attachColor) || Ptr.IsNull(self.attachDepth) ||
+           Ptr.IsNull(self.status)){self.error="GL framebuffer objects unavailable";return false;}
+        Ptr.StoreI32(self.scratch,0);Ptr.CallVoid(generate,1,self.scratch);
+        self.framebuffer=Ptr.LoadI32(self.scratch);
+        Ptr.StoreI32(self.scratch,0);Ptr.CallVoid(depth,1,self.scratch);
+        self.depthBuffer=Ptr.LoadI32(self.scratch);
+        if(!self.Check("create offscreen targets") || self.framebuffer==0 || self.depthBuffer==0){
+            if(self.error==""){self.error="invalid framebuffer name";}
+            self.CloseTargets();return false;
+        }
+        return true;
+    }
+    pub fn TargetActive()->bool{return self.drawing>=0;}
+    fn Attach(index:int32,extra:int32,depth:bool,reading:bool)->bool{
+        if(!self.Valid(index) || self.framebuffer==0 || self.TargetActive() || self.bound!=0){return false;}
+        let t=self.targets.Get(index);
+        if(!t.owned || (reading && !t.written)){return false;}
+        var aux:int64=0;
+        if(extra>=0){
+            if(index==extra || !self.Valid(extra) || Ptr.IsNull(self.drawBuffers)){return false;}
+            let another=self.targets.Get(extra);
+            if(!another.owned || another.width!=t.width || another.height!=t.height){return false;}
+            aux=another.id;
+        }
+        self.beforeTarget=self.Get(0x8ca6);
+        Ptr.CallVoid(self.bindTarget,0x8d40,self.framebuffer);
+        if(!self.Check("bind framebuffer")){
+            Ptr.CallVoid(self.bindTarget,0x8d40,self.beforeTarget);return false;
+        }
+        Ptr.CallVoid(self.attachColor,0x8d40,0x8ce0,3553,t.id,0);
+        if(extra>=0 || self.paired){
+            Ptr.CallVoid(self.attachColor,0x8d40,0x8ce1,3553,aux,0);
+            Ptr.StoreI32(self.scratch,0x8ce0);
+            Ptr.StoreI32(Ptr.Add(self.scratch,4),0x8ce1);
+            if(extra>=0){Ptr.CallVoid(self.drawBuffers,2,self.scratch);}
+            else{Ptr.CallVoid(self.drawBuffers,1,self.scratch);}
+            self.paired=extra>=0;
+        }
+        var id:int64=0;
+        if(depth){
+            id=self.depthBuffer;
+            if(t.width!=self.depthWidth || t.height!=self.depthHeight){
+                let before=self.Get(0x8ca7);
+                Ptr.CallVoid(self.bindDepth,0x8d41,id);
+                Ptr.CallVoid(self.storage,0x8d41,0x81a6,t.width,t.height);
+                Ptr.CallVoid(self.bindDepth,0x8d41,before);
+                if(!self.Check("allocate depth24")){
+                    Ptr.CallVoid(self.bindTarget,0x8d40,self.beforeTarget);return false;
+                }
+                self.depthWidth=t.width;self.depthHeight=t.height;
+            }
+        }
+        Ptr.CallVoid(self.attachDepth,0x8d40,0x8d00,0x8d41,id);
+        let state=Ptr.CallI32(self.status,0x8d40);
+        if(!self.Check("attach color and depth") || state!=0x8cd5){
+            if(self.error==""){self.error="incomplete framebuffer "+ToString(state);}
+            Ptr.CallVoid(self.bindTarget,0x8d40,self.beforeTarget);return false;
+        }
+        self.drawing=index;self.second=extra;
+        if(extra>=0){self.targets.Get(extra).written=false;}
+        if(!reading){t.written=false;}
+        return true;
+    }
+    pub fn BeginTarget(index:int32,withDepth:bool)->bool{return self.Attach(index,-1,withDepth,false);}
+    pub fn BeginPair(color:int32,auxiliary:int32,withDepth:bool)->bool{
+        if(auxiliary<0){return false;}
+        return self.Attach(color,auxiliary,withDepth,false);
+    }
+    pub fn ReadTarget(index:int32)->bool{return self.Attach(index,-1,false,true);}
+    // Swap storage only after a successful final consumer. Physical lease IDs,
+    // sizes and allocation counts remain stable across the next frame.
+    pub fn Exchange(result:int32,history:int32)->bool{
+        if(!self.Valid(result) || !self.Valid(history) || result==history ||
+            self.TargetActive() || self.bound!=0){return false;}
+        let a=self.targets.Get(result);let b=self.targets.Get(history);
+        if(!a.owned || !b.owned || !a.written || a.width!=b.width ||
+           a.height!=b.height || a.format!=b.format){return false;}
+        let name=a.id;let valid=a.written;
+        a.id=b.id;a.written=b.written;b.id=name;b.written=valid;
+        self.exchanges+=1;return true;
+    }
+    pub fn EndTarget()->bool{
+        if(!self.TargetActive() || self.bound!=0){return false;}
+        let t=self.targets.Get(self.drawing);
+        Ptr.CallVoid(self.bindTarget,0x8d40,self.beforeTarget);self.drawing= -1;
+        t.written=self.Check("finish framebuffer");
+        if(self.second>=0){self.targets.Get(self.second).written=t.written;}
+        self.second= -1;
+        return t.written;
+    }
+    fn CloseTargets(){
+        if(self.TargetActive()){self.EndTarget();}
+        if(self.framebuffer!=0){
+            Ptr.StoreI32(self.scratch,self.framebuffer);Ptr.CallVoid(self.dropTarget,1,self.scratch);
+            self.framebuffer=0;self.Check("delete framebuffer");
+        }
+        if(self.depthBuffer!=0){
+            Ptr.StoreI32(self.scratch,self.depthBuffer);Ptr.CallVoid(self.dropDepth,1,self.scratch);
+            self.depthBuffer=0;self.Check("delete depth buffer");
+        }
+        self.depthWidth=0;self.depthHeight=0;
+    }
+    fn Allocate(index:int32,format:string,w:int32,h:int32)->bool{
+        let t=self.targets.Get(index);
+        if(t.id!=0 && t.format==format && t.width==w && t.height==h){return true;}
+        if(!self.Check("before texture") || self.Get(0x88ef)!=0){return false;}
+        let previous=self.Get(0x8069);
+        if(t.id==0){
+            Ptr.StoreI32(self.scratch,0);Ptr.CallVoid(self.generate,1,self.scratch);
+            t.id=Ptr.LoadI32(self.scratch);
+            if(!self.Check("generate texture") || t.id==0){return false;}
+        }
+        Ptr.CallVoid(self.bind,3553,t.id);
+        Ptr.CallVoid(self.parameter,3553,10241,9728);
+        Ptr.CallVoid(self.parameter,3553,10240,9728);
+        Ptr.CallVoid(self.parameter,3553,10242,33071);
+        Ptr.CallVoid(self.parameter,3553,10243,33071);
+        var internal:int64=0x8058;var scalar:int64=5121;var stride:int64=4;
+        if(format=="rgba16f"){internal=0x881a;scalar=5126;stride=8;}
+        Ptr.CallVoid(self.image,3553,0,internal,w,h,0,6408,scalar,Ptr.Null());
+        Ptr.CallVoid(self.bind,3553,previous);
+        if(!self.Check("allocate "+format)){t.width=0;t.height=0;return false;}
+        self.targetBytes-=t.bytes;t.bytes=(w as int64)*(h as int64)*stride;
+        self.targetBytes+=t.bytes;t.width=w;t.height=h;t.format=format;self.allocations+=1;return true;
+    }
+    pub fn Acquire(index:int32,format:string,w:int32,h:int32)->bool{
+        if(self.TargetActive() || !self.Valid(index) || !Supported(format,w,h) || self.bound!=0 ||
+            (w as int64)>self.limit || (h as int64)>self.limit){return false;}
+        let t=self.targets.Get(index);
+        if(t.owned || !self.Allocate(index,format,w,h)){return false;}
+        t.owned=true;t.written=false;self.leases+=1;return true;
+    }
+    pub fn Capture(index:int32,readWidth:int32,readHeight:int32)->bool{
+        if(!self.Valid(index) || self.bound!=0){return false;}
+        let t=self.targets.Get(index);
+        if(!t.owned || index==self.drawing || index==self.second || t.width!=readWidth || t.height!=readHeight){return false;}
+        if(self.TargetActive()){
+            let source=self.targets.Get(self.drawing);
+            if(source.width!=readWidth || source.height!=readHeight){return false;}
+        }
+        let previous=self.Get(0x8069);
+        Ptr.CallVoid(self.bind,3553,t.id);
+        Ptr.CallVoid(self.copy,3553,0,0,0,0,0,t.width,t.height);
+        Ptr.CallVoid(self.bind,3553,previous);
+        t.written=self.Check("capture");
+        if(t.written){self.copies+=1;}
+        return t.written;
+    }
+
+    // Call with the using shader active. Restore before leaving that shader.
+    pub fn Sample(index:int32,unit:int32,location:int64)->bool{
+        if(!self.Valid(index) || unit<0 || unit>=self.units.Len() || location<0){return false;}
+        let t=self.targets.Get(index);let u=self.units.Get(unit);
+        if(index==self.drawing || index==self.second || !t.owned || !t.written || u.target>=0){return false;}
+        let original=self.Get(0x84e0);
+        if(self.bound==0){self.firstUnit=original;}
+        Ptr.CallVoid(self.selectUnit,0x84c0+unit);
+        u.before=self.Get(0x8069);
+        Ptr.CallVoid(self.bind,3553,t.id);
+        Ptr.CallVoid(self.sampler,location,unit);
+        Ptr.CallVoid(self.selectUnit,original);
+        u.target=index;self.bound+=1;
+        if(self.Check("sample")){return true;}
+        self.Restore();return false;
+    }
+    pub fn Restore()->bool{
+        if(!self.ready){return false;}
+        if(self.bound==0){return true;}
+        var i:int32=0;
+        while(i<self.units.Len()){
+            let u=self.units.Get(i);
+            if(u.target>=0){
+                Ptr.CallVoid(self.selectUnit,0x84c0+i);
+                Ptr.CallVoid(self.bind,3553,u.before);
+                u.target= -1;
+            }
+            i+=1;
+        }
+        Ptr.CallVoid(self.selectUnit,self.firstUnit);self.bound=0;
+        return self.Check("restore texture units");
+    }
+    pub fn Release(index:int32)->bool{
+        if(self.TargetActive() || !self.Valid(index) || self.bound!=0){return false;}
+        let t=self.targets.Get(index);
+        if(!t.owned){return false;}
+        t.owned=false;t.written=false;self.leases-=1;return true;
+    }
+    pub fn Dispose(){
+        if(self.ready){
+            self.Restore();self.CloseTargets();
+            var i:int32=0;
+            while(i<self.targets.Len()){
+                let t=self.targets.Get(i);
+                if(t.id!=0){
+                    Ptr.StoreI32(self.scratch,t.id);Ptr.CallVoid(self.destroy,1,self.scratch);
+                    if(self.Check("delete texture")){self.deleted+=1;}
+                    t.id=0;t.owned=false;t.written=false;
+                }
+                i+=1;
+            }
+        }
+        if(!Ptr.IsNull(self.scratch)){Ptr.Free(self.scratch);self.scratch=Ptr.Null();}
+        self.leases=0;self.ready=false;self.targetBytes=0;
+    }
+}
+
+pub fn Open(driver:Loader,slots:int32)->Pool {
+    let pool=new Pool{ready:false,error:"",targets:List.New(),units:List.New(),
+        firstUnit:0,bound:0,leases:0,allocations:0,copies:0,deleted:0,limit:0,
+        framebuffer:0,depthBuffer:0,beforeTarget:0,drawing:-1,
+        second:-1,paired:false,drawBuffers:Ptr.Null(),exchanges:0,depthWidth:0,depthHeight:0,targetBytes:0,
+        bindTarget:Ptr.Null(),dropTarget:Ptr.Null(),bindDepth:Ptr.Null(),dropDepth:Ptr.Null(),
+        storage:Ptr.Null(),attachColor:Ptr.Null(),attachDepth:Ptr.Null(),status:Ptr.Null(),
+        scratch:Ptr.Null(),read:Ptr.Null(),fault:Ptr.Null(),generate:Ptr.Null(),destroy:Ptr.Null(),
+        bind:Ptr.Null(),image:Ptr.Null(),parameter:Ptr.Null(),copy:Ptr.Null(),selectUnit:Ptr.Null(),sampler:Ptr.Null()};
+    if(slots<1 || slots>256){pool.error="texture slots must be 1..256";return pool;}
+    pool.read=driver.Proc("glGetIntegerv");pool.fault=driver.Proc("glGetError");
+    pool.generate=driver.Proc("glGenTextures");pool.destroy=driver.Proc("glDeleteTextures");
+    pool.bind=driver.Proc("glBindTexture");pool.image=driver.Proc("glTexImage2D");
+    pool.parameter=driver.Proc("glTexParameteri");pool.copy=driver.Proc("glCopyTexSubImage2D");
+    pool.selectUnit=driver.Proc("glActiveTexture");pool.sampler=driver.Proc("glUniform1i");
+    if(Ptr.IsNull(pool.read) || Ptr.IsNull(pool.fault) || Ptr.IsNull(pool.generate) ||
+       Ptr.IsNull(pool.destroy) || Ptr.IsNull(pool.bind) || Ptr.IsNull(pool.image) ||
+       Ptr.IsNull(pool.parameter) || Ptr.IsNull(pool.copy) || Ptr.IsNull(pool.selectUnit) ||
+       Ptr.IsNull(pool.sampler)){pool.error="GL texture sampling unavailable";return pool;}
+    pool.scratch=Ptr.Alloc(8);
+    if(Ptr.IsNull(pool.scratch)){pool.error="texture state allocation failed";return pool;}
+    pool.limit=pool.Get(0x0d33);
+    let units=pool.Get(0x8872);
+    if(!pool.Check("texture capabilities") || units<1 || pool.limit<1){
+        if(pool.error==""){pool.error="invalid GL texture capabilities";}
+        pool.Dispose();return pool;
+    }
+    for i in 0..slots{pool.targets.Push(new Target{id:0,format:"",bytes:0,width:0,height:0,owned:false,written:false});}
+    var j:int64=0;
+    while(j<units && j<16){pool.units.Push(new Unit{target:-1,before:0});j+=1;}
+    pool.ready=true;return pool;
+}
