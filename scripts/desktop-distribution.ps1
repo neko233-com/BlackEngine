@@ -38,6 +38,7 @@ function Get-BeDesktopInputs([string]$Root) {
     'tools/templates.ps1','tools/player-identity.ps1','tools/read-game-settings.ps1','tools/player-boundary.ps1','tools/project-graph.ps1',
     'tools/read-graph.ps1','tools/read-scene.ps1','tools/asset-audit.ps1','tools/gltf-tool.ps1',
     'tools/asset-guid.ps1','tools/asset-guid-map.ps1','tools/gltf-asset.ps1',
+    'tools/ensure-vbuilder.ps1','tools/default-skills.ps1','skills/vbuilder/SKILL.md',
     'templates/prepare.ps1','templates/prepare-hit.ps1','templates/catalog.json','templates/PROJECT-DESKTOP-AGENTS.md',
     'templates/gameplay.wang.in','templates/sprites.wang.in','templates/sprites.graph.json','templates/devices.json',
     'templates/previews/demo2d.png','templates/previews/demo3d.png','templates/previews/gameplay.png','templates/previews/sprites.png',

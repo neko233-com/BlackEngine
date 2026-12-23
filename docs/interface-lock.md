@@ -1801,3 +1801,12 @@ pub fn LastError(s: Store) -> string
 [RenderDensity](../src/render/RenderDensity.wang) 的 DefaultDensity() 为 2，DefaultPercent() 为 200。ValidDensity 在乘法之前限制倍率和目标尺寸。ScaleRatio 分离窗口逻辑点、场景像素和背板像素。软件入口显式指定的预设和比例保留原意。参见 [2× 验收](../openspec/changes/engine-default-density/evidence.md)。
 
 [Timeline](../src/animation/Timeline.wang) 的 TimelineSample(tl, st, out) 现在使用 TimelineBufferNew(capacity) 创建的缓冲。旧调用应把裸列表改为这个缓冲，并读取 out.values 的有效前缀。TimelineEventList 返回独立快照。只读事件使用 TimelineEventCount 和 TimelineEventAt。TimelineSeek 清除事件窗口、循环计数和不足 1 ms 的余量。[Animator](../src/animation/Animator.wang) 的 AnimatorPose 返回独立姿态快照，实时遍历可以读取当前 pose 的有效前缀。新增 Vec3.NormalizeInto(x,y,z) 只在向量可归一化时就地更新。
+
+## 2026-12-23 vbuilder 默认技能与自动拉取接口
+
+- 默认 skill 真身：`skills/vbuilder/SKILL.md`；本仓 `.opencode/skills/vbuilder/SKILL.md` 与其 SHA-256 一致。语言指向 vbuilder 自有 `.vbuilder` 规范，不使用 `.pipe` / Bob-Pipe。
+- `tools/default-skills.ps1 -Action List|Ensure|Materialize [-Project DIR] [-EngineRoot DIR] [-RepoDir DIR] [-RepoUrl URL] [-Branch main] [-Offline] [-NoPull] [-NoBuild] [-SkipProjectCopy]`：输出 `blackengine.default-skills/1` 或 `blackengine.default-skills-materialize/1`（字段 `ok, project, offline, files, ensure`）；在线 `Materialize` 先执行 `ensure` 再写 `.opencode/skills/vbuilder/SKILL.md`，`Offline` 时 `ensure` 为 null。
+- `tools/ensure-vbuilder.ps1 [-Action Ensure|Verify] [-EngineRoot DIR] [-RepoDir DIR] [-RepoUrl URL] [-Branch main] [-Wang EXE] [-SmokeCommand spec] [-Offline] [-NoPull] [-NoBuild] [-AllowForeignOrigin]`：默认 checkout 为 EngineRoot 的兄弟目录 `../vbuilder`，远端默认 `https://github.com/neko233-com/vbuilder.git`。stdout 仅一行 `blackengine.vbuilder-ensure/1` JSON（`ok, action, note, repoDir, siblingOfEngine, remote, branch, commit, dirty, pulled, offline, built, buildCached, binary, sha256, compilerSha256, smoke, elapsedMs`）。拒绝嵌套于 EngineRoot、链接路径段、`.git` 文件、origin 不匹配；脏已跟踪文件或非目标分支只 fetch 不 merge；干净目标分支只 `merge --ff-only`。详见 [文档](vbuilder-skill.md)。
+- `be skill list`；`be skill ensure|materialize [PROJECT] [--offline] [--no-build] [--no-pull] [--repo-dir DIR] [--repo-url URL]`；`be vbuilder [ensure] [flags]`；`be vbuilder <args...>`（透传已构建二进制时默认 `-NoPull`，`gui` 参数超时 28800 s，其余 600 s）。
+- `scripts/desktop-distribution.ps1` 的 `Get-BeDesktopInputs` 新增 `'tools/ensure-vbuilder.ps1'`、`'tools/default-skills.ps1'`、`'skills/vbuilder/SKILL.md'`（Core/Full 均含），不影响 `templates.ps1 -Action Create` 零进程执行契约。
+- 可选库候选隔离复验工具：`tools/verify-optional-candidates.ps1 [-WithTests] [-StrictLibraryTests]` 输出 `blackengine.optional-candidates/1` JSON，不修改兄弟库工作树或 `examples/optional-gameplay/wang.lock`。

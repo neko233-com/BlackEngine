@@ -99,3 +99,28 @@ try {
 }
 if ((Get-BeSha256File "$opt/wang.lock") -cne $pin) { throw 'Original lock changed' }
 ```
+
+## 2026-12-23 二次隔离复验（Wang Release `889b1159`）
+
+本轮在五个兄弟仓**未提交的本地候选工作树**上（HEAD 仍为各 `v0.1.0`，工作区源码修改时间为 12-23 02:43–02:45）重新复验。全程使用 `New-BeRunCache` 租约隔离复制源码，未修改兄弟仓文件、分支、标签或原 `wang.lock`。固化复验脚本：[`tools/verify-optional-candidates.ps1`](../../tools/verify-optional-candidates.ps1)（`-WithTests` 跑 VM/native 测试，`-StrictLibraryTests` 加跑全部库独立测试的 `--ownership`）。
+
+编译器：Wang Release，SHA-256 `889b115949ef5a4de608bc3ad17c4f1a638fdf79fe5cf24c976093bc6e6c16ba`。原 `examples/optional-gameplay/wang.lock` SHA-256 前后保持不变。
+
+| 源项目 | 候选入口文件 SHA-256 | 组合入口 `--ownership` | `src/Resources.wang` `--ownership` | 库独立测试文件 `--ownership` 0 错误 | 库测试文件 VM+native 全过 |
+| --- | --- | --- | --- | --- | --- |
+| wang-json | `97abad8220939380` | 通过 | — | 2 / 2 | 2 / 2 |
+| BlackEngine-Input | `53c712055405ee4d` | 通过 | 通过 | 3 / 3 | 3 / 3 |
+| BlackEngine-Inventory | `3efe3b564b786eeb` | 通过 | 通过 | 3 / 3 | 3 / 3 |
+| BlackEngine-Camera2D | `43996fd52da98c17` | 通过 | 通过 | 3 / 3 | 3 / 3 |
+| BlackEngine-Tween | `939a4f540965258d` | 通过 | 通过 | 3 / 3 | 3 / 3 |
+
+- 组合 13 项严格检查（5 库入口 + 4 `Resources.wang` + reward `src/main.wang` + `ConfiguredReward` / `RewardReplay` / `Reward` 三个测试入口）全部通过 `--ownership`，原锁的 11 条组合逃逸在候选中清零。
+- 与上一轮记录相比的重要变化：**五个库各自的全部 14 个 `tests/*.test.wang` 单独执行 `wang check --ownership` 也全部 0 错误**（旧表“独立检查中该库自身原有诊断”的 36–72 条已不再复现）。
+- 三个领牌测试入口在候选中分别通过：VM `1/2/3` passed、native `1/2/3` passed。五个库的 14 个测试文件逐个以 `wang test --strict` 与 `--native` 执行，14/14 全部 VM 与 native 双端通过。
+- VM 与 native AOT 主程序输出完全一致：`reward=collected cards=2 from=240.0,120.0 mid=504.0,264.0 to=592.0,312.0`（AOT 由 `Invoke-BeBuildBin` 原生构建并实跑）。
+- 许可证与说明核对：五仓均含 `MIT` `LICENSE`、`README.md`、`README-CN.md` 与测试目录；候选含破坏性 API 语义（快照返回、无 `AddListener` 等，见上文迁移边界）。
+
+仍未闭合项（因此主目标条目暂不勾选）：
+1. 五个兄弟库的候选改动**尚未提交或发布**（工作树为 dirty，未打新标签）。正式切换 `examples/optional-gameplay/wang.lock` 需要单独发布授权后按 JSON → 四个库 → 消费端顺序发布新标签并更新锁，不能改写已发布的 `v0.1.0` 标签。
+2. 原 Git 锁下组合 `check` 仍报原 11 条诊断（符合预期，候选未替换正式锁）。
+3. 本轮未在 Windows/Linux 原生宿主复跑这组五库候选严格检查与测试，未做实体输入与帧耗时/分配测量。

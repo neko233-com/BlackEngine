@@ -50,6 +50,7 @@
 - [x] [四库独立增删](../../../examples/optional-gameplay/README.md) 按原锁逐个移除与恢复，八个状态在 M4 验证锁记录和 VM、native 功能
 - [x] [本地五仓源码对照](../../../examples/optional-gameplay/Ownership.md) 严格检查通过 13 个入口，配置交易与领牌回放在 VM/native 各 6 项，AOT 与 VM 输出一致。
 - [ ] 跟进四库及 wang-json 锁定版本在完整组合下的 11 条严格所有权诊断
+  - 2026-12-23 候选复验（[Ownership.md 二次隔离复验](../../../examples/optional-gameplay/Ownership.md#2026-12-23-二次隔离复验wang-release-889b1159)）：候选 13 项组合 `--ownership` 全过、五个库 14 个独立测试文件 `--ownership` 全 0 错误、14 个测试文件 VM+native 全过、AOT 与 VM 输出一致，原锁未改。正式闭合仍需发布授权后升新标签与正式锁。
 - [x] [四库领牌回放](../../../examples/optional-gameplay/README.md#多次领牌回放) 用未改动的锁验证满包重试、同一步短按和两种显示采样，VM 和 native 各 110 步。独立检查仍报上述 11 条。
 - [x] [四库卡牌存档数据](../../../examples/optional-gameplay/README.md) 验证领牌后花光手牌仍保留奖励领取状态，满包失败后可重试，非法或锁定请求不改状态。原 Git 锁下 VM 和 native 各通过 3 项。此验收范围为内存存档，持久写盘和其他类型游戏另验。
 - [x] [五个锁定库抽查](../../../examples/optional-gameplay/Ownership.md#锁定版本与存档复验) 确认公开标签与锁一致，各含 MIT LICENSE、README 和测试。隔离候选的 10 个模块通过存档严格检查，独立入口在 VM、原生 AOT 通过同样 3 项用例。
@@ -60,3 +61,6 @@
 - [x] [Wang 源码提交](https://github.com/neko233-com/wang-mig/commit/7d7f4a07fc5cff40afc58028ca2d2ea3947282f3) 已推送，包含桌面有界文件读取与并行下载。记录[随包 Release 编译器](../../../docs/optional-packages.md#工具链与插件下载)的独立二进制摘要。
 - [x] [WangFetch 本机回环](../../../docs/plugin-downloader.md#如何复验) 在 M4 隔离客户端 PATH，3 项请求去重为 2 个库，并发峰值 2，首次共 4 个 HTTP 请求，复用与复核新增 0 个。恢复工具路径后，消费工程 VM 与 native 均输出 `two-packages-46`。
 - [ ] 在 Windows 和 Linux 原生宿主验证插件传输、离线复用与消费工程，分别记录系统依赖和实际结果。
+  - 2026-12-23 Linux 原生宿主（Ubuntu 22.04 x86_64，Wang Release `099eb084...`）实测：AgentCli `--ownership` 通过（63 模块），Prefab VM `5/5` 与 native `5/5` 通过；修复 fixture 后的 `test-wang-resolver.ps1` 在 Linux（`host=linux-x64`）与 macOS（`host=macos-arm64`）均 `ok`。
+  - 2026-12-23 闭环：原 `wang-fetch batch` Linux native SIGSEGV（139）根因已查明并消除——与 Linux GUI AOT 崩溃同源，`Transport.wang` 通过 `Ptr.Resolve("libc.so.6","inet_pton")`/`fmemopen` 与 `dlopen libcurl` 触发静态 glibc 拉入第二份动态 libc。上游 Wang `main` 已合入并推送 `bd2822e563576c0e7651a6b6fd37db0f5dfbbdc3`（glibc 目标含解析器符号或插件宿主时动态链 libc；musl 仍静态），`wang-fetch` 源码零改动。在隔离目录 `/home/user/Projects/linux-cross-verify/` 以含补丁的 Wang Release 跑官方未改参数的 `test-plugin-downloader.ps1` 返回 `exit 0`、`{"ok":true,"client":"empty PATH","unique":2,"entries":3,"peak":2,"requests":4,"coldMs":2328,"warmMs":1301,"warmRequests":0,"consumer":"VM+native"}`，`wang-fetch batch` 崩溃已消除。父条目仍保持未勾选，原因仅剩下方 Windows 原生宿主条件未满足。
+  - Windows 原生宿主 `[blocked]`（pwsh 7.6.11 < 7.7，缺 MSVC `cl.exe`/`link.exe` 与 MinGW，Wang 无 release 二进制，未改动本地旧分支 checkout）。因此本条跨宿主双平台条件仍未全部满足，保持未勾选。

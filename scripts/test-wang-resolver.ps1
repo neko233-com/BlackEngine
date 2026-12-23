@@ -60,7 +60,7 @@ try {
     foreach ($name in 'guard.ps1','platform.ps1','build-cache.ps1') {
         Copy-Item -LiteralPath "$PSScriptRoot/$name" -Destination $scripts
     }
-    foreach ($name in 'wang.ps1','demo-repos.ps1','bootstrap/runtime.ps1','package-graph.ps1','library-export.ps1','build-wanglib.ps1',
+    foreach ($name in 'wang.ps1','resolve-gui.ps1','demo-repos.ps1','bootstrap/runtime.ps1','bootstrap/apps.ps1','bootstrap/overlay.ps1','package-graph.ps1','library-export.ps1','build-wanglib.ps1',
         'test-framework-project.ps1','test-auto-gi.ps1','auto-gi-debug.ps1','cross-linux.ps1','cross-windows.ps1') {
         Copy-Item -LiteralPath "$PSScriptRoot/../tools/$name" -Destination "$tools/$name"
     }
@@ -137,12 +137,32 @@ if (Test-Path -LiteralPath "$Project/fail") {throw 'simulated template error'}
         if ($env:WANG_EXE -cne $prior) {throw 'Failed demo override escaped this call'}
 
         # Isolate resolver routing from the separate real bootstrap tests.
-        # Only this fixture uses a one-file manifest.
+        # Valid minimal be.desktop/1 fixture lock with bundled ModulePack.
+        Copy-Item -LiteralPath "$PSScriptRoot/../editor/wang.toml" -Destination "$engine/editor/wang.toml"
+        Copy-Item -LiteralPath "$PSScriptRoot/../editor/wang.lock" -Destination "$engine/editor/wang.lock"
+        . "$tools/resolve-gui.ps1"
+        . "$tools/bootstrap/runtime.ps1"
+        $guiPin=Read-BeGuiPin ([IO.File]::ReadAllText("$engine/editor/wang.toml")) ([IO.File]::ReadAllText("$engine/editor/wang.lock"))
+        $target=Get-BeBootstrapTarget
         $env:BLACKENGINE_BUNDLE=[IO.Directory]::CreateDirectory("$base/bundle").FullName
         $pinned=Join-Path $env:BLACKENGINE_BUNDLE $native
         [IO.File]::WriteAllText($pinned,'pinned')
-        $manifest=@{compiler=$pinned;hash=(Get-FileHash -LiteralPath $pinned).Hash}
-        [IO.File]::WriteAllText("$env:BLACKENGINE_BUNDLE/runtime.json",($manifest | ConvertTo-Json))
+        $binDir=[IO.Directory]::CreateDirectory("$env:BLACKENGINE_BUNDLE/bin").FullName
+        $mpFile=if ($IsWindows) { 'ModulePack.exe' } else { 'ModulePack' }
+        $pwshBin=Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })
+        $mpPath=Join-Path $binDir $mpFile
+        Copy-Item -LiteralPath $pwshBin -Destination $mpPath -Force
+        if (!$IsWindows) { [IO.File]::SetUnixFileMode($mpPath, [IO.File]::GetUnixFileMode($pwshBin)) }
+        $mpBytes=([IO.FileInfo]$mpPath).Length
+        $mpHash=(Get-FileHash -Algorithm SHA256 -LiteralPath $mpPath).Hash.ToLowerInvariant()
+        $manifest=@{
+            schema='be.desktop/1'; target=$target; release='0.4.0'
+            compiler=$pinned; hash=(Get-FileHash -LiteralPath $pinned).Hash
+            gui=@{git=$guiPin.Git; tag=$guiPin.Tag; commit=$guiPin.Commit; tree=('0'*64); file=(Get-BeRuntimeAsset 'gui' $target $guiPin); sha256=('b'*64); bytes=1}
+            wang=@{file=(Get-BeRuntimeAsset 'wang' $target $guiPin); sha256=('a'*64); bytes=6}
+            apps=@{'module-pack'=@{file=$mpFile; sha256=$mpHash; bytes=$mpBytes}}
+        }
+        [IO.File]::WriteAllText("$env:BLACKENGINE_BUNDLE/runtime.json",($manifest | ConvertTo-Json -Depth 5))
         [IO.File]::WriteAllText("$tools/bootstrap.ps1",@'
 param($Bundle,$Root,$Action,$Jobs,$Mirror,[switch]$Offline)
 $record=[IO.File]::ReadAllText("$Bundle/runtime.json") | ConvertFrom-Json

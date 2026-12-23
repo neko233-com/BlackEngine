@@ -39,6 +39,8 @@
 #   be plugin inspect|fetch URL [--tag TAG | --branch BRANCH] [--mirror URL] [--commit SHA --into DIR]
 #   be plugin batch LOCK.json --into DIR [--jobs 1..4]
 #   be plugin verify LOCK.json --into DIR
+#   be skill list|ensure|materialize [PROJECT] [--offline] [--no-build] [--no-pull]
+#   be vbuilder [ensure] [ensure flags] | spec|eval|inspect|convert|... CLI arguments
 #   be doctor [--context]
 #   be status   environment + capability report
 param(
@@ -65,6 +67,67 @@ switch ($Command.ToLower()) {
         if (![IO.File]::Exists("$root/tools/plugin.ps1")) { throw 'Downloader unavailable. Select Full or include -WithDownloader in the desktop build.' }
         . "$root/tools/plugin.ps1"
         Invoke-BePluginClient $Rest
+    }
+    "skill" {
+        $sub = if ($Rest.Count) { $Rest[0] } else { 'list' }
+        if ($sub -eq 'list') {
+            if ($Rest.Count -gt 1) { throw 'Usage: be skill list' }
+            & "$root/tools/default-skills.ps1" -Action List
+            return
+        }
+        if ($sub -notin @('ensure', 'materialize')) {
+            throw 'Usage: be skill list|ensure|materialize [PROJECT] [--offline] [--no-build] [--no-pull] [--repo-dir DIR] [--repo-url URL]'
+        }
+        $opts = @{ Action = $(if ($sub -eq 'ensure') { 'Ensure' } else { 'Materialize' }) }
+        $i = 1
+        while ($i -lt $Rest.Count) {
+            $token = $Rest[$i]
+            if ($token -eq '--offline') { $opts.Offline = $true }
+            elseif ($token -eq '--no-build') { $opts.NoBuild = $true }
+            elseif ($token -eq '--no-pull') { $opts.NoPull = $true }
+            elseif ($token -in @('--repo-dir', '--repo-url') -and $i + 1 -lt $Rest.Count) {
+                $i++
+                if ($token -eq '--repo-dir') { $opts.RepoDir = $Rest[$i] } else { $opts.RepoUrl = $Rest[$i] }
+            } elseif (!$token.StartsWith('-') -and $sub -eq 'materialize' -and !$opts.ContainsKey('Project')) {
+                $opts.Project = $token
+            } else {
+                throw 'Usage: be skill list|ensure|materialize [PROJECT] [--offline] [--no-build] [--no-pull] [--repo-dir DIR] [--repo-url URL]'
+            }
+            $i++
+        }
+        & "$root/tools/default-skills.ps1" @opts
+        return
+    }
+    "vbuilder" {
+        # Default skill pull entry: explicit `be vbuilder ensure` (or bare `be vbuilder`) syncs and pulls.
+        # Direct CLI forwarding (`be vbuilder eval ...`) reuses the checkout without a network fetch per call.
+        $ensureFlags = @('--offline', '--no-build', '--no-pull', '--repo-dir', '--repo-url')
+        if ($Rest.Count -eq 0 -or $Rest[0] -eq 'ensure' -or $ensureFlags -contains $Rest[0]) {
+            $opts = @{}
+            $start = $(if ($Rest.Count -and $Rest[0] -eq 'ensure') { 1 } else { 0 })
+            $i = $start
+            while ($i -lt $Rest.Count) {
+                $token = $Rest[$i]
+                if ($token -eq '--offline') { $opts.Offline = $true }
+                elseif ($token -eq '--no-build') { $opts.NoBuild = $true }
+                elseif ($token -eq '--no-pull') { $opts.NoPull = $true }
+                elseif ($token -in @('--repo-dir', '--repo-url') -and $i + 1 -lt $Rest.Count) {
+                    $i++
+                    if ($token -eq '--repo-dir') { $opts.RepoDir = $Rest[$i] } else { $opts.RepoUrl = $Rest[$i] }
+                } else { throw 'Usage: be vbuilder [ensure] [--offline] [--no-build] [--no-pull] [--repo-dir DIR] [--repo-url URL]' }
+                $i++
+            }
+            & "$root/tools/ensure-vbuilder.ps1" @opts
+            return
+        }
+        $json = @(& "$root/tools/ensure-vbuilder.ps1" -NoPull)
+        $info = $json[-1] | ConvertFrom-Json -DateKind String
+        if (!$info.binary -or !(Test-Path -LiteralPath $info.binary -PathType Leaf)) { throw 'vbuilder binary is unavailable after ensure.' }
+        $timeout = $(if ($Rest[0] -eq 'gui') { 28800 } else { 600 })
+        Push-Location -LiteralPath $info.repoDir
+        try { Invoke-BeProcess -FilePath $info.binary -ArgumentList $Rest -TimeoutSeconds $timeout -SlotWaitSeconds 30 }
+        finally { Pop-Location }
+        return
     }
     "setup" {
         $options=@{}

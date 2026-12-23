@@ -5,6 +5,8 @@
 - [x] 验证局部位置、非法输入原子性、重做和 CLI 复用
 - [x] 校验文档、示例、VM、native 与 OpenSpec
 - [ ] 在 Windows 和 Linux 宿主复验
+  - 2026-12-23 Linux x86_64 原生宿主已实测（Ubuntu 22.04，Wang Release `099eb084...`）：`src/AgentCli.wang --ownership` 通过（63 modules / 1747 functions / 211 structs，0 错误）；`tests/EditorTools.test.wang` Prefab 过滤 5 项 VM `5 passed, 0 failed`、native `5 passed, 0 failed`（native 二进制落盘后实跑）。
+  - Windows 宿主本轮实测 `[blocked]`：`POKO-WINDOWS-DE` 仅有 pwsh 7.6.11（仓要求 ≥7.7）、无 MSVC `cl.exe`/`link.exe` 或 MinGW gcc，`wang` 无 release 二进制；未改动其本地旧分支 checkout。故本条双宿主条件未全部满足，保持未勾选。
 - [x] 严格检查原生 AgentCli，验证离线 Full 的多物体批次和独立进程。VM 和原生的 Prefab 15 项均通过，包含同大小网格修改、YAML 重建、两份实例的旋转隔离和释放引用。
 - [x] 同会话 ID 变化时拒绝过期的 `expectFirstId`。EditorTools 的 Prefab 用例在 Wang VM 和 native 各通过 3 项，AgentCli 严格所有权检查通过 63 个模块。通过 `be agent batch` 和原生 AgentCli 复验预览 4、冲突后下一 ID 为 5、重试放置 5 和 6、整组撤销。
 - [x] 修复最后一个可分配 ID 被提前拒绝。EditorTools 的 Prefab 用例在 Wang VM 和 native 各通过 4 项。`be agent batch` 复验预览和放置 9007199254740990、9007199254740991，拒绝下一组，保存并重新加载后仍可按原 ID 读取。

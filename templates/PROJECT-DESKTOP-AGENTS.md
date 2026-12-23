@@ -19,6 +19,7 @@ $be = Join-Path $engine 'tools/be.ps1'
 - Scene edits use stable node IDs and local transforms. Inspect a node with `& $be editor inspect $project scene --node 8` using an ID from the query. For a single scene batch pass `--edits` with one JSON array of up to 64 distinct nodes and 16384 characters. Keep gameplay code, scene assets and generated previews separate. Full also offers `& $be agent tools` for in-memory editor operations in a separate session.
 - In new gameplay projects, `FrameApiVersion()` returns 2. Call `frame` and read the current session's `poses` for 3D or `info` for 2D. Call `sprites` and read `batch` for 2D. The buffers stay with the session. Older projects keep their own contracts.
 - Full can plan Git library dependencies with `& $be package plan $project tween`. The plan leaves manifests unchanged. Use `& $be modules plan $project` to inspect gameplay stripping and `& $be modules verify $output` to check a built module set.
+- Default skill `vbuilder` (pure Wang 3D modeling, CLI + GUI): run `& $be skill materialize $project` to write `.opencode/skills/vbuilder/SKILL.md` and auto-pull sibling `../vbuilder`; `& $be vbuilder ensure` updates it. Offline skill-only copy: pass `--offline` to `skill materialize`.
 - Use high-resolution artwork and antialiased text. Respect explicit resolution and orientation settings. New projects default to 1920×1080.
 
 ## Desktop limits
