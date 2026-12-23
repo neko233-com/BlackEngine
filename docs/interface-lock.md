@@ -653,6 +653,7 @@ ChronoArena 的[物理按钮映射](../examples/ChronoArena/ActionMapping.md) �
 - `ActionBindings.Defaults() / Decode(raw:string) / Load(root:string) -> Profile` 返回 ok、error 及经验证的键表。Key、Button 以逻辑名查询主绑定。Keyboard、Gamepad 各建独立动作映射。可选 controls.json 位于运行根，历史回放固定默认表。
 - `ControllerSource.New() / Inactive() -> Source`。macOS 交互玩家在前台 Poll，读取 device、buttons、status、connected，Blur 清理轴迟滞，Close 释放所持引用。device 为连接代次，-1 表示无设备。
 - `Session.WithProfile(profile) -> Session`。`FeedButtons(tokens:List<string>,device:int64,buttons:List<string>,us:int64) -> int64` 和 `PollSource(v:gui.Ui,host:ControllerSource.Source,us:int64) -> int64` 同步标记两设备采集顺序，返回 MS_Q。采集不推进战斗。Step 每次只消费最早的非空组。Controls.PendingReset() 包括尚未轮到的重置，Pad.ResetPending(keyboard) 只判断当前步。LeaveDuel 放弃设备选择并重建基线。Renderer.Configure(profile,pad) 更新提示。
+- `Controls.CompleteDodge(other: Controls, ordinal: int64)` 只补当前采集序号中没有方向的单侧闪避，取另一设备同次采集的移动方向。Session 在已稳定连接的两端输入完成后调用。后续采集保留已入队方向。
 - Combat.State 新增 queuedFollowup 和 queuedFinisher 两个 int64，已提交的按键独立计时，随快照复制，非空时参与回放哈希。行动停顿与全局时缓的未推进步不消耗寿命。
 
 [Occlusion.WallBlocks](../src/camera/Occlusion.wang) 的参数依次为 eyeX、eyeY、eyeZ、aimX、aimY、aimZ、x0、z0、x1、z1、height、padding，均为 float64。返回 bool，检测闭线段是否接触沿六面扩展的轴对齐包围盒，原始高度从 0 到 height。负高度或负扩展量返回 false。
@@ -666,7 +667,9 @@ ChronoArena 的[物理按钮映射](../examples/ChronoArena/ActionMapping.md) �
 `scene/DataAssetYaml.wang` 的 `Read(text) -> Document` 每次分配独立字段，`Write(document) -> string` 保留字段顺序与六位小数。入口负责先验证数字格式和业务范围。原 `scene/DataAsset.wang` 的 DataAsset 与 Db 系列签名保持不变，注册者与 DbAsset 持有者共享热重载后的对象。
 
 `CallTool` 拒绝未知工具与非对象参数（返回 `{ok:false,error}`，不进入执行器）；`ReadResource` 返回 `{ok:true,uri,mimeType,text}`。CLI 子命令：`tools` / `resources` / `resource <uri>` / `stats` / `call <tool> [json-args]` / `batch <json-array>` / `pack [text]`。
-`editor/PrefabComposer.wang` 公开 `Schema() -> json` 和 `Compose(st: EditorState, args: json) -> json`。`editor.prefab.compose` 将 `name`、`gameObjects`、可选 `offset` 和 `dryRun` 转为一组普通实体，返回按输入顺序的 `mapping[{localId,id}]` 与 `selected`。只允许编辑模式，整组写入一条 `prefab` 历史。输入限制与示例见 [Agent CLI](agent-cli.md#拼装-prefab)。
+`editor/PrefabComposer.wang` 公开 `Schema() -> json` 和 `Compose(st: EditorState, args: json) -> json`。`editor.prefab.compose` 将 `name`、`gameObjects`、可选 `offset` 和 `dryRun` 转为一组普通实体，返回 `firstId`、按输入顺序的 `mapping[{localId,id}]` 与 `selected`。可选整数 `expectFirstId` 与当前 `firstId` 不符时返回错误和当前值，保留场景、选择与历史。只允许编辑模式，整组写入一条 `prefab` 历史。输入限制与示例见 [Agent CLI](agent-cli.md#拼装-prefab)。
+
+`EditorSave(st, path) -> int64` 原子写入场景文本，成功时返回原有字符数并清除 dirty 标记，失败时返回 -1 并保留待保存状态。`editor.save` 将写入失败转为工具错误，同批次后续工具仍可运行。
 
 ### 4.11 `render/Post.wang`
 
@@ -1573,6 +1576,8 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 ## 2026-12-22 HandCanvas 存档与缩图
 
 [收藏存档](../examples/HandCanvas/Collection.md)限定在示例内。`Collection.Encode(s) -> string` 与 `Restore(s,raw) -> bool` 校验 HandCanvas/1 记录。完整校验后由 `EventSystem.ApplyCollection(items,cursor,gold,played,moves)` 更新当前局。`SaveKeys.Gate.Sample(ready,k,saveDown,loadDown)` 返回 0、1、2，分别表示无动作、保存和读取。`SaveSlot.Save(s) -> bool` 原子写入运行根的 `Starfall.save`，`Load(s) -> string` 返回状态文本。普通玩家只在 S、L 有效边沿访问文件。
+
+收藏页的 `EventSystem.RouteMouse(p: event.Pointer, capturedBeforePoll: bool) -> bool` 使用轮询前的原生捕获状态判断释放事件。捕获已丢失时只取消鼠标自己的手势。其他指针继续使用独立 ID。
 
 `Portrait.Still(v,shader,t,item,x,y,side)` 使用静态插画。它与动态 `Thumbnail` 在 detail 模式下按像素覆盖面积缩小，关闭 detail 保留线性对照。独立的放大特写不走此路径。图集、UI 命中边界和引擎公共事件接口保持不变。
 

@@ -100,6 +100,44 @@ Invoke-BeProcess $w @('check','tests/RewardReplay.test.wang') 60
 
 最后一条独立检查与 `src/main.wang` 仍报相同的 11 条所有权错误。定位在 Input 的 Lib.wang 第 61 行，Inventory 的 Lib.wang 第 55、65、75 行，Tween 的 Lib.wang 第 88 行，wang-json 的 lib.wang 第 69、73、292、300、350、368 行。锁文件未变。
 
+## 存档后继续领牌
+
+[Checkpoint](src/Checkpoint.wang) 按版本保存 Comet 数量和本次遭遇的领取状态。领牌后用完牌，存档为 `be.card-reward/1|0|1`，恢复到新遭遇后再次按 Space 仍返回 `claimed`。满包时存档可恢复为待领取，腾位后重新按键就能正常领取。错误版本、非法内容或锁定槽位会使恢复失败，原来的数量、领取状态和事件队列保持原值。
+
+传递存档文本时用 `checkpoint.Encode(game)` 和 `checkpoint.Apply(game, text)`。在桌面宿主上可用 `checkpoint.Save(game)` 原子写入 Wang 文件系统根目录下的 `CardReward.save`，启动后用新的 `reward.New()` 实例调用 `checkpoint.Load(game)`。`Load` 最多接受 20 字节，返回 `loaded`、`missing`、`invalid` 或 `read_failed`。只有完整记录通过验证才修改当前遭遇。宿主负责重建输入、镜头和已领取卡牌的展示时间。
+
+在本例目录使用本机缓存和 `Get-Wang` 的 Release 编译器。
+
+```powershell
+$suite = @('test','tests/Checkpoint.test.wang','--strict','-j','1')
+Invoke-BeProcess $w $suite 60
+Invoke-BeProcess $w ($suite + '--native') 75
+```
+
+macOS arm64 使用 Release `889B115949EF`，三项测试在 VM 和 native 各通过一次。组合入口的 11 条已知所有权诊断均来自原锁下的依赖。沿用[隔离候选命令](Ownership.md#复验命令)，把测试入口改为 `tests/Checkpoint.test.wang`，同级五库候选的 10 个模块通过严格所有权检查，VM 和 native 各通过三项。原锁未修改。
+
+### 跨进程存档复验
+
+在同一 Apple M4 上，[文件测试](tests/CheckpointFile.test.wang) 在 VM 和 native 各通过 1 项，覆盖缺档、错误版本、超长文件、无效 UTF-8，以及失败后保留 live 状态和文件原字节。另用原锁在两个空目录互换 VM 和 native AOT 的写入、恢复顺序。4 次进程退出均成功，两个存档都是 20 字节的 `be.card-reward/1|0|1`。文件测试和跨进程探针在隔离候选下分别通过 11 个模块的严格所有权检查。实体输入、Windows 和 Linux 宿主未验。
+
+以下从 BlackEngine 根目录复现 VM 写档、native AOT 读档。命令使用当前 Release 和本机锁定缓存，存档与探针在同一受管临时目录。
+
+```powershell
+. ./scripts/guard.ps1
+$w = Get-Wang
+$root = (Resolve-Path ./examples/optional-gameplay).Path
+$probe = Join-Path $root 'tests/CheckpointProcess.wang'
+$run = New-BeRunCache
+try {
+    $bin = Invoke-BeBuildBin -Wang $w -Root $root -Entry 'tests/CheckpointProcess.wang' -OutDir "$($run.FullName)/bin" -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 110 -SlotWaitSeconds 30
+    Push-Location $run.FullName
+    try {
+        Invoke-BeProcess $w @('run',$probe,'--','write') 45 -SlotWaitSeconds 30
+        Invoke-BeProcess $bin.Exe.FullName @('resume') 30 -SlotWaitSeconds 30
+    } finally { Pop-Location }
+} finally { Close-BeRunCache $run }
+```
+
 ## 已知限制
 
 2026-12-22 再用同级 Wang release `FB8343F68D1A` 在原锁和本地缓存下执行 `Invoke-BeProcess $w @('check','src/main.wang') 60`，仍报下列 11 条。示例自身没有新增诊断。

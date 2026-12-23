@@ -14,6 +14,12 @@
 | BlackEngine-Camera2D | b63a326 | 0 | 64 | 5dcd16714444 | 4 |
 | BlackEngine-Tween | 9a3e597 | 1 | 36 | 59a4b94bef4f | 10 |
 
+## 锁定版本与存档复验
+
+本轮核对了公开的五个 `v0.1.0` 标签。指向的提交与 [wang.lock](wang.lock) 逐项一致。上述各提交都包含标题为 MIT License 的 `LICENSE`、带用法的 README 和 Wang 测试文件。这个核对仅覆盖五个锁定库。
+
+使用 Wang Release `889B115949EF` 运行 [存档测试](tests/Checkpoint.test.wang)。原锁和隔离候选各通过 VM、native 的 3 项功能测试。原锁仍有 11 条已知所有权诊断。用候选从这三个测试函数生成临时独立入口，通过 10 个模块的严格检查。将同一入口分别在 VM 和原生 AOT 执行，三个断言用例结果一致。原有 Git 锁保持不变。
+
 ## 迁移边界
 
 - Input 和 Inventory 的更新及消费直接通过所属对象和索引执行。FindState、FindItem、FindContainer、FindRecipe 改为独立快照，后续更新不再反映到旧返回值。要改状态调用对应模块的操作函数。帧内只需要数量或按键时，直接查询，避免反复复制槽位和配方。

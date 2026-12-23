@@ -179,13 +179,13 @@ CLI 先检查整批参数和源文件。预检失败的元素提供 error，其�
 | `editor.color.set` | `r,g,b:int` | 设置选中实体 albedo |
 | `editor.play.toggle` | — | 进入/退出 Play 模式（退出恢复基线） |
 | `editor.gizmo.set` | `mode:string` | 切换 gizmo：translate/rotate/scale |
-| `editor.save` | `path:string` | 保存当前场景文档 |
+| `editor.save` | `path:string` | 原子保存当前场景文档。写入失败时返回 `scene save failed`，保留场景与历史 |
 | `editor.undo` | — | 撤销最近一条记录的编辑器动作（返回 `undone`） |
 | `editor.redo` | — | 重做最近被撤销的动作（返回 `redone`） |
 | `editor.snap.toggle` | — | 切换网格吸附；返回新的 `snap` 状态与 `step` |
 | `editor.step` | — | 在 Play 模式记录一次步进请求，CLI 不推进游戏模拟时钟 |
 | `editor.load` | `path:string` | 从文件加载场景文档（清空历史） |
-| `editor.prefab.compose` | `name, gameObjects, offset?, dryRun?` | 预检或一次放置多物件 Prefab，返回 ID 映射 |
+| `editor.prefab.compose` | `name, gameObjects, offset?, dryRun?, expectFirstId?` | 预检或一次放置多物件 Prefab，返回 `firstId` 和 ID 映射 |
 
 ### 拼装 Prefab
 
@@ -206,7 +206,9 @@ pwsh -NoProfile -File ./tools/be.ps1 agent batch $plan
 
 `gameObjects` 有 1 至 128 项，每项必须有唯一的整数 `localId`（1 至 1000000）、`name` 和 `mesh`（cube、plane、pyramid）。Prefab 和物件名称为 1 至 64 个 ASCII 字母、数字、下划线或连字符。可选 Transform 字段 `position`、`rotation`（弧度）、`scale` 都是 [x,y,z]，每轴绝对值至多 100000，缩放至少 0.000001。默认原点、无旋转、单位缩放。可设 `visible` 和整数 `albedo`（0 至 16777215 的 RGB）。整体 `offset` 只平移，不旋转或缩放。
 
-在编辑模式用 `dryRun=true` 预览映射。预检不占用 ID。实际放置时选中首项，整组只需撤销一次。非法输入不改场景，每个 batch 调用独立返回成功或失败。场景保存的是展开后的普通物件，后续没有原模板链接。
+在编辑模式用 `dryRun=true` 预览映射。预检不占用 ID。在同一场景会话中，将预览的 `firstId` 作为整数 `expectFirstId` 传入，可要求放置时沿用同一组 ID。若下一可用 ID 已改变，工具返回错误与当前 `firstId`，应重新预览。此参数只检查 ID 分配，完整工程的并发编辑用工程预览与摘要校验。场景 ID 的上限为 `9007199254740991`。整组必须落在范围内。
+
+成功放置时选中首项，整组只需撤销一次。非法输入和 ID 变化均保留场景、选择与历史。每个 batch 调用独立返回成功或失败。场景保存的是展开后的普通物件，后续没有原模板链接。
 
 资源 2 个：`blackengine://scene`（实时场景 YAML）、`blackengine://editor/stats`（选中/模式/实体数 JSON）。
 

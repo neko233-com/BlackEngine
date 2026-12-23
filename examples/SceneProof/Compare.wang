@@ -21,19 +21,28 @@ fn Read(scene: string, profile: string, w: int32, h: int32, camera: string) -> b
     return decoded.data;
 }
 
-fn RgbAt(data: bytes, w: int32, h: int32, vp: wm.Mat4, point: wm.Vec3) -> int32 {
+pub fn RgbAt(data: bytes, w: int32, h: int32, vp: wm.Mat4, point: wm.Vec3) -> int32 {
     let q = wm.Mat4Point(vp,point);
-    if (q.w <= 0.001) { return -1; }
-    let x = ((0.5+0.5*q.x/q.w)*(w as float64)) as int32;
-    let y = ((0.5-0.5*q.y/q.w)*(h as float64)) as int32;
-    if (x<0 || y<0 || x>=w || y>=h) { return -1; }
+    // The OpenGL clip space has -w <= z <= w. Check screen bounds
+    // before the integer cast can truncate a negative subpixel to zero.
+    if (!(q.w > 0.001 && q.z + q.w >= 0.0 && q.z <= q.w)) { return -1; }
+    let u = 0.5 + 0.5*q.x/q.w;
+    let v = 0.5 - 0.5*q.y/q.w;
+    if (!(u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0)) { return -1; }
+    let x = (u*(w as float64)) as int32;
+    let y = (v*(h as float64)) as int32;
     let i = (y*w+x)*4;
     return data[i]*65536 + data[i+1]*256 + data[i+2];
 }
 
+class Floor {
+    dark: int32;
+    lit: int32;
+}
+
 // Recreate the old per-triangle specular decision to locate the two
 // vulnerable quads. Check the actual pixels, including the outline pass.
-fn CheckHighlights(hd: bytes, uhd: bytes) {
+fn CheckHighlights(data: bytes, w: int32, h: int32) -> Floor {
     let yaw = orbit.Snapshot().cam_yaw;
     let eye = wm.V3(7.2*Math.Cos(yaw)*Math.Cos(0.46),0.6+7.2*Math.Sin(0.46),
         7.2*Math.Sin(yaw)*Math.Cos(0.46));
@@ -53,12 +62,10 @@ fn CheckHighlights(hd: bytes, uhd: bytes) {
         let hb = wm.V3Norm(wm.V3Add(light,wm.V3Norm(wm.V3Sub(eye,b))));
         if ((ha.y > 0.82) != (hb.y > 0.82)) {
             splits += 1;
-            let first = RgbAt(hd,1280,720,vp,a);
-            let second = RgbAt(hd,1280,720,vp,b);
-            let first4k = RgbAt(uhd,3840,2160,vp,a);
-            let second4k = RgbAt(uhd,3840,2160,vp,b);
-            if (first < 0 || first != second || first != first4k || first != second4k) {
-                Panic("floor tile {tile} RGB mismatch hd={first}/{second} 4k={first4k}/{second4k}");
+            let first = RgbAt(data,w,h,vp,a);
+            let second = RgbAt(data,w,h,vp,b);
+            if (first < 0 || first != second) {
+                Panic("floor tile {tile} RGB mismatch {w}x{h}={first}/{second}");
             }
             if (tile == 25) { dark = first; }
             if (tile == 31) { lit = first; }
@@ -67,7 +74,76 @@ fn CheckHighlights(hd: bytes, uhd: bytes) {
     }
     // Suppressing all specular highlights would hide the seam too.
     Assert(splits == 2 && dark >= 0 && lit/65536 - dark/65536 > 100);
-    Io.Println("3d floorQuads=36 vulnerableQuads={splits} splitPairs=0 tile25RGB={dark} tile31RGB={lit}");
+    return new Floor { dark: dark, lit: lit };
+}
+
+fn ReportFloor(floor: Floor) {
+    Io.Println("3d floorQuads=36 vulnerableQuads=2 splitPairs=0 tile25RGB={floor.dark} tile31RGB={floor.lit}");
+}
+
+// Independent HD reference for the mid-replay cyber palette, score=0 and no
+// flash. Historical HUD cells were 1 px, the current height-scaled cells are 4.
+pub fn HudRgb(x: int32, y: int32, unit: int32) -> int32 {
+    let u = x / unit;
+    let v = y / unit;
+    if (u >= 4 && u < 34 && v >= 4 && v < 17) {
+        if (u == 4 || u == 33 || v == 4 || v == 16) { return 0x0a0a1c; }
+        return 0x0c102e;
+    }
+    let right = (1279 - x) / unit;
+    let bottom = (719 - y) / unit;
+    if (u >= 4 && u < 13 && bottom >= 4 && bottom < 6) { return 0xff60b0; }
+    if (right >= 4 && right < 13 && v >= 4 && v < 6) { return 0x54d6ee; }
+    return -1;
+}
+
+// The sun disc is outlined wherever the right or lower neighbour changes
+// membership. Keep the actual silhouette, not its entire bounding box.
+pub fn SunRgb(x: int32, y: int32, radius: int32) -> int32 {
+    let dx = x - 960;
+    let dy = y - 144;
+    let limit = radius * radius + 1;
+    let r2 = dx*dx + dy*dy;
+    let inside = r2 <= limit;
+    if (inside != (r2 + 2*dx + 1 <= limit) || inside != (r2 + 2*dy + 1 <= limit)) {
+        return 0x0a0a1c;
+    }
+    if (inside) { return 0xfffae2; }
+    return -1;
+}
+
+fn CompareHd(before: bytes, after: bytes) {
+    var inside: int32 = 0;
+    var changed: int32 = 0;
+    var outside: int32 = 0;
+    var sun: int32 = 0;
+    var i: int32 = 0;
+    while (i < after.Len()) {
+        let x = i / 4 % 1280;
+        let y = i / 5120;
+        let from = HudRgb(x, y, 1);
+        let to = HudRgb(x, y, 4);
+        let a = before[i]*65536 + before[i+1]*256 + before[i+2];
+        let b = after[i]*65536 + after[i+1]*256 + after[i+2];
+        Assert(before[i+3] == 255 && after[i+3] == 255);
+        if (from >= 0 || to >= 0) {
+            inside += 1;
+            if ((from >= 0 && a != from) || (to >= 0 && b != to)) {
+                Panic("unexpected HD HUD color at {x},{y} before={a} after={b}");
+            }
+            if (a != b) { changed += 1; }
+        } else if (a != b) {
+            outside += 1;
+            let oldSun = SunRgb(x, y, 6);
+            let newSun = SunRgb(x, y, 60);
+            // Count a changed pixel only when the new RGB matches the expected
+            // fill or outline, and the old sun also matches wherever present.
+            if (oldSun != newSun && newSun == b && (oldSun < 0 || oldSun == a)) { sun += 1; }
+        }
+        i += 4;
+    }
+    let remaining = outside - sun;
+    Io.Println("3d hudUnion={inside} changedInside={changed} changedOutside={outside} sun={sun} remaining={remaining}");
 }
 
 fn Check(scene: string, camera: string) {
@@ -92,23 +168,48 @@ fn Check(scene: string, camera: string) {
     }
     if (changed == 0) { Panic(scene + " lacks any subpixel detail"); }
     Io.Println("{scene} png=2 replay=match distinctCornerCenter={changed}/921600");
-    if (scene == "3d") { CheckHighlights(hd,uhd); }
+    if (scene == "3d") {
+        let floor = CheckHighlights(hd,1280,720);
+        let large = CheckHighlights(uhd,3840,2160);
+        Assert(floor.dark == large.dark && floor.lit == large.lit);
+        ReportFloor(floor);
+    }
 }
 
 fn main() {
     let args = Os.Args();
     var mode = "";
     if (args.Len() > 0) { mode = args.Get(0); }
-    if (args.Len() > 1 || (args.Len() == 1 && mode != "--files" && mode != "--2d" && mode != "--3d" && mode != "--state-3d")) {
-        Panic("usage: Compare [--files|--2d|--3d|--state-3d]");
+    if (args.Len() > 1 || (args.Len() == 1 && mode != "--files" && mode != "--2d" && mode != "--3d" && mode != "--fhd-2d" && mode != "--fhd-3d" && mode != "--hd-3d" && mode != "--hd-diff" && mode != "--state-3d")) {
+        Panic("usage: Compare [--fhd-2d|--fhd-3d|--files|--2d|--3d|--hd-3d|--hd-diff|--state-3d]");
     }
-    if (mode == "" || mode == "--files" || mode == "--2d") {
+    if (mode == "" || mode == "--files" || mode == "--2d" || mode == "--fhd-2d") {
         let flat = encounter.Describe(encounter.Snapshot());
         Io.Println(flat);
+        if (mode == "--fhd-2d") {
+            Read("2d", "fhd", 1920, 1080, flat);
+            Io.Println("2d png=1 replay=match 1920x1080");
+            return;
+        }
         if (mode == "--files" || mode == "--2d") { Check("2d", flat); }
         if (mode == "--2d") { return; }
     }
     let spatial = orbit.Describe(orbit.Snapshot());
     Io.Println(spatial);
+    if (mode == "--fhd-3d") {
+        let data = Read("3d", "fhd", 1920, 1080, spatial);
+        ReportFloor(CheckHighlights(data, 1920, 1080));
+        Io.Println("3d png=1 replay=match 1920x1080");
+        return;
+    }
+    if (mode == "--hd-3d" || mode == "--hd-diff") {
+        let hd = Read("3d", "hd", 1280, 720, spatial);
+        ReportFloor(CheckHighlights(hd,1280,720));
+        Io.Println("3d png=1 replay=match 1280x720");
+        if (mode == "--hd-diff") {
+            let before = Read("3d", "baseline-hd", 1280, 720, spatial);
+            CompareHd(before, hd);
+        }
+    }
     if (mode == "--files" || mode == "--3d") { Check("3d", spatial); }
 }

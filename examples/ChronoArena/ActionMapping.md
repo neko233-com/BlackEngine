@@ -39,7 +39,9 @@ pwsh -NoProfile -File ./run.ps1 -Mode play
 
 ## 采集与模拟
 
-[ActionBindings](src/ActionBindings.wang) 为键盘和手柄各建一份公共 [ActionMap](../../src/input/Actions.wang)。[Session](src/Session.wang) 为同次采集赋同一序号。未经过模拟步的多个采样按到达顺序保留，每个输入 tick 消费最早的一组。同采样同动作只交付一次，同时闪避以键盘方向为先。移动取当前按住状态，闪避保留按下瞬间方向。
+[ActionBindings](src/ActionBindings.wang) 为键盘和手柄各建一份公共 [ActionMap](../../src/input/Actions.wang)。[Session](src/Session.wang) 为同次采集赋同一序号。未经过模拟步的多个采样按到达顺序保留，每个输入 tick 消费最早的一组。同采样同动作只交付一次。
+
+移动取当前按住状态，闪避保留按下瞬间的方向。用键盘 D 向右移动时可以按手柄北键向右闪避，反过来用手柄移动时也可以按空格闪避。闪避键所在设备有方向时优先用它，同时按下两边的闪避键则用键盘方向。手柄接入、换柄或恢复首帧不借用另一设备的方向。见[混合输入回放](tests/ActionRouter.test.wang)。
 
 战斗已接收的三次快按各有独立寿命。默认窗口可在第 1、8、15 个世界步进入三招。若改用更晚的开窗步，过早输入可以过期。停顿、未推进的时缓步和设备暂停不会消耗战斗缓存。失焦清空未交付边沿。掉线清除旧手柄和待交付弹反，保留断开帧的其他键盘输入。恢复首帧不追补暂停时间。
 

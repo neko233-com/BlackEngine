@@ -11,7 +11,7 @@
 [窗口入口](src/main.wang) 共用一套 Canvas、RectTransform 和[事件系统](EventSystem.wang)。上排有三件商品，中排是四个背包槽，下排是八张叠放的牌。初始有 4 金。点击手牌打出并得到 1 金，点击背包牌补进手牌空位，点击商店牌花 2 金放入背包。拖动可以指定空位，错误目标、余额不足和满槽都不改变物品或金钱。
 
 - 按 **S** 保存一局，按 **L** 恢复。下次启动默认仍发初始牌，R 重发不覆盖存档。见[存档、续玩和手牌缩图对照](Collection.md)。
-- 方向键按实际卡牌中心移动焦点，Tab 循环，Return 和数字键盘 Enter 共用一次确认，按住不重复出牌。Esc 或右键取消，R 重发。关闭窗口退出。
+- 方向键按实际卡牌中心移动焦点，Tab 向前循环，Shift+Tab 向后循环，跳过空槽。Return 和数字键盘 Enter 共用一次确认，按住不重复出牌。Esc 或右键取消，R 重发。关闭窗口退出。
 - 槽位 ID 在缩放和转屏后保持不变，物品 ID 随交易移动。指针按下后独占本次操作。重复按下不改变来源，其他指针不能接管。失焦、改变窗口大小或安全区、释放到外部取消本次操作。
 - 选中非空槽，按空格或 I 查看动态特写。再按一次、按 Esc 或点击即可返回。查看时方向键、出牌和重发暂停，关闭时的点击不会触发交易。拖动中不能打开，失焦或布局变化时自动关闭。
 - 复用 [Starfall 插画](../card-lighting/starfall.png) 的四个区域，与 ChronoArena 共用[前台窗口检测](../input/AppKitFocus.wang)。进程内键盘和[鼠标事件](PointerEvents.wang)注入与 PNG 读回仅用于 [WindowProbe](WindowProbe.wang)、[InspectionProbe](InspectionProbe.wang)、[SaveProbe](SaveProbe.wang)、[ThumbnailProbe](ThumbnailProbe.wang) 和 [DuelProbe](DuelProbe.wang)。这里用独立的收藏规则，不替代独立 CardBattle 的战斗场景。
@@ -157,6 +157,26 @@ try {
 
 [关闭手势](InspectionInput.test.wang) 修复前重复左键按下穿透到底牌，VM、native 与原生 HD 窗口均复现。现在关闭特写后忽略同一手势的重复按下，到释放、失焦或重新布局时解除。右键关闭不阻断下一次左键。InspectionInput、Inspect、Confirm 在 VM 与 native 各通过 13 项。HD 与 4K 原生窗口用进程内 AppKit 事件先验证牌桌恢复，再独立点击同一位置的第 108 槽，只打出 1 张，余额变为 5。实体设备仍待验证。
 
+## TIDE 耳坠视差
+
+对战中右键放大 TIDE，左右移动指针。耳钉固定在耳垂，珍珠和下方的海蓝宝石按[两节链条](src/Tide.wang)摆动。宝石位移更大，珠面高光和落在衣领上的软影随观察方向改变。收藏页保持正视角的周期摆动，缩略牌和棋子沿用原效果。
+
+[离屏探针](TideProbe.wang) 复用特写片元着色器和观察参数，在同一帧只将两节链条和投影偏移固定到正视角作对照。Apple M4 原生 OpenGL 离屏目标 1280×720、画心 472×472。左右视角下珍珠区域分别变化 645、621 像素，宝石区域变化 332、325 像素，耳坠范围外均为 0。右视角起点和六秒末 CRC32 同为 3414788393。Wang Release `889B115949EF`，两项运动测试 VM 和 native 均通过。探针只绘制卡面与边框，未绘制牌名，未测前台窗口和实体指针。
+
+在仓根复用上文的锁定 GUI 缓存。探针只允许 macOS 无窗口上下文，输出 `build/Tide-HD-900.png`。
+
+```powershell
+. ./scripts/guard.ps1
+. ./tools/resolve-gui.ps1
+$demo=(Resolve-Path ./examples/HandCanvas).Path
+[void](Get-BeGuiRoot -Editor $demo)
+$w=Get-Wang
+$a=@('test',"$demo/Tide.test.wang",'--strict','-j','1')
+Invoke-BeProcess $w $a 60 -SlotWaitSeconds 30 -TestQueue @(@{argv=($a+'--native')})
+$probe=Invoke-BeBuildBin -Wang $w -Root $demo -Entry "$demo/TideProbe.wang" -OutDir "$PWD/build/hand-canvas" -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 140 -SlotWaitSeconds 30 -RequireOwnership
+Invoke-BeProcess $probe.Exe.FullName @() 32 -SlotWaitSeconds 30
+```
+
 ## 动态特写
 
 以下为加入视差和扫光前的画面对照。当前验证数据见[对战记录](Duel.md#卡面视差和键盘对战)。
@@ -165,7 +185,7 @@ try {
 
 [特写绘制](src/Portrait.wang) 按物品 ID 选图，八张手牌共用四幅插画。眨眼、耳坠摆动、面甲光和前后景光效按六秒循环，时间只用于显示。底图采样坐标固定，牌框和[字形](src/Inscription.wang)单独绘制。插画源图每幅 625×625，HD 和 4K 窗口分别显示 472×472 和 1250×1250。放大时使用 Catmull–Rom 插值，所有采样限制在当前图块，结果限制在最近四个原像素的逐通道范围内。尚无高分辨率分层原画或全身骨骼动画。
 
-TIDE 的航海刻度盘在帽子和卷发后转动。前景宝石通过第二个关节跟随耳坠。固定时间和同一材质下单独关闭新增图层，HD / 4K 的盘面采样区分别相差 1113 / 7979 像素，坠饰区相差 103 / 695 像素，帽子和脸部参照区均无差异。遮挡轮廓为这张图手工标定，换图时需要重标。
+TIDE 的航海刻度盘在帽子和卷发后转动。前景宝石通过第二个关节跟随耳坠。加入耳坠视差前，固定时间和同一材质下单独关闭新增图层，HD / 4K 的盘面采样区分别相差 1113 / 7979 像素，坠饰区相差 103 / 695 像素，帽子和脸部参照区均无差异。遮挡轮廓为这张图手工标定，换图时需要重标。
 
 另将相同时间的特写与线性采样对照。在每个主体的 104×70 原图单位局部区域，累加水平方向相邻像素的 RGB 差值平方。HD 四处与原线性路径完全相同。4K 实测如下。该指标反映局部边缘对比，不能证明原画细节增加。未测帧率和持续功耗。
 

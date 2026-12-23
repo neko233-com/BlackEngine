@@ -6,3 +6,6 @@
 - [x] 校验文档、示例、VM、native 与 OpenSpec
 - [ ] 在 Windows 和 Linux 宿主复验
 - [x] 严格检查原生 AgentCli，验证离线 Full 的多物体批次和独立进程。VM 和原生的 Prefab 15 项均通过，包含同大小网格修改、YAML 重建、两份实例的旋转隔离和释放引用。
+- [x] 同会话 ID 变化时拒绝过期的 `expectFirstId`。EditorTools 的 Prefab 用例在 Wang VM 和 native 各通过 3 项，AgentCli 严格所有权检查通过 63 个模块。通过 `be agent batch` 和原生 AgentCli 复验预览 4、冲突后下一 ID 为 5、重试放置 5 和 6、整组撤销。
+- [x] 修复最后一个可分配 ID 被提前拒绝。EditorTools 的 Prefab 用例在 Wang VM 和 native 各通过 4 项。`be agent batch` 复验预览和放置 9007199254740990、9007199254740991，拒绝下一组，保存并重新加载后仍可按原 ID 读取。
+- [x] 保存失败返回每步工具错误。VM 和 native 定向回归及 5 项场景序列化用例各通过。原生 Agent 批次复验失败后仍有 6 个实体，保存到新路径后可撤销并再按 ID 重载。
