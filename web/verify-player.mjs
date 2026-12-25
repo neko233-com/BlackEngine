@@ -6,6 +6,7 @@ import assert from "node:assert/strict";
 import {bakedGeometry, checkAtlas, checkEmbedded, decodeTexture, geometry, material, sceneLimit} from "./geometry.mjs";
 import {decodeBank} from "./audio.mjs";
 import {updateConfig} from "./updates.mjs";
+import {decodeGeometry, decodePage} from "./virtual_geometry.mjs";
 
 const dir = process.argv[2] || "dist/web";
 const load = name => readFile(join(dir, name));
@@ -66,3 +67,29 @@ for (let i = 0; i < vertices.length; i += 11) {
 }
 console.log("Wang scene OK: triangles=%d animated=%d colors=%d texture=%dx%dx%d cues=%d states=%d",
   vertices.length / 33, animated / 3, colors.size, width, height, layers, clips.length, behavior?.rows.size ?? 0);
+try {
+  const manifest = JSON.parse(await readFile(join(dir, "virtual-geometry.json"), "utf8"));
+  assert.equal(manifest.format, "blackengine.vg/1", "virtual geometry manifest format");
+  assert(Array.isArray(manifest.pages) && manifest.pages.length > 0, "virtual geometry pages");
+  let clusters = 0, pageBytes = 0;
+  for (const row of manifest.pages) {
+    assert(Number.isInteger(row.id) && row.id >= 1, "page id");
+    assert(Number.isInteger(row.clusterCount) && row.clusterCount >= 1, "page cluster count");
+    const bytes = await load("page-" + row.id + ".vgp");
+    assert.equal(bytes.length, row.bytes, "page byte length");
+    const decoded = decodePage(new Uint8Array(bytes));
+    assert.equal(decoded.page.id, row.id, "page id mismatch");
+    assert.equal(decoded.page.clusterCount, row.clusterCount, "page cluster count mismatch");
+    assert.equal(decoded.page.clusterStart, row.clusterStart, "page cluster start mismatch");
+    assert.equal(decoded.page.triStart, row.triStart, "page triangle start mismatch");
+    assert.equal(decoded.page.triEnd, row.triEnd, "page triangle end mismatch");
+    clusters += decoded.clusters.length;
+    pageBytes += bytes.length;
+  }
+  assert.equal(clusters, manifest.clusters, "virtual geometry cluster total");
+  const geometry = decodeGeometry(new Uint8Array(await load("virtual-geometry.bin")));
+  console.log("Virtual geometry OK: clusters=%d pages=%d bytes=%d triangles=%d vertices=%d",
+    clusters, manifest.pages.length, pageBytes, geometry.indexCount / 3, geometry.vertexCount);
+} catch (error) {
+  if (error?.code !== "ENOENT") throw error;
+}

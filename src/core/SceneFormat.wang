@@ -1,0 +1,233 @@
+// Pure Wang BE2/BEM3 scene byte decoder. Produces the same flat float64 stream
+// as PlayerGeometry.SceneStream (21 header floats, optional 99 behavior floats,
+// then 33 floats per triangle). Used by headless Wang probes and future native
+// wang-embed hosts; legacy C++/Java/Swift loaders still decode BE2 only.
+import "Bmath.wang" as bmath;
+@Version("1")
+
+let BE2_MAX_TRIANGLES: int64 = 65536;
+let BEM3_MAX_TRIANGLES: int64 = 1048576;
+let BEM3_MAX_BYTES: int64 = 138674680;
+
+pub class SceneStreamResult {
+    ok: bool;
+    error: string;
+    format: string;
+    values: List<float64>;
+    triangles: int64;
+    behavior: bool;
+    max_layer: int64;
+}
+
+fn Fail(reason: string) -> SceneStreamResult {
+    return new SceneStreamResult { ok: false, error: reason, format: "",
+        values: List.New(), triangles: 0, behavior: false, max_layer: 0 };
+}
+
+fn ReadU32(data: bytes, off: int32) -> int64 {
+    return (data[off] as int64) + (data[off + 1] as int64) * 256 +
+        (data[off + 2] as int64) * 65536 + (data[off + 3] as int64) * 16777216;
+}
+
+fn ReadF32(data: bytes, off: int32) -> float64 {
+    let bits = ReadU32(data, off) as uint32;
+    return Math.Float32FromBits(bits);
+}
+
+fn Finite(v: float64) -> bool { return Math.Abs(v) <= 16777215.0; }
+fn Color(c: float64) -> bool { return c >= 0.0 && c <= 16777215.0 && c == Math.Floor(c); }
+
+fn IsWord(v: float64) -> bool { return Finite(v) && v == Math.Floor(v); }
+
+pub fn ValidBehavior(values: List<float64>) -> bool {
+    if (values.Len() < 120 || values.Get(21) != -16777216.0) { return false; }
+    var i: int32 = 22;
+    while (i < 120) {
+        if (!IsWord(values.Get(i))) { return false; }
+        i += 1;
+    }
+    let key = values.Get(22);
+    let initial = values.Get(23);
+    if (key < 1.0 || key > 65535.0 || initial < 1.0 || initial > 65535.0) { return false; }
+    var last: int64 = 0;
+    var ids: List<int64> = List.New();
+    var targets: List<float64> = List.New();
+    var padding = false;
+    var row: int32 = 0;
+    while (row < 12) {
+        let at = 24 + row * 8;
+        let id = values.Get(at);
+        if (id == 0.0) {
+            var k: int32 = at;
+            while (k < 120) {
+                if (values.Get(k) != 0.0) { return false; }
+                k += 1;
+            }
+            padding = true;
+            row += 1;
+            continue;
+        }
+        if (padding || id <= (last as float64) || id > 65535.0) { return false; }
+        last = id as int64;
+        ids.Push(last);
+        let primary = values.Get(at + 1);
+        let secondary = values.Get(at + 2);
+        let after = values.Get(at + 3);
+        let next = values.Get(at + 4);
+        let speed = values.Get(at + 5);
+        let rgb = values.Get(at + 6);
+        let lift = values.Get(at + 7);
+        if (after < 0.0 || after > 65535.0 || (after == 0.0) != (next == 0.0)) { return false; }
+        if (Math.Abs(speed) > 30.0 || rgb < -1.0 || rgb > 16777215.0 || Math.Abs(lift) > 10000.0) {
+            return false;
+        }
+        if (primary > 65535.0 || secondary > 65535.0 || next > 65535.0) { return false; }
+        if (primary != 0.0) { targets.Push(primary); }
+        if (secondary != 0.0) { targets.Push(secondary); }
+        if (next != 0.0) { targets.Push(next); }
+        row += 1;
+    }
+    var found = false;
+    var k: int32 = 0;
+    while (k < ids.Len()) {
+        if ((ids.Get(k) as float64) == initial) { found = true; }
+        k += 1;
+    }
+    if (!found) { return false; }
+    k = 0;
+    while (k < targets.Len()) {
+        var exists = false;
+        var j: int32 = 0;
+        while (j < ids.Len()) {
+            if ((ids.Get(j) as float64) == targets.Get(k)) { exists = true; }
+            j += 1;
+        }
+        if (!exists) { return false; }
+        k += 1;
+    }
+    return true;
+}
+
+fn ValidateValues(values: List<float64>, behavior: bool, bem3: bool) -> SceneStreamResult {
+    var start: int32 = 21;
+    if (behavior) { start = 120; }
+    let count = values.Len() - start;
+    if (count < 33 || count % 33 != 0) { return Fail("invalid scene length"); }
+    let triangles = count / 33;
+    if (behavior) {
+        if (!ValidBehavior(values)) { return Fail("invalid behavior table"); }
+    }
+    var i: int32 = 0;
+    var max_layer: int64 = 0;
+    while (i < start) {
+        if (i == 21 && behavior) { i += 1; continue; } // behavior magic sentinel
+        if (!Finite(values.Get(i))) { return Fail("invalid header value"); }
+        i += 1;
+    }
+    i = start;
+    while (i < values.Len()) {
+        let code = values.Get(i + 10);
+        let color = values.Get(i + 6);
+        if (!Color(color)) { return Fail("invalid triangle color"); }
+        if (code != 0.0 && code != 1.0 && (code > 16899.0 || code != Math.Floor(code))) {
+            return Fail("invalid material code");
+        }
+        var sub = code as int64 % 1024;
+        if (code == 1.0) { sub = 7; }
+        if (sub >= 256 && sub <= 515) {
+            let layer = (sub - 256) / 4;
+            if (layer > max_layer) { max_layer = layer; }
+        } else if (code != 0.0 && code != 1.0) {
+            return Fail("invalid material code");
+        }
+        var k: int32 = 0;
+        while (k < 11) {
+            if (!Finite(values.Get(i + k))) { return Fail("invalid triangle value"); }
+            k += 1;
+        }
+        if (code != 0.0 && code != 1.0 && sub < 2) {
+            if (values.Get(i + 21) != code || values.Get(i + 32) != code) {
+                return Fail("inconsistent triangle material");
+            }
+        }
+        i += 33;
+    }
+    let owned: List<float64> = List.New();
+    var k: int32 = 0;
+    while (k < values.Len()) {
+        owned.Push(values.Get(k));
+        k += 1;
+    }
+    if (bem3) {
+        return new SceneStreamResult { ok: true, error: "", format: "BEM3",
+            values: owned, triangles: triangles, behavior: behavior, max_layer: max_layer };
+    }
+    return new SceneStreamResult { ok: true, error: "", format: "BE2",
+        values: owned, triangles: triangles, behavior: behavior, max_layer: max_layer };
+}
+
+fn DecodeBem3(data: bytes) -> SceneStreamResult {
+    let view = new Bem3View { data: data };
+    if (view.Version() != 1) { return Fail("unsupported BEM3 version"); }
+    let flags = view.U32(8);
+    if (flags != 0 && flags != 1) { return Fail("invalid BEM3 flags"); }
+    let chunks = view.U32(12);
+    let triangles = view.U32(16);
+    if (view.U32(20) != 0) { return Fail("invalid BEM3 reserved"); }
+    if (chunks < 1 || chunks > 65536 || triangles < 1 || triangles > BEM3_MAX_TRIANGLES) {
+        return Fail("invalid BEM3 counts");
+    }
+    var prefix: int32 = 21;
+    if (flags == 1) { prefix = 120; }
+    let headerBytes = 24 + prefix * 4;
+    if ((data.Len() as int64) < headerBytes + chunks * 4 + triangles * 132) {
+        return Fail("short BEM3 file");
+    }
+    let values: List<float64> = List.New();
+    var i: int32 = 0;
+    while (i < prefix) { values.Push(ReadF32(data, 24 + i * 4)); i += 1; }
+    var at: int32 = headerBytes;
+    var done: int64 = 0;
+    var c: int64 = 0;
+    while (c < chunks) {
+        let count = view.U32(at);
+        at += 4;
+        if (count < 1 || count > 65536 || done + count > triangles) { return Fail("invalid BEM3 chunk"); }
+        i = 0;
+        while (i < count * 33) {
+            values.Push(ReadF32(data, at + i * 4));
+            i += 1;
+        }
+        at += (count * 132) as int32;
+        done += count;
+        c += 1;
+    }
+    if (done != triangles || (at as int64) != (data.Len() as int64)) { return Fail("invalid BEM3 length"); }
+    return ValidateValues(values, flags == 1, true);
+}
+
+class Bem3View {
+    data: bytes;
+    fn U32(off: int32) -> int64 { return ReadU32(self.data, off); }
+    fn Version() -> int64 { return self.U32(4); }
+}
+
+pub fn DecodeSceneBytes(data: bytes) -> SceneStreamResult {
+    if (data.Len() < 216 || (data.Len() as int64) > BEM3_MAX_BYTES) {
+        return Fail("invalid scene size");
+    }
+    if (data[0] == 66 && data[1] == 69 && data[2] == 77 && data[3] == 51) {
+        return DecodeBem3(data);
+    }
+    if (data.Len() % 4 != 0 || (data.Len() as int64) > (21 + 33 * BE2_MAX_TRIANGLES) * 4) {
+        return Fail("invalid BE2 size");
+    }
+    let values: List<float64> = List.New();
+    var i: int32 = 0;
+    while (i < data.Len()) {
+        values.Push(ReadF32(data, i));
+        i += 4;
+    }
+    let behavior = values.Len() >= 22 && values.Get(21) == -16777216.0;
+    return ValidateValues(values, behavior, false);
+}

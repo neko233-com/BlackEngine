@@ -296,17 +296,17 @@ export async function watchUpdates(config, applyColor, prepareScene, prepareText
   };
   const checkColor = config.bundle ? null : await createUpdater(config, rgb, (version, color) =>
     accepted => { if (accepted) applyColor(version, color); });
-  async function prepareBundle(version, {color, scene, texture, audio, speed, particles, reuse}, cold) {
-    if (config.applicationId && !prepareSettings) throw Error("missing Wang gameplay activation");
+  async function prepareBundle(version, {color, scene, texture, audio, speed, particles, reuse, quality}, cold) {
+    if ((config.applicationId || quality) && !prepareSettings) throw Error("missing Wang activation");
     // The worker waits for this phase before installing the new signed floor.
     // Even a settings-only release may need a fresh Wang emitter.
-    if (reuse) return prepareSettings(version,speed,particles,true);
+    if (reuse) return prepareSettings?.(version,speed,particles,true,quality);
     const finishAudio = prepareAudio(version, audio);
     let finishScene,finishTexture,finishSettings;
     try {
       finishScene = await prepareScene(version, scene, cold);
       finishTexture = await prepareTexture(version, texture);
-      if (config.applicationId) finishSettings=prepareSettings(version,speed,particles,false);
+      if (config.applicationId || quality) finishSettings=prepareSettings(version,speed,particles,false,quality);
     } catch (err) {
       finishScene?.(false);
       finishTexture?.(false);

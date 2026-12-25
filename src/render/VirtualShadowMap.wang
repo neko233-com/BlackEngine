@@ -1,0 +1,250 @@
+// Virtual Shadow Map page planner and cache (CPU reference/control layer).
+// Requests are page keys (clipmap level, x, y) with a caller priority. A
+// deterministic frame plans hits, allocations, LRU evictions and explicit
+// rejections against physical page slots. No GPU atlas, depth render or
+// visibility mask is implied by this module.
+@Version("1")
+
+pub class VsmConfig {
+    page_size: int64;
+    physical_pages: int64;
+    max_virtual_pages: int64;
+    clipmaps: int64;
+}
+
+pub class VsmRequest {
+    level: int64;
+    x: int64;
+    y: int64;
+    priority: int64;
+}
+
+pub class VsmAlloc {
+    level: int64;
+    x: int64;
+    y: int64;
+    slot: int64;
+    priority: int64;
+    hit: bool;
+}
+
+pub class VsmFrame {
+    ok: bool;
+    error: string;
+    frame: int64;
+    requested: int64;
+    hits: int64;
+    allocated: int64;
+    evicted: int64;
+    rejected: int64;
+    resident: int64;
+    allocations: List<VsmAlloc>;
+}
+
+pub class VsmCache {
+    ok: bool;
+    error: string;
+    config: VsmConfig;
+    slots: List<int64>;
+    resident: Map<int64, int32>;
+    last_used: Map<int64, int64>;
+    frame: int64;
+    total_allocated: int64;
+    total_evicted: int64;
+    total_hits: int64;
+
+    fn Reset() {
+        var i: int32 = 0;
+        while (i < self.slots.Len()) { self.slots.Set(i, -1); i += 1; }
+        self.resident.Clear();
+        self.last_used.Clear();
+        self.frame = -1;
+    }
+
+    fn Apply(requests: List<VsmRequest>, frame: int64) -> VsmFrame {
+        let blank = new VsmFrame {
+            ok: false, error: "", frame: frame, requested: 0, hits: 0, allocated: 0,
+            evicted: 0, rejected: 0, resident: 0, allocations: List.New()
+        };
+        if (!self.ok) { blank.error = "cache not initialized"; return blank; }
+        if (frame <= self.frame) { blank.error = "frame must increase"; return blank; }
+        if (requests.Len() > 65536) { blank.error = "request limit 65536 exceeded"; return blank; }
+        if ((requests.Len() as int64) > self.config.max_virtual_pages) {
+            blank.error = "request exceeds max_virtual_pages"; return blank;
+        }
+
+        // Validate before any cache mutation.
+        var i: int32 = 0;
+        while (i < requests.Len()) {
+            let r = requests.Get(i);
+            if (r.level < 0 || r.level >= self.config.clipmaps || r.x < -1048576 || r.x > 1048575 ||
+                r.y < -1048576 || r.y > 1048575 || r.priority < 0 || r.priority > 1000000000) {
+                blank.error = "invalid request at " + ToString(i); return blank;
+            }
+            i += 1;
+        }
+
+        // Deduplicate by key (first request wins), then sort priority desc/key asc.
+        let unique: List<VsmRequest> = List.New();
+        let seen: Map<int64, bool> = Map.New();
+        i = 0;
+        while (i < requests.Len()) {
+            let r = requests.Get(i);
+            let key = VsmKey(r.level, r.x, r.y);
+            if (!seen.Has(key)) {
+                seen.Set(key, true);
+                unique.Push(new VsmRequest { level: r.level, x: r.x, y: r.y, priority: r.priority });
+            }
+            i += 1;
+        }
+        var a: int32 = 1;
+        while (a < unique.Len()) {
+            let keyReq = unique.Get(a);
+            let key = VsmKey(keyReq.level, keyReq.x, keyReq.y);
+            var b = a - 1;
+            while (b >= 0) {
+                let prev = unique.Get(b);
+                let prevKey = VsmKey(prev.level, prev.x, prev.y);
+                let before = prev.priority > keyReq.priority || (prev.priority == keyReq.priority && prevKey < key);
+                if (before) { break; }
+                unique.Set(b + 1, prev);
+                b -= 1;
+            }
+            unique.Set(b + 1, keyReq);
+            a += 1;
+        }
+
+        let wanted: Map<int64, bool> = Map.New();
+        i = 0;
+        while (i < unique.Len()) {
+            let r = unique.Get(i);
+            wanted.Set(VsmKey(r.level, r.x, r.y), true);
+            i += 1;
+        }
+
+        let allocations: List<VsmAlloc> = List.New();
+        var hits: int64 = 0; var allocated: int64 = 0; var evicted: int64 = 0; var rejected: int64 = 0;
+        i = 0;
+        while (i < unique.Len()) {
+            let r = unique.Get(i);
+            let key = VsmKey(r.level, r.x, r.y);
+            if (self.resident.Has(key)) {
+                let slot = self.resident.Get(key) as int64;
+                self.last_used.Set(key, frame);
+                hits += 1;
+                allocations.Push(new VsmAlloc { level: r.level, x: r.x, y: r.y, slot: slot, priority: r.priority, hit: true });
+                i += 1;
+                continue;
+            }
+            var slot: int64 = -1;
+            var s: int32 = 0;
+            while (s < self.slots.Len()) {
+                if (self.slots.Get(s) == -1) { slot = s as int64; break; }
+                s += 1;
+            }
+            if (slot < 0) {
+                // LRU among resident pages not needed this frame; slot order breaks ties.
+                var victimSlot: int64 = -1;
+                var victimLast: int64 = 0;
+                s = 0;
+                while (s < self.slots.Len()) {
+                    let sk = self.slots.Get(s);
+                    if (sk >= 0 && !wanted.Has(sk)) {
+                        let last = self.last_used.Get(sk);
+                        if (victimSlot < 0 || last < victimLast) { victimSlot = s as int64; victimLast = last; }
+                    }
+                    s += 1;
+                }
+                if (victimSlot < 0) {
+                    rejected += 1;
+                    i += 1;
+                    continue;
+                }
+                let oldKey = self.slots.Get(victimSlot as int32);
+                self.resident.Remove(oldKey);
+                self.last_used.Remove(oldKey);
+                evicted += 1;
+                slot = victimSlot;
+            }
+            self.slots.Set(slot as int32, key);
+            self.resident.Set(key, slot as int32);
+            self.last_used.Set(key, frame);
+            allocated += 1;
+            allocations.Push(new VsmAlloc { level: r.level, x: r.x, y: r.y, slot: slot, priority: r.priority, hit: false });
+            i += 1;
+        }
+        self.frame = frame;
+        self.total_allocated += allocated;
+        self.total_evicted += evicted;
+        self.total_hits += hits;
+        var resident: int64 = 0;
+        var s2: int32 = 0;
+        while (s2 < self.slots.Len()) {
+            if (self.slots.Get(s2) != -1) { resident += 1; }
+            s2 += 1;
+        }
+        return new VsmFrame {
+            ok: true, error: "", frame: frame, requested: unique.Len() as int64, hits: hits,
+            allocated: allocated, evicted: evicted, rejected: rejected, resident: resident,
+            allocations: allocations
+        };
+    }
+}
+
+pub fn VsmKey(level: int64, x: int64, y: int64) -> int64 {
+    return (level * 2097152 + (x + 1048576)) * 2097152 + (y + 1048576);
+}
+
+pub fn VsmConfigNew(page_size: int64, physical_pages: int64, max_virtual_pages: int64, clipmaps: int64) -> VsmConfig {
+    return new VsmConfig { page_size: page_size, physical_pages: physical_pages,
+        max_virtual_pages: max_virtual_pages, clipmaps: clipmaps };
+}
+
+pub fn VsmConfigValid(c: VsmConfig) -> bool {
+    var p: int64 = 256;
+    var power = false;
+    while (p <= 4096) {
+        if (p == c.page_size) { power = true; break; }
+        p *= 2;
+    }
+    return power && c.physical_pages >= 1 && c.physical_pages <= 16384 &&
+        c.max_virtual_pages >= c.physical_pages && c.max_virtual_pages <= 65536 &&
+        c.clipmaps >= 1 && c.clipmaps <= 4;
+}
+
+pub fn VsmRequestNew(level: int64, x: int64, y: int64, priority: int64) -> VsmRequest {
+    return new VsmRequest { level: level, x: x, y: y, priority: priority };
+}
+
+pub fn VsmCacheNew(config: VsmConfig) -> VsmCache {
+    let cfg = new VsmConfig { page_size: config.page_size, physical_pages: config.physical_pages,
+        max_virtual_pages: config.max_virtual_pages, clipmaps: config.clipmaps };
+    let slots: List<int64> = List.New();
+    if (VsmConfigValid(cfg)) {
+        var i: int64 = 0;
+        while (i < cfg.physical_pages) { slots.Push(-1); i += 1; }
+        return new VsmCache {
+            ok: true, error: "", config: cfg, slots: slots, resident: Map.New(), last_used: Map.New(),
+            frame: -1, total_allocated: 0, total_evicted: 0, total_hits: 0
+        };
+    }
+    return new VsmCache {
+        ok: false, error: "invalid VSM config", config: cfg, slots: slots, resident: Map.New(), last_used: Map.New(),
+        frame: -1, total_allocated: 0, total_evicted: 0, total_hits: 0
+    };
+}
+
+pub fn VsmPlan(cache: VsmCache, requests: List<VsmRequest>, frame: int64) -> VsmFrame {
+    return cache.Apply(requests, frame);
+}
+
+pub fn VsmClear(cache: VsmCache) {
+    cache.Reset();
+}
+
+pub fn VsmResident(cache: VsmCache) -> int64 {
+    var n: int64 = 0;
+    var i: int32 = 0;
+    while (i < cache.slots.Len()) { if (cache.slots.Get(i) != -1) { n += 1; } i += 1; }
+    return n;
+}

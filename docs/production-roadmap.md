@@ -1,0 +1,34 @@
+# BlackEngine 生产落地路线（长期）
+
+目标：100% 生产级。原则：全链路当前 Wang Release 编译器；纯 Wang 模拟/渲染核心；跨平台（Windows / macOS / Linux 宿主，Windows 可用 Kiri Wine 模拟验证）；增量证据先 Headless 后硬件；不虚报未验证项。
+
+## 已落地（本轮截至 2026-12-25）
+
+| 能力 | 核心 | 证据 |
+|---|---|---|
+| BEM3 32 位/分块场景 + 纯 Wang 解码 | `src/core/SceneFormat.wang`、`src/tools/ConvertBem3.wang` | `tools/test-scene-format.ps1` 3/3 VM+native+web，65537 三角形 |
+| 四档性能 + 子系统桥接 | `src/render/PerformanceProfile.wang`、`QualityBridge.wang`、`Player.wang`、`Editor.wang` | `tools/test-shader-graph.ps1` 14/14，PlayerQuality/EditorQuality 2/2 VM+native |
+| 3D VSM clipmap / 缓存脏页重绘 / 掩码 | `src/render/VirtualShadowMap.wang`、`web/virtual_shadow_map_3d.mjs`、`web/player.mjs` | `web/virtual_shadow_map_3d.test.mjs` 2/2，正式包 `vsmResident=4`，硬件阴影读回 |
+| ShaderGraph 编译 + 布局 + CPU 预览 + PBR + 交互 GUI + 实时 GPU 预览 | `packages/BlackEngine-ShaderGraph` | 14/14 VM+native，Chrome WebGPU GUI 编辑/拖拽/PBR 读回，Kiri Wine 帧哈希一致 |
+| VirtualGeometry 层级/流式/烘焙/剔除 + 可见性缓冲 + tile 掩码反馈 + 实时簇 | `src/graphics/VirtualGeometry*.wang`、`web/virtual_geometry.mjs`、`web/visibility_buffer.mjs`、`web/live_clusters.mjs` | `web/virtual_geometry.test.mjs` 8/8，硬件 `occupiedTiles=13, nonBackgroundPixels=189` |
+| WebGPU compute 光追 GI 探针 | `web/lumen_gi.wgsl/.mjs`、`web/player_vsm.wgsl` | `web/verify-lumen-gi.mjs` 256 探针 ×16 光线 ×32 三角形非零读回 |
+| 签名 BE4 `BPQ1` 实时档位热更 | `tools/publish-bundle.ps1`、`web/bundle.mjs`、`web/updates.mjs`、`web/player.mjs` | `tools/test-live-quality-channel.ps1` ok |
+| wang-embed Web `-Game` ABI（BE-GAME/1） | `web/compile-game.ps1`、`web/gameplay.mjs`、`src/game/GameProtocol.wang`、`web/examples/GameDemo.wang` | `tools/test-web-game-abi.ps1` ok；Chrome 硬件 KeyW 输入分数 1→2 |
+| 微信多后端策略 | `minigame/runtime/backend_policy.js` | `minigame/tests/backend-policy.test.mjs` 4/4 |
+| Windows Kiri 模拟验证 | `tools/cross-windows.ps1 -UseHostWang`、`scripts/verify-kiri.ps1` | `kiri-windows-verify.json` 36/36 passed |
+
+## 里程碑
+
+- **M1 格式与工具链（已收敛）**：BEM3、wang-bundle/1、`pack-web.ps1`、Kiri Windows 模拟、严格所有权。
+- **M2 WebGPU 生产渲染（已收敛）**：VSM + compute GI + 可见性缓冲 + 掩码反馈 + 实时簇 + PBR G-buffer + `-Game` wang-embed ABI。
+- **M3 原生宿主 BE3/BEM3 与图形后端（进行中）**：把 `src/core/SceneFormat.wang` 解码语义落到 Windows/macOS/iOS/Android 宿主加载器；native Metal/Vulkan/D3D12 的 VSM 页表、可见性缓冲与簇路径；硬件 RT（BLAS/TLAS、raygen/SBT）与时域 GI 去噪。
+- **M4 编辑器生产化（进行中）**：ShaderGraph GUI 接入 Engine Editor 面板（工程纹理绑定、3D 材质视口、保存/热重载）；工作集增长与压测。
+- **M5 小游戏与移动端（待设备）**：微信 iOS Metal 桥 / Android WebGPU 真机；抖音 WebGPU-only；`tools/mini-game.ps1` 迁移至 wang-embed ABI；BE4 签名热更各端读回。
+- **M6 正式验收（待设备）**：Windows 真机 D3D12/WGL、macOS Metal、iOS/Android/微信真机、性能预算与帧稳定性；仅实测平台记账，未测写「未验证」。
+
+## 每轮增量验收口径
+
+1. 选范围：`be impact` + 直接依赖，纯文档只查差异。
+2. 先 Headless：Wang VM/native 严格所有权；Node 单测；PowerShell 门禁；Kiri Windows PE32+ Wine。
+3. 后硬件：仅在相关 Headless 全绿且确有画面变化时跑 Chrome `apple metal-3` 最小关键帧与像素读回；保留 PNG 与 console 日志。
+4. 不重复跑已通过且输入未变的套件；不把导出包当真机；不把 Kiri 模拟当 Windows 真机图形验收。

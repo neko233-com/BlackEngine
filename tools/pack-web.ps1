@@ -20,6 +20,8 @@ param(
     [System.Collections.IDictionary]$Identity,
     [int[]]$GamepadMap,
     [string]$Project,
+    [string]$VirtualGeometry = "",
+    [ValidateSet('', 'low', 'medium', 'high', 'ultra')][string]$Quality = "",
     [string]$PostDigest,
     [int[]]$KeyboardMap
 )
@@ -30,8 +32,46 @@ foreach ($path in $Entry,$BaseScene,$MainScene,$BaseTexture,$BaseAudio,$PublicKe
     Assert-BePlayerInput $path
 }
 $root = Split-Path -Parent $PSScriptRoot
+$vgDir = ""
+$vgPages = @()
+$vgClusters = 0
+if ($VirtualGeometry) {
+    $vgDir = (Resolve-Path -LiteralPath $VirtualGeometry).Path
+    $folder = Get-Item -LiteralPath $vgDir -Force
+    if (!$folder.PSIsContainer -or $folder.LinkType) { throw 'VirtualGeometry requires a regular asset directory' }
+    $manifestPath = Join-Path $vgDir 'virtual-geometry.json'
+    $manifestFile = Get-Item -LiteralPath $manifestPath -Force
+    if ($manifestFile.PSIsContainer -or $manifestFile.LinkType -or $manifestFile.Length -lt 1 -or $manifestFile.Length -gt 65536) {
+        throw 'Invalid virtual-geometry.json manifest'
+    }
+    $manifest = Get-Content -Raw -LiteralPath $manifestPath | ConvertFrom-Json -AsHashtable
+    if ($manifest.format -cne 'blackengine.vg/1' -or !($manifest.pages -is [array]) -or $manifest.pages.Count -lt 1 -or
+        $manifest.pages.Count -gt 1048576) { throw 'Invalid virtual geometry manifest format' }
+    $seen = @{}
+    $sum = 0
+    foreach ($row in $manifest.pages) {
+        if ($row.id -isnot [long] -and $row.id -isnot [int]) { throw 'Virtual geometry page id must be an integer' }
+        $id = [int64]$row.id
+        if ($id -lt 1 -or $seen.ContainsKey($id)) { throw 'Duplicate or invalid virtual geometry page id' }
+        $seen[$id] = $true
+        $leaf = "page-$id.vgp"
+        $file = Get-Item -LiteralPath (Join-Path $vgDir $leaf) -Force
+        if ($file.PSIsContainer -or $file.LinkType -or $file.Length -ne [int64]$row.bytes -or
+            $file.Length -lt 48 -or $file.Length -gt 268435456) { throw "Invalid virtual geometry page $id" }
+        if ($row.clusterCount -isnot [long] -and $row.clusterCount -isnot [int]) { throw 'Invalid page cluster count' }
+        $sum += [int64]$row.clusterCount
+        $vgPages += $leaf
+    }
+    if ($sum -ne [int64]$manifest.clusters) { throw 'Virtual geometry cluster count mismatch' }
+    $geoFile = Get-Item -LiteralPath (Join-Path $vgDir 'virtual-geometry.bin') -Force
+    if ($geoFile.PSIsContainer -or $geoFile.LinkType -or $geoFile.Length -lt 40 -or $geoFile.Length -gt 1073741824) {
+        throw 'Invalid virtual-geometry.bin geometry file'
+    }
+    $vgClusters = $sum
+}
 . "$PSScriptRoot/wang.ps1"
-Assert-BeEmbedHostRequired "Web"
+$wang = Get-Wang
+Assert-BeWasmHost $wang
 $postVolume=$null
 $postStart=$null
 if ($PSBoundParameters.ContainsKey('Project') -or $PSBoundParameters.ContainsKey('PostDigest')) {
@@ -110,12 +150,12 @@ if ($Bundle -or $UpdateUrl -or $PublicKey) {
     } | ConvertTo-Json -Compress
 }
 
-$hostFiles = @('index.html', 'player.mjs', 'graphics.mjs', 'webgl2.mjs', 'geometry.mjs', 'behavior.mjs', 'audio.mjs', 'updates.mjs', 'bundle.mjs', 'assetbundle.mjs', 'asset_cache.mjs', 'texture_runtime.mjs', 'scene-worker.mjs', 'player.wgsl')
+$hostFiles = @('index.html', 'player.mjs', 'graphics.mjs', 'virtual_shadow_map_3d.mjs', 'player_vsm.wgsl', 'lumen_gi.mjs', 'lumen_gi.wgsl', 'visibility_buffer.mjs', 'visibility_buffer.wgsl', 'virtual-geometry-cull-mask.wgsl', 'live_clusters.mjs', 'webgl2.mjs', 'geometry.mjs', 'behavior.mjs', 'audio.mjs', 'updates.mjs', 'bundle.mjs', 'assetbundle.mjs', 'asset_cache.mjs', 'texture_runtime.mjs', 'scene-worker.mjs', 'player.wgsl', 'virtual-geometry.wgsl', 'virtual_geometry.mjs')
 $standard = @('bundle.json','wang_wasm.wasm','wang.pack.json')
 $common = $hostFiles + @('app-icon.png','updates.json','base.betex','base.beaudio')
 $gameFiles = @('game.mjs','gameplay.mjs','gameplay.wasm')
 $moduleNames = @('modules.json','gameplay.pack.json','gameplay.wanglib')
-$known = $common + $standard + $gameFiles + @('base.bemesh','main.bemesh','sprites.wgsl','particles.mjs','post.mjs')
+$known = $common + $standard + $gameFiles + @('base.bemesh','main.bemesh','sprites.wgsl','particles.mjs','post.mjs','virtual-geometry.wgsl','virtual-geometry.json','virtual-geometry.bin','virtual_shadow_map_3d.mjs','player_vsm.wgsl','lumen_gi.mjs','lumen_gi.wgsl','visibility_buffer.mjs','visibility_buffer.wgsl','virtual-geometry-cull-mask.wgsl', 'live_clusters.mjs')
 if ($ModuleDirectory) { $known+=$moduleNames }
 if ($Sprites) {
     $hostFiles = @($hostFiles -ne 'player.wgsl') + 'sprites.wgsl'
@@ -128,7 +168,7 @@ if (Test-Path -LiteralPath $OutDir) {
     $folder = Get-Item -LiteralPath $OutDir -Force
     if (!$folder.PSIsContainer -or $folder.LinkType) { throw 'Expected a dedicated web output directory.' }
     foreach ($item in Get-ChildItem -LiteralPath $OutDir -Force) {
-        if ($item.Name -cnotin $known -or $item.PSIsContainer -or $item.LinkType) {
+        if (($item.Name -cnotin $known -and $item.Name -notmatch '\Apage-[0-9]+\.vgp\z') -or $item.PSIsContainer -or $item.LinkType) {
             throw "Use a dedicated web output directory: unexpected item $($item.Name)"
         }
     }
@@ -152,9 +192,17 @@ try {
     if ($BaseScene) {
         $source = Get-Item -LiteralPath $BaseScene -Force
         if ($source.PSIsContainer -or $source.LinkType -or $source.Extension -cne '.bemesh' -or
-            $source.Length -lt 216 -or $source.Length -gt 8650836 -or ($source.Length-84)%132) {
+            $source.Length -lt 216 -or $source.Length -gt 138674680) {
+            throw 'Expected a regular BE2 or BEM3 .bemesh file of 216..138674680 bytes'
+        }
+        $head = [byte[]]::new(4)
+        $fs = [IO.File]::OpenRead($source.FullName)
+        try { $null = $fs.ReadExactly($head, 0, 4) } finally { $fs.Dispose() }
+        $bem3 = [Text.Encoding]::ASCII.GetString($head) -ceq 'BEM3'
+        if (!$bem3 -and ($source.Length -gt 8650836 -or ($source.Length - 84) % 132)) {
             throw 'Expected a regular BE2 .bemesh file of 216..8650836 bytes'
         }
+        if ($bem3 -and $source.Length -lt 244) { throw 'Truncated BEM3 scene' }
         Copy-Item -LiteralPath $source.FullName -Destination "$stage/base.bemesh"
         $digest = (Get-FileHash -LiteralPath "$stage/base.bemesh" -Algorithm SHA256).Hash.ToLowerInvariant()
     } else {
@@ -167,8 +215,17 @@ try {
     foreach ($name in $hostFiles) {
         Copy-Item -LiteralPath (Join-Path $root "web/$name") -Destination $stage -Force
     }
+    if ($vgDir) {
+        Copy-Item -LiteralPath "$root/web/virtual-geometry.wgsl" -Destination "$stage/virtual-geometry.wgsl" -Force
+        Copy-Item -LiteralPath (Join-Path $vgDir 'virtual-geometry.json') -Destination "$stage/virtual-geometry.json" -Force
+        Copy-Item -LiteralPath (Join-Path $vgDir 'virtual-geometry.bin') -Destination "$stage/virtual-geometry.bin" -Force
+        foreach ($leaf in $vgPages) { Copy-Item -LiteralPath (Join-Path $vgDir $leaf) -Destination (Join-Path $stage $leaf) -Force }
+        $files += @('virtual-geometry.wgsl','virtual-geometry.json','virtual-geometry.bin') + $vgPages
+    }
     Copy-Item -LiteralPath "$IconDir/icon-192.png" -Destination "$stage/app-icon.png"
     $html = [IO.File]::ReadAllText("$stage/index.html")
+    if ($vgDir) { $html = $html.Replace('<canvas ', '<canvas data-virtual-geometry ') }
+    if ($Quality) { $html = $html.Replace('<canvas ', ('<canvas data-quality="' + $Quality + '" ')) }
     if ($Game) {
         if ($postVolume -and $postVolume.enabled) {
             # Share the native mini-game shader and resource lifecycle; change only its export.
@@ -258,6 +315,9 @@ try {
     Copy-Item -LiteralPath "$stage/index.html" -Destination $OutDir -Force
     foreach ($name in $known | Where-Object { $_ -cnotin $files }) {
         [IO.File]::Delete((Join-Path $OutDir $name))
+    }
+    foreach ($old in Get-ChildItem -LiteralPath $OutDir -Filter 'page-*.vgp' -File -Force) {
+        if ($old.Name -cnotin $vgPages) { [IO.File]::Delete($old.FullName) }
     }
 } finally {
     Close-BeRunCache $webRun

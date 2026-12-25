@@ -1,0 +1,81 @@
+import "../src/render/VirtualShadowMap.wang" as vsm;
+@Version("1")
+
+fn Req(level:int64,x:int64,y:int64,priority:int64)->vsm.VsmRequest{
+    return vsm.VsmRequestNew(level,x,y,priority);
+}
+fn Reqs()->List<vsm.VsmRequest>{
+    let r:List<vsm.VsmRequest> = List.New();
+    r.Push(Req(0,1,0,5));r.Push(Req(0,1,1,5));r.Push(Req(0,0,1,3));r.Push(Req(0,0,0,1));
+    return r;
+}
+
+@Test
+fn ConfigKeysAndInvalidRequestsAreRejected(){
+    Assert(vsm.VsmConfigNew(1024,4,8,4).page_size==1024);
+    Assert(!vsm.VsmCacheNew(vsm.VsmConfigNew(700,4,8,4)).ok);
+    Assert(!vsm.VsmCacheNew(vsm.VsmConfigNew(128,4,8,4)).ok);
+    Assert(!vsm.VsmCacheNew(vsm.VsmConfigNew(4096,0,8,4)).ok);
+    Assert(!vsm.VsmCacheNew(vsm.VsmConfigNew(4096,9,8,4)).ok);
+    Assert(!vsm.VsmCacheNew(vsm.VsmConfigNew(4096,4,8,5)).ok);
+    Assert(!vsm.VsmCacheNew(vsm.VsmConfigNew(4096,4,8,0)).ok);
+    let cache=vsm.VsmCacheNew(vsm.VsmConfigNew(1024,3,8,2));
+    Assert(cache.ok);
+    Assert(vsm.VsmKey(0,0,0)!=vsm.VsmKey(0,1,0));
+    Assert(vsm.VsmKey(1,0,0)>vsm.VsmKey(0,1048575,1048575));
+    let empty:List<vsm.VsmRequest> = List.New();
+    let first=vsm.VsmPlan(cache,empty,0);
+    Assert(first.ok && first.requested==0 && first.resident==0);
+    Assert(!vsm.VsmPlan(cache,empty,0).ok);
+    let bad:List<vsm.VsmRequest> = List.New();
+    bad.Push(Req(2,0,0,1));
+    Assert(!vsm.VsmPlan(cache,bad,1).ok);
+    bad.Clear();bad.Push(Req(0,-1048577,0,1));
+    Assert(!vsm.VsmPlan(cache,bad,1).ok);
+    bad.Clear();bad.Push(Req(0,0,0,-1));
+    Assert(!vsm.VsmPlan(cache,bad,1).ok);
+    let after=vsm.VsmPlan(cache,empty,1);
+    Assert(after.ok && after.frame==1);
+}
+
+@Test
+fn PriorityPlanningDedupeHitsAndLruEvictionAreDeterministic(){
+    let cache=vsm.VsmCacheNew(vsm.VsmConfigNew(1024,3,8,2));
+    Assert(cache.ok);
+    let f0=vsm.VsmPlan(cache,Reqs(),0);
+    Assert(f0.ok);
+    AssertEq(f0.requested,4);AssertEq(f0.hits,0);AssertEq(f0.allocated,3);AssertEq(f0.evicted,0);
+    AssertEq(f0.rejected,1);AssertEq(f0.resident,3);AssertEq(f0.allocations.Len(),3);
+    AssertEq(f0.allocations.Get(0).x,1);AssertEq(f0.allocations.Get(0).y,0);AssertEq(f0.allocations.Get(0).slot,0);Assert(!f0.allocations.Get(0).hit);
+    AssertEq(f0.allocations.Get(1).x,1);AssertEq(f0.allocations.Get(1).y,1);AssertEq(f0.allocations.Get(1).slot,1);
+    AssertEq(f0.allocations.Get(2).x,0);AssertEq(f0.allocations.Get(2).y,1);AssertEq(f0.allocations.Get(2).slot,2);
+    let f1=vsm.VsmPlan(cache,Reqs(),1);
+    Assert(f1.ok);AssertEq(f1.hits,3);AssertEq(f1.allocated,0);AssertEq(f1.evicted,0);AssertEq(f1.rejected,1);
+    Assert(f1.allocations.Get(0).hit && f1.allocations.Get(1).hit && f1.allocations.Get(2).hit);
+    let next:List<vsm.VsmRequest> = List.New();
+    next.Push(Req(0,2,0,2));next.Push(Req(0,2,1,2));next.Push(Req(0,0,1,1));
+    let f2=vsm.VsmPlan(cache,next,2);
+    Assert(f2.ok);AssertEq(f2.hits,1);AssertEq(f2.allocated,2);AssertEq(f2.evicted,2);AssertEq(f2.rejected,0);
+    AssertEq(f2.allocations.Get(0).x,2);AssertEq(f2.allocations.Get(0).y,0);AssertEq(f2.allocations.Get(0).slot,0);Assert(!f2.allocations.Get(0).hit);
+    AssertEq(f2.allocations.Get(1).x,2);AssertEq(f2.allocations.Get(1).y,1);AssertEq(f2.allocations.Get(1).slot,1);Assert(!f2.allocations.Get(1).hit);
+    AssertEq(f2.allocations.Get(2).x,0);AssertEq(f2.allocations.Get(2).y,1);AssertEq(f2.allocations.Get(2).slot,2);Assert(f2.allocations.Get(2).hit);
+    let f3=vsm.VsmPlan(cache,next,3);
+    AssertEq(f3.hits,3);AssertEq(f3.allocated,0);AssertEq(f3.evicted,0);AssertEq(f3.rejected,0);
+    let overflow:List<vsm.VsmRequest> = List.New();
+    overflow.Push(Req(0,2,0,1));overflow.Push(Req(0,2,1,1));overflow.Push(Req(0,0,1,1));overflow.Push(Req(0,3,0,1));
+    let f4=vsm.VsmPlan(cache,overflow,4);
+    Assert(f4.ok);AssertEq(f4.hits,3);AssertEq(f4.allocated,0);AssertEq(f4.evicted,0);AssertEq(f4.rejected,1);
+    AssertEq(cache.total_allocated,5);AssertEq(cache.total_evicted,2);AssertEq(cache.total_hits,10);
+    let dup:List<vsm.VsmRequest> = List.New();
+    dup.Push(Req(0,5,5,1));dup.Push(Req(0,5,5,9));
+    let cache2=vsm.VsmCacheNew(vsm.VsmConfigNew(512,2,4,1));
+    let d=vsm.VsmPlan(cache2,dup,0);
+    Assert(d.ok && d.requested==1 && d.allocated==1 && d.allocations.Get(0).priority==1);
+    vsm.VsmClear(cache2);
+    AssertEq(vsm.VsmResident(cache2),0);
+    Assert(vsm.VsmPlan(cache2,dup,0).ok);
+    let tooBig:List<vsm.VsmRequest> = List.New();
+    var i:int64=0;while(i<9){tooBig.Push(Req(0,i,0,1));i+=1;}
+    Assert(!vsm.VsmPlan(cache,tooBig,5).ok);
+    Assert(vsm.VsmPlan(cache,overflow,5).ok);
+}

@@ -1165,7 +1165,8 @@ pub fn player_yaw(ms: int64) -> float64
 - 软件参考：`player_open` 预分配场景、相机和 320×180 帧；`player_draw` 返回同一块 RGB（320×180×3），下帧覆盖。仅单帧参考用 `player_frame`。
 - `be.scene/1` 几何节点[移除材质](material-layers.md#移除材质)时显式写 `"material":false`，不得含 rgb、layer、spin、tint。此时 ID 1 也按白色、0 层、不自转、不染色烘焙；无标记时沿用原规则。标记不进入 BE2。
 - GPU：`player_geometry` 为默认场景入口；`scene_geometry` 展开可见三角形。宿主上传时收窄到 float32。前 21 个值为列主序、单位宽高比 GL VP 矩阵（16），归一化入射方向（3）、强度和环境光。顶点步长 11：世界坐标 xyz、世界法线 xyz、RGB 整数值（0xRRGGBB，不是位转换）、旋转中心 xyz、材质码。材质码 0 表示无图不旋转不染色，1 表示第 1 层、旋转、可染色；其余组合由 `256 + 4*layer + (spin?1:0) + (tint?2:0)` 编码。静态节点仅接受 0、1、256..515 中的整数，同一三角形必须一致。非零 actor 见 §4.55。
-- BE2 资源为小端 float32，共 21 + B + 33 × N 个值，B 为 0 或 99，实际三角形数 N 为 1..(65536 − B/33)，总长不超过 8650836 字节。零基下标 21 为 `-16777216` 时，21..119 为[行为表](../openspec/changes/player-behavior/design.md)，VBO 从第 480 字节开始；无表则从第 84 字节开始。除标记外各值有限且绝对值不超过 16777215。签名、通道、版本与哈希见 [发布契约](players.md)。
+- BE2 资源为小端 float32，共 21 + B + 33 × N 个值，B 为 0 或 99，实际三角形数 N 为 1..(65536 − B/33)，总长不超过 8650836 字节。
+- BEM3 为 BE2 的 32 位分块后继：24 字节头（magic `BEM3`、u32 version=1、u32 flags bit0=behavior、u32 chunkCount、u32 triangleCount、u32 reserved=0），随后 21 个头 f32 与可选 99 个行为 f32；每个分块为 u32 triangleCount + triangleCount × 33 f32。N 为 1..1048576，分块数 1..65536，每块 1..65536 个三角形，总长不超过 138674680 字节；解码后与 BE2 的 uniform/behavior/triangle 布局逐位一致。零基下标 21 为 `-16777216` 时，21..119 为[行为表](../openspec/changes/player-behavior/design.md)，VBO 从第 480 字节开始；无表则从第 84 字节开始。除标记外各值有限且绝对值不超过 16777215。签名、通道、版本与哈希见 [发布契约](players.md)。
 - `scene_geometry` 不附行为表；`scene_stream` 只接受经验证的 0 或 99 个表值。游标 `((id * 65536) + age) * 360 + phase`。`player_step` 在首个到期点停止，返回 `新游标 * 256 + 剩余 tick`。事件 1/2 不同时推进时钟，纯计时以 0..240 tick、事件 0 传入。接收方重新查行直至余量为零。迁移与参数界限见[行为契约](player-behavior.md)。
 - 无行为表时，`player_yaw` 按 60 Hz 每 tick 1°、6000 ms 周期返回弧度，仅用于显示；替换场景不重置时钟。
 
@@ -1810,3 +1811,16 @@ pub fn LastError(s: Store) -> string
 - `be skill list`；`be skill ensure|materialize [PROJECT] [--offline] [--no-build] [--no-pull] [--repo-dir DIR] [--repo-url URL]`；`be vbuilder [ensure] [flags]`；`be vbuilder <args...>`（透传已构建二进制时默认 `-NoPull`，`gui` 参数超时 28800 s，其余 600 s）。
 - `scripts/desktop-distribution.ps1` 的 `Get-BeDesktopInputs` 新增 `'tools/ensure-vbuilder.ps1'`、`'tools/default-skills.ps1'`、`'skills/vbuilder/SKILL.md'`（Core/Full 均含），不影响 `templates.ps1 -Action Create` 零进程执行契约。
 - 可选库候选隔离复验工具：`tools/verify-optional-candidates.ps1 [-WithTests] [-StrictLibraryTests]` 输出 `blackengine.optional-candidates/1` JSON，不修改兄弟库工作树或 `examples/optional-gameplay/wang.lock`。
+
+
+## 2026-12-25 纯 Wang BE2/BEM3 解码与 PBR G-buffer 图
+
+- `src/core/SceneFormat.wang`：`DecodeSceneBytes(data:bytes)->SceneStreamResult`，纯 Wang 解码 BE2 与 BEM3，产出与 `PlayerGeometry.SceneStream` 一致的 21（或 120）头 f32 + 每三角形 33 f32 序列；`SceneStreamResult{ok,error,format,values,triangles,behavior,max_layer}`；`ValidBehavior(values:List<float64>)->bool` 校验行为表。`MAX_BYTES` 与 `tools/pack-web.ps1`、`web/geometry.mjs` 统一为 138674680 字节（支持 1048576 三角形 + 65536 分块 + 99 行为 f32）。BE2 仍限 65536 三角形。
+- `packages/BlackEngine-ShaderGraph`：`ShaderGraph.wang` 新增 `Bindings{uv,color,time,tex_prefix,tex_suffix}`、`BodyResult{ok,error,body,base,emission}`、`DefaultBindings(target)->Bindings`、`EmitBody(g,target,prefix,b)->BodyResult`，供多阶段/多通道复用；原有 `Wgsl()/Glsl()/Msl()` 输出逐字不变。`PbrGraph.wang` 接受 `be.shadergraph.pbr/1`（`format,name,vertex,g_buffer{base_color,metallic,roughness,normal,emissive}`），槽位为整数千分比或 `be.shadergraph/1` 子图；`Compile/Emit/Wgsl/Glsl/Msl/Example` 输出顶点位移 + 四目标 G-buffer（base_color / metallic_roughness / normal_depth / emissive），分别覆盖 WGSL `@location(0..3)`、GLSL 330 `layout(location = 0..3) out` 与 MSL `[[color(0..3)]]`。顶点纹理采样使用 `textureSampleLevel` / `textureLod` / `sampleLevel`。
+
+
+## 2026-12-25 wang-embed Web 游戏 ABI、签名档位通道与 ShaderGraph GUI
+
+- **BE-GAME/1**（`src/game/GameProtocol.wang`、`web/gameplay.mjs`、`web/compile-game.ps1`）：`gameplay.wasm` = 当前 Wang Release wasm runtime（`wang_alloc`/`wang_free`/`wang_run_bundle`）+ `\nBEWANG-BUNDLE/1\n` + `bundle.json`。主机把 `(ticks*256 + buttons%256)` 通过 `env.wang_host_now_ms` 传给 `Time.NowMs()`，纯 Wang 入口输出 `BE-GAME/1` + 68 个有限姿态 f32，经 `env.wang_host_print` 捕获并写入 guest `HEAPF32`。`web/gameplay.mjs` 保持 `web/game.mjs` 的 `_BEGameInit/Create/Destroy/Frame/Sprites/Speed/Snapshot/Restore`、`_malloc/_free`、`HEAPU8/HEAPF32` 接口不变。
+- **BPQ1**（`tools/publish-bundle.ps1`、`web/bundle.mjs`、`web/updates.mjs`）：签名 BE4 档位覆盖头 `BPQ1:<rollout>:<defaultID>:<tier 0..3>[:<k=v,...>]`，沿用 BPK2 依赖图和 P-256 签名域，整数范围与 `PerformanceProfile.OverrideIssue` 一致，最多 8 项；激活只改呈现倍率和诊断，不改 tick 与玩法状态。
+- **ShaderGraph GUI**（`packages/BlackEngine-ShaderGraph/src/GuiEditor.wang`）：`GuiState` 类提供 `GuiSelect/GuiHitTest/GuiMoveNode/GuiDrag/GuiPan/GuiZoom/GuiEditField/GuiAddNode/GuiDeleteNode/GuiUndo`，模块函数 `GuiNew/GuiPreview/GuiPbrEmit/GuiDraw`；每次文档编辑经 `be.shadergraph.editor/1` 事务校验并保留 32 步撤销，布局不影响核心图 hash。

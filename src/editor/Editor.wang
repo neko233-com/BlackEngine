@@ -33,6 +33,9 @@ import "../camera/VirtualCamera.wang" as vcam;
 import "../camera/CameraComponent.wang" as ccam;
 import "../render/Post.wang" as post;
 import "../render/AutoGi.wang" as autogi;
+import "../render/PerformanceProfile.wang" as perf;
+import "../render/QualityBridge.wang" as bridge;
+import "../render/VirtualShadowMap.wang" as vsm;
 
 @Version("1")
 
@@ -78,6 +81,49 @@ pub class EditorState {
     gi_on: bool;
     gi_volume: autogi.AutoGiVolume;
     gi_t: float64;
+    quality: perf.QualitySettings;
+    quality_applied: bool;
+    quality_text: string;
+    quality_gi: autogi.AutoGiConfig;
+    quality_vsm: vsm.VsmCache;
+    quality_particles: int64;
+    quality_vfx: int64;
+    quality_lod_error_q16: int64;
+
+    fn SyncQuality() {
+        if (!self.quality_applied) { return; }
+        self.doc.sc.light.casts_shadow = self.quality.virtual_shadow_map;
+        self.post_on = self.quality.post_quality >= 2;
+        self.quality_gi = bridge.AutoGiFromQuality(self.quality);
+        self.quality_vsm = bridge.VsmCacheFromQuality(self.quality);
+        self.quality_particles = bridge.ParticlePoolCapacity(self.quality);
+        self.quality_vfx = bridge.VfxCapacity(self.quality);
+        self.quality_lod_error_q16 = bridge.LodErrorLimit(4096, self.quality);
+        if (self.quality_gi.enabled) {
+            if (!self.gi_on) { self.BakeGi(self.quality_gi); }
+        } else if (self.gi_on) {
+            self.DisableGi();
+        }
+        if (self.quality.virtual_shadow_map && self.quality_vsm.ok) {
+            let requests: List<vsm.VsmRequest> = List.New();
+            var level: int64 = 0;
+            while (level < self.quality_vsm.config.clipmaps) {
+                requests.Push(vsm.VsmRequestNew(level, 0, 0, level + 1));
+                level += 1;
+            }
+            vsm.VsmPlan(self.quality_vsm, requests, 0);
+        }
+    }
+
+    fn ApplyQuality(tier: int64, overrides: perf.Overrides) -> perf.AdjustResult {
+        let result = perf.Resolve(tier, overrides);
+        if (!result.ok) { return result; }
+        self.quality = result.settings;
+        self.quality_applied = true;
+        self.quality_text = perf.SettingsText(result.settings);
+        self.SyncQuality();
+        return result;
+    }
 
     pub fn SelectChanged(id: int64) {
         self.selected = id;
@@ -414,6 +460,12 @@ pub fn EditorNew(w: int64, h: int64) -> EditorState {
         gi_on: false,
         gi_volume: gi.owner.Get(),
         gi_t: 0.0,
+        quality: perf.Preset(2),
+        quality_applied: false,
+        quality_text: perf.SettingsText(perf.Preset(2)),
+        quality_gi: autogi.AutoGiConfigDefault(),
+        quality_vsm: vsm.VsmCacheNew(vsm.VsmConfigNew(1024, 1, 1, 1)),
+        quality_particles: 0, quality_vfx: 0, quality_lod_error_q16: 0,
     };
 }
 
@@ -446,6 +498,25 @@ pub fn EditorGiEnabled(st: EditorState) -> bool {
 pub fn EditorSetGiTime(st: EditorState, t: float64) -> bool {
     return st.SetGiTime(t);
 }
+
+pub fn EditorSetQuality(st: EditorState, tier: int64) -> perf.AdjustResult {
+    return st.ApplyQuality(tier, perf.NewOverrides());
+}
+
+pub fn EditorSetQualityOverrides(st: EditorState, tier: int64, overrides: perf.Overrides) -> perf.AdjustResult {
+    return st.ApplyQuality(tier, overrides);
+}
+
+pub fn EditorQualityApplied(st: EditorState) -> bool { return st.quality_applied; }
+pub fn EditorQualityTier(st: EditorState) -> int64 { return st.quality.tier; }
+pub fn EditorQualityText(st: EditorState) -> string { return st.quality_text; }
+pub fn EditorQualityJson(st: EditorState) -> string { return perf.SettingsJson(st.quality); }
+pub fn EditorQualityGiProbes(st: EditorState) -> int64 { return st.quality_gi.max_probes; }
+pub fn EditorQualityGiEnabled(st: EditorState) -> bool { return st.gi_on && st.quality_gi.enabled; }
+pub fn EditorQualityVsmResident(st: EditorState) -> int64 { return vsm.VsmResident(st.quality_vsm); }
+pub fn EditorQualityParticles(st: EditorState) -> int64 { return st.quality_particles; }
+pub fn EditorQualityVfx(st: EditorState) -> int64 { return st.quality_vfx; }
+pub fn EditorQualityLodError(st: EditorState) -> int64 { return st.quality_lod_error_q16; }
 
 pub fn EditorLoadFont(st: EditorState, key: string, path: string, revision: int64) -> fonts.FontLoadResult {
     return fonts.FontStoreLoad(st.fonts, key, path, revision);
@@ -1275,6 +1346,7 @@ fn DrawPanels(st: EditorState, img: image.Image) -> [int64] {
 // ---------------------------------------------------------------------------
 
 pub fn EditorRender(st: EditorState, frame: image.Image) -> EditorStats {
+    st.SyncQuality();
     // fixed step: simulation stays a pure (state, dt) function
     EditorTickComponents(st, 1.0 / 60.0);
     let frameStarted = Time.NowMs();

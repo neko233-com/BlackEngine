@@ -1,0 +1,112 @@
+// Bake a Wavefront OBJ mesh into a VGSP cluster page asset for the WebGPU player.
+// Usage: wang run src/tools/VirtualGeometryBake.wang -- input.obj out_dir [group=4] [leaf_error=0] [per_page=2]
+import os;
+import binary;
+import "../scene/ObjLoader.wang" as obj;
+import "../graphics/VirtualGeometryBake.wang" as bake;
+import "../graphics/VirtualGeometryStream.wang" as stream;
+@Version("1")
+
+fn IntArg(args: List<string>, index: int32, fallback: int64) -> int64 {
+    if (index >= args.Len()) { return fallback; }
+    let text = args.Get(index).Trim();
+    if (text == "") { return fallback; }
+    return text.ToI64();
+}
+
+class BinWriter {
+    data: bytes;
+    fn U32(off: int32, value: int64) {
+        var x = value;
+        var i: int32 = 0;
+        while (i < 4) {
+            self.data[off + i] = (x % 256) as int32;
+            x = x / 256;
+            i += 1;
+        }
+    }
+    fn F32(off: int32, value: float64) {
+        let bits = Math.Float32ToBits(value as float32) as int64;
+        self.U32(off, bits);
+    }
+}
+
+fn Read(path: string) -> string {
+    let stat = Sys.FsStat(path, false);
+    if (!Json.AsBool(Json.Get(stat, "ok"))) { return ""; }
+    let info = Json.Get(stat, "value");
+    if (!Json.AsBool(Json.Get(info, "is_file")) || Json.AsBool(Json.Get(info, "is_symlink")) ||
+        Json.AsI64(Json.Get(info, "size")) < 1 || Json.AsI64(Json.Get(info, "size")) > 16777216) { return ""; }
+    let result = Sys.FsReadText(path);
+    if (!Json.AsBool(Json.Get(result, "ok"))) { return ""; }
+    return Json.AsString(Json.Get(result, "value"));
+}
+
+fn main() {
+    let args = os.args();
+    if (args.Len() < 2 || args.Len() > 5) {
+        Io.Println("error: usage: VirtualGeometryBake.wang <input.obj> <out_dir> [group=4] [leaf_error=0] [per_page=2]");
+        return;
+    }
+    let text = Read(args.Get(0));
+    if (text == "") { Io.Println("error: OBJ missing, unreadable, symlink or larger than 16 MiB"); return; }
+    let mesh = obj.ObjLoadText(text);
+    let group = IntArg(args, 2, 4);
+    let leaf = IntArg(args, 3, 0);
+    let perPage = IntArg(args, 4, 2);
+    if (group < 1 || group > 1024 || leaf < 0 || perPage < 1 || perPage > 1048576) {
+        Io.Println("error: invalid group, leaf error or clusters-per-page");
+        return;
+    }
+    let result = bake.FromMesh(mesh, group, leaf);
+    if (!result.ok) { Io.Println("error: " + result.error); return; }
+    let pages = stream.Pages(result.mesh, perPage);
+    if (pages.Len() == 0) { Io.Println("error: bake produced no pages"); return; }
+    let dir = args.Get(1);
+    let made = Sys.FsMkdir(dir);
+    var total: int64 = 0;
+    var i: int32 = 0;
+    while (i < pages.Len()) {
+        let p = pages.Get(i);
+        let data = stream.EncodePage(result.mesh, p);
+        if ((data.Len() as int64) != p.bytes) { Io.Println("error: page encode failed " + ToString(p.id)); return; }
+        let saved = Sys.FsWriteByteBuf(dir + "/page-" + ToString(p.id) + ".vgp", data);
+        if (!Json.AsBool(Json.Get(saved, "ok"))) { Io.Println("error: page write failed " + ToString(p.id)); return; }
+        total += p.bytes;
+        i += 1;
+    }
+    let manifest = bake.Manifest(pages, result.mesh.clusters.Len() as int64);
+    let saved = Sys.FsWriteTextAtomic(dir + "/virtual-geometry.json", manifest);
+    if (!Json.AsBool(Json.Get(saved, "ok"))) { Io.Println("error: manifest write failed"); return; }
+    let vertexCount = mesh.positions.Len() / 3;
+    let indexCount = mesh.indices.Len();
+    let geoBytes = 16 + vertexCount * 12 + indexCount * 4;
+    let geo = Bytes.New(geoBytes);
+    let writer = new BinWriter { data: geo };
+    binary.copy(geo, 0, "VGG1".AsBytes(), 0, 4);
+    writer.U32(4, 1);
+    writer.U32(8, vertexCount as int64);
+    writer.U32(12, indexCount as int64);
+    var off: int32 = 16;
+    var pi: int32 = 0;
+    while (pi < mesh.positions.Len()) {
+        writer.F32(off, mesh.positions.Get(pi));
+        off += 4;
+        pi += 1;
+    }
+    pi = 0;
+    while (pi < mesh.indices.Len()) {
+        writer.U32(off, mesh.indices.Get(pi));
+        off += 4;
+        pi += 1;
+    }
+    let geoSaved = Sys.FsWriteByteBuf(dir + "/virtual-geometry.bin", geo);
+    if (!Json.AsBool(Json.Get(geoSaved, "ok"))) { Io.Println("error: geometry write failed"); return; }
+    let report = Json.Object();
+    Json.Put(report, "ok", Json.FromBool(true));
+    Json.Put(report, "clusters", Json.FromI64(result.mesh.clusters.Len() as int64));
+    Json.Put(report, "pages", Json.FromI64(pages.Len() as int64));
+    Json.Put(report, "bytes", Json.FromI64(total));
+    Json.Put(report, "triangles", Json.FromI64((indexCount / 3) as int64));
+    Io.Println(Json.Stringify(report));
+}

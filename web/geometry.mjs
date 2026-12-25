@@ -27,11 +27,20 @@ export function material(code) {
   return surface - 256;
 }
 
-function validateScene(values) {
+export const BE2_MAX_TRIANGLES = 65536;
+export const BEM3_MAX_TRIANGLES = 1048576;
+export const sceneLimit = (21 + 33 * BEM3_MAX_TRIANGLES) * 4 + 65536 * 4 + 24;
+
+function isBem3(bytes) {
+  return bytes instanceof Uint8Array && bytes.length >= 24 &&
+    bytes[0] === 66 && bytes[1] === 69 && bytes[2] === 77 && bytes[3] === 51;
+}
+
+function validateScene(values, maxTriangles = BE2_MAX_TRIANGLES) {
   const behavior = readBehavior(values);
   const start = behavior ? VERTEX_OFFSET : 21;
   const triangles = (values.length - start) / 33;
-  if (!Number.isInteger(triangles) || triangles < 1 || values.length > 21 + 33 * 65536) throw Error("invalid BE2 length");
+  if (!Number.isInteger(triangles) || triangles < 1 || triangles > maxTriangles) throw Error("invalid BE2 length");
   let maxLayer = 0;
   for (let i = 0; i < values.length; ++i) {
     if (i >= 21 && i < start) continue;
@@ -49,19 +58,47 @@ function validateScene(values) {
   return {maxLayer,behavior,start};
 }
 
-export const sceneLimit = (21 + 33 * 65536) * 4;
+function decodeBem3Values(bytes) {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  if (view.getUint32(4, true) !== 1) throw Error("unsupported BEM3 version");
+  const flags = view.getUint32(8, true);
+  if (flags & ~1) throw Error("invalid BEM3 flags");
+  const chunkCount = view.getUint32(12, true), triangleCount = view.getUint32(16, true);
+  if (view.getUint32(20, true) !== 0) throw Error("invalid BEM3 reserved");
+  if (chunkCount < 1 || chunkCount > 65536 || triangleCount < 1 || triangleCount > BEM3_MAX_TRIANGLES) {
+    throw Error("invalid BEM3 counts");
+  }
+  const prefix = flags & 1 ? 120 : 21;
+  const headerBytes = 24 + prefix * 4;
+  if (bytes.length < headerBytes + chunkCount * 4 + triangleCount * 132) throw Error("short BEM3 file");
+  const values = new Float32Array(prefix + triangleCount * 33);
+  for (let i = 0; i < prefix; ++i) values[i] = view.getFloat32(24 + i * 4, true);
+  let at = headerBytes, done = 0;
+  for (let c = 0; c < chunkCount; c++) {
+    const count = view.getUint32(at, true); at += 4;
+    if (count < 1 || count > 65536 || done + count > triangleCount) throw Error("invalid BEM3 chunk");
+    for (let k = 0; k < count * 33; ++k) {
+      values[prefix + done * 33 + k] = view.getFloat32(at + k * 4, true);
+    }
+    at += count * 132;
+    done += count;
+  }
+  if (done !== triangleCount || at !== bytes.length) throw Error("invalid BEM3 length");
+  return {values, maxTriangles: BEM3_MAX_TRIANGLES};
+}
 
 function decodeValues(bytes) {
-  if (bytes.byteLength % 4 || bytes.byteLength > sceneLimit) throw Error("invalid BE2 length");
+  if (isBem3(bytes)) return decodeBem3Values(bytes);
+  if (bytes.byteLength % 4 || bytes.byteLength > (21 + 33 * BE2_MAX_TRIANGLES) * 4) throw Error("invalid BE2 length");
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
   const values = new Float32Array(bytes.byteLength / 4);
   for (let i = 0; i < values.length; ++i) values[i] = view.getFloat32(i * 4, true);
-  return values;
+  return {values, maxTriangles: BE2_MAX_TRIANGLES};
 }
 
 export function decodeScene(bytes, pairedLayers) {
-  const values = decodeValues(bytes);
-  const {maxLayer} = validateScene(values);
+  const {values, maxTriangles} = decodeValues(bytes);
+  const {maxLayer} = validateScene(values, maxTriangles);
   if (pairedLayers === undefined && maxLayer > 1) throw Error("multi-layer BE2 requires BE4");
   if (maxLayer > pairedLayers) throw Error("missing BE4 texture layer");
   return values;
@@ -111,11 +148,12 @@ export async function geometry(runtime, payload) {
 // Package data and Wang-generated primitives converge before any GPU upload.
 // Both must pass checkEmbedded against the actual texture and feed mode.
 export function bakedGeometry(bytes) {
-  return initial(decodeValues(bytes));
+  const {values, maxTriangles} = decodeValues(bytes);
+  return initial(values, maxTriangles);
 }
 
-function initial(values) {
-  const {maxLayer,behavior,start} = validateScene(values);
+function initial(values, maxTriangles = BE2_MAX_TRIANGLES) {
+  const {maxLayer,behavior,start} = validateScene(values, maxTriangles);
   // 28 camera words, then the Wang project ABI (17 aligned vec4 slots).
   // All-zero poses are the identity for presentation-only players.
   const uniforms = new Float32Array(28 + 68);

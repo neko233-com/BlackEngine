@@ -1,0 +1,520 @@
+// Deferred PBR material graphs with a vertex displacement stage and four
+// G-buffer render targets. Consumes be.shadergraph/1 subgraphs for every slot;
+// emits WGSL (WebGPU), GLSL 330 (desktop GL) and MSL (Metal). No GPU/IO.
+import jsonwire;
+import "ShaderGraph.wang" as sg;
+@Version("1")
+
+let SLOTS: List<string> = ["base_color", "metallic", "roughness", "normal", "emissive"];
+
+pub class PbrGraph {
+    ok: bool;
+    error: string;
+    name: string;
+    hash: int64;
+    vertex: sg.Graph;
+    base_color: sg.Graph;
+    metallic: sg.Graph;
+    roughness: sg.Graph;
+    normal: sg.Graph;
+    emissive: sg.Graph;
+    c_base_color: int64;
+    c_metallic: int64;
+    c_roughness: int64;
+    c_normal: int64;
+    c_emissive: int64;
+}
+
+fn Fail(reason: string) -> PbrGraph {
+    return new PbrGraph { ok: false, error: reason, name: "", hash: 0,
+        vertex: sg.Compile(""), base_color: sg.Compile(""), metallic: sg.Compile(""),
+        roughness: sg.Compile(""), normal: sg.Compile(""), emissive: sg.Compile(""),
+        c_base_color: 0, c_metallic: 0, c_roughness: 0, c_normal: 1000, c_emissive: 0 };
+}
+
+fn Scan(text: string) -> bool {
+    if (text == "" || text.Len() > 4194304) { return false; }
+    let data = text.AsBytes();
+    let scan = jsonwire.scan_window(data, 0, data.Len(), 4194304, 9, 524288);
+    if (!scan.ok || scan.tokens.Len() < 2 || scan.tokens.Get(0).kind != "object_start") { return false; }
+    let owners: List<int32> = List.New();
+    let seen: Map<string,bool> = Map.New();
+    var i: int32 = 0;
+    while (i < scan.tokens.Len()) {
+        let t = scan.tokens.Get(i);
+        if (t.kind == "object_start") { owners.Push(i); }
+        if (t.kind == "object_end") { owners.Pop(); }
+        if (t.kind == "key") {
+            let raw = jsonwire.decode_string_window(data, t.start, t.end - t.start, 256, 128);
+            if (!raw.ok) { return false; }
+            let key = ToString(owners.Get(owners.Len() - 1)) + ":" + raw.data.AsString();
+            if (seen.Has(key)) { return false; }
+            seen.Set(key, true);
+        } else if (t.kind == "number") {
+            if (t.end - t.start > 10) { return false; }
+            var k: int32 = t.start;
+            while (k < t.end) {
+                if (data[k] < 48 || data[k] > 57) { return false; }
+                k += 1;
+            }
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn ConstLimit(slot: string) -> int64 {
+    if (slot == "base_color" || slot == "emissive") { return 4000; }
+    return 1000;
+}
+
+fn SlotInt(row: json, slot: string) -> int64 {
+    if (Json.Type(row) != "int" && Json.Type(row) != "number") { return -1; }
+    let v = Json.AsI64(row);
+    let high = ConstLimit(slot);
+    if (v < 0 || v > high) { return -1; }
+    return v;
+}
+
+pub fn Compile(text: string) -> PbrGraph {
+    if (!Scan(text)) { return Fail("malformed PBR document, duplicate keys or unsupported numbers"); }
+    let root = Json.Parse(text);
+    if (Json.Keys(root).Len() != 4 || Json.AsString(Json.Get(root, "format")) != "be.shadergraph.pbr/1") {
+        return Fail("expected be.shadergraph.pbr/1 with format, name, vertex and g_buffer");
+    }
+    let name = Json.AsString(Json.Get(root, "name"));
+    if (name == "" || name.Len() > 64 || name.Trim() != name) { return Fail("invalid PBR graph name"); }
+    let vertexNode = Json.Get(root, "vertex");
+    if (Json.Type(vertexNode) != "object") { return Fail("vertex must be a be.shadergraph/1 graph"); }
+    let vertex = sg.Compile(Json.Stringify(vertexNode));
+    if (!vertex.ok) { return Fail("vertex: " + vertex.error); }
+    let gb = Json.Get(root, "g_buffer");
+    if (Json.Type(gb) != "object" || Json.Keys(gb).Len() != SLOTS.Len()) {
+        return Fail("g_buffer requires base_color, metallic, roughness, normal and emissive");
+    }
+    var g_base = sg.Compile(""); var g_metal = sg.Compile(""); var g_rough = sg.Compile("");
+    var g_normal = sg.Compile(""); var g_emissive = sg.Compile("");
+    var c_base: int64 = -1; var c_metal: int64 = -1; var c_rough: int64 = -1;
+    var c_normal: int64 = -1; var c_emissive: int64 = -1;
+    var i: int32 = 0;
+    while (i < SLOTS.Len()) {
+        let slot = SLOTS.Get(i);
+        if (!Json.Has(gb, slot)) { return Fail("missing g_buffer slot " + slot); }
+        let row = Json.Get(gb, slot);
+        let kind = Json.Type(row);
+        if (kind == "int" || kind == "number") {
+            let c = SlotInt(row, slot);
+            if (c < 0) { return Fail("invalid constant for " + slot); }
+            if (slot == "base_color") { c_base = c; }
+            else if (slot == "metallic") { c_metal = c; }
+            else if (slot == "roughness") { c_rough = c; }
+            else if (slot == "normal") { c_normal = c; }
+            else { c_emissive = c; }
+        } else if (kind == "object") {
+            let sub = sg.Compile(Json.Stringify(row));
+            if (!sub.ok) { return Fail(slot + ": " + sub.error); }
+            if (slot == "base_color") { g_base = sub; }
+            else if (slot == "metallic") { g_metal = sub; }
+            else if (slot == "roughness") { g_rough = sub; }
+            else if (slot == "normal") { g_normal = sub; }
+            else { g_emissive = sub; }
+        } else {
+            return Fail("slot " + slot + " must be an integer or a be.shadergraph/1 graph");
+        }
+        i += 1;
+    }
+    if (c_base < 0) { c_base = 0; }
+    if (c_metal < 0) { c_metal = 0; }
+    if (c_rough < 0) { c_rough = 500; }
+    if (c_normal < 0) { c_normal = 1000; }
+    if (c_emissive < 0) { c_emissive = 0; }
+    var h: int64 = 2166136261;
+    let nameBytes = name.AsBytes();
+    i = 0;
+    while (i < nameBytes.Len()) { h = (h * 65537 + nameBytes[i]) % 2147483647; i += 1; }
+    h = (h * 65537 + vertex.hash) % 2147483647;
+    h = (h * 65537 + g_base.hash) % 2147483647;
+    h = (h * 65537 + g_metal.hash) % 2147483647;
+    h = (h * 65537 + g_rough.hash) % 2147483647;
+    h = (h * 65537 + g_normal.hash) % 2147483647;
+    h = (h * 65537 + g_emissive.hash) % 2147483647;
+    h = (h * 65537 + c_base * 7 + c_metal * 13 + c_rough * 17 + c_normal * 19 + c_emissive * 23) % 2147483647;
+    return new PbrGraph { ok: true, error: "", name: name, hash: h,
+        vertex: vertex, base_color: g_base, metallic: g_metal, roughness: g_rough,
+        normal: g_normal, emissive: g_emissive,
+        c_base_color: c_base, c_metallic: c_metal, c_roughness: c_rough,
+        c_normal: c_normal, c_emissive: c_emissive };
+}
+
+fn Construct(target: string, inner: string) -> string {
+    if (target == "wgsl") { return "vec4<f32>(" + inner + ")"; }
+    if (target == "glsl") { return "vec4(" + inner + ")"; }
+    return "float4(" + inner + ")";
+}
+
+fn Scalar4(target: string, value: int64) -> string {
+    let v = (value as float64) / 1000.0;
+    let s = ToString(value) + ".0/1000.0";
+    return Construct(target, s + ", " + s + ", " + s + ", 1.0");
+}
+
+fn Scalar1(target: string, value: int64) -> string {
+    return Construct(target, ToString(value) + ".0/1000.0");
+}
+
+fn VertexBindings(target: string) -> sg.Bindings {
+    let b = sg.DefaultBindings(target);
+    if (target == "wgsl") {
+        b.tex_prefix = "textureSampleLevel(materialTexture, materialSampler, ";
+        b.tex_suffix = ".xy, 0.0)";
+        return b;
+    }
+    if (target == "glsl") {
+        b.uv = "vec4(graphUv.x, graphUv.y, 0.0, 1.0)";
+        b.color = "graphColor";
+        b.time = "vec4(materialParams.x)";
+        b.tex_prefix = "textureLod(materialTexture, ";
+        b.tex_suffix = ".xy, 0.0)";
+        return b;
+    }
+    b.tex_prefix = "materialTexture.sampleLevel(materialSampler, ";
+    b.tex_suffix = ".xy, 0.0)";
+    return b;
+}
+
+fn FragmentBindings(target: string) -> sg.Bindings {
+    let b = sg.DefaultBindings(target);
+    if (target == "glsl") { b.tex_prefix = "texture(materialTexture, "; }
+    return b;
+}
+
+fn SlotDecl(target: string, name: string, expr: string) -> string {
+    if (target == "wgsl") { return "    let " + name + ": vec4<f32> = " + expr + ";" + r#"
+"#; }
+    if (target == "glsl") { return "    vec4 " + name + " = " + expr + ";" + r#"
+"#; }
+    return "    float4 " + name + " = " + expr + ";" + r#"
+"#;
+}
+
+fn SlotExpr(target: string, slot: string, g: sg.Graph, prefix: string,
+            c: int64, b: sg.Bindings) -> string {
+    let name = prefix + "slot";
+    var constExpr = Scalar4(target, c);
+    if (slot == "metallic" || slot == "roughness") { constExpr = Scalar1(target, c); }
+    else if (slot == "normal") {
+        if (target == "wgsl") {
+            constExpr = "vec4<f32>(0.0, 0.0, " + ToString(c) + ".0/1000.0, 1.0)";
+        } else if (target == "glsl") {
+            constExpr = "vec4(0.0, 0.0, " + ToString(c) + ".0/1000.0, 1.0)";
+        } else {
+            constExpr = "float4(0.0, 0.0, " + ToString(c) + ".0/1000.0, 1.0)";
+        }
+    }
+    if (!g.ok) { return SlotDecl(target, name, constExpr); }
+    let body = sg.EmitBody(g, target, prefix, b);
+    var expr = body.base;
+    if (slot == "emissive" && body.emission != Construct(target, "0.0, 0.0, 0.0, 0.0")) {
+        expr = body.base + " + " + body.emission;
+    }
+    return body.body + SlotDecl(target, name, expr);
+}
+
+fn HashTarget(h0: int64, target: string) -> int64 {
+    var h = h0;
+    let bytes = target.AsBytes();
+    var i: int32 = 0;
+    while (i < bytes.Len()) { h = (h * 65537 + bytes[i]) % 2147483647; i += 1; }
+    return h;
+}
+
+pub fn Emit(p: PbrGraph, target: string) -> sg.Code {
+    if (!p.ok) {
+        return new sg.Code { ok: false, error: "cannot emit: " + p.error,
+            target: target, source: "", hash: 0 };
+    }
+    if (target != "wgsl" && target != "glsl" && target != "msl") {
+        return new sg.Code { ok: false, error: "expected target wgsl, glsl or msl",
+            target: target, source: "", hash: 0 };
+    }
+    let vb = VertexBindings(target);
+    let fb = FragmentBindings(target);
+    let vbody = sg.EmitBody(p.vertex, target, "v_", vb);
+    let bc = SlotExpr(target, "base_color", p.base_color, "bc_", p.c_base_color, fb);
+    let metal = SlotExpr(target, "metallic", p.metallic, "mt_", p.c_metallic, fb);
+    let rough = SlotExpr(target, "roughness", p.roughness, "rg_", p.c_roughness, fb);
+    let norm = SlotExpr(target, "normal", p.normal, "nm_", p.c_normal, fb);
+    let em = SlotExpr(target, "emissive", p.emissive, "em_", p.c_emissive, fb);
+    var src = "";
+    if (target == "wgsl") {
+        src = r#"// Generated by BlackEngine-ShaderGraph (be.shadergraph.pbr/1). Do not edit.
+struct MaterialParams { time: f32, pad0: f32, pad1: f32, pad2: f32 };
+struct SceneUniforms { view_proj: mat4x4<f32> };
+
+@group(0) @binding(0) var<uniform> material: MaterialParams;
+@group(0) @binding(1) var materialTexture: texture_2d<f32>;
+@group(0) @binding(2) var materialSampler: sampler;
+@group(0) @binding(3) var<uniform> scene: SceneUniforms;
+
+struct VertexInput {
+    @location(0) position: vec3<f32>,
+    @location(1) normal: vec3<f32>,
+    @location(2) uv: vec2<f32>,
+    @location(3) color: vec4<f32>,
+};
+struct VertexOutput {
+    @builtin(position) clip: vec4<f32>,
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+    @location(2) world_pos: vec3<f32>,
+    @location(3) normal: vec3<f32>,
+};
+struct GBufferOut {
+    @location(0) base_color: vec4<f32>,
+    @location(1) metallic_roughness: vec4<f32>,
+    @location(2) normal_depth: vec4<f32>,
+    @location(3) emissive: vec4<f32>,
+};
+
+@vertex
+fn vertex_main(input: VertexInput) -> VertexOutput {
+"#;
+        src = src + vbody.body +
+            "    let displacement: f32 = " + vbody.base + ".r / 1000.0;" + r#"
+"# +
+            "    let displaced: vec3<f32> = input.position + input.normal * displacement;" + r#"
+"# +
+            "    var out: VertexOutput;" + r#"
+"# +
+            "    out.clip = scene.view_proj * vec4<f32>(displaced, 1.0);" + r#"
+"# +
+            "    out.uv = input.uv; out.color = input.color;" + r#"
+"# +
+            "    out.world_pos = displaced; out.normal = input.normal;" + r#"
+"# +
+            "    return out;" + r#"
+}
+@fragment
+fn fragment_main(input: VertexOutput) -> GBufferOut {
+"#;
+    } else if (target == "glsl") {
+        src = r#"#version 330
+// Generated by BlackEngine-ShaderGraph (be.shadergraph.pbr/1). Do not edit.
+uniform mat4 viewProj;
+uniform vec4 materialParams;
+uniform sampler2D materialTexture;
+layout(location = 0) in vec3 position;
+layout(location = 1) in vec3 normal;
+layout(location = 2) in vec2 graphUv;
+layout(location = 3) in vec4 graphColor;
+out vec2 vUv;
+out vec4 vColor;
+out vec3 vWorldPos;
+out vec3 vNormal;
+layout(location = 0) out vec4 gBaseColor;
+layout(location = 1) out vec4 gMetallicRoughness;
+layout(location = 2) out vec4 gNormalDepth;
+layout(location = 3) out vec4 gEmissive;
+void vertex_main() {
+"#;
+        src = src + vbody.body +
+            "    float displacement = " + vbody.base + ".r / 1000.0;" + r#"
+"# +
+            "    vec3 displaced = position + normal * displacement;" + r#"
+"# +
+            "    gl_Position = viewProj * vec4(displaced, 1.0);" + r#"
+"# +
+            "    vUv = graphUv; vColor = graphColor;" + r#"
+"# +
+            "    vWorldPos = displaced; vNormal = normal;" + r#"
+}
+void main() {
+"#;
+    } else {
+        src = r#"// Generated by BlackEngine-ShaderGraph (be.shadergraph.pbr/1). Do not edit.
+#include <metal_stdlib>
+using namespace metal;
+
+struct MaterialParams { float time; float pad0; float pad1; float pad2; };
+struct SceneUniforms { float4x4 view_proj; };
+struct VertexIn {
+    float3 position [[attribute(0)]],
+    float3 normal [[attribute(1)]],
+    float2 uv [[attribute(2)]],
+    float4 color [[attribute(3)]],
+};
+struct VertexOut {
+    float4 clip [[position]],
+    float2 uv,
+    float4 color,
+    float3 world_pos,
+    float3 normal,
+};
+struct GBufferOut {
+    float4 base_color [[color(0)]],
+    float4 metallic_roughness [[color(1)]],
+    float4 normal_depth [[color(2)]],
+    float4 emissive [[color(3)]],
+};
+
+vertex VertexOut vertex_main(VertexIn in [[stage_in]],
+                             constant MaterialParams& params [[buffer(0)]],
+                             texture2d<float> materialTexture [[texture(0)]],
+                             sampler materialSampler [[sampler(0)]],
+                             constant SceneUniforms& scene [[buffer(1)]]) {
+"#;
+        src = src + vbody.body +
+            "    float displacement = " + vbody.base + ".r / 1000.0;" + r#"
+"# +
+            "    float3 displaced = in.position + in.normal * displacement;" + r#"
+"# +
+            "    VertexOut out;" + r#"
+"# +
+            "    out.clip = scene.view_proj * float4(displaced, 1.0);" + r#"
+"# +
+            "    out.uv = in.uv; out.color = in.color;" + r#"
+"# +
+            "    out.world_pos = displaced; out.normal = in.normal;" + r#"
+"# +
+            "    return out;" + r#"
+}
+fragment GBufferOut fragment_main(VertexOut in [[stage_in]],
+                                  constant MaterialParams& params [[buffer(0)]],
+                                  texture2d<float> materialTexture [[texture(0)]],
+                                  sampler materialSampler [[sampler(0)]]) {
+"#;
+    }
+    src = src + bc + r#"
+"# + metal + r#"
+"# + rough + r#"
+"# + norm + r#"
+"# + em + r#"
+"#;
+    if (target == "wgsl") {
+        src = src +
+            "    let gbc: vec4<f32> = bc_slot;" + r#"
+"# +
+            "    let gmetal: f32 = clamp(mt_slot.r, 0.0, 1.0);" + r#"
+"# +
+            "    let grough: f32 = clamp(rg_slot.r, 0.0, 1.0);" + r#"
+"# +
+            "    let gnorm: vec3<f32> = normalize(nm_slot.rgb + vec3<f32>(0.0, 0.0, 0.000001));" + r#"
+"# +
+            "    let gem: vec3<f32> = max(em_slot.rgb, vec3<f32>(0.0));" + r#"
+"# +
+            "    var out: GBufferOut;" + r#"
+"# +
+            "    out.base_color = vec4<f32>(clamp(gbc.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), clamp(gbc.a, 0.0, 1.0));" + r#"
+"# +
+            "    out.metallic_roughness = vec4<f32>(gmetal, grough, 0.0, 1.0);" + r#"
+"# +
+            "    out.normal_depth = vec4<f32>(gnorm * 0.5 + vec3<f32>(0.5), input.clip.z / input.clip.w);" + r#"
+"# +
+            "    out.emissive = vec4<f32>(gem, 1.0);" + r#"
+"# +
+            "    return out;" + r#"
+}
+"#;
+    } else if (target == "glsl") {
+        src = src +
+            "    vec4 gbc = bc_slot;" + r#"
+"# +
+            "    float gmetal = clamp(mt_slot.r, 0.0, 1.0);" + r#"
+"# +
+            "    float grough = clamp(rg_slot.r, 0.0, 1.0);" + r#"
+"# +
+            "    vec3 gnorm = normalize(nm_slot.rgb + vec3(0.0, 0.0, 0.000001));" + r#"
+"# +
+            "    vec3 gem = max(em_slot.rgb, vec3(0.0));" + r#"
+"# +
+            "    gBaseColor = vec4(clamp(gbc.rgb, 0.0, 1.0), clamp(gbc.a, 0.0, 1.0));" + r#"
+"# +
+            "    gMetallicRoughness = vec4(gmetal, grough, 0.0, 1.0);" + r#"
+"# +
+            "    gNormalDepth = vec4(gnorm * 0.5 + 0.5, gl_FragCoord.z);" + r#"
+"# +
+            "    gEmissive = vec4(gem, 1.0);" + r#"
+}
+"#;
+    } else {
+        src = src +
+            "    float4 gbc = bc_slot;" + r#"
+"# +
+            "    float gmetal = clamp(mt_slot.r, 0.0, 1.0);" + r#"
+"# +
+            "    float grough = clamp(rg_slot.r, 0.0, 1.0);" + r#"
+"# +
+            "    float3 gnorm = normalize(nm_slot.rgb + float3(0.0, 0.0, 0.000001));" + r#"
+"# +
+            "    float3 gem = max(em_slot.rgb, float3(0.0));" + r#"
+"# +
+            "    GBufferOut out;" + r#"
+"# +
+            "    out.base_color = float4(clamp(gbc.rgb, 0.0, 1.0), clamp(gbc.a, 0.0, 1.0));" + r#"
+"# +
+            "    out.metallic_roughness = float4(gmetal, grough, 0.0, 1.0);" + r#"
+"# +
+            "    out.normal_depth = float4(gnorm * 0.5 + 0.5, in.clip.z / in.clip.w);" + r#"
+"# +
+            "    out.emissive = float4(gem, 1.0);" + r#"
+"# +
+            "    return out;" + r#"
+}
+"#;
+    }
+    return new sg.Code { ok: true, error: "", target: target, source: src, hash: HashTarget(p.hash, target) };
+}
+
+pub fn Wgsl(p: PbrGraph) -> sg.Code { return Emit(p, "wgsl"); }
+pub fn Glsl(p: PbrGraph) -> sg.Code { return Emit(p, "glsl"); }
+pub fn Msl(p: PbrGraph) -> sg.Code { return Emit(p, "msl"); }
+
+pub fn Example() -> string {
+    let vertex = r#"{"format":"be.shadergraph/1","name":"Displace","nodes":[
+        {"id":1,"kind":"UV"},
+        {"id":2,"kind":"Time"},
+        {"id":3,"kind":"Scalar","value":250},
+        {"id":4,"kind":"Multiply","a":2,"b":3},
+        {"id":5,"kind":"Sin","a":4},
+        {"id":6,"kind":"Saturate","a":5},
+        {"id":7,"kind":"Scalar","value":100},
+        {"id":8,"kind":"Multiply","a":6,"b":7},
+        {"id":9,"kind":"Texture","uv":1},
+        {"id":10,"kind":"Scalar","value":30},
+        {"id":11,"kind":"Multiply","a":9,"b":10},
+        {"id":12,"kind":"Add","a":8,"b":11},
+        {"id":13,"kind":"Output","color":12}
+    ]}"#;
+    let base = r#"{"format":"be.shadergraph/1","name":"Base","nodes":[
+        {"id":1,"kind":"UV"},
+        {"id":2,"kind":"Texture","uv":1},
+        {"id":3,"kind":"Constant","color":16711680},
+        {"id":4,"kind":"Multiply","a":2,"b":3},
+        {"id":5,"kind":"Output","color":4}
+    ]}"#;
+    let normal = r#"{"format":"be.shadergraph/1","name":"Normal","nodes":[
+        {"id":1,"kind":"UV"},
+        {"id":2,"kind":"Normalize","a":1},
+        {"id":3,"kind":"Output","color":2}
+    ]}"#;
+    let emissive = r#"{"format":"be.shadergraph/1","name":"Emissive","nodes":[
+        {"id":1,"kind":"Time"},
+        {"id":2,"kind":"Sin","a":1},
+        {"id":3,"kind":"Saturate","a":2},
+        {"id":4,"kind":"Scalar","value":500},
+        {"id":5,"kind":"Multiply","a":3,"b":4},
+        {"id":6,"kind":"Output","color":5}
+    ]}"#;
+    let o = Json.Object();
+    Json.Put(o, "format", Json.FromString("be.shadergraph.pbr/1"));
+    Json.Put(o, "name", Json.FromString("PbrSurface"));
+    Json.Put(o, "vertex", Json.Parse(vertex));
+    let gb = Json.Object();
+    Json.Put(gb, "base_color", Json.Parse(base));
+    Json.Put(gb, "metallic", Json.FromI64(250));
+    Json.Put(gb, "roughness", Json.FromI64(420));
+    Json.Put(gb, "normal", Json.Parse(normal));
+    Json.Put(gb, "emissive", Json.Parse(emissive));
+    Json.Put(o, "g_buffer", gb);
+    return Json.Stringify(o);
+}

@@ -1,0 +1,149 @@
+// Editor document model for ShaderGraph: core graph + node positions.
+// Pure Wang data validation; no UI or GPU dependency.
+import jsonwire;
+import "ShaderGraph.wang" as sg;
+@Version("1")
+
+pub class Layout {
+    ok: bool;
+    error: string;
+    positions: Map<int32,string>;
+    ids: List<int32>;
+
+    pub fn Text() -> string {
+        var text = "";
+        var i: int32 = 0;
+        while (i < self.ids.Len()) {
+            if (i > 0) { text = text + ";"; }
+            let id = self.ids.Get(i);
+            text = text + ToString(id) + ":" + self.positions.Get(id);
+            i += 1;
+        }
+        return text;
+    }
+}
+
+pub class DocumentResult {
+    ok: bool;
+    error: string;
+    graph: string;
+    layout: string;
+    node_count: int32;
+    hash: int64;
+}
+
+fn ScanKeys(text: string, maxBytes: int32, maxTokens: int32) -> bool {
+    if (text == "" || text.Len() > maxBytes) { return false; }
+    let data = text.AsBytes();
+    let scan = jsonwire.scan_window(data, 0, data.Len(), maxBytes, 5, maxTokens);
+    if (!scan.ok || scan.tokens.Len() < 2 || scan.tokens.Get(0).kind != "object_start") { return false; }
+    let owners: List<int32> = List.New();
+    let seen: Map<string,bool> = Map.New();
+    var i: int32 = 0;
+    while (i < scan.tokens.Len()) {
+        let t = scan.tokens.Get(i);
+        if (t.kind == "object_start") { owners.Push(i); }
+        if (t.kind == "object_end") { owners.Pop(); }
+        if (t.kind == "key") {
+            let raw = jsonwire.decode_string_window(data, t.start, t.end - t.start, 256, 128);
+            if (!raw.ok) { return false; }
+            let key = ToString(owners.Get(owners.Len() - 1)) + ":" + raw.data.AsString();
+            if (seen.Has(key)) { return false; }
+            seen.Set(key, true);
+        }
+        i += 1;
+    }
+    return true;
+}
+
+fn IntField(row: json, key: string, low: int64, high: int64) -> int64 {
+    if (!Json.Has(row, key)) { return -1; }
+    let v = Json.Get(row, key);
+    if (Json.Type(v) != "int" && Json.Type(v) != "number") { return -1; }
+    let n = Json.AsI64(v);
+    if (n < low || n > high) { return -1; }
+    return n;
+}
+
+pub fn LayoutParse(text: string) -> Layout {
+    let bad = new Layout { ok: false, error: "", positions: Map.New(), ids: List.New() };
+    if (!ScanKeys(text, 1048576, 65536)) { bad.error = "malformed or duplicate-key layout"; return bad; }
+    let root = Json.Parse(text);
+    let names = Json.Keys(root);
+    if (names.Len() != 2 || Json.AsString(Json.Get(root, "format")) != "be.shadergraph.layout/1") {
+        bad.error = "expected be.shadergraph.layout/1 with format and nodes";
+        return bad;
+    }
+    let rows = Json.Get(root, "nodes");
+    if (Json.Type(rows) != "array" || Json.Len(rows) > 4096) { bad.error = "expected 0..4096 positions"; return bad; }
+    let positions: Map<int32,string> = Map.New();
+    let ids: List<int32> = List.New();
+    var i: int32 = 0;
+    while (i < Json.Len(rows)) {
+        let row = Json.Get(rows, "[" + ToString(i) + "]");
+        if (Json.Type(row) != "object" || Json.Keys(row).Len() != 3) {
+            bad.error = "expected id, x and y at position " + ToString(i); return bad;
+        }
+        let id = IntField(row, "id", 1, 65535);
+        let x = IntField(row, "x", -100000, 100000);
+        let y = IntField(row, "y", -100000, 100000);
+        if (id < 0 || x < 0 || y < 0 || positions.Has(id as int32)) {
+            bad.error = "invalid or duplicate position id at " + ToString(i); return bad;
+        }
+        positions.Set(id as int32, ToString(x) + "," + ToString(y));
+        ids.Push(id as int32);
+        i += 1;
+    }
+    var a: int32 = 1;
+    while (a < ids.Len()) {
+        let key = ids.Get(a);
+        var b = a - 1;
+        while (b >= 0 && ids.Get(b) > key) {
+            ids.Set(b + 1, ids.Get(b));
+            b -= 1;
+        }
+        ids.Set(b + 1, key);
+        a += 1;
+    }
+    return new Layout { ok: true, error: "", positions: positions, ids: ids };
+}
+
+pub fn Open(text: string) -> DocumentResult {
+    let bad = new DocumentResult { ok: false, error: "", graph: "", layout: "", node_count: 0, hash: 0 };
+    if (!ScanKeys(text, 4194304, 524288)) { bad.error = "malformed or duplicate-key document"; return bad; }
+    let root = Json.Parse(text);
+    if (Json.Keys(root).Len() != 3 || Json.AsString(Json.Get(root, "format")) != "be.shadergraph.editor/1") {
+        bad.error = "expected be.shadergraph.editor/1 with format, graph and layout";
+        return bad;
+    }
+    let graphNode = Json.Get(root, "graph");
+    let layoutNode = Json.Get(root, "layout");
+    if (Json.Type(graphNode) != "object" || Json.Type(layoutNode) != "object") {
+        bad.error = "graph and layout must be objects";
+        return bad;
+    }
+    let graphText = Json.Stringify(graphNode);
+    let layoutText = Json.Stringify(layoutNode);
+    let g = sg.Compile(graphText);
+    if (!g.ok) { bad.error = g.error; return bad; }
+    let layout = LayoutParse(layoutText);
+    if (!layout.ok) { bad.error = layout.error; return bad; }
+    var i: int32 = 0;
+    while (i < layout.ids.Len()) {
+        if (!g.index.Has(layout.ids.Get(i))) {
+            bad.error = "position refers to unknown node " + ToString(layout.ids.Get(i));
+            return bad;
+        }
+        i += 1;
+    }
+    return new DocumentResult { ok: true, error: "", graph: graphText, layout: layoutText,
+        node_count: g.Count(), hash: g.hash };
+}
+
+pub fn Serialize(graphText: string, layoutText: string) -> string {
+    let o = Json.Object();
+    Json.Put(o, "format", Json.FromString("be.shadergraph.editor/1"));
+    Json.Put(o, "graph", Json.Parse(graphText));
+    Json.Put(o, "layout", Json.Parse(layoutText));
+    return Json.Stringify(o);
+}

@@ -2,6 +2,7 @@
 param(
     [string]$Scene = "$PSScriptRoot/../assets/player.scene.json",
     [string]$OutFile = "$PSScriptRoot/../build/player.bemesh",
+    [switch]$Bem3,
     [switch]$Independent,
     [ref]$Dependencies,
     [switch]$InspectGltf,
@@ -109,6 +110,12 @@ try {
     }
     $n = ((Get-Item -LiteralPath $tmp).Length/4 - 21 - $prefix)/33
     if ($n -lt 1 -or $n -gt (65536-$prefix/33) -or $n % 1) { throw 'Invalid triangle count' }
+    if ($Bem3) {
+        $converted = "$tmp.bem3"
+        $null = Invoke-BeProcess $wang @('run',"$PSScriptRoot/../src/tools/ConvertBem3.wang",'--',$tmp,$converted,'65536') 120
+        [IO.File]::Delete($tmp)
+        $tmp = $converted
+    }
     [IO.File]::Move($tmp, $dest, $true)
     if ($null -ne $Dependencies) { $Dependencies.Value = $deps }
     "triangles=$n sha256=$((Get-FileHash -LiteralPath $dest).Hash) mesh=$dest"

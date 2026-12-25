@@ -4,7 +4,8 @@
 param(
     [string]$Kiri = '',
     [string]$WangLinux = '',
-    [string]$Image = ''
+    [string]$Image = '',
+    [switch]$UseHostWang
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -18,6 +19,7 @@ function New-CrossParams([hashtable]$Extra) {
     if ($Kiri) { $p['Kiri'] = $Kiri }
     if ($WangLinux) { $p['WangLinux'] = $WangLinux }
     if ($Image) { $p['Image'] = $Image }
+    if ($UseHostWang) { $p['UseHostWang'] = $true }
     return $p
 }
 

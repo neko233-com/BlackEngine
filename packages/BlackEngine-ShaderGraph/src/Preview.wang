@@ -1,0 +1,251 @@
+// CPU preview evaluator for ShaderGraph fragments. Uses the same topological
+// order and node semantics as the shader emitters, with a deterministic 8x8
+// checker texture and thousandths fixed-point RGB output. No GPU or IO.
+import "ShaderGraph.wang" as sg;
+@Version("1")
+
+pub class PreviewOptions {
+    ok: bool;
+    error: string;
+    width: int32;
+    height: int32;
+    time: int64; // thousandths of a second
+    vertex_color: int64;
+}
+
+pub class PreviewResult {
+    ok: bool;
+    error: string;
+    width: int32;
+    height: int32;
+    rgb: List<int64>; // packed RGB24, row-major top-left origin
+    hash: int64;
+}
+
+pub fn PreviewNew(width: int32, height: int32, time: int64, vertex_color: int64) -> PreviewOptions {
+    let o = new PreviewOptions { ok: false, error: "", width: width, height: height,
+        time: time, vertex_color: vertex_color };
+    if (width < 1 || width > 512 || height < 1 || height > 512) {
+        o.error = "preview requires 1..512 pixels"; return o;
+    }
+    if (time < 0 || time > 100000) { o.error = "preview time out of range"; return o; }
+    if (vertex_color < 0 || vertex_color > 16777215) { o.error = "expected RGB24 vertex color"; return o; }
+    o.ok = true;
+    return o;
+}
+
+fn Clamp01(v: float64) -> float64 {
+    if (v < 0.0) { return 0.0; }
+    if (v > 1.0) { return 1.0; }
+    return v;
+}
+fn Byte(v: float64) -> int64 {
+    let c = Clamp01(v) * 255.0 + 0.5;
+    return c as int64;
+}
+fn V4(x: float64, y: float64, z: float64, w: float64) -> List<float64> {
+    let out: List<float64> = List.New();
+    out.Push(x); out.Push(y); out.Push(z); out.Push(w);
+    return out;
+}
+fn Splat(x: float64) -> List<float64> { return V4(x, x, x, x); }
+fn VecVal(vals: Map<int32,List<float64>>, id: int32) -> List<float64> {
+    if (id > 0 && vals.Has(id)) {
+        let v = vals.Get(id);
+        return V4(v.Get(0), v.Get(1), v.Get(2), v.Get(3));
+    }
+    return Splat(0.0);
+}
+fn Bin(a: List<float64>, b: List<float64>, op: string) -> List<float64> {
+    let out: List<float64> = List.New();
+    var i: int32 = 0;
+    while (i < 4) {
+        var v = 0.0;
+        let x = a.Get(i); let y = b.Get(i);
+        if (op == "add") { v = x + y; }
+        else if (op == "sub") { v = x - y; }
+        else if (op == "mul") { v = x * y; }
+        else if (op == "div") { v = x / (y + 0.000001); }
+        else if (op == "pow") { v = Math.Pow(x, y); }
+        else if (op == "step") {
+            v = 1.0;
+            if (y < x) { v = 0.0; }
+        }
+        out.Push(v);
+        i += 1;
+    }
+    return out;
+}
+fn Unary(a: List<float64>, op: string) -> List<float64> {
+    let out: List<float64> = List.New();
+    var i: int32 = 0;
+    while (i < 4) {
+        let x = a.Get(i);
+        var v = x;
+        if (op == "sin") { v = Math.Sin(x); }
+        else if (op == "abs") { v = Math.Abs(x); }
+        else if (op == "frac") { v = x - Math.Floor(x); }
+        else if (op == "sat") { v = Clamp01(x); }
+        else if (op == "one") { v = 1.0 - x; }
+        out.Push(v);
+        i += 1;
+    }
+    if (op == "norm") {
+        let len = Math.Sqrt(out.Get(0)*out.Get(0) + out.Get(1)*out.Get(1) +
+            out.Get(2)*out.Get(2) + out.Get(3)*out.Get(3)) + 0.000001;
+        i = 0;
+        while (i < 4) { out.Set(i, out.Get(i) / len); i += 1; }
+    }
+    return out;
+}
+
+fn EvalNode(kind: string, n: sg.Node, u: float64, v: float64, t: float64, vc: int64,
+            vals: Map<int32,List<float64>>) -> List<float64> {
+    let av = VecVal(vals, n.a);
+    if (kind == "UV") { return V4(u, v, 0.0, 1.0); }
+    if (kind == "Time") { return Splat(t); }
+    if (kind == "VertexColor") {
+        return V4(((vc / 65536) % 256) as float64 / 255.0,
+            ((vc / 256) % 256) as float64 / 255.0, (vc % 256) as float64 / 255.0, 1.0);
+    }
+    if (kind == "Constant") {
+        return V4(((n.color / 65536) % 256) as float64 / 255.0,
+            ((n.color / 256) % 256) as float64 / 255.0, (n.color % 256) as float64 / 255.0, 1.0);
+    }
+    if (kind == "Scalar") { return Splat((n.value as float64) / 1000.0); }
+    if (kind == "Texture") {
+        let cx = Math.Floor(av.Get(0) * 8.0) as int64;
+        let cy = Math.Floor(av.Get(1) * 8.0) as int64;
+        var odd = (cx % 2 + cy % 2) % 2;
+        if (odd < 0) { odd = 0 - odd; }
+        if (odd == 0) { return V4(0.85, 0.85, 0.93, 1.0); }
+        return V4(0.20, 0.25, 0.35, 1.0);
+    }
+    if (kind == "Sin") { return Unary(av, "sin"); }
+    if (kind == "Abs") { return Unary(av, "abs"); }
+    if (kind == "Frac") { return Unary(av, "frac"); }
+    if (kind == "Saturate") { return Unary(av, "sat"); }
+    if (kind == "OneMinus") { return Unary(av, "one"); }
+    if (kind == "Normalize") { return Unary(av, "norm"); }
+    let bv = VecVal(vals, n.b);
+    if (kind == "Add") { return Bin(av, bv, "add"); }
+    if (kind == "Subtract") { return Bin(av, bv, "sub"); }
+    if (kind == "Multiply") { return Bin(av, bv, "mul"); }
+    if (kind == "Divide") { return Bin(av, bv, "div"); }
+    if (kind == "Pow") { return Bin(av, bv, "pow"); }
+    if (kind == "Step") { return Bin(av, bv, "step"); }
+    if (kind == "Dot") {
+        let d = av.Get(0)*bv.Get(0) + av.Get(1)*bv.Get(1) + av.Get(2)*bv.Get(2) + av.Get(3)*bv.Get(3);
+        return Splat(d);
+    }
+    if (kind == "Fresnel") {
+        let f = Unary(av, "sat");
+        var out: List<float64> = List.New();
+        var i: int32 = 0;
+        while (i < 4) {
+            out.Push(Math.Pow(1.0 - f.Get(i), bv.Get(i)));
+            i += 1;
+        }
+        return out;
+    }
+    let cv = VecVal(vals, n.c);
+    if (kind == "Lerp") {
+        var out: List<float64> = List.New();
+        var i: int32 = 0;
+        while (i < 4) {
+            let k = Clamp01(cv.Get(i));
+            out.Push(av.Get(i) + (bv.Get(i) - av.Get(i)) * k);
+            i += 1;
+        }
+        return out;
+    }
+    if (kind == "Smoothstep") {
+        var out: List<float64> = List.New();
+        var i: int32 = 0;
+        while (i < 4) {
+            let lo = av.Get(i); let hi = bv.Get(i);
+            var k = 0.0;
+            if (hi - lo > 0.000001) { k = Clamp01((cv.Get(i) - lo) / (hi - lo)); }
+            out.Push(k * k * (3.0 - 2.0 * k));
+            i += 1;
+        }
+        return out;
+    }
+    return Splat(0.0);
+}
+
+pub fn Evaluate(g: sg.Graph, options: PreviewOptions) -> PreviewResult {
+    let bad = new PreviewResult { ok: false, error: "", width: 0, height: 0, rgb: List.New(), hash: 0 };
+    if (!g.ok) { bad.error = "cannot preview: " + g.error; return bad; }
+    if (!options.ok) { bad.error = options.error; return bad; }
+    bad.width = options.width; bad.height = options.height;
+    let out: List<int64> = List.New();
+    var h: int64 = 2166136261;
+    var y: int32 = 0;
+    while (y < options.height) {
+        let v = (y as float64 + 0.5) / (options.height as float64);
+        var x: int32 = 0;
+        while (x < options.width) {
+            let u = (x as float64 + 0.5) / (options.width as float64);
+            let vals: Map<int32,List<float64>> = Map.New();
+            var i: int32 = 0;
+            while (i < g.order.Len()) {
+                let index = g.index.Get(g.order.Get(i));
+                let node = g.nodes.Get(index);
+                vals.Set(node.id, EvalNode(node.kind, node, u, v, (options.time as float64) / 1000.0,
+                    options.vertex_color, vals));
+                i += 1;
+            }
+            let outNode = g.nodes.Get(g.output);
+            let base = VecVal(vals, outNode.a);
+            var r = base.Get(0); var gg = base.Get(1); var bb = base.Get(2);
+            if (outNode.b > 0) {
+                let em = VecVal(vals, outNode.b);
+                r += em.Get(0); gg += em.Get(1); bb += em.Get(2);
+            }
+            let packed = Byte(r) * 65536 + Byte(gg) * 256 + Byte(bb);
+            out.Push(packed);
+            h = (h * 65537 + packed) % 2147483647;
+            x += 1;
+        }
+        y += 1;
+    }
+    return new PreviewResult { ok: true, error: "", width: options.width,
+        height: options.height, rgb: out, hash: h };
+}
+
+class PpmWriter {
+    data: bytes;
+    fn U32(off: int32, value: int64) {
+        var x = value;
+        var i: int32 = 0;
+        while (i < 4) {
+            self.data[off + i] = (x % 256) as int32;
+            x = x / 256;
+            i += 1;
+        }
+    }
+}
+
+pub fn Ppm(r: PreviewResult) -> bytes {
+    if (!r.ok) { return Bytes.New(0); }
+    let head = "P6\n" + ToString(r.width) + " " + ToString(r.height) + "\n255\n";
+    let headBytes = head.AsBytes();
+    let out = Bytes.New(headBytes.Len() + r.rgb.Len() * 3);
+    var i: int32 = 0;
+    while (i < headBytes.Len()) {
+        out[i] = headBytes[i];
+        i += 1;
+    }
+    var at: int32 = headBytes.Len();
+    i = 0;
+    while (i < r.rgb.Len()) {
+        let c = r.rgb.Get(i);
+        out[at] = ((c / 65536) % 256) as int32;
+        out[at + 1] = ((c / 256) % 256) as int32;
+        out[at + 2] = (c % 256) as int32;
+        at += 3;
+        i += 1;
+    }
+    return out;
+}

@@ -1,0 +1,197 @@
+import "../src/core/SceneFormat.wang" as sf;
+@Version("1")
+
+fn U32(v: int64) -> bytes {
+    let out = Bytes.New(4);
+    var x = v;
+    var i: int32 = 0;
+    while (i < 4) {
+        out[i] = (x % 256) as int32;
+        x = x / 256;
+        i += 1;
+    }
+    return out;
+}
+
+fn F32(v: float64) -> bytes { return U32(Math.Float32ToBits(v as float32) as int64); }
+
+fn Put(data: bytes, off: int32, part: bytes) {
+    var i: int32 = 0;
+    while (i < part.Len()) { data[off + i] = part[i]; i += 1; }
+}
+
+fn PutRange(data: bytes, off: int32, part: bytes, from: int32, count: int32) {
+    var i: int32 = 0;
+    while (i < count) { data[off + i] = part[from + i]; i += 1; }
+}
+
+fn Read(path: string) -> bytes {
+    let stat = Sys.FsStat(path, false);
+    if (!Json.AsBool(Json.Get(stat, "ok"))) { return Bytes.New(0); }
+    let info = Json.Get(stat, "value");
+    let size = Json.AsI64(Json.Get(info, "size"));
+    if (!Json.AsBool(Json.Get(info, "is_file")) || size < 1 || size > 200000000) { return Bytes.New(0); }
+    let data = Sys.FsReadByteBuf(path);
+    if ((data.Len() as int64) != size) { return Bytes.New(0); }
+    return data;
+}
+
+fn Triangle() -> List<float64> {
+    let out: List<float64> = List.New();
+    var i: int32 = 0;
+    while (i < 33) {
+        out.Push(0.0);
+        i += 1;
+    }
+    out.Set(0, 1.0); out.Set(1, 2.0); out.Set(2, 3.0);
+    out.Set(3, 4.0); out.Set(4, 5.0); out.Set(5, 6.0);
+    out.Set(6, 16711680.0); // RGB24 blue
+    out.Set(10, 258.0);     // material layer 0
+    out.Set(17, 16711680.0);
+    out.Set(21, 258.0);
+    out.Set(28, 16711680.0);
+    out.Set(32, 258.0);
+    return out;
+}
+
+fn Be2(triangles: int64) -> bytes {
+    let words: List<float64> = List.New();
+    var i: int32 = 0;
+    while (i < 21) { words.Push((i as float64) + 1.0); i += 1; }
+    var t: int64 = 0;
+    while (t < triangles) {
+        let tri = Triangle();
+        tri.Set(0, (t as float64) + 1.0);
+        var k: int32 = 0;
+        while (k < 33) { words.Push(tri.Get(k)); k += 1; }
+        t += 1;
+    }
+    let out = Bytes.New(words.Len() * 4);
+    i = 0;
+    while (i < words.Len()) {
+        Put(out, i * 4, F32(words.Get(i)));
+        i += 1;
+    }
+    return out;
+}
+
+fn Bem3FromBe2(be2: bytes, chunkSize: int64) -> bytes {
+    let totalWords = (be2.Len() as int64) / 4;
+    let triangles = (totalWords - 21) / 33;
+    let chunkCount = (triangles + chunkSize - 1) / chunkSize;
+    let out = Bytes.New((24 + 21 * 4 + chunkCount * 4 + triangles * 132) as int32);
+    Put(out, 0, "BEM3".AsBytes());
+    Put(out, 4, U32(1));
+    Put(out, 8, U32(0));
+    Put(out, 12, U32(chunkCount));
+    Put(out, 16, U32(triangles));
+    Put(out, 20, U32(0));
+    PutRange(out, 24, be2, 0, 21 * 4);
+    var at: int32 = 24 + 21 * 4;
+    var done: int64 = 0;
+    var c: int64 = 0;
+    while (c < chunkCount) {
+        var count = chunkSize;
+        if (done + count > triangles) { count = triangles - done; }
+        Put(out, at, U32(count));
+        at += 4;
+        PutRange(out, at, be2, (21 * 4 + (done * 132)) as int32, (count * 132) as int32);
+        at += (count * 132) as int32;
+        done += count;
+        c += 1;
+    }
+    return out;
+}
+
+@Test
+fn CookedFixturesDecodeIdentically() {
+    let be2 = Read("build/bem3/behavior-be2.bemesh");
+    let bem3 = Read("build/bem3/behavior.bemesh");
+    let tiny = Read("build/bem3/tiny.bemesh");
+    Assert(be2.Len() > 216 && bem3.Len() > 244 && tiny.Len() >= 216);
+    let a = sf.DecodeSceneBytes(be2);
+    let b = sf.DecodeSceneBytes(bem3);
+    let c = sf.DecodeSceneBytes(tiny);
+    Assert(a.ok && b.ok && c.ok);
+    AssertEq(a.format, "BE2");
+    AssertEq(b.format, "BEM3");
+    Assert(a.behavior && b.behavior);
+    AssertEq(a.triangles, b.triangles);
+    AssertEq(a.values.Len(), b.values.Len());
+    var i: int32 = 0;
+    while (i < a.values.Len()) {
+        AssertEq(a.values.Get(i), b.values.Get(i));
+        i += 1;
+    }
+    Assert(a.triangles >= 1 && c.triangles >= 1);
+}
+
+@Test
+fn ChunkedBem3MatchesBe2AndExceeds65535Triangles() {
+    let be2 = Be2(100);
+    let bem3 = Bem3FromBe2(be2, 7);
+    let a = sf.DecodeSceneBytes(be2);
+    let b = sf.DecodeSceneBytes(bem3);
+    Assert(a.ok && b.ok);
+    AssertEq(a.format, "BE2");
+    AssertEq(b.format, "BEM3");
+    AssertEq(a.triangles, 100);
+    AssertEq(b.triangles, 100);
+    AssertEq(a.values.Len(), 21 + 100 * 33);
+    AssertEq(b.values.Len(), a.values.Len());
+    var i: int32 = 0;
+    while (i < a.values.Len()) {
+        AssertEq(a.values.Get(i), b.values.Get(i));
+        i += 1;
+    }
+    AssertEq(a.max_layer, 0);
+    AssertEq(b.max_layer, 0);
+
+    let bigBe2 = Be2(65537);
+    let bigBem3 = Bem3FromBe2(bigBe2, 4096);
+    let big = sf.DecodeSceneBytes(bigBem3);
+    Assert(!sf.DecodeSceneBytes(bigBe2).ok); // BE2 protocol cap remains 65536
+    Assert(big.ok && big.format == "BEM3" && big.triangles == 65537);
+    AssertEq(big.values.Len(), 21 + 65537 * 33);
+    AssertEq(big.values.Get(0), 1.0);
+    AssertEq(big.values.Get(21 + 65536 * 33), 65537.0);
+}
+
+@Test
+fn MalformedContainersAreRejected() {
+    let be2 = Be2(2);
+    let bem3 = Bem3FromBe2(be2, 1);
+    Assert(!sf.DecodeSceneBytes(Bytes.New(0)).ok);
+    Assert(!sf.DecodeSceneBytes(Bytes.New(215)).ok);
+    let badMagic = Bytes.New(bem3.Len());
+    PutRange(badMagic, 0, bem3, 0, bem3.Len());
+    badMagic[0] = 66; badMagic[1] = 69; badMagic[2] = 77; badMagic[3] = 50;
+    Assert(!sf.DecodeSceneBytes(badMagic).ok);
+    let badVersion = Bytes.New(bem3.Len());
+    PutRange(badVersion, 0, bem3, 0, bem3.Len());
+    Put(badVersion, 4, U32(2));
+    Assert(!sf.DecodeSceneBytes(badVersion).ok);
+    let badFlags = Bytes.New(bem3.Len());
+    PutRange(badFlags, 0, bem3, 0, bem3.Len());
+    Put(badFlags, 8, U32(2));
+    Assert(!sf.DecodeSceneBytes(badFlags).ok);
+    let badReserved = Bytes.New(bem3.Len());
+    PutRange(badReserved, 0, bem3, 0, bem3.Len());
+    Put(badReserved, 20, U32(1));
+    Assert(!sf.DecodeSceneBytes(badReserved).ok);
+    let badChunk = Bytes.New(bem3.Len());
+    PutRange(badChunk, 0, bem3, 0, bem3.Len());
+    Put(badChunk, 12, U32(99));
+    Assert(!sf.DecodeSceneBytes(badChunk).ok);
+    let short = Bytes.New(bem3.Len() - 1);
+    PutRange(short, 0, bem3, 0, short.Len());
+    Assert(!sf.DecodeSceneBytes(short).ok);
+    let trailing = Bytes.New(bem3.Len() + 4);
+    PutRange(trailing, 0, bem3, 0, bem3.Len());
+    Put(trailing, bem3.Len(), U32(0));
+    Assert(!sf.DecodeSceneBytes(trailing).ok);
+    let badTri = Bytes.New(be2.Len());
+    PutRange(badTri, 0, be2, 0, be2.Len());
+    Put(badTri, 21 * 4 + 10 * 4, F32(999999.0));
+    Assert(!sf.DecodeSceneBytes(badTri).ok);
+}

@@ -2,6 +2,8 @@
 
 按 [Unity 6 官方包目录](https://docs.unity3d.com/6000.0/Documentation/Manual/PackagesList.html) 的常见工作流查找 BlackEngine 能力。表中只记录链接所列版本、宿主和用例。名称相似不保证资源格式、脚本 API、画质或性能等价。
 
+规模上限与 3A 差距单独审计于 [规模与上限](scale-limits.md)：协议/表示上限与内容容量不混用。
+
 ## 当前可复用能力
 
 | Unity 常用概念与项目需求 | BlackEngine 入口与已有证据 | 待验或限制 |
@@ -70,6 +72,7 @@
 | 骨骼动画 / 蒙皮 | `planned` | — |
 | 粒子系统 | `partial` | CPU 模拟（重力/阻力/吸引子/平面碰撞/寿命与大小颜色曲线）+ SoA 零分配池 + 软件单批 billboard 提交；10 万粒子 640×360 native AOT P50 103.0 / P99 115.0 ms，池分配 0，draw call 1，160 B/粒子 ≈15.26 MB；另有 [VFX1 实例化绘制](player-particles.md)，D3D12 / WGL、Android GLES、WebGPU 世界与 Canvas，iOS Metal 仅导出待验，最多 4096 个；经典模拟器的 GPU compute 与实例化仍 `planned`，详见 `docs/particles.md` |
 | Shader（Wang Shader `*.wshader` → SPIR-V / WGSL / MSL） | `partial` | 口径定案：**不兼容 HLSL，重设计自有语言 Wang Shader**（替代品不是方言）；自研 `wsc`（纯 Wang，独立仓库 `wang-shader-compiler`），SPIR-V / WGSL / MSL 三发射器，**无 DXIL/DXC 发射器**。W1 前端（词法/语法/AST/语义/注解/std140/format）在跑；W2 IR+反射 JSON / W3 SPIR-V / W4 WGSL+MSL / W5 真 GPU 联调全部 `planned`；内建 shader 预览图 `planned`。详见 `docs/shader.md` |
+| ShaderGraph 节点图（对标 Unity Shader Graph / UE Material Graph 的可复用子集） | `partial` | 可选纯 Wang 包 `packages/BlackEngine-ShaderGraph`：`be.shadergraph/1` JSON DAG，拒绝重复键/未知字段/坏引用/环/多输出，稳定拓扑序、死节点裁剪、事务式数字编辑、CLI；统一 `vec4` 值，节点含 UV/时间/顶点色/RGB24 常量/千分比标量/纹理采样/四则/Pow/Sin/Saturate/OneMinus/Lerp/Output 可选 emissive；发射自包含 WGSL、GLSL 1.20、MSL 片元源码并给出绑定契约。2026-12-25 macOS M4：VM/native 各 6/6、严格所有权 0 诊断、`package-graph` 无诊断；支持 4096 节点、ID 1..65535、4 MiB 图文件；`Rim` 与全节点图 WGSL 在 Chrome 硬件 WebGPU 编译 0 错误，GLSL 在锁定 `wang-gui v0.3.3` OpenGL 编译链接成功，MSL 经 `MTLDevice.makeLibrary` 编译且 `fragment_main` 存在。未做节点编辑器、实时预览、PBR 专用节点、顶点阶段或完整管线绘制；不是 Wang Shader `*.wshader` 前端，详见 `packages/BlackEngine-ShaderGraph/README.md` |
 | 后处理（Bloom/AA/色调映射） | `partial` | CPU 软件链路：Reinhard tonemap、bloom、vignette、saturation、gamma（6 测试，解释器 + native）；`render/PostVolume.wang` 加整数定点 brightness/contrast/saturation/vignette/bloom + tonemap，7 项越界拒绝、scratch 复用、双跑 hash 稳定（10 测试双端），与 CPU 基线 avg_diff=0.1393/max_diff=1；FXAA/LUT/景深与 GPU volume 通道 `planned` |
 | 相机栈 / 多相机合成 | `partial` | `render/CameraStack.wang`：1~4 条目、priority 稳定排序、视口 10000 定点、solid/none clear、离屏 target、VirtualCamera 接线、零分配 resolve（9 测试双端，双跑 hash 一致）；skybox 无采样源 `[blocked]` |
 | 物理（刚体/碰撞/关节） | `partial` | 只有 AABB 与平台跳跃用的简化碰撞，无刚体求解器 |
@@ -82,7 +85,7 @@
 | ECS / DOTS | `not-planned` | 与"好好读的帧循环"目标冲突，先不引入第二套架构 |
 | 多线程渲染 | `not-planned` | 软件路径单线程；GPU 通道未通前无意义 |
 
-| 虚拟几何 / cluster LOD（对标 Nanite 思路） | `partial` | 可选 `src/graphics/VirtualGeometry.wang`：`SelectHierarchy` 层级切分（根/父误差阈值细化、叶簇必选、父剔除跳过子树、循环/负阈值拒绝、稳定 id/hash）+ `SelectFrustum` Q16 锥体视锥剔除/宽高比（`CameraSetFrustum`），`Select` 扁平兼容保留，`Render` 出图非黑；`tests/VirtualGeometry.test.wang` 4/4 解释器+native；真 GPU cluster shader/streaming IO/遮挡剔除/多材质/真场景渲染接线 `planned`，详见 [VirtualGeometry](virtual-geometry.md) |
+| 虚拟几何 / cluster LOD（对标 Nanite 思路） | `partial` | 可选 `src/graphics/VirtualGeometry.wang`：`SelectHierarchy` 层级切分（根/父误差阈值细化、叶簇必选、父剔除跳过子树、循环/负阈值拒绝、稳定 id/hash）+ `SelectFrustum` Q16 锥体视锥剔除/宽高比（`CameraSetFrustum`）+ `BuildHierarchy(mesh,group_size,leaf_error)` 从 `TriAdd` 三角形列表自动生成叶簇/父簇/单根（连续分组、包围盒并集、三角形数求和、每层误差 +65536，16777216 三角形 / 1048576 簇上限，`index`/`children` 映射避免全表扫描，非法输入原子拒绝），`Select` 扁平兼容保留，`Render` 出图非黑；`tests/VirtualGeometry.test.wang` 7/7 解释器+native；`src/graphics/VirtualGeometryGpu.wang` 的 WGSL compute 簇剔除（workgroup 64、5 个 group 0 绑定、原子计数、`DrawIndirect` 输出），`tests/VirtualGeometryGpu.test.wang` VM/native 各 2/2；`web/virtual_geometry.mjs` 接 WebGPU compute→`drawIndexedIndirect`，`web/player.mjs` opt-in `data-virtual-geometry` overlay，`web/virtual-geometry-smoke.html` macOS M4 Chrome 实测 `ok=true`、`reference=[1]`、`count=1`、`ids=[1]`、draw `indexCount=6/instanceCount=1/firstInstance=0`、`nonBlack=504`、红/黑像素正确、error 0，`node --test web/virtual_geometry.test.mjs` 6/6；OBJ→VGSP 烘焙工具与 `VirtualGeometryBake` 测试 2/2 VM+native；完整 WebGPU Player 运行时暂存包实测加载 5 簇/3 页，`state=playing`、compute 1 次、indirect 1 次 `[0,5]`、无控制台事件；`pack-web.ps1` 的 `-VirtualGeometry` 入口已写但因 retired Web 宿主门禁未实跑；`VirtualGeometryStream.wang` 的 `VGSP` 页、`PageSource`、`FileSource`、事务式预算加载/淘汰与 `VgOcclusion`/`SelectOccluded` CPU 遮挡完成，`tests/VirtualGeometryStream.test.wang` 5/5 VM+native、`tests/VirtualGeometry.test.wang` 7/7 VM+native、严格所有权 0 违规。真实场景簇烘焙/完整 Player 包、异步文件 IO/GPU HZB、多材质和原生 Metal/Vulkan/D3D12 仍待做，详见 [VirtualGeometry](virtual-geometry.md) |
 | 拖尾渲染（Trail Renderer 对标） | `partial` | `src/game/TrailRibbon.wang` 在有向中心线上挤出左右顶点、斜接限位、随寿命渐细渐隐、弧长 UV、固定容量复用、图像裁剪；旧 `Trail`/`TrailDrawInto` 轴对齐路径未改；`tests/TrailRibbon.test.wang` 9/9 + `Trail.test.wang` 7/7 VM+native；PNG 96×64 18,564 B 非黑 1016 像素确定性落盘；未接 GPU 材质/相机投影与编辑器，详见 [拖尾丝带](trail-ribbon.md) |
 | 文本动画（TextAnimation 对标） | `done` | 可选 `packages/text-animation` 纯 Wang 包：打字机、波浪、抖动、淡入/淡出、弹跳、缩放、滑入、彩虹、大小写、颜色、自定义扩展；字形/单词/完成里程碑 `NextMilestone`/`MilestonesAtOrBefore`；`Component.test` 7/7、`Extended.test` 9/9 VM+native，宿主按绝对 tick 采样，详见包 README |
 | 本地化 i18n 与区域字体 | `partial` | 可选 `packages/i18n`（`blackengine-i18n 0.1.0`）纯 Wang 无引擎/IO 依赖：BCP47 规范化、目录回退链、占位符转义、整数复数规则、消息包事务式校验/热更、覆盖诊断、字体描述符/区域脚本栈；`tests/I18n.test.wang` 11/11 VM+native，消费者路径依赖经 `wang package-graph`/`wang check`/`wang run` 验证；宿主文本渲染接入编辑器/Player 与真机未验证，详见 `packages/i18n/README.md` |

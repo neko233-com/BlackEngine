@@ -1,0 +1,200 @@
+import "../src/ShaderGraph.wang" as sg;
+@Version("1")
+
+fn Compact()->string{
+    return r#"{"format":"be.shadergraph/1","name":"Mix","nodes":[
+        {"id":4,"kind":"Output","color":3,"emissive":2},
+        {"id":3,"kind":"Lerp","a":5,"b":6,"t":7},
+        {"id":2,"kind":"Saturate","a":9},
+        {"id":1,"kind":"UV"},
+        {"id":5,"kind":"Texture","uv":1},
+        {"id":6,"kind":"Constant","color":16777215},
+        {"id":7,"kind":"OneMinus","a":8},
+        {"id":8,"kind":"Scalar","value":250},
+        {"id":9,"kind":"Sin","a":8}
+    ]}"#;
+}
+
+fn AllNodes()->string{
+    return r#"{"format":"be.shadergraph/1","name":"All","nodes":[
+        {"id":1,"kind":"Output","color":15,"emissive":14},
+        {"id":2,"kind":"UV"},
+        {"id":3,"kind":"VertexColor"},
+        {"id":4,"kind":"Texture","uv":2},
+        {"id":5,"kind":"Scalar","value":1250},
+        {"id":6,"kind":"Subtract","a":3,"b":4},
+        {"id":7,"kind":"Divide","a":6,"b":5},
+        {"id":8,"kind":"Pow","a":7,"b":5},
+        {"id":9,"kind":"Add","a":4,"b":3},
+        {"id":10,"kind":"Multiply","a":9,"b":5},
+        {"id":11,"kind":"OneMinus","a":10},
+        {"id":12,"kind":"Lerp","a":8,"b":4,"t":11},
+        {"id":13,"kind":"Saturate","a":12},
+        {"id":14,"kind":"Sin","a":5},
+        {"id":15,"kind":"Add","a":13,"b":6}
+    ]}"#;
+}
+
+@Test
+fn RimEmitsAllThreeTargetsDeterministically(){
+    let raw=sg.Rim();
+    let a=sg.Compile(raw);let b=sg.Compile(raw);
+    Assert(a.ok && b.ok);
+    AssertEq(a.Count(),13);AssertEq(a.order.Len(),12);
+    AssertEq(a.hash,b.hash);Assert(a.hash!=0);
+    Assert(a.Describe().Contains("nodes=13") && a.Describe().Contains("emitted=12"));
+    let wgsl=a.Wgsl();let glsl=a.Glsl();let msl=a.Msl();
+    Assert(wgsl.ok && glsl.ok && msl.ok);
+    AssertEq(wgsl.target,"wgsl");AssertEq(glsl.target,"glsl");AssertEq(msl.target,"msl");
+    Assert(wgsl.hash!=glsl.hash && glsl.hash!=msl.hash && wgsl.hash!=msl.hash);
+    AssertEq(a.Wgsl().source,wgsl.source);
+    Assert(wgsl.source.Contains("@fragment"));
+    Assert(wgsl.source.Contains("fn fragment(input: FragmentInput) -> @location(0) vec4<f32>"));
+    Assert(wgsl.source.Contains("textureSample(materialTexture, materialSampler, n5.xy)"));
+    Assert(wgsl.source.Contains("let n9: vec4<f32> = sin(n2);"));
+    Assert(glsl.source.StartsWith("#version 120"));
+    Assert(glsl.source.Contains("texture2D(materialTexture, n5.xy)"));
+    Assert(glsl.source.Contains("gl_FragColor = vec4(graphBase.rgb + graphEmission.rgb, clamp(graphBase.a, 0.0, 1.0));"));
+    Assert(msl.source.Contains("fragment float4 fragment_main(FragmentInput in [[stage_in]],"));
+    Assert(msl.source.Contains("constant MaterialParams& params [[buffer(0)]]"));
+    Assert(msl.source.Contains("texture2d<float> materialTexture [[texture(0)]]"));
+    Assert(msl.source.Contains("materialTexture.sample(materialSampler, n5.xy)"));
+    Assert(!wgsl.source.Contains("SV_Target") && !glsl.source.Contains("cbuffer"));
+    let bad=a.Emit("hlsl");
+    Assert(!bad.ok && bad.error.Contains("wgsl, glsl or msl") && bad.source=="");
+    Io.Println("shadergraph rim nodes="+ToString(a.Count())+" emitted="+ToString(a.order.Len())+
+        " hash="+ToString(a.hash)+" wgsl="+ToString(wgsl.source.Len()));
+}
+
+@Test
+fn TopologicalOrderDeadCodeAndConstantsAreStable(){
+    let g=sg.Compile(Compact());
+    Assert(g.ok);
+    AssertEq(g.OrderText(),"1,5,6,8,7,3,9,2");
+    let wgsl=g.Wgsl();
+    Assert(wgsl.ok);
+    Assert(wgsl.source.Contains("vec4<f32>((255.0/255.0), (255.0/255.0), (255.0/255.0), 1.0)"));
+    Assert(wgsl.source.Contains("vec4<f32>((250.0/1000.0))"));
+    Assert(wgsl.source.Contains("clamp(n9, vec4<f32>(0.0), vec4<f32>(1.0))"));
+    Assert(wgsl.source.Contains("mix(n5, n6, n7)"));
+    Assert(wgsl.source.Contains("(vec4<f32>(1.0) - n8)"));
+    Assert(wgsl.source.Contains("let graphEmission: vec4<f32> = n2;"));
+    Assert(g.Wgsl().source==wgsl.source);
+    let withExtra=Compact().Replace(r#"{"id":9,"kind":"Sin","a":8}"#,r#"{"id":9,"kind":"Sin","a":8,"dead":1}"#);
+    Assert(!sg.Compile(withExtra).ok);
+    let dead=sg.Compile(Compact().Replace(r#"{"id":9,"kind":"Sin","a":8}"#,r#"{"id":9,"kind":"Sin","a":8},{"id":10,"kind":"Add","a":9,"b":8}"#));
+    Assert(dead.ok && dead.Count()==10);
+    // Node 9 is live, node 10 is not referenced by Output.
+    AssertEq(dead.OrderText(),"1,5,6,8,7,3,9,2");
+    Assert(!dead.Wgsl().source.Contains("n10: vec4<f32>"));
+    AssertEq(dead.hash,g.hash);
+    let moved=Compact().Replace(r#"{"id":4,"kind":"Output","color":3,"emissive":2},"#,r#""#);
+    let reordered=sg.Compile(moved.Replace(r#"{"id":9,"kind":"Sin","a":8}"#,r#"{"id":9,"kind":"Sin","a":8},{"id":4,"kind":"Output","color":3,"emissive":2}"#));
+    Assert(reordered.ok);
+    AssertEq(reordered.OrderText(),"1,5,6,8,7,3,9,2");
+    AssertEq(reordered.hash,g.hash);
+}
+
+@Test
+fn EveryNodeKindHasTargetSpecificCode(){
+    let g=sg.Compile(AllNodes());Assert(g.ok);AssertEq(g.order.Len(),14);
+    let w=g.Wgsl();let gl=g.Glsl();let m=g.Msl();
+    Assert(w.ok && gl.ok && m.ok);
+    Assert(w.source.Contains("let n3: vec4<f32> = input.color;"));
+    Assert(w.source.Contains("let n6: vec4<f32> = (n3 - n4);"));
+    Assert(w.source.Contains("let n7: vec4<f32> = (n6 / (n5 + vec4<f32>(0.000001)));"));
+    Assert(w.source.Contains("let n8: vec4<f32> = pow(n7, n5);"));
+    Assert(w.source.Contains("let n11: vec4<f32> = (vec4<f32>(1.0) - n10);"));
+    Assert(w.source.Contains("let n13: vec4<f32> = clamp(n12, vec4<f32>(0.0), vec4<f32>(1.0));"));
+    Assert(gl.source.Contains("vec4 graphColor;") && gl.source.Contains("uniform vec4 materialParams;"));
+    Assert(gl.source.Contains("vec4 n6 = (n3 - n4);"));
+    Assert(gl.source.Contains("vec4 n7 = (n6 / (n5 + vec4(0.000001)));"));
+    Assert(gl.source.Contains("vec4 n12 = mix(n8, n4, n11);"));
+    Assert(m.source.Contains("float4 n6 = (n3 - n4);"));
+    Assert(m.source.Contains("in.uv") && m.source.Contains("in.color"));
+    Assert(m.source.Contains("float4 n13 = clamp(n12, float4(0.0), float4(1.0));"));
+    Assert(m.source.Contains("return float4(graphBase.rgb + graphEmission.rgb, clamp(graphBase.a, 0.0, 1.0));"));
+}
+
+@Test
+fn DuplicateKeysMalformedRefsAndCyclesAreRejected(){
+    let raw=sg.Rim();
+    Assert(!sg.Compile(raw.Replace(r#""name":"Rim""#,r#""name":"Rim","name":"Rim""#)).ok);
+    Assert(!sg.Compile(raw.Replace(r#""id":1"#,r#""id":1,"id":1"#)).ok);
+    Assert(!sg.Compile(raw.Replace("be.shadergraph/1","be.shadergraph/2")).ok);
+    Assert(!sg.Compile(raw.Replace(r#""id":2"#,r#""id":1"#)).ok);
+    Assert(!sg.Compile(raw.Replace(r#""kind":"Sin""#,r#""kind":"Glow""#)).ok);
+    Assert(!sg.Compile(raw.Replace(r#""kind":"UV""#,r#""kind":"UV","extra":1"#)).ok);
+    Assert(!sg.Compile(raw.Replace(r#""uv":5"#,r#""uv":99"#)).ok);
+    Assert(!sg.Compile(raw.Replace(r#""uv":5"#,r#""uv":6"#)).ok);
+    Assert(!sg.Compile(raw.Replace(r#"{"id":4,"kind":"Multiply","a":2,"b":3}"#,r#"{"id":4,"kind":"Multiply","a":5,"b":3}"#)).ok);
+    Assert(!sg.Compile(raw.Replace(r#""color":16711680"#,r#""color":16777216"#)).ok);
+    Assert(!sg.Compile(raw.Replace(r#""value":250"#,r#""value":4001"#)).ok);
+    Assert(!sg.Compile(raw.Replace(r#""value":250"#,r#""value":-1"#)).ok);
+    Assert(!sg.Compile(raw.Replace(r#""value":250"#,r#""value":2.5"#)).ok);
+    Assert(!sg.Compile(raw.Replace(r#"{"id":13,"kind":"Output","color":8,"emissive":12}"#,r#"{"id":13,"kind":"Output","color":8,"emissive":12},{"id":14,"kind":"Output","color":8}"#)).ok);
+    let noEmission=sg.Compile(raw.Replace(r#","emissive":12"#,r#""#));
+    Assert(noEmission.ok);
+    Assert(noEmission.Wgsl().source.Contains("let graphEmission: vec4<f32> = vec4<f32>(0.0, 0.0, 0.0, 0.0);"));
+    Assert(!sg.Compile(raw.Replace(r#""color":8,"emissive":12"#,r#""color":13"#)).ok);
+    Assert(!sg.Compile(raw.Replace(r#""name":"Rim""#,r#""name":"""#)).ok);
+    Assert(!sg.Compile("[]").ok);Assert(!sg.Compile("invalid").ok);
+    Assert(!sg.Compile(Compact().Replace(r#"{"id":9,"kind":"Sin","a":8}"#,r#""#)).ok);
+    let bad=sg.Compile(raw.Replace(r#""uv":5"#,r#""uv":6"#));
+    Assert(!bad.ok && bad.Wgsl().error.StartsWith("cannot emit:") && bad.Wgsl().source=="");
+}
+
+@Test
+fn EditsAreTransactionalAndKeepValidGraphUsable(){
+    let raw=sg.Rim();let base=sg.Compile(raw);
+    let changed=sg.Edit(raw,7,"color",255);
+    Assert(changed.ok && changed.text!=raw && changed.error=="");
+    let next=sg.Compile(changed.text);
+    Assert(next.ok && next.hash!=base.hash);
+    Assert(next.Wgsl().source.Contains("(0.0/255.0), (0.0/255.0), (255.0/255.0), 1.0"));
+    let broken=sg.Edit(raw,5,"uv",99);
+    Assert(!broken.ok && broken.text==raw && broken.error!="");
+    let cycle=sg.Edit(raw,4,"a",5);
+    Assert(!cycle.ok && cycle.text==raw && cycle.error.Contains("cycle"));
+    Assert(!sg.Edit(raw,1,"id",2).ok);
+    Assert(!sg.Edit(raw,2,"kind",3).ok);
+    Assert(!sg.Edit(raw,99,"value",2).ok);
+    Assert(!sg.Edit(raw,3,"missing",2).ok);
+    let self=sg.Edit(raw,5,"uv",5);
+    Assert(!self.ok && self.text==raw);
+}
+
+@Test
+fn LargeGraphsAndHighIdsAreAccepted(){
+    let parts:List<string> = List.New();
+    parts.Push(r#"{"id":1,"kind":"UV"}"#);
+    parts.Push(r#"{"id":2,"kind":"Constant","color":16777215}"#);
+    var prev=1;var i=3;
+    while(i<=300){
+        parts.Push(r#"{"id":"#+ToString(i)+r#","kind":"Multiply","a":"#+ToString(prev)+r#","b":2}"#);
+        prev=i;i+=1;
+    }
+    parts.Push(r#"{"id":301,"kind":"Output","color":300}"#);
+    let raw=r##"{"format":"be.shadergraph/1","name":"Chain","nodes":["##+parts.Join(",")+r#"]}"#;
+    let g=sg.Compile(raw);
+    Assert(g.ok);
+    AssertEq(g.Count(),301);
+    AssertEq(g.order.Len(),300);
+    let w=g.Wgsl();
+    Assert(w.ok && w.source.Contains("let n300: vec4<f32> = (n299 * n2);"));
+    let high=sg.Compile(sg.Rim().Replace(r#""id":13"#,r#""id":65535"#));
+    Assert(high.ok && high.Count()==13);
+    Assert(!sg.Compile(sg.Rim().Replace(r#""id":13"#,r#""id":65536"#)).ok);
+    let edited=sg.Edit(high.source,65535,"color",7);
+    Assert(edited.ok && edited.text!=high.source);
+    Assert(sg.Compile(edited.text).ok);
+    let many:List<string> = List.New();
+    var k=1;
+    while(k<=4097){
+        many.Push(r#"{"id":1,"kind":"UV"}"#);
+        k+=1;
+    }
+    let huge=r##"{"format":"be.shadergraph/1","name":"TooMany","nodes":["##+many.Join(",")+r#"]}"#;
+    let rejected=sg.Compile(huge);
+    Assert(!rejected.ok && rejected.error.Contains("2..4096"));
+}

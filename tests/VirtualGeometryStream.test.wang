@@ -1,0 +1,219 @@
+import "../src/graphics/VirtualGeometryStream.wang" as stream;
+import "../src/graphics/VirtualGeometry.wang" as vg;
+import binary;
+@Version("1")
+
+fn RowMesh(count: int64) -> vg.VgMesh {
+    let m = vg.MeshNew();
+    var i: int64 = 0;
+    while (i < count) {
+        let x = (i + 1) * 65536;
+        vg.TriAdd(m, x, 0, x + 65536, 0, x, 65536);
+        i += 1;
+    }
+    AssertEq(vg.BuildHierarchy(m, 4, 100), "");
+    return m;
+}
+
+class MemorySource implements stream.PageSource {
+    data: List<bytes>;
+    reads: int64;
+    fail: int64;
+    fn Read(pageId: int64) -> bytes {
+        self.reads += 1;
+        if (pageId == self.fail || pageId < 1 || pageId > (self.data.Len() as int64)) { return Bytes.New(0); }
+        let src = self.data.Get((pageId - 1) as int32);
+        let out = Bytes.New(src.Len());
+        binary.copy(out, 0, src, 0, src.Len());
+        return out;
+    }
+}
+
+fn Source(m: vg.VgMesh, pages: List<stream.Page>) -> MemorySource {
+    let s = new MemorySource { data: List.New(), reads: 0, fail: 0 };
+    var i: int32 = 0;
+    while (i < pages.Len()) {
+        s.data.Push(stream.EncodePage(m, pages.Get(i)));
+        i += 1;
+    }
+    return s;
+}
+
+@Test
+fn PagesRoundTripThroughBinaryContainer() {
+    let m = RowMesh(10);
+    let pages = stream.Pages(m, 2);
+    AssertEq(pages.Len(), 3);
+    AssertEq(pages.Get(0).id, 1);
+    AssertEq(pages.Get(0).cluster_start, 0);
+    AssertEq(pages.Get(0).cluster_count, 2);
+    AssertEq(pages.Get(0).tri_start, 0);
+    AssertEq(pages.Get(0).tri_end, 8);
+    AssertEq(pages.Get(0).bytes, 608);
+    AssertEq(pages.Get(1).id, 2);
+    AssertEq(pages.Get(1).bytes, 704);
+    AssertEq(pages.Get(2).id, 3);
+    AssertEq(pages.Get(2).tri_end, 10);
+    AssertEq(pages.Get(2).bytes, 616);
+    let data = stream.EncodePage(m, pages.Get(1));
+    AssertEq(data.Len(), 704);
+    AssertEq(data[0], 86);
+    AssertEq(data[4], 1);
+    let d = stream.DecodePage(data);
+    Assert(d.ok);
+    AssertEq(d.page.id, 2);
+    AssertEq(d.page.cluster_start, 2);
+    AssertEq(d.page.cluster_count, 2);
+    AssertEq(d.clusters.Len(), 2);
+    AssertEq(d.clusters.Get(0).id, 3);
+    AssertEq(d.clusters.Get(1).id, 4);
+    AssertEq(d.clusters.Get(1).tri_count, 8);
+    AssertEq(d.tris.Len(), 60);
+    AssertEq(d.tris.Get(0), m.tris.Get(0));
+    AssertEq(d.tris.Get(59), m.tris.Get((9 * 6 + 5) as int32));
+    AssertEq(d.page.bytes, 704);
+    let badMagic = Bytes.New(704);
+    binary.copy(badMagic, 0, data, 0, 704);
+    badMagic[0] = 0;
+    Assert(!stream.DecodePage(badMagic).ok);
+    let badVersion = Bytes.New(704);
+    binary.copy(badVersion, 0, data, 0, 704);
+    badVersion[4] = 2;
+    let version = stream.DecodePage(badVersion);
+    Assert(!version.ok && version.error.Contains("version"));
+    let truncated = stream.DecodePage(data.Slice(0, 703));
+    Assert(!truncated.ok && truncated.error.Contains("length"));
+    Assert(!stream.DecodePage(Bytes.New(0)).ok);
+    AssertEq(stream.Pages(m, 0).Len(), 0);
+    AssertEq(stream.Pages(m, 1048577).Len(), 0);
+    AssertEq(stream.Pages(vg.MeshNew(), 2).Len(), 0);
+    let wrong = pages.Get(1);
+    wrong.bytes = 10;
+    AssertEq(stream.EncodePage(m, wrong).Len(), 0);
+}
+
+@Test
+fn StreamerLoadsEvictsAndReusesPagesWithinBudget() {
+    let m = RowMesh(10);
+    let pages = stream.Pages(m, 2);
+    let source = Source(m, pages);
+    let s = stream.StreamNew(pages, 1400);
+    Assert(s.ok);
+    let first = stream.StreamStep(s, source, [1, 2], 2, 2);
+    AssertEq(first, 2);
+    AssertEq(s.ResidentCount(), 2);
+    AssertEq(s.used, 1312);
+    Assert(s.IsResident(1) && s.IsResident(2));
+    AssertEq(s.resident.Get(2).clusters.Get(0).id, 3);
+    AssertEq(source.reads, 2);
+    let second = stream.StreamStep(s, source, [2, 3], 2, 2);
+    AssertEq(second, 1);
+    AssertEq(s.ResidentCount(), 2);
+    Assert(s.IsResident(2) && s.IsResident(3) && !s.IsResident(1));
+    AssertEq(s.used, 1320);
+    AssertEq(s.loaded, 3);
+    AssertEq(s.evicted, 1);
+    AssertEq(s.hits, 1);
+    AssertEq(s.misses, 3);
+    AssertEq(source.reads, 3);
+    let third = stream.StreamStep(s, source, [2, 3], 2, 2);
+    AssertEq(third, 0);
+    AssertEq(s.hits, 3);
+    AssertEq(source.reads, 3);
+    AssertEq(s.frame, 3);
+}
+
+@Test
+fn RejectedStepLeavesResidentPagesAndCountersUntouched() {
+    let m = RowMesh(10);
+    let pages = stream.Pages(m, 2);
+    let source = Source(m, pages);
+    let s = stream.StreamNew(pages, 1400);
+    AssertEq(stream.StreamStep(s, source, [1, 2], 2, 2), 2);
+    let used = s.used; let loaded = s.loaded; let reads = source.reads;
+    AssertEq(stream.StreamStep(s, source, [99], 2, 2), -1);
+    Assert(s.error.Contains("unknown page"));
+    AssertEq(s.used, used); AssertEq(s.loaded, loaded); AssertEq(s.ResidentCount(), 2);
+    let fresh = stream.StreamNew(pages, 1400);
+    AssertEq(stream.StreamStep(fresh, source, [1, 2], 2, 2), 2);
+    source.fail = 3;
+    let beforeReads = source.reads;
+    AssertEq(stream.StreamStep(fresh, source, [3], 2, 1), -1);
+    Assert(fresh.error.Contains("payload length"));
+    AssertEq(fresh.used, used); AssertEq(fresh.loaded, loaded);
+    AssertEq(fresh.evicted, 0); Assert(fresh.IsResident(1) && fresh.IsResident(2));
+    AssertEq(source.reads, beforeReads + 1);
+}
+
+@Test
+fn BudgetThrottlingAndValidationAreExplicit() {
+    let m = RowMesh(10);
+    let pages = stream.Pages(m, 2);
+    let source = Source(m, pages);
+    let small = stream.StreamNew(pages, 500);
+    AssertEq(stream.StreamStep(small, source, [1], 2, 2), 0);
+    AssertEq(small.skipped, 1);
+    AssertEq(small.misses, 1);
+    Assert(!small.IsResident(1));
+    let limited = stream.StreamNew(pages, 2000);
+    AssertEq(stream.StreamStep(limited, source, [1, 2, 3], 1, 0), 1);
+    Assert(limited.IsResident(1) && !limited.IsResident(2) && !limited.IsResident(3));
+    AssertEq(limited.skipped, 2);
+    AssertEq(stream.StreamStep(limited, source, [2, 3], 1, 1), 1);
+    Assert(limited.IsResident(2) && !limited.IsResident(3) && !limited.IsResident(1));
+    AssertEq(limited.ResidentCount(), 1);
+    AssertEq(limited.used, 704);
+    AssertEq(limited.skipped, 3);
+    AssertEq(limited.evicted, 1);
+    AssertEq(stream.StreamStep(limited, source, [2, 3], 1, 0), 1);
+    Assert(limited.IsResident(2) && limited.IsResident(3));
+    AssertEq(limited.ResidentCount(), 2);
+    AssertEq(limited.used, 1320);
+    AssertEq(limited.hits, 1);
+    AssertEq(limited.evicted, 1);
+    let beforeUsed = limited.used;
+    AssertEq(stream.StreamStep(limited, source, [99], 1, 1), -1);
+    AssertEq(limited.used, beforeUsed);
+    AssertEq(limited.ResidentCount(), 2);
+    Assert(!stream.StreamNew(pages, -1).ok);
+    let duplicate:List<stream.Page> = List.New();
+    duplicate.Push(pages.Get(0)); duplicate.Push(pages.Get(0));
+    Assert(!stream.StreamNew(duplicate, 2000).ok);
+    let bad:List<stream.Page> = List.New();
+    bad.Push(new stream.Page { id: 1, cluster_start: 0, cluster_count: 1, tri_start: 0, tri_end: 1, bytes: 5 });
+    Assert(!stream.StreamNew(bad, 2000).ok);
+    let noPages:List<stream.Page> = List.New();
+    let empty = stream.StreamNew(noPages, 0);
+    Assert(empty.ok);
+    AssertEq(stream.StreamStep(empty, source, [], 2, 2), 0);
+}
+
+@Test
+fn FileSourceReadsEncodedPagesAndMissingFilesFailCleanly(){
+    let m = RowMesh(10);
+    let pages = stream.Pages(m, 2);
+    let dir = "build/vgstream-fixture";
+    let made = Sys.FsMkdir("build");
+    let madeDir = Sys.FsMkdir(dir);
+    var i: int32 = 0;
+    while (i < pages.Len()) {
+        let id = pages.Get(i).id;
+        let data = stream.EncodePage(m, pages.Get(i));
+        let saved = Sys.FsWriteByteBuf(dir + "/page-" + ToString(id) + ".vgp", data);
+        Assert(Json.AsBool(Json.Get(saved, "ok")));
+        i += 1;
+    }
+    let source = stream.FileSourceNew(dir);
+    let s = stream.StreamNew(pages, 1500);
+    Assert(s.ok);
+    AssertEq(stream.StreamStep(s, source, [1, 2], 2, 2), 2);
+    Assert(s.IsResident(1) && s.IsResident(2));
+    AssertEq(s.resident.Get(2).clusters.Get(0).id, 3);
+    let missing = stream.FileSourceNew("build/vgstream-missing");
+    let before = s.used;
+    AssertEq(stream.StreamStep(s, missing, [3], 1, 1), -1);
+    Assert(s.error.Contains("payload length"));
+    AssertEq(s.used, before);
+    Assert(s.IsResident(1) && s.IsResident(2) && !s.IsResident(3));
+    AssertEq(source.Read(999).Len(), 0);
+}

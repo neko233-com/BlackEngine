@@ -1,0 +1,382 @@
+// Bounded cluster-page streaming for VirtualGeometry.
+// Page format is a little-endian binary container with zig-zag encoded int64
+// fields: header 48 bytes, clusters 88 bytes each, triangles 48 bytes each.
+// A host PageSource performs IO; Streamer plans loads/evictions within byte
+// and count budgets and validates a whole page before committing it.
+import binary;
+import "VirtualGeometry.wang" as vg;
+@Version("1")
+
+pub class Page {
+    id: int64;
+    cluster_start: int64;
+    cluster_count: int64;
+    tri_start: int64;
+    tri_end: int64;
+    bytes: int64;
+}
+
+fn PageBytes(cluster_count: int64, tri_count: int64) -> int64 {
+    return 48 + cluster_count * 88 + tri_count * 48;
+}
+
+pub fn Pages(m: vg.VgMesh, clusters_per_page: int64) -> List<Page> {
+    let out: List<Page> = List.New();
+    if (clusters_per_page < 1 || clusters_per_page > 1048576) { return out; }
+    let total = m.clusters.Len() as int64;
+    var start: int64 = 0;
+    while (start < total) {
+        var count = clusters_per_page;
+        if (start + count > total) { count = total - start; }
+        var tri_start: int64 = -1;
+        var tri_end: int64 = 0;
+        var i = start;
+        while (i < start + count) {
+            let c = m.clusters.Get(i as int32);
+            let e = c.tri_start + c.tri_count;
+            if (tri_start < 0 || c.tri_start < tri_start) { tri_start = c.tri_start; }
+            if (e > tri_end) { tri_end = e; }
+            i += 1;
+        }
+        if (tri_start < 0) { tri_start = 0; }
+        let bytes = PageBytes(count, tri_end - tri_start);
+        out.Push(new Page {
+            id: start / clusters_per_page + 1, cluster_start: start, cluster_count: count,
+            tri_start: tri_start, tri_end: tri_end, bytes: bytes
+        });
+        start += count;
+    }
+    return out;
+}
+
+class Writer {
+    data: bytes;
+    fn Put(off: int32, value: int64) {
+        var zz: int64 = 0;
+        if (value >= 0) { zz = value * 2; } else { zz = (0 - value) * 2 - 1; }
+        var i: int32 = 0;
+        while (i < 8) {
+            self.data[off + i] = (zz % 256) as int32;
+            zz = zz / 256;
+            i += 1;
+        }
+    }
+}
+
+fn Read64(data: bytes, off: int32) -> int64 {
+    var zz: int64 = 0;
+    var mult: int64 = 1;
+    var i: int32 = 0;
+    while (i < 8) {
+        zz += (data[off + i] as int64) * mult;
+        mult *= 256;
+        i += 1;
+    }
+    if (zz % 2 == 0) { return zz / 2; }
+    return 0 - zz / 2 - 1;
+}
+
+pub fn EncodePage(m: vg.VgMesh, page: Page) -> bytes {
+    let span = page.tri_end - page.tri_start;
+    let bytes = PageBytes(page.cluster_count, span);
+    if (page.cluster_start < 0 || page.cluster_count < 1 || page.tri_start < 0 || span < 0 ||
+        page.cluster_start + page.cluster_count > (m.clusters.Len() as int64) ||
+        page.tri_end * 6 > (m.tris.Len() as int64) ||
+        bytes != page.bytes || bytes > 2147483647) {
+        return Bytes.New(0);
+    }
+    let out = Bytes.New(bytes);
+    let w = new Writer { data: out };
+    binary.copy(out, 0, "VGSP".AsBytes(), 0, 4);
+    out[4] = 1;
+    out[5] = 0; out[6] = 0; out[7] = 0;
+    w.Put(8, page.id);
+    w.Put(16, page.cluster_start);
+    w.Put(24, page.cluster_count);
+    w.Put(32, page.tri_start);
+    w.Put(40, page.tri_end);
+    var at: int32 = 48;
+    var i = page.cluster_start;
+    while (i < page.cluster_start + page.cluster_count) {
+        let c = m.clusters.Get(i as int32);
+        w.Put(at, c.id);
+        w.Put(at + 8, c.tri_start);
+        w.Put(at + 16, c.tri_count);
+        w.Put(at + 24, c.min_x);
+        w.Put(at + 32, c.min_y);
+        w.Put(at + 40, c.min_z);
+        w.Put(at + 48, c.max_x);
+        w.Put(at + 56, c.max_y);
+        w.Put(at + 64, c.max_z);
+        w.Put(at + 72, c.error);
+        w.Put(at + 80, c.parent);
+        at += 88;
+        i += 1;
+    }
+    var t = page.tri_start;
+    while (t < page.tri_end) {
+        var k: int32 = 0;
+        while (k < 6) {
+            w.Put(at, m.tris.Get((t * 6 + (k as int64)) as int32));
+            at += 8;
+            k += 1;
+        }
+        t += 1;
+    }
+    return out;
+}
+
+pub class Decoded {
+    ok: bool;
+    error: string;
+    page: Page;
+    clusters: List<vg.Cluster>;
+    tris: List<int64>;
+}
+
+fn FailDecode(reason: string) -> Decoded {
+    return new Decoded {
+        ok: false, error: reason,
+        page: new Page { id: 0, cluster_start: 0, cluster_count: 0, tri_start: 0, tri_end: 0, bytes: 0 },
+        clusters: List.New(), tris: List.New()
+    };
+}
+
+pub fn DecodePage(data: bytes) -> Decoded {
+    if (data.Len() < 48) { return FailDecode("short page header"); }
+    if (data[0] != 86 || data[1] != 71 || data[2] != 83 || data[3] != 80) {
+        return FailDecode("bad page magic");
+    }
+    if (data[4] != 1 || data[5] != 0 || data[6] != 0 || data[7] != 0) {
+        return FailDecode("unsupported page version");
+    }
+    let id = Read64(data, 8);
+    let cluster_start = Read64(data, 16);
+    let cluster_count = Read64(data, 24);
+    let tri_start = Read64(data, 32);
+    let tri_end = Read64(data, 40);
+    if (id < 1 || cluster_start < 0 || cluster_count < 1 || cluster_count > 1048576 ||
+        tri_start < 0 || tri_end < tri_start || tri_end - tri_start > 16777216) {
+        return FailDecode("invalid page fields");
+    }
+    let expected = PageBytes(cluster_count, tri_end - tri_start);
+    if (expected != (data.Len() as int64)) { return FailDecode("page length mismatch"); }
+    let decoded = new Decoded {
+        ok: true, error: "",
+        page: new Page { id: id, cluster_start: cluster_start, cluster_count: cluster_count,
+            tri_start: tri_start, tri_end: tri_end, bytes: data.Len() as int64 },
+        clusters: List.New(), tris: List.New()
+    };
+    var at: int32 = 48;
+    var i: int64 = 0;
+    while (i < cluster_count) {
+        let c = new vg.Cluster {
+            id: Read64(data, at), tri_start: Read64(data, at + 8), tri_count: Read64(data, at + 16),
+            min_x: Read64(data, at + 24), min_y: Read64(data, at + 32), min_z: Read64(data, at + 40),
+            max_x: Read64(data, at + 48), max_y: Read64(data, at + 56), max_z: Read64(data, at + 64),
+            error: Read64(data, at + 72), parent: Read64(data, at + 80)
+        };
+        if (c.id < 0 || c.tri_count <= 0 || c.error < 0 ||
+            c.min_x > c.max_x || c.min_y > c.max_y || c.min_z > c.max_z) {
+            return FailDecode("invalid cluster record");
+        }
+        decoded.clusters.Push(c);
+        at += 88;
+        i += 1;
+    }
+    i = 0;
+    while (i < (tri_end - tri_start) * 6) {
+        decoded.tris.Push(Read64(data, at));
+        at += 8;
+        i += 1;
+    }
+    return decoded;
+}
+
+// Host IO boundary. Implementations read one page by id and return empty bytes
+// when unavailable. Streamer validates the complete container before commit.
+pub interface PageSource {
+    fn Read(pageId: int64) -> bytes;
+}
+
+// File-backed PageSource. Reads <root>/page-<id>.vgp after a stat guard so a
+// missing or non-file path returns empty bytes instead of aborting the host.
+pub class FileSource implements PageSource {
+    root: string;
+    fn Read(pageId: int64) -> bytes {
+        if (pageId < 1) { return Bytes.New(0); }
+        let path = self.root + "/page-" + ToString(pageId) + ".vgp";
+        let stat = Sys.FsStat(path, false);
+        if (!Json.AsBool(Json.Get(stat, "ok"))) { return Bytes.New(0); }
+        let info = Json.Get(stat, "value");
+        if (!Json.AsBool(Json.Get(info, "is_file")) || Json.AsBool(Json.Get(info, "is_symlink"))) { return Bytes.New(0); }
+        let size = Json.AsI64(Json.Get(info, "size"));
+        if (size < 48 || size > 268435456) { return Bytes.New(0); }
+        let data = Sys.FsReadByteBuf(path);
+        if ((data.Len() as int64) != size) { return Bytes.New(0); }
+        return data;
+    }
+}
+
+pub fn FileSourceNew(root: string) -> FileSource {
+    return new FileSource { root: root };
+}
+
+pub class Streamer {
+    ok: bool;
+    error: string;
+    budget: int64;
+    used: int64;
+    loaded: int64;
+    evicted: int64;
+    hits: int64;
+    misses: int64;
+    skipped: int64;
+    frame: int64;
+    pages: List<Page>;
+    index: Map<int64, int32>;
+    order: List<int64>;
+    resident: Map<int64, Decoded>;
+
+    pub fn IsResident(id: int64) -> bool { return self.resident.Has(id); }
+    pub fn ResidentCount() -> int64 { return self.order.Len() as int64; }
+
+    fn Step(source: PageSource, wanted: List<int64>, maxLoads: int64, maxUnloads: int64) -> int64 {
+        if (!self.ok) { return -1; }
+        if (maxLoads < 0 || maxUnloads < 0) { self.error = "negative step budget"; return -1; }
+        let needed: Map<int64, bool> = Map.New();
+        var w: int32 = 0;
+        while (w < wanted.Len()) {
+            let id = wanted.Get(w);
+            if (!self.index.Has(id)) { self.error = "unknown page " + ToString(id); return -1; }
+            needed.Set(id, true);
+            w += 1;
+        }
+
+        // Plan evictions without mutating resident state.
+        let removed: Map<int64, bool> = Map.New();
+        let kept: List<int64> = List.New();
+        var freed: int64 = 0;
+        var evictions: int64 = 0;
+        var oi: int32 = 0;
+        while (oi < self.order.Len()) {
+            let id = self.order.Get(oi);
+            if (!needed.Has(id) && evictions < maxUnloads) {
+                removed.Set(id, true);
+                evictions += 1;
+                freed += self.pages.Get(self.index.Get(id)).bytes;
+            } else { kept.Push(id); }
+            oi += 1;
+        }
+
+        // Plan hits, misses and loads against the remaining byte budget.
+        var hits: int64 = 0;
+        var misses: int64 = 0;
+        var skipped: int64 = 0;
+        let loadIds: List<int64> = List.New();
+        var available = self.used - freed;
+        w = 0;
+        while (w < wanted.Len()) {
+            let id = wanted.Get(w);
+            w += 1;
+            if (self.resident.Has(id)) { hits += 1; continue; }
+            misses += 1;
+            let page = self.pages.Get(self.index.Get(id));
+            if ((loadIds.Len() as int64) >= maxLoads || available + page.bytes > self.budget) {
+                skipped += 1;
+                continue;
+            }
+            loadIds.Push(id);
+            available += page.bytes;
+        }
+
+        // Read and validate all candidates before mutating or evicting anything.
+        let loadedPages: List<Decoded> = List.New();
+        var li: int32 = 0;
+        while (li < loadIds.Len()) {
+            let id = loadIds.Get(li);
+            let page = self.pages.Get(self.index.Get(id));
+            let bytes = source.Read(id);
+            if (bytes.Len() as int64 != page.bytes) {
+                self.error = "page " + ToString(id) + " payload length mismatch";
+                return -1;
+            }
+            let decoded = DecodePage(bytes);
+            if (!decoded.ok) { self.error = "page " + ToString(id) + ": " + decoded.error; return -1; }
+            if (decoded.page.id != page.id || decoded.page.cluster_count != page.cluster_count ||
+                decoded.page.cluster_start != page.cluster_start) {
+                self.error = "page " + ToString(id) + " header mismatch";
+                return -1;
+            }
+            loadedPages.Push(decoded);
+            li += 1;
+        }
+
+        // Commit.
+        var ri: int32 = 0;
+        while (ri < self.order.Len()) {
+            let id = self.order.Get(ri);
+            if (removed.Has(id)) { self.resident.Remove(id); }
+            ri += 1;
+        }
+        let nextOrder: List<int64> = List.New();
+        var ni: int32 = 0;
+        while (ni < kept.Len()) { nextOrder.Push(kept.Get(ni)); ni += 1; }
+        li = 0;
+        while (li < loadedPages.Len()) {
+            let decoded = loadedPages.Get(li);
+            let id = decoded.page.id;
+            self.resident.Set(id, decoded);
+            nextOrder.Push(id);
+            self.used += self.pages.Get(self.index.Get(id)).bytes;
+            li += 1;
+        }
+        self.used -= freed;
+        self.order = nextOrder;
+        self.loaded += loadedPages.Len() as int64;
+        self.evicted += evictions;
+        self.hits += hits;
+        self.misses += misses;
+        self.skipped += skipped;
+        self.frame += 1;
+        return loadedPages.Len() as int64;
+    }
+}
+
+pub fn StreamNew(pages: List<Page>, budget: int64) -> Streamer {
+    let s = new Streamer {
+        ok: false, error: "", budget: budget, used: 0, loaded: 0, evicted: 0, hits: 0,
+        misses: 0, skipped: 0, frame: 0, pages: List.New(), index: Map.New(),
+        order: List.New(), resident: Map.New()
+    };
+    if (budget < 0) { s.error = "negative stream budget"; return s; }
+    if (pages.Len() > 1048576) { s.error = "page count limit 1048576 exceeded"; return s; }
+    var last: int64 = 0;
+    var i: int32 = 0;
+    while (i < pages.Len()) {
+        let p = pages.Get(i);
+        if (p.id < 1 || p.cluster_count < 1 || p.cluster_start < 0 || p.tri_start < 0 ||
+            p.tri_end < p.tri_start || p.bytes != PageBytes(p.cluster_count, p.tri_end - p.tri_start) ||
+            p.bytes <= 0) {
+            s.error = "invalid page " + ToString(i);
+            return s;
+        }
+        if (s.index.Has(p.id)) { s.error = "duplicate page id " + ToString(p.id); return s; }
+        if (i > 0 && p.id <= last) { s.error = "page ids must increase"; return s; }
+        let copy = new Page {
+            id: p.id, cluster_start: p.cluster_start, cluster_count: p.cluster_count,
+            tri_start: p.tri_start, tri_end: p.tri_end, bytes: p.bytes
+        };
+        s.pages.Push(copy);
+        s.index.Set(p.id, i);
+        last = p.id;
+        i += 1;
+    }
+    s.ok = true;
+    return s;
+}
+
+pub fn StreamStep(s: Streamer, source: PageSource, wanted: List<int64>,
+                  maxLoads: int64, maxUnloads: int64) -> int64 {
+    return s.Step(source, wanted, maxLoads, maxUnloads);
+}

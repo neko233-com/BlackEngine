@@ -128,7 +128,7 @@ function checkBackend(platform, value) {
     if (value !== 'webgpu') throw Error('Douyin requires WebGPU');
     return value;
   }
-  if (!['auto', 'webgpu', 'webgl2'].includes(value)) throw Error('Invalid wechat graphics backend');
+  if (!['auto', 'metal', 'webgpu', 'webgl2'].includes(value)) throw Error('Invalid wechat graphics backend');
   return value;
 }
 function checkTitle(value) {

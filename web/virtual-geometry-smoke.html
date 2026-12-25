@@ -1,0 +1,62 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>BlackEngine VirtualGeometry WebGPU smoke</title>
+<body style="margin:0;background:#111;color:#ddd;font:12px monospace">
+<pre id="result">pending</pre>
+<script type="module">
+import { cullReference, createVirtualGeometryPipeline } from "./virtual_geometry.mjs";
+const out = document.getElementById("result");
+try {
+  const adapter = await navigator.gpu?.requestAdapter();
+  if (!adapter) throw Error("NO_ADAPTER");
+  const device = await adapter.requestDevice();
+  const errors = [];
+  device.addEventListener("uncapturederror", event => errors.push(event.error?.message || "uncaptured"));
+  const format = "rgba8unorm";
+  const shader = await (await fetch("./virtual-geometry.wgsl")).text();
+  const pipe = await createVirtualGeometryPipeline(device, format, shader);
+  const raw = [
+    [1, 10, 0, -1, 11, 1, 1, 100],
+    [2, 10, 20, 0, 11, 21, 1, 100],
+    [3, -20, 0, 0, -19, 1, 1, 100],
+    [4, 10, 0, 0, 11, 1, 1, 2000],
+  ];
+  const clusters = raw.map((r, i) => ({
+    id: r[0], minX: r[1], minY: r[2], minZ: r[3], maxX: r[4], maxY: r[5], maxZ: r[6],
+    error: r[7], indexCount: 6, firstIndex: i * 6, baseVertex: 0,
+  }));
+  const camera = { x: 0, y: 0, z: 0, dx: 1, dy: 0, dz: 0, tanHalf: 0.5, aspect: 1 };
+  pipe.upload(clusters);
+  const texture = device.createTexture({ size: [64, 64], format, usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC });
+  pipe.render({ camera, limit: 1000, targetView: texture.createView() });
+  const buffers = await pipe.readback();
+  const read = device.createBuffer({ size: 64 * 256, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ });
+  const encoder = device.createCommandEncoder();
+  encoder.copyTextureToBuffer({ texture }, { buffer: read, bytesPerRow: 256, rowsPerImage: 64 }, { width: 64, height: 64 });
+  device.queue.submit([encoder.finish()]);
+  await read.mapAsync(GPUMapMode.READ);
+  const pixels = new Uint8Array(read.getMappedRange());
+  const at = (x, y) => Array.from(pixels.slice(y * 256 + x * 4, y * 256 + x * 4 + 4));
+  let nonBlack = 0;
+  for (let y = 0; y < 64; y++) for (let x = 0; x < 64; x++) {
+    const o = y * 256 + x * 4;
+    if (pixels[o] || pixels[o + 1] || pixels[o + 2]) nonBlack++;
+  }
+  const reference = cullReference(clusters, camera, 1000);
+  const red = at(16, 32), centre = at(32, 32), right = at(48, 32);
+  const ok = reference.length === 1 && reference[0] === 1 && buffers.count === 1 && buffers.ids.length === 1 &&
+    buffers.ids[0] === 1 && buffers.draws.length === 1 && buffers.draws[0].indexCount === 6 &&
+    buffers.draws[0].instanceCount === 1 && buffers.draws[0].firstInstance === 0 &&
+    red[0] > 200 && red[1] < 90 && red[2] < 90 && centre.every(v => v === 0 || v === 255) &&
+    right[0] === 0 && right[1] === 0 && right[2] === 0 && nonBlack > 200 && errors.length === 0;
+  out.textContent = JSON.stringify({
+    ok, adapter: `${adapter.info.vendor} ${adapter.info.architecture}`,
+    fallback: adapter.info.isFallbackAdapter, reference, count: buffers.count, ids: buffers.ids,
+    draw: buffers.draws[0], nonBlack, red, centre, right, errors,
+  });
+  pipe.destroy(); read.destroy(); texture.destroy();
+} catch (error) {
+  out.textContent = JSON.stringify({ ok: false, error: String(error) });
+}
+</script>
+</body>

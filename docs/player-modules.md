@@ -72,7 +72,7 @@ pwsh -NoProfile -File ./tools/test-templates.ps1 -ModulePlayer demo2d
 
 启用项目配置后，用 [`be package plan`](optional-packages.md) 预览声明与锁。确认后将所需条目写入工程的 `wang.toml` 和 `wang.lock`。构建校验来源、入口和锁，只从引擎目录按实际导入图复制源码。只被已裁模块使用的库不会进入 Player 暂存目录。依赖整个引擎树或 Git 仓的库仍受各自平台边界约束。
 
-[`PlayerPaths()`](../src/tools/OptionalPackages.wang) 有 **24 个本地包候选**。要知道某一包是否实际编入，查看该产物的 `compiled` 和 `imports`。一个包可包含多个源模块，`compiled` 还会计入工程入口等模块。
+[`PlayerPaths()`](../src/tools/OptionalPackages.wang) 有 **25 个本地包候选**。要知道某一包是否实际编入，查看该产物的 `compiled` 和 `imports`。一个包可包含多个源模块，`compiled` 还会计入工程入口等模块。
 
 | 暂存与回读规则 | 包别名 |
 |---|---|

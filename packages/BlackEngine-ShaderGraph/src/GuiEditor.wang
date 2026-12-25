@@ -1,0 +1,418 @@
+// Interactive ShaderGraph editor state machine + deterministic canvas drawing.
+// Pure Wang: pointer/key events -> transactional document edits -> CPU live
+// preview + PBR/G-buffer shader emission. No GUI toolkit or GPU dependency.
+import "../../../src/core/Image.wang" as image;
+import "ShaderGraph.wang" as sg;
+import "EditorDocument.wang" as doc;
+import "Preview.wang" as preview;
+import "PbrGraph.wang" as pbr;
+@Version("1")
+
+let NODE_W: int64 = 120;
+let NODE_H: int64 = 40;
+let MAX_UNDO: int32 = 32;
+
+fn PreviewHash(graphText: string, w: int32, h: int32, time_ms: int64) -> int64 {
+    let g = sg.Compile(graphText);
+    if (!g.ok) { return -1; }
+    let opts = preview.PreviewNew(w, h, time_ms, 16777215);
+    if (!opts.ok) { return -1; }
+    let r = preview.Evaluate(g, opts);
+    if (!r.ok) { return -1; }
+    return r.hash;
+}
+
+fn DefaultLayout(graphText: string) -> string {
+    let g = sg.Compile(graphText);
+    let o = Json.Object();
+    Json.Put(o, "format", Json.FromString("be.shadergraph.layout/1"));
+    let rows = Json.Array();
+    var i: int32 = 0;
+    while (i < g.nodes.Len()) {
+        let n = g.nodes.Get(i);
+        let row = Json.Object();
+        Json.Put(row, "id", Json.FromI64(n.id as int64));
+        Json.Put(row, "x", Json.FromI64(((i % 8) * 150) as int64));
+        Json.Put(row, "y", Json.FromI64(((i / 8) * 70) as int64));
+        Json.Push(rows, row);
+        i += 1;
+    }
+    Json.Put(o, "nodes", rows);
+    return Json.Stringify(o);
+}
+
+pub fn GuiNew(graphText: string) -> GuiState {
+    let g = sg.Compile(graphText);
+    if (!g.ok) {
+        return new GuiState { ok: false, error: g.error, document: "", graph: "", layout: "",
+            selected: 0, pan_x: 0, pan_y: 0, zoom_num: 65536, hash: 0,
+            preview_hash: -1, preview_w: 16, preview_h: 16, undo: List.New() };
+    }
+    let layout = DefaultLayout(graphText);
+    let document = doc.Serialize(graphText, layout);
+    let opened = doc.Open(document);
+    if (!opened.ok) {
+        return new GuiState { ok: false, error: opened.error, document: "", graph: "", layout: "",
+            selected: 0, pan_x: 0, pan_y: 0, zoom_num: 65536, hash: 0,
+            preview_hash: -1, preview_w: 16, preview_h: 16, undo: List.New() };
+    }
+    return new GuiState { ok: true, error: "", document: document, graph: opened.graph,
+        layout: opened.layout, selected: g.nodes.Get(0).id, pan_x: 0, pan_y: 0,
+        zoom_num: 65536, hash: opened.hash,
+        preview_hash: PreviewHash(opened.graph, 16, 16, 0),
+        preview_w: 16, preview_h: 16, undo: List.New() };
+}
+
+pub class GuiState {
+    ok: bool;
+    error: string;
+    document: string;
+    graph: string;
+    layout: string;
+    selected: int32;
+    pan_x: int64;
+    pan_y: int64;
+    zoom_num: int64; // Q16 zoom numerator (65536 = 1.0)
+    hash: int64;
+    preview_hash: int64;
+    preview_w: int32;
+    preview_h: int32;
+    undo: List<string>;
+
+    fn Fail(reason: string) -> bool {
+        self.ok = false;
+        self.error = reason;
+        return false;
+    }
+
+    fn Commit(nextDoc: string) -> bool {
+        let opened = doc.Open(nextDoc);
+        if (!opened.ok) { return self.Fail(opened.error); }
+        var undo: List<string> = List.New();
+        var i: int32 = 0;
+        while (i < self.undo.Len() && i < MAX_UNDO - 1) {
+            undo.Push(self.undo.Get(i));
+            i += 1;
+        }
+        undo.Push(self.document);
+        self.ok = true;
+        self.error = "";
+        self.document = nextDoc;
+        self.graph = opened.graph;
+        self.layout = opened.layout;
+        self.hash = opened.hash;
+        self.undo = undo;
+        self.preview_hash = PreviewHash(self.graph, self.preview_w, self.preview_h, 0);
+        var zoom = self.zoom_num;
+        if (zoom < 16384) { zoom = 16384; }
+        if (zoom > 262144) { zoom = 262144; }
+        self.zoom_num = zoom;
+        return true;
+    }
+
+fn GuiSelect(id: int32) -> bool {
+    if (id != 0) {
+        let layout = doc.LayoutParse(self.layout);
+        if (!layout.ok || !layout.positions.Has(id)) { return self.Fail("unknown node id"); }
+    }
+    self.selected = id;
+    self.ok = true;
+    self.error = "";
+    return true;
+}
+
+fn GuiHitTest(px: int64, py: int64) -> int32 {
+    let layout = doc.LayoutParse(self.layout);
+    if (!layout.ok) { return 0; }
+    let zoom = self.zoom_num / 65536;
+    if (zoom < 1) { return 0; }
+    var i: int32 = layout.ids.Len() - 1;
+    while (i >= 0) {
+        let id = layout.ids.Get(i);
+        let pos = layout.positions.Get(id);
+        let comma = pos.IndexOf(",");
+        let bx = pos.Substr(0, comma).ToI64() * zoom + self.pan_x;
+        let by = pos.Substr(comma + 1, pos.Len() - comma - 1).ToI64() * zoom + self.pan_y;
+        if (px >= bx && px < bx + NODE_W * zoom && py >= by && py < by + NODE_H * zoom) {
+            return id;
+        }
+        i -= 1;
+    }
+    return 0;
+}
+
+fn GuiMoveNode(id: int32, x: int64, y: int64) -> bool {
+    let layout = doc.LayoutParse(self.layout);
+    if (!layout.ok) { return self.Fail(layout.error); }
+    if (!layout.positions.Has(id)) { return self.Fail("unknown node id"); }
+    if (x < -100000 || x > 100000 || y < -100000 || y > 100000) { return self.Fail("position out of range"); }
+    let root = Json.Parse(self.document);
+    let rows = Json.Get(Json.Get(root, "layout"), "nodes");
+    var out = Json.Array();
+    var i: int32 = 0;
+    while (i < Json.Len(rows)) {
+        let row = Json.Get(rows, "[" + ToString(i) + "]");
+        if (Json.AsI64(Json.Get(row, "id")) == (id as int64)) {
+            Json.Put(row, "x", Json.FromI64(x));
+            Json.Put(row, "y", Json.FromI64(y));
+        }
+        Json.Push(out, row);
+        i += 1;
+    }
+    Json.Put(Json.Get(root, "layout"), "nodes", out);
+    return self.Commit(Json.Stringify(root));
+}
+
+fn GuiDrag(px: int64, py: int64, grab_dx: int64, grab_dy: int64) -> bool {
+    if (self.selected == 0) { return true; }
+    let zoom = self.zoom_num / 65536;
+    if (zoom < 1) { return self.Fail("zoom too small"); }
+    let x = (px - grab_dx - self.pan_x) / zoom;
+    let y = (py - grab_dy - self.pan_y) / zoom;
+    return self.GuiMoveNode(self.selected, x, y);
+}
+
+fn GuiPan(dx: int64, dy: int64) -> bool {
+    self.pan_x += dx;
+    self.pan_y += dy;
+    return true;
+}
+
+fn GuiZoom(num: int64) -> bool {
+    var zoom = num;
+    if (zoom < 16384) { zoom = 16384; }
+    if (zoom > 262144) { zoom = 262144; }
+    self.zoom_num = zoom;
+    return true;
+}
+
+fn GuiEditField(field: string, value: int64) -> bool {
+    let rev = sg.Edit(self.graph, self.selected as int64, field, value);
+    if (!rev.ok) { return self.Fail(rev.error); }
+    let root = Json.Parse(self.document);
+    Json.Put(root, "graph", Json.Parse(rev.text));
+    return self.Commit(Json.Stringify(root));
+}
+
+fn GuiAddNode(kind: string) -> bool {
+    let g = sg.Compile(self.graph);
+    if (!g.ok) { return self.Fail(g.error); }
+    if (g.Count() >= 4095) { return self.Fail("node limit"); }
+    var nextId: int32 = 1;
+    while (g.index.Has(nextId) && nextId < 65535) { nextId += 1; }
+    if (g.index.Has(nextId)) { return self.Fail("no free node id"); }
+    let row = Json.Object();
+    Json.Put(row, "id", Json.FromI64(nextId as int64));
+    Json.Put(row, "kind", Json.FromString(kind));
+    if (kind == "Scalar") { Json.Put(row, "value", Json.FromI64(500)); }
+    else if (kind == "Constant") { Json.Put(row, "color", Json.FromI64(16711680)); }
+    else if (kind == "UV" || kind == "Time" || kind == "VertexColor") { /* no inputs */ }
+    else if (kind == "Sin" || kind == "Saturate" || kind == "OneMinus" || kind == "Abs" ||
+             kind == "Frac" || kind == "Normalize") { Json.Put(row, "a", Json.FromI64(g.order.Get(0) as int64)); }
+    else if (kind == "Lerp" || kind == "Smoothstep") {
+        let src = g.order.Get(0) as int64;
+        Json.Put(row, "a", Json.FromI64(src));
+        Json.Put(row, "b", Json.FromI64(src));
+        Json.Put(row, "t", Json.FromI64(src));
+    } else if (kind != "Output") {
+        let src = g.order.Get(0) as int64;
+        Json.Put(row, "a", Json.FromI64(src));
+        Json.Put(row, "b", Json.FromI64(src));
+    } else { return self.Fail("only one Output node allowed"); }
+    let root = Json.Parse(self.document);
+    let graphObj = Json.Get(root, "graph");
+    let graphNodes = Json.Get(graphObj, "nodes");
+    Json.Push(graphNodes, row);
+    Json.Put(graphObj, "nodes", graphNodes);
+    Json.Put(root, "graph", graphObj);
+    let posRow = Json.Object();
+    Json.Put(posRow, "id", Json.FromI64(nextId as int64));
+    Json.Put(posRow, "x", Json.FromI64(((nextId * 37) % 12) * 150));
+    Json.Put(posRow, "y", Json.FromI64(((nextId * 17) % 6) * 70));
+    let layoutObj = Json.Get(root, "layout");
+    let layoutNodes = Json.Get(layoutObj, "nodes");
+    Json.Push(layoutNodes, posRow);
+    Json.Put(layoutObj, "nodes", layoutNodes);
+    Json.Put(root, "layout", layoutObj);
+    if (!self.Commit(Json.Stringify(root))) { return false; }
+    return self.GuiSelect(nextId);
+}
+
+fn GuiDeleteNode() -> bool {
+    let g = sg.Compile(self.graph);
+    if (!g.ok) { return self.Fail(g.error); }
+    if (self.selected == 0 || !g.index.Has(self.selected)) { return self.Fail("no node selected"); }
+    if (g.nodes.Get(g.index.Get(self.selected)).kind == "Output") { return self.Fail("cannot delete Output node"); }
+    let graphRoot = Json.Parse(self.graph);
+    let nodes = Json.Get(graphRoot, "nodes");
+    var kept = Json.Array();
+    var i: int32 = 0;
+    while (i < Json.Len(nodes)) {
+        let row = Json.Get(nodes, "[" + ToString(i) + "]");
+        if (Json.AsI64(Json.Get(row, "id")) != (self.selected as int64)) { Json.Push(kept, row); }
+        i += 1;
+    }
+    Json.Put(graphRoot, "nodes", kept);
+    let candidate = Json.Stringify(graphRoot);
+    if (!sg.Compile(candidate).ok) { return self.Fail("node is still referenced"); }
+    let docRoot = Json.Parse(self.document);
+    Json.Put(docRoot, "graph", Json.Parse(candidate));
+    let rows = Json.Get(Json.Get(docRoot, "layout"), "nodes");
+    var keptPos = Json.Array();
+    i = 0;
+    while (i < Json.Len(rows)) {
+        let row = Json.Get(rows, "[" + ToString(i) + "]");
+        if (Json.AsI64(Json.Get(row, "id")) != (self.selected as int64)) { Json.Push(keptPos, row); }
+        i += 1;
+    }
+    let layoutObj = Json.Get(docRoot, "layout");
+    Json.Put(layoutObj, "nodes", keptPos);
+    Json.Put(docRoot, "layout", layoutObj);
+    if (!self.Commit(Json.Stringify(docRoot))) { return false; }
+    return self.GuiSelect(0);
+}
+
+fn GuiUndo() -> bool {
+    if (self.undo.Len() < 1) { return self.Fail("nothing to undo"); }
+    let last = self.undo.Get(self.undo.Len() - 1);
+    var rest: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < self.undo.Len() - 1) { rest.Push(self.undo.Get(i)); i += 1; }
+    let opened = doc.Open(last);
+    if (!opened.ok) { return self.Fail(opened.error); }
+    self.document = last;
+    self.graph = opened.graph;
+    self.layout = opened.layout;
+    self.hash = opened.hash;
+    self.undo = rest;
+    self.ok = true;
+    self.error = "";
+    self.preview_hash = PreviewHash(self.graph, self.preview_w, self.preview_h, 0);
+    return true;
+}
+}
+
+pub fn GuiPreview(st: GuiState, w: int32, h: int32, time_ms: int64) -> preview.PreviewResult {
+    let g = sg.Compile(st.graph);
+    if (!g.ok) {
+        return new preview.PreviewResult { ok: false, error: g.error, width: 0, height: 0,
+            rgb: List.New(), hash: -1 };
+    }
+    let opts = preview.PreviewNew(w, h, time_ms, 16777215);
+    if (!opts.ok) {
+        return new preview.PreviewResult { ok: false, error: opts.error, width: 0, height: 0,
+            rgb: List.New(), hash: -1 };
+    }
+    return preview.Evaluate(g, opts);
+}
+
+pub fn GuiPbrEmit(st: GuiState, target: string) -> sg.Code {
+    let g = sg.Compile(st.graph);
+    if (!g.ok) { return new sg.Code { ok: false, error: g.error, target: target, source: "", hash: 0 }; }
+    let o = Json.Object();
+    Json.Put(o, "format", Json.FromString("be.shadergraph.pbr/1"));
+    Json.Put(o, "name", Json.FromString("GuiPbr"));
+    let vertex = Json.Object();
+    Json.Put(vertex, "format", Json.FromString("be.shadergraph/1"));
+    Json.Put(vertex, "name", Json.FromString("GuiDisplace"));
+    let vnodes = Json.Array();
+    Json.Push(vnodes, Json.Parse(r#"{"id":1,"kind":"Scalar","value":0}"#));
+    Json.Push(vnodes, Json.Parse(r#"{"id":2,"kind":"Output","color":1}"#));
+    Json.Put(vertex, "nodes", vnodes);
+    Json.Put(o, "vertex", vertex);
+    let gb = Json.Object();
+    Json.Put(gb, "base_color", Json.Parse(st.graph));
+    Json.Put(gb, "metallic", Json.FromI64(250));
+    Json.Put(gb, "roughness", Json.FromI64(420));
+    Json.Put(gb, "normal", Json.FromI64(1000));
+    Json.Put(gb, "emissive", Json.FromI64(0));
+    Json.Put(o, "g_buffer", gb);
+    let p = pbr.Compile(Json.Stringify(o));
+    if (!p.ok) { return new sg.Code { ok: false, error: p.error, target: target, source: "", hash: 0 }; }
+    return pbr.Emit(p, target);
+}
+
+fn Line(img: image.Image, x0: int64, y0: int64, x1: int64, y1: int64, r: int64, g: int64, b: int64) {
+    var x = x0; var y = y0;
+    let dx = Math.Iabs(x1 - x0); let dy = Math.Iabs(y1 - y0);
+    var sx: int64 = -1;
+    if (x0 < x1) { sx = 1; }
+    var sy: int64 = -1;
+    if (y0 < y1) { sy = 1; }
+    var err = dx - dy;
+    var guard: int64 = 0;
+    while (guard < 4096) {
+        if (x < 0 || y < 0 || x >= img.w || y >= img.h) { return; }
+        image.Plot(img, x, y, r, g, b);
+        if (x == x1 && y == y1) { return; }
+        let e2 = err * 2;
+        if (e2 > -dy) { err -= dy; x += sx; }
+        if (e2 < dx) { err += dx; y += sy; }
+        guard += 1;
+    }
+}
+
+pub fn GuiDraw(st: GuiState, img: image.Image) -> int64 {
+    image.Clear(img, 13, 18, 30);
+    let layout = doc.LayoutParse(st.layout);
+    if (!layout.ok) { return -1; }
+    let zoom = st.zoom_num / 65536;
+    if (zoom < 1) { return -1; }
+    let g = sg.Compile(st.graph);
+    if (!g.ok) { return -1; }
+    var i: int32 = 0;
+    while (i < layout.ids.Len()) {
+        let id = layout.ids.Get(i);
+        let pos = layout.positions.Get(id);
+        let comma = pos.IndexOf(",");
+        let bx = pos.Substr(0, comma).ToI64() * zoom + st.pan_x;
+        let by = pos.Substr(comma + 1, pos.Len() - comma - 1).ToI64() * zoom + st.pan_y;
+        let node = g.nodes.Get(g.index.Get(id));
+        let fromX = bx + NODE_W * zoom;
+        let fromY = by + NODE_H * zoom / 2;
+        var k: int32 = 0;
+        while (k < 3) {
+            var ref: int32 = node.a;
+            if (k == 1) { ref = node.b; }
+            if (k == 2) { ref = node.c; }
+            if (ref > 0 && layout.positions.Has(ref)) {
+                let src = layout.positions.Get(ref);
+                let c = src.IndexOf(",");
+                let tx = src.Substr(0, c).ToI64() * zoom + st.pan_x;
+                let ty = src.Substr(c + 1, src.Len() - c - 1).ToI64() * zoom + st.pan_y + NODE_H * zoom / 2;
+                Line(img, fromX, fromY, tx, ty, 70, 120, 190);
+            }
+            k += 1;
+        }
+        i += 1;
+    }
+    i = 0;
+    while (i < layout.ids.Len()) {
+        let id = layout.ids.Get(i);
+        let pos = layout.positions.Get(id);
+        let comma = pos.IndexOf(",");
+        let bx = pos.Substr(0, comma).ToI64() * zoom + st.pan_x;
+        let by = pos.Substr(comma + 1, pos.Len() - comma - 1).ToI64() * zoom + st.pan_y;
+        var br: int64 = 32; var bg: int64 = 48; var bb: int64 = 82;
+        if (id == st.selected) { br = 78; bg = 62; bb = 156; }
+        image.FillRect(img, bx, by, NODE_W * zoom, NODE_H * zoom, br, bg, bb);
+        image.FillRect(img, bx, by, NODE_W * zoom, 4, 120, 190, 255);
+        i += 1;
+    }
+    // Embedded CPU live preview thumbnail in the bottom-right corner.
+    let r = GuiPreview(st, 32, 32, 0);
+    if (r.ok) {
+        var py: int32 = 0;
+        while (py < 32) {
+            var px: int32 = 0;
+            while (px < 32) {
+                let c = r.rgb.Get(py * 32 + px);
+                image.Plot(img, img.w - 40 + px, img.h - 40 + py,
+                    (c / 65536) % 256, (c / 256) % 256, c % 256);
+                px += 1;
+            }
+            py += 1;
+        }
+    }
+    return image.FrameHash(img);
+}

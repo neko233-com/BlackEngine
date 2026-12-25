@@ -20,6 +20,135 @@ pub class Cluster {
 pub class VgMesh {
     clusters: List<Cluster>;
     tris: List<int64>;
+    index: Map<int64,int32>;
+    children: Map<int64,List<int64>>;
+
+    fn RegisterChild(parent: int64, child: int32) {
+        if (parent == 0 || parent == self.clusters.Get(child).id) { return; }
+        let list: List<int64> = List.New();
+        if (self.children.Has(parent)) {
+            let existing = self.children.Get(parent);
+            var i: int32 = 0;
+            while (i < existing.Len()) { list.Push(existing.Get(i)); i += 1; }
+        }
+        list.Push(child as int64);
+        self.children.Set(parent, list);
+    }
+
+    fn AddCluster(id: int64, tri_start: int64, tri_count: int64,
+                  min_x: int64, min_y: int64, min_z: int64,
+                  max_x: int64, max_y: int64, max_z: int64,
+                  err: int64, parent: int64) -> string {
+        if (id < 0 || tri_count <= 0 || err < 0) { return "invalid cluster arguments"; }
+        if (self.index.Has(id)) { return "duplicate cluster id"; }
+        let at = self.clusters.Len();
+        self.clusters.Push(new Cluster {
+            id: id, tri_start: tri_start, tri_count: tri_count,
+            min_x: min_x, min_y: min_y, min_z: min_z,
+            max_x: max_x, max_y: max_y, max_z: max_z,
+            error: err, parent: parent
+        });
+        self.index.Set(id, at);
+        self.RegisterChild(parent, at);
+        return "";
+    }
+
+    fn AddTri(x0: int64, y0: int64, x1: int64, y1: int64, x2: int64, y2: int64) {
+        self.tris.Push(x0); self.tris.Push(y0);
+        self.tris.Push(x1); self.tris.Push(y1);
+        self.tris.Push(x2); self.tris.Push(y2);
+    }
+
+    // Build a deterministic cluster hierarchy from the triangle list already
+    // registered with TriAdd. Leaves group consecutive triangles; each next level
+    // pairs adjacent nodes and unions their bounds. The root covers every triangle.
+    // Q16 error rises by one world unit per level, so error_limit 0 selects leaves.
+    pub fn Build(group_size: int64, leaf_error: int64) -> string {
+        if (self.clusters.Len() > 0) { return "mesh already has clusters"; }
+        if (group_size < 1 || group_size > 1024) { return "group size must be 1..1024"; }
+        if (leaf_error < 0 || leaf_error > 1000000000) { return "invalid leaf error"; }
+        if (self.tris.Len() == 0 || self.tris.Len() % 6 != 0) { return "mesh has no valid triangles"; }
+        let total = self.tris.Len() / 6;
+        if (total > 16777216) { return "triangle limit 16777216 exceeded"; }
+        let leaves = (total + group_size - 1) / group_size;
+        if (leaves > 524288) { return "cluster limit 1048576 exceeded"; }
+        var k: int64 = 0;
+        while (k < leaves) {
+            let start = k * group_size;
+            var count = group_size;
+            if (start + count > total) { count = total - start; }
+            var min_x = self.tris.Get((start * 6) as int32);
+            var max_x = min_x;
+            var min_y = self.tris.Get((start * 6 + 1) as int32);
+            var max_y = min_y;
+            var j: int64 = start;
+            while (j < start + count) {
+                var v: int64 = 0;
+                while (v < 3) {
+                    let at = (j * 6 + v * 2) as int32;
+                    let x = self.tris.Get(at);
+                    let y = self.tris.Get(at + 1);
+                    if (x < min_x) { min_x = x; }
+                    if (x > max_x) { max_x = x; }
+                    if (y < min_y) { min_y = y; }
+                    if (y > max_y) { max_y = y; }
+                    v += 1;
+                }
+                j += 1;
+            }
+            let at = self.clusters.Len();
+            self.clusters.Push(new Cluster {
+                id: k + 1, tri_start: start, tri_count: count,
+                min_x: min_x, min_y: min_y, min_z: 0, max_x: max_x, max_y: max_y, max_z: 0,
+                error: leaf_error, parent: 0
+            });
+            self.index.Set(k + 1, at);
+            k += 1;
+        }
+        var level: List<int64> = List.New();
+        k = 0;
+        while (k < leaves) { level.Push(k); k += 1; }
+        var next_id: int64 = leaves + 1;
+        while (level.Len() > 1) {
+            let next: List<int64> = List.New();
+            var i: int32 = 0;
+            while (i < level.Len()) {
+                let ai = level.Get(i);
+                if (i + 1 >= level.Len()) { next.Push(ai); i += 1; continue; }
+                let bi = level.Get(i + 1);
+                let a = self.clusters.Get(ai as int32);
+                let b = self.clusters.Get(bi as int32);
+                var min_x = a.min_x; if (b.min_x < min_x) { min_x = b.min_x; }
+                var min_y = a.min_y; if (b.min_y < min_y) { min_y = b.min_y; }
+                var min_z = a.min_z; if (b.min_z < min_z) { min_z = b.min_z; }
+                var max_x = a.max_x; if (b.max_x > max_x) { max_x = b.max_x; }
+                var max_y = a.max_y; if (b.max_y > max_y) { max_y = b.max_y; }
+                var max_z = a.max_z; if (b.max_z > max_z) { max_z = b.max_z; }
+                var err = a.error; if (b.error > err) { err = b.error; }
+                err += 65536;
+                var start = a.tri_start; if (b.tri_start < start) { start = b.tri_start; }
+                let id = next_id;
+                next_id += 1;
+                let parent = new Cluster {
+                    id: id, tri_start: start, tri_count: a.tri_count + b.tri_count,
+                    min_x: min_x, min_y: min_y, min_z: min_z, max_x: max_x, max_y: max_y, max_z: max_z,
+                    error: err, parent: 0
+                };
+                a.parent = id;
+                b.parent = id;
+                let at = self.clusters.Len();
+                self.clusters.Push(parent);
+                self.index.Set(id, at);
+                self.RegisterChild(id, ai as int32);
+                self.RegisterChild(id, bi as int32);
+                next.Push(at as int64);
+                i += 2;
+            }
+            level = next;
+        }
+        self.clusters.Get(level.Get(0) as int32).parent = 0;
+        return "";
+    }
 }
 
 pub class VgCamera {
@@ -27,6 +156,13 @@ pub class VgCamera {
     dir_x: int64; dir_y: int64; dir_z: int64;
     fov: int64;
     tan_half: int64; aspect: int64;
+
+    fn SetFrustum(tan_half_q16: int64, aspect_q16: int64) -> bool {
+        if (tan_half_q16 <= 0 || aspect_q16 <= 0 || tan_half_q16 > 65536 * 64 || aspect_q16 > 65536 * 64) { return false; }
+        self.tan_half = tan_half_q16;
+        self.aspect = aspect_q16;
+        return true;
+    }
 }
 
 pub class VgResult {
@@ -38,10 +174,50 @@ pub class VgResult {
     hash: int64;
 }
 
+// Coarse CPU occlusion/depth buffer. Depth cells store Q16 camera-space
+// forward distance of the nearest occluder; -1 means empty. Occlusion is
+// conservative: a cluster is culled only when every projected corner is in
+// the viewport and every cell of its screen rectangle holds a strictly closer
+// occluder than the nearest cluster corner.
+pub class VgOcclusion {
+    ok: bool;
+    width: int32;
+    height: int32;
+    depth: List<int64>;
+
+    pub fn Clear() {
+        var i: int32 = 0;
+        while (i < self.depth.Len()) { self.depth.Set(i, -1); i += 1; }
+    }
+
+    pub fn Set(x: int32, y: int32, forward_q16: int64) -> bool {
+        if (!self.ok || x < 0 || y < 0 || x >= self.width || y >= self.height || forward_q16 < 0) { return false; }
+        self.depth.Set(y * self.width + x, forward_q16);
+        return true;
+    }
+
+    pub fn Fill(x0: int32, y0: int32, x1: int32, y1: int32, forward_q16: int64) -> bool {
+        if (!self.ok || x0 < 0 || y0 < 0 || x1 < x0 || y1 < y0 || x1 >= self.width || y1 >= self.height ||
+            forward_q16 < 0) { return false; }
+        var y = y0;
+        while (y <= y1) {
+            var x = x0;
+            while (x <= x1) {
+                let at = y * self.width + x;
+                let old = self.depth.Get(at);
+                if (old < 0 || forward_q16 < old) { self.depth.Set(at, forward_q16); }
+                x += 1;
+            }
+            y += 1;
+        }
+        return true;
+    }
+}
+
 pub fn QOne() -> int64 { return 65536; }
 
 pub fn MeshNew() -> VgMesh {
-    return new VgMesh { clusters: List.New(), tris: List.New() };
+    return new VgMesh { clusters: List.New(), tris: List.New(), index: Map.New(), children: Map.New() };
 }
 
 pub fn CameraNew(x: int64, y: int64, z: int64, dx: int64, dy: int64, dz: int64) -> VgCamera {
@@ -49,10 +225,30 @@ pub fn CameraNew(x: int64, y: int64, z: int64, dx: int64, dy: int64, dz: int64) 
 }
 
 pub fn CameraSetFrustum(cam: VgCamera, tan_half_q16: int64, aspect_q16: int64) -> bool {
-    if (tan_half_q16 <= 0 || aspect_q16 <= 0 || tan_half_q16 > 65536 * 64 || aspect_q16 > 65536 * 64) { return false; }
-    cam.tan_half = tan_half_q16;
-    cam.aspect = aspect_q16;
-    return true;
+    return cam.SetFrustum(tan_half_q16, aspect_q16);
+}
+
+pub fn OcclusionNew(width: int32, height: int32) -> VgOcclusion {
+    let depth: List<int64> = List.New();
+    var ok = width >= 1 && height >= 1 && width <= 4096 && height <= 4096;
+    if (ok) {
+        let n = width * height;
+        var i: int32 = 0;
+        while (i < n) { depth.Push(-1); i += 1; }
+    }
+    return new VgOcclusion { ok: ok, width: width, height: height, depth: depth };
+}
+
+pub fn OcclusionClear(o: VgOcclusion) { o.Clear(); }
+pub fn OcclusionSet(o: VgOcclusion, x: int32, y: int32, forward_q16: int64) -> bool {
+    return o.Set(x, y, forward_q16);
+}
+pub fn OcclusionFill(o: VgOcclusion, x0: int32, y0: int32, x1: int32, y1: int32, forward_q16: int64) -> bool {
+    return o.Fill(x0, y0, x1, y1, forward_q16);
+}
+
+fn OcclusionNone() -> VgOcclusion {
+    return new VgOcclusion { ok: false, width: 0, height: 0, depth: List.New() };
 }
 
 fn Isqrt(n: int64) -> int64 {
@@ -102,25 +298,19 @@ pub fn ClusterAdd(m: VgMesh, id: int64, tri_start: int64, tri_count: int64,
                   min_x: int64, min_y: int64, min_z: int64,
                   max_x: int64, max_y: int64, max_z: int64,
                   err: int64, parent: int64) -> string {
-    if (id < 0 || tri_count <= 0 || err < 0) { return "invalid cluster arguments"; }
-    var i: int64 = 0;
-    while (i < m.clusters.Len()) {
-        if (m.clusters.Get(i as int32).id == id) { return "duplicate cluster id"; }
-        i += 1;
-    }
-    m.clusters.Push(new Cluster {
-        id: id, tri_start: tri_start, tri_count: tri_count,
-        min_x: min_x, min_y: min_y, min_z: min_z,
-        max_x: max_x, max_y: max_y, max_z: max_z,
-        error: err, parent: parent
-    });
-    return "";
+    return m.AddCluster(id, tri_start, tri_count, min_x, min_y, min_z, max_x, max_y, max_z, err, parent);
 }
 
 pub fn TriAdd(m: VgMesh, x0: int64, y0: int64, x1: int64, y1: int64, x2: int64, y2: int64) {
-    m.tris.Push(x0); m.tris.Push(y0);
-    m.tris.Push(x1); m.tris.Push(y1);
-    m.tris.Push(x2); m.tris.Push(y2);
+    m.AddTri(x0, y0, x1, y1, x2, y2);
+}
+
+// Build a deterministic cluster hierarchy from the triangle list already
+// registered with TriAdd. Leaves group consecutive triangles; each next level
+// pairs adjacent nodes and unions their bounds. The root covers every triangle.
+// Q16 error rises by one world unit per level, so error_limit 0 selects leaves.
+pub fn BuildHierarchy(m: VgMesh, group_size: int64, leaf_error: int64) -> string {
+    return m.Build(group_size, leaf_error);
 }
 
 fn Abs64(v: int64) -> int64 { if (v < 0) { return -v; } return v; }
@@ -170,22 +360,75 @@ pub fn Select(m: VgMesh, cam: VgCamera, error_limit: int64) -> VgResult {
 }
 
 fn ClusterIndex(m: VgMesh, id: int64) -> int64 {
-    var i: int64 = 0;
-    while (i < m.clusters.Len()) {
-        if (m.clusters.Get(i as int32).id == id) { return i; }
-        i += 1;
-    }
+    if (m.index.Has(id)) { return m.index.Get(id) as int64; }
     return -1;
 }
 
 fn HasChild(m: VgMesh, id: int64) -> bool {
-    var i: int64 = 0;
-    while (i < m.clusters.Len()) {
-        let c = m.clusters.Get(i as int32);
-        if (c.parent == id && c.id != id) { return true; }
+    return m.children.Has(id) && m.children.Get(id).Len() > 0;
+}
+
+fn Occluded(c: Cluster, cam: VgCamera, occ: VgOcclusion) -> bool {
+    if (!occ.ok || occ.width < 1 || occ.height < 1 || occ.depth.Len() == 0) { return false; }
+    let inv = 1.0 / 65536.0;
+    let cx = (cam.x as float64) * inv; let cy = (cam.y as float64) * inv; let cz = (cam.z as float64) * inv;
+    let dx = (cam.dir_x as float64) * inv; let dy = (cam.dir_y as float64) * inv; let dz = (cam.dir_z as float64) * inv;
+    let len = Math.Sqrt(dx * dx + dy * dy + dz * dz);
+    if (len <= 0.000001) { return false; }
+    let fx = dx / len; let fy = dy / len; let fz = dz / len;
+    var rx = 0.0 - fz; var rz = fx;
+    let rl = Math.Sqrt(rx * rx + rz * rz);
+    if (rl <= 0.000001) { rx = 1.0; rz = 0.0; } else { rx = rx / rl; rz = rz / rl; }
+    let ry = 0.0;
+    let ux = ry * fz - rz * fy;
+    let uy = rz * fx - rx * fz;
+    let uz = rx * fy - ry * fx;
+    let tan_half = (cam.tan_half as float64) * inv;
+    let aspect = (cam.aspect as float64) * inv;
+    if (tan_half <= 0.0 || aspect <= 0.0) { return false; }
+    var min_sx = 1000000000.0; var max_sx = 0.0 - 1000000000.0;
+    var min_sy = 1000000000.0; var max_sy = 0.0 - 1000000000.0;
+    var nearest = 1.0e18;
+    var i: int32 = 0;
+    while (i < 8) {
+        var px = (c.min_x as float64) * inv; var py = (c.min_y as float64) * inv; var pz = (c.min_z as float64) * inv;
+        if (i % 2 == 1) { px = (c.max_x as float64) * inv; }
+        if (i / 2 % 2 == 1) { py = (c.max_y as float64) * inv; }
+        if (i / 4 == 1) { pz = (c.max_z as float64) * inv; }
+        let ox = px - cx; let oy = py - cy; let oz = pz - cz;
+        let forward = ox * fx + oy * fy + oz * fz;
+        if (forward <= 0.000001) { return false; }
+        let sx = (ox * rx + oy * ry + oz * rz) / (forward * tan_half * aspect);
+        let sy = (ox * ux + oy * uy + oz * uz) / (forward * tan_half);
+        if (sx < -1.0 || sx > 1.0 || sy < -1.0 || sy > 1.0) { return false; }
+        if (sx < min_sx) { min_sx = sx; }
+        if (sx > max_sx) { max_sx = sx; }
+        if (sy < min_sy) { min_sy = sy; }
+        if (sy > max_sy) { max_sy = sy; }
+        let q = forward * 65536.0;
+        if (q < nearest) { nearest = q; }
         i += 1;
     }
-    return false;
+    let w = occ.width as float64; let h = occ.height as float64;
+    var x0 = Math.Floor((min_sx * 0.5 + 0.5) * w); var x1 = Math.Floor((max_sx * 0.5 + 0.5) * w);
+    var y0 = Math.Floor((min_sy * 0.5 + 0.5) * h); var y1 = Math.Floor((max_sy * 0.5 + 0.5) * h);
+    if (x0 < 0.0) { x0 = 0.0; }
+    if (y0 < 0.0) { y0 = 0.0; }
+    if (x1 > w - 1.0) { x1 = w - 1.0; }
+    if (y1 > h - 1.0) { y1 = h - 1.0; }
+    if (x0 > x1 || y0 > y1) { return false; }
+    let ix0 = x0 as int32; let ix1 = x1 as int32; let iy0 = y0 as int32; let iy1 = y1 as int32;
+    var y = iy0;
+    while (y <= iy1) {
+        var x = ix0;
+        while (x <= ix1) {
+            let cell = occ.depth.Get(y * occ.width + x);
+            if (cell < 0 || (cell as float64) + 1.0 >= nearest) { return false; }
+            x += 1;
+        }
+        y += 1;
+    }
+    return true;
 }
 
 // Hierarchical cluster Cut (Nanite-style LOD refinement subset):
@@ -193,14 +436,18 @@ fn HasChild(m: VgMesh, id: int64) -> bool {
 // children, and childless leaves are always selected when visible. Frustum
 // culling uses the conservative forward-plane test; final ids are sorted.
 pub fn SelectHierarchy(m: VgMesh, cam: VgCamera, error_limit: int64) -> VgResult {
-    return SelectHierarchyImpl(m, cam, error_limit, false);
+    return SelectHierarchyImpl(m, cam, error_limit, false, OcclusionNone());
 }
 
 pub fn SelectFrustum(m: VgMesh, cam: VgCamera, error_limit: int64) -> VgResult {
-    return SelectHierarchyImpl(m, cam, error_limit, true);
+    return SelectHierarchyImpl(m, cam, error_limit, true, OcclusionNone());
 }
 
-fn SelectHierarchyImpl(m: VgMesh, cam: VgCamera, error_limit: int64, use_frustum: bool) -> VgResult {
+pub fn SelectOccluded(m: VgMesh, cam: VgCamera, error_limit: int64, occ: VgOcclusion) -> VgResult {
+    return SelectHierarchyImpl(m, cam, error_limit, true, occ);
+}
+
+fn SelectHierarchyImpl(m: VgMesh, cam: VgCamera, error_limit: int64, use_frustum: bool, occ: VgOcclusion) -> VgResult {
     if (error_limit < 0) {
         return new VgResult { ok: false, error: "negative error limit", selected: List.New(), count: 0, tris: 0, hash: 0 };
     }
@@ -212,7 +459,7 @@ fn SelectHierarchyImpl(m: VgMesh, cam: VgCamera, error_limit: int64, use_frustum
     var i: int64 = 0;
     while (i < m.clusters.Len()) {
         let c = m.clusters.Get(i as int32);
-        if (c.parent == 0 || ClusterIndex(m, c.parent) < 0) {
+        if (c.parent == 0 || !m.index.Has(c.parent)) {
             stack.Push(i);
             roots += 1;
         }
@@ -231,11 +478,12 @@ fn SelectHierarchyImpl(m: VgMesh, cam: VgCamera, error_limit: int64, use_frustum
         }
         let c = m.clusters.Get(idx as int32);
         if (!VisibleInView(m, cam, c, use_frustum)) { continue; }
+        if (occ.ok && Occluded(c, cam, occ)) { continue; }
         if (c.error > error_limit && HasChild(m, c.id)) {
-            var j: int64 = 0;
-            while (j < m.clusters.Len()) {
-                let k = m.clusters.Get(j as int32);
-                if (k.parent == c.id && k.id != c.id) { stack.Push(j); }
+            let kids = m.children.Get(c.id);
+            var j: int32 = 0;
+            while (j < kids.Len()) {
+                stack.Push(kids.Get(j));
                 j += 1;
             }
         } else {
@@ -263,21 +511,16 @@ pub fn Render(m: VgMesh, r: VgResult, img: image.Image) -> int64 {
     var i: int64 = 0;
     while (i < r.selected.Len()) {
         let id = r.selected.Get(i as int32);
-        var j: int64 = 0;
-        while (j < m.clusters.Len()) {
-            let c = m.clusters.Get(j as int32);
-            if (c.id == id) {
-                var x = c.min_x / 65536;
-                var y = c.min_y / 65536;
-                if (x < 0) { x = 0; }
-                if (y < 0) { y = 0; }
-                if (x < img.w && y < img.h) {
-                    image.Plot(img, x, y, 60, 180, 240);
-                    drawn += 1;
-                }
-                break;
+        if (m.index.Has(id)) {
+            let c = m.clusters.Get(m.index.Get(id));
+            var x = c.min_x / 65536;
+            var y = c.min_y / 65536;
+            if (x < 0) { x = 0; }
+            if (y < 0) { y = 0; }
+            if (x < img.w && y < img.h) {
+                image.Plot(img, x, y, 60, 180, 240);
+                drawn += 1;
             }
-            j += 1;
         }
         i += 1;
     }

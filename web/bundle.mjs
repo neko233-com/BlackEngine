@@ -78,6 +78,30 @@ function particleSettings(fields,{sprites,hasParticles}) {
   return result;
 }
 
+// Matches src/render/PerformanceProfile.wang OverrideIssue bounds.
+const QUALITY_OVERRIDE_RANGES = {
+  render_scale_percent:[50,200], shadow_map_size:[256,4096], shadow_cascades:[1,4],
+  vsm_virtual_pages:[1,65536], vsm_physical_pages:[1,16384],
+  gi_probes:[0,16384], gi_bounces:[0,8], lod_error_percent:[25,400],
+  visibility_percent:[25,200], texture_mip_bias:[0,4],
+  particle_budget:[0,1048576], post_quality:[0,3], target_fps:[15,240],
+};
+function qualityOverrides(field) {
+  if (field.length>512) throw Error("invalid BPQ1 overrides");
+  const pairs = field.split(",");
+  if (pairs.length>8) throw Error("too many BPQ1 overrides");
+  const seen = new Set(), out = [];
+  for (const pair of pairs) {
+    const [key, value] = pair.split("=");
+    if (!key || value === undefined || seen.has(key) || !QUALITY_OVERRIDE_RANGES[key]) throw Error("invalid BPQ1 override");
+    if (!/^(0|[1-9][0-9]*)$/.test(value) || value.length>10) throw Error("invalid BPQ1 override value");
+    const n = Number(value), range = QUALITY_OVERRIDE_RANGES[key];
+    if (n<range[0] || n>range[1]) throw Error("invalid BPQ1 override range");
+    seen.add(key); out.push([key,n]);
+  }
+  return out;
+}
+
 export function parseCatalog(bytes, limits, assetGroup = "", applicationId, capabilities={}) {
   if (!(bytes instanceof Uint8Array) || bytes.length > MAX_CATALOG) throw Error("invalid BE4 catalog size");
   if (bytes.some(b => b > 127)) throw Error("non-ASCII BE4 catalog");
@@ -91,16 +115,22 @@ export function parseCatalog(bytes, limits, assetGroup = "", applicationId, capa
       throw Error("invalid BE4 header");
     return {rollout:+rollout, speed:0, particles:null, dependencies:lines.map((line, i) => dependency(line.split(":"), limits, i))};
   }
-  let speed=0, particles=null;
+  let speed=0, particles=null, quality=null;
   if (format==="BPK3" || format==="BPK4") {
     if (!applicationId || header.length!==(format==="BPK4"?14:4) || !/^[1-4]$/.test(header[3]))
       throw Error("invalid "+format+" header");
     speed=Number(header[3]);
     if (format==="BPK4") particles=particleSettings(header.slice(4),capabilities);
+  } else if (format==="BPQ1") {
+    // Signed live quality override channel. Same BPK2 dependency graph, but the
+    // catalog header carries a tier 0..3 and optional bounded integer overrides.
+    if (header.length<4 || header.length>5 || !/^[0-3]$/.test(header[3])) throw Error("invalid BPQ1 header");
+    const overrides = header.length===5 ? qualityOverrides(header[4]) : [];
+    quality = {tier:Number(header[3]), overrides};
   } else if (format!=="BPK2" || header.length!==3) throw Error("invalid BE4 header");
   if (!ID.test(defaultID) || lines.length > 512)
     throw Error("invalid BE4 header");
-  return {rollout:+rollout, speed, particles, dependencies:resolveGraph(lines, limits, defaultID, assetGroup)};
+  return {rollout:+rollout, speed, particles, quality, dependencies:resolveGraph(lines, limits, defaultID, assetGroup)};
 }
 
 function openStore(name) {
@@ -283,12 +313,12 @@ export async function createBundleUpdater({url,spki,assetGroup="",applicationId,
       audio: bank ? audio.decode(bank) : null, // four-line roots restore the embedded bank
     };
   }
-  async function stage(version,assets,{dependencies,speed,particles},cold=false) {
+  async function stage(version,assets,{dependencies,speed,particles,quality},cold=false) {
     // A settings-only release reuses the verified resident closure. Its bytes
     // have already been checked below, including every previously cached chunk.
     const closure=applicationId && JSON.stringify(dependencies);
     const values=closure && closure===activeClosure ? {reuse:true} : decode(assets);
-    const finish=await prepare(version,{...values,speed,particles},undefined,cold);
+    const finish=await prepare(version,{...values,speed,particles,quality},undefined,cold);
     return async accepted=>{
       await finish(accepted);
       if (accepted) activeClosure=closure;

@@ -13,7 +13,8 @@ param(
     [string]$Image = 'blackengine-kiri-windows:local',
     [string]$Kiri = '',
     [string]$WangLinux = '',
-    [string]$Target = 'x86_64-pc-windows-msvc'
+    [string]$Target = 'x86_64-pc-windows-msvc',
+    [switch]$UseHostWang
 )
 
 $ErrorActionPreference = 'Stop'
@@ -108,7 +109,16 @@ if ($WorkingDir) {
 }
 
 $mounts = @('--mount', "type=bind,source=$root,target=/work")
-if (!$NoBuild) {
+$hostWang = ''
+if ($UseHostWang -and !$NoBuild) {
+    . "$PSScriptRoot/../scripts/guard.ps1"
+    $hostWang = Get-Wang
+    $targetCc = if ($env:TARGET_CC) { $env:TARGET_CC } else {
+        $cmd = Get-Command 'x86_64-w64-mingw32-gcc' -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($cmd) { $cmd.Source } else { '/opt/homebrew/bin/x86_64-w64-mingw32-gcc' }
+    }
+    if (!(Test-Path -LiteralPath $targetCc -PathType Leaf)) { throw "Windows cross C compiler not found: $targetCc" }
+} elseif (!$NoBuild) {
     $wangL = Resolve-WangLinuxExe
     $wangDir = Split-Path -Parent $wangL
     $wangName = Split-Path -Leaf $wangL
@@ -130,15 +140,23 @@ if (!$NoBuild) {
         if ($stale.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing linked executable: $exeFull" }
         Remove-Item -LiteralPath $exeFull -Force
     }
-    $buildArgs = @('run', '--rm', '--platform', 'linux/amd64', '-w', '/work') + $mounts + @(
-        '-e', 'TARGET_CC=x86_64-w64-mingw32-gcc',
-        $Image,
-        "/opt/wang/$wangName", 'build-bin', $entryRel, '--target', $Target, '--no-plugins', '-o', $outRel
-    )
-    if ($FastCompile) { $buildArgs += '--fast-compile' }
-    $res = Invoke-Kiri $buildArgs
+    if ($UseHostWang) {
+        $env:TARGET_CC = $targetCc
+        try {
+            $raw = & $hostWang build-bin $entryFull '--target' $Target '--no-plugins' '-o' $outFull 2>&1
+            $res = [pscustomobject]@{ ExitCode = $LASTEXITCODE; Lines = @($raw | ForEach-Object { $_.ToString() }); Text = ($raw -join "`n") }
+        } finally { Remove-Item Env:TARGET_CC -ErrorAction SilentlyContinue }
+    } else {
+        $buildArgs = @('run', '--rm', '--platform', 'linux/amd64', '-w', '/work') + $mounts + @(
+            '-e', 'TARGET_CC=x86_64-w64-mingw32-gcc',
+            $Image,
+            "/opt/wang/$wangName", 'build-bin', $entryRel, '--target', $Target, '--no-plugins', '-o', $outRel
+        )
+        if ($FastCompile) { $buildArgs += '--fast-compile' }
+        $res = Invoke-Kiri $buildArgs
+    }
     if ($res.ExitCode -ne 0) {
-        throw "Kiri Windows build failed (exit $($res.ExitCode)):`n$($res.Text)"
+        throw "Windows build failed (exit $($res.ExitCode)):`n$($res.Text)"
     }
     if (!(Test-Path -LiteralPath $exeFull -PathType Leaf)) {
         throw "Build reported success but $exeFull is missing.`n$($res.Text)"
@@ -154,16 +172,71 @@ $ran = $false
 if ($Run) {
     $ran = $true
     $containerArgs = @($RunArgs | ForEach-Object { Convert-RunArg $_ })
-    $wineScript = 'W=$(command -v wine64-stable || command -v wine64 || command -v wine || echo /usr/lib/wine/wine64); exec "$W" "$@"'
-    $wineArgs = @('run', '--rm', '--platform', 'linux/amd64', '-w', $containerWorkDir) + $mounts + @(
-        '-e', 'WINEDEBUG=-all', '-e', 'WINEPREFIX=/tmp/wine', '-e', 'WINEARCH=win64',
-        $Image, 'sh', '-lc', $wineScript, 'wine-runner', "/work/$exeRel"
-    ) + $containerArgs
+    if ($UseHostWang) {
+        # The current Windows AOT runtime resolves its sandbox root from cwd and
+        # rejects bind-mount reparse attributes. Stage inputs in a real /tmp
+        # directory inside Kiri, run Wine there, then copy outputs back.
+        $wineRoot = '/tmp/be-wine'
+        $exeStage = "$wineRoot/blackengine.exe"
+        $setup = @('set -e', "mkdir -p $wineRoot", "cp /work/$exeRel $exeStage")
+        $wineCwd = $wineRoot
+        if ($workingRel -and $workingRel -ne '.') {
+            $setup += 'cp -R ' + "'/work/$workingRel/.'" + ' ' + "'$wineRoot/'"
+        }
+        $mapped = @()
+        $outputs = @()
+        foreach ($arg in $containerArgs) {
+            $looksLikePath = $arg.Contains('/') -or $arg -match '\.[A-Za-z0-9]+$'
+            if ($looksLikePath) {
+                $local = if ($workingRel -and $workingRel -ne '.' -and !$arg.Contains('/')) {
+                    Join-Path (Join-Path $root $workingRel) $arg
+                } else { Join-Path $root $arg }
+                $relativeStage = if ($workingRel -and $workingRel -ne '.' -and !$arg.Contains('/')) {
+                    "$workingRel/$arg"
+                } else { $arg }
+                if (Test-Path -LiteralPath $local) {
+                    $item = Get-Item -LiteralPath $local
+                    $stageDir = if ($item.PSIsContainer) { $relativeStage } else { Split-Path -Parent $relativeStage }
+                    $sourceDir = if ($item.PSIsContainer) { $local } else { $item.DirectoryName }
+                    $sourceRel = [IO.Path]::GetRelativePath($root, $sourceDir).Replace('\', '/')
+                    $setup += "mkdir -p `"$wineRoot/$(Split-Path -Parent $stageDir)`""
+                    $setup += "cp -R `"/work/$sourceRel`" `"$wineRoot/$stageDir`""
+                    $mapped += $relativeStage
+                } else {
+                    $setup += "mkdir -p `"$wineRoot/$(Split-Path -Parent $relativeStage)`""
+                    $mapped += $relativeStage
+                    $outputs += $relativeStage
+                }
+            } else { $mapped += $arg }
+        }
+        $outList = @($outputs | ForEach-Object { "'" + $_ + "'" }) -join ' '
+        $winRoot = 'Z:' + $wineRoot.Replace('/', '\')
+        $copyBack = ''
+        if ($workingRel -and $workingRel -ne '.') {
+            $copyBack = '; rm -f "' + $wineRoot + '/blackengine.exe"; [ "$rc" -eq 0 ] && cp -R "' + $wineRoot + '/." "/work/' + $workingRel + '/"' 
+        }
+        if ($outList) {
+            $copyBack += '; for f in ' + $outList + '; do [ -e "' + $wineRoot + '/$f" ] && mkdir -p "/work/$(dirname "$f")" && cp -R "' + $wineRoot + '/$f" "/work/$f"; done'
+        }
+        $script = ($setup -join '; ') + '; cd "' + $wineCwd + '"; W=$(command -v wine64-stable || command -v wine64 || command -v wine || echo /usr/lib/wine/wine64); set +e; WINEDEBUG=-all WINEPREFIX=/tmp/wine WINEARCH=win64 "$W" "' +
+            $winRoot + '\blackengine.exe" "$@"; rc=$?' + $copyBack + '; exit $rc'
+        $wineArgs = @('run', '--rm', '--platform', 'linux/amd64', '-w', $wineCwd) + $mounts + @(
+            '-e', 'WINEDEBUG=-all', '-e', 'WINEPREFIX=/tmp/wine', '-e', 'WINEARCH=win64',
+            '-e', "WANG_SANDBOX=$winRoot",
+            $Image, 'sh', '-lc', $script, 'wine-runner'
+        ) + $mapped
+    } else {
+        $wineScript = 'W=$(command -v wine64-stable || command -v wine64 || command -v wine || echo /usr/lib/wine/wine64); exec "$W" "$@"'
+        $wineArgs = @('run', '--rm', '--platform', 'linux/amd64', '-w', $containerWorkDir) + $mounts + @(
+            '-e', 'WINEDEBUG=-all', '-e', 'WINEPREFIX=/tmp/wine', '-e', 'WINEARCH=win64',
+            $Image, 'sh', '-lc', $wineScript, 'wine-runner', "/work/$exeRel"
+        ) + $containerArgs
+    }
     $res = Invoke-Kiri $wineArgs
     $runExit = $res.ExitCode
     $runLines = $res.Lines
     if ($runExit -ne 0 -and !$AllowRunFailure) {
-        throw "Windows executable failed under Wine (exit $runExit):`n$($res.Text)"
+        throw "Windows executable failed under Wine (exit $runExit):`n$($res.Text)`nSCRIPT: $script"
     }
 }
 

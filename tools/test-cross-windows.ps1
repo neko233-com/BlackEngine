@@ -3,7 +3,8 @@
 param(
     [string]$Kiri = '',
     [string]$WangLinux = '',
-    [string]$Image = ''
+    [string]$Image = '',
+    [switch]$UseHostWang
 )
 
 $ErrorActionPreference = 'Stop'
@@ -15,7 +16,11 @@ $exportTest = Join-Path $PSScriptRoot 'test-export-tools-windows.ps1'
 
 function Assert-True([bool]$Condition, [string]$Message) { if (!$Condition) { throw $Message } }
 function Invoke-JsonScript([string]$Script, [hashtable]$Params) {
-    $raw = @(& $Script @Params)
+    try { $raw = @(& $Script @Params) }
+    catch {
+        $entry = if ($Params['Entry']) { $Params['Entry'] } else { [IO.Path]::GetFileName($Script) }
+        throw "Windows cross step failed ($entry): $_"
+    }
     if ($raw.Count -ne 1) { throw "Expected one JSON line from $([IO.Path]::GetFileName($Script)), got $($raw.Count): $($raw -join ' | ')" }
     return ($raw[0] | ConvertFrom-Json -DateKind String)
 }
@@ -23,6 +28,7 @@ function Add-Common([hashtable]$Params) {
     if ($Kiri) { $Params['Kiri'] = $Kiri }
     if ($WangLinux) { $Params['WangLinux'] = $WangLinux }
     if ($Image) { $Params['Image'] = $Image }
+    if ($UseHostWang) { $Params['UseHostWang'] = $true }
     return $Params
 }
 

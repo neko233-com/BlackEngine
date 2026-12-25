@@ -1,0 +1,564 @@
+// Authored node graphs for material fragments. Compile once on an edit, then
+// emit a self-contained WGSL, GLSL 1.20 or MSL fragment shader. No GPU or host
+// API is required to validate a graph or generate source.
+import jsonwire;
+@Version("1")
+
+class Node {
+    id:int32;kind:string;
+    a:int32;b:int32;c:int32;
+    color:int64;value:int64;
+}
+
+pub class Code {
+    ok:bool;error:string;target:string;source:string;hash:int64;
+}
+
+pub class Graph {
+    ok:bool;error:string;name:string;source:string;
+    nodes:List<Node>;index:Map<int32,int32>;order:List<int32>;
+    output:int32;hash:int64;
+
+    pub fn Count()->int32{return self.nodes.Len();}
+
+    pub fn Describe()->string{
+        if(!self.ok){return "error="+self.error;}
+        return "name="+self.name+" nodes="+ToString(self.nodes.Len())+
+            " emitted="+ToString(self.order.Len())+" hash="+ToString(self.hash);
+    }
+
+    pub fn OrderText()->string{
+        var text="";var i:int32=0;
+        while(i<self.order.Len()){
+            if(i>0){text=text+",";}
+            text=text+ToString(self.order.Get(i));i+=1;
+        }
+        return text;
+    }
+
+    pub fn Emit(target:string)->Code{return EmitSource(self,target);}
+    pub fn Wgsl()->Code{return EmitSource(self,"wgsl");}
+    pub fn Glsl()->Code{return EmitSource(self,"glsl");}
+    pub fn Msl()->Code{return EmitSource(self,"msl");}
+
+    fn Add(row:json)->string{
+        if(Json.Type(row)!="object"){return "expected node object";}
+        let id=Integer(row,"id",1,65535);
+        if(id<0){return "expected node id 1..65535";}
+        if(self.index.Has(id as int32)){return "duplicate node id "+ToString(id);}
+        let kindValue=Json.Get(row,"kind");
+        if(Json.Type(kindValue)!="string"){return "expected node kind";}
+        let kind=Json.AsString(kindValue);
+        let fields=Json.Keys(row).Len();
+        let n=new Node{id:id as int32,kind:kind,a:0,b:0,c:0,color:0,value:0};
+        if(kind=="UV" || kind=="Time" || kind=="VertexColor"){
+            if(fields!=2){return "unexpected fields for "+kind;}
+        }else if(kind=="Constant"){
+            if(fields!=3){return "expected id, kind and color for Constant";}
+            n.color=Integer(row,"color",0,16777215);
+            if(n.color<0){return "invalid Constant RGB24";}
+        }else if(kind=="Scalar"){
+            if(fields!=3){return "expected id, kind and value for Scalar";}
+            n.value=Integer(row,"value",0,4000);
+            if(n.value<0){return "invalid Scalar value 0..4000";}
+        }else if(kind=="Texture"){
+            if(fields!=3){return "expected id, kind and uv for Texture";}
+            let r=Integer(row,"uv",1,65535);
+            if(r<0){return "invalid Texture uv reference";}
+            n.a=r as int32;
+        }else if(kind=="Sin" || kind=="Saturate" || kind=="OneMinus" || kind=="Abs" || kind=="Frac" || kind=="Normalize"){
+            if(fields!=3){return "expected id, kind and a for "+kind;}
+            let r=Integer(row,"a",1,65535);
+            if(r<0){return "invalid "+kind+" input";}
+            n.a=r as int32;
+        }else if(kind=="Add" || kind=="Subtract" || kind=="Multiply" || kind=="Divide" || kind=="Pow" ||
+                 kind=="Dot" || kind=="Step" || kind=="Fresnel"){
+            if(fields!=4){return "expected id, kind, a and b for "+kind;}
+            let a=Integer(row,"a",1,65535);let b=Integer(row,"b",1,65535);
+            if(a<0 || b<0){return "invalid "+kind+" input";}
+            n.a=a as int32;n.b=b as int32;
+        }else if(kind=="Lerp" || kind=="Smoothstep"){
+            if(fields!=5){return "expected id, kind, a, b and t for Lerp";}
+            let a=Integer(row,"a",1,65535);let b=Integer(row,"b",1,65535);
+            let t=Integer(row,"t",1,65535);
+            if(a<0 || b<0 || t<0){return "invalid Lerp input";}
+            n.a=a as int32;n.b=b as int32;n.c=t as int32;
+        }else if(kind=="Output"){
+            if(fields!=3 && fields!=4){return "expected id, kind, color and optional emissive";}
+            let color=Integer(row,"color",1,65535);
+            if(color<0){return "invalid Output color reference";}
+            n.a=color as int32;
+            if(fields==4){
+                let emissive=Integer(row,"emissive",1,65535);
+                if(emissive<0){return "invalid Output emissive reference";}
+                n.b=emissive as int32;
+            }
+        }else{return "unsupported node kind";}
+        self.index.Set(n.id,self.nodes.Len());
+        self.nodes.Push(n);
+        return "";
+    }
+
+    fn Link()->string{
+        var outputs:int32=0;
+        var i:int32=0;
+        while(i<self.nodes.Len()){
+            let n=self.nodes.Get(i);
+            if(n.kind=="Output"){outputs+=1;self.output=i;}
+            if(n.a>0){
+                if(n.a==n.id || !self.index.Has(n.a)){return "bad reference from node "+ToString(n.id);}
+                if(self.nodes.Get(self.index.Get(n.a)).kind=="Output"){return "Output cannot feed another node";}
+            }
+            if(n.b>0){
+                if(n.b==n.id || !self.index.Has(n.b)){return "bad reference from node "+ToString(n.id);}
+                if(self.nodes.Get(self.index.Get(n.b)).kind=="Output"){return "Output cannot feed another node";}
+            }
+            if(n.c>0){
+                if(n.c==n.id || !self.index.Has(n.c)){return "bad reference from node "+ToString(n.id);}
+                if(self.nodes.Get(self.index.Get(n.c)).kind=="Output"){return "Output cannot feed another node";}
+            }
+            i+=1;
+        }
+        if(outputs!=1){return "expected exactly one Output node";}
+
+        // Kahn topological order, choosing the earliest declared ready node.
+        let n=self.nodes.Len();
+        let indegree:List<int32> = List.New();
+        let done:List<bool> = List.New();
+        var nonOutput:int32=0;
+        i=0;
+        while(i<n){
+            let node=self.nodes.Get(i);
+            if(node.kind=="Output"){indegree.Push(0);done.Push(true);}
+            else{
+                indegree.Push(RefCount(node));done.Push(false);nonOutput+=1;
+            }
+            i+=1;
+        }
+        let topo:List<int32> = List.New();
+        var processed:int32=0;
+        while(processed<nonOutput){
+            var pick:int32= -1;
+            i=0;
+            while(i<n){
+                let node=self.nodes.Get(i);
+                if(!done.Get(i) && node.kind!="Output" && indegree.Get(i)==0){pick=i;break;}
+                i+=1;
+            }
+            if(pick<0){return "graph cycle";}
+            done.Set(pick,true);
+            let id=self.nodes.Get(pick).id;
+            topo.Push(id);processed+=1;
+            var j:int32=0;
+            while(j<n){
+                let other=self.nodes.Get(j);
+                if(!done.Get(j) && other.kind!="Output"){
+                    let hits=RefsTo(other,id);
+                    if(hits>0){indegree.Set(j,indegree.Get(j)-hits);}
+                }
+                j+=1;
+            }
+        }
+
+        // Emit only nodes reachable from Output, preserving topological order.
+        let live:Map<int32,bool> = Map.New();
+        let out=self.nodes.Get(self.output);
+        live.Set(out.a,true);
+        if(out.b>0){live.Set(out.b,true);}
+        var changed=true;
+        while(changed){
+            changed=false;
+            i=0;
+            while(i<n){
+                let node=self.nodes.Get(i);
+                if(node.kind!="Output" && live.Has(node.id)){
+                    if(node.a>0 && !live.Has(node.a)){live.Set(node.a,true);changed=true;}
+                    if(node.b>0 && !live.Has(node.b)){live.Set(node.b,true);changed=true;}
+                    if(node.c>0 && !live.Has(node.c)){live.Set(node.c,true);changed=true;}
+                }
+                i+=1;
+            }
+        }
+        self.order.Clear();
+        i=0;
+        while(i<topo.Len()){
+            if(live.Has(topo.Get(i))){self.order.Push(topo.Get(i));}
+            i+=1;
+        }
+        return "";
+    }
+
+    fn Load(text:string)->string{
+        if(!Scan(text)){return "malformed graph, duplicate keys or unsupported numbers";}
+        let doc=Json.Parse(text);
+        if(Json.Keys(doc).Len()!=3 || Json.AsString(Json.Get(doc,"format"))!="be.shadergraph/1"){
+            return "expected be.shadergraph/1 with format, name and nodes";
+        }
+        let nameValue=Json.Get(doc,"name");
+        if(Json.Type(nameValue)!="string"){return "expected graph name";}
+        self.name=Json.AsString(nameValue);
+        if(!Label(self.name)){return "invalid graph name";}
+        let rows=Json.Get(doc,"nodes");
+        if(Json.Type(rows)!="array" || Json.Len(rows)<2 || Json.Len(rows)>4096){
+            return "expected 2..4096 nodes";
+        }
+        var i:int32=0;
+        while(i<Json.Len(rows)){
+            let err=self.Add(Json.Get(rows,"["+ToString(i)+"]"));
+            if(err!=""){return "nodes["+ToString(i)+"]: "+err;}
+            i+=1;
+        }
+        return self.Link();
+    }
+}
+
+fn Mix(h:int64,value:int64)->int64{
+    return (h*65537+value)%2147483647;
+}
+
+fn Integer(obj:json,key:string,low:int64,high:int64)->int64{
+    if(!Json.Has(obj,key)){return -1;}
+    let field=Json.Get(obj,key);
+    if(Json.Type(field)!="int" && Json.Type(field)!="number"){return -1;}
+    let v=Json.AsI64(field);
+    if(v<low || v>high){return -1;}
+    return v;
+}
+
+fn Label(name:string)->bool{
+    if(name=="" || name.Len()>64 || name.Trim()!=name){return false;}
+    let data=name.AsBytes();var i:int32=0;
+    while(i<data.Len()){
+        if(data[i]<32 || data[i]==127){return false;}
+        i+=1;
+    }
+    return true;
+}
+
+fn RefCount(n:Node)->int32{
+    if(n.kind=="Texture" || n.kind=="Sin" || n.kind=="Saturate" || n.kind=="OneMinus" ||
+       n.kind=="Abs" || n.kind=="Frac" || n.kind=="Normalize"){
+        if(n.a>0){return 1;}
+        return 0;
+    }
+    if(n.kind=="Add" || n.kind=="Subtract" || n.kind=="Multiply" || n.kind=="Divide" || n.kind=="Pow" ||
+       n.kind=="Dot" || n.kind=="Step" || n.kind=="Fresnel"){
+        var c:int32=0;
+        if(n.a>0){c+=1;}
+        if(n.b>0){c+=1;}
+        return c;
+    }
+    if(n.kind=="Lerp" || n.kind=="Smoothstep"){
+        var c:int32=0;
+        if(n.a>0){c+=1;}
+        if(n.b>0){c+=1;}
+        if(n.c>0){c+=1;}
+        return c;
+    }
+    return 0;
+}
+
+fn RefsTo(n:Node,id:int32)->int32{
+    var c:int32=0;
+    if(n.a==id){c+=1;}
+    if(n.b==id){c+=1;}
+    if(n.c==id){c+=1;}
+    return c;
+}
+
+// Reject duplicate keys before Json.Parse can collapse them. Only non-negative
+// integers are accepted, so emitted constants never depend on float parsing.
+fn Scan(text:string)->bool{
+    if(text=="" || text.Len()>4194304){return false;}
+    let bytesText=text.AsBytes();
+    let scan=jsonwire.scan_window(bytesText,0,bytesText.Len(),4194304,5,524288);
+    if(!scan.ok || scan.tokens.Get(0).kind!="object_start"){return false;}
+    let seen:Map<string,bool> = Map.New();
+    let owners:List<int32> = List.New();var i:int32=0;
+    while(i<scan.tokens.Len()){
+        let t=scan.tokens.Get(i);
+        if(t.kind=="object_start"){owners.Push(i);}
+        if(t.kind=="object_end"){owners.Pop();}
+        if(t.kind=="string" || t.kind=="key"){
+            let raw=jsonwire.decode_string_window(bytesText,t.start,t.end-t.start,1024,512);
+            if(!raw.ok){return false;}
+            var k:int32=0;
+            while(k<raw.data.Len()){
+                if(raw.data[k]<32 || raw.data[k]==127){return false;}
+                k+=1;
+            }
+            if(t.kind=="key"){
+                let key=ToString(owners.Get(owners.Len()-1))+":"+raw.data.AsString();
+                if(seen.Has(key)){return false;}
+                seen.Set(key,true);
+            }
+        }else if(t.kind=="number"){
+            if(t.end-t.start>10){return false;}
+            var k=t.start;
+            while(k<t.end){
+                if(bytesText[k]<48 || bytesText[k]>57){return false;}
+                k+=1;
+            }
+        }
+        i+=1;
+    }
+    return true;
+}
+
+fn HashGraph(g:Graph)->int64{
+    var h:int64=Mix(2166136261,17);
+    let nameBytes=g.name.AsBytes();
+    var i:int32=0;
+    while(i<nameBytes.Len()){h=Mix(h,nameBytes[i]);i+=1;}
+    i=0;
+    while(i<g.order.Len()){
+        let n=g.nodes.Get(g.index.Get(g.order.Get(i)));let kindBytes=n.kind.AsBytes();
+        h=Mix(Mix(h,n.id),kindBytes.Len());
+        var k:int32=0;
+        while(k<kindBytes.Len()){h=Mix(h,kindBytes[k]);k+=1;}
+        h=Mix(Mix(Mix(Mix(Mix(h,n.a),n.b),n.c),n.color),n.value);
+        i+=1;
+    }
+    let out=g.nodes.Get(g.output);
+    h=Mix(Mix(Mix(h,out.id),out.a),out.b);
+    return h;
+}
+
+pub fn Compile(text:string)->Graph{
+    let g=new Graph{ok:false,error:"",name:"",source:text,nodes:List.New(),index:Map.New(),
+        order:List.New(),output:-1,hash:0};
+    g.error=g.Load(text);
+    if(g.error==""){
+        g.ok=true;g.hash=HashGraph(g);
+    }
+    return g;
+}
+
+fn Construct(target:string,inner:string)->string{
+    if(target=="wgsl"){return "vec4<f32>("+inner+")";}
+    if(target=="glsl"){return "vec4("+inner+")";}
+    return "float4("+inner+")";
+}
+
+pub class Bindings {
+    uv:string;color:string;time:string;tex_prefix:string;tex_suffix:string;
+}
+
+pub class BodyResult {
+    ok:bool;error:string;body:string;base:string;emission:string;
+}
+
+pub fn DefaultBindings(target:string)->Bindings{
+    if(target=="wgsl"){
+        return new Bindings{uv:"vec4<f32>(input.uv.x, input.uv.y, 0.0, 1.0)",color:"input.color",
+            time:"vec4<f32>(material.time)",tex_prefix:"textureSample(materialTexture, materialSampler, ",
+            tex_suffix:".xy)"};
+    }
+    if(target=="glsl"){
+        return new Bindings{uv:"vec4(graphUv.x, graphUv.y, 0.0, 1.0)",color:"graphColor",
+            time:"vec4(materialParams.x)",tex_prefix:"texture2D(materialTexture, ",
+            tex_suffix:".xy)"};
+    }
+    return new Bindings{uv:"float4(in.uv.x, in.uv.y, 0.0, 1.0)",color:"in.color",
+        time:"float4(params.time)",tex_prefix:"materialTexture.sample(materialSampler, ",
+        tex_suffix:".xy)"};
+}
+
+fn VarName(prefix:string,id:int32)->string{return prefix+"n"+ToString(id);}
+
+fn Expr(target:string,prefix:string,n:Node,b:Bindings)->string{
+    let a=VarName(prefix,n.a);let bv=VarName(prefix,n.b);let c=VarName(prefix,n.c);
+    if(n.kind=="UV"){return b.uv;}
+    if(n.kind=="Time"){return b.time;}
+    if(n.kind=="VertexColor"){return b.color;}
+    if(n.kind=="Constant"){
+        let r=(n.color/65536)%256;let gr=(n.color/256)%256;let bl=n.color%256;
+        return Construct(target,"("+ToString(r)+".0/255.0), ("+ToString(gr)+".0/255.0), ("+
+            ToString(bl)+".0/255.0), 1.0");
+    }
+    if(n.kind=="Scalar"){
+        return Construct(target,"("+ToString(n.value)+".0/1000.0)");
+    }
+    if(n.kind=="Texture"){
+        return b.tex_prefix+a+b.tex_suffix;
+    }
+    if(n.kind=="Add"){return "("+a+" + "+bv+")";}
+    if(n.kind=="Subtract"){return "("+a+" - "+bv+")";}
+    if(n.kind=="Multiply"){return "("+a+" * "+bv+")";}
+    if(n.kind=="Divide"){return "("+a+" / ("+bv+" + "+Construct(target,"0.000001")+"))";}
+    if(n.kind=="Pow"){return "pow("+a+", "+bv+")";}
+    if(n.kind=="Dot"){return Construct(target,"dot("+a+", "+bv+")");}
+    if(n.kind=="Step"){return "step("+a+", "+bv+")";}
+    if(n.kind=="Fresnel"){
+        let sat="clamp("+a+", "+Construct(target,"0.0")+", "+Construct(target,"1.0")+")";
+        return "pow(("+Construct(target,"1.0")+" - "+sat+"), "+bv+")";
+    }
+    if(n.kind=="Sin"){return "sin("+a+")";}
+    if(n.kind=="Abs"){return "abs("+a+")";}
+    if(n.kind=="Frac"){return "fract("+a+")";}
+    if(n.kind=="Normalize"){return "normalize("+a+" + "+Construct(target,"0.000001")+")";}
+    if(n.kind=="Saturate"){
+        return "clamp("+a+", "+Construct(target,"0.0")+", "+Construct(target,"1.0")+")";
+    }
+    if(n.kind=="OneMinus"){return "("+Construct(target,"1.0")+" - "+a+")";}
+    if(n.kind=="Lerp"){return "mix("+a+", "+bv+", "+c+")";}
+    if(n.kind=="Smoothstep"){return "smoothstep("+a+", "+bv+", "+c+")";}
+    return Construct(target,"0.0");
+}
+
+fn NL()->string{return r#"
+"#;}
+
+fn Declaration(target:string,id:string,expr:string)->string{
+    if(target=="wgsl"){return "    let "+id+": vec4<f32> = "+expr+";"+NL();}
+    if(target=="glsl"){return "    vec4 "+id+" = "+expr+";"+NL();}
+    return "    float4 "+id+" = "+expr+";"+NL();
+}
+
+pub fn EmitBody(g:Graph,target:string,prefix:string,b:Bindings)->BodyResult{
+    let bad=new BodyResult{ok:false,error:"",body:"",base:"",emission:""};
+    if(!g.ok){return bad;}
+    if(target!="wgsl" && target!="glsl" && target!="msl"){return bad;}
+    var body="";
+    var i:int32=0;
+    while(i<g.order.Len()){
+        let node=g.nodes.Get(g.index.Get(g.order.Get(i)));
+        body=body+Declaration(target,VarName(prefix,node.id),Expr(target,prefix,node,b));
+        i+=1;
+    }
+    let out=g.nodes.Get(g.output);
+    let zero=Construct(target,"0.0, 0.0, 0.0, 0.0");
+    var emission=zero;
+    if(out.b>0){emission=VarName(prefix,out.b);}
+    let ok=new BodyResult{ok:true,error:"",body:body,base:VarName(prefix,out.a),emission:emission};
+    return ok;
+}
+
+pub fn EmitSource(g:Graph,target:string)->Code{
+    if(!g.ok){
+        return new Code{ok:false,error:"cannot emit: "+g.error,target:target,source:"",hash:0};
+    }
+    if(target!="wgsl" && target!="glsl" && target!="msl"){
+        return new Code{ok:false,error:"expected target wgsl, glsl or msl",target:target,source:"",hash:0};
+    }
+    var src="";
+    if(target=="wgsl"){
+        src=r#"// Generated by BlackEngine-ShaderGraph (be.shadergraph/1). Do not edit.
+struct MaterialParams {
+    time: f32,
+    pad0: f32,
+    pad1: f32,
+    pad2: f32,
+};
+
+@group(0) @binding(0) var<uniform> material: MaterialParams;
+@group(0) @binding(1) var materialTexture: texture_2d<f32>;
+@group(0) @binding(2) var materialSampler: sampler;
+
+struct FragmentInput {
+    @location(0) uv: vec2<f32>,
+    @location(1) color: vec4<f32>,
+};
+
+@fragment
+fn fragment(input: FragmentInput) -> @location(0) vec4<f32> {
+"#;
+    }else if(target=="glsl"){
+        src=r#"#version 120
+// Generated by BlackEngine-ShaderGraph (be.shadergraph/1). Do not edit.
+uniform vec4 materialParams;
+uniform sampler2D materialTexture;
+varying vec2 graphUv;
+varying vec4 graphColor;
+void main() {
+"#;
+    }else{
+        src=r#"// Generated by BlackEngine-ShaderGraph (be.shadergraph/1). Do not edit.
+#include <metal_stdlib>
+using namespace metal;
+
+struct MaterialParams {
+    float time;
+    float pad0;
+    float pad1;
+    float pad2;
+};
+
+struct FragmentInput {
+    float2 uv;
+    float4 color;
+};
+
+fragment float4 fragment_main(FragmentInput in [[stage_in]],
+                              constant MaterialParams& params [[buffer(0)]],
+                              texture2d<float> materialTexture [[texture(0)]],
+                              sampler materialSampler [[sampler(0)]]) {
+"#;
+    }
+    let body=EmitBody(g,target,"",DefaultBindings(target));
+    src=src+body.body;
+    if(target=="wgsl"){
+        src=src+"    let graphBase: vec4<f32> = "+body.base+";"+NL()+
+            "    let graphEmission: vec4<f32> = "+body.emission+";"+NL()+
+            "    return vec4<f32>(graphBase.rgb + graphEmission.rgb, clamp(graphBase.a, 0.0, 1.0));"+NL()+
+            "}"+NL();
+    }else if(target=="glsl"){
+        src=src+"    vec4 graphBase = "+body.base+";"+NL()+
+            "    vec4 graphEmission = "+body.emission+";"+NL()+
+            "    gl_FragColor = vec4(graphBase.rgb + graphEmission.rgb, clamp(graphBase.a, 0.0, 1.0));"+NL()+
+            "}"+NL();
+    }else{
+        src=src+"    float4 graphBase = "+body.base+";"+NL()+
+            "    float4 graphEmission = "+body.emission+";"+NL()+
+            "    return float4(graphBase.rgb + graphEmission.rgb, clamp(graphBase.a, 0.0, 1.0));"+NL()+
+            "}"+NL();
+    }
+    var h=g.hash;
+    let targetBytes=target.AsBytes();
+    var i:int32=0;
+    while(i<targetBytes.Len()){h=Mix(h,targetBytes[i]);i+=1;}
+    return new Code{ok:true,error:"",target:target,source:src,hash:h};
+}
+
+pub fn Rim()->string{
+    return r##"{"format":"be.shadergraph/1","name":"Rim","nodes":[
+        {"id":1,"kind":"UV"},
+        {"id":2,"kind":"Time"},
+        {"id":3,"kind":"Scalar","value":250},
+        {"id":4,"kind":"Multiply","a":2,"b":3},
+        {"id":5,"kind":"Add","a":1,"b":4},
+        {"id":6,"kind":"Texture","uv":5},
+        {"id":7,"kind":"Constant","color":16711680},
+        {"id":8,"kind":"Multiply","a":6,"b":7},
+        {"id":9,"kind":"Sin","a":2},
+        {"id":10,"kind":"Saturate","a":9},
+        {"id":11,"kind":"Scalar","value":500},
+        {"id":12,"kind":"Multiply","a":10,"b":11},
+        {"id":13,"kind":"Output","color":8,"emissive":12}
+    ]}"##;
+}
+
+pub class Revision {ok:bool;error:string;text:string;}
+fn Rejected(text:string,error:string)->Revision{return new Revision{ok:false,error:error,text:text};}
+
+pub fn Edit(raw:string,id:int64,field:string,value:int64)->Revision{
+    let g=Compile(raw);
+    if(!g.ok){return Rejected(raw,g.error);}
+    if(id<1 || id>65535 || !g.index.Has(id as int32)){return Rejected(raw,"unknown node");}
+    if(field=="id" || field=="kind"){return Rejected(raw,"node id and kind are not numeric fields");}
+    let target=g.index.Get(id as int32);
+    let doc=Json.Parse(raw);let rows=Json.Get(doc,"nodes");let changed=Json.Array();
+    var i:int32=0;
+    while(i<Json.Len(rows)){
+        let row=Json.Get(rows,"["+ToString(i)+"]");
+        if(i==target){
+            if(!Json.Has(row,field)){return Rejected(raw,"unknown node field: "+field);}
+            Json.Put(row,field,Json.FromI64(value));
+        }
+        Json.Push(changed,row);i+=1;
+    }
+    Json.Put(doc,"nodes",changed);
+    let text=Json.Stringify(doc);let candidate=Compile(text);
+    if(!candidate.ok){return Rejected(raw,candidate.error);}
+    return new Revision{ok:true,error:"",text:text};
+}

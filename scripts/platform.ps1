@@ -81,6 +81,41 @@ function Assert-BeEmbedHostRequired {
     throw "[retired] $Target host now requires a wang-embed bridge; the Wang C++ emitter backend has been removed."
 }
 
+# Capability probe for the current Wang release wasm host (wang-embed bundle).
+# Runs a minimal build and verifies the wasm runtime + pack format before a
+# Web package is staged; never falls back to another compiler.
+function Assert-BeWasmHost {
+    param([Parameter(Mandatory)][string]$WangExe)
+    $probe = Join-Path ([IO.Path]::GetTempPath()) ("be-wasm-host-" + [guid]::NewGuid().ToString('N'))
+    try {
+        [IO.Directory]::CreateDirectory($probe) | Out-Null
+        $src = Join-Path $probe 'probe.wang'
+        [IO.File]::WriteAllText($src, "@Version(`"1`")`nfn main() { Io.Println(`"ok`"); }`n")
+        $out = Join-Path $probe 'out'
+        $log = & $WangExe build $src --target wasm --mode app -o $out 2>&1
+        if ($LASTEXITCODE -ne 0) { throw "wang wasm build failed: $($log -join ' ')" }
+        $wasm = Join-Path $out 'wang_wasm.wasm'
+        $pack = Join-Path $out 'wang.pack.json'
+        if (!(Test-Path -LiteralPath $wasm -PathType Leaf) -or !(Test-Path -LiteralPath $pack -PathType Leaf)) {
+            throw 'wang wasm host missing wang_wasm.wasm or wang.pack.json'
+        }
+        $head = [byte[]]::new(4)
+        $fs = [IO.File]::OpenRead($wasm)
+        try { $null = $fs.ReadExactly($head, 0, 4) } finally { $fs.Dispose() }
+        if ($head[0] -ne 0 -or $head[1] -ne 97 -or $head[2] -ne 115 -or $head[3] -ne 109) {
+            throw 'wang wasm runtime is not a WebAssembly module'
+        }
+        $meta = Get-Content -Raw -LiteralPath $pack | ConvertFrom-Json
+        if ($meta.format -cne 'wang-pack/1' -or $meta.target -cne 'wasm') {
+            throw "unexpected wang pack metadata: $($meta.format)/$($meta.target)"
+        }
+    } catch {
+        throw "[blocked] Web host requires the current Wang wasm bridge: $_"
+    } finally {
+        if (Test-Path -LiteralPath $probe) { Remove-Item -LiteralPath $probe -Recurse -Force }
+    }
+}
+
 function Test-BeWangGuiHostBackend {
     param([string]$GuiRoot,[string]$Platform='auto')
     $resolved=Resolve-BePlatform $Platform

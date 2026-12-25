@@ -1,0 +1,112 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>BlackEngine 3D VSM clipmap smoke</title>
+<body style="margin:0;background:#111;color:#ddd;font:12px monospace">
+<pre id="result">pending</pre>
+<script type="module">
+import { createVirtualShadowMap3D } from "./virtual_shadow_map_3d.mjs";
+const out = document.getElementById("result");
+try {
+  const adapter = await navigator.gpu?.requestAdapter();
+  if (!adapter) throw Error("NO_ADAPTER");
+  const device = await adapter.requestDevice();
+  const errors = [];
+  device.addEventListener("uncapturederror", event => errors.push(event.error?.message || "uncaptured"));
+  const format = "rgba8unorm", size = 64;
+  const vsm = await createVirtualShadowMap3D(device, format);
+  const texture = device.createTexture({size: [size, size], format,
+    usage: GPUTextureUsage.RENDER_ATTACHMENT | GPUTextureUsage.COPY_SRC});
+  const read = device.createBuffer({size: size * 256, usage: GPUBufferUsage.COPY_DST | GPUBufferUsage.MAP_READ});
+  async function pixels() {
+    const encoder = device.createCommandEncoder();
+    encoder.copyTextureToBuffer({texture}, {buffer: read, bytesPerRow: 256, rowsPerImage: size}, {width: size, height: size});
+    device.queue.submit([encoder.finish()]);
+    await read.mapAsync(GPUMapMode.READ);
+    const copy = new Uint8Array(read.getMappedRange()).slice();
+    read.unmap();
+    return copy;
+  }
+  const at = (img, x, y) => Array.from(img.slice(y * 256 + x * 4, y * 256 + x * 4 + 4));
+  function frame(keys, index, casterBox) {
+    const encoder = device.createCommandEncoder();
+    const stats = vsm.render(encoder, texture.createView(), {keys, frame: index, casterBox});
+    device.queue.submit([encoder.finish()]);
+    return stats;
+  }
+  const dot = (a, b) => a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
+  function predictedShadow(px, py, depth) {
+    const wx = (px + 0.5) / size * 4 - 2, wz = (py + 0.5) / size * 4 - 2;
+    const world = [wx, 0, wz], b = vsm.basis;
+    const u = dot(world, b.right), v = dot(world, b.up);
+    const level = Math.abs(u) < 2 && Math.abs(v) < 2 ? 1 : 0;
+    const span = level ? 4 : 8, pw = level ? 2 : 4;
+    const cx = Math.max(0, Math.min(1, Math.floor((u + span * 0.5) / pw)));
+    const cy = Math.max(0, Math.min(1, Math.floor((v + span * 0.5) / pw)));
+    const key = level * 4 + cx * 2 + cy, slot = vsm.cache.pageTable()[key];
+    if (slot === 0xffffffff) return false;
+    const lu = Math.max(0, Math.min(0.999999, (u - (-span * 0.5 + cx * pw)) / pw));
+    const lv = Math.max(0, Math.min(0.999999, (v - (-span * 0.5 + cy * pw)) / pw));
+    const ax = (slot % 2) * 32 + Math.floor(lu * 32), ay = Math.floor(slot / 2) * 32 + Math.floor(lv * 32);
+    const occluder = depth[ay * 64 + ax];
+    const receiver = (dot(world, b.forward) - vsm.near) / (vsm.far - vsm.near);
+    return {shadow: receiver > occluder + 0.012, key, slot, ax, ay, occluder, receiver};
+  }
+
+  const keys = [4, 5, 6, 7];
+  const box1 = vsm.setCaster([-0.6, 1, 0], 0.2);
+  const f0 = frame(keys, 0, box1);
+  const img0 = await pixels();
+  const atlas0 = await vsm.readAtlas();
+  const box2 = vsm.setCaster([-0.2, 1, 0], 0.2);
+  const invalidated = vsm.cache.invalidateRegion(box1, vsm.basis, 1) + vsm.cache.invalidateRegion(box2, vsm.basis, 1);
+  const f1 = frame(keys, 1);
+  const img1 = await pixels();
+  const atlas1 = await vsm.readAtlas();
+  const f2 = frame(keys, 2);
+
+  function slotMins(depth) {
+    const out = [];
+    for (let s = 0; s < 4; s++) {
+      let m = 1, at = null;
+      const sx = (s % 2) * 32, sy = Math.floor(s / 2) * 32;
+      for (let y = sy; y < sy + 32; y++) for (let x = sx; x < sx + 32; x++) {
+        const d = depth[y * 64 + x]; if (d < m) { m = d; at = [x, y]; }
+      }
+      out.push({slot: s, min: m, at});
+    }
+    return out;
+  }
+  const mins0 = slotMins(atlas0), mins1 = slotMins(atlas1);
+  let oldPixel = null, newPixel = null, litPixel = null;
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const a = predictedShadow(x, y, atlas0).shadow, b = predictedShadow(x, y, atlas1).shadow;
+    if (!oldPixel && a && !b) oldPixel = [x, y];
+    if (!newPixel && !a && b) newPixel = [x, y];
+    if (!litPixel && !a && !b && x > 48 && y > 48) litPixel = [x, y];
+  }
+  let countA = 0, countB = 0, countBoth = 0;
+  for (let y = 0; y < size; y++) for (let x = 0; x < size; x++) {
+    const a = predictedShadow(x, y, atlas0).shadow, b = predictedShadow(x, y, atlas1).shadow;
+    if (a) countA++; if (b) countB++; if (a && b) countBoth++;
+  }
+  if (!oldPixel || !newPixel || !litPixel) {
+    out.textContent = JSON.stringify({ok: false, reason: "no distinct shadow pixels", mins0, mins1, countA, countB, countBoth, dOld0: predictedShadow(16,28,atlas0), dNew1: predictedShadow(23,28,atlas1), f0, f1, f2, invalidated});
+    vsm.destroy(); read.destroy(); texture.destroy();
+  } else {
+  const dark = p => p[0] < 60 && p[1] < 60 && p[2] < 60;
+  const bright = p => p[0] > 180 && p[1] > 180 && p[2] > 180;
+  const p0 = {oldShadow: at(img0, ...oldPixel), newShadow: at(img0, ...newPixel), lit: at(img0, ...litPixel)};
+  const p1 = {oldShadow: at(img1, ...oldPixel), newShadow: at(img1, ...newPixel), lit: at(img1, ...litPixel)};
+  const ok = f0.dirty === 4 && dark(p0.oldShadow) && bright(p0.newShadow) && bright(p0.lit) &&
+    f1.dirty > 0 && f1.dirty < 4 && f1.dirty <= invalidated &&
+    bright(p1.oldShadow) && dark(p1.newShadow) && bright(p1.lit) &&
+    f2.dirty === 0 && errors.length === 0;
+  out.textContent = JSON.stringify({ok, adapter: `${adapter.info.vendor} ${adapter.info.architecture}`,
+    fallback: adapter.info.isFallbackAdapter, mins0, mins1, countA, countB, countBoth, dOld0: predictedShadow(16,28,atlas0), dNew1: predictedShadow(23,28,atlas1), f0, invalidated, f1, f2, oldPixel, newPixel, litPixel, p0, p1, errors});
+  vsm.destroy(); read.destroy(); texture.destroy();
+  }
+} catch (error) {
+  out.textContent = JSON.stringify({ok: false, error: String(error), stack: error.stack});
+}
+</script>
+</body>

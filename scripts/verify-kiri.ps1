@@ -36,7 +36,8 @@ param(
     [string]$RepoDir = '',
     [string]$OutFile = 'build/ci/kiri-verify.json',
     [switch]$DryRun,
-    [switch]$AllowBlocked
+    [switch]$AllowBlocked,
+    [bool]$UseHostWang = $IsMacOS
 )
 
 $ErrorActionPreference = 'Stop'
@@ -177,7 +178,11 @@ if ($Scope -in @('Linux', 'Windows', 'All')) {
         }
     }
     $result.wangExe = $wangResolved
-    Add-Check 'wang-linux-binary' ([bool]$wangResolved) $detail
+    if ($UseHostWang -and $Scope -eq 'Windows') {
+        Add-Check 'wang-linux-binary' $true 'host-current-compiler mode (Get-Wang resolved by cross-windows.ps1)'
+    } else {
+        Add-Check 'wang-linux-binary' ([bool]$wangResolved) $detail
+    }
 }
 
 # Build the planned container commands (used by both -DryRun and real runs).
@@ -212,11 +217,15 @@ if ($wangResolved) {
 } else {
     $plan.linux = [ordered]@{ dockerfile = 'ci/kiri/Dockerfile.linux-x86'; context = 'ci/kiri'; image = 'blackengine-kiri-linux:local'; expect = 'Linux x86_64 + agent stage rc=0' }
     $plan.windows = [ordered]@{ dockerfile = 'ci/kiri/Dockerfile.windows-x86'; context = 'ci/kiri'; image = 'blackengine-kiri-windows:local'; expect = 'PE32+ x86-64 + kiri-wine-ok total = 45' }
+    if ($UseHostWang) {
+        $plan.windows.build = @('build', '--platform', 'linux/amd64', '--load', '-f', $winDockerfile, '-t', 'blackengine-kiri-windows:local', (Join-Path $root 'ci/kiri'))
+    }
 }
 
 if ($Scope -in @('Windows', 'All')) {
     $crossPlan = @('-NoProfile', '-File', $crossSuite)
-    if ($wangResolved) { $crossPlan += @('-WangLinux', $wangResolved) }
+    if ($UseHostWang) { $crossPlan += '-UseHostWang' }
+    elseif ($wangResolved) { $crossPlan += @('-WangLinux', $wangResolved) }
     $kiriResolved = Find-Executable 'kiri'
     if ($kiriResolved) { $crossPlan += @('-Kiri', $kiriResolved) }
     Add-Planned -Exe 'pwsh' -Arguments $crossPlan
@@ -229,7 +238,7 @@ if ($Scope -in @('Linux', 'All')) {
     Add-Planned -Exe 'pwsh' -Arguments $linuxPlan
 }
 
-if ($DryRun -or ($Scope -ne 'Smoke' -and !$wangResolved)) {
+if ($DryRun -or ($Scope -ne 'Smoke' -and !$wangResolved -and !($UseHostWang -and $Scope -eq 'Windows'))) {
     $result.status = if ($failedReasons.Count -eq 0) { 'passed' } else { 'failed' }
     $result.checks = @($checks)
     $result.failedReasons = @($failedReasons)
@@ -346,7 +355,16 @@ if ($script:dockerPrefix.Count -gt 0 -and -not $cgroupRo) {
                 elseif ($rr.Text -match 'Invalid argument \(os error 22\)') { Add-Blocked 'linux-x86-agent-stage' "container start failed: $($rr.Text)" }
                 else { Add-Check 'linux-x86-agent-stage' $false ($outText.Substring(0, [Math]::Min(1500, $outText.Length))) }
 
-                if ($kiriExe -and $wangResolved) {
+                if ($UseHostWang) {
+                    $crossCmd = Join-Path $root 'tools/cross-windows.ps1'
+                    $smokeArgs = @('-NoProfile', '-File', $crossCmd, '-Entry', 'scripts/kiri/windows-smoke.wang',
+                        '-OutDir', 'build/cross-windows/windows-smoke', '-Run', '-Kiri', $kiriExe, '-UseHostWang')
+                    Add-Planned -Exe 'pwsh' -Arguments $smokeArgs
+                    $hs = Invoke-Capture -Exe 'pwsh' -Arguments $smokeArgs -TimeoutMs 300000
+                    $hsOk = $hs.ExitCode -eq 0 -and $hs.Text -match 'kiri-wine-ok total = 45'
+                    Add-Check 'windows-host-wang-wine' $hsOk ($hs.Text.Substring(0, [Math]::Min(1500, $hs.Text.Length)))
+                }
+                if ($kiriExe -and ($wangResolved -or $UseHostWang)) {
                     $pwshExe = [Environment]::ProcessPath
                     if (-not $pwshExe) { $pwshExe = 'pwsh' }
                     $linuxSuiteArgs = @('-NoProfile', '-File', $linuxCrossSuite, '-Kiri', $kiriExe, '-WangLinux', $wangResolved,
@@ -371,18 +389,32 @@ if ($script:dockerPrefix.Count -gt 0 -and -not $cgroupRo) {
             $b = Invoke-Docker -DockerArgs $plan.windows.build -TimeoutMs 900000
             Add-Check 'windows-image-build' ($b.ExitCode -eq 0) ($b.Text.Substring(0, [Math]::Min(600, $b.Text.Length)))
             if ($b.ExitCode -eq 0) {
-                $rr = Invoke-Docker -DockerArgs $plan.windows.run -TimeoutMs 300000
-                $outText = $rr.Text
-                $ok = $rr.ExitCode -eq 0 -and $outText -match 'PE32\+ executable' -and $outText -match 'kiri-wine-ok total = 45'
-                if ($ok) { Add-Check 'windows-x86-mingw-wine' $true ($outText.Substring(0, [Math]::Min(1500, $outText.Length))) }
-                elseif ($rr.Text -match 'Invalid argument \(os error 22\)') { Add-Blocked 'windows-x86-mingw-wine' "container start failed: $($rr.Text)" }
-                else { Add-Check 'windows-x86-mingw-wine' $false ($outText.Substring(0, [Math]::Min(1500, $outText.Length))) }
+                if ($UseHostWang) {
+                    $crossCmd = Join-Path $root 'tools/cross-windows.ps1'
+                    $smokeArgs = @('-NoProfile', '-File', $crossCmd, '-Entry', 'scripts/kiri/windows-smoke.wang',
+                        '-OutDir', 'build/cross-windows/windows-smoke', '-Run', '-Kiri', $kiriExe, '-UseHostWang')
+                    Add-Planned -Exe 'pwsh' -Arguments $smokeArgs
+                    $hs = Invoke-Capture -Exe 'pwsh' -Arguments $smokeArgs -TimeoutMs 300000
+                    $pe = Join-Path $root 'build/cross-windows/windows-smoke/blackengine.exe'
+                    $peText = if (Test-Path -LiteralPath $pe) { (& file $pe) -join ' ' } else { '' }
+                    $hsOk = $hs.ExitCode -eq 0 -and $hs.Text -match 'kiri-wine-ok total = 45' -and $peText -match 'PE32\+ executable'
+                    Add-Check 'windows-x86-mingw-wine' $hsOk ($peText + "`n" + $hs.Text.Substring(0, [Math]::Min(1200, $hs.Text.Length)))
+                } else {
+                    $rr = Invoke-Docker -DockerArgs $plan.windows.run -TimeoutMs 300000
+                    $outText = $rr.Text
+                    $ok = $rr.ExitCode -eq 0 -and $outText -match 'PE32\+ executable' -and $outText -match 'kiri-wine-ok total = 45'
+                    if ($ok) { Add-Check 'windows-x86-mingw-wine' $true ($outText.Substring(0, [Math]::Min(1500, $outText.Length))) }
+                    elseif ($rr.Text -match 'Invalid argument \(os error 22\)') { Add-Blocked 'windows-x86-mingw-wine' "container start failed: $($rr.Text)" }
+                    else { Add-Check 'windows-x86-mingw-wine' $false ($outText.Substring(0, [Math]::Min(1500, $outText.Length))) }
+                }
 
-                if ($kiriExe -and $wangResolved) {
+                if ($kiriExe -and ($wangResolved -or $UseHostWang)) {
                     $pwshExe = [Environment]::ProcessPath
                     if (-not $pwshExe) { $pwshExe = 'pwsh' }
-                    $suiteArgs = @('-NoProfile', '-File', $crossSuite, '-Kiri', $kiriExe, '-WangLinux', $wangResolved,
+                    $suiteArgs = @('-NoProfile', '-File', $crossSuite, '-Kiri', $kiriExe,
                         '-Image', 'blackengine-kiri-windows:local')
+                    if ($UseHostWang) { $suiteArgs += '-UseHostWang' }
+                    else { $suiteArgs += @('-WangLinux', $wangResolved) }
                     Add-Planned -Exe $pwshExe -Arguments $suiteArgs
                     $cs = Invoke-Capture -Exe $pwshExe -Arguments $suiteArgs -TimeoutMs 900000
                     $suiteText = $cs.Text.Trim()

@@ -147,6 +147,8 @@ graphics: backend "metal" not available in this build
 2. WGSL 管线出图
 3. 出不来就写 `[blocked]` + 原因（例如 wasm 宿主 `has_gpu=false`），**不许假装**
 
+可选 [ShaderGraph](../packages/BlackEngine-ShaderGraph/README.md) 已能离线生成 WGSL 片元源码；2026-12-25 在 Chrome 硬件 WebGPU（macOS Apple M4，`apple metal-3`，非回退）用 `createShaderModule` 验证 `Rim` 与全节点图 0 编译错误。`src/graphics/Webgpu.wang` 的引擎设备桥尚未接这条产物，不能把源码编译当成 WebGPU 管线已经出图。
+
 ### Metal
 
 1. **本机无 Apple 环境**：只能做到 MSL 源生成 + 语法/接口自检

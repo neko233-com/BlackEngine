@@ -1,0 +1,265 @@
+// Native quality tiers, deterministic device scoring and user overrides.
+// Pure data + arithmetic: no IO, no clock, no random, no global state.
+// Low/Medium/High/Ultra are stable integer ids (0..3). Callers may start from
+// a preset, then apply bounded per-project/user overrides.
+@Version("1")
+
+pub class DeviceInfo {
+    cpu_cores: int64;      // physical or logical cores, clamped 1..256
+    memory_mb: int64;      // system memory MiB
+    gpu_score: int64;      // caller/benchmark score 0..1000
+    vram_mb: int64;        // GPU memory MiB
+    storage_mbps: int64;   // measured read bandwidth MB/s
+    display_pixels: int64; // width * height of the active display
+    refresh_hz: int64;     // display refresh
+}
+
+pub class QualitySettings {
+    tier: int64;
+    render_scale_percent: int64;
+    shadow_map_size: int64;
+    shadow_cascades: int64;
+    virtual_shadow_map: bool;
+    vsm_virtual_pages: int64;
+    vsm_physical_pages: int64;
+    gi_probes: int64;
+    gi_bounces: int64;
+    lod_error_percent: int64;
+    visibility_percent: int64;
+    texture_mip_bias: int64;
+    particle_budget: int64;
+    post_quality: int64;
+    target_fps: int64;
+}
+
+pub class Overrides {
+    values: Map<string, int64>;
+    error: string;
+
+    pub fn Set(key: string, value: int64) -> bool {
+        let issue = OverrideIssue(key, value);
+        if (issue != "") { self.error = issue; return false; }
+        self.values.Set(key, value);
+        self.error = "";
+        return true;
+    }
+
+    pub fn Has(key: string) -> bool { return self.values.Has(key); }
+    pub fn Get(key: string, fallback: int64) -> int64 {
+        if (self.values.Has(key)) { return self.values.Get(key); }
+        return fallback;
+    }
+    pub fn Remove(key: string) { self.values.Remove(key); }
+    pub fn Count() -> int32 { return self.values.Len(); }
+}
+
+pub class AdjustResult {
+    ok: bool;
+    error: string;
+    settings: QualitySettings;
+}
+
+fn TierId(tier: int64) -> bool { return tier >= 0 && tier <= 3; }
+
+pub fn TierCount() -> int64 { return 4; }
+pub fn TierName(tier: int64) -> string {
+    if (tier == 0) { return "low"; }
+    if (tier == 1) { return "medium"; }
+    if (tier == 2) { return "high"; }
+    if (tier == 3) { return "ultra"; }
+    return "unknown";
+}
+pub fn TierLabel(tier: int64) -> string {
+    if (tier == 0) { return "低"; }
+    if (tier == 1) { return "中"; }
+    if (tier == 2) { return "高"; }
+    if (tier == 3) { return "极致"; }
+    return "未知";
+}
+pub fn TierFromName(name: string) -> int64 {
+    var n = name.Trim();
+    if (n == "low" || n == "低") { return 0; }
+    if (n == "medium" || n == "中") { return 1; }
+    if (n == "high" || n == "高") { return 2; }
+    if (n == "ultra" || n == "极致") { return 3; }
+    return -1;
+}
+
+pub fn NewOverrides() -> Overrides { return new Overrides { values: Map.New(), error: "" }; }
+
+pub fn DeviceInfoNew(cpu_cores: int64, memory_mb: int64, gpu_score: int64, vram_mb: int64,
+                     storage_mbps: int64, display_pixels: int64, refresh_hz: int64) -> DeviceInfo {
+    return new DeviceInfo { cpu_cores: cpu_cores, memory_mb: memory_mb, gpu_score: gpu_score,
+        vram_mb: vram_mb, storage_mbps: storage_mbps, display_pixels: display_pixels, refresh_hz: refresh_hz };
+}
+
+fn Clamp(v: int64, lo: int64, hi: int64) -> int64 {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+fn Part(value: int64, scale: int64, weight: int64) -> int64 {
+    var v = Clamp(value, 0, scale);
+    return v * weight / scale;
+}
+
+// Deterministic 0..1000 score. Inputs are clamped, so malformed device data
+// cannot produce negative or out-of-range recommendations.
+pub fn ScoreDevice(info: DeviceInfo) -> int64 {
+    let cpu = Part(Clamp(info.cpu_cores, 0, 256), 32, 200);
+    let memory = Part(Clamp(info.memory_mb, 0, 1048576), 32768, 150);
+    let gpu = Part(Clamp(info.gpu_score, 0, 1000), 1000, 450);
+    let vram = Part(Clamp(info.vram_mb, 0, 262144), 16384, 150);
+    let storage = Part(Clamp(info.storage_mbps, 0, 20000), 5000, 50);
+    return Clamp(cpu + memory + gpu + vram + storage, 0, 1000);
+}
+
+// Thresholds: <200 low, <450 medium, <700 high, else ultra. A 4K display
+// pulls a marginal score one tier down so the default frame target stays sane.
+pub fn Recommend(info: DeviceInfo) -> int64 {
+    let score = ScoreDevice(info);
+    var tier: int64 = 0;
+    if (score >= 700) { tier = 3; }
+    else if (score >= 450) { tier = 2; }
+    else if (score >= 200) { tier = 1; }
+    if (tier > 0 && info.display_pixels >= 8294400 && score < 700) { tier -= 1; }
+    return tier;
+}
+
+pub fn Preset(tier: int64) -> QualitySettings {
+    if (tier <= 0) {
+        return new QualitySettings { tier: 0, render_scale_percent: 67, shadow_map_size: 512, shadow_cascades: 1,
+            virtual_shadow_map: false, vsm_virtual_pages: 0, vsm_physical_pages: 0, gi_probes: 0, gi_bounces: 0,
+            lod_error_percent: 200, visibility_percent: 50, texture_mip_bias: 2, particle_budget: 4096,
+            post_quality: 0, target_fps: 30 };
+    }
+    if (tier == 1) {
+        return new QualitySettings { tier: 1, render_scale_percent: 75, shadow_map_size: 1024, shadow_cascades: 2,
+            virtual_shadow_map: false, vsm_virtual_pages: 0, vsm_physical_pages: 0, gi_probes: 64, gi_bounces: 1,
+            lod_error_percent: 150, visibility_percent: 75, texture_mip_bias: 1, particle_budget: 16384,
+            post_quality: 1, target_fps: 60 };
+    }
+    if (tier == 2) {
+        return new QualitySettings { tier: 2, render_scale_percent: 100, shadow_map_size: 2048, shadow_cascades: 3,
+            virtual_shadow_map: true, vsm_virtual_pages: 2048, vsm_physical_pages: 512, gi_probes: 256, gi_bounces: 2,
+            lod_error_percent: 100, visibility_percent: 100, texture_mip_bias: 0, particle_budget: 65536,
+            post_quality: 2, target_fps: 60 };
+    }
+    return new QualitySettings { tier: 3, render_scale_percent: 100, shadow_map_size: 4096, shadow_cascades: 4,
+        virtual_shadow_map: true, vsm_virtual_pages: 8192, vsm_physical_pages: 2048, gi_probes: 1024, gi_bounces: 3,
+        lod_error_percent: 75, visibility_percent: 150, texture_mip_bias: 0, particle_budget: 262144,
+        post_quality: 3, target_fps: 120 };
+}
+
+pub fn ValidSettings(s: QualitySettings) -> bool {
+    if (!TierId(s.tier)) { return false; }
+    if (s.render_scale_percent < 50 || s.render_scale_percent > 200) { return false; }
+    if (s.shadow_map_size < 256 || s.shadow_map_size > 16384) { return false; }
+    if (s.shadow_cascades < 1 || s.shadow_cascades > 4) { return false; }
+    if (s.vsm_virtual_pages < 0 || s.vsm_virtual_pages > 65536) { return false; }
+    if (s.vsm_physical_pages < 0 || s.vsm_physical_pages > 16384) { return false; }
+    if (s.virtual_shadow_map && (s.vsm_virtual_pages < 1 || s.vsm_physical_pages < 1)) { return false; }
+    if (s.gi_probes < 0 || s.gi_probes > 16384) { return false; }
+    if (s.gi_bounces < 0 || s.gi_bounces > 4) { return false; }
+    if (s.lod_error_percent < 25 || s.lod_error_percent > 400) { return false; }
+    if (s.visibility_percent < 25 || s.visibility_percent > 400) { return false; }
+    if (s.texture_mip_bias < 0 || s.texture_mip_bias > 4) { return false; }
+    if (s.particle_budget < 0 || s.particle_budget > 1048576) { return false; }
+    if (s.post_quality < 0 || s.post_quality > 3) { return false; }
+    if (s.target_fps != 30 && s.target_fps != 60 && s.target_fps != 120) { return false; }
+    return true;
+}
+
+// Returns "" when valid; otherwise a stable diagnostic key.
+pub fn OverrideIssue(key: string, value: int64) -> string {
+    if (key == "render_scale_percent") { if (value < 50 || value > 200) { return "render_scale_percent 50..200"; } return ""; }
+    if (key == "shadow_map_size") { if (value < 256 || value > 16384) { return "shadow_map_size 256..16384"; } return ""; }
+    if (key == "shadow_cascades") { if (value < 1 || value > 4) { return "shadow_cascades 1..4"; } return ""; }
+    if (key == "virtual_shadow_map") { if (value != 0 && value != 1) { return "virtual_shadow_map 0..1"; } return ""; }
+    if (key == "vsm_virtual_pages") { if (value < 0 || value > 65536) { return "vsm_virtual_pages 0..65536"; } return ""; }
+    if (key == "vsm_physical_pages") { if (value < 0 || value > 16384) { return "vsm_physical_pages 0..16384"; } return ""; }
+    if (key == "gi_probes") { if (value < 0 || value > 16384) { return "gi_probes 0..16384"; } return ""; }
+    if (key == "gi_bounces") { if (value < 0 || value > 4) { return "gi_bounces 0..4"; } return ""; }
+    if (key == "lod_error_percent") { if (value < 25 || value > 400) { return "lod_error_percent 25..400"; } return ""; }
+    if (key == "visibility_percent") { if (value < 25 || value > 400) { return "visibility_percent 25..400"; } return ""; }
+    if (key == "texture_mip_bias") { if (value < 0 || value > 4) { return "texture_mip_bias 0..4"; } return ""; }
+    if (key == "particle_budget") { if (value < 0 || value > 1048576) { return "particle_budget 0..1048576"; } return ""; }
+    if (key == "post_quality") { if (value < 0 || value > 3) { return "post_quality 0..3"; } return ""; }
+    if (key == "target_fps") { if (value != 30 && value != 60 && value != 120) { return "target_fps 30,60,120"; } return ""; }
+    return "unknown key: " + key;
+}
+
+fn Copy(s: QualitySettings) -> QualitySettings {
+    return new QualitySettings { tier: s.tier, render_scale_percent: s.render_scale_percent,
+        shadow_map_size: s.shadow_map_size, shadow_cascades: s.shadow_cascades,
+        virtual_shadow_map: s.virtual_shadow_map, vsm_virtual_pages: s.vsm_virtual_pages,
+        vsm_physical_pages: s.vsm_physical_pages, gi_probes: s.gi_probes, gi_bounces: s.gi_bounces,
+        lod_error_percent: s.lod_error_percent, visibility_percent: s.visibility_percent,
+        texture_mip_bias: s.texture_mip_bias, particle_budget: s.particle_budget,
+        post_quality: s.post_quality, target_fps: s.target_fps };
+}
+
+pub fn ApplyOverrides(base: QualitySettings, overrides: Overrides) -> AdjustResult {
+    let out = Copy(base);
+    let keys = overrides.values.Keys();
+    var i: int32 = 0;
+    while (i < keys.Len()) {
+        let key = keys.Get(i);
+        let value = overrides.values.Get(key);
+        let issue = OverrideIssue(key, value);
+        if (issue != "") { return new AdjustResult { ok: false, error: issue, settings: Copy(base) }; }
+        if (key == "render_scale_percent") { out.render_scale_percent = value; }
+        else if (key == "shadow_map_size") { out.shadow_map_size = value; }
+        else if (key == "shadow_cascades") { out.shadow_cascades = value; }
+        else if (key == "virtual_shadow_map") { out.virtual_shadow_map = value == 1; }
+        else if (key == "vsm_virtual_pages") { out.vsm_virtual_pages = value; }
+        else if (key == "vsm_physical_pages") { out.vsm_physical_pages = value; }
+        else if (key == "gi_probes") { out.gi_probes = value; }
+        else if (key == "gi_bounces") { out.gi_bounces = value; }
+        else if (key == "lod_error_percent") { out.lod_error_percent = value; }
+        else if (key == "visibility_percent") { out.visibility_percent = value; }
+        else if (key == "texture_mip_bias") { out.texture_mip_bias = value; }
+        else if (key == "particle_budget") { out.particle_budget = value; }
+        else if (key == "post_quality") { out.post_quality = value; }
+        else if (key == "target_fps") { out.target_fps = value; }
+        i += 1;
+    }
+    if (!ValidSettings(out)) { return new AdjustResult { ok: false, error: "invalid combined settings", settings: Copy(base) }; }
+    return new AdjustResult { ok: true, error: "", settings: out };
+}
+
+pub fn Resolve(tier: int64, overrides: Overrides) -> AdjustResult {
+    if (!TierId(tier)) { return new AdjustResult { ok: false, error: "tier must be 0..3", settings: Preset(0) }; }
+    return ApplyOverrides(Preset(tier), overrides);
+}
+
+pub fn SettingsText(s: QualitySettings) -> string {
+    return "tier=" + TierName(s.tier) + " scale=" + ToString(s.render_scale_percent) + "%" +
+        " shadow=" + ToString(s.shadow_map_size) + "x" + ToString(s.shadow_map_size) + "/" + ToString(s.shadow_cascades) +
+        " vsm=" + ToString(s.virtual_shadow_map) + "(" + ToString(s.vsm_virtual_pages) + "/" + ToString(s.vsm_physical_pages) + ")" +
+        " gi=" + ToString(s.gi_probes) + "x" + ToString(s.gi_bounces) +
+        " lod=" + ToString(s.lod_error_percent) + "% vis=" + ToString(s.visibility_percent) + "%" +
+        " mip=" + ToString(s.texture_mip_bias) + " particles=" + ToString(s.particle_budget) +
+        " post=" + ToString(s.post_quality) + " fps=" + ToString(s.target_fps);
+}
+
+pub fn SettingsJson(s: QualitySettings) -> string {
+    let o = Json.Object();
+    Json.Put(o, "tier", Json.FromI64(s.tier));
+    Json.Put(o, "name", Json.FromString(TierName(s.tier)));
+    Json.Put(o, "render_scale_percent", Json.FromI64(s.render_scale_percent));
+    Json.Put(o, "shadow_map_size", Json.FromI64(s.shadow_map_size));
+    Json.Put(o, "shadow_cascades", Json.FromI64(s.shadow_cascades));
+    Json.Put(o, "virtual_shadow_map", Json.FromBool(s.virtual_shadow_map));
+    Json.Put(o, "vsm_virtual_pages", Json.FromI64(s.vsm_virtual_pages));
+    Json.Put(o, "vsm_physical_pages", Json.FromI64(s.vsm_physical_pages));
+    Json.Put(o, "gi_probes", Json.FromI64(s.gi_probes));
+    Json.Put(o, "gi_bounces", Json.FromI64(s.gi_bounces));
+    Json.Put(o, "lod_error_percent", Json.FromI64(s.lod_error_percent));
+    Json.Put(o, "visibility_percent", Json.FromI64(s.visibility_percent));
+    Json.Put(o, "texture_mip_bias", Json.FromI64(s.texture_mip_bias));
+    Json.Put(o, "particle_budget", Json.FromI64(s.particle_budget));
+    Json.Put(o, "post_quality", Json.FromI64(s.post_quality));
+    Json.Put(o, "target_fps", Json.FromI64(s.target_fps));
+    return Json.Stringify(o);
+}

@@ -22,7 +22,7 @@ pwsh -NoProfile -File tools/mini-game.ps1 -Project "$pwd/build/island" -Platform
 | --- | --- | --- |
 | `appid` | 两者 | 微信 `wx` + 16 位十六进制；抖音 `tt` + 16..32 位字母数字 |
 | `title` | 两者 | 覆盖 `project.config.json` 的 `projectname`，最长 80 字符 |
-| `backend` | 两者 | 微信 `auto`（默认）/`webgpu`/`webgl2`；抖音只允许 `webgpu` |
+| `backend` | 两者 | 微信 `auto`（默认）/`metal`/`webgpu`/`webgl2`；抖音只允许 `webgpu`。`metal` 仅微信 iOS 高性能+/团结原生 Metal 桥可用；无桥时 `auto`/`metal` 回退 WebGPU |
 | `orientation` | 两者 | 写入 `game.json.deviceOrientation`；默认按设计分辨率横竖自动选择。微信支持 `landscape`/`portrait`/`landscapeLeft`/`landscapeRight`，抖音支持 `landscape`/`portrait` |
 | `showStatusBar`、`resizable` | 两者 | 布尔值，写入 `game.json`；不写则不输出 |
 | `networkTimeout` | 两者 | `request`/`connectSocket`/`uploadFile`/`downloadFile`，整数 1..600000（毫秒） |
@@ -107,7 +107,15 @@ pwsh -NoProfile -File tools/wechat-ide.ps1 -Export $pkg.output -Sha256 $pkg.sha2
 
 微信默认导出 `backend: "auto"`。启动时依次探测 `getGPU()`、`gpu` 和宿主提供的 `navigator.gpu`，申请适配器、设备和 WGSL 管线。WebGPU 初始化失败会记录原因并尝试同一画布的 WebGL2。若宿主在 WebGPU 配置失败后锁定画布，重导时传 `-GraphicsBackend webgl2` 可直接启动 WebGL2。显式传 `webgpu` 或 `webgl2` 时只用指定后端。抖音仅允许 WebGPU。所有模式均不使用 WebGL 1。
 
-[微信小游戏 iOS Metal 接入说明](https://gitee.com/wechat-minigame/minigame-transform/blob/main/Design/iOSMetal.md)限定团结引擎及 iOS 高性能+ 模式。当前独立 JS 宿主没有可验证的直接 Metal 接口。原生 iOS 应用的 Metal 渲染与微信小游戏分开验收。
+[微信小游戏 iOS Metal 接入说明](https://gitee.com/wechat-minigame/minigame-transform/blob/main/Design/iOSMetal.md)限定团结引擎及 iOS 高性能+ 模式。`minigame/runtime/backend_policy.js` 已落地与团结引擎一致的多后端策略：
+
+| 平台与系统 | `auto` 顺序 | 显式策略 |
+| --- | --- | --- |
+| 微信 iOS | `metal → webgpu → webgl2` | `metal` 仅 `metal → webgpu`；`webgpu` 仅 WebGPU；`webgl2` 仅 WebGL2 |
+| 微信 Android | `webgpu → webgl2` | `webgpu` / `webgl2`；拒绝 `metal` |
+| 抖音 | `webgpu` | 只允许 `webgpu` |
+
+宿主通过 `probeWeChatHost` 暴露 `getMetalContext` / `createMetalContext` / `getNativeMetalDevice` 时才会认定直接 Metal 桥存在；否则记录 `native Metal bridge unavailable` 并回退 WebGPU。`GameGlobal.BlackEngine.stats()` 记录所选 `backend`、`directMetal` 和 `fallbackReason`。当前独立 JS 宿主不能验证真实微信 iOS Metal 设备，原生 iOS 应用的 Metal 渲染仍与微信小游戏分开验收；不要把浏览器 WebGPU 或内部 Metal 实现的 WebGPU 当成直接 Metal 接口。
 
 启动失败查 `GameGlobal.BlackEngineError`。成功后在开发者工具控制台查看 `GameGlobal.BlackEngine.stats()` 的 `requested`、实际 `backend`、`fallbackReason`、`gpu.source`、`gpu.draws` 和 `gpu.uploads`。运行中设备丢失会停止帧循环并释放资源，查看 `failure` 后重启游戏。
 

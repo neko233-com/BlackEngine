@@ -1,0 +1,112 @@
+// Convert a validated BE2 scene to the chunked 32-bit BEM3 container.
+// Usage: wang run src/tools/ConvertBem3.wang -- input.bemesh output.bemesh [chunk_triangles=65536]
+// BEM3 header (little endian): magic "BEM3", u32 version=1, u32 flags (bit0 behavior),
+// u32 chunkCount, u32 triangleCount, u32 reserved=0, 21 header f32, optional 99 behavior f32,
+// then chunks of u32 triangleCount + triangleCount*33 f32.
+import os;
+import binary;
+@Version("1")
+
+let MAX_TRIANGLES: int64 = 1048576;
+let MAX_BYTES: int64 = 138674680;
+
+fn ReadU32(data: bytes, off: int32) -> int64 {
+    let a = data[off] as int64;
+    let b = data[off + 1] as int64;
+    let c = data[off + 2] as int64;
+    let d = data[off + 3] as int64;
+    return a + b * 256 + c * 65536 + d * 16777216;
+}
+
+fn ReadF32(data: bytes, off: int32) -> float64 {
+    let bits = ReadU32(data, off) as uint32;
+    return Math.Float32FromBits(bits);
+}
+
+fn U32(v: int64) -> bytes {
+    let out = Bytes.New(4);
+    var x = v;
+    var i: int32 = 0;
+    while (i < 4) {
+        out[i] = (x % 256) as int32;
+        x = x / 256;
+        i += 1;
+    }
+    return out;
+}
+
+fn ReadInput(path: string) -> bytes {
+    let stat = Sys.FsStat(path, false);
+    if (!Json.AsBool(Json.Get(stat, "ok"))) { return Bytes.New(0); }
+    let info = Json.Get(stat, "value");
+    let size = Json.AsI64(Json.Get(info, "size"));
+    if (!Json.AsBool(Json.Get(info, "is_file")) || Json.AsBool(Json.Get(info, "is_symlink")) ||
+        size < 216 || size > 8650836 || size % 132 != 84) { return Bytes.New(0); }
+    let data = Sys.FsReadByteBuf(path);
+    if ((data.Len() as int64) != size) { return Bytes.New(0); }
+    return data;
+}
+
+fn main() {
+    let args = os.args();
+    if (args.Len() < 2 || args.Len() > 3) {
+        Io.Println("error: usage: ConvertBem3.wang <input.bemesh> <output.bemesh> [chunk_triangles=65536]");
+        return;
+    }
+    let input = ReadInput(args.Get(0));
+    if (input.Len() == 0) { Io.Println("error: invalid BE2 input"); return; }
+    let totalWords = (input.Len() as int64) / 4;
+    var behavior = false;
+    if (ReadF32(input, 84) == -16777216.0) { behavior = true; }
+    var prefix: int64 = 0;
+    if (behavior) { prefix = 99; }
+    if ((totalWords - 21 - prefix) % 33 != 0) { Io.Println("error: invalid BE2 length"); return; }
+    let triangles = (totalWords - 21 - prefix) / 33;
+    if (triangles < 1 || triangles > MAX_TRIANGLES) { Io.Println("error: triangle count outside 1..1048576"); return; }
+    var chunkSize: int64 = 65536;
+    if (args.Len() == 3) {
+        let text = args.Get(2).Trim();
+        if (text == "") { Io.Println("error: invalid chunk size"); return; }
+        chunkSize = text.ToI64();
+    }
+    if (chunkSize < 1 || chunkSize > 65536) { Io.Println("error: chunk size must be 1..65536"); return; }
+    let chunkCount = (triangles + chunkSize - 1) / chunkSize;
+    let headerBytes = 24 + (21 + prefix) * 4;
+    let totalBytes = headerBytes + triangles * 132 + chunkCount * 4;
+    if (totalBytes > MAX_BYTES) { Io.Println("error: BEM3 file exceeds 128 MiB"); return; }
+    let out = Bytes.New(totalBytes);
+    binary.copy(out, 0, "BEM3".AsBytes(), 0, 4);
+    binary.copy(out, 4, U32(1), 0, 4);
+    var flags: int64 = 0;
+    if (behavior) { flags = 1; }
+    binary.copy(out, 8, U32(flags), 0, 4);
+    binary.copy(out, 12, U32(chunkCount), 0, 4);
+    binary.copy(out, 16, U32(triangles), 0, 4);
+    binary.copy(out, 20, U32(0), 0, 4);
+    binary.copy(out, 24, input, 0, ((21 + prefix) * 4) as int32);
+    var at: int32 = headerBytes as int32;
+    let base: int32 = ((21 + prefix) * 4) as int32;
+    var done: int64 = 0;
+    var chunk: int64 = 0;
+    while (chunk < chunkCount) {
+        var count = chunkSize;
+        if (done + count > triangles) { count = triangles - done; }
+        binary.copy(out, at, U32(count), 0, 4);
+        at += 4;
+        let bytes = count * 132;
+        binary.copy(out, at, input, base + (done * 132) as int32, bytes as int32);
+        at += bytes as int32;
+        done += count;
+        chunk += 1;
+    }
+    let saved = Sys.FsWriteByteBuf(args.Get(1), out);
+    if (!Json.AsBool(Json.Get(saved, "ok"))) { Io.Println("error: output write failed"); return; }
+    let report = Json.Object();
+    Json.Put(report, "ok", Json.FromBool(true));
+    Json.Put(report, "format", Json.FromString("BEM3"));
+    Json.Put(report, "triangles", Json.FromI64(triangles));
+    Json.Put(report, "chunks", Json.FromI64(chunkCount));
+    Json.Put(report, "behavior", Json.FromBool(behavior));
+    Json.Put(report, "bytes", Json.FromI64(totalBytes));
+    Io.Println(Json.Stringify(report));
+}

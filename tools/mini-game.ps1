@@ -6,7 +6,7 @@
 param([Parameter(Mandatory)][string]$Project,
       [Parameter(Mandatory)][ValidateSet('wechat','douyin')][string]$Platform,
       [string]$OutDir,[string]$AppId,
-      [ValidateSet('auto','webgpu','webgl2')][string]$GraphicsBackend,
+      [ValidateSet('auto','metal','webgpu','webgl2')][string]$GraphicsBackend,
       [switch]$Serve,
       [switch]$WriteAssetPlan = $true,
       [ValidateRange(0,65535)][int]$ServePort=0)

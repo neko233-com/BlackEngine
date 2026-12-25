@@ -2,6 +2,10 @@ import "PlayerScene.wang" as player;
 import "core/Image.wang" as image;
 import "core/Scene.wang" as scene;
 import "render/AutoGi.wang" as autogi;
+import "render/PerformanceProfile.wang" as perf;
+import "render/QualityBridge.wang" as bridge;
+import "render/VirtualShadowMap.wang" as vsm;
+import "render/DisplayProfile.wang" as display;
 import "ui/FontHotLoader.wang" as fonts;
 
 @Version("1")
@@ -25,6 +29,95 @@ pub class Surface {
     gi_on: bool;
     gi_volume: autogi.AutoGiVolume;
     gi_t: float64;
+    quality: perf.QualitySettings;
+    quality_applied: bool;
+    quality_text: string;
+    quality_frame: image.Image;
+    quality_gi: autogi.AutoGiConfig;
+    quality_vsm: vsm.VsmCache;
+    quality_physics: bridge.PhysicsPolicy;
+    quality_particles: int64;
+    quality_vfx: int64;
+    quality_lod_error_q16: int64;
+    quality_display: display.Profile;
+
+    fn RenderWithQuality(tick: int64, color: int64) {
+        let scale = self.quality.render_scale_percent;
+        if (self.quality_applied && scale != 100) {
+            let rw = Math.Imax(1, (self.frame.w * scale + 50) / 100);
+            let rh = Math.Imax(1, (self.frame.h * scale + 50) / 100);
+            if (self.quality_frame.w != rw || self.quality_frame.h != rh) {
+                self.quality_frame = image.ImageNew(rw, rh);
+            }
+            if (self.gi_on) {
+                player.RenderFrameGi(self.world, self.camera, self.quality_frame, tick, color,
+                    self.gi_volume, self.gi_t);
+            } else {
+                player.RenderFrame(self.world, self.camera, self.quality_frame, tick, color);
+            }
+            var y: int64 = 0;
+            while (y < self.frame.h) {
+                let sy = y * self.quality_frame.h / self.frame.h;
+                var x: int64 = 0;
+                while (x < self.frame.w) {
+                    let sx = x * self.quality_frame.w / self.frame.w;
+                    let px = image.GetPixel(self.quality_frame, sx, sy);
+                    image.Plot(self.frame, x, y, px / 65536, (px / 256) % 256, px % 256);
+                    x += 1;
+                }
+                y += 1;
+            }
+            return;
+        }
+        if (self.gi_on) {
+            player.RenderFrameGi(self.world, self.camera, self.frame, tick, color,
+                self.gi_volume, self.gi_t);
+        } else {
+            player.RenderFrame(self.world, self.camera, self.frame, tick, color);
+        }
+    }
+
+    fn SyncQuality() {
+        if (!self.quality_applied) { return; }
+        self.world.light.casts_shadow = self.quality.virtual_shadow_map;
+        self.quality_gi = bridge.AutoGiFromQuality(self.quality);
+        self.quality_vsm = bridge.VsmCacheFromQuality(self.quality);
+        self.quality_physics = bridge.PhysicsFromQuality(self.quality);
+        self.quality_particles = bridge.ParticlePoolCapacity(self.quality);
+        self.quality_vfx = bridge.VfxCapacity(self.quality);
+        self.quality_lod_error_q16 = bridge.LodErrorLimit(4096, self.quality);
+        self.quality_display = bridge.DisplayFromQuality(self.quality, false, false);
+        if (self.quality_gi.enabled) {
+            if (!self.gi_on || self.gi_volume.bounces != self.quality_gi.bounces) {
+                let baked = autogi.AutoGiBake(self.world, self.quality_gi);
+                if (baked.ok) {
+                    self.gi_volume = baked;
+                    self.gi_on = true;
+                }
+            }
+        } else if (self.gi_on) {
+            self.gi_on = false;
+        }
+        if (self.quality.virtual_shadow_map && self.quality_vsm.ok) {
+            let requests: List<vsm.VsmRequest> = List.New();
+            var level: int64 = 0;
+            while (level < self.quality_vsm.config.clipmaps) {
+                requests.Push(vsm.VsmRequestNew(level, 0, 0, level + 1));
+                level += 1;
+            }
+            vsm.VsmPlan(self.quality_vsm, requests, 0);
+        }
+    }
+
+    fn ApplyQuality(tier: int64, overrides: perf.Overrides) -> perf.AdjustResult {
+        let result = perf.Resolve(tier, overrides);
+        if (!result.ok) { return result; }
+        self.quality = result.settings;
+        self.quality_applied = true;
+        self.quality_text = perf.SettingsText(result.settings);
+        self.SyncQuality();
+        return result;
+    }
 }
 
 pub fn PlayerOpenSized(w: int64, h: int64) -> Surface {
@@ -32,6 +125,13 @@ pub fn PlayerOpenSized(w: int64, h: int64) -> Surface {
         world: player.BuildScene(), camera: player.BuildCamera(), frame: image.ImageNew(w, h),
         fonts: fonts.FontStoreNew(), locale: "en-us", textLayers: List.New(),
         gi_on: false, gi_volume: autogi.AutoGiNone(), gi_t: 0.0,
+        quality: perf.Preset(2), quality_applied: false, quality_text: perf.SettingsText(perf.Preset(2)),
+        quality_frame: image.ImageNew(1, 1),
+        quality_gi: autogi.AutoGiConfigDefault(),
+        quality_vsm: vsm.VsmCacheNew(vsm.VsmConfigNew(1024, 1, 1, 1)),
+        quality_physics: bridge.PhysicsFromQuality(perf.Preset(2)),
+        quality_particles: 0, quality_vfx: 0, quality_lod_error_q16: 0,
+        quality_display: display.Resolve("fhd", 0, 0, 100, false, false),
     };
 }
 
@@ -97,12 +197,8 @@ pub fn PlayerDrawText(surface: Surface) -> int64 {
 }
 
 pub fn PlayerDraw(surface: Surface, tick: int64, color: int64) -> List<int64> {
-    if (surface.gi_on) {
-        player.RenderFrameGi(surface.world, surface.camera, surface.frame, tick, color,
-            surface.gi_volume, surface.gi_t);
-    } else {
-        player.RenderFrame(surface.world, surface.camera, surface.frame, tick, color);
-    }
+    surface.SyncQuality();
+    surface.RenderWithQuality(tick, color);
     PlayerDrawText(surface);
     return surface.frame.rgb;
 }
@@ -133,6 +229,33 @@ pub fn PlayerSetGiTime(surface: Surface, t: float64) -> bool {
     surface.gi_t = t;
     return true;
 }
+
+pub fn PlayerSetQuality(surface: Surface, tier: int64) -> perf.AdjustResult {
+    return surface.ApplyQuality(tier, perf.NewOverrides());
+}
+
+pub fn PlayerSetQualityOverrides(surface: Surface, tier: int64, overrides: perf.Overrides) -> perf.AdjustResult {
+    return surface.ApplyQuality(tier, overrides);
+}
+
+pub fn PlayerQualityTier(surface: Surface) -> int64 { return surface.quality.tier; }
+pub fn PlayerQualityApplied(surface: Surface) -> bool { return surface.quality_applied; }
+pub fn PlayerQualityText(surface: Surface) -> string { return surface.quality_text; }
+pub fn PlayerQualityJson(surface: Surface) -> string { return perf.SettingsJson(surface.quality); }
+pub fn PlayerQualityShadows(surface: Surface) -> bool { return surface.world.light.casts_shadow; }
+pub fn PlayerQualityGiEnabled(surface: Surface) -> bool { return surface.gi_on && surface.quality_gi.enabled; }
+pub fn PlayerQualityGiProbes(surface: Surface) -> int64 { return surface.quality_gi.max_probes; }
+pub fn PlayerQualityVsmResident(surface: Surface) -> int64 { return vsm.VsmResident(surface.quality_vsm); }
+pub fn PlayerQualityVsmClipmaps(surface: Surface) -> int64 { return surface.quality_vsm.config.clipmaps; }
+pub fn PlayerQualityParticles(surface: Surface) -> int64 { return surface.quality_particles; }
+pub fn PlayerQualityVfx(surface: Surface) -> int64 { return surface.quality_vfx; }
+pub fn PlayerQualityPhysicsPolicy(surface: Surface) -> bridge.PhysicsPolicy {
+    let p = surface.quality_physics;
+    return new bridge.PhysicsPolicy { broadphase: p.broadphase, narrowphase: p.narrowphase,
+        solver: p.solver, max_contacts: p.max_contacts };
+}
+pub fn PlayerQualityLodError(surface: Surface) -> int64 { return surface.quality_lod_error_q16; }
+pub fn PlayerQualityRenderScale(surface: Surface) -> int64 { return surface.quality_display.scalePercent; }
 
 pub fn PlayerFrame(tick: int64, color: int64) -> List<int64> {
     return PlayerDraw(PlayerOpen(), tick, color);

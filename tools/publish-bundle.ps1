@@ -10,6 +10,8 @@ param(
     [Parameter(ParameterSetName='Fixed')][string]$Audio,
     [Parameter(Mandatory,ParameterSetName='Graph')][string]$Graph,
     [Parameter(ParameterSetName='Graph')][ValidateRange(1,4)][int]$GameSpeed,
+    [Parameter(ParameterSetName='Graph')][ValidateRange(0,3)][int]$QualityTier = -1,
+    [Parameter(ParameterSetName='Graph')][string]$QualityOverrides = '',
     [Parameter(Mandatory,ParameterSetName='Project')][string]$Project,
     [Parameter(ParameterSetName='Fixed')][Parameter(ParameterSetName='Graph')][string]$ApplicationId,
     [Parameter(ParameterSetName='Graph')][Parameter(ParameterSetName='Project')][string]$CookCache = "$PSScriptRoot/../build/graph-cache",
@@ -25,7 +27,38 @@ foreach ($path in $Graph,$Mesh,$Texture,$Audio) { Assert-BePlayerInput $path }
 $signatureDomain = ''
 $settingsInputs = @{}
 $particleHeader = ''
+$qualityHeader = ''
 $night = $false
+if ($QualityOverrides -ne '') {
+    if ($QualityTier -lt 0) { throw 'QualityOverrides requires QualityTier' }
+    $ranges = @{
+        render_scale_percent=@(50,200); shadow_map_size=@(256,4096); shadow_cascades=@(1,4);
+        vsm_virtual_pages=@(1,65536); vsm_physical_pages=@(1,16384); gi_probes=@(0,16384);
+        gi_bounces=@(0,8); lod_error_percent=@(25,400); visibility_percent=@(25,200);
+        texture_mip_bias=@(0,4); particle_budget=@(0,1048576); post_quality=@(0,3); target_fps=@(15,240)
+    }
+    $pairs = $QualityOverrides.Split(',')
+    if ($pairs.Count -gt 8) { throw 'Too many quality overrides' }
+    $seen = @{}
+    $canonical = @()
+    foreach ($pair in $pairs) {
+        $bits = $pair.Split('=')
+        if ($bits.Count -ne 2 -or !$ranges.ContainsKey($bits[0]) -or $seen.ContainsKey($bits[0]) -or
+            $bits[1] -cnotmatch '\A(0|[1-9][0-9]*)\z' -or $bits[1].Length -gt 10) { throw "Invalid quality override: $pair" }
+        $n = [int]$bits[1]
+        $range = $ranges[$bits[0]]
+        if ($n -lt $range[0] -or $n -gt $range[1]) { throw "Quality override out of range: $pair" }
+        $seen[$bits[0]] = $true
+        $canonical += ("$($bits[0])=$n")
+    }
+    [Array]::Sort($canonical)
+    $QualityOverrides = $canonical -join ','
+}
+if ($QualityTier -ge 0) {
+    # Header layout keeps defaultID at index 2 like BPK2/3/4.
+    $qualityHeader = if ($QualityOverrides) { "BPQ1:${Rollout}:main:${QualityTier}:$QualityOverrides" }
+                     else { "BPQ1:${Rollout}:main:${QualityTier}" }
+}
 if ($PSCmdlet.ParameterSetName -eq 'Project') {
     $Project = (Get-Item -LiteralPath $Project).FullName
     $ApplicationId = (& "$PSScriptRoot/player-identity.ps1" -Project $Project -RequireGraph).applicationId
@@ -95,9 +128,11 @@ function Publish-Graph($Plan) {
         if (!$selected -or !$selected['scene'] -or !$selected['texture'] -or !$selected['rgb']) {
             throw "Missing complete game group: $group"
         }
-        if ($particleHeader) { "BPK4:${Rollout}:${group}:${GameSpeed}:$particleHeader" }
-        else { "BPK3:${Rollout}:${group}:$GameSpeed" }
-    } else {
+        if ($qualityHeader) { $qualityHeader }
+        elseif ($particleHeader) { "BPK4:${Rollout}:${group}:${GameSpeed}:$particleHeader" }
+        else { "BPK3:${Rollout}:${group}:${GameSpeed}" }
+    } elseif ($qualityHeader) { $qualityHeader }
+    else {
         "BPK2:$($Rollout):$($Plan.Default)"
     }
     $depths = @{}

@@ -106,9 +106,15 @@ shader Lit {
 
 运行期**零托管运行时依赖**：产物内嵌 SPIR-V / WGSL 文本 / MSL 源，图形依赖只有系统 Vulkan / Metal / WebGPU。
 
-## 8. 当前真实状态
+## 8. 可选 ShaderGraph 节点图（独立于 `.wshader` 前端）
 
-口径定案 `done`；W1 前端在跑；W3 SPIR-V 未开工；真 GPU 出图 `[blocked]` 需 P0；预览图 `planned`。
+[BlackEngine-ShaderGraph](../packages/BlackEngine-ShaderGraph/README.md) 是纯 Wang 可选包：读取 `be.shadergraph/1` JSON DAG，拒绝重复键、未知字段、坏引用和环，按稳定拓扑序生成 **WGSL、GLSL 1.20 或 MSL** 片元源码。所有值统一为 `vec4`，支持常量、标量、UV、时间、顶点色、纹理采样与常用数学节点，未引用节点不发射。图规模上限为 4096 节点、节点 ID/引用 1..65535、4 MiB JSON、524288 词元；更大的内容需拆分多个图。它不依赖 GPU 或编辑器，也不修改下面的 Wang Shader 阶段表。
+
+2026-12-25 macOS Apple M4 实测：`Rim` 与全节点图输出在 Chrome 硬件 WebGPU（`apple metal-3`，非回退）均 0 编译错误；GLSL 1.20 在锁定 `wang-gui v0.3.3` 的 OpenGL 上下文编译链接成功；MSL 通过 `MTLDevice.makeLibrary(source:options:)` 编译且存在 `fragment_main`。这只是片元源码编译/链接，不是完整管线绘制，也不是 Wang Shader 的 SPIR-V/W2–W5 完成。当前缺节点编辑器、实时材质预览和 PBR 专用节点。
+
+## 9. 当前真实状态
+
+口径定案 `done`；W1 前端在跑；W3 SPIR-V 未开工；真 GPU 出图 `[blocked]` 需 P0；预览图 `planned`。另有独立可选 ShaderGraph 节点图包可离线发射并通过真实 WGSL/GLSL/MSL 编译，见 §8。
 
 GLSL 1.20 运行时（`packages/shader2d`）的离线契约检查、驱动编译/链接日志探针与 CLI 见 [shader2d 调试与诊断](shader2d.md#调试与诊断)。
 **别把"架构写好了"当成"能用了"。**

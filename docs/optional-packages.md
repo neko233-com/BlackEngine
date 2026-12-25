@@ -26,6 +26,7 @@ pwsh -NoProfile -File ./tools/be.ps1 package verify examples/ChronoArena
 | `vfx`、`vfx_graph` | [粒子模拟](../packages/vfx/src/Vfx.wang) 和 [VFXGraph](../packages/BlackEngine-VFXGraph/wang.toml)。后者通过同级目录依赖前者。 |
 | `apv`、`occlusion`、`vegetation` | [探针体积](../packages/BlackEngine-APV/wang.toml)、[遮挡策略](../packages/BlackEngine-Occlusion/wang.toml)、[植被](../packages/BlackEngine-Vegetation/wang.toml)。遮挡后端和草丛绘制器单独接入。 |
 | `postfx`、`rendergraph`、`srp` | [后处理](../packages/BlackEngine-PostFX/wang.toml)、[渲染图](../packages/BlackEngine-RenderGraph/wang.toml)、[可编程渲染管线](../packages/BlackEngine-SRP/wang.toml)。`srp` 要求 `rendergraph`。 |
+| `shader_graph` | [材质节点图](../packages/BlackEngine-ShaderGraph/wang.toml)：校验 JSON DAG，离线发射 WGSL、GLSL 1.20 与 MSL 片元源码。 |
 | `dungeon2d`、`desktop_pet` | [地牢生成](../packages/BlackEngine-Dungeon2D/wang.toml) 和 [桌宠核心](../packages/DesktopPetFramework/wang.toml)。桌面窗口与 demo 不在包入口里。 |
 | `lipsync`、`live2d` | [音频口型](../packages/BlackEngine-LipSync/wang.toml) 和 [Live2D 配置与参数采样](../packages/BlackEngine-Live2D/wang.toml)。 |
 | `ide_common`、`vscode`、`openidea` | [IDE 工具](../tools/ide/wang.toml)，范围为 `tools`。两个 IDE 适配器共用一项 `ide_common`，不随 Player 打包。 |
@@ -34,10 +35,10 @@ pwsh -NoProfile -File ./tools/be.ps1 package verify examples/ChronoArena
 
 ## 如何读结果
 
-- `list` 只显示目录，共 40 个别名、41 行，两个 GUI 标签分别列出。Git 标签及完整提交来自已审核的正式锁。路径包的 `source` 以引擎根目录为基准，`entry` 以包目录为基准。保留目录大小写，例如 `BlackEngine-SRP`。路径包没有填入推测的 Git 标签，也没有独立发布承诺。
+- `list` 只显示目录，共 41 个别名、42 行，两个 GUI 标签分别列出。Git 标签及完整提交来自已审核的正式锁。路径包的 `source` 以引擎根目录为基准，`entry` 以包目录为基准。保留目录大小写，例如 `BlackEngine-SRP`。路径包没有填入推测的 Git 标签，也没有独立发布承诺。
 - `plan` 对照已有直接声明 `declared` 和间接依赖 `indirect`，给出拟新增的 `add` 与配套的 `required`。新增锁行时 `lockVerified` 为假。缺 Git 缓存仍可预览。缺本地包、重名、自依赖、未知别名、来源或版本冲突、旧锁错误均会失败。
 - `verify` 核对所有声明、精确来源、标签、提交、间接锁及多余记录，然后核对缓存。失败返回非零。仅缓存不可用时 `lockVerified` 仍可为真，`cacheVerified` 为假。缓存存在只证明目录、入口、依赖和 Git 来源、分离 HEAD、标签指向符合预期，不检查工作树是否干净，不代表已编译或可以发布。
-- [`PlayerPaths()`](../src/tools/OptionalPackages.wang) 从目录中筛出 24 个本地包。对应行的 `playerCandidate` 为真。只有保留模块实际导入的库才计入编译清单。`playerBlock` 记录已知 WBC 阻塞，空值只表示没有登记阻塞。实际构建仍需核对 `wbcComplete`、`blocked` 和真实方法表。
+- [`PlayerPaths()`](../src/tools/OptionalPackages.wang) 从目录中筛出 25 个本地包。对应行的 `playerCandidate` 为真。只有保留模块实际导入的库才计入编译清单。`playerBlock` 记录已知 WBC 阻塞，空值只表示没有登记阻塞。实际构建仍需核对 `wbcComplete`、`blocked` 和真实方法表。
 
 ## 工具链与插件下载
 
@@ -119,7 +120,7 @@ try {
 
 本次 macOS 实测的范围如下。
 
-- 计划器通过严格所有权检查，`tests/OptionalPackages.test.wang` 的首轮 VM 和 native 各通过 13 项。三个正式锁逐字核对，新增路径包核对清单、入口、依赖和计划回读。[`PlayerPaths()`](../src/tools/OptionalPackages.wang) 从同一目录筛出 [24 个本地候选](player-modules.md#可选库随导入关系裁切)。它只提供候选文件夹。例如 `lib` 的入口为 `Library.wang`，另一个[独立工具](../packages/asset-library/src/PortableAsset.wang)直接引用了相邻的 OBJ 库。
+- 计划器通过严格所有权检查，`tests/OptionalPackages.test.wang` 的 VM 和 native 各通过 14 项（2026-12-25 复验）。三个正式锁逐字核对，新增路径包核对清单、入口、依赖和计划回读。[`PlayerPaths()`](../src/tools/OptionalPackages.wang) 从同一目录筛出 [25 个本地候选](player-modules.md#可选库随导入关系裁切)。它只提供候选文件夹。例如 `lib` 的入口为 `Library.wang`，另一个[独立工具](../packages/asset-library/src/PortableAsset.wang)直接引用了相邻的 OBJ 库。
 - 临时项目的 `package-graph` 解析 4 包、9 模块，`check --ownership` 通过。VM 和 native 各通过 3 项，分别检查 PMX 三角形和骨骼、Tiled 图层格号及小地图标记。候选锁字节保持不变。
 - 另一个临时工程的 `mmd`、`emitter`、`ui` 组合在 VM 和 native 各通过 3 项，含 Canvas 粒子推进和绘制数据读取。官方 `package-graph` 对 `import emitter;` 报 `E_PACKAGE_GRAPH_LOAD`，入口位于包目录外。`engine-tree` 记录显示 `uses_sources_outside_package_root`，应保留完整源码树，不能据此认定独立导出可用。
 - [文字动效](../packages/text-animation/README.md)、[本地化](../packages/i18n/README.md) 和 [UI 预设](ui-presets.md) 的独立所有权检查分别从 90、39、90 条降到 0。严格 VM 和 native 各通过 16、12、8 项。动态字体组合另通过 10 项。UI 预览入口清零，`field-guide` 的 8 条剩余诊断来自锁定的 `wang-gui v0.3.3`。
@@ -144,6 +145,7 @@ try {
 | `live2d` | `BlackEngine-Live2D/src/Live2D.wang`，导入同目录的 `Document.wang` |
 | `srp` | `BlackEngine-SRP/src/ScriptablePipeline.wang`，依赖 `rendergraph` |
 | `vfx_graph` | `BlackEngine-VFXGraph/src/VFXGraph.wang`，导入同目录的 `GraphFile.wang` 并依赖 `vfx` |
+| `shader_graph` | `BlackEngine-ShaderGraph/src/ShaderGraph.wang` |
 
 只通过 `srp` 或 `vfx_graph` 引入的相邻库保留在锁内。暂存时按 `indirect` 复制到相邻目录，根清单不会新增它们的直接声明。若工程源码也要使用这些库，需在工程中显式声明对应别名。私有文件只能由指定入口导入。检查器会拒绝错接的相邻库、漏掉的依赖边、工程直接引用私有文件及清单与实际字节码不一致的情况。
 

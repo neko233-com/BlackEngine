@@ -4,7 +4,8 @@
 param(
     [string]$Kiri = '',
     [string]$WangLinux = '',
-    [string]$Image = ''
+    [string]$Image = '',
+    [switch]$UseHostWang
 )
 
 $ErrorActionPreference = 'Stop'
@@ -17,6 +18,7 @@ function Invoke-Cross([hashtable]$Params) {
     if ($Kiri) { $Params['Kiri'] = $Kiri }
     if ($WangLinux) { $Params['WangLinux'] = $WangLinux }
     if ($Image) { $Params['Image'] = $Image }
+    if ($UseHostWang) { $Params['UseHostWang'] = $true }
     $raw = @(& $cross @Params)
     if ($raw.Count -ne 1) { throw "Expected one JSON line from cross-windows.ps1, got $($raw.Count): $($raw -join ' | ')" }
     return ($raw[0] | ConvertFrom-Json -DateKind String)
