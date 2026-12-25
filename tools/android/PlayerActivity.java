@@ -452,6 +452,17 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
     private int activeSpeed, activeQualityTier = -1, lastRateVersion = -1;
     private int[] cachedQuality;
 
+    // BPQ1 four-tier presentation scaling; simulation ticks stay fixed.
+    private void applyQuality(int[] quality) {
+        if (view == null || view.getHolder() == null) return;
+        int w = view.getWidth(), h = view.getHeight();
+        if (w <= 0 || h <= 0) return;
+        int percent = quality == null ? 100 : Math.max(50, Math.min(200, quality[2]));
+        int rw = Math.max(64, (w * percent) / 100);
+        int rh = Math.max(64, (h * percent) / 100);
+        view.getHolder().setFixedSize(rw, rh);
+    }
+
     private void applyBundle() {
         BundleStore owner = PlayerUpdate.store;
         if (owner == null) return;
@@ -489,6 +500,7 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
             if (applied) {
                 game.setSpeed(activeSpeed);
                 game.quality = activeQualityTier < 0 ? null : cachedQuality;
+                applyQuality(game.quality);
             }
             glBindTexture(GL_TEXTURE_2D_ARRAY, textureId);
             glBindBuffer(GL_ARRAY_BUFFER, vertexBuffer);
@@ -519,6 +531,7 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
         activeSpeed = next.catalog.speed;
         activeQualityTier = next.catalog.qualityTier;
         cachedQuality = next.catalog.quality();
+        applyQuality(cachedQuality);
         if (cachedQuality != null) {
             Log.i(TAG, "BE4 quality v" + activeVersion + " tier=" + activeQualityTier +
                     " mask=" + cachedQuality[1] + " scale=" + cachedQuality[2] + " gi=" + cachedQuality[8]);

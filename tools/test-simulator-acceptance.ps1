@@ -80,8 +80,10 @@ try {
     $android = @(& $adb shell /data/local/tmp/be-bem3/bem3 /data/local/tmp/be-bem3/be2.bemesh /data/local/tmp/be-bem3/bem3.bemesh 2>&1) -join "`n"
     if ($LASTEXITCODE -ne 0 -or $android -notmatch 'cpp-bem3-ok') { throw "Android emulator failed: $android" }
 
+    $metalRt = & "$PSScriptRoot/ios/test-metal-rt.ps1" | ConvertFrom-Json
+    if (!$metalRt.ok) { throw 'Native Metal BLAS/TLAS driver probe failed' }
     [ordered]@{ ok = $true; metal = $metal; mslCompiled = $msl; metallibBytes = (Get-Item $lib).Length;
-        glslSpirvValidated = $spv; hlsl6DxilCompiled = $dxil;
+        glslSpirvValidated = $spv; hlsl6DxilCompiled = $dxil; metalRt = $metalRt;
         iosSimulator = ($ios -split "`n")[-1]; androidEmulator = ($android -split "`n")[-1] } | ConvertTo-Json -Compress
 } finally {
     Pop-Location

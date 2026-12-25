@@ -39,3 +39,7 @@
 ### 两级 BLAS/TLAS（软件 bvh2，2026-12-25）
 
 Q16 纯 Wang `src/render/RtSceneAccel.wang` 与 WebGPU `web/rt_accel.mjs` + `web/rt_scene.wgsl` 落地两级加速：每网格 BLAS、实例变换/掩码 TLAS、TLAS→BLAS 遍历与显式能力探测；请求 `hardware` 在无原生驱动绑定时明确报错，不静默降级。验证：`tests/RtSceneAccel.test.wang` 3/3 VM+native、`tests/RayTracingAccel.test.wang` 2/2 VM+native、`web/rt_scene.test.mjs` 1/1、`web/verify-rt-scene.mjs` Apple metal-3 实跑 `{"ok":true,"tlasNodes":1,"blases":2,"instances":2,"means":[0.60143,0.59279,0.57876],"deltas":[0.01403,0.03102]}`、Kiri Windows Wine `kiri-rt-scene-ok nodes=3 hits=196608,131072,262144`。Metal/Vulkan/D3D12 原生硬件 BLAS/TLAS 驱动绑定仍未实现。
+
+### 原生 Metal 硬件 BLAS/TLAS（2026-12-26）
+
+`tools/ios/RtAccel.swift` 绑定真实 Metal `MTLAccelerationStructure` BLAS/TLAS 构建器；`tools/test-simulator-acceptance.ps1` 现包含 `tools/ios/test-metal-rt.ps1`：`Apple M4 blases=2 instances=3 triangles=2` 实跑通过，iOS Simulator 因 `supportsRaytracing=false` 显式报告能力不足。BPQ1 四档呈现缩放已接入 iOS `Renderer.applyQuality`（画布倍率/帧率）与 Android `PlayerActivity.applyQuality`（GL 绘制分辨率），失败回滚；Vulkan/D3D12 硬件 BLAS/TLAS 绑定、Metal 绑定接入 iOS GI 着色器与真机逐帧读回仍未完成。

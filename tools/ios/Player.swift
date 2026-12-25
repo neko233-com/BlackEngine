@@ -447,6 +447,14 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
     // Same main-actor turn as the mesh, tint, texture and audio swaps.
     private var activeQuality: (Int32, UInt32, [Int32])?
+    // BPQ1 four-tier render scaling: presentation-only, never changes tick
+    // rate or simulation state (speed is still controlled by BEGameSpeed).
+    private func applyQuality(_ q: (Int32, UInt32, [Int32])?) {
+        let native = view.window?.screen.nativeScale ?? UIScreen.main.nativeScale
+        let percent = q.map { CGFloat($0.2[2]) } ?? 100
+        view.contentScaleFactor = max(0.5, min(3.0, native * percent / 100.0))
+        view.preferredFramesPerSecond = q.map { Int($0.2[13]) } ?? 60
+    }
     func installSettings(_ value: Int32, particles settings: [Int32]?,
                          quality: (Int32, UInt32, [Int32])? = nil,
                          publish: () throws -> Void) throws {
@@ -462,10 +470,12 @@ final class Renderer: NSObject, MTKViewDelegate {
             // returning to the draw loop if the staged pointer cannot publish.
             if value != previous, BEGameSpeed(game.handle, value) != 1 { throw PlayerError.geometry }
             activeQuality = quality
+            applyQuality(quality)
             do {
                 try publish()
             } catch {
                 activeQuality = previousQuality
+                applyQuality(previousQuality)
                 if value != previous, BEGameSpeed(game.handle, previous) != 1 { throw PlayerError.geometry }
                 throw error
             }
