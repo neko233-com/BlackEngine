@@ -1,0 +1,277 @@
+// Backend-agnostic native GPU kernel emitters for VSM page-table sampling,
+// visibility-buffer cluster resolve and compute ray-traced GI probes.
+// Pure Wang: emits MSL (Metal), GLSL 450 (Vulkan) and HLSL 6 (D3D12) sources
+// from one deterministic algorithm definition. Driver compilation stays with
+// the target platform SDK.
+@Version("1")
+
+pub class KernelCode {
+    ok: bool;
+    error: string;
+    target: string;
+    source: string;
+    hash: int64;
+}
+
+fn Mix(h: int64, v: int64) -> int64 { return (h * 65537 + v) % 2147483647; }
+
+fn HashSource(src: string) -> int64 {
+    var h: int64 = 2166136261;
+    let b = src.AsBytes();
+    var i: int32 = 0;
+    while (i < b.Len()) { h = Mix(h, b[i]); i += 1; }
+    return h;
+}
+
+fn Emit(target: string, body: string) -> KernelCode {
+    if (target != "msl" && target != "glsl450" && target != "hlsl6") {
+        return new KernelCode { ok: false, error: "expected target msl, glsl450 or hlsl6",
+            target: target, source: "", hash: 0 };
+    }
+    var header = "// BE-NATIVE-GPU/1 HLSL 6\n";
+    if (target == "msl") { header = "// BE-NATIVE-GPU/1 MSL\n#include <metal_stdlib>\nusing namespace metal;\n"; }
+    if (target == "glsl450") { header = "// BE-NATIVE-GPU/1 GLSL 450\n#version 450 core\n"; }
+    let source = header + body;
+    return new KernelCode { ok: true, error: "", target: target, source: source, hash: HashSource(source) };
+}
+
+// VSM directional clipmap receiver: page-table indexed depth32 compare.
+// Bindings: 0=atlas depth, 1=pageTable u32, 2=scene params, 3=world position.
+pub fn VsmPageTableKernel(target: string) -> KernelCode {
+    var body = "";
+    if (target == "msl") {
+        body = r#"struct VsmParams { right: float4, up: float4, forward: float4, near_far: float4 };
+fragment float4 be_vsm_sample(float3 world [[stage_in]],
+                              depth2d<float> atlas [[texture(0)]],
+                              constant uint* pageTable [[buffer(1)]],
+                              constant VsmParams& params [[buffer(2)]]) {
+    let u = dot(world, params.right.xyz) + 2.0;
+    let v = dot(world, params.up.xyz) + 2.0;
+    let px = clamp(int(floor(u * 0.5)), 0, 1);
+    let py = clamp(int(floor(v * 0.5)), 0, 1);
+    let slot = pageTable[4u + uint(px * 2 + py)];
+    if (slot == 0xffffffffu) { return float4(1.0); }
+    let lx = clamp(int((u - float(px) * 2.0) * 16.0), 0, 31);
+    let ly = clamp(int((v - float(py) * 2.0) * 16.0), 0, 31);
+    let depth = atlas.read(uint2((slot % 2u) * 32u + uint(lx), (slot / 2u) * 32u + uint(ly)));
+    let ref = (dot(world, params.forward.xyz) - params.near_far.x) /
+              (params.near_far.y - params.near_far.x);
+    return float4(float(ref <= depth + 0.002), 0.0, 0.0, 1.0);
+}
+"#;
+    } else if (target == "glsl450") {
+        body = r#"layout(binding=0) uniform sampler2DShadow beAtlas;
+layout(binding=1) buffer PageTable { uint pageTable[]; };
+layout(binding=2) uniform VsmParams { vec4 right, up, forward, near_far; };
+layout(location=0) in vec3 world;
+layout(location=0) out vec4 beVisibility;
+void main() {
+    float u = dot(world, right.xyz) + 2.0;
+    float v = dot(world, up.xyz) + 2.0;
+    int px = clamp(int(floor(u * 0.5)), 0, 1);
+    int py = clamp(int(floor(v * 0.5)), 0, 1);
+    uint slot = pageTable[4u + uint(px * 2 + py)];
+    if (slot == 0xffffffffu) { beVisibility = vec4(1.0); return; }
+    int lx = clamp(int((u - float(px) * 2.0) * 16.0), 0, 31);
+    int ly = clamp(int((v - float(py) * 2.0) * 16.0), 0, 31);
+    float depth = texelFetch(beAtlas, ivec2((slot % 2u) * 32u + uint(lx), (slot / 2u) * 32u + uint(ly)), 0).r;
+    float ref = (dot(world, forward.xyz) - near_far.x) / (near_far.y - near_far.x);
+    beVisibility = vec4(float(ref <= depth + 0.002), 0.0, 0.0, 1.0);
+}
+"#;
+    } else {
+        body = r#"Texture2D<float> beAtlas : register(t0);
+StructuredBuffer<uint> pageTable : register(t1);
+cbuffer VsmParams : register(b2) { float4 right, up, forward, near_far; };
+float4 be_vsm_sample(float3 world) {
+    float u = dot(world, right.xyz) + 2.0;
+    float v = dot(world, up.xyz) + 2.0;
+    int px = clamp((int)floor(u * 0.5), 0, 1);
+    int py = clamp((int)floor(v * 0.5), 0, 1);
+    uint slot = pageTable[4u + (uint)(px * 2 + py)];
+    if (slot == 0xffffffffu) return float4(1.0, 0.0, 0.0, 1.0);
+    int lx = clamp((int)((u - (float)px * 2.0) * 16.0), 0, 31);
+    int ly = clamp((int)((v - (float)py * 2.0) * 16.0), 0, 31);
+    float depth = beAtlas.Load(int3((int)((slot % 2u) * 32u + (uint)lx), (int)((slot / 2u) * 32u + (uint)ly), 0));
+    float ref = (dot(world, forward.xyz) - near_far.x) / (near_far.y - near_far.x);
+    return float4(ref <= depth + 0.002 ? 1.0 : 0.0, 0.0, 0.0, 1.0);
+}
+"#;
+    }
+    return Emit(target, body);
+}
+
+// Visibility-buffer deferred cluster resolve: r32ui cluster id + depth.
+pub fn VisibilityResolveKernel(target: string) -> KernelCode {
+    var body = "";
+    if (target == "msl") {
+        body = r#"fragment float4 be_vb_resolve(uint2 coord [[position]],
+                                     texture2d<uint> vis [[texture(0)]],
+                                     depth2d<float> depth [[texture(1)]]) {
+    uint id = vis.read(coord).r;
+    if (id == 0u) discard_fragment();
+    float d = depth.read(coord);
+    float hue = float((id - 1u) % 8u) / 8.0;
+    return float4((0.35 + 0.45 * hue) * clamp(1.0 - d * 0.35, 0.55, 1.0),
+                  0.45 + 0.35 * (1.0 - hue), 0.85 - 0.35 * hue, 1.0);
+}
+"#;
+    } else if (target == "glsl450") {
+        body = r#"layout(binding=0) uniform usampler2D beVis;
+layout(binding=1) uniform sampler2D beDepth;
+layout(location=0) out vec4 beColor;
+void main() {
+    ivec2 coord = ivec2(gl_FragCoord.xy);
+    uint id = texelFetch(beVis, coord, 0).r;
+    if (id == 0u) discard;
+    float d = texelFetch(beDepth, coord, 0).r;
+    float hue = float((id - 1u) % 8u) / 8.0;
+    beColor = vec4((0.35 + 0.45 * hue) * clamp(1.0 - d * 0.35, 0.55, 1.0),
+                   0.45 + 0.35 * (1.0 - hue), 0.85 - 0.35 * hue, 1.0);
+}
+"#;
+    } else {
+        body = r#"Texture2D<uint> beVis : register(t0);
+Texture2D<float> beDepth : register(t1);
+float4 be_vb_resolve(uint2 coord) {
+    uint id = beVis.Load(int3(coord, 0));
+    if (id == 0u) discard;
+    float d = beDepth.Load(int3(coord, 0));
+    float hue = float((id - 1u) % 8u) / 8.0;
+    return float4((0.35 + 0.45 * hue) * clamp(1.0 - d * 0.35, 0.55, 1.0),
+                  0.45 + 0.35 * (1.0 - hue), 0.85 - 0.35 * hue, 1.0);
+}
+"#;
+    }
+    return Emit(target, body);
+}
+
+// Compute ray-traced GI probe: deterministic Fibonacci rays, triangle soup.
+pub fn ComputeGiKernel(target: string) -> KernelCode {
+    var body = "";
+    if (target == "msl") {
+        body = r#"struct GiTri { float4 a, b, c, albedo; };
+struct GiParams { uint4 grid; float4 bounds_min, bounds_max, sun, config; };
+kernel void be_gi_probe(uint index [[thread_position_in_grid]],
+                        constant GiParams& params [[buffer(0)]],
+                        const device GiTri* tris [[buffer(1)]],
+                        device float4* probes [[buffer(2)]]) {
+    uint nx = params.grid.x, ny = params.grid.y, nz = params.grid.z;
+    if (index >= nx * ny * nz) return;
+    float3 span = params.bounds_max.xyz - params.bounds_min.xyz;
+    float3 cell = span / float3(float(max(1u, nx - 1u)), float(max(1u, ny - 1u)), float(max(1u, nz - 1u)));
+    float3 origin = params.bounds_min.xyz + float3(float(index % nx), float((index / nx) % ny), float(index / (nx * ny))) * cell;
+    uint rays = uint(max(1.0, params.config.x));
+    float3 accum = float3(0.0);
+    for (uint i = 0u; i < rays; ++i) {
+        float fi = float(i) + 0.5;
+        float y = 1.0 - 2.0 * fi / float(rays);
+        float r = sqrt(max(0.0, 1.0 - y * y));
+        float phi = 6.2831853 * fi * 0.61803399;
+        float3 dir = float3(cos(phi) * r, y, sin(phi) * r);
+        float nearest = 1.0e9;
+        float3 hit = float3(0.0);
+        for (uint j = 0u; j < params.grid.w; ++j) {
+            GiTri t = tris[j];
+            float3 e1 = t.b.xyz - t.a.xyz, e2 = t.c.xyz - t.a.xyz;
+            float3 h = cross(dir, e2), s = origin - t.a.xyz;
+            float det = dot(e1, h);
+            if (abs(det) < 0.000001) continue;
+            float inv = 1.0 / det, u = dot(s, h) * inv;
+            if (u < 0.0 || u > 1.0) continue;
+            float v = dot(dir, cross(s, e1)) * inv;
+            if (v < 0.0 || u + v > 1.0) continue;
+            float dist = dot(e2, cross(s, e1)) * inv;
+            if (dist > 0.0005 && dist < nearest) { nearest = dist; hit = t.albedo.rgb; }
+        }
+        if (nearest < 1.0e8) accum += hit * (0.12 + params.sun.w) * params.config.y;
+        else accum += float3(params.config.z, params.config.z * 1.15, params.config.w);
+    }
+    probes[index] = float4(accum / float(rays), 1.0);
+}
+"#;
+    } else if (target == "glsl450") {
+        body = r#"struct GiTri { vec4 a, b, c, albedo; };
+layout(binding=0) uniform GiParams { uvec4 grid; vec4 bounds_min, bounds_max, sun, config; };
+layout(binding=1) buffer Tris { GiTri tris[]; };
+layout(binding=2) buffer Probes { vec4 probes[]; };
+void main() {
+    uint index = gl_GlobalInvocationID.x;
+    uint nx = grid.x, ny = grid.y, nz = grid.z;
+    if (index >= nx * ny * nz) return;
+    vec3 span = bounds_max.xyz - bounds_min.xyz;
+    vec3 cell = span / vec3(float(max(1u, nx - 1u)), float(max(1u, ny - 1u)), float(max(1u, nz - 1u)));
+    vec3 origin = bounds_min.xyz + vec3(float(index % nx), float((index / nx) % ny), float(index / (nx * ny))) * cell;
+    uint rays = uint(max(1.0, config.x));
+    vec3 accum = vec3(0.0);
+    for (uint i = 0u; i < rays; ++i) {
+        float fi = float(i) + 0.5;
+        float y = 1.0 - 2.0 * fi / float(rays);
+        float r = sqrt(max(0.0, 1.0 - y * y));
+        float phi = 6.2831853 * fi * 0.61803399;
+        vec3 dir = vec3(cos(phi) * r, y, sin(phi) * r);
+        float nearest = 1.0e9;
+        vec3 hit = vec3(0.0);
+        for (uint j = 0u; j < grid.w; ++j) {
+            GiTri t = tris[j];
+            vec3 e1 = t.b.xyz - t.a.xyz, e2 = t.c.xyz - t.a.xyz;
+            vec3 h = cross(dir, e2), s = origin - t.a.xyz;
+            float det = dot(e1, h);
+            if (abs(det) < 0.000001) continue;
+            float inv = 1.0 / det, u = dot(s, h) * inv;
+            if (u < 0.0 || u > 1.0) continue;
+            float v = dot(dir, cross(s, e1)) * inv;
+            if (v < 0.0 || u + v > 1.0) continue;
+            float dist = dot(e2, cross(s, e1)) * inv;
+            if (dist > 0.0005 && dist < nearest) { nearest = dist; hit = t.albedo.rgb; }
+        }
+        if (nearest < 1.0e8) accum += hit * (0.12 + sun.w) * config.y;
+        else accum += vec3(config.z, config.z * 1.15, config.w);
+    }
+    probes[index] = vec4(accum / float(rays), 1.0);
+}
+"#;
+    } else {
+        body = r#"struct GiTri { float4 a, b, c, albedo; };
+cbuffer GiParams : register(b0) { uint4 grid; float4 bounds_min, bounds_max, sun, config; };
+StructuredBuffer<GiTri> tris : register(t1);
+RWStructuredBuffer<float4> probes : register(u2);
+[numthreads(64,1,1)]
+void be_gi_probe(uint index : SV_DispatchThreadID) {
+    uint nx = grid.x, ny = grid.y, nz = grid.z;
+    if (index >= nx * ny * nz) return;
+    float3 span = bounds_max.xyz - bounds_min.xyz;
+    float3 cell = span / float3(float(max(1u, nx - 1u)), float(max(1u, ny - 1u)), float(max(1u, nz - 1u)));
+    float3 origin = bounds_min.xyz + float3(float(index % nx), float((index / nx) % ny), float(index / (nx * ny))) * cell;
+    uint rays = uint(max(1.0, config.x));
+    float3 accum = 0.0;
+    for (uint i = 0u; i < rays; ++i) {
+        float fi = float(i) + 0.5;
+        float y = 1.0 - 2.0 * fi / float(rays);
+        float r = sqrt(max(0.0, 1.0 - y * y));
+        float phi = 6.2831853 * fi * 0.61803399;
+        float3 dir = float3(cos(phi) * r, y, sin(phi) * r);
+        float nearest = 1.0e9;
+        float3 hit = 0.0;
+        for (uint j = 0u; j < grid.w; ++j) {
+            GiTri t = tris[j];
+            float3 e1 = t.b.xyz - t.a.xyz, e2 = t.c.xyz - t.a.xyz;
+            float3 h = cross(dir, e2), s = origin - t.a.xyz;
+            float det = dot(e1, h);
+            if (abs(det) < 0.000001) continue;
+            float inv = 1.0 / det, u = dot(s, h) * inv;
+            if (u < 0.0 || u > 1.0) continue;
+            float v = dot(dir, cross(s, e1)) * inv;
+            if (v < 0.0 || u + v > 1.0) continue;
+            float dist = dot(e2, cross(s, e1)) * inv;
+            if (dist > 0.0005 && dist < nearest) { nearest = dist; hit = t.albedo.rgb; }
+        }
+        if (nearest < 1.0e8) accum += hit * (0.12 + sun.w) * config.y;
+        else accum += float3(config.z, config.z * 1.15, config.w);
+    }
+    probes[index] = float4(accum / float(rays), 1.0);
+}
+"#;
+    }
+    return Emit(target, body);
+}

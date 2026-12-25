@@ -1824,3 +1824,9 @@ pub fn LastError(s: Store) -> string
 - **BE-GAME/1**（`src/game/GameProtocol.wang`、`web/gameplay.mjs`、`web/compile-game.ps1`）：`gameplay.wasm` = 当前 Wang Release wasm runtime（`wang_alloc`/`wang_free`/`wang_run_bundle`）+ `\nBEWANG-BUNDLE/1\n` + `bundle.json`。主机把 `(ticks*256 + buttons%256)` 通过 `env.wang_host_now_ms` 传给 `Time.NowMs()`，纯 Wang 入口输出 `BE-GAME/1` + 68 个有限姿态 f32，经 `env.wang_host_print` 捕获并写入 guest `HEAPF32`。`web/gameplay.mjs` 保持 `web/game.mjs` 的 `_BEGameInit/Create/Destroy/Frame/Sprites/Speed/Snapshot/Restore`、`_malloc/_free`、`HEAPU8/HEAPF32` 接口不变。
 - **BPQ1**（`tools/publish-bundle.ps1`、`web/bundle.mjs`、`web/updates.mjs`）：签名 BE4 档位覆盖头 `BPQ1:<rollout>:<defaultID>:<tier 0..3>[:<k=v,...>]`，沿用 BPK2 依赖图和 P-256 签名域，整数范围与 `PerformanceProfile.OverrideIssue` 一致，最多 8 项；激活只改呈现倍率和诊断，不改 tick 与玩法状态。
 - **ShaderGraph GUI**（`packages/BlackEngine-ShaderGraph/src/GuiEditor.wang`）：`GuiState` 类提供 `GuiSelect/GuiHitTest/GuiMoveNode/GuiDrag/GuiPan/GuiZoom/GuiEditField/GuiAddNode/GuiDeleteNode/GuiUndo`，模块函数 `GuiNew/GuiPreview/GuiPbrEmit/GuiDraw`；每次文档编辑经 `be.shadergraph.editor/1` 事务校验并保留 32 步撤销，布局不影响核心图 hash。
+
+
+## 2026-12-25 原生 BEM3 加载器与原生 GPU 内核
+
+- 原生宿主 `tools/android/UpdateManifest.java`、`tools/ios/Bem3.swift`、`tools/windows/emit-host.ps1` 与纯 Wang `src/core/SceneFormat.wang` 统一 BEM3 上限 138674680 字节 / 1048576 三角形，解码为 21（或 120）头 f32 + 每三角形 33 f32；BE2 仍限 8650836 字节 / 65536 三角形。
+- `src/render/NativeGpuKernels.wang`：`VsmPageTableKernel`、`VisibilityResolveKernel`、`ComputeGiKernel` 分别发射 `msl`、`glsl450`、`hlsl6`，与 WebGPU VSM 页表（4 页 level-1 clipmap）、`r32uint` 可见性缓冲、Fibonacci 光线计算 GI 算法一致；`KernelCode{ok,error,target,source,hash}`。

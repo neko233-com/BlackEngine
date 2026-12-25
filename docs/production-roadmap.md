@@ -15,13 +15,14 @@
 | 签名 BE4 `BPQ1` 实时档位热更 | `tools/publish-bundle.ps1`、`web/bundle.mjs`、`web/updates.mjs`、`web/player.mjs` | `tools/test-live-quality-channel.ps1` ok |
 | wang-embed Web `-Game` ABI（BE-GAME/1） | `web/compile-game.ps1`、`web/gameplay.mjs`、`src/game/GameProtocol.wang`、`web/examples/GameDemo.wang` | `tools/test-web-game-abi.ps1` ok；Chrome 硬件 KeyW 输入分数 1→2 |
 | 微信/抖音小游戏 wang-embed ABI + 多后端策略 + Metal 桥 | `tools/mini-game.ps1`、`web/compile-game.ps1`、`minigame/package-gameplay.mjs`、`backend_policy.js`、`metal.js` | `tools/test-mini-game.ps1` WeChat/Douyin 全链路 + 22 拒绝；minigame 单测 81/81 |
+| 原生宿主 BEM3 解码 + 原生 GPU 内核发射 | `tools/android/UpdateManifest.java`、`tools/ios/Bem3.swift`、`tools/windows/emit-host.ps1`、`src/render/NativeGpuKernels.wang` | `tools/test-m3-native.ps1`：Wang/Java/Swift/Windows C++ Wine 四端 BE2/BEM3 一致，MSL/GLSL450/HLSL6 1/1 VM+native + Kiri Wine |
 | Windows Kiri 模拟验证 | `tools/cross-windows.ps1 -UseHostWang`、`scripts/verify-kiri.ps1` | `kiri-windows-verify.json` 36/36 passed |
 
 ## 里程碑
 
 - **M1 格式与工具链（已收敛）**：BEM3、wang-bundle/1、`pack-web.ps1`、Kiri Windows 模拟、严格所有权。
 - **M2 WebGPU 生产渲染（已收敛）**：VSM + compute GI + 可见性缓冲 + 掩码反馈 + 实时簇 + PBR G-buffer + `-Game` wang-embed ABI。
-- **M3 原生宿主 BE3/BEM3 与图形后端（进行中）**：把 `src/core/SceneFormat.wang` 解码语义落到 Windows/macOS/iOS/Android 宿主加载器；native Metal/Vulkan/D3D12 的 VSM 页表、可见性缓冲与簇路径；硬件 RT（BLAS/TLAS、raygen/SBT）与时域 GI 去噪。
+- **M3 原生宿主 BEM3 与图形后端（代码收敛，SDK/真机待验）**：Java/Swift/Windows C++ 宿主已落 BEM3 解码并四端一致；`NativeGpuKernels.wang` 统一发射 MSL/GLSL450/HLSL6 的 VSM/可见性缓冲/计算 GI 内核；待 Xcode `metal`/DXC/Vulkan SDK 编译与硬件读回，硬件 RT BLAS/TLAS 与时域 GI 去噪仍未实现。
 - **M4 编辑器生产化（进行中）**：ShaderGraph GUI 接入 Engine Editor 面板（工程纹理绑定、3D 材质视口、保存/热重载）；工作集增长与压测。
 - **M5 小游戏与移动端（代码收敛，真机待验）**：`tools/mini-game.ps1` 已迁至 wang-embed ABI（BE-GAME/1 + BE-SPRITES/1），WeChat iOS `metal→webgpu→webgl2` / Android `webgpu→webgl2` / Douyin `webgpu` 策略接入运行时，direct Metal 桥适配已实现；待微信 iOS/Android 与抖音真机读回、BE4 签名热更各端验收。
 - **M6 正式验收（待设备）**：Windows 真机 D3D12/WGL、macOS Metal、iOS/Android/微信真机、性能预算与帧稳定性；仅实测平台记账，未测写「未验证」。

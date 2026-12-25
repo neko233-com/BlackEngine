@@ -128,7 +128,7 @@ try {
         $spec = $pattern.Replace($spec,[Text.RegularExpressions.MatchEvaluator]{ param($match) "        ${field}: $value" })
     }
     $app | ConvertTo-Json | Set-Content -LiteralPath "$temp/player-identity.json" -Encoding utf8NoBOM
-    foreach ($name in 'Player.metal','Player.swift','PlayerUI.swift','PadState.swift','AppleGamepad.swift','PlayerAudio.swift','Behavior.swift','Feed.swift','BundleFeed.swift','UpdateSignature.swift') { Copy-Item -LiteralPath "$PSScriptRoot/ios/$name" -Destination $player }
+    foreach ($name in 'Player.metal','Player.swift','PlayerUI.swift','PadState.swift','AppleGamepad.swift','PlayerAudio.swift','Behavior.swift','Feed.swift','BundleFeed.swift','UpdateSignature.swift','Bem3.swift') { Copy-Item -LiteralPath "$PSScriptRoot/ios/$name" -Destination $player }
     if ($UpdateUrl -or $PublicKey) {
         $uri = [uri]$UpdateUrl
         if (!$PublicKey -or !$uri.IsAbsoluteUri -or !$uri.Host -or $uri.Scheme -ne 'https' -or $uri.UserInfo -or $uri.Query -or $uri.Fragment) {

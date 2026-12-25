@@ -65,9 +65,7 @@ struct AssetFile {
     }
 };
 
-static bool mesh_size(DWORD size) {
-    return size>=216 && size<=8650836 && (size-84)%132==0;
-}
+static bool mesh_size(DWORD size) { return size>=216 && size<=138674680; }
 
 // BE2 optional fixed-size prefix: decode once while staging CPU data.
 // A table lives with its VBO, never in a separately reloadable file.
@@ -150,8 +148,9 @@ struct Playback {
 // Validate each triangle's flat binding before any GPU preparation.
 // A zero return means no samples; negative means malformed.
 static int required_layers(const std::vector<float>& out, Behavior& table) {
-    if (out.size()<54 || out.size()>21+33*65536 || (out.size()-21)%33 || !table.decode(out)) return -1;
+    if (out.size()<54 || out.size()>21+33*1048576 || !table.decode(out)) return -1;
     const size_t first=table.first();
+    if ((out.size()-first)%33) return -1;
     int maximum=0;
     for (size_t i=0; i<out.size(); ++i) {
         if (i==21) i=first;
@@ -170,13 +169,45 @@ static int required_layers(const std::vector<float>& out, Behavior& table) {
     return maximum;
 }
 
+static constexpr DWORD MAX_BE2_MESH = (21 + 33 * 65536) * 4;
+static constexpr DWORD MAX_BEM3_MESH = 138674680;
+static DWORD u32le(const BYTE* p) {
+    return DWORD(p[0]) | (DWORD(p[1]) << 8) | (DWORD(p[2]) << 16) | (DWORD(p[3]) << 24);
+}
+static bool decode_mesh_bytes(const BYTE* src, DWORD size, std::vector<float>& out, Behavior& table) {
+    if (!mesh_size(size)) return false;
+    if (size>=4 && !std::memcmp(src,"BEM3",4)) {
+        if (size>MAX_BEM3_MESH || u32le(src+4)!=1) return false;
+        DWORD flags=u32le(src+8), chunks=u32le(src+12), tris=u32le(src+16);
+        if ((flags!=0 && flags!=1) || u32le(src+20)!=0 ||
+            chunks<1 || chunks>65536 || tris<1 || tris>1048576) return false;
+        const DWORD prefix=flags==1 ? 120 : 21;
+        const DWORD header=24 + prefix*4;
+        if (size < header + chunks*4 + tris*132) return false;
+        out.assign(prefix + tris*33, 0.f);
+        std::memcpy(out.data(), src+24, prefix*4);
+        DWORD at=header, done=0;
+        for (DWORD c=0; c<chunks; ++c) {
+            DWORD count=u32le(src+at); at+=4;
+            if (count<1 || count>65536 || done+count>tris) return false;
+            std::memcpy(out.data()+prefix+done*33, src+at, count*132);
+            at += count*132; done += count;
+        }
+        if (done!=tris || at!=size) return false;
+    } else {
+        if (size>MAX_BE2_MESH || (size-84)%132) return false;
+        out.resize(size/4);
+        std::memcpy(out.data(), src, size);
+    }
+    return required_layers(out,table)>=0;
+}
+
 static bool read_single_layer_mesh(HANDLE file, DWORD size, std::vector<float>& out, Behavior& table) {
     if (!mesh_size(size)) return false;
+    std::vector<BYTE> raw(size);
     DWORD n = 0;
-    out.resize(size/4);
-    if (!ReadFile(file,out.data(),size,&n,nullptr) || n!=size) return false;
-    int required=required_layers(out,table);
-    return required>=0 && required<=1;
+    if (!ReadFile(file,raw.data(),size,&n,nullptr) || n!=size) return false;
+    return decode_mesh_bytes(raw.data(),size,out,table);
 }
 
 struct TextureView {
@@ -269,7 +300,7 @@ struct BundleData {
 
     bool reuse=false;
     bool load(HANDLE file, DWORD size, const BundleId& previous, bool active, bool probe) {
-        if (size<56+216+16 || size>96+8650836+16777228+6291456) return false;
+        if (size<56+216+16 || size>96+138674680+16777228+6291456) return false;
         DWORD offset=24;
         BYTE header[24];
         DWORD n, meshBytes, textureBytes, audioBytes;
@@ -325,8 +356,7 @@ struct BundleData {
         reuse=active && !std::memcmp(id.resources,previous.resources,32);
         if (reuse) return true; // Previously validated, still resident.
 #endif
-        mesh.resize(meshBytes/4);
-        std::memcpy(mesh.data(),bytes.data()+offset,meshBytes);
+        if (!decode_mesh_bytes(bytes.data()+offset,meshBytes,mesh,table)) return false;
         if (audioBytes && !(audio=AudioBank::decode(bytes.data()+offset+meshBytes+textureBytes,audioBytes,probe))) return false;
         int required=required_layers(mesh,table);
         return required>=0 && texture.decode(bytes.data()+offset+meshBytes,textureBytes) && required<=int(texture.layers);
@@ -521,14 +551,15 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
         HRSRC id = FindResourceW(nullptr,MAKEINTRESOURCEW(303),MAKEINTRESOURCEW(10));
         if (!id) throw std::runtime_error("Missing bundled BE2 resource");
         DWORD size = SizeofResource(nullptr,id);
-        if (!mesh_size(size)) throw std::runtime_error("Invalid bundled BE2 size");
+        if (!mesh_size(size)) throw std::runtime_error("Invalid bundled scene size");
         HGLOBAL handle = LoadResource(nullptr,id);
         const BYTE* source = handle ? static_cast<const BYTE*>(LockResource(handle)) : nullptr;
         if (!source || AudioBank::digest(source,size)!=BE_BASE_SCENE_SHA256)
             throw std::runtime_error("Bundled BE2 integrity failure");
-        embedded.resize(size/4);
-        std::memcpy(embedded.data(),source,size);
-        if (probe) std::cerr<<"BE2 resource=303 bytes="<<size<<" sha256="<<BE_BASE_SCENE_SHA256<<"\n";
+        Behavior bundled;
+        if (!decode_mesh_bytes(source,size,embedded,bundled))
+            throw std::runtime_error("Invalid bundled scene mesh");
+        if (probe) std::cerr<<"BE2/BEM3 resource=303 bytes="<<size<<" sha256="<<BE_BASE_SCENE_SHA256<<"\n";
 #else
         WValue source = fn_m0__windows_geometry({});
         if (!source.arr) throw std::runtime_error("Missing Wang geometry");

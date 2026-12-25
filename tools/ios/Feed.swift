@@ -96,7 +96,11 @@ enum Feed {
             guard bytes.count == 3 else { throw PlayerError.geometry }
             return 0
         }
-        guard (216...8650836).contains(bytes.count), (bytes.count-84) % 132 == 0 else { throw PlayerError.geometry }
+        guard (216...138674680).contains(bytes.count) else { throw PlayerError.geometry }
+        do {
+            let scene = try decodeSceneBytes([UInt8](bytes))
+            try validateSceneValues(scene)
+        } catch { throw PlayerError.geometry }
         return try bytes.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             let start = try Behavior.decode(raw) == nil ? 21 : 120
             var depth = 0

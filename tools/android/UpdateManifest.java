@@ -19,7 +19,9 @@ final class UpdateManifest {
 
     static final int MAX_AUDIO_BYTES = 6291456;
     static final int MAX_TEXTURE_BYTES = 12 + 2048 * 2048 * 4;
-    static final int MAX_MESH_BYTES = (21 + 33 * 65536) * 4;
+    static final int MAX_BE2_BYTES = (21 + 33 * 65536) * 4;
+    static final int MAX_MESH_BYTES = 138674680;
+    static final int BEM3_MAX_TRIANGLES = 1048576;
 
     UpdateManifest(byte[] raw, String key, String kind) throws Exception {
         this(raw, key, kind, "");
@@ -170,27 +172,76 @@ final class UpdateManifest {
     static float[] decodeScene(byte[] data) { return decodeScene(data, 64); }
 
     static float[] decodeScene(byte[] data, int layers) {
-        if (data.length > MAX_MESH_BYTES || data.length <= 21 * 4 || (data.length - 21 * 4) % (33 * 4) != 0) {
+        if (data.length > MAX_MESH_BYTES || data.length < 216) {
             throw new IllegalArgumentException("triangle count");
         }
-        float[] values = new float[data.length / 4];
-        ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(values);
+        boolean bem3 = data[0] == 66 && data[1] == 69 && data[2] == 77 && data[3] == 51;
+        float[] values;
+        if (bem3) {
+            values = decodeBem3(data);
+        } else {
+            if (data.length > MAX_BE2_BYTES || (data.length - 21 * 4) % (33 * 4) != 0) {
+                throw new IllegalArgumentException("triangle count");
+            }
+            values = new float[data.length / 4];
+            ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN).asFloatBuffer().get(values);
+        }
         validateScene(values, layers);
+        return values;
+    }
+
+    private static int u32(ByteBuffer buffer, int offset) {
+        return buffer.getInt(offset);
+    }
+
+    private static float[] decodeBem3(byte[] data) {
+        if (data.length < 24) throw new IllegalArgumentException("short BEM3");
+        ByteBuffer buffer = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
+        if (u32(buffer, 4) != 1) throw new IllegalArgumentException("BEM3 version");
+        int flags = u32(buffer, 8), chunks = u32(buffer, 12), triangles = u32(buffer, 16);
+        if ((flags != 0 && flags != 1) || u32(buffer, 20) != 0 ||
+            chunks < 1 || chunks > 65536 || triangles < 1 || triangles > BEM3_MAX_TRIANGLES) {
+            throw new IllegalArgumentException("BEM3 header");
+        }
+        int prefix = flags == 1 ? 120 : 21;
+        int headerBytes = 24 + prefix * 4;
+        if (data.length < headerBytes + chunks * 4 + triangles * 132) {
+            throw new IllegalArgumentException("short BEM3");
+        }
+        float[] values = new float[prefix + triangles * 33];
+        buffer.position(24);
+        buffer.asFloatBuffer().get(values, 0, prefix);
+        int at = headerBytes, done = 0;
+        for (int c = 0; c < chunks; ++c) {
+            int count = u32(buffer, at);
+            at += 4;
+            if (count < 1 || count > 65536 || done + count > triangles) {
+                throw new IllegalArgumentException("BEM3 chunk");
+            }
+            buffer.position(at);
+            buffer.asFloatBuffer().get(values, prefix + done * 33, count * 33);
+            at += count * 132;
+            done += count;
+        }
+        if (done != triangles || at != data.length) throw new IllegalArgumentException("BEM3 length");
         return values;
     }
 
     // The same validation runs for the AOT geometry and every network or cached scene.
     static void validateScene(float[] values, int layers) {
-        if (values.length <= 21 || values.length > MAX_MESH_BYTES / 4 || (values.length - 21) % 33 != 0) {
+        if (values.length <= 21 || values.length > MAX_MESH_BYTES / 4) {
             throw new IllegalArgumentException("triangle count");
         }
         PlayerBehavior.validate(values);
         int start = PlayerBehavior.vertexStart(values);
+        if ((values.length - start) % 33 != 0 || (values.length - start) / 33 > BEM3_MAX_TRIANGLES) {
+            throw new IllegalArgumentException("triangle count");
+        }
         for (int i = 0; i < values.length; ++i) {
             if (i >= 21 && i < start) continue;
             float v = values[i];
             if (!Float.isFinite(v) || Math.abs(v) > 16777215f) throw new IllegalArgumentException("float range");
-            if (i < 21) continue;
+            if (i < 21 || (i == 21 && start == 120)) continue;
             int offset = (i - start) % 11;
             if (offset == 6 && (v < 0 || v != (int)v)) throw new IllegalArgumentException("albedo");
             if (offset != 10) continue;

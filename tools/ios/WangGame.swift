@@ -150,8 +150,29 @@ private final class WangGameState {
     }
 }
 
+private var cachedGeometry: UnsafeMutablePointer<Float>?
+private var cachedGeometryCount: Int32 = 0
+
 @_cdecl("BEPrepare")
-public func BEPrepare() -> Int32 { 1 }
+public func BEPrepare() -> Int32 {
+    var count: Int32 = 0
+    let ptr = loadEmbeddedGeometry(&count)
+    BEFree(cachedGeometry)
+    cachedGeometry = ptr
+    cachedGeometryCount = count
+    return ptr == nil ? 0 : 1
+}
+
+private func loadEmbeddedGeometry(_ count: UnsafeMutablePointer<Int32>?) -> UnsafeMutablePointer<Float>? {
+    guard let url = Bundle.main.url(forResource: "default", withExtension: "bemesh"),
+          let data = try? Data(contentsOf: url, options: .mappedIfSafe),
+          let scene = try? decodeSceneBytes([UInt8](data)),
+          (try? validateSceneValues(scene)) != nil else { return nil }
+    let ptr = UnsafeMutablePointer<Float>.allocate(capacity: scene.values.count)
+    ptr.initialize(from: scene.values, count: scene.values.count)
+    count?.pointee = Int32(scene.values.count)
+    return ptr
+}
 
 @_cdecl("BEGameEnabled")
 public func BEGameEnabled() -> Int32 { 1 }
@@ -210,8 +231,9 @@ public func BEGameLayout(_ game: UnsafeMutableRawPointer?, _ top: Int32, _ botto
 
 @_cdecl("BEGeometry")
 public func BEGeometry(_ count: UnsafeMutablePointer<Int32>?) -> UnsafeMutablePointer<Float>? {
-    count?.pointee = 0
-    return nil
+    if cachedGeometry == nil { _ = BEPrepare() }
+    count?.pointee = cachedGeometryCount
+    return cachedGeometry
 }
 
 @_cdecl("BEFree")

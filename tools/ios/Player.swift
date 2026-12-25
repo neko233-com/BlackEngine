@@ -360,7 +360,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         } else {
             guard let url = Bundle.main.url(forResource: "default", withExtension: "bemesh"),
                   let size = try url.resourceValues(forKeys: [.fileSizeKey]).fileSize,
-                  (216...8650836).contains(size) else { throw PlayerError.geometry }
+                  (216...138674680).contains(size) else { throw PlayerError.geometry }
             data = try Data(contentsOf: url, options: .mappedIfSafe)
             let hash = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
             guard hash == SceneBuild.sha256, BEPrepare() == 1 else { throw PlayerError.geometry }
