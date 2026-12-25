@@ -103,7 +103,7 @@ pwsh -NoProfile -File tools/wechat-ide.ps1 -Export $pkg.output -Sha256 $pkg.sha2
 
 ## 打包内容与限制
 
-原编译链路依赖 Wang C++ emitter（已退役）；当前小游戏导出在 `tools/mini-game.ps1` 前置拒绝，待迁移到 wang-embed/wanglib 宿主。历史实现使用 `stage-game.ps1` 和 `emit-game.ps1` 生成 C++ 再由 Emscripten WASM=0 转 JS。输出不含 HTML、WebView、独立 Wasm 文件或浏览器加载器。入口 `game.js` 按平台使用 wx 或 tt，在小游戏的首个屏幕 Canvas 上渲染。
+当前小游戏导出使用 `wang_run_bundle` / wang-embed 宿主与 `BE-GAME/1` + `BE-SPRITES/1` 协议，输入带持久化在 wasm 内存 FS；历史 C++ emitter/Emscripten WASM=0 链路已退役。输出不含 HTML、WebView 或浏览器加载器。入口 `game.js` 按平台使用 wx 或 tt，在小游戏的首个屏幕 Canvas 上渲染。
 
 微信默认导出 `backend: "auto"`。启动时依次探测 `getGPU()`、`gpu` 和宿主提供的 `navigator.gpu`，申请适配器、设备和 WGSL 管线。WebGPU 初始化失败会记录原因并尝试同一画布的 WebGL2。若宿主在 WebGPU 配置失败后锁定画布，重导时传 `-GraphicsBackend webgl2` 可直接启动 WebGL2。显式传 `webgpu` 或 `webgl2` 时只用指定后端。抖音仅允许 WebGPU。所有模式均不使用 WebGL 1。
 
@@ -161,3 +161,21 @@ node minigame/tests/verify-package.mjs <输出目录> wechat --webgpu
 
 以上行为均可由 `minigame.settings.json` 的平台 `ui.touch` 策略覆盖：`choice:"off"` 关闭三分区选择，`tap:false`/`drag:false`/`menu:false` 分别关闭对应手势，`zones` 可给手机端补充任意自定义按钮热区（例如把 K/L 映射到右下角区域）。触摸和暂停恢复会清空热区状态。
 
+
+## 真实微信开发者工具 CLI 验收（macOS 2.02.2612020，基础库 3.18.1）
+
+用账号下已注册的小游戏测试 AppID 导出 disposable demo2d 工程并走官方 CLI：
+
+```text
+tools/mini-game.ps1 -Platform wechat -AppId <test-appid> -OutDir <temp>
+  {"files":19,"bytes":3150256,"sha256":"794d8728f3d93b79009fc05f89bc8c81c9ed6b0a9683da5b8824b8c47b53c836","subpackages":1}
+cli islogin --port 9420                      -> {"login":true}
+cli auto --project <export> --trust-project  -> ✔ auto   # 解锁宿主属性确认
+cli open --project <export>                  -> ✔ open
+cli auto-preview --project <export> --auto-preview-type mobile --info-output <json>
+  -> ✔ auto-preview; total=3150075, main=3096981, /pkg1/=53094
+```
+
+过程中 IDE 编译实际暴露并修复两个生产缺陷：`game.json` 分包缺 `pkg1/game.js` 入口（`minigame/package.mjs` 现为每个分包生成入口并纳入 `inspect`），以及微信 JSC 不支持可选链/空值合并（共享 `web/webgl2.mjs` 改为 ES2019 写法）。
+
+本机 macOS 模拟器基础库报 `当前环境不支持 WebGPU`。`backend: "auto"` 在多后端策略下回退 WebGL2；`minigame/tests/runtime.test.mjs` 新增对应回归：`wx.getGPU()` 抛 `当前环境不支持 WebGPU` 时自动选择 `webgl2` 并记录 `fallbackReason`。模拟器内的逐帧 GPU 读回仍需 IDE 图形界面启动预览后由自动化端口抓取，不把 `auto-preview` 上传通过记作真机渲染通过。

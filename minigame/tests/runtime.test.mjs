@@ -322,6 +322,27 @@ test('wx auto prefers WebGPU and does not switch after device loss',async()=>{
   assert.match(requireFailure(app,game,host),/device lost/);
 });
 
+test('wx WebGPU base library unsupported falls back to WebGL2 in auto mode',async()=>{
+  const {host,run}=fixture();
+  host.api.getGPU=async()=>{throw Error('当前环境不支持 WebGPU');};
+  let draws=0,destroyed=0;
+  function gl(canvas,sprites,fail,post) {
+    return {
+      limit:2048,
+      uploadTexture(){return 'atlas';},
+      draw(){draws++;},
+      destroy(){destroyed++;}
+    };
+  }
+  const app=await run({backend:'auto'},gl);
+  host.pump(0);
+  assert.equal(app.stats().backend,'webgl2');
+  assert.match(app.stats().fallbackReason,/当前环境不支持 WebGPU/);
+  assert.equal(draws,1);
+  app.close();host.clean();
+  assert.equal(destroyed,1);
+});
+
 for (const mode of ['adapter','pipeline','context','configure','forced']) {
   test('wx WebGL2 selection: '+mode,async()=>{
     const raw=mode==='adapter';
