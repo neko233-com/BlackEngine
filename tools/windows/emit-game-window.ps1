@@ -52,13 +52,28 @@ struct ProjectSession {
     }
     ProjectSession(const ProjectSession&)=delete;
     int selectedSpeed=0;
+    int selectedQualityTier=0;
+    uint32_t selectedQualityMask=0;
+    int32_t selectedQuality[14]{};
     bool speed(int n) {
         if (!code.speed(code.game,n)) return false;
         selectedSpeed=n;
         return true;
     }
 
-    bool installSettings(int n,const int32_t* settings) {
+    bool installSettings(int n,const int32_t* settings,int qualityTier=-1,
+                         uint32_t qualityMask=0,const int32_t* quality=nullptr) {
+        if (qualityTier<0 && (qualityMask || quality)) return false;
+        if (qualityTier>=0 && (!quality || qualityTier>3 || (qualityMask & ~0x3fffu))) return false;
+        if (qualityTier>=0) {
+            selectedQualityTier=qualityTier;
+            selectedQualityMask=qualityMask;
+            std::memcpy(selectedQuality,quality,sizeof(selectedQuality));
+        } else {
+            selectedQualityTier=0;
+            selectedQualityMask=0;
+            std::memset(selectedQuality,0,sizeof(selectedQuality));
+        }
 #ifdef BE_PARTICLES
         std::unique_ptr<BePlayerParticles> candidate;
         try {

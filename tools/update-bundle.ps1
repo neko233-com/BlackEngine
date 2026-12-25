@@ -47,6 +47,25 @@ $partSize = 262144
 $catalogLimit = 262144
 $nodeId = '\A[a-z][a-z0-9_-]{0,31}\z'
 $assetKinds = 1,2,3,5
+# Canonical BPQ1 quality key order and bounds; mirrors
+# src/render/PerformanceProfile.wang OverrideIssue exactly.
+$qualityKeys = 'render_scale_percent','shadow_map_size','shadow_cascades','virtual_shadow_map',
+               'vsm_virtual_pages','vsm_physical_pages','gi_probes','gi_bounces',
+               'lod_error_percent','visibility_percent','texture_mip_bias','particle_budget',
+               'post_quality','target_fps'
+$qualityRanges = @{
+    render_scale_percent=@(50,200); shadow_map_size=@(256,16384); shadow_cascades=@(1,4);
+    virtual_shadow_map=@(0,1); vsm_virtual_pages=@(0,65536); vsm_physical_pages=@(0,16384);
+    gi_probes=@(0,16384); gi_bounces=@(0,4); lod_error_percent=@(25,400);
+    visibility_percent=@(25,400); texture_mip_bias=@(0,4); particle_budget=@(0,1048576);
+    post_quality=@(0,3); target_fps=@(30,120)
+}
+$qualityPresets = @(
+    ,([int[]]@(67,512,1,0,0,0,0,0,200,50,2,4096,0,30))
+    ,([int[]]@(75,1024,2,0,0,0,64,1,150,75,1,16384,1,60))
+    ,([int[]]@(100,2048,3,1,2048,512,256,2,100,100,0,65536,2,60))
+    ,([int[]]@(100,4096,4,1,8192,2048,1024,3,75,150,0,262144,3,120))
+)
 $stats = @{ Reused=0; Fetched=0; Downloaded=0 }
 if (![BitConverter]::IsLittleEndian) { throw 'BE4 requires little endian CPU' }
 if ($AssetGroup -and $AssetGroup -cnotmatch $nodeId) { throw 'Invalid AssetGroup' }
@@ -202,6 +221,40 @@ function Particle-Words([string[]]$Fields) {
     }
     return ,$words
 }
+function Quality-Words([string[]]$Fields) {
+    # BPQ1:<rollout>:<defaultID>:<tier 0..3>[:<k=v,...>]
+    if ($Fields[3] -cnotmatch '\A[0-3]\z') { throw 'Invalid BPQ1 tier' }
+    $tier = [int]$Fields[3]
+    $words = [int[]]$qualityPresets[$tier].Clone()
+    $mask = 0
+    if ($Fields.Length -eq 5) {
+        if ($Fields[4].Length -gt 512) { throw 'Invalid BPQ1 overrides' }
+        $pairs = $Fields[4].Split([char]',')
+        if ($pairs.Length -gt 8) { throw 'Too many BPQ1 overrides' }
+        $seen = @{}
+        foreach ($pair in $pairs) {
+            $bits = $pair.Split([char]'=',3)
+            $key = $bits[0]
+            $index = [Array]::IndexOf($qualityKeys,$key)
+            if ($bits.Length -ne 2 -or $index -lt 0 -or $seen.ContainsKey($key) -or
+                $bits[1] -cnotmatch '\A(0|[1-9][0-9]*)\z' -or $bits[1].Length -gt 10) {
+                throw "Invalid BPQ1 override: $pair"
+            }
+            $n = [int]$bits[1]
+            $range = $qualityRanges[$key]
+            if ($n -lt $range[0] -or $n -gt $range[1] -or
+                ($key -ceq 'target_fps' -and $n -notin 30,60,120)) {
+                throw "Invalid BPQ1 override range: $pair"
+            }
+            $seen[$key] = $true
+            $mask = $mask -bor (1 -shl $index)
+            $words[$index] = $n
+        }
+    }
+    # Preset invariants after overrides (validated against PerformanceProfile.ValidSettings).
+    if ($words[3] -eq 1 -and ($words[4] -lt 1 -or $words[5] -lt 1)) { throw 'Invalid BPQ1 VSM combination' }
+    return @{ Tier=$tier; Mask=$mask; Words=$words }
+}
 function Check-Profile($Info) {
     # Check candidates, not the signed version floor. A newer compatible
     # release must be able to repair an old cache after a binary upgrade.
@@ -215,8 +268,14 @@ function Catalog([byte[]]$Data,[string]$Expected) {
     if ($lines.Length -gt 513) { throw 'Invalid graph node count' }
     $speed = 0
     $particleWords = $null
+    $quality = $null
     $header = $lines[0]
-    if ($header.StartsWith('BPK4:',[StringComparison]::Ordinal)) {
+    if ($header.StartsWith('BPQ1:',[StringComparison]::Ordinal)) {
+        $fields = $header.Split([char]':',6)
+        if (!$signatureDomain -or $fields.Length -notin 4,5) { throw 'Invalid BPQ1 game header' }
+        $quality = Quality-Words $fields
+        $header = 'BPK2:' + $fields[1] + ':' + $fields[2]
+    } elseif ($header.StartsWith('BPK4:',[StringComparison]::Ordinal)) {
         $fields = $header.Split([char]':',15)
         if (!$signatureDomain -or $fields.Length -ne 14 -or $fields[3] -cnotmatch '\A[1-4]\z') {
             throw 'Invalid BPK4 game header'
@@ -233,7 +292,7 @@ function Catalog([byte[]]$Data,[string]$Expected) {
         $percentage = [int]$Matches[1]
         if ($percentage -gt 10000) { throw 'Invalid BE4 rollout' }
         $assets = @(Graph-Assets $lines $Matches[2])
-        return @{ Rollout=$percentage; Assets=$assets; Raw=$Data; Graph=$true; Speed=$speed; ParticleWords=$particleWords }
+        return @{ Rollout=$percentage; Assets=$assets; Raw=$Data; Graph=$true; Speed=$speed; ParticleWords=$particleWords; Quality=$quality }
     }
     if ($AssetGroup) { throw 'Invalid catalog: AssetGroup requires BPK2' }
     if ($Data.Length -gt 8192 -or $lines.Length -notin 4,5 -or $lines[0] -cnotmatch '\ABPK1:(0|[1-9][0-9]{0,4})\z' -or
@@ -244,7 +303,7 @@ function Catalog([byte[]]$Data,[string]$Expected) {
         if ($fields.Length -ne 3 -or $fields[0] -cne "BE$($assetKinds[$line-1])") { throw 'Invalid catalog dependency' }
         Asset-Info '' $fields[0] $fields[1] $fields[2] $null
     }
-    return @{ Rollout=$percentage; Assets=$assets; Raw=$Data; Graph=$false; Speed=0; ParticleWords=$null }
+    return @{ Rollout=$percentage; Assets=$assets; Raw=$Data; Graph=$false; Speed=0; ParticleWords=$null; Quality=$null }
 }
 function Prune([array]$Keep) {
     # Only two catalogs can pin chunks: at most 2*(3 + 8650836 + 16777228 + 6291456) bytes.
@@ -299,10 +358,19 @@ function Pack([int]$Version, $Info) {
     if ($needed -gt $available) { throw 'Missing texture layer in bundle' }
     $sound = [byte[]]::new(0)
     if ($Info.Assets.Count -eq 4) { $sound = Assemble $Info.Assets[3] }
-    $offset = if ($null -eq $Info.ParticleWords) { 24 } else { 64 }
+    $quality = $Info.Quality
+    $offset = 24
+    if ($null -ne $Info.ParticleWords -or $null -ne $quality) { $offset += 40 }
+    if ($null -ne $quality) { $offset += 64 }
     $n = $offset + $mesh.Length + $texture.Length + $sound.Length
     $output = [byte[]]::new($n+32)
-    if ($offset -eq 64) {
+    if ($null -ne $quality) {
+        $ascii.GetBytes('BEP5').CopyTo($output,0)
+        if ($null -ne $Info.ParticleWords) { [Buffer]::BlockCopy($Info.ParticleWords,0,$output,24,40) }
+        [BitConverter]::GetBytes($quality.Tier).CopyTo($output,64)
+        [BitConverter]::GetBytes($quality.Mask).CopyTo($output,68)
+        [Buffer]::BlockCopy($quality.Words,0,$output,72,56)
+    } elseif ($null -ne $Info.ParticleWords) {
         $ascii.GetBytes('BEP4').CopyTo($output,0)
         [Buffer]::BlockCopy($Info.ParticleWords,0,$output,24,40)
     } elseif ($Info.Speed) {

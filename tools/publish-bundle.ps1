@@ -32,10 +32,11 @@ $night = $false
 if ($QualityOverrides -ne '') {
     if ($QualityTier -lt 0) { throw 'QualityOverrides requires QualityTier' }
     $ranges = @{
-        render_scale_percent=@(50,200); shadow_map_size=@(256,4096); shadow_cascades=@(1,4);
-        vsm_virtual_pages=@(1,65536); vsm_physical_pages=@(1,16384); gi_probes=@(0,16384);
-        gi_bounces=@(0,8); lod_error_percent=@(25,400); visibility_percent=@(25,200);
-        texture_mip_bias=@(0,4); particle_budget=@(0,1048576); post_quality=@(0,3); target_fps=@(15,240)
+        render_scale_percent=@(50,200); shadow_map_size=@(256,16384); shadow_cascades=@(1,4);
+        virtual_shadow_map=@(0,1); vsm_virtual_pages=@(0,65536); vsm_physical_pages=@(0,16384);
+        gi_probes=@(0,16384); gi_bounces=@(0,4); lod_error_percent=@(25,400);
+        visibility_percent=@(25,400); texture_mip_bias=@(0,4); particle_budget=@(0,1048576);
+        post_quality=@(0,3); target_fps=@(30,120)
     }
     $pairs = $QualityOverrides.Split(',')
     if ($pairs.Count -gt 8) { throw 'Too many quality overrides' }
@@ -47,7 +48,10 @@ if ($QualityOverrides -ne '') {
             $bits[1] -cnotmatch '\A(0|[1-9][0-9]*)\z' -or $bits[1].Length -gt 10) { throw "Invalid quality override: $pair" }
         $n = [int]$bits[1]
         $range = $ranges[$bits[0]]
-        if ($n -lt $range[0] -or $n -gt $range[1]) { throw "Quality override out of range: $pair" }
+        if ($n -lt $range[0] -or $n -gt $range[1] -or
+            ($bits[0] -ceq 'target_fps' -and $n -notin 30,60,120)) {
+            throw "Quality override out of range: $pair"
+        }
         $seen[$bits[0]] = $true
         $canonical += ("$($bits[0])=$n")
     }

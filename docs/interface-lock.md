@@ -1865,3 +1865,9 @@ pub fn LastError(s: Store) -> string
 - `src/editor/LabelCache.wang`：`LabelCache{keys:List<int64>,values:List<string>,hits:int64,misses:int64}`、`LabelCacheEmptyKey()->int64`、`LabelCacheNew(slots)->LabelCache`、`LabelCacheGet(cache,slot,key)->string`（命中返回缓存值，未命中返回 "" 并计数）、`LabelCachePut(cache,slot,key,value)->string`、`LabelCacheStats(cache)->string`。
 - `src/editor/InspectorEdit.wang`：`InspectorNumericSig(st,field)->int64`（1e-6 量化签名）、`InspectorTrimmedValueText(st,field)->string`。
 - `src/editor/Studio.wang`：`Studio.labels:LabelCache`（20 槽）；`src/editor/StudioView.wang` 绘制期仅按签名未命中时构造字符串。
+
+## 2026-12-25 原生 BE4 BPQ1 质量覆盖下发（BEP5）
+
+- `BPQ1:<rollout>:<defaultID>:<tier 0..3>[:<k=v,...>]` 的覆盖键与整数范围统一对齐 `src/render/PerformanceProfile.wang` `OverrideIssue`：14 个键（含 `virtual_shadow_map`），`shadow_map_size 256..16384`、`gi_bounces 0..4`、`visibility_percent 25..400`、`target_fps 30/60/120`；`tools/publish-bundle.ps1`、`web/bundle.mjs`、`tools/update-bundle.ps1` 共用该规范，最多 8 项覆盖。
+- 原生 `BEP5` 玩家包（由已签名 BPQ1 目录派生，沿用 BEP2/3/4 的 24 字节头与 SHA-256 尾）：偏移 24..63 为 10×int32 粒子发射器字（全零表示未携带粒子覆盖，保留既有发射器），64..67 为 `int32 tier 0..3`，68..71 为 `uint32 mask`（14 位），72..127 为 14×int32 按规范键序的生效值；载荷起始 128。BEP4 维持 64 字节头，BEP2/BEP3 不变。
+- Windows `tools/windows/emit-host.ps1` 校验 tier/mask/14 值范围与 VSM/fps 不变量，`data.id.qualitySettings()` 传给 `ProjectSession::installSettings`；`tools/test-bep5-native.ps1` 直接编译 `emit-host.ps1` 的真实 `BundleData::load` 块验收 BEP5 读回与损坏拒绝。iOS/Android 原生 BEP5 消费待接入。

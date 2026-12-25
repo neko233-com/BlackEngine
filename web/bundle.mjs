@@ -80,11 +80,11 @@ function particleSettings(fields,{sprites,hasParticles}) {
 
 // Matches src/render/PerformanceProfile.wang OverrideIssue bounds.
 const QUALITY_OVERRIDE_RANGES = {
-  render_scale_percent:[50,200], shadow_map_size:[256,4096], shadow_cascades:[1,4],
-  vsm_virtual_pages:[1,65536], vsm_physical_pages:[1,16384],
-  gi_probes:[0,16384], gi_bounces:[0,8], lod_error_percent:[25,400],
-  visibility_percent:[25,200], texture_mip_bias:[0,4],
-  particle_budget:[0,1048576], post_quality:[0,3], target_fps:[15,240],
+  render_scale_percent:[50,200], shadow_map_size:[256,16384], shadow_cascades:[1,4],
+  virtual_shadow_map:[0,1], vsm_virtual_pages:[0,65536], vsm_physical_pages:[0,16384],
+  gi_probes:[0,16384], gi_bounces:[0,4], lod_error_percent:[25,400],
+  visibility_percent:[25,400], texture_mip_bias:[0,4],
+  particle_budget:[0,1048576], post_quality:[0,3], target_fps:[30,120],
 };
 function qualityOverrides(field) {
   if (field.length>512) throw Error("invalid BPQ1 overrides");
@@ -96,7 +96,8 @@ function qualityOverrides(field) {
     if (!key || value === undefined || seen.has(key) || !QUALITY_OVERRIDE_RANGES[key]) throw Error("invalid BPQ1 override");
     if (!/^(0|[1-9][0-9]*)$/.test(value) || value.length>10) throw Error("invalid BPQ1 override value");
     const n = Number(value), range = QUALITY_OVERRIDE_RANGES[key];
-    if (n<range[0] || n>range[1]) throw Error("invalid BPQ1 override range");
+    if (n<range[0] || n>range[1] || (key==="target_fps" && ![30,60,120].includes(n)))
+      throw Error("invalid BPQ1 override range");
     seen.add(key); out.push([key,n]);
   }
   return out;

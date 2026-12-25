@@ -275,7 +275,7 @@ struct DetailMap {
     }
 };
 
-// Local BEP2/BEP3/BEP4 is derived from a signed catalog by the installed updater.
+// Local BEP2/BEP3/BEP4/BEP5 is derived from a signed catalog by the installed updater.
 // The unkeyed trailer guards against a torn or corrupt local copy, not forgery.
 struct BundleId {
     DWORD version{};
@@ -285,8 +285,13 @@ struct BundleId {
     BYTE resources[32]{};
     BYTE speed{};
     bool configured=false;
+    bool emitterConfigured=false;
     int32_t emitter[10]{};
-    const int32_t* settings() const { return configured ? emitter : nullptr; }
+    int32_t qualityTier=-1;
+    uint32_t qualityMask=0;
+    int32_t quality[14]{};
+    const int32_t* settings() const { return emitterConfigured ? emitter : nullptr; }
+    const int32_t* qualitySettings() const { return qualityTier>=0 ? quality : nullptr; }
 #endif
 };
 
@@ -309,11 +314,13 @@ struct BundleData {
             if (header[23]!=0) return false;
         }
 #ifdef BE_PROJECT_GAME
-        else if (!std::memcmp(header,"BEP3",4) || !std::memcmp(header,"BEP4",4)) {
-            id.configured=header[3]=='4';
+        else if (!std::memcmp(header,"BEP3",4) || !std::memcmp(header,"BEP4",4) || !std::memcmp(header,"BEP5",4)) {
+            id.configured=header[3]=='4' || header[3]=='5';
+            id.emitterConfigured=header[3]=='4';
             if (id.configured) offset+=sizeof(id.emitter);
+            if (header[3]=='5') offset+=64;
             id.speed=header[23];
-            if (id.speed<1 || id.speed>4) return false;
+            if (id.speed>4 || (header[3]!='5' && id.speed<1)) return false;
         }
 #endif
         else return false;
@@ -338,16 +345,33 @@ struct BundleData {
         // switching between BEP3 and BEP4 also reuses resident resources.
         if (id.configured) {
             std::memcpy(id.emitter,bytes.data()+24,sizeof(id.emitter));
+            if (header[3]=='5') {
+                for (int i=0;i<10;++i) if (id.emitter[i]) { id.emitterConfigured=true; break; }
+            }
 #ifndef BE_PARTICLES
             // Even a disabled override must be canonical. This build has
             // no emitter constructor to reject a corrupt cache for us.
             constexpr int32_t lo[]={0,0,1,1,1,1,-1000000,-1000000,-1000000,0};
             constexpr int32_t hi[]={0,1,2147483646,4096,3600,3600,1000000,1000000,1000000,16777215};
-            for (int i=0;i<10;++i) if (id.emitter[i]<lo[i] || id.emitter[i]>hi[i]) return false;
+            for (int i=0;i<10;++i) {
+                if (!id.emitterConfigured && header[3]=='5' && id.emitter[i]==0) continue;
+                if (id.emitter[i]<lo[i] || id.emitter[i]>hi[i]) return false;
+            }
 #endif
 #ifdef BE_PROJECT_SPRITES
-            if (id.emitter[1]!=1) return false;
+            if (id.emitterConfigured && id.emitter[1]!=1) return false;
 #endif
+            if (header[3]=='5') {
+                std::memcpy(&id.qualityTier,bytes.data()+64,4);
+                std::memcpy(&id.qualityMask,bytes.data()+68,4);
+                std::memcpy(id.quality,bytes.data()+72,sizeof(id.quality));
+                constexpr int32_t qlo[14]={50,256,1,0,0,0,0,0,25,25,0,0,0,30};
+                constexpr int32_t qhi[14]={200,16384,4,1,65536,16384,16384,4,400,400,4,1048576,3,120};
+                if (id.qualityTier<0 || id.qualityTier>3 || (id.qualityMask & ~0x3fffu)) return false;
+                for (int i=0;i<14;++i) if (id.quality[i]<qlo[i] || id.quality[i]>qhi[i]) return false;
+                if (id.quality[3] && (!id.quality[4] || !id.quality[5])) return false;
+                if (id.quality[13]!=30 && id.quality[13]!=60 && id.quality[13]!=120) return false;
+            }
         }
         bytes[23]=0;
         if (id.configured) std::memcpy(bytes.data()+offset-16,bytes.data()+8,16);
@@ -605,11 +629,14 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
         if (pack.active && generation.version==data.id.version) return true;
 #ifdef BE_PROJECT_GAME
         if (data.reuse) {
-            if (!project.installSettings(data.id.speed,data.id.settings())) return false;
+            if (!project.installSettings(data.id.speed,data.id.settings(),
+                    data.id.qualityTier,data.id.qualityMask,data.id.qualitySettings())) return false;
             generation=data.id;
             ++commits;
             playerJournal.record("bundle-reused",generation.version);
             if (probe) std::cerr<<"BE4 active="<<generation.version<<"\nBE4 reused speed="<<int(generation.speed)<<"\n";
+            if (probe && data.id.qualityTier>=0)
+                std::cerr<<"BE4 quality tier="<<int(data.id.qualityTier)<<" mask="<<data.id.qualityMask<<"\n";
             return true;
         }
 #endif
@@ -621,7 +648,8 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
 #ifdef BE_PROJECT_GAME
         // Apply settings on the render thread only after the last
         // fallible resource operation and before simulating the next tick.
-        if (ready) ready=project.installSettings(data.id.speed,data.id.settings());
+        if (ready) ready=project.installSettings(data.id.speed,data.id.settings(),
+            data.id.qualityTier,data.id.qualityMask,data.id.qualitySettings());
 #endif
         if (!ready) {
             restore();
