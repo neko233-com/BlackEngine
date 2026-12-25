@@ -177,7 +177,32 @@ public final class GraphTest {
         return chunks;
     }
 
+    private static void quality() throws Exception {
+        String red = "a".repeat(64), mesh = "b".repeat(64), tile = "c".repeat(64);
+        String rows = "\nA:r:BE1:3:" + red + "\nA:m:BE2:216:" + mesh
+                + "\nA:t:BE3:16:" + tile + "\nP:main:m,r,t";
+        String prefix = "BPQ1:10000:main:2:";
+        String sample = prefix + "gi_probes=128,render_scale_percent=80" + rows;
+        BundleStore.Catalog ok = new BundleStore.Catalog(sample.getBytes(US_ASCII), "", true);
+        int[] q = ok.quality();
+        require(q != null && q[0] == 2 && q[1] == 65 && q[2] == 80 && q[2 + 6] == 128
+                && q[2 + 13] == 60 && ok.speed == 0 && ok.emitter() == null, "BPQ1 quality words");
+        require(new BundleStore.Catalog("BPQ1:10000:main:3" .concat(rows).getBytes(US_ASCII), "", true)
+                .quality()[2 + 11] == 262144, "BPQ1 ultra preset");
+        reject(() -> new BundleStore.Catalog(sample.getBytes(US_ASCII), "", false));
+        for (String bad : new String[]{
+                "BPQ1:10000:main:9" + rows,
+                "BPQ1:10000:main:2:gi_probes=99999" + rows,
+                "BPQ1:10000:main:2:target_fps=45" + rows,
+                "BPQ1:10000:main:2:virtual_shadow_map=2" + rows,
+                "BPQ1:10000:main:2:gi_probes=1,gi_probes=2" + rows,
+                prefix + "extra=1" + rows }) {
+            reject(() -> new BundleStore.Catalog(bad.getBytes(US_ASCII), "", true));
+        }
+    }
+
     public static void main(String[] args) throws Exception {
+        quality();
         fixture = Path.of(args[0]);
         parent = Files.createDirectory(fixture.resolve("cache"));
         key = Base64.getEncoder().encodeToString(Files.readAllBytes(fixture.resolve("public.der")));

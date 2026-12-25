@@ -52,6 +52,9 @@ final class PlayerGame {
     }
 
     // Called only by the renderer, never by the download or UI thread.
+    // Live BPQ1 quality receipt: [tier, mask, 14 canonical values] or null.
+    int[] quality;
+
     void setSpeed(int speed) {
         if (!setSpeed(handle,speed)) throw new IllegalStateException("Wang BEGameSpeed failed");
         if (PlayerConfig.PARTICLES) this.speed = speed;

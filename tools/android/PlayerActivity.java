@@ -449,7 +449,8 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
         liveTexture = texture;
     }
 
-    private int activeSpeed, lastRateVersion = -1;
+    private int activeSpeed, activeQualityTier = -1, lastRateVersion = -1;
+    private int[] cachedQuality;
 
     private void applyBundle() {
         BundleStore owner = PlayerUpdate.store;
@@ -478,12 +479,17 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
             // One GL-thread transaction: no simulation steps while the new speed is provisional.
             if (game != null) {
                 game.setSpeed(next.catalog.speed);
+                int[] quality = next.catalog.quality();
+                if (quality != null) game.quality = quality;
                 applied = true;
             }
             committed = owner.commit(next);
         } catch (IOException | IllegalStateException error) {
             if (PlayerConfig.PARTICLES && staged != 0 && staged != game.emitter) ParticleBatch.destroy(staged);
-            if (applied) game.setSpeed(activeSpeed);
+            if (applied) {
+                game.setSpeed(activeSpeed);
+                game.quality = activeQualityTier < 0 ? null : cachedQuality;
+            }
             glBindTexture(GL_TEXTURE_2D_ARRAY, textureId);
             glBindBuffer(GL_ARRAY_BUFFER, vertexBuffer);
             if (texture != 0) glDeleteTextures(1, new int[]{texture}, 0);
@@ -511,6 +517,12 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
         activeVersion = next.index.version;
         PlayerLog.info(PlayerLog.Event.BUNDLE_ACTIVE,activeVersion);
         activeSpeed = next.catalog.speed;
+        activeQualityTier = next.catalog.qualityTier;
+        cachedQuality = next.catalog.quality();
+        if (cachedQuality != null) {
+            Log.i(TAG, "BE4 quality v" + activeVersion + " tier=" + activeQualityTier +
+                    " mask=" + cachedQuality[1] + " scale=" + cachedQuality[2] + " gi=" + cachedQuality[8]);
+        }
         if (game != null && PlayerConfig.DEVELOPMENT) {
             Log.i(TAG, "Wang tuning v" + activeVersion + " speed=" + activeSpeed + " " + game.state());
         }

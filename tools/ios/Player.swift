@@ -446,20 +446,26 @@ final class Renderer: NSObject, MTKViewDelegate {
         if press.state == .began { behavior.step(event: 2); sound.play(2) }
     }
     // Same main-actor turn as the mesh, tint, texture and audio swaps.
-    func installSettings(_ value: Int32, particles settings: [Int32]?, publish: () throws -> Void) throws {
+    private var activeQuality: (Int32, UInt32, [Int32])?
+    func installSettings(_ value: Int32, particles settings: [Int32]?,
+                         quality: (Int32, UInt32, [Int32])? = nil,
+                         publish: () throws -> Void) throws {
         guard let game else {
-            guard value == 0, settings == nil else { throw PlayerError.geometry }
+            guard value == 0, settings == nil, quality == nil else { throw PlayerError.geometry }
             try publish()
             return
         }
         let previous = activeSpeed
+        let previousQuality = activeQuality
         func commit() throws {
             // Speed is the only change to live gameplay. Revert it before
             // returning to the draw loop if the staged pointer cannot publish.
             if value != previous, BEGameSpeed(game.handle, value) != 1 { throw PlayerError.geometry }
+            activeQuality = quality
             do {
                 try publish()
             } catch {
+                activeQuality = previousQuality
                 if value != previous, BEGameSpeed(game.handle, previous) != 1 { throw PlayerError.geometry }
                 throw error
             }
@@ -472,6 +478,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         try commit()
 #endif
         activeSpeed = value
+        if let quality {
+            print("BE4 quality tier=\(quality.0) mask=\(quality.1) scale=\(quality.2[0]) gi=\(quality.2[6])")
+        }
     }
 
     private static func loadHD(_ gpu: MTLDevice) -> MTLTexture? {

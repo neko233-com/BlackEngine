@@ -65,14 +65,81 @@ final class BundleStore {
 
     static final class Catalog {
         final int rollout, speed;
+        final int qualityTier, qualityMask;
         final String group;
         final Asset rgb, mesh, texture, audio;
         // Optional BPK4 payload in the exact BEParticlesCandidate ABI order.
         private final int[] particles;
+        private final int[] qualityValues;
         private static final int[] MIN = {0,0,1,1,1,1,-1000000,-1000000,-1000000,0};
         private static final int[] MAX = {1,1,2147483646,4096,3600,3600,1000000,1000000,1000000,16777215};
+        private static final String[] QUALITY_KEYS = {
+            "render_scale_percent","shadow_map_size","shadow_cascades","virtual_shadow_map",
+            "vsm_virtual_pages","vsm_physical_pages","gi_probes","gi_bounces",
+            "lod_error_percent","visibility_percent","texture_mip_bias","particle_budget",
+            "post_quality","target_fps"
+        };
+        private static final int[] QUALITY_LO = {50,256,1,0,0,0,0,0,25,25,0,0,0,30};
+        private static final int[] QUALITY_HI = {200,16384,4,1,65536,16384,16384,4,400,400,4,1048576,3,120};
+        private static final int[][] QUALITY_PRESETS = {
+            {67,512,1,0,0,0,0,0,200,50,2,4096,0,30},
+            {75,1024,2,0,0,0,64,1,150,75,1,16384,1,60},
+            {100,2048,3,1,2048,512,256,2,100,100,0,65536,2,60},
+            {100,4096,4,1,8192,2048,1024,3,75,150,0,262144,3,120}
+        };
 
         int[] emitter() { return particles == null ? null : particles.clone(); }
+
+        // [tier, mask, 14 canonical quality words] or null when no BPQ1 channel.
+        int[] quality() {
+            if (qualityValues == null) return null;
+            int[] out = new int[16];
+            out[0] = qualityTier;
+            out[1] = qualityMask;
+            System.arraycopy(qualityValues,0,out,2,14);
+            return out;
+        }
+
+        private static int[] quality(String[] header) {
+            if (header.length < 4 || header.length > 5 || !header[3].matches("[0-3]")) {
+                throw new IllegalArgumentException("invalid BPQ1 header");
+            }
+            int tier = header[3].charAt(0) - '0';
+            int[] words = QUALITY_PRESETS[tier].clone();
+            int mask = 0;
+            if (header.length == 5) {
+                String field = header[4];
+                if (field.length() > 512) throw new IllegalArgumentException("invalid BPQ1 overrides");
+                String[] pairs = field.split(",", 9);
+                if (pairs.length > 8) throw new IllegalArgumentException("too many BPQ1 overrides");
+                boolean[] seen = new boolean[QUALITY_KEYS.length];
+                for (String pair : pairs) {
+                    String[] bits = pair.split("=", -1);
+                    if (bits.length != 2) throw new IllegalArgumentException("invalid BPQ1 override");
+                    int index = -1;
+                    for (int i = 0; i < QUALITY_KEYS.length; ++i) {
+                        if (QUALITY_KEYS[i].equals(bits[0])) { index = i; break; }
+                    }
+                    String token = bits[1];
+                    if (index < 0 || seen[index] || token.length() > 10 || !token.matches("0|[1-9][0-9]*")) {
+                        throw new IllegalArgumentException("invalid BPQ1 override");
+                    }
+                    int value = Integer.parseInt(token);
+                    if (value < QUALITY_LO[index] || value > QUALITY_HI[index]
+                            || (index == 13 && value != 30 && value != 60 && value != 120)) {
+                        throw new IllegalArgumentException("invalid BPQ1 override range");
+                    }
+                    seen[index] = true;
+                    mask |= 1 << index;
+                    words[index] = value;
+                }
+            }
+            if (words[3] == 1 && (words[4] < 1 || words[5] < 1)) {
+                throw new IllegalArgumentException("invalid BPQ1 VSM combination");
+            }
+            return new int[] {tier, mask, words[0], words[1], words[2], words[3], words[4], words[5],
+                words[6], words[7], words[8], words[9], words[10], words[11], words[12], words[13]};
+        }
 
         private static int[] emitter(String[] header, boolean sprites, boolean supported) {
             int[] values = new int[10];
@@ -112,13 +179,28 @@ final class BundleStore {
             }
             rollout = Integer.parseInt(header[1]);
             if (rollout > 10000) throw new IllegalArgumentException("rollout");
-            boolean emitter = header[0].equals("BPK4");
-            boolean tuned = emitter || header[0].equals("BPK3");
-            if (tuned && (!project || header.length != (emitter ? 14 : 4) || !header[3].matches("[1-4]"))) {
-                throw new IllegalArgumentException("invalid gameplay speed or scope");
+            boolean tuned = false;
+            if (header[0].equals("BPQ1")) {
+                if (!project) throw new IllegalArgumentException("invalid BPQ1 scope");
+                int[] resolved = quality(header);
+                qualityTier = resolved[0];
+                qualityMask = resolved[1];
+                qualityValues = Arrays.copyOfRange(resolved, 2, 16);
+                speed = 0;
+                particles = null;
+                header = new String[] {"BPK2", header[1], header[2]};
+            } else {
+                qualityTier = -1;
+                qualityMask = 0;
+                qualityValues = null;
+                boolean emitter = header[0].equals("BPK4");
+                tuned = emitter || header[0].equals("BPK3");
+                if (tuned && (!project || header.length != (emitter ? 14 : 4) || !header[3].matches("[1-4]"))) {
+                    throw new IllegalArgumentException("invalid gameplay speed or scope");
+                }
+                speed = tuned ? header[3].charAt(0) - '0' : 0;
+                particles = emitter ? emitter(header, sprites, particleModule) : null;
             }
-            speed = tuned ? header[3].charAt(0) - '0' : 0;
-            particles = emitter ? emitter(header, sprites, particleModule) : null;
             if (header[0].equals("BPK1")) {
                 if (bytes.length > LEGACY || header.length != 2 || !selector.isEmpty()
                         || (lines.length != 4 && lines.length != 5)) throw new IllegalArgumentException("legacy catalog");

@@ -47,6 +47,7 @@ extension Feed {
         let rollout: Int
         let speed: Int32
         let particles: [Int32]?
+        let quality: (Int32, UInt32, [Int32])?
         let assets: [Asset]
         var pins: Set<String> { Set(assets.flatMap { $0.hashes }) }
 
@@ -77,25 +78,72 @@ extension Feed {
             return values
         }
 
+        // BPQ1 quality tier + bounded overrides in canonical key order.
+        private static func parseQuality(_ fields: [String]) throws -> (Int32, UInt32, [Int32]) {
+            let keys = ["render_scale_percent","shadow_map_size","shadow_cascades","virtual_shadow_map",
+                        "vsm_virtual_pages","vsm_physical_pages","gi_probes","gi_bounces",
+                        "lod_error_percent","visibility_percent","texture_mip_bias","particle_budget",
+                        "post_quality","target_fps"]
+            let lo: [Int32] = [50,256,1,0,0,0,0,0,25,25,0,0,0,30]
+            let hi: [Int32] = [200,16384,4,1,65536,16384,16384,4,400,400,4,1048576,3,120]
+            let presets: [[Int32]] = [
+                [67,512,1,0,0,0,0,0,200,50,2,4096,0,30],
+                [75,1024,2,0,0,0,64,1,150,75,1,16384,1,60],
+                [100,2048,3,1,2048,512,256,2,100,100,0,65536,2,60],
+                [100,4096,4,1,8192,2048,1024,3,75,150,0,262144,3,120]
+            ]
+            guard fields.count == 4 || fields.count == 5,
+                  let tier = Int32(fields[3]), (0...3).contains(tier), String(tier) == fields[3]
+            else { throw PlayerError.signature }
+            var words = presets[Int(tier)]
+            var mask: UInt32 = 0
+            if fields.count == 5 {
+                let field = fields[4]
+                guard field.utf8.count <= 512 else { throw PlayerError.signature }
+                let pairs = field.components(separatedBy: ",")
+                guard pairs.count <= 8 else { throw PlayerError.signature }
+                var seen = Set<String>()
+                for pair in pairs {
+                    let bits = pair.components(separatedBy: "=")
+                    guard bits.count == 2, let index = keys.firstIndex(of: bits[0]), !seen.contains(bits[0]),
+                          bits[1].utf8.count <= 10, let value = Int32(bits[1]), String(value) == bits[1],
+                          value >= lo[index], value <= hi[index]
+                    else { throw PlayerError.signature }
+                    if index == 13 && value != 30 && value != 60 && value != 120 { throw PlayerError.signature }
+                    seen.insert(bits[0])
+                    mask |= 1 << index
+                    words[index] = value
+                }
+            }
+            guard words[3] == 0 || (words[4] >= 1 && words[5] >= 1) else { throw PlayerError.signature }
+            return (tier, mask, words)
+        }
+
         // Flatten each package once. References must point backwards, so even
         // a graph of nested diamonds only visits each edge once.
-        private static func resolve(_ lines: [String], _ selector: String) throws -> (Int, [Asset], Int32, [Int32]?) {
+        private static func resolve(_ lines: [String], _ selector: String) throws -> (Int, [Asset], Int32, [Int32]?, (Int32, UInt32, [Int32])?) {
             guard (2...513).contains(lines.count) else { throw PlayerError.signature }
             let fields = lines[0].components(separatedBy: ":")
-            let speed: Int32
-            let particles: [Int32]?
+            let quality: (Int32, UInt32, [Int32])?
             let hasSettings = fields[0] == "BPK4"
-            if fields[0] == "BPK3" || hasSettings {
-                guard !SceneBuild.applicationID.isEmpty, BEGameEnabled() == 1, fields.count == (hasSettings ? 14 : 4),
-                      let n = Int32(fields[3]), (1...4).contains(n), String(n) == fields[3]
+            var speed: Int32 = 0
+            var particles: [Int32]? = nil
+            if fields[0] == "BPQ1" {
+                guard !SceneBuild.applicationID.isEmpty, BEGameEnabled() == 1
                 else { throw PlayerError.signature }
-                speed = n
-                if hasSettings { particles = try parseParticles(fields.dropFirst(4)) }
-                else { particles = nil }
+                quality = try parseQuality(fields)
             } else {
-                guard fields[0] == "BPK2", fields.count == 3 else { throw PlayerError.signature }
-                speed = 0
-                particles = nil
+                quality = nil
+                if fields[0] == "BPK3" || hasSettings {
+                    guard !SceneBuild.applicationID.isEmpty, BEGameEnabled() == 1,
+                          fields.count == (hasSettings ? 14 : 4),
+                          let n = Int32(fields[3]), (1...4).contains(n), String(n) == fields[3]
+                    else { throw PlayerError.signature }
+                    speed = n
+                    if hasSettings { particles = try parseParticles(fields.dropFirst(4)) }
+                } else {
+                    guard fields[0] == "BPK2", fields.count == 3 else { throw PlayerError.signature }
+                }
             }
             guard validID(fields[2]),
                   let rollout = Int(fields[1]), (0...10000).contains(rollout), String(rollout) == fields[1]
@@ -145,8 +193,8 @@ extension Feed {
                 }
             }
             let primary = try complete(fields[2])
-            if selector.isEmpty { return (rollout, primary, speed, particles) }
-            return (rollout, try complete(selector), speed, particles)
+            if selector.isEmpty { return (rollout, primary, speed, particles, quality) }
+            return (rollout, try complete(selector), speed, particles, quality)
         }
 
         init(_ entry: Release, _ key: P256.Signing.PublicKey, _ selector: String) throws {
@@ -157,12 +205,14 @@ extension Feed {
             let lines = text.components(separatedBy: "\n")
             self.entry = entry
             self.header = header
-            if lines[0].hasPrefix("BPK2:") || lines[0].hasPrefix("BPK3:") || lines[0].hasPrefix("BPK4:") {
+            if lines[0].hasPrefix("BPK2:") || lines[0].hasPrefix("BPK3:") || lines[0].hasPrefix("BPK4:")
+                || lines[0].hasPrefix("BPQ1:") {
                 let resolved = try Self.resolve(lines, selector)
                 rollout = resolved.0
                 assets = resolved.1
                 speed = resolved.2
                 particles = resolved.3
+                quality = resolved.4
                 return
             }
             guard selector.isEmpty, entry.payload.count <= 8192,
@@ -172,6 +222,7 @@ extension Feed {
             rollout = bucket
             speed = 0
             particles = nil
+            quality = nil
             var list = try [Asset(lines[1], .tint), Asset(lines[2], .scene), Asset(lines[3], .texture)]
             if lines.count == 5 { list.append(try Asset(lines[4], .audio)) }
             assets = list
@@ -269,10 +320,11 @@ extension Feed {
             let install = actions
             let speed = catalog.speed
             let settings = catalog.particles
+            let quality = catalog.quality
             let accepted = pointer
             try await MainActor.run {
                 try Task.checkCancellation()
-                try renderer.installSettings(speed, particles: settings) {
+                try renderer.installSettings(speed, particles: settings, quality: quality) {
                     if let staged, Darwin.rename(staged.path, accepted.path) != 0 {
                         throw PlayerError.transport
                     }
