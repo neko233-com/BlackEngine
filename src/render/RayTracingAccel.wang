@@ -1,0 +1,182 @@
+// Deterministic Q16 fixed-point BVH acceleration structure and temporal GI
+// denoiser core for ray-traced probes. Pure Wang: stable centroid split, no
+// wall clock or random source; GPU backends upload the same node/index layout.
+@Version("1")
+
+let Q16: int64 = 65536;
+let MAX_TRIS: int64 = 4096;
+let MAX_NODES: int64 = 8192;
+
+pub class RtTri {
+    ax: int64; ay: int64; az: int64;
+    bx: int64; by: int64; bz: int64;
+    cx: int64; cy: int64; cz: int64;
+    r: int64; g: int64; b: int64; // thousandths
+}
+
+pub class RtNode {
+    min_x: int64; min_y: int64; min_z: int64;
+    max_x: int64; max_y: int64; max_z: int64;
+    left: int32; right: int32;
+    first_tri: int32; count: int32;
+}
+
+pub class RtAccel {
+    ok: bool;
+    error: string;
+    triangles: int32;
+    nodes: List<RtNode>;
+    indices: List<int32>;
+    depth: int32;
+
+    fn triMin(t: RtTri, axis: int32) -> int64 {
+        if (axis == 0) { return Math.Imin(Math.Imin(t.ax, t.bx), t.cx); }
+        if (axis == 1) { return Math.Imin(Math.Imin(t.ay, t.by), t.cy); }
+        return Math.Imin(Math.Imin(t.az, t.bz), t.cz);
+    }
+
+    fn triMax(t: RtTri, axis: int32) -> int64 {
+        if (axis == 0) { return Math.Imax(Math.Imax(t.ax, t.bx), t.cx); }
+        if (axis == 1) { return Math.Imax(Math.Imax(t.ay, t.by), t.cy); }
+        return Math.Imax(Math.Imax(t.az, t.bz), t.cz);
+    }
+
+    fn buildNode(tris: List<RtTri>, first: int32, count: int32,
+                 depth: int32, max_depth: int32) -> int32 {
+        let selfIdx = self.nodes.Len();
+        var minX: int64 = 9223372036854775807; var minY: int64 = minX; var minZ: int64 = minX;
+        var maxX: int64 = -9223372036854775807 - 1; var maxY: int64 = maxX; var maxZ: int64 = maxX;
+        var i: int32 = first;
+        while (i < first + count) {
+            let t = tris.Get(self.indices.Get(i));
+            minX = Math.Imin(minX, self.triMin(t, 0)); maxX = Math.Imax(maxX, self.triMax(t, 0));
+            minY = Math.Imin(minY, self.triMin(t, 1)); maxY = Math.Imax(maxY, self.triMax(t, 1));
+            minZ = Math.Imin(minZ, self.triMin(t, 2)); maxZ = Math.Imax(maxZ, self.triMax(t, 2));
+            i += 1;
+        }
+        self.nodes.Push(new RtNode { min_x: minX, min_y: minY, min_z: minZ,
+            max_x: maxX, max_y: maxY, max_z: maxZ, left: -1, right: -1,
+            first_tri: first, count: count });
+        if (count <= 2 || depth >= max_depth || self.nodes.Len() >= (MAX_NODES as int32) - 2) {
+            return selfIdx;
+        }
+        let spanX = maxX - minX; let spanY = maxY - minY; let spanZ = maxZ - minZ;
+        var axis: int32 = 0;
+        if (spanY > spanX && spanY >= spanZ) { axis = 1; }
+        else if (spanZ > spanX && spanZ > spanY) { axis = 2; }
+        let firstTri = tris.Get(self.indices.Get(first));
+        let mid = (self.triMin(firstTri, axis) + self.triMax(firstTri, axis)) / 2;
+        var lo = first; var hi = first + count - 1;
+        while (lo <= hi) {
+            let c = self.triMin(tris.Get(self.indices.Get(lo)), axis) +
+                    self.triMax(tris.Get(self.indices.Get(lo)), axis);
+            if (c <= mid * 2) { lo += 1; }
+            else {
+                let tmp = self.indices.Get(lo);
+                self.indices.Set(lo, self.indices.Get(hi));
+                self.indices.Set(hi, tmp);
+                hi -= 1;
+            }
+        }
+        if (lo == first || lo == first + count) { return selfIdx; }
+        let left = self.buildNode(tris, first, lo - first, depth + 1, max_depth);
+        let right = self.buildNode(tris, lo, first + count - lo, depth + 1, max_depth);
+        let parent = new RtNode { min_x: minX, min_y: minY, min_z: minZ,
+            max_x: maxX, max_y: maxY, max_z: maxZ, left: left, right: right,
+            first_tri: first, count: 0 };
+        self.nodes.Set(selfIdx, parent);
+        return selfIdx;
+    }
+
+    pub fn Build(tris: List<RtTri>, max_depth: int32) -> bool {
+        self.nodes = List.New();
+        self.indices = List.New();
+        if (tris.Len() < 1 || tris.Len() > (MAX_TRIS as int32)) {
+            self.ok = false; self.error = "triangle count out of range"; return false;
+        }
+        var i: int32 = 0;
+        while (i < tris.Len()) { self.indices.Push(i); i += 1; }
+        var depth = max_depth;
+        if (depth < 1) { depth = 1; }
+        if (depth > 24) { depth = 24; }
+        self.depth = depth;
+        self.triangles = tris.Len() as int32;
+        self.buildNode(tris, 0, tris.Len() as int32, 0, depth);
+        self.ok = true;
+        self.error = "";
+        return true;
+    }
+}
+
+pub fn AccelNew() -> RtAccel {
+    return new RtAccel { ok: false, error: "", triangles: 0,
+        nodes: List.New(), indices: List.New(), depth: 0 };
+}
+
+// Q16 ray-AABB slab test, conservative for positive and negative directions.
+pub fn RayHitsNode(node: RtNode, ox: int64, oy: int64, oz: int64,
+                   dx: int64, dy: int64, dz: int64, max_t: int64) -> bool {
+    var tmin: int64 = 0;
+    var tmax: int64 = max_t;
+    let lo: List<int64> = List.New();
+    let hi: List<int64> = List.New();
+    let o: List<int64> = List.New();
+    let d: List<int64> = List.New();
+    lo.Push(node.min_x); lo.Push(node.min_y); lo.Push(node.min_z);
+    hi.Push(node.max_x); hi.Push(node.max_y); hi.Push(node.max_z);
+    o.Push(ox); o.Push(oy); o.Push(oz);
+    d.Push(dx); d.Push(dy); d.Push(dz);
+    var axis: int32 = 0;
+    while (axis < 3) {
+        let dir = d.Get(axis);
+        if (dir == 0) {
+            let orig = o.Get(axis);
+            if (orig < lo.Get(axis) || orig > hi.Get(axis)) { return false; }
+        } else {
+            var t0 = (lo.Get(axis) - o.Get(axis)) * Q16 / dir;
+            var t1 = (hi.Get(axis) - o.Get(axis)) * Q16 / dir;
+            if (t0 > t1) { let tmp = t0; t0 = t1; t1 = tmp; }
+            tmin = Math.Imax(tmin, t0);
+            tmax = Math.Imin(tmax, t1);
+            if (tmin > tmax) { return false; }
+        }
+        axis += 1;
+    }
+    return true;
+}
+
+pub class DenoiseState {
+    ok: bool;
+    error: string;
+    probes: int32;
+    history: List<int64>; // Q16 packed RGB triplets, length probes * 3
+    frames: int32;
+
+    pub fn Step(current: List<int64>, alpha_q16: int64) -> bool {
+        if (!self.ok || current.Len() != self.probes * 3 || alpha_q16 < 0 || alpha_q16 > Q16) {
+            self.ok = false; self.error = "invalid temporal GI input"; return false;
+        }
+        var a = alpha_q16;
+        if (self.frames == 0) { a = Q16; } // first frame adopts full radiance
+        var i: int32 = 0;
+        while (i < self.probes * 3) {
+            let prev = self.history.Get(i);
+            let next = current.Get(i);
+            let lo = Math.Imin(prev, next) - Q16 / 4;
+            let hi = Math.Imax(prev, next) + Q16 / 4;
+            let clamped = Math.Imax(lo, Math.Imin(hi, next));
+            self.history.Set(i, prev + (clamped - prev) * a / Q16);
+            i += 1;
+        }
+        self.frames += 1;
+        return true;
+    }
+}
+
+pub fn DenoiseNew(probes: int32) -> DenoiseState {
+    let n = Math.Imax(1, probes);
+    let hist: List<int64> = List.New();
+    var i: int32 = 0;
+    while (i < n * 3) { hist.Push(0); i += 1; }
+    return new DenoiseState { ok: true, error: "", probes: n as int32, history: hist, frames: 0 };
+}

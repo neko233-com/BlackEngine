@@ -115,7 +115,7 @@ async function start() {
     const {createWebGL2} = await import("./webgl2.mjs");
     gl = await createWebGL2(canvas,sprites,fail,volume);
   }
-  let vsm = null, vsmFrame = 0, vsmBox = null, computeGi = null;
+  let vsm = null, vsmFrame = 0, vsmBox = null, computeGi = null, giDenoise = null;
   const useVsm = vsmOn && !gl && !sprites;
   const [scene, code, config, baseTexture, baseAudio] = await Promise.all([
     initialScene(),
@@ -131,12 +131,34 @@ async function start() {
     const len = Math.hypot(sun[0], sun[1], sun[2]);
     const dir = len > 0.0001 ? [sun[0] / len, sun[1] / len, sun[2] / len] : undefined;
     vsm = await createVirtualShadowMap3D(device, format, dir ? lightBasisOf(dir) : undefined);
-    const {fetchShader, createComputeGi} = await import("./lumen_gi.mjs");
-    computeGi = await createComputeGi(device, await fetchShader("./lumen_gi.wgsl"), {
-      vertices, grid: qualityName === "ultra" ? [12, 6, 12] : [8, 4, 8], rays: 16,
-      boundsMin: [-2.5, -1.0, -2.5], boundsMax: [2.5, 2.5, 2.5],
+    const {createRtAccel} = await import("./rt_accel.mjs");
+    const probes = qualityName === "ultra" ? 864 : 256;
+    computeGi = await createRtAccel(device, vertices, {
+      probes, rays: 16, boundsMin: [-2.5, -1.0, -2.5], boundsMax: [2.5, 2.5, 2.5],
+      sun: dir || [0.35, 0.9, 0.25],
     });
-    canvas.dataset.giProbes = String(computeGi.probeCount);
+    const probeMod = device.createShaderModule({code: await asset("rt_probe.wgsl").then(r => r.text())});
+    const denoiseMod = device.createShaderModule({code: await asset("temporal_gi.wgsl").then(r => r.text())});
+    const rtPipeline = await device.createComputePipelineAsync({layout:"auto", compute:{module:probeMod, entryPoint:"main"}});
+    const giDenoisePipeline = await device.createComputePipelineAsync({layout:"auto", compute:{module:denoiseMod, entryPoint:"main"}});
+    const giCurrent = device.createBuffer({size:probes*32, usage:GPUBufferUsage.STORAGE});
+    const giHistory = device.createBuffer({size:probes*32, usage:GPUBufferUsage.STORAGE});
+    const giTParams = device.createBuffer({size:16, usage:GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
+    const rtBind = device.createBindGroup({layout:rtPipeline.getBindGroupLayout(0), entries:[
+      {binding:0, resource:{buffer:computeGi.paramsBuffer}},
+      {binding:1, resource:{buffer:computeGi.nodeBuffer}},
+      {binding:2, resource:{buffer:computeGi.indexBuffer}},
+      {binding:3, resource:{buffer:computeGi.triBuffer}},
+      {binding:4, resource:{buffer:giCurrent}},
+    ]});
+    const denoiseBind = device.createBindGroup({layout:giDenoisePipeline.getBindGroupLayout(0), entries:[
+      {binding:0, resource:{buffer:giTParams}},
+      {binding:1, resource:{buffer:giCurrent}},
+      {binding:2, resource:{buffer:giHistory}},
+    ]});
+    giDenoise = {rtPipeline, giDenoisePipeline, rtBind, denoiseBind, giTParams, giHistory, giCurrent, probes};
+    canvas.dataset.giProbes = String(probes);
+    canvas.dataset.giBvhNodes = String(computeGi.bvh.nodes.length);
   }
   const embedded = decodeTexture(new Uint8Array(baseTexture));
   checkEmbedded(maxLayer, embedded, config);
@@ -301,7 +323,7 @@ async function start() {
                  {binding: 4, resource: vsm.atlasView},
                  {binding: 5, resource: {buffer: vsm.pageTableBuffer}},
                  {binding: 6, resource: {buffer: computeGi.paramsBuffer}},
-                 {binding: 7, resource: {buffer: computeGi.probeBuffer}},
+                 {binding: 7, resource: {buffer: giDenoise ? giDenoise.giHistory : computeGi.probeBuffer}},
                ] : [])]),
         ]});
         return {texture, group};
@@ -418,11 +440,21 @@ async function start() {
       } else {
         device.queue.writeBuffer(ubo, 0, uniforms, 0, sprites ? 2 : uniforms.length);
         const encoder = device.createCommandEncoder();
-        if (computeGi && (canvas.dataset.giFrame === undefined || (ticks && Number(canvas.dataset.giFrame) % 30 === 0))) {
-          computeGi.updateSun(uniforms.subarray(3, 6));
-          const giStats = computeGi.dispatch(encoder);
+        if (computeGi && giDenoise && (canvas.dataset.giFrame === undefined || (ticks && Number(canvas.dataset.giFrame) % 30 === 0))) {
+          const sun = uniforms.subarray(3, 6);
+          const len = Math.hypot(sun[0], sun[1], sun[2]);
+          const sunDir = len > 0.0001 ? [sun[0]/len, sun[1]/len, sun[2]/len] : [0.35, 0.9, 0.25];
+          device.queue.writeBuffer(computeGi.paramsBuffer, 0, computeGi.pack(sunDir));
+          device.queue.writeBuffer(giDenoise.giTParams, 0,
+            new Uint32Array([giDenoise.probes, canvas.dataset.giFrame === undefined ? 65536 : 16384, 0, 0]));
+          const rp = encoder.beginComputePass();
+          rp.setPipeline(giDenoise.rtPipeline); rp.setBindGroup(0, giDenoise.rtBind);
+          rp.dispatchWorkgroups(Math.ceil(giDenoise.probes / 64)); rp.end();
+          const dp = encoder.beginComputePass();
+          dp.setPipeline(giDenoise.giDenoisePipeline); dp.setBindGroup(0, giDenoise.denoiseBind);
+          dp.dispatchWorkgroups(Math.ceil(giDenoise.probes / 64)); dp.end();
           canvas.dataset.giFrame = String((Number(canvas.dataset.giFrame) || 0) + 1);
-          canvas.dataset.giTriangles = String(giStats.triangles);
+          canvas.dataset.giTriangles = String(computeGi.bvh.triangles);
         }
         if (vsm && (!sprites && !paused || canvas.dataset.vsmDirty === undefined)) {
           const stats = vsm.renderDepth(encoder, {

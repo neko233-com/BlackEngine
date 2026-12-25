@@ -150,12 +150,12 @@ if ($Bundle -or $UpdateUrl -or $PublicKey) {
     } | ConvertTo-Json -Compress
 }
 
-$hostFiles = @('index.html', 'player.mjs', 'graphics.mjs', 'virtual_shadow_map_3d.mjs', 'player_vsm.wgsl', 'lumen_gi.mjs', 'lumen_gi.wgsl', 'visibility_buffer.mjs', 'visibility_buffer.wgsl', 'virtual-geometry-cull-mask.wgsl', 'live_clusters.mjs', 'webgl2.mjs', 'geometry.mjs', 'behavior.mjs', 'audio.mjs', 'updates.mjs', 'bundle.mjs', 'assetbundle.mjs', 'asset_cache.mjs', 'texture_runtime.mjs', 'scene-worker.mjs', 'player.wgsl', 'virtual-geometry.wgsl', 'virtual_geometry.mjs')
+$hostFiles = @('index.html', 'player.mjs', 'graphics.mjs', 'virtual_shadow_map_3d.mjs', 'player_vsm.wgsl', 'rt_accel.mjs', 'rt_probe.wgsl', 'temporal_gi.wgsl', 'visibility_buffer.mjs', 'visibility_buffer.wgsl', 'virtual-geometry-cull-mask.wgsl', 'live_clusters.mjs', 'webgl2.mjs', 'geometry.mjs', 'behavior.mjs', 'audio.mjs', 'updates.mjs', 'bundle.mjs', 'assetbundle.mjs', 'asset_cache.mjs', 'texture_runtime.mjs', 'scene-worker.mjs', 'player.wgsl', 'virtual-geometry.wgsl', 'virtual_geometry.mjs')
 $standard = @('bundle.json','wang_wasm.wasm','wang.pack.json')
 $common = $hostFiles + @('app-icon.png','updates.json','base.betex','base.beaudio')
 $gameFiles = @('game.mjs','gameplay.mjs','gameplay.wasm')
 $moduleNames = @('modules.json','gameplay.pack.json','gameplay.wanglib')
-$known = $common + $standard + $gameFiles + @('base.bemesh','main.bemesh','sprites.wgsl','particles.mjs','post.mjs','virtual-geometry.wgsl','virtual-geometry.json','virtual-geometry.bin','virtual_shadow_map_3d.mjs','player_vsm.wgsl','lumen_gi.mjs','lumen_gi.wgsl','visibility_buffer.mjs','visibility_buffer.wgsl','virtual-geometry-cull-mask.wgsl', 'live_clusters.mjs')
+$known = $common + $standard + $gameFiles + @('base.bemesh','main.bemesh','sprites.wgsl','particles.mjs','post.mjs','virtual-geometry.wgsl','virtual-geometry.json','virtual-geometry.bin','virtual_shadow_map_3d.mjs','player_vsm.wgsl','rt_accel.mjs','rt_probe.wgsl','temporal_gi.wgsl','visibility_buffer.mjs','visibility_buffer.wgsl','virtual-geometry-cull-mask.wgsl', 'live_clusters.mjs')
 if ($ModuleDirectory) { $known+=$moduleNames }
 if ($Sprites) {
     $hostFiles = @($hostFiles -ne 'player.wgsl') + 'sprites.wgsl'
