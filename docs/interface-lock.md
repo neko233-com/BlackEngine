@@ -1859,3 +1859,9 @@ pub fn LastError(s: Store) -> string
 
 - `src/render/QualityRegistry.wang`：`CustomTier{name,settings}`、`QualityRegistry`（`Register(name,base_tier,overrides)->bool`、`Resolve(name,fallback)->QualitySettings`、`Has/Count/NamesText`），上限 8 个命名档位；`BenchmarkGpuScore(frame_us:List<int64>,budget_us:int64)->int64`；`DeviceCaps{max_texture_size,max_color_attachments,max_compute_workgroups,storage_mb,webgpu,metal,vulkan,d3d12}` + `CapabilityTier(caps,device)->int64`。
 - `src/Player.wang`：`PlayerSetQualityNamed(surface,reg,name,fallback)->AdjustResult`；`src/editor/Editor.wang`：`EditorSetQualityNamed(st,reg,name,fallback)->bool`。
+
+## 2026-12-25 Editor 绘制期标签缓存
+
+- `src/editor/LabelCache.wang`：`LabelCache{keys:List<int64>,values:List<string>,hits:int64,misses:int64}`、`LabelCacheEmptyKey()->int64`、`LabelCacheNew(slots)->LabelCache`、`LabelCacheGet(cache,slot,key)->string`（命中返回缓存值，未命中返回 "" 并计数）、`LabelCachePut(cache,slot,key,value)->string`、`LabelCacheStats(cache)->string`。
+- `src/editor/InspectorEdit.wang`：`InspectorNumericSig(st,field)->int64`（1e-6 量化签名）、`InspectorTrimmedValueText(st,field)->string`。
+- `src/editor/Studio.wang`：`Studio.labels:LabelCache`（20 槽）；`src/editor/StudioView.wang` 绘制期仅按签名未命中时构造字符串。

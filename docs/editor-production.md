@@ -60,7 +60,7 @@ try {
 
 [原生整窗测量](../editor/docs/editor-bench.md)使用 RTX 2080 SUPER、1920×1080、demo3d gameplay 的 47 个节点。从打开工程到首次绘制 843.426 ms，不含进程启动与编译。预热 20 帧后 100 次固定重绘，tick 和 draw 合计 p50 为 16.404 ms，p95 为 19.006 ms，p99 为 19.978 ms。没有输入分派、900 ms 定期检查或玩家运行。驱动等待可能计入绘制，不能据此承诺稳定 60 FPS。
 
-**工作集增长已有归因，尚未修复。** WGL 样本从 277.77 增至 443.91 MiB，句柄保持 364；录制后端从 121.50 增至 174.71 MiB（+53.21 MB / 100 帧，约 545 KB/帧，句柄 183 不变）。2026-12-18 用临时探针按阶段拆分：Tick 约 13 KB/帧；Draw 约 515 KB/帧，其中游戏视口约 75、场景视口再加约 110、停靠面板与层级约 230、Inspector 约 100 KB/帧，随每帧命中区与动态字符串数量近似线性。微探针证实 Wang AOT 下丢弃的字符串拼接不回收（`"node"+ToString(i)` 丢弃 20000 次增长约 4.46 MB，约 223 B/个；压入 List 再 Clear 每次约 295 B），与 wang 文档记录的 WangStr 尚无引用计数/arena 一致。编辑器的命中区 id（`"node"+n.id` 等）与数值标签每帧新建字符串，因此增长持续。修复方向：AOT WangStr 回收，或编辑器缓存每帧命中区/标签字符串并去掉绘制期 ToString。仍需验证多次打开关闭工程与真实 WGL 长跑。
+**工作集增长已有归因；StudioView 绘制期字符串分配已消除，真实 WGL 长跑复测未完成。** WGL 样本从 277.77 增至 443.91 MiB，句柄保持 364；录制后端从 121.50 增至 174.71 MiB（+53.21 MB / 100 帧，约 545 KB/帧，句柄 183 不变）。2026-12-18 用临时探针按阶段拆分：Tick 约 13 KB/帧；Draw 约 515 KB/帧，其中游戏视口约 75、场景视口再加约 110、停靠面板与层级约 230、Inspector 约 100 KB/帧，随每帧命中区与动态字符串数量近似线性。微探针证实 Wang AOT 下丢弃的字符串拼接不回收（`"node"+ToString(i)` 丢弃 20000 次增长约 4.46 MB，约 223 B/个；压入 List 再 Clear 每次约 295 B），与 wang 文档记录的 WangStr 尚无引用计数/arena 一致。2026-12-25 落地 `src/editor/LabelCache.wang`（槽位 + 整数签名缓存）与 `InspectorNumericSig`/`InspectorTrimmedValueText`，`StudioView` 的 12 个 Inspector 字段、实体行、三角面数、缩放状态行和 XYZ/RGB 轴标签不再在绘制期构造新字符串；`tests/EditorLabelCache.test.wang` 2/2 VM+native（含首帧 key=0 哨兵冲突回归），Kiri Windows PE32+ Wine 1920×1080 `view.Draw` 连绘 10 帧得 `slots=20 hits=135 misses=15`（首帧 15 次构造，后续 9 帧 0 次）。停靠面板与层级绘制残余动态字符串、真实 WGL 长跑工作集曲线与多次打开关闭工程仍未复验。
 
 ## 对标范围
 
