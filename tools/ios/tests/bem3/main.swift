@@ -14,6 +14,18 @@ try validateSceneValues(b)
 print("a",a.triangles,a.behavior,"b",b.triangles,b.behavior)
 check(a.behavior && b.behavior, "behavior marker")
 check(a.values == b.values, "BE2/BEM3 parity")
+check(a.behavior && a.values[21] == -16777216.0, "behavior marker")
+check(Int(a.values[22]) == 27 && Int(a.values[23]) == 10, "behavior key/initial")
+var maxLayer = 0
+var i = a.behavior ? 120 : 21
+while i < a.values.count {
+    let code = a.values[i + 10]
+    let surface = code > 515 ? code.truncatingRemainder(dividingBy: 1024) : code
+    if code != 0 && code != 1 && (surface < 256 || surface > 515) { fatalError("FAIL: material code") }
+    if surface > 1 { maxLayer = max(maxLayer, (Int(surface) - 256) / 4) }
+    i += 33
+}
+check(maxLayer <= 64, "material layer")
 
 // Synthetic 65537-triangle chunked BEM3 with behavior marker.
 let triangles = 65537, prefix = 120, chunks = 2, first = 65536
