@@ -9,7 +9,7 @@
 | BEM3 32 位/分块场景 + 纯 Wang 解码 | `src/core/SceneFormat.wang`、`src/tools/ConvertBem3.wang` | `tools/test-scene-format.ps1` 3/3 VM+native+web，65537 三角形 |
 | 四档性能 + 子系统桥接 | `src/render/PerformanceProfile.wang`、`QualityBridge.wang`、`Player.wang`、`Editor.wang` | `tools/test-shader-graph.ps1` 14/14，PlayerQuality/EditorQuality 2/2 VM+native |
 | 3D VSM clipmap / 缓存脏页重绘 / 掩码 | `src/render/VirtualShadowMap.wang`、`web/virtual_shadow_map_3d.mjs`、`web/player.mjs` | `web/virtual_shadow_map_3d.test.mjs` 2/2，正式包 `vsmResident=4`，硬件阴影读回 |
-| ShaderGraph 编译 + 布局 + CPU 预览 + PBR + 交互 GUI + 实时 GPU 预览 | `packages/BlackEngine-ShaderGraph` | 14/14 VM+native，Chrome WebGPU GUI 编辑/拖拽/PBR 读回，Kiri Wine 帧哈希一致 |
+| ShaderGraph 编译 + 布局 + CPU 预览 + PBR + 交互 GUI + 实时 GPU 预览 + Editor 面板 | `packages/BlackEngine-ShaderGraph`、`src/editor/ShaderGraphPanel.wang`、`src/editor/Editor.wang` | 14/14 + EditorShaderGraph 1/1 VM+native，Chrome WebGPU GUI 编辑/拖拽/PBR 读回，Kiri Wine 帧哈希一致 |
 | VirtualGeometry 层级/流式/烘焙/剔除 + 可见性缓冲 + tile 掩码反馈 + 实时簇 | `src/graphics/VirtualGeometry*.wang`、`web/virtual_geometry.mjs`、`web/visibility_buffer.mjs`、`web/live_clusters.mjs` | `web/virtual_geometry.test.mjs` 8/8，硬件 `occupiedTiles=13, nonBackgroundPixels=189` |
 | WebGPU compute 光追 GI 探针 | `web/lumen_gi.wgsl/.mjs`、`web/player_vsm.wgsl` | `web/verify-lumen-gi.mjs` 256 探针 ×16 光线 ×32 三角形非零读回 |
 | 签名 BE4 `BPQ1` 实时档位热更 | `tools/publish-bundle.ps1`、`web/bundle.mjs`、`web/updates.mjs`、`web/player.mjs` | `tools/test-live-quality-channel.ps1` ok |
@@ -23,7 +23,7 @@
 - **M1 格式与工具链（已收敛）**：BEM3、wang-bundle/1、`pack-web.ps1`、Kiri Windows 模拟、严格所有权。
 - **M2 WebGPU 生产渲染（已收敛）**：VSM + compute GI + 可见性缓冲 + 掩码反馈 + 实时簇 + PBR G-buffer + `-Game` wang-embed ABI。
 - **M3 原生宿主 BEM3 与图形后端（代码收敛，SDK/真机待验）**：Java/Swift/Windows C++ 宿主已落 BEM3 解码并四端一致；`NativeGpuKernels.wang` 统一发射 MSL/GLSL450/HLSL6 的 VSM/可见性缓冲/计算 GI 内核；待 Xcode `metal`/DXC/Vulkan SDK 编译与硬件读回，硬件 RT BLAS/TLAS 与时域 GI 去噪仍未实现。
-- **M4 编辑器生产化（进行中）**：ShaderGraph GUI 接入 Engine Editor 面板（工程纹理绑定、3D 材质视口、保存/热重载）；工作集增长与压测。
+- **M4 编辑器生产化（面板已接线，其余待验）**：`src/editor/ShaderGraphPanel.wang` 与 `EditorOpenShaderGraph/EditorShaderGraph*` 已将 GUI/PBR/预览接入 Engine Editor 面板并过 VM/native/Kiri Windows；工程纹理绑定、3D 材质视口、保存/热重载、工作集增长与压测仍未完成。
 - **M5 小游戏与移动端（代码收敛，真机待验）**：`tools/mini-game.ps1` 已迁至 wang-embed ABI（BE-GAME/1 + BE-SPRITES/1），WeChat iOS `metal→webgpu→webgl2` / Android `webgpu→webgl2` / Douyin `webgpu` 策略接入运行时，direct Metal 桥适配已实现；待微信 iOS/Android 与抖音真机读回、BE4 签名热更各端验收。
 - **M6 正式验收（待设备）**：Windows 真机 D3D12/WGL、macOS Metal、iOS/Android/微信真机、性能预算与帧稳定性；仅实测平台记账，未测写「未验证」。
 
