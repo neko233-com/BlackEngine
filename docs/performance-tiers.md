@@ -101,4 +101,4 @@ Assert(r.ok);
 
 ### 原生 BE4 质量覆盖下发（BEP5）
 
-`tools/publish-bundle.ps1` 签发的 `BPQ1` 目录现在可由 `tools/update-bundle.ps1` 解析并派生 `BEP5` 原生包：`tools/test-live-quality-channel.ps1` 验证 `BPQ1` → `BEP5`（`tier=2, mask=65, render_scale_percent=80, gi_probes=128`）离线复现与 5 例非法签名目录拒绝；`tools/test-bep5-native.ps1` 编译 `tools/windows/emit-host.ps1` 的真实 `BundleData::load` 读回同一包并拒绝越界值。覆盖键范围与 `PerformanceProfile.OverrideIssue` 已统一。iOS/Android 原生播放器的 BEP5 消费、四档渲染质量全链路与真机读回仍未验证。
+`tools/publish-bundle.ps1` 签发的 `BPQ1` 目录现在可由 `tools/update-bundle.ps1` 解析并派生 `BEP5` 原生包：`tools/test-live-quality-channel.ps1` 验证 `BPQ1` → `BEP5`（`tier=2, mask=65, render_scale_percent=80, gi_probes=128`）离线复现与 5 例非法签名目录拒绝；`tools/test-bep5-native.ps1` 编译 `tools/windows/emit-host.ps1` 的真实 `BundleData::load` 读回同一包并拒绝越界值。覆盖键范围与 `PerformanceProfile.OverrideIssue` 已统一。Android `BundleStore.Catalog`/`PlayerActivity` 与 iOS `BundleFeed.Catalog`/`Player.installSettings` 已接入同一 BPQ1 目录解析与质量回执：`GraphTest` 216 例负向 + BPQ1 正反例、Android 全量 Java 编译、iOS iOS18-simulator Swift 类型检查通过；原生渲染管线的四档质量缩放、模拟器/真机逐帧读回仍未验证。
