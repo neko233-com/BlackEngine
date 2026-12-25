@@ -10,9 +10,8 @@
 
 ## 3. Verification
 
-- [x] 3.1 `tools/test-simulator-acceptance.ps1`: `{"ok":true,"metal":"Apple metal version 32023.928","mslCompiled":3,"metallibBytes":15367,"glslSpirvValidated":3,"hlsl6DxilCompiled":2,"iosSimulator":"swift-bem3-ok fixtures=32 big=65537","androidEmulator":"cpp-bem3-ok fixtures=32 big=65537"}`.
+- [x] 3.1 `tools/test-simulator-acceptance.ps1`: `{"ok":true,"metal":"Apple metal version 32023.928","mslCompiled":3,"metallibBytes":15367,"glslSpirvValidated":3,"hlsl6DxilCompiled":3,"iosSimulator":"swift-bem3-ok fixtures=32 big=65537","androidEmulator":"cpp-bem3-ok fixtures=32 big=65537"}`; DXC `-spirv` also produces 3/3 valid SPIR-V.
 
 ## 4. External
 
-- [ ] 4.1 Official Windows DXC verification of `visibility_resolve_hlsl6` (`Texture2D.Load` crashes locally built arm64 DXC).
 - [ ] 4.2 WeChat DevTools CLI login + WeChat iOS/Android simulator preview, real-device Metal/WebGPU acceptance, Windows D3D12/WGL device acceptance.

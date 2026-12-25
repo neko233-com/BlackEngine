@@ -7,7 +7,7 @@ The engine SHALL emit MSL, GLSL 450 and HLSL 6 kernels that compile with Xcode `
 #### Scenario: macOS SDK compile gate
 
 - **WHEN** `tools/test-simulator-acceptance.ps1` runs
-- **THEN** 3/3 MSL kernels compile and link into a `.metallib`, 3/3 GLSL 450 kernels produce valid SPIR-V, and 2/3 HLSL 6 kernels produce DXIL with the `Texture2D.Load` local-DXC limitation recorded
+- **THEN** 3/3 MSL kernels compile and link into a `.metallib`, 3/3 GLSL 450 kernels produce valid SPIR-V, and 3/3 HLSL 6 kernels produce DXIL and valid SPIR-V
 
 ### Requirement: BEM3 decoders execute in iOS and Android simulators
 

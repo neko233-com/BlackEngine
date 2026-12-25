@@ -6,4 +6,4 @@ Simulator acceptance compiles the production Swift BEM3 decoder for `arm64-apple
 
 ## Risks / Trade-offs
 
-Local arm64 DXC build crashes on `Texture2D.Load` DXIL emission, leaving 1 of 3 HLSL kernels unverified in DXIL though syntactically valid HLSL 6. WeChat DevTools CLI requires an interactive login session (`cli islogin` cannot attach to port 9420), so automated WeChat simulator preview remains user-dependent.
+HLSL `float4 : SV_Position` (instead of `uint2`) fixes both DXIL and DXC SPIR-V `FragCoord` validation for `visibility_resolve`; all 3 HLSL kernels emit DXIL and valid SPIR-V. WeChat DevTools CLI requires an interactive login session (`cli islogin` cannot attach to port 9420), so automated WeChat simulator preview remains user-dependent.

@@ -1,0 +1,129 @@
+// Named custom quality tiers, deterministic host benchmark input and capability
+// probing. Pure Wang: bounded integer settings, no wall clock or random source.
+import "PerformanceProfile.wang" as perf;
+@Version("1")
+
+let MAX_CUSTOM_TIERS: int32 = 8;
+
+pub class CustomTier {
+    name: string;
+    settings: perf.QualitySettings;
+}
+
+pub class QualityRegistry {
+    entries: List<CustomTier>;
+    error: string;
+
+    pub fn Register(name: string, base_tier: int64, overrides: perf.Overrides) -> bool {
+        self.error = "";
+        if (name == "" || name.Len() > 32 || name.Trim() != name) {
+            self.error = "invalid tier name"; return false;
+        }
+        var i: int32 = 0;
+        while (i < self.entries.Len()) {
+            if (self.entries.Get(i).name == name) {
+                self.entries.Set(i, new CustomTier { name: name,
+                    settings: perf.Resolve(base_tier, overrides).settings });
+                return true;
+            }
+            i += 1;
+        }
+        if (self.entries.Len() >= MAX_CUSTOM_TIERS) { self.error = "tier registry full"; return false; }
+        let resolved = perf.Resolve(base_tier, overrides);
+        if (!resolved.ok) { self.error = resolved.error; return false; }
+        self.entries.Push(new CustomTier { name: name, settings: resolved.settings });
+        return true;
+    }
+
+    pub fn Resolve(name: string, fallback_tier: int64) -> perf.QualitySettings {
+        var i: int32 = 0;
+        while (i < self.entries.Len()) {
+            let row = self.entries.Get(i);
+            if (row.name == name) {
+                let q = row.settings;
+                return new perf.QualitySettings { tier: q.tier, render_scale_percent: q.render_scale_percent,
+                    shadow_map_size: q.shadow_map_size, shadow_cascades: q.shadow_cascades,
+                    virtual_shadow_map: q.virtual_shadow_map, vsm_virtual_pages: q.vsm_virtual_pages,
+                    vsm_physical_pages: q.vsm_physical_pages, gi_probes: q.gi_probes, gi_bounces: q.gi_bounces,
+                    lod_error_percent: q.lod_error_percent, visibility_percent: q.visibility_percent,
+                    texture_mip_bias: q.texture_mip_bias, particle_budget: q.particle_budget,
+                    post_quality: q.post_quality, target_fps: q.target_fps };
+            }
+            i += 1;
+        }
+        return perf.Preset(fallback_tier);
+    }
+
+    pub fn Has(name: string) -> bool {
+        var i: int32 = 0;
+        while (i < self.entries.Len()) {
+            if (self.entries.Get(i).name == name) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    pub fn Count() -> int32 { return self.entries.Len(); }
+
+    pub fn NamesText() -> string {
+        var text = "";
+        var i: int32 = 0;
+        while (i < self.entries.Len()) {
+            if (i > 0) { text = text + ","; }
+            text = text + self.entries.Get(i).name;
+            i += 1;
+        }
+        return text;
+    }
+}
+
+pub fn RegistryNew() -> QualityRegistry {
+    return new QualityRegistry { entries: List.New(), error: "" };
+}
+
+// Deterministic benchmark input: converts sorted frame durations in microseconds
+// into a 0..1000 GPU score for DeviceInfo.gpu_score. No wall clock is read.
+pub fn BenchmarkGpuScore(frame_us: List<int64>, budget_us: int64) -> int64 {
+    if (frame_us.Len() < 1 || budget_us < 100 || budget_us > 1000000) { return 0; }
+    let sorted: List<int64> = List.New();
+    var i: int32 = 0;
+    while (i < frame_us.Len()) {
+        let v = frame_us.Get(i);
+        if (v < 1 || v > 1000000) { return 0; }
+        var at = sorted.Len();
+        sorted.Push(v);
+        while (at > 0 && sorted.Get(at - 1) > v) {
+            sorted.Set(at, sorted.Get(at - 1));
+            at -= 1;
+        }
+        sorted.Set(at, v);
+        i += 1;
+    }
+    let median = sorted.Get(sorted.Len() / 2);
+    var score = (budget_us * 1000) / median;
+    if (score < 0) { score = 0; }
+    if (score > 1000) { score = 1000; }
+    return score;
+}
+
+pub class DeviceCaps {
+    max_texture_size: int64;
+    max_color_attachments: int64;
+    max_compute_workgroups: int64;
+    storage_mb: int64;
+    webgpu: bool;
+    metal: bool;
+    vulkan: bool;
+    d3d12: bool;
+}
+
+// Capability gate before recommending a tier: VSM/GI/visibility buffer require
+// WebGPU or a native compute backend plus adequate storage and attachments.
+pub fn CapabilityTier(caps: DeviceCaps, device: perf.DeviceInfo) -> int64 {
+    let compute = caps.webgpu || caps.metal || caps.vulkan || caps.d3d12;
+    if (!compute || caps.max_texture_size < 4096 || caps.storage_mb < 64) { return 0; }
+    var tier = perf.Recommend(device);
+    if (caps.max_color_attachments < 4 && tier > 1) { tier = 1; }
+    if (caps.max_compute_workgroups < 65536 && tier > 2) { tier = 2; }
+    return tier;
+}

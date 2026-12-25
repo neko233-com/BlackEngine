@@ -10,10 +10,11 @@ try {
     if (!(Test-Path -LiteralPath $dev -PathType Container)) { throw 'Xcode.app not found' }
     $env:DEVELOPER_DIR = $dev
     $out = 'build/native-kernels'
+    if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
     $null = & "$root/../wang/target/release/wang" run src/tools/NativeGpuKernelTool.wang -- $out 2>&1
     $metal = xcrun -sdk macosx metal --version 2>&1 | Select-Object -First 1
     $msl = 0
-    foreach ($f in Get-ChildItem -LiteralPath $out -Filter '*_msl.metal') {
+    foreach ($f in @(Get-ChildItem -LiteralPath $out -Filter '*_msl.*' | Where-Object { $_.Extension -eq '.metal' })) {
         $air = [IO.Path]::ChangeExtension($f.FullName, '.air')
         $err = & xcrun -sdk macosx metal -c $f.FullName -o $air 2>&1
         if ($LASTEXITCODE -ne 0) { throw "MSL compile failed $($f.Name): $($err -join ' ')" }
@@ -25,7 +26,7 @@ try {
     if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $lib -PathType Leaf)) { throw 'metallib link failed' }
 
     $spv = 0
-    foreach ($f in Get-ChildItem -LiteralPath $out -Filter '*_glsl450.*') {
+    foreach ($f in @(Get-ChildItem -LiteralPath $out -Filter '*_glsl450.*' | Where-Object { $_.Extension -in '.frag','.comp' })) {
         $stage = if ($f.Name -like 'compute_gi*') { 'comp' } else { 'frag' }
         $spvFile = [IO.Path]::ChangeExtension($f.FullName, '.spv')
         $err = & glslangValidator -S $stage -V $f.FullName -o $spvFile 2>&1
@@ -38,13 +39,19 @@ try {
     $dxc = Join-Path ([IO.Path]::GetTempPath()) 'opencode/dxc-build/bin/dxc'
     $dxil = 0
     if (Test-Path -LiteralPath $dxc -PathType Leaf) {
-        foreach ($f in Get-ChildItem -LiteralPath $out -Filter '*_hlsl6.*') {
+        foreach ($f in @(Get-ChildItem -LiteralPath $out -Filter '*_hlsl6.*' | Where-Object { $_.Extension -in '.hlsl','.comp' })) {
             $stage = 'ps_6_6'; $entry = 'be_vsm_sample'
             if ($f.Name -like 'compute_gi*') { $stage = 'cs_6_6'; $entry = 'be_gi_probe' }
             elseif ($f.Name -like 'visibility_resolve*') { $entry = 'be_vb_resolve' }
             $dst = [IO.Path]::ChangeExtension($f.FullName, '.dxil')
             $err = & $dxc -T $stage -E $entry $f.FullName -Fo $dst 2>&1
-            if ($LASTEXITCODE -eq 0) { $dxil++ }
+            if ($LASTEXITCODE -ne 0) { throw "HLSL DXIL failed $($f.Name): $($err -join ' ')" }
+            $spvFromHlsl = [IO.Path]::ChangeExtension($f.FullName, '.dxc.spv')
+            $err = & $dxc -T $stage -E $entry -spirv $f.FullName -Fo $spvFromHlsl 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "HLSL SPIR-V failed $($f.Name): $($err -join ' ')" }
+            $err = & spirv-val $spvFromHlsl 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "HLSL SPIR-V validation failed $($f.Name): $($err -join ' ')" }
+            $dxil++
         }
     }
 

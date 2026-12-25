@@ -78,6 +78,16 @@ Assert(r.ok);
 
 验证：`tests/QualityBridge.test.wang` VM/native 各 1/1；`tests/EditorQuality.test.wang` VM/native 各 1/1；`src/render/QualityBridge.wang`、`src/editor/Editor.wang` 严格所有权均通过。
 
+## 自定义档位、基准输入与能力探测
+
+`src/render/QualityRegistry.wang` 提供三项纯 Wang 确定性能力：
+
+- `BenchmarkGpuScore(frame_us, budget_us)`：对帧耗时样本取中位数并映射到 0..1000 `DeviceInfo.gpu_score`，无墙钟、无随机源。
+- `DeviceCaps` + `CapabilityTier(caps, device)`：按后端（WebGPU/Metal/Vulkan/D3D12）、最大纹理、MRT 附件数、计算 workgroup 与存储预算限制推荐档位。
+- `QualityRegistry.Register/Resolve/Has/Count/NamesText`：最多 8 个命名自定义档位，基于 0..3 预设 + `perf.Overrides` 事务校验；`PlayerSetQualityNamed` / `EditorSetQualityNamed` 接入运行时与编辑器。
+
+验证：`tests/QualityRegistry.test.wang` 2/2 VM+native，`tests/PlayerQuality.test.wang` / `tests/EditorQuality.test.wang` 3/3 VM+native，Kiri Windows PE32+ Wine `kiri-quality-registry-ok`。
+
 ## 已验证
 
 - `tests/PerformanceProfile.test.wang`：VM 4/4，native 4/4；覆盖四档名称/标签、单调预设、设备评分边界与 4K 降档、覆盖项拒绝与事务回滚、非法设置校验。

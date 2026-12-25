@@ -1853,3 +1853,9 @@ pub fn LastError(s: Store) -> string
 - `EditorState.vfx_studio: vfxstudio.VfxStudioPanel`；新增 `EditorVfxOpen`、`EditorVfxOpenText`、`EditorVfxOpenState`、`EditorVfxError`、`EditorVfxFileName`、`EditorVfxDocument`、`EditorVfxLayerCount`、`EditorVfxTextures`、`EditorVfxSelectLayer`、`EditorVfxAddLayer`、`EditorVfxDeleteLayer`、`EditorVfxEditField`、`EditorVfxSetTexture`、`EditorVfxSetFilter`、`EditorVfxSelectTextureAt`、`EditorVfxUndo`、`EditorVfxPreview`、`EditorVfxDraw`、`EditorVfxRuntimeBoundary`、`EditorVfxSave`、`EditorVfxLoad`、`EditorVfxBakeToProject`。
 - **blackengine.vfx-textures/1**（`editor/vfx-assets/catalog.json`）：96 张纯 Editor 内置程序化 RGBA 贴图（12 家族 × 8 变体）与 12 份预设，路径始终在 `editor/vfx-assets/`，不进 Player 运行时包；`studio.BakeForProject` 导出到工程时烘焙为 `assets/vfx/textures/<id>.png` 并要求 `RuntimeBoundary(doc)` 为真。
 - **blackengine.plugin-tags/1**（`tools/plugin-tags.csv` + 每插件 `tags.csv`）：CSV 自打标签与主索引，AI 分组包含 `BlackEngine-VfxStudio`、`BlackEngine-PixelStudio`、`BlackEngine-AudioStudio`、`BlackEngine-DCC-Blender`、`BlackEngine-MCP-Tripo`、`BlackEngine-MCP-Suno`、`vbuilder`。
+
+
+## 2026-12-25 命名档位、基准输入与能力探测
+
+- `src/render/QualityRegistry.wang`：`CustomTier{name,settings}`、`QualityRegistry`（`Register(name,base_tier,overrides)->bool`、`Resolve(name,fallback)->QualitySettings`、`Has/Count/NamesText`），上限 8 个命名档位；`BenchmarkGpuScore(frame_us:List<int64>,budget_us:int64)->int64`；`DeviceCaps{max_texture_size,max_color_attachments,max_compute_workgroups,storage_mb,webgpu,metal,vulkan,d3d12}` + `CapabilityTier(caps,device)->int64`。
+- `src/Player.wang`：`PlayerSetQualityNamed(surface,reg,name,fallback)->AdjustResult`；`src/editor/Editor.wang`：`EditorSetQualityNamed(st,reg,name,fallback)->bool`。

@@ -16,4 +16,4 @@ Native GPU kernels were only emitted/hash-tested and native BEM3 loaders lacked 
 
 ## Impact
 
-HLSL `visibility_resolve` uses `Texture2D.Load` on r32uint; the locally built arm64 DXC crashes in its `Load` DXIL lowering (2/3 DXIL compiled). Official Windows DXC and WeChat DevTools login remain external.
+All 9 kernels compile on target compilers (3/3 MSL, 3/3 GLSL/SPIR-V, 3/3 HLSL/DXIL + DXC SPIR-V). WeChat DevTools login and real-device acceptances remain external.
