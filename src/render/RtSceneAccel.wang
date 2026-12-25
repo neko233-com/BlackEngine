@@ -1,0 +1,416 @@
+// Two-level BLAS/TLAS acceleration in deterministic Q16 fixed point.
+// BLAS: one per-mesh BVH from RayTracingAccel.wang (RtAccel).
+// TLAS: BVH over transformed instance bounds; traversal descends TLAS then
+// the selected instance's BLAS. No wall clock, no random source, no globals.
+// Hardware driver status is reported honestly: without a bound native
+// BLAS/TLAS driver, requesting "hardware" fails explicitly instead of
+// silently running the software BVH.
+import "RayTracingAccel.wang" as rt;
+@Version("1")
+
+let Q16: int64 = 65536;
+let COORD_LIMIT: int64 = 8388607; // +/-128 Q16 units; bounds int64 intermediates
+let MAX_INSTANCES: int64 = 1024;
+let MAX_TLAS_NODES: int64 = 2048;
+
+pub class RtTransform {
+    tx: int64; ty: int64; tz: int64; // Q16 world translation
+    scale_q16: int64;               // Q16 uniform scale, 1..65536*16
+    cos_q16: int64;                 // Q16 yaw cosine, -65536..65536
+    sin_q16: int64;                 // Q16 yaw sine, -65536..65536
+}
+
+pub class RtInstance {
+    blas: int32;                    // index into the BLAS list
+    xform: RtTransform;
+    mask: int32;                    // non-zero visibility mask
+}
+
+pub class RtCaps {
+    backend: string;
+    hardware_extension: bool;       // host advertises an RT extension
+    hardware_rt: bool;              // native BLAS/TLAS driver bound in this build
+    driver_status: string;
+    max_instances: int32;
+    max_blas_triangles: int32;
+    max_depth: int32;
+}
+
+pub class RtHit {
+    hit: bool;
+    distance_q16: int64;
+    instance: int32;
+    triangle: int32;
+    rgb: int64;                     // packed 0xRRGGBB thousandths
+}
+
+pub class RtTlasNode {
+    min_x: int64; min_y: int64; min_z: int64;
+    max_x: int64; max_y: int64; max_z: int64;
+    left: int32; right: int32;
+    first: int32; count: int32;
+}
+
+pub class RtSceneAccel {
+    ok: bool;
+    error: string;
+    mode: string;                   // "bvh2" (software two-level BVH)
+    fallback_reason: string;
+    blases: List<rt.RtAccel>;
+    instances: List<RtInstance>;
+    nodes: List<RtTlasNode>;
+    order: List<int32>;
+    depth: int32;
+
+    fn worldPoint(x: int64, y: int64, z: int64, t: RtTransform) -> List<int64> {
+        let rx = (t.cos_q16 * x + t.sin_q16 * z) / Q16;
+        let rz = (-t.sin_q16 * x + t.cos_q16 * z) / Q16;
+        let sx = rx * t.scale_q16 / Q16;
+        let sy = y * t.scale_q16 / Q16;
+        let sz = rz * t.scale_q16 / Q16;
+        let out: List<int64> = List.New();
+        out.Push(t.tx + sx);
+        out.Push(t.ty + sy);
+        out.Push(t.tz + sz);
+        return out;
+    }
+
+    fn instanceBounds(blas: rt.RtAccel, t: RtTransform) -> RtTlasNode {
+        let root = blas.nodes.Get(0);
+        var minX: int64 = 9223372036854775807; var minY: int64 = minX; var minZ: int64 = minX;
+        var maxX: int64 = -9223372036854775807 - 1; var maxY: int64 = maxX; var maxZ: int64 = maxX;
+        var c: int32 = 0;
+        while (c < 8) {
+            var x: int64 = root.min_x;
+            var y: int64 = root.min_y;
+            var z: int64 = root.min_z;
+            if ((c % 2) != 0) { x = root.max_x; }
+            if ((c % 4) >= 2) { y = root.max_y; }
+            if (c >= 4) { z = root.max_z; }
+            let p = self.worldPoint(x, y, z, t);
+            minX = Math.Imin(minX, p.Get(0)); maxX = Math.Imax(maxX, p.Get(0));
+            minY = Math.Imin(minY, p.Get(1)); maxY = Math.Imax(maxY, p.Get(1));
+            minZ = Math.Imin(minZ, p.Get(2)); maxZ = Math.Imax(maxZ, p.Get(2));
+            c += 1;
+        }
+        return new RtTlasNode { min_x: minX, min_y: minY, min_z: minZ,
+            max_x: maxX, max_y: maxY, max_z: maxZ, left: -1, right: -1, first: 0, count: 0 };
+    }
+
+    fn buildNode(bounds: List<RtTlasNode>, first: int32, count: int32,
+                 depth: int32, max_depth: int32) -> int32 {
+        let selfIdx = self.nodes.Len();
+        var minX: int64 = 9223372036854775807; var minY: int64 = minX; var minZ: int64 = minX;
+        var maxX: int64 = -9223372036854775807 - 1; var maxY: int64 = maxX; var maxZ: int64 = maxX;
+        var i: int32 = first;
+        while (i < first + count) {
+            let b = bounds.Get(self.order.Get(i));
+            minX = Math.Imin(minX, b.min_x); maxX = Math.Imax(maxX, b.max_x);
+            minY = Math.Imin(minY, b.min_y); maxY = Math.Imax(maxY, b.max_y);
+            minZ = Math.Imin(minZ, b.min_z); maxZ = Math.Imax(maxZ, b.max_z);
+            i += 1;
+        }
+        self.nodes.Push(new RtTlasNode { min_x: minX, min_y: minY, min_z: minZ,
+            max_x: maxX, max_y: maxY, max_z: maxZ, left: -1, right: -1,
+            first: first, count: count });
+        if (count <= 2 || depth >= max_depth || self.nodes.Len() >= (MAX_TLAS_NODES as int32) - 2) {
+            return selfIdx;
+        }
+        let spanX = maxX - minX; let spanY = maxY - minY; let spanZ = maxZ - minZ;
+        var axis: int32 = 0;
+        if (spanY > spanX && spanY >= spanZ) { axis = 1; }
+        else if (spanZ > spanX && spanZ > spanY) { axis = 2; }
+        var minC: int64 = 9223372036854775807;
+        var maxC: int64 = -9223372036854775807 - 1;
+        i = first;
+        while (i < first + count) {
+            let b = bounds.Get(self.order.Get(i));
+            var lo: int64 = b.min_x; var hi: int64 = b.max_x;
+            if (axis == 1) { lo = b.min_y; hi = b.max_y; }
+            else if (axis == 2) { lo = b.min_z; hi = b.max_z; }
+            minC = Math.Imin(minC, lo + hi);
+            maxC = Math.Imax(maxC, lo + hi);
+            i += 1;
+        }
+        let mid = (minC + maxC) / 2;
+        var lo = first; var hi = first + count - 1;
+        while (lo <= hi) {
+            let b = bounds.Get(self.order.Get(lo));
+            var c: int64 = b.min_x + b.max_x;
+            if (axis == 1) { c = b.min_y + b.max_y; }
+            else if (axis == 2) { c = b.min_z + b.max_z; }
+            if (c <= mid) { lo += 1; }
+            else {
+                let tmp = self.order.Get(lo);
+                self.order.Set(lo, self.order.Get(hi));
+                self.order.Set(hi, tmp);
+                hi -= 1;
+            }
+        }
+        if (lo == first || lo == first + count) { return selfIdx; }
+        let left = self.buildNode(bounds, first, lo - first, depth + 1, max_depth);
+        let right = self.buildNode(bounds, lo, first + count - lo, depth + 1, max_depth);
+        let parent = new RtTlasNode { min_x: minX, min_y: minY, min_z: minZ,
+            max_x: maxX, max_y: maxY, max_z: maxZ, left: left, right: right,
+            first: first, count: 0 };
+        self.nodes.Set(selfIdx, parent);
+        return selfIdx;
+    }
+
+    pub fn Build(blases: List<rt.RtAccel>, instances: List<RtInstance>,
+                 caps: RtCaps, requested: string, max_depth: int32) -> bool {
+        self.blases = List.New();
+        self.instances = List.New();
+        self.nodes = List.New();
+        self.order = List.New();
+        var bi: int32 = 0;
+        while (bi < blases.Len()) { self.blases.Push(rt.CopyAccel(blases.Get(bi))); bi += 1; }
+        bi = 0;
+        while (bi < instances.Len()) {
+            let inst = instances.Get(bi);
+            let t = inst.xform;
+            let copy = new RtTransform { tx: t.tx, ty: t.ty, tz: t.tz,
+                scale_q16: t.scale_q16, cos_q16: t.cos_q16, sin_q16: t.sin_q16 };
+            self.instances.Push(new RtInstance { blas: inst.blas, xform: copy, mask: inst.mask });
+            bi += 1;
+        }
+        self.ok = false;
+        self.error = "";
+        self.fallback_reason = "";
+        let mode = SelectRtMode(caps, requested);
+        if (!mode.ok) { self.error = mode.error; return false; }
+        self.mode = mode.mode;
+        self.fallback_reason = mode.fallback_reason;
+        if (instances.Len() < 1 || instances.Len() > (caps.max_instances as int32) ||
+            instances.Len() > (MAX_INSTANCES as int32)) {
+            self.error = "instance count out of range"; return false;
+        }
+        var depth = max_depth;
+        if (depth < 1) { depth = 1; }
+        if (depth > caps.max_depth) { depth = caps.max_depth; }
+        if (depth > 12) { depth = 12; }
+        self.depth = depth;
+        var bounds: List<RtTlasNode> = List.New();
+        var i: int32 = 0;
+        while (i < instances.Len()) {
+            let inst = instances.Get(i);
+            let t = inst.xform;
+            if (inst.blas < 0 || inst.blas >= blases.Len() || inst.mask == 0 ||
+                t.scale_q16 < 1024 || t.scale_q16 > Q16 * 16 ||
+                Math.Iabs(t.cos_q16) > Q16 || Math.Iabs(t.sin_q16) > Q16 ||
+                Math.Iabs(t.tx) > COORD_LIMIT || Math.Iabs(t.ty) > COORD_LIMIT ||
+                Math.Iabs(t.tz) > COORD_LIMIT) {
+                self.error = "invalid BLAS/TLAS instance"; return false;
+            }
+            let blas = blases.Get(inst.blas as int32);
+            if (!blas.ok || blas.triangles < 1 || blas.triangles > (caps.max_blas_triangles as int32) ||
+                blas.nodes.Len() < 1) {
+                self.error = "invalid BLAS"; return false;
+            }
+            bounds.Push(self.instanceBounds(blas, t));
+            self.order.Push(i);
+            i += 1;
+        }
+        self.buildNode(bounds, 0, instances.Len(), 0, depth);
+        self.ok = true;
+        return true;
+    }
+
+    fn hitTlas(n: RtTlasNode, ox: int64, oy: int64, oz: int64,
+               dx: int64, dy: int64, dz: int64, max_t: int64) -> bool {
+        var tmin: int64 = 0;
+        var tmax: int64 = max_t;
+        var axis: int32 = 0;
+        while (axis < 3) {
+            var lo: int64 = n.min_x; var hi: int64 = n.max_x;
+            var o: int64 = ox; var d: int64 = dx;
+            if (axis == 1) { lo = n.min_y; hi = n.max_y; o = oy; d = dy; }
+            else if (axis == 2) { lo = n.min_z; hi = n.max_z; o = oz; d = dz; }
+            if (d == 0) {
+                if (o < lo || o > hi) { return false; }
+            } else {
+                var t0 = (lo - o) * Q16 / d;
+                var t1 = (hi - o) * Q16 / d;
+                if (t0 > t1) { let tmp = t0; t0 = t1; t1 = tmp; }
+                tmin = Math.Imax(tmin, t0);
+                tmax = Math.Imin(tmax, t1);
+                if (tmin > tmax) { return false; }
+            }
+            axis += 1;
+        }
+        return true;
+    }
+
+    fn toLocal(ox: int64, oy: int64, oz: int64, t: RtTransform) -> List<int64> {
+        let dx = ox - t.tx;
+        let dy = oy - t.ty;
+        let dz = oz - t.tz;
+        let rx = dx * Q16 / t.scale_q16;
+        let ry = dy * Q16 / t.scale_q16;
+        let rz = dz * Q16 / t.scale_q16;
+        let out: List<int64> = List.New();
+        out.Push((t.cos_q16 * rx - t.sin_q16 * rz) / Q16);
+        out.Push(ry);
+        out.Push((t.sin_q16 * rx + t.cos_q16 * rz) / Q16);
+        return out;
+    }
+
+    fn toLocalDir(dx: int64, dy: int64, dz: int64, t: RtTransform) -> List<int64> {
+        let out: List<int64> = List.New();
+        out.Push((t.cos_q16 * dx - t.sin_q16 * dz) / Q16);
+        out.Push(dy);
+        out.Push((t.sin_q16 * dx + t.cos_q16 * dz) / Q16);
+        return out;
+    }
+
+    // Q16 Moller-Trumbore with bounded intermediates. Caller guarantees local
+    // ray coordinates within COORD_LIMIT and normalised Q16 direction.
+    fn triHit(ox: int64, oy: int64, oz: int64, dx: int64, dy: int64, dz: int64,
+              t: rt.RtTri, limit: int64) -> int64 {
+        let e1x = t.bx - t.ax; let e1y = t.by - t.ay; let e1z = t.bz - t.az;
+        let e2x = t.cx - t.ax; let e2y = t.cy - t.ay; let e2z = t.cz - t.az;
+        let hx = (dy * e2z - dz * e2y) / Q16;
+        let hy = (dz * e2x - dx * e2z) / Q16;
+        let hz = (dx * e2y - dy * e2x) / Q16;
+        let det = (e1x * hx + e1y * hy + e1z * hz) / Q16;
+        if (det == 0) { return -1; } // signed det handles both triangle orientations
+        let inv = (Q16 * Q16) / det;
+        let sx = ox - t.ax; let sy = oy - t.ay; let sz = oz - t.az;
+        let u = ((sx * hx + sy * hy + sz * hz) / Q16) * inv / Q16;
+        if (u < 0 || u > Q16) { return -1; }
+        let qx = (sy * e1z - sz * e1y) / Q16;
+        let qy = (sz * e1x - sx * e1z) / Q16;
+        let qz = (sx * e1y - sy * e1x) / Q16;
+        let v = ((dx * qx + dy * qy + dz * qz) / Q16) * inv / Q16;
+        if (v < 0 || u + v > Q16) { return -1; }
+        let dist = ((e2x * qx + e2y * qy + e2z * qz) / Q16) * inv / Q16;
+        if (dist <= 32 || dist >= limit) { return -1; }
+        return dist;
+    }
+
+    fn traceBlas(blas: rt.RtAccel, lox: int64, loy: int64, loz: int64,
+                 ldx: int64, ldy: int64, ldz: int64, limit: int64) -> RtHit {
+        var hit = new RtHit { hit: false, distance_q16: limit, instance: -1, triangle: -1, rgb: 0 };
+        var stack: List<int32> = List.New();
+        var si: int32 = 0;
+        while (si < 32) { stack.Push(0); si += 1; }
+        var sp: int32 = 1;
+        stack.Set(0, 0);
+        while (sp > 0) {
+            sp -= 1;
+            let n = blas.nodes.Get(stack.Get(sp));
+            if (!rt.RayHitsNode(n, lox, loy, loz, ldx, ldy, ldz, hit.distance_q16)) { continue; }
+            if (n.count > 0) {
+                var k: int32 = 0;
+                while (k < n.count) {
+                    let ti = blas.indices.Get(n.first_tri + k);
+                    let dist = self.triHit(lox, loy, loz, ldx, ldy, ldz,
+                        blas.tris.Get(ti), hit.distance_q16);
+                    if (dist > 0) {
+                        let tri = blas.tris.Get(ti);
+                        hit.hit = true;
+                        hit.distance_q16 = dist;
+                        hit.triangle = ti;
+                        hit.rgb = tri.r * 1048576 + tri.g * 1024 + tri.b;
+                    }
+                    k += 1;
+                }
+            } else {
+                if (n.left >= 0 && sp < 32) { stack.Set(sp, n.left); sp += 1; }
+                if (n.right >= 0 && sp < 32) { stack.Set(sp, n.right); sp += 1; }
+            }
+        }
+        return hit;
+    }
+
+    pub fn Trace(ox: int64, oy: int64, oz: int64,
+                 dx: int64, dy: int64, dz: int64, max_t: int64) -> RtHit {
+        if (!self.ok) {
+            return new RtHit { hit: false, distance_q16: -1, instance: -1, triangle: -1, rgb: 0 };
+        }
+        var nearest = new RtHit { hit: false, distance_q16: max_t, instance: -1, triangle: -1, rgb: 0 };
+        var stack: List<int32> = List.New();
+        var si: int32 = 0;
+        while (si < 32) { stack.Push(0); si += 1; }
+        var sp: int32 = 0;
+        if (self.nodes.Len() > 0) { stack.Set(0, 0); sp = 1; }
+        while (sp > 0) {
+            sp -= 1;
+            let n = self.nodes.Get(stack.Get(sp));
+            if (!self.hitTlas(n, ox, oy, oz, dx, dy, dz, nearest.distance_q16)) { continue; }
+            if (n.count > 0) {
+                var k: int32 = 0;
+                while (k < n.count) {
+                    let ii = self.order.Get(n.first + k);
+                    let inst = self.instances.Get(ii);
+                    let t = inst.xform;
+                    let local = self.toLocal(ox, oy, oz, t);
+                    let localDir = self.toLocalDir(dx, dy, dz, t);
+                    let blas = self.blases.Get(inst.blas as int32);
+                    let localLimit = nearest.distance_q16 * Q16 / t.scale_q16;
+                    let hit = self.traceBlas(blas, local.Get(0), local.Get(1), local.Get(2),
+                        localDir.Get(0), localDir.Get(1), localDir.Get(2), localLimit);
+                    if (hit.hit) {
+                        let worldDist = hit.distance_q16 * t.scale_q16 / Q16;
+                        if (worldDist < nearest.distance_q16) {
+                            nearest.hit = true;
+                            nearest.distance_q16 = worldDist;
+                            nearest.instance = ii;
+                            nearest.triangle = hit.triangle;
+                            nearest.rgb = hit.rgb;
+                        }
+                    }
+                    k += 1;
+                }
+            } else {
+                if (n.left >= 0 && sp < 32) { stack.Set(sp, n.left); sp += 1; }
+                if (n.right >= 0 && sp < 32) { stack.Set(sp, n.right); sp += 1; }
+            }
+        }
+        return nearest;
+    }
+}
+
+pub fn ProbeCaps(backend: string, hardware_extension: bool) -> RtCaps {
+    // No Wang AOT backend currently binds Metal/Vulkan/D3D12 hardware
+    // BLAS/TLAS builders. Report actual extension detection, but never
+    // claim a usable hardware driver that does not exist in this build.
+    var status = "hardware BLAS/TLAS driver not bound in Wang build";
+    if (!hardware_extension) { status = "host RT extension absent; " + status; }
+    return new RtCaps { backend: backend, hardware_extension: hardware_extension,
+        hardware_rt: false, driver_status: status,
+        max_instances: MAX_INSTANCES as int32, max_blas_triangles: rt.MAX_TRIS as int32,
+        max_depth: 12 };
+}
+
+pub class RtModeResult {
+    ok: bool;
+    error: string;
+    mode: string;
+    fallback_reason: string;
+}
+
+pub fn SelectRtMode(caps: RtCaps, requested: string) -> RtModeResult {
+    if (requested == "hardware") {
+        return new RtModeResult { ok: false,
+            error: "hardware RT BLAS/TLAS unavailable: " + caps.driver_status,
+            mode: "", fallback_reason: "" };
+    }
+    if (requested != "auto" && requested != "software") {
+        return new RtModeResult { ok: false, error: "unknown RT mode: " + requested,
+            mode: "", fallback_reason: "" };
+    }
+    var reason = "";
+    if (caps.hardware_extension) {
+        reason = "host advertises RT extension but no native BLAS/TLAS driver is bound";
+    } else {
+        reason = caps.driver_status;
+    }
+    return new RtModeResult { ok: true, error: "", mode: "bvh2", fallback_reason: reason };
+}
+
+pub fn SceneAccelNew() -> RtSceneAccel {
+    return new RtSceneAccel { ok: false, error: "", mode: "", fallback_reason: "",
+        blases: List.New(), instances: List.New(), nodes: List.New(),
+        order: List.New(), depth: 0 };
+}

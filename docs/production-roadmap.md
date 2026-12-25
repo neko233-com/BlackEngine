@@ -35,3 +35,7 @@
 2. 先 Headless：Wang VM/native 严格所有权；Node 单测；PowerShell 门禁；Kiri Windows PE32+ Wine。
 3. 后硬件：仅在相关 Headless 全绿且确有画面变化时跑 Chrome `apple metal-3` 最小关键帧与像素读回；保留 PNG 与 console 日志。
 4. 不重复跑已通过且输入未变的套件；不把导出包当真机；不把 Kiri 模拟当 Windows 真机图形验收。
+
+### 两级 BLAS/TLAS（软件 bvh2，2026-12-25）
+
+Q16 纯 Wang `src/render/RtSceneAccel.wang` 与 WebGPU `web/rt_accel.mjs` + `web/rt_scene.wgsl` 落地两级加速：每网格 BLAS、实例变换/掩码 TLAS、TLAS→BLAS 遍历与显式能力探测；请求 `hardware` 在无原生驱动绑定时明确报错，不静默降级。验证：`tests/RtSceneAccel.test.wang` 3/3 VM+native、`tests/RayTracingAccel.test.wang` 2/2 VM+native、`web/rt_scene.test.mjs` 1/1、`web/verify-rt-scene.mjs` Apple metal-3 实跑 `{"ok":true,"tlasNodes":1,"blases":2,"instances":2,"means":[0.60143,0.59279,0.57876],"deltas":[0.01403,0.03102]}`、Kiri Windows Wine `kiri-rt-scene-ok nodes=3 hits=196608,131072,262144`。Metal/Vulkan/D3D12 原生硬件 BLAS/TLAS 驱动绑定仍未实现。

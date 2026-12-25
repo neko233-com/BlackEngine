@@ -1,0 +1,89 @@
+import "../src/render/RayTracingAccel.wang" as rt;
+import "../src/render/RtSceneAccel.wang" as scene;
+@Version("1")
+
+fn Tri(z: int64, r: int64, g: int64, b: int64) -> rt.RtTri {
+    return new rt.RtTri {
+        ax: -65536, ay: -65536, az: z,
+        bx: 65536, by: -65536, bz: z,
+        cx: 0, cy: 65536, cz: z,
+        r: r, g: g, b: b
+    };
+}
+
+fn Xform(tx: int64, ty: int64, tz: int64, scale: int64, cos: int64, sin: int64) -> scene.RtTransform {
+    return new scene.RtTransform { tx: tx, ty: ty, tz: tz,
+        scale_q16: scale, cos_q16: cos, sin_q16: sin };
+}
+
+fn Fixture() -> scene.RtSceneAccel {
+    let trisA: List<rt.RtTri> = List.New();
+    trisA.Push(Tri(0, 255, 0, 0));
+    let a = rt.AccelNew();
+    Assert(a.Build(trisA, 6));
+    let trisB: List<rt.RtTri> = List.New();
+    trisB.Push(Tri(0, 0, 255, 0));
+    let b = rt.AccelNew();
+    Assert(b.Build(trisB, 6));
+    let blases: List<rt.RtAccel> = List.New();
+    blases.Push(a); blases.Push(b);
+    let instances: List<scene.RtInstance> = List.New();
+    instances.Push(new scene.RtInstance { blas: 0, xform: Xform(0, 0, 196608, 65536, 65536, 0), mask: 3 });
+    instances.Push(new scene.RtInstance { blas: 1, xform: Xform(131072, 0, 131072, 65536, 0, 65536), mask: 3 });
+    instances.Push(new scene.RtInstance { blas: 0, xform: Xform(-131072, 0, 262144, 65536, 65536, 0), mask: 3 });
+    let caps = scene.ProbeCaps("webgpu", true);
+    let acc = scene.SceneAccelNew();
+    Assert(acc.Build(blases, instances, caps, "auto", 8));
+    return acc;
+}
+
+@Test
+fn CapabilityProbeRejectsHardwareWithoutBoundDriver() {
+    let caps = scene.ProbeCaps("vulkan", true);
+    Assert(caps.hardware_extension && !caps.hardware_rt);
+    let hard = scene.SelectRtMode(caps, "hardware");
+    Assert(!hard.ok && hard.error.Contains("driver not bound"));
+    Assert(!scene.SelectRtMode(caps, "unknown").ok);
+    let auto = scene.SelectRtMode(caps, "auto");
+    Assert(auto.ok && auto.mode == "bvh2" && auto.fallback_reason.Contains("driver"));
+    let capsNoExt = scene.ProbeCaps("webgpu", false);
+    Assert(!capsNoExt.hardware_extension && capsNoExt.driver_status.Contains("extension absent"));
+}
+
+@Test
+fn TwoLevelTlasBlasTraversalIsDeterministicAndHonorsTransforms() {
+    let acc = Fixture();
+    Assert(acc.ok && acc.mode == "bvh2" && acc.nodes.Len() > 1 && acc.order.Len() == 3);
+    let red = acc.Trace(0, 0, 0, 0, 0, 65536, 100000000);
+    Assert(red.hit && red.instance == 0 && red.distance_q16 >= 190000 && red.distance_q16 <= 200000);
+    AssertEq(red.rgb, 255 * 1048576);
+    let green = acc.Trace(0, 0, 131072, 65536, 0, 0, 100000000);
+    Assert(green.hit && green.instance == 1 && green.distance_q16 >= 125000 && green.distance_q16 <= 135000);
+    AssertEq(green.rgb, 255 * 1024);
+    let far = acc.Trace(-131072, 0, 0, 0, 0, 65536, 100000000);
+    Assert(far.hit && far.instance == 2 && far.distance_q16 >= 255000 && far.distance_q16 <= 265000);
+    let miss = acc.Trace(0, 0, 0, 0, 0, -65536, 100000000);
+    Assert(!miss.hit && miss.instance == -1);
+    let again = Fixture();
+    AssertEq(acc.nodes.Len(), again.nodes.Len());
+    AssertEq(acc.order.Get(0), again.order.Get(0));
+    AssertEq(acc.order.Get(1), again.order.Get(1));
+    AssertEq(again.Trace(0, 0, 0, 0, 0, 65536, 100000000).rgb, red.rgb);
+}
+
+@Test
+fn InvalidInstancesAndExplicitHardwareRequestFail() {
+    let trisA: List<rt.RtTri> = List.New();
+    trisA.Push(Tri(0, 1, 2, 3));
+    let a = rt.AccelNew();
+    Assert(a.Build(trisA, 4));
+    let blases: List<rt.RtAccel> = List.New();
+    blases.Push(a);
+    let caps = scene.ProbeCaps("metal", true);
+    let insts: List<scene.RtInstance> = List.New();
+    insts.Push(new scene.RtInstance { blas: 0, xform: Xform(0, 0, 65536, 65536, 65536, 0), mask: 0 });
+    let acc = scene.SceneAccelNew();
+    Assert(!acc.Build(blases, insts, caps, "auto", 6) && acc.error.Contains("invalid BLAS/TLAS instance"));
+    let hard = scene.SceneAccelNew();
+    Assert(!hard.Build(blases, insts, caps, "hardware", 6) && hard.error.Contains("hardware RT BLAS/TLAS unavailable"));
+}
