@@ -59,11 +59,15 @@ export default async function load({wasmBinary}) {
     } finally {
       w.wang_free(ptr, payload.length);
     }
-    const line = host.output.trim();
-    if (!line.startsWith("BE-GAME/1")) throw Error("invalid BE-GAME/1 output: " + line.slice(0, 80));
-    const out = line.split(/\s+/).slice(1).map(Number);
+    const lines = host.output.trim().split(/\r?\n/);
+    const poseLine = lines.find(l => l.startsWith("BE-GAME/1"));
+    if (!poseLine) throw Error("invalid BE-GAME/1 output: " + host.output.slice(0, 80));
+    const out = poseLine.split(/\s+/).slice(1).map(Number);
     if (out.length !== 68 || out.some(v => !Number.isFinite(v))) throw Error("invalid BE-GAME/1 pose length");
-    return out;
+    const spriteLine = lines.find(l => l.startsWith("BE-SPRITES/1"));
+    const sprite = spriteLine ? spriteLine.split(/\s+/).slice(1).map(Number) : null;
+    if (sprite && (sprite.length < 1 || (sprite.length - 1) % 8 !== 0)) throw Error("invalid BE-SPRITES/1 batch");
+    return {poses: out, sprite};
   }
 
   const api = {
@@ -85,12 +89,18 @@ export default async function load({wasmBinary}) {
     _BEGameDestroy() {},
     _BEGameFrame(handle, ticks, buttons, outPtr) {
       if (handle !== 1) return 0;
-      const poses = run(ticks, buttons);
+      const {poses} = run(ticks, buttons);
       new Float32Array(memory.buffer, outPtr, 68).set(poses);
       return 1;
     },
     _BEGameSprites(handle, width, height, outPtr) {
       if (handle !== 1) return 0;
+      const {sprite} = run(0, 0);
+      if (sprite) {
+        const count = sprite[0];
+        new Float32Array(memory.buffer, outPtr, count * 8).set(sprite.slice(1, 1 + count * 8));
+        return count;
+      }
       const x = (cursor % 10) / 10, y = ((cursor / 10) % 10) / 10;
       new Float32Array(memory.buffer, outPtr, 8).set([x, y, 0, 0, 0.1, 0.1, 16777215, 1]);
       return 1;

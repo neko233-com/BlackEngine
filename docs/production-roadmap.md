@@ -14,7 +14,7 @@
 | WebGPU compute 光追 GI 探针 | `web/lumen_gi.wgsl/.mjs`、`web/player_vsm.wgsl` | `web/verify-lumen-gi.mjs` 256 探针 ×16 光线 ×32 三角形非零读回 |
 | 签名 BE4 `BPQ1` 实时档位热更 | `tools/publish-bundle.ps1`、`web/bundle.mjs`、`web/updates.mjs`、`web/player.mjs` | `tools/test-live-quality-channel.ps1` ok |
 | wang-embed Web `-Game` ABI（BE-GAME/1） | `web/compile-game.ps1`、`web/gameplay.mjs`、`src/game/GameProtocol.wang`、`web/examples/GameDemo.wang` | `tools/test-web-game-abi.ps1` ok；Chrome 硬件 KeyW 输入分数 1→2 |
-| 微信多后端策略 | `minigame/runtime/backend_policy.js` | `minigame/tests/backend-policy.test.mjs` 4/4 |
+| 微信/抖音小游戏 wang-embed ABI + 多后端策略 + Metal 桥 | `tools/mini-game.ps1`、`web/compile-game.ps1`、`minigame/package-gameplay.mjs`、`backend_policy.js`、`metal.js` | `tools/test-mini-game.ps1` WeChat/Douyin 全链路 + 22 拒绝；minigame 单测 81/81 |
 | Windows Kiri 模拟验证 | `tools/cross-windows.ps1 -UseHostWang`、`scripts/verify-kiri.ps1` | `kiri-windows-verify.json` 36/36 passed |
 
 ## 里程碑
@@ -23,7 +23,7 @@
 - **M2 WebGPU 生产渲染（已收敛）**：VSM + compute GI + 可见性缓冲 + 掩码反馈 + 实时簇 + PBR G-buffer + `-Game` wang-embed ABI。
 - **M3 原生宿主 BE3/BEM3 与图形后端（进行中）**：把 `src/core/SceneFormat.wang` 解码语义落到 Windows/macOS/iOS/Android 宿主加载器；native Metal/Vulkan/D3D12 的 VSM 页表、可见性缓冲与簇路径；硬件 RT（BLAS/TLAS、raygen/SBT）与时域 GI 去噪。
 - **M4 编辑器生产化（进行中）**：ShaderGraph GUI 接入 Engine Editor 面板（工程纹理绑定、3D 材质视口、保存/热重载）；工作集增长与压测。
-- **M5 小游戏与移动端（待设备）**：微信 iOS Metal 桥 / Android WebGPU 真机；抖音 WebGPU-only；`tools/mini-game.ps1` 迁移至 wang-embed ABI；BE4 签名热更各端读回。
+- **M5 小游戏与移动端（代码收敛，真机待验）**：`tools/mini-game.ps1` 已迁至 wang-embed ABI（BE-GAME/1 + BE-SPRITES/1），WeChat iOS `metal→webgpu→webgl2` / Android `webgpu→webgl2` / Douyin `webgpu` 策略接入运行时，direct Metal 桥适配已实现；待微信 iOS/Android 与抖音真机读回、BE4 签名热更各端验收。
 - **M6 正式验收（待设备）**：Windows 真机 D3D12/WGL、macOS Metal、iOS/Android/微信真机、性能预算与帧稳定性；仅实测平台记账，未测写「未验证」。
 
 ## 每轮增量验收口径

@@ -15,7 +15,7 @@ Set-StrictMode -Version Latest
 . "$PSScriptRoot/wang.ps1"
 $moduleReport = & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform $Platform -Materialize | ConvertFrom-Json
 if (!$moduleReport.activated -and $moduleReport.reason -ceq "disabled") { throw "Platform module disabled: $Platform" }
-Assert-BeEmbedHostRequired "Mini-game"
+Assert-BeWasmHost (Get-Wang)
 . "$PSScriptRoot/player-boundary.ps1"
 $engine=Split-Path $PSScriptRoot
 $Platform=$Platform.ToLowerInvariant()

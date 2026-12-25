@@ -4,6 +4,7 @@ const {validatePost}=require('./post.js');
 const {sha256Hex,toBytes}=require('./sha256.js');
 const {createManager}=require('./asset-manager.js');
 const {openAssetBundle}=require('./asset-bundle.js');
+const {selectBackend,probeWeChatHost}=require('./backend_policy.js');
 
 // The package entry supplies wx or tt and a ready, local Wang module.
 // No browser globals, downloaded code, hidden canvas or synthetic gameplay.
@@ -583,9 +584,26 @@ function validateUi(ui) {
 
 async function start(api,game,config,createWebGL2,loader) {
   const {width,height}=config;
-  const requested=config.backend===undefined ? 'webgpu' : config.backend;
-  if (requested!=='webgpu' && (!(requested==='auto' || requested==='webgl2') || typeof createWebGL2!=='function'))
-    throw Error('Invalid backend or package requires WebGPU');
+  const miniPlatform=(api && api.platform==='douyin') || (typeof tt!=='undefined') ? 'douyin' : 'wechat';
+  let os='unknown';
+  try {
+    const info=typeof api.getSystemInfoSync==='function' ? api.getSystemInfoSync() : null;
+    if (info && typeof info.platform==='string') os=info.platform;
+  } catch (error) {}
+  const want=config.backend===undefined ? (miniPlatform==='wechat' ? 'auto' : 'webgpu') : config.backend;
+  if (want===null || want==='') throw Error('Invalid backend or package requires WebGPU');
+  let selection;
+  try {
+    selection=selectBackend({platform:miniPlatform,os,requested:want,capabilities:probeWeChatHost(api)});
+  } catch (error) {
+    throw Error('Invalid backend or package requires WebGPU: '+error.message);
+  }
+  let requested=selection.requested;
+  let backend=selection.backend;
+  let directMetal=selection.directMetal;
+  let fallbackReason=selection.fallbackReason;
+  if (backend!=='metal' && backend!=='webgpu' && backend!=='webgl2') throw Error('Invalid backend or package requires WebGPU');
+  if (backend==='webgl2' && typeof createWebGL2!=='function') throw Error('Invalid backend or package requires WebGPU');
   const volume=config.post==null ? null : validatePost(config.post);
   const hdTable=validateHd(config.hd);
   const policy=validateUi(config.ui);
@@ -614,7 +632,7 @@ async function start(api,game,config,createWebGL2,loader) {
   let hidden=false,closed=false,ready=false,instance=0,ptr=0,renderer,view;
   let request=null,last,carry=0,frames=0,count=0,buttons=0,drag,held=0,pending=0;
   let zoneTouches=new Map(),zoneHeld=0,firstDrawn=false;
-  let failure='',backend='webgpu',fallbackReason='',overlayShown=false;
+  let failure='',overlayShown=false;
   const hdLoaded=new Set();
   const hdState=hdTable ? {width:hdTable.width,height:hdTable.height,files:hdTable.files,
     pending:new Map(),warm:new Set()} : null;
@@ -863,6 +881,7 @@ async function start(api,game,config,createWebGL2,loader) {
   }
 
   try {
+    if (typeof api.createCanvas!=='function') throw Error('Invalid backend or package requires WebGPU');
     const canvas=api.createCanvas();
     if (remoteConfig) showLoading();
     listen('Hide',pause); listen('Show',resume);
@@ -880,7 +899,11 @@ async function start(api,game,config,createWebGL2,loader) {
     }
     const decodePixels=(img,w,h)=>decodeImagePixels(api,img,w,h);
     const hdMeta=hdTable ? {width:hdTable.width,height:hdTable.height,layers:hdTable.files.length} : null;
-    if (requested!=='webgl2') {
+    if (backend==='metal' && directMetal) {
+      const {createMetalRenderer}=require('./metal.js');
+      renderer=await createMetalRenderer(api,canvas,image,width,height,stop,volume,hdMeta);
+      view=renderer.resize(windowInfo());
+    } else if (backend!=='webgl2') {
       try {
         renderer=await createRenderer(api,canvas,image,width,height,stop,volume,hdMeta);
         if (closed) throw Error(failure || 'Mini-game closed during WebGPU startup');
@@ -888,7 +911,7 @@ async function start(api,game,config,createWebGL2,loader) {
       } catch (error) {
         if (renderer) renderer.close();
         renderer=null;
-        if (closed || requested!=='auto') throw error;
+        if (closed || !selection.chain.includes('webgl2')) throw error;
         fallbackReason=String(error);
         console.warn('BlackEngine trying WebGL2 after WebGPU startup failed:',fallbackReason);
       }

@@ -50,7 +50,7 @@ function Check-Export([string]$Platform,[string]$Orientation) {
     }
     & node "$PSScriptRoot/../minigame/tests/inspect-export.mjs" $dir $Platform "$project/assets/player.audio.json"
     if ($LASTEXITCODE) { throw 'Mini-game package verification failed' }
-    $simulation=& node "$PSScriptRoot/../minigame/tests/verify-package.mjs" $dir $Platform
+    $simulation=& node "$PSScriptRoot/../minigame/tests/verify-package.mjs" --allow-wasm $dir $Platform
     if ($LASTEXITCODE) { throw 'Mini-game simulated host failed' }
     $expected=$simulation | ConvertFrom-Json
     if ($expected.postDraws -ne (($volume -and $volume.enabled) ? $expected.draws : 0)) { throw 'Unexpected post draw count' }

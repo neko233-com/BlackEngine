@@ -76,7 +76,10 @@ function selectBackend({ platform, os, requested, capabilities } = {}) {
 }
 
 function probeWeChatHost(wx = globalThis.wx || {}) {
-  const webgpu = Boolean(wx.getGPU || wx.getWebGPU || (globalThis.navigator && globalThis.navigator.gpu));
+  const globalGpu = (globalThis.navigator && globalThis.navigator.gpu) ||
+    (globalThis.GameGlobal && globalThis.GameGlobal.navigator && globalThis.GameGlobal.navigator.gpu);
+  const webgpu = Boolean(wx.gpu || wx.getGPU || wx.getWebGPU ||
+    (wx.navigator && wx.navigator.gpu) || globalGpu);
   const metalBridge = Boolean(wx.getMetalContext || wx.createMetalContext || wx.getNativeMetalDevice);
   return {
     metalBridge,

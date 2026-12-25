@@ -7,14 +7,16 @@ import {createHash} from 'node:crypto';
 import vm from 'node:vm';
 import {platform} from './host.mjs';
 
-const [root,target,option,output]=process.argv.slice(2);
+const args=process.argv.slice(2);
+const allowWasm=args.includes("--allow-wasm");
+const [root,target,option,output]=args.filter(a=>a!=="--allow-wasm");
 const gl=option==='--webgl2' && target==='wechat';
-if (process.argv.length>(gl?6:5) || !root || !['wechat','douyin'].includes(target) || (option && !gl && option!=='--webgpu' && option!=='--arcade'))
+if (process.argv.length>(gl?(allowWasm?7:6):(allowWasm?6:5)) || !root || !['wechat','douyin'].includes(target) || (option && !gl && option!=='--webgpu' && option!=='--arcade'))
   throw Error('Usage: node minigame/tests/verify-package.mjs <package> <wechat|douyin> [--webgpu|--arcade|--webgl2 [first.png]]');
 const sha=bytes=>createHash('sha256').update(bytes).digest('hex');
 const dir=resolve(root);
 function load(file) {
-  assert(/^(?:game(?:play)?\.js|runtime\.js|sha256\.js|asset-manager\.js|asset-bundle\.js|webgpu\.js|webgl2\.js|post\.js|assets\/(?:sprites\.(?:png|bin)|[0-9]+\.wav)|pkg[1-9][0-9]?\/assets\/[0-9]+\.wav)$/.test(file),file);
+  assert(/^(?:game(?:play)?\.js|runtime\.js|sha256\.js|asset-manager\.js|asset-bundle\.js|webgpu\.js|webgl2\.js|post\.js|backend_policy\.js|metal\.js|assets\/(?:sprites\.(?:png|bin)|[0-9]+\.wav)|pkg[1-9][0-9]?\/assets\/[0-9]+\.wav)$/.test(file),file);
   return readFileSync(join(dir,file));
 }
 const wx=target==='wechat';
@@ -24,12 +26,12 @@ const context=vm.createContext({
   [wx?'wx':'tt']:host.api,GameGlobal:{},...host.clock,
   console:{log:console.log,warn:console.warn,error:(...args)=>logs.push(args.join(' '))},
   setTimeout,clearTimeout,performance:{now:()=>performance.now()}
-},{codeGeneration:{strings:false,wasm:false}});
-vm.runInContext('globalThis.WebAssembly=undefined;',context);
+},{codeGeneration:{strings:false,wasm:allowWasm}});
+vm.runInContext(allowWasm?'globalThis.WebAssembly=WebAssembly;':'globalThis.WebAssembly=undefined;',context);
 const cache=new Map();
 
 function localRequire(name) {
-  assert(/^\.\/(?:game(?:play)?|runtime|sha256|asset-manager|asset-bundle|webgpu|webgl2|post)\.js$/.test(name),'unexpected require: '+name);
+  assert(/^\.\/(?:game(?:play)?|runtime|sha256|asset-manager|asset-bundle|webgpu|webgl2|post|backend_policy|metal)\.js$/.test(name),'unexpected require: '+name);
   if (cache.has(name)) return cache.get(name).exports;
   const mod={exports:{}};
   cache.set(name,mod);

@@ -17,7 +17,7 @@ import postFX from './runtime/post.js';
 
 const budget = 16 * 1024 * 1024; // Engine policy, conservative raw size before IDE processing.
 const runtime = fileURLToPath(new URL('./runtime/', import.meta.url));
-const hosts = ['runtime.js', 'sha256.js', 'asset-manager.js', 'asset-bundle.js', 'webgpu.js', 'post.js'];
+const hosts = ['runtime.js', 'sha256.js', 'asset-manager.js', 'asset-bundle.js', 'webgpu.js', 'post.js', 'backend_policy.js', 'metal.js'];
 const utf8 = new TextDecoder('utf-8', {fatal:true});
 function check(ok, message) {
   if (!ok) throw Error(message);
