@@ -43,3 +43,11 @@ Q16 纯 Wang `src/render/RtSceneAccel.wang` 与 WebGPU `web/rt_accel.mjs` + `web
 ### 原生 Metal 硬件 BLAS/TLAS（2026-12-26）
 
 `tools/ios/RtAccel.swift` 绑定真实 Metal `MTLAccelerationStructure` BLAS/TLAS 构建器；`tools/test-simulator-acceptance.ps1` 现包含 `tools/ios/test-metal-rt.ps1`：`Apple M4 blases=2 instances=3 triangles=2` 实跑通过，iOS Simulator 因 `supportsRaytracing=false` 显式报告能力不足。BPQ1 四档呈现缩放已接入 iOS `Renderer.applyQuality`（画布倍率/帧率）与 Android `PlayerActivity.applyQuality`（GL 绘制分辨率），失败回滚；Vulkan/D3D12 硬件 BLAS/TLAS 绑定、Metal 绑定接入 iOS GI 着色器与真机逐帧读回仍未完成。
+
+### 硬件 RT 与 WGL 长跑的能力缺口实测（2026-12-26）
+
+- **Metal GI 着色器集成受阻**：本机 Xcode Metal 编译器 `32023.928` 的 `metal_raytracing` 头文件提供 `raytracing::acceleration_structure<instancing>`，但无 `ray_query` / `traceRay` 内建；`BEMetalRtScene` 已能构建真实 BLAS/TLAS（`Apple M4 blases=2 instances=3 triangles=2`），尚无法在该工具链上以计算着色器查询加速结构。
+- **Vulkan RT 受阻**：本机 MoltenVK 1.4.370 `vulkaninfo --summary` 不暴露 `VK_KHR_acceleration_structure`，无可执行 RT 设备。
+- **D3D12 RT 受阻**：Kiri Windows MinGW `d3d12.h` 不含 `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC` / `D3D12_RAYTRACING_TIER_1_0` / `BuildRaytracingAccelerationStructure`；需要 Windows SDK 10.0.17763+ 与真实 D3D12 RT GPU。
+- **WGL 长跑工作集**：`tools/measure-players.ps1` 显式要求 Windows + `-MuMu`；macOS 宿主无 WGL/Windows GPU，真实长跑曲线未测。现有替代证据为 `EditorLabelCache` 2/2 VM+native 与 Kiri Wine 10 帧 `hits=135 misses=15`。
+- **WebGL2 粒子修复**：`web/webgl2.mjs` `particleVertex` 第二个三角形顶点原为退化组合，改为与 `web/particles.mjs` 一致的六角形序列；临时安装 `playwright-core` + chromium-headless-shell 后 `node --test web/*.test.mjs` 78/78 通过，`tools/test-mini-game.ps1` rejected=22。
