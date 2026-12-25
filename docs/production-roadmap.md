@@ -16,13 +16,14 @@
 | wang-embed Web `-Game` ABI（BE-GAME/1） | `web/compile-game.ps1`、`web/gameplay.mjs`、`src/game/GameProtocol.wang`、`web/examples/GameDemo.wang` | `tools/test-web-game-abi.ps1` ok；Chrome 硬件 KeyW 输入分数 1→2 |
 | 微信/抖音小游戏 wang-embed ABI + 多后端策略 + Metal 桥 | `tools/mini-game.ps1`、`web/compile-game.ps1`、`minigame/package-gameplay.mjs`、`backend_policy.js`、`metal.js` | `tools/test-mini-game.ps1` WeChat/Douyin 全链路 + 22 拒绝；minigame 单测 81/81 |
 | 原生宿主 BEM3 解码 + 原生 GPU 内核发射 | `tools/android/UpdateManifest.java`、`tools/ios/Bem3.swift`、`tools/windows/emit-host.ps1`、`src/render/NativeGpuKernels.wang` | `tools/test-m3-native.ps1`：Wang/Java/Swift/Windows C++ Wine 四端 BE2/BEM3 一致，MSL/GLSL450/HLSL6 1/1 VM+native + Kiri Wine |
+| 原生 SDK 编译 + iOS/Android 模拟器运行 | `src/tools/NativeGpuKernelTool.wang`、`tools/test-simulator-acceptance.ps1`、`tools/ios/tests/bem3/main.swift` | Xcode `metal` 3/3 + metallib 15367 B，glslang/spirv-val 3/3，本地 DXC 2/3，iOS Simulator + Android emulator BEM3 均 `fixtures=32 big=65537` |
 | Windows Kiri 模拟验证 | `tools/cross-windows.ps1 -UseHostWang`、`scripts/verify-kiri.ps1` | `kiri-windows-verify.json` 36/36 passed |
 
 ## 里程碑
 
 - **M1 格式与工具链（已收敛）**：BEM3、wang-bundle/1、`pack-web.ps1`、Kiri Windows 模拟、严格所有权。
 - **M2 WebGPU 生产渲染（已收敛）**：VSM + compute GI + 可见性缓冲 + 掩码反馈 + 实时簇 + PBR G-buffer + `-Game` wang-embed ABI。
-- **M3 原生宿主 BEM3 与图形后端（代码收敛，SDK/真机待验）**：Java/Swift/Windows C++ 宿主已落 BEM3 解码并四端一致；`NativeGpuKernels.wang` 统一发射 MSL/GLSL450/HLSL6 的 VSM/可见性缓冲/计算 GI 内核；待 Xcode `metal`/DXC/Vulkan SDK 编译与硬件读回，硬件 RT BLAS/TLAS 与时域 GI 去噪仍未实现。
+- **M3 原生宿主 BEM3 与图形后端（SDK 编译与模拟器已验，真机待验）**：Java/Swift/Windows C++ 宿主 BEM3 四端一致，Swift 与共享 C++ 解码已在 iOS Simulator / Android emulator 实跑；`NativeGpuKernels.wang` 的 MSL 3/3 + metallib、GLSL450/SPIR-V 3/3、HLSL6/DXIL 2/3 已由真实编译器验证；本地 arm64 DXC 对 `Texture2D.Load` 崩溃、硬件 RT BLAS/TLAS 与原生真机读回仍未完成。
 - **M4 编辑器生产化（核心功能已接线）**：`ShaderGraphPanel.wang` + `EditorShaderGraph*` 已含 GUI/PBR/CPU 预览、纹理绑定、UV 球 3D 材质视口、文档保存重载；VM/native 2/2、Kiri Windows 通过；工作集增长修复与整窗压测仍未完成。
 - **M5 小游戏与移动端（代码收敛，真机待验）**：`tools/mini-game.ps1` 已迁至 wang-embed ABI（BE-GAME/1 + BE-SPRITES/1），WeChat iOS `metal→webgpu→webgl2` / Android `webgpu→webgl2` / Douyin `webgpu` 策略接入运行时，direct Metal 桥适配已实现；待微信 iOS/Android 与抖音真机读回、BE4 签名热更各端验收。
 - **M6 正式验收（待设备）**：Windows 真机 D3D12/WGL、macOS Metal、iOS/Android/微信真机、性能预算与帧稳定性；仅实测平台记账，未测写「未验证」。

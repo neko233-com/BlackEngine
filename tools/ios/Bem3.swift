@@ -85,13 +85,13 @@ func decodeSceneBytes(_ data: [UInt8]) throws -> Bem3Scene {
 func validateSceneValues(_ scene: Bem3Scene) throws {
     let start = scene.behavior ? 120 : 21
     let count = scene.values.count - start
-    if count < 33 || count % 33 != 0 || count / 33 > 1048576 { FileHandle.standardError.write("BADSIZE \(count)\n".data(using:.utf8)!); throw Bem3Error.size }
+    if count < 33 || count % 33 != 0 || count / 33 > 1048576 { throw Bem3Error.size }
     for i in 0..<scene.values.count {
         if i >= 21 && i < start { continue }
         if i < 21 || (i == 21 && start == 120) { continue }
         let v = scene.values[i]
-        if !v.isFinite || abs(v) > 16777215 { FileHandle.standardError.write("BAD \(i) \(v) start \(start)\n".data(using:.utf8)!); throw Bem3Error.value }
+        if !v.isFinite || abs(v) > 16777215 { throw Bem3Error.value }
         let slot = (i - start) % 11
-        if slot == 6 && (v < 0 || v != v.rounded()) { FileHandle.standardError.write("BADCOLOR \(i) \(v)\n".data(using:.utf8)!); throw Bem3Error.value }
+        if slot == 6 && (v < 0 || v != v.rounded()) { throw Bem3Error.value }
     }
 }

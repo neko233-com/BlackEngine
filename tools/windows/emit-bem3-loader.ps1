@@ -1,13 +1,31 @@
 # Extract the BE2/BEM3 decoder from emit-host.ps1 into a standalone C++ harness.
 # Single source of truth: no copied decoder logic.
-param([Parameter(Mandatory)][string]$Out)
+param([Parameter(Mandatory)][string]$Out,[switch]$Posix)
 $ErrorActionPreference = 'Stop'
 $src = Get-Content -LiteralPath (Join-Path $PSScriptRoot 'emit-host.ps1') -Raw
 $start = $src.IndexOf('// BE2 optional fixed-size prefix')
 $end = $src.IndexOf('struct TextureView {', $start)
 if ($start -lt 0 -or $end -lt 0) { throw 'Could not locate BE2/BEM3 decoder block in emit-host.ps1' }
 $block = $src.Substring($start, $end - $start)
-$header = @'
+$header = if ($Posix) { @'
+#include <cstdio>
+#include <iostream>
+#include <cstdint>
+#include <cstring>
+#include <cmath>
+#include <vector>
+#include <string>
+#include <fstream>
+#include <algorithm>
+#include <initializer_list>
+using BYTE = unsigned char;
+using DWORD = uint32_t;
+using HANDLE = void*;
+static bool ReadFile(HANDLE, void*, DWORD, DWORD* n, void*) { *n=0; return false; }
+static bool mesh_size(DWORD size) { return size>=216 && size<=138674680; }
+struct WValue { int64_t i; static WValue integer(int64_t v) { return {v}; } };
+static WValue fn_m0__windows_step(std::initializer_list<WValue>) { return {0}; }
+'@ } else { @'
 #include <cstdio>
 #include <iostream>
 #include <cstdint>
@@ -22,7 +40,7 @@ using BYTE = unsigned char;
 static bool mesh_size(DWORD size) { return size>=216 && size<=138674680; }
 struct WValue { int64_t i; static WValue integer(int64_t v) { return {v}; } };
 static WValue fn_m0__windows_step(std::initializer_list<WValue>) { return {0}; }
-'@
+'@ }
 $main = @'
 int main(int argc, char** argv) {
     if (argc < 3) { std::cerr << "usage: bem3-loader <be2> <bem3>\n"; return 2; }
