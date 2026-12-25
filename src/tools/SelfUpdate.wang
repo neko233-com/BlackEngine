@@ -1,0 +1,402 @@
+// BlackEngine — explicit self-update / rollback CLI (pure Wang policy core).
+// NEVER auto-updates. `check` is read-only; `latest` / `<version>` / `rollback`
+// require explicit user invocation, SHA-256 verification and process preflight.
+import os;
+import "RemoteBuildProtocol.wang" as proto;
+@Version("1")
+
+let DEFAULT_API:string = "https://api.github.com/repos/neko233-com/BlackEngine/releases";
+let DEFAULT_REPO:string = "neko233-com/BlackEngine";
+let MAX_SUMS:int64 = 262144;
+let MAX_ASSET:int64 = 134217728;
+
+fn OptionValue(args:List<string>,name:string)->string {
+    var i:int32 = 0;
+    while (i + 1 < args.Len()) {
+        if (args.Get(i as int32) == name) { return args.Get((i + 1) as int32); }
+        i += 1;
+    }
+    return "";
+}
+
+fn HasFlag(args:List<string>,name:string)->bool {
+    var i:int32 = 0;
+    while (i < args.Len()) {
+        if (args.Get(i as int32) == name) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn Pwsh()->string {
+    if (os.platform() == "windows") { return "pwsh.exe"; }
+    return "pwsh";
+}
+
+fn FileExists(path:string)->bool {
+    if (path == "") { return false; }
+    let r = Sys.FsExists(path);
+    return Json.AsBool(Json.Get(r, "ok")) && Json.AsBool(Json.Get(r, "value"));
+}
+
+fn ReadText(path:string,limit:int64)->string {
+    if (!FileExists(path)) { return ""; }
+    let r = Sys.FsReadHexLimited(path, limit);
+    if (!Json.AsBool(Json.Get(r, "ok"))) { return ""; }
+    return Crypto.HexDecode(Json.AsString(Json.Get(r, "value")));
+}
+
+fn ReadHexText(path:string,limit:int64)->string {
+    if (!FileExists(path)) { return ""; }
+    let r = Sys.FsReadHexLimited(path, limit);
+    if (!Json.AsBool(Json.Get(r, "ok"))) { return ""; }
+    return Json.AsString(Json.Get(r, "value"));
+}
+
+fn WriteText(path:string,text:string)->bool {
+    let r = Sys.FsWriteTextAtomic(path, text);
+    return Json.AsBool(Json.Get(r, "ok"));
+}
+
+fn HostArch()->string {
+    if (os.platform() == "windows") {
+        let arch = os.env("PROCESSOR_ARCHITECTURE");
+        if (arch == "AMD64" || arch == "x86_64") { return "x86_64"; }
+        if (arch == "ARM64") { return "arm64"; }
+        return arch;
+    }
+    return Json.AsString(Json.Get(Sys.Exec("uname", ["-m"], ""), "stdout")).Trim();
+}
+
+fn CurrentVersion(root:string)->string {
+    let toml = ReadText(root + "/wang.toml", 4096);
+    let lines = toml.Split("\n");
+    var i:int32 = 0;
+    while (i < lines.Len()) {
+        let line = lines.Get(i as int32).Trim();
+        if (line.StartsWith("version")) {
+            let q1 = line.IndexOf("\"");
+            var q2:int64 = -1;
+            var j:int32 = 0;
+            while (j < line.Len()) {
+                if (line.Substr(j, 1) == "\"") { q2 = j; }
+                j += 1;
+            }
+            if (q1 >= 0 && q2 > q1) { return line.Substr((q1 + 1) as int32, (q2 - q1 - 1) as int32); }
+        }
+        i += 1;
+    }
+    return "0.4.2";
+}
+
+fn Transport(mode:string,extra:List<string>,root:string)->string {
+    let argv:List<string> = List.New();
+    argv.Push("-NoProfile"); argv.Push("-NonInteractive"); argv.Push("-File");
+    argv.Push(root + "/tools/update-transport.ps1");
+    argv.Push("-Mode"); argv.Push(mode);
+    var i:int32 = 0;
+    while (i < extra.Len()) {
+        argv.Push(extra.Get(i as int32));
+        i += 1;
+    }
+    let r = Sys.Exec(Pwsh(), argv, root);
+    var out = Json.AsString(Json.Get(r, "stdout")).Trim();
+    if (out == "") {
+        let err = Json.AsString(Json.Get(r, "stderr")).Trim();
+        Io.Println("DEBUG transport " + mode + " code=" + ToString(Json.AsI64(Json.Get(r, "code"))) + " stderr=" + err);
+    }
+    return out;
+}
+
+fn FetchText(url:string)->string {
+    if (!url.StartsWith("https://") && !url.StartsWith("http://127.0.0.1:")) { return ""; }
+    let opts = "\{\"method\":\"GET\",\"headers\":\{\"User-Agent\":\"BlackEngine-Update/1\"," +
+        "\"Accept\":\"application/vnd.github+json\"\},\"timeoutMs\":20000\}";
+    let r = Net.HttpFetch(url, opts);
+    if (!Json.AsBool(Json.Get(r, "Ok")) || Json.AsI64(Json.Get(r, "Status")) != 200) { return ""; }
+    return Json.AsString(Json.Get(r, "Body"));
+}
+
+fn ExtractJsonString(text:string,key:string,from:int64)->string {
+    let needle = proto.Quote(key);
+    let pos = text.Substr(from as int32, text.Len() - from as int32).IndexOf(needle);
+    if (pos < 0) { return ""; }
+    let start = from + pos + needle.Len();
+    let tail = text.Substr(start as int32, text.Len() - start as int32);
+    let colon = tail.IndexOf(":");
+    if (colon < 0) { return ""; }
+    let after = tail.Substr((colon + 1) as int32, tail.Len() - colon - 1);
+    var i:int32 = 0;
+    while (i < after.Len() && (after.Substr(i, 1) == " " || after.Substr(i, 1) == "\t" ||
+        after.Substr(i, 1) == "\n" || after.Substr(i, 1) == "\r")) { i += 1; }
+    if (i >= after.Len() || after.Substr(i, 1) != "\"") { return ""; }
+    i += 1;
+    var out = "";
+    while (i < after.Len()) {
+        let c = after.Substr(i, 1);
+        if (c == "\"") { return out; }
+        if (c == "\\") {
+            if (i + 1 >= after.Len()) { return ""; }
+            let e = after.Substr(i + 1, 1);
+            if (e == "n") { out += "\n"; }
+            else if (e == "r") { out += "\r"; }
+            else if (e == "t") { out += "\t"; }
+            else { out += e; }
+            i += 2;
+            continue;
+        }
+        out += c;
+        i += 1;
+    }
+    return "";
+}
+
+fn StripV(tag:string)->string {
+    var t = tag.Trim();
+    if (t.StartsWith("v")) { t = t.Substr(1, t.Len() - 1); }
+    return t;
+}
+
+fn Reject(code:int64,message:string)->string {
+    return "\{\"ok\":false,\"format\":\"be.update/1\",\"code\":" + ToString(code) +
+        ",\"error\":" + proto.Quote(message) + "\}";
+}
+
+fn ResolveRelease(apiBase:string,releaseBase:string,target:string,tagWanted:string,
+    sumsOverride:string)->string {
+    var url = apiBase + "/latest";
+    if (tagWanted != "") { url = apiBase + "/tags/v" + tagWanted; }
+    let extra:List<string> = List.New();
+    extra.Push("-ApiUrl"); extra.Push(url);
+    let raw = Transport("check", extra, ".");
+    let m = proto.ParseFlatObject(raw);
+    if (!m.Has("ok") || m.Get("ok") != "true") { return Reject(5, raw); }
+    let body = m.Get("raw");
+    let tag = StripV(m.Get("tag"));
+    if (tagWanted != "" && tag != tagWanted) { return Reject(5, "requested tag mismatch"); }
+    let asset = proto.ReleaseAssetName(tag, target);
+    if (asset == "") { return Reject(2, "invalid release version"); }
+    let pos = body.IndexOf(proto.Quote(asset));
+    if (pos < 0) { return Reject(5, "release has no asset " + asset); }
+    let anchor = Math.Imax(0, pos - 512);
+    var downloadUrl = ExtractJsonString(body, "browser_download_url", anchor);
+    if (downloadUrl == "") {
+        downloadUrl = ExtractJsonString(body, "browser_download_url", 0);
+    }
+    if (downloadUrl == "") {
+        downloadUrl = releaseBase + "/download/v" + tag + "/" + asset;
+    }
+    if (!downloadUrl.StartsWith("https://") && !downloadUrl.StartsWith("http://127.0.0.1:")) {
+        return Reject(5, "unsafe asset URL");
+    }
+    var digest = ExtractJsonString(body, "digest", anchor);
+    if (digest == "") { digest = ExtractJsonString(body, "digest", 0); }
+    var sha = "";
+    if (digest.StartsWith("sha256:")) { sha = digest.Substr(7, digest.Len() - 7).ToLower(); }
+    if (sha.Len() != 64) {
+        let sumsUrl = sumsOverride;
+        var sums = "";
+        if (sumsUrl != "") { sums = FetchText(sumsUrl); }
+        else { sums = FetchText(releaseBase + "/download/v" + tag + "/SHA256SUMS.txt"); }
+        sha = proto.ParseChecksums(sums, asset);
+    }
+    if (sha.Len() != 64) { return Reject(5, "missing SHA-256 checksum for " + asset); }
+    return "\{\"ok\":true,\"tag\":" + proto.Quote(tag) + ",\"asset\":" + proto.Quote(asset) +
+        ",\"url\":" + proto.Quote(downloadUrl) + ",\"sha256\":" + proto.Quote(sha) + "\}";
+}
+
+fn Report(current:string,target:string,release:string,platform:string,arch:string,
+    packaged:bool,verified:bool,notice:string)->string {
+    let r = proto.ParseFlatObject(release);
+    var available = false;
+    if (r.Has("tag")) { available = r.Get("tag") != current; }
+    var tag = current;
+    var asset = "";
+    var url = "";
+    var sha = "";
+    if (r.Has("tag")) { tag = r.Get("tag"); }
+    if (r.Has("asset")) { asset = r.Get("asset"); }
+    if (r.Has("url")) { url = r.Get("url"); }
+    if (r.Has("sha256")) { sha = r.Get("sha256"); }
+    var errorField = "";
+    let rr = proto.ParseFlatObject(release);
+    if (rr.Has("error")) { errorField = ",\"error\":" + proto.Quote(rr.Get("error")); }
+    return "\{\"ok\":true,\"format\":\"be.update/1\",\"current\":" + proto.Quote(current) +
+        ",\"latest\":" + proto.Quote(tag) + ",\"updateAvailable\":" + ToString(available) +
+        ",\"platform\":" + proto.Quote(platform) + ",\"arch\":" + proto.Quote(arch) +
+        ",\"target\":" + proto.Quote(target) + ",\"asset\":" + proto.Quote(asset) +
+        ",\"url\":" + proto.Quote(url) + ",\"sha256\":" + proto.Quote(sha) +
+        ",\"packaged\":" + ToString(packaged) + ",\"verified\":" + ToString(verified) +
+        ",\"notice\":" + proto.Quote(notice) + errorField + "\}";
+}
+
+fn Install(version:string,installRoot:string,apiBase:string,releaseBase:string,
+    target:string,sumsOverride:string,dryRun:bool)->string {
+    let packaged = target == "windows-x64" || target == "macos-arm64";
+    if (!packaged) {
+        return Reject(3, "Linux release packaging and validation are deferred; update route is reserved only");
+    }
+    var preArgs:List<string> = List.New();
+    preArgs.Push("-InstallRoot"); preArgs.Push(installRoot);
+    let pre = proto.ParseFlatObject(Transport("preflight", preArgs, "."));
+    if (!pre.Has("ok") || pre.Get("ok") != "true") {
+        return Reject(3, "running Editor or build processes must exit before update: " + pre.Get("running"));
+    }
+    let release = ResolveRelease(apiBase, releaseBase, target, version, sumsOverride);
+    let r = proto.ParseFlatObject(release);
+    if (!r.Has("ok") || r.Get("ok") != "true") { return release; }
+    let tag = r.Get("tag");
+    let sha = r.Get("sha256");
+    let stage = ".be/update/staging/" + tag;
+    let archive = stage + "/" + r.Get("asset");
+    if (dryRun) {
+        return "\{\"ok\":true,\"format\":\"be.update/1\",\"code\":0,\"dryRun\":true,\"action\":\"update\"," +
+            "\"target\":" + proto.Quote(target) + ",\"version\":" + proto.Quote(tag) +
+            ",\"asset\":" + proto.Quote(r.Get("asset")) + ",\"sha256\":" + proto.Quote(sha) +
+            ",\"installRoot\":" + proto.Quote(installRoot) + "\}";
+    }
+    let dl:List<string> = List.New();
+    dl.Push("-Url"); dl.Push(r.Get("url"));
+    dl.Push("-Out"); dl.Push(archive);
+    dl.Push("-Sha256"); dl.Push(sha);
+    let down = Transport("download", dl, ".");
+    let dm = proto.ParseFlatObject(down);
+    if (!dm.Has("ok") || dm.Get("ok") != "true") {
+        if (FileExists(archive)) { Sys.FsRemove(archive); }
+        return Reject(5, "download or checksum failed: " + down);
+    }
+    // Transport verifies SHA-256 byte-exactly before publishing the staged file.
+    // Re-check that reported digest and, for files within the 1 MiB Wang read
+    // limit, independently recompute SHA-256 in Wang.
+    if (!dm.Has("sha256") || !proto.ConstantTimeEq(dm.Get("sha256").ToLower(), sha)) {
+        if (FileExists(archive)) { Sys.FsRemove(archive); }
+        return Reject(5, "download SHA-256 mismatch; staging removed and installation untouched");
+    }
+    let smallHex = ReadHexText(archive, 1048576);
+    if (smallHex != "" && !proto.ConstantTimeEq(Crypto.Sha256Hex(smallHex).ToLower(), sha)) {
+        Sys.FsRemove(archive);
+        return Reject(5, "SHA-256 mismatch; staging removed and installation untouched");
+    }
+    let payload = stage + "/payload";
+    var ex:List<string> = List.New();
+    ex.Push("-Url"); ex.Push(archive);
+    ex.Push("-PayloadDir"); ex.Push(payload);
+    let extracted = proto.ParseFlatObject(Transport("extract", ex, "."));
+    if (!extracted.Has("ok") || extracted.Get("ok") != "true") {
+        return Reject(5, "ZIP extraction failed");
+    }
+    let current = CurrentVersion(".");
+    let backupDir = ".be/update/backups/" + current;
+    var bk:List<string> = List.New();
+    bk.Push("-InstallRoot"); bk.Push(installRoot);
+    bk.Push("-BackupDir"); bk.Push(backupDir);
+    let backed = proto.ParseFlatObject(Transport("backup", bk, "."));
+    if (!backed.Has("ok") || backed.Get("ok") != "true") {
+        return Reject(5, "backup failed");
+    }
+    var ap:List<string> = List.New();
+    ap.Push("-InstallRoot"); ap.Push(installRoot);
+    ap.Push("-PayloadDir"); ap.Push(payload);
+    let applied = proto.ParseFlatObject(Transport("apply", ap, "."));
+    if (!applied.Has("ok") || applied.Get("ok") != "true") {
+        return Reject(5, "apply failed");
+    }
+    let meta = "\{\"version\":" + proto.Quote(tag) + ",\"previous\":" + proto.Quote(current) +
+        ",\"sha256\":" + proto.Quote(sha) + ",\"backup\":" + proto.Quote(backupDir) + "\}";
+    WriteText(installRoot + "/.be-update.json", meta);
+    WriteText(".be/update/history.json", meta);
+    return "\{\"ok\":true,\"format\":\"be.update/1\",\"action\":\"update\",\"version\":" +
+        proto.Quote(tag) + ",\"previous\":" + proto.Quote(current) +
+        ",\"target\":" + proto.Quote(target) + ",\"sha256\":" + proto.Quote(sha) +
+        ",\"installRoot\":" + proto.Quote(installRoot) + "\}";
+}
+
+fn Rollback(version:string,installRoot:string,apiBase:string,releaseBase:string,
+    target:string,sumsOverride:string,dryRun:bool)->string {
+    let meta = proto.ParseFlatObject(ReadText(installRoot + "/.be-update.json", 4096));
+    var wanted = version;
+    if (wanted == "" && meta.Has("previous")) { wanted = meta.Get("previous"); }
+    if (wanted == "") { return Reject(3, "no previous version recorded; specify be rollback <version>"); }
+    let backupDir = ".be/update/backups/" + wanted;
+    if (FileExists(backupDir) && !dryRun) {
+        var preArgs:List<string> = List.New();
+    preArgs.Push("-InstallRoot"); preArgs.Push(installRoot);
+    let pre = proto.ParseFlatObject(Transport("preflight", preArgs, "."));
+        if (!pre.Has("ok") || pre.Get("ok") != "true") {
+            return Reject(3, "running Editor or build processes must exit before rollback: " + pre.Get("running"));
+        }
+        var rb:List<string> = List.New();
+        rb.Push("-InstallRoot"); rb.Push(installRoot);
+        rb.Push("-BackupDir"); rb.Push(backupDir);
+        let restored = proto.ParseFlatObject(Transport("restore", rb, "."));
+        if (!restored.Has("ok") || restored.Get("ok") != "true") {
+            return Reject(5, "rollback restore failed");
+        }
+        let current = meta.Get("version");
+        let next = "\{\"version\":" + proto.Quote(wanted) + ",\"previous\":" + proto.Quote(current) +
+            ",\"sha256\":\"\",\"backup\":" + proto.Quote(backupDir) + "\}";
+        WriteText(installRoot + "/.be-update.json", next);
+        return "\{\"ok\":true,\"format\":\"be.update/1\",\"action\":\"rollback\",\"version\":" +
+            proto.Quote(wanted) + ",\"offline\":true,\"installRoot\":" + proto.Quote(installRoot) + "\}";
+    }
+    return Install(wanted, installRoot, apiBase, releaseBase, target, sumsOverride, dryRun);
+}
+
+fn main() {
+    let args = os.args();
+    let platform = os.platform();
+    let arch = HostArch();
+    let target = proto.RouteForPlatform(platform, arch);
+    let apiBase = OptionValue(args, "--api");
+    var base = DEFAULT_API;
+    if (apiBase != "") { base = apiBase; }
+    let releaseBase = OptionValue(args, "--release-base");
+    var rel = "https://github.com/" + DEFAULT_REPO + "/releases";
+    if (releaseBase != "") { rel = releaseBase; }
+    let sumsOverride = OptionValue(args, "--sums");
+    let installRoot = OptionValue(args, "--install-root");
+    var root = os.env("BE_INSTALL_ROOT");
+    if (installRoot != "") { root = installRoot; }
+    var dest = ".";
+    if (root != "") { dest = root; }
+    let current = CurrentVersion(".");
+    let dryRun = HasFlag(args, "--dry-run");
+    var mode = "check";
+    if (args.Len() > 0 && !args.Get(0).StartsWith("--")) { mode = args.Get(0); }
+    var report = "";
+    if (mode == "check") {
+        if (target == "") { Io.Println(Reject(3, "unsupported platform/arch for update route")); os.exit(3); }
+        let packaged = target == "windows-x64" || target == "macos-arm64";
+        var notice = "Linux release packaging and validation are deferred";
+        if (packaged) { notice = ""; }
+        let release = ResolveRelease(base, rel, target, "", sumsOverride);
+        if (os.env("BE_UPDATE_DEBUG") == "1") { Io.Println("DEBUG release=" + release); }
+        report = Report(current, target, release, platform, arch, packaged, packaged, notice);
+        Io.Println(report);
+        os.exit(0);
+    }
+    if (target == "") { Io.Println(Reject(3, "unsupported platform/arch for update route")); os.exit(3); }
+    if (mode == "latest" || mode == "update") {
+        report = Install("", dest, base, rel, target, sumsOverride, dryRun);
+    } else if (mode == "rollback") {
+        var wanted = "";
+        var i:int32 = 1;
+        while (i < args.Len()) {
+            let token = args.Get(i as int32);
+            if (token.StartsWith("--")) {
+                if (token == "--install-root" || token == "--api" || token == "--release-base" || token == "--sums") { i += 2; }
+                else { i += 1; }
+            } else {
+                wanted = token;
+                i += 1;
+            }
+        }
+        report = Rollback(wanted, dest, base, rel, target, sumsOverride, dryRun);
+    } else {
+        report = Install(StripV(mode), dest, base, rel, target, sumsOverride, dryRun);
+    }
+    Io.Println(report);
+    let final = proto.ParseFlatObject(report);
+    if (!final.Has("code")) { os.exit(0); }
+    os.exit(Json.AsI64(Json.Parse(final.Get("code"))));
+}

@@ -21,6 +21,11 @@
 #   be editor patch PROJECT game|scene --expect REVISION --FIELD VALUE ...
 #   be render   run the packed binary: demo | editor | game | bench
 #   be pack [plan] [msi]     portable ZIP by default, plan creates no artifacts
+#   be ci plan|pack|project|verify [-Target T] [-Version V] [-Project P] [-Plan]   headless CI build (no Editor)
+#   be remote serve|config|submit|request|artifact [...]   intranet remote build service / client
+#   be update check|latest|<version>|rollback [version] [--dry-run]   explicit self-update / rollback
+#   be sdk list|status|ensure [MACRO|all] [--dry-run]   optional sibling SDK repos (Unity-UPM style)
+#   be libraries   resolve official Wang libraries from current compiler install
 #   be library list PACKAGE | verify PACKAGE GROUP | import PACKAGE GROUP PROJECT | export PACKAGE NEW_DIRECTORY [RESOURCE ...]
 #   be art inspect FILE | stage FILE NAME NEW_DIRECTORY | import FILE NAME PROJECT
 #   be asset ensure PROJECT | verify PROJECT | resolve PROJECT ID | refs PROJECT [ID] | pin PROJECT [ID] | rename PROJECT ASSET NAME | move PROJECT ASSET PATH | aseprite PROJECT ASSET [FRAME] | gltf PROJECT ASSET [--skinned] | mmd PROJECT ASSET [--motion assets/clip.vmd] [--textures]
@@ -683,6 +688,98 @@ switch ($Command.ToLower()) {
         }
         & "$scripts/pack.ps1" -Plan:($Rest -contains 'plan') -Msi:($Rest -contains 'msi')
     }
+    "ci" {
+        $opts=@{}
+        $i=0
+        while ($i -lt $Rest.Count) {
+            $token=$Rest[$i]
+            if ($token -cnotmatch '^--[A-Za-z][A-Za-z0-9-]*$') {
+                if (!$opts.ContainsKey('Action')) { $opts.Action=$token; $i++; continue }
+                throw "Unknown ci argument: $token"
+            }
+            if ($token -in '--plan','--msi','--no-model','--no-downloader') {
+                $opts[$token.TrimStart('-').Replace('-','')]=$true
+                $i++
+            } elseif ($token -in '--target','--version','--project','--out') {
+                if ($i+1 -ge $Rest.Count) { throw "Missing value for $token" }
+                $opts[$token.TrimStart('-')]=$Rest[$i+1]
+                $i+=2
+            } else { throw "Unknown ci option: $token" }
+        }
+        $forward=@{ Action=$(if($opts.ContainsKey('Action')){$opts.Action}else{'plan'}) }
+        foreach ($k in 'Target','Version','Project','Out') { if ($opts.ContainsKey($k)) { $forward[$k]=$opts[$k] } }
+        foreach ($pair in @(@('plan','Plan'),@('msi','Msi'),@('nomodel','NoModel'),@('nodownloader','NoDownloader'))) {
+            if ($opts.ContainsKey($pair[0])) { $forward[$pair[1]]=$true }
+        }
+        & "$root/tools/be-build.ps1" @forward
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        return
+    }
+    "update" {
+        $sub=if($Rest.Count){$Rest[0]}else{'check'}
+        $opts=@{}
+        $start=1
+        if ($sub -cin @('check','latest','update','rollback')) { $opts.Action=$sub }
+        elseif ($sub -cmatch '^\d+\.\d+\.\d+') { $opts.Action='update'; $opts.Version=$sub }
+        else { throw 'Usage: be update check|latest|<version>|rollback [version] [--dry-run] [--install-root DIR]' }
+        $i=$start
+        while ($i -lt $Rest.Count) {
+            $token=$Rest[$i]
+            if ($token -ceq '--dry-run') { $opts.DryRun=$true; $i++ }
+            elseif ($token -in @('--install-root','--api','--release-base','--sums') -and $i+1 -lt $Rest.Count) {
+                $opts[$token.TrimStart('-')]=$Rest[$i+1]; $i+=2
+            } elseif (!$token.StartsWith('-') -and ($opts.Action -ceq 'rollback' -or $opts.Action -ceq 'update') -and !$opts.ContainsKey('Version')) {
+                $opts.Version=$token; $i++
+            } else { throw 'Usage: be update check|latest|<version>|rollback [version] [--dry-run] [--install-root DIR]' }
+        }
+        & "$root/tools/be-build.ps1" @opts
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        return
+    }
+    "libraries" {
+        if ($Rest.Count) { throw 'Usage: be libraries' }
+        & "$root/tools/wang-libraries.ps1"
+        return
+    }
+    "sdk" {
+        $sub=if($Rest.Count){$Rest[0]}else{'list'}
+        if ($sub -cnotin @('list','status','ensure')) { throw 'Usage: be sdk list|status|ensure [MACRO|all] [--dry-run] [--sibling-root DIR]' }
+        $opts=@{ Action=$sub }
+        $i=1
+        while ($i -lt $Rest.Count) {
+            $token=$Rest[$i]
+            if ($token -ceq '--dry-run') { $opts.DryRun=$true; $i++ }
+            elseif ($token -ceq '--sibling-root' -and $i+1 -lt $Rest.Count) { $opts.SiblingRoot=$Rest[$i+1]; $i+=2 }
+            elseif (!$token.StartsWith('-') -and !$opts.ContainsKey('Macro')) { $opts.Macro=$token; $i++ }
+            else { throw 'Usage: be sdk list|status|ensure [MACRO|all] [--dry-run] [--sibling-root DIR]' }
+        }
+        & "$root/tools/sdk-repos.ps1" @opts
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        return
+    }
+    "remote" {
+        $sub=if($Rest.Count){$Rest[0]}else{'serve'}
+        if ($sub -cnotin @('serve','config','submit','request','artifact')) {
+            throw 'Usage: be remote serve|config|submit|request|artifact [options]'
+        }
+        $opts=@{ Mode=$sub }
+        $i=1
+        while ($i -lt $Rest.Count) {
+            $token=$Rest[$i]
+            if ($token -in @('--allow-lan','--quiet')) { $opts[$token.TrimStart('-').Replace('-','')]=$true; $i++ }
+            elseif ($token -in @('--bind','--port','--password','--token','--owner-pid','--max-requests','--url','--method','--path','--body','--job','--out','--config') -and $i+1 -lt $Rest.Count) {
+                $name=$token.TrimStart('-').Replace('-','')
+                if ($name -in 'port','ownerpid','maxrequests') { $opts[$name]=[int]$Rest[$i+1] }
+                else { $opts[$name]=$Rest[$i+1] }
+                $i+=2
+            } elseif (!$token.StartsWith('-') -and $sub -eq 'submit' -and !$opts.ContainsKey('Body')) {
+                $opts.Body=$token; $i++
+            } else { throw 'Usage: be remote serve|config|submit|request|artifact [options]' }
+        }
+        & "$root/tools/remote-build.ps1" @opts
+        if ($LASTEXITCODE) { exit $LASTEXITCODE }
+        return
+    }
     "shots" {
         $beDir = Join-Path $root "build/be"
         $exe = Get-BeBuiltExecutable $beDir 'blackengine'
@@ -717,6 +814,6 @@ switch ($Command.ToLower()) {
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }
     default {
-        "usage: be <editor inspect PROJECT agent|editor inspect PROJECT scene --query TEXT|editor preview PROJECT game|scene --expect SHA ...|asmdef validate DIR|asmdef prune DIR --entries a,b|demo reef|dungeon|pet [check|play|proof]|ide [open] vscode|openidea ...|ide tasks ...|asset vfx PROJECT ASSET ...|asset live2d PROJECT ASSET [--sample MS]|audit check PROJECT REGION/VENDOR|audit stage PROJECT REGION/VENDOR NEW_DIRECTORY|library list|verify|import|export ...|assetbundle pack|list|read ...|serve -Project DIR [-Mode feed|cdn|auto|static] [-Port 6570]|-Root DIR [-Port 6570]|pm [build|test|open PROJECT]|goals [open|all|json|pending|report]|table WORKBOOK.xlsx SHEET|cui texture INPUT.png FORMAT NEW.ktx|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|sync|push|impact [SOURCE ...]|dev [SELECTOR ...]|unit SELECTOR ...|test auto/SELECTOR ...|shader [verify|lint|sources|probe]|hot [-IncludeLive] [-IncludeSchema] [-Project P]|agent tools|resources|resource URI|stats|call TOOL [JSON]|batch JSON|pack [text]|render [mode]|pack [plan] [msi]|shots|verify-shots|status>"
+        "usage: be <editor inspect PROJECT agent|editor inspect PROJECT scene --query TEXT|editor preview PROJECT game|scene --expect SHA ...|asmdef validate DIR|asmdef prune DIR --entries a,b|demo reef|dungeon|pet [check|play|proof]|ide [open] vscode|openidea ...|ide tasks ...|asset vfx PROJECT ASSET ...|asset live2d PROJECT ASSET [--sample MS]|audit check PROJECT REGION/VENDOR|audit stage PROJECT REGION/VENDOR NEW_DIRECTORY|library list|verify|import|export ...|assetbundle pack|list|read ...|serve -Project DIR [-Mode feed|cdn|auto|static] [-Port 6570]|-Root DIR [-Port 6570]|pm [build|test|open PROJECT]|goals [open|all|json|pending|report]|table WORKBOOK.xlsx SHEET|cui texture INPUT.png FORMAT NEW.ktx|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|sync|push|impact [SOURCE ...]|dev [SELECTOR ...]|unit SELECTOR ...|test auto/SELECTOR ...|shader [verify|lint|sources|probe]|hot [-IncludeLive] [-IncludeSchema] [-Project P]|agent tools|resources|resource URI|stats|call TOOL [JSON]|batch JSON|pack [text]|render [mode]|pack [plan] [msi]|ci plan|pack|project|verify [--target T] [--version V] [--project P] [--plan]|remote serve|config|submit|request|artifact [options]|update check|latest|<version>|rollback [version] [--dry-run]|sdk list|status|ensure [MACRO|all] [--dry-run]|libraries|shots|verify-shots|status>"
     }
 }

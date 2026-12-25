@@ -1830,3 +1830,26 @@ pub fn LastError(s: Store) -> string
 
 - 原生宿主 `tools/android/UpdateManifest.java`、`tools/ios/Bem3.swift`、`tools/windows/emit-host.ps1` 与纯 Wang `src/core/SceneFormat.wang` 统一 BEM3 上限 138674680 字节 / 1048576 三角形，解码为 21（或 120）头 f32 + 每三角形 33 f32；BE2 仍限 8650836 字节 / 65536 三角形。
 - `src/render/NativeGpuKernels.wang`：`VsmPageTableKernel`、`VisibilityResolveKernel`、`ComputeGiKernel` 分别发射 `msl`、`glsl450`、`hlsl6`，与 WebGPU VSM 页表（4 页 level-1 clipmap）、`r32uint` 可见性缓冲、Fibonacci 光线计算 GI 算法一致；`KernelCode{ok,error,target,source,hash}`。
+
+
+## 2026-12-25 内网远程构建、无窗口 CI 与显式自更新
+
+- **be.remote-build/1**（`src/tools/RemoteBuildProtocol.wang`、`src/tools/RemoteBuildServer.wang`、`src/tools/RemoteBuildClient.wang`、`tools/remote-build.ps1`）：默认配置 `<engine>/.be/remote-build.json` = `{"format":"be.remote-build/1","enabled":true,"bind":"0.0.0.0","port":6571,"password":"root","token":"","allowLan":true}`；编辑器启动默认拉起，退出即停。路由 `GET /health`（免鉴权）、`GET /info`、`GET /jobs`、`POST /jobs`、`GET /jobs/<id>`、`GET /jobs/<id>/log`、`GET /jobs/<id>/artifact`（307 一次性令牌下载）。认证 `Authorization: Basic <Base64(root:password)>` 或 `X-Build-Token`，定长 SHA-256 恒定时间比较；请求体 ≤65536 字节、日志 ≤16384 字节、仅白名单动作 `plan|pack|project|verify`。
+- `src/tools/RemoteBuildProtocol.wang`：`Format()->string`、`DefaultPassword()->string`、`DefaultPort()->int64`、`MaxBody()->int64`、`Quote(s:string)->string`、`ParseFlatObject(text:string)->Map<string,string>`、`ConstantTimeEq(a,b:string)->bool`、`Base64SafeDecode(text:string)->string`、`AuthCheck(authorization,tokenHeader,password,token:string)->bool`、`AuthHeader(password:string)->string`、`ConfigDefault()->string`、`ConfigMerge(raw:string)->string`、`JobValidate(raw:string)->string`、`RouteForPlatform(platform,arch:string)->string`、`ReleaseAssetName(version,target:string)->string`、`ParseChecksums(text,name:string)->string`、`StatusJson(id,status,code,message,sha,artifact)->string`。
+- **be.ci/1**（`src/tools/BuildCli.wang`、`tools/be-build.ps1`、`tools/be.ps1 ci`）：`-Job <dir>` 或直接 `-Action plan|pack|project|verify [-Target T] [-Version V] [-Project P] [--plan] [--msi]`；单行 JSON，退出码 `0` 成功 / `2` 请求非法 / `3` 平台或策略拒绝 / `4` 构建失败 / `5` 网络或更新失败；仅通过固定 argv 调用 `scripts/pack-universal.ps1` 与 `tools/player.ps1`，不执行请求携带的命令。
+- `scripts/pack-universal.ps1 -Target windows-x64|macos-arm64|linux-x64|linux-arm64 [-Version V] [-Msi] [-WithModel:bool] [-WithDownloader:bool] [-Plan]`：输出 `be.pack/1` 计划或 `dist/blackengine-<version>-<target>.zip` + `SHA256SUMS.txt`；Linux 路线仅 `-Plan`。
+- **be.update/1**（`src/tools/SelfUpdate.wang`、`tools/update-transport.ps1`、`tools/be.ps1 update check|latest|<version>|rollback [version] [--dry-run] [--install-root DIR]`）：只读检查、显式下载安装与离线回滚；SHA-256 来自 GitHub release digest 或 `SHA256SUMS.txt`，安装前目标目录进程预检，历史写在 `.be/update/history.json` 与 `<installRoot>/.be-update.json`。Windows x64 与 macOS arm64 为完整路线；Linux 保留代码路线但本轮不打包/不验证。
+
+
+## 2026-12-25 可选 SDK 独立兄弟仓库与宏门控
+
+- **be.sdk-repos/1**（`tools/sdk-repos.json`、`tools/sdk-repos.ps1`、`tools/sdk-macros.ps1`、`src/tools/SdkMacros.wang`）：采用 Unity UPM 风格可选包模型，BlackEngine 核心只保留宏注册表与门控，不含第三方 SDK 或 TeamVoice 源码；`be sdk list|status|ensure [MACRO|all] [--dry-run]` 仅在显式调用时按 README 官方 HTTPS 地址克隆兄弟目录，校验 `origin` 且绝不隐式下载。
+- 8 个宏：`SDK_ALIPAY`(1)、`SDK_GOOGLE_PLAY`(2)、`SDK_IOS`(4)、`SDK_MINIGAME_WX`(8)、`SDK_PHONE_LOGIN`(16)、`SDK_TAPTAP`(32)、`SDK_TEAMVOICE`(64)、`SDK_TENCENT`(128)，`FullMask()=255`；App 与小游戏位值一致。启用宏才从兄弟仓库 `src/Lib.wang`（TeamVoice 为 `src/*.wang`）暂存到构建目录并生成 `FeatureConfig.wang`，禁用包不暂存、不编译、不打包；缺库返回 `missing_sibling_repo`。
+
+
+## 2026-12-25 AI 分组创作工具与 VFX Prefab 命名
+
+- **blackengine.vfx-prefab/1**（`src/editor/VfxNaming.wang`、`src/editor/VfxStudio.wang`、`src/tools/VfxStudioTool.wang`）：文件名强制为 `vfx_world_{module}_{unique}.prefab`（3D 世界）或 `vfx_ui_{module}_{unique}.prefab`（UI/Canvas）；`module` 为小写 `[a-z][a-z0-9_]{0,31}`（无首尾及连续下划线），`unique` 为小写 `[a-z0-9][a-z0-9]{0,31}`。`Decode(text, filename)` 与 `VfxStudioPanel.Save(path)` 拒绝不符合规范的名称或路径。
+- `EditorState.vfx_studio: vfxstudio.VfxStudioPanel`；新增 `EditorVfxOpen`、`EditorVfxOpenText`、`EditorVfxOpenState`、`EditorVfxError`、`EditorVfxFileName`、`EditorVfxDocument`、`EditorVfxLayerCount`、`EditorVfxTextures`、`EditorVfxSelectLayer`、`EditorVfxAddLayer`、`EditorVfxDeleteLayer`、`EditorVfxEditField`、`EditorVfxSetTexture`、`EditorVfxSetFilter`、`EditorVfxSelectTextureAt`、`EditorVfxUndo`、`EditorVfxPreview`、`EditorVfxDraw`、`EditorVfxRuntimeBoundary`、`EditorVfxSave`、`EditorVfxLoad`、`EditorVfxBakeToProject`。
+- **blackengine.vfx-textures/1**（`editor/vfx-assets/catalog.json`）：96 张纯 Editor 内置程序化 RGBA 贴图（12 家族 × 8 变体）与 12 份预设，路径始终在 `editor/vfx-assets/`，不进 Player 运行时包；`studio.BakeForProject` 导出到工程时烘焙为 `assets/vfx/textures/<id>.png` 并要求 `RuntimeBoundary(doc)` 为真。
+- **blackengine.plugin-tags/1**（`tools/plugin-tags.csv` + 每插件 `tags.csv`）：CSV 自打标签与主索引，AI 分组包含 `BlackEngine-VfxStudio`、`BlackEngine-PixelStudio`、`BlackEngine-AudioStudio`、`BlackEngine-DCC-Blender`、`BlackEngine-MCP-Tripo`、`BlackEngine-MCP-Suno`、`vbuilder`。

@@ -1,0 +1,486 @@
+// BlackEngine — remote build / CI shared protocol (pure Wang, deterministic).
+// Flat JSON object codec avoids fatal Json.Parse traps on untrusted HTTP input.
+@Version("1")
+
+let FORMAT:string = "be.remote-build/1";
+let DEFAULT_PASSWORD:string = "root";
+let DEFAULT_USER:string = "root";
+let DEFAULT_PORT:int64 = 6571;
+let MAX_BODY:int64 = 65536;
+let MAX_LOG:int64 = 16384;
+
+pub fn Format()->string { return FORMAT; }
+pub fn DefaultPassword()->string { return DEFAULT_PASSWORD; }
+pub fn DefaultPort()->int64 { return DEFAULT_PORT; }
+pub fn MaxBody()->int64 { return MAX_BODY; }
+
+pub fn Quote(s:string)->string {
+    var out = "\"";
+    var i:int32 = 0;
+    while (i < s.Len()) {
+        let c = s.Substr(i, 1);
+        if (c == "\"") { out += "\\\""; }
+        else if (c == "\\") { out += "\\\\"; }
+        else if (c == "\n") { out += "\\n"; }
+        else if (c == "\r") { out += "\\r"; }
+        else if (c == "\t") { out += "\\t"; }
+        else {
+            let code = c.AsBytes()[0];
+            if (code < 32) {
+                out += "\\u" + Hex4(code);
+            } else {
+                out += c;
+            }
+        }
+        i += 1;
+    }
+    return out + "\"";
+}
+
+fn Hex4(n:int64)->string {
+    let digits = "0123456789abcdef";
+    var out = "";
+    var v = n;
+    var i:int32 = 0;
+    while (i < 4) {
+        out = digits.Substr((v % 16) as int32, 1) + out;
+        v = v / 16;
+        i += 1;
+    }
+    return out;
+}
+
+// Strict flat JSON object: keys are quoted identifiers, values are quoted strings,
+// true/false, or integers. Returns an empty map on any malformed input.
+pub fn ParseFlatObject(text:string)->Map<string,string> {
+    let out:Map<string,string> = Map.New();
+    let src = text.Trim();
+    if (src.Len() < 2 || !src.StartsWith("\{") || !src.EndsWith("\}")) { return out; }
+    var i:int32 = 1;
+    let end:int32 = src.Len() - 1;
+    while (i <= end) {
+        while (i < end && (src.Substr(i, 1) == " " || src.Substr(i, 1) == "\t" ||
+            src.Substr(i, 1) == "\r" || src.Substr(i, 1) == "\n")) { i += 1; }
+        if (i >= end) { return Map.New(); }
+        if (src.Substr(i, 1) != "\"") { return Map.New(); }
+        let key = ReadJsonString(src, i, end);
+        if (key.error || key.next > end) { return Map.New(); }
+        i = key.next;
+        while (i < end && (src.Substr(i, 1) == " " || src.Substr(i, 1) == "\t")) { i += 1; }
+        if (i >= end || src.Substr(i, 1) != ":") { return Map.New(); }
+        i += 1;
+        while (i < end && (src.Substr(i, 1) == " " || src.Substr(i, 1) == "\t")) { i += 1; }
+        if (i >= end) { return Map.New(); }
+        if (src.Substr(i, 1) == "\"") {
+            let value = ReadJsonString(src, i, end);
+            if (value.error || value.next > end) { return Map.New(); }
+            out.Set(key.text, value.text);
+            i = value.next;
+        } else {
+            let start = i;
+            while (i < end && src.Substr(i, 1) != "," && src.Substr(i, 1) != " " &&
+                src.Substr(i, 1) != "\t" && src.Substr(i, 1) != "\r" && src.Substr(i, 1) != "\n") { i += 1; }
+            let token = src.Substr(start, i - start);
+            if (!IsScalarToken(token)) { return Map.New(); }
+            out.Set(key.text, token);
+        }
+        while (i < end && (src.Substr(i, 1) == " " || src.Substr(i, 1) == "\t" ||
+            src.Substr(i, 1) == "\r" || src.Substr(i, 1) == "\n")) { i += 1; }
+        if (i == end) { break; }
+        if (src.Substr(i, 1) != ",") { return Map.New(); }
+        i += 1;
+    }
+    return out;
+}
+
+class JsonRead {
+    text:string; next:int32; error:bool;
+}
+
+fn ReadJsonString(src:string, start:int32, end:int32)->JsonRead {
+    var i = start + 1;
+    var out = "";
+    while (i < end) {
+        let c = src.Substr(i, 1);
+        if (c == "\"") {
+            return new JsonRead { text: out, next: i + 1, error: false };
+        }
+        if (c == "\\") {
+            if (i + 1 >= end) { return new JsonRead { text: "", next: i, error: true }; }
+            let e = src.Substr(i + 1, 1);
+            if (e == "\"") { out += "\""; }
+            else if (e == "\\") { out += "\\"; }
+            else if (e == "n") { out += "\n"; }
+            else if (e == "r") { out += "\r"; }
+            else if (e == "t") { out += "\t"; }
+            else if (e == "/") { out += "/"; }
+            else if (e == "u") {
+                if (i + 5 >= end) { return new JsonRead { text: "", next: i, error: true }; }
+                let h = src.Substr(i + 2, 4);
+                let code = HexVal4(h);
+                if (code < 0 || code > 126) { return new JsonRead { text: "", next: i, error: true }; }
+                let raw = Bytes.New(1);
+                raw[0] = code as int32;
+                out += raw.AsString();
+            } else { return new JsonRead { text: "", next: i, error: true }; }
+            i += 2;
+            continue;
+        }
+        if (c.AsBytes()[0] < 32) { return new JsonRead { text: "", next: i, error: true }; }
+        out += c;
+        i += 1;
+    }
+    return new JsonRead { text: "", next: i, error: true };
+}
+
+fn HexVal4(h:string)->int64 {
+    if (h.Len() != 4) { return -1; }
+    var v:int64 = 0;
+    var i:int32 = 0;
+    while (i < 4) {
+        let c = h.Substr(i, 1);
+        var d:int64 = -1;
+        if (c >= "0" && c <= "9") { d = ParseDigit(c); }
+        else if (c >= "a" && c <= "f") { d = 10 + ParseDigit(c) - 1; }
+        else if (c >= "A" && c <= "F") { d = 10 + ParseDigit(c) - 1; }
+        if (d < 0) { return -1; }
+        v = v * 16 + d;
+        i += 1;
+    }
+    return v;
+}
+
+fn ParseDigit(c:string)->int64 {
+    return Json.AsI64(Json.Parse(c));
+}
+
+fn IsScalarToken(token:string)->bool {
+    if (token == "true" || token == "false" || token == "null") { return true; }
+    if (token.Len() == 0) { return false; }
+    var i:int32 = 0;
+    while (i < token.Len()) {
+        let c = token.Substr(i, 1);
+        if ("0123456789-".IndexOf(c) < 0) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// Constant-time comparison over fixed-length SHA-256 digests (64 hex chars).
+pub fn ConstantTimeEq(a:string,b:string)->bool {
+    let ha = Crypto.Sha256(a);
+    let hb = Crypto.Sha256(b);
+    var diff:int64 = 0;
+    var i:int32 = 0;
+    while (i < 64) {
+        let x = ha.Substr(i, 1);
+        let y = hb.Substr(i, 1);
+        if (x != y) { diff += 1; }
+        i += 1;
+    }
+    return diff == 0;
+}
+
+pub fn Base64SafeDecode(text:string)->string {
+    if (text.Len() == 0 || text.Len() % 4 != 0 || text.Len() > 4096) { return ""; }
+    var pad:int32 = 0;
+    var i:int32 = 0;
+    while (i < text.Len()) {
+        let c = text.Substr(i, 1);
+        if (c == "=") {
+            pad += 1;
+            if (i < text.Len() - 2) { return ""; }
+        } else if ("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".IndexOf(c) < 0) {
+            return "";
+        }
+        i += 1;
+    }
+    if (pad > 2) { return ""; }
+    return Crypto.Base64Decode(text);
+}
+
+pub fn AuthCheck(authorization:string, tokenHeader:string, password:string, token:string)->bool {
+    if (token != "" && tokenHeader != "" && ConstantTimeEq(tokenHeader, token)) { return true; }
+    if (!authorization.StartsWith("Basic ")) { return false; }
+    let decoded = Base64SafeDecode(authorization.Substr(6, authorization.Len() - 6).Trim());
+    if (decoded == "") { return false; }
+    let colon = decoded.IndexOf(":");
+    if (colon < 0) { return false; }
+    let user = decoded.Substr(0, colon as int32);
+    let pass = decoded.Substr((colon + 1) as int32, decoded.Len() - colon - 1);
+    return ConstantTimeEq(user, DEFAULT_USER) && ConstantTimeEq(pass, password);
+}
+
+pub fn AuthHeader(password:string)->string {
+    return "Basic " + Crypto.Base64Encode(DEFAULT_USER + ":" + password);
+}
+
+pub fn ConfigDefault()->string {
+    return "\{\"format\":\"" + FORMAT + "\",\"enabled\":true,\"bind\":\"0.0.0.0\"," +
+        "\"port\":" + ToString(DEFAULT_PORT) + ",\"password\":\"" + DEFAULT_PASSWORD + "\"," +
+        "\"token\":\"\",\"allowLan\":true\}";
+}
+
+pub fn ConfigMerge(raw:string)->string {
+    let c = ParseFlatObject(raw);
+    var enabled = true;
+    var bind = "0.0.0.0";
+    var port = DEFAULT_PORT;
+    var password = DEFAULT_PASSWORD;
+    var token = "";
+    var allowLan = true;
+    if (c.Has("enabled")) {
+        if (c.Get("enabled") != "true" && c.Get("enabled") != "false") { return ""; }
+        enabled = c.Get("enabled") == "true";
+    }
+    if (c.Has("bind")) {
+        bind = c.Get("bind");
+        if (!SafeBind(bind)) { return ""; }
+    }
+    if (c.Has("port")) {
+        port = ParsePort(c.Get("port"));
+        if (port < 1024 || port > 65535) { return ""; }
+    }
+    if (c.Has("password")) {
+        password = c.Get("password");
+        if (password.Len() < 1 || password.Len() > 128 || password.Contains(":")) { return ""; }
+    }
+    if (c.Has("token")) {
+        token = c.Get("token");
+        if (token.Len() > 128 || token.Contains("\r") || token.Contains("\n")) { return ""; }
+    }
+    if (c.Has("allowLan")) {
+        if (c.Get("allowLan") != "true" && c.Get("allowLan") != "false") { return ""; }
+        allowLan = c.Get("allowLan") == "true";
+    }
+    return "\{\"format\":\"" + FORMAT + "\",\"enabled\":" + ToString(enabled) +
+        ",\"bind\":" + Quote(bind) + ",\"port\":" + ToString(port) +
+        ",\"password\":" + Quote(password) + ",\"token\":" + Quote(token) +
+        ",\"allowLan\":" + ToString(allowLan) + "\}";
+}
+
+fn SafeBind(bind:string)->bool {
+    if (bind.Len() < 1 || bind.Len() > 64) { return false; }
+    var i:int32 = 0;
+    while (i < bind.Len()) {
+        let c = bind.Substr(i, 1);
+        if ("0123456789.:".IndexOf(c) < 0 && c != "*") { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn ParsePort(text:string)->int64 {
+    if (text.Len() == 0 || text.Len() > 5) { return -1; }
+    var i:int32 = 0;
+    while (i < text.Len()) {
+        if ("0123456789".IndexOf(text.Substr(i, 1)) < 0) { return -1; }
+        i += 1;
+    }
+    return Json.AsI64(Json.Parse(text));
+}
+
+pub fn JobValidate(raw:string)->string {
+    if (raw.Len() == 0 || raw.Len() > MAX_BODY) { return ""; }
+    let req = ParseFlatObject(raw);
+    if (req.Len() == 0) { return ""; }
+    let keys = req.Keys();
+    let allowed = "action,target,version,project,msi,withModel,withDownloader,revision,out".Split(",");
+    var i:int32 = 0;
+    while (i < keys.Len()) {
+        let k = keys.Get(i as int32);
+        var found = false;
+        var j:int32 = 0;
+        while (j < allowed.Len()) {
+            if (allowed.Get(j as int32) == k) { found = true; }
+            j += 1;
+        }
+        if (!found) { return ""; }
+        i += 1;
+    }
+    if (!req.Has("action")) { return ""; }
+    let action = req.Get("action");
+    if (action != "plan" && action != "pack" && action != "project" && action != "verify") { return ""; }
+    var out = "\{\"action\":" + Quote(action);
+    if (req.Has("target")) {
+        let target = req.Get("target");
+        if (!AllowedTarget(action, target)) { return ""; }
+        out += ",\"target\":" + Quote(target);
+    }
+    if (req.Has("version")) {
+        let version = req.Get("version");
+        if (!ValidVersion(version)) { return ""; }
+        out += ",\"version\":" + Quote(version);
+    }
+    if (req.Has("project")) {
+        let project = req.Get("project");
+        if (!SafeProjectPath(project)) { return ""; }
+        out += ",\"project\":" + Quote(project);
+    }
+    if (req.Has("msi")) {
+        if (req.Get("msi") != "true" && req.Get("msi") != "false") { return ""; }
+        out += ",\"msi\":" + req.Get("msi");
+    }
+    if (req.Has("withModel")) {
+        if (req.Get("withModel") != "true" && req.Get("withModel") != "false") { return ""; }
+        out += ",\"withModel\":" + req.Get("withModel");
+    }
+    if (req.Has("withDownloader")) {
+        if (req.Get("withDownloader") != "true" && req.Get("withDownloader") != "false") { return ""; }
+        out += ",\"withDownloader\":" + req.Get("withDownloader");
+    }
+    if (req.Has("revision")) {
+        let revision = req.Get("revision");
+        if (!Hex64(revision)) { return ""; }
+        out += ",\"revision\":" + Quote(revision);
+    }
+    if (req.Has("out")) {
+        let outPath = req.Get("out");
+        if (!SafeRelativePath(outPath)) { return ""; }
+        out += ",\"out\":" + Quote(outPath);
+    }
+    return out + "\}";
+}
+
+fn AllowedTarget(action:string,target:string)->bool {
+    if (action == "project") {
+        return target == "windows" || target == "web" || target == "android" ||
+            target == "ios" || target == "wechat" || target == "douyin";
+    }
+    return target == "windows-x64" || target == "macos-arm64" ||
+        target == "linux-x64" || target == "linux-arm64";
+}
+
+fn ValidVersion(v:string)->bool {
+    if (v.Len() < 5 || v.Len() > 40) { return false; }
+    let parts = v.Split(".");
+    if (parts.Len() != 3) { return false; }
+    var i:int32 = 0;
+    while (i < 3) {
+        let p = parts.Get(i as int32);
+        if (p.Len() == 0) { return false; }
+        var j:int32 = 0;
+        while (j < p.Len()) {
+            if ("0123456789".IndexOf(p.Substr(j, 1)) < 0) { return false; }
+            j += 1;
+        }
+        i += 1;
+    }
+    let last = parts.Get(2);
+    let dash = last.IndexOf("-");
+    if (dash >= 0) {
+        let suffix = last.Substr((dash + 1) as int32, last.Len() - dash - 1);
+        if (suffix.Len() == 0) { return false; }
+        var k:int32 = 0;
+        while (k < suffix.Len()) {
+            let c = suffix.Substr(k, 1);
+            if ("abcdefghijklmnopqrstuvwxyz0123456789.-".IndexOf(c) < 0) { return false; }
+            k += 1;
+        }
+    }
+    return true;
+}
+
+fn Hex64(text:string)->bool {
+    if (text.Len() != 64) { return false; }
+    var i:int32 = 0;
+    while (i < 64) {
+        if ("0123456789abcdefABCDEF".IndexOf(text.Substr(i, 1)) < 0) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn SafeProjectPath(path:string)->bool {
+    if (path.Len() < 2 || path.Len() > 512 || path.Contains("..") || path.Contains("\0")) { return false; }
+    if (path.StartsWith("/") || (path.Len() >= 3 && path.Substr(1, 2) == ":\\")) { return true; }
+    return false;
+}
+
+fn SafeRelativePath(path:string)->bool {
+    if (path.Len() < 1 || path.Len() > 256 || path.Contains("..") || path.Contains("\0")) { return false; }
+    if (path.StartsWith("/") || path.Contains(":\\")) { return false; }
+    var i:int32 = 0;
+    while (i < path.Len()) {
+        let c = path.Substr(i, 1);
+        if ("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-/".IndexOf(c) < 0) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+pub fn RouteForPlatform(platform:string, arch:string)->string {
+    if (platform == "windows" && (arch == "x86_64" || arch == "x64" || arch == "amd64")) { return "windows-x64"; }
+    if (platform == "macos" && (arch == "arm64" || arch == "aarch64")) { return "macos-arm64"; }
+    if (platform == "linux" && (arch == "x86_64" || arch == "x64" || arch == "amd64")) { return "linux-x64"; }
+    if (platform == "linux" && (arch == "arm64" || arch == "aarch64")) { return "linux-arm64"; }
+    return "";
+}
+
+pub fn ReleaseAssetName(version:string,target:string)->string {
+    if (!ValidVersion(version) || target == "") { return ""; }
+    return "blackengine-" + version + "-" + target + ".zip";
+}
+
+pub fn ParseChecksums(text:string,name:string)->string {
+    let lines = text.Split("\n");
+    var i:int32 = 0;
+    while (i < lines.Len()) {
+        let line = lines.Get(i as int32).Trim();
+        if (line.Len() > 67 && Hex64(line.Substr(0, 64))) {
+            var rest = line.Substr(64, line.Len() - 64).Trim();
+            while (rest.StartsWith("*")) { rest = rest.Substr(1, rest.Len() - 1); }
+            if (rest == name || rest.EndsWith("/" + name)) { return line.Substr(0, 64).ToLower(); }
+        }
+        i += 1;
+    }
+    return "";
+}
+
+pub fn StatusJson(id:string,status:string,code:int64,message:string,sha:string,artifact:string)->string {
+    return "\{\"format\":\"" + FORMAT + "\",\"id\":" + Quote(id) +
+        ",\"status\":" + Quote(status) + ",\"code\":" + ToString(code) +
+        ",\"message\":" + Quote(message) + ",\"sha256\":" + Quote(sha) +
+        ",\"artifact\":" + Quote(artifact) + "\}";
+}
+
+@Test
+fn AuthDefaultRootAndConstantTime() {
+    AssertEq(AuthHeader("root"), "Basic cm9vdDpyb290");
+    AssertEq(AuthCheck(AuthHeader("root"), "", "root", ""), true);
+    AssertEq(AuthCheck(AuthHeader("wrong"), "", "root", ""), false);
+    AssertEq(AuthCheck("", "", "root", ""), false);
+    AssertEq(AuthCheck("Basic !!!", "", "root", ""), false);
+    AssertEq(AuthCheck("", "secret", "root", "secret"), true);
+    AssertEq(AuthCheck("", "wrong", "root", "secret"), false);
+    AssertEq(ConstantTimeEq("abc", "abc"), true);
+    AssertEq(ConstantTimeEq("abc", "abd"), false);
+}
+
+@Test
+fn FlatObjectAndJobAllowlist() {
+    let c = ConfigMerge("\{\"password\":\"custom\",\"port\":6572\}");
+    let m = ParseFlatObject(c);
+    AssertEq(m.Get("password"), "custom");
+    AssertEq(m.Get("port"), "6572");
+    AssertEq(m.Get("bind"), "0.0.0.0");
+    AssertEq(ParseFlatObject("\{bad json\}").Len(), 0);
+    AssertEq(JobValidate("\{\"action\":\"pack\",\"target\":\"windows-x64\",\"msi\":true\}"),
+        "\{\"action\":\"pack\",\"target\":\"windows-x64\",\"msi\":true\}");
+    AssertEq(JobValidate("\{\"action\":\"pack\",\"script\":\"evil.ps1\"\}"), "");
+    AssertEq(JobValidate("\{\"action\":\"exec\"\}"), "");
+    AssertEq(JobValidate("\{\"action\":\"project\",\"project\":\"/tmp/../x\"\}"), "");
+    AssertEq(JobValidate("\{\"action\":\"pack\",\"target\":\"windows-x64\",\"version\":\"0.4.2\"\}").Contains("\"version\":\"0.4.2\""), true);
+}
+
+@Test
+fn PlatformRoutesAndChecksums() {
+    AssertEq(RouteForPlatform("windows", "x86_64"), "windows-x64");
+    AssertEq(RouteForPlatform("macos", "arm64"), "macos-arm64");
+    AssertEq(RouteForPlatform("linux", "x86_64"), "linux-x64");
+    AssertEq(RouteForPlatform("windows", "arm64"), "");
+    AssertEq(ReleaseAssetName("0.4.2", "macos-arm64"), "blackengine-0.4.2-macos-arm64.zip");
+    let sums = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  blackengine-0.4.2-macos-arm64.zip\n";
+    AssertEq(ParseChecksums(sums, "blackengine-0.4.2-macos-arm64.zip"), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    AssertEq(ParseChecksums(sums, "other.zip"), "");
+}

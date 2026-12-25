@@ -1,0 +1,376 @@
+// BlackEngine — built-in intranet HTTP/1.1 remote build service (pure Wang).
+// Allowlisted routes, Basic/X-Build-Token auth, bounded request/response sizes,
+// asynchronous job records consumed by tools/be-build.ps1 -Job <dir>.
+import os;
+import "RemoteBuildProtocol.wang" as proto;
+@Version("1")
+
+let VERSION:string = "0.4.2";
+let MAX_ARTIFACT:int64 = 134217728;
+
+class HttpRequest {
+    Ok:bool; Method:string; Target:string; Auth:string; Token:string;
+    Host:string; Body:string; Error:string;
+}
+
+class HttpResponse {
+    Status:int64; Reason:string; ContentType:string;
+    Body:string; HexBody:string; IsHex:bool; Extra:string;
+}
+
+fn JsonResponse(status:int64,reason:string,body:string,extra:string)->HttpResponse {
+    return new HttpResponse { Status: status, Reason: reason,
+        ContentType: "application/json; charset=utf-8", Body: body,
+        HexBody: "", IsHex: false, Extra: extra };
+}
+
+fn TextResponse(status:int64,reason:string,body:string)->HttpResponse {
+    return new HttpResponse { Status: status, Reason: reason,
+        ContentType: "text/plain; charset=utf-8", Body: body,
+        HexBody: "", IsHex: false, Extra: "" };
+}
+
+fn ErrorResponse(status:int64,reason:string,message:string,extra:string)->HttpResponse {
+    return JsonResponse(status,reason,"\{\"ok\":false,\"error\":" + proto.Quote(message) + "\}",extra);
+}
+
+fn HeaderValue(head:string,name:string)->string {
+    let lines = head.Split("\r\n");
+    var i:int32 = 1;
+    while (i < lines.Len()) {
+        let line = lines.Get(i as int32);
+        let colon = line.IndexOf(":");
+        if (colon > 0) {
+            let key = line.Substr(0, colon as int32).Trim().ToLower();
+            if (key == name) {
+                return line.Substr((colon + 1) as int32, line.Len() - colon - 1).Trim();
+            }
+        }
+        i += 1;
+    }
+    return "";
+}
+
+fn HeaderContentLength(head:string)->int64 {
+    let raw = HeaderValue(head,"content-length");
+    if (raw == "") { return 0; }
+    var i:int32 = 0;
+    while (i < raw.Len()) {
+        if ("0123456789".IndexOf(raw.Substr(i, 1)) < 0) { return -1; }
+        i += 1;
+    }
+    if (raw.Len() > 8) { return -1; }
+    return Json.AsI64(Json.Parse(raw));
+}
+
+fn EmptyRequest(error:string)->HttpRequest {
+    return new HttpRequest { Ok: false, Method: "", Target: "", Auth: "",
+        Token: "", Host: "", Body: "", Error: error };
+}
+
+fn ReadRequest(conn:int64)->HttpRequest {
+    var raw = "";
+    var headEnd:int64 = -1;
+    var declared:int64 = 0;
+    var reads:int32 = 0;
+    while (reads < 32) {
+        let chunk = Net.TcpRecv(conn, 8192);
+        if (chunk == "") { break; }
+        raw += chunk;
+        reads += 1;
+        if (headEnd < 0) {
+            headEnd = raw.IndexOf("\r\n\r\n");
+            if (headEnd >= 0) {
+                declared = HeaderContentLength(raw.Substr(0, headEnd as int32));
+                if (declared < 0) { return EmptyRequest("invalid content-length"); }
+                if (declared > proto.MaxBody()) { return EmptyRequest("body_too_large"); }
+            }
+        }
+        if (headEnd >= 0 && raw.Len() >= headEnd + 4 + declared) { break; }
+        if (raw.Len() > proto.MaxBody() + 8192) { return EmptyRequest("body_too_large"); }
+    }
+    if (headEnd < 0) { return EmptyRequest("malformed_headers"); }
+    let head = raw.Substr(0, headEnd as int32);
+    let lines = head.Split("\r\n");
+    if (lines.Len() == 0) { return EmptyRequest("empty_request"); }
+    let requestLine = lines.Get(0).Split(" ");
+    if (requestLine.Len() != 3 || !requestLine.Get(2).StartsWith("HTTP/")) {
+        return EmptyRequest("malformed_request_line");
+    }
+    let method = requestLine.Get(0).ToUpper();
+    let target = requestLine.Get(1);
+    if (method != "GET" && method != "POST") { return EmptyRequest("method_not_allowed"); }
+    if (target.Len() < 1 || target.Len() > 256 || !target.StartsWith("/") || target.Contains("..")) {
+        return EmptyRequest("invalid_target");
+    }
+    if (raw.Len() < headEnd + 4 + declared) { return EmptyRequest("incomplete_body"); }
+    let body = raw.Substr((headEnd + 4) as int32, declared as int32);
+    return new HttpRequest { Ok: true, Method: method, Target: target,
+        Auth: HeaderValue(head,"authorization"), Token: HeaderValue(head,"x-build-token"),
+        Host: HeaderValue(head,"host"), Body: body, Error: "" };
+}
+
+fn WriteResponse(conn:int64,res:HttpResponse) {
+    var len:int64 = 0;
+    if (res.IsHex) { len = res.HexBody.Len() / 2; }
+    else { len = res.Body.AsBytes().Len(); }
+    var head = "HTTP/1.1 " + ToString(res.Status) + " " + res.Reason + "\r\n" +
+        "Content-Type: " + res.ContentType + "\r\n" +
+        "Content-Length: " + ToString(len) + "\r\n" +
+        "Cache-Control: no-store\r\n" + res.Extra +
+        "Connection: close\r\n\r\n";
+    Net.TcpSend(conn, head);
+    if (res.IsHex) {
+        if (res.HexBody != "") { Net.TcpSendHex(conn, res.HexBody); }
+    } else if (res.Body != "") {
+        Net.TcpSend(conn, res.Body);
+    }
+}
+
+fn FileExists(path:string)->bool {
+    if (path == "") { return false; }
+    let r = Sys.FsExists(path);
+    return Json.AsBool(Json.Get(r, "ok")) && Json.AsBool(Json.Get(r, "value"));
+}
+
+fn ReadText(path:string,limit:int64)->string {
+    if (!FileExists(path)) { return ""; }
+    let r = Sys.FsReadHexLimited(path, limit);
+    if (!Json.AsBool(Json.Get(r, "ok"))) { return ""; }
+    return Crypto.HexDecode(Json.AsString(Json.Get(r, "value")));
+}
+
+fn ReadHex(path:string,limit:int64)->string {
+    if (!FileExists(path)) { return ""; }
+    let r = Sys.FsReadHexLimited(path, limit);
+    if (!Json.AsBool(Json.Get(r, "ok"))) { return ""; }
+    return Json.AsString(Json.Get(r, "value"));
+}
+
+fn WriteText(path:string,text:string)->bool {
+    let r = Sys.FsWriteTextAtomic(path, text);
+    return Json.AsBool(Json.Get(r, "ok"));
+}
+
+fn SafeJobId(id:string)->bool {
+    if (id.Len() < 3 || id.Len() > 24) { return false; }
+    let parts = id.Split("-");
+    if (parts.Len() != 2) { return false; }
+    var k:int32 = 0;
+    while (k < 2) {
+        let p = parts.Get(k as int32);
+        if (p.Len() == 0) { return false; }
+        var i:int32 = 0;
+        while (i < p.Len()) {
+            if ("0123456789".IndexOf(p.Substr(i, 1)) < 0) { return false; }
+            i += 1;
+        }
+        k += 1;
+    }
+    return true;
+}
+
+fn JobDir(root:string,id:string)->string {
+    return root + "/.be/remote-build/jobs/" + id;
+}
+
+fn IndexPath(root:string)->string {
+    return root + "/.be/remote-build/jobs/index.json";
+}
+
+fn AppendIndex(root:string,id:string) {
+    let path = IndexPath(root);
+    var lines = ReadText(path, 8192);
+    if (lines.Contains(id)) { return; }
+    if (lines != "" && !lines.EndsWith("\n")) { lines += "\n"; }
+    lines += id + "\n";
+    let all = lines.Split("\n");
+    var kept = "";
+    let start = Math.Imax(0, all.Len() - 65) as int32;
+    var i:int32 = start;
+    while (i < all.Len()) {
+        if (SafeJobId(all.Get(i as int32).Trim())) { kept += all.Get(i as int32).Trim() + "\n"; }
+        i += 1;
+    }
+    WriteText(path, kept);
+}
+
+fn ListIds(root:string)->List<string> {
+    let out:List<string> = List.New();
+    let lines = ReadText(IndexPath(root), 8192).Split("\n");
+    var i:int32 = 0;
+    while (i < lines.Len()) {
+        let id = lines.Get(i as int32).Trim();
+        if (SafeJobId(id)) { out.Push(id); }
+        i += 1;
+    }
+    return out;
+}
+
+fn Handle(req:HttpRequest,cfg:Map<string,string>,root:string,seq:int64,
+    artifactPort:int64,artifactToken:string)->HttpResponse {
+    let password = cfg.Get("password");
+    let token = cfg.Get("token");
+    let authOk = proto.AuthCheck(req.Auth, req.Token, password, token);
+    let target = req.Target;
+    let qpos = target.IndexOf("?");
+    var path = target;
+    if (qpos >= 0) { path = target.Substr(0, qpos as int32); }
+    let basicChallenge = "WWW-Authenticate: Basic realm=\"BlackEngine Build\"\r\n";
+
+    if (path == "/health" && req.Method == "GET") {
+        return JsonResponse(200, "OK", "\{\"ok\":true,\"format\":\"" + proto.Format() +
+            "\",\"version\":\"" + VERSION + "\",\"authRequired\":true\}", "");
+    }
+    if (!authOk) {
+        return ErrorResponse(401, "Unauthorized", "invalid credentials", basicChallenge);
+    }
+    if (path == "/info" && req.Method == "GET") {
+        return JsonResponse(200, "OK", "\{\"ok\":true,\"format\":\"" + proto.Format() +
+            "\",\"version\":\"" + VERSION + "\",\"platform\":" + proto.Quote(os.platform()) +
+            ",\"jobs\":" + ToString(ListIds(root).Len()) + "\}", "");
+    }
+    if (path == "/jobs" && req.Method == "GET") {
+        let ids = ListIds(root);
+        var body = "\{\"ok\":true,\"jobs\":[";
+        var i:int32 = 0;
+        while (i < ids.Len()) {
+            if (i > 0) { body += ","; }
+            body += proto.Quote(ids.Get(i as int32));
+            i += 1;
+        }
+        return JsonResponse(200, "OK", body + "\}", "");
+    }
+    if (path == "/jobs" && req.Method == "POST") {
+        let job = proto.JobValidate(req.Body);
+        if (job == "") {
+            return ErrorResponse(400, "Bad Request", "invalid or disallowed job request", "");
+        }
+        let id = ToString(Time.NowMs()) + "-" + ToString(seq);
+        let dir = JobDir(root, id);
+        if (Json.AsBool(Json.Get(Sys.FsMkdirAll(dir), "ok")) == false) {
+            return ErrorResponse(500, "Internal Error", "cannot create job directory", "");
+        }
+        if (!WriteText(dir + "/request.json", job)) {
+            return ErrorResponse(500, "Internal Error", "cannot write request", "");
+        }
+        if (!WriteText(dir + "/status.json", proto.StatusJson(id, "queued", 0, "queued", "", ""))) {
+            return ErrorResponse(500, "Internal Error", "cannot write status", "");
+        }
+        AppendIndex(root, id);
+        return JsonResponse(202, "Accepted", "\{\"ok\":true,\"format\":\"" + proto.Format() +
+            "\",\"id\":" + proto.Quote(id) + ",\"status\":\"queued\"\}", "");
+    }
+    if (path.StartsWith("/jobs/")) {
+        let rest = path.Substr(6, path.Len() - 6);
+        let pieces = rest.Split("/");
+        if (pieces.Len() < 1 || pieces.Len() > 2 || !SafeJobId(pieces.Get(0))) {
+            return ErrorResponse(404, "Not Found", "unknown job", "");
+        }
+        let id = pieces.Get(0);
+        let dir = JobDir(root, id);
+        if (!FileExists(dir + "/status.json")) {
+            return ErrorResponse(404, "Not Found", "unknown job", "");
+        }
+        if (pieces.Len() == 1 && req.Method == "GET") {
+            return JsonResponse(200, "OK", ReadText(dir + "/status.json", 4096), "");
+        }
+        if (pieces.Len() == 2 && req.Method == "GET") {
+            if (pieces.Get(1) == "log") {
+                return TextResponse(200, "OK", ReadText(dir + "/log.txt", 16384));
+            }
+            if (pieces.Get(1) == "artifact") {
+                let status = proto.ParseFlatObject(ReadText(dir + "/status.json", 4096));
+                if (!status.Has("artifact")) {
+                    return ErrorResponse(404, "Not Found", "no artifact for job", "");
+                }
+                let name = status.Get("artifact");
+                let file = dir + "/" + name;
+                if (!status.Has("artifact") || name == "" || name != "artifact.zip" ||
+                    !FileExists(file)) {
+                    return ErrorResponse(404, "Not Found", "no artifact for job", "");
+                }
+                let sha = status.Get("sha256");
+                var hostOnly = req.Host;
+                let colon = hostOnly.IndexOf(":");
+                if (colon >= 0) { hostOnly = hostOnly.Substr(0, colon as int32); }
+                if (hostOnly == "") { hostOnly = "127.0.0.1"; }
+                let location = "http://" + hostOnly + ":" + ToString(artifactPort) +
+                    "/artifact/" + id + "?token=" + artifactToken;
+                return new HttpResponse { Status: 307, Reason: "Temporary Redirect",
+                    ContentType: "text/plain; charset=utf-8",
+                    Body: "redirect: " + location + "\r\n", HexBody: "", IsHex: false,
+                    Extra: "Location: " + location + "\r\nX-Artifact-Sha256: " + sha + "\r\n" };
+            }
+        }
+        return ErrorResponse(405, "Method Not Allowed", "unsupported job route", "");
+    }
+    return ErrorResponse(404, "Not Found", "unknown route", "");
+}
+
+fn OptionValue(args:List<string>,name:string)->string {
+    var i:int32 = 0;
+    while (i + 1 < args.Len()) {
+        if (args.Get(i as int32) == name) { return args.Get((i + 1) as int32); }
+        i += 1;
+    }
+    return "";
+}
+
+fn main() {
+    let args = os.args();
+    let root = OptionValue(args, "--root");
+    let configPath = OptionValue(args, "--config");
+    let maxRequests = OptionValue(args, "--max-requests");
+    var artifactPort:int64 = 0;
+    if (OptionValue(args, "--artifact-port") != "") {
+        artifactPort = Json.AsI64(Json.Parse(OptionValue(args, "--artifact-port")));
+    }
+    let artifactToken = OptionValue(args, "--artifact-token");
+    if (root == "" || configPath == "") {
+        Io.Println("usage: --root DIR --config FILE [--bind HOST] [--port N] [--password P] [--max-requests N]");
+        os.exit(2);
+    }
+    let set = Sys.FsSetRoot(root);
+    if (!Json.AsBool(Json.Get(set, "ok"))) {
+        Io.Println("remote build server: invalid root");
+        os.exit(2);
+    }
+    var cfgText = proto.ConfigDefault();
+    if (configPath != "" && FileExists(configPath)) {
+        cfgText = proto.ConfigMerge(ReadText(configPath, 4096));
+    }
+    if (cfgText == "") { Io.Println("remote build server: invalid config"); os.exit(2); }
+    var cfg = proto.ParseFlatObject(cfgText);
+    if (OptionValue(args, "--bind") != "") { cfg.Set("bind", OptionValue(args, "--bind")); }
+    if (OptionValue(args, "--port") != "") { cfg.Set("port", OptionValue(args, "--port")); }
+    if (OptionValue(args, "--password") != "") { cfg.Set("password", OptionValue(args, "--password")); }
+    let allowLan = cfg.Has("allowLan") && cfg.Get("allowLan") == "true";
+    var bind = cfg.Get("bind");
+    if (!allowLan && bind != "127.0.0.1" && bind != "::1" && bind != "localhost") { bind = "127.0.0.1"; }
+    let port = Json.AsI64(Json.Parse(cfg.Get("port")));
+    if (port < 1024 || port > 65535) { Io.Println("remote build server: invalid port"); os.exit(2); }
+    let stateDir = root + "/.be/remote-build/jobs";
+    Sys.FsMkdirAll(stateDir);
+    let listener = Net.TcpListen(bind + ":" + ToString(port));
+    Sys.OsStdioWrite("stdout", "Remote build ready: http://" + bind + ":" + ToString(port) + "/\n");
+    if (cfg.Get("password") == proto.DefaultPassword()) {
+        Sys.OsStdioWrite("stdout", "WARNING: default remote build password 'root' is active; configure .be/remote-build.json for LAN use.\n");
+    }
+    var limit:int64 = -1;
+    if (maxRequests != "") { limit = Json.AsI64(Json.Parse(maxRequests)); }
+    var seq:int64 = 0;
+    var served:int64 = 0;
+    while (limit < 0 || served < limit) {
+        let conn = Net.TcpAccept(listener);
+        Net.SetTimeout(conn, 2000);
+        let req = ReadRequest(conn);
+        var res = ErrorResponse(400, "Bad Request", req.Error, "");
+        if (req.Ok) { res = Handle(req, cfg, root, seq, artifactPort, artifactToken); }
+        WriteResponse(conn, res);
+        Net.Close(conn);
+        served += 1;
+        if (res.Status == 202) { seq += 1; }
+    }
+    Net.Close(listener);
+}

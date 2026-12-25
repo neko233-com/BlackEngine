@@ -119,6 +119,34 @@ function Get-Wang {
     return $release
 }
 
+function Get-BeWangLibraries {
+    # Official Wang libraries follow the resolved compiler installation, never
+    # a hardcoded ../wang/libraries sibling path (WANG_EXE may live anywhere).
+    param([string]$WangExe = '')
+    $candidates = [Collections.Generic.List[string]]::new()
+    if ($env:WANG_LIBRARIES) { $candidates.Add([string]$env:WANG_LIBRARIES) }
+    if ($env:WANG_HOME) { $candidates.Add((Join-Path $env:WANG_HOME 'libraries')) }
+    if ($WangExe) {
+        $exe = Get-Item -LiteralPath $WangExe -ErrorAction SilentlyContinue
+        if ($exe -is [IO.FileInfo]) {
+            $dir = $exe.DirectoryName
+            for ($i = 0; $i -lt 4; $i++) {
+                $candidates.Add((Join-Path $dir 'libraries'))
+                $dir = [IO.Path]::GetDirectoryName($dir)
+                if (!$dir) { break }
+            }
+        }
+    }
+    foreach ($candidate in $candidates) {
+        if (!$candidate -or $candidate.Contains('..')) { continue }
+        try { $full = [IO.Path]::GetFullPath($candidate) } catch { continue }
+        if (Test-Path -LiteralPath (Join-Path $full 'libraries.json') -PathType Leaf) {
+            return [pscustomobject]@{ Ok = $true; Path = $full; Source = 'resolved' }
+        }
+    }
+    return [pscustomobject]@{ Ok = $false; Path = ''; Source = 'unavailable' }
+}
+
 function Get-BeCacheRoot {
     $path = Split-Path -Parent $PSScriptRoot
     if (Get-BeInstalledBundle) {$path=Get-BeInstalledData}

@@ -1,0 +1,303 @@
+// BlackEngine — headless CI / remote job execution contract (pure Wang).
+// Shares job validation with the remote HTTP service; executes only fixed,
+// trusted engine scripts with explicit argv (never request-supplied commands).
+import os;
+import "RemoteBuildProtocol.wang" as proto;
+@Version("1")
+
+fn GetArg(args:List<string>,name:string)->string {
+    var i:int32 = 0;
+    while (i + 1 < args.Len()) {
+        if (args.Get(i as int32) == name) { return args.Get((i + 1) as int32); }
+        i += 1;
+    }
+    return "";
+}
+
+fn HasFlag(args:List<string>,name:string)->bool {
+    var i:int32 = 0;
+    while (i < args.Len()) {
+        if (args.Get(i as int32) == name) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn HostArch()->string {
+    if (os.platform() == "windows") {
+        let arch = os.env("PROCESSOR_ARCHITECTURE");
+        if (arch == "AMD64" || arch == "x86_64") { return "x86_64"; }
+        if (arch == "ARM64") { return "arm64"; }
+        return arch;
+    }
+    let r = Sys.Exec("uname", ["-m"], "");
+    return Json.AsString(Json.Get(r, "stdout")).Trim();
+}
+
+fn Pwsh()->string {
+    if (os.platform() == "windows") { return "pwsh.exe"; }
+    return "pwsh";
+}
+
+fn FileExists(path:string)->bool {
+    if (path == "") { return false; }
+    let r = Sys.FsExists(path);
+    return Json.AsBool(Json.Get(r, "ok")) && Json.AsBool(Json.Get(r, "value"));
+}
+
+fn ReadText(path:string,limit:int64)->string {
+    if (!FileExists(path)) { return ""; }
+    let r = Sys.FsReadHexLimited(path, limit);
+    if (!Json.AsBool(Json.Get(r, "ok"))) { return ""; }
+    return Crypto.HexDecode(Json.AsString(Json.Get(r, "value")));
+}
+
+fn ReadHexText(path:string,limit:int64)->string {
+    if (!FileExists(path)) { return ""; }
+    let r = Sys.FsReadHexLimited(path, limit);
+    if (!Json.AsBool(Json.Get(r, "ok"))) { return ""; }
+    return Json.AsString(Json.Get(r, "value"));
+}
+
+fn WriteText(path:string,text:string)->bool {
+    let r = Sys.FsWriteTextAtomic(path, text);
+    return Json.AsBool(Json.Get(r, "ok"));
+}
+
+fn LastIndexOfChar(text:string,ch:string)->int64 {
+    var found:int64 = -1;
+    var i:int32 = 0;
+    while (i < text.Len()) {
+        if (text.Substr(i, 1) == ch) { found = i; }
+        i += 1;
+    }
+    return found;
+}
+
+fn ArtifactSha(path:string)->string {
+    let argv:List<string> = List.New();
+    argv.Push("-NoProfile"); argv.Push("-NonInteractive"); argv.Push("-File");
+    argv.Push("./tools/remote-build-io.ps1");
+    argv.Push("-Mode"); argv.Push("hash");
+    argv.Push("-Path"); argv.Push(path);
+    let r = Sys.Exec(Pwsh(), argv, ".");
+    let m = proto.ParseFlatObject(Json.AsString(Json.Get(r, "stdout")).Trim());
+    if (!m.Has("sha256")) { return ""; }
+    return m.Get("sha256");
+}
+
+fn EngineVersion(root:string)->string {
+    let toml = ReadText(root + "/wang.toml", 4096);
+    let lines = toml.Split("\n");
+    var i:int32 = 0;
+    while (i < lines.Len()) {
+        let line = lines.Get(i as int32).Trim();
+        if (line.StartsWith("version")) {
+            let q1 = line.IndexOf("\"");
+            let q2 = LastIndexOfChar(line, "\"");
+            if (q1 >= 0 && q2 > q1) { return line.Substr((q1 + 1) as int32, (q2 - q1 - 1) as int32); }
+        }
+        i += 1;
+    }
+    return "0.4.2";
+}
+
+fn PathJoin(root:string,rel:string)->string {
+    return root + "/" + rel;
+}
+
+fn BuildArgs(action:string,target:string,version:string,msi:bool,withModel:bool,
+    withDownloader:bool,project:string,outDir:string,plan:bool)->List<string> {
+    let argv:List<string> = List.New();
+    argv.Push("-NoProfile"); argv.Push("-NonInteractive"); argv.Push("-File");
+    if (action == "project") {
+        argv.Push(PathJoin("ENGINE","tools/player.ps1"));
+        argv.Push("-Target"); argv.Push(target);
+        if (project != "") { argv.Push("-Project"); argv.Push(project); }
+        if (outDir != "") { argv.Push("-OutDir"); argv.Push(outDir); }
+        return argv;
+    }
+    argv.Push(PathJoin("ENGINE","scripts/pack-universal.ps1"));
+    argv.Push("-Target"); argv.Push(target);
+    if (version != "") { argv.Push("-Version"); argv.Push(version); }
+    if (plan) { argv.Push("-Plan"); }
+    if (msi) { argv.Push("-Msi"); }
+    if (!withModel) { argv.Push("-WithModel:false"); }
+    if (!withDownloader) { argv.Push("-WithDownloader:false"); }
+    return argv;
+}
+
+fn ResolveEngine(argv:List<string>,root:string)->List<string> {
+    let out:List<string> = List.New();
+    var i:int32 = 0;
+    while (i < argv.Len()) {
+        let item = argv.Get(i as int32);
+        if (item.StartsWith("ENGINE/")) { out.Push(root + item.Substr(6, item.Len() - 6)); }
+        else { out.Push(item); }
+        i += 1;
+    }
+    return out;
+}
+
+fn Refusal(code:int64,message:string)->string {
+    return "\{\"ok\":false,\"format\":\"be.ci/1\",\"code\":" + ToString(code) +
+        ",\"error\":" + proto.Quote(message) + "\}";
+}
+
+fn CheckTarget(action:string,target:string,msi:bool,plan:bool)->string {
+    if (action == "project") {
+        if (target == "") { return "project export requires -Target"; }
+        return "";
+    }
+    if (target == "") { return "release pack requires -Target"; }
+    if (plan) { return ""; }
+    let platform = os.platform();
+    let arch = HostArch();
+    let route = proto.RouteForPlatform(platform, arch);
+    if (target != route && !plan) {
+        return "target " + target + " requires host " + target +
+            "; current host is " + platform + " " + arch;
+    }
+    if (msi && (target != "windows-x64" || platform != "windows")) {
+        return "MSI is available only on Windows x64";
+    }
+    if (target == "linux-x64" || target == "linux-arm64") {
+        if (!plan) { return "Linux release packaging and validation are deferred (route available)"; }
+    }
+    return "";
+}
+
+fn ArtifactFor(root:string,version:string,target:string,msi:bool)->string {
+    var ext = ".zip";
+    if (msi) { ext = ".msi"; }
+    let name = "blackengine-" + version + "-" + target + ext;
+    let sum = ReadText(PathJoin(root,"dist/SHA256SUMS.txt"), 4096);
+    let sha = proto.ParseChecksums(sum, name);
+    return "\{\"artifact\":" + proto.Quote(name) + ",\"sha256\":" + proto.Quote(sha) + "\}";
+}
+
+fn Execute(job:string,plan:bool)->string {
+    let j = proto.ParseFlatObject(job);
+    let action = j.Get("action");
+    var target = "";
+    if (j.Has("target")) { target = j.Get("target"); }
+    var version = EngineVersion(".");
+    if (j.Has("version")) { version = j.Get("version"); }
+    var msi = false;
+    if (j.Has("msi")) { msi = j.Get("msi") == "true"; }
+    var withModel = true;
+    if (j.Has("withModel")) { withModel = j.Get("withModel") == "true"; }
+    var withDownloader = true;
+    if (j.Has("withDownloader")) { withDownloader = j.Get("withDownloader") == "true"; }
+    var project = "";
+    if (j.Has("project")) { project = j.Get("project"); }
+    var outDir = "";
+    if (j.Has("out")) { outDir = j.Get("out"); }
+    let isPlan = plan || action == "plan";
+    let refusal = CheckTarget(action, target, msi, isPlan);
+    if (refusal != "") { return Refusal(3, refusal); }
+    let argv = ResolveEngine(BuildArgs(action, target, version, msi, withModel,
+        withDownloader, project, outDir, isPlan), ".");
+    let result = Sys.Exec(Pwsh(), argv, ".");
+    let code = Json.AsI64(Json.Get(result, "code"));
+    let stdout = Json.AsString(Json.Get(result, "stdout"));
+    let stderr = Json.AsString(Json.Get(result, "stderr"));
+    var message = "";
+    if (code != 0) {
+        message = stderr.Trim();
+        if (message == "") { message = stdout.Trim(); }
+        if (message.Len() > 2000) { message = message.Substr(message.Len() - 2000, 2000); }
+        return "\{\"ok\":false,\"format\":\"be.ci/1\",\"code\":4,\"action\":" + proto.Quote(action) +
+            ",\"target\":" + proto.Quote(target) + ",\"error\":" + proto.Quote(message) +
+            ",\"log\":" + proto.Quote((stdout + "\n" + stderr).Substr(0, Math.Imin(16384, stdout.Len() + stderr.Len()) as int32)) + "\}";
+    }
+    var artifact = "\"artifact\":\"\",\"sha256\":\"\"";
+    if (action == "pack") {
+        let info = ArtifactFor(".", version, target, msi);
+        artifact = info.Substr(1, info.Len() - 2);
+    }
+    return "\{\"ok\":true,\"format\":\"be.ci/1\",\"code\":0,\"action\":" + proto.Quote(action) +
+        ",\"target\":" + proto.Quote(target) + ",\"version\":" + proto.Quote(version) +
+        ",\"plan\":" + ToString(isPlan) + "," + artifact +
+        ",\"log\":" + proto.Quote(stdout.Substr(0, Math.Imin(16384, stdout.Len()) as int32)) + "\}";
+}
+
+fn main() {
+    let args = os.args();
+    let jobPath = GetArg(args, "--job");
+    let plan = HasFlag(args, "--plan");
+    var raw = "";
+    if (jobPath != "") {
+        raw = ReadText(jobPath + "/request.json", proto.MaxBody());
+    } else {
+        let fields:List<string> = List.New();
+        fields.Push("\"action\":\"" + GetArg(args, "--action") + "\"");
+        let target = GetArg(args, "--target");
+        if (target != "") { fields.Push("\"target\":\"" + target + "\""); }
+        let version = GetArg(args, "--version");
+        if (version != "") { fields.Push("\"version\":\"" + version + "\""); }
+        let project = GetArg(args, "--project");
+        if (project != "") { fields.Push("\"project\":" + proto.Quote(project)); }
+        let outDir = GetArg(args, "--out");
+        if (outDir != "") { fields.Push("\"out\":" + proto.Quote(outDir)); }
+        if (HasFlag(args, "--msi")) { fields.Push("\"msi\":true"); }
+        if (HasFlag(args, "--no-model")) { fields.Push("\"withModel\":false"); }
+        if (HasFlag(args, "--no-downloader")) { fields.Push("\"withDownloader\":false"); }
+        raw = "\{" + StringJoin(fields, ",") + "\}";
+    }
+    let job = proto.JobValidate(raw);
+    if (job == "") {
+        Io.Println(Refusal(2, "invalid or disallowed job request"));
+        os.exit(2);
+    }
+    let report = Execute(job, plan);
+    if (jobPath != "") {
+        let status = proto.ParseFlatObject(report);
+        let code = Json.AsI64(Json.Parse(status.Get("code")));
+        var state = "failed";
+        if (code == 0) { state = "succeeded"; }
+        var sha = "";
+        if (status.Has("sha256")) { sha = status.Get("sha256"); }
+        var artifact = "";
+        if (status.Has("artifact")) { artifact = status.Get("artifact"); }
+        var message = "";
+        if (status.Has("error")) { message = status.Get("error"); }
+        var log = "";
+        if (status.Has("log")) { log = status.Get("log"); }
+        WriteText(jobPath + "/log.txt", log);
+        if (code == 0 && status.Get("action") == "pack") {
+            let version = EngineVersion(".");
+            let target = status.Get("target");
+            var ext = ".zip";
+            if (HasFlag(args, "--msi") || (proto.ParseFlatObject(job).Has("msi") && proto.ParseFlatObject(job).Get("msi") == "true")) {
+                ext = ".msi";
+            }
+            let src = "./dist/" + proto.ReleaseAssetName(version, target).Substr(0,
+                proto.ReleaseAssetName(version, target).Len() - 4) + ext;
+            if (FileExists(src)) {
+                let copied = Sys.FsCopy(src, jobPath + "/artifact.zip");
+                if (Json.AsBool(Json.Get(copied, "ok"))) {
+                    artifact = "artifact.zip";
+                    sha = ArtifactSha(jobPath + "/artifact.zip");
+                }
+            }
+        }
+        let cut = LastIndexOfChar(jobPath, "/");
+        let id = jobPath.Substr((cut + 1) as int32, (jobPath.Len() - cut - 1) as int32);
+        WriteText(jobPath + "/status.json", proto.StatusJson(id, state, code, message, sha, artifact));
+    }
+    Io.Println(report);
+    let finalCode = proto.ParseFlatObject(report).Get("code");
+    os.exit(Json.AsI64(Json.Parse(finalCode)));
+}
+
+fn StringJoin(items:List<string>,sep:string)->string {
+    var out = "";
+    var i:int32 = 0;
+    while (i < items.Len()) {
+        if (i > 0) { out += sep; }
+        out += items.Get(i as int32);
+        i += 1;
+    }
+    return out;
+}

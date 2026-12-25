@@ -3,11 +3,63 @@ param([Parameter(Position=0)][string]$Project=$env:BLACKENGINE_PROJECT,[string[]
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot
 . "$PSScriptRoot/guard.ps1"
+$beRemoteProc=$null
+function Stop-BeRemoteBuild {
+    if (!$script:beRemoteProc) { return }
+    try {
+        if (!$script:beRemoteProc.HasExited) {
+            $script:beRemoteProc.Kill($true)
+            [void]$script:beRemoteProc.WaitForExit(5000)
+        }
+    } catch {} finally {
+        $script:beRemoteProc.Dispose()
+        $script:beRemoteProc=$null
+    }
+}
+function Start-BeRemoteBuild {
+    if ($script:beRemoteProc) { return }
+    $launcher=Join-Path $root 'tools/remote-build.ps1'
+    if (!(Test-Path -LiteralPath $launcher -PathType Leaf)) { return }
+    $pwsh=Join-Path $PSHOME $(if ($IsWindows) {'pwsh.exe'} else {'pwsh'})
+    $logs=Join-Path $root '.wang-tmp'
+    [void][IO.Directory]::CreateDirectory($logs)
+    $psi=[Diagnostics.ProcessStartInfo]::new($pwsh)
+    foreach ($a in '-NoProfile','-NonInteractive','-File',$launcher,'-Mode','serve','-OwnerPid',"$PID") {
+        $psi.ArgumentList.Add($a)
+    }
+    $psi.WorkingDirectory=$root
+    $psi.RedirectStandardOutput=$true
+    $psi.RedirectStandardError=$true
+    $psi.UseShellExecute=$false
+    if ($IsWindows) { $psi.CreateNoWindow=$true }
+    try {
+        $proc=[Diagnostics.Process]::Start($psi)
+        $script:beRemoteProc=$proc
+        $ready=$proc.StandardOutput.ReadLineAsync()
+        $deadline=[DateTime]::UtcNow.AddSeconds(12)
+        while ([DateTime]::UtcNow -lt $deadline -and $ready -and !$ready.IsCompleted -and !$proc.HasExited) {
+            Start-Sleep -Milliseconds 100
+        }
+        if ($ready -and $ready.IsCompleted -and $ready.GetAwaiter().GetResult() -like 'Remote build ready:*') {
+            # Remote build service is active for this editor session.
+        }
+    } catch {
+        [Console]::Error.WriteLine("Remote build service did not start: $($_.Exception.Message)")
+        Stop-BeRemoteBuild
+    }
+}
+function Invoke-BeEditorProc([string]$Exe,[string[]]$CliArgs,[int]$Timeout,[bool]$EditorShell) {
+    Start-BeRemoteBuild
+    try {
+        if ($EditorShell) { Invoke-BeProcess -FilePath $Exe -ArgumentList $CliArgs -TimeoutSeconds $Timeout -SlotWaitSeconds 30 -EditorShell }
+        else { Invoke-BeProcess -FilePath $Exe -ArgumentList $CliArgs -TimeoutSeconds $Timeout -SlotWaitSeconds 30 }
+    } finally { Stop-BeRemoteBuild }
+}
 $installed=Get-BeInstalledApp 'editor'
 if ($installed -and (!$Project -or $Project -ceq 'startup-check')) {
     $launch=if ($Project) {@('--startup-check')} else {@()}
     $timeout=if ($Project) {90} else {28800}
-    Invoke-BeProcess -FilePath $installed.path -ArgumentList @($launch) -TimeoutSeconds $timeout -SlotWaitSeconds 30 -EditorShell
+    Invoke-BeEditorProc $installed.path @($launch) $timeout $true
     return
 }
 function Copy-BeSourceEditorFonts([string]$GuiRoot,[string]$Bin) {
@@ -104,7 +156,7 @@ if ($sourceWindow -or $Project -cin 'inspect','preview','patch','check') {
         # A project launch narrows the working directory before Wang opens it.
         # Any externally configured WANG_SANDBOX still applies.
         Push-Location -LiteralPath $folder.FullName
-        try { Invoke-BeProcess $program $nativeArgs $timeout -SlotWaitSeconds 30 -EditorShell }
+        try { Invoke-BeEditorProc $program $nativeArgs $timeout $true }
         finally { Pop-Location }
     } finally { Close-BeRunCache $run }
     return
@@ -131,7 +183,7 @@ if ($IsMacOS -and $Project -ceq 'smoke') {
         $capture=[IO.Directory]::CreateDirectory("$($run.FullName)/capture").FullName
         Push-Location -LiteralPath $folder
         try {
-            Invoke-BeProcess $build.Exe.FullName @('--engine',$root,'--project',$folder,'--smoke',$capture) 60 -SlotWaitSeconds 30 -EditorShell
+            Invoke-BeEditorProc $build.Exe.FullName @('--engine',$root,'--project',$folder,'--smoke',$capture) 60 $true
         } finally { Pop-Location }
         $frame=Read-BeBmpInfo "$capture/scene.bmp"
         if ($frame.Width -ne 1280 -or $frame.Height -ne 720) { throw 'Expected a native 1280x720 Editor capture' }
@@ -151,7 +203,7 @@ if ($installed -and $Project -cnotin 'build','smoke','check') {
         throw 'A regular BlackEngine project is required'
     }
     Push-Location -LiteralPath $folder.FullName
-    try { Invoke-BeProcess $installed.path @('--engine',$root,'--project',$folder.FullName) 28800 -EditorShell }
+    try { Invoke-BeEditorProc $installed.path @('--engine',$root,'--project',$folder.FullName) 28800 $true }
     finally { Pop-Location }
     return
 }
@@ -168,7 +220,7 @@ if ($Project -eq 'smoke') {
             $path=Join-Path $run.FullName $id
             & "$root/tools/templates.ps1" -Action Create -Id $id -ScenePreset gameplay -Project $path | Out-Null
             $capture=[IO.Directory]::CreateDirectory("$($run.FullName)/capture-$id").FullName
-            Invoke-BeProcess $exe @('--engine',$root,'--project',$path,'--smoke',$capture) 90 -EditorShell
+            Invoke-BeEditorProc $exe @('--engine',$root,'--project',$path,'--smoke',$capture) 90 $true
             $bmp=[Drawing.Bitmap]::new("$capture/scene.bmp")
             try {
                 if ($bmp.Width -lt 1920 -or $bmp.Height -lt 1080) {
@@ -202,4 +254,4 @@ if (!$folder.PSIsContainer -or ![IO.File]::Exists("$($folder.FullName)/blackengi
     throw "Missing blackengine.project.json under $Project"
 }
 if (![IO.File]::Exists($exe)) { & "$root/editor/build.ps1" }
-Invoke-BeProcess $exe @('--engine',$root,'--project',$folder.FullName) 28800 -EditorShell
+Invoke-BeEditorProc $exe @('--engine',$root,'--project',$folder.FullName) 28800 $true

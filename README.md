@@ -117,12 +117,41 @@ pwsh -NoProfile -File ./tools/be.ps1 maintain
 pwsh -NoProfile -File ./tools/be.ps1 status
 pwsh -NoProfile -File ./tools/be.ps1 test object_pool frame_anim:frame_pool
 pwsh -NoProfile -File ./tools/be.ps1 pack
+pwsh -NoProfile -File ./tools/be.ps1 ci plan --target macos-arm64
+pwsh -NoProfile -File ./tools/be.ps1 remote serve
+pwsh -NoProfile -File ./tools/be.ps1 update check
 ```
+
+编辑器启动后默认开放内网远程构建服务（密码 `root`，可在 `.be/remote-build.json` 修改），无编辑器时通过 `be ci` 走同一份 CI 打包契约；详见[远程构建与 CI/CD](docs/remote-build.md)和[显式自更新/回滚](docs/self-update.md)。可选 SDK 宏门控与 TapTap 小游戏见[SDK 宏系统](docs/sdk-macros.md)、[TapTap 小游戏](docs/taptap-minigame.md)，开黑语音 AOT 核心见[TeamVoice](docs/team-voice.md)。
 
 使用 [Layout 文件](editor/docs/layout-groups.md#跨项目使用同一套工作区)共享当前工作区，保留个人快照。用 `pwsh -NoProfile -File ./tools/be.ps1 cui layout FILE.bel matrix` 在隔离的 2D 与 3D 工程检查布局，查看[逐帧证据和复验方法](editor/docs/layout-replay.md#复用关键帧布局)。
 
 旧版 GDI 工作台保留在 `sandbox` 命令下，F1 和 F2 切换工作台与后台布局。生产编辑器入口为 `editor` 或 `studio`。
 通过 `WANG_EXE` 指定 Wang CLI，或从相邻 `../wang/target/debug`、`release` 和 PATH 发现。
+
+## 关联独立仓库（Unity UPM 风格可选包）
+
+第三方 SDK 与开黑语音不是引擎内置源码，而是同级目录的独立 Git 仓库；BlackEngine 只保留宏定义（[`src/tools/SdkMacros.wang`](src/tools/SdkMacros.wang)）、暂存门控与仓库清单（[`tools/sdk-repos.json`](tools/sdk-repos.json)）。启用宏才暂存/编译/打包对应包；禁用包不进任何产物。引擎构建不会隐式下载仓库。
+
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 sdk list
+pwsh -NoProfile -File ./tools/be.ps1 sdk status
+pwsh -NoProfile -File ./tools/be.ps1 sdk ensure all          # 仅在显式需要时 git clone
+pwsh -NoProfile -File ./tools/be.ps1 sdk ensure SDK_TAPTAP   # 单个包
+```
+
+| 宏 | 兄弟目录 | 官方仓库 |
+| --- | --- | --- |
+| `SDK_ALIPAY` | `../BlackEngine-SDK-AliPay` | `https://github.com/neko233-com/BlackEngine-SDK-AliPay.git` |
+| `SDK_GOOGLE_PLAY` | `../BlackEngine-SDK-GooglePlay` | `https://github.com/neko233-com/BlackEngine-SDK-GooglePlay.git` |
+| `SDK_IOS` | `../BlackEngine-SDK-iOS` | `https://github.com/neko233-com/BlackEngine-SDK-iOS.git` |
+| `SDK_MINIGAME_WX` | `../SDK-MiniGame-WX`（包名 `SDK-MiniGame-WX`） | `https://github.com/neko233-com/SDK-MiniGame-WX.git` |
+| `SDK_PHONE_LOGIN` | `../BlackEngine-SDK-PhoneLogin` | `https://github.com/neko233-com/BlackEngine-SDK-PhoneLogin.git` |
+| `SDK_TAPTAP` | `../BlackEngine-SDK-TapTap` | `https://github.com/neko233-com/BlackEngine-SDK-TapTap.git` |
+| `SDK_TEAMVOICE` | `../BlackEngine-TeamVoice` | `https://github.com/neko233-com/BlackEngine-TeamVoice.git` |
+| `SDK_TENCENT` | `../BlackEngine-SDK-Tencent` | `https://github.com/neko233-com/BlackEngine-SDK-Tencent.git` |
+
+详见[可选 SDK 宏系统](docs/sdk-macros.md)、[TapTap 小游戏](docs/taptap-minigame.md)与[TeamVoice](docs/team-voice.md)。语言编译器按 `Get-Wang` 解析（安装版 / `WANG_EXE` / `../wang/target/release`），官方 Wang 库由 `be libraries` 从当前编译器位置解析，不假设固定兄弟路径；独立 GUI 库 `../wang-gui` 按标签/锁文件解析。
 
 ## 引擎内部后端矩阵（不等于上方独立 Player 宿主）
 
