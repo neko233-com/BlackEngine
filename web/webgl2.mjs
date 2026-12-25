@@ -416,10 +416,10 @@ export function createWebGL2(canvas,sprites,fail,volume=null) {
   function draw({uniforms,vbo,detail,hd,batch,start=0,count,width,height,view,particles}) {
     available();
     const w=gl.drawingBufferWidth,h=gl.drawingBufferHeight;
-    const x=view && (view.left!==undefined ? view.left : (view.x!==undefined ? view.x : 0));
-    const vw=view && (view.vw!==undefined ? view.vw : (view.width!==undefined ? view.width : w));
-    const vh=view && (view.vh!==undefined ? view.vh : (view.height!==undefined ? view.height : h));
-    const top=view && (view.top!==undefined ? view.top : (view.y!==undefined ? view.y : 0));
+    const x=view ? (view.left!==undefined ? view.left : (view.x!==undefined ? view.x : 0)) : 0;
+    const vw=view ? (view.vw!==undefined ? view.vw : (view.width!==undefined ? view.width : w)) : w;
+    const vh=view ? (view.vh!==undefined ? view.vh : (view.height!==undefined ? view.height : h)) : h;
+    const top=view ? (view.top!==undefined ? view.top : (view.y!==undefined ? view.y : 0)) : 0;
     const y=h-vh-top;
     gl.bindFramebuffer(gl.FRAMEBUFFER,post ? frame : null);
     if (post) resize(w,h);
