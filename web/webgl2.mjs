@@ -112,7 +112,11 @@ out vec2 corner;
 flat out vec4 tint;
 void main() {
   int i=gl_VertexID;
-  corner=vec2((i==0||i==3)?-1.0:1.0,(i<=1||i==3)?-1.0:1.0);
+  // Same six corners as web/particles.mjs particleVertex.
+  corner=i==0 ? vec2(-1.0,-1.0)
+       : i==1 ? vec2( 1.0,-1.0)
+       : i==2 || i==4 ? vec2( 1.0, 1.0)
+       : i==5 ? vec2(-1.0, 1.0) : vec2(-1.0,-1.0);
   gl_Position=vec4(center.xy+corner*style.xy,center.zw);
   tint=vec4(unpackRGB(uint(style.z)),style.w);
 }`;
