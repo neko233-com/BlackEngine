@@ -18,7 +18,7 @@
 | 原生宿主 BEM3 解码 + 原生 GPU 内核发射 | `tools/android/UpdateManifest.java`、`tools/ios/Bem3.swift`、`tools/windows/emit-host.ps1`、`src/render/NativeGpuKernels.wang` | `tools/test-m3-native.ps1`：Wang/Java/Swift/Windows C++ Wine 四端 BE2/BEM3 一致，MSL/GLSL450/HLSL6 1/1 VM+native + Kiri Wine |
 | 原生 SDK 编译 + iOS/Android 模拟器运行 | `src/tools/NativeGpuKernelTool.wang`、`tools/test-simulator-acceptance.ps1`、`tools/ios/tests/bem3/main.swift` | Xcode `metal` 3/3 + metallib 15367 B，glslang/spirv-val 3/3，本地 DXC 2/3，iOS Simulator + Android emulator BEM3 均 `fixtures=32 big=65537` |
 | Windows Kiri 模拟验证 | `tools/cross-windows.ps1 -UseHostWang`、`scripts/verify-kiri.ps1` | `kiri-windows-verify.json` 36/36 passed |
-| AI 分组创作工具（VFX / 像素 / 音频 / DCC-MCP / CSV 标签 / GitHub 镜像） | `src/editor/Vfx*.wang`、`PixelStudio.wang`、`AudioStudio.wang`、`editor/{vfx,pixel,audio}-assets/`、`tools/{vfx,pixel,audio}-studio.ps1`、`tools/github-mirror.ps1`、`tools/plugin-tags.csv` | `test-vfx-studio` 5+5 VM/native + 96 贴图/12 预设、`test-pixel-studio`、`test-audio-studio`、`test-dcc-mcp`、`test-github-mirror` 21/21、`test-plugin-tags` 20/20（405 行、135 包、AI 7 项） |
+| AI 分组创作工具（VFX / 像素 / TexturePacker 级图集 / 3D 地形 / 音频 / DCC-MCP / CSV 标签 / GitHub 镜像） | `src/editor/{Vfx*,PixelStudio,AudioStudio,AtlasStudio,TerrainStudio}.wang`、`editor/*-assets/`、`tools/*-studio.ps1`、`tools/github-mirror.ps1`、`tools/plugin-tags.csv` | `test-vfx-studio` 5+5 VM/native + 96 贴图/12 预设、`test-atlas-studio` 21+21、`test-terrain-studio` 10+10、`test-pixel-studio` 10+10、`test-audio-studio` 10+10、`test-dcc-mcp` 33/33（含本地自改副本）、`test-github-mirror` 21/21、`test-plugin-tags` 20/20（413 行、135 包、AI 9 项；第三方实服验证不属引擎门槛） |
 
 ## 里程碑
 

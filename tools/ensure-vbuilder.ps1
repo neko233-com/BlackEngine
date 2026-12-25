@@ -104,6 +104,7 @@ function Test-WorktreeDirty([string]$Dir) {
 }
 
 $normalizedExpected = Get-NormalizedRemote $RepoUrl $engine
+$canonicalGithubRepo = ($RepoUrl -imatch '^https://github\.com/[A-Za-z0-9][A-Za-z0-9._-]*/[A-Za-z0-9][A-Za-z0-9._-]*(\.git)?$')
 $cloneSource = $RepoUrl
 if ($cloneSource -notmatch '^(https?|file|ssh|git)://' -and $cloneSource -notmatch '^[^/@]+@[^/:]+:') {
     $cloneSource = [IO.Path]::GetFullPath($cloneSource, $engine)
@@ -113,7 +114,18 @@ $clonedNow = $false
 if (![IO.Directory]::Exists($repo)) {
     if (Test-Path -LiteralPath $repo) { throw "vbuilder path exists and is not a directory: $repo" }
     if ($Action -eq 'Verify' -or $Offline) { throw "vbuilder repository is missing (offline/verify mode): $repo" }
+    if ($canonicalGithubRepo) {
+        $mirrorRaw = @(& (Join-Path $PSScriptRoot 'github-mirror.ps1') -Action Resolve -Url $RepoUrl -TimeoutSeconds 5 | ForEach-Object { [string]$_ })
+        $mirrorLine = @($mirrorRaw | Where-Object { $_.Trim().StartsWith('{') } | Select-Object -Last 1)
+        if ($mirrorLine.Count -eq 1) {
+            $mirror = $mirrorLine[0] | ConvertFrom-Json -DateKind String
+            if ($mirror.ok -and [string]$mirror.cloneUrl -imatch '^https://') { $cloneSource = [string]$mirror.cloneUrl }
+        }
+    }
     $null = Invoke-GitIn $parentDir @('clone', '--branch', $Branch, '--single-branch', '--no-tags', $cloneSource, $repo) 600
+    if ($cloneSource -cne $RepoUrl) {
+        Invoke-GitIn $repo @('remote', 'set-url', 'origin', $RepoUrl) 30 | Out-Null
+    }
     $actionTaken = 'cloned'
     $clonedNow = $true
 }

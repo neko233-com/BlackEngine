@@ -1,0 +1,530 @@
+// Editor-only deterministic PCM audio authoring. Built-in SFX samples are
+// authored here for the Editor and are never bundled into runtime players.
+// No wall clock, no external RNG, no top-level mutable globals: every sample is
+// a pure integer function of (kind, sample index, seed, sample rate).
+@Version("1")
+
+pub class AudioClip {
+    name: string;
+    sample_rate: int64;
+    channels: int64;
+    samples: List<int64>;
+    error: string;
+}
+
+pub class AudioRecipe {
+    name: string;
+    kind: string;
+    variant: string;
+    duration_ms: int64;
+    seed: int64;
+    gain: int64;
+    sample_rate: int64;
+    fade_in_ms: int64;
+    fade_out_ms: int64;
+    tags: string;
+    hash: int64;
+    samples: int64;
+    error: string;
+}
+
+pub fn Kinds() -> List<string> {
+    let out: List<string> = List.New();
+    let items: [string] = "hit,coin,explode,laser,chime,whoosh,pop,damage,levelup,footstep,ui_click,ambient_hum".Split(",");
+    var i: int32 = 0;
+    while (i < items.Len()) {
+        out.Push(items[i]);
+        i += 1;
+    }
+    return out;
+}
+
+fn SineTable() -> List<int64> {
+    let t: List<int64> = List.New();
+    t.Push(0); t.Push(3137); t.Push(6243); t.Push(9289);
+    t.Push(12246); t.Push(15085); t.Push(17778); t.Push(20301);
+    t.Push(22627); t.Push(24736); t.Push(26607); t.Push(28221);
+    t.Push(29564); t.Push(30622); t.Push(31385); t.Push(31846);
+    t.Push(32000); t.Push(31846); t.Push(31385); t.Push(30622);
+    t.Push(29564); t.Push(28221); t.Push(26607); t.Push(24736);
+    t.Push(22627); t.Push(20301); t.Push(17778); t.Push(15085);
+    t.Push(12246); t.Push(9289); t.Push(6243); t.Push(3137);
+    t.Push(0); t.Push(-3137); t.Push(-6243); t.Push(-9289);
+    t.Push(-12246); t.Push(-15085); t.Push(-17778); t.Push(-20301);
+    t.Push(-22627); t.Push(-24736); t.Push(-26607); t.Push(-28221);
+    t.Push(-29564); t.Push(-30622); t.Push(-31385); t.Push(-31846);
+    t.Push(-32000); t.Push(-31846); t.Push(-31385); t.Push(-30622);
+    t.Push(-29564); t.Push(-28221); t.Push(-26607); t.Push(-24736);
+    t.Push(-22627); t.Push(-20301); t.Push(-17778); t.Push(-15085);
+    t.Push(-12246); t.Push(-9289); t.Push(-6243); t.Push(-3137);
+    return t;
+}
+
+pub fn Clamp16(v: int64) -> int64 {
+    if (v < -32768) { return -32768; }
+    if (v > 32767) { return 32767; }
+    return v;
+}
+
+fn Wave(table: List<int64>, phase: int64, shape: int64) -> int64 {
+    let p = ((phase % 65536) + 65536) % 65536;
+    if (shape == 0) { return table.Get((p * 64 / 65536) as int32); }
+    if (shape == 1) {
+        if (p < 32768) { return (p * 32000) / 32768 - 32000; }
+        return 32000 - ((p - 32768) * 32000) / 32768;
+    }
+    if (shape == 2) { return (p * 64000) / 65536 - 32000; }
+    if (p < 32768) { return 24000; }
+    return -24000;
+}
+
+fn Noise(seed: int64, index: int64) -> int64 {
+    let s = ((seed % 1000003) + 1000003) % 1000003;
+    var x = (index * 7919 + s * 104729 + 12345) % 2147483647;
+    x = (x * (x / 97 + 31) + 17) % 2147483647;
+    return (x % 65536) - 32768;
+}
+
+fn ChirpPhase(i: int64, f0: int64, f1: int64, total: int64, rate: int64) -> int64 {
+    return (i * f0 * 65536 + (i * i * (f1 - f0) * 65536) / (2 * total)) / rate;
+}
+
+fn Fail(name: string, message: string) -> AudioClip {
+    return new AudioClip { name: name, sample_rate: 0, channels: 1, samples: List.New(), error: message };
+}
+
+pub fn Synth(kind: string, duration_ms: int64, seed: int64, sample_rate: int64) -> AudioClip {
+    if (sample_rate != 22050 && sample_rate != 44100) {
+        return Fail(kind, "unsupported sample rate");
+    }
+    if (duration_ms < 10 || duration_ms > 10000) {
+        return Fail(kind, "duration_ms out of range 10..10000");
+    }
+    let kinds = Kinds();
+    var found = false;
+    var ki: int32 = 0;
+    while (ki < kinds.Len()) {
+        if (kinds.Get(ki) == kind) { found = true; }
+        ki += 1;
+    }
+    if (!found) { return Fail(kind, "unknown synth kind"); }
+
+    let total = (duration_ms * sample_rate) / 1000;
+    if (total < 1) { return Fail(kind, "empty clip"); }
+    let table = SineTable();
+    let attackSamples = Math.Imax(1, (sample_rate * 2) / 1000);
+    let phaseShift = ((((seed % 997) + 997) % 997) * 59);
+    let out: List<int64> = List.New();
+    var lp: int64 = 0;
+    var i: int64 = 0;
+    while (i < total) {
+        let tQ = (i * 65536) / total;
+        let rem = 65536 - tQ;
+        let q2 = (rem * rem) / 65536;
+        let q3 = (q2 * rem) / 65536;
+        let atk = Math.Imin(65536, (i * 65536) / attackSamples);
+        let noise = Noise(seed, i);
+        var s: int64 = 0;
+
+        if (kind == "hit") {
+            let ph = ChirpPhase(i, 240, 55, total, sample_rate) + phaseShift;
+            s = (Wave(table, ph, 0) * q2) / 65536 + (noise * q3) / (65536 * 3);
+        } else if (kind == "coin") {
+            var freq: int64 = 988;
+            if (tQ >= 19660) { freq = 1319; }
+            let ph = (i * freq * 65536) / sample_rate + phaseShift;
+            let tone = (Wave(table, ph, 0) * 3 + Wave(table, ph * 2, 0)) / 4;
+            s = (tone * q2) / 65536;
+        } else if (kind == "explode") {
+            lp = (lp * 7 + noise) / 8;
+            let freq = 90 - (50 * tQ) / 65536;
+            let ph = (i * freq * 65536) / sample_rate + phaseShift;
+            s = (((lp * 3) / 4 + Wave(table, ph, 0) / 3) * q2) / 65536;
+        } else if (kind == "laser") {
+            let ph = ChirpPhase(i, 1800, 180, total, sample_rate);
+            let tone = (Wave(table, ph, 2) * 2 + Wave(table, ph, 3)) / 3;
+            s = (tone * rem) / 65536;
+        } else if (kind == "chime") {
+            let ph = (i * 523 * 65536) / sample_rate + phaseShift;
+            let tone = (Wave(table, ph, 0) * 2 + Wave(table, ph * 2, 0) + Wave(table, ph * 3, 0)) / 4;
+            s = (tone * q2) / 65536;
+        } else if (kind == "whoosh") {
+            lp = (lp * 5 + noise * 3) / 8;
+            let bell = (4 * tQ * rem) / 65536;
+            s = (lp * bell) / 65536;
+        } else if (kind == "pop") {
+            let ph = ChirpPhase(i, 180, 620, total, sample_rate);
+            s = (Wave(table, ph, 0) * q3) / 65536;
+        } else if (kind == "damage") {
+            let ph = (i * 140 * 65536) / sample_rate + phaseShift;
+            let body = (Wave(table, ph, 2) * 2 + noise / 2) / 3;
+            s = (body * q2) / 65536;
+        } else if (kind == "levelup") {
+            let notes = "523,659,784,1047".Split(",");
+            let step = (i * 4) / total;
+            let stepStart = (step * total) / 4;
+            let stepLen = Math.Imax(1, total / 4);
+            let stepT = ((i - stepStart) * 65536) / stepLen;
+            let stepRem = 65536 - stepT;
+            let freq = notes.Get(step as int32).ToI64();
+            let ph = ((i - stepStart) * freq * 65536) / sample_rate;
+            let tone = (Wave(table, ph, 0) * 3 + Wave(table, ph * 2, 1)) / 4;
+            let localAtk = Math.Imin(65536, ((i - stepStart) * 65536) / Math.Imax(1, sample_rate / 500));
+            s = (tone * ((stepRem * localAtk) / 65536)) / 65536;
+        } else if (kind == "footstep") {
+            lp = (lp * 6 + noise * 2) / 8;
+            let ph = (i * 95 * 65536) / sample_rate + phaseShift;
+            s = (((Wave(table, ph, 0) / 2 + lp / 2) * q3)) / 65536;
+        } else if (kind == "ui_click") {
+            let ph = (i * 1760 * 65536) / sample_rate;
+            let body = (Wave(table, ph, 0) * 2 + noise / 4) / 3;
+            s = (body * q3) / 65536;
+        } else if (kind == "ambient_hum") {
+            let shift = (((seed % 1000) + 1000) % 1000) * 653;
+            let ph1 = (i * 55 * 65536) / sample_rate + shift;
+            let ph2 = (i * 110 * 65536) / sample_rate + shift / 2;
+            let ph3 = (i * 165 * 65536) / sample_rate;
+            let body = (Wave(table, ph1, 0) * 3 + Wave(table, ph2, 0) + Wave(table, ph3, 0) / 2) / 4;
+            let edge = Math.Imax(1, total / 5);
+            let humAtk = Math.Imin(65536, (i * 65536) / edge);
+            let humRel = Math.Imin(65536, ((total - 1 - i) * 65536) / edge);
+            s = (body * Math.Imin(humAtk, humRel)) / 65536;
+        }
+        if (kind != "ambient_hum" && kind != "levelup") {
+            s = (s * atk) / 65536;
+        }
+        out.Push(Clamp16(s));
+        i += 1;
+    }
+    return new AudioClip {
+        name: kind, sample_rate: sample_rate, channels: 1, samples: out, error: ""
+    };
+}
+
+pub fn ApplyGain(clip: AudioClip, gain: int64) -> AudioClip {
+    if (clip.error != "") { return Fail(clip.name, clip.error); }
+    if (gain < 0 || gain > 131072) {
+        return Fail(clip.name, "gain out of range 0..131072");
+    }
+    let out: List<int64> = List.New();
+    var i: int32 = 0;
+    while (i < clip.samples.Len()) {
+        out.Push(Clamp16((clip.samples.Get(i) * gain) / 65536));
+        i += 1;
+    }
+    return new AudioClip {
+        name: clip.name + "_gain", sample_rate: clip.sample_rate,
+        channels: clip.channels, samples: out, error: ""
+    };
+}
+
+pub fn Mix(a: AudioClip, b: AudioClip, gain_a: int64, gain_b: int64) -> AudioClip {
+    if (a.error != "") { return Fail(a.name, a.error); }
+    if (b.error != "") { return Fail(b.name, b.error); }
+    if (a.sample_rate != b.sample_rate || a.channels != b.channels ||
+        a.samples.Len() != b.samples.Len()) {
+        return Fail(a.name, "clip format or length mismatch");
+    }
+    if (gain_a < 0 || gain_a > 131072 || gain_b < 0 || gain_b > 131072) {
+        return Fail(a.name, "Q16 gain out of range 0..131072");
+    }
+    let out: List<int64> = List.New();
+    var i: int32 = 0;
+    while (i < a.samples.Len()) {
+        let s = (a.samples.Get(i) * gain_a + b.samples.Get(i) * gain_b) / 65536;
+        out.Push(Clamp16(s));
+        i += 1;
+    }
+    return new AudioClip {
+        name: a.name + "+" + b.name, sample_rate: a.sample_rate,
+        channels: a.channels, samples: out, error: ""
+    };
+}
+
+pub fn Fade(clip: AudioClip, fade_in_ms: int64, fade_out_ms: int64) -> AudioClip {
+    if (clip.error != "") { return Fail(clip.name, clip.error); }
+    if (fade_in_ms < 0 || fade_out_ms < 0 || fade_in_ms > 10000 || fade_out_ms > 10000) {
+        return Fail(clip.name, "invalid fade duration");
+    }
+    let n = clip.samples.Len();
+    let inSamples = (fade_in_ms * clip.sample_rate) / 1000;
+    let outSamples = (fade_out_ms * clip.sample_rate) / 1000;
+    let out: List<int64> = List.New();
+    var i: int64 = 0;
+    while (i < (n as int64)) {
+        var g: int64 = 65536;
+        if (inSamples > 0 && i < inSamples) {
+            g = Math.Imin(g, (i * 65536) / inSamples);
+        }
+        if (outSamples > 0 && (n as int64) - 1 - i < outSamples) {
+            g = Math.Imin(g, (((n as int64) - 1 - i) * 65536) / outSamples);
+        }
+        out.Push(Clamp16((clip.samples.Get(i as int32) * g) / 65536));
+        i += 1;
+    }
+    return new AudioClip {
+        name: clip.name + "_fade", sample_rate: clip.sample_rate,
+        channels: clip.channels, samples: out, error: ""
+    };
+}
+
+pub fn Peaks(clip: AudioClip, buckets: int64) -> List<int64> {
+    let out: List<int64> = List.New();
+    if (buckets < 1 || buckets > 4096 || clip.error != "") {
+        return out;
+    }
+    let n = clip.samples.Len() as int64;
+    var b: int64 = 0;
+    while (b < buckets) {
+        let from = (b * n) / buckets;
+        let to = ((b + 1) * n) / buckets;
+        var peak: int64 = 0;
+        var i = from;
+        while (i < to) {
+            let v = clip.samples.Get(i as int32);
+            var a = v;
+            if (a < 0) { a = -a; }
+            if (a > peak) { peak = a; }
+            i += 1;
+        }
+        out.Push((peak * 255) / 32768);
+        b += 1;
+    }
+    return out;
+}
+
+pub fn Hash(clip: AudioClip) -> int64 {
+    if (clip.error != "") { return 0; }
+    var h: int64 = 2166136261;
+    let raw = clip.name.AsBytes();
+    var p: int32 = 0;
+    while (p < raw.Len()) {
+        h = (h * 16777619 + raw[p] as int64 + 1) % 2147483647;
+        p += 1;
+    }
+    h = (h * 16777619 + clip.sample_rate + 1) % 2147483647;
+    h = (h * 16777619 + clip.channels + 1) % 2147483647;
+    h = (h * 16777619 + (clip.samples.Len() as int64) + 1) % 2147483647;
+    p = 0;
+    while (p < clip.samples.Len()) {
+        h = (h * 16777619 + clip.samples.Get(p) + 65537) % 2147483647;
+        p += 1;
+    }
+    return h;
+}
+
+pub fn WavEncode(clip: AudioClip) -> List<int64> {
+    let out: List<int64> = List.New();
+    if (clip.error != "" || clip.samples.Len() < 1 || clip.channels != 1) { return out; }
+    var h: bytes = "RIFF".AsBytes();
+    var i: int32 = 0;
+    while (i < h.Len()) { out.Push(h[i] as int64); i += 1; }
+    var x: int64 = 36 + (clip.samples.Len() as int64) * 2;
+    i = 0;
+    while (i < 4) { out.Push(x % 256); x = x / 256; i += 1; }
+    h = "WAVE".AsBytes();
+    i = 0;
+    while (i < h.Len()) { out.Push(h[i] as int64); i += 1; }
+    h = "fmt ".AsBytes();
+    i = 0;
+    while (i < h.Len()) { out.Push(h[i] as int64); i += 1; }
+    x = 16;
+    i = 0;
+    while (i < 4) { out.Push(x % 256); x = x / 256; i += 1; }
+    out.Push(1); out.Push(0);
+    out.Push(1); out.Push(0);
+    x = clip.sample_rate;
+    i = 0;
+    while (i < 4) { out.Push(x % 256); x = x / 256; i += 1; }
+    x = clip.sample_rate * 2;
+    i = 0;
+    while (i < 4) { out.Push(x % 256); x = x / 256; i += 1; }
+    out.Push(2); out.Push(0);
+    out.Push(16); out.Push(0);
+    h = "data".AsBytes();
+    i = 0;
+    while (i < h.Len()) { out.Push(h[i] as int64); i += 1; }
+    x = (clip.samples.Len() as int64) * 2;
+    i = 0;
+    while (i < 4) { out.Push(x % 256); x = x / 256; i += 1; }
+    i = 0;
+    while (i < clip.samples.Len()) {
+        let v = clip.samples.Get(i);
+        var u = v;
+        if (u < 0) { u += 65536; }
+        out.Push(u % 256);
+        out.Push(u / 256);
+        i += 1;
+    }
+    return out;
+}
+
+pub fn ClipFromRecipe(r: AudioRecipe) -> AudioClip {
+    let base = Synth(r.kind, r.duration_ms, r.seed, r.sample_rate);
+    if (base.error != "") { return base; }
+    let gained = ApplyGain(base, r.gain);
+    let faded = Fade(gained, r.fade_in_ms, r.fade_out_ms);
+    if (faded.error != "") { return faded; }
+    faded.name = r.name;
+    return faded;
+}
+
+pub fn BuiltinRecipes() -> List<AudioRecipe> {
+    let kinds = Kinds();
+    let durations: [string] = "120,180,420,280,600,320,90,200,700,110,45,900".Split(",");
+    let out: List<AudioRecipe> = List.New();
+    var k: int32 = 0;
+    while (k < kinds.Len()) {
+        let kind = kinds.Get(k);
+        let base = durations.Get(k).ToI64();
+        var v: int32 = 0;
+        while (v < 2) {
+            let r = new AudioRecipe {
+                name: "", kind: kind, variant: "", duration_ms: 0, seed: 0, gain: 0,
+                sample_rate: 22050, fade_in_ms: 0, fade_out_ms: 0, tags: "",
+                hash: 0, samples: 0, error: ""
+            };
+            if (v == 0) {
+                r.variant = "light";
+                r.name = kind + "_light";
+                r.duration_ms = Math.Imax(40, (base * 3) / 4);
+                r.seed = 1001 + (k as int64) * 37;
+                r.gain = 52429;
+                r.fade_in_ms = 2;
+                r.fade_out_ms = Math.Imin(80, r.duration_ms / 3);
+                r.tags = "sfx,editor-only," + kind + ",light";
+            } else {
+                r.variant = "deep";
+                r.name = kind + "_deep";
+                r.duration_ms = Math.Imax(60, (base * 3) / 2);
+                r.seed = 7001 + (k as int64) * 53;
+                r.gain = 58982;
+                r.fade_in_ms = 4;
+                r.fade_out_ms = Math.Imin(160, r.duration_ms / 3);
+                r.tags = "sfx,editor-only," + kind + ",deep";
+            }
+            let clip = ClipFromRecipe(r);
+            r.samples = clip.samples.Len() as int64;
+            r.hash = Hash(clip);
+            r.error = clip.error;
+            out.Push(r);
+            v += 1;
+        }
+        k += 1;
+    }
+    return out;
+}
+
+fn PutNum(o: json, key: string, value: int64) {
+    Json.Put(o, key, Json.FromI64(value));
+}
+
+fn PutStr(o: json, key: string, value: string) {
+    Json.Put(o, key, Json.FromString(value));
+}
+
+fn RecipeJson(r: AudioRecipe) -> json {
+    let o = Json.Object();
+    PutStr(o, "name", r.name);
+    PutStr(o, "file", r.name + ".wav");
+    PutStr(o, "kind", r.kind);
+    PutStr(o, "variant", r.variant);
+    PutNum(o, "duration_ms", r.duration_ms);
+    PutNum(o, "seed", r.seed);
+    PutNum(o, "gain", r.gain);
+    PutNum(o, "sample_rate", r.sample_rate);
+    PutNum(o, "fade_in_ms", r.fade_in_ms);
+    PutNum(o, "fade_out_ms", r.fade_out_ms);
+    PutNum(o, "samples", r.samples);
+    PutNum(o, "bytes", 44 + r.samples * 2);
+    PutNum(o, "hash", r.hash);
+    let tags = Json.Array();
+    let parts = r.tags.Split(",");
+    var i: int32 = 0;
+    while (i < parts.Len()) {
+        Json.Push(tags, Json.FromString(parts.Get(i)));
+        i += 1;
+    }
+    Json.Put(o, "tags", tags);
+    return o;
+}
+
+pub fn CatalogJson() -> string {
+    let recipes = BuiltinRecipes();
+    let o = Json.Object();
+    PutStr(o, "format", "blackengine.audio-studio/1");
+    Json.Put(o, "editor_only", Json.FromBool(true));
+    PutStr(o, "packaging", "editor-only-never-runtime");
+    PutNum(o, "count", recipes.Len() as int64);
+    let clips = Json.Array();
+    var i: int32 = 0;
+    while (i < recipes.Len()) {
+        Json.Push(clips, RecipeJson(recipes.Get(i)));
+        i += 1;
+    }
+    Json.Put(o, "clips", clips);
+    return Json.Stringify(o);
+}
+
+// Schema + deterministic clip hash verification. Returns "" on success.
+pub fn ValidateCatalogText(text: string) -> string {
+    let doc = Json.Parse(text);
+    if (Json.Type(doc) != "object") { return "catalog is not a JSON object"; }
+    if (Json.Type(Json.Get(doc, "format")) != "string" ||
+        Json.AsString(Json.Get(doc, "format")) != "blackengine.audio-studio/1") {
+        return "invalid catalog format";
+    }
+    if (!Json.AsBool(Json.Get(doc, "editor_only"))) { return "catalog is not marked editor_only"; }
+    let clips = Json.Get(doc, "clips");
+    if (Json.Type(clips) != "array") { return "missing clips array"; }
+    let count = clips.Len();
+    let countType = Json.Type(Json.Get(doc, "count"));
+    if ((countType != "int" && countType != "float") ||
+        Json.AsI64(Json.Get(doc, "count")) != (count as int64) || count < 24) {
+        return "invalid catalog count";
+    }
+    var i: int32 = 0;
+    while (i < count) {
+        let row = Json.Get(clips, "[" + ToString(i) + "]");
+        let prefix = "clip " + ToString(i) + ": ";
+        if (Json.Type(row) != "object") { return prefix + "not an object"; }
+        let keys = "name,file,kind,variant,duration_ms,seed,gain,sample_rate,fade_in_ms,fade_out_ms,samples,bytes,hash";
+        let fieldList = keys.Split(",");
+        var f: int32 = 0;
+        while (f < fieldList.Len()) {
+            let ft = Json.Type(Json.Get(row, fieldList.Get(f)));
+            if (ft != "string" && ft != "int" && ft != "float") {
+                return prefix + "missing " + fieldList.Get(f);
+            }
+            f += 1;
+        }
+        if (Json.Type(Json.Get(row, "tags")) != "array" || Json.Get(row, "tags").Len() < 1) {
+            return prefix + "missing tags";
+        }
+        let r = new AudioRecipe {
+            name: Json.AsString(Json.Get(row, "name")),
+            kind: Json.AsString(Json.Get(row, "kind")),
+            variant: Json.AsString(Json.Get(row, "variant")),
+            duration_ms: Json.AsI64(Json.Get(row, "duration_ms")),
+            seed: Json.AsI64(Json.Get(row, "seed")),
+            gain: Json.AsI64(Json.Get(row, "gain")),
+            sample_rate: Json.AsI64(Json.Get(row, "sample_rate")),
+            fade_in_ms: Json.AsI64(Json.Get(row, "fade_in_ms")),
+            fade_out_ms: Json.AsI64(Json.Get(row, "fade_out_ms")),
+            tags: "", hash: Json.AsI64(Json.Get(row, "hash")),
+            samples: Json.AsI64(Json.Get(row, "samples")), error: ""
+        };
+        if (Json.AsString(Json.Get(row, "file")) != r.name + ".wav") {
+            return prefix + "file does not match name";
+        }
+        let clip = ClipFromRecipe(r);
+        if (clip.error != "") { return prefix + clip.error; }
+        if ((clip.samples.Len() as int64) != r.samples) { return prefix + "sample count mismatch"; }
+        if (Hash(clip) != r.hash) { return prefix + "clip hash mismatch"; }
+        if (44 + r.samples * 2 != Json.AsI64(Json.Get(row, "bytes"))) {
+            return prefix + "byte size mismatch";
+        }
+        i += 1;
+    }
+    return "";
+}

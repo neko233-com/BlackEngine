@@ -42,12 +42,12 @@ $run = New-BeRunCache
 $mockProc = $null
 try {
     $target = if ($IsWindows) { 'windows-x64' } elseif ($IsMacOS) { 'macos-arm64' } else { 'linux-x64' }
-    $version = '0.4.3'
+    $version = '0.4.4'
     $asset = "blackengine-$version-$target.zip"
     $zipPath = Join-Path $run.FullName $asset
     $payloadDir = Join-Path $run.FullName 'payload'
     [void][IO.Directory]::CreateDirectory($payloadDir)
-    [IO.File]::WriteAllText((Join-Path $payloadDir 'version.txt'), "0.4.3`n", [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText((Join-Path $payloadDir 'version.txt'), "0.4.4`n", [Text.UTF8Encoding]::new($false))
     [void][IO.Directory]::CreateDirectory((Join-Path $payloadDir 'bin'))
     [IO.File]::WriteAllText((Join-Path $payloadDir 'bin/hello.txt'), "updated`n", [Text.UTF8Encoding]::new($false))
     Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -112,21 +112,21 @@ while ($listener.IsListening) {
 
     $install = Join-Path $run.FullName 'installed'
     [void][IO.Directory]::CreateDirectory($install)
-    [IO.File]::WriteAllText((Join-Path $install 'version.txt'), "0.4.2`n", [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText((Join-Path $install 'version.txt'), "0.4.3`n", [Text.UTF8Encoding]::new($false))
     $apply = Invoke-Update @{ Action='latest'; InstallRoot=$install; Api="$api/latest"; ReleaseBase=$api }
     Assert-True ($apply.Code -eq 0) "install exit: $($apply.All)"
-    Assert-True ((Get-Content -LiteralPath (Join-Path $install 'version.txt') -Raw).Trim() -eq '0.4.3') 'installed version'
+    Assert-True ((Get-Content -LiteralPath (Join-Path $install 'version.txt') -Raw).Trim() -eq '0.4.4') 'installed version'
     $meta = Get-Content -LiteralPath (Join-Path $install '.be-update.json') -Raw | ConvertFrom-Json -DateKind String
-    Assert-True ($meta.version -eq '0.4.3' -and $meta.previous -eq '0.4.2') 'install metadata'
+    Assert-True ($meta.version -eq '0.4.4' -and $meta.previous -eq '0.4.3') 'install metadata'
 
     $rollback = Invoke-Update @{ Action='rollback'; InstallRoot=$install; Api="$api/latest"; ReleaseBase=$api }
     Assert-True ($rollback.Code -eq 0 -and $rollback.Line.Contains('"offline":true')) "rollback exit: $($rollback.Line)"
-    Assert-True ((Get-Content -LiteralPath (Join-Path $install 'version.txt') -Raw).Trim() -eq '0.4.2') 'rolled back version'
+    Assert-True ((Get-Content -LiteralPath (Join-Path $install 'version.txt') -Raw).Trim() -eq '0.4.3') 'rolled back version'
 
     [IO.File]::WriteAllText($stateFile, 'bad', [Text.UTF8Encoding]::new($false))
     $bad = Invoke-Update @{ Action='latest'; InstallRoot=$install; Api="$api/latest"; ReleaseBase=$api }
     Assert-True ($bad.Code -eq 5) "hash mismatch expected exit 5, got $($bad.Code): $($bad.Line)"
-    Assert-True ((Get-Content -LiteralPath (Join-Path $install 'version.txt') -Raw).Trim() -eq '0.4.2') 'install untouched on mismatch'
+    Assert-True ((Get-Content -LiteralPath (Join-Path $install 'version.txt') -Raw).Trim() -eq '0.4.3') 'install untouched on mismatch'
 
     [ordered]@{
         ok = $true; format = 'be.test.self-update/1'; target = $target; sha256 = $sha

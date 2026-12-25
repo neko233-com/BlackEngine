@@ -77,8 +77,19 @@ foreach ($pkg in $selected) {
         if ($DryRun) {
             $cloned = $true
         } else {
-            $res = Git-Command @('clone','--depth','1','--branch',$Branch,$pkg.url,$dir)
-            if ($res.Code -ne 0) { throw "clone_failed:$($pkg.macro):$($res.Err)" }
+            if ($pkg.url.StartsWith('https://github.com/')) {
+                $mirror = Join-Path $PSScriptRoot 'github-mirror.ps1'
+                $line = @(pwsh -NoProfile -File $mirror -Action GitClone -Url $pkg.url -OutFile $dir -Branch $Branch |
+                    Where-Object { $_ -is [string] -and $_.TrimStart().StartsWith('{') } | Select-Object -Last 1)
+                if ($line.Count -ne 1) { throw "clone_failed:$($pkg.macro):mirror_no_report" }
+                $report = $line[0] | ConvertFrom-Json -AsHashtable -DateKind String
+                if ($report.ok -ne $true -or $report.origin -cne $pkg.url) {
+                    throw "clone_failed:$($pkg.macro):mirror_origin_mismatch"
+                }
+            } else {
+                $res = Git-Command @('clone','--depth','1','--branch',$Branch,$pkg.url,$dir)
+                if ($res.Code -ne 0) { throw "clone_failed:$($pkg.macro):$($res.Err)" }
+            }
             $cloned = $true
             $present = $true
             $origin = (Git-Command @('remote','get-url','origin') $dir).Out

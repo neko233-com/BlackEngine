@@ -76,7 +76,18 @@ if ($Action -eq 'Pull') {
     foreach ($repo in $selected) {
         $dir = Get-PlannedDir $repo.Name
         if (!(Test-Path -LiteralPath $dir)) {
-            Invoke-Git @('clone', $repo.Url, $dir) $repo.Name
+            if ($repo.Url.StartsWith('https://github.com/')) {
+                $mirror = Join-Path $PSScriptRoot 'github-mirror.ps1'
+                $line = @(pwsh -NoProfile -File $mirror -Action GitClone -Url $repo.Url -OutFile $dir -Branch 'main' |
+                    Where-Object { $_ -is [string] -and $_.TrimStart().StartsWith('{') } | Select-Object -Last 1)
+                if ($line.Count -ne 1) { throw "mirror clone failed for $($repo.Name)" }
+                $report = $line[0] | ConvertFrom-Json -AsHashtable -DateKind String
+                if ($report.ok -ne $true -or $report.origin -cne $repo.Url) {
+                    throw "mirror origin mismatch for $($repo.Name)"
+                }
+            } else {
+                Invoke-Git @('clone', $repo.Url, $dir) $repo.Name
+            }
             $status = 'cloned'
         } elseif (!(Test-Path -LiteralPath (Join-Path $dir '.git'))) {
             throw "Path exists but is not a Git repository: $dir"

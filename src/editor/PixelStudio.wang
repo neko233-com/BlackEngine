@@ -1,0 +1,771 @@
+// BlackEngine — built-in 2D pixel painting authoring model (editor-only).
+//
+// Pure Wang RGBA frame document with deterministic brush modes, palettes,
+// kernels, bounded flood fill, undo/redo, PNG encode/export and editor preview.
+// No top-level mutable globals; no Rc cycles. Built-in palettes, brushes and
+// sample sprites are generated arithmetically in code and never packaged into
+// runtime player builds.
+
+import "../core/Image.wang" as image;
+import "../core/Png.wang" as png;
+@Version("1")
+
+let MAX_SIDE: int64 = 1024;
+let MAX_PIXELS: int64 = 1048576;
+let MAX_UNDO: int64 = 24;
+
+pub class PixelDocument {
+    w: int64;
+    h: int64;
+    frames: List<List<int64>>;
+    palette: List<int64>;
+    frame_index: int64;
+    dirty: bool;
+    error: string;
+    undo_stack: List<List<int64>>;
+    redo_stack: List<List<int64>>;
+
+    fn CurrentFrame() -> List<int64> {
+        if (self.frames.Len() == 0) { return List.New(); }
+        return CopyBuffer(self.frames.Get(self.frame_index as int32));
+    }
+
+    fn CommitFrame(frame: List<int64>) {
+        let copy = CopyBuffer(frame);
+        self.frames.Set(self.frame_index as int32, copy);
+    }
+
+    fn CopyCurrent() -> List<int64> {
+        return CopyBuffer(self.CurrentFrame());
+    }
+
+    fn PushUndo() {
+        if (self.frames.Len() == 0) { return; }
+        self.undo_stack.Push(self.CopyCurrent());
+        if (self.undo_stack.Len() > MAX_UNDO) { self.undo_stack.Remove(0); }
+        self.redo_stack.Clear();
+    }
+
+    fn ErasePixel(x: int64, y: int64, strength: int64) {
+        if (self.w < 1 || self.h < 1 || self.frames.Len() == 0) { return; }
+        if (x < 0 || y < 0 || x >= self.w || y >= self.h) { return; }
+        let s = Clamp(strength, 0, 255);
+        if (s <= 0) { return; }
+        let frame = self.CurrentFrame();
+        let idx = ((y * self.w + x) * 4) as int32;
+        let da = frame.Get(idx + 3);
+        frame.Set(idx + 3, da * (255 - s) / 255);
+        self.CommitFrame(frame);
+        self.dirty = true;
+    }
+
+    fn PlotDot(cx: int64, cy: int64, size: int64, color: int64, alpha: int64, erase: bool) {
+        let s = Clamp(size, 1, 64);
+        let half = s / 2;
+        var y = cy - half;
+        let yEnd = y + s;
+        while (y < yEnd) {
+            var x = cx - half;
+            let xEnd = x + s;
+            while (x < xEnd) {
+                if (erase) { self.ErasePixel(x, y, alpha); }
+                else { self.SetPixelRaw(x, y, color, alpha); }
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+
+    fn PlotLine(x0: int64, y0: int64, x1: int64, y1: int64,
+                size: int64, color: int64, alpha: int64, erase: bool) {
+        var x = x0;
+        var y = y0;
+        var dx = x1 - x0;
+        var dy = y1 - y0;
+        var sx: int64 = 1;
+        var sy: int64 = 1;
+        if (dx < 0) { dx = 0 - dx; sx = -1; }
+        if (dy < 0) { dy = 0 - dy; sy = -1; }
+        var err = dx - dy;
+        var guard = dx + dy + 2;
+        while (guard > 0) {
+            self.PlotDot(x, y, size, color, alpha, erase);
+            if (x == x1 && y == y1) { break; }
+            let e2 = err * 2;
+            if (e2 > -dy) { err -= dy; x += sx; }
+            if (e2 < dx) { err += dx; y += sy; }
+            guard -= 1;
+        }
+    }
+
+    fn PlotRect(x0: int64, y0: int64, x1: int64, y1: int64, color: int64, alpha: int64) {
+        self.PlotLine(x0, y0, x1, y0, 1, color, alpha, false);
+        self.PlotLine(x0, y1, x1, y1, 1, color, alpha, false);
+        self.PlotLine(x0, y0, x0, y1, 1, color, alpha, false);
+        self.PlotLine(x1, y0, x1, y1, 1, color, alpha, false);
+    }
+
+    fn FloodFill(sx: int64, sy: int64, color: int64, alpha: int64) -> bool {
+        if (sx < 0 || sy < 0 || sx >= self.w || sy >= self.h) {
+            self.error = "fill origin out of bounds";
+            return false;
+        }
+        let frame = self.CurrentFrame();
+        let target = self.GetPixel(sx, sy);
+        let a = Clamp(alpha, 0, 255);
+        let rr = RedOf(color);
+        let gg = GreenOf(color);
+        let bb = BlueOf(color);
+        let replacement = PackRgba(rr, gg, bb, a);
+        if (target == replacement) { self.error = ""; return true; }
+        var stack: List<int64> = List.New();
+        stack.Push(sy * self.w + sx);
+        let limit = self.w * self.h;
+        var visited: int64 = 0;
+        while (stack.Len() > 0 && visited < limit) {
+            let pos = stack.Pop();
+            let x = pos % self.w;
+            let y = pos / self.w;
+            let idx = (pos * 4) as int32;
+            let cur = PackRgba(frame.Get(idx), frame.Get(idx + 1), frame.Get(idx + 2), frame.Get(idx + 3));
+            if (cur != target) { continue; }
+            visited += 1;
+            frame.Set(idx, rr);
+            frame.Set(idx + 1, gg);
+            frame.Set(idx + 2, bb);
+            frame.Set(idx + 3, a);
+            let neighbors = [pos - 1, pos + 1, pos - self.w, pos + self.w];
+            var k: int32 = 0;
+            while (k < 4) {
+                let n = neighbors.Get(k);
+                if (n >= 0 && n < limit) {
+                    let nx = n % self.w;
+                    let ny = n / self.w;
+                    if (AbsI(nx - x) + AbsI(ny - y) == 1) { stack.Push(n); }
+                }
+                k += 1;
+            }
+        }
+        self.CommitFrame(frame);
+        self.dirty = true;
+        self.error = "";
+        return true;
+    }
+
+    pub fn Resize(w: int64, h: int64) -> bool {
+        if (self.w < 1 || self.h < 1 || self.frames.Len() == 0) { self.error = "empty document"; return false; }
+        if (w < 1 || h < 1 || w > MAX_SIDE || h > MAX_SIDE || w * h > MAX_PIXELS) {
+            self.error = "invalid dimensions";
+            return false;
+        }
+        self.PushUndo();
+        var next: List<List<int64>> = List.New();
+        var fi: int32 = 0;
+        while (fi < self.frames.Len()) {
+            let src = self.frames.Get(fi);
+            var dst: List<int64> = List.New();
+            var y: int64 = 0;
+            while (y < h) {
+                let sy = y * self.h / h;
+                var x: int64 = 0;
+                while (x < w) {
+                    let sx = x * self.w / w;
+                    let si = ((sy * self.w + sx) * 4) as int32;
+                    dst.Push(src.Get(si));
+                    dst.Push(src.Get(si + 1));
+                    dst.Push(src.Get(si + 2));
+                    dst.Push(src.Get(si + 3));
+                    x += 1;
+                }
+                y += 1;
+            }
+            next.Push(dst);
+            fi += 1;
+        }
+        self.frames.Clear();
+        fi = 0;
+        while (fi < next.Len()) {
+            self.frames.Push(next.Get(fi));
+            fi += 1;
+        }
+        self.w = w;
+        self.h = h;
+        self.frame_index = Clamp(self.frame_index, 0, self.frames.Len() - 1);
+        self.dirty = true;
+        self.error = "";
+        return true;
+    }
+
+    pub fn SetPixel(x: int64, y: int64, color: int64, alpha: int64) -> bool {
+        if (self.w < 1 || self.h < 1 || self.frames.Len() == 0) { self.error = "empty document"; return false; }
+        if (x < 0 || y < 0 || x >= self.w || y >= self.h) { self.error = "pixel out of bounds"; return false; }
+        if (Clamp(alpha, 0, 255) <= 0) { self.error = "zero alpha"; return false; }
+        self.PushUndo();
+        return self.SetPixelRaw(x, y, color, alpha);
+    }
+
+    fn SetPixelRaw(x: int64, y: int64, color: int64, alpha: int64) -> bool {
+        if (self.w < 1 || self.h < 1 || self.frames.Len() == 0) { self.error = "empty document"; return false; }
+        if (x < 0 || y < 0 || x >= self.w || y >= self.h) { self.error = "pixel out of bounds"; return false; }
+        let a = Clamp(alpha, 0, 255);
+        if (a <= 0) { self.error = "zero alpha"; return false; }
+        let frame = self.CurrentFrame();
+        let idx = ((y * self.w + x) * 4) as int32;
+        let r = RedOf(color);
+        let g = GreenOf(color);
+        let b = BlueOf(color);
+        if (a >= 255) {
+            frame.Set(idx, r);
+            frame.Set(idx + 1, g);
+            frame.Set(idx + 2, b);
+            frame.Set(idx + 3, 255);
+        } else {
+            let dr = frame.Get(idx);
+            let dg = frame.Get(idx + 1);
+            let db = frame.Get(idx + 2);
+            let da = frame.Get(idx + 3);
+            let dstW = da * (255 - a) / 255;
+            let sum = a + dstW;
+            frame.Set(idx, (r * a + dr * dstW) / sum);
+            frame.Set(idx + 1, (g * a + dg * dstW) / sum);
+            frame.Set(idx + 2, (b * a + db * dstW) / sum);
+            frame.Set(idx + 3, a + da * (255 - a) / 255);
+        }
+        self.CommitFrame(frame);
+        self.dirty = true;
+        self.error = "";
+        return true;
+    }
+
+    pub fn GetPixel(x: int64, y: int64) -> int64 {
+        if (self.w < 1 || self.h < 1 || self.frames.Len() == 0) { return 0; }
+        if (x < 0 || y < 0 || x >= self.w || y >= self.h) { return 0; }
+        let frame = self.CurrentFrame();
+        let idx = ((y * self.w + x) * 4) as int32;
+        return PackRgba(frame.Get(idx), frame.Get(idx + 1), frame.Get(idx + 2), frame.Get(idx + 3));
+    }
+
+    // Mode: "pencil", "eraser", "line", "rect", "fill".
+    // line: (x,y) -> (x+size-1,y+size-1); rect: square outline of side `size`
+    // at top-left (x,y). BrushLine / BrushRect take exact coordinates.
+    pub fn Brush(x: int64, y: int64, size: int64, color: int64, alpha: int64, mode: string) -> bool {
+        if (self.w < 1 || self.h < 1 || self.frames.Len() == 0) { self.error = "empty document"; return false; }
+        if (size < 1 || size > 64) { self.error = "invalid brush size"; return false; }
+        if (mode == "fill") {
+            self.PushUndo();
+            return self.FloodFill(x, y, color, alpha);
+        }
+        if (mode != "pencil" && mode != "eraser" && mode != "line" && mode != "rect") {
+            self.error = "unknown brush mode";
+            return false;
+        }
+        self.PushUndo();
+        self.error = "";
+        if (mode == "pencil") { self.PlotDot(x, y, size, color, alpha, false); }
+        else if (mode == "eraser") { self.PlotDot(x, y, size, color, alpha, true); }
+        else if (mode == "line") { self.PlotLine(x, y, x + size - 1, y + size - 1, 1, color, alpha, false); }
+        else { self.PlotRect(x, y, x + size - 1, y + size - 1, color, alpha); }
+        self.dirty = true;
+        return true;
+    }
+
+    pub fn BrushLine(x0: int64, y0: int64, x1: int64, y1: int64,
+                     size: int64, color: int64, alpha: int64) -> bool {
+        if (self.w < 1 || self.h < 1 || self.frames.Len() == 0) { self.error = "empty document"; return false; }
+        if (size < 1 || size > 64) { self.error = "invalid brush size"; return false; }
+        self.PushUndo();
+        self.PlotLine(x0, y0, x1, y1, size, color, alpha, false);
+        self.dirty = true;
+        self.error = "";
+        return true;
+    }
+
+    pub fn BrushRect(x0: int64, y0: int64, x1: int64, y1: int64, color: int64, alpha: int64) -> bool {
+        if (self.w < 1 || self.h < 1 || self.frames.Len() == 0) { self.error = "empty document"; return false; }
+        self.PushUndo();
+        self.PlotRect(x0, y0, x1, y1, color, alpha);
+        self.dirty = true;
+        self.error = "";
+        return true;
+    }
+
+    pub fn StampBrush(cx: int64, cy: int64, brush: PixelBrush, color: int64, alpha: int64) -> bool {
+        if (self.w < 1 || self.h < 1 || self.frames.Len() == 0) { self.error = "empty document"; return false; }
+        let s = brush.size;
+        if (s < 1 || s > 16 || brush.weights.Len() != s * s) {
+            self.error = "invalid brush kernel";
+            return false;
+        }
+        self.PushUndo();
+        let half = s / 2;
+        var y: int64 = 0;
+        while (y < s) {
+            var x: int64 = 0;
+            while (x < s) {
+                let w = brush.weights.Get((y * s + x) as int32);
+                if (w > 0) { self.SetPixelRaw(cx + x - half, cy + y - half, color, alpha * w / 255); }
+                x += 1;
+            }
+            y += 1;
+        }
+        self.error = "";
+        return true;
+    }
+
+    pub fn AddFrame() -> bool {
+        if (self.w < 1 || self.h < 1 || self.frames.Len() == 0) { self.error = "empty document"; return false; }
+        if (self.frames.Len() >= 64) { self.error = "frame limit reached"; return false; }
+        let at = self.frame_index + 1;
+        self.frames.Insert(at as int32, self.CopyCurrent());
+        self.frame_index = at;
+        self.undo_stack.Clear();
+        self.redo_stack.Clear();
+        self.dirty = true;
+        self.error = "";
+        return true;
+    }
+
+    pub fn RemoveFrame() -> bool {
+        if (self.frames.Len() <= 1) { self.error = "cannot remove last frame"; return false; }
+        self.frames.Remove(self.frame_index as int32);
+        self.frame_index = Clamp(self.frame_index, 0, self.frames.Len() - 1);
+        self.undo_stack.Clear();
+        self.redo_stack.Clear();
+        self.dirty = true;
+        self.error = "";
+        return true;
+    }
+
+    pub fn SelectFrame(index: int64) -> bool {
+        if (index < 0 || index >= self.frames.Len()) { self.error = "frame out of bounds"; return false; }
+        self.frame_index = index;
+        self.error = "";
+        return true;
+    }
+
+    pub fn Undo() -> bool {
+        if (self.undo_stack.Len() == 0) { self.error = "nothing to undo"; return false; }
+        let prev = CopyBuffer(self.undo_stack.Pop());
+        self.redo_stack.Push(self.CopyCurrent());
+        self.CommitFrame(prev);
+        self.dirty = true;
+        self.error = "";
+        return true;
+    }
+
+    pub fn Redo() -> bool {
+        if (self.redo_stack.Len() == 0) { self.error = "nothing to redo"; return false; }
+        let next = CopyBuffer(self.redo_stack.Pop());
+        self.undo_stack.Push(self.CopyCurrent());
+        self.CommitFrame(next);
+        self.dirty = true;
+        self.error = "";
+        return true;
+    }
+
+    pub fn FrameHash() -> int64 {
+        return ListHash(self.CurrentFrame());
+    }
+
+    pub fn FrameRgba() -> List<int64> {
+        return self.CurrentFrame();
+    }
+
+    pub fn LoadFrame(frame: List<int64>) -> bool {
+        if (self.w < 1 || self.h < 1 || self.frames.Len() == 0) { return false; }
+        if (frame.Len() != self.w * self.h * 4) { self.error = "invalid frame size"; return false; }
+        self.CommitFrame(frame);
+        self.dirty = true;
+        self.error = "";
+        return true;
+    }
+
+    pub fn EncodePng() -> List<int64> {
+        if (self.w < 1 || self.h < 1 || self.frames.Len() == 0) { return List.New(); }
+        return png.EncodeRgba(self.w, self.h, self.CurrentFrame());
+    }
+
+    pub fn ExportPng(path: string) -> bool {
+        let encoded = self.EncodePng();
+        if (encoded.Len() < 8) { self.error = "cannot encode empty frame"; return false; }
+        let out = Bytes.New(encoded.Len());
+        var i: int32 = 0;
+        let n = encoded.Len();
+        while (i < n) {
+            out[i] = encoded.Get(i) as int32;
+            i += 1;
+        }
+        let saved = Sys.FsWriteByteBuf(path, out);
+        if (!Json.AsBool(Json.Get(saved, "ok"))) {
+            self.error = Json.AsString(Json.Get(saved, "message"));
+            return false;
+        }
+        self.error = "";
+        return true;
+    }
+
+    // Nearest-neighbour preview onto the editor's RGB8 software framebuffer.
+    pub fn DrawPreview(img: image.Image, x: int64, y: int64, scale: int64) -> bool {
+        if (self.w < 1 || self.h < 1 || self.frames.Len() == 0) { return false; }
+        if (scale < 1 || scale > 32) { self.error = "invalid preview scale"; return false; }
+        let frame = self.CurrentFrame();
+        var fy: int64 = 0;
+        while (fy < self.h) {
+            var sy: int64 = 0;
+            while (sy < scale) {
+                var fx: int64 = 0;
+                while (fx < self.w) {
+                    let idx = ((fy * self.w + fx) * 4) as int32;
+                    let a = frame.Get(idx + 3);
+                    if (a > 0) {
+                        image.Blend(img, x + fx * scale, y + fy * scale + sy,
+                            frame.Get(idx), frame.Get(idx + 1), frame.Get(idx + 2), a);
+                    }
+                    fx += 1;
+                }
+                sy += 1;
+            }
+            fy += 1;
+        }
+        self.error = "";
+        return true;
+    }
+}
+
+pub class PixelPalette {
+    name: string;
+    colors: List<int64>;
+}
+
+pub class PixelBrush {
+    name: string;
+    size: int64;
+    weights: List<int64>;
+}
+
+pub class PixelSprite {
+    name: string;
+    doc: PixelDocument;
+}
+
+fn Clamp(v: int64, lo: int64, hi: int64) -> int64 {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+fn AbsI(v: int64) -> int64 {
+    if (v < 0) { return 0 - v; }
+    return v;
+}
+
+fn PackRgb(r: int64, g: int64, b: int64) -> int64 {
+    return Clamp(r, 0, 255) * 65536 + Clamp(g, 0, 255) * 256 + Clamp(b, 0, 255);
+}
+
+pub fn PackRgba(r: int64, g: int64, b: int64, a: int64) -> int64 {
+    return Clamp(r, 0, 255) * 16777216 + Clamp(g, 0, 255) * 65536 +
+        Clamp(b, 0, 255) * 256 + Clamp(a, 0, 255);
+}
+
+// Packed RGB24 colour accessors (0xRRGGBB, used by palettes and brush inputs).
+pub fn RedOf(color: int64) -> int64 { return Clamp(color / 65536, 0, 255); }
+pub fn GreenOf(color: int64) -> int64 { return Clamp(color / 256 % 256, 0, 255); }
+pub fn BlueOf(color: int64) -> int64 { return Clamp(color % 256, 0, 255); }
+// Packed RGBA32 accessors (0xRRGGBBAA, returned by GetPixel).
+pub fn RgbaRedOf(color: int64) -> int64 { return Clamp(color / 16777216, 0, 255); }
+pub fn RgbaGreenOf(color: int64) -> int64 { return Clamp(color / 65536 % 256, 0, 255); }
+pub fn RgbaBlueOf(color: int64) -> int64 { return Clamp(color / 256 % 256, 0, 255); }
+pub fn AlphaOf(color: int64) -> int64 { return Clamp(color % 256, 0, 255); }
+
+pub fn ListHash(values: List<int64>) -> int64 {
+    var h: int64 = 1469598103934665603;
+    var i: int64 = 0;
+    let n = values.Len();
+    while (i < n) {
+        h = png.Xor32(h, Clamp(values.Get(i as int32), 0, 4294967295));
+        h = h * 1099511628211 % 9007199254740881;
+        i += 1;
+    }
+    return h;
+}
+
+fn CopyBuffer(src: List<int64>) -> List<int64> {
+    var out: List<int64> = List.New();
+    var i: int32 = 0;
+    let n = src.Len();
+    while (i < n) {
+        out.Push(src.Get(i));
+        i += 1;
+    }
+    return out;
+}
+
+fn BlankFrame(w: int64, h: int64) -> List<int64> {
+    var out: List<int64> = List.New();
+    let total = w * h * 4;
+    var i: int64 = 0;
+    while (i < total) {
+        out.Push(0);
+        i += 1;
+    }
+    return out;
+}
+
+pub fn New(w: int64, h: int64) -> PixelDocument {
+    let pals = BuiltinPalettes();
+    let pal = pals.Get(0).colors;
+    if (w < 1 || h < 1 || w > MAX_SIDE || h > MAX_SIDE || w * h > MAX_PIXELS) {
+        return new PixelDocument {
+            w: 0, h: 0, frames: List.New(), palette: pal, frame_index: 0,
+            dirty: false, error: "invalid dimensions", undo_stack: List.New(), redo_stack: List.New()
+        };
+    }
+    var frames: List<List<int64>> = List.New();
+    frames.Push(BlankFrame(w, h));
+    return new PixelDocument {
+        w: w, h: h, frames: frames, palette: pal, frame_index: 0,
+        dirty: false, error: "", undo_stack: List.New(), redo_stack: List.New()
+    };
+}
+
+// Free-function facade over the PixelDocument methods (same names, same order).
+pub fn Resize(doc: PixelDocument, w: int64, h: int64) -> bool { return doc.Resize(w, h); }
+pub fn SetPixel(doc: PixelDocument, x: int64, y: int64, color: int64, alpha: int64) -> bool {
+    return doc.SetPixel(x, y, color, alpha);
+}
+pub fn GetPixel(doc: PixelDocument, x: int64, y: int64) -> int64 { return doc.GetPixel(x, y); }
+pub fn Brush(doc: PixelDocument, x: int64, y: int64, size: int64,
+             color: int64, alpha: int64, mode: string) -> bool {
+    return doc.Brush(x, y, size, color, alpha, mode);
+}
+pub fn BrushLine(doc: PixelDocument, x0: int64, y0: int64, x1: int64, y1: int64,
+                 size: int64, color: int64, alpha: int64) -> bool {
+    return doc.BrushLine(x0, y0, x1, y1, size, color, alpha);
+}
+pub fn BrushRect(doc: PixelDocument, x0: int64, y0: int64, x1: int64, y1: int64,
+                 color: int64, alpha: int64) -> bool {
+    return doc.BrushRect(x0, y0, x1, y1, color, alpha);
+}
+pub fn StampBrush(doc: PixelDocument, cx: int64, cy: int64, brush: PixelBrush,
+                  color: int64, alpha: int64) -> bool {
+    return doc.StampBrush(cx, cy, brush, color, alpha);
+}
+pub fn AddFrame(doc: PixelDocument) -> bool { return doc.AddFrame(); }
+pub fn RemoveFrame(doc: PixelDocument) -> bool { return doc.RemoveFrame(); }
+pub fn SelectFrame(doc: PixelDocument, index: int64) -> bool { return doc.SelectFrame(index); }
+pub fn Undo(doc: PixelDocument) -> bool { return doc.Undo(); }
+pub fn Redo(doc: PixelDocument) -> bool { return doc.Redo(); }
+pub fn FrameHash(doc: PixelDocument) -> int64 { return doc.FrameHash(); }
+pub fn FrameRgba(doc: PixelDocument) -> List<int64> { return doc.FrameRgba(); }
+pub fn LoadFrame(doc: PixelDocument, frame: List<int64>) -> bool { return doc.LoadFrame(frame); }
+pub fn EncodePng(doc: PixelDocument) -> List<int64> { return doc.EncodePng(); }
+pub fn ExportPng(doc: PixelDocument, path: string) -> bool { return doc.ExportPng(path); }
+pub fn DrawPreview(doc: PixelDocument, img: image.Image, x: int64, y: int64, scale: int64) -> bool {
+    return doc.DrawPreview(img, x, y, scale);
+}
+
+// Deterministic integer hue -> RGB (h in 0..359, 6 sectors, 0..255 channels).
+fn HueRgb(h: int64, sat: int64, bright: int64) -> int64 {
+    let hue = ((h % 360) + 360) % 360;
+    let sector = hue / 60;
+    let f = hue % 60;
+    let lo = bright * (255 - sat) / 255;
+    let up = bright * sat * f / (60 * 255);
+    let down = bright * sat * (60 - f) / (60 * 255);
+    var r = lo;
+    var g = lo;
+    var b = lo;
+    if (sector == 0) { r = bright; g = lo + up; }
+    else if (sector == 1) { r = bright - down; g = bright; }
+    else if (sector == 2) { g = bright; b = lo + up; }
+    else if (sector == 3) { g = bright - down; b = bright; }
+    else if (sector == 4) { r = lo + up; b = bright; }
+    else { r = bright; b = bright - down; }
+    return PackRgb(r, g, b);
+}
+
+fn Ramp3(stops: List<int64>, step: int64, count: int64) -> int64 {
+    let t = step * 255 / (count - 1);
+    let scaled = t * (stops.Len() - 1);
+    var s = scaled / 255;
+    var f = scaled % 255;
+    if (s >= stops.Len() - 1) { s = stops.Len() - 2; f = 255; }
+    let si = s as int32;
+    let a = stops.Get(si);
+    let b = stops.Get(si + 1);
+    let ar = RedOf(a);
+    let ag = GreenOf(a);
+    let ab = BlueOf(a);
+    return PackRgb(ar + (RedOf(b) - ar) * f / 255,
+                   ag + (GreenOf(b) - ag) * f / 255,
+                   ab + (BlueOf(b) - ab) * f / 255);
+}
+
+fn PaletteNamed(name: string, colors: List<int64>) -> PixelPalette {
+    return new PixelPalette { name: name, colors: CopyBuffer(colors) };
+}
+
+// Eight deterministic, editor-only palettes (16 colours each, 0xRRGGBB).
+// Generated arithmetically; no third-party palette tables are copied.
+pub fn BuiltinPalettes() -> List<PixelPalette> {
+    var out: List<PixelPalette> = List.New();
+    var i: int64 = 0;
+
+    var pico: List<int64> = List.New();
+    while (i < 16) {
+        if (i < 2) { pico.Push(PackRgb(i * 120 + 15, i * 120 + 15, i * 120 + 25)); }
+        else if (i < 10) { pico.Push(HueRgb((i - 2) * 45, 220, 200 + (i % 3) * 18)); }
+        else { pico.Push(HueRgb((i - 2) * 45, 150, 90 + (i - 10) * 16)); }
+        i += 1;
+    }
+    out.Push(PaletteNamed("pico8_like", pico));
+
+    i = 0;
+    var endesga: List<int64> = List.New();
+    while (i < 16) {
+        let hue = (i * 37 + 18) % 360;
+        let warm = 130 + (i % 4) * 24;
+        endesga.Push(HueRgb(hue, 130 + (i % 3) * 25, warm + (i / 4) * 22));
+        i += 1;
+    }
+    out.Push(PaletteNamed("endesga_inspired", endesga));
+
+    i = 0;
+    var mono: List<int64> = List.New();
+    while (i < 16) {
+        let v = i * 17;
+        mono.Push(PackRgb(v, v, v));
+        i += 1;
+    }
+    out.Push(PaletteNamed("monochrome", mono));
+
+    var fireStops: List<int64> = List.New();
+    fireStops.Push(PackRgb(18, 8, 12));
+    fireStops.Push(PackRgb(140, 24, 20));
+    fireStops.Push(PackRgb(238, 110, 26));
+    fireStops.Push(PackRgb(255, 224, 128));
+    fireStops.Push(PackRgb(255, 252, 232));
+    i = 0;
+    var fire: List<int64> = List.New();
+    while (i < 16) { fire.Push(Ramp3(fireStops, i, 16)); i += 1; }
+    out.Push(PaletteNamed("fire", fire));
+
+    var iceStops: List<int64> = List.New();
+    iceStops.Push(PackRgb(8, 14, 28));
+    iceStops.Push(PackRgb(28, 72, 148));
+    iceStops.Push(PackRgb(76, 186, 226));
+    iceStops.Push(PackRgb(198, 240, 255));
+    iceStops.Push(PackRgb(248, 253, 255));
+    i = 0;
+    var ice: List<int64> = List.New();
+    while (i < 16) { ice.Push(Ramp3(iceStops, i, 16)); i += 1; }
+    out.Push(PaletteNamed("ice", ice));
+
+    var toxicStops: List<int64> = List.New();
+    toxicStops.Push(PackRgb(14, 18, 12));
+    toxicStops.Push(PackRgb(48, 122, 28));
+    toxicStops.Push(PackRgb(154, 214, 32));
+    toxicStops.Push(PackRgb(224, 252, 92));
+    toxicStops.Push(PackRgb(248, 255, 208));
+    i = 0;
+    var toxic: List<int64> = List.New();
+    while (i < 16) { toxic.Push(Ramp3(toxicStops, i, 16)); i += 1; }
+    out.Push(PaletteNamed("toxic", toxic));
+
+    i = 0;
+    var pastel: List<int64> = List.New();
+    while (i < 16) {
+        pastel.Push(HueRgb(i * 23 + 10, 95 + (i % 3) * 15, 218 + (i % 4) * 9));
+        i += 1;
+    }
+    out.Push(PaletteNamed("pastel", pastel));
+
+    i = 0;
+    var neutral: List<int64> = List.New();
+    while (i < 16) {
+        let v = 24 + i * 15;
+        neutral.Push(PackRgb(v, v + 2, v + 6));
+        i += 1;
+    }
+    out.Push(PaletteNamed("ui_neutral", neutral));
+    return out;
+}
+
+fn BrushNamed(name: string, size: int64, weights: List<int64>) -> PixelBrush {
+    return new PixelBrush { name: name, size: size, weights: CopyBuffer(weights) };
+}
+
+fn Kernel(size: int64, kind: string) -> List<int64> {
+    var w: List<int64> = List.New();
+    let half = size / 2;
+    var y: int64 = 0;
+    while (y < size) {
+        var x: int64 = 0;
+        while (x < size) {
+            let dx = x - half;
+            let dy = y - half;
+            var v: int64 = 0;
+            if (kind == "dot") { v = 255; }
+            else if (kind == "soft3") { v = 120 + 45 * (AbsI(dx) + AbsI(dy)); }
+            else if (kind == "cross") {
+                if (dx == 0 || dy == 0) { v = 255; }
+            } else if (kind == "diagonal") {
+                if (AbsI(dx) == AbsI(dy)) { v = 255; }
+            } else if (kind == "diamond") {
+                let d = AbsI(dx) + AbsI(dy);
+                if (d <= 2) { v = 255 - d * 45; }
+            } else if (kind == "sparkle") {
+                if ((dx == 0 && AbsI(dy) <= 2) || (dy == 0 && AbsI(dx) <= 2)) { v = 255; }
+                else if (AbsI(dx) == 1 && AbsI(dy) == 1) { v = 110; }
+            } else if (kind == "blur5") {
+                v = 255 / (1 + dx * dx + dy * dy);
+            } else {
+                v = ((x * 37 + y * 91 + x * y * 13) % 9) * 28;
+            }
+            w.Push(Clamp(v, 0, 255));
+            x += 1;
+        }
+        y += 1;
+    }
+    return w;
+}
+
+// Eight deterministic editor-only brush kernels.
+pub fn BuiltinBrushes() -> List<PixelBrush> {
+    var out: List<PixelBrush> = List.New();
+    out.Push(BrushNamed("dot", 1, Kernel(1, "dot")));
+    out.Push(BrushNamed("soft3", 3, Kernel(3, "soft3")));
+    out.Push(BrushNamed("cross", 3, Kernel(3, "cross")));
+    out.Push(BrushNamed("diagonal", 3, Kernel(3, "diagonal")));
+    out.Push(BrushNamed("diamond", 5, Kernel(5, "diamond")));
+    out.Push(BrushNamed("sparkle", 5, Kernel(5, "sparkle")));
+    out.Push(BrushNamed("blur5", 5, Kernel(5, "blur5")));
+    out.Push(BrushNamed("noise", 5, Kernel(5, "noise")));
+    return out;
+}
+
+fn SampleSprite(name: string, colors: List<int64>) -> PixelSprite {
+    let doc = New(16, 16);
+    let body = colors.Get(9);
+    let dark = colors.Get(3);
+    let light = colors.Get(13);
+    let accent = colors.Get(6);
+    doc.Brush(8, 8, 10, body, 255, "rect");
+    doc.Brush(7, 6, 2, light, 255, "pencil");
+    doc.Brush(10, 6, 2, light, 255, "pencil");
+    doc.Brush(7, 6, 1, dark, 255, "pencil");
+    doc.Brush(10, 6, 1, dark, 255, "pencil");
+    doc.Brush(8, 11, 4, accent, 255, "rect");
+    return new PixelSprite { name: name, doc: doc };
+}
+
+// Three deterministic sample sprites for the editor-only bake catalogue.
+pub fn BuiltinSprites() -> List<PixelSprite> {
+    let pals = BuiltinPalettes();
+    var out: List<PixelSprite> = List.New();
+    out.Push(SampleSprite("hero", pals.Get(0).colors));
+    out.Push(SampleSprite("warm", pals.Get(3).colors));
+    out.Push(SampleSprite("cool", pals.Get(4).colors));
+    return out;
+}

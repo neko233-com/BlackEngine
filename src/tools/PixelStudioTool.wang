@@ -1,0 +1,670 @@
+// BlackEngine — Pixel Studio CLI (editor-only built-in 2D pixel assets).
+//
+// Usage: wang run src/tools/PixelStudioTool.wang -- <command> [args...]
+//   catalog                      one-line JSON of built-in palettes & brushes
+//   bake <outDir>                catalog.json + palette/brush/sprite PNGs
+//   new <w> <h> <out.png> [pal]   blank PNG with palette swatch strip
+//   demo <out.png> [variant]     deterministic sample pixel sprite PNG
+//   paint <in.png> <out.png>     decode PNG -> document -> re-encode PNG
+//   validate <catalog.json>      schema + SHA-256 + preview integrity
+//   inspect <file.png>           PNG signature, size and SHA-256
+//
+// Built-in assets are editor-only and must never be baked into a project's
+// assets/ folder or into runtime player packages.
+
+import os;
+import "../core/Image.wang" as image;
+import "../core/Png.wang" as png;
+import "../core/PngDecode.wang" as pngdec;
+import "../editor/PixelStudio.wang" as ps;
+@Version("1")
+
+class BakeState {
+    out_dir: string;
+    files: json;
+    bytes: int64;
+    error: string;
+
+    fn Write(name: string, data: bytes) -> bool {
+        let path = self.out_dir + "/" + name;
+        let saved = Sys.FsWriteByteBuf(path, data);
+        if (!Json.AsBool(Json.Get(saved, "ok"))) {
+            self.error = "write failed: " + name;
+            return false;
+        }
+        let row = Json.Object();
+        Json.Put(row, "name", Json.FromString(name));
+        Json.Put(row, "sha256", Json.FromString(Crypto.Sha256Hex(Crypto.HexEncode(data))));
+        Json.Put(row, "bytes", Json.FromI64(data.Len() as int64));
+        Json.Push(self.files, row);
+        self.bytes += data.Len() as int64;
+        return true;
+    }
+}
+
+fn Emit(row: json) {
+    Io.Println(Json.Stringify(row));
+}
+
+fn Fail(reason: string) {
+    let row = Json.Object();
+    Json.Put(row, "ok", Json.FromBool(false));
+    Json.Put(row, "error", Json.FromString(reason));
+    Emit(row);
+}
+
+fn Ok(action: string) -> json {
+    let row = Json.Object();
+    Json.Put(row, "ok", Json.FromBool(true));
+    Json.Put(row, "action", Json.FromString(action));
+    return row;
+}
+
+fn I64Array(values: List<int64>) -> json {
+    let arr = Json.Array();
+    var i: int32 = 0;
+    while (i < values.Len()) {
+        Json.Push(arr, Json.FromI64(values.Get(i)));
+        i += 1;
+    }
+    return arr;
+}
+
+fn PngBytes(values: List<int64>) -> bytes {
+    let out = Bytes.New(values.Len());
+    var i: int32 = 0;
+    let n = values.Len();
+    while (i < n) {
+        out[i] = values.Get(i) as int32;
+        i += 1;
+    }
+    return out;
+}
+
+fn WriteByteList(path: string, values: List<int64>) -> bool {
+    if (values.Len() < 8) { return false; }
+    let saved = Sys.FsWriteByteBuf(path, PngBytes(values));
+    return Json.AsBool(Json.Get(saved, "ok"));
+}
+
+fn ShaOfBytes(data: bytes) -> string {
+    return Crypto.Sha256Hex(Crypto.HexEncode(data));
+}
+
+fn ReadText(path: string) -> string {
+    let stat = Sys.FsStat(path, false);
+    if (!Json.AsBool(Json.Get(stat, "ok"))) { return ""; }
+    let info = Json.Get(stat, "value");
+    if (!Json.AsBool(Json.Get(info, "is_file")) || Json.AsBool(Json.Get(info, "is_symlink"))) { return ""; }
+    let size = Json.AsI64(Json.Get(info, "size"));
+    if (size < 2 || size > 268435456) { return ""; }
+    let result = Sys.FsReadText(path);
+    if (!Json.AsBool(Json.Get(result, "ok"))) { return ""; }
+    return Json.AsString(Json.Get(result, "value"));
+}
+
+fn ReadBytes(path: string) -> bytes {
+    let stat = Sys.FsStat(path, false);
+    if (!Json.AsBool(Json.Get(stat, "ok"))) { return Bytes.New(0); }
+    let info = Json.Get(stat, "value");
+    if (!Json.AsBool(Json.Get(info, "is_file")) || Json.AsBool(Json.Get(info, "is_symlink"))) { return Bytes.New(0); }
+    let size = Json.AsI64(Json.Get(info, "size"));
+    if (size < 8 || size > 268435456) { return Bytes.New(0); }
+    let data = Sys.FsReadByteBuf(path);
+    if (data.Len() as int64 != size) { return Bytes.New(0); }
+    return data;
+}
+
+fn LowerSeg(s: string) -> string { return s.ToLower(); }
+
+// Refuse any path that contains an "assets" directory segment (runtime player
+// packaging boundary) or escapes the workspace with "..".
+fn ForbiddenPath(path: string) -> bool {
+    if (path.Contains("..")) { return true; }
+    let parts = path.Replace("\\", "/").Split("/");
+    var i: int32 = 0;
+    while (i < parts.Len()) {
+        if (LowerSeg(parts.Get(i)) == "assets") { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn DirOf(path: string) -> string {
+    let parts = path.Replace("\\", "/").Split("/");
+    if (parts.Len() <= 1) { return "."; }
+    var out = parts.Get(0);
+    var i: int32 = 1;
+    while (i < parts.Len() - 1) {
+        let seg = parts.Get(i);
+        if (out == "" && seg == "") { out = "/"; }
+        else if (out == "/") { out = out + seg; }
+        else { out = out + "/" + seg; }
+        i += 1;
+    }
+    if (out == "") { return "."; }
+    return out;
+}
+
+fn FindPalette(name: string) -> json {
+    let pals = ps.BuiltinPalettes();
+    var i: int32 = 0;
+    while (i < pals.Len()) {
+        let p = pals.Get(i);
+        if (p.name == name) {
+            let row = Json.Object();
+            Json.Put(row, "name", Json.FromString(p.name));
+            Json.Put(row, "colors", I64Array(p.colors));
+            Json.Put(row, "hash", Json.FromString(ToString(ps.ListHash(p.colors))));
+            return row;
+        }
+        i += 1;
+    }
+    return Json.Null();
+}
+
+fn CatalogRow(pals: List<ps.PixelPalette>, brushes: List<ps.PixelBrush>) -> json {
+    let row = Ok("catalog");
+    Json.Put(row, "tool", Json.FromString("pixel-studio"));
+    Json.Put(row, "version", Json.FromI64(1));
+    Json.Put(row, "editor_only", Json.FromBool(true));
+    Json.Put(row, "palette_count", Json.FromI64(pals.Len() as int64));
+    Json.Put(row, "brush_count", Json.FromI64(brushes.Len() as int64));
+    Json.Put(row, "sprite_count", Json.FromI64(ps.BuiltinSprites().Len() as int64));
+    let plist = Json.Array();
+    var i: int32 = 0;
+    while (i < pals.Len()) {
+        let p = pals.Get(i);
+        let item = Json.Object();
+        Json.Put(item, "name", Json.FromString(p.name));
+        Json.Put(item, "colors", I64Array(p.colors));
+        Json.Put(item, "hash", Json.FromString(ToString(ps.ListHash(p.colors))));
+        Json.Push(plist, item);
+        i += 1;
+    }
+    Json.Put(row, "palettes", plist);
+    let blist = Json.Array();
+    i = 0;
+    while (i < brushes.Len()) {
+        let b = brushes.Get(i);
+        let item = Json.Object();
+        Json.Put(item, "name", Json.FromString(b.name));
+        Json.Put(item, "size", Json.FromI64(b.size));
+        Json.Put(item, "weights", I64Array(b.weights));
+        Json.Put(item, "hash", Json.FromString(ToString(ps.ListHash(b.weights))));
+        Json.Push(blist, item);
+        i += 1;
+    }
+    Json.Put(row, "brushes", blist);
+    return row;
+}
+
+// 16 swatches x 8 px wide, 16 px tall, opaque RGBA.
+fn PalettePreview(p: ps.PixelPalette) -> List<int64> {
+    let w: int64 = 128;
+    let h: int64 = 16;
+    var rgba: List<int64> = List.New();
+    var i: int64 = 0;
+    while (i < w * h * 4) { rgba.Push(0); i += 1; }
+    var s: int64 = 0;
+    while (s < 16 && s < p.colors.Len()) {
+        let c = p.colors.Get(s as int32);
+        let r = ps.RedOf(c);
+        let g = ps.GreenOf(c);
+        let b = ps.BlueOf(c);
+        var y: int64 = 0;
+        while (y < h) {
+            var x: int64 = s * 8;
+            let end = x + 8;
+            while (x < end) {
+                let idx = ((y * w + x) * 4) as int32;
+                rgba.Set(idx, r);
+                rgba.Set(idx + 1, g);
+                rgba.Set(idx + 2, b);
+                rgba.Set(idx + 3, 255);
+                x += 1;
+            }
+            y += 1;
+        }
+        s += 1;
+    }
+    return rgba;
+}
+
+// Opaque dark tile backdrop with kernel weights shown as white alpha.
+fn BrushPreview(b: ps.PixelBrush) -> List<int64> {
+    let cell: int64 = 12;
+    let w = b.size * cell;
+    let h = b.size * cell;
+    var rgba: List<int64> = List.New();
+    var i: int64 = 0;
+    while (i < w * h * 4) {
+        rgba.Push(28);
+        rgba.Push(30);
+        rgba.Push(36);
+        rgba.Push(255);
+        i += 1;
+    }
+    var ky: int64 = 0;
+    while (ky < b.size) {
+        var kx: int64 = 0;
+        while (kx < b.size) {
+            let weight = b.weights.Get((ky * b.size + kx) as int32);
+            if (weight > 0) {
+                let lum = 28 + (255 - 28) * weight / 255;
+                var y: int64 = ky * cell + 1;
+                while (y < (ky + 1) * cell - 1) {
+                    var x: int64 = kx * cell + 1;
+                    while (x < (kx + 1) * cell - 1) {
+                        let idx = ((y * w + x) * 4) as int32;
+                        rgba.Set(idx, lum);
+                        rgba.Set(idx + 1, lum);
+                        rgba.Set(idx + 2, lum);
+                        rgba.Set(idx + 3, 255);
+                        x += 1;
+                    }
+                    y += 1;
+                }
+            }
+            kx += 1;
+        }
+        ky += 1;
+    }
+    return rgba;
+}
+
+fn CmdCatalog() {
+    Emit(CatalogRow(ps.BuiltinPalettes(), ps.BuiltinBrushes()));
+}
+
+fn CmdBake(outDir: string) {
+    if (outDir == "" || ForbiddenPath(outDir)) {
+        Fail("editor-only assets cannot be written into a project assets/ path");
+        return;
+    }
+    let made = Sys.FsMkdirAll(outDir);
+    if (!Json.AsBool(Json.Get(made, "ok"))) { Fail("cannot create output directory: " + outDir); return; }
+    let state = new BakeState { out_dir: outDir, files: Json.Array(), bytes: 0, error: "" };
+    let pals = ps.BuiltinPalettes();
+    let brushes = ps.BuiltinBrushes();
+    let sprites = ps.BuiltinSprites();
+    let plist = Json.Array();
+    var i: int32 = 0;
+    while (i < pals.Len()) {
+        let p = pals.Get(i);
+        let file = "palette_" + p.name + ".png";
+        if (!state.Write(file, PngBytes(png.EncodeRgba(128, 16, PalettePreview(p))))) {
+            Fail(state.error);
+            return;
+        }
+        let item = Json.Object();
+        Json.Put(item, "name", Json.FromString(p.name));
+        Json.Put(item, "colors", I64Array(p.colors));
+        Json.Put(item, "hash", Json.FromString(ToString(ps.ListHash(p.colors))));
+        Json.Put(item, "preview", Json.FromString(file));
+        Json.Push(plist, item);
+        i += 1;
+    }
+    let blist = Json.Array();
+    i = 0;
+    while (i < brushes.Len()) {
+        let b = brushes.Get(i);
+        let file = "brush_" + b.name + ".png";
+        let dim = b.size * 12;
+        if (!state.Write(file, PngBytes(png.EncodeRgba(dim, dim, BrushPreview(b))))) {
+            Fail(state.error);
+            return;
+        }
+        let item = Json.Object();
+        Json.Put(item, "name", Json.FromString(b.name));
+        Json.Put(item, "size", Json.FromI64(b.size));
+        Json.Put(item, "weights", I64Array(b.weights));
+        Json.Put(item, "hash", Json.FromString(ToString(ps.ListHash(b.weights))));
+        Json.Put(item, "preview", Json.FromString(file));
+        Json.Push(blist, item);
+        i += 1;
+    }
+    let slist = Json.Array();
+    i = 0;
+    while (i < sprites.Len()) {
+        let sp = sprites.Get(i);
+        let file = "sprite_" + sp.name + ".png";
+        let previewFile = "sprite_" + sp.name + "_preview.png";
+        if (!state.Write(file, PngBytes(ps.EncodePng(sp.doc)))) { Fail(state.error); return; }
+        let canvas = image.ImageNew(64, 64);
+        image.Clear(canvas, 28, 30, 36);
+        sp.doc.DrawPreview(canvas, 0, 0, 4);
+        if (!state.Write(previewFile, PngBytes(png.Encode(canvas.w, canvas.h, canvas.rgb)))) {
+            Fail(state.error);
+            return;
+        }
+        let item = Json.Object();
+        Json.Put(item, "name", Json.FromString(sp.name));
+        Json.Put(item, "w", Json.FromI64(sp.doc.w));
+        Json.Put(item, "h", Json.FromI64(sp.doc.h));
+        Json.Put(item, "hash", Json.FromString(ToString(sp.doc.FrameHash())));
+        Json.Put(item, "file", Json.FromString(file));
+        Json.Put(item, "preview", Json.FromString(previewFile));
+        Json.Push(slist, item);
+        i += 1;
+    }
+    let catalog = Json.Object();
+    Json.Put(catalog, "format", Json.FromString("pixel-studio-assets/1"));
+    Json.Put(catalog, "version", Json.FromI64(1));
+    Json.Put(catalog, "editor_only", Json.FromBool(true));
+    Json.Put(catalog, "palette_count", Json.FromI64(pals.Len() as int64));
+    Json.Put(catalog, "brush_count", Json.FromI64(brushes.Len() as int64));
+    Json.Put(catalog, "sprite_count", Json.FromI64(sprites.Len() as int64));
+    Json.Put(catalog, "palettes", plist);
+    Json.Put(catalog, "brushes", blist);
+    Json.Put(catalog, "sprites", slist);
+    Json.Put(catalog, "files", state.files);
+    let text = Json.Stringify(catalog);
+    let saved = Sys.FsWriteTextAtomic(outDir + "/catalog.json", text);
+    if (!Json.AsBool(Json.Get(saved, "ok"))) { Fail("catalog.json write failed"); return; }
+    let row = Ok("bake");
+    Json.Put(row, "out_dir", Json.FromString(outDir));
+    Json.Put(row, "palettes", Json.FromI64(pals.Len() as int64));
+    Json.Put(row, "brushes", Json.FromI64(brushes.Len() as int64));
+    Json.Put(row, "sprites", Json.FromI64(sprites.Len() as int64));
+    Json.Put(row, "files", Json.FromI64(Json.Len(Json.Get(catalog, "files"))));
+    Json.Put(row, "bytes", Json.FromI64(state.bytes));
+    Emit(row);
+}
+
+fn CmdNew(w: int64, h: int64, outPath: string, palName: string) {
+    if (outPath == "" || ForbiddenPath(outPath)) {
+        Fail("editor-only output cannot target a project assets/ path");
+        return;
+    }
+    if (w < 1 || h < 1 || w > 256 || h > 256) { Fail("dimensions must be 1..256"); return; }
+    let p = FindPalette(palName);
+    if (Json.Type(p) != "object") { Fail("unknown palette: " + palName); return; }
+    let colors = Json.Get(p, "colors");
+    let doc = ps.New(w, h);
+    var outW = w;
+    if (outW < 128) { outW = 128; }
+    let outH = h + 16;
+    var rgba: List<int64> = List.New();
+    var i: int64 = 0;
+    while (i < outW * outH * 4) { rgba.Push(0); i += 1; }
+    let frame = ps.FrameRgba(doc);
+    var y: int64 = 0;
+    while (y < h) {
+        var x: int64 = 0;
+        while (x < w) {
+            let src = ((y * w + x) * 4) as int32;
+            let dst = ((y * outW + x) * 4) as int32;
+            rgba.Set(dst, frame.Get(src));
+            rgba.Set(dst + 1, frame.Get(src + 1));
+            rgba.Set(dst + 2, frame.Get(src + 2));
+            rgba.Set(dst + 3, frame.Get(src + 3));
+            x += 1;
+        }
+        y += 1;
+    }
+    var s: int64 = 0;
+    while (s < 16) {
+        let c = Json.AsI64(Json.Get(colors, "[" + ToString(s) + "]"));
+        let r = ps.RedOf(c);
+        let g = ps.GreenOf(c);
+        let b = ps.BlueOf(c);
+        var py: int64 = h;
+        while (py < outH) {
+            var px: int64 = s * 8;
+            let end = px + 8;
+            while (px < end) {
+                let idx = ((py * outW + px) * 4) as int32;
+                rgba.Set(idx, r);
+                rgba.Set(idx + 1, g);
+                rgba.Set(idx + 2, b);
+                rgba.Set(idx + 3, 255);
+                px += 1;
+            }
+            py += 1;
+        }
+        s += 1;
+    }
+    let encoded = png.EncodeRgba(outW, outH, rgba);
+    if (!WriteByteList(outPath, encoded)) { Fail("output write failed"); return; }
+    let row = Ok("new");
+    Json.Put(row, "path", Json.FromString(outPath));
+    Json.Put(row, "w", Json.FromI64(outW));
+    Json.Put(row, "h", Json.FromI64(outH));
+    Json.Put(row, "canvas_w", Json.FromI64(w));
+    Json.Put(row, "canvas_h", Json.FromI64(h));
+    Json.Put(row, "palette", Json.FromString(palName));
+    Json.Put(row, "bytes", Json.FromI64(encoded.Len() as int64));
+    Emit(row);
+}
+
+fn CmdDemo(outPath: string, variant: string) {
+    if (outPath == "" || ForbiddenPath(outPath)) {
+        Fail("editor-only output cannot target a project assets/ path");
+        return;
+    }
+    let pals = ps.BuiltinPalettes();
+    var pal = pals.Get(0);
+    if (variant == "warm") { pal = pals.Get(3); }
+    else if (variant == "cool") { pal = pals.Get(4); }
+    let colors = pal.colors;
+    let doc = ps.New(24, 24);
+    doc.Brush(12, 12, 18, colors.Get(2), 255, "rect");
+    doc.Brush(12, 12, 16, colors.Get(9), 255, "fill");
+    doc.BrushLine(5, 5, 18, 18, 1, colors.Get(4), 255);
+    doc.BrushRect(4, 4, 20, 20, colors.Get(1), 255);
+    let brushes = ps.BuiltinBrushes();
+    doc.StampBrush(12, 12, brushes.Get(5), colors.Get(13), 255);
+    let encoded = ps.EncodePng(doc);
+    if (!WriteByteList(outPath, encoded)) { Fail("output write failed"); return; }
+    let row = Ok("demo");
+    Json.Put(row, "path", Json.FromString(outPath));
+    Json.Put(row, "variant", Json.FromString(variant));
+    Json.Put(row, "w", Json.FromI64(doc.w));
+    Json.Put(row, "h", Json.FromI64(doc.h));
+    Json.Put(row, "hash", Json.FromString(ToString(doc.FrameHash())));
+    Json.Put(row, "bytes", Json.FromI64(encoded.Len() as int64));
+    Json.Put(row, "sha256", Json.FromString(ShaOfBytes(PngBytes(encoded))));
+    Emit(row);
+}
+
+fn CmdPaint(inPath: string, outPath: string) {
+    if (outPath == "" || ForbiddenPath(outPath)) {
+        Fail("editor-only output cannot target a project assets/ path");
+        return;
+    }
+    let data = ReadBytes(inPath);
+    if (data.Len() == 0) { Fail("input PNG missing or unreadable"); return; }
+    let decoded = pngdec.Decode(data, 1048576);
+    if (!decoded.ok) { Fail("PNG decode failed: " + decoded.error); return; }
+    let w = decoded.width as int64;
+    let h = decoded.height as int64;
+    if (w < 1 || h < 1 || w > 1024 || h > 1024) { Fail("invalid decoded PNG size"); return; }
+    let doc = ps.New(w, h);
+    var frame: List<int64> = List.New();
+    var i: int64 = 0;
+    let total = w * h * 4;
+    while (i < total) {
+        frame.Push(decoded.data[i as int32] as int64);
+        i += 1;
+    }
+    doc.LoadFrame(frame);
+    let encoded = ps.EncodePng(doc);
+    if (!WriteByteList(outPath, encoded)) { Fail("output write failed"); return; }
+    let row = Ok("paint");
+    Json.Put(row, "path", Json.FromString(outPath));
+    Json.Put(row, "w", Json.FromI64(w));
+    Json.Put(row, "h", Json.FromI64(h));
+    Json.Put(row, "hash", Json.FromString(ToString(doc.FrameHash())));
+    Json.Put(row, "bytes", Json.FromI64(encoded.Len() as int64));
+    Emit(row);
+}
+
+fn IsPngSignature(data: bytes) -> bool {
+    if (data.Len() < 24) { return false; }
+    let sig = [137, 80, 78, 71, 13, 10, 26, 10];
+    var i: int32 = 0;
+    while (i < 8) {
+        if (data[i] as int64 != sig.Get(i)) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn PngWidth(data: bytes) -> int64 {
+    var v: int64 = 0;
+    var i: int32 = 16;
+    while (i < 20) {
+        v = v * 256 + (data[i] as int64);
+        i += 1;
+    }
+    return v;
+}
+
+fn PngHeight(data: bytes) -> int64 {
+    var v: int64 = 0;
+    var i: int32 = 20;
+    while (i < 24) {
+        v = v * 256 + (data[i] as int64);
+        i += 1;
+    }
+    return v;
+}
+
+fn CmdInspect(path: string) {
+    let data = ReadBytes(path);
+    if (data.Len() == 0) { Fail("file missing or unreadable"); return; }
+    let row = Ok("inspect");
+    Json.Put(row, "path", Json.FromString(path));
+    Json.Put(row, "png", Json.FromBool(IsPngSignature(data)));
+    Json.Put(row, "bytes", Json.FromI64(data.Len() as int64));
+    Json.Put(row, "sha256", Json.FromString(ShaOfBytes(data)));
+    if (IsPngSignature(data)) {
+        Json.Put(row, "w", Json.FromI64(PngWidth(data)));
+        Json.Put(row, "h", Json.FromI64(PngHeight(data)));
+    }
+    Emit(row);
+}
+
+fn HasFile(files: json, name: string) -> bool {
+    var i: int64 = 0;
+    while (i < Json.Len(files)) {
+        let entry = Json.Get(files, "[" + ToString(i) + "]");
+        if (Json.AsString(Json.Get(entry, "name")) == name) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn ValidateSchema(catalog: json, files: json, baseDir: string) -> string {
+    if (Json.Type(catalog) != "object") { return "catalog is not a JSON object"; }
+    if (Json.AsString(Json.Get(catalog, "format")) != "pixel-studio-assets/1") { return "bad format"; }
+    if (!Json.AsBool(Json.Get(catalog, "editor_only"))) { return "editor_only must be true"; }
+    if (Json.AsI64(Json.Get(catalog, "version")) != 1) { return "bad version"; }
+    let pals = Json.Get(catalog, "palettes");
+    let brushes = Json.Get(catalog, "brushes");
+    let sprites = Json.Get(catalog, "sprites");
+    if (Json.Type(pals) != "array" || Json.Len(pals) < 8) { return "expected at least 8 palettes"; }
+    if (Json.Type(brushes) != "array" || Json.Len(brushes) < 8) { return "expected at least 8 brushes"; }
+    if (Json.Type(sprites) != "array" || Json.Len(sprites) < 1) { return "expected sample sprites"; }
+    if (Json.Type(files) != "array" || Json.Len(files) < 1) { return "missing files array"; }
+    var i: int64 = 0;
+    while (i < Json.Len(pals)) {
+        let item = Json.Get(pals, "[" + ToString(i) + "]");
+        let colors = Json.Get(item, "colors");
+        let hash = Json.AsString(Json.Get(item, "hash"));
+        let preview = Json.AsString(Json.Get(item, "preview"));
+        if (Json.Len(colors) != 16) { return "palette colors length != 16"; }
+        var vals: List<int64> = List.New();
+        var k: int64 = 0;
+        while (k < 16) { vals.Push(Json.AsI64(Json.Get(colors, "[" + ToString(k) + "]"))); k += 1; }
+        if (hash != ToString(ps.ListHash(vals))) { return "palette hash mismatch"; }
+        if (!HasFile(files, preview)) { return "missing palette preview: " + preview; }
+        i += 1;
+    }
+    i = 0;
+    while (i < Json.Len(brushes)) {
+        let item = Json.Get(brushes, "[" + ToString(i) + "]");
+        let size = Json.AsI64(Json.Get(item, "size"));
+        let weights = Json.Get(item, "weights");
+        let hash = Json.AsString(Json.Get(item, "hash"));
+        let preview = Json.AsString(Json.Get(item, "preview"));
+        if (size < 1 || size > 16 || Json.Len(weights) != size * size) { return "invalid brush kernel"; }
+        var vals: List<int64> = List.New();
+        var k: int64 = 0;
+        while (k < size * size) { vals.Push(Json.AsI64(Json.Get(weights, "[" + ToString(k) + "]"))); k += 1; }
+        if (hash != ToString(ps.ListHash(vals))) { return "brush hash mismatch"; }
+        if (!HasFile(files, preview)) { return "missing brush preview: " + preview; }
+        i += 1;
+    }
+    i = 0;
+    while (i < Json.Len(sprites)) {
+        let item = Json.Get(sprites, "[" + ToString(i) + "]");
+        if (!HasFile(files, Json.AsString(Json.Get(item, "file")))) { return "missing sprite file"; }
+        if (!HasFile(files, Json.AsString(Json.Get(item, "preview")))) { return "missing sprite preview"; }
+        i += 1;
+    }
+    var total: int64 = 0;
+    i = 0;
+    while (i < Json.Len(files)) {
+        let entry = Json.Get(files, "[" + ToString(i) + "]");
+        let name = Json.AsString(Json.Get(entry, "name"));
+        let expectedHash = Json.AsString(Json.Get(entry, "sha256"));
+        let expectedBytes = Json.AsI64(Json.Get(entry, "bytes"));
+        let data = ReadBytes(baseDir + "/" + name);
+        if (data.Len() == 0) { return "missing or empty file: " + name; }
+        if (data.Len() as int64 != expectedBytes) { return "size mismatch: " + name; }
+        if (ShaOfBytes(data) != expectedHash) { return "sha256 mismatch: " + name; }
+        if (name.EndsWith(".png") && !IsPngSignature(data)) { return "invalid PNG signature: " + name; }
+        total += data.Len() as int64;
+        i += 1;
+    }
+    return "";
+}
+
+fn CmdValidate(catalogPath: string) {
+    let text = ReadText(catalogPath);
+    if (text == "") { Fail("catalog missing or unreadable"); return; }
+    var catalog: json = Json.Null();
+    if (!text.Trim().StartsWith(r#"{"#) || !text.Trim().EndsWith(r#"}"#)) {
+        Fail("invalid catalog JSON");
+        return;
+    }
+    catalog = Json.Parse(text);
+    let result = ValidateSchema(catalog, Json.Get(catalog, "files"), DirOf(catalogPath));
+    if (result != "") { Fail(result); return; }
+    let row = Ok("validate");
+    Json.Put(row, "path", Json.FromString(catalogPath));
+    Json.Put(row, "palettes", Json.FromI64(Json.Len(Json.Get(catalog, "palettes"))));
+    Json.Put(row, "brushes", Json.FromI64(Json.Len(Json.Get(catalog, "brushes"))));
+    Json.Put(row, "sprites", Json.FromI64(Json.Len(Json.Get(catalog, "sprites"))));
+    Json.Put(row, "files", Json.FromI64(Json.Len(Json.Get(catalog, "files"))));
+    Emit(row);
+}
+
+fn main() {
+    let args = os.args();
+    if (args.Len() == 0) {
+        Fail("usage: PixelStudioTool.wang catalog|bake|new|demo|paint|validate|inspect ...");
+        return;
+    }
+    let cmd = args.Get(0);
+    if (cmd == "catalog" && args.Len() == 1) { CmdCatalog(); return; }
+    if (cmd == "bake" && args.Len() == 2) { CmdBake(args.Get(1)); return; }
+    if (cmd == "new" && (args.Len() == 4 || args.Len() == 5)) {
+        var name = "pico8_like";
+        if (args.Len() == 5) { name = args.Get(4); }
+        CmdNew(args.Get(1).ToI64(), args.Get(2).ToI64(), args.Get(3), name);
+        return;
+    }
+    if (cmd == "demo" && (args.Len() == 2 || args.Len() == 3)) {
+        var variant = "default";
+        if (args.Len() == 3) { variant = args.Get(2); }
+        CmdDemo(args.Get(1), variant);
+        return;
+    }
+    if (cmd == "paint" && args.Len() == 3) { CmdPaint(args.Get(1), args.Get(2)); return; }
+    if (cmd == "validate" && args.Len() == 2) { CmdValidate(args.Get(1)); return; }
+    if (cmd == "inspect" && args.Len() == 2) { CmdInspect(args.Get(1)); return; }
+    Fail("unknown command or argument count: " + cmd);
+}

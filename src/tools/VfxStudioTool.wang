@@ -1,0 +1,191 @@
+// BlackEngine — VFX Studio headless CLI (editor-only, AI group).
+// Bakes the built-in editor-only texture library, validates prefab naming,
+// renders deterministic preview PNGs, and exports to a game project with
+// project-local baked textures (never referencing editor/vfx-assets).
+import os;
+import "../editor/VfxNaming.wang" as naming;
+import "../editor/VfxTextures.wang" as tex;
+import "../editor/VfxStudio.wang" as studio;
+import "../core/Image.wang" as image;
+import "../core/Png.wang" as png;
+@Version("1")
+
+fn BoolStr(v: bool) -> string {
+    if (v) { return "true"; }
+    return "false";
+}
+
+fn Report(ok: bool, fields: string) {
+    var prefix = r#"{"ok":false,"#;
+    if (ok) { prefix = r#"{"ok":true,"#; }
+    Io.Println(prefix + fields + r#"}"#);
+}
+
+fn WritePng(path: string, img: image.Image) -> bool {
+    let rgba: List<int64> = List.New();
+    var y: int64 = 0;
+    while (y < img.h) {
+        var x: int64 = 0;
+        while (x < img.w) {
+            let c = image.GetPixel(img, x, y);
+            rgba.Push((c / 65536) % 256);
+            rgba.Push((c / 256) % 256);
+            rgba.Push(c % 256);
+            rgba.Push(255);
+            x += 1;
+        }
+        y += 1;
+    }
+    let encoded = png.EncodeRgbaCompressed(img.w, img.h, rgba);
+    let bytes = Bytes.New(encoded.Len());
+    var i: int32 = 0;
+    while (i < encoded.Len()) { bytes[i] = encoded.Get(i) as int32; i += 1; }
+    let saved = Sys.FsWriteByteBuf(path, bytes);
+    return Json.AsBool(Json.Get(saved, "ok"));
+}
+
+fn Bake(outDir: string) -> bool {
+    var root = outDir;
+    if (root.EndsWith("/")) { root = root.Substr(0, root.Len() - 1); }
+    if (root == "" || naming.IsEditorOnlyPath(root) && !root.StartsWith("editor/")) {
+        return false;
+    }
+    let madeTex = Sys.FsMkdirAll(root + "/textures");
+    let madePre = Sys.FsMkdirAll(root + "/presets");
+    if (!Json.AsBool(Json.Get(madeTex, "ok")) || !Json.AsBool(Json.Get(madePre, "ok"))) { return false; }
+    var catalog: string = r#"{"format":"blackengine.vfx-textures/1","editorOnly":true,"count":"# +
+        ToString(tex.TextureCount()) + r#","textures":["#;
+    var i: int32 = 0;
+    while (i < tex.TextureCount()) {
+        let spec = tex.SpecAt(i);
+        let sheet = tex.GenerateSheet(spec);
+        let encoded = png.EncodeRgbaCompressed(sheet.w, sheet.h, sheet.data);
+        let bytes = Bytes.New(encoded.Len());
+        var bi: int32 = 0;
+        while (bi < encoded.Len()) { bytes[bi] = encoded.Get(bi) as int32; bi += 1; }
+        let rel = "textures/" + spec.id + ".png";
+        let saved = Sys.FsWriteByteBuf(root + "/" + rel, bytes);
+        if (!Json.AsBool(Json.Get(saved, "ok"))) { return false; }
+        if (i > 0) { catalog += ","; }
+        catalog += r#"{"id":"# + "\"" + spec.id + "\"" +
+            r#","family":"# + "\"" + spec.family + "\"" +
+            r#","space":"# + "\"" + spec.space + "\"" +
+            r#","blend":"# + "\"" + spec.blend + "\"" +
+            r#","frames":"# + ToString(spec.frames) +
+            r#","fps":"# + ToString(spec.fps) +
+            r#","w":"# + ToString(sheet.w) +
+            r#","h":"# + ToString(sheet.h) +
+            r#","hash":"# + ToString(tex.HashRgba(sheet)) +
+            r#","file":"# + "\"" + rel + "\"" +
+            r#","tags":"# + "\"" + spec.tags + "\"" + r#"}"#;
+        i += 1;
+    }
+    catalog += r#"]}"#;
+    let savedCatalog = Sys.FsWriteTextAtomic(root + "/catalog.json", catalog);
+    if (!Json.AsBool(Json.Get(savedCatalog, "ok"))) { return false; }
+    let presets: List<string> = [
+        "world:combat:hitspark:hitspark",
+        "world:combat:explosion:explosion",
+        "world:combat:shockring:shockring",
+        "world:combat:slash:slash",
+        "world:fx:magiccircle:magiccircle",
+        "world:weather:rainmist:rainmist",
+        "ui:hud:coinburst:coinburst",
+        "ui:hud:levelup:levelup",
+        "ui:hud:clickring:clickring",
+        "ui:hud:lootstar:lootstar",
+        "ui:hud:healhearts:healhearts",
+        "ui:hud:buffaura:buffaura"
+    ];
+    var p: int32 = 0;
+    while (p < presets.Len()) {
+        let parts = presets.Get(p).Split(":");
+        let doc = studio.Preset(parts.Get(0), parts.Get(1), parts.Get(2), parts.Get(3));
+        if (!doc.ok) { return false; }
+        let saved = Sys.FsWriteTextAtomic(root + "/presets/" + doc.name.file, studio.Encode(doc));
+        if (!Json.AsBool(Json.Get(saved, "ok"))) { return false; }
+        p += 1;
+    }
+    let note = "# Built-in editor-only VFX assets\n\n" +
+        "Pure editor authoring library. NEVER packaged into runtime player builds.\n" +
+        "Export a VFX prefab into a project to bake referenced texture sheets into assets/vfx/textures.\n";
+    Sys.FsWriteTextAtomic(root + "/README.md", note);
+    Report(true, r#""out":"# + "\"" + root + "\"" +
+        r#","textures":"# + ToString(tex.TextureCount()) +
+        r#","presets":"# + ToString(presets.Len()));
+    return true;
+}
+
+fn ReadText(path: string) -> string {
+    let read = Sys.FsReadText(path);
+    if (!Json.AsBool(Json.Get(read, "ok"))) { return ""; }
+    return Json.AsString(Json.Get(read, "value"));
+}
+
+fn main() {
+    let args = os.args();
+    if (args.Len() < 1) { Report(false, r#""error":"expected command""#); return; }
+    let cmd = args.Get(0);
+    if (cmd == "catalog") {
+        Report(true, r#""format":"blackengine.vfx-textures/1","editorOnly":true,"count":"# +
+            ToString(tex.TextureCount()) + r#","families":"# + ToString(tex.FamilyCount()) +
+            r#","variantsPerFamily":"# + ToString(tex.VariantsPerFamily()));
+        return;
+    }
+    if (cmd == "bake") {
+        if (args.Len() < 2 || !Bake(args.Get(1))) { Report(false, r#""error":"bake failed""#); }
+        return;
+    }
+    if (cmd == "new") {
+        if (args.Len() < 4) { Report(false, r#""error":"new SPACE MODULE UNIQUE [PRESET]""#); return; }
+        var preset = "default";
+        if (args.Len() > 4) { preset = args.Get(4); }
+        let doc = studio.Preset(args.Get(1), args.Get(2), args.Get(3), preset);
+        if (!doc.ok) { Report(false, r#""error":"# + "\"" + doc.error + "\"" + r#"}"#); return; }
+        Io.Println(studio.Encode(doc));
+        return;
+    }
+    if (cmd == "validate") {
+        if (args.Len() < 2) { Report(false, r#""error":"validate FILE""#); return; }
+        let raw = ReadText(args.Get(1));
+        let doc = studio.Decode(raw, args.Get(1));
+        if (!doc.ok) { Report(false, r#""error":"# + "\"" + doc.error + "\"" + r#"}"#); return; }
+        Report(true, r#""name":"# + "\"" + doc.name.file + "\"" +
+            r#","space":"# + "\"" + doc.name.space + "\"" +
+            r#","module":"# + "\"" + doc.name.module + "\"" +
+            r#","unique":"# + "\"" + doc.name.unique + "\"" +
+            r#","layers":"# + ToString(doc.layers.Len()) +
+            r#","hash":"# + ToString(doc.hash) +
+            r#","runtimeBoundary":"# + BoolStr(studio.RuntimeBoundary(doc)));
+        return;
+    }
+    if (cmd == "preview") {
+        if (args.Len() < 3) { Report(false, r#""error":"preview FILE OUT.png [TICK]""#); return; }
+        let raw = ReadText(args.Get(1));
+        let doc = studio.Decode(raw, args.Get(1));
+        if (!doc.ok) { Report(false, r#""error":"# + "\"" + doc.error + "\"" + r#"}"#); return; }
+        var tick: int64 = 12;
+        if (args.Len() > 3) { tick = args.Get(3).ToI64(); }
+        var panel = studio.PanelNew();
+        if (!panel.Open(doc)) { Report(false, r#""error":"open failed""#); return; }
+        let img = image.ImageNew(320, 180);
+        let h = panel.Preview(img, tick);
+        if (!WritePng(args.Get(2), img)) { Report(false, r#""error":"png write failed""#); return; }
+        Report(true, r#""hash":"# + ToString(h) + r#","tick":"# + ToString(tick));
+        return;
+    }
+    if (cmd == "export") {
+        if (args.Len() < 4) { Report(false, r#""error":"export FILE PROJECT_ROOT REL_OUT""#); return; }
+        let raw = ReadText(args.Get(1));
+        let doc = studio.Decode(raw, args.Get(1));
+        if (!doc.ok) { Report(false, r#""error":"# + "\"" + doc.error + "\"" + r#"}"#); return; }
+        if (!studio.BakeForProject(doc, args.Get(2), args.Get(3))) {
+            Report(false, r#""error":"export failed""#); return;
+        }
+        let out = studio.Decode(ReadText(args.Get(2) + "/" + args.Get(3)), args.Get(3));
+        Report(true, r#""name":"# + "\"" + out.name.file + "\"" +
+            r#","runtimeBoundary":"# + BoolStr(studio.RuntimeBoundary(out)));
+        return;
+    }
+    Report(false, r#""error":"unknown command""#);
+}

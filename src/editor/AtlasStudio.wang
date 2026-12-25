@@ -1,0 +1,2731 @@
+// BlackEngine — built-in editor-only 2D sprite atlas / tileset authoring tool.
+// Pure Wang, deterministic shelf packer, trimmed RGBA sheets, `blackengine.atlas/1`
+// JSON + compressed PNG export, and procedural sample sprites/palettes.
+// Built-in samples live only in the editor authoring lane (editor/atlas-assets)
+// and are never packaged into runtime player builds.
+import "../core/Image.wang" as image;
+import "../core/Png.wang" as png;
+@Version("1")
+
+pub class AtlasEntry {
+    name: string;
+    x: int64;
+    y: int64;
+    w: int64;              // sheet rect width (rotated dims when rotated)
+    h: int64;              // sheet rect height
+    frames: int64;
+    fps: int64;
+    pivot_x: int64;
+    pivot_y: int64;
+    tags: string;          // comma-separated
+    src_x: int64;          // trim origin inside source sprite
+    src_y: int64;
+    src_w: int64;          // original source dimensions
+    src_h: int64;
+    data: List<int64>;     // packed RGBA bytes for this frame, w*h*4
+    rotated: bool;         // 90 degrees CW on sheet
+    trimmed: bool;
+    alias: string;         // non-empty -> shares rect with target entry name
+    page: int64;
+    order: int64;          // animation frame order, -1 when unordered
+    extrude: int64;        // edge bleed outside the inner frame rect
+}
+
+// RGBA sheet stored directly as List<int64> (strict-ownership clean).
+// SheetImage() constructs an image.Image on demand; no Rc<Image> retained.
+pub class AtlasDoc {
+    ok: bool;
+    error: string;
+    w: int64;
+    h: int64;
+    padding: int64;
+    format: string;
+    image: string;
+    entries: List<AtlasEntry>;
+    sheet: List<int64>;
+    hash: int64;
+    algorithm: string;     // "shelf" | "maxrects-bssf"
+    sort_mode: string;     // "height" | "area" | "width" | "name" | "none"
+    trim: bool;
+    allow_rotate: bool;
+    pot: bool;
+    square: bool;
+    extrude: int64;
+    page: int64;
+    pages: int64;
+    fill_ratio: int64;     // used area * 10000 / sheet area
+    wasted_pixels: int64;
+    dedup_saved: int64;    // number of aliased duplicate frames
+    dedup_bytes: int64;    // RGBA bytes saved by aliasing
+    dedup: bool;           // enable identical-frame aliasing in PackWith
+    animation: bool;
+    fps: int64;
+    duration_ticks: int64;
+    loop: bool;
+    columns: int64;
+
+    pub fn SheetImage() -> image.Image {
+        let img = image.ImageNew(self.w, self.h);
+        var i: int64 = 0;
+        let n = self.w * self.h;
+        while (i < n) {
+            let b = (i * 4) as int32;
+            let a = self.sheet.Get(b + 3);
+            if (a > 0) {
+                let r = self.sheet.Get(b) * a / 255;
+                let g = self.sheet.Get(b + 1) * a / 255;
+                let bl = self.sheet.Get(b + 2) * a / 255;
+                image.Plot(img, i % self.w, i / self.w, r, g, bl);
+            }
+            i += 1;
+        }
+        return img;
+    }
+
+    pub fn FrameHash() -> int64 {
+        return HashList(self.sheet, 1469598103934665603);
+    }
+
+    pub fn ExportPng(path: string) -> bool {
+        if (!self.ok || self.sheet.Len() != (self.w * self.h * 4)) { return false; }
+        let encoded = png.EncodeRgbaCompressed(self.w, self.h, self.sheet);
+        let bytes = Bytes.New(encoded.Len());
+        var i: int32 = 0;
+        while (i < encoded.Len()) {
+            bytes[i] = encoded.Get(i) as int32;
+            i += 1;
+        }
+        return Json.AsBool(Json.Get(Sys.FsWriteByteBuf(path, bytes), "ok"));
+    }
+
+    pub fn ExportJson(path: string) -> bool {
+        if (!self.ok) { return false; }
+        let leaf = FileName(path);
+        var img = "atlas.png";
+        if (leaf.EndsWith(".json") && leaf.Len() > 5) {
+            img = leaf.Substr(0, leaf.Len() - 5) + ".png";
+        }
+        return Json.AsBool(Json.Get(Sys.FsWriteTextAtomic(path, EncodeJson(self, img)), "ok"));
+    }
+
+    pub fn DrawPreview(img: image.Image, x: int64, y: int64, scale: int64) {
+        if (!self.ok || scale <= 0) { return; }
+        var sy: int64 = 0;
+        while (sy < self.h) {
+            var sx: int64 = 0;
+            while (sx < self.w) {
+                let b = ((sy * self.w + sx) * 4) as int32;
+                let a = self.sheet.Get(b + 3);
+                var r: int64 = 28;
+                var g: int64 = 30;
+                var bl: int64 = 36;
+                if (a > 0) {
+                    let inv = 255 - a;
+                    r = (self.sheet.Get(b) * a + r * inv) / 255;
+                    g = (self.sheet.Get(b + 1) * a + g * inv) / 255;
+                    bl = (self.sheet.Get(b + 2) * a + bl * inv) / 255;
+                }
+                image.FillRect(img, x + sx * scale, y + sy * scale, scale, scale, r, g, bl);
+                sx += 1;
+            }
+            sy += 1;
+        }
+        var i: int32 = 0;
+        while (i < self.entries.Len()) {
+            let e = self.entries.Get(i);
+            let x0 = x + e.x * scale;
+            let y0 = y + e.y * scale;
+            let ew = e.w * scale;
+            let eh = e.h * scale;
+            image.FillRect(img, x0, y0, ew, 1, 246, 196, 83);
+            image.FillRect(img, x0, y0 + eh - 1, ew, 1, 246, 196, 83);
+            image.FillRect(img, x0, y0, 1, eh, 246, 196, 83);
+            image.FillRect(img, x0 + ew - 1, y0, 1, eh, 246, 196, 83);
+            i += 1;
+        }
+    }
+}
+
+// Owned RGBA pixel buffer wrapper: methods mutate self-owned storage, which is
+// permitted by strict ownership (unlike mutating a borrowed List parameter).
+pub class RgbaBuf {
+    data: List<int64>;
+
+    pub fn Get(i: int32) -> int64 {
+        return self.data.Get(i);
+    }
+
+    pub fn Set(i: int32, v: int64) {
+        self.data.Set(i, v);
+    }
+
+    pub fn Len() -> int64 {
+        return self.data.Len() as int64;
+    }
+}
+
+pub class AtlasTrim {
+    x: int64;
+    y: int64;
+    w: int64;
+    h: int64;
+    data: List<int64>;
+}
+
+pub class AtlasValidation {
+    ok: bool;
+    error: string;
+    w: int64;
+    h: int64;
+    padding: int64;
+    count: int64;
+    hash: int64;
+}
+
+pub class AtlasStats {
+    ok: bool;
+    pages: int64;
+    fillRatio: int64;
+    wastedPixels: int64;
+    totalPixels: int64;
+    usedPixels: int64;
+    dedupSaved: int64;
+    dedupBytes: int64;
+}
+
+pub class AtlasDedup {
+    ok: bool;
+    error: string;
+    entries: List<AtlasEntry>;
+    savedCount: int64;
+    savedBytes: int64;
+    groups: int64;
+}
+
+pub class FrameRgba {
+    name: string;
+    w: int64;
+    h: int64;
+    data: List<int64>;
+}
+
+pub class VfxRgba {
+    ok: bool;
+    error: string;
+    w: int64;
+    h: int64;
+    data: List<int64>;
+}
+
+pub class AtlasAnimResult {
+    ok: bool;
+    error: string;
+    frames: List<FrameRgba>;
+    fps: int64;
+    durationTicks: int64;
+    loop: bool;
+}
+
+class FreeRect {
+    x: int64;
+    y: int64;
+    w: int64;
+    h: int64;
+}
+
+pub class AtlasPalette {
+    name: string;
+    colors: List<int64>;   // 6 packed RGB colors: dark, base, light, accent, glow, outline
+}
+
+pub class AtlasSample {
+    name: string;
+    category: string;
+    w: int64;
+    h: int64;
+    frames: int64;
+    fps: int64;
+    pivot_x: int64;
+    pivot_y: int64;
+    tags: string;
+    palette: string;
+    shape: int64;
+    seed: int64;
+    data: List<int64>;     // first frame RGBA
+}
+
+fn ErrDoc(msg: string) -> AtlasDoc {
+    return new AtlasDoc { ok: false, error: msg, w: 0, h: 0, padding: 0,
+        format: "blackengine.atlas/1", image: "",
+        entries: List.New(), sheet: List.New(), hash: 0,
+        algorithm: "shelf", sort_mode: "height", trim: false,
+        allow_rotate: false, pot: false, square: false, extrude: 0,
+        page: 0, pages: 0, fill_ratio: 0, wasted_pixels: 0,
+        dedup_saved: 0, dedup_bytes: 0, dedup: true, animation: false,
+        fps: 0, duration_ticks: 0, loop: false, columns: 0 };
+}
+
+fn CopyEntryList(entries: List<AtlasEntry>) -> List<AtlasEntry> {
+    let out: List<AtlasEntry> = List.New();
+    var i: int32 = 0;
+    while (i < entries.Len()) {
+        out.Push(CloneEntry(entries.Get(i)));
+        i += 1;
+    }
+    return out;
+}
+
+fn UpdateStats(doc: AtlasDoc) -> AtlasDoc {
+    var used: int64 = 0;
+    var i: int32 = 0;
+    while (i < doc.entries.Len()) {
+        let e = doc.entries.Get(i);
+        if (e.alias == "") { used += e.w * e.h; }
+        i += 1;
+    }
+    let total = doc.w * doc.h;
+    var ratio: int64 = 0;
+    if (total > 0) { ratio = used * 10000 / total; }
+    var waste = total - used;
+    if (waste < 0) { waste = 0; }
+    return new AtlasDoc {
+        ok: doc.ok, error: doc.error, w: doc.w, h: doc.h, padding: doc.padding,
+        format: doc.format, image: doc.image,
+        entries: CopyEntryList(doc.entries), sheet: CopyInts(doc.sheet), hash: doc.hash,
+        algorithm: doc.algorithm, sort_mode: doc.sort_mode, trim: doc.trim,
+        allow_rotate: doc.allow_rotate, pot: doc.pot, square: doc.square, extrude: doc.extrude,
+        page: doc.page, pages: doc.pages, fill_ratio: ratio, wasted_pixels: waste,
+        dedup_saved: doc.dedup_saved, dedup_bytes: doc.dedup_bytes, dedup: doc.dedup,
+        animation: doc.animation, fps: doc.fps, duration_ticks: doc.duration_ticks,
+        loop: doc.loop, columns: doc.columns
+    };
+}
+
+fn FileName(path: string) -> string {
+    let parts = path.Replace("\\", "/").Split("/");
+    return parts.Get(parts.Len() - 1);
+}
+
+fn PutStr(o: json, key: string, value: string) {
+    Json.Put(o, key, Json.FromString(value));
+}
+
+fn PutNum(o: json, key: string, value: int64) {
+    Json.Put(o, key, Json.FromI64(value));
+}
+
+fn HashList(values: List<int64>, seed: int64) -> int64 {
+    var h = seed;
+    var i: int32 = 0;
+    while (i < values.Len()) {
+        h = png.Xor32(h, values.Get(i) % 256);
+        h = (h * 131 + 977) % 9007199254740881;
+        i += 1;
+    }
+    return h;
+}
+
+fn ValidName(s: string) -> bool {
+    if (s.Len() < 1 || s.Len() > 48) { return false; }
+    var i: int32 = 0;
+    while (i < s.Len()) {
+        let ch = s.Substr(i, 1);
+        if (!(ch == "_" || (ch >= "a" && ch <= "z") || (ch >= "0" && ch <= "9"))) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn CopyInts(src: List<int64>) -> List<int64> {
+    let out: List<int64> = List.New();
+    var i: int32 = 0;
+    while (i < src.Len()) {
+        out.Push(src.Get(i));
+        i += 1;
+    }
+    return out;
+}
+
+pub fn CloneEntry(e: AtlasEntry) -> AtlasEntry {
+    return new AtlasEntry {
+        name: e.name, x: e.x, y: e.y, w: e.w, h: e.h,
+        frames: e.frames, fps: e.fps, pivot_x: e.pivot_x, pivot_y: e.pivot_y,
+        tags: e.tags, src_x: e.src_x, src_y: e.src_y, src_w: e.src_w, src_h: e.src_h,
+        data: CopyInts(e.data), rotated: e.rotated, trimmed: e.trimmed,
+        alias: e.alias, page: e.page, order: e.order, extrude: e.extrude
+    };
+}
+
+fn AlphaAt(rgba: List<int64>, i: int32) -> int64 {
+    return rgba.Get(i + 3);
+}
+
+// Deterministic non-transparent bounds. Fully transparent input yields 1x1.
+pub fn Trim(rgba: List<int64>, w: int64, h: int64) -> AtlasTrim {
+    if (w <= 0 || h <= 0 || rgba.Len() < (w * h * 4)) {
+        return new AtlasTrim { x: 0, y: 0, w: 0, h: 0, data: List.New() };
+    }
+    var minX = w;
+    var minY = h;
+    var maxX: int64 = -1;
+    var maxY: int64 = -1;
+    var y: int64 = 0;
+    while (y < h) {
+        var x: int64 = 0;
+        while (x < w) {
+            let i = ((y * w + x) * 4) as int32;
+            if (AlphaAt(rgba, i) > 0) {
+                if (x < minX) { minX = x; }
+                if (y < minY) { minY = y; }
+                if (x > maxX) { maxX = x; }
+                if (y > maxY) { maxY = y; }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    if (maxX < 0) {
+        let empty: List<int64> = [0, 0, 0, 0];
+        return new AtlasTrim { x: 0, y: 0, w: 1, h: 1, data: empty };
+    }
+    let tw = maxX - minX + 1;
+    let th = maxY - minY + 1;
+    let out: List<int64> = List.New();
+    y = minY;
+    while (y <= maxY) {
+        var x = minX;
+        while (x <= maxX) {
+            let i = ((y * w + x) * 4) as int32;
+            out.Push(rgba.Get(i));
+            out.Push(rgba.Get(i + 1));
+            out.Push(rgba.Get(i + 2));
+            out.Push(rgba.Get(i + 3));
+            x += 1;
+        }
+        y += 1;
+    }
+    return new AtlasTrim { x: minX, y: minY, w: tw, h: th, data: out };
+}
+
+fn BlitRgba(sheet: RgbaBuf, sw: int64, sh: int64, x0: int64, y0: int64,
+            data: List<int64>, w: int64, h: int64) {
+    var y: int64 = 0;
+    while (y < h) {
+        var x: int64 = 0;
+        while (x < w) {
+            let si = ((y * w + x) * 4) as int32;
+            let a = data.Get(si + 3);
+            if (a > 0) {
+                let di = (((y0 + y) * sw + (x0 + x)) * 4) as int32;
+                let da = sheet.Get(di + 3);
+                if (a >= 255 || da == 0) {
+                    sheet.Set(di, data.Get(si));
+                    sheet.Set(di + 1, data.Get(si + 1));
+                    sheet.Set(di + 2, data.Get(si + 2));
+                    sheet.Set(di + 3, a);
+                } else {
+                    let inv = 255 - a;
+                    let oa = a + da * inv / 255;
+                    if (oa > 0) {
+                        sheet.Set(di, (data.Get(si) * a + sheet.Get(di) * da * inv / 255) / oa);
+                        sheet.Set(di + 1, (data.Get(si + 1) * a + sheet.Get(di + 1) * da * inv / 255) / oa);
+                        sheet.Set(di + 2, (data.Get(si + 2) * a + sheet.Get(di + 2) * da * inv / 255) / oa);
+                        sheet.Set(di + 3, oa);
+                    }
+                }
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+// Entries are sorted by (height descending, name ascending) for a deterministic
+// shelf/row layout. `w`/`h` on the resulting AtlasEntry are placed frame rects.
+pub fn Pack(entries: List<AtlasEntry>, width: int64, padding: int64) -> AtlasDoc {
+    return PackTrim(entries, width, padding, false);
+}
+
+pub fn PackTrim(entries: List<AtlasEntry>, width: int64, padding: int64, trim: bool) -> AtlasDoc {
+    if (width < 16 || width > 8192 || padding < 0 || padding > 64) {
+        return ErrDoc("invalid sheet width or padding");
+    }
+    if (entries.Len() < 1 || entries.Len() > 2048) { return ErrDoc("invalid entry count"); }
+    var work: List<AtlasEntry> = List.New();
+    var i: int32 = 0;
+    while (i < entries.Len()) {
+        let e = entries.Get(i);
+        if (!ValidName(e.name)) { return ErrDoc("invalid entry name: " + e.name); }
+        if (e.src_w < 1 || e.src_h < 1 || e.src_w > width || e.src_h > 4096) {
+            return ErrDoc("invalid source size for " + e.name);
+        }
+        if (e.data.Len() != (e.src_w * e.src_h * 4)) { return ErrDoc("rgba size mismatch for " + e.name); }
+        if (e.frames < 1 || e.frames > 256 || e.fps < 0 || e.fps > 120) {
+            return ErrDoc("invalid animation metadata for " + e.name);
+        }
+        if (e.pivot_x < 0 || e.pivot_y < 0 || e.pivot_x > e.src_w || e.pivot_y > e.src_h) {
+            return ErrDoc("invalid pivot for " + e.name);
+        }
+        var next = new AtlasEntry {
+            name: e.name, x: 0, y: 0, w: e.src_w, h: e.src_h,
+            frames: e.frames, fps: e.fps, pivot_x: e.pivot_x, pivot_y: e.pivot_y,
+            tags: e.tags, src_x: 0, src_y: 0, src_w: e.src_w, src_h: e.src_h,
+            data: e.data, rotated: e.rotated, trimmed: e.trimmed,
+            alias: e.alias, page: e.page, order: e.order, extrude: e.extrude
+        };
+        if (trim) {
+            let t = Trim(e.data, e.src_w, e.src_h);
+            next.src_x = t.x;
+            next.src_y = t.y;
+            next.w = t.w;
+            next.h = t.h;
+            next.data = t.data;
+        }
+        // Deterministic insertion sort by height desc, then name asc.
+        // Rebuild into a fresh list (List.Set on class elements aliases in VM).
+        let sorted: List<AtlasEntry> = List.New();
+        var inserted = false;
+        var j: int32 = 0;
+        while (j < work.Len()) {
+            let other = work.Get(j);
+            if (!inserted && (other.h < next.h || (other.h == next.h && next.name < other.name))) {
+                sorted.Push(CloneEntry(next));
+                inserted = true;
+            }
+            sorted.Push(CloneEntry(other));
+            j += 1;
+        }
+        if (!inserted) { sorted.Push(CloneEntry(next)); }
+        work = sorted;
+        i += 1;
+    }
+    var cursorX = padding;
+    var cursorY = padding;
+    var shelfH: int64 = 0;
+    let placed: List<AtlasEntry> = List.New();
+    i = 0;
+    while (i < work.Len()) {
+        let item = work.Get(i);
+        if (item.w + padding > width) { return ErrDoc("sprite wider than sheet: " + item.name); }
+        if (cursorX + item.w + padding > width) {
+            cursorX = padding;
+            cursorY += shelfH + padding;
+            shelfH = 0;
+        }
+        let row = new AtlasEntry {
+            name: item.name, x: cursorX, y: cursorY, w: item.w, h: item.h,
+            frames: item.frames, fps: item.fps, pivot_x: item.pivot_x, pivot_y: item.pivot_y,
+            tags: item.tags, src_x: item.src_x, src_y: item.src_y,
+            src_w: item.src_w, src_h: item.src_h, data: CopyInts(item.data),
+            rotated: item.rotated, trimmed: item.trimmed, alias: item.alias,
+            page: item.page, order: item.order, extrude: item.extrude
+        };
+        placed.Push(row);
+        cursorX += item.w + padding;
+        if (item.h > shelfH) { shelfH = item.h; }
+        i += 1;
+    }
+    let sheetH = cursorY + shelfH + padding;
+    if (sheetH < 1 || sheetH > 16384) { return ErrDoc("sheet height out of range"); }
+    let sheet: List<int64> = List.New();
+    var p: int64 = 0;
+    let total = width * sheetH * 4;
+    while (p < total) {
+        sheet.Push(0);
+        p += 1;
+    }
+    let sheetBuf = new RgbaBuf { data: sheet };
+    i = 0;
+    while (i < placed.Len()) {
+        let row = placed.Get(i);
+        BlitRgba(sheetBuf, width, sheetH, row.x, row.y, row.data, row.w, row.h);
+        i += 1;
+    }
+    let doc = new AtlasDoc {
+        ok: true, error: "", w: width, h: sheetH, padding: padding,
+        format: "blackengine.atlas/1", image: "", entries: placed, sheet: CopyInts(sheetBuf.data), hash: 0,
+        algorithm: "shelf", sort_mode: "height", trim: trim,
+        allow_rotate: false, pot: false, square: false, extrude: 0,
+        page: 0, pages: 1, fill_ratio: 0, wasted_pixels: 0,
+        dedup_saved: 0, dedup_bytes: 0, dedup: true, animation: false,
+        fps: 0, duration_ticks: 0, loop: false, columns: 0
+    };
+    doc.hash = doc.FrameHash();
+    return UpdateStats(doc);
+}
+
+pub fn Add(doc: AtlasDoc, entry: AtlasEntry) -> AtlasDoc {
+    if (!doc.ok) { return ErrDoc("cannot add to invalid atlas"); }
+    let list: List<AtlasEntry> = List.New();
+    var i: int32 = 0;
+    while (i < doc.entries.Len()) {
+        list.Push(CloneEntry(doc.entries.Get(i)));
+        i += 1;
+    }
+    list.Push(CloneEntry(entry));
+    let out = Pack(list, doc.w, doc.padding);
+    if (out.ok) { out.image = doc.image; }
+    return out;
+}
+
+pub fn Remove(doc: AtlasDoc, name: string) -> AtlasDoc {
+    if (!doc.ok) { return ErrDoc("cannot remove from invalid atlas"); }
+    let list: List<AtlasEntry> = List.New();
+    var found = false;
+    var i: int32 = 0;
+    while (i < doc.entries.Len()) {
+        let e = doc.entries.Get(i);
+        if (e.name == name) { found = true; }
+        else { list.Push(CloneEntry(e)); }
+        i += 1;
+    }
+    if (!found) { return ErrDoc("entry not found: " + name); }
+    let out = Pack(list, doc.w, doc.padding);
+    if (out.ok) { out.image = doc.image; }
+    return out;
+}
+
+pub fn Rename(doc: AtlasDoc, oldName: string, newName: string) -> AtlasDoc {
+    if (!doc.ok) { return ErrDoc("cannot rename in invalid atlas"); }
+    if (!ValidName(newName)) { return ErrDoc("invalid entry name: " + newName); }
+    var found = false;
+    var i: int32 = 0;
+    while (i < doc.entries.Len()) {
+        let e = doc.entries.Get(i);
+        if (e.name == newName) { return ErrDoc("duplicate entry name: " + newName); }
+        if (e.name == oldName) { found = true; }
+        i += 1;
+    }
+    if (!found) { return ErrDoc("entry not found: " + oldName); }
+    let list: List<AtlasEntry> = List.New();
+    i = 0;
+    while (i < doc.entries.Len()) {
+        let e = doc.entries.Get(i);
+        let c = CloneEntry(e);
+        if (e.name == oldName) { c.name = newName; }
+        list.Push(c);
+        i += 1;
+    }
+    let out = new AtlasDoc {
+        ok: true, error: "", w: doc.w, h: doc.h, padding: doc.padding,
+        format: doc.format, image: doc.image,
+        entries: list, sheet: CopyInts(doc.sheet), hash: doc.hash,
+        algorithm: doc.algorithm, sort_mode: doc.sort_mode, trim: doc.trim,
+        allow_rotate: doc.allow_rotate, pot: doc.pot, square: doc.square,
+        extrude: doc.extrude, page: doc.page, pages: doc.pages,
+        fill_ratio: doc.fill_ratio, wasted_pixels: doc.wasted_pixels,
+        dedup_saved: doc.dedup_saved, dedup_bytes: doc.dedup_bytes, dedup: doc.dedup,
+        animation: doc.animation, fps: doc.fps, duration_ticks: doc.duration_ticks,
+        loop: doc.loop, columns: doc.columns
+    };
+    return out;
+}
+
+fn TagsJson(tags: string) -> json {
+    let arr = Json.Array();
+    let parts = tags.Split(",");
+    var i: int32 = 0;
+    while (i < parts.Len()) {
+        let t = parts.Get(i);
+        if (t.Len() > 0) { Json.Push(arr, Json.FromString(t)); }
+        i += 1;
+    }
+    return arr;
+}
+
+fn TrimmedSize(e: AtlasEntry) -> List<int64> {
+    var tw = e.w;
+    var th = e.h;
+    if (e.rotated) { tw = e.h; th = e.w; }
+    return [tw, th];
+}
+
+fn IntArrayJson(values: List<int64>) -> json {
+    let arr = Json.Array();
+    var i: int32 = 0;
+    while (i < values.Len()) {
+        Json.Push(arr, Json.FromI64(values.Get(i)));
+        i += 1;
+    }
+    return arr;
+}
+
+fn FrameJson(e: AtlasEntry) -> json {
+    let row = Json.Object();
+    let ts = TrimmedSize(e);
+    PutStr(row, "name", e.name);
+    PutNum(row, "x", e.x);
+    PutNum(row, "y", e.y);
+    PutNum(row, "w", e.w);
+    PutNum(row, "h", e.h);
+    PutNum(row, "src_x", e.src_x);
+    PutNum(row, "src_y", e.src_y);
+    PutNum(row, "src_w", e.src_w);
+    PutNum(row, "src_h", e.src_h);
+    PutNum(row, "frames", e.frames);
+    PutNum(row, "fps", e.fps);
+    PutNum(row, "pivot_x", e.pivot_x);
+    PutNum(row, "pivot_y", e.pivot_y);
+    PutNum(row, "order", e.order);
+    PutNum(row, "page", e.page);
+    PutNum(row, "extrude", e.extrude);
+    Json.Put(row, "rotated", Json.FromBool(e.rotated));
+    Json.Put(row, "trimmed", Json.FromBool(e.trimmed));
+    PutStr(row, "alias", e.alias);
+    let rect = Json.Object();
+    PutNum(rect, "x", e.x);
+    PutNum(rect, "y", e.y);
+    PutNum(rect, "w", e.w);
+    PutNum(rect, "h", e.h);
+    Json.Put(row, "frame", rect);
+    Json.Put(row, "sourceSize", IntArrayJson([e.src_w, e.src_h]));
+    Json.Put(row, "spriteSourceSize", IntArrayJson([e.src_x, e.src_y, ts.Get(0), ts.Get(1)]));
+    Json.Put(row, "pivot", IntArrayJson([e.pivot_x, e.pivot_y]));
+    Json.Put(row, "tags", TagsJson(e.tags));
+    return row;
+}
+
+pub fn EncodeJson(doc: AtlasDoc, imageName: string) -> string {
+    let o = Json.Object();
+    PutStr(o, "format", "blackengine.atlas/1");
+    PutStr(o, "image", imageName);
+    PutNum(o, "w", doc.w);
+    PutNum(o, "h", doc.h);
+    PutNum(o, "padding", doc.padding);
+    PutNum(o, "extrude", doc.extrude);
+    PutNum(o, "count", doc.entries.Len() as int64);
+    PutNum(o, "hash", doc.hash);
+    PutStr(o, "algorithm", doc.algorithm);
+    PutStr(o, "sort", doc.sort_mode);
+    PutNum(o, "page", doc.page);
+    PutNum(o, "pages", doc.pages);
+    PutNum(o, "fillRatio", doc.fill_ratio);
+    PutNum(o, "wastedPixels", doc.wasted_pixels);
+    PutNum(o, "dedupSaved", doc.dedup_saved);
+    PutNum(o, "dedupBytes", doc.dedup_bytes);
+    Json.Put(o, "allowRotate", Json.FromBool(doc.allow_rotate));
+    Json.Put(o, "pot", Json.FromBool(doc.pot));
+    Json.Put(o, "square", Json.FromBool(doc.square));
+    let frames = Json.Array();
+    var i: int32 = 0;
+    while (i < doc.entries.Len()) {
+        Json.Push(frames, FrameJson(doc.entries.Get(i)));
+        i += 1;
+    }
+    Json.Put(o, "frames", frames);
+    if (doc.animation) {
+        PutNum(o, "fps", doc.fps);
+        PutNum(o, "durationTicks", doc.duration_ticks);
+        PutNum(o, "columns", doc.columns);
+        Json.Put(o, "loop", Json.FromBool(doc.loop));
+        let anim = Json.Object();
+        PutNum(anim, "fps", doc.fps);
+        PutNum(anim, "durationTicks", doc.duration_ticks);
+        PutNum(anim, "columns", doc.columns);
+        Json.Put(anim, "loop", Json.FromBool(doc.loop));
+        let order: List<AtlasEntry> = List.New();
+        i = 0;
+        while (i < doc.entries.Len()) {
+            order.Push(CloneEntry(doc.entries.Get(i)));
+            i += 1;
+        }
+        let sorted = SortSprites(order, "order");
+        let names = Json.Array();
+        i = 0;
+        while (i < sorted.Len()) {
+            Json.Push(names, Json.FromString(sorted.Get(i).name));
+            i += 1;
+        }
+        Json.Put(anim, "order", names);
+        Json.Put(o, "animation", anim);
+    }
+    return Json.Stringify(o);
+}
+
+// TexturePacker JSON (Hash / Array) compatible metadata, no external dependency.
+pub fn EncodeTexturePackerJson(doc: AtlasDoc, format: string) -> string {
+    let o = Json.Object();
+    var frames: json = Json.Array();
+    if (format == "hash") { frames = Json.Object(); }
+    var i: int32 = 0;
+    while (i < doc.entries.Len()) {
+        let e = doc.entries.Get(i);
+        let ts = TrimmedSize(e);
+        let row = Json.Object();
+        if (format != "hash") { PutStr(row, "filename", e.name); }
+        let rect = Json.Object();
+        PutNum(rect, "x", e.x);
+        PutNum(rect, "y", e.y);
+        PutNum(rect, "w", e.w);
+        PutNum(rect, "h", e.h);
+        Json.Put(row, "frame", rect);
+        Json.Put(row, "rotated", Json.FromBool(e.rotated));
+        Json.Put(row, "trimmed", Json.FromBool(e.trimmed));
+        let ss = Json.Object();
+        PutNum(ss, "x", e.src_x);
+        PutNum(ss, "y", e.src_y);
+        PutNum(ss, "w", ts.Get(0));
+        PutNum(ss, "h", ts.Get(1));
+        Json.Put(row, "spriteSourceSize", ss);
+        let src = Json.Object();
+        PutNum(src, "w", e.src_w);
+        PutNum(src, "h", e.src_h);
+        Json.Put(row, "sourceSize", src);
+        let pivot = Json.Object();
+        var px: float64 = 0.5;
+        var py: float64 = 0.5;
+        if (e.src_w > 0) { px = (e.pivot_x as float64) / (e.src_w as float64); }
+        if (e.src_h > 0) { py = (e.pivot_y as float64) / (e.src_h as float64); }
+        Json.Put(pivot, "x", Json.FromF64(px));
+        Json.Put(pivot, "y", Json.FromF64(py));
+        Json.Put(row, "pivot", pivot);
+        PutStr(row, "alias", e.alias);
+        PutNum(row, "page", e.page);
+        PutNum(row, "order", e.order);
+        PutNum(row, "extrude", e.extrude);
+        Json.Put(row, "tags", TagsJson(e.tags));
+        if (format == "hash") {
+            Json.Put(frames, e.name, row);
+        } else {
+            Json.Push(frames, row);
+        }
+        i += 1;
+    }
+    Json.Put(o, "frames", frames);
+    let meta = Json.Object();
+    PutStr(meta, "app", "BlackEngine AtlasStudio");
+    PutStr(meta, "version", "1.0.0");
+    PutStr(meta, "image", doc.image);
+    PutStr(meta, "format", "RGBA8888");
+    PutStr(meta, "scale", "1");
+    let size = Json.Object();
+    PutNum(size, "w", doc.w);
+    PutNum(size, "h", doc.h);
+    Json.Put(meta, "size", size);
+    PutNum(meta, "padding", doc.padding);
+    PutNum(meta, "extrude", doc.extrude);
+    PutStr(meta, "algorithm", doc.algorithm);
+    PutNum(meta, "fillRatio", doc.fill_ratio);
+    PutNum(meta, "wastedPixels", doc.wasted_pixels);
+    PutNum(meta, "dedupSaved", doc.dedup_saved);
+    PutNum(meta, "dedupBytes", doc.dedup_bytes);
+    if (doc.animation) {
+        PutNum(meta, "fps", doc.fps);
+        PutNum(meta, "durationTicks", doc.duration_ticks);
+        Json.Put(meta, "loop", Json.FromBool(doc.loop));
+    }
+    Json.Put(o, "meta", meta);
+    return Json.Stringify(o);
+}
+
+fn NumField(o: json, key: string) -> int64 {
+    return Json.AsI64(Json.Get(o, key));
+}
+
+fn IsNum(v: json) -> bool {
+    let t = Json.Type(v);
+    return t == "int" || t == "float";
+}
+
+fn CheckRectPair(a: AtlasEntry, b: AtlasEntry, minGap: int64) -> string {
+    let overlapX = a.x < b.x + b.w && b.x < a.x + a.w;
+    let overlapY = a.y < b.y + b.h && b.y < a.y + a.h;
+    if (overlapX && overlapY) { return "overlapping rects: " + a.name + " and " + b.name; }
+    if (overlapY) {
+        var gap: int64 = 0;
+        if (a.x < b.x) { gap = b.x - (a.x + a.w); }
+        else { gap = a.x - (b.x + b.w); }
+        if (gap < minGap) { return "insufficient horizontal padding: " + a.name + " and " + b.name; }
+    }
+    if (overlapX) {
+        var gap: int64 = 0;
+        if (a.y < b.y) { gap = b.y - (a.y + a.h); }
+        else { gap = a.y - (b.y + b.h); }
+        if (gap < minGap) { return "insufficient vertical padding: " + a.name + " and " + b.name; }
+    }
+    return "";
+}
+
+// Wang has no try/catch and Json.Parse traps on malformed input. Reject obviously
+// broken documents structurally before handing well-formed text to Json.Parse.
+fn LooksLikeJson(text: string) -> bool {
+    let n = text.Len();
+    if (n < 2 || n > 16777216) { return false; }
+    let quote = r#"""#;
+    let bs = r#"\"#;
+    var first: int32 = -1;
+    var last: int32 = -1;
+    var i: int32 = 0;
+    while (i < n) {
+        let ch = text.Substr(i, 1);
+        if (ch != " " && ch != "\n" && ch != "\r" && ch != "\t") {
+            if (first < 0) { first = i; }
+            last = i;
+        }
+        i += 1;
+    }
+    if (first < 0 || text.Substr(first, 1) != r#"{"# || text.Substr(last, 1) != r#"}"#) { return false; }
+    var depth: int64 = 0;
+    var brackets: int64 = 0;
+    var inStr = false;
+    var esc = false;
+    i = first;
+    while (i <= last) {
+        let ch = text.Substr(i, 1);
+        if (inStr) {
+            if (esc) { esc = false; }
+            else if (ch == bs) { esc = true; }
+            else if (ch == quote) { inStr = false; }
+        } else {
+            if (ch == quote) { inStr = true; }
+            else if (ch == r#"{"#) { depth += 1; }
+            else if (ch == r#"}"#) { depth -= 1; if (depth < 0) { return false; } }
+            else if (ch == r#"["#) { brackets += 1; }
+            else if (ch == r#"]"#) { brackets -= 1; if (brackets < 0) { return false; } }
+        }
+        i += 1;
+    }
+    return depth == 0 && brackets == 0 && !inStr;
+}
+
+fn OptNum(o: json, key: string, fallback: int64) -> int64 {
+    if (!IsNum(Json.Get(o, key))) { return fallback; }
+    return NumField(o, key);
+}
+
+fn OptBool(o: json, key: string, fallback: bool) -> bool {
+    if (Json.Type(Json.Get(o, key)) != "bool") { return fallback; }
+    return Json.AsBool(Json.Get(o, key));
+}
+
+fn OptStr(o: json, key: string, fallback: string) -> string {
+    if (Json.Type(Json.Get(o, key)) != "string") { return fallback; }
+    return Json.AsString(Json.Get(o, key));
+}
+
+fn EntryFromJson(e: json) -> AtlasEntry {
+    return new AtlasEntry {
+        name: Json.AsString(Json.Get(e, "name")),
+        x: NumField(e, "x"), y: NumField(e, "y"),
+        w: NumField(e, "w"), h: NumField(e, "h"),
+        frames: NumField(e, "frames"), fps: NumField(e, "fps"),
+        pivot_x: NumField(e, "pivot_x"), pivot_y: NumField(e, "pivot_y"),
+        tags: "", src_x: NumField(e, "src_x"), src_y: NumField(e, "src_y"),
+        src_w: NumField(e, "src_w"), src_h: NumField(e, "src_h"),
+        data: List.New(), rotated: OptBool(e, "rotated", false),
+        trimmed: OptBool(e, "trimmed", false), alias: OptStr(e, "alias", ""),
+        page: OptNum(e, "page", 0), order: OptNum(e, "order", -1),
+        extrude: OptNum(e, "extrude", 0)
+    };
+}
+
+fn FailValidation(msg: string, w: int64, h: int64, padding: int64, hash: int64) -> AtlasValidation {
+    return new AtlasValidation { ok: false, error: msg,
+        w: w, h: h, padding: padding, count: 0, hash: hash };
+}
+
+fn CheckAtlasJson(text: string) -> AtlasValidation {
+    if (!LooksLikeJson(text)) { return FailValidation("malformed json", 0, 0, 0, 0); }
+    let o = Json.Parse(text);
+    if (Json.Type(o) != "object") { return FailValidation("root is not an object", 0, 0, 0, 0); }
+    if (Json.Type(Json.Get(o, "format")) != "string" ||
+        Json.AsString(Json.Get(o, "format")) != "blackengine.atlas/1") {
+        return FailValidation("invalid atlas format", 0, 0, 0, 0);
+    }
+    let w = NumField(o, "w");
+    let h = NumField(o, "h");
+    let padding = NumField(o, "padding");
+    let extrude = OptNum(o, "extrude", 0);
+    let hash = NumField(o, "hash");
+    if (!IsNum(Json.Get(o, "w")) || !IsNum(Json.Get(o, "h")) || !IsNum(Json.Get(o, "padding")) ||
+        w < 16 || w > 8192 || h < 1 || h > 16384 || padding < 0 || padding > 64 ||
+        extrude < 0 || extrude > 16 || !IsNum(Json.Get(o, "hash"))) {
+        return FailValidation("invalid sheet dimensions, padding or extrude", 0, 0, 0, 0);
+    }
+    if (Json.Type(Json.Get(o, "image")) != "string" || !IsNum(Json.Get(o, "count"))) {
+        return FailValidation("missing image or count", 0, 0, 0, 0);
+    }
+    let arr = Json.Get(o, "frames");
+    if (Json.Type(arr) != "array" || arr.Len() < 1 || arr.Len() > 2048 ||
+        NumField(o, "count") != (arr.Len() as int64)) {
+        return FailValidation("invalid frames array or count", 0, 0, 0, 0);
+    }
+    let names: List<string> = List.New();
+    let rects: List<AtlasEntry> = List.New();
+    let all: List<AtlasEntry> = List.New();
+    let orders: List<int64> = List.New();
+    let minGap = padding + 2 * extrude;
+    var i: int32 = 0;
+    while (i < arr.Len()) {
+        let e = Json.Get(arr, "[" + ToString(i) + "]");
+        let prefix = "frame " + ToString(i) + ": ";
+        if (Json.Type(e) != "object") { return FailValidation(prefix + "not an object", w, h, padding, hash); }
+        let numKeys = "x,y,w,h,src_x,src_y,src_w,src_h,frames,fps,pivot_x,pivot_y";
+        let nk = numKeys.Split(",");
+        var f: int32 = 0;
+        while (f < nk.Len()) {
+            if (!IsNum(Json.Get(e, nk.Get(f)))) {
+                return FailValidation(prefix + "missing " + nk.Get(f), w, h, padding, hash);
+            }
+            f += 1;
+        }
+        let name = Json.AsString(Json.Get(e, "name"));
+        if (Json.Type(Json.Get(e, "name")) != "string" || !ValidName(name)) {
+            return FailValidation(prefix + "invalid name", w, h, padding, hash);
+        }
+        if (Json.Type(Json.Get(e, "tags")) != "array") {
+            return FailValidation(prefix + "missing tags", w, h, padding, hash);
+        }
+        var j: int32 = 0;
+        while (j < i) {
+            if (names.Get(j) == name) { return FailValidation(prefix + "duplicate name " + name, w, h, padding, hash); }
+            j += 1;
+        }
+        names.Push(name);
+        let row = EntryFromJson(e);
+        let ts = TrimmedSize(row);
+        if (row.extrude < 0 || row.extrude > 16 || row.extrude != extrude ||
+            row.rotated && row.w > row.src_h || row.rotated && row.h > row.src_w) {
+            return FailValidation(prefix + "invalid extrude or rotation", w, h, padding, hash);
+        }
+        if (row.x - extrude < padding || row.y - extrude < padding || row.w < 1 || row.h < 1 ||
+            row.x + row.w + extrude + padding > w || row.y + row.h + extrude + padding > h ||
+            row.src_w < ts.Get(0) || row.src_h < ts.Get(1) ||
+            row.pivot_x > row.src_w || row.pivot_y > row.src_h ||
+            row.src_x < 0 || row.src_y < 0 ||
+            row.src_x + ts.Get(0) > row.src_w || row.src_y + ts.Get(1) > row.src_h ||
+            row.frames < 1 || row.frames > 256 || row.fps < 0 || row.fps > 120 ||
+            row.order < -1 || row.page < 0) {
+            return FailValidation(prefix + "outside sheet bounds, extrude or padding", w, h, padding, hash);
+        }
+        if (row.alias != "") {
+            var target: AtlasEntry = CloneEntry(row);
+            var found = false;
+            j = 0;
+            while (j < all.Len()) {
+                if (all.Get(j).name == row.alias) { target = all.Get(j); found = true; }
+                j += 1;
+            }
+            if (!found || target.alias != "" || target.x != row.x || target.y != row.y ||
+                target.w != row.w || target.h != row.h || target.rotated != row.rotated ||
+                target.extrude != row.extrude || target.page != row.page) {
+                return FailValidation(prefix + "invalid alias target " + row.alias, w, h, padding, hash);
+            }
+        } else {
+            j = 0;
+            while (j < rects.Len()) {
+                let err = CheckRectPair(rects.Get(j), row, minGap);
+                if (err != "") { return FailValidation(prefix + err, w, h, padding, hash); }
+                j += 1;
+            }
+            rects.Push(CloneEntry(row));
+        }
+        all.Push(CloneEntry(row));
+        if (row.order >= 0) { orders.Push(row.order); }
+        i += 1;
+    }
+    let hasAnim = Json.Type(Json.Get(o, "animation")) == "object";
+    if (hasAnim) {
+        let a = Json.Get(o, "animation");
+        let fps = NumField(a, "fps");
+        let dt = NumField(a, "durationTicks");
+        let cols = NumField(a, "columns");
+        if (!IsNum(Json.Get(a, "fps")) || !IsNum(Json.Get(a, "durationTicks")) ||
+            !IsNum(Json.Get(a, "columns")) || Json.Type(Json.Get(a, "loop")) != "bool" ||
+            fps < 1 || fps > 120 || dt < 1 || cols < 1) {
+            return FailValidation("invalid animation metadata", w, h, padding, hash);
+        }
+        let orderNames = Json.Get(a, "order");
+        if (Json.Type(orderNames) != "array" || orderNames.Len() != arr.Len()) {
+            return FailValidation("animation order length mismatch", w, h, padding, hash);
+        }
+        if (orders.Len() != arr.Len()) {
+            return FailValidation("animation order missing on frames", w, h, padding, hash);
+        }
+        i = 0;
+        while (i < orders.Len()) {
+            if (orders.Get(i) != (i as int64)) {
+                return FailValidation("non-contiguous animation frame order", w, h, padding, hash);
+            }
+            i += 1;
+        }
+        let sorted = SortSprites(all, "order");
+        i = 0;
+        while (i < sorted.Len()) {
+            if (Json.AsString(Json.Get(orderNames, "[" + ToString(i) + "]")) != sorted.Get(i).name) {
+                return FailValidation("animation order array mismatch", w, h, padding, hash);
+            }
+            i += 1;
+        }
+    } else if (orders.Len() > 0) {
+        if (orders.Len() != arr.Len()) { return FailValidation("partial animation order", w, h, padding, hash); }
+        i = 0;
+        while (i < orders.Len()) {
+            if (orders.Get(i) != (i as int64)) {
+                return FailValidation("non-contiguous animation frame order", w, h, padding, hash);
+            }
+            i += 1;
+        }
+    }
+    return new AtlasValidation { ok: true, error: "", w: w, h: h, padding: padding,
+        count: arr.Len() as int64, hash: hash };
+}
+
+pub fn Validate(text: string) -> AtlasValidation {
+    return CheckAtlasJson(text);
+}
+
+pub fn Decode(text: string) -> AtlasDoc {
+    let v = CheckAtlasJson(text);
+    if (!v.ok) { return ErrDoc(v.error); }
+    let o = Json.Parse(text);
+    let arr = Json.Get(o, "frames");
+    let out: List<AtlasEntry> = List.New();
+    var i: int32 = 0;
+    while (i < arr.Len()) {
+        out.Push(EntryFromJson(Json.Get(arr, "[" + ToString(i) + "]")));
+        i += 1;
+    }
+    let doc = new AtlasDoc {
+        ok: true, error: "", w: v.w, h: v.h, padding: v.padding,
+        format: "blackengine.atlas/1", image: Json.AsString(Json.Get(o, "image")),
+        entries: out, sheet: List.New(), hash: v.hash,
+        algorithm: OptStr(o, "algorithm", "shelf"), sort_mode: OptStr(o, "sort", "height"),
+        trim: false, allow_rotate: OptBool(o, "allowRotate", false),
+        pot: OptBool(o, "pot", false), square: OptBool(o, "square", false),
+        extrude: OptNum(o, "extrude", 0), page: OptNum(o, "page", 0),
+        pages: OptNum(o, "pages", 1), fill_ratio: OptNum(o, "fillRatio", 0),
+        wasted_pixels: OptNum(o, "wastedPixels", 0),
+        dedup_saved: OptNum(o, "dedupSaved", 0), dedup_bytes: OptNum(o, "dedupBytes", 0),
+        dedup: OptBool(o, "dedup", true),
+        animation: Json.Type(Json.Get(o, "animation")) == "object",
+        fps: OptNum(o, "fps", 0), duration_ticks: OptNum(o, "durationTicks", 0),
+        loop: OptBool(o, "loop", false), columns: OptNum(o, "columns", 0)
+    };
+    return doc;
+}
+
+// ---------------------------------------------------------------------------
+// Built-in editor-only palettes and procedural sample sprites
+// ---------------------------------------------------------------------------
+
+pub fn BuiltinPalettes() -> List<AtlasPalette> {
+    let out: List<AtlasPalette> = List.New();
+    out.Push(new AtlasPalette { name: "meadow", colors: [
+        image.PackRgb(38, 74, 42), image.PackRgb(92, 158, 74), image.PackRgb(162, 214, 112),
+        image.PackRgb(236, 198, 96), image.PackRgb(255, 240, 168), image.PackRgb(24, 44, 30) ] });
+    out.Push(new AtlasPalette { name: "cavern", colors: [
+        image.PackRgb(40, 44, 58), image.PackRgb(94, 102, 122), image.PackRgb(156, 166, 188),
+        image.PackRgb(212, 122, 78), image.PackRgb(255, 206, 138), image.PackRgb(22, 24, 34) ] });
+    out.Push(new AtlasPalette { name: "sunset", colors: [
+        image.PackRgb(74, 36, 48), image.PackRgb(174, 82, 68), image.PackRgb(236, 148, 92),
+        image.PackRgb(252, 210, 112), image.PackRgb(255, 246, 200), image.PackRgb(44, 24, 34) ] });
+    out.Push(new AtlasPalette { name: "frost", colors: [
+        image.PackRgb(34, 62, 92), image.PackRgb(88, 152, 198), image.PackRgb(176, 220, 242),
+        image.PackRgb(232, 248, 255), image.PackRgb(255, 255, 255), image.PackRgb(20, 42, 66) ] });
+    out.Push(new AtlasPalette { name: "neon", colors: [
+        image.PackRgb(24, 20, 48), image.PackRgb(92, 54, 168), image.PackRgb(174, 92, 236),
+        image.PackRgb(72, 232, 224), image.PackRgb(248, 116, 196), image.PackRgb(14, 12, 34) ] });
+    return out;
+}
+
+class SampleSpec {
+    name: string;
+    category: string;
+    w: int64;
+    h: int64;
+    frames: int64;
+    fps: int64;
+    tags: string;
+    palette: string;
+    shape: int64;
+    seed: int64;
+}
+
+fn Specs() -> List<SampleSpec> {
+    let out: List<SampleSpec> = List.New();
+    // terrain (8)
+    out.Push(new SampleSpec { name: "tile_grass", category: "terrain", w: 32, h: 32, frames: 1, fps: 0, tags: "terrain,grass,loop", palette: "meadow", shape: 0, seed: 101 });
+    out.Push(new SampleSpec { name: "tile_stone", category: "terrain", w: 32, h: 32, frames: 1, fps: 0, tags: "terrain,stone,loop", palette: "cavern", shape: 1, seed: 202 });
+    out.Push(new SampleSpec { name: "tile_water", category: "terrain", w: 32, h: 32, frames: 4, fps: 8, tags: "terrain,water,animated", palette: "frost", shape: 2, seed: 303 });
+    out.Push(new SampleSpec { name: "tile_brick", category: "terrain", w: 32, h: 32, frames: 1, fps: 0, tags: "terrain,brick,loop", palette: "sunset", shape: 3, seed: 404 });
+    out.Push(new SampleSpec { name: "tile_wood", category: "terrain", w: 64, h: 32, frames: 1, fps: 0, tags: "terrain,wood,plank", palette: "sunset", shape: 4, seed: 505 });
+    out.Push(new SampleSpec { name: "tile_sand", category: "terrain", w: 32, h: 32, frames: 1, fps: 0, tags: "terrain,sand,loop", palette: "sunset", shape: 5, seed: 606 });
+    out.Push(new SampleSpec { name: "tile_lava", category: "terrain", w: 32, h: 32, frames: 3, fps: 10, tags: "terrain,lava,hazard", palette: "sunset", shape: 6, seed: 707 });
+    out.Push(new SampleSpec { name: "tile_snow", category: "terrain", w: 32, h: 32, frames: 1, fps: 0, tags: "terrain,snow,loop", palette: "frost", shape: 7, seed: 808 });
+    // prop (8)
+    out.Push(new SampleSpec { name: "prop_crate", category: "prop", w: 32, h: 32, frames: 1, fps: 0, tags: "prop,crate,wood", palette: "sunset", shape: 8, seed: 909 });
+    out.Push(new SampleSpec { name: "prop_barrel", category: "prop", w: 32, h: 32, frames: 1, fps: 0, tags: "prop,barrel,wood", palette: "sunset", shape: 9, seed: 1010 });
+    out.Push(new SampleSpec { name: "prop_torch", category: "prop", w: 32, h: 32, frames: 3, fps: 12, tags: "prop,torch,light", palette: "sunset", shape: 10, seed: 1111 });
+    out.Push(new SampleSpec { name: "prop_chest", category: "prop", w: 32, h: 32, frames: 1, fps: 0, tags: "prop,chest,loot", palette: "cavern", shape: 14, seed: 1212 });
+    out.Push(new SampleSpec { name: "prop_potion", category: "prop", w: 32, h: 32, frames: 1, fps: 0, tags: "prop,potion,heal", palette: "neon", shape: 15, seed: 1313 });
+    out.Push(new SampleSpec { name: "prop_key", category: "prop", w: 32, h: 32, frames: 1, fps: 0, tags: "prop,key,lock", palette: "sunset", shape: 16, seed: 1414 });
+    out.Push(new SampleSpec { name: "prop_gem", category: "prop", w: 32, h: 32, frames: 2, fps: 6, tags: "prop,gem,sparkle", palette: "neon", shape: 17, seed: 1515 });
+    out.Push(new SampleSpec { name: "prop_door", category: "prop", w: 32, h: 32, frames: 1, fps: 0, tags: "prop,door,entry", palette: "cavern", shape: 18, seed: 1616 });
+    // fx (6)
+    out.Push(new SampleSpec { name: "fx_spark", category: "fx", w: 32, h: 32, frames: 4, fps: 16, tags: "fx,spark,burst", palette: "sunset", shape: 19, seed: 1717 });
+    out.Push(new SampleSpec { name: "fx_smoke", category: "fx", w: 32, h: 32, frames: 4, fps: 12, tags: "fx,smoke,soft", palette: "cavern", shape: 20, seed: 1818 });
+    out.Push(new SampleSpec { name: "fx_ring", category: "fx", w: 32, h: 32, frames: 4, fps: 20, tags: "fx,ring,shock", palette: "neon", shape: 21, seed: 1919 });
+    out.Push(new SampleSpec { name: "fx_slash", category: "fx", w: 32, h: 32, frames: 3, fps: 18, tags: "fx,slash,melee", palette: "frost", shape: 22, seed: 2020 });
+    out.Push(new SampleSpec { name: "fx_star", category: "fx", w: 32, h: 32, frames: 3, fps: 12, tags: "fx,star,glow", palette: "sunset", shape: 23, seed: 2121 });
+    out.Push(new SampleSpec { name: "fx_rain", category: "fx", w: 32, h: 32, frames: 3, fps: 15, tags: "fx,rain,weather", palette: "frost", shape: 24, seed: 2222 });
+    // ui (8)
+    out.Push(new SampleSpec { name: "ui_coin", category: "ui", w: 32, h: 32, frames: 4, fps: 12, tags: "ui,coin,currency", palette: "sunset", shape: 11, seed: 2323 });
+    out.Push(new SampleSpec { name: "ui_heart", category: "ui", w: 32, h: 32, frames: 2, fps: 4, tags: "ui,heart,health", palette: "sunset", shape: 12, seed: 2424 });
+    out.Push(new SampleSpec { name: "ui_arrow", category: "ui", w: 32, h: 32, frames: 1, fps: 0, tags: "ui,arrow,cursor", palette: "frost", shape: 13, seed: 2525 });
+    out.Push(new SampleSpec { name: "ui_button", category: "ui", w: 64, h: 32, frames: 1, fps: 0, tags: "ui,button,clickable", palette: "meadow", shape: 25, seed: 2626 });
+    out.Push(new SampleSpec { name: "ui_panel", category: "ui", w: 64, h: 32, frames: 1, fps: 0, tags: "ui,panel,frame", palette: "cavern", shape: 26, seed: 2727 });
+    out.Push(new SampleSpec { name: "ui_bar", category: "ui", w: 64, h: 32, frames: 1, fps: 0, tags: "ui,bar,health", palette: "meadow", shape: 27, seed: 2828 });
+    out.Push(new SampleSpec { name: "ui_badge", category: "ui", w: 32, h: 32, frames: 1, fps: 0, tags: "ui,badge,frame", palette: "neon", shape: 28, seed: 2929 });
+    out.Push(new SampleSpec { name: "ui_sword", category: "ui", w: 32, h: 32, frames: 1, fps: 0, tags: "ui,sword,icon", palette: "frost", shape: 29, seed: 3030 });
+    // character (4)
+    out.Push(new SampleSpec { name: "char_hero", category: "character", w: 32, h: 32, frames: 4, fps: 8, tags: "character,hero,idle", palette: "meadow", shape: 30, seed: 3131 });
+    out.Push(new SampleSpec { name: "char_slime", category: "character", w: 32, h: 32, frames: 4, fps: 10, tags: "character,slime,bounce", palette: "meadow", shape: 31, seed: 3232 });
+    out.Push(new SampleSpec { name: "char_bat", category: "character", w: 32, h: 32, frames: 4, fps: 14, tags: "character,bat,fly", palette: "neon", shape: 32, seed: 3333 });
+    out.Push(new SampleSpec { name: "char_knight", category: "character", w: 32, h: 32, frames: 2, fps: 6, tags: "character,knight,armor", palette: "cavern", shape: 33, seed: 3434 });
+    return out;
+}
+
+fn Pr(c: int64) -> int64 { return (c / 65536) % 256; }
+fn Pg(c: int64) -> int64 { return (c / 256) % 256; }
+fn Pb(c: int64) -> int64 { return c % 256; }
+
+fn Noise(x: int64, y: int64, seed: int64) -> int64 {
+    var n = png.Xor32(x * 374761393 + seed, y * 668265263 + 1442695041);
+    n = png.Xor32(n, (seed * 2246822519) % 9007199254740881);
+    return n % 1000;
+}
+
+fn SetPx(data: RgbaBuf, w: int64, h: int64, x: int64, y: int64, col: int64, a: int64) {
+    if (x < 0 || y < 0 || x >= w || y >= h || a <= 0) { return; }
+    let i = ((y * w + x) * 4) as int32;
+    var ca = a;
+    if (ca > 255) { ca = 255; }
+    let r = Pr(col);
+    let g = Pg(col);
+    let b = Pb(col);
+    let da = data.Get(i + 3);
+    if (ca == 255 || da == 0) {
+        data.Set(i, r);
+        data.Set(i + 1, g);
+        data.Set(i + 2, b);
+        data.Set(i + 3, ca);
+        return;
+    }
+    let inv = 255 - ca;
+    let oa = ca + da * inv / 255;
+    if (oa > 0) {
+        data.Set(i, (r * ca + data.Get(i) * da * inv / 255) / oa);
+        data.Set(i + 1, (g * ca + data.Get(i + 1) * da * inv / 255) / oa);
+        data.Set(i + 2, (b * ca + data.Get(i + 2) * da * inv / 255) / oa);
+        data.Set(i + 3, oa);
+    }
+}
+
+fn FillBox(data: RgbaBuf, w: int64, h: int64, x0: int64, y0: int64,
+           bw: int64, bh: int64, col: int64, a: int64) {
+    var y = y0;
+    while (y < y0 + bh) {
+        var x = x0;
+        while (x < x0 + bw) {
+            SetPx(data, w, h, x, y, col, a);
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+fn StrokeBox(data: RgbaBuf, w: int64, h: int64, x0: int64, y0: int64,
+             bw: int64, bh: int64, col: int64, a: int64) {
+    FillBox(data, w, h, x0, y0, bw, 1, col, a);
+    FillBox(data, w, h, x0, y0 + bh - 1, bw, 1, col, a);
+    FillBox(data, w, h, x0, y0, 1, bh, col, a);
+    FillBox(data, w, h, x0 + bw - 1, y0, 1, bh, col, a);
+}
+
+fn FillDisc(data: RgbaBuf, w: int64, h: int64, cx: int64, cy: int64,
+            rx_in: int64, ry_in: int64, col: int64, a: int64) {
+    var rx = rx_in;
+    var ry = ry_in;
+    if (rx < 1) { rx = 1; }
+    if (ry < 1) { ry = 1; }
+    var y = cy - ry;
+    while (y <= cy + ry) {
+        var x = cx - rx;
+        while (x <= cx + rx) {
+            let dx = x - cx;
+            let dy = y - cy;
+            if (dx * dx * ry * ry + dy * dy * rx * rx <= rx * rx * ry * ry) {
+                SetPx(data, w, h, x, y, col, a);
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+}
+
+fn PalAt(pal: AtlasPalette, idx: int64) -> int64 {
+    let n = pal.colors.Len();
+    var k = idx % n;
+    if (k < 0) { k += n; }
+    return pal.colors.Get(k as int32);
+}
+
+fn PalNamed(name: string) -> AtlasPalette {
+    let pals = BuiltinPalettes();
+    var i: int32 = 0;
+    while (i < pals.Len()) {
+        if (pals.Get(i).name == name) { return pals.Get(i); }
+        i += 1;
+    }
+    return pals.Get(0);
+}
+
+fn RenderShape(data: RgbaBuf, w: int64, h: int64, shape: int64,
+               frame: int64, seed: int64, pal: AtlasPalette) {
+    if (shape < 8) { RenderTerrain(data, w, h, shape, frame, seed, pal); return; }
+    if (shape < 19) { RenderProp(data, w, h, shape, frame, seed, pal); return; }
+    if (shape < 25) { RenderFx(data, w, h, shape, frame, seed, pal); return; }
+    if (shape < 30) { RenderUi(data, w, h, shape, frame, seed, pal); return; }
+    RenderCharacter(data, w, h, shape, frame, seed, pal);
+}
+
+fn RenderTerrain(data: RgbaBuf, w: int64, h: int64, shape: int64,
+                 frame: int64, seed: int64, pal: AtlasPalette) {
+    var x: int64 = 0;
+    var y: int64 = 0;
+    let c0 = PalAt(pal, 0);
+    let c1 = PalAt(pal, 1);
+    let c2 = PalAt(pal, 2);
+    let c3 = PalAt(pal, 3);
+    let c4 = PalAt(pal, 4);
+    let c5 = PalAt(pal, 5);
+    if (shape == 0) { // grass
+        FillBox(data, w, h, 0, 0, w, h, c1, 255);
+        y = 0;
+        while (y < h) {
+            x = 0;
+            while (x < w) {
+                let n = Noise(x / 2, y / 2, seed);
+                if (n < 110) { SetPx(data, w, h, x, y, c0, 255); }
+                else if (n > 880) { SetPx(data, w, h, x, y, c2, 255); }
+                if (y < 7 && (x + y) % 5 == 0) { SetPx(data, w, h, x, y, c2, 255); }
+                x += 1;
+            }
+            y += 1;
+        }
+    } else if (shape == 1 || shape == 3 || shape == 5 || shape == 7) {
+        // stone / brick / sand / snow tiled patterns
+        var base: int64 = c4;
+        if (shape == 1 || shape == 3) { base = c1; }
+        else if (shape == 5) { base = c3; }
+        FillBox(data, w, h, 0, 0, w, h, base, 255);
+        y = 0;
+        while (y < h) {
+            x = 0;
+            while (x < w) {
+                let n = Noise(x / 3, y / 3, seed);
+                if (n < 90) { SetPx(data, w, h, x, y, c0, 255); }
+                else if (n > 910) { SetPx(data, w, h, x, y, c2, 255); }
+                if (shape == 3) {
+                    let row = y / 8;
+                    var ox: int64 = 8;
+                    if (row % 2 == 0) { ox = 0; }
+                    if (y % 8 == 0 || (x + ox) % 16 == 0) { SetPx(data, w, h, x, y, c5, 255); }
+                } else if (shape == 1) {
+                    if ((x + y * 2) % 17 == 0) { SetPx(data, w, h, x, y, c0, 255); }
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+    } else if (shape == 2 || shape == 6) { // water / lava
+        var waterBase: int64 = c0;
+        var waveCol: int64 = c3;
+        if (shape == 2) { waterBase = c1; waveCol = c2; }
+        FillBox(data, w, h, 0, 0, w, h, waterBase, 255);
+        y = 0;
+        while (y < h) {
+            x = 0;
+            while (x < w) {
+                let wave = (x / 5 + y / 4 + frame) % 5;
+                if (wave == 0) {
+                    SetPx(data, w, h, x, y, waveCol, 255);
+                } else if (shape == 6 && Noise(x / 4, y / 4, seed) > 760) {
+                    SetPx(data, w, h, x, y, c4, 255);
+                } else if (shape == 2 && Noise(x / 4, y / 4, seed + frame) > 850) {
+                    SetPx(data, w, h, x, y, c4, 255);
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+    } else { // wood plank 64x32
+        FillBox(data, w, h, 0, 0, w, h, c1, 255);
+        y = 0;
+        while (y < h) {
+            x = 0;
+            while (x < w) {
+                if (y % 8 == 0) { SetPx(data, w, h, x, y, c5, 255); }
+                else if ((x + y * 3 + Noise(x / 8, y / 8, seed)) % 19 == 0) {
+                    SetPx(data, w, h, x, y, c0, 255);
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+}
+
+fn RenderProp(data: RgbaBuf, w: int64, h: int64, shape: int64,
+              frame: int64, seed: int64, pal: AtlasPalette) {
+    var x: int64 = 0;
+    var y: int64 = 0;
+    let c0 = PalAt(pal, 0);
+    let c1 = PalAt(pal, 1);
+    let c2 = PalAt(pal, 2);
+    let c3 = PalAt(pal, 3);
+    let c4 = PalAt(pal, 4);
+    let c5 = PalAt(pal, 5);
+    if (shape == 8) { // crate
+        FillBox(data, w, h, 2, 2, 28, 28, c1, 255);
+        StrokeBox(data, w, h, 2, 2, 28, 28, c5, 255);
+        StrokeBox(data, w, h, 5, 5, 22, 22, c0, 255);
+        x = 6;
+        while (x < 26) {
+            SetPx(data, w, h, x, 6 + (x - 6), c3, 255);
+            SetPx(data, w, h, x, 25 - (x - 6), c3, 255);
+            x += 1;
+        }
+        SetPx(data, w, h, 6, 6, c4, 255);
+        SetPx(data, w, h, 25, 6, c4, 255);
+    } else if (shape == 9) { // barrel
+        FillDisc(data, w, h, 16, 16, 11, 14, c1, 255);
+        StrokeBox(data, w, h, 6, 4, 20, 24, c5, 255);
+        FillBox(data, w, h, 6, 9, 20, 3, c0, 255);
+        FillBox(data, w, h, 6, 20, 20, 3, c0, 255);
+        FillBox(data, w, h, 14, 5, 4, 22, c2, 255);
+    } else if (shape == 10) { // torch
+        FillBox(data, w, h, 14, 16, 4, 13, c0, 255);
+        FillBox(data, w, h, 13, 15, 6, 3, c5, 255);
+        let fh = 7 + frame * 2;
+        FillDisc(data, w, h, 16, 12 - fh / 3, 5, fh / 2, c3, 255);
+        FillDisc(data, w, h, 16, 12 - fh / 3, 3, fh / 3, c4, 255);
+    } else if (shape == 11) { // coin
+        FillDisc(data, w, h, 16, 16, 12, 12, c3, 255);
+        FillDisc(data, w, h, 16, 16, 9, 9, c2, 255);
+        FillBox(data, w, h, 14, 11, 4, 10, c4, 255);
+        FillBox(data, w, h, 7 + frame * 2, 8 + frame, 2, 5, c4, 255);
+    } else if (shape == 12) { // heart
+        let lift = frame % 2;
+        FillDisc(data, w, h, 11, 12 - lift, 6, 6, c3, 255);
+        FillDisc(data, w, h, 21, 12 - lift, 6, 6, c3, 255);
+        y = 12 - lift;
+        while (y < 27 - lift) {
+            let half = (27 - lift - y) * 11 / 15 + 1;
+            FillBox(data, w, h, 16 - half, y, half * 2, 1, c3, 255);
+            y += 1;
+        }
+        FillDisc(data, w, h, 11, 10 - lift, 2, 2, c4, 255);
+    } else if (shape == 13) { // arrow
+        y = 6;
+        while (y < 26) {
+            let reach = 6 - (y - 16) * (y - 16) / 20;
+            FillBox(data, w, h, 6, y, 20 - reach, 1, c1, 255);
+            y += 1;
+        }
+        y = 5;
+        while (y < 27) {
+            var d: int64 = y - 16;
+            if (y < 16) { d = 16 - y; }
+            FillBox(data, w, h, 21, y, 22 - d, 1, c3, 255);
+            y += 1;
+        }
+    } else if (shape == 14) { // chest
+        FillBox(data, w, h, 4, 8, 24, 20, c1, 255);
+        FillBox(data, w, h, 4, 8, 24, 8, c3, 255);
+        StrokeBox(data, w, h, 4, 8, 24, 20, c5, 255);
+        FillBox(data, w, h, 4, 15, 24, 2, c0, 255);
+        FillBox(data, w, h, 14, 13, 4, 6, c4, 255);
+    } else if (shape == 15) { // potion
+        FillBox(data, w, h, 13, 6, 6, 5, c2, 255);
+        FillBox(data, w, h, 12, 5, 8, 2, c5, 255);
+        FillDisc(data, w, h, 16, 21, 9, 8, c2, 255);
+        FillDisc(data, w, h, 16, 23, 7, 5, c3, 255);
+        FillDisc(data, w, h, 13, 19, 2, 2, c4, 255);
+    } else if (shape == 16) { // key
+        FillDisc(data, w, h, 9, 16, 6, 6, c3, 255);
+        FillDisc(data, w, h, 9, 16, 3, 3, c0, 255);
+        FillBox(data, w, h, 14, 14, 14, 4, c3, 255);
+        FillBox(data, w, h, 22, 18, 3, 5, c3, 255);
+        FillBox(data, w, h, 26, 18, 3, 4, c3, 255);
+    } else if (shape == 17) { // gem
+        y = 5;
+        while (y < 27) {
+            var half: int64 = 12 - (y - 12) * 11 / 15;
+            var gemCol: int64 = c3;
+            if (y < 12) { half = (y - 5) * 11 / 7 + 1; gemCol = c2; }
+            FillBox(data, w, h, 16 - half, y, half * 2, 1, gemCol, 255);
+            y += 1;
+        }
+        if (frame == 1) { FillBox(data, w, h, 13, 8, 2, 6, c4, 255); }
+    } else { // door
+        FillBox(data, w, h, 6, 4, 20, 27, c5, 255);
+        FillBox(data, w, h, 8, 6, 16, 25, c1, 255);
+        StrokeBox(data, w, h, 10, 8, 12, 21, c0, 255);
+        FillDisc(data, w, h, 20, 19, 2, 2, c4, 255);
+    }
+}
+
+fn RenderFx(data: RgbaBuf, w: int64, h: int64, shape: int64,
+            frame: int64, seed: int64, pal: AtlasPalette) {
+    var x: int64 = 0;
+    var y: int64 = 0;
+    let c0 = PalAt(pal, 0);
+    let c1 = PalAt(pal, 1);
+    let c2 = PalAt(pal, 2);
+    let c3 = PalAt(pal, 3);
+    let c4 = PalAt(pal, 4);
+    let c5 = PalAt(pal, 5);
+    if (shape == 19) { // spark
+        let rad = 5 + frame * 3;
+        FillDisc(data, w, h, 16, 16, rad / 2, rad / 2, c4, 200);
+        x = 1;
+        while (x < 31) {
+            if ((x + frame) % 3 == 0) {
+                FillBox(data, w, h, x, 15 - rad / 4, 1, 2 + rad / 2, c3, 220);
+            }
+            x += 1;
+        }
+        y = 1;
+        while (y < 31) {
+            if ((y + frame) % 4 == 0) {
+                FillBox(data, w, h, 15 - rad / 4, y, 2 + rad / 2, 1, c4, 200);
+            }
+            y += 1;
+        }
+    } else if (shape == 20) { // smoke
+        let grow = frame * 2;
+        FillDisc(data, w, h, 14 + frame, 20 - frame, 6 + grow, 5 + grow, c2, 120);
+        FillDisc(data, w, h, 19, 16 - frame, 5 + grow / 2, 5 + grow / 2, c1, 150);
+    } else if (shape == 21) { // ring
+        let r = 7 + frame * 2;
+        x = 0;
+        while (x < 32) {
+            y = 0;
+            while (y < 32) {
+                let dx = x - 16;
+                let dy = y - 16;
+                let d2 = dx * dx + dy * dy;
+                if (d2 >= (r - 2) * (r - 2) && d2 <= r * r) {
+                    SetPx(data, w, h, x, y, c3, 230 - frame * 35);
+                }
+                y += 1;
+            }
+            x += 1;
+        }
+    } else if (shape == 22) { // slash
+        let shift = frame * 2;
+        y = 0;
+        while (y < 32) {
+            x = 0;
+            while (x < 32) {
+                let diag = x + y - 28 + shift;
+                if (diag > -3 && diag < 3 && (x - 16) * (x - 16) + (y - 16) * (y - 16) < 225) {
+                    SetPx(data, w, h, x, y, c4, 255);
+                } else if (diag > -5 && diag < 5 && (x - 16) * (x - 16) + (y - 16) * (y - 16) < 200) {
+                    SetPx(data, w, h, x, y, c3, 150);
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+    } else if (shape == 23) { // star
+        let r = 11 + frame;
+        FillDisc(data, w, h, 16, 16, r - 2, r - 2, c3, 180 - frame * 30);
+        FillBox(data, w, h, 15, 16 - r - 2, 2, (r + 2) * 2, c4, 255);
+        FillBox(data, w, h, 16 - r - 2, 15, (r + 2) * 2, 2, c4, 255);
+    } else { // rain
+        x = 2;
+        while (x < 32) {
+            y = (x * 3 + frame * 9) % 24;
+            FillBox(data, w, h, x, y, 1, 7, c3, 200);
+            x += 4;
+        }
+    }
+}
+
+fn RenderUi(data: RgbaBuf, w: int64, h: int64, shape: int64,
+            frame: int64, seed: int64, pal: AtlasPalette) {
+    var y: int64 = 0;
+    let c0 = PalAt(pal, 0);
+    let c1 = PalAt(pal, 1);
+    let c2 = PalAt(pal, 2);
+    let c3 = PalAt(pal, 3);
+    let c4 = PalAt(pal, 4);
+    let c5 = PalAt(pal, 5);
+    if (shape == 25) { // ui_button 64x32
+        FillBox(data, w, h, 2, 4, 60, 24, c0, 255);
+        FillBox(data, w, h, 4, 6, 56, 20, c2, 255);
+        StrokeBox(data, w, h, 2, 4, 60, 24, c5, 255);
+        FillBox(data, w, h, 6, 8, 52, 2, c4, 255);
+        FillBox(data, w, h, 24, 14, 16, 3, c5, 255);
+    } else if (shape == 26) { // ui_panel 64x32
+        FillBox(data, w, h, 1, 1, 62, 30, c0, 230);
+        StrokeBox(data, w, h, 1, 1, 62, 30, c2, 255);
+        StrokeBox(data, w, h, 4, 4, 56, 24, c3, 255);
+    } else if (shape == 27) { // ui_bar 64x32
+        FillBox(data, w, h, 2, 8, 60, 16, c5, 255);
+        FillBox(data, w, h, 4, 10, 56, 12, c0, 255);
+        FillBox(data, w, h, 5, 11, 40, 10, c2, 255);
+        FillBox(data, w, h, 5, 11, 40, 3, c4, 255);
+    } else if (shape == 28) { // ui_badge
+        y = 2;
+        while (y < 30) {
+            var half: int64 = 14 - (y - 16) * 14 / 14;
+            if (y < 16) { half = (y - 2) * 14 / 14 + 1; }
+            FillBox(data, w, h, 16 - half, y, half * 2, 1, c1, 255);
+            y += 1;
+        }
+        StrokeBox(data, w, h, 9, 9, 14, 14, c3, 255);
+    } else if (shape == 29) { // ui_sword
+        y = 3;
+        while (y < 21) {
+            let half = (21 - y) * 4 / 18 + 1;
+            FillBox(data, w, h, 16 - half, y, half * 2, 1, c4, 255);
+            y += 1;
+        }
+        FillBox(data, w, h, 9, 21, 14, 3, c3, 255);
+        FillBox(data, w, h, 14, 24, 4, 5, c1, 255);
+        FillDisc(data, w, h, 16, 29, 3, 3, c3, 255);
+    }
+}
+
+fn RenderCharacter(data: RgbaBuf, w: int64, h: int64, shape: int64,
+                   frame: int64, seed: int64, pal: AtlasPalette) {
+    let c0 = PalAt(pal, 0);
+    let c1 = PalAt(pal, 1);
+    let c2 = PalAt(pal, 2);
+    let c3 = PalAt(pal, 3);
+    let c4 = PalAt(pal, 4);
+    let c5 = PalAt(pal, 5);
+    if (shape == 30) { // char_hero idle
+        let bob = frame % 2;
+        FillDisc(data, w, h, 16, 9 + bob, 6, 6, c4, 255);
+        FillBox(data, w, h, 11, 11 + bob, 10, 3, c5, 255);
+        FillBox(data, w, h, 11, 15 + bob, 10, 10, c2, 255);
+        FillBox(data, w, h, 8, 16 + bob, 3, 8, c1, 255);
+        FillBox(data, w, h, 21, 16 + bob, 3, 8, c1, 255);
+        FillBox(data, w, h, 12, 25 + bob, 3, 5, c0, 255);
+        FillBox(data, w, h, 17, 25 + bob, 3, 5, c0, 255);
+    } else if (shape == 31) { // char_slime bounce
+        let squash = frame % 2;
+        var rh: int64 = 7;
+        var rw: int64 = 13;
+        if (squash == 0) { rh = 9; rw = 11; }
+        FillDisc(data, w, h, 16, 23, rw, rh, c2, 255);
+        FillDisc(data, w, h, 12, 20, 2, 2, c5, 255);
+        FillDisc(data, w, h, 20, 20, 2, 2, c5, 255);
+        FillDisc(data, w, h, 13, 17, 2, 1, c4, 255);
+    } else if (shape == 32) { // char_bat fly
+        let flap = frame % 2;
+        var wy: int64 = 18;
+        if (flap == 0) { wy = 12; }
+        FillDisc(data, w, h, 16, 16, 5, 6, c1, 255);
+        FillBox(data, w, h, 3, wy, 10, 5, c2, 255);
+        FillBox(data, w, h, 19, wy, 10, 5, c2, 255);
+        FillDisc(data, w, h, 14, 14, 1, 1, c4, 255);
+        FillDisc(data, w, h, 18, 14, 1, 1, c4, 255);
+    } else if (shape == 33) { // char_knight
+        let step = frame % 2;
+        FillBox(data, w, h, 11, 5, 10, 10, c2, 255);
+        FillBox(data, w, h, 13, 9, 6, 2, c5, 255);
+        FillBox(data, w, h, 11, 15, 10, 11, c1, 255);
+        FillBox(data, w, h, 6, 16, 5, 9, c3, 255);
+        FillBox(data, w, h, 21, 16, 4, 10, c0, 255);
+        FillBox(data, w, h, 12 + step, 26, 3, 4, c0, 255);
+        FillBox(data, w, h, 17 - step, 26, 3, 4, c0, 255);
+    }
+}
+
+pub fn SampleFrameData(spec: SampleSpec, frame: int64) -> List<int64> {
+    let data: List<int64> = List.New();
+    var i: int64 = 0;
+    let total = spec.w * spec.h * 4;
+    while (i < total) {
+        data.Push(0);
+        i += 1;
+    }
+    let buf = new RgbaBuf { data: data };
+    RenderShape(buf, spec.w, spec.h, spec.shape, frame, spec.seed, PalNamed(spec.palette));
+    return CopyInts(buf.data);
+}
+
+pub fn BuiltinSamples() -> List<AtlasSample> {
+    let specs = Specs();
+    let out: List<AtlasSample> = List.New();
+    var i: int32 = 0;
+    while (i < specs.Len()) {
+        let s = specs.Get(i);
+        let data = SampleFrameData(s, 0);
+        out.Push(new AtlasSample {
+            name: s.name, category: s.category, w: s.w, h: s.h,
+            frames: s.frames, fps: s.fps, pivot_x: s.w / 2, pivot_y: s.h / 2,
+            tags: s.tags, palette: s.palette, shape: s.shape, seed: s.seed, data: data
+        });
+        i += 1;
+    }
+    return out;
+}
+
+pub fn SampleToEntry(sample: AtlasSample) -> AtlasEntry {
+    return new AtlasEntry {
+        name: sample.name, x: 0, y: 0, w: sample.w, h: sample.h,
+        frames: sample.frames, fps: sample.fps, pivot_x: sample.pivot_x, pivot_y: sample.pivot_y,
+        tags: sample.tags, src_x: 0, src_y: 0, src_w: sample.w, src_h: sample.h,
+        data: CopyInts(sample.data), rotated: false, trimmed: false,
+        alias: "", page: 0, order: -1, extrude: 0
+    };
+}
+
+// One AtlasEntry per animation frame; frame names are `<name>_00`, `_01`, ...
+pub fn SampleFrameEntries(sample: AtlasSample) -> List<AtlasEntry> {
+    let specs = Specs();
+    var spec = specs.Get(0);
+    var i: int32 = 0;
+    while (i < specs.Len()) {
+        if (specs.Get(i).name == sample.name) { spec = specs.Get(i); }
+        i += 1;
+    }
+    let out: List<AtlasEntry> = List.New();
+    var f: int64 = 0;
+    while (f < sample.frames) {
+        var suffix: string = ToString(f);
+        if (f < 10) { suffix = "0" + suffix; }
+        var data: List<int64> = SampleFrameData(spec, f);
+        if (f == 0) { data = sample.data; }
+        out.Push(new AtlasEntry {
+            name: sample.name + "_" + suffix, x: 0, y: 0, w: sample.w, h: sample.h,
+            frames: sample.frames, fps: sample.fps,
+            pivot_x: sample.pivot_x, pivot_y: sample.pivot_y,
+            tags: sample.tags, src_x: 0, src_y: 0, src_w: sample.w, src_h: sample.h,
+            data: CopyInts(data), rotated: false, trimmed: false,
+            alias: "", page: 0, order: -1, extrude: 0
+        });
+        f += 1;
+    }
+    return out;
+}
+
+pub fn SampleHash(sample: AtlasSample) -> int64 {
+    return HashList(sample.data, 1469598103934665603);
+}
+
+pub fn EntryHash(entry: AtlasEntry) -> int64 {
+    return HashList(entry.data, 1469598103934665603);
+}
+
+pub fn HashFrameRgba(frame: FrameRgba) -> int64 {
+    return HashList(frame.data, 1469598103934665603);
+}
+
+pub fn PaletteJson(pal: AtlasPalette) -> json {
+    let o = Json.Object();
+    PutStr(o, "name", pal.name);
+    let arr = Json.Array();
+    var i: int32 = 0;
+    while (i < pal.colors.Len()) {
+        let c = pal.colors.Get(i);
+        let rgb = Json.Array();
+        Json.Push(rgb, Json.FromI64(Pr(c)));
+        Json.Push(rgb, Json.FromI64(Pg(c)));
+        Json.Push(rgb, Json.FromI64(Pb(c)));
+        Json.Push(arr, rgb);
+        i += 1;
+    }
+    Json.Put(o, "colors", arr);
+    return o;
+}
+
+pub fn PaletteSwatch(pal: AtlasPalette) -> List<int64> {
+    let out: List<int64> = List.New();
+    var y: int64 = 0;
+    while (y < 8) {
+        var i: int32 = 0;
+        while (i < pal.colors.Len()) {
+            let c = pal.colors.Get(i);
+            var x: int64 = 0;
+            while (x < 16) {
+                out.Push(Pr(c));
+                out.Push(Pg(c));
+                out.Push(Pb(c));
+                out.Push(255);
+                x += 1;
+            }
+            i += 1;
+        }
+        y += 1;
+    }
+    return out;
+}
+
+pub fn Categories() -> List<string> {
+    let out: List<string> = ["terrain", "prop", "fx", "ui", "character"];
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// DC static atlas optimization: sorting, dedup aliases, shelf / maxrects-bssf,
+// POT / square, rotation, extrude bleed and multi-page allocation.
+// ---------------------------------------------------------------------------
+
+fn ComesBefore(a: AtlasEntry, b: AtlasEntry, mode: string) -> bool {
+    if (mode == "none") { return false; }
+    if (mode == "name") { return a.name < b.name; }
+    if (mode == "area") {
+        let aa = a.w * a.h;
+        let ab = b.w * b.h;
+        if (aa != ab) { return aa > ab; }
+        return a.name < b.name;
+    }
+    if (mode == "width") {
+        if (a.w != b.w) { return a.w > b.w; }
+        if (a.h != b.h) { return a.h > b.h; }
+        return a.name < b.name;
+    }
+    if (mode == "order") {
+        if (a.order != b.order) {
+            if (a.order < 0) { return false; }
+            if (b.order < 0) { return true; }
+            return a.order < b.order;
+        }
+        return a.name < b.name;
+    }
+    // Default "height": height desc, width desc, name asc.
+    if (a.h != b.h) { return a.h > b.h; }
+    if (a.w != b.w) { return a.w > b.w; }
+    return a.name < b.name;
+}
+
+fn InsertSorted(list: List<AtlasEntry>, item: AtlasEntry, mode: string) -> List<AtlasEntry> {
+    let out: List<AtlasEntry> = List.New();
+    var inserted = false;
+    var i: int32 = 0;
+    while (i < list.Len()) {
+        let other = list.Get(i);
+        if (!inserted && ComesBefore(item, other, mode)) {
+            out.Push(CloneEntry(item));
+            inserted = true;
+        }
+        out.Push(CloneEntry(other));
+        i += 1;
+    }
+    if (!inserted) { out.Push(CloneEntry(item)); }
+    return out;
+}
+
+pub fn SortSprites(entries: List<AtlasEntry>, mode: string) -> List<AtlasEntry> {
+    var modeKey = mode;
+    if (modeKey != "height" && modeKey != "area" && modeKey != "width" &&
+        modeKey != "name" && modeKey != "none" && modeKey != "order") {
+        modeKey = "height";
+    }
+    var out: List<AtlasEntry> = List.New();
+    var i: int32 = 0;
+    while (i < entries.Len()) {
+        out = InsertSorted(out, entries.Get(i), modeKey);
+        i += 1;
+    }
+    return out;
+}
+
+fn SameRgba(a: List<int64>, b: List<int64>) -> bool {
+    if (a.Len() != b.Len()) { return false; }
+    var i: int32 = 0;
+    while (i < a.Len()) {
+        if (a.Get(i) != b.Get(i)) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// Returns the canonical representative index for each input entry.
+pub fn FindDuplicates(entries: List<AtlasEntry>) -> List<int64> {
+    let reps: List<int64> = List.New();
+    var i: int32 = 0;
+    while (i < entries.Len()) {
+        let e = entries.Get(i);
+        var rep: int64 = (i as int64);
+        var j: int32 = 0;
+        while (j < i) {
+            let prev = entries.Get(j);
+            if (prev.src_w == e.src_w && prev.src_h == e.src_h &&
+                prev.src_x == e.src_x && prev.src_y == e.src_y &&
+                SameRgba(prev.data, e.data)) {
+                rep = reps.Get(j);
+                j = i;
+            }
+            j += 1;
+        }
+        reps.Push(rep);
+        i += 1;
+    }
+    return reps;
+}
+
+pub fn Dedup(entries: List<AtlasEntry>, rgbaHashes: List<int64>) -> AtlasDedup {
+    let reps = FindDuplicates(entries);
+    let out: List<AtlasEntry> = List.New();
+    var savedCount: int64 = 0;
+    var savedBytes: int64 = 0;
+    var unique: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < entries.Len()) {
+        let e = CloneEntry(entries.Get(i));
+        let rep = reps.Get(i) as int32;
+        if (rep != i) {
+            let target = entries.Get(rep);
+            e.alias = target.name;
+            e.data = List.New();
+            savedCount += 1;
+            savedBytes += entries.Get(i).data.Len() as int64;
+        } else {
+            e.alias = "";
+            unique.Push(e.name);
+        }
+        out.Push(e);
+        i += 1;
+    }
+    return new AtlasDedup { ok: true, error: "", entries: out,
+        savedCount: savedCount, savedBytes: savedBytes, groups: unique.Len() as int64 };
+}
+
+// 90 degrees clockwise: input (x,y) in w*h -> output (h-1-y,x) in h*w.
+pub fn RotateRgba(data: List<int64>, w: int64, h: int64) -> List<int64> {
+    let out: List<int64> = List.New();
+    var oy: int64 = 0;
+    while (oy < w) {
+        var ox: int64 = 0;
+        while (ox < h) {
+            let sy = h - 1 - ox;
+            let sx = oy;
+            let si = ((sy * w + sx) * 4) as int32;
+            out.Push(data.Get(si));
+            out.Push(data.Get(si + 1));
+            out.Push(data.Get(si + 2));
+            out.Push(data.Get(si + 3));
+            ox += 1;
+        }
+        oy += 1;
+    }
+    return out;
+}
+
+pub fn UnrotateRgba(data: List<int64>, rw: int64, rh: int64) -> List<int64> {
+    let out: List<int64> = List.New();
+    var oy: int64 = 0;
+    while (oy < rw) {
+        var ox: int64 = 0;
+        while (ox < rh) {
+            let sx = rw - 1 - oy;
+            let sy = ox;
+            let si = ((sy * rw + sx) * 4) as int32;
+            out.Push(data.Get(si));
+            out.Push(data.Get(si + 1));
+            out.Push(data.Get(si + 2));
+            out.Push(data.Get(si + 3));
+            ox += 1;
+        }
+        oy += 1;
+    }
+    return out;
+}
+
+// Expand RGBA with edge-bleed pixels on all four sides (extrude >= 0).
+pub fn ExtrudeRgba(data: List<int64>, w: int64, h: int64, extrude: int64) -> List<int64> {
+    let ow = w + 2 * extrude;
+    let oh = h + 2 * extrude;
+    let out: List<int64> = List.New();
+    var p: int64 = 0;
+    let total = ow * oh * 4;
+    while (p < total) {
+        out.Push(0);
+        p += 1;
+    }
+    if (extrude <= 0) {
+        var i: int32 = 0;
+        while (i < data.Len()) {
+            out.Set(i, data.Get(i));
+            i += 1;
+        }
+        return out;
+    }
+    let buf = new RgbaBuf { data: out };
+    var y: int64 = 0;
+    while (y < h) {
+        var x: int64 = 0;
+        while (x < w) {
+            let si = ((y * w + x) * 4) as int32;
+            var dy: int64 = -extrude;
+            while (dy <= extrude) {
+                var dx: int64 = -extrude;
+                while (dx <= extrude) {
+                    let cx = x + dx;
+                    let cy = y + dy;
+                    var sx = x;
+                    var sy = y;
+                    if (cx < 0) { sx = 0; }
+                    if (cx >= w) { sx = w - 1; }
+                    if (cy < 0) { sy = 0; }
+                    if (cy >= h) { sy = h - 1; }
+                    if (cx < -extrude || cx >= w + extrude || cy < -extrude || cy >= h + extrude) {
+                        continue;
+                    }
+                    let src = ((sy * w + sx) * 4) as int32;
+                    let dst = (((cy + extrude) * ow + (cx + extrude)) * 4) as int32;
+                    buf.Set(dst, data.Get(src));
+                    buf.Set(dst + 1, data.Get(src + 1));
+                    buf.Set(dst + 2, data.Get(src + 2));
+                    buf.Set(dst + 3, data.Get(src + 3));
+                    dx += 1;
+                }
+                dy += 1;
+            }
+            x += 1;
+        }
+        y += 1;
+    }
+    return CopyInts(buf.data);
+}
+
+pub fn IsPot(v: int64) -> bool {
+    if (v < 16) { return false; }
+    var p: int64 = 16;
+    while (p < v) { p *= 2; }
+    return p == v;
+}
+
+pub fn NextPot(v: int64) -> int64 {
+    var p: int64 = 16;
+    while (p < v && p < 8192) { p *= 2; }
+    return p;
+}
+
+pub fn Configure(doc: AtlasDoc, sortMode: string, trim: bool) -> AtlasDoc {
+    let out = new AtlasDoc {
+        ok: doc.ok, error: doc.error, w: doc.w, h: doc.h, padding: doc.padding,
+        format: doc.format, image: doc.image,
+        entries: SortSprites(doc.entries, sortMode), sheet: CopyInts(doc.sheet), hash: doc.hash,
+        algorithm: doc.algorithm, sort_mode: sortMode, trim: trim,
+        allow_rotate: doc.allow_rotate, pot: doc.pot, square: doc.square,
+        extrude: doc.extrude, page: doc.page, pages: doc.pages,
+        fill_ratio: doc.fill_ratio, wasted_pixels: doc.wasted_pixels,
+        dedup_saved: doc.dedup_saved, dedup_bytes: doc.dedup_bytes, dedup: doc.dedup,
+        animation: doc.animation, fps: doc.fps, duration_ticks: doc.duration_ticks,
+        loop: doc.loop, columns: doc.columns
+    };
+    return out;
+}
+
+fn PreparedEntry(e: AtlasEntry, trim: bool) -> AtlasEntry {
+    let row = CloneEntry(e);
+    row.x = 0;
+    row.y = 0;
+    row.alias = "";
+    row.rotated = false;
+    row.extrude = 0;
+    row.trimmed = trim;
+    row.data = CopyInts(e.data);
+    if (trim) {
+        let t = Trim(e.data, e.src_w, e.src_h);
+        row.src_x = t.x;
+        row.src_y = t.y;
+        row.w = t.w;
+        row.h = t.h;
+        row.data = CopyInts(t.data);
+    } else {
+        row.src_x = 0;
+        row.src_y = 0;
+        row.w = e.src_w;
+        row.h = e.src_h;
+    }
+    return row;
+}
+
+fn ValidatePackInput(entries: List<AtlasEntry>, padding: int64, extrude: int64) -> bool {
+    if (padding < 0 || padding > 64 || extrude < 0 || extrude > 16) { return false; }
+    if (entries.Len() < 1 || entries.Len() > 2048) { return false; }
+    let names: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < entries.Len()) {
+        let e = entries.Get(i);
+        if (!ValidName(e.name) || e.src_w < 1 || e.src_h < 1 || e.src_w > 8192 || e.src_h > 4096 ||
+            e.data.Len() != (e.src_w * e.src_h * 4) ||
+            e.frames < 1 || e.frames > 256 || e.fps < 0 || e.fps > 120 ||
+            e.pivot_x < 0 || e.pivot_y < 0 || e.pivot_x > e.src_w || e.pivot_y > e.src_h) {
+            return false;
+        }
+        var j: int32 = 0;
+        while (j < names.Len()) {
+            if (names.Get(j) == e.name) { return false; }
+            j += 1;
+        }
+        names.Push(e.name);
+        i += 1;
+    }
+    return true;
+}
+
+fn ShelfLayout(items: List<AtlasEntry>, width: int64, maxHeight: int64,
+               padding: int64, allowRotate: bool, extrude: int64) -> List<AtlasEntry> {
+    let out: List<AtlasEntry> = List.New();
+    var cursorX = padding + extrude;
+    var cursorY = padding + extrude;
+    var shelfH: int64 = 0;
+    var i: int32 = 0;
+    while (i < items.Len()) {
+        let src = items.Get(i);
+        let row = CloneEntry(src);
+        row.extrude = extrude;
+        var placeW = row.w;
+        var placeH = row.h;
+        if (allowRotate && placeW > placeH) {
+            var tmp = placeW;
+            placeW = placeH;
+            placeH = tmp;
+        }
+        let footW = placeW + 2 * extrude + padding;
+        let footH = placeH + 2 * extrude + padding;
+        if (footW + padding + extrude > width) { return List.New(); }
+        if (cursorX - extrude - padding + footW > width) {
+            cursorX = padding + extrude;
+            cursorY += shelfH + padding + 2 * extrude;
+            shelfH = 0;
+        }
+        if (cursorY - extrude - padding + footH > maxHeight) { return List.New(); }
+        if (placeW != row.w) {
+            row.rotated = true;
+            row.data = RotateRgba(row.data, row.w, row.h);
+            row.w = placeW;
+            row.h = placeH;
+        }
+        row.x = cursorX;
+        row.y = cursorY;
+        out.Push(row);
+        cursorX += row.w + padding + 2 * extrude;
+        if (row.h > shelfH) { shelfH = row.h; }
+        i += 1;
+    }
+    return out;
+}
+
+fn PruneFreeRects(rects: List<FreeRect>) -> List<FreeRect> {
+    let out: List<FreeRect> = List.New();
+    var i: int32 = 0;
+    while (i < rects.Len()) {
+        let a = rects.Get(i);
+        if (a.w > 0 && a.h > 0) {
+            var contained = false;
+            var j: int32 = 0;
+            while (j < rects.Len()) {
+                if (j != i) {
+                    let b = rects.Get(j);
+                    if (a.x >= b.x && a.y >= b.y && a.x + a.w <= b.x + b.w && a.y + a.h <= b.y + b.h) {
+                        if (a.w < b.w || a.h < b.h || a.x > b.x || a.y > b.y ||
+                            (j < i && a.w == b.w && a.h == b.h && a.x == b.x && a.y == b.y)) {
+                            contained = true;
+                            j = rects.Len();
+                        }
+                    }
+                }
+                j += 1;
+            }
+            if (!contained) {
+                out.Push(new FreeRect { x: a.x, y: a.y, w: a.w, h: a.h });
+            }
+        }
+        i += 1;
+    }
+    return out;
+}
+
+fn SplitFreeRects(free: List<FreeRect>, ox: int64, oy: int64, ow: int64, oh: int64) -> List<FreeRect> {
+    let out: List<FreeRect> = List.New();
+    var i: int32 = 0;
+    while (i < free.Len()) {
+        let f = free.Get(i);
+        if (ox >= f.x + f.w || ox + ow <= f.x || oy >= f.y + f.h || oy + oh <= f.y) {
+            out.Push(new FreeRect { x: f.x, y: f.y, w: f.w, h: f.h });
+        } else {
+            if (ox > f.x) { out.Push(new FreeRect { x: f.x, y: f.y, w: ox - f.x, h: f.h }); }
+            if (f.x + f.w > ox + ow) {
+                out.Push(new FreeRect { x: ox + ow, y: f.y, w: f.x + f.w - (ox + ow), h: f.h });
+            }
+            if (oy > f.y) { out.Push(new FreeRect { x: f.x, y: f.y, w: f.w, h: oy - f.y }); }
+            if (f.y + f.h > oy + oh) {
+                out.Push(new FreeRect { x: f.x, y: oy + oh, w: f.w, h: f.y + f.h - (oy + oh) });
+            }
+        }
+        i += 1;
+    }
+    return PruneFreeRects(out);
+}
+
+fn MaxRectsLayout(items: List<AtlasEntry>, width: int64, maxHeight: int64,
+                  padding: int64, allowRotate: bool, extrude: int64) -> List<AtlasEntry> {
+    var free: List<FreeRect> = List.New();
+    free.Push(new FreeRect { x: padding, y: padding, w: width - 2 * padding, h: maxHeight - 2 * padding });
+    let out: List<AtlasEntry> = List.New();
+    var i: int32 = 0;
+    while (i < items.Len()) {
+        let src = items.Get(i);
+        var bestIdx: int32 = -1;
+        var bestShort: int64 = 9007199254740881;
+        var bestLong: int64 = 9007199254740881;
+        var bestX: int64 = 0;
+        var bestY: int64 = 0;
+        var bestRot = false;
+        var j: int32 = 0;
+        while (j < free.Len()) {
+            let fr = free.Get(j);
+            var rotTry = 0;
+            while (rotTry < 2) {
+                if (rotTry == 1 && !allowRotate) { rotTry = 2; }
+                else {
+                    var ew = src.w;
+                    var eh = src.h;
+                    if (rotTry == 1) { ew = src.h; eh = src.w; }
+                    let rw = ew + 2 * extrude + padding;
+                    let rh = eh + 2 * extrude + padding;
+                    let dW = fr.w - rw;
+                    let dH = fr.h - rh;
+                    if (dW >= 0 && dH >= 0) {
+                        var shortSide = dW;
+                        var longSide = dH;
+                        if (dH < shortSide) { shortSide = dH; longSide = dW; }
+                        let better = shortSide < bestShort ||
+                            (shortSide == bestShort && longSide < bestLong) ||
+                            (shortSide == bestShort && longSide == bestLong && fr.y < bestY) ||
+                            (shortSide == bestShort && longSide == bestLong && fr.y == bestY && fr.x < bestX) ||
+                            (shortSide == bestShort && longSide == bestLong && fr.y == bestY && fr.x == bestX && rotTry == 0 && bestRot);
+                        if (better) {
+                            bestIdx = j;
+                            bestShort = shortSide;
+                            bestLong = longSide;
+                            bestX = fr.x;
+                            bestY = fr.y;
+                            bestRot = rotTry == 1;
+                        }
+                    }
+                    rotTry += 1;
+                }
+            }
+            j += 1;
+        }
+        if (bestIdx < 0) { return List.New(); }
+        let row = CloneEntry(src);
+        row.extrude = extrude;
+        if (bestRot) {
+            row.rotated = true;
+            row.data = RotateRgba(row.data, row.w, row.h);
+            var tmp = row.w;
+            row.w = row.h;
+            row.h = tmp;
+        }
+        row.x = bestX + extrude;
+        row.y = bestY + extrude;
+        out.Push(row);
+        free = SplitFreeRects(free, bestX, bestY,
+            row.w + 2 * extrude + padding, row.h + 2 * extrude + padding);
+        i += 1;
+    }
+    return out;
+}
+
+fn PackFinalize(placed: List<AtlasEntry>, aliases: List<AtlasEntry>,
+                width: int64, height: int64, padding: int64, extrude: int64,
+                algorithm: string, sortMode: string, trim: bool,
+                allowRotate: bool, pot: bool, square: bool,
+                dedupSaved: int64, dedupBytes: int64) -> AtlasDoc {
+    let sheet: List<int64> = List.New();
+    var p: int64 = 0;
+    let total = width * height * 4;
+    while (p < total) {
+        sheet.Push(0);
+        p += 1;
+    }
+    let sheetBuf = new RgbaBuf { data: sheet };
+    var i: int32 = 0;
+    while (i < placed.Len()) {
+        let row = placed.Get(i);
+        let expanded = ExtrudeRgba(row.data, row.w, row.h, extrude);
+        BlitRgba(sheetBuf, width, height,
+            row.x - extrude, row.y - extrude,
+            expanded, row.w + 2 * extrude, row.h + 2 * extrude);
+        i += 1;
+    }
+    let entries: List<AtlasEntry> = List.New();
+    i = 0;
+    while (i < placed.Len()) {
+        let row = placed.Get(i);
+        entries.Push(CloneEntry(row));
+        var a: int32 = 0;
+        while (a < aliases.Len()) {
+            let alias = aliases.Get(a);
+            if (alias.alias == row.name) {
+                let link = CloneEntry(alias);
+                link.x = row.x;
+                link.y = row.y;
+                link.w = row.w;
+                link.h = row.h;
+                link.rotated = row.rotated;
+                link.page = row.page;
+                link.extrude = extrude;
+                link.data = List.New();
+                entries.Push(link);
+            }
+            a += 1;
+        }
+        i += 1;
+    }
+    let doc = new AtlasDoc {
+        ok: true, error: "", w: width, h: height, padding: padding,
+        format: "blackengine.atlas/1", image: "", entries: entries,
+        sheet: CopyInts(sheetBuf.data), hash: 0,
+        algorithm: algorithm, sort_mode: sortMode, trim: trim,
+        allow_rotate: allowRotate, pot: pot, square: square, extrude: extrude,
+        page: 0, pages: 1, fill_ratio: 0, wasted_pixels: 0,
+        dedup_saved: dedupSaved, dedup_bytes: dedupBytes, dedup: true,
+        animation: false, fps: 0, duration_ticks: 0, loop: false, columns: 0
+    };
+    doc.hash = doc.FrameHash();
+    return UpdateStats(doc);
+}
+
+// Core DC optimizer. `doc` supplies input entries, sort_mode and trim flag;
+// Configure(doc, sortMode, trim) sets those. Identical frames become aliases.
+pub fn PackWith(doc: AtlasDoc, width: int64, padding: int64, algorithm: string,
+                allowRotate: bool, pot: bool, square: bool, extrude: int64) -> AtlasDoc {
+    return PackWithPage(doc, width, 8192, padding, algorithm, allowRotate, pot, square, extrude);
+}
+
+pub fn PackWithPage(doc: AtlasDoc, maxWidth: int64, maxHeight: int64, padding: int64,
+                    algorithm: string, allowRotate: bool, pot: bool, square: bool,
+                    extrude: int64) -> AtlasDoc {
+    if (!ValidatePackInput(doc.entries, padding, extrude)) {
+        return ErrDoc("invalid pack input");
+    }
+    if (maxWidth < 16 || maxWidth > 8192 || maxHeight < 16 || maxHeight > 8192) {
+        return ErrDoc("invalid max sheet dimensions");
+    }
+    var alg = "shelf";
+    if (algorithm == "maxrects-bssf") { alg = "maxrects-bssf"; }
+    let dedup = Dedup(doc.entries, List.New());
+    let aliases: List<AtlasEntry> = List.New();
+    let canonical: List<AtlasEntry> = List.New();
+    var savedCount: int64 = 0;
+    var savedBytes: int64 = 0;
+    var i: int32 = 0;
+    if (doc.dedup) {
+        while (i < dedup.entries.Len()) {
+            let e = dedup.entries.Get(i);
+            if (e.alias != "") { aliases.Push(CloneEntry(e)); }
+            else { canonical.Push(PreparedEntry(e, doc.trim)); }
+            i += 1;
+        }
+        savedCount = dedup.savedCount;
+        savedBytes = dedup.savedBytes;
+    } else {
+        while (i < doc.entries.Len()) {
+            canonical.Push(PreparedEntry(doc.entries.Get(i), doc.trim));
+            i += 1;
+        }
+    }
+    let sorted = SortSprites(canonical, doc.sort_mode);
+    var effMaxW = maxWidth;
+    var effMaxH = maxHeight;
+    if (pot) {
+        effMaxW = NextPot(maxWidth);
+        effMaxH = NextPot(maxHeight);
+    }
+    var side = effMaxW;
+    var attempt: int32 = 0;
+    while (attempt < 10) {
+        var w = side;
+        var hLimit = effMaxH;
+        if (square) {
+            var s = side;
+            if (pot) { s = NextPot(side); }
+            if (s > effMaxW || s > effMaxH) { return ErrDoc("no square sheet fits limits"); }
+            w = s;
+            hLimit = s;
+        }
+        var placed: List<AtlasEntry> = List.New();
+        if (alg == "maxrects-bssf") {
+            placed = MaxRectsLayout(sorted, w, hLimit, padding, allowRotate, extrude);
+        } else {
+            placed = ShelfLayout(sorted, w, hLimit, padding, allowRotate, extrude);
+        }
+        if (placed.Len() == sorted.Len()) {
+            var finalW = w;
+            var finalH: int64 = 0;
+            i = 0;
+            while (i < placed.Len()) {
+                let row = placed.Get(i);
+                let bottom = row.y + row.h + extrude + padding;
+                if (bottom > finalH) { finalH = bottom; }
+                i += 1;
+            }
+            if (finalH < 1) { finalH = 1; }
+            if (pot) {
+                finalW = NextPot(finalW);
+                finalH = NextPot(finalH);
+            }
+            if (square) {
+                var s = finalW;
+                if (finalH > s) { s = finalH; }
+                if (pot) { s = NextPot(s); }
+                if (s > effMaxW || s > effMaxH) { return ErrDoc("square sheet exceeds limit"); }
+                finalW = s;
+                finalH = s;
+            }
+            if (finalW <= effMaxW && finalH <= effMaxH) {
+                return PackFinalize(placed, aliases, finalW, finalH, padding, extrude,
+                    alg, doc.sort_mode, doc.trim, allowRotate, pot, square,
+                    savedCount, savedBytes);
+            }
+        }
+        if (pot || square) { side *= 2; }
+        else { side += 64; }
+        if (side > effMaxW || side > effMaxH) { return ErrDoc("atlas exceeds page limits"); }
+        attempt += 1;
+    }
+    return ErrDoc("atlas could not be packed");
+}
+
+pub fn PackMultiPage(entries: List<AtlasEntry>, maxWidth: int64, maxHeight: int64,
+                     padding: int64, algorithm: string, allowRotate: bool, pot: bool) -> List<AtlasDoc> {
+    return PackMultiPageEx(entries, maxWidth, maxHeight, padding, algorithm,
+        allowRotate, pot, false, 0, "height", false);
+}
+
+fn PackGreedyPages(entries: List<AtlasEntry>, maxWidth: int64, maxHeight: int64,
+                   padding: int64, algorithm: string, allowRotate: bool, pot: bool,
+                   square: bool, extrude: int64, sortMode: string, trim: bool) -> List<AtlasDoc> {
+    let sorted = SortSprites(entries, sortMode);
+    let pages: List<AtlasDoc> = List.New();
+    var start: int32 = 0;
+    while (start < sorted.Len()) {
+        let remaining: List<AtlasEntry> = List.New();
+        var i: int32 = start;
+        while (i < sorted.Len()) {
+            remaining.Push(CloneEntry(sorted.Get(i)));
+            i += 1;
+        }
+        var lo: int32 = 1;
+        var hi: int32 = remaining.Len();
+        var best: AtlasDoc = ErrDoc("page did not fit");
+        while (lo <= hi) {
+            let mid = (lo + hi) / 2;
+            let trial: List<AtlasEntry> = List.New();
+            var k: int32 = 0;
+            while (k < mid) {
+                trial.Push(CloneEntry(remaining.Get(k)));
+                k += 1;
+            }
+            let cfg = new AtlasDoc {
+                ok: true, error: "", w: maxWidth, h: maxHeight, padding: padding,
+                format: "blackengine.atlas/1", image: "", entries: trial,
+                sheet: List.New(), hash: 0, algorithm: algorithm,
+                sort_mode: "none", trim: trim, allow_rotate: allowRotate,
+                pot: pot, square: square, extrude: extrude,
+                page: 0, pages: 1, fill_ratio: 0, wasted_pixels: 0,
+                dedup_saved: 0, dedup_bytes: 0, dedup: true, animation: false,
+                fps: 0, duration_ticks: 0, loop: false, columns: 0
+            };
+            let packed = PackWithPage(cfg, maxWidth, maxHeight, padding,
+                algorithm, allowRotate, pot, square, extrude);
+            if (packed.ok) {
+                best = packed;
+                lo = mid + 1;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if (!best.ok || hi <= 0) { return List.New(); }
+        pages.Push(best);
+        start += hi;
+    }
+    return pages;
+}
+
+pub fn PackMultiPageEx(entries: List<AtlasEntry>, maxWidth: int64, maxHeight: int64,
+                       padding: int64, algorithm: string, allowRotate: bool, pot: bool,
+                       square: bool, extrude: int64, sortMode: string, trim: bool) -> List<AtlasDoc> {
+    if (!ValidatePackInput(entries, padding, extrude)) { return List.New(); }
+    let a = PackGreedyPages(entries, maxWidth, maxHeight, padding, algorithm,
+        allowRotate, pot, square, extrude, sortMode, trim);
+    let b = PackGreedyPages(entries, maxWidth, maxHeight, padding, algorithm,
+        allowRotate, pot, square, extrude, "area", trim);
+    let aLen = a.Len();
+    let bLen = b.Len();
+    var wasteA: int64 = 0;
+    var wasteB: int64 = 0;
+    var i: int32 = 0;
+    while (i < aLen && i < bLen) {
+        wasteA += a.Get(i).wasted_pixels;
+        wasteB += b.Get(i).wasted_pixels;
+        i += 1;
+    }
+    var chosen: List<AtlasDoc> = List.New();
+    if (bLen > 0 && (aLen == 0 || bLen < aLen)) { chosen = b; }
+    else if (aLen > 0 && bLen == 0) { chosen = a; }
+    else if (bLen > 0 && bLen == aLen && wasteB < wasteA) { chosen = b; }
+    else { chosen = a; }
+    if (chosen.Len() == 0) { return List.New(); }
+    let dedup = Dedup(entries, List.New());
+    let out: List<AtlasDoc> = List.New();
+    i = 0;
+    while (i < chosen.Len()) {
+        let pg = chosen.Get(i);
+        pg.page = i as int64;
+        pg.pages = chosen.Len() as int64;
+        pg.dedup_saved = dedup.savedCount;
+        pg.dedup_bytes = dedup.savedBytes;
+        pg.image = "atlas_" + ToString(i) + ".png";
+        out.Push(pg);
+        i += 1;
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Frame animation composition & decomposition (合成 / 拆解).
+// ---------------------------------------------------------------------------
+
+pub fn AtlasRgba(ok: bool, w: int64, h: int64, data: List<int64>) -> VfxRgba {
+    var err = "";
+    if (!ok) { err = "invalid rgba"; }
+    return new VfxRgba { ok: ok, error: err, w: w, h: h, data: CopyInts(data) };
+}
+
+pub fn SheetToVfxRgba(doc: AtlasDoc) -> VfxRgba {
+    if (!doc.ok) { return new VfxRgba { ok: false, error: doc.error, w: 0, h: 0, data: List.New() }; }
+    return new VfxRgba { ok: true, error: "", w: doc.w, h: doc.h, data: CopyInts(doc.sheet) };
+}
+
+// Compose ordered frames into a strip/grid sheet with `blackengine.atlas/1`
+// animation metadata (fps, durationTicks, loop, contiguous frame order).
+pub fn ComposeAnimation(frames: List<FrameRgba>, fps: int64, columns: int64,
+                        padding: int64) -> AtlasDoc {
+    let n = frames.Len();
+    if (n < 1 || n > 512 || fps < 1 || fps > 120 || padding < 0 || padding > 16 ||
+        columns < 0 || columns > 512) {
+        return ErrDoc("invalid animation parameters");
+    }
+    var cells = columns;
+    if (cells == 0) { cells = n; }
+    let rows = (n + cells - 1) / cells;
+    var cellW: int64 = 1;
+    var cellH: int64 = 1;
+    var i: int32 = 0;
+    while (i < n) {
+        let f = frames.Get(i);
+        if (f.w < 1 || f.h < 1 || f.w > 512 || f.h > 512 ||
+            f.data.Len() != (f.w * f.h * 4)) {
+            return ErrDoc("invalid animation frame " + ToString(i));
+        }
+        if (f.w > cellW) { cellW = f.w; }
+        if (f.h > cellH) { cellH = f.h; }
+        i += 1;
+    }
+    let sheetW = cells * cellW + (cells + 1) * padding;
+    let sheetH = rows * cellH + (rows + 1) * padding;
+    if (sheetW > 8192 || sheetH > 8192) { return ErrDoc("animation sheet too large"); }
+    let sheet: List<int64> = List.New();
+    var p: int64 = 0;
+    let total = sheetW * sheetH * 4;
+    while (p < total) {
+        sheet.Push(0);
+        p += 1;
+    }
+    let buf = new RgbaBuf { data: sheet };
+    let out: List<AtlasEntry> = List.New();
+    i = 0;
+    while (i < n) {
+        let f = frames.Get(i);
+        let t = Trim(f.data, f.w, f.h);
+        let x = padding + ((i as int64) % cells) * (cellW + padding);
+        let y = padding + ((i as int64) / cells) * (cellH + padding);
+        BlitRgba(buf, sheetW, sheetH, x, y, t.data, t.w, t.h);
+        var name = f.name;
+        if (name == "") {
+            var suffix = ToString(i);
+            if (i < 10) { suffix = "0" + suffix; }
+            name = "frame_" + suffix;
+        }
+        out.Push(new AtlasEntry {
+            name: name, x: x, y: y, w: t.w, h: t.h,
+            frames: n as int64, fps: fps, pivot_x: f.w / 2, pivot_y: f.h / 2,
+            tags: "animation,frame", src_x: t.x, src_y: t.y,
+            src_w: f.w, src_h: f.h, data: CopyInts(t.data),
+            rotated: false, trimmed: true, alias: "", page: 0,
+            order: i as int64, extrude: 0
+        });
+        i += 1;
+    }
+    var ticks = (60 * (n as int64) + fps / 2) / fps;
+    if (ticks < 1) { ticks = 1; }
+    let doc = new AtlasDoc {
+        ok: true, error: "", w: sheetW, h: sheetH, padding: padding,
+        format: "blackengine.atlas/1", image: "animation.png",
+        entries: out, sheet: CopyInts(buf.data), hash: 0,
+        algorithm: "shelf", sort_mode: "order", trim: true,
+        allow_rotate: false, pot: false, square: false, extrude: 0,
+        page: 0, pages: 1, fill_ratio: 0, wasted_pixels: 0,
+        dedup_saved: 0, dedup_bytes: 0, dedup: false, animation: true,
+        fps: fps, duration_ticks: ticks, loop: true, columns: cells
+    };
+    doc.hash = doc.FrameHash();
+    return UpdateStats(doc);
+}
+
+pub fn AnimationMeta(doc: AtlasDoc, imageName: string) -> string {
+    return EncodeJson(doc, imageName);
+}
+
+fn ExtractFramePixels(sheet: List<int64>, sw: int64, sh: int64,
+                      e: AtlasEntry) -> List<int64> {
+    if (e.w < 1 || e.h < 1 || e.src_w < 1 || e.src_h < 1 ||
+        e.x < 0 || e.y < 0 || e.x + e.w > sw || e.y + e.h > sh ||
+        e.src_x < 0 || e.src_y < 0) {
+        return List.New();
+    }
+    let trimmed: List<int64> = List.New();
+    var y: int64 = 0;
+    while (y < e.h) {
+        var x: int64 = 0;
+        while (x < e.w) {
+            let si = (((e.y + y) * sw + (e.x + x)) * 4) as int32;
+            trimmed.Push(sheet.Get(si));
+            trimmed.Push(sheet.Get(si + 1));
+            trimmed.Push(sheet.Get(si + 2));
+            trimmed.Push(sheet.Get(si + 3));
+            x += 1;
+        }
+        y += 1;
+    }
+    var flat = CopyInts(trimmed);
+    var fw = e.w;
+    var fh = e.h;
+    if (e.rotated) {
+        flat = UnrotateRgba(trimmed, e.w, e.h);
+        fw = e.h;
+        fh = e.w;
+    }
+    let out: List<int64> = List.New();
+    var p: int64 = 0;
+    while (p < (e.src_w * e.src_h * 4)) {
+        out.Push(0);
+        p += 1;
+    }
+    let buf = new RgbaBuf { data: out };
+    y = 0;
+    while (y < fh) {
+        if (e.src_y + y >= 0 && e.src_y + y < e.src_h) {
+            var x: int64 = 0;
+            while (x < fw) {
+                if (e.src_x + x >= 0 && e.src_x + x < e.src_w) {
+                    let si = ((y * fw + x) * 4) as int32;
+                    let di = (((e.src_y + y) * e.src_w + (e.src_x + x)) * 4) as int32;
+                    buf.Set(di, flat.Get(si));
+                    buf.Set(di + 1, flat.Get(si + 1));
+                    buf.Set(di + 2, flat.Get(si + 2));
+                    buf.Set(di + 3, flat.Get(si + 3));
+                }
+                x += 1;
+            }
+        }
+        y += 1;
+    }
+    return CopyInts(buf.data);
+}
+
+fn FindEntry(doc: AtlasDoc, name: string) -> AtlasEntry {
+    var i: int32 = 0;
+    while (i < doc.entries.Len()) {
+        if (doc.entries.Get(i).name == name) { return CloneEntry(doc.entries.Get(i)); }
+        i += 1;
+    }
+    return new AtlasEntry {
+        name: "", x: 0, y: 0, w: 0, h: 0, frames: 0, fps: 0,
+        pivot_x: 0, pivot_y: 0, tags: "", src_x: 0, src_y: 0,
+        src_w: 0, src_h: 0, data: List.New(), rotated: false,
+        trimmed: false, alias: "", page: 0, order: -1, extrude: 0
+    };
+}
+
+// Extract one source-space RGBA frame from a decoded atlas sheet, restoring
+// trim offset and 90-degree rotation (inverse of PackWith / ComposeAnimation).
+pub fn UnpackFrame(atlasMeta: string, sheetRgba: List<int64>, frameName: string) -> FrameRgba {
+    let empty = new FrameRgba { name: "", w: 0, h: 0, data: List.New() };
+    let doc = Decode(atlasMeta);
+    if (!doc.ok || sheetRgba.Len() != (doc.w * doc.h * 4)) { return empty; }
+    var e = FindEntry(doc, frameName);
+    if (e.name == "") { return empty; }
+    if (e.alias != "") { e = FindEntry(doc, e.alias); }
+    if (e.name == "") { return empty; }
+    let data = ExtractFramePixels(sheetRgba, doc.w, doc.h, e);
+    return new FrameRgba { name: frameName, w: e.src_w, h: e.src_h, data: data };
+}
+
+pub fn SliceAnimation(sheet: VfxRgba, metaJson: string) -> AtlasAnimResult {
+    let fail = new AtlasAnimResult {
+        ok: false, error: "invalid animation sheet or metadata",
+        frames: List.New(), fps: 0, durationTicks: 0, loop: false
+    };
+    let doc = Decode(metaJson);
+    if (!doc.ok || !sheet.ok || sheet.w != doc.w || sheet.h != doc.h ||
+        sheet.data.Len() != (doc.w * doc.h * 4)) {
+        return fail;
+    }
+    let ordered = SortSprites(doc.entries, "order");
+    let frames: List<FrameRgba> = List.New();
+    var i: int32 = 0;
+    while (i < ordered.Len()) {
+        var e = CloneEntry(ordered.Get(i));
+        if (e.alias != "") { e = FindEntry(doc, e.alias); }
+        let data = ExtractFramePixels(sheet.data, doc.w, doc.h, e);
+        if (data.Len() != (e.src_w * e.src_h * 4)) { return fail; }
+        frames.Push(new FrameRgba { name: ordered.Get(i).name, w: e.src_w, h: e.src_h, data: data });
+        i += 1;
+    }
+    return new AtlasAnimResult {
+        ok: true, error: "", frames: frames,
+        fps: doc.fps, durationTicks: doc.duration_ticks, loop: doc.loop
+    };
+}
+
+pub fn MultiPageStats(pages: List<AtlasDoc>) -> AtlasStats {
+    var totalPixels: int64 = 0;
+    var usedPixels: int64 = 0;
+    var dedupSaved: int64 = 0;
+    var dedupBytes: int64 = 0;
+    var i: int32 = 0;
+    while (i < pages.Len()) {
+        let pg = pages.Get(i);
+        totalPixels += pg.w * pg.h;
+        usedPixels += pg.w * pg.h - pg.wasted_pixels;
+        dedupSaved = pg.dedup_saved;
+        dedupBytes = pg.dedup_bytes;
+        i += 1;
+    }
+    var ratio: int64 = 0;
+    if (totalPixels > 0) { ratio = usedPixels * 10000 / totalPixels; }
+    return new AtlasStats {
+        ok: pages.Len() > 0, pages: pages.Len() as int64,
+        fillRatio: ratio, wastedPixels: totalPixels - usedPixels,
+        totalPixels: totalPixels, usedPixels: usedPixels,
+        dedupSaved: dedupSaved, dedupBytes: dedupBytes
+    };
+}

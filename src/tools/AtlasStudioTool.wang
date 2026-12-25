@@ -1,0 +1,696 @@
+// BlackEngine — Atlas Studio headless CLI (editor-only, AI group).
+// Pure Wang. Bakes built-in editor-only sample atlases/palettes, packs static
+// DC-optimized atlases (shelf / maxrects-bssf, dedup aliases, multi-page,
+// POT/square, rotation, extrude), composes/slices frame animations and exports
+// `blackengine.atlas/1` plus TexturePacker JSON (Hash/Array) metadata.
+// Built-in samples are editor-only and never enter runtime player builds.
+import os;
+import "../core/Image.wang" as image;
+import "../core/Png.wang" as png;
+import "../core/PngDecode.wang" as pngdec;
+import "../editor/AtlasStudio.wang" as studio;
+@Version("1")
+
+fn BoolStr(v: bool) -> string {
+    if (v) { return "true"; }
+    return "false";
+}
+
+fn Report(ok: bool, fields: string) {
+    var prefix = r#"{"ok":false,"#;
+    if (ok) { prefix = r#"{"ok":true,"#; }
+    Io.Println(prefix + fields + r#"}"#);
+}
+
+fn Fail(reason: string) {
+    Report(false, r#""error":"# + "\"" + reason + "\"");
+}
+
+fn PutStr(o: json, key: string, value: string) {
+    Json.Put(o, key, Json.FromString(value));
+}
+
+fn PutNum(o: json, key: string, value: int64) {
+    Json.Put(o, key, Json.FromI64(value));
+}
+
+fn StringArray(tags: string) -> json {
+    let arr = Json.Array();
+    let parts = tags.Split(",");
+    var i: int32 = 0;
+    while (i < parts.Len()) {
+        let t = parts.Get(i);
+        if (t.Len() > 0) { Json.Push(arr, Json.FromString(t)); }
+        i += 1;
+    }
+    return arr;
+}
+
+// Refuse runtime project assets/ and workspace escapes.
+fn ForbiddenPath(path: string) -> bool {
+    if (path.Contains("..") || path.StartsWith("/") || path.Contains("\\")) { return true; }
+    let parts = path.Split("/");
+    var i: int32 = 0;
+    while (i < parts.Len()) {
+        if (parts.Get(i).ToLower() == "assets") { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn SafeOut(path: string) -> bool {
+    return path.Len() > 0 && !ForbiddenPath(path);
+}
+
+fn ReadText(path: string) -> string {
+    let stat = Sys.FsStat(path, false);
+    if (!Json.AsBool(Json.Get(stat, "ok"))) { return ""; }
+    let info = Json.Get(stat, "value");
+    if (!Json.AsBool(Json.Get(info, "is_file")) || Json.AsBool(Json.Get(info, "is_symlink"))) {
+        return "";
+    }
+    if (Json.AsI64(Json.Get(info, "size")) > 16777216) { return ""; }
+    let got = Sys.FsReadText(path);
+    if (!Json.AsBool(Json.Get(got, "ok"))) { return ""; }
+    return Json.AsString(Json.Get(got, "value"));
+}
+
+fn ToBytes(values: List<int64>) -> bytes {
+    let out = Bytes.New(values.Len());
+    var i: int32 = 0;
+    while (i < values.Len()) {
+        out[i] = values.Get(i) as int32;
+        i += 1;
+    }
+    return out;
+}
+
+fn WritePngRgba(path: string, w: int64, h: int64, rgba: List<int64>) -> bool {
+    let encoded = png.EncodeRgbaCompressed(w, h, rgba);
+    return Json.AsBool(Json.Get(Sys.FsWriteByteBuf(path, ToBytes(encoded)), "ok"));
+}
+
+fn WriteJson(path: string, text: string) -> bool {
+    return Json.AsBool(Json.Get(Sys.FsWriteTextAtomic(path, text), "ok"));
+}
+
+fn Mkdir(path: string) -> bool {
+    return Json.AsBool(Json.Get(Sys.FsMkdirAll(path), "ok"));
+}
+
+fn ReadRgbaPng(path: string) -> studio.VfxRgba {
+    let stat = Sys.FsStat(path, false);
+    if (!Json.AsBool(Json.Get(stat, "ok"))) {
+        return new studio.VfxRgba { ok: false, error: "missing png", w: 0, h: 0, data: List.New() };
+    }
+    let info = Json.Get(stat, "value");
+    if (!Json.AsBool(Json.Get(info, "is_file")) || Json.AsI64(Json.Get(info, "size")) > 67108864) {
+        return new studio.VfxRgba { ok: false, error: "invalid png file", w: 0, h: 0, data: List.New() };
+    }
+    let raw = Sys.FsReadByteBuf(path);
+    let img = pngdec.Decode(raw, 4194304);
+    if (!img.ok) {
+        return new studio.VfxRgba { ok: false, error: img.error, w: 0, h: 0, data: List.New() };
+    }
+    let data: List<int64> = List.New();
+    var i: int32 = 0;
+    while (i < img.data.Len()) {
+        data.Push(img.data[i] as int64);
+        i += 1;
+    }
+    return studio.AtlasRgba(true, img.width as int64, img.height as int64, data);
+}
+
+fn FindSample(name: string) -> studio.AtlasSample {
+    let samples = studio.BuiltinSamples();
+    var i: int32 = 0;
+    while (i < samples.Len()) {
+        if (samples.Get(i).name == name) { return samples.Get(i); }
+        i += 1;
+    }
+    return new studio.AtlasSample {
+        name: "", category: "", w: 0, h: 0, frames: 0, fps: 0,
+        pivot_x: 0, pivot_y: 0, tags: "", palette: "", shape: 0, seed: 0,
+        data: List.New()
+    };
+}
+
+fn GeneratedRgba(w: int64, h: int64, seed: int64) -> List<int64> {
+    let data: List<int64> = List.New();
+    var y: int64 = 0;
+    while (y < h) {
+        var x: int64 = 0;
+        while (x < w) {
+            let v = (x * 37 + y * 91 + seed * 53) % 256;
+            data.Push((v + seed * 7) % 256);
+            data.Push((v * 2 + 40) % 256);
+            data.Push((v * 3 + 80) % 256);
+            if (x > 1 && x < w - 2 && y > 1 && y < h - 2) { data.Push(255); }
+            else { data.Push(0); }
+            x += 1;
+        }
+        y += 1;
+    }
+    return data;
+}
+
+fn OptNum(o: json, key: string, fallback: int64) -> int64 {
+    let t = Json.Type(Json.Get(o, key));
+    if (t != "int" && t != "float") { return fallback; }
+    return Json.AsI64(Json.Get(o, key));
+}
+
+fn OptStr(o: json, key: string, fallback: string) -> string {
+    if (Json.Type(Json.Get(o, key)) != "string") { return fallback; }
+    return Json.AsString(Json.Get(o, key));
+}
+
+fn TagsFromJson(o: json) -> string {
+    let t = Json.Type(Json.Get(o, "tags"));
+    if (t == "string") { return Json.AsString(Json.Get(o, "tags")); }
+    if (t == "array") {
+        let arr = Json.Get(o, "tags");
+        var out = "";
+        var i: int32 = 0;
+        while (i < arr.Len()) {
+            if (i > 0) { out += ","; }
+            out += Json.AsString(Json.Get(arr, "[" + ToString(i) + "]"));
+            i += 1;
+        }
+        return out;
+    }
+    return "";
+}
+
+fn EntryFromRow(row: json, index: int32) -> studio.AtlasEntry {
+    var name = OptStr(row, "name", "sprite_" + ToString(index));
+    var w = OptNum(row, "w", 32);
+    var h = OptNum(row, "h", 32);
+    var data: List<int64> = List.New();
+    var frames = OptNum(row, "frames", 1);
+    var fps = OptNum(row, "fps", 0);
+    var tags = TagsFromJson(row);
+    let file = OptStr(row, "file", "");
+    let sampleName = OptStr(row, "sample", "");
+    if (file != "") {
+        let img = ReadRgbaPng(file);
+        if (!img.ok) {
+            return new studio.AtlasEntry {
+                name: "", x: 0, y: 0, w: 0, h: 0, frames: 0, fps: 0,
+                pivot_x: 0, pivot_y: 0, tags: "", src_x: 0, src_y: 0,
+                src_w: 0, src_h: 0, data: List.New(), rotated: false,
+                trimmed: false, alias: "", page: 0, order: -1, extrude: 0
+            };
+        }
+        w = img.w;
+        h = img.h;
+        data = img.data;
+    } else {
+        var sample = FindSample("");
+        if (sampleName != "") { sample = FindSample(sampleName); }
+        else { sample = FindSample(name); }
+        if (sample.name != "") {
+            w = sample.w;
+            h = sample.h;
+            frames = sample.frames;
+            fps = sample.fps;
+            tags = sample.tags;
+            data = sample.data;
+        } else {
+            data = GeneratedRgba(w, h, 100 + (index as int64) * 17);
+        }
+    }
+    return new studio.AtlasEntry {
+        name: name, x: 0, y: 0, w: w, h: h,
+        frames: frames, fps: fps,
+        pivot_x: OptNum(row, "pivot_x", w / 2),
+        pivot_y: OptNum(row, "pivot_y", h / 2),
+        tags: tags, src_x: 0, src_y: 0, src_w: w, src_h: h,
+        data: data, rotated: false, trimmed: false,
+        alias: "", page: 0, order: -1, extrude: 0
+    };
+}
+
+fn InputRows(path: string, arrayKey: string) -> json {
+    let raw = ReadText(path);
+    if (raw == "") { return Json.Array(); }
+    let o = Json.Parse(raw);
+    if (Json.Type(o) != "object") { return Json.Array(); }
+    let fmt = OptStr(o, "format", "");
+    if (fmt != "blackengine.atlas-input/1" && fmt != "blackengine.atlas-anim-input/1") {
+        return Json.Array();
+    }
+    return Json.Get(o, arrayKey);
+}
+
+fn InputEntries(path: string) -> List<studio.AtlasEntry> {
+    let arr = InputRows(path, "sprites");
+    let out: List<studio.AtlasEntry> = List.New();
+    var i: int32 = 0;
+    while (i < arr.Len()) {
+        out.Push(EntryFromRow(Json.Get(arr, "[" + ToString(i) + "]"), i));
+        i += 1;
+    }
+    return out;
+}
+
+fn BoolArg(args: List<string>, idx: int32, fallback: bool) -> bool {
+    if (idx >= args.Len()) { return fallback; }
+    let s = args.Get(idx).ToLower();
+    if (s == "0" || s == "false" || s == "no") { return false; }
+    if (s == "1" || s == "true" || s == "yes") { return true; }
+    return fallback;
+}
+
+fn NumArg(args: List<string>, idx: int32, fallback: int64) -> int64 {
+    if (idx >= args.Len()) { return fallback; }
+    let v = args.Get(idx).ToI64();
+    if (v <= 0) { return fallback; }
+    return v;
+}
+
+fn NumArgAllowZero(args: List<string>, idx: int32, fallback: int64) -> int64 {
+    if (idx >= args.Len()) { return fallback; }
+    return args.Get(idx).ToI64();
+}
+
+fn StrArg(args: List<string>, idx: int32, fallback: string) -> string {
+    if (idx >= args.Len()) { return fallback; }
+    return args.Get(idx);
+}
+
+fn Bake(outDir: string) -> bool {
+    if (!outDir.StartsWith("editor/") || ForbiddenPath(outDir)) {
+        Fail("bake output must stay under editor/ (editor-only assets)");
+        return false;
+    }
+    if (!Mkdir(outDir + "/sheets") || !Mkdir(outDir + "/palettes")) {
+        Fail("cannot create bake directories");
+        return false;
+    }
+    let samples = studio.BuiltinSamples();
+    let pals = studio.BuiltinPalettes();
+    let cats = studio.Categories();
+    let catalog = Json.Object();
+    PutStr(catalog, "format", "blackengine.atlas-catalog/1");
+    Json.Put(catalog, "editorOnly", Json.FromBool(true));
+    PutStr(catalog, "packaging", "editor-only-never-runtime");
+    PutNum(catalog, "count", samples.Len() as int64);
+    var totalFrames: int64 = 0;
+    var c: int32 = 0;
+    while (c < samples.Len()) {
+        totalFrames += samples.Get(c).frames;
+        c += 1;
+    }
+    PutNum(catalog, "frameCount", totalFrames);
+    let paletteArr = Json.Array();
+    c = 0;
+    while (c < pals.Len()) {
+        let p = pals.Get(c);
+        let row = studio.PaletteJson(p);
+        let swatch = studio.PaletteSwatch(p);
+        let rel = "palettes/" + p.name + ".png";
+        if (!WritePngRgba(outDir + "/" + rel, 96, 8, swatch)) {
+            Fail("palette write failed: " + p.name);
+            return false;
+        }
+        PutStr(row, "file", rel);
+        Json.Push(paletteArr, row);
+        c += 1;
+    }
+    Json.Put(catalog, "palettes", paletteArr);
+    let catArr = Json.Array();
+    let sampleArr = Json.Array();
+    c = 0;
+    while (c < cats.Len()) {
+        let catName = cats.Get(c);
+        let frameEntries: List<studio.AtlasEntry> = List.New();
+        var sampleCount: int64 = 0;
+        var i: int32 = 0;
+        while (i < samples.Len()) {
+            let s = samples.Get(i);
+            if (s.category == catName) {
+                sampleCount += 1;
+                let fs = studio.SampleFrameEntries(s);
+                var k: int32 = 0;
+                while (k < fs.Len()) {
+                    frameEntries.Push(fs.Get(k));
+                    k += 1;
+                }
+            }
+            i += 1;
+        }
+        let doc = studio.Pack(frameEntries, 512, 2);
+        if (!doc.ok) { Fail("bake pack failed: " + catName); return false; }
+        let pngRel = "sheets/" + catName + ".png";
+        let jsonRel = "sheets/" + catName + ".json";
+        if (!WritePngRgba(outDir + "/" + pngRel, doc.w, doc.h, doc.sheet) ||
+            !WriteJson(outDir + "/" + jsonRel, studio.EncodeJson(doc, catName + ".png"))) {
+            Fail("bake sheet write failed: " + catName);
+            return false;
+        }
+        let crow = Json.Object();
+        PutStr(crow, "name", catName);
+        PutNum(crow, "samples", sampleCount);
+        PutNum(crow, "frames", doc.entries.Len() as int64);
+        PutNum(crow, "w", doc.w);
+        PutNum(crow, "h", doc.h);
+        PutNum(crow, "hash", doc.hash);
+        PutStr(crow, "sheet", pngRel);
+        PutStr(crow, "atlas", jsonRel);
+        Json.Push(catArr, crow);
+        c += 1;
+    }
+    Json.Put(catalog, "categories", catArr);
+    c = 0;
+    while (c < samples.Len()) {
+        let s = samples.Get(c);
+        let row = Json.Object();
+        PutStr(row, "name", s.name);
+        PutStr(row, "category", s.category);
+        PutStr(row, "palette", s.palette);
+        PutNum(row, "w", s.w);
+        PutNum(row, "h", s.h);
+        PutNum(row, "frames", s.frames);
+        PutNum(row, "fps", s.fps);
+        PutNum(row, "pivot_x", s.pivot_x);
+        PutNum(row, "pivot_y", s.pivot_y);
+        PutNum(row, "hash", studio.SampleHash(s));
+        Json.Put(row, "tags", StringArray(s.tags));
+        Json.Push(sampleArr, row);
+        c += 1;
+    }
+    Json.Put(catalog, "samples", sampleArr);
+    let text = Json.Stringify(catalog);
+    if (!WriteJson(outDir + "/catalog.json", text)) { Fail("catalog write failed"); return false; }
+    let note = "# Built-in editor-only Atlas Studio assets\n\n" +
+        "Pure editor authoring samples, palettes and atlases. NEVER packaged into runtime player builds.\n" +
+        "Format: blackengine.atlas/1. Generated deterministically by tools/atlas-studio.ps1 -Action bake.\n";
+    WriteJson(outDir + "/README.md", note);
+    Report(true, r#""dir":"# + "\"" + outDir + "\"" +
+        r#","samples":"# + ToString(samples.Len()) +
+        r#","frames":"# + ToString(totalFrames) +
+        r#","palettes":"# + ToString(pals.Len()) +
+        r#","sheets":"# + ToString(cats.Len()) +
+        r#","files":"# + ToString(2 + cats.Len() * 2 + pals.Len()));
+    return true;
+}
+
+fn main() {
+    let args = os.args();
+    if (args.Len() < 1) { Fail("expected command"); return; }
+    let cmd = args.Get(0);
+    if (cmd == "catalog") {
+        var frames: int64 = 0;
+        let s = studio.BuiltinSamples();
+        var i: int32 = 0;
+        while (i < s.Len()) { frames += s.Get(i).frames; i += 1; }
+        Report(true, r#""format":"blackengine.atlas-catalog/1","editorOnly":true,"group":"AI","count":"# +
+            ToString(s.Len()) + r#","frames":"# + ToString(frames) +
+            r#","palettes":"# + ToString(studio.BuiltinPalettes().Len()) +
+            r#","categories":"# + ToString(studio.Categories().Len()) +
+            r#","algorithms":["shelf","maxrects-bssf"]"#);
+        return;
+    }
+    if (cmd == "bake") {
+        if (args.Len() < 2 || !Bake(args.Get(1))) { return; }
+        return;
+    }
+    if (cmd == "pack") {
+        if (args.Len() < 3) { Fail("pack JSON_IN OUT_DIR [WIDTH] [PADDING]"); return; }
+        let inp = args.Get(1);
+        let out = args.Get(2);
+        if (!SafeOut(out)) { Fail("unsafe output path"); return; }
+        let width = NumArg(args, 3, 512);
+        let padding = NumArgAllowZero(args, 4, 2);
+        let entries = InputEntries(inp);
+        let doc = studio.Pack(entries, width, padding);
+        if (!doc.ok) { Fail(doc.error); return; }
+        if (!Mkdir(out) || !WritePngRgba(out + "/atlas.png", doc.w, doc.h, doc.sheet) ||
+            !WriteJson(out + "/atlas.json", studio.EncodeJson(doc, "atlas.png"))) {
+            Fail("pack write failed"); return;
+        }
+        Report(true, r#""w":"# + ToString(doc.w) + r#","h":"# + ToString(doc.h) +
+            r#","count":"# + ToString(doc.entries.Len()) +
+            r#","fillRatio":"# + ToString(doc.fill_ratio) +
+            r#","wastedPixels":"# + ToString(doc.wasted_pixels) +
+            r#","hash":"# + ToString(doc.hash) + r#","algorithm":"shelf","pages":1"#);
+        return;
+    }
+    if (cmd == "validate") {
+        if (args.Len() < 2) { Fail("validate ATLAS.json"); return; }
+        let text = ReadText(args.Get(1));
+        if (text == "") { Fail("cannot read atlas json"); return; }
+        let v = studio.Validate(text);
+        if (!v.ok) { Fail(v.error); return; }
+        let doc = studio.Decode(text);
+        Report(true, r#""w":"# + ToString(v.w) + r#","h":"# + ToString(v.h) +
+            r#","padding":"# + ToString(v.padding) +
+            r#","extrude":"# + ToString(doc.extrude) +
+            r#","count":"# + ToString(v.count) +
+            r#","hash":"# + ToString(v.hash) +
+            r#","algorithm":"# + "\"" + doc.algorithm + "\"" +
+            r#","dedupSaved":"# + ToString(doc.dedup_saved) +
+            r#","pages":"# + ToString(doc.pages) +
+            r#","animation":"# + BoolStr(doc.animation));
+        return;
+    }
+    if (cmd == "preview") {
+        if (args.Len() < 4) { Fail("preview ATLAS.json ATLAS.png OUT.png [SCALE]"); return; }
+        let text = ReadText(args.Get(1));
+        let doc = studio.Decode(text);
+        let sheet = ReadRgbaPng(args.Get(2));
+        if (!doc.ok || !sheet.ok || sheet.w != doc.w || sheet.h != doc.h) {
+            Fail("preview atlas mismatch"); return;
+        }
+        doc.sheet = sheet.data;
+        let scale = NumArg(args, 4, 2);
+        let img = image.ImageNew(doc.w * scale + 16, doc.h * scale + 16);
+        image.Clear(img, 18, 20, 26);
+        doc.DrawPreview(img, 8, 8, scale);
+        let out: List<int64> = List.New();
+        var y: int64 = 0;
+        while (y < img.h) {
+            var x: int64 = 0;
+            while (x < img.w) {
+                let c = image.GetPixel(img, x, y);
+                out.Push((c / 65536) % 256);
+                out.Push((c / 256) % 256);
+                out.Push(c % 256);
+                out.Push(255);
+                x += 1;
+            }
+            y += 1;
+        }
+        if (!WritePngRgba(args.Get(3), img.w, img.h, out)) { Fail("preview write failed"); return; }
+        Report(true, r#""w":"# + ToString(img.w) + r#","h":"# + ToString(img.h) +
+            r#","scale":"# + ToString(scale) +
+            r#","hash":"# + ToString(image.FrameHash(img)));
+        return;
+    }
+    if (cmd == "optimize") {
+        if (args.Len() < 3) {
+            Fail("optimize JSON_IN OUT_DIR [MAX_W] [MAX_H] [ALG] [SORT] [ROT] [POT] [SQ] [EXTRUDE] [TRIM] [DEDUP] [MULTI]");
+            return;
+        }
+        let inp = args.Get(1);
+        let out = args.Get(2);
+        if (!SafeOut(out)) { Fail("unsafe output path"); return; }
+        let maxW = NumArg(args, 3, 512);
+        let maxH = NumArg(args, 4, 512);
+        let alg = StrArg(args, 5, "maxrects-bssf");
+        let sortMode = StrArg(args, 6, "height");
+        let rot = BoolArg(args, 7, true);
+        let pot = BoolArg(args, 8, false);
+        let square = BoolArg(args, 9, false);
+        let extrude = NumArgAllowZero(args, 10, 0);
+        let trim = BoolArg(args, 11, true);
+        let dedup = BoolArg(args, 12, true);
+        let multi = BoolArg(args, 13, false);
+        let entries = InputEntries(inp);
+        if (entries.Len() < 1) { Fail("no sprites in input"); return; }
+        var pages: List<studio.AtlasDoc> = List.New();
+        if (multi) {
+            pages = studio.PackMultiPageEx(entries, maxW, maxH, 2, alg, rot, pot,
+                square, extrude, sortMode, trim);
+        } else {
+            let cfg = studio.Configure(new studio.AtlasDoc {
+                ok: true, error: "", w: maxW, h: maxH, padding: 2,
+                format: "blackengine.atlas/1", image: "", entries: entries,
+                sheet: List.New(), hash: 0, algorithm: alg, sort_mode: sortMode,
+                trim: trim, allow_rotate: rot, pot: pot, square: square,
+                extrude: extrude, page: 0, pages: 1, fill_ratio: 0,
+                wasted_pixels: 0, dedup_saved: 0, dedup_bytes: 0, dedup: dedup,
+                animation: false, fps: 0, duration_ticks: 0, loop: false, columns: 0
+            }, sortMode, trim);
+            let single = studio.PackWithPage(cfg, maxW, maxH, 2, alg, rot, pot, square, extrude);
+            if (single.ok) { pages.Push(single); }
+        }
+        if (pages.Len() < 1) { Fail("optimize failed to pack"); return; }
+        if (!Mkdir(out)) { Fail("cannot create output directory"); return; }
+        var files: int64 = 0;
+        var i: int32 = 0;
+        while (i < pages.Len()) {
+            let pg = pages.Get(i);
+            let suffix = if_multi(i, pages.Len());
+            let pngRel = "atlas" + suffix + ".png";
+            let jsonRel = "atlas" + suffix + ".json";
+            if (!WritePngRgba(out + "/" + pngRel, pg.w, pg.h, pg.sheet) ||
+                !WriteJson(out + "/" + jsonRel, studio.EncodeJson(pg, pngRel))) {
+                Fail("optimize write failed"); return;
+            }
+            files += 2;
+            i += 1;
+        }
+        let stats = studio.MultiPageStats(pages);
+        if (pages.Len() > 1) {
+            let manifest = Json.Object();
+            PutNum(manifest, "pages", stats.pages);
+            PutNum(manifest, "fillRatio", stats.fillRatio);
+            PutNum(manifest, "wastedPixels", stats.wastedPixels);
+            PutNum(manifest, "dedupSaved", stats.dedupSaved);
+            PutNum(manifest, "dedupBytes", stats.dedupBytes);
+            let list = Json.Array();
+            i = 0;
+            while (i < pages.Len()) {
+                let pg = pages.Get(i);
+                let row = Json.Object();
+                PutNum(row, "page", pg.page);
+                PutNum(row, "w", pg.w);
+                PutNum(row, "h", pg.h);
+                PutNum(row, "hash", pg.hash);
+                PutNum(row, "fillRatio", pg.fill_ratio);
+                PutStr(row, "image", "atlas_" + ToString(i) + ".png");
+                PutStr(row, "atlas", "atlas_" + ToString(i) + ".json");
+                Json.Push(list, row);
+                i += 1;
+            }
+            Json.Put(manifest, "atlases", list);
+            if (!WriteJson(out + "/manifest.json", Json.Stringify(manifest))) {
+                Fail("manifest write failed"); return;
+            }
+            files += 1;
+        }
+        Report(true, r#""pages":"# + ToString(stats.pages) +
+            r#","fillRatio":"# + ToString(stats.fillRatio) +
+            r#","wastedPixels":"# + ToString(stats.wastedPixels) +
+            r#","dedupSaved":"# + ToString(stats.dedupSaved) +
+            r#","dedupBytes":"# + ToString(stats.dedupBytes) +
+            r#","algorithm":"# + "\"" + alg + "\"" +
+            r#","sort":"# + "\"" + sortMode + "\"" +
+            r#","allowRotate":"# + BoolStr(rot) +
+            r#","pot":"# + BoolStr(pot) +
+            r#","square":"# + BoolStr(square) +
+            r#","extrude":"# + ToString(extrude) +
+            r#","trim":"# + BoolStr(trim) +
+            r#","dedup":"# + BoolStr(dedup) +
+            r#","hash":"# + ToString(pages.Get(0).hash) +
+            r#","files":"# + ToString(files));
+        return;
+    }
+    if (cmd == "compose-anim") {
+        if (args.Len() < 3) { Fail("compose-anim JSON_IN OUT_DIR [FPS] [COLUMNS] [PADDING]"); return; }
+        let inp = args.Get(1);
+        let out = args.Get(2);
+        if (!SafeOut(out)) { Fail("unsafe output path"); return; }
+        let raw = ReadText(inp);
+        if (raw == "") { Fail("cannot read animation input"); return; }
+        let root = Json.Parse(raw);
+        let fps = OptNum(root, "fps", 12);
+        let columns = NumArgAllowZero(args, 3, OptNum(root, "columns", 0));
+        let padding = NumArgAllowZero(args, 4, OptNum(root, "padding", 2));
+        let arr = InputRows(inp, "frames");
+        let frames: List<studio.FrameRgba> = List.New();
+        var i: int32 = 0;
+        while (i < arr.Len()) {
+            let e = EntryFromRow(Json.Get(arr, "[" + ToString(i) + "]"), i);
+            frames.Push(new studio.FrameRgba { name: e.name, w: e.w, h: e.h, data: e.data });
+            i += 1;
+        }
+        let doc = studio.ComposeAnimation(frames, fps, columns, padding);
+        if (!doc.ok) { Fail(doc.error); return; }
+        if (!Mkdir(out) || !WritePngRgba(out + "/anim.png", doc.w, doc.h, doc.sheet) ||
+            !WriteJson(out + "/anim.json", studio.AnimationMeta(doc, "anim.png"))) {
+            Fail("compose-anim write failed"); return;
+        }
+        Report(true, r#""frames":"# + ToString(doc.entries.Len()) +
+            r#","fps":"# + ToString(doc.fps) +
+            r#","durationTicks":"# + ToString(doc.duration_ticks) +
+            r#","loop":"# + BoolStr(doc.loop) +
+            r#","columns":"# + ToString(doc.columns) +
+            r#","w":"# + ToString(doc.w) + r#","h":"# + ToString(doc.h) +
+            r#","hash":"# + ToString(doc.hash));
+        return;
+    }
+    if (cmd == "slice-anim") {
+        if (args.Len() < 4) { Fail("slice-anim ATLAS.json ATLAS.png OUT_DIR"); return; }
+        let out = args.Get(3);
+        if (!SafeOut(out)) { Fail("unsafe output path"); return; }
+        let meta = ReadText(args.Get(1));
+        let sheet = ReadRgbaPng(args.Get(2));
+        if (meta == "" || !sheet.ok) { Fail("cannot read animation sheet"); return; }
+        let sliced = studio.SliceAnimation(sheet, meta);
+        if (!sliced.ok) { Fail(sliced.error); return; }
+        if (!Mkdir(out)) { Fail("cannot create output directory"); return; }
+        let manifest = Json.Object();
+        PutNum(manifest, "fps", sliced.fps);
+        PutNum(manifest, "durationTicks", sliced.durationTicks);
+        Json.Put(manifest, "loop", Json.FromBool(sliced.loop));
+        let rows = Json.Array();
+        var i: int32 = 0;
+        var hashSum: int64 = 0;
+        while (i < sliced.frames.Len()) {
+            let f = sliced.frames.Get(i);
+            let rel = "frame_" + ToString(i) + "_" + f.name + ".png";
+            if (!WritePngRgba(out + "/" + rel, f.w, f.h, f.data)) { Fail("slice write failed"); return; }
+            let row = Json.Object();
+            PutNum(row, "order", i as int64);
+            PutStr(row, "name", f.name);
+            PutStr(row, "file", rel);
+            PutNum(row, "w", f.w);
+            PutNum(row, "h", f.h);
+            let fh = studio.HashFrameRgba(f);
+            PutNum(row, "hash", fh);
+            hashSum += fh;
+            Json.Push(rows, row);
+            i += 1;
+        }
+        Json.Put(manifest, "frames", rows);
+        if (!WriteJson(out + "/slice.json", Json.Stringify(manifest))) {
+            Fail("slice manifest failed"); return;
+        }
+        Report(true, r#""count":"# + ToString(sliced.frames.Len()) +
+            r#","fps":"# + ToString(sliced.fps) +
+            r#","durationTicks":"# + ToString(sliced.durationTicks) +
+            r#","loop":"# + BoolStr(sliced.loop) +
+            r#","hash":"# + ToString(hashSum) +
+            r#","files":"# + ToString(sliced.frames.Len() + 1));
+        return;
+    }
+    if (cmd == "export-meta") {
+        if (args.Len() < 3) { Fail("export-meta ATLAS.json OUT.json [hash|array]"); return; }
+        let out = args.Get(2);
+        if (!SafeOut(out)) { Fail("unsafe output path"); return; }
+        var fmt = StrArg(args, 3, "hash");
+        if (fmt != "hash" && fmt != "array") { Fail("format must be hash or array"); return; }
+        let text = ReadText(args.Get(1));
+        let doc = studio.Decode(text);
+        if (!doc.ok) { Fail(doc.error); return; }
+        if (doc.image == "") {
+            doc.image = "atlas.png";
+        }
+        let encoded = studio.EncodeTexturePackerJson(doc, fmt);
+        if (!WriteJson(out, encoded)) { Fail("export-meta write failed"); return; }
+        Report(true, r#""format":"# + "\"" + fmt + "\"" +
+            r#","frames":"# + ToString(doc.entries.Len()) +
+            r#","image":"# + "\"" + doc.image + "\"" +
+            r#","app":"BlackEngine AtlasStudio","version":"1.0.0""#);
+        return;
+    }
+    Fail("unknown command");
+}
+
+fn if_multi(idx: int32, total: int64) -> string {
+    if (total > 1) { return "_" + ToString(idx); }
+    return "";
+}

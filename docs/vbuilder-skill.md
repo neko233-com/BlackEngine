@@ -44,7 +44,7 @@ pwsh -NoProfile -File ./tools/ensure-vbuilder.ps1 [-Action Ensure|Verify] [-Repo
 
 1. 默认路径严格为 BlackEngine 兄弟目录 `../vbuilder`；拒绝等于或嵌套在 EngineRoot 内部的路径。
 2. 路径祖先含符号链接/reparse point 拒绝；`.git` 必须是真实目录（拒绝 worktree/submodule 的 `.git` 文件），且 `rev-parse --show-toplevel` 一致。
-3. `origin` 归一化后必须等于 `RepoUrl`，否则报错（仅显式 `-AllowForeignOrigin` 放行）。
+3. `origin` 归一化后必须等于 `RepoUrl`，否则报错（仅显式 `-AllowForeignOrigin` 放行）。用户拉取后本地自改、不跟随上游 Git 副本时，用 `-NoPull` 或直接调用已构建二进制（`be vbuilder ...` 默认不 fetch）；`origin` 不匹配可显式加 `-AllowForeignOrigin`，引擎不覆盖本地修改。
 4. 脏工作区（已跟踪修改）只 `fetch` 不 `merge`，绝不 reset/clean 用户修改；当前分支不是目标分支时不切分支、不 pull；干净目标分支只执行 `merge --ff-only`。
 5. 编译器统一由 `scripts/guard.ps1` 的 `Get-Wang` 解析当前 Wang Release；构建走 `Invoke-BeBuildBin` 内容寻址缓存，成功后以 `vbuilder spec` 冒烟。
 

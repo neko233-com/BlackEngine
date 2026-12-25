@@ -1,0 +1,230 @@
+// Editor-only audio authoring CLI. Built-in SFX are baked under editor/ and
+// must never be written into a runtime project assets/ directory.
+// Usage: wang run src/tools/AudioStudioTool.wang -- <action> [args...]
+import os;
+import fs;
+import "../editor/AudioStudio.wang" as studio;
+@Version("1")
+
+fn PutNum(o: json, key: string, value: int64) {
+    Json.Put(o, key, Json.FromI64(value));
+}
+
+fn PutStr(o: json, key: string, value: string) {
+    Json.Put(o, key, Json.FromString(value));
+}
+
+fn Fail(message: string) {
+    let o = Json.Object();
+    Json.Put(o, "ok", Json.FromBool(false));
+    PutStr(o, "error", message);
+    Io.Println(Json.Stringify(o));
+    Panic(message);
+}
+
+fn ParseI64(s: string) -> int64 {
+    let t = s.Trim();
+    if (t.Len() < 1 || t.Len() > 16) { return -1; }
+    var v: int64 = 0;
+    var i: int32 = 0;
+    while (i < t.Len()) {
+        let d = "0123456789".IndexOf(t.Substr(i, 1));
+        if (d < 0) { return -1; }
+        v = v * 10 + d;
+        if (v > 1000000000000) { return -1; }
+        i += 1;
+    }
+    return v;
+}
+
+fn DirOf(path: string) -> string {
+    let p = path.Replace("\\", "/");
+    var last: int32 = -1;
+    var i: int32 = 0;
+    while (i < p.Len()) {
+        if (p.Substr(i, 1) == "/") { last = i; }
+        i += 1;
+    }
+    if (last < 0) { return "."; }
+    if (last == 0) { return "/"; }
+    return p.Substr(0, last);
+}
+
+fn SafeOutputPath(path: string) -> bool {
+    let p = path.Replace("\\", "/").ToLower();
+    let parts = p.Split("/");
+    var i: int32 = 0;
+    while (i < parts.Len()) {
+        if (parts[i] == "assets") { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn ToBytes(values: List<int64>) -> bytes {
+    let out = Bytes.New(values.Len());
+    var i: int32 = 0;
+    while (i < values.Len()) {
+        let v = values.Get(i);
+        if (v < 0 || v > 255) { return Bytes.New(0); }
+        out[i] = v as int32;
+        i += 1;
+    }
+    return out;
+}
+
+fn WriteResult(o: json) {
+    Io.Println(Json.Stringify(o));
+}
+
+fn main() {
+    let args = Os.Args();
+    if (args.Len() < 1) { Fail("usage: AudioStudioTool.wang <catalog|bake|synth|validate|peaks> ..."); }
+    let action = args.Get(0);
+
+    if (action == "catalog") {
+        if (args.Len() != 1) { Fail("catalog takes no arguments"); }
+        Io.Println(studio.CatalogJson());
+        return;
+    }
+
+    if (action == "bake") {
+        if (args.Len() != 2) { Fail("usage: bake <outDir>"); }
+        let dir = args.Get(1);
+        if (!SafeOutputPath(dir)) { Fail("refusing to write editor-only built-in SFX into a runtime assets/ folder"); }
+        let made = Sys.FsMkdirAll(dir);
+        if (!Json.AsBool(Json.Get(made, "ok"))) { Fail("cannot create output directory"); }
+        let catalog = studio.CatalogJson();
+        let savedCatalog = Sys.FsWriteTextAtomic(dir + "/catalog.json", catalog);
+        if (!Json.AsBool(Json.Get(savedCatalog, "ok"))) { Fail("cannot write catalog.json"); }
+        let recipes = studio.BuiltinRecipes();
+        var total: int64 = 0;
+        var i: int32 = 0;
+        while (i < recipes.Len()) {
+            let r = recipes.Get(i);
+            let data = ToBytes(studio.WavEncode(studio.ClipFromRecipe(r)));
+            if (data.Len() != (44 + r.samples * 2)) { Fail("WAV encode failed for " + r.name); }
+            let path = dir + "/" + r.name + ".wav";
+            let saved = Sys.FsWriteByteBuf(path, data);
+            if (!Json.AsBool(Json.Get(saved, "ok"))) { Fail("cannot write " + path); }
+            total += data.Len() as int64;
+            i += 1;
+        }
+        let o = Json.Object();
+        Json.Put(o, "ok", Json.FromBool(true));
+        PutStr(o, "action", "bake");
+        PutStr(o, "out_dir", dir);
+        PutNum(o, "clips", recipes.Len() as int64);
+        PutNum(o, "bytes", total);
+        WriteResult(o);
+        return;
+    }
+
+    if (action == "synth") {
+        if (args.Len() != 5) { Fail("usage: synth <kind> <duration_ms> <seed> <out.wav>"); }
+        let kind = args.Get(1);
+        let duration = ParseI64(args.Get(2));
+        let seed = ParseI64(args.Get(3));
+        let path = args.Get(4);
+        if (duration < 0 || seed < 0) { Fail("invalid duration_ms or seed"); }
+        if (!SafeOutputPath(path)) { Fail("refusing to write editor-only audio into a runtime assets/ folder"); }
+        let clip = studio.Synth(kind, duration, seed, 22050);
+        if (clip.error != "") { Fail(clip.error); }
+        let data = ToBytes(studio.WavEncode(clip));
+        if (data.Len() != (44 + (clip.samples.Len() as int64) * 2)) { Fail("WAV encode failed"); }
+        let saved = Sys.FsWriteByteBuf(path, data);
+        if (!Json.AsBool(Json.Get(saved, "ok"))) { Fail("cannot write " + path); }
+        let o = Json.Object();
+        Json.Put(o, "ok", Json.FromBool(true));
+        PutStr(o, "action", "synth");
+        PutStr(o, "kind", kind);
+        PutNum(o, "duration_ms", duration);
+        PutNum(o, "seed", seed);
+        PutNum(o, "samples", clip.samples.Len() as int64);
+        PutNum(o, "bytes", data.Len() as int64);
+        PutNum(o, "hash", studio.Hash(clip));
+        WriteResult(o);
+        return;
+    }
+
+    if (action == "validate") {
+        if (args.Len() != 2) { Fail("usage: validate <catalog.json>"); }
+        let path = args.Get(1);
+        let read = Sys.FsReadText(path);
+        if (!Json.AsBool(Json.Get(read, "ok"))) { Fail("cannot read catalog"); }
+        let text = Json.AsString(Json.Get(read, "value"));
+        let schemaError = studio.ValidateCatalogText(text);
+        if (schemaError != "") { Fail("catalog validation failed: " + schemaError); }
+        let doc = Json.Parse(text);
+        let clips = Json.Get(doc, "clips");
+        let baseDir = DirOf(path);
+        var checked: int64 = 0;
+        var wavBytes: int64 = 0;
+        var i: int32 = 0;
+        while (i < clips.Len()) {
+            let row = Json.Get(clips, "[" + ToString(i) + "]");
+            let file = Json.AsString(Json.Get(row, "file"));
+            let wavPath = baseDir + "/" + file;
+            let raw = fs.read_byte_buf(wavPath);
+            if (raw.Len() < 44) { Fail("missing or truncated WAV file: " + wavPath); }
+            let expected = ToBytes(studio.WavEncode(studio.ClipFromRecipe(
+                new studio.AudioRecipe {
+                    name: Json.AsString(Json.Get(row, "name")),
+                    kind: Json.AsString(Json.Get(row, "kind")),
+                    variant: Json.AsString(Json.Get(row, "variant")),
+                    duration_ms: Json.AsI64(Json.Get(row, "duration_ms")),
+                    seed: Json.AsI64(Json.Get(row, "seed")),
+                    gain: Json.AsI64(Json.Get(row, "gain")),
+                    sample_rate: Json.AsI64(Json.Get(row, "sample_rate")),
+                    fade_in_ms: Json.AsI64(Json.Get(row, "fade_in_ms")),
+                    fade_out_ms: Json.AsI64(Json.Get(row, "fade_out_ms")),
+                    tags: "", hash: Json.AsI64(Json.Get(row, "hash")),
+                    samples: Json.AsI64(Json.Get(row, "samples")), error: ""
+                })));
+            if (raw.Len() != expected.Len()) { Fail("WAV byte length mismatch: " + file); }
+            var j: int32 = 0;
+            while (j < expected.Len()) {
+                if (raw[j] as int64 != expected.Get(j)) { Fail("WAV content mismatch: " + file); }
+                j += 1;
+            }
+            checked += 1;
+            wavBytes += expected.Len() as int64;
+            i += 1;
+        }
+        let o = Json.Object();
+        Json.Put(o, "ok", Json.FromBool(true));
+        PutStr(o, "action", "validate");
+        PutNum(o, "clips", checked);
+        PutNum(o, "bytes", wavBytes);
+        WriteResult(o);
+        return;
+    }
+
+    if (action == "peaks") {
+        if (args.Len() != 5) { Fail("usage: peaks <kind> <duration_ms> <seed> <buckets>"); }
+        let kind = args.Get(1);
+        let duration = ParseI64(args.Get(2));
+        let seed = ParseI64(args.Get(3));
+        let buckets = ParseI64(args.Get(4));
+        if (duration < 0 || seed < 0 || buckets < 1 || buckets > 4096) { Fail("invalid peaks arguments"); }
+        let clip = studio.Synth(kind, duration, seed, 22050);
+        if (clip.error != "") { Fail(clip.error); }
+        let peaks = studio.Peaks(clip, buckets);
+        let arr = Json.Array();
+        var i: int32 = 0;
+        while (i < peaks.Len()) {
+            Json.Push(arr, Json.FromI64(peaks.Get(i)));
+            i += 1;
+        }
+        let o = Json.Object();
+        Json.Put(o, "ok", Json.FromBool(true));
+        PutStr(o, "action", "peaks");
+        PutStr(o, "kind", kind);
+        PutNum(o, "buckets", buckets);
+        Json.Put(o, "peaks", arr);
+        WriteResult(o);
+        return;
+    }
+
+    Fail("unknown action: " + action);
+}

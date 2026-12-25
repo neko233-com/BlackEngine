@@ -2,9 +2,9 @@
 
 BlackEngine 是用 Wang 开发的 2D / 3D 引擎和原生编辑器。引擎、编辑器、制作管理工具、离线模板和共享包在同一仓库维护。
 
-## BlackEngine 0.4.2
+## BlackEngine 0.4.3
 
-[下载 Apple Silicon 桌面 Full 包](https://github.com/neko233-com/BlackEngine/releases/download/v0.4.2/BlackEngine-0.4.2-macos-arm64.zip) · [校验文件](https://github.com/neko233-com/BlackEngine/releases/download/v0.4.2/SHA256SUMS) · [发行页](https://github.com/neko233-com/BlackEngine/releases/tag/v0.4.2)
+[下载 Apple Silicon 桌面 Full 包](https://github.com/neko233-com/BlackEngine/releases/download/v0.4.3/BlackEngine-0.4.3-macos-arm64.zip) · [校验文件](https://github.com/neko233-com/BlackEngine/releases/download/v0.4.3/SHA256SUMS) · [发行页](https://github.com/neko233-com/BlackEngine/releases/tag/v0.4.3)
 
 解压后保留目录结构。原生编辑器位于 `bootstrap/macos-arm64/bin/Editor`，随包附带 Wang、GUI、模型工具、Agent CLI 和下载器。首次创建的 Demo3D 在用户目录中，后续启动复用同一工程。此版使用本地临时签名，未经 Apple 开发者签名或公证，受管设备可能限制启动。Windows 与 Linux 本轮未发布二进制包。
 
@@ -206,6 +206,21 @@ pwsh -NoProfile -File ./tools/be.ps1 sdk ensure SDK_TAPTAP   # 单个包
 | `game/*` | 3D 平台跳跃样例（物理、金币、胜负、跟随相机、HUD） | 见 `docs/lane-notes/game.md` |
 | 热更插件宿主 | `.wanglib` 装载 + 字段级迁移 | `[planned]`（语言侧已具备） |
 
+## AI 分组创作工具（纯 Editor，不进运行时包）
+
+内置 2D / VFX / 音频创作模块与纯 Editor 素材库，按 [`tools/plugin-tags.csv`](tools/plugin-tags.csv) 的 `AI` 标签分组搜索；大型 3D 建模委派给 `vbuilder` 或用户自建 Blender MCP，可选安装涉及 GitHub 时由 [`tools/github-mirror.ps1`](tools/github-mirror.ps1) 多通道测速加速。
+
+| 工具 | 入口 | 内置素材 / 边界 |
+|---|---|---|
+| VFX Studio | `tools/vfx-studio.ps1`、`src/editor/VfxStudio.wang` | `editor/vfx-assets/` 96 张确定性贴图 + 12 预设；`vfx_world_{module}_{unique}.prefab` / `vfx_ui_{module}_{unique}.prefab`，导出烘焙到工程 `assets/vfx/textures/` |
+| Pixel Studio | `tools/pixel-studio.ps1`、`src/editor/PixelStudio.wang` | `editor/pixel-assets/` 8 调色板 + 8 笔刷 + 样例精灵 |
+| Atlas Studio（TexturePacker 级） | `tools/atlas-studio.ps1`、`src/editor/AtlasStudio.wang` | `editor/atlas-assets/` 内置样例；shelf/maxrects-bssf、多页/POT/旋转/去重/挤出、帧动画合成与拆解、TexturePacker Hash/Array 元数据、DC 静态图集优化 |
+| Terrain Studio | `tools/terrain-studio.ps1`、`src/editor/TerrainStudio.wang` | `editor/terrain-assets/` 8 组高度场/混合图；Q16 高度场、笔刷塑形、侵蚀、非模型 3D 地形 |
+| Audio Studio | `tools/audio-studio.ps1`、`src/editor/AudioStudio.wang` | `editor/audio-assets/` 24 条确定性 PCM16 WAV 配方 |
+| DCC / MCP 适配器 | `tools/dcc-blender.ps1`、`tools/mcp-adapters.ps1` | `BlackEngine-DCC-Blender`、`BlackEngine-MCP-Tripo`、`BlackEngine-MCP-Suno`；无凭据、无静默降级 |
+
+详见 [VFX Studio](docs/vfx-studio.md)、[Pixel Studio](docs/pixel-studio.md)、[Atlas Studio](docs/atlas-studio.md)、[Terrain Studio](docs/terrain-studio.md)、[Audio Studio](docs/audio-studio.md)、[DCC/MCP](docs/dcc-mcp-adapters.md)、[CSV 插件标签](docs/plugin-tags.md) 与 [GitHub 镜像](docs/github-mirror.md)。
+
 ## 实测数字（Windows x64, debug native AOT，可复跑）
 
 | 项目 | 数字 | 复跑命令 |
@@ -236,7 +251,8 @@ src/camera/    虚拟相机 + CameraBrain（对标 Cinemachine）
 src/render/    光栅、着色、阴影、管线、后端注册表
 src/ui/        字体、图集、合批、事件、Canvas、控件
 src/platform/  跨平台抽象 + 7 个后端（1 个能跑，6 个显式拒绝）
-src/editor/    编辑器外壳 + 场景存读 + 无头运行器
+src/editor/    编辑器外壳 + 场景存读 + 无头运行器 + AI 创作工具（VFX/像素/音频）
+editor/       原生编辑器 + 纯 Editor 内置素材库（vfx-assets/pixel-assets/audio-assets）
 src/game/      3D 平台跳跃样例
 src/main.wang  hub 入口（平台矩阵 + 确定性帧）
 tools/be.ps1   本地 CLI（build/test/render/pack/shots/status）

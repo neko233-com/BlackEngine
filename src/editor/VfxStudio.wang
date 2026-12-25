@@ -1,0 +1,718 @@
+// BlackEngine — VFX prefab authoring studio (editor-only module, AI group).
+// Prefab naming: vfx_world_{module}_{unique}.prefab (3D world)
+//                vfx_ui_{module}_{unique}.prefab    (UI / Canvas)
+// Built-in textures live in editor/vfx-assets and are NEVER packaged into
+// runtime player builds; exporting a prefab to a project bakes its textures
+// into that project's assets/ directory first.
+import "VfxNaming.wang" as naming;
+import "VfxTextures.wang" as tex;
+import "../../packages/vfx/src/Vfx.wang" as vfx;
+import "../core/Image.wang" as image;
+import "../core/Png.wang" as png;
+@Version("1")
+
+pub class VfxLayer {
+    name: string;
+    texture: string;      // built-in vfx_tex_* id, or project-relative png path
+    blend: string;        // add | alpha
+    count: int64;
+    life_ticks: int64;
+    speed: int64;         // 1/1000 units per tick
+    spread: int64;
+    gravity: int64;
+    size: int64;          // 1/1000 units
+    color_start: int64;   // rgb24
+    color_end: int64;
+    delay_ticks: int64;
+    repeat_ticks: int64;  // 0 = one-shot
+    offset_x: int64;
+    offset_y: int64;
+    offset_z: int64;
+    alpha: int64;         // 0..255
+}
+
+pub class VfxDocument {
+    ok: bool;
+    error: string;
+    name: naming.VfxName;
+    format: string;
+    duration_ticks: int64;
+    loop: bool;
+    seed: int64;
+    capacity: int64;
+    layers: List<VfxLayer>;
+    hash: int64;
+}
+
+pub class VfxStudioPanel {
+    open: bool;
+    doc: VfxDocument;
+    selected: int32;
+    filter_category: string;
+    filter_query: string;
+    texture_cursor: int32;
+    canvas_hash: int64;
+    preview_hash: int64;
+    error: string;
+    undo_stack: List<string>;
+    undo_pos: int32;
+
+    fn SnapshotUndo() {
+        let encoded = Encode(self.doc);
+        while (self.undo_stack.Len() > self.undo_pos + 1) { self.undo_stack.Pop(); }
+        self.undo_stack.Push(encoded);
+        self.undo_pos = self.undo_stack.Len() - 1;
+    }
+
+    pub fn Open(doc: VfxDocument) -> bool {
+        if (!doc.ok) { self.error = doc.error; return false; }
+        self.doc = CopyDoc(doc);
+        self.open = true;
+        self.selected = 0;
+        self.error = "";
+        self.canvas_hash = -1;
+        self.preview_hash = -1;
+        self.undo_stack = List.New();
+        self.undo_pos = -1;
+        self.SnapshotUndo();
+        return true;
+    }
+
+    pub fn OpenText(text: string, filename: string) -> bool {
+        let doc = Decode(text, filename);
+        return self.Open(doc);
+    }
+
+    pub fn Create(space: string, module: string, unique: string, preset: string) -> bool {
+        let doc = Preset(space, module, unique, preset);
+        return self.Open(doc);
+    }
+
+    pub fn Close() { self.open = false; self.error = ""; }
+
+    pub fn Document() -> string { return Encode(self.doc); }
+    pub fn FileName() -> string { return self.doc.name.file; }
+    pub fn Error() -> string { return self.error; }
+
+    pub fn SelectLayer(index: int32) -> bool {
+        if (!self.open || index < 0 || index >= self.doc.layers.Len()) { return false; }
+        self.selected = index;
+        return true;
+    }
+
+    pub fn AddLayer(texture_id: string) -> bool {
+        if (!self.open || self.doc.layers.Len() >= 16) { self.error = "layer limit"; return false; }
+        let spec = tex.Find(texture_id);
+        if (!spec.ok && !ValidProjectTexture(texture_id)) {
+            self.error = "unknown texture: " + texture_id;
+            return false;
+        }
+        let layer = LayerDefault(texture_id, self.selected);
+        self.doc.layers.Insert(self.selected + 1, layer);
+        self.selected += 1;
+        self.error = "";
+        self.SnapshotUndo();
+        return true;
+    }
+
+    pub fn DeleteLayer() -> bool {
+        if (!self.open || self.doc.layers.Len() <= 1) { self.error = "need at least one layer"; return false; }
+        self.doc.layers.Remove(self.selected);
+        if (self.selected >= self.doc.layers.Len()) { self.selected = self.doc.layers.Len() - 1; }
+        self.error = "";
+        self.SnapshotUndo();
+        return true;
+    }
+
+    pub fn EditField(field: string, value: int64) -> bool {
+        if (!self.open || self.selected < 0 || self.selected >= self.doc.layers.Len()) {
+            self.error = "no layer selected"; return false;
+        }
+        let l = CopyLayer(self.doc.layers.Get(self.selected));
+        if (field == "count") { if (value < 1 || value > 4096) { self.error = "count out of range"; return false; } l.count = value; }
+        else if (field == "life_ticks") { if (value < 1 || value > 3600) { self.error = "life out of range"; return false; } l.life_ticks = value; }
+        else if (field == "speed") { if (value < 0 || value > 100000) { self.error = "speed out of range"; return false; } l.speed = value; }
+        else if (field == "spread") { if (value < 0 || value > 100000) { self.error = "spread out of range"; return false; } l.spread = value; }
+        else if (field == "gravity") { if (value < 0 || value > 100000) { self.error = "gravity out of range"; return false; } l.gravity = value; }
+        else if (field == "size") { if (value < 1 || value > 100000) { self.error = "size out of range"; return false; } l.size = value; }
+        else if (field == "color_start") { l.color_start = ClampRgb(value); }
+        else if (field == "color_end") { l.color_end = ClampRgb(value); }
+        else if (field == "delay_ticks") { if (value < 0 || value > 3600) { self.error = "delay out of range"; return false; } l.delay_ticks = value; }
+        else if (field == "repeat_ticks") { if (value < 0 || value > 3600) { self.error = "repeat out of range"; return false; } l.repeat_ticks = value; }
+        else if (field == "alpha") { if (value < 0 || value > 255) { self.error = "alpha out of range"; return false; } l.alpha = value; }
+        else if (field == "offset_x") { l.offset_x = value; }
+        else if (field == "offset_y") { l.offset_y = value; }
+        else if (field == "offset_z") { l.offset_z = value; }
+        else if (field == "blend") { l.blend = BlendName(value); }
+        else if (field == "duration_ticks") {
+            if (value < 1 || value > 36000) { self.error = "duration out of range"; return false; }
+            self.doc.duration_ticks = value;
+        } else if (field == "seed") {
+            if (value < 1 || value > 2147483646) { self.error = "seed out of range"; return false; }
+            self.doc.seed = value;
+        } else if (field == "loop") {
+            self.doc.loop = value != 0;
+        } else {
+            self.error = "unknown field: " + field;
+            return false;
+        }
+        self.doc.layers.Set(self.selected, l);
+        self.doc.hash = HashEncode(Encode(self.doc));
+        self.error = "";
+        self.SnapshotUndo();
+        return true;
+    }
+
+    pub fn SetTexture(texture_id: string) -> bool {
+        if (!self.open || self.selected < 0 || self.selected >= self.doc.layers.Len()) {
+            self.error = "no layer selected"; return false;
+        }
+        let spec = tex.Find(texture_id);
+        if (!spec.ok && !ValidProjectTexture(texture_id)) {
+            self.error = "unknown texture: " + texture_id; return false;
+        }
+        let l = CopyLayer(self.doc.layers.Get(self.selected));
+        l.texture = texture_id;
+        l.blend = spec.blend;
+        self.doc.layers.Set(self.selected, l);
+        self.doc.hash = HashEncode(Encode(self.doc));
+        self.error = "";
+        self.SnapshotUndo();
+        return true;
+    }
+
+    pub fn SetFilter(category: string, query: string) {
+        self.filter_category = category;
+        self.filter_query = query;
+        self.texture_cursor = 0;
+    }
+
+    pub fn VisibleTextures() -> List<tex.VfxTextureSpec> {
+        return tex.Filter(self.filter_category, "", self.filter_query);
+    }
+
+    pub fn SelectTextureAt(index: int32) -> bool {
+        let list = self.VisibleTextures();
+        if (index < 0 || index >= list.Len()) { return false; }
+        self.texture_cursor = index;
+        return self.SetTexture(list.Get(index).id);
+    }
+
+    pub fn Undo() -> bool {
+        if (self.undo_pos <= 0) { self.error = "nothing to undo"; return false; }
+        self.undo_pos -= 1;
+        let doc = Decode(self.undo_stack.Get(self.undo_pos), "");
+        if (!doc.ok) { self.error = doc.error; return false; }
+        self.doc = doc;
+        self.error = "";
+        return true;
+    }
+
+    // Deterministic CPU preview of the VFX document at a fixed tick.
+    pub fn Preview(img: image.Image, tick: int64) -> int64 {
+        if (!self.open || tick < 1 || tick > 36000) { return -1; }
+        image.Clear(img, 13, 18, 30);
+        return self.RenderPreview(img, tick);
+    }
+
+    fn RenderPreview(img: image.Image, tick: int64) -> int64 {
+        if (!self.open || tick < 1 || tick > 36000) { return -1; }
+        let isUi = self.doc.name.space == "ui";
+        var i: int32 = 0;
+        while (i < self.doc.layers.Len()) {
+            let l = self.doc.layers.Get(i);
+            let spec = tex.Find(l.texture);
+            var sheet = new tex.VfxRgba { w: 0, h: 0, data: List.New() };
+            if (spec.ok) {
+                var frame: int32 = 0;
+                if (spec.frames > 1) {
+                    let span = Math.Imax(1, l.life_ticks);
+                    frame = (((tick as int32) * spec.frames / (span as int32)) % spec.frames);
+                }
+                sheet = tex.GenerateFrame(spec, frame);
+            }
+            {
+                let world = vfx.VfxNew(self.doc.capacity, self.doc.seed + i as int64 * 31);
+                vfx.VfxCanvas(world, isUi);
+                var seq: int64 = 1;
+                var t = 1 + l.delay_ticks;
+                while (t <= tick) {
+                    vfx.VfxSubmit(world, t, seq, l.offset_x, l.offset_y, l.offset_z,
+                        l.count, l.life_ticks, l.color_start);
+                    seq += 1;
+                    if (l.repeat_ticks < 1) { break; }
+                    t += l.repeat_ticks;
+                }
+                vfx.VfxStep(world, tick);
+                let stream = vfx.VfxDraw(world, 1000);
+                let tint = l.color_start;
+                var p: int32 = 0;
+                while (p + 7 <= stream.Len()) {
+                    let space = stream.Get(p) as int64;
+                    let x = stream.Get(p + 1);
+                    let y = stream.Get(p + 2);
+                    let diameter = stream.Get(p + 4);
+                    let color = stream.Get(p + 5) as int64;
+                    let opacity = stream.Get(p + 6);
+                    if (opacity > 0.01 && (isUi || space == 0)) {
+                        let scale = PickFloat(isUi, 1.0, 30.0);
+                        let cx = img.w / 2 + (x * scale) as int64 + PickInt(isUi, l.offset_x, 0);
+                        let cy = img.h / 2 + (y * scale) as int64 + PickInt(isUi, l.offset_y, 0);
+                        let px = Math.Imin(64, Math.Imax(4, (diameter * scale) as int64));
+                        let a = (opacity * l.alpha as float64) as int64;
+                        if (spec.ok) {
+                            tex.Composite(img, sheet, cx - px / 2, cy - px / 2, px,
+                                color, a, l.blend == "add");
+                        } else {
+                            let cr = (color / 65536) % 256;
+                            let cg = (color / 256) % 256;
+                            let cb = color % 256;
+                            image.FillRectAlpha(img, cx - px / 2, cy - px / 2, px, px, cr, cg, cb, a);
+                        }
+                    }
+                    p += 7;
+                }
+            }
+            i += 1;
+        }
+        self.preview_hash = image.FrameHash(img);
+        return self.preview_hash;
+    }
+
+    // Draws the editor canvas: texture shelf + layer list + deterministic preview.
+    pub fn Draw(img: image.Image, tick: int64) -> int64 {
+        if (!self.open) { return -1; }
+        image.Clear(img, 13, 18, 30);
+        let list = self.VisibleTextures();
+        var slot: int32 = 0;
+        while (slot < Math.Imin(16, list.Len())) {
+            let spec = list.Get(slot);
+            let frame = tex.GenerateFrame(spec, 0);
+            let col = slot % 8;
+            let row = slot / 8;
+            let bx = 8 + col * 40;
+            let by = 8 + row * 40;
+            let sel = slot == self.texture_cursor;
+            image.FillRect(img, bx, by, 36, 36, PickInt(sel, 60, 26), PickInt(sel, 80, 32), 52);
+            tex.Composite(img, frame, bx + 2, by + 2, 32, 16777215, 255, false);
+            slot += 1;
+        }
+        var l: int32 = 0;
+        while (l < self.doc.layers.Len()) {
+            let layer = self.doc.layers.Get(l);
+            image.FillRect(img, 8, 92 + l * 16, Math.Imin(220, 20 + layer.name.Len() * 6), 12,
+                PickInt(l == self.selected, 78, 32), 40, 62);
+            l += 1;
+        }
+        let h = self.RenderPreview(img, tick);
+        self.canvas_hash = h;
+        return h;
+    }
+
+    pub fn Save(path: string) -> bool {
+        if (!self.open || naming.IsEditorOnlyPath(path)) { self.error = "editor-only path refused"; return false; }
+        let check = naming.Parse(path);
+        if (!check.ok || check.file != self.doc.name.file) {
+            self.error = "save path must match VFX prefab naming convention";
+            return false;
+        }
+        let slash = LastSlash(path);
+        if (slash >= 0) { Sys.FsMkdirAll(path.Substr(0, slash)); }
+        let saved = Sys.FsWriteTextAtomic(path, Encode(self.doc));
+        if (!Json.AsBool(Json.Get(saved, "ok"))) { self.error = "save failed"; return false; }
+        return true;
+    }
+
+    pub fn Load(path: string) -> bool {
+        let stat = Sys.FsStat(path, false);
+        if (!Json.AsBool(Json.Get(stat, "ok"))) { self.error = "load failed"; return false; }
+        let info = Json.Get(stat, "value");
+        if (!Json.AsBool(Json.Get(info, "is_file")) || Json.AsI64(Json.Get(info, "size")) > 1048576) {
+            self.error = "invalid document size"; return false;
+        }
+        let read = Sys.FsReadText(path);
+        if (!Json.AsBool(Json.Get(read, "ok"))) { self.error = "load failed"; return false; }
+        return self.OpenText(Json.AsString(Json.Get(read, "value")), path);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// document helpers
+// ---------------------------------------------------------------------------
+
+fn CopyLayer(src: VfxLayer) -> VfxLayer {
+    return new VfxLayer {
+        name: src.name, texture: src.texture, blend: src.blend,
+        count: src.count, life_ticks: src.life_ticks, speed: src.speed,
+        spread: src.spread, gravity: src.gravity, size: src.size,
+        color_start: src.color_start, color_end: src.color_end,
+        delay_ticks: src.delay_ticks, repeat_ticks: src.repeat_ticks,
+        offset_x: src.offset_x, offset_y: src.offset_y, offset_z: src.offset_z,
+        alpha: src.alpha
+    };
+}
+
+fn CopyName(src: naming.VfxName) -> naming.VfxName {
+    return new naming.VfxName {
+        ok: src.ok, error: src.error, space: src.space, module: src.module,
+        unique: src.unique, stem: src.stem, file: src.file,
+        project_path: src.project_path, editor_path: src.editor_path
+    };
+}
+
+fn CopyDoc(src: VfxDocument) -> VfxDocument {
+    let layers: List<VfxLayer> = List.New();
+    var i: int32 = 0;
+    while (i < src.layers.Len()) {
+        layers.Push(CopyLayer(src.layers.Get(i)));
+        i += 1;
+    }
+    return new VfxDocument {
+        ok: src.ok, error: src.error, name: CopyName(src.name), format: src.format,
+        duration_ticks: src.duration_ticks, loop: src.loop, seed: src.seed,
+        capacity: src.capacity, layers: layers, hash: src.hash
+    };
+}
+
+fn PickInt(cond: bool, a: int64, b: int64) -> int64 {
+    if (cond) { return a; }
+    return b;
+}
+
+fn PickFloat(cond: bool, a: float64, b: float64) -> float64 {
+    if (cond) { return a; }
+    return b;
+}
+
+fn PickStr(cond: bool, a: string, b: string) -> string {
+    if (cond) { return a; }
+    return b;
+}
+
+fn ClampRgb(v: int64) -> int64 {
+    if (v < 0) { return 0; }
+    if (v > 16777215) { return 16777215; }
+    return v;
+}
+
+fn BlendName(v: int64) -> string {
+    if (v == 1) { return "alpha"; }
+    return "add";
+}
+
+pub fn ValidProjectTexture(path: string) -> bool {
+    if (path == "" || path.Len() > 256 || naming.IsEditorOnlyPath(path)) { return false; }
+    return path.StartsWith("assets/") && path.EndsWith(".png") && !path.Contains("..") &&
+        !path.Contains("\\") && !path.StartsWith("/");
+}
+
+fn LayerDefault(texture_id: string, index: int32) -> VfxLayer {
+    let spec = tex.Find(texture_id);
+    let blend = PickStr(spec.ok, spec.blend, "alpha");
+    let size = 160 + index as int64 * 20;
+    return new VfxLayer {
+        name: "layer_" + ToString(index + 1),
+        texture: texture_id,
+        blend: blend,
+        count: 24,
+        life_ticks: 30,
+        speed: 180,
+        spread: 70,
+        gravity: 6,
+        size: size,
+        color_start: 16763955,
+        color_end: 16734307,
+        delay_ticks: 0,
+        repeat_ticks: 0,
+        offset_x: 0, offset_y: 0, offset_z: 0,
+        alpha: 255
+    };
+}
+
+pub fn PanelNew() -> VfxStudioPanel {
+    let panel = new VfxStudioPanel {
+        open: false,
+        doc: New("world", "fx", "default"),
+        selected: 0,
+        filter_category: "all",
+        filter_query: "",
+        texture_cursor: 0,
+        canvas_hash: -1,
+        preview_hash: -1,
+        error: "",
+        undo_stack: List.New(),
+        undo_pos: -1
+    };
+    return panel;
+}
+
+pub fn New(space: string, module: string, unique: string) -> VfxDocument {
+    let name = naming.Compose(space, module, unique);
+    if (!name.ok) {
+        return new VfxDocument { ok: false, error: name.error, name: name,
+            format: "", duration_ticks: 0, loop: false, seed: 0, capacity: 0,
+            layers: List.New(), hash: 0 };
+    }
+    let id = PickStr(space == "ui", "vfx_tex_ui_01", "vfx_tex_glow_01");
+    let layers: List<VfxLayer> = List.New();
+    layers.Push(LayerDefault(id, 0));
+    let doc = new VfxDocument { ok: true, error: "", name: name,
+        format: "blackengine.vfx-prefab/1", duration_ticks: 60, loop: false,
+        seed: 233, capacity: 512, layers: layers, hash: 0 };
+    doc.hash = HashEncode(Encode(doc));
+    return doc;
+}
+
+pub fn Preset(space: string, module: string, unique: string, preset: string) -> VfxDocument {
+    let doc = New(space, module, unique);
+    if (!doc.ok) { return doc; }
+    if (preset == "" || preset == "default") { return doc; }
+    let layers = doc.layers;
+    layers.Clear();
+    if (space == "world") {
+        if (preset == "hitspark") {
+            layers.Push(ConfigLayer("core", "vfx_tex_spark_01", "add", 32, 24, 300, 90, 8, 160, 16777215, 16753920, 255));
+            layers.Push(ConfigLayer("ring", "vfx_tex_ring_01", "add", 8, 28, 40, 6, 0, 420, 16763955, 16734307, 220));
+        } else if (preset == "explosion") {
+            layers.Push(ConfigLayer("flash", "vfx_tex_glow_02", "add", 10, 18, 20, 8, 0, 520, 16776960, 16711680, 255));
+            layers.Push(ConfigLayer("smoke", "vfx_tex_smoke_03", "alpha", 28, 60, 120, 100, 3, 480, 8421504, 3289650, 180));
+            layers.Push(ConfigLayer("shards", "vfx_tex_shard_02", "alpha", 24, 42, 340, 180, 18, 140, 16755370, 8421504, 240));
+        } else if (preset == "shockring") {
+            layers.Push(ConfigLayer("wave", "vfx_tex_ring_03", "add", 6, 36, 30, 4, 0, 760, 8388863, 255, 255));
+            layers.Push(ConfigLayer("sparks", "vfx_tex_spark_04", "add", 20, 30, 260, 110, 10, 110, 16777215, 65535, 230));
+        } else if (preset == "slash") {
+            layers.Push(ConfigLayer("arc", "vfx_tex_slash_02", "add", 8, 22, 90, 12, 0, 520, 16777215, 16711680, 255));
+            layers.Push(ConfigLayer("glint", "vfx_tex_flare_01", "add", 6, 18, 40, 6, 0, 280, 16777215, 16776960, 240));
+        } else if (preset == "magiccircle") {
+            layers.Push(ConfigLayer("sigil", "vfx_tex_magic_02", "add", 4, 90, 0, 0, 0, 620, 12632256, 8388736, 220));
+            layers.Push(ConfigLayer("motes", "vfx_tex_glow_05", "add", 36, 80, 60, 60, -4, 90, 16761035, 8388736, 210));
+        } else if (preset == "rainmist") {
+            layers.Push(ConfigLayer("drops", "vfx_tex_drop_02", "alpha", 48, 50, 40, 140, 24, 100, 12632256, 8421631, 170));
+            layers.Push(ConfigLayer("mist", "vfx_tex_noise_02", "alpha", 18, 100, 20, 40, 1, 420, 8421504, 5263440, 120));
+        } else {
+            return doc;
+        }
+        doc.duration_ticks = 90;
+    } else {
+        if (preset == "coinburst") {
+            layers.Push(ConfigLayer("coins", "vfx_tex_ui_01", "alpha", 18, 46, 190, 150, 16, 110, 16776960, 16747520, 255));
+            layers.Push(ConfigLayer("shine", "vfx_tex_spark_02", "add", 12, 30, 90, 90, 4, 90, 16777215, 16776960, 240));
+        } else if (preset == "levelup") {
+            layers.Push(ConfigLayer("aura", "vfx_tex_glow_04", "add", 10, 60, 60, 30, 0, 420, 16776960, 16761035, 230));
+            layers.Push(ConfigLayer("star", "vfx_tex_ui_03", "alpha", 12, 50, 100, 80, -6, 100, 16777215, 16776960, 255));
+        } else if (preset == "clickring") {
+            layers.Push(ConfigLayer("tap", "vfx_tex_ring_02", "add", 4, 22, 20, 4, 0, 260, 16777215, 65535, 255));
+        } else if (preset == "lootstar") {
+            layers.Push(ConfigLayer("star", "vfx_tex_ui_03", "alpha", 10, 40, 140, 120, 12, 120, 16776960, 16753920, 255));
+            layers.Push(ConfigLayer("trail", "vfx_tex_ribbon_01", "alpha", 8, 38, 60, 40, 4, 140, 16777215, 16776960, 200));
+        } else if (preset == "healhearts") {
+            layers.Push(ConfigLayer("hearts", "vfx_tex_ui_02", "alpha", 12, 56, 60, 70, -8, 90, 16711935, 16711807, 255));
+        } else if (preset == "buffaura") {
+            layers.Push(ConfigLayer("runes", "vfx_tex_magic_04", "add", 4, 80, 0, 0, 0, 300, 65280, 65535, 210));
+            layers.Push(ConfigLayer("dots", "vfx_tex_ui_07", "alpha", 16, 70, 50, 50, -10, 70, 16777215, 65280, 220));
+        } else {
+            return doc;
+        }
+        doc.duration_ticks = 80;
+    }
+    doc.hash = HashEncode(Encode(doc));
+    return doc;
+}
+
+fn ConfigLayer(name: string, texture: string, blend: string, count: int64, life: int64,
+               speed: int64, spread: int64, gravity: int64, size: int64,
+               c0: int64, c1: int64, alpha: int64) -> VfxLayer {
+    return new VfxLayer {
+        name: name, texture: texture, blend: blend,
+        count: count, life_ticks: life, speed: speed, spread: spread,
+        gravity: gravity, size: size, color_start: c0, color_end: c1,
+        delay_ticks: 0, repeat_ticks: 0,
+        offset_x: 0, offset_y: 0, offset_z: 0, alpha: alpha
+    };
+}
+
+fn JStr(s: string) -> string { return "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"") + "\""; }
+
+pub fn Encode(doc: VfxDocument) -> string {
+    if (!doc.ok) { return ""; }
+    var out: string = r#"{"format":"blackengine.vfx-prefab/1","name":"#;
+    out += JStr(doc.name.file) + r#","space":"# + JStr(doc.name.space) +
+        r#","module":"# + JStr(doc.name.module) + r#","unique":"# + JStr(doc.name.unique) +
+        r#","duration_ticks":"# + ToString(doc.duration_ticks) +
+        r#","loop":"# + PickStr(doc.loop, "true", "false") +
+        r#","seed":"# + ToString(doc.seed) +
+        r#","capacity":"# + ToString(doc.capacity) + r#","layers":["#;
+    var i: int32 = 0;
+    while (i < doc.layers.Len()) {
+        let l = CopyLayer(doc.layers.Get(i));
+        if (i > 0) { out += ","; }
+        out += r#"{"name":"# + JStr(l.name) + r#","texture":"# + JStr(l.texture) +
+            r#","blend":"# + JStr(l.blend) +
+            r#","count":"# + ToString(l.count) + r#","life_ticks":"# + ToString(l.life_ticks) +
+            r#","speed":"# + ToString(l.speed) + r#","spread":"# + ToString(l.spread) +
+            r#","gravity":"# + ToString(l.gravity) + r#","size":"# + ToString(l.size) +
+            r#","color_start":"# + ToString(l.color_start) +
+            r#","color_end":"# + ToString(l.color_end) +
+            r#","delay_ticks":"# + ToString(l.delay_ticks) +
+            r#","repeat_ticks":"# + ToString(l.repeat_ticks) +
+            r#","offset_x":"# + ToString(l.offset_x) +
+            r#","offset_y":"# + ToString(l.offset_y) +
+            r#","offset_z":"# + ToString(l.offset_z) +
+            r#","alpha":"# + ToString(l.alpha) + r#"}"#;
+        i += 1;
+    }
+    return out + r#"]}"#;
+}
+
+fn Invalid(reason: string) -> VfxDocument {
+    return new VfxDocument { ok: false, error: reason,
+        name: naming.Compose("world", "bad", "bad"),
+        format: "", duration_ticks: 0, loop: false, seed: 0, capacity: 0,
+        layers: List.New(), hash: 0 };
+}
+
+pub fn Decode(text: string, filename: string) -> VfxDocument {
+    if (text == "" || text.Len() > 1048576) { return Invalid("empty or oversized document"); }
+    let root = Json.Parse(text);
+    if (Json.Type(root) != "object") { return Invalid("expected JSON object"); }
+    if (Json.AsString(Json.Get(root, "format")) != "blackengine.vfx-prefab/1") {
+        return Invalid("expected blackengine.vfx-prefab/1");
+    }
+    let file = Json.AsString(Json.Get(root, "name"));
+    let parsed = naming.Parse(file);
+    if (!parsed.ok) { return Invalid(parsed.error); }
+    if (filename != "") {
+        let fromFile = naming.Parse(filename);
+        if (!fromFile.ok || fromFile.file != parsed.file) {
+            return Invalid("prefab filename does not match naming convention");
+        }
+    }
+    if (Json.AsString(Json.Get(root, "space")) != parsed.space) { return Invalid("space mismatch"); }
+    if (Json.AsString(Json.Get(root, "module")) != parsed.module) { return Invalid("module mismatch"); }
+    if (Json.AsString(Json.Get(root, "unique")) != parsed.unique) { return Invalid("unique mismatch"); }
+    let duration = Json.AsI64(Json.Get(root, "duration_ticks"));
+    let seed = Json.AsI64(Json.Get(root, "seed"));
+    let capacity = Json.AsI64(Json.Get(root, "capacity"));
+    let loopFlag = Json.AsBool(Json.Get(root, "loop"));
+    if (duration < 1 || duration > 36000) { return Invalid("duration_ticks out of range"); }
+    if (seed < 1 || seed > 2147483646) { return Invalid("seed out of range"); }
+    if (capacity < 1 || capacity > 4096) { return Invalid("capacity out of range"); }
+    let arr = Json.Get(root, "layers");
+    let arrLen = Json.Len(arr);
+    if (Json.Type(arr) != "array" || arrLen < 1 || arrLen > 16) { return Invalid("layers must be 1..16"); }
+    let layers: List<VfxLayer> = List.New();
+    var i: int32 = 0;
+    while (i < arrLen) {
+        let e = Json.Get(arr, "[" + ToString(i) + "]");
+        let texture = Json.AsString(Json.Get(e, "texture"));
+        let spec = tex.Find(texture);
+        if (!spec.ok && !ValidProjectTexture(texture)) { return Invalid("unknown texture: " + texture); }
+        let blend = Json.AsString(Json.Get(e, "blend"));
+        if (blend != "add" && blend != "alpha") { return Invalid("invalid blend"); }
+        let count = Json.AsI64(Json.Get(e, "count"));
+        let life = Json.AsI64(Json.Get(e, "life_ticks"));
+        let size = Json.AsI64(Json.Get(e, "size"));
+        let alpha = Json.AsI64(Json.Get(e, "alpha"));
+        if (count < 1 || count > 4096 || life < 1 || life > 3600 ||
+            size < 1 || size > 100000 || alpha < 0 || alpha > 255) {
+            return Invalid("layer numeric field out of range");
+        }
+        layers.Push(new VfxLayer {
+            name: Json.AsString(Json.Get(e, "name")),
+            texture: texture, blend: blend,
+            count: count, life_ticks: life,
+            speed: Json.AsI64(Json.Get(e, "speed")),
+            spread: Json.AsI64(Json.Get(e, "spread")),
+            gravity: Json.AsI64(Json.Get(e, "gravity")),
+            size: size,
+            color_start: ClampRgb(Json.AsI64(Json.Get(e, "color_start"))),
+            color_end: ClampRgb(Json.AsI64(Json.Get(e, "color_end"))),
+            delay_ticks: Json.AsI64(Json.Get(e, "delay_ticks")),
+            repeat_ticks: Json.AsI64(Json.Get(e, "repeat_ticks")),
+            offset_x: Json.AsI64(Json.Get(e, "offset_x")),
+            offset_y: Json.AsI64(Json.Get(e, "offset_y")),
+            offset_z: Json.AsI64(Json.Get(e, "offset_z")),
+            alpha: alpha
+        });
+        i += 1;
+    }
+    let doc = new VfxDocument { ok: true, error: "", name: parsed,
+        format: "blackengine.vfx-prefab/1", duration_ticks: duration,
+        loop: loopFlag, seed: seed, capacity: capacity, layers: layers, hash: 0 };
+    doc.hash = HashEncode(Encode(doc));
+    return doc;
+}
+
+pub fn HashEncode(text: string) -> int64 {
+    var h: int64 = 2166136261;
+    let bytes = text.AsBytes();
+    var i: int32 = 0;
+    while (i < bytes.Len()) {
+        h = ((h + bytes.Get(i)) * 16777619) % 2147483647;
+        i += 1;
+    }
+    return h;
+}
+
+// True when the document contains no editor-only built-in texture references.
+pub fn RuntimeBoundary(doc: VfxDocument) -> bool {
+    if (!doc.ok) { return false; }
+    var i: int32 = 0;
+    while (i < doc.layers.Len()) {
+        let t = doc.layers.Get(i).texture;
+        if (t.StartsWith("vfx_tex_") || naming.IsEditorOnlyPath(t)) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+// Bake all built-in textures into a project's assets/vfx/textures and rewrite
+// the document to project-relative paths before saving into the project.
+fn LastSlash(s: string) -> int32 {
+    var last: int32 = -1;
+    var i: int32 = 0;
+    while (i < s.Len()) {
+        if (s.Substr(i, 1) == "/") { last = i; }
+        i += 1;
+    }
+    return last;
+}
+
+pub fn BakeForProject(doc: VfxDocument, project_root: string, rel_out: string) -> bool {
+    if (!doc.ok || naming.IsEditorOnlyPath(rel_out) || !naming.IsVfxPrefab(rel_out)) { return false; }
+    var root = project_root;
+    if (root.EndsWith("/")) { root = root.Substr(0, root.Len() - 1); }
+    let texDir = root + "/assets/vfx/textures";
+    let dir = Sys.FsMkdirAll(texDir);
+    if (!Json.AsBool(Json.Get(dir, "ok"))) { return false; }
+    let layers: List<VfxLayer> = List.New();
+    var i: int32 = 0;
+    while (i < doc.layers.Len()) {
+        let l = CopyLayer(doc.layers.Get(i));
+        let spec = tex.Find(l.texture);
+        if (spec.ok) {
+            let sheet = tex.GenerateSheet(spec);
+            let rgba = png.EncodeRgbaCompressed(sheet.w, sheet.h, sheet.data);
+            let bytes = Bytes.New(rgba.Len());
+            var bi: int32 = 0;
+            while (bi < rgba.Len()) { bytes[bi] = rgba.Get(bi) as int32; bi += 1; }
+            let outName = "assets/vfx/textures/" + spec.id + ".png";
+            let saved = Sys.FsWriteByteBuf(root + "/" + outName, bytes);
+            if (!Json.AsBool(Json.Get(saved, "ok"))) { return false; }
+            l.texture = outName;
+        } else if (!ValidProjectTexture(l.texture)) {
+            return false;
+        }
+        layers.Push(CopyLayer(l));
+        i += 1;
+    }
+    let out = new VfxDocument { ok: true, error: "", name: doc.name,
+        format: doc.format, duration_ticks: doc.duration_ticks, loop: doc.loop,
+        seed: doc.seed, capacity: doc.capacity, layers: layers, hash: 0 };
+    out.hash = HashEncode(Encode(out));
+    let target = root + "/" + rel_out;
+    let parent = target.Substr(0, LastSlash(target) + 1);
+    Sys.FsMkdirAll(parent);
+    let saved = Sys.FsWriteTextAtomic(target, Encode(out));
+    return Json.AsBool(Json.Get(saved, "ok"));
+}

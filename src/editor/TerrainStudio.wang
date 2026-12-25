@@ -1,0 +1,693 @@
+// BlackEngine — built-in 3D non-model heightfield/terrain authoring model (editor-only).
+//
+// Deterministic Q16 heightfield + RGBA splat weights, integer value-noise/fbm
+// profiles, sculpt/splat/erosion tools, PNG previews, blackengine.terrain/1
+// export/validate and built-in named sample presets.
+// No top-level mutable globals; no wall clock, no RNG, no generated GLB/FBX.
+// Built-in sample assets are editor-only and never packaged into runtime players.
+
+import "../core/Image.wang" as image;
+import "../core/Png.wang" as png;
+@Version("1")
+
+let MAX_SIDE: int64 = 256;
+let MAX_PIXELS: int64 = 65536;
+let MAX_ERODE: int64 = 32;
+
+pub class TerrainDoc {
+    ok: bool;
+    error: string;
+    w: int64;
+    h: int64;
+    height: List<int64>;
+    splat: List<int64>;
+    seed: int64;
+    tile_size: int64;
+    erode_iterations: int64;
+    hash: int64;
+
+    pub fn Sculpt(cx: int64, cy: int64, radius: int64,
+                  strength: int64, mode: string) -> bool {
+        if (!self.ok || self.w < 1 || self.h < 1) { self.error = "empty terrain document"; return false; }
+        if (radius < 1 || radius > 256) { self.error = "invalid sculpt radius"; return false; }
+        if (mode != "raise" && mode != "lower" && mode != "smooth" &&
+            mode != "flatten" && mode != "noise") {
+            self.error = "unknown sculpt mode";
+            return false;
+        }
+        let s = Clamp(strength, 0, 65536);
+        let x0 = Clamp(cx - radius, 0, self.w - 1);
+        let x1 = Clamp(cx + radius, 0, self.w - 1);
+        let y0 = Clamp(cy - radius, 0, self.h - 1);
+        let y1 = Clamp(cy + radius, 0, self.h - 1);
+        var snapshot: List<int64> = List.New();
+        if (mode == "smooth" || mode == "flatten") { snapshot = CopyList(self.height); }
+        let centerIdx = (Clamp(cy, 0, self.h - 1) * self.w + Clamp(cx, 0, self.w - 1)) as int32;
+        let center = self.height.Get(centerIdx);
+        var y = y0;
+        while (y <= y1) {
+            var x = x0;
+            while (x <= x1) {
+                let dx = x - cx;
+                let dy = y - cy;
+                let dist = Isqrt(dx * dx + dy * dy);
+                if (dist <= radius) {
+                    let fall = SmoothQ((radius - dist) * 65536 / radius);
+                    let idx = (y * self.w + x) as int32;
+                    let cur = self.height.Get(idx);
+                    var next = cur;
+                    if (mode == "raise") {
+                        next = cur + s * fall / 65536;
+                    } else if (mode == "lower") {
+                        next = cur - s * fall / 65536;
+                    } else if (mode == "flatten") {
+                        next = cur + (center - cur) * fall / 65536;
+                    } else if (mode == "smooth") {
+                        let avg = NeighborAvg(self, snapshot, x, y);
+                        next = cur + (avg - cur) * fall / 65536;
+                    } else {
+                        let n = Hash2(x, y, self.seed + self.erode_iterations * 7919);
+                        let mag = (n - 32768) * s / 65536;
+                        next = cur + mag * fall / 65536;
+                    }
+                    self.height.Set(idx, Clamp(next, 0, 65535));
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        self.hash = ComputeHash(self);
+        self.error = "";
+        return true;
+    }
+
+    pub fn Splat(cx: int64, cy: int64, radius: int64,
+                 channel: int64, weight: int64) -> bool {
+        if (!self.ok || self.w < 1 || self.h < 1) { self.error = "empty terrain document"; return false; }
+        if (radius < 1 || radius > 256) { self.error = "invalid splat radius"; return false; }
+        if (channel < 0 || channel > 3) { self.error = "invalid splat channel"; return false; }
+        let wt = Clamp(weight, 0, 255);
+        let x0 = Clamp(cx - radius, 0, self.w - 1);
+        let x1 = Clamp(cx + radius, 0, self.w - 1);
+        let y0 = Clamp(cy - radius, 0, self.h - 1);
+        let y1 = Clamp(cy + radius, 0, self.h - 1);
+        var y = y0;
+        while (y <= y1) {
+            var x = x0;
+            while (x <= x1) {
+                let dx = x - cx;
+                let dy = y - cy;
+                let dist = Isqrt(dx * dx + dy * dy);
+                if (dist <= radius) {
+                    let fall = SmoothQ((radius - dist) * 65536 / radius);
+                    let idx = ((y * self.w + x) * 4 + channel) as int32;
+                    let old = self.splat.Get(idx);
+                    self.splat.Set(idx, Clamp(old + (wt - old) * fall / 65536, 0, 255));
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+        self.hash = ComputeHash(self);
+        self.error = "";
+        return true;
+    }
+
+    pub fn Erode(iterations: int64) -> bool {
+        if (!self.ok || self.w < 1 || self.h < 1) { self.error = "empty terrain document"; return false; }
+        if (iterations < 0 || iterations > MAX_ERODE) {
+            self.error = "invalid erosion iterations";
+            return false;
+        }
+        var it: int64 = 0;
+        while (it < iterations) {
+            let src = CopyList(self.height);
+            let dst = CopyList(src);
+            var y: int64 = 0;
+            while (y < self.h) {
+                var x: int64 = 0;
+                while (x < self.w) {
+                    let idx = (y * self.w + x) as int32;
+                    let cur = src.Get(idx);
+                    let l = NeighborClamped(src, self.w, self.h, x - 1, y);
+                    let r = NeighborClamped(src, self.w, self.h, x + 1, y);
+                    let u = NeighborClamped(src, self.w, self.h, x, y - 1);
+                    let d = NeighborClamped(src, self.w, self.h, x, y + 1);
+                    var low = l;
+                    var lowX = x - 1;
+                    var lowY = y;
+                    if (r < low) { low = r; lowX = x + 1; lowY = y; }
+                    if (u < low) { low = u; lowX = x; lowY = y - 1; }
+                    if (d < low) { low = d; lowX = x; lowY = y + 1; }
+                    let diff = cur - low;
+                    if (diff > 512) {
+                        let moveQ = (diff - 512) * 20000 / 65536;
+                        let lowIdx = (Clamp(lowY, 0, self.h - 1) * self.w +
+                            Clamp(lowX, 0, self.w - 1)) as int32;
+                        dst.Set(idx, Clamp(dst.Get(idx) - moveQ, 0, 65535));
+                        dst.Set(lowIdx, Clamp(dst.Get(lowIdx) + moveQ, 0, 65535));
+                    }
+                    x += 1;
+                }
+                y += 1;
+            }
+            var k: int32 = 0;
+            let n = dst.Len();
+            while (k < n) {
+                self.height.Set(k, dst.Get(k));
+                k += 1;
+            }
+            it += 1;
+        }
+        self.erode_iterations += iterations;
+        self.hash = ComputeHash(self);
+        self.error = "";
+        return true;
+    }
+
+    pub fn Export(path: string) -> bool {
+        if (!self.ok || self.w < 1 || self.h < 1) { self.error = "empty terrain document"; return false; }
+        if (path == "" || path.Contains("..")) { self.error = "invalid export path"; return false; }
+        let made = Sys.FsMkdirAll(path);
+        if (!Json.AsBool(Json.Get(made, "ok"))) { self.error = "cannot create output directory"; return false; }
+        let heightPng = ToBytes(HeightPngBytes(self));
+        let splatPng = ToBytes(SplatPngBytes(self));
+        let hSaved = Sys.FsWriteByteBuf(path + "/height.png", heightPng);
+        if (!Json.AsBool(Json.Get(hSaved, "ok"))) { self.error = "height.png write failed"; return false; }
+        let sSaved = Sys.FsWriteByteBuf(path + "/splat.png", splatPng);
+        if (!Json.AsBool(Json.Get(sSaved, "ok"))) { self.error = "splat.png write failed"; return false; }
+        let row = Json.Object();
+        Json.Put(row, "format", Json.FromString("blackengine.terrain/1"));
+        Json.Put(row, "version", Json.FromI64(1));
+        Json.Put(row, "w", Json.FromI64(self.w));
+        Json.Put(row, "h", Json.FromI64(self.h));
+        Json.Put(row, "seed", Json.FromI64(self.seed));
+        Json.Put(row, "tile_size", Json.FromI64(self.tile_size));
+        Json.Put(row, "erode_iterations", Json.FromI64(self.erode_iterations));
+        Json.Put(row, "height_encoding", Json.FromString("Q16"));
+        Json.Put(row, "hash", Json.FromString(ToString(self.hash)));
+        Json.Put(row, "files", Json.FromString("height.png,splat.png"));
+        Json.Put(row, "height", I64Array(self.height));
+        Json.Put(row, "splat", I64Array(self.splat));
+        let saved = Sys.FsWriteTextAtomic(path + "/terrain.json", Json.Stringify(row));
+        if (!Json.AsBool(Json.Get(saved, "ok"))) { self.error = "terrain.json write failed"; return false; }
+        self.error = "";
+        return true;
+    }
+}
+
+pub class TerrainNormal {
+    nx: int64;
+    ny: int64;
+    nz: int64;
+}
+
+pub class TerrainPreset {
+    name: string;
+    profile: string;
+    w: int64;
+    h: int64;
+    seed: int64;
+    tile_size: int64;
+    erode_iterations: int64;
+    tags: List<string>;
+    hash: int64;
+}
+
+fn Clamp(v: int64, lo: int64, hi: int64) -> int64 {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+fn AbsI(v: int64) -> int64 {
+    if (v < 0) { return 0 - v; }
+    return v;
+}
+
+fn NormalizeSeed(seed: int64) -> int64 {
+    return ((seed % 2147483647) + 2147483647) % 2147483647;
+}
+
+// Cubic smoothstep on Q16 input 0..65536 -> 0..65536.
+fn SmoothQ(t: int64) -> int64 {
+    let x = Clamp(t, 0, 65536);
+    let x2 = x * x / 65536;
+    return x2 * (196608 - 2 * x) / 65536;
+}
+
+fn Isqrt(v: int64) -> int64 {
+    if (v <= 0) { return 0; }
+    var x = v;
+    var y = (x + 1) / 2;
+    while (y < x) {
+        x = y;
+        y = (x + v / x) / 2;
+    }
+    return x;
+}
+
+fn TriangleQ(phase: int64) -> int64 {
+    var p = phase % 65536;
+    if (p < 0) { p += 65536; }
+    if (p < 32768) { return p * 2; }
+    return 65536 - (p - 32768) * 2;
+}
+
+// Pure integer 2D hash -> 0..65535. All products stay well below int64 range.
+fn Hash2(x: int64, y: int64, seed: int64) -> int64 {
+    let s = NormalizeSeed(seed);
+    var h = ((x * 374761393 + y * 668265263 + s * 1442695041) % 2147483647 + 2147483647) % 2147483647;
+    h = png.Xor32(h, h / 1024);
+    h = (h * 1274126177) % 2147483647;
+    return (h + h / 65536) % 65536;
+}
+
+fn ValueNoise(x: int64, y: int64, cell: int64, seed: int64) -> int64 {
+    var c = cell;
+    if (c < 2) { c = 2; }
+    let gx = x / c;
+    let gy = y / c;
+    let fx = (x % c) * 65536 / c;
+    let fy = (y % c) * 65536 / c;
+    let u = SmoothQ(fx);
+    let v = SmoothQ(fy);
+    let a = Hash2(gx, gy, seed);
+    let b = Hash2(gx + 1, gy, seed);
+    let c1 = Hash2(gx, gy + 1, seed);
+    let d = Hash2(gx + 1, gy + 1, seed);
+    let top = a + (b - a) * u / 65536;
+    let bot = c1 + (d - c1) * u / 65536;
+    return Clamp(top + (bot - top) * v / 65536, 0, 65535);
+}
+
+fn Fbm(x: int64, y: int64, baseCell: int64, octaves: int64, seed: int64) -> int64 {
+    var sum: int64 = 0;
+    var amp: int64 = 65536;
+    var norm: int64 = 0;
+    var cell = baseCell;
+    var o: int64 = 0;
+    while (o < octaves) {
+        let n = ValueNoise(x, y, cell, seed + o * 1013);
+        sum += n * amp / 65536;
+        norm += amp;
+        amp = amp / 2;
+        cell = cell / 2;
+        if (cell < 2) { cell = 2; }
+        o += 1;
+    }
+    return Clamp(sum * 65535 / norm, 0, 65535);
+}
+
+fn ProfileHeight(profile: string, x: int64, y: int64, w: int64, h: int64, seed: int64) -> int64 {
+    var sx: int64 = 32768;
+    var sy: int64 = 32768;
+    if (w > 1) { sx = x * 65536 / (w - 1); }
+    if (h > 1) { sy = y * 65536 / (h - 1); }
+    let dx = sx * 2 - 65536;
+    let dy = sy * 2 - 65536;
+    let r = Isqrt(dx * dx + dy * dy);
+    var cell = (w + h) / 8;
+    if (cell < 6) { cell = 6; }
+    if (cell > 48) { cell = 48; }
+    let n = Fbm(x, y, cell, 3, seed);
+
+    if (profile == "flat") { return 32768; }
+    if (profile == "hills") {
+        return Clamp(32768 + (n - 32768) * 3 / 4, 0, 65535);
+    }
+    if (profile == "ridges") {
+        let r1 = 65535 - AbsI(n * 2 - 65535);
+        let n2 = Fbm(x + 137, y + 91, cell / 2, 2, seed + 7907);
+        let r2 = 65535 - AbsI(n2 * 2 - 65535);
+        return Clamp((r1 * 3 + r2) / 4, 0, 65535);
+    }
+    if (profile == "island") {
+        let fall = Clamp(65536 - r * 65536 / 45875, 0, 65536);
+        return Clamp(6144 + (n * fall / 65536) * 3 / 4, 0, 65535);
+    }
+    if (profile == "crater") {
+        let rim = Clamp(65536 - AbsI(r - 36000) * 65536 / 16000, 0, 65536);
+        let bowl = Clamp(r * 65536 / 36000, 0, 65536);
+        return Clamp(6144 + bowl * (n * 2 / 3) / 65536 + rim * 28000 / 65536, 0, 65535);
+    }
+    if (profile == "canyon") {
+        let warp = (Fbm(x, 0, cell, 2, seed + 3313) - 32768) * 3 / 4;
+        let wall = Clamp(AbsI(dy - warp) * 65536 / 26000, 0, 65536);
+        return Clamp(4096 + (n * 3 / 4) * wall / 65536 + (65536 - wall) * 2500 / 65536, 0, 65535);
+    }
+    // dunes
+    let warp = (n - 32768) / 6;
+    let phase = (x * 3 + y + warp) * 65536 / 40;
+    let wave = TriangleQ(phase);
+    return Clamp(12000 + wave * (32768 + n / 2) / 65536, 0, 65535);
+}
+
+// Deterministic RGBA material weights from Q16 height:
+// R = grass/lowland, G = rock, B = snow, A = sand/water.
+fn SplatFromHeight(h: int64) -> List<int64> {
+    var out: List<int64> = List.New();
+    let water = Clamp((16384 - h) * 255 / 16384, 0, 255);
+    let grass = Clamp(255 - AbsI(h - 32768) * 255 / 32768, 0, 255);
+    let rock = Clamp(255 - AbsI(h - 49152) * 255 / 49152, 0, 255);
+    let snow = Clamp((h - 49152) * 255 / 16384, 0, 255);
+    out.Push(grass);
+    out.Push(rock);
+    out.Push(snow);
+    out.Push(water);
+    return out;
+}
+
+fn CopyList(src: List<int64>) -> List<int64> {
+    var out: List<int64> = List.New();
+    var i: int32 = 0;
+    let n = src.Len();
+    while (i < n) {
+        out.Push(src.Get(i));
+        i += 1;
+    }
+    return out;
+}
+
+fn ListFoldHash(values: List<int64>, h0: int64) -> int64 {
+    var h = h0;
+    var i: int32 = 0;
+    let n = values.Len();
+    while (i < n) {
+        let v = values.Get(i);
+        h = png.Xor32(h, ((v % 2147483647) + 2147483647) % 2147483647);
+        h = (h * 48271) % 2147483647;
+        i += 1;
+    }
+    return h;
+}
+
+pub fn ComputeHash(doc: TerrainDoc) -> int64 {
+    var h: int64 = 2166136261;
+    let meta: List<int64> = [doc.w, doc.h, doc.seed, doc.tile_size, doc.erode_iterations];
+    h = ListFoldHash(meta, h);
+    h = ListFoldHash(doc.height, h);
+    h = ListFoldHash(doc.splat, h);
+    return h;
+}
+
+fn InvalidDoc(reason: string) -> TerrainDoc {
+    return new TerrainDoc {
+        ok: false, error: reason, w: 0, h: 0,
+        height: List.New(), splat: List.New(),
+        seed: 0, tile_size: 0, erode_iterations: 0, hash: 0
+    };
+}
+
+pub fn New(w: int64, h: int64, seed: int64, profile: string) -> TerrainDoc {
+    if (w < 1 || h < 1 || w > MAX_SIDE || h > MAX_SIDE || w * h > MAX_PIXELS) {
+        return InvalidDoc("invalid dimensions");
+    }
+    if (profile != "flat" && profile != "hills" && profile != "ridges" &&
+        profile != "island" && profile != "crater" && profile != "canyon" &&
+        profile != "dunes") {
+        return InvalidDoc("unknown profile: " + profile);
+    }
+    let s = NormalizeSeed(seed);
+    var height: List<int64> = List.New();
+    var splat: List<int64> = List.New();
+    var y: int64 = 0;
+    while (y < h) {
+        var x: int64 = 0;
+        while (x < w) {
+            let hv = ProfileHeight(profile, x, y, w, h, s);
+            height.Push(hv);
+            let sv = SplatFromHeight(hv);
+            splat.Push(sv.Get(0));
+            splat.Push(sv.Get(1));
+            splat.Push(sv.Get(2));
+            splat.Push(sv.Get(3));
+            x += 1;
+        }
+        y += 1;
+    }
+    let doc = new TerrainDoc {
+        ok: true, error: "", w: w, h: h, height: height, splat: splat,
+        seed: s, tile_size: 64, erode_iterations: 0, hash: 0
+    };
+    doc.hash = ComputeHash(doc);
+    return doc;
+}
+
+pub fn HeightAt(doc: TerrainDoc, x: int64, y: int64) -> int64 {
+    if (!doc.ok || x < 0 || y < 0 || x >= doc.w || y >= doc.h) { return 0; }
+    return doc.height.Get((y * doc.w + x) as int32);
+}
+
+fn NeighborAvg(doc: TerrainDoc, src: List<int64>, x: int64, y: int64) -> int64 {
+    var sum: int64 = 0;
+    var count: int64 = 0;
+    var oy: int64 = -1;
+    while (oy <= 1) {
+        var ox: int64 = -1;
+        while (ox <= 1) {
+            if (ox != 0 || oy != 0) {
+                let nx = Clamp(x + ox, 0, doc.w - 1);
+                let ny = Clamp(y + oy, 0, doc.h - 1);
+                sum += src.Get((ny * doc.w + nx) as int32);
+                count += 1;
+            }
+            ox += 1;
+        }
+        oy += 1;
+    }
+    return sum / count;
+}
+
+pub fn Sculpt(doc: TerrainDoc, cx: int64, cy: int64, radius: int64,
+              strength: int64, mode: string) -> bool {
+    return doc.Sculpt(cx, cy, radius, strength, mode);
+}
+
+pub fn Splat(doc: TerrainDoc, cx: int64, cy: int64, radius: int64,
+             channel: int64, weight: int64) -> bool {
+    return doc.Splat(cx, cy, radius, channel, weight);
+}
+
+fn NeighborClamped(src: List<int64>, w: int64, h: int64, x: int64, y: int64) -> int64 {
+    return src.Get((Clamp(y, 0, h - 1) * w + Clamp(x, 0, w - 1)) as int32);
+}
+
+// Deterministic thermal talus relaxation over a double-buffered heightfield.
+pub fn Erode(doc: TerrainDoc, iterations: int64) -> bool {
+    return doc.Erode(iterations);
+}
+
+pub fn NormalAt(doc: TerrainDoc, x: int64, y: int64) -> TerrainNormal {
+    if (!doc.ok || x < 0 || y < 0 || x >= doc.w || y >= doc.h) {
+        return new TerrainNormal { nx: 0, ny: 0, nz: 65536 };
+    }
+    let hl = HeightAt(doc, x - 1, y);
+    let hr = HeightAt(doc, x + 1, y);
+    let hu = HeightAt(doc, x, y - 1);
+    let hd = HeightAt(doc, x, y + 1);
+    // Full Q16 height span maps to tile_size/8 world units over one pixel.
+    let gx = Clamp(-(hr - hl) * doc.tile_size / 16, -262144, 262144);
+    let gy = Clamp(-(hd - hu) * doc.tile_size / 16, -262144, 262144);
+    let len = Isqrt(gx * gx + gy * gy + 65536 * 65536);
+    return new TerrainNormal {
+        nx: gx * 65536 / len,
+        ny: gy * 65536 / len,
+        nz: 65536 * 65536 / len
+    };
+}
+
+pub fn FrameHash(doc: TerrainDoc) -> int64 {
+    return ComputeHash(doc);
+}
+
+// 8-bit grayscale PNG (R=G=B=height>>8, A=255) encoded via png.EncodeRgba.
+pub fn HeightPngBytes(doc: TerrainDoc) -> List<int64> {
+    if (!doc.ok || doc.w < 1 || doc.h < 1) { return List.New(); }
+    var rgba: List<int64> = List.New();
+    var i: int32 = 0;
+    let n = doc.height.Len();
+    while (i < n) {
+        let v = doc.height.Get(i) / 256;
+        rgba.Push(v);
+        rgba.Push(v);
+        rgba.Push(v);
+        rgba.Push(255);
+        i += 1;
+    }
+    return png.EncodeRgba(doc.w, doc.h, rgba);
+}
+
+pub fn SplatPngBytes(doc: TerrainDoc) -> List<int64> {
+    if (!doc.ok || doc.w < 1 || doc.h < 1) { return List.New(); }
+    return png.EncodeRgba(doc.w, doc.h, doc.splat);
+}
+
+fn ToBytes(values: List<int64>) -> bytes {
+    let out = Bytes.New(values.Len());
+    var i: int32 = 0;
+    let n = values.Len();
+    while (i < n) {
+        out[i] = values.Get(i) as int32;
+        i += 1;
+    }
+    return out;
+}
+
+// Shaded relief + splat tint onto an editor RGB8 image, scaled into (x,y,w,h).
+pub fn Preview(doc: TerrainDoc, img: image.Image, x: int64, y: int64, w: int64, h: int64) -> bool {
+    if (!doc.ok || doc.w < 1 || doc.h < 1 || w < 1 || h < 1) { return false; }
+    let lightX = -16384;
+    let lightY = -24576;
+    let lightZ = 39322;
+    var py: int64 = 0;
+    while (py < h) {
+        let sy = Clamp(py * doc.h / h, 0, doc.h - 1);
+        var px: int64 = 0;
+        while (px < w) {
+            let sx = Clamp(px * doc.w / w, 0, doc.w - 1);
+            let idx = (sy * doc.w + sx) as int32;
+            let hv = doc.height.Get(idx);
+            let n = NormalAt(doc, sx, sy);
+            let dot = (n.nx * lightX + n.ny * lightY + n.nz * lightZ) / 65536;
+            let shade = Clamp(115 + dot * 90 / 65536, 45, 210);
+            let si = idx * 4;
+            let sr = doc.splat.Get(si);
+            let sg = doc.splat.Get(si + 1);
+            let sb = doc.splat.Get(si + 2);
+            let sa = doc.splat.Get(si + 3);
+            let total = sr + sg + sb + sa;
+            var cr: int64 = 96;
+            var cg: int64 = 128;
+            var cb: int64 = 80;
+            if (total > 0) {
+                cr = (sr * 82 + sg * 132 + sb * 225 + sa * 202) / total;
+                cg = (sr * 146 + sg * 112 + sb * 232 + sa * 186) / total;
+                cb = (sr * 72 + sg * 98 + sb * 240 + sa * 140) / total;
+            }
+            image.Plot(img, x + px, y + py,
+                Clamp(cr * shade / 100, 0, 255),
+                Clamp(cg * shade / 100, 0, 255),
+                Clamp(cb * shade / 100, 0, 255));
+            px += 1;
+        }
+        py += 1;
+    }
+    return true;
+}
+
+// Writes blackengine.terrain/1 JSON + height.png + splat.png into `path`.
+pub fn Export(doc: TerrainDoc, path: string) -> bool {
+    return doc.Export(path);
+}
+
+fn I64Array(values: List<int64>) -> json {
+    let out = Json.Array();
+    var i: int32 = 0;
+    let n = values.Len();
+    while (i < n) {
+        Json.Push(out, Json.FromI64(values.Get(i)));
+        i += 1;
+    }
+    return out;
+}
+
+fn ReadI64Array(arr: json, expected: int64, lo: int64, hi: int64) -> List<int64> {
+    var out: List<int64> = List.New();
+    if (Json.Type(arr) != "array" || Json.Len(arr) != expected) { return out; }
+    var i: int64 = 0;
+    while (i < expected) {
+        let v = Json.AsI64(Json.Get(arr, "[" + ToString(i) + "]"));
+        if (v < lo || v > hi) { return List.New(); }
+        out.Push(v);
+        i += 1;
+    }
+    return out;
+}
+
+// Schema + size + value range + recomputed hash consistency check.
+pub fn Validate(text: string) -> TerrainDoc {
+    let trimmed = text.Trim();
+    if (!trimmed.StartsWith(r#"{"#) || !trimmed.EndsWith(r#"}"#)) {
+        return InvalidDoc("invalid terrain JSON");
+    }
+    let row = Json.Parse(trimmed);
+    if (Json.Type(row) != "object") { return InvalidDoc("terrain JSON is not an object"); }
+    if (Json.AsString(Json.Get(row, "format")) != "blackengine.terrain/1") {
+        return InvalidDoc("bad terrain format");
+    }
+    if (Json.AsI64(Json.Get(row, "version")) != 1) { return InvalidDoc("bad terrain version"); }
+    if (Json.AsString(Json.Get(row, "height_encoding")) != "Q16") {
+        return InvalidDoc("bad height encoding");
+    }
+    let w = Json.AsI64(Json.Get(row, "w"));
+    let h = Json.AsI64(Json.Get(row, "h"));
+    if (w < 1 || h < 1 || w > MAX_SIDE || h > MAX_SIDE || w * h > MAX_PIXELS) {
+        return InvalidDoc("invalid terrain dimensions");
+    }
+    let seed = Json.AsI64(Json.Get(row, "seed"));
+    let tileSize = Json.AsI64(Json.Get(row, "tile_size"));
+    let erode = Json.AsI64(Json.Get(row, "erode_iterations"));
+    if (seed < 0 || seed > 2147483646 || tileSize < 1 || tileSize > 256 ||
+        erode < 0 || erode > MAX_ERODE) {
+        return InvalidDoc("invalid terrain metadata");
+    }
+    let heights = ReadI64Array(Json.Get(row, "height"), w * h, 0, 65535);
+    if (heights.Len() != w * h) { return InvalidDoc("height array size or range mismatch"); }
+    let splats = ReadI64Array(Json.Get(row, "splat"), w * h * 4, 0, 255);
+    if (splats.Len() != w * h * 4) { return InvalidDoc("splat array size or range mismatch"); }
+    let doc = new TerrainDoc {
+        ok: true, error: "", w: w, h: h, height: heights, splat: splats,
+        seed: seed, tile_size: tileSize, erode_iterations: erode, hash: 0
+    };
+    let computed = ComputeHash(doc);
+    if (Json.AsString(Json.Get(row, "hash")) != ToString(computed)) {
+        return InvalidDoc("terrain hash mismatch");
+    }
+    doc.hash = computed;
+    return doc;
+}
+
+fn CopyStrings(src: List<string>) -> List<string> {
+    var out: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < src.Len()) {
+        out.Push(src.Get(i));
+        i += 1;
+    }
+    return out;
+}
+
+fn PresetFrom(name: string, profile: string, w: int64, h: int64, seed: int64,
+              erode: int64, tags: List<string>) -> TerrainPreset {
+    let doc = New(w, h, seed, profile);
+    Erode(doc, erode);
+    return new TerrainPreset {
+        name: name, profile: profile, w: w, h: h, seed: doc.seed,
+        tile_size: doc.tile_size, erode_iterations: doc.erode_iterations,
+        tags: CopyStrings(tags), hash: doc.hash
+    };
+}
+
+// Eight deterministic editor-only named sample heightmap presets.
+pub fn BuiltinPresets() -> List<TerrainPreset> {
+    var out: List<TerrainPreset> = List.New();
+    out.Push(PresetFrom("meadow", "hills", 48, 48, 1011, 1, ["grass", "rolling", "starter"]));
+    out.Push(PresetFrom("volcano", "crater", 48, 48, 2027, 2, ["crater", "rock", "highlands"]));
+    out.Push(PresetFrom("valley", "canyon", 48, 48, 3041, 2, ["river", "canyon", "lowlands"]));
+    out.Push(PresetFrom("mesa", "ridges", 48, 48, 4057, 3, ["plateau", "rock", "dry"]));
+    out.Push(PresetFrom("archipelago", "island", 48, 48, 5077, 1, ["islands", "coast", "water"]));
+    out.Push(PresetFrom("snowpeak", "ridges", 48, 48, 6091, 2, ["alpine", "snow", "steep"]));
+    out.Push(PresetFrom("desert", "dunes", 48, 48, 7103, 0, ["sand", "dunes", "dry"]));
+    out.Push(PresetFrom("cavern", "crater", 48, 48, 8117, 4, ["cave", "bowl", "dark"]));
+    return out;
+}
+
+pub fn PresetDoc(preset: TerrainPreset) -> TerrainDoc {
+    let doc = New(preset.w, preset.h, preset.seed, preset.profile);
+    if (preset.erode_iterations > 0) { Erode(doc, preset.erode_iterations); }
+    return doc;
+}
+
+// Free-function facades (same names as TerrainDoc methods).
+pub fn FrameHashOf(doc: TerrainDoc) -> int64 { return doc.hash; }

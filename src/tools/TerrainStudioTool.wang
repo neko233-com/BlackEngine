@@ -1,0 +1,469 @@
+// BlackEngine — Terrain Studio CLI (editor-only built-in 3D heightfield assets).
+//
+// Usage: wang run src/tools/TerrainStudioTool.wang -- <command> [args...]
+//   catalog                                      one-line JSON of built-in presets
+//   bake <outDir>                                catalog.json + height/splat/JSON/preview
+//   new <profile> <w> <h> <seed> <outDir>        terrain.json + height.png + splat.png
+//   validate <json>                              blackengine.terrain/1 or catalog schema + hash
+//   preview <json> <out.png>                     shaded relief PNG from terrain JSON
+//
+// Built-in assets are editor-only: never written into a project's assets/ folder
+// or into runtime player builds. No GLB/FBX model output.
+
+import os;
+import "../core/Image.wang" as image;
+import "../core/Png.wang" as png;
+import "../editor/TerrainStudio.wang" as ts;
+@Version("1")
+
+class BakeState {
+    out_dir: string;
+    files: json;
+    bytes: int64;
+    error: string;
+
+    fn Record(name: string, data: bytes) -> bool {
+        if (data.Len() < 8) {
+            self.error = "empty file: " + name;
+            return false;
+        }
+        let row = Json.Object();
+        Json.Put(row, "name", Json.FromString(name));
+        Json.Put(row, "sha256", Json.FromString(ShaOfBytes(data)));
+        Json.Put(row, "bytes", Json.FromI64(data.Len() as int64));
+        Json.Push(self.files, row);
+        self.bytes += data.Len() as int64;
+        return true;
+    }
+
+    fn Write(name: string, data: bytes) -> bool {
+        let path = self.out_dir + "/" + name;
+        let saved = Sys.FsWriteByteBuf(path, data);
+        if (!Json.AsBool(Json.Get(saved, "ok"))) {
+            self.error = "write failed: " + name;
+            return false;
+        }
+        return self.Record(name, data);
+    }
+}
+
+fn Emit(row: json) {
+    Io.Println(Json.Stringify(row));
+}
+
+fn Fail(reason: string) {
+    let row = Json.Object();
+    Json.Put(row, "ok", Json.FromBool(false));
+    Json.Put(row, "error", Json.FromString(reason));
+    Emit(row);
+}
+
+fn Ok(action: string) -> json {
+    let row = Json.Object();
+    Json.Put(row, "ok", Json.FromBool(true));
+    Json.Put(row, "action", Json.FromString(action));
+    return row;
+}
+
+fn I64Array(values: List<int64>) -> json {
+    let arr = Json.Array();
+    var i: int32 = 0;
+    while (i < values.Len()) {
+        Json.Push(arr, Json.FromI64(values.Get(i)));
+        i += 1;
+    }
+    return arr;
+}
+
+fn StringArray(values: List<string>) -> json {
+    let arr = Json.Array();
+    var i: int32 = 0;
+    while (i < values.Len()) {
+        Json.Push(arr, Json.FromString(values.Get(i)));
+        i += 1;
+    }
+    return arr;
+}
+
+fn PngBytes(values: List<int64>) -> bytes {
+    let out = Bytes.New(values.Len());
+    var i: int32 = 0;
+    let n = values.Len();
+    while (i < n) {
+        out[i] = values.Get(i) as int32;
+        i += 1;
+    }
+    return out;
+}
+
+fn WriteByteList(path: string, values: List<int64>) -> bool {
+    if (values.Len() < 8) { return false; }
+    let saved = Sys.FsWriteByteBuf(path, PngBytes(values));
+    return Json.AsBool(Json.Get(saved, "ok"));
+}
+
+fn ShaOfBytes(data: bytes) -> string {
+    return Crypto.Sha256Hex(Crypto.HexEncode(data));
+}
+
+fn ReadText(path: string) -> string {
+    let stat = Sys.FsStat(path, false);
+    if (!Json.AsBool(Json.Get(stat, "ok"))) { return ""; }
+    let info = Json.Get(stat, "value");
+    if (!Json.AsBool(Json.Get(info, "is_file")) || Json.AsBool(Json.Get(info, "is_symlink"))) { return ""; }
+    let size = Json.AsI64(Json.Get(info, "size"));
+    if (size < 2 || size > 268435456) { return ""; }
+    let result = Sys.FsReadText(path);
+    if (!Json.AsBool(Json.Get(result, "ok"))) { return ""; }
+    return Json.AsString(Json.Get(result, "value"));
+}
+
+fn ReadBytes(path: string) -> bytes {
+    let stat = Sys.FsStat(path, false);
+    if (!Json.AsBool(Json.Get(stat, "ok"))) { return Bytes.New(0); }
+    let info = Json.Get(stat, "value");
+    if (!Json.AsBool(Json.Get(info, "is_file")) || Json.AsBool(Json.Get(info, "is_symlink"))) { return Bytes.New(0); }
+    let size = Json.AsI64(Json.Get(info, "size"));
+    if (size < 8 || size > 268435456) { return Bytes.New(0); }
+    let data = Sys.FsReadByteBuf(path);
+    if (data.Len() as int64 != size) { return Bytes.New(0); }
+    return data;
+}
+
+fn LowerSeg(s: string) -> string { return s.ToLower(); }
+
+// Refuse any path containing an "assets" directory segment (runtime player
+// packaging boundary) or escaping the workspace with "..".
+fn ForbiddenPath(path: string) -> bool {
+    if (path.Contains("..")) { return true; }
+    let parts = path.Replace("\\", "/").Split("/");
+    var i: int32 = 0;
+    while (i < parts.Len()) {
+        if (LowerSeg(parts.Get(i)) == "assets") { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn DirOf(path: string) -> string {
+    let parts = path.Replace("\\", "/").Split("/");
+    if (parts.Len() <= 1) { return "."; }
+    var out = parts.Get(0);
+    var i: int32 = 1;
+    while (i < parts.Len() - 1) {
+        let seg = parts.Get(i);
+        if (out == "" && seg == "") { out = "/"; }
+        else if (out == "/") { out = out + seg; }
+        else { out = out + "/" + seg; }
+        i += 1;
+    }
+    if (out == "") { return "."; }
+    return out;
+}
+
+fn IsPngSignature(data: bytes) -> bool {
+    if (data.Len() < 24) { return false; }
+    let sig = [137, 80, 78, 71, 13, 10, 26, 10];
+    var i: int32 = 0;
+    while (i < 8) {
+        if (data[i] as int64 != sig.Get(i)) { return false; }
+        i += 1;
+    }
+    return true;
+}
+
+fn PngWidth(data: bytes) -> int64 {
+    var v: int64 = 0;
+    var i: int32 = 16;
+    while (i < 20) {
+        v = v * 256 + (data[i] as int64);
+        i += 1;
+    }
+    return v;
+}
+
+fn PngHeight(data: bytes) -> int64 {
+    var v: int64 = 0;
+    var i: int32 = 20;
+    while (i < 24) {
+        v = v * 256 + (data[i] as int64);
+        i += 1;
+    }
+    return v;
+}
+
+fn PresetRow(p: ts.TerrainPreset) -> json {
+    let item = Json.Object();
+    Json.Put(item, "name", Json.FromString(p.name));
+    Json.Put(item, "profile", Json.FromString(p.profile));
+    Json.Put(item, "w", Json.FromI64(p.w));
+    Json.Put(item, "h", Json.FromI64(p.h));
+    Json.Put(item, "seed", Json.FromI64(p.seed));
+    Json.Put(item, "tile_size", Json.FromI64(p.tile_size));
+    Json.Put(item, "erode_iterations", Json.FromI64(p.erode_iterations));
+    Json.Put(item, "tags", StringArray(p.tags));
+    Json.Put(item, "hash", Json.FromString(ToString(p.hash)));
+    return item;
+}
+
+fn CatalogRow() -> json {
+    let presets = ts.BuiltinPresets();
+    let row = Ok("catalog");
+    Json.Put(row, "tool", Json.FromString("terrain-studio"));
+    Json.Put(row, "format", Json.FromString("terrain-studio-assets/1"));
+    Json.Put(row, "version", Json.FromI64(1));
+    Json.Put(row, "editor_only", Json.FromBool(true));
+    Json.Put(row, "preset_count", Json.FromI64(presets.Len() as int64));
+    let list = Json.Array();
+    var i: int32 = 0;
+    while (i < presets.Len()) {
+        Json.Push(list, PresetRow(presets.Get(i)));
+        i += 1;
+    }
+    Json.Put(row, "presets", list);
+    return row;
+}
+
+fn CmdCatalog() {
+    Emit(CatalogRow());
+}
+
+fn CmdBake(outDir: string) {
+    if (outDir == "" || ForbiddenPath(outDir)) {
+        Fail("editor-only assets cannot be written into a project assets/ path");
+        return;
+    }
+    let made = Sys.FsMkdirAll(outDir);
+    if (!Json.AsBool(Json.Get(made, "ok"))) { Fail("cannot create output directory: " + outDir); return; }
+    let state = new BakeState { out_dir: outDir, files: Json.Array(), bytes: 0, error: "" };
+    let presets = ts.BuiltinPresets();
+    let plist = Json.Array();
+    var i: int32 = 0;
+    while (i < presets.Len()) {
+        let p = presets.Get(i);
+        let subDir = outDir + "/" + p.name;
+        let doc = ts.PresetDoc(p);
+        if (!doc.Export(subDir)) { Fail("export failed: " + p.name + ": " + doc.error); return; }
+        let jsonRel = p.name + "/terrain.json";
+        let heightRel = p.name + "/height.png";
+        let splatRel = p.name + "/splat.png";
+        let jsonData = ReadBytes(outDir + "/" + jsonRel);
+        let heightData = ReadBytes(outDir + "/" + heightRel);
+        let splatData = ReadBytes(outDir + "/" + splatRel);
+        if (!state.Record(jsonRel, jsonData) ||
+            !state.Record(heightRel, heightData) ||
+            !state.Record(splatRel, splatData)) {
+            Fail(state.error);
+            return;
+        }
+        let canvas = image.ImageNew(64, 64);
+        ts.Preview(doc, canvas, 0, 0, 64, 64);
+        let previewRel = p.name + ".preview.png";
+        if (!state.Write(previewRel, PngBytes(png.Encode(canvas.w, canvas.h, canvas.rgb)))) {
+            Fail(state.error);
+            return;
+        }
+        let item = PresetRow(p);
+        Json.Put(item, "json", Json.FromString(jsonRel));
+        Json.Put(item, "height", Json.FromString(heightRel));
+        Json.Put(item, "splat", Json.FromString(splatRel));
+        Json.Put(item, "preview", Json.FromString(previewRel));
+        Json.Push(plist, item);
+        i += 1;
+    }
+    let catalog = Json.Object();
+    Json.Put(catalog, "format", Json.FromString("terrain-studio-assets/1"));
+    Json.Put(catalog, "version", Json.FromI64(1));
+    Json.Put(catalog, "editor_only", Json.FromBool(true));
+    Json.Put(catalog, "preset_count", Json.FromI64(presets.Len() as int64));
+    Json.Put(catalog, "presets", plist);
+    Json.Put(catalog, "files", state.files);
+    let saved = Sys.FsWriteTextAtomic(outDir + "/catalog.json", Json.Stringify(catalog));
+    if (!Json.AsBool(Json.Get(saved, "ok"))) { Fail("catalog.json write failed"); return; }
+    let row = Ok("bake");
+    Json.Put(row, "out_dir", Json.FromString(outDir));
+    Json.Put(row, "presets", Json.FromI64(presets.Len() as int64));
+    Json.Put(row, "files", Json.FromI64(Json.Len(state.files)));
+    Json.Put(row, "bytes", Json.FromI64(state.bytes));
+    Emit(row);
+}
+
+fn CmdNew(profile: string, w: int64, h: int64, seed: int64, outDir: string) {
+    if (outDir == "" || ForbiddenPath(outDir)) {
+        Fail("editor-only output cannot target a project assets/ path");
+        return;
+    }
+    if (w < 1 || h < 1 || w > 256 || h > 256 || w * h > 65536) {
+        Fail("dimensions must be 1..256 (<= 65536 pixels)");
+        return;
+    }
+    let doc = ts.New(w, h, seed, profile);
+    if (!doc.ok) { Fail(doc.error); return; }
+    if (!doc.Export(outDir)) { Fail(doc.error); return; }
+    let text = ReadText(outDir + "/terrain.json");
+    let check = ts.Validate(text);
+    if (!check.ok) { Fail("exported terrain failed validation: " + check.error); return; }
+    let heightData = ReadBytes(outDir + "/height.png");
+    let splatData = ReadBytes(outDir + "/splat.png");
+    let row = Ok("new");
+    Json.Put(row, "out_dir", Json.FromString(outDir));
+    Json.Put(row, "profile", Json.FromString(profile));
+    Json.Put(row, "w", Json.FromI64(doc.w));
+    Json.Put(row, "h", Json.FromI64(doc.h));
+    Json.Put(row, "seed", Json.FromI64(doc.seed));
+    Json.Put(row, "tile_size", Json.FromI64(doc.tile_size));
+    Json.Put(row, "erode_iterations", Json.FromI64(doc.erode_iterations));
+    Json.Put(row, "hash", Json.FromString(ToString(doc.hash)));
+    Json.Put(row, "height_sha256", Json.FromString(ShaOfBytes(heightData)));
+    Json.Put(row, "splat_sha256", Json.FromString(ShaOfBytes(splatData)));
+    Json.Put(row, "bytes", Json.FromI64(heightData.Len() as int64 + splatData.Len() as int64 +
+        (text.Len() as int64)));
+    Emit(row);
+}
+
+fn HasFile(files: json, name: string) -> bool {
+    var i: int64 = 0;
+    while (i < Json.Len(files)) {
+        let entry = Json.Get(files, "[" + ToString(i) + "]");
+        if (Json.AsString(Json.Get(entry, "name")) == name) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn ValidateCatalog(catalog: json, baseDir: string) -> string {
+    if (Json.Type(catalog) != "object") { return "catalog is not a JSON object"; }
+    if (Json.AsString(Json.Get(catalog, "format")) != "terrain-studio-assets/1") { return "bad catalog format"; }
+    if (!Json.AsBool(Json.Get(catalog, "editor_only"))) { return "editor_only must be true"; }
+    if (Json.AsI64(Json.Get(catalog, "version")) != 1) { return "bad catalog version"; }
+    let presets = Json.Get(catalog, "presets");
+    let files = Json.Get(catalog, "files");
+    if (Json.Type(presets) != "array" || Json.Len(presets) < 8) { return "expected at least 8 presets"; }
+    if (Json.Type(files) != "array" || Json.Len(files) < 1) { return "missing files array"; }
+    if (Json.AsI64(Json.Get(catalog, "preset_count")) != Json.Len(presets)) { return "preset_count mismatch"; }
+    var i: int64 = 0;
+    while (i < Json.Len(presets)) {
+        let item = Json.Get(presets, "[" + ToString(i) + "]");
+        let name = Json.AsString(Json.Get(item, "name"));
+        let hash = Json.AsString(Json.Get(item, "hash"));
+        let jsonRel = Json.AsString(Json.Get(item, "json"));
+        let heightRel = Json.AsString(Json.Get(item, "height"));
+        let splatRel = Json.AsString(Json.Get(item, "splat"));
+        let previewRel = Json.AsString(Json.Get(item, "preview"));
+        if (Json.Type(Json.Get(item, "tags")) != "array" || Json.Len(Json.Get(item, "tags")) < 1) {
+            return "missing tags: " + name;
+        }
+        let text = ReadText(baseDir + "/" + jsonRel);
+        let doc = ts.Validate(text);
+        if (!doc.ok) { return "invalid preset terrain " + name + ": " + doc.error; }
+        if (hash != ToString(doc.hash)) { return "preset hash mismatch: " + name; }
+        if (!HasFile(files, jsonRel) || !HasFile(files, heightRel) ||
+            !HasFile(files, splatRel) || !HasFile(files, previewRel)) {
+            return "missing preset file reference: " + name;
+        }
+        i += 1;
+    }
+    var total: int64 = 0;
+    i = 0;
+    while (i < Json.Len(files)) {
+        let entry = Json.Get(files, "[" + ToString(i) + "]");
+        let name = Json.AsString(Json.Get(entry, "name"));
+        let expectedHash = Json.AsString(Json.Get(entry, "sha256"));
+        let expectedBytes = Json.AsI64(Json.Get(entry, "bytes"));
+        let data = ReadBytes(baseDir + "/" + name);
+        if (data.Len() == 0) { return "missing or empty file: " + name; }
+        if (data.Len() as int64 != expectedBytes) { return "size mismatch: " + name; }
+        if (ShaOfBytes(data) != expectedHash) { return "sha256 mismatch: " + name; }
+        if (name.EndsWith(".png") && !IsPngSignature(data)) { return "invalid PNG signature: " + name; }
+        total += data.Len() as int64;
+        i += 1;
+    }
+    return "";
+}
+
+fn CmdValidate(path: string) {
+    let text = ReadText(path);
+    if (text == "") { Fail("terrain JSON missing or unreadable"); return; }
+    let trimmed = text.Trim();
+    if (!trimmed.StartsWith(r#"{"#) || !trimmed.EndsWith(r#"}"#)) { Fail("invalid terrain JSON"); return; }
+    let row = Json.Parse(trimmed);
+    if (Json.Type(row) != "object") { Fail("JSON is not an object"); return; }
+    let format = Json.AsString(Json.Get(row, "format"));
+    if (format == "terrain-studio-assets/1") {
+        let err = ValidateCatalog(row, DirOf(path));
+        if (err != "") { Fail(err); return; }
+        let out = Ok("validate");
+        Json.Put(out, "kind", Json.FromString("catalog"));
+        Json.Put(out, "path", Json.FromString(path));
+        Json.Put(out, "presets", Json.FromI64(Json.Len(Json.Get(row, "presets"))));
+        Json.Put(out, "files", Json.FromI64(Json.Len(Json.Get(row, "files"))));
+        Emit(out);
+        return;
+    }
+    let doc = ts.Validate(trimmed);
+    if (!doc.ok) { Fail(doc.error); return; }
+    let base = DirOf(path);
+    let heightData = ReadBytes(base + "/height.png");
+    let splatData = ReadBytes(base + "/splat.png");
+    if (!IsPngSignature(heightData) || !IsPngSignature(splatData)) {
+        Fail("missing or invalid companion height.png / splat.png");
+        return;
+    }
+    if (PngWidth(heightData) != doc.w || PngHeight(heightData) != doc.h ||
+        PngWidth(splatData) != doc.w || PngHeight(splatData) != doc.h) {
+        Fail("companion PNG dimensions mismatch");
+        return;
+    }
+    let out = Ok("validate");
+    Json.Put(out, "kind", Json.FromString("terrain"));
+    Json.Put(out, "path", Json.FromString(path));
+    Json.Put(out, "format", Json.FromString("blackengine.terrain/1"));
+    Json.Put(out, "w", Json.FromI64(doc.w));
+    Json.Put(out, "h", Json.FromI64(doc.h));
+    Json.Put(out, "seed", Json.FromI64(doc.seed));
+    Json.Put(out, "hash", Json.FromString(ToString(doc.hash)));
+    Json.Put(out, "files", Json.FromI64(2));
+    Emit(out);
+}
+
+fn CmdPreview(jsonPath: string, outPath: string) {
+    if (outPath == "" || ForbiddenPath(outPath)) {
+        Fail("editor-only output cannot target a project assets/ path");
+        return;
+    }
+    let text = ReadText(jsonPath);
+    let doc = ts.Validate(text);
+    if (!doc.ok) { Fail(doc.error); return; }
+    let img = image.ImageNew(doc.w, doc.h);
+    if (!ts.Preview(doc, img, 0, 0, doc.w, doc.h)) { Fail("preview failed"); return; }
+    let encoded = png.Encode(img.w, img.h, img.rgb);
+    if (!WriteByteList(outPath, encoded)) { Fail("output write failed"); return; }
+    let data = PngBytes(encoded);
+    let out = Ok("preview");
+    Json.Put(out, "path", Json.FromString(outPath));
+    Json.Put(out, "w", Json.FromI64(doc.w));
+    Json.Put(out, "h", Json.FromI64(doc.h));
+    Json.Put(out, "hash", Json.FromString(ToString(doc.hash)));
+    Json.Put(out, "bytes", Json.FromI64(data.Len() as int64));
+    Json.Put(out, "sha256", Json.FromString(ShaOfBytes(data)));
+    Emit(out);
+}
+
+fn main() {
+    let args = os.args();
+    if (args.Len() == 0) {
+        Fail("usage: TerrainStudioTool.wang catalog|bake|new|validate|preview ...");
+        return;
+    }
+    let cmd = args.Get(0);
+    if (cmd == "catalog" && args.Len() == 1) { CmdCatalog(); return; }
+    if (cmd == "bake" && args.Len() == 2) { CmdBake(args.Get(1)); return; }
+    if (cmd == "new" && args.Len() == 6) {
+        CmdNew(args.Get(1), args.Get(2).ToI64(), args.Get(3).ToI64(),
+            args.Get(4).ToI64(), args.Get(5));
+        return;
+    }
+    if (cmd == "validate" && args.Len() == 2) { CmdValidate(args.Get(1)); return; }
+    if (cmd == "preview" && args.Len() == 3) { CmdPreview(args.Get(1), args.Get(2)); return; }
+    Fail("unknown command or argument count: " + cmd);
+}

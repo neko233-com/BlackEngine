@@ -59,6 +59,56 @@ function Get-BeDesktopInputs([string]$Root) {
     }
 }
 
+function Get-BeAiAuthoringInputs([string]$Root) {
+    # Built-in AI-group authoring tools + editor-only assets + CSV plugin tags.
+    # Runtime player packages never copy editor/*-assets; only the Editor gets them.
+    $paths = [Collections.Generic.List[string]]::new()
+    $exact = @(
+        'src/editor/VfxNaming.wang','src/editor/VfxTextures.wang','src/editor/VfxStudio.wang',
+        'src/editor/PixelStudio.wang','src/editor/AudioStudio.wang',
+        'src/editor/AtlasStudio.wang','src/editor/TerrainStudio.wang',
+        'src/tools/VfxStudioTool.wang','src/tools/PixelStudioTool.wang',
+        'src/tools/AudioStudioTool.wang','src/tools/AtlasStudioTool.wang','src/tools/TerrainStudioTool.wang',
+        'tools/vfx-studio.ps1','tools/pixel-studio.ps1','tools/audio-studio.ps1',
+        'tools/atlas-studio.ps1','tools/terrain-studio.ps1',
+        'tools/github-mirror.ps1','tools/plugin-tags.ps1','tools/plugin-tags.csv',
+        'tools/dcc-blender.ps1','tools/mcp-adapters.ps1',
+        'tools/test-vfx-studio.ps1','tools/test-pixel-studio.ps1','tools/test-audio-studio.ps1',
+        'tools/test-atlas-studio.ps1','tools/test-terrain-studio.ps1',
+        'tools/test-github-mirror.ps1','tools/test-plugin-tags.ps1','tools/test-dcc-mcp.ps1',
+        'docs/vfx-studio.md','docs/pixel-studio.md','docs/audio-studio.md',
+        'docs/atlas-studio.md','docs/terrain-studio.md',
+        'docs/github-mirror.md','docs/plugin-tags.md','docs/dcc-mcp-adapters.md'
+    )
+    foreach ($name in $exact) {
+        if ([IO.File]::Exists("$Root/$name")) { $paths.Add($name) }
+    }
+    foreach ($folder in Get-ChildItem -LiteralPath "$Root/editor" -Directory -Filter '*-assets' -ErrorAction SilentlyContinue) {
+        foreach ($file in Get-ChildItem -LiteralPath $folder.FullName -Recurse -File) {
+            $rel = [IO.Path]::GetRelativePath($Root, $file.FullName).Replace('\', '/')
+            if ($rel -notmatch '(^|/)(\.{1,2}|\.git|tests?)/' -and $rel -notmatch '\.test\.wang$') { $paths.Add($rel) }
+        }
+    }
+    foreach ($pkg in @('BlackEngine-DCC-Blender','BlackEngine-MCP-Tripo','BlackEngine-MCP-Suno')) {
+        $dir = "$Root/packages/$pkg"
+        if ([IO.Directory]::Exists($dir)) {
+            foreach ($file in Get-ChildItem -LiteralPath $dir -Recurse -File) {
+                $rel = [IO.Path]::GetRelativePath($Root, $file.FullName).Replace('\', '/')
+                if ($rel -notmatch '(^|/)(\.{1,2}|\.git|tests?)/' -and $rel -notmatch '\.test\.wang$') { $paths.Add($rel) }
+            }
+        }
+    }
+    foreach ($scope in @('packages','src','tools')) {
+        foreach ($file in Get-ChildItem -LiteralPath "$Root/$scope" -Recurse -File -Filter 'tags.csv' -ErrorAction SilentlyContinue) {
+            $rel = [IO.Path]::GetRelativePath($Root, $file.FullName).Replace('\', '/')
+            if ($rel -notmatch '(^|/)(\.{1,2}|\.git|tests?)/') { $paths.Add($rel) }
+        }
+    }
+    $seen = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($name in $paths) { [void]$seen.Add($name) }
+    return @($seen)
+}
+
 function Get-BeDesktopPlan {
     param([string]$Target,[ValidateSet('Core','Full')][string]$Profile='Core',[switch]$WithModel=($Profile -eq 'Full'),[switch]$WithDownloader=($Profile -eq 'Full'))
     $root=Split-Path $PSScriptRoot
@@ -71,7 +121,7 @@ function Get-BeDesktopPlan {
     $apps=[ordered]@{editor='editor/src/main.wang';probe='editor/tests/DesktopRuntimeProbe.wang';pet='packages/DesktopPetFramework/demo/main.wang'}
     # Static GLB is a built-in project format, independent of the optional MMD viewer.
     $apps['gltf-inspect']='src/tools/GltfInspect.wang'
-    $inputs=@(Get-BeDesktopInputs $root)
+    $inputs=@(Get-BeDesktopInputs $root) + @(Get-BeAiAuthoringInputs $root)
     if ($Profile -eq 'Full') {
         $apps.agent='src/AgentCli.wang'
         $apps['package-inspect']='src/tools/PackageInspect.wang'
