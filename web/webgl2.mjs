@@ -189,7 +189,7 @@ export function createWebGL2(canvas,sprites,fail,volume=null) {
   function destroy() {
     if (closed) return;
     closed=true;
-    canvas.removeEventListener?.("webglcontextlost",lost);
+    if (canvas.removeEventListener) canvas.removeEventListener("webglcontextlost",lost);
     gl.useProgram(null);
     gl.bindVertexArray(null);
     for (const dispose of release) dispose();
@@ -396,7 +396,7 @@ export function createWebGL2(canvas,sprites,fail,volume=null) {
     gl.disable(gl.CULL_FACE);
   }
   function drawParticles(particles,width,height,uniforms) {
-    if (!particles?.mode) return;
+    if (!particles || !particles.mode) return;
     if (!particlePass) {
       particlePass=program(particleVertex,particleFragment);
       stream=buffer(true,4096*32);
@@ -416,9 +416,11 @@ export function createWebGL2(canvas,sprites,fail,volume=null) {
   function draw({uniforms,vbo,detail,hd,batch,start=0,count,width,height,view,particles}) {
     available();
     const w=gl.drawingBufferWidth,h=gl.drawingBufferHeight;
-    const x=view?.left ?? view?.x ?? 0;
-    const vw=view?.vw ?? view?.width ?? w, vh=view?.vh ?? view?.height ?? h;
-    const y=h-vh-(view?.top ?? view?.y ?? 0);
+    const x=view && (view.left!==undefined ? view.left : (view.x!==undefined ? view.x : 0));
+    const vw=view && (view.vw!==undefined ? view.vw : (view.width!==undefined ? view.width : w));
+    const vh=view && (view.vh!==undefined ? view.vh : (view.height!==undefined ? view.height : h));
+    const top=view && (view.top!==undefined ? view.top : (view.y!==undefined ? view.y : 0));
+    const y=h-vh-top;
     gl.bindFramebuffer(gl.FRAMEBUFFER,post ? frame : null);
     if (post) resize(w,h);
     gl.viewport(x,y,vw,vh);
@@ -472,7 +474,7 @@ export function createWebGL2(canvas,sprites,fail,volume=null) {
   }
 
   try {
-    canvas.addEventListener?.("webglcontextlost",lost);
+    if (canvas.addEventListener) canvas.addEventListener("webglcontextlost",lost);
     gl.disable(gl.DITHER);
     base=sprites ? program(spriteVertex,spriteFragment) : program(meshVertex,meshFragment);
     if (sprites) {
@@ -498,7 +500,7 @@ export function createWebGL2(canvas,sprites,fail,volume=null) {
       gl.uniformBlockBinding(base,gl.getUniformBlockIndex(base,"Camera"),0);
       gl.bindBufferBase(gl.UNIFORM_BUFFER,0,camera);
     }
-    if (volume?.enabled) setupPost();
+    if (volume && volume.enabled) setupPost();
     check("setup");
     return {limit,upload,uploadTexture,uploadArray,createArrayTexture,draw,destroy};
   } catch (error) { destroy();throw error; }

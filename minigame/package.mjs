@@ -521,6 +521,7 @@ export function inspect(dir,platform) {
   }
   check(!/\b(?:require|eval|import)\s*\(|\bnew\s+Function\s*\(/.test(code),'External or dynamic loader in generated gameplay');
   const expected=new Set(['project.config.json','game.json','game.js',...hosts,gameplayPath]);
+  for (const p of gameMeta.subpackages||[]) { if (p.independent) continue; const entry=p.root.replace(/\/$/,'')+'/game.js'; expected.add(entry); script(entry); }
   if (gl) expected.add('webgl2.js');
   const expectedRemotePhysical=new Set(remoteBundlePaths);
   const remoteFiles=new Set();
@@ -843,6 +844,10 @@ export function assemble(stage,dir,outputOptions={}) {
     add('project.config.json',Buffer.from(json(project)));
     add('game.json',Buffer.from(json(game)));
     add('game.js',Buffer.from(boot(platform,config,{packages,gameplay:pathOf('gameplay')})));
+    for (const name of packages) {
+      const entry=name+'/game.js';
+      if (!files.has(entry)) files.set(entry,Buffer.from("'use strict';\n"));
+    }
     if (independent) {
       const indAudio={};
       for (const [id,path] of Object.entries(audio)) indAudio[id]=relocalize(path);

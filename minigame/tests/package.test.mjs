@@ -12,14 +12,14 @@ _BEGameInit(){},_BEGameCreate(){return 1;},_BEGameFrame(){return 1;},
 _BEGameSprites(){return 1;},_BEGameDestroy(){},_malloc(){return 0;},_free(){},HEAPF32:[]
 };};}`;
 
-function stageDir(extra = {}) {
+function stageDir(extra = {}, atlasHeight = 512) {
   const root = mkdtempSync(join(tmpdir(), 'be-package-test-'));
   const stage = join(root, 'stage');
   mkdirSync(stage);
-  const atlas = Buffer.alloc(12 + 512 * 512 * 4);
+  const atlas = Buffer.alloc(12 + 512 * atlasHeight * 4);
   atlas.write('BTX1', 0, 'latin1');
   atlas.writeUInt32LE(512, 4);
-  atlas.writeUInt32LE(512, 8);
+  atlas.writeUInt32LE(atlasHeight, 8);
   writeFileSync(join(stage, 'atlas.betex'), atlas);
   writeFileSync(join(stage, 'main.scene'), JSON.stringify({format: 'be.scene/1', nodes: [{}]}));
   writeFileSync(join(stage, 'gameplay.js'), gameplay);
@@ -138,8 +138,8 @@ test('auto subpackages split oversized main package and rewrite paths/boot', () 
 
 test('subpackage planner honors package limit, package count and mode off', () => {
   {
-    const fixture = stageDir({subpackages: {mode: 'auto', mainLimitMB: 0.6, packageLimitMB: 1, maxPackages: 2}});
-    writeFileSync(join(fixture.stage, 'gameplay.js'), gameplay + '\n//' + 'x'.repeat(650000) + '\n');
+    const fixture = stageDir({subpackages: {mode: 'auto', mainLimitMB: 0.6, packageLimitMB: 2, maxPackages: 2}});
+    writeFileSync(join(fixture.stage, 'gameplay.js'), gameplay + '\n//' + 'x'.repeat(1700000) + '\n');
     try {
       const summary = assemble(fixture.stage, fixture.out);
       assert.equal(summary.subpackages, 2);
@@ -148,13 +148,13 @@ test('subpackage planner honors package limit, package count and mode off', () =
       assert.deepEqual(game.subpackages.map(p => p.name), ['pkg1', 'pkg2']);
       const entry = readFileSync(join(fixture.out, 'game.js'), 'utf8');
       assert.match(entry, /createLoader\(\["pkg1","pkg2"\]\)/);
-      assert.match(entry, /require\('\.\/pkg2\/gameplay\.js'\)/);
+      assert.match(entry, /require\('\.\/pkg1\/gameplay\.js'\)/);
       const config = JSON.parse(entry.match(/^const config=(.+);$/m)[1]);
       assert.equal(config.atlas, 'assets/sprites.png');
-      assert.equal(config.atlasBytes, 'pkg1/assets/sprites.bin');
+      assert.equal(config.atlasBytes, 'pkg2/assets/sprites.bin');
       assert.deepEqual(config.subpackages.core, ['pkg1', 'pkg2']);
-      assert.equal(existsSync(join(fixture.out, 'pkg1', 'assets', 'sprites.bin')), true);
-      assert.equal(existsSync(join(fixture.out, 'pkg2', 'gameplay.js')), true);
+      assert.equal(existsSync(join(fixture.out, 'pkg2', 'assets', 'sprites.bin')), true);
+      assert.equal(existsSync(join(fixture.out, 'pkg1', 'gameplay.js')), true);
       assert.deepEqual(inspect(fixture.out, 'wechat'), summary);
     } finally {
       rmSync(fixture.root, {recursive: true, force: true});
@@ -190,8 +190,8 @@ test('subpackage planner honors package limit, package count and mode off', () =
 });
 
 test('generated boot loader retries, reports progress, hides once and falls back when loadSubpackage is missing', async () => {
-  const fixture = stageDir({backend: 'webgl2', subpackages: {mode: 'auto', mainLimitMB: 0.6, packageLimitMB: 1, maxPackages: 2}});
-  writeFileSync(join(fixture.stage, 'gameplay.js'), gameplay + '\n//' + 'y'.repeat(650000) + '\n');
+  const fixture = stageDir({backend: 'webgl2', subpackages: {mode: 'auto', mainLimitMB: 0.6, packageLimitMB: 2, maxPackages: 2}});
+  writeFileSync(join(fixture.stage, 'gameplay.js'), gameplay + '\n//' + 'y'.repeat(1700000) + '\n');
   try {
     assemble(fixture.stage, fixture.out);
     const entry = readFileSync(join(fixture.out, 'game.js'), 'utf8');
@@ -232,7 +232,7 @@ test('generated boot loader retries, reports progress, hides once and falls back
     assert.equal(hidden.length, 0);
     loader.hide(); loader.hide();
     assert.equal(hidden.length, 1);
-    assert.match(required.join(' '), /pkg2\/gameplay\.js/);
+    assert.match(required.join(' '), /pkg1\/gameplay\.js/);
     await assert.rejects(loader.load('pkgX'), /Unknown subpackage/);
 
     const legacy = {showLoading: wx.showLoading, hideLoading: wx.hideLoading, unknown: true};
