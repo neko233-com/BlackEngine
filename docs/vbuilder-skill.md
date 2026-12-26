@@ -8,10 +8,10 @@
 
 ## 默认 skill 在哪里
 
-- 唯一源文件：`skills/vbuilder/SKILL.md`
-- BlackEngine 本仓默认技能：`.opencode/skills/vbuilder/SKILL.md`（与源文件字节一致，由脚本同步）
-- 任意项目落地：复制到 `<project>/.opencode/skills/vbuilder/SKILL.md`
-- Core / Full 桌面发行包：三个文件均随包分发（`skills/vbuilder/SKILL.md`、`tools/ensure-vbuilder.ps1`、`tools/default-skills.ps1`），已安装环境可直接使用。
+- 唯一源文件：`neko233-com/BlackEngine-agent-skills` 模块 `skills/vbuilder/SKILL.md`（BlackEngine 内已无重复副本；原 `skills/vbuilder/` 与 `.opencode/skills/vbuilder/` 已迁入该模块）。
+- BlackEngine 内置快照：`skills/agent-skills/skills/vbuilder/SKILL.md`（随 Core/Full 桌面发行；缺兄弟模块 checkout 时离线可用）。
+- 任意项目落地：`be skill import <project>`（默认写 `.agents/skills/vbuilder/SKILL.md` 与 `.opencode/skills/vbuilder/SKILL.md`）；`be skill materialize <project>` 为兼容别名；见 [官方 Agent Skills 模块](agent-skills.md)。
+- 在线 `import`/`materialize` 选中 `vbuilder` 时仍先自动 ensure 兄弟仓 `../vbuilder`，输出 JSON 的 `ensure` 字段给出结果；`--offline` 跳过。
 
 ## 自动拉取行为
 

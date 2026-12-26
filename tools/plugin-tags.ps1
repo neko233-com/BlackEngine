@@ -260,8 +260,8 @@ function Get-BeAiToolRows {
         [ordered]@{
             id = 'vbuilder'; name = 'vbuilder'; scope = 'authoring'; group = 'AI'
             tags = 'ai;3d;large-3d;native;default-skill;external;skill'
-            editor_only = 'false'; path = 'skills/vbuilder/SKILL.md'; status = 'external'
-            notes = 'github=https://github.com/neko233-com/vbuilder.git;entry=../vbuilder/src/main.wang;skill=.opencode/skills/vbuilder/SKILL.md;builtin=default-skill'
+            editor_only = 'false'; path = 'skills/agent-skills/skills/vbuilder/SKILL.md'; status = 'external'
+            notes = 'github=https://github.com/neko233-com/vbuilder.git;entry=../vbuilder/src/main.wang;skill=.opencode/skills/vbuilder/SKILL.md;builtin=default-skill;module=BlackEngine-agent-skills'
         }
     )
     return $rows

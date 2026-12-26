@@ -28,7 +28,7 @@ $start = & $be editor startup-check | ConvertFrom-Json
 
 - [Starfall 八张动态手牌与 HD / 4K 实测](https://github.com/neko233-com/BlackEngine-template-CardBattle/tree/2c8350df535f5445fa69399bd26a35dc0acbf071/examples/HandWindow) · [出牌动画](https://github.com/neko233-com/BlackEngine-template-CardBattle/blob/2c8350df535f5445fa69399bd26a35dc0acbf071/examples/HandWindow/Starfall.webp) · [离屏回放](https://github.com/neko233-com/BlackEngine-template-CardBattle/blob/2c8350df535f5445fa69399bd26a35dc0acbf071/Hand.md) · [镜头与采样对照](examples/card-lighting/README.md) · [Agent 拼装 Prefab](docs/agent-cli.md#拼装-prefab)
 - [战后领牌与四个可选库](examples/optional-gameplay/README.md) · [Steam 桌面客户端](docs/steam-sdk.md) · [跨仓开发目标](openspec/changes/engine-ecosystem-goal/tasks.md)
-- [vbuilder 默认技能与自动拉取](docs/vbuilder-skill.md)（纯 Wang 3D 建模 CLI+GUI，自有 `.vbuilder` 管道语言，自动拉取兄弟目录 `../vbuilder`）
+- [官方 Agent Skills 模块（默认启用）](docs/agent-skills.md)：22 个官方引擎技能 + FlyPet3D/BlackEngine 推荐技能 + 美术/音频规范；一键导入 `.agents/skills` / `.opencode/skills` 等宿主，`skills-lock.json` 自动更新；[vbuilder 默认技能与自动拉取](docs/vbuilder-skill.md)（内置快照随包，在线导入自动拉取 `../vbuilder`）
 
 - [编辑器实测与生产差距](docs/editor-production.md) · [全部未勾选事项](docs/production-backlog.md) · [本机草稿恢复](editor/docs/document-history.md)
 - 官方可选库包括 [Text Animation Component](packages/text-animation/README.md)、[视频播放](packages/video/README.md)、[相机小地图与自定义图片遮罩](packages/image-view/README.md) 和[区域审核资源](docs/asset-audit.md)。

@@ -31,6 +31,7 @@
 - 开工运行 `pwsh -NoProfile -File ./tools/be.ps1 dev`，仅同步公开的 `neko233-com/BlackEngine` 默认分支 `main` 并按本地引擎改动选择测试。只同步用 `sync`。同步失败先看错误，不清理用户修改，不切分支。循环内不重复联网。
 - 局部改动优先 `test 模块名:函数名子串`，编辑器纯单元用 `unit 单元名:函数名子串`。先用 `impact` 确认引擎影响范围。纯文档和脚本不触发引擎全量。详见[快速开发](docs/fast-dev.md)。
 - 沿用 [.opencode/skills/caveman](.opencode/skills/caveman/SKILL.md) 精简沟通。先看一行 JSON，成功只报范围、耗时、结果，失败只取相关尾部。保留关键风险、实际未验证项与必要授权信息。
+- [官方 Agent Skills 模块](docs/agent-skills.md)默认启用：`be skill list|ensure|materialize|import|update|check|verify`；技能源在公开仓 `neko233-com/BlackEngine-agent-skills`（兄弟目录 `../BlackEngine-agent-skills`），引擎内置快照 `skills/agent-skills/` 与 `tools/agent-skills-cli/src/`。改技能/规范先在模块仓修改并推送，再运行 `pwsh -NoProfile -File tools/sync-agent-skills.ps1` 与 `tools/test-agent-skills.ps1`；不要在引擎里复制第二份技能源。美术规范（`img_`/`bg_`/`icon_`、`ART_SPEC.md`+`art.spec.json`）与音频规范（`bgm_`/`voice_`/`sfx_` mp3、三张配置表、Demo 禁用合成音只用 id 占位）遵守模块内对应技能。
 - 用户授权推送后，检查差异并提交本次文件，工作区干净时用 `pwsh -NoProfile -File ./tools/be.ps1 push`。该命令核验公开主仓和 `main`、正常推送并回读，不自动提交。
 
 - 联机暂停见 OpenSpec `linked-tick-debugger`、接口 §4.66、docs/player-transport.md。只让 P1 控制放行；不能向两个窗口分别发送独立暂停。服务改动跑 `pwsh -NoProfile -File tools/test-sync.ps1 -HoldSoak`，玩家改动跑 test-sync-protocol、test-player-transport、test-sync-players（加 -Particles / -CustomDuo，2D 用 -Sprites）；与 editor/ 的 verify-network-duo.ps1 联调确认同 tick 及两席读回。

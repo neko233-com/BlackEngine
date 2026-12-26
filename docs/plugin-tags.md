@@ -36,7 +36,7 @@ Self-tags are authored by the plugin directory. `tools/plugin-tags.ps1 -Action s
 | `BlackEngine-DCC-Blender` | adapter | true | `tools/dcc-blender.ps1` (Blender MCP, optional quick install) |
 | `BlackEngine-MCP-Tripo` | adapter | true | `tools/mcp-adapters.ps1` (3D generation MCP) |
 | `BlackEngine-MCP-Suno` | adapter | true | `tools/mcp-adapters.ps1` (music/audio MCP) |
-| `vbuilder` | external | false | `skills/vbuilder/SKILL.md`, `https://github.com/neko233-com/vbuilder.git` |
+| `vbuilder` | external | false | `skills/agent-skills/skills/vbuilder/SKILL.md`, `https://github.com/neko233-com/vbuilder.git`（BlackEngine-agent-skills 默认技能） |
 
 ## Commands
 
