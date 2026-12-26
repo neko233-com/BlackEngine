@@ -18,7 +18,7 @@ $id = $Backend.ToLowerInvariant()
 if ($id -eq 'dx12') { $id='d3d12' }
 if ($id -eq 'auto') {
     if ($Operation -ne 'package') { throw 'Diagnostic readback requires an explicit graphics backend' }
-    $id='wgl'
+    $id='d3d12'
 }
 if (!$registry.ContainsKey($id)) { throw "Unregistered Windows graphics backend: $Backend" }
 $api=$registry[$id]

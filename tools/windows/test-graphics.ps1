@@ -3,15 +3,17 @@ param([switch]$Hardware)
 $ErrorActionPreference='Stop'
 $select="$PSScriptRoot/graphics.ps1"
 $player="$PSScriptRoot/../player.ps1"
-foreach ($name in 'auto','wgl','WGL') {
+foreach ($name in 'wgl','WGL') {
     $route=& $select -Backend $name
     if ($route.Id -cne 'wgl' -or $route.Operation -ne 'package' -or
         $route.Entry -ne (Get-Item "$PSScriptRoot/build.ps1").FullName) { throw 'Package route changed' }
 }
-foreach ($name in 'dx12','D3D12') {
+foreach ($name in 'auto','dx12','D3D12') {
     $package=& $select -Backend $name
     if ($package.Id -cne 'd3d12' -or $package.Surface -cne 'DXGI' -or
         $package.Entry -ne (Get-Item "$PSScriptRoot/build.ps1").FullName) { throw 'Unexpected D3D12 package route' }
+}
+foreach ($name in 'dx12','D3D12') {
     $route=& $select -Backend $name -Operation scene-readback
     if ($route.Id -cne 'd3d12' -or $route.Version -ne '12' -or $route.FeatureLevel -ne '12_0' -or
         $route.Entry -ne (Get-Item "$PSScriptRoot/../d3d12/scene.ps1").FullName) { throw 'Unexpected D3D12 route' }

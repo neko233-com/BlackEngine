@@ -1,4 +1,4 @@
-// BlackEngine — Vulkan Backend (SPIR-V). Windows / Linux / Android.
+// BlackEngine — Vulkan offscreen diagnostics (SPIR-V).
 //
 // 接线现状（本机实测，2026-12-10，RTX 2080 SUPER）：
 //   - 运行期真探测：解析 `vulkan-1.dll` 的 `vkGetInstanceProcAddr`，非空即链接。
@@ -10,9 +10,11 @@
 //     根因是 SPIR-V 字节序写反 + 若干 Vulkan 结构体字段偏移错误；清单见
 //     docs/graphics-backends.md §3。
 //
-// loader 缺失时必须返回 VulkanLoaderMissing()，不许静默退回 soft。
+// 缺少加载器或 GPU 时探针返回原因，不隐式切到软件实现。
 
 import "Device.wang" as gfx;
+import "DesktopGL.wang" as loader;
+import os;
 
 @Version("1")
 
@@ -25,10 +27,40 @@ pub fn VulkanLoaderMissing() -> string {
     return "graphics: Vulkan loader not Found (vulkan-1.dll). Install current GPU drivers.";
 }
 
-// 运行期真探测：能解析到 vkGetInstanceProcAddr 即视为链接。
+// Existing callers use Win32-only resource and presentation paths.
 pub fn Linked() -> bool {
-    let gipa = Ptr.Resolve("vulkan-1.dll", "vkGetInstanceProcAddr");
-    return !Ptr.IsNull(gipa);
+    return os.platform() == "windows" && OffscreenLinked();
+}
+
+fn OffscreenLibrary() -> string {
+    let host = os.platform();
+    if (host == "windows") { return "vulkan-1.dll"; }
+    if (host == "linux") { return "libvulkan.so.1"; }
+    return "";
+}
+
+pub fn OffscreenLinked() -> bool {
+    return loader.Available(OffscreenLibrary(), "vkGetInstanceProcAddr");
+}
+
+fn OffscreenEntry() -> ptr {
+    if (!OffscreenLinked()) { return Ptr.Null(); }
+    return Ptr.Resolve(OffscreenLibrary(), "vkGetInstanceProcAddr");
+}
+
+fn OffscreenUnavailable() -> string {
+    let library = OffscreenLibrary();
+    if (library == "") { return "graphics: Vulkan offscreen probe requires Windows or Linux"; }
+    if (library == "vulkan-1.dll") { return VulkanLoaderMissing(); }
+    return "graphics: Vulkan loader not found (" + library + "). Install current GPU drivers.";
+}
+
+fn Lookup(dispatch: ptr, object: ptr, name: string) -> ptr {
+    if (Ptr.IsNull(dispatch)) { return Ptr.Null(); }
+    let text = Ptr.ToCstr(name);
+    let address = Ptr.CallPtr(dispatch, object, text);
+    Ptr.Free(text);
+    return address;
 }
 
 pub fn Capabilities() -> gfx.GraphicsCapabilities {
@@ -61,9 +93,9 @@ fn ProbeUnavailable(reason: string) -> ProbeInfo {
 // 真 FFI 拉起 instance，枚举物理设备，跳过 VRAM=0 的虚拟适配器（GameViewer 等），
 // 读取首个可用 GPU 的名字 / apiVersion / 显存。失败返回 unavailable + 原因。
 pub fn Probe() -> ProbeInfo {
-    let gipa = Ptr.Resolve("vulkan-1.dll", "vkGetInstanceProcAddr");
+    let gipa = OffscreenEntry();
     if (Ptr.IsNull(gipa)) {
-        return ProbeUnavailable(VulkanLoaderMissing());
+        return ProbeUnavailable(OffscreenUnavailable());
     }
 
     // VkApplicationInfo: sType@0 pNext@8 pAppName@16 appVer@24
@@ -89,56 +121,69 @@ pub fn Probe() -> ProbeInfo {
     Ptr.StoreI32(Ptr.Add(ci, 48), 0);
     Ptr.StorePtr(Ptr.Add(ci, 56), Ptr.Null());
 
-    let nameCreate = Ptr.ToCstr("vkCreateInstance");
-    let createFn = Ptr.CallPtr(gipa, Ptr.Null(), nameCreate);
+    let createFn = Lookup(gipa, Ptr.Null(), "vkCreateInstance");
     if (Ptr.IsNull(createFn)) {
-        return ProbeUnavailable(VulkanLoaderMissing());
+        Ptr.Free(app);
+        Ptr.Free(ci);
+        return ProbeUnavailable("graphics: Vulkan loader has no vkCreateInstance");
     }
 
     let instSlot = Ptr.Alloc(8);
     Ptr.StorePtr(instSlot, Ptr.Null());
     let hr = Ptr.CallI32(createFn, ci, Ptr.Null(), instSlot);
     let inst = Ptr.LoadPtr(instSlot);
+    Ptr.Free(instSlot);
+    Ptr.Free(ci);
+    Ptr.Free(app);
     if (hr != 0 || Ptr.IsNull(inst)) {
         return ProbeUnavailable("graphics: vkCreateInstance Failed (result=" + IntText(hr) + ")");
     }
+    let info = ProbeInstance(gipa, inst);
+    let destroy = Lookup(gipa, inst, "vkDestroyInstance");
+    if (!Ptr.IsNull(destroy)) { Ptr.CallVoid(destroy, inst, Ptr.Null()); }
+    return info;
+}
 
-    let nameEnum = Ptr.ToCstr("vkEnumeratePhysicalDevices");
-    let enumFn = Ptr.CallPtr(gipa, inst, nameEnum);
-    let countSlot = Ptr.Alloc(8);
-    Ptr.StoreI32(countSlot, 0);
-    Ptr.CallI32(enumFn, inst, countSlot, Ptr.Null());
-    let count = Ptr.LoadI32(countSlot);
-    if (count <= 0) {
-        return ProbeUnavailable("graphics: no Vulkan physical device found");
+fn ProbeInstance(gipa: ptr, inst: ptr) -> ProbeInfo {
+    let enumFn = Lookup(gipa, inst, "vkEnumeratePhysicalDevices");
+    let propsFn = Lookup(gipa, inst, "vkGetPhysicalDeviceProperties");
+    let memFn = Lookup(gipa, inst, "vkGetPhysicalDeviceMemoryProperties");
+    if (Ptr.IsNull(enumFn) || Ptr.IsNull(propsFn) || Ptr.IsNull(memFn)) {
+        return ProbeUnavailable("graphics: required Vulkan physical device functions are unavailable");
     }
-    let devs = Ptr.Alloc(128);
-    Ptr.CallI32(enumFn, inst, countSlot, devs);
+    let countSlot = Ptr.Alloc(8);
+    let enumResult = Ptr.CallI32(enumFn, inst, countSlot, Ptr.Null());
+    let count = Ptr.LoadI32(countSlot);
+    if (enumResult != 0 || count <= 0 || count > 256) {
+        Ptr.Free(countSlot);
+        return ProbeUnavailable("graphics: Vulkan physical device enumeration failed or returned no usable devices");
+    }
+    let devs = Ptr.Alloc(count * 8);
+    let devicesResult = Ptr.CallI32(enumFn, inst, countSlot, devs);
+    let actual = Ptr.LoadI32(countSlot);
+    Ptr.Free(countSlot);
+    if (devicesResult != 0 || actual <= 0 || actual > count) {
+        Ptr.Free(devs);
+        return ProbeUnavailable("graphics: Vulkan physical device list changed or failed to enumerate");
+    }
 
-    let nameProps = Ptr.ToCstr("vkGetPhysicalDeviceProperties");
-    let propsFn = Ptr.CallPtr(gipa, inst, nameProps);
-    let nameMem = Ptr.ToCstr("vkGetPhysicalDeviceMemoryProperties");
-    let memFn = Ptr.CallPtr(gipa, inst, nameMem);
     let props = Ptr.Alloc(1024);
-    let mem = Ptr.Alloc(4096);
-
-    var picked: ptr = Ptr.Null();
+    let mem = Ptr.Alloc(520);
     var pickedName = "";
     var pickedApi: int64 = 0;
     var pickedVram: int64 = 0;
     var found: bool = false;
 
     var i: int64 = 0;
-    while (i < count) {
+    while (i < actual) {
         let dev = Ptr.LoadPtr(Ptr.Add(devs, 8 * i));
         Ptr.CallVoid(propsFn, dev, props);
         Ptr.CallVoid(memFn, dev, mem);
         let api = Ptr.LoadI32(props);
         let name = Ptr.ReadCstr(Ptr.Add(props, 20));
         let vram = DeviceLocalVram(mem);
-        // 跳过 VRAM=0 的虚拟适配器（GameViewer 等）。
-        if (vram > 0) {
-            picked = dev;
+        // VK_PHYSICAL_DEVICE_TYPE_CPU = 4. Do not report a software ICD as a GPU.
+        if (vram > 0 && Ptr.LoadI32(Ptr.Add(props, 16)) != 4) {
             pickedName = name;
             pickedApi = api;
             pickedVram = vram;
@@ -147,9 +192,12 @@ pub fn Probe() -> ProbeInfo {
         }
         i = i + 1;
     }
+    Ptr.Free(mem);
+    Ptr.Free(props);
+    Ptr.Free(devs);
 
     if (!found) {
-        return ProbeUnavailable("graphics: only VRAM=0 virtual adapters present");
+        return ProbeUnavailable("graphics: no Vulkan GPU with a device-local heap found");
     }
 
     let mb = pickedVram as float64 / 1048576.0;
@@ -162,9 +210,18 @@ pub fn Probe() -> ProbeInfo {
     };
 }
 
-// 显存字节数。内存属性布局按已验证探针：主本地堆大小取 @264（device-local 堆）。
 fn DeviceLocalVram(mem: ptr) -> int64 {
-    return Ptr.LoadI64(Ptr.Add(mem, 264));
+    // VkPhysicalDeviceMemoryProperties: heap count at 260, 16-byte heaps at 264.
+    let count = Ptr.LoadI32(Ptr.Add(mem, 260));
+    if (count < 1 || count > 16) { return 0; }
+    var total: int64 = 0;
+    var i: int64 = 0;
+    while (i < count) {
+        let heap = Ptr.Add(mem, 264 + i * 16);
+        if (Ptr.LoadI32(Ptr.Add(heap, 8)) % 2 == 1) { total += Ptr.LoadI64(heap); }
+        i += 1;
+    }
+    return total;
 }
 
 // 状态行：探测成功带真实设备名 / apiVersion / VRAM；否则给既有 blocked 口径。
@@ -408,9 +465,30 @@ fn PickMemoryType(mp: ptr, type_bits: int64, want_bit: int64, want_coherent: boo
     return found;
 }
 
+fn GraphicsQueueFamily(query: ptr, device: ptr) -> int64 {
+    let countSlot = Ptr.Alloc(8);
+    Ptr.CallVoid(query, device, countSlot, Ptr.Null());
+    let count = Ptr.LoadI32(countSlot);
+    if (count <= 0 || count > 256) { Ptr.Free(countSlot); return 0 - 1; }
+    // VkQueueFamilyProperties is 24 bytes with queueFlags and queueCount first.
+    let properties = Ptr.Alloc(count * 24);
+    Ptr.CallVoid(query, device, countSlot, properties);
+    let actual = Ptr.LoadI32(countSlot);
+    Ptr.Free(countSlot);
+    var family: int64 = 0 - 1;
+    var i: int64 = 0;
+    while (i < actual && i < count && family < 0) {
+        let item = Ptr.Add(properties, i * 24);
+        if (BitSet(Ptr.LoadI32(item), 0) && Ptr.LoadI32(Ptr.Add(item, 4)) > 0) { family = i; }
+        i += 1;
+    }
+    Ptr.Free(properties);
+    return family;
+}
+
 // 全链路：instance → device → render pass → pipeline → 离屏 image →
 // draw 3 顶点 → copy 到 host buffer → map 回读。
-// 无 Vulkan 时 ok=false 且 reason 为 loader 缺失原文；出画失败时给出具体阶段。
+// 单次诊断。缺加载器或渲染失败时返回出错阶段。
 pub fn DrawTriangleProbe(width: int64, height: int64) -> DrawProbe {
     if (width <= 0 || height <= 0) {
         return DrawProbeFail("graphics: draw probe size must be > 0");
@@ -418,58 +496,76 @@ pub fn DrawTriangleProbe(width: int64, height: int64) -> DrawProbe {
     let W = width;
     let H = height;
 
-    let gipa = Ptr.Resolve("vulkan-1.dll", "vkGetInstanceProcAddr");
+    let gipa = OffscreenEntry();
     if (Ptr.IsNull(gipa)) {
-        return DrawProbeFail(VulkanLoaderMissing());
+        return DrawProbeFail(OffscreenUnavailable());
     }
 
     // ---- instance ----
+    let createFn = Lookup(gipa, Ptr.Null(), "vkCreateInstance");
+    if (Ptr.IsNull(createFn)) { return DrawProbeFail("graphics: Vulkan loader has no vkCreateInstance"); }
     let app = Ptr.Alloc(48);
     Ptr.StoreI32(Ptr.Add(app, 44), 0x401000);
     let ici = Ptr.Alloc(64);
     Ptr.StoreI32(ici, 1);
     Ptr.StorePtr(Ptr.Add(ici, 24), app);
-    let createFn = Ptr.CallPtr(gipa, Ptr.Null(), Ptr.ToCstr("vkCreateInstance"));
     let instSlot = Ptr.Alloc(8);
     let ir = Ptr.CallI32(createFn, ici, Ptr.Null(), instSlot);
     let inst = Ptr.LoadPtr(instSlot);
+    Ptr.Free(instSlot);
+    Ptr.Free(ici);
+    Ptr.Free(app);
     if (ir != 0 || Ptr.IsNull(inst)) {
         return DrawProbeFail("graphics: vkCreateInstance Failed (result=" + IntText(ir) + ")");
     }
 
     // ---- physical device ----
-    let enumFn = Ptr.CallPtr(gipa, inst, Ptr.ToCstr("vkEnumeratePhysicalDevices"));
+    let enumFn = Lookup(gipa, inst, "vkEnumeratePhysicalDevices");
+    let propsFn = Lookup(gipa, inst, "vkGetPhysicalDeviceProperties");
+    let qfpFn = Lookup(gipa, inst, "vkGetPhysicalDeviceQueueFamilyProperties");
+    if (Ptr.IsNull(enumFn) || Ptr.IsNull(propsFn) || Ptr.IsNull(qfpFn)) {
+        return DrawProbeFail("graphics: required Vulkan physical device functions are unavailable");
+    }
     let countSlot = Ptr.Alloc(8);
-    Ptr.CallI32(enumFn, inst, countSlot, Ptr.Null());
+    let enumResult = Ptr.CallI32(enumFn, inst, countSlot, Ptr.Null());
     let count = Ptr.LoadI32(countSlot);
-    if (count <= 0) {
-        return DrawProbeFail("graphics: no Vulkan physical device found");
+    if (enumResult != 0 || count <= 0 || count > 256) {
+        Ptr.Free(countSlot);
+        return DrawProbeFail("graphics: Vulkan physical device enumeration failed or returned no usable devices");
     }
-    let devs = Ptr.Alloc(128);
-    Ptr.CallI32(enumFn, inst, countSlot, devs);
-    let phys = Ptr.LoadPtr(devs);
-
-    // ---- graphics queue family（VkQueueFamilyProperties 24 B，flags@0） ----
-    let qfpFn = Ptr.CallPtr(gipa, inst, Ptr.ToCstr("vkGetPhysicalDeviceQueueFamilyProperties"));
-    let qfcSlot = Ptr.Alloc(8);
-    Ptr.CallVoid(qfpFn, phys, qfcSlot, Ptr.Null());
-    let qfc = Ptr.LoadI32(qfcSlot);
-    let qfp = Ptr.Alloc(256);
-    Ptr.CallVoid(qfpFn, phys, qfcSlot, qfp);
+    let devs = Ptr.Alloc(count * 8);
+    let devicesResult = Ptr.CallI32(enumFn, inst, countSlot, devs);
+    let actual = Ptr.LoadI32(countSlot);
+    Ptr.Free(countSlot);
+    if (devicesResult != 0 || actual <= 0 || actual > count) {
+        Ptr.Free(devs);
+        return DrawProbeFail("graphics: Vulkan physical device list changed or failed to enumerate");
+    }
+    let props = Ptr.Alloc(1024);
+    var phys = Ptr.Null();
     var qfam: int64 = 0 - 1;
-    var qi: int64 = 0;
-    while (qi < qfc) {
-        let qflags = Ptr.LoadI32(Ptr.Add(qfp, qi * 24));
-        if (BitSet(qflags, 0) && qfam < 0) {
-            qfam = qi;
+    var i: int64 = 0;
+    while (i < actual && qfam < 0) {
+        let device = Ptr.LoadPtr(Ptr.Add(devs, 8 * i));
+        Ptr.CallVoid(propsFn, device, props);
+        if (Ptr.LoadI32(Ptr.Add(props, 16)) != 4) {
+            qfam = GraphicsQueueFamily(qfpFn, device);
+            if (qfam >= 0) { phys = device; }
         }
-        qi = qi + 1;
+        i += 1;
     }
+    Ptr.Free(props);
+    Ptr.Free(devs);
     if (qfam < 0) {
-        return DrawProbeFail("graphics: no graphics queue family");
+        return DrawProbeFail("graphics: no Vulkan GPU with a graphics queue family");
     }
 
     // ---- device ----
+    let createDevFn = Lookup(gipa, inst, "vkCreateDevice");
+    let gdpa = Lookup(gipa, inst, "vkGetDeviceProcAddr");
+    if (Ptr.IsNull(createDevFn) || Ptr.IsNull(gdpa)) {
+        return DrawProbeFail("graphics: required Vulkan device functions are unavailable");
+    }
     let prio = Ptr.Alloc(8);
     Ptr.StoreI32(prio, 0x3f800000);
     let qci = Ptr.Alloc(40);
@@ -481,43 +577,55 @@ pub fn DrawTriangleProbe(width: int64, height: int64) -> DrawProbe {
     Ptr.StoreI32(dci, 3);
     Ptr.StoreI32(Ptr.Add(dci, 20), 1);
     Ptr.StorePtr(Ptr.Add(dci, 24), qci);
-    let createDevFn = Ptr.CallPtr(gipa, inst, Ptr.ToCstr("vkCreateDevice"));
     let devSlot = Ptr.Alloc(8);
     let dr = Ptr.CallI32(createDevFn, phys, dci, Ptr.Null(), devSlot);
     let device = Ptr.LoadPtr(devSlot);
+    Ptr.Free(devSlot);
+    Ptr.Free(dci);
+    Ptr.Free(qci);
+    Ptr.Free(prio);
     if (dr != 0 || Ptr.IsNull(device)) {
         return DrawProbeFail("graphics: vkCreateDevice Failed (result=" + IntText(dr) + ")");
     }
 
-    let getQueueFn = Ptr.Resolve("vulkan-1.dll", "vkGetDeviceQueue");
-    let poolFn = Ptr.Resolve("vulkan-1.dll", "vkCreateCommandPool");
-    let allocCbFn = Ptr.Resolve("vulkan-1.dll", "vkAllocateCommandBuffers");
-    let beginCbFn = Ptr.Resolve("vulkan-1.dll", "vkBeginCommandBuffer");
-    let endCbFn = Ptr.Resolve("vulkan-1.dll", "vkEndCommandBuffer");
-    let modFn = Ptr.Resolve("vulkan-1.dll", "vkCreateShaderModule");
-    let rpFn = Ptr.Resolve("vulkan-1.dll", "vkCreateRenderPass");
-    let plFn = Ptr.Resolve("vulkan-1.dll", "vkCreatePipelineLayout");
-    let gpFn = Ptr.Resolve("vulkan-1.dll", "vkCreateGraphicsPipelines");
-    let imgFn = Ptr.Resolve("vulkan-1.dll", "vkCreateImage");
-    let imgReqFn = Ptr.Resolve("vulkan-1.dll", "vkGetImageMemoryRequirements");
-    let bindImgFn = Ptr.Resolve("vulkan-1.dll", "vkBindImageMemory");
-    let ivFn = Ptr.Resolve("vulkan-1.dll", "vkCreateImageView");
-    let fbFn = Ptr.Resolve("vulkan-1.dll", "vkCreateFramebuffer");
-    let bufFn = Ptr.Resolve("vulkan-1.dll", "vkCreateBuffer");
-    let bufReqFn = Ptr.Resolve("vulkan-1.dll", "vkGetBufferMemoryRequirements");
-    let bindBufFn = Ptr.Resolve("vulkan-1.dll", "vkBindBufferMemory");
-    let memFn = Ptr.Resolve("vulkan-1.dll", "vkAllocateMemory");
-    let beginRpFn = Ptr.Resolve("vulkan-1.dll", "vkCmdBeginRenderPass");
-    let bindPipeFn = Ptr.Resolve("vulkan-1.dll", "vkCmdBindPipeline");
-    let drawFn = Ptr.Resolve("vulkan-1.dll", "vkCmdDraw");
-    let endRpFn = Ptr.Resolve("vulkan-1.dll", "vkCmdEndRenderPass");
-    let barFn = Ptr.Resolve("vulkan-1.dll", "vkCmdPipelineBarrier");
-    let copyFn = Ptr.Resolve("vulkan-1.dll", "vkCmdCopyImageToBuffer");
-    let fenceFn = Ptr.Resolve("vulkan-1.dll", "vkCreateFence");
-    let submitFn = Ptr.Resolve("vulkan-1.dll", "vkQueueSubmit");
-    let waitFn = Ptr.Resolve("vulkan-1.dll", "vkWaitForFences");
-    let mapFn = Ptr.Resolve("vulkan-1.dll", "vkMapMemory");
-    let memPropsFn = Ptr.CallPtr(gipa, inst, Ptr.ToCstr("vkGetPhysicalDeviceMemoryProperties"));
+    let getQueueFn = Lookup(gdpa, device, "vkGetDeviceQueue");
+    let poolFn = Lookup(gdpa, device, "vkCreateCommandPool");
+    let allocCbFn = Lookup(gdpa, device, "vkAllocateCommandBuffers");
+    let beginCbFn = Lookup(gdpa, device, "vkBeginCommandBuffer");
+    let endCbFn = Lookup(gdpa, device, "vkEndCommandBuffer");
+    let modFn = Lookup(gdpa, device, "vkCreateShaderModule");
+    let rpFn = Lookup(gdpa, device, "vkCreateRenderPass");
+    let plFn = Lookup(gdpa, device, "vkCreatePipelineLayout");
+    let gpFn = Lookup(gdpa, device, "vkCreateGraphicsPipelines");
+    let imgFn = Lookup(gdpa, device, "vkCreateImage");
+    let imgReqFn = Lookup(gdpa, device, "vkGetImageMemoryRequirements");
+    let bindImgFn = Lookup(gdpa, device, "vkBindImageMemory");
+    let ivFn = Lookup(gdpa, device, "vkCreateImageView");
+    let fbFn = Lookup(gdpa, device, "vkCreateFramebuffer");
+    let bufFn = Lookup(gdpa, device, "vkCreateBuffer");
+    let bufReqFn = Lookup(gdpa, device, "vkGetBufferMemoryRequirements");
+    let bindBufFn = Lookup(gdpa, device, "vkBindBufferMemory");
+    let memFn = Lookup(gdpa, device, "vkAllocateMemory");
+    let beginRpFn = Lookup(gdpa, device, "vkCmdBeginRenderPass");
+    let bindPipeFn = Lookup(gdpa, device, "vkCmdBindPipeline");
+    let drawFn = Lookup(gdpa, device, "vkCmdDraw");
+    let endRpFn = Lookup(gdpa, device, "vkCmdEndRenderPass");
+    let barFn = Lookup(gdpa, device, "vkCmdPipelineBarrier");
+    let copyFn = Lookup(gdpa, device, "vkCmdCopyImageToBuffer");
+    let fenceFn = Lookup(gdpa, device, "vkCreateFence");
+    let submitFn = Lookup(gdpa, device, "vkQueueSubmit");
+    let waitFn = Lookup(gdpa, device, "vkWaitForFences");
+    let mapFn = Lookup(gdpa, device, "vkMapMemory");
+    let memPropsFn = Lookup(gipa, inst, "vkGetPhysicalDeviceMemoryProperties");
+    if (Ptr.IsNull(getQueueFn) || Ptr.IsNull(poolFn) || Ptr.IsNull(allocCbFn) || Ptr.IsNull(beginCbFn) ||
+        Ptr.IsNull(endCbFn) || Ptr.IsNull(modFn) || Ptr.IsNull(rpFn) || Ptr.IsNull(plFn) ||
+        Ptr.IsNull(gpFn) || Ptr.IsNull(imgFn) || Ptr.IsNull(imgReqFn) || Ptr.IsNull(bindImgFn) ||
+        Ptr.IsNull(ivFn) || Ptr.IsNull(fbFn) || Ptr.IsNull(bufFn) || Ptr.IsNull(bufReqFn) ||
+        Ptr.IsNull(bindBufFn) || Ptr.IsNull(memFn) || Ptr.IsNull(beginRpFn) || Ptr.IsNull(bindPipeFn) ||
+        Ptr.IsNull(drawFn) || Ptr.IsNull(endRpFn) || Ptr.IsNull(barFn) || Ptr.IsNull(copyFn) ||
+        Ptr.IsNull(fenceFn) || Ptr.IsNull(submitFn) || Ptr.IsNull(waitFn) || Ptr.IsNull(mapFn) || Ptr.IsNull(memPropsFn)) {
+        return DrawProbeFail("graphics: required Vulkan triangle commands are unavailable");
+    }
 
     let queueSlot = Ptr.Alloc(8);
     Ptr.CallVoid(getQueueFn, device, qfam, 0, queueSlot);
@@ -823,6 +931,8 @@ pub fn DrawTriangleProbe(width: int64, height: int64) -> DrawProbe {
     Ptr.StoreI32(Ptr.Add(bar, 20), 0x800);
     Ptr.StoreI32(Ptr.Add(bar, 24), 2);
     Ptr.StoreI32(Ptr.Add(bar, 28), 6);
+    Ptr.StoreI32(Ptr.Add(bar, 32), negOne);
+    Ptr.StoreI32(Ptr.Add(bar, 36), negOne);
     Ptr.StorePtr(Ptr.Add(bar, 40), image);
     Ptr.StoreI32(Ptr.Add(bar, 48), 1);
     Ptr.StoreI32(Ptr.Add(bar, 56), 1);
@@ -1012,6 +1122,8 @@ fn DrawProbeEx(width: int64, height: int64, tx_bits: int64, ty_bits: int64, tz_b
     }
     let W = width;
     let H = height;
+    if (os.platform() != "windows") { return UboFail("graphics: Vulkan UBO and texture probes require Windows"); }
+    if (!Linked()) { return UboFail(VulkanLoaderMissing()); }
     let gipa = Ptr.Resolve("vulkan-1.dll", "vkGetInstanceProcAddr");
     if (Ptr.IsNull(gipa)) {
         return UboFail(VulkanLoaderMissing());

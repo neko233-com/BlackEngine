@@ -37,6 +37,12 @@ Windows ZIP 和 MSI 都按 Full 选择组件，默认带 `Model.exe`、`MmdInspe
 
 `pack.ps1 -Msi` 是默认关闭的开发打包开关。公开 Windows release 用 `pack-release.ps1` 只构建一次 Full 目录，分别生成并校验 ZIP 与 MSI，再写一份包含两项的摘要；它不会执行安装。`pack-release.ps1 -Plan` 可在任意宿主查看组合计划。实际构建依赖 Windows x64、WiX 5/7、Git、匹配的 Wang 编译器以及编辑器锁定的 GUI 缓存。
 
+GitHub 正式版在上传前合并两个宿主的产物。Windows 目录来自 `scripts/pack-release.ps1`，Mac 目录来自 Apple Silicon 上的 `scripts/pack-universal.ps1 -Target macos-arm64`。以下命令核对同版本的 Windows ZIP、MSI、macOS ZIP 与两份原始校验清单，再生成供更新器使用的合并清单。此步骤不需要窗口或 GPU。
+
+```powershell
+pwsh -NoProfile -File ./scripts/verify-desktop-release.ps1 -Version $version -Windows $windowsArtifacts -Mac $macArtifacts -Out ./build/SHA256SUMS.txt
+```
+
 两种格式共用[桌面 Full 暂存](desktop-distribution.md)。核心工具和模板逐项选取，额外的 Windows 创作依赖按 `scripts/windows-authoring.txt` 加入，包括预览、玩家导出和编译输入。保留旧版命令入口、两套私有字体和许可证、PM 与离线页面、UI 预设、2D 着色器和资产库。源目录中的测试、工作区和未列出的模型不随包分发。桌面工具链只供创作端使用。ZIP 逐条回读，MSI 用 WiX 反编译并核对文件摘要、身份和快捷方式。
 
 ## 使用与复验

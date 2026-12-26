@@ -269,10 +269,12 @@ pub fn backend_select(name: string) -> string   // "" on success, error text oth
 
 // graphics/Vulkan.wang
 pub class ProbeInfo { available: bool; device_name: string; api_version: int64; vram_mb: float64; reason: string; }
-pub fn probe() -> ProbeInfo                     // real runtime probe: LoadLibraryW("vulkan-1.dll") + vkGetInstanceProcAddr
-pub fn spv_fingerprint(name: string) -> ProbeInfo
-pub fn validate_spv(hex: string, expected_len: int64, expected_hash: string) -> string
-// linked() 契约变更：由固定 false 改为运行期真探测（auto vk = vulkan.linked(); if (vk)）
+pub fn Probe() -> ProbeInfo                     // Windows and Linux hardware discovery
+pub fn OffscreenLinked() -> bool               // reports loader availability only
+pub fn Linked() -> bool                        // Win32 compatibility paths
+pub fn DrawTriangleProbe(width: int64, height: int64) -> DrawProbe
+pub fn SpvFingerprint(name: string) -> ProbeInfo
+pub fn ValidateSpv(hex: string, expected_len: int64, expected_hash: string) -> string
 ```
 
 ### 4.4 `ui/*.wang`

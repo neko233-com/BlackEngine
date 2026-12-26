@@ -1,6 +1,8 @@
 # Windows 编辑器预览：选择图形后端
 
-在 **GPU gameplay 工程** 上，构建、验证、播放、双开和 Live 使用同一套后端名：`wgl`（省略参数时的默认值）和 `d3d12`（硬件 DXGI）。这是本次 Windows 构建的选项，不写入项目清单或存档。选定 D3D12 后，设备、着色器工具链或 GPU 验证失败都会报错，不改用 WGL。非 gameplay 软件模板仍走原播放器；显式指定后端时拒绝，不会静默忽略。
+在 **Windows GPU gameplay 工程** 上，构建、验证、播放、双开和 Live 默认选择 `d3d12`（硬件 DXGI）。兼容诊断可显式选择 `wgl`。此设置仅用于当前 Windows 会话。设备、着色器工具链或 GPU 验证失败会报错。软件模板使用自己的播放器。
+
+这项设置只作用于游戏 Player。编辑器窗口、Scene 视口和 GPU 拾取仍通过 `wang-gui` 的 OpenGL 接口绘制。
 
 在引擎根目录使用 PowerShell 7.5+，准备好 [Windows 图形工具链](windows-graphics.md)。下例路径必须是全新的目录，后续命令复用该目录：
 

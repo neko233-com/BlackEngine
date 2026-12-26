@@ -361,11 +361,11 @@ In single Game view, use the row under the tab for aspect, scale and play focus.
 
 ### Windows 玩家图形 API
 
-在 GPU 实战项目中按 **Ctrl+Shift+B**，选择 **OpenGL 3.3 / WGL**（默认）或 **Direct3D 12**（要求硬件支持 feature level 12_0）。蓝色按钮标记选择。关闭面板保留本次选择，重新打开工程回到 WGL。切换不会触发构建，也不会改写工程、存档或热更资源。已生成的 `build/player/Game.exe` 要在下次成功构建后才会变化。软件模板不显示此选项；编辑器的 Scene、界面仍用 WGL。
+在 GPU 实战项目中按 **Ctrl+Shift+B**。Windows Player 默认选择 **Direct3D 12**（要求 feature level 12_0），也可显式选择 **OpenGL 3.3 / WGL**。蓝色按钮标记当前选择。关闭面板保留选择，重新打开工程恢复 D3D12。切换不会触发构建或改写工程文件。软件模板使用自己的播放器。编辑器的 Scene 和界面仍使用 OpenGL。
 
 - Build、Verify、Build and Run 经可信引擎 `tools/templates.ps1` 传 `-GraphicsBackend wgl` 或 `-GraphicsBackend d3d12`。Live、代码热更在显式启动时向 `tools/live-graph.ps1` 传同一选择。Check、Test 和 Replay 不传该参数。请配合支持此参数的匹配版本引擎；缺少后端检查脚本时明确拒绝 D3D12，不自动降级。
 - 嵌入单开和双开先构建一次，锁定可执行文件后用 `tools/windows/check-profiles.ps1` 核对应用 ID、文件摘要及所选后端的实际 PE 导入。校验失败不启动。P1、P2 包括重启槽位共用这份已核验程序，仍使用各自档案。
-- 本机复验：`pwsh -NoProfile -File tests/settings.ps1` 检查切换、关闭重进、任务禁用和文件不变；`pwsh -NoProfile -File verify-duo.ps1 -GraphicsBackend d3d12 -Sprites -CheckBuild` 先做普通构建与反向 API 拒绝，再执行双开、输入、重开、逐 PID 渲染日志和父子窗口像素比对。去掉 `-Sprites` 测 3D，去掉 `-GraphicsBackend d3d12` 测默认 WGL。结果位于本仓 `build/pair-*/`。若驱动的 PrintWindow 只返回纯色，像素检查会失败；不能将进程日志当作可见像素证明。
+- 复验使用 `pwsh -NoProfile -File tests/settings.ps1` 检查切换、关闭重进、任务禁用和文件不变。Windows Player 恢复构建后，用 `pwsh -NoProfile -File verify-duo.ps1 -GraphicsBackend d3d12 -Sprites -CheckBuild` 检查双开。去掉 `-Sprites` 测 3D，传 `-GraphicsBackend wgl` 测兼容路径。结果保存在 `build/pair-*/`。若 PrintWindow 只返回纯色，像素检查会失败。
 
 **窗口采样约定**：`verify-solo.ps1` 和 `verify-duo.ps1` 对嵌入 WGL 的玩家和对应父窗口统一使用 `PrintWindow(..., PW_CLIENTONLY)`；D3D12 保留 `PW_CLIENTONLY | PW_RENDERFULLCONTENT`。此机器上的 WGL 全内容重定向曾在首张只返回白色，单步时也可能读到上一张。不要在失败后挑选图片或拼接画面。单开比对暂停、单步及恢复的独立原图，双开比对每名玩家和父窗口实际位置的像素。Layout 菜单打开时，两个原生子窗口应隐藏；选择 Inspect 再切回 Classic，子窗口必须改变尺寸后恢复，PID 和 HWND 不变。工作区自身的 WGL 后缓冲截图与玩家画面分别保存。
 

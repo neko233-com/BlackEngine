@@ -5,8 +5,10 @@
 
 ## 构建、安装、验证
 
-Windows 10/11 x64，pwsh 7.5+，Node.js（仅用于资源导入和验证），相邻的 Wang CLI（可用 `WANG_EXE` 指定）、Visual Studio 2022 的
-MSVC x64 工具、Windows SDK 的 UCRT 与桌面头文件/库、WiX 5、支持 OpenGL 3.3 的显卡和驱动。选择 [D3D12](windows-graphics.md) 时改用 Windows SDK FXC 和 D3D12 FL 12_0 硬件。
+Windows 10/11 x64，pwsh 7.7+，Node.js（仅用于资源导入和验证），相邻的 Wang Release、Visual Studio 2022 的
+MSVC x64 工具、Windows SDK 的 UCRT 与桌面头文件/库、WiX 5、Windows SDK FXC 和 [D3D12 FL 12_0](windows-graphics.md) 硬件。显式选择 WGL 时需要 OpenGL 3.3 硬件。
+
+当前 EXE、MSI 和本地游戏预览构建受阻。Wang Release 已移除 C++ emitter，Windows Player 仍需接入 Wang Embed。下面的命令保留为宿主迁移后的构建与验收入口。
 独立通道、行为和标准游戏探针会实际打开 XAudio2 默认输出设备进行零增益测试；没有可用音频设备时这项验证不能通过。
 如果 PATH 上没有合适的 WiX，可用 .NET SDK 安装到本仓库的构建目录：
 
@@ -102,7 +104,7 @@ pwsh -NoProfile -File ./tools/player.ps1 windows -Project ./build/game3d -Verify
 pwsh -NoProfile -File ./tools/windows/test-game.ps1
 ```
 
-有 `src/gameplay.wang` 的模板工程默认走原生 WGL，可用 `tools/player.ps1 windows -GraphicsBackend d3d12 -Project <工程>` 改用 DXGI。Build、Verify、Play 都会重编并验证，只有 Play 自动
+有 `src/gameplay.wang` 的模板工程默认选择 D3D12 和 DXGI。使用 `tools/player.ps1 windows -GraphicsBackend wgl -Project <工程>` 可指定 WGL。Build、Verify、Play 都会重编并验证，只有 Play 自动
 打开可交互窗口。也可双击项目中的 `build/Play Game.lnk` 启动最近一次成功构建，不需再次安装。
 快捷方式和 Play 以 `--preview` 启动 `build/player/Game.exe`，仅此进程使用项目内
 `build/player/BlackEngine/Games/<id>/BEP1` 缓存。直接运行不带参数的 EXE 使用该游戏的常规用户缓存。
@@ -402,7 +404,7 @@ pwsh -NoProfile -File ./tools/windows/test-frame-budget.ps1 -Project ./build/gar
 脚本非零退出且报告含 `passed: false`。普通 islands 隔离构建另通过 75 次常规 GPU 回读，
 未发现帧测量标记。见 `build/windows/projects/frame-reject.log`、`standard-frame-3d.log`。
 
-添加 `-GraphicsBackend d3d12` 可改为 DXGI Present(0,0) 并按帧等待 fence。以下描述默认 WGL 路径。请求关闭交换间隔；从输入、消息循环开始计时，
+添加 `-GraphicsBackend d3d12` 可改为 DXGI Present(0,0) 并按帧等待 fence。以下描述帧预算脚本的 WGL 测量路径。请求关闭交换间隔；从输入、消息循环开始计时，
 包含更新检查、玩法、实例生成、输出摘要、绘制、每帧 `glFinish` 和 `SwapBuffers`。
 这是 CPU 等待 GPU 完成的串行耗时，不是纯 GPU 时间、桌面实际显示帧率或输入延迟。
 `durationMs` 是首个测量帧开始至末帧返回的实际时长。另记录玩法调用和精灵批次调用的平均耗时，
@@ -709,4 +711,4 @@ pwsh -NoProfile -File tools/update-bundle.ps1 -UpdateUrl http://127.0.0.1:17840/
 
 每次写入前，若将超过 5 MiB 或上次写入不在本地当天，则 player.log 转为 player.1.log，依次滚动，保留最新 7 份历史卷。目录链有重解析点、卷链接、权限不足或 writer.lock 争用时可能丢弃诊断，不阻塞渲染。日志不是不可抵赖审计或崩溃转储。
 
-`pwsh -NoProfile -File tools/windows/test-logs.ps1 -Project build/islands -Other build/garden-v2`（先为两个不同工程执行 Build）。本机证据 `build/windows/logs/1ab4d004491b409aa6027328885f991a/`：真实 WGL 探针 15 次，种入 5,242,880 字节日志后逐字节核对换卷，调整旧卷 mtime 模拟 9 次跨日，归档 7 份顺序、应用及 p1/p2 隔离、锁冲突均通过。新编译的 3D/2D 参考项目亦各通过 75/60 组读回；未重装原测试 MSI。
+`pwsh -NoProfile -File tools/windows/test-logs.ps1 -Project build/islands -Other build/garden-v2`（先为两个不同工程执行 `Build -GraphicsBackend wgl`）。本机证据 `build/windows/logs/1ab4d004491b409aa6027328885f991a/`：真实 WGL 探针 15 次，种入 5,242,880 字节日志后逐字节核对换卷，调整旧卷 mtime 模拟 9 次跨日，归档 7 份顺序、应用及 p1/p2 隔离、锁冲突均通过。新编译的 3D/2D 参考项目亦各通过 75/60 组读回；未重装原测试 MSI。

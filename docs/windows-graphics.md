@@ -1,6 +1,8 @@
 # Windows 图形后端选择
 
-Windows Player 的 EXE 和 MSI 支持显式选择 Direct3D 12。省略选项或传 auto 仍用 WGL / OpenGL 3.3。一次编译只链接一个呈现后端，缺少硬件时不回退。Editor 自身和 wang-gui 仍用 WGL；[构建设置、双开及 Live](editor-graphics-backend.md) 可为 Windows GPU 游戏选择 D3D12。此选择不改变其它平台或项目 ID。Vulkan 实验路径不是安装版。
+Windows Player 打包、项目预览和 Live 默认选择 Direct3D 12。需要复验 WGL 时显式传 `-GraphicsBackend wgl`。每个构建使用一个呈现后端，初始化失败会报错。此选择沿用现有项目 ID。参见 [Editor 中的游戏图形设置](editor-graphics-backend.md)。
+
+当前 Wang Release 已移除 C++ emitter。Windows Player 的 Win32 宿主尚未迁移到 Wang Embed，EXE 和 MSI 的构建入口会报告 `[retired]`。现阶段可检查后端选路，并在 Windows x64 上独立运行 D3D12 诊断。
 
 两个后端都可编入[后处理](windows-post-volume.md)。启用后 Frame Debugger 的 Post FX 行会显示处理后的画面。
 
@@ -11,7 +13,7 @@ Windows Player 的 EXE 和 MSI 支持显式选择 Direct3D 12。省略选项或�
 ```powershell
 $p = "build/dx-demo-" + [guid]::NewGuid().ToString("N")
 pwsh -NoProfile -File tools/templates.ps1 -Action Create -Id demo3d -ScenePreset gameplay -Project $p
-pwsh -NoProfile -File tools/player.ps1 windows -Project $p -GraphicsBackend d3d12 -OutDir "$p/dx"
+pwsh -NoProfile -File tools/player.ps1 windows -Project $p -OutDir "$p/dx"
 pwsh -NoProfile -File tools/player.ps1 windows -Project $p -GraphicsBackend wgl -OutDir "$p/gl"
 pwsh -NoProfile -File tools/windows/compare-renderers.ps1 -Wgl "$p/gl/evidence" -D3D12 "$p/dx/evidence"
 pwsh -NoProfile -File tools/windows/test-present.ps1 -GraphicsBackend d3d12 -Exe "$p/dx/BlackEnginePlayer.exe"
@@ -22,7 +24,7 @@ pwsh -NoProfile -File tools/windows/test-present.ps1 -GraphicsBackend d3d12 -Exe
 ## 命令与复验
 
 ```powershell
-# 原来的打包命令仍然有效，省略 GraphicsBackend 等同于 auto。
+# 显式选择 WGL 对照。
 pwsh -NoProfile -File tools/player.ps1 windows -GraphicsBackend wgl
 # 真实硬件、颜色插值、D32 遮挡与交换提交顺序。
 pwsh -NoProfile -File tools/d3d12/probe.ps1
@@ -30,7 +32,9 @@ pwsh -NoProfile -File tools/d3d12/probe.ps1
 pwsh -NoProfile -File tools/player.ps1 windows -GraphicsBackend d3d12 -ReadbackOnly
 # 工程使用正常入口约束；不执行项目源码，不启动安装或连接更新源。
 pwsh -NoProfile -File tools/player.ps1 windows -GraphicsBackend dx12 -ReadbackOnly -Project ../BlackEngine-Projects/StudioMain -AssetGroup main
-# 选路及失败分支；附加 -Hardware 才实际创建临时工程并验证 main → night → main。
+# 无窗口检查选路和失败分支。
+pwsh -NoProfile -File tools/windows/test-graphics.ps1
+# Windows x64 D3D12 诊断支持验证 main → night → main。
 pwsh -NoProfile -File tools/windows/test-graphics.ps1 -Hardware
 ```
 

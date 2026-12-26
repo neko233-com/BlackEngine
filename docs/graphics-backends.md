@@ -1,22 +1,22 @@
 # 引擎图形设备规划与实际出货后端
 
-以下三套是设备抽象的目标，不是已发布 Player 矩阵。Windows Player 默认 WGL、可显式使用 D3D12，Android 使用 GLES 3，Web 使用 WebGPU，iOS 导出 Metal 工程。
+设备抽象与 Player 有各自的接入进度。Windows Player 默认选择 D3D12，Android 的原生渲染路径使用 GLES 3，Web 使用 WebGPU，iOS 导出 Metal 工程。
 
 | 平台 | 后端 | shader 产物 | 状态 |
 |---|---|---|---|
-| Windows / Linux / Android | **Vulkan** | SPIR-V | 主战场，一套后端吃三平台 |
+| Windows / Linux | **Vulkan** | SPIR-V | Windows 离屏探针有历史验证，Linux 离屏入口待本机 GPU 验证。窗口表面仍为 Win32 |
 | 浏览器 Web | **WebGPU** | WGSL | wasm 只走这条 |
 | iOS / iPadOS / macOS | **Metal** | MSL | Apple 全家 |
 | 任意（仅校验） | `soft` 软件光栅 | — | 已验证；**参考实现与比对基准，不作发布后端** |
 
-[Windows D3D12](windows-graphics.md) 已支持独立 EXE/MSI 与静态回读，构建期选择，不是跨平台 Wang 运行时设备注册项。
+[Windows D3D12](windows-graphics.md) 有独立静态回读入口。当前 Player EXE/MSI 仍需迁移到 Wang Embed。
 
 ## 1. 代码结构（固定）
 
 ```
 src/graphics/
 ├── Device.wang      # GraphicsDevice 接口 + capabilities 数据结构 + 注册表
-├── Vulkan.wang      # Vulkan 实现（Windows / Linux / Android）
+├── Vulkan.wang      # Vulkan 离屏探针（Windows / Linux）
 ├── Webgpu.wang      # WebGPU 实现（wasm）
 └── Metal.wang       # Metal 实现（Apple）
 ```
@@ -56,9 +56,13 @@ graphics: backend "metal" not available in this build
 
 ## 3. 验收（三后端各算各的）
 
-### Vulkan（主战场）
+### Vulkan
 
-1. `vkGetInstanceProcAddr` 运行期真探测；`vkCreateInstance` + 枚举物理设备打通，打印 **GPU 名 + Vulkan 版本 + 显存（MB 2 位）**。本机实测：`NVIDIA GeForce RTX 2080 SUPER api=4211029 vram=7987.00 MB`；VRAM=0 的虚拟适配器（GameViewer 等）跳过。
+`Probe()` 和 `DrawTriangleProbe()` 在 Windows 查找 `vulkan-1.dll`，在 Linux 查找 `libvulkan.so.1`。`OffscreenLinked()` 只检查加载器入口。设备与设备命令分别由 `vkGetInstanceProcAddr`、`vkGetDeviceProcAddr` 获取。探针拒绝 CPU 适配器，缺加载器、设备和队列时返回原因。
+
+在本机执行 `pwsh -NoProfile -File tools/be.ps1 test GraphicsBackends` 可运行无窗口检查。在 macOS，探针应报告系统不受支持。Linux GPU 回读待在本机验证。`Linked()` 仍只供已有的 Windows 专用调用方使用，Linux Editor／Player 的窗口接入待实现。
+
+1. `vkGetInstanceProcAddr` 运行期探测，经 `vkCreateInstance` 枚举物理设备，输出 **GPU 名、Vulkan 版本和本地显存**。Windows 历史实测为 `NVIDIA GeForce RTX 2080 SUPER api=4211029 vram=7987.00 MB`。
 2. 离屏 image → clear → 拷贝到 host-visible buffer → map 回读链路打通（B8G8R8A8，transfer 路径）。
 3. **图形管线 / 画三角形回读：`[implemented]`**（本机实测，2026-12-11）。`src/graphics/Vulkan.wang` 的
    `draw_triangle_probe(width, height)` 走完整链路：instance → device → render pass →
@@ -138,7 +142,7 @@ graphics: backend "metal" not available in this build
    另已试：交换附件顺序（深度 0 / 颜色 1）同样失败。
    结论：本机 Vulkan 的「深度附件 + draw」在标准 C 程序里就不可用，属环境/驱动层面；
    Wang 引擎的可用渲染路径是软件光栅。深度支持不写成已实现。
-4. 无 Vulkan 环境时必须报 `graphics: Vulkan loader not found (vulkan-1.dll). Install current GPU drivers.`，不崩、不静默退回 soft。
+4. 缺加载器时明确报告当前系统的 Vulkan 库名。无可用 Vulkan GPU 时返回失败。
 5. SPIR-V 入模前校验：魔数 `03022307`、长度、sha256 三重比对；截断 / 损坏显式拒绝。已登记指纹：`unlit.spv` 1164 B / `0ba28ead…47823d0`，`pbr_lit.spv` 1316 B / `9d29b199…ab69ba`。
 
 ### WebGPU
@@ -170,7 +174,7 @@ graphics: backend "metal" not available in this build
 
 | 依赖 | 阶段 | 能否去掉 |
 |---|---|---|
-| 系统 Vulkan loader（`vulkan-1.dll` / `libvulkan.so`） | 运行期 | 不能（驱动提供，系统级，属允许的系统依赖） |
+| 系统 Vulkan loader（`vulkan-1.dll` / `libvulkan.so.1`） | 运行期 | 不能（驱动提供，系统级，属允许的系统依赖） |
 | NDK | Android 打包 | 不能 |
 | Xcode `metal` | iOS 路线 ① | 可选（默认运行时编译） |
 | MSVC 链接器 | Windows 原生编译 | `[blocked]` |

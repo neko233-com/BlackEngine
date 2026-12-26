@@ -5,8 +5,8 @@ $ErrorActionPreference='Stop'
 $root=[IO.Path]::GetFullPath("$PSScriptRoot/../..")
 $dir=[IO.Directory]::CreateDirectory("$root/build/windows/logs/$([guid]::NewGuid().ToString('N'))").FullName
 $profiles=[IO.Directory]::CreateDirectory("$dir/本地").FullName
-$app=& "$PSScriptRoot/check-profiles.ps1" -Project $Project
-$second=& "$PSScriptRoot/check-profiles.ps1" -Project $Other
+$app=& "$PSScriptRoot/check-profiles.ps1" -Project $Project -GraphicsBackend wgl
+$second=& "$PSScriptRoot/check-profiles.ps1" -Project $Other -GraphicsBackend wgl
 if ($app -ceq $second) { throw 'Use two distinct applications' }
 $results=[Collections.Generic.List[object]]::new()
 function Launch([string]$Game,[string]$Id='') {

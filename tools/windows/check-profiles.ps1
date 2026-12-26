@@ -1,6 +1,6 @@
 #requires -Version 7.5
 param([Parameter(Mandatory)][string]$Project,
-      [ValidateSet('wgl','d3d12')][string]$GraphicsBackend='wgl')
+      [ValidateSet('wgl','d3d12')][string]$GraphicsBackend='d3d12')
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/preview-backend.ps1"
 $id=(& "$PSScriptRoot/../player-identity.ps1" -Project $Project -RequireGraph).applicationId
