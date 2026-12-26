@@ -206,3 +206,31 @@ cli auto-preview --project <export> --auto-preview-type mobile --info-output <js
 - `tools/test-wechat-backends.ps1` 测试前先执行 `cli quit` 关闭所有旧项目窗口，默认**不调用 `auto-preview`**（避免向手机推送/同步小游戏），仅显式 `-AllowPhonePreview` 时才生成预览二维码。
 - `minigame/runtime/backend_policy.js`：WeChat DevTools 模拟器 `platform='devtools'` 不调用 `wx.getGPU()`，避免基础库打印 `WAGame.js:1 当前环境不支持 WebGPU`；显式 `metal` 包在模拟器上按团结引擎链回退 WebGPU→WebGL2 并记录 `native Metal bridge requires WeChat iOS`，真 Android 仍显式拒绝 Metal。
 - MCP 新增 `wechat_quit`/`wechat_reset`（关闭旧窗口后只打开一个项目），需 MCP 服务重载后出现在工具目录。
+
+## 小游戏平台渲染后端特殊性与多级回退（2026-12-26 定稿）
+
+小游戏与普通原生/浏览器平台不同：**同一个包要在多种宿主能力下运行**（微信 iOS 高性能+、微信开发者工具 macOS 模拟器、Android WebGPU/WebGL2 宿主、抖音、PC），因此后端不是「一个平台一个后端」，而是**按宿主真实能力多级回退**；其它平台按单一显式后端构建，不支持即报错。
+
+### 平台矩阵
+
+| 平台 | 允许后端 | 回退链 | 不支持行为 |
+| --- | --- | --- | --- |
+| 微信 iOS（iPhone） | `auto`/`metal`/`webgpu`/`webgl2` | `metal → webgpu → webgl2` | 仅 `metal` 显式请求且无完整原生桥时进入链 |
+| 微信开发者工具（macOS，`platform='devtools'`） | 同上 | 显式 `metal` 包 → `webgpu → webgl2` | 不调用 `wx.getGPU()`（避免 `WAGame.js:1 当前环境不支持 WebGPU`）；`fallbackReason` 明示 `native Metal bridge requires WeChat iOS` |
+| 微信 Android / PC | `auto`/`webgpu`/`webgl2` | `webgpu → webgl2` | 显式 `metal` 报错 `Metal is only available on WeChat iOS` |
+| 抖音 | 仅 `webgpu` | `webgpu` | 无 WebGPU 直接报错，禁止回退 WebGL2 |
+
+### 其它平台对照
+
+- Windows：`WGL` 默认，`-GraphicsBackend d3d12` 显式切换，不支持显式报错；无多级回退。
+- macOS / iOS 原生：`MTLDevice`（Metal）；iOS Simulator 若无 `supportsRaytracing` 显式报告能力不足。
+- Android 原生：GLES3 + BE2/BEM3；不复用微信 Metal 桥。
+- Web 浏览器：WebGPU 或 WebGL2 显式选择；浏览器与小游戏共享 `web/webgl2.mjs`、不复制分叉。
+
+### 关键实现与证据
+
+- `minigame/runtime/backend_policy.js`：`probeWeChatHostAsync(wx, canvas, want)` 真探测 Metal 桥完整 ABI 与 WebGPU `requestAdapter()`；`selectBackend` 输出 `{backend, requested, chain, fallbackReason, directMetal}`。`devtools` 跳过 `wx.getGPU()`。
+- `minigame/runtime/runtime.js`：按 `selection.chain` 顺序逐档尝试（不再 Metal 失败直跳 WebGL2），失败原因汇入 `fallbackReason`；`readAtlas` 同时接受 `ArrayBuffer` 与 `ArrayBufferView`。
+- `minigame/runtime/metal.js`：仅微信 iOS 高性能+ iPhone 生效，校验完整纹理上传 API，缺接口/坏 atlas/启用后处理均显式报错；MSL 经 `-std=ios-metal1.2` 编译为 7861 B metallib。
+- 回归：`minigame/tests` 111/111（含团结链与 devtools fallback）；`tools/test-wechat-backends.ps1` 双端导出 + 包体运行时（`webgl2` 真 GL 像素 `[36,87,88,255]`、`iosMetal` 3 帧/atlas）与 `metal` 包在 devtools 下回退 WebGL2 全绿；测试前 `cli quit` 清旧窗口，默认不跑 `auto-preview`（不向手机同步）。
+- 已知宿主限制：微信开发者工具模拟器 app service 未连自动化端口时，需 IDE「编译」或 deskdive；旧缓存包会复现历史报错，必须以新导出包路径编译。

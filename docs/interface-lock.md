@@ -318,9 +318,11 @@ pub fn batch_stats(b: BatchBuilder) -> string
 
 // Event.wang
 pub class Pointer { x: int64; y: int64; down: bool; pressed: bool; released: bool; }
-pub class UiEvent { target_id: int64; kind: string; }   // kind: hover|press|release|click|drag
-pub fn hit_rect(px: int64, py: int64, x: float64, y: float64, w: float64, h: float64) -> bool
-pub fn dispatch(pointer: Pointer, ids: List<int64>, rects: List<Rect>) -> UiEvent
+pub class UiEvent { target_id: int64; kind: string; }   // kind: hover|press|click|drag|none
+pub fn IsFinite(value: float64) -> bool
+pub fn RectIsFinite(x: float64, y: float64, w: float64, h: float64) -> bool
+pub fn HitRect(px: int64, py: int64, x: float64, y: float64, w: float64, h: float64) -> bool
+pub fn Dispatch(pointer: Pointer, ids: List<int64>, rects: List<Rect>) -> UiEvent
 
 // Canvas.wang
 pub class RectTransform { anchor_min: Vec2; anchor_max: Vec2; offset_min: Vec2; offset_max: Vec2; pivot: Vec2; }
@@ -359,6 +361,12 @@ pub fn VlDraw(vl: VirtualList, b: BatchBuilder)               // 裁入视口后
 ```
 
 VirtualList 持有视口与数据源。数据源缩短时，高度统计忽略被移除的行，更新时释放其缓存。列表清空时复位滚动和惯性。固定正行高、非负间距的跳转直接定位首行。行背景裁到视口，文字按原排版位置提交视口内的完整字形。
+
+无效或折叠的 VirtualList 视口解除可见行绑定并停止惯性。恢复后用原滚动位置重新布局。裁切规则复用 `ScrollView.ClipRect`。
+
+可变行高按实测高度确定可见末行。`VlScrollToIndex` 在计算居中和底部位置前测量目标行及覆盖视口所需的邻行。无效高度回退到估计值。矩形未变化时复用当前行矩形。
+
+`ScrollView` 的 `SvStep` 接受秒数。`SvPointerDown`、`SvPointerMove`、`SvWheel`、`SvScrollTo` 和 `SvStep` 忽略非有限输入。有效的 `SvWheel` 和 `SvScrollTo` 结束正在进行的拖动。`ClipRect` 与 `Intersects` 将无效边界视为空裁切。详见[滚动视图](ui.md#滚动视图输入与裁切)。
 
 ### 4.5 `camera/VirtualCamera.wang`
 
@@ -1911,3 +1919,8 @@ pub fn LastError(s: Store) -> string
 
 - `minigame/package.mjs`：`platform==='wechat'` 允许的 `backend` 集合为 `auto|webgl2|metal`；`metal` 包同时携带 `metal.js` 与 `webgl2.js`（供链路回退），不静默替代显式 `metal` 请求。
 - `minigame/runtime/metal.js`：`createMetalRenderer` 要求桥提供 `createLibrary/createRenderPipeline/createBuffer/createTexture/createSampler`，上传 512×512×4 RGBA atlas 并绑定片段纹理/采样器；缺纹理接口、非法 atlas 或启用 `volume` 后处理时显式抛错。MSL 以 `-std=ios-metal1.2` 编译 iOS metallib。
+
+## 2026-12-26 小游戏多级回退契约（区别于单后端平台）
+
+- `minigame/runtime/backend_policy.js`：`probeWeChatHostAsync(wx,canvas,want)` 与 `selectBackend({platform,os,requested,capabilities})`；微信 iOS `auto` 链 `metal → webgpu → webgl2`，非 iOS 微信 `auto` 链 `webgpu → webgl2`，抖音仅 `webgpu`。`platform='devtools'` 不调用 `wx.getGPU()`；显式 `metal` 在 devtools/unknown 上回退并记录 `native Metal bridge requires WeChat iOS`，在 Android 上显式报错。
+- `runtime.start` 按 `selection.chain` 顺序尝试，探测/启动失败原因合并进 `stats().fallbackReason`；不再从 Metal 失败直接跳 WebGL2。其它平台仍保持单显式后端、不支持即报错语义。
