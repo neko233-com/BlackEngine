@@ -66,7 +66,14 @@ if ([string]::IsNullOrWhiteSpace($Label) -or $Label.Length -gt 80 -or $Label -ma
 [void][Xml.XmlConvert]::VerifyXmlChars($Label)
 if ($Sprites -and (!$Game -or !$BaseTexture)) { throw 'Sprites requires Game and a BTX1 atlas' }
 if ($Hud -and (!$Game -or $Sprites)) { throw 'Player-position HUD requires 3D project gameplay' }
-if ($Game -and (!$Entry -or !$BaseScene)) { throw 'Game requires the project AOT entry and BaseScene' }
+if ($Game -and (!$Entry -or !$BaseScene)) { throw 'Game requires a staged project entry and BaseScene' }
+$particles=$false
+if ($Game -and $Project) {
+    $particleSettings=& "$PSScriptRoot/read-particle-settings.ps1" -Project $Project -Sprites:$Sprites
+    if ($particleSettings -and $particleSettings.enabled) {
+        throw 'Android native export cannot build a project with particles enabled until the Wang Embed particle entry points are available.'
+    }
+}
 $gameAbi = @{}
 if (($PSBoundParameters.ContainsKey('CompareProject') -and (!$comparison -or !$Project -or !$CompareProject)) -or
     ($comparison -and $Project -and !$CompareProject)) {
@@ -332,8 +339,6 @@ try {
     if (!(Test-Path -LiteralPath "$ModuleDirectory/gameplay.wanglib" -PathType Leaf)) {
         throw 'Android native player is missing gameplay.wanglib'
     }
-    $particleSettings = & "$PSScriptRoot/read-particle-settings.ps1" -Project $Project -Sprites:$Sprites
-    $particles = $null -ne $particleSettings -and $particleSettings.enabled
     & "$PSScriptRoot/android/build-embed.ps1" -Action build -Root $root | ForEach-Object { Write-Host ([string]$_) }
     $embedBuild = & "$PSScriptRoot/android/build-embed.ps1" -Action status -Root $root | ConvertFrom-Json -AsHashtable -DateKind String
     if(!$embedBuild.verified){throw 'Android Wang Embed Release libraries failed 16 KB or compiler-hash verification'}

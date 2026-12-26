@@ -55,6 +55,8 @@ pwsh -NoProfile -File ./archive.ps1 -Team $env:APPLE_TEAM_ID -ExportOptions ./Ex
 
 归档脚本检查签名、团队、iPhoneOS、arm64 和资源摘要，输出 `archive-report.json`。本次从同一源码包编译了 arm64 模拟器 app 和未签名的 arm64 设备 IPA，最低系统版本为 iOS 16.0，宿主链接 Metal。签名归档和设备运行仍需验证。真机验收覆盖冷启动、后台恢复、断网和帧预算。
 
+自定义玩法文字批次和安全区布局回调尚未接入移动 WBC 入口。
+
 ## 只读一行就能改一个节点
 
 模型示例用 `pwsh -NoProfile -File tools/read-scene.ps1 assets/models.scene.json -InspectModels` 定位网格，构建时传 `-Graph assets/models.graph.json`。模型、工程场景、含空物体或父子关系的场景均在构建期烘焙成 BE2，独立平铺纯图元场景保留原来的 Wang 生成入口。[导入范围和热重载验证](static-models.md)。
