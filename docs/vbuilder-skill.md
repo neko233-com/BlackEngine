@@ -18,14 +18,14 @@
 在线执行默认技能物化会自动拉取并缓存构建 `vbuilder`：
 
 ```powershell
-# 物化到目标项目并自动拉取 ../vbuilder + 构建原生 CLI
-pwsh -NoProfile -File ./tools/be.ps1 skill materialize <项目目录>
+# 导入默认技能到目标项目并自动拉取 ../vbuilder + 构建原生 CLI（materialize 为兼容别名）
+pwsh -NoProfile -File ./tools/be.ps1 skill import <项目目录>
 
 # 显式同步/拉取 ../vbuilder（fetch + 干净 main 分支 ff-only + 构建 + spec 冒烟）
 pwsh -NoProfile -File ./tools/be.ps1 vbuilder ensure
 
 # 只落地 skill 文件，不联网、不构建
-pwsh -NoProfile -File ./tools/be.ps1 skill materialize <项目目录> --offline
+pwsh -NoProfile -File ./tools/be.ps1 skill import <项目目录> --offline
 
 # 直接调用 vbuilder CLI（默认不每次联网 fetch，直接使用已构建二进制）
 pwsh -NoProfile -File ./tools/be.ps1 vbuilder spec
@@ -57,7 +57,7 @@ pwsh -NoProfile -File ./tools/ensure-vbuilder.ps1 [-Action Ensure|Verify] [-Repo
 
 ## 为什么不接进 `templates.ps1 Create`
 
-`templates.ps1 -Action Create` 有公开契约“List/Create 不执行外部进程”。因此新建工程时通过模板 `AGENTS.md` 指引 Agent 运行 `be skill materialize <工程>`，或由默认技能被加载时按 SKILL.md 第 1 步执行 `ensure-vbuilder.ps1` 自动补齐仓库。
+`templates.ps1 -Action Create` 有公开契约“List/Create 不执行外部进程”。因此新建工程时通过模板 `AGENTS.md` 指引 Agent 运行 `be skill import <工程>`，或由默认技能被加载时按 SKILL.md 第 1 步执行 `ensure-vbuilder.ps1` 自动补齐仓库。
 
 ## 复验
 
