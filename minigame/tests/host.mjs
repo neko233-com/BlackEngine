@@ -225,7 +225,7 @@ function graphics({limit=4096,format='bgra8unorm'}={}) {
   };
 }
 
-export function platform({load,wx=true,binary=false,...options}={}) {
+export function platform({load,wx=true,binary=false,binaryView=false,...options}={}) {
   let handle=0,canvasCount=0,queued,window={windowWidth:800,windowHeight:600,pixelRatio:2};
   const events=new Map(),played=[],voices=new Set();
   const gfx=graphics(options);
@@ -266,7 +266,8 @@ export function platform({load,wx=true,binary=false,...options}={}) {
         let data;
         try {data=load(filePath);}
         catch (error) {fail(error);return;}
-        success({data:Uint8Array.from(data).buffer});
+        const bytes=Uint8Array.from(data);
+        success({data:binaryView ? bytes : bytes.buffer});
       });
     }
   });

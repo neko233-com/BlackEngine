@@ -431,9 +431,14 @@ async function readAtlas(api,config,resolvePath) {
     api.getFileSystemManager().readFile({
       filePath,
       success({data}) {
-        if (Object.prototype.toString.call(data)!=='[object ArrayBuffer]' || data.byteLength!==512*512*4)
+        // WeChat hosts may return ArrayBuffer or an ArrayBufferView (Uint8Array).
+        // Accept both, but reject any other type or wrong byte length explicitly.
+        let bytes = null;
+        if (data instanceof ArrayBuffer) bytes = new Uint8Array(data);
+        else if (ArrayBuffer.isView(data)) bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+        if (!bytes || bytes.byteLength !== 512*512*4)
           return reject(Error('Invalid RGBA atlas: '+config.atlasBytes));
-        resolve(new Uint8Array(data));
+        resolve(bytes);
       },
       fail:()=>reject(Error('Cannot read sprite atlas: '+config.atlasBytes))
     });

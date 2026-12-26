@@ -343,6 +343,17 @@ test('wx WebGPU base library unsupported falls back to WebGL2 in auto mode',asyn
   assert.equal(destroyed,1);
 });
 
+test('wx readFile returning Uint8Array atlas view boots WebGL2', async () => {
+  const {host,run}=fixture({binary:true,binaryView:true,load:()=>new Uint8Array(512*512*4)});
+  const app=await run({backend:'webgl2',atlas:'atlas.bin',atlasBytes:'atlas.bin'},()=>({
+    uploadTexture(){return 'atlas';},draw(){},destroy(){}
+  }));
+  host.pump(0);
+  assert.equal(app.stats().backend,'webgl2');
+  assert.equal(app.stats().gpu.uploads,1);
+  app.close();host.clean();
+});
+
 for (const mode of ['adapter','pipeline','context','configure','forced']) {
   test('wx WebGL2 selection: '+mode,async()=>{
     const raw=mode==='adapter';
