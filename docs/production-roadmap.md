@@ -2,7 +2,7 @@
 
 目标：100% 生产级。原则：全链路当前 Wang Release 编译器；纯 Wang 模拟/渲染核心；跨平台（Windows / macOS / Linux 宿主，Windows 可用 Kiri Wine 模拟验证）；增量证据先 Headless 后硬件；不虚报未验证项。
 
-## 已落地（本轮截至 2026-12-25）
+## 已落地（本轮截至 2026-12-26）
 
 | 能力 | 核心 | 证据 |
 |---|---|---|
@@ -14,6 +14,7 @@
 | BVH 加速计算光追 GI + 时域去噪 | `src/render/RayTracingAccel.wang`、`web/rt_accel.mjs`、`web/rt_probe.wgsl`、`web/temporal_gi.wgsl`、`web/player.mjs` | `tests/RayTracingAccel` 2/2 VM+native，`web/verify-rt-gi.mjs` 11 BVH 节点 / 256 探针，raw Δ0.111→时域 Δ0.00696–0.02261 |
 | 签名 BE4 `BPQ1` 实时档位热更 | `tools/publish-bundle.ps1`、`web/bundle.mjs`、`web/updates.mjs`、`web/player.mjs` | `tools/test-live-quality-channel.ps1` ok |
 | wang-embed Web `-Game` ABI（BE-GAME/1） | `web/compile-game.ps1`、`web/gameplay.mjs`、`src/game/GameProtocol.wang`、`web/examples/GameDemo.wang` | `tools/test-web-game-abi.ps1` ok；Chrome 硬件 KeyW 输入分数 1→2 |
+| Wang Wasm 持久游戏会话 + Android 离线 WebView Player | `wang_load_bundle` / `wang_run_loaded` / `wang_unload`、`web/gameplay.mjs`、`tools/android/WebPlayerActivity.java`、`tools/android/pack-webview.ps1` | BlackEngine 合成帧会话 1120 帧 / 1000 帧均值 0.243 ms；FlyPet 1120 帧 / 0.272 ms；BlueStacks Air WebGL2 绘制、FlyPet HUD 的 Android Back 暂停与点按恢复通过，APK 无 INTERNET 权限 |
 | 微信/抖音小游戏 wang-embed ABI + 多后端策略 + Metal 桥 | `tools/mini-game.ps1`、`web/compile-game.ps1`、`minigame/package-gameplay.mjs`、`backend_policy.js`、`metal.js` | `tools/test-mini-game.ps1` WeChat/Douyin 全链路 + 22 拒绝；minigame 单测 81/81 |
 | 原生宿主 BEM3 解码 + 原生 GPU 内核发射 | `tools/android/UpdateManifest.java`、`tools/ios/Bem3.swift`、`tools/windows/emit-host.ps1`、`src/render/NativeGpuKernels.wang` | `tools/test-m3-native.ps1`：Wang/Java/Swift/Windows C++ Wine 四端 BE2/BEM3 一致，MSL/GLSL450/HLSL6 1/1 VM+native + Kiri Wine |
 | 原生 SDK 编译 + iOS/Android 模拟器运行 | `src/tools/NativeGpuKernelTool.wang`、`tools/test-simulator-acceptance.ps1`、`tools/ios/tests/bem3/main.swift` | Xcode `metal` 3/3 + metallib 15367 B，glslang/spirv-val 3/3，本地 DXC 2/3，iOS Simulator + Android emulator BEM3 均 `fixtures=32 big=65537` |
@@ -55,4 +56,4 @@ Q16 纯 Wang `src/render/RtSceneAccel.wang` 与 WebGPU `web/rt_accel.mjs` + `web
 
 ### macOS Android 改用 BlueStacks Air（2026-12-26）
 
-`tools/android/bluestacks-device.ps1` 从 `~/Library/Application Support/BlueStacks_polar/instances/*.conf` 读取 `adb_port`（本机 6610，实例 `Baklava64_u1`，`SM-S928B` / Android 16），`tools/android/verify-bluestacks.ps1` 安装/启动 APK 并做静态 WebView 扫描、logcat 与非黑首帧截图验证；`tools/player.ps1` 在 macOS 上改调 BlueStacks 校验，`tools/test-simulator-acceptance.ps1` 的 Android 原生 BEM3 实跑已切换到 BlueStacks Air（`cpp-bem3-ok fixtures=32 big=65537`），不再使用 MuMu 或 Android Studio 模拟器。当前 `pack-apk.wang.ps1` 仍以 `[retired] Android host now requires a wang-embed bridge` 拒绝打包，APK 端到端安装验收待该桥接落地后执行。
+`tools/android/bluestacks-device.ps1` 从 `~/Library/Application Support/BlueStacks_polar/instances/*.conf` 读取 `adb_port`（本机 6610，实例 `Baklava64_u1`，`SM-S928B` / Android 16）。新的 `tools/player.ps1 android -Project` 路径把完整 Web Player 资源放进离线 WebView APK；`tools/android/verify-bluestacks.ps1` 检查 APK 内容、网络权限、首帧绘制并保存非黑截图和 JSON 报告；只有配置了 `player-position` HUD 时才检查 Back 暂停和点按恢复。实测 FlyPet HUD APK SHA-256 `c54abb15d3771d3179243d45632893d09025dcbfc813b704eb6cd60c26e147fd`，14,400 个非黑截图采样通过；另一个无 HUD 构建报告 pause/resume 未测。BlueStacks Air 的 WebGPU 不可用，WebGL2 成功绘制。旧原生 `pack-apk.wang.ps1` 仍 retired；当前 WebView 路径使用本地调试签名，不支持自定义发布 keystore 或 AAB。Android 实机、发布签名和 AAB 尚未验证。

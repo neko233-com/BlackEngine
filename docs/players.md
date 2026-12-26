@@ -10,9 +10,9 @@
 
 [帧预算](frame-budget.md)覆盖两款游戏和 Windows、MuMu、Edge 三个环境。包含一键复验、编译器前后分配对照、原始计时及画面一致性检查，不代表 Apple 实机或长时间运行无泄漏。
 
-## Android 应用分包
+## Android APK 与 AAB
 
-`pwsh -NoProfile -File tools/player.ps1 android -Project build/garden-v2 -AppBundle` 选择 .aab 而非 .apk。只有 `-Bundle` 表示 BE4 更新，二者可组合。[分包构建与 MuMu 安装验证](android-app-bundle.md)。
+当前 `tools/player.ps1 android` 只打包离线 WebView APK，不支持 AAB 或自定义发行密钥；见 [Android WebView Player](android-webview-player.md)。[Android App Bundle 文档](android-app-bundle.md)记录的是之前的原生 GLES 打包路径。
 
 ## 最短入口
 
@@ -40,7 +40,7 @@ openspec validate --all --strict
 | 产物 | 实现与复验 | 边界 |
 |---|---|---|
 | [Windows x64](windows-player.md) | `dist/windows/*.msi`，Win32 + 默认 WGL/OpenGL 3.3 或 [D3D12](windows-graphics.md)，WiX 5；安装后从用户目录启动 PE、校验哈希、带内置图和音效做 99 组 GPU 读回 | 非 Vulkan 主后端；当前探针针对带动画、可见的多色参考场景 |
-| [Android](android-player.md) | `dist/blackengine-game.apk`，AOT → NDK arm64-v8a/x86_64，JNI + GLES 3；MuMu 实装并核对 base.apk | 开发证书；ARM64 只检查 ELF，未在真机运行；不产 AAB |
+| [Android](android-webview-player.md) | `dist/blackengine-game.apk`，Wang Wasm ABI v2 + 离线 WebView；WebGPU / WebGL2 | 本机调试签名；AAB 与自定义发行证书未实现；macOS BlueStacks Air 验证 |
 | iOS | `dist/ios/BlackEngine-iOS.zip`，AOT 翻译单元、Swift UIScene、Metal、XcodeGen 描述 | **源包，不是 IPA**；不要求 Windows 上装 Xcode |
 | [Web](webgpu-web-validation.md) | `dist/web/index.html`，Wasm 仅在浏览器中初始化场景；WGSL + WebGPU 提交绘制 | HTTP localhost 或 HTTPS；无 GPU 明确报错，不回退 Canvas2D |
 

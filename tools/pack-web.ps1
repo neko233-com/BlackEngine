@@ -16,6 +16,7 @@ param(
     [string]$MainScene,
     [switch]$Game,
     [switch]$Sprites,
+    [ValidateSet('', 'player-position')][string]$Hud='',
     [ValidatePattern('\A[0-9a-f]{64}\z')][string]$HotSchema,
     [System.Collections.IDictionary]$Identity,
     [int[]]$GamepadMap,
@@ -96,6 +97,7 @@ if ($Game) {
     throw 'Web identity requires -Game'
 }
 if ($Sprites -and (!$Game -or !$BaseTexture)) { throw 'Sprites require -Game and a BTX1 -BaseTexture atlas' }
+if ($Hud -and (!$Game -or $Sprites)) { throw 'Player-position HUD requires 3D project gameplay' }
 if ($Game -and (!$BaseScene -or !$PSBoundParameters.ContainsKey('Entry'))) {
     throw 'Web project builds require -BaseScene and a staged -Entry'
 }
@@ -227,6 +229,7 @@ try {
     if ($vgDir) { $html = $html.Replace('<canvas ', '<canvas data-virtual-geometry ') }
     if ($Quality) { $html = $html.Replace('<canvas ', ('<canvas data-quality="' + $Quality + '" ')) }
     if ($Game) {
+        if ($Hud -eq 'player-position') { $html = $html.Replace('<canvas ', '<canvas data-player-position-hud ' ) }
         if ($postVolume -and $postVolume.enabled) {
             # Share the native mini-game shader and resource lifecycle; change only its export.
             $source = [IO.File]::ReadAllText("$root/minigame/runtime/post.js").TrimEnd()
@@ -241,7 +244,8 @@ try {
             $volume = $postVolume | ConvertTo-Json -Compress
             $html = $html.Replace('<canvas ',"<canvas data-post='$volume' ")
         }
-        & "$root/web/compile-game.ps1" -Wang (Get-Wang) -Entry $Entry -Stage $stage -Sprites:$Sprites @compile
+        & "$root/web/compile-game.ps1" -Wang (Get-Wang) -Entry $Entry -Stage $stage `
+            -Sprites:$Sprites -ProjectGameplay:([bool]$Project) @compile
         if ([IO.File]::Exists("$stage/particles.mjs")) { $files += 'particles.mjs' }
         $hostSource = [IO.File]::ReadAllText("$root/web/game.mjs")
         $marker = 'const gamepadMap = standardPad;'

@@ -1,0 +1,6 @@
+- [x] 1.1 Add Wang Wasm ABI v2 persistent bundle session support and boundary tests in the Wang repository.
+- [x] 1.2 Connect Web project gameplay to one persistent Wang VM session per WebAssembly instance.
+- [x] 1.3 Package Web assets in an offline Android WebView APK and reject unsupported AAB/custom release signing modes.
+- [x] 1.4 Extend BlueStacks Air verification for APK contents, no-network permission, frame render, Back pause, touch resume, process survival, screenshot, and JSON evidence.
+- [x] 1.5 Run synthetic and real FlyPet frame-session verification, Web/player tests, Android APK packaging, and BlueStacks Air install validation.
+- [x] 1.6 Update player documentation, production roadmap, and OpenSpec.

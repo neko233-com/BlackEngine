@@ -357,7 +357,7 @@ async function start() {
     });
   }
 
-  let depth, last, request, elapsed = 0, activeVersion = "0", sceneVersion = "0";
+  let depth, last, request, elapsed = 0, activeVersion = "0", sceneVersion = "0", firstFrameLogged=false;
   const audio = audioPlayer(canvas, new Uint8Array(baseAudio));
   const project = await projectControls(audio,uniforms);
   const drawParticles = gl ? null : await project?.particles?.createPass(device,format);
@@ -497,6 +497,10 @@ async function start() {
         // CSS fits the canvas to the page, so the full drawable is the picture.
         post?.draw(encoder,canvasView);
         device.queue.submit([encoder.finish()]);
+      }
+      if (!firstFrameLogged) {
+        firstFrameLogged=true;
+        console.info("BlackEngine frame rendered");
       }
       if (!sprites && canvas.dataset.behavior !== String(machine.id)) canvas.dataset.behavior = String(machine.id);
       if (canvas.dataset.version !== activeVersion) canvas.dataset.version = activeVersion;

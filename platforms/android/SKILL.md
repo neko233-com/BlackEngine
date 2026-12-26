@@ -4,9 +4,10 @@ description: BlackEngine Android 平台模块内置技能；平台模块激活�
 ---
 # BlackEngine Android 平台技能
 
-- 运行时固定为 **hybrid AOT + wanglib 解释**：JNI/GLES 宿主通过 `wang-embed` 加载 `gameplay.wanglib`，不再生成 C++ AOT 源码。
-- 导出：`tools/player.ps1 android -Project <dir>`；当前旧宿主待迁移到 `wang-embed`，迁移前入口显式报 retired。
-- 触摸、生命周期日志、AAB/APK 打包沿用平台模块能力声明。
+- GPU 项目的 Android Player 复用 Web 构建，通过本地 Android WebView 运行 WebGPU（有适配器时）或 WebGL2。HTML、JS、WASM、场景、纹理与音频资源都在 APK 内；该运行时不申请 `INTERNET` 权限。
+- 导出：`tools/player.ps1 android -Project <dir>` 生成离线 APK；目前使用本地调试签名，尚不支持自定义发布 keystore 和 AAB。
+- Wang gameplay 使用 Wasm C ABI v2：bundle 在实例中装载一次，逐帧调用时复用 VM 状态；一次性 `wang_run_bundle` 不适合作为游戏帧入口。
+- macOS 上传入 `-VerifyInstall` 会安装到 BlueStacks Air，检查 APK 内 WebView 资源与网络权限、首帧绘制和进程存活，并保存屏幕截图和 JSON 报告。配置 `hud: "player-position"` 时还会验证 Android Back 暂停与点按恢复；无此 HUD 时报告会注明未测 pause/resume，Back 保持默认关闭 Activity 行为。此检查不代表完整玩法交互矩阵。
 - 生命周期：`register -> load -> resolveSkill -> activate -> ready`，停用触发 `deactivate`。
 - 项目覆盖：`platform-skills/android/SKILL.md` 或 `platformSkillOverrides.android`；模块开关：`platformModules.android`。
-- 触摸输入：`MotionEvent` 触点坐标与 `eventTime` 统一喂入 `packages/touch-framework`；手势与摇杆状态机不在 Kotlin/JNI 侧重复实现。
+- 键鼠、触控和手柄输入由共享 Web Player 接入；不要额外写一套 Android 专属游戏模拟时钟。

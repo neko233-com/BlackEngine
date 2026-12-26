@@ -1,6 +1,6 @@
 # BlackEngine Skills 索引
 
-> 本文件由 `tools/skills.ps1 catalog` 自动生成；修改技能后重跑。核心包 BlackEngine-agent-skills 0.1.0。
+> 本文件由 `tools/skills.ps1 catalog` 自动生成；修改技能后重跑。核心包 BlackEngine-agent-skills 0.1.2。
 
 ## core · BlackEngine 官方核心技能（53）
 

@@ -1,8 +1,8 @@
 # 用 Wang 项目构建 3D GPU 游戏
 
-> 0.4.2 的新 gameplay 工程采用 [Session 帧接口 v2](frame-api.md)。请先按该文档在原生 Wang 入口或 WBC 模块路径验证。下文的 WValue 导出与热重载流程针对旧版列表返回接口，不能直接用于 v2。
+> 0.4.2 的新 gameplay 工程采用 [Session 帧接口 v2](frame-api.md)。Android 当前由离线 WebView 执行该 Wang gameplay，详见 [Android WebView Player](android-webview-player.md)。请先按该文档验证 Wasm ABI v2；下文原生 Android GLES 记录和旧版 WValue 导出流程不描述当前 Android Player 入口。
 
-3D 模板新增 **GPU 实战** 预设。主角和目标由项目里的 Wang 程序驱动，关卡、模型、色板和音频由同一个项目的资源图驱动。原生安装包不使用浏览器、Wasm 或解释器兜底。只有 Web 构建使用 Emscripten 编译的游戏模块，交给 HTML 页的 WebGPU 渲染。
+3D 模板新增 **GPU 实战** 预设。主角和目标由项目里的 Wang 程序驱动，关卡、模型、色板和音频由同一个项目的资源图驱动。Windows 使用原生 Player；Android 和 Web 使用 Wang Wasm gameplay 与 BlackEngine Web renderer，Android 将 Web 包离线装入 WebView APK。
 
 可选：[将 Framework233 源码随游戏打包](project-framework.md)。普通模板不需要业务库；项目内的 fw 副本可修改、升级并重新打包。Windows **Code Live** 和 Web 本地开发预览支持[兼容的框架方法热替换](native-gameplay-reload.md)。
 
@@ -47,7 +47,7 @@ pwsh -NoProfile -File tools/player.ps1 web -Project $p
 ```
 
 - `-Project` 和 `-Scene/-Graph/-Texture/-Audio` 互斥。单传 `-Graph` 只有资源，不包含工程逻辑。应用 ID 和版本来自 [player.settings.json](project-identity.md)。分发目录和热更缓存按游戏隔离。正式签名与线上更新源仍需发布前配置。上面四条不会配置公网更新源。资源更新参见 [BE4](bundles.md)。
-- 原生走 Wang → C++17 临时翻译单元 → 平台编译器。Windows 为 MSVC，默认 WGL、可选 [D3D12](windows-graphics.md)，Android 为 NDK/GLES，iOS 导出 XcodeGen + Metal 源包；iOS **未**在 macOS 编译、签名或真机运行。Web 还需 [Emscripten 与 WebGPU](webgpu-web-validation.md)，从本机 HTTP 服务或 HTTPS 打开，不能双击 HTML。
+- Windows 原生走 Wang → C++17 临时翻译单元 → MSVC，默认 WGL、可选 [D3D12](windows-graphics.md)。Android 使用离线 WebView APK；Web 浏览器通过 WebGPU / WebGL2 运行 Wang Wasm gameplay。iOS 导出 XcodeGen + Metal 源包，**未**在 macOS 编译、签名或真机运行。
 - 2D 的 gameplay 预设见[精灵批处理](sprite-gameplay.md)。标准 2D/3D 模板、models 预设保留原有[桌面玩法](demo-player.md)。不支持任意 Wang 工程无适配导出、任意运行时换代码或完整 glTF/PBR。
 
 ## 复验记录 · Windows x64，2026-12-12

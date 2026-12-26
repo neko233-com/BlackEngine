@@ -54,9 +54,9 @@ $start = & $be editor startup-check | ConvertFrom-Json
 - [静态 GLB 模型](docs/static-models.md)：从模板创建模型工程，预览并热换网格；玩家直接上传烘焙后的三角形，不在运行时解析 GLB。
 - [图标与分辨率](docs/creator.md) · [PSD 转预制体](docs/psd.md) · [Wang Inspector 扩展](docs/inspector-library.md)
 - 引擎逻辑与场景使用 Wang；平台宿主单独负责窗口、图形 API、输入、资源验证和签名。原生构建在临时目录生成 AOT 翻译单元。
-- 渲染：可安装 Player 使用桌面 OpenGL 3.3、Android GLES 3 或浏览器 WebGPU，iOS 导出 Metal 工程源包。另有软件光栅、Vulkan 实验路径与 [Windows D3D12 原生打包与静态场景回读](docs/windows-graphics.md)。
+- 渲染：Windows Player 使用桌面 OpenGL 3.3；Android 与 Web 项目 Player 使用 WebGPU / WebGL2 renderer，Android 由离线 WebView 承载；iOS 导出 Metal 工程源包。另有软件光栅、Vulkan 实验路径与 [Windows D3D12 原生打包与静态场景回读](docs/windows-graphics.md)。
 - UI 框架提供画布、锚点、布局组、图集、命中检测和事件。相邻且图集、混合方式兼容的控件、文字和粒子共用一批。Station 示例在 Windows OpenGL 上实测 1 次绘制。[Signal](examples/preview/Signal.canvas) 保存了五个发射器，支持按稳定 UID 选择、逐帧预览和 [PM 像素验收](docs/canvas-testing.md)。
-- 平台：Windows x64 MSI、MuMu Android 15 独立 APK / [AAB 分包](docs/android-app-bundle.md)与本机 Edge 实测；iOS 已导出源码，C 接口仅在 Windows 测过，不等于可安装 IPA。
+- 平台：Windows x64 MSI；Android 离线 WebView APK 在 macOS BlueStacks Air 验证（[路径与边界](docs/android-webview-player.md)）；iOS 已导出源码，C 接口仅在 Windows 测过，不等于可安装 IPA。
 - 热更：[具名资源组](docs/asset-graph.md)支持共享依赖、增量烘焙、按组选块和整组预览。[BE4 签名发布](docs/bundles.md)支持断点恢复、灰度和高版本回滚。[行为表](docs/player-behavior.md)支持输入、定时切换和热更时保留活动状态。还可独立更新颜色、场景、贴图与音效库；不热替换任意代码。
 
 ## 开发目标与验收
@@ -173,7 +173,7 @@ pwsh -NoProfile -File ./tools/be.ps1 sdk ensure SDK_TAPTAP   # 单个包
 | Windows x64 | 软件光栅（`soft`） | **实测通过** | Wang CLI（Cranelift，无 MSVC） | 无外部运行时 |
 | Windows x64 | [D3D12 可选](docs/windows-graphics.md) | `[partial]` 原生 EXE/MSI、DXGI 窗口、2D/3D、资源热更及离屏回读；运行中设备移除可限次重建，未测系统级驱动重置 | Wang CLI、MSVC、Windows SDK FXC、WiX 5 | D3D12 硬件 FL 12_0 |
 | Windows x64 | Vulkan 离屏验证 | `[partial]` 透视场景、UBO、纹理、独立深度与 UI 探针回读通过；场景深度遮挡和 Vulkan 窗口呈现未接。安装版 Player 默认使用 WGL | Wang CLI | 系统 `vulkan-1.dll` + 驱动 |
-| Android | Vulkan | `[blocked]` 该后端未集成 NDK Vulkan 呈现；原生 APK 使用 GLES 3 | Wang CLI + NDK | 系统 Vulkan 驱动 |
+| Android | Vulkan | `[blocked]` 该后端未集成 NDK Vulkan 呈现；项目 APK 当前走离线 WebView 的 WebGPU / WebGL2 路径 | Wang CLI + Android SDK | Android WebView |
 | iOS | Metal | `[blocked]` 无 Xcode 交叉工具链 + 无 FFI；MSL 源可跨平台生成，`metallib` 必须 macOS + Xcode | `wsc` + Xcode `metal`（仅 macOS） | Metal 系统框架 |
 | Web (wasm32) | 软件帧缓冲 | 实测通过（**仅 web 目标单帧校验**；实验性、不可实时）：320×180 端到端 17.42 s，帧 hash 与 native 逐位一致 | wasm 目标（仅 web） | 浏览器 / Node |
 | Web (wasm32) | WebGPU | `[blocked]` wasm 宿主无 GPU 桥（`platform_open` 显式返回 `has_gpu=false`） | `wsc`（产 WGSL，可离线） | 浏览器 WebGPU |

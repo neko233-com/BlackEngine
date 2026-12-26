@@ -70,7 +70,7 @@ try {
     $p1 = Join-Path $base 'p1'
     [void][IO.Directory]::CreateDirectory($p1)
     $imp = Invoke-Be @('skill', 'import', $p1, '--builtin', '--agents', 'universal', '--skip-vbuilder')
-    Assert-True ($imp.ok -and $imp.counts.install -eq $list.skillCount -and $imp.module.version -ceq '0.1.0') 'builtin import'
+    Assert-True ($imp.ok -and $imp.counts.install -eq $list.skillCount -and $imp.module.version -ceq '0.1.2') 'builtin import'
     Assert-True (Test-Path -LiteralPath (Join-Path $p1 '.agents/skills/vbuilder/SKILL.md') -PathType Leaf) 'builtin import vbuilder file'
     $ver = Invoke-Be @('skill', 'verify', $p1)
     Assert-True ($ver.ok -and $ver.checked -eq $list.skillCount -and $ver.problems.Count -eq 0) 'verify builtin import'

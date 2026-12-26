@@ -78,16 +78,30 @@ if ($trial.changed) {
 ```
 
 - `--edits` 仅用于同一场景，接受 1–64 个对象，共计不超过 16,384 个字符。每个对象使用一个未加引号的 64 位非负整数 `id`，以及至少一个字段。一个节点只出现一次。不能同时传 `--node` 或其他编辑字段。
-- `name`、`rgb` 传字符串，`position`、`scale` 传三个数的数组，`yaw`、`actor` 传数值。上下限和材质限制沿用单节点编辑。父节点与子节点的 `actor` 可以在同一批里一起修改。最终层级须合法。
+- `name`、`rgb` 传字符串，`position`、`scale` 传三个数的数组，`yaw`、`actor`、`meshIndex` 传数值，`active` 传布尔值。`meshIndex` 仅用于 GLB 节点，范围为 0–4095；其他字段沿用单节点限制。父节点与子节点的 `actor` 可以在同一批里一起修改。最终层级须合法。
 - `items` 按请求顺序列出 `id`、`changedFields`、`before` 和 `after`。明细只含变动字段。没有变化的项仍保留 ID。预览和批量提交的 `revision` 都是原版本，`nextRevision` 是预计或实际保存的整份场景版本。再次操作用 `nextRevision`。单节点提交仍用 `revision` 返回保存后的版本。
 - 任一项错误时不保存。重复应用相同内容不改写文件。版本不符返回退出码 3，重新查询后再决定怎样合并。场景、单节点及游戏设置检查均可带 `--expect`。该命令不跨文件，也不执行工程脚本。
+
+### 修改场景摄像机
+
+`scene` 的 `--camera` 字段替换根级摄像机对象，支持一次预览后按版本写回。`eye` 和 `target` 需要三个坐标，`fov` 范围为 10–120 度。该编辑不需要 `--node`，也不能和节点字段混用。
+
+```powershell
+$camera = '{"eye":[0,2.5,5.5],"target":[0,1,0],"fov":75}'
+$edit = @('--expect',$page.revision,'--camera',$camera)
+$trial = & $be editor preview $project scene @edit | ConvertFrom-Json -DateKind String
+if ($trial.changed) {
+    $saved = & $be editor patch $project scene @edit --expect-next $trial.nextRevision | ConvertFrom-Json -DateKind String
+    if ($saved.revision -cne $trial.nextRevision) { throw '重新读取场景摄像机' }
+}
+```
 
 ### 工程源文件与构建产物
 
 | 入口 | 对应文件与操作 |
 |---|---|
 | `editor inspect PROJECT agent` | 读取当前版本的命令和字段。工程入口由 `blackengine.project.json` 指定。 |
-| `editor inspect PROJECT scene` | 新工程主场景为 `assets/main.scene`。用响应的 `file` 确认实际路径。预览和保存都需要 `--node ID`，可修改 `name`、`rgb`、`position`、`scale`、`yaw`、`actor`。 |
+| `editor inspect PROJECT scene` | 新工程主场景为 `assets/main.scene`。用响应的 `file` 确认实际路径。节点编辑使用 `--node ID`，可修改 `name`、`rgb`、`position`、`scale`、`yaw`、`actor`、`active`、`meshIndex`；场景摄像机通过 `--camera JSON` 编辑。 |
 | `editor inspect PROJECT game` | `game.settings.json` 使用独立版本。用该版本执行 `editor preview PROJECT game --expect REV --speed 4`，确认后把 `preview` 换成 `patch`。 |
 | `editor inspect PROJECT player` | 只读 `player.settings.json` 中的应用身份。`library` 也只读。`production` 有单独的 `--op` 操作。 |
 | `modules build PROJECT NEW_DIRECTORY high web` | 在新目录生成 `modules.json`、`gameplay.pack.json` 和 `gameplay.wanglib`。工程预览和保存不会重建这些文件，也不会更新已发布的 Player。 |

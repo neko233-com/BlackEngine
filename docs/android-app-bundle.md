@@ -1,4 +1,6 @@
-# Android App Bundle：原生发布与分包验收
+# Android App Bundle：历史原生发布与分包验收
+
+> 此文记录之前的原生 GLES APK/AAB 构建链，不适用于当前 `tools/player.ps1 android` 入口。当前入口仅生成本机调试签名的离线 WebView APK；详见 [Android WebView Player](android-webview-player.md)。
 
 `-AppBundle` 选择 Android 产物类型。默认仍为独立 APK。它与 [BE4 资源更新](android-player.md) 的 `-Bundle` 是两个开关，可同时使用。AAB 不直接安装，不能把成功导出当成运行证明。
 

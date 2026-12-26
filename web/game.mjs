@@ -149,6 +149,26 @@ const customPad = gamepadMap.some((bit,i)=>bit!==standardPad[i]);
 const customGuide = "手柄使用项目自定义按键　 Start + Back 重置";
 
 function collectHud(canvas,sprites,hint) {
+  const positionHud=canvas.hasAttribute("data-player-position-hud");
+  if (positionHud && !sprites) {
+    const lang=(navigator.language||"en").toLowerCase();
+    const traditional=/^zh-(tw|hk|mo)/.test(lang) || lang.includes("hant");
+    const chinese=lang.startsWith("zh");
+    const pauseText=traditional ? "暫停" : chinese ? "暂停" : "Pause";
+    canvas.setAttribute("aria-label",traditional ? "使用 WASD 或方向鍵移動，Esc 暫停。" :
+      chinese ? "使用 WASD 或方向键移动，Esc 暂停。" : "Move with WASD or the arrow keys. Press Esc to pause.");
+    const hud=document.createElement("aside");
+    hud.id="game";
+    hud.className="position-hud";
+    hud.innerHTML=`<span class="position" role="status"></span><small>${pauseText}: Esc</small>
+      <button class="pause" type="button">${pauseText}</button>
+      <div class="pause-overlay" hidden><section><strong></strong><button class="resume" type="button"></button></section></div>`;
+    const overlay=hud.querySelector(".pause-overlay");
+    overlay.querySelector("strong").textContent=traditional ? "已暫停" : chinese ? "已暂停" : "Paused";
+    overlay.querySelector("button").textContent=traditional ? "繼續" : chinese ? "继续" : "Resume";
+    document.body.append(hud);
+    return hud;
+  }
   if (sprites) {
     canvas.setAttribute("aria-label",(hint ? hint+"。拖动移动，升级时点选，右上角重置。" :
       "WASD、方向键或拖动移动，升级时按 1/2/3 或点选，R 或右上角重置。")+
@@ -239,7 +259,11 @@ export function gamepadInput(sprites, audio, bindings=gamepadMap) {
 export function controls(game, canvas, audio, output, sprites=false) {
   const keyboard=keyboardInput(sprites,audio);
   const hud = collectHud(canvas,sprites,keyboard.guide);
-  const score = hud?.querySelector("span");
+  const positionHud=canvas.hasAttribute("data-player-position-hud") && !sprites;
+  const score = hud?.querySelector(positionHud ? ".position" : "span");
+  const pauseButton=hud?.querySelector(".pause");
+  const pauseOverlay=hud?.querySelector(".pause-overlay");
+  let gameplayPaused=false;
   const guide=hud?.querySelector("small"), keyboardGuide=guide?.textContent;
   let showingPad=false;
   let focused=document.hasFocus();
@@ -247,6 +271,23 @@ export function controls(game, canvas, audio, output, sprites=false) {
   const held = new Map();
   const controller = new AbortController();
   const listen = (target,type,listener) => target.addEventListener(type,listener,{signal:controller.signal});
+  function togglePause() {
+    if (!positionHud) return;
+    gameplayPaused=!gameplayPaused;
+    keyboard.clear();
+    pad.clear();
+    held.clear();
+    pending=carry=0;
+    game.frame(0,128,output);
+    game.frame(0,0,output); // Re-arm App.IsPaused's edge detector.
+    pauseOverlay.hidden=!gameplayPaused;
+    pauseButton.textContent=gameplayPaused
+      ? (/^zh-(tw|hk|mo)/i.test(navigator.language||"") ? "繼續" : (navigator.language||"").toLowerCase().startsWith("zh") ? "继续" : "Resume")
+      : (/^zh-(tw|hk|mo)/i.test(navigator.language||"") ? "暫停" : (navigator.language||"").toLowerCase().startsWith("zh") ? "暂停" : "Pause");
+    console.info("BlackEngine pause state: "+(gameplayPaused ? "paused" : "running"));
+    return gameplayPaused;
+  }
+  if (positionHud) window.blackEnginePauseFromAndroid=togglePause;
   function press(id, bit) {
     if (!sprites || bit < 16) held.set(id,bit);
     pending |= bit;
@@ -254,14 +295,16 @@ export function controls(game, canvas, audio, output, sprites=false) {
   }
   listen(document,"keydown",event=>{
     if (!focused || document.hidden || !event.isTrusted || event.altKey || event.ctrlKey || event.metaKey) return;
+    if (positionHud && event.code==="Escape") { event.preventDefault(); togglePause(); return; }
     if (keyboard.press(event.code,event.repeat)) event.preventDefault();
   });
   listen(document,"keyup",event=>{ if (event.isTrusted) keyboard.release(event.code); });
-  for (const button of hud?.querySelectorAll("button") ?? []) {
+  for (const button of positionHud ? [pauseButton,hud.querySelector(".resume")] : hud?.querySelectorAll("button") ?? []) {
     listen(button,"pointerdown",event=>{
       if (!event.isTrusted || event.button!==0 || document.hidden) return;
       event.preventDefault();
       button.setPointerCapture(event.pointerId);
+      if (positionHud) { togglePause(); return; }
       // data-key is a stable button identifier, not the user's keyboard layout.
       press(event.pointerId,standard3D.get(button.dataset.key));
     });
@@ -304,16 +347,24 @@ export function controls(game, canvas, audio, output, sprites=false) {
   listen(document,"visibilitychange",()=>{ focused=document.hasFocus(); resetInput(); });
   listen(window,"pagehide",event=>{
     resetInput();
-    if (!event.persisted) { controller.abort(); game.close(); }
+    if (!event.persisted) {
+      if (positionHud && window.blackEnginePauseFromAndroid===togglePause) delete window.blackEnginePauseFromAndroid;
+      controller.abort();
+      game.close();
+    }
   });
   function advance(ms) {
+    if (positionHud && gameplayPaused) {
+      game.frame(0,0,output);
+      return 0;
+    }
     carry += Math.min(8000/60,ms)*60;
     const ticks = Math.floor(carry/1000);
     carry -= ticks*1000;
     if (focused && !document.hidden) pad.poll();
     let live=keyboard.held | pad.held;
     for (const bit of held.values()) live |= bit;
-    const buttons=live | pending | keyboard.pending | pad.pending;
+    const buttons=(live | pending | keyboard.pending | pad.pending) & (positionHud ? 127 : 255);
     // A sampled and released tap belongs to exactly one simulation tick,
     // even when a slow render frame needs to catch up several ticks.
     const split=ticks>1 && buttons!==live;
@@ -321,6 +372,10 @@ export function controls(game, canvas, audio, output, sprites=false) {
     if (split) game.frame(ticks-1,live,output);
     if (ticks) pending=keyboard.pending=pad.pending=0;
     if (sprites) return ticks;
+    if (positionHud) {
+      score.textContent=`X ${output[1].toFixed(2)}   Y ${output[2].toFixed(2)}   Z ${output[3].toFixed(2)}`;
+      return ticks;
+    }
     if (showingPad!==pad.connected) {
       showingPad=pad.connected;
       guide.textContent=!showingPad ? keyboardGuide :
