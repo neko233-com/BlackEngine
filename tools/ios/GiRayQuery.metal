@@ -33,6 +33,7 @@ kernel void giProbe(metal::raytracing::instance_acceleration_structure tlas [[bu
     uint rays = max(1u, params.rays);
     float3 accum(0.0f);
     uint mask = params.mask ? params.mask : 0xffffffffu;
+    bool anyHit = false;
     for (uint r = 0u; r < rays; ++r) {
         float fi = float(r) + 0.5f;
         float y = 1.0f - 2.0f * fi / float(rays);
@@ -47,12 +48,13 @@ kernel void giProbe(metal::raytracing::instance_acceleration_structure tlas [[bu
             if (q.get_candidate_intersection_type() == metal::raytracing::intersection_type::triangle) {
                 q.commit_triangle_intersection();
                 hit = true;
+                anyHit = true;
                 break;
             }
         }
         if (hit) accum += float3(1.0f, 0.2f, 0.1f) * (0.12f + params.sun.w) * params.config.y;
         else accum += float3(params.config.z, params.config.z * 1.15f, params.config.w);
     }
-    current[gid * 2u] = float4(hit ? 1.0f : 0.0f, 0.0f, 0.0f, 1.0f);
+    current[gid * 2u] = float4(anyHit ? 1.0f : 0.0f, 0.0f, 0.0f, 1.0f);
     current[gid * 2u + 1u] = float4(origin.x, origin.y, float(params.mask), 1.0f);
 }

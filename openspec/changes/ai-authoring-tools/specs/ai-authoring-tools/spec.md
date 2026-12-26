@@ -67,6 +67,15 @@ canonical repository `origin` verification.
 - **WHEN** `ensure-vbuilder.ps1` clones through a mirror
 - **THEN** `git origin` is restored to the canonical GitHub URL so strict origin checks pass
 
+### Requirement: Editor GUI docking
+The built-in authoring tools SHALL be exposed as dockable Editor GUI windows
+with `Window/` menu entries, keyboard shortcuts, deterministic control layout
+and hit-testable actions driven through `Studio` dispatch and `WindowInput`.
+
+#### Scenario: Dock, dispatch and act
+- **WHEN** `f4`–`f8` or `Window/<Tool> Studio` is invoked in the Editor
+- **THEN** the corresponding dock tab activates and its controls execute deterministic authoring actions (VFX preset/layer/count, Atlas optimize, Terrain generate, Pixel paint, Audio synth) with status feedback
+
 ### Requirement: CSV plugin tags
 Every plugin SHALL own a `tags.csv`, and the aggregated CSV SHALL support
 search and grouping, including an `AI` group for all new authoring tools and
