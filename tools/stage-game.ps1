@@ -48,6 +48,11 @@ $versioned=$callbacks -cmatch '(?m)^[ \t]*pub\s+fn\s+FrameApiVersion\b'
 if ($versioned -and $callbacks -cnotmatch '(?m)^[ \t]*pub\s+fn\s+FrameApiVersion\s*\(\s*\)\s*->\s*int64\s*\{\s*return\s+2\s*;\s*\}') {
     throw 'Unsupported FrameApiVersion. Expected a literal version 2.'
 }
+$idleDeclared=$callbacks -cmatch '(?m)^[ \t]*pub\s+fn\s+IdleCacheSafe\b'
+$idleSafe=$callbacks -cmatch '(?m)^[ \t]*pub\s+fn\s+IdleCacheSafe\s*\(\s*session\s*:\s*Session\s*\)\s*->\s*bool\b'
+if ($idleDeclared -and !$idleSafe) {
+    throw 'Unsupported IdleCacheSafe. Expected pub fn IdleCacheSafe(session: Session) -> bool.'
+}
 # Keep project imports ahead of optional renderer modules: gameplay-only
 # reload DLLs and simulation benchmarks have no renderer dependency.
 $imports = 'import "project/' + $gameplayFile + '" as gameplay;' + [char]10
@@ -74,6 +79,14 @@ pub fn project_frame_value(session: gameplay.Session, index: int32) -> float64 {
     return session.$buffer.Get(index);
 }
 "@
+    if ($idleSafe) {
+        $source += @'
+
+pub fn project_idle_cache_safe(session: gameplay.Session) -> bool {
+    return gameplay.IdleCacheSafe(session);
+}
+'@
+    }
 } else {
     $source += @'
 

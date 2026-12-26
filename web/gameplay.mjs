@@ -26,6 +26,29 @@ export function splitBundle(binary) {
   throw Error("gameplay.wasm missing BEWANG-BUNDLE/1 payload");
 }
 
+// A game with stable output and no held input has no visible simulation work.
+// Require two equal zero-button frames, including a ticked frame, before
+// reusing poses. Nonzero input always wakes the Wang adapter immediately.
+export function createSettledPoseCache(runFrame) {
+  let previous = null;
+  let settled = null;
+  return {
+    frame(ticks, buttons) {
+      if (buttons !== 0) settled = null;
+      if (buttons === 0 && settled) return settled;
+      const result = runFrame(ticks, buttons);
+      const poses = result.poses;
+      if (result.idleCacheSafe === true && ticks > 0 && buttons === 0 && previous &&
+          previous.length === poses.length && previous.every((value, i) => value === poses[i])) {
+        settled = poses.slice();
+      }
+      previous = poses.slice();
+      return poses;
+    },
+    reset() { previous = null; settled = null; },
+  };
+}
+
 export default async function load({wasmBinary}) {
   const {wasm: runtime, bundle} = splitBundle(wasmBinary);
   const decoder = new TextDecoder();
@@ -41,24 +64,34 @@ export default async function load({wasmBinary}) {
     },
   });
   const w = instance.exports;
+  if (w.wang_abi_version() !== 2 || typeof w.wang_load_bundle !== "function" ||
+      typeof w.wang_run_loaded !== "function" || typeof w.wang_unload !== "function") {
+    throw Error("Wang gameplay requires persistent wasm ABI v2");
+  }
   const memory = w.memory;
   const payload = new TextEncoder().encode(JSON.stringify(bundle));
   const allocs = new Map();
   let cursor = 0;
   let speed = 0;
+  let loaded = false;
 
   function run(ticks, buttons) {
     host.input = ticks * 256 + (buttons % 256);
     host.output = "";
     host.error = "";
-    const ptr = w.wang_alloc(payload.length);
-    try {
-      new Uint8Array(memory.buffer, ptr, payload.length).set(payload);
-      const status = w.wang_run_bundle(ptr, payload.length);
-      if (status !== 0 || host.error) throw Error(host.error || "Wang gameplay exited " + status);
-    } finally {
-      w.wang_free(ptr, payload.length);
+    if (!loaded) {
+      const ptr = w.wang_alloc(payload.length);
+      try {
+        new Uint8Array(memory.buffer, ptr, payload.length).set(payload);
+        const status = w.wang_load_bundle(ptr, payload.length);
+        if (status !== 0 || host.error) throw Error(host.error || "Wang gameplay load exited " + status);
+      } finally {
+        w.wang_free(ptr, payload.length);
+      }
+      loaded = true;
     }
+    const status = w.wang_run_loaded();
+    if (status !== 0 || host.error) throw Error(host.error || "Wang gameplay exited " + status);
     const lines = host.output.trim().split(/\r?\n/);
     const poseLine = lines.find(l => l.startsWith("BE-GAME/1"));
     if (!poseLine) throw Error("invalid BE-GAME/1 output: " + host.output.slice(0, 80));
@@ -67,8 +100,14 @@ export default async function load({wasmBinary}) {
     const spriteLine = lines.find(l => l.startsWith("BE-SPRITES/1"));
     const sprite = spriteLine ? spriteLine.split(/\s+/).slice(1).map(Number) : null;
     if (sprite && (sprite.length < 1 || (sprite.length - 1) % 8 !== 0)) throw Error("invalid BE-SPRITES/1 batch");
-    return {poses: out, sprite};
+    const idleLines = lines.filter(l => l.startsWith("BE-IDLE-CACHE/1"));
+    if (idleLines.length > 1 || (idleLines.length === 1 && !/^BE-IDLE-CACHE\/1 [01]$/.test(idleLines[0]))) {
+      throw Error("invalid BE-IDLE-CACHE/1 marker");
+    }
+    return {poses: out, sprite, idleCacheSafe: idleLines[0] === "BE-IDLE-CACHE/1 1"};
   }
+
+  const poseCache = createSettledPoseCache(run);
 
   const api = {
     get memory() { return memory; },
@@ -84,12 +123,22 @@ export default async function load({wasmBinary}) {
       const n = allocs.get(ptr);
       if (n !== undefined) { w.wang_free(ptr, n); allocs.delete(ptr); }
     },
-    _BEGameInit() { run(0, 0); return 1; },
-    _BEGameCreate() { return 1; },
-    _BEGameDestroy() {},
+    _BEGameInit() {
+      if (loaded) w.wang_unload();
+      loaded = false;
+      poseCache.reset();
+      run(0, 0);
+      return 1;
+    },
+    _BEGameCreate() { poseCache.reset(); return 1; },
+    _BEGameDestroy() {
+      poseCache.reset();
+      if (loaded) w.wang_unload();
+      loaded = false;
+    },
     _BEGameFrame(handle, ticks, buttons, outPtr) {
       if (handle !== 1) return 0;
-      const {poses} = run(ticks, buttons);
+      const poses = poseCache.frame(ticks, buttons);
       new Float32Array(memory.buffer, outPtr, 68).set(poses);
       return 1;
     },

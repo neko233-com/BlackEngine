@@ -1,4 +1,6 @@
-# Web（wasm）目标状态
+# Web（wasm）历史软件帧缓冲记录
+
+> 本页后续记录是 2026-12-10 的 wasm 软件帧缓冲实验，不是当前 BlackEngine Web Player 状态。当前项目 Web/Android gameplay 使用 Wang Wasm ABI v2、WebGPU/WebGL2 renderer 和持久 VM 会话；见 [Player 文档](players.md) 与 [Android WebView Player](android-webview-player.md)。
 
 > **执行口径**：wasm 产物只服务 web（浏览器）目标，是实验性单帧校验路径，不可实时；
 > Windows / Android / iOS / Switch / 微信等其他平台均走原生执行，不经 wasm。
