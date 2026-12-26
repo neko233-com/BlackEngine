@@ -45,6 +45,20 @@ foreach ($name in 'default.bemesh','default.betex','default.beaudio','gameplay.w
     $src = Join-Path $player $name
     if (Test-Path -LiteralPath $src -PathType Leaf) { Copy-Item -LiteralPath $src -Destination $app -Force }
 }
+$catalog = Join-Path $player 'Assets.xcassets'
+$appIcon = Join-Path $catalog 'AppIcon.appiconset'
+$appIconManifest = Join-Path $appIcon 'Contents.json'
+if (!(Test-Path -LiteralPath $appIconManifest -PathType Leaf)) {
+    throw 'iOS export is missing its AppIcon asset catalog.'
+}
+$assetInfo = Join-Path $work 'asset-info.plist'
+& xcrun --sdk iphonesimulator actool --compile $app --platform iphonesimulator `
+    --minimum-deployment-target 16.0 --target-device iphone --target-device ipad `
+    --app-icon AppIcon --output-partial-info-plist $assetInfo $catalog
+if ($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath (Join-Path $app 'Assets.car') -PathType Leaf)) {
+    throw 'iOS app icon asset compilation failed.'
+}
+$assetInfoTool = Join-Path $PSScriptRoot 'MergeAssetInfo.swift'
 $hd = Join-Path $player 'hd'
 if (Test-Path -LiteralPath (Join-Path $hd 'manifest.json') -PathType Leaf) {
     Copy-Item -LiteralPath $hd -Destination (Join-Path $app 'hd') -Recurse -Force
@@ -68,7 +82,7 @@ $plist = @"
   <key>DTPlatformName</key><string>iphonesimulator</string>
   <key>LSRequiresIPhoneOS</key><true/>
   <key>MinimumOSVersion</key><string>16.0</string>
-  <key>UIDeviceFamily</key><array><integer>1</integer></array>
+  <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
   <key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
   <key>UILaunchScreen</key><dict/>
   <key>UIRequiresFullScreen</key><true/>
@@ -79,6 +93,8 @@ $plist = @"
 </plist>
 "@
 Set-Content -LiteralPath (Join-Path $app 'Info.plist') -Value $plist -Encoding utf8NoBOM
+& swift $assetInfoTool (Join-Path $app 'Info.plist') $assetInfo
+if ($LASTEXITCODE -ne 0) { throw 'Could not apply the iOS app icon metadata.' }
 Set-Content -LiteralPath (Join-Path $app 'PkgInfo') -Value 'APPL????' -Encoding ascii -NoNewline
 & codesign --force --sign - --timestamp=none $app
 if ($LASTEXITCODE -ne 0) { throw 'codesign failed' }
