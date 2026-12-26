@@ -44,14 +44,26 @@ try {
         if (!$gameJs.Contains("`"backend`":`"$backend`"")) { throw "Missing $backend backend policy in game.js" }
         $null = & $Cli open --project $out --port 9420 2>&1
         if ($LASTEXITCODE) { throw "WeChat CLI open failed for $backend" }
-        $preview = @(& $Cli auto-preview --project $out --auto-preview-type mobile `
-            --info-output (Join-Path $work "preview-$backend.json") --port 9420 2>&1)
+        $preview = @()
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            $preview = @(& $Cli auto-preview --project $out --auto-preview-type mobile `
+                --info-output (Join-Path $work "preview-$backend.json") --port 9420 2>&1)
+            if (!$LASTEXITCODE -and ($preview -join "`n") -match '✔ auto-preview') { break }
+            Start-Sleep -Seconds 2
+        }
         if ($LASTEXITCODE -or ($preview -join "`n") -notmatch '✔ auto-preview') {
             throw "WeChat CLI auto-preview failed for $backend`: $($preview -join ' ')"
+        }
+        $validator = if ($backend -eq 'webgl2') { 'test-wechat-webgl2-runtime.mjs' }
+                     else { 'test-wechat-package-runtime.mjs' }
+        $runtime = @(& node "$PSScriptRoot/$validator" $out 2>&1) -join "`n"
+        if ($LASTEXITCODE -or $runtime -notmatch '"ok":true') {
+            throw "WeChat $backend package runtime failed: $runtime"
         }
         $results[$backend] = [ordered]@{
             sha256 = $pkg.sha256; bytes = $pkg.bytes; files = $pkg.files;
             autoPreview = $true; infoOutput = "preview-$backend.json";
+            runtime = ($runtime -replace "`n", ' ');
         }
     }
     [ordered]@{
