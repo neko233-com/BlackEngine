@@ -1892,3 +1892,9 @@ pub fn LastError(s: Store) -> string
 - `tools/ios/RtAccel.swift`：`BEMetalRtCaps{backend="metal",hardware_extension,hardware_rt,driver_status,maxInstances,maxTriangles}`、`BEProbeMetalRtCaps(device)->BEMetalRtCaps`、`BEMetalRtInstance{blas,transform:[Float]16,mask}`、`BEMetalRtScene(device,queue,meshes,instances)` 用 `MTLPrimitiveAccelerationStructureDescriptor` + `MTLInstanceAccelerationStructureDescriptor` 在 Metal 设备上构建真实 BLAS/TLAS 并等待命令缓冲完成；不支持 RK 的宿主（如 iOS Simulator）显式报告 `supportsRaytracing=false`。Swift 6.4 arm64e debug 代码生成在 `MTLAccelerationStructureInstanceDescriptor` 上有编译器缺陷，须以 `-O` 构建。
 - `src/render/RtSceneAccel.wang` 的 `ProbeCaps` 继续只描述 Wang AOT 侧绑定状态（`hardware_rt=false`）；iOS 原生 Swift 播放器另行使用 `BEMetalRtScene`。
 - BPQ1 四档呈现缩放（不改 tick 与玩法）：iOS `Renderer.applyQuality` 调整 `MTKView.contentScaleFactor` 与 `preferredFramesPerSecond`；Android `PlayerActivity.applyQuality` 调用 `GLSurfaceView.getHolder().setFixedSize` 缩放绘制分辨率，失败时回滚。
+
+## 2026-12-26 Metal 硬件 GI 与 BlueStacks Air
+
+- `tools/ios/GiRayQuery.metal`：`giProbe(instance_acceleration_structure tlas [[buffer(0)]], constant RtParams &params [[buffer(1)]], device float4 *current [[buffer(2)]], uint gid)`；80 字节 `RtParams` 与 `web/rt_accel.mjs` `packParams` 同布局（`pad0` 作实例可见性掩码）。`-std=macos-metal2.4` 编译，经 Metal `intersection_query<instancing, triangle_data>` 在 Apple M4 实跑。
+- `BEMetalRtScene` 实例矩阵按 `MTLPackedFloat4x3` 48 字节（4 列 × 3 float）写入 12 个 float，不得写 16 个 float，否则覆盖 `options/mask/intersectionFunctionTableOffset/accelerationStructureIndex`。
+- macOS Android 调试设备：`127.0.0.1:6610`（BlueStacks Air `Baklava64_u1`，`SM-S928B` / Android 16），由 `tools/android/bluestacks-device.ps1` 解析。
