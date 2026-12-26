@@ -75,7 +75,7 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
         view.setRenderer(this);
         if (game != null) {
             inputs = (InputManager)getSystemService(INPUT_SERVICE);
-            controls = new PlayerControls(this, game, cue -> action(cue, false));
+            controls = new PlayerControls(this, game, cue -> action(cue, false), this::toggleGameplayPause);
             android.widget.FrameLayout layout = new android.widget.FrameLayout(this);
             layout.addView(view);
             layout.addView(controls);
@@ -130,6 +130,10 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
 
     @Override public boolean dispatchKeyEvent(KeyEvent event) {
         int key = event.getKeyCode();
+        if (PlayerConfig.PLAYER_POSITION_HUD && key == KeyEvent.KEYCODE_ESCAPE) {
+            if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) toggleGameplayPause();
+            return true;
+        }
         if (game != null) {
             int slot = keyboardSlot(key);
             int bit = gameKey(key);
@@ -150,6 +154,26 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
         if (key != KeyEvent.KEYCODE_SPACE && key != KeyEvent.KEYCODE_2) return super.dispatchKeyEvent(event);
         if (event.getAction() == KeyEvent.ACTION_DOWN && event.getRepeatCount() == 0) action(key == KeyEvent.KEYCODE_SPACE ? 1 : 2, false);
         return true;
+    }
+
+    @Override public void onBackPressed() {
+        if (PlayerConfig.PLAYER_POSITION_HUD && game != null) toggleGameplayPause();
+        else super.onBackPressed();
+    }
+
+    private volatile boolean gameplayPaused;
+
+    private void toggleGameplayPause() {
+        if (!PlayerConfig.PLAYER_POSITION_HUD || game == null) return;
+        gameplayPaused = !gameplayPaused;
+        if (controls != null) {
+            controls.setGameplayPaused(gameplayPaused);
+            controls.release();
+        }
+        view.queueEvent(() -> {
+            game.pauseTransition();
+            controls.update(game.poses);
+        });
     }
 
     @Override public void onInputDeviceAdded(int id) { game.input.remove(id); }
@@ -615,7 +639,8 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
         }
         if (game != null) {
             int before = (int)game.poses[0];
-            if (PlayerConfig.PARTICLES && PlayerConfig.DEVELOPMENT && particleSample >= 0)
+            if (PlayerConfig.PLAYER_POSITION_HUD && gameplayPaused) game.pauseFrame();
+            else if (PlayerConfig.PARTICLES && PlayerConfig.DEVELOPMENT && particleSample >= 0)
                 ParticleProbe.step(game,particleSample);
             else game.advance(gameElapsed);
             if (PlayerConfig.DEVELOPMENT && sprites != null && game.ticks > 0 && game.buttons == 0 &&

@@ -757,7 +757,28 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
             // Escape is handled by this loop, not by playerWindow.
             if (input.keyboardBlocked && msg.message==WM_KEYDOWN && msg.wParam==VK_ESCAPE) continue;
 #endif
-            if (msg.message == WM_QUIT || (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE)) {
+            if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
+#ifdef BE_PLAYER_POSITION_HUD
+                // A held key produces repeated WM_KEYDOWN records. Consume
+                // them so the modal cannot reopen after dismissing it.
+                if (msg.lParam & (1LL << 30)) continue;
+                project.setPaused(win,input,true);
+                const LANGID language=GetUserDefaultUILanguage();
+                const bool traditional=PRIMARYLANGID(language)==LANG_CHINESE &&
+                    (SUBLANGID(language)==SUBLANG_CHINESE_TRADITIONAL || SUBLANGID(language)==SUBLANG_CHINESE_HONGKONG ||
+                     SUBLANGID(language)==SUBLANG_CHINESE_MACAU);
+                const bool chinese=PRIMARYLANGID(language)==LANG_CHINESE;
+                const wchar_t* message=traditional ? L"遊戲已暫停。選擇確定或按 Esc 繼續。" :
+                    chinese ? L"游戏已暂停。选择确定或按 Esc 继续。" : L"Game paused. Select OK or press Esc to resume.";
+                MessageBoxW(win,message,projectTitle,MB_OK | MB_ICONINFORMATION);
+                project.setPaused(win,input,false);
+                continue;
+#else
+                DestroyWindow(win);
+                break;
+#endif
+            }
+            if (msg.message == WM_QUIT) {
                 DestroyWindow(win);
                 break;
             }

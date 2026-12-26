@@ -313,7 +313,7 @@ try {
     }
     if ($serveEnabled) { $options['devServer']=@{enabled=$true;port=$servePortValue} }
     [IO.File]::WriteAllText("$stage/export.json",($options | ConvertTo-Json -Compress -Depth 16))
-    $compile=& "$engine/web/compile-game.ps1" -Wang $wang -Stage $stage -Entry $entry -Sprites -MiniGame
+    $compile=& "$engine/web/compile-game.ps1" -Wang $wang -Stage $stage -Entry $entry -Sprites -MiniGame -Width $profile.width -Height $profile.height
     if ($LASTEXITCODE) { throw "TapTap mini-game compile failed: $compile" }
 
     Check-Path $parent

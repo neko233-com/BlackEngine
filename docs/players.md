@@ -32,7 +32,6 @@ pwsh -NoProfile -File tools/player.ps1 android -Audio assets/player.audio.json -
 pwsh -NoProfile -File tools/player.ps1 ios -Audio assets/player.audio.json -Texture assets/player.texture.json
 pwsh -NoProfile -File tools/player.ps1 web -Audio assets/player.audio.json -Texture assets/player.texture.json
 pwsh -NoProfile -File tools/test-player.ps1
-openspec validate --all --strict
 ```
 
 也可通过 `pwsh -NoProfile -File tools/be-cli.ps1 player web` 调用。构建器在隔离临时目录写入校验后的数值常量与已知图元调用，生成临时 Wang 场景后交给各平台编译器，**不执行资产里的代码**。场景名只用于编辑，导出用稳定 ID。构建不会替换工作区源文件。旧版 `be.ps1 pack` 是离屏工具压缩包，不是玩家安装器。

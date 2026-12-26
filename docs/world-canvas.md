@@ -67,7 +67,7 @@ Assert(world.draw(f,s)>=0);
 
 `pick(f,x,y)` 返回被看见的表面、局部像素 `x,y` 和最上方可交互控件的 `target_id`。命中背景时表面 ID 仍有效，控件 ID 为 −1。没有命中时两种 ID 和坐标都是 −1。默认只接收 `button`，避免文字遮住按钮。设置 `buttonsOnly=false` 后可命中所有可见控件。局部路由复用 [event.dispatch](../src/ui/Event.wang)，遵守层级裁剪和绘制顺序。
 
-`route(f,pointer)` 接收渲染目标坐标，通过 `kind` 返回 `hover`、`press`、`drag`、`click` 或 `none`。只有同一表面同一控件内的按下与释放才能触发点击。此便捷入口跟踪一个指针。失焦或控件销毁时调用 `cancel(f)` 清理按下状态。多个触点、窗口缩放和黑边请使用[多指针路由](world-input.md)。不要在一次绘制与其输入处理之间改动表面 ID、纹理尺寸或布局。
+`Route(f,pointer)` 接收渲染目标坐标，通过 `kind` 返回 `hover`、`press`、`drag`、`click` 或 `none`。只有同一表面同一控件内的按下与释放才能触发点击。此便捷入口跟踪一个指针。悬停样本和矛盾的双边沿都会清除该入口的旧按压，`Pick` 只查询命中。失焦或控件销毁时调用 `Cancel(f)` 清理按下状态。多个触点、窗口缩放和黑边请使用[多指针路由](world-input.md)。在一次绘制及其输入处理完成后再改动表面 ID、纹理尺寸或布局。
 
 ## 无窗口验证
 

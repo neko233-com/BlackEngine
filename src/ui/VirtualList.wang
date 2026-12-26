@@ -21,7 +21,9 @@
 import "../core/Bmath.wang" as bmath;
 import "../core/Image.wang" as image;
 import "Batch.wang" as batch;
+import "Event.wang" as event;
 import "Text.wang" as text;
+import "ScrollView.wang" as scroll_view;
 
 @Version("1")
 
@@ -39,6 +41,11 @@ pub class VirtualRow {
     rect: bmath.Rect;
     label: string;
     color: int64;
+
+    fn Layout(x: float64, y: float64, w: float64, h: float64) {
+        if (self.rect.x == x && self.rect.y == y && self.rect.w == w && self.rect.h == h) { return; }
+        self.rect = new bmath.Rect { x: x, y: y, w: w, h: h };
+    }
 }
 
 class HeldList { owner: Rc<VirtualList>; }
@@ -61,10 +68,8 @@ pub class VirtualList {
     refilled: int64;
 
     fn Measure(i: int64) -> float64 {
-        let h = self.source.RowHeight(i);
-        if (!self.variable) {
-            return h;
-        }
+        var h = self.source.RowHeight(i);
+        if (!event.IsFinite(h) || h < 0.0) { h = self.estimate_h; }
         while (self.cache.Len() <= i) {
             self.cache.Push(self.estimate_h);
         }
@@ -72,26 +77,42 @@ pub class VirtualList {
         return h;
     }
 
-    fn Rebuild() {
+    fn HasViewport() -> bool {
+        var height = self.fixed_h;
+        if (self.variable) { height = self.estimate_h; }
+        return event.RectIsFinite(self.view.x, self.view.y, self.view.w, self.view.h) &&
+            self.view.w > 0.0 && self.view.h > 0.0 &&
+            event.IsFinite(height) && height >= 0.0 && event.IsFinite(self.spacing);
+    }
+
+    fn ReleaseRows() {
+        self.first = -1;
+        self.last = -1;
+        self.first_top = 0.0;
+        self.velocity = 0.0;
+        var p: int32 = 0;
+        while (p < self.pool.Len()) {
+            self.pool.Get(p).index = -1;
+            p += 1;
+        }
+    }
+
+    fn Rebuild(viewportReady: bool, measuredFrom: int64, measuredThrough: int64) {
         let n = self.source.Count();
         if (n <= 0) {
-            self.first = -1;
-            self.last = -1;
-            self.first_top = 0.0;
             self.scroll = 0.0;
-            self.velocity = 0.0;
             self.cache.Clear();
-            var p: int64 = 0;
-            while (p < self.pool.Len()) {
-                self.pool.Get(p as int32).index = -1;
-                p += 1;
-            }
+            self.ReleaseRows();
             return;
         }
 
         // Cached heights belong only to rows that still exist.
         while (self.cache.Len() > n) {
             self.cache.RemoveAt(self.cache.Len() - 1);
+        }
+        if (!viewportReady) {
+            self.ReleaseRows();
+            return;
         }
 
         // Clamp the scroll offset to the valid Range (edge snap lives here).
@@ -131,14 +152,20 @@ pub class VirtualList {
             self.first_top -= HeightAt(self, self.first) + self.spacing;
         }
 
-        // Walk forward to the last row that still intersects the viewport.
+        // Measure visible candidates before selecting the last row. An
+        // estimate must not leave a hole or allocate rows below the view.
         var k: int64 = self.first;
         var y: float64 = self.first_top;
         self.last = self.first;
         let bottom = self.scroll + self.view.h;
         while (k < n && y < bottom) {
             self.last = k;
-            y += HeightAt(self, k) + self.spacing;
+            var height = self.fixed_h;
+            if (self.variable) {
+                if (k >= measuredFrom && k <= measuredThrough) { height = HeightAt(self, k); }
+                else { height = self.Measure(k); }
+            }
+            y += height + self.spacing;
             k += 1;
         }
 
@@ -148,22 +175,17 @@ pub class VirtualList {
         var idx: int64 = self.first;
         var py: float64 = self.first_top - self.scroll;
         while (idx <= self.last) {
-            self.Measure(idx);
             let h = HeightAt(self, idx);
-            let rect = new bmath.Rect { x: self.view.x, y: self.view.y + py, w: self.view.w, h: h };
-            let hit = PoolFind(self, idx);
-            if (hit >= 0) {
-                let slot = self.pool.Get(hit as int32);
-                slot.index = idx;
-                slot.rect = rect;
-            } else {
-                let slot = self.pool.Get(self.TakeRecycled(self.first, self.last));
+            var slotIndex = PoolFind(self, idx) as int32;
+            if (slotIndex < 0) {
+                slotIndex = self.TakeRecycled(self.first, self.last);
+                let slot = self.pool.Get(slotIndex);
                 slot.label = self.source.Label(idx);
                 slot.color = RowColor(idx);
                 self.refilled += 1;
                 slot.index = idx;
-                slot.rect = rect;
             }
+            self.pool.Get(slotIndex).Layout(self.view.x, self.view.y + py, self.view.w, h);
             py += h + self.spacing;
             idx += 1;
         }
@@ -193,10 +215,23 @@ pub class VirtualList {
         return self.pool.Len() - 1;
     }
 
+    fn MeasureForAlignment(idx: int64, n: int64, direction: int64, needed: float64) -> int64 {
+        var last = idx;
+        var next = idx + direction;
+        var measured: float64 = 0.0;
+        while (next >= 0 && next < n && measured < needed) {
+            measured += self.Measure(next) + self.spacing;
+            last = next;
+            next += direction;
+        }
+        return last;
+    }
+
     fn ScrollToIndex(i: int64, align: string) {
         let n = self.source.Count();
-        if (n <= 0) {
-            self.Rebuild();
+        let ready = self.HasViewport();
+        if (n <= 0 || !ready) {
+            self.Rebuild(ready, -1, -1);
             return;
         }
         var idx = i;
@@ -206,8 +241,18 @@ pub class VirtualList {
         if (idx >= n) {
             idx = n - 1;
         }
+        var h = self.fixed_h;
+        var measuredFrom: int64 = -1;
+        var measuredThrough: int64 = -1;
+        if (self.variable) {
+            h = self.Measure(idx);
+            var before: float64 = 0.0;
+            if (align == "center") { before = (self.view.h - h) / 2.0; }
+            else if (align == "bottom") { before = self.view.h - h; }
+            measuredFrom = self.MeasureForAlignment(idx, n, -1, before);
+            measuredThrough = self.MeasureForAlignment(idx, n, 1, self.view.h - h - before);
+        }
         let top = RowTop(self, idx);
-        let h = HeightAt(self, idx);
         var target: float64 = top;
         if (align == "center") {
             target = top + h / 2.0 - self.view.h / 2.0;
@@ -216,7 +261,11 @@ pub class VirtualList {
         }
         self.velocity = 0.0;
         self.scroll = target;
-        self.Rebuild();
+        if (self.variable) {
+            self.first = idx;
+            self.first_top = top;
+        }
+        self.Rebuild(ready, measuredFrom, measuredThrough);
     }
 
     fn SetVelocity(v: float64) {
@@ -224,12 +273,17 @@ pub class VirtualList {
     }
 
     fn Step() {
+        let ready = self.HasViewport();
+        if (!ready) {
+            self.Rebuild(ready, -1, -1);
+            return;
+        }
         self.scroll = self.scroll + self.velocity;
         self.velocity = self.velocity * 0.90;
         if (self.velocity > -1.0 && self.velocity < 1.0) {
             self.velocity = 0.0;
         }
-        self.Rebuild();
+        self.Rebuild(ready, -1, -1);
     }
 }
 
@@ -256,7 +310,7 @@ pub fn VlNew(view: bmath.Rect, source: VirtualSource, variable: bool, fixed_h: f
         refilled: 0,
     }) };
     let vl = held.owner.Get();
-    vl.Rebuild();
+    vl.Rebuild(vl.HasViewport(), -1, -1);
     return vl;
 }
 
@@ -387,12 +441,13 @@ pub fn VlTotalHeight(vl: VirtualList) -> float64 {
 }
 
 pub fn VlMaxOffset(vl: VirtualList) -> float64 {
+    if (!vl.HasViewport()) { return 0.0; }
     return MaxOffset(vl);
 }
 
 // Scrollbar stays hidden while the content does not exceed the viewport.
 pub fn VlScrollbarVisible(vl: VirtualList) -> bool {
-    return TotalHeight(vl) > vl.view.h;
+    return vl.HasViewport() && TotalHeight(vl) > vl.view.h;
 }
 
 // Rect of the bound row for `index`; returns an empty rect when not bound.
@@ -472,12 +527,8 @@ pub fn VlDraw(vl: VirtualList, b: batch.BatchBuilder) {
             p += 1;
             continue;
         }
-        let left = Math.Max(r.rect.x, vl.view.x);
-        let top = Math.Max(r.rect.y, vl.view.y);
-        let right = Math.Min(r.rect.x + r.rect.w, vl.view.x + vl.view.w);
-        let bottom = Math.Min(r.rect.y + r.rect.h, vl.view.y + vl.view.h);
-        if (right > left && bottom > top) {
-            let clipped = new bmath.Rect { x: left, y: top, w: right - left, h: bottom - top };
+        let clipped = scroll_view.ClipRect(r.rect, vl.view);
+        if (clipped.w > 0.0 && clipped.h > 0.0) {
             batch.BatchQuad(b, clipped.x, clipped.y, clipped.w, clipped.h, r.color, -1);
             let ty = r.rect.y + (r.rect.h - 7.0) / 2.0;
             FeedLabel(b, r.rect.x + 6.0, ty, r.label, image.PackRgb(200, 202, 210), clipped);

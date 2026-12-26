@@ -68,7 +68,7 @@ Require-Id $AssetGroup
 $assets = $doc['assets']
 $groups = $doc['packages']
 if ($assets.psbase.Count + $groups.psbase.Count -gt 512) { throw 'Graph exceeds 512 nodes' }
-$extensions = @{scene=@('.json','.scene');texture=@('.json','.png');audio=@('.json','.wav')}
+$extensions = @{scene=@('.json','.scene');texture=@('.json','.png','.webp','.gif','.jpg','.jpeg','.bmp','.tga');audio=@('.json','.wav')}
 $bounds = @{scene=8388608;texture=33554432;audio=2097152}
 $kinds = @{rgb='BE1';scene='BE2';texture='BE3';audio='BE5'}
 $leaves = [ordered]@{}

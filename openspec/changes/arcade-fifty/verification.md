@@ -1,3 +1,0 @@
-# Windows x64 · verification
-
-build/keys-5ade475d36654c79aec13ddde8ada33e: Fresh -Arcade project tests 67/67 on each backend. Windows release built at build/charm-release-5e22cbd9d31244dfb1bc60cb0dbbba66/windows. Packaging exposed a vswhere stdout path polluted by unrelated diagnostic lines; only accept a unique absolute installation root containing the version file. Rechecked WGL hidden HWND with pwsh -NoProfile -File tools/test-damage-game.ps1 -Arcade -WindowsPlayer (build/damage-test/875a780b41664ffba375da5f8d3b74a8/windows): page 1 -> page 2 -> page 1 same tick 2057, resume 2058; glyph motion and fade passed. Hidden native player probe, not a real keyboard or an installation.

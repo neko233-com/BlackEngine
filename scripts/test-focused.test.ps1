@@ -8,7 +8,7 @@ $root=Split-Path $PSScriptRoot -Parent
 $run=New-BeRunCache
 try {
     $dir=$run.FullName
-    foreach ($path in 'src/core','src/animation','tests/fixtures/visual','build/shots') {
+    foreach ($path in 'src/core','src/animation','tests/fixtures/visual','build/shots','editor/src','assets/fonts') {
         [void][IO.Directory]::CreateDirectory("$dir/$path")
     }
     [IO.File]::WriteAllText("$dir/src/core/ObjectPool.wang",'')
@@ -16,6 +16,12 @@ try {
     [IO.File]::WriteAllText("$dir/tests/FrameAnim.test.wang",'import "../src/animation/FrameAnim.wang" as fa;')
     [IO.File]::WriteAllText("$dir/tests/ObjectPool.test.wang",'import "../src/core/ObjectPool.wang" as pool;')
     [IO.File]::WriteAllText("$dir/tests/unrelated.test.wang",'')
+    [IO.File]::WriteAllText("$dir/editor/src/ProjectPaths.wang",'fn IsInside() -> bool {return true;}')
+    [IO.File]::WriteAllText("$dir/editor/src/AssetGuid.wang",'import "ProjectPaths.wang" as paths;')
+    [IO.File]::WriteAllText("$dir/src/AgentCli.wang",'import "../editor/src/AssetGuid.wang" as asset_guid;')
+    [IO.File]::WriteAllText("$dir/tests/AgentCli.test.wang",'import "../src/AgentCli.wang" as cli;')
+    [IO.File]::WriteAllText("$dir/assets/fonts/NotoSansSC-Regular.ttf",'fixture font')
+    [IO.File]::WriteAllText("$dir/tests/FontHostWiring.test.wang",'')
     $one=Get-BeEnginePlan $dir @('src/core/ObjectPool.wang')
     if (($one.tests -join ',') -cne 'tests/FrameAnim.test.wang:frame_pool,tests/ObjectPool.test.wang') {
         throw 'Wrong transitive selection'
@@ -27,6 +33,15 @@ try {
     Copy-BeFocusedInputs $dir "$dir/selected" @('FrameAnim.test.wang')
     if (!(Test-Path "$dir/selected/src/core/ObjectPool.wang") -or (Test-Path "$dir/selected/tests/unrelated.test.wang")) {
         throw 'Incorrect isolated dependencies'
+    }
+    Copy-BeFocusedInputs $dir "$dir/agent-cli" @('AgentCli.test.wang')
+    if (!(Test-Path "$dir/agent-cli/editor/src/AssetGuid.wang") -or
+        !(Test-Path "$dir/agent-cli/editor/src/ProjectPaths.wang")) {
+        throw 'Missing reviewed editor sidecar dependencies'
+    }
+    Copy-BeFocusedInputs $dir "$dir/font-host" @('FontHostWiring.test.wang')
+    if ([IO.File]::ReadAllText("$dir/font-host/assets/fonts/NotoSansSC-Regular.ttf") -cne 'fixture font') {
+        throw 'Missing reviewed font host fixture'
     }
     Push-Location $dir
     try {

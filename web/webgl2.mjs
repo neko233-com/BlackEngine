@@ -170,8 +170,8 @@ void main(){
 
 // The canvas belongs exclusively to this renderer. A context loss ends that
 // session. Staged assets have independent lifetimes until accepted or rejected.
-export function createWebGL2(canvas,sprites,fail,volume=null) {
-  const gl=canvas.getContext("webgl2",{alpha:false,antialias:false,depth:!sprites,stencil:false});
+export function createWebGL2(canvas,sprites,fail,volume=null,smooth=false) {
+  const gl=canvas.getContext("webgl2",{alpha:false,antialias:smooth && !volume && !sprites,depth:!sprites,stencil:false});
   if (!gl || typeof gl.drawArraysInstanced!=="function") throw Error("WebGL2 unavailable");
   const limits=gl.getParameter(gl.MAX_VIEWPORT_DIMS);
   const limit=Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE),gl.getParameter(gl.MAX_RENDERBUFFER_SIZE),limits[0],limits[1]);

@@ -33,15 +33,14 @@
 //
 // Rules:
 //   - The second finger transitions to phase two; lifting it returns to
-//     single tracking. A gesture that reached phase two never produces a tap
-//     when the remaining finger lifts.
-//   - Long-press is detected in GestureStep: elapsed >= long_press_sec and
-//     travel <= slop. It fires once. After it fires, further movement is
-//     reported as drag until release.
+//     single tracking at the remaining finger's latest position. The same
+//     gesture can continue dragging, with tap and long-press disarmed.
+//   - GestureStep detects a long-press once when the timer reaches the
+//     threshold and travel has stayed within slop. A drag can still follow.
 //   - Inertia is not repeated here: ScrollView.SvStep already carries release
 //     velocity and spring settle for pan / scroll targets.
 
-import "../core/Bmath.wang" as bmath;
+import "Event.wang" as event;
 
 @Version("1")
 
@@ -69,6 +68,7 @@ class Slot {
     last_y: float64;
     drag_fired: bool;
     lp_fired: bool;
+    left_slop: bool;
 }
 
 pub class Gesture {
@@ -83,11 +83,175 @@ pub class Gesture {
     pinch_cx0: float64;
     pinch_cy0: float64;
     was_two: bool;
+
+    fn FindSlot(id: int64) -> int32 {
+        var i: int32 = 0;
+        while (i < self.count) {
+            if (self.slots.Get(i).id == id) {
+                return i;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    fn RemoveSlot(i: int32) {
+        self.count -= 1;
+        if (i != self.count) { self.slots.Swap(i, self.count); }
+    }
+
+    fn PinchBaseline() {
+        let a = self.slots.Get(0);
+        let b = self.slots.Get(1);
+        self.pinch_d0 = Dist(a.x, a.y, b.x, b.y);
+        if (self.pinch_d0 < 0.0001) {
+            self.pinch_d0 = 0.0001;
+        }
+        self.pinch_a0 = SegmentAngle(a.x, a.y, b.x, b.y);
+        self.pinch_cx0 = (a.x + b.x) * 0.5;
+        self.pinch_cy0 = (a.y + b.y) * 0.5;
+    }
+
+    fn Begin(id: int64, x: float64, y: float64, t: float64) -> GestureEvent {
+        if (!IsFiniteSample(x, y, t)) { return MakeEvent("none", id, 0.0, 0.0); }
+        if (self.count >= 2 || self.FindSlot(id) >= 0) {
+            return MakeEvent("none", id, x, y);
+        }
+        let s = self.slots.Get(self.count);
+        s.id = id;
+        s.x = x;
+        s.y = y;
+        s.down_x = x;
+        s.down_y = y;
+        s.down_t = t;
+        s.last_x = x;
+        s.last_y = y;
+        s.drag_fired = false;
+        s.lp_fired = false;
+        s.left_slop = false;
+        self.count += 1;
+
+        if (self.count == 1) {
+            self.phase = 1;
+            self.was_two = false;
+        } else {
+            self.phase = 2;
+            self.PinchBaseline();
+        }
+        return MakeEvent("none", id, x, y);
+    }
+
+    fn Move(id: int64, x: float64, y: float64, t: float64) -> GestureEvent {
+        if (!IsFiniteSample(x, y, t)) { return MakeEvent("none", id, 0.0, 0.0); }
+        let i = self.FindSlot(id);
+        if (i < 0) {
+            return MakeEvent("none", id, x, y);
+        }
+        let s = self.slots.Get(i);
+        s.x = x;
+        s.y = y;
+
+        if (self.phase == 1) {
+            let tdx = x - s.down_x;
+            let tdy = y - s.down_y;
+            let travel = Dist(s.down_x, s.down_y, x, y);
+            if (travel > self.slop) { s.left_slop = true; }
+            if (!s.drag_fired && travel > self.drag_slop) {
+                s.drag_fired = true;
+            }
+            if (s.drag_fired) {
+                let e = MakeEvent("drag", id, x, y);
+                e.dx = x - s.last_x;
+                e.dy = y - s.last_y;
+                e.tx = tdx;
+                e.ty = tdy;
+                s.last_x = x;
+                s.last_y = y;
+                return e;
+            }
+            s.last_x = x;
+            s.last_y = y;
+            return MakeEvent("none", id, x, y);
+        }
+
+        // phase two: pinch scale + rotation, centroid pan.
+        let a = self.slots.Get(0);
+        let b = self.slots.Get(1);
+        let d = Dist(a.x, a.y, b.x, b.y);
+        let ang = SegmentAngle(a.x, a.y, b.x, b.y);
+        let cx = (a.x + b.x) * 0.5;
+        let cy = (a.y + b.y) * 0.5;
+        let e = MakeEvent("pinch", id, cx, cy);
+        e.scale = d / self.pinch_d0;
+        e.rotation = WrapAngle(ang - self.pinch_a0);
+        e.tx = cx - self.pinch_cx0;
+        e.ty = cy - self.pinch_cy0;
+        return e;
+    }
+
+    fn End(id: int64, x: float64, y: float64, t: float64) -> GestureEvent {
+        let valid = IsFiniteSample(x, y, t);
+        let i = self.FindSlot(id);
+        if (i < 0) {
+            if (!valid) { return MakeEvent("none", id, 0.0, 0.0); }
+            return MakeEvent("none", id, x, y);
+        }
+        let s = self.slots.Get(i);
+        let tx = x - s.down_x;
+        let ty = y - s.down_y;
+        let elapsed = t - s.down_t;
+        let release_tap = valid && self.phase == 1 && !self.was_two && !s.left_slop &&
+            !s.drag_fired && !s.lp_fired && elapsed >= 0.0 && elapsed < self.long_press &&
+            Dist(s.down_x, s.down_y, x, y) <= self.slop;
+
+        self.RemoveSlot(i);
+        if (self.count == 0) {
+            self.phase = 0;
+            self.was_two = false;
+        } else if (self.phase == 2) {
+            self.phase = 1;
+            self.was_two = true;
+            let remaining = self.slots.Get(0);
+            remaining.down_x = remaining.x;
+            remaining.down_y = remaining.y;
+            remaining.last_x = remaining.x;
+            remaining.last_y = remaining.y;
+        }
+        if (!valid) { return MakeEvent("none", id, 0.0, 0.0); }
+        if (!release_tap) { return MakeEvent("none", id, x, y); }
+        let e = MakeEvent("tap", id, x, y);
+        e.tx = tx;
+        e.ty = ty;
+        return e;
+    }
+
+    fn Step(t: float64) -> GestureEvent {
+        if (self.phase != 1 || self.was_two || !IsFiniteSample(0.0, 0.0, t)) {
+            return MakeEvent("none", -1, 0.0, 0.0);
+        }
+        let s = self.slots.Get(0);
+        let elapsed = t - s.down_t;
+        let travel = Dist(s.down_x, s.down_y, s.x, s.y);
+        if (!s.lp_fired && !s.drag_fired && !s.left_slop && elapsed >= self.long_press && travel <= self.slop) {
+            s.lp_fired = true;
+            let e = MakeEvent("long_press", s.id, s.x, s.y);
+            return e;
+        }
+        return MakeEvent("none", -1, 0.0, 0.0);
+    }
+
+    fn Cancel() {
+        self.count = 0;
+        self.phase = 0;
+        self.was_two = false;
+        self.pinch_d0 = 1.0;
+        self.pinch_a0 = 0.0;
+        self.pinch_cx0 = 0.0;
+        self.pinch_cy0 = 0.0;
+    }
 }
 
-// Phase codes (module-level constants above would use `const`, which this
-// Wang build only accepts inside embedded GLSL; keep plain literals here).
-//   0 idle · 1 single · 2 two
+// Phase codes: 0 idle, 1 single, 2 two.
 
 // ---------------------------------------------------------------------------
 // construction
@@ -119,6 +283,7 @@ pub fn GestureNew(tap_slop: float64, long_press_sec: float64, drag_slop: float64
             last_y: 0.0,
             drag_fired: false,
             lp_fired: false,
+            left_slop: false,
         });
     }
     return g;
@@ -142,6 +307,13 @@ pub fn GesturePhase(g: Gesture) -> string {
 // internal helpers
 // ---------------------------------------------------------------------------
 
+fn IsFiniteSample(x: float64, y: float64, t: float64) -> bool {
+    // Coordinates and time remain far inside Float64 overflow after the
+    // subtraction, distance square, centroid and pinch-scale operations.
+    return event.IsFinite(x) && event.IsFinite(y) && event.IsFinite(t) &&
+        Math.Abs(x) <= 1e150 && Math.Abs(y) <= 1e150 && Math.Abs(t) <= 1e150;
+}
+
 fn MakeEvent(kind: string, id: int64, x: float64, y: float64) -> GestureEvent {
     return new GestureEvent {
         kind: kind,
@@ -155,17 +327,6 @@ fn MakeEvent(kind: string, id: int64, x: float64, y: float64) -> GestureEvent {
         scale: 1.0,
         rotation: 0.0,
     };
-}
-
-fn FindSlot(g: Gesture, id: int64) -> int32 {
-    var i: int32 = 0;
-    while (i < g.count) {
-        if (g.slots.Get(i).id == id) {
-            return i;
-        }
-        i += 1;
-    }
-    return -1;
 }
 
 fn Dist(x0: float64, y0: float64, x1: float64, y1: float64) -> float64 {
@@ -192,180 +353,31 @@ fn WrapAngle(d: float64) -> float64 {
     return v;
 }
 
-// Drop the slot at index i, compacting the remaining entries.
-fn RemoveSlot(g: Gesture, i: int32) {
-    g.count -= 1;
-    if (i != g.count) {
-        let dst = g.slots.Get(i);
-        let last = g.slots.Get(g.count);
-        dst.id = last.id;
-        dst.x = last.x;
-        dst.y = last.y;
-        dst.down_x = last.down_x;
-        dst.down_y = last.down_y;
-        dst.down_t = last.down_t;
-        dst.last_x = last.last_x;
-        dst.last_y = last.last_y;
-        dst.drag_fired = last.drag_fired;
-        dst.lp_fired = last.lp_fired;
-    }
-}
-
-// Snapshot the two-finger baseline: distance, angle, centroid.
-fn PinchBaseline(g: Gesture) {
-    let a = g.slots.Get(0);
-    let b = g.slots.Get(1);
-    g.pinch_d0 = Dist(a.x, a.y, b.x, b.y);
-    if (g.pinch_d0 < 0.0001) {
-        g.pinch_d0 = 0.0001;
-    }
-    g.pinch_a0 = SegmentAngle(a.x, a.y, b.x, b.y);
-    g.pinch_cx0 = (a.x + b.x) * 0.5;
-    g.pinch_cy0 = (a.y + b.y) * 0.5;
-}
-
 // ---------------------------------------------------------------------------
 // events
 // ---------------------------------------------------------------------------
 
 // Pointer down. A third simultaneous pointer is ignored.
 pub fn GestureBegin(g: Gesture, id: int64, x: float64, y: float64, t: float64) -> GestureEvent {
-    if (FindSlot(g, id) >= 0) {
-        return MakeEvent("none", id, x, y);
-    }
-    if (g.count >= 2) {
-        return MakeEvent("none", id, x, y);
-    }
-    let s = g.slots.Get(g.count);
-    s.id = id;
-    s.x = x;
-    s.y = y;
-    s.down_x = x;
-    s.down_y = y;
-    s.down_t = t;
-    s.last_x = x;
-    s.last_y = y;
-    s.drag_fired = false;
-    s.lp_fired = false;
-    g.count += 1;
-
-    if (g.count == 1) {
-        g.phase = 1;
-        g.was_two = false;
-    } else {
-        g.phase = 2;
-        PinchBaseline(g);
-    }
-    return MakeEvent("none", id, x, y);
+    return g.Begin(id, x, y, t);
 }
 
 // Pointer move. Emits drag in single phase, pinch in two phase.
 pub fn GestureMove(g: Gesture, id: int64, x: float64, y: float64, t: float64) -> GestureEvent {
-    let i = FindSlot(g, id);
-    if (i < 0) {
-        return MakeEvent("none", id, x, y);
-    }
-    let s = g.slots.Get(i);
-    s.x = x;
-    s.y = y;
-
-    if (g.phase == 1) {
-        let tdx = x - s.down_x;
-        let tdy = y - s.down_y;
-        let travel = Dist(s.down_x, s.down_y, x, y);
-        if (!s.drag_fired && travel > g.drag_slop) {
-            s.drag_fired = true;
-        }
-        if (s.drag_fired) {
-            let e = MakeEvent("drag", id, x, y);
-            e.dx = x - s.last_x;
-            e.dy = y - s.last_y;
-            e.tx = tdx;
-            e.ty = tdy;
-            s.last_x = x;
-            s.last_y = y;
-            return e;
-        }
-        s.last_x = x;
-        s.last_y = y;
-        return MakeEvent("none", id, x, y);
-    }
-
-    // phase two: pinch scale + rotation, centroid pan.
-    let a = g.slots.Get(0);
-    let b = g.slots.Get(1);
-    let d = Dist(a.x, a.y, b.x, b.y);
-    let ang = SegmentAngle(a.x, a.y, b.x, b.y);
-    let cx = (a.x + b.x) * 0.5;
-    let cy = (a.y + b.y) * 0.5;
-    let e = MakeEvent("pinch", id, cx, cy);
-    e.scale = d / g.pinch_d0;
-    e.rotation = WrapAngle(ang - g.pinch_a0);
-    e.tx = cx - g.pinch_cx0;
-    e.ty = cy - g.pinch_cy0;
-    return e;
+    return g.Move(id, x, y, t);
 }
 
 // Pointer up. Single-finger release produces a tap only when the gesture
 // never left the slop and never fired long-press.
 pub fn GestureEnd(g: Gesture, id: int64, x: float64, y: float64, t: float64) -> GestureEvent {
-    let i = FindSlot(g, id);
-    if (i < 0) {
-        return MakeEvent("none", id, x, y);
-    }
-    let s = g.slots.Get(i);
-
-    var release_tap = false;
-    if (g.phase == 1 && !g.was_two && !s.drag_fired && !s.lp_fired) {
-        let elapsed = t - s.down_t;
-        if (elapsed < g.long_press) {
-            release_tap = true;
-        }
-    }
-
-    RemoveSlot(g, i);
-
-    if (g.count == 0) {
-        g.phase = 0;
-        g.was_two = false;
-    } else if (g.phase == 2) {
-        g.phase = 1;
-        g.was_two = true;
-    }
-
-    if (release_tap) {
-        let e = MakeEvent("tap", id, x, y);
-        e.tx = x - s.down_x;
-        e.ty = y - s.down_y;
-        return e;
-    }
-    return MakeEvent("none", id, x, y);
+    return g.End(id, x, y, t);
 }
 
 // Poll the long-press timer. Fires "long_press" once when elapsed >=
 // long_press_sec and travel stays within slop. Returns "none" otherwise.
 pub fn GestureStep(g: Gesture, t: float64) -> GestureEvent {
-    if (g.phase != 1) {
-        return MakeEvent("none", -1, 0.0, 0.0);
-    }
-    let s = g.slots.Get(0);
-    let elapsed = t - s.down_t;
-    let travel = Dist(s.down_x, s.down_y, s.x, s.y);
-    if (!s.lp_fired && !s.drag_fired && elapsed >= g.long_press && travel <= g.slop) {
-        s.lp_fired = true;
-        let e = MakeEvent("long_press", s.id, s.x, s.y);
-        return e;
-    }
-    return MakeEvent("none", -1, 0.0, 0.0);
+    return g.Step(t);
 }
 
 // Drop every capture and return to idle.
-pub fn GestureCancel(g: Gesture) {
-    g.count = 0;
-    g.phase = 0;
-    g.was_two = false;
-    g.pinch_d0 = 1.0;
-    g.pinch_a0 = 0.0;
-    g.pinch_cx0 = 0.0;
-    g.pinch_cy0 = 0.0;
-}
+pub fn GestureCancel(g: Gesture) { g.Cancel(); }

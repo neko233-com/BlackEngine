@@ -1,1 +1,0 @@
-Use one world-space eye and camera basis, a projection matrix for both WGL passes, and its analytic screen projection for controls. Bin the ground by camera depth to avoid a fixed extent or dense lines at the horizon. Keep viewport focus and camera motion out of scene history. Verify math independently from WGL image, occlusion and real geometry selection.

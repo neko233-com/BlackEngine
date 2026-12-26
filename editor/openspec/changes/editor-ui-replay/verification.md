@@ -1,7 +1,0 @@
-# Windows x64 verification
-
-- Editor check and nine probe source checks passed. 66 unit files, 566 tests each on interpreter and native, zero skipped, failed or unsupported. Local evidence: build/headless-b4c402f3fbf748c8858c126671f5fcc4.
-- English UI: tools/verify-ui-headless.ps1 -Matrix -Render. 1920x1080, 2560x1440, 3840x2088. 339 events, 15 software frames. Controls checked via hit testing, including mesh selection, W/A/S/D/Q/E, loss of capture, search, history and layout. Tab text ink, clipping and malformed stream rejection checked. Dynamic language switch checked separately once at 1920. Local evidence: build/ui-caecdb9a1c704d92aa58891f2a7c148c.
-- Material: remove from folded header, undo, redo, save to a disposable fixture, reopen, add, undo, remove from menu and undo. Read-only override denies removal. The reopened file was cooked by the sibling engine, with 18 white pyramid vertices. Engine test-removed-scene-material.ps1 also passed, including GLB and 20 rejected inputs.
-- Native application, MSI, extracted-source rebuild and opt-in registration passed, 0 window frames. EXE SHA256 2d727277f7b0998479cba51f05f23b0d58b65288ac5885a844ee7d57b85e4d26. Local evidence: build/workflow-05bd4daa20c94541a92548dc6da394fc.
-- No new installation, foreground input, real GPU, embedded player, device or pixel parity claim. Requires the matching BlackEngine reader, wang-gui and a Wang CLI with extended COFF support.

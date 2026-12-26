@@ -46,7 +46,7 @@ pwsh -NoProfile -File tools/templates.ps1 -Action Play -Project $game
 | BlackEngine | 编辑器库、资源编译和原生玩家，拥有 templates/catalog.json、预览、模板装配器和 tools/templates.ps1。 |
 | templates/sources/ | 官方 2D 和 3D 模板源码副本及逐文件 SHA-256 清单。原始版本标识保留在 catalog.json 与项目记录中。 |
 
-表中以 `../` 开头的目录都是同级独立工程，不是引擎子模块。先读目标工程的 AGENTS.md；BlackEngine 当前使用 OpenSpec，Wang 工具链的规格位于 `agent-rule/`，OpenAgentRule 不是运行或构建依赖。不要自动 init、commit、push 或递归更新。
+表中以 `../` 开头的目录都是同级独立工程，不是引擎子模块。先读目标工程的 AGENTS.md；Wang 工具链说明位于其仓库文档中，不是运行或构建依赖。不要自动 init、commit、push 或递归更新。
 
 更新模板时，在公开的 BlackEngine 主仓内一并评审 templates/sources/、校验清单、catalog.json、预览、模板适配和 tools/templates.ps1 中的版本及清单摘要。List 将缺失或改动过的源码标为不可用。Create 再次核验并只复制清单列出的字节，不带 .git、旧 build 或额外文件。Demo2D 的 PNG 修正只应用于生成的项目，见 templates/prepare.ps1。可选伤害示例的 -Arcade 另需已审核的 templates/sources/arcade 扩展，缺失时显式报错。
 

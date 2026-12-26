@@ -26,6 +26,7 @@ param(
     [string]$ComparisonEntry, [System.Collections.IDictionary]$ComparisonSources,
     [int[]]$GamepadMap, [int[]]$KeyboardMap,
     [string]$Project, [string]$PostDigest, [string]$CompareProject,
+    [ValidateSet('', 'player-position')][string]$Hud='',
     [switch]$PostProbe
 )
 $ErrorActionPreference = 'Stop'
@@ -66,6 +67,7 @@ if ([string]::IsNullOrWhiteSpace($Label) -or $Label.Length -gt 80 -or $Label -ma
 }
 [void][Xml.XmlConvert]::VerifyXmlChars($Label)
 if ($Sprites -and (!$Game -or !$BaseTexture)) { throw 'Sprites requires Game and a BTX1 atlas' }
+if ($Hud -and (!$Game -or $Sprites)) { throw 'Player-position HUD requires 3D project gameplay' }
 if ($Game -and (!$Entry -or !$BaseScene)) { throw 'Game requires the project AOT entry and BaseScene' }
 $gameAbi = @{}
 if (($PSBoundParameters.ContainsKey('CompareProject') -and (!$comparison -or !$Project -or !$CompareProject)) -or
@@ -593,7 +595,8 @@ Java_com_blackengine_player_ParticleBatch_hash(JNIEnv*,jclass,jlong fx) {
     [IO.File]::WriteAllText("$work/AndroidManifest.xml", $manifest)
     # Resolve after the .dev suffix; engine-only examples use the original unscoped protocol.
     $scopeId = $Game ? $Package : ''
-    $config = "package com.blackengine.player; final class PlayerConfig { static final String APPLICATION_ID = `"$scopeId`"; static final boolean SPRITES = $($Sprites.IsPresent.ToString().ToLowerInvariant()); static final boolean GAME = $($Game.IsPresent.ToString().ToLowerInvariant()); static final int SCENE_BYTES = $sceneLength; static final String SCENE_HASH = `"$sceneHash`"; static final boolean BUNDLE_MODE = $($Bundle.IsPresent.ToString().ToLowerInvariant()), HAS_AUDIO = $(([bool]$BaseAudio).ToString().ToLowerInvariant()), BUNDLED = $(([bool]$BaseTexture).ToString().ToLowerInvariant()), DEVELOPMENT = $($DevelopmentFeed.IsPresent.ToString().ToLowerInvariant()); static final String ASSET_GROUP = `"$AssetGroup`", URL = `"$UpdateUrl`", KEY = `"$key`"; }"
+    $positionHud = ($Hud -ceq 'player-position').ToString().ToLowerInvariant()
+    $config = "package com.blackengine.player; final class PlayerConfig { static final String APPLICATION_ID = `"$scopeId`"; static final boolean SPRITES = $($Sprites.IsPresent.ToString().ToLowerInvariant()); static final boolean GAME = $($Game.IsPresent.ToString().ToLowerInvariant()); static final boolean PLAYER_POSITION_HUD = $positionHud; static final int SCENE_BYTES = $sceneLength; static final String SCENE_HASH = `"$sceneHash`"; static final boolean BUNDLE_MODE = $($Bundle.IsPresent.ToString().ToLowerInvariant()), HAS_AUDIO = $(([bool]$BaseAudio).ToString().ToLowerInvariant()), BUNDLED = $(([bool]$BaseTexture).ToString().ToLowerInvariant()), DEVELOPMENT = $($DevelopmentFeed.IsPresent.ToString().ToLowerInvariant()); static final String ASSET_GROUP = `"$AssetGroup`", URL = `"$UpdateUrl`", KEY = `"$key`"; }"
     if ($MeasureFrames) {
         $config = $config.Replace("final class PlayerConfig {","final class PlayerConfig { static final int MEASURE_FRAMES=$MeasureFrames;")
     }

@@ -157,6 +157,6 @@ Windows 回读上限 256 MiB，移动容器 2 GiB。清单、编译报告及字�
 - 四个目标的定向样本分别拒绝 Web 4 项、Android 3 项、iOS 2 项、Windows 1 项，包括 Web 清单混用、WASM 文件变化、移动容器内外构建号不符和传入错误构建号。Windows 资源表回读只核清单和两项配套数据，未读取 EXE 版本信息。
 
 - macOS 上更改高档已裁模块命中缓存。把 Combat 的 20 改为 37 触发重编，摘要从 `84c9ee14…` 变为 `db9e57ca…`，模块兼容。恢复 Hud、改导出符号、跨平台混装、报告错配和改写选择均被拒绝。
-- 同一 Web 目标的 Demo3D 为 7 个模块、83 个方法、82,209 字节，Demo2D 为 3 个模块、36 个方法、59,930 字节。两者均无未解析方法，实际 Player 引用和 WBC 项目模块一致。早先 Windows 双人样本保留 Duo，共 8 个编译模块。模板严格检查的跨帧借用问题独立记录在 [PLAN](../PLAN.md)。
+- 同一 Web 目标的 Demo3D 为 7 个模块、83 个方法、82,209 字节，Demo2D 为 3 个模块、36 个方法、59,930 字节。两者均无未解析方法，实际 Player 引用和 WBC 项目模块一致。早先 Windows 双人样本保留 Duo，共 8 个编译模块。模板严格检查的当前结果见 CHANGELOG.md。
 - 移除自动读取旧版侧车文件后，`package-graph --json` 显示 `PlayerGeometry`、`Player`、`WindowsPlayer`、`web/Player` 各自可达的旧宿主和容器模块从 15 个变为 0。`PlayerGeometryMatchesGpuLayout` 在 VM 和 native 通过。显式 CLI 仍可处理旧测试向量。
 - 原生 Wang 读取器通过无代码的 Windows 资源样本，移动端通过包含真实目标 WBC 的小型容器样本，身份错误、缺件、大小写重复和损坏资源均被拒绝。以上没有生成平台发行包，未验证 EXE 启动、MSI、平台签名、设备安装、图形按钮或线上热更。

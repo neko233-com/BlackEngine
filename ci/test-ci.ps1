@@ -35,13 +35,14 @@ Check 'self-test knew 23 stages' ($r.Json -and $r.Json.stages -eq 23)
 $r = Invoke-Json @('plan', '-Stage', 'windows-release', '-Project', 'build/garden', '-Version', '0.3.1', '-UpdateUrl', 'https://feed.invalid/', '-PublicKey', 'abcd', '-Env', 'staging')
 Check 'plan windows-release exits 0' ($r.ExitCode -eq 0) $r.Text
 $names = @($r.Json.steps | ForEach-Object name)
-Check 'windows-release has player + pack' (($names -join ',') -eq 'player-windows,pack-engine') ($names -join ',')
+Check 'windows-release has player + full release pack' (($names -join ',') -eq 'player-windows,pack-engine-release') ($names -join ',')
 $win = $r.Json.steps[0]
 Check 'windows stage carries project' ($win.arguments -contains 'build/garden')
 Check 'windows stage carries update url' ($win.arguments -contains 'https://feed.invalid/')
 Check 'windows stage carries public key' ($win.arguments -contains 'abcd')
 Check 'windows stage writes under ci artifacts' ($win.arguments -contains 'build/ci/artifacts/windows')
-Check 'pack stage carries version' ($r.Json.steps[1].arguments -contains '0.3.1')
+Check 'release pack stage carries version' ($r.Json.steps[1].arguments -contains '0.3.1')
+Check 'release pack stage captures artifacts under build' (($r.Json.steps[1].arguments -join ' ') -match 'build/ci/artifacts/release-')
 
 $r = Invoke-Json @('plan', '-Stage', 'all', '-Env', 'prod', '-Jobs', '6', '-RequireNativeCoverage')
 $names = @($r.Json.steps | ForEach-Object name)

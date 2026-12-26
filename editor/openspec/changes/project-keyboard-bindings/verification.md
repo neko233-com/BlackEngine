@@ -1,3 +1,0 @@
-# Windows x64 · verification
-
-build/key-batch-251c2ac9fb404865afca748b0601ad87: interpreter + native 489 each. Pad storage and UI: keys-7974b45efb7f4c5da4a6ab594378f3eb. UI: keys-964fd2e3e52e4394956f70c2fe43bf4f. Reviewed 1920x1080 EN 3D and ZH 2D keyboard and pad captures. Both saved QA folders checked in native Windows, WebGPU and Android builds (see engine player-keyboard-bindings). MSI 0.1.0 cabinet and native reproducibility: build/msi-8b253da808854a6ab7b98c93d3a2545d, toolbar-package-8af9ccfeb0564c0dbef939a6db09e630. Installed locally, matched KeyboardKeys.wang hash, verified maximized responsive StudioMain, build/studio-release-787770f874414055a045c2f24d44430b/installed.log.

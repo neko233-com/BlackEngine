@@ -75,7 +75,6 @@ Message = "unsupported: platform audio bridge not bound"
 
 ```powershell
 pwsh -NoProfile -File ./tools/test-team-voice.ps1
-openspec validate team-voice --strict --no-interactive
 ```
 
 `tools/test-team-voice.ps1` 输出单行 JSON，覆盖全部 `src/*.wang`、`tests/*.wang` 与 harness 的 `wang check --ownership`，14 项 VM `@Test`、14 项 `--strict --native` 测试，以及通过 `Invoke-BeBuildBin` 编译的 `tests/Harness.wang` 在 VM 与原生 AOT 间的确定性输出对拍。

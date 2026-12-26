@@ -41,12 +41,18 @@ if ([IO.Path]::Exists("$Project/src/damage_binding.wang") -or [IO.Path]::Exists(
 & "$PSScriptRoot/stage-framework.ps1" -Project $Project -Stage $Stage
 if ($ModuleSourcesOnly) { return }
 $source = [IO.File]::ReadAllText($unit.FullName)
+$geometryLength=$source.Length
 # Only the staged copy can select the frame contract. Older projects with
 # list-returning callbacks keep their existing adapter and source bytes.
 $callbacks=[IO.File]::ReadAllText("$dir/project/$gameplayFile")
 $versioned=$callbacks -cmatch '(?m)^[ \t]*pub\s+fn\s+FrameApiVersion\b'
 if ($versioned -and $callbacks -cnotmatch '(?m)^[ \t]*pub\s+fn\s+FrameApiVersion\s*\(\s*\)\s*->\s*int64\s*\{\s*return\s+2\s*;\s*\}') {
     throw 'Unsupported FrameApiVersion. Expected a literal version 2.'
+}
+$idleDeclared=$callbacks -cmatch '(?m)^[ \t]*pub\s+fn\s+IdleCacheSafe\b'
+$idleSafe=$callbacks -cmatch '(?m)^[ \t]*pub\s+fn\s+IdleCacheSafe\s*\(\s*session\s*:\s*Session\s*\)\s*->\s*bool\b'
+if ($idleDeclared -and !$idleSafe) {
+    throw 'Unsupported IdleCacheSafe. Expected pub fn IdleCacheSafe(session: Session) -> bool.'
 }
 # Keep project imports ahead of optional renderer modules: gameplay-only
 # reload DLLs and simulation benchmarks have no renderer dependency.
@@ -74,6 +80,14 @@ pub fn project_frame_value(session: gameplay.Session, index: int32) -> float64 {
     return session.$buffer.Get(index);
 }
 "@
+    if ($idleSafe) {
+        $source += @'
+
+pub fn project_idle_cache_safe(session: gameplay.Session) -> bool {
+    return gameplay.IdleCacheSafe(session);
+}
+'@
+    }
 } else {
     $source += @'
 
@@ -100,6 +114,11 @@ pub fn project_sprites(session: gameplay.Session, width: int64, height: int64) -
     return gameplay.sprites(session, width, height);
 }
 '@
+}
+if ($unit.Name -ceq 'PlayerGeometry.wang') {
+    # Browser hosts render the cooked mesh independently. Only the session
+    # wrappers belong in the input tape interpreter's per-frame program.
+    [IO.File]::WriteAllText("$dir/WebSession.wang",$imports+'@Version("1")'+[char]10+$source.Substring($geometryLength))
 }
 if ($unit.Name -ceq 'WindowsPlayer.wang' -and [IO.File]::Exists("$dir/project/Duo.wang")) {
     $imports = 'import "project/Duo.wang" as duo;' + [char]10 + $imports

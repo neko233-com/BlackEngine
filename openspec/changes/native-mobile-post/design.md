@@ -1,4 +1,0 @@
-## Contract
-tools/player.ps1 passes -Project and -PostDigest (string, empty when absent) to both native pack scripts for gameplay projects. Each script calls tools/read-post-settings.ps1 -Project ... -Digest ([ref]$current), checks initial digest if supplied, and verifies it again before publishing. Reject a digest without a project or a project without -Game; old callers without either keep their previous output. A/B must agree. Implement the LDR formula from docs/windows-post-volume.md and web/post-reference.mjs. Never introduce Web rendering.
-## Ownership
-Android: tools/android/PlayerActivity.java, new Java/shader files and tools/pack-apk.wang.ps1. iOS: tools/ios and tools/pack-ios.ps1. QA: new Android MuMu tests and test-only readback. Integration: tools/player.ps1, tools/export-mobile.ps1, Editor, specs, docs and regression. Follow existing safety rules; no user project writes or remote access.

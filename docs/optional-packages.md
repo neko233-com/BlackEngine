@@ -153,7 +153,7 @@ try {
 
 同一流程只引入 `occlusion` 和 `rendergraph` 时，清单共 5 个模块、51 个可执行方法、6 个接口声明，`wbcComplete=true`，`Verify` 回读一致。受管测试目录中仅暂存两个获准的库入口。宿主 VM 和 native 用模拟后端执行了 `Queries.Begin/End/Samples` 和 `Renderer.Acquire/Pass/Release`，得到一次有效查询和三次渲染器回调。没有创建图形上下文。
 
-清单的 `declarations` 只在已核验的声明数大于零时出现，保留旧清单字节。读取器对照 WANGMETA、程序表和代码表，检查接收者、参数、返回类型和实际实现。声明数变化时，更新检查返回 `declarations_changed`。缺失实现、外部函数、仅含声明的包均无法通过完整 WBC 验收。调用方仍需提供匹配的运行时对象，详见[接口声明核验](../openspec/changes/wbc-interface-declarations/design.md)。
+清单的 `declarations` 只在已核验的声明数大于零时出现，保留旧清单字节。读取器对照 WANGMETA、程序表和代码表，检查接收者、参数、返回类型和实际实现。声明数变化时，更新检查返回 `declarations_changed`。缺失实现、外部函数、仅含声明的包均无法通过完整 WBC 验收。调用方仍需提供匹配的运行时对象，详见接口声明核验。
 
 单独引入 `vfx` 时，暂存目录只含 `vendor/vfx/src/Vfx.wang` 这一个库文件。清单 4 个模块、26 个方法，完整 WBC 核验通过，回读 SHA-256 为 `080d486c388bf9596f5c8f3310559282cbec32cb96594fccdd5ce9e2c5d3937e`。宿主 VM 和 native 在第 2 tick 读到 3 个活跃粒子和 1 个待处理发射事件，快照恢复后推进到第 5 tick 还有 2 个活跃粒子。渲染器 `vfx_render` 和图编辑模块 `vfx_graph` 均未随模拟库进入 Player。
 

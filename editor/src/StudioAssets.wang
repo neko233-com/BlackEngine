@@ -1,0 +1,262 @@
+// Project Studio shares its renderer and publication guard between GUI and agent.
+import "Host.wang" as host;
+import "Browser.wang" as browser;
+import "ProjectPaths.wang" as paths;
+import "Source.wang" as src;
+import "../../src/editor/ProjectStudio.wang" as art;
+import "../../src/editor/AudioStudio.wang" as audio;
+import "../../src/editor/AtlasStudio.wang" as atlas;
+import "../../src/editor/TerrainStudio.wang" as terrain;
+import "../../src/editor/VfxStudio.wang" as vfx;
+import "../../src/editor/VfxNaming.wang" as naming;
+import "../../src/core/Png.wang" as png;
+import "../../src/core/RasterDecode.wang" as raster;
+import "../../src/core/Gif.wang" as gif;
+import "../../packages/wang-aseprite/src/lib.wang" as ase;
+import jsonwire;
+@Version("1")
+
+pub fn Catalog()->string{
+    return r#"{"format":"be.studio/1","studios":["pixel","aseprite","tiled","atlas","terrain","audio","vfx"],"preview":"be editor preview PROJECT studio --recipe JSON","apply":"be editor patch PROJECT studio --recipe JSON --expect REVISION --expect-next NEXT_REVISION","new":"missing","icon":"Export a square pixel recipe to assets/icon.svg","ops":["point","erase","line","rect","box","fill"],"examples":[{"studio":"pixel","out":"assets/icon_star.png","width":16,"height":16,"ops":[{"op":"line","x":2,"y":8,"x2":13,"y2":8,"rgb":16763904},{"op":"line","x":8,"y":2,"x2":8,"y2":13,"rgb":16763904}]},{"studio":"aseprite","source":"assets/icon_star.png","out":"assets/star.aseprite"},{"studio":"tiled","width":16,"height":12,"tileSize":16,"out":"assets/world.tmj","ops":[{"op":"box","x":0,"y":9,"x2":15,"y2":11,"gid":1}]},{"studio":"atlas","source":"assets/star.aseprite","out":"assets/sheet.png","columns":1},{"studio":"terrain","preset":"island","seed":9,"out":"assets/height.png"},{"studio":"audio","preset":"ui_click","ms":100,"out":"assets/click.wav"},{"studio":"vfx","source":"assets/icon_star.png","preset":"hitspark","out":"assets/vfx_world_combat_star.prefab"}]}"#;
+}
+fn ParentSafe(root:string,path:string)->bool{
+    if(!path.StartsWith("assets/") || !browser.Directory(path) || !host.PlainDirectory(root)){return false;}
+    let parts=path.Split("/");
+    var dir=root;
+    for i in 0..parts.Len(){
+        let part=parts.Get(i);
+        if(part.EndsWith("~")){return false;}
+        if(i+1<parts.Len()){
+            dir+="/"+part;if(!host.PlainDirectory(dir)){return false;}
+        }
+    }
+    return true;
+}
+pub fn MapPath(path:string)->bool{return path.EndsWith(".tmj") || path.EndsWith(".tiled.json");}
+fn Directory(path:string)->string{
+    let parts=path.Split("/");
+    return path.Substr(0,path.Len()-parts.Get(parts.Len()-1).Len());
+}
+fn Target(kind:string,path:string)->bool{
+    if(kind=="pixel" || kind=="aseprite"){return path.EndsWith(".png") || path.EndsWith(".aseprite") || path.EndsWith(".svg");}
+    if(kind=="tiled"){return MapPath(path);}
+    if(kind=="terrain" || kind=="atlas"){return path.EndsWith(".png");}
+    if(kind=="audio"){return path.EndsWith(".wav");}
+    return kind=="vfx" && path.EndsWith(".prefab") && naming.IsVfxPrefab(path);
+}
+fn Raw(root:string,path:string)->bytes{
+    if(!ParentSafe(root,path)){return Bytes.New(0);}
+    let blob=host.BoundedSnapshot(root+"/"+path,4194304,true,1);
+    if(Ptr.IsNull(blob.data)){return Bytes.New(0);}
+    let data=Bytes.New(blob.size as int32);
+    for i in 0..data.Len(){data[i]=Ptr.LoadU8(Ptr.Add(blob.data,i)) as int32;}
+    Ptr.Free(blob.data);
+    return data;
+}
+pub fn Digest(data:bytes)->string{return Crypto.Sha256Hex(Crypto.HexEncode(data));}
+pub fn Revision(root:string,path:string)->string{
+    if(!ParentSafe(root,path)){return "";}
+    let full=root+"/"+path;
+    if(host.Absent(full) && (host.IsWindows() || host.LStatKind(full)=="missing")){return "missing";}
+    let raw=Raw(root,path);
+    if(raw.Len()==0){return "";}
+    return Digest(raw);
+}
+fn Publish(root:string,path:string,data:bytes,before:string)->bool{
+    if(Revision(root,path)!=before){return false;}
+    if(Digest(data)==before){return true;}
+    let tmp=paths.Sibling(path,host.NewRoom(),"/");
+    if(tmp=="" || !host.Absent(root+"/"+tmp)){return false;}
+    if(!Json.AsBool(Json.Get(Sys.FsWriteByteBuf(tmp,data),"ok"))){return false;}
+    if(Revision(root,path)==before && Json.AsBool(Json.Get(Sys.FsRename(tmp,path),"ok"))){return true;}
+    Sys.FsRemove(tmp);return false;
+}
+pub fn Save(root:string,kind:string,path:string,data:bytes,before:string)->bool{
+    if(before=="" || !Target(kind,path) || !ParentSafe(root,path) || data.Len()==0 || data.Len()>4194304 ||
+       (path.EndsWith(".aseprite") && before!="missing")){return false;}
+    let gate=host.Lock(root+"/"+path);
+    if(Ptr.IsNull(gate)){return false;}
+    let ok=Publish(root,path,data,before);
+    host.Release(gate);return ok;
+}
+fn ValidJson(raw:bytes)->bool{
+    return raw.Len()>0 && raw.Len()<=1048576 && jsonwire.scan_window(raw,0,raw.Len(),1048576,12,131072).ok &&
+        src.Valid(raw.AsString());
+}
+pub fn Animation(root:string,path:string)->gif.Clip{return gif.Decode(Raw(root,path),65536);}
+pub fn Load(root:string,path:string,frame:int64,layer:int64)->art.Grid{
+    let raw=Raw(root,path);
+    if((MapPath(path) || path.EndsWith(".json")) && ValidJson(raw)){return art.MapGrid(Json.Parse(raw.AsString()),layer);}
+    let kind=raster.Kind(path);
+    if(kind=="gif"){
+        let clip=gif.Decode(raw,65536);
+        if(clip.ok && frame>=0 && frame<clip.frames.Len()){
+            let g=art.Pixels(clip.width,clip.height,clip.frames.Get(frame as int32));
+            g.frames=clip.frames.Len();return g;
+        }
+        let failed=art.Blank(1,1,false,1);failed.error="Invalid GIF or frame";return failed;
+    }
+    if(kind!="" && frame==0){
+        let image=raster.Decode(raw,kind,65536);
+        if(image.ok){return art.Pixels(image.width,image.height,image.data);}
+        let failed=art.Blank(1,1,false,1);failed.error=image.error;return failed;
+    }
+    if(path.EndsWith(".aseprite")){return art.Sprite(raw,true,frame);}
+    let g=art.Blank(1,1,false,1);g.error="Unsafe or unsupported asset";return g;
+}
+pub class Result {
+    data:bytes;error:string;w:int64;h:int64;frames:int64;
+    fn Sheet(raw:bytes,columns:int64,padding:int64){
+        let doc=ase.Parse(raw);
+        let n=doc.Frames.Len() as int64;
+        if(!doc.Ok || n<1 || n>64 || doc.Width>256 || doc.Height>256 || columns<1 || columns>n ||
+           padding<0 || padding>16){self.error="Expected 1..64 Aseprite frames and valid columns";return;}
+        let rows=(n+columns-1)/columns;
+        if((columns*(doc.Width+padding)+padding)*(rows*(doc.Height+padding)+padding)>524288){
+            self.error="Atlas too large";return;
+        }
+        let frames:List<atlas.FrameRgba> = List.New();
+        for i in 0..doc.Frames.Len(){
+            let comp=ase.CompositeFrame(doc,i);
+            if(!comp.Ok){self.error=comp.Error;return;}
+            let grid=art.Pixels(doc.Width,doc.Height,comp.Pixels);
+            frames.Push(new atlas.FrameRgba{name:"frame"+ToString(i),w:doc.Width,h:doc.Height,data:grid.Rgba()});
+        }
+        self.Compose(frames,columns,padding);
+    }
+    fn Compose(frames:List<atlas.FrameRgba>,columns:int64,padding:int64){
+        let sheet=atlas.ComposeAnimation(frames,10,columns,padding);
+        if(!sheet.ok){self.error=sheet.error;return;}
+        self.frames=frames.Len();self.w=sheet.w;self.h=sheet.h;
+        self.data=art.Blob(png.EncodeRgba(sheet.w,sheet.h,sheet.sheet));
+    }
+    fn GifSheet(raw:bytes,columns:int64,padding:int64){
+        let clip=gif.Decode(raw,65536);
+        let n=clip.frames.Len() as int64;
+        if(!clip.ok || n>64 || columns<1 || columns>n || padding<0 || padding>16 ||
+           clip.width>256 || clip.height>256 ||
+           (columns*(clip.width+padding)+padding)*(((n+columns-1)/columns)*(clip.height+padding)+padding)>524288){
+            self.error="Invalid GIF or sheet dimensions";return;
+        }
+        let frames:List<atlas.FrameRgba> = List.New();
+        for i in 0..clip.frames.Len(){
+            let g=art.Pixels(clip.width,clip.height,clip.frames.Get(i));
+            frames.Push(new atlas.FrameRgba{name:"frame"+ToString(i),w:g.w,h:g.h,data:g.Rgba()});
+        }
+        self.Compose(frames,columns,padding);
+    }
+    fn Render(root:string,r:json,kind:string,path:string){
+        let input=art.Field(r,"source");
+        let preset=art.Field(r,"preset");
+        var keys="|studio|out|";
+        if(kind=="audio"){keys+="ms|preset|seed|";}
+        else if(kind=="terrain"){keys+="width|height|seed|preset|";}
+        else if(kind=="atlas"){keys+="source|columns|padding|";}
+        else if(kind=="vfx"){keys+="source|preset|";}
+        else{
+            keys+="ops|";
+            if(input==""){keys+="width|height|";if(kind=="tiled"){keys+="tileSize|tileset|";}}
+            else{keys+="source|";if(kind=="tiled"){keys+="layer|";}else{keys+="frame|";}}
+        }
+        if(!art.Fields(r,keys)){self.error="Unsupported Studio recipe field";return;}
+        let seed=art.Integer(r,"seed",1);
+        if(!Target(kind,path) || !ParentSafe(root,path) || seed<0 || seed>2147483647){
+            self.error="Invalid Studio, seed or output under assets/";return;
+        }
+        if(Json.Has(r,"source") && (input=="" || !ParentSafe(root,input))){self.error="Invalid source";return;}
+        if(kind=="audio"){
+            let clip=audio.Synth(preset,art.Integer(r,"ms",150),seed,22050);
+            if(clip.error!=""){self.error=clip.error;return;}
+            self.data=art.Blob(audio.WavEncode(clip));return;
+        }
+        if(kind=="terrain"){
+            let doc=terrain.New(art.Integer(r,"width",64),art.Integer(r,"height",64),seed,preset);
+            if(!doc.ok){self.error=doc.error;return;}
+            self.w=doc.w;self.h=doc.h;self.data=art.Blob(terrain.HeightPngBytes(doc));return;
+        }
+        if(kind=="atlas"){
+            if(raster.Kind(input)=="gif"){
+                self.GifSheet(Raw(root,input),art.Integer(r,"columns",1),art.Integer(r,"padding",0));return;
+            }
+            if(!input.EndsWith(".aseprite")){self.error="Expected Aseprite or GIF";return;}
+            self.Sheet(Raw(root,input),art.Integer(r,"columns",1),art.Integer(r,"padding",0));return;
+        }
+        if(kind=="vfx"){
+            let name=naming.Parse(path);
+            let doc=vfx.Preset(name.space,name.module,name.unique,preset);
+            if(!doc.ok || doc.layers.Len()==0 || !vfx.ValidProjectTexture(input) || Load(root,input,0,0).error!=""){
+                self.error="Expected valid VFX preset and project PNG";return;
+            }
+            for i in 0..doc.layers.Len(){let l=doc.layers.Get(i);l.texture=input;}
+            if(!vfx.RuntimeBoundary(doc)){self.error="Editor-only texture";return;}
+            self.data=vfx.Encode(doc).AsBytes();return;
+        }
+        let tiles=kind=="tiled";
+        var g=art.Blank(art.Integer(r,"width",16),art.Integer(r,"height",16),tiles,art.Integer(r,"tileSize",16));
+        if(input!=""){
+            if(tiles!=(MapPath(input) || input.EndsWith(".json"))){self.error="Source type mismatch";return;}
+            g=Load(root,input,art.Integer(r,"frame",0),art.Integer(r,"layer",0));
+        }
+        if(g.error!="" || (Json.Has(r,"ops") && !g.Apply(Json.Get(r,"ops")))){self.error=g.error;return;}
+        if(Json.Has(r,"tileset")){
+            let image=art.Field(r,"tileset");
+            let size=art.Integer(r,"tileSize",16);
+            if(!image.EndsWith(".png") || Directory(image)!=Directory(path)){
+                self.error="Expected a PNG next to the map";return;
+            }
+            let sheet=Load(root,image,0,0);
+            if(sheet.error!="" || sheet.w%size!=0 || sheet.h%size!=0){self.error="Tileset dimensions must be multiples of tileSize";return;}
+            let tokens=image.Split("/");
+            if(!g.SetTileset(tokens.Get(tokens.Len()-1),sheet.w,sheet.h)){self.error="GID exceeds tileset";return;}
+        }
+        self.w=g.w;self.h=g.h;self.frames=g.frames;
+        self.data=g.Export(path);
+        if(self.data.Len()==0){self.error="Expected nonempty square SVG with up to 2047 horizontal runs";}
+    }
+}
+pub fn Render(root:string,r:json)->Result{
+    let result=new Result{data:Bytes.New(0),error:"",w:0,h:0,frames:0};
+    result.Render(root,r,art.Field(r,"studio"),art.Field(r,"out"));
+    return result;
+}
+pub fn Command(root:string,args:List<string>,action:string)->string{
+    var recipe="";var expected="";var next="";var i:int32=0;
+    while(i<args.Len()){
+        let key=args.Get(i);let value=args.Get(i+1);i+=2;
+        if(key=="--engine" || key=="--project" || key=="--"+action){continue;}
+        if(key=="--recipe" && action!="inspect"){recipe=value;}
+        else if(key=="--expect" && action=="patch"){expected=value;}
+        else if(key=="--expect-next" && action=="patch"){next=value;}
+        else{return "Unexpected Studio option "+key;}
+    }
+    if(action=="inspect"){Io.Println(Catalog());return "";}
+    if(recipe.Len()>65536 || !ValidJson(recipe.AsBytes())){return "Invalid Studio recipe JSON";}
+    let r=Json.Parse(recipe);
+    let path=art.Field(r,"out");let kind=art.Field(r,"studio");
+    if(!Target(kind,path)){return "Invalid Studio or output type";}
+    if(action=="patch" && (expected=="" || next=="")){return "Studio patch requires --expect and --expect-next";}
+    let before=Revision(root,path);
+    if(before==""){return "Unsafe or unreadable Studio output path";}
+    if(action=="patch" && before!=expected){return "Revision conflict";}
+    if(path.EndsWith(".aseprite") && before!="missing"){return "Export a flattened Aseprite frame to a new path";}
+    let result=Render(root,r);
+    if(result.error!=""){return result.error;}
+    if(result.data.Len()==0 || result.data.Len()>4194304){return "Invalid Studio output size";}
+    let digest=Digest(result.data);
+    var revision=before;
+    if(action=="patch"){
+        if(next!=digest || Revision(root,path)!=before){return "Revision conflict";}
+        if(!Save(root,kind,path,result.data,before)){
+            if(Revision(root,path)!=before){return "Revision conflict";}
+            return "Studio save failed";
+        }
+        revision=digest;
+    }
+    Io.Println(r#"{"ok":true,"studio":"#+src.Quote(kind)+r#","file":"#+src.Quote(path)+
+        r#","preview":"#+ToString(action=="preview")+r#","revision":"#+src.Quote(revision)+
+        r#","changed":"#+ToString(before!=digest)+
+        r#","nextRevision":"#+src.Quote(digest)+r#","width":"#+ToString(result.w)+
+        r#","height":"#+ToString(result.h)+r#","sourceFrames":"#+ToString(result.frames)+
+        r#","bytes":"#+ToString(result.data.Len())+"}");
+    return "";
+}

@@ -33,8 +33,9 @@ Windows ZIP 和 MSI 都按 Full 选择组件，默认带 `Model.exe`、`MmdInspe
 | --- | --- | --- |
 | 默认免安装 | `pwsh -NoProfile -File ./scripts/pack.ps1` | `dist/blackengine-<版本>-windows-x64.zip` |
 | 按用户安装 | `pwsh -NoProfile -File ./scripts/pack.ps1 -Msi` | `dist/blackengine-<版本>-windows-x64.msi` |
+| Windows 公开 release | `pwsh -NoProfile -File ./scripts/pack-release.ps1` | ZIP、MSI 和包含两项的 `SHA256SUMS.txt` |
 
-`-Msi` 是默认关闭的开关。每次只生成选定格式，校验后更新本次产物和 `dist/SHA256SUMS.txt`，不会执行安装。脚本支持 `-Plan` 和显式 `-Version`，实际构建会通过 `blackengine.exe --mode version` 检查引擎版本。发行依赖 Windows x64、Git、匹配的 Wang 编译器以及编辑器锁定的 GUI 缓存。
+`pack.ps1 -Msi` 是默认关闭的开发打包开关。公开 Windows release 用 `pack-release.ps1` 只构建一次 Full 目录，分别生成并校验 ZIP 与 MSI，再写一份包含两项的摘要；它不会执行安装。`pack-release.ps1 -Plan` 可在任意宿主查看组合计划。实际构建依赖 Windows x64、WiX 5/7、Git、匹配的 Wang 编译器以及编辑器锁定的 GUI 缓存。
 
 两种格式共用[桌面 Full 暂存](desktop-distribution.md)。核心工具和模板逐项选取，额外的 Windows 创作依赖按 `scripts/windows-authoring.txt` 加入，包括预览、玩家导出和编译输入。保留旧版命令入口、两套私有字体和许可证、PM 与离线页面、UI 预设、2D 着色器和资产库。源目录中的测试、工作区和未列出的模型不随包分发。桌面工具链只供创作端使用。ZIP 逐条回读，MSI 用 WiX 反编译并核对文件摘要、身份和快捷方式。
 

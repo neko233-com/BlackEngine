@@ -46,5 +46,3 @@ M4 上使用 Wang Release `D8DD0DF14D20` 验证四个严格入口和两端各 17
 - WebXR（浏览器与小游戏宿主）：未验证。
 - visionOS 原生手势/眼动/透视：未验证。
 - 任何 FFI / 原生桥、真机帧率、SLAM 精度、权限与发布签名：未实现且未验证。
-
-OpenSpec：`openspec/changes/xr-plugin/`。

@@ -89,10 +89,11 @@ export function createParticles(module,sprites) {
     count=n;
     return module.HEAPF32.subarray(dst/4,dst/4+n*stride);
   }
-  async function createPass(device,format) {
+  async function createPass(device,format,samples=1) {
     const shader=device.createShaderModule({code});
     const createPipeline=depthCompare=>device.createRenderPipelineAsync({
       layout:"auto",
+      multisample:{count:samples},
       vertex:{module:shader,entryPoint:"particleVertex",buffers:[{
         arrayStride:stride*4,stepMode:"instance",attributes:[
           {shaderLocation:0,offset:0,format:"float32x4"},

@@ -12,7 +12,7 @@ try {
         $options=@('test','tests/Local.test.wang','--strict')
         if($mode -eq 'native'){$options+='--native'}
         $log=Invoke-BeProcess $w $options 90 -SlotWaitSeconds 30
-        if(($log -join ' ') -notmatch '2 passed' -or ($log -join ' ') -match '\b[1-9]\d* (unsupported|skipped|failed)'){throw "Incomplete $mode tests. $log"}
+        if(($log -join ' ') -notmatch '3 passed' -or ($log -join ' ') -match '\b[1-9]\d* (unsupported|skipped|failed)'){throw "Incomplete $mode tests. $log"}
     }
     $null=Invoke-BeProcess $w @('build-bin','tests/Decode.wang','--backend','native','--no-plugins','-o',$dir) 180 -SlotWaitSeconds 30
     Push-Location $dir

@@ -1,0 +1,104 @@
+// Static VP8, VP8L and VP8X images. Decode a bounded snapshot into straight
+// RGBA8. The decoder is an authoring dependency, never shipped to the player.
+import "PngDecode.wang" as png;
+import "../graphics/DesktopGL.wang" as loader;
+import os;
+import binary;
+@Version("1")
+
+fn Bad(reason:string)->png.Image{
+    return new png.Image{ok:false,error:reason,width:0,height:0,data:Bytes.New(0)};
+}
+fn Library()->string{
+    if(os.platform()=="macos"){return "/opt/homebrew/lib/libwebp.7.dylib";}
+    if(os.platform()=="linux"){return "libwebp.so.7";}
+    if(os.platform()=="windows"){return "C:/Program Files/WebP/bin/libwebp.dll";}
+    return "";
+}
+pub fn Static(raw:bytes)->bool{
+    if(raw.Len()<20 || raw.Len()>33554432 || binary.read_be(raw,0,4)!=0x52494646 ||
+        binary.read_le(raw,4,4)!=raw.Len()-8 || binary.read_be(raw,8,4)!=0x57454250){return false;}
+    var at:int32=12;var images:int32=0;var chunks:int32=0;
+    while(at<raw.Len()){
+        if(raw.Len()-at<8 || chunks>=256){return false;}
+        let n=binary.read_le(raw,at+4,4);let tag=binary.read_be(raw,at,4);
+        if(n>raw.Len()-at-8 || tag==0x414e494d || tag==0x414e4d46){return false;}
+        if(tag==0x56503858 && (at!=12 || n!=10 || raw[at+8]/2%2!=0)){return false;}
+        if(tag==0x56503820 || tag==0x5650384c){images+=1;}
+        at+=(8+n+n%2) as int32;chunks+=1;
+    }
+    return images==1 && at==raw.Len();
+}
+
+fn CG(name:string)->ptr{return Ptr.Resolve("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",name);}
+fn IO(name:string)->ptr{return Ptr.Resolve("/System/Library/Frameworks/ImageIO.framework/ImageIO",name);}
+fn CF(name:string)->ptr{return Ptr.Resolve("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation",name);}
+
+// Clean macOS installations can use the system WebP codec without Homebrew.
+pub fn SystemDecode(raw:bytes,budget:int32)->png.Image{
+    if(os.platform()!="macos" || !Static(raw)){return Bad("Expected static WebP on macOS");}
+    let buf=Ptr.Alloc(raw.Len()+4);
+    if(Ptr.IsNull(buf)){return Bad("WebP allocation failed");}
+    for i in 0..raw.Len(){Ptr.StoreI32(Ptr.Add(buf,i),raw[i]);}
+    let data=Ptr.CallPtr(CF("CFDataCreate"),0,buf,raw.Len());Ptr.Free(buf);
+    if(Ptr.IsNull(data)){return Bad("WebP data allocation failed");}
+    let source=Ptr.CallPtr(IO("CGImageSourceCreateWithData"),data,0);
+    Ptr.CallVoid(CF("CFRelease"),data);
+    if(Ptr.IsNull(source)){return Bad("WebP decoder unavailable");}
+    let image=Ptr.CallPtr(IO("CGImageSourceCreateImageAtIndex"),source,0,0);
+    Ptr.CallVoid(CF("CFRelease"),source);
+    if(Ptr.IsNull(image)){return Bad("Invalid WebP image");}
+    let width=Ptr.CallI64(CG("CGImageGetWidth"),image);let height=Ptr.CallI64(CG("CGImageGetHeight"),image);
+    if(width<1 || height<1 || width>2048 || height>2048 || width*height>budget){
+        Ptr.CallVoid(CG("CGImageRelease"),image);return Bad("Invalid WebP dimensions");
+    }
+    let space=Ptr.CallPtr(CG("CGColorSpaceCreateDeviceRGB"));
+    let ctx=Ptr.CallPtr(CG("CGBitmapContextCreate"),0,width,height,8,width*4,space,1);
+    Ptr.CallVoid(CG("CGColorSpaceRelease"),space);
+    if(Ptr.IsNull(ctx)){Ptr.CallVoid(CG("CGImageRelease"),image);return Bad("WebP bitmap failed");}
+    Ptr.CallVoid(CG("CGContextDrawImage"),ctx,0.0,0.0,width as float64,height as float64,image);
+    Ptr.CallVoid(CG("CGImageRelease"),image);
+    let src=Ptr.CallPtr(CG("CGBitmapContextGetData"),ctx);
+    let rgba=Bytes.New((width*height*4) as int32);
+    for i in 0..(width*height) as int32{
+        let p=4*i;let a=Ptr.LoadU8(Ptr.Add(src,p+3));
+        rgba[p+3]=a as int32;
+        if(a!=0){
+            for j in 0..3{rgba[p+j]=Math.Imin(255,(Ptr.LoadU8(Ptr.Add(src,p+j))*255+a/2)/a) as int32;}
+        }
+    }
+    Ptr.CallVoid(CG("CGContextRelease"),ctx);
+    return new png.Image{ok:true,error:"",width:width as int32,height:height as int32,data:rgba};
+}
+pub fn Decode(raw:bytes,budget:int32)->png.Image{
+    if(!Static(raw)){return Bad("Expected static WebP");}
+    let lib=Library();
+    if(lib==""){return Bad("WebP decoder unsupported on this host");}
+    if(!loader.Available(lib,"WebPGetInfo") || !loader.Available(lib,"WebPDecodeRGBAInto")){
+        if(os.platform()=="macos"){return SystemDecode(raw,budget);}
+        return Bad("Missing WebP decoder: "+lib);
+    }
+    let info=Ptr.Resolve(lib,"WebPGetInfo");
+    let decode=Ptr.Resolve(lib,"WebPDecodeRGBAInto");
+    if(Ptr.IsNull(info) || Ptr.IsNull(decode)){return Bad("Missing WebP decoder: "+lib);}
+    let n=raw.Len();
+    let src=Ptr.Alloc(n+12);
+    if(Ptr.IsNull(src)){return Bad("WebP allocation failed");}
+    for i in 0..n{Ptr.StoreI32(Ptr.Add(src,8+i),raw[i]);}
+    let data=Ptr.Add(src,8);
+    let valid=Ptr.CallI32(info,data,n,src,Ptr.Add(src,4));
+    let width=Ptr.LoadI32(src);let height=Ptr.LoadI32(Ptr.Add(src,4));
+    if(valid==0 || width<1 || height<1 || width>2048 || height>2048 || width*height>budget){
+        Ptr.Free(src);return Bad("Invalid WebP header or dimensions");
+    }
+    let size=width*height*4;
+    let dst=Ptr.Alloc(size);
+    if(Ptr.IsNull(dst)){Ptr.Free(src);return Bad("WebP allocation failed");}
+    let ok=Ptr.CallPtr(decode,data,n,dst,size,width*4);
+    Ptr.Free(src);
+    if(Ptr.IsNull(ok)){Ptr.Free(dst);return Bad("Invalid WebP payload");}
+    let rgba=Bytes.New(size as int32);
+    for i in 0..rgba.Len(){rgba[i]=Ptr.LoadU8(Ptr.Add(dst,i)) as int32;}
+    Ptr.Free(dst);
+    return new png.Image{ok:true,error:"",width:width as int32,height:height as int32,data:rgba};
+}

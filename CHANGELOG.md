@@ -1,0 +1,38 @@
+# Changelog
+
+## 0.4.4
+
+### Project Studio, images and playback
+
+- Added Pixel, Aseprite, Tiled, Atlas, Terrain, Audio and VFX to the project Assets menu. Agents can inspect, preview and apply the same recipes with revision checks. Square pixel recipes can update the SVG application icon.
+- Added static WebP, JPEG, BMP, TGA and GIF import alongside PNG. GIF supports timed frame composition, seeking, looping and sheet export. Aseprite editing exports a flattened frame to a new file.
+- Added custom cursor hotspots and restore, Web MP4 controls, HTTP byte-range delivery, native macOS AVKit playback and explicit Windows Media Foundation network sources.
+- Web and mini-game sessions reuse the current sprite batch and omit renderer dependencies from the Wang frame program. Web 3D gains multisample antialiasing and density-aware resizing. Desktop builds use two bounded workers. Windows ZIP and MSI share one verified payload.
+
+### Engine and editor
+
+- Hardened pointer, gesture, scroll-view, virtual-list, and world-input state transitions; invalid finite extremes no longer overflow gesture calculations.
+- Extended Agent scene edits for camera, hierarchy visibility, and GLB mesh indices with batch-safe validation.
+- Improved the focused test runner for case-insensitive selectors and its reviewed editor/font inputs.
+
+### Samples
+
+- Added ChronoArena parry timing cases and HandCanvas focus, inspection, TIDE gaze, and Dragon jaw behavior.
+- Added resumable strategy-grid order checkpoints with VM/native replay coverage.
+
+### Web and Android
+
+- Added a project position HUD to Web gameplay and an offline Android WebView APK route. Android native/AAB packaging is retired; the WebView route requires the local Android SDK and uses a local development signing key.
+
+### Desktop release tooling
+
+- Added a Windows x64 public release pack that emits both ZIP and MSI with one combined SHA-256 manifest. The developer ZIP-only command remains available.
+- The public desktop artifact is the macOS arm64 Full ZIP. The Windows x64 ZIP and MSI require a separate native build.
+
+### Verification
+
+- Current Wang Release: `1.0.0`, SHA-256 `d8dd0df14d205468fded42c097b7e388391a61aa432cdbd3f2ca083009ae4a75`.
+- 37 affected engine test files: 261 interpreter and 261 native cases; editor AgentEdit: 11/11 per backend; ChronoArena, HandCanvas, and strategy-grid: 58/58 per backend.
+- Web gameplay ABI, model-import Node tests (40/40), focused-test staging, self-update, and CI static checks (227/227) passed.
+- macOS arm64 checks cover Studio, Agent commands, native cursor creation, local and loopback HTTP MP4, the offline Android WebView APK build, and 78 Web and mini-game cases. Chrome rendered 1920×1080 at 60 FPS in a short Demo2D run on an Apple M4. This measurement applies to that scene and host.
+- The native Android toolchain migration test expects the WebView route to be retired and still fails. Windows native packaging, iOS device playback, Android device playback, Linux and WeChat DevTools are unverified.

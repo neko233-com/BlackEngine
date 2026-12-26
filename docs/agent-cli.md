@@ -78,16 +78,84 @@ if ($trial.changed) {
 ```
 
 - `--edits` 仅用于同一场景，接受 1–64 个对象，共计不超过 16,384 个字符。每个对象使用一个未加引号的 64 位非负整数 `id`，以及至少一个字段。一个节点只出现一次。不能同时传 `--node` 或其他编辑字段。
-- `name`、`rgb` 传字符串，`position`、`scale` 传三个数的数组，`yaw`、`actor` 传数值。上下限和材质限制沿用单节点编辑。父节点与子节点的 `actor` 可以在同一批里一起修改。最终层级须合法。
+- `name`、`rgb` 传字符串，`position`、`scale` 传三个数的数组，`yaw`、`actor`、`meshIndex` 传数值，`active` 传布尔值。`meshIndex` 仅用于 GLB 节点，范围为 0–4095；其他字段沿用单节点限制。父节点与子节点的 `actor` 可以在同一批里一起修改。最终层级须合法。
 - `items` 按请求顺序列出 `id`、`changedFields`、`before` 和 `after`。明细只含变动字段。没有变化的项仍保留 ID。预览和批量提交的 `revision` 都是原版本，`nextRevision` 是预计或实际保存的整份场景版本。再次操作用 `nextRevision`。单节点提交仍用 `revision` 返回保存后的版本。
 - 任一项错误时不保存。重复应用相同内容不改写文件。版本不符返回退出码 3，重新查询后再决定怎样合并。场景、单节点及游戏设置检查均可带 `--expect`。该命令不跨文件，也不执行工程脚本。
 
-### 工程源文件与构建产物
+### 修改场景摄像机
+
+`scene` 的 `--camera` 字段替换根级摄像机对象，支持一次预览后按版本写回。`eye` 和 `target` 需要三个坐标，`fov` 范围为 10–120 度。该编辑不需要 `--node`，也不能和节点字段混用。
+
+```powershell
+$camera = '{"eye":[0,2.5,5.5],"target":[0,1,0],"fov":75}'
+$edit = @('--expect',$page.revision,'--camera',$camera)
+$trial = & $be editor preview $project scene @edit | ConvertFrom-Json -DateKind String
+if ($trial.changed) {
+    $saved = & $be editor patch $project scene @edit --expect-next $trial.nextRevision | ConvertFrom-Json -DateKind String
+    if ($saved.revision -cne $trial.nextRevision) { throw '重新读取场景摄像机' }
+}
+```
+
+### 在项目内绘制图标和地图
+
+项目编辑器的「资源 → 项目 Studio」可以打开选中的 PNG、Aseprite 或 Tiled 地图。单击色板后绘制，线段和矩形各点两个端点。「复制 JSON」导出当前操作，Agent 可以直接将它传给 `--recipe`。打开 Studio 和复制配方都不会写入项目。保存前会显示目标路径。
+
+用 pwsh 7.7+ 运行下面的示例。先预览，只在目标不存在时创建一个图标。把 JSON 保存在项目的 `Editor/` 下可以复用配方，传参时用 `Get-Content -Raw` 读取。配方只包含数据。
+
+```powershell
+$be = './tools/be.ps1'
+$project = './MyGame'
+$catalog = & $be editor inspect $project studio | ConvertFrom-Json
+$recipe = @{
+    studio='pixel'; out='assets/icon_gem.png'; width=16; height=16
+    ops=@(
+        @{op='rect'; x=2; y=2; x2=13; y2=13; rgb=0x25437B}
+        @{op='fill'; x=3; y=3; rgb=0x49DCCC}
+        @{op='line'; x=4; y=6; x2=6; y2=4; rgb=0xFFFFFF}
+    )
+} | ConvertTo-Json -Depth 8 -Compress
+$plan = & $be editor preview $project studio --recipe $recipe | ConvertFrom-Json
+if ($plan.preview -and $plan.revision -eq 'missing') {
+    & $be editor patch $project studio --recipe $recipe --expect $plan.revision --expect-next $plan.nextRevision
+}
+```
+
+`preview` 返回文件路径、尺寸、字节数和新旧 SHA-256。已有文件的 `revision` 是当前内容摘要。确认要替换时，传回这个版本和 `nextRevision`。冲突后重新预览。一次操作只写一个文件，目标必须在已有的 `assets/` 目录或其子目录中。内置样例库不会随操作复制。
+
+`$catalog.examples` 按依赖顺序列出七个配方。像素和瓦片坐标从左上角的 0 开始，端点包含在范围内。画布每边 1–256，最多 1024 条操作。支持 `point`、`erase`、`line`、`rect`（边框）、`box`（实心）、`fill`（四邻域填充）。
+
+| Studio | 输入和输出 |
+|---|---|
+| `pixel`、`aseprite` | 新建时传 `width`、`height`，或用 `source` 读取真彩 PNG 或 .aseprite 的第 `frame` 帧（默认 0）。`rgb` 为 RGB24 整数，`alpha` 为 0–255，写入取代原色。输出 PNG 或新的单层单帧 .aseprite。原始多层和多帧文件保持不变。 |
+| 应用图标 | 将方形像素配方的 `out` 改成 `assets/icon.svg`，预览后核对已有图标版本。SVG 必须有可见像素，最多 2047 个水平同色段。下次构建由 BE 生成各尺寸图标。 |
+| `tiled` | 输出 .tmj 或 .tiled.json。可从 .tmj 或 .json 读取有限地图，`layer` 是 layers 数组下标，要求该层为与地图等大的 tilelayer 数组。用 `gid` 绘制，0 为空。新图支持 `tileSize` 和可选的同目录 PNG `tileset`（项目相对路径）。界面按 GID 着色。 |
+| `atlas` | 把 .aseprite 或 GIF 的所有合成帧按 `columns` 和 `padding` 排列，输出 PNG。最多 64 帧。 |
+| `terrain`、`audio` | 按 `preset` 和 `seed` 生成高度图 PNG 或音效 WAV，音效时长用 `ms`。 |
+| `vfx` | 选择 `preset`，用项目 PNG 作为各层纹理。按 `vfx_world_模块_名称.prefab` 或 `vfx_ui_模块_名称.prefab` 命名。 |
+
+### 项目图片、光标和视频
+
+项目 Studio 支持 PNG、JPEG、静态 WebP、BMP、TGA、GIF 和 Aseprite。PNG 支持非交错 8 位灰度、调色板、RGB、RGBA。BMP 支持 24/32 位 RGB 和标准 BGRA 掩码，TGA 支持原始及 RLE。JPEG 用 macOS Core Graphics 或 Windows WIC，WebP 优先使用 libwebp 7，macOS 也支持系统 ImageIO。Windows libwebp 路径为 `C:/Program Files/WebP/bin/libwebp.dll`。图片烘焙后使用 BTX，单边最大 2048，单个纹理或图层组最多 4194304 像素。编辑器绘制用的像素画布单边上限为 256。
+
+GIF 可播放、暂停或按帧编辑。静态纹理取第一帧。Agent 可以使用 `{"studio":"pixel","source":"assets/run.gif","frame":2,"out":"assets/frame.png"}` 导出第 3 帧，或使用 `{"studio":"atlas","source":"assets/run.gif","columns":2,"out":"assets/sheet.png"}` 导出精灵表。原始时长与重复次数可从 Wang 的 `Gif.Decode` 返回值读取。动画上限 256 帧、合成后 64 MiB。普通 PNG 图集只保存合成像素，最多 64 帧。
+
+Web 游戏在项目根目录放置可选的 `media.settings.json`。可省略任一项。光标支持 PNG / WebP，热点以左上角为原点。视频可填已有的本地文件或不带凭据、查询参数的公开 HTTP(S) MP4 URL。使用 HTTPS 页面时也请使用 HTTPS 视频。WebView 离线 APK 只接收本地视频。
+
+```json
+{
+  "format": "be.media/1",
+  "cursor": {"source":"assets/arrow.png","x":3,"y":2,"fallback":"pointer"},
+  "video": {"source":"assets/intro.mp4","loop":false,"muted":true,"autoplay":true}
+}
+```
+
+浏览器宿主可调用 `window.blackEngineMedia.setCursor("pointer")`、`resetCursor()`、`play(url)`、`pause()`、`seek(seconds)` 和 `close()`。全屏视频覆盖期间暂停游戏推进，关闭后不补算暂停时间。浏览器拒绝自动播放时，用户仍可点击原生控件。内置 CDN 的 MP4 支持单区间 Range 请求。原生宿主接口见[视频模块](../packages/video/README.md)。
+
 
 | 入口 | 对应文件与操作 |
 |---|---|
 | `editor inspect PROJECT agent` | 读取当前版本的命令和字段。工程入口由 `blackengine.project.json` 指定。 |
-| `editor inspect PROJECT scene` | 新工程主场景为 `assets/main.scene`。用响应的 `file` 确认实际路径。预览和保存都需要 `--node ID`，可修改 `name`、`rgb`、`position`、`scale`、`yaw`、`actor`。 |
+| `editor inspect PROJECT scene` | 新工程主场景为 `assets/main.scene`。用响应的 `file` 确认实际路径。节点编辑使用 `--node ID`，可修改 `name`、`rgb`、`position`、`scale`、`yaw`、`actor`、`active`、`meshIndex`；场景摄像机通过 `--camera JSON` 编辑。 |
 | `editor inspect PROJECT game` | `game.settings.json` 使用独立版本。用该版本执行 `editor preview PROJECT game --expect REV --speed 4`，确认后把 `preview` 换成 `patch`。 |
 | `editor inspect PROJECT player` | 只读 `player.settings.json` 中的应用身份。`library` 也只读。`production` 有单独的 `--op` 操作。 |
 | `modules build PROJECT NEW_DIRECTORY high web` | 在新目录生成 `modules.json`、`gameplay.pack.json` 和 `gameplay.wanglib`。工程预览和保存不会重建这些文件，也不会更新已发布的 Player。 |
@@ -186,6 +254,10 @@ CLI 先检查整批参数和源文件。预检失败的元素提供 error，其�
 | `editor.step` | — | 在 Play 模式记录一次步进请求，CLI 不推进游戏模拟时钟 |
 | `editor.load` | `path:string` | 按文件扩展名读取场景。读取失败、场景记录无效或实体 ID 为负数、重复时，返回 `scene load failed` 并保留当前场景和历史 |
 | `editor.prefab.compose` | `name, gameObjects, offset?, dryRun?, expectFirstId?` | 预检或一次放置多物件 Prefab，返回 `firstId` 和 ID 映射 |
+
+`editor.entity.get`、`editor.select` 和 `editor.entity.delete` 的 `id` 必须是 0 至 `9223372036854775807` 的 JSON 整数。缺失、类型错误或越界时，该步骤返回 `id must be a non-negative int64`，后续场景工具继续运行，先前的编辑和撤销记录仍可用。
+
+`editor.move` 要求三个值均为 JSON 数值。越过场景可保存的坐标范围时，返回 `move exceeds scene coordinate range`。该检查同时覆盖吸附后的坐标。`editor.color.set` 要求三个通道均为有符号 64 位 JSON 整数，有效整数按 0 至 255 限幅。错误步骤保留现有位置、颜色和撤销记录。
 
 ### 拼装 Prefab
 

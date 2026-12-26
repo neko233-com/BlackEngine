@@ -1,3 +1,0 @@
-One validated snapshot reader is shared between staging and reload. reload-schema.ps1 -Source <project/src or stage/src/project> -PackageRoot <project or stage> hashes project and installed package separately and checks relative imports in their own scope. Only project src may import fw. Package metadata and data layout are conservative restart boundaries. The watcher polls a combined digest and audits missed saves. Local native DLL and Web candidates still require explicit trusted previews. No implicit trust by file extension.
-
-Ownership: integration and schema in tools/ by lead, platform probes in tools/windows/ and web/ by platform agents, event-driven watcher probe by separate agent.

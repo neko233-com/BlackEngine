@@ -194,7 +194,6 @@ foreach ($suite in 'tests/Spine43.test.wang','tests/SpineAtlas.test.wang','tests
     & $w test $suite -j 1 --native
 }
 pwsh -NoProfile -File tools/be.ps1 test
-openspec validate --all --strict --no-interactive
 # 可选：同级独立游戏
 Push-Location ../BlackEngine-demo-25D
 try {

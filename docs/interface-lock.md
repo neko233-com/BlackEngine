@@ -2,6 +2,16 @@
 
 Frozen contract for parallel lanes. **Do not change a signature here without editing this file in the same commit.**
 
+### 0.4.4 · 媒体和帧开销
+
+- `Gif.Decode(raw:bytes,budget:int32) -> Clip` 返回合成后的 RGBA 帧和毫秒时间表。`Clip.FrameAt(ms:int64) -> int32` 由调用者提供时间。`RasterDecode.Decode(raw:bytes,kind:string,budget:int32)` 按像素预算解码静态图片。
+- `Cursor.FromPng(raw:bytes,x:int64,y:int64) -> Cursor` 配合 `Apply`、`Restore`、`Close`。`Video.OpenUrl` 和 `Video.PlayerUrl` 单独接受网络源，原本地接口保留。macOS 使用 `ApplePlayer.Open(parent,path,remote,w,h)`。
+- Web 项目可选 `media.settings.json` 的 `be.media/1`。发布目录只复制声明的媒体资源。Web 与小游戏输出同一逻辑帧的姿态和精灵批次，设计分辨率由构建参数传入。
+
+
+- `be.agent/1` 的 `inspect`、`preview`、`patch` 增加 `studio`。`StudioAssets.Catalog() -> string` 返回 `be.studio/1`。预览用 `--recipe JSON`，保存还需要 `--expect` 与 `--expect-next`，新建时使用 `missing`。见[项目绘制](agent-cli.md#在项目内绘制图标和地图)。
+- `ProjectStudio.Grid.Apply(ops:json) -> bool` 和 `Export(path:string) -> bytes` 处理像素与地图数据。编辑器的 `StudioPanel.Panel.Recipe() -> json` 导出同一格式。项目内的图标、图集、地图、地形、音效与特效由编辑器写入，玩家无需加载 Studio。
+
 ### 0.4.2 · 玩法帧与安装版 Agent
 
 - [新建项目](frame-api.md)的 `FrameApiVersion() -> int64` 返回 2。`frame(session: Session, ticks: int64, keys: int64)` 更新 3D 的 `poses` 或 2D 的 `info`，`sprites(session: Session, width: int64, height: int64)` 更新 `batch`。三者均由当前 Session 持有。`Duo.frame` 同样原位更新。无接口版本声明的项目继续使用已有的生成约定。
@@ -47,6 +57,7 @@ Frozen contract for parallel lanes. **Do not change a signature here without edi
 ### Ownership migration for input and interpolation
 
 - [Actions](input-actions.md) exposes `RouterPush(r: ActionRouter, name: string) -> int32`. The router constructs the map. Read the live map through `r.maps.Get(slot)`. `MapBind(m: ActionMap, action: string, b: Binding) -> int32` copies a binding. `MapSetBindingScale(m: ActionMap, action: string, slot: int32, scale: float64) -> bool` updates that copy.
+- `MapSetAxis` 将非有限值置为零。非有限倍率或死区的配置操作保留动作表。`MapBind` 和 `MapSetBindingScale` 分别返回 `-1` 与 `false`。向量动作的边沿由过滤后的向量决定。
 - [FixedTick](fixed-tick.md) keeps `InterpolatorNew(from: Snapshot, to: Snapshot, mode: int64) -> Interpolator` and takes independent snapshots. `InterpolatePair(from: Snapshot, to: Snapshot, mode: int64, alphaQ: int64) -> InterpolatedState` borrows current endpoints for a single sample.
 - The Editor and ChronoArena pin [wang-gui v0.4.0](https://github.com/neko233-com/wang-gui/tree/v0.4.0). Use checked dock and cache indices, `tracks_append` and `replay(window,cache,id)`. Standalone packages keep their own version locks.
 
@@ -265,6 +276,8 @@ pub fn validate_spv(hex: string, expected_len: int64, expected_hash: string) -> 
 ```
 
 ### 4.4 `ui/*.wang`
+
+- `GestureNew` 创建触点状态。`GestureEnd` 将抬起位置计入轻点容差，`GestureMove` 记录是否曾超出容差。双指转回单指时，剩余触点以当前位置作为拖动起点，此次手势保留取消轻点与长按的状态。坐标和单调时间必须为有限数值。含非有限值的 `GestureEnd` 只结束对应触点，其他无效输入不改变状态。
 
 ```wang
 // Text.wang
@@ -679,6 +692,8 @@ ChronoArena 的[物理按钮映射](../examples/ChronoArena/ActionMapping.md) �
 
 `CallTool` 拒绝未知工具与非对象参数（返回 `{ok:false,error}`，不进入执行器）；`ReadResource` 返回 `{ok:true,uri,mimeType,text}`。CLI 子命令：`tools` / `resources` / `resource <uri>` / `stats` / `call <tool> [json-args]` / `batch <json-array>` / `pack [text]`。
 `editor/PrefabComposer.wang` 公开 `Schema() -> json` 和 `Compose(st: EditorState, args: json) -> json`。`editor.prefab.compose` 将 `name`、`gameObjects`、可选 `offset` 和 `dryRun` 转为一组普通实体，返回 `firstId`、按输入顺序的 `mapping[{localId,id}]` 与 `selected`。可选整数 `expectFirstId` 与当前 `firstId` 不符时返回错误和当前值，保留场景、选择与历史。只允许编辑模式，整组写入一条 `prefab` 历史。输入限制与示例见 [Agent CLI](agent-cli.md#拼装-prefab)。
+
+`EditorTryMove(st: EditorState, dx: float64, dy: float64, dz: float64) -> bool` 校验目标位置在场景序列化范围内，吸附后再次校验。失败时保留场景和撤销记录。`EditorMove` 继续使用原有无返回值签名。
 
 `EditorSave(st, path) -> int64` 原子写入场景文本，成功时返回原有字符数并清除 dirty 标记，失败时返回 -1 并保留待保存状态。`editor.save` 将写入失败转为工具错误，同批次后续工具仍可运行。
 
@@ -1181,7 +1196,7 @@ pub fn player_yaw(ms: int64) -> float64
 - `be.scene/1` 几何节点[移除材质](material-layers.md#移除材质)时显式写 `"material":false`，不得含 rgb、layer、spin、tint。此时 ID 1 也按白色、0 层、不自转、不染色烘焙；无标记时沿用原规则。标记不进入 BE2。
 - GPU：`player_geometry` 为默认场景入口；`scene_geometry` 展开可见三角形。宿主上传时收窄到 float32。前 21 个值为列主序、单位宽高比 GL VP 矩阵（16），归一化入射方向（3）、强度和环境光。顶点步长 11：世界坐标 xyz、世界法线 xyz、RGB 整数值（0xRRGGBB，不是位转换）、旋转中心 xyz、材质码。材质码 0 表示无图不旋转不染色，1 表示第 1 层、旋转、可染色；其余组合由 `256 + 4*layer + (spin?1:0) + (tint?2:0)` 编码。静态节点仅接受 0、1、256..515 中的整数，同一三角形必须一致。非零 actor 见 §4.55。
 - BE2 资源为小端 float32，共 21 + B + 33 × N 个值，B 为 0 或 99，实际三角形数 N 为 1..(65536 − B/33)，总长不超过 8650836 字节。
-- BEM3 为 BE2 的 32 位分块后继：24 字节头（magic `BEM3`、u32 version=1、u32 flags bit0=behavior、u32 chunkCount、u32 triangleCount、u32 reserved=0），随后 21 个头 f32 与可选 99 个行为 f32；每个分块为 u32 triangleCount + triangleCount × 33 f32。N 为 1..1048576，分块数 1..65536，每块 1..65536 个三角形，总长不超过 138674680 字节；解码后与 BE2 的 uniform/behavior/triangle 布局逐位一致。零基下标 21 为 `-16777216` 时，21..119 为[行为表](../openspec/changes/player-behavior/design.md)，VBO 从第 480 字节开始；无表则从第 84 字节开始。除标记外各值有限且绝对值不超过 16777215。签名、通道、版本与哈希见 [发布契约](players.md)。
+- BEM3 为 BE2 的 32 位分块后继：24 字节头（magic `BEM3`、u32 version=1、u32 flags bit0=behavior、u32 chunkCount、u32 triangleCount、u32 reserved=0），随后 21 个头 f32 与可选 99 个行为 f32；每个分块为 u32 triangleCount + triangleCount × 33 f32。N 为 1..1048576，分块数 1..65536，每块 1..65536 个三角形，总长不超过 138674680 字节；解码后与 BE2 的 uniform/behavior/triangle 布局逐位一致。零基下标 21 为 `-16777216` 时，21..119 为行为表，VBO 从第 480 字节开始；无表则从第 84 字节开始。除标记外各值有限且绝对值不超过 16777215。签名、通道、版本与哈希见 [发布契约](players.md)。
 - `scene_geometry` 不附行为表；`scene_stream` 只接受经验证的 0 或 99 个表值。游标 `((id * 65536) + age) * 360 + phase`。`player_step` 在首个到期点停止，返回 `新游标 * 256 + 剩余 tick`。事件 1/2 不同时推进时钟，纯计时以 0..240 tick、事件 0 传入。接收方重新查行直至余量为零。迁移与参数界限见[行为契约](player-behavior.md)。
 - 无行为表时，`player_yaw` 按 60 Hz 每 tick 1°、6000 ms 周期返回弧度，仅用于显示；替换场景不重置时钟。
 
@@ -1195,15 +1210,15 @@ pub fn player_yaw(ms: int64) -> float64
 
 ### 4.50 BE4 整组更新
 
-具名目录 BPK2 使用 [asset-graph 协议](../openspec/changes/asset-graph/design.md)。共用 BE4 根签名，覆盖所有节点，最多 512 个节点、目录 256 KiB；BPK1 上限仍为 8192 字节。客户端校验整图，只组装所选包，传给渲染器的顺序仍是 BE1/BE2/BE3/可选 BE5，BEP2 没有改变。`tools/player.ps1 -Graph <json> [-AssetGroup <id>]` 选择内置组；Android、Web、iOS 加 `-Bundle` 时同一显式选择器传入更新器。Windows 更新选择器在 `update-bundle.ps1` 指定。空选择器跟随签名默认组，显式选择不回退。
+具名目录 BPK2 使用 asset-graph 协议。共用 BE4 根签名，覆盖所有节点，最多 512 个节点、目录 256 KiB；BPK1 上限仍为 8192 字节。客户端校验整图，只组装所选包，传给渲染器的顺序仍是 BE1/BE2/BE3/可选 BE5，BEP2 没有改变。`tools/player.ps1 -Graph <json> [-AssetGroup <id>]` 选择内置组；Android、Web、iOS 加 `-Bundle` 时同一显式选择器传入更新器。Windows 更新选择器在 `update-bundle.ps1` 指定。空选择器跟随签名默认组，显式选择不回退。
 
-BE4 发布端和各宿主共用 [签名索引、目录、分块 ABI](../openspec/changes/native-players/design.md)；用法与复验见 [整组热更](bundles.md)。`bundle.txt` 是唯一可变的远程入口。签名绑定目录摘要，目录绑定 BE1/2/3 依赖顺序、精确字节数和分块摘要。每种资源单独按 262144 字节切块。只有同一代全部资源验证成功才切换显示；原生和 Web 均不从下载内容装载代码。
+BE4 发布端和各宿主共用 签名索引、目录、分块 ABI；用法与复验见 [整组热更](bundles.md)。`bundle.txt` 是唯一可变的远程入口。签名绑定目录摘要，目录绑定 BE1/2/3 依赖顺序、精确字节数和分块摘要。每种资源单独按 262144 字节切块。只有同一代全部资源验证成功才切换显示；原生和 Web 均不从下载内容装载代码。
 
 Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长度/贴图长度/音频长度四个小端 uint32、RGB 三字节和一个零字节、场景、贴图、音频，最后附前面所有字节的 SHA256 原始 32 字节。目录第 5 行可选 BE5；缺省时音频长度为 0，使用内置音频。校验摘要不替代对网络签名的验证；该派生文件只在本机可信缓存中使用。
 
 ### 4.51 BE5 提示音及 Wang DSP 换片
 
-播放器 `audio.txt` 指向 `<sha256>.beaudio`。BAK1 为 48 kHz 双声道 PCM16LE，见 [布局及限制](../openspec/changes/native-players/design.md)。独立 Wang DSP 的 `pub fn AudioReplaceClip(s: AudioSystem, id: int64, sample_rate: int64, pcm: List<int64>) -> int64` 与 AudioLoadClip 同样拷贝并钳位单声道样本，仅能在混音调用之间替换已注册 ID；成功返回 ID，不存在/空样本/非法采样率返回 -1，不变更旧片。AudioSource.pcm 引用播放时的样本，停止时归还为 AudioSystem.silence 空列表。采样率元数据不触发重采样。
+播放器 `audio.txt` 指向 `<sha256>.beaudio`。BAK1 为 48 kHz 双声道 PCM16LE，见 布局及限制。独立 Wang DSP 的 `pub fn AudioReplaceClip(s: AudioSystem, id: int64, sample_rate: int64, pcm: List<int64>) -> int64` 与 AudioLoadClip 同样拷贝并钳位单声道样本，仅能在混音调用之间替换已注册 ID；成功返回 ID，不存在/空样本/非法采样率返回 -1，不变更旧片。AudioSource.pcm 引用播放时的样本，停止时归还为 AudioSystem.silence 空列表。采样率元数据不触发重采样。
 
 ### 4.52 PSD 图层预制体（src/editor/PsdPrefab.wang）
 
@@ -1421,10 +1436,6 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - set_track、set_input、set_duck 使用 Q15 增益。monitor 和 transmit 分别管理本地监听及发送。available、energy、speaking、sample 和 network_sample 读取每路状态及本块内容。麦克风默认不监听、不发送，远端流不可转发。bgm、sfx、narration、voice 分轨，调用方串行驱动。
 - [Winmm.wang](../src/audio/Winmm.wang) 为 Windows x64 可选模块。plan、count、query 只规划及查询。open_input(stream,index,frames,depth,owner,consent) 必须显式同意。open_output、poll_input、poll_output、close 由宿主管理。close 返回 false 时保留占用的驱动缓冲并检查 release_error 后重试。浏览器独立入口为 [createDuplex](web-duplex.md)，需要用户手势和音频授权。
 
-### 4.84 目标查询
-
-`be goals [open|all|json|pending|report]` 从引擎和编辑器的 openspec/changes 读取未归档清单。默认展示有待办或缺少清单的专项。JSON 协议为 `blackengine.goals/1`，每项使用 area 与 name 共同标识，提供 state、checked、pending、next 和相对路径 path。该命令不写入清单，checked 不代表已通过实机验收。
-
 ### 4.85 编辑器项目面板
 
 - [panel_manifest](../editor/src/PanelManifest.wang) 的 `parse(text)` 返回 Book，`index(book,id)` 未命中返回 -1。版本 BEPANEL1，限制和白名单见[清单格式](../editor/docs/panel-manifest.md)。
@@ -1490,6 +1501,7 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 - [正交网格和精灵](billboards.md)共享同一客户区、相机与完整可见高度。billboard.prepare_ortho(view,cam,img,verticalSize) 填充 View.ortho 和像素密度。prepare 切回透视。两者均使用倒数深度。
 - [world_canvas](world-canvas.md) 增加 begin_ortho、retarget、pin 和 Surface 的 opacity、alpha、hitAlpha。Frame.epoch 在取消、重绑和相机失效时递增。[world_input](world-input.md) 的 router、viewport、route、cancel、cancel_all、bind、active 管理独立指针。
+- 两个世界 UI 输入入口都在同一指针悬停或收到矛盾边沿时清除其旧按压。单指针 `Route` 清理按压时保持 `Frame.epoch`，`Pick` 仍只读取命中。
 - [画布格式与预览](canvas-assets.md)约定 canvas_asset.decode(text) 的 Asset、canvas_stage 的 empty、load、render、probe。browser.canvas_path、canvas_info、canvas_snapshot 只获取资产目录下的有界快照。canvas_inspector 的 view、select、draw、refresh、event、close 和 diagnostics 维护只读会话。选中画布后工作区诊断增加 canvasPreview。
 - `be cui canvas` 每次采样返回一行精简 JSON。人用 `be preview canvas` 使用 blackengine.preview/1，包含同一组命中字段、相机参数和恢复该帧的命令。
 
@@ -1689,7 +1701,7 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 ### 窗口工作区与实时阴影
 
-- [DisplaySurface](../src/graphics/DisplaySurface.wang) 的 `Probe() -> Surface` 查询当前工作区和建议 16:9 逻辑窗口。先检查 `ok/error`，创建窗口后 `Configure(hwnd,dc,rc,minW,minH)`，再 `Measure(hwnd,dc,rc)`。逻辑尺寸为 logicalWidth/Height，背板为 pixelWidth/Height。窗口坐标输入不得再乘场景画质倍数。每帧可用 `Changed(hwnd,w,h)` 判断是否重新测量。macOS 单独报告 CGL 诊断，0×0 不作背板尺寸。见[显示验收](../openspec/changes/native-display-fitting/evidence.md)。
+- [DisplaySurface](../src/graphics/DisplaySurface.wang) 的 `Probe() -> Surface` 查询当前工作区和建议 16:9 逻辑窗口。先检查 `ok/error`，创建窗口后 `Configure(hwnd,dc,rc,minW,minH)`，再 `Measure(hwnd,dc,rc)`。逻辑尺寸为 logicalWidth/Height，背板为 pixelWidth/Height。窗口坐标输入不得再乘场景画质倍数。每帧可用 `Changed(hwnd,w,h)` 判断是否重新测量。macOS 单独报告 CGL 诊断，0×0 不作背板尺寸。见显示验收。
 - [ShadowMapGL](../src/graphics/ShadowMapGL.wang) 的 `New(side:int32) -> MapTarget` 在当前兼容 GL 上下文中申请 Depth24 纹理。成对调用 `Begin/End`，中间使用光源投影绘制蒙皮物体并执行透明裁剪，不采样正在写入的目标。结束后再采样 texture，关闭原上下文前 `Dispose()`。
 
 ### 角色密度、顶点索引与帧耗
@@ -1699,7 +1711,7 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - [SkinPlane](../src/render/SkinPlane.wang) 的 `New()` 后对每个正权重关节调用 `Add(slot,x,y,z)`。仅当所有关节绑定盒经列主序矩阵变换后均在裁剪面外时，`Above(m,nx,ny,nz,limit)` 才允许剔除。适用归一化非负权重的线性蒙皮，非线性变形必须扩大边界或跳过剔除。
 - [PoseAtlas](../src/render/PoseAtlas.wang) 的 `New(joints,frames,maxSide)` 规划每行一帧、每关节 4 个 RGBA32F texel。`Write(dst,capacity,slot,matrices)` 写调用方合法字节区，`Slot(instance,tick)` 返回循环相位。仅适用于可共享的动作，独立混合姿态另行上传。
 - [CrowdBatch](../src/render/CrowdBatch.wang) 的 `New(capacity,keyCount)`、`Plan.Reset/Add/Seal` 按稠密键稳定分组。键必须覆盖网格、材质、姿态及同组共享状态。透明绘制另行保序。[SkinnedMeshRenderer](../packages/skinned-mesh/src/SkinnedMeshRenderer.wang) 的 `DrawInstances(slot,count,sampleTexture,minimumBlend)` 复用姿态槽；着色器和实例数据由调用方提供。普通 Draw 和 DrawMotion 签名不变。
-- [FrameTimerGL](../src/graphics/FrameTimerGL.wang) 的 `Open(capacity)` 只查当前 GL 上下文与交换间隔。`Begin(frame,stage)` 成功才配对 `End()`，区间不可重叠。循环 `Poll()` 后读取 frame、stage 与 ns，记录 pending、dropped。不可用时检查 ready 与 error。仅诊断用 `Finish()` 的墙钟包含驱动与 CPU 开销。退出先 `Dispose()` 再关上下文。[FrameDiff](../src/graphics/FrameDiff.wang) 的 `Measure(a,b)` 比较等长 RGBA8 的 RGB 分量，保留差异像素数、峰值和均方误差。阈值通过不等于逐位一致。详见[实测](../openspec/changes/desktop-crowd-frame-budget/evidence.md)。
+- [FrameTimerGL](../src/graphics/FrameTimerGL.wang) 的 `Open(capacity)` 只查当前 GL 上下文与交换间隔。`Begin(frame,stage)` 成功才配对 `End()`，区间不可重叠。循环 `Poll()` 后读取 frame、stage 与 ns，记录 pending、dropped。不可用时检查 ready 与 error。仅诊断用 `Finish()` 的墙钟包含驱动与 CPU 开销。退出先 `Dispose()` 再关上下文。[FrameDiff](../src/graphics/FrameDiff.wang) 的 `Measure(a,b)` 比较等长 RGBA8 的 RGB 分量，保留差异像素数、峰值和均方误差。阈值通过不等于逐位一致。详见实测。
 
 ### 绘制与分层
 
@@ -1707,7 +1719,7 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - [InstanceGL](../src/graphics/InstanceGL.wang) 的 `Open() -> Device` 绑定当前桌面兼容 GL 上下文的函数。`Preamble(flavor)` 为 GLSL 1.20 提供 BE_INSTANCE。`Draw(mode,start,count,instances)` 以顶点计数，实例数大于 1 时要求驱动支持对应扩展，缺失即报错。着色器负责分配实例数据和首实例偏移。
 - [SkyboxGL](../src/graphics/SkyboxGL.wang) 的 `New(size:int32) -> Cube` 分配六面 RGBA16F 立方体。依次 `Begin(face)` 和 `End()`，面序为 +X、−X、+Y、−Y、+Z、−Z，左下为 uv 原点。`Direction` 和 `Source()` 使用相同约定。六面写完才可 `Bind(unit,location)`，采样后 `Unbind()`，上下文关闭前 `Dispose()`。软件 Skybox 路径独立。
 - [NativeCameraStack](../src/render/NativeCameraStack.wang) 的 `NativeStackNew()` 创建原生栈。按优先级和注册序消费 `Add(layer,priority,target,clear)`、`Plan(mask)`、`Next(layer)`、`Done()`。层位 1、2、4、8 各注册一次。首层 scene 清 skybox，inherit 继承目标，screen 使用显示缓冲，叠加层不能清屏。宿主负责矩阵、纹理与后处理边界。原软件相机接口保持不变。
-- [Water](../src/physics/Water.wang) 的 `Grid(size:int32,cell:int64)` 创建定点高度场，边长 5–512，网格与位置单位微米，原点在中心。独立场使用 `Impulse`、`Step`、`Height`、`Hash`。`New(size,cell) -> Pool` 提供波场和弹道水滴，按注册顺序 `AddTarget`，再 `Splash(x,z,count,strength)`，`Step(pool,dt_ticks)` 每 tick 为 1/60 秒。首次上传调用 `field.Invalidate()`，`Pack()` 返回 true 时上传 left/top/width/height 的紧密 RGBA8 区域，R、G 分别是当前和前一 tick 高度，字节减 128 后乘 250 微米。见[实测](../openspec/changes/anim-girl-action-blending/evidence.md)。
+- [Water](../src/physics/Water.wang) 的 `Grid(size:int32,cell:int64)` 创建定点高度场，边长 5–512，网格与位置单位微米，原点在中心。独立场使用 `Impulse`、`Step`、`Height`、`Hash`。`New(size,cell) -> Pool` 提供波场和弹道水滴，按注册顺序 `AddTarget`，再 `Splash(x,z,count,strength)`，`Step(pool,dt_ticks)` 每 tick 为 1/60 秒。首次上传调用 `field.Invalidate()`，`Pack()` 返回 true 时上传 left/top/width/height 的紧密 RGBA8 区域，R、G 分别是当前和前一 tick 高度，字节减 128 后乘 250 微米。见实测。
 
 ## 2026-12-22 原生 FBX 角色
 
@@ -1715,11 +1727,11 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 文件入口 `FbxStream.Open(path:string) -> File` 允许 100 GiB（107,374,182,400 字节）以内的本地普通文件。路径相对 Wang 内容根，不接受符号链接或 FBX 内嵌路径。显式检查 `file.ok`、`file.error`。用 `file.Roots()`、`file.Children(entry)` 取得 `Directory{ok,error,entries}`，每项的 `start/end/children` 都是 int64 绝对偏移，目录读取按 64 KiB 分页。每目录最多 2,097,152 项。7400 文件节点偏移仍为 32 位，7500 至 7999 按 64 位节点头解释。大父节点可继续进入子目录，不必读取整个父节点。
 
-`file.Window(offset:int64,length:int64) -> bytes` 每次读 1 字节至 512 MiB，越界或读取失败后关闭句柄。`file.Decode(entry) -> Document` 对单一完整子树解码，超过 512 MiB 返回失败并允许继续选取子节点。手动读取的等价入口为 `Fbx.ReadSection(data:bytes,offset:int64,version:int64) -> Document`。退出时显式 `file.Close()`。流式目录和选段不保证跨段依赖完整，整包网格、骨骼构建仍需对应对象和连接。见 [分段验收](../openspec/changes/anim-girl-ray-interaction/tasks.md)。
+`file.Window(offset:int64,length:int64) -> bytes` 每次读 1 字节至 512 MiB，越界或读取失败后关闭句柄。`file.Decode(entry) -> Document` 对单一完整子树解码，超过 512 MiB 返回失败并允许继续选取子节点。手动读取的等价入口为 `Fbx.ReadSection(data:bytes,offset:int64,version:int64) -> Document`。退出时显式 `file.Close()`。流式目录和选段不保证跨段依赖完整，整包网格、骨骼构建仍需对应对象和连接。见 分段验收。
 
 通用 `Fbx.Read(data:bytes) -> Document` 读取 binary 7400。输入上限 512 MiB，深度 64，节点 2,097,152，属性 8,388,608，数组 1,048,576。单数组最多 33,554,432 个元素、256 MiB，单个 zlib 压缩窗 128 MiB，数组解码累计 1 GiB，单字符串 4 MiB。另按输入、节点、属性和载荷累计 2 GiB 加权预算，各上限不能保证同时达到，实际内存另计。超限返回 `ok=false`、错误原因与空节点表。下游 `FbxMesh.Read` 原有 3,000,000 展开顶点限制独立生效。
 
-新增 `Fbx.ReadMesh(data:bytes) -> Document` 只供 `FbxMesh.Read` 获取静态几何。检查被跳过对象的外层范围，略过动画、姿势、变形器和 Shape 子树的内部载荷，不验证被略过内容。完整校验和骨骼采样须使用 `Read`。验收见 [AnimGirl](../openspec/changes/add-anim-girl-template/tasks.md)。
+新增 `Fbx.ReadMesh(data:bytes) -> Document` 只供 `FbxMesh.Read` 获取静态几何。检查被跳过对象的外层范围，略过动画、姿势、变形器和 Shape 子树的内部载荷，不验证被略过内容。完整校验和骨骼采样须使用 `Read`。验收见 AnimGirl。
 
 [角色复验](../examples/ChronoArena/Character.md) 使用 `packages/asset-library/src/Fbx.Read(bytes)`、`FbxMesh.Read(model)`、`FbxRig.Read(model,clip)`。输入为 binary 7400。用 `Geometry(rig,id)` 以 int64 ID 查网格，返回 -1 表示缺失。权重按原控制点连续排列，每点四个，索引指向列主序 4×4 矩阵。Sample 的时间单位为秒，起点为首关键帧。Bind 恢复绑定姿势，CrossFade 在兼容的同模型动作间混合，输出到第一个 Rig 的矩阵表。
 
@@ -1764,7 +1776,6 @@ pub fn LastError(s: Store) -> string
 
 ## 2026-12-18 编辑器可靠性、资源审核和媒体组件
 
-- [生产验证](editor-production.md) 的 `be goals pending` 返回 `blackengine.pending/1`。items 含 area、name、path、line 和 text，withoutChecklists 列出缺少有效清单的专项。`goals report` 输出 Markdown，`goals json` 保持原协议。
 - [文档](../editor/docs/document-history.md) 用 `project.draft(path,text)` 构造内存文档，Document 增加 baseline 和 sizes。工作区持有 sceneDraft、gameDraft 和 rowCache，`recovery.checkpoint(slot,doc)` 比较写入，`workspace.recover_document(s,v,isScene)` 显式恢复，`workspace.allow_close(s,v)` 检查关闭请求。BED1 按行保存标识、工程与路径哈希、原件哈希、草稿哈希和原始正文。仅有标识和 LF 表示已清空。窗口管理器 `attach(manager,ui)` 保存主上下文引用，关闭副窗和轮询后恢复主窗口。
 - [区域审核](asset-audit.md) 提供 `be audit check PROJECT REGION/VENDOR` 和 `be audit stage PROJECT REGION/VENDOR NEW_DIRECTORY`。项目图与 player 可选 `-AuditProfile region/vendor`。清单首行 BEAUDIT1、地区、渠道，后续原路径、替代路径，均以制表符分列、LF 结行。Wang 库使用 `create/read/path/variant`，读取失败关闭解析。原件不修改。
 - [Text Animation Component](../packages/text-animation/README.md) 使用 `Create`、`Register`、`SetText`、`SetPlain`、`Typewriter`、`Sample`、`Skip` 和 `Restart`。按绝对 tick 采样，结果在 glyphs 与 calls。扩展效果由宿主按 ID 消费，`Glyph.Offset(dx,dy)` 添加偏移。
@@ -1818,7 +1829,7 @@ pub fn LastError(s: Store) -> string
 
 ## 2026-12-23 默认渲染倍率和动画采样
 
-[RenderDensity](../src/render/RenderDensity.wang) 的 DefaultDensity() 为 2，DefaultPercent() 为 200。ValidDensity 在乘法之前限制倍率和目标尺寸。ScaleRatio 分离窗口逻辑点、场景像素和背板像素。软件入口显式指定的预设和比例保留原意。参见 [2× 验收](../openspec/changes/engine-default-density/evidence.md)。
+[RenderDensity](../src/render/RenderDensity.wang) 的 DefaultDensity() 为 2，DefaultPercent() 为 200。ValidDensity 在乘法之前限制倍率和目标尺寸。ScaleRatio 分离窗口逻辑点、场景像素和背板像素。软件入口显式指定的预设和比例保留原意。参见 2× 验收。
 
 [Timeline](../src/animation/Timeline.wang) 的 TimelineSample(tl, st, out) 现在使用 TimelineBufferNew(capacity) 创建的缓冲。旧调用应把裸列表改为这个缓冲，并读取 out.values 的有效前缀。TimelineEventList 返回独立快照。只读事件使用 TimelineEventCount 和 TimelineEventAt。TimelineSeek 清除事件窗口、循环计数和不足 1 ms 的余量。[Animator](../src/animation/Animator.wang) 的 AnimatorPose 返回独立姿态快照，实时遍历可以读取当前 pose 的有效前缀。新增 Vec3.NormalizeInto(x,y,z) 只在向量可归一化时就地更新。
 

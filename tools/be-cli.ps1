@@ -90,7 +90,7 @@ switch ($cmd) {
         Write-Output "pwsh=$($PSVersionTable.PSVersion.ToString())"
         try { Write-Output "wang=True ($(Get-Wang))" }
         catch { Write-Output "wang=False ($_)" }
-        foreach ($tool in 'java','adb','xcodebuild','xcodegen','wix','openspec') {
+        foreach ($tool in 'java','adb','xcodebuild','xcodegen','wix') {
             "$tool=$((Get-Command $tool -ErrorAction SilentlyContinue | Select-Object -First 1).Source)"
         }
     }

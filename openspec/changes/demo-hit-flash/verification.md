@@ -1,4 +1,0 @@
-## Windows verification
-- build/impact-1797162114154: 23/23 on both Wang backends in the ordinary game, 30/30 on each in Arcade. Both Windows EXE/MSI builds, WGL first kill and fade passed. tools/test-stage-damage-prefab.ps1: legacy and seven presets, 71 rejection cases. packages/damage-motion: 5/5 per backend. No Apple or mini-game host run claimed.
-- tools/test-damage-game.ps1 -TweenMatrix: build/preview/d90feb170d9a4a7987c3c1d7d59ef446/native; -BattleMatrix: build/preview/81a56b8961e04fc09aa067bc453aabad/native. Seven distinct GPU tracks per controlled scene, with expiry. These are instrumented temporary adapters, not production encounters.
-- tools/test-hit-flash.ps1: build/preview/753351a51794446a80f9bcc5ec49ea9d/native, three silhouettes plus control, pause, recovery, death and reset. Expiry analysis excludes the known area of a spawned gem. tools/test-sprites.ps1 rebuilt and verified both atlases. tools/test-mini-game.ps1 passed export and rejection cases.

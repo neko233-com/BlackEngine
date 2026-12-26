@@ -146,7 +146,7 @@ Ctrl 可以在拖动中按下或松开，最后一次释放鼠标时的状态决
 
 与 [Unity 7 的对象停用操作](https://docs.unity.com/en-us/engine/7000.0/manual/working-with-gameobjects/gameobject-fundamentals/deactivating-game-objects) 对应的是上述编辑行为。源文件 `assets/main.scene` 中只有可选的 `"active":false` 或 `true`，省略默认启用；不要写派生值 `activeInHierarchy`。停用的几何不进入 Scene 拾取、Game 槽位预览或打包网格，保存后重新构建或发布资源才改变对应玩家的内容。这不是运行时 SetActive API，也不会停止自定义代码。
 
-停用节点仍保留 GLB 引用，需要合法资源。重新启用超出网格预算时不改写场景或历史。全部网格停用可保存草稿，但不能构建空场景。内置对象菜单按可用高度显示更多行，搜索和翻页仍可用；业务工具栏下拉保留原虚拟列表。见[打包与实机记录](../openspec/changes/scene-active-state/verification.md)。
+停用节点仍保留 GLB 引用，需要合法资源。重新启用超出网格预算时不改写场景或历史。全部网格停用可保存草稿，但不能构建空场景。内置对象菜单按可用高度显示更多行，搜索和翻页仍可用；业务工具栏下拉保留原虚拟列表。
 
 ## 层级与对象
 
@@ -160,7 +160,7 @@ Ctrl 可以在拖动中按下或松开，最后一次释放鼠标时的状态决
 
 父子同时选中只编组一次。若顶层所选分支跨父级、跨角色槽、带自转或组合变换超限，命令会拒绝，原场景不变。选中空父级会描边可见的子网格，Inspector 只编辑父级；按 Q 时橙色十字标示原点，不会挡住鼠标拾取。空节点和包含它的混合选区没有材质编辑框。
 
-`mesh:"empty"` 不写材质或网格索引，不占三角形预算，也不会单独创建角色槽。纯空物体场景可以编辑保存，但目前至少要有一个真实网格才能构建或发布。执行 `pwsh -NoProfile -File tests/empty_ui.ps1 -Players` 可验证编组、显隐、GPU 拾取、重开与四份包内场景；不自动安装。见[本机结果](../openspec/changes/scene-empty-transforms/verification.md)。
+`mesh:"empty"` 不写材质或网格索引，不占三角形预算，也不会单独创建角色槽。纯空物体场景可以编辑保存，但目前至少要有一个真实网格才能构建或发布。执行 `pwsh -NoProfile -File tests/empty_ui.ps1 -Players` 可验证编组、显隐、GPU 拾取、重开与四份包内场景；不自动安装。
 
 **父子关系（3D Scene）**：停止播放、清空层级搜索，单选一个对象，按住名称拖动。注意松开时的蓝色提示：
 
@@ -174,7 +174,7 @@ Ctrl 可以在拖动中按下或松开，最后一次释放鼠标时的状态决
 
 `assets/main.scene` 中可选的整数 `parent` 指向父级 ID，0 也是有效 ID；省略或 null 为根。父在前，后代必须连续，最多 32 条边。父级 X/Z 缩放须相等，双方 actor 相同且没有 spin（可渲染对象 ID 1 默认自转，空物体除外）。不能形成环、产生剪切或超出变换范围；无效换父不会降级成排序。构建时烘焙进 BE2，不代表运行时可以动态挂接。需要配套支持此字段的 BlackEngine 工具。
 
-运行 `pwsh -NoProfile -File tests/parent_ui.ps1 -Players` 验证原生窗口、保存重开，并对照手写世界坐标的参考场景核验四端打包。此命令不安装产物。[本机验证范围](../openspec/changes/scene-parent-transforms/verification.md)。
+运行 `pwsh -NoProfile -File tests/parent_ui.ps1 -Players` 验证原生窗口、保存重开，并对照手写世界坐标的参考场景核验四端打包。此命令不安装产物。
 
 **同级排序**：停止播放，切到 Scene，展开 Hierarchy 并清空搜索。从行的名称或图标按住左键，移过 4 像素后拖到蓝线再松开。多选时从组内任意一行起拖，按原列表顺序一起移动，不改变活动对象；没有拖动的单击会改为单选。停在可见列表上下边缘可自动滚动。Esc、失去捕获或在列表以外松开都不会改写文档。左侧显隐和锁定栏不启动排序。
 
@@ -196,7 +196,7 @@ Ctrl 可以在拖动中按下或松开，最后一次释放鼠标时的状态决
 
 所有副本分配新 ID、更新内部分支引用，根名称按同级去重，后代保留原名。剪切保留 ID，成功粘贴前不删除；Esc、另一份复制或场景变更会取消待移动。禁止将分支剪切至自身或后代，不合规的父级不会触发普通粘贴。每次结构变更只需一次 Ctrl+Z / Ctrl+Y，Ctrl+S 才写盘。文本字段优先接收文本命令。
 
-运行 `pwsh -NoProfile -File tests/branch_ui.ps1 -Players` 检查原生快捷键、菜单、撤销、GPU 拾取和四端场景。[本机复验记录](../openspec/changes/hierarchy-branch-clipboard/verification.md)。
+运行 `pwsh -NoProfile -File tests/branch_ui.ps1 -Players` 检查原生快捷键、菜单、撤销、GPU 拾取和四端场景。
 
 验证命令（串行运行，不操作用户工程）：
 
@@ -205,7 +205,7 @@ pwsh -NoProfile -File tests/row_edit_ui.ps1 -Players
 pwsh -NoProfile -File tests/row_edit_ui.ps1 -Sprites
 ```
 
-第一条验证 3D 原生窗口、插入线读回、菜单首尾、键盘操作、选择历史及保存重开，并从 Windows PE、Android APK、Web 构建与 iOS 源码 ZIP 核对 BE2。第二条只测 2D 编辑器，比较图集磁盘摘要及六帧 GPU 区域。两条都不安装软件。复验范围及实装证据见[本机验证记录](../openspec/changes/hierarchy-reorder-clipboard/verification.md)。
+第一条验证 3D 原生窗口、插入线读回、菜单首尾、键盘操作、选择历史及保存重开，并从 Windows PE、Android APK、Web 构建与 iOS 源码 ZIP 核对 BE2。第二条只测 2D 编辑器，比较图集磁盘摘要及六帧 GPU 区域。两条都不安装软件。
 
 **行内改名**：选中单个节点后按 F2，或右键 → Rename。名称在原行全选，直接输入中文或英文即可替换。Enter 或 Tab 应用，Esc 放弃，Ctrl+S 应用并保存。空名或超过 80 个字符时保留输入，避免误改下一行。改名后不再匹配当前搜索时，自动解除筛选显示该行。直接点 Inspector 名称框仍在右栏编辑。多选时不会把 F2 当作批量改名。
 

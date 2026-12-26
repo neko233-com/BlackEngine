@@ -61,7 +61,7 @@ try {
 } finally { $key.Dispose() }
 ```
 
-生产渠道需要受保护的稳定签名句柄。BE4 索引、上传顺序、灰度与回滚见 [整组更新](bundles.md)；[BPK2 线格式](../openspec/changes/asset-graph/design.md) 只扩展已签名目录。发布端对所有包按拓扑排序，分块去重，最后替换索引。默认版本须严格递增；加 `-SkipUnchanged` 可抑制目录未变的发布。
+生产渠道需要受保护的稳定签名句柄。BE4 索引、上传顺序、灰度与回滚见 [整组更新](bundles.md)；BPK2 线格式 只扩展已签名目录。发布端对所有包按拓扑排序，分块去重，最后替换索引。默认版本须严格递增；加 `-SkipUnchanged` 可抑制目录未变的发布。
 
 Android、Web 和导出的 iOS 工程通过构建参数 `-Bundle -UpdateUrl https://assets.example.org/game -PublicKey path/to/public.der` 启用。显式 `-AssetGroup` 固定所选 ID，省略时后续跟随签名默认组。Windows 由安装目录更新器选组，一个缓存目录绑定一个选择器，离线调用须带同样参数；不同来源或公钥也应独立缓存。显式组缺失、引用非法、签名错误、降级或同版本不同内容不得退回另一组。切换默认组需发布更高版本。
 

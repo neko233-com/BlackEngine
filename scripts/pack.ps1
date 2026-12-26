@@ -4,6 +4,7 @@
 param(
     [string]$Version = "",
     [switch]$Msi,
+    [switch]$Both,
     [switch]$WithDownloader,
     [switch]$WithModel,
     [switch]$Plan
@@ -21,6 +22,7 @@ if (-not $Version) {
 . "$PSScriptRoot/windows-release.ps1"
 $overrides=Get-BeWindowsAppOverrides $PSBoundParameters
 $release=Get-BeWindowsReleasePlan -Version $Version -Msi:$Msi @overrides
+if ($Both -and ($Msi -or $Plan)) {throw 'Use pack-release.ps1 -Plan to inspect both formats'}
 if ($Plan) { $release | ConvertTo-Json -Depth 5 -Compress; return }
 if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
     throw 'Windows x64 release tooling requires a Windows x64 host.'
@@ -31,7 +33,7 @@ $selection=Get-BeWindowsPayload $release $root
 $apps=@{WithDownloader=$release.withDownloader;WithModel=$release.withModel}
 if ($Version -cne $release.release) { throw "Version mismatch: expected $Version, got $($release.release)" }
 $payload=$selection.files
-if ($Msi) {
+if ($Msi -or $Both) {
     $candidate = Find-BeWixCompiler $root
     if (!$candidate) { throw 'BlackEngine Tools MSI requires WiX 5 or 7.' }
     $wixVersion = "$(Invoke-BeProcess $candidate @('--version') 30)"
@@ -56,33 +58,41 @@ try {
         throw 'Staged desktop and Windows plans differ'
     }
     Assert-BeDesktopTree (Get-BeDesktopPlan -Target $release.target -Profile Full @apps) $stage
-    $target=Join-Path $root $release.artifact
-    $leaf=Split-Path $target -Leaf
-    $archive=Join-Path $run.FullName $leaf
-    if ($Msi) {
-        Publish-BeWindowsMsi $release $payload $stage $archive $wix
-    } else {
-        [IO.Compression.ZipFile]::CreateFromDirectory($stage,$archive,[IO.Compression.CompressionLevel]::Optimal,$true)
-        $zip=[IO.Compression.ZipFile]::OpenRead($archive)
-        try {
-            if ($zip.Entries.Count -ne $payload.Count) { throw 'Unexpected portable file count' }
-            foreach ($rel in $payload) {
-                $entry=$zip.GetEntry("$pkgName/$rel")
-                if (!$entry) { throw "Missing portable file: $rel" }
-                $stream=$entry.Open()
-                try { $hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) }
-                finally { $stream.Dispose() }
-                if ($hash -ne (Get-FileHash -LiteralPath "$stage/$rel").Hash) { throw "Portable payload mismatch: $rel" }
-            }
-        } finally { $zip.Dispose() }
+    $formats=@($release)
+    if ($Both) { $formats+=Get-BeWindowsReleasePlan -Version $Version -Msi @overrides }
+    $sums=foreach ($format in $formats) {
+        $target=Join-Path $root $format.artifact
+        $leaf=Split-Path $target -Leaf
+        $archive=Join-Path $run.FullName $leaf
+        if ($format.installer) {
+            $null=Publish-BeWindowsMsi $format $payload $stage $archive $wix
+        } else {
+            [IO.Compression.ZipFile]::CreateFromDirectory($stage,$archive,[IO.Compression.CompressionLevel]::Optimal,$true)
+            $zip=[IO.Compression.ZipFile]::OpenRead($archive)
+            try {
+                if ($zip.Entries.Count -ne $payload.Count) { throw 'Unexpected portable file count' }
+                foreach ($rel in $payload) {
+                    $entry=$zip.GetEntry("$pkgName/$rel")
+                    if (!$entry) { throw "Missing portable file: $rel" }
+                    $stream=$entry.Open()
+                    try { $hash=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) }
+                    finally { $stream.Dispose() }
+                    if ($hash -ne (Get-FileHash -LiteralPath "$stage/$rel").Hash) { throw "Portable payload mismatch: $rel" }
+                }
+            } finally { $zip.Dispose() }
+        }
+        $sha=(Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
+        "$sha  $leaf"
     }
-    $sha=(Get-FileHash -LiteralPath $archive -Algorithm SHA256).Hash
     $sum=Join-Path $run.FullName 'SHA256SUMS.txt'
-    "$sha  $leaf" | Set-Content -LiteralPath $sum -Encoding ascii
-    [IO.File]::Move($archive,$target,$true)
+    $sums | Set-Content -LiteralPath $sum -Encoding ascii
+    foreach ($format in $formats) {
+        $target=Join-Path $root $format.artifact
+        [IO.File]::Move((Join-Path $run.FullName (Split-Path $target -Leaf)),$target,$true)
+        "  path   $target"
+    }
     [IO.File]::Move($sum,(Join-Path $root $release.checksum),$true)
-    "  path   $target"
-    "  sha    $sha"
+    $sums
 }
 finally {
     Pop-Location

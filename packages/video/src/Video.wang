@@ -1,12 +1,114 @@
 // Windows x64. One synchronous Media Foundation Source Reader per clip.
 // Keep operations on the opening thread. The caller owns the RGB target.
 import "../../../src/core/Image.wang" as image;
+import os;
 @Version("1")
 
 pub class Clip {
     reader:ptr; scratch:ptr; com:bool; mf:bool;
     width:int64; height:int64; stride:int64;
     pts_us:int64; serial:int64; ended:bool; error:string;
+    fn Dimensions(m:ptr)->bool{
+        let tmp=self.scratch;
+        let key=Guid("\{1652c33d-d6b2-4012-b834-72030849a37d\}");
+        let ok=Ptr.CallI32(Method(m,8),m,key,tmp)==0;
+        Ptr.Free(key);
+        if(!ok){return false;}
+        self.height=Ptr.LoadI32(tmp);self.width=Ptr.LoadI32(Ptr.Add(tmp,4));
+        if(self.width<1 || self.height<1 || self.width>8192 || self.height>8192 || self.width*self.height>8388608){return false;}
+        let stride=Guid("\{644b4e48-1e02-4516-b0eb-c01ca9d49ac6\}");
+        self.stride=0-self.width*4;
+        if(Ptr.CallI32(Method(m,7),m,stride,tmp)==0){self.stride=Ptr.LoadI32(tmp);}
+        Ptr.Free(stride);
+        return self.stride>=4*self.width || self.stride<=0-4*self.width;
+    }
+
+    fn Init(path:string)->string{
+        let start=Ptr.Resolve("mfplat.dll","MFStartup");
+        let create=Ptr.Resolve("mfreadwrite.dll","MFCreateSourceReaderFromURL");
+        if(Ptr.IsNull(start) || Ptr.IsNull(create)){return "Media Foundation unavailable";}
+        let hr=Ptr.CallI32(Ptr.Resolve("ole32.dll","CoInitializeEx"),0,0);
+        if(hr!=0 && hr!=1 && hr!= -2147417850){return "COM initialization failed";}
+        self.com=hr==0 || hr==1;
+        if(Ptr.CallI32(start,0x20070,0)!=0){return "MFStartup failed";}
+        self.mf=true;
+        let tmp=self.scratch;
+        if(Ptr.CallI32(Ptr.Resolve("mfplat.dll","MFCreateAttributes"),tmp,1)!=0){return "MF attributes unavailable";}
+        let a=Ptr.LoadPtr(tmp);
+        let key=Guid("\{fb394f3d-ccf1-42ee-bbb3-f9b845d5681d\}");
+        let configured=Ptr.CallI32(Method(a,21),a,key,1)==0;
+        Ptr.Free(key);
+        if(!configured){Drop(a);return "RGB conversion unavailable";}
+        let w=Wide(path);
+        let status=Ptr.CallI32(create,w,a,tmp);
+        Ptr.Free(w);Drop(a);
+        if(status!=0){return "Cannot open media "+ToString(status);}
+        self.reader=Ptr.LoadPtr(tmp);
+        if(Ptr.CallI32(Ptr.Resolve("mfplat.dll","MFCreateMediaType"),tmp)!=0){return "Cannot create media type";}
+        let requested=Ptr.LoadPtr(tmp);
+        let selected=SelectRgb(self.reader,requested);
+        Drop(requested);
+        if(!selected){return "Video stream or RGB32 decoder unavailable";}
+        if(Ptr.CallI32(Method(self.reader,6),self.reader,0xfffffffc,tmp)!=0){return "Cannot read video format";}
+        let actual=Ptr.LoadPtr(tmp);
+        let supported=Dimensions(self,actual);
+        Drop(actual);
+        if(!supported){return "Unsupported dimensions or stride";}
+        return "";
+    }
+
+    pub fn Close(){
+        Drop(self.reader);self.reader=Ptr.Null();
+        if(self.mf){Ptr.CallI32(Ptr.Resolve("mfplat.dll","MFShutdown"));self.mf=false;}
+        if(self.com){Ptr.CallVoid(Ptr.Resolve("ole32.dll","CoUninitialize"));self.com=false;}
+        if(!Ptr.IsNull(self.scratch)){Ptr.Free(self.scratch);self.scratch=Ptr.Null();}
+    }
+
+    pub fn Read(dst:image.Image)->int32{
+        if(Ptr.IsNull(self.reader)){return -1;}
+        if(self.ended){return 0;}
+        if(dst.w!=self.width || dst.h!=self.height || dst.rgb.Len()<3*self.width*self.height){
+            self.error="Image dimensions do not match";return -1;
+        }
+        self.error="";
+        let p=self.scratch;
+        let flags=Ptr.Add(p,8);let time=Ptr.Add(p,16);let out=Ptr.Add(p,24);
+        var i:int32=0;
+        while(i<64){
+            Ptr.StoreI64(out,0);
+            let hr=Ptr.CallI32(Method(self.reader,9),self.reader,0xfffffffc,0,p,flags,time,out);
+            let sample=Ptr.LoadPtr(out);
+            let f=Ptr.LoadI32(flags);
+            if(hr!=0 || f%2==1 || f/32%2==1 || f/16%2==1){
+                Drop(sample);self.error="Video read error or format changed "+ToString(hr);Close(self);return -1;
+            }
+            if(f/2%2==1){Drop(sample);self.ended=true;return 0;}
+            if(!Ptr.IsNull(sample)){
+                let stamp=Ptr.LoadI64(time);
+                let rc=Ptr.CallI32(Method(sample,41),sample,out);
+                Drop(sample);
+                if(rc!=0){self.error="Video sample unavailable";return -1;}
+                let buffer=Ptr.LoadPtr(out);
+                let ok=Transfer(self,buffer,dst);
+                Drop(buffer);
+                if(!ok){self.error="Video buffer truncated or unavailable";return -1;}
+                self.pts_us=stamp/10;self.serial+=1;
+                return 1;
+            }
+            i+=1;
+        }
+        self.error="No video sample in 64 reads";return -1;
+    }
+
+    pub fn Seek(us:int64)->bool{
+        if(Ptr.IsNull(self.reader) || us<0 || us>922337203685477580){return false;}
+        let p=self.scratch;
+        Ptr.StoreI64(p,0);Ptr.StoreI64(Ptr.Add(p,8),0);
+        let position=Ptr.Add(p,16);
+        Ptr.StoreI64(position,20);Ptr.StoreI64(Ptr.Add(position,8),us*10);Ptr.StoreI64(Ptr.Add(position,16),0);
+        if(Ptr.CallI32(Method(self.reader,8),self.reader,p,position)!=0){self.error="Seek failed";return false;}
+        self.error="";self.ended=false;return true;
+    }
 }
 fn Method(p:ptr,slot:int64)->ptr{return Ptr.LoadPtr(Ptr.Add(Ptr.LoadPtr(p),slot*8));}
 fn Drop(p:ptr){if(!Ptr.IsNull(p)){Ptr.CallI32(Method(p,2),p);}}
@@ -35,59 +137,9 @@ fn SelectRgb(r:ptr,m:ptr)->bool{
         Ptr.CallI32(Method(r,4),r,0xfffffffc,1)==0 &&
         Ptr.CallI32(Method(r,7),r,0xfffffffc,0,m)==0;
 }
-fn Dimensions(c:Clip,m:ptr)->bool{
-    let tmp=c.scratch;
-    let key=Guid("\{1652c33d-d6b2-4012-b834-72030849a37d\}");
-    let ok=Ptr.CallI32(Method(m,8),m,key,tmp)==0;
-    Ptr.Free(key);
-    if(!ok){return false;}
-    c.height=Ptr.LoadI32(tmp);c.width=Ptr.LoadI32(Ptr.Add(tmp,4));
-    if(c.width<1 || c.height<1 || c.width>8192 || c.height>8192 || c.width*c.height>8388608){return false;}
-    let stride=Guid("\{644b4e48-1e02-4516-b0eb-c01ca9d49ac6\}");
-    c.stride=0-c.width*4;
-    if(Ptr.CallI32(Method(m,7),m,stride,tmp)==0){c.stride=Ptr.LoadI32(tmp);}
-    Ptr.Free(stride);
-    return c.stride>=4*c.width || c.stride<=0-4*c.width;
-}
-fn Init(c:Clip,path:string)->string{
-    let start=Ptr.Resolve("mfplat.dll","MFStartup");
-    let create=Ptr.Resolve("mfreadwrite.dll","MFCreateSourceReaderFromURL");
-    if(Ptr.IsNull(start) || Ptr.IsNull(create)){return "Media Foundation unavailable";}
-    let hr=Ptr.CallI32(Ptr.Resolve("ole32.dll","CoInitializeEx"),0,0);
-    if(hr!=0 && hr!=1 && hr!= -2147417850){return "COM initialization failed";}
-    c.com=hr==0 || hr==1;
-    if(Ptr.CallI32(start,0x20070,0)!=0){return "MFStartup failed";}
-    c.mf=true;
-    let tmp=c.scratch;
-    if(Ptr.CallI32(Ptr.Resolve("mfplat.dll","MFCreateAttributes"),tmp,1)!=0){return "MF attributes unavailable";}
-    let a=Ptr.LoadPtr(tmp);
-    let key=Guid("\{fb394f3d-ccf1-42ee-bbb3-f9b845d5681d\}");
-    let configured=Ptr.CallI32(Method(a,21),a,key,1)==0;
-    Ptr.Free(key);
-    if(!configured){Drop(a);return "RGB conversion unavailable";}
-    let w=Wide(path);
-    let status=Ptr.CallI32(create,w,a,tmp);
-    Ptr.Free(w);Drop(a);
-    if(status!=0){return "Cannot open local media "+ToString(status);}
-    c.reader=Ptr.LoadPtr(tmp);
-    if(Ptr.CallI32(Ptr.Resolve("mfplat.dll","MFCreateMediaType"),tmp)!=0){return "Cannot create media type";}
-    let requested=Ptr.LoadPtr(tmp);
-    let selected=SelectRgb(c.reader,requested);
-    Drop(requested);
-    if(!selected){return "Video stream or RGB32 decoder unavailable";}
-    if(Ptr.CallI32(Method(c.reader,6),c.reader,0xfffffffc,tmp)!=0){return "Cannot read video format";}
-    let actual=Ptr.LoadPtr(tmp);
-    let supported=Dimensions(c,actual);
-    Drop(actual);
-    if(!supported){return "Unsupported dimensions or stride";}
-    return "";
-}
-pub fn Close(c:Clip){
-    Drop(c.reader);c.reader=Ptr.Null();
-    if(c.mf){Ptr.CallI32(Ptr.Resolve("mfplat.dll","MFShutdown"));c.mf=false;}
-    if(c.com){Ptr.CallVoid(Ptr.Resolve("ole32.dll","CoUninitialize"));c.com=false;}
-    if(!Ptr.IsNull(c.scratch)){Ptr.Free(c.scratch);c.scratch=Ptr.Null();}
-}
+fn Dimensions(c:Clip,m:ptr)->bool{return c.Dimensions(m);}
+fn Init(c:Clip,path:string)->string{return c.Init(path);}
+pub fn Close(c:Clip){c.Close();}
 pub fn Local(path:string)->bool{
     if(path=="" || path.Len()>240 || path.Contains(":") || path.Contains("\\") || path.StartsWith("/") || path.Contains("//") ||
         path.Contains("..") || path.Contains("?") || path.Contains("#") || path.Contains("%")){return false;}
@@ -100,15 +152,30 @@ pub fn Local(path:string)->bool{
     let name=path.ToLower();
     return name.EndsWith(".mp4") || name.EndsWith(".mov") || name.EndsWith(".m4v") || name.EndsWith(".wmv");
 }
-pub fn Open(path:string)->Clip{
+// Network access is an explicit operation. Local players never reinterpret
+// a path as a URL. Avoid accepting embedded credentials or shell-style paths.
+pub fn Remote(url:string)->bool{
+    if(url.Len()>2048 || (!url.StartsWith("https://") && !url.StartsWith("http://")) ||
+       url.Contains("@") || url.Contains("#") || url.Contains("\\") || url.Contains("?")){return false;}
+    let parts=url.Split("/");
+    if(parts.Len()<4 || parts.Get(2)=="" || !url.ToLower().EndsWith(".mp4")){return false;}
+    let b=url.AsBytes();
+    for i in 0..b.Len(){if(b[i]<=32 || b[i]==127){return false;}}
+    return true;
+}
+fn Start(path:string,network:bool)->Clip{
     let c=new Clip{reader:Ptr.Null(),scratch:Ptr.Null(),com:false,mf:false,width:0,height:0,stride:0,
         pts_us:0,serial:0,ended:false,error:""};
-    if(!Local(path)){c.error="Expected relative local video file";return c;}
+    if(network && !Remote(path)){c.error="Expected public HTTP(S) MP4 URL";return c;}
+    if(!network && !Local(path)){c.error="Expected relative local video file";return c;}
+    if(os.platform()!="windows"){c.error="Media Foundation requires Windows";return c;}
     c.scratch=Ptr.Alloc(64);
     c.error=Init(c,path);
     if(c.error!=""){Close(c);}
     return c;
 }
+pub fn Open(path:string)->Clip{return Start(path,false);}
+pub fn OpenUrl(url:string)->Clip{return Start(url,true);}
 fn Transfer(c:Clip,b:ptr,dst:image.Image)->bool{
     let p=c.scratch;
     if(Ptr.CallI32(Method(b,3),b,p,0,Ptr.Add(p,8))!=0){return false;}
@@ -135,90 +202,56 @@ fn Transfer(c:Clip,b:ptr,dst:image.Image)->bool{
     return Ptr.CallI32(Method(b,4),b)==0 && ok;
 }
 // 1 new frame, 0 end, -1 error. For a size mismatch the stream is not advanced.
-pub fn Read(c:Clip,dst:image.Image)->int32{
-    if(Ptr.IsNull(c.reader)){return -1;}
-    if(c.ended){return 0;}
-    if(dst.w!=c.width || dst.h!=c.height || dst.rgb.Len()<3*c.width*c.height){
-        c.error="Image dimensions do not match";return -1;
-    }
-    c.error="";
-    let p=c.scratch;
-    let flags=Ptr.Add(p,8);let time=Ptr.Add(p,16);let out=Ptr.Add(p,24);
-    var i:int32=0;
-    while(i<64){
-        Ptr.StoreI64(out,0);
-        let hr=Ptr.CallI32(Method(c.reader,9),c.reader,0xfffffffc,0,p,flags,time,out);
-        let sample=Ptr.LoadPtr(out);
-        let f=Ptr.LoadI32(flags);
-        if(hr!=0 || f%2==1 || f/32%2==1 || f/16%2==1){
-            Drop(sample);c.error="Video read error or format changed "+ToString(hr);Close(c);return -1;
-        }
-        if(f/2%2==1){Drop(sample);c.ended=true;return 0;}
-        if(!Ptr.IsNull(sample)){
-            let stamp=Ptr.LoadI64(time);
-            let rc=Ptr.CallI32(Method(sample,41),sample,out);
-            Drop(sample);
-            if(rc!=0){c.error="Video sample unavailable";return -1;}
-            let buffer=Ptr.LoadPtr(out);
-            let ok=Transfer(c,buffer,dst);
-            Drop(buffer);
-            if(!ok){c.error="Video buffer truncated or unavailable";return -1;}
-            c.pts_us=stamp/10;c.serial+=1;
-            return 1;
-        }
-        i+=1;
-    }
-    c.error="No video sample in 64 reads";return -1;
-}
-pub fn Seek(c:Clip,us:int64)->bool{
-    if(Ptr.IsNull(c.reader) || us<0 || us>922337203685477580){return false;}
-    let p=c.scratch;
-    Ptr.StoreI64(p,0);Ptr.StoreI64(Ptr.Add(p,8),0);
-    let position=Ptr.Add(p,16);
-    Ptr.StoreI64(position,20);Ptr.StoreI64(Ptr.Add(position,8),us*10);Ptr.StoreI64(Ptr.Add(position,16),0);
-    if(Ptr.CallI32(Method(c.reader,8),c.reader,p,position)!=0){c.error="Seek failed";return false;}
-    c.error="";c.ended=false;return true;
-}
+pub fn Read(c:Clip,dst:image.Image)->int32{return c.Read(dst);}
+pub fn Seek(c:Clip,us:int64)->bool{return c.Seek(us);}
 
 // Fixed storage and caller-supplied elapsed microseconds. Present the newest
 // due sample, hold the first future sample, bound catch-up per UI update.
 pub class Player {
     clip:Clip; front:image.Image; back:image.Image;
+    first:Rc<image.Image>;second:Rc<image.Image>;
     paused:bool; ready:bool; waiting:bool; finished:bool;
     origin:int64; elapsed:int64; position:int64; serial:int64;
+    pub fn Restart()->bool{
+        if(!Seek(self.clip,0)){return false;}
+        self.ready=false;self.waiting=false;self.finished=false;self.elapsed=0;self.position=0;
+        return true;
+    }
+
+    pub fn Advance(dt_us:int64)->bool{
+        if(Ptr.IsNull(self.clip.reader) || dt_us<0 || dt_us>9223372036854775807-self.elapsed){return false;}
+        if(self.paused || self.finished){return true;}
+        self.elapsed+=dt_us;
+        var i:int32=0;
+        while(i<4){
+            if(!self.waiting){
+                let status=Read(self.clip,self.back);
+                if(status<0){return false;}
+                if(status==0){self.finished=true;return true;}
+                self.waiting=true;
+                if(!self.ready){self.origin=self.clip.pts_us;}
+            }
+            let due=self.clip.pts_us-self.origin;
+            if(due>self.elapsed){return true;}
+            if(self.serial%2==0){self.front=self.second.Get();self.back=self.first.Get();}
+            else{self.front=self.first.Get();self.back=self.second.Get();}
+            self.ready=true;self.waiting=false;self.position=due;self.serial+=1;i+=1;
+        }
+        return true;
+    }
 }
-pub fn Player(path:string)->Player{
-    let c=Open(path);
+pub fn Player(path:string)->Player{return MakePlayer(path,false);}
+pub fn PlayerUrl(url:string)->Player{return MakePlayer(url,true);}
+fn MakePlayer(path:string,network:bool)->Player{
+    let c=Start(path,network);
     var w:int64=0;var h:int64=0;
     if(c.error==""){
         if(c.width*c.height>2073600){Close(c);c.error="Software player exceeds 1080p pixel budget";}
         else{w=c.width;h=c.height;}
     }
-    return new Player{clip:c,front:image.ImageNew(w,h),back:image.ImageNew(w,h),
+    let a=Rc.New(image.ImageNew(w,h));let b=Rc.New(image.ImageNew(w,h));
+    return new Player{clip:c,first:a.Clone(),second:b.Clone(),front:a.Get(),back:b.Get(),
         paused:false,ready:false,waiting:false,finished:false,origin:0,elapsed:0,position:0,serial:0};
 }
-pub fn Restart(p:Player)->bool{
-    if(!Seek(p.clip,0)){return false;}
-    p.ready=false;p.waiting=false;p.finished=false;p.elapsed=0;p.position=0;
-    return true;
-}
-pub fn Advance(p:Player,dt_us:int64)->bool{
-    if(Ptr.IsNull(p.clip.reader) || dt_us<0 || dt_us>9223372036854775807-p.elapsed){return false;}
-    if(p.paused || p.finished){return true;}
-    p.elapsed+=dt_us;
-    var i:int32=0;
-    while(i<4){
-        if(!p.waiting){
-            let status=Read(p.clip,p.back);
-            if(status<0){return false;}
-            if(status==0){p.finished=true;return true;}
-            p.waiting=true;
-            if(!p.ready){p.origin=p.clip.pts_us;}
-        }
-        let due=p.clip.pts_us-p.origin;
-        if(due>p.elapsed){return true;}
-        let temp=p.front;p.front=p.back;p.back=temp;
-        p.ready=true;p.waiting=false;p.position=due;p.serial+=1;i+=1;
-    }
-    return true;
-}
+pub fn Restart(p:Player)->bool{return p.Restart();}
+pub fn Advance(p:Player,dt_us:int64)->bool{return p.Advance(dt_us);}

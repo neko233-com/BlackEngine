@@ -1,0 +1,152 @@
+// Bounded GIF87a/89a playback. Time is supplied by the caller. Frames own
+// fully composited RGBA snapshots so rendering and seeking allocate nothing.
+import binary;
+@Version("1")
+
+pub class Clip {
+    ok:bool;error:string;width:int32;height:int32;duration:int64;loops:int64;
+    frames:List<bytes>;ends:List<int64>;
+    pub fn FrameAt(ms:int64)->int32{
+        if(!self.ok || ms<0){return -1;}
+        if(self.loops>0 && ms/self.duration>=self.loops){return self.frames.Len()-1;}
+        let t=ms%self.duration;
+        var lo:int32=0;var hi=self.ends.Len();
+        while(lo<hi){
+            let mid=(lo+hi)/2;
+            if(t<self.ends.Get(mid)){hi=mid;}else{lo=mid+1;}
+        }
+        return lo;
+    }
+    fn Fail(reason:string)->bool{self.frames.Clear();self.ends.Clear();self.error=reason;return false;}
+    fn Parse(raw:bytes,budget:int32)->bool{
+        let n=raw.Len();
+        if(n<14 || n>33554432 || binary.read_be(raw,0,4)!=0x47494638 ||
+            (raw[4]!=55 && raw[4]!=57) || raw[5]!=97){return self.Fail("Invalid GIF header");}
+        let w=binary.read_le(raw,6,2) as int32;let h=binary.read_le(raw,8,2) as int32;
+        if(w<1 || h<1 || w>2048 || h>2048 || w*h>budget){return self.Fail("GIF dimensions exceed budget");}
+        self.width=w;self.height=h;
+        var colors:int32=0;
+        if(raw[10]>=128){colors=Pow2(1+raw[10]%8);}
+        var p=13+3*colors;
+        let size=w*h*4;
+        var canvas=Bytes.New(size);
+        var delay:int64=100;var transparent:int32= -1;var disposal:int32=0;
+        let stream=Bytes.New(n);var blocks:int32=0;
+        while(p<n){
+            let kind=raw[p];p+=1;blocks+=1;
+            if(blocks>4096){return self.Fail("GIF block limit");}
+            if(kind==59){return self.frames.Len()>0 && p==n;}
+            if(kind==33 && p<n){
+                let ext=raw[p];p+=1;
+                if(ext==249){
+                    if(n-p<6 || raw[p]!=4 || raw[p+5]!=0){return self.Fail("Invalid GIF control");}
+                    disposal=raw[p+1]/4%8;
+                    if(disposal>3){return self.Fail("Unknown GIF disposal");}
+                    delay=binary.read_le(raw,p+2,2)*10;if(delay==0){delay=100;}
+                    transparent= -1;if(raw[p+1]%2==1){transparent=raw[p+4];}
+                    p+=6;continue;
+                }
+                if(ext==255 && n-p>=17 && raw[p]==11 && raw[p+12]==3 && raw[p+13]==1){
+                    let id=raw.Slice(p+1,p+12).AsString();
+                    if(id=="NETSCAPE2.0" || id=="ANIMEXTS1.0"){
+                        self.loops=binary.read_le(raw,p+14,2);
+                        if(self.loops>0){self.loops+=1;}
+                    }
+                }
+                while(p<n && raw[p]>0){p+=1+raw[p];}
+                p+=1;continue;
+            }
+            if(kind!=44 || n-p<10 || self.frames.Len()>=256 || size*(self.frames.Len() as int64+1)>67108864){
+                return self.Fail("Invalid GIF frame or animation exceeds 64 MiB");
+            }
+            let x=binary.read_le(raw,p,2) as int32;let y=binary.read_le(raw,p+2,2) as int32;
+            let fw=binary.read_le(raw,p+4,2) as int32;let fh=binary.read_le(raw,p+6,2) as int32;
+            if(fw==0 || fh==0 || x+fw>w || y+fh>h){return self.Fail("GIF frame outside canvas");}
+            let flags=raw[p+8];p+=9;
+            var table:int32=13;var count=colors;
+            if(flags>=128){table=p;count=Pow2(1+flags%8);p+=3*count;}
+            if(count==0 || p>=n){return self.Fail("Missing GIF palette");}
+            let bits=raw[p];p+=1;
+            var used:int32=0;
+            while(p<n && raw[p]!=0){
+                let length=raw[p];p+=1;
+                if(length>n-p || !binary.copy(stream,used,raw,p,length)){return self.Fail("Truncated GIF");}
+                used+=length;p+=length;
+            }
+            p+=1;
+            let indices=Lzw(stream,used,bits,fw*fh);
+            if(indices.Len()!=fw*fh){return self.Fail("Invalid GIF LZW data");}
+            let pixels=canvas.Slice(0,size);
+            let interlaced=flags/64%2==1;
+            let starts=[0,4,2,1];let steps=[8,8,4,2];
+            var row:int32=0;var pass:int32=0;
+            for i in 0..fh{
+                for col in 0..fw{
+                    let color=indices[i*fw+col];
+                    if(color==transparent){continue;}
+                    if(color>=count){return self.Fail("GIF index outside palette");}
+                    let a=table+3*color;let b=((y+row)*w+x+col)*4;
+                    pixels[b]=raw[a];pixels[b+1]=raw[a+1];pixels[b+2]=raw[a+2];pixels[b+3]=255;
+                }
+                if(interlaced){
+                    row+=steps.Get(pass) as int32;
+                    while(row>=fh && pass<3){pass+=1;row=starts.Get(pass) as int32;}
+                }else{row+=1;}
+            }
+            self.frames.Push(pixels);self.duration+=delay;self.ends.Push(self.duration);
+            if(disposal!=3){
+                canvas=pixels.Slice(0,size);
+                if(disposal==2){
+                    let clear=Bytes.New(fw*4);
+                    for line in 0..fh{binary.copy(canvas,((y+line)*w+x)*4,clear,0,fw*4);}
+                }
+            }
+            delay=100;disposal=0;transparent= -1;
+        }
+        return self.Fail("Missing GIF trailer");
+    }
+}
+fn Pow2(bits:int32)->int32{
+    var n:int32=1;for i in 0..bits{n*=2;}return n;
+}
+fn Lzw(data:bytes,length:int32,bits:int32,total:int32)->bytes{
+    if(bits<2 || bits>8){return Bytes.New(0);}
+    let out=Bytes.New(total);let stack=Bytes.New(4097);
+    let parent=Bytes.New(8192);let suffix=Bytes.New(4096);
+    let clear=Pow2(bits);let stop=clear+1;
+    var next=stop+1;var width=bits+1;var limit=clear*2;
+    var prev:int32= -1;var first:int32=0;
+    var pos:int32=0;var dst:int32=0;var pending:int32=0;var value:int32=0;
+    while(true){
+        while(pending<width){
+            if(pos>=length){return Bytes.New(0);}
+            value+=data[pos]*Pow2(pending);pending+=8;pos+=1;
+        }
+        let code=value%limit;value/=limit;pending-=width;
+        if(code==clear){next=stop+1;width=bits+1;limit=clear*2;prev= -1;continue;}
+        if(code==stop){if(dst==total){return out;}return Bytes.New(0);}
+        if(code>next || (prev<0 && code>=clear)){return Bytes.New(0);}
+        var id=code;var used:int32=0;
+        if(id==next){stack[used]=first;used+=1;id=prev;}
+        while(id>=clear){
+            if(id>=next || used>=4096){return Bytes.New(0);}
+            stack[used]=suffix[id];used+=1;
+            id=parent[2*id]+256*parent[2*id+1];
+        }
+        first=id;stack[used]=first;used+=1;
+        if(used>total-dst){return Bytes.New(0);}
+        while(used>0){used-=1;out[dst]=stack[used];dst+=1;}
+        if(prev>=0 && next<4096){
+            parent[next*2]=prev%256;parent[next*2+1]=prev/256;suffix[next]=first;
+            next+=1;if(next==limit && width<12){width+=1;limit*=2;}
+        }
+        prev=code;
+    }
+    return Bytes.New(0);
+}
+pub fn Decode(raw:bytes,budget:int32)->Clip{
+    let c=new Clip{ok:false,error:"Invalid GIF",width:0,height:0,duration:0,loops:1,frames:List.New(),ends:List.New()};
+    c.ok=c.Parse(raw,budget);
+    if(c.ok){c.error="";}
+    return c;
+}

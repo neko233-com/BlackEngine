@@ -1,0 +1,92 @@
+// Caller-owned desktop cursors. Apply only while the pointer is in the
+// intended client region. Never change system-wide cursor settings.
+import os;
+import "../core/PngDecode.wang" as png;
+@Version("1")
+fn User(name:string)->ptr{return Ptr.Resolve("user32.dll",name);}
+fn Gdi(name:string)->ptr{return Ptr.Resolve("gdi32.dll",name);}
+fn Obj(name:string)->ptr{return Ptr.Resolve("/usr/lib/libobjc.A.dylib",name);}
+fn Named(key:string,name:string)->ptr{
+    let c=Ptr.ToCstr(name);let result=Ptr.CallPtr(Obj(key),c);Ptr.Free(c);return result;
+}
+fn Class(name:string)->ptr{return Named("objc_getClass",name);}
+fn Sel(name:string)->ptr{return Named("sel_registerName",name);}
+pub fn Valid(w:int64,h:int64,x:int64,y:int64)->bool{
+    return w>=1 && h>=1 && w<=128 && h<=128 && x>=0 && y>=0 && x<w && y<h;
+}
+fn Windows(p:png.Image,x:int64,y:int64)->ptr{
+    let w=p.width;let h=p.height;
+    let info=Ptr.Alloc(64);let bits=Ptr.Add(info,48);
+    for i in 0..8{Ptr.StoreI64(Ptr.Add(info,i*8),0);}
+    Ptr.StoreI32(info,40);Ptr.StoreI32(Ptr.Add(info,4),w);Ptr.StoreI32(Ptr.Add(info,8),0-h);
+    Ptr.StoreI32(Ptr.Add(info,12),2097153);
+    let bitmap=Ptr.CallPtr(Gdi("CreateDIBSection"),0,info,0,bits,0,0);
+    var result=Ptr.Null();
+    if(!Ptr.IsNull(bitmap)){
+        let data=Ptr.LoadPtr(bits);
+        for i in 0..(w*h){
+            let a=p.data[i*4+3] as int64;
+            let r=p.data[i*4]*a/255;let g=p.data[i*4+1]*a/255;let b=p.data[i*4+2]*a/255;
+            Ptr.StoreI32(Ptr.Add(data,i*4),a*16777216+r*65536+g*256+b);
+        }
+        let mask=Ptr.CallPtr(Gdi("CreateBitmap"),w,h,1,1,0);
+        if(!Ptr.IsNull(mask)){
+            Ptr.StoreI32(info,0);Ptr.StoreI32(Ptr.Add(info,4),x);Ptr.StoreI32(Ptr.Add(info,8),y);
+            Ptr.StorePtr(Ptr.Add(info,16),mask);Ptr.StorePtr(Ptr.Add(info,24),bitmap);
+            result=Ptr.CallPtr(User("CreateIconIndirect"),info);Ptr.CallI32(Gdi("DeleteObject"),mask);
+        }
+        Ptr.CallI32(Gdi("DeleteObject"),bitmap);
+    }
+    Ptr.Free(info);return result;
+}
+fn Apple(raw:bytes,x:int64,y:int64)->ptr{
+    let msg=Obj("objc_msgSend");
+    let bytesPtr=Ptr.Alloc(raw.Len()+4);
+    for i in 0..raw.Len(){Ptr.StoreI32(Ptr.Add(bytesPtr,i),raw[i]);}
+    let data=Ptr.CallPtr(msg,Class("NSData"),Sel("dataWithBytes:length:"),bytesPtr,raw.Len());Ptr.Free(bytesPtr);
+    let image=Ptr.CallPtr(msg,Ptr.CallPtr(msg,Class("NSImage"),Sel("alloc")),Sel("initWithData:"),data);
+    if(Ptr.IsNull(image)){return Ptr.Null();}
+    let cursor=Ptr.CallPtr(msg,Ptr.CallPtr(msg,Class("NSCursor"),Sel("alloc")),Sel("initWithImage:hotSpot:"),image,x as float64,y as float64);
+    Ptr.CallVoid(msg,image,Sel("release"));return cursor;
+}
+pub class Cursor {
+    handle:ptr;prior:ptr;active:bool;error:string;
+    pub fn Apply()->bool{
+        if(Ptr.IsNull(self.handle)){return false;}
+        if(os.platform()=="macos"){
+            let msg=Obj("objc_msgSend");
+            if(!self.active){self.prior=Ptr.CallPtr(msg,Ptr.CallPtr(msg,Class("NSCursor"),Sel("currentCursor")),Sel("retain"));}
+            Ptr.CallVoid(msg,self.handle,Sel("set"));
+        }else{
+            let old=Ptr.CallPtr(User("SetCursor"),self.handle);
+            if(!self.active){self.prior=old;}
+        }
+        self.active=true;return true;
+    }
+    pub fn Restore(){
+        if(!self.active){return;}
+        if(os.platform()=="macos"){
+            let msg=Obj("objc_msgSend");
+            if(Ptr.CallPtr(msg,Class("NSCursor"),Sel("currentCursor"))==self.handle){Ptr.CallVoid(msg,self.prior,Sel("set"));}
+            Ptr.CallVoid(msg,self.prior,Sel("release"));
+        }else if(Ptr.CallPtr(User("GetCursor"))==self.handle){Ptr.CallPtr(User("SetCursor"),self.prior);}
+        self.prior=Ptr.Null();self.active=false;
+    }
+    pub fn Close(){
+        self.Restore();
+        if(Ptr.IsNull(self.handle)){return;}
+        if(os.platform()=="macos"){Ptr.CallVoid(Obj("objc_msgSend"),self.handle,Sel("release"));}
+        else{Ptr.CallI32(User("DestroyCursor"),self.handle);}
+        self.handle=Ptr.Null();
+    }
+}
+pub fn FromPng(raw:bytes,x:int64,y:int64)->Cursor{
+    let cursor=new Cursor{handle:Ptr.Null(),prior:Ptr.Null(),active:false,error:"Invalid PNG cursor or hotspot"};
+    if(raw.Len()>1048576){return cursor;}
+    let p=png.Decode(raw,16384);
+    if(!p.ok || !Valid(p.width,p.height,x,y)){return cursor;}
+    if(os.platform()=="windows"){cursor.handle=Windows(p,x,y);}
+    else if(os.platform()=="macos"){cursor.handle=Apple(raw,x,y);}
+    if(Ptr.IsNull(cursor.handle)){cursor.error="Native cursor unavailable";}else{cursor.error="";}
+    return cursor;
+}

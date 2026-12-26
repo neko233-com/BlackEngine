@@ -179,11 +179,16 @@ function writeMesh(out,offset,mesh,node){
     for(let i=0;i<count;i+=3){
       const ids=[i,i+1,i+2].map(j=>index?uint(index.read(j),Math.min(pos.count-1,2**(index.width*8)-2)):j);
       const vertices=ids.map(pos.read);
-      const flat=normal?null:face(...vertices);
+      let flat=normal?null:face(...vertices);
       for(let k=0;k<3;k++){
         const [x,y,z]=vertices[k].map((v,j)=>v*scale[j]);
         put(c*x+s*z+position[0]); put(y+position[1]); put(c*z-s*x+position[2]);
-        const [nx,ny,nz]=unit((flat??normal.read(ids[k])).map((v,j)=>v/scale[j]));
+        let sourceNormal=flat??normal.read(ids[k]);
+        if(Math.hypot(...sourceNormal)===0){
+          if(flat===null) flat=face(...vertices);
+          sourceNormal=flat;
+        }
+        const [nx,ny,nz]=unit(sourceNormal.map((v,j)=>v/scale[j]));
         put(c*nx+s*nz); put(ny); put(c*nz-s*nx);
         put(color); for(const v of position) put(v);
         put(code);

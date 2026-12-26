@@ -23,7 +23,7 @@ function Get-BeTextureFile([string]$Path) {
 function Get-BeTextureSources([string]$Path,[string]$Expected) {
     $source=Get-BeTextureFile $Path
     $files=[Collections.Generic.List[string]]::new()
-    if ($source.Extension -ne '.png') {
+    if ($source.Extension -notin '.png','.webp','.gif','.jpg','.jpeg','.bmp','.tga') {
         # Inspect the descriptor only to resolve project files. Do not send
         # project paths or metadata to the pixel decoder.
         $opts=[Text.Json.JsonDocumentOptions]::new()
@@ -50,7 +50,7 @@ function Get-BeTextureSources([string]$Path,[string]$Expected) {
                     if ($rel -cmatch '\Aguid:([0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15})\z') {
                         $rel=Resolve-GuidAsset $source.DirectoryName $Matches[1]
                     }
-                    if ($rel -notmatch '\.(json|png)\z' -or $rel.Length -gt 4089) { throw 'Expected relative PNG or palette JSON' }
+                    if ($rel -notmatch '\.(json|png|webp|gif|jpg|jpeg|bmp|tga)\z' -or $rel.Length -gt 4089) { throw 'Expected relative PNG, WebP or palette JSON' }
                     $file=$source.DirectoryName
                     foreach ($part in $rel.Split('/')) {
                         if ($part -cnotmatch '\A[\p{L}\p{N}_-][\p{L}\p{N}_. -]{0,254}\z' -or $part -match '[. ]\z' -or
@@ -70,7 +70,7 @@ function Get-BeTextureRecipe {
     'texture-wang/1'
     Get-BeSha256File (Get-Wang)
     foreach ($file in 'texture-source.ps1','asset-guid-map.ps1','../src/tools/CookTexture.wang','../src/tools/TextureCook.wang',
-        '../src/core/PngDecode.wang','../packages/asset-library/src/Gzip.wang') {
+        '../src/core/RasterDecode.wang','../src/core/Gif.wang','../src/core/PngPalette.wang','../packages/asset-library/src/Tga.wang','../src/core/WebP.wang','../src/core/PngDecode.wang','../packages/asset-library/src/Gzip.wang') {
         Get-BeSha256File "$PSScriptRoot/$file"
     }
 }
@@ -99,7 +99,9 @@ function Invoke-BeTextureCook([string[]]$Files,$Hashes) {
         # user path components, and repeated layers remain repeated.
         $modes=for ($i=0;$i -lt $Files.Count;$i++) {
             $file=Get-BeTextureFile $Files[$i]
-            $ext=if ($file.Extension -eq '.png') {'png'} else {'json'}
+            $ext=$file.Extension.TrimStart(".").ToLowerInvariant()
+            if ($ext -eq "jpeg") { $ext="jpg" }
+            if ($ext -notin "png","webp","gif","jpg","bmp","tga") { $ext="json" }
             $copy="$work/$i.$ext"
             [IO.File]::Copy($file.FullName,$copy)
             if ((Get-BeSha256File $copy) -cne $Hashes[$file.FullName]) { throw "Input changed before cook: $file" }

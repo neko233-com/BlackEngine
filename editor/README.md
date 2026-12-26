@@ -95,7 +95,6 @@ $game = & $editor --project $project --inspect game | ConvertFrom-Json
 
 ```powershell
 pwsh -NoProfile -File ./verify.ps1 -Live
-openspec validate --all --strict --no-interactive
 ```
 
 默认验证两套工程的 CLI、解释器和独立原生测试、窗口消息和 GPU 回读。可加 `-Id demo2d` 或 `-Id demo3d`。加 `-Tools` 测试、构建并实际运行原生游戏，`-Live` 还验证原生图预览。每次使用 `build/verify-<随机 ID>` 新建副本，测试不会编辑现有用户工程。测试驱动是真实 Wang 窗口，通过 PostMessageW 向测试窗口发送鼠标、键盘和系统关闭消息，读取实际 GPU backbuffer；PowerShell 只做编译、断言与 BMP 转 PNG。

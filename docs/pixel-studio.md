@@ -2,6 +2,8 @@
 
 Pure Wang editor-side RGBA sprite editor (`src/editor/PixelStudio.wang`). Built-in palettes, brush kernels and sample sprites live under `editor/pixel-assets/` and are **editor-only**: never packaged into runtime player builds and never written into a project `assets/` folder.
 
+Project authors can open Assets → Project Studio or run `be editor inspect PROJECT studio` to draw PNG and SVG icons or edit a composite Aseprite frame. The [project recipe API](agent-cli.md#在项目内绘制图标和地图) exports authored pixels separately from the built-in sample catalog.
+
 ## Model
 
 `PixelDocument` holds `w`, `h`, `frames: List<List<int64>>` (RGBA8, 4 bytes per pixel, top row first), `palette`, `frame_index`, `dirty`, `error`, plus bounded undo/redo frame snapshots (24 steps). Every mutating operation is a method on `PixelDocument` with a same-named free-function facade, so strict `--ownership` (single-owner, `E_BORROW_WRITE` / `E_BORROW_ESCAPE`) passes cleanly with no top-level mutable globals.
@@ -51,4 +53,4 @@ Gate: `pwsh -NoProfile -File ./tools/test-pixel-studio.ps1` on macOS (pwsh 7.7.1
 - Packaging boundary: wrapper rejects `build/pixel-studio-gate/project/assets` (`Refusing to write built-in editor-only pixel assets`), tool rejects with `editor-only assets cannot be written into a project assets/ path`.
 - Integrity: tampering one byte in `palette_fire.png` makes `validate` fail with `sha256 mismatch`.
 
-Unverified: Windows and Linux hosts; visual GUI integration into Editor panels (this lane ships the pure model, built-in asset bake and headless CLI only).
+This gate covers the core model and sample CLI. The project workflow has a separate gate in `editor/tools/test-project-studio.ps1` and a native UI probe in `editor/tests/ProjectStudioProbe.wang`.

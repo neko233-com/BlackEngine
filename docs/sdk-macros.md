@@ -76,7 +76,6 @@ let enabled = ok.Enabled;                  // List<string>
 ```powershell
 pwsh -NoProfile -Command ". ./scripts/guard.ps1; $w = Get-Wang; Invoke-BeProcess $w @('test','src/tools/SdkMacros.wang','--strict','-j','1') 180; Invoke-BeProcess $w @('test','src/tools/SdkMacros.wang','--strict','-j','1','--native') 240"
 pwsh -NoProfile -File ./tools/test-sdk-macros.ps1
-openspec validate sdk-macros-taptap --strict --no-interactive
 ```
 
 `tools/test-sdk-macros.ps1` 必须覆盖：未知/重复宏拒绝、掩码与规范串往返、平台兼容拒绝、禁用适配器不暂存/不编译/不打包、导出无凭据。真实平台 SDK 授权、登录回调、支付与 TapTap 真机行为均为**未验证**，需各平台账号与设备另行验收。

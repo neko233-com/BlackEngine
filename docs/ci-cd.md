@@ -11,7 +11,7 @@
 | `ci/test-ci.ps1` | 离线测试：dispatcher 计划/参数透传/dry-run/失败路径/报告字段/主机平台自适应 + BuildWorld 配置静态审计、24 项目离线 dry-run plan、`verify-buildworld.ps1 -StaticOnly`（203 项断言）。 |
 | `ci/buildworld/projects.json` | 24 个 BuildWorld 项目注册表：8 平台 × `dev`/`staging`/`prod`，每项声明 SCM 流水线路径与项目级 `DEPLOY_ENV`。 |
 | `ci/buildworld/pipelines/blackengine-common.pipeline.ts` | 公共门禁（gate/check/test/agent/kiri/visual/render/pack/shader-*/hot/smoke，Windows/Linux/macOS 通用）；`kiri` 为 opt-in 容器验证，不在 gate。 |
-| `ci/buildworld/pipelines/blackengine-windows.pipeline.ts` | Windows x64 Player：`windows-release` = MSI + 源包 + 引擎 zip。 |
+| `ci/buildworld/pipelines/blackengine-windows.pipeline.ts` | Windows x64 Player：`windows-release` = Player + 引擎 ZIP + MSI + 合并校验摘要。 |
 | `ci/buildworld/pipelines/blackengine-android.pipeline.ts` | Android：`android-release` = APK（可选 AAB）+ 引擎 zip。 |
 | `ci/buildworld/pipelines/blackengine-ios.pipeline.ts` | iOS：源包；设置 `APPLE_TEAM_ID` 时在 macOS arm64 追加 `tools/ios/archive.ps1` 签名归档。 |
 | `ci/buildworld/pipelines/blackengine-web.pipeline.ts` | Web（WebGPU）；`minigame` 阶段导出微信/抖音小游戏。 |

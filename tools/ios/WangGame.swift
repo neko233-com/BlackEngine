@@ -19,9 +19,13 @@ private final class WangGameState {
             designWidth = (cfg["width"] as? NSNumber)?.int64Value ?? 0
             designHeight = (cfg["height"] as? NSNumber)?.int64Value ?? 0
         }
+        guard wang_embed_abi_version() == UInt32(WANG_EMBED_ABI_VERSION) else { return nil }
         var config = WangConfig()
+        config.allow_ffi = 0
+        config.allow_native_pointer = 0
         config.single_thread = 1
-        guard let e = wang_embed_init(&config) else { return nil }
+        var created: OpaquePointer?
+        guard wang_embed_init(&config, &created) == Int32(WANG_OK.rawValue), let e = created else { return nil }
         engine = e
         let status: Int32 = bytes.withUnsafeBytes { buf in
             guard let base = buf.bindMemory(to: UInt8.self).baseAddress else { return Int32(WANG_ERR_NULL.rawValue) }

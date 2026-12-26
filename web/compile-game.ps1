@@ -7,7 +7,10 @@ param(
     [Parameter(Mandatory)][string]$Entry,
     [Parameter(Mandatory)][string]$Stage,
     [switch]$Sprites,
+    [switch]$ProjectGameplay,
     [switch]$MiniGame,
+    [ValidateRange(1,8192)][int]$Width=1920,
+    [ValidateRange(1,8192)][int]$Height=1080,
     [ValidatePattern('\A[0-9a-f]{64}\z')][string]$HotSchema
 )
 $ErrorActionPreference = 'Stop'
@@ -25,7 +28,90 @@ $work = Join-Path ([IO.Path]::GetTempPath()) ("be-game-wasm-" + [guid]::NewGuid(
 try {
     [void][IO.Directory]::CreateDirectory($work)
     $compileEntry = $entryItem.FullName
-    if ($MiniGame) {
+    $apiFile = 'PlayerGeometry.wang'
+    if (($ProjectGameplay -or $MiniGame) -and [IO.File]::Exists("$($entryItem.DirectoryName)/WebSession.wang")) {
+        $apiFile='WebSession.wang'
+    }
+    if ($ProjectGameplay) {
+        if ($MiniGame) { throw 'ProjectGameplay and MiniGame are separate entry modes' }
+        $projectSourceDir = $entryItem.DirectoryName
+        Copy-Item -LiteralPath "$root/src/game/GameProtocol.wang" -Destination "$projectSourceDir/WebGameProtocol.wang" -Force
+        $apiText = [IO.File]::ReadAllText($entryItem.FullName)
+        $versioned = $apiText -cmatch '(?m)^[ \t]*pub\s+fn\s+project_frame_api\s*\('
+        $idleSafe = $apiText -cmatch '(?m)^[ \t]*pub\s+fn\s+project_idle_cache_safe\s*\('
+        $frameBody = if ($versioned) {
+@'
+    var i: int32 = 0;
+    while (i < steps.Len()) {
+        let step = steps.Get(i);
+        api.project_frame(session, step.ticks, step.buttons);
+        i += 1;
+    }
+    if (steps.Len() == 0) { api.project_frame(session, 0, 0); }
+    let poses = protocol.ZeroPose();
+    i = 0;
+    while (i < 68) { poses.Set(i, api.project_frame_value(session, i)); i += 1; }
+'@
+        } else {
+@'
+    var i: int32 = 0;
+    var poses = protocol.ZeroPose();
+    while (i < steps.Len()) {
+        let step = steps.Get(i);
+        poses = api.project_frame(session, step.ticks, step.buttons);
+        i += 1;
+    }
+    if (steps.Len() == 0) { poses = api.project_frame(session, 0, 0); }
+'@
+        }
+        $spriteBody = ''
+        if ($Sprites -and $versioned) {
+            $spriteBody = @'
+    let batchLen = api.project_sprites(session, 1920, 1080);
+    var line = "BE-SPRITES/1 " + ToString(batchLen / 8);
+    i = 0;
+    while (i < batchLen) { line = line + " " + ToString(api.project_sprite_value(session, i)); i += 1; }
+    Io.Println(line);
+'@
+        } elseif ($Sprites) {
+            $spriteBody = @'
+    let batch = api.project_sprites(session, 1920, 1080);
+    var line = "BE-SPRITES/1 " + ToString(batch.Len() / 8);
+    i = 0;
+    while (i < batch.Len()) { line = line + " " + ToString(batch.Get(i)); i += 1; }
+    Io.Println(line);
+'@
+        }
+        $idleBody = if ($idleSafe) {
+@'
+    var idleSafe = "0";
+    if (api.project_idle_cache_safe(session)) { idleSafe = "1"; }
+    Io.Println("BE-IDLE-CACHE/1 " + idleSafe);
+'@
+        } else { '' }
+        $body = @"
+import "PlayerGeometry.wang" as api;
+import "WebGameProtocol.wang" as protocol;
+@Version("1")
+fn main() {
+    let input = protocol.ReadInput();
+    let added: List<protocol.GameStep> = [new protocol.GameStep { ticks: input.ticks, buttons: input.buttons }];
+    let steps = protocol.AppendFrameTape("be-game.tape", added);
+    let session = api.project_create();
+$frameBody
+    Io.Println(protocol.PoseLine(poses));
+$idleBody
+$spriteBody
+}
+"@
+        $body=$body.Replace('PlayerGeometry.wang',$apiFile).Replace('session, 1920, 1080',"session, $Width, $Height")
+        [IO.File]::WriteAllText("$projectSourceDir/WangWasmEntry.wang", $body)
+        Push-Location $projectSourceDir
+        try {
+            $log = & $Wang build 'WangWasmEntry.wang' '--target' 'wasm' '--mode' 'app' '-o' $work 2>&1
+            if ($LASTEXITCODE -ne 0) { throw "Wang project wasm build failed: $($log -join ' ')" }
+        } finally { Pop-Location }
+    } elseif ($MiniGame) {
         Copy-Item -LiteralPath "$root/src/game/GameProtocol.wang" -Destination "$Stage/protocol.wang" -Force
         $apiText = [IO.File]::ReadAllText($entryItem.FullName)
         $body = @'
@@ -53,6 +139,7 @@ fn main() {
     Io.Println(line);
 }
 '@
+        $body=$body.Replace('PlayerGeometry.wang',$apiFile).Replace('session, 1920, 1080',"session, $Width, $Height")
         [IO.File]::WriteAllText("$Stage/src/WangWasmEntry.wang", $body)
         Push-Location $Stage
         try {
@@ -99,6 +186,7 @@ fn main() {
         glueSha256 = (Get-FileHash -LiteralPath (Join-Path $Stage 'gameplay.mjs') -Algorithm SHA256).Hash.ToLowerInvariant()
         sprites = [bool]$Sprites
         miniGame = [bool]$MiniGame
+        projectGameplay = [bool]$ProjectGameplay
     } | ConvertTo-Json -Compress
 } finally {
     if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }

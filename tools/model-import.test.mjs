@@ -67,6 +67,13 @@ test('mesh selection, multiple primitives and non-indexed face normal',()=>{
   assert.equal(v[3],1); assert.equal(v[4],0); assert(Math.abs(v[5])<1e-6);
   assert.equal(v[10],1);
 });
+test('zero supplied vertex normals fall back to the triangle face normal',()=>{
+  const f=fixture();
+  f.bin.fill(0,20,32);
+  const out=run(pack(f));
+  const v=floats(out,128);
+  assert(Math.abs(v[3]-1)<1e-6 && Math.abs(v[4])<1e-6 && Math.abs(v[5])<1e-6);
+});
 test('inactive rows neither consume the Wang stream nor emit vertices; GLB layouts are still checked',()=>{
   const hidden={...node,active:true,activeInHierarchy:false};
   const plane={mesh:'plane'};
@@ -129,7 +136,7 @@ const bad = {
   attribute:d=>d.accessors[1].type='VEC2', indexType:d=>d.accessors[2].componentType=5126,
   triangle:d=>d.accessors[2].count=2, index:(d,p,b)=>b.writeUInt16LE(3,82),
   finite:(d,p,b)=>b.writeFloatLE(NaN,8), infinity:(d,p,b)=>b.writeFloatLE(Infinity,20),
-  overflow:(d,p,b)=>b.writeFloatLE(9000000,8), zeroNormal:(d,p,b)=>b.fill(0,20,32),
+  overflow:(d,p,b)=>b.writeFloatLE(9000000,8),
   degenerate:(d,p,b)=>{delete p.attributes.NORMAL;b.writeUInt16LE(0,82);}
 };
 for(const [name,edit] of Object.entries(bad)) test('reject '+name,()=>{

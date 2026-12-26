@@ -6,25 +6,35 @@ import android.graphics.Paint;
 import android.graphics.Typeface;
 import android.view.MotionEvent;
 import android.view.View;
+import java.util.Locale;
 import java.util.function.IntConsumer;
 
 /** Native multi-pointer overlay: left virtual stick plus simultaneous actions on the right. */
 final class PlayerControls extends View {
     private final PlayerGame game;
     private final IntConsumer cue;
+    private final Runnable pauseToggle;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
     private final int[] actions = new int[32]; // Android pointer IDs, not transient event indices
     private float unit, centerX, centerY, stickX, stickY, dx, dy;
     private int stick=-1, mask;
     private volatile int score=-1, total, spriteStatus;
     private volatile float flash;
+    private volatile float playerX, playerY, playerZ;
+    private volatile boolean gameplayPaused;
     private String label="";
     private int shownScore=-1, shownTotal=-1;
+    private final boolean traditional, chinese;
 
-    PlayerControls(Context context, PlayerGame game, IntConsumer cue) {
+    PlayerControls(Context context, PlayerGame game, IntConsumer cue, Runnable pauseToggle) {
         super(context);
         this.game = game;
         this.cue = cue;
+        this.pauseToggle = pauseToggle;
+        Locale locale=Locale.getDefault();
+        chinese="zh".equalsIgnoreCase(locale.getLanguage());
+        traditional=chinese && ("TW".equalsIgnoreCase(locale.getCountry()) || "HK".equalsIgnoreCase(locale.getCountry()) ||
+                "MO".equalsIgnoreCase(locale.getCountry()) || "Hant".equalsIgnoreCase(locale.getScript()));
         if (PlayerConfig.SPRITES) {
             // Input surface only. All visible UI is emitted by the Wang sprite batch.
             setWillNotDraw(true);
@@ -33,7 +43,9 @@ final class PlayerControls extends View {
         }
         paint.setTypeface(Typeface.create("sans-serif-medium",Typeface.NORMAL));
         paint.setTextAlign(Paint.Align.CENTER);
-        setContentDescription("左侧拖动移动，右侧拾取，左右箭头旋转视角，右上重置");
+        setContentDescription(PlayerConfig.PLAYER_POSITION_HUD
+                ? (traditional ? "左側拖動移動，右上角暫停" : chinese ? "左侧拖动移动，右上角暂停" : "Drag left to move, pause at top right")
+                : (traditional ? "左側拖動移動，右側拾取，左右箭頭旋轉視角，右上重置" : chinese ? "左侧拖动移动，右侧拾取，左右箭头旋转视角，右上重置" : "Drag left to move, pick up on the right, turn with arrows, reset at top right"));
     }
 
     @Override protected void onSizeChanged(int w, int h, int oldW, int oldH) {
@@ -44,6 +56,13 @@ final class PlayerControls extends View {
     }
 
     void update(float[] poses) {
+        if (PlayerConfig.PLAYER_POSITION_HUD) {
+            playerX=poses[1];
+            playerY=poses[2];
+            playerZ=poses[3];
+            postInvalidateOnAnimation();
+            return;
+        }
         if (PlayerConfig.SPRITES) {
             spriteStatus = (int)poses[2];
             return;
@@ -55,6 +74,11 @@ final class PlayerControls extends View {
             flash = poses[2];
             postInvalidateOnAnimation();
         }
+    }
+
+    void setGameplayPaused(boolean paused) {
+        gameplayPaused=paused;
+        postInvalidateOnAnimation();
     }
 
     void release() {
@@ -81,8 +105,16 @@ final class PlayerControls extends View {
     @Override public boolean onTouchEvent(MotionEvent event) {
         int type=event.getActionMasked(), index=event.getActionIndex(), id=event.getPointerId(index);
         if (type==MotionEvent.ACTION_CANCEL) { release(); return true; }
+        if (PlayerConfig.PLAYER_POSITION_HUD && gameplayPaused) {
+            if (type==MotionEvent.ACTION_DOWN) pauseToggle.run();
+            return true;
+        }
         if (type==MotionEvent.ACTION_DOWN || type==MotionEvent.ACTION_POINTER_DOWN) {
             float x=event.getX(index), y=event.getY(index);
+            if (PlayerConfig.PLAYER_POSITION_HUD && (getWidth()-x)/unit<=94 && y<=60*unit) {
+                pauseToggle.run();
+                return true;
+            }
             int selected = PlayerConfig.SPRITES || x>=getWidth()/2f ? action(x,y) : 0;
             if (selected == 0) {
                 if (stick<0) { stick=id; stickX=x; stickY=y; dx=dy=0; }
@@ -139,6 +171,37 @@ final class PlayerControls extends View {
         paint.setColor(0xdd131a30);
         canvas.drawRoundRect(16,16,134,50,17,17,paint);
         canvas.drawRoundRect(w-83,16,w-16,50,17,17,paint);
+        if (PlayerConfig.PLAYER_POSITION_HUD) {
+            paint.setColor(0xffedf3ff);
+            paint.setTextSize(13);
+            canvas.drawText(String.format(Locale.ROOT,"X %.2f   Y %.2f   Z %.2f",playerX,playerY,playerZ),75,38,paint);
+            paint.setTextSize(12);
+            canvas.drawText(gameplayPaused
+                    ? traditional ? "繼續" : chinese ? "继续" : "Resume"
+                    : traditional ? "暫停" : chinese ? "暂停" : "Pause",w-49.5f,37,paint);
+            if (gameplayPaused) {
+                canvas.drawColor(0xb8000713);
+                float left=w*0.2f, top=h*0.37f, right=w*0.8f, bottom=h*0.63f;
+                paint.setColor(0xff111d35);
+                canvas.drawRoundRect(left,top,right,bottom,22,22,paint);
+                paint.setColor(0xffedf3ff);
+                paint.setTextSize(26);
+                canvas.drawText(traditional ? "已暫停" : chinese ? "已暂停" : "Paused",w/2,h*0.46f,paint);
+                paint.setTextSize(15);
+                canvas.drawText(traditional ? "點選此處繼續" : chinese ? "点按此处继续" : "Tap to resume",w/2,h*0.55f,paint);
+                canvas.restore();
+                return;
+            }
+            float x=stick<0 ? centerX/unit : stickX/unit;
+            float y=stick<0 ? centerY/unit : stickY/unit;
+            circle(canvas,x,y,48,0x78111729);
+            circle(canvas,x,y,44,0x252f4269);
+            float length=(float)Math.hypot(dx,dy);
+            float scale=length>0 ? Math.min(1/unit,27/length) : 0;
+            circle(canvas,x+dx*scale,y+dy*scale,20,stick<0 ? 0xbba3b1cc : 0xffc6cffa);
+            canvas.restore();
+            return;
+        }
         int current=score, count=total;
         if (shownScore!=current || shownTotal!=count) {
             label=current+" / "+count;

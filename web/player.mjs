@@ -1,6 +1,7 @@
 import {bakedGeometry, checkAtlas, checkEmbedded, decodeTexture, geometry, sceneLimit} from "./geometry.mjs";
 import {download, sha256, updateConfig, watchUpdates} from "./updates.mjs";
 import {audioPlayer} from "./audio.mjs";
+import {installMedia} from "./media.mjs";
 import {Behavior, readBehavior, VERTEX_OFFSET} from "./behavior.mjs";
 
 import {browserGraphics} from "./graphics.mjs";
@@ -93,9 +94,11 @@ async function start() {
   }
   let qualityScale = qualityName === "low" ? 0.67 : qualityName === "medium" ? 0.75 : 1;
   const vsmOn = !!navigator.gpu && (qualityName === "high" || qualityName === "ultra" || canvas.dataset.vsm !== undefined);
+  const smooth3D = !sprites && qualityName !== "low" && qualityName !== "medium";
   const graphics = await browserGraphics(canvas,navigator.gpu,preferred);
   const {device,context,format} = graphics;
   canvas = graphics.canvas;
+  const media=await installMedia(canvas,canvas.hasAttribute("data-media") ? await asset("be-media.json").then(r=>r.json()) : null);
   canvas.dataset.graphics = graphics.backend;
   if (graphics.reason) {
     canvas.dataset.graphicsFallback = graphics.reason;
@@ -113,7 +116,7 @@ async function start() {
   }
   if (!device) {
     const {createWebGL2} = await import("./webgl2.mjs");
-    gl = await createWebGL2(canvas,sprites,fail,volume);
+    gl = await createWebGL2(canvas,sprites,fail,volume,smooth3D);
   }
   let vsm = null, vsmFrame = 0, vsmBox = null, computeGi = null, giDenoise = null;
   const useVsm = vsmOn && !gl && !sprites;
@@ -174,6 +177,8 @@ async function start() {
     {binding: 6, visibility: GPUShaderStage.FRAGMENT, buffer: {type: "uniform"}},
     {binding: 7, visibility: GPUShaderStage.FRAGMENT, buffer: {type: "read-only-storage"}},
   ]}) : null;
+  // On high-density screens the drawable already supersamples logical pixels.
+  const samples = smooth3D && (devicePixelRatio < 1.5 || qualityName==="ultra") ? 4 : 1;
   const pipeline = gl ? null : await device.createRenderPipelineAsync(sprites ? {
     layout:"auto",
     vertex:{module, entryPoint:"vertex", buffers:[{arrayStride:32, stepMode:"instance", attributes:[
@@ -187,6 +192,7 @@ async function start() {
     primitive:{topology:"triangle-list", cullMode:"none"},
   } : {
     layout: vsm ? device.createPipelineLayout({bindGroupLayouts: [vsmLayout]}) : "auto",
+    multisample: {count:samples},
     vertex: {module, entryPoint: "vertex", buffers: [{arrayStride: 44, attributes: [
       {shaderLocation: 0, offset: 0, format: "float32x3"},
       {shaderLocation: 1, offset: 12, format: "float32x3"},
@@ -357,10 +363,11 @@ async function start() {
     });
   }
 
-  let depth, last, request, elapsed = 0, activeVersion = "0", sceneVersion = "0";
+  let depth, msaa, last, request, elapsed = 0, activeVersion = "0", sceneVersion = "0", firstFrameLogged=false;
+  let frames=0, sampleStart, resized=false;
   const audio = audioPlayer(canvas, new Uint8Array(baseAudio));
   const project = await projectControls(audio,uniforms);
-  const drawParticles = gl ? null : await project?.particles?.createPass(device,format);
+  const drawParticles = gl ? null : await project?.particles?.createPass(device,format,samples);
   if (volume && !project) throw Error("Invalid Web post processing marker");
   if (volume && !gl) post = await postModule.createPost(device,format,volume);
   if (config?.bundle) Object.assign(config,{sprites,hasParticles:!!project?.particles});
@@ -384,8 +391,10 @@ async function start() {
     const limit = Math.min(8192, gl ? gl.limit : device.limits.maxTextureDimension2D);
     const physical = canvas.getBoundingClientRect().width * devicePixelRatio * qualityScale;
     const width = Math.min(limit, limit * aspect, physical);
-    canvas.width = Math.max(1, Math.round(width));
-    canvas.height = Math.max(1, Math.round(width / aspect));
+    const w=Math.max(1, Math.round(width)), h=Math.max(1, Math.round(width / aspect));
+    if (resized && canvas.width===w && canvas.height===h) return;
+    resized=true;
+    canvas.width=w;canvas.height=h;
     if (sprites) {
       uniforms[0] = canvas.width;
       uniforms[1] = canvas.height;
@@ -398,8 +407,12 @@ async function start() {
     uniforms[25] = project && canvas.height > canvas.width ? canvas.width / canvas.height : 1;
     if (gl) { schedule(); return; }
     depth?.destroy();
+    msaa?.destroy();
+    if (samples>1) msaa=device.createTexture({
+      size:[w,h],format,sampleCount:samples,usage:GPUTextureUsage.RENDER_ATTACHMENT,
+    });
     depth = device.createTexture({
-      size: [canvas.width, canvas.height], format: "depth24plus", usage: GPUTextureUsage.RENDER_ATTACHMENT,
+      size: [w,h], format: "depth24plus", sampleCount:samples, usage: GPUTextureUsage.RENDER_ATTACHMENT,
     });
     schedule();
   }
@@ -411,6 +424,11 @@ async function start() {
       assetCache.pollWatches().catch(() => {});
     }
     try {
+      if (media.video && firstFrameLogged) {
+        // A full-screen movie obscures the game. Don't burn GPU time or
+        // accumulate ticks to replay on dismissal.
+        last=sampleStart=undefined;frames=0;schedule();return;
+      }
       const dt = paused || document.hidden || last === undefined ? 0 : Math.max(0,now-last);
       const ticks = project?.advance(dt);
       let refreshed = false;
@@ -469,8 +487,8 @@ async function start() {
         const sceneView = post ? post.target(canvas.width,canvas.height) : canvasView;
         const pass = encoder.beginRenderPass({
           colorAttachments: [{
-            view: sceneView,
-            clearValue: [21/255, 33/255, 56/255, 1], loadOp: "clear", storeOp: "store",
+            view: msaa ? msaa.createView() : sceneView, resolveTarget: msaa ? sceneView : undefined,
+            clearValue: [21/255, 33/255, 56/255, 1], loadOp: "clear", storeOp: msaa ? "discard" : "store",
           }],
           depthStencilAttachment: sprites ? undefined : {
             view: depth.createView(), depthClearValue: 1, depthLoadOp: "clear", depthStoreOp: "discard",
@@ -497,6 +515,16 @@ async function start() {
         // CSS fits the canvas to the page, so the full drawable is the picture.
         post?.draw(encoder,canvasView);
         device.queue.submit([encoder.finish()]);
+      }
+      if (sampleStart===undefined) sampleStart=now;
+      else frames++;
+      if (now-sampleStart>=1000) {
+        canvas.dataset.fps=String(Math.round(1000*frames/(now-sampleStart)));
+        sampleStart=now;frames=0;
+      }
+      if (!firstFrameLogged) {
+        firstFrameLogged=true;
+        console.info("BlackEngine frame rendered");
       }
       if (!sprites && canvas.dataset.behavior !== String(machine.id)) canvas.dataset.behavior = String(machine.id);
       if (canvas.dataset.version !== activeVersion) canvas.dataset.version = activeVersion;
@@ -534,15 +562,21 @@ async function start() {
     if (event.code === "Digit2" || event.code === "Numpad2") action(2);
   });
   document.addEventListener("visibilitychange", () => {
-    last = undefined;
+    last = sampleStart = undefined;frames=0;
     if (!document.hidden) schedule();
   });
   window.addEventListener("pagehide", event => {
     last = undefined;
-    if (!event.persisted) { post?.destroy(); gl?.destroy(); }
+    if (!event.persisted) { depth?.destroy(); msaa?.destroy(); post?.destroy(); gl?.destroy(); }
   });
   resize();
   window.addEventListener("resize", resize);
+  function watchDensity() {
+    matchMedia(`(resolution: ${devicePixelRatio}dppx)`).addEventListener("change",()=>{
+      resize();watchDensity();
+    },{once:true});
+  }
+  watchDensity();
   const updates=watchUpdates(config, (version, rgb) => {
     tint = rgb;
     activeVersion = String(version);

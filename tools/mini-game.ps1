@@ -184,7 +184,7 @@ try {
         $options['assetPlan']=Get-Content -LiteralPath $assetPlanFile -Raw | ConvertFrom-Json -AsHashtable -Depth 32
     }
     [IO.File]::WriteAllText("$stage/export.json",($options | ConvertTo-Json -Compress -Depth 16))
-    $compile=& "$engine/web/compile-game.ps1" -Wang (Get-Wang) -Stage $stage -Entry $entry -Sprites -MiniGame
+    $compile=& "$engine/web/compile-game.ps1" -Wang (Get-Wang) -Stage $stage -Entry $entry -Sprites -MiniGame -Width $profile.width -Height $profile.height
     if ($LASTEXITCODE) { throw "Mini-game compile failed: $compile" }
     Check-Path $parent
     $bundle=New-Item -ItemType Directory -Path (Join-Path $parent ('be-mini-'+[guid]::NewGuid().ToString('N')))

@@ -1,0 +1,382 @@
+import gui;
+import "StudioAssets.wang" as assets;
+import "Local.wang" as lang;
+import "Pointer.wang" as mouse;
+import "../../src/editor/ProjectStudio.wang" as art;
+import "../../src/editor/PixelStudio.wang" as pixel;
+import "../../src/editor/AudioStudio.wang" as audio;
+import "../../src/core/RasterDecode.wang" as raster;
+import "../../src/core/Gif.wang" as gif;
+@Version("1")
+
+let INK:int64=0xe9eff9;
+let SOFT:int64=0xaab9cf;
+let PANEL:int64=0x202630;
+let BG:int64=0x141820;
+let ACTIVE:int64=0x315981;
+let ITEM:int64=0x303a49;
+let MINT:int64=0x83dfcb;
+fn Composite(ink:int64,background:int64)->int64{
+    let a=ink%256;
+    if(a==255){return ink/256;}
+    if(a==0){return background;}
+    var result:int64=0;var shift:int64=1;
+    while(shift<=65536){
+        let front=ink/256/shift%256;let back=background/shift%256;
+        result+=shift*((front*a+back*(255-a)+127)/255);shift*=256;
+    }
+    return result;
+}
+fn Button(v:gui.Ui,id:string,x:int64,y:int64,w:int64,label:string,on:bool){
+    var bg=ITEM;if(on){bg=ACTIVE;}
+    gui.button(v,id,x,y,w,label,INK,bg);
+}
+fn Presets(kind:string)->List<string>{
+    if(kind=="audio"){return audio.Kinds();}
+    if(kind=="terrain"){return ["island","hills","ridges","crater","canyon","dunes"];}
+    if(kind=="vfx"){return ["hitspark","explosion","shockring","slash","magiccircle","rainmist"];}
+    return ["1","2","4","8"];
+}
+fn Name(kind:string,zh:bool)->string{
+    if(kind=="pixel"){return lang.Pick(zh,"像素图标","Pixel");}
+    if(kind=="tiled"){return lang.Pick(zh,"瓦片地图","Tiled");}
+    if(kind=="aseprite"){return "Aseprite";}
+    if(kind=="terrain"){return lang.Pick(zh,"地形","Terrain");}
+    if(kind=="audio"){return lang.Pick(zh,"音效","Audio");}
+    if(kind=="atlas"){return lang.Pick(zh,"图集","Atlas");}
+    return lang.Pick(zh,"特效","VFX");
+}
+pub class Panel {
+    root:string;selected:string;kind:string;source:string;out:string;baseline:string;loaded:string;
+    grid:art.Grid;palette:List<int64>;color:int32;tool:string;anchorX:int64;anchorY:int64;
+    ox:int64;oy:int64;scale:int64;index:int64;choice:int32;editing:bool;replace:bool;
+    note:string;pending:string;dirty:bool;published:bool;preview:bytes;peaks:List<int64>;
+    undo:List<List<int64>>;ops:List<string>;tabs:List<string>;tools:List<string>;
+    dragging:bool;lastX:int64;lastY:int64;
+    animation:List<gif.Clip>;playing:bool;startMs:int64;
+    fn Painting()->bool{return self.kind=="pixel" || self.kind=="aseprite" || self.kind=="tiled";}
+    fn Reset(){
+        self.playing=false;self.animation.Clear();
+        self.note="";self.anchorX= -1;self.undo.Clear();self.ops.Clear();self.dirty=false;
+        self.loaded="";self.baseline="missing";self.preview=Bytes.New(0);self.peaks.Clear();
+    }
+    fn Load(index:int64){
+        let rev=assets.Revision(self.root,self.source);
+        if(raster.Kind(self.source)=="gif"){
+            let clip=assets.Animation(self.root,self.source);
+            if(!clip.ok || clip.width>256 || clip.height>256 || index<0 || index>=clip.frames.Len()){
+                self.note="Invalid GIF or frame";return;
+            }
+            self.Reset();self.loaded=self.source;self.index=index;
+            self.grid=art.Pixels(clip.width,clip.height,clip.frames.Get(index as int32));
+            self.grid.frames=clip.frames.Len();self.animation.Push(clip);return;
+        }
+        let g=assets.Load(self.root,self.source,index,index);
+        if(g.error!="" || rev=="" || rev!=assets.Revision(self.root,self.source)){
+            self.note="Cannot load selection / "+g.error;return;
+        }
+        self.Reset();self.grid=g;self.index=index;self.loaded=self.source;
+        if(self.source.EndsWith(".png") || assets.MapPath(self.source)){self.out=self.source;self.baseline=rev;}
+    }
+    pub fn Tick(now:int64)->bool{
+        if(!self.playing || self.animation.Len()==0){return false;}
+        let clip=self.animation.Get(0);let elapsed=now-self.startMs;
+        let frame=clip.FrameAt(elapsed);
+        if(clip.loops>0 && elapsed>=clip.duration*clip.loops){self.playing=false;}
+        if(frame<0 || self.index==frame){return !self.playing;}
+        self.index=frame;
+        let rgba=clip.frames.Get(frame);
+        for i in 0..self.grid.cells.Len(){
+            let a=i*4;
+            self.grid.cells.Set(i,pixel.PackRgba(rgba[a],rgba[a+1],rgba[a+2],rgba[a+3]));
+        }
+        return true;
+    }
+    fn Switch(kind:string){
+        self.Reset();self.kind=kind;self.choice=0;self.index=0;self.source="";
+        let path=self.selected;
+        self.out="assets/icon_new.png";self.tool="point";
+        if(kind=="aseprite"){self.out="assets/sprite_new.aseprite";}
+        if(kind=="tiled"){self.out="assets/map_new.tmj";}
+        if(self.Painting()){
+            self.grid=art.Blank(16,16,kind=="tiled",16);
+            if((kind=="tiled" && (assets.MapPath(path) || path.EndsWith(".json"))) || (kind!="tiled" && (path.EndsWith(".aseprite") || raster.Kind(path)!=""))){
+                self.source=path;self.Load(0);
+                if(kind=="aseprite"){self.out="assets/sprite_new.aseprite";self.baseline="missing";}
+            }
+            return;
+        }
+        if(kind=="atlas"){self.out="assets/sheet_new.png";if(path.EndsWith(".aseprite") || raster.Kind(path)=="gif"){self.source=path;}}
+        if(kind=="terrain"){self.out="assets/height_new.png";}
+        if(kind=="audio"){self.out="assets/sfx_new.wav";}
+        if(kind=="vfx"){self.out="assets/vfx_world_game_new.prefab";if(path.EndsWith(".png")){self.source=path;}}
+        self.Generate();
+    }
+    pub fn Recipe()->json{
+        let r=Json.Object();
+        Json.Put(r,"studio",Json.FromString(self.kind));Json.Put(r,"out",Json.FromString(self.out));
+        if(self.loaded!=""){
+            Json.Put(r,"source",Json.FromString(self.loaded));
+            if(self.grid.tiles){Json.Put(r,"layer",Json.FromI64(self.index));}
+            else{Json.Put(r,"frame",Json.FromI64(self.index));}
+        }
+        if(self.Painting()){
+            if(self.loaded==""){
+                Json.Put(r,"width",Json.FromI64(self.grid.w));Json.Put(r,"height",Json.FromI64(self.grid.h));
+            }
+            let operations=Json.Array();
+            for i in 0..self.ops.Len(){Json.Push(operations,Json.Parse(self.ops.Get(i)));}
+            Json.Put(r,"ops",operations);
+        }else{
+            if(self.source!=""){Json.Put(r,"source",Json.FromString(self.source));}
+            let preset=Presets(self.kind).Get(self.choice);
+            if(self.kind=="atlas"){Json.Put(r,"columns",Json.FromI64(ParseI64(preset)));}
+            else{Json.Put(r,"preset",Json.FromString(preset));}
+        }
+        return r;
+    }
+    fn Generate(){
+        self.preview=Bytes.New(0);self.peaks.Clear();self.note="";
+        let r=self.Recipe();let result=assets.Render(self.root,r);
+        if(result.error!=""){self.note=result.error;return;}
+        self.preview=result.data;
+        if(self.kind=="audio"){
+            self.peaks=audio.Peaks(audio.Synth(Json.AsString(Json.Get(r,"preset")),150,1,22050),128);
+        }else if(self.kind=="vfx"){self.grid=assets.Load(self.root,self.source,0,0);}
+        else{self.grid=art.Sprite(result.data,false,0);}
+    }
+    fn Save(zh:bool){
+        // The output filename also determines the prefab name and space.
+        if(self.kind=="vfx"){self.Generate();if(self.preview.Len()==0){return;}}
+        var data=self.preview;
+        if(self.Painting()){data=self.grid.Export(self.out);}
+        if(!assets.Save(self.root,self.kind,self.out,data,self.baseline)){
+            self.note=lang.Pick(zh,"保存失败，请检查文件名、格式和磁盘版本。可换新文件名。","Save failed. Check the format or disk revision, or use a new filename.");return;
+        }
+        self.baseline=assets.Digest(data);self.dirty=false;self.published=true;
+        if(self.out==self.loaded){self.undo.Clear();self.ops.Clear();}
+        self.note=lang.Pick(zh,"已保存   ","Saved   ")+self.out;
+    }
+    pub fn Mark(x:int64,y:int64){
+        let g=self.grid;
+        if(x<0 || y<0 || x>=g.w || y>=g.h){return;}
+        if(self.ops.Len()>=1024){self.note="1024 operations / Save and reopen";return;}
+        var a=x;var b=y;
+        if(self.tool=="rect" || self.tool=="line" || self.tool=="box"){
+            if(self.anchorX<0){self.anchorX=x;self.anchorY=y;return;}
+            a=self.anchorX;b=self.anchorY;self.anchorX= -1;
+        }
+        var value=self.palette.Get(self.color)*256+255;
+        if(g.tiles){value=self.color+1;}
+        let prior=g.Copy();
+        if(!g.Paint(self.tool,a,b,x,y,value)){return;}
+        let op=Json.Object();Json.Put(op,"op",Json.FromString(self.tool));
+        Json.Put(op,"x",Json.FromI64(a));Json.Put(op,"y",Json.FromI64(b));
+        if(x!=a || y!=b){Json.Put(op,"x2",Json.FromI64(x));Json.Put(op,"y2",Json.FromI64(y));}
+        if(g.tiles){Json.Put(op,"gid",Json.FromI64(value));}
+        else{Json.Put(op,"rgb",Json.FromI64(value/256));}
+        self.ops.Push(Json.Stringify(op));self.undo.Push(prior);
+        if(self.undo.Len()>24){self.undo.Remove(0);}
+        self.dirty=true;self.note="";
+    }
+    fn Input(v:gui.Ui){
+        var value=self.out;
+        if(v.ctrl && v.key==65){self.replace=true;return;}
+        if(v.key==13 || v.key==27){self.editing=false;return;}
+        if(self.replace){value="";}
+        if(v.key==8){
+            if(value.Len()>0){value=value.Substr(0,value.Len()-1);}
+        }else if(v.key==258){value+=v.text;}
+        else if(v.ctrl && v.key==86){value+=gui.paste().Trim();}
+        else{return;}
+        if(value.Len()>180 || value.Contains("\n") || value.Contains("\r")){return;}
+        self.replace=false;self.out=value;self.baseline="missing";
+    }
+    pub fn Event(v:gui.Ui,zh:bool)->bool{
+        if(self.dragging){
+            let held=mouse.Owns(v) && mouse.Foreground(v) && !v.close && v.key!=27 && v.key!=513 &&
+                (v.key!=0 || mouse.Pressed(v,1));
+            if(held && (v.key==512 || v.key==514) && v.host.x>=self.ox && v.host.y>=self.oy){
+                let x=(v.host.x-self.ox)/self.scale;let y=(v.host.y-self.oy)/self.scale;
+                if(x<self.grid.w && y<self.grid.h && (x!=self.lastX || y!=self.lastY)){
+                    self.Mark(x,y);self.lastX=x;self.lastY=y;
+                }
+            }
+            if(held && v.key!=514){return false;}
+            self.dragging=false;gui.drag_samples(v,false);if(mouse.Owns(v)){mouse.Release(v);}
+        }
+        var id="";
+        if(v.key==513){id=v.target;}
+        if(id=="animate" && self.pending==""){
+            if(self.dirty){self.note=lang.Pick(zh,"请先保存修改","Save frame edits first");return false;}
+            self.playing=!self.playing;self.startMs=Time.NowMs();
+            if(self.playing){self.undo.Clear();self.ops.Clear();self.Tick(self.startMs);}
+            return false;
+        }
+        if(id!="" || v.close || v.key==27 || v.ctrl){self.playing=false;}
+        if(self.pending!=""){
+            if(v.key==27 || id=="cancel"){self.pending="";return false;}
+            if(id!="confirm"){return false;}
+            id=self.pending;self.pending="";
+            if(id=="save"){self.Save(zh);return false;}
+        }else{
+            if(self.editing && v.key!=513 && !v.close){self.Input(v);return false;}
+            self.editing=false;
+            if(v.key==27 || v.close){id="back";}
+            if(v.ctrl && v.key==90){id="undo";}
+            if(v.ctrl && v.key==83){id="save";}
+            if(id=="save" || (self.dirty && (id=="back" || id.StartsWith("tab:") || id=="next" || id=="prev" || id=="new"))){
+                self.pending=id;return false;
+            }
+        }
+        if(id=="back"){return true;}
+        if(id=="out"){self.editing=true;self.replace=true;}
+        if(id=="brand"){
+            self.out="assets/icon.svg";self.baseline=assets.Revision(self.root,self.out);
+            self.note=lang.Pick(zh,"保存将替换应用图标源文件","Saving will replace the application icon source");
+        }
+        if(id=="copy" && gui.copy(Json.Stringify(self.Recipe()))){self.note=lang.Pick(zh,"已复制 JSON","Recipe copied");}
+        if(id.StartsWith("tab:")){self.Switch(id.Substr(4,id.Len()-4));}
+        if(id=="new"){
+            self.Reset();self.source="";self.index=0;self.grid=art.Blank(16,16,self.kind=="tiled",16);
+        }
+        if(id=="prev" || id=="next"){
+            var step:int64=1;if(id=="prev"){step= -1;}
+            if(self.Painting()){if(self.index+step>=0){self.Load(self.index+step);}}
+            else{
+                let n=Presets(self.kind).Len();
+                self.choice=(self.choice+(step as int32)+n)%n;self.Generate();
+            }
+        }
+        if(id=="undo" && self.undo.Len()>0){self.grid.Restore(self.undo.Pop());self.ops.Pop();self.dirty=true;self.anchorX= -1;}
+        if(id.StartsWith("tool:")){self.tool=id.Substr(5,id.Len()-5);self.anchorX= -1;}
+        if(id.StartsWith("ink:")){self.color=ParseI64(id.Substr(4,id.Len()-4)) as int32;}
+        if(id=="canvas" && self.scale>0){
+            self.lastX=(v.host.x-self.ox)/self.scale;self.lastY=(v.host.y-self.oy)/self.scale;
+            self.Mark(self.lastX,self.lastY);
+            if((self.tool=="point" || self.tool=="erase") && mouse.Pressed(v,1)){
+                mouse.Capture(v);self.dragging=mouse.Owns(v);gui.drag_samples(v,self.dragging);
+            }
+        }
+        return false;
+    }
+    fn Canvas(v:gui.Ui,zh:bool,right:int64){
+        let cx=(right+176)/2;let cy=(v.height+20)/2;
+        if(self.kind=="audio"){
+            let step=Math.Imax(1,(right-228)/128);
+            for i in 0..self.peaks.Len(){
+                let h=Math.Imax(1,self.peaks.Get(i)*(v.height-250)/510);
+                gui.box(v,cx-64*step+i*step,cy-h,Math.Imax(1,step-1),h*2,MINT);
+            }
+            return;
+        }
+        let g=self.grid;
+        if(!self.Painting() && (self.preview.Len()==0 || g.error!="")){
+            var label=lang.Pick(zh,"请先在项目中选择 PNG","Select a project PNG to use as the texture");
+            if(self.kind=="atlas"){label=lang.Pick(zh,"请先在项目中选择 .aseprite 或 GIF","Select an Aseprite or GIF file in the project browser");}
+            if(self.preview.Len()>0){label=ToString(self.preview.Len())+" bytes";}
+            gui.label(v,201,cy,right-225,label,SOFT,BG);return;
+        }
+        let s=Math.Imax(1,Math.Imin((right-225)/g.w,(v.height-194)/g.h));
+        self.scale=s;self.ox=cx-g.w*s/2;self.oy=cy-g.h*s/2;
+        let left=self.ox;let top=self.oy;
+        var gap:int64=0;if(s>8){gap=1;}
+        gui.box(v,left-1,top-1,g.w*s+2,g.h*s+2,ITEM);
+        for i in 0..g.cells.Len(){
+            let x=i%g.w;let y=i/g.w;let value=g.cells.Get(i);
+            var ink:int64=0x454e5e;
+            if((x+y)%2==1){ink=0x3a4352;}
+            if(g.tiles && value>0){ink=self.palette.Get(((value-1)%16) as int32);}
+            if(!g.tiles){ink=Composite(value,ink);}
+            gui.box(v,left+x*s,top+y*s,s-gap,s-gap,ink);
+            if(g.tiles && value>0 && s>=23){gui.label(v,left+x*s+4,top+y*s+s/2-8,s-5,ToString(value),INK,ink);}
+        }
+        if(self.anchorX>=0){gui.box(v,left+self.anchorX*s,top+self.anchorY*s,s,3,MINT);}
+        if(self.Painting()){gui.hit(v,"canvas",left,top,g.w*s,g.h*s);}
+        gui.label(v,201,79,right-218,ToString(g.w)+" × "+ToString(g.h)+"    /    "+ToString(s)+"×",SOFT,BG);
+    }
+    pub fn Draw(v:gui.Ui,zh:bool){
+        let right=v.width-264;
+        gui.box(v,0,0,v.width,v.height,BG);
+        gui.box(v,0,0,v.width,58,PANEL);gui.box(v,0,58,176,v.height-58,PANEL);
+        gui.box(v,right,58,264,v.height-58,PANEL);
+        gui.label(v,21,20,150,"BE    /    Studio",MINT,PANEL);
+        gui.label(v,200,20,right-210,self.selected,SOFT,PANEL);
+        Button(v,"back",right+16,15,96,lang.Pick(zh,"返回","Back"),false);
+        Button(v,"copy",right+120,15,128,lang.Pick(zh,"复制 JSON","Copy JSON"),false);
+        for i in 0..self.tabs.Len(){
+            let key=self.tabs.Get(i);
+            Button(v,"tab:"+key,16,83+i*40,144,Name(key,zh),key==self.kind);
+        }
+        let x=right+18;
+        gui.label(v,x,82,226,Name(self.kind,zh)+"   /   "+lang.Pick(zh,"项目资源","Project asset"),INK,PANEL);
+        if(self.Painting()){
+            let labels=["Pencil","Erase","Fill","Line","Outline","Solid"];
+            let cn=["铅笔","橡皮","填充","直线","矩形","实心"];
+            for i in 0..self.tools.Len(){
+                let t=self.tools.Get(i);
+                Button(v,"tool:"+t,x+i%2*116,120+i/2*36,108,lang.Pick(zh,cn.Get(i),labels.Get(i)),self.tool==t);
+            }
+            for i in 0..16{
+                let px=x+i%8*28;let py=245+i/8*29;
+                if(i==self.color){gui.box(v,px-2,py-2,27,27,INK);}
+                gui.box(v,px,py,23,23,self.palette.Get(i));gui.hit(v,"ink:"+ToString(i),px,py,23,23);
+            }
+            let rgb=Bytes.New(3);let color=self.palette.Get(self.color);
+            rgb[0]=(color/65536) as int32;rgb[1]=(color/256%256) as int32;rgb[2]=(color%256) as int32;
+            var desc="RGB   #"+Crypto.HexEncode(rgb);
+            if(self.grid.tiles){desc="GID   "+ToString(self.color+1);}
+            gui.label(v,x,310,222,desc,SOFT,PANEL);
+            Button(v,"undo",x,350,108,lang.Pick(zh,"撤销","Undo"),false);
+            Button(v,"new",x+116,350,108,lang.Pick(zh,"新建","New"),false);
+        }
+        if(!self.Painting() || self.grid.frames>1 || (self.grid.tiles && self.source!="")){
+            var label="";var y:int64=402;
+            if(!self.Painting()){
+                y=129;label=Presets(self.kind).Get(self.choice);
+                if(self.kind=="atlas"){label+=" cols";}
+            }else{
+                label=lang.Pick(zh,"帧 ","Frame ")+ToString(self.index);
+                if(self.grid.tiles){label=lang.Pick(zh,"图层 ","Layer ")+ToString(self.index);}
+            }
+            Button(v,"prev",x,y,40,"−",false);Button(v,"next",x+184,y,40,"+",false);
+            gui.label(v,x+55,y+6,125,label,INK,PANEL);
+            if(self.animation.Len()>0){
+                var play=lang.Pick(zh,"播放 GIF","Play GIF");
+                if(self.playing){play=lang.Pick(zh,"暂停","Pause");}
+                Button(v,"animate",x,y+38,224,play+"    "+ToString(self.animation.Get(0).duration)+" ms",self.playing);
+            }
+        }
+        self.Canvas(v,zh,right);
+        let bottom=v.height-156;
+        if(self.Painting() && !self.grid.tiles && self.grid.w==self.grid.h){
+            Button(v,"brand",x,bottom-47,224,lang.Pick(zh,"设为应用图标路径","Use app icon path"),self.out=="assets/icon.svg");
+        }
+        gui.label(v,x,bottom,226,lang.Pick(zh,"输出路径","Output path"),SOFT,PANEL);
+        Button(v,"out",x,bottom+27,224,self.out,self.editing);
+        Button(v,"save",x,bottom+67,224,lang.Pick(zh,"保存到项目…","Save to project…"),true);
+        gui.box(v,0,v.height-42,v.width,42,ITEM);
+        var note=self.note;
+        if(note==""){note=lang.Pick(zh,"在项目中选择资源后打开 Studio。直线与矩形需单击两个端点。","Open Studio with an asset selected. Click two endpoints for lines and rectangles.");}
+        if(self.anchorX>=0){note=lang.Pick(zh,"请选择第二个端点","Choose the second endpoint");}
+        if(self.pending!=""){
+            note=lang.Pick(zh,"放弃未保存的绘制？","Discard unsaved edits?");
+            if(self.pending=="save"){note=lang.Pick(zh,"信任并写入当前项目？  ","Trust and write to this project?   ")+self.out;}
+            Button(v,"confirm",x,v.height-36,108,lang.Pick(zh,"确认","Confirm"),true);
+            Button(v,"cancel",x+116,v.height-36,108,lang.Pick(zh,"取消","Cancel"),false);
+        }
+        gui.label(v,20,v.height-29,right-25,note,MINT,ITEM);
+    }
+}
+pub fn Open(root:string,selected:string)->Panel{
+    let p=new Panel{root:root,selected:selected,kind:"",source:"",out:"",baseline:"",loaded:"",
+        grid:art.Blank(1,1,false,1),palette:pixel.BuiltinPalettes().Get(0).colors,color:3,tool:"point",anchorX: -1,anchorY:0,
+        ox:0,oy:0,scale:0,index:0,choice:0,editing:false,replace:false,note:"",pending:"",dirty:false,published:false,
+        preview:Bytes.New(0),peaks:List.New(),undo:List.New(),ops:List.New(),dragging:false,lastX:0,lastY:0,
+        animation:List.New(),playing:false,startMs:0,
+        tabs:["pixel","aseprite","tiled","atlas","terrain","audio","vfx"],tools:["point","erase","fill","line","rect","box"]};
+    var kind="pixel";
+    if(assets.MapPath(selected)){kind="tiled";}
+    if(selected.EndsWith(".aseprite")){kind="aseprite";}
+    p.Switch(kind);return p;
+}

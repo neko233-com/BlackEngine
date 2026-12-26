@@ -1,5 +1,0 @@
-## Native UI
-- tests/damage_storage.ps1: 31 probes per backend. tests/damage_ui.ps1 -TargetsOnly -Arcade: build/damage-ui-f6ab0e0010854755a301df1418ad5fbc. Seven distinct 1920×1080 WGL pose masks at a fixed time, numeric validation, playback/seek/step, history and persisted wave 150, WeChat and Douyin WebGPU export inspection. No claim of device or foreground drag validation.
-- tests/web_target.ps1: browser-ui-6ea79fbc577e4e91982df754943fd0ed. -Mobile: mobile-ui-7b7eb53ec6a440238be1e915c585dee8. 2D and 3D WebGPU, APK, AAB and iOS source exports, not mobile installs.
-- Editor tests: build/shot-batch-7a9c74bce498474aa80b4c6b30f9765d, 482 interpreter and 482 native (0 unsupported).
-- build/msi-3db736857f8645338879fd35a5c12160, cabinet and staged source rebuild checked by tests/toolbar_package.ps1. MSI SHA256 432e6b46c31285304684c44365f886db16c9eeedf24c40a150316d078a147fca. tools/update-local-editor.ps1 verified installed payload and maximized StudioMain on restart; build/studio-release-5c4a663b592a481c82a03cb60580157c/installed.log.

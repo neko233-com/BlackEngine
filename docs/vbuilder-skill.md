@@ -96,4 +96,4 @@ GUI 是独立原生二进制 `build/bin/vbuilder-gui`（`scripts/run-gui.ps1 -Bu
 | GUI 运行与截图（native AOT 直跑） | Apple M4 OpenGL `--capture` 1280×840 BMP 通过 | **Mac 交叉 gnu GUI native AOT 在 Xvfb llvmpipe 直跑 exit 0**，1280×840 非全黑（均值 `0.160892`，cwd 内相对路径）；musl GUI 静态不可 dlopen X11，`build.ps1` 已拒绝 | **Win64 交叉 GUI exe 在主桌面 RTX 5060 直跑 exit 0**，1264×801（均值 `0.157807`） |
 | BlackEngine 回归与拉取 | GitHub E2E 对 `710e912` **9/9 通过**，`test-vbuilder-skill.ps1` 16/16、`test-wang-resolver.ps1`、`test-desktop-distribution.ps1`、`test-windows-release.ps1`、`test-platform-modules.ps1`、`test-templates.ps1` 全过；skill 双份 SHA-256 `7d1e9a0e…` | `test-plugin-downloader.ps1`（Wang `bd2822e5` 补丁编译器）`ok:true`，`wang-fetch batch` SIGSEGV 已消除 | 本机原生编译仍 `[blocked]`（无 MSVC/MinGW、pwsh 7.6.x）；Win64 交叉产物真机 CLI/GUI/MCP 全绿 |
 
-未决边界：`linux-arm64` 交叉静态 AArch64 ELF 已编译链接通过，但缺 arm64 Linux 真机且 VM 无 qemu-aarch64，目标机直跑 `[blocked]`；OpenSpec CLI 未安装，`openspec validate` 未跑。
+未决边界：`linux-arm64` 交叉静态 AArch64 ELF 已编译链接通过，但缺 arm64 Linux 真机且 VM 无 qemu-aarch64，目标机直跑 `[blocked]`。

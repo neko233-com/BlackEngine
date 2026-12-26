@@ -47,7 +47,15 @@ if ($PSBoundParameters.ContainsKey('TestFile')) {
         if ($entry.Contains(':') -and ($filter -cnotmatch '^[A-Za-z_][A-Za-z0-9_]{0,127}\z' -or $NativeOnly -or $SkipNative)) {
             throw 'Use a nonempty function substring with both backends'
         }
-        if ($name -cmatch '^[A-Za-z_][A-Za-z0-9_-]*\z') { $name="tests/$name.test.wang" }
+        if ($name -cmatch '^[A-Za-z_][A-Za-z0-9_-]*\z') {
+            $selectorKey=($name.ToLowerInvariant() -replace '[-_]','')
+            $candidates=@(Get-ChildItem -LiteralPath (Join-Path $root 'tests') -Filter '*.test.wang' -File -Recurse |
+                Where-Object { (($_.Name -replace '\.test\.wang$','').ToLowerInvariant() -replace '[-_]','') -ceq $selectorKey })
+            if ($candidates.Count -gt 1) { throw "Ambiguous test selector: $name" }
+            if ($candidates.Count -eq 1) {
+                $name='tests/'+[IO.Path]::GetRelativePath((Join-Path $root 'tests'),$candidates[0].FullName).Replace('\','/')
+            } else { $name="tests/$name.test.wang" }
+        }
         $file = ($name -replace '\\','/') -replace '^\./',''
         if ($file -cnotmatch '\Atests/(?:[\w-]+/)*[\w.-]+\.test\.wang\z' -or
             !(Test-Path -LiteralPath (Join-Path $root $file) -PathType Leaf)) {

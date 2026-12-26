@@ -47,7 +47,11 @@ if (!$rel.StartsWith('assets/', [StringComparison]::Ordinal)) { throw "$Kind ass
 foreach ($part in $rel.Split('/')) {
     if (!$part -or $part -eq '.' -or $part -eq '..' -or $part.EndsWith('~', [StringComparison]::Ordinal)) { throw "Invalid asset path: $rel" }
 }
-$expectedExt = '.obj'; if ($Kind -eq 'tiled') { $expectedExt = '.json' }
+$expectedExt = '.obj'
+if ($Kind -eq 'tiled') {
+    $expectedExt = '.json'
+    if ($rel.EndsWith('.tmj', [StringComparison]::OrdinalIgnoreCase)) { $expectedExt = '.tmj' }
+}
 if (!$rel.EndsWith($expectedExt, [StringComparison]::OrdinalIgnoreCase)) { throw "Expected a $expectedExt asset" }
 $inputFull = [IO.Path]::Combine($root, $rel)
 if (![IO.File]::Exists($inputFull)) { throw "$Kind asset not found: $rel" }

@@ -5,6 +5,7 @@ param([string]$Entry, [string]$ModuleDirectory, [string]$Version, [string]$OutDi
     [ValidateRange(240,8192)][int]$Height=1080,
     [string]$IconDir="$PSScriptRoot/../../assets/branding/default",
     [string]$BaseScene, [string]$MainScene, [switch]$Game, [string]$Project, [switch]$PreviewOnly, [switch]$Sprites,
+    [ValidateSet('', 'player-position')][string]$Hud='',
     [System.Collections.IDictionary]$Identity,[string]$HotSchema,[switch]$EditorPlay,
     [ValidateRange(1000,120000)][int]$FrameCount, [switch]$RecoveryProbe,
     [ValidateRange(0,131071)][int]$MatrixStart, [ValidateRange(1,131072)][int]$MatrixCount,
@@ -18,6 +19,7 @@ foreach ($path in $Entry,$Scene,$BaseScene,$MainScene,$BaseTexture,$BaseAudio,"$
 }
 if (-not $IsWindows) { throw 'The Windows player requires a Windows x64 build host' }
 if ($Game -and (!$BaseScene -or !$Entry)) { throw 'Project gameplay requires a cooked BaseScene and staged Wang Entry' }
+if ($Hud -and !$Game) { throw 'Hud requires project gameplay' }
 if (!$Game -and $PSBoundParameters.ContainsKey('GamepadMap')) { throw 'GamepadMap requires a Wang game' }
 if (!$Game -and $PSBoundParameters.ContainsKey('KeyboardMap')) { throw 'KeyboardMap requires a Wang game' }
 if ($Sprites -and (!$Game -or !$BaseTexture)) { throw 'Sprites requires a Wang game and a base atlas' }
@@ -247,7 +249,7 @@ try {
     if ($FrameCount) { & "$PSScriptRoot/emit-frame-budget.ps1" $unit[0].FullName $FrameCount }
     if ($hot) { & "$PSScriptRoot/emit-game-loader.ps1" $unit[0].FullName }
     if ($particles) { & "$root/tools/emit-particles.ps1" $unit[0].FullName }
-    if ($Game) { & "$PSScriptRoot/emit-game-window.ps1" $unit[0].FullName }
+    if ($Game) { & "$PSScriptRoot/emit-game-window.ps1" $unit[0].FullName -Hud $Hud }
     if ($MatrixCount) { & "$PSScriptRoot/emit-replay-matrix.ps1" $unit[0].FullName $MatrixStart $MatrixCount }
     if ($Game -and (!$PreviewOnly -or $EditorPlay)) {
         & "$PSScriptRoot/emit-player-profile.ps1" $unit[0].FullName

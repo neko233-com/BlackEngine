@@ -59,6 +59,7 @@ foreach ($target in 'windows-x64','macos-arm64','linux-x64') {
     }
 }
 Assert-Rejected { & $tool -Target 'windows-x64/../bad' } 'Unsupported desktop target'
+Assert-Rejected { & $tool -Target 'macos-x64' } 'Unsupported desktop target'
 # Fail before looking up any file when the inventory points at a different application.
 & {
     . "$root/scripts/desktop-distribution.ps1"

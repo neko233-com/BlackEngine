@@ -32,4 +32,4 @@
 
 ## 无窗口复验
 
-运行 `pwsh -NoProfile -File tools/verify-headless.ps1 -Full`。通过后构建 EXE、打包 MSI、运行 `pwsh -NoProfile -File tests/toolbar_package.ps1`。[上轮记录](../openspec/changes/editor-interaction-parity/verification.md) · [本轮记录](../openspec/changes/editor-migration-workflows/verification.md)。安装与窗口复测是单独的授权步骤。
+运行 `pwsh -NoProfile -File tools/verify-headless.ps1 -Full`。通过后构建 EXE、打包 MSI、运行 `pwsh -NoProfile -File tests/toolbar_package.ps1`。上轮记录 · 本轮记录。安装与窗口复测是单独的授权步骤。

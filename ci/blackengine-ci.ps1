@@ -16,7 +16,8 @@
       kiri        scripts/verify-kiri.ps1 -Scope All (real Kiri Linux x86 agent stage + Windows x86 MinGW+Wine; not in gate)
       visual      tools/be.ps1 verify-shots (src/tools/VerifyShots.wang)
       render      tools/be.ps1 render demo
-      pack        scripts/pack.ps1 (engine zip + SHA256SUMS; Windows x64 host only)
+      pack        scripts/pack.ps1 (developer ZIP + SHA256SUMS; Windows x64 host only)
+      pack-release scripts/pack-release.ps1 (public Windows ZIP + MSI + combined SHA256SUMS)
       windows     tools/player.ps1 windows (MSI + source zip)
       android     tools/player.ps1 android (APK; -AppBundle adds AAB)
       ios         tools/player.ps1 ios (Xcode source package, macOS host)
@@ -124,6 +125,11 @@ function Get-StageSteps([string]$Name) {
             if ($Version) { $a += @('-Version', $Version) }
             return @(New-Step 'pack-engine' 'scripts/pack.ps1' $a)
         }
+        'pack-release' {
+            $a = @('-OutDir', (Join-Path $artifactBase "artifacts/release-$([guid]::NewGuid().ToString('N'))"))
+            if ($Version) { $a += @('-Version', $Version) }
+            return @(New-Step 'pack-engine-release' 'scripts/pack-release.ps1' $a)
+        }
         'windows' {
             $a = @('windows', '-OutDir', "$artifactBase/artifacts/windows") + $playerCommon
             if ($env:BE_VERIFY_INSTALL -eq '1') { $a += '-VerifyInstall' }
@@ -180,11 +186,10 @@ function Get-StageSteps([string]$Name) {
         'all' {
             return @(Get-StageSteps 'check') + @(Get-StageSteps 'test') + @(Get-StageSteps 'visual') + @(Get-StageSteps 'pack')
         }
-        'windows-release' { return @(Get-StageSteps 'windows') + @(Get-StageSteps 'pack') }
+        'windows-release' { return @(Get-StageSteps 'windows') + @(Get-StageSteps 'pack-release') }
         'android-release' { return @(Get-StageSteps 'android') }
         'ios-release' { return @(Get-StageSteps 'ios') }
         'web-release' { return @(Get-StageSteps 'web') }
-        'pack-release' { return @(Get-StageSteps 'pack') }
         default {
             $known = 'check,test,agent,kiri,visual,render,pack,windows,android,ios,web,minigame,hot,shader-lint,shader-probe,shader-verify,gate,all,windows-release,android-release,ios-release,web-release,pack-release,smoke'
             if ($Name -match '^(dev|staging|prod)\.') { return (Get-StageSteps ($Name -replace '^[^.]+\.', '')) }

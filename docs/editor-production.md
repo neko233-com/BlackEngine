@@ -10,7 +10,7 @@ macOS arm64 上的本轮检查使用[源码树默认 Release](fast-dev.md#选择
 | 桌面 Full 暂存 | [本地验收脚本](../tools/test-desktop-ready.ps1)在临时目录暂存 122 个文件、8 个应用。消费端 PATH 指向空目录，连续两次 `be editor startup-check` 共 1,693 ms，首次创建 Demo3D 工程，第二次复用 | 此处 Full 指[桌面分发配置](desktop-distribution.md)。未安装到用户目录，未计交互窗口首帧 |
 | 离线工具链与图形 | `be setup --offline --jobs 2` 与 `be setup --offline --verify` 合计 373 ms，编译器摘要与暂存时相同。外部编译器路径未覆盖安装版。独立的 `be doctor --context` 返回 `rgba8` | 完成无窗口上下文读回。界面输入、前台渲染和长时稳定性另验 |
 
-早期 macOS 诊断记录有 4,602 条，包含 4,378 条借入写入、168 条借入值逃逸和 56 条移动后使用。上一版主入口已在 209 个模块、5,243 个函数上清零。当前入口的模块数与编译器均有变化，以上两组数值分别留档。面板通过 `TakeRepaint()` 交给 [Workspace](../editor/src/Workspace.wang) 请求重绘，窗口管理器自行处理 `BlockInput`。迁移过程见[所有权变更记录](../openspec/changes/editor-wang-ownership/design.md)。
+早期 macOS 诊断记录有 4,602 条，包含 4,378 条借入写入、168 条借入值逃逸和 56 条移动后使用。上一版主入口已在 209 个模块、5,243 个函数上清零。当前入口的模块数与编译器均有变化，以上两组数值分别留档。面板通过 `TakeRepaint()` 交给 [Workspace](../editor/src/Workspace.wang) 请求重绘，窗口管理器自行处理 `BlockInput`。迁移过程见所有权变更记录。
 
 ### 定向复验
 

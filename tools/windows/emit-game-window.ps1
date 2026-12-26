@@ -1,7 +1,10 @@
 # Win32 clock, persistent project instance and title bar. Simulation,
 # transforms, pickups and camera are entirely supplied by the Wang project.
-param([Parameter(Mandatory)][string]$Unit)
+param([Parameter(Mandatory)][string]$Unit,[ValidateSet('', 'player-position')][string]$Hud='')
 $ErrorActionPreference='Stop'
+if ($Hud -eq 'player-position') {
+    Add-Content -LiteralPath $Unit -Encoding ascii -Value '#define BE_PLAYER_POSITION_HUD 1'
+}
 Add-Content -LiteralPath $Unit -Encoding utf8NoBOM -Value @'
 
 #include <algorithm>
@@ -47,6 +50,20 @@ struct ProjectSession {
     float instances[8192]{};
 #endif
     float score=-1, targets=-1;
+#ifdef BE_PLAYER_POSITION_HUD
+    bool gameplayPaused=false;
+    std::wstring lastCaption;
+    void setPaused(HWND win,WindowInput& input,bool value) {
+        if (gameplayPaused==value) return;
+        gameplayPaused=value;
+        carry=0;
+        input.clearTaps();
+        input.resetClock=true;
+        step(0,128);
+        step(0,0); // Re-arm the project's edge detector for the next transition.
+        reflect(win,input,false,0,0);
+    }
+#endif
     ProjectSession() {
         if (!code.game) throw std::runtime_error("Wang project startup failed");
     }
@@ -136,6 +153,16 @@ struct ProjectSession {
         int ticks=(std::min)(8,int(scaled/1000000000));
         unsigned held=input.buttons() | input.pad.held();
         unsigned buttons=held | input.pendingTaps();
+#ifdef BE_PLAYER_POSITION_HUD
+        if (gameplayPaused) {
+            carry=0;
+            step(0,0);
+            reflect(win,input,trace,0,0);
+            return 0;
+        }
+        held &= ~128u;
+        buttons &= ~128u;
+#endif
 #ifdef BE_PROFILE_IDS
         if (manual) {
             // A project can scale ticks internally. Temporarily request 1x;
@@ -176,6 +203,23 @@ struct ProjectSession {
             <<" bullets="<<poses[12]<<" gems="<<poses[13]<<" shield="<<poses[14]<<" choices="<<poses[15]
             <<" first="<<poses[16]<<" second="<<poses[17]<<" third="<<poses[18]<<"\n";
 #else
+#ifdef BE_PLAYER_POSITION_HUD
+        const LANGID language=GetUserDefaultUILanguage();
+        const bool traditional=PRIMARYLANGID(language)==LANG_CHINESE &&
+            (SUBLANGID(language)==SUBLANG_CHINESE_TRADITIONAL || SUBLANGID(language)==SUBLANG_CHINESE_HONGKONG ||
+             SUBLANGID(language)==SUBLANG_CHINESE_MACAU);
+        const bool chinese=PRIMARYLANGID(language)==LANG_CHINESE;
+        const wchar_t* status=gameplayPaused
+            ? (traditional ? L"已暫停 · 按 Enter 或 Esc 繼續" : chinese ? L"已暂停 · 按 Enter 或 Esc 继续" : L"Paused · press Enter or Esc to resume")
+            : (traditional ? L"WASD 移動　Q/E 環繞　Space 拾取　Esc 暫停" : chinese ? L"WASD 移动　Q/E 环绕　Space 拾取　Esc 暂停" : L"WASD move   Q/E orbit   Space pick up   Esc pause");
+        wchar_t caption[256];
+        swprintf_s(caption,L"%ls%ls   |   X %.2f  Y %.2f  Z %.2f   |   %ls",playerTag,projectTitle,
+                   double(poses[1]),double(poses[2]),double(poses[3]),status);
+        if (lastCaption!=caption) {
+            if (!SetWindowTextW(win,caption)) throw std::runtime_error("Window title update failed");
+            lastCaption=caption;
+        }
+#else
         if (score!=poses[1] || targets!=poses[3]) {
             score=poses[1]; targets=poses[3];
             wchar_t caption[208];
@@ -183,6 +227,7 @@ struct ProjectSession {
             swprintf_s(caption,L"%ls%ls   |   %.0f / %.0f   |   %ls   R: restart",playerTag,projectTitle,score,targets,controls);
             if (!SetWindowTextW(win,caption)) throw std::runtime_error("Window title update failed");
         }
+#endif
         if (trace) std::cerr<<"GAME ticks="<<ticks<<" buttons="<<(ticks ? buttons : 0)<<" phase="<<phase
             <<" yaw="<<poses[0]<<" score="<<poses[1]<<" flash="<<poses[2]<<" total="<<poses[3]
             <<" x="<<poses[4]<<" z="<<poses[6]<<" targetX="<<poses[8]<<" targetYaw="<<poses[11]<<"\n";

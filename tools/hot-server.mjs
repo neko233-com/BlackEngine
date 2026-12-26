@@ -10,11 +10,11 @@ import {pipeline} from 'node:stream/promises';
 import {pathToFileURL} from 'node:url';
 
 const FEED_NAME=/^(?:(?:bundle|manifest|texture|scene|audio)\.txt|[0-9a-f]{64}\.(?:becat|bechunk|bemesh|betex|beaudio|rgb))$/;
-const CDN_EXT=new Set(['.png','.jpg','.jpeg','.webp','.gif','.bin','.wav','.ogg','.mp3','.m4a','.json','.txt']);
+const CDN_EXT=new Set(['.png','.jpg','.jpeg','.webp','.gif','.bmp','.bin','.wav','.ogg','.mp3','.m4a','.mp4','.json','.txt']);
 const MIME=Object.freeze({
   '.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.gif':'image/gif',
   '.bin':'application/octet-stream','.wav':'audio/wav','.ogg':'audio/ogg','.mp3':'audio/mpeg',
-  '.m4a':'audio/mp4','.json':'application/json','.txt':'text/plain; charset=utf-8'
+  '.m4a':'audio/mp4','.mp4':'video/mp4','.bmp':'image/bmp','.json':'application/json','.txt':'text/plain; charset=utf-8'
 });
 const MODES=new Set(['auto','feed','cdn','static']);
 const DEFAULT_PORT=6570;
@@ -70,7 +70,7 @@ function corsHeaders() {
     'Access-Control-Allow-Origin':'*',
     'Access-Control-Allow-Methods':'GET, HEAD, OPTIONS',
     'Access-Control-Allow-Headers':'Range, If-None-Match',
-    'Access-Control-Expose-Headers':'Content-Length, Content-Type, ETag'
+    'Access-Control-Expose-Headers':'Accept-Ranges, Content-Range, Content-Length, Content-Type, ETag'
   };
 }
 
@@ -219,14 +219,33 @@ export async function createHotServer(options={}) {
           return;
         }
       }
-      res.writeHead(200,headers);
+      let status=200, start=0, end=size-1;
+      if (cdn && ext==='.mp4') {
+        headers['Accept-Ranges']='bytes';
+        const range=req.headers.range;
+        if (method==='GET' && range && (!req.headers['if-range'] || req.headers['if-range']===etag)) {
+          const match=/^bytes=(\d*)-(\d*)$/.exec(range);
+          if (match?.[1]) {
+            start=Number(match[1]);
+            if (match[2]) end=Math.min(end,Number(match[2]));
+          } else if (match?.[2]) start=Math.max(0,size-Number(match[2]));
+          else start=size;
+          if (start>end) {
+            send(res,416,{...headerBase,'Content-Range':'bytes */'+size});return;
+          }
+          headers['Content-Range']='bytes '+start+'-'+end+'/'+size;
+          headers['Content-Length']=String(end-start+1);
+          status=206;
+        }
+      }
+      res.writeHead(status,headers);
       if (method==='HEAD') {
         res.end();
         log(method+' '+pathname+' 200 '+size);
         return;
       }
-      await pipeline(file.createReadStream({autoClose:false}),res);
-      log(method+' '+pathname+' 200 '+size);
+      await pipeline(file.createReadStream({autoClose:false,...(status===206?{start,end}:{})}),res);
+      log(method+' '+pathname+' '+status+' '+headers['Content-Length']);
     } catch (error) {
       if (!res.headersSent) {
         log(method+' '+pathname+' 404');

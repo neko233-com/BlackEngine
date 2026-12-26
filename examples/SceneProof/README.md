@@ -43,9 +43,29 @@ M4 使用当前 Wang Release 通过新增 Full HD 画布的 VM 与 native 用例
 
 从 3D 原仓的 `ScenarioStates()` 取第 24 步，向原仓夕照渲染器 `anime.Review` 传入 1920×1080，偏航 0.32，得分 0。原生离线输出有 2,073,600 个非黑像素，左上 80 行中有 61 处相邻行颜色不同。PNG 重读的 RGBA CRC32 为 `2523288200`。
 
+独立 Demo3D 本地候选在正常 `Step` / `Render` 路径重现快速绕镜头时的地砖斜向高光接缝。地砖的两个三角形现在使用同一视角采样点。第 12 tick 的 1920×1080 原生软件离屏使用 0.32 弧度偏航，暗砖两半均为 RGB24 `1712184`，亮砖两半均为 `11250343`。PNG 回读 CRC32 为 `2573169874`，VM/native 各通过 3 项相关用例。窗口和 GPU 呈现待验。
+
+独立 Demo3D 的正常玩法回放从默认初态移动、绕镜头并拾取两枚晶石。第二次拾取在原生软件离屏 1920×1080 对照中，新目标附近有 48 个火花变化像素，旧目标区为 0。两枚晶石各计一次分，PNG 回读 CRC32 为 `875263272`。VM/native 各通过 3 项相关用例。窗口和 GPU 呈现待验。
+
+从 BlackEngine 仓库根目录复验高光回归。
+
+```powershell
+. ./scripts/guard.ps1
+$wang = Get-Wang
+Push-Location ../BlackEngine-Demo3D
+try {
+    Invoke-BeProcess $wang @('test','tests/demo_3d.test.wang','FastOrbitKeepsEachFloorTileInOneSpecularBand','--strict') 120
+    Invoke-BeProcess $wang @('test','tests/demo_3d.test.wang','FastOrbitKeepsEachFloorTileInOneSpecularBand','--strict','--native') 120
+} finally { Pop-Location }
+```
+
 独立 Demo3D 本地候选现有 `src/DuskFrame.wang` 作为可复验入口。Wang Release `D8DD0DF14D20` 的原生单帧复验得到同一 CRC32。显式输出路径已有文件时，入口在绘制前退出。
 
 独立 Demo2D 本地候选以 `a40f763` 为基线。Wang Release `D8DD0DF14D20` 下，使用 `Math.Abs` 后 VM 和 native 均选中同一第 355 tick，画面为夕照全景，含 4 个敌人、1 枚弹及 2 颗宝石。原生单帧入口直接采样 1920×1080，回读 RGBA CRC32 为 `3913877255`，有 877,060 像素与 320×180 最近邻放大不同。已有同名 PNG 时返回错误。独立候选的正式发布和实时窗口另验。
+
+独立 Demo2D 的紧凑场景修复邻近敌人之间的上色覆盖。在镜头已偏移的普通 `Render` 路径，后绘制敌人此前多画一行，将相邻角色边缘像素从 RGB24 `7869460` 改为 `16747610`。统一遮罩与上色的身体高度后，该像素保留 `7869460`，可见身体末行仍正常上色。VM/native 各通过 3 项，本轮复用夕照 Full HD 证据。
+
+独立 Demo2D 的紧凑场景在左上边界避让玩家。正常回放连续 100 步左上到达 `(16,16)`、镜头 `(0,0)`，HUD 移至底部，头部采样保留角色色 `9886975`。向下再走 16 步时，镜头仍在上边界，HUD 恢复顶部。当前 Wang Release 严格检查通过，定向 VM/native 各 1 项。未重绘独立夕照画面，实时窗口待验。
 
 ### 对照旧版 HUD 和太阳
 

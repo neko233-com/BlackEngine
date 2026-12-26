@@ -88,7 +88,6 @@ shader Lit {
 
 | 阶段 | 内容 | 状态 |
 |---|---|---|
-| W0 | 通过 OpenSpec 冻结 wang-shader 语法规格 | [planned]，与 W1 同批 |
 | W1 | 词法/语法/AST/语义/注解/std140/`format`；6 个内建 shader 源码 parse+check | 在跑 |
 | W2 | IR + 常量折叠 + DCE；`*.shader.json` 反射 | `planned` |
 | W3 | **SPIR-V 发射器（唯一后端）**，`spirv-val` 校验 | `planned` |

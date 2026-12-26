@@ -26,12 +26,12 @@ const assets=new Map([
   ["/base.betex",["application/octet-stream",Buffer.from("425458310100000001000000ffffffff","hex")]],
   ["/base.beaudio",["application/octet-stream",Buffer.from("42414b3180bb000001000000010000000100000000000000","hex")]],
 ]);
-for (const name of ["player","graphics","updates","geometry","audio","behavior","webgl2","asset_cache","texture_runtime"]) {
+for (const name of ["player","graphics","updates","geometry","audio","behavior","webgl2","asset_cache","texture_runtime","media"]) {
   assets.set("/"+name+".mjs",["text/javascript",await readFile(new URL("./"+name+".mjs",import.meta.url))]);
 }
 assets.set("/player.wgsl",["text/plain",await readFile(new URL("./player.wgsl",import.meta.url))]);
 
-const browser=await chromium.launch({headless:true,args:[
+const browser=await chromium.launch({headless:true,executablePath:process.env.BE_CHROME,args:[
   "--use-gl=angle","--use-angle=swiftshader","--enable-unsafe-swiftshader",
   "--enable-unsafe-webgpu","--use-webgpu-adapter=swiftshader",
 ]});

@@ -111,8 +111,8 @@ macOS Apple M4 的增量结果如下。
 以下是此前 Wang Release `34E52858…` 在 macOS 27.3 上的记录，独立于上表新 Release 的五个编辑器路径用例。
 
 - [Host 元数据探针](../editor/docs/linux-statx.md) 在 VM 和 native 上验证了 Linux 合成记录，以及真实 macOS 目录的类型、链接数、文件身份、时间和游标。Linux x64 和 arm64 的实际系统调用、窗口与工程操作仍待测。
-- 兄弟 Wang 仓的 `crates/wang-core/stdlib/tests/fs/BoundedPathProbe.wang` 在 VM 和 native 上通过 `--atomic-limit`、`--local` 和 `--special`。覆盖 255 单元文件名替换、29 层 32 项有序遍历、复制改名、流定位、锁、临时目录、0 到 1 MiB 限长读取、链接和 FIFO 拒绝。三项底层限读测试通过。复验见 `../wang/openspec/changes/desktop-bounded-files/verification.md`。
-- Windows 交叉链接仅确认 211,968 字节的 PE 生成成功。仍需在 Windows 上执行 `--long`、`--windows-root` 与 `--windows-link`，分别检查超 1024 字节路径、独立沙箱根及相对目录链接。系统不允许建立链接时记录诊断，保持该项未验证。详见 `../wang/openspec/changes/preserve-desktop-file-operations/verification.md`。
+- 兄弟 Wang 仓的 `crates/wang-core/stdlib/tests/fs/BoundedPathProbe.wang` 在 VM 和 native 上通过 `--atomic-limit`、`--local` 和 `--special`。覆盖 255 单元文件名替换、29 层 32 项有序遍历、复制改名、流定位、锁、临时目录、0 到 1 MiB 限长读取、链接和 FIFO 拒绝。三项底层限读测试通过。
+- Windows 交叉链接仅确认 211,968 字节的 PE 生成成功。仍需在 Windows 上执行 `--long`、`--windows-root` 与 `--windows-link`，分别检查超 1024 字节路径、独立沙箱根及相对目录链接。系统不允许建立链接时记录诊断，保持该项未验证。
 
 ### Windows 实机复验
 

@@ -103,9 +103,9 @@ if ($sourceWindow -or $Project -cin 'inspect','preview','patch','check') {
         $folder=Get-Item -LiteralPath $Project
     } else {
         if ($HeadlessArgs.Count -lt 2 -or $HeadlessArgs.Count%2 -ne 0 -or
-            $HeadlessArgs[1] -cnotin 'game','scene','player','library','production','agent' -or
-            ($Project -ceq 'preview' -and $HeadlessArgs[1] -cnotin 'game','scene') -or
-            ($Project -ceq 'patch' -and $HeadlessArgs[1] -cnotin 'game','scene','production')) {
+            $HeadlessArgs[1] -cnotin 'game','scene','player','library','production','agent','studio' -or
+            ($Project -ceq 'preview' -and $HeadlessArgs[1] -cnotin 'game','scene','studio') -or
+            ($Project -ceq 'patch' -and $HeadlessArgs[1] -cnotin 'game','scene','production','studio')) {
             throw "Usage: be editor $Project PROJECT SECTION [--key value ...]"
         }
         $folder=Get-Item -LiteralPath $HeadlessArgs[0]

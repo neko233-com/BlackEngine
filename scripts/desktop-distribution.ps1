@@ -81,7 +81,7 @@ function Get-BeAiAuthoringInputs([string]$Root) {
     $paths = [Collections.Generic.List[string]]::new()
     $exact = @(
         'src/editor/VfxNaming.wang','src/editor/VfxTextures.wang','src/editor/VfxStudio.wang',
-        'src/editor/AuthoringWindow.wang',
+        'src/editor/AuthoringWindow.wang','src/editor/ProjectStudio.wang',
         'src/editor/PixelStudio.wang','src/editor/AudioStudio.wang',
         'src/editor/AtlasStudio.wang','src/editor/TerrainStudio.wang',
         'src/tools/VfxStudioTool.wang','src/tools/PixelStudioTool.wang',
@@ -90,10 +90,6 @@ function Get-BeAiAuthoringInputs([string]$Root) {
         'tools/atlas-studio.ps1','tools/terrain-studio.ps1',
         'tools/github-mirror.ps1','tools/plugin-tags.ps1','tools/plugin-tags.csv',
         'tools/dcc-blender.ps1','tools/mcp-adapters.ps1',
-        'tools/test-vfx-studio.ps1','tools/test-pixel-studio.ps1','tools/test-audio-studio.ps1',
-        'tools/test-atlas-studio.ps1','tools/test-terrain-studio.ps1',
-        'tools/test-github-mirror.ps1','tools/test-plugin-tags.ps1','tools/test-dcc-mcp.ps1',
-        'tools/test-authoring-dock.ps1',
         'docs/vfx-studio.md','docs/pixel-studio.md','docs/audio-studio.md',
         'docs/atlas-studio.md','docs/terrain-studio.md',
         'docs/github-mirror.md','docs/plugin-tags.md','docs/dcc-mcp-adapters.md'
@@ -131,7 +127,7 @@ function Get-BeDesktopPlan {
     param([string]$Target,[ValidateSet('Core','Full')][string]$Profile='Core',[switch]$WithModel=($Profile -eq 'Full'),[switch]$WithDownloader=($Profile -eq 'Full'))
     $root=Split-Path $PSScriptRoot
     if (!$Target) { $Target=Get-BeBootstrapTarget }
-    if ($Target -cnotmatch '\A(windows|macos|linux)-(x64|arm64)\z') {throw "Unsupported desktop target: $Target"}
+    if ($Target -cnotmatch '\A(?:windows-x64|macos-arm64|linux-(?:x64|arm64))\z') {throw "Unsupported desktop target: $Target"}
     $ext=if ($Target.StartsWith('windows-')) {'.exe'} else {''}
     $pin=Read-BeGuiPin ([IO.File]::ReadAllText("$root/editor/wang.toml")) ([IO.File]::ReadAllText("$root/editor/wang.lock"))
     $release=[regex]::Match([IO.File]::ReadAllText("$root/wang.toml"),'(?m)^version\s*=\s*"([^"]+)"\s*$').Groups[1].Value
@@ -141,6 +137,14 @@ function Get-BeDesktopPlan {
     $apps['gltf-inspect']='src/tools/GltfInspect.wang'
     $inputs=@(Get-BeDesktopInputs $root) + @(Get-BeAiAuthoringInputs $root)
     if ($Profile -eq 'Full') {
+        $inputs+=@('packages/video/wang.toml','packages/video/README.md','packages/video/src/Video.wang',
+            'packages/video/src/ApplePlayer.wang','src/platform/Cursor.wang','docs/agent-cli.md')
+        if ($Target -cne 'windows-x64') {
+            $inputs+=@('src/core/Deflate.wang','src/core/Image.wang','src/core/Png.wang','src/core/PngDecode.wang',
+                'src/core/PngPalette.wang','src/core/WebP.wang','src/core/Gif.wang','src/core/RasterDecode.wang',
+                'src/graphics/DesktopGL.wang','packages/asset-library/src/Tga.wang','packages/asset-library/src/Gzip.wang',
+                'web/media.mjs','tools/stage-media.ps1')
+        }
         $apps.agent='src/AgentCli.wang'
         $apps['package-inspect']='src/tools/PackageInspect.wang'
         $apps['module-pack']='src/tools/ModulePack.wang'
@@ -181,38 +185,61 @@ function Get-BeDesktopPlan {
 }
 
 function New-BeDesktopApps($Plan,[string]$Root,[string]$Work,[string]$Wang) {
+    # One independent output per application. Match guard.ps1's two slots.
+    # Collect by name, then restore plan order for deterministic manifests.
+    $entries=$Plan.apps
+    $rows=@($entries.Keys | ForEach-Object -ThrottleLimit 2 -Parallel {
+        $ErrorActionPreference='Stop'
+        $name=$_
+        $base=$using:Root
+        $inputs=$using:entries
+        try {
+            . "$base/scripts/guard.ps1"
+            . "$base/scripts/desktop-distribution.ps1"
+            $app=New-BeDesktopApp $name $inputs[$name] $base $using:Work $using:Wang
+            @{name=$name;app=$app}
+        } catch { @{name=$name;failure=$_.Exception.Message} }
+    })
+    $results=@{}
+    foreach ($row in $rows) {
+        if ($row.ContainsKey('failure')) {throw "Desktop build failed for $($row.name): $($row.failure)"}
+        $results.Add($row.name,$row.app)
+    }
     $apps=[ordered]@{}
-    foreach ($name in $Plan.apps.Keys) {
-        $path=$Plan.apps[$name]
-        $opts=@{Wang=$Wang;Root=$Root;OutDir="$Work/bin-$name";Entry="$Root/$path";RequireOwnership=$true
-            TimeoutSeconds=420;SlotWaitSeconds=30;ExtraArgs=@('--backend','native','--no-plugins')}
-        if ($name -in 'editor','probe') {
-            $folder="$Root/editor"
-            $opts.Root=$folder
-            $opts.LockedEditor=$true
-        } elseif ($name -in 'agent','mmd-inspect','gltf-inspect','package-inspect','module-pack') {
-            $folder=$Root
-        } elseif ($name -eq 'fetch') {
-            . "$Root/tools/plugin.ps1"
-            $apps[$name]=New-BePluginSourceClient $Work $Wang
-            continue
-        } else {
-            $folder=Split-Path "$Root/$path"
-            if ((Split-Path -Leaf $folder) -ceq 'src') { $folder=Split-Path $folder }
-            $opts.LockedGui=$true
-        }
-        Push-Location -LiteralPath $folder
-        try { $built=Invoke-BeBuildBin @opts } finally { Pop-Location }
-        $digest=$built.Sha256
-        if ($IsWindows) {
-            # Only the fresh native output copy, never the build-cache object,
-            # third-party compiler or externally supplied downloader.
-            . "$Root/tools/windows/long-path.ps1"
-            $digest=Set-BeWindowsLongPath -File $built.Exe.FullName -Wang $Wang -Root $Root -Work $Work
-        }
-        $apps[$name]=@{path=$built.Exe.FullName;sha256=$digest}
+    foreach ($name in $entries.Keys) {
+        if (!$results[$name]) {throw "Missing desktop build result for $name"}
+        $apps[$name]=$results[$name]
     }
     $apps
+}
+
+function New-BeDesktopApp([string]$name,[string]$path,[string]$Root,[string]$Work,[string]$Wang) {
+    $opts=@{Wang=$Wang;Root=$Root;OutDir="$Work/bin-$name";Entry="$Root/$path";RequireOwnership=$true
+        TimeoutSeconds=420;SlotWaitSeconds=30;ExtraArgs=@('--backend','native','--no-plugins')}
+    if ($name -in 'editor','probe') {
+        $folder="$Root/editor"
+        $opts.Root=$folder
+        $opts.LockedEditor=$true
+    } elseif ($name -in 'agent','mmd-inspect','gltf-inspect','package-inspect','module-pack') {
+        $folder=$Root
+    } elseif ($name -eq 'fetch') {
+        . "$Root/tools/plugin.ps1"
+        return New-BePluginSourceClient $Work $Wang
+    } else {
+        $folder=Split-Path "$Root/$path"
+        if ((Split-Path -Leaf $folder) -ceq 'src') { $folder=Split-Path $folder }
+        $opts.LockedGui=$true
+    }
+    Push-Location -LiteralPath $folder
+    try { $built=Invoke-BeBuildBin @opts } finally { Pop-Location }
+    $digest=$built.Sha256
+    if ($IsWindows) {
+        # Only the fresh native output copy, never the build-cache object,
+        # third-party compiler or externally supplied downloader.
+        . "$Root/tools/windows/long-path.ps1"
+        $digest=Set-BeWindowsLongPath -File $built.Exe.FullName -Wang $Wang -Root $Root -Work $Work
+    }
+    @{path=$built.Exe.FullName;sha256=$digest}
 }
 
 # ../wang/LICENSE, Git blob c48c8fd54fdf20d1a7fc203ea587300e6e0301f1.

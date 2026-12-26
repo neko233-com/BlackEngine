@@ -8,6 +8,7 @@ import vm from "node:vm";
 import assert from "node:assert/strict";
 
 const dir = resolve(process.argv[2] || "");
+const simulator = process.argv.includes("--simulator");
 assert(existsSync(join(dir, "game.js")), "missing game.js");
 const req = createRequire(join(dir, "game.js"));
 const config = JSON.parse(readFileSync(join(dir, "game.json"), "utf8"));
@@ -38,13 +39,14 @@ let raf = null;
 const listeners = new Map();
 const storage = new Map();
 const api = {
-  platform: "ios",
+  platform: simulator ? "devtools" : "ios",
   getSystemInfoSync(){return {platform:"ios", model:"iPhone16,2", system:"iOS 18.0",
     windowWidth:960, windowHeight:540, pixelRatio:1, screenWidth:960, screenHeight:540,
     statusBarHeight:0, safeArea:{top:0,bottom:0,left:0,right:0}};},
   createCanvas(){return {width:960, height:540, addEventListener(){}, removeEventListener(){},
     getContext(name){assert.equal(name, "webgl2");return null;}};},
-  createMetalContext(){return bridge;},
+  createMetalContext(){return simulator ? null : bridge;},
+  getGPU: simulator ? async()=>{throw Error('当前环境不支持 WebGPU');} : undefined,
   getFileSystemManager(){
     return {
       readFile({filePath, success, fail}){

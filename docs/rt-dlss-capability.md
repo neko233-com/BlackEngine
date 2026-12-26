@@ -5,7 +5,7 @@
 ## 1. 只读搜索结论（本机仓库现状）
 
 - BlackEngine 全仓（`src` / `docs` / `tests`，`*.wang` / `*.md`）：**无任何** ray tracing / DLSS / NVAPI / DXR / BLAS / TLAS / raygen 代码。搜索到的 `RTX 2080 SUPER` 只是既有 Vulkan 文档里的硬件型号描述。
-- Wang 运行时 FFI（只读 `wang/docs/ffi.md`、`wang/openspec/specs/ffi-dllimport/spec.md`）：
+- Wang 运行时 FFI（只读 `wang/docs/ffi.md`）：
   - `Ptr.Resolve(dll, fn)` 解析 DLL 导出；`Ptr.CallI32/i64/ptr/f64/void(fn, ...)` 裸调用。
   - 参数上限：**整型+浮点总数 ≤ 14，浮点 ≤ 8**（checker 校验 fn + 最多 15 个 token）。本探测每次调用最多 4 参，远低于上限。
   - `Ptr.ToCstr` 在 native AOT 下**只接受字面量**——本文件所有 DLL 名与函数名均为字面量。

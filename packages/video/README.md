@@ -1,6 +1,12 @@
 # BlackEngine Video
 
-可选 Windows x64 Wang 库。通过 [Media Foundation Source Reader](https://learn.microsoft.com/en-us/windows/win32/medfound/processing-media-data-with-the-source-reader) 解码本地视频，输出引擎的 RGB `image.Image`。不依赖播放器窗口、浏览器或 FFmpeg 运行库。保留本包与引擎 `src/core` 的相对位置。
+## macOS 和 Web
+
+macOS 在 AppKit 主线程导入 `src/ApplePlayer.wang`，用 `movie.Open(v.host.dc,"assets/intro.mp4",false,v.width,v.height)` 将 AVPlayerView 附加到 wang-gui 的 NSView。网络源显式传入 `true` 和公开 HTTP(S) MP4 地址。使用 `Play()`、`Pause()`、`Status()` 和 `Close()`。状态 0 表示加载中，1 表示就绪，2 表示加载失败。关闭窗口前释放视图。Web 设置与代码接口见[媒体说明](../../docs/agent-cli.md#项目图片光标和视频)。
+
+## Windows x64
+
+本包提供 Wang 解码库。通过 [Media Foundation Source Reader](https://learn.microsoft.com/en-us/windows/win32/medfound/processing-media-data-with-the-source-reader) 解码本地视频，输出引擎的 RGB `image.Image`。不依赖播放器窗口、浏览器或 FFmpeg 运行库。保留本包与引擎 `src/core` 的相对位置。
 
 ```toml
 [dependencies]
@@ -38,4 +44,4 @@ if(movie.finished){Assert(video.restart(movie));}
 pwsh -NoProfile -File ./packages/video/test.ps1 -Ffmpeg ffmpeg
 ```
 
-测试需要本地带 lavfi 与 libx264 的 FFmpeg，仅在受管目录合成 96×64 的两种容器。检查 H.264 MP4 与 MOV 各 12 帧、方向与颜色、时间跨度、结尾、重定位、暂停、追帧和圆形显示。保存 `build/shots/video-frame.png` 与 `video-circle.png`。未验证其他编码、4K、硬件解码或实际帧率。无音轨输出、字幕、网络流、音画同步和跨平台播放器。
+测试需要本地带 lavfi 与 libx264 的 FFmpeg，仅在受管目录合成 96×64 的两种容器。检查 H.264 MP4 与 MOV 各 12 帧、方向与颜色、时间跨度、结尾、重定位、暂停、追帧和圆形显示。保存 `build/shots/video-frame.png` 与 `video-circle.png`。未验证其他编码、4K、硬件解码或实际帧率。Windows 解码器只输出视频帧。显式网络接口为 `video.OpenUrl(url)` 和 `video.PlayerUrl(url)`，使用 Media Foundation 读取公开 HTTP(S) MP4 地址。同步读取会阻塞，网络源应由专用线程负责打开、读取与释放。Windows 网络播放本版尚未实测。

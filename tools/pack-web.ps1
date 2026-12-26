@@ -16,6 +16,7 @@ param(
     [string]$MainScene,
     [switch]$Game,
     [switch]$Sprites,
+    [ValidateSet('', 'player-position')][string]$Hud='',
     [ValidatePattern('\A[0-9a-f]{64}\z')][string]$HotSchema,
     [System.Collections.IDictionary]$Identity,
     [int[]]$GamepadMap,
@@ -96,6 +97,7 @@ if ($Game) {
     throw 'Web identity requires -Game'
 }
 if ($Sprites -and (!$Game -or !$BaseTexture)) { throw 'Sprites require -Game and a BTX1 -BaseTexture atlas' }
+if ($Hud -and (!$Game -or $Sprites)) { throw 'Player-position HUD requires 3D project gameplay' }
 if ($Game -and (!$BaseScene -or !$PSBoundParameters.ContainsKey('Entry'))) {
     throw 'Web project builds require -BaseScene and a staged -Entry'
 }
@@ -151,11 +153,13 @@ if ($Bundle -or $UpdateUrl -or $PublicKey) {
 }
 
 $hostFiles = @('index.html', 'player.mjs', 'graphics.mjs', 'virtual_shadow_map_3d.mjs', 'player_vsm.wgsl', 'rt_accel.mjs', 'rt_probe.wgsl', 'temporal_gi.wgsl', 'visibility_buffer.mjs', 'visibility_buffer.wgsl', 'virtual-geometry-cull-mask.wgsl', 'live_clusters.mjs', 'webgl2.mjs', 'geometry.mjs', 'behavior.mjs', 'audio.mjs', 'updates.mjs', 'bundle.mjs', 'assetbundle.mjs', 'asset_cache.mjs', 'texture_runtime.mjs', 'scene-worker.mjs', 'player.wgsl', 'virtual-geometry.wgsl', 'virtual_geometry.mjs')
+$hostFiles += 'media.mjs'
 $standard = @('bundle.json','wang_wasm.wasm','wang.pack.json')
 $common = $hostFiles + @('app-icon.png','updates.json','base.betex','base.beaudio')
 $gameFiles = @('game.mjs','gameplay.mjs','gameplay.wasm')
 $moduleNames = @('modules.json','gameplay.pack.json','gameplay.wanglib')
 $known = $common + $standard + $gameFiles + @('base.bemesh','main.bemesh','sprites.wgsl','particles.mjs','post.mjs','virtual-geometry.wgsl','virtual-geometry.json','virtual-geometry.bin','virtual_shadow_map_3d.mjs','player_vsm.wgsl','rt_accel.mjs','rt_probe.wgsl','temporal_gi.wgsl','visibility_buffer.mjs','visibility_buffer.wgsl','virtual-geometry-cull-mask.wgsl', 'live_clusters.mjs')
+$known+=@('be-media.json','be-cursor.webp','be-cursor.png','be-video.mp4')
 if ($ModuleDirectory) { $known+=$moduleNames }
 if ($Sprites) {
     $hostFiles = @($hostFiles -ne 'player.wgsl') + 'sprites.wgsl'
@@ -224,9 +228,18 @@ try {
     }
     Copy-Item -LiteralPath "$IconDir/icon-192.png" -Destination "$stage/app-icon.png"
     $html = [IO.File]::ReadAllText("$stage/index.html")
+    if ($Project) {
+        . "$PSScriptRoot/stage-media.ps1"
+        $mediaFiles=@(Copy-BePlayerMedia $Project $stage)
+        if ($mediaFiles.Count) {
+            $files+=$mediaFiles
+            $html=$html.Replace('<canvas ','<canvas data-media ')
+        }
+    }
     if ($vgDir) { $html = $html.Replace('<canvas ', '<canvas data-virtual-geometry ') }
     if ($Quality) { $html = $html.Replace('<canvas ', ('<canvas data-quality="' + $Quality + '" ')) }
     if ($Game) {
+        if ($Hud -eq 'player-position') { $html = $html.Replace('<canvas ', '<canvas data-player-position-hud ' ) }
         if ($postVolume -and $postVolume.enabled) {
             # Share the native mini-game shader and resource lifecycle; change only its export.
             $source = [IO.File]::ReadAllText("$root/minigame/runtime/post.js").TrimEnd()
@@ -241,7 +254,8 @@ try {
             $volume = $postVolume | ConvertTo-Json -Compress
             $html = $html.Replace('<canvas ',"<canvas data-post='$volume' ")
         }
-        & "$root/web/compile-game.ps1" -Wang (Get-Wang) -Entry $Entry -Stage $stage -Sprites:$Sprites @compile
+        & "$root/web/compile-game.ps1" -Wang (Get-Wang) -Entry $Entry -Stage $stage `
+            -Sprites:$Sprites -ProjectGameplay:([bool]$Project) -Width $Width -Height $Height @compile
         if ([IO.File]::Exists("$stage/particles.mjs")) { $files += 'particles.mjs' }
         $hostSource = [IO.File]::ReadAllText("$root/web/game.mjs")
         $marker = 'const gamepadMap = standardPad;'

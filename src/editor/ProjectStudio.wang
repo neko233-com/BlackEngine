@@ -1,0 +1,260 @@
+// Bounded, data-only project authoring. No project code or file access here.
+import "PixelStudio.wang" as pixel;
+import "../core/Png.wang" as png;
+import "../core/PngDecode.wang" as decode;
+import "../../packages/wang-aseprite/src/lib.wang" as ase;
+import binary;
+@Version("1")
+
+pub fn Field(o:json,key:string)->string{
+    if(Json.Type(o)!="object" || Json.Type(Json.Get(o,key))!="string"){return "";}
+    return Json.AsString(Json.Get(o,key));
+}
+pub fn Fields(o:json,names:string)->bool{
+    if(Json.Type(o)!="object"){return false;}
+    let keys=Json.Keys(o);
+    for i in 0..keys.Len(){
+        let key=keys.Get(i);
+        if(key=="" || key.Contains("|") || !names.Contains("|"+key+"|")){return false;}
+    }
+    return true;
+}
+pub fn Integer(o:json,key:string,fallback:int64)->int64{
+    if(!Json.Has(o,key)){return fallback;}
+    let v=Json.Get(o,key);
+    if(Json.Type(v)!="int" && Json.Type(v)!="number"){return -1;}
+    let n=Json.AsI64(v);
+    if(n<0 || Json.Stringify(v)!=ToString(n)){return -1;}
+    return n;
+}
+pub fn Blob(values:List<int64>)->bytes{
+    let b=Bytes.New(values.Len());
+    for i in 0..values.Len(){b[i]=values.Get(i) as int32;}
+    return b;
+}
+fn Size(w:int64,h:int64)->bool{return w>0 && h>0 && w<=256 && h<=256;}
+pub class Grid {
+    w:int64;h:int64;tiles:bool;cells:List<int64>;error:string;
+    map:json;layer:int64;frames:int64;queue:List<int32>;
+    pub fn Copy()->List<int64>{
+        let out:List<int64> = List.New();
+        for i in 0..self.cells.Len(){out.Push(self.cells.Get(i));}
+        return out;
+    }
+    pub fn Restore(values:List<int64>){
+        if(values.Len()!=self.cells.Len()){return;}
+        for i in 0..values.Len(){self.cells.Set(i,values.Get(i));}
+    }
+    fn Visit(i:int32,old:int64,value:int64){
+        if(self.cells.Get(i)==old){self.cells.Set(i,value);self.queue.Push(i);}
+    }
+    fn Flood(at:int32,value:int64){
+        let old=self.cells.Get(at);
+        if(old==value){return;}
+        self.Visit(at,old,value);
+        let w=self.w as int32;
+        while(self.queue.Len()>0){
+            let i=self.queue.Pop();
+            if(i%w>0){self.Visit(i-1,old,value);}
+            if(i%w<w-1){self.Visit(i+1,old,value);}
+            if(i>=w){self.Visit(i-w,old,value);}
+            if(i+w<self.cells.Len()){self.Visit(i+w,old,value);}
+        }
+    }
+    pub fn Paint(tool:string,x:int64,y:int64,x2:int64,y2:int64,value:int64)->bool{
+        if(self.error!="" || x<0 || y<0 || x>=self.w || y>=self.h ||
+           x2<0 || y2<0 || x2>=self.w || y2>=self.h || value<0 || value>4294967295){return false;}
+        let start=(y*self.w+x) as int32;
+        if(tool=="erase"){self.cells.Set(start,0);return true;}
+        if(tool=="point"){self.cells.Set(start,value);return true;}
+        if(tool=="fill"){self.Flood(start,value);return true;}
+        let left=Math.Imin(x,x2);let top=Math.Imin(y,y2);
+        let right=Math.Imax(x,x2);let bottom=Math.Imax(y,y2);
+        if(tool=="line"){
+            let count=Math.Imax(1,Math.Imax(right-left,bottom-top));
+            var t:int64=0;
+            while(t<=count){
+                let px=(x*(count-t)+x2*t+count/2)/count;
+                let py=(y*(count-t)+y2*t+count/2)/count;
+                self.cells.Set((py*self.w+px) as int32,value);t+=1;
+            }
+            return true;
+        }
+        if(tool!="rect" && tool!="box"){return false;}
+        var row=top;
+        while(row<=bottom){
+            var col=left;
+            while(col<=right){
+                if(tool=="box" || col==left || col==right || row==top || row==bottom){
+                    self.cells.Set((row*self.w+col) as int32,value);
+                }
+                col+=1;
+            }
+            row+=1;
+        }
+        return true;
+    }
+    pub fn Apply(ops:json)->bool{
+        if(Json.Type(ops)!="array" || Json.Len(ops)>1024){self.error="Expected up to 1024 operations";return false;}
+        var i:int64=0;
+        while(i<Json.Len(ops)){
+            let op=Json.Get(ops,"["+ToString(i)+"]");
+            let tool=Field(op,"op");
+            var keys="|op|x|y|x2|y2|rgb|alpha|";
+            if(self.tiles){keys="|op|x|y|x2|y2|gid|";}
+            if(!Fields(op,keys)){self.error="Unknown operation field at index "+ToString(i);return false;}
+            let x=Integer(op,"x",-1);let y=Integer(op,"y",-1);
+            var v=Integer(op,"gid",-1);
+            if(!self.tiles){
+                let rgb=Integer(op,"rgb",-1);let alpha=Integer(op,"alpha",255);
+                if(rgb<0 || rgb>16777215 || alpha<0 || alpha>255){v=-1;}
+                else{v=rgb*256+alpha;}
+            }
+            if(tool=="erase"){v=0;}
+            if(!self.Paint(tool,x,y,Integer(op,"x2",x),Integer(op,"y2",y),v)){
+                self.error="Invalid operation at index "+ToString(i);return false;
+            }
+            i+=1;
+        }
+        return true;
+    }
+    pub fn Rgba()->List<int64>{
+        let out:List<int64> = List.New();
+        for i in 0..self.cells.Len(){
+            let v=self.cells.Get(i);
+            out.Push(pixel.RgbaRedOf(v));out.Push(pixel.RgbaGreenOf(v));
+            out.Push(pixel.RgbaBlueOf(v));out.Push(pixel.AlphaOf(v));
+        }
+        return out;
+    }
+    pub fn SetTileset(file:string,w:int64,h:int64)->bool{
+        let size=Integer(self.map,"tilewidth",0);
+        if(!self.tiles || size<1 || !Size(w,h) || w%size!=0 || h%size!=0){return false;}
+        let count=(w/size)*(h/size);
+        for i in 0..self.cells.Len(){if(self.cells.Get(i)%268435456>count){return false;}}
+        let sheet=Json.Parse(r#"{"firstgid":1,"name":"Tiles","margin":0,"spacing":0}"#);
+        Json.Put(sheet,"image",Json.FromString(file));
+        Json.Put(sheet,"imagewidth",Json.FromI64(w));Json.Put(sheet,"imageheight",Json.FromI64(h));
+        Json.Put(sheet,"tilewidth",Json.FromI64(size));Json.Put(sheet,"tileheight",Json.FromI64(size));
+        Json.Put(sheet,"columns",Json.FromI64(w/size));Json.Put(sheet,"tilecount",Json.FromI64(count));
+        let sheets=Json.Array();Json.Push(sheets,sheet);Json.Put(self.map,"tilesets",sheets);return true;
+    }
+    fn MapBytes()->bytes{
+        let data=Json.Array();
+        for i in 0..self.cells.Len(){Json.Push(data,Json.FromI64(self.cells.Get(i)));}
+        let layers=Json.Get(self.map,"layers");
+        let next=Json.Array();
+        var index:int64=0;
+        while(index<Json.Len(layers)){
+            let layer=Json.Get(layers,"["+ToString(index)+"]");
+            if(index==self.layer){Json.Put(layer,"data",data);}
+            Json.Push(next,layer);index+=1;
+        }
+        Json.Put(self.map,"layers",next);
+        return Json.Stringify(self.map).AsBytes();
+    }
+    // Merge adjacent pixels to stay within tools/icon.ps1's SVG limits.
+    fn Icon()->bytes{
+        if(self.tiles || self.w!=self.h || self.error!=""){return Bytes.New(0);}
+        let size=ToString(self.w);
+        let parts:List<string> = List.New();
+        parts.Push(r#"<svg xmlns="http://www.w3.org/2000/svg" width="512" height="512" viewBox="0 0 "#+size+" "+size+r#"">"#);
+        var i:int32=0;
+        while(i<self.cells.Len()){
+            let start=i;let v=self.cells.Get(i);i+=1;
+            while(i<self.cells.Len() && i%self.w!=0 && self.cells.Get(i)==v){i+=1;}
+            if(v%256==0){continue;}
+            if(parts.Len()>=2048){return Bytes.New(0);}
+            let rgb=Bytes.New(3);binary.write_be(rgb,0,3,v/256);
+            var opacity="";
+            if(v%256!=255){opacity=" fill-opacity=\"0."+ToString(1000+(v%256*1000+127)/255).Substr(1,3)+"\"";}
+            parts.Push("<rect x=\""+ToString(start%self.w)+"\" y=\""+ToString(start/self.w)+
+                "\" width=\""+ToString(i-start)+"\" height=\"1\" fill=\"#"+Crypto.HexEncode(rgb)+"\""+opacity+"/>");
+        }
+        if(parts.Len()==1){return Bytes.New(0);}
+        parts.Push("</svg>");
+        return parts.Join("\n").AsBytes();
+    }
+    pub fn Export(path:string)->bytes{
+        if(path.EndsWith(".svg")){return self.Icon();}
+        return self.Encode(path.EndsWith(".aseprite"));
+    }
+    pub fn Encode(aseprite:bool)->bytes{
+        if(self.error!=""){return Bytes.New(0);}
+        if(self.tiles){return self.MapBytes();}
+        if(!aseprite){return Blob(png.EncodeRgba(self.w,self.h,self.Rgba()));}
+        // A flattened RGBA frame, one visible layer named "Art", one raw cel.
+        let n=self.w*self.h*4;
+        let b=Bytes.New((197+n) as int32);
+        binary.write_le(b,0,4,197+n);binary.write_le(b,4,2,0xa5e0);
+        binary.write_le(b,6,2,1);binary.write_le(b,8,2,self.w);binary.write_le(b,10,2,self.h);
+        b[12]=32;b[14]=1;b[18]=100;b[34]=1;b[35]=1;
+        binary.write_le(b,128,4,69+n);binary.write_le(b,132,2,0xf1fa);
+        b[134]=2;b[136]=100;b[140]=2;
+        b[144]=27;binary.write_le(b,148,2,0x2004);b[150]=1;b[162]=255;
+        b[166]=3;b[168]=65;b[169]=114;b[170]=116;
+        binary.write_le(b,171,4,26+n);binary.write_le(b,175,2,0x2005);b[183]=255;
+        binary.write_le(b,193,2,self.w);binary.write_le(b,195,2,self.h);
+        for i in 0..self.cells.Len(){binary.write_be(b,197+4*i,4,self.cells.Get(i));}
+        return b;
+    }
+}
+pub fn Blank(w:int64,h:int64,tiles:bool,tileSize:int64)->Grid{
+    let g=new Grid{w:w,h:h,tiles:tiles,cells:List.New(),error:"",map:Json.Object(),layer:0,frames:1,queue:List.New()};
+    if(!Size(w,h)){g.error="Expected dimensions 1..256";return g;}
+    for i in 0..(w*h) as int32{g.cells.Push(0);}
+    if(tiles){
+        if(tileSize<1 || tileSize>1024){g.error="Invalid tile size";return g;}
+        g.map=Json.Parse(r#"{"type":"map","version":"1.10","orientation":"orthogonal","renderorder":"right-down","infinite":false,"nextlayerid":2,"nextobjectid":1,"tilesets":[]}"#);
+        Json.Put(g.map,"width",Json.FromI64(w));Json.Put(g.map,"height",Json.FromI64(h));
+        Json.Put(g.map,"tilewidth",Json.FromI64(tileSize));Json.Put(g.map,"tileheight",Json.FromI64(tileSize));
+        let layer=Json.Parse(r#"{"id":1,"name":"Ground","type":"tilelayer","opacity":1,"visible":true,"x":0,"y":0}"#);
+        Json.Put(layer,"width",Json.FromI64(w));Json.Put(layer,"height",Json.FromI64(h));
+        let layers=Json.Array();Json.Push(layers,layer);Json.Put(g.map,"layers",layers);
+    }
+    return g;
+}
+fn Failed(message:string)->Grid{
+    let g=Blank(1,1,false,1);g.error=message;return g;
+}
+pub fn MapGrid(map:json,layer:int64)->Grid{
+    if(Json.Type(map)!="object"){return Failed("Expected a Tiled map object");}
+    let layers=Json.Get(map,"layers");
+    let w=Integer(map,"width",0);let h=Integer(map,"height",0);
+    if(!Size(w,h) || (Json.Has(map,"infinite") && Json.Stringify(Json.Get(map,"infinite"))!="false") || Json.Type(layers)!="array" ||
+       layer<0 || layer>=Json.Len(layers)){return Failed("Expected a finite Tiled JSON map and layer index");}
+    let selected=Json.Get(layers,"["+ToString(layer)+"]");
+    let data=Json.Get(selected,"data");
+    if(Field(selected,"type")!="tilelayer" || Integer(selected,"width",w)!=w ||
+       Integer(selected,"height",h)!=h || Json.Type(data)!="array" || Json.Len(data)!=w*h){
+        return Failed("Expected a map-sized tilelayer with array data");
+    }
+    let g=Blank(w,h,true,1);g.map=Json.Parse(Json.Stringify(map));g.layer=layer;
+    for i in 0..g.cells.Len(){
+        let gid=Integer(data,"["+ToString(i)+"]",-1);
+        if(gid<0 || gid>4294967295){return Failed("Invalid tile GID");}
+        g.cells.Set(i,gid);
+    }
+    return g;
+}
+pub fn Pixels(w:int64,h:int64,rgba:bytes)->Grid{
+    if(!Size(w,h) || rgba.Len()!=w*h*4){return Failed("Expected RGBA frame up to 256 x 256");}
+    let g=Blank(w,h,false,1);
+    for i in 0..g.cells.Len(){
+        let p=i*4;
+        g.cells.Set(i,pixel.PackRgba(rgba[p] as int64,rgba[p+1] as int64,rgba[p+2] as int64,rgba[p+3] as int64));
+    }
+    return g;
+}
+pub fn Sprite(raw:bytes,aseprite:bool,frame:int64)->Grid{
+    if(aseprite){
+        let doc=ase.Parse(raw);
+        if(!doc.Ok || !Size(doc.Width,doc.Height) || frame<0 || frame>=doc.Frames.Len()){return Failed("Invalid Aseprite source, size or frame");}
+        let comp=ase.CompositeFrame(doc,frame);
+        if(!comp.Ok){return Failed(comp.Error);}
+        let g=Pixels(doc.Width,doc.Height,comp.Pixels);g.frames=doc.Frames.Len();return g;
+    }
+    let img=decode.Decode(raw,65536);
+    if(!img.ok || frame!=0){return Failed("Expected truecolor PNG and frame 0");}
+    return Pixels(img.width,img.height,img.data);
+}

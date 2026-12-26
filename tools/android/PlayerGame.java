@@ -88,11 +88,30 @@ final class PlayerGame {
         int batch = input.consume();
         buttons = batch & 255;
         int held = batch >>> 8;
+        if (PlayerConfig.PLAYER_POSITION_HUD) {
+            buttons &= 127;
+            held &= 127;
+        }
         if (ticks > 1 && buttons != held) {
             step(1,buttons);
             step(ticks-1,held);
         } else step(ticks,buttons);
         steps += ticks;
+    }
+
+    void pauseTransition() {
+        fraction=0;
+        step(0,128);
+        step(0,0); // Re-arm the project's edge detector for the next transition.
+        buttons=lastButtons=0;
+        ticks=0;
+    }
+
+    void pauseFrame() {
+        fraction=0;
+        buttons=lastButtons=0;
+        ticks=0;
+        step(0,0);
     }
 
     String state() {

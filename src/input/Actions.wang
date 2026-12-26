@@ -1,10 +1,10 @@
 // BlackEngine input abstraction - Action Map + bindings.
 //
 // Pure Wang: no host window, no wall clock, no random source. The caller feeds
-// the currently down key/button tokens into MapUpdate (or router_update) once
+// the currently down key/button tokens into MapUpdate (or RouterUpdate) once
 // per frame and reads held / pressed / released / value / x / y from the
 // resulting action state. Analog sources (gamepad sticks, mouse axes) are fed
-// through map_set_axis / map_set_mouse before the update.
+// through MapSetAxis / MapSetMouse before the update.
 //
 // Binding kinds:
 //   key | button  digital token, active while the token is in down_keys
@@ -76,7 +76,7 @@ pub class ActionState {
     }
 
     fn SetBindingScale(slot: int32, scale: float64) -> bool {
-        if (slot < 0 || slot >= self.bindings.Len()) { return false; }
+        if (slot < 0 || slot >= self.bindings.Len() || !IsFinite(scale)) { return false; }
         self.bindings.Get(slot).scale = scale;
         return true;
     }
@@ -144,12 +144,13 @@ pub class ActionMap {
     }
 
     fn SetAxis(name: string, value: float64) {
+        let sample = FiniteOrZero(value);
         let idx = MapAxisIndex(self, name);
         if (idx >= 0) {
-            self.axes.Get(idx as int32).value = value;
+            self.axes.Get(idx as int32).value = sample;
             return;
         }
-        self.axes.Push(new AxisState { name: name, value: value });
+        self.axes.Push(new AxisState { name: name, value: sample });
     }
 
     fn ClearAxes() {
@@ -190,6 +191,17 @@ pub class ActionRouter {
 // ---------------------------------------------------------------------------
 // scalar helpers
 // ---------------------------------------------------------------------------
+
+fn IsFinite(value: float64) -> bool {
+    let bits = Math.Float64ToBits(value);
+    return bits < 0x7ff0_0000_0000_0000 ||
+        (bits >= 0x8000_0000_0000_0000 && bits < 0xfff0_0000_0000_0000);
+}
+
+fn FiniteOrZero(value: float64) -> float64 {
+    if (IsFinite(value)) { return value; }
+    return 0.0;
+}
 
 fn Clampf(v: float64, lo: float64, hi: float64) -> float64 {
     if (v < lo) {
@@ -275,6 +287,7 @@ pub fn MapActionCount(m: ActionMap) -> int64 {
 // Store an independent binding and return its stable slot within the action.
 // MapReset clears input state, never the registered bindings.
 pub fn MapBind(m: ActionMap, action: string, b: Binding) -> int32 {
+    if (!IsFinite(b.scale)) { return -1; }
     let idx = MapAddAction(m, action);
     let a = m.actions.Get(idx as int32);
     return a.Attach(b);
@@ -330,6 +343,7 @@ pub fn MapBindKey2d(m: ActionMap, action: string, up: string, down: string, left
 }
 
 pub fn MapSetDeadZone(m: ActionMap, action: string, dead_zone: float64) -> void {
+    if (!IsFinite(dead_zone)) { return; }
     let idx = MapAddAction(m, action);
     let a = m.actions.Get(idx as int32);
     a.SetDeadZone(dead_zone);
@@ -410,9 +424,9 @@ fn BindingValue(m: ActionMap, b: Binding, keys: List<string>) -> float64 {
     return 0.0;
 }
 
-// Recompute every action for this frame from the down tokens.
+// Recompute every action using token membership. Duplicate tokens cannot
+// contribute twice, so the caller's list needs no copy.
 pub fn MapUpdate(m: ActionMap, down_keys: List<string>) -> void {
-    let keys = NormalizeKeys(down_keys);
     var i: int32 = 0;
     let n = m.actions.Len();
     while (i < n) {
@@ -425,7 +439,7 @@ pub fn MapUpdate(m: ActionMap, down_keys: List<string>) -> void {
         let bn = a.bindings.Len();
         while (j < bn) {
             let b = a.bindings.Get(j);
-            let raw = BindingValue(m, b, keys);
+            let raw = BindingValue(m, b, down_keys);
             if (b.channel == CH_X) {
                 vx += raw;
                 has_vec = true;
@@ -437,40 +451,40 @@ pub fn MapUpdate(m: ActionMap, down_keys: List<string>) -> void {
             }
             j += 1;
         }
-        var out_scalar = Clampf(scalar, -1.0, 1.0);
-        var out_x = vx;
-        var out_y = vy;
-        var magnitude: float64 = 0.0;
+        let zone = FiniteOrZero(a.dead_zone);
+        var value: float64 = 0.0;
+        var out_x: float64 = 0.0;
+        var out_y: float64 = 0.0;
         if (has_vec) {
-            magnitude = Math.Sqrt(vx * vx + vy * vy);
+            out_x = FiniteOrZero(vx);
+            out_y = FiniteOrZero(vy);
+            var magnitude = Math.Sqrt(out_x * out_x + out_y * out_y);
             if (magnitude > 1.0) {
-                out_x = vx / magnitude;
-                out_y = vy / magnitude;
+                if (!IsFinite(magnitude)) {
+                    // A finite vector can overflow when it is squared.
+                    let largest = Math.Max(Math.Abs(out_x), Math.Abs(out_y));
+                    out_x /= largest;
+                    out_y /= largest;
+                    magnitude = Math.Sqrt(out_x * out_x + out_y * out_y);
+                }
+                out_x /= magnitude;
+                out_y /= magnitude;
                 magnitude = 1.0;
             }
-            if (magnitude < a.dead_zone) {
+            if (magnitude < zone) {
                 out_x = 0.0;
                 out_y = 0.0;
-                magnitude = 0.0;
+            } else {
+                value = magnitude;
             }
         } else {
-            magnitude = Math.Abs(out_scalar);
-            if (magnitude < a.dead_zone) {
-                magnitude = 0.0;
-                out_scalar = 0.0;
+            let out_scalar = Clampf(FiniteOrZero(scalar), -1.0, 1.0);
+            let magnitude = Math.Abs(out_scalar);
+            if (magnitude > 0.0 && magnitude >= zone) {
+                value = out_scalar;
             }
         }
-        var active = magnitude > 0.0;
-        if (out_scalar != 0.0) {
-            active = true;
-        }
-        var value: float64 = 0.0;
-        if (has_vec) {
-            value = magnitude;
-        } else if (magnitude > 0.0) {
-            value = out_scalar;
-        }
-        a.Record(active, value, out_x, out_y);
+        a.Record(value != 0.0, value, out_x, out_y);
         i += 1;
     }
     m.FinishUpdate();

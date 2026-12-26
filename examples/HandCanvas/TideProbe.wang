@@ -1,6 +1,7 @@
-// HD fragment proof only. A desktop window is never an acceptable fallback.
+// Portrait fragment proof only. The gaze mode uses Full HD and one PNG.
 import gui;
 import os;
+import png;
 import checksum;
 import "../../packages/skinned-mesh/src/PreviewGL.wang" as preview;
 import "../ChronoArena/src/Capture.wang" as capture;
@@ -10,19 +11,26 @@ import "src/Tide.wang" as tide;
 @Version("1")
 
 fn Frame(h:preview.Host,s:gui.MeshShader,t:gui.Texture,f:layout.Frame,
-         bank:int64,us:int64,hold:bool,save:bool)->bytes {
+         bank:int64,us:int64,hold:bool,save:bool,gaze:bool)->bytes {
+    let w=h.canvas.width;
+    let height=h.canvas.height;
     h.Begin(false);
     gui.begin_shader(s,t);
-    portrait.Uniforms(s,14,us,1280,720,f.artX,f.artY,f.side,f.h,bank,0);
-    // Hold the chain at its centre-view angles without freezing the glow,
-    // face, foil, dial, camera or particle layers.
+    portrait.Uniforms(s,14,us,w,height,f.artX,f.artY,f.side,f.h,bank,0);
     if (hold) {
         let a=((us%6000000) as float64)*6.283185307179586/6000000.0;
-        gui.mesh_uniform(s,"tideJoint",tide.Upper(a,0),tide.Lower(a,0),3.0,4.8);
+        if (gaze) {
+            let centred=tide.Gaze(a,0,0);
+            gui.mesh_uniform(s,"tideGaze",centred.x,centred.y,centred.lid,0.0);
+        } else {
+            gui.mesh_uniform(s,"tideJoint",tide.Upper(a,0),tide.Lower(a,0),3.0,4.8);
+        }
     }
     h.Quad();
     gui.end_shader(s);
-    let pixels=capture.Read(1280,720,"Tide-HD-"+ToString(bank),save);
+    var label="Tide-HD-"+ToString(bank);
+    if (gaze) { label="Tide-gaze-"+ToString(us); }
+    let pixels=capture.Read(w,height,label,save);
     Assert(Ptr.CallI32(preview.Gl("glGetError"))==0);
     h.End();
     return pixels;
@@ -47,9 +55,55 @@ fn Compare(a:bytes,b:bytes,f:layout.Frame,bank:int64) {
     Assert(pearl>100 && tip>25 && outside==0);
 }
 
+fn CompareEye(a:bytes,b:bytes,f:layout.Frame) {
+    let size=625.0/(f.side as float64);
+    let cs=Math.Cos(0.09);
+    let sn=Math.Sin(0.09);
+    var eye:int64=0;
+    var outside:int64=0;
+    var i:int32=0;
+    while (i<a.Len()) {
+        if (a[i]!=b[i] || a[i+1]!=b[i+1] || a[i+2]!=b[i+2]) {
+            let x=((((i/4%1920) as float64)+0.5)-(f.artX as float64))*size-300.0;
+            let y=((((i/4/1920) as float64)+0.5)-(f.artY as float64))*size-198.0;
+            let qx=x*cs+y*sn;
+            let qy=y*cs-x*sn;
+            if (Math.Abs(qx)<=27.0 && Math.Abs(qy)<=7.5) { eye+=1; }
+            else { outside+=1; }
+        }
+        i+=4;
+    }
+    Io.Println("tide gaze eye="+ToString(eye)+" outside="+ToString(outside));
+    Assert(eye>35 && outside==0);
+}
+
+fn GazeProof(h:preview.Host,s:gui.MeshShader,t:gui.Texture,f:layout.Frame,path:string) {
+    let opened=Frame(h,s,t,f,900,0,false,false,true);
+    CompareEye(opened,Frame(h,s,t,f,900,0,true,false,true),f);
+    // The lid reaches full closure at phase 2.4. Changing only the gaze
+    // uniform at that time cannot change the composited pixels.
+    let closed=Frame(h,s,t,f,900,2291831,false,false,true);
+    let fixed=Frame(h,s,t,f,900,2291831,true,false,true);
+    let crc=checksum.crc32(closed);
+    Assert(crc==checksum.crc32(fixed));
+    Io.Println("tide closed gaze crc="+ToString(crc));
+    Assert(checksum.crc32(opened)==checksum.crc32(Frame(h,s,t,f,900,6000000,false,false,true)));
+    let sample=((f.artY+198*f.side/625)*1920+f.artX+300*f.side/625)*4;
+    let p=sample as int32;
+    Assert(opened[p]+opened[p+1]+opened[p+2]>0);
+    let out=png.encode_rgba8(opened,0,1920,1080,7680,33554432);
+    Assert(out.ok && Json.AsBool(Json.Get(Sys.FsWriteByteBuf(path,out.data),"ok")));
+}
+
 fn main() {
+    let args=Os.Args();
+    let gaze=args.Len()==2 && args.Get(0)=="--gaze";
+    Assert(args.Len()==0 || (gaze && !Json.AsBool(Json.Get(Sys.FsExists(args.Get(1)),"value"))));
+    var w:int32=1280;
+    var height:int32=720;
+    if (gaze) { w=1920; height=1080; }
     Assert(preview.Mode(os.platform(),true)=="offscreen");
-    let h=preview.Open("Tide",1280,720,true);
+    let h=preview.Open("Tide",w,height,true);
     Assert(h.windows.Len()==0 && h.context.Current());
     let t=gui.texture("examples/card-lighting/starfall.png");
     Assert(t.width==1254 && t.height==1254);
@@ -58,15 +112,22 @@ varying vec2 uv;
 void main(){uv=vec2(.5,.5)+gl_Vertex.xy*vec2(.5,-.5);gl_Position=gl_Vertex;}
 "#,portrait.Fragment(true,true,true,true,false));
     if (shader.error!="") { Panic(shader.error); }
-    let f=layout.Fit(0,0,1280,720);
-    Assert(f.ok && f.side==472);
-    let left=Frame(h,shader,t,f,-900,0,false,false);
-    Compare(left,Frame(h,shader,t,f,-900,0,true,false),f,-900);
-    let right=Frame(h,shader,t,f,900,0,false,true);
-    Compare(right,Frame(h,shader,t,f,900,0,true,false),f,900);
-    Assert(checksum.crc32(right)==checksum.crc32(Frame(h,shader,t,f,900,6000000,false,false)));
+    let f=layout.Fit(0,0,w,height);
+    Assert(f.ok);
+    if (gaze) {
+        Assert(f.side==706);
+        GazeProof(h,shader,t,f,args.Get(1));
+    } else {
+        Assert(f.side==472);
+        let left=Frame(h,shader,t,f,-900,0,false,false,false);
+        Compare(left,Frame(h,shader,t,f,-900,0,true,false,false),f,-900);
+        let right=Frame(h,shader,t,f,900,0,false,true,false);
+        Compare(right,Frame(h,shader,t,f,900,0,true,false,false),f,900);
+        Assert(checksum.crc32(right)==checksum.crc32(Frame(h,shader,t,f,900,6000000,false,false,false)));
+    }
     gui.release_shader(shader);
     gui.release_texture(t);
     h.Close();
-    Io.Println("TIDE HD offscreen PASS");
+    if (gaze) { Io.Println("TIDE gaze 1920x1080 offscreen PASS"); }
+    else { Io.Println("TIDE HD offscreen PASS"); }
 }

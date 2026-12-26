@@ -7,9 +7,10 @@ function Get-BeImports([string]$Root,[string]$Path) {
     foreach ($hit in [regex]::Matches($body,'(?m)^[ \t]*import\s+"([^"\r\n]+\.wang)"')) {
         $full=[IO.Path]::GetFullPath($hit.Groups[1].Value,[IO.Path]::GetDirectoryName($file))
         $rel=[IO.Path]::GetRelativePath($Root,$full).Replace('\','/')
-        # DataCommand and its test share the editor's pure sidecar parser.
-        # Keep the rest of the editor outside focused engine staging.
-        if ($rel -cnotmatch '^(src|tests|packages)/' -and $rel -cne 'editor/src/AssetGuid.wang') {
+        # DataCommand and its test share the editor's pure sidecar parser and
+        # the parser's path policy. Keep the rest of the editor outside staging.
+        if ($rel -cnotmatch '^(src|tests|packages)/' -and
+            $rel -cnotin @('editor/src/AssetGuid.wang','editor/src/ProjectPaths.wang')) {
             throw "Import outside engine inputs in $Path"
         }
         $rel
@@ -40,6 +41,23 @@ function Copy-BeFocusedInputs([string]$Root,[string]$Destination,[string[]]$Test
             $dest=[IO.Path]::Combine($Destination,[IO.Path]::GetRelativePath($Root,$file))
             [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
             [IO.File]::Copy($file,$dest)
+        }
+    }
+    $extras=@{
+        'FontHostWiring.test.wang'=@('assets/fonts/NotoSansSC-Regular.ttf')
+    }
+    foreach ($test in $Tests) {
+        $leaf=[IO.Path]::GetFileName($test)
+        if (!$extras.ContainsKey($leaf)) { continue }
+        foreach ($path in $extras[$leaf]) {
+            $source=[IO.Path]::Combine($Root,$path)
+            $item=Get-Item -LiteralPath $source -Force -ErrorAction Stop
+            if ($item.PSIsContainer -or $item.LinkType -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+                throw "Unsafe focused test input: $path"
+            }
+            $dest=[IO.Path]::Combine($Destination,$path)
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
+            [IO.File]::Copy($source,$dest)
         }
     }
 }

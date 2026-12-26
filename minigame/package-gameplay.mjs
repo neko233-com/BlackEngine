@@ -80,7 +80,7 @@ function createBlackEngineGame(){
   const module=new WebAssembly.Module(wasm);
   const instance=new WebAssembly.Instance(module,imports);
   w=instance.exports;memory=w.memory;
-  const ptr=w.wang_alloc(enc.length);
+  let ptr=0,lastSprite=null;
   function encodeTape(steps){
     let n=Math.min(3,steps.length),v=n,m=16;
     for(let i=0;i<n;i++){v+=(Math.min(255,Math.max(0,steps[i][0])|0)%256)*m;m*=256;
@@ -89,12 +89,13 @@ function createBlackEngineGame(){
   }
   function runTape(steps){
     host.input=encodeTape(steps);host.output="";host.error="";
-    const p=w.wang_alloc(enc.length);
-    try{
-      new Uint8Array(memory.buffer,p,enc.length).set(enc);
-      const status=w.wang_run_bundle(p,enc.length);
-      if(status!==0||host.error)throw Error(host.error||"Wang gameplay exited "+status);
-    }finally{w.wang_free(p,enc.length);}
+    if(!ptr){
+      ptr=w.wang_alloc(enc.length);
+      if(!ptr)throw Error("Wang bundle allocation failed");
+      new Uint8Array(memory.buffer,ptr,enc.length).set(enc);
+    }
+    const status=w.wang_run_bundle(ptr,enc.length);
+    if(status!==0||host.error)throw Error(host.error||"Wang gameplay exited "+status);
     const lines=host.output.trim().split(/\\r?\\n/);
     const poseLine=lines.filter(function(l){return l.slice(0,9)==="BE-GAME/1";})[0];
     if(!poseLine)throw Error("invalid BE-GAME/1 output: "+host.output.slice(0,160));
@@ -102,17 +103,20 @@ function createBlackEngineGame(){
     if(out.length!==68||out.some(v=>!Number.isFinite(v)))throw Error("invalid BE-GAME/1 pose: len="+out.length);
     const spriteLine=lines.filter(function(l){return l.slice(0,12)==="BE-SPRITES/1";})[0];
     const sprite=spriteLine?spriteLine.split(/\\s+/).slice(1).map(Number):null;
+    if(sprite&&(!Number.isInteger(sprite[0])||sprite[0]<1||sprite[0]>1024||
+      sprite.length!==1+sprite[0]*8||!sprite.every(Number.isFinite)))throw Error("invalid BE-SPRITES/1 batch");
+    lastSprite=sprite;
     return {poses:out,sprite:sprite};
   }
-  w.wang_free(ptr,enc.length);
+  const buffers=new Map();
   const api={
     get HEAPU8(){return new Uint8Array(memory.buffer);},
     get HEAPF32(){return new Float32Array(memory.buffer);},
-    _malloc(n){return w.wang_alloc(n);},
-    _free(p){},
+    _malloc(n){const p=w.wang_alloc(n);if(p)buffers.set(p,n);return p;},
+    _free(p){if(buffers.has(p)){w.wang_free(p,buffers.get(p));buffers.delete(p);}},
     _BEGameInit(){runTape([]);return 1;},
     _BEGameCreate(){return 1;},
-    _BEGameDestroy(){},
+    _BEGameDestroy(){if(ptr)w.wang_free(ptr,enc.length);ptr=0;lastSprite=null;},
     _BEGameFrame(handle,ticks,buttons,outPtr){
       if(handle!==1)return 0;
       tape.push([ticks,buttons]);if(tape.length>3)tape.shift();const poses=runTape(tape).poses;tape=[];new Float32Array(memory.buffer,outPtr,68).set(poses);
@@ -120,8 +124,8 @@ function createBlackEngineGame(){
     },
     _BEGameSprites(handle,width,height,outPtr){
       if(handle!==1)return 0;
-      const sp=runTape([]).sprite;
-      if(sp){const batch=sp.slice(1,1+sp[0]*8);new Float32Array(memory.buffer,outPtr,batch.length).set(batch);return sp[0];}
+      const sp=lastSprite||runTape([]).sprite;
+      if(sp){const batch=new Float32Array(memory.buffer,outPtr,sp[0]*8);for(let i=0;i<batch.length;i++)batch[i]=sp[i+1];return sp[0];}
       new Float32Array(memory.buffer,outPtr,8).set([(cursor%10)/10,((cursor/10)%10)/10,0,0,0.1,0.1,16777215,1]);
       return 1;
     },

@@ -95,6 +95,7 @@ if ($Bundletool -and !$AppBundle) { throw 'Bundletool requires -AppBundle' }
 if ($AppBundle -and ($Target -ne 'android' -or $VerifyInstall)) {
     throw 'AppBundle requires android; use tools/android/test-app-bundle.ps1 for isolated split installation'
 }
+if ($AppBundle) { throw 'The Android WebView player currently packages an APK; AAB output is not available' }
 if ($WatchCode -and (!$Project -or !$PreviewOnly -or $Target -ne 'windows' -or $UpdateUrl -or $PublicKey -or $Bundle)) {
     throw 'WatchCode requires a local Windows PreviewOnly game project'
 }
@@ -125,6 +126,11 @@ if ($PSBoundParameters.ContainsKey('Project')) {
     $meta = Get-Content -LiteralPath "$Project/blackengine.project.json" -Raw | ConvertFrom-Json -AsHashtable -DateKind String
     if ($meta.format -cne 'blackengine.project/1' -or $meta.graph -cne 'assets/game.graph.json') { throw 'Invalid BlackEngine project' }
     if (!$meta.Contains('gameplay') -or $meta.gameplay -cnotin @('src/gameplay.wang','src/GamePlay.wang')) { throw 'Invalid gameplay entry' }
+    $hud = ''
+    if ($meta.Contains('hud')) {
+        if ($meta.hud -isnot [string] -or $meta.hud -cne 'player-position') { throw 'Invalid project HUD (expected player-position)' }
+        $hud = $meta.hud
+    }
     if (![IO.Path]::Exists("$Project/$($meta.gameplay)")) { throw "Missing $($meta.gameplay)" }
     $settings = & "$PSScriptRoot/read-game-settings.ps1" -Project $Project
     $gamepadMap = & "$PSScriptRoot/gamepad-map.ps1" -Project $Project
@@ -132,6 +138,7 @@ if ($PSBoundParameters.ContainsKey('Project')) {
     if (![string]::Equals($settings.title,$identity.title,[StringComparison]::Ordinal)) { throw 'Project title changed while reading settings' }
     $androidIdentity = @{Package=$identity.applicationId;Label=$identity.title;VersionCode=$identity.build;VersionName=$identity.version}
     $sprites = $meta.template -ceq 'demo2d'
+    if ($hud -and $sprites) { throw 'The player-position HUD requires a 3D gameplay project' }
     $keyboardMap = & "$PSScriptRoot/keyboard-map.ps1" -Project $Project -Sprites:$sprites
     $keyboardFingerprint = $keyboardMap -join ','
     if ($comparison) {
@@ -266,6 +273,7 @@ function Scene-Module {
 }
 try {
     $asset = @{Width=$Width; Height=$Height}
+    if ($hud -and $Target -in 'windows','android','web') { $asset.Hud=$hud }
     if ($PreviewOnly -and !$comparison) { $asset.PreviewOnly=$true }
     if ($IconSvg) {
         $asset.IconDir="$stage/icons"
@@ -291,11 +299,6 @@ try {
     Copy-Item -LiteralPath "$root/wang.toml" -Destination $stage
     Copy-Item -LiteralPath "$root/src" -Destination $stage -Recurse
     Assert-BePlayerTree "$stage/src"
-    if ([IO.Path]::Exists("$root/packages/wanglib")) {
-        [void][IO.Directory]::CreateDirectory("$stage/packages")
-        Copy-Item -LiteralPath "$root/packages/wanglib" -Destination "$stage/packages" -Recurse
-        Assert-BePlayerTree "$stage/packages"
-    }
     # Route filtered rows and any ancestry through the same BE2 cooker.
     # The primitive constant emitter expects a flat, all-renderable list.
     if ($modelInputs.Count -or $Project -or $geometry.Count -ne $doc.nodes.Count -or $doc.nodes.Where({ $null -ne $_['parent'] },'First').Count) {
@@ -326,7 +329,8 @@ try {
             & "$PSScriptRoot/stage-game.ps1" -Project $Project -Stage $stage -Entry $entry -Speed $settings.speed
         } else {
             $moduleDir=Join-Path $stage 'gameplay-modules'
-            $receipt=& "$PSScriptRoot/build-wanglib.ps1" -Source $Project -Action Build -Out $moduleDir -Platform $Target -StripLevel $StripLevel -PlayerEntry $entry -Speed $settings.speed | ConvertFrom-Json -DateKind String
+            $gameplayPlatform=if ($Target -eq 'android') { 'web' } else { $Target }
+            $receipt=& "$PSScriptRoot/build-wanglib.ps1" -Source $Project -Action Build -Out $moduleDir -Platform $gameplayPlatform -StripLevel $StripLevel -PlayerEntry $entry -Speed $settings.speed | ConvertFrom-Json -DateKind String
             if ($receipt.applicationId -cne $identity.applicationId -or $receipt.version -cne $identity.version -or
                 $receipt.build -ne $identity.build) { throw 'Player identity changed during WBC staging' }
             if (!$receipt.wbcComplete) { Write-Warning "WBC update blocked: $($receipt.blocked)" }
@@ -371,9 +375,8 @@ try {
         if ($Target -ne 'android') { $asset.Identity = $identity }
     }
     [void][IO.Directory]::CreateDirectory($OutDir)
-    $checkErr = Join-Path $OutDir 'player-check.stderr.log'
-    if ([IO.File]::Exists($checkErr)) { [IO.File]::Delete($checkErr) }
-    Invoke-BeProcess (Get-Wang) @('check',$entry) 120 -SlotWaitSeconds 30 -ErrorFile $checkErr | ForEach-Object { Write-Verbose $_ }
+    # Diagnostics belong to the build process, never to the player's allowlisted output.
+    Invoke-BeProcess (Get-Wang) @('check',$entry) 120 -SlotWaitSeconds 30 | ForEach-Object { Write-Verbose $_ }
     $feed = @{ UpdateUrl=$UpdateUrl; PublicKey=$PublicKey }
     if ($Bundle) { $feed.Bundle = $true }
     # A local palette chooses embedded content only, not the remote selector.
@@ -391,8 +394,27 @@ try {
             }
         }
         'android' {
-            & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform android -Materialize | Out-Null
-            & "$PSScriptRoot/pack-apk.wang.ps1" -Entry $entry -OutDir $dest -Keystore $Keystore -KeyAlias $KeyAlias -AppBundle:$AppBundle -Bundletool $Bundletool @feed @asset @androidIdentity
+            if (!$Project) { throw 'Android gameplay requires a project; the previous native scene-only player is retired' }
+            if ($Keystore -or $KeyAlias) { throw 'The Android WebView player uses an ephemeral local debug key; custom signing is not available yet' }
+            & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform web -Materialize | Out-Null
+            $webDir=Join-Path $stage 'android-web-player'
+            $webAsset=@{Entry=$entry;OutDir=$webDir;Project=$Project;Game=$true;Width=$Width;Height=$Height;Identity=$identity
+                KeyboardMap=$keyboardMap;GamepadMap=$gamepadMap}
+            foreach ($name in 'BaseScene','MainScene','BaseTexture','BaseAudio','Hud') {
+                if ($asset.ContainsKey($name)) { $webAsset[$name]=$asset[$name] }
+            }
+            if ($asset.ContainsKey('Sprites')) { $webAsset.Sprites=$asset.Sprites }
+            if ($asset.ContainsKey('IconDir')) { $webAsset.IconDir=$asset.IconDir }
+            $webFeed=@{}
+            if ($UpdateUrl) { $webFeed.UpdateUrl=$UpdateUrl }
+            if ($PublicKey) { $webFeed.PublicKey=$PublicKey }
+            if ($Bundle) { $webFeed.Bundle=$true }
+            if ($AssetGroup) { $webFeed.AssetGroup=$AssetGroup }
+            & "$PSScriptRoot/pack-web.ps1" @webAsset @webFeed
+            if ($LASTEXITCODE) { throw 'Android Web player staging failed' }
+            & "$PSScriptRoot/android/pack-webview.ps1" -WebDirectory $webDir -OutDir $dest `
+                -Package $identity.applicationId -Label $identity.title -VersionCode $identity.build `
+                -VersionName $identity.version -Width $Width -Height $Height -Hud $hud
             if ($VerifyInstall) {
                 # A scene with no spin targets (or a stationary initial row)
                 # need not move before its first user input.
@@ -407,11 +429,16 @@ try {
                     }
                 }
                 if ($Project) { $androidIdentity.KeyboardMap=$keyboardMap }
-                if ($IsMacOS) {
+                $androidHost = & "$PSScriptRoot/android/resolve-host.ps1" -Root $root | ConvertFrom-Json -AsHashtable
+                if ($androidHost.host -eq 'macos') {
                     & "$PSScriptRoot/android/verify-bluestacks.ps1" -Apk "$dest/blackengine-game.apk" `
-                        -AllowStatic:$mayBeStill -Game:([bool]$Project) -Sprites:$sprites @androidIdentity
+                        -AllowStatic:$mayBeStill -Game:([bool]$Project) -Sprites:$sprites -WebRuntime `
+                        -Sdk $androidHost.sdk -Adb $androidHost.adb -DeviceSerial $androidHost.serial `
+                        -OutDir (Join-Path $dest 'verification') @androidIdentity
                 } else {
-                    & "$PSScriptRoot/android/verify-mumu.ps1" -Apk "$dest/blackengine-game.apk" -AllowStatic:$mayBeStill -Game:([bool]$Project) -Sprites:$sprites @androidIdentity
+                    & "$PSScriptRoot/android/verify-webview.ps1" -Apk "$dest/blackengine-game.apk" -Package $androidIdentity.Package `
+                        -Adb $androidHost.adb -Manager $androidHost.manager -Instance $androidHost.instance `
+                        -Serial $androidHost.serial -Sdk $androidHost.sdk -OutDir (Join-Path $dest 'verification')
                 }
             }
         }

@@ -15,7 +15,7 @@
 
 ## 定向复验
 
-从 BlackEngine 根目录执行。每个包可以独立执行检查。版本、平台及 RED 记录见 [验收记录](../../openspec/changes/ide-integrations/evidence.md)。
+从 BlackEngine 根目录执行。每个包可以独立执行检查。版本、平台及 RED 记录见 验收记录。
 
 ```powershell
 . ./scripts/guard.ps1

@@ -63,6 +63,9 @@ try {
 
     $verify = Invoke-Be @('asset', 'verify', $p)
     Assert-True ($verify.assets -eq 4 -and $verify.guids -eq 4) "Verify counts wrong: $($verify | ConvertTo-Json -Compress)"
+    Write-Utf8 "$p/assets/maps/level.tmj" $map
+    $tmj = Invoke-Be @('asset', 'tiled', $p, 'assets/maps/level.tmj')
+    Assert-True ($tmj.usedTiles -eq $t.usedTiles -and $tmj.sha256 -ceq $t.sha256 -and $tmj.guid -cne $t.guid) 'TMJ inspection or asset identity failed'
     $o2 = Invoke-Be @('asset', 'obj', $p, 'assets/models/quad.obj')
     Assert-True ($o2.guid -ceq $o.guid -and $o2.sha256 -ceq $o.sha256) 'Repeat OBJ inspect changed identity or digest'
 

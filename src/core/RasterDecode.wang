@@ -1,0 +1,154 @@
+// Authoring decoders read immutable input bytes. No file, network or project callbacks.
+import "PngDecode.wang" as png;
+import "PngPalette.wang" as palette;
+import "Gif.wang" as gif;
+import "WebP.wang" as webp;
+import "../../packages/asset-library/src/Tga.wang" as tga;
+import os;
+import binary;
+@Version("1")
+
+pub fn Kind(path:string)->string{
+    let parts=path.ToLower().Split(".");
+    let k=parts.Get(parts.Len()-1);
+    if(k=="jpeg"){return "jpg";}
+    if(k=="gif" || k=="bmp" || k=="jpg" || k=="webp" || k=="tga" || k=="png"){return k;}
+    return "";
+}
+fn Bad(message:string)->png.Image{
+    return new png.Image{ok:false,error:message,width:0,height:0,data:Bytes.New(0)};
+}
+fn Fits(w:int64,h:int64,budget:int32)->bool{return w>0 && h>0 && w<=2048 && h<=2048 && w*h<=budget;}
+fn Bmp(raw:bytes,budget:int32)->png.Image{
+    if(raw.Len()<54 || binary.read_be(raw,0,2)!=0x424d || binary.read_le(raw,14,4)<40 ||
+       binary.read_le(raw,26,2)!=1){return Bad("Expected uncompressed BMP");}
+    let offset=binary.read_le(raw,10,4);let stride=binary.read_le(raw,28,2);
+    let compression=binary.read_le(raw,30,4);
+    let bgra=compression==3 && stride==32 && raw.Len()>=70 && binary.read_le(raw,14,4)>=56 &&
+        binary.read_le(raw,54,4)==0xff0000 && binary.read_le(raw,58,4)==0xff00 &&
+        binary.read_le(raw,62,4)==255 && binary.read_le(raw,66,4)==0xff000000;
+    if(compression!=0 && !bgra){return Bad("Unsupported BMP compression or masks");}
+    let width=binary.read_le(raw,18,4);let height=binary.read_le(raw,22,4);
+    var h=height;if(h>=2147483648){h=4294967296-h;}
+    let step=stride/8;let row=(width*step+3)/4*4;
+    if((stride!=24 && stride!=32) || !Fits(width,h,budget) || offset<14+binary.read_le(raw,14,4) ||
+       offset+row*h>raw.Len()){return Bad("Invalid BMP size or depth");}
+    let rgba=Bytes.New((width*h*4) as int32);
+    for y in 0..h as int32{
+        var src=offset+row*y;
+        if(height==h){src=offset+row*(h-1-y);}
+        for x in 0..width as int32{
+            let a=(src+x*step) as int32;let b=((y*width+x)*4) as int32;
+            rgba[b]=raw[a+2];rgba[b+1]=raw[a+1];rgba[b+2]=raw[a];rgba[b+3]=255;
+            if(bgra){rgba[b+3]=raw[a+3];}
+        }
+    }
+    return new png.Image{ok:true,error:"",width:width as int32,height:h as int32,data:rgba};
+}
+fn CG(fnName:string)->ptr{return Ptr.Resolve("/System/Library/Frameworks/CoreGraphics.framework/CoreGraphics",fnName);}
+fn AppleJpeg(source:ptr,n:int32,dst:ptr,w:int64,h:int64)->bool{
+    let provider=Ptr.CallPtr(CG("CGDataProviderCreateWithData"),0,source,n,0);
+    if(Ptr.IsNull(provider)){return false;}
+    let image=Ptr.CallPtr(CG("CGImageCreateWithJPEGDataProvider"),provider,0,0,0);
+    Ptr.CallVoid(CG("CGDataProviderRelease"),provider);
+    if(Ptr.IsNull(image)){return false;}
+    var ok=false;
+    if(Ptr.CallI64(CG("CGImageGetWidth"),image)==w && Ptr.CallI64(CG("CGImageGetHeight"),image)==h){
+        let cs=Ptr.CallPtr(CG("CGColorSpaceCreateDeviceRGB"));
+        let ctx=Ptr.CallPtr(CG("CGBitmapContextCreate"),dst,w,h,8,w*4,cs,1);
+        if(!Ptr.IsNull(ctx)){
+            Ptr.CallVoid(CG("CGContextDrawImage"),ctx,0.0,0.0,w as float64,h as float64,image);
+            Ptr.CallVoid(CG("CGContextRelease"),ctx);ok=true;
+        }
+        Ptr.CallVoid(CG("CGColorSpaceRelease"),cs);
+    }
+    Ptr.CallVoid(CG("CGImageRelease"),image);return ok;
+}
+fn Method(p:ptr,i:int64)->ptr{return Ptr.LoadPtr(Ptr.Add(Ptr.LoadPtr(p),i*8));}
+fn Guid(hex:string)->ptr{
+    let b=Crypto.HexDecodeBytes(hex);let p=Ptr.Alloc(20);
+    for i in 0..16{Ptr.StoreI32(Ptr.Add(p,i),b[i]);}
+    return p;
+}
+fn WindowsJpeg(source:ptr,n:int32,dst:ptr,w:int64,h:int64)->bool{
+    let code=Ptr.CallI32(Ptr.Resolve("ole32.dll","CoInitializeEx"),0,0);
+    if(code!=0 && code!=1 && code!= -2147417850){return false;}
+    let cls=Guid("62f2caca70937046a13b9f5539da4c0a");
+    let iid=Guid("a9c85eec95c314439c7754d7a935ff70");
+    let rgba=Guid("2dadc7f58d6add43a7a8a29935261ae9");
+    let slot=Ptr.Alloc(16);var ok=false;
+    if(Ptr.CallI32(Ptr.Resolve("ole32.dll","CoCreateInstance"),cls,0,1,iid,slot)==0){
+        let factory=Ptr.LoadPtr(slot);
+        let stream=Ptr.CallPtr(Ptr.Resolve("shlwapi.dll","SHCreateMemStream"),source,n);
+        if(!Ptr.IsNull(stream)){
+            if(Ptr.CallI32(Method(factory,4),factory,stream,0,0,slot)==0){
+                let d=Ptr.LoadPtr(slot);
+                if(Ptr.CallI32(Method(d,13),d,0,slot)==0){
+                    let frame=Ptr.LoadPtr(slot);
+                    if(Ptr.CallI32(Method(frame,3),frame,slot,Ptr.Add(slot,4))==0 &&
+                       Ptr.LoadI32(slot)==w && Ptr.LoadI32(Ptr.Add(slot,4))==h &&
+                       Ptr.CallI32(Ptr.Resolve("windowscodecs.dll","WICConvertBitmapSource"),rgba,frame,slot)==0){
+                        let converted=Ptr.LoadPtr(slot);
+                        ok=Ptr.CallI32(Method(converted,7),converted,0,w*4,w*h*4,dst)==0;
+                        Ptr.CallI32(Method(converted,2),converted);
+                    }
+                    Ptr.CallI32(Method(frame,2),frame);
+                }
+                Ptr.CallI32(Method(d,2),d);
+            }
+            Ptr.CallI32(Method(stream,2),stream);
+        }
+        Ptr.CallI32(Method(factory,2),factory);
+    }
+    Ptr.Free(slot);Ptr.Free(cls);Ptr.Free(iid);Ptr.Free(rgba);
+    if(code==0 || code==1){Ptr.CallVoid(Ptr.Resolve("ole32.dll","CoUninitialize"));}
+    return ok;
+}
+fn Jpeg(raw:bytes,budget:int32)->png.Image{
+    if(raw.Len()<16 || raw[0]!=255 || raw[1]!=216){return Bad("Invalid JPEG");}
+    var p:int32=2;var w:int64=0;var h:int64=0;
+    while(p<raw.Len()-8 && raw[p]==255){
+        let tag=raw[p+1];if(tag==255){p+=1;continue;}
+        let n=binary.read_be(raw,p+2,2);
+        if(n<2 || n>raw.Len()-p-2 || tag==218){break;}
+        if(tag>=192 && tag<=194){
+            w=binary.read_be(raw,p+7,2);h=binary.read_be(raw,p+5,2);break;
+        }
+        p+=2+(n as int32);
+    }
+    if(!Fits(w,h,budget)){return Bad("Unsupported JPEG size or format");}
+    let src=Ptr.Alloc(raw.Len()+4);let dst=Ptr.Alloc(w*h*4);
+    if(Ptr.IsNull(src) || Ptr.IsNull(dst)){Ptr.Free(src);Ptr.Free(dst);return Bad("JPEG allocation failed");}
+    for i in 0..raw.Len(){Ptr.StoreI32(Ptr.Add(src,i),raw[i]);}
+    var ok=false;
+    if(os.platform()=="macos"){ok=AppleJpeg(src,raw.Len(),dst,w,h);}
+    if(os.platform()=="windows"){ok=WindowsJpeg(src,raw.Len(),dst,w,h);}
+    Ptr.Free(src);
+    if(!ok){Ptr.Free(dst);return Bad("JPEG unavailable or invalid");}
+    let data=Bytes.New((w*h*4) as int32);
+    for i in 0..data.Len(){data[i]=Ptr.LoadU8(Ptr.Add(dst,i)) as int32;}
+    Ptr.Free(dst);
+    return new png.Image{ok:true,error:"",width:w as int32,height:h as int32,data:data};
+}
+pub fn Decode(raw:bytes,kind:string,budget:int32)->png.Image{
+    if(raw.Len()<8 || raw.Len()>33554432 || budget<1){return Bad("Invalid image size");}
+    if(kind=="gif"){
+        let clip=gif.Decode(raw,budget);
+        if(!clip.ok){return Bad(clip.error);}
+        return new png.Image{ok:true,error:"",width:clip.width,height:clip.height,data:clip.frames.Get(0)};
+    }
+    if(kind=="bmp"){return Bmp(raw,budget);}
+    if(kind=="jpg"){return Jpeg(raw,budget);}
+    if(kind=="webp"){return webp.Decode(raw,budget);}
+    if(kind=="png"){
+        if(raw.Len()>=33 && (raw[25]==0 || raw[25]==3 || raw[25]==4)){
+            return palette.Decode(raw,(budget as int64)*4,536870912);
+        }
+        return png.Decode(raw,budget);
+    }
+    if(kind=="tga" && raw.Len()>=18 && Fits(binary.read_le(raw,12,2),binary.read_le(raw,14,2),budget)){
+        let img=tga.Decode(raw,0,raw.Len());
+        if(img.ok){return new png.Image{ok:true,error:"",width:img.width,height:img.height,data:img.pixels};}
+    }
+    return Bad("Invalid or unsupported image");
+}

@@ -93,15 +93,15 @@ if (plan.Ok) { let json = pack.PlanJson(plan); }
 - 子包/边玩边下：本地分包继续走 `wx.loadSubpackage(pkgN)`，远端与 AB 共用同一 manifest 和 Manager；`remote.cache:false` 仍支持解到临时用户目录。
 - 回归：`minigame/tests/asset-bundle.test.mjs` 覆盖格式确定性/篡改拒绝、导出与 `inspect` round-trip、在线一次下载 + 离线缓存重启；全量 `node --test minigame/tests/*.test.mjs` 98/98。
 
-## Android Headless 验证（每次自清理）
+## Android 设备验证
 
-`tools/android/verify-headless.ps1` 用一次性 AVD 启动无窗口模拟器，完成启动后检查 `ro.build.version.release/sdk/abi`，可用 `-PackagePath` 推送文件并比对设备端 SHA-256；`finally` 中始终 `adb emu kill`、终止进程、删除 AVD/临时缓存，无 `-Keep` 选项。
+Android 包的安装和运行验收使用本机配置的 MuMu 或 BlueStacks，不启动 Android Studio AVD/QEMU。Windows 自动优先 MuMu，找不到时使用已配置的 BlueStacks；macOS 使用 BlueStacks Air。设备选择保存在被忽略的 `.env_local/android.json`，解析与离线选路检查分别见 `tools/android/resolve-host.ps1` 和 `tools/android/test-host-resolver.ps1`。
 
 ```powershell
-pwsh -NoProfile -File ./tools/android/verify-headless.ps1 -SdkRoot /path/to/android-sdk -SystemImage 'system-images;android-30;aosp_atd;x86_64' -PackagePath ./dist/game.zip
+pwsh -NoProfile -File ./tools/player.ps1 android -Project ./MyGame -VerifyInstall -OutDir ./build/android/MyGame-verify
 ```
 
-Linux 无 `/dev/kvm` 时自动设置 `ANDROID_I_WANT_MY_TCG=yes -accel off`（软件 TCG 冷启动约数分钟）；如项目文件系统不支持 QEMU 写锁，请用 `-TempRoot /tmp/<ext4目录>`，脚本仍会清空该目录。结果仅证明模拟器启动、ADB/ABI 与文件完整性，不冒充微信开发者工具或 iOS 真机验收。
+`-VerifyInstall` 会在所选设备上安装 APK，检查启动与渲染日志、暂停/恢复行为并保存截图。未配置或未启动受支持的设备时，验证会明确失败；不会自动启动 QEMU 或其他 Android Studio 模拟器。
 
 ### 纯 Wang 容器 API（`src/assets/AssetBundle.wang`）
 

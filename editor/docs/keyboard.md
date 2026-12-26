@@ -39,7 +39,6 @@
 ```powershell
 . ../scripts/guard.ps1
 $env:WANG_EXE=Get-Wang
-openspec validate --all --strict --no-interactive
 & $env:WANG_EXE test tests
 & $env:WANG_EXE test tests --native
 pwsh -NoProfile -File tests/pad_storage.ps1

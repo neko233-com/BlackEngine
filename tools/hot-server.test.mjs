@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import {mkdtempSync, mkdirSync, writeFileSync, rmSync, linkSync, symlinkSync, statSync} from 'node:fs';
+import {realpathSync, mkdtempSync, mkdirSync, writeFileSync, rmSync, linkSync, symlinkSync, statSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {spawn} from 'node:child_process';
@@ -23,7 +23,7 @@ function request(port,path,{method='GET',headers={}}={}) {
 }
 
 function workspace() {
-  const root=mkdtempSync(join(tmpdir(),'be-hot-server-'));
+  const root=mkdtempSync(join(realpathSync(tmpdir()),'be-hot-server-'));
   const feed=join(root,'feed'), cdn=join(root,'cdn');
   mkdirSync(feed);
   mkdirSync(join(cdn,'assets'),{recursive:true});
@@ -45,6 +45,23 @@ async function start(options) {
   await hot.listen();
   return {hot,port:hot.address().port};
 }
+
+test('MP4 byte ranges support seeks, suffixes and unsatisfied offsets',async()=>{
+  const ws=workspace();
+  writeFileSync(join(ws.cdn,'intro.mp4'),'abcdefgh');
+  const {hot,port}=await start({root:ws.cdn,mode:'cdn'});
+  try {
+    const range=Range=>request(port,'/intro.mp4',{headers:{Range}});
+    const r=await range('bytes=2-4');
+    assert.equal(r.status,206);
+    assert.equal(r.headers['content-type'],'video/mp4');
+    assert.equal(r.headers['content-range'],'bytes 2-4/8');
+    assert.equal(r.body.toString(),'cde');
+    assert.equal((await range('bytes=-2')).body.toString(),'gh');
+    assert.equal((await range('bytes=5-')).body.toString(),'fgh');
+    assert.equal((await range('bytes=9-')).status,416);
+  } finally {await hot.close();rmSync(ws.root,{recursive:true,force:true});}
+});
 
 test('hot server feed mode enforces whitelist, no listing, no links and no-store', async () => {
   const ws=workspace();
