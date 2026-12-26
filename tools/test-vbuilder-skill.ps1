@@ -55,13 +55,11 @@ $passed = 0
 try {
     # 1. Bundled registry, materialized repo skill, desktop Core/Full plan coverage.
     $list = Convert-LastJson -Output (Invoke-PwshFile $beScript @('skill', 'list'))
-    if ($list.schema -cne 'blackengine.default-skills/1' -or $list.skills.Count -ne 1 -or $list.skills[0].id -cne 'vbuilder') {
-        throw 'be skill list mismatch'
+    if ($list.schema -cne 'blackengine.default-skills/1' -or $list.skills.Count -lt 53 -or -not ($list.skills.id -contains 'vbuilder')) {
+        throw "be skill list mismatch: count=$($list.skills.Count)"
     }
-    $repoSkill = Join-Path $root '.opencode/skills/vbuilder/SKILL.md'
-    if ((Get-FileHash -LiteralPath $repoSkill -Algorithm SHA256).Hash -ne (Get-FileHash -LiteralPath (Join-Path $root 'skills/vbuilder/SKILL.md') -Algorithm SHA256).Hash) {
-        throw 'BlackEngine .opencode default vbuilder skill is out of sync'
-    }
+    $snapshotSkill = Join-Path $root 'skills/agent-skills/skills/vbuilder/SKILL.md'
+    if (!(Test-Path -LiteralPath $snapshotSkill -PathType Leaf)) { throw 'Built-in agent-skills snapshot missing vbuilder skill' }
     $beText = [IO.File]::ReadAllText($beScript)
     foreach ($token in @('"skill"', '"vbuilder"', 'ensure-vbuilder.ps1', 'default-skills.ps1')) {
         if (!$beText.Contains($token)) { throw "be.ps1 missing wiring: $token" }
@@ -69,7 +67,7 @@ try {
     foreach ($target in @('macos-arm64', 'windows-x64', 'linux-x64')) {
         foreach ($profile in @('Core', 'Full')) {
             $plan = & "$root/tools/desktop-distribution.ps1" -Action Plan -Target $target -Profile $profile | ConvertFrom-Json -DateKind String
-            foreach ($rel in @('skills/vbuilder/SKILL.md', 'tools/ensure-vbuilder.ps1', 'tools/default-skills.ps1')) {
+            foreach ($rel in @('skills/agent-skills/skills/vbuilder/SKILL.md', 'tools/agent-skills.json', 'tools/ensure-agent-skills.ps1', 'tools/agent-skills-cli/src/main.wang', 'tools/ensure-vbuilder.ps1', 'tools/default-skills.ps1')) {
                 if ($rel -cnotin $plan.files -or $rel -cnotin $plan.inputs) { throw "Desktop $profile $target missing $rel" }
             }
         }
@@ -164,8 +162,7 @@ try {
     $customSiblingRoot = Join-Path $base 'online-parent'
     $fakeEngineOnline = Join-Path $customSiblingRoot 'fake-engine'
     [void][IO.Directory]::CreateDirectory("$projOnline")
-    [void][IO.Directory]::CreateDirectory((Join-Path $fakeEngineOnline 'skills/vbuilder'))
-    Copy-Item -LiteralPath (Join-Path $root 'skills/vbuilder/SKILL.md') -Destination (Join-Path $fakeEngineOnline 'skills/vbuilder/SKILL.md') -Force
+    [void][IO.Directory]::CreateDirectory($fakeEngineOnline)
     $onlineRepo = Join-Path $customSiblingRoot 'vbuilder'
     $mOn = Convert-LastJson -Output (& $skillsScript -Action Materialize -EngineRoot $fakeEngineOnline -Project $projOnline -RepoUrl $bare)
     if (!$mOn.ok -or $null -eq $mOn.ensure -or $mOn.ensure.repoDir -cne $onlineRepo -or !(Test-Path -LiteralPath $onlineRepo/src/main.wang -PathType Leaf)) {

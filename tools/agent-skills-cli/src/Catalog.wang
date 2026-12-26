@@ -1,0 +1,392 @@
+// Catalog scan, catalog generation and Agent Skills spec validation.
+import fs;
+import "Util.wang" as util;
+import "Hash.wang" as hash;
+
+@Version("1")
+
+pub fn LoadJson(path: string) -> json {
+    return Json.Parse(fs.read_text(path));
+}
+
+pub fn JsonAt(doc: json, key: string) -> string {
+    return Json.AsString(Json.Get(doc, key));
+}
+
+pub fn PackIds(mod: json) -> List<string> {
+    var out: List<string> = List.New();
+    let packs = Json.Get(mod, "packs");
+    var i: int32 = 0;
+    while (i < Json.Len(packs)) {
+        let p = Json.Get(packs, "[" + ToString(i as int64) + "]");
+        out.Push(Json.AsString(Json.Get(p, "id")));
+        i += 1;
+    }
+    return out;
+}
+
+pub fn FindPack(mod: json, id: string) -> json {
+    let packs = Json.Get(mod, "packs");
+    var i: int32 = 0;
+    while (i < Json.Len(packs)) {
+        let p = Json.Get(packs, "[" + ToString(i as int64) + "]");
+        if (Json.AsString(Json.Get(p, "id")) == id) { return p; }
+        i += 1;
+    }
+    return Json.Null();
+}
+
+pub fn DefaultPacks(mod: json) -> List<string> {
+    var out: List<string> = List.New();
+    let arr = Json.Get(mod, "defaultPacks");
+    var i: int32 = 0;
+    while (i < Json.Len(arr)) {
+        out.Push(Json.AsString(Json.Get(arr, "[" + ToString(i as int64) + "]")));
+        i += 1;
+    }
+    return out;
+}
+
+pub fn DefaultAgents(mod: json) -> List<string> {
+    var out: List<string> = List.New();
+    let arr = Json.Get(mod, "defaultAgents");
+    var i: int32 = 0;
+    while (i < Json.Len(arr)) {
+        out.Push(Json.AsString(Json.Get(arr, "[" + ToString(i as int64) + "]")));
+        i += 1;
+    }
+    return out;
+}
+
+pub class Prov {
+    origin: string;
+    license: string;
+}
+
+pub fn ProvFor(prov: json, pack: string, name: string) -> Prov {
+    var p: Prov = new Prov { origin: "", license: "" };
+    let def = util.AsMap(prov, "default");
+    p.origin = Json.AsString(Json.Get(def, "origin"));
+    p.license = Json.AsString(Json.Get(def, "license"));
+    let skills = util.AsMap(prov, "skills");
+    if (Json.Has(skills, name)) {
+        let s = Json.Get(skills, name);
+        let o = Json.AsString(Json.Get(s, "origin"));
+        let l = Json.AsString(Json.Get(s, "license"));
+        if (o.Len() > 0) { p.origin = o; }
+        if (l.Len() > 0) { p.license = l; }
+        return p;
+    }
+    let packs = util.AsMap(prov, "packs");
+    if (Json.Has(packs, pack)) {
+        let s = Json.Get(packs, pack);
+        let o = Json.AsString(Json.Get(s, "origin"));
+        let l = Json.AsString(Json.Get(s, "license"));
+        if (o.Len() > 0) { p.origin = o; }
+        if (l.Len() > 0) { p.license = l; }
+    }
+    return p;
+}
+
+pub fn PackSkillNames(root: string, packDirRel: string) -> List<string> {
+    let dir = fs.join(root, packDirRel);
+    var names: List<string> = List.New();
+    if (!fs.exists(dir)) { return names; }
+    let walked = fs.walk(dir);
+    var i: int32 = 0;
+    while (i < walked.Len()) {
+        let rel = walked.Get(i);
+        if (rel.EndsWith("/SKILL.md")) {
+            let first = rel.IndexOf("/");
+            if (first == rel.Len() - 9) {
+                names.Push(rel.Substr(0, first));
+            }
+        }
+        i += 1;
+    }
+    return util.SortedStrings(names);
+}
+
+pub fn AllPackNames(root: string, mod: json, pack: string) -> List<string> {
+    let p = FindPack(mod, pack);
+    if (Json.Type(p) != "object") { return List.New(); }
+    return PackSkillNames(root, Json.AsString(Json.Get(p, "dir")));
+}
+
+pub fn HasSkillInPack(root: string, mod: json, pack: string, name: string) -> bool {
+    let p = FindPack(mod, pack);
+    if (Json.Type(p) != "object") { return false; }
+    let path = fs.join(fs.join(root, Json.AsString(Json.Get(p, "dir"))), name + "/SKILL.md");
+    return fs.exists(path);
+}
+
+pub fn SkillRelPath(mod: json, pack: string, name: string) -> string {
+    let p = FindPack(mod, pack);
+    return Json.AsString(Json.Get(p, "dir")) + "/" + name + "/SKILL.md";
+}
+
+pub fn SkillDir(mod: json, root: string, pack: string, name: string) -> string {
+    let p = FindPack(mod, pack);
+    return fs.join(fs.join(root, Json.AsString(Json.Get(p, "dir"))), name);
+}
+
+// Build catalog.json content from disk. Returns a JSON string (compact, deterministic).
+pub fn BuildCatalog(root: string, mod: json, prov: json, catalogRel: string) -> string {
+    let packIds = PackIds(mod);
+    var packsOut = Json.Array();
+    var skillsOut = Json.Array();
+    var total: int64 = 0;
+    var pi: int32 = 0;
+    while (pi < packIds.Len()) {
+        let packId = packIds.Get(pi);
+        let p = FindPack(mod, packId);
+        let dir = Json.AsString(Json.Get(p, "dir"));
+        let pDefault = Json.AsBool(Json.Get(p, "default"));
+        var names = PackSkillNames(root, dir);
+        let pDoc = Json.Object();
+        Json.Set(pDoc, "id", Json.FromString(packId));
+        Json.Set(pDoc, "title", Json.FromString(Json.AsString(Json.Get(p, "title"))));
+        Json.Set(pDoc, "dir", Json.FromString(dir));
+        Json.Set(pDoc, "default", Json.FromBool(pDefault));
+        Json.Set(pDoc, "skillCount", Json.FromI64(names.Len() as int64));
+        Json.Push(packsOut, pDoc);
+        var si: int32 = 0;
+        while (si < names.Len()) {
+            let name = names.Get(si);
+            let rel = dir + "/" + name + "/SKILL.md";
+            let front = util.ParseSkillFile(fs.join(root, rel));
+            let pr = ProvFor(prov, packId, name);
+            let entry = Json.Object();
+            Json.Set(entry, "name", Json.FromString(name));
+            Json.Set(entry, "pack", Json.FromString(packId));
+            Json.Set(entry, "path", Json.FromString(rel));
+            Json.Set(entry, "title", Json.FromString(front.title));
+            Json.Set(entry, "description", Json.FromString(front.description));
+            Json.Set(entry, "license", Json.FromString(pr.license));
+            Json.Set(entry, "origin", Json.FromString(pr.origin));
+            Json.Set(entry, "default", Json.FromBool(pDefault));
+            Json.Push(skillsOut, entry);
+            total += 1;
+            si += 1;
+        }
+        pi += 1;
+    }
+    let doc = Json.Object();
+    Json.Set(doc, "schema", Json.FromString("blackengine.agent-skills-catalog/1"));
+    Json.Set(doc, "module", Json.FromString(Json.AsString(Json.Get(mod, "name"))));
+    Json.Set(doc, "version", Json.FromString(Json.AsString(Json.Get(mod, "version"))));
+    Json.Set(doc, "skillCount", Json.FromI64(total));
+    Json.Set(doc, "packs", packsOut);
+    Json.Set(doc, "skills", skillsOut);
+    return Json.Stringify(doc);
+}
+
+fn OneLine(s: string) -> string {
+    return s.Replace("\r", " ").Replace("\n", " ").Replace("|", "/").Trim();
+}
+
+pub fn IndexMarkdown(root: string, mod: json, prov: json) -> string {
+    var out = "# BlackEngine Skills 索引\n\n";
+    out = out + "> 本文件由 `tools/skills.ps1 catalog` 自动生成；修改技能后重跑。核心包 " + Json.AsString(Json.Get(mod, "name")) + " " + Json.AsString(Json.Get(mod, "version")) + "。\n\n";
+    let packIds = PackIds(mod);
+    var pi: int32 = 0;
+    while (pi < packIds.Len()) {
+        let packId = packIds.Get(pi);
+        let p = FindPack(mod, packId);
+        let dir = Json.AsString(Json.Get(p, "dir"));
+        let names = PackSkillNames(root, dir);
+        out = out + "## " + packId + " · " + Json.AsString(Json.Get(p, "title")) + "（" + ToString(names.Len() as int64) + "）\n\n";
+        out = out + "| 技能 | 说明 |\n| --- | --- |\n";
+        var si: int32 = 0;
+        while (si < names.Len()) {
+            let name = names.Get(si);
+            let rel = dir + "/" + name + "/SKILL.md";
+            let front = util.ParseSkillFile(fs.join(root, rel));
+            out = out + "| `" + name + "` | " + OneLine(front.description) + " |\n";
+            si += 1;
+        }
+        out = out + "\n";
+        pi += 1;
+    }
+    return out;
+}
+
+pub fn CatalogEntries(catalog: json) -> List<string> {
+    return util.SortedArray(Json.Keys(util.AsMap(catalog, "skills")));
+}
+
+pub class CheckResult {
+    ok: bool;
+    skillCount: int64;
+    errors: List<string>;
+    warnings: List<string>;
+    files: List<string>;
+}
+
+fn LinkErrors(skillDir: string, text: string, skillName: string) -> List<string> {
+    var errs: List<string> = List.New();
+    let s = text.Replace("\r\n", "\n");
+    var cursor: int32 = 0;
+    while (cursor < s.Len()) {
+        let rest = s.Substr(cursor, s.Len() - cursor);
+        let idx = rest.IndexOf("](");
+        if (idx < 0) { break; }
+        let afterOpen = rest.Substr(idx + 2, rest.Len() - idx - 2);
+        let end = afterOpen.IndexOf(")");
+        if (end < 0) { break; }
+        let targetRaw = afterOpen.Substr(0, end).Trim();
+        cursor = cursor + idx + 2 + end + 1;
+        if (targetRaw.Len() == 0 || targetRaw.StartsWith("#") || targetRaw.StartsWith("http://") || targetRaw.StartsWith("https://") || targetRaw.StartsWith("mailto:")) { continue; }
+        var target = targetRaw;
+        let hashAt = target.IndexOf("#");
+        if (hashAt >= 0) { target = target.Substr(0, hashAt); }
+        if (target.Len() == 0) { continue; }
+        let reason = util.SafeRelPath(target);
+        if (reason.Len() > 0) {
+            errs.Push(skillName + ": link target rejected (" + reason + "): " + target);
+            continue;
+        }
+        if (!fs.exists(fs.join(skillDir, target))) {
+            errs.Push(skillName + ": broken relative link: " + target);
+        }
+    }
+    return errs;
+}
+
+pub fn ValidateSkill(dir: string, name: string, expectedName: string) -> List<string> {
+    var errs: List<string> = List.New();
+    if (!fs.exists(dir)) { errs.Push(name + ": skill directory missing"); return errs; }
+    let st = fs.stat(dir, false);
+    if (!Json.AsBool(Json.Get(st, "is_dir")) || Json.AsBool(Json.Get(st, "is_symlink"))) {
+        errs.Push(name + ": skill directory is not a plain directory");
+        return errs;
+    }
+    let skillFile = fs.join(dir, "SKILL.md");
+    if (!fs.exists(skillFile)) { errs.Push(name + ": missing SKILL.md"); return errs; }
+    let fm = fs.stat(skillFile, false);
+    if (!Json.AsBool(Json.Get(fm, "is_file")) || Json.AsBool(Json.Get(fm, "is_symlink"))) {
+        errs.Push(name + ": SKILL.md must be a regular file");
+        return errs;
+    }
+    let text = fs.read_text(skillFile);
+    let f = util.ParseFrontText(text, Json.AsI64(Json.Get(fm, "size")));
+    if (!f.ok) { errs.Push(name + ": invalid frontmatter (" + f.error + ")"); return errs; }
+    if (f.name.Len() == 0) { errs.Push(name + ": missing frontmatter name"); }
+    let nameErr = util.IsValidName(f.name);
+    if (nameErr.Len() > 0) { errs.Push(name + ": " + nameErr + " (" + f.name + ")"); }
+    if (f.name != name) { errs.Push(name + ": frontmatter name '" + f.name + "' must equal directory name"); }
+    if (f.name != expectedName) { errs.Push(name + ": catalog name mismatch"); }
+    if (f.description.Len() == 0) { errs.Push(name + ": missing description"); }
+    else if (f.description.Len() > 1024) { errs.Push(name + ": description exceeds 1024 characters (" + ToString(f.description.Len() as int64) + ")"); }
+    if (f.compatibility.Len() > 500) { errs.Push(name + ": compatibility exceeds 500 characters"); }
+    if (f.bodyLines < 1) { errs.Push(name + ": empty body after frontmatter"); }
+    if (f.bytes > 65536) { errs.Push(name + ": SKILL.md exceeds 64 KiB"); }
+
+    // Symlinks are not allowed inside a skill directory.
+    let walked = fs.walk(dir);
+    var i: int32 = 0;
+    while (i < walked.Len()) {
+        let rel = walked.Get(i);
+        let meta = fs.lstat(fs.join(dir, rel));
+        if (Json.AsBool(Json.Get(meta, "is_symlink"))) { errs.Push(name + ": symlink not allowed: " + rel); }
+        i += 1;
+    }
+    // Relative markdown links in SKILL.md must resolve inside the skill directory.
+    let linkErrs = LinkErrors(dir, text, name);
+    var li: int32 = 0;
+    while (li < linkErrs.Len()) { errs.Push(linkErrs.Get(li)); li += 1; }
+    return errs;
+}
+
+// Validate every pack/skill on disk and compare with catalog.json.
+pub fn ValidateAll(root: string, mod: json, prov: json) -> CheckResult {
+    var res: CheckResult = new CheckResult {
+        ok: true, skillCount: 0, errors: List.New(), warnings: List.New(), files: List.New()
+    };
+    let catalogRel = Json.AsString(Json.Get(mod, "catalog"));
+    let packIds = PackIds(mod);
+    var allNames: List<string> = List.New();
+    let catalogPath = fs.join(root, catalogRel);
+
+    // Stale catalog check (recompute and compare skill summaries).
+    if (fs.exists(catalogPath)) {
+        let expected = BuildCatalog(root, mod, prov, catalogRel);
+        let actual = fs.read_text(catalogPath);
+        let ep = Json.Parse(expected);
+        let ap = Json.Parse(actual);
+        let es = Json.Get(ep, "skills");
+        let as_ = Json.Get(ap, "skills");
+        if (Json.Len(es) != Json.Len(as_)) {
+            res.errors.Push("catalog.json is out of date; run: tools/skills.ps1 catalog");
+        } else {
+            var si: int32 = 0;
+            while (si < Json.Len(es)) {
+                let e = Json.Get(es, "[" + ToString(si as int64) + "]");
+                let a = Json.Get(as_, "[" + ToString(si as int64) + "]");
+                var same = true;
+                if (Json.AsString(Json.Get(e, "name")) != Json.AsString(Json.Get(a, "name"))) { same = false; }
+                if (Json.AsString(Json.Get(e, "description")) != Json.AsString(Json.Get(a, "description"))) { same = false; }
+                if (Json.AsString(Json.Get(e, "title")) != Json.AsString(Json.Get(a, "title"))) { same = false; }
+                if (Json.AsString(Json.Get(e, "pack")) != Json.AsString(Json.Get(a, "pack"))) { same = false; }
+                if (!same) {
+                    res.errors.Push("catalog.json is out of date; run: tools/skills.ps1 catalog");
+                    si = Json.Len(es);
+                }
+                si += 1;
+            }
+        }
+    } else {
+        res.errors.Push("catalog.json missing; run: tools/skills.ps1 catalog");
+    }
+
+    var pi: int32 = 0;
+    while (pi < packIds.Len()) {
+        let packId = packIds.Get(pi);
+        let p = FindPack(mod, packId);
+        let dirRel = Json.AsString(Json.Get(p, "dir"));
+        let packAbs = fs.join(root, dirRel);
+        res.files.Push(packAbs);
+        let names = PackSkillNames(root, dirRel);
+        if (names.Len() == 0) { res.errors.Push(packId + ": pack has no skills"); }
+        var si: int32 = 0;
+        while (si < names.Len()) {
+            let name = names.Get(si);
+            if (util.HasStr(allNames, name)) { res.errors.Push(name + ": duplicate skill name across packs"); }
+            allNames.Push(name);
+            let sdir = fs.join(packAbs, name);
+            let errs = ValidateSkill(sdir, name, name);
+            var ei: int32 = 0;
+            while (ei < errs.Len()) { res.errors.Push(packId + "/" + errs.Get(ei)); ei += 1; }
+            let front = util.ParseSkillFile(fs.join(sdir, "SKILL.md"));
+            if (front.ok && front.bodyLines > 500) {
+                res.warnings.Push(name + ": SKILL.md has " + ToString(front.bodyLines as int64) + " body lines (>500 recommended)");
+            }
+            res.skillCount += 1;
+            si += 1;
+        }
+        pi += 1;
+    }
+    res.ok = res.errors.Len() == 0;
+    return res;
+}
+
+// Validate a single skill folder (used by tests).
+pub fn ValidateSingle(skillDir: string) -> CheckResult {
+    var res: CheckResult = new CheckResult {
+        ok: true, skillCount: 1, errors: List.New(), warnings: List.New(), files: List.New()
+    };
+    let parts = skillDir.Replace("\\", "/").Split("/");
+    let name = parts.Get(parts.Len() - 1);
+    let errs = ValidateSkill(skillDir, name, name);
+    var i: int32 = 0;
+    while (i < errs.Len()) { res.errors.Push(errs.Get(i)); i += 1; }
+    res.ok = res.errors.Len() == 0;
+    return res;
+}
+
+// Folder content hash (skills-lock.json computedHash).
+pub fn HashSkillDir(skillDir: string) -> string {
+    let r = hash.HashDirectory(skillDir);
+    if (!r.ok) { return ""; }
+    return r.hash;
+}

@@ -1,0 +1,789 @@
+// Import / update / verify project-level skills for multiple agent hosts.
+import fs;
+import "Util.wang" as util;
+import "Hash.wang" as hash;
+import "Catalog.wang" as cat;
+
+@Version("1")
+
+pub class Resolved {
+    ok: bool;
+    error: string;
+    ids: List<string>;
+    dirs: List<string>;
+}
+
+pub fn ResolveAgents(agentsDoc: json, spec: string, extraDirs: string, useDefaults: bool) -> Resolved {
+    var res: Resolved = new Resolved { ok: false, error: "", ids: List.New(), dirs: List.New() };
+    let arr = Json.Get(agentsDoc, "agents");
+    var aliasToId: Map<string, string> = Map.New();
+    var dirOf: Map<string, string> = Map.New();
+    var allIds: List<string> = List.New();
+    var defaultIds: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < Json.Len(arr)) {
+        let a = Json.Get(arr, "[" + ToString(i as int64) + "]");
+        let id = Json.AsString(Json.Get(a, "id"));
+        let dir = Json.AsString(Json.Get(a, "dir"));
+        allIds.Push(id);
+        dirOf.Set(id, dir);
+        aliasToId.Set(id, id);
+        let aliases = Json.Get(a, "aliases");
+        var j: int32 = 0;
+        while (j < Json.Len(aliases)) {
+            let al = Json.AsString(Json.Get(aliases, "[" + ToString(j as int64) + "]"));
+            aliasToId.Set(al, id);
+            j += 1;
+        }
+        if (Json.AsBool(Json.Get(a, "default"))) { defaultIds.Push(id); }
+        i += 1;
+    }
+    var wanted: List<string> = List.New();
+    if (spec.Trim().Len() == 0) {
+        if (useDefaults) { wanted = defaultIds; }
+    } else {
+        let tokens = util.CsvList(spec);
+        var t: int32 = 0;
+        while (t < tokens.Len()) {
+            let tok = tokens.Get(t);
+            if (tok == "all") {
+                var k: int32 = 0;
+                while (k < allIds.Len()) { wanted.Push(allIds.Get(k)); k += 1; }
+            } else if (aliasToId.Has(tok)) {
+                wanted.Push(aliasToId.Get(tok));
+            } else {
+                res.error = "unknown agent: " + tok + " (known: all, " + util.JoinCsv(util.SortedStrings(allIds)) + ")";
+                return res;
+            }
+            t += 1;
+        }
+    }
+    // Dedupe canonical ids, preserving order.
+    var seen: Map<string, bool> = Map.New();
+    var seenDir: Map<string, bool> = Map.New();
+    var w: int32 = 0;
+    while (w < wanted.Len()) {
+        let id = wanted.Get(w);
+        if (!seen.Has(id)) {
+            seen.Set(id, true);
+            res.ids.Push(id);
+            let dir = dirOf.Get(id);
+            if (!seenDir.Has(dir)) {
+                seenDir.Set(dir, true);
+                res.dirs.Push(dir);
+            }
+        }
+        w += 1;
+    }
+    let extras = util.CsvList(extraDirs);
+    var e: int32 = 0;
+    while (e < extras.Len()) {
+        let rel = extras.Get(e);
+        let err = util.SafeRelPath(rel);
+        if (err.Len() > 0) { res.error = "invalid --dir '" + rel + "': " + err; return res; }
+        if (!seenDir.Has(rel)) {
+            seenDir.Set(rel, true);
+            res.ids.Push("custom:" + rel);
+            res.dirs.Push(rel);
+        }
+        e += 1;
+    }
+    if (res.dirs.Len() == 0) { res.error = "no target agent directories selected"; return res; }
+    res.ok = true;
+    return res;
+}
+
+pub fn ResolvePacks(mod: json, spec: string) -> List<string> {
+    var out: List<string> = List.New();
+    if (spec.Trim().Len() == 0) { return cat.DefaultPacks(mod); }
+    let tokens = util.CsvList(spec);
+    var i: int32 = 0;
+    while (i < tokens.Len()) {
+        let id = tokens.Get(i);
+        let p = cat.FindPack(mod, id);
+        if (Json.Type(p) != "object") { out.Push("!!" + id); } else { out.Push(id); }
+        i += 1;
+    }
+    return out;
+}
+
+pub class SkillRef {
+    name: string;
+    pack: string;
+}
+
+pub class SelectResult {
+    ok: bool;
+    error: string;
+    refs: List<SkillRef>;
+}
+
+fn FindSkillPack(root: string, mod: json, packIds: List<string>, name: string) -> string {
+    var i: int32 = 0;
+    while (i < packIds.Len()) {
+        if (cat.HasSkillInPack(root, mod, packIds.Get(i), name)) { return packIds.Get(i); }
+        i += 1;
+    }
+    return "";
+}
+
+pub fn SelectSkills(root: string, mod: json, packSpec: string, skillSpec: string) -> SelectResult {
+    var res: SelectResult = new SelectResult { ok: false, error: "", refs: List.New() };
+    let knownPacks = cat.PackIds(mod);
+    let packs = ResolvePacks(mod, packSpec);
+    var pi: int32 = 0;
+    while (pi < packs.Len()) {
+        let pid = packs.Get(pi);
+        if (pid.StartsWith("!!")) { res.error = "unknown pack: " + pid.Substr(2, pid.Len() - 2); return res; }
+        pi += 1;
+    }
+    if (skillSpec.Trim().Len() == 0) {
+        pi = 0;
+        while (pi < packs.Len()) {
+            let names = cat.AllPackNames(root, mod, packs.Get(pi));
+            var ni: int32 = 0;
+            while (ni < names.Len()) {
+                res.refs.Push(new SkillRef { name: names.Get(ni), pack: packs.Get(pi) });
+                ni += 1;
+            }
+            pi += 1;
+        }
+        res.ok = res.refs.Len() > 0;
+        if (!res.ok) { res.error = "no skills selected"; }
+        return res;
+    }
+    let wanted = util.CsvList(skillSpec);
+    var wi: int32 = 0;
+    while (wi < wanted.Len()) {
+        let name = wanted.Get(wi);
+        // Prefer an explicitly selected pack; otherwise find it in the known packs.
+        var pack = "";
+        var k: int32 = 0;
+        while (k < packs.Len()) {
+            if (cat.HasSkillInPack(root, mod, packs.Get(k), name)) { pack = packs.Get(k); break; }
+            k += 1;
+        }
+        if (pack.Len() == 0 && packSpec.Trim().Len() == 0) {
+            pack = FindSkillPack(root, mod, knownPacks, name);
+        }
+        if (pack.Len() == 0) {
+            res.error = "unknown skill: " + name;
+            return res;
+        }
+        res.refs.Push(new SkillRef { name: name, pack: pack });
+        wi += 1;
+    }
+    res.ok = true;
+    return res;
+}
+
+pub fn SourceSlug(mod: json) -> string {
+    var repo = Json.AsString(Json.Get(mod, "repo"));
+    if (repo.StartsWith("https://github.com/")) { repo = repo.Substr(19, repo.Len() - 19); }
+    if (repo.EndsWith(".git")) { repo = repo.Substr(0, repo.Len() - 4); }
+    return repo;
+}
+
+// ---- lock file ---------------------------------------------------------------
+
+pub class LockLoad {
+    ok: bool;
+    error: string;
+    exists: bool;
+    doc: json;
+}
+
+pub fn LockPath(project: string) -> string {
+    return fs.join(project, "skills-lock.json");
+}
+
+pub fn LoadLock(project: string) -> LockLoad {
+    var res: LockLoad = new LockLoad { ok: false, error: "", exists: false, doc: Json.Object() };
+    let path = LockPath(project);
+    if (!fs.exists(path)) {
+        let doc = Json.Object();
+        Json.Set(doc, "version", Json.FromI64(2));
+        Json.Set(doc, "skills", Json.Object());
+        res.doc = doc;
+        res.ok = true;
+        return res;
+    }
+    res.exists = true;
+    let text = fs.read_text(path);
+    let doc = Json.Parse(text);
+    if (Json.Type(doc) != "object") { res.error = "skills-lock.json must be a JSON object"; return res; }
+    let ver = Json.AsI64(Json.Get(doc, "version"));
+    if (ver != 2) { res.error = "skills-lock.json version must be 2 (found " + ToString(ver) + ")"; return res; }
+    if (Json.Type(Json.Get(doc, "skills")) != "object") {
+        res.error = "skills-lock.json missing skills object";
+        return res;
+    }
+    res.doc = doc;
+    res.ok = true;
+    return res;
+}
+
+pub fn LockSkills(lock: json) -> json {
+    return Json.Get(lock, "skills");
+}
+
+pub fn WriteLock(project: string, lock: json) {
+    fs.write_text_atomic(LockPath(project), Json.Stringify(lock) + "\n");
+}
+
+// ---- file copy / hash --------------------------------------------------------
+
+fn IsFile(path: string) -> bool {
+    if (!fs.exists(path)) { return false; }
+    let st = fs.lstat(path);
+    return Json.AsBool(Json.Get(st, "is_file")) && !Json.AsBool(Json.Get(st, "is_symlink"));
+}
+
+pub fn AllFilesRel(dir: string) -> List<string> {
+    var out: List<string> = List.New();
+    let walked = fs.walk(dir);
+    var i: int32 = 0;
+    while (i < walked.Len()) {
+        let rel = walked.Get(i);
+        let meta = fs.lstat(fs.join(dir, rel));
+        if (Json.AsBool(Json.Get(meta, "is_symlink"))) {
+            out.Push("!!symlink:" + rel);
+        } else if (Json.AsBool(Json.Get(meta, "is_file"))) {
+            out.Push(rel);
+        }
+        i += 1;
+    }
+    return util.SortedStrings(out);
+}
+
+pub class CopyStat {
+    ok: bool;
+    error: string;
+    files: int64;
+    bytes: int64;
+    removed: int64;
+}
+
+fn ParentDir(path: string) -> string {
+    let bs = path.AsBytes();
+    var idx: int32 = -1;
+    var i: int32 = 0;
+    while (i < bs.Len()) {
+        if ((bs[i] as int32) == 47) { idx = i; }
+        i += 1;
+    }
+    if (idx <= 0) { return "/"; }
+    return path.Substr(0, idx);
+}
+
+// Copy a skill folder into dstDir atomically per file; removes stale files in dstDir.
+pub fn CopySkillTree(srcDir: string, dstDir: string) -> CopyStat {
+    var stat: CopyStat = new CopyStat { ok: false, error: "", files: 0, bytes: 0, removed: 0 };
+    let srcFiles = AllFilesRel(srcDir);
+    if (fs.exists(dstDir)) {
+        let dstStat = fs.lstat(dstDir);
+        if (Json.AsBool(Json.Get(dstStat, "is_symlink"))) {
+            stat.error = "refusing to write into linked directory: " + dstDir;
+            return stat;
+        }
+    }
+    fs.mkdir_all(dstDir);
+    var i: int32 = 0;
+    while (i < srcFiles.Len()) {
+        let rel = srcFiles.Get(i);
+        if (rel.StartsWith("!!symlink:")) {
+            stat.error = "symlink in skill source: " + rel.Substr(10, rel.Len() - 10);
+            return stat;
+        }
+        let src = fs.join(srcDir, rel);
+        let dst = fs.join(dstDir, rel);
+        let data = fs.read_byte_buf(src);
+        fs.mkdir_all(ParentDir(dst));
+        fs.write_byte_buf_atomic(dst, data);
+        stat.files += 1;
+        stat.bytes += data.Len() as int64;
+        i += 1;
+    }
+    // Remove files in dst that are not present in src.
+    let oldDstFiles = AllFilesRel(dstDir);
+    var j: int32 = 0;
+    while (j < oldDstFiles.Len()) {
+        let rel = oldDstFiles.Get(j);
+        if (!rel.StartsWith("!!symlink:") && !util.HasStr(srcFiles, rel)) {
+            fs.remove(fs.join(dstDir, rel));
+            stat.removed += 1;
+        }
+        j += 1;
+    }
+    stat.ok = true;
+    return stat;
+}
+
+fn DirHashOrEmpty(dir: string) -> string {
+    if (!fs.exists(dir)) { return ""; }
+    let st = fs.lstat(dir);
+    if (!Json.AsBool(Json.Get(st, "is_dir")) || Json.AsBool(Json.Get(st, "is_symlink"))) { return "!!notdir"; }
+    let r = hash.HashDirectory(dir);
+    if (!r.ok) { return "!!" + r.error; }
+    return r.hash;
+}
+
+pub class PlanRow {
+    name: string;
+    pack: string;
+    dirRel: string;
+    dstDir: string;
+    srcDir: string;
+    action: string;   // install | unchanged | update | overwrite | conflict | blocked
+    srcHash: string;
+    dstHash: string;
+    note: string;
+}
+
+fn BuildPlanRow(root: string, mod: json, project: string, pack: string, name: string, dirRel: string, lockedHash: string, force: bool) -> PlanRow {
+    let srcDir = cat.SkillDir(mod, root, pack, name);
+    let dstDir = fs.join(fs.join(project, dirRel), name);
+    let row: PlanRow = new PlanRow {
+        name: name, pack: pack, dirRel: dirRel, dstDir: dstDir, srcDir: srcDir,
+        action: "install", srcHash: "", dstHash: "", note: ""
+    };
+    let srcHash = DirHashOrEmpty(srcDir);
+    if (srcHash.StartsWith("!!")) { row.action = "blocked"; row.note = "invalid skill source: " + srcHash; return row; }
+    row.srcHash = srcHash;
+    if (!fs.exists(dstDir)) { row.action = "install"; return row; }
+    let dstHash = DirHashOrEmpty(dstDir);
+    if (dstHash.StartsWith("!!")) {
+        // Linked path or non-directory target: never delete or overwrite automatically.
+        row.action = "blocked";
+        row.note = "destination is not a plain directory: " + dstDir;
+        return row;
+    }
+    row.dstHash = dstHash;
+    if (dstHash == srcHash) { row.action = "unchanged"; return row; }
+    if (lockedHash.Len() > 0 && dstHash == lockedHash) { row.action = "update"; return row; }
+    if (force) { row.action = "overwrite"; return row; }
+    row.action = "conflict";
+    row.note = "local modifications at " + dstDir + " (use --force to overwrite)";
+    return row;
+}
+
+fn RowJson(row: PlanRow) -> json {
+    let o = Json.Object();
+    Json.Set(o, "skill", Json.FromString(row.name));
+    Json.Set(o, "dir", Json.FromString(row.dirRel));
+    Json.Set(o, "action", Json.FromString(row.action));
+    if (row.note.Len() > 0) { Json.Set(o, "note", Json.FromString(row.note)); }
+    return o;
+}
+
+fn LockEntry(mod: json, root: string, pack: string, name: string, commit: string, srcHash: string, dirs: List<string>, agentIds: List<string>) -> json {
+    let e = Json.Object();
+    Json.Set(e, "source", Json.FromString(SourceSlug(mod)));
+    Json.Set(e, "sourceType", Json.FromString("github"));
+    Json.Set(e, "skillPath", Json.FromString(cat.SkillRelPath(mod, pack, name)));
+    Json.Set(e, "commit", Json.FromString(commit));
+    Json.Set(e, "computedHash", Json.FromString(srcHash));
+    Json.Set(e, "installMode", Json.FromString("copy"));
+    Json.Set(e, "pack", Json.FromString(pack));
+    Json.Set(e, "version", Json.FromString(Json.AsString(Json.Get(mod, "version"))));
+    var da = Json.Array();
+    var i: int32 = 0;
+    while (i < dirs.Len()) { Json.Push(da, Json.FromString(dirs.Get(i))); i += 1; }
+    Json.Set(e, "dirs", da);
+    var aa = Json.Array();
+    i = 0;
+    while (i < agentIds.Len()) { Json.Push(aa, Json.FromString(agentIds.Get(i))); i += 1; }
+    Json.Set(e, "agents", aa);
+    return e;
+}
+
+fn StrList(arr: json) -> List<string> {
+    var out: List<string> = List.New();
+    var i: int32 = 0;
+    while (i < Json.Len(arr)) {
+        out.Push(Json.AsString(Json.Get(arr, "[" + ToString(i as int64) + "]")));
+        i += 1;
+    }
+    return out;
+}
+
+pub fn Import(root: string, mod: json, project: string, agentSpec: string, packSpec: string, skillSpec: string, dirSpec: string, commit: string, dryRun: bool, force: bool) -> json {
+    let out = Json.Object();
+    Json.Set(out, "schema", Json.FromString("blackengine.agent-skills/1"));
+    Json.Set(out, "action", Json.FromString("import"));
+    Json.Set(out, "project", Json.FromString(project));
+    let agentsDoc = cat.LoadJson(fs.join(root, Json.AsString(Json.Get(mod, "agents"))));
+    let agents = ResolveAgents(agentsDoc, agentSpec, dirSpec, true);
+    if (!agents.ok) { return Fail("import", project, agents.error); }
+    let sel = SelectSkills(root, mod, packSpec, skillSpec);
+    if (!sel.ok) { return Fail("import", project, sel.error); }
+
+    let lockLoad = LoadLock(project);
+    if (!lockLoad.ok) { return Fail("import", project, lockLoad.error); }
+    let lock = lockLoad.doc;
+    let lockSkills = LockSkills(lock);
+
+    // Preflight every target before touching disk.
+    var rows: List<PlanRow> = List.New();
+    var conflicts: List<string> = List.New();
+    var si: int32 = 0;
+    while (si < sel.refs.Len()) {
+        let ref = sel.refs.Get(si);
+        var lockedHash = "";
+        if (Json.Has(lockSkills, ref.name)) {
+            lockedHash = Json.AsString(Json.Get(Json.Get(lockSkills, ref.name), "computedHash"));
+        }
+        var di: int32 = 0;
+        while (di < agents.dirs.Len()) {
+            let row = BuildPlanRow(root, mod, project, ref.pack, ref.name, agents.dirs.Get(di), lockedHash, force);
+            rows.Push(row);
+            if (row.action == "conflict" || row.action == "blocked") { conflicts.Push(row.name + " -> " + row.note); }
+            di += 1;
+        }
+        si += 1;
+    }
+    if (conflicts.Len() > 0) {
+        var arr = Json.Array();
+        var ci: int32 = 0;
+        while (ci < conflicts.Len()) { Json.Push(arr, Json.FromString(conflicts.Get(ci))); ci += 1; }
+        Json.Set(out, "ok", Json.FromBool(false));
+        Json.Set(out, "error", Json.FromString("preflight failed: " + ToString(conflicts.Len() as int64) + " target(s) need attention"));
+        Json.Set(out, "conflicts", arr);
+        return out;
+    }
+
+    var written: int64 = 0;
+    var bytes: int64 = 0;
+    var removed: int64 = 0;
+    var changes = Json.Array();
+    var counts = Json.Object();
+    var ri: int32 = 0;
+    while (ri < rows.Len()) {
+        let row = rows.Get(ri);
+        let ck = row.action;
+        var prev: int64 = 0;
+        if (Json.Has(counts, ck)) { prev = Json.AsI64(Json.Get(counts, ck)); }
+        Json.Set(counts, ck, Json.FromI64(prev + 1));
+        Json.Push(changes, RowJson(row));
+        if (!dryRun && (row.action == "install" || row.action == "update" || row.action == "overwrite")) {
+            let st = CopySkillTree(row.srcDir, row.dstDir);
+            if (!st.ok) {
+                Json.Set(out, "ok", Json.FromBool(false));
+                Json.Set(out, "error", Json.FromString(st.error));
+                return out;
+            }
+            written += st.files;
+            bytes += st.bytes;
+            removed += st.removed;
+        }
+        ri += 1;
+    }
+
+    if (!dryRun) {
+        si = 0;
+        while (si < sel.refs.Len()) {
+            let ref = sel.refs.Get(si);
+            let srcHash = DirHashOrEmpty(cat.SkillDir(mod, root, ref.pack, ref.name));
+            Json.Set(lockSkills, ref.name, LockEntry(mod, root, ref.pack, ref.name, commit, srcHash, agents.dirs, agents.ids));
+            si += 1;
+        }
+        Json.Set(lock, "skills", lockSkills);
+        Json.Set(lock, "version", Json.FromI64(2));
+        let mgr = Json.Object();
+        Json.Set(mgr, "name", Json.FromString("BlackEngine-agent-skills"));
+        Json.Set(mgr, "module", Json.FromString(Json.AsString(Json.Get(mod, "id"))));
+        Json.Set(mgr, "version", Json.FromString(Json.AsString(Json.Get(mod, "version"))));
+        Json.Set(mgr, "commit", Json.FromString(commit));
+        Json.Set(lock, "manager", mgr);
+        WriteLock(project, lock);
+    }
+
+    Json.Set(out, "ok", Json.FromBool(true));
+    Json.Set(out, "dryRun", Json.FromBool(dryRun));
+    Json.Set(out, "module", ModuleSummary(mod, commit));
+    Json.Set(out, "agents", StrArr(agents.ids));
+    Json.Set(out, "dirs", StrArr(agents.dirs));
+    var skillNames: List<string> = List.New();
+    si = 0;
+    while (si < sel.refs.Len()) { skillNames.Push(sel.refs.Get(si).name); si += 1; }
+    Json.Set(out, "skills", StrArr(util.SortedStrings(skillNames)));
+    Json.Set(out, "counts", counts);
+    Json.Set(out, "files", Json.FromI64(written));
+    Json.Set(out, "bytes", Json.FromI64(bytes));
+    Json.Set(out, "removedFiles", Json.FromI64(removed));
+    Json.Set(out, "lock", Json.FromString("skills-lock.json"));
+    Json.Set(out, "changes", changes);
+    return out;
+}
+
+pub fn Update(root: string, mod: json, project: string, skillSpec: string, agentSpec: string, dirSpec: string, commit: string, checkOnly: bool, dryRun: bool, force: bool) -> json {
+    let out = Json.Object();
+    Json.Set(out, "schema", Json.FromString("blackengine.agent-skills/1"));
+    var actionName = "update";
+    if (checkOnly) { actionName = "check"; }
+    Json.Set(out, "action", Json.FromString(actionName));
+    Json.Set(out, "project", Json.FromString(project));
+    let lockLoad = LoadLock(project);
+    if (!lockLoad.ok) { return Fail(actionName, project, lockLoad.error); }
+    if (!lockLoad.exists) { return Fail(actionName, project, "skills-lock.json not found (run import first): " + LockPath(project)); }
+    let lock = lockLoad.doc;
+    let lockSkills = LockSkills(lock);
+    let lockedNames = util.SortedStrings(util.SortedArray(Json.Keys(lockSkills)));
+
+    // Extra dirs from CLI are only added during import; update reuses recorded dirs.
+    let explicitAgents = agentSpec.Trim().Len() > 0;
+    var agentsDoc = Json.Null();
+    var resolved = new Resolved { ok: true, error: "", ids: List.New(), dirs: List.New() };
+    if (explicitAgents) {
+        agentsDoc = cat.LoadJson(fs.join(root, Json.AsString(Json.Get(mod, "agents"))));
+        resolved = ResolveAgents(agentsDoc, agentSpec, dirSpec, false);
+        if (!resolved.ok) { return Fail(actionName, project, resolved.error); }
+    }
+
+    var names: List<string> = List.New();
+    if (skillSpec.Trim().Len() == 0) {
+        names = lockedNames;
+    } else {
+        let wanted = util.CsvList(skillSpec);
+        var wi: int32 = 0;
+        while (wi < wanted.Len()) {
+            if (!Json.Has(lockSkills, wanted.Get(wi))) { return Fail(actionName, project, "skill not recorded in skills-lock.json: " + wanted.Get(wi)); }
+            names.Push(wanted.Get(wi));
+            wi += 1;
+        }
+    }
+
+    var rows: List<PlanRow> = List.New();
+    var conflicts: List<string> = List.New();
+    // Each row carries the lock entry's pack/dirs; pack is looked up via the entry.
+    var rowPacks: List<string> = List.New();
+    var rowAgents: List<string> = List.New();
+    var ni: int32 = 0;
+    while (ni < names.Len()) {
+        let name = names.Get(ni);
+        let entry = Json.Get(lockSkills, name);
+        let pack = Json.AsString(Json.Get(entry, "pack"));
+        let packDoc = cat.FindPack(mod, pack);
+        if (Json.Type(packDoc) != "object" || Json.AsString(Json.Get(packDoc, "id")) != pack) {
+            return Fail(actionName, project, "skill '" + name + "' refers to unknown pack '" + pack + "'");
+        }
+        if (!cat.HasSkillInPack(root, mod, pack, name)) {
+            return Fail(actionName, project, "skill '" + name + "' no longer exists in pack '" + pack + "'");
+        }
+        let lockedHash = Json.AsString(Json.Get(entry, "computedHash"));
+        var dirs = StrList(Json.Get(entry, "dirs"));
+        if (explicitAgents) { dirs = resolved.dirs; }
+        if (dirs.Len() == 0) { return Fail(actionName, project, "lock entry for '" + name + "' has no dirs"); }
+        var di: int32 = 0;
+        while (di < dirs.Len()) {
+            let row = BuildPlanRow(root, mod, project, pack, name, dirs.Get(di), lockedHash, force);
+            rows.Push(row);
+            rowPacks.Push(pack);
+            rowAgents.Push(util.JoinCsv(StrList(Json.Get(entry, "agents"))));
+            if (!checkOnly && (row.action == "conflict" || row.action == "blocked")) {
+                conflicts.Push(row.name + " -> " + row.note);
+            }
+            di += 1;
+        }
+        ni += 1;
+    }
+    if (conflicts.Len() > 0) {
+        var arr = Json.Array();
+        var ci: int32 = 0;
+        while (ci < conflicts.Len()) { Json.Push(arr, Json.FromString(conflicts.Get(ci))); ci += 1; }
+        Json.Set(out, "ok", Json.FromBool(false));
+        Json.Set(out, "error", Json.FromString("preflight failed: " + ToString(conflicts.Len() as int64) + " target(s) need attention"));
+        Json.Set(out, "conflicts", arr);
+        return out;
+    }
+
+    var written: int64 = 0;
+    var bytes: int64 = 0;
+    var removed: int64 = 0;
+    var changes = Json.Array();
+    var counts = Json.Object();
+    var updatedSkills: Map<string, bool> = Map.New();
+    var ri: int32 = 0;
+    while (ri < rows.Len()) {
+        let row = rows.Get(ri);
+        var action = row.action;
+        if (checkOnly) {
+            let entry = Json.Get(lockSkills, row.name);
+            let lockedHash = Json.AsString(Json.Get(entry, "computedHash"));
+            if (lockedHash != row.srcHash) {
+                if (row.dstHash == lockedHash || row.dstHash == row.srcHash) { action = "update-available"; }
+                else { action = "local-modified"; }
+            } else if (row.dstHash != row.srcHash) {
+                action = "local-modified";
+            } else {
+                action = "unchanged";
+            }
+            if (action == "update-available" || action == "local-modified") {
+                updatedSkills.Set(row.name, true);
+            }
+        } else if (action == "install" || action == "update" || action == "overwrite") {
+            let st = CopySkillTree(row.srcDir, row.dstDir);
+            if (!st.ok) {
+                Json.Set(out, "ok", Json.FromBool(false));
+                Json.Set(out, "error", Json.FromString(st.error));
+                return out;
+            }
+            written += st.files;
+            bytes += st.bytes;
+            removed += st.removed;
+            updatedSkills.Set(row.name, true);
+        }
+        if (action == "install" || action == "update" || action == "overwrite" || action == "update-available" || action == "local-modified") {
+            Json.Push(changes, RowJsonWithAction(row, action));
+        }
+        let ck = action;
+        var prev: int64 = 0;
+        if (Json.Has(counts, ck)) { prev = Json.AsI64(Json.Get(counts, ck)); }
+        Json.Set(counts, ck, Json.FromI64(prev + 1));
+        ri += 1;
+    }
+
+    if (!dryRun && !checkOnly) {
+        var allNames = util.SortedStrings(util.SortedArray(updatedSkills.Keys()));
+        var ui: int32 = 0;
+        while (ui < allNames.Len()) {
+            let name = allNames.Get(ui);
+            let entry = Json.Get(lockSkills, name);
+            let pack = Json.AsString(Json.Get(entry, "pack"));
+            let srcHash = DirHashOrEmpty(cat.SkillDir(mod, root, pack, name));
+            // Collect exactly the dirs that exist for this skill from the lock entry,
+            // preserving the original lock order (and any explicit agent override).
+            var dirs: List<string> = List.New();
+            let existingDirs = StrList(Json.Get(entry, "dirs"));
+            var ei: int32 = 0;
+            while (ei < existingDirs.Len()) {
+                let d = existingDirs.Get(ei);
+                if (!util.HasStr(dirs, d)) { dirs.Push(d); }
+                ei += 1;
+            }
+            if (explicitAgents) {
+                var xi: int32 = 0;
+                let newDirs = resolved.dirs;
+                while (xi < newDirs.Len()) {
+                    if (!util.HasStr(dirs, newDirs.Get(xi))) { dirs.Push(newDirs.Get(xi)); }
+                    xi += 1;
+                }
+            }
+            Json.Set(lockSkills, name, LockEntry(mod, root, pack, name, commit, srcHash, dirs, StrList(Json.Get(entry, "agents"))));
+            ui += 1;
+        }
+        Json.Set(lock, "skills", lockSkills);
+        let mgr = Json.Object();
+        Json.Set(mgr, "name", Json.FromString("BlackEngine-agent-skills"));
+        Json.Set(mgr, "module", Json.FromString(Json.AsString(Json.Get(mod, "id"))));
+        Json.Set(mgr, "version", Json.FromString(Json.AsString(Json.Get(mod, "version"))));
+        Json.Set(mgr, "commit", Json.FromString(commit));
+        Json.Set(lock, "manager", mgr);
+        WriteLock(project, lock);
+    }
+
+    let updatedNames = util.SortedStrings(util.SortedArray(updatedSkills.Keys()));
+    Json.Set(out, "ok", Json.FromBool(true));
+    Json.Set(out, "dryRun", Json.FromBool(dryRun));
+    Json.Set(out, "module", ModuleSummary(mod, commit));
+    Json.Set(out, "skills", Json.FromI64(names.Len() as int64));
+    Json.Set(out, "updated", Json.FromI64(updatedNames.Len() as int64));
+    Json.Set(out, "upToDate", Json.FromBool(updatedNames.Len() == 0));
+    Json.Set(out, "counts", counts);
+    Json.Set(out, "files", Json.FromI64(written));
+    Json.Set(out, "bytes", Json.FromI64(bytes));
+    Json.Set(out, "removedFiles", Json.FromI64(removed));
+    Json.Set(out, "lock", Json.FromString("skills-lock.json"));
+    Json.Set(out, "changes", changes);
+    if (checkOnly) { Json.Set(out, "updates", StrArr(updatedNames)); }
+    return out;
+}
+
+fn RowJsonWithAction(row: PlanRow, action: string) -> json {
+    let o = Json.Object();
+    Json.Set(o, "skill", Json.FromString(row.name));
+    Json.Set(o, "dir", Json.FromString(row.dirRel));
+    Json.Set(o, "action", Json.FromString(action));
+    return o;
+}
+
+pub fn Verify(root: string, mod: json, project: string) -> json {
+    let out = Json.Object();
+    Json.Set(out, "schema", Json.FromString("blackengine.agent-skills/1"));
+    Json.Set(out, "action", Json.FromString("verify"));
+    Json.Set(out, "project", Json.FromString(project));
+    let lockLoad = LoadLock(project);
+    if (!lockLoad.ok) { return Fail("verify", project, lockLoad.error); }
+    if (!lockLoad.exists) { return Fail("verify", project, "skills-lock.json not found (run import first): " + LockPath(project)); }
+    let lock = lockLoad.doc;
+    let lockSkills = LockSkills(lock);
+    let names = util.SortedStrings(util.SortedArray(Json.Keys(lockSkills)));
+    var problems = Json.Array();
+    var checked: int64 = 0;
+    var ni: int32 = 0;
+    while (ni < names.Len()) {
+        let name = names.Get(ni);
+        let entry = Json.Get(lockSkills, name);
+        let lockedHash = Json.AsString(Json.Get(entry, "computedHash"));
+        let dirs = StrList(Json.Get(entry, "dirs"));
+        var di: int32 = 0;
+        while (di < dirs.Len()) {
+            let dstDir = fs.join(fs.join(project, dirs.Get(di)), name);
+            checked += 1;
+            if (!fs.exists(dstDir)) {
+                Json.Push(problems, Problem(name, dirs.Get(di), "missing", ""));
+                di += 1;
+                continue;
+            }
+            let dstHash = DirHashOrEmpty(dstDir);
+            if (dstHash.StartsWith("!!")) {
+                Json.Push(problems, Problem(name, dirs.Get(di), "blocked", dstHash.Substr(2, dstHash.Len() - 2)));
+            } else if (dstHash != lockedHash) {
+                Json.Push(problems, Problem(name, dirs.Get(di), "modified", ""));
+            }
+            di += 1;
+        }
+        ni += 1;
+    }
+    let ok = Json.Len(problems) == 0;
+    Json.Set(out, "ok", Json.FromBool(ok));
+    Json.Set(out, "skills", Json.FromI64(names.Len() as int64));
+    Json.Set(out, "checked", Json.FromI64(checked));
+    Json.Set(out, "problems", problems);
+    return out;
+}
+
+fn Problem(name: string, dir: string, status: string, note: string) -> json {
+    let o = Json.Object();
+    Json.Set(o, "skill", Json.FromString(name));
+    Json.Set(o, "dir", Json.FromString(dir));
+    Json.Set(o, "status", Json.FromString(status));
+    if (note.Len() > 0) { Json.Set(o, "note", Json.FromString(note)); }
+    return o;
+}
+
+fn ModuleSummary(mod: json, commit: string) -> json {
+    let o = Json.Object();
+    Json.Set(o, "name", Json.FromString(Json.AsString(Json.Get(mod, "name"))));
+    Json.Set(o, "id", Json.FromString(Json.AsString(Json.Get(mod, "id"))));
+    Json.Set(o, "version", Json.FromString(Json.AsString(Json.Get(mod, "version"))));
+    Json.Set(o, "commit", Json.FromString(commit));
+    return o;
+}
+
+fn StrArr(xs: List<string>) -> json {
+    var arr = Json.Array();
+    var i: int32 = 0;
+    while (i < xs.Len()) { Json.Push(arr, Json.FromString(xs.Get(i))); i += 1; }
+    return arr;
+}
+
+fn Fail(action: string, project: string, message: string) -> json {
+    let out = Json.Object();
+    Json.Set(out, "schema", Json.FromString("blackengine.agent-skills/1"));
+    Json.Set(out, "ok", Json.FromBool(false));
+    Json.Set(out, "action", Json.FromString(action));
+    Json.Set(out, "project", Json.FromString(project));
+    Json.Set(out, "error", Json.FromString(message));
+    return out;
+}

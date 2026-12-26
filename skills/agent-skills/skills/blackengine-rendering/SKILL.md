@@ -1,0 +1,65 @@
+---
+name: blackengine-rendering
+description: BlackEngine 渲染与图形：软件光栅参考、WGL/D3D12/GLES/WebGPU 后端边界、3D 场景与材质、PBR 数学库、NPR/PBR 模板、SRP 构建流水线、RenderGraph、PostFX、后处理卷、Wang Shader（*.wshader/wsc）、ShaderGraph、2D Shader、粒子/VFX、VirtualGeometry 与性能档位。用于材质、Shader、后处理、渲染管线与画面验收。
+license: MIT
+metadata:
+  author: neko233-com
+  version: "0.1.0"
+---
+
+# BlackEngine 渲染与技术美术
+
+**Related skills:** `blackengine-optimization`、`blackengine-platform-export`、`vbuilder`、`blackengine-gameplay-frame`。
+
+先确认目标平台、图形后端与能力状态，再做画面。不要用 Unity/Godot 的 Shader 或管线概念套 BlackEngine。
+
+## 1. 能力地图（以最新 `docs/unity-parity.md` 与各模块文档为准）
+
+| 层 | 入口 / 文档 | 边界 |
+| --- | --- | --- |
+| 软件光栅 | `src/render/*`、`docs/bench.md` | 参考实现与离屏回读；透视图元、深度、方向光、阴影 |
+| 原生 GPU 宿主 | WGL（Windows 默认）、D3D12（可选）、Android GLES3、Web WebGPU、iOS Metal 源包 | 各端实测范围见 `docs/windows-graphics.md`、`docs/webgpu-web-validation.md`、`docs/android-player.md` |
+| 3D 场景 / 材质 | `assets/*.scene`、`docs/scene-format.md`、`docs/scene-gpu.md` | 静态场景可烘焙 upack；动态角色/蒙皮能力分模块 |
+| PBR | `BlackEngine-PBR`、`blackengine-pbr`、`BlackEngine-template-PBR` | 着色数学库；不等于完整 PBR 渲染管线 |
+| NPR / 卡通 | `BlackEngine-template-NPR`、`blackengine-template-npr` | 风格化渲染模板 |
+| SRP 构建流水线 | `src/tools/Srp.wang`、`docs/srp-build-pipeline.md` | 渲染管线资源构建，与引擎运行时分开验证 |
+| RenderGraph / PostFX | `packages/BlackEngine-RenderGraph`、`packages/BlackEngine-PostFX`、`packages/BlackEngine-SRP` | 可选包，经 `be package plan <project> ...` 接入 |
+| 后处理卷 | `docs/post-processing.md`、`docs/post-volume.md` | CPU 软件链路与 GPU volume 通道分开记；亮度/对比度/饱和度/暗角/泛光/色调映射 |
+| Wang Shader | `*.wshader`、`wsc`（独立 `wang-shader-compiler`）、`docs/shader.md` | 自有语言，**不是 HLSL 方言**；发射 SPIR-V / WGSL / MSL |
+| ShaderGraph | `packages/BlackEngine-ShaderGraph`、`docs/shader-graph` 测试 | `be.shadergraph/1` JSON DAG；校验后发射 WGSL/GLSL 1.20/MSL 片元 |
+| 2D Shader | `docs/shader2d.md`、`tools/shader2d.ps1` | 图集绘制、描边、受击闪色、溶解、乘色、透明度 |
+| 2.5D / 公告板 | `docs/billboards.md`、`docs/world-canvas.md` | 3D 空间中的 2D 面片与 UI |
+| 粒子 / VFX | `docs/particles.md`、`docs/vfx.md`、`docs/vfx-studio.md`、`packages/vfx`、`packages/vfx-render` | CPU 粒子池与 VFX1 实例化分两套路径 |
+| VirtualGeometry | `docs/virtual-geometry.md` | `[partial]`：层级/剔除/烘焙/WebGPU overlay 已做，不等于完整 Nanite |
+| 性能档位 | `docs/performance-tiers.md` | 低/中/高/极致四档；`DeviceCaps` + `CapabilityTier` |
+
+## 2. 工作流
+
+1. **定目标与预算**：目标平台、分辨率、帧预算、是否允许 GPU 需求；查 `docs/platforms.md` 与对应端文档确认能力。未验证的能力不要写进验收承诺。
+2. **先数据后代码**：场景/材质/灯光先通过场景与资源图编辑（`blackengine-editor-agent`、`tools/read-graph.ps1`），再改 Shader/管线。
+3. **Shader**：新 Shader 优先用 `.wshader` 或 ShaderGraph；不要引入 HLSL/DXC 依赖。UI 与 2D 特效走 `shader2d`。
+4. **后处理**：明确是 CPU 软件后处理还是 GPU post volume；参数越界要拒绝，scratch 缓冲复用。
+5. **验证**：离屏/帧回读与像素对比，记录后端、硬件、分辨率与哈希；不同后端的数字不能互相替代。
+
+## 3. 常用验证入口
+
+```powershell
+pwsh -NoProfile -File tools/test-shader2d.ps1
+pwsh -NoProfile -File tools/test-shader-graph.ps1
+pwsh -NoProfile -File tools/test-post-settings.ps1
+pwsh -NoProfile -File tools/test-vfx-graph.ps1
+pwsh -NoProfile -File tools/test-vfx-render.ps1
+pwsh -NoProfile -File tools/test-vfx-studio.ps1
+pwsh -NoProfile -File tools/test-pixel-studio.ps1
+pwsh -NoProfile -File tools/test-canvas-gpu.ps1
+```
+
+- 像素验收见 `docs/visual-verification.md`、`docs/webgpu-web-validation.md`、`tools/windows/*` 对应脚本。
+- 性能相关见 `docs/frame-budget.md` 与 `blackengine-optimization`。
+
+## 4. 红线与边界
+
+- 不要声称某后端在所有平台可用：iOS Metal 目前多为源码导出/未实机；WebGPU 仅在浏览器宿主；Vulkan 为 `[partial]`。
+- 不把软件光栅结果当作 GPU 实机画面证据。
+- 不在每帧重建图集/管线/大对象；合批与缓存优先。
+- 修改可共享管线/材质格式时同步 `docs/interface-lock.md` 与对应回归脚本。

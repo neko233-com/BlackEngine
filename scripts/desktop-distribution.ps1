@@ -30,6 +30,21 @@ function Copy-BeDesktopSeed([string]$Root,[string]$Dest,[string]$Work) {
     }
 }
 
+
+function Get-BeAgentSkillsInputs([string]$Root) {
+    # Built-in snapshot of the core pack of the BlackEngine-agent-skills module plus the
+    # vendored Wang CLI core used when the sibling module checkout is not installed.
+    foreach ($dir in 'skills/agent-skills','tools/agent-skills-cli/src') {
+        $base = Join-Path $Root $dir
+        Assert-BeRuntimePath $base
+        $files = @(Get-ChildItem -LiteralPath $base -File -Recurse -Force | Sort-Object { $_.FullName.Substring($base.Length).Replace('\','/') })
+        if ($files.Count -eq 0) { throw "Missing agent-skills input content: $dir" }
+        foreach ($file in $files) {
+            [IO.Path]::GetRelativePath($Root, $file.FullName).Replace('\','/')
+        }
+    }
+}
+
 function Get-BeDesktopInputs([string]$Root) {
     'wang.toml','editor/wang.toml','editor/wang.lock','assets/branding/default/app.ico','assets/branding/app.svg',
     'scripts/guard.ps1','scripts/build-cache.ps1','scripts/platform.ps1','scripts/editor.ps1',
@@ -38,7 +53,8 @@ function Get-BeDesktopInputs([string]$Root) {
     'tools/templates.ps1','tools/player-identity.ps1','tools/read-game-settings.ps1','tools/player-boundary.ps1','tools/project-graph.ps1',
     'tools/read-graph.ps1','tools/read-scene.ps1','tools/asset-audit.ps1','tools/gltf-tool.ps1',
     'tools/asset-guid.ps1','tools/asset-guid-map.ps1','tools/gltf-asset.ps1',
-    'tools/ensure-vbuilder.ps1','tools/default-skills.ps1','skills/vbuilder/SKILL.md',
+    'tools/ensure-vbuilder.ps1','tools/default-skills.ps1','tools/agent-skills.json','tools/ensure-agent-skills.ps1'
+    foreach ($f in Get-BeAgentSkillsInputs $Root) { $f }
     'templates/prepare.ps1','templates/prepare-hit.ps1','templates/catalog.json','templates/PROJECT-DESKTOP-AGENTS.md',
     'templates/gameplay.wang.in','templates/sprites.wang.in','templates/sprites.graph.json','templates/devices.json',
     'templates/previews/demo2d.png','templates/previews/demo3d.png','templates/previews/gameplay.png','templates/previews/sprites.png',

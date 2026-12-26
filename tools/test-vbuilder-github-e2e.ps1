@@ -50,7 +50,7 @@ try {
         action = $mat.ensure.action; commit = $mat.ensure.commit; dirty = $mat.ensure.dirty; binary = $mat.ensure.binary; elapsedMs = $mat.ensure.elapsedMs
     }
     $destSkill = Join-Path $projectDir '.opencode/skills/vbuilder/SKILL.md'
-    $srcSkill = Join-Path $engine 'skills/vbuilder/SKILL.md'
+    $srcSkill = Join-Path $engine 'skills/agent-skills/skills/vbuilder/SKILL.md'
     $sameSkill = (Test-Path -LiteralPath $destSkill) -and ((Get-FileHash $destSkill -Algorithm SHA256).Hash -eq (Get-FileHash $srcSkill -Algorithm SHA256).Hash)
     Add-Step 'skill-bytes-match' $sameSkill @{ dest = $destSkill }
 

@@ -1,0 +1,266 @@
+// BlackEngine-agent-skills CLI. Run through tools/skills.ps1 (thin pwsh wrapper).
+// Commands: list | catalog | validate | import | update | check | verify | version | help
+import fs;
+import os;
+import "Util.wang" as util;
+import "Catalog.wang" as cat;
+import "Project.wang" as project;
+
+@Version("1")
+
+let USAGE: string = "Usage: skills.ps1 <list|catalog|validate|import|update|check|verify|version|help> [options]\n" +
+    "  list [--packs core,godot-prompter] [--skills a,b]\n" +
+    "  catalog\n" +
+    "  validate\n" +
+    "  import <project> [--agents universal,opencode|all] [--packs core,godot-prompter] [--skills a,b] [--dirs .custom/skills] [--dry-run] [--force]\n" +
+    "  update <project> [--skills a,b] [--agents ...] [--check] [--dry-run] [--force]\n" +
+    "  verify <project>\n" +
+    "  version | help\n";
+
+fn ArgValue(args: List<string>, flag: string) -> string {
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        if (args.Get(i) == flag && i + 1 < args.Len()) { return args.Get(i + 1); }
+        i += 1;
+    }
+    return "";
+}
+
+fn HasFlag(args: List<string>, flag: string) -> bool {
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        if (args.Get(i) == flag) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+fn ArgCount(args: List<string>, flag: string) -> int32 {
+    var n: int32 = 0;
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        if (args.Get(i) == flag) { n += 1; }
+        i += 1;
+    }
+    return n;
+}
+
+fn Positional(args: List<string>, skip: int32) -> string {
+    var seen: int32 = 0;
+    var i: int32 = 0;
+    while (i < args.Len()) {
+        let a = args.Get(i);
+        if (a.StartsWith("--")) {
+            // flags with values: advance two when the next token is not another flag and this flag takes a value.
+            if (a == "--agents" || a == "--packs" || a == "--skills" || a == "--dirs" || a == "--commit" || a == "--module" || a == "--project") {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if (seen == skip) { return a; }
+        seen += 1;
+        i += 1;
+    }
+    return "";
+}
+
+fn ErrorOut(action: string, message: string) -> json {
+    let out = Json.Object();
+    Json.Set(out, "schema", Json.FromString("blackengine.agent-skills/1"));
+    Json.Set(out, "ok", Json.FromBool(false));
+    Json.Set(out, "action", Json.FromString(action));
+    Json.Set(out, "error", Json.FromString(message));
+    return out;
+}
+
+fn AbsPath(raw: string) -> string {
+    if (raw.Len() == 0) { return ""; }
+    if (raw.StartsWith("/")) { return fs.normalize(raw); }
+    return fs.normalize(fs.join(os.cwd(), raw));
+}
+
+fn ModuleInfoPath(root: string) -> string {
+    return fs.join(root, "module.json");
+}
+
+fn CmdCatalog(root: string, mod: json, prov: json) -> json {
+    let catalogText = cat.BuildCatalog(root, mod, prov, Json.AsString(Json.Get(mod, "catalog")));
+    let catalogPath = fs.join(root, Json.AsString(Json.Get(mod, "catalog")));
+    fs.write_text_atomic(catalogPath, catalogText + "\n");
+    let idxRel = "skills/using-blackengine-skills/references/skill-index.md";
+    if (fs.exists(fs.join(root, "skills/using-blackengine-skills"))) {
+        fs.write_text_atomic(fs.join(root, idxRel), cat.IndexMarkdown(root, mod, prov));
+    }
+    let out = Json.Object();
+    Json.Set(out, "schema", Json.FromString("blackengine.agent-skills/1"));
+    Json.Set(out, "ok", Json.FromBool(true));
+    Json.Set(out, "action", Json.FromString("catalog"));
+    Json.Set(out, "catalog", Json.FromString(Json.AsString(Json.Get(mod, "catalog"))));
+    Json.Set(out, "index", Json.FromString(idxRel));
+    let catDoc = Json.Parse(catalogText);
+    Json.Set(out, "packs", Json.FromI64(Json.Len(Json.Get(catDoc, "packs")) as int64));
+    Json.Set(out, "skills", Json.Get(catDoc, "skillCount"));
+    return out;
+}
+
+fn CmdList(root: string, mod: json, args: List<string>) -> json {
+    let catPath = fs.join(root, Json.AsString(Json.Get(mod, "catalog")));
+    if (!fs.exists(catPath)) { return ErrorOut("list", "catalog.json missing; run: tools/skills.ps1 catalog"); }
+    let catalog = Json.Parse(fs.read_text(catPath));
+    let packSpec = ArgValue(args, "--packs");
+    let skillSpec = ArgValue(args, "--skills");
+    var packs: List<string> = List.New();
+    if (packSpec.Len() > 0) { packs = util.CsvList(packSpec); }
+    var skillsFilter: List<string> = List.New();
+    if (skillSpec.Len() > 0) { skillsFilter = util.CsvList(skillSpec); }
+    let arr = Json.Get(catalog, "skills");
+    let out = Json.Object();
+    Json.Set(out, "schema", Json.FromString("blackengine.agent-skills/1"));
+    Json.Set(out, "ok", Json.FromBool(true));
+    Json.Set(out, "action", Json.FromString("list"));
+    Json.Set(out, "module", Json.FromString(Json.AsString(Json.Get(mod, "name"))));
+    Json.Set(out, "version", Json.FromString(Json.AsString(Json.Get(mod, "version"))));
+    var rows = Json.Array();
+    var count: int64 = 0;
+    var i: int32 = 0;
+    while (i < Json.Len(arr)) {
+        let s = Json.Get(arr, "[" + ToString(i as int64) + "]");
+        let pack = Json.AsString(Json.Get(s, "pack"));
+        let name = Json.AsString(Json.Get(s, "name"));
+        var keep = true;
+        if (packs.Len() > 0 && !util.HasStr(packs, pack)) { keep = false; }
+        if (skillsFilter.Len() > 0 && !util.HasStr(skillsFilter, name)) { keep = false; }
+        if (keep) { Json.Push(rows, s); count += 1; }
+        i += 1;
+    }
+    Json.Set(out, "skillCount", Json.FromI64(count));
+    Json.Set(out, "skills", rows);
+    return out;
+}
+
+fn CmdValidate(root: string, mod: json, prov: json) -> json {
+    let res = cat.ValidateAll(root, mod, prov);
+    let out = Json.Object();
+    Json.Set(out, "schema", Json.FromString("blackengine.agent-skills/1"));
+    Json.Set(out, "ok", Json.FromBool(res.ok));
+    Json.Set(out, "action", Json.FromString("validate"));
+    Json.Set(out, "module", Json.FromString(Json.AsString(Json.Get(mod, "name"))));
+    Json.Set(out, "version", Json.FromString(Json.AsString(Json.Get(mod, "version"))));
+    Json.Set(out, "skillCount", Json.FromI64(res.skillCount));
+    Json.Set(out, "errors", ToJsonArray(res.errors));
+    Json.Set(out, "warnings", ToJsonArray(res.warnings));
+    if (!res.ok) { Json.Set(out, "error", Json.FromString(ToString(res.errors.Len() as int64) + " validation error(s)")); }
+    return out;
+}
+
+fn ToJsonArray(xs: List<string>) -> json {
+    var arr = Json.Array();
+    var i: int32 = 0;
+    while (i < xs.Len()) { Json.Push(arr, Json.FromString(xs.Get(i))); i += 1; }
+    return arr;
+}
+
+fn CmdProject(action: string, root: string, mod: json, args: List<string>) -> json {
+    var projectRaw = ArgValue(args, "--project");
+    if (projectRaw.Len() == 0) { projectRaw = Positional(args, 1); }
+    if (projectRaw.Len() == 0) { return ErrorOut(action, "missing project directory"); }
+    let projectPath = AbsPath(projectRaw);
+    if (!fs.exists(projectPath)) { return ErrorOut(action, "project directory does not exist: " + projectPath); }
+    let pst = fs.lstat(projectPath);
+    if (!Json.AsBool(Json.Get(pst, "is_dir"))) { return ErrorOut(action, "project path is not a directory: " + projectPath); }
+    if (Json.AsBool(Json.Get(pst, "is_symlink"))) { return ErrorOut(action, "project path must not be a symlink: " + projectPath); }
+    // Project-level opt-out (default is enabled, also enforced by BlackEngine's built-in module).
+    let cfgPath = fs.join(projectPath, "blackengine.project.json");
+    if (fs.exists(cfgPath)) {
+        let cfgText = fs.read_text(cfgPath);
+        if (cfgText.Trim().Len() > 0) {
+            let cfg = Json.Parse(cfgText);
+            if (Json.Type(cfg) == "object" && Json.Has(cfg, "agentSkills") && !Json.AsBool(Json.Get(cfg, "agentSkills"))) {
+                return ErrorOut(action, "agent skills module disabled for project (blackengine.project.json agentSkills=false)");
+            }
+        }
+    }
+    var commit = ArgValue(args, "--commit");
+    if (commit.Len() == 0) { commit = "local"; }
+    if (ArgCount(args, "--skills") > 1 || ArgCount(args, "--packs") > 1 || ArgCount(args, "--agents") > 1 || ArgCount(args, "--dirs") > 1) {
+        return ErrorOut(action, "repeated option is not supported; pass a comma-separated list");
+    }
+    if (action == "import") {
+        return project.Import(root, mod, projectPath, ArgValue(args, "--agents"), ArgValue(args, "--packs"), ArgValue(args, "--skills"), ArgValue(args, "--dirs"), commit, HasFlag(args, "--dry-run"), HasFlag(args, "--force"));
+    }
+    if (action == "update") {
+        return project.Update(root, mod, projectPath, ArgValue(args, "--skills"), ArgValue(args, "--agents"), ArgValue(args, "--dirs"), commit, false, HasFlag(args, "--dry-run"), HasFlag(args, "--force"));
+    }
+    if (action == "check") {
+        return project.Update(root, mod, projectPath, ArgValue(args, "--skills"), ArgValue(args, "--agents"), ArgValue(args, "--dirs"), commit, true, false, false);
+    }
+    return project.Verify(root, mod, projectPath);
+}
+
+fn CmdVersion(mod: json) -> json {
+    let out = Json.Object();
+    Json.Set(out, "schema", Json.FromString("blackengine.agent-skills/1"));
+    Json.Set(out, "ok", Json.FromBool(true));
+    Json.Set(out, "action", Json.FromString("version"));
+    Json.Set(out, "name", Json.FromString(Json.AsString(Json.Get(mod, "name"))));
+    Json.Set(out, "id", Json.FromString(Json.AsString(Json.Get(mod, "id"))));
+    Json.Set(out, "version", Json.FromString(Json.AsString(Json.Get(mod, "version"))));
+    Json.Set(out, "spec", Json.FromString(Json.AsString(Json.Get(mod, "spec"))));
+    return out;
+}
+
+fn main() {
+    let rawArgs = Os.Args();
+    var args: List<string> = List.New();
+    var ai: int32 = 0;
+    while (ai < rawArgs.Len()) { args.Push(rawArgs.Get(ai)); ai += 1; }
+    var cmd = "help";
+    if (args.Len() > 0) { cmd = args.Get(0); }
+    if (cmd == "help" || cmd == "--help" || cmd == "-h") {
+        Io.Print(USAGE);
+        return;
+    }
+    let rootRaw = ArgValue(args, "--module");
+    if (rootRaw.Len() == 0) {
+        Io.Println(Json.Stringify(ErrorOut(cmd, "--module <path> is required (used by tools/skills.ps1)")));
+        os.exit(2);
+    }
+    let root = AbsPath(rootRaw);
+    let modPath = ModuleInfoPath(root);
+    if (!fs.exists(modPath)) {
+        Io.Println(Json.Stringify(ErrorOut(cmd, "module.json not found under: " + root)));
+        os.exit(2);
+    }
+    let mod = Json.Parse(fs.read_text(modPath));
+    if (cmd == "version") {
+        Io.Println(Json.Stringify(CmdVersion(mod)));
+        return;
+    }
+    if (cmd == "catalog") {
+        let prov = cat.LoadJson(fs.join(root, "provenance.json"));
+        Io.Println(Json.Stringify(CmdCatalog(root, mod, prov)));
+        return;
+    }
+    if (cmd == "list") {
+        let out = CmdList(root, mod, args);
+        Io.Println(Json.Stringify(out));
+        return;
+    }
+    if (cmd == "validate") {
+        let prov = cat.LoadJson(fs.join(root, "provenance.json"));
+        let out = CmdValidate(root, mod, prov);
+        Io.Println(Json.Stringify(out));
+        if (!Json.AsBool(Json.Get(out, "ok"))) { os.exit(1); }
+        return;
+    }
+    if (cmd == "import" || cmd == "update" || cmd == "check" || cmd == "verify") {
+        let out = CmdProject(cmd, root, mod, args);
+        Io.Println(Json.Stringify(out));
+        if (!Json.AsBool(Json.Get(out, "ok"))) { os.exit(1); }
+        return;
+    }
+    Io.Println(Json.Stringify(ErrorOut(cmd, "unknown command: " + cmd)));
+    os.exit(2);
+}

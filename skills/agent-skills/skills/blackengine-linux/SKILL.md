@@ -1,0 +1,12 @@
+---
+name: blackengine-linux
+description: BlackEngine Linux 平台模块内置技能；平台模块激活时自动加载，可被项目覆盖。
+---
+# BlackEngine Linux 平台技能
+
+- 运行时固定为 **hybrid AOT + wanglib 解释**：X11/Wayland/Vulkan 宿主承载 AOT 桥，玩法由 `gameplay.wanglib` 解释加载。
+- 当前正式导出入口尚未接线；模块元数据与技能先纳入统一注册表，后续宿主按 `wang-embed` 接入。
+- 内核/容器验证使用 Kiri 容器，作为 Linux 真机验证口径。
+- 生命周期：`register -> load -> resolveSkill -> activate -> ready`，停用触发 `deactivate`。
+- 项目覆盖：`platform-skills/linux/SKILL.md` 或 `platformSkillOverrides.linux`；模块开关：`platformModules.linux`。
+- 触摸/指针输入：宿主接入时把 X11/Wayland/evdev 触点统一喂入 `packages/touch-framework`；手势与摇杆状态机不在宿主侧重复实现。

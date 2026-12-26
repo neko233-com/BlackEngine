@@ -44,7 +44,7 @@
 #   be plugin inspect|fetch URL [--tag TAG | --branch BRANCH] [--mirror URL] [--commit SHA --into DIR]
 #   be plugin batch LOCK.json --into DIR [--jobs 1..4]
 #   be plugin verify LOCK.json --into DIR
-#   be skill list|ensure|materialize [PROJECT] [--offline] [--no-build] [--no-pull]
+#   be skill list | ensure | materialize|import|update|check|verify PROJECT [--agents a,b|all] [--packs core,godot-prompter] [--skills a,b] [--dirs DIR,..] [--dry-run] [--force] [--offline] [--no-build] [--no-pull] [--check]
 #   be vbuilder [ensure] [ensure flags] | spec|eval|inspect|convert|... CLI arguments
 #   be doctor [--context]
 #   be status   environment + capability report
@@ -75,32 +75,57 @@ switch ($Command.ToLower()) {
     }
     "skill" {
         $sub = if ($Rest.Count) { $Rest[0] } else { 'list' }
-        if ($sub -eq 'list') {
-            if ($Rest.Count -gt 1) { throw 'Usage: be skill list' }
-            & "$root/tools/default-skills.ps1" -Action List
-            return
+        if ($sub -notin @('list', 'ensure', 'materialize', 'import', 'update', 'check', 'verify')) {
+            throw 'Usage: be skill list|ensure|materialize|import|update|check|verify [PROJECT] [--agents LIST|all] [--packs LIST] [--skills LIST] [--dirs DIRS] [--dry-run] [--force] [--offline] [--no-build] [--no-pull] [--check] [--repo-dir DIR] [--repo-url URL] [--module-dir DIR] [--module-url URL]'
         }
-        if ($sub -notin @('ensure', 'materialize')) {
-            throw 'Usage: be skill list|ensure|materialize [PROJECT] [--offline] [--no-build] [--no-pull] [--repo-dir DIR] [--repo-url URL]'
+        $action = switch ($sub) {
+            'list' { 'List' }
+            'ensure' { 'Ensure' }
+            'materialize' { 'Materialize' }
+            'import' { 'Import' }
+            'update' { 'Update' }
+            'check' { 'Check' }
+            'verify' { 'Verify' }
         }
-        $opts = @{ Action = $(if ($sub -eq 'ensure') { 'Ensure' } else { 'Materialize' }) }
+        $opts = @{ Action = $action }
+        $takesValue = @('--agents', '--packs', '--skills', '--dirs', '--repo-dir', '--repo-url', '--branch', '--module-dir', '--module-url', '--module-branch')
         $i = 1
         while ($i -lt $Rest.Count) {
             $token = $Rest[$i]
             if ($token -eq '--offline') { $opts.Offline = $true }
             elseif ($token -eq '--no-build') { $opts.NoBuild = $true }
             elseif ($token -eq '--no-pull') { $opts.NoPull = $true }
-            elseif ($token -in @('--repo-dir', '--repo-url') -and $i + 1 -lt $Rest.Count) {
+            elseif ($token -eq '--dry-run') { $opts.DryRun = $true }
+            elseif ($token -eq '--force') { $opts.Force = $true }
+            elseif ($token -eq '--check') { if ($sub -eq 'update') { $opts.Action = 'Check' } else { $opts.SkipProjectCopy = $true } }
+            elseif ($token -eq '--builtin') { $opts.Builtin = $true }
+            elseif ($token -eq '--skip-vbuilder') { $opts.SkipVBuilderEnsure = $true }
+            elseif ($token -eq '--skip-module') { $opts.SkipModuleEnsure = $true }
+            elseif ($token -in $takesValue -and $i + 1 -lt $Rest.Count) {
                 $i++
-                if ($token -eq '--repo-dir') { $opts.RepoDir = $Rest[$i] } else { $opts.RepoUrl = $Rest[$i] }
-            } elseif (!$token.StartsWith('-') -and $sub -eq 'materialize' -and !$opts.ContainsKey('Project')) {
+                $value = $Rest[$i]
+                switch ($token) {
+                    '--agents' { $opts.Agents = $value }
+                    '--packs' { $opts.Packs = $value }
+                    '--skills' { $opts.Skills = $value }
+                    '--dirs' { $opts.Dirs = $value }
+                    '--repo-dir' { $opts.RepoDir = $value }
+                    '--repo-url' { $opts.RepoUrl = $value }
+                    '--branch' { $opts.Branch = $value }
+                    '--module-dir' { $opts.ModuleDir = $value }
+                    '--module-url' { $opts.ModuleUrl = $value }
+                    '--module-branch' { $opts.ModuleBranch = $value }
+                }
+            } elseif (!$token.StartsWith('-') -and $sub -in @('materialize', 'import', 'update', 'check', 'verify') -and !$opts.ContainsKey('Project')) {
                 $opts.Project = $token
             } else {
-                throw 'Usage: be skill list|ensure|materialize [PROJECT] [--offline] [--no-build] [--no-pull] [--repo-dir DIR] [--repo-url URL]'
+                throw 'Usage: be skill list|ensure|materialize|import|update|check|verify [PROJECT] [--agents LIST|all] [--packs LIST] [--skills LIST] [--dirs DIRS] [--dry-run] [--force] [--offline] [--no-build] [--no-pull] [--check] [--repo-dir DIR] [--repo-url URL] [--module-dir DIR] [--module-url URL]'
             }
             $i++
         }
+        if ($sub -in @('list', 'ensure') -and $opts.ContainsKey('Project')) { throw 'Usage: be skill list|ensure has no PROJECT argument' }
         & "$root/tools/default-skills.ps1" @opts
+        if ($LASTEXITCODE -and $LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
         return
     }
     "vbuilder" {
