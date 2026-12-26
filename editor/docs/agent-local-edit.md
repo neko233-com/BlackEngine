@@ -14,7 +14,7 @@ $preview = & $be editor preview $project scene --node 1 --expect $state.revision
 $preview | Select-Object file,revision,nextRevision,changed,changedFields,value
 ```
 
-`--node` 使用场景中已有的稳定数字 ID。没有 `--node` 和 `--query` 时读取完整场景，修改场景时必须指定 `--node`。`be.agent/1` 列出当前构建的 `inspect`、`preview`、`patch` 目标、`query` 参数和可编辑字段。`player` 与 `library` 只读，既有 `production` 命令仍用自己的 `--op` 参数，不支持预览。
+`--node` 使用场景中已有的稳定数字 ID。没有 `--node` 和 `--query` 时读取完整场景；修改节点用 `--node`，修改场景相机用 `--camera JSON`。`be.agent/1` 列出当前构建的 `inspect`、`preview`、`patch` 目标、`query` 参数和可编辑字段。`player` 与 `library` 只读，既有 `production` 命令仍用自己的 `--op` 参数，不支持预览。
 
 ## 分页定位节点
 
@@ -36,10 +36,11 @@ if ($null -ne $page.nextOffset) {
 
 | 目标 | 字段与约束 |
 |---|---|
-| `scene` | `name`、`rgb`、`position`、`scale`、`yaw`、`actor`。位置和缩放是三个逗号分隔的数，颜色是六位十六进制。空节点或已移除材质的节点不能修改颜色。 |
+| `scene` 节点 | `name`、`rgb`、`position`、`scale`、`yaw`、`actor`、`active`、`meshIndex`。位置和缩放是三个逗号分隔的数，颜色是六位十六进制；`active` 是布尔值；`meshIndex` 为 0–4095，且只适用于 GLB 网格。空节点或已移除材质的节点不能修改颜色。 |
+| `scene` 相机 | `--camera JSON` 一次替换 `eye`、`target` 和 `fov`；两个位置各为三个 -10000–10000 的数，视野为 10–120 度。 |
 | `game` | `title`、`speed`（1–4）、`palette`（0 或 1）、`width`、`height`（240–8192）、`device` 和 `orientation`（`portrait` 或 `landscape`）。设备来自工程内 `assets/devices.json`。显式尺寸先应用，再解析设备和方向。 |
 
-预览不会保存文件或写入撤销历史。`value` 只含所选节点或游戏设置。`changedFields` 列出最终变化的字段，设备和方向的效果体现为 `width`、`height`。`changed` 按完整文档文本比较。`revision` 和 `nextRevision` 分别对当前和预期的**整份文档**计算 SHA-256。输出为单行 JSON，响应中的排版不能用来重算文件摘要。
+预览不会保存文件或写入撤销历史。`value` 只含所选节点、相机或游戏设置。`changedFields` 列出最终变化的字段，设备和方向的效果体现为 `width`、`height`。`changed` 按完整文档文本比较。`revision` 和 `nextRevision` 分别对当前和预期的**整份文档**计算 SHA-256。输出为单行 JSON，响应中的排版不能用来重算文件摘要。
 
 ## 确认后提交
 
