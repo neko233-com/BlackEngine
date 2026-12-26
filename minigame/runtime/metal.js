@@ -30,13 +30,24 @@ async function createMetalRenderer(api, canvas, image, width, height, stop, volu
   if (!bridge || typeof bridge.createLibrary !== 'function') {
     throw Error('native Metal bridge unavailable');
   }
+  if (volume && volume.enabled) {
+    throw Error('native Metal bridge does not support post processing');
+  }
+  if (typeof bridge.createTexture !== 'function' || typeof bridge.createSampler !== 'function') {
+    throw Error('native Metal bridge lacks atlas texture upload');
+  }
+  const pixels = image && image.pixels ? image.pixels : image;
+  if (!(pixels instanceof Uint8Array) || pixels.byteLength !== 512 * 512 * 4) {
+    throw Error('Invalid RGBA atlas for native Metal bridge');
+  }
   const library = bridge.createLibrary(MSL);
   const pipeline = bridge.createRenderPipeline(library, 'vs', 'fs');
   const uniforms = bridge.createBuffer(64);
-  let count = 0, draws = 0, uploads = 0;
-  if (bridge.createTexture && image && image.pixels) {
-    uploads++;
-  }
+  const atlas = bridge.createTexture({width: 512, height: 512, pixels});
+  if (!atlas) { throw Error('native Metal atlas texture allocation failed'); }
+  const sampler = bridge.createSampler({minFilter: 'linear', magFilter: 'linear'});
+  if (!sampler) { throw Error('native Metal sampler allocation failed'); }
+  let count = 0, draws = 0, uploads = 1;
   return {
     backend: 'metal',
     resize(info) {
@@ -53,6 +64,8 @@ async function createMetalRenderer(api, canvas, image, width, height, stop, volu
       if (!enc) return;
       enc.setPipeline(pipeline);
       enc.setVertexBuffer(0, uniforms);
+      if (typeof enc.setFragmentTexture === 'function') enc.setFragmentTexture(atlas, 0);
+      if (typeof enc.setFragmentSamplerState === 'function') enc.setFragmentSamplerState(sampler, 0);
       if (heap && typeof enc.setSpriteBuffer === 'function') {
         enc.setSpriteBuffer(1, heap, offset, sprites * 32);
       }

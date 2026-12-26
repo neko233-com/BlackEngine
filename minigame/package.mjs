@@ -135,7 +135,7 @@ function normalizeSubpackageMeta(meta) {
 }
 function gameConfig({platform,width,height,post=null,backend=platform==='wechat'?'auto':'webgpu',ui=null,devServer=null},audio={},hd=null,paths={},subpackages=null,remote=null) {
   const actualBackend=backend===null||backend===undefined ? (platform==='wechat'?'auto':'webgpu') : backend;
-  check(actualBackend==='webgpu' || (platform==='wechat' && ['auto','webgl2'].includes(actualBackend)),
+  check(actualBackend==='webgpu' || (platform==='wechat' && ['auto','webgl2','metal'].includes(actualBackend)),
     'Unsupported mini-game host backend');
   const atlas=paths.atlas===undefined ? 'assets/sprites.png' : paths.atlas;
   const atlasBytes=paths.atlasBytes===undefined ? 'assets/sprites.bin' : paths.atlasBytes;

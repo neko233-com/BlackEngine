@@ -1899,7 +1899,11 @@ pub fn LastError(s: Store) -> string
 - `BEMetalRtScene` 实例矩阵按 `MTLPackedFloat4x3` 48 字节（4 列 × 3 float）写入 12 个 float，不得写 16 个 float，否则覆盖 `options/mask/intersectionFunctionTableOffset/accelerationStructureIndex`。
 - macOS Android 调试设备：`127.0.0.1:6610`（BlueStacks Air `Baklava64_u1`，`SM-S928B` / Android 16），由 `tools/android/bluestacks-device.ps1` 解析。
 
-## 2026-12-26 可选框架包：DialogueManager 与 AR/XR
+## 2026-12-26 可选框架包：DialogueManager 与 XR
 
 - **blackengine.dialogue/1**（`packages/BlackEngine-DialogueManager`）：可选纯 Wang 对白管理器，核心 `src/Lib.wang` 无包依赖；`ParseScript`、`EncodeScript`、`Validate`、`New`、`Start`、`Step(dt_seconds)`、`Advance`、`Choose`、`CompleteTyping`、`SetAuto`、`SetLocale`、`SpeakerName`、`VisibleText`、`VisibleChoices`、`EvalCondition`、`SetVar/GetVar/SetFlag/GetFlag/HasSeen/RecordSeen`、`DrainEvents`、`DrainCommands`、`Snapshot/Restore`；`src/StoryBridge.wang` 为可选桥接（`FromStoryMarkdown`、`StartStory`、`ToDialogBox`），仅消费 `blackengine-story` 与 `blackengine-dialog`。`tools/test-dialogue-manager.ps1` 15 VM + 15 native。
-- **arxr/1** 与 **arxr-snapshot/1**（`packages/BlackEngine-AR-XR`）：可选纯 Wang AR/XR Q16 会话抽象，无 FFI、无自动能力选择；`Session` 状态机、`Step(dt_ticks)`、`Start`/`StartWithCaps`、`Pause`/`Resume`/`Stop`、`AddPlane`/`HitTest`、`AddAnchor`/`UpdateAnchor`/`RemoveAnchor`、`SetController`/`ControllerAt`、`EyeViews`、`Snapshot`/`Restore`、`FrameHash`，以及 `PlatformBridge` 的 `CapsFromJson`/`CapsToJson`/`DecodeFrame`/`EncodeFrame`/`CheckEnvelope`。缺失能力显式返回 `platform: feature <name> not available`。`tools/test-ar-xr.ps1` 15 VM + 15 native；ARKit / ARCore / WebXR / visionOS 设备未验证。
+- **xr/1** 与 **xr-snapshot/1**（`packages/BlackEngine-XR`）：可选纯 Wang XR Q16 会话抽象，无 FFI、无自动能力选择；`Session` 状态机、`Step(dt_ticks)`、`Start`/`StartWithCaps`、`Pause`/`Resume`/`Stop`、`AddPlane`/`HitTest`、`AddAnchor`/`UpdateAnchor`/`RemoveAnchor`、`SetController`/`ControllerAt`、`EyeViews`、`Snapshot`/`Restore`、`FrameHash`，以及 `PlatformBridge` 的 `CapsFromJson`/`CapsToJson`/`DecodeFrame`/`EncodeFrame`/`CheckEnvelope`。缺失能力显式返回 `platform: feature <name> not available`。`tools/test-xr.ps1` 15 VM + 15 native；ARKit / ARCore / WebXR / visionOS 设备未验证。
+## 2026-12-26 微信小游戏 iOS Metal 桥接后端
+
+- `minigame/package.mjs`：`platform==='wechat'` 允许的 `backend` 集合为 `auto|webgl2|metal`；`metal` 包同时携带 `metal.js` 与 `webgl2.js`（供链路回退），不静默替代显式 `metal` 请求。
+- `minigame/runtime/metal.js`：`createMetalRenderer` 要求桥提供 `createLibrary/createRenderPipeline/createBuffer/createTexture/createSampler`，上传 512×512×4 RGBA atlas 并绑定片段纹理/采样器；缺纹理接口、非法 atlas 或启用 `volume` 后处理时显式抛错。MSL 以 `-std=ios-metal1.2` 编译 iOS metallib。

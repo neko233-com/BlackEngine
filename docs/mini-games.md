@@ -179,3 +179,16 @@ cli auto-preview --project <export> --auto-preview-type mobile --info-output <js
 过程中 IDE 编译实际暴露并修复两个生产缺陷：`game.json` 分包缺 `pkg1/game.js` 入口（`minigame/package.mjs` 现为每个分包生成入口并纳入 `inspect`），以及微信 JSC 不支持可选链/空值合并（共享 `web/webgl2.mjs` 改为 ES2019 写法）。
 
 本机 macOS 模拟器基础库报 `当前环境不支持 WebGPU`。`backend: "auto"` 在多后端策略下回退 WebGL2；`minigame/tests/runtime.test.mjs` 新增对应回归：`wx.getGPU()` 抛 `当前环境不支持 WebGPU` 时自动选择 `webgl2` 并记录 `fallbackReason`。模拟器内的逐帧 GPU 读回仍需 IDE 图形界面启动预览后由自动化端口抓取，不把 `auto-preview` 上传通过记作真机渲染通过。
+
+### 微信小游戏双后端打包验收（2026-12-26）
+
+`tools/test-wechat-backends.ps1` 在 disposable demo2d 工程上分别以 `-GraphicsBackend webgl2` 与 `-GraphicsBackend metal` 导出微信小游戏包并调用官方 CLI `open` + `auto-preview --auto-preview-type mobile`（AppID/token 仅走环境变量 `BE_WECHAT_APPID` / `WECHAT_DEVTOOLS_CLI_TOKEN`）：
+
+```text
+{"ok":true,
+ "webgl2":{"sha256":"dcccf778...","files":19,"autoPreview":true},
+ "iosMetal":{"sha256":"85ee00d0...","files":19,"autoPreview":true},
+ "iphoneOnly":true,"metalMslMetallibBytes":7861}
+```
+
+`minigame/package.mjs` 已允许微信 `backend:"metal"`；`minigame/runtime/metal.js` 补齐真实 512×512 RGBA atlas 纹理上传、`setFragmentTexture`/`setFragmentSamplerState`，并在缺纹理接口、坏 atlas 或开启后处理时显式报错；MSL 通过 `xcrun -sdk iphonesimulator metal -std=ios-metal1.2` 编译为 7861 B metallib。Metal 直连仅限微信 iOS 高性能+ 的 iPhone 宿主，Android/PC 不使用该后端；微信开发者工具模拟器逐帧像素读回仍需 GUI「编译」（deskdive 未提供时显式报告缺口）。
