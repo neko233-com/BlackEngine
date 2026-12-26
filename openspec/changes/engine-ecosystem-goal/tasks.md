@@ -12,6 +12,9 @@
 - [x] [收藏页捕获中断](../../../examples/HandCanvas/Collection.md) 验证丢失捕获后的鼠标抬起不会误购或取消另一指针，自然释放仍可结算。定向 PointerLifecycle 在 VM 和 native 各通过 6 项。实体鼠标待验。
 - [x] [对战重开与拖动](../../../examples/HandCanvas/Duel.md) 复现鼠标拖牌时按 R 意外重开。修复后拖牌或瞄准期间屏蔽 R，释放后要重新按下。VM/native 各通过两项，原生玩家严格检查通过，实体键鼠待验。
 - [x] [手牌与棋子焦点接续](../../../examples/HandCanvas/Duel.md) 用键盘上下切换时恢复卡牌 ID 和棋子 UID。鼠标接手、确认或取消后清空旧焦点。VM/native 各通过 17 项，对局哈希在切换期间一致，实体键鼠待验。
+- [x] [过渡牌阻挡下层棋子](../../../examples/HandCanvas/Duel.md) 按绘制顺序和牌身轮廓判断命中。落地前点击保持对局哈希，落地后选择上层正确 UID。VM/native 各通过 38 项，未启动窗口。
+- [x] [连续攻击的棋子动作](../../../examples/HandCanvas/Duel.md) 按 UID 独立推进 240 毫秒攻击和受击反馈，下一次攻击发生后，前一次动作继续结束且对局哈希一致。VM/native 各通过 33 项；实体输入待验。
+- [x] [回合按钮优先点击](../../../examples/HandCanvas/Duel.md) 在七枚棋子的实际规则回放中，跃起棋子与按钮重叠时只结束一回合，拖离后松手取消。VM/native 各通过 32 项，实体输入待验。
 - [x] [SOLAR 锦鲤与前景浪峰](../../../examples/HandCanvas/README.md#金鳞入水) 在 M4 原生 HD、4K 对照胸鳍摆动、鳞纹、入水遮挡和关闭手势中的键盘隔离。主龙与后景仍使用原有插画。
 - [x] [ECLIPSE 原生特写](../../../examples/HandCanvas/README.md#月蛾与日蚀) 在 M4 的 HD、4K 验证前景四翼运动、鳞纹细节、后景遮挡、整帧循环及关闭手势防穿透。主体骑士仍为原画。
 - [x] [HandCanvas 实时手牌与特写](../../../examples/HandCanvas/README.md#动态特写) 在 M4 原生 HD、4K 检查八张叠牌逐槽运动、画外稳定、TIDE 盘面与吊坠遮挡及四幅局部插值对照。独立高分辨率角色原画仍待验。
@@ -28,6 +31,7 @@
 - [x] [Prefab 加载错误恢复](../agent-prefab-compose/tasks.md) 原生 Agent 批次拒绝读取目录和缺失文件，保留当前场景与选择，可继续撤销并加载已保存的 YAML。当前 Wang Release VM/native 各通过 11 项相关用例。
 - [x] [Prefab 场景格式校验](../agent-prefab-compose/tasks.md) 源码与原生 Agent 批次拒绝 8 个损坏或错格式文件，保留已编辑场景，后续仍可撤销与回读。场景格式与 Prefab 用例在 VM/native 各通过 32 项。
 - [x] [Prefab 场景 ID 校验](../agent-prefab-compose/tasks.md) 读取和保存时拒绝负数或重复 ID。Agent 两种 CLI 入口验证 4096 个相邻大整数 ID、冲突拒绝与原场景保留，VM/native 编辑器格式各通过 12 项。
+- [x] [Prefab 汉字命名](../agent-prefab-compose/tasks.md) 源码 CLI 与原生 CLI 复验带汉字名称的预览、放置和两种场景格式回读，结果与保存字节一致。Prefab 的 VM/native 各通过 8 项。
 ## 2. 渲染与 UI
 - [x] 主程序 demo 默认 HD，[分段渲染](../hd-display-profile/tasks.md)实测 HD 和 4K，像素尺寸通过显式参数选择
 - [ ] 用独立 2D、3D 示例的实际宿主验证交互与呈现，记录镜头配置。日常只验 Full HD。
@@ -43,6 +47,9 @@
 - [x] [ChronoArena 混合设备闪避](../../../examples/ChronoArena/ActionMapping.md#采集与模拟) 修复键盘移动并用手柄闪避时反向的问题，反向设备组合、延后消费和换柄隔离均通过无窗口测试。480 tick 轨迹为 `1367817846`，终态为 `28441775`，输入队列零溢出。实体设备仍待验。
 - [x] [Orbit 3D 方向接续](../../../examples/ChronoArena/Orbit.md) 在 VM 和 native 验证两个模拟步之间反向移动时，空格不会把上一方向带入下一步。战斗闪避保留按下方向的回归仍通过。
 - [x] [Orbit 庭院镜头队列](../../../examples/ChronoArena/Orbit.md) 先移除该模式不使用的闪避和弹反，再执行 Q、E 转向，保留有效动作顺序。庭院输入和战斗回归在 VM/native 各通过 4 项，实体输入待验。
+- [x] [ChronoArena 全身双人镜头贴墙闪避](../../../examples/ChronoArena/tests/DuelWall.test.wang) 真实 Session 回放的 23 帧中，高墙会挡住玩家躯干 14 帧。采用围墙避让后，两名角色的采样点及锁定点均留在安全区。VM/native 数值结果一致，窗口与 GPU 待验。
+- [x] [Canvas 非有限边界恢复](../../../docs/ui.md) 跳过非法布局，保留下层控件命中。修正坐标后恢复绘制和输入。Event、Canvas 与 WorldCanvas 的 VM/native 各通过 30 项。
+- [x] [Orbit 庭院方向速度](../../../examples/ChronoArena/Orbit.md) 普通输入链在镜头转动后验证单轴与对角各步均为 0.08 米，朝向各自正确。VM/native 各通过 3 项，实际输入设备待验。
 - [x] [MMD 资源](../../../docs/mmd-models.md) 通过 `be asset mmd` 显式选择动作与贴图。场景探针验证 PMX、PMD 随侧车移动后仍能按 GUID 加载，错误资源保留已有缓冲。完整编辑器窗口操作另验。
 - [x] [Live2D 资源检查](../live2d-asset-runtime/tasks.md) 在 macOS 验证 5 个声明文件、500 ms 参数采样及 11 个无效输入。未加载 Cubism Core。
 - [x] [VFXGraph 项目编辑](../vfx-graph-runtime/tasks.md) 经 `be asset vfx` 预览并按原摘要提交。相同事件、种子与 tick 下粒子数从 42 变为 20，提交结果与预览一致，11 个无效输入被拒绝。
@@ -66,6 +73,11 @@
 - [x] [四库跨进程存档](../../../examples/optional-gameplay/README.md#跨进程存档复验) 使用原锁在 VM 与原生 AOT 互换写入和恢复。损坏、超限与无效 UTF-8 的读档保留现场及原文件。其他游戏类型另验。
 - [x] [网格寻路与地牢恢复](../../../packages/BlackEngine-Dungeon2D/README.md) 用当前 Wang Release 的相同回放入口验证三层关卡、重开与损坏快照拒绝。VM 和原生 AOT 输出一致，三层分别在 176、110、110 步抵达出口。实体输入和窗口待验。
 - [x] [策略地图订单](../../../examples/optional-gameplay/strategy-grid/README.md) 用 wang-tiled 加载自定义规则与订单图层，再用 Dungeon2D 寻路和校验每步移动。两单位独立寻路，等距按对象 ID 取舍，拒绝过期路线。侦察单位拿钥匙后走到格 16，累计 14 步。严格所有权、VM/native 各 2 项和 VM/AOT 的 111 字节输出对照通过。
+- [x] [策略地图重载](../../../examples/optional-gameplay/strategy-grid/README.md) 补给点移动后，旧订单原地拒绝，重规划一步抵达新目标。字节相同的地图可延续原路线。VM/native 各 3 项通过，新用例的 VM 与原生 AOT 输出一致。
+- [x] [共享存档与双单位检查点](../../../examples/optional-gameplay/strategy-grid/README.md#双单位检查点) 共享存档清除 27 条严格所有权诊断，保留格式、迁移和槽位引用。两方向 VM 与 AOT 跨进程写入和恢复的两份存档逐字节一致，各 149 字节。地图改动或非法移动保留两名现场单位。策略 VM/native 各通过 5 项，实体输入和窗口未验。
+- [x] [策略订单图层校验](../../../examples/optional-gameplay/strategy-grid/README.md) 拒绝重复 ID、无效点、墙上目标和与规则图层不匹配的钥匙、撤离标记。VM/native 各通过 8 项，AOT 在规划前拒绝重复 ID。
+- [x] [存档键回读](../../../tests/BusinessSave.test.wang) 修复空键和含记录分隔符的键写出后读不回的问题。普通记录仍与历史字节一致。VM/native/AOT 验证扩展键、截断、重复及往返。
+- [x] [DialogueManager 快照](../../../packages/BlackEngine-DialogueManager/README-CN.md) 拒绝错误类型、索引及非有限数值，原状态与命令保持不变。两项 VM/native 定向回归通过，本地路径消费工程在 VM 和 AOT 的分支、事件顺序与单次命令一致。StoryBridge 与界面未复验。
 - [x] [平台跳跃回放](../../../docs/lane-notes/game.md#无窗口回放) 修复场景坐标持有借用和光照探针重复移动的 8 条所有权诊断。`--simulate-only` 在 VM 与原生 AOT 的 240 步均获胜、收集 6 枚金币，跟随镜头摘要一致。关卡和物理用例在 VM/native 各通过 13 项。
 - [x] [五个锁定库抽查](../../../examples/optional-gameplay/Ownership.md#锁定版本与存档复验) 确认公开标签与锁一致，各含 MIT LICENSE、README 和测试。隔离候选的 10 个模块通过存档严格检查，独立入口在 VM、原生 AOT 通过同样 3 项用例。
 - [ ] 以卡牌、平台跳跃、3D 动作和策略模拟验证存档、状态机、AI 导航、镜头、资源加载与回放

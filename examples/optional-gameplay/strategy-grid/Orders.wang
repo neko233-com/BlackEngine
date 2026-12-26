@@ -11,11 +11,13 @@ pub class Scenario {
     tileWidth: int64;
     tileHeight: int64;
     markers: List<tiled.TiledObject>;
+    identity: string;
 }
 
 pub class Order {
     id: int64;
     route: List<int32>;
+    mapIdentity: string;
 }
 
 // The example expects one rules layer and one orders layer in its asset.
@@ -23,6 +25,23 @@ pub fn Load(path: string) -> Scenario {
     let file = fs.read_byte_buf_limited(path, 65536);
     Assert(file.ok && Bytes.IsValidUtf8(file.data));
     let raw = Bytes.SnapshotUtf8Window(file.data, 0, file.data.Len());
+    return Parse(raw);
+}
+
+pub fn Parse(raw: string) -> Scenario {
+    let scenario = Decode(raw);
+    let error = OrderError(scenario);
+    if (error != "") { Panic(error); }
+    return scenario;
+}
+
+// Inspect the order layer of a supported finite orthogonal Tiled map.
+// The surrounding map must meet the same layout contract as Parse.
+pub fn InspectOrders(raw: string) -> string {
+    return OrderError(Decode(raw));
+}
+
+fn Decode(raw: string) -> Scenario {
     let map = tiled.Parse(raw);
     Assert(!map.Infinite && map.Orientation == "orthogonal");
     Assert(map.TileWidth > 0 && map.TileHeight > 0);
@@ -37,7 +56,7 @@ pub fn Load(path: string) -> Scenario {
 
     return new Scenario {
         floor: floor, tileWidth: map.TileWidth, tileHeight: map.TileHeight,
-        markers: layer.Objects,
+        markers: layer.Objects, identity: Crypto.Sha256(raw),
     };
 }
 
@@ -53,9 +72,43 @@ fn Cell(s: Scenario, marker: tiled.TiledObject) -> int32 {
     return gridY * s.floor.width + gridX;
 }
 
+fn OrderError(s: Scenario) -> string {
+    if (s.markers.Len() == 0) { return "empty orders layer"; }
+    let ids: Map<int64, bool> = Map.New();
+    var hasAccess = false;
+    var hasExtraction = false;
+    var i: int32 = 0;
+    while (i < s.markers.Len()) {
+        let marker = s.markers.Get(i);
+        let id = ToString(marker.Id);
+        if (marker.Id <= 0) { return "order ID must be positive: " + id; }
+        if (ids.Has(marker.Id)) { return "duplicate order ID: " + id; }
+        ids.Set(marker.Id, true);
+        if (marker.Type.Trim() == "") { return "order type is missing: " + id; }
+        if (!marker.Point || marker.Width != 0.0 || marker.Height != 0.0) {
+            return "order must be a point: " + id;
+        }
+        let target = Cell(s, marker);
+        if (target < 0) { return "order point is not on the map grid: " + id; }
+        if (!s.floor.CanEnter(target, true)) { return "order point is on a blocked tile: " + id; }
+        if (marker.Type == "access") {
+            if (target != s.floor.key) { return "access order must mark the key tile: " + id; }
+            hasAccess = true;
+        }
+        if (marker.Type == "extract") {
+            if (target != s.floor.exit) { return "extract order must mark the exit tile: " + id; }
+            hasExtraction = true;
+        }
+        i += 1;
+    }
+    if (!hasAccess) { return "access order is missing"; }
+    if (!hasExtraction) { return "extract order is missing"; }
+    return "";
+}
+
 // Called when an order is requested or access changes, not on each tick.
 pub fn Choose(s: Scenario, actor: dungeon.Player, kind: string) -> Order {
-    let best = new Order { id: -1, route: List.New() };
+    let best = new Order { id: -1, route: List.New(), mapIdentity: s.identity };
     if (!actor.ok || actor.escaped || actor.digest != s.floor.Hash()) { return best; }
 
     var i: int32 = 0;
@@ -77,7 +130,7 @@ pub fn Choose(s: Scenario, actor: dungeon.Player, kind: string) -> Order {
 }
 
 pub fn Step(s: Scenario, actor: dungeon.Player, order: Order, index: int32) -> bool {
-    if (index < 1 || index >= order.route.Len()) { return false; }
+    if (order.mapIdentity != s.identity || index < 1 || index >= order.route.Len()) { return false; }
     let cell = actor.cell;
     if (order.route.Get(index - 1) != cell) { return false; }
     let target = order.route.Get(index);

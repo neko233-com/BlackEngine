@@ -111,6 +111,8 @@ fn main(){
 - `dialogue` 的 `Status` 在注入合法剧本前返回 `unavailable`；`SetScript` 只接受 `ok` 的编译结果，失败不替换旧剧本。
 - 四个服务都是纯数据，`Close` 直接丢弃句柄，不涉及设备、线程或文件句柄。
 - 存档与本地化的落盘、读取仍由宿主决定路径（`fs` 或平台层），服务本身不做 IO。
+- `SaveEncode`／`SaveDecode` 沿用 `WANGSV1`，读取越界的有符号整数会返回错误。`StorePut` 与 `StoreGet` 仍共享同一个 `Save`；移除槽位后，调用方已取得的对象仍可用。 [回归](../tests/BusinessSave.test.wang)
+- 空键及含等号或换行的键，按 `i:=<转义字符数>:<转义键>=<值>` 或相同的 `s:` 形式保存。字符数按 Unicode 标量计算，读端先按长度取键，再检查分隔符和重复键。普通键的编码保持原有字节。带有此扩展记录的存档需使用支持它的读端。
 - `language` 在 `Open` 之前设定，改它不影响已打开的会话。
 
 第三方版本（额外能力、独立发版、独立测试）在同名仓库 `BlackEngine-Save` / `BlackEngine-Locale` / `BlackEngine-Dialogue` / `BlackEngine-Code-Framework` / `BlackEngine-Tween`；引擎内置版是它们的收敛子集，只保留游戏必需的 API 面。

@@ -3,7 +3,7 @@
 两模块单入口纯 Wang 可选包，无第三方依赖，无平台内建，无 FFI：
 
 1. `src/Lib.wang`：Q16 定点（1.0 = 65536，坐标上限 ±1000 m）值类型（`Vec3Q16`、`QuatQ16`、`PoseQ16`、`PlaneQ16`、`Anchor`、`ControllerState`、`ViewEye`、`FeatureCaps`、`HitResult`），显式深拷贝构造器，`Session` 类与顶层转发 API。
-2. `src/PlatformBridge.wang`：导入 `Lib.wang`，提供 `arxr/1` 信封的 `CheckEnvelope`、`CapsFromJson`、`CapsToJson`、`DecodeFrame`、`EncodeFrame`。
+2. `src/PlatformBridge.wang`：导入 `Lib.wang`，提供 `xr/1` 信封的 `CheckEnvelope`、`CapsFromJson`、`CapsToJson`、`DecodeFrame`、`EncodeFrame`。
 
 ### 严格所有权与 AOT
 
@@ -19,8 +19,8 @@
 
 ### JSON 信封契约
 
-`arxr/1` 对象包含 `format`、`tick`、`caps`、`confidenceQ16`、`pose`、`planes`、`anchors`、`controllers`。校验基于 stdlib `jsonwire` 受限扫描（32768 字节、深度 8、4096 token），随后用所有权安全的 `Reader` 逐 token 严格验证：必填键齐全、禁止重复/未知键、仅整数 Q16（拒绝浮点/指数/越界）、数组上限、Id 严格升序与非退化法线/合法四元数。验证通过后 `Json.Parse` 解出类型化值，绝不抛异常或静默回退。
+`xr/1` 对象包含 `format`、`tick`、`caps`、`confidenceQ16`、`pose`、`planes`、`anchors`、`controllers`。校验基于 stdlib `jsonwire` 受限扫描（32768 字节、深度 8、4096 token），随后用所有权安全的 `Reader` 逐 token 严格验证：必填键齐全、禁止重复/未知键、仅整数 Q16（拒绝浮点/指数/越界）、数组上限、Id 严格升序与非退化法线/合法四元数。验证通过后 `Json.Parse` 解出类型化值，绝不抛异常或静默回退。
 
 ### 验证策略
 
-`tools/test-ar-xr.ps1` 通过 `Get-Wang` 解析当前 Release 编译器，对 4 个 Wang 文件执行 `check --ownership`，运行 15 项 `@Test` 的 VM 与 `--native` 套件，任一失败输出单行 JSON 并非零退出。硬件目标不在此轮验收范围。
+`tools/test-xr.ps1` 通过 `Get-Wang` 解析当前 Release 编译器，对 4 个 Wang 文件执行 `check --ownership`，运行 16 项 `@Test` 的 VM 与 `--native` 套件，任一失败输出单行 JSON 并非零退出。硬件目标不在此轮验收范围。

@@ -286,6 +286,13 @@ fn StrField(o: JVal, key: string) -> string {
     return ValStr(Field(o, key));
 }
 
+fn FiniteNumber(value: JVal) -> bool {
+    if (value.Kind != "number") { return false; }
+    let bits = Math.Float64ToBits(value.Num);
+    return bits < 0x7ff0_0000_0000_0000 ||
+        (bits >= 0x8000_0000_0000_0000 && bits < 0xfff0_0000_0000_0000);
+}
+
 fn EscapeJson(s: string) -> string {
     let b: byte[] = s.AsBytes();
     let n: int32 = b.Len();
@@ -1043,22 +1050,45 @@ pub class Manager {
 
     fn RestoreSnapshot(raw: string) -> bool {
         let root: JVal = ReadJson(raw);
-        if (root.Kind == "invalid" || root.Kind != "object") { return false; }
+        if (root.Kind != "object") { return false; }
         if (StrField(root, "v") != "blackengine.dialogue.snapshot/1") { return false; }
-        let st: int64 = Field(root, "state").Num as int64;
-        if (st < STATE_IDLE || st > STATE_ENDED) { return false; }
-        let idx: int32 = Field(root, "index").Num as int32;
+        let stateVal = Field(root, "state");
+        let indexVal = Field(root, "index");
+        let visibleVal = Field(root, "visible");
+        let revealedVal = Field(root, "revealed");
+        let autoVal = Field(root, "auto");
+        let delayVal = Field(root, "delay");
+        let timerVal = Field(root, "timer");
+        let cpsVal = Field(root, "cps");
+        let localeVal = Field(root, "locale");
+        let errorVal = Field(root, "error");
+        if (!(FiniteNumber(stateVal) && FiniteNumber(indexVal) && FiniteNumber(visibleVal) &&
+              FiniteNumber(revealedVal) && FiniteNumber(delayVal) && FiniteNumber(timerVal) && FiniteNumber(cpsVal)) ||
+            autoVal.Kind != "bool" || localeVal.Kind != "string" || errorVal.Kind != "string") { return false; }
+
+        let stateNumber = stateVal.Num;
+        let indexNumber = indexVal.Num;
+        let visibleNumber = visibleVal.Num;
         let lines: int32 = self.Script.Lines.Len();
-        if (idx < -1 || idx >= lines) { return false; }
-        let vis: int32 = Field(root, "visible").Num as int32;
-        let rev: float64 = Field(root, "revealed").Num;
-        let auto: bool = Field(root, "auto").Bool;
-        let delay: float64 = Field(root, "delay").Num;
-        let timer: float64 = Field(root, "timer").Num;
-        let cps: float64 = Field(root, "cps").Num;
-        let locale: string = StrField(root, "locale");
-        let err: string = StrField(root, "error");
-        if (delay < 0.0 || timer < 0.0 || cps < 0.0 || vis < 0) { return false; }
+        if (stateNumber < (STATE_IDLE as float64) || stateNumber > (STATE_ENDED as float64) ||
+            indexNumber < -1.0 || indexNumber >= (lines as float64) ||
+            visibleNumber < 0.0 || visibleNumber > 2147483647.0) { return false; }
+        let st = stateNumber as int64;
+        let idx = indexNumber as int32;
+        let vis = visibleNumber as int32;
+        if ((st as float64) != stateNumber || (idx as float64) != indexNumber ||
+            (vis as float64) != visibleNumber) { return false; }
+        let active = st != STATE_IDLE && st != STATE_ENDED;
+        if (active != (idx >= 0)) { return false; }
+        let rev = revealedVal.Num;
+        let delay = delayVal.Num;
+        let timer = timerVal.Num;
+        let cps = cpsVal.Num;
+        if (delay < 0.0 || timer < 0.0 || cps <= 0.0 || rev < 0.0) { return false; }
+        if (active) {
+            let textLen = self.Script.Lines.Get(idx).Text.Len();
+            if (vis > textLen || rev > (textLen as float64)) { return false; }
+        }
         let varsVal = root.Obj.GetOr("vars", NullJVal());
         let flagsVal = root.Obj.GetOr("flags", NullJVal());
         let seenVal = root.Obj.GetOr("seen", NullJVal());
@@ -1071,19 +1101,25 @@ pub class Manager {
         var i: int32 = 0;
         while (i < vk.Len()) {
             let k: string = vk.Get(i);
-            newVars.Set(k, ValStr(varsVal.Obj.Get(k)));
+            let value = varsVal.Obj.Get(k);
+            if (value.Kind != "string") { return false; }
+            newVars.Set(k, value.Str);
             i += 1;
         }
         let newFlags: Map<string, bool> = Map.New();
         i = 0;
         while (i < flagsVal.Arr.Len()) {
-            newFlags.Set(ValStr(flagsVal.Arr.Get(i)), true);
+            let item = flagsVal.Arr.Get(i);
+            if (item.Kind != "string") { return false; }
+            newFlags.Set(item.Str, true);
             i += 1;
         }
         let newSeen: Map<string, bool> = Map.New();
         i = 0;
         while (i < seenVal.Arr.Len()) {
-            newSeen.Set(ValStr(seenVal.Arr.Get(i)), true);
+            let item = seenVal.Arr.Get(i);
+            if (item.Kind != "string") { return false; }
+            newSeen.Set(item.Str, true);
             i += 1;
         }
         let newEvents: List<DialogueEvent> = List.New();
@@ -1091,27 +1127,33 @@ pub class Manager {
         while (i < eventsVal.Arr.Len()) {
             let ev = eventsVal.Arr.Get(i);
             if (ev.Kind != "object") { return false; }
+            let kind = Field(ev, "kind");
+            let line = Field(ev, "line");
+            let detail = Field(ev, "detail");
+            if (kind.Kind != "string" || line.Kind != "string" || detail.Kind != "string") { return false; }
             newEvents.Push(new DialogueEvent {
-                Kind: ValStr(ev.Obj.GetOr("kind", NullJVal())), LineId: ValStr(ev.Obj.GetOr("line", NullJVal())), Detail: ValStr(ev.Obj.GetOr("detail", NullJVal()))
+                Kind: kind.Str, LineId: line.Str, Detail: detail.Str
             });
             i += 1;
         }
         let newCommands: List<string> = List.New();
         i = 0;
         while (i < cmdsVal.Arr.Len()) {
-            newCommands.Push(ValStr(cmdsVal.Arr.Get(i)));
+            let item = cmdsVal.Arr.Get(i);
+            if (item.Kind != "string") { return false; }
+            newCommands.Push(item.Str);
             i += 1;
         }
         self.State = st;
         self.CurrentIndex = idx;
         self.VisibleChars = vis;
         self.Revealed = rev;
-        self.Auto = auto;
+        self.Auto = autoVal.Bool;
         self.AutoDelay = delay;
         self.AutoTimer = timer;
         self.CharsPerSec = cps;
-        self.Locale = locale;
-        self.LastError = err;
+        self.Locale = localeVal.Str;
+        self.LastError = errorVal.Str;
         self.Vars = newVars;
         self.Flags = newFlags;
         self.Seen = newSeen;

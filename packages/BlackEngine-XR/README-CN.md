@@ -1,15 +1,15 @@
-# BlackEngine-AR-XR
+# BlackEngine-XR
 
-可选的纯 Wang AR/XR 能力抽象包，为未来平台绑定提供确定性核心。它不是设备运行时：无 FFI、无原生平台代码、无传感器、无墙钟、无随机源、无运行时自动选择、无静默降级。
+可选的纯 Wang XR 能力抽象包，为未来平台绑定提供确定性核心。它不是设备运行时：无 FFI、无原生平台代码、无传感器、无墙钟、无随机源、无运行时自动选择、无静默降级。
 
 - `src/Lib.wang`：Q16 定点确定性类型（`Vec3Q16`、`QuatQ16`、`PoseQ16`、`PlaneQ16`、`Anchor`、`ControllerState`、`ViewEye`、`FeatureCaps`、`HitResult`）、`Session` 状态机（`idle -> starting -> running <-> paused -> stopped`）、固定 tick `Step`、按能力门控的平面/锚点/控制器/射线检测/立体视口操作、规范快照恢复与确定性 `FrameHash`。
-- `src/PlatformBridge.wang`：面向未来 ARKit / ARCore / WebXR / visionOS 宿主的受限 JSON 信封契约（`arxr/1`）：`CapsFromJson`、`CapsToJson`、`DecodeFrame`、`EncodeFrame`、`CheckEnvelope`。严格校验拒绝重复/未知/缺失字段、浮点、越界 Q16 整数、未排序 id 与非法位姿，给出明确原因。
+- `src/PlatformBridge.wang`：面向未来 ARKit / ARCore / WebXR / visionOS 宿主的受限 JSON 信封契约（`xr/1`）：`CapsFromJson`、`CapsToJson`、`DecodeFrame`、`EncodeFrame`、`CheckEnvelope`。严格校验拒绝重复/未知/缺失字段、浮点、越界 Q16 整数、未排序 id 与非法位姿，给出明确原因。
 - 缺失能力返回 `false` 并带 `platform: feature <name> not available`，不构造任何回退路径。
 
 无窗口验收（不打开 GUI、不访问设备）：
 
 ```powershell
-pwsh -NoProfile -File ./tools/test-ar-xr.ps1
+pwsh -NoProfile -File ./tools/test-xr.ps1
 ```
 
-架构与明确未验证的硬件目标见 [docs/ar-xr.md](../../docs/ar-xr.md)。
+架构与明确未验证的硬件目标见 [docs/xr.md](../../docs/xr.md)。

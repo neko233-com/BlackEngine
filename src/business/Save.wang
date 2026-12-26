@@ -1,6 +1,6 @@
 // BlackEngine — optional save service (二方库, opt-in via business.Modules).
 // Deterministic text format + Adler-32 checksum + versioned migration. No file IO.
-@version("1")
+@Version("1")
 
 pub fn Version() -> string { return "1.0.0"; }
 
@@ -15,6 +15,53 @@ pub class Save {
     meta: string;
     ints: Map<string, int64>;
     strs: Map<string, string>;
+
+    fn SetInt(key: string, value: int64) {
+        if (self.strs.Has(key)) { self.strs.Remove(key); }
+        self.ints.Set(key, value);
+    }
+
+    fn DeleteInt(key: string) -> bool {
+        if (!self.ints.Has(key)) { return false; }
+        self.ints.Remove(key);
+        return true;
+    }
+
+    fn SetStr(key: string, value: string) {
+        if (self.ints.Has(key)) { self.ints.Remove(key); }
+        self.strs.Set(key, value);
+    }
+
+    fn DeleteStr(key: string) -> bool {
+        if (!self.strs.Has(key)) { return false; }
+        self.strs.Remove(key);
+        return true;
+    }
+
+    fn ApplyStep(m: Mig) -> bool {
+        if (m.op == "rename") {
+            if (self.ints.Has(m.key)) {
+                let v = self.ints.Get(m.key);
+                self.ints.Remove(m.key);
+                self.ints.Set(m.newKey, v);
+            } else if (self.strs.Has(m.key)) {
+                let v = self.strs.Get(m.key);
+                self.strs.Remove(m.key);
+                self.strs.Set(m.newKey, v);
+            }
+        } else if (m.op == "drop") {
+            self.DeleteInt(m.key);
+            self.DeleteStr(m.key);
+        } else if (m.op == "defint") {
+            if (!self.ints.Has(m.key) && !self.strs.Has(m.key)) { self.ints.Set(m.key, m.ival); }
+        } else if (m.op == "defstr") {
+            if (!self.ints.Has(m.key) && !self.strs.Has(m.key)) { self.strs.Set(m.key, m.sval); }
+        } else {
+            return false;
+        }
+        self.version = m.to;
+        return true;
+    }
 }
 
 pub class Doc {
@@ -32,8 +79,7 @@ pub fn SaveNew(version: int64) -> Save {
 }
 
 pub fn SaveSetInt(s: Save, key: string, v: int64) {
-    if (s.strs.Has(key)) { s.strs.Remove(key); }
-    s.ints.Set(key, v);
+    s.SetInt(key, v);
 }
 
 pub fn SaveGetInt(s: Save, key: string) -> int64 {
@@ -43,14 +89,11 @@ pub fn SaveGetInt(s: Save, key: string) -> int64 {
 
 pub fn SaveHasInt(s: Save, key: string) -> bool { return s.ints.Has(key); }
 pub fn SaveDelInt(s: Save, key: string) -> bool {
-    if (!s.ints.Has(key)) { return false; }
-    s.ints.Remove(key);
-    return true;
+    return s.DeleteInt(key);
 }
 
 pub fn SaveSetStr(s: Save, key: string, v: string) {
-    if (s.ints.Has(key)) { s.ints.Remove(key); }
-    s.strs.Set(key, v);
+    s.SetStr(key, v);
 }
 
 pub fn SaveGetStr(s: Save, key: string) -> string {
@@ -60,9 +103,7 @@ pub fn SaveGetStr(s: Save, key: string) -> string {
 
 pub fn SaveHasStr(s: Save, key: string) -> bool { return s.strs.Has(key); }
 pub fn SaveDelStr(s: Save, key: string) -> bool {
-    if (!s.strs.Has(key)) { return false; }
-    s.strs.Remove(key);
-    return true;
+    return s.DeleteStr(key);
 }
 
 pub fn SaveCount(s: Save) -> int64 { return s.ints.Len() + s.strs.Len(); }
@@ -73,7 +114,17 @@ fn ToList(ks: [string]) -> List<string> {
         out.Push(ks[i]);
         i += 1;
     }
-    SortStrs(out);
+    var n: int32 = 1;
+    while (n < out.Len()) {
+        let value = out.Get(n);
+        var slot = n;
+        while (slot > 0 && StrLess(value, out.Get(slot - 1))) {
+            out.Set(slot, out.Get(slot - 1));
+            slot -= 1;
+        }
+        out.Set(slot, value);
+        n += 1;
+    }
     return out;
 }
 
@@ -93,25 +144,6 @@ pub fn StrLess(a: string, b: string) -> bool {
         i += 1;
     }
     return ab.Len() < bb.Len();
-}
-
-fn SortStrs(xs: List<string>) {
-    var i: int64 = 1;
-    while (i < xs.Len()) {
-        let v = xs.Get(i as int32);
-        var j = i - 1;
-        var keep = true;
-        while (j >= 0 && keep) {
-            if (StrLess(v, xs.Get(j as int32))) {
-                xs.Set((j + 1) as int32, xs.Get(j as int32));
-                j -= 1;
-            } else {
-                keep = false;
-            }
-        }
-        xs.Set((j + 1) as int32, v);
-        i += 1;
-    }
 }
 
 // 只转义会破坏行格式的三个字符：反斜杠、换行、回车。
@@ -223,6 +255,18 @@ pub fn ParseHex8(s: string) -> Hexed {
 // 编码
 // ---------------------------------------------------------------------------
 
+fn KeyNeedsEscape(key: string) -> bool {
+    return key == "" || key.Contains("=") || key.Contains("\n");
+}
+
+fn WireKey(key: string) -> string {
+    if (!KeyNeedsEscape(key)) { return key; }
+    let escaped = Escape(key);
+    // An empty key was rejected by the original reader. Reserve that
+    // delimiter position and count Unicode scalars in the escaped key.
+    return "=" + ToString(escaped.Len()) + ":" + escaped;
+}
+
 fn BodyOf(s: Save) -> string {
     var body = "v=" + ToString(s.version);
     if (s.meta != "") { body = body + "\nm=" + Escape(s.meta); }
@@ -230,14 +274,14 @@ fn BodyOf(s: Save) -> string {
     var i: int64 = 0;
     while (i < ik.Len()) {
         let k = ik.Get(i as int32);
-        body = body + "\ni:" + k + "=" + ToString(s.ints.Get(k));
+        body = body + "\ni:" + WireKey(k) + "=" + ToString(s.ints.Get(k));
         i += 1;
     }
     let sk = SaveStrKeys(s);
     var j: int64 = 0;
     while (j < sk.Len()) {
         let k = sk.Get(j as int32);
-        body = body + "\ns:" + k + "=" + Escape(s.strs.Get(k));
+        body = body + "\ns:" + WireKey(k) + "=" + Escape(s.strs.Get(k));
         j += 1;
     }
     return body;
@@ -253,20 +297,43 @@ pub fn SaveEncode(s: Save) -> string {
 // 解码
 // ---------------------------------------------------------------------------
 
-fn Bad(msg: string, s: Save) -> Doc {
+fn Bad(msg: string) -> Doc {
     return new Doc {
-        ok: false, error: msg, save: s, checksumOk: false,
+        ok: false, error: msg, save: SaveNew(0), checksumOk: false,
         storedChecksum: 0, actualChecksum: 0, entryCount: 0,
     };
 }
 
+class EntryText {
+    ok: bool;
+    key: string;
+    value: string;
+}
+
+fn ReadEscapedEntry(rest: string) -> EntryText {
+    let entry = new EntryText { ok: false, key: "", value: "" };
+    let colon = rest.IndexOf(":");
+    if (colon < 2) { return entry; }
+    let count = ParseI64(rest.Substr(1, colon - 1));
+    let start = colon + 1;
+    if (!count.ok || count.v < 0 || count.v >= rest.Len() - start) { return entry; }
+    let length = count.v as int32;
+    let split = start + length;
+    if (rest.Substr(split, 1) != "=") { return entry; }
+    let decoded = Unescape(rest.Substr(start, length));
+    if (!decoded.ok || !KeyNeedsEscape(decoded.text)) { return entry; }
+    entry.key = decoded.text;
+    entry.value = rest.Substr(split + 1, rest.Len() - split - 1);
+    entry.ok = true;
+    return entry;
+}
+
 pub fn SaveDecode(text: string) -> Doc {
-    let empty = SaveNew(0);
     let raw = text.Split("\n");
-    if (raw.Len() == 0) { return Bad("empty input", empty); }
+    if (raw.Len() == 0) { return Bad("empty input"); }
     var head = raw.Get(0);
     if (head.EndsWith("\r")) { head = head.Substr(0, head.Len() - 1); }
-    if (head != Header()) { return Bad("bad header: " + head, empty); }
+    if (head != Header()) { return Bad("bad header: " + head); }
 
     let bodyLines: List<string> = List.New();
     let out = SaveNew(0);
@@ -280,54 +347,63 @@ pub fn SaveDecode(text: string) -> Doc {
         if (line.EndsWith("\r")) { line = line.Substr(0, line.Len() - 1); }
         ln += 1;
         if (line == "") { continue; }
-        if (sawCk) { return Bad("data after checksum at line " + ToString(ln), empty); }
+        if (sawCk) { return Bad("data after checksum at line " + ToString(ln)); }
         if (line.StartsWith("ck=")) {
             let hex = ParseHex8(line.Substr(3, line.Len() - 3));
-            if (!hex.ok) { return Bad("bad checksum at line " + ToString(ln), empty); }
+            if (!hex.ok) { return Bad("bad checksum at line " + ToString(ln)); }
             stored = hex.v;
             sawCk = true;
             continue;
         }
         bodyLines.Push(line);
         if (line.StartsWith("v=")) {
-            if (sawVersion) { return Bad("duplicate v= at line " + ToString(ln), empty); }
+            if (sawVersion) { return Bad("duplicate v= at line " + ToString(ln)); }
             let num = ParseI64(line.Substr(2, line.Len() - 2));
-            if (!num.ok) { return Bad("bad version at line " + ToString(ln), empty); }
+            if (!num.ok) { return Bad("bad version at line " + ToString(ln)); }
             out.version = num.v;
             sawVersion = true;
             continue;
         }
         if (line.StartsWith("m=")) {
             let un = Unescape(line.Substr(2, line.Len() - 2));
-            if (!un.ok) { return Bad("bad escape in meta at line " + ToString(ln), empty); }
+            if (!un.ok) { return Bad("bad escape in meta at line " + ToString(ln)); }
             out.meta = un.text;
             continue;
         }
         var kind: int32 = -1;
         if (line.StartsWith("i:")) { kind = 0; }
         if (line.StartsWith("s:")) { kind = 1; }
-        if (kind < 0) { return Bad("unknown line at line " + ToString(ln) + ": " + line, empty); }
+        if (kind < 0) { return Bad("unknown line at line " + ToString(ln) + ": " + line); }
         let rest = line.Substr(2, line.Len() - 2);
         let eq = rest.IndexOf("=");
-        if (eq <= 0) { return Bad("bad entry at line " + ToString(ln), empty); }
-        let key = rest.Substr(0, eq);
-        let rawval = rest.Substr(eq + 1, rest.Len() - eq - 1);
+        if (eq < 0) { return Bad("bad entry at line " + ToString(ln)); }
+        var key = "";
+        var rawval = "";
+        if (eq == 0) {
+            let entry = ReadEscapedEntry(rest);
+            if (!entry.ok) { return Bad("bad entry at line " + ToString(ln)); }
+            key = entry.key;
+            rawval = entry.value;
+        } else {
+            key = rest.Substr(0, eq);
+            rawval = rest.Substr(eq + 1, rest.Len() - eq - 1);
+        }
         if (out.ints.Has(key) || out.strs.Has(key)) {
-            return Bad("duplicate key " + key + " at line " + ToString(ln), empty);
+            return Bad("duplicate key " + key + " at line " + ToString(ln));
         }
         if (kind == 0) {
             let num = ParseI64(rawval);
-            if (!num.ok) { return Bad("bad int " + key + " at line " + ToString(ln), empty); }
+            if (!num.ok) { return Bad("bad int " + key + " at line " + ToString(ln)); }
             out.ints.Set(key, num.v);
         } else {
             let un = Unescape(rawval);
-            if (!un.ok) { return Bad("bad escape " + key + " at line " + ToString(ln), empty); }
+            if (!un.ok) { return Bad("bad escape " + key + " at line " + ToString(ln)); }
             out.strs.Set(key, un.text);
         }
         entries += 1;
     }
-    if (!sawVersion) { return Bad("missing version line", empty); }
-    if (!sawCk) { return Bad("missing checksum", empty); }
+    if (!sawVersion) { return Bad("missing version line"); }
+    if (!sawCk) { return Bad("missing checksum"); }
 
     var body = "";
     var bi: int64 = 0;
@@ -357,14 +433,19 @@ pub fn ParseI64(s: string) -> Num {
     if (t.Substr(0, 1) == "-") { neg = true; i = 1; }
     if (i >= n) { return new Num { ok: false, v: 0 }; }
     let digits = "0123456789";
+    // Accumulate below zero so the smallest int64 is representable.
+    var limit: int64 = -9223372036854775807;
+    if (neg) { limit -= 1; }
     var v: int64 = 0;
     while (i < n) {
         let d = digits.IndexOf(t.Substr(i, 1));
-        if (d < 0) { return new Num { ok: false, v: 0 }; }
-        v = v * 10 + (d as int64);
+        if (d < 0 || v < limit / 10) { return new Num { ok: false, v: 0 }; }
+        v *= 10;
+        if (v < limit + d) { return new Num { ok: false, v: 0 }; }
+        v -= d;
         i += 1;
     }
-    if (neg) { v = -v; }
+    if (!neg) { v = -v; }
     return new Num { ok: true, v: v };
 }
 
@@ -385,41 +466,35 @@ pub class Mig {
 pub class Plan {
     steps: List<Mig>;
     error: string;
+
+    fn AddStep(from: int64, op: string, key: string, newKey: string, ival: int64, sval: string) -> bool {
+        if (from == 9223372036854775807) {
+            self.error = "migration version has no successor";
+            return false;
+        }
+        self.steps.Push(new Mig {
+            from: from, to: from + 1, op: op, key: key, newKey: newKey, ival: ival, sval: sval,
+        });
+        return true;
+    }
 }
 
 pub fn PlanNew() -> Plan { return new Plan { steps: List.New(), error: "" }; }
 
-fn AddStep(p: Plan, m: Mig) -> bool {
-    if (m.to != m.from + 1) {
-        p.error = "migration step must advance exactly one version: " + ToString(m.from) + "->" + ToString(m.to);
-        return false;
-    }
-    p.steps.Push(m);
-    return true;
-}
-
 pub fn PlanRename(p: Plan, from: int64, oldKey: string, newKey: string) -> bool {
-    return AddStep(p, new Mig {
-        from: from, to: from + 1, op: "rename", key: oldKey, newKey: newKey, ival: 0, sval: "",
-    });
+    return p.AddStep(from, "rename", oldKey, newKey, 0, "");
 }
 
 pub fn PlanDrop(p: Plan, from: int64, key: string) -> bool {
-    return AddStep(p, new Mig {
-        from: from, to: from + 1, op: "drop", key: key, newKey: "", ival: 0, sval: "",
-    });
+    return p.AddStep(from, "drop", key, "", 0, "");
 }
 
 pub fn PlanDefaultInt(p: Plan, from: int64, key: string, v: int64) -> bool {
-    return AddStep(p, new Mig {
-        from: from, to: from + 1, op: "defint", key: key, newKey: "", ival: v, sval: "",
-    });
+    return p.AddStep(from, "defint", key, "", v, "");
 }
 
 pub fn PlanDefaultStr(p: Plan, from: int64, key: string, v: string) -> bool {
-    return AddStep(p, new Mig {
-        from: from, to: from + 1, op: "defstr", key: key, newKey: "", ival: 0, sval: v,
-    });
+    return p.AddStep(from, "defstr", key, "", 0, v);
 }
 
 pub fn PlanStepCount(p: Plan) -> int64 { return p.steps.Len(); }
@@ -431,20 +506,6 @@ pub class MigResult {
     fromVersion: int64;
     toVersion: int64;
     applied: int64;
-}
-
-fn TakeInt(s: Save, key: string) -> Num {
-    if (!s.ints.Has(key)) { return new Num { ok: false, v: 0 }; }
-    let v = s.ints.Get(key);
-    s.ints.Remove(key);
-    return new Num { ok: true, v: v };
-}
-
-fn TakeStr(s: Save, key: string) -> Unesc {
-    if (!s.strs.Has(key)) { return new Unesc { ok: false, text: "" }; }
-    let v = s.strs.Get(key);
-    s.strs.Remove(key);
-    return new Unesc { ok: true, text: v };
 }
 
 // 把存档推到 plan 能覆盖的最新版本；缺步骤即报错（不猜、不跳版本）。
@@ -466,28 +527,10 @@ pub fn PlanApply(p: Plan, s: Save) -> MigResult {
         }
         if (next < 0) { break; }
         let m = p.steps.Get(next as int32);
-        if (m.op == "rename") {
-            if (s.ints.Has(m.key)) {
-                let v = s.ints.Get(m.key);
-                s.ints.Remove(m.key);
-                s.ints.Set(m.newKey, v);
-            } else if (s.strs.Has(m.key)) {
-                let v = s.strs.Get(m.key);
-                s.strs.Remove(m.key);
-                s.strs.Set(m.newKey, v);
-            }
-        } else if (m.op == "drop") {
-            if (s.ints.Has(m.key)) { s.ints.Remove(m.key); }
-            if (s.strs.Has(m.key)) { s.strs.Remove(m.key); }
-        } else if (m.op == "defint") {
-            if (!s.ints.Has(m.key) && !s.strs.Has(m.key)) { s.ints.Set(m.key, m.ival); }
-        } else if (m.op == "defstr") {
-            if (!s.ints.Has(m.key) && !s.strs.Has(m.key)) { s.strs.Set(m.key, m.sval); }
-        } else {
+        if (!s.ApplyStep(m)) {
             r.error = "unknown migration op " + m.op;
             return r;
         }
-        s.version = m.to;
         r.applied = r.applied + 1;
         r.toVersion = s.version;
         guard += 1;
@@ -504,29 +547,47 @@ pub fn PlanApply(p: Plan, s: Save) -> MigResult {
 // 多槽位
 // ---------------------------------------------------------------------------
 
+// A slot and its readers share the same Save. Retain that value explicitly
+// when it outlives an argument or a lookup.
+class StoredSave { owner: Rc<Save>; }
+
 pub class Store {
     slots: Map<string, Save>;
+
+    fn Put(slot: string, save: Save) -> bool {
+        if (slot == "") { return false; }
+        let entry = new StoredSave { owner: Rc.New(save) };
+        self.slots.Set(slot, entry.owner.Get());
+        return true;
+    }
+
+    fn Get(slot: string) -> Save {
+        if (!self.slots.Has(slot)) { return SaveNew(0); }
+        let entry = new StoredSave { owner: Rc.New(self.slots.Get(slot)) };
+        return entry.owner.Get();
+    }
+
+    fn Delete(slot: string) -> bool {
+        if (!self.slots.Has(slot)) { return false; }
+        self.slots.Remove(slot);
+        return true;
+    }
 }
 
 pub fn StoreNew() -> Store { return new Store { slots: Map.New() }; }
 
 pub fn StorePut(st: Store, slot: string, s: Save) -> bool {
-    if (slot == "") { return false; }
-    st.slots.Set(slot, s);
-    return true;
+    return st.Put(slot, s);
 }
 
 pub fn StoreHas(st: Store, slot: string) -> bool { return st.slots.Has(slot); }
 
 pub fn StoreGet(st: Store, slot: string) -> Save {
-    if (!st.slots.Has(slot)) { return SaveNew(0); }
-    return st.slots.Get(slot);
+    return st.Get(slot);
 }
 
 pub fn StoreDelete(st: Store, slot: string) -> bool {
-    if (!st.slots.Has(slot)) { return false; }
-    st.slots.Remove(slot);
-    return true;
+    return st.Delete(slot);
 }
 
 pub fn StoreCount(st: Store) -> int64 { return st.slots.Len(); }

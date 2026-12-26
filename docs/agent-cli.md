@@ -204,7 +204,7 @@ $plan = Get-Content examples/agent/Hand.json -Raw
 pwsh -NoProfile -File ./tools/be.ps1 agent batch $plan
 ```
 
-`gameObjects` 有 1 至 128 项，每项必须有唯一的整数 `localId`（1 至 1000000）、`name` 和 `mesh`（cube、plane、pyramid）。Prefab 和物件名称为 1 至 64 个 ASCII 字母、数字、下划线或连字符。可选 Transform 字段 `position`、`rotation`（弧度）、`scale` 都是 [x,y,z]，每轴绝对值至多 100000，缩放至少 0.000001。默认原点、无旋转、单位缩放。可设 `visible` 和整数 `albedo`（0 至 16777215 的 RGB）。整体 `offset` 只平移，不旋转或缩放。
+`gameObjects` 有 1 至 128 项，每项必须有唯一的整数 `localId`（1 至 1000000）、`name` 和 `mesh`（cube、plane、pyramid）。Prefab 和物件名称为 1 至 64 个字符，可使用 ASCII 字母、数字、下划线、连字符及汉字基本区和扩展 A、B 区。名称须为单个词，例如 `庭灯-01`。可选 Transform 字段 `position`、`rotation`（弧度）、`scale` 都是 [x,y,z]，每轴绝对值至多 100000，缩放至少 0.000001。默认原点、无旋转、单位缩放。可设 `visible` 和整数 `albedo`（0 至 16777215 的 RGB）。整体 `offset` 只平移，不旋转或缩放。
 
 在编辑模式用 `dryRun=true` 预览映射。预检不占用 ID。在同一场景会话中，将预览的 `firstId` 作为整数 `expectFirstId` 传入，可要求放置时沿用同一组 ID。若下一可用 ID 已改变，工具返回错误与当前 `firstId`，应重新预览。此参数只检查 ID 分配，完整工程的并发编辑用工程预览与摘要校验。场景 ID 的上限为 `9007199254740991`。整组必须落在范围内。
 

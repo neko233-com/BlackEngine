@@ -2,7 +2,22 @@
 
 [Depot.tmj](Depot.tmj) 的规则图层定义墙、门、钥匙和撤离点。订单图层用带类型的点标记补给、钥匙与撤离目标。示例用 wang-tiled 读图，用 Dungeon2D 规划上下左右四个方向的路径并验证每步移动。两名单位共用只读地图，各自保留当前位置和门权限。
 
-`Choose` 在同类可达订单中选移动步数最少的目标。步数相同以较小的对象 ID 优先。无可达目标时返回空路线。`Step` 每次只尝试一格，单位已偏离路线的上一格时拒绝该步。拿到钥匙后重新规划即可跨门。
+`Choose` 在同类可达订单中选移动步数最少的目标。步数相同以较小的对象 ID 优先。无可达目标时返回空路线。`Step` 每次只尝试一格，单位已偏离路线的上一格时拒绝该步。订单记录规划时的地图身份，重载后的地块或订单标记等出现改动时，先重新规划再前进。拿到钥匙后重新规划即可跨门。
+
+## 订单图层验收
+
+订单 ID 必须为唯一的正整数。标记需有类型，并对齐可通行格的原点。`access` 和 `extract` 分别标在规则层的钥匙与出口处。正常加载发现无效订单时终止并打印诊断。对已经符合地图结构要求的 Tiled 文本，可以用 `InspectOrders` 预检订单，空字符串表示通过。
+
+从仓库根目录使用进程守护运行[定向测试](OrdersMapValidation.test.wang)。当前 Wang Release `D8DD0DF14D20` 下，测试入口严格检查覆盖 5 模块，VM 和 native 各通过 3 项。原生 AOT 探针正常载入 5 个订单，遇到重复 ID 20 时拒绝载入。
+
+```powershell
+. ./scripts/guard.ps1
+$w = Get-Wang
+$test = 'examples/optional-gameplay/strategy-grid/OrdersMapValidation.test.wang'
+Invoke-BeProcess $w @('check',$test,'--ownership') 40 -SlotWaitSeconds 30
+Invoke-BeProcess $w @('test',$test,'--strict') 45 -SlotWaitSeconds 30
+Invoke-BeProcess $w @('test',$test,'--strict','--native') 55 -SlotWaitSeconds 30
+```
 
 ## 无窗口复验
 
@@ -17,7 +32,7 @@ Invoke-BeProcess $w @('test',$test,'--strict') 45 -SlotWaitSeconds 30
 Invoke-BeProcess $w @('test',$test,'--strict','--native') 55 -SlotWaitSeconds 30
 ```
 
-本轮在 macOS arm64 使用 Wang Release `D8DD0DF14D20`。严格所有权检查通过 5 模块，VM 与 native 各通过 2 项。验证范围是地图、订单选择、各单位的门权限及确定性重演。多人避碰、存档、镜头和真实输入未验。
+本轮在 macOS arm64 使用 Wang Release `D8DD0DF14D20`。严格所有权检查通过 5 模块，VM 与 native 各通过 3 项。移动补给点后，旧订单 20 被拒绝，步数保持为零。重新规划选择订单 40，一步到格 11。重载相同地图字节时，按原订单到格 19。独立 VM 与 AOT 探针得出同一结果。多人避碰、镜头和真实输入未验。
 
 双单位存档尚未接入。复用 `src/business/Save.wang` 的原型在当前编译器下触发该模块 8 条既有所有权诊断，已撤除原型。后续恢复需要核对规则和订单图层，再用两个独立单位完整重演合法移动。
 
@@ -45,4 +60,39 @@ try {
 
 ```text
 supply=20,40 blocked=-1 stale=rejected key=30 gate_cell=31 exit_order=10 exit_cell=16 steps=14 carrier_cell=11
+```
+
+## 双单位检查点
+
+[Checkpoint.wang](Checkpoint.wang) 复用 BlackEngine 的 `SaveEncode`／`SaveDecode`。地图身份取自完整 Tiled 源文件，覆盖规则图层与订单点。文件中的移动记录最多 512 步，大写控制侦察单位，小写控制载运单位。读取入口最多读 1024 字节。恢复时用两名新单位执行每一步，全部成功才替换两名现场单位及其记录。
+
+[无窗口单测](Checkpoint.test.wang) 在 VM 和 native 各通过 3 项。地块或订单点变动、校验失败、记录越界或后段出现非法移动都保留原状态。分别检查两名单位的位置、步数与钥匙权限。
+
+从 BlackEngine 仓库根目录运行以下命令。程序只向新路径写入，最后清理守护目录。
+
+```powershell
+. ./scripts/guard.ps1
+$w = Get-Wang
+$probe = 'examples/optional-gameplay/strategy-grid/CheckpointProcess.wang'
+$case = New-BeRunCache
+try {
+    $vmSave = Join-Path $case.FullName 'vm.save'
+    $aotSave = Join-Path $case.FullName 'aot.save'
+    $binary = Invoke-BeBuildBin -Wang $w -Root $PWD.Path -Entry $probe -OutDir (Join-Path $case.FullName 'bin') -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 80 -SlotWaitSeconds 30 -RequireOwnership
+    Invoke-BeProcess $w @('run',$probe,'--','write',$vmSave) 35 -SlotWaitSeconds 30
+    Invoke-BeProcess $binary.Exe.FullName @('resume',$vmSave) 35 -SlotWaitSeconds 30
+    Invoke-BeProcess $binary.Exe.FullName @('write',$aotSave) 35 -SlotWaitSeconds 30
+    Invoke-BeProcess $w @('run',$probe,'--','resume',$aotSave) 35 -SlotWaitSeconds 30
+    if ([Convert]::ToHexString([IO.File]::ReadAllBytes($vmSave)) -cne [Convert]::ToHexString([IO.File]::ReadAllBytes($aotSave))) {
+        throw 'VM and AOT save bytes differ'
+    }
+} finally {
+    Close-BeRunCache $case
+}
+```
+
+检查点测试与进程入口的严格所有权检查各覆盖 7 个模块。四次独立运行得到同一现场状态。两份 `WANGSV1` 文件逐字节相同，各 149 字节。
+
+```text
+checkpoint scout=16:14:escaped carrier=11:1:locked
 ```

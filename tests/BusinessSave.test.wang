@@ -1,0 +1,114 @@
+import "../src/business/Save.wang" as saves;
+
+@Version("1")
+
+@Test
+fn CodecKeepsCanonicalBytesAndSortsKeys() {
+    let save = saves.SaveNew(2);
+    save.meta = "demo";
+    saves.SaveSetInt(save, "z", -3);
+    saves.SaveSetStr(save, "a", "replace this");
+    saves.SaveSetInt(save, "a", 11);
+    saves.SaveSetInt(save, "key", 0);
+    saves.SaveSetStr(save, "key", "Moon\nLine");
+    let text = "WANGSV1\nv=2\nm=demo\ni:a=11\ni:z=-3\ns:key=Moon\\nLine\nck=fcde0cd8\n";
+    AssertEq(saves.SaveEncode(save), text);
+    let decoded = saves.SaveDecode(text);
+    Assert(decoded.ok && decoded.checksumOk);
+    AssertEq(decoded.entryCount, 3);
+    AssertEq(saves.SaveGetStr(decoded.save, "key"), "Moon\nLine");
+    AssertEq(saves.SaveEncode(decoded.save), text);
+    let changed = saves.SaveDecode(text.Replace("i:a=11", "i:a=12"));
+    Assert(changed.ok && !changed.checksumOk);
+    let bad = saves.SaveDecode(text + "unexpected later record\n");
+    Assert(!bad.ok && !bad.checksumOk);
+    AssertEq(saves.SaveCount(bad.save), 0);
+}
+
+@Test
+fn CodecRoundTripsKeysContainingRecordSeparators() {
+    let save = saves.SaveNew(1);
+    saves.SaveSetStr(save, "", "empty key");
+    saves.SaveSetInt(save, "award=bonus", 9);
+    saves.SaveSetStr(save, "夜灯\n路径\\旧\r", "值");
+    saves.SaveSetInt(save, "plain\\key", 2);
+    saves.SaveSetInt(save, "old\rkey", 4);
+    saves.SaveSetStr(save, "𠮷=键", "乙");
+    let text = saves.SaveEncode(save);
+    Assert(text.Contains("\ni:old\rkey=4\n"));
+    let decoded = saves.SaveDecode(text);
+    Assert(decoded.ok && decoded.checksumOk);
+    AssertEq(decoded.entryCount, 6);
+    AssertEq(saves.SaveGetStr(decoded.save, ""), "empty key");
+    AssertEq(saves.SaveGetInt(decoded.save, "award=bonus"), 9);
+    AssertEq(saves.SaveGetStr(decoded.save, "夜灯\n路径\\旧\r"), "值");
+    AssertEq(saves.SaveGetInt(decoded.save, "plain\\key"), 2);
+    AssertEq(saves.SaveGetInt(decoded.save, "old\rkey"), 4);
+    AssertEq(saves.SaveGetStr(decoded.save, "𠮷=键"), "乙");
+    AssertEq(saves.SaveEncode(decoded.save), text);
+}
+
+@Test
+fn CodecRejectsTruncatedAndDuplicateEncodedKeys() {
+    let truncated = saves.SaveDecode("WANGSV1\nv=1\ni:=50:one=7\nck=00000000\n");
+    Assert(!truncated.ok);
+    Assert(!saves.SaveDecode("WANGSV1\nv=1\ni:=-1:one=7\nck=00000000\n").ok);
+    Assert(!saves.SaveDecode("WANGSV1\nv=1\ni:=9223372036854775807:one=7\nck=00000000\n").ok);
+    Assert(!saves.SaveDecode("WANGSV1\nv=1\ns:=0:x=val\nck=00000000\n").ok);
+    let duplicate = saves.SaveDecode("WANGSV1\nv=1\ni:=3:a=b=7\ns:=3:a=b=val\nck=00000000\n");
+    Assert(!duplicate.ok);
+    Assert(duplicate.error.Contains("duplicate key"));
+    AssertEq(saves.SaveCount(duplicate.save), 0);
+}
+
+@Test
+fn StorePreservesAliasesAndDetachDoesNotInvalidateSave() {
+    let store = saves.StoreNew();
+    let save = saves.SaveNew(1);
+    saves.SaveSetInt(save, "score", 4);
+    Assert(saves.StorePut(store, "a", save));
+    saves.SaveSetInt(save, "score", 7);
+    let fromSlot = saves.StoreGet(store, "a");
+    AssertEq(saves.SaveGetInt(fromSlot, "score"), 7);
+    saves.SaveSetInt(fromSlot, "score", 9);
+    AssertEq(saves.SaveGetInt(save, "score"), 9);
+    Assert(saves.StoreEncodeAll(store).Contains("\ni:score=9\n"));
+    Assert(saves.StoreDelete(store, "a"));
+    Assert(!saves.StoreHas(store, "a"));
+    AssertEq(saves.SaveGetInt(fromSlot, "score"), 9);
+    AssertEq(saves.StoreEncodeAll(store), "WANGST1\nn=0\nend\n");
+}
+
+@Test
+fn MigrationAdvancesVersionAndPreservesExistingDefaults() {
+    let save = saves.SaveNew(1);
+    saves.SaveSetInt(save, "gold", 7);
+    saves.SaveSetStr(save, "user", "Scout");
+    let plan = saves.PlanNew();
+    Assert(saves.PlanRename(plan, 1, "gold", "coins"));
+    Assert(saves.PlanDefaultStr(plan, 2, "user", "Fallback"));
+    Assert(saves.PlanDefaultInt(plan, 3, "retries", 1));
+    Assert(saves.PlanDrop(plan, 4, "coins"));
+    let migrated = saves.PlanApply(plan, save);
+    Assert(migrated.ok);
+    AssertEq(migrated.applied, 4);
+    AssertEq(save.version, 5);
+    Assert(!saves.SaveHasInt(save, "coins"));
+    AssertEq(saves.SaveGetStr(save, "user"), "Scout");
+    AssertEq(saves.SaveGetInt(save, "retries"), 1);
+    let limit = saves.PlanNew();
+    Assert(!saves.PlanDrop(limit, 9223372036854775807, "user"));
+    AssertEq(saves.PlanStepCount(limit), 0);
+}
+
+@Test
+fn SignedScalarsRejectOverflowBeforeDecoding() {
+    AssertEq(saves.ParseI64("9223372036854775807").v, 9223372036854775807);
+    AssertEq(saves.ParseI64("-9223372036854775808").v, -9223372036854775807 - 1);
+    Assert(!saves.ParseI64("9223372036854775808").ok);
+    Assert(!saves.ParseI64("-9223372036854775809").ok);
+    Assert(!saves.ParseI64("99999999999999999999999999999").ok);
+    let invalid = saves.SaveDecode("WANGSV1\nv=1\ni:steps=9223372036854775808\nck=00000000\n");
+    Assert(!invalid.ok);
+    AssertEq(saves.SaveCount(invalid.save), 0);
+}

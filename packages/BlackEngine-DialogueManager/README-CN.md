@@ -20,7 +20,7 @@ BlackEngine 可选对话表现与剧情分支框架，纯 Wang、零依赖、确
 
 ```toml
 [dependencies]
-BlackEngine-DialogueManager = { path = "../../packages/BlackEngine-DialogueManager" }
+dm = { path = "../../packages/BlackEngine-DialogueManager" }
 ```
 
 使用已发布标签时改用 Git tag 依赖；不要写入 `src/wang.toml`、模板或 Player 构建。
@@ -72,7 +72,7 @@ BlackEngine-DialogueManager = { path = "../../packages/BlackEngine-DialogueManag
 ## API 概览
 
 ```wang
-import "BlackEngine-DialogueManager" as dm;
+import dm;
 @Version("1")
 
 pub fn Example(scriptText: string) {
@@ -109,3 +109,5 @@ pwsh -NoProfile -File ./tools/test-dialogue-manager.ps1
 ```
 
 最新 Headless 证据（macOS，`../wang/target/release/wang`）：4/4 自有文件严格所有权通过（自有违规 0；上游 `blackengine-story`、`blackengine-dialog` 184 项单独记录）；VM 15 通过 / 0 失败（`Lib.test.wang` 11，`StoryBridge.test.wang` 4）；native 15 通过 / 0 失败 / 0 不支持。
+
+Wang Release `D8DD0DF14D20` 的增量复验中，快照恢复和已结束状态用例在 VM 与 native 均通过。独立游戏通过本地清单依赖导入本包，在 VM 和原生 AOT 得到一致的分支、事件顺序与单次命令。无效快照保留当前状态及原有命令队列。

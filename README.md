@@ -160,9 +160,9 @@ pwsh -NoProfile -File ./tools/be.ps1 sdk ensure SDK_TAPTAP   # 单个包
 | 包 | 用途 | 验证 |
 |---|---|---|
 | `packages/BlackEngine-DialogueManager` | 对白管理器框架（`blackengine.dialogue/1`、打字机、自动/跳过、条件选项、变量/flags/seen、本地化说话人、快照、Story233/Dialog 桥接） | `tools/test-dialogue-manager.ps1` 15 VM + 15 native |
-| `packages/BlackEngine-AR-XR` | AR/XR 确定性 Q16 会话/锚点/平面/命中测试/双眼视图与 `arxr/1` 宿主信封契约（无 FFI） | `tools/test-ar-xr.ps1` 15 VM + 15 native；设备未验 |
+| `packages/BlackEngine-XR` | XR 确定性 Q16 会话/锚点/平面/命中测试/双眼视图与 `xr/1` 宿主信封契约（无 FFI） | `tools/test-xr.ps1` 16 VM + 16 native（AR/VR/MR 能力档位）；设备未验 |
 
-详见 [DialogueManager](docs/dialogue-manager.md)、[AR/XR](docs/ar-xr.md)。
+详见 [DialogueManager](docs/dialogue-manager.md)、[XR](docs/xr.md)。
 
 ## 引擎内部后端矩阵（不等于上方独立 Player 宿主）
 

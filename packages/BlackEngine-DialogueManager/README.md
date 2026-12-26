@@ -20,7 +20,7 @@ Add it only to games that need a dialogue manager. `src/Lib.wang` has **zero git
 
 ```toml
 [dependencies]
-BlackEngine-DialogueManager = { path = "../../packages/BlackEngine-DialogueManager" }
+dm = { path = "../../packages/BlackEngine-DialogueManager" }
 ```
 
 When consuming a tagged release, replace `path` with the published Git tag dependency. Do **not** add this dependency to `src/wang.toml`, templates, or player builds.
@@ -72,7 +72,7 @@ Validation enforces: exact `format`, non-empty `id`/`start`, unique line ids, no
 ## API overview
 
 ```wang
-import "BlackEngine-DialogueManager" as dm;
+import dm;
 @Version("1")
 
 pub fn Example(scriptText: string) {
@@ -113,3 +113,5 @@ pwsh -NoProfile -File ./tools/test-dialogue-manager.ps1
 ```
 
 Latest headless evidence (macOS, `../wang/target/release/wang`): strict ownership 4/4 owned files clean (0 owned violations; 184 upstream violations in imported `blackengine-story` and `blackengine-dialog` recorded separately), VM 15 passed / 0 failed (`Lib.test.wang` 11, `StoryBridge.test.wang` 4), native 15 passed / 0 failed / 0 unsupported.
+
+A later targeted check on Wang Release `D8DD0DF14D20` passed snapshot restore and ended-state cases in VM and native. A separate game imported the package through a local manifest dependency and produced the same branch, event order and single command in VM and native AOT. It also confirmed that a malformed snapshot leaves the current state and queued command intact.

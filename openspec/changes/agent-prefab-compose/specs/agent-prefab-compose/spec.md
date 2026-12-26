@@ -4,6 +4,9 @@ Agent CLI SHALL 预检整组 GameObject，按输入顺序实例化并返回局�
 #### Scenario: 编辑场景
 - **WHEN** 调用 editor.prefab.compose 放置多个物件并撤销、重做
 - **THEN** 整组只占一条历史，顺序、选择与变换可恢复
+#### Scenario: 汉字名称
+- **WHEN** 预览并放置带汉字单词名称的 Prefab 及物件，再用场景文本或 YAML 保存
+- **THEN** 放置计划和重读保留原名称与数字 ID，分隔符或超过长度上限的名称返回错误
 #### Scenario: 输入错误
 - **WHEN** 存在重复局部 ID、未知字段、非法网格或无效变换
 - **THEN** 返回错误且场景、选择、历史不变
