@@ -1,15 +1,17 @@
 # 引擎图形设备规划与实际出货后端
 
-设备抽象与 Player 有各自的接入进度。Windows Player 默认选择 D3D12，Android 的原生渲染路径使用 GLES 3，Web 使用 WebGPU，iOS 导出 Metal 工程。
+Editor 使用宿主平台的图形 API，Player 使用游戏发布目标的图形 API。两者分别验证。以下列出 BlackEngine 计划接入的后端和目前可运行的范围。
 
-| 平台 | 后端 | shader 产物 | 状态 |
-|---|---|---|---|
-| Windows / Linux | **Vulkan** | SPIR-V | Windows 离屏探针有历史验证，Linux 离屏入口待本机 GPU 验证。窗口表面仍为 Win32 |
-| 浏览器 Web | **WebGPU** | WGSL | wasm 只走这条 |
-| iOS / iPadOS / macOS | **Metal** | MSL | Apple 全家 |
-| 任意（仅校验） | `soft` 软件光栅 | — | 已验证；**参考实现与比对基准，不作发布后端** |
+| 平台 | 目标 | 当前接入 |
+|---|---|---|
+| Windows x64 | D3D12 | Player 默认选路已切换，EXE/MSI 仍需迁移 Wang Embed。Editor 窗口和 Scene 使用 WGL |
+| macOS arm64 | Metal | Editor 窗口和 Scene 使用 CGL。macOS Metal Player 导出待接入 |
+| Linux | Vulkan | 离屏探针支持系统加载器，待 Linux 本机 GPU 验证。Editor 使用 GLX，Player 呈现待接入 |
+| iOS / iPadOS arm64 | Metal | Metal 工程导出。源码、模拟器编译、实际运行和真机签名分别验证 |
+| Android | Vulkan | 原生 OpenGL ES 3 路径。Vulkan Player 待接入 |
+| 浏览器 | WebGPU | 优先 WebGPU，按 Web 平台策略支持 WebGL2 |
 
-[Windows D3D12](windows-graphics.md) 有独立静态回读入口。当前 Player EXE/MSI 仍需迁移到 Wang Embed。
+Windows Vulkan 和 D3D12 另有独立诊断入口。软件光栅用于离线校验和参考比对。
 
 ## 1. 代码结构（固定）
 
@@ -18,7 +20,7 @@ src/graphics/
 ├── Device.wang      # GraphicsDevice 接口 + capabilities 数据结构 + 注册表
 ├── Vulkan.wang      # Vulkan 离屏探针（Windows / Linux）
 ├── Webgpu.wang      # WebGPU 实现（wasm）
-└── Metal.wang       # Metal 实现（Apple）
+└── Metal.wang       # Metal 设备描述符校验
 ```
 
 单一接口 `GraphicsDevice`，六个方法：
@@ -155,8 +157,7 @@ graphics: backend "metal" not available in this build
 
 ### Metal
 
-1. **本机无 Apple 环境**：只能做到 MSL 源生成 + 语法/接口自检
-2. 实跑一律标 **`未验证（缺 macOS 设备）`**，不许写"已支持"
+共享 GraphicsDevice 可以生成 MSL 并检查描述符，实际 Metal 设备还未接入。iOS Player 使用独立的 Metal 宿主。macOS Editor 需要将窗口合成、Scene 材质和选取一起迁到 Metal。
 
 ### 跨后端
 
@@ -166,7 +167,6 @@ graphics: backend "metal" not available in this build
 
 ## 4. 平台矩阵同步
 
-- 补 macOS 一行（Metal，`未验证（缺 macOS 设备）`）
 - [微信与抖音小游戏](mini-games.md)单独导出平台 Canvas WebGPU 工程，不使用 HTML 或 WebGL。仅支持宿主暴露可用 WebGPU 接口的设备。
 - 区分 Vulkan 设备路线、可安装 Player 与 D3D12 静态回读
 

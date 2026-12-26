@@ -37,5 +37,6 @@ pwsh -NoProfile -File ./tools/be.ps1 editor
 - [场景与组件](docs/components.md)
 - [UI](docs/ui.md)
 - [Player 构建](docs/players.md)
+- [各平台图形后端](docs/graphics-backends.md)
 - [Web 与小游戏](docs/mini-games.md)
 - [业务模块边界](docs/business-modules.md)

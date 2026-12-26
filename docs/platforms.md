@@ -1,6 +1,6 @@
 # be.platform — 平台 × 能力矩阵
 
-> 下文记录 `src/platform` 的引擎内接口和历史探针，不是独立 Player 的支持清单。实际打包与安装见 [Player 验收](players.md)：Windows OpenGL、Android GLES、HTML WebGPU 已有独立宿主；iOS 仅导出源包。
+> 下文记录 `src/platform` 的引擎内接口和历史探针。各平台的窗口后端见[图形后端](graphics-backends.md)，打包与运行状态见 [Player 验收](players.md)。
 
 状态口径与 `docs/interface-lock.md` §6 一致。每格只允许三种取值：
 
@@ -22,7 +22,7 @@ Windows / Android / iOS / Switch 的原生目标不经 wasm。微信和抖音走
 | `soft` | 纯 Wang 软件光栅（Linux / Windows x64） | 实测通过 | Wang 工具链（解释器或 Cranelift native AOT） | 无厂商运行时；帧缓冲为纯 Wang 列表，PNG 由内置编码器落盘 | 实测通过：Linux VM 解释器 + native AOT 契约通过（§3.1）；Windows native 产物落 `build/shots/platform-soft.png` |
 
 | `vulkan` | Windows / Linux / Android，Vulkan（SPIR-V） | `[partial]` FFI 真探测 + 物理设备 + 离屏 clear 回读 + **图形管线与三角形回读实测通过**（64×48，384 个非清屏像素）；描述符集 / UBO / sampler / 深度附件 / 交换链未接 | Wang CLI（FFI 已通）+ 可选 Vulkan SDK；Android 另需 NDK | 系统 `vulkan-1.dll` / `libvulkan.so`（驱动提供） | 实测通过（回读）：RTX 2080 SUPER；缺驱动时报 `graphics: Vulkan loader not found (vulkan-1.dll). Install current GPU drivers.` |
-| `metal` | iOS / iPadOS / macOS，Metal（MSL） | `[blocked]` 需 FFI + macOS 设备；MSL 源可全平台生成 | Xcode `metal`（仅 iOS 路线①预编译 `metallib`；默认运行时编译则不需要） | Metal 系统框架 | **未验证（缺 macOS 设备）**：仅 MSL 源生成 + 语法自检 |
+| `metal` | iOS / iPadOS / macOS，Metal（MSL） | `[blocked]` 共享设备接口尚未接入 Metal | MSL 源可全平台生成 | Metal 系统框架 | 共享设备接口只验证描述符，iOS Player 使用自己的 Metal 宿主 |
 | `webgpu` | wasm32 浏览器，WebGPU（WGSL） | `[blocked]` wasm 宿主 `has_gpu=false`，GPU 桥缺失 | wasm32 目标（实验性，仅 web）+ 宿主 GPU 桥 | 浏览器 WebGPU 设备 | 未验证：GPU 路径不通；软件帧缓冲单帧可跑（Node 冒烟） |
 | `wechat` / `douyin` | 小游戏 Canvas WebGPU | 独立工具 `tools/mini-game.ps1`，仅 demo2d gameplay，不含启用的粒子 | Wang、Emscripten、Node 22+、pwsh | 对应平台开发者工具或客户端 | [离线与设备验收分开](mini-games.md) |
 | `switch` | Nintendo Switch (NX)，NVN / GLES | `[blocked]` 需 Nintendo NDA SDK，公开仓库拿不到头文件与工具链 | NDA SDK 头文件、库与交叉编译器 | Switch 开发机 / 主机环境 | `[blocked]` 本机不可实跑：仅接口骨架，无任何可运行表述 |
@@ -37,7 +37,7 @@ Windows / Android / iOS / Switch 的原生目标不经 wasm。微信和抖音走
 | `soft` | 实测通过 | `[blocked]` 无 GPU 设备 | `[blocked]` 无 compute 通道 | `[blocked]` 阴影为 CPU 深度通道，非 GPU RT | `[blocked]` 无头面，无原生窗口 | `[blocked]` 无输入会话，poll_events 恒空 |
 
 | `vulkan` | 未验证 | `[partial]` 离屏管线 + 三角形回读已通；描述符/UBO/交换链未接 | `[blocked]` 无 compute 管线 | `[blocked]` 深度附件未接 | `[blocked]` 缺窗口/交换链绑定 | `[blocked]` 缺输入事件绑定 |
-| `metal` | 未验证（缺 macOS 设备） | `[blocked]` 缺 FFI + macOS 设备 | `[blocked]` 缺 FFI + macOS 设备 | `[blocked]` 缺 FFI + macOS 设备 | `[blocked]` 缺 FFI + 窗口绑定 | `[blocked]` 缺 FFI + 输入绑定 |
+| `metal` | 不适用 | `[blocked]` 设备未接入 | `[blocked]` 计算管线未接入 | `[blocked]` 阴影管线未接入 | `[blocked]` 窗口未接入 | `[blocked]` 输入未接入 |
 | `webgpu` | 实测通过（仅 web 目标单帧，不可实时） | `[blocked]` 缺 wasm 宿主 GPU 桥 | `[blocked]` 缺 wasm 宿主 GPU 桥 | `[blocked]` 缺 wasm 宿主 GPU 桥 | `[blocked]` 缺宿主窗口绑定 | `[blocked]` 缺宿主事件绑定 |
 | `wechat` / `douyin`（独立小游戏） | 未验证 | 2D WebGPU 精灵 | 无 | 无 | 平台 Canvas | 平台触摸事件 |
 | `switch` | 未验证 | `[blocked]` 缺 NDA SDK | `[blocked]` 缺 NDA SDK | `[blocked]` 缺 NDA SDK | `[blocked]` 缺 NDA SDK | `[blocked]` 缺 NDA SDK |
