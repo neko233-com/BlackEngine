@@ -235,7 +235,7 @@ function normalizeProjectConfig(value) {
     if (!SETTING_FLAGS.includes(key)) throw Error('Unknown projectConfig.setting: ' + key);
     if (typeof source[key] !== 'boolean') throw Error('Invalid projectConfig.setting.' + key);
   }
-  const setting = {es6: own(source, 'es6') ? source.es6 : false};
+  const setting = {es6: own(source, 'es6') ? source.es6 : true, enhance: own(source, 'enhance') ? source.enhance : true};
   for (const key of SETTING_FLAGS) if (key !== 'es6' && own(source, key)) setting[key] = source[key];
   out.setting = setting;
   return out;
@@ -503,7 +503,7 @@ export function buildPlatformFiles(input) {
   if (!wx && input.projectConfig !== undefined && input.projectConfig !== null)
     throw Error('projectConfig is only supported on wechat');
   const projectConfig = input.projectConfig === undefined || input.projectConfig === null
-    ? {setting: {es6: false}}
+    ? {setting: {es6: true, enhance: true}}
     : normalizeProjectConfig(input.projectConfig);
   const project = {projectname: title, setting: projectConfig.setting};
   if (wx) project.compileType = 'game';

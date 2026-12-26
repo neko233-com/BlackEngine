@@ -19,7 +19,7 @@ test('legacy string AppIds keep canonical output unchanged', () => {
   assert.equal(resolved.ui, null);
   assert.deepEqual(resolved.subpackages, {mode: 'auto', loading: 'lazy', prefetch: true, independent: false});
   const files = buildPlatformFiles({platform: 'wechat', title: base.title, width: 1920, height: 1080, appid: wxId});
-  assert.deepEqual(files.project, {projectname: base.title, setting: {es6: false}, compileType: 'game', appid: wxId});
+  assert.deepEqual(files.project, {projectname: base.title, setting: {es6: true, enhance: true}, compileType: 'game', appid: wxId});
   assert.deepEqual(files.game, {deviceOrientation: 'landscape'});
 });
 
