@@ -8,6 +8,7 @@ import {join, extname, resolve} from "node:path";
 import assert from "node:assert/strict";
 
 const dir = resolve(process.argv[2] || "");
+const simulatorFallback = process.argv.includes("--simulator-fallback");
 assert(existsSync(join(dir, "game.js")), "missing game.js");
 const require = createRequire(import.meta.url);
 const {chromium} = require(process.env.PLAYWRIGHT_CORE || "playwright-core");
@@ -45,8 +46,9 @@ function modRequire(spec) {
   window.__canvas = null;
   const listeners = {};
   window.wx = {
-    platform: 'ios',
-    getSystemInfoSync(){return {platform:'ios', model:'iPhone16,2', system:'iOS 18.0',
+    platform: '${simulatorFallback ? 'devtools' : 'ios'}',
+    ${simulatorFallback ? "getGPU(){throw Error('当前环境不支持 WebGPU');}," : ""}
+    getSystemInfoSync(){return {platform:'${simulatorFallback ? 'devtools' : 'ios'}', model:'iPhone16,2', system:'iOS 18.0',
       windowWidth:960, windowHeight:540, pixelRatio:1, screenWidth:960, screenHeight:540,
       statusBarHeight:0, safeArea:{top:0,bottom:0,left:0,right:0}};},
     createCanvas(){const c=document.createElement('canvas'); c.width=960; c.height=540; window.__canvas=c; return c;},
@@ -95,6 +97,11 @@ try {
       pixel:Array.from(p), error:window.GameGlobal.BlackEngineError || window.__bootError || ""};
   });
   assert.equal(out.backend, "webgl2", JSON.stringify(out) + " " + errors.join(" | "));
+  if (simulatorFallback) {
+    assert.match(out.fallbackReason, /requires WeChat iOS/);
+    assert(!errors.some(e => e.includes("当前环境不支持 WebGPU")),
+      "wx.getGPU invoked on devtools simulator: " + errors.join(" | "));
+  }
   assert.equal(out.error, "");
   assert(out.draws >= 3);
   assert(out.pixel[0] + out.pixel[1] + out.pixel[2] > 24, "center pixel blank: " + JSON.stringify(out.pixel));

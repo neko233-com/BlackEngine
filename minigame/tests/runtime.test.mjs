@@ -343,6 +343,29 @@ test('wx WebGPU base library unsupported falls back to WebGL2 in auto mode',asyn
   assert.equal(destroyed,1);
 });
 
+test('metal package boots WebGL2 on WeChat DevTools simulator instead of blank screen', async () => {
+  const {host,run}=fixture({wx:true});
+  const baseWin=host.api.getWindowInfo;
+  host.api.getSystemInfoSync=()=>({...baseWin(),platform:'devtools'});
+  host.api.getWindowInfo=()=>({...baseWin(),platform:'devtools'});
+  host.api.createMetalContext=()=>null;
+  host.api.getGPU=async()=>{throw Error('当前环境不支持 WebGPU');};
+  let gpuCalls=0;
+  const realGetGPU=host.api.getGPU;
+  host.api.getGPU=async()=>{gpuCalls++;return realGetGPU();};
+  let glDraws=0;
+  const app=await run({backend:'metal'},()=>({
+    uploadTexture(){return 'atlas';},draw(){glDraws++;},destroy(){}
+  }));
+  host.pump(0);
+  assert.equal(app.stats().backend,'webgl2');
+  assert.equal(app.stats().requested,'metal');
+  assert.equal(glDraws,1);
+  assert.match(app.stats().fallbackReason,/requires WeChat iOS/);
+  assert.equal(gpuCalls,0,'wx.getGPU must not be called on devtools simulator');
+  app.close();host.clean();
+});
+
 test('Tuanjie chain: unusable Metal falls back to WebGPU before WebGL2', async () => {
   const {host,run}=fixture({wx:true});
   const baseWin=host.api.getWindowInfo;

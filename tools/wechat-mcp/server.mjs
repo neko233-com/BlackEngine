@@ -63,6 +63,8 @@ const TOOLS = [
   {name:"wechat_eval", description:"Evaluate JS in the running simulator via CDP", inputSchema:{type:"object",properties:{expression:{type:"string"}},required:["expression"]}},
   {name:"wechat_screenshot", description:"Capture simulator screenshot to a file", inputSchema:{type:"object",properties:{path:{type:"string"}},required:["path"]}},
   {name:"wechat_logs", description:"Tail the latest DevTools WeappLog errors for the active project", inputSchema:{type:"object",properties:{lines:{type:"integer"},filter:{type:"string"}}}},
+  {name:"wechat_quit", description:"Quit WeChat DevTools and close all stale project windows", inputSchema:{type:"object",properties:{}}},
+  {name:"wechat_reset", description:"Quit stale DevTools windows, then open one clean project (no phone QR)", inputSchema:{type:"object",properties:{project:{type:"string"}},required:["project"]}},
 ];
 
 function devtoolsLogs(lines = 60, filter = "") {
@@ -107,6 +109,13 @@ async function callTool(name, args = {}) {
       return r;
     }
     case "wechat_logs": return devtoolsLogs(Number(args.lines || 60), String(args.filter || ""));
+    case "wechat_quit": return cli(["quit"]);
+    case "wechat_reset": {
+      const q = cli(["quit"]);
+      await new Promise(r => setTimeout(r, 1500));
+      const o = cli(["open","--project",resolve(args.project)]);
+      return {ok:o.ok, quit:q.ok, open:o};
+    }
     default: return {ok:false, error:`unknown tool: ${name}`};
   }
 }

@@ -5,7 +5,8 @@ param(
     [string]$AppId = $env:BE_WECHAT_APPID,
     [string]$CliToken = $env:WECHAT_DEVTOOLS_CLI_TOKEN,
     [string]$Project = '',
-    [string]$Cli = '/Applications/wechatwebdevtools.app/Contents/MacOS/cli'
+    [string]$Cli = '/Applications/wechatwebdevtools.app/Contents/MacOS/cli',
+    [switch]$AllowPhonePreview
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
@@ -22,6 +23,11 @@ try {
         $null = & "$PSScriptRoot/templates.ps1" -Action Create -Id demo2d -ScenePreset gameplay -Project $Project 2>&1
         if ($LASTEXITCODE) { throw 'Disposable demo2d project creation failed' }
     }
+    # Close stale DevTools windows before testing so old packages cannot be
+    # mistaken for the fresh export. No auto-preview by default (avoids pushing
+    # a QR / syncing the mini-game to the user's phone).
+    $null = & $Cli quit --port 9420 2>&1
+    Start-Sleep -Seconds 2
     # Compile-check the direct Metal MSL shader for iOS before packaging.
     $msl = Join-Path $work 'metal.metal'
     $air = Join-Path $work 'metal.air'
@@ -44,15 +50,18 @@ try {
         if (!$gameJs.Contains("`"backend`":`"$backend`"")) { throw "Missing $backend backend policy in game.js" }
         $null = & $Cli open --project $out --port 9420 2>&1
         if ($LASTEXITCODE) { throw "WeChat CLI open failed for $backend" }
-        $preview = @()
-        for ($attempt = 1; $attempt -le 3; $attempt++) {
-            $preview = @(& $Cli auto-preview --project $out --auto-preview-type mobile `
-                --info-output (Join-Path $work "preview-$backend.json") --port 9420 2>&1)
-            if (!$LASTEXITCODE -and ($preview -join "`n") -match '✔ auto-preview') { break }
-            Start-Sleep -Seconds 2
-        }
-        if ($LASTEXITCODE -or ($preview -join "`n") -notmatch '✔ auto-preview') {
-            throw "WeChat CLI auto-preview failed for $backend`: $($preview -join ' ')"
+        $previewOk = $false
+        if ($AllowPhonePreview) {
+            $preview = @()
+            for ($attempt = 1; $attempt -le 3; $attempt++) {
+                $preview = @(& $Cli auto-preview --project $out --auto-preview-type mobile `
+                    --info-output (Join-Path $work "preview-$backend.json") --port 9420 2>&1)
+                if (!$LASTEXITCODE -and ($preview -join "`n") -match '✔ auto-preview') { $previewOk = $true; break }
+                Start-Sleep -Seconds 2
+            }
+            if (!$previewOk) {
+                throw "WeChat CLI auto-preview failed for $backend`: $($preview -join ' ')"
+            }
         }
         $validator = if ($backend -eq 'webgl2') { 'test-wechat-webgl2-runtime.mjs' }
                      else { 'test-wechat-package-runtime.mjs' }
@@ -60,9 +69,16 @@ try {
         if ($LASTEXITCODE -or $runtime -notmatch '"ok":true') {
             throw "WeChat $backend package runtime failed: $runtime"
         }
+        if ($backend -eq 'metal') {
+            $sim = @(& node "$PSScriptRoot/test-wechat-webgl2-runtime.mjs" $out --simulator-fallback 2>&1) -join "`n"
+            if ($LASTEXITCODE -or $sim -notmatch '"ok":true') {
+                throw "WeChat metal package failed simulator fallback: $sim"
+            }
+            $results['simulatorFallback'] = ($sim -replace "`n", ' ')
+        }
         $results[$backend] = [ordered]@{
             sha256 = $pkg.sha256; bytes = $pkg.bytes; files = $pkg.files;
-            autoPreview = $true; infoOutput = "preview-$backend.json";
+            autoPreview = $previewOk; infoOutput = "preview-$backend.json";
             runtime = ($runtime -replace "`n", ' ');
         }
     }
@@ -70,6 +86,7 @@ try {
         ok = $true
         webgl2 = $results.webgl2
         iosMetal = $results.metal
+        simulatorFallback = $results.simulatorFallback
         iphoneOnly = $true
         metalMslMetallibBytes = (Get-Item -LiteralPath $lib).Length
     } | ConvertTo-Json -Depth 5 -Compress

@@ -38,6 +38,15 @@ test("WeChat Android prefers WebGPU; Douyin requires WebGPU", () => {
   assert.throws(() => selectBackend({platform: "wechat", os: "iOS", requested: "vulkan", capabilities: all}), /Unsupported/);
 });
 
+test("WeChat DevTools simulator falls back from metal package to WebGL2, Android rejects metal", () => {
+  const sim = selectBackend({platform:'wechat', os:'devtools', requested:'metal',
+    capabilities:{metalBridge:false, metalDevice:false, webgpu:false, webgpuAdapter:false, webgl2:true}});
+  assert.equal(sim.backend, 'webgl2');
+  assert.match(sim.fallbackReason, /requires WeChat iOS/);
+  assert.throws(() => selectBackend({platform:'wechat', os:'android', requested:'metal',
+    capabilities:{webgpu:true, webgpuAdapter:true, webgl2:true}}), /only available on WeChat iOS/);
+});
+
 test("host probe reports native Metal bridge only when exposed", () => {
   assert.equal(probeWeChatHost({getMetalContext(){}}).metalBridge, true);
   assert.equal(probeWeChatHost({getGPU(){}}).webgpu, true);

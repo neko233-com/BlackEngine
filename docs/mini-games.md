@@ -200,3 +200,9 @@ cli auto-preview --project <export> --auto-preview-type mobile --info-output <js
 ### 团结引擎三档回退链（2026-12-26）
 
 `minigame/runtime/backend_policy.js` `probeWeChatHostAsync` 与 `runtime.js` 已按团结引擎策略实现真正能力探测与逐档回退：仅当 `createMetalContext/getMetalContext/getNativeMetalDevice` 返回完整桥（`createLibrary/createRenderPipeline/createTexture/createSampler`）才认定 Metal 可用；否则先回退 WebGPU（真实 `requestAdapter()` 成功才认定可用）；WebGPU 也不可用才回退 WebGL2。运行期按 `selection.chain` 顺序逐一尝试，不再从 Metal 失败直接跳 WebGL2；显式 `metal` 仅用于微信 iOS 高性能+ iPhone，Android/Douyin 不接受该后端。新增两项链路回归，`minigame/tests` 109/109，`tools/test-wechat-backends.ps1` 双端包体运行时与 auto-preview 全绿。
+
+### 开发者工具清理与不推送手机（2026-12-26）
+
+- `tools/test-wechat-backends.ps1` 测试前先执行 `cli quit` 关闭所有旧项目窗口，默认**不调用 `auto-preview`**（避免向手机推送/同步小游戏），仅显式 `-AllowPhonePreview` 时才生成预览二维码。
+- `minigame/runtime/backend_policy.js`：WeChat DevTools 模拟器 `platform='devtools'` 不调用 `wx.getGPU()`，避免基础库打印 `WAGame.js:1 当前环境不支持 WebGPU`；显式 `metal` 包在模拟器上按团结引擎链回退 WebGPU→WebGL2 并记录 `native Metal bridge requires WeChat iOS`，真 Android 仍显式拒绝 Metal。
+- MCP 新增 `wechat_quit`/`wechat_reset`（关闭旧窗口后只打开一个项目），需 MCP 服务重载后出现在工具目录。

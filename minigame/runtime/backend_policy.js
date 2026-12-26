@@ -50,11 +50,17 @@ function selectBackend({ platform, os, requested, capabilities } = {}) {
     return { platform: p, os: targetOs, requested: want, backend: 'webgpu',
       chain: ['webgpu'], fallbackReason: '', directMetal: false };
   }
-  if (want === 'metal' && targetOs !== 'ios') {
+  let chain, simulatorMetal = false;
+  if (want === 'metal' && targetOs === 'android') {
     throw Error('Metal is only available on WeChat iOS');
   }
-  let chain;
-  if (want !== 'auto') {
+  if (want === 'metal' && targetOs !== 'ios') {
+    // WeChat DevTools desktop simulator reports platform "devtools" (unknown
+    // OS) and cannot provide the iPhone Metal bridge. Follow the Tuanjie
+    // WebGPU -> WebGL2 chain explicitly instead of failing with a blank canvas.
+    chain = ['webgpu', 'webgl2'];
+    simulatorMetal = true;
+  } else if (want !== 'auto') {
     chain = [want];
     if (want === 'metal' && targetOs === 'ios') chain.push('webgpu');
   } else if (targetOs === 'ios') {
@@ -63,6 +69,7 @@ function selectBackend({ platform, os, requested, capabilities } = {}) {
     chain = ['webgpu', 'webgl2'];
   }
   const reasons = [];
+  if (simulatorMetal) reasons.push('native Metal bridge requires WeChat iOS; using WebGPU/WebGL2 on ' + targetOs);
   for (const backend of chain) {
     if (available(capabilities, backend)) {
       return { platform: p, os: targetOs, requested: want, backend,
@@ -111,7 +118,14 @@ async function probeWeChatHostAsync(wx = globalThis.wx || {}, canvas = null, wan
 
   caps.webgpu = false; caps.webgpuAdapter = false; caps.gpu = null; caps.adapter = null;
   caps.gpuSource = '';
-  if (want === 'auto' || want === 'webgpu') {
+  let rawPlatform = typeof wx.getSystemInfoSync === 'function' ? (wx.getSystemInfoSync() || {}).platform : '';
+  if (!rawPlatform && wx.platform) rawPlatform = wx.platform;
+  const os = normalizeOs(rawPlatform);
+  // WeChat DevTools desktop simulator rejects wx.getGPU() with a base-library
+  // console error ("当前环境不支持 WebGPU"). Do not call it on that host.
+  if (rawPlatform === 'devtools') {
+    caps.webgpuError = 'WebGPU unavailable on WeChat DevTools simulator';
+  } else if (want === 'auto' || want === 'webgpu' || (want === 'metal' && os !== 'ios' && os !== 'android')) {
     try {
       let gpu = null;
       if (typeof wx.getGPU === 'function') { gpu = await wx.getGPU(); caps.gpuSource = 'api.getGPU()'; }
