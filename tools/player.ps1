@@ -218,21 +218,21 @@ function Scene-Module {
     'import "core/Bmath.wang" as m;'
     'import "core/Scene.wang" as scene;'
     '@version("1")'
-    'pub fn build_behavior() -> List<float64> {'
+    'pub fn BuildBehavior() -> List<float64> {'
     '    let words: List<float64> = List.New();'
     if ($doc.Contains('behavior')) {
         foreach ($word in $doc.behavior) { "    words.Push($(Number $word));" }
     }
     '    return words;'
     '}'
-    'pub fn build_camera() -> scene.Camera {'
+    'pub fn BuildCamera() -> scene.Camera {'
     '    let cam = scene.CameraDefault();'
     "    cam.position = $(Vec $doc.camera.eye);"
     "    cam.target = $(Vec $doc.camera.target);"
     "    cam.fov_deg = $(Number $doc.camera.fov);"
     '    return cam;'
     '}'
-    'pub fn build_scene() -> scene.Scene {'
+    'pub fn BuildScene() -> scene.Scene {'
     '    let sc = scene.SceneNew();'
     '    let sun = sc.light;'
     "    sun.dir = m.V3Norm($(Vec $doc.sun.direction));"
@@ -366,11 +366,14 @@ try {
         if ($Target -in 'android','windows','web') { $asset.KeyboardMap = $keyboardMap }
         if ($null -ne $gamepadMap) { $asset.GamepadMap = $gamepadMap }
         if ($sprites) { $asset.Sprites = $true }
-        $asset.Project = $Project
+        if ($Project) { $asset.Project = $Project }
         if ($Target -in 'android','ios','web') { $asset.PostDigest = [string]$postDigest }
         if ($Target -ne 'android') { $asset.Identity = $identity }
     }
-    Invoke-BeProcess (Get-Wang) @('check',$entry) 120 -SlotWaitSeconds 30 | ForEach-Object { Write-Verbose $_ }
+    [void][IO.Directory]::CreateDirectory($OutDir)
+    $checkErr = Join-Path $OutDir 'player-check.stderr.log'
+    if ([IO.File]::Exists($checkErr)) { [IO.File]::Delete($checkErr) }
+    Invoke-BeProcess (Get-Wang) @('check',$entry) 120 -SlotWaitSeconds 30 -ErrorFile $checkErr | ForEach-Object { Write-Verbose $_ }
     $feed = @{ UpdateUrl=$UpdateUrl; PublicKey=$PublicKey }
     if ($Bundle) { $feed.Bundle = $true }
     # A local palette chooses embedded content only, not the remote selector.
@@ -404,7 +407,12 @@ try {
                     }
                 }
                 if ($Project) { $androidIdentity.KeyboardMap=$keyboardMap }
-                & "$PSScriptRoot/android/verify-mumu.ps1" -Apk "$dest/blackengine-game.apk" -AllowStatic:$mayBeStill -Game:([bool]$Project) -Sprites:$sprites @androidIdentity
+                if ($IsMacOS) {
+                    & "$PSScriptRoot/android/verify-bluestacks.ps1" -Apk "$dest/blackengine-game.apk" `
+                        -AllowStatic:$mayBeStill -Game:([bool]$Project) -Sprites:$sprites @androidIdentity
+                } else {
+                    & "$PSScriptRoot/android/verify-mumu.ps1" -Apk "$dest/blackengine-game.apk" -AllowStatic:$mayBeStill -Game:([bool]$Project) -Sprites:$sprites @androidIdentity
+                }
             }
         }
         'web' { & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform web -Materialize | Out-Null; & "$PSScriptRoot/pack-web.ps1" -Entry $entry -OutDir $dest @feed @asset }

@@ -69,22 +69,26 @@ try {
     if (!(Test-Path -LiteralPath $adb -PathType Leaf) -or !(Test-Path -LiteralPath $ndk -PathType Leaf)) {
         throw 'Android SDK/NDK missing'
     }
+    $blue = & "$PSScriptRoot/android/bluestacks-device.ps1" | ConvertFrom-Json
+    if (!$blue.ok) { throw 'BlueStacks Air device unavailable' }
+    $serial = $blue.device
     $null = & "$PSScriptRoot/windows/emit-bem3-loader.ps1" -Out 'build/cross-windows/bem3-loader-android.cpp' -Posix
     $androidBin = Join-Path ([IO.Path]::GetTempPath()) 'be-android-bem3'
     $aerr = & $ndk -std=c++17 -O2 -static-libstdc++ 'build/cross-windows/bem3-loader-android.cpp' -o $androidBin 2>&1
     if ($LASTEXITCODE -ne 0) { throw "Android NDK compile failed: $($aerr -join ' ')" }
-    $null = & $adb shell mkdir -p /data/local/tmp/be-bem3 2>&1
-    $null = & $adb push $androidBin /data/local/tmp/be-bem3/bem3 2>&1
-    $null = & $adb push "$root/build/bem3/behavior-be2.bemesh" /data/local/tmp/be-bem3/be2.bemesh 2>&1
-    $null = & $adb push "$root/build/bem3/behavior.bemesh" /data/local/tmp/be-bem3/bem3.bemesh 2>&1
-    $android = @(& $adb shell /data/local/tmp/be-bem3/bem3 /data/local/tmp/be-bem3/be2.bemesh /data/local/tmp/be-bem3/bem3.bemesh 2>&1) -join "`n"
-    if ($LASTEXITCODE -ne 0 -or $android -notmatch 'cpp-bem3-ok') { throw "Android emulator failed: $android" }
+    $null = & $adb -s $serial shell mkdir -p /data/local/tmp/be-bem3 2>&1
+    $null = & $adb -s $serial push $androidBin /data/local/tmp/be-bem3/bem3 2>&1
+    $null = & $adb -s $serial push "$root/build/bem3/behavior-be2.bemesh" /data/local/tmp/be-bem3/be2.bemesh 2>&1
+    $null = & $adb -s $serial push "$root/build/bem3/behavior.bemesh" /data/local/tmp/be-bem3/bem3.bemesh 2>&1
+    $android = @(& $adb -s $serial shell /data/local/tmp/be-bem3/bem3 /data/local/tmp/be-bem3/be2.bemesh /data/local/tmp/be-bem3/bem3.bemesh 2>&1) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or $android -notmatch 'cpp-bem3-ok') { throw "BlueStacks Air failed: $android" }
 
     $metalRt = & "$PSScriptRoot/ios/test-metal-rt.ps1" | ConvertFrom-Json
     if (!$metalRt.ok) { throw 'Native Metal BLAS/TLAS driver probe failed' }
     [ordered]@{ ok = $true; metal = $metal; mslCompiled = $msl; metallibBytes = (Get-Item $lib).Length;
         glslSpirvValidated = $spv; hlsl6DxilCompiled = $dxil; metalRt = $metalRt;
-        iosSimulator = ($ios -split "`n")[-1]; androidEmulator = ($android -split "`n")[-1] } | ConvertTo-Json -Compress
+        iosSimulator = ($ios -split "`n")[-1]; androidBluestacks = ($android -split "`n")[-1];
+        bluestacks = $blue.device } | ConvertTo-Json -Compress
 } finally {
     Pop-Location
 }

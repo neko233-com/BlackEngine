@@ -51,3 +51,7 @@ Q16 纯 Wang `src/render/RtSceneAccel.wang` 与 WebGPU `web/rt_accel.mjs` + `web
 - **D3D12 RT 受阻**：Kiri Windows MinGW `d3d12.h` 不含 `D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC` / `D3D12_RAYTRACING_TIER_1_0` / `BuildRaytracingAccelerationStructure`；需要 Windows SDK 10.0.17763+ 与真实 D3D12 RT GPU。
 - **WGL 长跑工作集**：`tools/measure-players.ps1` 显式要求 Windows + `-MuMu`；macOS 宿主无 WGL/Windows GPU，真实长跑曲线未测。现有替代证据为 `EditorLabelCache` 2/2 VM+native 与 Kiri Wine 10 帧 `hits=135 misses=15`。
 - **WebGL2 粒子修复**：`web/webgl2.mjs` `particleVertex` 第二个三角形顶点原为退化组合，改为与 `web/particles.mjs` 一致的六角形序列；临时安装 `playwright-core` + chromium-headless-shell 后 `node --test web/*.test.mjs` 78/78 通过，`tools/test-mini-game.ps1` rejected=22。
+
+### macOS Android 改用 BlueStacks Air（2026-12-26）
+
+`tools/android/bluestacks-device.ps1` 从 `~/Library/Application Support/BlueStacks_polar/instances/*.conf` 读取 `adb_port`（本机 6610，实例 `Baklava64_u1`，`SM-S928B` / Android 16），`tools/android/verify-bluestacks.ps1` 安装/启动 APK 并做静态 WebView 扫描、logcat 与非黑首帧截图验证；`tools/player.ps1` 在 macOS 上改调 BlueStacks 校验，`tools/test-simulator-acceptance.ps1` 的 Android 原生 BEM3 实跑已切换到 BlueStacks Air（`cpp-bem3-ok fixtures=32 big=65537`），不再使用 MuMu 或 Android Studio 模拟器。当前 `pack-apk.wang.ps1` 仍以 `[retired] Android host now requires a wang-embed bridge` 拒绝打包，APK 端到端安装验收待该桥接落地后执行。
