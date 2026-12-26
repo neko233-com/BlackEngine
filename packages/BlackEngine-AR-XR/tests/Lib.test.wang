@@ -1,0 +1,275 @@
+import "../src/Lib.wang" as ar;
+@Version("1")
+
+fn AllCaps() -> ar.FeatureCaps {
+    return new ar.FeatureCaps {
+        planeDetection: true, hitTest: true, anchors: true,
+        handTracking: true, controllers: true, stereo: true,
+        passthrough: true, depth: true
+    };
+}
+
+fn RunningSession(caps: ar.FeatureCaps) -> ar.Session {
+    let s = ar.NewSession();
+    Assert(ar.StartWithCaps(s, caps));
+    Assert(ar.Step(s, ar.START_TICKS));
+    AssertEq(ar.LastError(s), "");
+    return s;
+}
+
+fn HorizontalPlane(id: string, y: int64, ex: int64, ez: int64, ttl: int64) -> ar.PlaneQ16 {
+    return new ar.PlaneQ16 { Id: id, Kind: ar.PLANE_HORIZONTAL,
+        Center: new ar.Vec3Q16 { X: 0, Y: y, Z: 0 },
+        Normal: new ar.Vec3Q16 { X: 0, Y: ar.Q16_ONE, Z: 0 },
+        Extent: new ar.Vec3Q16 { X: ex, Y: 0, Z: ez },
+        ConfidenceQ16: ar.Q16_ONE, ExpiresAtTick: ttl };
+}
+
+fn TestPose() -> ar.PoseQ16 {
+    return new ar.PoseQ16 {
+        Position: new ar.Vec3Q16 { X: ar.Q16_ONE, Y: 2 * ar.Q16_ONE, Z: 3 * ar.Q16_ONE },
+        Rotation: new ar.QuatQ16 { X: 0, Y: 39321, Z: 0, W: 52428 }
+    };
+}
+
+@Test
+fn SessionStateCycle() {
+    let s = ar.NewSession();
+    AssertEq(ar.StateName(s.State), "idle");
+    AssertEq(ar.RequestFeature(s, ar.CAP_HIT_TEST), false);
+    Assert(ar.Start(s));
+    AssertEq(ar.StateName(s.State), "starting");
+    AssertEq(s.Caps.hitTest, true);
+    AssertEq(s.Caps.planeDetection, false);
+    Assert(ar.Step(s, 10));
+    AssertEq(s.Tick, 10);
+    AssertEq(s.State, ar.SESSION_STARTING);
+    Assert(ar.Step(s, 20));
+    AssertEq(s.State, ar.SESSION_RUNNING);
+    AssertEq(ar.StateName(s.State), "running");
+    Assert(ar.Pause(s));
+    AssertEq(s.State, ar.SESSION_PAUSED);
+    let frozen = s.Tick;
+    Assert(ar.Step(s, 10));
+    AssertEq(s.Tick, frozen);
+    Assert(ar.Resume(s));
+    AssertEq(s.State, ar.SESSION_RUNNING);
+    Assert(ar.Step(s, 5));
+    AssertEq(s.Tick, frozen + 5);
+    Assert(ar.Stop(s));
+    AssertEq(s.State, ar.SESSION_STOPPED);
+    Assert(!ar.Stop(s));
+    AssertEq(ar.LastError(s), "invalid_state_stop");
+    Assert(ar.Start(s));
+    AssertEq(s.State, ar.SESSION_STARTING);
+    AssertEq(ar.StateName(99), "unknown");
+}
+
+@Test
+fn CapsRejectionIsExplicit() {
+    let s = RunningSession(ar.DefaultCaps());
+    Assert(!ar.RequestFeature(s, ar.CAP_PLANE_DETECTION));
+    AssertEq(ar.LastError(s), "platform: feature planeDetection not available");
+    Assert(!ar.AddPlane(s, HorizontalPlane("p1", 0, ar.Q16_ONE, ar.Q16_ONE, 100)));
+    AssertEq(ar.LastError(s), "platform: feature planeDetection not available");
+    Assert(!ar.AddAnchor(s, "a1", ar.IdentityPose(), "desk"));
+    AssertEq(ar.LastError(s), "platform: feature anchors not available");
+    Assert(!ar.SetController(s, ar.EmptyController()));
+    AssertEq(ar.LastError(s), "platform: feature controllers not available");
+    let views = ar.EyeViews(s, ar.Q16_ONE, 1920, 1080);
+    AssertEq(views.Len(), 0);
+    AssertEq(ar.LastError(s), "platform: feature stereo not available");
+    AssertEq(ar.FeatureError(ar.CAP_PASSTHROUGH),
+        "platform: feature passthrough not available");
+    AssertEq(ar.FeatureName(7), ar.CAP_DEPTH);
+}
+
+@Test
+fn StepAndFrameHashAreDeterministic() {
+    let a = RunningSession(AllCaps());
+    let b = RunningSession(AllCaps());
+    Assert(ar.SetTrackingConfidence(a, ar.Q16_ONE));
+    Assert(ar.SetTrackingConfidence(b, ar.Q16_ONE));
+    Assert(ar.AddPlane(a, HorizontalPlane("p1", 0, ar.Q16_ONE, ar.Q16_ONE, 500)));
+    Assert(ar.AddPlane(b, HorizontalPlane("p1", 0, ar.Q16_ONE, ar.Q16_ONE, 500)));
+    Assert(ar.Step(a, 1));
+    Assert(ar.Step(b, 1));
+    AssertEq(a.TrackingConfidenceQ16, 8192);
+    AssertEq(a.TrackingConfidenceQ16, b.TrackingConfidenceQ16);
+    var i: int32 = 0;
+    while (i < 12) {
+        Assert(ar.Step(a, 3));
+        Assert(ar.Step(b, 3));
+        i += 1;
+    }
+    Assert(a.TrackingConfidenceQ16 > 8192);
+    AssertEq(ar.Snapshot(a), ar.Snapshot(b));
+    AssertEq(ar.FrameHash(a), ar.FrameHash(b));
+    Assert(ar.FrameHash(a) > 0);
+    Assert(!ar.Step(a, 0));
+    AssertEq(ar.LastError(a), "invalid_dt_ticks");
+    Assert(!ar.Step(a, 601));
+    AssertEq(ar.LastError(a), "invalid_dt_ticks");
+}
+
+@Test
+fn PlaneExpiryAndAnchorLifetime() {
+    let s = RunningSession(AllCaps());
+    Assert(ar.AddPlane(s, HorizontalPlane("p_expire", 0, ar.Q16_ONE, ar.Q16_ONE, s.Tick + 20)));
+    Assert(ar.AddAnchor(s, "a_expire", ar.IdentityPose(), "tag"));
+    AssertEq(ar.PlaneCount(s), 1);
+    AssertEq(ar.AnchorCount(s), 1);
+    Assert(ar.Step(s, 19));
+    AssertEq(ar.PlaneCount(s), 1);
+    Assert(ar.Step(s, 1));
+    AssertEq(ar.PlaneCount(s), 0);
+    AssertEq(s.ExpiredPlanes, 1);
+    AssertEq(ar.AnchorCount(s), 1);
+    Assert(ar.Step(s, ar.DEFAULT_ANCHOR_TTL_TICKS));
+    AssertEq(ar.AnchorCount(s), 0);
+    AssertEq(s.ExpiredAnchors, 1);
+    Assert(!ar.RemovePlane(s, "p_expire"));
+    AssertEq(ar.LastError(s), "plane_not_found");
+    Assert(!ar.RemoveAnchor(s, "a_expire"));
+    AssertEq(ar.LastError(s), "anchor_not_found");
+}
+
+@Test
+fn HitTestOrderingAndFiniteBounds() {
+    let s = RunningSession(AllCaps());
+    let far = HorizontalPlane("p_b", 0 - ar.Q16_ONE, 4 * ar.Q16_ONE, 4 * ar.Q16_ONE, 1000);
+    let near = HorizontalPlane("p_a", ar.Q16_ONE, ar.Q16_ONE, ar.Q16_ONE, 1000);
+    // Insert out of id order; storage remains stably sorted by id.
+    Assert(ar.AddPlane(s, far));
+    Assert(ar.AddPlane(s, near));
+    AssertEq(ar.PlaneAt(s, 0).Id, "p_a");
+    AssertEq(ar.PlaneAt(s, 1).Id, "p_b");
+    let down = new ar.Vec3Q16 { X: 0, Y: -ar.Q16_ONE, Z: 0 };
+    let origin = new ar.Vec3Q16 { X: 0, Y: 3 * ar.Q16_ONE / 2, Z: 0 };
+    let hit = ar.HitTest(s, origin, down);
+    Assert(hit.Hit);
+    AssertEq(hit.PlaneId, "p_a");
+    AssertEq(hit.DistanceQ16, ar.Q16_ONE / 2);
+    AssertEq(hit.Point.Y, ar.Q16_ONE);
+    // Outside finite bounds of p_a but inside p_b.
+    let sideOrigin = new ar.Vec3Q16 { X: 2 * ar.Q16_ONE, Y: 3 * ar.Q16_ONE / 2, Z: 0 };
+    let sideHit = ar.HitTest(s, sideOrigin, down);
+    Assert(sideHit.Hit);
+    AssertEq(sideHit.PlaneId, "p_b");
+    AssertEq(sideHit.DistanceQ16, 5 * ar.Q16_ONE / 2);
+    // Beyond both finite bounds.
+    let missOrigin = new ar.Vec3Q16 { X: 10 * ar.Q16_ONE, Y: 3 * ar.Q16_ONE / 2, Z: 0 };
+    let miss = ar.HitTest(s, missOrigin, down);
+    Assert(!miss.Hit);
+    AssertEq(miss.Error, "");
+    let bad = ar.HitTest(s, origin, ar.EmptyVec3());
+    Assert(!bad.Hit);
+    AssertEq(bad.Error, "degenerate_ray_direction");
+}
+
+@Test
+fn HitTestTieBreakAndParallelRejection() {
+    let s = RunningSession(AllCaps());
+    let p2 = HorizontalPlane("p2", 0, 4 * ar.Q16_ONE, 4 * ar.Q16_ONE, 1000);
+    let p1 = HorizontalPlane("p1", 0, 4 * ar.Q16_ONE, 4 * ar.Q16_ONE, 1000);
+    Assert(ar.AddPlane(s, p2));
+    Assert(ar.AddPlane(s, p1));
+    let origin = new ar.Vec3Q16 { X: 0, Y: ar.Q16_ONE, Z: 0 };
+    let down = new ar.Vec3Q16 { X: 0, Y: -ar.Q16_ONE, Z: 0 };
+    let hit = ar.HitTest(s, origin, down);
+    Assert(hit.Hit);
+    AssertEq(hit.PlaneId, "p1");
+    AssertEq(hit.DistanceQ16, ar.Q16_ONE);
+    // Parallel ray has no intersection.
+    let parallel = new ar.Vec3Q16 { X: ar.Q16_ONE, Y: 0, Z: 0 };
+    Assert(!ar.HitTest(s, origin, parallel).Hit);
+    // Ray pointing away from the plane has no intersection.
+    let up = new ar.Vec3Q16 { X: 0, Y: ar.Q16_ONE, Z: 0 };
+    Assert(!ar.HitTest(s, origin, up).Hit);
+}
+
+@Test
+fn StereoEyeViewsSymmetry() {
+    let s = RunningSession(AllCaps());
+    let pose = TestPose();
+    Assert(ar.SetPose(s, pose));
+    let views = ar.EyeViews(s, 2 * ar.Q16_ONE, 1920, 1080);
+    AssertEq(views.Len(), 3);
+    let left = views.Get(0);
+    let center = views.Get(1);
+    let right = views.Get(2);
+    AssertEq(left.Eye, ar.EYE_LEFT);
+    AssertEq(center.Eye, ar.EYE_CENTER);
+    AssertEq(right.Eye, ar.EYE_RIGHT);
+    AssertEq(left.Pose.Position.X + right.Pose.Position.X, 2 * center.Pose.Position.X);
+    AssertEq(left.Pose.Position.Y + right.Pose.Position.Y, 2 * center.Pose.Position.Y);
+    AssertEq(left.Pose.Position.Z + right.Pose.Position.Z, 2 * center.Pose.Position.Z);
+    Assert(left.Pose.Position.X < center.Pose.Position.X);
+    Assert(center.Pose.Position.X < right.Pose.Position.X);
+    AssertEq(left.FovQ16, center.FovQ16);
+    AssertEq(right.NearQ16, center.NearQ16);
+    AssertEq(right.FarQ16, center.FarQ16);
+    AssertEq(left.Width, 1920);
+    AssertEq(left.Height, 1080);
+    Assert(views.Get(0).AspectQ16 > ar.Q16_ONE);
+    Assert(ar.EyeViews(s, -1, 1920, 1080).Len() == 0);
+    AssertEq(ar.LastError(s), "invalid_stereo_params");
+}
+
+@Test
+fn ControllerOrderingButtonsAndAnchors() {
+    let s = RunningSession(AllCaps());
+    let c2 = new ar.ControllerState { Id: "c2", Pose: ar.IdentityPose(),
+        Trigger: false, Squeeze: false, Grip: true, Select: false, Buttons: 5 };
+    let c1 = new ar.ControllerState { Id: "c1", Pose: TestPose(),
+        Trigger: true, Squeeze: true, Grip: false, Select: true, Buttons: 10 };
+    Assert(ar.SetController(s, c2));
+    Assert(ar.SetController(s, c1));
+    AssertEq(ar.ControllerCount(s), 2);
+    AssertEq(ar.ControllerAt(s, 0).Id, "c1");
+    AssertEq(ar.ControllerAt(s, 1).Id, "c2");
+    Assert(ar.ControllerAt(s, 0).Trigger);
+    Assert(ar.ControllerAt(s, 0).Squeeze);
+    Assert(ar.ControllerAt(s, 0).Select);
+    Assert(ar.HasButton(ar.ControllerAt(s, 0).Buttons, 2));
+    Assert(ar.HasButton(ar.ControllerAt(s, 0).Buttons, 8));
+    Assert(!ar.HasButton(ar.ControllerAt(s, 0).Buttons, 1));
+    Assert(!ar.HasButton(10, 256));
+    AssertEq(ar.ControllerAt(s, 99).Id, "");
+    Assert(ar.AddAnchor(s, "a2", ar.IdentityPose(), "second"));
+    Assert(ar.AddAnchor(s, "a1", TestPose(), "first"));
+    AssertEq(ar.AnchorAt(s, 0).Id, "a1");
+    AssertEq(ar.AnchorAt(s, 0).Label, "first");
+    Assert(ar.UpdateAnchor(s, "a1", ar.IdentityPose(), ar.TRACKING_LOST));
+    AssertEq(ar.FindAnchor(s, "a1").TrackingState, ar.TRACKING_LOST);
+    Assert(ar.RemoveAnchor(s, "a1"));
+    AssertEq(ar.AnchorCount(s), 1);
+    Assert(!ar.SetPose(s, new ar.PoseQ16 { Position: ar.EmptyVec3(),
+        Rotation: new ar.QuatQ16 { X: 0, Y: 0, Z: 0, W: 0 } }));
+    AssertEq(ar.LastError(s), "invalid_pose_q16");
+}
+
+@Test
+fn SnapshotRestoreRoundTripAndRejection() {
+    let s = RunningSession(AllCaps());
+    Assert(ar.SetTrackingConfidence(s, 40000));
+    Assert(ar.Step(s, 7));
+    Assert(ar.SetPose(s, TestPose()));
+    Assert(ar.AddPlane(s, HorizontalPlane("p1", 0, ar.Q16_ONE, ar.Q16_ONE, 500)));
+    Assert(ar.AddAnchor(s, "a1", ar.IdentityPose(), "desk"));
+    Assert(ar.AddAnchor(s, "a2", TestPose(), "wall"));
+    let snap = ar.Snapshot(s);
+    let hash = ar.FrameHash(s);
+    let restored = ar.NewSession();
+    Assert(ar.Restore(restored, snap));
+    AssertEq(ar.Snapshot(restored), snap);
+    AssertEq(ar.FrameHash(restored), hash);
+    AssertEq(restored.State, ar.SESSION_RUNNING);
+    AssertEq(restored.Tick, s.Tick);
+    AssertEq(restored.PlaneCount(), 1);
+    AssertEq(restored.AnchorCount(), 2);
+    Assert(!ar.Restore(restored, r#"{bad json"#));
+    AssertEq(ar.LastError(restored), "invalid_json:expected_key");
+    AssertEq(restored.Tick, s.Tick);
+    AssertEq(restored.State, ar.SESSION_RUNNING);
+}

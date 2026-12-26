@@ -1,0 +1,163 @@
+import "../src/Lib.wang" as ar;
+import "../src/PlatformBridge.wang" as pb;
+@Version("1")
+
+fn AllCaps() -> ar.FeatureCaps {
+    return new ar.FeatureCaps {
+        planeDetection: true, hitTest: true, anchors: true,
+        handTracking: true, controllers: true, stereo: true,
+        passthrough: true, depth: true
+    };
+}
+
+fn RunningSession(caps: ar.FeatureCaps) -> ar.Session {
+    let s = ar.NewSession();
+    Assert(ar.StartWithCaps(s, caps));
+    Assert(ar.Step(s, ar.START_TICKS));
+    return s;
+}
+
+fn Plane(id: string) -> ar.PlaneQ16 {
+    return new ar.PlaneQ16 { Id: id, Kind: ar.PLANE_HORIZONTAL,
+        Center: new ar.Vec3Q16 { X: 0, Y: 0, Z: 0 },
+        Normal: new ar.Vec3Q16 { X: 0, Y: ar.Q16_ONE, Z: 0 },
+        Extent: new ar.Vec3Q16 { X: ar.Q16_ONE, Y: 0, Z: ar.Q16_ONE },
+        ConfidenceQ16: ar.Q16_ONE, ExpiresAtTick: 1000 };
+}
+
+fn Controller(id: string) -> ar.ControllerState {
+    return new ar.ControllerState { Id: id, Pose: ar.IdentityPose(),
+        Trigger: true, Squeeze: false, Grip: true, Select: false, Buttons: 5 };
+}
+
+@Test
+fn CapsJsonRoundTripAndStrictValidation() {
+    let caps = AllCaps();
+    let text = pb.CapsToJson(caps);
+    AssertEq(pb.CheckCapsJson(text), "");
+    let decoded = pb.CapsFromJson(text);
+    Assert(decoded.planeDetection && decoded.hitTest && decoded.anchors);
+    Assert(decoded.handTracking && decoded.controllers && decoded.stereo);
+    Assert(decoded.passthrough && decoded.depth);
+    AssertEq(pb.CapsFromJson(r#"{}"#).planeDetection, false);
+    AssertEq(pb.CapsFromJson(r#"{}"#).depth, false);
+    Assert(pb.CheckCapsJson(r#"{}"#) != "");
+    let dup = text.Replace("}", r#","planeDetection":true}"#);
+    Assert(pb.CheckCapsJson(dup) != "");
+    let unknown = text.Replace(r#""depth":true"#, r#""extra":true"#);
+    Assert(pb.CheckCapsJson(unknown) != "");
+    let floatValue = text.Replace(r#""depth":true"#, r#""depth":1.5"#);
+    Assert(pb.CheckCapsJson(floatValue) != "");
+    AssertEq(pb.CapsFromJson(floatValue).depth, false);
+}
+
+@Test
+fn EnvelopeValidRoundTrip() {
+    let s = RunningSession(AllCaps());
+    Assert(ar.SetTrackingConfidence(s, 50000));
+    Assert(ar.Step(s, 5));
+    Assert(ar.SetPose(s, new ar.PoseQ16 {
+        Position: new ar.Vec3Q16 { X: ar.Q16_ONE, Y: 0, Z: -ar.Q16_ONE },
+        Rotation: new ar.QuatQ16 { X: 0, Y: 0, Z: 0, W: ar.Q16_ONE } }));
+    Assert(ar.AddPlane(s, Plane("p1")));
+    Assert(ar.AddAnchor(s, "a1", ar.IdentityPose(), "desk"));
+    Assert(ar.SetController(s, Controller("c1")));
+    let text = pb.EncodeFrame(s);
+    AssertEq(pb.CheckEnvelope(text), "");
+    let target = RunningSession(AllCaps());
+    Assert(pb.DecodeFrame(text, target));
+    AssertEq(pb.EncodeFrame(target), text);
+    AssertEq(target.Tick, s.Tick);
+    AssertEq(target.TrackingConfidenceQ16, s.TrackingConfidenceQ16);
+    AssertEq(ar.PlaneCount(target), 1);
+    AssertEq(ar.AnchorCount(target), 1);
+    AssertEq(ar.ControllerCount(target), 1);
+    AssertEq(ar.PlaneAt(target, 0).Id, "p1");
+    AssertEq(ar.AnchorAt(target, 0).Label, "desk");
+    AssertEq(ar.ControllerAt(target, 0).Buttons, 5);
+}
+
+@Test
+fn EnvelopeStrictRejection() {
+    let s = RunningSession(AllCaps());
+    Assert(ar.AddPlane(s, Plane("p1")));
+    let text = pb.EncodeFrame(s);
+    Assert(pb.CheckEnvelope(r#"{"format":"arxr/1""#) != "");
+    AssertEq(pb.CheckEnvelope(text.Replace(r#""format":"arxr/1""#,
+        r#""format":"other/1""#)), "unsupported_format");
+    AssertEq(pb.CheckEnvelope(text.Replace(r#""tick":"#,
+        r#""tick":10,"tick":"#)), "duplicate_field:tick");
+    Assert(pb.CheckEnvelope(text.Replace(r#""tick":"#,
+        r#""junk":1,"tick":"#)) != "");
+    Assert(pb.CheckEnvelope(text.Replace(r#""tick":30"#,
+        r#""tick":30.5"#)) != "");
+    var big = "";
+    var i: int32 = 0;
+    while (i < 80) {
+        big = big + text;
+        i += 1;
+    }
+    Assert(pb.CheckEnvelope(big) != "");
+    let badNormal = text.Replace(r#""normal":[0,65536,0]"#,
+        r#""normal":[0,0,0]"#);
+    AssertEq(pb.CheckEnvelope(badNormal), "invalid_plane_semantics");
+}
+
+@Test
+fn DecodeFrameCapsGateAndStaleTick() {
+    let host = RunningSession(AllCaps());
+    Assert(ar.AddPlane(host, Plane("p1")));
+    Assert(ar.AddAnchor(host, "a1", ar.IdentityPose(), "desk"));
+    let text = pb.EncodeFrame(host);
+    let limited = RunningSession(ar.DefaultCaps());
+    let before = limited.Tick;
+    Assert(!pb.DecodeFrame(text, limited));
+    AssertEq(ar.LastError(limited), "platform: feature planeDetection not available");
+    AssertEq(limited.Tick, before);
+    AssertEq(ar.PlaneCount(limited), 0);
+    let noAnchors = new ar.FeatureCaps {
+        planeDetection: true, hitTest: true, anchors: false,
+        handTracking: false, controllers: false, stereo: false,
+        passthrough: false, depth: false
+    };
+    let anchorOnly = RunningSession(noAnchors);
+    Assert(!pb.DecodeFrame(text, anchorOnly));
+    AssertEq(ar.LastError(anchorOnly), "platform: feature anchors not available");
+    let staleHost = RunningSession(AllCaps());
+    Assert(ar.Step(staleHost, 10));
+    let old = pb.EncodeFrame(host);
+    Assert(!pb.DecodeFrame(old, staleHost));
+    AssertEq(ar.LastError(staleHost), "stale_frame_tick");
+    AssertEq(staleHost.Tick, 40);
+}
+
+@Test
+fn DecodeFrameNoPartialStateOnInvalid() {
+    let s = RunningSession(AllCaps());
+    let valid = pb.EncodeFrame(s);
+    let invalid = valid.Replace(r#""tick":30"#, r#""tick":30.5"#);
+    Assert(pb.CheckEnvelope(invalid) != "");
+    Assert(!pb.DecodeFrame(invalid, s));
+    Assert(pb.CheckEnvelope(valid) == "");
+    AssertEq(s.Tick, 30);
+    let idle = ar.NewSession();
+    Assert(!pb.DecodeFrame(valid, idle));
+    AssertEq(ar.LastError(idle), "invalid_state: expected running");
+    AssertEq(idle.State, ar.SESSION_IDLE);
+}
+
+@Test
+fn EnvelopeRejectsSnapshotAndUnsortedIds() {
+    let s = RunningSession(AllCaps());
+    Assert(ar.AddPlane(s, Plane("p1")));
+    Assert(ar.AddPlane(s, Plane("p2")));
+    let envelope = pb.EncodeFrame(s);
+    AssertEq(pb.CheckEnvelope(envelope), "");
+    AssertEq(pb.CheckEnvelope(ar.Snapshot(s)), "unsupported_format");
+    let swapped = envelope.Replace(r#""id":"p1""#, r#""id":"zz""#)
+        .Replace(r#""id":"p2""#, r#""id":"aa""#);
+    AssertEq(pb.CheckEnvelope(swapped), "ids_not_strictly_ordered");
+    Assert(!pb.DecodeFrame(swapped, s));
+    AssertEq(ar.LastError(s), "ids_not_strictly_ordered");
+    AssertEq(ar.PlaneCount(s), 2);
+}

@@ -1,0 +1,1168 @@
+// BlackEngine-DialogueManager — optional deterministic dialogue presentation and story branching.
+// Dependency-free pure Wang: JSON parser/encoder, script validation, typewriter state machine,
+// conditional choices, flags/vars/seen tracking, localization aliases, events, commands and snapshots.
+@Version("1")
+
+pub let STATE_IDLE: int64 = 0;
+pub let STATE_TYPING: int64 = 1;
+pub let STATE_WAIT: int64 = 2;
+pub let STATE_CHOICE: int64 = 3;
+pub let STATE_ENDED: int64 = 4;
+
+pub let FORMAT_ID: string = "blackengine.dialogue/1";
+pub let EVENT_LINE_START: string = "line_start";
+pub let EVENT_TYPING_COMPLETE: string = "typing_complete";
+pub let EVENT_CHOICE: string = "choice";
+pub let EVENT_ACTION: string = "action";
+pub let EVENT_END: string = "end";
+pub let MAX_CHOICES: int64 = 8;
+
+class JVal {
+    Kind: string;
+    Str: string;
+    Num: float64;
+    Bool: bool;
+    Arr: List<JVal>;
+    Obj: Map<string, JVal>;
+}
+
+class JsonReader {
+    Data: byte[];
+    Pos: int32;
+    Err: string;
+    Depth: int32;
+
+    fn Skip() {
+        let n: int32 = self.Data.Len();
+        while (self.Pos < n) {
+            let c: int64 = self.Data.Get(self.Pos);
+            if (c == 32 || c == 9 || c == 10 || c == 13) { self.Pos += 1; }
+            else { break; }
+        }
+    }
+
+    fn Peek() -> int64 {
+        if (self.Pos >= self.Data.Len()) { return -1; }
+        return self.Data.Get(self.Pos);
+    }
+
+    fn Parse() -> JVal {
+        self.Skip();
+        let root: JVal = self.ReadValue();
+        self.Skip();
+        if (self.Err == "" && self.Pos < self.Data.Len()) { self.Err = "trailing_json"; }
+        return root;
+    }
+
+    fn ReadValue() -> JVal {
+        let empty = new JVal { Kind: "null", Str: "", Num: 0.0, Bool: false, Arr: List.New(), Obj: Map.New() };
+        if (self.Err != "") { return empty; }
+        self.Depth += 1;
+        if (self.Depth > 32) { self.Err = "json_depth"; self.Depth -= 1; return empty; }
+        let c: int64 = self.Peek();
+        var out = empty;
+        if (c == 123) { out = self.ReadObject(); }
+        else if (c == 91) { out = self.ReadArray(); }
+        else if (c == 34) {
+            out.Kind = "string";
+            out.Str = self.ReadString();
+        }
+        else if (c == 116) { out = self.ReadLiteral("true", "bool", true); }
+        else if (c == 102) { out = self.ReadLiteral("false", "bool", false); }
+        else if (c == 110) { out = self.ReadLiteral("null", "null", false); }
+        else if (c == 45 || (c >= 48 && c <= 57)) { out = self.ReadNumber(); }
+        else { self.Err = "bad_json_value"; }
+        self.Depth -= 1;
+        return out;
+    }
+
+    fn ReadLiteral(word: string, kind: string, flag: bool) -> JVal {
+        let n: int32 = word.Len();
+        if (self.Pos + n > self.Data.Len()) { self.Err = "bad_json_literal"; }
+        else {
+            let got: string = self.Data.Slice(self.Pos, self.Pos + n).AsString();
+            if (got != word) { self.Err = "bad_json_literal"; }
+            else { self.Pos += n; }
+        }
+        return new JVal { Kind: kind, Str: "", Num: 0.0, Bool: flag, Arr: List.New(), Obj: Map.New() };
+    }
+
+    fn Hex4() -> int64 {
+        if (self.Pos + 4 > self.Data.Len()) { self.Err = "bad_unicode_escape"; return 0; }
+        var v: int64 = 0;
+        var i: int32 = 0;
+        while (i < 4) {
+            let c: int64 = self.Data.Get(self.Pos + i);
+            var d: int64 = 0;
+            if (c >= 48 && c <= 57) { d = c - 48; }
+            else if (c >= 65 && c <= 70) { d = c - 55; }
+            else if (c >= 97 && c <= 102) { d = c - 87; }
+            else { self.Err = "bad_unicode_escape"; return 0; }
+            v = v * 16 + d;
+            i += 1;
+        }
+        self.Pos += 4;
+        return v;
+    }
+
+    fn Utf8Char(cp: int64) -> string {
+        let b = Bytes.New(4);
+        if (cp < 0x80) {
+            b.Set(0, cp as int32);
+            return b.Slice(0, 1).AsString();
+        }
+        if (cp < 0x800) {
+            b.Set(0, (0xc0 + cp / 64) as int32);
+            b.Set(1, (0x80 + cp % 64) as int32);
+            return b.Slice(0, 2).AsString();
+        }
+        if (cp < 0x10000) {
+            b.Set(0, (0xe0 + cp / 4096) as int32);
+            b.Set(1, (0x80 + (cp / 64) % 64) as int32);
+            b.Set(2, (0x80 + cp % 64) as int32);
+            return b.Slice(0, 3).AsString();
+        }
+        b.Set(0, (0xf0 + cp / 262144) as int32);
+        b.Set(1, (0x80 + (cp / 4096) % 64) as int32);
+        b.Set(2, (0x80 + (cp / 64) % 64) as int32);
+        b.Set(3, (0x80 + cp % 64) as int32);
+        return b.Slice(0, 4).AsString();
+    }
+
+    fn ReadString() -> string {
+        self.Pos += 1; // opening quote
+        let n: int32 = self.Data.Len();
+        var out: string = "";
+        var seg: int32 = self.Pos;
+        while (self.Pos < n) {
+            let c: int64 = self.Data.Get(self.Pos);
+            if (c == 34) {
+                out += self.Data.Slice(seg, self.Pos).AsString();
+                self.Pos += 1;
+                return out;
+            }
+            if (c == 92) {
+                out += self.Data.Slice(seg, self.Pos).AsString();
+                self.Pos += 1;
+                if (self.Pos >= n) { self.Err = "unterminated_escape"; return out; }
+                let e: int64 = self.Data.Get(self.Pos);
+                self.Pos += 1;
+                if (e == 34) { out += "\""; }
+                else if (e == 92) { out += "\\"; }
+                else if (e == 47) { out += "/"; }
+                else if (e == 98) { out += "\u{0008}"; }
+                else if (e == 102) { out += "\u{000c}"; }
+                else if (e == 110) { out += "\n"; }
+                else if (e == 114) { out += "\r"; }
+                else if (e == 116) { out += "\t"; }
+                else if (e == 117) {
+                    let cp: int64 = self.Hex4();
+                    if (self.Err == "") { out += self.Utf8Char(cp); }
+                }
+                else { self.Err = "bad_escape"; return out; }
+                seg = self.Pos;
+                continue;
+            }
+            if (c < 32) { self.Err = "control_in_string"; return out; }
+            self.Pos += 1;
+        }
+        self.Err = "unterminated_string";
+        return out;
+    }
+
+    fn ReadNumber() -> JVal {
+        let start: int32 = self.Pos;
+        let n: int32 = self.Data.Len();
+        if (self.Peek() == 45) { self.Pos += 1; }
+        var digits: int32 = 0;
+        while (self.Pos < n && self.Data.Get(self.Pos) >= 48 && self.Data.Get(self.Pos) <= 57) {
+            self.Pos += 1;
+            digits += 1;
+        }
+        if (digits == 0) { self.Err = "bad_json_number"; }
+        if (self.Err == "" && self.Pos < n && self.Data.Get(self.Pos) == 46) {
+            self.Pos += 1;
+            var frac: int32 = 0;
+            while (self.Pos < n && self.Data.Get(self.Pos) >= 48 && self.Data.Get(self.Pos) <= 57) {
+                self.Pos += 1;
+                frac += 1;
+            }
+            if (frac == 0) { self.Err = "bad_json_number"; }
+        }
+        if (self.Err == "" && self.Pos < n && (self.Data.Get(self.Pos) == 101 || self.Data.Get(self.Pos) == 69)) {
+            self.Pos += 1;
+            if (self.Pos < n && (self.Data.Get(self.Pos) == 43 || self.Data.Get(self.Pos) == 45)) { self.Pos += 1; }
+            var exp: int32 = 0;
+            while (self.Pos < n && self.Data.Get(self.Pos) >= 48 && self.Data.Get(self.Pos) <= 57) {
+                self.Pos += 1;
+                exp += 1;
+            }
+            if (exp == 0) { self.Err = "bad_json_number"; }
+        }
+        var num: float64 = 0.0;
+        if (self.Err == "") {
+            let raw: string = self.Data.Slice(start, self.Pos).AsString();
+            num = raw.ToF64();
+        }
+        return new JVal { Kind: "number", Str: "", Num: num, Bool: false, Arr: List.New(), Obj: Map.New() };
+    }
+
+    fn ReadArray() -> JVal {
+        let out = new JVal { Kind: "array", Str: "", Num: 0.0, Bool: false, Arr: List.New(), Obj: Map.New() };
+        let arr = out.Arr;
+        self.Pos += 1;
+        self.Skip();
+        if (self.Peek() == 93) { self.Pos += 1; return out; }
+        while (self.Err == "") {
+            let item: JVal = self.ReadValue();
+            if (self.Err != "") { return out; }
+            arr.Push(item);
+            self.Skip();
+            let c: int64 = self.Peek();
+            if (c == 44) { self.Pos += 1; self.Skip(); continue; }
+            if (c == 93) { self.Pos += 1; return out; }
+            self.Err = "bad_array_end";
+            return out;
+        }
+        return out;
+    }
+
+    fn ReadObject() -> JVal {
+        let out = new JVal { Kind: "object", Str: "", Num: 0.0, Bool: false, Arr: List.New(), Obj: Map.New() };
+        let obj = out.Obj;
+        self.Pos += 1;
+        self.Skip();
+        if (self.Peek() == 125) { self.Pos += 1; return out; }
+        while (self.Err == "") {
+            self.Skip();
+            if (self.Peek() != 34) { self.Err = "expected_object_key"; return out; }
+            let key: string = self.ReadString();
+            if (self.Err != "") { return out; }
+            self.Skip();
+            if (self.Peek() != 58) { self.Err = "expected_colon"; return out; }
+            self.Pos += 1;
+            let item: JVal = self.ReadValue();
+            if (self.Err != "") { return out; }
+            obj.Set(key, item);
+            self.Skip();
+            let c: int64 = self.Peek();
+            if (c == 44) { self.Pos += 1; self.Skip(); continue; }
+            if (c == 125) { self.Pos += 1; return out; }
+            self.Err = "bad_object_end";
+            return out;
+        }
+        return out;
+    }
+}
+
+fn ReadJson(text: string) -> JVal {
+    let r = new JsonReader { Data: text.AsBytes(), Pos: 0, Err: "", Depth: 0 };
+    let root: JVal = r.Parse();
+    if (r.Err != "") {
+        root.Kind = "invalid";
+        root.Str = r.Err;
+    }
+    return root;
+}
+
+fn NullJVal() -> JVal {
+    return new JVal { Kind: "null", Str: "", Num: 0.0, Bool: false, Arr: List.New(), Obj: Map.New() };
+}
+
+fn Field(o: JVal, key: string) -> JVal {
+    if (o.Kind != "object") { return NullJVal(); }
+    let f = o.Obj.GetOr(key, NullJVal());
+    return new JVal { Kind: f.Kind, Str: f.Str, Num: f.Num, Bool: f.Bool, Arr: List.New(), Obj: Map.New() };
+}
+
+fn ValStr(f: JVal) -> string {
+    if (f.Kind == "string") { return f.Str; }
+    if (f.Kind == "number") { return ToString(f.Num); }
+    if (f.Kind == "bool") { return ToString(f.Bool); }
+    return "";
+}
+
+fn StrField(o: JVal, key: string) -> string {
+    return ValStr(Field(o, key));
+}
+
+fn EscapeJson(s: string) -> string {
+    let b: byte[] = s.AsBytes();
+    let n: int32 = b.Len();
+    var out: string = "\"";
+    var seg: int32 = 0;
+    var i: int32 = 0;
+    while (i < n) {
+        let c: int64 = b.Get(i);
+        var esc: string = "";
+        if (c == 34) { esc = "\\\""; }
+        else if (c == 92) { esc = "\\\\"; }
+        else if (c == 10) { esc = "\\n"; }
+        else if (c == 13) { esc = "\\r"; }
+        else if (c == 9) { esc = "\\t"; }
+        else if (c == 8) { esc = "\\u0008"; }
+        else if (c == 12) { esc = "\\u000c"; }
+        else if (c < 32) {
+            let hex: string = "0123456789abcdef";
+            esc = "\\u00" + hex.Substr((c / 16) as int32, 1) + hex.Substr((c % 16) as int32, 1);
+        }
+        if (esc != "") {
+            out += b.Slice(seg, i).AsString() + esc;
+            seg = i + 1;
+        }
+        i += 1;
+    }
+    out += b.Slice(seg, n).AsString() + "\"";
+    return out;
+}
+
+fn SortedBoolKeys(m: Map<string, bool>) -> [string] {
+    let raw: [string] = m.Keys();
+    return SortKeys(raw);
+}
+
+fn SortedStrKeys(m: Map<string, string>) -> [string] {
+    let raw: [string] = m.Keys();
+    return SortKeys(raw);
+}
+
+fn SortKeys(raw: [string]) -> [string] {
+    let out: [string] = [];
+    var i: int32 = 0;
+    while (i < raw.Len()) {
+        let key: string = raw.Get(i);
+        var pos: int32 = 0;
+        while (pos < out.Len() && !(out.Get(pos) > key)) { pos += 1; }
+        out.Insert(pos, key);
+        i += 1;
+    }
+    return out;
+}
+
+pub class DialogueChoice {
+    Text: string;
+    Next: string;
+    Condition: string;
+    Record: string;
+    Action: string;
+}
+
+pub class DialogueLine {
+    Id: string;
+    Speaker: string;
+    Text: string;
+    Portrait: string;
+    Emotion: string;
+    Voice: string;
+    Next: string;
+    Speed: float64;
+    Choices: List<DialogueChoice>;
+}
+
+pub class Script {
+    Format: string;
+    Id: string;
+    Start: string;
+    Lines: List<DialogueLine>;
+    Vars: Map<string, string>;
+    Ok: bool;
+    Error: string;
+
+    fn FindLine(id: string) -> int32 {
+        var i: int32 = 0;
+        while (i < self.Lines.Len()) {
+            if (self.Lines.Get(i).Id == id) { return i; }
+            i += 1;
+        }
+        return -1;
+    }
+
+    fn Verify() -> string {
+        if (self.Format != FORMAT_ID) { return "bad_format"; }
+        if (self.Id == "") { return "empty_script_id"; }
+        if (self.Start == "") { return "empty_start"; }
+        if (self.Lines.Len() == 0) { return "empty_lines"; }
+        var i: int32 = 0;
+        while (i < self.Lines.Len()) {
+            let line = self.Lines.Get(i);
+            if (line.Id == "") { return "empty_line_id"; }
+            var j: int32 = 0;
+            while (j < i) {
+                if (self.Lines.Get(j).Id == line.Id) { return "duplicate_line_id"; }
+                j += 1;
+            }
+            if (line.Text == "") { return "empty_line_text"; }
+            if (line.Speed < 0.0) { return "negative_speed"; }
+            if (line.Next != "" && self.FindLine(line.Next) < 0) { return "bad_next"; }
+            if (line.Choices.Len() > MAX_CHOICES) { return "too_many_choices"; }
+            var k: int32 = 0;
+            while (k < line.Choices.Len()) {
+                let c = line.Choices.Get(k);
+                if (c.Text == "") { return "empty_choice_text"; }
+                if (c.Next != "" && self.FindLine(c.Next) < 0) { return "bad_choice_next"; }
+                k += 1;
+            }
+            i += 1;
+        }
+        if (self.FindLine(self.Start) < 0) { return "unknown_start"; }
+        return "";
+    }
+}
+
+fn BlankLine() -> DialogueLine {
+    return new DialogueLine {
+        Id: "", Speaker: "", Text: "", Portrait: "", Emotion: "", Voice: "", Next: "",
+        Speed: 0.0, Choices: List.New()
+    };
+}
+
+fn BlankScript() -> Script {
+    return new Script {
+        Format: FORMAT_ID, Id: "", Start: "", Lines: List.New(), Vars: Map.New(), Ok: false, Error: ""
+    };
+}
+
+pub fn ParseScript(text: string) -> Script {
+    let s: Script = BlankScript();
+    let root: JVal = ReadJson(text);
+    if (root.Kind == "invalid") { s.Error = root.Str; return s; }
+    if (root.Kind != "object") { s.Error = "root_not_object"; return s; }
+    s.Format = StrField(root, "format");
+    s.Id = StrField(root, "id");
+    s.Start = StrField(root, "start");
+    let varsVal = root.Obj.GetOr("vars", NullJVal());
+    if (varsVal.Kind == "object") {
+        let keys: [string] = varsVal.Obj.Keys();
+        var vi: int32 = 0;
+        while (vi < keys.Len()) {
+            let k: string = keys.Get(vi);
+            let v = varsVal.Obj.Get(k);
+            if (v.Kind == "string") { s.Vars.Set(k, v.Str); }
+            else if (v.Kind == "number") { s.Vars.Set(k, ToString(v.Num)); }
+            else if (v.Kind == "bool") { s.Vars.Set(k, ToString(v.Bool)); }
+            vi += 1;
+        }
+    } else if (varsVal.Kind != "null") {
+        s.Error = "bad_vars";
+        return s;
+    }
+    let linesVal = root.Obj.GetOr("lines", NullJVal());
+    if (linesVal.Kind != "array") { s.Error = "missing_lines"; return s; }
+    var i: int32 = 0;
+    while (i < linesVal.Arr.Len()) {
+        let lv = linesVal.Arr.Get(i);
+        if (lv.Kind != "object") { s.Error = "bad_line"; return s; }
+        let line = BlankLine();
+        line.Id = StrField(lv, "id");
+        line.Speaker = StrField(lv, "speaker");
+        line.Text = StrField(lv, "text");
+        line.Portrait = StrField(lv, "portrait");
+        line.Emotion = StrField(lv, "emotion");
+        line.Voice = StrField(lv, "voice");
+        line.Next = StrField(lv, "next");
+        let sp = Field(lv, "speed");
+        if (sp.Kind == "number") { line.Speed = sp.Num; }
+        else if (sp.Kind == "string" && sp.Str != "") { line.Speed = sp.Str.ToF64(); }
+        let chVal = lv.Obj.GetOr("choices", NullJVal());
+        if (chVal.Kind == "array") {
+            var ci: int32 = 0;
+            while (ci < chVal.Arr.Len()) {
+                let cv = chVal.Arr.Get(ci);
+                if (cv.Kind != "object") { s.Error = "bad_choice"; return s; }
+                line.Choices.Push(new DialogueChoice {
+                    Text: StrField(cv, "text"), Next: StrField(cv, "next"),
+                    Condition: StrField(cv, "condition"), Record: StrField(cv, "record"),
+                    Action: StrField(cv, "action")
+                });
+                ci += 1;
+            }
+        } else if (chVal.Kind != "null") {
+            s.Error = "bad_choices";
+            return s;
+        }
+        s.Lines.Push(line);
+        i += 1;
+    }
+    s.Error = s.Verify();
+    s.Ok = s.Error == "";
+    return s;
+}
+
+pub fn Validate(text: string) -> string {
+    let s: Script = ParseScript(text);
+    return s.Error;
+}
+
+pub fn EncodeScript(s: Script) -> string {
+    var out: string = "\{\"format\":" + EscapeJson(s.Format) + ",\"id\":" + EscapeJson(s.Id) +
+        ",\"start\":" + EscapeJson(s.Start) + ",\"vars\":\{";
+    let keys: [string] = SortedStrKeys(s.Vars);
+    var vi: int32 = 0;
+    while (vi < keys.Len()) {
+        if (vi > 0) { out += ","; }
+        let k: string = keys.Get(vi);
+        out += EscapeJson(k) + ":" + EscapeJson(s.Vars.Get(k));
+        vi += 1;
+    }
+    out += "\},\"lines\":[";
+    var i: int32 = 0;
+    while (i < s.Lines.Len()) {
+        if (i > 0) { out += ","; }
+        let line = s.Lines.Get(i);
+        out += "\{\"id\":" + EscapeJson(line.Id) + ",\"speaker\":" + EscapeJson(line.Speaker) +
+            ",\"text\":" + EscapeJson(line.Text) + ",\"portrait\":" + EscapeJson(line.Portrait) +
+            ",\"emotion\":" + EscapeJson(line.Emotion) + ",\"voice\":" + EscapeJson(line.Voice) +
+            ",\"next\":" + EscapeJson(line.Next) + ",\"speed\":" + ToString(line.Speed) + ",\"choices\":[";
+        var ci: int32 = 0;
+        while (ci < line.Choices.Len()) {
+            if (ci > 0) { out += ","; }
+            let c = line.Choices.Get(ci);
+            out += "\{\"text\":" + EscapeJson(c.Text) + ",\"next\":" + EscapeJson(c.Next) +
+                ",\"condition\":" + EscapeJson(c.Condition) + ",\"record\":" + EscapeJson(c.Record) +
+                ",\"action\":" + EscapeJson(c.Action) + "\}";
+            ci += 1;
+        }
+        out += "]\}";
+        i += 1;
+    }
+    return out + "]\}";
+}
+
+pub class DialogueEvent {
+    Kind: string;
+    LineId: string;
+    Detail: string;
+}
+
+pub class Manager {
+    Script: Script;
+    State: int64;
+    CurrentIndex: int32;
+    VisibleChars: int32;
+    Revealed: float64;
+    Auto: bool;
+    AutoDelay: float64;
+    AutoTimer: float64;
+    CharsPerSec: float64;
+    Locale: string;
+    Vars: Map<string, string>;
+    Flags: Map<string, bool>;
+    Seen: Map<string, bool>;
+    Events: List<DialogueEvent>;
+    Commands: List<string>;
+    LastError: string;
+
+    fn SetAutoNow(enabled: bool) { self.Auto = enabled; }
+    fn SetAutoDelayNow(delay: float64) { if (delay >= 0.0) { self.AutoDelay = delay; } }
+    fn SetSpeedNow(cps: float64) { if (cps > 0.0) { self.CharsPerSec = cps; } }
+    fn SetLocaleNow(locale: string) { self.Locale = locale; }
+
+    fn Emit(kind: string, lineId: string, detail: string) {
+        self.Events.Push(new DialogueEvent { Kind: kind, LineId: lineId, Detail: detail });
+    }
+
+    fn BuildVars() {
+        let keys: [string] = self.Script.Vars.Keys();
+        var i: int32 = 0;
+        while (i < keys.Len()) {
+            let k: string = keys.Get(i);
+            self.Vars.Set(k, self.Script.Vars.Get(k));
+            i += 1;
+        }
+    }
+
+    fn LoadNow(sc: Script) -> bool {
+        if (!sc.Ok || sc.Error != "") { self.LastError = sc.Error; return false; }
+        let copy = BlankScript();
+        copy.Format = sc.Format;
+        copy.Id = sc.Id;
+        copy.Start = sc.Start;
+        copy.Ok = sc.Ok;
+        copy.Error = sc.Error;
+        var i: int32 = 0;
+        while (i < sc.Lines.Len()) {
+            let src = sc.Lines.Get(i);
+            let dst = BlankLine();
+            dst.Id = src.Id; dst.Speaker = src.Speaker; dst.Text = src.Text;
+            dst.Portrait = src.Portrait; dst.Emotion = src.Emotion; dst.Voice = src.Voice;
+            dst.Next = src.Next; dst.Speed = src.Speed;
+            var ci: int32 = 0;
+            while (ci < src.Choices.Len()) {
+                let c = src.Choices.Get(ci);
+                dst.Choices.Push(new DialogueChoice {
+                    Text: c.Text, Next: c.Next, Condition: c.Condition, Record: c.Record, Action: c.Action
+                });
+                ci += 1;
+            }
+            copy.Lines.Push(dst);
+            i += 1;
+        }
+        let vk: [string] = SortedStrKeys(sc.Vars);
+        i = 0;
+        while (i < vk.Len()) {
+            let k: string = vk.Get(i);
+            copy.Vars.Set(k, sc.Vars.Get(k));
+            i += 1;
+        }
+        self.Script = copy;
+        self.State = STATE_IDLE;
+        self.CurrentIndex = -1;
+        self.VisibleChars = 0;
+        self.Revealed = 0.0;
+        self.AutoTimer = 0.0;
+        self.Vars = Map.New();
+        self.Flags = Map.New();
+        self.Seen = Map.New();
+        self.Events.Clear();
+        self.Commands.Clear();
+        self.LastError = "";
+        self.BuildVars();
+        return self.StartAt(sc.Start);
+    }
+
+    fn StartAt(startId: string) -> bool {
+        var id: string = startId;
+        if (id == "") { id = self.Script.Start; }
+        let idx: int32 = self.Script.FindLine(id);
+        if (idx < 0) { self.LastError = "unknown_line"; return false; }
+        self.LastError = "";
+        self.EnterLine(idx);
+        return true;
+    }
+
+    fn EnterLine(idx: int32) {
+        if (idx < 0 || idx >= self.Script.Lines.Len()) {
+            self.Finish();
+            return;
+        }
+        let line = self.Script.Lines.Get(idx);
+        self.CurrentIndex = idx;
+        self.Revealed = 0.0;
+        self.VisibleChars = 0;
+        self.AutoTimer = 0.0;
+        self.State = STATE_TYPING;
+        self.Seen.Set(line.Id, true);
+        self.Emit(EVENT_LINE_START, line.Id, self.SpeakerAlias(line.Speaker));
+        self.SettleTyping();
+    }
+
+    fn SettleTyping() {
+        let line: DialogueLine = self.CurrentLineCopy();
+        let total: int32 = line.Text.Len();
+        if (self.Revealed >= total as float64) {
+            self.VisibleChars = total;
+            self.Revealed = total as float64;
+            self.Emit(EVENT_TYPING_COMPLETE, line.Id, self.VisibleTextCopy());
+            if (self.VisibleChoiceList().Len() > 0) { self.State = STATE_CHOICE; }
+            else { self.State = STATE_WAIT; }
+            self.AutoTimer = 0.0;
+        } else {
+            let shown: int32 = self.Revealed as int32;
+            if (shown > total) { self.VisibleChars = total; }
+            else { self.VisibleChars = shown; }
+            self.State = STATE_TYPING;
+        }
+    }
+
+    fn Finish() {
+        self.State = STATE_ENDED;
+        self.CurrentIndex = -1;
+        self.AutoTimer = 0.0;
+        self.Emit(EVENT_END, "", "");
+    }
+
+    fn VisibleTextCopy() -> string {
+        let line: DialogueLine = self.CurrentLineCopy();
+        var n: int32 = self.VisibleChars;
+        if (n < 0) { n = 0; }
+        if (n > line.Text.Len()) { n = line.Text.Len(); }
+        return line.Text.Substr(0, n);
+    }
+
+    fn CurrentLineCopy() -> DialogueLine {
+        if (self.CurrentIndex < 0 || self.CurrentIndex >= self.Script.Lines.Len()) { return BlankLine(); }
+        let src = self.Script.Lines.Get(self.CurrentIndex);
+        let copy = BlankLine();
+        copy.Id = src.Id;
+        copy.Speaker = src.Speaker;
+        copy.Text = src.Text;
+        copy.Portrait = src.Portrait;
+        copy.Emotion = src.Emotion;
+        copy.Voice = src.Voice;
+        copy.Next = src.Next;
+        copy.Speed = src.Speed;
+        var i: int32 = 0;
+        while (i < src.Choices.Len()) {
+            let c = src.Choices.Get(i);
+            copy.Choices.Push(new DialogueChoice {
+                Text: c.Text, Next: c.Next, Condition: c.Condition, Record: c.Record, Action: c.Action
+            });
+            i += 1;
+        }
+        return copy;
+    }
+
+    fn VisibleChoiceList() -> List<DialogueChoice> {
+        let out: List<DialogueChoice> = List.New();
+        let line: DialogueLine = self.CurrentLineCopy();
+        var i: int32 = 0;
+        while (i < line.Choices.Len()) {
+            let c = line.Choices.Get(i);
+            if (self.TestCondition(c.Condition)) {
+                out.Push(new DialogueChoice {
+                    Text: c.Text, Next: c.Next, Condition: c.Condition, Record: c.Record, Action: c.Action
+                });
+            }
+            i += 1;
+        }
+        return out;
+    }
+
+    fn SetVarValue(key: string, value: string) {
+        if (key == "") { return; }
+        self.Vars.Set(key, value);
+    }
+
+    fn GetVarValue(key: string) -> string { return self.Vars.GetOr(key, ""); }
+    fn SetFlagValue(key: string, on: bool) { if (key != "") { self.Flags.Set(key, on); } }
+    fn GetFlagValue(key: string) -> bool { return self.Flags.GetOr(key, false); }
+    fn RecordSeenValue(id: string) { if (id != "") { self.Seen.Set(id, true); } }
+    fn HasSeenValue(id: string) -> bool { return self.Seen.GetOr(id, false); }
+
+    fn LocaleSuffix() -> string {
+        if (self.Locale == "") { return ""; }
+        return "." + self.Locale;
+    }
+
+    fn SpeakerAlias(speaker: string) -> string {
+        if (speaker == "") { return speaker; }
+        let suf: string = self.LocaleSuffix();
+        let base: string = "speaker." + speaker;
+        if (suf != "") {
+            let direct: string = base + suf;
+            if (self.Vars.Has(direct)) { return self.Vars.Get(direct); }
+        }
+        if (self.Vars.Has(base)) {
+            let raw: string = self.Vars.Get(base);
+            let mapped: string = self.PickLocaleMap(raw, self.Locale);
+            if (mapped != "") { return mapped; }
+            return raw;
+        }
+        let plain: string = speaker + suf;
+        if (self.Vars.Has(plain)) { return self.Vars.Get(plain); }
+        return speaker;
+    }
+
+    fn PickLocaleMap(raw: string, locale: string) -> string {
+        if (!raw.Contains("=")) { return ""; }
+        let parts: [string] = raw.Split("|");
+        var fallback: string = "";
+        var i: int32 = 0;
+        while (i < parts.Len()) {
+            let seg: string = parts.Get(i).Trim();
+            let eq: int64 = seg.IndexOf("=");
+            if (eq >= 0) {
+                let k: string = seg.Substr(0, eq as int32).Trim();
+                let v: string = seg.Substr((eq + 1) as int32, seg.Len() - (eq + 1) as int32).Trim();
+                if (fallback == "") { fallback = v; }
+                if (locale != "" && k == locale) { return v; }
+            }
+            i += 1;
+        }
+        if (locale == "" && fallback != "") { return fallback; }
+        return "";
+    }
+
+    fn NumOf(s: string) -> float64 {
+        let t: string = s.Trim();
+        if (t == "") { return 0.0; }
+        var i: int32 = 0;
+        var neg: bool = false;
+        if (t.StartsWith("-")) { neg = true; i = 1; }
+        var digits: int32 = 0;
+        while (i < t.Len() && "0123456789".Contains(t.Substr(i, 1))) {
+            digits += 1;
+            i += 1;
+        }
+        if (digits == 0) { return 0.0; }
+        while (i < t.Len() && t.Substr(i, 1) == ".") {
+            i += 1;
+            while (i < t.Len() && "0123456789".Contains(t.Substr(i, 1))) {
+                digits += 1;
+                i += 1;
+            }
+        }
+        if (i != t.Len()) { return 0.0; }
+        let v: float64 = t.ToF64();
+        if (neg) { return -v; }
+        return v;
+    }
+
+    fn IsNumeric(s: string) -> bool {
+        let t: string = s.Trim();
+        if (t == "") { return false; }
+        var i: int32 = 0;
+        if (t.StartsWith("-")) { i = 1; }
+        var n: int32 = 0;
+        while (i < t.Len() && "0123456789".Contains(t.Substr(i, 1))) { n += 1; i += 1; }
+        if (i < t.Len() && t.Substr(i, 1) == ".") {
+            i += 1;
+            while (i < t.Len() && "0123456789".Contains(t.Substr(i, 1))) { n += 1; i += 1; }
+        }
+        return n > 0 && i == t.Len();
+    }
+
+    fn Truthy(s: string) -> bool {
+        return s != "" && s != "0" && s != "false" && s != "False" && s != "FALSE";
+    }
+
+    fn TestComparison(expr: string) -> bool {
+        let ops: List<string> = List.New();
+        ops.Push(">="); ops.Push("<="); ops.Push("=="); ops.Push("!="); ops.Push(">"); ops.Push("<");
+        var oi: int32 = 0;
+        while (oi < ops.Len()) {
+            let op: string = ops.Get(oi);
+            let pos: int64 = expr.IndexOf(op);
+            if (pos >= 0) {
+                var left: string = expr.Substr(0, pos as int32).Trim();
+                let right: string = expr.Substr((pos + op.Len()) as int32, expr.Len() - (pos + op.Len()) as int32).Trim();
+                if (left.StartsWith("var:")) { left = left.Substr(4, left.Len() - 4).Trim(); }
+                let lv: string = self.GetVarValue(left);
+                if (op == "==") { return lv == right; }
+                if (op == "!=") { return lv != right; }
+                let ln: float64 = self.NumOf(lv);
+                let rn: float64 = self.NumOf(right);
+                if (op == ">=") { return ln >= rn; }
+                if (op == "<=") { return ln <= rn; }
+                if (op == ">") { return ln > rn; }
+                return ln < rn;
+            }
+            oi += 1;
+        }
+        let eq: int64 = expr.IndexOf("=");
+        if (eq >= 0) {
+            let left: string = expr.Substr(0, eq as int32).Trim();
+            let right: string = expr.Substr((eq + 1) as int32, expr.Len() - (eq + 1) as int32).Trim();
+            if (left.StartsWith("var:")) { return self.GetVarValue(left.Substr(4, left.Len() - 4).Trim()) == right; }
+            return self.GetVarValue(left) == right;
+        }
+        return self.TestAtom(expr);
+    }
+
+    fn TestAtom(atom: string) -> bool {
+        let t: string = atom.Trim();
+        if (t == "") { return true; }
+        if (t.StartsWith("!")) { return !self.TestAtom(t.Substr(1, t.Len() - 1)); }
+        if (t.StartsWith("flag:")) { return self.GetFlagValue(t.Substr(5, t.Len() - 5).Trim()); }
+        if (t.StartsWith("record:")) { return self.GetFlagValue("record:" + t.Substr(7, t.Len() - 7).Trim()); }
+        if (t.StartsWith("seen:")) { return self.HasSeenValue(t.Substr(5, t.Len() - 5).Trim()); }
+        if (t.StartsWith("var:")) { return self.Truthy(self.GetVarValue(t.Substr(4, t.Len() - 4).Trim())); }
+        if (self.Flags.Has(t)) { return self.GetFlagValue(t); }
+        return self.Truthy(self.GetVarValue(t));
+    }
+
+    fn TestOr(expr: string) -> bool {
+        let parts: [string] = expr.Split("||");
+        var i: int32 = 0;
+        while (i < parts.Len()) {
+            let andParts: [string] = parts.Get(i).Split("&&");
+            var j: int32 = 0;
+            var ok: bool = true;
+            while (j < andParts.Len()) {
+                if (!self.TestComparison(andParts.Get(j).Trim())) { ok = false; break; }
+                j += 1;
+            }
+            if (ok) { return true; }
+            i += 1;
+        }
+        return false;
+    }
+
+    fn TestCondition(cond: string) -> bool {
+        let t: string = cond.Trim();
+        if (t == "") { return true; }
+        return self.TestOr(t);
+    }
+
+    fn CompleteTypingNow() -> bool {
+        if (self.State != STATE_TYPING) { return false; }
+        let line: DialogueLine = self.CurrentLineCopy();
+        self.Revealed = line.Text.Len() as float64;
+        self.SettleTyping();
+        return true;
+    }
+
+    fn AdvanceNow() -> bool {
+        if (self.State == STATE_TYPING) { return self.CompleteTypingNow(); }
+        if (self.State == STATE_WAIT) {
+            if (self.VisibleChoiceList().Len() > 0) {
+                self.State = STATE_CHOICE;
+                self.AutoTimer = 0.0;
+                return true;
+            }
+            let line: DialogueLine = self.CurrentLineCopy();
+            if (line.Next != "") {
+                let idx: int32 = self.Script.FindLine(line.Next);
+                if (idx >= 0) { self.EnterLine(idx); return true; }
+            }
+            self.Finish();
+            return true;
+        }
+        return false;
+    }
+
+    fn ChooseVisible(index: int32) -> bool {
+        if (self.State != STATE_CHOICE && self.State != STATE_WAIT) { return false; }
+        let list: List<DialogueChoice> = self.VisibleChoiceList();
+        if (index < 0 || index >= list.Len()) { return false; }
+        let c = list.Get(index);
+        let line: DialogueLine = self.CurrentLineCopy();
+        self.Emit(EVENT_CHOICE, line.Id, c.Text);
+        if (c.Record != "") {
+            self.Flags.Set("record:" + c.Record, true);
+            self.Vars.Set("record:" + c.Record, "1");
+            self.Vars.Set("last_choice", c.Record);
+        }
+        self.Vars.Set("last_choice_text", c.Text);
+        if (c.Action != "") {
+            self.Emit(EVENT_ACTION, line.Id, c.Action);
+            self.Commands.Push(c.Action);
+        }
+        if (c.Next != "") {
+            let idx: int32 = self.Script.FindLine(c.Next);
+            if (idx >= 0) { self.EnterLine(idx); return true; }
+        }
+        if (line.Next != "") {
+            let idx: int32 = self.Script.FindLine(line.Next);
+            if (idx >= 0) { self.EnterLine(idx); return true; }
+        }
+        self.Finish();
+        return true;
+    }
+
+    fn StepNow(dtSeconds: float64) -> bool {
+        if (dtSeconds <= 0.0) { return false; }
+        if (self.State == STATE_TYPING) {
+            let line: DialogueLine = self.CurrentLineCopy();
+            var cps: float64 = line.Speed;
+            if (cps <= 0.0) { cps = self.CharsPerSec; }
+            let before: int32 = self.VisibleChars;
+            self.Revealed += dtSeconds * cps;
+            self.SettleTyping();
+            return self.VisibleChars != before || self.State != STATE_TYPING;
+        }
+        if (self.State == STATE_WAIT) {
+            if (self.VisibleChoiceList().Len() > 0) {
+                self.State = STATE_CHOICE;
+                self.AutoTimer = 0.0;
+                return true;
+            }
+            if (self.Auto) {
+                self.AutoTimer += dtSeconds;
+                if (self.AutoTimer >= self.AutoDelay) {
+                    self.AutoTimer = 0.0;
+                    return self.AdvanceNow();
+                }
+            }
+        }
+        return false;
+    }
+
+    fn DrainEventList() -> List<DialogueEvent> {
+        let out: List<DialogueEvent> = List.New();
+        var i: int32 = 0;
+        while (i < self.Events.Len()) {
+            let e = self.Events.Get(i);
+            out.Push(new DialogueEvent { Kind: e.Kind, LineId: e.LineId, Detail: e.Detail });
+            i += 1;
+        }
+        self.Events.Clear();
+        return out;
+    }
+
+    fn DrainCommandList() -> List<string> {
+        let out: List<string> = List.New();
+        var i: int32 = 0;
+        while (i < self.Commands.Len()) {
+            out.Push(self.Commands.Get(i));
+            i += 1;
+        }
+        self.Commands.Clear();
+        return out;
+    }
+
+    fn SnapshotString() -> string {
+        var out: string = "\{\"v\":\"blackengine.dialogue.snapshot/1\",\"state\":" + ToString(self.State) +
+            ",\"index\":" + ToString(self.CurrentIndex) + ",\"visible\":" + ToString(self.VisibleChars) +
+            ",\"revealed\":" + ToString(self.Revealed) + ",\"auto\":" + ToString(self.Auto) +
+            ",\"delay\":" + ToString(self.AutoDelay) + ",\"timer\":" + ToString(self.AutoTimer) +
+            ",\"cps\":" + ToString(self.CharsPerSec) + ",\"locale\":" + EscapeJson(self.Locale) +
+            ",\"error\":" + EscapeJson(self.LastError) + ",\"vars\":\{";
+        let vk: [string] = SortedStrKeys(self.Vars);
+        var i: int32 = 0;
+        while (i < vk.Len()) {
+            if (i > 0) { out += ","; }
+            let k: string = vk.Get(i);
+            out += EscapeJson(k) + ":" + EscapeJson(self.Vars.Get(k));
+            i += 1;
+        }
+        out += "\},\"flags\":[";
+        let fk: [string] = SortedBoolKeys(self.Flags);
+        i = 0;
+        while (i < fk.Len()) {
+            if (i > 0) { out += ","; }
+            out += EscapeJson(fk.Get(i));
+            i += 1;
+        }
+        out += "],\"seen\":[";
+        let sk: [string] = SortedBoolKeys(self.Seen);
+        i = 0;
+        while (i < sk.Len()) {
+            if (i > 0) { out += ","; }
+            out += EscapeJson(sk.Get(i));
+            i += 1;
+        }
+        out += "],\"events\":[";
+        i = 0;
+        while (i < self.Events.Len()) {
+            if (i > 0) { out += ","; }
+            let e = self.Events.Get(i);
+            out += "\{\"kind\":" + EscapeJson(e.Kind) + ",\"line\":" + EscapeJson(e.LineId) +
+                ",\"detail\":" + EscapeJson(e.Detail) + "\}";
+            i += 1;
+        }
+        out += "],\"commands\":[";
+        i = 0;
+        while (i < self.Commands.Len()) {
+            if (i > 0) { out += ","; }
+            out += EscapeJson(self.Commands.Get(i));
+            i += 1;
+        }
+        return out + "]\}";
+    }
+
+    fn RestoreSnapshot(raw: string) -> bool {
+        let root: JVal = ReadJson(raw);
+        if (root.Kind == "invalid" || root.Kind != "object") { return false; }
+        if (StrField(root, "v") != "blackengine.dialogue.snapshot/1") { return false; }
+        let st: int64 = Field(root, "state").Num as int64;
+        if (st < STATE_IDLE || st > STATE_ENDED) { return false; }
+        let idx: int32 = Field(root, "index").Num as int32;
+        let lines: int32 = self.Script.Lines.Len();
+        if (idx < -1 || idx >= lines) { return false; }
+        let vis: int32 = Field(root, "visible").Num as int32;
+        let rev: float64 = Field(root, "revealed").Num;
+        let auto: bool = Field(root, "auto").Bool;
+        let delay: float64 = Field(root, "delay").Num;
+        let timer: float64 = Field(root, "timer").Num;
+        let cps: float64 = Field(root, "cps").Num;
+        let locale: string = StrField(root, "locale");
+        let err: string = StrField(root, "error");
+        if (delay < 0.0 || timer < 0.0 || cps < 0.0 || vis < 0) { return false; }
+        let varsVal = root.Obj.GetOr("vars", NullJVal());
+        let flagsVal = root.Obj.GetOr("flags", NullJVal());
+        let seenVal = root.Obj.GetOr("seen", NullJVal());
+        let eventsVal = root.Obj.GetOr("events", NullJVal());
+        let cmdsVal = root.Obj.GetOr("commands", NullJVal());
+        if (varsVal.Kind != "object" || flagsVal.Kind != "array" || seenVal.Kind != "array" ||
+            eventsVal.Kind != "array" || cmdsVal.Kind != "array") { return false; }
+        let newVars: Map<string, string> = Map.New();
+        let vk: [string] = varsVal.Obj.Keys();
+        var i: int32 = 0;
+        while (i < vk.Len()) {
+            let k: string = vk.Get(i);
+            newVars.Set(k, ValStr(varsVal.Obj.Get(k)));
+            i += 1;
+        }
+        let newFlags: Map<string, bool> = Map.New();
+        i = 0;
+        while (i < flagsVal.Arr.Len()) {
+            newFlags.Set(ValStr(flagsVal.Arr.Get(i)), true);
+            i += 1;
+        }
+        let newSeen: Map<string, bool> = Map.New();
+        i = 0;
+        while (i < seenVal.Arr.Len()) {
+            newSeen.Set(ValStr(seenVal.Arr.Get(i)), true);
+            i += 1;
+        }
+        let newEvents: List<DialogueEvent> = List.New();
+        i = 0;
+        while (i < eventsVal.Arr.Len()) {
+            let ev = eventsVal.Arr.Get(i);
+            if (ev.Kind != "object") { return false; }
+            newEvents.Push(new DialogueEvent {
+                Kind: ValStr(ev.Obj.GetOr("kind", NullJVal())), LineId: ValStr(ev.Obj.GetOr("line", NullJVal())), Detail: ValStr(ev.Obj.GetOr("detail", NullJVal()))
+            });
+            i += 1;
+        }
+        let newCommands: List<string> = List.New();
+        i = 0;
+        while (i < cmdsVal.Arr.Len()) {
+            newCommands.Push(ValStr(cmdsVal.Arr.Get(i)));
+            i += 1;
+        }
+        self.State = st;
+        self.CurrentIndex = idx;
+        self.VisibleChars = vis;
+        self.Revealed = rev;
+        self.Auto = auto;
+        self.AutoDelay = delay;
+        self.AutoTimer = timer;
+        self.CharsPerSec = cps;
+        self.Locale = locale;
+        self.LastError = err;
+        self.Vars = newVars;
+        self.Flags = newFlags;
+        self.Seen = newSeen;
+        self.Events = newEvents;
+        self.Commands = newCommands;
+        return true;
+    }
+}
+
+pub fn New(scriptText: string) -> Manager {
+    let sc: Script = ParseScript(scriptText);
+    let m = new Manager {
+        Script: sc, State: STATE_IDLE, CurrentIndex: -1, VisibleChars: 0, Revealed: 0.0,
+        Auto: false, AutoDelay: 0.6, AutoTimer: 0.0, CharsPerSec: 30.0, Locale: "",
+        Vars: Map.New(), Flags: Map.New(), Seen: Map.New(),
+        Events: List.New(), Commands: List.New(), LastError: sc.Error
+    };
+    m.BuildVars();
+    return m;
+}
+
+pub fn LoadScript(m: Manager, sc: Script) -> bool { return m.LoadNow(sc); }
+pub fn Start(m: Manager, startId: string) -> bool { return m.StartAt(startId); }
+pub fn Step(m: Manager, dtSeconds: float64) -> bool { return m.StepNow(dtSeconds); }
+pub fn Advance(m: Manager) -> bool { return m.AdvanceNow(); }
+pub fn Choose(m: Manager, index: int32) -> bool { return m.ChooseVisible(index); }
+pub fn CompleteTyping(m: Manager) -> bool { return m.CompleteTypingNow(); }
+pub fn SetAuto(m: Manager, enabled: bool) { m.SetAutoNow(enabled); }
+pub fn SetAutoDelay(m: Manager, delay: float64) { m.SetAutoDelayNow(delay); }
+pub fn SetSpeed(m: Manager, charsPerSec: float64) { m.SetSpeedNow(charsPerSec); }
+pub fn SetLocale(m: Manager, locale: string) { m.SetLocaleNow(locale); }
+pub fn SpeakerName(m: Manager, speaker: string) -> string { return m.SpeakerAlias(speaker); }
+pub fn VisibleText(m: Manager) -> string { return m.VisibleTextCopy(); }
+pub fn CurrentLine(m: Manager) -> DialogueLine { return m.CurrentLineCopy(); }
+pub fn VisibleChoices(m: Manager) -> List<DialogueChoice> { return m.VisibleChoiceList(); }
+pub fn CurrentChoicesCount(m: Manager) -> int64 { return m.VisibleChoiceList().Len() as int64; }
+pub fn IsActive(m: Manager) -> bool { return m.State != STATE_IDLE && m.State != STATE_ENDED; }
+pub fn IsTyping(m: Manager) -> bool { return m.State == STATE_TYPING; }
+pub fn IsWaiting(m: Manager) -> bool { return m.State == STATE_WAIT; }
+pub fn IsChoosing(m: Manager) -> bool { return m.State == STATE_CHOICE; }
+pub fn IsEnded(m: Manager) -> bool { return m.State == STATE_ENDED; }
+pub fn SetVar(m: Manager, key: string, value: string) { m.SetVarValue(key, value); }
+pub fn GetVar(m: Manager, key: string) -> string { return m.GetVarValue(key); }
+pub fn SetFlag(m: Manager, key: string, on: bool) { m.SetFlagValue(key, on); }
+pub fn GetFlag(m: Manager, key: string) -> bool { return m.GetFlagValue(key); }
+pub fn HasSeen(m: Manager, lineId: string) -> bool { return m.HasSeenValue(lineId); }
+pub fn RecordSeen(m: Manager, lineId: string) { m.RecordSeenValue(lineId); }
+pub fn EvalCondition(m: Manager, cond: string) -> bool { return m.TestCondition(cond); }
+pub fn DrainEvents(m: Manager) -> List<DialogueEvent> { return m.DrainEventList(); }
+pub fn DrainCommands(m: Manager) -> List<string> { return m.DrainCommandList(); }
+pub fn Snapshot(m: Manager) -> string { return m.SnapshotString(); }
+pub fn Restore(m: Manager, snapshot: string) -> bool { return m.RestoreSnapshot(snapshot); }
+pub fn State(m: Manager) -> int64 { return m.State; }
+pub fn LastError(m: Manager) -> string { return m.LastError; }

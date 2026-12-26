@@ -1,0 +1,1637 @@
+// BlackEngine-AR-XR — optional pure-Wang AR/XR capability abstraction.
+// Deterministic Q16 fixed-point state machine, hit testing, anchors,
+// controllers and stereo view parameters. No FFI, no device access,
+// no wall clock, no randomness, no runtime auto-selection and no silent
+// fallback. Concrete ARKit / ARCore / WebXR / visionOS bindings belong
+// to future platform hosts consuming the JSON contract in PlatformBridge.wang.
+import jsonwire;
+@Version("1")
+
+// Session states.
+pub let SESSION_IDLE: int32 = 0;
+pub let SESSION_STARTING: int32 = 1;
+pub let SESSION_RUNNING: int32 = 2;
+pub let SESSION_PAUSED: int32 = 3;
+pub let SESSION_STOPPED: int32 = 4;
+
+// Fixed-point scale and bounds. Q16 values are metres multiplied by 65536.
+pub let Q16_ONE: int64 = 65536;
+pub let MAX_Q16_COORD: int64 = 65536000; // +/- 1000 m
+pub let MAX_Q16_COORD_SQ: int64 = 4294967296000000; // (1000 * 65536)^2
+
+// Anchor tracking states.
+pub let TRACKING_PENDING: int32 = 0;
+pub let TRACKING_TRACKED: int32 = 1;
+pub let TRACKING_LOST: int32 = 2;
+pub let TRACKING_EXPIRED: int32 = 3;
+
+// Plane kinds.
+pub let PLANE_HORIZONTAL: int32 = 0;
+pub let PLANE_VERTICAL: int32 = 1;
+pub let PLANE_ARBITRARY: int32 = 2;
+
+// Stereo eye identifiers.
+pub let EYE_LEFT: int32 = 0;
+pub let EYE_CENTER: int32 = 1;
+pub let EYE_RIGHT: int32 = 2;
+
+// Capability names (camelCase, canonical in FeatureCaps and the JSON envelope).
+pub let CAP_PLANE_DETECTION: string = "planeDetection";
+pub let CAP_HIT_TEST: string = "hitTest";
+pub let CAP_ANCHORS: string = "anchors";
+pub let CAP_HAND_TRACKING: string = "handTracking";
+pub let CAP_CONTROLLERS: string = "controllers";
+pub let CAP_STEREO: string = "stereo";
+pub let CAP_PASSTHROUGH: string = "passthrough";
+pub let CAP_DEPTH: string = "depth";
+
+// Bounded table and wire limits.
+pub let MAX_PLANES: int32 = 32;
+pub let MAX_ANCHORS: int32 = 32;
+pub let MAX_CONTROLLERS: int32 = 8;
+pub let MAX_ID_LEN: int32 = 64;
+pub let MAX_LABEL_LEN: int32 = 128;
+pub let MAX_ENVELOPE_BYTES: int32 = 32768;
+pub let MAX_JSON_DEPTH: int32 = 8;
+pub let MAX_JSON_TOKENS: int32 = 4096;
+pub let MAX_STEP_TICKS: int64 = 600;
+pub let START_TICKS: int64 = 30;
+pub let DEFAULT_PLANE_TTL_TICKS: int64 = 240;
+pub let DEFAULT_ANCHOR_TTL_TICKS: int64 = 600;
+pub let DEFAULT_FOV_Q16: int64 = 68612; // ~60 degrees in radians Q16
+pub let DEFAULT_NEAR_Q16: int64 = 6553; // 0.1 m
+pub let DEFAULT_FAR_Q16: int64 = 65536000; // 1000 m
+pub let ENVELOPE_FORMAT: string = "arxr/1";
+pub let SNAPSHOT_FORMAT: string = "arxr-snapshot/1";
+
+// ---------------------------------------------------------------------------
+// Q16 fixed-point primitives
+// ---------------------------------------------------------------------------
+
+pub fn Abs64(v: int64) -> int64 {
+    if (v < 0) { return 0 - v; }
+    return v;
+}
+
+pub fn MulQ16(a: int64, b: int64) -> int64 { return (a * b) / Q16_ONE; }
+pub fn DivQ16(a: int64, b: int64) -> int64 {
+    if (b == 0) { return 0; }
+    return (a * Q16_ONE) / b;
+}
+
+pub fn ClampQ16(v: int64, lo: int64, hi: int64) -> int64 {
+    if (v < lo) { return lo; }
+    if (v > hi) { return hi; }
+    return v;
+}
+
+pub fn IsCoordQ16(v: int64) -> bool { return Abs64(v) <= MAX_Q16_COORD; }
+
+// ---------------------------------------------------------------------------
+// Value types
+// ---------------------------------------------------------------------------
+
+pub class Vec3Q16 {
+    X: int64;
+    Y: int64;
+    Z: int64;
+}
+
+pub class QuatQ16 {
+    X: int64;
+    Y: int64;
+    Z: int64;
+    W: int64;
+}
+
+pub class PoseQ16 {
+    Position: Vec3Q16;
+    Rotation: QuatQ16;
+}
+
+pub class PlaneQ16 {
+    Id: string;
+    Kind: int32;
+    Center: Vec3Q16;
+    Normal: Vec3Q16;
+    Extent: Vec3Q16;
+    ConfidenceQ16: int64;
+    ExpiresAtTick: int64;
+}
+
+pub class Anchor {
+    Id: string;
+    Pose: PoseQ16;
+    Label: string;
+    TrackingState: int32;
+    ExpiresAtTick: int64;
+}
+
+pub class ControllerState {
+    Id: string;
+    Pose: PoseQ16;
+    Trigger: bool;
+    Squeeze: bool;
+    Grip: bool;
+    Select: bool;
+    Buttons: int32;
+}
+
+pub class ViewEye {
+    Eye: int32;
+    Pose: PoseQ16;
+    FovQ16: int64;
+    AspectQ16: int64;
+    NearQ16: int64;
+    FarQ16: int64;
+    Width: int32;
+    Height: int32;
+}
+
+pub class FeatureCaps {
+    planeDetection: bool;
+    hitTest: bool;
+    anchors: bool;
+    handTracking: bool;
+    controllers: bool;
+    stereo: bool;
+    passthrough: bool;
+    depth: bool;
+}
+
+pub class HitResult {
+    Hit: bool;
+    PlaneId: string;
+    DistanceQ16: int64;
+    Point: Vec3Q16;
+    Error: string;
+}
+
+// ---------------------------------------------------------------------------
+// Explicit copy constructors (ownership-strict storage and return)
+// ---------------------------------------------------------------------------
+
+pub fn EmptyVec3() -> Vec3Q16 {
+    return new Vec3Q16 { X: 0, Y: 0, Z: 0 };
+}
+pub fn CopyVec3(v: Vec3Q16) -> Vec3Q16 {
+    return new Vec3Q16 { X: v.X, Y: v.Y, Z: v.Z };
+}
+pub fn IdentityQuat() -> QuatQ16 {
+    return new QuatQ16 { X: 0, Y: 0, Z: 0, W: Q16_ONE };
+}
+pub fn CopyQuat(q: QuatQ16) -> QuatQ16 {
+    return new QuatQ16 { X: q.X, Y: q.Y, Z: q.Z, W: q.W };
+}
+pub fn IdentityPose() -> PoseQ16 {
+    return new PoseQ16 { Position: EmptyVec3(), Rotation: IdentityQuat() };
+}
+pub fn CopyPose(p: PoseQ16) -> PoseQ16 {
+    return new PoseQ16 { Position: CopyVec3(p.Position), Rotation: CopyQuat(p.Rotation) };
+}
+pub fn EmptyPlane() -> PlaneQ16 {
+    return new PlaneQ16 { Id: "", Kind: PLANE_HORIZONTAL, Center: EmptyVec3(),
+        Normal: EmptyVec3(), Extent: EmptyVec3(), ConfidenceQ16: 0, ExpiresAtTick: 0 };
+}
+pub fn CopyPlane(p: PlaneQ16) -> PlaneQ16 {
+    return new PlaneQ16 { Id: p.Id, Kind: p.Kind, Center: CopyVec3(p.Center),
+        Normal: CopyVec3(p.Normal), Extent: CopyVec3(p.Extent),
+        ConfidenceQ16: p.ConfidenceQ16, ExpiresAtTick: p.ExpiresAtTick };
+}
+pub fn EmptyAnchor() -> Anchor {
+    return new Anchor { Id: "", Pose: IdentityPose(), Label: "",
+        TrackingState: TRACKING_PENDING, ExpiresAtTick: 0 };
+}
+pub fn CopyAnchor(a: Anchor) -> Anchor {
+    return new Anchor { Id: a.Id, Pose: CopyPose(a.Pose), Label: a.Label,
+        TrackingState: a.TrackingState, ExpiresAtTick: a.ExpiresAtTick };
+}
+pub fn EmptyController() -> ControllerState {
+    return new ControllerState { Id: "", Pose: IdentityPose(), Trigger: false,
+        Squeeze: false, Grip: false, Select: false, Buttons: 0 };
+}
+pub fn CopyController(c: ControllerState) -> ControllerState {
+    return new ControllerState { Id: c.Id, Pose: CopyPose(c.Pose), Trigger: c.Trigger,
+        Squeeze: c.Squeeze, Grip: c.Grip, Select: c.Select, Buttons: c.Buttons };
+}
+pub fn EmptyViewEye() -> ViewEye {
+    return new ViewEye { Eye: EYE_CENTER, Pose: IdentityPose(), FovQ16: DEFAULT_FOV_Q16,
+        AspectQ16: Q16_ONE, NearQ16: DEFAULT_NEAR_Q16, FarQ16: DEFAULT_FAR_Q16,
+        Width: 0, Height: 0 };
+}
+pub fn CopyViewEye(e: ViewEye) -> ViewEye {
+    return new ViewEye { Eye: e.Eye, Pose: CopyPose(e.Pose), FovQ16: e.FovQ16,
+        AspectQ16: e.AspectQ16, NearQ16: e.NearQ16, FarQ16: e.FarQ16,
+        Width: e.Width, Height: e.Height };
+}
+pub fn EmptyCaps() -> FeatureCaps {
+    return new FeatureCaps { planeDetection: false, hitTest: false, anchors: false,
+        handTracking: false, controllers: false, stereo: false,
+        passthrough: false, depth: false };
+}
+pub fn CopyCaps(c: FeatureCaps) -> FeatureCaps {
+    return new FeatureCaps { planeDetection: c.planeDetection, hitTest: c.hitTest,
+        anchors: c.anchors, handTracking: c.handTracking,
+        controllers: c.controllers, stereo: c.stereo,
+        passthrough: c.passthrough, depth: c.depth };
+}
+// Start(s) uses these explicit CPU-only defaults: no device capability is
+// auto-detected. HitTest operates on caller-supplied planes only.
+pub fn DefaultCaps() -> FeatureCaps {
+    return new FeatureCaps { planeDetection: false, hitTest: true, anchors: false,
+        handTracking: false, controllers: false, stereo: false,
+        passthrough: false, depth: false };
+}
+pub fn EmptyHitResult() -> HitResult {
+    return new HitResult { Hit: false, PlaneId: "", DistanceQ16: 0,
+        Point: EmptyVec3(), Error: "" };
+}
+pub fn CopyHitResult(r: HitResult) -> HitResult {
+    return new HitResult { Hit: r.Hit, PlaneId: r.PlaneId,
+        DistanceQ16: r.DistanceQ16, Point: CopyVec3(r.Point), Error: r.Error };
+}
+
+// ---------------------------------------------------------------------------
+// Capability names and explicit unsupported errors
+// ---------------------------------------------------------------------------
+
+pub fn FeatureName(id: int32) -> string {
+    if (id == 0) { return CAP_PLANE_DETECTION; }
+    if (id == 1) { return CAP_HIT_TEST; }
+    if (id == 2) { return CAP_ANCHORS; }
+    if (id == 3) { return CAP_HAND_TRACKING; }
+    if (id == 4) { return CAP_CONTROLLERS; }
+    if (id == 5) { return CAP_STEREO; }
+    if (id == 6) { return CAP_PASSTHROUGH; }
+    if (id == 7) { return CAP_DEPTH; }
+    return "unknown";
+}
+
+pub fn FeatureError(name: string) -> string {
+    return "platform: feature " + name + " not available";
+}
+
+pub fn CapsHas(caps: FeatureCaps, name: string) -> bool {
+    if (name == CAP_PLANE_DETECTION) { return caps.planeDetection; }
+    if (name == CAP_HIT_TEST) { return caps.hitTest; }
+    if (name == CAP_ANCHORS) { return caps.anchors; }
+    if (name == CAP_HAND_TRACKING) { return caps.handTracking; }
+    if (name == CAP_CONTROLLERS) { return caps.controllers; }
+    if (name == CAP_STEREO) { return caps.stereo; }
+    if (name == CAP_PASSTHROUGH) { return caps.passthrough; }
+    if (name == CAP_DEPTH) { return caps.depth; }
+    return false;
+}
+
+pub fn StateName(state: int32) -> string {
+    if (state == SESSION_IDLE) { return "idle"; }
+    if (state == SESSION_STARTING) { return "starting"; }
+    if (state == SESSION_RUNNING) { return "running"; }
+    if (state == SESSION_PAUSED) { return "paused"; }
+    if (state == SESSION_STOPPED) { return "stopped"; }
+    return "unknown";
+}
+
+pub fn HasButton(buttons: int32, weight: int32) -> bool {
+    if (weight <= 0 || weight > 128) { return false; }
+    return (buttons / weight) % 2 == 1;
+}
+
+// ---------------------------------------------------------------------------
+// Vector helpers
+// ---------------------------------------------------------------------------
+
+fn AddVec(a: Vec3Q16, b: Vec3Q16) -> Vec3Q16 {
+    return new Vec3Q16 { X: a.X + b.X, Y: a.Y + b.Y, Z: a.Z + b.Z };
+}
+fn SubVec(a: Vec3Q16, b: Vec3Q16) -> Vec3Q16 {
+    return new Vec3Q16 { X: a.X - b.X, Y: a.Y - b.Y, Z: a.Z - b.Z };
+}
+fn ScaleQ16Vec(v: Vec3Q16, s: int64) -> Vec3Q16 {
+    return new Vec3Q16 { X: (v.X * s) / Q16_ONE, Y: (v.Y * s) / Q16_ONE,
+        Z: (v.Z * s) / Q16_ONE };
+}
+fn CrossQ16(a: Vec3Q16, b: Vec3Q16) -> Vec3Q16 {
+    return new Vec3Q16 {
+        X: (a.Y * b.Z - a.Z * b.Y) / Q16_ONE,
+        Y: (a.Z * b.X - a.X * b.Z) / Q16_ONE,
+        Z: (a.X * b.Y - a.Y * b.X) / Q16_ONE
+    };
+}
+fn DotQ16(a: Vec3Q16, b: Vec3Q16) -> int64 {
+    return (a.X * b.X + a.Y * b.Y + a.Z * b.Z) / Q16_ONE;
+}
+fn NormSqQ16(a: Vec3Q16) -> int64 { return DotQ16(a, a); }
+
+fn QuatNormSqQ16(q: QuatQ16) -> int64 {
+    return (q.X * q.X + q.Y * q.Y + q.Z * q.Z + q.W * q.W) / Q16_ONE;
+}
+
+fn RotateQ16(v: Vec3Q16, q: QuatQ16) -> Vec3Q16 {
+    let qv = new Vec3Q16 { X: q.X, Y: q.Y, Z: q.Z };
+    let t = ScaleQ16Vec(CrossQ16(qv, v), 2 * Q16_ONE);
+    let wt = ScaleQ16Vec(t, q.W);
+    let two = CrossQ16(qv, t);
+    return AddVec(v, AddVec(wt, two));
+}
+
+pub fn IsValidId(id: string) -> bool {
+    if (id == "" || id.Len() > MAX_ID_LEN) { return false; }
+    return true;
+}
+
+pub fn IsValidQuat(q: QuatQ16) -> bool {
+    let n = QuatNormSqQ16(q);
+    return n >= 60000 && n <= 70000;
+}
+
+pub fn IsValidPose(p: PoseQ16) -> bool {
+    return IsCoordQ16(p.Position.X) && IsCoordQ16(p.Position.Y) &&
+        IsCoordQ16(p.Position.Z) && IsValidQuat(p.Rotation);
+}
+
+pub fn IsValidVec3(v: Vec3Q16) -> bool {
+    return IsCoordQ16(v.X) && IsCoordQ16(v.Y) && IsCoordQ16(v.Z);
+}
+
+// ---------------------------------------------------------------------------
+// Session
+// ---------------------------------------------------------------------------
+
+pub class Session {
+    State: int32;
+    Tick: int64;
+    Caps: FeatureCaps;
+    Pose: PoseQ16;
+    TrackingConfidenceQ16: int64;
+    TargetConfidenceQ16: int64;
+    StartDeadlineTick: int64;
+    PlaneTtlTicks: int64;
+    AnchorTtlTicks: int64;
+    ExpiredPlanes: int64;
+    ExpiredAnchors: int64;
+    Steps: int64;
+    Planes: List<PlaneQ16>;
+    Anchors: List<Anchor>;
+    Controllers: List<ControllerState>;
+    LastError: string;
+
+    pub fn SetError(text: string) { self.LastError = text; }
+    pub fn ClearError() { self.LastError = ""; }
+    pub fn ErrorMessage() -> string { return self.LastError; }
+    pub fn CurrentState() -> int32 { return self.State; }
+    pub fn CurrentTick() -> int64 { return self.Tick; }
+    pub fn PlaneCount() -> int32 { return self.Planes.Len(); }
+    pub fn AnchorCount() -> int32 { return self.Anchors.Len(); }
+    pub fn ControllerCount() -> int32 { return self.Controllers.Len(); }
+
+    pub fn HasCapability(name: string) -> bool { return CapsHas(self.Caps, name); }
+
+    pub fn RequireCapability(name: string) -> bool {
+        if (!CapsHas(self.Caps, name)) {
+            self.SetError(FeatureError(name));
+            return false;
+        }
+        return true;
+    }
+
+    pub fn RequireRunning() -> bool {
+        if (self.State != SESSION_RUNNING) {
+            self.SetError("invalid_state: expected running");
+            return false;
+        }
+        return true;
+    }
+
+    pub fn StartWithCaps(caps: FeatureCaps) -> bool {
+        if (self.State != SESSION_IDLE && self.State != SESSION_STOPPED) {
+            self.SetError("invalid_state_start");
+            return false;
+        }
+        self.Caps = CopyCaps(caps);
+        self.State = SESSION_STARTING;
+        self.StartDeadlineTick = self.Tick + START_TICKS;
+        self.Pose = IdentityPose();
+        self.TrackingConfidenceQ16 = 0;
+        self.TargetConfidenceQ16 = 0;
+        self.ExpiredPlanes = 0;
+        self.ExpiredAnchors = 0;
+        self.Steps = 0;
+        self.Planes = List.New();
+        self.Anchors = List.New();
+        self.Controllers = List.New();
+        self.ClearError();
+        return true;
+    }
+
+    pub fn Start() -> bool { return self.StartWithCaps(DefaultCaps()); }
+
+    pub fn Pause() -> bool {
+        if (self.State != SESSION_RUNNING) {
+            self.SetError("invalid_state_pause");
+            return false;
+        }
+        self.State = SESSION_PAUSED;
+        self.ClearError();
+        return true;
+    }
+
+    pub fn Resume() -> bool {
+        if (self.State != SESSION_PAUSED) {
+            self.SetError("invalid_state_resume");
+            return false;
+        }
+        self.State = SESSION_RUNNING;
+        self.ClearError();
+        return true;
+    }
+
+    pub fn Stop() -> bool {
+        if (self.State == SESSION_IDLE || self.State == SESSION_STOPPED) {
+            self.SetError("invalid_state_stop");
+            return false;
+        }
+        self.State = SESSION_STOPPED;
+        self.Pose = IdentityPose();
+        self.TrackingConfidenceQ16 = 0;
+        self.TargetConfidenceQ16 = 0;
+        self.Planes = List.New();
+        self.Anchors = List.New();
+        self.Controllers = List.New();
+        self.ClearError();
+        return true;
+    }
+
+    // Tick is the only time source. Paused, idle and stopped sessions do not
+    // advance. No wall clock or random source is consulted.
+    pub fn Step(dtTicks: int64) -> bool {
+        if (dtTicks <= 0 || dtTicks > MAX_STEP_TICKS) {
+            self.SetError("invalid_dt_ticks");
+            return false;
+        }
+        if (self.State == SESSION_STARTING) {
+            self.Tick += dtTicks;
+            if (self.Tick >= self.StartDeadlineTick) {
+                self.State = SESSION_RUNNING;
+            }
+            self.ClearError();
+            return true;
+        }
+        if (self.State != SESSION_RUNNING) {
+            return true;
+        }
+        self.Tick += dtTicks;
+        self.Steps += 1;
+        // Q16 exponential smoothing toward target confidence.
+        let delta = self.TargetConfidenceQ16 - self.TrackingConfidenceQ16;
+        self.TrackingConfidenceQ16 = ClampQ16(
+            self.TrackingConfidenceQ16 + delta / 8, 0, Q16_ONE);
+        var i: int32 = self.Planes.Len() - 1;
+        while (i >= 0) {
+            let p = self.Planes.Get(i);
+            if (self.Tick >= p.ExpiresAtTick) {
+                self.Planes.RemoveAt(i);
+                self.ExpiredPlanes += 1;
+            }
+            i -= 1;
+        }
+        i = self.Anchors.Len() - 1;
+        while (i >= 0) {
+            let a = self.Anchors.Get(i);
+            if (self.Tick >= a.ExpiresAtTick) {
+                self.Anchors.RemoveAt(i);
+                self.ExpiredAnchors += 1;
+            }
+            i -= 1;
+        }
+        self.ClearError();
+        return true;
+    }
+
+    pub fn SetTrackingConfidence(q16: int64) -> bool {
+        if (q16 < 0 || q16 > Q16_ONE) {
+            self.SetError("invalid_confidence_q16");
+            return false;
+        }
+        self.TargetConfidenceQ16 = q16;
+        self.ClearError();
+        return true;
+    }
+
+    pub fn SetPose(pose: PoseQ16) -> bool {
+        if (!self.RequireRunning()) { return false; }
+        if (!IsValidPose(pose)) {
+            self.SetError("invalid_pose_q16");
+            return false;
+        }
+        self.Pose = CopyPose(pose);
+        self.ClearError();
+        return true;
+    }
+
+    pub fn PlaneAt(index: int32) -> PlaneQ16 {
+        if (index < 0 || index >= self.Planes.Len()) { return EmptyPlane(); }
+        return CopyPlane(self.Planes.Get(index));
+    }
+
+    pub fn FindPlane(id: string) -> PlaneQ16 {
+        var i: int32 = 0;
+        while (i < self.Planes.Len()) {
+            let p = self.Planes.Get(i);
+            if (p.Id == id) { return CopyPlane(p); }
+            i += 1;
+        }
+        return EmptyPlane();
+    }
+
+    // Planes are stored in strictly increasing Id order (stable ordering).
+    pub fn AddPlane(plane: PlaneQ16) -> bool {
+        if (!self.RequireRunning()) { return false; }
+        if (!self.RequireCapability(CAP_PLANE_DETECTION)) { return false; }
+        if (!IsValidId(plane.Id)) { self.SetError("invalid_plane_id"); return false; }
+        if (plane.Kind < PLANE_HORIZONTAL || plane.Kind > PLANE_ARBITRARY) {
+            self.SetError("invalid_plane_kind"); return false;
+        }
+        if (!IsValidVec3(plane.Center) || !IsValidVec3(plane.Normal) ||
+            !IsValidVec3(plane.Extent)) {
+            self.SetError("invalid_plane_q16"); return false;
+        }
+        if (NormSqQ16(plane.Normal) < 16) {
+            self.SetError("degenerate_plane_normal"); return false;
+        }
+        if (plane.Extent.X < 0 || plane.Extent.Y < 0 || plane.Extent.Z < 0) {
+            self.SetError("negative_plane_extent"); return false;
+        }
+        if (plane.ConfidenceQ16 < 0 || plane.ConfidenceQ16 > Q16_ONE) {
+            self.SetError("invalid_plane_confidence"); return false;
+        }
+        if (plane.ExpiresAtTick <= self.Tick) {
+            self.SetError("expired_plane_tick"); return false;
+        }
+        var insertAt: int32 = 0;
+        var existing: int32 = -1;
+        var i: int32 = 0;
+        while (i < self.Planes.Len()) {
+            let cur = self.Planes.Get(i);
+            if (cur.Id == plane.Id) { existing = i; }
+            if (cur.Id < plane.Id) { insertAt = i + 1; }
+            i += 1;
+        }
+        if (existing < 0 && self.Planes.Len() >= MAX_PLANES) {
+            self.SetError("plane_capacity_exceeded"); return false;
+        }
+        let copy = CopyPlane(plane);
+        if (existing >= 0) {
+            self.Planes.Set(existing, copy);
+        } else {
+            self.Planes.Insert(insertAt, copy);
+        }
+        self.ClearError();
+        return true;
+    }
+
+    pub fn RemovePlane(id: string) -> bool {
+        if (!self.RequireRunning()) { return false; }
+        if (!self.RequireCapability(CAP_PLANE_DETECTION)) { return false; }
+        var i: int32 = 0;
+        while (i < self.Planes.Len()) {
+            if (self.Planes.Get(i).Id == id) {
+                self.Planes.RemoveAt(i);
+                self.ClearError();
+                return true;
+            }
+            i += 1;
+        }
+        self.SetError("plane_not_found");
+        return false;
+    }
+
+    // Ray/plane intersection against axis-aligned finite box bounds around
+    // each plane center (Extent = half extents). Stable nearest hit by
+    // distance, tie-broken by ascending plane Id.
+    pub fn HitTest(rayOrigin: Vec3Q16, rayDir: Vec3Q16) -> HitResult {
+        if (!self.RequireRunning()) {
+            return new HitResult { Hit: false, PlaneId: "", DistanceQ16: 0,
+                Point: EmptyVec3(), Error: self.LastError };
+        }
+        if (!self.RequireCapability(CAP_HIT_TEST)) {
+            return new HitResult { Hit: false, PlaneId: "", DistanceQ16: 0,
+                Point: EmptyVec3(), Error: self.LastError };
+        }
+        if (!IsValidVec3(rayOrigin) || !IsValidVec3(rayDir)) {
+            self.SetError("invalid_ray_q16");
+            return new HitResult { Hit: false, PlaneId: "", DistanceQ16: 0,
+                Point: EmptyVec3(), Error: self.LastError };
+        }
+        let dirSq = NormSqQ16(rayDir);
+        if (dirSq < 16) {
+            self.SetError("degenerate_ray_direction");
+            return new HitResult { Hit: false, PlaneId: "", DistanceQ16: 0,
+                Point: EmptyVec3(), Error: self.LastError };
+        }
+        var best = EmptyHitResult();
+        var i: int32 = 0;
+        while (i < self.Planes.Len()) {
+            let p = self.Planes.Get(i);
+            let denom = DotQ16(p.Normal, rayDir);
+            if (Abs64(denom) >= 16) {
+                let rel = SubVec(p.Center, rayOrigin);
+                let dist = DotQ16(p.Normal, rel);
+                let t = (dist * Q16_ONE) / denom;
+                if (t >= 0) {
+                    let point = AddVec(rayOrigin, ScaleQ16Vec(rayDir, t));
+                    let d = SubVec(point, p.Center);
+                    if (Abs64(d.X) <= p.Extent.X && Abs64(d.Y) <= p.Extent.Y &&
+                        Abs64(d.Z) <= p.Extent.Z) {
+                        if (!best.Hit || t < best.DistanceQ16 ||
+                            (t == best.DistanceQ16 && p.Id < best.PlaneId)) {
+                            best = new HitResult { Hit: true, PlaneId: p.Id,
+                                DistanceQ16: t, Point: CopyVec3(point), Error: "" };
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+        self.ClearError();
+        return best;
+    }
+
+    pub fn AnchorAt(index: int32) -> Anchor {
+        if (index < 0 || index >= self.Anchors.Len()) { return EmptyAnchor(); }
+        return CopyAnchor(self.Anchors.Get(index));
+    }
+
+    pub fn FindAnchor(id: string) -> Anchor {
+        var i: int32 = 0;
+        while (i < self.Anchors.Len()) {
+            let a = self.Anchors.Get(i);
+            if (a.Id == id) { return CopyAnchor(a); }
+            i += 1;
+        }
+        return EmptyAnchor();
+    }
+
+    pub fn AddAnchor(id: string, pose: PoseQ16, label: string) -> bool {
+        if (!self.RequireRunning()) { return false; }
+        if (!self.RequireCapability(CAP_ANCHORS)) { return false; }
+        if (!IsValidId(id) || label.Len() > MAX_LABEL_LEN) {
+            self.SetError("invalid_anchor_id_or_label"); return false;
+        }
+        if (!IsValidPose(pose)) { self.SetError("invalid_anchor_pose"); return false; }
+        var insertAt: int32 = 0;
+        var existing: int32 = -1;
+        var i: int32 = 0;
+        while (i < self.Anchors.Len()) {
+            let cur = self.Anchors.Get(i);
+            if (cur.Id == id) { existing = i; }
+            if (cur.Id < id) { insertAt = i + 1; }
+            i += 1;
+        }
+        if (existing < 0 && self.Anchors.Len() >= MAX_ANCHORS) {
+            self.SetError("anchor_capacity_exceeded"); return false;
+        }
+        let item = new Anchor { Id: id, Pose: CopyPose(pose), Label: label,
+            TrackingState: TRACKING_TRACKED,
+            ExpiresAtTick: self.Tick + self.AnchorTtlTicks };
+        if (existing >= 0) {
+            self.Anchors.Set(existing, item);
+        } else {
+            self.Anchors.Insert(insertAt, item);
+        }
+        self.ClearError();
+        return true;
+    }
+
+    pub fn UpdateAnchor(id: string, pose: PoseQ16, trackingState: int32) -> bool {
+        if (!self.RequireRunning()) { return false; }
+        if (!self.RequireCapability(CAP_ANCHORS)) { return false; }
+        if (!IsValidPose(pose) || trackingState < TRACKING_PENDING ||
+            trackingState > TRACKING_EXPIRED) {
+            self.SetError("invalid_anchor_update"); return false;
+        }
+        var i: int32 = 0;
+        while (i < self.Anchors.Len()) {
+            let a = self.Anchors.Get(i);
+            if (a.Id == id) {
+                let updated = new Anchor { Id: a.Id, Pose: CopyPose(pose),
+                    Label: a.Label, TrackingState: trackingState,
+                    ExpiresAtTick: self.Tick + self.AnchorTtlTicks };
+                self.Anchors.Set(i, updated);
+                self.ClearError();
+                return true;
+            }
+            i += 1;
+        }
+        self.SetError("anchor_not_found");
+        return false;
+    }
+
+    pub fn RemoveAnchor(id: string) -> bool {
+        if (!self.RequireRunning()) { return false; }
+        if (!self.RequireCapability(CAP_ANCHORS)) { return false; }
+        var i: int32 = 0;
+        while (i < self.Anchors.Len()) {
+            if (self.Anchors.Get(i).Id == id) {
+                self.Anchors.RemoveAt(i);
+                self.ClearError();
+                return true;
+            }
+            i += 1;
+        }
+        self.SetError("anchor_not_found");
+        return false;
+    }
+
+    pub fn SetController(state: ControllerState) -> bool {
+        if (!self.RequireRunning()) { return false; }
+        if (!self.RequireCapability(CAP_CONTROLLERS)) { return false; }
+        if (!IsValidId(state.Id) || !IsValidPose(state.Pose) ||
+            state.Buttons < 0 || state.Buttons > 255) {
+            self.SetError("invalid_controller_state"); return false;
+        }
+        var insertAt: int32 = 0;
+        var existing: int32 = -1;
+        var i: int32 = 0;
+        while (i < self.Controllers.Len()) {
+            let cur = self.Controllers.Get(i);
+            if (cur.Id == state.Id) { existing = i; }
+            if (cur.Id < state.Id) { insertAt = i + 1; }
+            i += 1;
+        }
+        if (existing < 0 && self.Controllers.Len() >= MAX_CONTROLLERS) {
+            self.SetError("controller_capacity_exceeded"); return false;
+        }
+        let copy = CopyController(state);
+        if (existing >= 0) {
+            self.Controllers.Set(existing, copy);
+        } else {
+            self.Controllers.Insert(insertAt, copy);
+        }
+        self.ClearError();
+        return true;
+    }
+
+    pub fn ControllerAt(index: int32) -> ControllerState {
+        if (index < 0 || index >= self.Controllers.Len()) { return EmptyController(); }
+        return CopyController(self.Controllers.Get(index));
+    }
+
+    // Deterministic symmetric stereo views: left, center, right.
+    // Left and right positions are exact +/- rotations of ipd/2 around the
+    // head pose so Left + Right == 2 * Center bit-for-bit in Q16.
+    pub fn EyeViews(ipdQ16: int64, width: int32, height: int32) -> List<ViewEye> {
+        let out: List<ViewEye> = List.New();
+        if (!self.RequireRunning()) { return out; }
+        if (!self.RequireCapability(CAP_STEREO)) { return out; }
+        if (ipdQ16 < 0 || ipdQ16 > MAX_Q16_COORD || width < 1 || height < 1 ||
+            width > 16384 || height > 16384) {
+            self.SetError("invalid_stereo_params");
+            return out;
+        }
+        let half = ipdQ16 / 2;
+        let offset = RotateQ16(new Vec3Q16 { X: half, Y: 0, Z: 0 }, self.Pose.Rotation);
+        let center = CopyVec3(self.Pose.Position);
+        let left = new Vec3Q16 { X: center.X - offset.X,
+            Y: center.Y - offset.Y, Z: center.Z - offset.Z };
+        let right = new Vec3Q16 { X: center.X + offset.X,
+            Y: center.Y + offset.Y, Z: center.Z + offset.Z };
+        let fov = DEFAULT_FOV_Q16;
+        let near = DEFAULT_NEAR_Q16;
+        let far = DEFAULT_FAR_Q16;
+        let aspect = ((width as int64) * Q16_ONE) / (height as int64);
+        let rot = CopyQuat(self.Pose.Rotation);
+        out.Push(new ViewEye { Eye: EYE_LEFT,
+            Pose: new PoseQ16 { Position: left, Rotation: CopyQuat(rot) },
+            FovQ16: fov, AspectQ16: aspect, NearQ16: near, FarQ16: far,
+            Width: width, Height: height });
+        out.Push(new ViewEye { Eye: EYE_CENTER,
+            Pose: new PoseQ16 { Position: center, Rotation: CopyQuat(rot) },
+            FovQ16: fov, AspectQ16: aspect, NearQ16: near, FarQ16: far,
+            Width: width, Height: height });
+        out.Push(new ViewEye { Eye: EYE_RIGHT,
+            Pose: new PoseQ16 { Position: right, Rotation: CopyQuat(rot) },
+            FovQ16: fov, AspectQ16: aspect, NearQ16: near, FarQ16: far,
+            Width: width, Height: height });
+        self.ClearError();
+        return out;
+    }
+
+    // Deterministic rolling digest of canonical snapshot bytes (FNV-style,
+    // modulo prime, no bitwise operators or random source).
+    pub fn FrameHash() -> int64 {
+        let bytes = self.Snapshot().AsBytes();
+        var h: int64 = 2166136261;
+        var i: int32 = 0;
+        while (i < bytes.Len()) {
+            h = (h * 131 + ((bytes[i] as int64) + 1)) % 2147483647;
+            i += 1;
+        }
+        return h;
+    }
+
+    pub fn Snapshot() -> string { return EncodeState(self, true); }
+
+    // Apply a validated JSON payload atomically after capability checks.
+    pub fn ApplyPayloadDoc(doc: json) -> bool {
+        let tick = Json.AsI64(Json.Get(doc, "tick"));
+        if (tick < self.Tick) {
+            self.SetError("stale_frame_tick");
+            return false;
+        }
+        self.Tick = tick;
+        self.Pose = JsonPoseFromDoc(Json.Get(doc, "pose"));
+        self.TrackingConfidenceQ16 = Json.AsI64(Json.Get(doc, "confidenceQ16"));
+        let planes = Json.Get(doc, "planes");
+        if (Json.Len(planes) > 0 && !self.RequireCapability(CAP_PLANE_DETECTION)) { return false; }
+        let anchors = Json.Get(doc, "anchors");
+        if (Json.Len(anchors) > 0 && !self.RequireCapability(CAP_ANCHORS)) { return false; }
+        let controllers = Json.Get(doc, "controllers");
+        if (Json.Len(controllers) > 0 && !self.RequireCapability(CAP_CONTROLLERS)) { return false; }
+        self.Planes = List.New();
+        var i: int32 = 0;
+        while (i < Json.Len(planes)) {
+            self.Planes.Push(JsonPlaneFromDoc(Json.Get(planes, "[" + ToString(i) + "]")));
+            i += 1;
+        }
+        self.Anchors = List.New();
+        i = 0;
+        while (i < Json.Len(anchors)) {
+            self.Anchors.Push(JsonAnchorFromDoc(Json.Get(anchors, "[" + ToString(i) + "]")));
+            i += 1;
+        }
+        self.Controllers = List.New();
+        i = 0;
+        while (i < Json.Len(controllers)) {
+            self.Controllers.Push(JsonControllerFromDoc(Json.Get(controllers, "[" + ToString(i) + "]")));
+            i += 1;
+        }
+        self.ClearError();
+        return true;
+    }
+
+    pub fn Restore(text: string) -> bool {
+        let reason = CheckStateJson(text, true);
+        if (reason != "") {
+            self.SetError(reason);
+            return false;
+        }
+        let doc = Json.Parse(text);
+        let state = Json.AsI64(Json.Get(doc, "state")) as int32;
+        if (state < SESSION_IDLE || state > SESSION_STOPPED) {
+            self.SetError("invalid_snapshot_state");
+            return false;
+        }
+        let caps = new FeatureCaps {
+            planeDetection: Json.AsBool(Json.Get(doc, "caps.planeDetection")),
+            hitTest: Json.AsBool(Json.Get(doc, "caps.hitTest")),
+            anchors: Json.AsBool(Json.Get(doc, "caps.anchors")),
+            handTracking: Json.AsBool(Json.Get(doc, "caps.handTracking")),
+            controllers: Json.AsBool(Json.Get(doc, "caps.controllers")),
+            stereo: Json.AsBool(Json.Get(doc, "caps.stereo")),
+            passthrough: Json.AsBool(Json.Get(doc, "caps.passthrough")),
+            depth: Json.AsBool(Json.Get(doc, "caps.depth"))
+        };
+        let fresh = new Session { State: state, Tick: Json.AsI64(Json.Get(doc, "tick")),
+            Caps: caps, Pose: IdentityPose(), TrackingConfidenceQ16: 0,
+            TargetConfidenceQ16: 0, StartDeadlineTick: 0,
+            PlaneTtlTicks: DEFAULT_PLANE_TTL_TICKS,
+            AnchorTtlTicks: DEFAULT_ANCHOR_TTL_TICKS,
+            ExpiredPlanes: 0, ExpiredAnchors: 0, Steps: 0,
+            Planes: List.New(), Anchors: List.New(),
+            Controllers: List.New(), LastError: "" };
+        if (!fresh.ApplyPayloadDoc(doc)) {
+            self.SetError("invalid_snapshot_payload");
+            return false;
+        }
+        fresh.TrackingConfidenceQ16 = Json.AsI64(Json.Get(doc, "confidenceQ16"));
+        fresh.TargetConfidenceQ16 = Json.AsI64(Json.Get(doc, "targetConfidenceQ16"));
+        fresh.StartDeadlineTick = Json.AsI64(Json.Get(doc, "startDeadlineTick"));
+        fresh.PlaneTtlTicks = Json.AsI64(Json.Get(doc, "planeTtlTicks"));
+        fresh.AnchorTtlTicks = Json.AsI64(Json.Get(doc, "anchorTtlTicks"));
+        fresh.ExpiredPlanes = Json.AsI64(Json.Get(doc, "expiredPlanes"));
+        fresh.ExpiredAnchors = Json.AsI64(Json.Get(doc, "expiredAnchors"));
+        fresh.Steps = Json.AsI64(Json.Get(doc, "steps"));
+        fresh.LastError = Json.AsString(Json.Get(doc, "lastError"));
+        self.State = fresh.State;
+        self.Tick = fresh.Tick;
+        self.Caps = CopyCaps(fresh.Caps);
+        self.Pose = CopyPose(fresh.Pose);
+        self.TrackingConfidenceQ16 = fresh.TrackingConfidenceQ16;
+        self.TargetConfidenceQ16 = fresh.TargetConfidenceQ16;
+        self.StartDeadlineTick = fresh.StartDeadlineTick;
+        self.PlaneTtlTicks = fresh.PlaneTtlTicks;
+        self.AnchorTtlTicks = fresh.AnchorTtlTicks;
+        self.ExpiredPlanes = fresh.ExpiredPlanes;
+        self.ExpiredAnchors = fresh.ExpiredAnchors;
+        self.Steps = fresh.Steps;
+        self.Planes = fresh.Planes;
+        self.Anchors = fresh.Anchors;
+        self.Controllers = fresh.Controllers;
+        self.LastError = fresh.LastError;
+        return true;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Canonical JSON encoding (shared by EncodeFrame and Snapshot)
+// ---------------------------------------------------------------------------
+
+fn JsonCaps(c: FeatureCaps) -> json {
+    let o = Json.Object();
+    Json.Put(o, CAP_PLANE_DETECTION, Json.FromBool(c.planeDetection));
+    Json.Put(o, CAP_HIT_TEST, Json.FromBool(c.hitTest));
+    Json.Put(o, CAP_ANCHORS, Json.FromBool(c.anchors));
+    Json.Put(o, CAP_HAND_TRACKING, Json.FromBool(c.handTracking));
+    Json.Put(o, CAP_CONTROLLERS, Json.FromBool(c.controllers));
+    Json.Put(o, CAP_STEREO, Json.FromBool(c.stereo));
+    Json.Put(o, CAP_PASSTHROUGH, Json.FromBool(c.passthrough));
+    Json.Put(o, CAP_DEPTH, Json.FromBool(c.depth));
+    return o;
+}
+
+fn JsonVec3(v: Vec3Q16) -> json {
+    let a = Json.Array();
+    Json.Push(a, Json.FromI64(v.X));
+    Json.Push(a, Json.FromI64(v.Y));
+    Json.Push(a, Json.FromI64(v.Z));
+    return a;
+}
+
+fn JsonPose(p: PoseQ16) -> json {
+    let o = Json.Object();
+    Json.Put(o, "position", JsonVec3(p.Position));
+    let q = Json.Array();
+    Json.Push(q, Json.FromI64(p.Rotation.X));
+    Json.Push(q, Json.FromI64(p.Rotation.Y));
+    Json.Push(q, Json.FromI64(p.Rotation.Z));
+    Json.Push(q, Json.FromI64(p.Rotation.W));
+    Json.Put(o, "rotation", q);
+    return o;
+}
+
+fn JsonPlane(p: PlaneQ16) -> json {
+    let o = Json.Object();
+    Json.Put(o, "id", Json.FromString(p.Id));
+    Json.Put(o, "kind", Json.FromI64(p.Kind as int64));
+    Json.Put(o, "center", JsonVec3(p.Center));
+    Json.Put(o, "normal", JsonVec3(p.Normal));
+    Json.Put(o, "extent", JsonVec3(p.Extent));
+    Json.Put(o, "confidenceQ16", Json.FromI64(p.ConfidenceQ16));
+    Json.Put(o, "expiresAtTick", Json.FromI64(p.ExpiresAtTick));
+    return o;
+}
+
+fn JsonAnchor(a: Anchor) -> json {
+    let o = Json.Object();
+    Json.Put(o, "id", Json.FromString(a.Id));
+    Json.Put(o, "pose", JsonPose(a.Pose));
+    Json.Put(o, "label", Json.FromString(a.Label));
+    Json.Put(o, "trackingState", Json.FromI64(a.TrackingState as int64));
+    Json.Put(o, "expiresAtTick", Json.FromI64(a.ExpiresAtTick));
+    return o;
+}
+
+fn JsonController(c: ControllerState) -> json {
+    let o = Json.Object();
+    Json.Put(o, "id", Json.FromString(c.Id));
+    Json.Put(o, "pose", JsonPose(c.Pose));
+    Json.Put(o, "trigger", Json.FromBool(c.Trigger));
+    Json.Put(o, "squeeze", Json.FromBool(c.Squeeze));
+    Json.Put(o, "grip", Json.FromBool(c.Grip));
+    Json.Put(o, "select", Json.FromBool(c.Select));
+    Json.Put(o, "buttons", Json.FromI64(c.Buttons as int64));
+    return o;
+}
+
+pub fn CapsToJson(c: FeatureCaps) -> string { return Json.Stringify(JsonCaps(c)); }
+
+pub fn EncodeState(s: Session, isSnapshot: bool) -> string {
+    let o = Json.Object();
+    if (isSnapshot) {
+        Json.Put(o, "format", Json.FromString(SNAPSHOT_FORMAT));
+        Json.Put(o, "state", Json.FromI64(s.State as int64));
+    } else {
+        Json.Put(o, "format", Json.FromString(ENVELOPE_FORMAT));
+    }
+    Json.Put(o, "tick", Json.FromI64(s.Tick));
+    Json.Put(o, "caps", JsonCaps(s.Caps));
+    Json.Put(o, "confidenceQ16", Json.FromI64(s.TrackingConfidenceQ16));
+    Json.Put(o, "pose", JsonPose(s.Pose));
+    let planes = Json.Array();
+    var i: int32 = 0;
+    while (i < s.Planes.Len()) {
+        Json.Push(planes, JsonPlane(s.Planes.Get(i)));
+        i += 1;
+    }
+    Json.Put(o, "planes", planes);
+    let anchors = Json.Array();
+    i = 0;
+    while (i < s.Anchors.Len()) {
+        Json.Push(anchors, JsonAnchor(s.Anchors.Get(i)));
+        i += 1;
+    }
+    Json.Put(o, "anchors", anchors);
+    let controllers = Json.Array();
+    i = 0;
+    while (i < s.Controllers.Len()) {
+        Json.Push(controllers, JsonController(s.Controllers.Get(i)));
+        i += 1;
+    }
+    Json.Put(o, "controllers", controllers);
+    if (isSnapshot) {
+        Json.Put(o, "targetConfidenceQ16", Json.FromI64(s.TargetConfidenceQ16));
+        Json.Put(o, "startDeadlineTick", Json.FromI64(s.StartDeadlineTick));
+        Json.Put(o, "planeTtlTicks", Json.FromI64(s.PlaneTtlTicks));
+        Json.Put(o, "anchorTtlTicks", Json.FromI64(s.AnchorTtlTicks));
+        Json.Put(o, "expiredPlanes", Json.FromI64(s.ExpiredPlanes));
+        Json.Put(o, "expiredAnchors", Json.FromI64(s.ExpiredAnchors));
+        Json.Put(o, "steps", Json.FromI64(s.Steps));
+        Json.Put(o, "lastError", Json.FromString(s.LastError));
+    }
+    return Json.Stringify(o);
+}
+
+// ---------------------------------------------------------------------------
+// Bounded strict token reader (no exceptions, no silent coercion)
+// ---------------------------------------------------------------------------
+
+pub let SCHEMA_CAPS: int32 = 1;
+pub let SCHEMA_POSE: int32 = 2;
+pub let SCHEMA_PLANE: int32 = 3;
+pub let SCHEMA_ANCHOR: int32 = 4;
+pub let SCHEMA_CONTROLLER: int32 = 5;
+pub let SCHEMA_ENVELOPE: int32 = 6;
+pub let SCHEMA_SNAPSHOT: int32 = 7;
+
+pub class Reader {
+    data: bytes;
+    ok: bool;
+    code: string;
+    tokens: List<jsonwire.Token>;
+
+    pub fn Fail(reason: string) { self.ok = false; self.code = reason; }
+    pub fn Reason() -> string { return self.code; }
+    pub fn Valid() -> bool { return self.ok && self.code == ""; }
+
+    pub fn Kind(i: int32) -> string {
+        if (i < 0 || i >= self.tokens.Len()) { return ""; }
+        return self.tokens.Get(i).kind;
+    }
+
+    pub fn Expect(i: int32, kind: string) -> bool {
+        if (self.Kind(i) != kind) {
+            self.Fail("expected_" + kind + "_at_" + ToString(i));
+            return false;
+        }
+        return true;
+    }
+
+    pub fn Text(i: int32, maxLen: int32) -> string {
+        if (!self.ok) { return ""; }
+        if (!self.Expect(i, "string")) { return ""; }
+        let t = self.tokens.Get(i);
+        let d = jsonwire.decode_string_window(self.data, t.start, t.end - t.start,
+            maxLen, maxLen);
+        if (!d.ok) { self.Fail(d.code); return ""; }
+        return d.data.AsString();
+    }
+
+    pub fn Key(i: int32, maxLen: int32) -> string {
+        if (!self.ok) { return ""; }
+        if (!self.Expect(i, "key")) { return ""; }
+        let t = self.tokens.Get(i);
+        let d = jsonwire.decode_string_window(self.data, t.start, t.end - t.start,
+            maxLen, maxLen);
+        if (!d.ok) { self.Fail(d.code); return ""; }
+        return d.data.AsString();
+    }
+
+    pub fn Int(i: int32, lo: int64, hi: int64) -> int64 {
+        if (!self.ok) { return 0; }
+        if (!self.Expect(i, "number")) { return 0; }
+        let t = self.tokens.Get(i);
+        let n = jsonwire.read_i64_window(self.data, t.start, t.end - t.start);
+        if (!n.ok) { self.Fail(n.code); return 0; }
+        if (n.value < lo || n.value > hi) { self.Fail("integer_out_of_range"); return 0; }
+        return n.value;
+    }
+
+    pub fn Bool(i: int32) -> bool {
+        if (!self.ok) { return false; }
+        let k = self.Kind(i);
+        if (k == "true") { return true; }
+        if (k == "false") { return false; }
+        self.Fail("expected_bool_at_" + ToString(i));
+        return false;
+    }
+
+    // Consumes [v0, v1, ...] of exact Q16 integers.
+    pub fn Vec(i: int32, count: int32) -> int32 {
+        if (!self.ok || !self.Expect(i, "array_start")) { return -1; }
+        var at = i + 1;
+        var n: int32 = 0;
+        while (n < count && self.ok) {
+            self.Int(at, -MAX_Q16_COORD, MAX_Q16_COORD);
+            if (!self.ok) { return -1; }
+            at += 1;
+            n += 1;
+            if (n < count) {
+                if (!self.Expect(at, "comma")) { return -1; }
+                at += 1;
+            }
+        }
+        if (!self.Expect(at, "array_end")) { return -1; }
+        return at + 1;
+    }
+
+    pub fn CheckField(i: int32, schema: int32, key: string) -> int32 {
+        if (!self.ok) { return -1; }
+        if (schema == SCHEMA_CAPS) {
+            if (key == CAP_PLANE_DETECTION || key == CAP_HIT_TEST ||
+                key == CAP_ANCHORS || key == CAP_HAND_TRACKING ||
+                key == CAP_CONTROLLERS || key == CAP_STEREO ||
+                key == CAP_PASSTHROUGH || key == CAP_DEPTH) {
+                self.Bool(i);
+                if (!self.ok) { return -1; }
+                return i + 1;
+            }
+            self.Fail("unknown_caps_field:" + key);
+            return -1;
+        }
+        if (schema == SCHEMA_POSE) {
+            if (key == "position") { return self.Vec(i, 3); }
+            if (key == "rotation") { return self.Vec(i, 4); }
+            self.Fail("unknown_pose_field:" + key);
+            return -1;
+        }
+        if (schema == SCHEMA_PLANE) {
+            if (key == "id") { self.Text(i, MAX_ID_LEN); if (!self.ok) { return -1; } return i + 1; }
+            if (key == "kind" || key == "confidenceQ16") {
+                var hi: int64 = Q16_ONE;
+                if (key == "kind") { hi = 2; }
+                self.Int(i, 0, hi);
+                if (!self.ok) { return -1; }
+                return i + 1;
+            }
+            if (key == "center" || key == "normal" || key == "extent") {
+                return self.Vec(i, 3);
+            }
+            if (key == "expiresAtTick") {
+                self.Int(i, 0, 1000000000000);
+                if (!self.ok) { return -1; }
+                return i + 1;
+            }
+            self.Fail("unknown_plane_field:" + key);
+            return -1;
+        }
+        if (schema == SCHEMA_ANCHOR) {
+            if (key == "id") { self.Text(i, MAX_ID_LEN); if (!self.ok) { return -1; } return i + 1; }
+            if (key == "label") { self.Text(i, MAX_LABEL_LEN); if (!self.ok) { return -1; } return i + 1; }
+            if (key == "pose") { return self.Object(i, SCHEMA_POSE); }
+            if (key == "trackingState") { self.Int(i, 0, 3); if (!self.ok) { return -1; } return i + 1; }
+            if (key == "expiresAtTick") { self.Int(i, 0, 1000000000000); if (!self.ok) { return -1; } return i + 1; }
+            self.Fail("unknown_anchor_field:" + key);
+            return -1;
+        }
+        if (schema == SCHEMA_CONTROLLER) {
+            if (key == "id") { self.Text(i, MAX_ID_LEN); if (!self.ok) { return -1; } return i + 1; }
+            if (key == "pose") { return self.Object(i, SCHEMA_POSE); }
+            if (key == "trigger" || key == "squeeze" || key == "grip" || key == "select") {
+                self.Bool(i);
+                if (!self.ok) { return -1; }
+                return i + 1;
+            }
+            if (key == "buttons") { self.Int(i, 0, 255); if (!self.ok) { return -1; } return i + 1; }
+            self.Fail("unknown_controller_field:" + key);
+            return -1;
+        }
+        if (schema == SCHEMA_ENVELOPE || schema == SCHEMA_SNAPSHOT) {
+            if (key == "format") { self.Text(i, 32); if (!self.ok) { return -1; } return i + 1; }
+            if (key == "tick") { self.Int(i, 0, 1000000000000); if (!self.ok) { return -1; } return i + 1; }
+            if (key == "confidenceQ16") { self.Int(i, 0, Q16_ONE); if (!self.ok) { return -1; } return i + 1; }
+            if (key == "caps") { return self.Object(i, SCHEMA_CAPS); }
+            if (key == "pose") { return self.Object(i, SCHEMA_POSE); }
+            if (key == "planes") { return self.Array(i, SCHEMA_PLANE, MAX_PLANES); }
+            if (key == "anchors") { return self.Array(i, SCHEMA_ANCHOR, MAX_ANCHORS); }
+            if (key == "controllers") { return self.Array(i, SCHEMA_CONTROLLER, MAX_CONTROLLERS); }
+            if (schema == SCHEMA_SNAPSHOT) {
+                if (key == "state") { self.Int(i, 0, 4); if (!self.ok) { return -1; } return i + 1; }
+                if (key == "lastError") { self.Text(i, 256); if (!self.ok) { return -1; } return i + 1; }
+                if (key == "targetConfidenceQ16") { self.Int(i, 0, Q16_ONE); if (!self.ok) { return -1; } return i + 1; }
+                if (key == "startDeadlineTick" || key == "planeTtlTicks" ||
+                    key == "anchorTtlTicks" || key == "expiredPlanes" ||
+                    key == "expiredAnchors" || key == "steps") {
+                    self.Int(i, 0, 1000000000000);
+                    if (!self.ok) { return -1; }
+                    return i + 1;
+                }
+            }
+            self.Fail("unknown_envelope_field:" + key);
+            return -1;
+        }
+        self.Fail("unknown_schema");
+        return -1;
+    }
+
+    pub fn Array(i: int32, schema: int32, limit: int32) -> int32 {
+        if (!self.ok || !self.Expect(i, "array_start")) { return -1; }
+        var at = i + 1;
+        var count: int32 = 0;
+        var prevId: string = "";
+        while (self.ok) {
+            if (self.Kind(at) == "array_end") {
+                return at + 1;
+            }
+            if (count > 0) {
+                if (!self.Expect(at, "comma")) { return -1; }
+                at += 1;
+            }
+            if (count >= limit) { self.Fail("array_limit"); return -1; }
+            let itemStart = at;
+            if (schema == SCHEMA_PLANE) {
+                at = self.Object(at, SCHEMA_PLANE);
+                let id = self.ObjectString(itemStart, "id");
+                if (self.ok && id <= prevId) { self.Fail("ids_not_strictly_ordered"); return -1; }
+                prevId = id;
+            } else if (schema == SCHEMA_ANCHOR) {
+                at = self.Object(at, SCHEMA_ANCHOR);
+                let id = self.ObjectString(itemStart, "id");
+                if (self.ok && id <= prevId) { self.Fail("ids_not_strictly_ordered"); return -1; }
+                prevId = id;
+            } else if (schema == SCHEMA_CONTROLLER) {
+                at = self.Object(at, SCHEMA_CONTROLLER);
+                let id = self.ObjectString(itemStart, "id");
+                if (self.ok && id <= prevId) { self.Fail("ids_not_strictly_ordered"); return -1; }
+                prevId = id;
+            } else {
+                self.Fail("unsupported_array_schema");
+                return -1;
+            }
+            if (!self.ok) { return -1; }
+            count += 1;
+        }
+        return -1;
+    }
+
+    // Read a top-level string field of an object starting at i without
+    // consuming the object (used for stable id ordering checks).
+    pub fn ObjectString(i: int32, field: string) -> string {
+        if (!self.ok || !self.Expect(i, "object_start")) { return ""; }
+        var at = i + 1;
+        var count: int32 = 0;
+        while (self.ok) {
+            if (self.Kind(at) == "object_end") { return ""; }
+            if (count > 0) {
+                if (!self.Expect(at, "comma")) { return ""; }
+                at += 1;
+            }
+            let key = self.Key(at, MAX_ID_LEN);
+            if (!self.ok) { return ""; }
+            if (!self.Expect(at + 1, "colon")) { return ""; }
+            if (key == field) { return self.Text(at + 2, MAX_ID_LEN); }
+            at = self.SkipValue(at + 2);
+            if (!self.ok) { return ""; }
+            count += 1;
+        }
+        return "";
+    }
+
+    pub fn SkipValue(i: int32) -> int32 {
+        if (!self.ok) { return -1; }
+        let k = self.Kind(i);
+        if (k == "object_start" || k == "array_start") {
+            var depth: int32 = 0;
+            var at = i;
+            while (at < self.tokens.Len()) {
+                let cur = self.Kind(at);
+                if (cur == "object_start" || cur == "array_start") { depth += 1; }
+                if (cur == "object_end" || cur == "array_end") {
+                    depth -= 1;
+                    if (depth == 0) { return at + 1; }
+                }
+                at += 1;
+            }
+            self.Fail("unterminated_container");
+            return -1;
+        }
+        if (k == "string" || k == "number" || k == "true" ||
+            k == "false" || k == "null") {
+            return i + 1;
+        }
+        self.Fail("expected_value_at_" + ToString(i));
+        return -1;
+    }
+
+    // Strict object validator: exact required key set, no duplicates,
+    // no unknown keys, any key order.
+    pub fn Object(i: int32, schema: int32) -> int32 {
+        if (!self.ok || !self.Expect(i, "object_start")) { return -1; }
+        let required = SchemaKeys(schema);
+        let seen: List<string> = List.New();
+        var at = i + 1;
+        var count: int32 = 0;
+        while (self.ok) {
+            if (self.Kind(at) == "object_end") {
+                var r: int32 = 0;
+                while (r < required.Len() && self.ok) {
+                    if (!ContainsString(seen, required.Get(r))) {
+                        self.Fail("missing_field:" + required.Get(r));
+                        return -1;
+                    }
+                    r += 1;
+                }
+                return at + 1;
+            }
+            if (count > 0) {
+                if (!self.Expect(at, "comma")) { return -1; }
+                at += 1;
+            }
+            let key = self.Key(at, MAX_ID_LEN);
+            if (!self.ok) { return -1; }
+            if (ContainsString(seen, key)) {
+                self.Fail("duplicate_field:" + key);
+                return -1;
+            }
+            seen.Push(key);
+            if (!self.Expect(at + 1, "colon")) { return -1; }
+            at = self.CheckField(at + 2, schema, key);
+            if (!self.ok) { return -1; }
+            count += 1;
+        }
+        return -1;
+    }
+}
+
+fn ContainsString(list: List<string>, value: string) -> bool {
+    var i: int32 = 0;
+    while (i < list.Len()) {
+        if (list.Get(i) == value) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn SchemaKeys(schema: int32) -> List<string> {
+    let keys: List<string> = List.New();
+    if (schema == SCHEMA_CAPS) {
+        keys.Push(CAP_PLANE_DETECTION);
+        keys.Push(CAP_HIT_TEST);
+        keys.Push(CAP_ANCHORS);
+        keys.Push(CAP_HAND_TRACKING);
+        keys.Push(CAP_CONTROLLERS);
+        keys.Push(CAP_STEREO);
+        keys.Push(CAP_PASSTHROUGH);
+        keys.Push(CAP_DEPTH);
+    } else if (schema == SCHEMA_POSE) {
+        keys.Push("position");
+        keys.Push("rotation");
+    } else if (schema == SCHEMA_PLANE) {
+        keys.Push("id");
+        keys.Push("kind");
+        keys.Push("center");
+        keys.Push("normal");
+        keys.Push("extent");
+        keys.Push("confidenceQ16");
+        keys.Push("expiresAtTick");
+    } else if (schema == SCHEMA_ANCHOR) {
+        keys.Push("id");
+        keys.Push("pose");
+        keys.Push("label");
+        keys.Push("trackingState");
+        keys.Push("expiresAtTick");
+    } else if (schema == SCHEMA_CONTROLLER) {
+        keys.Push("id");
+        keys.Push("pose");
+        keys.Push("trigger");
+        keys.Push("squeeze");
+        keys.Push("grip");
+        keys.Push("select");
+        keys.Push("buttons");
+    } else if (schema == SCHEMA_ENVELOPE) {
+        keys.Push("format");
+        keys.Push("tick");
+        keys.Push("caps");
+        keys.Push("confidenceQ16");
+        keys.Push("pose");
+        keys.Push("planes");
+        keys.Push("anchors");
+        keys.Push("controllers");
+    } else if (schema == SCHEMA_SNAPSHOT) {
+        keys.Push("format");
+        keys.Push("state");
+        keys.Push("tick");
+        keys.Push("caps");
+        keys.Push("confidenceQ16");
+        keys.Push("pose");
+        keys.Push("planes");
+        keys.Push("anchors");
+        keys.Push("controllers");
+        keys.Push("targetConfidenceQ16");
+        keys.Push("startDeadlineTick");
+        keys.Push("planeTtlTicks");
+        keys.Push("anchorTtlTicks");
+        keys.Push("expiredPlanes");
+        keys.Push("expiredAnchors");
+        keys.Push("steps");
+        keys.Push("lastError");
+    }
+    return keys;
+}
+
+pub fn MakeReader(scan: jsonwire.Scan) -> Reader {
+    let toks: List<jsonwire.Token> = List.New();
+    var i: int32 = 0;
+    while (i < scan.tokens.Len()) {
+        let t = scan.tokens.Get(i);
+        toks.Push(new jsonwire.Token { kind: t.kind, start: t.start, end: t.end });
+        i += 1;
+    }
+    return new Reader { data: scan.data.Slice(0, scan.data.Len()), ok: scan.ok,
+        code: scan.code, tokens: toks };
+}
+
+pub fn NewReader(text: string, maxBytes: int32) -> Reader {
+    let data = text.AsBytes();
+    if (data.Len() > maxBytes) {
+        let empty = jsonwire.scan_window(b"{}", 0, 2, 2, 1, 4);
+        let r = MakeReader(empty);
+        r.Fail("envelope_input_limit");
+        return r;
+    }
+    let scan = jsonwire.scan_window(data, 0, data.Len(), maxBytes,
+        MAX_JSON_DEPTH, MAX_JSON_TOKENS);
+    return MakeReader(scan);
+}
+
+pub fn CheckCapsText(text: string) -> string {
+    let r = NewReader(text, 4096);
+    if (!r.Valid()) { return "invalid_json:" + r.Reason(); }
+    r.Object(0, SCHEMA_CAPS);
+    if (!r.Valid()) { return r.Reason(); }
+    if (r.Kind(r.tokens.Len() - 1) != "object_end") { return "trailing_tokens"; }
+    return "";
+}
+
+pub fn CheckStateJson(text: string, allowSnapshot: bool) -> string {
+    let r = NewReader(text, MAX_ENVELOPE_BYTES);
+    if (!r.Valid()) { return "invalid_json:" + r.Reason(); }
+    var schema = SCHEMA_ENVELOPE;
+    var expected = ENVELOPE_FORMAT;
+    let fmt = r.ObjectString(0, "format");
+    if (!r.Valid()) { return "invalid_json:" + r.Reason(); }
+    if (allowSnapshot && fmt == SNAPSHOT_FORMAT) {
+        schema = SCHEMA_SNAPSHOT;
+        expected = SNAPSHOT_FORMAT;
+    }
+    if (fmt != expected) { return "unsupported_format"; }
+    r.Object(0, schema);
+    if (!r.Valid()) { return r.Reason(); }
+    if (r.Kind(r.tokens.Len() - 1) != "object_end") { return "trailing_tokens"; }
+    // Semantic checks on vectors that require non-zero normals / valid quats.
+    let doc = Json.Parse(text);
+    let pose = JsonPoseFromDoc(Json.Get(doc, "pose"));
+    if (!IsValidPose(pose)) { return "invalid_pose_q16"; }
+    let planes = Json.Get(doc, "planes");
+    var i: int32 = 0;
+    while (i < Json.Len(planes)) {
+        let p = JsonPlaneFromDoc(Json.Get(planes, "[" + ToString(i) + "]"));
+        if (NormSqQ16(p.Normal) < 16 || !IsValidVec3(p.Extent) ||
+            p.Extent.X < 0 || p.Extent.Y < 0 || p.Extent.Z < 0 ||
+            p.ConfidenceQ16 < 0 || p.ConfidenceQ16 > Q16_ONE) {
+            return "invalid_plane_semantics";
+        }
+        i += 1;
+    }
+    let anchors = Json.Get(doc, "anchors");
+    i = 0;
+    while (i < Json.Len(anchors)) {
+        let a = JsonAnchorFromDoc(Json.Get(anchors, "[" + ToString(i) + "]"));
+        if (!IsValidPose(a.Pose)) { return "invalid_anchor_pose"; }
+        i += 1;
+    }
+    let controllers = Json.Get(doc, "controllers");
+    i = 0;
+    while (i < Json.Len(controllers)) {
+        let c = JsonControllerFromDoc(Json.Get(controllers, "[" + ToString(i) + "]"));
+        if (!IsValidPose(c.Pose)) { return "invalid_controller_pose"; }
+        i += 1;
+    }
+    return "";
+}
+
+// ---------------------------------------------------------------------------
+// Typed decoding from a validated JSON document
+// ---------------------------------------------------------------------------
+
+fn JsonVec3FromDoc(v: json) -> Vec3Q16 {
+    return new Vec3Q16 {
+        X: Json.AsI64(Json.Get(v, "[0]")),
+        Y: Json.AsI64(Json.Get(v, "[1]")),
+        Z: Json.AsI64(Json.Get(v, "[2]"))
+    };
+}
+
+fn JsonPoseFromDoc(v: json) -> PoseQ16 {
+    return new PoseQ16 {
+        Position: JsonVec3FromDoc(Json.Get(v, "position")),
+        Rotation: new QuatQ16 {
+            X: Json.AsI64(Json.Get(v, "rotation[0]")),
+            Y: Json.AsI64(Json.Get(v, "rotation[1]")),
+            Z: Json.AsI64(Json.Get(v, "rotation[2]")),
+            W: Json.AsI64(Json.Get(v, "rotation[3]"))
+        }
+    };
+}
+
+fn JsonPlaneFromDoc(v: json) -> PlaneQ16 {
+    return new PlaneQ16 {
+        Id: Json.AsString(Json.Get(v, "id")),
+        Kind: Json.AsI64(Json.Get(v, "kind")) as int32,
+        Center: JsonVec3FromDoc(Json.Get(v, "center")),
+        Normal: JsonVec3FromDoc(Json.Get(v, "normal")),
+        Extent: JsonVec3FromDoc(Json.Get(v, "extent")),
+        ConfidenceQ16: Json.AsI64(Json.Get(v, "confidenceQ16")),
+        ExpiresAtTick: Json.AsI64(Json.Get(v, "expiresAtTick"))
+    };
+}
+
+fn JsonAnchorFromDoc(v: json) -> Anchor {
+    return new Anchor {
+        Id: Json.AsString(Json.Get(v, "id")),
+        Pose: JsonPoseFromDoc(Json.Get(v, "pose")),
+        Label: Json.AsString(Json.Get(v, "label")),
+        TrackingState: Json.AsI64(Json.Get(v, "trackingState")) as int32,
+        ExpiresAtTick: Json.AsI64(Json.Get(v, "expiresAtTick"))
+    };
+}
+
+fn JsonControllerFromDoc(v: json) -> ControllerState {
+    return new ControllerState {
+        Id: Json.AsString(Json.Get(v, "id")),
+        Pose: JsonPoseFromDoc(Json.Get(v, "pose")),
+        Trigger: Json.AsBool(Json.Get(v, "trigger")),
+        Squeeze: Json.AsBool(Json.Get(v, "squeeze")),
+        Grip: Json.AsBool(Json.Get(v, "grip")),
+        Select: Json.AsBool(Json.Get(v, "select")),
+        Buttons: Json.AsI64(Json.Get(v, "buttons")) as int32
+    };
+}
+
+pub fn ApplyFrame(s: Session, text: string) -> bool {
+    let reason = CheckStateJson(text, false);
+    if (reason != "") { s.SetError(reason); return false; }
+    if (!s.RequireRunning()) { return false; }
+    let doc = Json.Parse(text);
+    return s.ApplyPayloadDoc(doc);
+}
+
+// ---------------------------------------------------------------------------
+// Top-level API forwarding to ownership-safe Session methods
+// ---------------------------------------------------------------------------
+
+pub fn NewSession() -> Session {
+    return new Session { State: SESSION_IDLE, Tick: 0, Caps: EmptyCaps(),
+        Pose: IdentityPose(), TrackingConfidenceQ16: 0, TargetConfidenceQ16: 0,
+        StartDeadlineTick: 0, PlaneTtlTicks: DEFAULT_PLANE_TTL_TICKS,
+        AnchorTtlTicks: DEFAULT_ANCHOR_TTL_TICKS, ExpiredPlanes: 0,
+        ExpiredAnchors: 0, Steps: 0, Planes: List.New(), Anchors: List.New(),
+        Controllers: List.New(), LastError: "" };
+}
+pub fn Start(s: Session) -> bool { return s.Start(); }
+pub fn StartWithCaps(s: Session, caps: FeatureCaps) -> bool { return s.StartWithCaps(caps); }
+pub fn RequestFeature(s: Session, name: string) -> bool { return s.RequireCapability(name); }
+pub fn Pause(s: Session) -> bool { return s.Pause(); }
+pub fn Resume(s: Session) -> bool { return s.Resume(); }
+pub fn Stop(s: Session) -> bool { return s.Stop(); }
+pub fn Step(s: Session, dtTicks: int64) -> bool { return s.Step(dtTicks); }
+pub fn SetTrackingConfidence(s: Session, q16: int64) -> bool { return s.SetTrackingConfidence(q16); }
+pub fn SetPose(s: Session, pose: PoseQ16) -> bool { return s.SetPose(pose); }
+pub fn AddPlane(s: Session, plane: PlaneQ16) -> bool { return s.AddPlane(plane); }
+pub fn RemovePlane(s: Session, id: string) -> bool { return s.RemovePlane(id); }
+pub fn PlaneCount(s: Session) -> int32 { return s.PlaneCount(); }
+pub fn PlaneAt(s: Session, index: int32) -> PlaneQ16 { return s.PlaneAt(index); }
+pub fn FindPlane(s: Session, id: string) -> PlaneQ16 { return s.FindPlane(id); }
+pub fn HitTest(s: Session, rayOrigin: Vec3Q16, rayDir: Vec3Q16) -> HitResult {
+    return s.HitTest(rayOrigin, rayDir);
+}
+pub fn AddAnchor(s: Session, id: string, pose: PoseQ16, label: string) -> bool {
+    return s.AddAnchor(id, pose, label);
+}
+pub fn UpdateAnchor(s: Session, id: string, pose: PoseQ16, trackingState: int32) -> bool {
+    return s.UpdateAnchor(id, pose, trackingState);
+}
+pub fn RemoveAnchor(s: Session, id: string) -> bool { return s.RemoveAnchor(id); }
+pub fn AnchorCount(s: Session) -> int32 { return s.AnchorCount(); }
+pub fn AnchorAt(s: Session, index: int32) -> Anchor { return s.AnchorAt(index); }
+pub fn FindAnchor(s: Session, id: string) -> Anchor { return s.FindAnchor(id); }
+pub fn SetController(s: Session, state: ControllerState) -> bool { return s.SetController(state); }
+pub fn ControllerCount(s: Session) -> int32 { return s.ControllerCount(); }
+pub fn ControllerAt(s: Session, index: int32) -> ControllerState { return s.ControllerAt(index); }
+pub fn EyeViews(s: Session, ipdQ16: int64, width: int32, height: int32) -> List<ViewEye> {
+    return s.EyeViews(ipdQ16, width, height);
+}
+pub fn Snapshot(s: Session) -> string { return s.Snapshot(); }
+pub fn Restore(s: Session, text: string) -> bool { return s.Restore(text); }
+pub fn LastError(s: Session) -> string { return s.ErrorMessage(); }
+pub fn FrameHash(s: Session) -> int64 { return s.FrameHash(); }

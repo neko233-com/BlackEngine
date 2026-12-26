@@ -1,0 +1,176 @@
+// Optional bridge from Story233 Markdown and the existing dialog runtime into DialogueManager.
+// NOT imported by Lib.wang: the core manager stays dependency-free and pure Wang.
+import "../../blackengine-story/src/Lib.wang" as story;
+import "../../blackengine-dialog/src/Lib.wang" as dialog;
+import "Lib.wang" as dm;
+@Version("1")
+
+fn CommandText(cmd: story.StoryCommand) -> string {
+    let c: story.StoryCommand = cmd;
+    if (c.Params == "") { return c.Type; }
+    return c.Type + ":" + c.Params;
+}
+
+fn NodeCommands(node: story.Node) -> string {
+    let n: story.Node = node;
+    var out: string = "";
+    var i: int32 = 0;
+    while (i < n.Commands.Len()) {
+        if (out != "") { out += ";"; }
+        out += CommandText(n.Commands.Get(i));
+        i += 1;
+    }
+    return out;
+}
+
+fn FirstCommandParam(node: story.Node, typ: string, key: string) -> string {
+    let n: story.Node = node;
+    var i: int32 = 0;
+    while (i < n.Commands.Len()) {
+        let c = n.Commands.Get(i);
+        if (c.Type == typ) {
+            if (key == "") { return c.Params; }
+            return story.CommandParam(c, key);
+        }
+        i += 1;
+    }
+    return "";
+}
+
+fn NodeText(node: story.Node) -> string {
+    let n: story.Node = node;
+    if (n.Content != "") { return n.Content; }
+    if (n.Type == story.TYPE_DELAY) {
+        var dur: string = FirstCommandParam(n, "delay", "duration");
+        if (dur == "") { dur = FirstCommandParam(n, "delay", ""); }
+        if (dur == "") { return "[delay]"; }
+        return "[delay " + dur + "]";
+    }
+    if (n.Type == story.TYPE_BACKGROUND) {
+        var bg: string = FirstCommandParam(n, "background", "image");
+        if (bg == "") { bg = FirstCommandParam(n, "background", ""); }
+        if (bg == "") { return "[background]"; }
+        return "[background " + bg + "]";
+    }
+    if (n.Type == story.TYPE_VIDEO) {
+        var vid: string = FirstCommandParam(n, "video", "file");
+        if (vid == "") { vid = FirstCommandParam(n, "video", ""); }
+        if (vid == "") { return "[video]"; }
+        return "[video " + vid + "]";
+    }
+    if (n.Speaker != "") { return "..."; }
+    return "[end]";
+}
+
+class BridgeBuilder {
+    Vars: Map<string, string>;
+
+    fn SetVar(key: string, value: string) {
+        if (key != "") { self.Vars.Set(key, value); }
+    }
+}
+
+fn NodeLine(node: story.Node, builder: BridgeBuilder) -> dm.DialogueLine {
+    let n: story.Node = node;
+    let line = new dm.DialogueLine {
+        Id: n.Id, Speaker: n.Speaker, Text: NodeText(n),
+        Portrait: FirstCommandParam(n, "portrait", ""),
+        Emotion: FirstCommandParam(n, "emotion", ""),
+        Voice: FirstCommandParam(n, "voice", ""),
+        Next: n.NextId, Speed: 0.0, Choices: List.New()
+    };
+    let spd: string = FirstCommandParam(n, "speed", "cps");
+    if (spd != "") { line.Speed = story.ParseFloat(spd); }
+    else {
+        let rawSpeed: string = FirstCommandParam(n, "speed", "");
+        if (rawSpeed != "") { line.Speed = story.ParseFloat(rawSpeed); }
+    }
+    if (n.Condition != "") { builder.SetVar("condition." + n.Id, n.Condition); }
+    let cmdText: string = NodeCommands(n);
+    if (cmdText != "") { builder.SetVar("cmd." + n.Id, cmdText); }
+    var i: int32 = 0;
+    while (i < n.Options.Len()) {
+        let o = n.Options.Get(i);
+        var action: string = "";
+        if (i == 0) { action = cmdText; }
+        line.Choices.Push(new dm.DialogueChoice {
+            Text: o.Text, Next: o.NextId, Condition: o.Condition,
+            Record: o.RecordId, Action: action
+        });
+        i += 1;
+    }
+    return line;
+}
+
+pub fn FromStoryMarkdown(markdown: string) -> dm.Script {
+    let st: story.Story = story.Parse(markdown);
+    let s: dm.Script = new dm.Script {
+        Format: dm.FORMAT_ID, Id: st.StoryId, Start: st.StartId,
+        Lines: List.New(), Vars: Map.New(), Ok: false, Error: ""
+    };
+    if (s.Id == "") { s.Id = st.Title; }
+    if (s.Id == "") { s.Id = "story"; }
+    if (st.Nodes.Len() == 0) {
+        s.Error = "no_story_nodes";
+        return s;
+    }
+    let builder = new BridgeBuilder { Vars: Map.New() };
+    var i: int32 = 0;
+    while (i < st.Nodes.Len()) {
+        s.Lines.Push(NodeLine(st.Nodes.Get(i), builder));
+        i += 1;
+    }
+    let bk: [string] = builder.Vars.Keys();
+    i = 0;
+    while (i < bk.Len()) {
+        let k: string = bk.Get(i);
+        s.Vars.Set(k, builder.Vars.Get(k));
+        i += 1;
+    }
+    let encoded: string = dm.EncodeScript(s);
+    let checked: dm.Script = dm.ParseScript(encoded);
+    s.Ok = checked.Ok;
+    s.Error = checked.Error;
+    return s;
+}
+
+pub fn StartStory(m: dm.Manager, markdown: string) -> bool {
+    let sc: dm.Script = FromStoryMarkdown(markdown);
+    if (!sc.Ok || sc.Error != "") {
+        m.SetVar("last_story_error", sc.Error);
+        return false;
+    }
+    return dm.LoadScript(m, sc);
+}
+
+pub fn ToDialogBox(script: dm.Script, startId: string) -> dialog.Box {
+    let b: dialog.Box = dialog.New();
+    var i: int32 = 0;
+    while (i < script.Lines.Len()) {
+        let line = script.Lines.Get(i);
+        dialog.PushLine(b, line.Id, line.Speaker, line.Text, line.Voice, line.Portrait, line.Emotion);
+        i += 1;
+    }
+    i = 0;
+    while (i < script.Lines.Len()) {
+        let line = script.Lines.Get(i);
+        if (line.Speed > 0.0) { dialog.SetLineSpeed(b, line.Id, line.Speed); }
+        if (line.Next != "") { dialog.SetNext(b, line.Id, line.Next); }
+        var ci: int32 = 0;
+        while (ci < line.Choices.Len()) {
+            let c = line.Choices.Get(ci);
+            dialog.AddChoice(b, line.Id, c.Text, c.Next, c.Condition, c.Record, c.Action);
+            ci += 1;
+        }
+        i += 1;
+    }
+    let keys: [string] = script.Vars.Keys();
+    i = 0;
+    while (i < keys.Len()) {
+        let k: string = keys.Get(i);
+        dialog.SetVar(b, k, script.Vars.Get(k));
+        i += 1;
+    }
+    if (startId != "") { dialog.Start(b, startId); }
+    return b;
+}

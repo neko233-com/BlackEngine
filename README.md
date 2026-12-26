@@ -153,6 +153,17 @@ pwsh -NoProfile -File ./tools/be.ps1 sdk ensure SDK_TAPTAP   # 单个包
 
 详见[可选 SDK 宏系统](docs/sdk-macros.md)、[TapTap 小游戏](docs/taptap-minigame.md)与[TeamVoice](docs/team-voice.md)。语言编译器按 `Get-Wang` 解析（安装版 / `WANG_EXE` / `../wang/target/release`），官方 Wang 库由 `be libraries` 从当前编译器位置解析，不假设固定兄弟路径；独立 GUI 库 `../wang-gui` 按标签/锁文件解析。
 
+## 可选游戏 / 平台框架包
+
+按需在工程的 `wang.toml` 声明路径依赖，默认引擎、模板与玩家构建不强制引入：
+
+| 包 | 用途 | 验证 |
+|---|---|---|
+| `packages/BlackEngine-DialogueManager` | 对白管理器框架（`blackengine.dialogue/1`、打字机、自动/跳过、条件选项、变量/flags/seen、本地化说话人、快照、Story233/Dialog 桥接） | `tools/test-dialogue-manager.ps1` 15 VM + 15 native |
+| `packages/BlackEngine-AR-XR` | AR/XR 确定性 Q16 会话/锚点/平面/命中测试/双眼视图与 `arxr/1` 宿主信封契约（无 FFI） | `tools/test-ar-xr.ps1` 15 VM + 15 native；设备未验 |
+
+详见 [DialogueManager](docs/dialogue-manager.md)、[AR/XR](docs/ar-xr.md)。
+
 ## 引擎内部后端矩阵（不等于上方独立 Player 宿主）
 
 每格只有三种取值：`实测通过` / `未验证` / `[blocked] 原因`。
