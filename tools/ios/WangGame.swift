@@ -9,6 +9,9 @@ private final class WangGameState {
     var session: UInt64 = 0
     var designWidth: Int64 = 0
     var designHeight: Int64 = 0
+    private var lastCallStatus: Int32 = Int32(WANG_OK.rawValue)
+    private var textWrapperWarning = false
+    private var layoutWrapperWarning = false
 
     init?() {
         guard let url = Bundle.main.url(forResource: "gameplay", withExtension: "wanglib"),
@@ -36,10 +39,14 @@ private final class WangGameState {
             engine = nil
             return nil
         }
-        var speed = WangValue()
-        speed.kind = Int32(WANG_KIND_INT.rawValue)
-        speed.i = 1
-        guard let started = call("gameplay", "start", [speed]),
+        guard let api = call("", "project_frame_api", []),
+              api.kind == Int32(WANG_KIND_INT.rawValue), api.i == 2 else {
+            wang_embed_shutdown(e)
+            engine = nil
+            return nil
+        }
+        guard let started = call("", "project_create", []),
+              started.kind == Int32(WANG_KIND_OBJ.rawValue) || started.kind == Int32(WANG_KIND_HANDLE.rawValue),
               wang_embed_result_handle(e) != 0 else {
             wang_embed_shutdown(e)
             engine = nil
@@ -63,6 +70,7 @@ private final class WangGameState {
                 }
             }
         }
+        lastCallStatus = rc
         return rc == Int32(WANG_OK.rawValue) ? out : nil
     }
 
@@ -71,7 +79,7 @@ private final class WangGameState {
         var s = WangValue(); s.kind = Int32(WANG_KIND_HANDLE.rawValue); s.u = session
         var t = WangValue(); t.kind = Int32(WANG_KIND_INT.rawValue); t.i = Int64(steps)
         var k = WangValue(); k.kind = Int32(WANG_KIND_INT.rawValue); k.i = Int64(keys)
-        guard call("gameplay", "frame", [s, t, k]) != nil else { return 0 }
+        guard call("", "project_frame", [s, t, k]) != nil else { return 0 }
         let h = wang_embed_result_handle(e)
         guard h != 0 else { return 0 }
         defer { _ = wang_embed_value_release(e, h) }
@@ -94,7 +102,7 @@ private final class WangGameState {
         var s = WangValue(); s.kind = Int32(WANG_KIND_HANDLE.rawValue); s.u = session
         var wv = WangValue(); wv.kind = Int32(WANG_KIND_INT.rawValue); wv.i = w
         var hv = WangValue(); hv.kind = Int32(WANG_KIND_INT.rawValue); hv.i = hgt
-        guard call("gameplay", "sprites", [s, wv, hv]) != nil else { return -1 }
+        guard call("", "project_sprites", [s, wv, hv]) != nil else { return -1 }
         let h = wang_embed_result_handle(e)
         guard h != 0 else { return -1 }
         defer { _ = wang_embed_value_release(e, h) }
@@ -115,7 +123,16 @@ private final class WangGameState {
         var s = WangValue(); s.kind = Int32(WANG_KIND_HANDLE.rawValue); s.u = session
         var wv = WangValue(); wv.kind = Int32(WANG_KIND_INT.rawValue); wv.i = w
         var hv = WangValue(); hv.kind = Int32(WANG_KIND_INT.rawValue); hv.i = hgt
-        guard call("gameplay", "texts", [s, wv, hv]) != nil else { return -1 }
+        guard call("", "project_texts", [s, wv, hv]) != nil else {
+            if lastCallStatus == Int32(WANG_ERR_NO_FUNCTION.rawValue) {
+                if !textWrapperWarning {
+                    NSLog("BlackEngine: project_texts is not exported; gameplay text overlay is disabled")
+                    textWrapperWarning = true
+                }
+                return 0
+            }
+            return -1
+        }
         let h = wang_embed_result_handle(e)
         guard h != 0 else { return -1 }
         defer { _ = wang_embed_value_release(e, h) }
@@ -140,17 +157,27 @@ private final class WangGameState {
             var v = WangValue(); v.kind = Int32(WANG_KIND_INT.rawValue); v.i = Int64(value)
             args.append(v)
         }
-        guard let result = call("gameplay", "layout", args), result.kind == Int32(WANG_KIND_INT.rawValue) else { return 0 }
+        guard let result = call("", "project_layout", args) else {
+            if lastCallStatus == Int32(WANG_ERR_NO_FUNCTION.rawValue) {
+                if !layoutWrapperWarning {
+                    NSLog("BlackEngine: project_layout is not exported; safe-area gameplay layout is unchanged")
+                    layoutWrapperWarning = true
+                }
+                return 1
+            }
+            return 0
+        }
+        guard result.kind == Int32(WANG_KIND_INT.rawValue) else { return 0 }
         return Int32(result.i)
     }
 
     func setSpeed(_ value: Int32) -> Int32 {
-        guard let e = engine else { return 0 }
+        guard engine != nil else { return 0 }
+        var s = WangValue(); s.kind = Int32(WANG_KIND_HANDLE.rawValue); s.u = session
         var v = WangValue(); v.kind = Int32(WANG_KIND_INT.rawValue); v.i = Int64(value)
-        let rc = "speed".withCString { p in
-            wang_embed_value_set_key(e, session, p, strlen(p), &v)
-        }
-        return rc == Int32(WANG_OK.rawValue) ? 1 : 0
+        guard let result = call("", "project_speed", [s, v]),
+              result.kind == Int32(WANG_KIND_INT.rawValue) else { return 0 }
+        return 1
     }
 }
 

@@ -47,13 +47,13 @@ pwsh -NoProfile -File tools/test-player.ps1
 
 ### iOS 接力
 
-在已装 Xcode、XcodeGen 和 pwsh 的 Mac 上解压；为自己的 App 配置 `project.yml` 的 bundle ID、版本、图标、签名与描述文件。先执行 `xcodegen generate --spec project.yml` 可在 Xcode 调试。归档脚本用本机证书，团队 ID 来自调用者：
+在装有 Xcode、XcodeGen 和 pwsh 的 Apple Silicon Mac 上解压。包内带有本次 Wang Release 对应的 iOS arm64 设备库、模拟器库和摘要清单。在 `project.yml` 中保留 arm64 目标并配置自己的签名与描述文件。运行 `xcodegen generate --spec project.yml` 生成 Xcode 工程。以下命令使用本机证书和调用者提供的团队 ID：
 
 ```powershell
 pwsh -NoProfile -File ./archive.ps1 -Team $env:APPLE_TEAM_ID -ExportOptions ./ExportOptions.plist
 ```
 
-Mac 归档脚本会在导出前检查签名、团队、iPhoneOS / arm64、Metal 库和资产摘要，输出 `archive-report.json`；该检查尚未在 Mac 执行。省略导出选项不生成 IPA。Windows 验证仅覆盖源包结构、生成的 C ABI 在 MSVC 下编译、链接、执行与 BE2 逐字节对比、非 macOS 拒绝归档；没有运行 Swift、Metal 或 Apple SDK，不应据此发布。真机验收需覆盖冷启动、后台恢复、签名更新、断网、内存压力和帧预算。
+归档脚本检查签名、团队、iPhoneOS、arm64 和资源摘要，输出 `archive-report.json`。本次从同一源码包编译了 arm64 模拟器 app 和未签名的 arm64 设备 IPA，最低系统版本为 iOS 16.0，宿主链接 Metal。签名归档和设备运行仍需验证。真机验收覆盖冷启动、后台恢复、断网和帧预算。
 
 ## 只读一行就能改一个节点
 

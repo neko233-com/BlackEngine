@@ -6,6 +6,7 @@
 - The Android player uses native OpenGL ES 3 and Wang Embed. The Editor and CLI share a managed build toolchain and support APK and AAB exports. Local verification uses BlueStacks on macOS and MuMu or BlueStacks on Windows.
 - Added a desktop release check for the Windows ZIP and MSI and the macOS arm64 ZIP. It checks the host manifests and produces a combined SHA-256 list.
 - Verified an arm64 Android Demo3D on BlueStacks Air with OpenGL ES 3.2 and a 120-frame render log. Headless checks verified APK signing, both native ABIs, 16 KiB ELF alignment, AAB signing and rejection of modified bundle content.
+- iOS Metal source exports carry matching arm64 Wang Embed archives for the device and simulator. The exported project built an arm64 simulator app and an unsigned arm64 device IPA, both targeting iOS 16.0.
 
 ## 0.4.4
 

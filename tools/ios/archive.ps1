@@ -8,6 +8,14 @@ if (!$IsMacOS) { throw 'Signed iOS archive requires macOS, Xcode and an Apple de
 foreach ($cmd in 'xcodegen','xcodebuild','codesign','xcrun','plutil') {
     Get-Command $cmd -CommandType Application -ErrorAction Stop | Out-Null
 }
+$embedLockTool=Join-Path $PSScriptRoot 'embed-lock.ps1'
+if(!(Test-Path -LiteralPath $embedLockTool -PathType Leaf)){throw 'Apple Embed verifier is missing from this iOS source export'}
+. $embedLockTool
+$embed=Read-BeIosEmbedLock $PSScriptRoot
+$projectSpec=Get-Content -LiteralPath (Join-Path $PSScriptRoot 'project.yml') -Raw
+foreach($required in @('ARCHS: arm64',"IPHONEOS_DEPLOYMENT_TARGET: '16.0'",'LIBRARY_SEARCH_PATHS[sdk=iphoneos*]','LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]')){
+    if(!$projectSpec.Contains($required)){throw "iOS project is missing Apple arm64 Embed setting: $required"}
+}
 Push-Location $PSScriptRoot
 try {
     $identity = Get-Content -LiteralPath 'player-identity.json' -Raw | ConvertFrom-Json -AsHashtable -DateKind String
@@ -51,7 +59,7 @@ try {
     $binary = & plutil -extract CFBundleExecutable raw -o - "$app/Info.plist"
     if ($LASTEXITCODE -or $binary -cne 'BlackEngine') { throw 'Unexpected player executable' }
     $arch = & xcrun lipo -archs "$app/$binary"
-    if ($LASTEXITCODE -or 'arm64' -cnotin ($arch -split '\s+')) { throw 'Missing arm64 player' }
+    if ($LASTEXITCODE -or $arch.Trim() -cne 'arm64') { throw "Expected arm64-only player, got: $arch" }
     $imports = & xcrun otool -L "$app/$binary"
     if ($LASTEXITCODE -or $imports -match '/WebKit\.framework/') { throw 'Unexpected WebKit dependency' }
     if ($expectedScope) {
@@ -81,6 +89,9 @@ try {
     }
     [ordered]@{ bundleId=$identity.applicationId; title=$identity.title; version=$identity.version; build=$identity.build
         platform=$platform; arch=$arch; signatureVerified=$true
+        embed=[ordered]@{abiVersion=$embed.Receipt.abiVersion;wangVersion=$embed.Receipt.wangVersion
+            wangTag=$embed.Receipt.wangTag;tagCommit=$embed.Receipt.tagCommit
+            compilerSha256=$embed.Receipt.compilerSha256;deviceLibrarySha256=$embed.Receipt.libraries.device.sha256}
         sha256=$hashes; deviceLaunchVerified=$false } | ConvertTo-Json -Depth 4 | Set-Content 'archive-report.json'
     if ($ExportOptions) {
         & xcodebuild -exportArchive -archivePath BlackEngine.xcarchive -exportPath Payload -exportOptionsPlist $ExportOptions

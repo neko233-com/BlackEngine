@@ -17,16 +17,26 @@ $work = Join-Path $Out 'work'
 $payload = Join-Path $Out 'Payload'
 $app = Join-Path $payload 'BlackEngine.app'
 $ipa = Join-Path $Out 'BlackEngine-unsigned.ipa'
-if (!$EmbedLib) {
-    $EmbedLib = Join-Path (Split-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -Parent) 'wang/target/aarch64-apple-ios/release/libwang_embed.a'
-}
-if (!(Test-Path -LiteralPath $EmbedLib -PathType Leaf)) { throw "iOS device wang-embed library not found: $EmbedLib" }
 foreach ($p in $work, $payload) {
     if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }
 }
 if (Test-Path -LiteralPath $ipa) { Remove-Item -LiteralPath $ipa -Force }
 $null = [IO.Directory]::CreateDirectory($Out)
 Expand-Archive -LiteralPath $Package -DestinationPath $work -Force
+$embedLockTool=Join-Path $PSScriptRoot 'embed-lock.ps1'
+if(!(Test-Path -LiteralPath $embedLockTool -PathType Leaf)){throw 'BlackEngine Apple Embed verifier is missing'}
+. $embedLockTool
+$embed=Read-BeIosEmbedLock $work
+$pinnedEmbed=$embed.Device
+if($EmbedLib){
+    $requestedEmbed=(Get-Item -LiteralPath $EmbedLib -Force).FullName
+    $expectedHash=$embed.Receipt.libraries.device.sha256
+    if((Get-FileHash -LiteralPath $requestedEmbed -Algorithm SHA256).Hash.ToLowerInvariant() -cne $expectedHash){
+        throw 'Explicit iOS Embed library does not match the pinned arm64 device archive.'
+    }
+    $pinnedEmbed=$requestedEmbed
+}
+$EmbedLib=$pinnedEmbed
 $player = Join-Path $work 'Player'
 $null = [IO.Directory]::CreateDirectory($app)
 
@@ -49,6 +59,8 @@ $args = @(
 )
 & xcrun @args
 if ($LASTEXITCODE -ne 0) { throw 'Swift device compilation failed' }
+$arch=& xcrun lipo -archs (Join-Path $app 'BlackEngine')
+if($LASTEXITCODE -ne 0 -or $arch.Trim() -cne 'arm64'){throw "Expected an arm64-only iOS device binary, got: $arch"}
 
 foreach ($name in 'default.bemesh','default.betex','default.beaudio','gameplay.wanglib','gameplay.pack.json','modules.json','Player.metal','game.json') {
     $src = Join-Path $player $name

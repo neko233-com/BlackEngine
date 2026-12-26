@@ -18,6 +18,10 @@ if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -For
 if (Test-Path -LiteralPath $app) { Remove-Item -LiteralPath $app -Recurse -Force }
 $null = [IO.Directory]::CreateDirectory($Out)
 Expand-Archive -LiteralPath $Package -DestinationPath $work -Force
+$embedLockTool=Join-Path $PSScriptRoot 'embed-lock.ps1'
+if(!(Test-Path -LiteralPath $embedLockTool -PathType Leaf)){throw 'BlackEngine Apple Embed verifier is missing'}
+. $embedLockTool
+$embed=Read-BeIosEmbedLock $work
 $player = Join-Path $work 'Player'
 $null = [IO.Directory]::CreateDirectory($app)
 
@@ -32,7 +36,7 @@ $args = @(
     '-O','-whole-module-optimization','-module-name','BlackEngine',
     '-import-objc-header',(Join-Path $player 'Bridge.h')
 ) + $sources + @(
-    '-L',$player,'-lwang_embed',
+    '-L',(Split-Path -Parent $embed.Simulator),'-lwang_embed',
     '-framework','UIKit','-framework','Metal','-framework','MetalKit','-framework','QuartzCore','-framework','CoreText','-framework','CoreGraphics',
     '-framework','GameController','-framework','AVFoundation','-framework','Foundation',
     '-framework','CryptoKit','-framework','Security','-lresolv',
@@ -40,6 +44,8 @@ $args = @(
 )
 & xcrun @args
 if ($LASTEXITCODE -ne 0) { throw 'Swift simulator compilation failed' }
+$arch=& xcrun lipo -archs (Join-Path $app 'BlackEngine')
+if($LASTEXITCODE -ne 0 -or $arch.Trim() -cne 'arm64'){throw "Expected an arm64-only iOS Simulator binary, got: $arch"}
 
 foreach ($name in 'default.bemesh','default.betex','default.beaudio','gameplay.wanglib','gameplay.pack.json','modules.json','Player.metal','game.json') {
     $src = Join-Path $player $name

@@ -67,13 +67,33 @@ if (!$ModuleDirectory) { throw 'The iOS interpreter requires the verified WBC mo
 $moduleSet=Read-BePlayerModules $ModuleDirectory 'ios' $app.applicationId $app.version $app.build
 if (!$moduleSet.Manifest.wbcComplete) { throw "iOS requires complete interpreter code: $($moduleSet.Manifest.blocked)" }
 $wang = Get-Wang
-$embedLib = $env:BE_WANG_EMBED_LIB
-if (!$embedLib) {
-    $candidate = Join-Path (Split-Path (Split-Path $wang)) 'aarch64-apple-ios-sim/release/libwang_embed.a'
-    if (Test-Path -LiteralPath $candidate -PathType Leaf) { $embedLib = $candidate }
+$embed=& "$PSScriptRoot/apple/build-embed.ps1" -Action Ensure | ConvertFrom-Json -AsHashtable -DateKind String
+if(!$embed.installed -or !$embed.compiler -or $embed.compiler.path -cne [IO.Path]::GetFullPath($wang) -or
+    $embed.compiler.sha256 -cne (Get-FileHash -LiteralPath $wang -Algorithm SHA256).Hash.ToLowerInvariant() -or
+    $embed.abiVersion -ne 2 -or
+    $embed.headerSha256 -cne (Get-FileHash -LiteralPath "$PSScriptRoot/ios/WangEmbed.h" -Algorithm SHA256).Hash.ToLowerInvariant()) {
+    throw 'iOS export requires wang-embed Release 1.0.0 built by the selected Get-Wang compiler.'
 }
-if (!$embedLib -or !(Test-Path -LiteralPath $embedLib -PathType Leaf)) {
-    throw 'BE_WANG_EMBED_LIB must point to libwang_embed.a built for iOS (wang-embed).'
+$deviceEmbed=@($embed.targets | Where-Object {$_.triple -ceq 'aarch64-apple-ios'})
+$simulatorEmbed=@($embed.targets | Where-Object {$_.triple -ceq 'aarch64-apple-ios-sim'})
+$macEmbed=@($embed.targets | Where-Object {$_.triple -ceq 'aarch64-apple-darwin'})
+if($deviceEmbed.Count -ne 1 -or $simulatorEmbed.Count -ne 1 -or $macEmbed.Count -ne 1 -or
+    !$deviceEmbed[0].present -or !$simulatorEmbed[0].present -or !$macEmbed[0].present) {
+    throw 'Pinned Apple arm64 wang-embed outputs are incomplete.'
+}
+$embedLib=[IO.Path]::GetFullPath($simulatorEmbed[0].library)
+if($env:BE_WANG_EMBED_LIB) {
+    $explicitEmbed=[IO.Path]::GetFullPath($env:BE_WANG_EMBED_LIB)
+    if($explicitEmbed -cne $embedLib){throw 'BE_WANG_EMBED_LIB must resolve to the pinned aarch64-apple-ios-sim Release library.'}
+}
+if((Get-FileHash -LiteralPath $embedLib -Algorithm SHA256).Hash.ToLowerInvariant() -cne $simulatorEmbed[0].sha256) {
+    throw 'Pinned iOS simulator wang-embed library hash changed.'
+}
+foreach($required in $deviceEmbed[0],$simulatorEmbed[0]) {
+    if(!(Test-Path -LiteralPath $required.library -PathType Leaf) -or
+        (Get-FileHash -LiteralPath $required.library -Algorithm SHA256).Hash.ToLowerInvariant() -cne $required.sha256) {
+        throw "Pinned Apple Embed hash changed: $($required.triple)"
+    }
 }
 $dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutFile)
 if (!$dest.EndsWith('.zip')) { throw 'Expected a .zip destination' }
@@ -145,7 +165,19 @@ try {
     }
     Copy-Item -LiteralPath "$PSScriptRoot/ios/WangGame.swift" -Destination $player
     Copy-Item -LiteralPath "$PSScriptRoot/ios/WangEmbed.h" -Destination $player
-    Copy-Item -LiteralPath $embedLib -Destination "$player/libwang_embed.a"
+    $deviceEmbedDir=[IO.Directory]::CreateDirectory("$temp/Embed/ios-device").FullName
+    $simulatorEmbedDir=[IO.Directory]::CreateDirectory("$temp/Embed/ios-simulator").FullName
+    Copy-Item -LiteralPath $deviceEmbed[0].library -Destination "$deviceEmbedDir/libwang_embed.a"
+    Copy-Item -LiteralPath $embedLib -Destination "$simulatorEmbedDir/libwang_embed.a"
+    $embedReceipt=[ordered]@{format='be.ios-embed-lock/1';wangVersion=$embed.wangVersion;wangTag=$embed.wangTag
+        abiVersion=$embed.abiVersion;headerSha256=$embed.headerSha256;tagCommit=$embed.tagCommit;compilerSha256=$embed.compiler.sha256
+        libraries=[ordered]@{
+            device=[ordered]@{triple='aarch64-apple-ios';path='Embed/ios-device/libwang_embed.a';sha256=$deviceEmbed[0].sha256}
+            simulator=[ordered]@{triple='aarch64-apple-ios-sim';path='Embed/ios-simulator/libwang_embed.a';sha256=$simulatorEmbed[0].sha256}
+            macos=[ordered]@{triple='aarch64-apple-darwin';sha256=$macEmbed[0].sha256}
+        }}
+    [IO.File]::WriteAllText("$player/embed-release.json",($embedReceipt|ConvertTo-Json -Depth 5 -Compress),[Text.UTF8Encoding]::new($false))
+    Copy-Item -LiteralPath "$PSScriptRoot/ios/embed-lock.ps1" -Destination "$temp/embed-lock.ps1"
     # The interpreter and the manifest must refer to the same stripped bytes.
     foreach ($leaf in $moduleSet.Files.Keys) { [IO.File]::WriteAllBytes("$player/$leaf",$moduleSet.Files[$leaf]) }
     $modules = & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform ios -OutDir $player | ConvertFrom-Json
@@ -183,7 +215,8 @@ int64_t BEStep(int64_t cursor, int64_t ticks, int64_t event, int64_t after,
     }
     $anchor = '        OTHER_LDFLAGS: "$(inherited) -lc++"'
     if (!$spec.Contains($anchor)) { throw 'Missing iOS linker setting' }
-    $spec = $spec.Replace($anchor, '        LIBRARY_SEARCH_PATHS: "$(inherited) $(PROJECT_DIR)/Player"
+    $spec = $spec.Replace($anchor, '        LIBRARY_SEARCH_PATHS[sdk=iphoneos*]: "$(inherited) $(PROJECT_DIR)/Embed/ios-device"
+        LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]: "$(inherited) $(PROJECT_DIR)/Embed/ios-simulator"
         OTHER_LDFLAGS: "$(inherited) -lwang_embed -lresolv -framework Security"')
     $conditions = @()
     if ($postVolume -and $postVolume.enabled) {
