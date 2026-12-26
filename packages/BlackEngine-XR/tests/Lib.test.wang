@@ -135,6 +135,76 @@ fn PlaneExpiryAndAnchorLifetime() {
 }
 
 @Test
+fn StateStaysWithinTimelineWireRange() {
+    let limit: int64 = 1000000000000;
+    let s = RunningSession(AllCaps());
+    let frame = ar.EncodeState(s, false).Replace(r#""tick":30"#, r#""tick":999999999999"#);
+    Assert(ar.ApplyFrame(s, frame));
+    AssertEq(s.Tick, limit - 1);
+
+    Assert(!ar.Step(s, 2));
+    AssertEq(ar.LastError(s), "tick_limit");
+    AssertEq(ar.EncodeState(s, false), frame);
+
+    let tooLate = HorizontalPlane("late", 0, ar.Q16_ONE, ar.Q16_ONE, limit + 1);
+    Assert(!ar.AddPlane(s, tooLate));
+    AssertEq(ar.LastError(s), "plane_expiry_out_of_range");
+    let lastPlane = HorizontalPlane("last", 0, ar.Q16_ONE, ar.Q16_ONE, limit);
+    Assert(ar.AddPlane(s, lastPlane));
+    Assert(!ar.AddAnchor(s, "anchor", ar.IdentityPose(), "too late"));
+    AssertEq(ar.LastError(s), "anchor_expiry_out_of_range");
+    s.AnchorTtlTicks = 0;
+    Assert(!ar.AddAnchor(s, "anchor", ar.IdentityPose(), "no lifetime"));
+    AssertEq(ar.AnchorCount(s), 0);
+    s.AnchorTtlTicks = 1;
+    Assert(ar.AddAnchor(s, "anchor", ar.IdentityPose(), "last tick"));
+    s.AnchorTtlTicks = 2;
+    Assert(!ar.UpdateAnchor(s, "anchor", TestPose(), ar.TRACKING_TRACKED));
+    AssertEq(ar.AnchorAt(s, 0).ExpiresAtTick, limit);
+    AssertEq(ar.AnchorAt(s, 0).Pose.Position.X, 0);
+
+    s.Steps = limit;
+    s.ExpiredPlanes = limit;
+    s.ExpiredAnchors = limit;
+    Assert(ar.Step(s, 1));
+    AssertEq(s.Tick, limit);
+    AssertEq(s.Steps, limit);
+    AssertEq(s.ExpiredPlanes, limit);
+    AssertEq(s.ExpiredAnchors, limit);
+    AssertEq(ar.PlaneCount(s), 0);
+    AssertEq(ar.AnchorCount(s), 0);
+    let snapshot = ar.Snapshot(s);
+    let restored = ar.NewSession();
+    Assert(ar.Restore(restored, snapshot));
+    AssertEq(ar.Snapshot(restored), snapshot);
+    Assert(!ar.Step(restored, 1));
+    AssertEq(restored.Tick, limit);
+    Assert(ar.Stop(restored));
+    Assert(!ar.Start(restored));
+    AssertEq(restored.State, ar.SESSION_STOPPED);
+    AssertEq(ar.LastError(restored), "tick_limit");
+
+    let pending = ar.NewSession();
+    let idleAtBoundary = ar.Snapshot(pending).Replace(r#""tick":0"#, r#""tick":999999999970"#);
+    Assert(ar.Restore(pending, idleAtBoundary));
+    Assert(ar.Start(pending));
+    AssertEq(pending.StartDeadlineTick, limit);
+    let starting = ar.Snapshot(pending);
+    Assert(!ar.Step(pending, ar.START_TICKS + 1));
+    AssertEq(pending.State, ar.SESSION_STARTING);
+    AssertEq(pending.Tick, limit - ar.START_TICKS);
+
+    let staleDeadline = starting.Replace(r#""startDeadlineTick":1000000000000"#,
+        r#""startDeadlineTick":999999999970"#);
+    Assert(!ar.Restore(pending, staleDeadline));
+    AssertEq(ar.LastError(pending), "invalid_start_deadline");
+    AssertEq(pending.StartDeadlineTick, limit);
+    Assert(ar.Step(pending, ar.START_TICKS));
+    AssertEq(pending.State, ar.SESSION_RUNNING);
+    AssertEq(pending.Tick, limit);
+}
+
+@Test
 fn HitTestOrderingAndFiniteBounds() {
     let s = RunningSession(AllCaps());
     let far = HorizontalPlane("p_b", 0 - ar.Q16_ONE, 4 * ar.Q16_ONE, 4 * ar.Q16_ONE, 1000);
@@ -186,6 +256,14 @@ fn HitTestTieBreakAndParallelRejection() {
     // Ray pointing away from the plane has no intersection.
     let up = new ar.Vec3Q16 { X: 0, Y: ar.Q16_ONE, Z: 0 };
     Assert(!ar.HitTest(s, origin, up).Hit);
+
+    let distant = RunningSession(AllCaps());
+    let plane = HorizontalPlane("high", 512 * ar.Q16_ONE, ar.Q16_ONE, ar.Q16_ONE, 1000);
+    plane.Normal.Y = 16 * ar.Q16_ONE;
+    Assert(ar.AddPlane(distant, plane));
+    // The shallow ray reaches the plane far beyond its finite X extent.
+    let shallow = new ar.Vec3Q16 { X: 128 * ar.Q16_ONE, Y: 1, Z: 0 };
+    Assert(!ar.HitTest(distant, ar.EmptyVec3(), shallow).Hit);
 }
 
 @Test
@@ -247,6 +325,13 @@ fn ControllerOrderingButtonsAndAnchors() {
     Assert(!ar.SetPose(s, new ar.PoseQ16 { Position: ar.EmptyVec3(),
         Rotation: new ar.QuatQ16 { X: 0, Y: 0, Z: 0, W: 0 } }));
     AssertEq(ar.LastError(s), "invalid_pose_q16");
+    let previousX = s.Pose.Position.X;
+    let invalidCoordinate = ar.IdentityPose();
+    invalidCoordinate.Position.X = -9223372036854775807 - 1;
+    Assert(!ar.SetPose(s, invalidCoordinate));
+    AssertEq(s.Pose.Position.X, previousX);
+    Assert(ar.IsCoordQ16(-ar.MAX_Q16_COORD));
+    Assert(!ar.IsCoordQ16(-ar.MAX_Q16_COORD - 1));
 }
 
 @Test
@@ -268,6 +353,25 @@ fn SnapshotRestoreRoundTripAndRejection() {
     AssertEq(restored.Tick, s.Tick);
     AssertEq(restored.PlaneCount(), 1);
     AssertEq(restored.AnchorCount(), 2);
+    let runningBeforeDeadline = snap.Replace(r#""startDeadlineTick":30"#, r#""startDeadlineTick":38"#);
+    Assert(!ar.Restore(restored, runningBeforeDeadline));
+    AssertEq(ar.LastError(restored), "invalid_start_deadline");
+    let stoppedWithTracks = snap.Replace(r#""state":2"#, r#""state":4"#);
+    Assert(!ar.Restore(restored, stoppedWithTracks));
+    AssertEq(ar.LastError(restored), "invalid_snapshot_tracks");
+    AssertEq(restored.State, ar.SESSION_RUNNING);
+    AssertEq(restored.Tick, s.Tick);
+    AssertEq(restored.PlaneCount(), 1);
+    AssertEq(restored.AnchorCount(), 2);
+
+    let stoppedEarly = ar.NewSession();
+    Assert(ar.Start(stoppedEarly));
+    Assert(ar.Stop(stoppedEarly));
+    let stoppedSnap = ar.Snapshot(stoppedEarly);
+    let second = ar.NewSession();
+    Assert(ar.Restore(second, stoppedSnap));
+    AssertEq(ar.Snapshot(second), stoppedSnap);
+
     Assert(!ar.Restore(restored, r#"{bad json"#));
     AssertEq(ar.LastError(restored), "invalid_json:expected_key");
     AssertEq(restored.Tick, s.Tick);

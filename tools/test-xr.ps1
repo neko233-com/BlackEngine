@@ -31,7 +31,7 @@ try {
     $testsDir = Join-Path $pkg 'tests'
     $vm = (@(Invoke-BeProcess $wang @('test', $testsDir, '-j', '1', '--strict') 300 -SlotWaitSeconds 30) -join "`n")
     if ($vm -notmatch 'result: (\d+) passed, 0 skipped, 0 failed, (\d+) total' -or
-        [int]$Matches[1] -ne [int]$Matches[2] -or [int]$Matches[1] -ne 16) {
+        [int]$Matches[1] -ne [int]$Matches[2] -or [int]$Matches[1] -ne 17) {
         throw "XR VM suite incomplete: $vm"
     }
     $vmCount = [int]$Matches[1]

@@ -74,9 +74,11 @@ try {
 
 ## 内容边界
 
-`run.ps1` 的 build、play、probe、enemy-probe 调用现有 `tools/asset-library.ps1 -Action import`，把 combat 组导入本地原生构建目录。入口从 `build/bin` 启动。运行时只读取 WAL1 的 `assets/libraries/chrono-arena/combat.tsv` 和对应 .asset 对象，校验 SHA-256、GUID、类型、版本及字段。修改后重新运行导入，R 重置沿用本次加载值。历史回放和三敌人基准使用原来的固定配置。
+`run.ps1` 的 build、play、probe、enemy-probe 调用现有 `tools/asset-library.ps1 -Action import`，把 combat 组导入本地原生构建目录。入口从 `build/bin` 启动。运行时只读取 WAL1 的 `assets/libraries/chrono-arena/combat.tsv` 和对应 .asset 对象。每个对象限 4096 字节，超限在文本解码前被拒绝。随后校验 UTF-8、SHA-256、GUID、类型、版本及字段。修改后重新运行导入，R 重置沿用本次加载值。历史回放和三敌人基准使用原来的固定配置。
 
 enemy-probe 与 play 共用加载、战斗步进、渲染和呈现。前者固定每帧两步，玩家静止，在第一次受击后检查血量与命中停顿并退出。没有注入伤害。
+
+M4 无窗口回归在独立目录放入 4097 字节的对象，确认读取上限先于 UTF-8 解码生效。[回归用例](tests/EnemyAssetRead.test.wang)在 VM 与 native 均通过。正常导入的四对象组在 VM 与原生 AOT 预览输出一致，仍读取伤害 20、停顿 7、闪避缓冲 20。其他宿主与运行窗口未验。
 
 ## 历史单资产证据
 

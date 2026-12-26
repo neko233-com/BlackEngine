@@ -14,6 +14,14 @@ The core SHALL provide `Vec3Q16`, `QuatQ16`, `PoseQ16`, `PlaneQ16`, `Anchor`, `C
 - **WHEN** a session starts, advances `START_TICKS`, pauses, resumes and stops
 - **THEN** states progress `idle -> starting -> running -> paused -> running -> stopped`, tick freezes while paused and identical step sequences produce identical `Snapshot` and `FrameHash`
 
+#### Scenario: Timeline reaches its wire limit
+- **WHEN** a start, step or plane or anchor expiry would exceed the timeline's largest serialized tick
+- **THEN** the operation returns an explicit error before changing tracking state. A step that ends exactly at the limit still expires its objects. Serialized counters saturate at the limit so the final snapshot remains readable.
+
+#### Scenario: Snapshot state and timeline disagree
+- **WHEN** startup has already reached its deadline, tracking starts before the recorded deadline, or a non-tracking snapshot contains tracked objects
+- **THEN** restore reports an explicit error and preserves the live session's state and tracks.
+
 ### Requirement: Explicit capability gating without fallback
 Every capability-dependent operation SHALL check `FeatureCaps`; requesting a capability absent from `FeatureCaps` SHALL return `false` (or an empty result / `Hit=false`) with `LastError` equal to `platform: feature <name> not available`, with no silent fallback. `Start(session)` SHALL use only explicit CPU-only default capabilities without auto-detecting devices.
 
@@ -28,6 +36,10 @@ Every capability-dependent operation SHALL check `FeatureCaps`; requesting a cap
 - **WHEN** two overlapping planes are hit at equal distance or a ray passes outside finite bounds
 - **THEN** the smallest Id wins the tie and out-of-bounds rays miss
 
+#### Scenario: Fixed-point range checks
+- **WHEN** a pose coordinate is outside the Q16 bounds or a nearly parallel ray would intersect beyond every permitted plane extent
+- **THEN** the pose is rejected and the ray misses without overflowing fixed-point calculations
+
 #### Scenario: Symmetric stereo
 - **WHEN** `EyeViews` is called on a running stereo session with rotated head pose
 - **THEN** left, center and right positions satisfy `left + right == 2 * center` in Q16 and share fov/near/far/aspect/dimensions
@@ -39,12 +51,16 @@ Every capability-dependent operation SHALL check `FeatureCaps`; requesting a cap
 - **WHEN** `EncodeFrame` output is passed to `CheckEnvelope` and `DecodeFrame`
 - **THEN** validation returns `""` and the target session reproduces the encoded frame; malformed, oversized, duplicate-key, float, unsorted-id and unsupported-format envelopes return explicit reasons and leave session state unchanged
 
+#### Scenario: Incompatible tracking updates
+- **WHEN** a frame contains an expired track, includes data without a declared or local capability, or is submitted to snapshot restore
+- **THEN** the operation reports an explicit error and preserves the tick, pose, confidence and tracked objects
+
 ### Requirement: Headless verification and explicit unverified hardware targets
 The change SHALL provide `tools/test-xr.ps1` emitting one-line JSON with non-zero exit on failure, and `docs/xr.md` documenting architecture, optional status and explicitly unverified hardware targets ARKit, ARCore, WebXR and visionOS.
 
 #### Scenario: Headless gate
 - **WHEN** `pwsh -NoProfile -File ./tools/test-xr.ps1` runs
-- **THEN** 4 ownership checks and 16 VM + 16 native tests pass and a single `ok:true` JSON object is printed
+- **THEN** 4 ownership checks and 17 VM + 17 native tests pass and a single `ok:true` JSON object is printed
 
 #### Scenario: Unverified status disclosure
 - **WHEN** a reader checks platform claims in `docs/xr.md`

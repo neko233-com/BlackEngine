@@ -4,7 +4,7 @@
 
 从 BlackEngine 根目录进入本示例即可单独构建。四个可选库都通过 Git 标签 `v0.1.0` 引入，`wang.lock` 同时锁定间接依赖 `wang-json`。复制示例时保留清单和锁文件。引擎根包、编辑器和默认模板均无新增依赖。
 
-一次遭遇中，Input 将宿主传入的 Space 映射到 Collect。Inventory 检查牌组是否放得下两张 Comet，容量不足时保留全部奖励，腾出空间后需重新按键。领取成功后，Camera2D 将世界坐标投影到屏幕，Tween 在 240 ms 内把牌移到牌组图标。输入按 16 ms 固定步推进，表现层使用独立的毫秒参数。示例在控制台输出坐标，未连接窗口、键盘或 GPU。
+一次遭遇中，Input 将宿主传入的 Space 映射到 Collect。Inventory 检查牌组是否放得下两张 Comet，容量不足时保留全部奖励，腾出空间后需重新按键。领取成功时用 Camera2D 记录卡牌的屏幕起点，Tween 在 240 ms 内把牌从该起点移到牌组图标。飞行途中移动镜头或缩放时，卡牌沿同一条屏幕路径前进。输入按 16 ms 固定步推进，表现层使用独立的毫秒参数。示例在控制台输出坐标，未连接窗口、键盘或 GPU。
 
 ## 本机复现
 
@@ -100,11 +100,21 @@ Invoke-BeProcess $w @('check','tests/RewardReplay.test.wang') 60
 
 最后一条独立检查与 `src/main.wang` 仍报相同的 11 条所有权错误。定位在 Input 的 Lib.wang 第 61 行，Inventory 的 Lib.wang 第 55、65、75 行，Tween 的 Lib.wang 第 88 行，wang-json 的 lib.wang 第 69、73、292、300、350、368 行。锁文件未变。
 
+### 飞行途中移动镜头
+
+[飞行回归](tests/RewardFlight.test.wang) 在 120 ms 采样时移动镜头并缩放到 200%。世界投影变为 (232, 132)，屏幕飞行仍保持 (504, 264)。恢复已领取存档后，首帧直接位于牌组落点 (592, 312)。
+
+用 Wang Release `D8DD0DF14D20` 和原 Git 锁的本机缓存，在 VM、native 分别通过飞行 2 项、回放 2 项及配置 1 项。将此测试用于[隔离候选复验](Ownership.md#复验命令)时，11 个模块通过严格所有权检查，VM 和 native 各通过 2 项。临时独立探针在 VM 与 AOT 运行同样的两个断言用例并得到同一输出。
+
+```text
+flight=504,264 restored=592,312
+```
+
 ## 存档后继续领牌
 
 [Checkpoint](src/Checkpoint.wang) 按版本保存 Comet 数量和本次遭遇的领取状态。领牌后用完牌，存档为 `be.card-reward/1|0|1`，恢复到新遭遇后再次按 Space 仍返回 `claimed`。满包时存档可恢复为待领取，腾位后重新按键就能正常领取。错误版本、非法内容或锁定槽位会使恢复失败，原来的数量、领取状态和事件队列保持原值。
 
-传递存档文本时用 `checkpoint.Encode(game)` 和 `checkpoint.Apply(game, text)`。在桌面宿主上可用 `checkpoint.Save(game)` 原子写入 Wang 文件系统根目录下的 `CardReward.save`，启动后用新的 `reward.New()` 实例调用 `checkpoint.Load(game)`。`Load` 最多接受 20 字节，返回 `loaded`、`missing`、`invalid` 或 `read_failed`。只有完整记录通过验证才修改当前遭遇。宿主负责重建输入、镜头和已领取卡牌的展示时间。
+传递存档文本时用 `checkpoint.Encode(game)` 和 `checkpoint.Apply(game, text)`。在桌面宿主上可用 `checkpoint.Save(game)` 原子写入 Wang 文件系统根目录下的 `CardReward.save`，启动后用新的 `reward.New()` 实例调用 `checkpoint.Load(game)`。`Load` 最多接受 20 字节，返回 `loaded`、`missing`、`invalid` 或 `read_failed`。只有完整记录通过验证才修改当前遭遇。宿主负责重建输入与镜头。已领取的卡牌恢复后显示在牌组落点。
 
 在本例目录使用本机缓存和 `Get-Wang` 的 Release 编译器。
 

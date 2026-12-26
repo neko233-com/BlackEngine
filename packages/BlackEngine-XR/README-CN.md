@@ -5,6 +5,7 @@
 - `src/Lib.wang`：Q16 定点确定性类型（`Vec3Q16`、`QuatQ16`、`PoseQ16`、`PlaneQ16`、`Anchor`、`ControllerState`、`ViewEye`、`FeatureCaps`、`HitResult`）、`Session` 状态机（`idle -> starting -> running <-> paused -> stopped`）、固定 tick `Step`、按能力门控的平面/锚点/控制器/射线检测/立体视口操作、规范快照恢复与确定性 `FrameHash`。
 - `src/PlatformBridge.wang`：面向未来 ARKit / ARCore / WebXR / visionOS 宿主的受限 JSON 信封契约（`xr/1`）：`CapsFromJson`、`CapsToJson`、`DecodeFrame`、`EncodeFrame`、`CheckEnvelope`。严格校验拒绝重复/未知/缺失字段、浮点、越界 Q16 整数、未排序 id 与非法位姿，给出明确原因。
 - 缺失能力返回 `false` 并带 `platform: feature <name> not available`，不构造任何回退路径。
+- 帧应用前先核对发送方声明和本地能力。过期平面、锚点或不受支持的载荷被拒绝时，位姿、tick 和追踪对象保持原值。快照恢复只接收 `xr-snapshot/1`。
 
 无窗口验收（不打开 GUI、不访问设备）：
 

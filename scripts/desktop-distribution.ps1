@@ -77,6 +77,7 @@ function Get-BeAiAuthoringInputs([string]$Root) {
         'tools/test-vfx-studio.ps1','tools/test-pixel-studio.ps1','tools/test-audio-studio.ps1',
         'tools/test-atlas-studio.ps1','tools/test-terrain-studio.ps1',
         'tools/test-github-mirror.ps1','tools/test-plugin-tags.ps1','tools/test-dcc-mcp.ps1',
+        'tools/test-authoring-dock.ps1',
         'docs/vfx-studio.md','docs/pixel-studio.md','docs/audio-studio.md',
         'docs/atlas-studio.md','docs/terrain-studio.md',
         'docs/github-mirror.md','docs/plugin-tags.md','docs/dcc-mcp-adapters.md'

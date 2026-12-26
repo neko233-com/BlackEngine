@@ -23,4 +23,4 @@
 
 ### 验证策略
 
-`tools/test-xr.ps1` 通过 `Get-Wang` 解析当前 Release 编译器，对 4 个 Wang 文件执行 `check --ownership`，运行 16 项 `@Test` 的 VM 与 `--native` 套件，任一失败输出单行 JSON 并非零退出。硬件目标不在此轮验收范围。
+`tools/test-xr.ps1` 通过 `Get-Wang` 解析当前 Release 编译器，对 4 个 Wang 文件执行 `check --ownership`，运行 17 项 `@Test` 的 VM 与 `--native` 套件，任一失败输出单行 JSON 并非零退出。硬件目标不在此轮验收范围。

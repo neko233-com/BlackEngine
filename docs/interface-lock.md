@@ -338,25 +338,27 @@ pub fn widget_text(id: int64, rect: Rect, color: int64, text: string) -> Widget
 pub fn widgets_draw(b: BatchBuilder, img: Image, ws: List<Widget>, pointer: Pointer) -> int64
 
 // VirtualList.wang（native 虚拟化列表；行复用池 + 可见区裁剪 + 索引访问器）
-pub interface VirtualSource { fn count() -> int64; fn label(i: int64) -> string; fn row_height(i: int64) -> float64; }
+pub interface VirtualSource { fn Count() -> int64; fn Label(i: int64) -> string; fn RowHeight(i: int64) -> float64; }
 pub class VirtualRow { index: int64; rect: Rect; label: string; color: int64; }
 pub class VirtualList { view: Rect; source: VirtualSource; variable: bool; fixed_h: float64; spacing: float64; estimate_h: float64; scroll: float64; velocity: float64; pool: List<VirtualRow>; first: int64; last: int64; cache: List<float64>; first_top: float64; refilled: int64; }
-pub fn vl_new(view: Rect, source: VirtualSource, variable: bool, fixed_h: float64, spacing: float64, estimate_h: float64) -> VirtualList
-pub fn vl_pool_size(vl: VirtualList) -> int64                 // 池内 ever-allocated 控件数（回收不缩容）
-pub fn vl_bound_count(vl: VirtualList) -> int64               // 当前绑定到可见行的槽位数
-pub fn vl_first(vl: VirtualList) -> int64
-pub fn vl_last(vl: VirtualList) -> int64
-pub fn vl_total_height(vl: VirtualList) -> float64
-pub fn vl_max_offset(vl: VirtualList) -> float64
-pub fn vl_scrollbar_visible(vl: VirtualList) -> bool
-pub fn vl_row_rect(vl: VirtualList, index: int64) -> Rect
-pub fn vl_retained_bytes(vl: VirtualList) -> int64            // 引擎侧记账留存字节（非宿主 RSS）
-pub fn vl_retained_mb(vl: VirtualList) -> float64
-pub fn vl_scroll_to_index(vl: VirtualList, i: int64, align: string)  // align: top|center|bottom
-pub fn vl_set_velocity(vl: VirtualList, v: float64)
-pub fn vl_step(vl: VirtualList)                               // 一帧：速度推进 + 惯性衰减 + 边界吸附 + 复用池对账
-pub fn vl_draw(vl: VirtualList, b: BatchBuilder)               // 只喂批次，不 flush；与其余 UI 同批
+pub fn VlNew(view: Rect, source: VirtualSource, variable: bool, fixed_h: float64, spacing: float64, estimate_h: float64) -> VirtualList
+pub fn VlPoolSize(vl: VirtualList) -> int64                   // 已分配槽位数（回收不缩容）
+pub fn VlBoundCount(vl: VirtualList) -> int64                 // 当前绑定的槽位数
+pub fn VlFirst(vl: VirtualList) -> int64
+pub fn VlLast(vl: VirtualList) -> int64
+pub fn VlTotalHeight(vl: VirtualList) -> float64
+pub fn VlMaxOffset(vl: VirtualList) -> float64
+pub fn VlScrollbarVisible(vl: VirtualList) -> bool
+pub fn VlRowRect(vl: VirtualList, index: int64) -> Rect
+pub fn VlRetainedBytes(vl: VirtualList) -> int64              // 引擎侧记账留存字节（非宿主 RSS）
+pub fn VlRetainedMb(vl: VirtualList) -> float64
+pub fn VlScrollToIndex(vl: VirtualList, i: int64, align: string)  // align: top|center|bottom
+pub fn VlSetVelocity(vl: VirtualList, v: float64)
+pub fn VlStep(vl: VirtualList)                               // 速度推进、惯性衰减、边界和复用池更新
+pub fn VlDraw(vl: VirtualList, b: BatchBuilder)               // 裁入视口后提交同一批次
 ```
+
+VirtualList 持有视口与数据源。数据源缩短时，高度统计忽略被移除的行，更新时释放其缓存。列表清空时复位滚动和惯性。固定正行高、非负间距的跳转直接定位首行。行背景裁到视口，文字按原排版位置提交视口内的完整字形。
 
 ### 4.5 `camera/VirtualCamera.wang`
 
@@ -1902,7 +1904,9 @@ pub fn LastError(s: Store) -> string
 ## 2026-12-26 可选框架包：DialogueManager 与 XR
 
 - **blackengine.dialogue/1**（`packages/BlackEngine-DialogueManager`）：可选纯 Wang 对白管理器，核心 `src/Lib.wang` 无包依赖；`ParseScript`、`EncodeScript`、`Validate`、`New`、`Start`、`Step(dt_seconds)`、`Advance`、`Choose`、`CompleteTyping`、`SetAuto`、`SetLocale`、`SpeakerName`、`VisibleText`、`VisibleChoices`、`EvalCondition`、`SetVar/GetVar/SetFlag/GetFlag/HasSeen/RecordSeen`、`DrainEvents`、`DrainCommands`、`Snapshot/Restore`；`src/StoryBridge.wang` 为可选桥接（`FromStoryMarkdown`、`StartStory`、`ToDialogBox`），仅消费 `blackengine-story` 与 `blackengine-dialog`。`tools/test-dialogue-manager.ps1` 15 VM + 15 native。
-- **xr/1** 与 **xr-snapshot/1**（`packages/BlackEngine-XR`）：可选纯 Wang XR Q16 会话抽象，无 FFI、无自动能力选择；`Session` 状态机、`Step(dt_ticks)`、`Start`/`StartWithCaps`、`Pause`/`Resume`/`Stop`、`AddPlane`/`HitTest`、`AddAnchor`/`UpdateAnchor`/`RemoveAnchor`、`SetController`/`ControllerAt`、`EyeViews`、`Snapshot`/`Restore`、`FrameHash`，以及 `PlatformBridge` 的 `CapsFromJson`/`CapsToJson`/`DecodeFrame`/`EncodeFrame`/`CheckEnvelope`。缺失能力显式返回 `platform: feature <name> not available`。`CapsAr()` / `CapsVr()` / `CapsMr()` 为显式 AR / VR / MR 能力档位（AR 不自动推断，VR 不含 passthrough/planeDetection，MR 全开）；`tools/test-xr.ps1` 16 VM + 16 native；ARKit / ARCore / WebXR / visionOS 设备未验证。
+- **xr/1** 与 **xr-snapshot/1**（`packages/BlackEngine-XR`）：可选纯 Wang XR Q16 会话抽象，无 FFI、无自动能力选择；`Session` 状态机、`Step(dt_ticks)`、`Start`/`StartWithCaps`、`Pause`/`Resume`/`Stop`、`AddPlane`/`HitTest`、`AddAnchor`/`UpdateAnchor`/`RemoveAnchor`、`SetController`/`ControllerAt`、`EyeViews`、`Snapshot`/`Restore`、`FrameHash`，以及 `PlatformBridge` 的 `CapsFromJson`/`CapsToJson`/`DecodeFrame`/`EncodeFrame`/`CheckEnvelope`。缺失能力显式返回 `platform: feature <name> not available`。`CapsAr()` / `CapsVr()` / `CapsMr()` 为显式 AR / VR / MR 能力档位（AR 不自动推断，VR 不含 passthrough/planeDetection，MR 全开）；`tools/test-xr.ps1` 17 VM + 17 native；ARKit / ARCore / WebXR / visionOS 设备未验证。
+- XR 帧中载荷需具备发送方声明的能力与接收会话的能力。平面和锚点到期 tick 须晚于帧 tick。拒绝时保留 tick、位姿、置信度与对象列表，仅记录错误。`Restore` 拒绝普通帧。`HitTest` 在缩放射线前排除超出有限平面范围的参数，避免定点运算溢出。
+- `MAX_TIMELINE_TICK` 与 XR wire 上限一致。启动、步进或对象有效期越界时拒绝写入，诊断计数达到同一上限时不再增长。`Restore` 要求启动截止与会话状态一致，追踪列表只在运行或暂停的快照中允许非空。
 ## 2026-12-26 微信小游戏 iOS Metal 桥接后端
 
 - `minigame/package.mjs`：`platform==='wechat'` 允许的 `backend` 集合为 `auto|webgl2|metal`；`metal` 包同时携带 `metal.js` 与 `webgl2.js`（供链路回退），不静默替代显式 `metal` 请求。

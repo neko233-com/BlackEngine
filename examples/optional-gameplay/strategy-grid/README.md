@@ -32,7 +32,7 @@ Invoke-BeProcess $w @('test',$test,'--strict') 45 -SlotWaitSeconds 30
 Invoke-BeProcess $w @('test',$test,'--strict','--native') 55 -SlotWaitSeconds 30
 ```
 
-本轮在 macOS arm64 使用 Wang Release `D8DD0DF14D20`。严格所有权检查通过 5 模块，VM 与 native 各通过 3 项。移动补给点后，旧订单 20 被拒绝，步数保持为零。重新规划选择订单 40，一步到格 11。重载相同地图字节时，按原订单到格 19。独立 VM 与 AOT 探针得出同一结果。多人避碰、镜头和真实输入未验。
+本轮在 macOS arm64 使用 Wang Release `D8DD0DF14D20`。严格所有权检查通过 5 模块，VM 与 native 各通过 3 项。移动补给点后，旧订单 20 被拒绝，步数保持为零。重新规划选择订单 40，一步到格 11。重载相同地图字节时，按原订单到格 19。独立 VM 与 AOT 探针得出同一结果。多人避碰、窗口呈现和真实输入未验。
 
 双单位存档尚未接入。复用 `src/business/Save.wang` 的原型在当前编译器下触发该模块 8 条既有所有权诊断，已撤除原型。后续恢复需要核对规则和订单图层，再用两个独立单位完整重演合法移动。
 
@@ -68,6 +68,17 @@ supply=20,40 blocked=-1 stale=rejected key=30 gate_cell=31 exit_order=10 exit_ce
 
 [无窗口单测](Checkpoint.test.wang) 在 VM 和 native 各通过 3 项。地块或订单点变动、校验失败、记录越界或后段出现非法移动都保留原状态。分别检查两名单位的位置、步数与钥匙权限。
 
+新增回归使用校验正确的轨迹，侦察单位已取钥匙，载运单位停在门前格 30。追加穿越格 31 的一步后，恢复失败，两名现场单位及存档字节保持不变。载运单位在另一个合法轨迹中先自行取钥匙，第 9 步到达格 31。当前 Release `D8DD0DF14D20` 的严格检查覆盖 7 模块。此新增用例在 VM 和 native 各通过一次，独立 AOT 与 VM 输出一致。
+
+```powershell
+. ./scripts/guard.ps1
+$w = Get-Wang
+$test = 'examples/optional-gameplay/strategy-grid/Checkpoint.test.wang'
+$case = 'RestoreRequiresTheCarrierToFindItsOwnKey'
+Invoke-BeProcess $w @('test',$test,$case,'--strict') 45 -SlotWaitSeconds 30
+Invoke-BeProcess $w @('test',$test,$case,'--strict','--native') 55 -SlotWaitSeconds 30
+```
+
 从 BlackEngine 仓库根目录运行以下命令。程序只向新路径写入，最后清理守护目录。
 
 ```powershell
@@ -95,4 +106,29 @@ try {
 
 ```text
 checkpoint scout=16:14:escaped carrier=11:1:locked
+```
+
+## 恢复后的镜头对照
+
+[镜头测试](CameraCheckpoint.test.wang) 复用可选 Camera2D 跟随存档恢复后的侦察单位。镜头先经一个 16 ms 平滑步移到世界坐标 (64, 112)，再对准钥匙格中心 (80, 176)。切换到 640×360 视口及 125% 缩放后，出口投影到屏幕 (520, 20)，反投影仍回到出口格。载运单位留在格 11，撤离路线仍被锁门阻断，重编码后的存档字节保持一致。
+
+从 BlackEngine 根目录运行以下命令，使用可选示例的原锁和已准备好的本机缓存。
+
+```powershell
+. ./scripts/guard.ps1
+$w = Get-Wang
+Push-Location ./examples/optional-gameplay
+try {
+    $test = 'strategy-grid/CameraCheckpoint.test.wang'
+    Invoke-BeProcess $w @('test',$test,'--strict') 45 -SlotWaitSeconds 30
+    Invoke-BeProcess $w @('test',$test,'--strict','--native') 50 -SlotWaitSeconds 30
+} finally {
+    Pop-Location
+}
+```
+
+Wang Release `D8DD0DF14D20` 下，原锁的 VM 和 native 各通过 1 项。用隔离目录中的两个源码候选复验，Camera2D 入口 SHA-256 前缀为 `43996fd52da9`，wang-json 为 `97abad822093`。候选通过 11 模块严格所有权检查，VM 和 native 各通过 1 项，独立 VM 与 AOT 输出一致。仅验证离屏坐标、单位权限及存档数据。
+
+```text
+key_cell=47 carrier_cell=11 exit_screen=520,20 save=unchanged
 ```

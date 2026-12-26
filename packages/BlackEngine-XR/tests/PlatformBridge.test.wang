@@ -75,6 +75,15 @@ fn EnvelopeValidRoundTrip() {
     AssertEq(ar.PlaneAt(target, 0).Id, "p1");
     AssertEq(ar.AnchorAt(target, 0).Label, "desk");
     AssertEq(ar.ControllerAt(target, 0).Buttons, 5);
+
+    let inconsistent = text.Replace(r#""planeDetection":true"#, r#""planeDetection":false"#);
+    AssertEq(pb.CheckEnvelope(inconsistent), "platform: feature planeDetection not available");
+    Assert(!pb.DecodeFrame(inconsistent, target));
+    AssertEq(pb.EncodeFrame(target), text);
+    let missingAnchors = text.Replace(r#""anchors":true"#, r#""anchors":false"#);
+    AssertEq(pb.CheckEnvelope(missingAnchors), "platform: feature anchors not available");
+    let missingControllers = text.Replace(r#""controllers":true"#, r#""controllers":false"#);
+    AssertEq(pb.CheckEnvelope(missingControllers), "platform: feature controllers not available");
 }
 
 @Test
@@ -101,28 +110,66 @@ fn EnvelopeStrictRejection() {
     let badNormal = text.Replace(r#""normal":[0,65536,0]"#,
         r#""normal":[0,0,0]"#);
     AssertEq(pb.CheckEnvelope(badNormal), "invalid_plane_semantics");
+
+    let ttlField = r#""expiresAtTick":"#;
+    let expiredPlane = text.Replace(ttlField + ToString(ar.PlaneAt(s, 0).ExpiresAtTick),
+        ttlField + ToString(s.Tick));
+    AssertEq(pb.CheckEnvelope(expiredPlane), "expired_plane_tick");
+    Assert(!pb.DecodeFrame(expiredPlane, s));
+    AssertEq(pb.EncodeFrame(s), text);
+
+    let anchorHost = RunningSession(AllCaps());
+    Assert(ar.AddAnchor(anchorHost, "a1", ar.IdentityPose(), "desk"));
+    let anchorText = pb.EncodeFrame(anchorHost);
+    let expiredAnchor = anchorText.Replace(ttlField + ToString(ar.AnchorAt(anchorHost, 0).ExpiresAtTick),
+        ttlField + ToString(anchorHost.Tick - 1));
+    AssertEq(pb.CheckEnvelope(expiredAnchor), "expired_anchor_tick");
+    Assert(!pb.DecodeFrame(expiredAnchor, s));
+    AssertEq(pb.EncodeFrame(s), text);
 }
 
 @Test
 fn DecodeFrameCapsGateAndStaleTick() {
     let host = RunningSession(AllCaps());
+    let pose = ar.IdentityPose();
+    pose.Position.X = ar.Q16_ONE;
+    Assert(ar.SetPose(host, pose));
+    Assert(ar.SetTrackingConfidence(host, ar.Q16_ONE));
+    Assert(ar.Step(host, 5));
     Assert(ar.AddPlane(host, Plane("p1")));
     Assert(ar.AddAnchor(host, "a1", ar.IdentityPose(), "desk"));
+    Assert(ar.SetController(host, Controller("c1")));
     let text = pb.EncodeFrame(host);
     let limited = RunningSession(ar.DefaultCaps());
-    let before = limited.Tick;
+    let before = pb.EncodeFrame(limited);
     Assert(!pb.DecodeFrame(text, limited));
     AssertEq(ar.LastError(limited), "platform: feature planeDetection not available");
-    AssertEq(limited.Tick, before);
-    AssertEq(ar.PlaneCount(limited), 0);
+    AssertEq(pb.EncodeFrame(limited), before);
+    let retry = RunningSession(ar.DefaultCaps());
+    Assert(ar.Step(retry, 1));
+    Assert(pb.DecodeFrame(pb.EncodeFrame(retry), limited));
+    AssertEq(limited.Tick, 31);
+
     let noAnchors = new ar.FeatureCaps {
         planeDetection: true, hitTest: true, anchors: false,
         handTracking: false, controllers: false, stereo: false,
         passthrough: false, depth: false
     };
     let anchorOnly = RunningSession(noAnchors);
+    Assert(ar.AddPlane(anchorOnly, Plane("retained")));
+    let beforeAnchor = pb.EncodeFrame(anchorOnly);
     Assert(!pb.DecodeFrame(text, anchorOnly));
     AssertEq(ar.LastError(anchorOnly), "platform: feature anchors not available");
+    AssertEq(pb.EncodeFrame(anchorOnly), beforeAnchor);
+
+    let noControllers = AllCaps();
+    noControllers.controllers = false;
+    let withoutControllers = RunningSession(noControllers);
+    let beforeController = pb.EncodeFrame(withoutControllers);
+    Assert(!pb.DecodeFrame(text, withoutControllers));
+    AssertEq(ar.LastError(withoutControllers), "platform: feature controllers not available");
+    AssertEq(pb.EncodeFrame(withoutControllers), beforeController);
+
     let staleHost = RunningSession(AllCaps());
     Assert(ar.Step(staleHost, 10));
     let old = pb.EncodeFrame(host);
@@ -144,6 +191,9 @@ fn DecodeFrameNoPartialStateOnInvalid() {
     Assert(!pb.DecodeFrame(valid, idle));
     AssertEq(ar.LastError(idle), "invalid_state: expected running");
     AssertEq(idle.State, ar.SESSION_IDLE);
+    Assert(!ar.Restore(s, valid));
+    AssertEq(ar.LastError(s), "unsupported_format");
+    AssertEq(pb.EncodeFrame(s), valid);
 }
 
 @Test

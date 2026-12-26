@@ -1,7 +1,7 @@
 // BlackEngine UI framework — native virtual list.
 //
 // Contract: docs/interface-lock.md section 4.4 (appended).
-//   VirtualSource / VirtualRow / VirtualList + vl_* constructors and accessors.
+//   VirtualSource / VirtualRow / VirtualList + Vl* constructors and accessors.
 //
 // Memory model: the list keeps a fixed-size row reuse pool. Only rows in the
 // visible interval [first, last] are laid out and fed to the batch; rows that
@@ -41,6 +41,9 @@ pub class VirtualRow {
     color: int64;
 }
 
+class HeldList { owner: Rc<VirtualList>; }
+class HeldRowRect { owner: Rc<bmath.Rect>; }
+
 pub class VirtualList {
     view: bmath.Rect;
     source: VirtualSource;
@@ -56,6 +59,178 @@ pub class VirtualList {
     cache: List<float64>;
     first_top: float64;
     refilled: int64;
+
+    fn Measure(i: int64) -> float64 {
+        let h = self.source.RowHeight(i);
+        if (!self.variable) {
+            return h;
+        }
+        while (self.cache.Len() <= i) {
+            self.cache.Push(self.estimate_h);
+        }
+        self.cache.Set(i as int32, h);
+        return h;
+    }
+
+    fn Rebuild() {
+        let n = self.source.Count();
+        if (n <= 0) {
+            self.first = -1;
+            self.last = -1;
+            self.first_top = 0.0;
+            self.scroll = 0.0;
+            self.velocity = 0.0;
+            self.cache.Clear();
+            var p: int64 = 0;
+            while (p < self.pool.Len()) {
+                self.pool.Get(p as int32).index = -1;
+                p += 1;
+            }
+            return;
+        }
+
+        // Cached heights belong only to rows that still exist.
+        while (self.cache.Len() > n) {
+            self.cache.RemoveAt(self.cache.Len() - 1);
+        }
+
+        // Clamp the scroll offset to the valid Range (edge snap lives here).
+        let mx = MaxOffset(self);
+        if (self.scroll < 0.0) {
+            self.scroll = 0.0;
+        }
+        if (self.scroll > mx) {
+            self.scroll = mx;
+        }
+
+        if (!self.variable && self.fixed_h > 0.0 && self.spacing >= 0.0) {
+            // Fixed rows can seed the visible interval directly after a
+            // large jump. The local checks below still handle pixel edges.
+            let span = self.fixed_h + self.spacing;
+            let at = self.scroll / span;
+            self.first = n - 1;
+            if (at < (self.first as float64)) { self.first = at as int64; }
+            self.first_top = (self.first as float64) * span;
+        } else if (self.first < 0) {
+            self.first = 0;
+            self.first_top = 0.0;
+        }
+        if (self.first >= n) {
+            self.first = n - 1;
+            self.first_top = RowTop(self, self.first);
+        }
+
+        // Drift the anchor row forward while it sits fully above the viewport.
+        while (self.first < n - 1 && self.first_top + HeightAt(self, self.first) <= self.scroll) {
+            self.first_top += HeightAt(self, self.first) + self.spacing;
+            self.first += 1;
+        }
+        // Drift back while the anchor starts below the viewport top.
+        while (self.first > 0 && self.first_top > self.scroll) {
+            self.first -= 1;
+            self.first_top -= HeightAt(self, self.first) + self.spacing;
+        }
+
+        // Walk forward to the last row that still intersects the viewport.
+        var k: int64 = self.first;
+        var y: float64 = self.first_top;
+        self.last = self.first;
+        let bottom = self.scroll + self.view.h;
+        while (k < n && y < bottom) {
+            self.last = k;
+            y += HeightAt(self, k) + self.spacing;
+            k += 1;
+        }
+
+        // Reconcile the pool: keep the slot already bound to the same Index (no
+        // refill, no relayout), recycle a slot that left the viewport otherwise, and
+        // only allocate a new control when the pool is exhausted.
+        var idx: int64 = self.first;
+        var py: float64 = self.first_top - self.scroll;
+        while (idx <= self.last) {
+            self.Measure(idx);
+            let h = HeightAt(self, idx);
+            let rect = new bmath.Rect { x: self.view.x, y: self.view.y + py, w: self.view.w, h: h };
+            let hit = PoolFind(self, idx);
+            if (hit >= 0) {
+                let slot = self.pool.Get(hit as int32);
+                slot.index = idx;
+                slot.rect = rect;
+            } else {
+                let slot = self.pool.Get(self.TakeRecycled(self.first, self.last));
+                slot.label = self.source.Label(idx);
+                slot.color = RowColor(idx);
+                self.refilled += 1;
+                slot.index = idx;
+                slot.rect = rect;
+            }
+            py += h + self.spacing;
+            idx += 1;
+        }
+
+        // Release slots that no longer belong to the visible interval.
+        var p: int64 = 0;
+        while (p < self.pool.Len()) {
+            let r = self.pool.Get(p as int32);
+            if (r.index >= 0 && (r.index < self.first || r.index > self.last)) {
+                r.index = -1;
+            }
+            p += 1;
+        }
+    }
+
+    fn TakeRecycled(lo: int64, hi: int64) -> int32 {
+        var p: int64 = 0;
+        while (p < self.pool.Len()) {
+            let r = self.pool.Get(p as int32);
+            if (r.index < lo || r.index > hi) {
+                return p as int32;
+            }
+            p += 1;
+        }
+        let row = new VirtualRow { index: -1, rect: new bmath.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, label: "", color: 0 };
+        self.pool.Push(row);
+        return self.pool.Len() - 1;
+    }
+
+    fn ScrollToIndex(i: int64, align: string) {
+        let n = self.source.Count();
+        if (n <= 0) {
+            self.Rebuild();
+            return;
+        }
+        var idx = i;
+        if (idx < 0) {
+            idx = 0;
+        }
+        if (idx >= n) {
+            idx = n - 1;
+        }
+        let top = RowTop(self, idx);
+        let h = HeightAt(self, idx);
+        var target: float64 = top;
+        if (align == "center") {
+            target = top + h / 2.0 - self.view.h / 2.0;
+        } else if (align == "bottom") {
+            target = top + h - self.view.h;
+        }
+        self.velocity = 0.0;
+        self.scroll = target;
+        self.Rebuild();
+    }
+
+    fn SetVelocity(v: float64) {
+        self.velocity = v;
+    }
+
+    fn Step() {
+        self.scroll = self.scroll + self.velocity;
+        self.velocity = self.velocity * 0.90;
+        if (self.velocity > -1.0 && self.velocity < 1.0) {
+            self.velocity = 0.0;
+        }
+        self.Rebuild();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -63,7 +238,8 @@ pub class VirtualList {
 // ---------------------------------------------------------------------------
 
 pub fn VlNew(view: bmath.Rect, source: VirtualSource, variable: bool, fixed_h: float64, spacing: float64, estimate_h: float64) -> VirtualList {
-    let vl = new VirtualList {
+    // Keep the original live viewport and source together in one owner.
+    let held = new HeldList { owner: Rc.New(new VirtualList {
         view: view,
         source: source,
         variable: variable,
@@ -78,8 +254,9 @@ pub fn VlNew(view: bmath.Rect, source: VirtualSource, variable: bool, fixed_h: f
         cache: List.New(),
         first_top: 0.0,
         refilled: 0,
-    };
-    Rebuild(vl);
+    }) };
+    let vl = held.owner.Get();
+    vl.Rebuild();
     return vl;
 }
 
@@ -98,19 +275,6 @@ fn HeightAt(vl: VirtualList, i: int64) -> float64 {
     return vl.estimate_h;
 }
 
-// Measure row i through the source and backfill the Cache (variable mode).
-fn Measure(vl: VirtualList, i: int64) -> float64 {
-    let h = vl.source.RowHeight(i);
-    if (!vl.variable) {
-        return h;
-    }
-    while (vl.cache.Len() <= i) {
-        vl.cache.Push(vl.estimate_h);
-    }
-    vl.cache.Set(i as int32, h);
-    return h;
-}
-
 fn TotalHeight(vl: VirtualList) -> float64 {
     let n = vl.source.Count();
     if (n <= 0) {
@@ -124,7 +288,7 @@ fn TotalHeight(vl: VirtualList) -> float64 {
     }
     var measured: float64 = 0.0;
     var k: int64 = 0;
-    let cn = vl.cache.Len();
+    let cn = Math.Imin(n, vl.cache.Len());
     while (k < cn) {
         measured += vl.cache.Get(k as int32);
         k += 1;
@@ -169,96 +333,6 @@ fn RowTop(vl: VirtualList, i: int64) -> float64 {
 // visible interval + pool reconciliation
 // ---------------------------------------------------------------------------
 
-fn Rebuild(vl: VirtualList) {
-    let n = vl.source.Count();
-    if (n <= 0) {
-        vl.first = -1;
-        vl.last = -1;
-        var p: int64 = 0;
-        while (p < vl.pool.Len()) {
-            vl.pool.Get(p as int32).index = -1;
-            p += 1;
-        }
-        return;
-    }
-
-    // Clamp the scroll offset to the valid Range (edge snap lives here).
-    let mx = MaxOffset(vl);
-    if (vl.scroll < 0.0) {
-        vl.scroll = 0.0;
-    }
-    if (vl.scroll > mx) {
-        vl.scroll = mx;
-    }
-
-    if (vl.first < 0) {
-        vl.first = 0;
-        vl.first_top = 0.0;
-    }
-    if (vl.first >= n) {
-        vl.first = n - 1;
-        vl.first_top = RowTop(vl, vl.first);
-    }
-
-    // Drift the anchor row forward while it sits fully above the viewport.
-    while (vl.first < n - 1 && vl.first_top + HeightAt(vl, vl.first) <= vl.scroll) {
-        vl.first_top += HeightAt(vl, vl.first) + vl.spacing;
-        vl.first += 1;
-    }
-    // Drift back while the anchor starts below the viewport top.
-    while (vl.first > 0 && vl.first_top > vl.scroll) {
-        vl.first -= 1;
-        vl.first_top -= HeightAt(vl, vl.first) + vl.spacing;
-    }
-
-    // Walk forward to the last row that still intersects the viewport.
-    var k: int64 = vl.first;
-    var y: float64 = vl.first_top;
-    vl.last = vl.first;
-    let bottom = vl.scroll + vl.view.h;
-    while (k < n && y < bottom) {
-        vl.last = k;
-        y += HeightAt(vl, k) + vl.spacing;
-        k += 1;
-    }
-
-    // Reconcile the pool: keep the slot already bound to the same Index (no
-    // refill, no relayout), recycle a slot that left the viewport otherwise, and
-    // only allocate a new control when the pool is exhausted.
-    var idx: int64 = vl.first;
-    var py: float64 = vl.first_top - vl.scroll;
-    while (idx <= vl.last) {
-        Measure(vl, idx);
-        let h = HeightAt(vl, idx);
-        let rect = new bmath.Rect { x: vl.view.x, y: vl.view.y + py, w: vl.view.w, h: h };
-        let hit = PoolFind(vl, idx);
-        if (hit >= 0) {
-            let slot = vl.pool.Get(hit as int32);
-            slot.index = idx;
-            slot.rect = rect;
-        } else {
-            let slot = PoolTakeRecycled(vl, vl.first, vl.last);
-            slot.label = vl.source.Label(idx);
-            slot.color = RowColor(idx);
-            vl.refilled += 1;
-            slot.index = idx;
-            slot.rect = rect;
-        }
-        py += h + vl.spacing;
-        idx += 1;
-    }
-
-    // Release slots that no longer belong to the visible interval.
-    var p: int64 = 0;
-    while (p < vl.pool.Len()) {
-        let r = vl.pool.Get(p as int32);
-        if (r.index >= 0 && (r.index < vl.first || r.index > vl.last)) {
-            r.index = -1;
-        }
-        p += 1;
-    }
-}
-
 // Pool slot bound to `idx`, or -1 when none.
 fn PoolFind(vl: VirtualList, idx: int64) -> int64 {
     var p: int64 = 0;
@@ -269,22 +343,6 @@ fn PoolFind(vl: VirtualList, idx: int64) -> int64 {
         p += 1;
     }
     return -1;
-}
-
-// A slot whose old binding lies outside [lo, hi]; appends a new row when the
-// pool has no recyclable control.
-fn PoolTakeRecycled(vl: VirtualList, lo: int64, hi: int64) -> VirtualRow {
-    var p: int64 = 0;
-    while (p < vl.pool.Len()) {
-        let r = vl.pool.Get(p as int32);
-        if (r.index < lo || r.index > hi) {
-            return r;
-        }
-        p += 1;
-    }
-    let row = new VirtualRow { index: -1, rect: new bmath.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, label: "", color: 0 };
-    vl.pool.Push(row);
-    return row;
 }
 
 fn RowColor(i: int64) -> int64 {
@@ -343,7 +401,8 @@ pub fn VlRowRect(vl: VirtualList, index: int64) -> bmath.Rect {
     while (p < vl.pool.Len()) {
         let r = vl.pool.Get(p as int32);
         if (r.index == index) {
-            return r.rect;
+            let retained = new HeldRowRect { owner: Rc.New(r.rect) };
+            return retained.owner.Get();
         }
         p += 1;
     }
@@ -374,62 +433,28 @@ pub fn VlRetainedMb(vl: VirtualList) -> float64 {
 // scrolling
 // ---------------------------------------------------------------------------
 
-// align: "top" | "center" | "bottom". Offsets are clamped to the valid range.
-pub fn VlScrollToIndex(vl: VirtualList, i: int64, align: string) {
-    let n = vl.source.Count();
-    if (n <= 0) {
-        return;
-    }
-    var idx = i;
-    if (idx < 0) {
-        idx = 0;
-    }
-    if (idx >= n) {
-        idx = n - 1;
-    }
-    let top = RowTop(vl, idx);
-    let h = HeightAt(vl, idx);
-    var target: float64 = top;
-    if (align == "center") {
-        target = top + h / 2.0 - vl.view.h / 2.0;
-    } else if (align == "bottom") {
-        target = top + h - vl.view.h;
-    }
-    vl.velocity = 0.0;
-    vl.scroll = target;
-    Rebuild(vl);
-}
-
-// Inject an initial velocity (px per frame). Inertia decays in vl_step.
-pub fn VlSetVelocity(vl: VirtualList, v: float64) {
-    vl.velocity = v;
-}
-
+// Align by top, center or bottom, clamped to the scrollable content.
+pub fn VlScrollToIndex(vl: VirtualList, i: int64, align: string) { vl.ScrollToIndex(i, align); }
+// Inject velocity in pixels per frame.
+pub fn VlSetVelocity(vl: VirtualList, v: float64) { vl.SetVelocity(v); }
 // Advance one frame: apply velocity, decay inertia toward rest, snap to edges,
 // then reconcile the visible pool.
-pub fn VlStep(vl: VirtualList) {
-    vl.scroll = vl.scroll + vl.velocity;
-    vl.velocity = vl.velocity * 0.90;
-    if (vl.velocity > -1.0 && vl.velocity < 1.0) {
-        vl.velocity = 0.0;
-    }
-    Rebuild(vl);
-}
-
+pub fn VlStep(vl: VirtualList) { vl.Step(); }
 // ---------------------------------------------------------------------------
 // submission into the shared batch
 // ---------------------------------------------------------------------------
 
-fn FeedLabel(b: batch.BatchBuilder, x: float64, y: float64, s: string, color: int64) {
-    if (s.Len() == 0) {
+fn FeedLabel(b: batch.BatchBuilder, x: float64, y: float64, s: string, color: int64, clip: bmath.Rect) {
+    if (s.Len() == 0 || y < clip.y || y + 7.0 > clip.y + clip.h) {
         return;
     }
     var cx = x;
     var k: int64 = 0;
-    while (k < s.Len()) {
+    let right = clip.x + clip.w;
+    while (k < s.Len() && cx + 5.0 <= right) {
         let ch = s.Substr(k as int32, 1);
         let g = text.GlyphIndexOf(ch);
-        if (g >= 0) {
+        if (cx >= clip.x && g >= 0) {
             batch.BatchGlyphQuad(b, cx, y, 5.0, 7.0, color, g);
         }
         cx += 6.0;
@@ -447,9 +472,16 @@ pub fn VlDraw(vl: VirtualList, b: batch.BatchBuilder) {
             p += 1;
             continue;
         }
-        batch.BatchQuad(b, r.rect.x, r.rect.y, r.rect.w, r.rect.h, r.color, -1);
-        let ty = r.rect.y + (r.rect.h - 7.0) / 2.0;
-        FeedLabel(b, r.rect.x + 6.0, ty, r.label, image.PackRgb(200, 202, 210));
+        let left = Math.Max(r.rect.x, vl.view.x);
+        let top = Math.Max(r.rect.y, vl.view.y);
+        let right = Math.Min(r.rect.x + r.rect.w, vl.view.x + vl.view.w);
+        let bottom = Math.Min(r.rect.y + r.rect.h, vl.view.y + vl.view.h);
+        if (right > left && bottom > top) {
+            let clipped = new bmath.Rect { x: left, y: top, w: right - left, h: bottom - top };
+            batch.BatchQuad(b, clipped.x, clipped.y, clipped.w, clipped.h, r.color, -1);
+            let ty = r.rect.y + (r.rect.h - 7.0) / 2.0;
+            FeedLabel(b, r.rect.x + 6.0, ty, r.label, image.PackRgb(200, 202, 210), clipped);
+        }
         p += 1;
     }
 }

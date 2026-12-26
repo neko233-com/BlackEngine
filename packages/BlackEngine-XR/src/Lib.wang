@@ -55,6 +55,7 @@ pub let MAX_ENVELOPE_BYTES: int32 = 32768;
 pub let MAX_JSON_DEPTH: int32 = 8;
 pub let MAX_JSON_TOKENS: int32 = 4096;
 pub let MAX_STEP_TICKS: int64 = 600;
+pub let MAX_TIMELINE_TICK: int64 = 1000000000000;
 pub let START_TICKS: int64 = 30;
 pub let DEFAULT_PLANE_TTL_TICKS: int64 = 240;
 pub let DEFAULT_ANCHOR_TTL_TICKS: int64 = 600;
@@ -85,7 +86,12 @@ pub fn ClampQ16(v: int64, lo: int64, hi: int64) -> int64 {
     return v;
 }
 
-pub fn IsCoordQ16(v: int64) -> bool { return Abs64(v) <= MAX_Q16_COORD; }
+pub fn IsCoordQ16(v: int64) -> bool { return v >= -MAX_Q16_COORD && v <= MAX_Q16_COORD; }
+
+fn IncrementCounter(value: int64) -> int64 {
+    if (value >= MAX_TIMELINE_TICK) { return MAX_TIMELINE_TICK; }
+    return value + 1;
+}
 
 // ---------------------------------------------------------------------------
 // Value types
@@ -425,6 +431,10 @@ pub class Session {
             self.SetError("invalid_state_start");
             return false;
         }
+        if (self.Tick < 0 || self.Tick > MAX_TIMELINE_TICK - START_TICKS) {
+            self.SetError("tick_limit");
+            return false;
+        }
         self.Caps = CopyCaps(caps);
         self.State = SESSION_STARTING;
         self.StartDeadlineTick = self.Tick + START_TICKS;
@@ -486,19 +496,20 @@ pub class Session {
             self.SetError("invalid_dt_ticks");
             return false;
         }
+        if (self.State != SESSION_STARTING && self.State != SESSION_RUNNING) { return true; }
+        if (self.Tick < 0 || self.Tick > MAX_TIMELINE_TICK - dtTicks) {
+            self.SetError("tick_limit");
+            return false;
+        }
+        self.Tick += dtTicks;
         if (self.State == SESSION_STARTING) {
-            self.Tick += dtTicks;
             if (self.Tick >= self.StartDeadlineTick) {
                 self.State = SESSION_RUNNING;
             }
             self.ClearError();
             return true;
         }
-        if (self.State != SESSION_RUNNING) {
-            return true;
-        }
-        self.Tick += dtTicks;
-        self.Steps += 1;
+        self.Steps = IncrementCounter(self.Steps);
         // Q16 exponential smoothing toward target confidence.
         let delta = self.TargetConfidenceQ16 - self.TrackingConfidenceQ16;
         self.TrackingConfidenceQ16 = ClampQ16(
@@ -508,7 +519,7 @@ pub class Session {
             let p = self.Planes.Get(i);
             if (self.Tick >= p.ExpiresAtTick) {
                 self.Planes.RemoveAt(i);
-                self.ExpiredPlanes += 1;
+                self.ExpiredPlanes = IncrementCounter(self.ExpiredPlanes);
             }
             i -= 1;
         }
@@ -517,7 +528,7 @@ pub class Session {
             let a = self.Anchors.Get(i);
             if (self.Tick >= a.ExpiresAtTick) {
                 self.Anchors.RemoveAt(i);
-                self.ExpiredAnchors += 1;
+                self.ExpiredAnchors = IncrementCounter(self.ExpiredAnchors);
             }
             i -= 1;
         }
@@ -585,6 +596,9 @@ pub class Session {
         if (plane.ExpiresAtTick <= self.Tick) {
             self.SetError("expired_plane_tick"); return false;
         }
+        if (plane.ExpiresAtTick > MAX_TIMELINE_TICK) {
+            self.SetError("plane_expiry_out_of_range"); return false;
+        }
         var insertAt: int32 = 0;
         var existing: int32 = -1;
         var i: int32 = 0;
@@ -646,6 +660,11 @@ pub class Session {
             return new HitResult { Hit: false, PlaneId: "", DistanceQ16: 0,
                 Point: EmptyVec3(), Error: self.LastError };
         }
+        let maxAxis = Math.Imax(Abs64(rayDir.X), Math.Imax(Abs64(rayDir.Y), Abs64(rayDir.Z)));
+        // Any point inside a plane's box is at most three coordinate
+        // limits away from the origin on each axis. Include Q16 rounding
+        // before bounding the parameter, so scaling cannot overflow.
+        let maxParameter = ((3 * MAX_Q16_COORD + 1) * Q16_ONE - 1) / maxAxis;
         var best = EmptyHitResult();
         var i: int32 = 0;
         while (i < self.Planes.Len()) {
@@ -655,7 +674,7 @@ pub class Session {
                 let rel = SubVec(p.Center, rayOrigin);
                 let dist = DotQ16(p.Normal, rel);
                 let t = (dist * Q16_ONE) / denom;
-                if (t >= 0) {
+                if (t >= 0 && t <= maxParameter) {
                     let point = AddVec(rayOrigin, ScaleQ16Vec(rayDir, t));
                     let d = SubVec(point, p.Center);
                     if (Abs64(d.X) <= p.Extent.X && Abs64(d.Y) <= p.Extent.Y &&
@@ -689,6 +708,15 @@ pub class Session {
         return EmptyAnchor();
     }
 
+    fn AnchorExpiry() -> int64 {
+        if (self.Tick < 0 || self.AnchorTtlTicks <= 0 ||
+            self.Tick > MAX_TIMELINE_TICK - self.AnchorTtlTicks) {
+            self.SetError("anchor_expiry_out_of_range");
+            return -1;
+        }
+        return self.Tick + self.AnchorTtlTicks;
+    }
+
     pub fn AddAnchor(id: string, pose: PoseQ16, label: string) -> bool {
         if (!self.RequireRunning()) { return false; }
         if (!self.RequireCapability(CAP_ANCHORS)) { return false; }
@@ -708,9 +736,11 @@ pub class Session {
         if (existing < 0 && self.Anchors.Len() >= MAX_ANCHORS) {
             self.SetError("anchor_capacity_exceeded"); return false;
         }
+        let expires = self.AnchorExpiry();
+        if (expires < 0) { return false; }
         let item = new Anchor { Id: id, Pose: CopyPose(pose), Label: label,
             TrackingState: TRACKING_TRACKED,
-            ExpiresAtTick: self.Tick + self.AnchorTtlTicks };
+            ExpiresAtTick: expires };
         if (existing >= 0) {
             self.Anchors.Set(existing, item);
         } else {
@@ -731,9 +761,11 @@ pub class Session {
         while (i < self.Anchors.Len()) {
             let a = self.Anchors.Get(i);
             if (a.Id == id) {
+                let expires = self.AnchorExpiry();
+                if (expires < 0) { return false; }
                 let updated = new Anchor { Id: a.Id, Pose: CopyPose(pose),
                     Label: a.Label, TrackingState: trackingState,
-                    ExpiresAtTick: self.Tick + self.AnchorTtlTicks };
+                    ExpiresAtTick: expires };
                 self.Anchors.Set(i, updated);
                 self.ClearError();
                 return true;
@@ -856,15 +888,15 @@ pub class Session {
             self.SetError("stale_frame_tick");
             return false;
         }
-        self.Tick = tick;
-        self.Pose = JsonPoseFromDoc(Json.Get(doc, "pose"));
-        self.TrackingConfidenceQ16 = Json.AsI64(Json.Get(doc, "confidenceQ16"));
         let planes = Json.Get(doc, "planes");
         if (Json.Len(planes) > 0 && !self.RequireCapability(CAP_PLANE_DETECTION)) { return false; }
         let anchors = Json.Get(doc, "anchors");
         if (Json.Len(anchors) > 0 && !self.RequireCapability(CAP_ANCHORS)) { return false; }
         let controllers = Json.Get(doc, "controllers");
         if (Json.Len(controllers) > 0 && !self.RequireCapability(CAP_CONTROLLERS)) { return false; }
+        self.Tick = tick;
+        self.Pose = JsonPoseFromDoc(Json.Get(doc, "pose"));
+        self.TrackingConfidenceQ16 = Json.AsI64(Json.Get(doc, "confidenceQ16"));
         self.Planes = List.New();
         var i: int32 = 0;
         while (i < Json.Len(planes)) {
@@ -894,6 +926,10 @@ pub class Session {
             return false;
         }
         let doc = Json.Parse(text);
+        if (Json.AsString(Json.Get(doc, "format")) != SNAPSHOT_FORMAT) {
+            self.SetError("unsupported_format");
+            return false;
+        }
         let state = Json.AsI64(Json.Get(doc, "state")) as int32;
         if (state < SESSION_IDLE || state > SESSION_STOPPED) {
             self.SetError("invalid_snapshot_state");
@@ -1195,7 +1231,7 @@ pub class Reader {
                 return self.Vec(i, 3);
             }
             if (key == "expiresAtTick") {
-                self.Int(i, 0, 1000000000000);
+                self.Int(i, 0, MAX_TIMELINE_TICK);
                 if (!self.ok) { return -1; }
                 return i + 1;
             }
@@ -1207,7 +1243,7 @@ pub class Reader {
             if (key == "label") { self.Text(i, MAX_LABEL_LEN); if (!self.ok) { return -1; } return i + 1; }
             if (key == "pose") { return self.Object(i, SCHEMA_POSE); }
             if (key == "trackingState") { self.Int(i, 0, 3); if (!self.ok) { return -1; } return i + 1; }
-            if (key == "expiresAtTick") { self.Int(i, 0, 1000000000000); if (!self.ok) { return -1; } return i + 1; }
+            if (key == "expiresAtTick") { self.Int(i, 0, MAX_TIMELINE_TICK); if (!self.ok) { return -1; } return i + 1; }
             self.Fail("unknown_anchor_field:" + key);
             return -1;
         }
@@ -1225,7 +1261,7 @@ pub class Reader {
         }
         if (schema == SCHEMA_ENVELOPE || schema == SCHEMA_SNAPSHOT) {
             if (key == "format") { self.Text(i, 32); if (!self.ok) { return -1; } return i + 1; }
-            if (key == "tick") { self.Int(i, 0, 1000000000000); if (!self.ok) { return -1; } return i + 1; }
+            if (key == "tick") { self.Int(i, 0, MAX_TIMELINE_TICK); if (!self.ok) { return -1; } return i + 1; }
             if (key == "confidenceQ16") { self.Int(i, 0, Q16_ONE); if (!self.ok) { return -1; } return i + 1; }
             if (key == "caps") { return self.Object(i, SCHEMA_CAPS); }
             if (key == "pose") { return self.Object(i, SCHEMA_POSE); }
@@ -1239,7 +1275,7 @@ pub class Reader {
                 if (key == "startDeadlineTick" || key == "planeTtlTicks" ||
                     key == "anchorTtlTicks" || key == "expiredPlanes" ||
                     key == "expiredAnchors" || key == "steps") {
-                    self.Int(i, 0, 1000000000000);
+                    self.Int(i, 0, MAX_TIMELINE_TICK);
                     if (!self.ok) { return -1; }
                     return i + 1;
                 }
@@ -1507,9 +1543,25 @@ pub fn CheckStateJson(text: string, allowSnapshot: bool) -> string {
     if (r.Kind(r.tokens.Len() - 1) != "object_end") { return "trailing_tokens"; }
     // Semantic checks on vectors that require non-zero normals / valid quats.
     let doc = Json.Parse(text);
+    let tick = Json.AsI64(Json.Get(doc, "tick"));
+    if (schema == SCHEMA_SNAPSHOT) {
+        let state = Json.AsI64(Json.Get(doc, "state"));
+        let deadline = Json.AsI64(Json.Get(doc, "startDeadlineTick"));
+        let tracking = state == SESSION_RUNNING || state == SESSION_PAUSED;
+        if ((state == SESSION_STARTING && deadline <= tick) || (tracking && tick < deadline)) {
+            return "invalid_start_deadline";
+        }
+        if (!tracking && (Json.Len(Json.Get(doc, "planes")) > 0 ||
+            Json.Len(Json.Get(doc, "anchors")) > 0 || Json.Len(Json.Get(doc, "controllers")) > 0)) {
+            return "invalid_snapshot_tracks";
+        }
+    }
     let pose = JsonPoseFromDoc(Json.Get(doc, "pose"));
     if (!IsValidPose(pose)) { return "invalid_pose_q16"; }
     let planes = Json.Get(doc, "planes");
+    if (Json.Len(planes) > 0 && !Json.AsBool(Json.Get(doc, "caps." + CAP_PLANE_DETECTION))) {
+        return FeatureError(CAP_PLANE_DETECTION);
+    }
     var i: int32 = 0;
     while (i < Json.Len(planes)) {
         let p = JsonPlaneFromDoc(Json.Get(planes, "[" + ToString(i) + "]"));
@@ -1518,16 +1570,24 @@ pub fn CheckStateJson(text: string, allowSnapshot: bool) -> string {
             p.ConfidenceQ16 < 0 || p.ConfidenceQ16 > Q16_ONE) {
             return "invalid_plane_semantics";
         }
+        if (p.ExpiresAtTick <= tick) { return "expired_plane_tick"; }
         i += 1;
     }
     let anchors = Json.Get(doc, "anchors");
+    if (Json.Len(anchors) > 0 && !Json.AsBool(Json.Get(doc, "caps." + CAP_ANCHORS))) {
+        return FeatureError(CAP_ANCHORS);
+    }
     i = 0;
     while (i < Json.Len(anchors)) {
         let a = JsonAnchorFromDoc(Json.Get(anchors, "[" + ToString(i) + "]"));
         if (!IsValidPose(a.Pose)) { return "invalid_anchor_pose"; }
+        if (a.ExpiresAtTick <= tick) { return "expired_anchor_tick"; }
         i += 1;
     }
     let controllers = Json.Get(doc, "controllers");
+    if (Json.Len(controllers) > 0 && !Json.AsBool(Json.Get(doc, "caps." + CAP_CONTROLLERS))) {
+        return FeatureError(CAP_CONTROLLERS);
+    }
     i = 0;
     while (i < Json.Len(controllers)) {
         let c = JsonControllerFromDoc(Json.Get(controllers, "[" + ToString(i) + "]"));
