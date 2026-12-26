@@ -23,10 +23,10 @@ function ortho(w, h) {
   ]);
 }
 
-async function createMetalRenderer(api, canvas, image, width, height, stop, volume, hdMeta) {
-  const bridge = typeof api.createMetalContext === 'function' ? api.createMetalContext(canvas)
+async function createMetalRenderer(api, canvas, image, width, height, stop, volume, hdMeta, bridgeOverride = null) {
+  const bridge = bridgeOverride || (typeof api.createMetalContext === 'function' ? api.createMetalContext(canvas)
     : typeof api.getMetalContext === 'function' ? api.getMetalContext(canvas)
-    : typeof api.getNativeMetalDevice === 'function' ? api.getNativeMetalDevice(canvas) : null;
+    : typeof api.getNativeMetalDevice === 'function' ? api.getNativeMetalDevice(canvas) : null);
   if (!bridge || typeof bridge.createLibrary !== 'function') {
     throw Error('native Metal bridge unavailable');
   }

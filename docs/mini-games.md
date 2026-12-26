@@ -196,3 +196,7 @@ cli auto-preview --project <export> --auto-preview-type mobile --info-output <js
 ### 可选微信开发者工具 MCP 模块（2026-12-26）
 
 `tools/wechat-mcp/server.mjs` 为零依赖 MCP stdio 服务，通过官方 CLI 与自动化端口访问微信开发者工具；在 `opencode.json` 的 `mcp.servers.wechatDevtools` 中可开关（`"enabled": true/false`）。工具：`wechat_status`、`wechat_open`、`wechat_preview`、`wechat_auto`、`wechat_console`、`wechat_eval`、`wechat_screenshot`、`wechat_logs`（读取最新 WeappLog 错误）。AppID/token 仅走环境变量 `WECHAT_APPID`、`WECHAT_DEVTOOLS_CLI_TOKEN`，不写入源码。`pwsh -NoProfile -File tools/test-wechat-mcp.ps1` 冒烟通过（`tools=8, status=true`）。模拟器 app service 未启动时 `wechat_console`/`wechat_eval` 显式报 `automation timeout / no app service`，仍需 IDE「编译」或 deskdive。
+
+### 团结引擎三档回退链（2026-12-26）
+
+`minigame/runtime/backend_policy.js` `probeWeChatHostAsync` 与 `runtime.js` 已按团结引擎策略实现真正能力探测与逐档回退：仅当 `createMetalContext/getMetalContext/getNativeMetalDevice` 返回完整桥（`createLibrary/createRenderPipeline/createTexture/createSampler`）才认定 Metal 可用；否则先回退 WebGPU（真实 `requestAdapter()` 成功才认定可用）；WebGPU 也不可用才回退 WebGL2。运行期按 `selection.chain` 顺序逐一尝试，不再从 Metal 失败直接跳 WebGL2；显式 `metal` 仅用于微信 iOS 高性能+ iPhone，Android/Douyin 不接受该后端。新增两项链路回归，`minigame/tests` 109/109，`tools/test-wechat-backends.ps1` 双端包体运行时与 auto-preview 全绿。

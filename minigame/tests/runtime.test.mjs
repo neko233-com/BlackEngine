@@ -343,6 +343,39 @@ test('wx WebGPU base library unsupported falls back to WebGL2 in auto mode',asyn
   assert.equal(destroyed,1);
 });
 
+test('Tuanjie chain: unusable Metal falls back to WebGPU before WebGL2', async () => {
+  const {host,run}=fixture({wx:true});
+  const baseWin=host.api.getWindowInfo;
+  host.api.getSystemInfoSync=()=>({...baseWin(),platform:'ios'});
+  host.api.getWindowInfo=()=>({...baseWin(),platform:'ios'});
+  const used=[];
+  host.api.createMetalContext=()=>{used.push('metal-probe');return null;}; // unusable bridge
+  host.api.getGPU=async()=>{used.push('webgpu-probe');return host.gpu;};
+  const origCreate=host.device.createTexture.bind(host.device);
+  host.device.createTexture=desc=>{used.push('webgpu-create');return origCreate(desc);};
+  const app=await run({backend:'auto'});
+  host.pump(0);
+  assert.equal(app.stats().backend,'webgpu');
+  assert.equal(app.stats().requested,'auto');
+  assert(used.includes('metal-probe') && used.includes('webgpu-probe') && used.includes('webgpu-create'));
+  app.close();host.clean();
+});
+
+test('Tuanjie chain: unusable Metal and WebGPU fall back to WebGL2', async () => {
+  const {host,run}=fixture({wx:true});
+  host.api.createMetalContext=()=>null;
+  host.api.getGPU=async()=>{throw Error('当前环境不支持 WebGPU');};
+  let glDraws=0;
+  const app=await run({backend:'auto'},()=>({
+    uploadTexture(){return 'atlas';},draw(){glDraws++;},destroy(){}
+  }));
+  host.pump(0);
+  assert.equal(app.stats().backend,'webgl2');
+  assert.equal(glDraws,1);
+  assert.match(app.stats().fallbackReason,/WebGPU/);
+  app.close();host.clean();
+});
+
 test('wx readFile returning Uint8Array atlas view boots WebGL2', async () => {
   const {host,run}=fixture({binary:true,binaryView:true,load:()=>new Uint8Array(512*512*4)});
   const app=await run({backend:'webgl2',atlas:'atlas.bin',atlasBytes:'atlas.bin'},()=>({

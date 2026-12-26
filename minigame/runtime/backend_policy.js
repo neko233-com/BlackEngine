@@ -90,4 +90,49 @@ function probeWeChatHost(wx = globalThis.wx || {}) {
   };
 }
 
-module.exports = { selectBackend, probeWeChatHost, WECHAT_BACKENDS, DOUYIN_BACKENDS };
+// Tuanjie-compatible asynchronous capability probe. Metal is selected only
+// when a real native bridge can be created and exposes the full ABI; WebGPU
+// only when an actual adapter is available; WebGL2 is the final fallback.
+async function probeWeChatHostAsync(wx = globalThis.wx || {}, canvas = null, want = 'auto') {
+  const caps = probeWeChatHost(wx);
+  caps.metalBridge = false; caps.metalDevice = false; caps.metalContext = null;
+  if (want === 'auto' || want === 'metal') {
+    try {
+      const bridge = typeof wx.createMetalContext === 'function' ? wx.createMetalContext(canvas)
+        : typeof wx.getMetalContext === 'function' ? wx.getMetalContext(canvas)
+        : typeof wx.getNativeMetalDevice === 'function' ? wx.getNativeMetalDevice(canvas) : null;
+      if (bridge && typeof bridge.createLibrary === 'function' &&
+          typeof bridge.createRenderPipeline === 'function' &&
+          typeof bridge.createTexture === 'function' && typeof bridge.createSampler === 'function') {
+        caps.metalBridge = true; caps.metalDevice = true; caps.metalContext = bridge;
+      } else if (bridge) caps.metalError = 'incomplete native Metal bridge';
+    } catch (error) { caps.metalError = String(error && error.message || error); }
+  }
+
+  caps.webgpu = false; caps.webgpuAdapter = false; caps.gpu = null; caps.adapter = null;
+  caps.gpuSource = '';
+  if (want === 'auto' || want === 'webgpu') {
+    try {
+      let gpu = null;
+      if (typeof wx.getGPU === 'function') { gpu = await wx.getGPU(); caps.gpuSource = 'api.getGPU()'; }
+      else if (typeof wx.getWebGPU === 'function') { gpu = await wx.getWebGPU(); caps.gpuSource = 'api.getWebGPU()'; }
+      else { gpu = wx.gpu || (wx.navigator && wx.navigator.gpu) ||
+          (globalThis.navigator && globalThis.navigator.gpu) ||
+          (globalThis.GameGlobal && globalThis.GameGlobal.navigator && globalThis.GameGlobal.navigator.gpu) || null;
+        if (gpu) caps.gpuSource = wx.gpu === gpu ? 'api.gpu'
+          : globalThis.navigator && globalThis.navigator.gpu === gpu ? 'globalThis.navigator.gpu'
+          : 'GameGlobal.navigator.gpu';
+      }
+      if (gpu && typeof gpu.requestAdapter === 'function') {
+        caps.gpu = gpu; caps.webgpu = true;
+        caps.adapter = await gpu.requestAdapter();
+        caps.webgpuAdapter = Boolean(caps.adapter && typeof caps.adapter.requestDevice === 'function');
+      }
+    } catch (error) { caps.webgpuError = String(error && error.message || error); }
+  }
+  // Never call canvas.getContext('webgl2') during probing: it would lock the
+  // canvas against a later WebGPU context on the same element.
+  return caps;
+}
+
+module.exports = { selectBackend, probeWeChatHost, probeWeChatHostAsync, WECHAT_BACKENDS, DOUYIN_BACKENDS };

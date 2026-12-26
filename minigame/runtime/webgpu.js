@@ -52,8 +52,9 @@ struct Sprite {
 const bufferUsage={COPY_DST:8,VERTEX:32,UNIFORM:64};
 const textureUsage={COPY_SRC:1,COPY_DST:2,TEXTURE_BINDING:4,RENDER_ATTACHMENT:16};
 
-async function findGPU(api) {
+async function findGPU(api, override=null) {
   const usable=gpu=>gpu && typeof gpu.requestAdapter==='function';
+  if (usable(override)) return {gpu:override,source:api.__beGpuSource || 'capability.probe()'};
   if (typeof api.getGPU==='function') {
     const gpu=await api.getGPU();
     if (usable(gpu)) return {gpu,source:'api.getGPU()'};
@@ -100,14 +101,14 @@ function spritePipeline(device,format) {
     ? device.createRenderPipelineAsync(descriptor) : device.createRenderPipeline(descriptor);
 }
 
-async function createRenderer(api,canvas,image,width,height,onError,volume,hd=null) {
+async function createRenderer(api,canvas,image,width,height,onError,volume,hd=null,probeGpu=null,probeAdapter=null) {
   const bytes=ArrayBuffer.isView(image) && image.BYTES_PER_ELEMENT===1;
   if (bytes ? image.byteLength!==512*512*4 : !image || image.width!==512 || image.height!==512)
     throw Error('Expected a 512x512 sprite atlas');
   if (![width,height].every(n=>Number.isInteger(n) && n>0 && n<=65536))
     throw Error('Invalid game design resolution');
-  const {gpu,source}=await findGPU(api);
-  const adapter=await gpu.requestAdapter();
+  const {gpu,source}=await findGPU(api,probeGpu);
+  const adapter=probeAdapter || await gpu.requestAdapter();
   if (!adapter || typeof adapter.requestDevice!=='function') throw Error('Mini-game WebGPU adapter unavailable');
   if (typeof gpu.getPreferredCanvasFormat!=='function')
     throw Error('Mini-game WebGPU preferred format unavailable');
