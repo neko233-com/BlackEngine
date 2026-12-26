@@ -139,7 +139,7 @@ if ($plan.preview -and $plan.revision -eq 'missing') {
 
 GIF 可播放、暂停或按帧编辑。静态纹理取第一帧。Agent 可以使用 `{"studio":"pixel","source":"assets/run.gif","frame":2,"out":"assets/frame.png"}` 导出第 3 帧，或使用 `{"studio":"atlas","source":"assets/run.gif","columns":2,"out":"assets/sheet.png"}` 导出精灵表。原始时长与重复次数可从 Wang 的 `Gif.Decode` 返回值读取。动画上限 256 帧、合成后 64 MiB。普通 PNG 图集只保存合成像素，最多 64 帧。
 
-Web 游戏在项目根目录放置可选的 `media.settings.json`。可省略任一项。光标支持 PNG / WebP，热点以左上角为原点。视频可填已有的本地文件或不带凭据、查询参数的公开 HTTP(S) MP4 URL。使用 HTTPS 页面时也请使用 HTTPS 视频。WebView 离线 APK 只接收本地视频。
+Web 游戏在项目根目录放置可选的 `media.settings.json`。可省略任一项。光标支持 PNG / WebP，热点以左上角为原点。视频可填已有的本地文件或不带凭据、查询参数的公开 HTTP(S) MP4 URL。使用 HTTPS 页面时也请使用 HTTPS 视频。
 
 ```json
 {

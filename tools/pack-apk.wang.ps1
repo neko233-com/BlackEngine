@@ -1,6 +1,5 @@
 #requires -Version 7.5
-# Android native player. The generated Wang translation unit and JNI ABI shim
-# live only in a fresh temporary directory; no web runtime participates.
+# Android native player. The JNI adapter loads the staged Wang WBC bundle.
 [CmdletBinding()]
 param(
     [string]$Entry, [string]$ModuleDirectory, [switch]$Game, [switch]$Sprites, [string]$BaseScene, [string]$BaseTexture, [string]$BaseAudio,
@@ -14,9 +13,9 @@ param(
     [switch]$AppBundle, [string]$Bundletool,
     [ValidateRange(1000,216000)][int]$MeasureFrames,
     [string]$ProbeVariantEntry,
-    [string]$Sdk = $env:ANDROID_HOME,
-    [string]$Ndk = $env:ANDROID_NDK_HOME,
-    [string]$Jdk,
+    [string]$Sdk='',
+    [string]$Ndk='',
+    [string]$Jdk='',
     [string]$Keystore, [string]$KeyAlias,
     [string]$UpdateUrl, [string]$PublicKey, [switch]$DevelopmentFeed, [switch]$Bundle, [string]$AssetGroup,
     [ValidateRange(240,8192)][int]$Width=1920,
@@ -36,7 +35,6 @@ foreach ($path in $Entry,$ComparisonEntry,$ProbeVariantEntry,$BaseScene,$MainSce
 }
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'wang.ps1')
-Assert-BeEmbedHostRequired 'Android'
 $comparison=$PSBoundParameters.ContainsKey('ComparisonEntry') -or $PSBoundParameters.ContainsKey('ComparisonSources')
 if ($comparison -or $PSBoundParameters.ContainsKey('ProbeVariantEntry')) {
     $bridge = $comparison ? 'preview/comparison.hpp' : 'tests/variant.hpp'
@@ -258,299 +256,102 @@ if ($PublicKey) {
     $key = [Convert]::ToBase64String($bytes)
 }
 
-# Prefer explicit SDK paths; Unity Hub also ships standalone Google build tools.
-$embedded = Get-ChildItem "$env:ProgramFiles/Unity/Hub/Editor/*/Editor/Data/PlaybackEngines/AndroidPlayer" -Directory -ErrorAction SilentlyContinue |
-    Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
-if (!$Sdk) {
-    $Sdk = $env:ANDROID_SDK_ROOT
-    if (!$Sdk -and (Test-Path "$env:LOCALAPPDATA/Android/Sdk/build-tools")) { $Sdk = "$env:LOCALAPPDATA/Android/Sdk" }
-    if (!$Sdk -and $embedded) { $Sdk = "$embedded/SDK" }
+$toolchainOptions=@{Action='ensure';Root=$root}
+if($Sdk){$toolchainOptions.SdkRoot=[IO.Path]::GetFullPath($Sdk)}
+$toolchain=& "$PSScriptRoot/android/ensure-toolchain.ps1" @toolchainOptions | ConvertFrom-Json -AsHashtable -DateKind String
+if(!$toolchain.installed){throw 'Managed Android JDK/SDK/NDK installation did not verify'}
+$Sdk=$toolchain.sdkRoot
+if($Jdk -and [IO.Path]::GetFullPath($Jdk) -cne [IO.Path]::GetFullPath($toolchain.jdkHome)){
+    throw 'Android packaging uses the managed Temurin JDK; system JDK overrides are not supported'
 }
-if (!$Ndk) {
-    $Ndk = Get-ChildItem "$Sdk/ndk" -Directory -ErrorAction SilentlyContinue | Sort-Object {[version]$_.Name} -Descending |
-        Select-Object -First 1 -ExpandProperty FullName
-    if (!$Ndk -and $embedded) { $Ndk = "$embedded/NDK" }
+$Jdk=$toolchain.jdkHome
+if($Ndk -and [IO.Path]::GetFullPath($Ndk) -cne [IO.Path]::GetFullPath((Join-Path $Sdk 'ndk/27.2.12479018'))){
+    throw 'Android packaging uses the managed NDK 27.2.12479018'
 }
-if (!$Jdk) { $Jdk = if ($embedded) { "$embedded/OpenJDK" } else { $env:JAVA_HOME } }
+$Ndk=Join-Path $Sdk 'ndk/27.2.12479018'
+$ndkHost=if($IsWindows){'windows-x86_64'}elseif($IsMacOS){'darwin-x86_64'}elseif($IsLinux){'linux-x86_64'}else{throw 'Unsupported Android NDK host'}
+$ndkBin=Join-Path $Ndk "toolchains/llvm/prebuilt/$ndkHost/bin"
+$exeSuffix=if($IsWindows){'.exe'}else{''}
+$batSuffix=if($IsWindows){'.bat'}else{''}
+$clang=Join-Path $ndkBin "clang++$exeSuffix"
+$java=Join-Path $Jdk "bin/java$exeSuffix"
+$javac=Join-Path $Jdk "bin/javac$exeSuffix"
+$jar=Join-Path $Jdk "bin/jar$exeSuffix"
+$keytool=Join-Path $Jdk "bin/keytool$exeSuffix"
+$bt=Join-Path $Sdk 'build-tools/35.0.0'
+$platform=Join-Path $Sdk 'platforms/android-35'
+$androidJar=Join-Path $platform 'android.jar'
+$aapt2=Join-Path $bt "aapt2$exeSuffix"
+$zipalign=Join-Path $bt "zipalign$exeSuffix"
+$d8=Join-Path $bt "d8$batSuffix"
+$apksigner=Join-Path $bt 'lib/apksigner.jar'
+$debugKey=Join-Path $root '.env_local/android/debug.keystore'
 if ($AppBundle) {
     . "$PSScriptRoot/android/build-tooling/bundle.ps1"
-    $Bundletool = Resolve-Bundletool $Bundletool $embedded
+    $Bundletool = Resolve-Bundletool $Bundletool $toolchain.bundletoolPath
     if ($KeyAlias -match '^[-@]' -or ($Keystore -and !(Test-Path -LiteralPath $Keystore -PathType Leaf))) {
         throw 'Invalid bundle signing key or alias'
     }
 }
-$clang = "$Ndk/toolchains/llvm/prebuilt/windows-x86_64/bin/clang++.exe"
-$java = "$Jdk/bin/java.exe"
-$javac = "$Jdk/bin/javac.exe"
-$bt = Get-ChildItem "$Sdk/build-tools" -Directory | Where-Object Name -Match '^\d+\.\d+\.\d+$' |
-    Where-Object { [version]$_.Name -ge [version]'35.0.0' } | Sort-Object {[version]$_.Name} -Descending |
-    Select-Object -First 1 -ExpandProperty FullName
-$platform = Get-ChildItem "$Sdk/platforms" -Directory | Where-Object Name -Match '^android-\d+$' |
-    Where-Object { [int]$_.Name.Substring(8) -ge 35 } | Sort-Object {[int]$_.Name.Substring(8)} -Descending |
-    Select-Object -First 1 -ExpandProperty FullName
-$androidJar = "$platform/android.jar"
-foreach ($tool in @($clang,$java,$javac,$androidJar,"$bt/aapt2.exe","$bt/zipalign.exe","$bt/lib/d8.jar","$bt/lib/apksigner.jar")) {
-    if (!(Test-Path -LiteralPath $tool -PathType Leaf)) { throw "Missing Android tool $tool (require JDK 17+, platform and build-tools 35+, NDK r27+)" }
+foreach ($tool in @($clang,$java,$javac,$jar,$keytool,$androidJar,$aapt2,$zipalign,$d8,$apksigner)) {
+    if (!(Test-Path -LiteralPath $tool -PathType Leaf)) { throw "Missing managed Android tool $tool" }
 }
+$env:JAVA_HOME=$Jdk;$env:ANDROID_HOME=$Sdk;$env:ANDROID_SDK_ROOT=$Sdk;$env:ANDROID_NDK_HOME=$Ndk
 
 function Invoke-Tool([string]$exe, [string[]]$params) {
     & $exe @params
     if ($LASTEXITCODE) { throw "$exe failed ($LASTEXITCODE)" }
 }
 
-# A stable per-user development certificate, protected at rest with Windows DPAPI.
-# Production signing goes through apksigner's own interactive keystore prompt.
-function New-DevelopmentSignature([string]$dir) {
-    Write-Warning 'Development certificate only. For distribution supply -Keystore and -KeyAlias.'
-    $store = Join-Path $env:LOCALAPPDATA 'BlackEngine'
-    [IO.Directory]::CreateDirectory($store) | Out-Null
-    $path = Join-Path $store 'android-development.dpapi'
-    $scope = [Security.Cryptography.DataProtectionScope]::CurrentUser
-    if (!(Test-Path -LiteralPath $path)) {
-        $rsa = [Security.Cryptography.RSA]::Create(3072)
-        $request = [Security.Cryptography.X509Certificates.CertificateRequest]::new(
-            'CN=BlackEngine Development', $rsa, [Security.Cryptography.HashAlgorithmName]::SHA256,
-            [Security.Cryptography.RSASignaturePadding]::Pkcs1)
-        $now = [DateTimeOffset]::UtcNow
-        $cert = $request.CreateSelfSigned($now.AddDays(-1), $now.AddYears(10))
-        try {
-            $raw = $cert.Export([Security.Cryptography.X509Certificates.X509ContentType]::Pkcs12)
-            $file = [IO.File]::Open($path, [IO.FileMode]::CreateNew)
-            try { $file.Write([Security.Cryptography.ProtectedData]::Protect($raw, $null, $scope)) }
-            finally { $file.Dispose() }
-        } finally { $cert.Dispose(); $rsa.Dispose() }
+function New-DevelopmentSignature {
+    Write-Warning 'Development signing only. For distribution supply -Keystore and -KeyAlias.'
+    $store=Join-Path $root '.env_local/android'
+    if(!(Test-Path -LiteralPath $store)) {[void][IO.Directory]::CreateDirectory($store)}
+    $folder=Get-Item -LiteralPath $store -Force
+    if($folder.LinkType -or ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Refusing linked Android signing directory'}
+    $path=Join-Path $store 'debug.keystore'
+    if(Test-Path -LiteralPath $path){
+        $item=Get-Item -LiteralPath $path -Force
+        if($item.PSIsContainer -or $item.LinkType -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Refusing linked Android debug keystore'}
+    }else{
+        Invoke-Tool $keytool @('-genkeypair','-keystore',$path,'-storepass','android','-keypass','android','-alias','blackengine-local',
+            '-keyalg','RSA','-keysize','3072','-validity','3650','-dname','CN=BlackEngine Local Debug','-noprompt')
     }
-    $raw = [Security.Cryptography.ProtectedData]::Unprotect([IO.File]::ReadAllBytes($path), $null, $scope)
-    $flags = [Security.Cryptography.X509Certificates.X509KeyStorageFlags]'Exportable,EphemeralKeySet'
-    $cert = [Security.Cryptography.X509Certificates.X509Certificate2]::new($raw, [string]::Empty, $flags)
-    $rsa = [Security.Cryptography.X509Certificates.RSACertificateExtensions]::GetRSAPrivateKey($cert)
-    try {
-        [IO.File]::WriteAllBytes("$dir/dev.pk8", $rsa.ExportPkcs8PrivateKey())
-        [IO.File]::WriteAllBytes("$dir/dev.cer", $cert.RawData)
-    } finally { $rsa.Dispose(); $cert.Dispose() }
+    return $path
 }
 
 $run = New-BeRunCache
 try {
     $work = [IO.Directory]::CreateDirectory((Join-Path $run.FullName 'android')).FullName
-    Assert-BeEmbedHostRequired 'Android'
-    $aot = @(Get-ChildItem -LiteralPath $work -Filter '*.cpp')
-    if ($aot.Count -ne 1 -or
-        !(Select-String -LiteralPath $aot[0].FullName -SimpleMatch 'static WValue fn_m0__player_geometry(' -Quiet) -or
-        !(Select-String -LiteralPath $aot[0].FullName -SimpleMatch 'static WValue fn_m0__player_step(' -Quiet)) {
-        throw 'Expected Wang AOT player_geometry, player_yaw and player_step (see src/PlayerGeometry.wang)'
+    if (!$Game -or !$Project -or !$ModuleDirectory) {
+        throw 'Android packages require project gameplay and a target-tagged WBC module set'
     }
-    if ($Game) {
-        & "$PSScriptRoot/emit-game.ps1" -Unit $aot[0].FullName @gameAbi
-        if (!(Select-String -LiteralPath $aot[0].FullName -SimpleMatch 'BE_PROJECT_GAME 1' -Quiet)) {
-            throw 'Missing Wang game ABI'
-        }
+    if ($comparison -or $ProbeVariantEntry) {
+        throw '[blocked] Android Embed gameplay comparison and variant probes are not wired to separate WBC sessions yet'
     }
-    if ($Game -and $Sprites.IsPresent -ne (Select-String -LiteralPath $aot[0].FullName -SimpleMatch '#define BE_PROJECT_SPRITES 1' -Quiet)) {
-        throw 'Sprite rendering mode and project ABI disagree'
+    if (!(Test-Path -LiteralPath "$ModuleDirectory/gameplay.wanglib" -PathType Leaf)) {
+        throw 'Android native player is missing gameplay.wanglib'
     }
-    $particles = $Game -and (Select-String -LiteralPath $aot[0].FullName -SimpleMatch 'static WValue fn_m0__project_vfx_create(' -Quiet)
-    if ($particles) {
-        & "$PSScriptRoot/emit-mobile-particles.ps1" -Unit $aot[0].FullName
-    }
-    # Generated ABI adapter only. No scene, simulation or rendering logic here.
-    $shim = @"
-#include <jni.h>
-#include "$($aot[0].Name)"
-extern "C" JNIEXPORT void JNICALL
-Java_com_blackengine_player_PlayerActivity_initialize(JNIEnv* env, jclass) {
-    try {
-        static std::once_flag registered;
-        std::call_once(registered, []() {
-            w_register_interfaces();
-            w_register_readonly_fields();
-        });
-        w_init_globals();
-    } catch (const std::exception& e) {
-        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), e.what());
-    }
-}
-
-#if BE_PROJECT_SPRITES
-extern "C" JNIEXPORT jint JNICALL
-Java_com_blackengine_player_PlayerGame_sprites(JNIEnv* env, jclass, jlong game,
-        jint width, jint height, jobject output) {
-    if (!game || !output || env->GetDirectBufferCapacity(output) != 8192 * sizeof(float)) return -1;
-    auto* data = static_cast<float*>(env->GetDirectBufferAddress(output));
-    return data ? BEGameSprites(reinterpret_cast<void*>(game), width, height, data) : -1;
-}
-#endif
-
-#if BE_PROJECT_GAME
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_blackengine_player_PlayerGame_setSpeed(JNIEnv*, jclass, jlong game, jint speed) {
-    return BEGameSpeed(reinterpret_cast<void*>(game), speed) == 1 ? JNI_TRUE : JNI_FALSE;
-}
-extern "C" JNIEXPORT jlong JNICALL
-Java_com_blackengine_player_PlayerGame_create(JNIEnv* env, jclass) {
-    return reinterpret_cast<jlong>(BEGameCreate());
-}
-extern "C" JNIEXPORT void JNICALL
-Java_com_blackengine_player_PlayerGame_destroy(JNIEnv*, jclass, jlong game) {
-    BEGameDestroy(reinterpret_cast<void*>(game));
-}
-extern "C" JNIEXPORT void JNICALL
-Java_com_blackengine_player_PlayerGame_sample(JNIEnv* env, jclass, jlong game, jint ticks,
-        jint buttons, jfloatArray output) {
-    float values[68] = {};
-    if (!game || !output || env->GetArrayLength(output) != 68 ||
-        BEGameFrame(reinterpret_cast<void*>(game), ticks, buttons, values) != 1) {
-        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "Wang BEGameFrame failed");
-        return;
-    }
-    for (float value : values) {
-        if (!std::isfinite(value)) {
-            env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), "Invalid Wang game pose");
-            return;
-        }
-    }
-    env->SetFloatArrayRegion(output, 0, 68, values);
-}
-#endif
-
-extern "C" JNIEXPORT jfloatArray JNICALL
-Java_com_blackengine_player_PlayerActivity_geometry(JNIEnv* env, jclass) {
-    try {
-        auto result = fn_m0__player_geometry({});
-        if (!result.arr || result.arr->size() > INT32_MAX)
-            throw std::runtime_error("player_geometry: expected float list");
-        std::vector<jfloat> values;
-        values.reserve(result.arr->size());
-        for (const auto& value : *result.arr) {
-            if (!value.is_number() || !std::isfinite(static_cast<float>(value.number())))
-                throw std::runtime_error("player_geometry: invalid float");
-            values.push_back(value.number());
-        }
-        jfloatArray out = env->NewFloatArray(values.size());
-        if (out) env->SetFloatArrayRegion(out, 0, values.size(), values.data());
-        return out;
-    } catch (const std::exception& e) {
-        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), e.what());
-        return nullptr;
-    }
-}
-
-extern "C" JNIEXPORT jlong JNICALL
-Java_com_blackengine_player_PlayerActivity_step(JNIEnv* env, jclass, jlong cursor, jlong ticks,
-        jlong event, jlong after, jlong next, jlong primary, jlong secondary, jlong speed) {
-    try {
-        auto value = fn_m0__player_step({WValue::integer(cursor), WValue::integer(ticks),
-            WValue::integer(event), WValue::integer(after), WValue::integer(next),
-            WValue::integer(primary), WValue::integer(secondary), WValue::integer(speed)});
-        if (value.kind != WValue::Kind::Int)
-            throw std::runtime_error("player_step: expected integer");
-        return value.i;
-    } catch (const std::exception& e) {
-        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), e.what());
-        return 0;
-    }
-}
-
-extern "C" JNIEXPORT jfloat JNICALL
-Java_com_blackengine_player_PlayerActivity_yaw(JNIEnv* env, jclass, jlong elapsed) {
-    try {
-        auto value = fn_m0__player_yaw({WValue::integer(elapsed)});
-        if (!value.is_number() || !std::isfinite(static_cast<float>(value.number())))
-            throw std::runtime_error("player_yaw: invalid angle");
-        return value.number();
-    } catch (const std::exception& e) {
-        env->ThrowNew(env->FindClass("java/lang/IllegalStateException"), e.what());
-        return 0;
-    }
-}
-"@
-    if ($variantEntry) {
-        $alternateDir = [IO.Directory]::CreateDirectory("$work/variant").FullName
-        Assert-BeEmbedHostRequired 'Android'
-        $alt = @(Get-ChildItem -LiteralPath $alternateDir -Filter '*.cpp')
-        if ($alt.Count -ne 1) { throw 'Expected one alternate unit' }
-        & "$PSScriptRoot/emit-game.ps1" -Unit $alt[0].FullName @gameAbi
-        if ($Sprites.IsPresent -ne (Select-String -LiteralPath $alt[0].FullName -SimpleMatch '#define BE_PROJECT_SPRITES 1' -Quiet)) {
-            throw 'Alternate Wang profile mismatch'
-        }
-        Copy-Item -LiteralPath "$PSScriptRoot/android/$bridge" -Destination "$work/variant.hpp"
-        $include = '#include "' + $aot[0].Name + '"'
-        $shim = $shim.Replace($include,$include + [char]10 + '#include "variant.hpp"')
-        $variantGlue = "$alternateDir/probe.cpp"
-        [IO.File]::WriteAllLines($variantGlue,@(('#include "' + $alt[0].Name + '"'),'#include "../variant.hpp"'))
-    }
-    if ($particles) {
-        $shim += @'
-
-extern "C" JNIEXPORT jint JNICALL
-Java_com_blackengine_player_ParticleBatch_mode(JNIEnv*,jclass) {
-    return BEParticlesMode();
-}
-extern "C" JNIEXPORT jlong JNICALL
-Java_com_blackengine_player_ParticleBatch_create(JNIEnv*,jclass) {
-    return reinterpret_cast<jlong>(BEParticlesCreate());
-}
-extern "C" JNIEXPORT jlong JNICALL
-Java_com_blackengine_player_ParticleBatch_candidate(JNIEnv* env,jclass,jlong fx,jintArray settings) {
-    if (!fx) return 0;
-    int32_t values[10];
-    if (settings) {
-        if (env->GetArrayLength(settings)!=10) return 0;
-        env->GetIntArrayRegion(settings,0,10,values);
-        if (env->ExceptionCheck()) return 0;
-    }
-    return reinterpret_cast<jlong>(BEParticlesCandidate(reinterpret_cast<void*>(fx),settings ? values : nullptr));
-}
-extern "C" JNIEXPORT jint JNICALL
-Java_com_blackengine_player_ParticleBatch_space(JNIEnv*,jclass,jlong fx) {
-    return BEParticlesSpace(reinterpret_cast<void*>(fx));
-}
-extern "C" JNIEXPORT void JNICALL
-Java_com_blackengine_player_ParticleBatch_destroy(JNIEnv*,jclass,jlong fx) {
-    BEParticlesDestroy(reinterpret_cast<void*>(fx));
-}
-extern "C" JNIEXPORT jboolean JNICALL
-Java_com_blackengine_player_ParticleBatch_advance(JNIEnv*,jclass,jlong fx,jint ticks,jint buttons,jint speed,jfloat frame) {
-    return BEParticlesAdvance(reinterpret_cast<void*>(fx),ticks,buttons,speed,frame)==1 ? JNI_TRUE : JNI_FALSE;
-}
-extern "C" JNIEXPORT jint JNICALL
-Java_com_blackengine_player_ParticleBatch_draw(JNIEnv* env,jclass,jlong fx,jfloatArray vp,
-        jint width,jint height,jfloat yaw,jobject output) {
-    if (!fx || !vp || env->GetArrayLength(vp)!=16 || !output ||
-        env->GetDirectBufferCapacity(output)!=32768*sizeof(float)) return -1;
-    auto* stream=static_cast<float*>(env->GetDirectBufferAddress(output));
-    if (!stream || reinterpret_cast<uintptr_t>(stream)%alignof(float)) return -1;
-    float camera[16];
-    env->GetFloatArrayRegion(vp,0,16,camera);
-    if (env->ExceptionCheck()) return -1;
-    return BEParticlesDraw(reinterpret_cast<void*>(fx),camera,width,height,yaw,stream);
-}
-extern "C" JNIEXPORT jlong JNICALL
-Java_com_blackengine_player_ParticleBatch_tick(JNIEnv*,jclass,jlong fx) {
-    return BEParticlesTick(reinterpret_cast<void*>(fx));
-}
-extern "C" JNIEXPORT jlong JNICALL
-Java_com_blackengine_player_ParticleBatch_hash(JNIEnv*,jclass,jlong fx) {
-    return BEParticlesHash(reinterpret_cast<void*>(fx));
-}
-'@
-    }
-    [IO.File]::WriteAllText("$work/android-player.cpp", $shim)
-    $abis = @{ 'x86_64' = 'x86_64'; 'arm64-v8a' = 'aarch64' }
+    $particleSettings = & "$PSScriptRoot/read-particle-settings.ps1" -Project $Project -Sprites:$Sprites
+    $particles = $null -ne $particleSettings -and $particleSettings.enabled
+    & "$PSScriptRoot/android/build-embed.ps1" -Action build -Root $root | ForEach-Object { Write-Host ([string]$_) }
+    $embedBuild = & "$PSScriptRoot/android/build-embed.ps1" -Action status -Root $root | ConvertFrom-Json -AsHashtable -DateKind String
+    if(!$embedBuild.verified){throw 'Android Wang Embed Release libraries failed 16 KB or compiler-hash verification'}
+    $embedLibraries = @{}
+    foreach ($library in @($embedBuild.libraries)) { $embedLibraries[[string]$library.abi] = [string]$library.libraryPath }
+    $jniSource = Join-Path $work 'android-player.cpp'
+    & "$PSScriptRoot/android/emit-player-embed.ps1" -OutFile $jniSource
+    $abis = [ordered]@{ 'x86_64' = 'x86_64-linux-android'; 'arm64-v8a' = 'aarch64-linux-android' }
     foreach ($abi in $abis.Keys) {
-        $folder = "$work/lib/$abi"
-        [IO.Directory]::CreateDirectory($folder) | Out-Null
-        $cc = @("--target=$($abis[$abi])-linux-android26", '-std=c++17', '-Os', '-DNDEBUG',
-            '-fPIC', '-shared', '-static-libstdc++', '-fvisibility=hidden', '-ffunction-sections', '-fdata-sections',
-            '-Wl,--gc-sections,--exclude-libs,ALL,-z,defs,-z,relro,-z,now,-z,max-page-size=16384')
-        $extra = @()
-        if ($variantEntry) {
-            Invoke-Tool $clang ($cc + @('-DBE_PROBE_FOREIGN','-Wl,-soname,libbevariant.so','-s',$variantGlue,'-o',"$folder/libbevariant.so"))
-            $extra = @("-L$folder",'-lbevariant','-llog')
-        }
-        Invoke-Tool $clang ($cc + @('-Wl,-soname,libblackengine.so', '-s', "$work/android-player.cpp", '-o', "$folder/libblackengine.so") + $extra)
+        if (!$embedLibraries.Contains($abi)) { throw "Wang Embed library missing for Android ABI $abi" }
+        $folder = [IO.Directory]::CreateDirectory("$work/lib/$abi").FullName
+        Copy-Item -LiteralPath $embedLibraries[$abi] -Destination "$folder/libwang_embed.so"
+        $cc = @("--target=$($abis[$abi])26", '-std=c++17', '-Os', '-DNDEBUG', '-fPIC', '-shared', '-static-libstdc++',
+            '-fvisibility=hidden', '-ffunction-sections', '-fdata-sections', "-I$PSScriptRoot/ios", "-L$folder",
+            "-Wl,-rpath-link,$folder", '-Wl,--gc-sections,--exclude-libs,ALL,-z,defs,-z,relro,-z,now,-z,max-page-size=16384',
+            '-Wl,-soname,libblackengine.so', '-s', $jniSource, '-lwang_embed', '-llog', '-o', "$folder/libblackengine.so")
+        Invoke-Tool $clang $cc
     }
-
     $orientation = if ($Height -gt $Width) { 'sensorPortrait' } else { 'sensorLandscape' }
     $icons = @{mdpi=48;hdpi=72;xhdpi=96;xxhdpi=144;xxxhdpi=192}
     foreach ($density in $icons.Keys) {
@@ -568,7 +369,7 @@ Java_com_blackengine_player_ParticleBatch_hash(JNIEnv*,jclass,jlong fx) {
         [void][IO.Directory]::CreateDirectory("$work/res/xml")
         [IO.File]::WriteAllText("$work/res/xml/be_network.xml",$networkPolicy)
     }
-    Invoke-Tool "$bt/aapt2.exe" @('compile','--no-crunch','--dir',"$work/res",'-o',"$work/icons.zip")
+    Invoke-Tool $aapt2 @('compile','--no-crunch','--dir',"$work/res",'-o',"$work/icons.zip")
     $manifest = @"
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="$Package"
     android:versionCode="$VersionCode" android:versionName="$VersionName">
@@ -605,8 +406,8 @@ Java_com_blackengine_player_ParticleBatch_hash(JNIEnv*,jclass,jlong fx) {
     $config = $config.Replace("final class PlayerConfig {","final class PlayerConfig { static final int[] GAMEPAD_MAP = {$($padBindings -join ',')};")
     $config = $config.Replace("final class PlayerConfig {","final class PlayerConfig { static final int[] KEYBOARD_MAP = {$($keyboardBindings -join ',')};")
     [IO.File]::WriteAllText("$work/PlayerConfig.java", $config)
-    Invoke-Tool "$bt/aapt2.exe" @('link','-I',$androidJar,'-A',"$PSScriptRoot/android/shaders",'--manifest',"$work/AndroidManifest.xml",'-o',"$work/raw.apk","$work/icons.zip")
-    $badging = & "$bt/aapt2.exe" dump badging "$work/raw.apk"
+    Invoke-Tool $aapt2 @('link','-I',$androidJar,'-A',"$PSScriptRoot/android/shaders",'--manifest',"$work/AndroidManifest.xml",'-o',"$work/raw.apk","$work/icons.zip")
+    $badging = & $aapt2 dump badging "$work/raw.apk"
     if ($LASTEXITCODE -or !$badging[0].StartsWith("package: name='$Package' versionCode='$VersionCode' versionName='$VersionName' ", [StringComparison]::Ordinal)) {
         throw 'AAPT2 compiled a different Android package or version'
     }
@@ -634,12 +435,13 @@ Java_com_blackengine_player_ParticleBatch_hash(JNIEnv*,jclass,jlong fx) {
         $activity = (Get-Item "$PSScriptRoot/android/PlayerActivity.java").FullName
         $original = [IO.File]::ReadAllText($activity)
         $probe = $original.Replace("public final class PlayerActivity", "public class PlayerActivity").
-            Replace("private final PlayerGame game =", "final PlayerGame game =")
+            Replace("private PlayerGame game;", "PlayerGame game;")
         [IO.File]::WriteAllText("$work/PlayerActivity.java",$probe)
         $sources = @($sources | Where-Object { $_ -ne $activity }) +
             @("$work/PlayerActivity.java","$PSScriptRoot/android/tests/FrameActivity.java")
     }
-    Invoke-Tool $javac (@('-source','8','-target','8','-encoding','UTF-8','-bootclasspath',"$androidJar;$bt/core-lambda-stubs.jar",
+    $bootClasspath=$androidJar+[IO.Path]::PathSeparator+(Join-Path $bt 'core-lambda-stubs.jar')
+    Invoke-Tool $javac (@('-source','8','-target','8','-encoding','UTF-8','-bootclasspath',$bootClasspath,
         '-d',"$work/classes","$work/PlayerConfig.java") + $sources)
     $classes = @(Get-ChildItem -LiteralPath "$work/classes" -Recurse -Filter '*.class' |
         Where-Object {
@@ -694,7 +496,8 @@ Java_com_blackengine_player_ParticleBatch_hash(JNIEnv*,jclass,jlong fx) {
             finally { $stream.Dispose() }
             if ($hash -ne (Get-FileHash -LiteralPath "$IconDir/icon-$($icons[$density]).png").Hash) { throw "APK icon mismatch: $density" }
         }
-        $entries = @('classes.dex') + @($abis.Keys | ForEach-Object { "lib/$_/libblackengine.so" })
+        $entries = @('classes.dex') + @($abis.Keys | ForEach-Object { "lib/$_/libblackengine.so" }) +
+            @($abis.Keys | ForEach-Object { "lib/$_/libwang_embed.so" })
         if ($variantEntry) { $entries += @($abis.Keys | ForEach-Object { "lib/$_/libbevariant.so" }) }
         if ($BaseTexture) {
             $base = $archive.CreateEntry('assets/base.betex', 'NoCompression').Open()
@@ -709,9 +512,11 @@ Java_com_blackengine_player_ParticleBatch_hash(JNIEnv*,jclass,jlong fx) {
         }
     } finally { $archive.Dispose() }
     if ($AppBundle) {
-        if (!$Keystore) { New-DevelopmentSignature $work }
+        $developmentSignature=!$Keystore
+        if($developmentSignature){$Keystore=New-DevelopmentSignature;$KeyAlias='blackengine-local'}
         New-PlayerBundle -Work $work -BuildTools $bt -PlatformJar $androidJar -Jdk $Jdk -Tool $Bundletool `
-            -Keystore $Keystore -KeyAlias $KeyAlias -Package $Package -VersionCode $VersionCode -VersionName $VersionName
+            -Keystore $Keystore -KeyAlias $KeyAlias -DevelopmentSignature:$developmentSignature `
+            -Package $Package -VersionCode $VersionCode -VersionName $VersionName
         $output = [IO.Directory]::CreateDirectory([IO.Path]::GetFullPath($OutDir)).FullName
         $final = Join-Path $output "$Name.aab"
         $partial = Join-Path $output ('.aab-' + [guid]::NewGuid().ToString('N'))
@@ -726,17 +531,17 @@ Java_com_blackengine_player_ParticleBatch_hash(JNIEnv*,jclass,jlong fx) {
         "SHA256=$((Get-FileHash -LiteralPath $final).Hash)"
         return
     }
-    Invoke-Tool "$bt/zipalign.exe" @('-P','16','4',"$work/raw.apk","$work/aligned.apk")
-    $signer = @('-jar',"$bt/lib/apksigner.jar")
+    Invoke-Tool $zipalign @('-P','16','4',"$work/raw.apk","$work/aligned.apk")
+    $signer = @('-jar',$apksigner)
     if ($Keystore) {
         $auth = @('--ks',$Keystore,'--ks-key-alias',$KeyAlias)
     } else {
-        New-DevelopmentSignature $work
-        $auth = @('--key',"$work/dev.pk8",'--cert',"$work/dev.cer")
+        $Keystore=New-DevelopmentSignature
+        $auth = @('--ks',$Keystore,'--ks-key-alias','blackengine-local','--ks-pass','pass:android','--key-pass','pass:android')
     }
     Invoke-Tool $java ($signer + 'sign' + $auth + @('--out',"$work/signed.apk","$work/aligned.apk"))
     Invoke-Tool $java ($signer + @('verify','--verbose',"$work/signed.apk"))
-    Invoke-Tool "$bt/zipalign.exe" @('-c','-P','16','4',"$work/signed.apk")
+    Invoke-Tool $zipalign @('-c','-P','16','4',"$work/signed.apk")
     if ($ModuleDirectory) { Assert-BePublishedModules "$work/signed.apk" $expectedModules }
     $final = Join-Path $OutDir "$Name.apk"
     if ($comparison) {

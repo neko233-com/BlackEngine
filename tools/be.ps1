@@ -25,7 +25,7 @@
 #   be remote serve|config|submit|request|artifact [...]   intranet remote build service / client
 #   be update check|latest|<version>|rollback [version] [--dry-run]   explicit self-update / rollback
 #   be sdk list|status|ensure [MACRO|all] [--dry-run]   optional sibling SDK repos (Unity-UPM style)
-#   be android plan|status|ensure    managed local Android native-build modules; no Emulator
+#   be android plan|status|ensure | embed plan|status|build    local native Android toolchain
 #   be libraries   resolve official Wang libraries from current compiler install
 #   be library list PACKAGE | verify PACKAGE GROUP | import PACKAGE GROUP PROJECT | export PACKAGE NEW_DIRECTORY [RESOURCE ...]
 #   be art inspect FILE | stage FILE NAME NEW_DIRECTORY | import FILE NAME PROJECT
@@ -781,7 +781,14 @@ switch ($Command.ToLower()) {
     }
     "android" {
         $sub=if($Rest.Count){$Rest[0]}else{'status'}
-        if($sub -cnotin @('plan','status','ensure') -or $Rest.Count -gt 1){throw 'Usage: be android plan|status|ensure'}
+        if($sub -ceq 'embed'){
+            $embedAction=if($Rest.Count -gt 1){$Rest[1]}else{'status'}
+            if($embedAction -cnotin @('plan','status','build') -or $Rest.Count -gt 2){throw 'Usage: be android embed plan|status|build'}
+            & "$root/tools/android/build-embed.ps1" -Action $embedAction -Root $root
+            if($LASTEXITCODE){exit $LASTEXITCODE}
+            return
+        }
+        if($sub -cnotin @('plan','status','ensure') -or $Rest.Count -gt 1){throw 'Usage: be android plan|status|ensure | embed plan|status|build'}
         & "$root/tools/android/ensure-toolchain.ps1" -Action $sub -Root $root
         if($LASTEXITCODE){exit $LASTEXITCODE}
         return
@@ -843,6 +850,6 @@ switch ($Command.ToLower()) {
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }
     default {
-        "usage: be <editor inspect PROJECT agent|editor inspect PROJECT studio|editor preview PROJECT studio --recipe JSON|editor patch PROJECT studio --recipe JSON --expect SHA --expect-next SHA|editor inspect PROJECT scene --query TEXT|editor preview PROJECT game|scene --expect SHA ...|asmdef validate DIR|asmdef prune DIR --entries a,b|demo reef|dungeon|pet [check|play|proof]|ide [open] vscode|openidea ...|ide tasks ...|asset vfx PROJECT ASSET ...|asset live2d PROJECT ASSET [--sample MS]|audit check PROJECT REGION/VENDOR|audit stage PROJECT REGION/VENDOR NEW_DIRECTORY|library list|verify|import|export ...|assetbundle pack|list|read ...|serve -Project DIR [-Mode feed|cdn|auto|static] [-Port 6570]|-Root DIR [-Port 6570]|pm [build|test|open PROJECT]|table WORKBOOK.xlsx SHEET|cui texture INPUT.png FORMAT NEW.ktx|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|sync|push|impact [SOURCE ...]|dev [SELECTOR ...]|unit SELECTOR ...|test auto/SELECTOR ...|shader [verify|lint|sources|probe]|hot [-IncludeLive] [-IncludeSchema] [-Project P]|agent tools|resources|resource URI|stats|call TOOL [JSON]|batch JSON|pack [text]|render [mode]|pack [plan] [msi]|ci plan|pack|project|verify [--target T] [--version V] [--project P] [--plan]|remote serve|config|submit|request|artifact [options]|update check|latest|<version>|rollback [version]|sdk list|status|ensure [MACRO|all] [--dry-run]|android plan|status|ensure|libraries|shots|verify-shots|status>"
+        "usage: be <editor inspect PROJECT agent|editor inspect PROJECT studio|editor preview PROJECT studio --recipe JSON|editor patch PROJECT studio --recipe JSON --expect SHA --expect-next SHA|editor inspect PROJECT scene --query TEXT|editor preview PROJECT game|scene --expect SHA ...|asmdef validate DIR|asmdef prune DIR --entries a,b|demo reef|dungeon|pet [check|play|proof]|ide [open] vscode|openidea ...|ide tasks ...|asset vfx PROJECT ASSET ...|asset live2d PROJECT ASSET [--sample MS]|audit check PROJECT REGION/VENDOR|audit stage PROJECT REGION/VENDOR NEW_DIRECTORY|library list|verify|import|export ...|assetbundle pack|list|read ...|serve -Project DIR [-Mode feed|cdn|auto|static] [-Port 6570]|-Root DIR [-Port 6570]|pm [build|test|open PROJECT]|table WORKBOOK.xlsx SHEET|cui texture INPUT.png FORMAT NEW.ktx|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|sync|push|impact [SOURCE ...]|dev [SELECTOR ...]|unit SELECTOR ...|test auto/SELECTOR ...|shader [verify|lint|sources|probe]|hot [-IncludeLive] [-IncludeSchema] [-Project P]|agent tools|resources|resource URI|stats|call TOOL [JSON]|batch JSON|pack [text]|render [mode]|pack [plan] [msi]|ci plan|pack|project|verify [--target T] [--version V] [--project P] [--plan]|remote serve|config|submit|request|artifact [options]|update check|latest|<version>|rollback [version]|sdk list|status|ensure [MACRO|all] [--dry-run]|android plan|status|ensure|embed plan|status|build|libraries|shots|verify-shots|status>"
     }
 }

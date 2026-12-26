@@ -4,17 +4,16 @@
 
 ## 从项目导出
 
-依赖见 [Android 工具链](android-player.md)。额外需要支持 16 KiB 配置的 [bundletool](https://developer.android.com/tools/bundletool)。解析顺序：`-Bundletool <本机可信的 jar 路径>`、`BUNDLETOOL_JAR`、已装 Unity Hub Editor 的 AndroidPlayer/Tools。构建不联网下载；明确指定的路径无效则失败。Windows 本机测试组合为 JDK 17、Build Tools 36.0.0、bundletool 1.17.2。jar 是可执行构建工具，不要采用未经确认的项目附件。
+构建使用本机的[受管 Android 工具链](android-player.md)，默认 JDK 17、Build Tools 35.0.0 和 bundletool 1.18.3。可通过 `-Bundletool` 或 `BUNDLETOOL_JAR` 显式指定已核验的本机 JAR。首次安装会下载；校验通过后复用本地工具。
 
 ```powershell
-$env:WANG_EXE=(Resolve-Path ../wang/target/release/wang.exe).Path
 $p='build/garden-v2' # 或 build/islands
 pwsh -NoProfile -File tools/player.ps1 android -Project $p -AppBundle
 ```
 
 输出 `dist/projects/<applicationId>/android/blackengine-game.aab`，不改同目录 APK。显式 `-OutDir` 优先。输出的 SIGNER_SHA256 是签名证书指纹，SHA256 是文件摘要。默认沿用本机开发证书，**不可当成生产上传密钥**。正式签名必须在用户自己的交互终端同时指定 `-Keystore`、`-KeyAlias`，由 JDK jarsigner 提示输入，不将密码作为脚本参数。签名失败不切回开发签名。不上传、不创建商店条目，不检查商店账号与版本号历史。
 
-- 游戏逻辑由 Wang 编译为原生 x86_64 与 arm64-v8a 库；同一次构建的 DEX、5 档图标、身份文件、着色器与游戏资源逐项比对。临时 raw.apk 是未签名的中间文件，不是复用 dist 的旧 APK。AAPT2 用同一清单与已编译资源生成 protobuf，bundletool 生成单 base 模块。JDK 工具只在构建机执行，不编入 Android 宿主。
+- 游戏逻辑编译为 Wang WBC，由 x86_64 和 arm64-v8a 的 Wang Embed 运行。同次构建的 DEX、5 档图标、身份文件、着色器与游戏资源逐项比对。AAPT2 将对应清单和资源链接成 protobuf，bundletool 生成单 base 模块。
 - 检查签名覆盖和证书有效期、ELF64 机器类型与 PT_LOAD 对齐、[16 KiB 原生库分包设置](https://developer.android.com/guide/practices/page-sizes)、包名、版本和 Activity。成功后再从同目录临时文件替换目标。检查器仅用于本机受信项目，单项上限 128 MiB，内容合计上限 512 MiB，并非任意第三方归档沙箱。
 - 资源更新沿用项目 ID 隔离、HTTPS 与 P-256 公钥；应用上传签名和内容签名互不替代。使用 `-AppBundle -Bundle -UpdateUrl <HTTPS目录> -PublicKey <SPKI文件>`，不能加离线开发源、帧计时探针或 APK 专用的 `-VerifyInstall`。
 - 如需核验已构建的整套产物，使用下列命令。要求默认路径下已有 MSI、APK、AAB、Web 与 Apple 源码。附加 `-SignerSha256` 时指纹应来自独立可信记录；不传仅检查签名一致性，不证明发布者是谁。

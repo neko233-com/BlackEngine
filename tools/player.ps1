@@ -95,7 +95,6 @@ if ($Bundletool -and !$AppBundle) { throw 'Bundletool requires -AppBundle' }
 if ($AppBundle -and ($Target -ne 'android' -or $VerifyInstall)) {
     throw 'AppBundle requires android; use tools/android/test-app-bundle.ps1 for isolated split installation'
 }
-if ($AppBundle) { throw 'The Android WebView player currently packages an APK; AAB output is not available' }
 if ($WatchCode -and (!$Project -or !$PreviewOnly -or $Target -ne 'windows' -or $UpdateUrl -or $PublicKey -or $Bundle)) {
     throw 'WatchCode requires a local Windows PreviewOnly game project'
 }
@@ -329,7 +328,7 @@ try {
             & "$PSScriptRoot/stage-game.ps1" -Project $Project -Stage $stage -Entry $entry -Speed $settings.speed
         } else {
             $moduleDir=Join-Path $stage 'gameplay-modules'
-            $gameplayPlatform=if ($Target -eq 'android') { 'web' } else { $Target }
+            $gameplayPlatform=$Target
             $receipt=& "$PSScriptRoot/build-wanglib.ps1" -Source $Project -Action Build -Out $moduleDir -Platform $gameplayPlatform -StripLevel $StripLevel -PlayerEntry $entry -Speed $settings.speed | ConvertFrom-Json -DateKind String
             if ($receipt.applicationId -cne $identity.applicationId -or $receipt.version -cne $identity.version -or
                 $receipt.build -ne $identity.build) { throw 'Player identity changed during WBC staging' }
@@ -394,30 +393,17 @@ try {
             }
         }
         'android' {
-            if (!$Project) { throw 'Android gameplay requires a project; the previous native scene-only player is retired' }
-            if ($Keystore -or $KeyAlias) { throw 'The Android WebView player uses an ephemeral local debug key; custom signing is not available yet' }
-            & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform web -Materialize | Out-Null
-            $webDir=Join-Path $stage 'android-web-player'
-            $webAsset=@{Entry=$entry;OutDir=$webDir;Project=$Project;Game=$true;Width=$Width;Height=$Height;Identity=$identity
-                KeyboardMap=$keyboardMap;GamepadMap=$gamepadMap}
-            foreach ($name in 'BaseScene','MainScene','BaseTexture','BaseAudio','Hud') {
-                if ($asset.ContainsKey($name)) { $webAsset[$name]=$asset[$name] }
+            if (!$Project -or !$asset.ContainsKey('ModuleDirectory') -or !$asset.ContainsKey('BaseScene')) {
+                throw 'Android native rendering requires a staged project, scene and WBC module set'
             }
-            if ($asset.ContainsKey('Sprites')) { $webAsset.Sprites=$asset.Sprites }
-            if ($asset.ContainsKey('IconDir')) { $webAsset.IconDir=$asset.IconDir }
-            $webFeed=@{}
-            if ($UpdateUrl) { $webFeed.UpdateUrl=$UpdateUrl }
-            if ($PublicKey) { $webFeed.PublicKey=$PublicKey }
-            if ($Bundle) { $webFeed.Bundle=$true }
-            if ($AssetGroup) { $webFeed.AssetGroup=$AssetGroup }
-            & "$PSScriptRoot/pack-web.ps1" @webAsset @webFeed
-            if ($LASTEXITCODE) { throw 'Android Web player staging failed' }
-            & "$PSScriptRoot/android/pack-webview.ps1" -WebDirectory $webDir -OutDir $dest `
-                -Package $identity.applicationId -Label $identity.title -VersionCode $identity.build `
-                -VersionName $identity.version -Width $Width -Height $Height -Hud $hud
+            & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform android -Materialize | Out-Null
+            $androidOptions=@{}
+            if ($AppBundle) { $androidOptions.AppBundle=$true }
+            if ($Bundletool) { $androidOptions.Bundletool=$Bundletool }
+            if ($Keystore) { $androidOptions.Keystore=$Keystore }
+            if ($KeyAlias) { $androidOptions.KeyAlias=$KeyAlias }
+            & "$PSScriptRoot/pack-apk.wang.ps1" -Entry $entry -OutDir $dest -Package $identity.applicationId -Label $identity.title -VersionCode $identity.build -VersionName $identity.version -Width $Width -Height $Height @feed @asset @androidOptions
             if ($VerifyInstall) {
-                # A scene with no spin targets (or a stationary initial row)
-                # need not move before its first user input.
                 $mayBeStill = $true -notin $geometry.spin
                 if ($doc.Contains('behavior')) {
                     $words = $doc.behavior
@@ -428,17 +414,13 @@ try {
                         }
                     }
                 }
-                if ($Project) { $androidIdentity.KeyboardMap=$keyboardMap }
                 $androidHost = & "$PSScriptRoot/android/resolve-host.ps1" -Root $root | ConvertFrom-Json -AsHashtable
-                if ($androidHost.host -eq 'macos') {
-                    & "$PSScriptRoot/android/verify-bluestacks.ps1" -Apk "$dest/blackengine-game.apk" `
-                        -AllowStatic:$mayBeStill -Game:([bool]$Project) -Sprites:$sprites -WebRuntime `
-                        -Sdk $androidHost.sdk -Adb $androidHost.adb -DeviceSerial $androidHost.serial `
-                        -OutDir (Join-Path $dest 'verification') @androidIdentity
+                if ($androidHost.provider -eq 'mumu') {
+                    & "$PSScriptRoot/android/verify-mumu.ps1" -Apk "$dest/blackengine-game.apk" -Manager $androidHost.manager -Instance $androidHost.instance -Adb $androidHost.adb -AllowStatic:$mayBeStill -Game -Sprites:$sprites -Package $identity.applicationId -Label $identity.title -VersionName $identity.version -VersionCode $identity.build -KeyboardMap $keyboardMap -EvidenceDir (Join-Path $dest 'verification')
+                } elseif ($androidHost.host -eq 'macos') {
+                    & "$PSScriptRoot/android/verify-bluestacks.ps1" -Apk "$dest/blackengine-game.apk" -AllowStatic:$mayBeStill -Game -Sprites:$sprites -Sdk $androidHost.sdk -Adb $androidHost.adb -DeviceSerial $androidHost.serial -Package $identity.applicationId -Label $identity.title -VersionCode $identity.build -VersionName $identity.version -KeyboardMap $keyboardMap -OutDir (Join-Path $dest 'verification')
                 } else {
-                    & "$PSScriptRoot/android/verify-webview.ps1" -Apk "$dest/blackengine-game.apk" -Package $androidIdentity.Package `
-                        -Adb $androidHost.adb -Manager $androidHost.manager -Instance $androidHost.instance `
-                        -Serial $androidHost.serial -Sdk $androidHost.sdk -OutDir (Join-Path $dest 'verification')
+                    & "$PSScriptRoot/android/verify-native.ps1" -Apk "$dest/blackengine-game.apk" -Package $identity.applicationId -Adb $androidHost.adb -Serial $androidHost.serial -Sdk $androidHost.sdk -Label $identity.title -VersionCode $identity.build -VersionName $identity.version -AllowStatic:$mayBeStill -OutDir (Join-Path $dest 'verification')
                 }
             }
         }

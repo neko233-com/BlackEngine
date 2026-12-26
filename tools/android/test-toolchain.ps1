@@ -18,6 +18,8 @@ try{
     }
     $status=& $ensure -Action status -Root $run -HostPlatform macos-arm64 | ConvertFrom-Json -AsHashtable
     if($status.installed -ne $false -or $status.missing.Count -lt 4){throw 'Empty toolchain status did not report missing modules'}
+    if($status.progressPath -notmatch '\.env_local[\\/]android[\\/]toolchain[\\/]progress\.json'){throw 'Android install progress is not persisted under .env_local'}
+    if($plan.bundletool -cne '1.18.3'){throw 'Bundletool version is not pinned to the verified release'}
     $player=Get-Content -LiteralPath (Join-Path $root 'tools/player.ps1') -Raw
     if($player -match 'pack-webview\.ps1|verify-webview\.ps1|WebRuntime'){throw 'Android player still routes through WebView'}
     $native=Get-Content -LiteralPath (Join-Path $root 'tools/pack-apk.wang.ps1') -Raw
@@ -25,6 +27,9 @@ try{
     $embedHeader=Get-Content -LiteralPath (Join-Path $root 'tools/ios/WangEmbed.h') -Raw
     if($embedHeader -notmatch '#define\s+WANG_EMBED_ABI_VERSION\s+2'){throw 'Apple and Android hosts do not declare current Wang Embed ABI 2'}
     if($native -match '\$env:JAVA_HOME\s*\}' -or $native -match 'if\s*\(!\$Jdk\).*\$env:JAVA_HOME'){throw 'Android packer can fall back to a system JDK'}
+    $installer=Get-Content -LiteralPath $ensure -Raw
+    if($installer -notmatch 'Write-ProgressState' -or $installer -notmatch "'sdk'\s+'install'"){throw 'Android module installation does not emit tracked progress or use the managed Android CLI'}
+    if($installer -match 'launchctl|qemu-system|system-images;'){throw 'Android module installation touches emulator services or images'}
     [ordered]@{ok=$true;hosts=4;modules=$expected.Count;noEmulator=$true;noSystemJdk=$true}|ConvertTo-Json -Compress
 }finally{
     if(Test-Path -LiteralPath $run){Remove-Item -LiteralPath $run -Recurse -Force}

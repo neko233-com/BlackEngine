@@ -1,10 +1,21 @@
 # Android Player
 
-`tools/player.ps1 android -Project <项目>` 将 Wang gameplay 编译为离线 Web 运行时，并打包成 Android APK。APK 只读包内的页面、WASM 与资产，不请求 INTERNET。项目可以设置 `hud` 为 `player-position`，显示坐标并支持暂停/继续。
+`tools/player.ps1 android -Project <项目>` 使用原生 Android Activity、OpenGL ES 3 和 Wang Embed。APK 内置 Wang WBC 与 `arm64-v8a`、`x86_64` 两套 JNI 库。Vulkan Player 仍待接入。
 
 ```powershell
 pwsh -NoProfile -File ./tools/player.ps1 android -Project ./MyGame -OutDir ./build/android/MyGame
+pwsh -NoProfile -File ./tools/player.ps1 android -Project ./MyGame -AppBundle
 pwsh -NoProfile -File ./tools/player.ps1 android -Project ./MyGame -VerifyInstall -OutDir ./build/android/MyGame-verify
+```
+
+## 构建模块
+
+源码版 Editor 与命令行共用打包入口。首次打包会准备 JDK 17、Android SDK、NDK、CMake 和 bundletool。构建使用引擎自己的 JDK 和 SDK。首次从同版 Wang 源码构建 Embed 时还需要 Rust。可从 Editor Console 或以下命令查看安装进度。机器文件保存在 `.env_local/android/toolchain/`。
+
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 android plan
+pwsh -NoProfile -File ./tools/be.ps1 android status
+pwsh -NoProfile -File ./tools/be.ps1 android ensure
 ```
 
 ## 本机设备
@@ -25,6 +36,8 @@ pwsh -NoProfile -File ./tools/player.ps1 android -Project ./MyGame -VerifyInstal
 
 ## 签名与边界
 
-`tools/player.ps1 android` 的 WebView 路线只产出开发 APK，使用本机生成的调试签名；它不生成 AAB，也不提供商店上传签名。Editor Build Settings 的 APK/AAB 是另一条构建路线。Windows MuMu 与 macOS BlueStacks 验收报告按设备分别记录，不能互相替代。
+默认使用 `.env_local/android/debug.keystore` 中的本地开发签名。发布时可传 `-Keystore` 和 `-KeyAlias`，按签名工具提示在本机输入密码。AAB 需要通过 bundletool 生成可安装的 APK。Windows MuMu 与 macOS BlueStacks 验收报告按设备分别记录。
 
-普通 Android Player 不从更新源下载脚本或 WASM。需要真实设备回读时，用一次性 applicationId 工程和所选本机模拟器；不要安装到用户现有产品 ID。
+普通 Android Player 执行随包 WBC。复验请使用一次性 applicationId 工程。验收命令为 `tools/android/test-native-package.ps1 -Apk <文件> -Package <applicationId>` 及上文的 `-VerifyInstall`。
+
+本次在 Apple Silicon 的 BlueStacks Air（Android 16）安装 Demo3D。日志确认 WBC 会话和 OpenGL ES 3.2，完成 120 帧，实测绘制区域为 670×1112。APK 已核对两套 ABI、16 KiB ELF 对齐和签名。Windows 模拟器、AAB 分包安装和实体设备另验。

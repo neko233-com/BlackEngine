@@ -6,8 +6,8 @@ import static android.opengl.GLES30.*;
 
 /** EGL-local particle resources. The longer-lived Wang emitter belongs to PlayerGame. */
 class ParticleBatch {
-    static native int mode();
-    static native long create();
+    static native int mode(long game);
+    static native long create(long game);
     static native long candidate(long fx, int[] settings);
     static native int space(long fx);
     static native void destroy(long fx);

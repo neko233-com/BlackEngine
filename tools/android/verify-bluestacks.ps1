@@ -1,18 +1,16 @@
 #requires -Version 7.5
 using namespace System.Security.Cryptography
-# Install and verify a BlackEngine APK on the running BlueStacks Air (macOS)
-# emulator. Never uses MuMu or the Android Studio emulator.
+# Install and verify a native GLES/Wang Embed APK on the configured BlueStacks host.
 param(
     [Parameter(Mandatory)][string]$Apk,
     [string]$Package = '',
     [switch]$AllowStatic,
     [switch]$Game,
     [switch]$Sprites,
-    [switch]$WebRuntime,
     [string]$Label = '',
     [int]$VersionCode = 0,
     [string]$VersionName = '',
-    [string]$Sdk=$env:ANDROID_HOME,
+    [string]$Sdk='',
     [string]$Adb='',
     [string]$DeviceSerial='',
     [string[]]$KeyboardMap = @(),
@@ -20,8 +18,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
-if (!$Sdk) { $Sdk=$env:ANDROID_SDK_ROOT }
-if (!$Sdk) { $Sdk=Join-Path $HOME 'Library/Android/sdk' }
+if (!$Sdk) { $Sdk=Join-Path $root '.env_local/android/toolchain/sdk' }
 $Sdk=(Get-Item -LiteralPath $Sdk -Force).FullName
 if (!$OutDir) { $OutDir = Join-Path $root "build/bluestacks-verify/$([guid]::NewGuid().ToString('N'))" }
 [void][IO.Directory]::CreateDirectory($OutDir)
@@ -44,40 +41,29 @@ function Device([string[]]$AdbArgs) {
     if ($LASTEXITCODE) { throw "ADB failed ($($AdbArgs -join ' ')): $($out -join ' ')" }
     return $out
 }
-# Native gameplay APKs reject WebView; the explicitly selected local WebRuntime
-# must contain the exact package assets and no network permission.
+# Android gameplay uses the Wang Embed VM and native GLES surface. No WebView
+# shell or browser payload is accepted in this APK.
 $zip = [IO.Compression.ZipFile]::OpenRead($apkItem.FullName)
 try {
     $dex = $zip.Entries | Where-Object { $_.FullName -like 'classes*.dex' }
     if (!$dex) { throw 'APK has no classes.dex' }
-    $sawWebView=$false
     foreach ($entry in $dex) {
         $stream = $entry.Open()
         try {
             $ms = [IO.MemoryStream]::new()
             $stream.CopyTo($ms)
             $text = [Text.Encoding]::ASCII.GetString($ms.ToArray())
-            if ($text.Contains('android/webkit/WebView')) { $sawWebView=$true }
-            if (!$WebRuntime -and ($sawWebView -or $text.Contains('org/chromium'))) {
+            if ($text.Contains('android/webkit/WebView') -or $text.Contains('org/chromium')) {
                 throw "WebView reference in $($entry.FullName)"
             }
         } finally { $stream.Dispose() }
     }
-    if ($WebRuntime) {
-        if (!$sawWebView) { throw 'WebRuntime APK has no Android WebView shell' }
-        foreach ($name in 'assets/site/index.html','assets/site/player.mjs','assets/site/game.mjs','assets/site/gameplay.wasm') {
-            if (!$zip.GetEntry($name)) { throw "WebRuntime APK is missing $name" }
-        }
+    foreach($name in 'assets/modules/gameplay.wanglib','lib/arm64-v8a/libblackengine.so','lib/arm64-v8a/libwang_embed.so'){
+        if(!$zip.GetEntry($name)){throw "Native Android APK is missing $name"}
     }
 } finally { $zip.Dispose() }
-$aapt = Join-Path $Sdk 'build-tools/35.0.0/aapt2'
-if ($WebRuntime) {
-    if (!(Test-Path -LiteralPath $aapt -PathType Leaf)) { throw 'aapt2 unavailable for WebRuntime permission check' }
-    $permissions = & $aapt dump badging $apkItem.FullName
-    if ($LASTEXITCODE -or ($permissions -match 'android.permission.INTERNET')) {
-        throw 'Offline WebRuntime APK must not request INTERNET permission'
-    }
-}
+$aaptSuffix=if($IsWindows){'.exe'}else{''}
+$aapt = Join-Path $Sdk "build-tools/35.0.0/aapt2$aaptSuffix"
 if (!$Package) {
     if (!(Test-Path -LiteralPath $aapt -PathType Leaf)) { throw 'Package required when aapt2 unavailable' }
     $badging = & $aapt dump badging $apkItem.FullName 2>&1 | Select-String "package: name='([^']+)'" | Select-Object -First 1
@@ -89,43 +75,26 @@ $resolved = @(Device @('shell','cmd','package','resolve-activity','--brief',$Pac
 $component = ($resolved | Where-Object { $_ -match '/' } | Select-Object -First 1) -replace '\s',''
 if (!$component) { throw "No launchable activity for $Package" }
 $null = Device @('shell','am','force-stop',$Package)
-$null = Device @('logcat','-c')
 $null = Device @('shell','am','start','-W','-n',$component)
-$pidLine = @(Device @('shell','pidof',$Package)) -join ''
+$pidLine = (@(Device @('shell','pidof',$Package)) -join '').Trim()
 if (!$pidLine) { throw "BlueStacks Air player exited on launch: $Package" }
 $appPid = ($pidLine -split '\s+')[0]
 $logs = @()
-$deadline = [datetime]::UtcNow.AddSeconds(12)
+$ready = $false
+$deadline = [datetime]::UtcNow.AddSeconds(20)
 do {
     $logs = @(Device @('logcat','-d',"--pid=$appPid",'-s','BlackEngine:I') | Where-Object { $_ })
-    if ($WebRuntime -and $logs -match 'BlackEngine frame rendered') { break }
-    if (!$WebRuntime -and $logs -match 'BE4|Wang|frame|init|ready') { break }
+    $ready = ($logs -match 'Wang Embed WBC gameplay ready') -and
+        ($logs -match 'OpenGL ES 3\.[0-9].*renderer=') -and
+        ($logs -match 'frames=120 .*size=[1-9]\d*x[1-9]\d*')
+    if ($ready) { break }
     Start-Sleep -Milliseconds 500
 } while ([datetime]::UtcNow -lt $deadline)
-if ($WebRuntime -and !($logs -match 'BlackEngine frame rendered')) {
-    throw "BlueStacks Air Web player did not render a frame: $($logs -join ' ')"
+if (!$ready) {
+    throw "BlueStacks Air did not complete 120 GLES frames with Wang gameplay: $($logs -join ' ')"
 }
-if (!$AllowStatic -and !$WebRuntime -and !($logs -match 'BE4|Wang|frame')) {
-    throw "BlueStacks Air app produced no BlackEngine logs: $($logs -join ' ')"
-}
-if ($WebRuntime) {
-    $null=Device @('shell','input','keyevent','4')
-    $deadline=[datetime]::UtcNow.AddSeconds(5)
-    do {
-        $logs=@(Device @('logcat','-d',"--pid=$appPid",'-s','BlackEngine:I') | Where-Object { $_ })
-        if ($logs -match 'Android Back control "paused"') { break }
-        Start-Sleep -Milliseconds 250
-    } while ([datetime]::UtcNow -lt $deadline)
-    if (!($logs -match 'Android Back control "paused"')) { throw "Android Back did not enter gameplay pause: $($logs -join ' ')" }
-    if (!(Device @('shell','pidof',$Package))) { throw 'Android Back closed the Web player' }
-    $null=Device @('shell','input','tap','640','410')
-    $deadline=[datetime]::UtcNow.AddSeconds(5)
-    do {
-        $logs=@(Device @('logcat','-d',"--pid=$appPid",'-s','BlackEngine:I') | Where-Object { $_ })
-        if ($logs -match 'Web BlackEngine pause state: running') { break }
-        Start-Sleep -Milliseconds 250
-    } while ([datetime]::UtcNow -lt $deadline)
-    if (!($logs -match 'Web BlackEngine pause state: running')) { throw "Pause overlay touch did not resume gameplay: $($logs -join ' ')" }
+if ((@(Device @('shell','pidof',$Package)) -join '').Trim() -ne $pidLine) {
+    throw "BlueStacks Air player exited or restarted before capture: $Package"
 }
 $shot = Join-Path $OutDir 'bluestacks.png'
 $capture=[Diagnostics.Process]::new()
@@ -167,10 +136,10 @@ for ($y = 0; $y -lt $height; $y += 8) {
     $row=if ($rawHeight -lt 0) { $y } else { $height-1-$y }
     for ($x = 0; $x -lt $width; $x += 8) {
         $offset=$pixelOffset+$row*$stride+$x*$bytesPerPixel
-        $blue=$bmp[$offset]
+        $blueChannel=$bmp[$offset]
         $green=$bmp[$offset+1]
         $red=$bmp[$offset+2]
-        if ($red+$green+$blue -gt 24) { $nonBlack++ }
+        if ($red+$green+$blueChannel -gt 24) { $nonBlack++ }
     }
 }
 Remove-Item -LiteralPath $bmpPath -Force
@@ -178,13 +147,8 @@ if ($nonBlack -lt 16) { throw "BlueStacks Air screenshot is blank ($nonBlack lit
 $report = [ordered]@{
     ok = $true; device = $serial; instance = $blue.instance; model = $blue.model;
     release = $blue.release; package = $Package; component = $component;
-    webRuntime = $WebRuntime.IsPresent; apkSha256 = (Get-FileHash -LiteralPath $apkItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant();
-    nonBlackSamples = $nonBlack; logLines = $logs.Count; screenshot = $shot;
-    interactions = $(if ($WebRuntime) {
-        [ordered]@{ frameRendered = [bool]($logs -match 'BlackEngine frame rendered');
-            androidBackPaused = [bool]($logs -match 'Android Back control "paused"');
-            resumeTouched = [bool]($logs -match 'Web BlackEngine pause state: running') }
-    } else { $null });
+    nativeRenderer = 'android-gles3+wang-embed'; apkSha256 = (Get-FileHash -LiteralPath $apkItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant();
+    nonBlackSamples = $nonBlack; screen = "${width}x${height}"; logLines = $logs.Count; screenshot = $shot;
     interactionLog = @($logs | ForEach-Object { "$_" });
 }
 [IO.File]::WriteAllText((Join-Path $OutDir 'report.json'), ($report | ConvertTo-Json -Depth 4))

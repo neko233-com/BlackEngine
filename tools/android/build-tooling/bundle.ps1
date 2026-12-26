@@ -1,11 +1,7 @@
 # Build-only functions. Resolve local tooling explicitly; never download code during a build.
-function Resolve-Bundletool([string]$Path,[string]$Embedded) {
+function Resolve-Bundletool([string]$Path,[string]$ManagedPath) {
     if (!$Path) { $Path = $env:BUNDLETOOL_JAR }
-    if (!$Path -and $Embedded) {
-        $Path = Get-ChildItem -LiteralPath "$Embedded/Tools" -Filter 'bundletool-all-*.jar' -File |
-            Where-Object { $_.BaseName -cmatch '^bundletool-all-\d+\.\d+\.\d+$' } |
-            Sort-Object { [version]$_.BaseName.Substring(15) } -Descending | Select-Object -First 1 -ExpandProperty FullName
-    }
+    if (!$Path -and $ManagedPath -and (Test-Path -LiteralPath $ManagedPath -PathType Leaf)) { $Path=$ManagedPath }
     if (!$Path -or $Path -notlike '*.jar' -or !(Test-Path -LiteralPath $Path -PathType Leaf)) {
         throw 'Missing bundletool. Supply -Bundletool <trusted bundletool-all.jar> or BUNDLETOOL_JAR.'
     }
@@ -13,12 +9,15 @@ function Resolve-Bundletool([string]$Path,[string]$Embedded) {
 }
 
 function New-PlayerBundle {
-    param($Work,$BuildTools,$PlatformJar,$Jdk,$Tool,$Keystore,$KeyAlias,$Package,$VersionCode,$VersionName)
-    $java = "$Jdk/bin/java.exe"
+    param($Work,$BuildTools,$PlatformJar,$Jdk,$Tool,$Keystore,$KeyAlias,$Package,$VersionCode,$VersionName,[switch]$DevelopmentSignature)
+    $suffix=if($IsWindows){'.exe'}else{''}
+    $java = Join-Path $Jdk "bin/java$suffix"
+    $aapt2 = Join-Path $BuildTools "aapt2$suffix"
+    $jarsigner = Join-Path $Jdk "bin/jarsigner$suffix"
     "BUNDLETOOL_SHA256=$((Get-FileHash -LiteralPath $Tool).Hash)"
     Invoke-Tool $java @('-jar',$Tool,'version')
     # Re-link the same resources, without re-importing user content or recompiling Wang.
-    Invoke-Tool "$BuildTools/aapt2.exe" @('link','--proto-format','-I',$PlatformJar,
+    Invoke-Tool $aapt2 @('link','--proto-format','-I',$PlatformJar,
         '--manifest',"$Work/AndroidManifest.xml",'-o',"$Work/proto.zip","$Work/icons.zip")
     $module = [IO.Compression.ZipFile]::Open("$Work/base.zip",'Create')
     try {
@@ -44,15 +43,17 @@ function New-PlayerBundle {
     $config = '{"optimizations":{"uncompressNativeLibraries":{"enabled":true,"alignment":"PAGE_ALIGNMENT_16K"}}}'
     [IO.File]::WriteAllText("$Work/config.json",$config)
     Invoke-Tool $java @('-jar',$Tool,'build-bundle',"--modules=$Work/base.zip","--config=$Work/config.json","--output=$Work/unsigned.aab")
-    $mode = 'development'
-    if ($Keystore) {
+    if (!$Keystore -or !$KeyAlias) { throw 'A signing keystore and alias are required for AAB output' }
+    if ($DevelopmentSignature) {
+        Invoke-Tool $jarsigner @('-keystore',(Get-Item -LiteralPath $Keystore).FullName,'-storepass','android','-keypass','android',
+            '-signedjar',"$Work/signed.aab","$Work/unsigned.aab",$KeyAlias)
+    } else {
         # Let the JDK prompt in the user's terminal. Never accept or forward a password.
         if ([Console]::IsInputRedirected) { throw 'Release signing requires an interactive terminal' }
-        Invoke-Tool "$Jdk/bin/jarsigner.exe" @('-keystore',(Get-Item -LiteralPath $Keystore).FullName,
+        Invoke-Tool $jarsigner @('-keystore',(Get-Item -LiteralPath $Keystore).FullName,
             '-signedjar',"$Work/signed.aab","$Work/unsigned.aab",$KeyAlias)
-        $mode = 'verify'
     }
-    Invoke-Tool $java @("$PSScriptRoot/BundleCheck.java",$Work,$mode)
+    Invoke-Tool $java @("$PSScriptRoot/BundleCheck.java",$Work,'verify')
     Test-BundleManifest "$Work/signed.aab" $java $Tool $Package $VersionCode $VersionName
 }
 

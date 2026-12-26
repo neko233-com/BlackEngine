@@ -82,7 +82,8 @@ final class BundleCheck {
             }
             var required = new HashSet<>(List.of("BundleConfig.pb","base/resources.pb",
                     "base/manifest/AndroidManifest.xml","base/dex/classes.dex","base/assets/player.identity.json",
-                    "base/lib/x86_64/libblackengine.so","base/lib/arm64-v8a/libblackengine.so"));
+                    "base/lib/x86_64/libblackengine.so","base/lib/arm64-v8a/libblackengine.so",
+                    "base/lib/x86_64/libwang_embed.so","base/lib/arm64-v8a/libwang_embed.so"));
             var seen = new HashSet<String>();
             long total = 0;
             for (var e : Collections.list(jar.entries())) {
@@ -98,7 +99,7 @@ final class BundleCheck {
                 if (signer == null) signer = leaf;
                 require(signer.equals(leaf), "Mixed signing keys");
                 if (name.startsWith("base/lib/")) {
-                    require(name.matches("base/lib/(x86_64|arm64-v8a)/libblackengine\\.so"), "Unexpected library");
+                    require(name.matches("base/lib/(x86_64|arm64-v8a)/lib(blackengine|wang_embed)\\.so"), "Unexpected library");
                     verifyElf(jar, e);
                 }
                 if (name.endsWith(".dex")) {

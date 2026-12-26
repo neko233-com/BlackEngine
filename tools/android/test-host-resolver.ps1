@@ -29,7 +29,8 @@ try{
 
     Write-Config $config @{schema=1;macos=@{provider='auto';adb=$adb}}
     $mac=& "$PSScriptRoot/resolve-host.ps1" -Root $run -HostPlatform macos -ConfigPath $config | ConvertFrom-Json -AsHashtable
-    if($mac.provider -cne 'bluestacks' -or $mac.host -cne 'macos'){throw 'macOS did not prefer BlueStacks Air'}
+    if($mac.provider -cne 'bluestacks' -or $mac.host -cne 'macos' -or
+       $mac.sdk -cne (Join-Path $run '.env_local/android/toolchain/sdk')){throw 'macOS did not select BlueStacks with the local managed SDK'}
 
     Write-Config $config @{schema=1;macos=@{provider='android-studio'}}
     Reject {& "$PSScriptRoot/resolve-host.ps1" -Root $run -HostPlatform macos -ConfigPath $config} 'Supported local Android hosts'

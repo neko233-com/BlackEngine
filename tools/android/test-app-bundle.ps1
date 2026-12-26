@@ -7,25 +7,21 @@ param(
     [ValidateSet('both','demo2d','demo3d')][string]$Template='both',
     [string]$Manager='C:\IDE\Netease\MuMu\nx_main\MuMuManager.exe',
     [ValidateRange(0,999)][int]$Instance=0,
-    [string]$Adb='adb.exe', [string]$Bundletool
+    [string]$Adb='', [string]$Bundletool
 )
 $ErrorActionPreference='Stop'
-if (!$MuMu) { throw 'Explicit -MuMu required' }
+if (!$IsWindows -or !$MuMu) { throw 'MuMu split installation requires Windows and explicit -MuMu' }
 $root=(Get-Item "$PSScriptRoot/../..").FullName
 . "$PSScriptRoot/build-tooling/bundle.ps1"
-if (!$env:WANG_EXE) { $env:WANG_EXE=(Get-Item "$root/../wang/target/release/wang.exe").FullName }
-$embedded=Get-ChildItem "$env:ProgramFiles/Unity/Hub/Editor/*/Editor/Data/PlaybackEngines/AndroidPlayer" -Directory -ErrorAction SilentlyContinue |
-    Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
-$jar=Resolve-Bundletool $Bundletool $embedded
-$Sdk=$env:ANDROID_HOME
-if (!$Sdk) { $Sdk=$env:ANDROID_SDK_ROOT }
-if (!$Sdk -and [IO.Directory]::Exists("$env:LOCALAPPDATA/Android/Sdk/build-tools")) { $Sdk="$env:LOCALAPPDATA/Android/Sdk" }
-if (!$Sdk) { $Sdk="$embedded/SDK" }
-$Jdk=$embedded ? "$embedded/OpenJDK" : $env:JAVA_HOME
-$bt=Get-ChildItem "$Sdk/build-tools" -Directory | Where-Object Name -Match '^\d+\.\d+\.\d+$' |
-    Sort-Object {[version]$_.Name} -Descending | Select-Object -First 1 -ExpandProperty FullName
-$java="$Jdk/bin/java.exe"
-$adbPath=(Get-Command $Adb -CommandType Application).Source
+. "$root/scripts/guard.ps1"
+$null=Get-Wang
+$toolchain=& "$PSScriptRoot/ensure-toolchain.ps1" -Action ensure -Root $root | ConvertFrom-Json -AsHashtable
+$jar=Resolve-Bundletool $Bundletool $toolchain.bundletoolPath
+$Sdk=$toolchain.sdkRoot
+$Jdk=$toolchain.jdkHome
+$bt=Join-Path $Sdk 'build-tools/35.0.0'
+$java=Join-Path $Jdk 'bin/java.exe'
+$adbPath=if ($Adb) {(Get-Command $Adb -CommandType Application).Source} else {Join-Path $Sdk 'platform-tools/adb.exe'}
 $run=[IO.Directory]::CreateDirectory("$root/build/android-aab/$([guid]::NewGuid().ToString('N'))").FullName
 "Output: $run"
 function Run([string]$Tool) {
@@ -63,7 +59,8 @@ function Test-Delivery($Source,$Parts,$Abi) {
                 $expected.Add(($Matches[1] -creplace '^dex/',''),(Entry-Hash $part))
             }
         }
-        if (!$expected["lib/$Abi/libblackengine.so"] -or !$expected['assets/player.identity.json'] -or
+        if (!$expected["lib/$Abi/libblackengine.so"] -or !$expected["lib/$Abi/libwang_embed.so"] -or
+            !$expected['assets/modules/gameplay.wanglib'] -or !$expected['assets/player.identity.json'] -or
             !$expected['classes.dex'] -or @($expected.Keys -match 'ic_launcher\.png$').Count -ne 5) { throw 'Incomplete AAB' }
         foreach ($path in $Parts) {
             $zip=[IO.Compression.ZipFile]::OpenRead($path)

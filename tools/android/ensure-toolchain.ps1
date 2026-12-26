@@ -28,6 +28,9 @@ if($manifest.format -cne 'be.android-toolchain-spec/1' -or $manifest.usesSystemJ
    $manifest.installEmulator -ne $false -or $manifest.installSystemImages -ne $false){
     throw 'Invalid Android toolchain specification'
 }
+if($manifest.bundletool.version -cnotmatch '\A\d+\.\d+\.\d+\z' -or
+   $manifest.bundletool.sha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
+   $manifest.bundletool.name -cne "bundletool-all-$($manifest.bundletool.version).jar") {throw 'Invalid pinned bundletool package'}
 if($HostPlatform -ceq 'auto'){
     $arch=[Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
     if($IsWindows -and $arch -ceq 'x64'){$HostPlatform='windows-x64'}
@@ -43,7 +46,7 @@ $sdkPackages=@($manifest.sdkPackages | ForEach-Object {[string]$_})
 $jdkHome=''
 $statePath=Join-Path $toolchainRoot 'toolchain-state.json'
 $progressPath=Join-Path $toolchainRoot 'progress.json'
-$sdkManager=Join-Path $SdkRoot "cmdline-tools/$revision/bin/$(if($IsWindows){'sdkmanager.bat'}else{'sdkmanager'})"
+$androidCli=Join-Path $SdkRoot "cmdline-tools/$revision/bin/$(if($IsWindows){'android.exe'}else{'android'})"
 $bundletoolPath=''
 
 function Emit([object]$Value){$Value|ConvertTo-Json -Compress -Depth 8}
@@ -78,7 +81,7 @@ function Get-Missing([Collections.IDictionary]$State){
     }
     if(!$script:jdkHome -or !(Test-Leaf (Join-Path $script:jdkHome $(if($IsWindows){'bin/java.exe'}else{'bin/java'}))) -or
        !(Test-Leaf (Join-Path $script:jdkHome $(if($IsWindows){'bin/javac.exe'}else{'bin/javac'})))){$missing.Add('Temurin JDK 17')}
-    if(!(Test-Leaf $script:sdkManager)){$missing.Add("Android command-line tools $revision")}
+    if(!(Test-Leaf $script:androidCli)){$missing.Add("Android CLI $revision")}
     if(!(Test-Leaf (Get-ExpectedPlatformTools))){$missing.Add('platform-tools')}
     if(!(Test-Leaf (Join-Path $SdkRoot 'platforms/android-35/android.jar'))){$missing.Add('platforms;android-35')}
     $suffix=if($IsWindows){'.exe'}else{''}
@@ -88,7 +91,7 @@ function Get-Missing([Collections.IDictionary]$State){
     $ndkBin=Join-Path $SdkRoot 'ndk/27.2.12479018/toolchains/llvm/prebuilt'
     if(Test-Path $ndkBin){
         $prebuilt=Get-ChildItem -LiteralPath $ndkBin -Directory -ErrorAction SilentlyContinue|Select-Object -First 1
-        $clang=if($IsWindows){'clang++.exe'}else{'clang++'}
+        $clang=if($IsWindows){'aarch64-linux-android26-clang.cmd'}else{'aarch64-linux-android26-clang'}
         if(!$prebuilt -or !(Test-Leaf (Join-Path $prebuilt.FullName "bin/$clang"))){$missing.Add('ndk;27.2.12479018')}
     }else{$missing.Add('ndk;27.2.12479018')}
     $cmake=Join-Path $SdkRoot 'cmake/3.22.1/bin/cmake'
@@ -180,32 +183,46 @@ function Install-Jdk([Collections.IDictionary]$Package){
     return $jdkInstallDir
 }
 function Get-BundletoolPackage {
-    $release=Invoke-RestMethod -Uri $manifest.bundletoolApi -Headers @{Accept='application/vnd.github+json';'User-Agent'='BlackEngine'} -TimeoutSec 45
-    $asset=@($release.assets|Where-Object {$_.name -match '^bundletool-all-[0-9]+\.[0-9]+\.[0-9]+\.jar$'}|Select-Object -First 1)[0]
-    if(!$asset -or $asset.digest -cnotmatch '^sha256:[0-9a-f]{64}$'){throw 'Official bundletool release is missing its SHA-256 asset digest'}
-    return [ordered]@{name=[string]$asset.name;url=[string]$asset.browser_download_url;sha256=([string]$asset.digest).Substring(7);version=[string]$release.tag_name}
+    return [ordered]@{name=[string]$manifest.bundletool.name;url=[string]$manifest.bundletool.url
+        sha256=[string]$manifest.bundletool.sha256;version=[string]$manifest.bundletool.version}
 }
-function Disable-QemuAutostart {
-    if(!$IsMacOS){return $true}
-    $label='com.neko233.wang-debug-android'
-    $uid=(& id -u).Trim();$domain="gui/$uid";$plist=Join-Path $HOME "Library/LaunchAgents/$label.plist"
-    & launchctl disable "$domain/$label" 2>$null
-    if(Test-Path -LiteralPath $plist){& launchctl bootout $domain $plist 2>$null}
-    $disabled=(& launchctl print-disabled $domain 2>$null)|Select-String -SimpleMatch '"com.neko233.wang-debug-android" => disabled'
-    if(!$disabled){throw 'Could not disable the Android Studio QEMU auto-start LaunchAgent'}
+function Test-CachedToolchain([Collections.IDictionary]$State,[string[]]$Missing){
+    if (!$State -or $Missing.Count -or $State.commandLineToolsRevision -cne $revision -or
+        $State.jdkVendor -cne $manifest.jdk.vendor -or $State.jdkVersion -cnotmatch '^jdk-17[.+-]' -or
+        $State.jdkSha256 -cnotmatch '^[a-f0-9]{64}$' -or ($State.sdkPackages -join ';') -cne ($sdkPackages -join ';')) {
+        return $false
+    }
+    $runtimeRoot=[IO.Path]::GetFullPath((Join-Path $toolchainRoot 'runtime'))
+    $jdkFolder=Get-Item -LiteralPath $jdkHome -Force -ErrorAction SilentlyContinue
+    if (!$jdkFolder -or !$jdkFolder.PSIsContainer -or $jdkFolder.LinkType -or
+        $jdkFolder.Parent.FullName -cne $runtimeRoot) { return $false }
+    $bundle=Get-BundletoolPackage
+    $expectedBundle=Join-Path $toolchainRoot "tools/bundletool/$($bundle.name)"
+    if ($bundletoolPath -cne $expectedBundle -or $State.bundletoolVersion -cne $bundle.version) { return $false }
+    if ((Get-FileHash -LiteralPath $bundletoolPath -Algorithm SHA256).Hash.ToLowerInvariant() -cne $bundle.sha256) {
+        throw 'Managed bundletool has a checksum mismatch'
+    }
     return $true
+}
+
+function Emit-Ready([string]$Cache){
+    Write-ProgressState 'complete' 'ready' 100 'Android native build modules are installed and verified'
+    Write-Progress -Id 1 -Activity 'BlackEngine Android modules' -Completed
+    Emit ([ordered]@{ok=$true;action='ensure';format='be.android-toolchain/1';host=$HostPlatform;installed=$true
+        sdkRoot=$SdkRoot;jdkHome=$jdkHome;bundletoolPath=$bundletoolPath;sdkPackages=$sdkPackages;emulator=$false;systemImages=$false
+        progressPath=$progressPath;statePath=$statePath;cache=$Cache})
 }
 
 function Get-Plan {
     return [ordered]@{ok=$true;action=$Action;format='be.android-toolchain/1';host=$HostPlatform
         toolchainRoot=$toolchainRoot;sdkRoot=$SdkRoot;jdk=[ordered]@{vendor=$manifest.jdk.vendor;major=$manifest.jdk.major;managed=$true;systemFallback=$false}
-        sdkPackages=$sdkPackages;commandLineToolsRevision=$revision;bundletool='latest-verified-release'
+        sdkPackages=$sdkPackages;commandLineToolsRevision=$revision;bundletool=[string]$manifest.bundletool.version
         emulator=$false;systemImages=$false;networkRequired=($Action -ceq 'ensure')}
 }
 
 if($Action -ceq 'plan'){Emit (Get-Plan);return}
 $state=Get-CurrentState
-$missing=Get-Missing $state
+$missing=@(Get-Missing $state)
 if($Action -ceq 'status'){
     $progressRecord=$null
     if(Test-Leaf $progressPath){try{$progressRecord=Get-Content -LiteralPath $progressPath -Raw|ConvertFrom-Json -AsHashtable -DateKind String}catch{}}
@@ -217,7 +234,7 @@ if($Action -ceq 'status'){
 try{
     [void][IO.Directory]::CreateDirectory($toolchainRoot)
     [void][IO.Directory]::CreateDirectory($SdkRoot)
-    [void] (Disable-QemuAutostart)
+    if (Test-CachedToolchain $state $missing) { Emit-Ready 'hit'; return }
     Write-ProgressState 'running' 'resolve-host' 1 'Preparing local Android toolchain; Android Emulator is excluded'
     $jdkPackage=Get-JdkPackage
     $sameJdk=$state -and $state.jdkSha256 -ceq $jdkPackage.sha256 -and $state.jdkHome -and (Test-Leaf (Join-Path $state.jdkHome $(if($IsWindows){'bin/java.exe'}else{'bin/java'})))
@@ -225,31 +242,34 @@ try{
     Write-ProgressState 'running' 'jdk-ready' 28 "Temurin JDK $($jdkPackage.version) ready"
 
     $cliRoot=Join-Path $SdkRoot "cmdline-tools/$revision"
-    if(!(Test-Leaf $sdkManager)){
+    if(!(Test-Leaf $androidCli)){
         $archive=Download-Verified $cli.url $cli.name $cli.sha256 'android-cli-download' 30 16
         $stage=Join-Path $toolchainRoot ("staging/android-cli-"+[guid]::NewGuid().ToString('N'))
         [void][IO.Directory]::CreateDirectory($stage)
         try{
             Expand-Archive -LiteralPath $archive -DestinationPath $stage -Force
             $source=Join-Path $stage 'cmdline-tools'
-            if(!(Test-Leaf (Join-Path $source $(if($IsWindows){'bin/sdkmanager.bat'}else{'bin/sdkmanager'})))){throw 'Android command-line archive is missing sdkmanager'}
+            if(!(Test-Leaf (Join-Path $source $(if($IsWindows){'bin/android.exe'}else{'bin/android'})))){throw 'Android command-line archive is missing the Android CLI'}
             [void][IO.Directory]::CreateDirectory((Split-Path -Parent $cliRoot))
             if(!(Test-Path -LiteralPath $cliRoot)){Move-Item -LiteralPath $source -Destination $cliRoot}
         }finally{if(Test-Path -LiteralPath $stage){Remove-Item -LiteralPath $stage -Recurse -Force}}
     }
-    if(!(Test-Leaf $sdkManager)){throw 'Android sdkmanager was not installed'}
+    if(!(Test-Leaf $androidCli)){throw 'Android CLI was not installed'}
     $env:JAVA_HOME=$jdkHome
     $env:PATH=(Join-Path $jdkHome 'bin')+[IO.Path]::PathSeparator+$env:PATH
     $env:ANDROID_HOME=$SdkRoot;$env:ANDROID_SDK_ROOT=$SdkRoot
     $env:ANDROID_USER_HOME=Join-Path $toolchainRoot 'user'
     [void][IO.Directory]::CreateDirectory($env:ANDROID_USER_HOME)
-    Write-ProgressState 'running' 'sdk-license' 49 'Accepting Android SDK module licenses in the local toolchain'
+    Write-ProgressState 'running' 'sdk-modules' 49 'Installing Android API 35, NDK, CMake and platform tools; no Emulator package'
     $answers=1..80|ForEach-Object {'y'}
-    $answers|& $sdkManager "--sdk_root=$SdkRoot" '--licenses'|Out-Null
-    if($LASTEXITCODE){throw "Android SDK license acceptance failed ($LASTEXITCODE)"}
-    Write-ProgressState 'running' 'sdk-modules' 58 'Installing Android API 35, NDK, CMake and platform tools; no Emulator package'
-    & $sdkManager "--sdk_root=$SdkRoot" '--install' @sdkPackages
-    if($LASTEXITCODE){throw "Android SDK module installation failed ($LASTEXITCODE)"}
+    $answers|& $androidCli '--no-metrics' "--sdk=$SdkRoot" 'sdk' 'install' @sdkPackages 2>&1|ForEach-Object {
+        $line=[string]$_
+        if($line -match '(?i)(\d{1,3})%'){
+            $fraction=[math]::Min(100,[int]$Matches[1])
+            Write-ProgressState 'running' 'sdk-modules' (49+[int](36*$fraction/100)) $line
+        }elseif($line){[Console]::Out.WriteLine('[BE_ANDROID_SDK] '+$line)}
+    }
+    if($LASTEXITCODE){throw "Android CLI SDK module installation failed ($LASTEXITCODE)"}
     Write-ProgressState 'running' 'bundletool' 88 'Resolving and verifying the official bundletool release'
     $bundle=Get-BundletoolPackage
     $bundleRoot=Join-Path $toolchainRoot 'tools/bundletool'
@@ -263,13 +283,10 @@ try{
         jdkVendor=$manifest.jdk.vendor;jdkVersion=$jdkPackage.version;jdkSha256=$jdkPackage.sha256;jdkHome=$jdkHome
         commandLineToolsRevision=$revision;sdkPackages=$sdkPackages;bundletoolVersion=$bundle.version;bundletoolSha256=$bundle.sha256;bundletoolPath=$bundletoolPath}
     $tmp="$statePath.$PID.tmp";[IO.File]::WriteAllText($tmp,($newState|ConvertTo-Json -Compress -Depth 8),[Text.UTF8Encoding]::new($false));Move-Item $tmp $statePath -Force
-    $missing=Get-Missing $newState
+    $missing=@(Get-Missing $newState)
     if($missing.Count){throw "Android toolchain verification failed: $($missing -join ', ')"}
-    Write-ProgressState 'complete' 'ready' 100 'Android native build modules are installed and verified'
-    Write-Progress -Id 1 -Activity 'BlackEngine Android modules' -Completed
-    Emit ([ordered]@{ok=$true;action='ensure';format='be.android-toolchain/1';host=$HostPlatform;installed=$true
-        sdkRoot=$SdkRoot;jdkHome=$jdkHome;bundletoolPath=$bundletoolPath;sdkPackages=$sdkPackages;emulator=$false;systemImages=$false
-        progressPath=$progressPath;statePath=$statePath})
+    if (!(Test-CachedToolchain $newState $missing)) { throw 'Installed Android modules do not match the local toolchain' }
+    Emit-Ready 'installed'
 }catch{
     try{Write-ProgressState 'failed' 'error' 0 $_.Exception.Message;Write-Progress -Id 1 -Activity 'BlackEngine Android modules' -Completed}catch{}
     throw

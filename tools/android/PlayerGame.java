@@ -1,16 +1,23 @@
 package com.blackengine.player;
 
+import android.content.res.AssetManager;
+import android.util.Log;
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+
 /** One Wang instance per Activity. Kept across EGL resets, pauses and BE2 / BE4 generations. */
 final class PlayerGame {
     static final int LEFT=1, RIGHT=2, FORWARD=4, BACK=8, CCW=16, CW=32, PICKUP=64, RESET=128;
     private static native int sprites(long game, int width, int height, java.nio.ByteBuffer batch);
-    private static native long create();
+    private static native long create(byte[] bytecode, boolean sprites);
     private static native boolean setSpeed(long game, int speed);
     private static native void sample(long game, int ticks, int buttons, float[] output);
     private static native void destroy(long game);
 
     // The GL thread owns the session, fractional time and reusable uniform array.
     private long handle, fraction;
+    private final AssetManager assets;
     long emitter;
     int particleSpace;
     private int speed;
@@ -19,17 +26,39 @@ final class PlayerGame {
     int buttons, lastButtons, ticks;
     long steps;
 
+    PlayerGame(AssetManager assets) { this.assets=assets; }
+
+    private byte[] gameplayBytecode() {
+        try (InputStream input=assets.open("modules/gameplay.wanglib");
+             ByteArrayOutputStream output=new ByteArrayOutputStream()) {
+            byte[] buffer=new byte[65536];
+            int read;
+            while ((read=input.read(buffer))!=-1) {
+                if (output.size()+read>16*1024*1024) throw new IllegalStateException("Oversize gameplay.wanglib");
+                output.write(buffer,0,read);
+            }
+            byte[] bytes=output.toByteArray();
+            if (bytes.length<8) throw new IllegalStateException("Empty gameplay.wanglib");
+            return bytes;
+        } catch (IOException error) {
+            throw new IllegalStateException("Cannot read native gameplay.wanglib",error);
+        }
+    }
+
+    int particleMode() { return ParticleBatch.mode(handle); }
+
     void pointers(int mask) { input.pointers(mask); }
 
     void open(boolean verify) {
         if (handle != 0) return;
-        handle = create();
+        handle = create(gameplayBytecode(),PlayerConfig.SPRITES);
         if (handle == 0) throw new IllegalStateException("Wang BEGameCreate failed");
+        Log.i("BlackEngine","Wang Embed WBC gameplay ready");
         if (PlayerConfig.PARTICLES) {
-            emitter = ParticleBatch.create();
+            emitter = ParticleBatch.create(handle);
             if (emitter == 0) throw new IllegalStateException("Wang emitter initialization failed");
             particleSpace = ParticleBatch.space(emitter);
-            if (particleSpace != ParticleBatch.mode() || (particleSpace != 2 && (particleSpace != 1 || PlayerConfig.SPRITES)))
+            if (particleSpace != particleMode() || (particleSpace != 2 && (particleSpace != 1 || PlayerConfig.SPRITES)))
                 throw new IllegalStateException("Invalid Wang particle space");
         }
         step(0,0);

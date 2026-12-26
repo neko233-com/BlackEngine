@@ -25,7 +25,7 @@ import static android.opengl.GLES30.*;
 public final class PlayerActivity extends Activity implements GLSurfaceView.Renderer, InputManager.InputDeviceListener {
     private InputManager inputs;
     private boolean acceptingInput;
-    static { System.loadLibrary("blackengine"); }
+    static { System.loadLibrary("wang_embed"); System.loadLibrary("blackengine"); }
     private static native void initialize();
     private static native float[] geometry();
     private static native float yaw(long elapsedMillis);
@@ -33,7 +33,7 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
                                     long primary, long secondary, long speed);
     private final PlayerBehavior behavior = new PlayerBehavior(PlayerActivity::step);
     private int liftLocation, posesLocation, fitLocation;
-    private final PlayerGame game = PlayerConfig.GAME ? new PlayerGame() : null;
+    private PlayerGame game;
     private final SpriteBatch sprites = PlayerConfig.SPRITES ? new SpriteBatch() : null;
     // No retained ParticleBatch field descriptor: inactive APKs omit that class.
     private Object particles;
@@ -60,6 +60,7 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
+        game = PlayerConfig.GAME ? new PlayerGame(getAssets()) : null;
         PlayerLog.start(this);
         if (getIntent().getBooleanExtra("beProbe", false)) {
             IdentityProbe.report(this);
@@ -362,7 +363,7 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
         } else {
             uploadTexture(1, 1, 1, ByteBuffer.wrap(new byte[] {-1, -1, -1, -1}));
         }
-        if (probe != null || PlayerConfig.DEVELOPMENT) {
+        if ((probe != null || PlayerConfig.DEVELOPMENT) && game == null) {
             PlayerBehavior.verify(PlayerActivity::step);
             Log.i(TAG, "Wang AOT behavior vectors passed");
         }
@@ -504,7 +505,7 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
                 staged = ParticleBatch.candidate(game.emitter, settings);
                 if (staged == 0) throw new IllegalStateException("Emitter preparation failed");
                 space = ParticleBatch.space(staged);
-                int expected = settings == null ? ParticleBatch.mode() : settings[0] == 0 ? 0 : settings[1] + 1;
+                int expected = settings == null ? game.particleMode() : settings[0] == 0 ? 0 : settings[1] + 1;
                 if (space != expected) throw new IllegalStateException("Wrong emitter space");
             }
             // Do not modify live vertex pointers, uniforms or ownership until both uploads succeed.

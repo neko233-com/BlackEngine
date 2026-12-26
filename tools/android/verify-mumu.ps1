@@ -140,6 +140,10 @@ try {
     try {
         if ($reader.ReadToEnd() -match 'android/webkit/WebView') { throw 'WebView reference in player' }
     } finally { $reader.Dispose() }
+    foreach($name in 'assets/modules/gameplay.wanglib','lib/x86_64/libblackengine.so','lib/arm64-v8a/libblackengine.so',
+        'lib/x86_64/libwang_embed.so','lib/arm64-v8a/libwang_embed.so'){
+        if(!$zip.GetEntry($name)){throw "Native Wang Embed APK is missing $name"}
+    }
 } finally { $zip.Dispose() }
 
 function Get-InstanceInfo {

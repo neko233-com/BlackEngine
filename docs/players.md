@@ -38,9 +38,11 @@ pwsh -NoProfile -File tools/test-player.ps1
 
 | 产物 | 实现与复验 | 边界 |
 |---|---|---|
-| [Windows x64](windows-player.md) | `dist/windows/*.msi`，Win32 + 默认 WGL/OpenGL 3.3 或 [D3D12](windows-graphics.md)，WiX 5；安装后从用户目录启动 PE、校验哈希、带内置图和音效做 99 组 GPU 读回 | 非 Vulkan 主后端；当前探针针对带动画、可见的多色参考场景 |
-| [Android](android-player.md) | `dist/blackengine-game.apk`，AOT → NDK arm64-v8a/x86_64，JNI + GLES 3；MuMu 实装并核对 base.apk | 开发证书；ARM64 只检查 ELF，未在真机运行；不产 AAB |
-| iOS | `dist/ios/BlackEngine-iOS.zip`，AOT 翻译单元、Swift UIScene、Metal、XcodeGen 描述 | **源包，不是 IPA**；不要求 Windows 上装 Xcode |
+| [Windows x64](windows-player.md) | 默认 [D3D12](windows-graphics.md)，WGL 可显式选择 | Player 打包需迁移至 Wang Embed |
+| macOS arm64 | 目标 Metal | 桌面 Player 出包入口待接入 |
+| Linux x64 | 目标 Vulkan | 桌面 Player 出包入口待接入 |
+| [Android](android-player.md) | APK 或 AAB，Wang Embed WBC、JNI + OpenGL ES 3，arm64-v8a/x86_64 | Vulkan 和真机验证待完成 |
+| iOS arm64 | `BlackEngine-iOS.zip`，Wang Embed WBC、Swift UIScene、Metal、XcodeGen 描述 | 源码包需在 Apple Silicon Mac 构建及签名 |
 | [Web](webgpu-web-validation.md) | `dist/web/index.html`，Wasm 仅在浏览器中初始化场景；WGSL + WebGPU 提交绘制 | HTTP localhost 或 HTTPS；无 GPU 明确报错，不回退 Canvas2D |
 
 ### iOS 接力

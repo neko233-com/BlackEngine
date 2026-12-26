@@ -40,7 +40,8 @@ function Confirm-MobileArchive {
         $prefix=$Format -eq 'aab' ? 'base/' : ''
         $record=$prefix+'assets/player.identity.json'
         $moduleRoot=$prefix+'assets/modules/'
-        foreach ($file in 'assets/base.bemesh','lib/x86_64/libblackengine.so','lib/arm64-v8a/libblackengine.so') {
+        foreach ($file in 'assets/base.bemesh','lib/x86_64/libblackengine.so','lib/arm64-v8a/libblackengine.so',
+            'lib/x86_64/libwang_embed.so','lib/arm64-v8a/libwang_embed.so') {
             Require-Entry ($prefix+$file)
         }
         foreach ($file in 'assets/post.vert','assets/post.frag') { Require-Entry ($prefix+$file) $enabled }
@@ -59,7 +60,8 @@ Invoke-LocalExport $Project $Format {
     $entry=$Format -eq 'ios' ? 'BlackEngine-iOS.zip' : "blackengine-game.$Format"
     $options=@()
     if ($Format -eq 'aab') { $options+='-AppBundle' }
-    $log=& pwsh -NoProfile -File "$PSScriptRoot/player.ps1" $target -Project $Project -OutDir $stage -StripLevel $StripLevel @options 2>&1
+    & pwsh -NoProfile -File "$PSScriptRoot/player.ps1" $target -Project $Project -OutDir $stage -StripLevel $StripLevel @options 2>&1 |
+        ForEach-Object { Write-Host ([string]$_) }
     if ($LASTEXITCODE) { throw "Local $Format build failed. Check the project, SDK and build tools with tools/player.ps1 $target." }
     Check-Stage
     if (@(Get-ChildItem -LiteralPath $stage -Force).Count -ne 1) { throw 'Expected exactly one mobile output' }

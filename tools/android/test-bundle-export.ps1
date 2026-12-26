@@ -3,11 +3,11 @@
 param([string]$Project="$PSScriptRoot/../../build/garden-v2",[string]$Bundletool)
 $ErrorActionPreference='Stop'
 $root=(Get-Item "$PSScriptRoot/../..").FullName
-if (!$env:WANG_EXE) { $env:WANG_EXE=(Get-Item "$root/../wang/target/release/wang.exe").FullName }
-$embedded=Get-ChildItem "$env:ProgramFiles/Unity/Hub/Editor/*/Editor/Data/PlaybackEngines/AndroidPlayer" -Directory -ErrorAction SilentlyContinue |
-    Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
-$jdk=$embedded ? "$embedded/OpenJDK" : $env:JAVA_HOME
-$java="$jdk/bin/java.exe"
+. "$root/scripts/guard.ps1"
+$null=Get-Wang
+$toolchain=& "$PSScriptRoot/ensure-toolchain.ps1" -Action ensure -Root $root | ConvertFrom-Json -AsHashtable
+$suffix=if ($IsWindows) {'.exe'} else {''}
+$java=Join-Path $toolchain.jdkHome "bin/java$suffix"
 $check="$PSScriptRoot/build-tooling/BundleCheck.java"
 $player="$root/tools/player.ps1"
 $pack="$root/tools/pack-apk.wang.ps1"
@@ -39,7 +39,7 @@ $url='https://updates.invalid/test'
 & $player android -Project $Project -AppBundle -Bundletool $Bundletool -Bundle -PublicKey "$dir/fixture.der" -UpdateUrl $url -OutDir $dir *> "$dir/aab.log"
 if ((Get-FileHash $apk).Hash -ne $before) { throw 'AAB export changed the APK' }
 $digest=(Get-FileHash $aab).Hash
-Reject { & $pack -AppBundle -Bundletool "$dir/missing.jar" -OutDir $dir } 'Missing bundletool'
+Reject { & $player android -Project $Project -AppBundle -Bundletool "$dir/missing.jar" -OutDir $dir } 'Missing bundletool'
 if ((Get-FileHash $aab).Hash -ne $digest) { throw 'Failed export changed a valid AAB' }
 $zip=[IO.Compression.ZipFile]::OpenRead($aab)
 try {

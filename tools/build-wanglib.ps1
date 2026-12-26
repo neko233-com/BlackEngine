@@ -296,8 +296,17 @@ try {
     [void][IO.Directory]::CreateDirectory("$lib/src")
     [void][IO.Directory]::CreateDirectory($payload)
     # stage already returns the exact plan used by its generated entry.
-    # Keep that profile aside while stage-framework checks the clean stage.
-    $plan=Invoke-ModuleTool (@('stage')+$inputs+@($lib)) | ConvertFrom-Json -DateKind String
+    # Native Player builds also pin the root WBC bridge contract to the same
+    # staged v1/v2 gameplay source and speed used by the Player entry.
+    $stageArgs=@('stage')+$inputs
+    $nativePlayerAbi=$PlayerEntry -and $Platform -in 'android','ios'
+    if($nativePlayerAbi){
+        $callbacks=[IO.File]::ReadAllText((Join-Path $Source $meta.gameplay))
+        $frameVersion=if($callbacks -cmatch '(?m)^[ \t]*pub\s+fn\s+FrameApiVersion\b'){'2'}else{'1'}
+        $stageArgs+=@('native-player',[string]$meta.template,[string]$Speed,$frameVersion)
+    }
+    $stageArgs+=@($lib)
+    $plan=Invoke-ModuleTool $stageArgs | ConvertFrom-Json -DateKind String
     [IO.File]::Move("$lib/wang.toml","$temp/gameplay.toml")
     $filter=@{}
     if ($plan.managed) { $filter.ModuleFiles=$plan.files }

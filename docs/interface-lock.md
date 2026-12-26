@@ -1392,6 +1392,7 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 - 同级 Editor 从 packages/spine43 引用 [Spine 4.3 region / mesh 子集](spine43.md)。显式预览使用 bounded_load（相对初始姿态）和 atlas_load（单页 PNG 图集描述）；历史 25D 数据沿用 skeleton_load（绝对局部关键帧）。加载模式不写入 JSON，不得用历史入口重试解析失败的文件。
 - regions 输出 slot 顺序的四边形、源矩形、颜色及透明度。regions_into 会覆盖传入批次和其中的四边形；需要历史帧时自行复制。失败返回 false、清空列表并设置错误。图集图片解码、世界透视、画布正交及纹理释放由消费方负责。
+- 移动 Player 通过 Wang Embed 调用 WBC 入口模块 `BeGameModules_<platform>.wang`，ABI 调用的模块名为空。入口导出 `project_create() -> Session`、`project_frame_api() -> int64`、`project_speed(Session, int64) -> int64` 和 `project_frame(Session, int64, int64) -> List<float64>`。速度 0 恢复构建时速度，1 至 4 设置速度，其他值返回 -1。帧接口 1 直接返回玩法列表，接口 2 更新会话再返回同一列表。Demo2D 另导出 `project_sprites(Session, int64, int64) -> List<float64>`。
 - surfaces / surfaces_into 接受混合批次，indices 非空则按三角形绘制 points，influence 查询顶点对单根骨骼的权重。仅 bounded_load 支持 mesh。
 - 编辑器预览不代表各平台 Player 自动导入组件，也不包含官方 Runtime、二进制骨架、linkedmesh、deform 时间轴或 IK。
 
