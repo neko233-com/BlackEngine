@@ -2,17 +2,18 @@ import Foundation
 import Metal
 
 func triangle(_ z: Float, _ r: Float) -> [Float] {
-    var v = [Float]()
-    v.reserveCapacity(33 * 3)
-    let pts: [(Float, Float, Float)] = [(-0.1, -0.1, z), (0.1, -0.1, z), (0, 0.1, z)]
-    for p in pts {
-        for _ in 0..<11 { v.append(0) }
-        v[0] = p.0; v[1] = p.1; v[2] = p.2
-        v[6] = r
+    var v = [Float](repeating: 0, count: 33 * 3)
+    let pts: [(Float, Float, Float)] = [(-2.0, -2.0, z), (2.0, -2.0, z), (0.0, 2.0, z)]
+    for t in 0..<3 {
+        let o = t * 33
+        for (k, p) in pts.enumerated() {
+            let dst = o + [0, 11, 22][k]
+            v[dst] = p.0; v[dst + 1] = p.1; v[dst + 2] = p.2
+        }
+        v[o + 6] = r
     }
     return v
 }
-
 let identity: [Float] = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]
 let yaw: [Float] = [0,0,-1,0, 0,1,0,0, 1,0,0,0, 0.5,0,0.25,1]
 

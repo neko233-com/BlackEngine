@@ -114,8 +114,9 @@ public final class BEMetalRtScene {
             var matrix: MTLPackedFloat4x3 = MTLPackedFloat4x3()
             withUnsafeMutableBytes(of: &matrix) { raw in
                 let dst = raw.bindMemory(to: Float.self)
-                for c in 0..<4 { for r in 0..<3 { dst[c * 4 + r] = inst.transform[c * 4 + r] } }
-                dst[3] = 0; dst[7] = 0; dst[11] = 0; dst[15] = 1
+                // MTLPackedFloat4x3 is 4 columns x 3 floats (48 bytes);
+                // writing 16 floats would overwrite options/mask/AS index.
+                for c in 0..<4 { for r in 0..<3 { dst[c * 3 + r] = inst.transform[c * 4 + r] } }
             }
             d.transformationMatrix = matrix
             descriptors.append(d)

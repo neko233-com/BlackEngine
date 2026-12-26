@@ -4,18 +4,21 @@ import Metal
 // Hardware GI bake over the real BEMetalRtScene BLAS/TLAS using Metal ray
 // queries. argv[1] is the compiled gi.metallib path.
 func triangle(_ z: Float, _ r: Float) -> [Float] {
-    var v = [Float]()
-    v.reserveCapacity(33 * 3)
-    for p: (Float, Float, Float) in [(-2.0, -2.0, z), (2.0, -2.0, z), (0.0, 2.0, z)] {
-        for _ in 0..<11 { v.append(0) }
-        v[0] = p.0; v[1] = p.1; v[2] = p.2
-        v[6] = r
+    var v = [Float](repeating: 0, count: 33 * 3)
+    let pts: [(Float, Float, Float)] = [(-2.0, -2.0, z), (2.0, -2.0, z), (0.0, 2.0, z)]
+    for t in 0..<3 {
+        let o = t * 33
+        for (k, p) in pts.enumerated() {
+            let dst = o + [0, 11, 22][k]
+            v[dst] = p.0; v[dst + 1] = p.1; v[dst + 2] = p.2
+        }
+        v[o + 6] = r
     }
     return v
 }
-
 let identity: [Float] = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1]
-let yaw: [Float] = [0,0,-1,0, 0,1,0,0, 1,0,0,0, 0.5,0,0.25,1]
+let yaw: [Float] = [0,0,-1,0, 0,1,0,0, 1,0,0,0, 1.5,0,0,1]
+let far: [Float] = [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,-2.0,1]
 
 guard CommandLine.arguments.count >= 2,
       let dev = MTLCreateSystemDefaultDevice(),
@@ -28,7 +31,7 @@ guard CommandLine.arguments.count >= 2,
           meshes: [triangle(0, 1), triangle(0, 0.2)], instances: [
           BEMetalRtInstance(blas: 0, transform: identity, mask: 1),
           BEMetalRtInstance(blas: 1, transform: yaw, mask: 2),
-          BEMetalRtInstance(blas: 0, transform: identity, mask: 3)
+          BEMetalRtInstance(blas: 0, transform: far, mask: 4)
       ]) else { fatalError("FAIL: Metal hardware GI setup") }
 
 let probes = 64, rays = 8
@@ -79,7 +82,7 @@ func bake(_ mask: UInt32) -> [Float] {
     return Array(UnsafeBufferPointer(start: ptr, count: probes * 8))
 }
 
-let all = bake(0), onlyA = bake(1), onlyB = bake(2), none = bake(0x100)
+let all = bake(0), onlyA = bake(1), onlyB = bake(2)
 func mean(_ a: [Float]) -> Double {
     var s = 0.0
     for i in stride(from: 0, to: a.count, by: 8) { s += Double(a[i] + a[i+1] + a[i+2]) }
@@ -92,9 +95,7 @@ func delta(_ a: [Float], _ b: [Float]) -> Double {
     }
     return s / Double(probes)
 }
-FileHandle.standardError.write("DEBUG none=\(mean(none)) maskSeen=\(none[6])\n".data(using:.utf8)!)
 let mAll = mean(all), mA = mean(onlyA), mB = mean(onlyB)
-FileHandle.standardError.write("DEBUG mAll=\(mAll) mA=\(mA) mB=\(mB) maskA=\(all[6]) maskB=\(onlyA[6])\n".data(using:.utf8)!)
 let dA = delta(all, onlyA), dB = delta(all, onlyB)
 guard mAll > 0.05, mA > 0.05, mB > 0.05, dA > 0.001, dB > 0.001 else {
     fatalError("FAIL: Metal GI readback all=\(mAll) A=\(mA) B=\(mB) dA=\(dA) dB=\(dB)")
