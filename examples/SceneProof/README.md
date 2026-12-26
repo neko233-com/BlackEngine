@@ -41,7 +41,11 @@ M4 使用当前 Wang Release 通过新增 Full HD 画布的 VM 与 native 用例
 
 两仓默认远端分支均为 `master`。用同一 Wang Release 检查原始入口，2D 和 3D 分别通过 2、8 个模块的严格所有权检查。2D 的确定性回放和 3D 的夕照镜头测试分别在 VM 与 native 通过。 [Demo2D a40f763](https://github.com/neko233-com/BlackEngine-Demo2D/commit/a40f763e66f90734555f62820201fc02b94b62ce) · [Demo3D f649377](https://github.com/neko233-com/BlackEngine-Demo3D/commit/f649377629d232f8023ee202565cb12f7f3a7389)
 
-从 3D 原仓的 `ScenarioStates()` 取第 24 步，向原仓夕照渲染器 `anime.Review` 传入 1920×1080，偏航 0.32，得分 0。原生离线输出有 2,073,600 个非黑像素，左上 80 行中有 61 处相邻行颜色不同。PNG 重读的 RGBA CRC32 为 `2523288200`。2D 原仓的 Full HD 绘制与交互宿主呈现待验。
+从 3D 原仓的 `ScenarioStates()` 取第 24 步，向原仓夕照渲染器 `anime.Review` 传入 1920×1080，偏航 0.32，得分 0。原生离线输出有 2,073,600 个非黑像素，左上 80 行中有 61 处相邻行颜色不同。PNG 重读的 RGBA CRC32 为 `2523288200`。
+
+独立 Demo3D 本地候选现有 `src/DuskFrame.wang` 作为可复验入口。Wang Release `D8DD0DF14D20` 的原生单帧复验得到同一 CRC32。显式输出路径已有文件时，入口在绘制前退出。
+
+独立 Demo2D 本地候选以 `a40f763` 为基线。Wang Release `D8DD0DF14D20` 下，使用 `Math.Abs` 后 VM 和 native 均选中同一第 355 tick，画面为夕照全景，含 4 个敌人、1 枚弹及 2 颗宝石。原生单帧入口直接采样 1920×1080，回读 RGBA CRC32 为 `3913877255`，有 877,060 像素与 320×180 最近邻放大不同。已有同名 PNG 时返回错误。独立候选的正式发布和实时窗口另验。
 
 ### 对照旧版 HUD 和太阳
 

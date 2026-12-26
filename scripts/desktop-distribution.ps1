@@ -65,6 +65,7 @@ function Get-BeAiAuthoringInputs([string]$Root) {
     $paths = [Collections.Generic.List[string]]::new()
     $exact = @(
         'src/editor/VfxNaming.wang','src/editor/VfxTextures.wang','src/editor/VfxStudio.wang',
+        'src/editor/AuthoringWindow.wang',
         'src/editor/PixelStudio.wang','src/editor/AudioStudio.wang',
         'src/editor/AtlasStudio.wang','src/editor/TerrainStudio.wang',
         'src/tools/VfxStudioTool.wang','src/tools/PixelStudioTool.wang',

@@ -32,7 +32,12 @@
 - [x] 5.1 `-LocalCopy` / `BE_AI_LOCAL_COPY` on `dcc-blender.ps1` and `mcp-adapters.ps1`: user edits stay authoritative, no upstream git fetch/pull/origin check, no mirror download
 - [x] 5.2 Third-party live handshake / model / audio / hardware verification explicitly out of engine scope (users maintain their own local copies)
 
-## 6. Out of scope / follow-up
+## 6. Editor GUI docking
 
-- [ ] 6.1 Live network mirror speed ranking on Windows / macOS / Linux
-- [ ] 6.2 Editor GUI docking of the new authoring panels and full-window visual checks
+- [x] 6.1 `src/editor/AuthoringWindow.wang` + `Studio.wang`: 5 dockable windows (VFX/Atlas/Terrain/Pixel/Audio Studio), `Window/` menu, `f4`–`f8` shortcuts, deterministic panel actions and status labels
+- [x] 6.2 `tests/EditorAuthoringDock.test.wang` + `tools/test-authoring-dock.ps1`: 19 VM + 19 native headless checks
+
+## 7. Out of scope / follow-up
+
+- [ ] 7.1 Live network mirror speed ranking on Windows / macOS / Linux
+- [ ] 7.2 Windows GDI surface / full-window visual screenshot verification of the docked panels (GDI surface host-only; macOS headless verified layout and hit map without GDI)

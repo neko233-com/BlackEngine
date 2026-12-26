@@ -219,6 +219,8 @@ pwsh -NoProfile -File ./tools/be.ps1 sdk ensure SDK_TAPTAP   # 单个包
 | Audio Studio | `tools/audio-studio.ps1`、`src/editor/AudioStudio.wang` | `editor/audio-assets/` 24 条确定性 PCM16 WAV 配方 |
 | DCC / MCP 适配器 | `tools/dcc-blender.ps1`、`tools/mcp-adapters.ps1` | `BlackEngine-DCC-Blender`、`BlackEngine-MCP-Tripo`、`BlackEngine-MCP-Suno`；无凭据、无静默降级 |
 
+五个创作工具已接入 Editor GUI 可停靠面板（`src/editor/AuthoringWindow.wang`，`Window/` 菜单与 `f4`–`f8` 快捷键，命令 id 26–30，owner 5）；`tools/test-authoring-dock.ps1` 验证停靠、派发与控件动作（19 VM + 19 native）。
+
 详见 [VFX Studio](docs/vfx-studio.md)、[Pixel Studio](docs/pixel-studio.md)、[Atlas Studio](docs/atlas-studio.md)、[Terrain Studio](docs/terrain-studio.md)、[Audio Studio](docs/audio-studio.md)、[DCC/MCP](docs/dcc-mcp-adapters.md)、[CSV 插件标签](docs/plugin-tags.md) 与 [GitHub 镜像](docs/github-mirror.md)。
 
 ## 实测数字（Windows x64, debug native AOT，可复跑）

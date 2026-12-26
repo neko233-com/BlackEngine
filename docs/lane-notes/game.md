@@ -1,5 +1,27 @@
 # GAME lane notes — 3D 平台跳跃（马里奥式）端到端样例
 
+## 无窗口回放
+
+从仓库根目录运行。固定步长下用同一个输入序列推进角色与跟随镜头。通常先执行这一档，命令只输出终态和相机摘要。
+
+```powershell
+. ./scripts/guard.ps1
+$w = Get-Wang
+$entry = 'src/game/RunMario.wang'
+$run = New-BeRunCache
+try {
+    Invoke-BeProcess $w @('check',$entry,'--ownership') 45 -SlotWaitSeconds 30
+    $options = @('--simulate-only','--frames','240')
+    Invoke-BeProcess $w (@('run',$entry,'--') + $options) 45 -SlotWaitSeconds 30
+    $exe = Invoke-BeBuildBin -Wang $w -Root $PWD.Path -Entry $entry -OutDir "$($run.FullName)/bin" -ExtraArgs @('--backend','native','--no-plugins') -RequireOwnership -TimeoutSeconds 95 -SlotWaitSeconds 30
+    Invoke-BeProcess $exe.Exe.FullName $options 30 -SlotWaitSeconds 30
+} finally { Close-BeRunCache $run }
+```
+
+Wang Release `D8DD0DF14D20` 在 M4 严格检查通过 33 个模块。VM 与 native 单测各通过物理 8 项、关卡 5 项，包含修改渲染快照时原关卡和角色的坐标保持原值。240 步在 VM 与原生 AOT 均获胜并收集 6 枚金币，角色坐标为 `(10.810000000000025,0.95,0.0)`，相机摘要逐字一致。0 步在出生点保留运行状态。两种调用均未生成文件。下方为先前画面记录，本轮未运行渲染入口。
+
+## 原始样例记录
+
 本车道交付一个纯 Wang 的 3D 平台跳跃样例：关卡数据、玩家控制器、第三人称相机、HUD、无头运行器与单测。
 只写本车道清单内的文件；`src/core/*`、`src/render/*`、`src/ui/*`、`src/platform/*`、`src/main.wang`、
 `docs/interface-lock.md` 均未改动。签名以 `docs/interface-lock.md` §4.1–4.4 为准。

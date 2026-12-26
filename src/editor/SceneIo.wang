@@ -43,6 +43,12 @@ pub class Doc {
     }
 }
 
+pub class DocRead {
+    doc: Doc;
+    ok: bool;
+    recognized: bool;
+}
+
 // ---------------------------------------------------------------------------
 // color packing helpers
 // ---------------------------------------------------------------------------
@@ -170,6 +176,63 @@ fn SplitWords(text: string, sep: string) -> List<string> {
     return out;
 }
 
+// Match signed decimal integers without letting the runtime trap on overflow.
+pub fn IntegerToken(text: string) -> bool {
+    let digits = "0123456789";
+    var limit: int64 = -9223372036854775807;
+    var i: int32 = 0;
+    if (text.StartsWith("-")) { limit -= 1; i = 1; }
+    else if (text.StartsWith("+")) { i = 1; }
+    if (i >= text.Len()) { return false; }
+    var value: int64 = 0;
+    while (i < text.Len()) {
+        let digit = digits.IndexOf(text.Substr(i, 1));
+        if (digit < 0 || value < limit / 10) { return false; }
+        value *= 10;
+        if (value < limit + digit) { return false; }
+        value -= digit;
+        i += 1;
+    }
+    return true;
+}
+
+fn DigitEnd(text: string, start: int32) -> int32 {
+    var i = start;
+    while (i < text.Len() && "0123456789".Contains(text.Substr(i, 1))) { i += 1; }
+    return i;
+}
+
+// Accept signed decimal literals and scientific notation, as before. Refuse
+// non-finite values before they can enter transforms or camera state.
+pub fn FloatToken(text: string) -> bool {
+    var start: int32 = 0;
+    if (text.StartsWith("-") || text.StartsWith("+")) { start = 1; }
+    var i = DigitEnd(text, start);
+    var count = i - start;
+    if (i < text.Len() && text.Substr(i, 1) == ".") {
+        i += 1;
+        let end = DigitEnd(text, i);
+        count += end - i;
+        i = end;
+    }
+    if (count == 0) { return false; }
+    if (i < text.Len() && "eE".Contains(text.Substr(i, 1))) {
+        i += 1;
+        if (i < text.Len() && "+-".Contains(text.Substr(i, 1))) { i += 1; }
+        let end = DigitEnd(text, i);
+        if (end == i) { return false; }
+        i = end;
+    }
+    if (i != text.Len()) { return false; }
+    let value = text.ToF64();
+    return value - value == 0.0;
+}
+
+fn ValidVector(s: string) -> bool {
+    let parts = SplitWords(s, ",");
+    return parts.Len() >= 3 && FloatToken(parts.Get(0)) && FloatToken(parts.Get(1)) && FloatToken(parts.Get(2));
+}
+
 fn ParseVec(s: string) -> bmath.Vec3 {
     let parts = SplitWords(s, ",");
     let x = parts.Get(0 as int32).ToF64();
@@ -264,28 +327,37 @@ fn ParseEntityLine(toks: List<string>, d: Doc) {
     scene.SceneAdd(d.sc, e);
 }
 
-pub fn DocFromText(text: string) -> Doc {
+pub fn TryDocFromText(text: string) -> DocRead {
     let d = DocNew();
+    let result = new DocRead { doc: d, ok: false, recognized: false };
     let lines = SplitWords(text, "\n");
     var i: int64 = 0;
     let n = lines.Len();
     while (i < n) {
         let line = lines.Get(i as int32);
         if (line.StartsWith("#")) {
+            if (line == "# BlackEngine scene v1") { result.recognized = true; }
             i += 1;
             continue;
         }
         let toks = SplitWords(line, " ");
         let head = toks.Get(0 as int32);
         if (head == "ambient") {
+            if (toks.Len() < 2 || !FloatToken(toks.Get(1))) { return result; }
+            result.recognized = true;
             d.sc.ambient = toks.Get(1 as int32).ToF64();
         } else if (head == "light") {
+            if (toks.Len() < 5 || !ValidVector(toks.Get(1)) || !IntegerToken(toks.Get(2)) || !FloatToken(toks.Get(3))) { return result; }
+            result.recognized = true;
             let l = d.sc.light;
             l.dir = ParseVec(toks.Get(1 as int32));
             l.color = toks.Get(2 as int32).ToI64();
             l.intensity = toks.Get(3 as int32).ToF64();
             l.casts_shadow = ParseBool(toks.Get(4 as int32));
         } else if (head == "camera") {
+            if (toks.Len() < 7 || !ValidVector(toks.Get(1)) || !ValidVector(toks.Get(2)) || !ValidVector(toks.Get(3))
+                || !FloatToken(toks.Get(4)) || !FloatToken(toks.Get(5)) || !FloatToken(toks.Get(6))) { return result; }
+            result.recognized = true;
             let c = d.cam;
             c.position = ParseVec(toks.Get(1 as int32));
             c.target = ParseVec(toks.Get(2 as int32));
@@ -294,11 +366,21 @@ pub fn DocFromText(text: string) -> Doc {
             c.near = toks.Get(5 as int32).ToF64();
             c.far = toks.Get(6 as int32).ToF64();
         } else if (head == "entity") {
+            if (toks.Len() < 9 || !IntegerToken(toks.Get(1)) || !ValidVector(toks.Get(5)) || !ValidVector(toks.Get(6))
+                || !ValidVector(toks.Get(7)) || !IntegerToken(toks.Get(8))) { return result; }
+            result.recognized = true;
             ParseEntityLine(toks, d);
         }
         i += 1;
     }
-    return d;
+    result.ok = true;
+    return result;
+}
+
+pub fn DocFromText(text: string) -> Doc {
+    let result = TryDocFromText(text);
+    if (!result.ok) { Panic("invalid line scene record"); }
+    return result.doc;
 }
 
 // ---------------------------------------------------------------------------

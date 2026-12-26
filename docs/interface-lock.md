@@ -654,6 +654,7 @@ ChronoArena 的[物理按钮映射](../examples/ChronoArena/ActionMapping.md) �
 - `ControllerSource.New() / Inactive() -> Source`。macOS 交互玩家在前台 Poll，读取 device、buttons、status、connected，Blur 清理轴迟滞，Close 释放所持引用。device 为连接代次，-1 表示无设备。
 - `Session.WithProfile(profile) -> Session`。`FeedButtons(tokens:List<string>,device:int64,buttons:List<string>,us:int64) -> int64` 和 `PollSource(v:gui.Ui,host:ControllerSource.Source,us:int64) -> int64` 同步标记两设备采集顺序，返回 MS_Q。采集不推进战斗。Step 每次只消费最早的非空组。Controls.PendingReset() 包括尚未轮到的重置，Pad.ResetPending(keyboard) 只判断当前步。LeaveDuel 放弃设备选择并重建基线。Renderer.Configure(profile,pad) 更新提示。
 - `Controls.CompleteDodge(other: Controls, ordinal: int64)` 只补当前采集序号中没有方向的单侧闪避，取另一设备同次采集的移动方向。Session 在已稳定连接的两端输入完成后调用。后续采集保留已入队方向。
+- 庭院示例的 `OrbitScene.Play.Tick` 在取队列首项前调用 `Controls.DiscardDodgeAndParry()`，移除本模式不支持的闪避和弹反。转向、拾取及重置仍按原采集顺序。战斗输入沿用原队列。
 - Combat.State 新增 queuedFollowup 和 queuedFinisher 两个 int64，已提交的按键独立计时，随快照复制，非空时参与回放哈希。行动停顿与全局时缓的未推进步不消耗寿命。
 
 [Occlusion.WallBlocks](../src/camera/Occlusion.wang) 的参数依次为 eyeX、eyeY、eyeZ、aimX、aimY、aimZ、x0、z0、x1、z1、height、padding，均为 float64。返回 bool，检测闭线段是否接触沿六面扩展的轴对齐包围盒，原始高度从 0 到 height。负高度或负扩展量返回 false。
@@ -670,6 +671,10 @@ ChronoArena 的[物理按钮映射](../examples/ChronoArena/ActionMapping.md) �
 `editor/PrefabComposer.wang` 公开 `Schema() -> json` 和 `Compose(st: EditorState, args: json) -> json`。`editor.prefab.compose` 将 `name`、`gameObjects`、可选 `offset` 和 `dryRun` 转为一组普通实体，返回 `firstId`、按输入顺序的 `mapping[{localId,id}]` 与 `selected`。可选整数 `expectFirstId` 与当前 `firstId` 不符时返回错误和当前值，保留场景、选择与历史。只允许编辑模式，整组写入一条 `prefab` 历史。输入限制与示例见 [Agent CLI](agent-cli.md#拼装-prefab)。
 
 `EditorSave(st, path) -> int64` 原子写入场景文本，成功时返回原有字符数并清除 dirty 标记，失败时返回 -1 并保留待保存状态。`editor.save` 将写入失败转为工具错误，同批次后续工具仍可运行。
+
+`SceneIo.TryDocFromText(text)`、`SceneIoYaml.TryDocFromYaml(text)` 和 `SceneIoYaml.TryDocFromPathText(path,text)` 返回 `SceneIo.DocRead`。仅当 `ok` 为 true 时使用候选 `doc`。`recognized` 表示有场景标识或有效记录，按路径加载还要求该字段为真。`EditorTryLoad(st, path) -> bool` 在读取失败或场景校验失败时返回 false，保持场景、选择和历史。正负十进制和有限科学计数仍可读。读取并解析成功才替换场景并清空历史。`EditorLoad` 保留调用签名，`editor.load` 将失败转为工具错误。
+
+场景文件的保存和按路径加载都要求实体 ID 为非负整数且唯一。带正号或前导零的等值写法算同一 ID。验证失败时保留之前的文件、编辑状态与选择。合法实体继续按文件顺序加载。
 
 ### 4.11 `render/Post.wang`
 
@@ -1573,6 +1578,10 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 `Pieces.Finish` 在原 Draw 参数后追加五个 int64。viewX、viewY 使用正负千分位，emphasis 和 sweep 使用 0–1000。layers 为视差 1、粒子 2、彩箔 4 之和。牌背与棋子忽略这五个参数。`Portrait.NewViewer() -> Viewer` 提供 Open、Tick、Draw、Close，单窗口独享，调用者释放共享材质。`Display.Preset(v) -> bool` 在空闲时处理 AppKit 客户区尺寸请求，实际绘制使用下一轮窗口上报的尺寸。
 
 [HandCanvas](../examples/HandCanvas/Duel.md) 无参数运行对战练习，`--collection` 保留收藏页。`Duel.State.Play(card,index)` 按手牌 ID 插入新棋，`Strike(uid,enemyUid)` 只接受棋子身份，`NextTurn()` 恢复法力与攻击权。`Table.Press/Point/Release/Cancel` 使用 1280×720 逻辑坐标。`Fan.Solve` 按微秒更新独立姿态，`Fan.Pick` 命中返回牌 ID 或 0。`Portrait.BattleMaterial(v,body)` 向示例内卡牌与棋子复用既有插画着色代码。对战不使用收藏存档。引擎 Shader2d 的 Report 内部记录诊断，公开签名不变。
+
+示例 `DuelKeys.Cursor.SampleReset(a: table.Table, gate: confirm.Gate, allowed: bool, down: bool, press: bool) -> bool` 在鼠标拖牌或瞄准时禁止重开，持有的 R 须先释放再按下。键盘预览仍可重开。
+
+对战键盘光标在手牌与友方棋子行分别保存 `handAnchor` 卡牌 ID 和 `allyAnchor` 棋子 UID。上下切换恢复仍存在的对象，确认、取消或鼠标接手时清空两项。
 
 ## 2026-12-22 HandCanvas 存档与缩图
 

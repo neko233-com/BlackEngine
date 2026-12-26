@@ -120,6 +120,8 @@ macOS arm64 使用 Release `889B115949EF`，三项测试在 VM 和 native 各通
 
 在同一 Apple M4 上，[文件测试](tests/CheckpointFile.test.wang) 在 VM 和 native 各通过 1 项，覆盖缺档、错误版本、超长文件、无效 UTF-8，以及失败后保留 live 状态和文件原字节。另用原锁在两个空目录互换 VM 和 native AOT 的写入、恢复顺序。4 次进程退出均成功，两个存档都是 20 字节的 `be.card-reward/1|0|1`。文件测试和跨进程探针在隔离候选下分别通过 11 个模块的严格所有权检查。实体输入、Windows 和 Linux 宿主未验。
 
+用 Wang Release `D8DD0DF14D20` 增量复验，在原锁下通过 VM 和 native 的文件用例，跨进程写入与恢复两种顺序均通过。文件入口的严格检查仍报告依赖的 11 条 `E_BORROW_ESCAPE`，原锁保持原样。
+
 以下从 BlackEngine 根目录复现 VM 写档、native AOT 读档。命令使用当前 Release 和本机锁定缓存，存档与探针在同一受管临时目录。
 
 ```powershell

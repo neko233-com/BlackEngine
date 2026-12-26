@@ -179,12 +179,12 @@ CLI 先检查整批参数和源文件。预检失败的元素提供 error，其�
 | `editor.color.set` | `r,g,b:int` | 设置选中实体 albedo |
 | `editor.play.toggle` | — | 进入/退出 Play 模式（退出恢复基线） |
 | `editor.gizmo.set` | `mode:string` | 切换 gizmo：translate/rotate/scale |
-| `editor.save` | `path:string` | 原子保存当前场景文档。写入失败时返回 `scene save failed`，保留场景与历史 |
+| `editor.save` | `path:string` | 原子保存当前场景文档。写入失败或实体 ID 为负数、重复时，返回 `scene save failed` 并保留现场和原文件 |
 | `editor.undo` | — | 撤销最近一条记录的编辑器动作（返回 `undone`） |
 | `editor.redo` | — | 重做最近被撤销的动作（返回 `redone`） |
 | `editor.snap.toggle` | — | 切换网格吸附；返回新的 `snap` 状态与 `step` |
 | `editor.step` | — | 在 Play 模式记录一次步进请求，CLI 不推进游戏模拟时钟 |
-| `editor.load` | `path:string` | 从文件加载场景文档（清空历史） |
+| `editor.load` | `path:string` | 按文件扩展名读取场景。读取失败、场景记录无效或实体 ID 为负数、重复时，返回 `scene load failed` 并保留当前场景和历史 |
 | `editor.prefab.compose` | `name, gameObjects, offset?, dryRun?, expectFirstId?` | 预检或一次放置多物件 Prefab，返回 `firstId` 和 ID 映射 |
 
 ### 拼装 Prefab
