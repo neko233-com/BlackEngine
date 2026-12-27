@@ -16,6 +16,28 @@
 
 ## 最短入口
 
+### 项目构建配置
+
+源码版可在工程根目录保存 `build.profiles.json`。每个配置保存平台、图形后端、设计尺寸和模块裁切。可选 `assetGroup` 选择已有资源组，Android 的 `appBundle: true` 选择 AAB。省略资源组时采用工程的默认组。配置使用工程当前入口场景和应用标识。
+
+```json
+{
+  "format": "be.build-profiles/1",
+  "profiles": [
+    {"id": "pc", "target": "windows", "renderer": "d3d12", "width": 1920, "height": 1080, "strip": "high"},
+    {"id": "phone", "target": "android", "renderer": "auto", "width": 1080, "height": 1920, "appBundle": true}
+  ]
+}
+```
+
+```powershell
+pwsh -NoProfile -File ./tools/build-profile.ps1 -Project ./MyGame
+pwsh -NoProfile -File ./tools/build-profile.ps1 -Action Show -Project ./MyGame -Name pc
+pwsh -NoProfile -File ./tools/build-profile.ps1 -Action Build -Project ./MyGame -Name pc
+```
+
+`List` 和 `Show` 只解析配置。`Build` 调用正常 Player 打包入口，默认写到 `dist/projects/<applicationId>/<target>/profiles/<id>/`。使用具体裁切等级的工程需先初始化 [模块清单](player-modules.md)。
+
 使用 [项目身份](project-identity.md) 时，`-Project` 输出到 `dist/projects/<applicationId>/<target>/`。本文未指定 `-Project` 的命令和缓存路径属于独立的引擎示例，不是用户项目。
 
 项目更新必须按[应用 ID 签名](project-signed-updates.md)。单通道发布传 `-ApplicationId`，整组发布首选 `-Project`。无域示例不能更新项目。
@@ -53,9 +75,9 @@ pwsh -NoProfile -File tools/test-player.ps1
 pwsh -NoProfile -File ./archive.ps1 -Team $env:APPLE_TEAM_ID -ExportOptions ./ExportOptions.plist
 ```
 
-归档脚本检查签名、团队、iPhoneOS、arm64 和资源摘要，输出 `archive-report.json`。本次从同一源码包编译了 arm64 模拟器 app 和未签名的 arm64 设备 IPA，最低系统版本为 iOS 16.0，宿主链接 Metal。签名归档和设备运行仍需验证。真机验收覆盖冷启动、后台恢复、断网和帧预算。
+iOS 源包锁定 Wang `v1.0.0` Embed ABI 2，带有编译器 SHA、tag commit、ABI 头文件及 arm64 device/simulator 静态库的独立摘要；`tools/ios/archive.ps1` 在包内用 device 库归档，不需兄弟仓源码。已从同一包编译 arm64 模拟器 app 和未签名 arm64 设备 IPA，最低系统版本为 iOS 16.0，实际链接 Metal。归档脚本还检查签名、团队、iPhoneOS、arm64 和资源摘要，输出 `archive-report.json`；签名归档与设备运行仍需验证。真机验收覆盖冷启动、后台恢复、断网和帧预算。
 
-自定义玩法文字批次和安全区布局回调尚未接入移动 WBC 入口。
+共享移动 WBC 入口目前没有 `project_texts` 和 `project_layout`；iOS 会明确记录该可选路径缺失，文字批次为空、安全区布局保持原值。其余玩法帧和精灵批次使用入口根上的 `project_*` WBC 包装函数。
 
 ## 只读一行就能改一个节点
 

@@ -297,13 +297,18 @@ try {
     [void][IO.Directory]::CreateDirectory($payload)
     # stage already returns the exact plan used by its generated entry.
     # Native Player builds also pin the root WBC bridge contract to the same
-    # staged v1/v2 gameplay source and speed used by the Player entry.
+    # staged v1/v2 gameplay source, speed and optional VFX stage as the Player entry.
     $stageArgs=@('stage')+$inputs
-    $nativePlayerAbi=$PlayerEntry -and $Platform -in 'android','ios'
+    $nativePlayerAbi=$PlayerEntry -and $Platform -in 'windows','android','ios','macos','linux'
+    $nativeVfxEnabled=$false
     if($nativePlayerAbi){
         $callbacks=[IO.File]::ReadAllText((Join-Path $Source $meta.gameplay))
         $frameVersion=if($callbacks -cmatch '(?m)^[ \t]*pub\s+fn\s+FrameApiVersion\b'){'2'}else{'1'}
-        $stageArgs+=@('native-player',[string]$meta.template,[string]$Speed,$frameVersion)
+        if($Platform -in 'android','ios'){
+            $particleSettings=& "$PSScriptRoot/read-particle-settings.ps1" -Project $Source -Sprites:($meta.template -ceq 'demo2d')
+            $nativeVfxEnabled=$null -ne $particleSettings -and [bool]$particleSettings.enabled
+        }
+        $stageArgs+=@('native-player',[string]$meta.template,[string]$Speed,$frameVersion,([string]$nativeVfxEnabled).ToLowerInvariant())
     }
     $stageArgs+=@($lib)
     $plan=Invoke-ModuleTool $stageArgs | ConvertFrom-Json -DateKind String
@@ -314,8 +319,23 @@ try {
         # The normal Player and the WBC build consume one immutable snapshot.
         $playerFile=Get-Item -LiteralPath $PlayerEntry -Force
         $stage=$playerFile.Directory.Parent.FullName
+        if ($Platform -eq 'windows') { $filter.WindowsEmbedHost=$true }
+        if ($Platform -eq 'linux') { $filter.LinuxEmbedHost=$true }
+        if ($Platform -eq 'macos') { $filter.MacMetalEmbedHost=$true }
         & "$PSScriptRoot/stage-game.ps1" -Project $Source -Stage $stage -Entry $playerFile.FullName -Speed $Speed @filter
         Copy-Item -LiteralPath "$stage/src/project" -Destination "$lib/src/project" -Recurse
+        if($nativeVfxEnabled){
+            foreach($relative in 'src/BePlayerVfx.wang','src/particles/PlayerEmitter.wang','packages/vfx/src/Vfx.wang'){
+                $sourcePath=Join-Path $stage $relative
+                $sourceItem=Get-Item -LiteralPath $sourcePath -Force -ErrorAction Stop
+                if($sourceItem.PSIsContainer -or $sourceItem.LinkType -or ($sourceItem.Attributes -band [IO.FileAttributes]::ReparsePoint)){
+                    throw "Invalid staged internal VFX source: $relative"
+                }
+                $destination=Join-Path $lib $relative
+                [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($destination))
+                Copy-Item -LiteralPath $sourceItem.FullName -Destination $destination
+            }
+        }
         if ([IO.Path]::Exists("$stage/vendor")) { Copy-Item -LiteralPath "$stage/vendor" -Destination $lib -Recurse }
     } else {
         & "$PSScriptRoot/stage-game.ps1" -Project $Source -Stage $lib -ModuleSourcesOnly @filter
@@ -405,6 +425,10 @@ try {
         if (!$hit) {
             [IO.File]::Delete($image)
             [IO.File]::Delete("$payload/gameplay.pack.json")
+            if ($PlayerEntry -and $Platform -in 'windows','linux','macos') {
+                Invoke-BeProcess $wang @('check',"$lib/src/BeGameModules_$Platform.wang") 120 -SlotWaitSeconds 20 |
+                    ForEach-Object { Write-Verbose $_ }
+            }
             Invoke-ArchiveCompiler $lib $image $Target
             $receipt=Invoke-ModuleTool (@('manifest')+$inputs+@($graph,$payload,[string]$identity.build))
             Assert-ModuleSet $payload

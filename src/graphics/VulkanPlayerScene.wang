@@ -1,0 +1,147 @@
+// The first X11 Player profile draws untextured BE2/BEM3 color geometry.
+// Projection follows the shared desktop scene ABI and keeps raster/depth on Vulkan.
+import "../core/SceneFormat.wang" as format;
+import "../platform/EmbeddedGame.wang" as gameplay;
+import "VulkanX11Mesh.wang" as vk;
+@Version("1")
+
+pub class Vertex {
+    x: float64;
+    y: float64;
+    z: float64;
+    w: float64;
+    r: float64;
+    g: float64;
+    b: float64;
+}
+
+pub class Scene {
+    ok: bool;
+    error: string;
+    data: format.SceneStreamResult;
+    vertex: Vertex;
+    width: int64;
+    height: int64;
+    count: int64;
+    phase: int64;
+    hasGame: bool;
+    poseSin: List<float64>;
+    poseCos: List<float64>;
+    spinSin: List<float64>;
+    spinCos: List<float64>;
+
+    pub fn Extent(width: int64,height: int64) {
+        self.width = width;
+        self.height = height;
+    }
+
+    pub fn Advance(ticks: int64,keys: int64) {
+        if (ticks > 0) {
+            if (keys >= 128) { self.phase = 0; }
+            else { self.phase = (self.phase + ticks) % 360; }
+        }
+    }
+
+    pub fn Prepare(game: gameplay.Game) {
+        let phase = (self.phase as float64) * Math.Pi() / 180.0;
+        var i: int32 = 0;
+        while (i < 17) {
+            var angle = 0.0;
+            if (i == 0) { angle = game.Pose(0); }
+            else { angle = game.Pose(i*4+3); }
+            self.poseSin.Set(i,Math.Sin(angle));
+            self.poseCos.Set(i,Math.Cos(angle));
+            var spin = angle + phase;
+            if (i == 0) { spin = phase; }
+            self.spinSin.Set(i,Math.Sin(spin));
+            self.spinCos.Set(i,Math.Cos(spin));
+            i += 1;
+        }
+    }
+
+    pub fn Project(index: int64,game: gameplay.Game) -> bool {
+        if (!self.ok || index < 0 || index >= self.count || self.width <= 0 || self.height <= 0) { return false; }
+        let at = (21 + index*11) as int32;
+        let data = self.data.values;
+        let raw = data.Get(at+10) as int64;
+        let actor = (raw / 1024) as int32;
+        if (actor < 0 || actor > 16) { return false; }
+        var material = raw % 1024;
+        if (material == 1) { material = 263; }
+        let spinning = material >= 256 && (material - 256) % 2 == 1;
+        var s = 0.0;
+        var c = 1.0;
+        if (spinning) { s = self.spinSin.Get(actor); c = self.spinCos.Get(actor); }
+        else if (actor > 0) { s = self.poseSin.Get(actor); c = self.poseCos.Get(actor); }
+        let px = data.Get(at+7);
+        let pz = data.Get(at+9);
+        let lx = data.Get(at)-px;
+        let lz = data.Get(at+2)-pz;
+        var wx = c*lx + s*lz + px;
+        var wy = data.Get(at+1);
+        var wz = c*lz - s*lx + pz;
+        if (actor > 0) {
+            let pose = actor*4;
+            if (game.Pose(pose+3) == 100.0) {
+                self.vertex.x = 2.0; self.vertex.y = 2.0; self.vertex.z = 2.0; self.vertex.w = 1.0;
+                return true;
+            }
+            wx += game.Pose(pose);
+            wy += game.Pose(pose+1);
+            wz += game.Pose(pose+2);
+        }
+        let cameraS = self.poseSin.Get(0);
+        let cameraC = self.poseCos.Get(0);
+        let x = cameraC*wx + cameraS*wz;
+        let z = cameraC*wz - cameraS*wx;
+        let w = data.Get(3)*x + data.Get(7)*wy + data.Get(11)*z + data.Get(15);
+        let inverse = (self.height as float64)/(self.width as float64);
+        var fit = 1.0;
+        if (self.hasGame && inverse > 1.0) { fit = 1.0/inverse; }
+        self.vertex.x = (data.Get(0)*x + data.Get(4)*wy + data.Get(8)*z + data.Get(12))*inverse*fit;
+        self.vertex.y = -(data.Get(1)*x + data.Get(5)*wy + data.Get(9)*z + data.Get(13))*fit;
+        self.vertex.z = (data.Get(2)*x + data.Get(6)*wy + data.Get(10)*z + data.Get(14)+w)*0.5;
+        self.vertex.w = w;
+        let nx = data.Get(at+3);
+        let ny = data.Get(at+4);
+        let nz = data.Get(at+5);
+        var diffuse = -((c*nx+s*nz)*data.Get(16) + ny*data.Get(17) + (c*nz-s*nx)*data.Get(18));
+        if (diffuse < 0.0) { diffuse = 0.0; }
+        var light = data.Get(20) + diffuse*data.Get(19);
+        if (light > 1.0) { light = 1.0; }
+        if (light < 0.0) { light = 0.0; }
+        let color = data.Get(at+6) as int64;
+        self.vertex.r = ((color / 65536) as float64) * light / 255.0;
+        self.vertex.g = ((color / 256 % 256) as float64) * light / 255.0;
+        self.vertex.b = ((color % 256) as float64) * light / 255.0;
+        return true;
+    }
+
+    pub fn Upload(mesh: vk.Mesh,game: gameplay.Game) -> bool {
+        self.Prepare(game);
+        var i: int64 = 0;
+        while (i < self.count) {
+            if (!self.Project(i,game)) { return false; }
+            let v = self.vertex;
+            if (!mesh.Vertex(i,v.x,v.y,v.z,v.w,v.r,v.g,v.b,1.0)) { return false; }
+            i += 1;
+        }
+        return true;
+    }
+}
+
+pub fn Read(data: bytes,hasGame: bool) -> Scene {
+    let decoded = format.DecodeSceneBytes(data);
+    var error = decoded.error;
+    if (decoded.behavior) { error = "Linux Vulkan scene behavior tables are unavailable"; }
+    // Without a texture asset, the engine's first layer is solid white.
+    if (decoded.max_layer > 1) { error = "Linux Vulkan texture layers are unavailable"; }
+    if (decoded.triangles > 65536) { error = "Linux Vulkan Player vertex limit exceeded"; }
+    let result = new Scene {ok:decoded.ok && error=="",error:error,data:decoded,
+        vertex:new Vertex {x:0.0,y:0.0,z:0.0,w:1.0,r:0.0,g:0.0,b:0.0},
+        width:0,height:0,count:0,phase:0,hasGame:hasGame,poseSin:List.New(),poseCos:List.New(),spinSin:List.New(),spinCos:List.New()};
+    if (result.ok) { result.count = result.data.triangles*3; }
+    var i: int32 = 0;
+    while (i < 17) { result.poseSin.Push(0.0); result.poseCos.Push(1.0); result.spinSin.Push(0.0); result.spinCos.Push(1.0); i += 1; }
+    return result;
+}

@@ -2,6 +2,11 @@
 
 Frozen contract for parallel lanes. **Do not change a signature here without editing this file in the same commit.**
 
+### 编辑器日志
+
+- `Journal.GameStarted(projectRoot:string,event:string) -> bool` 只接受 `play`、`live` 和 `duo`。普通 `Record` 不触发新局换卷。`Console.Buffer.BeginRun()` 标记构建起点，`CommitRun() -> bool` 只提交一次，`CancelRun()` 保留已有内容。
+- `be editor log [--tail N] [--skip N] [--archive 1..7]` 返回 `file`、`lines`、`hasOlder`。默认仅取当前卷最后 20 行。
+
 ### 0.4.4 · 媒体和帧开销
 
 - `Gif.Decode(raw:bytes,budget:int32) -> Clip` 返回合成后的 RGBA 帧和毫秒时间表。`Clip.FrameAt(ms:int64) -> int32` 由调用者提供时间。`RasterDecode.Decode(raw:bytes,kind:string,budget:int32)` 按像素预算解码静态图片。
@@ -1387,12 +1392,12 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 - 仅对可信 gameplay 工程调用 tools/export-mobile.ps1 -Project … -Format apk|aab|ios。返回单行 JSON：platform 与格式相同；backend 为 gles3 或 metal；entry 为 blackengine-game.apk、blackengine-game.aab 或 BlackEngine-iOS.zip。output 为工程内 build/<格式>-<32 位小写十六进制> 的绝对路径，sha256 为单文件摘要，localOnly 为 true；applicationId 是工程应用标识，post 为 null 或完整 be.post/1。
 - [后处理](mobile-post-volume.md)采用构建时配置，Android 原生包与 iOS 源码包分别验收。不能把开发签名或源码包标记为可发布。
+- 移动 Player 通过 Wang Embed 调用 WBC 入口模块 `BeGameModules_<platform>.wang`，ABI 调用的模块名为空。入口导出 `project_create() -> Session`、`project_frame_api() -> int64`、`project_speed(Session, int64) -> int64` 和 `project_frame(Session, int64, int64) -> List<float64>`。速度 0 恢复构建时速度，1 至 4 设置速度，其他值返回 -1。帧接口 1 直接返回玩法列表，接口 2 更新会话再返回同一列表。Demo2D 另导出 `project_sprites(Session, int64, int64) -> List<float64>`。
 
 ### 4.78 编辑器 Spine 预览 [partial]
 
 - 同级 Editor 从 packages/spine43 引用 [Spine 4.3 region / mesh 子集](spine43.md)。显式预览使用 bounded_load（相对初始姿态）和 atlas_load（单页 PNG 图集描述）；历史 25D 数据沿用 skeleton_load（绝对局部关键帧）。加载模式不写入 JSON，不得用历史入口重试解析失败的文件。
 - regions 输出 slot 顺序的四边形、源矩形、颜色及透明度。regions_into 会覆盖传入批次和其中的四边形；需要历史帧时自行复制。失败返回 false、清空列表并设置错误。图集图片解码、世界透视、画布正交及纹理释放由消费方负责。
-- 移动 Player 通过 Wang Embed 调用 WBC 入口模块 `BeGameModules_<platform>.wang`，ABI 调用的模块名为空。入口导出 `project_create() -> Session`、`project_frame_api() -> int64`、`project_speed(Session, int64) -> int64` 和 `project_frame(Session, int64, int64) -> List<float64>`。速度 0 恢复构建时速度，1 至 4 设置速度，其他值返回 -1。帧接口 1 直接返回玩法列表，接口 2 更新会话再返回同一列表。Demo2D 另导出 `project_sprites(Session, int64, int64) -> List<float64>`。
 - surfaces / surfaces_into 接受混合批次，indices 非空则按三角形绘制 points，influence 查询顶点对单根骨骼的权重。仅 bounded_load 支持 mesh。
 - 编辑器预览不代表各平台 Player 自动导入组件，也不包含官方 Runtime、二进制骨架、linkedmesh、deform 时间轴或 IK。
 
@@ -1787,7 +1792,7 @@ pub fn LastError(s: Store) -> string
 
 ## 2026-12-18 资产 GUID 与重构
 
-- [资产 GUID](asset-guid.md) 侧车 `<资产>.meta` 为 UTF-8 无 BOM 的 `{"format":"be.asset/1","guid":"<32位小写UUIDv4>"}\n`。范围是工程 `assets/` 下全部普通文件，资产路径最长 235。命令 `be asset ensure PROJECT`、`verify PROJECT`、`resolve PROJECT ASSET_OR_GUID`、`refs PROJECT [ASSET_OR_GUID]`、`rename PROJECT ASSET NEW_NAME`、`move PROJECT ASSET NEW_PATH` 输出一行 `blackengine.asset/1` JSON：ensure 含 assets/guids/created/existing；verify 含 assets/guids/references/files；resolve 含 guid/path；refs 含 count/references[{file,field,target,guid,value}]；rename/move 含 guid/from/to/references/files。重构保持 GUID 与侧车字节，原子改写 `blackengine.project.json` 的 entry/scene/graph/preview/gameplay、图的 assets.<id>.scene/texture/audio、图层的 layers[].source、`*.catalog.json` 的 file 与 `be.scene/1` 的 nodes[].mesh 路径并重基被移动文档内部引用；固定启动场景与资源图不可移动；预检失败或写入/复检失败整体回滚。详见 [文档](asset-guid.md)。
+- [资产 GUID](asset-guid.md) 侧车 `<资产>.meta` 为 UTF-8 无 BOM 的 `{"format":"be.asset/1","guid":"<32位小写UUIDv4>"}\n`。范围是工程 `assets/` 下全部普通文件，资产路径最长 4091。命令 `be asset ensure PROJECT`、`verify PROJECT`、`resolve PROJECT ASSET_OR_GUID`、`refs PROJECT [ASSET_OR_GUID]`、`rename PROJECT ASSET_OR_GUID NEW_NAME`、`move PROJECT ASSET_OR_GUID NEW_PATH` 输出一行 `blackengine.asset/1` JSON。rename/move 支持 `--preview` 和 `--apply --expect SHA256`，按 `planSha256` 绑定资产、侧车、路径及文档改写；预览列出 `changes` 和 `documents` 且不写盘。重构保持 GUID 与侧车字节，原子改写 `blackengine.project.json` 的 entry/scene/graph/preview/gameplay、图的 assets.<id>.scene/texture/audio、图层的 layers[].source、`*.catalog.json` 的 file 与 `be.scene/1` 的 nodes[].mesh 路径并重基被移动文档内部引用；固定启动场景与资源图不可移动。预检失败停止，写入或复检失败会回滚并明确报告恢复错误。详见 [文档](asset-guid.md)。
 - 资源图 `blackengine.graph/1` 的 scene/texture/audio 叶子、材质层 `be.layers/1` 的 layers[].source、目录清单 `*.catalog.json` 的 file 与场景 `be.scene/1` 的 `.glb` nodes[].mesh 支持 `guid:<32位小写UUIDv4>`；`read-graph.ps1`、`tools/texture-import.mjs`、`tools/asset-library.ps1` 与 `tools/read-scene.ps1` 仅在含 GUID 引用时扫描文档目录资产 `.meta` 侧车并解析为实际路径（分别交给既有 Source-File、layerPath、Get-LibraryFile/SHA-256 与模型路径/预算校验），侧车格式/重复/未知 GUID 与畸形引用显式拒绝，旧路径行为不变。`be asset pin PROJECT [ASSET_OR_GUID]` 输出一行 `blackengine.asset/1` JSON（action=pin, references, files），原子改写图、材质层、目录清单与场景的路径叶子为 GUID 引用，失败回滚；rename/move 不改写 GUID 引用，verify/refs 支持四类 GUID 引用。manifest 保持字面路径合同：`entry`/`scene`/`graph`/`preview`/`gameplay` 中的 `guid:` 值被 `verify` 显式拒绝，`project-graph.ps1` 仍固定 `assets/main.scene` 与 `assets/game.graph.json`。
 - Editor：`editor/src/AssetGuid.wang` 提供 `valid(guid)`、`parse_meta(text)`、`format_meta(guid)`、`reference(guid)`、`caption(zh,guid)`、`safe_asset_path(path)`、`rename_target(path,name)`、`move_target(path,path)`；`editor/src/Browser.wang` 提供 `selected_path(b)`、`guid_at(b,path)`、`copy_guid(b)`、`begin_rename(b)`、`begin_move(b)`、`prompt_key(b,code,ctrl,shift,text)`、`prompt_submit(b)`、`cancel_prompt(b)`、`clear_refactor(b)`、`refresh_after_refactor(b)`，Project 面板对高亮文件有有效侧车时显示 `GUID <guid>` 与 `br:copyguid`，`F2`/`Ctrl+Shift+M` 打开重命名/移动提示，确认后经 `host.asset_refactor(t,engine,root,action,source,target)` 启动可信 `tools/asset-guid.ps1` 并在任务完成后刷新。无窗口编译、4 项 asset_guid 单测与 62 项 browser 单测通过；前台像素/剪贴板/真实按键与 Editor 内重构完成未验。
 - Editor 场景读取器：`editor/src/Source.wang` 的 `glb_path(s)` 接受 `guid:<uuid>`；`editor/src/Models.wang` 在加载 GUID 网格时以 `Sys.FsWalk(root/assets)` 查找 `.glb.meta`、经 `host.snapshot(...,1024,true)` 与 `asset_guid.parse_meta` 校验，保留 GUID 作为 `Mesh.path` 键并按解析出的实际 `.glb` 读取/计预算，缺失/坏/重复侧车拒绝。`wang check src/main.wang` 175 模块/3492 函数/315 结构、`Document.test.wang` 8/8 通过；可见窗口模型预览未验。

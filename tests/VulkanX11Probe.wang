@@ -1,0 +1,108 @@
+// Explicit Linux probe. This process owns the X11 window until Vulkan has
+// finished querying its surface capabilities and released the instance.
+import "../src/graphics/DesktopGL.wang" as loader;
+import "../src/graphics/Swapchain.wang" as wsi;
+import "../src/graphics/VulkanX11Present.wang" as present;
+import "../src/graphics/VulkanX11Mesh.wang" as mesh;
+import fs;
+import os;
+
+@Version("1")
+
+fn X11(name: string) -> ptr { return Ptr.Resolve("libX11.so.6",name); }
+
+fn PresentFrames(surface: wsi.WsiInfo) -> bool {
+    let player = present.New();
+    if (!player.Open(surface,2)) { Io.Println(player.error); return false; }
+    var attempt = 0;
+    var valid = true;
+    while (valid && player.frameCount < 3 && attempt < 60) {
+        let ready = player.Begin();
+        if (ready == 1) {
+            let cleared = player.Clear(1048576000,1056964608,1065353216,1065353216);
+            valid = cleared && player.End() == 1;
+        } else { valid = ready == 0; }
+        attempt += 1;
+    }
+    if (!valid) { Io.Println(player.error); }
+    let frames = player.frameCount;
+    player.Close();
+    return valid && frames == 3;
+}
+
+fn DrawFrames(surface: wsi.WsiInfo,shaderDir: string) -> bool {
+    let vertex = fs.read_byte_buf(shaderDir + "/mesh.vert.spv");
+    let fragment = fs.read_byte_buf(shaderDir + "/mesh.frag.spv");
+    let player = present.New();
+    if (!player.Open(surface,16)) { Io.Println(player.error); return false; }
+    let shape = mesh.New();
+    if (!shape.Open(player,surface,3,vertex,fragment)) {
+        Io.Println(shape.error);
+        player.Close();
+        return false;
+    }
+    Assert(shape.Vertex(0,-0.5,-0.5,0.5,1.0,1.0,0.1,0.2,1.0));
+    Assert(shape.Vertex(1,0.5,-0.5,0.5,1.0,0.2,1.0,0.1,1.0));
+    Assert(shape.Vertex(2,0.0,0.5,0.5,1.0,0.1,0.2,1.0,1.0));
+    var attempt = 0;
+    var valid = true;
+    while (valid && player.frameCount < 3 && attempt < 60) {
+        let ready = player.Begin();
+        if (ready == 1) { valid = shape.Record(player,3) && player.End() == 1; }
+        else { valid = ready == 0; }
+        attempt += 1;
+    }
+    if (!valid) { Io.Println(player.error + "; " + shape.error); }
+    let frames = player.frameCount;
+    shape.Close(player);
+    player.Close();
+    return valid && frames == 3;
+}
+
+fn Probe(withPresent: bool,shaderDir: string) -> bool {
+    if (os.platform() != "linux") { Io.Println("Vulkan X11 probe requires Linux"); return false; }
+    if (!wsi.X11SurfaceExtensionAvailable()) {
+        Io.Println("Vulkan loader or VK_KHR_xlib_surface unavailable");
+        return false;
+    }
+    if (!loader.Available("libX11.so.6","XOpenDisplay")) { Io.Println("Xlib unavailable"); return false; }
+    if (Ptr.CallI32(X11("XInitThreads")) == 0) { Io.Println("Xlib thread initialization failed"); return false; }
+    let display = Ptr.CallPtr(X11("XOpenDisplay"),Ptr.Null());
+    if (Ptr.IsNull(display)) { Io.Println("No X11 or XWayland display connection"); return false; }
+    let width = 1920;
+    let height = 1080;
+    let root = Ptr.CallI64(X11("XDefaultRootWindow"),display);
+    let window = Ptr.CallI64(X11("XCreateSimpleWindow"),display,root,0,0,width,height,0,0,0);
+    if (window == 0) {
+        Ptr.CallI32(X11("XCloseDisplay"),display);
+        Io.Println("X11 window creation failed");
+        return false;
+    }
+    if (withPresent || shaderDir != "") { Ptr.CallI32(X11("XMapWindow"),display,window); }
+    Ptr.CallI32(X11("XSync"),display,0);
+    let surface = wsi.WsiProbeX11(display,window,width,height);
+    Io.Println(wsi.Describe(surface));
+    let ready = surface.ok && surface.surface_platform == "x11" && surface.graphics_family >= 0
+        && surface.present_family >= 0 && surface.extent_w > 0 && surface.extent_h > 0
+        && surface.format_count > 0 && surface.present_mode_count > 0;
+    var frames = true;
+    if (ready && withPresent) { frames = PresentFrames(surface); }
+    if (ready && shaderDir != "") { frames = DrawFrames(surface,shaderDir); }
+    wsi.WsiRelease(surface);
+    wsi.WsiRelease(surface);
+    Ptr.CallI32(X11("XDestroyWindow"),display,window);
+    Ptr.CallI32(X11("XCloseDisplay"),display);
+    return ready && frames && Ptr.IsNull(surface.instance) && Ptr.IsNull(surface.surface);
+}
+
+fn main() {
+    let args = os.args();
+    Assert(args.Len() == 0 || (args.Len() == 1 && args.Get(0) == "--present") || (args.Len() == 2 && args.Get(0) == "--mesh"));
+    let withPresent = args.Len() == 1;
+    var shaderDir = "";
+    if (args.Len() == 2) { shaderDir = args.Get(1); }
+    Assert(Probe(withPresent,shaderDir));
+    Io.Println("VULKAN_X11_SURFACE_OK");
+    if (withPresent) { Io.Println("VULKAN_X11_PRESENT_OK frames=3"); }
+    if (shaderDir != "") { Io.Println("VULKAN_X11_MESH_OK frames=3"); }
+}

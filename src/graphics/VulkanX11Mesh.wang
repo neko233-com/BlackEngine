@@ -1,0 +1,415 @@
+// Reusable Vulkan color mesh. Vertices contain a homogeneous clip position
+// and RGBA. The renderer rasterizes and tests D32 depth on the Vulkan device.
+import "VulkanX11Present.wang" as present;
+import "Swapchain.wang" as wsi;
+
+@Version("1")
+
+let STRIDE: int64 = 32;
+let D32: int64 = 126;
+let PRESENT_LAYOUT: int64 = 1000001002;
+
+fn WriteF32(address: ptr,value: float64) {
+    Ptr.StoreI32(address,Math.Float32ToBits(value as float32) as int64);
+}
+
+fn Word(data: bytes,at: int32) -> int64 {
+    return (data[at] as int64) + (data[at+1] as int64)*256 + (data[at+2] as int64)*65536 + (data[at+3] as int64)*16777216;
+}
+
+pub fn ValidShader(data: bytes) -> bool {
+    return data.Len() >= 20 && data.Len() <= 65536 && data.Len() % 4 == 0 && Word(data,0) == 119734787;
+}
+
+fn MemoryType(properties: ptr,bits: int64,required: int64) -> int64 {
+    let count = Ptr.LoadI32(properties);
+    if (count < 1 || count > 32) { return -1; }
+    var flags = bits;
+    if (flags < 0) { flags += 4294967296; }
+    var i: int64 = 0;
+    while (i < count) {
+        let have = Ptr.LoadI32(Ptr.Add(properties,4+8*i));
+        let allowed = required == 1 && have % 2 == 1 || required == 6 && (have/2) % 4 == 3;
+        if (flags % 2 == 1 && allowed) { return i; }
+        flags /= 2;
+        i += 1;
+    }
+    return -1;
+}
+
+pub class Mesh {
+    error: string;
+    work: ptr;
+    mapped: ptr;
+    capacity: int64;
+    vertexBuffer: ptr;
+    vertexMemory: ptr;
+    depthImage: ptr;
+    depthMemory: ptr;
+    depthView: ptr;
+    colorViews: List<ptr>;
+    framebuffers: List<ptr>;
+    renderPass: ptr;
+    pipeLayout: ptr;
+    pipeline: ptr;
+
+    fn Work(length: int64) -> ptr {
+        var at: int64 = 0;
+        while (at < length) { Ptr.StoreI64(Ptr.Add(self.work,at),0); at += 8; }
+        return self.work;
+    }
+
+    fn Check(name: string,result: int64) -> bool {
+        if (result == 0) { return true; }
+        var code = result;
+        if (code > 2147483647) { code -= 4294967296; }
+        self.error = "Vulkan mesh " + name + " failed (VkResult=" + ToString(code) + ")";
+        return false;
+    }
+
+    fn Allocate(host: present.Presenter,props: ptr,requested: ptr,flags: int64) -> ptr {
+        let size = Ptr.LoadI64(requested);
+        let index = MemoryType(props,Ptr.LoadI32(Ptr.Add(requested,16)),flags);
+        if (size <= 0 || index < 0) { self.error = "Vulkan mesh has no compatible memory type"; return Ptr.Null(); }
+        let work = self.Work(40);
+        Ptr.StoreI32(work,5);
+        Ptr.StoreI64(Ptr.Add(work,16),size);
+        Ptr.StoreI32(Ptr.Add(work,24),index);
+        let out = Ptr.Add(work,32);
+        if (!self.Check("vkAllocateMemory",Ptr.CallI32(host.Proc("vkAllocateMemory"),host.device,work,Ptr.Null(),out))) { return Ptr.Null(); }
+        return Ptr.LoadPtr(out);
+    }
+
+    fn MakeVertexBuffer(host: present.Presenter,props: ptr) -> bool {
+        let size = self.capacity * STRIDE;
+        let work = self.Work(64);
+        Ptr.StoreI32(work,12);
+        Ptr.StoreI64(Ptr.Add(work,24),size);
+        Ptr.StoreI32(Ptr.Add(work,32),128); // VERTEX_BUFFER
+        let out = Ptr.Add(work,56);
+        if (!self.Check("vkCreateBuffer",Ptr.CallI32(host.Proc("vkCreateBuffer"),host.device,work,Ptr.Null(),out))) { return false; }
+        self.vertexBuffer = Ptr.LoadPtr(out);
+        Ptr.CallVoid(host.Proc("vkGetBufferMemoryRequirements"),host.device,self.vertexBuffer,work);
+        self.vertexMemory = self.Allocate(host,props,work,6);
+        if (Ptr.IsNull(self.vertexMemory) || !self.Check("vkBindBufferMemory",Ptr.CallI32(host.Proc("vkBindBufferMemory"),host.device,self.vertexBuffer,self.vertexMemory,0))) { return false; }
+        if (!self.Check("vkMapMemory",Ptr.CallI32(host.Proc("vkMapMemory"),host.device,self.vertexMemory,0,size,0,out))) { return false; }
+        self.mapped = Ptr.LoadPtr(out);
+        return !Ptr.IsNull(self.mapped);
+    }
+
+    fn View(host: present.Presenter,image: ptr,format: int64,aspect: int64) -> ptr {
+        let work = self.Work(88);
+        Ptr.StoreI32(work,15);
+        Ptr.StorePtr(Ptr.Add(work,24),image);
+        Ptr.StoreI32(Ptr.Add(work,32),1);
+        Ptr.StoreI32(Ptr.Add(work,36),format);
+        Ptr.StoreI32(Ptr.Add(work,56),aspect);
+        Ptr.StoreI32(Ptr.Add(work,64),1);
+        Ptr.StoreI32(Ptr.Add(work,72),1);
+        let out = Ptr.Add(work,80);
+        if (!self.Check("vkCreateImageView",Ptr.CallI32(host.Proc("vkCreateImageView"),host.device,work,Ptr.Null(),out))) { return Ptr.Null(); }
+        return Ptr.LoadPtr(out);
+    }
+
+    fn MakeDepth(host: present.Presenter,props: ptr) -> bool {
+        let work = self.Work(96);
+        Ptr.StoreI32(work,14);
+        Ptr.StoreI32(Ptr.Add(work,20),1); // VK_IMAGE_TYPE_2D
+        Ptr.StoreI32(Ptr.Add(work,24),D32);
+        Ptr.StoreI32(Ptr.Add(work,28),host.width);
+        Ptr.StoreI32(Ptr.Add(work,32),host.height);
+        Ptr.StoreI32(Ptr.Add(work,36),1);
+        Ptr.StoreI32(Ptr.Add(work,40),1);
+        Ptr.StoreI32(Ptr.Add(work,44),1);
+        Ptr.StoreI32(Ptr.Add(work,48),1);
+        Ptr.StoreI32(Ptr.Add(work,56),32); // DEPTH_STENCIL_ATTACHMENT
+        let out = Ptr.Add(work,88);
+        if (!self.Check("vkCreateImage depth",Ptr.CallI32(host.Proc("vkCreateImage"),host.device,work,Ptr.Null(),out))) { return false; }
+        self.depthImage = Ptr.LoadPtr(out);
+        Ptr.CallVoid(host.Proc("vkGetImageMemoryRequirements"),host.device,self.depthImage,work);
+        self.depthMemory = self.Allocate(host,props,work,1);
+        if (Ptr.IsNull(self.depthMemory) || !self.Check("vkBindImageMemory",Ptr.CallI32(host.Proc("vkBindImageMemory"),host.device,self.depthImage,self.depthMemory,0))) { return false; }
+        self.depthView = self.View(host,self.depthImage,D32,2);
+        return !Ptr.IsNull(self.depthView);
+    }
+
+    fn MakePass(host: present.Presenter) -> bool {
+        let work = self.Work(256);
+        let attachments = Ptr.Add(work,64);
+        Ptr.StoreI32(Ptr.Add(attachments,4),host.format);
+        Ptr.StoreI32(Ptr.Add(attachments,8),1);
+        Ptr.StoreI32(Ptr.Add(attachments,12),1);
+        Ptr.StoreI32(Ptr.Add(attachments,20),2);
+        Ptr.StoreI32(Ptr.Add(attachments,24),1);
+        Ptr.StoreI32(Ptr.Add(attachments,32),PRESENT_LAYOUT);
+        let depth = Ptr.Add(attachments,36);
+        Ptr.StoreI32(Ptr.Add(depth,4),D32);
+        Ptr.StoreI32(Ptr.Add(depth,8),1);
+        Ptr.StoreI32(Ptr.Add(depth,12),1);
+        Ptr.StoreI32(Ptr.Add(depth,16),1);
+        Ptr.StoreI32(Ptr.Add(depth,20),2);
+        Ptr.StoreI32(Ptr.Add(depth,24),1);
+        Ptr.StoreI32(Ptr.Add(depth,32),3);
+        let refs = Ptr.Add(work,136);
+        Ptr.StoreI32(Ptr.Add(refs,4),2);
+        Ptr.StoreI32(Ptr.Add(refs,8),1);
+        Ptr.StoreI32(Ptr.Add(refs,12),3);
+        let subpass = Ptr.Add(work,152);
+        Ptr.StoreI32(Ptr.Add(subpass,24),1);
+        Ptr.StorePtr(Ptr.Add(subpass,32),refs);
+        Ptr.StorePtr(Ptr.Add(subpass,48),Ptr.Add(refs,8));
+        Ptr.StoreI32(work,38);
+        Ptr.StoreI32(Ptr.Add(work,20),2);
+        Ptr.StorePtr(Ptr.Add(work,24),attachments);
+        Ptr.StoreI32(Ptr.Add(work,32),1);
+        Ptr.StorePtr(Ptr.Add(work,40),subpass);
+        let out = Ptr.Add(work,224);
+        if (!self.Check("vkCreateRenderPass",Ptr.CallI32(host.Proc("vkCreateRenderPass"),host.device,work,Ptr.Null(),out))) { return false; }
+        self.renderPass = Ptr.LoadPtr(out);
+        var i: int64 = 0;
+        while (i < host.ImageCount()) {
+            let view = self.View(host,host.ImageAt(i),host.format,1);
+            if (Ptr.IsNull(view)) { return false; }
+            self.colorViews.Push(view);
+            self.Work(96);
+            let views = Ptr.Add(work,64);
+            Ptr.StorePtr(views,view);
+            Ptr.StorePtr(Ptr.Add(views,8),self.depthView);
+            Ptr.StoreI32(work,37);
+            Ptr.StorePtr(Ptr.Add(work,24),self.renderPass);
+            Ptr.StoreI32(Ptr.Add(work,32),2);
+            Ptr.StorePtr(Ptr.Add(work,40),views);
+            Ptr.StoreI32(Ptr.Add(work,48),host.width);
+            Ptr.StoreI32(Ptr.Add(work,52),host.height);
+            Ptr.StoreI32(Ptr.Add(work,56),1);
+            let fb = Ptr.Add(work,80);
+            if (!self.Check("vkCreateFramebuffer",Ptr.CallI32(host.Proc("vkCreateFramebuffer"),host.device,work,Ptr.Null(),fb))) { return false; }
+            self.framebuffers.Push(Ptr.LoadPtr(fb));
+            i += 1;
+        }
+        return true;
+    }
+
+    fn Module(host: present.Presenter,code: bytes) -> ptr {
+        if (!ValidShader(code)) { self.error = "Invalid SPIR-V shader"; return Ptr.Null(); }
+        let words = Ptr.Alloc(code.Len());
+        var at: int32 = 0;
+        while (at < code.Len()) { Ptr.StoreI32(Ptr.Add(words,at),Word(code,at)); at += 4; }
+        let work = self.Work(48);
+        Ptr.StoreI32(work,16);
+        Ptr.StoreI64(Ptr.Add(work,24),code.Len());
+        Ptr.StorePtr(Ptr.Add(work,32),words);
+        let out = Ptr.Add(work,40);
+        let result = Ptr.CallI32(host.Proc("vkCreateShaderModule"),host.device,work,Ptr.Null(),out);
+        Ptr.Free(words);
+        if (!self.Check("vkCreateShaderModule",result)) { return Ptr.Null(); }
+        return Ptr.LoadPtr(out);
+    }
+
+    fn MakePipeline(host: present.Presenter,vertex: ptr,fragment: ptr) -> bool {
+        let work = self.Work(800);
+        Ptr.StoreI32(work,30);
+        let out = Ptr.Add(work,792);
+        if (!self.Check("vkCreatePipelineLayout",Ptr.CallI32(host.Proc("vkCreatePipelineLayout"),host.device,work,Ptr.Null(),out))) { return false; }
+        self.pipeLayout = Ptr.LoadPtr(out);
+        self.Work(800);
+        let entry = Ptr.ToCstr("main");
+        let stages = Ptr.Add(work,144);
+        Ptr.StoreI32(stages,18);
+        Ptr.StoreI32(Ptr.Add(stages,20),1);
+        Ptr.StorePtr(Ptr.Add(stages,24),vertex);
+        Ptr.StorePtr(Ptr.Add(stages,32),entry);
+        let fs = Ptr.Add(stages,48);
+        Ptr.StoreI32(fs,18);
+        Ptr.StoreI32(Ptr.Add(fs,20),16);
+        Ptr.StorePtr(Ptr.Add(fs,24),fragment);
+        Ptr.StorePtr(Ptr.Add(fs,32),entry);
+        let vici = Ptr.Add(work,240);
+        let binding = Ptr.Add(work,288);
+        let attributes = Ptr.Add(work,304);
+        Ptr.StoreI32(vici,19);
+        Ptr.StoreI32(Ptr.Add(vici,20),1);
+        Ptr.StorePtr(Ptr.Add(vici,24),binding);
+        Ptr.StoreI32(Ptr.Add(vici,32),2);
+        Ptr.StorePtr(Ptr.Add(vici,40),attributes);
+        Ptr.StoreI32(Ptr.Add(binding,4),STRIDE);
+        Ptr.StoreI32(Ptr.Add(attributes,8),109); // R32G32B32A32_SFLOAT
+        Ptr.StoreI32(Ptr.Add(attributes,16),1);
+        Ptr.StoreI32(Ptr.Add(attributes,24),109);
+        Ptr.StoreI32(Ptr.Add(attributes,28),16);
+        let input = Ptr.Add(work,336);
+        Ptr.StoreI32(input,20);
+        Ptr.StoreI32(Ptr.Add(input,20),3); // TRIANGLE_LIST
+        let window = Ptr.Add(work,368);
+        let viewport = Ptr.Add(work,416);
+        let scissor = Ptr.Add(work,440);
+        Ptr.StoreI32(window,22);
+        Ptr.StoreI32(Ptr.Add(window,20),1);
+        Ptr.StorePtr(Ptr.Add(window,24),viewport);
+        Ptr.StoreI32(Ptr.Add(window,32),1);
+        Ptr.StorePtr(Ptr.Add(window,40),scissor);
+        WriteF32(Ptr.Add(viewport,8),host.width as float64);
+        WriteF32(Ptr.Add(viewport,12),host.height as float64);
+        WriteF32(Ptr.Add(viewport,20),1.0);
+        Ptr.StoreI32(Ptr.Add(scissor,8),host.width);
+        Ptr.StoreI32(Ptr.Add(scissor,12),host.height);
+        let raster = Ptr.Add(work,456);
+        Ptr.StoreI32(raster,23);
+        WriteF32(Ptr.Add(raster,56),1.0);
+        let samples = Ptr.Add(work,520);
+        Ptr.StoreI32(samples,24);
+        Ptr.StoreI32(Ptr.Add(samples,20),1);
+        let depth = Ptr.Add(work,568);
+        Ptr.StoreI32(depth,25);
+        Ptr.StoreI32(Ptr.Add(depth,20),1);
+        Ptr.StoreI32(Ptr.Add(depth,24),1);
+        Ptr.StoreI32(Ptr.Add(depth,28),1); // LESS
+        let blend = Ptr.Add(work,672);
+        let channels = Ptr.Add(work,736);
+        Ptr.StoreI32(blend,26);
+        Ptr.StoreI32(Ptr.Add(blend,28),1);
+        Ptr.StorePtr(Ptr.Add(blend,32),channels);
+        Ptr.StoreI32(Ptr.Add(channels,28),15);
+        Ptr.StoreI32(work,28);
+        Ptr.StoreI32(Ptr.Add(work,20),2);
+        Ptr.StorePtr(Ptr.Add(work,24),stages);
+        Ptr.StorePtr(Ptr.Add(work,32),vici);
+        Ptr.StorePtr(Ptr.Add(work,40),input);
+        Ptr.StorePtr(Ptr.Add(work,56),window);
+        Ptr.StorePtr(Ptr.Add(work,64),raster);
+        Ptr.StorePtr(Ptr.Add(work,72),samples);
+        Ptr.StorePtr(Ptr.Add(work,80),depth);
+        Ptr.StorePtr(Ptr.Add(work,88),blend);
+        Ptr.StorePtr(Ptr.Add(work,104),self.pipeLayout);
+        Ptr.StorePtr(Ptr.Add(work,112),self.renderPass);
+        Ptr.StoreI32(Ptr.Add(work,136),-1);
+        let status = Ptr.CallI32(host.Proc("vkCreateGraphicsPipelines"),host.device,Ptr.Null(),1,work,Ptr.Null(),out);
+        Ptr.Free(entry);
+        if (!self.Check("vkCreateGraphicsPipelines",status)) { return false; }
+        self.pipeline = Ptr.LoadPtr(out);
+        return true;
+    }
+
+    pub fn Open(host: present.Presenter,info: wsi.WsiInfo,capacity: int64,vertex: bytes,fragment: bytes) -> bool {
+        if (!Ptr.IsNull(self.work)) { self.error = "Vulkan mesh is already open"; return false; }
+        if (!info.ok || Ptr.IsNull(host.device) || capacity < 3 || capacity > 3145728 || !ValidShader(vertex) || !ValidShader(fragment)) {
+            self.error = "Vulkan mesh requires a live swapchain, valid shaders and a bounded vertex capacity";
+            return false;
+        }
+        let commands: List<string> = ["vkCreateBuffer","vkDestroyBuffer","vkGetBufferMemoryRequirements","vkAllocateMemory","vkFreeMemory",
+            "vkBindBufferMemory","vkMapMemory","vkUnmapMemory","vkCreateImage","vkDestroyImage","vkGetImageMemoryRequirements","vkBindImageMemory",
+            "vkCreateImageView","vkDestroyImageView","vkCreateRenderPass","vkDestroyRenderPass","vkCreateFramebuffer","vkDestroyFramebuffer",
+            "vkCreateShaderModule","vkDestroyShaderModule","vkCreatePipelineLayout","vkDestroyPipelineLayout","vkCreateGraphicsPipelines","vkDestroyPipeline",
+            "vkCmdBeginRenderPass","vkCmdEndRenderPass","vkCmdBindPipeline","vkCmdBindVertexBuffers","vkCmdDraw"];
+        var i: int32 = 0;
+        while (i < commands.Len()) {
+            let name = commands.Get(i);
+            if (Ptr.IsNull(host.Proc(name))) { self.error = "Vulkan mesh command unavailable: " + name; return false; }
+            i += 1;
+        }
+        let memory = info.InstanceProc("vkGetPhysicalDeviceMemoryProperties");
+        let formats = info.InstanceProc("vkGetPhysicalDeviceFormatProperties");
+        if (Ptr.IsNull(memory) || Ptr.IsNull(formats)) { self.error = "Vulkan mesh physical device queries unavailable"; return false; }
+        self.work = Ptr.Alloc(800);
+        self.capacity = capacity;
+        let props = Ptr.Alloc(520);
+        Ptr.CallVoid(memory,info.physical_device,props);
+        Ptr.CallVoid(formats,info.physical_device,D32,self.work);
+        let depth = (Ptr.LoadI32(Ptr.Add(self.work,4))/512) % 2 == 1;
+        let allocated = depth && self.MakeVertexBuffer(host,props) && self.MakeDepth(host,props);
+        Ptr.Free(props);
+        if (!depth) { self.error = "Vulkan mesh requires D32 depth attachment support"; }
+        if (!allocated || !self.MakePass(host)) { self.Close(host); return false; }
+        let vs = self.Module(host,vertex);
+        let fs = self.Module(host,fragment);
+        let ready = !Ptr.IsNull(vs) && !Ptr.IsNull(fs) && self.MakePipeline(host,vs,fs);
+        if (!Ptr.IsNull(vs)) { Ptr.CallVoid(host.Proc("vkDestroyShaderModule"),host.device,vs,Ptr.Null()); }
+        if (!Ptr.IsNull(fs)) { Ptr.CallVoid(host.Proc("vkDestroyShaderModule"),host.device,fs,Ptr.Null()); }
+        if (!ready) { self.Close(host); }
+        return ready;
+    }
+
+    pub fn Vertex(index: int64,x: float64,y: float64,z: float64,w: float64,r: float64,g: float64,b: float64,a: float64) -> bool {
+        if (Ptr.IsNull(self.mapped) || index < 0 || index >= self.capacity) { return false; }
+        let dst = Ptr.Add(self.mapped,index*STRIDE);
+        WriteF32(dst,x);
+        WriteF32(Ptr.Add(dst,4),y);
+        WriteF32(Ptr.Add(dst,8),z);
+        WriteF32(Ptr.Add(dst,12),w);
+        WriteF32(Ptr.Add(dst,16),r);
+        WriteF32(Ptr.Add(dst,20),g);
+        WriteF32(Ptr.Add(dst,24),b);
+        WriteF32(Ptr.Add(dst,28),a);
+        return true;
+    }
+
+    pub fn Record(host: present.Presenter,vertices: int64) -> bool {
+        if (!host.recording || Ptr.IsNull(self.pipeline) || host.imageIndex < 0 || host.imageIndex >= self.framebuffers.Len() ||
+            vertices < 0 || vertices > self.capacity || vertices % 3 != 0) {
+            self.error = "Vulkan mesh draw has no active frame or a bad vertex count";
+            return false;
+        }
+        let work = self.Work(112);
+        let clears = Ptr.Add(work,64);
+        WriteF32(clears,21.0 / 255.0);
+        WriteF32(Ptr.Add(clears,4),33.0 / 255.0);
+        WriteF32(Ptr.Add(clears,8),56.0 / 255.0);
+        WriteF32(Ptr.Add(clears,12),1.0);
+        WriteF32(Ptr.Add(clears,16),1.0);
+        Ptr.StoreI32(work,43);
+        Ptr.StorePtr(Ptr.Add(work,16),self.renderPass);
+        Ptr.StorePtr(Ptr.Add(work,24),self.framebuffers.Get(host.imageIndex as int32));
+        Ptr.StoreI32(Ptr.Add(work,40),host.width);
+        Ptr.StoreI32(Ptr.Add(work,44),host.height);
+        Ptr.StoreI32(Ptr.Add(work,48),2);
+        Ptr.StorePtr(Ptr.Add(work,56),clears);
+        Ptr.CallVoid(host.Proc("vkCmdBeginRenderPass"),host.command,work,0);
+        if (vertices > 0) {
+            Ptr.CallVoid(host.Proc("vkCmdBindPipeline"),host.command,0,self.pipeline);
+            let buffer = Ptr.Add(work,96);
+            Ptr.StorePtr(buffer,self.vertexBuffer);
+            Ptr.CallVoid(host.Proc("vkCmdBindVertexBuffers"),host.command,0,1,buffer,Ptr.Add(work,104));
+            Ptr.CallVoid(host.Proc("vkCmdDraw"),host.command,vertices,1,0,0);
+        }
+        Ptr.CallVoid(host.Proc("vkCmdEndRenderPass"),host.command);
+        return true;
+    }
+
+    pub fn Close(host: present.Presenter) {
+        if (Ptr.IsNull(self.work)) { return; }
+        let dev = host.device;
+        Ptr.CallI32(host.Proc("vkDeviceWaitIdle"),dev);
+        var i: int32 = 0;
+        while (i < self.framebuffers.Len()) { Ptr.CallVoid(host.Proc("vkDestroyFramebuffer"),dev,self.framebuffers.Get(i),Ptr.Null()); i += 1; }
+        i = 0;
+        while (i < self.colorViews.Len()) { Ptr.CallVoid(host.Proc("vkDestroyImageView"),dev,self.colorViews.Get(i),Ptr.Null()); i += 1; }
+        self.framebuffers.Clear();
+        self.colorViews.Clear();
+        if (!Ptr.IsNull(self.pipeline)) { Ptr.CallVoid(host.Proc("vkDestroyPipeline"),dev,self.pipeline,Ptr.Null()); }
+        if (!Ptr.IsNull(self.pipeLayout)) { Ptr.CallVoid(host.Proc("vkDestroyPipelineLayout"),dev,self.pipeLayout,Ptr.Null()); }
+        if (!Ptr.IsNull(self.renderPass)) { Ptr.CallVoid(host.Proc("vkDestroyRenderPass"),dev,self.renderPass,Ptr.Null()); }
+        if (!Ptr.IsNull(self.depthView)) { Ptr.CallVoid(host.Proc("vkDestroyImageView"),dev,self.depthView,Ptr.Null()); }
+        if (!Ptr.IsNull(self.depthImage)) { Ptr.CallVoid(host.Proc("vkDestroyImage"),dev,self.depthImage,Ptr.Null()); }
+        if (!Ptr.IsNull(self.depthMemory)) { Ptr.CallVoid(host.Proc("vkFreeMemory"),dev,self.depthMemory,Ptr.Null()); }
+        if (!Ptr.IsNull(self.mapped)) { Ptr.CallVoid(host.Proc("vkUnmapMemory"),dev,self.vertexMemory); }
+        if (!Ptr.IsNull(self.vertexBuffer)) { Ptr.CallVoid(host.Proc("vkDestroyBuffer"),dev,self.vertexBuffer,Ptr.Null()); }
+        if (!Ptr.IsNull(self.vertexMemory)) { Ptr.CallVoid(host.Proc("vkFreeMemory"),dev,self.vertexMemory,Ptr.Null()); }
+        Ptr.Free(self.work);
+        self.work = Ptr.Null();
+        self.mapped = Ptr.Null();
+        self.vertexBuffer = Ptr.Null();
+        self.vertexMemory = Ptr.Null();
+        self.depthView = Ptr.Null();
+        self.depthImage = Ptr.Null();
+        self.depthMemory = Ptr.Null();
+        self.pipeline = Ptr.Null();
+        self.pipeLayout = Ptr.Null();
+        self.renderPass = Ptr.Null();
+    }
+}
+
+pub fn New() -> Mesh {
+    let nil = Ptr.Null();
+    return new Mesh {error:"",work:nil,mapped:nil,capacity:0,vertexBuffer:nil,vertexMemory:nil,depthImage:nil,depthMemory:nil,
+        depthView:nil,colorViews:List.New(),framebuffers:List.New(),renderPass:nil,pipeLayout:nil,pipeline:nil};
+}

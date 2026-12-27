@@ -67,13 +67,6 @@ if ([string]::IsNullOrWhiteSpace($Label) -or $Label.Length -gt 80 -or $Label -ma
 if ($Sprites -and (!$Game -or !$BaseTexture)) { throw 'Sprites requires Game and a BTX1 atlas' }
 if ($Hud -and (!$Game -or $Sprites)) { throw 'Player-position HUD requires 3D project gameplay' }
 if ($Game -and (!$Entry -or !$BaseScene)) { throw 'Game requires a staged project entry and BaseScene' }
-$particles=$false
-if ($Game -and $Project) {
-    $particleSettings=& "$PSScriptRoot/read-particle-settings.ps1" -Project $Project -Sprites:$Sprites
-    if ($particleSettings -and $particleSettings.enabled) {
-        throw 'Android native export cannot build a project with particles enabled until the Wang Embed particle entry points are available.'
-    }
-}
 $gameAbi = @{}
 if (($PSBoundParameters.ContainsKey('CompareProject') -and (!$comparison -or !$Project -or !$CompareProject)) -or
     ($comparison -and $Project -and !$CompareProject)) {
@@ -336,8 +329,12 @@ try {
     if ($comparison -or $ProbeVariantEntry) {
         throw '[blocked] Android Embed gameplay comparison and variant probes are not wired to separate WBC sessions yet'
     }
-    if (!(Test-Path -LiteralPath "$ModuleDirectory/gameplay.wanglib" -PathType Leaf)) {
-        throw 'Android native player is missing gameplay.wanglib'
+    $set=Read-BePlayerModules $ModuleDirectory 'android' $Package $VersionName $VersionCode
+    $expectedModules=$set.Manifest
+    $particleSettings=& "$PSScriptRoot/read-particle-settings.ps1" -Project $Project -Sprites:$Sprites
+    $particles=$null -ne $particleSettings -and [bool]$particleSettings.enabled
+    if ($particles -ne ('src/BePlayerVfx.wang' -cin $expectedModules.compiled)) {
+        throw 'Android particle settings differ from the staged WBC modules. Rebuild the player.'
     }
     & "$PSScriptRoot/android/build-embed.ps1" -Action build -Root $root | ForEach-Object { Write-Host ([string]$_) }
     $embedBuild = & "$PSScriptRoot/android/build-embed.ps1" -Action status -Root $root | ConvertFrom-Json -AsHashtable -DateKind String
@@ -462,16 +459,11 @@ try {
         $record = $archive.CreateEntry('assets/player.identity.json', 'NoCompression').Open()
         try { $record.Write([Text.Encoding]::UTF8.GetBytes(($info | ConvertTo-Json -Compress))) }
         finally { $record.Dispose() }
-        if ($ModuleDirectory) {
-            if (!$Game -or $ComparisonEntry) { throw 'Module inventory requires one project player' }
-            $set=Read-BePlayerModules $ModuleDirectory 'android' $Package $VersionName $VersionCode
-            $expectedModules=$set.Manifest
-            foreach ($moduleLeaf in $set.Files.Keys) {
-                $path="assets/modules/$moduleLeaf"
-                if ($archive.GetEntry($path)) { throw "Duplicate player module file: $path" }
-                $content=$archive.CreateEntry($path,'NoCompression').Open()
-                try { $content.Write($set.Files[$moduleLeaf]) } finally { $content.Dispose() }
-            }
+        foreach ($moduleLeaf in $set.Files.Keys) {
+            $path="assets/modules/$moduleLeaf"
+            if ($archive.GetEntry($path)) { throw "Duplicate player module file: $path" }
+            $content=$archive.CreateEntry($path,'NoCompression').Open()
+            try { $content.Write($set.Files[$moduleLeaf]) } finally { $content.Dispose() }
         }
         if ($archive.GetEntry('assets/base.bemesh') -or $archive.GetEntry('assets/main.bemesh')) { throw 'Unexpected staged scene' }
         # Bundletool imports exactly these same APK assets into the base module.

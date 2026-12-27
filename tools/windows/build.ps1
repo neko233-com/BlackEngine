@@ -40,14 +40,19 @@ if ($RecoveryProbe -and (!$Game -or !$PreviewOnly -or $GraphicsBackend -ne 'd3d1
 if ($FrameCount -and (!$PreviewOnly -or !$Game -or $VerifyInstall -or $hot)) {
     throw 'FrameCount requires a private preview game without code watching'
 }
-if ($hot -and (!$PreviewOnly -or !$Game -or $VerifyInstall -or $HotSchema -cnotmatch '\A[0-9a-f]{64}\z')) {
-    throw 'HotSchema requires a private preview game and a lowercase SHA-256 schema'
-}
+if ($hot) { throw 'Windows Wang Embed Player cannot yet reload project source or serve Editor Play sessions' }
+if ($Game -and !$ModuleDirectory) { throw 'Windows Wang Embed gameplay requires a verified module directory from tools/player.ps1' }
+if (!$PSBoundParameters.ContainsKey('BaseScene')) { throw 'Windows Wang Embed Player requires a cooked BE2 scene from tools/player.ps1' }
 $root = (Get-Item "$PSScriptRoot/../..").FullName
 . "$PSScriptRoot/identity.ps1"
 $postVolume=$null
 $postDigest=$null
 if ($Game) {
+    if ([IO.File]::Exists("$Project/src/Duo.wang")) {
+        throw 'Windows Wang Embed Player cannot yet run the project Duo entry'
+    }
+    $fx=& "$root/tools/read-particle-settings.ps1" -Project $Project -Sprites:$Sprites
+    if ($fx -and $fx.enabled) { throw 'Windows Wang Embed Player cannot yet render project particles' }
     $postVolume=& "$root/tools/read-post-settings.ps1" -Project $Project -Digest ([ref]$postDigest)
 }
 $postEnabled=$null -ne $postVolume -and $postVolume.enabled
@@ -86,6 +91,7 @@ if ($PreviewOnly) {
 }
 . "$root/tools/wang.ps1"
 $wang = Get-Wang
+$compilerHash=Get-BeSha256File $wang
 if (-not $Version) {
     $Version = [regex]::Match((Get-Content "$root/wang.toml" -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
 }
@@ -111,6 +117,7 @@ try {
         if (!$Game -or !$Identity) { throw 'Module inventory requires a project player' }
         $set=Read-BePlayerModules $ModuleDirectory 'windows' $Identity.applicationId $Identity.version $Identity.build
         $expectedModules=$set.Manifest
+        if (!$expectedModules.wbcComplete) { throw 'Windows Wang Embed Player requires complete gameplay bytecode' }
         foreach ($name in $set.Files.Keys) { [IO.File]::WriteAllBytes("$temp/$name",$set.Files[$name]) }
         $rcLines+='311 RCDATA "modules.json"','312 RCDATA "gameplay.pack.json"','313 RCDATA "gameplay.wanglib"'
     }
@@ -162,103 +169,59 @@ try {
         [IO.File]::WriteAllBytes("$temp/main.bemesh",$mainData)
         $rcLines += '304 RCDATA "main.bemesh"'
     }
-    if (!$Entry) { $Entry = "$root/src/WindowsPlayer.wang" }
-    Assert-BeEmbedHostRequired "Windows player"
-    $unit = @(Get-ChildItem -LiteralPath $temp -File -Filter '*.cpp')
-    if ($unit.Count -ne 1) { throw 'Expected a single Wang translation unit' }
-    $particles=$Game -and (Select-String -LiteralPath $unit[0].FullName -SimpleMatch 'static WValue fn_m0__project_vfx_create(' -Quiet)
+    $embed=& "$PSScriptRoot/build-embed.ps1" -Action Ensure
+    if ($embed.compilerSha256 -cne $compilerHash -or (Get-BeSha256File $wang) -cne $compilerHash) {
+        throw 'Wang Release compiler changed during Windows Player staging'
+    }
+    $runtime=Join-Path $temp 'windows-player.wanglib'
+    Invoke-BeProcess $wang @('build-lib',"$root/src/WindowsPlayer.wang",'-o',$runtime,'--target','server') 180 -SlotWaitSeconds 20 |
+        ForEach-Object { Write-Verbose $_ }
+    if ((Get-BeSha256File $wang) -cne $compilerHash) { throw 'Wang Release compiler changed during WBC compilation' }
+    $rcLines += '314 RCDATA "windows-player.wanglib"'
+    $hostUnit=Join-Path $temp 'windows-player.cpp'
+    & "$PSScriptRoot/emit-embed.ps1" -Unit $hostUnit -Game:$Game -Sprites:$Sprites
+    $particles=$false
     if ($postEnabled) {
-        Add-Content -LiteralPath $unit[0].FullName -Encoding ascii -Value '#define BE_POST 1'
+        Add-Content -LiteralPath $hostUnit -Encoding ascii -Value '#define BE_POST 1'
         $shader=& "$PSScriptRoot/post-shader.ps1" -Volume $postVolume -Backend $GraphicsBackend
         if ($GraphicsBackend -eq 'wgl') {
-            Add-Content -LiteralPath $unit[0].FullName -Encoding ascii -Value $shader
+            Add-Content -LiteralPath $hostUnit -Encoding ascii -Value $shader
         } else {
             Set-Content -LiteralPath "$temp/post.hlsl" -Encoding ascii -Value $shader
             $rcLines += '309 RCDATA "post-vs.cso"', '310 RCDATA "post-ps.cso"'
         }
     }
     if ($GraphicsBackend -eq 'd3d12') {
-        & "$PSScriptRoot/emit-hlsl.ps1" -Post:$postEnabled -Directory $temp -Fxc (Join-Path (Split-Path $rc) 'fxc.exe') -Sprites:$Sprites -Particles:$particles
+        & "$PSScriptRoot/emit-hlsl.ps1" -Post:$postEnabled -Directory $temp -Fxc (Join-Path (Split-Path $rc) 'fxc.exe') -Sprites:$Sprites
         $rcLines += '305 RCDATA "vertex.cso"', '306 RCDATA "pixel.cso"'
-        if ($particles) { $rcLines += '307 RCDATA "particle-vs.cso"', '308 RCDATA "particle-ps.cso"' }
     }
-    if ($BaseScene) {
-        Add-Content -LiteralPath $unit[0].FullName -Encoding utf8NoBOM -Value ('#define BE_BASE_SCENE_SHA256 "'+$digest+'"')
-    }
+    Add-Content -LiteralPath $hostUnit -Encoding utf8NoBOM -Value ('#define BE_BASE_SCENE_SHA256 "'+$digest+'"')
     if ($Game) {
-        $bridge=@{}
-        if ($hot) { $bridge.HotSchema=$HotSchema }
-        if (!$PreviewOnly -or $EditorPlay) {
-            $src=[IO.Path]::GetFullPath((Join-Path (Split-Path $Entry) 'project'))
-            $schema=& "$PSScriptRoot/profile-schema.ps1" -Source $src
-        }
-        if ($EditorPlay) {
-            Add-Content -LiteralPath $unit[0].FullName -Encoding ascii -Value @('#define BE_EDITOR_PLAY 1',
-                ('#define BE_PROFILE_SCHEMA "'+$schema+'"'))
-        }
-        & "$root/tools/emit-game.ps1" -Unit $unit[0].FullName @bridge
-        if ($hot -ne (Select-String -LiteralPath $unit[0].FullName -Pattern '^#define BE_HOT_SCHEMA ' -Quiet)) {
-            throw 'Unexpected gameplay reload configuration'
-        }
-        $spriteBridge=Select-String -LiteralPath $unit[0].FullName -Pattern '^#define BE_PROJECT_SPRITES 1\s*$' -Quiet
-        if ([bool]$Sprites -ne $spriteBridge) { throw 'Staged gameplay ABI does not match the sprite profile' }
-        if (!$PreviewOnly) {
-            # Reuse the checked BES1 codec, never the opt-in DLL loader. Bind
-            # the save to the staged project sources, not a machine path.
-            if ([IO.File]::Exists("$src/Duo.wang")) {
-                if (!(Select-String -LiteralPath $unit[0].FullName -SimpleMatch 'static WValue fn_m0__project_duo(' -Quiet)) {
-                    throw 'Missing Wang project_duo entry for src/Duo.wang'
-                }
-                Add-Content -LiteralPath $unit[0].FullName -Encoding ascii -Value '#define BE_PROJECT_DUO 1'
-            }
-            Add-Content -LiteralPath $unit[0].FullName -Encoding ascii -Value ('#define BE_HOT_SCHEMA "'+$schema+'"')
-            & "$root/tools/game-snapshot.ps1" -Unit $unit[0].FullName
-            Add-Content -LiteralPath $unit[0].FullName -Encoding ascii -Value '#undef BE_HOT_SCHEMA'
-        }
-        if (!$PreviewOnly -or $EditorPlay) {
-            Add-Content -LiteralPath $unit[0].FullName -Encoding ascii -Value @(
-                '#define BE_PROFILE_IDS 1',('#define BE_APP_ID "'+$layout.Id+'"'))
-        }
-        Add-Content -LiteralPath $unit[0].FullName -Encoding utf8NoBOM -Value @'
-#if !BE_PROJECT_GAME
-#error Missing project gameplay ABI
-#endif
-'@
-        $title=$layout.Title
-        $units = $title.ToCharArray() | ForEach-Object { [int]$_ }
-        Add-Content -LiteralPath $unit[0].FullName -Encoding ascii -Value ('static const wchar_t projectTitle[] = {'+($units -join ',')+',0};')
+        $units=$layout.Title.ToCharArray() | ForEach-Object { [int]$_ }
+        Add-Content -LiteralPath $hostUnit -Encoding ascii -Value ('static const wchar_t projectTitle[] = {'+($units -join ',')+',0};')
     }
-    # Live sessions write a temporary BlackEngine/Player cache. Installed
-    # games and project-local --preview both use the persisted ID suffix.
     $suffix=if ($PreviewOnly) { 'BlackEngine/Player' } else { $layout.Cache }
-    Add-Content -LiteralPath $unit[0].FullName -Encoding ascii -Value ('#define BE_CACHE L"%LOCALAPPDATA%\\'+$suffix.Replace('/','\\')+'\\"')
+    Add-Content -LiteralPath $hostUnit -Encoding ascii -Value ('#define BE_CACHE L"%LOCALAPPDATA%\\'+$suffix.Replace('/','\\')+'\\"')
     if ($Game) {
         $currentMap=& $padLoader -Project $Project
         if (((& $padLoader -Map $currentMap) -join ',') -cne ($bindings -join ',')) {
             throw 'Project gamepad bindings changed during native generation'
         }
-        & "$PSScriptRoot/emit-gamepad.ps1" $unit[0].FullName -GamepadMap $bindings
-        & "$PSScriptRoot/emit-keyboard.ps1" $unit[0].FullName -KeyboardMap $keys -Sprites:$Sprites
+        & "$PSScriptRoot/emit-gamepad.ps1" $hostUnit -GamepadMap $bindings
+        & "$PSScriptRoot/emit-keyboard.ps1" $hostUnit -KeyboardMap $keys -Sprites:$Sprites
     }
-    & "$PSScriptRoot/emit-audio.ps1" $unit[0].FullName
+    & "$PSScriptRoot/emit-audio.ps1" $hostUnit
     $logSuffix=if ($Game) { 'Games\\'+$layout.Id+'\\logs' } else { 'Logs\\Player' }
-    Add-Content -LiteralPath $unit[0].FullName -Encoding ascii -Value ('#define BE_LOG_SUFFIX L"\\BlackEngine\\'+$logSuffix+'"')
-    & "$PSScriptRoot/emit-log.ps1" $unit[0].FullName
+    Add-Content -LiteralPath $hostUnit -Encoding ascii -Value ('#define BE_LOG_SUFFIX L"\\BlackEngine\\'+$logSuffix+'"')
+    & "$PSScriptRoot/emit-log.ps1" $hostUnit
     if ($GraphicsBackend -eq 'd3d12') {
-        Add-Content -LiteralPath $unit[0].FullName -Encoding ascii -Value '#define BE_D3D12 1'
-        if ($RecoveryProbe) { Add-Content -LiteralPath $unit[0].FullName -Encoding ascii -Value '#define BE_RECOVERY_PROBE 1' }
+        Add-Content -LiteralPath $hostUnit -Encoding ascii -Value '#define BE_D3D12 1'
+        if ($RecoveryProbe) { Add-Content -LiteralPath $hostUnit -Encoding ascii -Value '#define BE_RECOVERY_PROBE 1' }
     }
-    if ($FrameCount) { & "$PSScriptRoot/emit-frame-budget.ps1" $unit[0].FullName $FrameCount }
-    if ($hot) { & "$PSScriptRoot/emit-game-loader.ps1" $unit[0].FullName }
-    if ($particles) { & "$root/tools/emit-particles.ps1" $unit[0].FullName }
-    if ($Game) { & "$PSScriptRoot/emit-game-window.ps1" $unit[0].FullName -Hud $Hud }
-    if ($MatrixCount) { & "$PSScriptRoot/emit-replay-matrix.ps1" $unit[0].FullName $MatrixStart $MatrixCount }
-    if ($Game -and (!$PreviewOnly -or $EditorPlay)) {
-        & "$PSScriptRoot/emit-player-profile.ps1" $unit[0].FullName
-        & "$PSScriptRoot/emit-sync-client.ps1" $unit[0].FullName
-        & "$PSScriptRoot/emit-sync-session.ps1" $unit[0].FullName
-    }
-    & "$PSScriptRoot/emit-host.ps1" $unit[0].FullName -Sprites:$Sprites -GraphicsBackend $GraphicsBackend
+    if ($FrameCount) { & "$PSScriptRoot/emit-frame-budget.ps1" $hostUnit $FrameCount }
+    if ($Game) { & "$PSScriptRoot/emit-game-window.ps1" -Unit $hostUnit -Hud $Hud }
+    if ($MatrixCount) { & "$PSScriptRoot/emit-replay-matrix.ps1" $hostUnit $MatrixStart $MatrixCount }
+    & "$PSScriptRoot/emit-host.ps1" $hostUnit -Sprites:$Sprites -GraphicsBackend $GraphicsBackend
     if ($rcLines.Count) {
         Push-Location -LiteralPath $temp
         try {
@@ -270,12 +233,12 @@ try {
     }
     $exe = "$temp/BlackEnginePlayer.exe"
     $flags = @(
-        '/nologo','/std:c++17','/O2','/DNDEBUG','/DWANG_MODE_APP','/MT','/utf-8','/EHsc','/guard:cf'
-        "/I$vc/include", "/I$include/ucrt", "/I$include/shared", "/I$include/um", "/I$include/winrt"
-        "/Fo$temp/player.obj", "/Fe$exe", $unit[0].FullName
+        '/nologo','/std:c++17','/O2','/DNDEBUG','/MT','/utf-8','/EHsc','/guard:cf'
+        "/I$vc/include", "/I$include/ucrt", "/I$include/shared", "/I$include/um", "/I$include/winrt", "/I$root/tools/ios"
+        "/Fo$temp/player.obj", "/Fe$exe", $hostUnit, $embed.library
         '/link','/MANIFEST:NO','/SUBSYSTEM:WINDOWS','/MACHINE:X64','/OPT:REF','/OPT:ICF','/DYNAMICBASE','/NXCOMPAT','/HIGHENTROPYVA','/GUARD:CF'
         "/LIBPATH:$vc/lib/x64", "/LIBPATH:$lib/ucrt/x64", "/LIBPATH:$lib/um/x64", 'user32.lib','gdi32.lib'
-    )
+    )+$embed.nativeLibraries
     & "$vc/bin/Hostx64/x64/cl.exe" @resources @flags
     if ($LASTEXITCODE) { throw 'Windows player native compile/link failed' }
     if ($ModuleDirectory) { Assert-BePublishedModules $exe $expectedModules }

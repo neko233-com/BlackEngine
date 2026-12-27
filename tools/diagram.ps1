@@ -27,7 +27,7 @@ if ($Action -eq 'New') {
 
 $run=New-BeRunCache
 try {
-    $compile=@{Wang=(Get-Wang);Root=$root;Entry='src/tools/DiagramCli.wang'
+    $compile=@{Wang=(Get-Wang);Root=$root;Entry=(Join-Path $root 'src/tools/DiagramCli.wang')
         OutDir=(Join-Path $run.FullName 'bin');TimeoutSeconds=90;ExtraArgs=@('--backend','native','--no-plugins')}
     $tool=Invoke-BeBuildBin @compile
     if ($Action -ne 'New') {Copy-Item -LiteralPath $File -Destination (Join-Path $run.FullName 'input.diagram.json')}

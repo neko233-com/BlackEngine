@@ -27,7 +27,7 @@ static constexpr auto beArrayType = "GL_TEXTURE_2D_ARRAY";
 struct AssetFile {
     BY_HANDLE_FILE_INFORMATION last{};
     bool active = false;
-    template<class Apply> void poll(const wchar_t* source, Apply apply, const char* watch=nullptr, WValue* state=nullptr) {
+    template<class Apply> void poll(const wchar_t* source, Apply apply, const char* watch=nullptr, BeWindowsState* state=nullptr) {
         wchar_t path[32768];
         DWORD n = ExpandEnvironmentStringsW(source,path,32768);
         if (!n || n>32768 || path[0]==L'%') return;
@@ -37,8 +37,7 @@ struct AssetFile {
             DWORD error = GetLastError();
             if (active && (error==ERROR_FILE_NOT_FOUND || error==ERROR_PATH_NOT_FOUND) && apply(nullptr,0)) {
                 active = false;
-                if (watch && state) fn_m0__windows_watch_observe({*state, WValue::str(std::string(watch)),
-                    WValue::boolean(false), WValue::integer(0), WValue::integer(0), WValue::integer(0)});
+                if (watch && state) state->observe(watch,false,0,0,0);
             }
             return;
         }
@@ -59,8 +58,7 @@ struct AssetFile {
             int64_t stamp = (int64_t(meta.ftLastWriteTime.dwHighDateTime) << 32) |
                             int64_t(meta.ftLastWriteTime.dwLowDateTime);
             int64_t hash = (int64_t(meta.nFileIndexHigh) << 32) | int64_t(meta.nFileIndexLow);
-            fn_m0__windows_watch_observe({*state, WValue::str(std::string(watch)), WValue::boolean(true),
-                WValue::integer(int64_t(meta.nFileSizeLow)), WValue::integer(stamp), WValue::integer(hash)});
+            state->observe(watch,true,int64_t(meta.nFileSizeLow),stamp,hash);
         }
     }
 };
@@ -113,6 +111,7 @@ struct Behavior {
 // The native entry consumes ticks up to the first deadline; resolve the
 // resulting row before handing the unconsumed budget back to Wang.
 struct Playback {
+    BeWindowsState& state;
     int key{};
     int64_t cursor{}, fraction{};
     int id() const { return int(cursor/360/65536); }
@@ -127,9 +126,7 @@ struct Playback {
         if (!key || (!ticks && !event)) return;
         do {
             const auto& r=*b.find(id());
-            int64_t packed=fn_m0__windows_step({WValue::integer(cursor),WValue::integer(ticks),WValue::integer(event),
-                WValue::integer(r.after),WValue::integer(r.next),WValue::integer(r.primary),
-                WValue::integer(r.secondary),WValue::integer(r.speed)}).i;
+            int64_t packed=state.step(cursor,ticks,event,r.after,r.next,r.primary,r.secondary,r.speed);
             cursor=packed/256;
             int left=int(packed%256);
             if (packed<0 || !b.find(id()) || (left && left>=ticks))
@@ -387,7 +384,7 @@ struct BundleData {
     }
 };
 
-static void read_override(WValue& state) {
+static void read_override(BeWindowsState& state) {
     wchar_t path[32768];
     DWORD n = ExpandEnvironmentStringsW(BE_CACHE L"active.rgb.txt", path, 32768);
     if (!n || n > 32768 || path[0] == L'%') return;
@@ -396,13 +393,13 @@ static void read_override(WValue& state) {
     if (file == INVALID_HANDLE_VALUE) {
         DWORD error = GetLastError();
         if (error == ERROR_FILE_NOT_FOUND || error == ERROR_PATH_NOT_FOUND)
-            fn_m0__windows_update({state, WValue::str(""), WValue::boolean(true)});
+            state.update("",true);
         return;
     }
     char data[9];
     BOOL ok = ReadFile(file, data, sizeof(data), &n, nullptr);
     CloseHandle(file);
-    if (ok) fn_m0__windows_update({state, WValue::str(std::string(data, n)), WValue::boolean(false)});
+    if (ok) state.update(std::string(data,n),false);
 }
 
 #ifdef BE_PROFILE_IDS
@@ -451,6 +448,12 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
     const bool referenceKeys=wcscmp(args,L"--verify-reference")==0;
     if (referenceKeys) probe=true;
 #endif
+#endif
+#ifndef BE_PROFILE_IDS
+    if (*args && !probe && wcscmp(args,L"--preview")) {
+        std::cerr << "Unsupported Windows Wang Embed Player arguments\n";
+        return 17;
+    }
 #endif
 #ifdef BE_RECOVERY_PROBE
     if (!probe) return 15;
@@ -522,10 +525,8 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
 #endif
     SetWindowLongPtrW(win,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(&input));
 
-    w_register_interfaces();
-    w_register_readonly_fields();
-    w_init_globals();
-    WValue state = fn_m0__windows_init({});
+    BeWindowsState state;
+    beLoadResource(state,314);
 #ifdef BE_PROJECT_GAME
     ProjectSession project;
 #ifdef BE_PROFILE_IDS
@@ -571,7 +572,6 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
     };
     std::vector<float> embedded, candidate;
     {
-#ifdef BE_BASE_SCENE_SHA256
         HRSRC id = FindResourceW(nullptr,MAKEINTRESOURCEW(303),MAKEINTRESOURCEW(10));
         if (!id) throw std::runtime_error("Missing bundled BE2 resource");
         DWORD size = SizeofResource(nullptr,id);
@@ -584,11 +584,6 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
         if (!decode_mesh_bytes(source,size,embedded,bundled))
             throw std::runtime_error("Invalid bundled scene mesh");
         if (probe) std::cerr<<"BE2/BEM3 resource=303 bytes="<<size<<" sha256="<<BE_BASE_SCENE_SHA256<<"\n";
-#else
-        WValue source = fn_m0__windows_geometry({});
-        if (!source.arr) throw std::runtime_error("Missing Wang geometry");
-        for (const auto& item : *source.arr) embedded.push_back(float(item.number()));
-#endif
     }
     Behavior defaults;
     const int embeddedLayers=required_layers(embedded,defaults);
@@ -702,7 +697,7 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
     ShowWindow(win,initialShow);
     using Clock = std::chrono::steady_clock;
     auto start = Clock::now(), nextRead = start, last = start;
-    Playback machine; // First bind only after polling the offline generation.
+    Playback machine{state}; // First bind only after polling the offline generation.
 #ifdef BE_PROFILE_IDS
     BePerformanceStream performance;
     BeEditorPacer editorPacer;
@@ -1046,7 +1041,7 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
         if (probe && remaining<=1)
             std::cerr<<"SPRITES count="<<count<<" width="<<w<<" height="<<h<<"\n";
 #else
-        float tint = pack.active ? generation.tint : float(w_field(state,"color").i);
+        float tint = pack.active ? generation.tint : float(state.color());
         float offset=0, angle;
         if (machine.key) {
             const auto& row=*scene.table.find(machine.id());
@@ -1061,7 +1056,7 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
 #ifdef BE_PROJECT_GAME
             angle=float(project.phase*(3.141592653589793/180.));
 #else
-            angle=float(fn_m0__windows_angle({WValue::integer(probe ? (remaining ? (121-remaining)*17 : 0) : ms)}).number());
+            angle=state.angle(probe ? (remaining ? (121-remaining)*17 : 0) : ms);
 #endif
         }
         std::memcpy(constants,scene.uniforms,21*sizeof(float));
@@ -1152,9 +1147,9 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
     profile.save(project);
 #endif
     if (probe) {
-        int64_t watched = fn_m0__windows_watch_metric({state, WValue::integer(0)}).i;
-        int64_t reloads = fn_m0__windows_watch_metric({state, WValue::integer(1)}).i;
-        int64_t events = fn_m0__windows_watch_metric({state, WValue::integer(2)}).i;
+        int64_t watched = state.metric(0);
+        int64_t reloads = state.metric(1);
+        int64_t events = state.metric(2);
         std::cerr << "BE4 commits=" << commits << "\nBE3 uploads=" << detail.uploads
                   << "\nBE2 uploads="<<meshUploads<<"\nBE6 watched="<<watched<<" reloads="<<reloads
                   <<" events="<<events<<std::endl;

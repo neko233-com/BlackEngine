@@ -43,6 +43,8 @@ GitHub 正式版在上传前合并两个宿主的产物。Windows 目录来自 `
 pwsh -NoProfile -File ./scripts/verify-desktop-release.ps1 -Version $version -Windows $windowsArtifacts -Mac $macArtifacts -Out ./build/SHA256SUMS.txt
 ```
 
+也可用 `scripts/publish-desktop-release.ps1 -Version $version -Windows $windowsArtifacts -Mac $macArtifacts` 检查完整的上传清单。等各平台验收通过、版本和 CHANGELOG 已提交到公开 `main` 后，加 `-Publish`。它先上传到 GitHub 草稿，逐项核对服务器返回的大小和 SHA-256，再公开发布。上传中断可用同一命令继续；若草稿中有内容不匹配的附件，先检查草稿。
+
 两种格式共用[桌面 Full 暂存](desktop-distribution.md)。核心工具和模板逐项选取，额外的 Windows 创作依赖按 `scripts/windows-authoring.txt` 加入，包括预览、玩家导出和编译输入。保留旧版命令入口、两套私有字体和许可证、PM 与离线页面、UI 预设、2D 着色器和资产库。源目录中的测试、工作区和未列出的模型不随包分发。桌面工具链只供创作端使用。ZIP 逐条回读，MSI 用 WiX 反编译并核对文件摘要、身份和快捷方式。
 
 ## 使用与复验
@@ -50,7 +52,7 @@ pwsh -NoProfile -File ./scripts/verify-desktop-release.ps1 -Version $version -Wi
 - 解压后保留完整目录。入口为 `bootstrap/windows-x64/bin/Editor.exe`，MSI 的 **BlackEngine Studio** 快捷方式无参数直接指向该文件。启动该原生程序无需安装 PowerShell、Git、Wang 或 C 编译器。旧 `studio.ps1` 仍供 PowerShell 7.7+ 用户使用。
 - WiX 5 或 7 只用于构建 MSI，按 `WIX_EXE`、`build/wix5/wix.exe`、PATH、Program Files 顺序解析。安装目标仍为 `%LOCALAPPDATA%\Programs\BlackEngine`，沿用独立的 BlackEngine Tools 升级标识。
 - 作者脚本和玩家导出仍有单独的 PowerShell、平台 SDK、链接器和运行时要求。工程保存在发行目录外。
-- macOS arm64 上的本轮 `-Source` 核对了 398 个输入，默认 ZIP、MSI 和内存 XML 均为 451 个文件。关闭两项的 ZIP 计划为 446 个文件。数量只对应当前源码快照。尚未在 Windows 进行该版本编译、安装、修复、升级、快捷方式启动和卸载。历史 PowerShell 快捷方式的安装结果只适用于旧版。
+- 本轮 `tools/test-windows-release.ps1 -Source` 在 macOS arm64 上核对 1,029 个源码输入。ZIP、MSI 和 WiX 文件表均规划 1,088 个文件。原生 Windows 制包、安装、升级及卸载需在 Windows x64 上验收。
 
 - Windows Installer [按前三段比较版本](https://learn.microsoft.com/en-us/windows/win32/msi/productversion)。本工具的 `X.Y.Z-preview.N` 映射为 `X.Y.(Z×256+N)`，正式版取 N 为 255。X、Y、Z 限 0 到 255，预览号限 0 到 254。发行文件名保留原始版本。
 - 另行验收时，分别从解压目录和安装快捷方式打开可信的临时 2D、3D 项目，检查窗口、字体、模板、素材目录和 PM。安装版另验升级、卸载、旧产品和用户项目保留。记录实测范围，勿将计划和 XML 校验计为安装验收。

@@ -1,4 +1,4 @@
-// BlackEngine - Vulkan WSI: Win32 surface + swapchain acquire/clear/present.
+// BlackEngine Vulkan WSI: Win32 swapchain diagnostics and X11 surface probing.
 //
 // The FFI style follows src/graphics/Vulkan.wang: Ptr.Resolve("vulkan-1.dll",
 // "vkGetInstanceProcAddr") then ptr.call_* with hand-laid-out Vulkan structs.
@@ -29,6 +29,7 @@ let VK_INFINITE: int64 = -1;
 pub class WsiInfo {
     ok: bool;
     error: string;
+    surface_platform: string;
     instance: ptr;
     surface: ptr;
     physical_device: ptr;
@@ -52,6 +53,37 @@ pub class WsiInfo {
     chosen_format: int64;
     chosen_color_space: int64;
     chosen_present_mode: int64;
+
+    pub fn InstanceProc(name: string) -> ptr {
+        if (!self.ok || Ptr.IsNull(self.instance)) { return Ptr.Null(); }
+        let host = os.platform();
+        if (host == "windows" && self.surface_platform == "win32") {
+            return WsiSymbol(Ptr.Resolve("vulkan-1.dll","vkGetInstanceProcAddr"),self.instance,name);
+        }
+        if (host == "linux" && self.surface_platform == "x11") {
+            return WsiSymbol(Ptr.Resolve("libvulkan.so.1","vkGetInstanceProcAddr"),self.instance,name);
+        }
+        return Ptr.Null();
+    }
+
+    fn Close() {
+        if (Ptr.IsNull(self.instance)) { return; }
+        var gipa = Ptr.Null();
+        let host = os.platform();
+        if (host == "windows" && self.surface_platform == "win32") {
+            gipa = Ptr.Resolve("vulkan-1.dll", "vkGetInstanceProcAddr");
+        } else if (host == "linux" && self.surface_platform == "x11") {
+            gipa = Ptr.Resolve("libvulkan.so.1", "vkGetInstanceProcAddr");
+        }
+        if (Ptr.IsNull(gipa)) { return; }
+        DestroySurface(gipa,self.instance,self.surface);
+        DestroyInstance(gipa,self.instance);
+        self.surface = Ptr.Null();
+        self.instance = Ptr.Null();
+        self.physical_device = Ptr.Null();
+        self.ok = false;
+        self.error = "wsi: Vulkan surface was released";
+    }
 }
 
 // Numbers from one acquire -> clear -> copy -> present round trip.
@@ -138,6 +170,7 @@ fn WsiFail(msg: string) -> WsiInfo {
     return new WsiInfo {
         ok: false,
         error: msg,
+        surface_platform: "",
         instance: Ptr.Null(),
         surface: Ptr.Null(),
         physical_device: Ptr.Null(),
@@ -206,77 +239,140 @@ pub fn Linked() -> bool {
 pub fn SurfaceExtensionAvailable() -> bool {
     if (!Linked()) { return false; }
     let gipa = Ptr.Resolve("vulkan-1.dll", "vkGetInstanceProcAddr");
-    if (Ptr.IsNull(gipa)) {
-        return false;
-    }
-    let enum_ext = Ptr.CallPtr(gipa, Ptr.Null(), Ptr.ToCstr("vkEnumerateInstanceExtensionProperties"));
+    return SurfaceExtensionsAvailable(gipa,"VK_KHR_win32_surface");
+}
+
+pub fn X11SurfaceExtensionAvailable() -> bool {
+    if (os.platform() != "linux" || !vk.OffscreenLinked()) { return false; }
+    let gipa = Ptr.Resolve("libvulkan.so.1", "vkGetInstanceProcAddr");
+    return SurfaceExtensionsAvailable(gipa,"VK_KHR_xlib_surface");
+}
+
+fn WsiSymbol(gipa: ptr, instance: ptr, name: string) -> ptr {
+    if (Ptr.IsNull(gipa)) { return Ptr.Null(); }
+    let text = Ptr.ToCstr(name);
+    let address = Ptr.CallPtr(gipa,instance,text);
+    Ptr.Free(text);
+    return address;
+}
+
+fn SurfaceExtensionsAvailable(gipa: ptr, extension: string) -> bool {
+    let enum_ext = WsiSymbol(gipa,Ptr.Null(),"vkEnumerateInstanceExtensionProperties");
     if (Ptr.IsNull(enum_ext)) {
         return false;
     }
     let count = Ptr.Alloc(8);
-    Ptr.StoreI32(count, 0);
-    Ptr.CallI32(enum_ext, Ptr.Null(), count, Ptr.Null());
+    let countResult = Ptr.CallI32(enum_ext, Ptr.Null(), count, Ptr.Null());
     let n = Ptr.LoadI32(count);
-    if (n <= 0) {
+    if (countResult != 0 || n <= 0 || n > 4096) {
+        Ptr.Free(count);
         return false;
     }
     let props = Ptr.Alloc(260 * n);
-    Ptr.CallI32(enum_ext, Ptr.Null(), count, props);
+    let result = Ptr.CallI32(enum_ext, Ptr.Null(), count, props);
+    let actual = Ptr.LoadI32(count);
+    Ptr.Free(count);
     var has_surface = false;
-    var has_win32 = false;
+    var has_platform = false;
     var i: int64 = 0;
-    while (i < n) {
+    while (result == 0 && actual <= n && i < actual) {
         let name = Ptr.ReadCstr(Ptr.Add(props, 260 * i));
         if (name == "VK_KHR_surface") {
             has_surface = true;
         }
-        if (name == "VK_KHR_win32_surface") {
-            has_win32 = true;
+        if (name == extension) {
+            has_platform = true;
         }
         i += 1;
     }
-    return has_surface && has_win32;
+    Ptr.Free(props);
+    return has_surface && has_platform;
 }
 
 fn DestroyInstance(gipa: ptr, inst: ptr) {
     if (Ptr.IsNull(inst)) {
         return;
     }
-    let f = Ptr.CallPtr(gipa, inst, Ptr.ToCstr("vkDestroyInstance"));
+    let f = WsiSymbol(gipa,inst,"vkDestroyInstance");
     if (Ptr.IsNull(f) == false) {
         Ptr.CallVoid(f, inst, Ptr.Null());
     }
 }
 
-fn DeviceVram(phys: ptr, mem_fn: ptr) -> int64 {
-    let mem = Ptr.Alloc(4096);
-    Ptr.CallVoid(mem_fn, phys, mem);
-    return Ptr.LoadI64(Ptr.Add(mem, 264));
+fn DestroySurface(gipa: ptr, inst: ptr, surf: ptr) {
+    if (Ptr.IsNull(surf)) { return; }
+    let destroy = WsiSymbol(gipa,inst,"vkDestroySurfaceKHR");
+    if (!Ptr.IsNull(destroy)) { Ptr.CallVoid(destroy,inst,surf,Ptr.Null()); }
 }
 
 fn HasDeviceExtension(gipa: ptr, inst: ptr, phys: ptr, wanted: string) -> bool {
-    let enum_ext = Ptr.CallPtr(gipa, inst, Ptr.ToCstr("vkEnumerateDeviceExtensionProperties"));
+    let enum_ext = WsiSymbol(gipa,inst,"vkEnumerateDeviceExtensionProperties");
     if (Ptr.IsNull(enum_ext)) {
         return false;
     }
     let count = Ptr.Alloc(8);
-    Ptr.StoreI32(count, 0);
-    Ptr.CallI32(enum_ext, phys, Ptr.Null(), count, Ptr.Null());
+    let countResult = Ptr.CallI32(enum_ext, phys, Ptr.Null(), count, Ptr.Null());
     let n = Ptr.LoadI32(count);
-    if (n <= 0) {
+    if (countResult != 0 || n <= 0 || n > 4096) {
+        Ptr.Free(count);
         return false;
     }
     let props = Ptr.Alloc(260 * n);
-    Ptr.CallI32(enum_ext, phys, Ptr.Null(), count, props);
+    let result = Ptr.CallI32(enum_ext, phys, Ptr.Null(), count, props);
+    let actual = Ptr.LoadI32(count);
+    Ptr.Free(count);
+    var found = false;
     var i: int64 = 0;
-    while (i < n) {
+    while (result == 0 && actual <= n && i < actual && !found) {
         let name = Ptr.ReadCstr(Ptr.Add(props, 260 * i));
         if (name == wanted) {
-            return true;
+            found = true;
         }
         i += 1;
     }
-    return false;
+    Ptr.Free(props);
+    return found;
+}
+
+class SurfaceFamilies {
+    count: int64;
+    graphics: int64;
+    present: int64;
+}
+
+fn QueryFamilies(queue_fn: ptr, support_fn: ptr, phys: ptr, surf: ptr) -> SurfaceFamilies {
+    let choice = new SurfaceFamilies {count:0,graphics:-1,present:-1};
+    let count = Ptr.Alloc(8);
+    Ptr.CallVoid(queue_fn,phys,count,Ptr.Null());
+    let n = Ptr.LoadI32(count);
+    if (n <= 0 || n > 256) { Ptr.Free(count); return choice; }
+    let queue = Ptr.Alloc(24 * n);
+    Ptr.CallVoid(queue_fn,phys,count,queue);
+    let actual = Ptr.LoadI32(count);
+    Ptr.Free(count);
+    let supported = Ptr.Alloc(8);
+    var i: int64 = 0;
+    while (actual <= n && i < actual) {
+        let props = Ptr.Add(queue,24 * i);
+        if (Ptr.LoadI32(Ptr.Add(props,4)) > 0) {
+            let graphics = Bit(Ptr.LoadI32(props),0);
+            Ptr.StoreI32(supported,0);
+            let status = Ptr.CallI32(support_fn,phys,i,surf,supported);
+            let present = status == 0 && Ptr.LoadI32(supported) != 0;
+            if (graphics && choice.graphics < 0) { choice.graphics = i; }
+            if (present && choice.present < 0) { choice.present = i; }
+            if (graphics && present) {
+                choice.graphics = i;
+                choice.present = i;
+                i = actual;
+            }
+        }
+        i += 1;
+    }
+    Ptr.Free(supported);
+    Ptr.Free(queue);
+    if (actual >= 1 && actual <= n) { choice.count = actual; }
+    return choice;
 }
 
 // Create a VkInstance with VK_KHR_surface + VK_KHR_win32_surface, a Win32
@@ -287,14 +383,40 @@ pub fn WsiProbe(hinstance: ptr, hwnd: ptr) -> WsiInfo {
     if (os.platform() != "windows") { return WsiFail("wsi: Vulkan presentation requires Win32"); }
     if (!Linked()) { return WsiFail(vk.VulkanLoaderMissing()); }
     let gipa = Ptr.Resolve("vulkan-1.dll", "vkGetInstanceProcAddr");
-    if (Ptr.IsNull(gipa)) {
-        return WsiFail("graphics: Vulkan loader not Found (vulkan-1.dll). Install current GPU drivers.");
-    }
     if (Ptr.IsNull(hwnd)) {
         return WsiFail("wsi: no window Handle (hwnd is null)");
     }
-    if (!SurfaceExtensionAvailable()) {
-        return WsiFail("wsi: VK_KHR_win32_surface instance extension unavailable");
+    return ProbeSurface(gipa,hinstance,hwnd,0,0,0,false);
+}
+
+// Borrow the caller's live X11 handles. The caller keeps them alive until
+// WsiRelease, then closes the window and connection itself.
+pub fn WsiProbeX11(display: ptr, window: int64, width: int64, height: int64) -> WsiInfo {
+    if (os.platform() != "linux") { return WsiFail("wsi: X11 Vulkan presentation requires Linux"); }
+    if (Ptr.IsNull(display) || window <= 0 || window > 4294967295 ||
+        width <= 0 || height <= 0 || width > 2147483647 || height > 2147483647) {
+        return WsiFail("wsi: X11 Vulkan surface requires a Display, Window and positive pixel extent");
+    }
+    if (!vk.OffscreenLinked()) { return WsiFail("wsi: Linux Vulkan loader libvulkan.so.1 is unavailable"); }
+    let gipa = Ptr.Resolve("libvulkan.so.1", "vkGetInstanceProcAddr");
+    return ProbeSurface(gipa,display,Ptr.Null(),window,width,height,true);
+}
+
+fn ProbeSurface(gipa: ptr, owner: ptr, hwnd: ptr, xwindow: int64, width: int64, height: int64, x11: bool) -> WsiInfo {
+    var extension = "VK_KHR_win32_surface";
+    var creator = "vkCreateWin32SurfaceKHR";
+    var structure: int64 = 1000009000;
+    if (x11) {
+        extension = "VK_KHR_xlib_surface";
+        creator = "vkCreateXlibSurfaceKHR";
+        structure = 1000004000;
+    }
+    if (!SurfaceExtensionsAvailable(gipa,extension)) {
+        return WsiFail("wsi: " + extension + " instance extension unavailable");
+    }
+    let create_inst = WsiSymbol(gipa,Ptr.Null(),"vkCreateInstance");
+    if (Ptr.IsNull(create_inst)) {
+        return WsiFail("wsi: vkCreateInstance unavailable from loader");
     }
 
     // VkApplicationInfo (48 bytes).
@@ -308,8 +430,10 @@ pub fn WsiProbe(hinstance: ptr, hwnd: ptr) -> WsiInfo {
     Ptr.StoreI32(Ptr.Add(app, 44), 0x401000);
 
     let exts = Ptr.Alloc(16);
-    Ptr.StorePtr(exts, Ptr.ToCstr("VK_KHR_surface"));
-    Ptr.StorePtr(Ptr.Add(exts, 8), Ptr.ToCstr("VK_KHR_win32_surface"));
+    let surfaceExt = Ptr.ToCstr("VK_KHR_surface");
+    let platformExt = Ptr.ToCstr(extension);
+    Ptr.StorePtr(exts, surfaceExt);
+    Ptr.StorePtr(Ptr.Add(exts, 8), platformExt);
 
     // VkInstanceCreateInfo (64 bytes).
     let ci = Ptr.Alloc(64);
@@ -322,116 +446,123 @@ pub fn WsiProbe(hinstance: ptr, hwnd: ptr) -> WsiInfo {
     Ptr.StoreI32(Ptr.Add(ci, 48), 2);
     Ptr.StorePtr(Ptr.Add(ci, 56), exts);
 
-    let create_inst = Ptr.CallPtr(gipa, Ptr.Null(), Ptr.ToCstr("vkCreateInstance"));
-    if (Ptr.IsNull(create_inst)) {
-        return WsiFail("wsi: vkCreateInstance unavailable from loader");
-    }
     let inst_slot = Ptr.Alloc(8);
     Ptr.StorePtr(inst_slot, Ptr.Null());
     let hr = Ptr.CallI32(create_inst, ci, Ptr.Null(), inst_slot);
     let inst = Ptr.LoadPtr(inst_slot);
+    Ptr.Free(inst_slot);
+    Ptr.Free(ci);
+    Ptr.Free(exts);
+    Ptr.Free(platformExt);
+    Ptr.Free(surfaceExt);
+    Ptr.Free(app);
     if (hr != 0 || Ptr.IsNull(inst)) {
         return WsiFail("wsi: vkCreateInstance Failed (result=" + VkResultText(hr) + ")");
     }
 
-    // VkWin32SurfaceCreateInfoKHR (40 bytes): sType 1000009000, hinstance@24,
-    // hwnd@32.
-    let create_surface = Ptr.CallPtr(gipa, inst, Ptr.ToCstr("vkCreateWin32SurfaceKHR"));
-    if (Ptr.IsNull(create_surface)) {
+    // Both create infos are 40 bytes on LP64/LLP64. The last member is a
+    // Win32 pointer or an Xlib Window (unsigned long), respectively.
+    let create_surface = WsiSymbol(gipa,inst,creator);
+    let destroy_surface = WsiSymbol(gipa,inst,"vkDestroySurfaceKHR");
+    if (Ptr.IsNull(create_surface) || Ptr.IsNull(destroy_surface)) {
         DestroyInstance(gipa, inst);
-        return WsiFail("wsi: vkCreateWin32SurfaceKHR Unavailable (extension not enabled?)");
+        return WsiFail("wsi: " + creator + " or vkDestroySurfaceKHR unavailable");
     }
     let sci = Ptr.Alloc(40);
-    Ptr.StoreI32(sci, 1000009000);
+    Ptr.StoreI32(sci, structure);
     Ptr.StorePtr(Ptr.Add(sci, 8), Ptr.Null());
     Ptr.StoreI32(Ptr.Add(sci, 16), 0);
-    Ptr.StorePtr(Ptr.Add(sci, 24), hinstance);
-    Ptr.StorePtr(Ptr.Add(sci, 32), hwnd);
+    Ptr.StorePtr(Ptr.Add(sci, 24), owner);
+    if (x11) { Ptr.StoreI64(Ptr.Add(sci, 32), xwindow); }
+    else { Ptr.StorePtr(Ptr.Add(sci, 32), hwnd); }
     let surf_slot = Ptr.Alloc(8);
     Ptr.StorePtr(surf_slot, Ptr.Null());
     let sr = Ptr.CallI32(create_surface, inst, sci, Ptr.Null(), surf_slot);
     let surf = Ptr.LoadPtr(surf_slot);
+    Ptr.Free(surf_slot);
+    Ptr.Free(sci);
     if (sr != 0 || Ptr.IsNull(surf)) {
         DestroyInstance(gipa, inst);
-        return WsiFail("wsi: vkCreateWin32SurfaceKHR Failed (result=" + VkResultText(sr) + ")");
+        return WsiFail("wsi: " + creator + " failed (result=" + VkResultText(sr) + ")");
     }
+    let info = ProbeSurfaceCapabilities(gipa,inst,surf,width,height,x11);
+    if (!info.ok) {
+        Ptr.CallVoid(destroy_surface,inst,surf,Ptr.Null());
+        DestroyInstance(gipa,inst);
+    }
+    return info;
+}
 
-    // Physical device: prefer the first adapter with device-local VRAM, like
-    // vulkan.probe does, so virtual adapters are skipped.
-    let enum_dev = Ptr.CallPtr(gipa, inst, Ptr.ToCstr("vkEnumeratePhysicalDevices"));
+fn ProbeSurfaceCapabilities(gipa: ptr, inst: ptr, surf: ptr, width: int64, height: int64, x11: bool) -> WsiInfo {
+    let enum_dev = WsiSymbol(gipa,inst,"vkEnumeratePhysicalDevices");
+    let props_fn = WsiSymbol(gipa,inst,"vkGetPhysicalDeviceProperties");
+    let queue_fn = WsiSymbol(gipa,inst,"vkGetPhysicalDeviceQueueFamilyProperties");
+    let support_fn = WsiSymbol(gipa,inst,"vkGetPhysicalDeviceSurfaceSupportKHR");
+    let get_caps = WsiSymbol(gipa,inst,"vkGetPhysicalDeviceSurfaceCapabilitiesKHR");
+    let get_fmts = WsiSymbol(gipa,inst,"vkGetPhysicalDeviceSurfaceFormatsKHR");
+    let get_modes = WsiSymbol(gipa,inst,"vkGetPhysicalDeviceSurfacePresentModesKHR");
+    if (Ptr.IsNull(enum_dev) || Ptr.IsNull(props_fn) || Ptr.IsNull(queue_fn) || Ptr.IsNull(support_fn)
+        || Ptr.IsNull(get_caps) || Ptr.IsNull(get_fmts) || Ptr.IsNull(get_modes)) {
+        return WsiFail("wsi: required Vulkan surface query functions unavailable");
+    }
     let count = Ptr.Alloc(8);
-    Ptr.StoreI32(count, 0);
-    Ptr.CallI32(enum_dev, inst, count, Ptr.Null());
+    let countResult = Ptr.CallI32(enum_dev,inst,count,Ptr.Null());
     let dc = Ptr.LoadI32(count);
-    if (dc <= 0) {
-        DestroyInstance(gipa, inst);
+    if (countResult != 0 || dc <= 0 || dc > 256) {
+        Ptr.Free(count);
         return WsiFail("wsi: no Vulkan physical device found");
     }
     let devs = Ptr.Alloc(8 * dc);
-    Ptr.CallI32(enum_dev, inst, count, devs);
-    let props_fn = Ptr.CallPtr(gipa, inst, Ptr.ToCstr("vkGetPhysicalDeviceProperties"));
-    let mem_fn = Ptr.CallPtr(gipa, inst, Ptr.ToCstr("vkGetPhysicalDeviceMemoryProperties"));
+    let deviceResult = Ptr.CallI32(enum_dev,inst,count,devs);
+    let devices = Ptr.LoadI32(count);
+    if (deviceResult != 0 || devices <= 0 || devices > dc) {
+        Ptr.Free(devs);
+        Ptr.Free(count);
+        return WsiFail("wsi: Vulkan device enumeration changed or failed");
+    }
+
     let props = Ptr.Alloc(1024);
-    var phys = Ptr.LoadPtr(devs);
+    var phys = Ptr.Null();
+    var device_name = "";
+    var families = new SurfaceFamilies {count:0,graphics:-1,present:-1};
     var i: int64 = 0;
-    while (i < dc) {
-        let d = Ptr.LoadPtr(Ptr.Add(devs, 8 * i));
-        if (DeviceVram(d, mem_fn) > 0) {
-            phys = d;
+    while (i < devices && Ptr.IsNull(phys)) {
+        let device = Ptr.LoadPtr(Ptr.Add(devs,8 * i));
+        Ptr.CallVoid(props_fn,device,props);
+        // A CPU-only ICD cannot qualify as the presentation GPU.
+        if (Ptr.LoadI32(Ptr.Add(props,16)) != 4 && HasDeviceExtension(gipa,inst,device,"VK_KHR_swapchain")) {
+            let candidate = QueryFamilies(queue_fn,support_fn,device,surf);
+            if (candidate.graphics >= 0 && candidate.present >= 0) {
+                phys = device;
+                device_name = Ptr.ReadCstr(Ptr.Add(props,20));
+                families = candidate;
+            }
         }
         i += 1;
     }
-    Ptr.CallVoid(props_fn, phys, props);
-    let device_name = Ptr.ReadCstr(Ptr.Add(props, 20));
-
-    // Queue families: graphics = first with VK_QUEUE_GRAPHICS_BIT (1).
-    // present = family that reports surface support.
-    let get_qf = Ptr.CallPtr(gipa, inst, Ptr.ToCstr("vkGetPhysicalDeviceQueueFamilyProperties"));
-    Ptr.StoreI32(count, 0);
-    Ptr.CallVoid(get_qf, phys, count, Ptr.Null());
-    let qc = Ptr.LoadI32(count);
-    let qf_props = Ptr.Alloc(24 * qc);
-    Ptr.CallVoid(get_qf, phys, count, qf_props);
-    var graphics_family: int64 = -1;
-    var j: int64 = 0;
-    while (j < qc) {
-        let flags = Ptr.LoadI32(Ptr.Add(qf_props, 24 * j));
-        if (Bit(flags, 0) && graphics_family < 0) {
-            graphics_family = j;
-        }
-        j += 1;
+    Ptr.Free(props);
+    Ptr.Free(devs);
+    if (Ptr.IsNull(phys)) {
+        Ptr.Free(count);
+        return WsiFail("wsi: no Vulkan GPU with graphics, presentation and VK_KHR_swapchain");
     }
-    let support_fn = Ptr.CallPtr(gipa, inst, Ptr.ToCstr("vkGetPhysicalDeviceSurfaceSupportKHR"));
-    let supported = Ptr.Alloc(8);
-    var present_family: int64 = -1;
-    j = 0;
-    while (j < qc) {
-        Ptr.StoreI32(supported, 0);
-        Ptr.CallI32(support_fn, phys, j, surf, supported);
-        if (Ptr.LoadI32(supported) != 0) {
-            present_family = j;
-        }
-        j += 1;
-    }
-    let win32_present_fn = Ptr.CallPtr(gipa, inst, Ptr.ToCstr("vkGetPhysicalDeviceWin32PresentationSupportKHR"));
     var win32_present = false;
-    if (Ptr.IsNull(win32_present_fn) == false) {
-        var probe_family: int64 = 0;
-        if (present_family >= 0) {
-            probe_family = present_family;
+    if (!x11) {
+        let win32_present_fn = WsiSymbol(gipa,inst,"vkGetPhysicalDeviceWin32PresentationSupportKHR");
+        if (!Ptr.IsNull(win32_present_fn)) {
+            win32_present = Ptr.CallI32(win32_present_fn,phys,families.present) != 0;
         }
-        win32_present = Ptr.CallI32(win32_present_fn, phys, probe_family) != 0;
     }
 
     // Surface Capabilities (VkSurfaceCapabilitiesKHR, 52 bytes):
     // minImageCount@0 maxImageCount@4 currentExtent@8 minImageExtent@16
     // maxImageExtent@24 maxImageArrayLayers@32 supportedTransforms@36
     // currentTransform@40 supportedCompositeAlpha@44 supportedUsageFlags@48.
-    let get_caps = Ptr.CallPtr(gipa, inst, Ptr.ToCstr("vkGetPhysicalDeviceSurfaceCapabilitiesKHR"));
     let caps = Ptr.Alloc(64);
     let cr = Ptr.CallI32(get_caps, phys, surf, caps);
     if (cr != 0) {
-        DestroyInstance(gipa, inst);
+        Ptr.Free(caps);
+        Ptr.Free(count);
         return WsiFail("wsi: vkGetPhysicalDeviceSurfaceCapabilitiesKHR Failed (result=" + VkResultText(cr) + ")");
     }
     let min_images = Ptr.LoadI32(caps);
@@ -439,29 +570,41 @@ pub fn WsiProbe(hinstance: ptr, hwnd: ptr) -> WsiInfo {
     var extent_w = Ptr.LoadI32(Ptr.Add(caps, 8));
     var extent_h = Ptr.LoadI32(Ptr.Add(caps, 12));
     if (extent_w < 0 || extent_w == 4294967295 || extent_h < 0 || extent_h == 4294967295) {
-        extent_w = Ptr.LoadI32(Ptr.Add(caps, 16));
-        extent_h = Ptr.LoadI32(Ptr.Add(caps, 20));
+        extent_w = SurfaceExtent(width,Ptr.LoadI32(Ptr.Add(caps,16)),Ptr.LoadI32(Ptr.Add(caps,24)));
+        extent_h = SurfaceExtent(height,Ptr.LoadI32(Ptr.Add(caps,20)),Ptr.LoadI32(Ptr.Add(caps,28)));
     }
     let transform = Ptr.LoadI32(Ptr.Add(caps, 40));
     let composite = Ptr.LoadI32(Ptr.Add(caps, 44));
     let usage = Ptr.LoadI32(Ptr.Add(caps, 48));
+    Ptr.Free(caps);
+    if (extent_w <= 0 || extent_h <= 0) {
+        Ptr.Free(count);
+        return WsiFail("wsi: Vulkan surface has no drawable pixel extent");
+    }
 
     // Formats.
-    let get_fmts = Ptr.CallPtr(gipa, inst, Ptr.ToCstr("vkGetPhysicalDeviceSurfaceFormatsKHR"));
     Ptr.StoreI32(count, 0);
-    Ptr.CallI32(get_fmts, phys, surf, count, Ptr.Null());
-    let fc = Ptr.LoadI32(count);
+    let fmtResult = Ptr.CallI32(get_fmts, phys, surf, count, Ptr.Null());
+    var fc = Ptr.LoadI32(count);
     var first_format: int64 = 0;
     var first_color: int64 = 0;
     var chosen_format: int64 = 0;
     var chosen_color: int64 = 0;
-    if (fc > 0) {
+    if (fmtResult == 0 && fc > 0 && fc <= 4096) {
         let fmts = Ptr.Alloc(8 * fc);
-        Ptr.CallI32(get_fmts, phys, surf, count, fmts);
+        let listed = Ptr.CallI32(get_fmts, phys, surf, count, fmts);
+        let actual = Ptr.LoadI32(count);
+        if (listed != 0 || actual <= 0 || actual > fc) {
+            Ptr.Free(fmts);
+            Ptr.Free(count);
+            return WsiFail("wsi: Vulkan surface format list changed or failed");
+        }
+        fc = actual;
         first_format = Ptr.LoadI32(fmts);
         first_color = Ptr.LoadI32(Ptr.Add(fmts, 4));
         chosen_format = first_format;
         chosen_color = first_color;
+        if (fc == 1 && first_format == 0) { chosen_format = VK_FORMAT_B8G8R8A8_UNORM; }
         var k: int64 = 0;
         while (k < fc) {
             let f = Ptr.LoadI32(Ptr.Add(fmts, 8 * k));
@@ -471,18 +614,28 @@ pub fn WsiProbe(hinstance: ptr, hwnd: ptr) -> WsiInfo {
             }
             k += 1;
         }
+        Ptr.Free(fmts);
+    } else {
+        Ptr.Free(count);
+        return WsiFail("wsi: Vulkan surface has no formats");
     }
 
     // Present modes.
-    let get_modes = Ptr.CallPtr(gipa, inst, Ptr.ToCstr("vkGetPhysicalDeviceSurfacePresentModesKHR"));
     Ptr.StoreI32(count, 0);
-    Ptr.CallI32(get_modes, phys, surf, count, Ptr.Null());
-    let mc = Ptr.LoadI32(count);
+    let modeResult = Ptr.CallI32(get_modes, phys, surf, count, Ptr.Null());
+    var mc = Ptr.LoadI32(count);
     var first_mode: int64 = 0;
     var chosen_mode: int64 = 0;
-    if (mc > 0) {
+    if (modeResult == 0 && mc > 0 && mc <= 4096) {
         let modes = Ptr.Alloc(4 * mc);
-        Ptr.CallI32(get_modes, phys, surf, count, modes);
+        let listed = Ptr.CallI32(get_modes, phys, surf, count, modes);
+        let actual = Ptr.LoadI32(count);
+        if (listed != 0 || actual <= 0 || actual > mc) {
+            Ptr.Free(modes);
+            Ptr.Free(count);
+            return WsiFail("wsi: Vulkan present mode list changed or failed");
+        }
+        mc = actual;
         first_mode = Ptr.LoadI32(modes);
         chosen_mode = first_mode;
         var has_mailbox = false;
@@ -504,18 +657,26 @@ pub fn WsiProbe(hinstance: ptr, hwnd: ptr) -> WsiInfo {
         if (has_mailbox) {
             chosen_mode = 1;
         }
+        Ptr.Free(modes);
+    } else {
+        Ptr.Free(count);
+        return WsiFail("wsi: Vulkan surface has no present modes");
     }
+    Ptr.Free(count);
+    var platform = "win32";
+    if (x11) { platform = "x11"; }
 
     return new WsiInfo {
         ok: true,
         error: "",
+        surface_platform: platform,
         instance: inst,
         surface: surf,
         physical_device: phys,
         device_name: device_name,
-        queue_families: qc,
-        graphics_family: graphics_family,
-        present_family: present_family,
+        queue_families: families.count,
+        graphics_family: families.graphics,
+        present_family: families.present,
         win32_present_support: win32_present,
         min_image_count: min_images,
         max_image_count: max_images,
@@ -535,22 +696,16 @@ pub fn WsiProbe(hinstance: ptr, hwnd: ptr) -> WsiInfo {
     };
 }
 
+fn SurfaceExtent(requested: int64, minimum: int64, maximum: int64) -> int64 {
+    if (minimum < 0 || maximum < minimum) { return 0; }
+    if (requested < minimum) { return minimum; }
+    if (requested > maximum) { return maximum; }
+    return requested;
+}
+
 // Destroy the surface and instance owned by a successful probe.
 pub fn WsiRelease(info: WsiInfo) {
-    if (Ptr.IsNull(info.instance)) {
-        return;
-    }
-    let gipa = Ptr.Resolve("vulkan-1.dll", "vkGetInstanceProcAddr");
-    if (Ptr.IsNull(gipa)) {
-        return;
-    }
-    if (Ptr.IsNull(info.surface) == false) {
-        let destroy_surface = Ptr.CallPtr(gipa, info.instance, Ptr.ToCstr("vkDestroySurfaceKHR"));
-        if (Ptr.IsNull(destroy_surface) == false) {
-            Ptr.CallVoid(destroy_surface, info.instance, info.surface, Ptr.Null());
-        }
-    }
-    DestroyInstance(gipa, info.instance);
+    info.Close();
 }
 
 fn PickComposite(sc: int64) -> int64 {
@@ -636,6 +791,9 @@ fn F32Bits(v: float64) -> int64 {
 pub fn FrameRoundtrip(info: WsiInfo) -> FrameInfo {
     if (!info.ok) {
         return FrameFail("wsi: probe failed: " + info.error);
+    }
+    if (info.surface_platform != "win32" || os.platform() != "windows") {
+        return FrameFail("wsi: Vulkan swapchain frame roundtrip requires Win32");
     }
     if (info.graphics_family < 0) {
         return FrameFail("wsi: no graphics queue family");
@@ -1143,6 +1301,9 @@ fn InsideTriangle(px: float64, py: float64, w: int64, h: int64) -> bool {
 pub fn FrameDraw(info: WsiInfo) -> FrameInfo {
     if (!info.ok) {
         return FrameFail("wsi: probe failed: " + info.error);
+    }
+    if (info.surface_platform != "win32" || os.platform() != "windows") {
+        return FrameFail("wsi: Vulkan triangle presentation requires Win32");
     }
     if (info.graphics_family < 0) {
         return FrameFail("wsi: no graphics queue family");
@@ -1706,13 +1867,15 @@ pub fn Describe(info: WsiInfo) -> string {
     if (!info.ok) {
         return info.error;
     }
+    var platform = " win32_present=" + ToString(info.win32_present_support);
+    if (info.surface_platform == "x11") { platform = " surface=x11"; }
     return "wsi: " + info.device_name
         + " formats=" + IntText(info.format_count)
         + " modes=" + IntText(info.present_mode_count)
         + " extent=" + IntText(info.extent_w) + "x" + IntText(info.extent_h)
         + " images=" + IntText(info.min_image_count) + ".." + IntText(info.max_image_count)
         + " present_family=" + IntText(info.present_family)
-        + " win32_present=" + ToString(info.win32_present_support);
+        + platform;
 }
 
 // One-line frame summary for logs.

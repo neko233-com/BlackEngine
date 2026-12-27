@@ -1,0 +1,160 @@
+#requires -Version 7.7
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory)][string]$Entry,
+    [Parameter(Mandatory)][string]$OutDir,
+    [Parameter(Mandatory)][string]$BaseScene,
+    [Parameter(Mandatory)][string]$Project,
+    [Parameter(Mandatory)][string]$ModuleDirectory,
+    [Parameter(Mandatory)][System.Collections.IDictionary]$Identity,
+    [ValidateRange(240,8192)][int]$Width=1920,
+    [ValidateRange(240,8192)][int]$Height=1080,
+    [switch]$Game,
+    [int[]]$KeyboardMap
+)
+$ErrorActionPreference='Stop'
+Set-StrictMode -Version Latest
+$root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
+if(!$IsMacOS -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne [Runtime.InteropServices.Architecture]::Arm64 -or
+   [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne [Runtime.InteropServices.Architecture]::Arm64){
+    throw 'macOS Metal Player packaging requires a native Apple Silicon arm64 host.'
+}
+if(!$Game){throw 'macOS Metal Player packaging requires a gameplay project.'}
+. "$root/tools/player-boundary.ps1"
+. "$root/tools/wang.ps1"
+. "$PSScriptRoot/metal-host-lock.ps1"
+$wang=Get-Wang
+$compilerHash=(Get-FileHash -LiteralPath $wang -Algorithm SHA256).Hash.ToLowerInvariant()
+$appIdentity=& "$root/tools/player-identity.ps1" -Identity $Identity
+$projectRoot=(Get-Item -LiteralPath $Project -Force)
+if(!$projectRoot.PSIsContainer -or $projectRoot.LinkType){throw 'Expected an unlinked macOS gameplay project directory'}
+$projectMeta=Get-Content -LiteralPath "$($projectRoot.FullName)/blackengine.project.json" -Raw | ConvertFrom-Json -AsHashtable -DateKind String
+if($projectMeta.format -cne 'blackengine.project/1' -or $projectMeta.template -cne 'demo3d' -or
+   $projectMeta.gameplay -cnotin 'src/gameplay.wang','src/GamePlay.wang'){
+    throw 'macOS Metal Player currently requires a Demo3D Wang gameplay project.'
+}
+if([IO.File]::Exists("$($projectRoot.FullName)/src/Duo.wang")){throw 'macOS Metal Player does not support the Duo game entry.'}
+$particles=& "$root/tools/read-particle-settings.ps1" -Project $projectRoot.FullName
+$post=& "$root/tools/read-post-settings.ps1" -Project $projectRoot.FullName
+if(($particles -and $particles.enabled) -or ($post -and $post.enabled)){
+    throw 'macOS Metal Player does not yet support project particles or post processing.'
+}
+$entryFile=Get-Item -LiteralPath $Entry -Force
+if($entryFile.PSIsContainer -or $entryFile.LinkType -or $entryFile.Name -cne 'MacMetalPlayer.wang' -or
+   $entryFile.Directory.Name -cne 'src'){
+    throw 'Expected a staged src/MacMetalPlayer.wang entry.'
+}
+Assert-BePlayerInput $BaseScene
+$moduleSet=Read-BePlayerModules $ModuleDirectory 'macos' $appIdentity.applicationId $appIdentity.version $appIdentity.build
+if(!$moduleSet.Manifest.wbcComplete){throw "macOS requires complete native-interpreter gameplay WBC: $($moduleSet.Manifest.blocked)"}
+
+# Resolve only the checked-out package selected by editor/wang.lock. The
+# renderer is part of that dependency and must not come from a dirty sibling.
+$guiHost=Resolve-BeMacMetalHost -Editor "$root/editor"
+$guiFile=Get-Item -LiteralPath $guiHost.Path -Force
+
+# The dylib is accepted only from the offline exact-tag/compiler/hash receipt.
+$embed=& "$PSScriptRoot/build-embed.ps1" -Action Ensure | ConvertFrom-Json -AsHashtable -DateKind String
+if(!$embed.installed -or !$embed.compiler -or $embed.compiler.path -cne [IO.Path]::GetFullPath($wang) -or
+   $embed.compiler.sha256 -cne $compilerHash -or $embed.abiVersion -ne 2 -or !$embed.macosRuntime.valid){
+    throw 'macOS Player requires the verified wang-embed Release 1.0.0 macOS arm64 dylib built by the selected Get-Wang compiler.'
+}
+$runtime=Get-Item -LiteralPath $embed.macosRuntime.path -Force
+if($runtime.PSIsContainer -or $runtime.LinkType -or ($runtime.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+   $runtime.Length -ne $embed.macosRuntime.bytes -or
+   (Get-FileHash -LiteralPath $runtime.FullName -Algorithm SHA256).Hash.ToLowerInvariant() -cne $embed.macosRuntime.sha256){
+    throw 'Pinned macOS Embed runtime changed after receipt verification.'
+}
+$runtimeArch=& xcrun lipo -archs $runtime.FullName
+if($LASTEXITCODE -ne 0 -or $runtimeArch.Trim() -cne 'arm64'){throw "Expected an arm64-only Wang Embed dylib, got: $runtimeArch"}
+
+$destination=[IO.Path]::GetFullPath($OutDir,(Get-Location).Path)
+$parent=[IO.Path]::GetDirectoryName($destination)
+[void][IO.Directory]::CreateDirectory($parent)
+$existing=Get-Item -LiteralPath $destination -Force -ErrorAction SilentlyContinue
+if($existing -and (!$existing.PSIsContainer -or $existing.LinkType -or [IO.Directory]::EnumerateFileSystemEntries($destination).GetEnumerator().MoveNext())){
+    throw 'macOS Player requires a new or empty, unlinked output directory.'
+}
+$temp=[IO.Directory]::CreateDirectory((Join-Path $parent ('.be-macos-player-'+[guid]::NewGuid().ToString('N')))).FullName
+try{
+    $stageRoot=$entryFile.Directory.Parent.FullName
+    $stagedGui=Join-Path $entryFile.Directory.FullName 'metal_host.wang'
+    if([IO.File]::Exists($stagedGui)){throw 'Staged Metal host already exists; refusing to replace Player input.'}
+    [IO.File]::Copy($guiFile.FullName,$stagedGui)
+    if((Get-FileHash -LiteralPath $stagedGui -Algorithm SHA256).Hash.ToLowerInvariant() -cne
+       (Get-FileHash -LiteralPath $guiFile.FullName -Algorithm SHA256).Hash.ToLowerInvariant()){
+        throw 'Locked Metal host changed while staging.'
+    }
+
+    $app=Join-Path $temp 'BlackEngine.app'
+    $contents=[IO.Directory]::CreateDirectory((Join-Path $app 'Contents')).FullName
+    $macos=[IO.Directory]::CreateDirectory((Join-Path $contents 'MacOS')).FullName
+    $resources=[IO.Directory]::CreateDirectory((Join-Path $contents 'Resources')).FullName
+    $frameworks=[IO.Directory]::CreateDirectory((Join-Path $contents 'Frameworks')).FullName
+    $buildOut=Join-Path $temp 'native-build'
+    $built=Invoke-BeBuildBin -Wang $wang -Root $stageRoot -Entry $entryFile.FullName -OutDir $buildOut `
+        -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 900 -SlotWaitSeconds 30 -RequireOwnership
+    if((Get-FileHash -LiteralPath $wang -Algorithm SHA256).Hash.ToLowerInvariant() -cne $compilerHash){
+        throw 'Wang Release compiler changed while building the macOS Player.'
+    }
+    $binary=Join-Path $macos 'BlackEngine'
+    [IO.File]::Copy($built.Exe,$binary)
+    $binaryArch=& xcrun lipo -archs $binary
+    if($LASTEXITCODE -ne 0 -or $binaryArch.Trim() -cne 'arm64'){
+        throw "Expected an arm64-only macOS Metal Player, got: $binaryArch"
+    }
+
+    foreach($leaf in 'gameplay.wanglib','gameplay.pack.json','modules.json'){
+        $bytes=$moduleSet.Files[$leaf]
+        [IO.File]::WriteAllBytes((Join-Path $resources $leaf),$bytes)
+    }
+    [IO.File]::Copy((Get-Item -LiteralPath $BaseScene).FullName,(Join-Path $resources 'default.bemesh'))
+    [IO.File]::Copy($runtime.FullName,(Join-Path $frameworks 'libwang_embed.dylib'))
+    $keys=& "$root/tools/keyboard-map.ps1" -Map $KeyboardMap
+    $receipt=[ordered]@{
+        format='be.macos-metal-player/1';applicationId=$appIdentity.applicationId;title=$appIdentity.title
+        version=$appIdentity.version;build=$appIdentity.build;platform='macos';architecture='arm64';renderer='Metal'
+        frameWidth=$Width;frameHeight=$Height;wangCompiler=[ordered]@{path=[IO.Path]::GetFullPath($wang);sha256=$compilerHash}
+        gui=[ordered]@{tag=$guiHost.Tag;commit=$guiHost.Commit;metalHostSha256=$guiHost.Sha256}
+        embed=[ordered]@{wangVersion='1.0.0';tag='v1.0.0';abi=2;sha256=$embed.macosRuntime.sha256}
+        sceneSha256=(Get-FileHash -LiteralPath $BaseScene -Algorithm SHA256).Hash.ToLowerInvariant()
+        gameplaySha256=(Get-BeSha256File (Join-Path $ModuleDirectory 'gameplay.wanglib'));keyboard=$keys
+    }
+    [IO.File]::WriteAllText((Join-Path $resources 'player.json'),($receipt|ConvertTo-Json -Depth 6 -Compress),[Text.UTF8Encoding]::new($false))
+    $display=[Security.SecurityElement]::Escape([string]$appIdentity.title)
+    $identifier=[Security.SecurityElement]::Escape([string]$appIdentity.applicationId)
+    $version=[Security.SecurityElement]::Escape([string]$appIdentity.version)
+    $plist=@"
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CFBundleDevelopmentRegion</key><string>en</string>
+  <key>CFBundleExecutable</key><string>BlackEngine</string>
+  <key>CFBundleIdentifier</key><string>$identifier</string>
+  <key>CFBundleInfoDictionaryVersion</key><string>6.0</string>
+  <key>CFBundleName</key><string>BlackEngine</string>
+  <key>CFBundleDisplayName</key><string>$display</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>$version</string>
+  <key>CFBundleVersion</key><string>$($appIdentity.build)</string>
+  <key>LSMinimumSystemVersion</key><string>11.0</string>
+  <key>NSHighResolutionCapable</key><true/>
+</dict></plist>
+"@
+    [IO.File]::WriteAllText((Join-Path $contents 'Info.plist'),$plist,[Text.UTF8Encoding]::new($false))
+    $null=& plutil -lint (Join-Path $contents 'Info.plist')
+    if($LASTEXITCODE -ne 0){throw 'macOS Info.plist validation failed.'}
+    $zip=Join-Path $temp 'BlackEngine-macos-arm64.zip'
+    & ditto -c -k --sequesterRsrc --keepParent $app $zip
+    if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $zip -PathType Leaf)){throw 'Could not create the macOS arm64 app ZIP.'}
+    $sum=(Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText((Join-Path $temp 'BlackEngine-macos-arm64.zip.sha256'),"$sum  BlackEngine-macos-arm64.zip`n",[Text.UTF8Encoding]::new($false))
+    if((Get-Item -LiteralPath $binary).Length -lt 1000000){throw 'macOS Player executable is unexpectedly small.'}
+    if([IO.Directory]::Exists($destination)){[IO.Directory]::Delete($destination,$false)}
+    [IO.Directory]::Move($temp,$destination)
+    "App=$destination/BlackEngine.app"
+    "Zip=$destination/BlackEngine-macos-arm64.zip"
+    "SHA256=$sum"
+}finally{
+    if([IO.Directory]::Exists($temp)){Remove-Item -LiteralPath $temp -Force -Recurse}
+}

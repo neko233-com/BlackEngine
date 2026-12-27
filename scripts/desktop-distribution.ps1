@@ -138,7 +138,9 @@ function Get-BeDesktopPlan {
     $inputs=@(Get-BeDesktopInputs $root) + @(Get-BeAiAuthoringInputs $root)
     if ($Profile -eq 'Full') {
         $inputs+=@('packages/video/wang.toml','packages/video/README.md','packages/video/src/Video.wang',
-            'packages/video/src/ApplePlayer.wang','src/platform/Cursor.wang','docs/agent-cli.md')
+            'packages/video/src/ApplePlayer.wang','src/platform/Cursor.wang','docs/agent-cli.md',
+            'tools/diagram.ps1','src/tools/DiagramCli.wang','src/editor/DiagramDesign.wang',
+            'tools/build-profile.ps1','src/tools/BuildProfiles.wang')
         if ($Target -cne 'windows-x64') {
             $inputs+=@('src/core/Deflate.wang','src/core/Image.wang','src/core/Png.wang','src/core/PngDecode.wang',
                 'src/core/PngPalette.wang','src/core/WebP.wang','src/core/Gif.wang','src/core/RasterDecode.wang',
@@ -149,7 +151,10 @@ function Get-BeDesktopPlan {
         $apps['package-inspect']='src/tools/PackageInspect.wang'
         $apps['module-pack']='src/tools/ModulePack.wang'
         $inputs+=@('tools/build-wanglib.ps1','tools/package-graph.ps1','tools/stage-game.ps1',
-            'tools/stage-damage-prefab.ps1','tools/stage-framework.ps1')
+            'tools/stage-damage-prefab.ps1','tools/stage-framework.ps1','tools/platform-modules.ps1')
+        foreach ($platform in 'android','ios','web') {
+            $inputs+=@("platforms/$platform/module.json","platforms/$platform/SKILL.md")
+        }
         $apps.reef='examples/TidalGarden/src/main.wang'
         $apps.dungeon='packages/BlackEngine-Dungeon2D/demo/main.wang'
     }

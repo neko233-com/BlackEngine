@@ -14,6 +14,9 @@ try{
         $plan.wangTag -cne 'v1.0.0' -or $plan.targets.Count -ne $triples.Count){throw 'Invalid Apple embed plan header'}
     if($plan.links.iosSourceExport.environment -cne 'BE_WANG_EMBED_LIB' -or
         $plan.links.iosDevice.argument -cne '-EmbedLib'){throw 'Wrong iOS embed linker selection contract'}
+    if($plan.links.macosArm64.runtime -cne $plan.macosRuntime -or
+        $plan.links.macosArm64.bundlePath -cne 'Contents/Frameworks/libwang_embed.dylib' -or
+        $plan.links.macosArm64.loader -cne 'bundle-local only'){throw 'Wrong bundled macOS Embed runtime contract'}
     foreach($entry in 'build-sim.ps1','build-ipa.ps1'){
         $source=Get-Content -LiteralPath (Join-Path (Join-Path $root 'tools/ios') $entry) -Raw
         if(!$source.Contains("Join-Path `$PSScriptRoot 'embed-lock.ps1'") -or $source.Contains("Join-Path `$work 'embed-lock.ps1'")){
@@ -39,6 +42,8 @@ try{
         [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($path))
         [IO.File]::WriteAllBytes($path,[Text.Encoding]::ASCII.GetBytes("archive:$triple"))
     }
+    $runtimePath=Join-Path $targetRoot 'aarch64-apple-darwin/release/libwang_embed.dylib'
+    [IO.File]::WriteAllBytes($runtimePath,[Text.Encoding]::ASCII.GetBytes('dylib:macos'))
     $withoutManifest=& $tool -Action Status -TargetRoot $targetRoot | ConvertFrom-Json -AsHashtable
     if($withoutManifest.installed -ne $false -or !$withoutManifest.manifestRequired){throw 'Libraries without a release manifest were trusted'}
     $wangRoot=Join-Path (Split-Path $root) 'wang'
@@ -52,6 +57,8 @@ try{
     $abiHeader=Join-Path $root 'tools/ios/WangEmbed.h'
     $manifest=[ordered]@{format='be.apple-embed-release/1';wangVersion='1.0.0';wangTag='v1.0.0';tagCommit=$tagCommit
         abiVersion=2;headerSha256=(Get-FileHash $abiHeader -Algorithm SHA256).Hash.ToLowerInvariant()
+        macosRuntime=[ordered]@{path='aarch64-apple-darwin/release/libwang_embed.dylib';bytes=(Get-Item $runtimePath).Length
+            sha256=(Get-FileHash $runtimePath -Algorithm SHA256).Hash.ToLowerInvariant()}
         compiler=[ordered]@{path=$wang;version='1.0.0';sha256=(Get-FileHash $wang -Algorithm SHA256).Hash.ToLowerInvariant()};targets=$libRows}
     [IO.File]::WriteAllText((Join-Path $targetRoot 'be-embed-release.json'),($manifest|ConvertTo-Json -Depth 6 -Compress),[Text.UTF8Encoding]::new($false))
     $complete=& $tool -Action Status -TargetRoot $targetRoot | ConvertFrom-Json -AsHashtable

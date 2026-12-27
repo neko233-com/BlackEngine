@@ -1,8 +1,8 @@
 # Android Player
 
-`tools/player.ps1 android -Project <项目>` 使用原生 Android Activity、OpenGL ES 3 和 Wang Embed。APK 内置 Wang WBC 与 `arm64-v8a`、`x86_64` 两套 JNI 库。Vulkan Player 仍待接入。
+`tools/player.ps1 android -Project <项目>` 默认使用原生 Android Activity、OpenGL ES 3 和 Wang Embed。APK 内置 Wang WBC 与 `arm64-v8a`、`x86_64` 两套 JNI 库。
 
-Wang Embed 的粒子入口仍待接入。项目启用粒子时，APK 和 AAB 导出会明确报错。
+项目启用粒子时，构建把引擎的 Wang 粒子入口放入 WBC。打包会核对暂存 WBC 的粒子入口和工程设置。
 
 ```powershell
 pwsh -NoProfile -File ./tools/player.ps1 android -Project ./MyGame -OutDir ./build/android/MyGame
@@ -43,3 +43,5 @@ pwsh -NoProfile -File ./tools/be.ps1 android ensure
 普通 Android Player 执行随包 WBC。复验请使用一次性 applicationId 工程。验收命令为 `tools/android/test-native-package.ps1 -Apk <文件> -Package <applicationId>` 及上文的 `-VerifyInstall`。
 
 本次在 Apple Silicon 的 BlueStacks Air（Android 16）安装 Demo3D。日志确认 WBC 会话和 OpenGL ES 3.2，完成 120 帧，实测绘制区域为 670×1112。Demo2D 的 WBC 在同版 Wang Embed 的无窗口探针中返回 68 项帧数据和 117 个精灵。APK 已核对两套 ABI、16 KiB ELF 对齐和签名。Windows 模拟器、AAB 分包安装和实体设备另验。
+
+启用粒子的 Demo2D APK 也在同一环境跑过 120 帧。无窗口探针另验证了 48 个粒子的初始化、推进、绘制批次和状态摘要。

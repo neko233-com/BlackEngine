@@ -1,0 +1,306 @@
+import "../../src/graphics/DesktopGL.wang" as loader;
+import "../../src/graphics/Swapchain.wang" as wsi;
+import "../../src/graphics/VulkanX11Present.wang" as present;
+import "../../src/graphics/VulkanX11Mesh.wang" as mesh;
+import "../../src/graphics/VulkanPlayerScene.wang" as model;
+import "../../src/platform/EmbeddedGame.wang" as gameplay;
+import fs;
+import os;
+@Version("1")
+
+fn X11(name: string) -> ptr { return Ptr.Resolve("libX11.so.6",name); }
+
+fn JoinKeys(a: int64,b: int64) -> int64 {
+    var bit: int64 = 1;
+    var result: int64 = 0;
+    while (bit <= 128) {
+        if ((a / bit) % 2 == 1 || (b / bit) % 2 == 1) { result += bit; }
+        bit *= 2;
+    }
+    return result;
+}
+
+fn KeySlot(key: int64) -> int32 {
+    var k = key;
+    if (k >= 65 && k <= 90) { k += 32; }
+    if (k == 114) { return 50; }
+    if (k >= 97 && k <= 122) {
+        if (k > 114) { return (k - 98) as int32; }
+        return (k - 97) as int32;
+    }
+    if (k >= 48 && k <= 57) { return (k - 23) as int32; }
+    if (k >= 65456 && k <= 65465) { return (k - 65421) as int32; }
+    if (k == 65361) { return 45; }
+    if (k == 65363) { return 46; }
+    if (k == 65362) { return 47; }
+    if (k == 65364) { return 48; }
+    if (k == 32) { return 49; }
+    return -1;
+}
+
+class Window {
+    error: string;
+    display: ptr;
+    handle: int64;
+    protocols: int64;
+    closeAtom: int64;
+    event: ptr;
+    running: bool;
+    focused: bool;
+    resize: bool;
+    width: int64;
+    height: int64;
+    taps: int64;
+    pressed: List<bool>;
+
+    fn Atom(name: string) -> int64 {
+        let text = Ptr.ToCstr(name);
+        let atom = Ptr.CallI64(X11("XInternAtom"),self.display,text,0);
+        Ptr.Free(text);
+        return atom;
+    }
+
+    fn Open(title: string,width: int64,height: int64) -> bool {
+        if (!wsi.X11SurfaceExtensionAvailable() || !loader.Available("libX11.so.6","XOpenDisplay")) {
+            self.error = "The Linux Vulkan Player requires libX11, libvulkan.so.1 and VK_KHR_xlib_surface";
+            return false;
+        }
+        if (Ptr.CallI32(X11("XInitThreads")) == 0) { self.error = "X11 thread initialization failed"; return false; }
+        self.display = Ptr.CallPtr(X11("XOpenDisplay"),Ptr.Null());
+        if (Ptr.IsNull(self.display)) { self.error = "No X11 or XWayland display connection"; return false; }
+        let root = Ptr.CallI64(X11("XDefaultRootWindow"),self.display);
+        self.handle = Ptr.CallI64(X11("XCreateSimpleWindow"),self.display,root,0,0,width,height,0,0,0);
+        if (self.handle == 0) { self.error = "Cannot create the X11 player window"; return false; }
+        self.event = Ptr.Alloc(192);
+        self.protocols = self.Atom("WM_PROTOCOLS");
+        self.closeAtom = self.Atom("WM_DELETE_WINDOW");
+        Ptr.StoreI64(self.event,self.closeAtom);
+        if (self.protocols == 0 || self.closeAtom == 0 || Ptr.CallI32(X11("XSetWMProtocols"),self.display,self.handle,self.event,1) == 0) {
+            self.error = "Cannot register X11 window close protocol";
+            return false;
+        }
+        Ptr.CallI32(X11("XSelectInput"),self.display,self.handle,2228227); // keys, structure, focus
+        let label = Ptr.ToCstr(title);
+        Ptr.CallI32(X11("XStoreName"),self.display,self.handle,label);
+        let name = self.Atom("_NET_WM_NAME");
+        let utf8 = self.Atom("UTF8_STRING");
+        Ptr.CallI32(X11("XChangeProperty"),self.display,self.handle,name,utf8,8,0,label,title.Len());
+        Ptr.Free(label);
+        Ptr.CallI32(X11("XMapWindow"),self.display,self.handle);
+        Ptr.CallI32(X11("XSync"),self.display,0);
+        self.width = width;
+        self.height = height;
+        self.running = true;
+        self.focused = true;
+        return true;
+    }
+
+    fn ClearKeys() {
+        var i: int32 = 0;
+        while (i < self.pressed.Len()) { self.pressed.Set(i,false); i += 1; }
+        self.taps = 0;
+    }
+
+    fn Poll(keyboard: List<int64>) {
+        let pending = X11("XPending");
+        let next = X11("XNextEvent");
+        let keysym = X11("XLookupKeysym");
+        var count = 0;
+        while (self.running && count < 128 && Ptr.CallI32(pending,self.display) > 0) {
+            Ptr.CallI32(next,self.display,self.event);
+            let kind = Ptr.LoadI32(self.event);
+            if (kind == 2 || kind == 3) {
+                let key = Ptr.CallI64(keysym,self.event,0);
+                if (kind == 2 && key == 65307) { self.running = false; }
+                var slot = KeySlot(key);
+                if (slot < 0) { slot = KeySlot(Ptr.CallI64(keysym,self.event,1)); }
+                if (slot >= 0 && self.focused) {
+                    if (kind == 2 && !self.pressed.Get(slot)) {
+                        var mask: int64 = 128;
+                        if (slot < 50) { mask = keyboard.Get(slot); }
+                        self.taps = JoinKeys(self.taps,mask);
+                    }
+                    self.pressed.Set(slot,kind == 2);
+                }
+            } else if (kind == 9) { self.focused = true; }
+            else if (kind == 10) { self.focused = false; self.ClearKeys(); }
+            else if (kind == 17) { self.running = false; self.handle = 0; }
+            else if (kind == 22) {
+                let width = Ptr.LoadI32(Ptr.Add(self.event,56));
+                let height = Ptr.LoadI32(Ptr.Add(self.event,60));
+                if (width > 0 && height > 0 && (width != self.width || height != self.height)) {
+                    self.width = width;
+                    self.height = height;
+                    self.resize = true;
+                }
+            } else if (kind == 33 && Ptr.LoadI32(Ptr.Add(self.event,48)) == 32 &&
+                Ptr.LoadI64(Ptr.Add(self.event,40)) == self.protocols && Ptr.LoadI64(Ptr.Add(self.event,56)) == self.closeAtom) {
+                self.running = false;
+            }
+            count += 1;
+        }
+    }
+
+    fn Held(keyboard: List<int64>) -> int64 {
+        var keys: int64 = 0;
+        var i: int32 = 0;
+        while (i < 50) {
+            if (self.pressed.Get(i)) { keys = JoinKeys(keys,keyboard.Get(i)); }
+            i += 1;
+        }
+        return keys;
+    }
+
+    fn TakeTaps() -> int64 {
+        let taps = self.taps;
+        self.taps = 0;
+        return taps;
+    }
+
+    fn ResizePending(value: bool) { self.resize = value; }
+
+    fn Close() {
+        if (!Ptr.IsNull(self.display)) {
+            if (self.handle != 0) { Ptr.CallI32(X11("XDestroyWindow"),self.display,self.handle); }
+            Ptr.CallI32(X11("XCloseDisplay"),self.display);
+        }
+        if (!Ptr.IsNull(self.event)) { Ptr.Free(self.event); }
+        self.display = Ptr.Null(); self.event = Ptr.Null(); self.handle = 0;
+    }
+}
+
+class Config {
+    title: string;
+    width: int64;
+    height: int64;
+    game: bool;
+    keyboard: List<int64>;
+}
+
+fn ConfigRead() -> Config {
+    let json = Json.Parse(fs.read_text("player.json"));
+    Assert(Json.AsString(Json.Get(json,"format")) == "be.linux-player/1");
+    let width = Json.AsI64(Json.Get(json,"width"));
+    let height = Json.AsI64(Json.Get(json,"height"));
+    let title = Json.AsString(Json.Get(json,"title"));
+    Assert(width >= 240 && width <= 8192 && height >= 240 && height <= 8192 && title.Len() > 0 && title.Len() <= 512);
+    let keys = Json.Get(json,"keyboard");
+    Assert(Json.Len(keys) == 50);
+    let keyboard: List<int64> = List.New();
+    var i: int32 = 0;
+    while (i < 50) {
+        let mask = Json.AsI64(Json.Get(keys,"["+ToString(i)+"]"));
+        Assert(mask >= 0 && mask <= 127);
+        keyboard.Push(mask);
+        i += 1;
+    }
+    return new Config {title:title,width:width,height:height,game:Json.AsBool(Json.Get(json,"game")),keyboard:keyboard};
+}
+
+fn Step(s: model.Scene,game: gameplay.Game,enabled: bool,ticks: int64,held: int64,taps: int64) -> bool {
+    if (ticks > 0 && taps != 0) {
+        let combined = JoinKeys(held,taps);
+        s.Advance(1,combined);
+        if (enabled && !game.Step(1,combined)) { return false; }
+        if (ticks == 1) { return true; }
+        s.Advance(ticks-1,held);
+        return !enabled || game.Step(ticks-1,held);
+    }
+    s.Advance(ticks,held);
+    return !enabled || game.Step(ticks,held);
+}
+
+fn Draw(window: Window,cfg: Config,scene: model.Scene,game: gameplay.Game,vertex: bytes,fragment: bytes) -> bool {
+    let probe = wsi.WsiProbeX11(window.display,window.handle,window.width,window.height);
+    if (!probe.ok) { Io.Println(probe.error); return false; }
+    let target = present.New();
+    if (!target.Open(probe,16)) { Io.Println(target.error); wsi.WsiRelease(probe); return false; }
+    let gpu = mesh.New();
+    if (!gpu.Open(target,probe,scene.count,vertex,fragment)) {
+        Io.Println(gpu.error); target.Close(); wsi.WsiRelease(probe); return false;
+    }
+    window.ResizePending(false);
+    scene.Extent(target.width,target.height);
+    var since = os.monotonic_ms();
+    var carry: int64 = 0;
+    var ok = true;
+    while (ok && window.running && !window.resize) {
+        window.Poll(cfg.keyboard);
+        if (!window.running || window.resize) { continue; }
+        let begin = target.Begin();
+        if (begin == 2) { window.ResizePending(true); continue; }
+        if (begin == 0) { Time.SleepMs(1); continue; }
+        if (begin < 0) { ok = false; continue; }
+        let now = os.monotonic_ms();
+        var elapsed = now-since;
+        since = now;
+        if (elapsed > 133) { elapsed = 133; }
+        if (!window.focused || elapsed < 0) { elapsed = 0; carry = 0; }
+        let scaled = carry+elapsed*60;
+        let ticks = scaled/1000;
+        carry = scaled%1000;
+        var edges: int64 = 0;
+        if (ticks > 0) { edges = window.TakeTaps(); }
+        ok = Step(scene,game,cfg.game,ticks,window.Held(cfg.keyboard),edges) && scene.Upload(gpu,game) && gpu.Record(target,scene.count);
+        if (ok) {
+            let done = target.End();
+            if (done == 2) { window.ResizePending(true); }
+            if (done < 0) { ok = false; }
+        }
+        Time.SleepMs(1);
+    }
+    if (!ok) { Io.Println(game.error + " " + gpu.error + " " + target.error); }
+    gpu.Close(target);
+    target.Close();
+    wsi.WsiRelease(probe);
+    return ok;
+}
+
+fn Launch(cfg: Config,scene: model.Scene,game: gameplay.Game,vertex: bytes,fragment: bytes) -> bool {
+    if (os.platform() != "linux") { Io.Println("Linux Vulkan Player requires Linux"); return false; }
+    let pressed: List<bool> = List.New();
+    var i: int32 = 0;
+    while (i < 51) { pressed.Push(false); i += 1; }
+    let window = new Window {error:"",display:Ptr.Null(),handle:0,protocols:0,closeAtom:0,event:Ptr.Null(),running:false,
+        focused:false,resize:false,width:0,height:0,taps:0,pressed:pressed};
+    var ok = window.Open(cfg.title,cfg.width,cfg.height);
+    if (!ok) { Io.Println(window.error); }
+    while (ok && window.running) {
+        ok = Draw(window,cfg,scene,game,vertex,fragment);
+        if (window.resize) { window.Poll(cfg.keyboard); }
+    }
+    window.Close();
+    return ok;
+}
+
+fn Run() -> bool {
+    let args = os.args();
+    Assert(args.Len() == 0 || (args.Len() <= 2 && args.Get(0) == "--headless"));
+    let cfg = ConfigRead();
+    let scene = model.Read(fs.read_byte_buf("scene.bemesh"),cfg.game);
+    if (!scene.ok) { Io.Println(scene.error); return false; }
+    let vertex = fs.read_byte_buf("mesh.vert.spv");
+    let fragment = fs.read_byte_buf("mesh.frag.spv");
+    if (!mesh.ValidShader(vertex) || !mesh.ValidShader(fragment)) { Io.Println("Linux Vulkan mesh shader payload is invalid"); return false; }
+    let game = gameplay.New();
+    if (cfg.game) {
+        var library = os.cwd()+"/libwang_embed.so";
+        if (args.Len() == 2) { library = args.Get(1); }
+        if (!game.Open(library,fs.read_byte_buf("gameplay.wanglib"),false) || !game.Step(0,0)) {
+            Io.Println(game.error); game.Close(); return false;
+        }
+    }
+    var ok = true;
+    if (args.Len() == 0) {
+        ok = Launch(cfg,scene,game,vertex,fragment);
+    } else {
+        scene.Extent(cfg.width,cfg.height);
+        scene.Prepare(game);
+        ok = scene.Project(0,game);
+        if (ok) { Io.Println("LINUX_PLAYER_ASSETS_OK vertices="+ToString(scene.count)+" gameplay="+ToString(cfg.game)); }
+    }
+    game.Close();
+    return ok;
+}
+
+fn main() { Assert(Run()); }

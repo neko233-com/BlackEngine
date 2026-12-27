@@ -1,6 +1,23 @@
 # BlackEngine 生产落地路线（长期）
 
-目标：100% 生产级。原则：全链路当前 Wang Release 编译器；纯 Wang 模拟/渲染核心；跨平台（Windows / macOS / Linux 宿主，Windows 可用 Kiri Wine 模拟验证）；增量证据先 Headless 后硬件；不虚报未验证项。
+使用当前 Wang Release 编译器。Windows、macOS 和 Linux 分别原生构建与验收。先通过受影响的无窗口检查，再做必要的 GPU 验证。历史 Kiri 记录仅作参考。
+
+## Unity 6 核心功能验收
+
+以 Unity 6 的核心编辑器和引擎工作流为基准。服务、商店、XR、专有平台另列。验收围绕 BlackEngine 的实际项目、原生 Editor 和对应 Player。参考 [Unity 6 手册](https://docs.unity.com/en-us/engine/6000.0/manual) 和 [构建流程](https://docs.unity.com/en-us/engine/6000.6/manual/building-and-publishing/building-introduction)。
+
+| 工作流 | 验收内容 |
+|---|---|
+| 场景与编辑 | 场景列表、打开及保存、层级、Inspector、组件、Prefab、撤销、Scene 与 Game 操作 |
+| 资产与包 | 素材导入和设置、引用与 GUID、依赖追踪、增量重导入、包解析和更新 |
+| 构建与调试 | 按目标保存 Build Profile、场景选择、开发与发行构建、CLI、Console、Profiler、帧捕获 |
+| 停播预览 | Spine、FBX、特效和 Canvas 显式启停，拖动时间轴、检查姿势，当前工程逻辑保持停止 |
+| 运行时 | 2D/3D 渲染及材质、相机与后处理、动画、物理、音频、输入、UI、资源加载与场景切换 |
+| 原生图形 | Windows Editor D3D12，macOS Editor 和 Player Metal，Linux 和 Android Vulkan |
+
+公开桌面发行验收包含原生 Windows x64 的 ZIP 和 MSI，以及 Apple Silicon 上构建的 macOS arm64 ZIP。图形验证按实际平台和后端记录。
+
+正式后端、帧槽和 GPU 诊断工具遵循[原生渲染架构](graphics-backends.md#桌面与移动端的共同架构)。停播预览、Editor 整窗、Player 硬件呈现和发行成品分别验收。
 
 ## 已落地（本轮截至 2026-12-25）
 
@@ -33,7 +50,7 @@
 ## 每轮增量验收口径
 
 1. 选范围：`be impact` + 直接依赖，纯文档只查差异。
-2. 先 Headless：Wang VM/native 严格所有权；Node 单测；PowerShell 门禁；Kiri Windows PE32+ Wine。
+2. 先 Headless：按改动范围选 Wang VM/native 严格所有权、Node 单测和 PowerShell 门禁。
 3. 后硬件：仅在相关 Headless 全绿且确有画面变化时跑 Chrome `apple metal-3` 最小关键帧与像素读回；保留 PNG 与 console 日志。
 4. 不重复跑已通过且输入未变的套件；不把导出包当真机；不把 Kiri 模拟当 Windows 真机图形验收。
 

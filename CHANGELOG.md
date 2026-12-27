@@ -2,10 +2,15 @@
 
 ## Unreleased
 
-- Windows GPU project build settings, preview and Live now select Direct3D 12 by default. WGL remains available as an explicit selection. The Windows Player host still requires migration to Wang Embed before EXE and MSI builds can run again.
+- Added a separate Live Preview Manager window for stopped Editor sessions. Pause Spine, FBX, particles, combat effects, and Canvas independently while retaining manual timeline control.
+- Added saved Build Profiles, JSON-driven Diagram Design with SVG export, and a revision-checked asset GUID refactor workflow.
+- Windows GPU projects select Direct3D 12 by default. The standalone Windows Player host uses Wang Embed ABI 2. Windows-target 2D and 3D bytecode calls passed on Apple Silicon. Windows x64 linking, D3D12 presentation, and MSI installation still require native verification. Source reload, embedded Editor Play, Duo, and particles remain outside the migrated Windows path.
+- Added the macOS arm64 Metal Player build route. An arm64 probe rendered a 21,678-triangle BE2 scene from a WBC gameplay frame. Production export requires a wang-gui tag that provides the Metal scene API.
+- Added an untextured Vulkan 3D Player route for Linux x64 with X11 or XWayland. Its WBC and geometry passed headless checks. Linux window presentation still requires a native GPU test.
 - The Android player uses native OpenGL ES 3 and Wang Embed. The Editor and CLI share a managed build toolchain and support APK and AAB exports. Local verification uses BlueStacks on macOS and MuMu or BlueStacks on Windows.
-- Added a desktop release check for the Windows ZIP and MSI and the macOS arm64 ZIP. It checks the host manifests and produces a combined SHA-256 list.
+- Added a desktop release check for the Windows ZIP and MSI and the macOS arm64 ZIP. The publisher verifies a combined SHA-256 list and checks drafts against all uploaded asset hashes before publishing.
 - Verified an arm64 Android Demo3D on BlueStacks Air with OpenGL ES 3.2 and a 120-frame render log. Headless checks verified APK signing, both native ABIs, 16 KiB ELF alignment, AAB signing and rejection of modified bundle content.
+- Enabled native Android particles through the shared WBC runtime. An enabled Demo2D APK ran for 120 frames on BlueStacks Air. A separate no-window ABI check verified 48 particle instances and the state hash.
 - iOS Metal source exports carry matching arm64 Wang Embed archives for the device and simulator. The exported project built an arm64 simulator app and an unsigned arm64 device IPA, both targeting iOS 16.0.
 
 ## 0.4.4

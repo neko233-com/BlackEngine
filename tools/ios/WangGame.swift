@@ -40,7 +40,7 @@ private final class WangGameState {
             return nil
         }
         guard let api = call("", "project_frame_api", []),
-              api.kind == Int32(WANG_KIND_INT.rawValue), api.i == 2 else {
+              api.kind == Int32(WANG_KIND_INT.rawValue), api.i == 1 || api.i == 2 else {
             wang_embed_shutdown(e)
             engine = nil
             return nil

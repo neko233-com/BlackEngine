@@ -6,6 +6,7 @@ param(
     [ValidateSet('demo2d','demo3d')][string]$Id,
     [string]$Project,
     [string]$ApplicationId,
+    [switch]$ReportPlayer,
     [ValidateSet('behavior','models','gameplay')][string]$ScenePreset='behavior',
     [ValidateSet('wgl','d3d12')][string]$GraphicsBackend='d3d12',
     [ValidateSet('default','disabled','low','medium','high')][string]$StripLevel='default'
@@ -13,6 +14,7 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 if ($Action -ne 'Create' -and $PSBoundParameters.ContainsKey('ScenePreset')) { throw 'ScenePreset is only valid for Create' }
+if ($ReportPlayer -and $Action -ne 'Play') { throw 'ReportPlayer requires Play' }
 if ($PSBoundParameters.ContainsKey('GraphicsBackend') -and $Action -notin 'Build','Play','Verify') {
     throw 'GraphicsBackend requires a gameplay Build, Play or Verify action'
 }
@@ -334,7 +336,7 @@ try {
         return
     }
     if ($gameEntry) {
-        & "$PSScriptRoot/windows/preview.ps1" -Project $path -GraphicsBackend $GraphicsBackend -NoLaunch:($Action -ne 'Play') @moduleOptions
+        & "$PSScriptRoot/windows/preview.ps1" -Project $path -GraphicsBackend $GraphicsBackend -NoLaunch:($Action -ne 'Play') -ReportPlayer:$ReportPlayer @moduleOptions
         return
     }
     $game = "$path/build/player/Game.exe"
@@ -342,6 +344,6 @@ try {
     & "$PSScriptRoot/demo-player/build.ps1" -Project $path -Id $meta.template -OutFile $game -Verify:($Action -eq 'Verify')
     if (![IO.File]::Exists($game)) { throw 'Game build failed' }
     if ($Action -eq 'Play') {
-        Invoke-BeProcess $game @() 28800
+        Invoke-BeProcess $game @() 28800 -ReportPlayer:$ReportPlayer
     }
 } finally { Pop-Location }

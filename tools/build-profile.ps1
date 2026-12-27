@@ -27,7 +27,7 @@ if ($profiles.PSIsContainer -or $profiles.LinkType -or
 Assert-BePlayerInput $profiles.FullName
 $run=New-BeRunCache
 try {
-    $compile=@{Wang=(Get-Wang);Root=$root;Entry='src/tools/BuildProfiles.wang'
+    $compile=@{Wang=(Get-Wang);Root=$root;Entry=(Join-Path $root 'src/tools/BuildProfiles.wang')
         OutDir=(Join-Path $run.FullName 'bin');TimeoutSeconds=90;ExtraArgs=@('--backend','native','--no-plugins')}
     $tool=Invoke-BeBuildBin @compile
     $argsForProfile=@()
@@ -38,6 +38,9 @@ try {
     if ($Action -ne 'Build') { return $result }
 
     $profile=$result | ConvertFrom-Json -AsHashtable
+    if ($profile.target -eq 'android' -and $profile.renderer -eq 'vulkan') {
+        throw '[blocked] The production Android Vulkan Player is awaiting the Wang native renderer. Select GLES or auto for this build.'
+    }
     if (!$OutDir) {
         $identity=& "$PSScriptRoot/player-identity.ps1" -Project $folder.FullName
         $OutDir=Join-Path $root "dist/projects/$($identity.applicationId)/$($profile.target)/profiles/$($profile.id)"
@@ -48,7 +51,6 @@ try {
     if ($profile.appBundle) { $player.AppBundle=$true }
     if ($profile.renderer -ne 'auto') {
         if ($profile.target -eq 'windows') { $player.GraphicsBackend=$profile.renderer }
-        if ($profile.target -eq 'android') { $player.AndroidRenderer=$profile.renderer }
     }
     & "$PSScriptRoot/player.ps1" @player
 } finally {

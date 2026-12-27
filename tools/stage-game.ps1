@@ -3,7 +3,8 @@
 # from the project are copied. As for any native build, use trusted code.
 param([Parameter(Mandatory)][string]$Project,[Parameter(Mandatory)][string]$Stage,
       [string]$Entry,[ValidateRange(1,4)][int]$Speed=1,
-      [switch]$GameplayOnly,[switch]$ModuleSourcesOnly,[string[]]$ModuleFiles)
+      [switch]$GameplayOnly,[switch]$ModuleSourcesOnly,[switch]$WindowsEmbedHost,[switch]$LinuxEmbedHost,
+      [switch]$MacMetalEmbedHost,[string[]]$ModuleFiles)
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/player-boundary.ps1"
 function Copy-GameSource($src,$dst) {
@@ -26,9 +27,15 @@ $projectInfo = Get-Content -LiteralPath "$Project/blackengine.project.json" -Raw
 $gameplayRel = [string]$projectInfo.gameplay
 if ($gameplayRel -cnotin @('src/gameplay.wang','src/GamePlay.wang')) { throw "Invalid gameplay entry: $gameplayRel" }
 $gameplayFile = Split-Path -Leaf $gameplayRel
+if ($WindowsEmbedHost -and ($GameplayOnly -or $ModuleSourcesOnly)) { throw 'WindowsEmbedHost requires a staged WindowsPlayer entry' }
+if ($LinuxEmbedHost -and ($WindowsEmbedHost -or $MacMetalEmbedHost -or $GameplayOnly -or $ModuleSourcesOnly)) { throw 'LinuxEmbedHost requires a staged Linux game entry' }
+if ($MacMetalEmbedHost -and ($WindowsEmbedHost -or $GameplayOnly -or $ModuleSourcesOnly)) { throw 'MacMetalEmbedHost requires a staged MacMetalPlayer entry' }
 if (!$ModuleSourcesOnly) {
     $unit = Get-Item -LiteralPath $Entry
-    if ($unit.DirectoryName -ne $dir -or $unit.Name -cnotin 'PlayerGeometry.wang','WindowsPlayer.wang' -or $unit.LinkType) { throw 'Invalid staged player entry' }
+    if ($unit.DirectoryName -ne $dir -or $unit.Name -cnotin 'PlayerGeometry.wang','WindowsPlayer.wang','MacMetalPlayer.wang' -or $unit.LinkType) { throw 'Invalid staged player entry' }
+    if ($WindowsEmbedHost -and $unit.Name -cne 'WindowsPlayer.wang') { throw 'WindowsEmbedHost requires WindowsPlayer.wang' }
+    if ($LinuxEmbedHost -and $unit.Name -cne 'PlayerGeometry.wang') { throw 'LinuxEmbedHost requires PlayerGeometry.wang' }
+    if ($MacMetalEmbedHost -and $unit.Name -cne 'MacMetalPlayer.wang') { throw 'MacMetalEmbedHost requires MacMetalPlayer.wang' }
 }
 if ([IO.Path]::Exists("$dir/project")) { throw 'Project already staged' }
 Copy-GameSource "$Project/src" "$dir/project"
@@ -62,12 +69,26 @@ $source += @"
 pub fn project_create() -> gameplay.Session {
     return gameplay.start($Speed);
 }
+"@
+if ($WindowsEmbedHost -or $LinuxEmbedHost) {
+    $source += @"
+
+pub fn project_speed(value: int64) -> int64 {
+    if (value < 0 || value > 4) { return -1; }
+    if (value == 0) { return $Speed; }
+    return value;
+}
+"@
+} else {
+    $source += @"
+
 pub fn project_speed(session: gameplay.Session, value: int64) -> int64 {
     if (value == 0) { session.speed = $Speed; }
     else { session.speed = value; }
     return session.speed;
 }
 "@
+}
 if ($versioned) {
     $buffer=if ($projectInfo.template -ceq 'demo2d') { 'info' } else { 'poses' }
     $source += @"
@@ -144,7 +165,7 @@ if (!$GameplayOnly) {
         & "$PSScriptRoot/stage-vfx.ps1" -Stage $Stage
         $canvas=if ($fx.canvas) { 'true' } else { 'false' }
         $imports += 'import "particles/PlayerEmitter.wang" as emitter;' + [char]10
-        $source += @"
+        $vfxWrappers=@"
 
 pub fn project_vfx_defaults() -> List<int64> {
     return [1, $([int]$fx.canvas), $($fx.seed), $($fx['count']), $($fx.life), $($fx.interval),
@@ -165,6 +186,14 @@ pub fn project_vfx_canvas() -> int64 {
     return 0;
 }
 "@
+        $source += $vfxWrappers
+        # The WBC player needs only the validated VFX bridge, not the renderer
+        # and scene AOT translation unit that also consumes these wrappers.
+        $wbcVfxPath=Join-Path $dir 'BePlayerVfx.wang'
+        if ([IO.Path]::Exists($wbcVfxPath)) { throw 'Native WBC particle adapter already exists in the private stage' }
+        $wbcVfx='import "particles/PlayerEmitter.wang" as emitter;'+[Environment]::NewLine+
+            '@Version("1")'+[Environment]::NewLine+$vfxWrappers
+        [IO.File]::WriteAllText($wbcVfxPath,$wbcVfx,[Text.UTF8Encoding]::new($false))
     }
 }
 [IO.File]::WriteAllText($unit.FullName,$imports + $source)

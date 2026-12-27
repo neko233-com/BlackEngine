@@ -23,8 +23,7 @@ using DWORD = uint32_t;
 using HANDLE = void*;
 static bool ReadFile(HANDLE, void*, DWORD, DWORD* n, void*) { *n=0; return false; }
 static bool mesh_size(DWORD size) { return size>=216 && size<=138674680; }
-struct WValue { int64_t i; static WValue integer(int64_t v) { return {v}; } };
-static WValue fn_m0__windows_step(std::initializer_list<WValue>) { return {0}; }
+class BeWindowsState { public: int64_t step(int64_t,int,int,int,int,int,int,int); };
 '@ } else { @'
 #include <cstdio>
 #include <iostream>
@@ -38,8 +37,7 @@ static WValue fn_m0__windows_step(std::initializer_list<WValue>) { return {0}; }
 #include <windows.h>
 using BYTE = unsigned char;
 static bool mesh_size(DWORD size) { return size>=216 && size<=138674680; }
-struct WValue { int64_t i; static WValue integer(int64_t v) { return {v}; } };
-static WValue fn_m0__windows_step(std::initializer_list<WValue>) { return {0}; }
+class BeWindowsState { public: int64_t step(int64_t,int,int,int,int,int,int,int); };
 '@ }
 $main = @'
 int main(int argc, char** argv) {

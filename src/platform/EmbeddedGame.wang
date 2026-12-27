@@ -1,0 +1,193 @@
+// Native Wang host for an ABI 2 gameplay archive. Session fields remain
+// owned by Embed. The host retains a batch only while copying its numbers.
+import "../graphics/DesktopGL.wang" as loader;
+@Version("1")
+
+let VALUE: int64 = 48;
+let RESULT: int64 = 144;
+let OUT: int64 = 192;
+
+fn ImageWord(data: bytes,at: int32) -> int64 {
+    var word: int64 = 0;
+    var factor: int64 = 1;
+    var i: int32 = 0;
+    while (i < 4 && at+i < data.Len()) {
+        word += (data[at+i] as int64) * factor;
+        factor *= 256;
+        i += 1;
+    }
+    return word;
+}
+
+pub class Game {
+    error: string;
+    engine: ptr;
+    session: int64;
+    work: ptr;
+    frameApi: int64;
+    frameField: string;
+    functions: Map<string,ptr>;
+    poses: List<float64>;
+
+    fn Fn(name: string) -> ptr { return self.functions.Get(name); }
+
+    fn Fail(message: string) -> bool { self.error = message; return false; }
+
+    fn Call(name: string,count: int64) -> bool {
+        let text = Ptr.ToCstr(name);
+        var args = self.work;
+        if (count == 0) { args = Ptr.Null(); }
+        let status = Ptr.CallI32(self.Fn("wang_embed_call"),self.engine,Ptr.Null(),0,text,name.Len(),args,
+            count,Ptr.Add(self.work,RESULT));
+        Ptr.Free(text);
+        if (status != 0) { return self.Fail("Wang Embed " + name + " failed (" + ToString(status) + ")"); }
+        return true;
+    }
+
+    fn Integer(index: int64,value: int64) {
+        let slot = Ptr.Add(self.work,index*VALUE);
+        Ptr.StoreI32(slot,2);
+        Ptr.StoreI64(Ptr.Add(slot,8),value);
+    }
+
+    fn SessionArgument() {
+        Ptr.StoreI32(self.work,9);
+        Ptr.StoreI64(Ptr.Add(self.work,16),self.session);
+    }
+
+    pub fn Open(library: string,image: bytes,sprites: bool) -> bool {
+        if (!Ptr.IsNull(self.work)) { return self.Fail("Wang gameplay session is already open"); }
+        self.error = "";
+        if (image.Len() < 8 || image.Len() > 16777216 || WordMagic(image) == false) {
+            return self.Fail("Wang gameplay image must be WANGWBC1");
+        }
+        let names: List<string> = ["wang_embed_abi_version","wang_embed_init","wang_embed_shutdown","wang_embed_load_bytecode",
+            "wang_embed_call","wang_embed_result_handle","wang_embed_value_retain_key","wang_embed_value_release",
+            "wang_embed_value_len","wang_embed_value_get_index","wang_embed_value_set_key"];
+        var i: int32 = 0;
+        while (i < names.Len()) {
+            let name = names.Get(i);
+            if (!loader.Available(library,name)) { return self.Fail("Wang Embed capability unavailable: " + name); }
+            self.functions.Set(name,Ptr.Resolve(library,name));
+            i += 1;
+        }
+        if (Ptr.CallI32(self.Fn("wang_embed_abi_version")) != 2) { return self.Fail("Wang Embed ABI 2 is required"); }
+        self.work = Ptr.Alloc(216);
+        // WangConfig is 80 bytes on LP64. Zero enables neither FFI nor native pointers.
+        Ptr.StoreI32(Ptr.Add(self.work,56),1); // single_thread
+        let initialized = Ptr.CallI32(self.Fn("wang_embed_init"),self.work,Ptr.Add(self.work,OUT));
+        if (initialized != 0) { self.Close(); return self.Fail("Wang Embed initialization failed"); }
+        self.engine = Ptr.LoadPtr(Ptr.Add(self.work,OUT));
+        if (Ptr.IsNull(self.engine)) { self.Close(); return self.Fail("Wang Embed returned no engine"); }
+        let code = Ptr.Alloc(((image.Len()+3)/4)*4);
+        var at: int32 = 0;
+        while (at < image.Len()) { Ptr.StoreI32(Ptr.Add(code,at),ImageWord(image,at)); at += 4; }
+        let loaded = Ptr.CallI32(self.Fn("wang_embed_load_bytecode"),self.engine,code,image.Len());
+        Ptr.Free(code);
+        if (loaded != 0) { self.Close(); return self.Fail("Wang Embed failed to load gameplay WBC (" + ToString(loaded) + ")"); }
+        if (!self.Call("project_frame_api",0)) { self.Close(); return false; }
+        self.frameApi = Ptr.LoadI64(Ptr.Add(self.work,RESULT+8));
+        if (Ptr.LoadI32(Ptr.Add(self.work,RESULT)) != 2 || (self.frameApi != 1 && self.frameApi != 2)) {
+            self.Close();
+            return self.Fail("Unsupported Wang gameplay frame API");
+        }
+        if (!self.Call("project_create",0)) { self.Close(); return false; }
+        self.session = Ptr.CallI64(self.Fn("wang_embed_result_handle"),self.engine);
+        if (self.session == 0) { self.Close(); return self.Fail("Wang gameplay session handle unavailable"); }
+        self.frameField = "poses";
+        if (sprites) { self.frameField = "info"; }
+        if (!self.SetSpeed(0)) { self.Close(); return false; }
+        return true;
+    }
+
+    pub fn SetSpeed(value: int64) -> bool {
+        if (Ptr.IsNull(self.engine) || value < 0 || value > 4) { return self.Fail("Wang gameplay speed is invalid"); }
+        self.Integer(0,value);
+        if (!self.Call("project_speed",1)) { return false; }
+        let kind = Ptr.LoadI32(Ptr.Add(self.work,RESULT));
+        let selected = Ptr.LoadI64(Ptr.Add(self.work,RESULT+8));
+        if (kind != 2 || selected < 1 || selected > 4) { return self.Fail("Wang gameplay returned an invalid speed"); }
+        self.Integer(0,selected);
+        let name = Ptr.ToCstr("speed");
+        let changed = Ptr.CallI32(self.Fn("wang_embed_value_set_key"),self.engine,self.session,name,5,self.work);
+        Ptr.Free(name);
+        if (changed != 0) { return self.Fail("Wang gameplay session speed unavailable"); }
+        return true;
+    }
+
+    fn FrameHandle() -> int64 {
+        if (self.frameApi == 1) { return Ptr.CallI64(self.Fn("wang_embed_result_handle"),self.engine); }
+        let name = Ptr.ToCstr(self.frameField);
+        let slot = Ptr.Add(self.work,OUT);
+        Ptr.StoreI64(slot,0);
+        let status = Ptr.CallI32(self.Fn("wang_embed_value_retain_key"),self.engine,self.session,name,self.frameField.Len(),slot);
+        Ptr.Free(name);
+        if (status != 0) { return 0; }
+        return Ptr.LoadI64(slot);
+    }
+
+    fn ReadPose(handle: int64) -> bool {
+        let slot = Ptr.Add(self.work,OUT);
+        if (Ptr.CallI32(self.Fn("wang_embed_value_len"),self.engine,handle,slot) != 0 || Ptr.LoadI64(slot) != 68) {
+            return self.Fail("Wang gameplay frame requires 68 numbers");
+        }
+        let result = Ptr.Add(self.work,RESULT);
+        var i: int32 = 0;
+        while (i < 68) {
+            if (Ptr.CallI32(self.Fn("wang_embed_value_get_index"),self.engine,handle,i,result) != 0) {
+                return self.Fail("Wang gameplay frame item unavailable");
+            }
+            let kind = Ptr.LoadI32(result);
+            var value = 0.0;
+            if (kind == 4) { value = Ptr.LoadF64(Ptr.Add(result,24)); }
+            else if (kind == 2) { value = Ptr.LoadI64(Ptr.Add(result,8)) as float64; }
+            else if (kind == 3) {
+                let number = Ptr.LoadI64(Ptr.Add(result,16));
+                if (number < 0 || number > 16777215) { return self.Fail("Wang gameplay frame number is out of range"); }
+                value = number as float64;
+            }
+            else { return self.Fail("Wang gameplay frame contains a non-numeric item"); }
+            if (!(Math.Abs(value) <= 16777215.0)) { return self.Fail("Wang gameplay frame number is out of range"); }
+            self.poses.Set(i,value);
+            i += 1;
+        }
+        return true;
+    }
+
+    pub fn Step(ticks: int64,keys: int64) -> bool {
+        if (Ptr.IsNull(self.engine) || ticks < 0 || ticks > 8 || keys < 0 || keys > 255) {
+            return self.Fail("Wang gameplay frame has invalid ticks or input");
+        }
+        self.SessionArgument();
+        self.Integer(1,ticks);
+        self.Integer(2,keys);
+        if (!self.Call("project_frame",3)) { return false; }
+        let batch = self.FrameHandle();
+        if (batch == 0) { return self.Fail("Wang gameplay frame buffer unavailable"); }
+        let ok = self.ReadPose(batch);
+        Ptr.CallI32(self.Fn("wang_embed_value_release"),self.engine,batch);
+        return ok;
+    }
+
+    pub fn Pose(index: int32) -> float64 { return self.poses.Get(index); }
+
+    pub fn Close() {
+        if (!Ptr.IsNull(self.engine)) { Ptr.CallVoid(self.Fn("wang_embed_shutdown"),self.engine); }
+        if (!Ptr.IsNull(self.work)) { Ptr.Free(self.work); }
+        self.engine = Ptr.Null();
+        self.work = Ptr.Null();
+        self.session = 0;
+        self.functions.Clear();
+    }
+}
+
+fn WordMagic(data: bytes) -> bool {
+    return ImageWord(data,0) == 1196310871 && ImageWord(data,4) == 826491479;
+}
+
+pub fn New() -> Game {
+    let poses: List<float64> = List.New();
+    var i: int32 = 0;
+    while (i < 68) { poses.Push(0.0); i += 1; }
+    return new Game {error:"",engine:Ptr.Null(),session:0,work:Ptr.Null(),frameApi:0,frameField:"poses",functions:Map.New(),poses:poses};
+}

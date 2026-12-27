@@ -1,8 +1,8 @@
 # Windows 图形后端选择
 
-Windows Player 打包、项目预览和 Live 默认选择 Direct3D 12。需要复验 WGL 时显式传 `-GraphicsBackend wgl`。每个构建使用一个呈现后端，初始化失败会报错。此选择沿用现有项目 ID。参见 [Editor 中的游戏图形设置](editor-graphics-backend.md)。
+Windows Player 打包和独立项目预览默认选择 Direct3D 12。需要复验 WGL 时显式传 `-GraphicsBackend wgl`。每个构建使用一个呈现后端，初始化失败会报错。此选择沿用现有项目 ID。参见 [Editor 中的游戏图形设置](editor-graphics-backend.md)。
 
-当前 Wang Release 已移除 C++ emitter。Windows Player 的 Win32 宿主尚未迁移到 Wang Embed，EXE 和 MSI 的构建入口会报告 `[retired]`。现阶段可检查后端选路，并在 Windows x64 上独立运行 D3D12 诊断。
+Win32 宿主从 PE 资源加载 Wang WBC，并静态链接对应 Wang Release 的 Embed ABI 2。固定 tick、2D 精灵和 3D 位姿调用已通过无窗口桥接检查。EXE、MSI、真实 D3D12 呈现仍须在 Windows x64 上复验。项目粒子、嵌入 Editor Play、源码热重载和旧联机档案还需迁移。
 
 两个后端都可编入[后处理](windows-post-volume.md)。启用后 Frame Debugger 的 Post FX 行会显示处理后的画面。
 

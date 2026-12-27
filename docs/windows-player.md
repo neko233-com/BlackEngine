@@ -8,7 +8,7 @@
 Windows 10/11 x64，pwsh 7.7+，Node.js（仅用于资源导入和验证），相邻的 Wang Release、Visual Studio 2022 的
 MSVC x64 工具、Windows SDK 的 UCRT 与桌面头文件/库、WiX 5、Windows SDK FXC 和 [D3D12 FL 12_0](windows-graphics.md) 硬件。显式选择 WGL 时需要 OpenGL 3.3 硬件。
 
-当前 EXE、MSI 和本地游戏预览构建受阻。Wang Release 已移除 C++ emitter，Windows Player 仍需接入 Wang Embed。下面的命令保留为宿主迁移后的构建与验收入口。
+Win32 宿主在构建中从兄弟 Wang 仓库的当前 Release 标签构建 ABI 2 静态运行时，需要 Rust `x86_64-pc-windows-msvc` 工具链。PE 内嵌经过校验的 Windows Wang 字节码、工程字节码和 BE2 场景。2D 和 3D 玩法桥接已在 Apple Silicon 上无窗口验证，Windows x64 打包、安装和 GPU 验证待补。源码热重载、嵌入 Editor Play、粒子和 Duo 联机暂时会明确报错。
 独立通道、行为和标准游戏探针会实际打开 XAudio2 默认输出设备进行零增益测试；没有可用音频设备时这项验证不能通过。
 如果 PATH 上没有合适的 WiX，可用 .NET SDK 安装到本仓库的构建目录：
 
@@ -47,9 +47,7 @@ New-Item -ItemType Directory -Path ./build -Force | Out-Null
 dotnet restore ./build/sdk.csproj
 ```
 
-- 统一入口从 `assets/player.scene.json` 构建参考项目（可传 `-Scene`），原由旧 C++ emitter 生成 app 模式代码（该后端已退役；Windows 宿主待迁移到 wang-embed，当前构建入口显式报 retired）。构建脚本仅在临时目录生成
-  Win32/WGL 或 Win32/DXGI 平台适配，MSVC /MT 编译为 x64 GUI PE。缺少编译器、GPU、SDK 或 WiX 均硬失败。
-  不回退解释器。
+- 统一入口从 `assets/player.scene.json` 构建参考场景，也可传 `-Scene`。构建脚本在临时目录生成 Win32/WGL 或 Win32/DXGI 宿主，使用 MSVC `/MT` 构建 x64 图形程序。Wang Embed 在同一进程执行随包 WBC。缺少编译器、GPU、SDK 或 WiX 时构建失败。
 - 构建时选择 `-Graph` 或单独指定 `-Scene`、`-Texture`、`-Audio`，不能混用。
   `-Texture` 接收 PNG、调色板 JSON 或层描述文件，先转为 BTX1 或 BTX2，再用 Windows SDK 内的 rc.exe 将原始字节
   编入 EXE 的 RCDATA（资源 ID 301），随 EXE 一起装入 MSI。不需要额外的贴图文件、网络或编辑器。
@@ -59,7 +57,7 @@ dotnet restore ./build/sdk.csproj
 - 含 GLB 的场景在构建时烘焙成 BE2，由 `tools/windows/build.ps1 -BaseScene <绝对路径.bemesh>`
   以 RCDATA 303 整块编入 EXE。仅场景和导入器选中的静态网格决定顶点，不附带 GLB 文件或运行时 glTF 解析器。
   `-BaseScene` 接收最终字节，不重新着色；资源图的首包颜色由上层烘焙时写入。
-  未传该参数的纯图元工程仍走原 Wang 几何入口；明确传空路径、文件不存在或层绑定不匹配时拒绝打包。
+  统一入口也会把纯图元工程烘焙为 BE2。底层打包要求提供烘焙结果；缺失、无效或层绑定不匹配时拒绝打包。
 - 不传 `-Project` 的引擎示例输出 `dist/windows/BlackEnginePlayer.exe`、`blackengine-player-0.3.0-windows-x64.msi`、
   `update-player.ps1`、`update-bundle.ps1` 和 `SHA256SUMS.txt`。版本从 wang.toml 读取，可传 `-OutDir`。
 - 仅加 `-VerifyInstall` 时执行真正的 MSI 静默安装，保留当前用户的安装与开始菜单快捷方式。

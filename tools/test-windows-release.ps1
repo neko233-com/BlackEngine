@@ -62,11 +62,15 @@ foreach ($file in $zip.launcher,'bootstrap/windows-x64/bin/DesktopRuntimeProbe.e
     'pm/blackengine-PM.exe','pm/pm.html','tools/asset-library.ps1','packages/asset-library/src/Library.wang',
     'packages/ui-presets/wang.assets.json','packages/ui-presets/assets/art/items.png',
     'packages/ui-presets/assets/audio/select.wav','packages/shader2d/wang.toml','tools/windows/preview.ps1',
-    'tools/player.ps1','tools/stage-game.ps1','src/tools/ModulePack.wang','src/WindowsPlayer.wang') {
+    'tools/player.ps1','tools/stage-game.ps1','src/tools/ModulePack.wang','src/WindowsPlayer.wang',
+    'tools/windows/build-embed.ps1','tools/windows/emit-embed.ps1',
+    'tools/android/build-embed.ps1','tools/android/ensure-toolchain.ps1','tools/android/emit-player-embed.ps1',
+    'tools/android/android-toolchain.json','platforms/android/module.json','platforms/android/SKILL.md',
+    'tools/apple/build-embed.ps1','tools/ios/embed-lock.ps1') {
     if ($file -cnotin $zip.required) { throw "Missing required input $file" }
     if ($file -match '^(scripts|tools|packages)/' -and $file -cnotin $zip.inputs) { throw "Outside tracked inputs: $file" }
 }
-foreach ($path in 'dist','build','pm/build.ps1','.') {
+foreach ($path in 'dist','build','pm/build.ps1','.','tools/android/WebPlayerActivity.java','tools/android/pack-webview.ps1') {
     if ($path -in $zip.inputs) { throw "Unexpected source root: $path" }
 }
 $files=@($zip.required)

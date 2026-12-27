@@ -4,14 +4,44 @@ Editor 使用宿主平台的图形 API，Player 使用游戏发布目标的图�
 
 | 平台 | 目标 | 当前接入 |
 |---|---|---|
-| Windows x64 | D3D12 | Player 默认选路已切换，EXE/MSI 仍需迁移 Wang Embed。Editor 窗口和 Scene 使用 WGL |
-| macOS arm64 | Metal | Editor 窗口和 Scene 使用 CGL。macOS Metal Player 导出待接入 |
-| Linux | Vulkan | 离屏探针支持系统加载器，待 Linux 本机 GPU 验证。Editor 使用 GLX，Player 呈现待接入 |
+| Windows x64 | D3D12 | Player 默认 D3D12，Wang Embed 的 WBC 入口已通过无窗口检查。EXE/MSI 和 Editor 的 D3D12 呈现待 Windows 原机验收。当前 Editor 使用 WGL |
+| macOS arm64 | Metal | 原生 Metal 窗口、网格深度和 BE2 几何读回已在 Apple M4 验证。Editor 当前使用 CGL，Metal Player 导出依赖带 Metal API 的 wang-gui 标签 |
+| Linux x64 | Vulkan | X11／XWayland 原生 Player 支持无贴图 3D 构建入口。Linux 本机 GPU 和呈现待验。Editor 使用 GLX |
 | iOS / iPadOS arm64 | Metal | Metal 工程导出。源码、模拟器编译、实际运行和真机签名分别验证 |
-| Android | Vulkan | 原生 OpenGL ES 3 路径。Vulkan Player 待接入 |
+| Android | Vulkan | 主仓 Player 使用原生 OpenGL ES 3。独立 Vulkan 原型曾在 BlueStacks Air 呈现 Demo2D 120 帧，Wang 渲染层接入待完成 |
 | 浏览器 | WebGPU | 优先 WebGPU，按 Web 平台策略支持 WebGL2 |
 
 Windows Vulkan 和 D3D12 另有独立诊断入口。软件光栅用于离线校验和参考比对。
+
+## GPU 调试
+
+Metal 宿主可以用 `start_trace(host, absolutePath)` 和 `stop_trace(host)` 捕获指定命令队列。macOS 14+ 用 `MTL_CAPTURE_ENABLED=1` 启动开发程序，提交目标帧后停止捕获，在 Xcode 打开生成的 `.gputrace`。Apple M4 已验证原生绘制可生成该格式。参见 [Apple Metal 程序化捕获](https://developer.apple.com/documentation/xcode/capturing-a-metal-workload-programmatically)。
+
+D3D12 的标准工具是 PIX GPU Capture 和 D3D12 Debug Layer。D3D12 Editor 的 PIX 捕获仍待 Windows 本机验证。参见 [Microsoft PIX GPU captures](https://learn.microsoft.com/en-us/windows/win32/direct3dtools/pix/articles/gpu-captures/pix-gpu-captures) 和 [GPU-based validation](https://learn.microsoft.com/en-us/windows/desktop/direct3d12/using-d3d12-debug-layer-gpu-based-validation)。
+
+Vulkan 调试使用 `VK_LAYER_KHRONOS_validation` 和 `VK_EXT_debug_utils`。开发构建可用这些接口记录验证消息、给资源和命令段命名，再用 RenderDoc 读取标记。参见 [Khronos Vulkan 调试工具](https://docs.vulkan.org/guide/latest/extensions/VK_EXT_debug_utils.html)。
+
+## Android Vulkan 原生宿主
+
+目标是由 Wang AOT 持有 Vulkan 设备、交换链、资源与帧循环。Android 系统边界交付窗口、生命周期和输入事件。可用稳定导出符号接入 NativeActivity，或在需要 Android UI 和服务时复用薄 Activity 适配。两者都能让逐帧数据留在原生 Player。窗口销毁时，渲染线程须先停止使用该窗口。参见 [Android NativeActivity 生命周期](https://developer.android.com/ndk/reference/struct/a-native-activity-callbacks)。
+
+Wang Release 1.0.0 已能生成 AArch64 Android 目标文件。NDK API 26 原型经导出符号隔离和链接裁剪生成了带 NativeActivity 入口的 ELF 共享库，四个加载段均为 16 KiB 对齐。产品化还需要 Wang 的共享库构建模式、稳定 C ABI 符号和库初始化入口，以及 Android 上的生命周期和 Vulkan 呈现验收。
+
+Linux 和 Android 共享 Vulkan 命令录制、资源上传和同步规则，各自负责创建平台表面。先证明两个提交槽，按槽回收 CPU 上传区和命令缓冲，按交换链图像回收 present semaphore。避免现有原型中的逐帧姿势数组拷贝和单 fence 串行等待。用同设备同场景比较 CPU/GPU 帧耗时、p95/p99、丢帧和输入延迟；Android 帧节奏可接 AGDK Frame Pacing。参见 [Khronos 帧并行](https://docs.vulkan.org/tutorial/latest/03_Drawing_a_triangle/03_Drawing/03_Frames_in_flight.html)、[swapchain 信号量复用](https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html) 和 [Android Frame Pacing](https://developer.android.com/games/sdk/frame-pacing)。
+
+## 桌面与移动端的共同架构
+
+| 平台 | 系统入口 | Wang 原生渲染器 |
+|---|---|---|
+| Windows x64 | Win32 窗口消息和 DXGI 呈现 | Direct3D 12 |
+| macOS arm64 | AppKit 和 CAMetalLayer | Metal |
+| iOS / iPadOS arm64 | UIKit 生命周期和 CAMetalLayer | Metal |
+| Linux x64 | X11／XWayland，原生 Wayland 表面为后续目标 | Vulkan |
+| Android | NativeActivity 或只负责系统服务的 Activity | Vulkan |
+
+系统入口传递窗口、输入、尺寸和生命周期。Wang AOT 直接管理帧提交和 GPU 对象。Editor 视口、停播预览和 Player 共享场景、材质、资源上传和帧数据契约。关闭预览只暂停预览时钟。每个平台继续遵循项目的 Full AOT、WBC 解释和 Hybrid 产物规范。
+
+把稳态逐帧分配、重复上传和同步等待作为性能门禁。帧槽随 CPU/GPU 并行和输入延迟实测调整。Metal 使用 Xcode，D3D12 使用 PIX，Vulkan 使用验证层和 RenderDoc。每台宿主分别验收窗口重建、失焦恢复、同步与呈现、预览暂停、长跑内存和目标平台成品。
 
 ## 1. 代码结构（固定）
 
@@ -62,7 +92,31 @@ graphics: backend "metal" not available in this build
 
 `Probe()` 和 `DrawTriangleProbe()` 在 Windows 查找 `vulkan-1.dll`，在 Linux 查找 `libvulkan.so.1`。`OffscreenLinked()` 只检查加载器入口。设备与设备命令分别由 `vkGetInstanceProcAddr`、`vkGetDeviceProcAddr` 获取。探针拒绝 CPU 适配器，缺加载器、设备和队列时返回原因。
 
-在本机执行 `pwsh -NoProfile -File tools/be.ps1 test GraphicsBackends` 可运行无窗口检查。在 macOS，探针应报告系统不受支持。Linux GPU 回读待在本机验证。`Linked()` 仍只供已有的 Windows 专用调用方使用，Linux Editor／Player 的窗口接入待实现。
+在本机执行 `pwsh -NoProfile -File tools/be.ps1 test GraphicsBackends` 可运行无窗口检查。在 macOS，探针明确报告系统不受支持。`Linked()` 仍只供已有的 Windows 调用方使用。
+
+Linux 的 `WsiProbeX11` 从调用方借用 `Display*` 和 X11 `Window`，通过 `VK_KHR_xlib_surface` 创建 Vulkan 表面，并检查硬件、队列、格式、可绘制尺寸及呈现模式。调用方先销毁交换链，再执行 `WsiRelease` 和关闭 X11 窗口。X11 Player 使用 Vulkan 设备命令、SPIR-V、交换链和 D32 深度附件。参见 [Khronos Xlib 表面接口](https://docs.vulkan.org/refpages/latest/refpages/source/vkCreateXlibSurfaceKHR.html)，[设备命令分派](https://docs.vulkan.org/refpages/latest/refpages/source/vkGetDeviceProcAddr.html)。
+
+在有 Vulkan GPU 和 X11／XWayland 的本机 Linux 环境可运行表面检查：
+
+```powershell
+. ./scripts/guard.ps1
+Invoke-BeProcess (Get-Wang) @('run','tests/VulkanX11Probe.wang') 30
+Invoke-BeProcess (Get-Wang) @('run','tests/VulkanX11Probe.wang','--','--present') 30
+pwsh -NoProfile -File tools/linux/compile-shaders.ps1 -OutDir build/linux-shaders
+Invoke-BeProcess (Get-Wang) @('run','tests/VulkanX11Probe.wang','--','--mesh','build/linux-shaders') 30
+```
+
+`VULKAN_X11_SURFACE_OK`、`VULKAN_X11_PRESENT_OK` 和 `VULKAN_X11_MESH_OK` 分别报告表面查询、清屏提交和网格提交。Linux 硬件验证待补。
+
+Linux x64 Player 使用本机 GNU Wang 工具链、X11／XWayland、Vulkan 驱动、`glslangValidator` 和 `spirv-val`。先执行 `pwsh -NoProfile -File tools/linux/test-player.ps1` 复核场景、SPIR-V 和 WBC。该检查也可在 Apple Silicon 使用同一 Wang Release 的 Embed，无窗口运行实际 Linux 目标 WBC。
+
+```powershell
+pwsh -NoProfile -File tools/player.ps1 linux -OutDir build/linux-color
+Push-Location build/linux-color
+try { ./BlackEnginePlayer } finally { Pop-Location }
+```
+
+`-Project` 接受无贴图、无音频的 3D 工程，按项目标识打包完整 WBC，并以固定 tick 执行。键盘绑定沿用工程配置。此轮支持固定素材包，贴图、2D、手柄、粒子、后处理和联机有明确拒绝。完整默认模板需要贴图和音频，因此当前只验证独立的无贴图工程副本。
 
 1. `vkGetInstanceProcAddr` 运行期探测，经 `vkCreateInstance` 枚举物理设备，输出 **GPU 名、Vulkan 版本和本地显存**。Windows 历史实测为 `NVIDIA GeForce RTX 2080 SUPER api=4211029 vram=7987.00 MB`。
 2. 离屏 image → clear → 拷贝到 host-visible buffer → map 回读链路打通（B8G8R8A8，transfer 路径）。
@@ -157,7 +211,7 @@ graphics: backend "metal" not available in this build
 
 ### Metal
 
-共享 GraphicsDevice 可以生成 MSL 并检查描述符，实际 Metal 设备还未接入。iOS Player 使用独立的 Metal 宿主。macOS Editor 需要将窗口合成、Scene 材质和选取一起迁到 Metal。
+共享 GraphicsDevice 可以生成 MSL 并检查描述符，实际 Metal 设备还未接入。iOS Player 使用独立的 Metal 宿主。macOS 的 Wang GUI Metal 探针验证了原生窗口呈现、深度和 RGB 拾取。独立试验程序读取工程烘焙的 21,678 个 BE2 三角形，在 Apple M4 上得到 1920×1080 Metal 读回。macOS Editor 仍需迁移窗口合成、Scene 材质和选取，正式游戏 Player 也需接入导出流程。
 
 ### 跨后端
 

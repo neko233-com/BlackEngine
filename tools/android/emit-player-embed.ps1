@@ -69,7 +69,7 @@ static bool ReadArray(WangEngine* engine,float* output,size_t capacity,size_t* c
 }
 static bool ReadEmitterDefaults(BeGame* game,int32_t* settings) {
     WangValue result{};
-    if(Call(game->engine,nullptr,"project_vfx_defaults",nullptr,0,&result)!=WANG_OK) return false;
+    if(Call(game->engine,"src/BePlayerVfx.wang","project_vfx_defaults",nullptr,0,&result)!=WANG_OK) return false;
     const uint64_t handle=wang_embed_result_handle(game->engine);
     if(!handle) return false;
     size_t count=0;
@@ -87,7 +87,7 @@ static uint64_t CreateEmitter(BeGame* game,const int32_t* settings) {
     WangValue args[9];
     for(size_t i=0;i<9;i++) args[i]=IntValue(settings[i+1]);
     WangValue result{};
-    if(Call(game->engine,nullptr,"project_vfx_create",args,9,&result)!=WANG_OK) return 0;
+    if(Call(game->engine,"src/BePlayerVfx.wang","project_vfx_create",args,9,&result)!=WANG_OK) return 0;
     return wang_embed_result_handle(game->engine);
 }
 static bool CreateGame(JNIEnv* env,jbyteArray bytecode,jboolean sprites,BeGame** output) {
@@ -198,7 +198,7 @@ Java_com_blackengine_player_PlayerGame_destroy(JNIEnv*,jclass,jlong raw) {
 extern "C" JNIEXPORT jint JNICALL
 Java_com_blackengine_player_ParticleBatch_mode(JNIEnv* env,jclass,jlong raw) {
     auto* game=reinterpret_cast<BeGame*>(raw);if(!game) return -1;
-    WangValue result{};if(Call(game->engine,nullptr,"project_vfx_canvas",nullptr,0,&result)!=WANG_OK || result.kind!=WANG_KIND_INT) {
+    WangValue result{};if(Call(game->engine,"src/BePlayerVfx.wang","project_vfx_canvas",nullptr,0,&result)!=WANG_OK || result.kind!=WANG_KIND_INT) {
         Fail(env,"Wang project_vfx_canvas failed");return -1;
     }
     return static_cast<jint>(1+result.i);
@@ -253,7 +253,7 @@ Java_com_blackengine_player_ParticleBatch_advance(JNIEnv* env,jclass,jlong raw,j
     }
     if(count==0) return JNI_TRUE;
     WangValue args[3]={HandleValue(fx->world),IntValue(count),IntValue(velocity)},result{};
-    if(Call(fx->game->engine,nullptr,"project_vfx_advance",args,3,&result)!=WANG_OK || result.kind!=WANG_KIND_INT || result.i<0) return JNI_FALSE;
+    if(Call(fx->game->engine,"src/BePlayerVfx.wang","project_vfx_advance",args,3,&result)!=WANG_OK || result.kind!=WANG_KIND_INT || result.i<0) return JNI_FALSE;
     fx->tick=result.i;return JNI_TRUE;
 }
 extern "C" JNIEXPORT jint JNICALL
@@ -267,7 +267,7 @@ Java_com_blackengine_player_ParticleBatch_draw(JNIEnv* env,jclass,jlong raw,jflo
     if(!fx->settings[1]){env->GetFloatArrayRegion(view,0,16,camera);if(env->ExceptionCheck()) return -1;camera[21]=float(height)/width;
         camera[93]=(std::min)(1.f,float(width)/height);camera[94]=float(width);camera[95]=float(height);camera[24]=yaw;}
     WangValue arg=HandleValue(fx->world),result{};size_t length=0;
-    if(Call(fx->game->engine,nullptr,"project_vfx_draw",&arg,1,&result)!=WANG_OK) return -1;
+    if(Call(fx->game->engine,"src/BePlayerVfx.wang","project_vfx_draw",&arg,1,&result)!=WANG_OK) return -1;
     const uint64_t handle=wang_embed_result_handle(fx->game->engine);
     if(!handle) return -1;
     if(wang_embed_value_len(fx->game->engine,handle,&length)!=WANG_OK || length%7 || length>4096*7){wang_embed_value_release(fx->game->engine,handle);return -1;}
@@ -296,7 +296,7 @@ extern "C" JNIEXPORT jlong JNICALL
 Java_com_blackengine_player_ParticleBatch_tick(JNIEnv*,jclass,jlong raw){auto* fx=reinterpret_cast<BeParticles*>(raw);return fx?fx->tick:-1;}
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_blackengine_player_ParticleBatch_hash(JNIEnv*,jclass,jlong raw){auto* fx=reinterpret_cast<BeParticles*>(raw);if(!fx)return -1;
-    WangValue arg=HandleValue(fx->world),result{};if(Call(fx->game->engine,nullptr,"project_vfx_hash",&arg,1,&result)!=WANG_OK || result.kind!=WANG_KIND_INT)return -1;return result.i;}
+    WangValue arg=HandleValue(fx->world),result{};if(Call(fx->game->engine,"src/BePlayerVfx.wang","project_vfx_hash",&arg,1,&result)!=WANG_OK || result.kind!=WANG_KIND_INT)return -1;return result.i;}
 '@
 [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($OutFile)))
 [IO.File]::WriteAllText([IO.Path]::GetFullPath($OutFile),$source,[Text.UTF8Encoding]::new($false))

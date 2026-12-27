@@ -1,7 +1,7 @@
 #requires -Version 7.5
 # Stage only engine sources. Never change the checkout to switch build profiles.
 param(
-    [Parameter(Mandatory,Position=0)][ValidateSet('windows','android','ios','web')][string]$Target,
+    [Parameter(Mandatory,Position=0)][ValidateSet('windows','macos','linux','android','ios','web')][string]$Target,
     [string]$Scene = "$PSScriptRoot/../assets/player.scene.json",
     [string]$Graph,
     [string]$Project,
@@ -67,6 +67,25 @@ if ($comparison) {
 if ($Target -eq 'windows') {
     $operation = if ($ReadbackOnly) { 'scene-readback' } else { 'package' }
     $graphics = & "$PSScriptRoot/windows/graphics.ps1" -Backend $GraphicsBackend -Operation $operation
+} elseif ($Target -eq 'linux') {
+    if ($ReadbackOnly) { throw 'Use tests/VulkanX11Probe.wang for the Linux Vulkan presentation probe' }
+    if ($GraphicsBackend -notin 'auto','vulkan') { throw 'Linux Player requires the Vulkan graphics backend' }
+    if (!$IsLinux -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64' -or
+        [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
+        throw 'Linux Vulkan Player builds require a native x64 Linux host'
+    }
+    if ($Bundle -or $UpdateUrl -or $PublicKey) { throw 'Linux Vulkan Player currently packages a fixed local asset set' }
+} elseif ($Target -eq 'macos') {
+    if (!$IsMacOS -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'Arm64' -or
+        [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'Arm64') {
+        throw 'macOS Metal Player builds require a native Apple Silicon arm64 host'
+    }
+    if (!$Project) { throw 'macOS Metal Player requires a gameplay project with a cooked BE2 scene and WBC gameplay' }
+    if ($Bundle -or $UpdateUrl -or $PublicKey -or $PreviewOnly -or $WatchCode -or $ReadbackOnly -or $VerifyInstall) {
+        throw 'macOS Metal Player currently packages one fixed local gameplay project'
+    }
+    . "$PSScriptRoot/apple/metal-host-lock.ps1"
+    $null=Resolve-BeMacMetalHost -Editor "$root/editor"
 } elseif ($ReadbackOnly -or $PSBoundParameters.ContainsKey('GraphicsBackend')) {
     throw 'Explicit graphics selection and hardware readback are Windows-only'
 }
@@ -300,7 +319,7 @@ try {
     Assert-BePlayerTree "$stage/src"
     # Route filtered rows and any ancestry through the same BE2 cooker.
     # The primitive constant emitter expects a flat, all-renderable list.
-    if ($modelInputs.Count -or $Project -or $geometry.Count -ne $doc.nodes.Count -or $doc.nodes.Where({ $null -ne $_['parent'] },'First').Count) {
+    if ($Target -in 'windows','macos','linux' -or $modelInputs.Count -or $Project -or $geometry.Count -ne $doc.nodes.Count -or $doc.nodes.Where({ $null -ne $_['parent'] },'First').Count) {
         $asset.BaseScene = "$stage/default.bemesh"
         $color = @{}
         if ($graphRgb) { $color.Tint = $graphRgb }
@@ -320,6 +339,11 @@ try {
         $entry = "$stage/web/Player.wang"
     }
     if ($Target -eq 'windows') { $entry = "$stage/src/WindowsPlayer.wang" }
+    if ($Target -eq 'macos') {
+        Copy-Item -LiteralPath "$PSScriptRoot/apple/MacMetalPlayer.wang" -Destination "$stage/src/MacMetalPlayer.wang"
+        Copy-Item -LiteralPath "$PSScriptRoot/apple/WangEmbedHost.wang" -Destination "$stage/src/WangEmbedHost.wang"
+        $entry = "$stage/src/MacMetalPlayer.wang"
+    }
     if ($Project) {
         if ($WatchCode) { $before = & "$PSScriptRoot/reload-schema.ps1" -Source "$Project/src" -PackageRoot $Project }
         if ($WatchCode -or $comparison) {
@@ -366,7 +390,7 @@ try {
             }
         }
         $asset.Game = $true
-        if ($Target -in 'android','windows','web') { $asset.KeyboardMap = $keyboardMap }
+        if ($Target -in 'android','windows','linux','web') { $asset.KeyboardMap = $keyboardMap }
         if ($null -ne $gamepadMap) { $asset.GamepadMap = $gamepadMap }
         if ($sprites) { $asset.Sprites = $true }
         if ($Project) { $asset.Project = $Project }
@@ -391,6 +415,15 @@ try {
                 $sessionInfo | ConvertTo-Json -Compress |
                     Set-Content -LiteralPath "$dest/source.json" -NoNewline -Encoding utf8NoBOM
             }
+        }
+        'linux' { & "$PSScriptRoot/linux/build.ps1" -OutDir $dest @asset }
+        'macos' {
+            if (!$Project -or !$asset.ContainsKey('ModuleDirectory') -or !$asset.ContainsKey('BaseScene')) {
+                throw 'macOS Metal Player requires a staged project, scene and WBC module set'
+            }
+            & "$PSScriptRoot/apple/pack-macos.ps1" -Entry $entry -OutDir $dest -BaseScene $asset.BaseScene `
+                -ModuleDirectory $asset.ModuleDirectory -Project $Project -Identity $identity -Width $Width -Height $Height `
+                -Game -KeyboardMap $keyboardMap
         }
         'android' {
             if (!$Project -or !$asset.ContainsKey('ModuleDirectory') -or !$asset.ContainsKey('BaseScene')) {
