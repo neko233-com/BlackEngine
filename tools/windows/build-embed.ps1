@@ -96,7 +96,9 @@ try {
     try {
         $archive=Join-Path $work 'release.zip'
         $source=Join-Path $work 'source'
-        & git -C $wangRoot archive --format=zip "--output=$archive" $tagCommit
+        # The upstream header has text=auto. A Windows checkout can otherwise
+        # rewrite its LF bytes to CRLF even when archiving a fixed commit.
+        & git --no-replace-objects -C $wangRoot -c core.autocrlf=false -c core.eol=lf archive --format=zip "--output=$archive" $tagCommit
         if ($LASTEXITCODE) { throw "Cannot archive Wang Release $tag" }
         Expand-Archive -LiteralPath $archive -DestinationPath $source
         $releaseHeader=Join-Path $source 'examples/embed/wang_embed.h'
