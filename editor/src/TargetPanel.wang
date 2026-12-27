@@ -1,0 +1,342 @@
+// A project provider can run only on the second Build click. Discovery and
+// planning use the engine's fixed CLI and exchange data across a worker queue.
+import gui;
+import "../../src/ui/TextField.wang" as field;
+import "SettingsSearch.wang" as search;
+import "Local.wang" as lang;
+import "ExtensionWorker.wang" as shell;
+import "PreferencesPanel.wang" as ui;
+import "Source.wang" as source;
+import "../../src/tools/TargetBuildConfig.wang" as config;
+@Version("1")
+
+let PANEL:int64=0x19191c;
+let RAIL:int64=0x111113;
+let TEXT:int64=0xf1f1f5;
+let MUTED:int64=0xababb4;
+let LINK:int64=0x72b5ff;
+let WARN:int64=0xf2ab70;
+
+fn Field(obj:json,key:string)->string{return Json.AsString(Json.Get(obj,key));}
+
+fn Run(engine:string,root:string,request:string,reply:Channel<string>){
+    let data=Json.Parse(request);
+    let action=Field(data,"action");let id=Field(data,"id");
+    let dev=Json.AsBool(Json.Get(data,"dev"));
+    let program=shell.TrustedShell(root);
+    if(program==""){reply.Send("!PowerShell 7.7+");return;}
+    let args:List<string> = ["-NoProfile","-NonInteractive","-File",engine+"/tools/build-target.ps1",
+                             "-Action",action,"-Project",root];
+    if(action!="List"){
+        args.Push("-Target");args.Push(id);
+        if(dev){args.Push("-Development");}
+        if(action=="Install"){
+            args.Push("-Repository");args.Push(Field(data,"repo"));
+            args.Push("-Commit");args.Push(Field(data,"commit"));
+        }
+        if(action=="Build" || action=="Add" || action=="Remove" || action=="Install"){args.Push("-Trusted");}
+    }
+    let result=Sys.Exec(program,args,engine);
+    if(Json.AsI64(Json.Get(result,"code"))!=0){
+        let lines=Field(result,"stderr").Trim().Split("\n");
+        var detail=action;
+        for line in lines{
+            if(line.Contains(" | ") && !line.Contains("throw ")){detail=line.Trim();}
+        }
+        if(detail.Len()>192){detail=detail.Substr(0,192);}
+        reply.Send("!"+detail);return;
+    }
+    let text=Field(result,"stdout").Trim();
+    if(text.Len()>524288 || !source.Valid(text)){reply.Send("!Invalid target response");return;}
+    reply.Send("+"+text);
+}
+
+class Job {worker:Task;reply:Channel<string>;action:string;}
+
+pub fn Extension(id:string)->bool{return config.ValidId(id);}
+
+pub class Panel {
+    project:string;engine:string;builtins:List<string>;items:List<json>;removed:List<string>;first:int32;
+    selected:string;installed:bool;next:string;dev:bool;confirm:bool;removing:bool;
+    adding:bool;git:bool;inputs:List<field.Field>;focus:int32;
+    error:string;done:string;plan:config.BuildConfig;jobs:List<Job>;
+
+    pub fn Busy()->bool{return self.jobs.Len()>0;}
+    pub fn Listing()->bool{return self.Busy() && self.jobs.Get(0).action=="List";}
+    pub fn Building()->bool{
+        if(!self.Busy()){return false;}
+        let a=self.jobs.Get(0).action;
+        return a!="List" && a!="Plan";
+    }
+    fn Start(action:string){
+        self.confirm=false;self.removing=false;
+        if(self.Busy()){return;}
+        self.error="";self.done="";
+        let reply:Channel<string> = Channel.Create(1);
+        let data=Json.Object();
+        var id=self.selected;
+        if(action=="Add" || action=="Install"){id=self.inputs.Get(0).value;}
+        Json.Put(data,"action",Json.FromString(action));Json.Put(data,"id",Json.FromString(id));
+        if(action=="Install"){
+            Json.Put(data,"repo",Json.FromString(self.inputs.Get(1).value));
+            Json.Put(data,"commit",Json.FromString(self.inputs.Get(2).value));
+        }
+        Json.Put(data,"dev",Json.FromBool(self.dev));
+        let task=Task.Launch(Run,self.engine,self.project,Json.Stringify(data),reply);
+        self.jobs.Push(new Job{worker:task,reply:reply,action:action});
+    }
+    pub fn Load(engine:string,root:string,id:string){
+        if(self.Busy()){return;}
+        self.adding=false;
+        if(root!=self.project){self.dev=false;self.first=0;}
+        self.project=root;self.engine=engine;self.items.Clear();self.removed.Clear();self.first=0;
+        self.selected=id;self.installed=false;self.plan=config.Empty();self.Start("List");
+    }
+    pub fn Name(id:string,zh:bool)->string{
+        if(id=="harmonyos"){return lang.Pick(zh,"鸿蒙 HarmonyOS","HarmonyOS");}
+        for row in self.items{
+            if(Field(row,"id")==id){
+                if(zh){return Field(row,"nameZh");}return Field(row,"name");
+            }
+        }
+        return id;
+    }
+    pub fn Count()->int32{return 7+self.items.Len();}
+    pub fn Id(row:int32)->string{
+        if(row<7){return self.builtins.Get(row);}
+        return Field(self.items.Get(row-7),"id");
+    }
+    pub fn Scroll(step:int32){
+        self.first=Math.Imax(0,Math.Imin(self.Count()-7,self.first+step)) as int32;
+    }
+    fn Reveal(row:int32){
+        if(row<self.first){self.first=row;}
+        if(row>=self.first+7){self.first=row-6;}
+    }
+    pub fn Select(id:string){
+        self.selected=id;self.adding=false;self.confirm=false;self.removing=false;
+        self.plan=config.Empty();self.done="";self.error="";
+        if(!Extension(id)){self.installed=false;return;}
+        if(self.Busy()){return;}
+        self.installed=false;
+        if(id=="harmonyos"){
+            self.installed=self.harmony;self.Reveal(6);
+        }else{
+            for i in 0..self.items.Len(){
+                if(self.Id(7+(i as int32))==id){self.installed=true;self.Reveal(7+(i as int32));break;}
+            }
+            if(!self.installed){self.next="windows";self.selected="windows";self.first=0;return;}
+        }
+        self.Start("Plan");
+    }
+    harmony:bool;
+    fn Finish()->string{
+        let job=self.jobs.Get(0);
+        let ok=job.worker.Join();
+        job.reply.Close();self.jobs.Clear();
+        if(ok && job.reply.Len()==1){return job.reply.Receive();}
+        return "!Platform worker stopped";
+    }
+    pub fn Close(){if(self.Busy()){self.Finish();}}
+    pub fn Poll()->bool{
+        if(!self.Busy() || !self.jobs.Get(0).worker.IsDone()){return false;}
+        let action=self.jobs.Get(0).action;
+        let raw=self.Finish();
+        let data=raw.Substr(1,raw.Len()-1);
+        if(!raw.StartsWith("+")){self.error=data;return true;}
+        if(action=="List"){
+            let catalog=Json.Parse(data);
+            let rows=Json.Get(catalog,"targets");self.harmony=false;
+            for i in 0..Json.Len(rows){
+                let item=Json.Get(rows,"["+ToString(i)+"]");
+                let id=Field(item,"id");
+                if(!config.ValidId(id)){continue;}
+                if(id=="harmonyos"){self.harmony=Json.AsBool(Json.Get(item,"installed"));}
+                else{self.items.Push(item);}
+            }
+            let hidden=Json.Get(catalog,"removed");
+            for i in 0..Json.Len(hidden){self.removed.Push(Field(hidden,"["+ToString(i)+"]"));}
+            self.Scroll(0);self.Select(self.selected);
+        }else if(action=="Build" || action=="Install" || action=="Add" || action=="Remove"){
+            let status=Json.Parse(data);
+            var id=self.selected;
+            if(action=="Install" || action=="Add"){id=self.inputs.Get(0).value;}
+            if(Field(status,"target")!=id || !Json.AsBool(Json.Get(status,"ok"))){self.error="Invalid target result";}
+            else if(action=="Build"){self.done=action;}
+            else{
+                if(action=="Remove"){id="windows";self.first=0;}
+                self.next=id;self.Load(self.engine,self.project,id);
+            }
+        }else{
+            let c=config.Decode(data);
+            if(c.error!="" || c.target!=self.selected || c.development!=self.dev){
+                self.plan=config.Empty();self.error="BuildConfig";return true;
+            }
+            self.plan=c;self.done=action;
+        }
+        return true;
+    }
+    fn Focus(at:int32){
+        field.Blur(self.inputs.Get(self.focus));self.focus=at;
+        let input=self.inputs.Get(at);field.Focus(input,input.value);
+    }
+    pub fn Input(v:gui.Ui,shift:bool){
+        if(self.Busy()){return;}
+        if(v.key==27){self.adding=false;self.error="";return;}
+        if(v.key==9 && self.git){self.Focus((self.focus+1)%3);return;}
+        if(search.Type(self.inputs.Get(self.focus),v,shift)){self.error="";}
+    }
+    pub fn Valid()->bool{
+        let id=self.inputs.Get(0).value;
+        if(!config.ValidId(id)){return false;}
+        if(!self.git){return id!="harmonyos" || self.removed.Contains(id);}
+        let url=self.inputs.Get(1).value;
+        let sha=self.inputs.Get(2).value.ToLower();
+        if(!url.StartsWith("https://") || url.Contains("@") || url.Contains("?") || url.Contains("#") || sha.Len()!=40){return false;}
+        for i in 0..40{if(!"0123456789abcdef".Contains(sha.Substr(i as int32,1))){return false;}}
+        return true;
+    }
+    pub fn Click(id:string,allowed:bool){
+        if(self.Busy()){return;}
+        let confirmed=self.confirm;self.confirm=false;
+        let removing=self.removing;self.removing=false;
+        if(id=="providers:prev"){self.Scroll(-7);return;}
+        if(id=="providers:next"){self.Scroll(7);return;}
+        if(id=="providers:reload"){self.Load(self.engine,self.project,self.selected);return;}
+        if(id=="providers:add"){
+            self.adding=true;self.git=false;self.error="";
+            for f in self.inputs{field.Focus(f,"");field.Blur(f);}
+            self.Focus(0);return;
+        }
+        if(self.adding){
+            if(id=="providers:back"){self.adding=false;self.error="";}
+            if(id=="providers:local" || id=="providers:git"){self.git=id=="providers:git";self.Focus(0);}
+            if(id=="providers:id"){self.Focus(0);}
+            if(id=="providers:url" && self.git){self.Focus(1);}
+            if(id=="providers:sha" && self.git){self.Focus(2);}
+            if(id=="providers:restore" && self.removed.Len()>0){
+                var next:int32=0;
+                for i in 0..self.removed.Len(){
+                    if(self.removed.Get(i as int32)==self.inputs.Get(0).value){next=(i as int32)+1;}
+                }
+                self.Focus(0);field.Focus(self.inputs.Get(0),self.removed.Get(next%self.removed.Len()));
+            }
+            if(id=="providers:create" && allowed && self.Valid()){
+                if(self.git){self.Start("Install");}else{self.Start("Add");}
+            }
+            return;
+        }
+        if(!allowed){return;}
+        if(id=="providers:minus" && self.installed && Extension(self.selected)){self.removing=true;self.error="";self.done="";return;}
+        if(id=="providers:remove" && removing && self.installed){self.Start("Remove");return;}
+        if(self.plan.error!=""){return;}
+        if(id=="providers:mode"){self.dev=!self.dev;self.Select(self.selected);}
+        if(id=="providers:export"){self.Start("ExportConfig");}
+        if(id=="providers:build" && self.installed){
+            if(!confirmed){self.done="";self.error="";self.confirm=true;return;}
+            self.Start("Build");
+        }
+    }
+}
+
+pub fn New()->Panel{
+    return new Panel{project:"",engine:"",builtins:["windows","wechat","douyin","web","android","ios","harmonyos"],items:List.New(),removed:List.New(),first:0,selected:"windows",
+        installed:false,harmony:false,next:"",dev:false,confirm:false,removing:false,adding:false,git:false,
+        inputs:[field.Create(32),field.Create(512),field.Create(40)],focus:0,
+        error:"",done:"",plan:config.Empty(),jobs:List.New()};
+}
+
+fn Row(v:gui.Ui,x:int64,y:int64,label:string,value:string){
+    gui.label(v,x+6,y,154,label,MUTED,PANEL);gui.label(v,x+168,y,494,value,TEXT,PANEL);
+}
+
+fn Input(m:Panel,v:gui.Ui,x:int64,y:int64,index:int32,id:string,label:string,hint:string){
+    gui.label(v,x+6,y+3,150,label,MUTED,PANEL);
+    let f=m.inputs.Get(index);
+    var edge:int64=0x39393e;var fg=TEXT;
+    if(f.focused){edge=LINK;}
+    gui.box(v,x+168,y,494,29,edge);gui.box(v,x+169,y+1,492,27,RAIL);
+    var text=search.Display(f,480);if(text==""){text=hint;fg=MUTED;}
+    gui.label(v,x+176,y+3,478,text,fg,RAIL);
+    gui.hit(v,"prefs:providers:"+id,x+168,y,494,29);
+}
+
+pub fn Draw(m:Panel,v:gui.Ui,zh:bool,x:int64,y:int64,allowed:bool){
+    var title=m.Name(m.selected,zh);
+    if(m.adding){title=lang.Pick(zh,"添加目标平台","Add build target");}
+    gui.label(v,x,y,370,title,TEXT,PANEL);
+    gui.box(v,x,y+32,674,1,0x333338);
+    let c=m.plan;
+    var path="Editor/BuildTargets/"+m.selected+"/Build.wang";
+    var status=lang.Pick(zh,"构建会运行此项目中的 Wang 代码。","Build runs this project's Wang code.");
+    var fg=MUTED;
+    if(m.adding){
+        ui.Button(v,x+6,y+48,166,"providers:local",lang.Pick(zh,"本地平台","Local target"),!m.git,!m.Busy(),PANEL);
+        ui.Button(v,x+178,y+48,166,"providers:git",lang.Pick(zh,"从 Git 安装","Install from Git"),m.git,!m.Busy(),PANEL);
+        Input(m,v,x,y+102,0,"id",lang.Pick(zh,"平台 ID","Target ID"),"my-platform");
+        let id=m.inputs.Get(0).value;
+        path="Editor/BuildTargets/"+id;
+        if(m.git){
+            Input(m,v,x,y+149,1,"url",lang.Pick(zh,"仓库地址","Repository"),"https://…");
+            Input(m,v,x,y+196,2,"sha",lang.Pick(zh,"提交 SHA","Commit SHA"),lang.Pick(zh,"40 位十六进制","40 hex characters"));
+            status=lang.Pick(zh,"只安装指定版本的清单和 Wang 源码，安装时不会运行脚本。","Install the manifest and Wang sources from this commit. Scripts stay inactive.");
+        }else{
+            if(m.removed.Len()>0){
+                ui.Button(v,x+6,y+148,154,"providers:restore",lang.Pick(zh,"选择已移除项","Pick removed"),false,!m.Busy(),PANEL);
+                gui.label(v,x+168,y+150,491,m.removed.Join("  ·  "),LINK,PANEL);
+            }
+            gui.label(v,x+6,y+207,655,lang.Pick(zh,"小写字母开头，可用数字、短横线和下划线，最多 32 个字符。","Start with a lowercase letter. Use up to 32 letters, digits, hyphens or underscores."),MUTED,PANEL);
+            status=lang.Pick(zh,"创建场景导出示例。在 code 中修改 target.json 和 Build.wang。","Create a scene exporter. Edit target.json and Build.wang in code.");
+            if(m.removed.Contains(id)){status=lang.Pick(zh,"恢复原来的平台和所有源码。","Restore the target and all its source files.");}
+        }
+    }else{
+        gui.label(v,x+380,y,288,"BuildConfig   /   "+m.selected,LINK,PANEL);
+        if(c.error==""){
+            Row(v,x,y+46,lang.Pick(zh,"产物类型","Artifact"),c.artifact);
+            Row(v,x,y+76,lang.Pick(zh,"应用标识","Application ID"),c.applicationId);
+            Row(v,x,y+106,lang.Pick(zh,"版本","Version"),c.version+"   #"+c.build);
+            Row(v,x,y+136,lang.Pick(zh,"场景","Scene"),c.scene);
+            Row(v,x,y+166,lang.Pick(zh,"分辨率","Resolution"),ToString(c.width)+" × "+ToString(c.height));
+            Row(v,x,y+196,lang.Pick(zh,"输出目录","Output"),c.output);
+            var mode=lang.Pick(zh,"发布","Release");if(m.dev){mode=lang.Pick(zh,"开发","Development");}
+            gui.label(v,x+6,y+231,150,lang.Pick(zh,"构建模式","Build mode"),MUTED,PANEL);
+            ui.Button(v,x+168,y+228,178,"providers:mode",mode,m.dev,!m.Busy() && allowed,PANEL);
+        }
+        if(!m.installed){status=lang.Pick(zh,"可以导出配置。安装该平台的打包脚本后可构建。","Export a config now. Install a provider to build.");}
+        if(m.done=="ExportConfig"){status=lang.Pick(zh,"已导出配置","Configuration exported");fg=LINK;path=c.output+"/BuildConfig.json";}
+        if(m.done=="Build"){status=lang.Pick(zh,"构建完成","Build complete");fg=LINK;path=c.output;}
+        if(m.confirm){fg=WARN;status=lang.Pick(zh,"信任此项目并运行下方脚本？脚本可读写本机文件。","Trust this project? The script can read and write local files.");}
+        if(m.removing){
+            fg=WARN;status=lang.Pick(zh,"移除平台后保留源码。通过 + 输入相同 ID 即可恢复。","Keep sources in this folder. Restore with + and the same ID.");
+            path="Editor/BuildTargets/.removed/"+m.selected;
+        }
+    }
+    gui.box(v,x,y+276,674,1,0x333338);
+    if(!allowed){status=lang.Pick(zh,"请保存工程并等待当前任务完成。","Save changes and wait for the current task.");}
+    if(m.error!=""){fg=WARN;status=lang.Pick(zh,"请检查平台清单和构建工具","Check the target manifest and build tools");path=m.error;}
+    if(m.Busy()){fg=LINK;status=m.jobs.Get(0).action+" …";}
+    gui.label(v,x,y+296,670,status,fg,PANEL);gui.label(v,x,y+328,670,path,MUTED,PANEL);
+}
+
+pub fn Foot(m:Panel,v:gui.Ui,zh:bool,x:int64,y:int64,allowed:bool){
+    if(m.adding || m.removing){
+        ui.Button(v,x+500,y+14,148,"providers:back",lang.Pick(zh,"取消","Cancel"),false,!m.Busy(),RAIL);
+        if(m.adding){
+            var action=lang.Pick(zh,"添加平台","Add target");
+            if(m.git){action=lang.Pick(zh,"信任并安装","Trust and install");}
+            else if(m.removed.Contains(m.inputs.Get(0).value)){action=lang.Pick(zh,"恢复平台","Restore target");}
+            ui.Button(v,x+660,y+14,240,"providers:create",action,true,allowed && !m.Busy() && m.Valid(),RAIL);
+        }else{ui.Button(v,x+660,y+14,240,"providers:remove",lang.Pick(zh,"确认移除","Remove target"),true,allowed && !m.Busy(),RAIL);}
+        return;
+    }
+    let ready=allowed && !m.Busy() && m.plan.error=="";
+    ui.Button(v,x+16,y+14,140,"providers:reload",lang.Pick(zh,"刷新平台","Refresh targets"),false,!m.Busy(),RAIL);
+    if(m.installed){
+        ui.Button(v,x+164,y+14,134,"providers:definition","target.json",false,!m.Busy(),RAIL);
+        ui.Button(v,x+306,y+14,140,"providers:edit","Build.wang",false,!m.Busy(),RAIL);
+    }
+    ui.Button(v,x+460,y+14,204,"providers:export",lang.Pick(zh,"导出配置","Export config"),false,ready,RAIL);
+    var caption=lang.Pick(zh,"构建","Build");
+    if(m.confirm){caption=lang.Pick(zh,"信任并构建","Trust and build");}
+    ui.Button(v,x+674,y+14,226,"providers:build",caption,true,ready && m.installed,RAIL);
+}

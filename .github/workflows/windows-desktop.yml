@@ -2,8 +2,8 @@ name: Windows desktop artifacts
 on:
   workflow_dispatch:
     inputs:
-      compiler:
-        description: Reviewed Wang main commit (full SHA)
+      sdk:
+        description: Published Wang Embed SDK source commit (full SHA)
         required: true
         type: string
 
@@ -18,10 +18,10 @@ jobs:
     runs-on: windows-2025
     timeout-minutes: 60
     steps:
-      - name: Verify compiler revision
+      - name: Verify SDK revision
         shell: pwsh
         env:
-          REV: ${{ inputs.compiler }}
+          REV: ${{ inputs.sdk }}
         run: |
           if ($env:REV -cnotmatch '^[a-f0-9]{40}$') { throw 'Expected full source revision' }
           git config --global core.longpaths true
@@ -34,7 +34,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           repository: neko233-com/wang-mig
-          ref: ${{ inputs.compiler }}
+          ref: ${{ inputs.sdk }}
           path: wang
           persist-credentials: false
       - name: Prepare PowerShell and WiX
@@ -49,41 +49,57 @@ jobs:
           dotnet tool install wix --version 5.0.2 --tool-path "$env:RUNNER_TEMP\wix"
           "WIX_EXE=$env:RUNNER_TEMP\wix\wix.exe" | Out-File -Append -FilePath $env:GITHUB_ENV
           "DOTNET_ROLL_FORWARD=Major" | Out-File -Append -FilePath $env:GITHUB_ENV
+      - name: Verify the published Editor compiler and prepare the SDK build
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $record = Get-Content BlackEngine/editor/wang-release.json -Raw | ConvertFrom-Json -AsHashtable
+          $pin = $record.assets['windows-x64']
+          if ($record.version -cnotmatch '^\d+\.\d+\.\d+$' -or $record.tag -cne "v$($record.version)" -or
+              $record.commit -cne (git -C wang rev-parse HEAD) -or
+              $pin.archive -cne "wang-$($record.version)-x86_64-pc-windows-msvc.msi") {throw 'Unexpected Wang Editor pin'}
+          $msi = Join-Path $env:RUNNER_TEMP $pin.archive
+          $out = Join-Path $env:RUNNER_TEMP 'wang-editor-cli'
+          Invoke-WebRequest "https://github.com/neko233-com/wang-mig/releases/download/$($record.tag)/$($pin.archive)" -OutFile $msi
+          if ((Get-FileHash $msi).Hash.ToLowerInvariant() -cne $pin.archiveSha256) {throw 'Wang Editor archive hash mismatch'}
+          $install = Start-Process -FilePath msiexec.exe -ArgumentList @('/a',"`"$msi`"",'/qn',"TARGETDIR=`"$out`"") -Wait -PassThru
+          if ($install.ExitCode) {throw "Wang administrative extraction failed ($($install.ExitCode))"}
+          $files = @(Get-ChildItem -LiteralPath $out -Filter 'wang.exe' -Recurse -File)
+          if ($files.Count -ne 1 -or (Get-FileHash $files[0].FullName).Hash.ToLowerInvariant() -cne $pin.compilerSha256) {
+            throw 'Unexpected Wang Editor executable'
+          }
+          $version = & $files[0].FullName --version
+          if ($LASTEXITCODE -or $version -cne "wang $($record.version)") {throw 'Wang version mismatch'}
+          $help = & $files[0].FullName run --help
+          if ($LASTEXITCODE -or ($help -join "`n") -cnotmatch '(?m)^\s*--editor-entry(?:\s|$)') {throw 'Missing editor entry support'}
+          "WANG_EXE=$($files[0].FullName)" | Out-File -Append -FilePath $env:GITHUB_ENV
+          rustup target add wasm32-unknown-unknown
+          if ($LASTEXITCODE) {exit $LASTEXITCODE}
       - id: wang-cache
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
-            wang/target
             ~/.cargo/registry
             ~/.cargo/git
-          key: windows-x64-wang-${{ inputs.compiler }}
-          restore-keys: windows-x64-wang-
-      - name: Build Wang Release for the native x64 host
+          key: windows-x64-sdk-${{ inputs.sdk }}
+          restore-keys: windows-x64-sdk-
+      - name: Fetch locked SDK dependencies for the offline build
         working-directory: wang
         shell: pwsh
-        env:
-          COMPILER_CACHE_HIT: ${{ steps.wang-cache.outputs.cache-hit }}
         run: |
-          if ($env:COMPILER_CACHE_HIT -eq 'true' -and (Test-Path -LiteralPath './target/release/wang.exe')) {
-            & ./target/release/wang.exe --version
-            if (!$LASTEXITCODE) {exit 0}
-          }
-          pwsh -NoProfile -File ./scripts/build-aot-runtime.ps1
-          if ($LASTEXITCODE) {exit $LASTEXITCODE}
-          cargo build --locked --release -p wang-cli -j 2
+          cargo fetch --locked --target x86_64-pc-windows-msvc --target wasm32-unknown-unknown
       - name: Cache compiler dependencies
         if: ${{ !cancelled() && steps.wang-cache.outputs.cache-hit != 'true' && steps.wang-cache.outcome == 'success' }}
         continue-on-error: true
         uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: |
-            wang/target
             ~/.cargo/registry
             ~/.cargo/git
-          key: windows-x64-wang-${{ inputs.compiler }}
+          key: windows-x64-sdk-${{ inputs.sdk }}
       - name: Verify editor and package ZIP and MSI
         env:
-          BE_WINDOWS_EMBED_COMMIT: ${{ inputs.compiler }}
+          BE_WINDOWS_EMBED_COMMIT: ${{ inputs.sdk }}
         shell: pwsh
         working-directory: BlackEngine
         run: |

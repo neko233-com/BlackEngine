@@ -1,8 +1,10 @@
 import "CodeMetrics.wang" as metrics;
 import "CodeBuffer.wang" as code;
+import "CodeSyntax.wang" as syntax;
 import "CodeFiles.wang" as files;
 import "CodeHelp.wang" as help;
 import "Browser.wang" as browser;
+import "ProjectOrder.wang" as ordering;
 import "Local.wang" as lang;
 import "../../src/ui/TextField.wang" as field;
 @Version("1")
@@ -56,7 +58,7 @@ pub fn Action(key:int64,ctrl:bool,shift:bool)->string{
 }
 pub class Session {
     root:string;zh:bool;trusted:bool;scriptSaved:bool;tabs:List<code.Buffer>;active:int32;
-    scans:List<browser.View>;listed:int32;paths:List<string>;fileTop:int64;
+    scans:List<browser.View>;listed:int32;paths:List<string>;order:ordering.Index;fileTop:int64;
     guide:help.Guide;docs:bool;section:string;topic:int32;docTop:int64;detail:int64;detailLimit:int64;
     mode:string;query:field.Field;needle:string;notice:string;prompt:string;
     dragging:bool;reveal:bool;outlineTop:int64;tabStart:int32;
@@ -99,12 +101,12 @@ pub class Session {
     }
     pub fn Dispose(){
         if(self.scans.Len()>0){browser.Close(self.scans.Get(0));self.scans.Clear();}
-        self.tabs.Clear();self.paths.Clear();self.active= -1;self.root="";self.trusted=false;
+        self.tabs.Clear();self.paths.Clear();self.order.Clear();self.active= -1;self.root="";self.trusted=false;
         self.mode="";self.prompt="";self.notice="";self.dragging=false;self.needle="";
     }
     pub fn Refresh(){
         if(self.scans.Len()>0){browser.Close(self.scans.Get(0));self.scans.Clear();}
-        self.scans.Push(browser.Inventory(self.root));self.listed=0;self.fileTop=0;self.paths.Clear();
+        self.scans.Push(browser.Inventory(self.root));self.listed=0;self.fileTop=0;self.paths.Clear();self.order.Clear();
     }
     pub fn Scan()->bool{
         if(self.scans.Len()==0){return false;}
@@ -113,7 +115,13 @@ pub class Session {
         let before=self.paths.Len();
         while(self.listed<b.entries.Len()){
             let item=b.entries.Get(self.listed);self.listed+=1;
-            if(!item.folder && files.Supports(item.path)){self.paths.Push(item.path);}
+            if(!item.folder && files.Supports(item.path)){
+                // Browser.Inventory appends in discovery order. Keep those IDs
+                // stable for clicks while sharing Project's natural row order.
+                var dir="";
+                if(item.path!=item.name){dir=item.path.Substr(0,item.path.Len()-item.name.Len()-1);}
+                self.paths.Push(item.path);self.order.Add(dir,item.name,false);
+            }
         }
         return before!=self.paths.Len() || (changed && !b.more);
     }
@@ -129,7 +137,7 @@ pub class Session {
         if(self.tabs.Len()>=12){self.notice=lang.Pick(self.zh,"请先关闭一个标签页","Close a tab before opening another");return false;}
         let disk=files.Read(self.root,path);
         if(!disk.ok){
-            self.notice=lang.Pick(self.zh,"无法读取普通 UTF-8 脚本（上限 256 KiB）","Cannot read a regular UTF-8 script (256 KiB limit)")+"    "+path;
+            self.notice=lang.Pick(self.zh,"无法读取普通 UTF-8 文件（上限 256 KiB）","Cannot read a regular UTF-8 file (256 KiB limit)")+"    "+path;
             return false;
         }
         self.tabs.Push(code.New(path,disk.text));self.Activate(self.tabs.Len()-1);return true;
@@ -178,7 +186,8 @@ pub class Session {
         if(!self.trusted){self.prompt="trust";return;}
         let status=files.Save(self.root,b,self.trusted);
         if(status=="saved"){
-            if(b.path.StartsWith("Editor/") && b.path.ToLower().EndsWith(".wang")){self.scriptSaved=true;}
+            if(b.path.StartsWith("Editor/") && !b.path.StartsWith("Editor/BuildTargets/") &&
+                b.path.ToLower().EndsWith(".wang")){self.scriptSaved=true;}
             self.notice=lang.Pick(self.zh,"已保存","Saved")+"    "+b.path;}
         else if(status.StartsWith("schema")){self.notice=lang.Pick(self.zh,"模块声明无效，未保存","Invalid module declaration. File unchanged.")+"    "+status;}
         else if(status=="conflict"){self.notice=lang.Pick(self.zh,"磁盘内容已变，未覆盖。请复制修改或重新载入。","Disk changed. Copy edits or reload. Nothing overwritten.");}
@@ -228,12 +237,13 @@ pub class Session {
     }
     fn Jump(word:string)->bool{
         if(word=="" || word.Len()>128){return false;}
+        let context=self.tabs.Get(self.active).Context();
         for j in 0..self.tabs.Len(){
             let index=(self.active+(j as int32))%self.tabs.Len();
             let b=self.tabs.Get(index);
             for i in 0..b.symbols.Len(){
                 let symbol=b.symbols.Get(i as int32);
-                if(symbol.name==word){
+                if(symbol.name==word && b.page.Context(symbol.at)==context){
                     self.Activate(index);
                     b.Select(symbol.at,symbol.at+word.Len());return true;
                 }
@@ -270,8 +280,10 @@ pub class Session {
             for i in 0..self.guide.pages.Len(){if(self.guide.pages.Get(i as int32).title.ToLower()==q.ToLower()){self.Topic(i as int32);return;}}
             for i in 0..self.guide.pages.Len(){if(self.Matches(i as int32)){self.Topic(i as int32);return;}}
         }else if(self.mode=="files"){
-            for i in 0..self.paths.Len(){
-                let path=self.paths.Get(i as int32);if(self.PathMatches(path)){self.Open(path);return;}
+            if(self.paths.Contains(q)){self.Open(q);return;}
+            for i in 0..self.order.ids.Len(){
+                let path=self.paths.Get(self.order.ids.Get(i as int32) as int32);
+                if(self.PathMatches(path)){self.Open(path);return;}
             }
         }else if(self.mode=="goto" && self.active>=0 && q.Len()>0 && q.Len()<=8){
             for i in 0..q.Len(){if(!"0123456789".Contains(q.Substr(i as int32,1))){self.notice=lang.Pick(self.zh,"请输入行号","Enter a line number");return;}}
@@ -292,7 +304,8 @@ pub class Session {
         let before=b.caret-prefix.Len();
         let tagged=before>0 && b.text.Substr((before-1) as int32,1)=="@";
         let scoped=before>=8 && b.text.Substr((before-8) as int32,8)=="@Editor.";
-        if(tagged || scoped){
+        let context=b.Context();
+        if(context=="Wang" && (tagged || scoped)){
             let names="Inspector ProjectSettings Button Toolbar Preview ShowIf EnableIf OnValueChanged Inspect Register Label Default Range Step Dropdown Group Tooltip ReadOnly Required Order HideInInspector FormerlySerializedAs Min Max Only Host".Split(" ");
             for i in 0..names.Len(){
                 let short=names.Get(i as int32);
@@ -305,12 +318,22 @@ pub class Session {
             self.reveal=true;self.mode="complete";return;
         }
         for i in 0..self.tabs.Len(){
-            let list=self.tabs.Get((self.active+(i as int32))%self.tabs.Len()).symbols;
-            for j in 0..list.Len(){self.Suggest(list.Get(j as int32).name,prefix);}
+            let source=self.tabs.Get((self.active+(i as int32))%self.tabs.Len());
+            let list=source.symbols;
+            for j in 0..list.Len(){
+                if(self.choices.Len()>=8){break;}
+                let symbol=list.Get(j as int32);
+                if(source.page.Context(symbol.at)==context){self.Suggest(symbol.name,prefix);}
+            }
         }
-        for i in 0..self.guide.pages.Len(){
-            let words=self.guide.pages.Get(i as int32).keywords.Split(" ");
+        if(context!="Wang" && context!="BEUI"){
+            let words=syntax.Words(context).Split(" ");
             for j in 0..words.Len(){self.Suggest(words.Get(j as int32),prefix);}
+        }else{
+            for i in 0..self.guide.pages.Len(){
+                let words=self.guide.pages.Get(i as int32).keywords.Split(" ");
+                for j in 0..words.Len(){self.Suggest(words.Get(j as int32),prefix);}
+            }
         }
         if(self.choices.Len()==0){self.notice=lang.Pick(self.zh,"没有匹配的补全项","No completions");return;}
         self.reveal=true;self.mode="complete";
@@ -364,7 +387,7 @@ pub class Session {
         }
         if(action=="next"){self.Find();return;}
         if(action=="definition"){
-            if(!self.Jump(b.Word())){self.notice=lang.Pick(self.zh,"打开的脚本中未找到声明","No declaration in open scripts");}
+            if(!self.Jump(b.Word())){self.notice=lang.Pick(self.zh,"打开的文件中未找到声明","No declaration in open files");}
             return;
         }
         var ok=true;
@@ -377,6 +400,6 @@ pub class Session {
 }
 pub fn New()->Session{
     return new Session{root:"",zh:false,trusted:false,scriptSaved:false,tabs:List.New(),active:-1,scans:List.New(),
-        listed:0,paths:List.New(),fileTop:0,guide:help.Build(false),docs:true,section:"Wang",topic:0,docTop:0,detail:0,detailLimit:0,
+        listed:0,paths:List.New(),order:ordering.New(),fileTop:0,guide:help.Build(false),docs:true,section:"Wang",topic:0,docTop:0,detail:0,detailLimit:0,
         mode:"",query:field.Create(96),needle:"",notice:"",prompt:"",dragging:false,reveal:true,outlineTop:0,tabStart:0,widths:metrics.New(),choices:List.New(),choice:0};
 }

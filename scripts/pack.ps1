@@ -40,7 +40,8 @@ if ($Msi -or $Both) {
     if ($wixVersion -notmatch '^(5|7)\.') { throw "BlackEngine Tools MSI requires WiX 5 or 7, found $wixVersion." }
     $wix = $candidate
 }
-$wang = Get-Wang
+. "$root/editor/tools/resolve-compiler.ps1"
+$wang = Resolve-EditorCompiler
 
 $dist = Join-Path $root "dist"
 $pkgName = $release.name

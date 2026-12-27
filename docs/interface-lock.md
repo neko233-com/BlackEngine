@@ -2,9 +2,20 @@
 
 Frozen contract for parallel lanes. **Do not change a signature here without editing this file in the same commit.**
 
+### 项目打包平台与 code
+
+- `tools/be.ps1 target List|Plan|ExportConfig|Build|Install|Add|Remove` 调用 `tools/build-target.ps1`。项目在 `Editor/BuildTargets/<id>/` 声明 `be.build-target/1` 和 `Build.wang`。项目根目录为工作目录，入口接收一个相对路径 `build/targets/<id>/BuildConfig.json`。字段类型见 [构建目标协议](build-targets.md) 和 `src/tools/TargetBuildConfig.wang` 的 `Decode(text) -> BuildConfig`。仅 Build 会执行代码，Build、Install、Add 和 Remove 要求单独授权。平台扩展不参与编辑器回调的自动重载。
+- `ScriptIde.RootDocument` 与 `WebDocument` 共同限定 code 与 Project 接受的文档。打开 Markdown、HTML、CSS、JavaScript 和 TypeScript 时仅解析源文本。平台清单可在 code 修改，手动刷新平台列表后读取。
+
 ### Windows 创作 SDK
 
 - `New-BeWindowsEmbedSdk` 为 Windows Full 打包 ABI 2 静态库和内容校验回执。 `tools/windows/build-embed.ps1 -Action Ensure -Pack -PackRoot <目录> -SourceCommit <SHA>` 仅允许在源码构建使用指定提交，必须与相邻 Wang 检出一致。安装后的 `Read-BeWindowsEmbedSdk` 读取 `sdk/windows-x64/windows-embed.json`，校验发布清单和库再交给链接器。
+
+### Project 排序与 Component 显示
+
+- `Browser.View.order` 保存 `ProjectOrder.Index`。目录枚举只追加资源元数据。界面行号通过 `search.index` 映射到 `entries`，`search.active` 始终是当前快照的资源索引，`search.selected` 是显示行号。目录内文件夹在前，按名称自然排序。扁平搜索优先显示目录，同组保留匹配顺序。
+- `View.EditorFilesCreated()` 在显式创建扩展或更新 SDK 后刷新 Project。单栏无搜索条件时展开 Editor。打开项目仍不运行扩展代码。
+- `Chrome.ComponentBand` 统一绘制内置组件和注解面板的标题及分隔线。组件菜单的 `ComponentReference` 打开 code 中的 `Component` 接口帮助。`MonoBehaviour` 只作为文档搜索词。
 
 ### 编辑器显示密度
 
@@ -496,37 +507,37 @@ Pure Wang writer **and** subset reader; the builtin `Yaml.Parse` is deliberately
 ```wang
 // core/Component.wang
 pub interface Component {
-    fn kind() -> string; fn entity() -> int64; fn enabled() -> bool; fn set_enabled(on: bool);
-    fn tick(dt: float64);
-    fn prop_count() -> int64; fn prop_name(i: int64) -> string;
-    fn prop_f64(i: int64) -> float64; fn set_prop_f64(i: int64, value: float64) -> bool;
-    fn to_data() -> string;
+    fn Kind() -> string; fn Entity() -> int64; fn Enabled() -> bool; fn SetEnabled(on: bool);
+    fn Tick(dt: float64);
+    fn PropCount() -> int64; fn PropName(i: int64) -> string;
+    fn PropF64(i: int64) -> float64; fn SetPropF64(i: int64, value: float64) -> bool;
+    fn ToData() -> string;
 }
 pub class NullComponent implements Component { id: int64; }
-pub class ComponentRegistry { items: List<Component>; attached: int64; detached: int64; replaced: int64; ticks: int64; }
-pub fn reg_new() -> ComponentRegistry
-pub fn reg_attach(r: ComponentRegistry, c: Component) -> int64      // replace-in-place on same (entity, kind)
-pub fn reg_detach(r: ComponentRegistry, entity: int64, kind: string) -> bool
-pub fn reg_find(r: ComponentRegistry, entity: int64, kind: string) -> int64   // -1 when absent
-pub fn reg_has(r: ComponentRegistry, entity: int64, kind: string) -> bool
-pub fn reg_get(r: ComponentRegistry, entity: int64, kind: string) -> Component // NullComponent when absent
-pub fn reg_at(r: ComponentRegistry, i: int64) -> Component
-pub fn reg_count(r: ComponentRegistry, entity: int64) -> int64
-pub fn reg_count_kind(r: ComponentRegistry, kind: string) -> int64
-pub fn reg_entities(r: ComponentRegistry) -> List<int64>
-pub fn reg_kinds(r: ComponentRegistry, entity: int64) -> List<string>
-pub fn reg_tick(r: ComponentRegistry, dt: float64)
-pub fn reg_snapshot(r: ComponentRegistry) -> List<string>          // hot-reload portable text
-pub fn reg_clear(r: ComponentRegistry)
-pub fn reg_stats(r: ComponentRegistry) -> string
-pub fn fmt6(v: float64) -> string
-pub fn i_text(v: int64) -> string
+pub class ComponentRegistry { items: ComponentList; attached: int64; detached: int64; replaced: int64; ticks: int64; }
+pub fn RegNew() -> ComponentRegistry
+pub fn RegAttach(r: ComponentRegistry, c: Component) -> int64      // replace-in-place on same (entity, kind)
+pub fn RegDetach(r: ComponentRegistry, entity: int64, kind: string) -> bool
+pub fn RegFind(r: ComponentRegistry, entity: int64, kind: string) -> int64   // -1 when absent
+pub fn RegHas(r: ComponentRegistry, entity: int64, kind: string) -> bool
+pub fn RegGet(r: ComponentRegistry, entity: int64, kind: string) -> Component // NullComponent when absent
+pub fn RegAt(r: ComponentRegistry, i: int64) -> Component
+pub fn RegCount(r: ComponentRegistry, entity: int64) -> int64
+pub fn RegCountKind(r: ComponentRegistry, kind: string) -> int64
+pub fn RegEntities(r: ComponentRegistry) -> List<int64>
+pub fn RegKinds(r: ComponentRegistry, entity: int64) -> List<string>
+pub fn RegTick(r: ComponentRegistry, dt: float64)
+pub fn RegSnapshot(r: ComponentRegistry) -> List<string>          // hot-reload portable text
+pub fn RegClear(r: ComponentRegistry)
+pub fn RegStats(r: ComponentRegistry) -> string
+pub fn Fmt6(v: float64) -> string
+pub fn IText(v: int64) -> string
 
 // camera/CameraComponent.wang
-pub class CameraComponent implements Component { ent: int64; on: bool; cam: VirtualCamera; }
-pub fn camera_component_new(entity: int64, cam: VirtualCamera) -> CameraComponent
-pub fn camera_attach(r: ComponentRegistry, entity: int64, cam: VirtualCamera) -> int64
-pub fn camera_component_restore(line: string) -> CameraComponent
+pub class CameraComponent implements Component { ent: int64; on: bool; owner: Rc<VirtualCamera>; cam: VirtualCamera; }
+pub fn CameraComponentNew(entity: int64, cam: VirtualCamera) -> CameraComponent
+pub fn CameraAttach(r: ComponentRegistry, entity: int64, cam: VirtualCamera) -> int64
+pub fn CameraComponentRestore(line: string) -> CameraComponent
 ```
 
 CameraComponent props: 0-2 `follow_x/y/z` (writable), 3 `fov` (writable), 4 `priority` (writable), 5-7 `x/y/z` resolved position (read-only).

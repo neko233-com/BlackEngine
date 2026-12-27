@@ -58,6 +58,7 @@ if ($Project -ceq 'log') {
     [ordered]@{file=$leaf;lines=@($lines | Where-Object {$_});hasOlder=($start -gt 0)} | ConvertTo-Json -Compress
     return
 }
+. "$root/editor/tools/resolve-compiler.ps1"
 $beRemoteProc=$null
 function Stop-BeRemoteBuild {
     if (!$script:beRemoteProc) { return }
@@ -141,15 +142,6 @@ if ($installed -and $Project -ceq 'smoke') {
     } finally { $env:LOCALAPPDATA=$prior; Close-BeRunCache $run }
     return
 }
-function Copy-BeSourceEditorFonts([string]$GuiRoot,[string]$Bin) {
-    # Both native POSIX backends search next to the executable first.
-    $fonts=[IO.Directory]::CreateDirectory((Join-Path $Bin 'fonts'))
-    foreach ($name in 'NotoSansSC-Regular.ttf','NotoSerifSC-Regular.ttf') {
-        $source=Resolve-BeRegularFile "fonts/private/$name" $GuiRoot
-        if (!$source) {throw "Missing private editor font in locked wang-gui: $name"}
-        [IO.File]::Copy($source,(Join-Path $fonts.FullName $name))
-    }
-}
 $sourceWindow=!$installed -and ($IsMacOS -or $IsLinux) -and
     $Project -cnotin 'inspect','preview','patch','check','smoke','build','startup-check'
 if ($sourceWindow -or $Project -cin 'inspect','preview','patch','check') {
@@ -157,7 +149,7 @@ if ($sourceWindow -or $Project -cin 'inspect','preview','patch','check') {
     if ($Project -ceq 'check') {
         if ($HeadlessArgs.Count) {throw 'Usage: be editor check'}
         if (!(Resolve-BeRegularFile 'src/main.wang' $editor)) {throw 'Checking editor source requires the development sources. Use editor startup-check to check this installation.'}
-        $wang=Get-Wang
+        $wang=Resolve-EditorCompiler
         . "$root/tools/resolve-gui.ps1"
         $gui=Get-BeGuiRoot -Editor $editor
         $overlay=$null
@@ -221,7 +213,7 @@ if ($sourceWindow -or $Project -cin 'inspect','preview','patch','check') {
                     if ($ancestor.LinkType) {throw 'A regular BlackEngine project is required. Linked ancestors are unsupported.'}
                 }
             }
-            $wang=Get-Wang
+            $wang=Resolve-EditorCompiler
             Push-Location -LiteralPath $editor
             try {
                 $build=Invoke-BeBuildBin -Wang $wang -Entry 'src/main.wang' -Root $editor -LockedEditor -RequireOwnership -OutDir "$($run.FullName)/bin" -TimeoutSeconds 420 -SlotWaitSeconds 30 -ExtraArgs @('--backend','native','--no-plugins')
@@ -244,7 +236,7 @@ if ($IsMacOS -and $Project -ceq 'smoke') {
     . "$root/tools/resolve-gui.ps1"
     . "$PSScriptRoot/bmp.ps1"
     $editor=Join-Path $root 'editor'
-    $wang=Get-Wang
+    $wang=Resolve-EditorCompiler
     $gui=Get-BeGuiRoot -Editor $editor
     $run=New-BeRunCache
     $previous=$env:LOCALAPPDATA

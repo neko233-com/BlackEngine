@@ -74,6 +74,15 @@ function Invoke-BeProcess([string]$FilePath) { throw "compiler-probe=$FilePath" 
 '@
     $editorTools=[IO.Directory]::CreateDirectory("$engine/editor/tools").FullName
     Copy-Item -LiteralPath "$PSScriptRoot/../editor/tools/resolve-compiler.ps1" -Destination $editorTools
+    $editorPin=Get-Content -LiteralPath "$PSScriptRoot/../editor/wang-release.json" -Raw | ConvertFrom-Json -AsHashtable
+    function Set-EditorResolverFixture([string]$Compiler) {
+        $platform=Get-BeHostTriple
+        $editorPin.assets[$platform]=@{
+            archive='editor-fixture'
+            compilerSha256=(Get-FileHash -LiteralPath $Compiler).Hash.ToLowerInvariant()
+        }
+        [IO.File]::WriteAllText("$engine/editor/wang-release.json",($editorPin|ConvertTo-Json -Compress -Depth 5))
+    }
     $env:BLACKENGINE_BUNDLE=$null
     $env:BLACKENGINE_RUNTIME_ROOT=Join-Path $base 'runtime'
     $env:BLACKENGINE_OFFLINE='1'
@@ -97,6 +106,7 @@ function Invoke-BeProcess([string]$FilePath) { throw "compiler-probe=$FilePath" 
         Assert-CompilerRefusal {& "$tools/test-framework-project.ps1"} 'target[/\\]release'
         if (!@(& $demo -Action List -Root $base).Count) {throw 'Demo listing must not require a compiler'}
         [IO.File]::WriteAllText($release,'sibling')
+        Set-EditorResolverFixture $release
         Assert-CompilerPath $release
         foreach ($probe in 'auto-gi-debug.ps1','test-auto-gi.ps1') {
             Assert-CompilerRefusal {& "$tools/$probe"} ('compiler-probe='+[regex]::Escape($release)+'$')
@@ -110,6 +120,7 @@ function Invoke-BeProcess([string]$FilePath) { throw "compiler-probe=$FilePath" 
         Assert-AuthoringCompiler $release $release
         Assert-AuthoringCompiler "$base/missing-explicit" '' 'Invalid WANG_EXE'
         if ((Resolve-EditorCompiler $release) -cne $release) {throw 'Explicit editor path did not win'}
+        Assert-CompilerRefusal {Resolve-EditorCompiler $override} 'published Wang'
         $env:WANG_EXE="$base/missing"
         Assert-CompilerRefusal {Get-Wang} 'Invalid WANG_EXE'
 
@@ -147,6 +158,7 @@ if (Test-Path -LiteralPath "$Project/fail") {throw 'simulated template error'}
         $env:BLACKENGINE_BUNDLE=[IO.Directory]::CreateDirectory("$base/bundle").FullName
         $pinned=Join-Path $env:BLACKENGINE_BUNDLE $native
         [IO.File]::WriteAllText($pinned,'pinned')
+        Set-EditorResolverFixture $pinned
         $binDir=[IO.Directory]::CreateDirectory("$env:BLACKENGINE_BUNDLE/bin").FullName
         $mpFile=if ($IsWindows) { 'ModulePack.exe' } else { 'ModulePack' }
         $pwshBin=Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })

@@ -49,13 +49,15 @@ function Get-BeAgentSkillsInputs([string]$Root) {
 }
 
 function Get-BeDesktopInputs([string]$Root) {
-    'wang.toml','editor/wang.toml','editor/wang.lock','assets/branding/default/app.ico','assets/branding/app.svg',
+    'wang.toml','editor/wang.toml','editor/wang.lock','editor/tools/resolve-compiler.ps1','assets/branding/default/app.ico','assets/branding/app.svg',
     'scripts/guard.ps1','scripts/build-cache.ps1','scripts/platform.ps1','scripts/editor.ps1',
     'tools/wang.ps1','tools/be.ps1','tools/resolve-gui.ps1','tools/desktop-runtime.ps1','tools/bootstrap.ps1',
     'tools/bootstrap/runtime.ps1','tools/bootstrap/apps.ps1','tools/bootstrap/overlay.ps1',
     'tools/templates.ps1','tools/player-identity.ps1','tools/read-game-settings.ps1','tools/player-boundary.ps1','tools/project-graph.ps1',
     'tools/read-graph.ps1','tools/read-scene.ps1','tools/asset-audit.ps1','tools/gltf-tool.ps1',
     'tools/asset-guid.ps1','tools/asset-guid-map.ps1','tools/gltf-asset.ps1','tools/editor-extension.ps1',
+    'tools/build-target.ps1','templates/BuildTarget.wang.in','src/tools/TargetBuildConfig.wang','src/tools/ModulePolicy.wang',
+    'src/tools/ModuleStrip.wang','src/tools/Asmdef.wang','docs/build-targets.md','platforms/harmonyos/module.json','platforms/harmonyos/SKILL.md',
     'editor/examples/hot-extensions/Extensions.wang','editor/examples/hot-extensions/EditorApi.wang',
     'tools/ensure-vbuilder.ps1','tools/default-skills.ps1','tools/agent-skills.json','tools/ensure-agent-skills.ps1',
     'tools/simple-cloud-server.ps1','docs/simple-cloud-server.md',
@@ -151,7 +153,7 @@ function Get-BeDesktopPlan {
     $apps=[ordered]@{editor='editor/src/main.wang';probe='editor/tests/DesktopRuntimeProbe.wang';pet='packages/DesktopPetFramework/demo/main.wang'}
     # Static GLB is a built-in project format, independent of the optional MMD viewer.
     $apps['gltf-inspect']='src/tools/GltfInspect.wang'
-    $inputs=@(Get-BeDesktopInputs $root) + @(Get-BeAiAuthoringInputs $root)
+    $inputs=@(Get-BeDesktopInputs $root) + @(Get-BeAiAuthoringInputs $root) + @('editor/wang-release.json')
     if ($Profile -eq 'Full') {
         $inputs+=@('packages/video/wang.toml','packages/video/README.md','packages/video/src/Video.wang',
             'packages/video/src/ApplePlayer.wang','src/platform/Cursor.wang','docs/agent-cli.md',
@@ -243,6 +245,8 @@ function New-BeDesktopApp([string]$name,[string]$path,[string]$Root,[string]$Wor
         TimeoutSeconds=420;SlotWaitSeconds=30;ExtraArgs=@('--backend','native','--no-plugins')}
     if ($name -in 'editor','probe') {
         $folder="$Root/editor"
+        . "$folder/tools/resolve-compiler.ps1"
+        $opts.Wang=Resolve-EditorCompiler $Wang
         $opts.Root=$folder
         $opts.LockedEditor=$true
     } elseif ($name -in 'agent','mmd-inspect','gltf-inspect','package-inspect','module-pack') {

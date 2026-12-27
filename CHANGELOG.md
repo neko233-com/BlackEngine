@@ -2,8 +2,6 @@
 
 ## Unreleased
 
-- Use Wang's checked `@Editor.Host` entry for project extensions. Merge the SDK and starters, remove generated Wang source and manual registration, and dispatch preview callbacks by suffix and priority. This change requires a Wang build with `--editor-entry`. Migrate editor-only declarations to `@Editor.Only`.
-- Switch the workspace, project settings, code and extension sheets to near-black surfaces. Fit more hierarchy, file, property and setting rows while keeping native text and matching hit areas.
 - Added the Simple Cloud Server client and `be cloud verify` for versioned KV and room synchronization over JSON, ByteMsg233, or Protobuf v3.
 - Added a separate Live Preview Manager window for stopped Editor sessions. Pause Spine, FBX, particles, combat effects, and Canvas independently while retaining manual timeline control.
 - Added static post-processing presets with revision-checked saving on macOS and Windows. The stopped material and model preview also accepts timed monochrome, black, and white flash components.
@@ -16,6 +14,16 @@
 - Verified an arm64 Android Demo3D on BlueStacks Air with OpenGL ES 3.2 and a 120-frame render log. Headless checks verified APK signing, both native ABIs, 16 KiB ELF alignment, AAB signing and rejection of modified bundle content.
 - Enabled native Android particles through the shared WBC runtime. An enabled Demo2D APK ran for 120 frames on BlueStacks Air. A separate no-window ABI check verified 48 particle instances and the state hash.
 - iOS Metal source exports carry matching arm64 Wang Embed archives for the device and simulator. The exported project built an arm64 simulator app and an unsigned arm64 device IPA, both targeting iOS 16.0.
+
+## 0.4.6
+
+- Edit Markdown, HTML, CSS, JavaScript and TypeScript in code with syntax highlighting and language-specific editing. Opening a document never runs its scripts.
+- Use + to add local or Git targets and − to park them for later recovery. Search by name or ID and open a provider directly in code. Each target uses a typed BuildConfig. HarmonyOS is selectable for configuration export. HAP generation requires a project provider.
+
+- Updated the desktop editor to Wang 1.0.7. Project extensions use a typed `@Editor.Host` entry. Keep the current SDK in `Editor/EditorApi.wang`, migrate editor-only declarations to `@Editor.Only`, and remove hand-written registration and `main` from extension entries.
+- Edit and reload Inspector forms, toolbar actions, previewers and settings in the running editor. Failed revisions keep the last valid layout. The Component menu opens a script example in code.
+- Added compact dark controls, folder-first natural sorting and hierarchy details. The red Material removal button sits to the left of its drag handle and supports undo.
+- Updated the Windows Embed header and verified compiler selection for desktop packages.
 
 ## 0.4.5
 

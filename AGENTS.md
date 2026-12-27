@@ -20,6 +20,7 @@
 - Keep plans brief: state the scope and executable acceptance commands. Do not create extra specification files.
 
 ## Build, release, and collaboration
+- HarmonyOS is a selectable build target with configuration export and a project-owned provider. Do not schedule ongoing HarmonyOS maintenance, regression tests, SDK installation, device verification, or release gates. See platforms/harmonyos/SKILL.md.
 - Build Windows x64 releases on a native Windows x64 host; public releases include ZIP and MSI. Build macOS arm64 releases on Apple Silicon and produce a ZIP. Never claim another host's artifact as native validation.
 - Before release, check version, complete file hashes, platform evidence, and CHANGELOG. build/ and dist/ are generated directories; keep .gitignore current.
 - Commit, push, tag, or publish only when the user authorizes it. Review the full diff before push and record unverified scope and the assets actually published.

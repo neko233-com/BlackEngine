@@ -199,6 +199,36 @@ int32_t wang_embed_register_host_fn(WangEngine* engine,
 /* Hot-swap a .wanglib image. Failure keeps the previous program serving. */
 int32_t wang_embed_hot_reload(WangEngine* engine, const uint8_t* buf, size_t len);
 
+/*
+ * These optional symbols require the wang-embed publisher-archives feature.
+ * Configure once with compiled publisher trust after the reviewed base
+ * bytecode load and before calling project code. Keep one owner thread.
+ * All text input is sized UTF-8. The key is the 32-byte Ed25519 public key.
+ * state_directory is an existing, absolute, app-private directory. The
+ * engine takes the sole writer lease for this product, channel, and target.
+ * Enable resumes any authenticated accepted wire in the same VM. It does not
+ * recover process state after shutdown. Treat enable failure as fatal.
+ */
+typedef struct {
+    uint32_t struct_size;
+    uint32_t reserved;
+    uint64_t minimum_epoch;
+    const uint8_t* public_key;
+    size_t public_key_len;
+    const char* product;
+    size_t product_len;
+    const char* channel;
+    size_t channel_len;
+    const char* state_directory;
+    size_t state_directory_len;
+} WangProtectedUpdateConfig;
+
+int32_t wang_embed_enable_signed_updates(WangEngine* engine,
+                                         const WangProtectedUpdateConfig* config);
+int32_t wang_embed_apply_signed_update(WangEngine* engine, const uint8_t* envelope, size_t envelope_len);
+/* Returns zero for an unconfigured or suspended protected engine. */
+uint64_t wang_embed_signed_update_epoch(WangEngine* engine);
+
 /* Replace the diagnostic callback. */
 void wang_embed_set_error_cb(WangEngine* engine, WangErrorCb cb, void* user);
 

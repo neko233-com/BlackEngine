@@ -4,7 +4,8 @@ $engine=[IO.Path]::GetFullPath("$PSScriptRoot/../..")
 . "$engine/scripts/guard.ps1"
 . "$engine/tools/resolve-gui.ps1"
 . "$engine/scripts/bmp.ps1"
-$wang=Get-Wang
+. "$engine/editor/tools/resolve-compiler.ps1"
+$wang=Resolve-EditorCompiler
 $gui=Get-BeGuiRoot
 $editor="$engine/editor"
 $previous=$env:LOCALAPPDATA
@@ -31,7 +32,16 @@ try {
         $frame=Read-BeBmpInfo $bmp
         if($frame.Width -lt 1110 -or $frame.Height -lt 683){throw "Incomplete capture $name"}
         if(!(Convert-BeBmpToPng $bmp "$evidence/$name.png")){throw "PNG conversion failed for $name"}
-        if($name -eq 'uniform'){$flat=$frame}
+        if($name -eq 'uniform'){
+            $flat=$frame
+            $redPixels=0
+            for($y=165;$y -lt [Math]::Min($frame.Height,450);$y+=2){
+                for($x=$frame.Width-140;$x -lt $frame.Width-52;$x+=2){
+                    if((Get-BeBmpPixel $frame $x $y) -in 0xbf3341,0xda3b49){$redPixels++}
+                }
+            }
+            if($redPixels -lt 96){throw "Missing red Remove button in Material header ($redPixels samples)"}
+        }
     }
     $changed=0
     for($y=130;$y -lt $frame.Height-50;$y+=4){

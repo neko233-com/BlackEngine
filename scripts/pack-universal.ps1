@@ -50,8 +50,8 @@ if ($IsMacOS) {
 } else {
     throw "Real $Target release tooling requires a macOS arm64 host."
 }
-. "$PSScriptRoot/guard.ps1"
-$wang = Get-Wang
+. "$root/editor/tools/resolve-compiler.ps1"
+$wang = Resolve-EditorCompiler
 $dist = Join-Path $root 'dist'
 $pkgName = "blackengine-$Version-$Target"
 $run = New-BeRunCache

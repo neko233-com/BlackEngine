@@ -300,7 +300,7 @@ pwsh -NoProfile -File tests/row_edit_ui.ps1 -Sprites
 
 显隐与拾取支持层级单选和多选；不做拖刷。2D gameplay 的图集画面不使用这些开关。操作参考 [Unity 7 显隐](https://docs.unity.com/en-us/engine/7000.0/manual/working-with-scenes/scenes-manage-gameobjects/scene-visibility/controls)、[隔离](https://docs.unity.com/en-us/engine/7000.0/manual/working-with-scenes/scenes-manage-gameobjects/scene-visibility/isolation)和[拾取](https://docs.unity.com/en-us/engine/7000.0/manual/working-with-scenes/scenes-manage-gameobjects/scene-picking)。
 
-Hierarchy 左侧的图标来自场景几何类型，不再用节点颜色代表类型。静态表示未绑定角色；同一角色槽位可以包含多个部件，不代表玩家或敌人等业务身份。可搜名称、`#4`、`静态`、`角色 1`、`GLB mesh 7` 或网格路径。重名时可拉宽左栏查看 ID。Scene 中的槽位标签只表示编辑布局，2D 工程的工具节点不参与游戏绘制。
+Hierarchy 默认按可用宽度显示名称、稳定 ID、几何类型和角色槽位。点右上角的 ⋮ 可以切换到只显示名称。GLB 后面的数字是网格索引，角色列的短横线表示未绑定角色。同一角色槽位可以包含多个部件，不代表玩家或敌人等业务身份。可搜名称、`#4`、`静态`、`角色 1`、`GLB mesh 7` 或网格路径。重名时可拉宽左栏查看 ID。Scene 中的槽位标签只表示编辑布局，2D 工程的工具节点不参与游戏绘制。
 
 ## Game 工具栏
 
@@ -375,6 +375,10 @@ In single Game view, use the row under the tab for aspect, scale and play focus.
 **复验**：执行 `pwsh -NoProfile -File tests/material_ui.ps1 -Players`，检查输出目录的 1920×1080 原图、`changed-pixels.json` 和 `players.json`。若 Edge 有硬件 WebGPU 且 Node 能解析 playwright-core，再运行 `node tests/component_web.mjs <本次输出目录> --material`。两帧分别按实际旋转角度反投影、计算材质采样并与 GPU 读回对比。导出不表示已在各设备运行。
 
 ## Inspector 组件操作
+
+蓝色标题对应变换，紫色对应材质，青绿色对应项目 Wang 检查器。材质标题上的红色「移除」按钮位于六点拖拽抓手左侧。移除后可按 Ctrl+Z 恢复。标题之间有独立分隔线。单击折叠或展开该组。未搜索时按住 Alt 点击内置组件标题，还会同步折叠或展开 Wang 表单。点击 **Wang Inspector ↗** 可在 code 中打开项目扩展。单选网格对象时可查看对象 ID、三角形数与网格批次数。
+
+在 **组件 → Wang 组件 API** 中查看脚本接口、复制示例，或在 code 中搜索 `Component`。详见[组件挂载](../../docs/components.md)。
 
 在 Scene 选中物体，点 **Transform** 或 **Material** 右侧的 **⋮**，也可右击标题。左键点标题仍只折叠或展开。菜单可直接输入中英文搜索，用方向键、Enter 和 Esc 操作。
 

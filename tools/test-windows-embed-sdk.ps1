@@ -11,6 +11,7 @@ function Assert-SdkRejected([scriptblock]$Action){
 }
 $systemLibs=@(ConvertTo-BeWindowsLinkLibraries 'kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib synchronization.lib /defaultlib:libcmt')
 if ($systemLibs.Count -ne 7 -or $systemLibs[-1] -cne 'libcmt.lib'){throw 'Expected the MSVC static CRT library'}
+if ((ConvertTo-BeWindowsLinkLibraries '-defaultlib:libcmt.lib') -cne 'libcmt.lib') {throw 'MSVC static CRT directive conversion failed'}
 foreach ($switch in '/defaultlib:other.lib','/link','/defaultlib:../libcmt','../foo.lib','@file','/out:test.exe',''){
     Assert-SdkRejected {ConvertTo-BeWindowsLinkLibraries $switch}
 }

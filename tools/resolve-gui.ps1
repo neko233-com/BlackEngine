@@ -1,6 +1,18 @@
 #requires -Version 7.5
 # Loading this file never accesses Git, a compiler or the network. Recording
 # hosts only substitute the binding in a temporary project.
+function Copy-BeSourceEditorFonts([string]$GuiRoot,[string]$Bin,[switch]$WithLicenses) {
+    # Native POSIX Editors search next to the executable first.
+    $fonts=[IO.Directory]::CreateDirectory((Join-Path $Bin 'fonts'))
+    $names=@('NotoSansSC-Regular.ttf','NotoSerifSC-Regular.ttf')
+    if($WithLicenses){$names+=@('OFL-NotoSansSC.txt','OFL-NotoSerifSC.txt')}
+    foreach($name in $names){
+        $source=Resolve-BeRegularFile "fonts/private/$name" $GuiRoot
+        if(!$source){throw "Missing private editor font or license in locked wang-gui: $name"}
+        [IO.File]::Copy($source,(Join-Path $fonts.FullName $name))
+    }
+}
+
 function Read-BeGuiBinding([string]$Manifest) {
     $lines=[regex]::Matches($Manifest,'(?m)^[ \t]*gui[ \t]*=[^\r\n]*')
     if($lines.Count -ne 1 -or $lines[0].Value -cnotmatch '^\s*gui\s*=\s*\{\s*git\s*=\s*"(https://github\.com/neko233-com/wang-gui)"\s*,\s*tag\s*=\s*"(v[0-9]+\.[0-9]+\.[0-9]+)"\s*\}\s*$'){

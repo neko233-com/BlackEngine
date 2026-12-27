@@ -26,6 +26,10 @@
 
 **[Spine 动画预览](docs/desktop-review.md#spine-动画预览)**：在 Project 选中 `.spine.json`，按 Ctrl+Enter。在同一个时间点对比 UI 画布与 3D 透视效果。
 
+**[目标平台](../docs/build-targets.md)**　Ctrl+Shift+B 打开构建设置。鸿蒙独立列出。用 + 创建本地平台或从固定 Git 提交安装，用 − 移除项目平台，输入原 ID 可恢复源码。
+
+**code 文档与网页**　README.md、docs/ 下的 Markdown 以及 web/ 下的 HTML、CSS、JavaScript 和 TypeScript 支持语法高亮、补全和结构导航。Ctrl+Shift+N 找文件，Ctrl+B 跳到声明，Ctrl+/ 切换注释。TypeScript 支持 .ts、.d.ts、.tsx、.mts、.cts 的文本编辑，不安装运行环境，也不会执行脚本。
+
 **[移动端导出](docs/desktop-review.md#移动端导出)**：在 Build Settings 构建 Android 开发版 APK、AAB，或导出 iOS 的 Metal 工程源码。
 
 **[WebGPU 导出](docs/desktop-review.md#浏览器与小游戏导出)**：Build Settings 里分别选择 Web、微信或抖音。浏览器目标支持 2D / 3D，两个小游戏目标支持 2D。

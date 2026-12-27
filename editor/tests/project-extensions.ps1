@@ -1,13 +1,24 @@
 #requires -Version 7.7
-param([switch]$Direct)
+param([switch]$Direct,[string]$PackRoot)
 $ErrorActionPreference='Stop'
 $engine=[IO.Path]::GetFullPath("$PSScriptRoot/../..")
 . "$engine/scripts/guard.ps1"
 . "$engine/tools/resolve-gui.ps1"
 . "$engine/scripts/bmp.ps1"
-$wang=Get-Wang
+. "$engine/editor/tools/resolve-compiler.ps1"
+$wang=Resolve-EditorCompiler
 $gui=Get-BeGuiRoot
 $editor="$engine/editor"
+$hostRoot=$engine
+if($PackRoot){
+    $hostRoot=(Resolve-Path -LiteralPath $PackRoot).Path
+    foreach($path in 'distribution.json','tools/editor-extension.ps1','editor/wang-release.json','editor/examples/hot-extensions/Extensions.wang','editor/examples/hot-extensions/EditorApi.wang'){
+        if(![IO.File]::Exists("$hostRoot/$path")){throw "Missing packaged extension dependency $path"}
+    }
+    if((Get-FileHash "$hostRoot/editor/wang-release.json").Hash -cne (Get-FileHash "$engine/editor/wang-release.json").Hash){
+        throw 'Packaged compiler pin differs from the test source'
+    }
+}
 $previous=$env:LOCALAPPDATA
 $run=New-BeRunCache
 $evidence=[IO.Directory]::CreateDirectory("$engine/build/shots/project-extensions-$([guid]::NewGuid().ToString('N'))").FullName
@@ -28,10 +39,10 @@ try {
     $fonts=[IO.Directory]::CreateDirectory("$($build.Exe.DirectoryName)/fonts")
     Copy-Item -LiteralPath "$gui/fonts/private/NotoSansSC-Regular.ttf" -Destination $fonts.FullName
     Push-Location -LiteralPath $project
-    try {Invoke-BeProcess $build.Exe.FullName @($project,$engine) 200 -SlotWaitSeconds 30 -EditorShell:(!$Direct) | Tee-Object -FilePath "$evidence/session.log"}
+    try {Invoke-BeProcess $build.Exe.FullName @($project,$hostRoot) 240 -SlotWaitSeconds 30 -EditorShell:(!$Direct) | Tee-Object -FilePath "$evidence/session.log"}
     finally {Pop-Location}
     foreach($f in $hash){if((Get-FileHash -LiteralPath $f.Path).Hash -ne $f.Hash){throw "Unexpected write to $($f.Path)"}}
-    $shots='create','trust','active','inspector','player','overview','icons','modules','settings','conditional','preview','reloaded','renamed','error','changed','reset','hidden','method-settings','method-condition','new-method'
+    $shots='create','trust','active','inspector','sections','player','overview','icons','modules','settings','conditional','preview','reloaded','renamed','error','changed','reset','hidden','method-settings','method-condition','new-method'
     foreach($name in $shots){
         $bmp="$project/$name.bmp"
         $frame=Read-BeBmpInfo $bmp

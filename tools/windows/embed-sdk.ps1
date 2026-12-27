@@ -2,10 +2,14 @@
 # Windows Full authoring SDK. Dot-source after tools/bootstrap/runtime.ps1.
 # The ABI header is fixed. Full packages bind a reviewed source SHA to the shipped compiler by digest.
 function Get-BeWindowsEmbedPin {
+    $wangRelease=Get-Content -LiteralPath "$PSScriptRoot/../../editor/wang-release.json" -Raw|ConvertFrom-Json -AsHashtable
+    if($wangRelease.abi -ne 2 -or $wangRelease.headerSha256 -cnotmatch '\A[a-f0-9]{64}\z'){
+        throw 'Missing Wang release ABI or header checksum'
+    }
     [pscustomobject]@{
         target='x86_64-pc-windows-msvc'
         abi=2
-        headerSha256='97db35f499490ff83ec9b3f6c6f6ce87b983071a7aa5d501762d1d1435b6af12'
+        headerSha256=$wangRelease.headerSha256
     }
 }
 
@@ -14,7 +18,7 @@ function Get-BeWindowsEmbedPin {
 function ConvertTo-BeWindowsLinkLibraries([string]$Line) {
     if (!$Line.Trim()) {throw 'Missing Windows Wang Embed link requirements'}
     foreach ($token in ($Line.Trim() -split '\s+')) {
-        if ($token -ieq '/defaultlib:libcmt' -or $token -ieq '/defaultlib:libcmt.lib') {
+        if ($token -imatch '\A[-/]defaultlib:libcmt(?:\.lib)?\z') {
             'libcmt.lib'
         } elseif ($token -cmatch '\A[A-Za-z0-9_]{1,80}\.lib\z') {
             $token

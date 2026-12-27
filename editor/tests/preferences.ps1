@@ -21,6 +21,10 @@ try {
     Copy-Item "$engine/assets/branding/default/icon-128.png" "$project/assets/Studio/Mark.png"
     Copy-Item "$engine/assets/sprites.png" "$project/assets/Studio/Hero.png"
     Copy-Item "$engine/assets/sprites-night.png" "$project/assets/Studio/Night.png"
+    if(!$Extensions -and !$Measure){
+        [void][IO.Directory]::CreateDirectory("$project/Editor/BuildTargets")
+        Copy-Item -Recurse "$editor/examples/build-target" "$project/Editor/BuildTargets/scene-pack"
+    }
     if($Extensions){
         [void][IO.Directory]::CreateDirectory("$project/Editor")
         [IO.File]::WriteAllText("$project/.preview-qa",'test')
@@ -43,7 +47,7 @@ try {
     $fonts=[IO.Directory]::CreateDirectory("$($build.Exe.DirectoryName)/fonts")
     Copy-Item -LiteralPath "$gui/fonts/private/NotoSansSC-Regular.ttf" -Destination $fonts.FullName
     Push-Location -LiteralPath $project
-    try {Invoke-BeProcess $build.Exe.FullName @($project,$engine) 120 -SlotWaitSeconds 30 | Tee-Object -FilePath "$evidence/session.log"}
+    try {Invoke-BeProcess $build.Exe.FullName @($project,$engine) 200 -SlotWaitSeconds 30 -EditorShell | Tee-Object -FilePath "$evidence/session.log"}
     finally {Pop-Location}
     foreach($f in $hash){if((Get-FileHash -LiteralPath $f.Path).Hash -ne $f.Hash){throw "Unexpected write to $($f.Path)"}}
     if($Measure){
@@ -56,7 +60,7 @@ try {
         $evidence
         return
     }
-    $names='workspace','settings','search','icons','preview','custom','extensions','module','build','post','keyboard'
+    $names='workspace','settings','search','icons','preview','custom','extensions','module','build','add-platform','target','post','keyboard'
     if($Extensions){$names='workspace','folded','rate','tour','guide','spotlight','file','sidecar','dropdown','orbit','model','native'}
     foreach($name in $names){
         $bmp="$project/$name.bmp"

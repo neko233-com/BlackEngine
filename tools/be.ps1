@@ -4,6 +4,7 @@
 #   be modules verify PLAYER_OR_DIR | check-update PLAYER_OR_DIR CANDIDATE_DIRECTORY
 #   be package list | plan PROJECT ALIAS ... | verify PROJECT
 #   be pm build|test|open PROJECT    standalone production planner
+#   be target List|Plan|ExportConfig|Build|Install|Add|Remove -Project ABS_PATH [-Target ID] [-Trusted]
 #   be build    native AOT build of src/main.wang
 #   be sync | impact [src/file.wang ...] | dev [test selectors ...]
 #   be test auto | name[:function] ... | tests/name.test.wang ...
@@ -72,6 +73,12 @@ function Invoke-BeStudio([string]$Mode) {
     } finally { Pop-Location }
 }
 switch ($Command.ToLower()) {
+    "target" {
+        if (!$Rest.Count) {throw 'Usage: be target List|Plan|ExportConfig|Build|Install|Add|Remove -Project ABS_PATH [-Target ID] [-Trusted]'}
+        & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File "$root/tools/build-target.ps1" -Action @Rest
+        if ($LASTEXITCODE) {throw "be target failed ($LASTEXITCODE)"}
+        return
+    }
     "init" {
         $cli = "$root/tools/templates.ps1"
         if (!$Rest.Count -or ($Rest.Count -eq 1 -and $Rest[0] -eq 'template')) {
@@ -654,7 +661,7 @@ switch ($Command.ToLower()) {
     }
     "dev" {
         $sync=& "$scripts/sync-main.ps1" | ConvertFrom-Json
-        if (!$Rest.Count) { $Rest=@('auto') }
+        if (!$Rest.Count -or ($Rest.Count -eq 1 -and $Rest[0] -ceq 'once')) { $Rest=@('auto') }
         if ($Rest -contains 'all') { throw 'be dev runs focused checks only' }
         $check=& $PSCommandPath test @Rest | ConvertFrom-Json
         [ordered]@{sync=$sync.status;head=$sync.head;syncMs=$sync.ms;check=$check} | ConvertTo-Json -Depth 5 -Compress

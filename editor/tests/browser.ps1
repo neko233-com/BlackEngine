@@ -64,9 +64,9 @@ try {
     for ($i=0;$i -lt 4100;++$i) { [IO.File]::WriteAllText(("$proj/Editor/demo-{0:0000}.wang" -f $i),'') }
     Push-Location -LiteralPath $root
     try {
-        Invoke-BeBuildBin -Wang $Wang -Entry 'tests/Browser.wang' -OutDir "$out/bin" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
+        $build=Invoke-BeBuildBin -Wang $Wang -Entry 'tests/Browser.wang' -OutDir "$out/bin" -Root $root -LockedEditor -RequireOwnership -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
     } finally { Pop-Location }
-    Invoke-BeProcess "$out/bin/BlackEngine-Editor.exe" @($proj,$out) 120 -SlotWaitSeconds 30 | Tee-Object "$out/session.log"
+    Invoke-BeProcess $build.Exe.FullName @($proj,$out) 120 -SlotWaitSeconds 30 | Tee-Object "$out/session.log"
     Add-Type -AssemblyName System.Drawing
     foreach ($image in 'full-size','assets','selection','breadcrumbs','png-selected','png','code-selected','selection-dismissed','code','list-images','grid-images','large-images','grid-files','types-list','types-grid','compact-files','compact-tree') {
         $bmp=[Drawing.Bitmap]::new("$out/$image.bmp")
@@ -100,11 +100,11 @@ try {
         $x0=[Math]::Min(221,[Math]::Floor(($types.Width-4)/5))+12
         $wavePixels=0
         foreach ($row in 0,1,2,3,5) {
-            $y0=34+24*$row
+            $y0=34+20*$row
             $bg=$types.GetPixel($x0,$y0).ToArgb()
             $mask=[Text.StringBuilder]::new()
-            for ($y=$y0;$y -lt $y0+20;$y++) {
-                for ($x=$x0;$x -lt $x0+20;$x++) {
+            for ($y=$y0;$y -lt $y0+16;$y++) {
+                for ($x=$x0;$x -lt $x0+16;$x++) {
                     $pixel=$types.GetPixel($x,$y).ToArgb()
                     [void]$mask.Append([int]($pixel -ne $bg))
                     if ($row -eq 5 -and ($pixel -band 0xffffff) -eq 0xb3f1ce) { $wavePixels++ }
@@ -121,17 +121,17 @@ try {
     $a=[Drawing.Bitmap]::new("$out/assets.png")
     $b=[Drawing.Bitmap]::new("$out/selection.png")
     try {
-        $selected=0;$green=0;$folder=0
-        for ($y=32;$y -lt 56;$y++) {
+        $selected=0;$sizeText=0;$folder=0
+        for ($y=32;$y -lt 52;$y++) {
             for ($x=0;$x -lt $b.Width;$x++) {
                 $rgb=$b.GetPixel($x,$y).ToArgb() -band 0xffffff
-                if ($rgb -eq 0x17568b -and ($a.GetPixel($x,$y).ToArgb() -band 0xffffff) -ne $rgb) { $selected++ }
-                if ($x -gt $b.Width-130 -and $rgb -eq 0x84dba6) { $green++ }
+                if ($rgb -eq 0x0b62bf -and ($a.GetPixel($x,$y).ToArgb() -band 0xffffff) -ne $rgb) { $selected++ }
+                if ($x -gt $b.Width-130 -and $rgb -eq 0xabb9cc) { $sizeText++ }
                 if ($x -gt 215 -and $rgb -eq 0xeab45e) { $folder++ }
             }
         }
-        if ($selected -lt 10000 -or $green -lt 5 -or $folder -lt 60) { throw "Unexpected Project rendering: $selected, $green, $folder" }
-        [ordered]@{assetSelection=$selected;sizeText=$green;folderPixels=$folder}|ConvertTo-Json|Tee-Object "$out/pixels.json"
+        if ($selected -lt 10000 -or $sizeText -lt 5 -or $folder -lt 60) { throw "Unexpected Project rendering: $selected, $sizeText, $folder" }
+        [ordered]@{assetSelection=$selected;sizeText=$sizeText;folderPixels=$folder}|ConvertTo-Json|Tee-Object "$out/pixels.json"
     } finally { $a.Dispose();$b.Dispose() }
     "Evidence $out"
 } finally {

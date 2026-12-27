@@ -33,6 +33,9 @@ foreach ($target in 'windows-x64','macos-arm64','linux-x64') {
     $slim=& $tool -Target $target -Profile Full -WithModel:$false -WithDownloader:$false | ConvertFrom-Json
     foreach ($variant in $plan,$full,$slim) {
         Assert-WangNotice $variant
+        if('editor/tools/resolve-compiler.ps1' -cnotin $variant.inputs -or 'editor/wang-release.json' -cnotin $variant.inputs){
+            throw "Missing Editor compiler resolver in $target $($variant.profile)"
+        }
         $windowsFull=$target -ceq 'windows-x64' -and $variant.profile -ceq 'Full'
         foreach ($sdkFile in 'sdk/windows-x64/wang_embed.lib','sdk/windows-x64/windows-embed.json',
                  'tools/windows/embed-sdk.ps1','platforms/windows/module.json','platforms/windows/SKILL.md') {
