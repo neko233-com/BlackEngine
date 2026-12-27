@@ -5,9 +5,26 @@
 | 目标 | 可用入口 | 验收边界 |
 |---|---|---|
 | 开发时修改本地玩法 | [受信任的代码预览](native-gameplay-reload.md) | 按平台显式启用。普通 Live 后续只交换资源和设置 |
+| 在同一次更新里替换剧情、Timeline 和后处理 | [LivePresentation](#演出资源与项目扩展) | CPU Wang 运行时在指定的 tick 或帧边界切换 |
+| 在同一解释器会话验证 WBC 代码换版 | [本地 WBC 回归](native-gameplay-reload.md#wang-功能包的本地迭代) | 验证兼容字段迁移和拒绝后继续执行 |
 | 在内存替换预制体或贴图并回滚 | [HotReloadStore](../src/runtime/HotReload.wang) | 见第 9 节，按事件修改运行时数据 |
 | 检查 Player 已带的模块及候选 | [`be modules verify` 和 `be modules check-update`](player-modules.md) | 只读预检，成功报告 `compatibilityOnly=true` 和 `installed=false` |
 | 验证一个库能否生成与执行 WBC | [独立包的 WBC 复验](player-modules.md#独立包的-wbc-复验) | 受管临时项目，检查库归档并与独立程序的实际输出对照 |
+
+### 演出资源与项目扩展
+
+编辑器工作流沿用 Unity 的资源、组件与刷新操作。底层参考 Epic 公布的 UE6 Scene Graph、可移植组件和事务式执行方向。BlackEngine 把该边界实现为预校验候选、在 tick 边界一起接管。Epic 的路线图目标是 2027 年底提供 UE6 Early Access。 [Unity 资源刷新](https://docs.unity3d.com/cn/6000.0/Manual/AssetDatabaseRefreshing.html) · [Epic UE6 路线图](https://www.unrealengine.com/news/the-road-to-ue-6)
+
+游戏可在启动后随时将 `be.cinematic/1`、`be.director/1` 和 `be.post/1` 文本交给 `LivePresentation`。先调用 `Prepare(expectedRevision, revision, changes)`，再在拥有模拟和渲染状态的宿主安全点调用 `Apply(revision)`。应用时读取最新剧情位置及信号，兼容更新保留相对播放进度，已发出的剧情提示不会重放。资源无效、版本过期或当前剧情状态无法迁移时，旧版本继续服务。[Wang 运行时入口](../src/runtime/LivePresentation.wang)
+
+自定义资源可以用稳定的 `kind` 和 `id` 加入同一批，例如项目自己的相机控制或遭遇战规则。项目实现 `ExtensionValidator`，通过 `PrepareWith` 提供校验逻辑。`Put` 新增或替换，`Remove` 停用对应数据。校验器应是无副作用的纯校验。每次 tick 或渲染准备开始时读取 `generations.Get(activeSlot)`，使用同一代的 `movie`、`post` 和 `Extension(id)`。后处理可用 `PostVolumeReload.Render` 消费已校验的配置，复用现有渲染缓冲和正在播放的闪光。 [可运行示例](../tests/LivePresentation.test.wang) · [后处理入口](../src/render/PostVolumeReload.wang)
+
+项目可用 `BEPRES1` 签发演出资产。macOS Security 和 iOS CryptoKit 接收器已验证项目域、频道、资源完整性和版本检查。正式 Player 的线上渲染、签名代码激活和设备验收仍需接入。开发者可用本地 WBC 换版回归验证自己的字段身份与默认值设计。 [发行演出资源](project-signed-updates.md#演出资源频道)
+
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 test LivePresentation PostVolumeReload CinematicPlayback
+pwsh -NoProfile -File ./tools/test-wbc-live-feature.ps1
+```
 
 ## 2. 当前分发格式与运行边界
 

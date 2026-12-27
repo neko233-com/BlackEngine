@@ -6,7 +6,7 @@
 
 ## 启动
 
-使用 pwsh 7.7+、Git for Windows 和同级 `../wang/target/release/wang.exe`。首次使用或缺少缓存时，从仓库根目录运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`。该步骤依据[清单](../editor/wang.toml)与[锁文件](../editor/wang.lock)准备 [wang-gui v0.4.0](https://github.com/neko233-com/wang-gui/tree/v0.4.0)，无需另行检出同级仓库。日常构建由 `Get-BeGuiRoot` 在本地核验来源、提交、包版本和文件状态。核验失败时会停止，先检查缓存和锁文件，避免覆盖本地修改。
+使用 pwsh 7.7+、Git for Windows 和同级 `../wang/target/release/wang.exe`。首次使用或缺少缓存时，从仓库根目录运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`。该步骤依据[清单](../editor/wang.toml)与[锁文件](../editor/wang.lock)准备 [wang-gui v0.6.0](https://github.com/neko233-com/wang-gui/releases/tag/v0.6.0)，无需另行检出同级仓库。日常构建由 `Get-BeGuiRoot` 在本地核验来源、提交、包版本和文件状态。核验失败时会停止，先检查缓存和锁文件，避免覆盖本地修改。
 
 以下命令在仓库根目录运行。已有完整工程且已经编译时，可直接用工程绝对路径运行最后一条命令。
 
@@ -23,7 +23,29 @@ pwsh -NoProfile -File ./tools/be.ps1 editor $project
 
 ## 升级编辑器 GUI 依赖
 
-[editor/wang.toml](../editor/wang.toml) 声明公开的 Git 发布标签，[editor/wang.lock](../editor/wang.lock) 将 `v0.4.0` 固定到 `d5f037eefcd5cc2ed35bdf85750c167936e8bda3`。编辑器源码检查、原生构建与分发暂存使用同一份包缓存。编辑器的 BlackEngine Sans、Serif 及许可证来自包内 `fonts/private`。游戏的 [BEF1 字库](font-cook.md) 由 `tools/cook-font.ps1` 从引擎 `assets/fonts` 独立生成。
+[editor/wang.toml](../editor/wang.toml) 声明公开的 Git 发布标签，[editor/wang.lock](../editor/wang.lock) 将 `v0.6.0` 固定到 `3843dcc060948529e5e0bdcecee3335727887f89`。编辑器源码检查、原生构建、分发暂存及 macOS Player 的 Metal 场景宿主使用同一份包缓存。编辑器的 BlackEngine Sans、Serif 及许可证来自包内 `fonts/private`。游戏的 [BEF1 字库](font-cook.md) 由 `tools/cook-font.ps1` 从引擎 `assets/fonts` 独立生成。
+
+Editor、构建工具、Player Embed 和微信显示运行时使用同一版 [Wang 1.0.7](https://github.com/neko233-com/wang-mig/releases/tag/v1.0.7)。[版本记录](../editor/wang-release.json) 同时锁定源码提交、宿主归档、可执行文件和 SDK 摘要。升级时一起更新记录、检查小游戏补丁、重建预编译应用和各目标的运行时回执。源码工作区版可通过 `editor/tools/package-arm64.ps1` 打包，发行版使用 `scripts/pack-universal.ps1`。
+
+### 项目 Git
+
+**工具 → 项目 Git** 打开独立窗口。左侧显示我的版本，中间是准备暂存的结果，右侧显示传入版本。打开窗口会读取状态。获取、合并、提交和推送由相应按钮发起，推送需要再次点击确认。
+
+- 代码和文本使用三方合并。可编辑中间结果，或把光标放在某一冲突段后选「本段我的」或「本段传入」，最后点击「暂存结果」。
+- `.xlsx` 配置在工作簿结构兼容时自动保留两边的独立单元格改动。遇到同一单元格冲突可点击左右两侧选择。布局、样式依赖或公式结构不兼容时可选整份工作簿。
+- 图片支持左右预览，音频支持波形对照，通用二进制显示两侧的对象标识。选择一个版本后先在中间查看，再暂存结果。WAV 直接读取波形，压缩音频取决于本机可用解码器。
+
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 git status ./MyGame
+pwsh -NoProfile -File ./tools/be.ps1 git fetch ./MyGame
+pwsh -NoProfile -File ./tools/be.ps1 git merge ./MyGame origin/main
+pwsh -NoProfile -File ./tools/be.ps1 git preview ./MyGame assets/config.xlsx
+pwsh -NoProfile -File ./tools/be.ps1 git resolve ./MyGame assets/config.xlsx result $token ./choices.json
+pwsh -NoProfile -File ./tools/be.ps1 git commit ./MyGame 'Merge configuration'
+pwsh -NoProfile -File ./tools/be.ps1 git push ./MyGame
+```
+
+`preview` 返回当前冲突的 `token`。代码结果传一个 UTF-8 文件。Excel 可传从单元格 ID 映射到 `ours`、`theirs` 的 JSON。`resolve` 也接受 `ours` 或 `theirs` 整文件选择。暂存普通文件用 `be git stage PROJECT PATH`。CLI 和窗口都使用系统 Git 与项目已配置的远端。
 
 只在明确升级时执行以下操作。
 

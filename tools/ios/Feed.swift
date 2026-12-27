@@ -65,9 +65,10 @@ enum Feed {
         }
     }
 
-    static func textureSize(_ bytes: Data) throws -> (width: Int, height: Int, layers: Int) {
+    static func textureSize(_ bytes: Data, embedded: Bool = false) throws -> (width: Int, height: Int, layers: Int) {
         guard (16...Channel.texture.limit).contains(bytes.count) else { throw PlayerError.geometry }
-        let array = bytes.starts(with: "BTX2".utf8)
+        let astc = embedded && bytes.starts(with: "BTA4".utf8)
+        let array = astc || bytes.starts(with: "BTX2".utf8)
         guard array || bytes.starts(with: "BTX1".utf8) else { throw PlayerError.geometry }
         return try bytes.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
             let first = Int(UInt32(littleEndian: raw.loadUnaligned(fromByteOffset: 4, as: UInt32.self)))
@@ -75,10 +76,12 @@ enum Feed {
             let w = array ? first & 65535 : first
             let h = array ? first >> 16 : second
             let layers = array ? second : 1
-            if BESpritesEnabled() == 1 && (array || w != 512 || h != 512) { throw PlayerError.geometry }
+            if BESpritesEnabled() == 1 && (layers != 1 || w != 512 || h != 512) { throw PlayerError.geometry }
             guard (1...2048).contains(w), (1...2048).contains(h),
-                  !array || (2...64).contains(layers),
-                  12 + w*h*layers*4 == raw.count else { throw PlayerError.geometry }
+                  ((array && !astc ? 2 : 1)...64).contains(layers),
+                  w*h*layers <= 4194304 else { throw PlayerError.geometry }
+            let stride = astc ? ((w+3)/4)*((h+3)/4)*16 : w*h*4
+            guard 12 + stride*layers == raw.count else { throw PlayerError.geometry }
             return (w,h,layers)
         }
     }

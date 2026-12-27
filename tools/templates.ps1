@@ -9,7 +9,7 @@ param(
     [string]$ApplicationId,
     [switch]$ReportPlayer,
     [ValidateSet('behavior','models','gameplay')][string]$ScenePreset='behavior',
-    [ValidateSet('wgl','d3d12')][string]$GraphicsBackend='d3d12',
+    [ValidateSet('d3d12')][string]$GraphicsBackend='d3d12',
     [ValidateSet('default','disabled','low','medium','high')][string]$StripLevel='default'
 )
 $ErrorActionPreference = 'Stop'

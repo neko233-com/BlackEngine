@@ -65,7 +65,16 @@ final class PlayerScene: UIResponder, UIWindowSceneDelegate {
         previous?.cancel()
         updates = Task {
             await previous?.value
-            if !Task.isCancelled { await Feed.watch(player) }
+            guard !Task.isCancelled else { return }
+#if BE_PRESENTATION
+            await player.restorePresentation()
+            guard !Task.isCancelled else { return }
+            async let presentation: Void = player.watchPresentation()
+            await Feed.watch(player)
+            await presentation
+#else
+            await Feed.watch(player)
+#endif
         }
     }
 
@@ -102,6 +111,18 @@ final class PlayerView: MTKView {
     private var taps: Int32 = 0
     var spriteStatus: Int32 = 0
     var overlayTapHandler: ((CGPoint) -> Bool)?
+    var displayRateLimit: Int? { didSet { followScreenRefreshRate() } }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        followScreenRefreshRate()
+    }
+
+    func followScreenRefreshRate() {
+        guard let screen = window?.windowScene?.screen, screen.maximumFramesPerSecond > 0 else { return }
+        let maximum = screen.maximumFramesPerSecond
+        preferredFramesPerSecond = min(maximum, displayRateLimit ?? maximum)
+    }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
         for touch in touches {
@@ -290,6 +311,21 @@ final class Renderer: NSObject, MTKViewDelegate {
 #if BE_POST
     private let post: PostPass
 #endif
+#if BE_PRESENTATION
+    private struct PresentationConfig: Decodable {
+        let url: URL
+        let spki: Data
+        let channel: String
+        let runtimeSha256: String
+    }
+    private let presentation: WangPresentation
+    private let presentationConfig: PresentationConfig
+    private let presentationStore: PresentationFeed.Store?
+    private var presentationKeys: Int32 = 0
+    private var presentationFailedRevision: Int32 = 0
+    private var presentationUniforms = [Float](repeating: 0, count: 28 + 68)
+    private var captionView: UILabel?
+#endif
 #if BE_PARTICLES
     private var particles: ParticlePass?
 #endif
@@ -310,7 +346,6 @@ final class Renderer: NSObject, MTKViewDelegate {
         self.gpu = gpu
         view.depthStencilPixelFormat = .depth32Float
         view.clearColor = MTLClearColorMake(21/255, 33/255, 56/255, 1)
-        view.preferredFramesPerSecond = 60
         // Presentation is ordered by the command queue, not a UI transaction.
         view.presentsWithTransaction = false
         let desc = MTLRenderPipelineDescriptor()
@@ -326,6 +361,25 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
 #if BE_POST
         post = try PostPass(gpu, library: library, color: view.colorPixelFormat)
+#endif
+#if BE_PRESENTATION
+        guard Bundle.main.bundleIdentifier == SceneBuild.applicationID,
+              let configPath = Bundle.main.url(forResource: "presentation", withExtension: "json"),
+              let archivePath = Bundle.main.url(forResource: "presentation", withExtension: "wanglib"),
+              let length = try archivePath.resourceValues(forKeys: [.fileSizeKey]).fileSize,
+              (8...4_194_304).contains(length) else { throw PlayerError.signature }
+        let policy = try JSONDecoder().decode(PresentationConfig.self, from: Data(contentsOf: configPath))
+        presentationConfig = policy
+        presentation = try WangPresentation(archive: Data(contentsOf: archivePath), sha256: policy.runtimeSha256,
+                                            language: WangPresentation.preferredLanguage())
+        let key = try P256.Signing.PublicKey(derRepresentation: policy.spki)
+        let storage = try FileManager.default.url(for: .applicationSupportDirectory, in: .userDomainMask,
+                                                   appropriateFor: nil, create: true)
+        do { presentationStore = try PresentationFeed.Store(root: storage, base: policy.url, channel: policy.channel, key: key) }
+        catch {
+            NSLog("BlackEngine: presentation feed unavailable: %@", String(describing: error))
+            presentationStore = nil
+        }
 #endif
         let sprites = BESpritesEnabled() == 1
         desc.vertexFunction = library?.makeFunction(name: sprites ? "spriteVertex" : "playerVertex")
@@ -386,9 +440,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         let base = try Bundle.main.url(forResource: "default", withExtension: "betex")
             .map { try Data(contentsOf: $0, options: .mappedIfSafe) }
             ?? Data([66,84,88,49, 1,0,0,0, 1,0,0,0, 255,255,255,255])
-        guard try Feed.textureSize(base).layers >= layers else { throw PlayerError.geometry }
+        guard try Feed.textureSize(base, embedded: true).layers >= layers else { throw PlayerError.geometry }
         let install = try prepare(data, channel: .scene, embedded: true)
-        let fallback = try prepare(base, channel: .texture)
+        let fallback = try prepare(base, channel: .texture, embedded: true)
         install()
         fallback()
         if BEGameEnabled() == 1 {
@@ -415,8 +469,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             return { self.verifiedTint = tint }
         }
         if channel == .texture {
-            let (width, height, layers) = try Feed.textureSize(data)
-            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: width,
+            let (width, height, layers) = try Feed.textureSize(data, embedded: embedded)
+            let astc = embedded && data.starts(with: "BTA4".utf8)
+            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: astc ? .astc_4x4_ldr : .rgba8Unorm, width: width,
                                                                 height: height, mipmapped: false)
             desc.textureType = .type2DArray
             desc.arrayLength = layers
@@ -424,11 +479,12 @@ final class Renderer: NSObject, MTKViewDelegate {
             desc.usage = .shaderRead
             guard let texture = gpu.makeTexture(descriptor: desc) else { throw PlayerError.metal }
             data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) in
-                let stride = width * height * 4
+                let row = astc ? ((width + 3) / 4) * 16 : width * 4
+                let stride = row * (astc ? (height + 3) / 4 : height)
                 for slice in 0..<layers {
                     texture.replace(region: MTLRegionMake2D(0,0,width,height), mipmapLevel: 0, slice: slice,
                                     withBytes: raw.baseAddress!.advanced(by: 12 + slice * stride),
-                                    bytesPerRow: width*4, bytesPerImage: stride)
+                                    bytesPerRow: row, bytesPerImage: stride)
                 }
             }
             return { self.detail = texture }
@@ -473,7 +529,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         let native = view.window?.screen.nativeScale ?? UIScreen.main.nativeScale
         let percent = q.map { CGFloat($0.2[2]) } ?? 100
         view.contentScaleFactor = max(0.5, min(3.0, native * percent / 100.0))
-        view.preferredFramesPerSecond = q.map { Int($0.2[13]) } ?? 60
+        // A quality tier alone does not throttle the display. Only the
+        // explicitly authored target_fps override limits the native rate.
+        if let q, q.1 & (1 << 13) != 0 { view.displayRateLimit = Int(q.2[13]) }
+        else { view.displayRateLimit = nil }
     }
     func installSettings(_ value: Int32, particles settings: [Int32]?,
                          quality: (Int32, UInt32, [Int32])? = nil,
@@ -559,6 +618,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let gamepad else { return false }
         let input = gamepad.batch(ticks: ticks, sprites: !batches.isEmpty)
         let oldScore = uniforms[29]
+#if BE_PRESENTATION
+        var presentationSignals: Int32 = 0
+#endif
 #if BE_PARTICLES
         guard let particles else { return false }
         let rate = activeSpeed
@@ -567,6 +629,15 @@ final class Renderer: NSObject, MTKViewDelegate {
             let pose = buffer.baseAddress!.advanced(by: 28)
             return input.submit { steps, mask in
                 guard BEGameFrame(game.handle, steps, mask, pose) == 1 else { return false }
+#if BE_PRESENTATION
+                if steps > 0 {
+                    let selected = mask & 96
+                    let rising = selected & ~presentationKeys
+                    presentationKeys = selected
+                    if rising & 64 != 0 { presentationSignals |= 1 }
+                    if rising & 32 != 0 { presentationSignals |= 2 }
+                }
+#endif
 #if BE_PARTICLES
                 // Includes zero-tick pose queries and each half of a split tap.
                 return particles.advance(steps, mask, speed: rate, frame: pose[0])
@@ -576,6 +647,17 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
         }
         if ok && uniforms[29] > oldScore { sound.play(1) }
+#if BE_PRESENTATION
+        if ok, ticks > 0, presentation.revision != presentationFailedRevision {
+            let score = uniforms[29]
+            let fact = score.isFinite && abs(score) <= 16_777_215 ? Int64(score) : 0
+            do { try presentation.advance(ticks: ticks, signals: presentationSignals, score: fact) }
+            catch {
+                presentationFailedRevision = presentation.revision
+                NSLog("BlackEngine: presentation stopped: %@", String(describing: error))
+            }
+        }
+#endif
         if ok && !batches.isEmpty {
             let status = Int32(uniforms[30])
             if status != view.spriteStatus { view.resetInput() }
@@ -590,6 +672,9 @@ final class Renderer: NSObject, MTKViewDelegate {
         view.resetInput()
         gamepad?.reset()
         carry = 0
+#if BE_PRESENTATION
+        presentationKeys = 0
+#endif
         sound.suspend()
     }
     func disconnect() {
@@ -600,6 +685,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     func resume() {
         active = true
         last = nil
+        view.followScreenRefreshRate()
         // A game must not consume even one tick at the compiled rate before
         // inspecting the local signed bundle. Never wait for the network.
         view.isPaused = game != nil
@@ -611,6 +697,73 @@ final class Renderer: NSObject, MTKViewDelegate {
     }
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
+#if BE_PRESENTATION
+    private func preparePresentation(_ snapshot: PresentationFeed.Snapshot,
+                                     _ revision: Int32) throws -> PresentationFeed.Install {
+        try presentation.prepare(snapshot, revision: revision)
+    }
+
+    func restorePresentation() async {
+        guard let presentationStore else { return }
+        do { _ = try await presentationStore.restore { [self] in try preparePresentation($0, $1) } }
+        catch {
+            if !Task.isCancelled { NSLog("BlackEngine: presentation cache rejected: %@", String(describing: error)) }
+        }
+    }
+
+    func watchPresentation() async {
+        guard let presentationStore else { return }
+        let policy = presentationConfig
+        let request = Feed.Config(url: policy.url, spki: policy.spki, bundle: false, assetGroup: nil)
+        let session = URLSession(configuration: .ephemeral, delegate: NoRedirect(), delegateQueue: nil)
+        defer { session.invalidateAndCancel() }
+        while !Task.isCancelled {
+            do {
+                let changed = try await presentationStore.refresh({ try await Feed.get($0, request, session, $1) },
+                                                            prepare: { [self] in try preparePresentation($0, $1) })
+                if changed { NSLog("BlackEngine: signed presentation %@ installed", String(presentation.revision)) }
+            } catch {
+                if !Task.isCancelled { NSLog("BlackEngine: keeping current presentation: %@", String(describing: error)) }
+            }
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+        }
+    }
+
+    private var presentationFrame: WangPresentation.Frame? {
+        guard presentation.revision != presentationFailedRevision, let frame = presentation.frame, !frame.finished else { return nil }
+        return frame
+    }
+
+    private func updateCaption(_ text: String) {
+        if text.isEmpty {
+            captionView?.isHidden = true
+            return
+        }
+        let label: UILabel
+        if let captionView { label = captionView }
+        else {
+            label = UILabel()
+            label.translatesAutoresizingMaskIntoConstraints = false
+            label.isUserInteractionEnabled = false
+            label.backgroundColor = UIColor.black.withAlphaComponent(0.75)
+            label.textColor = .white
+            label.textAlignment = .center
+            label.numberOfLines = 3
+            label.font = .preferredFont(forTextStyle: .headline)
+            label.adjustsFontForContentSizeCategory = true
+            view.addSubview(label)
+            NSLayoutConstraint.activate([
+                label.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                label.widthAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.widthAnchor, multiplier: 0.88),
+                label.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -28)
+            ])
+            captionView = label
+        }
+        if label.text != text { label.text = text }
+        label.isHidden = false
+    }
+#endif
+
     func draw(in view: MTKView) {
         guard active, view.drawableSize.width > 0, view.drawableSize.height > 0,
               let slot = slots.acquire() else { return }
@@ -618,19 +771,10 @@ final class Renderer: NSObject, MTKViewDelegate {
         defer { if !submitted { slots.release(slot) } }
         guard let drawable = view.currentDrawable,
               let pass = view.currentRenderPassDescriptor, let command = queue.makeCommandBuffer() else { return }
-#if BE_POST
-        guard post.redirect(pass, output: drawable.texture) else {
-            view.isPaused = true
-            NSLog("BlackEngine: cannot allocate Metal post surface")
-            return
-        }
-#endif
-        guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
         syncSafeArea()
         let now = DispatchTime.now().uptimeNanoseconds
         if let last, now >= last {
             guard stepProject(now - last) else {
-                encoder.endEncoding()
                 view.isPaused = true
                 NSLog("BlackEngine: invalid Wang gameplay frame")
                 return
@@ -639,6 +783,21 @@ final class Renderer: NSObject, MTKViewDelegate {
             else if !paused { elapsed += Double(now - last) / 1_000_000_000 }
         }
         last = now
+#if BE_POST
+#if BE_PRESENTATION
+        let grade = presentation.revision != presentationFailedRevision ? (presentation.grade ?? beInitialGrade) : beInitialGrade
+        let fade = presentationFrame?.fade ?? .zero
+        let needsPost = grade.enabled || fade.w > 0
+#else
+        let needsPost = true
+#endif
+        guard !needsPost || post.redirect(pass, output: drawable.texture) else {
+            view.isPaused = true
+            NSLog("BlackEngine: cannot allocate Metal post surface")
+            return
+        }
+#endif
+        guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return }
         let width = drawable.texture.width, height = drawable.texture.height
         if let game, !batches.isEmpty {
             let batch = batches[slot]
@@ -678,7 +837,14 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         encoder.endEncoding()
 #if BE_POST
-        guard post.encode(command, output: drawable.texture) else {
+#if BE_PRESENTATION
+        let gradeWords = grade.enabled ? grade.words : WangPresentation.Grade.disabled.words
+        let postOK = !needsPost || post.encode(command, output: drawable.texture, grade: gradeWords, fade: fade)
+        updateCaption(presentationFrame?.caption ?? "")
+#else
+        let postOK = post.encode(command, output: drawable.texture)
+#endif
+        guard postOK else {
             view.isPaused = true
             NSLog("BlackEngine: cannot encode Metal post pass")
             return
@@ -734,8 +900,25 @@ final class Renderer: NSObject, MTKViewDelegate {
         encoder.setRenderPipelineState(pipeline)
         encoder.setDepthStencilState(depth)
         encoder.setFragmentTexture(detail, index: 0)
+#if BE_PRESENTATION
+        if let frame = presentationFrame {
+            for index in 0..<16 { presentationUniforms[index] = frame.matrix[index] }
+            for index in 16..<uniforms.count { presentationUniforms[index] = uniforms[index] }
+            presentationUniforms[25] = 1
+            presentationUniforms[28] = 0
+            presentationUniforms.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!, length: $0.count, index: 1) }
+        } else {
+            uniforms.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!, length: $0.count, index: 1) }
+        }
+#else
         uniforms.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!, length: $0.count, index: 1) }
-        return uniforms.withUnsafeBufferPointer { frame in
+#endif
+#if BE_PRESENTATION
+        let activeUniforms = presentationFrame != nil ? presentationUniforms : uniforms
+#else
+        let activeUniforms = uniforms
+#endif
+        return activeUniforms.withUnsafeBufferPointer { frame in
             let vp = frame.baseAddress!
             for i in pages.indices {
                 let bounds = pages[i].bounds

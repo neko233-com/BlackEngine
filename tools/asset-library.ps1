@@ -6,6 +6,7 @@ param(
     [string]$Group,
     [string]$Project,
     [string]$ExpectedIndexSha256,
+    [string]$ArtObjectRoot,
     [switch]$RequireGuid
 )
 $ErrorActionPreference='Stop'
@@ -75,6 +76,8 @@ function Get-LibraryFile([string]$Root,$File) {
 function Get-LibraryHash([string]$File){
     (Get-FileHash -LiteralPath $File -Algorithm SHA256).Hash.ToLowerInvariant()
 }
+. "$PSScriptRoot/asset-guid-map.ps1"
+. "$PSScriptRoot/player-boundary.ps1"
 $script:libraryGuidMap=$null
 function Read-LibraryGuidMap([string]$Assets){
     $map=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
@@ -94,12 +97,8 @@ function Read-LibraryGuidMap([string]$Assets){
             if(!$entry.Name.EndsWith('.meta',[StringComparison]::Ordinal)){continue}
             $count++
             if($count -gt 65536){throw 'Too many asset metadata files'}
-            $meta=Read-LibraryJson $entry.FullName 1024
-            if($meta -isnot [Collections.IDictionary] -or $meta.Count -ne 2 -or $meta['format'] -cne 'be.asset/1' -or
-               $meta['guid'] -isnot [string] -or $meta['guid'] -cnotmatch '\A[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}\z'){
-                throw "Invalid asset metadata: $rel"
-            }
-            $guid=$meta['guid']
+            if ($entry.Length -gt 1024) {throw "Invalid asset metadata: $rel"}
+            $guid=(ConvertFrom-BeAssetMeta ([IO.File]::ReadAllText($entry.FullName,[Text.UTF8Encoding]::new($false,$true))) $rel).guid
             if($map.ContainsKey($guid)){throw "Duplicate asset GUID: $guid"}
             if($rel.Length -le 5){throw "Invalid asset metadata: $rel"}
             $map.Add($guid,$rel.Substring(0,$rel.Length-5))
@@ -140,6 +139,10 @@ if($Action -eq 'list'){
 if(!$names.Contains($Group)){throw "Unknown group: $Group"}
 $assets=(Get-LibraryEntry "$root/assets" -Directory).FullName
 $rows=Read-LibraryJson "$assets/$Group.catalog.json" 16MB
+if($ArtObjectRoot){
+    if($Group -cne 'art' -or $RequireGuid){throw 'An art cache requires the content-addressed art group'}
+    $assets=(Get-LibraryEntry $ArtObjectRoot -Directory).FullName
+}
 if($rows -isnot [array] -or !$rows.Count -or $rows.Count -gt 65536){throw 'Expected 1..65536 assets per group'}
 $entries=[Collections.Generic.SortedDictionary[string,string]]::new([StringComparer]::Ordinal)
 $objects=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
@@ -155,6 +158,15 @@ foreach($row in $rows){
     }
     $resolved=Resolve-LibraryAssetFile $assets $row.file
     $ext=[IO.Path]::GetExtension($resolved).TrimStart('.').ToLowerInvariant()
+    if($ArtObjectRoot -and $resolved -cne "$($row.sha256.Substring(0,2))/$($row.sha256).$ext"){
+        throw 'Invalid cached art object path'
+    }
+    # Resolve GUIDs and validate path components before filtering. This keeps
+    # a renamed object from smuggling reference bytes into a runtime index.
+    if(Test-BeEditorPath "assets/$resolved"){
+        $null=Get-LibraryFile $assets $resolved
+        continue
+    }
     if($ext -cnotin $types){throw "Unsupported asset type: $ext"}
     if(!$sources.ContainsKey($resolved)){
         $source=Get-LibraryFile $assets $resolved

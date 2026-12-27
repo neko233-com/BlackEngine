@@ -1,5 +1,5 @@
 #requires -Version 7.5
-param([string]$Svg="$PSScriptRoot/../assets/branding/app.svg",
+param([string]$Svg="$PSScriptRoot/../assets/branding/app.svg",[string]$CacheRoot,
       [string]$OutDir="$PSScriptRoot/../build/icons")
 $ErrorActionPreference='Stop'
 $file=Get-Item -LiteralPath $Svg
@@ -29,6 +29,34 @@ foreach ($el in $elements) {
             throw "Unsupported SVG attribute: $($attr.Name)"
         }
         if ($attr.Value -match 'url|\\' -and $attr.Value -cnotmatch '^url\(#[a-zA-Z_][a-zA-Z0-9_.-]*\)$') { throw 'Non-local SVG resource' }
+    }
+}
+if ($CacheRoot) {
+    # All targets consume the same validated icon set. Avoid running the
+    # rasterizer again on a platform switch. Do not trust manifest paths.
+    $svgHash=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($xml.DocumentElement.OuterXml)))
+    $recipe=$svgHash+(Get-FileHash "$PSScriptRoot/icons/render.mjs").Hash+(Get-FileHash "$PSScriptRoot/icons/package-lock.json").Hash
+    $key=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData([Text.Encoding]::ASCII.GetBytes($recipe)))
+    $folder=[IO.Directory]::CreateDirectory($CacheRoot)
+    if ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Linked icon cache root'}
+    $OutDir=Join-Path $folder.FullName $key
+    if ([IO.Directory]::Exists($OutDir)) {
+        if ([IO.File]::GetAttributes($OutDir) -band [IO.FileAttributes]::ReparsePoint) {throw 'Linked icon cache entry'}
+        $manifest=Get-Item -LiteralPath "$OutDir/icons.json" -Force
+        if ($manifest.LinkType -or $manifest.Length -gt 8192) {throw 'Invalid icon cache manifest'}
+        $record=Get-Content -LiteralPath $manifest.FullName -Raw | ConvertFrom-Json -AsHashtable
+        $names=@('apple-1024.png','app.ico')+@(16,24,32,48,64,72,96,128,144,192,256,512,1024 | ForEach-Object {"icon-$_.png"})
+        if ($record.format -cne 'be.icons/1' -or $record.source -cne $svgHash -or
+            $record.files.Count -ne $names.Count -or [IO.Directory]::GetFileSystemEntries($OutDir).Count -ne 1+$names.Count) {
+            throw 'Invalid icon cache inventory'
+        }
+        foreach($name in $names){
+            $cached=Get-Item -LiteralPath "$OutDir/$name" -Force
+            if($cached.PSIsContainer -or $cached.LinkType -or (Get-FileHash $cached.FullName).Hash -ne $record.files[$name]){
+                throw "Invalid cached icon: $name"
+            }
+        }
+        return $OutDir
     }
 }
 $dest=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir)
@@ -64,6 +92,7 @@ try {
         throw
     }
     $published=$true
+    if ($CacheRoot) {return $dest}
     "Icons: $dest"
 } finally {
     foreach ($path in @($tmp,$backup)) {

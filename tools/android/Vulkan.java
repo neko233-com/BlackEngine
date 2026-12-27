@@ -1,12 +1,15 @@
 package com.blackengine.player;
 
 import android.content.res.AssetManager;
+import android.os.Build;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.Process;
 import android.view.Choreographer;
+import android.view.Display;
 import android.view.Surface;
 import android.view.SurfaceHolder;
+import android.view.SurfaceView;
 import java.nio.ByteBuffer;
 import java.util.concurrent.ExecutionException;
 import java.util.concurrent.FutureTask;
@@ -22,11 +25,13 @@ final class Vulkan implements SurfaceHolder.Callback {
     static native int mesh(long ctx, float[] mesh, int start);
     static native int texture(long ctx, int w, int h, int layers, byte[] pixels, int offset);
     static native void release(long ctx, int id);
+    static native long drawableSize(long ctx,int width,int height);
     static native boolean begin(long ctx, int width, int height, int meshId, int textureId, float[] poses,
                                 float ambient, float ratio, float angle, float tint, float lift, float fit, int indirect,
-                                ByteBuffer sprites, int count);
+                                ByteBuffer sprites, int count, float[] camera);
     static native void particles(long ctx, ByteBuffer instances, int count, boolean canvas);
     static native void post(long ctx);
+    static native void postPresentation(long ctx, int[] values);
     static native void read(long ctx, int x, int y, int w, int h, ByteBuffer out);
     static native void end(long ctx);
 
@@ -153,12 +158,18 @@ final class Vulkan implements SurfaceHolder.Callback {
 
     private final HandlerThread thread = new HandlerThread("BE-RHI", Process.THREAD_PRIORITY_DISPLAY);
     private final Handler handler;
+    private final SurfaceView view;
     private final SurfaceHolder holder;
+    private final boolean verification;
     private Loop loop;
     private boolean closed;
+    private Surface votedSurface;
+    private float votedRate;
 
-    Vulkan(SurfaceHolder holder, Renderer renderer) {
-        this.holder = holder;
+    Vulkan(SurfaceView view, Renderer renderer, boolean verification) {
+        this.view = view;
+        this.holder = view.getHolder();
+        this.verification = verification;
         thread.start();
         handler = new Handler(thread.getLooper());
         enqueue(() -> {
@@ -169,6 +180,44 @@ final class Vulkan implements SurfaceHolder.Callback {
             });
         });
         holder.addCallback(this);
+    }
+
+    static float fasterSameResolution(float best, int width, int height,
+                                      int modeWidth, int modeHeight, float modeRate) {
+        return modeWidth == width && modeHeight == height && Float.isFinite(modeRate)
+                && modeRate > best ? modeRate : best;
+    }
+
+    // Keep Choreographer and Vulkan FIFO in charge of frame delivery. This
+    // vote lets Android select a faster display mode, including on API 35.
+    // Only consider modes at the display's current physical resolution.
+    private void requestDisplayRate(Surface surface) {
+        if (Build.VERSION.SDK_INT < 30 || !surface.isValid()) return;
+        float rate = 60f;
+        if (!verification) {
+            Display display = view.getDisplay();
+            if (display == null) return;
+            Display.Mode active = display.getMode();
+            int width = active.getPhysicalWidth(), height = active.getPhysicalHeight();
+            rate = fasterSameResolution(0f,width,height,width,height,active.getRefreshRate());
+            for (Display.Mode mode : display.getSupportedModes()) {
+                rate = fasterSameResolution(rate,width,height,mode.getPhysicalWidth(),
+                        mode.getPhysicalHeight(),mode.getRefreshRate());
+            }
+        }
+        if (rate == 0f || (surface == votedSurface && rate == votedRate)) return;
+        try {
+            if (Build.VERSION.SDK_INT >= 31) {
+                surface.setFrameRate(rate,Surface.FRAME_RATE_COMPATIBILITY_DEFAULT,
+                        Surface.CHANGE_FRAME_RATE_ONLY_IF_SEAMLESS);
+            } else surface.setFrameRate(rate,Surface.FRAME_RATE_COMPATIBILITY_DEFAULT);
+        } catch (IllegalArgumentException | IllegalStateException unavailable) {
+            // A simultaneous surface replacement or an unsupported vote
+            // leaves the system's existing presentation cadence in effect.
+            return;
+        }
+        votedSurface = surface;
+        votedRate = rate;
     }
 
     void enqueue(Runnable task) {
@@ -201,9 +250,11 @@ final class Vulkan implements SurfaceHolder.Callback {
     }
     @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) {
         Surface surface = holder.getSurface();
+        if (!closed && width > 0 && height > 0) requestDisplayRate(surface);
         enqueue(() -> loop.resize(surface,width,height));
     }
     @Override public void surfaceDestroyed(SurfaceHolder holder) {
+        votedSurface = null;
         if (!closed) barrier(() -> loop.detach());
     }
 

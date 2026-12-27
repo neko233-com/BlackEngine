@@ -28,7 +28,13 @@ function ConvertTo-BeWindowsLinkLibraries([string]$Line) {
     }
 }
 
-function New-BeWindowsEmbedMetadata([string]$Commit,[string]$Version,[string]$CompilerHash,[string]$LibraryHash,[long]$Bytes,[string[]]$Libraries) {
+function Test-BeWindowsEmbedPublisherHeader([string]$Header) {
+    return ($Header -cmatch '(?m)^[ \t]*int32_t[ \t]+wang_embed_enable_signed_updates\s*\(' -and
+        $Header -cmatch '(?m)^[ \t]*int32_t[ \t]+wang_embed_apply_signed_update\s*\(' -and
+        $Header -cmatch '(?m)^[ \t]*uint64_t[ \t]+wang_embed_signed_update_epoch\s*\(')
+}
+
+function New-BeWindowsEmbedMetadata([string]$Commit,[string]$Version,[string]$CompilerHash,[string]$LibraryHash,[long]$Bytes,[string[]]$Libraries,[switch]$PublisherArchives,[string]$CompilerVersion='') {
     $pin=Get-BeWindowsEmbedPin
     if ($Commit -cnotmatch '\A[0-9a-f]{40}\z' -or $Version -cnotmatch '\A\d{1,9}\.\d{1,9}\.\d{1,9}\z') {throw 'Invalid Windows Embed revision'}
     if ($CompilerHash -cnotmatch '\A[a-f0-9]{64}\z' -or $LibraryHash -cnotmatch '\A[a-f0-9]{64}\z' -or
@@ -39,13 +45,18 @@ function New-BeWindowsEmbedMetadata([string]$Commit,[string]$Version,[string]$Co
         if ($name -cnotmatch '\A[A-Za-z0-9_]{1,80}\.lib\z') {throw 'Invalid Windows Embed system library name'}
     }
     # Do not serialize the compiler's local build receipt, paths or environment.
-    [ordered]@{format='be.windows-embed-sdk/1';target=$pin.target;abi=$pin.abi;version=$Version
+    $record=[ordered]@{format='be.windows-embed-sdk/1';target=$pin.target;abi=$pin.abi;version=$Version
         commit=$Commit;compilerSha256=$CompilerHash;headerSha256=$pin.headerSha256
-        library='wang_embed.lib';bytes=$Bytes;sha256=$LibraryHash;nativeLibraries=$Libraries} |
-        ConvertTo-Json -Compress
+        library='wang_embed.lib';bytes=$Bytes;sha256=$LibraryHash;nativeLibraries=$Libraries}
+    if($PublisherArchives){$record.publisherArchives=$true}
+    if($CompilerVersion){
+        if($CompilerVersion -cne $Version){throw 'Windows Embed requires the same release as the compiler'}
+        $record.compilerVersion=$CompilerVersion
+    }
+    $record | ConvertTo-Json -Compress
 }
 
-function Read-BeWindowsEmbedSdk([string]$Root,[string]$Wang,[string]$ExpectedVersion='',[string]$ExpectedCommit='') {
+function Read-BeWindowsEmbedSdk([string]$Root,[string]$Wang,[string]$ExpectedVersion='',[string]$ExpectedCommit='',[switch]$RequirePublisherArchives,[string]$ExpectedCompilerVersion='') {
     $pin=Get-BeWindowsEmbedPin
     $paths=@('sdk/windows-x64/windows-embed.json','sdk/windows-x64/wang_embed.lib',
         'tools/ios/WangEmbed.h','bootstrap/windows-x64/blackengine-wang-windows-x64.exe')
@@ -83,11 +94,24 @@ function Read-BeWindowsEmbedSdk([string]$Root,[string]$Wang,[string]$ExpectedVer
     }
     $json=$utf8.GetString([IO.File]::ReadAllBytes($receipt))
     $record=$json | ConvertFrom-Json -AsHashtable -DateKind String
+    $publisherArchives=$record.Contains('publisherArchives')
+    if($publisherArchives -and ($record.publisherArchives -isnot [bool] -or !$record.publisherArchives)){
+        throw 'Invalid Windows Embed publisher-archives capability'
+    }
     if (($ExpectedVersion -and $ExpectedVersion -cne $record.version) -or ($ExpectedCommit -and $ExpectedCommit -cne $record.commit)) {
         throw 'Unexpected Windows Embed source or compiler version'
     }
-    $expected=New-BeWindowsEmbedMetadata $record.commit $record.version $hashes[3] $hashes[1] $file.Length $record.nativeLibraries
+    $compilerVersion=if($record.ContainsKey('compilerVersion')){[string]$record.compilerVersion}else{''}
+    $boundVersion=if($compilerVersion){$compilerVersion}else{$record.version}
+    if($ExpectedCompilerVersion -and $ExpectedCompilerVersion -cne $boundVersion){throw 'Unexpected Windows Embed compiler version'}
+    $expected=New-BeWindowsEmbedMetadata $record.commit $record.version $hashes[3] $hashes[1] $file.Length $record.nativeLibraries -PublisherArchives:$publisherArchives -CompilerVersion $compilerVersion
     if ($json -cne $expected) {throw 'Windows Embed SDK metadata mismatch'}
+    if($publisherArchives -and !(Test-BeWindowsEmbedPublisherHeader ($utf8.GetString([IO.File]::ReadAllBytes((Join-Path $Root $paths[2])))))){
+        throw 'Windows Embed publisher-archives receipt requires the protected ABI in the approved header'
+    }
+    if($RequirePublisherArchives -and !$publisherArchives){
+        throw '[blocked] The installed Windows Embed SDK does not carry a verified publisher-archives capability.'
+    }
     $stream=$file.OpenRead()
     try {
         $prefix=[byte[]]::new(8)
@@ -96,5 +120,6 @@ function Read-BeWindowsEmbedSdk([string]$Root,[string]$Wang,[string]$ExpectedVer
     } finally { $stream.Dispose() }
     # Only the in-memory linker input uses the absolute local path.
     $record.library=$file.FullName
+    $record.publisherArchives=$publisherArchives
     [pscustomobject]$record
 }

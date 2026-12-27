@@ -71,6 +71,37 @@ pwsh -NoProfile -File tools/live-graph.ps1 -Project $p -Launch -WatchCode -Graph
 
 [WebGPU 本地开发页](webgpu-web-validation.md)使用 `web/build-reload.ps1` 建 G0，再手动选择本地 .bewang 候选，保持同一页面与 GPU 管线。不会通过网络拉取代码，普通 Web 发行包不带加载器。没有浏览器自动监听。**Android 和 iOS 未启用此代码通道**；原生分发继续使用预编译代码及签名资源。iOS 仅导出工程和检查 C ABI，未通过 Apple 设备验收。
 
+## Wang 功能包的本地迭代
+
+在引擎根目录解析当前 Wang Release，再对自己信任的 Wang 功能工程启用源码监听。玩法状态用显式 `hot var` 保存。需要跨 WBC 代保留的类使用稳定的 `[package].stable_id`、`@WangSchema` 和 `@WangField`。重命名时递增 schema 版本并保留字段 ID。给新增字段声明 `@Default`，删除字段时用 `@WangReservedField` 保留其 ID。旧字段类型发生变化时，先设计迁移或重新初始化状态。[Wang 热重载文档](../../wang/docs/hot-reload.md)
+
+```powershell
+. ./scripts/guard.ps1
+$wang = Get-Wang
+Invoke-BeProcess $wang @('run', './MyFeature', '--watch') 900
+```
+
+无交互的 WBC 回归命令如下。
+
+```powershell
+pwsh -NoProfile -File ./tools/test-wbc-live-feature.ps1
+```
+
+测试在单个本地 WBC 进程中验证三件事。运行中的旧代继续推进，类型不兼容的候选被拒绝，兼容候选接管并保留字段值，同时应用新字段默认值。`build-lib` 构建供宿主调用的模块。此测试需要可执行 `main`，因此使用 `build-bin --backend vm`，从测试自己刚生成的 VM 包取出 WBC 载荷，再通过 `wang run <archive> --watch` 运行。取出载荷的步骤仅供测试。已在 macOS arm64 通过。
+
+本次在 macOS 运行 `tools/test-reload-schema.ps1` 时，现有本地原生预览的 demo2d 布局检查通过。demo3d 模板带入 VirtualGeometry，其中的 Map 字段超出原生预览的状态迁移范围，当前会拒绝该布局。本地 WBC 回归有独立的运行入口与测试工程。
+
+当前 Demo3D 的 Embed 路径通过 `project_state_checkpoint_api` 声明 `CaptureState` 和 `RestoreState`。检查点保留玩法数据，同时让候选会话自行重建渲染缓存。`tools/test-demo3d-state-migration.ps1 -InteropOnly` 在 macOS arm64 实测了候选拒绝、保留旧局以及换版后姿态、拾取、分数和速度保持。该复验使用经过哈希验证的 Apple 套件，编译器摘要与当前 Release 不同，因此结果用于互操作，正式包验收仍需同工具链。上述旧 DLL 预览入口不使用此检查点。
+
+Wang SDK 的 `sign_wbc_update` 示例可离线签发归档。`EmbeddedGame.OpenProtected` 使用项目、频道、发布者公钥和最低发布序号启用受保护解释执行。宿主在 tick 边界调用 `OfferSignedCode`，SDK 检查目标、ABI、兼容布局及持久版本后才接管。正式 Player 的签名下载、构建配置和设备验收仍待完成。[Wang SDK 签发与接入](../../wang/docs/mobile-hot-update.md#protected-embed-channels)
+
+本机互操作测试也用真实 Demo3D WBC 验证了这一入口。同一玩法会话拒绝篡改候选后，接受以一次性密钥签发的版本 2。状态与会话句柄保持不变，修改后的移动逻辑生效。重新打开基础包时会再次验签并恢复已接收的代码版本。以下参数只用于原生测试，发行包使用已核验的 Release SDK。
+
+```powershell
+pwsh -NoProfile -File ./tools/test-demo3d-state-migration.ps1 -InteropOnly `
+    -ProtectedRuntime $signedEmbed -OfflineSigner $sdkSigner
+```
+
 ## 框架副本复验（2026-12-13）
 
 ```powershell

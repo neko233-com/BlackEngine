@@ -1,10 +1,10 @@
-# Windows 编辑器预览：选择图形后端
+# Windows 编辑器中的游戏预览
 
-在 **Windows GPU gameplay 工程** 上，构建、验证、播放、双开和 Live 默认选择 `d3d12`（硬件 DXGI）。兼容诊断可显式选择 `wgl`。此设置仅用于当前 Windows 会话。设备、着色器工具链或 GPU 验证失败会报错。软件模板使用自己的播放器。
+在 **Windows GPU gameplay 工程** 上，编辑器的构建设置固定显示 Direct3D 12。构建、验证、播放和 Live 使用 `d3d12`（硬件 DXGI）。设备、着色器工具链或 GPU 验证失败会报错。软件模板使用自己的播放器。
 
 这项设置只作用于游戏 Player。编辑器窗口、Scene 视口和 GPU 拾取仍通过 `wang-gui` 的 OpenGL 接口绘制。
 
-在引擎根目录使用 PowerShell 7.5+，准备好 [Windows 图形工具链](windows-graphics.md)。下例路径必须是全新的目录，后续命令复用该目录：
+在引擎根目录使用 PowerShell 7.7+，准备好 [Windows 图形工具链](windows-graphics.md)。下例路径必须是全新的目录，后续命令复用该目录。
 
 ```powershell
 $project = "$PWD/build/preview-studio"
@@ -29,6 +29,6 @@ pwsh -NoProfile -File tools/windows/test-preview-backend.ps1 -Launch
 pwsh -NoProfile -File tools/windows/test-graphics.ps1 -Hardware
 ```
 
-首条在全新的 `build/windows/preview-graphics/<id>/` 下生成含空格和中文名的测试项目。省略 `-Launch` 仍需可用的 WGL 和 D3D12 桌面 GPU，但不弹出交互窗口；加上后依次检查 Play、Live、Live + WatchCode 三个真实窗口的呈现日志并正常关窗。双开探针用隐藏 HWND 读回真实帧，证据另存于 `build/windows/profiles/<id>/`（实际路径见 `duo.log`）。它验证桥接和 Windows Player，不代替编辑器菜单点击测试、安装验证或代码迁移回归。
+首条在全新的 `build/windows/preview-graphics/<id>/` 下生成含空格和中文名的测试项目。省略 `-Launch` 仍需可用的 D3D12 桌面 GPU。双开探针用隐藏 HWND 读回真实帧，证据另存于 `build/windows/profiles/<id>/`，实际路径见 `duo.log`。当前 Embed Player 的双开和源码热重载仍待验收。
 
 本机 RTX 5070 Ti 回归：会话 `6ec38c6b3f2646c98fe16648ce1104af` 的默认 WGL Verify、显式 D3D12 Build 均成功；两个方向的错误后端复用和篡改过的能力标记均被拒绝。D3D12 档案会话 `a8230f126adf455a976837042406f53d` 的 6 个成功进程均通过硬件标记校验，首对并发账号 PID 95260、105984。Play、Live、Live + WatchCode 日志分别记录 PID 71424、37360、12744 完成 1920×1080 呈现并正常关闭；两个 Live 会话也记录第 1 代资源提交。

@@ -9,13 +9,26 @@ import "Scene.wang" as scene;
 import "Duo.wang" as duo;
 import gui;
 import "Desktop.wang" as desktop;
+import "../../src/runtime/PresentationClock.wang" as presentation;
+import "../../src/platform/DisplayTiming.wang" as display;
 import "InstalledStartup.wang" as startup;
 import "Source.wang" as source;
 import "Local.wang" as lang;
 import os;
 fn OpenWindow(title:string,hd:bool)->gui.Ui{
     if(hd){return gui.window(title,1280,720);}
+    // The X11 compatibility host implements maximization as a fixed resize.
+    // Let the window manager handle resizing in the interactive Editor.
+    if(os.platform()=="linux"){return gui.window(title,1280,720);}
     return gui.maximized_window(title,1920,1080);
+}
+
+fn MonitorRate(v:gui.Ui)->int64{
+    let platform=os.platform();
+    if(platform=="macos"){return display.CocoaRefresh(v.host.hwnd);}
+    if(platform=="windows"){return display.WindowsRefresh(v.host.hwnd);}
+    if(platform=="linux"){return display.X11Refresh(v.host.dc,0);}
+    return 0;
 }
 fn main(){
     let args=host.Args();
@@ -66,6 +79,9 @@ fn Workspace(p:project.Project,smoke:string){
     }
     var check=Time.NowMs();
     var captureError="";
+    var monitorCheck:int64=0;
+    let schedule=presentation.New(0,os.monotonic_ms());
+    let waiter=display.OpenWaiter();
     while(!v.close){
         if(windows.ShouldPoll(state.windows,v)){
             editor.Poll(v);
@@ -82,19 +98,28 @@ fn Workspace(p:project.Project,smoke:string){
                 v.host.closed=false;v.close=false;v.key=0;v.target="";v.text="";v.wheel=0;
             }
         }
-        if(!v.close && desktop.Fit(v)){v.dirty=true;continue;}
         editor.Event(state,v);
         if(v.close){v.host.closed=false;v.close=false;v.dirty=true;}
+        let sample=os.monotonic_ms();
+        if(sample>=monitorCheck){
+            var hz:int64=60;
+            if(smoke==""){hz=MonitorRate(v);}
+            schedule.SetRate(hz,sample);
+            monitorCheck=sample+500;
+        }
         let sync=Time.NowMs()-check>900;
-        editor.Tick(state,v,sync);
+        editor.TickDisplay(state,v,sync,schedule.Ready(sample) && v.width>0 && v.height>0);
         duo.Tick(games,state,v);
         editor.TickWindows(state,v,sync);
         if(sync){check=Time.NowMs();}
-        let drawing=state.NeedsDraw(v) && v.width>0 && v.height>0;
+        let now=os.monotonic_ms();
+        let pending=state.NeedsDraw(v) && v.width>0 && v.height>0;
+        let drawing=pending && schedule.Ready(now);
         if(drawing){
             if(state.TakePictureReload()){v.path="";}
             gui.guard(v,editor.Busy(state));
             editor.Draw(state,v);
+            schedule.Presented(now);
             if(hd){
                 Io.Println("Workspace "+ToString(v.width)+"x"+ToString(v.height)+" hits="+ToString(v.hits.Len())+" nodes="+ToString(state.shapes.Len())+" font="+v.host.typeface+" layers="+ToString(state.primitives.preview.data.layers.Len()));
                 if(!desktop.CaptureFits(os.platform(),v.width,v.height) || v.hits.Len()==0 || state.shapes.Len()==0){
@@ -104,10 +129,15 @@ fn Workspace(p:project.Project,smoke:string){
                 }
             }
             if(smoke!="" && !host.Refactoring(state.task)){break;}
+        }else{
+            // Poll input during idle time without fixing the render cadence.
+            var pause:int64=4;
+            if(schedule.rate>0){pause=Math.Imin(pause,Math.Imax(1,500/schedule.rate));}
+            if(pending){pause=Math.Imin(pause,schedule.DelayMs(os.monotonic_ms()));}
+            waiter.Wait(pause);
         }
-        // Don't add another 12 ms to every presented frame while interacting.
-        if(drawing){Time.SleepMs(1);}else{Time.SleepMs(12);}
     }
+    waiter.Close();
     duo.Shutdown(games,state,v);
     editor.Shutdown(state);gui.shutdown(v);
     if(captureError!=""){project.Error(captureError,2);}

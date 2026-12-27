@@ -6,7 +6,7 @@
 ## 构建、安装、验证
 
 Windows 10/11 x64，pwsh 7.7+，Node.js（仅用于资源导入和验证），相邻的 Wang Release、Visual Studio 2022 的
-MSVC x64 工具、Windows SDK 的 UCRT 与桌面头文件/库、WiX 5、Windows SDK FXC 和 [D3D12 FL 12_0](windows-graphics.md) 硬件。显式选择 WGL 时需要 OpenGL 3.3 硬件。
+MSVC x64 工具、Windows SDK 的 UCRT 与桌面头文件/库、WiX 5、Windows SDK FXC 和 [D3D12 FL 12_0](windows-graphics.md) 硬件。
 
 Win32 宿主在构建中从兄弟 Wang 仓库的当前 Release 标签构建 ABI 2 静态运行时，需要 Rust `x86_64-pc-windows-msvc` 工具链。PE 内嵌经过校验的 Windows Wang 字节码、工程字节码和 BE2 场景。2D 和 3D 玩法桥接已在 Apple Silicon 上无窗口验证，Windows x64 打包、安装和 GPU 验证待补。源码热重载、嵌入 Editor Play、粒子和 Duo 联机暂时会明确报错。
 独立通道、行为和标准游戏探针会实际打开 XAudio2 默认输出设备进行零增益测试；没有可用音频设备时这项验证不能通过。
@@ -47,7 +47,7 @@ New-Item -ItemType Directory -Path ./build -Force | Out-Null
 dotnet restore ./build/sdk.csproj
 ```
 
-- 统一入口从 `assets/player.scene.json` 构建参考场景，也可传 `-Scene`。构建脚本在临时目录生成 Win32/WGL 或 Win32/DXGI 宿主，使用 MSVC `/MT` 构建 x64 图形程序。Wang Embed 在同一进程执行随包 WBC。缺少编译器、GPU、SDK 或 WiX 时构建失败。
+- 统一入口从 `assets/player.scene.json` 构建参考场景，也可传 `-Scene`。构建脚本在临时目录生成 Win32/DXGI 宿主，使用 MSVC `/MT` 构建 x64 图形程序。Wang Embed 在同一进程执行随包 WBC。缺少编译器、GPU、SDK 或 WiX 时构建失败。
 - 构建时选择 `-Graph` 或单独指定 `-Scene`、`-Texture`、`-Audio`，不能混用。
   `-Texture` 接收 PNG、调色板 JSON 或层描述文件，先转为 BTX1 或 BTX2，再用 Windows SDK 内的 rc.exe 将原始字节
   编入 EXE 的 RCDATA（资源 ID 301），随 EXE 一起装入 MSI。不需要额外的贴图文件、网络或编辑器。
@@ -102,7 +102,7 @@ pwsh -NoProfile -File ./tools/player.ps1 windows -Project ./build/game3d -Verify
 pwsh -NoProfile -File ./tools/windows/test-game.ps1
 ```
 
-有 `src/gameplay.wang` 的模板工程默认选择 D3D12 和 DXGI。使用 `tools/player.ps1 windows -GraphicsBackend wgl -Project <工程>` 可指定 WGL。Build、Verify、Play 都会重编并验证，只有 Play 自动
+有 `src/gameplay.wang` 的 Windows 模板工程固定使用 D3D12 和 DXGI。旧配置若指定 `wgl`，请将构建档案的 `renderer` 改为 `d3d12` 或 `auto`。Build、Verify、Play 都会重编并验证，只有 Play 自动
 打开可交互窗口。也可双击项目中的 `build/Play Game.lnk` 启动最近一次成功构建，不需再次安装。
 快捷方式和 Play 以 `--preview` 启动 `build/player/Game.exe`，仅此进程使用项目内
 `build/player/BlackEngine/Games/<id>/BEP1` 缓存。直接运行不带参数的 EXE 使用该游戏的常规用户缓存。

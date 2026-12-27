@@ -2,6 +2,19 @@
 
 Frozen contract for parallel lanes. **Do not change a signature here without editing this file in the same commit.**
 
+### Editor 构建流水线和 CDN 管理
+
+- `CdnServer.Session.cloud` 由 `BuildPanel.New(engine,project) -> Panel` 创建。显式点击后使用 `ExtensionWorker.TrustedShell(root) -> string` 和固定的 `editor/tools/cdn-upload.ps1`。 `Panel.Start(action) -> bool`、`Poll() -> bool`、`Close()` 管理单个后台任务。 `Select(index:int32) -> bool` 清除已有预览。
+- `BuildConfig.From(row:json) -> Config` 和 `Config.Encode() -> json` 将 DataAsset 文档和有序节点存为 `Editor/BuildConfigs/<id>.json`，格式为 `be.build-config/1`。主工作区内置窗口 `BuildConfig` 使用 `BuildPanel.Pipelines(engine,project) -> Panel` 持有自己的任务，通过 `editor/tools/build-config.ps1` 运行选中资产。`scope=first|hot|all` 选择两条链路。节点为 `{kind,value}`，自定义节点输入 `be.build-node/1`。只允许热更链路使用投递节点。
+- `Editor/cdn.json` 使用 `be.cdn/1`。 `List` 和 `Plan` 只读，`Upload` 要求相同站点和预览摘要。适配器接收 `-Request` 指向的 `be.cdn-upload/1` JSON，按 assets、catalog、release、refresh、preheat 顺序处理存在的阶段。参见 [Editor 上传说明](../editor/README.md#热更-ab-上传)。
+- `tools/mini-game.ps1 -Delivery profile` 按原配置打首包，不同步或启动本地服务器。 `-Delivery local|remote -DeliveryUrl URL` 仅装配远端 AB 和清单，复用 `minigame/package.mjs` 的 `assemble(stage,dir,{assetsOnly:true})`。省略 Delivery 时保留原行为。
+
+### 资产导入与平台纹理
+
+- Project 面板通过 `Browser.View.RequestImport(row,visible)` 和 `LibraryIndex.Session.Advance(view,now)` 分批登记文件。 `ImportQueue.Queue.Start(index)/Claim()/Finish(index,ticket,error)` 允许并行任务，重置后旧票据失效。 `Texdecode.ThumbnailWorker(path,reply)` 只做 CPU 解码，`UploadThumbnail(raw:bytes)` 由图形线程执行。 `Browser.View.Shutdown()` 在编辑器退出时回收任务。
+- `be.asset/1` 可带 [按平台保存的 texture 字段](asset-guid.md)。`be asset texture PROJECT ASSET PLATFORM CODEC` 显式设置，`be asset cook PROJECT PLATFORM [GROUP]` 返回 `be.asset-cook/1`。 `tools/cook-graph.ps1 -Platform` 选择本次首包资源，`cook-texture.ps1 -Platform -CacheOnly -PassThru` 返回缓存路径和处理统计。切目标不写侧车。
+- `TexturePack.PlayerBlocks(src,w,h,format) -> Packed` 输入 RGBA8，输出单层单级 4×4 块。 `TextureAstc.NewPlayerEncoder().Block(px)` 复用编码表。首包 `BTA4` 和 `BTB7` 依次为 Android/iOS ASTC LDR 与 Windows BC7。头为 4 字节标记、小端 u16 宽高、u32 层数，每层字节数为 `ceil(w/4) × ceil(h/4) × 16`。 `update-player.ps1 -EmbeddedPlatform` 仅用于本地首包校验，签名纹理更新仍限定 BTX1/BTX2。
+
 ### 项目打包平台与 code
 
 - `tools/be.ps1 target List|Plan|ExportConfig|Build|Install|Add|Remove` 调用 `tools/build-target.ps1`。项目在 `Editor/BuildTargets/<id>/` 声明 `be.build-target/1` 和 `Build.wang`。项目根目录为工作目录，入口接收一个相对路径 `build/targets/<id>/BuildConfig.json`。字段类型见 [构建目标协议](build-targets.md) 和 `src/tools/TargetBuildConfig.wang` 的 `Decode(text) -> BuildConfig`。仅 Build 会执行代码，Build、Install、Add 和 Remove 要求单独授权。平台扩展不参与编辑器回调的自动重载。
@@ -131,7 +144,7 @@ Frozen contract for parallel lanes. **Do not change a signature here without edi
 - [Actions](input-actions.md) exposes `RouterPush(r: ActionRouter, name: string) -> int32`. The router constructs the map. Read the live map through `r.maps.Get(slot)`. `MapBind(m: ActionMap, action: string, b: Binding) -> int32` copies a binding. `MapSetBindingScale(m: ActionMap, action: string, slot: int32, scale: float64) -> bool` updates that copy.
 - `MapSetAxis` 将非有限值置为零。非有限倍率或死区的配置操作保留动作表。`MapBind` 和 `MapSetBindingScale` 分别返回 `-1` 与 `false`。向量动作的边沿由过滤后的向量决定。
 - [FixedTick](fixed-tick.md) keeps `InterpolatorNew(from: Snapshot, to: Snapshot, mode: int64) -> Interpolator` and takes independent snapshots. `InterpolatePair(from: Snapshot, to: Snapshot, mode: int64, alphaQ: int64) -> InterpolatedState` borrows current endpoints for a single sample.
-- The Editor and ChronoArena pin [wang-gui v0.4.0](https://github.com/neko233-com/wang-gui/tree/v0.4.0). Use checked dock and cache indices, `tracks_append` and `replay(window,cache,id)`. Standalone packages keep their own version locks.
+- The Editor and macOS Player use wang-gui v0.6.0. ChronoArena and standalone packages keep their own version locks. Use checked dock and cache indices, `tracks_append` and `replay(window,cache,id)`. [wang-gui v0.6.0](https://github.com/neko233-com/wang-gui/releases/tag/v0.6.0)
 
 Status labels are mandatory on every capability claim:
 `[implemented]` (runs on this machine, command in the report) · `[partial]` (runs with a named limit) ·
@@ -1556,14 +1569,19 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 ### 4.91 制作管理、资产标签与 Agent 读写
 
 - [project_board](../editor/src/ProjectBoard.wang) 以 parse、encode、report、apply_json 校验 BEPROD1。ProductionBoard 管理 WorkItem、TaggedFile、ProductionDetail、ResourceFlow、ProductionRevision。[字段和变更协议](../editor/docs/project-board-format.md)为编辑器与 PM 共用契约。
-- panel_storage.read_board(root) 和 save_board(root,expected,text) 仅操作 Editor/production.tsv。browser.inventory(root) 与 advance_inventory(view) 复用有上限的目录遍历，调用者最后执行 browser.close。production.command(root,args,writing,library) 提供 --inspect production、--inspect library 及带 --expect 的 --patch production。
+- `PanelStorage.ReadBoard(root)` 优先读取 `PM/production.tsv`，缺失时兼容 `Editor/production.tsv`。`SaveBoard(root,expected,text)` 核对原文后只写入 PM。独立 PM 和内置工作台使用同一份账本。浏览、预览和读取旧数据不会自动迁移。
+- `PmWindow.New() -> Panel`、`Panel.Open(root,selectedFile)`、`Panel.Input(v) -> bool`、`Draw(p,v,zh)` 与 `Pinned(p,v,zh)` 管理主工作区内的排期和参考图。关闭编辑器释放预览纹理。`Browser.ReferenceOnly(path)` 标记项目相对路径。`Production.Report` 对参考文件返回 `editorOnly=true` 与 `bytes=0`，不计入 LibraryIndex。保留 `--inspect production`、`--inspect library` 和带 `--expect` 的 `--patch production`。
 - [blackengine-PM](../pm/README.md) 提供独立的 Windows 宿主。pm_host.read、save、read_pipe、publish、temp_page、window 的生命周期见[本地存储](../pm/docs/storage.md)。report.html、department_report 只读输出。query.select(board,section,role,owner,id,offset,limit) 只构建指定数据，coordination.report 与 economy.report 返回协作和资源诊断。相同查询使用 --since 复用未变化的结果。字段、分页见[按需查询](../pm/docs/query.md)。--pipe 默认回最简提交摘要，--dry-run 仅回预期版本。
 - Web 的 createBoardModel 和 createPatch 在浏览器导入导出相同格式。历史只能追加。原生写入必须复核版本并重新校验。玩家构建和更新执行[制作文件隔离](production-metadata.md)。
 
 ### 4.92 背景下载、镜头与空间 UI
 
 - Web 的 updates.bundleDownloads() 返回当前整组更新控制器或 null。download 支持可选的 AbortSignal。配置、进度、取消和激活时序见[边玩边下](play-while-downloading.md)。
-- [cinematic](../src/render/Cinematic.wang) 通过 create、key、add、seek、develop、render、render_timeline 复用 Rig，hfov、vfov、set_fov 的角度单位为度。绝对采样使用毫秒。场景和灯光动画由宿主同时采样。详见[镜头轨](cinematic.md)。
+- [Cinematic](../src/render/Cinematic.wang) 通过 `Create`、`Key`、`Add`、`Seek`、`Develop`、`Render` 和 `RenderTimeline` 复用 Rig。`SampleKeys(keys, ms)` 单独采样位置和光学参数。`Rig.ApplyShot(key, index, aspect)` 安装采样结果。角度单位为度，绝对时间单位为毫秒。详见[镜头轨](cinematic.md)。
+- `be.cinematic/1` 只引用同目录的 `.film-scene.json`。 `CinematicTimeline.Decode` 不打开场景文件，`Sample(project, ms, language)` 返回已混合相机与字幕、淡入淡出。重叠时 `blendWeight` 是入镜段的 Q8 权重。 `CinematicPreview.RenderFrame` 按同一绝对时间定位世界并渲染，字幕由调用方显示。
+- `be.director/1` 通过 `CinematicPlayback.Open(timelineText, directorText)` 加载。游戏调用 `Post(signal)`、`Step(dtMs, facts)`，每步消费 `session.cues`。镜头采样与剧情推进独立。 `SampleBoundCamera` 可用运行时角色位置与朝向重新定位镜头。
+- `LivePresentation.Create()` 返回运行时。`Prepare` / `PrepareWith` 先准备 Timeline、Director、`be.post/1` 与自定义资源，`Apply(revision)` 在宿主安全点切换一代。版本须递增。活跃剧情迁移须保留已触发提示及待处理信号。提示批次只在 `Open` / `Step` 后消费。`ExtensionValidator.Validate(kind, text)` 只校验自定义资源。
+- `BEPRES1` 验签使用项目 `BEP1` 签名域。`PresentationFeed.Receiver` 对同一签名头校验三份资源并准备迁移。在线 `Commit` 调用 `LivePresentation.ApplyWith`，先写持久接收凭证，再切换状态。离线 `Restore` 只接受与持久凭证匹配的已验签快照。
 - [world_canvas](../src/ui/WorldCanvas.wang) 的 frame(img)、surface(id,w,h) 在初始化时分配缓冲。每帧先用 begin(frame,camera) 准备相机，draw(frame,surface) 写入通过深度和裁剪测试的 UI 像素。refresh、pick、route、cancel 的语义、缓存失效与单指针规则见[世界画布](world-canvas.md)。
 
 ### 4.93 停靠、主题变量与按列查询
@@ -1842,7 +1860,9 @@ pub fn LastError(s: Store) -> string
 
 ## 2026-12-22 可移植美术资源
 
-[美术导入](portable-art.md) 的 `be art inspect FILE`、`stage FILE NAME NEW_DIRECTORY`、`import FILE NAME PROJECT` 返回 JSON。accepted 为可入库文件数，其中 converted 为 TGA 转 PNG 数，sources 为仅保留的源文件数，skipped 为未复制数。stage 输出 report.json 和可选的 wang.assets/1 包。import 复用 WAL1 的 art 组，单文件 ID 为 main，Unity ID 为 u 加原始 32 位十六进制 GUID 小写形式。失败返回非零，不替换已有索引。
+[美术导入](portable-art.md) 的 `be art inspect PATH`、`stage PATH NAME NEW_DIRECTORY`、`import PATH NAME PROJECT` 和 `pull /Game/Path.Object NAME PROJECT [PORT]` 返回 JSON。accepted 为可入库文件数，converted 包含 TGA 转换和 Unreal 原生提取，sources 为仅保留的源文件数，skipped 为未复制数。stage 输出 report.json 和可选的 wang.assets/1 包。import 复用 WAL1 的 art 组，单文件 ID 为 main，Unity ID 为 u 加原始 32 位十六进制 GUID 小写形式，目录内 ID 为 u 加相对路径 SHA-256 的前 32 个小写十六进制字符。失败返回非零，不替换已有索引。
+
+`UnrealPackage.Read(raw:bytes) -> Asset` 解析单个 UE 编辑器包。返回类型、对象名、版本、错误、可提取的扩展名和数据。目录导入结果包含 `requiresExport`、`processed`、`cached` 和 `unique`。只有显式 pull 连接本机 Unreal Editor。`asset-library.ps1 -ArtObjectRoot` 仅接受 art 组和按摘要组织的对象。
 
 ## 2026-12-18 工具发行与可选游戏库
 
@@ -2013,6 +2033,12 @@ pub fn LastError(s: Store) -> string
 - **xr/1** 与 **xr-snapshot/1**（`packages/BlackEngine-XR`）：可选纯 Wang XR Q16 会话抽象，无 FFI、无自动能力选择；`Session` 状态机、`Step(dt_ticks)`、`Start`/`StartWithCaps`、`Pause`/`Resume`/`Stop`、`AddPlane`/`HitTest`、`AddAnchor`/`UpdateAnchor`/`RemoveAnchor`、`SetController`/`ControllerAt`、`EyeViews`、`Snapshot`/`Restore`、`FrameHash`，以及 `PlatformBridge` 的 `CapsFromJson`/`CapsToJson`/`DecodeFrame`/`EncodeFrame`/`CheckEnvelope`。缺失能力显式返回 `platform: feature <name> not available`。`CapsAr()` / `CapsVr()` / `CapsMr()` 为显式 AR / VR / MR 能力档位（AR 不自动推断，VR 不含 passthrough/planeDetection，MR 全开）；`tools/test-xr.ps1` 17 VM + 17 native；ARKit / ARCore / WebXR / visionOS 设备未验证。
 - XR 帧中载荷需具备发送方声明的能力与接收会话的能力。平面和锚点到期 tick 须晚于帧 tick。拒绝时保留 tick、位姿、置信度与对象列表，仅记录错误。`Restore` 拒绝普通帧。`HitTest` 在缩放射线前排除超出有限平面范围的参数，避免定点运算溢出。
 - `MAX_TIMELINE_TICK` 与 XR wire 上限一致。启动、步进或对象有效期越界时拒绝写入，诊断计数达到同一上限时不再增长。`Restore` 要求启动截止与会话状态一致，追踪列表只在运行或暂停的快照中允许非空。
+## 桌面呈现节拍
+
+- `src/runtime/PresentationClock.wang` 的 `New(hz,nowMs)`、`SetRate(hz,nowMs)`、`Ready(nowMs)`、`Presented(nowMs)` 和 `DelayMs(nowMs)` 接收同一单调毫秒时钟。已知屏幕频率按累计时间计算下一显示时隙，跳过漏掉的时隙。频率未知时由宿主呈现。玩法固定 tick 和回放独立推进。
+- `src/platform/DisplayTiming.wang` 的 `CocoaRefresh(window)` 读取当前 NSWindow 的屏幕刷新上限，`WindowsRefresh(window)` 读取窗口所在显示器的当前模式频率，`X11Refresh(display,root)` 读取该 XRandR 屏幕的标称频率。无有效值时返回 `0` 或系统默认值，由呈现时钟视为未知。
+- Editor 以实际窗口客户区布局和绘制。`--smoke` 单独使用 60 Hz 和既定客户区，交互窗口从宿主读取刷新信息，可随监视器变更更新。`Workspace.TickDisplay(state,ui,check,displayFrame)` 在呈现时隙采样 Spine 播放和检查器转台，输入、同步和其他各自计时的预览持续处理。`Workspace.Tick` 为原调用方保留一次采样。
+
 ## 2026-12-26 微信小游戏 iOS Metal 桥接后端
 
 - `minigame/package.mjs`：`platform==='wechat'` 允许的 `backend` 集合为 `auto|webgl2|metal`；`metal` 包同时携带 `metal.js` 与 `webgl2.js`（供链路回退），不静默替代显式 `metal` 请求。

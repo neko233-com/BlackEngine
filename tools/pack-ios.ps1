@@ -7,6 +7,9 @@ param(
     [string]$OutFile = "$PSScriptRoot/../dist/ios/BlackEngine-iOS.zip",
     [string]$UpdateUrl,
     [string]$PublicKey,
+    [string]$PresentationUrl,
+    [string]$PresentationPublicKey,
+    [string]$PresentationChannel,
     [string]$BaseTexture,
     [string]$BaseAudio,
     [string]$AssetGroup,
@@ -26,8 +29,31 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/player-boundary.ps1"
-foreach ($path in $Entry,$BaseScene,$MainScene,$BaseTexture,$BaseAudio,$PublicKey,"$IconDir/apple-1024.png") {
+foreach ($path in $Entry,$BaseScene,$MainScene,$BaseTexture,$BaseAudio,$PublicKey,$PresentationPublicKey,"$IconDir/apple-1024.png") {
     Assert-BePlayerInput $path
+}
+$presentationEnabled = [bool]($PresentationUrl -or $PresentationPublicKey -or $PresentationChannel)
+if ($presentationEnabled) {
+    $presentationBase = $null
+    if (!$PresentationPublicKey -or $PresentationChannel -cnotmatch '\A[a-z][a-z0-9_-]{0,31}\z' -or
+        ![uri]::TryCreate($PresentationUrl,[UriKind]::Absolute,[ref]$presentationBase) -or
+        $presentationBase.Scheme -cne 'https' -or !$presentationBase.Host -or
+        $presentationBase.UserInfo -or $presentationBase.Query -or $presentationBase.Fragment) {
+        throw 'iOS presentation requires an HTTPS base, P-256 SPKI key and channel'
+    }
+    $publisher = Get-Item -LiteralPath $PresentationPublicKey -Force
+    if ($publisher.PSIsContainer -or $publisher.LinkType -or $publisher.Length -ne 91) {
+        throw 'Expected a regular P-256 SPKI file for iOS presentation'
+    }
+    $presentationDER = [IO.File]::ReadAllBytes($publisher.FullName)
+    $key = [Security.Cryptography.ECDsa]::Create()
+    try {
+        $read = 0
+        $key.ImportSubjectPublicKeyInfo($presentationDER,[ref]$read)
+        if ($read -ne $presentationDER.Length -or $key.ExportParameters($false).Curve.Oid.Value -ne '1.2.840.10045.3.1.7') {
+            throw 'Expected P-256 SPKI for iOS presentation'
+        }
+    } finally { $key.Dispose() }
 }
 $postVolume = $null
 $postStart = $null
@@ -114,7 +140,7 @@ try {
     } else {
         [IO.File]::WriteAllBytes("$player/default.betex",[Convert]::FromHexString('425458310100000001000000FFFFFFFF'))
     }
-    & "$PSScriptRoot/update-player.ps1" -Texture -Sprites:$Sprites -ValidatePayload ([IO.File]::ReadAllBytes("$player/default.betex")) -LayerCount ([ref]$depth)
+    & "$PSScriptRoot/update-player.ps1" -Texture -EmbeddedPlatform ios -Sprites:$Sprites -ValidatePayload ([IO.File]::ReadAllBytes("$player/default.betex")) -LayerCount ([ref]$depth)
     if ($null -ne $mainData) { [IO.File]::WriteAllBytes("$player/main.bemesh",$mainData) }
     $mesh = Get-Item -LiteralPath $BaseScene
     if ($mesh.PSIsContainer -or $mesh.Length -gt 138674680) { throw 'Invalid embedded mesh size' }
@@ -185,13 +211,12 @@ try {
         }}
     [IO.File]::WriteAllText("$player/embed-release.json",($embedReceipt|ConvertTo-Json -Depth 5 -Compress),[Text.UTF8Encoding]::new($false))
     Copy-Item -LiteralPath "$PSScriptRoot/ios/embed-lock.ps1" -Destination "$temp/embed-lock.ps1"
+    Copy-Item -LiteralPath "$PSScriptRoot/../editor/wang-release.json" -Destination "$temp/wang-release.json"
     # The interpreter and the manifest must refer to the same stripped bytes.
     foreach ($leaf in $moduleSet.Files.Keys) { [IO.File]::WriteAllBytes("$player/$leaf",$moduleSet.Files[$leaf]) }
     $modules = & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform ios -OutDir $player | ConvertFrom-Json
     if (!$modules.activated -and $modules.reason -ceq "disabled") { throw "iOS platform module is disabled in blackengine.project.json" }
-    if (Test-Path -LiteralPath "$Project/assets/hd/mini/manifest.json" -PathType Leaf) {
-        Copy-Item -LiteralPath "$Project/assets/hd/mini" -Destination "$player/hd" -Recurse
-    }
+    if ($Project) {Copy-BePlayerHdLayers $Project "$player/hd"}
     if (Test-Path -LiteralPath "$Project/game.settings.json" -PathType Leaf) {
         Copy-Item -LiteralPath "$Project/game.settings.json" -Destination "$player/game.json"
     }
@@ -227,7 +252,24 @@ int64_t BEStep(void *game, int64_t cursor, int64_t ticks, int64_t event, int64_t
         LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]: "$(inherited) $(PROJECT_DIR)/Embed/ios-simulator"
         OTHER_LDFLAGS: "$(inherited) -lwang_embed -lresolv -framework Security"')
     $conditions = @()
-    if ($postVolume -and $postVolume.enabled) {
+    if ($presentationEnabled) {
+        foreach ($name in 'Post.swift','PresentationFeed.swift','WangPresentation.swift') {
+            Copy-Item -LiteralPath "$PSScriptRoot/ios/$name" -Destination $player
+        }
+        $runtime = & "$PSScriptRoot/ios/build-presentation.ps1" -OutFile "$player/presentation.wanglib" | ConvertFrom-Json
+        [ordered]@{url=$presentationBase.AbsoluteUri; spki=[Convert]::ToBase64String($presentationDER);
+            channel=$PresentationChannel; runtimeSha256=$runtime.sha256} | ConvertTo-Json -Compress |
+            Set-Content -LiteralPath "$player/presentation.json" -Encoding utf8NoBOM
+        $initial = if ($postVolume -and $postVolume.enabled) {
+            @($postVolume.brightness,$postVolume.contrast,$postVolume.saturation,$postVolume.vignette_strength,
+              $postVolume.vignette_radius,$postVolume.bloom_threshold,$postVolume.bloom_strength,[int]$postVolume.tonemap)
+        } else { @(0,256,256,0,256,190,0,0) }
+        "let beInitialGrade = WangPresentation.Grade(enabled: $(([bool]($postVolume -and $postVolume.enabled)).ToString().ToLowerInvariant()), words: [$($initial -join ',')])" |
+            Add-Content -LiteralPath "$player/SceneBuild.swift" -Encoding utf8NoBOM
+        $metal = & "$PSScriptRoot/ios/presentation-post.ps1"
+        [IO.File]::WriteAllText("$player/Post.metal",$metal)
+        $conditions += 'BE_POST','BE_PRESENTATION'
+    } elseif ($postVolume -and $postVolume.enabled) {
         Copy-Item -LiteralPath "$PSScriptRoot/ios/Post.swift" -Destination $player
         # Reuse the native grading math. Metal passes its texture explicitly
         # instead of accessing a global sampler like GLSL/HLSL.

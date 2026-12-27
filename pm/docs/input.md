@@ -14,7 +14,7 @@ if ($LASTEXITCODE -ne 0) { throw '步骤校验失败' }
 $version
 ```
 
-打开[示例](../examples/input.steps.tsv)审核每个断言。示例需要项目 `Editor/production.tsv` 中已有 `menu` 任务。将下列清单的 `REVIEWED_SHA256` 替换成经审核的 64 位值，使用制表符，在 `Editor/acceptance.tsv` 中登记。`-` 表示只核对断言和证据，固定参考帧可替换成已独立确认的十进制摘要。
+打开[示例](../examples/input.steps.tsv)审核每个断言。示例需要项目 `PM/production.tsv` 中已有 `menu` 任务。将下列清单的 `REVIEWED_SHA256` 替换成经审核的 64 位值，使用制表符，在 `PM/acceptance.tsv` 中登记。`-` 表示只核对断言和证据，固定参考帧可替换成已独立确认的十进制摘要。
 
 ```text
 BEACCEPT1	REVIEWED_SHA256

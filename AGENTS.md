@@ -20,7 +20,9 @@
 - Keep plans brief: state the scope and executable acceptance commands. Do not create extra specification files.
 
 ## Build, release, and collaboration
+- Follow CONTRIBUTING.md and .github/pull_request_template.md for PRs. For CDN delivery changes use pwsh -NoProfile -File ./tools/test-kiri-cdn.ps1. Reuse the successful receipt until a tracked input changes. Skip transport reruns for unrelated or UI-only work.
 - HarmonyOS is a selectable build target with configuration export and a project-owned provider. Do not schedule ongoing HarmonyOS maintenance, regression tests, SDK installation, device verification, or release gates. See platforms/harmonyos/SKILL.md.
+- For desktop hot updates use pwsh -NoProfile -File ./tools/test-kiri-updates.ps1. Select -Platform windows or linux for an isolated change. Kiri acceptance is sufficient for release. Report GPU and device coverage separately. Reuse local images and remove only owned temporary outputs.
 - Build Windows x64 releases on a native Windows x64 host; public releases include ZIP and MSI. Build macOS arm64 releases on Apple Silicon and produce a ZIP. Never claim another host's artifact as native validation.
 - Before release, check version, complete file hashes, platform evidence, and CHANGELOG. build/ and dist/ are generated directories; keep .gitignore current.
 - Commit, push, tag, or publish only when the user authorizes it. Review the full diff before push and record unverified scope and the assets actually published.

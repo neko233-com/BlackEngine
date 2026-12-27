@@ -60,9 +60,9 @@ final class PlayerUpdate {
     }
 
     static UpdateManifest.Texture bundledTexture(Context context) {
-        // The APK signature covers built-in assets. Still enforce BTX1 / BTX2 bounds before upload.
+        // ASTC is only an embedded format. The signed update wire stays portable.
         try (InputStream source = context.getAssets().open("base.betex")) {
-            return new UpdateManifest.Texture(0, read(source, UpdateManifest.MAX_TEXTURE_BYTES)).compatible(PlayerConfig.SPRITES);
+            return new UpdateManifest.Texture(0, read(source, UpdateManifest.MAX_TEXTURE_BYTES, true), true).compatible(PlayerConfig.SPRITES);
         } catch (java.io.IOException e) {
             throw new IllegalStateException("Cannot read bundled texture", e);
         }
@@ -217,10 +217,14 @@ final class PlayerUpdate {
         // redirect broaden the packaged cleartext exception or downgrade TLS.
         if (!path.matches("(?:manifest|scene|texture|audio|bundle)\\.txt|[a-f0-9]{64}\\.(?:rgb|bemesh|betex|beaudio|becat|bechunk)"))
             throw new SecurityException("invalid update file");
-        URL endpoint = new URL(PlayerConfig.URL + "/" + path);
+        return downloadBounded(PlayerConfig.URL,path,limit,PlayerConfig.URL.startsWith("http://"));
+    }
+
+    static byte[] downloadBounded(String base, String path, int limit, boolean cleartext) throws Exception {
+        URL endpoint = new URL(base + "/" + path);
         HttpURLConnection request = (HttpURLConnection)endpoint.openConnection();
         try {
-            if (!("http".equals(endpoint.getProtocol()) && PlayerConfig.URL.startsWith("http://"))
+            if (!("http".equals(endpoint.getProtocol()) && cleartext)
                     && !("https".equals(endpoint.getProtocol()) && request instanceof HttpsURLConnection))
                 throw new SecurityException("invalid update transport");
             request.setConnectTimeout(5000);
@@ -235,13 +239,17 @@ final class PlayerUpdate {
     }
 
     private static byte[] read(InputStream stream, int limit) throws java.io.IOException {
+        return read(stream,limit,false);
+    }
+
+    private static byte[] read(InputStream stream, int limit, boolean embedded) throws java.io.IOException {
         if (limit == UpdateManifest.MAX_TEXTURE_BYTES) {
             // Avoid ByteArrayOutputStream doubling to 32 MiB for a 2048x2048 upload.
             long start = System.nanoTime();
             byte[] header = new byte[12];
             DataInputStream in = new DataInputStream(stream);
             in.readFully(header);
-            byte[] data = new byte[UpdateManifest.textureSize(header)];
+            byte[] data = new byte[UpdateManifest.textureSize(header,embedded)];
             System.arraycopy(header, 0, data, 0, header.length);
             for (int pos = header.length; pos < data.length; ) {
                 int n = stream.read(data, pos, data.length - pos);

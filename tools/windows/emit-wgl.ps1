@@ -547,7 +547,7 @@ public:
     BeWGL(const BeWGL&) = delete;
     BeWGL& operator=(const BeWGL&) = delete;
 
-    unsigned texture(unsigned w,unsigned h,unsigned layers,const BYTE* pixels) {
+    unsigned texture(unsigned w,unsigned h,unsigned layers,const BYTE* pixels,bool bc7=false) {
         if (!pixels || !w || !h || !layers || w>2048 || h>2048 || layers>64 || w*h>4194304u/layers) return 0;
         GLuint next = 0;
         glGenTextures(1,&next);
@@ -557,7 +557,11 @@ public:
         glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_MAG_FILTER,GL_LINEAR);
         glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_WRAP_S,GL_REPEAT);
         glTexParameteri(GL_TEXTURE_2D_ARRAY,GL_TEXTURE_WRAP_T,GL_REPEAT);
-        glTexImage3D(GL_TEXTURE_2D_ARRAY,0,GL_RGBA8,w,h,layers,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
+        if (bc7) {
+            using Upload=void(APIENTRY*)(GLenum,GLint,GLenum,GLsizei,GLsizei,GLsizei,GLint,GLsizei,const void*);
+            const auto compressed=gl_entry<Upload>("glCompressedTexImage3D");
+            compressed(GL_TEXTURE_2D_ARRAY,0,0x8E8C,w,h,layers,0,((w+3)/4)*((h+3)/4)*16*layers,pixels);
+        } else glTexImage3D(GL_TEXTURE_2D_ARRAY,0,GL_RGBA8,w,h,layers,0,GL_RGBA,GL_UNSIGNED_BYTE,pixels);
         GLint depth=0;
         glGetTexLevelParameteriv(GL_TEXTURE_2D_ARRAY,0,GL_TEXTURE_DEPTH,&depth);
         if (glGetError()!=GL_NO_ERROR || depth!=GLint(layers)) {

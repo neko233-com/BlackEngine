@@ -46,6 +46,57 @@
 
 使用 pwsh 7.7+ 和当前 Wang Release 编译器。[wang.toml](wang.toml) 声明 `wang-gui` 标签，[wang.lock](wang.lock) 固定提交。原生构建、窗口测试与打包通过 `Get-BeGuiRoot` 核验本地缓存，从中读取源码和 `fonts/private` 字体。更新时按[升级流程](../docs/unified-editor.md#升级编辑器-gui-依赖)操作。工程与引擎用绝对路径。引擎依次取 `--engine`、`BLACKENGINE_ROOT`、包含 tools/templates.ps1 的上级目录，不用工程元数据指定的 SDK。打开工程不执行其代码；只有显式触发时才用受信安装中的固定脚本，通过 Win32 CreateProcessW 直接传给 pwsh -NoProfile -File，不执行拼接的 shell 表达式。构建、测试和运行可能执行工程代码，请仅对可信工程操作。未安装编译器、原生工具链或玩家时查控制台，不会回退浏览器。
 
+## PM 工作台与设计参考图
+
+在 BE 主窗口点右上角的 **PM** 或 **窗口 → PM 工作台**。项目根目录的 `PM/` 与 `assets/` 同级。首次打开只读，首次确认保存后创建 `PM/production.tsv`。旧工程仍可读取 `Editor/production.tsv`，保存到新位置后保留原文件。多人协作时以新文件为准。发现外部修改会拒绝覆盖。
+
+1. 点击「新任务」，输入功能、负责人和起止日期，点选岗位与状态。前置任务填 ID，多个用英文逗号分隔。排期条按当前页日期范围绘制，筛选「阻塞 / 冲突」可检查前置任务和同一负责人的时间冲突。
+2. 初稿、效果图、终稿可以放在 `PM/art/drafts/`、`PM/art/effects/`、`PM/art/finals/`，也可以在正式素材旁放 `assets/ui/_layout.png` 或 `assets/ui/_refs/home.png`。在 Project 选中图片，进入 PM 编辑任务，点对应栏的「用选中图」，再确认保存。也可以直接填项目相对路径。
+3. 点击「初稿」「效果」「终稿」切换预览。点击「固定到工作区」把图留在场景或画布旁边，使用浮窗按钮切换左右位置、放大或关闭。它不会生成场景节点或修改 UI。
+
+Project 中的 `REF` 表示仅供编辑器使用。按 Space 或双击可预览。参考图不计入包体大小，导入工具不自动生成运行时 GUID。要在游戏中正式使用，请复制到普通资源路径，完成导入后再绑定给游戏。详见[数据格式](docs/project-board-format.md)和[打包边界](../docs/production-metadata.md)。
+
+## BuildConfig 构建流水线
+
+从 **窗口 → 构建流水线** 或 **构建设置 → 构建配置 → 构建流水线** 打开 BE 主工作区内的工具窗口。页签可切换「构建流水线」与「CDN 管理」，Esc 返回场景。新建或复制配置，选「首包」「热更」或「全部」。点链路中的节点修改参数，用箭头调整先后顺序。保存后选择配置，点击「预览」，核对节点与目标，再点「按配置构建」。只对可信项目执行构建。打开项目和预览流程都不会调用用户脚本。
+
+每份配置都是独立的 Editor 数据资产，保存为 `Editor/BuildConfigs/<id>.json`。可复制[离线包](examples/BuildConfigs/offline.json)、[小游戏](examples/BuildConfigs/mini.json)或[完整发布](examples/BuildConfigs/release.json)到该目录。配置 ID 与文件名一致。切换执行范围保留两条链路。「全部」先执行首包，再用独立的输入执行热更，任一节点失败都会停止后续步骤。
+
+| 链路 | 节点 | value 的含义 |
+| --- | --- | --- |
+| 首包 | `player` | 已有 `build.profiles.json` 的 Profile ID。调用原有平台打包工具，保留平台和签名要求 |
+| 首包 | `wechat`、`douyin` | 小游戏 Profile 名，可留空。使用已有客户端远程设置，不自动部署 |
+| 热更 | `wechat`、`douyin` | 仅打包远端图集、音频或高清资源，输出 BEAB 和清单，跳过游戏代码、首包及 IDE 文件 |
+| 热更 | `archive` | `build/cooked` 等专用资源目录。用 `BLACKENGINE_AB_KEY` 指向项目外的 32 字节密钥文件，生成单个加密 BAB1 包 |
+| 热更 | `feed` | 正整数版本号字符串。用 `BLACKENGINE_FEED_PEM` 指向项目外的 P-256 签名私钥，生成 BE4 目录和分块 |
+| 热更 | `existing` | 指定 `build/` 或 `dist/` 下的 AB 文件、BE4 目录或小游戏 remote 目录 |
+| 热更 | `local` | 留空。将前一份产物同步到项目 `.local-cdn-server/`，不启动服务器 |
+| 热更 | `cdn` | 引用站点 ID，将前一份产物上传到该站点。可重复添加不同站点 |
+| 任一 | `extension` | 本机已安装的节点 ID。调用 `BLACKENGINE_BUILD_NODES/<id>.ps1 -Request <json文件>` |
+
+没有投递节点时产物留在本地，完全不需要 CDN 配置或 rclone。首包要加载热更时，须在原有客户端配置中设置对应的资源地址、包格式和信任公钥。小游戏使用同一 Profile，开启 `remote.bundle` 和 `remote.manifest`，并保持资源分组一致。切换上传站点不会改写已安装客户端的地址。
+
+自定义节点接收 `be.build-node/1`，字段包括 `project`、`name`、`lane`、从 0 开始的 `index` 和当前相对路径 `artifact`。可用它做前置检查、处理产物，或先生成自有 AB 再接 `existing`。节点退出码非零即失败。扩展目录使用项目外的可信绝对路径。
+
+自动化可从引擎根目录显式运行同一份配置。下例只打离线包。
+
+```powershell
+$tool = './editor/tools/build-config.ps1'
+$plan = & $tool -Project $project -Action Plan -Name offline | ConvertFrom-Json
+& $tool -Project $project -Action Build -Name offline -Expected $plan.token
+```
+
+## 热更 AB 上传
+
+从 **窗口 → CDN 管理** 或工具栏 **CDN** 进入。左边切换本机模拟或多个远程站点。新建、复制、编辑和删除站点会更新 `Editor/cdn.json`。保存后在构建窗口重载即可切换引用。手动上传使用站点的 `source`，流水线上传使用当前产物。预览不会联网。确认上传会覆盖同名对象，不删除其他文件。上传前先核对实际远端、桶和前缀，`baseUrl` 用于访问和缓存操作。
+
+- **本机模拟** 默认只监听 `127.0.0.1:6570`。选择 Auto 同时服务 AB 和 BE4。Static 会开放目录内的其他普通文件，请保持目录只存放可公开资源。
+- **云存储** 参照[五家云站点模板](examples/cdn/cdn.json)。将 `BLACKENGINE_RCLONE` 设为本机 rclone 可执行文件的绝对路径。用 `rclone config` 在项目外配置同名远端和授权。阿里云 OSS、腾讯 COS、AWS 及兼容服务使用 [S3 后端](https://rclone.org/s3/)，谷歌使用 [GCS 后端](https://rclone.org/googlecloudstorage/)，火山引擎使用 [TOS 的 S3 兼容配置](https://docs.volcengine.com/docs/torch-object-storage/accessing-tos-with-rclone?lang=en)。密钥、账号密码和云端 CLI 配置不要放进项目。
+- **SSH** 选 `ssh` 模板，`remote` 填机器别名，例如 `qa-east`。将[机器模板](examples/cdn/machine.json)复制到项目外的 `BLACKENGINE_CDN_MACHINES/qa-east.json`，填写主机、账号、端口、根目录及已核验的 known_hosts 文件。密码从本机环境变量 `BLACKENGINE_CDN_PASSWORD_QA_EAST` 读取，密钥用 `keyFile` 指定。默认 `password,key`，可选 `key,password`、`password` 或 `key`。仅在同一机器和账号上切换认证方式。主机校验或写入出错会停止。目标目录为 `root/bucket/prefix`。[rclone SFTP](https://rclone.org/sftp/)
+- **上传后处理** 默认关闭。站点的 `cache` 可选 `refresh`、`preheat` 或 `both`。阿里云可用 `cacheAdapter: "aliyun"` 配合已登录的 `BLACKENGINE_ALIYUN` CLI 绝对路径。先提交[刷新](https://www.alibabacloud.com/help/en/cdn/developer-reference/api-cdn-2018-05-10-refreshobjectcaches)，再提交[预热](https://www.alibabacloud.com/help/en/cdn/developer-reference/api-cdn-2018-05-10-pushobjectcache)。成功表示请求已提交，节点不会等待边缘缓存全部生效。其他厂商使用自定义缓存适配器。
+
+**单独修复某一家厂商** 时，把 [cdn-rclone.ps1](tools/cdn-rclone.ps1) 复制到本机可信目录 `BLACKENGINE_CDN_ADAPTERS/ossfix.ps1`，修改后只在相应站点填 `adapter: "ossfix"`。自建厂商也可直接实现这个接口，无需重编译。适配器每次接收 `-Request` 指定的 `be.cdn-upload/1` JSON。按 `assets → catalog → release` 顺序处理非空批次，`directory` 是该批次的临时快照，`files` 含相对路径、字节数和 SHA-256。缓存适配器接收 `refresh` 或 `preheat` 及 `urls`。任一步失败都会中止，已上传对象不会回滚。扩展需等待操作完成再退出，每步限时 15 分钟。
+
 ## 工作流
 
 - **[粒子检查器](docs/particles.md)**：在 GPU gameplay 工程中打开 Tools → Particle Inspector，切换 Canvas、逐帧检查 Wang 发射器、编辑参数并保存到 `assets/particles.json`。已启用粒子的 Live 玩家无需重启，首次启用被裁掉的模块需重启 Live。构建 Editor 还需同级 BlackEngine 下的 `packages/player-emitter` 与 `src/particles`，安装包附带对应源码。

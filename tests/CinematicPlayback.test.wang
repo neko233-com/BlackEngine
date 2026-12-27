@@ -1,0 +1,123 @@
+import "../src/core/Bmath.wang" as m;
+import "../src/game/CinematicPlayback.wang" as playback;
+import "../src/render/CinematicBinding.wang" as binding;
+@Version("1")
+
+fn SceneTrack()->string{
+    return r#"{"format":"be.cinematic/1","name":"Station","scene":"station.film-scene.json","durationMs":1000,"aspect":1.78,"shots":[{"id":"station","startMs":0,"endMs":600,"blendMs":0,"keys":[{"atMs":0,"eye":[0,2,8],"target":[0,1,0],"focal":30,"focus":8,"aperture":0,"ev":0}]},{"id":"reply-camera","startMs":600,"endMs":1000,"blendMs":0,"keys":[{"atMs":0,"eye":[3,2,6],"target":[0,1,0],"focal":50,"focus":6,"aperture":2.8,"ev":0}]}],"captions":[],"fades":[]}"#;
+}
+
+fn Script()->string{
+    return r#"{"format":"be.director/1","entry":"door","beats":[{"id":"door","startMs":0,"endMs":300,"wait":true,"transitions":[{"target":"reply","signal":"confirm","fact":"someone_present","equals":1}],"cues":[]},{"id":"reply","startMs":600,"endMs":900,"wait":false,"transitions":[],"cues":[{"atMs":0,"id":"start-reply","kind":"dialogue","target":"companion"}]}]}"#;
+}
+
+@Test("a gameplay tick combines a latched signal and a live fact before directing the next shot")
+fn GameplaySignalAndActorSnapshot(){
+    let run=playback.Open(SceneTrack(),Script());
+    AssertEq(run.error,"");
+    let facts:Map<string,int64> = Map.New();
+    run.Step(100,facts);run.Step(100,facts);run.Step(100,facts);
+    Assert(run.session.waiting);
+    AssertEq(run.session.timeMs,300);
+    Assert(!run.Post("typo"));
+    Assert(run.Post("confirm"));
+    run.Step(20,facts);
+    Assert(run.session.waiting);
+    AssertEq(run.SampleCamera("en").shotId,"station");
+    facts.Set("someone_present",1);
+    run.Step(20,facts);
+    Assert(!run.session.waiting);
+    AssertEq(run.session.beatId,"reply");
+    let authored=run.SampleCamera("en");
+    AssertEq(authored.shotId,"reply-camera");
+    AssertEq(run.session.cues.Len(),1);
+    AssertEq(run.session.cues.Get(0).id,"start-reply");
+    let origin=binding.Anchor(m.V3(0.0,0.0,0.0),0.0);
+    let actor=binding.Anchor(m.V3(3.0,0.0,0.0),0.0);
+    let frame=run.SampleBoundCamera("en",origin,actor);
+    AssertEq(frame.error,"");
+    AssertEq(frame.camera.eye.x,authored.camera.eye.x+3.0);
+    AssertEq(frame.camera.focal,50.0);
+    run.SampleCamera("en");
+    AssertEq(run.session.cues.Len(),1);
+    run.Step(20,facts);
+    AssertEq(run.session.cues.Len(),0);
+}
+
+@Test
+fn BadDirectorKeepsPlaybackClosed(){
+    let run=playback.Open(SceneTrack(),r#"{}"#);
+    let facts:Map<string,int64> = Map.New();
+    Assert(run.error!="");
+    Assert(!run.Post("confirm"));
+    Assert(!run.Step(20,facts));
+    Assert(run.SampleCamera("en").error!="");
+}
+
+@Test("staged edits keep the playhead and cue cursor in the current beat")
+fn ReloadPreservesRelativePlayhead(){
+    let run=playback.Open(SceneTrack(),Script());
+    let facts:Map<string,int64> = Map.New();
+    facts.Set("someone_present",1);
+    Assert(run.Post("confirm"));
+    Assert(run.Step(320,facts));
+    AssertEq(run.session.timeMs,620);
+    AssertEq(run.session.cues.Get(0).id,"start-reply");
+    let moved=Script().Replace(r#""startMs":600,"endMs":900"#,r#""startMs":650,"endMs":950"#)
+        .Replace(r#""target":"companion"}]"#,r#""target":"companion"},{"atMs":60,"id":"light","kind":"lighting"}]"#);
+    let lens=SceneTrack().Replace(r#""focal":50"#,r#""focal":70"#);
+    let staged=playback.PrepareReload(run,lens,moved);
+    AssertEq(staged.error,"");
+    AssertEq(staged.session.beatId,"reply");
+    AssertEq(staged.session.timeMs,670);
+    AssertEq(staged.session.cues.Get(0).timeMs,600);
+    AssertEq(staged.SampleCamera("en").camera.focal,70.0);
+    Assert(staged.Step(40,facts));
+    AssertEq(staged.session.cues.Len(),1);
+    AssertEq(staged.session.cues.Get(0).id,"light");
+    Assert(staged.Step(20,facts));
+    AssertEq(staged.session.cues.Len(),0);
+    AssertEq(run.session.timeMs,620);
+    AssertEq(run.session.cues.Get(0).id,"start-reply");
+    AssertEq(run.SampleCamera("en").camera.focal,50.0);
+}
+
+@Test("reload keeps pending gameplay input and refuses incompatible edits atomically")
+fn ReloadPreservesWaitingSignal(){
+    let run=playback.Open(SceneTrack(),Script());
+    let facts:Map<string,int64> = Map.New();
+    Assert(run.Post("confirm"));
+    Assert(run.Step(300,facts));
+    Assert(run.session.waiting);
+    Assert(run.Reload(SceneTrack(),Script().Replace("confirm","another"))!="");
+    Assert(run.Reload(SceneTrack(),Script().Replace("door","other-door"))!="");
+    Assert(run.Reload(SceneTrack(),Script().Replace(r#""endMs":300"#,r#""endMs":310"#))!="");
+    AssertEq(run.session.timeMs,300);
+    AssertEq(run.session.signals.Get(0),"confirm");
+    AssertEq(run.error,"");
+    AssertEq(run.Reload(SceneTrack().Replace(r#""focal":30"#,r#""focal":40"#),Script()),"");
+    Assert(run.session.waiting);
+    AssertEq(run.SampleCamera("en").camera.focal,40.0);
+    facts.Set("someone_present",1);
+    Assert(run.Step(20,facts));
+    AssertEq(run.session.beatId,"reply");
+    AssertEq(run.session.signals.Len(),0);
+    AssertEq(run.session.cues.Get(0).id,"start-reply");
+}
+
+@Test("reload rejects malformed data and changes to an already delivered cue")
+fn ReloadRejectsChangesToDeliveredCues(){
+    let run=playback.Open(SceneTrack(),Script());
+    let facts:Map<string,int64> = Map.New();
+    facts.Set("someone_present",1);
+    Assert(run.Post("confirm"));
+    Assert(run.Step(320,facts));
+    Assert(run.Reload(r#"{}"#,Script())!="");
+    Assert(run.Reload(SceneTrack(),r#"{}"#)!="");
+    Assert(run.Reload(SceneTrack(),Script().Replace("start-reply","revised"))!="");
+    AssertEq(run.session.cues.Get(0).id,"start-reply");
+    Assert(run.Step(20,facts));
+    AssertEq(run.session.cues.Len(),0);
+    AssertEq(run.session.timeMs,640);
+    AssertEq(run.error,"");
+}

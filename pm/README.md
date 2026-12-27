@@ -1,6 +1,6 @@
 # blackengine-PM
 
-独立的制作排期工具，和引擎在同一个公开的 BlackEngine 主仓维护。日常排期读取 `Editor/production.tsv`。只有显式查询分组验收时才读取验收清单和指定的外测结果。新目录也能用，不需要游戏入口、场景、运行时或 Wang GUI。当前原生宿主支持 Windows x64。
+[BE 内置 PM 工作台](../editor/README.md#pm-工作台与设计参考图)和独立制作排期工具共用项目数据。日常排期读取 `PM/production.tsv`。只有显式查询分组验收时才读取验收清单和指定的外测结果。新目录也能用，不需要游戏入口、场景、运行时或 Wang GUI。当前原生宿主支持 Windows x64。
 
 ## 开始工作
 

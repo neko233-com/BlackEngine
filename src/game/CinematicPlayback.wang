@@ -1,0 +1,151 @@
+// Runtime entry point for gameplay-driven performances. Assets are decoded
+// once; the caller supplies ticks, gameplay facts and optional live anchors.
+import "CinematicDirector.wang" as director;
+import "../render/CinematicTimeline.wang" as timeline;
+import "../render/CinematicBinding.wang" as binding;
+@Version("1")
+
+pub class Playback {
+    project:timeline.Project;
+    program:director.Program;
+    session:director.Session;
+    error:string;
+
+    pub fn Post(signal:string)->bool{
+        if(self.error!="" || !HasSignal(self.program,signal)){return false;}
+        return director.Post(self.session,signal);
+    }
+
+    pub fn Step(dtMs:int64,facts:Map<string,int64>)->bool{
+        if(self.error!=""){return false;}
+        return director.Step(self.program,self.session,dtMs,facts);
+    }
+
+    pub fn SampleCamera(language:string)->timeline.Frame{
+        let frame=timeline.Sample(self.project,self.session.timeMs,language);
+        if(self.error!=""){frame.error=self.error;}
+        else if(self.session.error!=""){frame.error=self.session.error;}
+        return frame;
+    }
+
+    pub fn SampleBoundCamera(language:string,authored:binding.Anchor,live:binding.Anchor)->timeline.Frame{
+        return binding.Follow(self.SampleCamera(language),authored,live);
+    }
+
+    // Install at the caller's tick boundary. For several assets, stage with
+    // PrepareReload and swap the owning references together after validation.
+    pub fn Reload(timelineText:string,directorText:string)->string{
+        let candidate=PrepareReload(self,timelineText,directorText);
+        if(candidate.error!=""){return candidate.error;}
+        self.project=candidate.project;
+        self.program=candidate.program;
+        self.session=candidate.session;
+        return "";
+    }
+}
+
+fn HasSignal(program:director.Program,signal:string)->bool{
+    for i in 0..program.beats.Len(){
+        let beat=program.beats.Get(i);
+        for j in 0..beat.transitions.Len(){
+            let edge=beat.transitions.Get(j);
+            if(edge.hasSignal && edge.signal==signal){return true;}
+        }
+    }
+    return false;
+}
+
+fn BeatIndex(program:director.Program,id:string)->int32{
+    for i in 0..program.beats.Len(){
+        if(program.beats.Get(i).id==id){return i;}
+    }
+    return -1;
+}
+
+fn HasSameCueHistory(current:director.DirectorBeat,candidate:director.DirectorBeat,cursor:int32,elapsed:int64)->bool{
+    var index:int32=0;
+    while(index<candidate.cues.Len()){
+        let cue=candidate.cues.Get(index);
+        if(cue.atMs>elapsed){break;}
+        if(index>=cursor || index>=current.cues.Len()){return false;}
+        let delivered=current.cues.Get(index);
+        if(cue.id!=delivered.id || cue.atMs!=delivered.atMs || cue.kind!=delivered.kind || cue.target!=delivered.target){
+            return false;
+        }
+        index+=1;
+    }
+    return index==cursor;
+}
+
+pub fn Open(timelineText:string,directorText:string)->Playback{
+    let project=timeline.Decode(timelineText);
+    let program=director.Decode(directorText,project.durationMs);
+    let session=director.Start(program);
+    var error=project.error;
+    if(error==""){error=session.error;}
+    return new Playback{project:project,program:program,session:session,error:error};
+}
+
+// Builds a detached session for already-decoded candidate assets. The caller
+// keeps ownership of those assets and can activate them with the returned session.
+pub fn PrepareMigration(current:Playback,project:timeline.Project,program:director.Program)->director.Session{
+    let candidate=director.Start(program);
+    if(project.error!=""){candidate.error=project.error;}
+    if(candidate.error!=""){return candidate;}
+    if(project.durationMs!=program.durationMs){
+        candidate.error="cinematic reload: timeline and director durations differ";
+        return candidate;
+    }
+    let session=current.session;
+    let oldIndex=session.beatIndex;
+    if(current.error!="" || session.error!="" || oldIndex<0 || oldIndex>=current.program.beats.Len()){
+        candidate.error="cinematic reload: current playback cannot migrate";
+        return candidate;
+    }
+    let oldBeat=current.program.beats.Get(oldIndex);
+    let index=BeatIndex(program,session.beatId);
+    if(oldBeat.id!=session.beatId || index<0){
+        candidate.error="cinematic reload: active beat is missing";
+        return candidate;
+    }
+    let beat=program.beats.Get(index);
+    let elapsed=session.timeMs-oldBeat.startMs;
+    let span=beat.endMs-beat.startMs;
+    let heldAtEnd=session.waiting || session.finished;
+    if(elapsed<0 || elapsed>span || (elapsed==span)!=heldAtEnd || (session.waiting && !beat.wait)){
+        candidate.error="cinematic reload: active beat playhead is incompatible";
+        return candidate;
+    }
+    if(!HasSameCueHistory(oldBeat,beat,session.nextCue,elapsed)){
+        candidate.error="cinematic reload: delivered cue history changed";
+        return candidate;
+    }
+
+    for i in 0..session.signals.Len(){
+        let signal=session.signals.Get(i);
+        if(!HasSignal(program,signal)){
+            candidate.error="cinematic reload: pending signal is missing: "+signal;
+            return candidate;
+        }
+        candidate.signals.Push(signal);
+    }
+    candidate.cues.Clear();
+    for i in 0..session.cues.Len(){
+        let cue=session.cues.Get(i);
+        candidate.cues.Push(new director.DirectorCueEvent{id:cue.id,kind:cue.kind,target:cue.target,beatId:cue.beatId,timeMs:cue.timeMs});
+    }
+    candidate.beatId=beat.id;
+    candidate.timeMs=beat.startMs+elapsed;
+    candidate.waiting=session.waiting;
+    candidate.finished=session.finished;
+    candidate.beatIndex=index;
+    candidate.nextCue=session.nextCue;
+    return candidate;
+}
+
+pub fn PrepareReload(current:Playback,timelineText:string,directorText:string)->Playback{
+    let project=timeline.Decode(timelineText);
+    let program=director.Decode(directorText,project.durationMs);
+    let session=PrepareMigration(current,project,program);
+    return new Playback{project:project,program:program,session:session,error:session.error};
+}

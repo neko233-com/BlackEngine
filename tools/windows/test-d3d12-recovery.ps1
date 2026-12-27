@@ -37,7 +37,8 @@ function New-RecoveryFixture {
         try {
             & "$PSScriptRoot/build.ps1" -Game -Entry $entry -RecoveryProbe -GraphicsBackend $api -PreviewOnly:($api -eq 'wgl') -OutDir "$run/invalid" @assets
         } catch {
-            if ($_.Exception.Message -cnotlike 'RecoveryProbe requires a private D3D12 preview*') { throw }
+            $expected=if ($api -eq 'wgl') {'Windows Player requires D3D12*'} else {'RecoveryProbe requires a private D3D12 preview*'}
+            if ($_.Exception.Message -cnotlike $expected) { throw }
             $blocked=$true
         }
         if (!$blocked -or [IO.Path]::Exists("$run/invalid")) { throw "Probe isolation failed: $api" }

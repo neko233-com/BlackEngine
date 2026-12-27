@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][string]$Ndk,
     [switch]$Sprites,
     [switch]$Particles,
+    [switch]$DynamicPost,
     [Collections.IDictionary]$PostVolume
 )
 $ErrorActionPreference='Stop'
@@ -19,8 +20,9 @@ foreach ($tool in $compiler,$validator) {
 }
 $pipelines = @($Sprites ? 'sprite' : 'player')
 if ($Particles) { $pipelines += 'particle' }
-if ($null -ne $PostVolume -and $PostVolume.enabled) {
-    $post = & "$PSScriptRoot/../windows/post-shader.ps1" -Backend vulkan -Volume $PostVolume
+if ($DynamicPost -or ($null -ne $PostVolume -and $PostVolume.enabled)) {
+    $post = if ($DynamicPost) { & "$PSScriptRoot/../windows/post-shader.ps1" -Backend vulkan-dynamic }
+        else { & "$PSScriptRoot/../windows/post-shader.ps1" -Backend vulkan -Volume $PostVolume }
     $pipelines += 'post'
 }
 $modules = [ordered]@{}

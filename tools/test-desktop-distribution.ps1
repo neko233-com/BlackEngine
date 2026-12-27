@@ -16,6 +16,8 @@ function Assert-WangNotice($Plan) {
 foreach ($target in 'windows-x64','macos-arm64','linux-x64') {
     $plan=& $tool -Target $target | ConvertFrom-Json
     $extensionTemplates=@('Extensions','EditorApi') | ForEach-Object {"editor/examples/hot-extensions/$_.wang"}
+    $extensionTemplates+=@('editor/examples/cdn/cdn.json','editor/examples/cdn/machine.json',
+        'editor/examples/BuildConfigs/mini.json','editor/examples/BuildConfigs/offline.json','editor/examples/BuildConfigs/release.json')
     foreach ($template in $extensionTemplates) {
         if ($template -cnotin $plan.files) {throw "Missing trusted extension template $template"}
     }
@@ -29,17 +31,30 @@ foreach ($target in 'windows-x64','macos-arm64','linux-x64') {
     }
     if ($plan.withModel -or $plan.withDownloader -or 'tools/asset-guid.ps1' -cnotin $plan.files -or 'tools/asset-guid-map.ps1' -cnotin $plan.files) { throw "Core tool mismatch for $target" }
     $full=& $tool -Target $target -Profile Full | ConvertFrom-Json
+    foreach ($file in 'tools/art-batch.ps1','tools/asset-library.ps1','packages/asset-library/src/ArtImport.wang',
+        'packages/asset-library/src/UnrealPackage.wang','packages/asset-library/src/Gzip.wang','packages/wang-obj/src/lib.wang'){
+        if($file -cnotin $full.files){throw "Missing art importer $file for $target"}
+    }
     if (!$full.withModel -or !$full.withDownloader -or 'tools/model-preview.ps1' -cnotin $full.files -or 'tools/plugin.ps1' -cnotin $full.files) { throw "Incomplete Full tools for $target" }
     $slim=& $tool -Target $target -Profile Full -WithModel:$false -WithDownloader:$false | ConvertFrom-Json
     foreach ($variant in $plan,$full,$slim) {
         Assert-WangNotice $variant
+        foreach ($module in 'build-config','build-helpers','build-nodes','cdn-upload','cdn-local','cdn-rclone','cdn-ssh','cdn-aliyun-cache') {
+            if ("editor/tools/$module.ps1" -cnotin $variant.inputs) {throw "Missing Editor build module $module"}
+        }
         if('editor/tools/resolve-compiler.ps1' -cnotin $variant.inputs -or 'editor/wang-release.json' -cnotin $variant.inputs){
-            throw "Missing Editor compiler resolver in $target $($variant.profile)"
+            throw "Missing Editor or SDK release metadata in $target $($variant.profile)"
         }
         $windowsFull=$target -ceq 'windows-x64' -and $variant.profile -ceq 'Full'
         foreach ($sdkFile in 'sdk/windows-x64/wang_embed.lib','sdk/windows-x64/windows-embed.json',
-                 'tools/windows/embed-sdk.ps1','platforms/windows/module.json','platforms/windows/SKILL.md') {
+                 'tools/windows/embed-sdk.ps1','platforms/windows/module.json','platforms/windows/SKILL.md',
+                 'tools/android/PlayerCodeFeed.java','tools/android/PlayerPresentation.java','tools/android/PresentationFeed.java',
+                 'tools/ios/PresentationFeed.swift','tools/ios/WangPresentation.swift','tools/ios/PresentationRuntime.wang',
+                 'tools/ios/build-presentation.ps1','tools/ios/presentation-post.ps1','tools/build-presentation.ps1',
+                 'web/build-presentation.ps1','web/embed-sdk.ps1','web/presentation.mjs','web/presentation-render.mjs','web/presentation-wasm.mjs',
+                 'sdk/web/web-embed.json','sdk/web/wang_embed.wasm','sdk/web/wang_wasm.wasm') {
             if (($sdkFile -cin $variant.files) -ne $windowsFull) {throw "Wrong target or profile for $sdkFile"}
+            if($sdkFile.StartsWith('sdk/') -and $sdkFile -cin $variant.inputs){throw "SDK output in source inputs: $sdkFile"}
         }
     }
     foreach ($variant in $plan,$full,$slim) {

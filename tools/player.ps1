@@ -14,6 +14,13 @@ param(
     [string]$OutDir,
     [string]$UpdateUrl,
     [string]$PublicKey,
+    [string]$PresentationUrl,
+    [string]$PresentationPublicKey,
+    [string]$PresentationChannel,
+    [string]$SignedCodeUrl,
+    [string]$SignedCodePublicKey,
+    [string]$SignedCodeChannel,
+    [long]$SignedCodeMinimumEpoch,
     [switch]$VerifyInstall,
     [switch]$AppBundle,
     [string]$Bundletool,
@@ -33,10 +40,34 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/player-boundary.ps1"
-foreach ($path in $Graph,$Scene,$IconSvg,$Texture,$Audio,$PublicKey) { Assert-BePlayerInput $path }
+foreach ($path in $Graph,$Scene,$IconSvg,$Texture,$Audio,$PublicKey,$PresentationPublicKey,$SignedCodePublicKey) { Assert-BePlayerInput $path }
 . "$PSScriptRoot/wang.ps1"
 $root = Split-Path -Parent $PSScriptRoot
 $comparison=$PSBoundParameters.ContainsKey('CompareProject')
+$presentationOptions=@{}
+$signedCodeOptions=@{}
+$presentationRequested=$PSBoundParameters.ContainsKey('PresentationUrl') -or $PSBoundParameters.ContainsKey('PresentationPublicKey') -or $PSBoundParameters.ContainsKey('PresentationChannel')
+$signedCodeRequested=$PSBoundParameters.ContainsKey('SignedCodeUrl') -or $PSBoundParameters.ContainsKey('SignedCodePublicKey') -or $PSBoundParameters.ContainsKey('SignedCodeChannel') -or $PSBoundParameters.ContainsKey('SignedCodeMinimumEpoch')
+if($presentationRequested -or $signedCodeRequested){
+    if(!$Project -or $PreviewOnly -or $WatchCode -or $ReadbackOnly -or $comparison -or $AuditProfile){
+        throw 'Online update channels require a formal project Player build'
+    }
+}
+if($presentationRequested){
+    if($Target -notin 'windows','macos','ios','android','linux','web'){throw "Presentation channel is unavailable for $Target Player"}
+    if(!$PresentationUrl -or !$PresentationPublicKey){throw 'PresentationUrl requires PresentationPublicKey'}
+    if(!$PresentationChannel){$PresentationChannel='main'}
+    $presentationOptions=@{PresentationUrl=$PresentationUrl;PresentationPublicKey=$PresentationPublicKey;PresentationChannel=$PresentationChannel}
+}
+if($signedCodeRequested){
+    if($Target -eq 'ios'){throw 'The iOS App Store profile accepts presentation data only. Ship code changes in an App Store build.'}
+    if($Target -notin 'linux','macos','windows','android'){throw "Signed code channel is unavailable for $Target Player"}
+    if(!$SignedCodeUrl -or !$SignedCodePublicKey -or !$SignedCodeChannel -or $SignedCodeMinimumEpoch -lt 1){
+        throw 'Signed code requires a URL, pinned publisher key, channel and positive base epoch'
+    }
+    $signedCodeOptions=@{SignedCodeUrl=$SignedCodeUrl;SignedCodePublicKey=$SignedCodePublicKey
+        SignedCodeChannel=$SignedCodeChannel;SignedCodeMinimumEpoch=$SignedCodeMinimumEpoch}
+}
 $audit=@{}
 if ($PSBoundParameters.ContainsKey('StripLevel') -and (!$Project -or $WatchCode -or $ReadbackOnly -or $comparison)) {
     throw 'StripLevel requires a project distribution build without trusted source reload, comparison or readback-only mode'
@@ -220,8 +251,8 @@ if ($Graph) {
     foreach ($arg in 'Scene','Texture','Audio') {
         if ($PSBoundParameters.ContainsKey($arg)) { throw "Graph cannot be combined with $arg" }
     }
-    $plan = if ($Project) { & "$PSScriptRoot/project-graph.ps1" -Project $Project -AssetGroup $AssetGroup @audit }
-            else { & "$PSScriptRoot/read-graph.ps1" -Graph $Graph -AssetGroup $AssetGroup }
+    $plan=& "$PSScriptRoot/cook-graph.ps1" -Graph $Graph -Project $Project -AssetGroup $AssetGroup -Platform $Target @audit
+    "Assets: cooked=$($plan.Cooked -join ',') reused=$($plan.Reused -join ',')"
     if($audit.Count -and $plan.Audit.replaced -ne $plan.Audit.declared){
         throw 'Player requires a graph-only audit selection. Use audit stage separately for custom file sets.'
     }
@@ -303,7 +334,9 @@ function Scene-Module {
         "    let t$i = e$i.transform;"
         "    t$i.position = $(Vec $node.position);"
         "    t$i.scale = $(Vec $node.scale);"
-        if ($node.Contains('yaw')) { "    t$i.rotation = m.V3(0.0, $(Number $node.yaw), 0.0);" }
+        if ($node.Contains('pitch') -or $node.Contains('yaw') -or $node.Contains('roll')) {
+            "    t$i.rotation = m.V3($(Number $node['pitch']), $(Number $node['yaw']), $(Number $node['roll']));"
+        }
         "    scene.SceneAdd(sc, e$i);"
         if ($i%32 -eq 31 -or $i+1 -eq $doc.nodes.Count) { '}' }
     }
@@ -313,19 +346,26 @@ try {
     if ($hud -and $Target -in 'windows','android','web') { $asset.Hud=$hud }
     if ($PreviewOnly -and !$comparison) { $asset.PreviewOnly=$true }
     if ($IconSvg) {
-        $asset.IconDir="$stage/icons"
-        & "$PSScriptRoot/icon.ps1" -Svg $IconSvg -OutDir $asset.IconDir
+        $asset.IconDir=& "$PSScriptRoot/icon.ps1" -Svg $IconSvg -CacheRoot "$root/build/icon-cache"
     }
     "Display: ${Width}x${Height} (design pixels; native drawable follows the window)"
     if ($Audio) {
-        $asset.BaseAudio = "$stage/default.beaudio"
-        & "$PSScriptRoot/cook-audio.ps1" -Audio $Audio -OutFile $asset.BaseAudio
+        if($Graph){$asset.BaseAudio=$plan.Assets[$plan.Slots[$plan.Group].audio].Path}
+        else{
+            $asset.BaseAudio = "$stage/default.beaudio"
+            & "$PSScriptRoot/cook-audio.ps1" -Audio $Audio -OutFile $asset.BaseAudio
+        }
     }
     $layers = 1
     if ($Texture) {
-        $asset.BaseTexture = "$stage/default.betex"
-        & "$PSScriptRoot/cook-texture.ps1" -Texture $Texture -OutFile $asset.BaseTexture
-        & "$PSScriptRoot/update-player.ps1" -Texture -Sprites:$sprites -ValidatePayload ([IO.File]::ReadAllBytes($asset.BaseTexture)) -LayerCount ([ref]$layers)
+        $cooked=if($Graph){$plan.TextureCook}else{& "$PSScriptRoot/cook-texture.ps1" -Texture $Texture -Platform $Target -PassThru -CacheOnly}
+        $asset.BaseTexture=$cooked.path
+        "Texture: $($cooked.format) cacheHit=$($cooked.cacheHit) decoded=$($cooked.decoded) encoded=$($cooked.encoded) bytes=$($cooked.bytes)"
+        & "$PSScriptRoot/update-player.ps1" -Texture -EmbeddedPlatform $Target -Sprites:$sprites -ValidatePayload ([IO.File]::ReadAllBytes($asset.BaseTexture)) -LayerCount ([ref]$layers)
+        # Windows verification also exercises signed, portable BTX1 updates.
+        if($Target -eq 'windows' -and $sprites -and $cooked.format -eq 'bc7'){
+            $asset.ProbeAtlas=(& "$PSScriptRoot/cook-texture.ps1" -Texture $Texture -Cache "$root/build/graph-cache/textures" -PassThru -CacheOnly).path
+        }
     }
     foreach ($node in $geometry) {
         if ($node.layer -gt $layers) { throw "Missing texture layer $($node.layer) for node $($node.id)" }
@@ -338,14 +378,14 @@ try {
     # Route filtered rows and any ancestry through the same BE2 cooker.
     # The primitive constant emitter expects a flat, all-renderable list.
     if ($Target -in 'windows','macos','linux' -or $modelInputs.Count -or $Project -or $geometry.Count -ne $doc.nodes.Count -or $doc.nodes.Where({ $null -ne $_['parent'] },'First').Count) {
-        $asset.BaseScene = "$stage/default.bemesh"
-        $color = @{}
-        if ($graphRgb) { $color.Tint = $graphRgb }
-        & "$PSScriptRoot/cook-scene.ps1" -Scene $Scene -OutFile $asset.BaseScene @color
+        if($Graph){$asset.BaseScene=$plan.Assets[$plan.Slots[$plan.Group].scene].Path}
+        else{
+            $asset.BaseScene = "$stage/default.bemesh"
+            & "$PSScriptRoot/cook-scene.ps1" -Scene $Scene -OutFile $asset.BaseScene
+        }
         # The active variant remains base; do not duplicate the default payload.
         if ($Project -and ($Scene -cne $plan.MainScene -or $graphRgb -cne $plan.MainTint)) {
-            $asset.MainScene = "$stage/main.bemesh"
-            & "$PSScriptRoot/cook-scene.ps1" -Scene $plan.MainScene -Tint $plan.MainTint -OutFile $asset.MainScene
+            $asset.MainScene=$plan.MainCooked
         }
     } else {
         Scene-Module | Set-Content -LiteralPath "$stage/src/PlayerScene.wang" -Encoding utf8NoBOM
@@ -427,8 +467,8 @@ try {
     if ($Bundle -and $pinnedGroup) { $feed.AssetGroup = $pinnedGroup }
     switch ($Target) {
         'windows' {
-            if ($Project) { & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform windows -Materialize | Out-Null }
-            & $graphics.Entry -Entry $entry -OutDir $dest -VerifyInstall:$VerifyInstall -Scene $Scene -GraphRgb $graphRgb -GraphicsBackend $graphics.Id @asset
+            if ($Project) { & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform windows | Out-Null }
+            & $graphics.Entry -Entry $entry -OutDir $dest -VerifyInstall:$VerifyInstall -Scene $Scene -GraphRgb $graphRgb -GraphicsBackend $graphics.Id @asset @signedCodeOptions @presentationOptions
             if ($WatchCode) {
                 $sessionInfo=[ordered]@{schema=$snapshot.Schema;digest=$snapshot.Digest;applicationId=$identity.applicationId
                     sprites=$sprites;speed=$settings.speed;gamepad=$padFingerprint;keyboard=$keyboardFingerprint}
@@ -437,30 +477,34 @@ try {
                     Set-Content -LiteralPath "$dest/source.json" -NoNewline -Encoding utf8NoBOM
             }
         }
-        'linux' { & "$PSScriptRoot/linux/build.ps1" -OutDir $dest @asset }
+        'linux' {
+            $fit=!$PSBoundParameters.ContainsKey('Width') -and !$PSBoundParameters.ContainsKey('Height')
+            & "$PSScriptRoot/linux/build.ps1" -OutDir $dest -FollowDisplay:$fit @asset @signedCodeOptions @presentationOptions
+        }
         'macos' {
             if (!$Project -or !$asset.ContainsKey('ModuleDirectory') -or !$asset.ContainsKey('BaseScene')) {
                 throw 'macOS Metal Player requires a staged project, scene and WBC module set'
             }
             $macOptions=@{Entry=$entry;OutDir=$dest;BaseScene=$asset.BaseScene;ModuleDirectory=$asset.ModuleDirectory
                 Project=$Project;Identity=$identity;Width=$Width;Height=$Height;Game=$true
-                KeyboardMap=$keyboardMap;GamepadMap=$gamepadMap}
+                KeyboardMap=$keyboardMap;GamepadMap=$gamepadMap
+                FollowDisplay=(!$PSBoundParameters.ContainsKey('Width') -and !$PSBoundParameters.ContainsKey('Height'))}
             foreach($key in 'BaseTexture','BaseAudio','MainScene'){
                 if($asset.ContainsKey($key)){$macOptions[$key]=$asset[$key]}
             }
-            & "$PSScriptRoot/apple/pack-macos.ps1" @macOptions
+            & "$PSScriptRoot/apple/pack-macos.ps1" @macOptions @presentationOptions @signedCodeOptions
         }
         'android' {
             if (!$Project -or !$asset.ContainsKey('ModuleDirectory') -or !$asset.ContainsKey('BaseScene')) {
                 throw 'Android native rendering requires a staged project, scene and WBC module set'
             }
-            & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform android -Materialize | Out-Null
+            & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform android | Out-Null
             $androidOptions=@{}
             if ($AppBundle) { $androidOptions.AppBundle=$true }
             if ($Bundletool) { $androidOptions.Bundletool=$Bundletool }
             if ($Keystore) { $androidOptions.Keystore=$Keystore }
             if ($KeyAlias) { $androidOptions.KeyAlias=$KeyAlias }
-            & "$PSScriptRoot/pack-apk.wang.ps1" -Entry $entry -OutDir $dest -Package $identity.applicationId -Label $identity.title -VersionCode $identity.build -VersionName $identity.version -Width $Width -Height $Height @feed @asset @androidOptions
+            & "$PSScriptRoot/pack-apk.wang.ps1" -Entry $entry -OutDir $dest -Package $identity.applicationId -Label $identity.title -VersionCode $identity.build -VersionName $identity.version -Width $Width -Height $Height @feed @asset @androidOptions @presentationOptions @signedCodeOptions
             if ($VerifyInstall) {
                 $mayBeStill = $true -notin $geometry.spin
                 if ($doc.Contains('behavior')) {
@@ -483,10 +527,10 @@ try {
             }
         }
         'web' {
-            if ($Project) { & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform web -Materialize | Out-Null }
-            & "$PSScriptRoot/pack-web.ps1" -Entry $entry -OutDir $dest -GraphicsBackend $GraphicsBackend @feed @asset
+            if ($Project) { & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform web | Out-Null }
+            & "$PSScriptRoot/pack-web.ps1" -Entry $entry -OutDir $dest -GraphicsBackend $GraphicsBackend @feed @asset @presentationOptions
         }
-        'ios' { & "$PSScriptRoot/pack-ios.ps1" -Entry $entry -OutFile "$dest/BlackEngine-iOS.zip" @feed @asset }
+        'ios' { & "$PSScriptRoot/pack-ios.ps1" -Entry $entry -OutFile "$dest/BlackEngine-iOS.zip" @feed @asset @presentationOptions }
     }
 } finally {
     $item = Get-Item -LiteralPath $stage

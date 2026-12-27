@@ -1,0 +1,110 @@
+// A fixed Metal pipeline with per-frame profile uniforms. It shares the
+// renderer's command queue and keeps its color target on the device.
+import "../../render/PostVolumeReload.wang" as post;
+@Version("1")
+
+let OBJC:string="/usr/lib/libobjc.A.dylib";
+
+fn Msg()->ptr{return Ptr.Resolve(OBJC,"objc_msgSend");}
+
+fn Lookup(api:string,name:string)->ptr{
+    let value=Ptr.ToCstr(name);
+    let result=Ptr.CallPtr(Ptr.Resolve(OBJC,api),value);
+    Ptr.Free(value);
+    return result;
+}
+
+fn Sel(name:string)->ptr{return Lookup("sel_registerName",name);}
+fn Cls(name:string)->ptr{return Lookup("objc_getClass",name);}
+
+fn Release(value:ptr){if(!Ptr.IsNull(value)){Ptr.CallVoid(Msg(),value,Sel("release"));}}
+
+fn Text(value:string)->ptr{
+    let text=Ptr.ToCstr(value);
+    let stringObject=Ptr.CallPtr(Msg(),Cls("NSString"),Sel("stringWithUTF8String:"),text);
+    Ptr.Free(text);
+    return stringObject;
+}
+
+fn Color(descriptor:ptr)->ptr{
+    return Ptr.CallPtr(Msg(),Ptr.CallPtr(Msg(),descriptor,Sel("colorAttachments")),Sel("objectAtIndexedSubscript:"),0);
+}
+
+pub class Pass {
+    queue:ptr;
+    pipeline:ptr;
+    texture:ptr;
+    uniforms:ptr;
+    error:string;
+
+    pub fn Close(){
+        Release(self.pipeline);self.pipeline=Ptr.Null();
+        Release(self.texture);self.texture=Ptr.Null();
+        if(!Ptr.IsNull(self.uniforms)){Ptr.Free(self.uniforms);self.uniforms=Ptr.Null();}
+    }
+
+    pub fn Draw(source:ptr,profile:post.Profile)->bool{
+        if(self.error!="" || profile.error!="" || !profile.enabled || Ptr.IsNull(source) || source==self.texture){return false;}
+        let p=profile.params;
+        Ptr.StoreI32(self.uniforms,p.brightness);
+        Ptr.StoreI32(Ptr.Add(self.uniforms,4),p.contrast);
+        Ptr.StoreI32(Ptr.Add(self.uniforms,8),p.saturation);
+        Ptr.StoreI32(Ptr.Add(self.uniforms,12),p.vignette_strength);
+        Ptr.StoreI32(Ptr.Add(self.uniforms,16),p.vignette_radius);
+        Ptr.StoreI32(Ptr.Add(self.uniforms,20),p.bloom_threshold);
+        Ptr.StoreI32(Ptr.Add(self.uniforms,24),p.bloom_strength);
+        var tonemap:int64=0;if(p.tonemap){tonemap=1;}
+        Ptr.StoreI32(Ptr.Add(self.uniforms,28),tonemap);
+        let pool=Ptr.CallPtr(Ptr.Resolve(OBJC,"objc_autoreleasePoolPush"));
+        let command=Ptr.CallPtr(Msg(),self.queue,Sel("commandBuffer"));
+        let desc=Ptr.CallPtr(Msg(),Cls("MTLRenderPassDescriptor"),Sel("renderPassDescriptor"));
+        let target=Color(desc);
+        Ptr.CallVoid(Msg(),target,Sel("setTexture:"),self.texture);
+        Ptr.CallVoid(Msg(),target,Sel("setLoadAction:"),0);
+        Ptr.CallVoid(Msg(),target,Sel("setStoreAction:"),1);
+        let encoder=Ptr.CallPtr(Msg(),command,Sel("renderCommandEncoderWithDescriptor:"),desc);
+        if(!Ptr.IsNull(encoder)){
+            Ptr.CallVoid(Msg(),encoder,Sel("setRenderPipelineState:"),self.pipeline);
+            Ptr.CallVoid(Msg(),encoder,Sel("setFragmentTexture:atIndex:"),source,0);
+            Ptr.CallVoid(Msg(),encoder,Sel("setFragmentBytes:length:atIndex:"),self.uniforms,32,0);
+            Ptr.CallVoid(Msg(),encoder,Sel("drawPrimitives:vertexStart:vertexCount:"),3,0,3);
+            Ptr.CallVoid(Msg(),encoder,Sel("endEncoding"));
+            Ptr.CallVoid(Msg(),command,Sel("commit"));
+        }
+        Ptr.CallVoid(Ptr.Resolve(OBJC,"objc_autoreleasePoolPop"),pool);
+        return !Ptr.IsNull(encoder);
+    }
+}
+
+pub fn Open(device:ptr,queue:ptr,width:int64,height:int64,shader:string)->Pass{
+    let pass=new Pass{queue:queue,pipeline:Ptr.Null(),texture:Ptr.Null(),uniforms:Ptr.Null(),error:"Metal post target unavailable"};
+    if(Ptr.IsNull(device) || Ptr.IsNull(queue) || width<1 || height<1 || width>8192 || height>8192 || shader==""){
+        return pass;
+    }
+    let pool=Ptr.CallPtr(Ptr.Resolve(OBJC,"objc_autoreleasePoolPush"));
+    let library=Ptr.CallPtr(Msg(),device,Sel("newLibraryWithSource:options:error:"),Text(shader),Ptr.Null(),Ptr.Null());
+    let vs=Ptr.CallPtr(Msg(),library,Sel("newFunctionWithName:"),Text("postVertex"));
+    let ps=Ptr.CallPtr(Msg(),library,Sel("newFunctionWithName:"),Text("postFragment"));
+    if(!Ptr.IsNull(vs) && !Ptr.IsNull(ps)){
+        let descriptor=Ptr.CallPtr(Msg(),Ptr.CallPtr(Msg(),Cls("MTLRenderPipelineDescriptor"),Sel("alloc")),Sel("init"));
+        Ptr.CallVoid(Msg(),descriptor,Sel("setVertexFunction:"),vs);
+        Ptr.CallVoid(Msg(),descriptor,Sel("setFragmentFunction:"),ps);
+        Ptr.CallVoid(Msg(),Color(descriptor),Sel("setPixelFormat:"),80);
+        pass.pipeline=Ptr.CallPtr(Msg(),device,Sel("newRenderPipelineStateWithDescriptor:error:"),descriptor,Ptr.Null());
+        Release(descriptor);
+    }
+    Release(vs);Release(ps);Release(library);
+    if(!Ptr.IsNull(pass.pipeline)){
+        let description=Ptr.CallPtr(Msg(),Cls("MTLTextureDescriptor"),Sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),80,width,height,0);
+        // Apple Silicon shared textures remain on the GPU render path and
+        // also support explicit readback for the renderer's capture tools.
+        Ptr.CallVoid(Msg(),description,Sel("setStorageMode:"),0);
+        Ptr.CallVoid(Msg(),description,Sel("setUsage:"),5);
+        pass.texture=Ptr.CallPtr(Msg(),device,Sel("newTextureWithDescriptor:"),description);
+        pass.uniforms=Ptr.Alloc(32);
+    }
+    Ptr.CallVoid(Ptr.Resolve(OBJC,"objc_autoreleasePoolPop"),pool);
+    if(Ptr.IsNull(pass.pipeline) || Ptr.IsNull(pass.texture) || Ptr.IsNull(pass.uniforms)){pass.Close();return pass;}
+    pass.error="";
+    return pass;
+}

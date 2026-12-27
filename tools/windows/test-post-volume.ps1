@@ -1,9 +1,9 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # Package each variant, then drive the shipped EXE's own hidden HWND. No MSI
 # installation, synthetic desktop input, preview player or test-only shader.
 param(
     [ValidateSet('both','demo2d','demo3d')][string]$Template='both',
-    [ValidateSet('all','wgl','d3d12')][string]$GraphicsBackend='all'
+    [ValidateSet('all','d3d12')][string]$GraphicsBackend='d3d12'
 )
 $ErrorActionPreference='Stop'
 if (!$IsWindows -or ![Environment]::Is64BitProcess) { throw 'Windows x64 hardware player required' }
@@ -132,45 +132,43 @@ console.log(JSON.stringify(results));
     $json | ConvertFrom-Json
 }
 
+$backend=if ($GraphicsBackend -eq 'all') { 'd3d12' } else { $GraphicsBackend.ToLowerInvariant() }
 $results=foreach ($id in 'demo2d','demo3d') {
     if ($Template -notin 'both',$id) { continue }
-    foreach ($backend in 'wgl','d3d12') {
-        if ($GraphicsBackend -notin 'all',$backend) { continue }
-        $folder=[IO.Directory]::CreateDirectory("$run/$id-$backend").FullName
-        $project="$folder/game"
-        $meta=& "$root/tools/templates.ps1" -Action Create -Id $id -ScenePreset gameplay -Project $project | ConvertFrom-Json
-        $asset="$project/assets/post.json"
-        if ($meta.template -cne $id -or $meta.gameplay -cne 'src/gameplay.wang' -or (Test-Path -LiteralPath $asset)) {
-            throw 'Expected a fresh gameplay template without a post asset'
-        }
-        $variants=[ordered]@{}
-        foreach ($mode in 'missing','enabled','disabled') {
-            $dir=[IO.Directory]::CreateDirectory("$folder/$mode").FullName
-            if ($mode -ne 'missing') {
-                $volume.enabled=$mode -eq 'enabled'
-                $volume | ConvertTo-Json | Set-Content -LiteralPath $asset -Encoding utf8NoBOM
-                Copy-Item -LiteralPath $asset -Destination $dir
-            }
-            Write-Host "Packaging $id $backend $mode"
-            & "$root/tools/player.ps1" windows -Project $project -GraphicsBackend $backend -OutDir "$dir/windows" *> "$dir/build.log"
-            $variants[$mode]=Read-Player $dir $backend $id
-        }
-        foreach ($mode in 'enabled','disabled') {
-            if ($variants[$mode].states -cne $variants.missing.states -or $variants[$mode].adapter -cne $variants.missing.adapter) {
-                throw "Gameplay trace or graphics adapter changed: $folder/$mode"
-            }
-        }
-        if (($variants.disabled.frames -join ',') -cne ($variants.missing.frames -join ',')) {
-            throw "Disabled post changed native readback: $folder"
-        }
-        $rgb=@(Compare-Post $folder)
-        if ($rgb.Count -ne 2) { throw 'Missing post reference evidence' }
-        foreach ($v in $variants.Values) { $v.Remove('states') }
-        $row=[ordered]@{template=$id; backend=$backend; variants=$variants; rgb=$rgb}
-        $row | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$folder/report.json"
-        Write-Host "PASS $id $backend missing/enabled/disabled: $folder/report.json"
-        $row
+    $folder=[IO.Directory]::CreateDirectory("$run/$id-$backend").FullName
+    $project="$folder/game"
+    $meta=& "$root/tools/templates.ps1" -Action Create -Id $id -ScenePreset gameplay -Project $project | ConvertFrom-Json
+    $asset="$project/assets/post.json"
+    if ($meta.template -cne $id -or $meta.gameplay -cne 'src/gameplay.wang' -or (Test-Path -LiteralPath $asset)) {
+        throw 'Expected a fresh gameplay template without a post asset'
     }
+    $variants=[ordered]@{}
+    foreach ($mode in 'missing','enabled','disabled') {
+        $dir=[IO.Directory]::CreateDirectory("$folder/$mode").FullName
+        if ($mode -ne 'missing') {
+            $volume.enabled=$mode -eq 'enabled'
+            $volume | ConvertTo-Json | Set-Content -LiteralPath $asset -Encoding utf8NoBOM
+            Copy-Item -LiteralPath $asset -Destination $dir
+        }
+        Write-Host "Packaging $id $backend $mode"
+        & "$root/tools/player.ps1" windows -Project $project -GraphicsBackend $backend -OutDir "$dir/windows" *> "$dir/build.log"
+        $variants[$mode]=Read-Player $dir $backend $id
+    }
+    foreach ($mode in 'enabled','disabled') {
+        if ($variants[$mode].states -cne $variants.missing.states -or $variants[$mode].adapter -cne $variants.missing.adapter) {
+            throw "Gameplay trace or graphics adapter changed: $folder/$mode"
+        }
+    }
+    if (($variants.disabled.frames -join ',') -cne ($variants.missing.frames -join ',')) {
+        throw "Disabled post changed native readback: $folder"
+    }
+    $rgb=@(Compare-Post $folder)
+    if ($rgb.Count -ne 2) { throw 'Missing post reference evidence' }
+    foreach ($v in $variants.Values) { $v.Remove('states') }
+    $row=[ordered]@{template=$id; backend=$backend; variants=$variants; rgb=$rgb}
+    $row | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath "$folder/report.json"
+    Write-Host "PASS $id $backend missing/enabled/disabled: $folder/report.json"
+    $row
 }
 [ordered]@{format='be.windows-post-test/1';results=@($results)} |
     ConvertTo-Json -Depth 8 | Set-Content -LiteralPath "$run/summary.json"

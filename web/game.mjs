@@ -268,6 +268,7 @@ export function controls(game, canvas, audio, output, sprites=false) {
   let showingPad=false;
   let focused=document.hasFocus();
   let pending=0, carry=0, lastScore, lastTotal;
+  let storySignals=0, previousStoryButtons=0;
   const held = new Map();
   const controller = new AbortController();
   const listen = (target,type,listener) => target.addEventListener(type,listener,{signal:controller.signal});
@@ -340,7 +341,10 @@ export function controls(game, canvas, audio, output, sprites=false) {
       });
   }
   const pad=gamepadInput(sprites,audio);
-  function resetInput() { keyboard.clear(); pad.clear(); held.clear(); pending=0; carry=0; drag=undefined; }
+  function resetInput() {
+    keyboard.clear(); pad.clear(); held.clear(); pending=0; carry=0; drag=undefined;
+    storySignals=previousStoryButtons=0;
+  }
   listen(window,"blur",()=>{ focused=false; resetInput(); });
   listen(window,"focus",()=>{ focused=true; });
   listen(window,"gamepaddisconnected",event=>pad.clear(event.gamepad));
@@ -364,6 +368,11 @@ export function controls(game, canvas, audio, output, sprites=false) {
     let live=keyboard.held | pad.held;
     for (const bit of held.values()) live |= bit;
     const buttons=(live | pending | keyboard.pending | pad.pending) & (positionHud ? 127 : 255);
+    if (canvas.dataset.presentation !== undefined) {
+      const storyButtons=(buttons>>>6)&3;
+      storySignals |= storyButtons & ~previousStoryButtons;
+      previousStoryButtons=storyButtons;
+    }
     // A sampled and released tap belongs to exactly one simulation tick,
     // even when a slow render frame needs to catch up several ticks.
     const split=ticks>1 && buttons!==live;
@@ -389,5 +398,6 @@ export function controls(game, canvas, audio, output, sprites=false) {
     score.classList.toggle("flash",output[2]>0);
     return ticks;
   }
-  return {advance,batch:game.batch,speed:game.speed,particles:game.particles};
+  return {advance,batch:game.batch,speed:game.speed,particles:game.particles,
+    presentationSignals() { const signals=storySignals; storySignals=0; return signals; }};
 }

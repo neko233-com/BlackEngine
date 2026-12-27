@@ -5,12 +5,12 @@
 
 function Get-BeMacMetalHostMissingApi([string]$Source) {
     $missing=[Collections.Generic.List[string]]::new()
-    foreach($class in 'MetalHost','MetalScene','MetalMesh'){
+    foreach($class in 'MetalHost','MetalScene','MetalMesh','MetalImage'){
         if($Source -cnotmatch ('(?m)^\s*pub\s+class\s+'+[regex]::Escape($class)+'\b')){$missing.Add("class $class")}
     }
     foreach($name in 'new_offscreen','open','valid','poll','close','begin','end','capture',
         'new_scene','scene_valid','close_scene','upload_mesh','mesh_valid','close_mesh',
-        'begin_scene','scene_mesh','end_scene','draw_scene'){
+        'begin_scene','scene_mesh','end_scene','draw_scene','empty_image','region','label','blit','rgba'){
         if($Source -cnotmatch ('(?m)^\s*pub\s+fn\s+'+[regex]::Escape($name)+'\s*\(')){$missing.Add("function $name")}
     }
     foreach($field in 'width:int64','height:int64','closed:bool','code:int64'){

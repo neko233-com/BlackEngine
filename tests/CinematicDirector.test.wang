@@ -1,0 +1,123 @@
+import "../src/game/CinematicDirector.wang" as director;
+
+@Version("1")
+
+fn WaitProgramText()->string{
+    return r#"{"format":"be.director/1","entry":"intro","beats":[{"id":"intro","startMs":0,"endMs":10,"wait":true,"transitions":[{"target":"next","signal":"go"}],"cues":[{"atMs":0,"id":"enter","kind":"animation","target":"actor"},{"atMs":10,"id":"end","kind":"sound"}]},{"id":"next","startMs":10,"endMs":20,"wait":false,"transitions":[],"cues":[{"atMs":0,"id":"next-enter","kind":"caption"},{"atMs":10,"id":"next-end","kind":"camera"}]}]}"#;
+}
+
+fn PriorityProgramText()->string{
+    return r#"{"format":"be.director/1","entry":"intro","beats":[{"id":"intro","startMs":0,"endMs":20,"wait":false,"transitions":[{"target":"signal","signal":"go"},{"target":"fact","fact":"score","equals":1},{"target":"fallback"}],"cues":[]},{"id":"signal","startMs":20,"endMs":40,"wait":false,"transitions":[],"cues":[]},{"id":"fact","startMs":20,"endMs":40,"wait":false,"transitions":[],"cues":[]},{"id":"fallback","startMs":20,"endMs":40,"wait":false,"transitions":[],"cues":[]}]}"#;
+}
+
+fn ChainProgramText()->string{
+    return r#"{"format":"be.director/1","entry":"a","beats":[{"id":"a","startMs":0,"endMs":10,"wait":false,"transitions":[{"target":"b"}],"cues":[{"atMs":10,"id":"a-end","kind":"test"}]},{"id":"b","startMs":10,"endMs":20,"wait":false,"transitions":[{"target":"c"}],"cues":[{"atMs":0,"id":"b-enter","kind":"test"},{"atMs":10,"id":"b-end","kind":"test"}]},{"id":"c","startMs":20,"endMs":30,"wait":false,"transitions":[],"cues":[{"atMs":0,"id":"c-enter","kind":"test"},{"atMs":10,"id":"c-end","kind":"test"}]}]}"#;
+}
+
+fn JumpProgramText()->string{
+    return r#"{"format":"be.director/1","entry":"intro","beats":[{"id":"intro","startMs":0,"endMs":300,"wait":false,"transitions":[{"target":"reply"}],"cues":[{"atMs":300,"id":"intro-end","kind":"test"}]},{"id":"reply","startMs":600,"endMs":700,"wait":false,"transitions":[],"cues":[{"atMs":0,"id":"reply-enter","kind":"test"}]}]}"#;
+}
+
+fn LoopProgramText()->string{
+    return r#"{"format":"be.director/1","entry":"a","beats":[{"id":"a","startMs":0,"endMs":1,"wait":false,"transitions":[{"target":"b"}],"cues":[]},{"id":"b","startMs":1,"endMs":2,"wait":false,"transitions":[{"target":"a"}],"cues":[]}]}"#;
+}
+
+@Test("Start cues, waits at endpoint and consumes a posted signal once")
+fn WaitAndSignal(){
+    let program=director.Decode(WaitProgramText(),20);
+    AssertEq(program.error,"");
+    let session=director.Start(program);
+    AssertEq(session.beatId,"intro");AssertEq(session.timeMs,0);AssertEq(session.cues.Len(),1);
+    AssertEq(session.cues.Get(0).id,"enter");
+    let facts:Map<string,int64> = Map.New();
+    Assert(director.Step(program,session,10,facts));
+    Assert(session.waiting && !session.finished && session.timeMs==10);
+    AssertEq(session.cues.Len(),1);AssertEq(session.cues.Get(0).id,"end");
+    Assert(director.Post(session,"go"));
+    Assert(director.Step(program,session,20,facts));
+    Assert(session.finished && !session.waiting && session.timeMs==20);
+    AssertEq(session.cues.Len(),2);
+    AssertEq(session.cues.Get(0).id,"next-enter");AssertEq(session.cues.Get(1).id,"next-end");
+    AssertEq(session.signals.Len(),0);
+}
+
+@Test("first matching declared edge wins and only a selected signal is consumed")
+fn BranchPriority(){
+    let program=director.Decode(PriorityProgramText(),40);
+    AssertEq(program.error,"");
+    let session=director.Start(program);
+    Assert(director.Post(session,"go"));
+    let facts:Map<string,int64> = Map.New();facts.Set("score",1);
+    Assert(director.Step(program,session,20,facts));
+    AssertEq(session.beatId,"signal");
+    AssertEq(session.signals.Len(),0);
+}
+
+@Test("multiple positive-duration transitions can be consumed within one fixed step")
+fn ChainWithinStep(){
+    let program=director.Decode(ChainProgramText(),30);
+    AssertEq(program.error,"");
+    let session=director.Start(program);
+    let twin=director.Start(program);
+    AssertEq(session.cues.Len(),0);
+    let facts:Map<string,int64> = Map.New();
+    Assert(director.Step(program,session,25,facts));
+    Assert(director.Step(program,twin,25,facts));
+    AssertEq(session.beatId,"c");AssertEq(session.timeMs,25);Assert(!session.finished);
+    AssertEq(twin.beatId,session.beatId);AssertEq(twin.timeMs,session.timeMs);
+    AssertEq(session.cues.Len(),4);
+    AssertEq(twin.cues.Len(),session.cues.Len());
+    AssertEq(session.cues.Get(0).id,"a-end");AssertEq(session.cues.Get(1).id,"b-enter");
+    AssertEq(session.cues.Get(2).id,"b-end");AssertEq(session.cues.Get(3).id,"c-enter");
+    Assert(director.Step(program,session,5,facts));
+    Assert(director.Step(program,twin,5,facts));
+    Assert(session.finished && session.timeMs==30);
+    Assert(twin.finished && twin.timeMs==session.timeMs);
+    AssertEq(session.cues.Len(),1);AssertEq(session.cues.Get(0).id,"c-end");
+}
+
+@Test("absolute jump skips silent time and cycles stop at the hop bound")
+fn JumpAndLoopBound(){
+    let jump=director.Decode(JumpProgramText(),700);
+    AssertEq(jump.error,"");
+    let session=director.Start(jump);
+    Assert(director.Step(jump,session,300,Map.New()));
+    AssertEq(session.beatId,"reply");AssertEq(session.timeMs,600);
+    AssertEq(session.cues.Len(),2);
+    AssertEq(session.cues.Get(0).id,"intro-end");AssertEq(session.cues.Get(1).id,"reply-enter");
+    Assert(director.Step(jump,session,20,Map.New()));
+    AssertEq(session.timeMs,620);
+
+    let loop=director.Decode(LoopProgramText(),2);
+    AssertEq(loop.error,"");
+    let looping=director.Start(loop);
+    Assert(!director.Step(loop,looping,1000,Map.New()));
+    Assert(looping.error.Contains("transitions per step exceed limit"));
+}
+
+@Test("decode bounds references, edges and cues; Step bounds fixed dt and signal names")
+fn RejectBadDirectorInput(){
+    Assert(director.Decode(r#"{broken"#,10).error.Contains("malformed"));
+    let unknown=director.Decode(r#"{"format":"be.director/1","entry":"missing","beats":[{"id":"intro","startMs":0,"endMs":10,"wait":false,"transitions":[],"cues":[]}]}"#,10);
+    Assert(unknown.error.Contains("entry"));
+    let badTarget=director.Decode(r#"{"format":"be.director/1","entry":"intro","beats":[{"id":"intro","startMs":0,"endMs":10,"wait":false,"transitions":[{"target":"ghost"}],"cues":[]}]}"#,10);
+    Assert(badTarget.error.Contains("target"));
+    let backwardsCue=director.Decode(r#"{"format":"be.director/1","entry":"intro","beats":[{"id":"intro","startMs":0,"endMs":10,"wait":false,"transitions":[],"cues":[{"atMs":8,"id":"late","kind":"test"},{"atMs":2,"id":"early","kind":"test"}]}]}"#,10);
+    Assert(backwardsCue.error.Contains("cue"));
+    let program=director.Decode(WaitProgramText(),20);
+    let session=director.Start(program);
+    Assert(!director.Step(program,session,0,Map.New()));
+    Assert(!director.Post(session,""));
+}
+
+@Test("one fixed step fails explicitly instead of silently dropping a cue burst")
+fn CueBurstIsBounded(){
+    let cues:List<string> = List.New();
+    var i:int32=0;
+    while(i<=256){cues.Push(r#"{"atMs":0,"id":"cue","kind":"test"}"#);i+=1;}
+    let text=r#"{"format":"be.director/1","entry":"intro","beats":[{"id":"intro","startMs":0,"endMs":10,"wait":false,"transitions":[],"cues":["# + cues.Join(",") + r#"]}]}"#;
+    let program=director.Decode(text,10);
+    AssertEq(program.error,"");
+    let session=director.Start(program);
+    Assert(session.error.Contains("cues emitted in one step"));
+}

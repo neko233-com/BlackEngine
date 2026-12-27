@@ -1,0 +1,188 @@
+// Host-owned background offer queue for an opt-in Wang Embed publisher channel.
+import "EmbeddedGame.wang" as embed;
+import "PlayerFeedHttp.wang" as http;
+import os;
+@Version("1")
+
+let MAX_WIRE:int64=67109120;
+let POLL_MILLISECONDS:int64=60000;
+
+pub class Configuration{
+    enabled:bool;
+    error:string;
+    endpoint:string;
+    publicKeyHex:string;
+    product:string;
+    channel:string;
+    minimumEpoch:int64;
+}
+
+fn Disabled(error:string)->Configuration{
+    return new Configuration{enabled:false,error:error,endpoint:"",publicKeyHex:"",product:"",channel:"",minimumEpoch:0};
+}
+
+fn IsLower(c:int64)->bool{return c>=97 && c<=122;}
+fn IsDigit(c:int64)->bool{return c>=48 && c<=57;}
+
+fn KeyHex(text:string)->bool{
+    let raw=text.AsBytes();
+    if(raw.Len()!=64){return false;}
+    for i in 0..64{
+        let c=raw[i];
+        if(!IsDigit(c) && !(c>=97 && c<=102)){return false;}
+    }
+    return true;
+}
+
+fn Identity(text:string,channel:bool)->bool{
+    let raw=text.AsBytes();
+    if(raw.Len()<1 || raw.Len()>96 || (channel && raw.Len()>32) || !IsLower(raw[0])){return false;}
+    var dots:int32=0;
+    var i:int32=0;
+    while(i<raw.Len()){
+        let c=raw[i];
+        if(!IsLower(c) && !IsDigit(c)){
+            if(channel && (c==45 || c==95)){i+=1;continue;}
+            if(channel || c!=46 || i+1==raw.Len() || !IsLower(raw[i+1])){return false;}
+            dots+=1;
+        }
+        i+=1;
+    }
+    return channel || dots>=2;
+}
+
+pub fn Parse(value:json)->Configuration{
+    if(Json.Type(value)=="null"){return Disabled("");}
+    if(Json.Type(value)!="object" || Json.Len(value)!=6){
+        return Disabled("Invalid signed Player code profile");
+    }
+    let fields:List<string> = ["format","url","publicKeyHex","applicationId","channel"];
+    for i in 0..fields.Len(){
+        if(Json.Type(Json.Get(value,fields.Get(i)))!="string"){return Disabled("Invalid signed Player code profile field");}
+    }
+    let epochValue=Json.Get(value,"minimumEpoch");
+    if(Json.AsString(Json.Get(value,"format"))!="be.signed-code-player/1" || Json.Type(epochValue)!="int"){
+        return Disabled("Invalid signed Player code profile format or epoch");
+    }
+    let endpoint=Json.AsString(Json.Get(value,"url"));
+    let key=Json.AsString(Json.Get(value,"publicKeyHex"));
+    let product=Json.AsString(Json.Get(value,"applicationId"));
+    let channel=Json.AsString(Json.Get(value,"channel"));
+    let epoch=Json.AsI64(epochValue);
+    if(!http.Https(endpoint) || !KeyHex(key) || !Identity(product,false) || !Identity(channel,true) || epoch<1){
+        return Disabled("Signed Player code requires HTTPS, a pinned Ed25519 public key, an application, a channel and a positive epoch");
+    }
+    return new Configuration{enabled:true,error:"",endpoint:endpoint,publicKeyHex:key,product:product,channel:channel,minimumEpoch:epoch};
+}
+
+fn StateDirectory(product:string,channel:string)->string{
+    let platform=os.platform();
+    if(platform!="linux" && platform!="macos"){return "";}
+    let home=os.env("HOME");
+    var parent=os.env("XDG_STATE_HOME");
+    if(platform=="macos"){
+        if(!home.StartsWith("/")){return "";}
+        parent=home+"/Library/Application Support";
+    }else if(!parent.StartsWith("/")){
+        if(!home.StartsWith("/")){return "";}
+        parent=home+"/.local/state";
+    }
+    let directory=parent+"/blackengine-code-"+product+"-"+channel;
+    if(!http.PrivateDirectory(directory)){return "";}
+    return directory;
+}
+
+fn Download(endpoint:string,path:string,result:Channel<string>){
+    let client=http.Client();
+    if(client.error!=""){result.TrySend(client.error);return;}
+    if(!client.Fetch(endpoint,path,MAX_WIRE)){
+        result.TrySend("Signed Player code feed did not return a bounded HTTPS 200 response");
+        return;
+    }
+    result.TrySend("");
+}
+
+pub class Owner{
+    endpoint:string;
+    error:string;
+    directory:string;
+    pending:string;
+    previousError:string;
+    nextPoll:int64;
+    workers:List<Task>;
+    result:Channel<string>;
+
+    pub fn Start(game:embed.Game,library:string,image:bytes,sprites:bool,returningFrames:bool,config:Configuration)->bool{
+        if(config.error!=""){self.error=config.error;return false;}
+        if(!config.enabled){
+            if(returningFrames){return game.OpenReturningFrames(library,image,sprites);}
+            return game.Open(library,image,sprites);
+        }
+        let directory=StateDirectory(config.product,config.channel);
+        if(directory==""){self.error="Cannot open the private signed Player code state directory";return false;}
+        let trust=new embed.UpdateTrust{minimumEpoch:config.minimumEpoch,publicKey:Crypto.HexDecodeBytes(config.publicKeyHex),
+            product:config.product,channel:config.channel,stateDirectory:directory};
+        if(!game.OpenProtected(library,image,sprites,returningFrames,trust)){return false;}
+        self.endpoint=config.endpoint;
+        self.directory=directory;
+        return true;
+    }
+
+    fn Note(error:string){
+        if(error!="" && error!=self.previousError){Io.Println(error);}
+        self.previousError=error;
+    }
+
+    fn ClearOffer(){
+        let folder=self.pending;
+        if(folder==""){return;}
+        let file=folder+"/offer.signed-wbc";
+        http.RemoveFile(file);
+        http.RemoveEmptyDirectory(folder);
+        self.pending="";
+    }
+
+    // Invoke only on the same owner as Step and at a tick boundary. Network
+    // work is detached from the simulation and only one offer is ever queued.
+    pub fn Tick(game:embed.Game,now:int64){
+        if(self.endpoint==""){return;}
+        if(self.workers.Len()>0){
+            let worker=self.workers.Get(0);
+            if(!worker.IsDone()){return;}
+            let joined=worker.Join();
+            self.workers.Clear();
+            var error="Signed Player code HTTPS worker failed";
+            if(self.result.Len()>0){
+                let result=self.result.Receive();
+                if(joined){error=result;}
+            }
+            if(error=="" && joined){
+                let wire=http.Read(self.pending+"/offer.signed-wbc",MAX_WIRE);
+                let before=game.SignedCodeEpoch();
+                error=game.OfferSignedCode(wire);
+                let after=game.SignedCodeEpoch();
+                if(error=="" && after>before){Io.Println("Signed Player code epoch accepted: "+ToString(after));}
+            }
+            self.Note(error);
+            self.ClearOffer();
+            self.nextPoll=now+POLL_MILLISECONDS;
+        }
+        if(now<self.nextPoll){return;}
+        let folder=http.Temp(self.directory);
+        if(folder==""){self.Note("Cannot create private staging for the signed Player code feed");self.nextPoll=now+POLL_MILLISECONDS;return;}
+        self.pending=folder;
+        let worker=Task.Launch(Download,self.endpoint,folder+"/offer.signed-wbc",self.result);
+        self.workers.Push(worker);
+    }
+
+    pub fn Close(){
+        if(self.workers.Len()>0){self.workers.Get(0).Join();self.workers.Clear();}
+        self.result.Close();
+        self.ClearOffer();
+    }
+}
+
+pub fn New()->Owner{
+    return new Owner{endpoint:"",error:"",directory:"",pending:"",previousError:"",nextPoll:0,
+        workers:List.New(),result:Channel.Create(1)};
+}

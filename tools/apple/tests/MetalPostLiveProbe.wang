@@ -1,0 +1,78 @@
+import fs;
+import "../../../src/runtime/apple/MetalPost.wang" as gpu;
+import "../../../src/render/PostVolumeReload.wang" as config;
+import "../../../src/core/Image.wang" as image;
+import "../../../src/core/ImageIo.wang" as imageio;
+@Version("1")
+
+let OBJC:string="/usr/lib/libobjc.A.dylib";
+let METAL:string="/System/Library/Frameworks/Metal.framework/Metal";
+let SIDE:int64=64;
+
+fn Msg()->ptr{return Ptr.Resolve(OBJC,"objc_msgSend");}
+
+fn Lookup(api:string,value:string)->ptr{
+    let c=Ptr.ToCstr(value);
+    let result=Ptr.CallPtr(Ptr.Resolve(OBJC,api),c);
+    Ptr.Free(c);
+    return result;
+}
+
+fn Sel(value:string)->ptr{return Lookup("sel_registerName",value);}
+
+fn Read(pass:gpu.Pass,region:ptr,buffer:ptr,path:string)->int64{
+    let command=Ptr.CallPtr(Msg(),pass.queue,Sel("commandBuffer"));
+    Ptr.CallVoid(Msg(),command,Sel("commit"));
+    Ptr.CallVoid(Msg(),command,Sel("waitUntilCompleted"));
+    AssertEq(Ptr.CallI64(Msg(),command,Sel("status")),4);
+    Ptr.CallVoid(Msg(),pass.texture,Sel("getBytes:bytesPerRow:fromRegion:mipmapLevel:"),buffer,SIDE*4,region,0);
+    let frame=image.ImageNew(SIDE,SIDE);
+    var center:int64=0;
+    for y in 0..SIDE{
+        for x in 0..SIDE{
+            let packed=(Ptr.LoadI32(Ptr.Add(buffer,(y*SIDE+x)*4))+4294967296)%16777216;
+            image.Plot(frame,x,y,packed/65536,packed/256%256,packed%256);
+            if(x==32 && y==32){center=packed;}
+        }
+    }
+    imageio.SavePng(frame,path);
+    return center;
+}
+
+fn main(){
+    let pool=Ptr.CallPtr(Ptr.Resolve(OBJC,"objc_autoreleasePoolPush"));
+    let device=Ptr.CallPtr(Ptr.Resolve(METAL,"MTLCreateSystemDefaultDevice"));
+    Assert(!Ptr.IsNull(device));
+    let queue=Ptr.CallPtr(Msg(),device,Sel("newCommandQueue"));
+    Assert(!Ptr.IsNull(queue));
+    let textureClass=Lookup("objc_getClass","MTLTextureDescriptor");
+    let textureDesc=Ptr.CallPtr(Msg(),textureClass,Sel("texture2DDescriptorWithPixelFormat:width:height:mipmapped:"),80,SIDE,SIDE,0);
+    Ptr.CallVoid(Msg(),textureDesc,Sel("setStorageMode:"),0);
+    Ptr.CallVoid(Msg(),textureDesc,Sel("setUsage:"),1);
+    let source=Ptr.CallPtr(Msg(),device,Sel("newTextureWithDescriptor:"),textureDesc);
+    Assert(!Ptr.IsNull(source));
+    let bytes=Ptr.Alloc(SIDE*SIDE*4);
+    let region=Ptr.Alloc(48);
+    for i in 0..3{Ptr.StoreI64(Ptr.Add(region,i*8),0);}
+    Ptr.StoreI64(Ptr.Add(region,24),SIDE);
+    Ptr.StoreI64(Ptr.Add(region,32),SIDE);
+    Ptr.StoreI64(Ptr.Add(region,40),1);
+    for i in 0..SIDE*SIDE{Ptr.StoreI32(Ptr.Add(bytes,i*4),0xff206080);}
+    Ptr.CallVoid(Msg(),source,Sel("replaceRegion:mipmapLevel:withBytes:bytesPerRow:"),region,0,bytes,SIDE*4);
+    let shader=fs.read_byte_buf("post.metal").AsString();
+    let pass=gpu.Open(device,queue,SIDE,SIDE,shader);
+    if(pass.error!=""){Panic(pass.error);}
+    let base=r#"{"format":"be.post/1","enabled":true,"brightness":0,"contrast":256,"saturation":256,"vignette_strength":0,"vignette_radius":256,"bloom_threshold":190,"bloom_strength":0,"tonemap":false}"#;
+    let first=config.Prepare(base);
+    let next=config.Prepare(base.Replace(r#""brightness":0"#,r#""brightness":24"#));
+    Assert(pass.Draw(source,first));
+    AssertEq(Read(pass,region,bytes,"base.png"),0x206080);
+    Assert(pass.Draw(source,next));
+    AssertEq(Read(pass,region,bytes,"updated.png"),0x387898);
+    Assert(!pass.Draw(source,config.Prepare(r#"{}"#)));
+    pass.Close();Ptr.Free(region);Ptr.Free(bytes);
+    Ptr.CallVoid(Msg(),source,Sel("release"));
+    Ptr.CallVoid(Msg(),queue,Sel("release"));
+    Ptr.CallVoid(Ptr.Resolve(OBJC,"objc_autoreleasePoolPop"),pool);
+    Io.Println("metal-dynamic-post-uniforms-ok");
+}

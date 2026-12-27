@@ -10,7 +10,7 @@ export function createBoardModel(){
   function validPath(path){
     if(typeof path!=='string'||forbidden.test(path))return false
     if(['blackengine.project.json','game.settings.json','gamepad.settings.json','keyboard.settings.json','player.settings.json','wang.toml'].includes(path))return true
-    if(!/^(assets|Editor|src)\//.test(path)||path.includes('..')||/[\\:*?"|<>]/.test(path)||[...path].length>240)return false
+    if(!/^(assets|Editor|PM|src)\//.test(path)||path.includes('..')||/[\\:*?"|<>]/.test(path)||[...path].length>240)return false
     return path.split('/').slice(1).every(p=>p&&p===p.trim()&&!p.startsWith('.')&&!p.endsWith('.')&&!/^(aux|prn|con|nul|conin\$|conout\$|(?:com|lpt)[1-9¹²³])$/i.test(p.split('.')[0].trim()))
   }
   // All quantities refer to a single design cycle. No currency conversion is implicit.

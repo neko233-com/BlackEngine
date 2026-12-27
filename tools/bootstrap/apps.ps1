@@ -7,6 +7,7 @@ function Get-BeAppFile([string]$Name) {
         'gltf-inspect' { 'GltfInspect' }
         'package-inspect' { 'PackageInspect' }
         'module-pack' { 'ModulePack' }
+        'cinematic' { 'CinematicTimelineCli' }
         'probe' { 'DesktopRuntimeProbe' }
         'reef' { 'Reef' }
         'dungeon' { 'Dungeon' }

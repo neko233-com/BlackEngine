@@ -12,7 +12,7 @@ if ($Post) { $swift+='-D','BE_POST' }
 $swift+=@(Get-ChildItem Player -File -Filter '*.swift').FullName
 & xcrun --sdk iphoneos swiftc @swift
 if ($LASTEXITCODE) { throw 'Swift type check failed' }
-$air=foreach ($source in (Get-ChildItem Player -File -Filter '*.metal')) {
+[string[]]$air=foreach ($source in (Get-ChildItem Player -File -Filter '*.metal')) {
     $file=$source.BaseName+'.air'
     & xcrun --sdk iphoneos metal -c $source.FullName -o $file
     if ($LASTEXITCODE) { throw "Metal compile failed: $file" }

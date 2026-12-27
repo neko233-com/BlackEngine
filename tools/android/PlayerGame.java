@@ -11,6 +11,9 @@ final class PlayerGame {
     static final int LEFT=1, RIGHT=2, FORWARD=4, BACK=8, CCW=16, CW=32, PICKUP=64, RESET=128;
     private static native int sprites(long game, int width, int height, java.nio.ByteBuffer batch);
     private static native long create(byte[] bytecode, boolean sprites);
+    private static native long createProtected(byte[] bytecode,boolean sprites,byte[] publisher,byte[] product,
+            byte[] channel,byte[] directory,long minimumEpoch);
+    private static native long applySignedCode(long game,byte[] payload);
     private static native boolean setSpeed(long game, int speed);
     private static native void sample(long game, int ticks, int buttons, float[] output);
     private static native void destroy(long game);
@@ -28,6 +31,7 @@ final class PlayerGame {
     // Only the game owner may access Wang Embed, including setup and destruction.
     private long handle, fraction;
     private final AssetManager assets;
+    private PlayerCodeFeed code;
     long emitter;
     int particleSpace;
     private int speed;
@@ -60,8 +64,15 @@ final class PlayerGame {
     void pointers(int mask) { input.pointers(mask); }
 
     void open(boolean verify) {
+        open(verify,null);
+    }
+
+    void open(boolean verify,PlayerCodeFeed publisher) {
         if (handle != 0) return;
-        handle = create(gameplayBytecode(),PlayerConfig.SPRITES);
+        code=publisher;
+        byte[] archive=gameplayBytecode();
+        handle = code==null ? create(archive,PlayerConfig.SPRITES) : createProtected(archive,PlayerConfig.SPRITES,
+                code.publisher,code.product,code.channel,code.directory,code.epoch);
         if (handle == 0) throw new IllegalStateException("Wang BEGameCreate failed");
         Log.i("BlackEngine","Wang Embed WBC gameplay ready");
         if (PlayerConfig.PARTICLES) {
@@ -71,6 +82,7 @@ final class PlayerGame {
             if (particleSpace != particleMode() || (particleSpace != 2 && (particleSpace != 1 || PlayerConfig.SPRITES)))
                 throw new IllegalStateException("Invalid Wang particle space");
         }
+        if(code!=null)code.opened();
         step(0,0);
         if (verify && PlayerConfig.SPRITES) {
             if (poses[4] != 64) throw new IllegalStateException("Wrong sprite spawn");
@@ -124,6 +136,14 @@ final class PlayerGame {
         fraction %= 1_000_000_000L;
         lastButtons = buttons;
         if (ticks == 0) return; // Do not consume a tap before the first simulation tick.
+        if(code!=null){
+            PlayerCodeFeed.Offer candidate=code.take();
+            if(candidate!=null){
+                long epoch=applySignedCode(handle,candidate.wire);
+                if(epoch>0)code.accepted(candidate,epoch);
+                else Log.w("BlackEngine","Signed WBC candidate rejected");
+            }
+        }
         int batch = input.consume();
         buttons = batch & 255;
         int held = batch >>> 8;
@@ -165,6 +185,7 @@ final class PlayerGame {
     }
 
     void close() {
+        if(code!=null){code.closed();code=null;}
         if (PlayerConfig.PARTICLES && emitter != 0) ParticleBatch.destroy(emitter);
         emitter = 0;
         if (handle != 0) destroy(handle);

@@ -1,16 +1,12 @@
-#requires -Version 7.5
+#requires -Version 7.7
 param([switch]$Hardware)
 $ErrorActionPreference='Stop'
 $select="$PSScriptRoot/graphics.ps1"
 $player="$PSScriptRoot/../player.ps1"
-foreach ($name in 'wgl','WGL') {
-    $route=& $select -Backend $name
-    if ($route.Id -cne 'wgl' -or $route.Operation -ne 'package' -or
-        $route.Entry -ne (Get-Item "$PSScriptRoot/build.ps1").FullName) { throw 'Package route changed' }
-}
-foreach ($name in 'auto','dx12','D3D12') {
+foreach ($name in 'auto','dx12','D3D12','d3d12') {
     $package=& $select -Backend $name
     if ($package.Id -cne 'd3d12' -or $package.Surface -cne 'DXGI' -or
+        $package.Api -cne 'Direct3D' -or $package.Version -cne '12' -or $package.FeatureLevel -cne '12_0' -or
         $package.Entry -ne (Get-Item "$PSScriptRoot/build.ps1").FullName) { throw 'Unexpected D3D12 package route' }
 }
 foreach ($name in 'dx12','D3D12') {
@@ -30,9 +26,18 @@ function Reject([string]$target,[hashtable]$options,[string]$why) {
 Reject windows @{GraphicsBackend='dx13'} 'Unregistered'
 Reject windows @{GraphicsBackend='../d3d12'} 'Unregistered'
 Reject windows @{GraphicsBackend='soft'} 'Unregistered'
-Reject android @{GraphicsBackend='dx12'} 'Windows-only'
+Reject android @{GraphicsBackend='dx12'} 'Android Player requires the Vulkan graphics backend'
 Reject windows @{ReadbackOnly=$true} 'explicit graphics backend'
-Reject windows @{GraphicsBackend='wgl';ReadbackOnly=$true} 'does not support scene-readback'
+foreach ($backend in 'wgl','WGL') {
+    Reject windows @{GraphicsBackend=$backend} 'Windows Player requires D3D12'
+    Reject windows @{GraphicsBackend=$backend;ReadbackOnly=$true} 'Windows Player requires D3D12'
+    try { & "$PSScriptRoot/build.ps1" -GraphicsBackend $backend }
+    catch {
+        if (!$_.Exception.Message.Contains('Windows Player requires D3D12')) { throw }
+        continue
+    }
+    throw 'Direct Windows build accepted WGL'
+}
 Reject windows @{GraphicsBackend='dx12';ReadbackOnly=$true;VerifyInstall=$true} 'cannot be combined'
 Reject windows @{GraphicsBackend='dx12';ReadbackOnly=$true;Scene='unused';Project='unused'} 'just one'
 Reject windows @{GraphicsBackend='dx12';ReadbackOnly=$true;Project=''} 'valid graph'

@@ -12,6 +12,7 @@ param(
     [Parameter(Mandatory,ParameterSetName='Check')][byte[]]$ValidatePayload,
     [Parameter(ParameterSetName='Check')][byte[]]$PairedTexture,
     [Parameter(ParameterSetName='Check')][ref]$LayerCount,
+    [Parameter(ParameterSetName='Check')][string]$EmbeddedPlatform,
     [Parameter(ParameterSetName='Check')][switch]$Independent,
     [switch]$Scene,
     [switch]$Texture,
@@ -107,7 +108,16 @@ function Verify-Manifest([string]$Text) {
 }
 function Texture-Depth([byte[]]$Data) {
     if (![BitConverter]::IsLittleEndian -or $Data.Length -lt 16 -or $Data.Length -gt 16777228) { throw 'Invalid texture header' }
+    $blocks=$false
     switch -CaseSensitive ($ascii.GetString($Data,0,4)) {
+        { ($_ -ceq 'BTA4' -and $EmbeddedPlatform -in 'ios','android') -or
+          ($_ -ceq 'BTB7' -and $EmbeddedPlatform -eq 'windows') } {
+            $width=[BitConverter]::ToUInt16($Data,4)
+            $height=[BitConverter]::ToUInt16($Data,6)
+            $depth=[BitConverter]::ToUInt32($Data,8)
+            if ($depth -lt 1 -or $depth -gt 64) { throw 'Invalid block texture layers' }
+            $blocks=$true
+        }
         'BTX1' {
             $width = [BitConverter]::ToUInt32($Data,4)
             $height = [BitConverter]::ToUInt32($Data,8)
@@ -122,7 +132,9 @@ function Texture-Depth([byte[]]$Data) {
         default { throw 'Invalid texture header' }
     }
     if ($width -lt 1 -or $width -gt 2048 -or $height -lt 1 -or $height -gt 2048 -or
-        $Data.Length -ne 12+4L*$width*$height*$depth) { throw 'Invalid texture dimensions or length' }
+        1L*$width*$height*$depth -gt 4194304) { throw 'Invalid texture dimensions or length' }
+    $stride=if($blocks){16L*(($width+3) -shr 2)*(($height+3) -shr 2)}else{4L*$width*$height}
+    if ($Data.Length -ne 12+$stride*$depth) { throw 'Invalid texture dimensions or length' }
     if ($Sprites -and ($width -ne 512 -or $height -ne 512 -or $depth -ne 1)) {
         throw 'Sprites require a 512x512 BTX1 atlas'
     }

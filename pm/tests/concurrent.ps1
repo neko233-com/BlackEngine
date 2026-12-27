@@ -89,10 +89,10 @@ function Invoke-PmRace([string]$Revision,[string[]]$Ids) {
 $run=New-BeRunCache
 try {
     $project=[IO.Directory]::CreateDirectory("$($run.FullName)/并发 PM").FullName
-    $ledger="$project/Editor/production.tsv"
+    $ledger="$project/PM/production.tsv"
     $committed=@()
     $before=Read-PmState
-    if ($before.tasks.Count -or $before.history.Count -or [IO.Path]::Exists("$project/Editor")) {
+    if ($before.tasks.Count -or $before.history.Count -or [IO.Path]::Exists("$project/PM")) {
         throw 'The initial snapshot wrote into an empty project'
     }
     # First race creates the document. The second atomically replaces it.
@@ -137,7 +137,7 @@ try {
     }
     $final=Read-PmState
     Assert-PmRecords $final $committed
-    if ($before.revision -cne $final.revision -or @(Get-ChildItem -LiteralPath "$project/Editor" -Force).Count -ne 1) {
+    if ($before.revision -cne $final.revision -or @(Get-ChildItem -LiteralPath "$project/PM" -Force).Count -ne 1) {
         throw 'Rejected history transaction changed the ledger or left a temporary file'
     }
     'PASS PM concurrency models=2 agents=4 races=2 conflicts=2 retries=2 history=4 rollback=ok'

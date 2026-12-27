@@ -767,9 +767,11 @@ export function assemble(stage,dir,outputOptions={}) {
   const atlas=read(join(stage,'atlas.betex'));
   entries.push({key:'atlas',path:'assets/sprites.png',data:encodeAtlas(atlas),movable:true,kind:'core'});
   entries.push({key:'atlasBytes',path:'assets/sprites.bin',data:Buffer.from(atlas.subarray(12)),movable:true,kind:'core'});
-  entries.push({key:'scene',path:'assets/main.scene.json',data:read(join(stage,'main.scene')),movable:false});
-  entries.push({key:'gameplay',path:'gameplay.js',
-    data:Buffer.from(factory(utf8.decode(read(join(stage,'gameplay.js'))))),movable:true,kind:'core'});
+  if (!outputOptions.assetsOnly) {
+    entries.push({key:'scene',path:'assets/main.scene.json',data:read(join(stage,'main.scene')),movable:false});
+    entries.push({key:'gameplay',path:'gameplay.js',
+      data:Buffer.from(factory(utf8.decode(read(join(stage,'gameplay.js'))))),movable:true,kind:'core'});
+  }
   const audioKeys=[];
   const bank=join(stage,'audio.beaudio');
   if (existsSync(bank)) {
@@ -809,8 +811,10 @@ export function assemble(stage,dir,outputOptions={}) {
     }
     hdBase={width:manifest.width,height:manifest.height,keys};
   }
-  for (const name of hosts) entries.push({key:'host:'+name,path:name,data:read(join(runtime,name)),movable:false});
-  if (baseConfig.backend!=='webgpu') entries.push({key:'gl',path:'webgl2.js',data:Buffer.from(glModule()),movable:false});
+  if (!outputOptions.assetsOnly) {
+    for (const name of hosts) entries.push({key:'host:'+name,path:name,data:read(join(runtime,name)),movable:false});
+    if (baseConfig.backend!=='webgpu') entries.push({key:'gl',path:'webgl2.js',data:Buffer.from(glModule()),movable:false});
+  }
   const keys=new Set(),entryPaths=new Set();
   for (const entry of entries) {
     check(!keys.has(entry.key),'Duplicate resource key: '+entry.key);
@@ -826,6 +830,21 @@ export function assemble(stage,dir,outputOptions={}) {
       else if (entry.key.startsWith('audio:') && remote.assets.includes('audio')) remoteKeys.add(entry.key);
       else if (entry.key.startsWith('hd:') && remote.assets.includes('hd')) remoteKeys.add(entry.key);
     }
+  }
+  // Hot updates reuse the same encoders and group names without reading
+  // gameplay or assembling a first package, bootstrap or IDE project.
+  if (outputOptions.assetsOnly) {
+    check(remote?.bundle && remoteKeys.size,'No remote AB assets selected');
+    const input=new Map([...remoteKeys].map(key=>['remote/'+byKey.get(key).path,byKey.get(key).data]));
+    const files=applyRemoteBundles(input,entries,remoteKeys,opts.assetPlan ? parseAssetPlan(opts.assetPlan) : null);
+    const {remoteBytes}=measureFiles(files);
+    check(remoteBytes<=budget,'Remote assets exceed the export budget');
+    for (const [path,data] of files) {
+      const target=join(dir,path);
+      mkdirSync(dirname(target),{recursive:true});
+      writeFileSync(target,data,{flag:'wx'});
+    }
+    return {platform,backend:opts.backend,remoteBytes};
   }
   function realize(placement,packages,corePackages,independent) {
     const pathOf=key=>placement[key] || (remoteKeys.has(key)?'remote/'+byKey.get(key).path:byKey.get(key).path);
@@ -943,5 +962,6 @@ export function assemble(stage,dir,outputOptions={}) {
 if (process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href) {
   const [first,second,third,fourth]=process.argv.slice(2);
   console.log(JSON.stringify(first==='--inspect' ? inspect(second,third)
+    : first==='--assets-only' ? assemble(second,third,{assetsOnly:true})
     : first==='--write-plan' ? assemble(second,third,{writePlan:fourth}) : assemble(first,second)));
 }

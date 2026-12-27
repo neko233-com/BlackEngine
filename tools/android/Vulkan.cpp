@@ -5,6 +5,7 @@
 #include <android/asset_manager_jni.h>
 #include <android/native_window_jni.h>
 #include <array>
+#include <cmath>
 #include <cstring>
 #include <memory>
 #include <stdexcept>
@@ -76,6 +77,7 @@ struct Renderer {
     VkInstance instance{};
     VkSurfaceKHR surface{};
     VkPhysicalDevice gpu{};
+    bool astcAvailable{};
     VkDevice device{};
     uint32_t family{};
     VkQueue queue{};
@@ -87,7 +89,7 @@ struct Renderer {
     VkPipelineLayout layout{};
     VkSampler linear{}, nearest{};
     VkSwapchainKHR chain{};
-    VkExtent2D extent{};
+    VkExtent2D extent{}, requested{};
     VkFormat format{}, depth{};
     VkRenderPass scenePass{}, postPass{};
     VkPipeline scenePipe{}, worldFx{}, canvasFx{}, postPipe{};
@@ -279,6 +281,15 @@ struct Renderer {
         q.pQueuePriorities = &priority;
         const char *swap = VK_KHR_SWAPCHAIN_EXTENSION_NAME;
         VkDeviceCreateInfo di{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+        VkPhysicalDeviceFeatures supported{}, enabled{};
+        vkGetPhysicalDeviceFeatures(gpu, &supported);
+        VkFormatProperties astc{};
+        vkGetPhysicalDeviceFormatProperties(gpu,VK_FORMAT_ASTC_4x4_UNORM_BLOCK,&astc);
+        constexpr VkFormatFeatureFlags required=VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+                                                 VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+        astcAvailable=supported.textureCompressionASTC_LDR && (astc.optimalTilingFeatures & required)==required;
+        enabled.textureCompressionASTC_LDR=astcAvailable;
+        di.pEnabledFeatures=&enabled;
         di.queueCreateInfoCount = 1;
         di.pQueueCreateInfos = &q;
         di.enabledExtensionCount = 1;
@@ -299,6 +310,11 @@ struct Renderer {
         VkPipelineLayoutCreateInfo li{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
         li.setLayoutCount = 1;
         li.pSetLayouts = &bindings;
+        const VkPushConstantRange postWords{VK_SHADER_STAGE_FRAGMENT_BIT, 0, 11 * sizeof(int32_t)};
+        if (post) {
+            li.pushConstantRangeCount = 1;
+            li.pPushConstantRanges = &postWords;
+        }
         VK(vkCreatePipelineLayout(device, &li, nullptr, &layout));
         VkDescriptorPoolSize sizes[] = {{VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 4},
                                         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4}};
@@ -536,15 +552,17 @@ struct Renderer {
             postPipe = pipeline("post", false, false, false, true);
         }
     }
+    static VkExtent2D drawableExtent(const VkSurfaceCapabilitiesKHR &caps, uint32_t w, uint32_t h) {
+        if (!w || !h) return {};
+        if (caps.currentExtent.width != UINT32_MAX) return caps.currentExtent;
+        return {std::clamp(w, caps.minImageExtent.width, caps.maxImageExtent.width),
+                std::clamp(h, caps.minImageExtent.height, caps.maxImageExtent.height)};
+    }
     bool resize(uint32_t w, uint32_t h) {
         VkSurfaceCapabilitiesKHR caps;
         VK(vkGetPhysicalDeviceSurfaceCapabilitiesKHR(gpu, surface, &caps));
-        auto size = caps.currentExtent;
-        if (size.width == UINT32_MAX)
-            size = {std::clamp(w, caps.minImageExtent.width, caps.maxImageExtent.width),
-                    std::clamp(h, caps.minImageExtent.height, caps.maxImageExtent.height)};
-        if (size.width != w || size.height != h || !w || !h)
-            return false;
+        auto size = drawableExtent(caps,w,h);
+        if (!size.width || !size.height) return false;
         uint32_t n = 0;
         VK(vkGetPhysicalDeviceSurfaceFormatsKHR(gpu, surface, &n, nullptr));
         std::vector<VkSurfaceFormatKHR> formats(n);
@@ -605,7 +623,12 @@ struct Renderer {
             VK(vkCreateSemaphore(device, &sem, nullptr, &t.done));
         }
         dirty = false;
+        requested = {w,h};
         return true;
+    }
+    uint64_t drawableSize(uint32_t w, uint32_t h) {
+        if ((dirty || w != requested.width || h != requested.height) && !resize(w,h)) return 0;
+        return (uint64_t(extent.width) << 32) | extent.height;
     }
     void bind(VkDescriptorSet set, VkImageView view, VkSampler sampler) {
         VkDescriptorBufferInfo uniform{slot().uniform.buffer, 0, sizeof(Uniforms)};
@@ -648,7 +671,7 @@ struct Renderer {
         vkCmdDraw(cmd, vertices, count, 0, 0);
     }
     bool begin(uint32_t w, uint32_t h, int mesh, int texture, Uniforms &data, const void *instances,
-               uint32_t count) {
+               uint32_t count, const float *camera = nullptr) {
         require(!active && w && h, "Invalid Vulkan frame");
         if ((dirty || w != extent.width || h != extent.height) && !resize(w, h))
             return false;
@@ -681,6 +704,10 @@ struct Renderer {
         } else {
             auto &m = meshes.at(mesh);
             memcpy(data.constants, m.constants, sizeof(m.constants));
+            if (camera) {
+                memcpy(data.constants, camera, 16 * sizeof(float));
+                data.poses[0] = 0; // The authored view replaces the gameplay view yaw.
+            }
             size_t offset = 0;
             for (auto &page : m.pages) {
                 auto &vb = page.vertices;
@@ -711,7 +738,7 @@ struct Renderer {
         memcpy(slot().particles.map, src, count * 32);
         draw(canvas ? canvasFx : worldFx, slot().particles, 4, count);
     }
-    void filter() {
+    void filter(const int32_t *words = nullptr) {
         require(active && post && !filtered, "Unexpected Vulkan post pass");
         auto cmd = slot().cmd;
         vkCmdEndRenderPass(cmd);
@@ -723,6 +750,7 @@ struct Renderer {
         beginPass(false);
         bind(slot().post, target().color.view, nearest);
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, postPipe);
+        if (words) vkCmdPushConstants(cmd, layout, VK_SHADER_STAGE_FRAGMENT_BIT, 0, 11 * sizeof(int32_t), words);
         vkCmdDraw(cmd, 3, 1, 0, 0);
     }
     void submit(bool final) {
@@ -910,7 +938,15 @@ JNIENTRY(jint, texture)(JNIEnv *env, jclass, jlong id, jint w, jint h, jint laye
     require(!r.active && w > 0 && h > 0 && layers > 0 && offset >= 0 && w <= 32768 && h <= 32768 &&
                 layers <= 2048,
             "Invalid texture dimensions");
-    int64_t bytes = int64_t(w) * h * layers * 4;
+    bool astc=false;
+    if(offset==12 && env->GetArrayLength(data)>=12) {
+        jbyte tag[4];
+        env->GetByteArrayRegion(data,0,4,tag);
+        require(!env->ExceptionCheck(), "Vulkan texture header unavailable");
+        astc=tag[0]=='B' && tag[1]=='T' && tag[2]=='A' && tag[3]=='4';
+    }
+    require(!astc || r.astcAvailable,"GPU lacks ASTC 4x4 support. Set Android texture format to rgba8.");
+    int64_t bytes = astc ? int64_t((w+3)/4)*((h+3)/4)*layers*16 : int64_t(w)*h*layers*4;
     require(bytes + offset <= env->GetArrayLength(data), "Short texture array");
     Image dst{};
     Buffer staging{};
@@ -918,7 +954,7 @@ JNIENTRY(jint, texture)(JNIEnv *env, jclass, jlong id, jint w, jint h, jint laye
         r.buffer(staging, bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT);
         env->GetByteArrayRegion(data, offset, bytes, static_cast<jbyte *>(staging.map));
         require(!env->ExceptionCheck(), "Vulkan texture transfer failed");
-        r.create(dst, VK_FORMAT_R8G8B8A8_UNORM, {uint32_t(w), uint32_t(h)},
+        r.create(dst, astc ? VK_FORMAT_ASTC_4x4_UNORM_BLOCK : VK_FORMAT_R8G8B8A8_UNORM, {uint32_t(w), uint32_t(h)},
                  VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT, layers, true);
         dst.staging = staging;
         staging = {};
@@ -950,15 +986,27 @@ JNIENTRY(void, release)(JNIEnv *env, jclass, jlong id, jint key) try {
     }
 }
 FAIL()
+JNIENTRY(jlong, drawableSize)(JNIEnv *env, jclass, jlong id, jint w, jint h) try {
+    if(w<=0 || h<=0)return 0;
+    return static_cast<jlong>(context(id).drawableSize(w,h));
+}
+FAIL(0)
 JNIENTRY(jboolean, begin)(JNIEnv *env, jclass, jlong id, jint w, jint h, jint mesh, jint texture,
                           jfloatArray poses, jfloat ambient, jfloat ratio, jfloat angle, jfloat tint,
-                          jfloat lift, jfloat fit, jint indirect, jobject sprites, jint count) try {
+                          jfloat lift, jfloat fit, jint indirect, jobject sprites, jint count, jfloatArray camera) try {
     auto &r = context(id);
     require(w > 0 && h > 0 && count >= 0 && count <= 1024 && poses && env->GetArrayLength(poses) >= 68,
             "Invalid Vulkan frame packet");
     Uniforms u{{}, {ambient, ratio, angle, tint}, {}, {lift, fit, float(w), float(h)}, {float(indirect)}};
     env->GetFloatArrayRegion(poses, 0, 68, u.poses);
-    return r.begin(w, h, mesh, texture, u, direct(env, sprites, count * 32), count);
+    float authored[16];
+    if (camera) {
+        require(!r.sprites && env->GetArrayLength(camera) == 16, "Invalid Vulkan cinematic view");
+        env->GetFloatArrayRegion(camera, 0, 16, authored);
+        for (float value : authored) require(std::isfinite(value), "Invalid Vulkan camera matrix");
+    }
+    require(!env->ExceptionCheck(), "Vulkan frame transfer failed");
+    return r.begin(w, h, mesh, texture, u, direct(env, sprites, count * 32), count, camera ? authored : nullptr);
 }
 FAIL(false)
 JNIENTRY(void, particles)(JNIEnv *env, jclass, jlong id, jobject data, jint count, jboolean canvas) try {
@@ -967,6 +1015,17 @@ JNIENTRY(void, particles)(JNIEnv *env, jclass, jlong id, jobject data, jint coun
 }
 FAIL()
 JNIENTRY(void, post)(JNIEnv *env, jclass, jlong id) try { context(id).filter(); }
+FAIL()
+JNIENTRY(void, postPresentation)(JNIEnv *env, jclass, jlong id, jintArray values) try {
+    require(values && env->GetArrayLength(values) == 11, "Invalid Vulkan post packet");
+    jint words[11];
+    env->GetIntArrayRegion(values, 0, 11, words);
+    const jint low[] = {-128,0,0,0,0,0,0,0,0,0,0};
+    const jint high[] = {128,512,256,256,256,255,256,1,1,16777215,256};
+    for (size_t i = 0; i < 11; ++i) require(words[i] >= low[i] && words[i] <= high[i], "Invalid Vulkan post values");
+    require(!env->ExceptionCheck(), "Vulkan post transfer failed");
+    context(id).filter(words);
+}
 FAIL()
 JNIENTRY(void, read)(JNIEnv *env, jclass, jlong id, jint x, jint y, jint w, jint h, jobject out) try {
     require(w > 0 && h > 0, "Invalid Vulkan readback size");

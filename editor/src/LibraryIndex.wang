@@ -19,6 +19,34 @@ pub class Session {
     unchanged:int64;
     removed:int64;
     error:string;
+    generation:int64;cursor:int32;
+    // The Project dock only indexes its working set. Never replace the
+    // project's complete on-disk catalog with a partially scanned folder.
+    pub fn Advance(b:browser.View,now:int64)->bool{
+        if(b.single && b.listings.Len()>0){return false;}
+        if(self.generation!=b.generation || self.cursor>b.entries.Len()){
+            self.generation=b.generation;self.cursor=0;self.ix=index.New();
+            self.added=0;self.updated=0;self.unchanged=0;self.removed=0;
+        }
+        var dirty=false;
+        for step in 0..32{
+            var row=self.cursor;
+            if(b.changedRows.Len()>0){row=b.TakeChanged();}
+            else if(self.cursor<b.entries.Len()){self.cursor+=1;}
+            else{break;}
+            if(row<0 || row>=b.entries.Len()){continue;}
+            let item=b.entries.Get(row);
+            if(!item.folder && item.path!="" && !browser.ReferenceOnly(item.path) && !item.path.StartsWith("Editor/") && !item.path.EndsWith(".meta")){
+                let e=Entry(item);
+                let state=self.ix.Upsert(e.path,e.hash,e.size,e.stamp,e.kind);
+                if(state=="added"){self.added+=1;dirty=true;}
+                if(state=="updated"){self.updated+=1;dirty=true;}
+                if(state!="unchanged"){b.RequestImport(row,false);}
+            }
+            if(Time.NowMs()-now>=2){break;}
+        }
+        return dirty;
+    }
     fn Persist(root:string)->bool{
         if(root==""){return false;}
         if(!host.Exists(root+"/Editor")){return false;}
@@ -47,7 +75,7 @@ pub class Session {
     }
 }
 pub fn Create()->Session{
-    return new Session{ix:index.New(),q:queue.Queue(),loaded:false,persisted:false,signature:"",added:0,updated:0,unchanged:0,removed:0,error:""};
+    return new Session{ix:index.New(),q:queue.Queue(),loaded:false,persisted:false,signature:"",added:0,updated:0,unchanged:0,removed:0,error:"",generation: -1,cursor:0};
 }
 fn Kind(name:string)->string{
     let k=icons.Kind(name);
@@ -77,14 +105,14 @@ pub fn Entry(item:browser.Item)->index.Entry{
         size:item.bytes,stamp:item.stamp,kind:Kind(item.name)};
 }
 fn Signature(scan:List<index.Entry>)->string{
-    var text="";
+    let lines:List<string> = List.New();
     var i:int32=0;
     while(i<scan.Len()){
         let e=scan.Get(i);
-        text=text+e.path+"="+e.hash+"\n";
+        lines.Push(e.path+"="+e.hash);
         i+=1;
     }
-    return Crypto.Sha256(text);
+    return Crypto.Sha256(lines.Join("\n"));
 }
 // One incremental catalog pass. EnqueueChanged applies index delta and feeds
 // every scan row to ImportQueue; unchanged completed rows are skipped there.
@@ -98,22 +126,15 @@ pub fn FromView(root:string,b:browser.View,now:int64,usePersisted:bool)->Session
     var i:int32=0;
     while(i<b.entries.Len()){
         let item=b.entries.Get(i);i+=1;
-        if(item.folder || item.path=="" || item.path=="/" || item.path.StartsWith("Editor/")){continue;}
+        if(item.folder || item.path=="" || item.path=="/" || browser.ReferenceOnly(item.path) || item.path.StartsWith("Editor/")){continue;}
         scan.Push(Entry(item));
     }
-    Stage(s,root,scan,now);
+    Stage(s,"",scan,now);
     return s;
 }
 // Stage the current browser rows into an existing live Workspace session.
 pub fn Feed(s:Session,root:string,b:browser.View,now:int64)->bool{
-    let scan:List<index.Entry> = List.New();
-    var i:int32=0;
-    while(i<b.entries.Len()){
-        let item=b.entries.Get(i);i+=1;
-        if(item.folder || item.path=="" || item.path=="/" || item.path.StartsWith("Editor/")){continue;}
-        scan.Push(Entry(item));
-    }
-    return Stage(s,root,scan,now);
+    return s.Advance(b,now);
 }
 pub fn Pending(s:Session)->int64{
     return queue.Count(s.q,"pending");

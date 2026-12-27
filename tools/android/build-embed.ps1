@@ -5,7 +5,8 @@ param(
     [ValidateSet('plan','status','build')][string]$Action='build',
     [string]$Root=(Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
     [ValidateSet('auto','windows-x64','macos-arm64','macos-x64','linux-x64')][string]$HostPlatform='auto',
-    [switch]$Force
+    [switch]$Force,
+    [switch]$PublisherArchives
 )
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
@@ -20,7 +21,7 @@ if($wangItem -isnot [IO.FileInfo] -or $wangItem.LinkType -or ($wangItem.Attribut
     throw 'Get-Wang did not resolve a regular current Wang Release compiler'
 }
 $wangHash=(Get-FileHash -LiteralPath $wangItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
-$wangRepo=Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $wangItem.FullName))
+$wangRepo=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../../../wang'))
 if(!(Test-Path -LiteralPath (Join-Path $wangRepo 'crates/wang-embed/Cargo.toml') -PathType Leaf)){
     throw "Resolved Wang compiler has no sibling wang-embed crate: $wangRepo"
 }
@@ -30,6 +31,14 @@ $pin=Get-BeEmbedSource $wangRepo $wang
 $releaseVersion=$pin.Version
 $releaseTag=$pin.Label
 $releaseCommit=$pin.Commit
+$publisherSupported=$false
+if($PublisherArchives){
+    $crate=(& $git.Source -C $wangRepo show "${releaseCommit}:crates/wang-embed/Cargo.toml" 2>&1 | Out-String)
+    $publisherSupported=$LASTEXITCODE -eq 0 -and $crate -match '(?m)^publisher-archives\s*='
+    if(!$publisherSupported -and $Action -ceq 'build'){
+        throw "[blocked] Approved Android Embed $releaseTag does not expose protected signed WBC activation"
+    }
+}
 $wangSourceCommit=(& $git.Source -C $wangRepo rev-parse HEAD 2>&1 | Out-String).Trim()
 if($LASTEXITCODE -or $wangSourceCommit -cnotmatch '\A[0-9a-f]{40}\z'){throw 'Could not read current sibling Wang source commit'}
 $wangSourceStatus=(& $git.Source -C $wangRepo status --porcelain --untracked-files=all 2>&1 | Out-String).Trim()
@@ -44,13 +53,17 @@ $targetSpecs=@(
         ccVariable='CC_x86_64_linux_android';arVariable='AR_x86_64_linux_android'
         linkerVariable='CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER';cargoArVariable='CARGO_TARGET_X86_64_LINUX_ANDROID_AR'}
 )
- $embedTargetDir=Join-Path $wangRepo "target/be-embed-release-$releaseVersion"
+$flavor=if($PublisherArchives){'-publisher'}else{''}
+$embedTargetDir=Join-Path $wangRepo "target/be-embed-release-$releaseVersion$flavor"
+$publisherHeader=Join-Path $embedTargetDir 'be-publisher-embed.h'
+$featureArgs=if($PublisherArchives){@('--features','publisher-archives')}else{@()}
+$featureCommand=if($PublisherArchives){' --features publisher-archives'}else{''}
 foreach($spec in $targetSpecs){$spec.libraryPath=Join-Path $embedTargetDir "$($spec.target)/release/libwang_embed.so"}
 $target='aarch64-linux-android'
 $ndkVersion='27.2.12479018'
 $requiredRustFlags='-C link-arg=-Wl,-z,max-page-size=16384'
-$cargoCommand="cargo build --locked --release -p wang-embed --target $target"
-$manifestPath=Join-Path $Root '.env_local/android/toolchain/wang-embed/android-native.json'
+$cargoCommand="cargo build --locked --release -p wang-embed --target $target$featureCommand"
+$manifestPath=Join-Path $Root ".env_local/android/toolchain/wang-embed/android-native$flavor.json"
 
 function Emit([object]$Value){$Value|ConvertTo-Json -Compress -Depth 12}
 function Invoke-Toolchain([ValidateSet('plan','status','ensure')][string]$ToolAction,[switch]$ShowOutput){
@@ -94,7 +107,7 @@ function Resolve-ManagedNdkFile([string]$Path,[string]$NdkRoot){
 }
 function Get-PlanTarget([Collections.IDictionary]$Spec){
     return [ordered]@{target=$Spec.target;abi=$Spec.abi;libraryPath=$Spec.libraryPath
-        cargoCommand="cargo build --locked --release -p wang-embed --target $($Spec.target)"
+        cargoCommand="cargo build --locked --release -p wang-embed --target $($Spec.target)$featureCommand"
         clangVariable=$Spec.ccVariable;arVariable=$Spec.arVariable
         linkerVariable=$Spec.linkerVariable;cargoArVariable=$Spec.cargoArVariable}
 }
@@ -124,6 +137,11 @@ function Get-EmbedState([Collections.IDictionary]$Toolchain){
         $record.wangCompilerSha256 -ceq $wangHash -and $record.wangReleaseTag -ceq $releaseTag -and
         $record.wangReleaseCommit -ceq $releaseCommit -and !$record.wangSourceDirty -and
         @($record.libraries).Count -eq $targetSpecs.Count
+    if($PublisherArchives){
+        $manifestValid=$manifestValid -and $publisherSupported -and $record.Contains('publisherHeaderSha256') -and
+            (Test-RegularFile $publisherHeader) -and
+            $record.publisherHeaderSha256 -ceq (Get-FileHash -LiteralPath $publisherHeader -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
     $verifiedAll=[bool]$manifestValid -and @($libraries|Where-Object {!$_.verified}).Count -eq 0
     $builtFromReleaseCommit=if($record -and $record.Contains('wangReleaseCommit')){[string]$record.wangReleaseCommit}else{''}
     return [ordered]@{
@@ -139,11 +157,12 @@ function Get-EmbedState([Collections.IDictionary]$Toolchain){
         builtFromWangSourceCommit=$builtFromReleaseCommit
         requiredLoadAlignment='0x4000';verifyAllLoadSegments=$true;readelf='managed-ndk-llvm-readelf'
         readelfSymlinkPolicy='resolve-final-target-under-pinned-ndk'
+        publisherArchives=[bool]$PublisherArchives;publisherSupported=$publisherSupported;publisherHeader=$publisherHeader
         emulator=$false;systemJdk=$false
     }
 }
 function Get-LoadSegmentEvidence([string]$Readelf,[string]$Library){
-    $lines=@(Invoke-BeProcess -FilePath $Readelf -ArgumentList @('-W','-l',$Library) -TimeoutSeconds 30 -MinFreeMiB 512)
+    $lines=@(Invoke-BeProcess -FilePath $Readelf -ArgumentList @('-W','-l',$Library) -TimeoutSeconds 30 -MinFreeMiB 512 -SlotWaitSeconds 30)
     $loadLines=@(($lines -join [char]10) -split '\r?\n'|Where-Object {$_ -match '^\s*LOAD\s+'})
     if(!$loadLines.Count){throw "llvm-readelf found no LOAD segments in $Library"}
     $alignments=[Collections.Generic.List[int64]]::new()
@@ -159,7 +178,7 @@ function Get-LoadSegmentEvidence([string]$Readelf,[string]$Library){
 }
 
 $planTargets=@($targetSpecs|ForEach-Object {Get-PlanTarget $_})
-$cargoCommands=@($targetSpecs|ForEach-Object {"cargo build --locked --release -p wang-embed --target $($_.target)"})
+$cargoCommands=@($targetSpecs|ForEach-Object {"cargo build --locked --release -p wang-embed --target $($_.target)$featureCommand"})
 $environment=@('ANDROID_NDK_HOME','RUSTFLAGS')
 foreach($spec in $targetSpecs){$environment+=@($spec.ccVariable,$spec.arVariable,$spec.linkerVariable,$spec.cargoArVariable)}
 $reportBase=[ordered]@{
@@ -173,6 +192,7 @@ $reportBase=[ordered]@{
     rustTargetPolicy='add-only-when-missing';rustFlags=$requiredRustFlags;requiredLoadAlignment='0x4000'
     verifyAllLoadSegments=$true;readelf='managed-ndk-llvm-readelf'
     readelfSymlinkPolicy='resolve-final-target-under-pinned-ndk';environment=$environment
+    publisherArchives=[bool]$PublisherArchives;publisherSupported=$publisherSupported;publisherHeader=$publisherHeader
     emulator=$false;systemJdk=$false
 }
 
@@ -227,11 +247,11 @@ $rustup=$rustupCommand.Source
 Push-Location -LiteralPath $wangRepo
 try{
     foreach($spec in $targetSpecs){
-        $installed=@(Invoke-BeProcess -FilePath $rustup -ArgumentList @('target','list','--installed') -TimeoutSeconds 60 -MinFreeMiB 512 |
+        $installed=@(Invoke-BeProcess -FilePath $rustup -ArgumentList @('target','list','--installed') -TimeoutSeconds 60 -MinFreeMiB 512 -SlotWaitSeconds 30 |
             ForEach-Object {([string]$_).Trim()}|Where-Object {$_})
         if($installed -notcontains $spec.target){
             Write-Host "Installing missing Rust target $($spec.target)"
-            Invoke-BeProcess -FilePath $rustup -ArgumentList @('target','add',$spec.target) -TimeoutSeconds 900 -MinFreeMiB 512
+            Invoke-BeProcess -FilePath $rustup -ArgumentList @('target','add',$spec.target) -TimeoutSeconds 900 -MinFreeMiB 512 -SlotWaitSeconds 30
         }
     }
 }finally{Pop-Location}
@@ -256,6 +276,7 @@ $sourceDir=Join-Path $sourceTemp 'source'
 $archive=Join-Path $sourceTemp 'wang-release.tar'
 [void][IO.Directory]::CreateDirectory($sourceDir)
 $libraries=[Collections.Generic.List[object]]::new()
+$publisherHeaderSha256=''
 $timer=[Diagnostics.Stopwatch]::StartNew()
 try{
     & $git.Source -C $wangRepo archive '--format=tar' "--output=$archive" $releaseCommit
@@ -272,16 +293,30 @@ try{
     try{
         foreach($spec in $targetSpecs){
             Write-Host "Building wang-embed for $($spec.target) ($($spec.abi))"
-            Invoke-BeProcess -FilePath $cargo -ArgumentList @('build','--locked','--release','-p','wang-embed','--target',$spec.target) `
-                -TimeoutSeconds 3600 -MinFreeMiB 2048
+            Invoke-BeProcess -FilePath $cargo -ArgumentList (@('build','--locked','--release','-p','wang-embed','--target',$spec.target)+$featureArgs) `
+                -TimeoutSeconds 3600 -MinFreeMiB 2048 -SlotWaitSeconds 30
             if(!(Test-RegularFile $spec.libraryPath)){throw "Cargo completed without a regular Android wang-embed library: $($spec.libraryPath)"}
             $evidence=Get-LoadSegmentEvidence $readelfLinkPath $spec.libraryPath
+            if($PublisherArchives){
+                $exports=(Invoke-BeProcess $readelfPath @('--dyn-syms','--wide',$spec.libraryPath) 30 -SlotWaitSeconds 25) -join "`n"
+                foreach($symbol in 'enable_signed_updates','apply_signed_update','signed_update_epoch'){
+                    if($exports -notmatch "(?m)\s+wang_embed_$symbol\s*$"){throw "Missing Android protected SDK symbol: $symbol"}
+                }
+            }
             $libraryHash=(Get-FileHash -LiteralPath $spec.libraryPath -Algorithm SHA256).Hash.ToLowerInvariant()
             $libraries.Add([ordered]@{target=$spec.target;abi=$spec.abi;libraryPath=$spec.libraryPath
                 libraryBytes=(Get-Item -LiteralPath $spec.libraryPath).Length;librarySha256=$libraryHash
                 loadSegmentCount=$evidence.count;loadAlignments=$evidence.alignments;minimumLoadAlignment=$evidence.minimum})
         }
     }finally{Pop-Location}
+    if($PublisherArchives){
+        $header=Join-Path $sourceDir 'examples/embed/wang_embed.h'
+        if(!(Test-RegularFile $header) -or !(Select-String -LiteralPath $header -Pattern 'WangProtectedUpdateConfig' -Quiet)){
+            throw 'Approved Wang source does not contain the protected update header'
+        }
+        [IO.File]::WriteAllBytes($publisherHeader,[IO.File]::ReadAllBytes($header))
+        $publisherHeaderSha256=(Get-FileHash -LiteralPath $publisherHeader -Algorithm SHA256).Hash.ToLowerInvariant()
+    }
 }finally{
     $timer.Stop()
     foreach($name in $previous.Keys){[Environment]::SetEnvironmentVariable($name,$previous[$name],[EnvironmentVariableTarget]::Process)}
@@ -301,6 +336,7 @@ $record=[ordered]@{
     rustFlags=$rustFlags;requiredLoadAlignment='0x4000';libraries=@($libraries)
     builtAt=[DateTimeOffset]::UtcNow.ToString('O');durationSeconds=[math]::Round($timer.Elapsed.TotalSeconds,3)
 }
+if($PublisherArchives){$record.publisherHeaderSha256=$publisherHeaderSha256}
 [void][IO.Directory]::CreateDirectory((Split-Path -Parent $manifestPath))
 $temp="$manifestPath.$PID.tmp"
 [IO.File]::WriteAllText($temp,($record|ConvertTo-Json -Compress -Depth 12),[Text.UTF8Encoding]::new($false))

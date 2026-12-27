@@ -17,6 +17,11 @@ $root=Split-Path -Parent $PSScriptRoot
 function Get-InputDigest([byte[]]$Bytes){
     return [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($Bytes))
 }
+function Get-PmDocument([string]$ProjectRoot,[string]$Name){
+    $file=Join-Path $ProjectRoot "PM/$Name"
+    if ([IO.File]::Exists($file)) {return $file}
+    return Join-Path $ProjectRoot "Editor/$Name"
+}
 function Get-InputLocation([string]$Path){
     if(!$Path -or $Path -match '^[\\/]' -or $Path -match '^[a-z]:($|[^\\/])' -or
        ($Path -replace '^[a-z]:[\\/]','') -match '[:<>"|?*\x00-\x1f]'){throw 'Expected a local file system path'}
@@ -118,8 +123,8 @@ try{
     if([IO.Path]::Exists($dest) -or $dest.StartsWith($projectPath+'\',[StringComparison]::OrdinalIgnoreCase)){
         throw 'Output must be a new directory outside the project'
     }
-    $board=Join-Path $projectPath 'Editor/production.tsv'
-    $manifest=Join-Path $projectPath 'Editor/acceptance.tsv'
+    $board=Get-PmDocument $projectPath 'production.tsv'
+    $manifest=Get-PmDocument $projectPath 'acceptance.tsv'
     $pm=(Get-Item -LiteralPath "$root/build/pm/blackengine-PM.exe").FullName
     $query=@('--project',$projectPath,'--agent','--section','acceptance','--group',$Group)
     $spec=Invoke-BeProcess $pm $query 30 | ConvertFrom-Json -AsHashtable -DateKind String
@@ -168,6 +173,8 @@ try{
     # Re-read the original files before publishing a successful gate. A PM
     # verdict may already be stale, or the grouped steps may have changed.
     $stable=($version -ceq (Get-InputDigest (Read-InputBytes $file))) -and
+        ($board -ceq (Get-PmDocument $projectPath 'production.tsv')) -and
+        ($manifest -ceq (Get-PmDocument $projectPath 'acceptance.tsv')) -and
         ($spec.revision -ceq (Get-InputDigest (Read-InputBytes $board))) -and
         ($spec.planRevision -ceq (Get-InputDigest (Read-InputBytes $manifest))) -and
         ($verdict.version -ceq $version -and $verdict.revision -ceq $spec.revision -and $verdict.planRevision -ceq $spec.planRevision) -and

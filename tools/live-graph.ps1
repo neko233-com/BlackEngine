@@ -13,7 +13,7 @@ param(
     [string]$Player,
     [guid]$Session = [guid]::NewGuid(),
     [ValidateRange(0,2147483647)][int]$MaxCommits = 0,
-    [ValidateSet('wgl','d3d12')][string]$GraphicsBackend='d3d12'
+    [ValidateSet('d3d12')][string]$GraphicsBackend='d3d12'
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest

@@ -1,4 +1,4 @@
-# 导入 Unity 包和 Unreal Editor 导出素材
+# 导入 Unreal、Unity 和 Godot 美术资源
 
 在 BlackEngine 仓根执行。先用 `inspect` 查看分类。想保留源文件或逐项审查时，使用 `stage` 生成新目录，再从该目录导入已核验的组。命令不会安装 Unity、UE 或运行包内代码。
 
@@ -13,7 +13,50 @@ pwsh -NoProfile -File ./tools/be.ps1 library import ./character-review art $game
 
 `stage` 要求目标目录不存在，父目录存在且与工作区临时目录同卷。只有源文件时，只提供源文件和清单，跳过最后一行。检查原包、许可和转换结果后再决定是否在游戏中使用。素材来源和授权文件请自行随项目留存，导入工具不会代为接受许可。
 
+## 批量导入项目素材
+
+直接传 UE 的 `.uproject` 将扫描同级 `Content/`。传 Godot 的 `project.godot` 将扫描所在目录。Unity 可以传 `Assets/` 或单独传入 `.unitypackage`。也可以指定一个较小的素材目录。全程不启动源项目，不执行其中的脚本和插件。目录扫描会跳过隐藏目录、构建缓存和非白名单文件。
+
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 art inspect ./Island/Island.uproject
+pwsh -NoProfile -File ./tools/be.ps1 art import ./Island/Content/Textures island_textures ./MyGame
+pwsh -NoProfile -File ./tools/be.ps1 art import ./Island/Content/Props/T_Stone.uasset stone ./MyGame
+pwsh -NoProfile -File ./tools/be.ps1 art import ./Garden/project.godot garden ./MyGame
+```
+
+同一库名的导入会更新整个 `art` 组。目录内的 ID 由相对路径生成，内容变化保留 ID，移动或改名会改变 ID。单文件 ID 为 `main`。通过 `files[].file` 或 `Library.Path` 获取导入后的实际路径。工程原有场景、资产图和侧车保持原样。要给新增文件补 GUID，执行 `be asset ensure PROJECT`。
+
+目录和原生包每文件上限 128 MiB，一次最多 65536 个候选、8 GiB。按扩展名、文件摘要和工具版本复用本机 `build/art-cache`。同一内容仅处理一次，重复导入仍校验原文件和已存对象。`processed`、`cached` 分别是新处理和复用的不同输入数。`library.copied` 是本次复制的对象数，`library.changed` 表示索引是否改变。检查和暂存也会填充本机缓存。
+
+## Unreal 原生包
+
+| 输入 | 当前处理 |
+|---|---|
+| UE4、UE5 带版本信息的编辑器包 | 检查包头、名称表、类引用和顶层导出。报告 `class`、`object`、`ue4`、`ue5`，后两项是序列化版本号 |
+| Texture2D | 提取单层、单 mip 的 G8 或 BGRA8 源像素，生成 RGBA8 PNG。也接受尺寸一致、通过校验的内嵌 RGB8 或 RGBA8 PNG。跳过编辑器缩略图 |
+| SoundWave | 支持 UE5 可直接读取的内嵌 PCM16 WAV |
+| StaticMesh、SkeletalMesh、Material、World 等 | 检查类型，按下文经 Unreal Editor 导出。关卡只交换 glTF 可表达的美术内容 |
+
+原生读取覆盖 UE4 的文件末尾原始或分块 zlib 数据，以及 UE5 文件内有明确偏移的未压缩 FCompressedBuffer。不同 UE 版本的标签和数据布局可能不同。外置、虚拟化、Oodle 压缩、已烘焙游戏包、蓝图逻辑和原生着色器不在转换范围内。Godot 的 `.tscn`、`.tres`、`.pck` 和 Unity 的脚本、场景也不会被翻译。
+
+出现 `requiresExport` 时，直接导入会停止，保留已有索引。用以下命令审阅可用部分。损坏的表、非法偏移或校验失败会报错。
+
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 art stage ./Island/Content island ./island-review
+Get-Content ./island-review/report.json -Raw | ConvertFrom-Json | Where-Object kind -eq requires_export
+pwsh -NoProfile -File ./tools/be.ps1 library import ./island-review art ./MyGame
+```
+
+包表布局参考 [FPackageFileSummary](https://github.com/FabianFG/CUE4Parse/blob/master/CUE4Parse/UE4/Objects/UObject/FPackageFileSummary.cs) 和 [ObjectResource](https://github.com/FabianFG/CUE4Parse/blob/master/CUE4Parse/UE4/Objects/UObject/ObjectResource.cs)。图像源格式和外层压缩须分别判断。[Epic FTextureSource](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/FTextureSource/GetSourceCompression)
+
 ## 从 Unreal Editor 导出
+
+已在本机可信的 Unreal Editor 项目里启用 Remote Control API 和 glTF Exporter，并启动本机 HTTP 服务时，可按已加载的对象完整路径拉取。只连接 `127.0.0.1`，端口默认 30010。先用描述接口核对对象名和类型，再请求导出到临时 GLB，校验通过才更新库。保持服务仅供本机使用。接口依据 [Epic Remote Control HTTP](https://dev.epicgames.com/documentation/unreal-engine/remote-control-api-http-reference-for-unreal-engine) 和 [ExportToGLTF](https://dev.epicgames.com/documentation/unreal-engine/API/Plugins/GLTFExporter/Exporters/UGLTFExporter/ExportToGLTF/2?application_version=5.5)。
+
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 art pull /Game/Props/SM_Chair.SM_Chair chair ./MyGame 30010
+pwsh -NoProfile -File ./tools/be.ps1 art pull /Game/Maps/Island.Island level_art ./MyGame
+```
 
 按 [Epic 的 glTF 导出说明](https://dev.epicgames.com/documentation/en-us/unreal-engine/how-the-gltf-exporter-handles-unreal-engine-content) 选择二进制 GLB，优先嵌入贴图和缓冲区。也可以单独导出 PNG 或 PCM16 WAV。直接导入会更新同名库的整个 art 组，每个独立文件请使用不同库名。以下示例用仓内原创 GLB 演示相同入口。
 
@@ -26,17 +69,20 @@ pwsh -NoProfile -File ./tools/be.ps1 art import ./assets/models/orbit.glb orbit_
 | 返回项 | 文件处理 |
 |---|---|
 | accepted | GLB 2.0、PNG（8 位 RGB/RGBA）、JPEG、PCM16 单声道或双声道 WAV 进入内容寻址资源库 |
-| converted | accepted 中由 TGA 转换为 PNG 的数量。stage 在 sources 里额外保留原始 TGA |
+| converted | accepted 中由 TGA 转换或由 UE 原生包提取的数量。stage 在 sources 里额外保留原始 TGA |
+| requiresExport | 目录和原生包中需要另行导出的数量。查看对应条目的 reason |
 | sources | FBX、OBJ 仅由 stage 保存到 sources，直接 import 不保存它们 |
-| skipped | 包内 .cs、.dll、.shader、.prefab、.mat 和其他非白名单资产只在清单中列出 |
+| skipped | 跳过的脚本及非白名单文件数。Unity 包清单中列出跳过的成员，目录扫描只计数 |
 
-`inspect` 在 64 项以内返回 files。更大的包查看 `stage` 的 report.json。它记录原始路径、稳定 ID、分类、输出路径和已保存文件的 SHA-256。Unity 路径只用于显示和查询，文件名来自生成的 ID 和已知类型。源文件里的相对依赖没有重写。对单文件输入，未知格式会报错。`.uasset`、`.umap` 需先在 Unreal Editor 中导出。没有蓝图、Unity 场景或 Shader 翻译器。Demo3D 的骨骼读取范围见[角色复验](../examples/ChronoArena/Character.md)。
+`inspect` 在 64 项以内返回 files。更大的包查看 `stage` 的 report.json。它记录原始路径、稳定 ID、分类、输出路径和已保存文件的 SHA-256。Unity 路径只用于显示和查询，文件名来自生成的 ID 和已知类型。源文件里的相对依赖没有重写。对单文件输入，未知格式会报错。Demo3D 的骨骼读取范围见[角色复验](../examples/ChronoArena/Character.md)。
 
 ## TGA 贴图
 
 支持无调色板的 8 位灰度、24 位 BGR 与 32 位 BGRA，包括原始数据和 RLE。按原点标志恢复为左上起始的 RGBA8，保留原始颜色数值与存储的透明通道，再编码为 PNG。没有自动设置色彩空间、法线方向或材质槽。每张上限 16777216 像素，一批转换的 PNG 总计最多 256 MiB。报告的 `image/tga` 项包括原始 TGA 路径、PNG 路径、尺寸、PNG 文件及 RGBA 像素摘要。
 
 ## 边界与复验
+
+执行 `pwsh -NoProfile -File ./tools/test-unreal-art.ps1` 验证批量入库、增量处理、拒绝坏包、模拟本机 UE 接口和 GLB 读回。执行 `pwsh -NoProfile -File ./tools/test-asset-library.ps1` 复验 Wang 解释器及原生后端。测试使用合成包和仓库已有的模型，未包含第三方素材。
 
 输入为 1 字节至 128 MiB 的本地普通文件。Unity 包要求单成员 gzip 和受支持的 tar 布局，解压上限 256 MiB、65536 个 GUID。校验 CRC、tar 头、成员边界、Assets 路径与重复项，拒绝链接、穿越、坏包和格式校验失败的已知资产。检查容器结构不能保证完整解码或渲染。损坏输入不会替换已发布的项目索引。
 

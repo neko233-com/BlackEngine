@@ -5,6 +5,13 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $root=Split-Path $PSScriptRoot
 . "$root/scripts/windows-release.ps1"
+$workflow=Get-Content -LiteralPath "$root/.github/workflows/windows-desktop.yml" -Raw
+if(!$workflow.Contains('BlackEngine/editor/wang-release.json') -or
+    !$workflow.Contains('$record.commit -cne (git -C wang rev-parse HEAD)') -or
+    !$workflow.Contains('--editor-entry') -or
+    !$workflow.Contains('$pin.compilerSha256') -or !$workflow.Contains('$pin.archiveSha256')){
+    throw 'Windows packaging must verify one published source, SDK and Editor compiler'
+}
 function Assert-BePlanRejected([scriptblock]$Action,[string]$Message) {
     try { $null=& $Action } catch {
         if ($_.Exception.Message -notlike "$Message*") { throw }
@@ -63,7 +70,7 @@ foreach ($file in $zip.launcher,'bootstrap/windows-x64/bin/DesktopRuntimeProbe.e
     'packages/ui-presets/wang.assets.json','packages/ui-presets/assets/art/items.png',
     'packages/ui-presets/assets/audio/select.wav','packages/shader2d/wang.toml','tools/windows/preview.ps1',
     'tools/player.ps1','tools/stage-game.ps1','src/tools/ModulePack.wang','src/WindowsPlayer.wang',
-    'tools/windows/build-embed.ps1','tools/windows/emit-embed.ps1','tools/windows/embed-sdk.ps1',
+    'editor/wang-release.json','tools/windows/build-embed.ps1','tools/windows/emit-embed.ps1','tools/windows/embed-sdk.ps1',
     'sdk/windows-x64/wang_embed.lib','sdk/windows-x64/windows-embed.json','tools/ios/WangEmbed.h',
     'platforms/windows/module.json','platforms/windows/SKILL.md',
     'tools/android/build-embed.ps1','tools/android/ensure-toolchain.ps1','tools/android/emit-player-embed.ps1',

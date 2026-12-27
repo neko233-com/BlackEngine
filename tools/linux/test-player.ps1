@@ -35,6 +35,13 @@ try {
     } else { throw 'Linux Player headless test requires Linux x64 or macOS arm64' }
     $native=Invoke-BeBuildBin -Wang $wang -Entry "$PSScriptRoot/Player.wang" -OutDir $run.FullName -ExtraArgs $flags -TimeoutSeconds 180
     Push-Location -LiteralPath $payload
-    try { Invoke-BeProcess $native.Exe @('--headless',$library) 60 -SlotWaitSeconds 20 }
+    try {
+        Invoke-BeProcess $native.Exe @('--headless',$library) 60 -SlotWaitSeconds 20
+        & "$PSScriptRoot/compile-shaders.ps1" -OutDir $payload -Presentation | Out-Null
+        [IO.File]::WriteAllText("$payload/post.json",(@{format='be.post/1';enabled=$true;brightness=24;contrast=256;
+            saturation=256;vignette_strength=0;vignette_radius=256;bloom_threshold=190;bloom_strength=0;
+            tonemap=$false}|ConvertTo-Json -Compress))
+        Invoke-BeProcess $native.Exe @('--headless',$library) 60 -SlotWaitSeconds 20
+    }
     finally { Pop-Location }
 } finally { Close-BeRunCache $run }

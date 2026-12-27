@@ -38,17 +38,21 @@ final class UpdateManifest {
         digest = fields[2];
         PublicKey pub = KeyFactory.getInstance("EC").generatePublic(
                 new X509EncodedKeySpec(Base64.getDecoder().decode(key)));
+        if (!verifyPrefix(pub,applicationId,raw,text.lastIndexOf(':'),fields[3])) {
+            throw new SecurityException("invalid signature v" + version);
+        }
+    }
+
+    static boolean verifyPrefix(PublicKey pub, String applicationId, byte[] raw, int length, String encoding)
+            throws Exception {
         Signature verifier = Signature.getInstance("SHA256withECDSA");
         verifier.initVerify(pub);
         if (!applicationId.isEmpty()) {
             verifier.update(("BEP1:" + applicationId + ":").getBytes(StandardCharsets.US_ASCII));
         }
-        verifier.update(raw, 0, text.lastIndexOf(':'));
-        byte[] signature = Base64.getDecoder().decode(fields[3]);
-        if (!Base64.getEncoder().encodeToString(signature).equals(fields[3])
-                || !verifier.verify(der(signature))) {
-            throw new SecurityException("invalid signature v" + version);
-        }
+        verifier.update(raw,0,length);
+        byte[] signature = Base64.getDecoder().decode(encoding);
+        return Base64.getEncoder().encodeToString(signature).equals(encoding) && verifier.verify(der(signature));
     }
 
     static String sha256(byte[] bytes) throws Exception {
@@ -113,13 +117,17 @@ final class UpdateManifest {
         final byte[] data;
 
         Texture compatible(boolean sprites) {
-            if (sprites && (data[3] != '1' || width != 512 || height != 512 || layers != 1))
+            if (sprites && (width != 512 || height != 512 || layers != 1))
                 throw new IllegalArgumentException("sprite atlas must be BTX1 512x512");
             return this;
         }
 
         Texture(int version, byte[] data) {
-            if (data.length < 12 || data.length != textureSize(data)) throw new IllegalArgumentException("texture length");
+            this(version, data, false);
+        }
+
+        Texture(int version, byte[] data, boolean embedded) {
+            if (data.length < 12 || data.length != textureSize(data, embedded)) throw new IllegalArgumentException("texture length");
             ByteBuffer header = ByteBuffer.wrap(data).order(ByteOrder.LITTLE_ENDIAN);
             this.version = version;
             this.width = width(header);
@@ -134,17 +142,22 @@ final class UpdateManifest {
     private static int layers(ByteBuffer h) { return h.get(3) == '1' ? 1 : h.getInt(8); }
 
     static int textureSize(byte[] header) {
-        if (header.length < 12 || header[0] != 'B' || header[1] != 'T' || header[2] != 'X'
-                || (header[3] != '1' && header[3] != '2')) {
+        return textureSize(header,false);
+    }
+
+    static int textureSize(byte[] header, boolean embedded) {
+        boolean astc = embedded && header.length >= 12 && header[2] == 'A' && header[3] == '4';
+        if (header.length < 12 || header[0] != 'B' || header[1] != 'T'
+                || (!astc && (header[2] != 'X' || (header[3] != '1' && header[3] != '2')))) {
             throw new IllegalArgumentException("texture magic");
         }
         ByteBuffer h = ByteBuffer.wrap(header).order(ByteOrder.LITTLE_ENDIAN);
         int w = width(h), height = height(h), depth = layers(h);
         if (w < 1 || height < 1 || w > 2048 || height > 2048
-                || depth < (header[3] == '1' ? 1 : 2) || depth > 64 || (long)w * height * depth > 4194304L) {
+                || depth < (header[3] == '2' ? 2 : 1) || depth > 64 || (long)w * height * depth > 4194304L) {
             throw new IllegalArgumentException("texture dimensions");
         }
-        return 12 + w * height * depth * 4;
+        return 12 + depth * (astc ? ((w+3)/4)*((height+3)/4)*16 : w*height*4);
     }
 
     Texture verifyTexture(byte[] data) throws Exception {

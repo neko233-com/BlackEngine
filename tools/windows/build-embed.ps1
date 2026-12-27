@@ -2,7 +2,8 @@
 # Full installations consume a verified static SDK. Source builds use the verified Wang source pin.
 [CmdletBinding()]
 param([ValidateSet('Plan','Ensure')][string]$Action='Plan',
-      [switch]$Pack,[string]$SourceCommit,[string]$PackRoot,[string]$WangExe)
+      [switch]$Pack,[string]$SourceCommit,[string]$PackRoot,[string]$WangExe,
+      [switch]$PublisherArchives)
 $ErrorActionPreference='Stop'
 $root=Get-Item (Join-Path $PSScriptRoot '../..')
 . "$root/tools/wang.ps1"
@@ -18,28 +19,49 @@ $versionText=(& $wang --version | Out-String).Trim()
 if ($LASTEXITCODE -or $versionText -cnotmatch '\Awang (\d+\.\d+\.\d+)\z') {
     throw "Expected an exact Wang Release version, got: $versionText"
 }
-$version=$Matches[1]
+$compilerVersion=$Matches[1]
 . "$root/tools/bootstrap/runtime.ps1"
 . "$PSScriptRoot/embed-sdk.ps1"
 $pin=Get-BeWindowsEmbedPin
 if ($bundle) {
     $install=[IO.Path]::GetFullPath("$bundle/../..")
-    $sdk=Read-BeWindowsEmbedSdk $install $wang -ExpectedVersion $version
+    $lock=Get-BeSdkLock
+    $sdk=Read-BeWindowsEmbedSdk $install $wang -ExpectedVersion $lock.version -ExpectedCommit $lock.commit -ExpectedCompilerVersion $compilerVersion -RequirePublisherArchives:$PublisherArchives
     if ((Get-BeRuntimeHash "$root/tools/ios/WangEmbed.h") -cne $sdk.headerSha256) {throw 'Windows Embed SDK header mismatch'}
     return $sdk
 }
-$tag="v$version"
+$source=Get-BeEmbedSource $wangRoot $wang
+$version=$source.Version
+$tag=$source.Label
+$tagCommit=$source.Commit
 if ($Pack -and $SourceCommit) {
-    $tagCommit=(& git -C $wangRoot rev-parse --verify 'HEAD^{commit}' | Out-String).Trim()
-    if ($LASTEXITCODE -or $tagCommit -cne $SourceCommit) {throw 'Wang checkout differs from the reviewed package revision'}
-} else {
-    $source=Get-BeEmbedSource $wangRoot $wang
-    $tag=$source.Label
-    $tagCommit=$source.Commit
+    $checkout=(& git --no-replace-objects -C $wangRoot rev-parse --verify 'HEAD^{commit}' | Out-String).Trim()
+    if ($LASTEXITCODE -or $checkout -cne $SourceCommit -or $tagCommit -cne $SourceCommit) {
+        throw 'Wang checkout or approved SDK pin differs from the reviewed package revision'
+    }
 }
+$edition=''
+if ($PublisherArchives -or ($Pack -and !$PSBoundParameters.ContainsKey('PublisherArchives'))) {
+    $cargoText=(& git --no-replace-objects -C $wangRoot show "${tagCommit}:crates/wang-embed/Cargo.toml" | Out-String)
+    if($LASTEXITCODE){throw "Cannot read Windows Embed source manifest at $tag"}
+    $feature=$cargoText -cmatch '(?m)^publisher-archives\s*='
+    if ($PublisherArchives -and !$feature) {
+        throw "[blocked] Approved Wang source $tag lacks the Windows Embed publisher-archives feature."
+    }
+    if($feature){
+        $headerText=(& git --no-replace-objects -C $wangRoot show "${tagCommit}:examples/embed/wang_embed.h" | Out-String)
+        if($LASTEXITCODE){throw "Cannot read Windows Embed ABI header at $tag"}
+        if(!(Test-BeWindowsEmbedPublisherHeader $headerText)){
+            if($PublisherArchives){throw "[blocked] Approved Wang source $tag lacks the protected signed update ABI."}
+        }else{
+            $PublisherArchives=$true
+        }
+    }
+}
+if($PublisherArchives){$edition='-publisher'}
 $triple=$pin.target
 $compilerHash=Get-BeSha256File $wang
-$target=Join-Path $wangRoot "target/be-windows-embed/$tag-$tagCommit-$($compilerHash.Substring(0,16))"
+$target=Join-Path $wangRoot "target/be-windows-embed/$tag-$tagCommit-$($compilerHash.Substring(0,16))$edition"
 if ($Pack) {
     # Never consume a cached staticlib or receipt prepared by another run.
     $target=Join-Path $PackRoot 'embed-target'
@@ -50,9 +72,10 @@ $library=Join-Path $target "$triple/release/wang_embed.lib"
 $manifest=Join-Path $target 'windows-embed.json'
 $header=Join-Path $root.FullName 'tools/ios/WangEmbed.h'
 $request=[ordered]@{
-    format='be.windows-embed/1';target=$triple;tag=$tag;commit=$tagCommit;abi=2
-    compilerSha256=$compilerHash;headerSha256=(Get-BeSha256File $header);library=$library
+    format='be.windows-embed/1';target=$triple;tag=$tag;commit=$tagCommit;version=$version;abi=2
+    compilerVersion=$compilerVersion;compilerSha256=$compilerHash;headerSha256=(Get-BeSha256File $header);library=$library
 }
+if ($PublisherArchives) { $request.publisherArchives=$true }
 if ($Action -eq 'Plan') { return [pscustomobject]$request }
 if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64' -or
     [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
@@ -133,7 +156,9 @@ try {
         }
         Push-Location -LiteralPath $source
         try {
-            $log=@(Invoke-BeProcess $cargo @('rustc','--color','never','--locked','-p','wang-embed','--lib','--release','--target',$triple,'--','--print=native-static-libs') 1200 -SlotWaitSeconds 30)
+            $cargoArgs=@('rustc','--color','never','--locked','-p','wang-embed','--lib','--release','--target',$triple)
+            if ($PublisherArchives) { $cargoArgs+=@('--features','publisher-archives') }
+            $log=@(Invoke-BeProcess $cargo ($cargoArgs+@('--','--print=native-static-libs')) 1200 -SlotWaitSeconds 30)
         } finally {
             Pop-Location
             foreach ($key in $variables.Keys) { [Environment]::SetEnvironmentVariable($key,$original[$key],'Process') }

@@ -1,11 +1,11 @@
 #requires -Version 7.5
 # A fully local reference game, already built by templates.ps1 -Action Build.
 param([Parameter(Mandatory)][string]$Project,
-      [ValidateSet('wgl','d3d12')][string]$GraphicsBackend='wgl')
+      [ValidateSet('d3d12')][string]$GraphicsBackend='d3d12')
 $ErrorActionPreference='Stop'
 $Project=(Get-Item -LiteralPath $Project).FullName
 $app=& "$PSScriptRoot/check-profiles.ps1" -Project $Project -GraphicsBackend $GraphicsBackend
-$other=if ($GraphicsBackend -eq 'd3d12') { 'wgl' } else { 'd3d12' }
+$other='wgl'
 try {
     & "$PSScriptRoot/check-profiles.ps1" -Project $Project -GraphicsBackend $other
     throw "Wrong-backend capability accepted: $other"

@@ -2452,3 +2452,79 @@ pub fn AstcEncodeBlock(px: List<int64>) -> List<int64> {
 pub fn AstcEncodeBlockRgba(px: List<int64>) -> List<int64> {
     return AstcEncodeBlockCore(px);
 }
+
+// Player import uses one weight per texel (mode 578), direct RGBA endpoints
+// and 16 weight levels. The slow KTX quality search stays available separately.
+// Invert the format tables once per image, not inside the block loop.
+pub class PlayerEncoder {
+    color:List<int64>;decoded:List<int64>;index:List<int64>;trits:List<int64>;
+    pub fn Block(px:List<int64>)->List<int64>{
+        let pair=FarthestPairRgba(px);
+        let a=px.Get(pair.Get(0) as int32);let b=px.Get(pair.Get(1) as int32);
+        if(a==b){return AstcVoidExtentEncode(a/16777216,a/65536%256,a/256%256,a%256);}
+        let ep=new AstcEndpoints{e0:PointChannels(a),e1:PointChannels(b)};
+        let fit=AstcTargetWeights(px,ep.e0,ep.e1);
+        for i in 0..16{fit.Set(i,AstcWeightValue(8,self.index.Get(fit.Get(i) as int32)));}
+        ep.Refine(px,fit);
+        let codes:List<int64> = List.New();
+        var order:int64=0;
+        for ch in 0..4{
+            let lo=self.color.Get(ep.e0.Get(ch) as int32);
+            let hi=self.color.Get(ep.e1.Get(ch) as int32);
+            codes.Push(lo);codes.Push(hi);
+            ep.e0.Set(ch,self.decoded.Get(lo as int32));
+            ep.e1.Set(ch,self.decoded.Get(hi as int32));
+            if(ch<3){order+=ep.e0.Get(ch)-ep.e1.Get(ch);}
+        }
+        let weights=AstcTargetWeights(px,ep.e0,ep.e1);
+        if(order>0){
+            for i in 0..4{codes.Swap(i*2,i*2+1);}
+            for i in 0..16{weights.Set(i,64-weights.Get(i));}
+        }
+        let block=new BlockWriter{data:List.New()};
+        for i in 0..16{block.data.Push(0);}
+        // Mode, one partition, CEM 12. The 8 endpoint codes are QUANT_48.
+        block.WriteBits(578,11,0);block.WriteBits(12,4,13);
+        var bit:int64=17;
+        for group in 0..2{
+            let start=group*5;
+            var packed:int64=0;var scale:int64=1;
+            var count:int32=5;if(group==1){count=3;}
+            for k in 0..count{
+                packed+=codes.Get(start+k)/16*scale;scale*=3;
+            }
+            let t=self.trits.Get(packed as int32);
+            for k in 0..count{
+                let width=TritFragBits(k);
+                let frag=t/Pow2(TritFragShift(k))%Pow2(width);
+                block.WriteBits(codes.Get(start+k)%16+frag*16,width+4,bit);bit+=width+4;
+            }
+        }
+        for i in 0..8{
+            let low=self.index.Get(weights.Get(2*i) as int32);
+            let high=self.index.Get(weights.Get(2*i+1) as int32);
+            block.data.Set(15-i,Bitrev8(low+high*16));
+        }
+        return block.data;
+    }
+}
+pub fn NewPlayerEncoder()->PlayerEncoder{
+    let enc=new PlayerEncoder{color:List.New(),decoded:List.New(),index:List.New(),trits:List.New()};
+    let quant=astc_color.QuantModeAt(4,47);
+    AssertEq(astc_color.ColorLevels(quant),48);
+    for i in 0..48{enc.decoded.Push(astc_color.ColorUquant(quant,i));}
+    for x in 0..256{
+        var best:int32=0;
+        for j in 1..48{
+            if(Math.Iabs(enc.decoded.Get(j)-x)<Math.Iabs(enc.decoded.Get(best)-x)){best=j;}
+        }
+        enc.color.Push(best);enc.trits.Push(0);
+    }
+    let table=TritTable();
+    for j in 0..256{
+        let t=255-j;
+        enc.trits.Set(TableByte(table,t) as int32,t);
+    }
+    for w in 0..65{enc.index.Push(NearestWeightIndex(8,w));}
+    return enc;
+}

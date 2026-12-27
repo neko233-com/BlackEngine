@@ -1,0 +1,118 @@
+import "../src/runtime/LivePresentation.wang" as live;
+@Version("1")
+
+fn Timeline()->string{
+    return r#"{"format":"be.cinematic/1","name":"Station","scene":"station.film-scene.json","durationMs":1000,"aspect":1.78,"shots":[{"id":"wide","startMs":0,"endMs":1000,"blendMs":0,"keys":[{"atMs":0,"eye":[0,2,8],"target":[0,1,0],"focal":30,"focus":8,"aperture":0,"ev":0}]}],"captions":[],"fades":[]}"#;
+}
+
+fn Director()->string{
+    return r#"{"format":"be.director/1","entry":"door","beats":[{"id":"door","startMs":0,"endMs":300,"wait":true,"transitions":[{"target":"reply","signal":"confirm","fact":"ready","equals":1}],"cues":[{"atMs":0,"id":"open","kind":"camera"}]},{"id":"reply","startMs":400,"endMs":900,"wait":false,"transitions":[],"cues":[{"atMs":0,"id":"answer","kind":"dialogue"}]}]}"#;
+}
+
+fn Profile()->string{
+    return r#"{"format":"be.post/1","enabled":true,"brightness":12,"contrast":300,"saturation":208,"vignette_strength":112,"vignette_radius":120,"bloom_threshold":164,"bloom_strength":96,"tonemap":true}"#;
+}
+
+class Rules implements live.ExtensionValidator {
+    fn Validate(kind:string,text:string)->string{
+        if(kind!="game.difficulty"){return "unknown kind";}
+        if(text!="low" && text!="high"){return "expected low or high";}
+        return "";
+    }
+}
+
+@Test
+fn StagedPresentationAssetsCommitTogetherAtCurrentTick(){
+    let runtime=live.Create();
+    let initial=live.Changes();
+    initial.timelineText=Timeline();initial.directorText=Director();
+    AssertEq(runtime.Prepare(0,1,initial),"");
+    AssertEq(runtime.Apply(1),"");
+    let facts:Map<string,int64> = Map.New();
+    Assert(runtime.generations.Get(runtime.activeSlot).movie.Step(240,facts));
+    let update=live.Changes();
+    update.timelineText=Timeline().Replace(r#""focal":30"#,r#""focal":44"#);
+    update.directorText=Director().Replace(r#""id":"answer""#,r#""id":"alternate-answer""#);
+    update.postText=Profile();
+    AssertEq(runtime.Prepare(1,2,update),"");
+    Assert(!runtime.generations.Get(runtime.activeSlot).post.enabled);
+    AssertEq(runtime.generations.Get(runtime.activeSlot).movie.SampleCamera("en").camera.focal,30.0);
+    Assert(runtime.generations.Get(runtime.activeSlot).movie.Step(60,facts));
+    Assert(runtime.generations.Get(runtime.activeSlot).movie.Post("confirm"));
+    AssertEq(runtime.Apply(2),"");
+    AssertEq(runtime.generations.Get(runtime.activeSlot).revision,2);
+    Assert(runtime.generations.Get(runtime.activeSlot).post.enabled && runtime.generations.Get(runtime.activeSlot).movie.session.waiting);
+    AssertEq(runtime.generations.Get(runtime.activeSlot).movie.session.timeMs,300);
+    AssertEq(runtime.generations.Get(runtime.activeSlot).movie.SampleCamera("en").camera.focal,44.0);
+    facts.Set("ready",1);
+    Assert(runtime.generations.Get(runtime.activeSlot).movie.Step(20,facts));
+    AssertEq(runtime.generations.Get(runtime.activeSlot).movie.session.cues.Get(0).id,"alternate-answer");
+    Assert(runtime.generations.Get(runtime.activeSlot).movie.Step(20,facts));
+    AssertEq(runtime.generations.Get(runtime.activeSlot).movie.session.cues.Len(),0);
+    let resetLook=live.Changes();
+    resetLook.timelineText=Timeline();
+    resetLook.postText=Profile().Replace(r#""enabled":true"#,r#""enabled":false"#);
+    AssertEq(runtime.Prepare(2,3,resetLook),"");
+    AssertEq(runtime.Apply(3),"");
+    let restored=runtime.generations.Get(runtime.activeSlot);
+    AssertEq(restored.movie.session.timeMs,440);
+    AssertEq(restored.movie.SampleCamera("en").camera.focal,30.0);
+    Assert(!restored.post.enabled);
+    AssertEq(restored.movie.session.cues.Len(),0);
+}
+
+@Test
+fn InvalidStaleAndIncompatibleChangesLeaveLiveStateIntact(){
+    let runtime=live.Create();
+    let initial=live.Changes();
+    initial.timelineText=Timeline();initial.directorText=Director();
+    AssertEq(runtime.Prepare(0,1,initial),"");
+    AssertEq(runtime.Apply(1),"");
+    let invalid=live.Changes();
+    invalid.postText=Profile().Replace("300","999");
+    Assert(runtime.Prepare(1,2,invalid)!="");
+    let updates=live.Changes();
+    updates.postText=Profile();
+    AssertEq(runtime.Prepare(1,2,updates),"");
+    updates.directorText=Director().Replace(r#""id":"open""#,r#""id":"different-open""#);
+    AssertEq(runtime.Prepare(1,3,updates),"");
+    Assert(runtime.Apply(2)!="");
+    Assert(runtime.Apply(3)!="");
+    AssertEq(runtime.generations.Get(runtime.activeSlot).revision,1);
+    Assert(!runtime.generations.Get(runtime.activeSlot).post.enabled);
+    AssertEq(runtime.generations.Get(runtime.activeSlot).movie.session.cues.Get(0).id,"open");
+    updates.directorText="";
+    AssertEq(runtime.Prepare(1,3,updates),"");
+    AssertEq(runtime.Apply(3),"");
+    Assert(runtime.Apply(2)!="");
+    Assert(runtime.Prepare(3,2,updates)!="");
+    AssertEq(runtime.generations.Get(runtime.activeSlot).revision,3);
+}
+
+@Test
+fn ProjectExtensionCanBeInstalledRevisedAndRemovedAtRuntime(){
+    let runtime=live.Create();
+    let rules=new Rules{};
+    let changes=live.Changes();
+    changes.extensions.Push(live.Put("encounter-a","game.difficulty","low"));
+    Assert(runtime.Prepare(0,1,changes)!="");
+    AssertEq(runtime.PrepareWith(0,1,changes,rules),"");
+    AssertEq(runtime.Apply(1),"");
+    AssertEq(runtime.generations.Get(runtime.activeSlot).Extension("encounter-a"),"low");
+    let mixed=live.Changes();
+    mixed.postText=Profile();
+    mixed.extensions.Push(live.Put("encounter-a","game.difficulty","invalid"));
+    Assert(runtime.PrepareWith(1,2,mixed,rules)!="");
+    Assert(!runtime.generations.Get(runtime.activeSlot).post.enabled);
+    AssertEq(runtime.generations.Get(runtime.activeSlot).Extension("encounter-a"),"low");
+    let valid=live.Changes();
+    valid.extensions.Push(live.Put("encounter-a","game.difficulty","high"));
+    AssertEq(runtime.PrepareWith(1,2,valid,rules),"");
+    AssertEq(runtime.Apply(2),"");
+    AssertEq(runtime.generations.Get(runtime.activeSlot).Extension("encounter-a"),"high");
+    let off=live.Changes();
+    off.extensions.Push(live.Remove("encounter-a"));
+    AssertEq(runtime.Prepare(2,3,off),"");
+    AssertEq(runtime.Apply(3),"");
+    AssertEq(runtime.generations.Get(runtime.activeSlot).Extension("encounter-a"),"");
+}

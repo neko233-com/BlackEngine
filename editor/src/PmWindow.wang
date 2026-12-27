@@ -1,0 +1,422 @@
+// The PM tab uses the same inert BEPROD1 ledger as the CLI and Web workspace.
+// Only explicit selection loads a reference. A pinned image is Editor state.
+import gui;
+import "ProjectBoard.wang" as board;
+import "PanelStorage.wang" as storage;
+import "Browser.wang" as browser;
+import "Texdecode.wang" as images;
+import "Chrome.wang" as chrome;
+import "Local.wang" as lang;
+import "BuildWindow.wang" as ui;
+@Version("1")
+
+fn Text(row:json,key:string)->string{
+    let item=Json.Get(row,key);
+    if(Json.Type(item)=="string"){return Json.AsString(item);}
+    return "";
+}
+fn Put(row:json,key:string,value:string){Json.Put(row,key,Json.FromString(value));}
+fn Next(values:string,value:string)->string{
+    let names=values.Split("|");
+    for i in 0..names.Len(){
+        if(names.Get(i as int32)==value && i+1<names.Len()){return names.Get(i as int32+1);}
+    }
+    return names.Get(0);
+}
+fn Detail(b:board.ProductionBoard,id:string,key:string)->string{
+    let ref=id+"|"+key;
+    if(!b.byDetail.Has(ref)){return "";}
+    return b.details.Get(b.byDetail.Get(ref)).value;
+}
+// Proleptic Gregorian day for validated schedule dates, including leap years.
+pub fn Ordinal(date:string)->int64{
+    if(date.Len()!=10){return 0;}
+    var y=ParseI64(date.Substr(0,4));var m=ParseI64(date.Substr(5,2));
+    if(m<3){m+=12;y-=1;}
+    return y*365+y/4-y/100+y/400+(153*(m-3)+2)/5+ParseI64(date.Substr(8,2));
+}
+pub fn Artwork(path:string)->bool{
+    return (path.StartsWith("PM/") || path.StartsWith("assets/")) && images.Supports(path) &&
+        !path.EndsWith(".json") && !path.Contains("..") && !path.Contains("//") && !path.Contains("\\") &&
+        !path.Contains("/.") && !path.Contains(":");
+}
+fn Status(name:string,zh:bool)->string{
+    if(name=="doing"){return lang.Pick(zh,"进行中","Active");}
+    if(name=="review"){return lang.Pick(zh,"待验收","Review");}
+    if(name=="done"){return lang.Pick(zh,"已完成","Done");}
+    return lang.Pick(zh,"待开始","To do");
+}
+fn Color(name:string)->int64{
+    if(name=="doing"){return ui.SKY;}
+    if(name=="review"){return ui.GOLD;}
+    if(name=="done"){return ui.GREEN;}
+    return ui.DIM;
+}
+fn Role(name:string,zh:bool)->string{
+    if(!zh){return name;}
+    let ids=board.Roles();
+    let names=["策划","程序","美术","测试","发布","前端","后端","动画","演出","宣传片","发行","音频"];
+    for i in 0..ids.Len(){if(ids.Get(i as int32)==name){return names.Get(i as int32);}}
+    return name;
+}
+fn DayLabel(date:string)->string{
+    if(date.Len()<10){return "";}
+    return date.Substr(5,5).Replace("-","/");
+}
+pub class Panel {
+    root:string;source:string;data:board.ProductionBoard;files:browser.View;
+    rows:List<int32>;selected:int32;offset:int32;page:int32;filter:string;
+    editing:bool;field:string;replace:bool;draft:json;prompt:string;error:string;message:string;
+    selectedFile:string;slot:string;path:string;image:gui.Texture;pinned:bool;left:bool;large:bool;
+    pub fn Close(){
+        gui.release_texture(self.image);self.image=gui.blank();self.files.Shutdown();self.path="";self.pinned=false;
+    }
+    pub fn Value(key:string)->string{return Text(self.draft,key);}
+    pub fn Preview(kind:string){
+        self.slot=kind;
+        var path=self.Value(kind);
+        if(kind=="selection"){path=self.selectedFile;}
+        if(!Artwork(path)){path="";}
+        if(self.path==path){return;}
+        gui.release_texture(self.image);self.image=gui.blank();self.path=path;self.pinned=false;
+        if(path!=""){
+            let pic=browser.LoadPicture(self.files,path,1536,"RGB");
+            self.image=pic.tex;
+        }
+    }
+    fn Select(index:int32){
+        self.selected=index;self.draft=Json.Object();self.prompt="";self.field="";self.editing=false;
+        if(index>=0 && index<self.data.tasks.Len()){
+            let task=self.data.tasks.Get(index);
+            Put(self.draft,"id",task.id);Put(self.draft,"title",task.title);Put(self.draft,"owner",task.owner);
+            Put(self.draft,"start",task.start);Put(self.draft,"end",task.end);Put(self.draft,"depends",task.depends);
+            Put(self.draft,"role",task.role);Put(self.draft,"status",task.status);Put(self.draft,"asset",task.asset);
+            for key in ["sketch","effect","final","notes","deliverable","progress"]{
+                Put(self.draft,key,Detail(self.data,task.id,key));
+            }
+        }
+        for key in ["sketch","effect","final","asset"]{
+            if(Artwork(self.Value(key))){self.Preview(key);return;}
+        }
+        self.Preview("selection");
+    }
+    fn Filter(mode:string,keep:string){
+        self.filter=mode;self.offset=0;self.rows.Clear();
+        var at:int32= -1;
+        for i in 0..self.data.tasks.Len(){
+            let t=self.data.tasks.Get(i as int32);
+            if(mode=="art" && !Artwork(t.asset) && !Artwork(Detail(self.data,t.id,"sketch")) &&
+                !Artwork(Detail(self.data,t.id,"effect")) && !Artwork(Detail(self.data,t.id,"final"))){continue;}
+            if(mode=="open" && t.status=="done"){continue;}
+            if(mode=="blocked" && !board.Blocked(self.data,t) && !board.Conflict(self.data,t)){continue;}
+            if(keep==t.id){at=i as int32;self.offset=self.rows.Len()/self.page*self.page;}
+            self.rows.Push(i as int32);
+        }
+        if(at<0 && self.rows.Len()>0){at=self.rows.Get(0);}
+        self.Select(at);
+    }
+    pub fn Open(root:string,selectedFile:string){
+        self.selectedFile="";
+        if(Artwork(selectedFile)){self.selectedFile=selectedFile;}
+        if(self.editing && self.root==root){return;}
+        if(self.root!=root){self.root=root;self.files.root=root;}
+        // Re-read replaced artwork even when the ledger still points at the
+        // same filename. GPU textures never become the source of truth.
+        gui.release_texture(self.image);self.image=gui.blank();self.path="";self.pinned=false;
+        let snapshot=storage.ReadBoard(root);
+        self.source=snapshot.text;self.data=board.Parse(self.source);self.error=snapshot.error;self.message="";
+        if(!self.data.ok){self.error=self.data.error;}
+        self.Filter("all",self.Value("id"));
+        if(self.selectedFile!=""){self.Preview("selection");}
+    }
+    fn Modify(add:bool){
+        if(add){
+            let date=self.Value("end");
+            self.draft=Json.Object();
+            Put(self.draft,"id",board.NextId(self.data));Put(self.draft,"role","design");
+            Put(self.draft,"status","todo");Put(self.draft,"start",date);Put(self.draft,"end",date);
+            if(self.selectedFile!=""){Put(self.draft,"sketch",self.selectedFile);}
+        }
+        self.editing=true;self.field="title";self.replace=true;self.message="";self.prompt="";
+    }
+    fn Commit(remove:bool){
+        let candidate=board.Parse(self.source);
+        let id=self.Value("id");
+        if(remove){
+            if(!board.Remove(candidate,id)){self.error=candidate.error;return;}
+        }else{
+            let change=Json.Object();Put(change,"op","put");
+            for key in ["id","title","role","status","owner","start","end","asset","depends"]{
+                Put(change,key,self.Value(key));
+            }
+            if(!board.ApplyJson(candidate,change)){self.error=candidate.error;return;}
+            for key in ["sketch","effect","final","notes","deliverable","progress"]{
+                let value=self.Value(key);
+                if(Detail(candidate,id,key)==value){continue;}
+                let op=Json.Object();Put(op,"op","detail");Put(op,"key",key);Put(op,"id",id);Put(op,"value",value);
+                if(!board.ApplyJson(candidate,op)){self.error=candidate.error;return;}
+            }
+        }
+        let saved=storage.SaveBoard(self.root,self.source,board.Encode(candidate));
+        if(!saved.ok){self.error=saved.error;return;}
+        self.source=saved.text;self.data=candidate;self.error="";self.message="saved";
+        self.Filter("all",id);
+    }
+    fn Type(v:gui.Ui){
+        if(v.key==13 || v.key==27){self.field="";return;}
+        if(v.ctrl && v.key==65){self.replace=true;return;}
+        var value=self.Value(self.field);
+        var more="";
+        if(v.key==258){more=v.text;}
+        else if(v.ctrl && v.key==86){more=gui.paste().Trim();}
+        else if(v.key!=8){return;}
+        if(self.replace){value="";self.replace=false;}
+        if(v.key==8 && value.Len()>0){value=value.Substr(0,value.Len()-1);}
+        if(more.Contains("\t") || more.Contains("\n") || more.Contains("\r") || value.Len()+more.Len()>2048){return;}
+        Put(self.draft,self.field,value+more);
+    }
+    pub fn Input(v:gui.Ui)->bool{
+        if(v.key!=513){
+            if(self.editing && self.field!=""){self.Type(v);}
+            else if(v.wheel!=0 && !self.editing){
+                self.offset=Math.Imax(0,Math.Imin(self.rows.Len()-self.page,self.offset-v.wheel)) as int32;
+            }
+            return false;
+        }
+        self.field="";self.message="";
+        let t=v.target;
+        if(t!="pm:save" && t!="pm:delete"){self.prompt="";}
+        if(t=="pm:reload"){self.Open(self.root,"");return false;}
+        if(t=="pm:cancel"){self.error="";self.Select(self.selected);return false;}
+        if(t=="pm:save" || t=="pm:delete"){
+            if(self.prompt!=t){self.prompt=t;return false;}
+            self.prompt="";self.Commit(t=="pm:delete");return false;
+        }
+        if(self.editing){
+            self.error="";
+            if(t.StartsWith("pm:field:")){
+                self.field=t.Substr(9,t.Len()-9);self.replace=true;
+            }
+            if(t=="pm:status"){Put(self.draft,"status",Next("todo|doing|review|done",self.Value("status")));}
+            if(t=="pm:role"){Put(self.draft,"role",Next("design|code|art|qa|release|frontend|backend|animation|cinematic|pv|publishing|audio",self.Value("role")));}
+            if(t.StartsWith("pm:use:") && self.selectedFile!=""){Put(self.draft,t.Substr(7,t.Len()-7),self.selectedFile);}
+            return false;
+        }
+        if(t=="pm:add" || t=="pm:edit"){self.Modify(t=="pm:add");}
+        if(t.StartsWith("pm:row:")){self.Select(ParseI32(t.Substr(7,t.Len()-7)));}
+        if(t.StartsWith("pm:filter:")){self.Filter(t.Substr(10,t.Len()-10),"");}
+        if(t.StartsWith("pm:art:")){self.Preview(t.Substr(7,t.Len()-7));}
+        if(t=="pm:back"){self.offset=Math.Imax(0,self.offset-self.page) as int32;}
+        if(t=="pm:next"){self.offset+=self.page;}
+        if(t=="pm:copy" && self.path!=""){gui.copy(self.path);}
+        if(t=="pm:pin" && self.image.width>0){self.pinned=true;return true;}
+        return false;
+    }
+    pub fn PinInput(v:gui.Ui)->bool{
+        if(!self.pinned || v.key!=513 || !v.target.StartsWith("ref:")){return false;}
+        if(v.target=="ref:close"){self.pinned=false;}
+        if(v.target=="ref:side"){self.left= !self.left;}
+        if(v.target=="ref:zoom"){self.large= !self.large;}
+        return true;
+    }
+    pub fn Resize(height:int64){
+        self.page=Math.Imax(1,(height-176)/54) as int32;
+        if(self.offset>=self.rows.Len()){self.offset=0;}
+    }
+}
+pub fn New()->Panel{
+    return new Panel{root:"",source:"",data:board.Parse(""),files:browser.View(),rows:List.New(),selected: -1,
+        offset:0,page:10,filter:"all",editing:false,field:"",replace:false,draft:Json.Object(),prompt:"",error:"",
+        message:"",selectedFile:"",slot:"",path:"",image:gui.blank(),pinned:false,left:false,large:false};
+}
+
+fn Art(p:Panel,v:gui.Ui,x:int64,y:int64,w:int64,h:int64){
+    let img=p.image;
+    if(img.width<=0 || img.height<=0 || w<1 || h<1){return;}
+    let tw=Math.Imin(w,h*img.width/img.height);
+    let th=Math.Imin(h,w*img.height/img.width);
+    gui.regions_begin(v,img,false);
+    gui.region(v,img,0,0,img.width,img.height,x+(w-tw)/2,y+(h-th)/2,tw,th);
+    gui.regions_end(v);
+}
+pub fn Pinned(p:Panel,v:gui.Ui,zh:bool){
+    if(!p.pinned || p.image.width<=0){return;}
+    var w:int64=254;if(p.large){w=418;}
+    let h=Math.Imin(v.height-148,Math.Imax(140,w*p.image.height/p.image.width));
+    var x=v.width-w-22;if(p.left){x=16;}
+    chrome.Fill(v,x-4,70,w+8,h+54,8,ui.EDGE,ui.BG,false);
+    gui.hit(v,"ref:card",x-4,70,w+8,h+54);
+    gui.label(v,x+6,81,w-134,lang.Pick(zh,"设计参考","Reference"),ui.SKY,ui.EDGE);
+    ui.Button(v,x+w-124,76,38,"ref:side","↔",ui.RAIL,ui.EDGE,true);
+    var plus="+";if(p.large){plus="−";}
+    ui.Button(v,x+w-82,76,38,"ref:zoom",plus,ui.RAIL,ui.EDGE,true);
+    ui.Button(v,x+w-40,76,38,"ref:close","×",ui.RAIL,ui.EDGE,true);
+    gui.box(v,x,116,w,h,ui.BG);
+    Art(p,v,x,116,w,h);
+}
+fn EditField(p:Panel,v:gui.Ui,x:int64,y:int64,w:int64,key:string,name:string){
+    gui.label(v,x,y,w,name,ui.DIM,ui.SURFACE);
+    var fill=ui.BG;var text=p.Value(key);
+    if(p.field==key){fill=ui.ACTIVE;text+="│";}
+    chrome.Fill(v,x,y+24,w,32,5,fill,ui.SURFACE,false);
+    gui.label(v,x+8,y+28,w-14,text,ui.FG,fill);
+    gui.hit(v,"pm:field:"+key,x,y+24,w,32);
+}
+fn Form(p:Panel,v:gui.Ui,zh:bool,w:int64,h:int64){
+    let mid=w/2;let col=mid-58;
+    chrome.Fill(v,22,86,w-44,h-168,10,ui.SURFACE,ui.BG,false);
+    let x:int64=42;let right=mid+16;
+    let d=Math.Imin(74,(h-212)/7);
+    var y:int64=100;
+    EditField(p,v,x,y,col,"title",lang.Pick(zh,"功能 / 任务","Feature / task")+"    ·    "+p.Value("id"));
+    EditField(p,v,right,y,col,"asset",lang.Pick(zh,"关联资源","Linked asset"));
+    y+=d;
+    EditField(p,v,x,y,col,"owner",lang.Pick(zh,"负责人","Owner"));
+    EditField(p,v,right,y,col-118,"sketch",lang.Pick(zh,"初稿","Sketch"));
+    ui.Button(v,right+col-110,y+24,110,"pm:use:sketch",lang.Pick(zh,"用选中图","Use selected"),ui.ACTIVE,ui.SURFACE,p.selectedFile!="");
+    y+=d;
+    let half=(col-12)/2;
+    EditField(p,v,x,y,half,"start",lang.Pick(zh,"开始   YYYY-MM-DD","Start   YYYY-MM-DD"));
+    EditField(p,v,x+half+12,y,half,"end",lang.Pick(zh,"结束   YYYY-MM-DD","End   YYYY-MM-DD"));
+    EditField(p,v,right,y,col-118,"effect",lang.Pick(zh,"效果图","Mockup"));
+    ui.Button(v,right+col-110,y+24,110,"pm:use:effect",lang.Pick(zh,"用选中图","Use selected"),ui.ACTIVE,ui.SURFACE,p.selectedFile!="");
+    y+=d;
+    gui.label(v,x,y,col,lang.Pick(zh,"岗位与状态   ·   点击切换","Role and status   ·   Click to cycle"),ui.DIM,ui.SURFACE);
+    ui.Button(v,x,y+24,half,"pm:role",Role(p.Value("role"),zh)+"    ›",ui.EDGE,ui.SURFACE,true);
+    ui.Button(v,x+half+12,y+24,half,"pm:status",Status(p.Value("status"),zh)+"    ›",ui.ACTIVE,ui.SURFACE,true);
+    EditField(p,v,right,y,col-118,"final",lang.Pick(zh,"终稿","Final"));
+    ui.Button(v,right+col-110,y+24,110,"pm:use:final",lang.Pick(zh,"用选中图","Use selected"),ui.ACTIVE,ui.SURFACE,p.selectedFile!="");
+    y+=d;
+    EditField(p,v,x,y,col,"depends",lang.Pick(zh,"前置任务 ID，用英文逗号分隔","Dependency IDs, comma separated"));
+    EditField(p,v,right,y,col,"deliverable",lang.Pick(zh,"交付标准","Acceptance criteria"));
+    y+=d;
+    EditField(p,v,x,y,col,"progress",lang.Pick(zh,"进度   0–100","Progress   0–100"));
+    EditField(p,v,right,y,col,"notes",lang.Pick(zh,"备注","Notes"));
+    y+=d;
+    var hint=lang.Pick(zh,"可在项目面板选中图片，再回到 PM 关联。","Select a picture in Project, then return to PM to link it.");
+    if(p.selectedFile!=""){hint=p.selectedFile;}
+    gui.label(v,x,y+10,w-84,hint,ui.SKY,ui.SURFACE);
+    var save=lang.Pick(zh,"保存排期","Save task");
+    if(p.prompt=="pm:save"){save=lang.Pick(zh,"确认写入","Confirm save");}
+    ui.Button(v,w-284,23,108,"pm:cancel",lang.Pick(zh,"取消","Cancel"),ui.EDGE,ui.BG,true);
+    ui.Button(v,w-164,23,140,"pm:save",save,ui.BLUE,ui.BG,true);
+}
+fn Timeline(p:Panel,v:gui.Ui,zh:bool,x:int64,w:int64,h:int64){
+    let last=Math.Imin(p.rows.Len(),p.offset+p.page) as int32;
+    var firstDay:int64=4000000;var lastDay:int64=0;var from="";var until="";
+    for i in p.offset..last{
+        let t=p.data.tasks.Get(p.rows.Get(i as int32));
+        let a=Ordinal(t.start);let b=Ordinal(t.end);
+        if(a<firstDay){from=t.start;firstDay=a;}
+        if(b>lastDay){until=t.end;lastDay=b;}
+    }
+    var left=x;
+    for key in ["all","open","art","blocked"]{
+        var name=lang.Pick(zh,"全部","All");
+        if(key=="open"){name=lang.Pick(zh,"未完成","Open");}
+        if(key=="art"){name=lang.Pick(zh,"美术参考","Artwork");}
+        if(key=="blocked"){name=lang.Pick(zh,"阻塞 / 冲突","At risk");}
+        var bg=ui.RAIL;if(key==p.filter){bg=ui.ACTIVE;}
+        ui.Button(v,left,83,102,"pm:filter:"+key,name,bg,ui.BG,true);left+=109;
+    }
+    if(p.rows.Len()==0){
+        gui.label(v,x+8,160,w-12,lang.Pick(zh,"没有匹配的任务。可新建任务或切换筛选。","No matches. Create a task or switch filters."),ui.DIM,ui.BG);return;
+    }
+    gui.label(v,x+6,128,264,lang.Pick(zh,"任务 / 负责人","Task / owner"),ui.DIM,ui.BG);
+    let bars=x+w-266;
+    gui.label(v,bars,128,266,from+"     →     "+until,ui.DIM,ui.BG);
+    let days=lastDay-firstDay+1;
+    for i in p.offset..last{
+        let at=p.rows.Get(i as int32);let t=p.data.tasks.Get(at);
+        let y=158+(i-p.offset)*54;
+        var bg=ui.RAIL;
+        if(chrome.Over(v,x,y,w,50)){bg=ui.SURFACE;}
+        if(at==p.selected){bg=ui.ACTIVE;}
+        chrome.Fill(v,x,y,w,50,7,bg,ui.BG,false);
+        let warning=board.Blocked(p.data,t) || board.Conflict(p.data,t);
+        var color=Color(t.status);
+        if(warning){color=ui.GOLD;}
+        chrome.Fill(v,x+8,y+12,5,26,2,color,bg,false);
+        gui.label(v,x+22,y+1,bars-x-34,t.title,ui.FG,bg);
+        var meta=Role(t.role,zh);
+        if(t.owner!=""){meta+="   "+t.owner;}
+        meta+="    ·    "+Status(t.status,zh);
+        if(board.Blocked(p.data,t)){meta+=lang.Pick(zh,"    前置未完成","    Blocked");}
+        if(board.Conflict(p.data,t)){meta+=lang.Pick(zh,"    排期冲突","    Conflict");}
+        gui.label(v,x+22,y+23,bars-x-36,meta,color,bg);
+        let a=(Ordinal(t.start)-firstDay)*246/days;
+        let b=(Ordinal(t.end)-firstDay+1)*246/days;
+        gui.label(v,bars,y+2,248,DayLabel(t.start)+" – "+DayLabel(t.end),ui.DIM,bg);
+        chrome.Fill(v,bars,y+31,246,8,4,ui.EDGE,bg,false);
+        var ink=ui.SKY;if(t.role=="art" || t.role=="animation"){ink=0xcbadff;}
+        if(t.role=="qa" || t.status=="done"){ink=ui.GREEN;}
+        chrome.Fill(v,bars+a,y+31,Math.Imax(3,b-a),8,4,ink,ui.EDGE,false);
+        gui.hit(v,"pm:row:"+ToString(at),x,y,w,50);
+    }
+    ui.Button(v,x+w-164,83,76,"pm:back","  ←",ui.EDGE,ui.BG,p.offset>0);
+    ui.Button(v,x+w-80,83,76,"pm:next","  →",ui.EDGE,ui.BG,last<p.rows.Len());
+}
+fn DetailPane(p:Panel,v:gui.Ui,zh:bool,x:int64,w:int64,h:int64){
+    let inner=w-32;let y:int64=83;
+    chrome.Fill(v,x,y,w,h-159,11,ui.SURFACE,ui.BG,false);
+    var title=p.Value("title");
+    if(title==""){title=lang.Pick(zh,"设计参考","Design reference");}
+    gui.label(v,x+16,y+12,inner,title,ui.FG,ui.SURFACE);
+    var left=x+16;
+    let step=inner/5;
+    for key in ["sketch","effect","final","asset","selection"]{
+        var label=lang.Pick(zh,"初稿","Draft");
+        if(key=="effect"){label=lang.Pick(zh,"效果","Mock");}
+        if(key=="final"){label=lang.Pick(zh,"终稿","Final");}
+        if(key=="asset"){label=lang.Pick(zh,"资源","Asset");}
+        if(key=="selection"){label=lang.Pick(zh,"选图","Project");}
+        var path=p.Value(key);if(key=="selection"){path=p.selectedFile;}
+        var fill=ui.EDGE;if(p.slot==key && path!=""){fill=ui.BLUE;}
+        ui.Button(v,left,y+46,step-4,"pm:art:"+key,label,fill,ui.SURFACE,Artwork(path));left+=step;
+    }
+    let artH=h-430;
+    gui.box(v,x+16,y+90,inner,artH,ui.BG);
+    if(p.image.width>0){Art(p,v,x+16,y+90,inner,artH);}
+    else{
+        var hint=lang.Pick(zh,"从 Project 选图，或编辑任务添加参考。","Choose a picture in Project or edit the task.");
+        if(p.path!=""){hint=lang.Pick(zh,"图像不可用，请检查路径与格式。","Image unavailable. Check path and format.");}
+        gui.label(v,x+26,y+76+artH/2,inner-20,hint,ui.DIM,ui.BG);
+    }
+    var path=p.path;if(path==""){path=p.Value("asset");}
+    gui.label(v,x+16,h-249,inner,path,ui.SKY,ui.SURFACE);
+    gui.label(v,x+16,h-220,inner,p.Value("id")+"    "+p.Value("start")+"    "+p.Value("end"),ui.DIM,ui.SURFACE);
+    var brief=p.Value("deliverable");if(brief==""){brief=p.Value("notes");}
+    gui.label(v,x+16,h-190,inner,brief,ui.FG,ui.SURFACE);
+    gui.label(v,x+16,h-164,inner,p.Value("notes"),ui.DIM,ui.SURFACE);
+    ui.Button(v,x+16,h-125,136,"pm:copy",lang.Pick(zh,"复制路径","Copy path"),ui.EDGE,ui.SURFACE,p.path!="");
+    ui.Button(v,x+162,h-125,w-178,"pm:pin",lang.Pick(zh,"固定到工作区","Pin to workspace"),ui.BLUE,ui.SURFACE,p.image.width>0);
+}
+pub fn Draw(p:Panel,v:gui.Ui,zh:bool){
+    let w=ui.Width(v);let h=ui.Height(v);
+    gui.box(v,0,0,w,h,ui.BG);
+    p.Resize(h-62);
+    chrome.Fill(v,22,20,48,36,7,0x286c65,ui.BG,false);
+    gui.label(v,30,26,34,"PM",ui.FG,0x286c65);
+    var title=lang.Pick(zh,"制作排期","Production")+"    /    "+ToString(p.rows.Len())+"     ·     PM/production.tsv";
+    if(p.editing){title=lang.Pick(zh,"任务与美术交付","Task and artwork");}
+    gui.label(v,84,26,w-580,title,ui.FG,ui.BG);
+    gui.box(v,22,69,w-44,1,ui.EDGE);
+    if(p.editing){Form(p,v,zh,w,h);}
+    else{
+        ui.Button(v,w-474,23,98,"pm:reload",lang.Pick(zh,"重载","Reload"),ui.EDGE,ui.BG,true);
+        ui.Button(v,w-366,23,98,"pm:edit",lang.Pick(zh,"编辑","Edit"),ui.EDGE,ui.BG,p.selected>=0);
+        var remove=lang.Pick(zh,"删除","Delete");
+        if(p.prompt=="pm:delete"){remove=lang.Pick(zh,"确认删除","Confirm");}
+        ui.Button(v,w-258,23,100,"pm:delete",remove,0x58323e,ui.BG,p.selected>=0);
+        ui.Button(v,w-148,23,126,"pm:add",lang.Pick(zh,"＋ 新任务","＋ New task"),ui.BLUE,ui.BG,p.data.ok && p.error=="");
+        let detail=Math.Imin(438,w*38/100);
+        Timeline(p,v,zh,22,w-detail-62,h);
+        DetailPane(p,v,zh,w-detail-22,detail,h);
+    }
+    var hint=lang.Pick(zh,"PM 与 assets 下以 _ 开头的资源仅供编辑器使用，不计入包体。","PM and underscore-prefixed assets are editor-only and excluded from build sizes.");
+    var color=ui.DIM;
+    if(p.prompt=="pm:save"){hint=lang.Pick(zh,"确认将排期写入当前可信项目的 PM/production.tsv","Confirm writing PM/production.tsv in this trusted project.");color=ui.GOLD;}
+    if(p.message=="saved"){hint=lang.Pick(zh,"排期已保存","Saved");color=ui.GREEN;}
+    if(p.error!=""){hint=p.error;color=ui.RED;}
+    gui.label(v,24,h-51,w-48,hint,color,ui.BG);
+}

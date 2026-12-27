@@ -7,29 +7,30 @@ $ErrorActionPreference='Stop'
 $PSNativeCommandUseErrorActionPreference=$true
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/wang.ps1"
-$compiler=Get-Wang
+. "$PSScriptRoot/../editor/tools/resolve-compiler.ps1"
+$compiler=Resolve-EditorCompiler
 $repo=(Resolve-Path -LiteralPath $WangRepo).Path
 $pin=Get-BeEmbedSource $repo $compiler
 $dest=(Resolve-Path -LiteralPath $Stage).Path
 $adapter="$PSScriptRoot/../minigame/display"
-$patch="$adapter/wang-$($pin.Version).patch"
-if (!(Test-Path -LiteralPath $patch -PathType Leaf)) { throw "Unreviewed Wang display runtime $($pin.Version)" }
-& $compiler check $Source --ownership | Out-Host
-& $compiler build-lib $Source -o "$dest/player.wanglib" --target server --strip-editor | Out-Host
+$patch="$adapter/wang-$($pin.version).patch"
+if (!(Test-Path -LiteralPath $patch -PathType Leaf)) { throw "Unreviewed Wang display runtime $($pin.version)" }
+Invoke-BeProcess $compiler @('check',$Source,'--ownership') 120 -SlotWaitSeconds 30 | Out-Host
+Invoke-BeProcess $compiler @('build-lib',$Source,'-o',"$dest/player.wanglib",'--target','server','--strip-editor') 300 -SlotWaitSeconds 30 | Out-Host
 $info=Get-Content -LiteralPath "$dest/player.pack.json" -Raw | ConvertFrom-Json
-if ($info.compiler_version -cne $pin.Version -or !$info.execution.wbc_complete -or
+if ($info.compiler_version -cne $pin.version -or !$info.execution.wbc_complete -or
     $info.stats.aot_only -or $info.stats.skipped -or $info.static_paths.Count) { throw 'Incomplete or incompatible Wang display image' }
 [IO.File]::Move("$dest/player.wanglib","$dest/player.bin")
 # Cache the compiled VM only. Rebuild the game image from project sources every time.
 $rust=(& rustc -Vv | Out-String)
-$key="$($pin.Commit)/$rust/$((Get-FileHash $patch).Hash)/$((Get-FileHash "$adapter/session.rs").Hash)"
+$key="$($pin.commit)/$rust/$((Get-FileHash $patch).Hash)/$((Get-FileHash "$adapter/session.rs").Hash)"
 $id=[Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($key)))
 $cache=[IO.Directory]::CreateDirectory("$PSScriptRoot/../build/wechat-runtime/$id").FullName
 if (![IO.File]::Exists("$cache/game.wasm")) {
     $temp=[IO.Directory]::CreateTempSubdirectory('be-wx-vm-')
     Push-Location $temp.FullName
     try {
-        & git --no-replace-objects -C $repo archive --format=tar --output="$($temp.FullName)/source.tar" $pin.Commit Cargo.toml Cargo.lock crates
+        & git --no-replace-objects -C $repo archive --format=tar --output="$($temp.FullName)/source.tar" $pin.commit Cargo.toml Cargo.lock crates
         & tar -xf source.tar
         & git apply --check $patch
         & git apply $patch

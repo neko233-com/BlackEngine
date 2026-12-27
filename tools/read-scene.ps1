@@ -152,61 +152,7 @@ function Check-SceneKeys([Text.Json.JsonElement]$value) {
         foreach ($element in $value.EnumerateArray()) { Check-SceneKeys $element }
     }
 }
-$script:sceneGuidBase = $null
-$script:sceneGuidMap = $null
-function Resolve-SceneGuidAsset([string]$Base, [string]$Guid) {
-    if ($null -eq $script:sceneGuidMap -or $script:sceneGuidBase -cne $Base) {
-        $map = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
-        $stack = [Collections.Generic.Stack[string]]::new()
-        $stack.Push($Base)
-        $count = 0
-        $opts = [Text.Json.JsonDocumentOptions]::new()
-        $opts.MaxDepth = 4
-        while ($stack.Count) {
-            $dir = $stack.Pop()
-            foreach ($entry in Get-ChildItem -LiteralPath $dir -Force) {
-                if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'No model links' }
-                $rel = [IO.Path]::GetRelativePath($Base,$entry.FullName).Replace('\','/')
-                if ($rel.Length -gt 4089 -or $entry.Name.Length -gt 255) { throw 'Asset metadata path too long' } # assets/ + relative <= 4096 UTF-16 units
-                if ($entry.PSIsContainer) {
-                    $stack.Push($entry.FullName)
-                    continue
-                }
-                if (!$entry.Name.EndsWith('.meta',[StringComparison]::Ordinal)) { continue }
-                $count++
-                if ($count -gt 65536) { throw 'Too many asset metadata files' }
-                if ($entry.Length -gt 1024) { throw "Invalid asset metadata: $rel" }
-                $body = [IO.File]::ReadAllText($entry.FullName,[Text.UTF8Encoding]::new($false,$true))
-                $metaDoc = $null
-                try {
-                    $metaDoc = [Text.Json.JsonDocument]::Parse($body,$opts)
-                    if ($metaDoc.RootElement.ValueKind -ne [Text.Json.JsonValueKind]::Object) { throw 'Expected object' }
-                    $keys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-                    $fmt = $null; $g = $null
-                    foreach ($p in $metaDoc.RootElement.EnumerateObject()) {
-                        if (!$keys.Add($p.Name)) { throw "Duplicate metadata property: $($p.Name)" }
-                        if ($p.Name -ceq 'format' -and $p.Value.ValueKind -eq [Text.Json.JsonValueKind]::String) { $fmt = $p.Value.GetString() }
-                        elseif ($p.Name -ceq 'guid' -and $p.Value.ValueKind -eq [Text.Json.JsonValueKind]::String) { $g = $p.Value.GetString() }
-                        else { throw "Unexpected metadata property: $($p.Name)" }
-                    }
-                    if ($keys.Count -ne 2 -or $fmt -cne 'be.asset/1' -or $g -isnot [string] -or
-                        $g -cnotmatch '\A[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}\z') { throw 'Invalid metadata format or GUID' }
-                } catch {
-                    throw "Invalid asset metadata \${rel}: $($_.Exception.Message)"
-                } finally { if ($metaDoc) { $metaDoc.Dispose() } }
-                if ($map.ContainsKey($g)) { throw "Duplicate asset GUID \${g}: $($map[$g]) and $rel" }
-                $owner = $rel.Substring(0,$rel.Length-5)
-                if (!$owner) { throw "Invalid asset metadata: $rel" }
-                $map.Add($g,$owner)
-            }
-        }
-        $script:sceneGuidBase = $Base
-        $script:sceneGuidMap = $map
-    }
-    if (!$script:sceneGuidMap.ContainsKey($Guid)) { throw "Unknown asset GUID: $Guid" }
-    return $script:sceneGuidMap[$Guid]
-}
-
+. "$PSScriptRoot/asset-guid-map.ps1"
 $file = Get-Item -LiteralPath $Scene
 if ($file.PSIsContainer -or $file.Length -gt 8388608) { throw 'Expected a scene up to 8 MiB' }
 $text = [IO.File]::ReadAllText($file.FullName,[Text.UTF8Encoding]::new($false,$true))
@@ -278,7 +224,7 @@ foreach ($node in $doc.nodes) {
     if ($node.mesh.StartsWith('guid:', [StringComparison]::Ordinal)) {
         if ($node.mesh -cnotmatch '\Aguid:([0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15})\z') { throw "Invalid GUID source for node $($node.id)" }
         $guidName = $Matches[1]
-        $resolved = Resolve-SceneGuidAsset $file.DirectoryName $guidName
+        $resolved = Resolve-GuidAsset $file.DirectoryName $guidName
         $mmdSource=$resolved -imatch '\.pm[dx]\z'
         if (!$mmdSource -and $resolved -cnotmatch '\.glb\z') { throw 'Invalid model path' }
         $node.mesh = $resolved

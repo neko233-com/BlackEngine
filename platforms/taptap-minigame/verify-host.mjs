@@ -81,7 +81,8 @@ let evidence = {
 if (scenario.render !== 'none') {
   assert(config.backend === 'auto' || config.backend === scenario.backend,
     'Simulated host cannot render requested backend: ' + config.backend);
-  const host = platform({load, wx: false, binary: true});
+  // A typed view retains its byte range across the simulated VM boundary.
+  const host = platform({load, wx: false, binary: true, binaryView: true});
   const logs = [];
   const context = vm.createContext({
     tap: null, GameGlobal: {}, ...host.clock,
@@ -111,14 +112,37 @@ if (scenario.render !== 'none') {
   };
   let metalDraws = 0;
   if (scenario.render === 'metal') {
+    let atlas, sampler;
     api.createCanvas = () => ({getContext(name) { assert.notEqual(name, 'webgpu', 'Metal host must not request WebGPU'); return null; }});
     api.createMetalContext = () => ({
       createLibrary: code => ({code}),
       createRenderPipeline: (library, vs, fs) => ({library, vs, fs}),
+      createTexture({width, height, pixels}) {
+        assert.equal(width, 512);
+        assert.equal(height, 512);
+        assert.equal(pixels.byteLength, width * height * 4);
+        assert.equal(sha(pixels), sha(load('assets/sprites.bin')));
+        atlas = {width, height};
+        return atlas;
+      },
+      createSampler(desc) {
+        assert.equal(desc.minFilter, 'linear');
+        assert.equal(desc.magFilter, 'linear');
+        sampler = desc;
+        return sampler;
+      },
       createBuffer: size => ({size, write() {}}),
       beginRenderPass(canvas, clear) {
-        metalDraws++;
-        return {setPipeline() {}, setVertexBuffer() {}, setSpriteBuffer() {}, drawPrimitives() {}, endEncoding() {}};
+        let textureBound = false, samplerBound = false;
+        return {
+          setPipeline() {}, setVertexBuffer() {}, setSpriteBuffer() {}, endEncoding() {},
+          setFragmentTexture(texture, slot) { textureBound = texture === atlas && slot === 0; },
+          setFragmentSamplerState(state, slot) { samplerBound = state === sampler && slot === 0; },
+          drawPrimitives() {
+            assert(atlas && sampler && textureBound && samplerBound);
+            metalDraws++;
+          }
+        };
       },
       commit() {}, destroy() {}
     });

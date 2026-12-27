@@ -1,0 +1,94 @@
+import "../src/runtime/PresentationFeed.wang" as feed;
+import "../src/runtime/LivePresentation.wang" as live;
+@Version("1")
+
+let APP:string="com.example.station";
+let CHANNEL:string="main";
+let SIGNATURE:string="AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA==";
+
+class Verifier implements feed.SignatureVerifier {
+    expected:string;
+    calls:int64;
+
+    fn Verify(message:string,signatureBase64:string)->bool{
+        self.calls+=1;
+        return message==self.expected && signatureBase64==SIGNATURE;
+    }
+}
+
+class Receipt implements live.CommitReceipt {
+    allow:bool;
+    accepted:int64;
+    calls:int64;
+
+    fn Persist(revision:int64)->string{
+        self.calls+=1;
+        if(!self.allow){return "cannot persist receipt";}
+        self.accepted=revision;
+        return "";
+    }
+}
+
+fn Timeline()->bytes{
+    return r#"{"format":"be.cinematic/1","name":"站台","scene":"scene.film-scene.json","durationMs":20,"aspect":1.0,"shots":[{"id":"wide","startMs":0,"endMs":20,"blendMs":0,"keys":[{"atMs":0,"eye":[0,1,5],"target":[0,0,0],"focal":35,"focus":5,"aperture":0,"ev":0}]}],"captions":[],"fades":[]}"#.AsBytes();
+}
+
+fn Director()->bytes{
+    return r#"{"format":"be.director/1","entry":"intro","beats":[{"id":"intro","startMs":0,"endMs":20,"wait":false,"transitions":[],"cues":[{"atMs":0,"id":"enter","kind":"camera"}]}]}"#.AsBytes();
+}
+
+fn Post()->bytes{
+    return r#"{"format":"be.post/1","enabled":true,"brightness":12,"contrast":300,"saturation":208,"vignette_strength":112,"vignette_radius":120,"bloom_threshold":164,"bloom_strength":96,"tonemap":true}"#.AsBytes();
+}
+
+fn Entry(data:bytes)->string{return ToString(data.Len())+":"+Crypto.Sha256Hex(Crypto.HexEncode(data));}
+
+fn Body(revision:int64,timeline:bytes,director:bytes,post:bytes)->string{
+    return "BEPRES1:"+CHANNEL+":"+ToString(revision)+":"+Entry(timeline)+":"+Entry(director)+":"+Entry(post);
+}
+
+@Test
+fn VerifyProjectAndChannelBeforeReadingAssets(){
+    let timeline=Timeline();let director=Director();let post=Post();
+    let body=Body(8,timeline,director,post);let head=body+":"+SIGNATURE;
+    let proof=new Verifier{expected:"BEP1:"+APP+":"+body,calls:0};
+    Assert(feed.Authenticate(head,APP,"other",proof).error!="");
+    Assert(feed.Authenticate(head.Replace("main:8:","main:08:"),APP,CHANNEL,proof).error!="");
+    AssertEq(proof.calls,0);
+    Assert(feed.Authenticate(head,"com.other.station",CHANNEL,proof).error!="");
+    AssertEq(proof.calls,1);
+    let header=feed.Authenticate(head,APP,CHANNEL,proof);
+    AssertEq(header.error,"");
+    AssertEq(header.timeline.size,timeline.Len() as int64);
+    AssertEq(header.timeline.Leaf(),Crypto.Sha256Hex(Crypto.HexEncode(timeline))+".bepres");
+    AssertEq(feed.CheckFiles(header,timeline,director,post),"");
+    Assert(feed.CheckFiles(header,timeline,director,post.AsString().Replace("300","301").AsBytes())!="");
+}
+
+@Test
+fn CommitRequiresDurableReceiptAndOfflineRestoreIsSeparate(){
+    let timeline=Timeline();let director=Director();let post=Post();
+    let body=Body(9,timeline,director,post);let head=body+":"+SIGNATURE;
+    let proof=new Verifier{expected:"BEP1:"+APP+":"+body,calls:0};
+    let receipt=new Receipt{allow:false,accepted:8,calls:0};
+    let player=feed.Create();
+    Assert(player.PrepareOffer(head,APP,CHANNEL,proof,timeline,director,post,9)!="");
+    AssertEq(player.PrepareOffer(head,APP,CHANNEL,proof,timeline,director,post,8),"");
+    Assert(player.Restore(9)!="");
+    Assert(player.Commit(9,receipt)!="");
+    AssertEq(receipt.accepted,8);
+    AssertEq(player.runtime.generations.Get(player.runtime.activeSlot).revision,0);
+    receipt.allow=true;
+    AssertEq(player.PrepareOffer(head,APP,CHANNEL,proof,timeline,director,post,8),"");
+    AssertEq(player.Commit(9,receipt),"");
+    AssertEq(receipt.calls,2);
+    AssertEq(receipt.accepted,9);
+    AssertEq(player.runtime.generations.Get(player.runtime.activeSlot).movie.session.cues.Get(0).id,"enter");
+    let restarted=feed.Create();
+    Assert(restarted.PrepareRestore(head,APP,CHANNEL,proof,timeline,director,post,8)!="");
+    AssertEq(restarted.PrepareRestore(head,APP,CHANNEL,proof,timeline,director,post,9),"");
+    Assert(restarted.Commit(9,receipt)!="");
+    AssertEq(restarted.Restore(9),"");
+    AssertEq(restarted.runtime.generations.Get(restarted.runtime.activeSlot).revision,9);
+    AssertEq(receipt.calls,2);
+}

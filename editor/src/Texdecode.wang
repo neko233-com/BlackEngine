@@ -2,6 +2,7 @@
 // outside a gui geometry batch. No shell association or project code.
 import gui;
 import os;
+import binary;
 import "../../src/core/PngDecode.wang" as png;
 import "../../src/core/RasterDecode.wang" as raster;
 import "Host.wang" as host;
@@ -344,14 +345,13 @@ fn CopyPixels(out:Decoded,f:Frame,image:png.Image,limit:int64)->bool{
     }
     return true;
 }
-pub fn Load(path:string,limit:int64,channel:string)->Decoded{
-    let out=new Decoded{tex:gui.blank(),width:0,height:0};
-    if(!Supports(path) || limit<1 || limit>2048 ||
-       (channel!="RGB" && channel!="R" && channel!="G" && channel!="B" && channel!="A")){return out;}
+// Only CPU codecs are called here. The preview worker never owns a GL
+// context. The owner thread consumes at most one 128x128 result per tick.
+fn DecodeFrame(path:string,limit:int64,out:Decoded,f:Frame)->bool{
+    if(!Supports(path) || limit<1 || limit>2048){return false;}
     let name=path.ToLower();
     let b=host.BoundedSnapshot(path,Budget(name),true,8);
-    if(Ptr.IsNull(b.data)){return out;}
-    let f=new Frame{w:0,h:0,pixels:Ptr.Null()};
+    if(Ptr.IsNull(b.data)){return false;}
     var ok=false;
     if(name.EndsWith(".texture.json")){ok=Palette(out,f,b,limit);}
     else if(name.EndsWith(".betex")){ok=Betex(out,f,b,limit);}
@@ -363,6 +363,37 @@ pub fn Load(path:string,limit:int64,channel:string)->Decoded{
     else if(name.EndsWith(".ico")){ok=Icon(out,f,b,limit);}
     else if(Admitted(name,b.data,b.size)){ok=Bitmap(out,f,b.data,b.size,limit);}
     Ptr.Free(b.data);
+    return ok;
+}
+pub fn ThumbnailWorker(path:string,reply:Channel<string>){
+    if(!host.IsWindows() && !host.PhysicalPath(path,"file")){reply.Send("");return;}
+    let out=new Decoded{tex:gui.blank(),width:0,height:0};
+    let f=new Frame{w:0,h:0,pixels:Ptr.Null()};
+    var result="";
+    if(DecodeFrame(path,128,out,f) && f.w>0 && f.h>0 && f.w<=128 && f.h<=128){
+        let raw=Bytes.New((2+4*f.w*f.h) as int32);
+        raw[0]=f.w as int32;raw[1]=f.h as int32;
+        for i in 0..(raw.Len()-2){raw[i+2]=Ptr.LoadU8(Ptr.Add(f.pixels,i)) as int32;}
+        result=Crypto.HexEncode(raw);
+    }
+    if(!Ptr.IsNull(f.pixels)){Ptr.Free(f.pixels);}
+    reply.Send(result);
+}
+pub fn UploadThumbnail(raw:bytes)->gui.Texture{
+    let out=new Decoded{tex:gui.blank(),width:0,height:0};
+    if(raw.Len()<6 || raw.Len()>65538){return out.tex;}
+    let w=raw[0] as int64;let h=raw[1] as int64;
+    if(w<1 || w>128 || h<1 || h>128 || raw.Len()!=2+w*h*4){return out.tex;}
+    let f=new Frame{w:w,h:h,pixels:Ptr.Alloc(w*h*4)};
+    if(Ptr.IsNull(f.pixels)){return out.tex;}
+    for i in 0..(w*h) as int32{Ptr.StoreI32(Ptr.Add(f.pixels,i*4),binary.read_le(raw,2+4*i,4));}
+    out.Upload(f,"RGB");Ptr.Free(f.pixels);return out.tex;
+}
+pub fn Load(path:string,limit:int64,channel:string)->Decoded{
+    let out=new Decoded{tex:gui.blank(),width:0,height:0};
+    if(channel!="RGB" && channel!="R" && channel!="G" && channel!="B" && channel!="A"){return out;}
+    let f=new Frame{w:0,h:0,pixels:Ptr.Null()};
+    let ok=DecodeFrame(path,limit,out,f);
     if(ok){out.Upload(f,channel);}
     if(!Ptr.IsNull(f.pixels)){Ptr.Free(f.pixels);}
     if(out.tex.image.id==0){out.width=0;out.height=0;}

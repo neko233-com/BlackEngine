@@ -31,11 +31,12 @@
 #   be android plan|status|ensure | embed plan|status|build    local native Android toolchain
 #   be libraries   resolve official Wang libraries from current compiler install
 #   be library list PACKAGE | verify PACKAGE GROUP | import PACKAGE GROUP PROJECT | export PACKAGE NEW_DIRECTORY [RESOURCE ...]
-#   be art inspect FILE | stage FILE NAME NEW_DIRECTORY | import FILE NAME PROJECT
-#   be asset ensure PROJECT | verify PROJECT | resolve PROJECT ID | refs PROJECT [ID] | pin PROJECT [ID] | rename PROJECT ASSET NAME | move PROJECT ASSET PATH [--preview | --apply --expect SHA256] | aseprite PROJECT ASSET [FRAME] | gltf PROJECT ASSET [--skinned] | mmd PROJECT ASSET [--motion assets/clip.vmd] [--textures]
+#   be art inspect PATH | stage PATH NAME NEW_DIRECTORY | import PATH NAME PROJECT | pull /Game/Path.Object NAME PROJECT [PORT]
+#   be asset cook PROJECT PLATFORM [GROUP] | texture PROJECT ASSET PLATFORM CODEC | ensure PROJECT | verify PROJECT | resolve PROJECT ID | refs PROJECT [ID] | pin PROJECT [ID] | rename PROJECT ASSET NAME | move PROJECT ASSET PATH [--preview | --apply --expect SHA256] | aseprite PROJECT ASSET [FRAME] | gltf PROJECT ASSET [--skinned] | mmd PROJECT ASSET [--motion assets/clip.vmd] [--textures]
 #   be shots    render reference frames into build\shots
 #   be serve -Project DIR | -Root DIR [-Mode feed|cdn|auto|static] [-Port 6570] | -Mount [mode:]PREFIX=DIR ...   local hot-update/CDN server
 #   be cloud check | verify | run [all|game|gateway] [SERVER_ROOT]   local cloud validation service
+#   be cinematic list | import LESSON PROJECT | inspect FILE [MS] | render FILE PNG [MS] | convert TABLE FILE | story FILE [SIGNAL] [TICKS] [FACT=VALUE ...]
 #   be asmdef validate DIR [--platform P] [--define D,D] | prune DIR --entries a,b [--disabled x,y]
 #   be agent tools|resources|resource URI|stats|call TOOL [JSON]|batch JSON|pack [text]   engine automation CLI
 #   be agent data set-int assets/PATH.asset FIELD INTEGER [assets/GROUP.catalog.json]   run from the project directory
@@ -326,20 +327,29 @@ switch ($Command.ToLower()) {
         }else{throw 'Usage: be audit check PROJECT REGION/VENDOR | stage PROJECT REGION/VENDOR NEW_DIRECTORY'}
     }
     "art" {
-        $usage='Usage: be art inspect FILE | stage FILE NAME NEW_DIRECTORY | import FILE NAME PROJECT'
-        if(!$Rest.Count -or $Rest[0] -cnotin 'inspect','stage','import'){throw $usage}
+        $usage='Usage: be art inspect PATH | stage PATH NAME NEW_DIRECTORY | import PATH NAME PROJECT | pull /Game/Path.Object NAME PROJECT [PORT]'
+        if(!$Rest.Count -or $Rest[0] -cnotin 'inspect','stage','import','pull'){throw $usage}
         $action=$Rest[0]
         $name='preview'
         if($action -ceq 'inspect'){
             if($Rest.Count -ne 2){throw $usage}
         }else{
-            if($Rest.Count -ne 4){throw $usage}
+            if($Rest.Count -ne 4 -and !($action -ceq 'pull' -and $Rest.Count -eq 5)){throw $usage}
             $name=$Rest[2]
             if($name -cnotmatch '\A[a-z][a-z0-9_-]{0,63}\z' -or $name -match '\A(con|prn|aux|nul|com[0-9]|lpt[0-9])\z'){throw 'Invalid library name'}
             $dest=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Rest[3])
             if($action -ceq 'stage' -and ([IO.Path]::Exists($dest) -or ![IO.Directory]::Exists([IO.Path]::GetDirectoryName($dest)))){
                 throw 'Stage requires a new directory under an existing parent'
             }
+        }
+        if($action -ceq 'pull' -or [IO.Directory]::Exists([IO.Path]::GetFullPath($Rest[1],$PWD.Path)) -or
+           [IO.Path]::GetExtension($Rest[1]) -in '.uasset','.umap','.uproject' -or
+           [IO.Path]::GetFileName($Rest[1]) -ieq 'project.godot'){
+            $options=@{Action=$action;Source=$Rest[1];Name=$name}
+            if($action -cne 'inspect'){$options.Destination=$dest}
+            if($Rest.Count -eq 5){$options.Port=$Rest[4]}
+            & "$root/tools/art-batch.ps1" @options
+            return
         }
         $item=Get-Item -LiteralPath $Rest[1] -Force
         if($item -isnot [IO.FileInfo] -or $item.LinkType -or $item.Length -lt 1 -or $item.Length -gt 128MB){
@@ -440,9 +450,23 @@ switch ($Command.ToLower()) {
         & "$root/tools/asset-library.ps1" @options
     }
     "asset" {
-        $usage='Usage: be asset ensure PROJECT | verify PROJECT | resolve PROJECT ASSET_OR_GUID | refs PROJECT [ASSET_OR_GUID] | pin PROJECT [ASSET_OR_GUID] | rename PROJECT ASSET_OR_GUID NEW_NAME [--preview | --apply --expect SHA256] | move PROJECT ASSET_OR_GUID NEW_PATH [--preview | --apply --expect SHA256] | aseprite PROJECT ASSET [FRAME] | gltf PROJECT ASSET [--skinned] | mmd PROJECT ASSET [--motion assets/clip.vmd] [--textures] | live2d PROJECT ASSET [--sample MS] | vfx PROJECT ASSET [--event NAME] [--ticks N] [--set ID FIELD VALUE [--apply --expect SHA256]] | obj PROJECT ASSET | tiled PROJECT ASSET'
-        if(!$Rest.Count -or $Rest[0] -cnotin @('ensure','verify','resolve','refs','pin','rename','move','aseprite','gltf','mmd','live2d','vfx','obj','tiled')){throw $usage}
+        $usage='Usage: be asset cook PROJECT PLATFORM [GROUP] | texture PROJECT ASSET PLATFORM CODEC | ensure PROJECT | verify PROJECT | resolve PROJECT ASSET_OR_GUID | refs PROJECT [ASSET_OR_GUID] | pin PROJECT [ASSET_OR_GUID] | rename PROJECT ASSET_OR_GUID NEW_NAME [--preview | --apply --expect SHA256] | move PROJECT ASSET_OR_GUID NEW_PATH [--preview | --apply --expect SHA256] | aseprite PROJECT ASSET [FRAME] | gltf PROJECT ASSET [--skinned] | mmd PROJECT ASSET [--motion assets/clip.vmd] [--textures] | live2d PROJECT ASSET [--sample MS] | vfx PROJECT ASSET [--event NAME] [--ticks N] [--set ID FIELD VALUE [--apply --expect SHA256]] | obj PROJECT ASSET | tiled PROJECT ASSET'
+        if(!$Rest.Count -or $Rest[0] -cnotin @('cook','texture','ensure','verify','resolve','refs','pin','rename','move','aseprite','gltf','mmd','live2d','vfx','obj','tiled')){throw $usage}
         $action=$Rest[0]
+        if($action -ceq 'cook'){
+            if($Rest.Count -notin 3,4){throw 'Usage: be asset cook PROJECT PLATFORM [GROUP]'}
+            $job=@{Project=$Rest[1];Graph=(Join-Path $Rest[1] 'assets/game.graph.json');Platform=$Rest[2]}
+            if($Rest.Count -eq 4){$job.AssetGroup=$Rest[3]}
+            $plan=& "$root/tools/cook-graph.ps1" @job
+            [ordered]@{format='be.asset-cook/1';platform=$Rest[2];group=$plan.Group;cooked=$plan.Cooked;reused=$plan.Reused
+                texture=$plan.TextureCook} | ConvertTo-Json -Compress -Depth 4
+            return
+        }
+        if($action -ceq 'texture'){
+            if($Rest.Count -ne 5){throw $usage}
+            & "$root/tools/asset-guid.ps1" -Action texture -Project $Rest[1] -Source $Rest[2] -Target $Rest[3] -Codec $Rest[4]
+            return
+        }
         if($action -ceq 'aseprite'){
             if($Rest.Count -notin 3,4){throw $usage}
             $options=@{Project=$Rest[1];Asset=$Rest[2]}
@@ -880,6 +904,52 @@ switch ($Command.ToLower()) {
         if ($Rest.Count -ge 2) { $options.Role=$Rest[1] }
         if ($Rest.Count -eq 3) { $options.ServerRoot=$Rest[2] }
         & "$root/tools/simple-cloud-server.ps1" @options
+    }
+    "cinematic" {
+        $action=if($Rest.Count){$Rest[0]}else{'list'}
+        if($action -cnotin @('list','import','inspect','render','convert','story')){
+            throw 'Usage: be cinematic list | import LESSON PROJECT | inspect FILE [MS] | render FILE PNG [MS] | convert TABLE FILE | story FILE [SIGNAL] [TICKS] [FACT=VALUE ...]'
+        }
+        $options=@{Action=$action}
+        if($Rest.Count -ge 2){$options.InputPath=$Rest[1]}
+        if($action -eq 'story'){
+            if($Rest.Count -ge 3 -and $Rest[2] -cne '-'){$options.Signal=$Rest[2]}
+            if($Rest.Count -ge 4){$options.Ticks=$Rest[3]}
+            if($Rest.Count -ge 5){$options.Facts=@($Rest | Select-Object -Skip 4)}
+        }elseif($action -eq 'inspect'){
+            if($Rest.Count -ge 3){$options.AtMs=$Rest[2]}
+            if($Rest.Count -ge 4){$options.Language=$Rest[3]}
+            if($Rest.Count -gt 4){throw 'Usage: be cinematic inspect FILE [MS] [LANGUAGE]'}
+        }else{
+            if($Rest.Count -ge 3){$options.Destination=$Rest[2]}
+            if($Rest.Count -ge 4){$options.AtMs=$Rest[3]}
+            if($Rest.Count -ge 5){$options.Language=$Rest[4]}
+            if($Rest.Count -gt 5 -or ($Rest.Count -gt 3 -and $action -ne 'render')){
+                throw 'Unexpected arguments for cinematic action'
+            }
+        }
+        & "$root/tools/cinematic.ps1" @options
+    }
+    "git" {
+        if($Rest.Count -lt 2){throw 'Usage: be git ACTION PROJECT [PATH|MESSAGE|REF] [CHOICE TOKEN [RESULT_FILE]]'}
+        $action=$Rest[0].ToLowerInvariant()
+        $options=@{Action=$action;Project=$Rest[1]}
+        switch($action){
+            {$_ -in 'status','fetch','push'} {if($Rest.Count -ne 2){throw "Usage: be git $action PROJECT"}}
+            {$_ -in 'diff','preview','stage'} {
+                if($Rest.Count -ne 3){throw "Usage: be git $action PROJECT PATH"}
+                $options.Path=$Rest[2]
+            }
+            'commit' {if($Rest.Count -ne 3){throw 'Usage: be git commit PROJECT MESSAGE'}; $options.Message=$Rest[2]}
+            'merge' {if($Rest.Count -ne 3){throw 'Usage: be git merge PROJECT REF'}; $options.Ref=$Rest[2]}
+            'resolve' {
+                if($Rest.Count -notin 5,6){throw 'Usage: be git resolve PROJECT PATH ours|theirs|result TOKEN [RESULT_FILE]'}
+                $options.Path=$Rest[2];$options.Choice=$Rest[3];$options.Expected=$Rest[4]
+                if($Rest.Count -eq 6){$options.ResultPath=$Rest[5]}
+            }
+            default {throw "Unknown project Git command $action"}
+        }
+        & "$root/tools/project-git.ps1" @options
     }
     "render" {
         if ($Rest.Count -and $Rest[0] -eq "admin") { Invoke-BeStudio 'admin'; return }

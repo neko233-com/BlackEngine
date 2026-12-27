@@ -1,10 +1,10 @@
 # Windows 图形后端选择
 
-Windows Player 打包和独立项目预览默认选择 Direct3D 12。需要复验 WGL 时显式传 `-GraphicsBackend wgl`。每个构建使用一个呈现后端，初始化失败会报错。此选择沿用现有项目 ID。参见 [Editor 中的游戏图形设置](editor-graphics-backend.md)。
+Windows GPU Player 和独立项目预览只使用 Direct3D 12。打包支持 `auto`、`dx12`、`d3d12`，显式选择 WGL 会在工程暂存前被拒绝。设备创建失败时直接报告错误。此策略沿用现有项目 ID。参见 [Editor 中的游戏图形设置](editor-graphics-backend.md)。
 
 Win32 宿主从 PE 资源加载 Wang WBC，并静态链接对应 Wang Release 的 Embed ABI 2。固定 tick、2D 精灵和 3D 位姿调用已通过无窗口桥接检查。EXE、MSI、真实 D3D12 呈现仍须在 Windows x64 上复验。项目粒子、嵌入 Editor Play、源码热重载和旧联机档案还需迁移。
 
-两个后端都可编入[后处理](windows-post-volume.md)。启用后 Frame Debugger 的 Post FX 行会显示处理后的画面。
+Windows 的 2D、3D 游戏共用 D3D12 后处理。启用签名演出频道时，调色、淡出与字幕随同一代资源切换。详见[后处理](windows-post-volume.md)和[演出资源频道](project-signed-updates.md#演出资源频道)。
 
 ## 在 Windows x64 打包
 
@@ -14,18 +14,14 @@ Win32 宿主从 PE 资源加载 Wang WBC，并静态链接对应 Wang Release �
 $p = "build/dx-demo-" + [guid]::NewGuid().ToString("N")
 pwsh -NoProfile -File tools/templates.ps1 -Action Create -Id demo3d -ScenePreset gameplay -Project $p
 pwsh -NoProfile -File tools/player.ps1 windows -Project $p -OutDir "$p/dx"
-pwsh -NoProfile -File tools/player.ps1 windows -Project $p -GraphicsBackend wgl -OutDir "$p/gl"
-pwsh -NoProfile -File tools/windows/compare-renderers.ps1 -Wgl "$p/gl/evidence" -D3D12 "$p/dx/evidence"
 pwsh -NoProfile -File tools/windows/test-present.ps1 -GraphicsBackend d3d12 -Exe "$p/dx/BlackEnginePlayer.exe"
 ```
 
-给打包命令加 `-VerifyInstall` 才会在本机实际安装或升级同一应用的 MSI，核对注册表、快捷方式、图标、程序与更新器哈希，并重复运行安装路径下的硬件探针。两后端的同一工程**不是**两个独立安装身份；避免覆盖在用产品。安装证据在 `build/windows/projects/<applicationId>/<version>-<build>/installed/`。两个独立目录用于比较未安装的同工程构建。对预设 demo2d 使用相同命令。
+给打包命令加 `-VerifyInstall` 会在本机安装或升级该应用的 MSI，核对注册表、快捷方式、图标、程序与更新器哈希，并运行安装路径下的硬件探针。安装证据在 `build/windows/projects/<applicationId>/<version>-<build>/installed/`。对预设 demo2d 使用相同命令。
 
 ## 命令与复验
 
 ```powershell
-# 显式选择 WGL 对照。
-pwsh -NoProfile -File tools/player.ps1 windows -GraphicsBackend wgl
 # 真实硬件、颜色插值、D32 遮挡与交换提交顺序。
 pwsh -NoProfile -File tools/d3d12/probe.ps1
 # 参考场景；也可指定 -Scene 或 -Graph。
@@ -36,13 +32,15 @@ pwsh -NoProfile -File tools/player.ps1 windows -GraphicsBackend dx12 -ReadbackOn
 pwsh -NoProfile -File tools/windows/test-graphics.ps1
 # Windows x64 D3D12 诊断支持验证 main → night → main。
 pwsh -NoProfile -File tools/windows/test-graphics.ps1 -Hardware
+# 正式游戏验证已签名的剧情镜头、后处理、淡出与字幕。
+pwsh -NoProfile -File tools/windows/test-presentation-render.ps1
 ```
 
 仅在 -ReadbackOnly 成功时查看新建的 build/d3d12-scene-*/report.json 和 scene.png。与 Windows PE 资源 303 比较 meshSha256，不能拿 EXE 哈希代替场景哈希。以相同 AOT 程序读不同 scene.bemesh，无须把图形 API 写进场景。诊断只接受受信任的本机烘焙数据。没有可见彩色像素或硬件、超时、无效投影均报错，绝不使用 WARP、软件光栅、WGL 或 VM 伪造成功。
 
 ## 正式包与诊断的边界
 
-- [共享宿主](../tools/windows/emit-host.ps1)沿用 Wang 玩法、输入、BE2 场景、BE3 纹理、音频和 BPK 更新。构建脚本只在临时目录生成平台 ABI，选择 [WGL](../tools/windows/emit-wgl.ps1) 或 [D3D12](../tools/windows/emit-d3d12.ps1)。D3D12 使用双缓冲 DXGI flip、每帧独立命令分配器和上传区、D32 深度、纹理数组与精灵实例化。提交中的资源保留到对应 fence；窗口尺寸变化先等待旧帧并释放旧 back buffer。
+- [共享宿主](../tools/windows/emit-host.ps1)沿用 Wang 玩法、输入、BE2 场景、BE3 纹理、音频和 BPK 更新。构建脚本在临时目录生成平台 ABI。[D3D12](../tools/windows/emit-d3d12.ps1) 使用双缓冲 DXGI flip、每帧独立命令分配器和上传区、D32 深度、纹理数组与精灵实例化。提交中的资源保留到对应 fence。窗口尺寸变化先等待旧帧并释放旧 back buffer。
 - [HLSL](../tools/windows/emit-hlsl.ps1) 用 SDK FXC 在构建期生成 VS/PS 5.0 字节码，随 PE 资源 305/306 打包，无直接运行时 D3DCompiler 依赖。材质、方位、光照、位姿和游戏相机由 GPU 计算。所有精灵后端统一在向下取整前加 1/8192 纹素，避免恰在整数边界的像素被不同 GPU 选到相邻纹素；仍限于本图块。
 - `pwsh -NoProfile -File tools/windows/test-d3d12-player.ps1` 在两个全新玩法模板中检查 PE 着色器、依赖项、MSI 解包、运动、方向和颜色，不执行安装。比较脚本逐步对齐游戏状态和已保存 PNG 的 RGB，不比较交换链未显示的 alpha。图像误差限值为每通道平均绝对差 ≤0.5，单通道误差超过 4 的像素比例 ≤0.1%。这不是 GPU 性能测试。帧预算脚本 `tools/windows/test-frame-budget.ps1` 接受同样的 `-GraphicsBackend d3d12`，使用同一工程对比时核对 gameplaySha256。
 

@@ -6,6 +6,25 @@ import "../graphics/DesktopGL.wang" as loader;
 let VALUE: int64 = 48;
 let RESULT: int64 = 144;
 let OUT: int64 = 192;
+let MAX_CHECKPOINT: int64 = 65536;
+let MAX_SIGNED_WIRE:int64 = 67109120;
+
+pub class Checkpoint {
+    data: string;
+    error: string;
+}
+
+pub class UpdateTrust {
+    minimumEpoch:int64;
+    publicKey:bytes;
+    product:string;
+    channel:string;
+    stateDirectory:string;
+}
+
+fn NoUpdates()->UpdateTrust{
+    return new UpdateTrust{minimumEpoch:0,publicKey:Bytes.New(0),product:"",channel:"",stateDirectory:""};
+}
 
 fn ImageWord(data: bytes,at: int32) -> int64 {
     var word: int64 = 0;
@@ -26,6 +45,9 @@ pub class Game {
     work: ptr;
     frameApi: int64;
     frameField: string;
+    returningFrames: bool;
+    signedApply:ptr;
+    signedEpoch:ptr;
     functions: Map<string,ptr>;
     poses: List<float64>;
 
@@ -33,13 +55,18 @@ pub class Game {
 
     fn Fail(message: string) -> bool { self.error = message; return false; }
 
-    fn Call(name: string,count: int64) -> bool {
+    fn Invoke(name: string,count: int64) -> int64 {
         let text = Ptr.ToCstr(name);
         var args = self.work;
         if (count == 0) { args = Ptr.Null(); }
         let status = Ptr.CallI32(self.Fn("wang_embed_call"),self.engine,Ptr.Null(),0,text,name.Len(),args,
             count,Ptr.Add(self.work,RESULT));
         Ptr.Free(text);
+        return status;
+    }
+
+    fn Call(name: string,count: int64) -> bool {
+        let status = self.Invoke(name,count);
         if (status != 0) { return self.Fail("Wang Embed " + name + " failed (" + ToString(status) + ")"); }
         return true;
     }
@@ -56,6 +83,74 @@ pub class Game {
     }
 
     pub fn Open(library: string,image: bytes,sprites: bool) -> bool {
+        return self.OpenArchive(library,image,sprites,false,NoUpdates());
+    }
+
+    // Apple and mobile WBC entries return frames and accept speed through
+    // Session, while the desktop entry can expose a retained frame field.
+    pub fn OpenReturningFrames(library: string,image: bytes,sprites: bool) -> bool {
+        return self.OpenArchive(library,image,sprites,true,NoUpdates());
+    }
+
+    pub fn OpenProtected(library:string,image:bytes,sprites:bool,returningFrames:bool,trust:UpdateTrust)->bool{
+        if(trust.minimumEpoch<1 || trust.publicKey.Len()!=32 || trust.product=="" || trust.channel=="" || trust.stateDirectory==""){
+            return self.Fail("Wang signed updates require a pinned key, application, channel, store and base epoch");
+        }
+        return self.OpenArchive(library,image,sprites,returningFrames,trust);
+    }
+
+    fn EnableUpdates(library:string,trust:UpdateTrust)->bool{
+        let enable=Ptr.Resolve(library,"wang_embed_enable_signed_updates");
+        let apply=Ptr.Resolve(library,"wang_embed_apply_signed_update");
+        let epoch=Ptr.Resolve(library,"wang_embed_signed_update_epoch");
+        if(Ptr.IsNull(enable) || Ptr.IsNull(apply) || Ptr.IsNull(epoch)){
+            return self.Fail("The pinned Wang Embed library lacks signed update support");
+        }
+        let cfg=Ptr.Alloc(80);
+        let public=Ptr.Alloc(32);
+        let product=Ptr.ToCstr(trust.product);
+        let channel=Ptr.ToCstr(trust.channel);
+        let directory=Ptr.ToCstr(trust.stateDirectory);
+        if(Ptr.IsNull(cfg) || Ptr.IsNull(public) || Ptr.IsNull(product) || Ptr.IsNull(channel) || Ptr.IsNull(directory)){
+            Ptr.Free(cfg);Ptr.Free(public);Ptr.Free(product);Ptr.Free(channel);Ptr.Free(directory);
+            return self.Fail("Cannot allocate Wang signed update configuration");
+        }
+        for i in 0..8{Ptr.StoreI32(Ptr.Add(public,i*4),ImageWord(trust.publicKey,i*4));}
+        Ptr.StoreI32(cfg,80);
+        Ptr.StoreI32(Ptr.Add(cfg,4),0);
+        Ptr.StoreI64(Ptr.Add(cfg,8),trust.minimumEpoch);
+        Ptr.StorePtr(Ptr.Add(cfg,16),public);Ptr.StoreI64(Ptr.Add(cfg,24),32);
+        Ptr.StorePtr(Ptr.Add(cfg,32),product);Ptr.StoreI64(Ptr.Add(cfg,40),trust.product.AsBytes().Len());
+        Ptr.StorePtr(Ptr.Add(cfg,48),channel);Ptr.StoreI64(Ptr.Add(cfg,56),trust.channel.AsBytes().Len());
+        Ptr.StorePtr(Ptr.Add(cfg,64),directory);Ptr.StoreI64(Ptr.Add(cfg,72),trust.stateDirectory.AsBytes().Len());
+        let status=Ptr.CallI32(enable,self.engine,cfg);
+        Ptr.Free(cfg);Ptr.Free(public);Ptr.Free(product);Ptr.Free(channel);Ptr.Free(directory);
+        if(status!=0){return self.Fail("Wang signed update initialization failed ("+ToString(status)+")");}
+        self.signedApply=apply;self.signedEpoch=epoch;
+        return true;
+    }
+
+    pub fn SignedCodeEpoch()->int64{
+        if(Ptr.IsNull(self.engine) || Ptr.IsNull(self.signedEpoch)){return 0;}
+        return Ptr.CallI64(self.signedEpoch,self.engine);
+    }
+
+    // The same simulation owner calls this before Step. The Embed verifier
+    // admits only the pinned policy's signed envelope and durable epoch.
+    pub fn OfferSignedCode(wire:bytes)->string{
+        if(Ptr.IsNull(self.engine) || Ptr.IsNull(self.signedApply)){return "Wang signed code channel is disabled";}
+        if(wire.Len()<1 || wire.Len()>MAX_SIGNED_WIRE){return "Wang signed code envelope size is invalid";}
+        let buffer=Ptr.Alloc(((wire.Len()+3)/4)*4);
+        if(Ptr.IsNull(buffer)){return "Cannot allocate Wang signed code envelope";}
+        var offset:int32=0;
+        while(offset<wire.Len()){Ptr.StoreI32(Ptr.Add(buffer,offset),ImageWord(wire,offset));offset+=4;}
+        let status=Ptr.CallI32(self.signedApply,self.engine,buffer,wire.Len());
+        Ptr.Free(buffer);
+        if(status!=0){return "Wang signed code candidate rejected ("+ToString(status)+")";}
+        return "";
+    }
+
+    fn OpenArchive(library: string,image: bytes,sprites: bool,returningFrames: bool,trust:UpdateTrust) -> bool {
         if (!Ptr.IsNull(self.work)) { return self.Fail("Wang gameplay session is already open"); }
         self.error = "";
         if (image.Len() < 8 || image.Len() > 16777216 || WordMagic(image) == false) {
@@ -85,6 +180,7 @@ pub class Game {
         let loaded = Ptr.CallI32(self.Fn("wang_embed_load_bytecode"),self.engine,code,image.Len());
         Ptr.Free(code);
         if (loaded != 0) { self.Close(); return self.Fail("Wang Embed failed to load gameplay WBC (" + ToString(loaded) + ")"); }
+        if (trust.minimumEpoch>0 && !self.EnableUpdates(library,trust)) { self.Close(); return false; }
         if (!self.Call("project_frame_api",0)) { self.Close(); return false; }
         self.frameApi = Ptr.LoadI64(Ptr.Add(self.work,RESULT+8));
         if (Ptr.LoadI32(Ptr.Add(self.work,RESULT)) != 2 || (self.frameApi != 1 && self.frameApi != 2)) {
@@ -94,6 +190,7 @@ pub class Game {
         if (!self.Call("project_create",0)) { self.Close(); return false; }
         self.session = Ptr.CallI64(self.Fn("wang_embed_result_handle"),self.engine);
         if (self.session == 0) { self.Close(); return self.Fail("Wang gameplay session handle unavailable"); }
+        self.returningFrames = returningFrames;
         self.frameField = "poses";
         if (sprites) { self.frameField = "info"; }
         if (!self.SetSpeed(0)) { self.Close(); return false; }
@@ -102,11 +199,18 @@ pub class Game {
 
     pub fn SetSpeed(value: int64) -> bool {
         if (Ptr.IsNull(self.engine) || value < 0 || value > 4) { return self.Fail("Wang gameplay speed is invalid"); }
-        self.Integer(0,value);
-        if (!self.Call("project_speed",1)) { return false; }
+        if (self.returningFrames) {
+            self.SessionArgument();
+            self.Integer(1,value);
+            if (!self.Call("project_speed",2)) { return false; }
+        } else {
+            self.Integer(0,value);
+            if (!self.Call("project_speed",1)) { return false; }
+        }
         let kind = Ptr.LoadI32(Ptr.Add(self.work,RESULT));
         let selected = Ptr.LoadI64(Ptr.Add(self.work,RESULT+8));
         if (kind != 2 || selected < 1 || selected > 4) { return self.Fail("Wang gameplay returned an invalid speed"); }
+        if (self.returningFrames) { return true; }
         self.Integer(0,selected);
         let name = Ptr.ToCstr("speed");
         let changed = Ptr.CallI32(self.Fn("wang_embed_value_set_key"),self.engine,self.session,name,5,self.work);
@@ -116,7 +220,7 @@ pub class Game {
     }
 
     fn FrameHandle() -> int64 {
-        if (self.frameApi == 1) { return Ptr.CallI64(self.Fn("wang_embed_result_handle"),self.engine); }
+        if (self.returningFrames || self.frameApi == 1) { return Ptr.CallI64(self.Fn("wang_embed_result_handle"),self.engine); }
         let name = Ptr.ToCstr(self.frameField);
         let slot = Ptr.Add(self.work,OUT);
         Ptr.StoreI64(slot,0);
@@ -186,12 +290,66 @@ pub class Game {
 
     pub fn Pose(index: int32) -> float64 { return self.poses.Get(index); }
 
+    fn CheckpointAvailable() -> bool {
+        if (self.Invoke("project_state_checkpoint_api",0) != 0) { return false; }
+        let result = Ptr.Add(self.work,RESULT);
+        return Ptr.LoadI32(result) == 2 && Ptr.LoadI64(Ptr.Add(result,8)) == 1;
+    }
+
+    // Copy the string while the result is valid. A failed probe of the optional
+    // checkpoint contract leaves the running game and its diagnostics intact.
+    pub fn CaptureState() -> Checkpoint {
+        if (Ptr.IsNull(self.engine) || self.session == 0) {
+            return new Checkpoint { data:"",error:"No gameplay session to capture" };
+        }
+        if (!self.CheckpointAvailable()) { return new Checkpoint { data:"",error:"Gameplay checkpoint version 1 unavailable" }; }
+        self.SessionArgument();
+        let status = self.Invoke("project_capture_state",1);
+        if (status != 0) { return new Checkpoint { data:"",error:"Gameplay checkpoint unavailable ("+ToString(status)+")" }; }
+        let result = Ptr.Add(self.work,RESULT);
+        let data = Ptr.LoadPtr(Ptr.Add(result,32));
+        let length = Ptr.LoadI64(Ptr.Add(result,40));
+        if (Ptr.LoadI32(result) != 5 || Ptr.IsNull(data) || length < 1 || length > MAX_CHECKPOINT) {
+            return new Checkpoint { data:"",error:"Gameplay checkpoint must be bounded UTF-8 text" };
+        }
+        let copy = Bytes.New(length);
+        for index in 0..length { copy[index as int32] = Ptr.LoadU8(Ptr.Add(data,index)) as int32; }
+        if (!Bytes.IsValidUtf8(copy)) {
+            return new Checkpoint { data:"",error:"Gameplay checkpoint is not UTF-8" };
+        }
+        return new Checkpoint { data:copy.AsString(),error:"" };
+    }
+
+    fn RestoreCheckpoint(checkpoint: string) -> bool {
+        if (!self.CheckpointAvailable()) { return self.Fail("Gameplay checkpoint version 1 unavailable"); }
+        let length = checkpoint.AsBytes().Len();
+        if (length < 1 || length > MAX_CHECKPOINT || checkpoint.Contains("\0")) {
+            return self.Fail("Gameplay checkpoint must be bounded UTF-8 text");
+        }
+        self.SessionArgument();
+        let slot = Ptr.Add(self.work,VALUE);
+        let text = Ptr.ToCstr(checkpoint);
+        if (Ptr.IsNull(text)) { return self.Fail("Could not allocate gameplay checkpoint"); }
+        Ptr.StoreI32(slot,5);
+        Ptr.StorePtr(Ptr.Add(slot,32),text);
+        Ptr.StoreI64(Ptr.Add(slot,40),length);
+        let restored = self.Call("project_restore_state",2);
+        Ptr.Free(text);
+        if (!restored) { return false; }
+        let result = Ptr.Add(self.work,RESULT);
+        if (Ptr.LoadI32(result) != 2 || Ptr.LoadI64(Ptr.Add(result,8)) != 1) {
+            return self.Fail("Gameplay checkpoint rejected by the candidate");
+        }
+        return self.Step(0,0);
+    }
+
     pub fn Close() {
         if (!Ptr.IsNull(self.engine)) { Ptr.CallVoid(self.Fn("wang_embed_shutdown"),self.engine); }
         if (!Ptr.IsNull(self.work)) { Ptr.Free(self.work); }
         self.engine = Ptr.Null();
         self.work = Ptr.Null();
         self.session = 0;
+        self.signedApply=Ptr.Null();self.signedEpoch=Ptr.Null();
         self.functions.Clear();
     }
 }
@@ -204,5 +362,16 @@ pub fn New() -> Game {
     let poses: List<float64> = List.New();
     var i: int32 = 0;
     while (i < 68) { poses.Push(0.0); i += 1; }
-    return new Game {error:"",engine:Ptr.Null(),session:0,work:Ptr.Null(),frameApi:0,frameField:"poses",functions:Map.New(),poses:poses};
+    return new Game {error:"",engine:Ptr.Null(),session:0,work:Ptr.Null(),frameApi:0,frameField:"poses",returningFrames:false,
+        signedApply:Ptr.Null(),signedEpoch:Ptr.Null(),functions:Map.New(),poses:poses};
+}
+
+// The caller admits the archive before calling this preparation helper and
+// can keep its current owner until the restored zero-tick frame succeeds.
+pub fn PrepareReplacement(library: string,image: bytes,sprites: bool,returningFrames: bool,checkpoint: Checkpoint) -> Game {
+    let result = New();
+    if (checkpoint.error != "") { result.error = checkpoint.error; return result; }
+    if (!result.OpenArchive(library,image,sprites,returningFrames,NoUpdates())) { return result; }
+    if (!result.RestoreCheckpoint(checkpoint.data)) { result.Close(); }
+    return result;
 }

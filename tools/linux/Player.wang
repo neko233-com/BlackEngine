@@ -4,7 +4,14 @@ import "../../src/graphics/VulkanX11Present.wang" as present;
 import "../../src/graphics/VulkanX11Mesh.wang" as mesh;
 import "../../src/graphics/VulkanPlayerScene.wang" as model;
 import "../../src/platform/EmbeddedGame.wang" as gameplay;
+import "../../src/platform/SignedPlayerCode.wang" as signed;
 import "../../src/runtime/DesktopFrame.wang" as desktop;
+import "../../src/runtime/PresentationFeed.wang" as feed;
+import "../../src/runtime/PlayerPresentation.wang" as presentation;
+import "../../src/platform/PlayerFeedHttp.wang" as http;
+import "../../src/render/PostVolumeReload.wang" as profiles;
+import "../../src/core/Image.wang" as bitmap;
+import "../../src/ui/DynamicFont.wang" as font;
 import "../../src/platform/ScoreAudio.wang" as audio;
 import fs;
 import os;
@@ -53,6 +60,7 @@ class Window {
     width: int64;
     height: int64;
     taps: int64;
+    movieKey:int64;
     pressed: List<bool>;
 
     fn Atom(name: string) -> int64 {
@@ -62,7 +70,7 @@ class Window {
         return atom;
     }
 
-    fn Open(title: string,width: int64,height: int64) -> bool {
+    fn Open(title: string,width: int64,height: int64,followDisplay:bool) -> bool {
         if (!wsi.X11SurfaceExtensionAvailable() || !loader.Available("libX11.so.6","XOpenDisplay")) {
             self.error = "The Linux Vulkan Player requires libX11, libvulkan.so.1 and VK_KHR_xlib_surface";
             return false;
@@ -88,6 +96,14 @@ class Window {
         let utf8 = self.Atom("UTF8_STRING");
         Ptr.CallI32(X11("XChangeProperty"),self.display,self.handle,name,utf8,8,0,label,title.Len());
         Ptr.Free(label);
+        if(followDisplay){
+            // The WM chooses the actual monitor work area and reports the
+            // result through ConfigureNotify. Explicit sizes skip this step.
+            let state=self.Atom("_NET_WM_STATE");
+            Ptr.StoreI64(self.event,self.Atom("_NET_WM_STATE_MAXIMIZED_VERT"));
+            Ptr.StoreI64(Ptr.Add(self.event,8),self.Atom("_NET_WM_STATE_MAXIMIZED_HORZ"));
+            Ptr.CallI32(X11("XChangeProperty"),self.display,self.handle,state,4,32,0,self.event,2);
+        }
         Ptr.CallI32(X11("XMapWindow"),self.display,self.handle);
         Ptr.CallI32(X11("XSync"),self.display,0);
         self.width = width;
@@ -101,6 +117,7 @@ class Window {
         var i: int32 = 0;
         while (i < self.pressed.Len()) { self.pressed.Set(i,false); i += 1; }
         self.taps = 0;
+        self.movieKey=0;
     }
 
     fn Poll(keyboard: List<int64>) {
@@ -114,6 +131,11 @@ class Window {
             if (kind == 2 || kind == 3) {
                 let key = Ptr.CallI64(keysym,self.event,0);
                 if (kind == 2 && key == 65307) { self.running = false; }
+                if(kind==2 && self.focused){
+                    if(key==65293 || key==65421){self.movieKey=1;}
+                    if(key==65288){self.movieKey=2;}
+                    if(key>=49 && key<=57){self.movieKey=key-39;}
+                }
                 var slot = KeySlot(key);
                 if (slot < 0) { slot = KeySlot(Ptr.CallI64(keysym,self.event,1)); }
                 if (slot >= 0 && self.focused) {
@@ -159,6 +181,12 @@ class Window {
         return taps;
     }
 
+    fn TakeMovieKey()->int64 {
+        let key=self.movieKey;
+        self.movieKey=0;
+        return key;
+    }
+
     fn ResizePending(value: bool) { self.resize = value; }
 
     fn Close() {
@@ -177,6 +205,9 @@ class Config {
     height: int64;
     game: bool;
     keyboard: List<int64>;
+    codeUpdate: string;
+    presentation:json;
+    followDisplay:bool;
 }
 
 fn ConfigRead() -> Config {
@@ -196,7 +227,118 @@ fn ConfigRead() -> Config {
         keyboard.Push(mask);
         i += 1;
     }
-    return new Config {title:title,width:width,height:height,game:Json.AsBool(Json.Get(json,"game")),keyboard:keyboard};
+    var followDisplay=false;
+    if(Json.Has(json,"followDisplay")){followDisplay=Json.AsBool(Json.Get(json,"followDisplay"));}
+    return new Config {title:title,width:width,height:height,game:Json.AsBool(Json.Get(json,"game")),keyboard:keyboard,
+        codeUpdate:Json.Stringify(Json.Get(json,"signedCode")),presentation:Json.Get(json,"presentation"),
+        followDisplay:followDisplay};
+}
+
+fn PresentationStore(application:string,channel:string)->string {
+    if(!feed.ValidScope(application,channel)){return "";}
+    var parent=os.env("XDG_STATE_HOME");
+    if(!parent.StartsWith("/")){
+        let home=os.env("HOME");
+        if(!home.StartsWith("/")){return "";}
+        parent=home+"/.local/state";
+    }
+    let directory=parent+"/blackengine-presentation-"+application+"-"+channel;
+    if(!http.PrivateDirectory(directory)){return "";}
+    return directory;
+}
+
+fn PresentationOpen(config:json)->presentation.PlayerPresentation {
+    if(Json.Type(config)!="object"){return presentation.Open("","","","","");}
+    let url=Json.AsString(Json.Get(config,"url"));
+    let application=Json.AsString(Json.Get(config,"applicationId"));
+    let channel=Json.AsString(Json.Get(config,"channel"));
+    let store=PresentationStore(application,channel);
+    return presentation.Open(url,store,os.cwd()+"/presentation-spki.der",application,channel);
+}
+
+fn CaptionLanguage()->string {
+    let locale=os.locale().ToLower();
+    if(locale.StartsWith("zh_tw") || locale.StartsWith("zh-tw") || locale.StartsWith("zh_hk") ||
+       locale.StartsWith("zh-hk") || locale.StartsWith("zh_hant") || locale.StartsWith("zh-hant")){return "zh-TW";}
+    if(locale.StartsWith("zh")){return "zh-CN";}
+    return "en";
+}
+
+class Shaders {
+    vertex:bytes;
+    fragment:bytes;
+    postVertex:bytes;
+    postFragment:bytes;
+}
+
+class Movie {
+    owner:presentation.PlayerPresentation;
+    facts:Map<string,int64>;
+    ticks:int64;
+    base:profiles.Profile;
+    diagnostic:string;
+    captionFont:font.DynamicFont;
+    captionText:string;
+    language:string;
+
+    fn ResetCaption(){self.captionText="";}
+
+    fn Caption(scene:model.Scene,gpu:mesh.Mesh,text:string)->bool {
+        if(text==self.captionText){return true;}
+        self.captionText=text;
+        gpu.ClearCaption();
+        if(text==""){return true;}
+        let size=Math.Imin(48,Math.Imax(16,scene.height*30/1080));
+        let width=Math.Imin(2048,Math.Imax(32,scene.width*3/4));
+        let run=font.DynamicFontLayout(self.captionFont,text,size,width-20);
+        let panelW=Math.Imin(width,Math.Imax(24,run.width+20));
+        let panelH=Math.Imin(Math.Imin(192,scene.height),Math.Imax(24,run.height+12));
+        let mask=bitmap.ImageNew(panelW,panelH);
+        font.DynamicFontDrawAt(self.captionFont,run,size,mask,10,6,0xffffff);
+        return gpu.SetCaption(mask,Math.Imax(0,(scene.width-panelW)/2),Math.Imax(0,scene.height-panelH-32));
+    }
+
+    fn Apply(scene:model.Scene,gpu:mesh.Mesh,key:int64,ticks:int64,now:int64)->bool {
+        var changed=false;
+        if(ticks>0){
+            changed=self.owner.Poll(now);
+            if(self.diagnostic!=self.owner.status){
+                self.diagnostic=self.owner.status;
+                if(self.diagnostic!=""){Io.Println(self.diagnostic);}
+            }
+        }
+        let runtime=self.owner.receiver.runtime;
+        let active=runtime.generations.Get(runtime.activeSlot);
+        if(!active.hasMovie){scene.ClearCamera();return self.Caption(scene,gpu,"") && gpu.SetPost(self.base,0,0);}
+        let run=active.movie;
+        if(run.session.finished){scene.ClearCamera();return self.Caption(scene,gpu,"") && gpu.SetPost(active.post,0,0);}
+        if(key==1){run.Post("confirm");}
+        if(key==2){run.Post("back");}
+        if(key>=10 && run.session.beatIndex>=0 && run.session.beatIndex<run.program.beats.Len()){
+            let beat=run.program.beats.Get(run.session.beatIndex);
+            let index=(key-10) as int32;
+            if(index<beat.transitions.Len()){
+                let edge=beat.transitions.Get(index);
+                if(edge.hasSignal){run.Post(edge.signal);}
+            }
+        }
+        if(ticks>0){
+            let next=self.ticks+ticks;
+            self.facts.Set("score",scene.packet.poses.Get(1) as int64);
+            self.facts.Set("tick",next);
+            if(!run.Step(next*1000/60-self.ticks*1000/60,self.facts)){
+                scene.ClearCamera();return self.Caption(scene,gpu,"") && gpu.SetPost(active.post,0,0);
+            }
+            self.ticks=next;
+        }
+        if(run.session.finished){scene.ClearCamera();return self.Caption(scene,gpu,"") && gpu.SetPost(active.post,0,0);}
+        let sample=run.SampleCamera(self.language);
+        if(sample.error!=""){scene.ClearCamera();return self.Caption(scene,gpu,"") && gpu.SetPost(active.post,0,0);}
+        if(changed || ticks>0 || scene.cameraRevision==0){
+            if(!scene.UseCamera(sample)){return false;}
+        }
+        return self.Caption(scene,gpu,sample.caption) && gpu.SetPost(active.post,sample.fadeColor,sample.fadeOpacity);
+    }
 }
 
 fn LowPower(path: string) -> bool {
@@ -206,7 +348,8 @@ fn LowPower(path: string) -> bool {
     return profile == "low-power" || profile == "power" || profile == "balance_power";
 }
 
-fn StepGame(game: gameplay.Game,ticks: int64,held: int64,taps: int64) -> bool {
+fn StepGame(game: gameplay.Game,updates:signed.Owner,ticks: int64,held: int64,taps: int64) -> bool {
+    if(ticks>0){updates.Tick(game,os.monotonic_ms());}
     if (ticks > 0 && taps != 0) {
         if (!game.Step(1,JoinKeys(held,taps))) { return false; }
         return ticks == 1 || game.Step(ticks-1,held);
@@ -214,47 +357,51 @@ fn StepGame(game: gameplay.Game,ticks: int64,held: int64,taps: int64) -> bool {
     return game.Step(ticks,held);
 }
 
-fn GameWorker(library: string,input: Channel<int64>,output: Channel<int64>) {
+fn GameWorker(library: string,codeUpdate:string,input: Channel<int64>,output: Channel<int64>) {
     if (!desktop.Enter(input,output)) { return; }
     let game = gameplay.New();
-    if (!game.Open(library,fs.read_byte_buf("gameplay.wanglib"),false) || !game.Step(0,0)) {
-        game.Close(); output.TrySend(0); return;
+    let updates=signed.New();
+    if (!updates.Start(game,library,fs.read_byte_buf("gameplay.wanglib"),false,false,signed.Parse(Json.Parse(codeUpdate))) || !game.Step(0,0)) {
+        Io.Println(updates.error+" "+game.error);
+        updates.Close();game.Close();output.TrySend(0);return;
     }
-    if (!output.TrySend(game.frameApi)) { game.Close(); return; }
+    if (!output.TrySend(game.frameApi)) { updates.Close();game.Close();return; }
     var ticks = input.Receive();
     while (ticks >= 0) {
         let held = input.Receive();
         let taps = input.Receive();
         let phase = input.Receive();
-        if (!StepGame(game,ticks,held,taps)) { Io.Println(game.error); output.Send(-2); break; }
+        if (!StepGame(game,updates,ticks,held,taps)) { Io.Println(game.error); output.Send(-2); break; }
         if (!desktop.PublishLit(output,phase,game.poses,game.Light())) { break; }
         ticks = input.Receive();
     }
-    game.Close();
+    updates.Close();game.Close();
 }
 
-fn Step(s: model.Scene,game: gameplay.Game,pipe: desktop.Pipeline,ticks: int64,held: int64,taps: int64) -> bool {
+fn Step(s: model.Scene,game: gameplay.Game,updates:signed.Owner,pipe: desktop.Pipeline,ticks: int64,held: int64,taps: int64) -> bool {
     if (ticks > 0 && taps != 0) {
         s.Advance(1,JoinKeys(held,taps));
         if (ticks > 1) { s.Advance(ticks-1,held); }
     } else { s.Advance(ticks,held); }
     if (pipe.lanes > 1) { return pipe.Step(s.packet,ticks,held,taps,s.phase); }
-    if (s.hasGame && !StepGame(game,ticks,held,taps)) { return false; }
+    if (s.hasGame && !StepGame(game,updates,ticks,held,taps)) { return false; }
     s.Prepare(game);
     return true;
 }
 
-fn Draw(window: Window,cue:audio.Cue,cfg: Config,scene: model.Scene,game: gameplay.Game,pipe: desktop.Pipeline,vertex: bytes,fragment: bytes) -> bool {
+fn Draw(window:Window,cue:audio.Cue,cfg:Config,scene:model.Scene,game:gameplay.Game,updates:signed.Owner,
+        pipe:desktop.Pipeline,shaders:Shaders,movie:Movie)->bool {
     let probe = wsi.WsiProbeX11(window.display,window.handle,window.width,window.height);
     if (!probe.ok) { Io.Println(probe.error); return false; }
     let target = present.New();
     if (!target.Open(probe,16)) { Io.Println(target.error); wsi.WsiRelease(probe); return false; }
     let gpu = mesh.New();
-    if (!gpu.OpenTextured(target,probe,scene.count,vertex,fragment,scene.texture)) {
+    if (!gpu.OpenPresentation(target,probe,scene.count,shaders.vertex,shaders.fragment,scene.texture,shaders.postVertex,shaders.postFragment)) {
         Io.Println(gpu.error); target.Close(); wsi.WsiRelease(probe); return false;
     }
     window.ResizePending(false);
     scene.Extent(target.width,target.height);
+    movie.ResetCaption();
     var since = os.monotonic_ms();
     var carry: int64 = 0;
     var ok = true;
@@ -275,14 +422,14 @@ fn Draw(window: Window,cue:audio.Cue,cfg: Config,scene: model.Scene,game: gamepl
         carry = scaled%1000;
         var edges: int64 = 0;
         if (ticks > 0) { edges = window.TakeTaps(); }
-        ok = Step(scene,game,pipe,ticks,window.Held(cfg.keyboard),edges) && scene.UploadPrepared(gpu) && gpu.Record(target,scene.visible);
+        ok = Step(scene,game,updates,pipe,ticks,window.Held(cfg.keyboard),edges) &&
+            movie.Apply(scene,gpu,window.TakeMovieKey(),ticks,now) && scene.UploadPrepared(gpu) && gpu.Record(target,scene.visible);
         if (ok) {
             cue.Observe(scene.packet.poses.Get(1));
             let done = target.End();
             if (done == 2) { window.ResizePending(true); }
             if (done < 0) { ok = false; }
         }
-        Time.SleepMs(1);
     }
     if (!ok) { Io.Println(game.error + " " + gpu.error + " " + target.error); }
     gpu.Close(target);
@@ -291,18 +438,18 @@ fn Draw(window: Window,cue:audio.Cue,cfg: Config,scene: model.Scene,game: gamepl
     return ok;
 }
 
-fn Launch(cfg: Config,scene: model.Scene,game: gameplay.Game,pipe: desktop.Pipeline,vertex: bytes,fragment: bytes) -> bool {
+fn Launch(cfg:Config,scene:model.Scene,game:gameplay.Game,updates:signed.Owner,pipe:desktop.Pipeline,shaders:Shaders,movie:Movie)->bool {
     if (os.platform() != "linux") { Io.Println("Linux Vulkan Player requires Linux"); return false; }
     let pressed: List<bool> = List.New();
     var i: int32 = 0;
     while (i < 51) { pressed.Push(false); i += 1; }
     let window = new Window {error:"",display:Ptr.Null(),handle:0,protocols:0,closeAtom:0,event:Ptr.Null(),running:false,
-        focused:false,resize:false,width:0,height:0,taps:0,pressed:pressed};
-    var ok = window.Open(cfg.title,cfg.width,cfg.height);
+        focused:false,resize:false,width:0,height:0,taps:0,movieKey:0,pressed:pressed};
+    var ok = window.Open(cfg.title,cfg.width,cfg.height,cfg.followDisplay);
     if (!ok) { Io.Println(window.error); }
     let cue=audio.Open("default.beaudio",false,false);
     while (ok && window.running) {
-        ok = Draw(window,cue,cfg,scene,game,pipe,vertex,fragment);
+        ok = Draw(window,cue,cfg,scene,game,updates,pipe,shaders,movie);
         if (window.resize) { window.Poll(cfg.keyboard); }
     }
     cue.Close();
@@ -314,32 +461,65 @@ fn Run() -> bool {
     let args = os.args();
     Assert(args.Len() == 0 || (args.Len() <= 2 && args.Get(0) == "--headless"));
     let cfg = ConfigRead();
+    let code=signed.Parse(Json.Parse(cfg.codeUpdate));
+    if(code.error!="" || (code.enabled && (!cfg.game || args.Len()==2))){
+        Io.Println("Invalid signed code profile or non-packaged gameplay runtime override: "+code.error);
+        return false;
+    }
     let scene = model.ReadWithTexture(fs.read_byte_buf("scene.bemesh"),cfg.game,"default.betex");
     if (!scene.ok) { Io.Println(scene.error); return false; }
     let vertex = fs.read_byte_buf("mesh.vert.spv");
     let fragment = fs.read_byte_buf("mesh.frag.spv");
     if (!mesh.ValidShader(vertex) || !mesh.ValidShader(fragment)) { Io.Println("Linux Vulkan mesh shader payload is invalid"); return false; }
+    var base=profiles.Disabled();
+    if(fs.exists("post.json")){base=profiles.Prepare(fs.read_text("post.json"));}
+    if(base.error!=""){Io.Println(base.error);return false;}
+    var mediaUrl="";
+    if(Json.Type(cfg.presentation)=="object"){mediaUrl=Json.AsString(Json.Get(cfg.presentation,"url"));}
+    if(mediaUrl!="" && (!cfg.game || !http.Https(mediaUrl) || !feed.ValidScope(
+        Json.AsString(Json.Get(cfg.presentation,"applicationId")),Json.AsString(Json.Get(cfg.presentation,"channel"))))){
+        Io.Println("Invalid Linux presentation profile");return false;
+    }
+    var postVertex=Bytes.New(0);var postFragment=Bytes.New(0);
+    if(base.enabled || mediaUrl!=""){
+        postVertex=fs.read_byte_buf("post.vert.spv");postFragment=fs.read_byte_buf("post.frag.spv");
+        if(!mesh.ValidShader(postVertex) || !mesh.ValidShader(postFragment)){
+            Io.Println("Linux Vulkan post shader payload is invalid");return false;
+        }
+    }
+    let shaders=new Shaders{vertex:vertex,fragment:fragment,postVertex:postVertex,postFragment:postFragment};
+    var captionFont=font.DynamicFontLoadBytes(Bytes.New(0));
+    if(mediaUrl!=""){
+        captionFont=font.DynamicFontLoad("presentation-font.ttf");
+        if(!font.DynamicFontValid(captionFont)){Io.Println(font.DynamicFontError(captionFont));return false;}
+    }
     let game = gameplay.New();
+    let updates=signed.New();
     let pipe = desktop.New();
     if (cfg.game) {
         var library = os.cwd()+"/libwang_embed.so";
         if (args.Len() == 2) { library = args.Get(1); }
         let lanes = desktop.Lanes(LowPower("/sys/firmware/acpi/platform_profile") ||
             LowPower("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"));
-        if (lanes > 1) { pipe.Attach(Task.Launch(GameWorker,library,pipe.input,pipe.poses),lanes); }
-        if (pipe.lanes == 1 && (!game.Open(library,fs.read_byte_buf("gameplay.wanglib"),false) || !game.Step(0,0))) {
-            Io.Println(game.error); game.Close(); pipe.Close(); return false;
+        if (lanes > 1) { pipe.Attach(Task.Launch(GameWorker,library,cfg.codeUpdate,pipe.input,pipe.poses),lanes); }
+        if (pipe.lanes == 1 && (!updates.Start(game,library,fs.read_byte_buf("gameplay.wanglib"),false,false,code) || !game.Step(0,0))) {
+            Io.Println(updates.error+" "+game.error);updates.Close();game.Close();pipe.Close();return false;
         }
     }
     var ok = true;
     if (args.Len() == 0) {
-        ok = Launch(cfg,scene,game,pipe,vertex,fragment);
+        let owner=PresentationOpen(cfg.presentation);
+        if(owner.status!=""){Io.Println(owner.status);}
+        let movie=new Movie{owner:owner,facts:Map.New(),ticks:0,base:base,diagnostic:owner.status,
+            captionFont:captionFont,captionText:"",language:CaptionLanguage()};
+        ok = Launch(cfg,scene,game,updates,pipe,shaders,movie);
+        movie.owner.Close();
     } else {
         scene.Extent(cfg.width,cfg.height);
-        ok = Step(scene,game,pipe,0,0,0) && scene.ProjectPrepared(0);
+        ok = Step(scene,game,updates,pipe,0,0,0) && scene.ProjectPrepared(0);
         if (ok) { Io.Println("LINUX_PLAYER_ASSETS_OK vertices="+ToString(scene.count)+" gameplay="+ToString(cfg.game)+" lanes="+ToString(pipe.lanes)); }
     }
-    game.Close();
+    updates.Close();game.Close();
     return pipe.Close() && ok;
 }
 

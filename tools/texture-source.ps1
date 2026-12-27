@@ -69,20 +69,25 @@ function Get-BeTextureSources([string]$Path,[string]$Expected) {
 function Get-BeTextureRecipe {
     'texture-wang/1'
     Get-BeSha256File (Get-Wang)
-    foreach ($file in 'texture-source.ps1','asset-guid-map.ps1','../src/tools/CookTexture.wang','../src/tools/TextureCook.wang',
+    foreach ($file in 'texture-source.ps1','../src/tools/CookTexture.wang','../src/tools/TextureCook.wang',
         '../src/core/RasterDecode.wang','../src/core/Gif.wang','../src/core/PngPalette.wang','../packages/asset-library/src/Tga.wang','../src/core/WebP.wang','../src/core/PngDecode.wang','../packages/asset-library/src/Gzip.wang') {
         Get-BeSha256File "$PSScriptRoot/$file"
     }
 }
-function Write-BeTextureFile([string]$Path,[byte[]]$Data) {
+function Write-BeTextureFile([string]$Path,[byte[]]$Data,[ref]$Changed) {
     Assert-BeTextureScope $Path
     $dir=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Path))
     if (($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
         ([IO.File]::Exists($Path) -and ([IO.File]::GetAttributes($Path) -band [IO.FileAttributes]::ReparsePoint))) { throw 'Unexpected texture output link' }
+    if ($Changed) { $Changed.Value=$false }
+    $existing=[IO.FileInfo]::new($Path)
+    if ($existing.Exists -and $existing.Length -eq $Data.Length -and
+        (Get-BeSha256File $Path) -ceq [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($Data))) {return}
     $tmp=Join-Path $dir.FullName ('.be-texture-'+[guid]::NewGuid().ToString('N'))
     try {
         [IO.File]::WriteAllBytes($tmp,$Data)
         [IO.File]::Move($tmp,$Path,$true)
+        if ($Changed) { $Changed.Value=$true }
     } finally { [IO.File]::Delete($tmp) }
 }
 function Invoke-BeTextureCook([string[]]$Files,$Hashes) {

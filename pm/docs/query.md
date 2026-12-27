@@ -4,7 +4,7 @@
 
 ## 查看一页任务和一项详情
 
-在仓库根目录的 pwsh 7.7+ 会话中运行。示例读取当前目录，查看其他项目时把 `$root` 设为含 `Editor/production.tsv` 的项目根目录。缺少该文件会得到空看板。
+在仓库根目录的 pwsh 7.7+ 会话中运行。示例读取当前目录，查看其他项目时把 `$root` 设为含 `PM/production.tsv` 的项目根目录。缺少该文件会得到空看板。
 
 ```powershell
 . ./scripts/guard.ps1

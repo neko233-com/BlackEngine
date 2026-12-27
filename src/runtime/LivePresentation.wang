@@ -1,0 +1,190 @@
+// Data-only presentation updates. The host owns the apply point between ticks.
+import "../game/CinematicPlayback.wang" as playback;
+import "../render/PostVolumeReload.wang" as postreload;
+@Version("1")
+
+let MAX_EXTENSIONS:int64=64;
+let MAX_EXTENSION_TEXT:int64=131072;
+
+pub interface ExtensionValidator {
+    fn Validate(kind:string,text:string)->string;
+}
+
+pub interface CommitReceipt {
+    fn Persist(revision:int64)->string;
+}
+
+class LocalCommit implements CommitReceipt {
+    fn Persist(revision:int64)->string{return "";}
+}
+
+class NoExtensions implements ExtensionValidator {
+    fn Validate(kind:string,text:string)->string{return "unregistered extension kind: "+kind;}
+}
+
+pub class ExtensionEdit {
+    id:string;
+    kind:string;
+    text:string;
+    remove:bool;
+}
+
+pub class ChangeSet {
+    timelineText:string;
+    directorText:string;
+    postText:string;
+    extensions:List<ExtensionEdit>;
+}
+
+class Asset {
+    id:string;
+    kind:string;
+    text:string;
+}
+
+pub class Generation {
+    revision:int64;
+    hasMovie:bool;
+    movie:playback.Playback;
+    post:postreload.Profile;
+    timelineText:string;
+    directorText:string;
+    postText:string;
+    assets:List<Asset>;
+
+    pub fn Extension(id:string)->string{
+        let index=Find(self.assets,id);
+        if(index<0){return "";}
+        return self.assets.Get(index).text;
+    }
+}
+
+pub class Runtime {
+    generations:List<Generation>;
+    activeSlot:int32;
+    pendingRevision:int64;
+
+    pub fn Prepare(expected:int64,revision:int64,changes:ChangeSet)->string{
+        return self.PrepareWith(expected,revision,changes,new NoExtensions{});
+    }
+
+    pub fn PrepareWith(expected:int64,revision:int64,changes:ChangeSet,validator:ExtensionValidator)->string{
+        let current=self.generations.Get(self.activeSlot);
+        if(expected!=current.revision || revision<=current.revision || revision<=self.pendingRevision){
+            return "presentation: stale or non-increasing revision";
+        }
+        if(changes.timelineText=="" && changes.directorText=="" && changes.postText=="" && changes.extensions.Len()==0){
+            return "presentation: empty update";
+        }
+        if(changes.extensions.Len()>MAX_EXTENSIONS){return "presentation: extension update limit reached";}
+        var postText=current.postText;
+        if(changes.postText!=""){postText=changes.postText;}
+        var post=postreload.Disabled();
+        if(postText!=""){
+            post=postreload.Prepare(postText);
+            if(post.error!=""){return post.error;}
+        }
+        var timelineText=current.timelineText;
+        var directorText=current.directorText;
+        if(changes.timelineText!=""){timelineText=changes.timelineText;}
+        if(changes.directorText!=""){directorText=changes.directorText;}
+        let hasMovie=timelineText!="" || directorText!="";
+        let movie=playback.Open(timelineText,directorText);
+        if(hasMovie && movie.error!=""){return movie.error;}
+        let assets:List<Asset> = List.New();
+        for i in 0..current.assets.Len(){
+            let item=current.assets.Get(i);
+            assets.Push(new Asset{id:item.id,kind:item.kind,text:item.text});
+        }
+        let seen:Map<string,bool> = Map.New();
+        for i in 0..changes.extensions.Len(){
+            let edit=changes.extensions.Get(i);
+            if(!ValidId(edit.id) || seen.Has(edit.id)){return "presentation: invalid or duplicate extension asset ID";}
+            seen.Set(edit.id,true);
+            let index=Find(assets,edit.id);
+            if(edit.remove){
+                if(index<0){return "presentation: extension asset does not exist: "+edit.id;}
+                assets.RemoveAt(index);
+            } else {
+                if(!ValidId(edit.kind)){return "presentation: invalid extension kind";}
+                if(index>=0 && assets.Get(index).kind!=edit.kind){return "presentation: extension asset kind changed: "+edit.id;}
+                if(edit.text=="" || edit.text.Len()>MAX_EXTENSION_TEXT){return "presentation: invalid extension payload size: "+edit.id;}
+                let error=validator.Validate(edit.kind,edit.text);
+                if(error!=""){return "presentation: "+edit.id+": "+error;}
+                let asset=new Asset{id:edit.id,kind:edit.kind,text:edit.text};
+                if(index>=0){assets.Set(index,asset);}
+                else{
+                    if(assets.Len()>=MAX_EXTENSIONS){return "presentation: extension asset limit reached";}
+                    assets.Push(asset);
+                }
+            }
+        }
+        self.generations.Set(1-self.activeSlot,new Generation{revision:revision,hasMovie:hasMovie,movie:movie,post:post,
+            timelineText:timelineText,directorText:directorText,postText:postText,assets:assets});
+        self.pendingRevision=revision;
+        return "";
+    }
+
+    pub fn Apply(revision:int64)->string{
+        return self.ApplyWith(revision,new LocalCommit{});
+    }
+
+    // The single simulation owner calls this between ticks. The receipt must
+    // atomically persist the verified snapshot before the generation goes live.
+    pub fn ApplyWith(revision:int64,receipt:CommitReceipt)->string{
+        if(revision==0 || revision!=self.pendingRevision){return "presentation: revision is not staged";}
+        let pending=self.generations.Get(1-self.activeSlot);
+        let current=self.generations.Get(self.activeSlot);
+        if(pending.hasMovie && current.hasMovie){
+            let session=playback.PrepareMigration(current.movie,pending.movie.project,pending.movie.program);
+            if(session.error!=""){self.Discard();return session.error;}
+            pending.movie.session=session;
+        }
+        let error=receipt.Persist(revision);
+        if(error!=""){self.Discard();return error;}
+        self.activeSlot=1-self.activeSlot;
+        self.Discard();
+        return "";
+    }
+
+    pub fn Discard(){
+        self.pendingRevision=0;
+    }
+}
+
+fn ValidId(id:string)->bool{
+    if(id.Len()<1 || id.Len()>96){return false;}
+    let allowed="abcdefghijklmnopqrstuvwxyz0123456789._-";
+    for i in 0..id.Len(){
+        if(!allowed.Contains(id.Substr(i,1))){return false;}
+    }
+    return true;
+}
+
+fn Find(assets:List<Asset>,id:string)->int32{
+    for i in 0..assets.Len(){
+        if(assets.Get(i).id==id){return i;}
+    }
+    return -1;
+}
+
+pub fn Create()->Runtime{
+    let generations:List<Generation> = List.New();
+    for i in 0..2{
+        generations.Push(new Generation{revision:0,hasMovie:false,movie:playback.Open("",""),post:postreload.Disabled(),
+            timelineText:"",directorText:"",postText:"",assets:List.New()});
+    }
+    return new Runtime{generations:generations,activeSlot:0,pendingRevision:0};
+}
+
+pub fn Changes()->ChangeSet{
+    return new ChangeSet{timelineText:"",directorText:"",postText:"",extensions:List.New()};
+}
+
+pub fn Put(id:string,kind:string,text:string)->ExtensionEdit{
+    return new ExtensionEdit{id:id,kind:kind,text:text,remove:false};
+}
+
+pub fn Remove(id:string)->ExtensionEdit{
+    return new ExtensionEdit{id:id,kind:"",text:"",remove:true};
+}

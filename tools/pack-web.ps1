@@ -7,6 +7,9 @@ param(
     [string]$ModuleDirectory,
     [string]$UpdateUrl = "",
     [string]$PublicKey = "",
+    [string]$PresentationUrl,
+    [string]$PresentationPublicKey,
+    [string]$PresentationChannel,
     [switch]$Bundle,
     [string]$AssetGroup = "",
     [ValidateRange(240,8192)][int]$Width=1920,
@@ -30,10 +33,39 @@ param(
 
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/player-boundary.ps1"
-foreach ($path in $Entry,$BaseScene,$MainScene,$BaseTexture,$BaseAudio,$PublicKey,"$IconDir/icon-192.png") {
+foreach ($path in $Entry,$BaseScene,$MainScene,$BaseTexture,$BaseAudio,$PublicKey,$PresentationPublicKey,"$IconDir/icon-192.png") {
     Assert-BePlayerInput $path
 }
 $root = Split-Path -Parent $PSScriptRoot
+$presentation = $null
+if ($PresentationUrl -or $PresentationPublicKey -or $PresentationChannel) {
+    if (!$Game -or !$Project -or $HotSchema -or $GraphicsBackend -eq 'webgl2') {
+        throw 'Presentation requires a formal WebGPU game project'
+    }
+    if (!$PresentationChannel) { $PresentationChannel='main' }
+    $url=$null
+    if (!$PresentationUrl -or !$PresentationPublicKey -or $PresentationChannel -cnotmatch '\A[a-z][a-z0-9_-]{0,31}\z' -or
+        $PresentationUrl.Length -gt 1024 -or
+        ![uri]::TryCreate($PresentationUrl,[UriKind]::Absolute,[ref]$url) -or
+        $url.Scheme -cne 'https' -or !$url.Host -or $url.UserInfo -or $url.Query -or $url.Fragment) {
+        throw 'Presentation requires an HTTPS root, channel and pinned P-256 SPKI'
+    }
+    $item=Get-Item -LiteralPath $PresentationPublicKey -Force
+    if ($item.PSIsContainer -or $item.LinkType -or $item.Length -lt 1 -or $item.Length -gt 256) {
+        throw 'Invalid presentation public key'
+    }
+    $bytes=[IO.File]::ReadAllBytes($item.FullName)
+    $key=[Security.Cryptography.ECDsa]::Create()
+    try {
+        $used=0
+        $key.ImportSubjectPublicKeyInfo($bytes,[ref]$used)
+        if ($used -ne $bytes.Length -or $key.ExportParameters($false).Curve.Oid.Value -cne '1.2.840.10045.3.1.7') {
+            throw 'Expected a P-256 presentation SPKI'
+        }
+    } finally { $key.Dispose() }
+    $presentation=[ordered]@{url=$url.AbsoluteUri.TrimEnd('/')+'/';channel=$PresentationChannel
+        spki=[Convert]::ToBase64String($bytes)}
+}
 $vgDir = ""
 $vgPages = @()
 $vgClusters = 0
@@ -73,7 +105,6 @@ if ($VirtualGeometry) {
 }
 . "$PSScriptRoot/wang.ps1"
 $wang = Get-Wang
-Assert-BeWasmHost $wang
 $postVolume=$null
 $postStart=$null
 if ($PSBoundParameters.ContainsKey('Project') -or $PSBoundParameters.ContainsKey('PostDigest')) {
@@ -155,12 +186,16 @@ if ($Bundle -or $UpdateUrl -or $PublicKey) {
 
 $hostFiles = @('index.html', 'player.mjs', 'graphics.mjs', 'virtual_shadow_map_3d.mjs', 'player_vsm.wgsl', 'rt_accel.mjs', 'rt_probe.wgsl', 'temporal_gi.wgsl', 'visibility_buffer.mjs', 'visibility_buffer.wgsl', 'virtual-geometry-cull-mask.wgsl', 'live_clusters.mjs', 'webgl2.mjs', 'geometry.mjs', 'behavior.mjs', 'audio.mjs', 'updates.mjs', 'bundle.mjs', 'assetbundle.mjs', 'asset_cache.mjs', 'texture_runtime.mjs', 'scene-updates.mjs', 'player.wgsl', 'virtual-geometry.wgsl', 'virtual_geometry.mjs')
 $hostFiles += 'media.mjs'
+$presentationHost = @('presentation.mjs','presentation-render.mjs','presentation-wasm.mjs')
+$presentationData = @('presentation.json','presentation-embed.wasm','presentation.wanglib')
+if ($presentation) { $hostFiles += $presentationHost }
 $standard = @('bundle.json','wang_wasm.wasm','wang.pack.json')
 $common = $hostFiles + @('app-icon.png','updates.json','base.betex','base.beaudio','preload.json')
 $gameFiles = @('game.mjs','gameplay.mjs','gameplay.wasm')
 $moduleNames = @('modules.json','gameplay.pack.json','gameplay.wanglib')
 $known = $common + $standard + $gameFiles + @('base.bemesh','main.bemesh','sprites.wgsl','particles.mjs','post.mjs','virtual-geometry.wgsl','virtual-geometry.json','virtual-geometry.bin','virtual_shadow_map_3d.mjs','player_vsm.wgsl','rt_accel.mjs','rt_probe.wgsl','temporal_gi.wgsl','visibility_buffer.mjs','visibility_buffer.wgsl','virtual-geometry-cull-mask.wgsl', 'live_clusters.mjs') + 'scene-worker.mjs'
 $known+=@('be-media.json','be-cursor.webp','be-cursor.png','be-video.mp4')
+$known+=$presentationHost+$presentationData
 if ($ModuleDirectory) { $known+=$moduleNames }
 if ($Sprites) {
     $hostFiles = @($hostFiles -ne 'player.wgsl') + 'sprites.wgsl'
@@ -182,8 +217,23 @@ if (Test-Path -LiteralPath $OutDir) {
 
 # Never publish the CLI's generated playground, even if a build fails halfway.
 $webRun = New-BeRunCache
+$previousRuntime=[Environment]::GetEnvironmentVariable('WANG_WASM_RUNTIME','Process')
 try {
     $stage = [IO.Directory]::CreateDirectory("$($webRun.FullName)/web").FullName
+    $built=$null
+    # Demo3D imports JsonWire for state checkpoints. The older CLI's embedded
+    # browser runtime cannot resolve that package. Use the reviewed SDK bytes
+    # for the entire Player build without changing the selected compiler.
+    if($presentation -or ($Game -and $Project -and !$Sprites)){
+        $built=& "$root/web/build-presentation.ps1" -Stage $stage -GameplayOnly:(!$presentation) | ConvertFrom-Json
+        if((Get-BeSha256File $wang) -cne $built.compilerSha256 -or
+            (Get-BeSha256File $built.gameplayRuntime) -cne $built.gameplaySha256){
+            throw 'Web Player SDK inputs changed before compilation'
+        }
+        $env:WANG_WASM_RUNTIME=$built.gameplayRuntime
+        $compile.ExpectedRuntimeSha256=$built.gameplaySha256
+    }
+    Assert-BeWasmHost $wang
     if ($ModuleDirectory) {
         if (!$Game -or !$Identity) { throw 'Module inventory requires a project player' }
         $set=Read-BePlayerModules $ModuleDirectory 'web' $Identity.applicationId $Identity.version $Identity.build
@@ -223,6 +273,9 @@ try {
     $loaderDir = Join-Path $webRun.FullName 'preload'
     Invoke-BeProcess $wang @('build',"$root/web/AssetPreload.wang",'--target','wasm','--mode','app','-o',$loaderDir,'--strip-editor') 600 |
         Where-Object { $_ -notlike 'wang wasm: serve it with*' }
+    if($built -and (Get-BeSha256File "$loaderDir/wang_wasm.wasm") -cne $built.gameplaySha256){
+        throw 'The preload compiler output differs from the reviewed Web SDK'
+    }
     Copy-Item -LiteralPath "$loaderDir/bundle.json" -Destination "$stage/preload.json"
     if ($BaseScene -and !$Game) {
         Copy-Item -LiteralPath "$loaderDir/wang_wasm.wasm" -Destination $stage
@@ -265,7 +318,7 @@ try {
     if ($Quality) { $html = $html.Replace('<canvas ', ('<canvas data-quality="' + $Quality + '" ')) }
     if ($Game) {
         if ($Hud -eq 'player-position') { $html = $html.Replace('<canvas ', '<canvas data-player-position-hud ' ) }
-        if ($postVolume -and $postVolume.enabled) {
+        if (($postVolume -and $postVolume.enabled) -or $presentation) {
             # Share the native mini-game shader and resource lifecycle; change only its export.
             $source = [IO.File]::ReadAllText("$root/minigame/runtime/post.js").TrimEnd()
             $marker = 'module.exports={validatePost,createPost};'
@@ -275,12 +328,24 @@ try {
             & node --check "$stage/post.mjs"
             if ($LASTEXITCODE) { throw 'Invalid WebGPU post module' }
             $files += 'post.mjs'
-            # Only the validated schema, booleans and integers go into this attribute.
-            $volume = $postVolume | ConvertTo-Json -Compress
-            $html = $html.Replace('<canvas ',"<canvas data-post='$volume' ")
+            if ($postVolume -and $postVolume.enabled) {
+                # Only the validated schema, booleans and integers go into this attribute.
+                $volume = $postVolume | ConvertTo-Json -Compress
+                $html = $html.Replace('<canvas ',"<canvas data-post='$volume' ")
+            }
         }
-        & "$root/web/compile-game.ps1" -Wang (Get-Wang) -Entry $Entry -Stage $stage `
+        if ($presentation) {
+            $document=[ordered]@{feed=$presentation;runtimeSha256=$built.runtimeSha256;archiveSha256=$built.archiveSha256}
+            [IO.File]::WriteAllText("$stage/presentation.json",($document|ConvertTo-Json -Depth 4 -Compress))
+            $hash=Get-BeSha256File "$stage/presentation.json"
+            $html=$html.Replace('<canvas ',('<canvas data-presentation="{0}" ' -f $hash))
+            $files+=$presentationData
+        }
+        & "$root/web/compile-game.ps1" -Wang $wang -Entry $Entry -Stage $stage `
             -Sprites:$Sprites -ProjectGameplay:([bool]$Project) -Width $Width -Height $Height @compile
+        if($built -and (Get-BeSha256File $wang) -cne $built.compilerSha256){
+            throw 'Wang compiler changed during the Web Player build'
+        }
         if ([IO.File]::Exists("$stage/particles.mjs")) { $files += 'particles.mjs' }
         $hostSource = [IO.File]::ReadAllText("$root/web/game.mjs")
         $marker = 'const gamepadMap = standardPad;'
@@ -348,10 +413,17 @@ try {
     New-Item -ItemType Directory -Path $OutDir -Force | Out-Null
     # Keep the previous valid build on a failed verification. The HTML
     # declares the source; never sniff for an optional mesh in a reused dir.
-    foreach ($name in $files | Where-Object { $_ -ne 'index.html' }) {
-        Copy-Item -LiteralPath (Join-Path $stage $name) -Destination $OutDir -Force
+    foreach ($name in (@($files -cne 'index.html') + 'index.html')) {
+        $src=Join-Path $stage $name
+        $dst=Join-Path $OutDir $name
+        if ([IO.File]::Exists($dst) -and ([IO.FileInfo]$dst).Length -eq ([IO.FileInfo]$src).Length -and
+            (Get-BeSha256File $src) -ceq (Get-BeSha256File $dst)) {continue}
+        $pending=Join-Path $OutDir ('.be-web-'+[guid]::NewGuid().ToString('N'))
+        try {
+            [IO.File]::Copy($src,$pending)
+            [IO.File]::Move($pending,$dst,$true)
+        } finally { [IO.File]::Delete($pending) }
     }
-    Copy-Item -LiteralPath "$stage/index.html" -Destination $OutDir -Force
     foreach ($name in $known | Where-Object { $_ -cnotin $files }) {
         [IO.File]::Delete((Join-Path $OutDir $name))
     }
@@ -359,6 +431,7 @@ try {
         if ($old.Name -cnotin $vgPages) { [IO.File]::Delete($old.FullName) }
     }
 } finally {
+    [Environment]::SetEnvironmentVariable('WANG_WASM_RUNTIME',$previousRuntime,'Process')
     Close-BeRunCache $webRun
 }
 "WebGPU / WebGL2 HTML: $(Join-Path $OutDir 'index.html')"

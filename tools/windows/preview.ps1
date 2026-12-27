@@ -1,7 +1,7 @@
 #requires -Version 7.5
 param([Parameter(Mandatory)][string]$Project,[switch]$NoLaunch,
       [switch]$ReportPlayer,
-      [ValidateSet('wgl','d3d12')][string]$GraphicsBackend='d3d12',
+      [ValidateSet('d3d12')][string]$GraphicsBackend='d3d12',
       [ValidateSet('default','disabled','low','medium','high')][string]$StripLevel='default')
 $ErrorActionPreference='Stop'
 $moduleOptions=@{}

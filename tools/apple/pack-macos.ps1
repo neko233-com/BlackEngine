@@ -13,8 +13,16 @@ param(
     [ValidateRange(240,8192)][int]$Width=1920,
     [ValidateRange(240,8192)][int]$Height=1080,
     [switch]$Game,
+    [switch]$FollowDisplay,
     [int[]]$KeyboardMap,
-    [int[]]$GamepadMap
+    [int[]]$GamepadMap,
+    [string]$PresentationUrl,
+    [string]$PresentationPublicKey,
+    [string]$PresentationChannel,
+    [string]$SignedCodeUrl,
+    [string]$SignedCodePublicKey,
+    [string]$SignedCodeChannel,
+    [long]$SignedCodeMinimumEpoch
 )
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
@@ -38,6 +46,50 @@ if(($selectedGamepad -join ',') -cne ($defaultGamepad -join ',')){
     throw 'macOS Metal Player currently supports keyboard input only; restore the default gamepad bindings.'
 }
 $appIdentity=& "$root/tools/player-identity.ps1" -Identity $Identity
+
+function Read-FeedKey([string]$Path,[int]$Limit){
+    $file=Get-Item -LiteralPath $Path -Force
+    if($file.PSIsContainer -or $file.LinkType -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+       $file.Length -lt 1 -or $file.Length -gt $Limit){throw 'Expected a regular pinned feed public key'}
+    return ,([IO.File]::ReadAllBytes($file.FullName))
+}
+function Check-FeedUrl([string]$Url,[string]$Channel){
+    $address=$null
+    if($Url.Length -gt 1024 -or $Url -cmatch '[\x00-\x20\x7f\\]' -or
+       ![uri]::TryCreate($Url,[UriKind]::Absolute,[ref]$address) -or $address.Scheme -cne 'https' -or
+       !$address.Host -or $address.UserInfo -or $address.Query -or $address.Fragment -or
+       $Channel -cnotmatch '\A[a-z][a-z0-9_-]{0,31}\z'){
+        throw 'Expected an HTTPS feed URL and a valid channel ID'
+    }
+    return $address.AbsoluteUri.TrimEnd('/')
+}
+$presentation=$null;$presentationKey=$null;$signedCode=$null
+if($PresentationUrl -or $PresentationPublicKey -or $PresentationChannel){
+    if(!$PresentationUrl -or !$PresentationPublicKey -or !$PresentationChannel){throw 'Incomplete presentation feed configuration'}
+    $presentation=[ordered]@{url=(Check-FeedUrl $PresentationUrl $PresentationChannel);channel=$PresentationChannel}
+    $presentationKey=Read-FeedKey $PresentationPublicKey 256
+    $public=[Security.Cryptography.ECDsa]::Create()
+    try{
+        $read=0
+        $public.ImportSubjectPublicKeyInfo($presentationKey,[ref]$read)
+        if($read -ne $presentationKey.Length -or $public.ExportParameters($false).Curve.Oid.Value -cne '1.2.840.10045.3.1.7'){
+            throw 'Presentation feed requires a P-256 SPKI key'
+        }
+        if($presentationKey.Length -ne 91 -or ![Convert]::ToHexStringLower($presentationKey).StartsWith('3059301306072a8648ce3d020106082a8648ce3d03010703420004')){
+            throw 'Presentation feed requires canonical uncompressed P-256 SPKI'
+        }
+    }finally{$public.Dispose()}
+}
+if($SignedCodeUrl -or $SignedCodePublicKey -or $SignedCodeChannel -or $SignedCodeMinimumEpoch){
+    if(!$SignedCodeUrl -or !$SignedCodePublicKey -or !$SignedCodeChannel -or $SignedCodeMinimumEpoch -lt 1){
+        throw 'Incomplete signed code configuration'
+    }
+    $public=Read-FeedKey $SignedCodePublicKey 32
+    if($public.Length -ne 32){throw 'Signed code feed requires a 32-byte Ed25519 public key'}
+    $signedCode=[ordered]@{format='be.signed-code-player/1';url=(Check-FeedUrl $SignedCodeUrl $SignedCodeChannel)
+        publicKeyHex=[Convert]::ToHexStringLower($public);applicationId=$appIdentity.applicationId
+        channel=$SignedCodeChannel;minimumEpoch=$SignedCodeMinimumEpoch}
+}
 $projectRoot=(Get-Item -LiteralPath $Project -Force)
 if(!$projectRoot.PSIsContainer -or $projectRoot.LinkType){throw 'Expected an unlinked macOS gameplay project directory'}
 $projectMeta=Get-Content -LiteralPath "$($projectRoot.FullName)/blackengine.project.json" -Raw | ConvertFrom-Json -AsHashtable -DateKind String
@@ -47,9 +99,10 @@ if($projectMeta.format -cne 'blackengine.project/1' -or $projectMeta.template -c
 }
 if([IO.File]::Exists("$($projectRoot.FullName)/src/Duo.wang")){throw 'macOS Metal Player does not support the Duo game entry.'}
 $particles=& "$root/tools/read-particle-settings.ps1" -Project $projectRoot.FullName
-$post=& "$root/tools/read-post-settings.ps1" -Project $projectRoot.FullName
-if(($particles -and $particles.enabled) -or ($post -and $post.enabled)){
-    throw 'macOS Metal Player does not yet support project particles or post processing.'
+$postDigest=$null
+$post=& "$root/tools/read-post-settings.ps1" -Project $projectRoot.FullName -Digest ([ref]$postDigest)
+if($particles -and $particles.enabled){
+    throw 'macOS Metal Player does not yet support project particles.'
 }
 $entryFile=Get-Item -LiteralPath $Entry -Force
 if($entryFile.PSIsContainer -or $entryFile.LinkType -or $entryFile.Name -cne 'MacMetalPlayer.wang' -or
@@ -66,9 +119,11 @@ $guiHost=Resolve-BeMacMetalHost -Editor "$root/editor"
 $guiFile=Get-Item -LiteralPath $guiHost.Path -Force
 
 # The dylib is accepted only from the offline exact-tag/compiler/hash receipt.
-$embed=& "$PSScriptRoot/build-embed.ps1" -Action Ensure | ConvertFrom-Json -AsHashtable -DateKind String
+$requiresPublisher=[bool]$signedCode
+$embed=& "$PSScriptRoot/build-embed.ps1" -Action Ensure -PublisherArchives:$requiresPublisher | ConvertFrom-Json -AsHashtable -DateKind String
 if(!$embed.installed -or !$embed.compiler -or $embed.compiler.path -cne [IO.Path]::GetFullPath($wang) -or
-   $embed.compiler.sha256 -cne $compilerHash -or $embed.abiVersion -ne 2 -or !$embed.macosRuntime.valid){
+   $embed.compiler.sha256 -cne $compilerHash -or $embed.abiVersion -ne 2 -or !$embed.macosRuntime.valid -or
+   $embed.macosRuntime.publisherArchives -ne $requiresPublisher){
     throw 'macOS Player requires the verified wang-embed Release macOS arm64 dylib built by the selected Get-Wang compiler.'
 }
 $runtime=Get-Item -LiteralPath $embed.macosRuntime.path -Force
@@ -79,6 +134,15 @@ if($runtime.PSIsContainer -or $runtime.LinkType -or ($runtime.Attributes -band [
 }
 $runtimeArch=& xcrun lipo -archs $runtime.FullName
 if($LASTEXITCODE -ne 0 -or $runtimeArch.Trim() -cne 'arm64'){throw "Expected an arm64-only Wang Embed dylib, got: $runtimeArch"}
+if($signedCode){
+    $symbols=& xcrun nm -gU $runtime.FullName
+    if($LASTEXITCODE){throw 'Cannot inspect approved Wang Embed signed update exports'}
+    foreach($name in '_wang_embed_enable_signed_updates','_wang_embed_apply_signed_update','_wang_embed_signed_update_epoch'){
+        if(!(($symbols -join "`n") -match ('(?m)\s'+[regex]::Escape($name)+'$'))){
+            throw '[blocked] the approved macOS Embed SDK lacks the protected signed update ABI'
+        }
+    }
+}
 
 $destination=[IO.Path]::GetFullPath($OutDir,(Get-Location).Path)
 $parent=[IO.Path]::GetDirectoryName($destination)
@@ -136,16 +200,35 @@ try{
     [IO.File]::Copy((Get-Item -LiteralPath $BaseScene).FullName,(Join-Path $resources 'default.bemesh'))
     Copy-BeDesktopMedia $resources $BaseTexture $BaseAudio
     [IO.File]::Copy($runtime.FullName,(Join-Path $frameworks 'libwang_embed.dylib'))
+    if($post){
+        $postBytes=[IO.File]::ReadAllBytes((Join-Path $projectRoot.FullName 'assets/post.json'))
+        if([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($postBytes)) -cne $postDigest){
+            throw 'Project post profile changed while building the macOS Player.'
+        }
+        [IO.File]::WriteAllBytes((Join-Path $resources 'post.json'),$postBytes)
+    }
+    if(($post -and $post.enabled) -or $presentation){
+        $shader=& "$root/tools/windows/post-shader.ps1" -Backend metal-dynamic
+        [IO.File]::WriteAllText((Join-Path $resources 'post.metal'),$shader)
+    }
+    if($presentation){
+        [IO.File]::WriteAllBytes((Join-Path $resources 'presentation-spki.der'),$presentationKey)
+    }
     $keys=& "$root/tools/keyboard-map.ps1" -Map $KeyboardMap
     $receipt=[ordered]@{
         format='be.macos-metal-player/1';applicationId=$appIdentity.applicationId;title=$appIdentity.title
         version=$appIdentity.version;build=$appIdentity.build;platform='macos';architecture='arm64';renderer='Metal'
-        frameWidth=$Width;frameHeight=$Height;wangCompiler=[ordered]@{path=[IO.Path]::GetFullPath($wang);sha256=$compilerHash}
+        frameWidth=$Width;frameHeight=$Height;followDisplay=[bool]$FollowDisplay
+        wangCompiler=[ordered]@{path=[IO.Path]::GetFullPath($wang);sha256=$compilerHash}
         gui=[ordered]@{tag=$guiHost.Tag;commit=$guiHost.Commit;metalHostSha256=$guiHost.Sha256}
-        embed=[ordered]@{wangVersion=$embed.wangVersion;tag=$embed.wangTag;commit=$embed.tagCommit;abi=2;sha256=$embed.macosRuntime.sha256}
+        embed=[ordered]@{wangVersion=$embed.wangVersion;tag=$embed.wangTag;commit=$embed.tagCommit;abi=2;sha256=$embed.macosRuntime.sha256
+            publisherArchives=$embed.macosRuntime.publisherArchives}
         sceneSha256=(Get-FileHash -LiteralPath $BaseScene -Algorithm SHA256).Hash.ToLowerInvariant()
         gameplaySha256=(Get-BeSha256File (Join-Path $ModuleDirectory 'gameplay.wanglib'));keyboard=$keys
+        postProfileSha256=if($postDigest){$postDigest.ToLowerInvariant()}else{''}
     }
+    if($presentation){$receipt.presentation=$presentation}
+    if($signedCode){$receipt.signedCode=$signedCode}
     [IO.File]::WriteAllText((Join-Path $resources 'player.json'),($receipt|ConvertTo-Json -Depth 6 -Compress),[Text.UTF8Encoding]::new($false))
     $display=[Security.SecurityElement]::Escape([string]$appIdentity.title)
     $identifier=[Security.SecurityElement]::Escape([string]$appIdentity.applicationId)

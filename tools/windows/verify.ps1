@@ -2,7 +2,7 @@
 param([Parameter(Mandatory)][string]$Msi, [string]$BaseTexture, [string]$BaseAudio, [string]$Scene, [string]$GraphRgb, [string]$ExpectedIcon,
       [string]$BaseScene, [switch]$Game, [string]$Project, [switch]$Portrait, [switch]$Sprites,
       [System.Collections.IDictionary]$Identity,
-      [ValidateSet('wgl','d3d12')][string]$GraphicsBackend='wgl')
+      [ValidateSet('d3d12')][string]$GraphicsBackend='d3d12')
 $ErrorActionPreference = 'Stop'
 $msiFile = Get-Item -LiteralPath $Msi
 . "$PSScriptRoot/identity.ps1"

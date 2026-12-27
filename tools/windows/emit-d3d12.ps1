@@ -9,6 +9,9 @@ Add-Content -LiteralPath $Unit -Encoding utf8NoBOM -Value @'
 #include <dxgi1_4.h>
 #include <d3d12.h>
 #include <wrl/client.h>
+#include <algorithm>
+#include <array>
+#include <iterator>
 #include <map>
 #include <vector>
 #include <stdexcept>
@@ -28,13 +31,22 @@ private:
 #ifdef BE_PARTICLES
     // Append after sprites, never overwrite their upload before the slot fence.
     static constexpr UINT particleOffset=constantBytes+instanceBytes, particleStride=8*sizeof(float);
-    static constexpr UINT streamBytes=particleOffset+sizeof(BeParticleBatch::data);
+    static constexpr UINT contentBytes=particleOffset+sizeof(BeParticleBatch::data);
     Ref<ID3D12PipelineState> canvasParticles;
 #ifndef BE_PROJECT_SPRITES
     Ref<ID3D12PipelineState> worldParticles;
 #endif
 #else
-    static constexpr UINT streamBytes=constantBytes+instanceBytes;
+    static constexpr UINT contentBytes=constantBytes+instanceBytes;
+#endif
+#ifdef BE_PRESENTATION
+    static constexpr UINT captionWidth=2048, captionHeight=256;
+    static constexpr UINT captionOffset=(contentBytes+511)&~511u;
+    static constexpr UINT streamBytes=captionOffset+captionWidth*captionHeight;
+    static constexpr UINT presentationOffset=25*16;
+    static constexpr DXGI_FORMAT captionFormat=DXGI_FORMAT_R8_UNORM;
+#else
+    static constexpr UINT streamBytes=contentBytes;
 #endif
     static constexpr DXGI_FORMAT display=DXGI_FORMAT_B8G8R8A8_UNORM;
     static constexpr DXGI_FORMAT depthFormat=DXGI_FORMAT_D32_FLOAT;
@@ -95,6 +107,21 @@ private:
     Ref<ID3D12PipelineState> postPipeline;
 #else
     static constexpr UINT viewCount=frames;
+#endif
+#ifdef BE_PRESENTATION
+    static_assert(presentationOffset+16*4<=constantBytes,"presentation constant block exceeds CBV slice");
+    static_assert(captionOffset%D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT==0,"caption upload misaligned");
+    static_assert(captionWidth%D3D12_TEXTURE_DATA_PITCH_ALIGNMENT==0,"caption rows misaligned");
+    static constexpr UINT shaderViewCount=viewCount+1;
+    Ref<ID3D12RootSignature> presentationRoot;
+    Resource captionTexture;
+    std::string captionText;
+    UINT captionClientWidth{},captionClientHeight{};
+    std::array<int32_t,4> captionBounds{};
+    std::vector<BYTE> captionPixels;
+    bool captionDirty=false;
+#else
+    static constexpr UINT shaderViewCount=viewCount;
 #endif
     Ref<IDXGISwapChain3> swap;
     UINT width{}, height{};
@@ -293,6 +320,16 @@ private:
 #endif
 #ifdef BE_POST
         // SV_VertexID generates a full-screen triangle; overwrite, don't blend.
+#ifdef BE_PRESENTATION
+        // Pair scene color and caption coverage only for this pipeline. The
+        // ordinary material descriptor table retains its one-SRV contract.
+        table.NumDescriptors=2;
+        packed.Reset();
+        check(D3D12SerializeRootSignature(&spec,D3D_ROOT_SIGNATURE_VERSION_1,&packed,nullptr),"Serialize presentation root");
+        check(device->CreateRootSignature(0,packed->GetBufferPointer(),packed->GetBufferSize(),IID_PPV_ARGS(&presentationRoot)),
+              "Create presentation root");
+        p.pRootSignature=presentationRoot.Get();
+#endif
         p.VS=shader(309);
         p.PS=shader(310);
         p.InputLayout={};
@@ -388,6 +425,116 @@ private:
         check(resource->Map(0,&empty,&memory),"Map upload");
         return static_cast<BYTE*>(memory);
     }
+#ifdef BE_PRESENTATION
+    void updateCaption(const std::string& utf8,UINT w,UINT h) {
+        if (utf8==captionText && w==captionClientWidth && h==captionClientHeight) return;
+        captionText=utf8;
+        captionClientWidth=w;
+        captionClientHeight=h;
+        captionBounds={};
+        captionDirty=false;
+        if (utf8.empty() || w<48 || h<48) return;
+        if (utf8.size()>4096) throw std::runtime_error("Presentation caption exceeds UTF-8 limit");
+        int len=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,utf8.data(),int(utf8.size()),nullptr,0);
+        if (len<=0) throw std::runtime_error("Invalid UTF-8 presentation caption");
+        std::wstring word(size_t(len),L'\0');
+        if (MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,utf8.data(),int(utf8.size()),word.data(),len)!=len)
+            throw std::runtime_error("Cannot decode presentation caption");
+
+        struct CaptionGDI {
+            HDC dc=CreateCompatibleDC(nullptr);
+            HBITMAP bitmap{};
+            HFONT font{};
+            HGDIOBJ oldBitmap{}, oldFont{};
+            ~CaptionGDI() {
+                if (oldFont && oldFont!=HGDI_ERROR) SelectObject(dc,oldFont);
+                if (oldBitmap && oldBitmap!=HGDI_ERROR) SelectObject(dc,oldBitmap);
+                if (bitmap) DeleteObject(bitmap);
+                if (font) DeleteObject(font);
+                if (dc) DeleteDC(dc);
+            }
+        } gdi;
+        if (!gdi.dc) throw std::runtime_error("Cannot create presentation caption DC");
+        int fontHeight=(std::clamp)(int(h/34),16,72);
+        gdi.font=CreateFontW(-fontHeight,0,0,0,FW_SEMIBOLD,FALSE,FALSE,FALSE,DEFAULT_CHARSET,OUT_DEFAULT_PRECIS,
+                           CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH|FF_DONTCARE,L"Segoe UI");
+        if (!gdi.font) throw std::runtime_error("Cannot create presentation caption font");
+        gdi.oldFont=SelectObject(gdi.dc,gdi.font);
+        if (!gdi.oldFont || gdi.oldFont==HGDI_ERROR) throw std::runtime_error("Cannot select presentation caption font");
+
+        int padding=(std::max)(4,fontHeight/5);
+        int maxWidth=(std::min)(int(captionWidth),int(w-w/10));
+        int maxHeight=(std::min)(int(captionHeight),int(h/3));
+        int textWidth=maxWidth-padding*2;
+        int textHeight=maxHeight-padding*2;
+        if (textWidth<1 || textHeight<1) return;
+        RECT measured{0,0,textWidth,textHeight};
+        constexpr UINT flags=DT_CENTER|DT_TOP|DT_WORDBREAK|DT_NOPREFIX|DT_EDITCONTROL;
+        if (!DrawTextW(gdi.dc,word.data(),len,&measured,flags|DT_CALCRECT)) return;
+        int boxWidth=(std::clamp)(int(measured.right-measured.left)+2*padding,2*padding+1,maxWidth);
+        int boxHeight=(std::clamp)(int(measured.bottom-measured.top)+2*padding,2*padding+1,maxHeight);
+        BITMAPINFO bitmap{};
+        bitmap.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+        bitmap.bmiHeader.biWidth=boxWidth;
+        bitmap.bmiHeader.biHeight=-boxHeight;
+        bitmap.bmiHeader.biPlanes=1;
+        bitmap.bmiHeader.biBitCount=32;
+        bitmap.bmiHeader.biCompression=BI_RGB;
+        void* surface=nullptr;
+        gdi.bitmap=CreateDIBSection(gdi.dc,&bitmap,DIB_RGB_COLORS,&surface,nullptr,0);
+        if (!gdi.bitmap || !surface) throw std::runtime_error("Cannot allocate presentation caption bitmap");
+        gdi.oldBitmap=SelectObject(gdi.dc,gdi.bitmap);
+        if (!gdi.oldBitmap || gdi.oldBitmap==HGDI_ERROR) throw std::runtime_error("Cannot select presentation caption bitmap");
+        std::memset(surface,0,size_t(boxWidth)*boxHeight*4);
+        SetTextColor(gdi.dc,RGB(255,255,255));
+        SetBkMode(gdi.dc,TRANSPARENT);
+        RECT rect{padding,padding,boxWidth-padding,boxHeight-padding};
+        if (!DrawTextW(gdi.dc,word.data(),len,&rect,flags)) return;
+        if (!GdiFlush()) throw std::runtime_error("Cannot flush presentation caption bitmap");
+
+        if (captionPixels.empty()) captionPixels.resize(captionWidth*captionHeight);
+        const auto* bgra=static_cast<const BYTE*>(surface);
+        for (int row=0;row<boxHeight;++row) {
+            for (int col=0;col<boxWidth;++col) captionPixels[size_t(row)*captionWidth+col]=bgra[(size_t(row)*boxWidth+col)*4];
+        }
+        captionBounds={(int(w)-boxWidth)/2,int(h)-boxHeight-(std::max)(8,int(h/20)),boxWidth,boxHeight};
+        captionDirty=true;
+    }
+    void uploadCaption(ID3D12GraphicsCommandList* list,Slot& slot) {
+        if (!captionDirty) return;
+        const UINT w=UINT(captionBounds[2]),h=UINT(captionBounds[3]);
+        for (UINT row=0;row<h;++row)
+            std::memcpy(slot.mapped+captionOffset+row*captionWidth,captionPixels.data()+row*captionWidth,w);
+        transition(list,captionTexture.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_COPY_DEST);
+        D3D12_TEXTURE_COPY_LOCATION dest{},src{};
+        dest.pResource=captionTexture.Get();
+        dest.Type=D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+        src.pResource=slot.stream.Get();
+        src.Type=D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+        src.PlacedFootprint.Offset=captionOffset;
+        src.PlacedFootprint.Footprint={captionFormat,w,h,1,captionWidth};
+        list->CopyTextureRegion(&dest,0,0,0,&src,nullptr);
+        transition(list,captionTexture.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        captionDirty=false;
+    }
+    void bindPresentation(Slot& slot,const BePresentationFrame* frame,UINT w,UINT h) {
+        std::array<int32_t,16> params{};
+        bool dramatic=frame && frame->active && !frame->finished;
+        static const std::string empty;
+        updateCaption(dramatic ? frame->caption : empty,w,h);
+        if (frame && frame->active) {
+            std::copy_n(std::data(frame->grade)+1,8,params.begin());
+            params[8]=1;
+            params[9]=frame->grade[0];
+            if (dramatic) {
+                params[10]=int32_t(frame->fadeColor);
+                params[11]=frame->fadeOpacity;
+            }
+        }
+        std::copy(captionBounds.begin(),captionBounds.end(),params.begin()+12);
+        std::memcpy(slot.mapped+presentationOffset,params.data(),sizeof(params));
+    }
+#endif
     BYTE* stage(UINT64 bytes) {
         // Separate transfer lane is reused only after its synchronous fence.
         if (stagingSize<bytes) {
@@ -502,7 +649,11 @@ public:
 #ifndef BE_PROJECT_SPRITES
         dsv=heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV,1);
 #endif
+#ifdef BE_PRESENTATION
+        srvs=heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,shaderViewCount,true);
+#else
         srvs=heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,viewCount,true);
+#endif
         auto rt=rtvs->GetCPUDescriptorHandleForHeapStart();
         auto cpu=srvs->GetCPUDescriptorHandleForHeapStart();
         auto gpu=srvs->GetGPUDescriptorHandleForHeapStart();
@@ -517,6 +668,12 @@ public:
         }
 #ifdef BE_POST
         sceneRtv=rt; sceneSrv=cpu; sceneGpuSrv=gpu;
+#endif
+#ifdef BE_PRESENTATION
+        cpu.ptr+=srvStep; // t1 follows sceneColor (t0) in the post table.
+        auto coverage=textureDesc(captionWidth,captionHeight,1,captionFormat);
+        captionTexture=allocate(coverage,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+        device->CreateShaderResourceView(captionTexture.Get(),nullptr,cpu);
 #endif
     }
     BeD3D12(const BeD3D12&)=delete;
@@ -533,9 +690,11 @@ public:
     static bool validMesh(const float* data,size_t bytes) {
         return data && bytes && bytes%132==0 && bytes<=1048576*132;
     }
-    unsigned texture(unsigned w,unsigned h,unsigned layers,const BYTE* pixels) try {
+    unsigned texture(unsigned w,unsigned h,unsigned layers,const BYTE* pixels,bool bc7=false) try {
         if (!validTexture(w,h,layers,pixels)) return 0;
-        auto desc=textureDesc(w,h,layers,rgba);
+        auto desc=textureDesc(w,h,layers,bc7 ? DXGI_FORMAT_BC7_UNORM : rgba);
+        const UINT rows=bc7 ? (h+3)/4 : h;
+        const UINT rowBytes=bc7 ? ((w+3)/4)*16 : w*4;
         auto tex=allocate(desc,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST);
         D3D12_PLACED_SUBRESOURCE_FOOTPRINT layout[64]{};
         UINT64 bytes{};
@@ -544,9 +703,9 @@ public:
         BYTE* mapped=stage(bytes);
         for (UINT i=0;i<layers;++i) {
             BYTE* base=mapped+layout[i].Offset;
-            for (UINT y=0;y<h;++y) {
-                std::memcpy(base+y*layout[i].Footprint.RowPitch,pixels,w*4);
-                pixels+=w*4;
+            for (UINT y=0;y<rows;++y) {
+                std::memcpy(base+y*layout[i].Footprint.RowPitch,pixels,rowBytes);
+                pixels+=rowBytes;
             }
         }
         staging->Unmap(0,nullptr);
@@ -588,7 +747,11 @@ public:
 #ifdef BE_PROFILE_IDS
               ,BePerformanceStream* perf
 #endif
-              ,float indirect=0) {
+              ,float indirect=0
+#ifdef BE_PRESENTATION
+              ,const BePresentationFrame* presentation=nullptr
+#endif
+              ) {
         if (w<=0 || h<=0 || (!verifying && IsIconic(window))) return false;
 #ifdef BE_PROFILE_IDS
         const bool mainPass=!perf || perf->drawMain();
@@ -627,7 +790,7 @@ public:
         if (slot.textureRef.Get()!=tex.gpu.Get()) {
             slot.textureRef=tex.gpu;
             D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
-            srv.Format=rgba;
+            srv.Format=tex.gpu->GetDesc().Format;
             srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2DARRAY;
             srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
             srv.Texture2DArray.MipLevels=1;
@@ -720,9 +883,17 @@ public:
 #endif
 #ifdef BE_POST
         if (postPass) {
+#ifdef BE_PRESENTATION
+            bindPresentation(slot,presentation,UINT(w),UINT(h));
+            uploadCaption(list,slot);
+#endif
             list->OMSetRenderTargets(1,&slot.rtv,FALSE,nullptr);
             transition(list,sceneColor.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
             list->SetPipelineState(postPipeline.Get());
+#ifdef BE_PRESENTATION
+            list->SetGraphicsRootSignature(presentationRoot.Get());
+            list->SetGraphicsRootConstantBufferView(0,address);
+#endif
             list->SetGraphicsRootDescriptorTable(1,sceneGpuSrv);
             list->DrawInstanced(3,1,0,0);
             transition(list,sceneColor.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);

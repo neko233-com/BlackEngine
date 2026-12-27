@@ -18,6 +18,8 @@ pub class Queue {
     skipped:int64;
     retried:int64;
     current:int64;
+    cursor:int64;
+    serial:int64;
     positions:Map<string,int64>;
     pub fn Enqueue(path:string,hash:string,max_attempts:int64)->bool{
         if(path==""){return false;}
@@ -31,11 +33,11 @@ pub class Queue {
             return true;
         }
         let job=self.jobs.Get(at as int32);
-        if(job.state=="pending" || job.state=="running"){
-            // Coalesce duplicates while work is in flight; keep the newest content hash.
-            if(job.hash!=hash){job.hash=hash;job.revision+=1;}
+        if(job.state=="pending"){
+            if(job.hash!=hash){job.hash=hash;job.attempts=0;job.error="";job.max_attempts=budget;}
             return false;
         }
+        if(job.state=="running" && job.hash==hash){return false;}
         if(job.state=="done" && job.hash==hash){
             self.skipped+=1;
             return false;
@@ -45,24 +47,39 @@ pub class Queue {
         job.max_attempts=budget;
         job.error="";
         job.state="pending";
+        self.cursor=Math.Imin(self.cursor,at);
+        if(self.current==at){self.current= -1;}
         job.revision+=1;
         self.revision+=1;
         return true;
     }
     pub fn Next()->int64{
         if(self.current>=0){return self.current;}
-        var i:int64=0;
-        while(i<self.jobs.Len()){
-            let job=self.jobs.Get(i as int32);
-            if(job.state=="pending"){
-                job.state="running";
-                job.attempts+=1;
-                self.current=i;
-                return i;
-            }
-            i+=1;
+        self.current=self.Claim();
+        return self.current;
+    }
+    // Independent workers take distinct tickets. Never rewind to the start
+    // for every completion, even if the queue holds tens of thousands of rows.
+    pub fn Claim()->int64{
+        while(self.cursor<self.jobs.Len()){
+            let i=self.cursor;self.cursor+=1;
+            if(self.Start(i)){return i;}
         }
         return -1;
+    }
+    pub fn Start(i:int64)->bool{
+        if(i<0 || i>=self.jobs.Len()){return false;}
+        let job=self.jobs.Get(i as int32);
+        if(job.state!="pending"){return false;}
+        self.serial+=1;job.revision=self.serial;
+        job.state="running";job.attempts+=1;return true;
+    }
+    pub fn Finish(i:int64,ticket:int64,error:string)->bool{
+        if(i<0 || i>=self.jobs.Len()){return false;}
+        let job=self.jobs.Get(i as int32);
+        if(job.state!="running" || job.revision!=ticket){return false;}
+        if(error==""){return self.Complete(i);}
+        self.Fail(i,error);return true;
     }
     pub fn Complete(index:int64)->bool{
         if(index<0 || index>=self.jobs.Len()){return false;}
@@ -83,6 +100,7 @@ pub class Queue {
         job.error=error;
         if(job.attempts<job.max_attempts){
             job.state="pending";
+            self.cursor=Math.Imin(self.cursor,index);
             self.retried+=1;
         }else{
             job.state="failed";
@@ -106,6 +124,7 @@ pub class Queue {
         let job=self.jobs.Get(at as int32);
         if(job.state!="done"){return false;}
         job.state="pending";
+        self.cursor=Math.Imin(self.cursor,at);
         job.attempts=0;
         job.error="";
         job.revision+=1;
@@ -116,11 +135,12 @@ pub class Queue {
         self.jobs.Clear();
         self.positions.Clear();
         self.current=-1;
+        self.cursor=0;
     }
 }
 
 pub fn Queue()->Queue{
-    return new Queue{jobs:List.New(),revision:0,completed:0,skipped:0,retried:0,current:-1,positions:Map.New()};
+    return new Queue{jobs:List.New(),revision:0,completed:0,skipped:0,retried:0,current:-1,cursor:0,serial:0,positions:Map.New()};
 }
 
 // Normalize the same way AssetIndex does: backslashes to slashes and
@@ -130,7 +150,7 @@ fn LowerPath(p:string)->string{
     return p.Replace("\\","/").ToLower();
 }
 
-fn Find(q:Queue,path:string)->int64{
+pub fn Find(q:Queue,path:string)->int64{
     let key=LowerPath(path);
     if(q.positions.Has(key)){return q.positions.Get(key);}
     return -1;

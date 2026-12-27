@@ -18,6 +18,9 @@ param(
     [string]$Jdk='',
     [string]$Keystore, [string]$KeyAlias,
     [string]$UpdateUrl, [string]$PublicKey, [switch]$DevelopmentFeed, [switch]$Bundle, [string]$AssetGroup,
+    [string]$PresentationUrl, [string]$PresentationPublicKey, [string]$PresentationChannel,
+    [string]$PresentationLoopbackCA,
+    [string]$SignedCodeUrl, [string]$SignedCodePublicKey, [string]$SignedCodeChannel, [long]$SignedCodeMinimumEpoch,
     [ValidateRange(240,8192)][int]$Width=1920,
     [ValidateRange(240,8192)][int]$Height=1080,
     [string]$IconDir="$PSScriptRoot/../assets/branding/default",
@@ -30,12 +33,78 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/player-boundary.ps1"
-foreach ($path in $Entry,$ComparisonEntry,$ProbeVariantEntry,$BaseScene,$MainScene,$BaseTexture,$BaseAudio,$PublicKey) {
+foreach ($path in $Entry,$ComparisonEntry,$ProbeVariantEntry,$BaseScene,$MainScene,$BaseTexture,$BaseAudio,$PublicKey,$PresentationPublicKey,$PresentationLoopbackCA,$SignedCodePublicKey) {
     Assert-BePlayerInput $path
 }
 $root = Split-Path -Parent $PSScriptRoot
 . (Join-Path $PSScriptRoot 'wang.ps1')
 $comparison=$PSBoundParameters.ContainsKey('ComparisonEntry') -or $PSBoundParameters.ContainsKey('ComparisonSources')
+$presentation=[bool]($PresentationUrl -or $PresentationPublicKey -or $PresentationChannel)
+$signedCode=[bool]($SignedCodeUrl -or $SignedCodePublicKey -or $SignedCodeChannel -or $SignedCodeMinimumEpoch)
+$presentationKey=''
+if ($presentation) {
+    if (!$Project -or !$Game -or !$PresentationUrl -or !$PresentationPublicKey -or
+        $PresentationChannel -cnotmatch '\A[a-z][a-z0-9_-]{0,31}\z' -or
+        $PresentationUrl.Length -gt 1024 -or $Package -cnotmatch '\A[a-z][a-z0-9]{0,31}(\.[a-z][a-z0-9]{0,31}){2,}\z' -or
+        $DevelopmentFeed -or $PostProbe -or $MeasureFrames -or $comparison -or $ProbeVariantEntry) {
+        throw 'Presentation channel requires a formal Android project, scoped package identity and pinned publisher'
+    }
+    . "$PSScriptRoot/android/build-tooling/transport.ps1"
+    $endpoint=Resolve-AndroidFeed $PresentationUrl
+    if ($endpoint.Policy) { throw 'Android presentation feed requires HTTPS' }
+    $PresentationUrl=$endpoint.Address
+    $publisher=Get-Item -LiteralPath $PresentationPublicKey -Force
+    if ($publisher.PSIsContainer -or $publisher.LinkType -or ($publisher.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        $publisher.Length -ne 91) { throw 'PresentationPublicKey requires a regular canonical P-256 SPKI key' }
+    $pub=[IO.File]::ReadAllBytes($publisher.FullName)
+    if (![Convert]::ToHexStringLower($pub).StartsWith('3059301306072a8648ce3d020106082a8648ce3d03010703420004')) {
+        throw 'PresentationPublicKey requires canonical uncompressed P-256 SPKI'
+    }
+    $ec=[Security.Cryptography.ECDsa]::Create()
+    try {
+        $n=0
+        $ec.ImportSubjectPublicKeyInfo($pub,[ref]$n)
+        if ($n -ne $pub.Length) { throw 'Invalid presentation publisher key' }
+    } finally { $ec.Dispose() }
+    $presentationKey=[Convert]::ToBase64String($pub)
+}
+if ($signedCode) {
+    if (!$Project -or !$Game -or !$SignedCodeUrl -or !$SignedCodePublicKey -or $SignedCodeMinimumEpoch -lt 1 -or
+        $SignedCodeChannel -cnotmatch '\A[a-z][a-z0-9_-]{0,31}\z' -or $SignedCodeUrl.Length -gt 1024 -or
+        $Package -cnotmatch '\A[a-z][a-z0-9]{0,31}(\.[a-z][a-z0-9]{0,31}){2,}\z' -or
+        $DevelopmentFeed -or $PostProbe -or $MeasureFrames -or $comparison -or $ProbeVariantEntry) {
+        throw 'Signed code channel requires a formal scoped Android project, HTTPS object, Ed25519 public key and positive base epoch'
+    }
+    . "$PSScriptRoot/android/build-tooling/transport.ps1"
+    $endpoint=Resolve-AndroidFeed $SignedCodeUrl
+    if ($endpoint.Policy -or ([uri]$endpoint.Address).AbsolutePath -cnotmatch '/[a-zA-Z0-9][a-zA-Z0-9._-]{0,127}\z' -or
+        $SignedCodeUrl.EndsWith('/')) { throw 'Android signed code feed requires an explicit HTTPS object filename' }
+    $SignedCodeUrl=$endpoint.Address
+    $publisher=Get-Item -LiteralPath $SignedCodePublicKey -Force
+    if ($publisher.PSIsContainer -or $publisher.LinkType -or ($publisher.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+        $publisher.Length -ne 32) { throw 'SignedCodePublicKey requires a regular 32-byte raw Ed25519 public key' }
+    $codeKey=[Convert]::ToBase64String([IO.File]::ReadAllBytes($publisher.FullName))
+    $sdkPlan=& "$PSScriptRoot/android/build-embed.ps1" -Action plan -Root $root -PublisherArchives | ConvertFrom-Json
+    if(!$sdkPlan.publisherSupported){throw "[blocked] Approved Android Embed $($sdkPlan.wangReleaseTag) does not expose protected signed WBC activation"}
+}
+if ($PresentationLoopbackCA) {
+    if (!$presentation -or !$OutDir -or $UpdateUrl -or $Bundle -or $AppBundle -or $Keystore -or $KeyAlias -or $signedCode -or
+        $Package -cnotmatch '\Acom\.blackengine\.presentationproof\.p[a-f0-9]{24}\z' -or
+        ([uri]$PresentationUrl).Host -cne '127.0.0.1') {
+        throw 'Application-scoped loopback CA is limited to an isolated HTTPS presentation probe APK'
+    }
+    $probePath=[IO.Path]::GetRelativePath($root,[IO.Path]::GetFullPath($OutDir)).Replace('\','/')
+    if($probePath -cnotmatch '\Abuild/android-presentation-proof/[a-f0-9]{32}/apk\z'){
+        throw 'Unexpected presentation probe output directory'
+    }
+    $fixtureCA=Get-Item -LiteralPath $PresentationLoopbackCA -Force
+    if($fixtureCA.PSIsContainer -or $fixtureCA.LinkType -or ($fixtureCA.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+       $fixtureCA.Length -lt 128 -or $fixtureCA.Length -gt 8192){throw 'Expected a regular presentation proof CA certificate'}
+    $certText=[IO.File]::ReadAllText($fixtureCA.FullName)
+    if($certText -cnotmatch '\A-----BEGIN CERTIFICATE-----[\r\n]+[A-Za-z0-9+/=\r\n]+-----END CERTIFICATE-----[\r\n]*\z'){
+        throw 'Presentation proof accepts one PEM certificate and no key material'
+    }
+}
 if ($comparison -or $PSBoundParameters.ContainsKey('ProbeVariantEntry')) {
     $bridge = $comparison ? 'preview/comparison.hpp' : 'tests/variant.hpp'
     if (!(Test-Path -LiteralPath "$PSScriptRoot/android/$bridge" -PathType Leaf)) {
@@ -183,12 +252,13 @@ if ($BaseTexture) {
     $asset = Get-Item -LiteralPath $BaseTexture
     if ($asset.Extension -ne '.betex' -or $asset.Length -gt 16777228) { throw 'Invalid base texture' }
     $pixels = [IO.File]::ReadAllBytes($asset.FullName)
-    if ($Sprites -and ($pixels.Length -ne 1048588 -or $pixels[3] -ne 49 -or
-        [BitConverter]::ToUInt32($pixels,4) -ne 512 -or [BitConverter]::ToUInt32($pixels,8) -ne 512)) {
-        throw 'Sprite atlas must be BTX1 512x512'
-    }
     $textureDepth = 0
-    & "$PSScriptRoot/update-player.ps1" -Texture -ValidatePayload $pixels -LayerCount ([ref]$textureDepth)
+    try {
+        & "$PSScriptRoot/update-player.ps1" -Texture -EmbeddedPlatform android -Sprites:$Sprites -ValidatePayload $pixels -LayerCount ([ref]$textureDepth)
+    } catch {
+        if ($Sprites) { throw 'Sprite atlas must be a single 512x512 BTX1 or BTA4 texture' }
+        throw
+    }
 }
 # A non-default group remains the startup scene. The separately cooked
 # project main mesh is an asset only; never use it to mask an invalid base.
@@ -228,7 +298,7 @@ if ($DevelopmentFeed) {
     $Package += '.dev'
     $Name += '-dev'
 } elseif ([bool]$UpdateUrl -ne [bool]$PublicKey) { throw 'Supply both -UpdateUrl and -PublicKey for signed BE1/BE2/BE3 updates' }
-$permission = ''
+$permission = if($presentation -or $signedCode){'<uses-permission android:name="android.permission.INTERNET"/>'}else{''}
 $networkPolicy = ''
 $networkAttribute = ''
 $key = ''
@@ -242,6 +312,10 @@ if ($UpdateUrl) {
         $networkAttribute = 'android:networkSecurityConfig="@xml/be_network"'
     }
     $permission = '<uses-permission android:name="android.permission.INTERNET"/>'
+}
+if($PresentationLoopbackCA){
+    $networkPolicy='<network-security-config><domain-config cleartextTrafficPermitted="false"><domain includeSubdomains="false">127.0.0.1</domain><trust-anchors><certificates src="@raw/be_presentation_proof_ca"/></trust-anchors></domain-config></network-security-config>'
+    $networkAttribute='android:networkSecurityConfig="@xml/be_network"'
 }
 if ($PublicKey) {
     $bytes = [IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $PublicKey).Path)
@@ -336,14 +410,36 @@ try {
     if ($particles -ne ('src/BePlayerVfx.wang' -cin $expectedModules.compiled)) {
         throw 'Android particle settings differ from the staged WBC modules. Rebuild the player.'
     }
-    $spirv = & "$PSScriptRoot/android/compile-vulkan.ps1" -Ndk $Ndk -Sprites:$Sprites -Particles:$particles -PostVolume $postVolume
-    & "$PSScriptRoot/android/build-embed.ps1" -Action build -Root $root | ForEach-Object { Write-Host ([string]$_) }
-    $embedBuild = & "$PSScriptRoot/android/build-embed.ps1" -Action status -Root $root | ConvertFrom-Json -AsHashtable -DateKind String
+    $spirv = & "$PSScriptRoot/android/compile-vulkan.ps1" -Ndk $Ndk -Sprites:$Sprites -Particles:$particles -PostVolume $postVolume -DynamicPost:$presentation
+    if ($presentation) {
+        $presentationEntry="$PSScriptRoot/ios/PresentationRuntime.wang"
+        $runtime="$work/presentation.wanglib"
+        $null=Invoke-BeProcess $wang @('check',$presentationEntry,'--ownership') 90 -SlotWaitSeconds 30
+        $null=Invoke-BeProcess $wang @('build-lib',$presentationEntry,'-o',$runtime,'--target','android') 150 -SlotWaitSeconds 30
+        $receipt=Get-Content -LiteralPath "$work/presentation.pack.json" -Raw | ConvertFrom-Json
+        if ($receipt.archive -cne 'wanglib/1' -or $receipt.target -cne 'wanglib-android' -or
+            !$receipt.execution.wbc_complete -or $receipt.execution.native_slab_present -or
+            $receipt.execution.hot_update_native_allowed -or $receipt.execution.skipped_functions -ne 0 -or
+            $receipt.execution.unresolved_methods -ne 0) { throw 'Presentation runtime requires a complete interpreter-only Android archive' }
+        $runtimeItem=Get-Item -LiteralPath $runtime -Force
+        if ($runtimeItem.PSIsContainer -or $runtimeItem.LinkType -or $runtimeItem.Length -lt 8 -or $runtimeItem.Length -gt 4MB) {
+            throw 'Invalid bounded Android presentation archive'
+        }
+        $baseGrade=if($postVolume){
+            @([int]$postVolume.enabled) + @('brightness','contrast','saturation','vignette_strength','vignette_radius','bloom_threshold','bloom_strength','tonemap' |
+                ForEach-Object {[int]$postVolume[$_]})
+        }else{@(0,0,256,256,0,256,190,0,0)}
+        $runtimeDigest=(Get-FileHash -LiteralPath $runtime -Algorithm SHA256).Hash.ToLowerInvariant()
+        $client=@('be.android-presentation/1',$PresentationUrl,$PresentationChannel,$presentationKey,$runtimeDigest,$Package,($baseGrade -join ',')) -join "`n"
+    }
+    & "$PSScriptRoot/android/build-embed.ps1" -Action build -Root $root -PublisherArchives:$signedCode | ForEach-Object { Write-Host ([string]$_) }
+    $embedBuild = & "$PSScriptRoot/android/build-embed.ps1" -Action status -Root $root -PublisherArchives:$signedCode | ConvertFrom-Json -AsHashtable -DateKind String
     if(!$embedBuild.verified){throw 'Android Wang Embed Release libraries failed 16 KB or compiler-hash verification'}
     $embedLibraries = @{}
     foreach ($library in @($embedBuild.libraries)) { $embedLibraries[[string]$library.abi] = [string]$library.libraryPath }
     $jniSource = Join-Path $work 'android-player.cpp'
-    & "$PSScriptRoot/android/emit-player-embed.ps1" -OutFile $jniSource -Particles:$particles
+    if($signedCode){Copy-Item -LiteralPath $embedBuild.publisherHeader -Destination "$work/be-publisher-embed.h"}
+    & "$PSScriptRoot/android/emit-player-embed.ps1" -OutFile $jniSource -Particles:$particles -Presentation:$presentation -ProtectedCode:$signedCode
     $abis = [ordered]@{ 'x86_64' = 'x86_64-linux-android'; 'arm64-v8a' = 'aarch64-linux-android' }
     foreach ($abi in $abis.Keys) {
         if (!$embedLibraries.Contains($abi)) { throw "Wang Embed library missing for Android ABI $abi" }
@@ -372,6 +468,10 @@ try {
     if ($networkPolicy) {
         [void][IO.Directory]::CreateDirectory("$work/res/xml")
         [IO.File]::WriteAllText("$work/res/xml/be_network.xml",$networkPolicy)
+    }
+    if($PresentationLoopbackCA){
+        [void][IO.Directory]::CreateDirectory("$work/res/raw")
+        [IO.File]::WriteAllText("$work/res/raw/be_presentation_proof_ca.pem",$certText)
     }
     Invoke-Tool $aapt2 @('compile','--no-crunch','--dir',"$work/res",'-o',"$work/icons.zip")
     $manifest = @"
@@ -465,6 +565,17 @@ try {
             if ($archive.GetEntry($path)) { throw "Duplicate player module file: $path" }
             $content=$archive.CreateEntry($path,'NoCompression').Open()
             try { $content.Write($set.Files[$moduleLeaf]) } finally { $content.Dispose() }
+        }
+        if ($presentation) {
+            $meta=$archive.CreateEntry('assets/presentation/client.txt','NoCompression').Open()
+            try { $meta.Write([Text.Encoding]::ASCII.GetBytes($client)) } finally { $meta.Dispose() }
+            [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,$runtime,'assets/presentation/runtime.wanglib','NoCompression') | Out-Null
+        }
+        if($signedCode){
+            $codeClient=@('be.android-protected-code/1',$SignedCodeUrl,$Package,$SignedCodeChannel,$codeKey,
+                $SignedCodeMinimumEpoch.ToString([Globalization.CultureInfo]::InvariantCulture)) -join "`n"
+            $meta=$archive.CreateEntry('assets/signed-code/client.txt','NoCompression').Open()
+            try{$meta.Write([Text.Encoding]::ASCII.GetBytes($codeClient))}finally{$meta.Dispose()}
         }
         if ($archive.GetEntry('assets/base.bemesh') -or $archive.GetEntry('assets/main.bemesh')) { throw 'Unexpected staged scene' }
         # Bundletool imports exactly these same APK assets into the base module.

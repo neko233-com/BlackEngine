@@ -1,8 +1,8 @@
 # Independent channels, then BE4: hot replacement and offline restart.
 # No player process receives a source asset path.
 param([string]$Exe,[string]$OutputDir,[string]$BaseTexture,[string]$BaseAudio,[string]$Scene,[string]$GraphRgb,[string]$BaseScene,
-      [switch]$Game,[string]$Project,[switch]$Portrait,[switch]$Sprites,[System.Collections.IDictionary]$Identity,
-      [ValidateSet('wgl','d3d12')][string]$GraphicsBackend='wgl')
+      [switch]$Game,[string]$Project,[switch]$Portrait,[switch]$Sprites,[System.Collections.IDictionary]$Identity,[string]$ProbeAtlas,
+      [ValidateSet('d3d12')][string]$GraphicsBackend='d3d12')
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/renderer-probe.ps1"
 $rendererName = $GraphicsBackend.ToUpperInvariant()
@@ -52,7 +52,7 @@ $updater = Join-Path (Split-Path -Parent $Exe) 'update-player.ps1'
 $bundleUpdater = Join-Path (Split-Path -Parent $Exe) 'update-bundle.ps1'
 $embeddedDepth = 1
 if ($BaseTexture) {
-    & $updater -Texture -ValidatePayload ([IO.File]::ReadAllBytes($BaseTexture)) -LayerCount ([ref]$embeddedDepth)
+    & $updater -Texture -EmbeddedPlatform windows -ValidatePayload ([IO.File]::ReadAllBytes($BaseTexture)) -LayerCount ([ref]$embeddedDepth)
     $textureDigest = (Get-FileHash -LiteralPath $BaseTexture).Hash
 }
 if ($BaseScene) {

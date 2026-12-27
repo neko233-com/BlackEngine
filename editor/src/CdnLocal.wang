@@ -1,0 +1,61 @@
+import os;
+import "Host.wang" as host;
+import "ExtensionWorker.wang" as shell;
+@Version("1")
+
+class Job {task:Task;reply:Channel<string>;signal:string;stamp:int64;}
+fn Run(program:string,engine:string,request:string,reply:Channel<string>){
+    let data=Json.Parse(request);
+    let args:List<string> = ["-NoProfile","-NonInteractive","-File",engine+"/editor/tools/cdn-local.ps1"];
+    for key in ["Project","Port","Mode","Ticket","Owner"]{
+        args.Push("-"+key);args.Push(Json.AsString(Json.Get(data,key)));
+    }
+    let result=Sys.Exec(program,args,engine);
+    reply.TrySend(Json.AsString(Json.Get(result,"stderr")).Trim());
+}
+pub class Supervisor {
+    jobs:List<Job>;
+    pub fn Busy()->bool{return self.jobs.Len()>0;}
+    pub fn Start(engine:string,project:string,port:int64,mode:string)->bool{
+        if(self.Busy() || host.IsWindows()){return false;}
+        let program=shell.TrustedShell(project);
+        let id=host.NewRoom();
+        let signal="/tmp/be-cdn-"+id;
+        if(program=="" || id=="" || !host.PhysicalPath(engine+"/editor/tools/cdn-local.ps1","file") ||
+            !host.PhysicalPath(project,"dir") || !host.CreateExclusive(signal,"run")){return false;}
+        var lib="libc.so.6";if(os.platform()=="macos"){lib="libSystem.B.dylib";}
+        let pid=Ptr.CallI32(Ptr.Resolve(lib,"getpid"));
+        let data=Json.Object();
+        Json.Put(data,"Project",Json.FromString(project));Json.Put(data,"Owner",Json.FromString(ToString(pid)));
+        Json.Put(data,"Ticket",Json.FromString(id));Json.Put(data,"Mode",Json.FromString(mode));
+        Json.Put(data,"Port",Json.FromString(ToString(port)));
+        let reply:Channel<string> = Channel.Create(1);
+        let task=Task.Launch(Run,program,engine,Json.Stringify(data),reply);
+        self.jobs.Push(new Job{task:task,reply:reply,signal:signal,stamp:0});
+        return true;
+    }
+    pub fn Stop()->string{
+        if(!self.Busy()){return "";}
+        let job=self.jobs.Get(0);
+        host.RemovePath(job.signal);
+        let joined=job.task.Join();
+        var result="";
+        if(joined && job.reply.Len()>0){result=job.reply.Receive();}
+        job.reply.Close();
+        host.RemovePath(job.signal+".log");
+        self.jobs.Clear();return result;
+    }
+    pub fn Poll()->string{
+        let job=self.jobs.Get(0);
+        if(job.task.IsDone()){return "!"+self.Stop();}
+        let now=Time.NowMs();
+        if(now-job.stamp<250){return "";}
+        job.stamp=now;
+        let file=job.signal+".log";
+        if(!host.Exists(file)){return "";}
+        let blob=host.BoundedSnapshot(file,65536,true,1);
+        if(Ptr.IsNull(blob.data)){return "";}
+        let text=host.DecodeText(blob,true);Ptr.Free(blob.data);return text;
+    }
+}
+pub fn New()->Supervisor{return new Supervisor{jobs:List.New()};}

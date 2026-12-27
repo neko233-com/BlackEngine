@@ -118,6 +118,11 @@ public final class VulkanLoopTest implements Vulkan.Clock, Vulkan.Renderer {
     }
 
     public static void main(String[] args) throws Exception {
+        require(Vulkan.fasterSameResolution(60f,1920,1080,1920,1080,120f) == 120f);
+        require(Vulkan.fasterSameResolution(120f,1920,1080,1920,1080,144f) == 144f);
+        require(Vulkan.fasterSameResolution(144f,1920,1080,1280,720,240f) == 144f);
+        require(Vulkan.fasterSameResolution(144f,1920,1080,1920,1080,Float.NaN) == 144f);
+        require(Vulkan.fasterSameResolution(144f,1920,1080,1920,1080,60f) == 144f);
         FutureTask<Vulkan.Loop> run = new FutureTask<>(() -> {
             new VulkanLoopTest().failure();
             new VulkanLoopTest().drawFailure();

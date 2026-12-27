@@ -1,6 +1,6 @@
 # 制作排期与资产标签
 
-独立的 Wang 模型 `ProjectBoard.wang` 通过 `ProductionBoard` 管理任务和资产标签。编辑器将它们保存在项目的 `Editor/production.tsv`。模型不读写文件，不解析真实文件位置，也不运行项目脚本。其他宿主可直接使用 TSV 字符串和 JSON 操作对象。
+独立的 Wang 模型 `ProjectBoard.wang` 通过 `ProductionBoard` 管理任务和资产标签。编辑器将它们保存在项目的 `PM/production.tsv`。模型不读写文件，不解析真实文件位置，也不运行项目脚本。其他宿主可直接使用 TSV 字符串和 JSON 操作对象。
 
 ## 文件格式
 
@@ -42,7 +42,7 @@ asset	assets/角色/挥手.clip	角色,动作
 
 标签行固定为三列，即 `asset`、`path`、`tags`。后两列对应 `TaggedFile`。标签用英文逗号分隔，每个标签允许 1 至 64 个字符，可使用中文。忽略大小写后，同一路径只能出现一次，同一条记录不能包含重复标签。删除标签时通过接口传空串，文件中移除整条记录。
 
-相对路径最多 240 个字符，使用正斜杠。允许 `assets/`、`src/`、`Editor/` 下的多级文件，以及根目录的 `blackengine.project.json`、`game.settings.json`、`gamepad.settings.json`、`keyboard.settings.json`、`player.settings.json` 和 `wang.toml`。禁止绝对路径、连续斜杠、反斜杠、`..`、隐藏路径段、设备名、尾部句点、冒号及 Windows 文件名非法字符。这里只检查路径文本，宿主访问磁盘前仍需验证目录和文件。
+相对路径最多 240 个字符，使用正斜杠。允许 `PM/`、`assets/`、`src/`、`Editor/` 下的多级文件，以及根目录的 `blackengine.project.json`、`game.settings.json`、`gamepad.settings.json`、`keyboard.settings.json`、`player.settings.json` 和 `wang.toml`。禁止绝对路径、连续斜杠、反斜杠、`..`、隐藏路径段、设备名、尾部句点、冒号及 Windows 文件名非法字符。这里只检查路径文本，宿主访问磁盘前仍需验证目录和文件。
 
 字段内禁止 Tab、回车、换行、控制字符、BOM、双向控制符和 Unicode 行分隔符。标题、负责人、单个标签、详情值、资源名、普通环节名、改版名和改向依据禁止首尾空白，也不能以 `=`、`+`、`-`、`@` 开头。
 

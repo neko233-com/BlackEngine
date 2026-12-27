@@ -1,7 +1,50 @@
 // Project code. Same gameplay and target positions as the reference replay.
 // One 17 x vec4 buffer per game instance. No scene traversal in the tick.
 import "Demo3d.wang" as game;
+import jsonwire;
 @Version("1")
+
+let SNAPSHOT_FORMAT: string = "be.demo3d-state/1";
+let MAX_TARGETS: int64 = 15;
+
+fn Cell(row: json, index: int32) -> json {
+    return Json.Get(row, "[" + ToString(index) + "]");
+}
+
+fn Number(value: json, lo: float64, hi: float64) -> bool {
+    let kind = Json.Type(value);
+    if (kind != "int" && kind != "float") { return false; }
+    let number = Json.AsF64(value);
+    return number >= lo && number <= hi;
+}
+
+fn Integer(value: json, lo: int64, hi: int64) -> bool {
+    if (!Number(value, lo as float64, hi as float64)) { return false; }
+    return Json.Stringify(value) == Json.Stringify(Json.FromI64(Json.AsI64(value)));
+}
+
+fn SnapshotSyntax(snapshot: string) -> bool {
+    let raw = snapshot.AsBytes();
+    let scan = jsonwire.scan_window(raw, 0, raw.Len(), 4096, 4, 256);
+    if (!scan.ok) { return false; }
+    for index in 0..scan.tokens.Len() {
+        let token = scan.tokens.Get(index);
+        if (token.kind == "string") {
+            if (raw.Slice(token.start + 1, token.end - 1).AsString() != SNAPSHOT_FORMAT) { return false; }
+        } else if (token.kind == "number") {
+            let length = token.end - token.start;
+            if (length > 40) { return false; }
+            let number = raw.Slice(token.start, token.end).AsString().ToLower();
+            let exponent = number.IndexOf("e");
+            if (exponent >= 0) {
+                var suffix = number.Substr(exponent + 1, number.Len() - exponent - 1);
+                if (suffix.StartsWith("-") || suffix.StartsWith("+")) { suffix = suffix.Substr(1, suffix.Len() - 1); }
+                if (suffix.Len() > 3 || suffix.ToI64() > 200) { return false; }
+            }
+        } else if (token.kind == "object_start" || token.kind == "null") { return false; }
+    }
+    return true;
+}
 
 pub class Session {
     state: game.State;
@@ -27,12 +70,83 @@ pub class Session {
         self.poses.Set((i + 2) as int32, z);
         self.poses.Set((i + 3) as int32, angle);
     }
+
+    fn Restore(snapshot: string) -> bool {
+        if (!SnapshotSyntax(snapshot)) { return false; }
+        let doc = Json.Parse(snapshot);
+        if (Json.Type(doc) != "array" || Json.Len(doc) != 11 ||
+            Json.AsString(Cell(doc, 0)) != SNAPSHOT_FORMAT ||
+            !Integer(Cell(doc, 1), 1, 4) || !Number(Cell(doc, 2), 0.0, 1.0e12) ||
+            !Integer(Cell(doc, 8), 0, MAX_TARGETS) || !Number(Cell(doc, 9), 0.0, 0.5)) { return false; }
+        for index in 3..8 {
+            if (!Number(Cell(doc, index as int32), -1.0e12, 1.0e12)) { return false; }
+        }
+        let rows = Cell(doc, 10);
+        if (Json.Type(rows) != "array" || Json.Len(rows) > MAX_TARGETS) { return false; }
+        let targets: List<game.Target> = List.New();
+        var taken: int64 = 0;
+        for index in 0..Json.Len(rows) {
+            let row = Cell(rows, index as int32);
+            if (Json.Type(row) != "array" || Json.Len(row) != 4 || Json.Type(Cell(row, 3)) != "bool") { return false; }
+            for axis in 0..3 {
+                if (!Number(Cell(row, axis as int32), -1.0e6, 1.0e6)) { return false; }
+            }
+            let picked = Json.AsBool(Cell(row, 3));
+            if (picked) { taken += 1; }
+            targets.Push(new game.Target { x: Json.AsF64(Cell(row, 0)), y: Json.AsF64(Cell(row, 1)),
+                z: Json.AsF64(Cell(row, 2)), taken: picked });
+        }
+        if (taken != Json.AsI64(Cell(doc, 8))) { return false; }
+        let restored = new game.State { t: Json.AsF64(Cell(doc, 2)), yaw: Json.AsF64(Cell(doc, 3)),
+            cam_yaw: Json.AsF64(Cell(doc, 4)), px: Json.AsF64(Cell(doc, 5)), py: Json.AsF64(Cell(doc, 6)),
+            pz: Json.AsF64(Cell(doc, 7)), score: taken, flash: Json.AsF64(Cell(doc, 9)), targets: targets };
+        self.state = restored;
+        self.speed = Json.AsI64(Cell(doc, 1));
+        return true;
+    }
 }
 
 pub fn start(speed: int64) -> Session {
     let poses: List<float64> = List.New();
     while (poses.Len() < 68) { poses.Push(0.0); }
     return new Session { state: game.InitialState(), speed: speed, poses: poses };
+}
+
+// A detached state checkpoint. Render residency and output buffers belong to
+// the owning Session and are rebuilt in the replacement by start + frame(0).
+pub fn StateCheckpointVersion() -> int64 { return 1; }
+
+pub fn CaptureState(session: Session) -> string {
+    let state = session.state;
+    let doc = Json.Array();
+    Json.Push(doc, Json.FromString(SNAPSHOT_FORMAT));
+    Json.Push(doc, Json.FromI64(session.speed));
+    Json.Push(doc, Json.FromF64(state.t));
+    Json.Push(doc, Json.FromF64(state.yaw));
+    Json.Push(doc, Json.FromF64(state.cam_yaw));
+    Json.Push(doc, Json.FromF64(state.px));
+    Json.Push(doc, Json.FromF64(state.py));
+    Json.Push(doc, Json.FromF64(state.pz));
+    Json.Push(doc, Json.FromI64(state.score));
+    Json.Push(doc, Json.FromF64(state.flash));
+    let targets = Json.Array();
+    for index in 0..state.targets.Len() {
+        let target = state.targets.Get(index);
+        let row = Json.Array();
+        Json.Push(row, Json.FromF64(target.x));
+        Json.Push(row, Json.FromF64(target.y));
+        Json.Push(row, Json.FromF64(target.z));
+        Json.Push(row, Json.FromBool(target.taken));
+        Json.Push(targets, row);
+    }
+    Json.Push(doc, targets);
+    return Json.Stringify(doc);
+}
+
+pub fn RestoreState(session: Session, snapshot: string) -> bool {
+    if (!session.Restore(snapshot)) { return false; }
+    frame(session, 0, 0);
+    return true;
 }
 
 // The session owns the pose buffer. Read session.poses after each frame.

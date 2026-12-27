@@ -1,0 +1,198 @@
+// Native desktop Player owner for signed BEPRES1 cohorts. A download worker
+// never touches renderer or director state. The tick owner commits a complete
+// verified snapshot before publishing the prepared Wang generation.
+import os;
+import jsonwire;
+import "../platform/PlayerFeedHttp.wang" as http;
+import "PresentationFeed.wang" as feed;
+import "LivePresentation.wang" as live;
+import "apple/PresentationTrust.wang" as apple;
+import "linux/PresentationTrust.wang" as linux;
+@Version("1")
+
+let FILE_LIMIT:int64=1048576;
+let RECORD_LIMIT:int64=4300000;
+let INTERVAL:int64=30000;
+
+class PinnedKey implements feed.SignatureVerifier {
+    darwin:apple.Verifier;
+    unix:linux.Verifier;
+
+    fn Valid()->bool{return self.darwin.Valid() || self.unix.Valid();}
+
+    fn Verify(message:string,signatureBase64:string)->bool {
+        if(self.darwin.Valid()){return self.darwin.Verify(message,signatureBase64);}
+        return self.unix.Verify(message,signatureBase64);
+    }
+
+    fn Close(){self.darwin.Close();self.unix.Close();}
+}
+
+fn LoadKey(spki:bytes)->PinnedKey {
+    let platform=os.platform();
+    let none=Bytes.New(0);
+    if(platform=="macos"){return new PinnedKey{darwin:apple.Open(spki),unix:linux.Open(none,"")};}
+    if(platform=="linux"){return new PinnedKey{darwin:apple.Open(none),unix:linux.Open(spki,"libcrypto.so.3")};}
+    return new PinnedKey{darwin:apple.Open(none),unix:linux.Open(none,"")};
+}
+
+fn Read(path:string,limit:int64)->bytes{
+    if(path==""){return Bytes.New(0);}
+    return http.Read(path,limit);
+}
+
+fn ReadText(path:string,limit:int64)->string{
+    let data=Read(path,limit);
+    if(!Bytes.IsValidUtf8(data)){return "";}
+    return data.AsString();
+}
+
+fn Record(head:string,timeline:bytes,director:bytes,post:bytes)->string{
+    let record=Json.Object();
+    Json.Put(record,"head",Json.FromString(head));
+    Json.Put(record,"timeline",Json.FromString(timeline.AsString()));
+    Json.Put(record,"director",Json.FromString(director.AsString()));
+    Json.Put(record,"post",Json.FromString(post.AsString()));
+    return Json.Stringify(record);
+}
+
+fn ReadOffer(client:http.Downloader,base:string,work:string,spkiPath:string,application:string,channel:string,floor:int64)->string{
+    let key=LoadKey(Read(spkiPath,256));
+    if(!key.Valid()){return "";}
+    if(!client.Fetch(base+"/presentation.txt",work+"/head",512)){key.Close();return "";}
+    let head=ReadText(work+"/head",512);
+    let checked=feed.Authenticate(head,application,channel,key);
+    key.Close();
+    if(checked.error!="" || checked.revision<=floor){return "";}
+    if(!client.Fetch(base+"/"+checked.timeline.Leaf(),work+"/timeline",checked.timeline.size) ||
+       !client.Fetch(base+"/"+checked.director.Leaf(),work+"/director",checked.director.size) ||
+       !client.Fetch(base+"/"+checked.post.Leaf(),work+"/post",checked.post.size)){return "";}
+    let timeline=Read(work+"/timeline",FILE_LIMIT);
+    let director=Read(work+"/director",FILE_LIMIT);
+    let post=Read(work+"/post",4096);
+    if(feed.CheckFiles(checked,timeline,director,post)!=""){return "";}
+    return Record(head,timeline,director,post);
+}
+
+fn Download(plan:string,out:Channel<string>){
+    let config=Json.Parse(plan);
+    let work=http.Temp(Json.AsString(Json.Get(config,"directory")));
+    if(work==""){return;}
+    let result=ReadOffer(http.Client(),Json.AsString(Json.Get(config,"url")),work,
+        Json.AsString(Json.Get(config,"key")),Json.AsString(Json.Get(config,"application")),
+        Json.AsString(Json.Get(config,"channel")),Json.AsI64(Json.Get(config,"floor")));
+    for leaf in ["head","timeline","director","post"]{
+        http.RemoveFile(work+"/"+leaf);
+    }
+    http.RemoveEmptyDirectory(work);
+    if(result!=""){out.TrySend(result);}
+}
+
+class Receipt implements live.CommitReceipt {
+    directory:string;
+    contents:string;
+    revision:int64;
+
+    fn Persist(revision:int64)->string{
+        if(revision!=self.revision){return "presentation receipt revision changed";}
+        if(!http.WriteReceipt(self.directory,"accepted.json",self.contents)){return "could not write presentation receipt";}
+        return "";
+    }
+}
+
+pub class PlayerPresentation {
+    url:string;
+    directory:string;
+    application:string;
+    channel:string;
+    spkiPath:string;
+    key:PinnedKey;
+    receiver:feed.Receiver;
+    floor:int64;
+    lock:int64;
+    nextPoll:int64;
+    status:string;
+    output:Channel<string>;
+    workers:List<Task>;
+    closed:bool;
+
+    fn Accept(contents:string,offline:bool)->bool{
+        let raw=contents.AsBytes();
+        if(raw.Len()<2 || raw.Len()>RECORD_LIMIT){return false;}
+        let scan=jsonwire.scan_window(raw,0,raw.Len(),RECORD_LIMIT as int32,1,32);
+        if(!scan.ok){self.status="invalid presentation receipt JSON";return false;}
+        let record=Json.Parse(contents);
+        if(Json.Type(record)!="object" || Json.Len(record)!=4 || Json.Type(Json.Get(record,"head"))!="string" ||
+           Json.Type(Json.Get(record,"timeline"))!="string" || Json.Type(Json.Get(record,"director"))!="string" ||
+           Json.Type(Json.Get(record,"post"))!="string"){
+            self.status="invalid presentation receipt fields";return false;
+        }
+        let head=Json.AsString(Json.Get(record,"head"));
+        let checked=feed.Authenticate(head,self.application,self.channel,self.key);
+        if(checked.error!=""){self.status=checked.error;return false;}
+        let timeline=Json.AsString(Json.Get(record,"timeline")).AsBytes();
+        let director=Json.AsString(Json.Get(record,"director")).AsBytes();
+        let post=Json.AsString(Json.Get(record,"post")).AsBytes();
+        var error="";
+        if(offline){
+            error=self.receiver.PrepareRestore(head,self.application,self.channel,self.key,timeline,director,post,checked.revision);
+            if(error==""){error=self.receiver.Restore(checked.revision);}
+        }else{
+            error=self.receiver.PrepareOffer(head,self.application,self.channel,self.key,timeline,director,post,self.floor);
+            if(error==""){
+                let receipt=new Receipt{directory:self.directory,contents:contents,revision:checked.revision};
+                error=self.receiver.Commit(checked.revision,receipt);
+            }
+        }
+        if(error!=""){self.status=error;return false;}
+        self.floor=checked.revision;
+        self.status="";
+        return true;
+    }
+
+    pub fn Poll(now:int64)->bool{
+        if(self.closed || self.url=="" || self.lock<0){return false;}
+        var changed=false;
+        if(self.output.Len()>0){changed=self.Accept(self.output.Receive(),false);}
+        if(self.workers.Len()>0 && self.workers.Get(0).IsDone()){self.workers.Clear();}
+        if(self.workers.Len()==0 && now>=self.nextPoll){
+            self.nextPoll=now+INTERVAL;
+            let plan=Json.Object();
+            Json.Put(plan,"url",Json.FromString(self.url));
+            Json.Put(plan,"directory",Json.FromString(self.directory));
+            Json.Put(plan,"key",Json.FromString(self.spkiPath));
+            Json.Put(plan,"application",Json.FromString(self.application));
+            Json.Put(plan,"channel",Json.FromString(self.channel));
+            Json.Put(plan,"floor",Json.FromI64(self.floor));
+            self.workers.Push(Task.Launch(Download,Json.Stringify(plan),self.output));
+        }
+        return changed;
+    }
+
+    pub fn Close(){
+        if(self.closed){return;}
+        self.closed=true;
+        if(self.workers.Len()>0){self.workers.Get(0).Join();self.workers.Clear();}
+        self.output.Close();self.key.Close();
+        if(self.lock>=0){http.ReleasePrivateLock(self.lock);self.lock= -1;}
+    }
+}
+
+pub fn Open(url:string,ownedStore:string,spkiPath:string,application:string,channel:string)->PlayerPresentation{
+    let result=new PlayerPresentation{url:url,directory:ownedStore,spkiPath:spkiPath,application:application,
+        channel:channel,key:LoadKey(Read(spkiPath,256)),receiver:feed.Create(),floor:0,lock:-1,nextPoll:0,
+        status:"",output:Channel.Create(1),workers:List.New(),closed:false};
+    if(url==""){return result;}
+    if(!http.Https(url) || !result.key.Valid() || !ownedStore.StartsWith("/")){
+        result.status="invalid presentation configuration or native P-256 verifier unavailable";
+        return result;
+    }
+    result.lock=http.LockPrivate(ownedStore,"channel.lock");
+    if(result.lock<0){result.status="presentation channel is already in use or unavailable";}
+    let accepted=ownedStore+"/accepted.json";
+    if(http.Exists(accepted) && !result.Accept(ReadText(accepted,RECORD_LIMIT),true)){
+        result.Close();
+        if(result.status==""){result.status="rejected presentation receipt";}
+    }
+    return result;
+}

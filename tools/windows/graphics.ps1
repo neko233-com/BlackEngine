@@ -1,30 +1,18 @@
-#requires -Version 7.5
-# API family/version, minimum hardware capabilities, and operations are
-# independent. Never derive script paths from project data or device names.
+#requires -Version 7.7
+# Keep both operations on reviewed, fixed entry points.
 param([Parameter(Mandatory)][string]$Backend,
       [ValidateSet('package','scene-readback')][string]$Operation='package')
 $ErrorActionPreference='Stop'
-$registry = @{
-    wgl = @{
-        Api='OpenGL'; Version='3.3'; Surface='WGL'; FeatureLevel=$null
-        Operations=@{package="$PSScriptRoot/build.ps1"}
-    }
-    d3d12 = @{
-        Api='Direct3D'; Version='12'; Surface='DXGI'; FeatureLevel='12_0'
-        Operations=@{package="$PSScriptRoot/build.ps1";'scene-readback'="$PSScriptRoot/../d3d12/scene.ps1"}
-    }
+if ($Backend -eq 'wgl') { throw 'Windows Player requires D3D12. WGL is unavailable.' }
+if ($Backend -notin 'auto','dx12','d3d12') { throw "Unregistered Windows graphics backend: $Backend" }
+if ($Operation -eq 'scene-readback') {
+    if ($Backend -eq 'auto') { throw 'Diagnostic readback requires an explicit graphics backend' }
+    $entry=Get-Item -LiteralPath "$PSScriptRoot/../d3d12/scene.ps1"
+    $surface='offscreen'
+} else {
+    $entry=Get-Item -LiteralPath "$PSScriptRoot/build.ps1"
+    $surface='DXGI'
 }
-$id = $Backend.ToLowerInvariant()
-if ($id -eq 'dx12') { $id='d3d12' }
-if ($id -eq 'auto') {
-    if ($Operation -ne 'package') { throw 'Diagnostic readback requires an explicit graphics backend' }
-    $id='d3d12'
-}
-if (!$registry.ContainsKey($id)) { throw "Unregistered Windows graphics backend: $Backend" }
-$api=$registry[$id]
-if (!$api.Operations.ContainsKey($Operation)) { throw "Windows backend $id does not support $Operation" }
-$entry=Get-Item -LiteralPath $api.Operations[$Operation]
 if ($entry.PSIsContainer -or $entry.LinkType) { throw 'Invalid Windows graphics entry point' }
-$surface=if ($Operation -eq 'scene-readback') {'offscreen'} else {$api.Surface}
-[pscustomobject]@{Id=$id;Api=$api.Api;Version=$api.Version;Surface=$surface;
-    FeatureLevel=$api.FeatureLevel;Operation=$Operation;Entry=$entry.FullName}
+[pscustomobject]@{Id='d3d12';Api='Direct3D';Version='12';Surface=$surface;
+    FeatureLevel='12_0';Operation=$Operation;Entry=$entry.FullName}

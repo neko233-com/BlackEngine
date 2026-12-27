@@ -1,27 +1,34 @@
 # Changelog
 
-## Unreleased
+## 0.4.6
 
+- Edit Markdown, HTML, CSS, JavaScript and TypeScript in code with syntax highlighting and language-specific editing. Opening a document never runs its scripts.
+- Use + to add local or Git targets and − to park them for later recovery. Search by name or ID and open a provider directly in code. Each target uses a typed BuildConfig. HarmonyOS is selectable for configuration export. HAP generation requires a project provider.
+
+- Upgraded the Editor, desktop tools, Player SDKs and WeChat runtime together to [Wang 1.0.7](https://github.com/neko233-com/wang-mig/releases/tag/v1.0.7). One release record pins the source revision, host binaries, ABI headers and published SDKs.
+- Wired authenticated Timeline, Director, camera, post-processing, fade and caption updates into the Windows D3D12 Player. The Linux and Windows Kiri checks run headlessly and cache one result per target. They do not exercise display hardware or install the MSI.
+- Added a detached Project Git window and `be git` commands for status, staging, commit, fetch, merge, and push. The three-column conflict review supports editable text and per-block selection, compatible Excel cell merges, image previews, audio waveforms, and binary side selection.
+- Pin wang-gui v0.6.0 for the Editor and the macOS Metal Player. Present desktop frames on display-driven deadlines, keep the simulation tick independent, and resize Metal targets with the client viewport.
+- Connect the macOS and iOS presentation channels to their native Player sources and add the optional protected code feed to the macOS and Linux gameplay owners. Release acceptance remains separate for each platform.
+- Added project- and channel-bound signing for post, Timeline, and Director updates, with macOS and iOS host verification. Added a dynamic Metal grading pass, Demo3D checkpoints, and signed Demo3D WBC handoff coverage on macOS arm64. The iOS Store Player accepts signed presentation resources only.
+- Added Refresh Assets to the Cinematic Timeline panel and atomic in-process updates for Timeline, Director, post-processing profiles, and project-defined data. Compatible edits preserve playback state. Local WBC watcher coverage now verifies gameplay field migration.
+- Added a deterministic cinematic director with gameplay signals, fact-driven branches, cue delivery, and live actor camera bindings. Rehearse branches in the stopped Editor or run `be cinematic story` without scene assets.
+- Added a stopped Cinematic Timeline preview, three opt-in directing lessons, and camera-table conversion for Unity and Unreal coordinate conventions.
 - Added the Simple Cloud Server client and `be cloud verify` for versioned KV and room synchronization over JSON, ByteMsg233, or Protobuf v3.
 - Added a separate Live Preview Manager window for stopped Editor sessions. Pause Spine, FBX, particles, combat effects, and Canvas independently while retaining manual timeline control.
 - Added static post-processing presets with revision-checked saving on macOS and Windows. The stopped material and model preview also accepts timed monochrome, black, and white flash components.
 - Added saved Build Profiles, JSON-driven Diagram Design with SVG export, and a revision-checked asset GUID refactor workflow.
-- Windows GPU projects select Direct3D 12 by default. The standalone Windows Player host uses Wang Embed ABI 2. Windows-target 2D and 3D bytecode calls passed on Apple Silicon. Windows x64 linking, D3D12 presentation, and MSI installation still require native verification. Source reload, embedded Editor Play, Duo, and particles remain outside the migrated Windows path.
-- Added the macOS arm64 Metal Player build route. An arm64 probe rendered a 21,678-triangle BE2 scene from a WBC gameplay frame. Production export requires a wang-gui tag that provides the Metal scene API.
-- Added an untextured Vulkan 3D Player route for Linux x64 with X11 or XWayland. Its WBC and geometry passed headless checks. Linux window presentation still requires a native GPU test.
+- Windows GPU projects require Direct3D 12. The standalone Windows Player host uses Wang Embed ABI 2. Windows-target 2D and 3D bytecode calls passed on Apple Silicon. Source reload, embedded Editor Play, Duo, and particles remain outside the migrated Windows path.
+- Added the macOS arm64 Metal Player build route. An arm64 probe rendered a 21,678-triangle BE2 scene from a WBC gameplay frame. The Metal scene API is supplied by wang-gui v0.6.0.
+- Added an untextured Vulkan 3D Player route for Linux x64 with X11 or XWayland. Its WBC and geometry passed headless checks. The Kiri Linux check runs without a window.
 - The Android player uses native OpenGL ES 3 and Wang Embed. The Editor and CLI share a managed build toolchain and support APK and AAB exports. Local verification uses BlueStacks on macOS and MuMu or BlueStacks on Windows.
 - Added a desktop release check for the Windows ZIP and MSI and the macOS arm64 ZIP. The publisher verifies a combined SHA-256 list and checks drafts against all uploaded asset hashes before publishing.
 - Verified an arm64 Android Demo3D on BlueStacks Air with OpenGL ES 3.2 and a 120-frame render log. Headless checks verified APK signing, both native ABIs, 16 KiB ELF alignment, AAB signing and rejection of modified bundle content.
 - Enabled native Android particles through the shared WBC runtime. An enabled Demo2D APK ran for 120 frames on BlueStacks Air. A separate no-window ABI check verified 48 particle instances and the state hash.
 - iOS Metal source exports carry matching arm64 Wang Embed archives for the device and simulator. The exported project built an arm64 simulator app and an unsigned arm64 device IPA, both targeting iOS 16.0.
 
-## 0.4.6
-
-- Edit Markdown, HTML, CSS, JavaScript and TypeScript in code with syntax highlighting and language-specific editing. Opening a document never runs its scripts.
-- Use + to add local or Git targets and − to park them for later recovery. Search by name or ID and open a provider directly in code. Each target uses a typed BuildConfig. HarmonyOS is selectable for configuration export. HAP generation requires a project provider.
-
-- Updated the desktop editor to Wang 1.0.7. Project extensions use a typed `@Editor.Host` entry. Keep the current SDK in `Editor/EditorApi.wang`, migrate editor-only declarations to `@Editor.Only`, and remove hand-written registration and `main` from extension entries.
-- Edit and reload Inspector forms, toolbar actions, previewers and settings in the running editor. Failed revisions keep the last valid layout. The Component menu opens a script example in code.
+- Enabled typed project callbacks with `--editor-entry`. Extension registration, Inspector, preview, commands and reload passed on the published compiler.
+- The Component menu opens a script example in code.
 - Added compact dark controls, folder-first natural sorting and hierarchy details. The red Material removal button sits to the left of its drag handle and supports undo.
 - Updated the Windows Embed header and verified compiler selection for desktop packages.
 

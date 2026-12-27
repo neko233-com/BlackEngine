@@ -1,6 +1,14 @@
 # 制作排期和资源标签的导出边界
 
-项目的 `Editor/production.tsv` 保存排期、负责人、任务依赖和资源标签。给 `assets/main.scene` 添加标签只更新编辑器的记录。玩家仍按资源图读取原场景。构建不需要读取项目根目录的 `Editor`，也不会把排期作为构建依赖、热更新清单或资源组。
+项目的 `PM/production.tsv` 保存排期、负责人、任务依赖和资源标签。给 `assets/main.scene` 添加标签只更新编辑器记录。旧版 `Editor/production.tsv` 在新账本缺失时可读。玩家按资源图读取原场景，不依赖制作排期。
+
+## 参考素材
+
+- 将排期、初稿和效果图放在项目根目录的 `PM/`。需要与正式资源相邻时，用 `assets/ui/_menu.png` 或 `assets/ui/_drafts/menu.png`。只识别路径段开头的下划线，`assets/ui/menu_small.png` 正常入包。
+- Project 可浏览预览这些图片。目录容量、资源索引和资源库汇总不计入参考文件，媒体解码仍检查真实文件长度和像素上限。运行时资源图明确依赖参考文件时构建报错，以免产生缺少依赖的包。
+- 独立 AB 收集也跳过 `PM` 和 `_` 前缀目录及文件。自定义构建节点需要在扁平化、改名或复制文件之前应用相同的过滤。
+
+针对这些规则运行 `pwsh -NoProfile -File ./tools/test-reference-assets.ps1`。仅改 PM 窗口无需重复执行 CDN 传输测试。
 
 ## 哪些输入会被拦截
 

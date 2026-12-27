@@ -67,7 +67,8 @@ try {
     ([byte[]]@(66,84,88,50,0,2,0,2,2,0,0,0)).CopyTo($layers,0)
     $invalid=[ordered]@{ size=$small; layers=$layers }
     $loose=@{Cache="$profileRoot/loose";PublicKey=$params.PublicKey;Texture=$true}
-    & "$PSScriptRoot/../publish-player.ps1" -ApplicationId $layout.Id -Signer $layerKey -OutDir "$profileRoot/day" -Version 1 -Texture $BaseTexture
+    $wireAtlas=if($ProbeAtlas){$ProbeAtlas}else{$BaseTexture}
+    & "$PSScriptRoot/../publish-player.ps1" -ApplicationId $layout.Id -Signer $layerKey -OutDir "$profileRoot/day" -Version 1 -Texture $wireAtlas
     & $updater @loose -SourceDir "$profileRoot/day"
     foreach ($case in $invalid.Keys) {
         [IO.File]::WriteAllBytes("$profileRoot/$case.betex",$invalid[$case])
@@ -80,7 +81,7 @@ try {
     if (!$strict) {
         # Project edits can replace the entire game, including the HUD,
         # bindings, state, available asset groups and progression.
-        & "$PSScriptRoot/../publish-bundle.ps1" -ApplicationId $layout.Id -Signer $layerKey -Version 1 -Rgb FFFFFF -Texture $BaseTexture -Mesh $BaseScene -OutDir $feed
+        & "$PSScriptRoot/../publish-bundle.ps1" -ApplicationId $layout.Id -Signer $layerKey -Version 1 -Rgb FFFFFF -Texture $wireAtlas -Mesh $BaseScene -OutDir $feed
         & $bundleUpdater @params -SourceDir $feed
         $null=Read-Frame 'sprites-update'
         Remove-Item -LiteralPath $active

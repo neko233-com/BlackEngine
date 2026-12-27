@@ -148,7 +148,9 @@ function Add-Source([string]$Name,[byte[]]$Bytes,[string]$Directory,[switch]$Dep
             }
         } elseif ($m.Groups['lib'].Value -ceq 'fw') {
             if ($Dependency -or !$fw) { throw 'Unsupported package for live code: fw requires an installed project copy and cannot import itself' }
-        } elseif ($m.Groups['lib'].Value -cnotin 'fs','datetime','cron') { throw 'Unsupported package for live code' }
+        } elseif ($m.Groups['lib'].Value -cnotin 'fs','datetime','cron','binary') {
+            throw "Unsupported package for live code: $($m.Groups['lib'].Value) in $Name"
+        }
         [void]$shape.Append($m.Value.Trim()).Append([char]10)
     }
     $classes=$classesPattern.Matches($plain)

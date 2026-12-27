@@ -33,3 +33,34 @@ $client = @{ApplicationId=$id;PublicKey=$der;Cache=$trial;Sprites=$is2d;Particle
 - [Android](android-player.md)：MuMu Android 15 x86_64，独立 .dev 夹具拒绝同密钥异项目 v90、无域 v91，接受正确 v2 并断源恢复。证据 build/android-bep1-game/live.log、build/android-bep1-channels/live.log。两套普通包同版本实装后分别再冷启动，未配置正式线上更新服务。
 - [WebGPU](webgpu-web-validation.md)：Edge 真实 GPU，20 次错投均未请求资源，v18 成功，离线恢复。证据 build/web/identity-61c3ccc8267040eb8048cfdc92e015ac/identity.json。
 - 两个项目对应的安装、四个平台产物和资源摘要：build/scope-check-garden-v2.json、build/scope-check-islands.json。Windows 上 test-apple-bridge.ps1 在非工程、-Game、-Sprites 三种模式检查导出并执行 C ABI。Mac 上 archive.ps1 会先编译执行 CryptoKit 域验证，再生成工程。**未在 Mac 编译、签名或安装，未在 iPhone 或 Android ARM64 真机验证。**
+
+## 演出资源频道
+
+`BEPRES1` 复用项目的 P-256 公钥和 `BEP1:<applicationId>:` 签名域。每个频道在独立目录发布一个递增的头和三份不可变对象。头同时绑定频道、版本、Timeline、Director 和后处理的字节数及 SHA-256。先上传 `.bepres` 对象，再发布 `presentation.txt`。现有 BE4 客户端继续读取 `bundle.txt`。 [发布脚本](../tools/publish-presentation.ps1)
+
+```powershell
+& ./tools/publish-presentation.ps1 -Project $project `
+    -Timeline assets/cinematics/episode/main.cinematic.json `
+    -Signer $signer -Version 2 -Channel main -OutDir $channelFeed
+```
+
+资源包括同名 `.director.json` 和 `assets/post.json`。关闭后处理用合法的 `enabled:false` 配置。客户端验证本地配置的项目、频道、签名和持久版本。文件验完后，Wang 在当前 tick 准备播放状态迁移。接收凭证写入成功后才让新代生效。回用旧内容也须发布为更高版本。[Wang 接收器](../src/runtime/PresentationFeed.wang)
+
+```powershell
+pwsh -NoProfile -File ./tools/test-publish-presentation.ps1
+pwsh -NoProfile -File ./tools/apple/test-presentation-signed.ps1
+pwsh -NoProfile -File ./tools/apple/test-metal-post-live.ps1
+pwsh -NoProfile -File ./tools/ios/test-presentation-feed.ps1
+```
+
+Player 通过 `-PresentationUrl`、`-PresentationPublicKey`、`-PresentationChannel` 选择项目的演出频道。进入 Player 后，应用用签名数据更新 Timeline、Director、后处理参数、淡出和字幕。导演可用 `confirm`、`back` 及 `score`。macOS 在等待选择时也可用数字键发送对应分支的信号。2D Sprite 玩家保留自己的画布坐标。iOS 随包提供本地 Wang 解释模块，商店配置只接收演出数据。
+
+所有 Embed 目标与 Editor 共用 [Wang 1.0.7 发布锁](../editor/wang-release.json)。Apple arm64 的签名代码接管仅用于 macOS 的受保护配置。iOS 商店包只更新资源，WBC 通过完整安装包交付。macOS Demo3D 无窗口测试验证了签名接管、拒绝不兼容候选和状态保留。
+
+Windows 的演出频道使用 D3D12。按固定模拟 tick 提交完整的已验签快照，包括 3D 镜头、2D/3D 调色、淡出、字幕和剧情输入。当前已通过 Windows x64 生成代码交叉语法检查、着色器验证和 Apple Silicon 上的 WBC 互操作测试。以下读回命令必须在原生 Windows x64 宿主运行。它对照正式打包的签名演出镜头、调色、淡出、字幕和篡改拒绝。
+
+```powershell
+pwsh -NoProfile -File ./tools/windows/test-presentation-render.ps1
+```
+
+Android Vulkan、Linux Vulkan 与 WebGPU Player 也接入演出资源。Web 的演出模块使用随包 WBC 与 Web Embed ABI 2，远程更新只传演出数据。Windows、Linux 和 macOS 的签名 WBC 频道独立于资源频道。桌面发布按 [Kiri 增量检查](kiri.md) 验收，GPU 读回另记。

@@ -1,8 +1,10 @@
 #requires -Version 7.5
-# Editor directories are reserved at every depth, including case variants
-# that would alias the same folder on Windows and macOS.
+# Editor and PM directories are private. Underscores only mark the start of
+# asset path segments, never an ordinary runtime name such as hud_small.png.
+# Match case variants that alias the same folder on Windows and macOS.
 function Test-BeEditorPath([string]$Relative) {
-    return $Relative -match '(?:\A|[\\/])editor[. ]*(?:[\\/]|$)'
+    return $Relative -match '(?:\A|[\\/])(?:editor|pm)[. ]*(?:[\\/]|$)' -or
+        $Relative -match '(?:\A|[\\/])assets[. ]*[\\/](?:[^\\/]+[\\/])*_'
 }
 
 function Assert-BePlayerInput([string]$Path,[string]$Root='') {
@@ -14,7 +16,7 @@ function Assert-BePlayerInput([string]$Path,[string]$Root='') {
     }
     $relative=if ($Root) { [IO.Path]::GetRelativePath($Root,$file) } else { $file }
     if (!$Root -and (Test-BeEditorPath $relative)) {
-        # An outer checkout or project itself may be named Editor.
+        # An outer checkout or project itself may be named Editor, PM or _Game.
         for ($dir=[IO.Path]::GetDirectoryName($file); $dir; $dir=[IO.Path]::GetDirectoryName($dir)) {
             if ([IO.File]::Exists((Join-Path $dir 'blackengine.project.json'))) {
                 $relative=[IO.Path]::GetRelativePath($dir,$file)
@@ -96,7 +98,7 @@ function Assert-BePlayerTree([string]$Root,[switch]$NoSources) {
         foreach ($item in Get-ChildItem -LiteralPath $pending.Pop() -Force -ErrorAction Stop) {
             if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked player stage entry' }
             if ($item.PSIsContainer) {
-                if (Test-BeEditorPath $item.Name) {$editorFolder=$true}
+                if (Test-BeEditorPath ([IO.Path]::GetRelativePath($Root,$item.FullName))) {$editorFolder=$true}
                 $pending.Push($item.FullName)
             } else {
                 Assert-BePlayerInput $item.FullName $Root
@@ -105,6 +107,37 @@ function Assert-BePlayerTree([string]$Root,[switch]$NoSources) {
         }
     }
     if ($editorFolder) {throw 'Editor-only directory in player output'}
+}
+
+# The iOS HD folder is renamed inside the player. Check project-relative
+# names first and copy only the layers actually requested by the manifest.
+function Copy-BePlayerHdLayers([string]$Project,[string]$Destination) {
+    $base=Join-Path $Project 'assets/hd/mini'
+    $manifest=Join-Path $base 'manifest.json'
+    if (![IO.File]::Exists($manifest)) {return}
+    foreach ($path in "$Project/assets","$Project/assets/hd",$base,$manifest) {
+        $item=Get-Item -LiteralPath $path -Force
+        if ($item.LinkType -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw 'Linked HD asset'}
+    }
+    Assert-BePlayerInput $manifest $Project
+    if ($item.Length -gt 4096) {throw 'Oversized HD manifest'}
+    $bytes=[IO.File]::ReadAllBytes($manifest)
+    $meta=[Text.Encoding]::UTF8.GetString($bytes).TrimStart([char]0xfeff) | ConvertFrom-Json -AsHashtable
+    if ($meta.files -isnot [array] -or $meta.files.Count -notin 1..64 -or $meta.files.Count -ne $meta.layers) {
+        throw 'Invalid HD layer list'
+    }
+    [void][IO.Directory]::CreateDirectory($Destination)
+    foreach ($name in $meta.files) {
+        if ($name -isnot [string] -or $name -notmatch '\A[^/\\:]+\.(?:png|jpe?g)\z') {throw 'Invalid HD layer name'}
+        $path=Join-Path $base $name
+        Assert-BePlayerInput $path $Project
+        $layer=Get-Item -LiteralPath $path -Force
+        if ($layer.PSIsContainer -or $layer.LinkType -or $layer.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+            throw 'Expected an unlinked HD layer'
+        }
+        [IO.File]::Copy($path,(Join-Path $Destination $name))
+    }
+    [IO.File]::WriteAllBytes((Join-Path $Destination 'manifest.json'),$bytes)
 }
 
 # Only the three verified, locally built files cross into a project player.

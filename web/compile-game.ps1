@@ -1,6 +1,6 @@
 #requires -Version 7.7
 # Compile a Wang gameplay entry for the wang-embed Web ABI (BE-GAME/1).
-# Produces gameplay.wasm = current Wang Release wasm runtime + BEWANG-BUNDLE/1
+# Produces gameplay.wasm = verified Wang browser runtime + BEWANG-BUNDLE/1
 # marker + compiled Wang source bundle, plus the JS host ABI adapter.
 param(
     [Parameter(Mandatory)][string]$Wang,
@@ -11,6 +11,7 @@ param(
     [switch]$MiniGame,
     [ValidateRange(1,8192)][int]$Width=1920,
     [ValidateRange(1,8192)][int]$Height=1080,
+    [ValidatePattern('\A[0-9a-f]{64}\z')][string]$ExpectedRuntimeSha256,
     [ValidatePattern('\A[0-9a-f]{64}\z')][string]$HotSchema
 )
 $ErrorActionPreference = 'Stop'
@@ -156,6 +157,9 @@ fn main() {
         throw 'Wang wasm build missing wang_wasm.wasm or bundle.json'
     }
     $runtime = [IO.File]::ReadAllBytes($runtimePath)
+    if ($ExpectedRuntimeSha256 -and [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($runtime)) -cne $ExpectedRuntimeSha256) {
+        throw 'The gameplay compiler output differs from the reviewed Web SDK'
+    }
     if ($runtime.Length -lt 8 -or $runtime[0] -ne 0 -or $runtime[1] -ne 97 -or $runtime[2] -ne 115 -or $runtime[3] -ne 109) {
         throw 'Runtime is not WebAssembly'
     }

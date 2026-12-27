@@ -1,14 +1,21 @@
 import Metal
+import Foundation
 
-// Only included in gameplay exports with an enabled be.post/1.
+// Included for a compiled be.post/1 profile or a signed presentation feed.
 final class PostPass {
     private let pipeline: MTLRenderPipelineState
     private var scene: MTLTexture?
 
     init(_ gpu: MTLDevice, library: MTLLibrary?, color: MTLPixelFormat) throws {
         guard color == .bgra8Unorm else { throw PlayerError.metal }
-        guard let vertex = library?.makeFunction(name: "postVertex"),
-              let fragment = library?.makeFunction(name: "postFragment") else { throw PlayerError.geometry }
+        var sourceLibrary = library
+        if sourceLibrary?.makeFunction(name: "postFragment") == nil,
+           let path = Bundle.main.url(forResource: "Post", withExtension: "metal") {
+            let trusted = try String(contentsOf: path, encoding: .utf8)
+            sourceLibrary = try gpu.makeLibrary(source: trusted, options: nil)
+        }
+        guard let vertex = sourceLibrary?.makeFunction(name: "postVertex"),
+              let fragment = sourceLibrary?.makeFunction(name: "postFragment") else { throw PlayerError.geometry }
         let desc = MTLRenderPipelineDescriptor()
         desc.vertexFunction = vertex
         desc.fragmentFunction = fragment
@@ -33,7 +40,11 @@ final class PostPass {
         return true
     }
 
-    func encode(_ command: MTLCommandBuffer, output: MTLTexture) -> Bool {
+    func encode(_ command: MTLCommandBuffer, output: MTLTexture,
+                grade: [Int32] = [], fade: SIMD4<Float> = .zero) -> Bool {
+#if BE_PRESENTATION
+        guard grade.count == 8 else { return false }
+#endif
         guard let scene else { return false }
         let pass = MTLRenderPassDescriptor()
         pass.colorAttachments[0].texture = output
@@ -42,6 +53,11 @@ final class PostPass {
         guard let encoder = command.makeRenderCommandEncoder(descriptor: pass) else { return false }
         encoder.setRenderPipelineState(pipeline)
         encoder.setFragmentTexture(scene, index: 0)
+#if BE_PRESENTATION
+        grade.withUnsafeBytes { encoder.setFragmentBytes($0.baseAddress!, length: $0.count, index: 0) }
+        var transition = fade
+        encoder.setFragmentBytes(&transition, length: MemoryLayout<SIMD4<Float>>.stride, index: 1)
+#endif
         encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 3)
         encoder.endEncoding()
         return true

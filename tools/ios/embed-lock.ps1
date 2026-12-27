@@ -12,10 +12,12 @@ function Read-BeIosEmbedLock([string]$Root){
         throw 'Missing or unsafe Apple Embed receipt'
     }
     $receipt=Get-Content -LiteralPath $receiptFile.FullName -Raw | ConvertFrom-Json -AsHashtable -DateKind String
-    $sourceMatches=$receipt.wangVersion -cmatch '\A\d+\.\d+\.\d+\z' -and $receipt.wangTag -ceq "v$($receipt.wangVersion)"
-    if($receipt.wangVersion -ceq '1.0.5'){
-        $sourceMatches=$receipt.tagCommit -ceq '3465f4ee56578bbb570256fe11b534818c506a25' -and $receipt.wangTag -ceq "rev-$($receipt.tagCommit)"
-    }
+    $lockPath=if($rootItem.FullName -ceq $PSScriptRoot){"$PSScriptRoot/wang-release.json"}else{"$PSScriptRoot/../../editor/wang-release.json"}
+    $pin=Get-Content -LiteralPath $lockPath -Raw|ConvertFrom-Json -AsHashtable
+    $sourceMatches=$pin.schema -ceq 'be.editor-wang-release/1' -and $pin.tag -ceq "v$($pin.version)" -and
+        $receipt.wangVersion -ceq $pin.version -and $receipt.wangTag -ceq $pin.tag -and
+        $receipt.tagCommit -ceq $pin.commit -and $receipt.headerSha256 -ceq $pin.headerSha256 -and
+        $receipt.abiVersion -eq $pin.abi
     if($receipt.format -cne 'be.ios-embed-lock/1' -or !$sourceMatches -or $receipt.abiVersion -ne 2 -or
         $receipt.tagCommit -cnotmatch '\A[0-9a-f]{40}\z' -or $receipt.compilerSha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
         $receipt.headerSha256 -cnotmatch '\A[0-9a-f]{64}\z'){

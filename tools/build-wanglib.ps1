@@ -219,7 +219,7 @@ if ($BuildTimings) {
 if ($installed) {
     $tool=$app.path
 } else {
-    $built=Invoke-BeBuildBin -Wang $wang -Entry "$engine/src/tools/ModulePack.wang" -Root $engine -OutDir $toolOut -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 150 -RequireOwnership @toolCache
+    $built=Invoke-BeBuildBin -Wang $wang -Entry "$engine/src/tools/ModulePack.wang" -Root $engine -OutDir $toolOut -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 150 -SlotWaitSeconds 30 -RequireOwnership @toolCache
     $tool=$built.Exe.FullName
 }
 if ($BuildTimings) { $timings.tool=$toolTimer.Elapsed.TotalMilliseconds }
@@ -326,6 +326,30 @@ try {
         if ($Platform -eq 'macos') { $filter.MacMetalEmbedHost=$true }
         & "$PSScriptRoot/stage-game.ps1" -Project $Source -Stage $stage -Entry $playerFile.FullName -Speed $Speed @filter
         Copy-Item -LiteralPath "$stage/src/project" -Destination "$lib/src/project" -Recurse
+        if ($nativePlayerAbi) {
+            $stagedCallbacks=[IO.File]::ReadAllText((Join-Path $lib ('src/project/'+$meta.gameplay.Substring(4))))
+            $declaresCheckpoint=$stagedCallbacks -cmatch '(?m)^[ \t]*pub\s+fn\s+StateCheckpointVersion\b'
+            if ($declaresCheckpoint) {
+                if ($frameVersion -cne '2' -or
+                    $stagedCallbacks -cnotmatch '(?m)^[ \t]*pub\s+fn\s+StateCheckpointVersion\s*\(\s*\)\s*->\s*int64\s*\{\s*return\s+1\s*;\s*\}' -or
+                    $stagedCallbacks -cnotmatch '(?m)^[ \t]*pub\s+fn\s+CaptureState\s*\(\s*session\s*:\s*Session\s*\)\s*->\s*string\b' -or
+                    $stagedCallbacks -cnotmatch '(?m)^[ \t]*pub\s+fn\s+RestoreState\s*\(\s*session\s*:\s*Session\s*,\s*snapshot\s*:\s*string\s*\)\s*->\s*bool\b') {
+                    throw 'State checkpoint version 1 requires Frame API 2 and both CaptureState and RestoreState callbacks'
+                }
+                $bridge=if($Platform -ceq 'macos'){'NativePlayerSession'}else{'gameplay.Session'}
+                $session=if($Platform -ceq 'macos'){'session.game'}else{'session'}
+                $checkpoint=@"
+
+pub fn project_state_checkpoint_api()->int64 { return 1; }
+pub fn project_capture_state(session:$bridge)->string { return gameplay.CaptureState($session); }
+pub fn project_restore_state(session:$bridge,snapshot:string)->int64 {
+    if (gameplay.RestoreState($session,snapshot)) { return 1; }
+    return 0;
+}
+"@
+                [IO.File]::AppendAllText("$lib/src/BeGameModules_$Platform.wang",$checkpoint+"`n")
+            }
+        }
         if($nativePlayerAbi){
             # Ship the same trusted Wang clock in the verified entry graph.
             # Keep optional lighting separate from the 68 gameplay pose values.

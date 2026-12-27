@@ -210,19 +210,22 @@ static bool read_single_layer_mesh(HANDLE file, DWORD size, std::vector<float>& 
 struct TextureView {
     DWORD w{}, h{}, layers{};
     const BYTE* pixels = nullptr;
-    bool decode(const BYTE* source,DWORD size) {
+    bool bc7=false;
+    bool decode(const BYTE* source,DWORD size,bool embedded=false) {
         if (size<16 || size>16777228) return false;
+        bc7=embedded && !std::memcmp(source,"BTB7",4);
         if (!std::memcmp(source,"BTX1",4)) {
             std::memcpy(&w,source+4,4);
             std::memcpy(&h,source+8,4);
             layers=1;
-        } else if (!std::memcmp(source,"BTX2",4)) {
+        } else if (bc7 || !std::memcmp(source,"BTX2",4)) {
             w=source[4]+256u*source[5];
             h=source[6]+256u*source[7];
             std::memcpy(&layers,source+8,4);
-            if (layers<2 || layers>64) return false;
+            if (layers<(bc7?1u:2u) || layers>64) return false;
         } else return false;
-        if (!w || !h || w>2048 || h>2048 || w*h>4194304/layers || size!=12+w*h*layers*4) return false;
+        if (!w || !h || w>2048 || h>2048 || w*h>4194304/layers) return false;
+        if (size!=12+layers*(bc7 ? ((w+3)/4)*((h+3)/4)*16 : w*h*4)) return false;
 #ifdef BE_PROJECT_SPRITES
         if (w!=512 || h!=512 || layers!=1) return false;
 #endif
@@ -230,7 +233,7 @@ struct TextureView {
         return true;
     }
 
-    unsigned prepare(BePresentation& gpu) const { return gpu.texture(w,h,layers,pixels); }
+    unsigned prepare(BePresentation& gpu) const { return gpu.texture(w,h,layers,pixels,bc7); }
 };
 
 struct DetailMap {
@@ -261,7 +264,7 @@ struct DetailMap {
         DWORD n;
         if (file && (!ReadFile(file,bytes.data(),size,&n,nullptr) || n!=size)) return false;
         TextureView view;
-        if (!view.decode(file ? bytes.data() : source,size) || required>int(view.layers)) return false;
+        if (!view.decode(file ? bytes.data() : source,size,!file) || required>int(view.layers)) return false;
         unsigned next = view.prepare(gpu);
         if (!next) { gpu.restoreTexture(current); return false; }
         gpu.dropTexture(current);
@@ -437,6 +440,19 @@ public:
 };
 #endif
 
+#ifdef BE_PRESENTATION
+#if !defined(BE_D3D12) || !defined(BE_PROJECT_GAME) || !defined(BE_POST)
+#error Online presentation requires the D3D12 project player and its post pass.
+#endif
+static const char* bePresentationLocale() {
+    const LANGID id=GetUserDefaultUILanguage();
+    if (PRIMARYLANGID(id)!=LANG_CHINESE) return "en";
+    const WORD region=SUBLANGID(id);
+    return (region==SUBLANG_CHINESE_TRADITIONAL || region==SUBLANG_CHINESE_HONGKONG ||
+            region==SUBLANG_CHINESE_MACAU) ? "zh-TW" : "zh-CN";
+}
+#endif
+
 int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
     bool probe = wcscmp(args, L"--verify") == 0;
 #ifdef BE_PROJECT_GAME
@@ -448,6 +464,9 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
     const bool referenceKeys=wcscmp(args,L"--verify-reference")==0;
     if (referenceKeys) probe=true;
 #endif
+#endif
+#ifdef BE_SIGNED_CODE
+    beSignedOnline=!probe && wcscmp(args,L"--preview")!=0;
 #endif
 #ifndef BE_PROFILE_IDS
     if (*args && !probe && wcscmp(args,L"--preview")) {
@@ -537,6 +556,12 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
         sync=std::make_unique<BeSyncSession>(profile);
     }
 #endif
+#endif
+#ifdef BE_PRESENTATION
+    BeWindowsPresentation performanceData;
+    performanceData.load(!probe && wcscmp(args,L"--preview")!=0,bePresentationLocale());
+    const BePresentationFrame* performanceFrame=&performanceData.frame(0,0,0);
+    int performanceSignals=0;
 #endif
     auto presenter = std::make_unique<BePresentation>(win,probe);
     auto& gpu = *presenter;
@@ -752,6 +777,14 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
             // Escape is handled by this loop, not by playerWindow.
             if (input.keyboardBlocked && msg.message==WM_KEYDOWN && msg.wParam==VK_ESCAPE) continue;
 #endif
+#ifdef BE_PRESENTATION
+            if (msg.message==WM_KILLFOCUS) performanceSignals=0;
+            if (performanceFrame->active && !performanceFrame->finished && msg.message==WM_KEYDOWN &&
+                (msg.wParam==VK_RETURN || (msg.wParam==VK_ESCAPE && GetKeyState(VK_SHIFT)>=0))) {
+                if (!(msg.lParam & (1LL<<30))) performanceSignals|=msg.wParam==VK_RETURN ? 1 : 2;
+                continue;
+            }
+#endif
             if (msg.message == WM_KEYDOWN && msg.wParam == VK_ESCAPE) {
 #ifdef BE_PLAYER_POSITION_HUD
                 // A held key produces repeated WM_KEYDOWN records. Consume
@@ -911,20 +944,44 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
 #ifdef BE_FRAME_COUNT
         auto simStart=Clock::now();
 #endif
+#ifdef BE_PRESENTATION
+        int performanceTicks=0;
+#endif
 #ifdef BE_MATRIX_COUNT
         matrix.replay(win,input,project);
 #elif defined(BE_PROFILE_IDS)
-        if (sync) updateSync();
+        if (sync) {
+#ifdef BE_PRESENTATION
+            const int previous=sync->tick;
+#endif
+            updateSync();
+#ifdef BE_PRESENTATION
+            performanceTicks=(std::clamp)(sync->tick-previous,0,8);
+#endif
+        }
         else {
             if (perf) perf->simStart=Clock::now();
             int ticks=project.frame(win,input,elapsed,probe && remaining<=1);
+#ifdef BE_PRESENTATION
+            performanceTicks=ticks;
+#endif
             if (perf) {
                 perf->prepareStart=Clock::now();
                 perf->ticks+=ticks;
             }
         }
+#elif defined(BE_PRESENTATION)
+        performanceTicks=project.frame(win,input,elapsed,probe && remaining<=1);
 #else
         project.frame(win,input,elapsed,probe && remaining<=1);
+#endif
+#ifdef BE_PRESENTATION
+        // A simulation step consumes pending edge input. Draw-only frames
+        // can re-sample the current generation without advancing its clock.
+        const auto score=project.poses[1];
+        const int64_t factsScore=std::abs(score)<=16777215.0f ? int64_t(score) : 0;
+        performanceFrame=&performanceData.frame(performanceTicks,performanceTicks ? performanceSignals : 0,factsScore);
+        if (performanceTicks) performanceSignals=0;
 #endif
 #ifdef BE_FRAME_COUNT
         budget.pose(project.poses,simStart);
@@ -1070,6 +1127,13 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
 #ifdef BE_PROJECT_GAME
         std::memcpy(constants+24,project.poses,sizeof(project.poses));
         constants[93]=(std::min)(1.f,float(w)/h);
+#ifdef BE_PRESENTATION
+        if (performanceFrame->active && !performanceFrame->finished) {
+            std::copy_n(std::data(performanceFrame->camera),16,constants);
+            constants[24]=0; // The authored view replaces the game's yaw.
+            constants[93]=0; // Keep only the normal drawable aspect conversion.
+        }
+#endif
 #if defined(BE_D3D12) && !defined(BE_HOT_SCHEMA)
         indirect=static_cast<BeGameOwner*>(project.code.game)->indirect;
 #endif
@@ -1091,6 +1155,9 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
 #endif
 #ifdef BE_D3D12
                  ,indirect
+#endif
+#ifdef BE_PRESENTATION
+                 ,performanceFrame
 #endif
         );
 #ifdef BE_PROFILE_IDS

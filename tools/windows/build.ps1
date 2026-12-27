@@ -1,6 +1,6 @@
-#requires -Version 7.5
+#requires -Version 7.7
 param([string]$Entry, [string]$ModuleDirectory, [string]$Version, [string]$OutDir, [switch]$VerifyInstall,
-      [string]$BaseTexture, [string]$BaseAudio, [string]$Scene, [string]$GraphRgb,
+      [string]$BaseTexture, [string]$ProbeAtlas, [string]$BaseAudio, [string]$Scene, [string]$GraphRgb,
     [ValidateRange(240,8192)][int]$Width=1920,
     [ValidateRange(240,8192)][int]$Height=1080,
     [string]$IconDir="$PSScriptRoot/../../assets/branding/default",
@@ -9,12 +9,15 @@ param([string]$Entry, [string]$ModuleDirectory, [string]$Version, [string]$OutDi
     [System.Collections.IDictionary]$Identity,[string]$HotSchema,[switch]$EditorPlay,
     [ValidateRange(1000,120000)][int]$FrameCount, [switch]$RecoveryProbe,
     [ValidateRange(0,131071)][int]$MatrixStart, [ValidateRange(1,131072)][int]$MatrixCount,
-    [ValidateSet('wgl','d3d12')][string]$GraphicsBackend='d3d12',
-    [int[]]$GamepadMap, [int[]]$KeyboardMap)
+    [string]$GraphicsBackend='d3d12',
+    [int[]]$GamepadMap, [int[]]$KeyboardMap,
+    [string]$SignedCodeUrl, [string]$SignedCodePublicKey, [string]$SignedCodeChannel, [long]$SignedCodeMinimumEpoch,
+    [string]$PresentationUrl, [string]$PresentationPublicKey, [string]$PresentationChannel)
 
 $ErrorActionPreference = 'Stop'
+$GraphicsBackend=(& "$PSScriptRoot/graphics.ps1" -Backend $GraphicsBackend).Id
 . "$PSScriptRoot/../player-boundary.ps1"
-foreach ($path in $Entry,$Scene,$BaseScene,$MainScene,$BaseTexture,$BaseAudio,"$IconDir/app.ico") {
+foreach ($path in $Entry,$Scene,$BaseScene,$MainScene,$BaseTexture,$BaseAudio,$SignedCodePublicKey,$PresentationPublicKey,"$IconDir/app.ico") {
     Assert-BePlayerInput $path
 }
 if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
@@ -26,6 +29,32 @@ if (!$Game -and $PSBoundParameters.ContainsKey('GamepadMap')) { throw 'GamepadMa
 if (!$Game -and $PSBoundParameters.ContainsKey('KeyboardMap')) { throw 'KeyboardMap requires a Wang game' }
 if ($Sprites -and (!$Game -or !$BaseTexture)) { throw 'Sprites requires a Wang game and a base atlas' }
 $hot=$PSBoundParameters.ContainsKey('HotSchema')
+$protected=$PSBoundParameters.ContainsKey('SignedCodeUrl') -or $PSBoundParameters.ContainsKey('SignedCodePublicKey') -or
+    $PSBoundParameters.ContainsKey('SignedCodeChannel') -or $PSBoundParameters.ContainsKey('SignedCodeMinimumEpoch')
+$signedCode=$null
+if ($protected) {
+    if (!$Game -or !$Project -or $PreviewOnly -or $hot -or !$SignedCodeUrl -or !$SignedCodePublicKey -or
+        $SignedCodeChannel -cnotmatch '\A[a-z][a-z0-9_-]{0,31}\z' -or $SignedCodeMinimumEpoch -lt 1) {
+        throw 'Signed Windows gameplay requires a formal project, URL, public key, channel and minimum epoch'
+    }
+    $endpoint=$null
+    if($SignedCodeUrl.Length -gt 2048 -or $SignedCodeUrl -cmatch '[\x00-\x20\x7f\\]' -or
+       ![uri]::TryCreate($SignedCodeUrl,[UriKind]::Absolute,[ref]$endpoint) -or $endpoint.Scheme -cne 'https' -or
+       !$endpoint.Host -or $endpoint.UserInfo -or $endpoint.Query -or $endpoint.Fragment -or $endpoint.AbsoluteUri.Length -gt 2048){
+        throw 'Expected a direct HTTPS signed WBC endpoint'
+    }
+    $file=Get-Item -LiteralPath $SignedCodePublicKey -Force
+    if($file.PSIsContainer -or $file.LinkType -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -or $file.Length -ne 32){
+        throw 'Expected a regular 32-byte Ed25519 publisher public key'
+    }
+    $stream=[IO.File]::Open($file.FullName,'Open','Read','Read')
+    try{
+        if($stream.Length -ne 32){throw 'Ed25519 publisher key size changed'}
+        $key=[byte[]]::new(32)
+        $stream.ReadExactly($key,0,32)
+    }finally{$stream.Dispose()}
+    $signedCode=@{url=$endpoint.AbsoluteUri;key=$key;channel=$SignedCodeChannel;minimumEpoch=$SignedCodeMinimumEpoch}
+}
 if ($EditorPlay -and (!$hot -or !$PreviewOnly -or !$Game -or !$Project)) {
     throw 'EditorPlay requires a private gameplay preview with HotSchema'
 }
@@ -34,13 +63,47 @@ if (($MatrixCount -or $PSBoundParameters.ContainsKey('MatrixStart')) -and
      $VerifyInstall -or $FrameCount -or $RecoveryProbe -or $hot -or $Width -ne 320 -or $Height -ne 240)) {
     throw 'Matrix requires a private 320x240 3D preview and a valid shard'
 }
-if ($RecoveryProbe -and (!$Game -or !$PreviewOnly -or $GraphicsBackend -ne 'd3d12' -or $VerifyInstall -or $FrameCount -or $hot)) {
+if ($RecoveryProbe -and (!$Game -or !$PreviewOnly -or $VerifyInstall -or $FrameCount -or $hot)) {
     throw 'RecoveryProbe requires a private D3D12 preview game without code watching or benchmarking'
 }
 if ($FrameCount -and (!$PreviewOnly -or !$Game -or $VerifyInstall -or $hot)) {
     throw 'FrameCount requires a private preview game without code watching'
 }
 if ($hot) { throw 'Windows Wang Embed Player cannot yet reload project source or serve Editor Play sessions' }
+$presentationRequested=$PSBoundParameters.ContainsKey('PresentationUrl') -or
+    $PSBoundParameters.ContainsKey('PresentationPublicKey') -or $PSBoundParameters.ContainsKey('PresentationChannel')
+$presentation=$null
+if($presentationRequested){
+    if(!$Game -or !$Project -or !$Identity -or $PreviewOnly){
+        throw 'Windows presentation requires a formal D3D12 gameplay Player'
+    }
+    if(!$PresentationUrl -or !$PresentationPublicKey -or $PresentationChannel -cnotmatch '\A[a-z][a-z0-9_-]{0,31}\z'){
+        throw 'Presentation requires an HTTPS URL, a pinned P-256 key and a channel'
+    }
+    $endpoint=$null
+    if($PresentationUrl.Length -gt 1024 -or $PresentationUrl -cmatch '[\x00-\x20\x7f\\]' -or
+       ![uri]::TryCreate($PresentationUrl,[UriKind]::Absolute,[ref]$endpoint) -or $endpoint.Scheme -cne 'https' -or
+       !$endpoint.Host -or $endpoint.UserInfo -or $endpoint.Query -or $endpoint.Fragment){
+        throw 'Expected an HTTPS presentation channel directory'
+    }
+    $publisher=Get-Item -LiteralPath $PresentationPublicKey -Force
+    if($publisher.PSIsContainer -or $publisher.LinkType -or ($publisher.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
+       $publisher.Length -ne 91){throw 'Presentation requires a regular canonical P-256 SPKI key'}
+    $key=[IO.File]::ReadAllBytes($publisher.FullName)
+    if($key.Length -ne 91 -or ![Convert]::ToHexStringLower($key).StartsWith('3059301306072a8648ce3d020106082a8648ce3d03010703420004')){
+        throw 'Presentation key must be uncompressed P-256 SPKI'
+    }
+    $public=[Security.Cryptography.ECDsa]::Create()
+    try{
+        $used=0
+        $public.ImportSubjectPublicKeyInfo($key,[ref]$used)
+        if($used -ne $key.Length -or $public.ExportParameters($false).Curve.Oid.Value -cne '1.2.840.10045.3.1.7'){
+            throw 'Invalid P-256 publisher key'
+        }
+    }finally{$public.Dispose()}
+    $presentation=[ordered]@{url=$endpoint.AbsoluteUri.TrimEnd('/');applicationId=$Identity.applicationId
+        channel=$PresentationChannel;key=$key}
+}
 if ($Game -and !$ModuleDirectory) { throw 'Windows Wang Embed gameplay requires a verified module directory from tools/player.ps1' }
 if (!$PSBoundParameters.ContainsKey('BaseScene')) { throw 'Windows Wang Embed Player requires a cooked BE2 scene from tools/player.ps1' }
 $root = (Get-Item "$PSScriptRoot/../..").FullName
@@ -64,6 +127,7 @@ if ($Game -or $Project -or $PSBoundParameters.ContainsKey('Identity')) {
         $current.build -ne $layout.Build -or $current.title -cne $layout.Title) {
         throw 'Project identity changed during staging'
     }
+    if ($protected) { $signedCode.applicationId=$layout.Id }
     # Direct native builds (e.g. frame budgets) do not go through player.ps1.
     # Use the same canonical project map and reject stale explicit snapshots.
     $padLoader="$root/tools/gamepad-map.ps1"
@@ -92,6 +156,7 @@ if ($PreviewOnly) {
 . "$root/tools/wang.ps1"
 $wang = Get-Wang
 $compilerHash=Get-BeSha256File $wang
+if ($protected) { $null=& "$PSScriptRoot/build-embed.ps1" -Action Plan -PublisherArchives -WangExe $wang }
 if (-not $Version) {
     $Version = [regex]::Match((Get-Content "$root/wang.toml" -Raw), '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
 }
@@ -128,11 +193,7 @@ try {
         if ($inputTexture.Length -gt 16777228) { throw 'Oversize base texture' }
         Copy-Item -LiteralPath $inputTexture.FullName -Destination "$temp/base.betex"
         $textureBytes=[IO.File]::ReadAllBytes("$temp/base.betex")
-        & "$root/tools/update-player.ps1" -Texture -ValidatePayload $textureBytes
-        if ($Sprites -and ([Text.Encoding]::ASCII.GetString($textureBytes,0,4) -cne 'BTX1' -or
-            [BitConverter]::ToUInt32($textureBytes,4) -ne 512 -or [BitConverter]::ToUInt32($textureBytes,8) -ne 512)) {
-            throw 'Sprite atlas must be a single 512x512 BTX1 texture'
-        }
+        & "$root/tools/update-player.ps1" -Texture -EmbeddedPlatform windows -Sprites:$Sprites -ValidatePayload $textureBytes
         $rcLines += '301 RCDATA "base.betex"'
         $resources += '/DBE_HAS_BASE_TEXTURE'
     }
@@ -158,7 +219,7 @@ try {
         } finally { $stream.Dispose() }
         $pair = if ($BaseTexture) { @{PairedTexture=[IO.File]::ReadAllBytes("$temp/base.betex")} }
                 else { @{Independent=$true} }
-        & "$root/tools/update-player.ps1" -Scene -ValidatePayload $bytes @pair
+        & "$root/tools/update-player.ps1" -Scene -EmbeddedPlatform windows -ValidatePayload $bytes @pair
         $BaseScene = "$temp/base.bemesh"
         [IO.File]::WriteAllBytes($BaseScene,$bytes)
         $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
@@ -169,7 +230,7 @@ try {
         [IO.File]::WriteAllBytes("$temp/main.bemesh",$mainData)
         $rcLines += '304 RCDATA "main.bemesh"'
     }
-    $embed=& "$PSScriptRoot/build-embed.ps1" -Action Ensure
+    $embed=& "$PSScriptRoot/build-embed.ps1" -Action Ensure -PublisherArchives:$protected -WangExe $wang
     if ($embed.compilerSha256 -cne $compilerHash -or (Get-BeSha256File $wang) -cne $compilerHash) {
         throw 'Wang Release compiler changed during Windows Player staging'
     }
@@ -179,22 +240,29 @@ try {
     if ((Get-BeSha256File $wang) -cne $compilerHash) { throw 'Wang Release compiler changed during WBC compilation' }
     $rcLines += '314 RCDATA "windows-player.wanglib"'
     $hostUnit=Join-Path $temp 'windows-player.cpp'
-    & "$PSScriptRoot/emit-embed.ps1" -Unit $hostUnit -Game:$Game -Sprites:$Sprites
+    & "$PSScriptRoot/emit-embed.ps1" -Unit $hostUnit -Game:$Game -Sprites:$Sprites -SignedCode $signedCode
+    if($presentation){
+        $null=& "$root/tools/build-presentation.ps1" -Target server -OutFile "$temp/presentation.wanglib"
+        $rcLines+='315 RCDATA "presentation.wanglib"'
+        Add-Content -LiteralPath $hostUnit -Encoding ascii -Value '#define BE_PRESENTATION 1'
+        & "$PSScriptRoot/emit-presentation.ps1" -Unit $hostUnit -Presentation $presentation
+    }
     $particles=$false
-    if ($postEnabled) {
+    $renderPost=$postEnabled -or [bool]$presentation
+    if ($renderPost) {
         Add-Content -LiteralPath $hostUnit -Encoding ascii -Value '#define BE_POST 1'
-        $shader=& "$PSScriptRoot/post-shader.ps1" -Volume $postVolume -Backend $GraphicsBackend
-        if ($GraphicsBackend -eq 'wgl') {
-            Add-Content -LiteralPath $hostUnit -Encoding ascii -Value $shader
-        } else {
-            Set-Content -LiteralPath "$temp/post.hlsl" -Encoding ascii -Value $shader
-            $rcLines += '309 RCDATA "post-vs.cso"', '310 RCDATA "post-ps.cso"'
+        $baseline=$postVolume
+        if(!$baseline){
+            $baseline=@{enabled=$false;brightness=0;contrast=256;saturation=256;vignette_strength=0
+                vignette_radius=256;bloom_threshold=180;bloom_strength=0;tonemap=$false}
         }
+        $shaderTarget=if($presentation){'d3d12-dynamic'}else{'d3d12'}
+        $shader=& "$PSScriptRoot/post-shader.ps1" -Volume $baseline -Backend $shaderTarget
+        Set-Content -LiteralPath "$temp/post.hlsl" -Encoding ascii -Value $shader
+        $rcLines += '309 RCDATA "post-vs.cso"', '310 RCDATA "post-ps.cso"'
     }
-    if ($GraphicsBackend -eq 'd3d12') {
-        & "$PSScriptRoot/emit-hlsl.ps1" -Post:$postEnabled -Directory $temp -Fxc (Join-Path (Split-Path $rc) 'fxc.exe') -Sprites:$Sprites
-        $rcLines += '305 RCDATA "vertex.cso"', '306 RCDATA "pixel.cso"'
-    }
+    & "$PSScriptRoot/emit-hlsl.ps1" -Post:$renderPost -Directory $temp -Fxc (Join-Path (Split-Path $rc) 'fxc.exe') -Sprites:$Sprites
+    $rcLines += '305 RCDATA "vertex.cso"', '306 RCDATA "pixel.cso"'
     Add-Content -LiteralPath $hostUnit -Encoding utf8NoBOM -Value ('#define BE_BASE_SCENE_SHA256 "'+$digest+'"')
     if ($Game) {
         $units=$layout.Title.ToCharArray() | ForEach-Object { [int]$_ }
@@ -214,10 +282,8 @@ try {
     $logSuffix=if ($Game) { 'Games\\'+$layout.Id+'\\logs' } else { 'Logs\\Player' }
     Add-Content -LiteralPath $hostUnit -Encoding ascii -Value ('#define BE_LOG_SUFFIX L"\\BlackEngine\\'+$logSuffix+'"')
     & "$PSScriptRoot/emit-log.ps1" $hostUnit
-    if ($GraphicsBackend -eq 'd3d12') {
-        Add-Content -LiteralPath $hostUnit -Encoding ascii -Value '#define BE_D3D12 1'
-        if ($RecoveryProbe) { Add-Content -LiteralPath $hostUnit -Encoding ascii -Value '#define BE_RECOVERY_PROBE 1' }
-    }
+    Add-Content -LiteralPath $hostUnit -Encoding ascii -Value '#define BE_D3D12 1'
+    if ($RecoveryProbe) { Add-Content -LiteralPath $hostUnit -Encoding ascii -Value '#define BE_RECOVERY_PROBE 1' }
     if ($FrameCount) { & "$PSScriptRoot/emit-frame-budget.ps1" $hostUnit $FrameCount }
     if ($Game) { & "$PSScriptRoot/emit-game-window.ps1" -Unit $hostUnit -Hud $Hud }
     if ($MatrixCount) { & "$PSScriptRoot/emit-replay-matrix.ps1" $hostUnit $MatrixStart $MatrixCount }
@@ -239,6 +305,8 @@ try {
         '/link','/MANIFEST:NO','/SUBSYSTEM:WINDOWS','/MACHINE:X64','/OPT:REF','/OPT:ICF','/DYNAMICBASE','/NXCOMPAT','/HIGHENTROPYVA','/GUARD:CF'
         "/LIBPATH:$vc/lib/x64", "/LIBPATH:$lib/ucrt/x64", "/LIBPATH:$lib/um/x64", 'user32.lib','gdi32.lib'
     )+$embed.nativeLibraries
+    if ($protected) { $flags+=@('winhttp.lib','shell32.lib','ole32.lib','uuid.lib') }
+    if ($presentation) { $flags+=@('winhttp.lib','bcrypt.lib','crypt32.lib','shell32.lib','ole32.lib','uuid.lib') }
     & "$vc/bin/Hostx64/x64/cl.exe" @resources @flags
     if ($LASTEXITCODE) { throw 'Windows player native compile/link failed' }
     if ($ModuleDirectory) { Assert-BePublishedModules $exe $expectedModules }
@@ -297,6 +365,7 @@ try {
         } else { Copy-Item -LiteralPath $source -Destination $temp }
     }
     $probe = @{ BaseScene=$BaseScene; BaseTexture=$BaseTexture; BaseAudio=$BaseAudio; Scene=$Scene; GraphRgb=$GraphRgb; Game=$Game; Project=$Project }
+    if ($ProbeAtlas) {Assert-BePlayerInput $ProbeAtlas; $probe.ProbeAtlas=$ProbeAtlas}
     if ($Sprites) { $probe.Sprites=$true }
     $probe.GraphicsBackend=$GraphicsBackend
     if ($Game -and $Height -gt $Width) { $probe.Portrait=$true }

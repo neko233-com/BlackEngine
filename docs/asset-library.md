@@ -2,7 +2,7 @@
 
 一个 Wang 包可以同时提供代码和分组素材。代码通过应用的 `wang.toml` 引用，图片和声音用 `be library` 从本地包目录按组导入。可以选用已锁定并检出的 Git 包。资源命令不会联网，不会执行包内脚本，也不改项目的入口、场景和资产图。
 
-Unity 的 `.unitypackage` 及 Unreal Editor 导出的 GLB、图片和音频见[可移植美术导入](portable-art.md)。
+Unreal 的 `.uasset`、`.umap`、`.uproject`，Unity 的 `.unitypackage` 和 Godot 的 `project.godot` 项目素材扫描见[美术资源导入](portable-art.md)。
 
 ## 先体验示例
 

@@ -1,26 +1,39 @@
 // Native macOS arm64 Player: WBC gameplay plus a BE2/BEM3 scene rendered by Metal.
 // metal_host.wang is staged from the locked wang-gui dependency, never vendored.
 import os;
-import fs;
-import "platform/ScoreAudio.wang" as audio;
 import "graphics/MetalPages.wang" as pages;
 import "graphics/PageAssets.wang" as materials;
+import "platform/ScoreAudio.wang" as audio;
+import fs;
 import "core/SceneFormat.wang" as scene_format;
+import "core/Bmath.wang" as math;
 import "runtime/DesktopFrame.wang" as desktop;
+import "runtime/PresentationClock.wang" as cadence;
+import "runtime/LivePresentation.wang" as live;
+import "platform/DisplayTiming.wang" as display;
+import "platform/EmbeddedGame.wang" as embedded_game;
+import "platform/PlayerFeedHttp.wang" as files_io;
+import "platform/SignedPlayerCode.wang" as code_feed;
+import "runtime/apple/MetalPost.wang" as post_gpu;
+import "runtime/apple/PlayerPresentation.wang" as resource_feed;
+import "render/PostVolumeReload.wang" as post_data;
+import "render/CinematicTimeline.wang" as timeline;
+import "render/Cinematic.wang" as lens;
+import "game/CinematicPlayback.wang" as playback;
 import "WangEmbedHost.wang" as embed;
 import "MacPlayerConfig.wang" as config;
 import "metal_host.wang" as metal;
 @Version("1")
 
-fn ViewProjection(values:List<float64>,width:int64,height:int64)->ptr{
+fn ViewProjection(values:List<float64>,width:int64,height:int64,fit:bool)->ptr{
     let mvp:List<float64> = List.New();
     var col:int32=0;
     while(col<4){
         var row:int32=0;
         while(row<4){
             var sum=values.Get(col*4+row);
-            if(row==0){sum*=height as float64/width as float64;}
-            if(row<2 && height>width){sum*=width as float64/height as float64;}
+            if(fit && row==0){sum*=height as float64/width as float64;}
+            if(fit && row<2 && height>width){sum*=width as float64/height as float64;}
             mvp.Push(sum);
             row+=1;
         }
@@ -62,15 +75,62 @@ fn BundlePaths(paths:embed.AppPaths,libraryOverride:string,archiveOverride:strin
     return out;
 }
 
+fn MovieProjection(frame:timeline.Frame,width:int64,height:int64)->ptr{
+    let key=frame.camera;
+    let aspect=(width as float64)/(height as float64);
+    let fov=math.Rad(lens.Vfov(key.focal,aspect));
+    let view=math.Mat4LookAt(key.eye,key.target,lens.CameraUp(key.eye,key.target,key.roll));
+    let clip=math.Mat4Mul(math.Mat4Perspective(fov,aspect,0.1,1000.0),view);
+    return ViewProjection(clip.m,width,height,false);
+}
+
+class Overlay {
+    current:string;
+    image:metal.MetalImage;
+
+    fn Render(host:metal.MetalHost,frame:timeline.Frame,show:bool){
+        var caption="";
+        if(show){caption=frame.caption;}
+        if(caption!=self.current){
+            self.image.dispose();self.current=caption;
+            if(caption!=""){self.image=metal.label(host,caption,Math.Imax(80,host.width-48),0xffffff,0x101827);}
+        }
+        if(caption!="" && !Ptr.IsNull(self.image.tex)){
+            metal.blit(host,self.image,(host.width-self.image.w)/2,Math.Imax(0,host.height-self.image.h-32));
+        }
+        if(show && frame.fadeOpacity>0){
+            let color=frame.fadeColor;
+            let r=(color/65536)%256;let g=(color/256)%256;let b=color%256;
+            metal.rgba(host,0,0,host.width,host.height,(r as float64)/255.0,
+                (g as float64)/255.0,(b as float64)/255.0,(frame.fadeOpacity as float64)/256.0);
+        }
+    }
+}
+
 fn RenderOne(host:metal.MetalHost,scene:metal.MetalScene,cache:pages.Cache,packet:desktop.Packet,
-             values:List<float64>,width:int64,height:int64)->bool{
-    let mvp=ViewProjection(values,width,height);
-    if(!metal.begin_scene(scene,0x101827) || !cache.Draw(scene.encoder,values,packet,mvp,(height as float64)/(width as float64),false) || !metal.end_scene(scene)){
+             values:List<float64>,grade:post_gpu.Pass,graded:metal.MetalImage,
+             active:live.Generation,basePost:post_data.Profile,
+             overlay:Overlay,frame:timeline.Frame,show:bool)->bool{
+    let width=host.width;let height=host.height;
+    var mvp=Ptr.Null();
+    if(show){mvp=MovieProjection(frame,width,height);}
+    else{mvp=ViewProjection(values,width,height,true);}
+    if(!metal.begin_scene(scene,0x101827) || !cache.Draw(scene.encoder,values,packet,mvp,(height as float64)/(width as float64),show) || !metal.end_scene(scene)){
         Ptr.Free(mvp);return false;
     }
     Ptr.Free(mvp);
+    var postEnabled=false;
+    if(active.revision>0){
+        postEnabled=active.post.enabled;
+        if(postEnabled && !grade.Draw(scene.image.tex,active.post)){return false;}
+    }else{
+        postEnabled=basePost.enabled;
+        if(postEnabled && !grade.Draw(scene.image.tex,basePost)){return false;}
+    }
     metal.begin(host,0x101827);
-    if(!metal.draw_scene(host,scene,0,0,width,height)){return false;}
+    if(postEnabled){metal.region(host,graded,0,0,width,height,0.0,0.0,1.0,1.0);}
+    else if(!metal.draw_scene(host,scene,0,0,width,height)){return false;}
+    overlay.Render(host,frame,show);
     metal.end(host);
     return true;
 }
@@ -98,96 +158,222 @@ fn LowPower()->bool{
     return Ptr.CallI32(msg,info,low)!=0;
 }
 
-fn GameWorker(library:string,archive:string,input:Channel<int64>,output:Channel<int64>){
+fn GameWorker(plan:string,input:Channel<int64>,output:Channel<int64>){
     if(!desktop.Enter(input,output)){return;}
-    let game=embed.Open(library,archive);
-    if(!game.valid){output.TrySend(0);return;}
-    if(!output.TrySend(game.frame_api)){game.Close();return;}
+    let launch=Json.Parse(plan);
+    let library=Json.AsString(Json.Get(launch,"library"));
+    let archive=Json.AsString(Json.Get(launch,"archive"));
+    let game=embedded_game.New();let updater=code_feed.New();
+    if(!updater.Start(game,library,files_io.Read(archive,16777216),false,true,code_feed.Parse(Json.Get(launch,"signedCode")))){
+        os.stdio_write("stderr",game.error+"\n");output.TrySend(0);return;
+    }
+    if(!output.TrySend(game.frameApi)){updater.Close();game.Close();return;}
     var ticks=input.Receive();
     while(ticks>=0){
         let keys=input.Receive();
         input.Receive(); // macOS already supplies the resolved key mask.
         let phase=input.Receive();
-        let poses=game.Frame(ticks,keys);
-        if(!desktop.PublishLit(output,phase,poses,game.Light())){break;}
+        if(ticks>0){updater.Tick(game,os.monotonic_ms());}
+        if(!game.Step(ticks,keys)){output.Send(-2);break;}
+        if(!desktop.PublishLit(output,phase,game.poses,game.Light())){break;}
         ticks=input.Receive();
     }
-    game.Close();
+    updater.Close();game.Close();
+}
+
+fn OptionalConfig(resources:string)->json{
+    let path=resources+"/player.json";
+    if(resources=="" || !files_io.Exists(path)){return Json.Object();}
+    return Json.Parse(files_io.Read(path,65536).AsString());
+}
+
+fn Language()->string{
+    var locale=os.locale().ToLower();
+    let message=Ptr.Resolve("/usr/lib/libobjc.A.dylib","objc_msgSend");
+    let cls=ObjcLookup("objc_getClass","NSLocale");
+    let languages=Ptr.CallPtr(message,cls,ObjcLookup("sel_registerName","preferredLanguages"));
+    if(!Ptr.IsNull(languages) && Ptr.CallI64(message,languages,ObjcLookup("sel_registerName","count"))>0){
+        let first=Ptr.CallPtr(message,languages,ObjcLookup("sel_registerName","objectAtIndex:"),0);
+        let encoded=Ptr.CallPtr(message,first,ObjcLookup("sel_registerName","UTF8String"));
+        if(!Ptr.IsNull(encoded)){locale=Ptr.ReadCstr(encoded).ToLower();}
+    }
+    if(locale.StartsWith("zh-hant")){return "zh-TW";}
+    if(locale.StartsWith("zh_tw") || locale.StartsWith("zh-tw") || locale.StartsWith("zh_hk")){return "zh-TW";}
+    if(locale.StartsWith("zh")){return "zh-CN";}
+    return "en";
+}
+
+fn InputMovie(run:playback.Playback,input:string,code:int64){
+    if(code==13){run.Post("confirm");return;}
+    if(code==8 || code==27){run.Post("back");return;}
+    if(input.Len()!=1 || input<"1" || input>"9"){return;}
+    let beat=run.program.beats.Get(run.session.beatIndex);
+    let idx=(input.AsBytes()[0]-49) as int32;
+    if(idx<beat.transitions.Len()){
+        let edge=beat.transitions.Get(idx);
+        if(edge.hasSignal){run.Post(edge.signal);}
+    }
 }
 
 fn main(){
     let args=os.args();
     var headless=false;
-    var libraryOverride="";var archiveOverride="";var sceneOverride="";var capturePath="";
+    var libraryOverride="";var archiveOverride="";var sceneOverride="";var capturePath="";var receiptOverride="";
     if(args.Len()>0 && args.Get(0)=="--headless"){
-        if(args.Len()!=5){Panic("Usage: MacMetalPlayer --headless <Embed.dylib> <gameplay.wanglib> <scene.bemesh> <capture.bmp>");}
+        if(args.Len()!=5 && args.Len()!=6){Panic("Usage: MacMetalPlayer --headless <Embed.dylib> <gameplay.wanglib> <scene.bemesh> <capture.bmp> [isolated receipt directory]");}
         headless=true;libraryOverride=args.Get(1);archiveOverride=args.Get(2);sceneOverride=args.Get(3);capturePath=args.Get(4);
+        if(args.Len()==6){receiptOverride=args.Get(5);}
     }
     let paths=embed.AppBundlePaths();
-    // Finder does not promise an app-relative current directory. Constrain
-    // interactive reads to this signed bundle before starting any workers.
+    let app=OptionalConfig(paths.resources);
+    let codePolicy=Json.Get(app,"signedCode");
+    let presentation=Json.Get(app,"presentation");
+    let application=Json.AsString(Json.Get(app,"applicationId"));
+    let channel=Json.AsString(Json.Get(presentation,"channel"));
+    let url=Json.AsString(Json.Get(presentation,"url"));
+    let files=BundlePaths(paths,libraryOverride,archiveOverride,sceneOverride);
+    if(files.Get(0)=="" || files.Get(1)=="" || files.Get(2)==""){Panic("Mac Player requires its bundled Embed dylib, WBC gameplay and BE2 scene");}
     if(!headless && (paths.resources=="" || !Json.AsBool(Json.Get(Sys.FsSetRoot(paths.resources),"ok")))){
         Panic("Cannot open macOS Player resources");
     }
-    let files=BundlePaths(paths,libraryOverride,archiveOverride,sceneOverride);
-    if(files.Get(0)=="" || files.Get(1)=="" || files.Get(2)==""){Panic("Mac Player requires its bundled Embed dylib, WBC gameplay and BE2 scene");}
-    let sceneBytes=fs.read_byte_buf(files.Get(2));
+    var sceneBytes=Bytes.New(0);
+    if(headless){sceneBytes=files_io.Read(files.Get(2),67108864);}
+    else{sceneBytes=fs.read_byte_buf(files.Get(2));}
     let decoded=scene_format.DecodeSceneBytes(sceneBytes);
     if(!decoded.ok || (decoded.format!="BE2" && decoded.format!="BEM3") || decoded.triangles<1){Panic("Mac Player requires a valid BE2/BEM3 scene");}
+    var basePost=post_data.Disabled();
+    let postPath=paths.resources+"/post.json";
+    if(paths.resources!="" && files_io.Exists(postPath)){
+        basePost=post_data.Prepare(files_io.Read(postPath,4096).AsString());
+        if(basePost.error!=""){Panic(basePost.error);}
+    }
+    var presentationStore="";var pinned="";
+    if(url!=""){
+        if(receiptOverride!=""){presentationStore=receiptOverride;}
+        else{presentationStore=resource_feed.Store(application,channel);}
+        pinned=paths.resources+"/presentation-spki.der";
+    }
+    let media=resource_feed.Open(url,presentationStore,pinned,application,channel);
+    if(media.status!=""){os.stdio_write("stderr",media.status+"\n");}
     var prefix:int32=21;if(decoded.behavior){prefix=120;}
     let host=NewHost(headless);
     if(!metal.valid(host)){Panic("macOS arm64 Metal device unavailable");}
-    let scene=metal.new_scene(host,config.width,config.height);
+    if(!headless && Json.AsBool(Json.Get(app,"followDisplay")) && !Ptr.IsNull(host.win)){
+        let msg=Ptr.Resolve("/usr/lib/libobjc.A.dylib","objc_msgSend");
+        Ptr.CallVoid(msg,host.win,ObjcLookup("sel_registerName","zoom:"),Ptr.Null());
+        metal.poll(host);
+    }
+    var scene=metal.new_scene(host,host.width,host.height);
     if(!metal.scene_valid(scene)){Panic("Cannot create Metal scene target");}
     let pipe=desktop.New();
     let lanes=desktop.Lanes(LowPower());
-    if(lanes>1){pipe.Attach(Task.Launch(GameWorker,files.Get(0),files.Get(1),pipe.input,pipe.poses),lanes);}
-    var game=embed.Open("","");
+    if(lanes>1){
+        let plan=Json.Object();
+        Json.Put(plan,"library",Json.FromString(files.Get(0)));
+        Json.Put(plan,"archive",Json.FromString(files.Get(1)));
+        Json.Put(plan,"signedCode",codePolicy);
+        pipe.Attach(Task.Launch(GameWorker,Json.Stringify(plan),pipe.input,pipe.poses),lanes);
+    }
+    let game=embedded_game.New();let code=code_feed.New();
     var api=pipe.api;
     if(pipe.lanes==1){
-        game=embed.Open(files.Get(0),files.Get(1));
-        if(!game.valid){pipe.Close();metal.close_scene(scene);metal.close(host);Panic("Cannot start pinned Wang Embed WBC gameplay");}
-        api=game.frame_api;
+        if(!code.Start(game,files.Get(0),files_io.Read(files.Get(1),16777216),false,true,code_feed.Parse(codePolicy))){
+            pipe.Close();metal.close_scene(scene);metal.close(host);Panic("Cannot start pinned Wang Embed WBC gameplay: "+game.error);
+        }
+        api=game.frameApi;
     }
+    var shader="";
+    if(basePost.enabled || url!=""){shader=files_io.Read(paths.resources+"/post.metal",65536).AsString();}
+    var grade=post_gpu.Open(host.device,host.queue,host.width,host.height,shader);
+    if((basePost.enabled || url!="") && grade.error!=""){
+        game.Close();pipe.Close();metal.close_scene(scene);metal.close(host);Panic(grade.error);
+    }
+    var graded=new metal.MetalImage{tex:grade.texture,w:host.width,h:host.height,device:host.device};
+    let overlay=new Overlay{current:"",image:metal.empty_image()};
+    let facts:Map<string,int64> = Map.New();
+    let language=Language();
     let packet=desktop.Empty();
-    let texture=materials.Load(paths.resources+"/default.betex");
+    var texture=materials.Load("");
+    if(files_io.Exists(paths.resources+"/default.betex")){texture=materials.Decode(files_io.Read(paths.resources+"/default.betex",16777228));}
     if(texture.layers<1 || decoded.max_layer>texture.layers){Panic("Invalid or missing texture layers");}
     let cache=pages.Open(host.device,decoded.values,prefix,texture);
     if(!cache.Valid()){Panic("Metal page pipeline creation failed");}
-    let cue=audio.Open(paths.resources+"/default.beaudio",true,headless);
-    var last=os.monotonic_ms();var carry:int64=0;var frames:int64=0;
+    var cue=audio.Decode(Bytes.New(0));
+    if(!headless){cue=audio.Open(paths.resources+"/default.beaudio",true,false);}
+    var last=os.monotonic_ms();var carry:int64=0;var frames:int64=0;var storyTicks:int64=0;
+    var heldInput:int64=0;
+    var rateCheck:int64=0;
+    let pacer=cadence.New(0,last);
     var running=true;var error="";
     while(running){
+        let now=os.monotonic_ms();
+        if(!headless && now>=rateCheck){
+            pacer.SetRate(display.CocoaRefresh(host.win),now);
+            rateCheck=now+250;
+        }
+        if(!headless && !pacer.Ready(now)){
+            let delay=pacer.DelayMs(now);
+            if(delay>0){let pause=Math.Imin(4,delay) as int32;Time.SleepMs(pause);}
+            continue;
+        }
         metal.poll(host);
         if(host.closed){running=false;continue;}
-        let now=os.monotonic_ms();
+        if(host.width!=scene.image.w || host.height!=scene.image.h){
+            metal.close_scene(scene);grade.Close();
+            scene=metal.new_scene(host,host.width,host.height);
+            grade=post_gpu.Open(host.device,host.queue,host.width,host.height,shader);
+            graded=new metal.MetalImage{tex:grade.texture,w:host.width,h:host.height,device:host.device};
+            if(!metal.scene_valid(scene) || (shader!="" && grade.error!="")){error="Cannot resize Metal targets";break;}
+        }
         var delta=now-last;last=now;
-        if(delta<0){delta=0;}if(delta>250000){delta=250000;}
+        if(delta<0){delta=0;}if(delta>250){delta=250;}
         carry+=delta*60;
         var ticks=carry/1000;
         if(ticks>8){ticks=8;}
         carry-=ticks*1000;
-        let keys=InputMask(host.code);
+        let received=InputMask(host.code);
+        if(received>0 && (heldInput/received)%2==0){heldInput+=received;}
         if(headless && frames==0){ticks=1;}
+        var keys:int64=0;
+        if(ticks>0){keys=heldInput;heldInput=0;}
+        if(ticks>0 && !headless){media.Poll(now);}
         var valid=false;
         if(pipe.lanes>1){valid=pipe.Step(packet,ticks,keys,0,0);}
-        else{valid=packet.Prepare(game.Frame(ticks,keys),0);packet.light=game.Light();}
+        else{
+            if(ticks>0 && !headless){code.Tick(game,now);}
+            valid=game.Step(ticks,keys) && packet.Prepare(game.poses,0);packet.light=game.Light();
+        }
         if(!valid){error="Invalid WBC frame pose buffer";break;}
+        let active=media.receiver.runtime.generations.Get(media.receiver.runtime.activeSlot);
+        if(active.hasMovie && !active.movie.session.finished){
+            InputMovie(active.movie,host.input,host.code);
+            if(ticks>0){
+                let next=storyTicks+ticks;
+                facts.Set("score",packet.poses.Get(1) as int64);
+                facts.Set("tick",next);
+                active.movie.Step(next*1000/60-storyTicks*1000/60,facts);
+                storyTicks=next;
+            }
+        }
+        let frame=active.movie.SampleCamera(language);
+        let show=active.hasMovie && !active.movie.session.finished && frame.error=="";
         cue.Observe(packet.poses.Get(1));
-        if(!RenderOne(host,scene,cache,packet,decoded.values,config.width,config.height)){
+        if(!RenderOne(host,scene,cache,packet,decoded.values,grade,graded,active,basePost,overlay,frame,show)){
             error="Metal frame submission failed";break;
         }
         frames+=1;
+        pacer.Presented(now);
         if(headless){
             if(!metal.capture(host,capturePath)){error="Metal offscreen readback failed";}
             running=false;
         }
     }
-    cue.Close();
-    cache.Close();
+    cue.Close();cache.Close();
+    overlay.image.dispose();grade.Close();media.Close();code.Close();
     metal.close_scene(scene);metal.close(host);game.Close();
     if(!pipe.Close() && error==""){error="Cannot close desktop frame workers";}
     if(error!=""){Panic(error);}
     Io.Println("macos-metal-player-ok wbcFrameApi="+ToString(api)+" frames="+ToString(frames)+
-        " triangles="+ToString(decoded.triangles)+" lanes="+ToString(pipe.lanes));
+        " triangles="+ToString(decoded.triangles)+" lanes="+ToString(pipe.lanes)+
+        " presentationRevision="+ToString(media.floor));
 }

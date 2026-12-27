@@ -10,12 +10,14 @@ param([Parameter(Mandatory)][string]$Project,
       [string]$DisplayPack,
       [ValidateSet('auto','metal','webgpu','webgl2')][string]$GraphicsBackend,
       [switch]$Serve,
+      [ValidateSet('profile','local','remote')][string]$Delivery,
+      [string]$DeliveryUrl,
       [switch]$WriteAssetPlan = $true,
       [ValidateRange(0,65535)][int]$ServePort=0)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/wang.ps1"
-$moduleReport = & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform $Platform -Materialize:(!$ProfileName -and !$DisplayPack) | ConvertFrom-Json
+$moduleReport = & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform $Platform | ConvertFrom-Json
 if (!$moduleReport.activated -and $moduleReport.reason -ceq "disabled") { throw "Platform module disabled: $Platform" }
 . "$PSScriptRoot/player-boundary.ps1"
 $engine=Split-Path $PSScriptRoot
@@ -80,6 +82,24 @@ if ($PSBoundParameters.ContainsKey('ProfileName')) {
     $label="$Platform-$ProfileName"
 }
 $profile=Resolve-MiniProfile $config $Platform $defaults
+$assetsOnly=$Delivery -in 'local','remote'
+if ($assetsOnly) {
+    if ($DisplayPack) {throw 'Display packs are first-package exports'}
+    $WriteAssetPlan=$false
+}
+if ($Delivery) {
+    if ($Serve -or $ServePort) {throw 'BuildConfig does not launch a server during export'}
+    $profile.devServer=$null
+    if ($Delivery -ne 'profile') {
+        if (($Delivery -eq 'local' -and $DeliveryUrl -cnotmatch '\Ahttp://127\.0\.0\.1:[0-9]{4,5}/\z') -or
+            ($Delivery -eq 'remote' -and $DeliveryUrl -cnotmatch '\Ahttps://[A-Za-z0-9.-]+(/[A-Za-z0-9_.-]+)*/?\z')) {throw 'Invalid BuildConfig origin'}
+        if (!$profile.remote) {$profile.remote=@{assets=@('atlas','audio','hd')}}
+        $profile.remote.baseUrl=$DeliveryUrl.TrimEnd('/')
+        $profile.remote.cache=($Delivery -eq 'remote')
+        $profile.remote.manifest=$true
+        $profile.remote.bundle=$true
+    }
+}
 $AppId=$profile['appid']
 $GraphicsBackend=$profile['backend']
 $devServer=$profile['devServer']
@@ -123,9 +143,9 @@ if ($PSBoundParameters.ContainsKey('DisplayPack')) {
     }
     return
 }
-Assert-BeWasmHost (Get-Wang)
+if (!$assetsOnly) {Assert-BeWasmHost (Get-Wang)}
 $group=if ($settings.palette) {'night'} else {'main'}
-$plan=& "$PSScriptRoot/project-graph.ps1" -Project $Project -AssetGroup $group
+$plan=& "$PSScriptRoot/cook-graph.ps1" -Graph "$Project/assets/game.graph.json" -Project $Project -AssetGroup $group -Platform $Platform
 if ($meta['template'] -cne 'demo2d' -or $meta['gameplay'] -cnotin @('src/gameplay.wang','src/GamePlay.wang') -or
     $meta['scene'] -cne 'assets/main.scene' -or $plan.Selected.scene -cne $plan.MainScene) {
     throw 'Mini-game export requires a demo2d gameplay project using assets/main.scene'
@@ -140,25 +160,26 @@ if ($scene.nodes.Where({$_.mesh -clike '*.glb'},'First').Count) { throw 'Mini-ga
 
 # The gameplay-only profile has no GPU dependencies or user project build hooks.
 # Validate linked files, imports, sizes and profile parity before invoking Wang.
-$before=& "$PSScriptRoot/reload-schema.ps1" -Source "$Project/src" -PackageRoot $Project
+if (!$assetsOnly) {$before=& "$PSScriptRoot/reload-schema.ps1" -Source "$Project/src" -PackageRoot $Project}
 $work=[IO.Directory]::CreateTempSubdirectory('be-mini-')
 $tempRoot=[IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([IO.Path]::GetTempPath()))
 try {
     $stage=$work.FullName
-    $null=[IO.Directory]::CreateDirectory("$stage/src")
-    Copy-Item -LiteralPath "$engine/wang.toml" -Destination $stage
-    $entry="$stage/src/PlayerGeometry.wang"
-    [IO.File]::WriteAllText($entry,'@version("1")'+[char]10+'fn main() {}'+[char]10)
-    & "$PSScriptRoot/stage-game.ps1" -Project $Project -Stage $stage -Entry $entry -GameplayOnly -Speed $settings.speed
-    $after=& "$PSScriptRoot/reload-schema.ps1" -Source "$stage/src/project" -PackageRoot $stage
-    if ($before.Digest -cne $after.Digest -or $before.Schema -cne $after.Schema) { throw 'Gameplay changed during mini-game export' }
+    if (!$assetsOnly) {
+        $null=[IO.Directory]::CreateDirectory("$stage/src")
+        Copy-Item -LiteralPath "$engine/wang.toml" -Destination $stage
+        $entry="$stage/src/PlayerGeometry.wang"
+        [IO.File]::WriteAllText($entry,'@version("1")'+[char]10+'fn main() {}'+[char]10)
+        & "$PSScriptRoot/stage-game.ps1" -Project $Project -Stage $stage -Entry $entry -GameplayOnly -Speed $settings.speed
+        $after=& "$PSScriptRoot/reload-schema.ps1" -Source "$stage/src/project" -PackageRoot $stage
+        if ($before.Digest -cne $after.Digest -or $before.Schema -cne $after.Schema) { throw 'Gameplay changed during mini-game export' }
+    }
     $texture="$stage/atlas.betex"
-    $null=& "$PSScriptRoot/cook-texture.ps1" -Texture $plan.Selected.texture -OutFile $texture
+    foreach ($dep in $plan.Inputs.Keys) { Check-Path $dep }
+    [IO.File]::Copy($plan.TextureCook.path,$texture)
     $null=& "$PSScriptRoot/update-player.ps1" -Texture -Sprites -ValidatePayload ([IO.File]::ReadAllBytes($texture))
     if ($plan.Selected['audio']) {
-        $deps=@()
-        $null=& "$PSScriptRoot/cook-audio.ps1" -Audio $plan.Selected.audio -OutFile "$stage/audio.beaudio" -Dependencies ([ref]$deps)
-        foreach ($dep in $deps) { Check-Path $dep }
+        [IO.File]::Copy($plan.Assets[$plan.Slots[$plan.Group].audio].Path,"$stage/audio.beaudio")
     }
     [IO.File]::Copy($plan.MainScene,"$stage/main.scene")
     # Optional cooked HD art layers (tile >= 4096) for this mini-game host.
@@ -216,13 +237,17 @@ try {
         $options['assetPlan']=Get-Content -LiteralPath $assetPlanFile -Raw | ConvertFrom-Json -AsHashtable -Depth 32
     }
     [IO.File]::WriteAllText("$stage/export.json",($options | ConvertTo-Json -Compress -Depth 16))
-    $compile=& "$engine/web/compile-game.ps1" -Wang (Get-Wang) -Stage $stage -Entry $entry -Sprites -MiniGame -Width $profile.width -Height $profile.height
-    if ($LASTEXITCODE) { throw "Mini-game compile failed: $compile" }
+    if (!$assetsOnly) {
+        $compile=& "$engine/web/compile-game.ps1" -Wang (Get-Wang) -Stage $stage -Entry $entry -Sprites -MiniGame -Width $profile.width -Height $profile.height
+        if ($LASTEXITCODE) { throw "Mini-game compile failed: $compile" }
+    }
     Check-Path $parent
     $bundle=New-Item -ItemType Directory -Path (Join-Path $parent ('be-mini-'+[guid]::NewGuid().ToString('N')))
     try {
         $generatedPlan=Join-Path $stage 'generated-asset-plan.json'
-        $summary=if ($WriteAssetPlan) {
+        $summary=if ($assetsOnly) {
+            & node "$engine/minigame/package.mjs" --assets-only $stage $bundle.FullName
+        } elseif ($WriteAssetPlan) {
             & node "$engine/minigame/package.mjs" --write-plan $stage $bundle.FullName $generatedPlan
         } else {
             & node "$engine/minigame/package.mjs" $stage $bundle.FullName
@@ -246,7 +271,7 @@ try {
             [IO.File]::WriteAllText($assetPlanFile,[IO.File]::ReadAllText($generatedPlan))
         }
         $remoteDir=Join-Path $dest 'remote'
-        if (Test-Path -LiteralPath $remoteDir -PathType Container) {
+        if (!$Delivery -and (Test-Path -LiteralPath $remoteDir -PathType Container)) {
             Sync-LocalCdn $remoteDir $cdnRoot
         }
         if ($serveEnabled -and !(Test-Path -LiteralPath $remoteDir -PathType Container)) {

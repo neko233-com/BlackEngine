@@ -1,0 +1,400 @@
+// Bounded system HTTPS transport for signed Player feeds. Call from a worker.
+// The transport never decides which bytes are authenticated or installable.
+import os;
+@Version("1")
+
+let CURL:string="/usr/bin/curl";
+let MAX_WIRE:int64=67109120;
+
+fn Digit(c:int64)->bool{return c>=48 && c<=57;}
+fn Alpha(c:int64)->bool{return (c>=65 && c<=90) || (c>=97 && c<=122);}
+
+pub fn Https(url:string)->bool{
+    if(!url.StartsWith("https://") || url.Len()<9 || url.Len()>2048){return false;}
+    let data=url.AsBytes();
+    var at:int32=8;
+    var hostChars:int32=0;
+    while(at<data.Len() && data[at]!=47 && data[at]!=58){
+        let c=data[at];
+        if(!Alpha(c) && !Digit(c) && c!=45 && c!=46){return false;}
+        if(Alpha(c) || Digit(c)){hostChars+=1;}
+        at+=1;
+    }
+    if(hostChars<1){return false;}
+    if(at<data.Len() && data[at]==58){
+        at+=1;
+        let start=at;
+        var port:int64=0;
+        while(at<data.Len() && Digit(data[at]) && at-start<5){port=port*10+data[at]-48;at+=1;}
+        if(at==start || port<1 || port>65535){return false;}
+    }
+    if(at<data.Len() && data[at]!=47){return false;}
+    while(at<data.Len()){
+        let c=data[at];
+        if(c<33 || c>126 || c==35 || c==63 || c==92){return false;}
+        at+=1;
+    }
+    return true;
+}
+
+fn SmallNumber(text:string)->int64{
+    let raw=text.AsBytes();
+    var n:int64=0;
+    if(raw.Len()<1 || raw.Len()>3){return -1;}
+    for i in 0..raw.Len(){
+        if(!Digit(raw[i])){return -1;}
+        n=n*10+raw[i]-48;
+    }
+    return n;
+}
+
+// curl 8.4 added a byte cap during transfer when Content-Length is unknown.
+pub fn BoundedVersion(text:string)->bool{
+    if(!text.StartsWith("curl ")){return false;}
+    let fields=text.Split(" ");
+    if(fields.Len()<2){return false;}
+    let version=fields.Get(1).Split(".");
+    if(version.Len()<3){return false;}
+    let major=SmallNumber(version.Get(0));
+    let minor=SmallNumber(version.Get(1));
+    return minor>=0 && (major>8 || (major==8 && minor>=4));
+}
+
+fn Posix()->string{
+    let platform=os.platform();
+    if(platform=="macos"){return "/usr/lib/libSystem.B.dylib";}
+    if(platform=="linux"){return "libc.so.6";}
+    return "";
+}
+
+fn NoFollow()->int64{
+    if(os.platform()=="macos"){return 256+16777216;}
+    return 131072+524288;
+}
+
+fn DirFlags()->int64{
+    if(os.platform()=="macos"){return NoFollow()+1048576;}
+    return NoFollow()+65536;
+}
+
+fn Open(path:string,flags:int64)->int64{
+    let library=Posix();
+    if(library=="" || !path.StartsWith("/") || path.Contains("\0")){return -1;}
+    let raw=Ptr.ToCstr(path);
+    if(Ptr.IsNull(raw)){return -1;}
+    let fd=Ptr.CallI32(Ptr.Resolve(library,"open"),raw,flags);
+    Ptr.Free(raw);
+    return fd;
+}
+
+fn Close(fd:int64){if(fd>=0){Ptr.CallI32(Ptr.Resolve(Posix(),"close"),fd);}}
+
+// Traverse a host-selected application state directory without following any
+// symlink. Only its final component is made private; existing parents retain
+// their original modes. This is outside the game script's file sandbox.
+pub fn PrivateDirectory(path:string)->bool{
+    let library=Posix();
+    if(library=="" || path.Len()<2 || path.Len()>4096 || !path.StartsWith("/") || path.Contains("\0")){return false;}
+    let parts=path.Split("/");
+    for i in 1..parts.Len(){
+        let name=parts.Get(i);
+        if(name=="" || name=="." || name==".."){return false;}
+    }
+    var fd=Open("/",DirFlags());
+    let mkdir=Ptr.Resolve(library,"mkdirat");
+    let open=Ptr.Resolve(library,"openat");
+    for i in 1..parts.Len(){
+        if(fd<0){return false;}
+        let name=Ptr.ToCstr(parts.Get(i));
+        if(Ptr.IsNull(name)){Close(fd);return false;}
+        Ptr.CallI32(mkdir,fd,name,448); // 0700 if the component is created
+        let next=Ptr.CallI32(open,fd,name,DirFlags());
+        Ptr.Free(name);
+        Close(fd);
+        fd=next;
+    }
+    if(fd<0){return false;}
+    let private=Ptr.CallI32(Ptr.Resolve(library,"fchmod"),fd,448)==0;
+    Close(fd);
+    return private;
+}
+
+fn OpenRead(path:string)->int64{
+    if(os.platform()=="macos"){return Open(path,NoFollow()+4);}
+    return Open(path,NoFollow()+2048);
+}
+
+fn OpenWriteNew(path:string)->int64{
+    let library=Posix();
+    if(library=="" || !ScratchFile(path)){return -1;}
+    let create=Ptr.Resolve(library,"mkostemp");
+    if(Ptr.IsNull(create)){return -1;}
+    let tmp=Ptr.ToCstr(path+"-XXXXXX");
+    let target=Ptr.ToCstr(path);
+    if(Ptr.IsNull(tmp) || Ptr.IsNull(target)){Ptr.Free(tmp);Ptr.Free(target);return -1;}
+    var cloexec:int64=524288;
+    if(os.platform()=="macos"){cloexec=16777216;}
+    var fd=Ptr.CallI32(create,tmp,cloexec);
+    if(fd>=0){
+        let linked=Ptr.CallI32(Ptr.Resolve(library,"link"),tmp,target)==0;
+        Ptr.CallI32(Ptr.Resolve(library,"unlink"),tmp);
+        if(!linked){Close(fd);fd= -1;}
+    }
+    Ptr.Free(tmp);Ptr.Free(target);
+    return fd;
+}
+
+// Missing is the only case that permits first-open behavior. A symlink,
+// directory, FIFO or inaccessible path remains an existing candidate whose
+// receipt reader must reject it instead of resetting the rollback floor.
+pub fn Exists(path:string)->bool{
+    let library=Posix();
+    if(library=="" || !path.StartsWith("/") || path.Contains("\0")){return true;}
+    let raw=Ptr.ToCstr(path);
+    let stat=Ptr.Alloc(256);
+    if(Ptr.IsNull(raw) || Ptr.IsNull(stat)){Ptr.Free(raw);Ptr.Free(stat);return true;}
+    let status=Ptr.CallI32(Ptr.Resolve(library,"lstat"),raw,stat);
+    var present=true;
+    if(status!=0){
+        var name="__errno_location";
+        if(os.platform()=="macos"){name="__error";}
+        let errno=Ptr.CallPtr(Ptr.Resolve(library,name));
+        if(!Ptr.IsNull(errno) && Ptr.LoadI32(errno)==2){present=false;}
+    }
+    Ptr.Free(raw);Ptr.Free(stat);
+    return present;
+}
+
+fn Regular(fd:int64)->bool{
+    if(fd<0){return false;}
+    let stat=Ptr.Alloc(256);
+    if(Ptr.IsNull(stat)){return false;}
+    let status=Ptr.CallI32(Ptr.Resolve(Posix(),"fstat"),fd,stat);
+    // struct stat st_mode offsets for Apple arm64 and GNU/Linux x86_64.
+    var offset:int64=24;
+    if(os.platform()=="macos"){offset=4;}
+    let kind=Ptr.LoadU8(Ptr.Add(stat,offset+1))/16;
+    Ptr.Free(stat);
+    return status==0 && kind==8;
+}
+
+fn FileSize(fd:int64)->int64{
+    if(!Regular(fd)){return -1;}
+    let seek=Ptr.Resolve(Posix(),"lseek");
+    let size=Ptr.CallI64(seek,fd,0,2);
+    if(size<0 || Ptr.CallI64(seek,fd,0,0)!=0){return -1;}
+    return size;
+}
+
+// Used for app-owned accepted receipts and untrusted payload files. The
+// opened object, not a later path, supplies both the length and the bytes.
+pub fn Read(path:string,limit:int64)->bytes{
+    if(limit<1 || limit>MAX_WIRE){return Bytes.New(0);}
+    let fd=OpenRead(path);
+    let size=FileSize(fd);
+    if(size<1 || size>limit){Close(fd);return Bytes.New(0);}
+    let buffer=Ptr.Alloc(size);
+    if(Ptr.IsNull(buffer)){Close(fd);return Bytes.New(0);}
+    let read=Ptr.Resolve(Posix(),"read");
+    var total:int64=0;
+    while(total<size){
+        let count=Ptr.CallI64(read,fd,Ptr.Add(buffer,total),size-total);
+        if(count<1){break;}
+        total+=count;
+    }
+    let complete=total==size && Ptr.CallI64(read,fd,buffer,1)==0;
+    Close(fd);
+    if(!complete){Ptr.Free(buffer);return Bytes.New(0);}
+    let result=Bytes.New(size);
+    for i in 0..size{result[i as int32]=Ptr.LoadU8(Ptr.Add(buffer,i)) as int32;}
+    Ptr.Free(buffer);
+    return result;
+}
+
+fn ScratchLeaf(leaf:string)->bool{
+    if(leaf.Len()!=15 || !leaf.StartsWith(".be-feed-")){return false;}
+    let raw=leaf.AsBytes();
+    for i in 9..15{if(!Alpha(raw[i]) && !Digit(raw[i])){return false;}}
+    return true;
+}
+
+fn PlainLeaf(name:string)->bool{
+    let leaf=name.AsBytes();
+    if(leaf.Len()<1 || (!Alpha(leaf[0]) && !Digit(leaf[0]))){return false;}
+    for i in 1..leaf.Len(){
+        let c=leaf[i];
+        if(!Alpha(c) && !Digit(c) && c!=45 && c!=46 && c!=95){return false;}
+    }
+    return true;
+}
+
+fn ScratchFile(path:string)->bool{
+    if(!path.StartsWith("/") || path.Contains("\0")){return false;}
+    let parts=path.Split("/");
+    return parts.Len()>=3 && ScratchLeaf(parts.Get(parts.Len()-2)) && PlainLeaf(parts.Get(parts.Len()-1));
+}
+
+fn RemoveOwned(path:string,operation:string)->bool{
+    let library=Posix();
+    if(library==""){return false;}
+    let remove=Ptr.Resolve(library,operation);
+    if(Ptr.IsNull(remove)){return false;}
+    let raw=Ptr.ToCstr(path);
+    if(Ptr.IsNull(raw)){return false;}
+    let removed=Ptr.CallI32(remove,raw)==0;
+    Ptr.Free(raw);
+    return removed;
+}
+
+// Remove exactly a caller-owned staging leaf. The host does not grant its
+// general Wang filesystem sandbox permission to delete arbitrary game files.
+pub fn RemoveFile(path:string)->bool{
+    return ScratchFile(path) && RemoveOwned(path,"unlink");
+}
+
+pub fn RemoveEmptyDirectory(path:string)->bool{
+    if(!path.StartsWith("/") || path.Contains("\0")){return false;}
+    let parts=path.Split("/");
+    return ScratchLeaf(parts.Get(parts.Len()-1)) && RemoveOwned(path,"rmdir");
+}
+
+// A per-channel lease remains attached to the same inode across contenders.
+// Publish the initial mode-0600 file with link(), never with a replacing rename.
+pub fn LockPrivate(directory:string,leaf:string)->int64{
+    if(!PlainLeaf(leaf)){return -1;}
+    let target=directory+"/"+leaf;
+    let library=Posix();
+    if(library==""){return -1;}
+    var nonblock:int64=2048;
+    if(os.platform()=="macos"){nonblock=4;}
+    let flags=NoFollow()+2+nonblock;
+    var fd=Open(target,flags);
+    if(fd<0 && !Exists(target)){
+        let folder=Temp(directory);
+        if(folder==""){return -1;}
+        let seed=folder+"/lock";
+        let created=OpenWriteNew(seed);
+        if(created>=0){
+            Close(created);
+            let old=Ptr.ToCstr(seed);
+            let next=Ptr.ToCstr(target);
+            if(!Ptr.IsNull(old) && !Ptr.IsNull(next)){Ptr.CallI32(Ptr.Resolve(library,"link"),old,next);}
+            Ptr.Free(old);Ptr.Free(next);
+            RemoveFile(seed);
+        }
+        RemoveEmptyDirectory(folder);
+        fd=Open(target,flags);
+    }
+    if(Regular(fd) && Ptr.CallI32(Ptr.Resolve(library,"flock"),fd,6)==0){return fd;}
+    Close(fd);
+    return -1;
+}
+
+pub fn ReleasePrivateLock(fd:int64){Close(fd);}
+
+fn WriteStaged(path:string,text:string)->bool{
+    let data=text.AsBytes();
+    let size=data.Len();
+    let fd=OpenWriteNew(path);
+    if(fd<0){return false;}
+    let buffer=Ptr.ToCstr(text);
+    if(Ptr.IsNull(buffer)){Close(fd);return false;}
+    let library=Posix();
+    let write=Ptr.Resolve(library,"write");
+    var total:int64=0;
+    while(total<size){
+        let count=Ptr.CallI64(write,fd,Ptr.Add(buffer,total),size-total);
+        if(count<1){break;}
+        total+=count;
+    }
+    let synced=total==size && Ptr.CallI32(Ptr.Resolve(library,"fsync"),fd)==0;
+    Ptr.Free(buffer);
+    Close(fd);
+    return synced;
+}
+
+// The application holds the channel lock. The file is fsynced before the
+// same-filesystem rename, which publishes the complete receipt in one step.
+pub fn WriteReceipt(directory:string,leaf:string,text:string)->bool{
+    if(!PlainLeaf(leaf) || text=="" || text.AsBytes().Len()>MAX_WIRE || text.Contains("\0")){return false;}
+    let target=directory+"/"+leaf;
+    if(Exists(target)){
+        let prior=OpenRead(target);
+        let regular=Regular(prior);
+        Close(prior);
+        if(!regular){return false;}
+    }
+    let folder=Temp(directory);
+    if(folder==""){return false;}
+    let pending=folder+"/receipt";
+    var committed=false;
+    if(WriteStaged(pending,text)){
+        let old=Ptr.ToCstr(pending);
+        let next=Ptr.ToCstr(target);
+        let library=Posix();
+        if(!Ptr.IsNull(old) && !Ptr.IsNull(next)){
+            committed=Ptr.CallI32(Ptr.Resolve(library,"rename"),old,next)==0;
+        }
+        Ptr.Free(old);Ptr.Free(next);
+        if(committed){
+            let parent=Open(directory,DirFlags());
+            if(parent>=0){Ptr.CallI32(Ptr.Resolve(library,"fsync"),parent);Close(parent);}
+        }
+    }
+    if(!committed){RemoveFile(pending);}
+    RemoveEmptyDirectory(folder);
+    return committed;
+}
+
+pub class Downloader{
+    error:string;
+
+    pub fn Fetch(url:string,path:string,limit:int64)->bool{
+        if(self.error!="" || !Https(url) || !ScratchFile(path) || limit<1 || limit>MAX_WIRE){return false;}
+        let created=OpenWriteNew(path);
+        if(created<0){return false;}
+        Close(created);
+        let args:List<string> = ["-q","--silent","--fail","--globoff","--proto","=https","--proto-redir","=https",
+            "--max-redirs","0","--tlsv1.2","--connect-timeout","4","--max-time","12","--max-filesize",ToString(limit),
+            "--header","Accept-Encoding: identity","--output",path,"--write-out",r#"%{http_code}"#,"--url",url];
+        let result=Sys.Exec(CURL,args,"");
+        let fd=OpenRead(path);
+        let size=FileSize(fd);
+        Close(fd);
+        if(Json.AsI64(Json.Get(result,"code"))==0 && Json.AsString(Json.Get(result,"stdout"))=="200" && size>0 && size<=limit){
+            return true;
+        }
+        RemoveFile(path);
+        return false;
+    }
+}
+
+pub fn Client()->Downloader{
+    if(Posix()==""){
+        return new Downloader{error:"The Player HTTPS worker requires macOS or Linux"};
+    }
+    let result=Sys.Exec(CURL,["-q","--version"],"");
+    if(Json.AsI64(Json.Get(result,"code"))!=0 || !BoundedVersion(Json.AsString(Json.Get(result,"stdout")))){
+        return new Downloader{error:"Signed Player feeds require /usr/bin/curl 8.4 or newer"};
+    }
+    return new Downloader{error:""};
+}
+
+pub fn Fetch(url:string,path:string,limit:int64)->bool{return Client().Fetch(url,path,limit);}
+
+// The caller keeps this directory private and releases it only after joining
+// the worker. mkdtemp creates it exclusively with mode 0700.
+pub fn Temp(parent:string)->string{
+    if(!parent.StartsWith("/") || parent.Contains("\0")){return "";}
+    let library=Posix();
+    if(library==""){return "";}
+    let create=Ptr.Resolve(library,"mkdtemp");
+    if(Ptr.IsNull(create)){return "";}
+    let path=Ptr.ToCstr(parent+"/.be-feed-XXXXXX");
+    if(Ptr.IsNull(path)){return "";}
+    let raw=Ptr.CallPtr(create,path);
+    var result="";
+    if(!Ptr.IsNull(raw)){result=Ptr.ReadCstr(raw);}
+    Ptr.Free(path);
+    return result;
+}

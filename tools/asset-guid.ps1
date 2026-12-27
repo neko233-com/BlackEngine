@@ -2,16 +2,17 @@
 # Stable per-asset GUID sidecars plus rename/move refactoring for project JSON documents.
 # Authoring formats stay path-based; refactor rewrites every supported reference atomically.
 param(
-    [Parameter(Mandatory)][ValidateSet('ensure','verify','resolve','refs','pin','rename','move')][string]$Action,
+    [Parameter(Mandatory)][ValidateSet('ensure','verify','resolve','refs','pin','rename','move','texture')][string]$Action,
     [Parameter(Mandatory)][string]$Project,
     [string]$Source,
-    [string]$Target,
+    [string]$Target,[string]$Codec,
     [switch]$Preview,
     [string]$Expect
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/player-boundary.ps1"
+. "$PSScriptRoot/asset-guid-map.ps1"
 
 $script:GuidPattern = '\A[0-9a-f]{12}4[0-9a-f]{3}[89ab][0-9a-f]{15}\z'
 $script:MetaFormat = 'be.asset/1'
@@ -151,35 +152,52 @@ function Get-RefactorFileHash([string]$Path) {
     finally { $stream.Dispose() }
 }
 
-function Get-MetaText([string]$Guid) {
-    return '{"format":"' + $script:MetaFormat + '","guid":"' + $Guid + '"}' + "`n"
+function Get-MetaText([string]$Guid,$Settings) {
+    $row=[ordered]@{format=$script:MetaFormat;guid=$Guid}
+    if($Settings){$row.texture=$Settings}
+    return ($row | ConvertTo-Json -Depth 4 -Compress) + "`n"
 }
 
 function Read-MetaGuid([string]$MetaPath, [string]$MetaRel) {
-    $file = Read-StableText $MetaPath 1024
-    $doc = $null
-    try {
-        $doc = [Text.Json.JsonDocument]::Parse($file.Text, $script:JsonOptions)
-        if ($doc.RootElement.ValueKind -ne [Text.Json.JsonValueKind]::Object) { throw 'Expected object' }
-        $keys = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-        $format = $null; $guid = $null
-        foreach ($prop in $doc.RootElement.EnumerateObject()) {
-            if (!$keys.Add($prop.Name)) { throw "Duplicate metadata property: $($prop.Name)" }
-            if ($prop.Name -ceq 'format' -and $prop.Value.ValueKind -eq [Text.Json.JsonValueKind]::String) { $format = $prop.Value.GetString() }
-            elseif ($prop.Name -ceq 'guid' -and $prop.Value.ValueKind -eq [Text.Json.JsonValueKind]::String) { $guid = $prop.Value.GetString() }
-            else { throw "Unexpected metadata property: $($prop.Name)" }
-        }
-        if ($keys.Count -ne 2 -or $format -cne $script:MetaFormat -or $guid -isnot [string] -or $guid -cnotmatch $script:GuidPattern) {
-            throw 'Invalid metadata format or GUID'
-        }
-        return $guid
-    } catch {
-        throw "Invalid asset metadata ${MetaRel}: $($_.Exception.Message)"
-    } finally {
-        if ($doc) { $doc.Dispose() }
-    }
+    $file=Read-StableText $MetaPath 1024
+    return (ConvertFrom-BeAssetMeta $file.Text $MetaRel).guid
 }
 
+function Set-TexturePolicy([string]$Root) {
+    Assert-BeTextureSetting $Target $Codec
+    $hit=$null
+    # Editing a known path is local. Only a GUID lookup or allocation
+    # requires the full uniqueness check across the project.
+    if ($Source.StartsWith('assets/',[StringComparison]::Ordinal)) {
+        $rel=Assert-ProjectRelativePath $Source 'texture path'
+        if (!(Test-ExactProjectFile $Root $rel)){throw "Asset not found: $rel"}
+        $path=[IO.Path]::Combine($Root,$rel+'.meta')
+        if(Test-ExactProjectFile $Root ($rel+'.meta')){
+            $hit=@{Rel=$rel;Guid=Read-MetaGuid $path ($rel+'.meta')}
+        }
+    }
+    if(!$hit){
+        $state=Get-ProjectState $Root -AllowMissing
+        $hit=Resolve-AssetSelector $state $Source
+    }
+    if(!(Test-BeTextureSource $hit.Rel)){throw 'Expected a texture or layer descriptor'}
+    $path=[IO.Path]::Combine($Root,$hit.Rel+'.meta')
+    $settings=New-BeTextureSettings
+    $guid=$hit.Guid
+    $previous=''
+    $changed=$true
+    if ($guid) {
+        $previous=Get-RefactorFileHash $path
+        $meta=ConvertFrom-BeAssetMeta (Read-StableText $path 1024).Text $hit.Rel
+        if($meta.guid -cne $guid){throw 'Asset identity changed during import'}
+        if($meta.texture){$settings=$meta.texture;$changed=$settings[$Target] -cne $Codec}
+    }else{$guid=Get-NewGuid $state}
+    $settings[$Target]=$Codec
+    if($changed){
+        Write-AtomicFile $path ($script:Utf8.GetBytes((Get-MetaText $guid $settings))) ($previous -ne '') $previous
+    }
+    [ordered]@{format=$script:ResultFormat;action='texture';path=$hit.Rel;guid=$guid;changed=$changed;texture=$settings}
+}
 function Get-ProjectState([string]$Root, [switch]$AllowMissing) {
     $assetsDir = [IO.Path]::Combine($Root, 'assets')
     if (![IO.Directory]::Exists($assetsDir)) { throw 'Missing assets directory' }
@@ -194,6 +212,7 @@ function Get-ProjectState([string]$Root, [switch]$AllowMissing) {
         $dir = $stack.Pop()
         foreach ($entry in Get-ChildItem -LiteralPath $dir -Force) {
             if ($entry.Name.EndsWith('~', [StringComparison]::Ordinal)) { continue }
+            if ($entry.Name.StartsWith('_') -or ($entry.PSIsContainer -and $entry.Name -match '^pm[. ]*$')) {continue}
             $rel = [IO.Path]::GetRelativePath($Root, $entry.FullName).Replace('\', '/')
             if ($entry.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked asset path: $rel" }
             if ($entry.PSIsContainer) {
@@ -570,7 +589,7 @@ function Assert-FormatReference([string]$Kind, [string]$Field, [string]$Value) {
                 throw "Refactor would produce an invalid $Kind path for \${Field}: $Value"
             }
         }
-        if ($Kind -eq 'layers' -and $Value -cnotmatch '\.(json|png)\z') {
+        if ($Kind -eq 'layers' -and $Value -cnotmatch '\.(json|png|webp|gif|jpe?g|bmp|tga)\z') {
             throw "Refactor would produce an invalid layer source for \${Field}: $Value"
         }
         if ($Kind -eq 'scene' -and $Value -cnotmatch '\.glb\z') {
@@ -601,7 +620,8 @@ function Invoke-Ensure([string]$Root) {
     foreach ($asset in $state.Assets) {
         if ($asset.Guid) { $existing++; continue }
         $guid = Get-NewGuid $state
-        $bytes = [Text.UTF8Encoding]::new($false).GetBytes((Get-MetaText $guid))
+        $settings=if(Test-BeTextureSource $asset.Rel){New-BeTextureSettings}
+        $bytes = $script:Utf8.GetBytes((Get-MetaText $guid $settings))
         Write-AtomicFile $asset.MetaFull $bytes $false
         $asset.Guid = $guid
         $state.RelByGuid.Add($guid, $asset.Rel)
@@ -716,6 +736,7 @@ function Invoke-Refactor([string]$Root, [string]$Mode) {
         $toRel = Assert-ProjectRelativePath $Target 'destination asset'
     }
     if ($Mode -eq 'rename') { $toRel = Assert-ProjectRelativePath $toRel 'destination asset' }
+    if (Test-BeEditorPath $toRel) {throw 'Editor-only reference cannot be a runtime asset destination'}
     if ($toRel -ceq $fromRel) { throw 'Source and destination are identical' }
     $manifestLinks = Get-ManifestLinks $Root
     if ($manifestLinks.ContainsKey('scene') -and $manifestLinks.scene -ceq $fromRel) { throw "Project manifest fixes the startup scene at $fromRel" }
@@ -899,6 +920,7 @@ try {
     if (!$locked) { throw 'Another asset command is active in this project' }
     $result = switch ($Action) {
         'ensure' { Invoke-Ensure $root }
+        'texture' { Set-TexturePolicy $root }
         'verify' { Invoke-Verify $root }
         'resolve' { Invoke-Resolve $root }
         'refs' { Invoke-Refs $root }

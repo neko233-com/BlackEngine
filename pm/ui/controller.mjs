@@ -218,9 +218,9 @@ export function mountPm({createPatch,createBoardModel,createTimeline,createFlows
       else download('blackengine-PM.html',exportPage(format),'text/html')
     },null,'导出')
 
-  async function readBoard(root){
+  async function readBoard(root,folder='PM'){
     try{
-      const editor=await root.getDirectoryHandle('Editor')
+      const editor=await root.getDirectoryHandle(folder)
       const handle=await editor.getFileHandle('production.tsv'),file=await handle.getFile()
       assert(file.size>0&&file.size<=65536,'项目文件为空或超限')
       return new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(await file.arrayBuffer())
@@ -236,9 +236,9 @@ export function mountPm({createPatch,createBoardModel,createTimeline,createFlows
         if(token!==scanId)return
         const path=prefix+name
         if(++examined>=32768||rows.length>=8192)break
-        if(name.startsWith('.')||path.toLowerCase().startsWith('editor/production.tsv'))continue
+        if(name.startsWith('.')||/^(pm|editor)\/production\.tsv/i.test(path))continue
         if(entry.kind==='directory'){
-          if(!prefix&&!['assets','src','Editor'].includes(name))continue
+          if(!prefix&&!['assets','src','Editor','PM'].includes(name))continue
           if(path.split('/').length<=16&&queue.length+dirs<512)queue.push([entry,path+'/'])
         }else if(validPath(path))rows.push(path)
       }
@@ -251,7 +251,7 @@ export function mountPm({createPatch,createBoardModel,createTimeline,createFlows
     assert(window.showDirectoryPicker,'请用支持目录访问的浏览器打开，或导入 TSV / JSON')
     if(dirty&&!confirm('放弃未保存的修改并切换项目？'))return
     const next=await showDirectoryPicker({mode:'read'})
-    const raw=await readBoard(next)
+    const raw=await readBoard(next)??await readBoard(next,'Editor')
     const result=raw===null?validate({tasks:[],assets:[]}):decode(raw)
     result.project=next.name
     revision=await digest(raw);result.revision=revision
@@ -266,16 +266,17 @@ export function mountPm({createPatch,createBoardModel,createTimeline,createFlows
     const next=encode(data),root=directory,baseline=original
     assert(await root.requestPermission({mode:'readwrite'})==='granted','未获得写入权限')
     const conflict='磁盘文件已变化，请先导出当前草稿再重新打开目录'
-    assert(await readBoard(root)===baseline&&directory===root,conflict)
-    const editor=await root.getDirectoryHandle('Editor',{create:true})
+    const currentBoard=await readBoard(root)
+    assert((currentBoard??await readBoard(root,'Editor'))===baseline&&directory===root,conflict)
+    const editor=await root.getDirectoryHandle('PM',{create:true})
     const handle=await editor.getFileHandle('production.tsv',{create:true})
     const out=await handle.createWritable({mode:'exclusive'})
     try{
       const current=await handle.getFile()
-      assert(current.size<=65536&&await current.text()===(baseline??'')&&directory===root,conflict)
+      assert(current.size<=65536&&await current.text()===(currentBoard??'')&&directory===root,conflict)
       await out.write(next)
       const latest=await handle.getFile()
-      assert(directory===root&&latest.size<=65536&&await latest.text()===(baseline??''),conflict)
+      assert(directory===root&&latest.size<=65536&&await latest.text()===(currentBoard??''),conflict)
       await out.close()
     }catch(e){await out.abort().catch(()=>{});throw e}
     if(directory!==root)return
@@ -284,7 +285,7 @@ export function mountPm({createPatch,createBoardModel,createTimeline,createFlows
     const saved=await digest(next)
     if(root!==directory||original!==next)return
     revision=saved;data.revision=dirty?'':revision
-    draw();notice('已保存 Editor/production.tsv')
+    draw();notice('已保存 PM/production.tsv')
   }
   function run(action){return async()=>{try{await action()}catch(e){if(e.name!=='AbortError')notice(e.message)}}}
   $('#project').onclick=run(openFolder)

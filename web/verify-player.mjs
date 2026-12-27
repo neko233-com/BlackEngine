@@ -16,6 +16,25 @@ assert(canvas,"missing canvas");
 const attr=name=>canvas.match(new RegExp(' data-'+name+'="([^"]*)"'))?.[1];
 const identity={game:attr("game"),applicationId:attr("application-id"),appVersion:attr("app-version"),appBuild:attr("app-build"),updateProtocol:attr("update-protocol")};
 const config=updateConfig(identity,JSON.parse(await load("updates.json")));
+const presentationDigest=attr("presentation");
+if(presentationDigest!==undefined) {
+  const {presentationConfig}=await import("./presentation.mjs");
+  const {openPresentationRuntime}=await import("./presentation-wasm.mjs");
+  async function checked(name,limit,digest) {
+    assert(typeof digest==="string" && /^[0-9a-f]{64}$/.test(digest),`invalid ${name} digest`);
+    assert((await stat(join(dir,name))).size<=limit,`oversized ${name}`);
+    const content=await load(name);
+    assert.equal(createHash("sha256").update(content).digest("hex"),digest,`${name} digest mismatch`);
+    return content;
+  }
+  const packageData=JSON.parse(await checked("presentation.json",4096,presentationDigest));
+  presentationConfig(identity,packageData.feed);
+  const wasm=await checked("presentation-embed.wasm",12*1024*1024,packageData.runtimeSha256);
+  const archive=await checked("presentation.wanglib",2*1024*1024,packageData.archiveSha256);
+  const presentation=await openPresentationRuntime(wasm,archive);
+  try { assert.equal(presentation.frame(0,0,0,"en"),null); }
+  finally { presentation.close(); }
+}
 async function initialScene() {
   if (!canvas.includes("data-base-scene")) return geometry(await load("wang_wasm.wasm"),await load("bundle.json"));
   const digest = canvas.match(/<canvas data-base-scene="([a-f0-9]{64})"/)?.[1];

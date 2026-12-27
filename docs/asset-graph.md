@@ -23,6 +23,22 @@ pwsh -NoProfile -File tools/cook-graph.ps1 assets/player.graph.json -Inspect
 - 组包含 1–32 个直接依赖。源文件可任意排序，不能重复引用、成环或缺项。多个分支可共享同一 ID；同类资产使用不同 ID 必须在上游消除冲突，不支持“最后一项覆盖”。默认和所选组必须各有颜色、场景和贴图，音效可选。
 - 图与导出的 BPK2 目录各不超过 256 KiB，合计最多 512 个资产和组节点。发布全部已声明项，客户端验证所有行，但只下载所选依赖。未选组不是保密机制。
 
+## 按目标增量打包
+
+源文件和[导入设置](asset-guid.md)随项目保存。生成结果留在本机 `build/graph-cache`，可以重新生成。设计参考了 [Unity 的资源数据库](https://docs.unity3d.com/Manual/asset-database-contents.html)和 [Unreal Engine 的派生数据缓存](https://dev.epicgames.com/documentation/unreal-engine/using-derived-data-cache-in-unreal-engine?lang=en-US)。
+
+```powershell
+pwsh -NoProfile -File tools/be.ps1 asset cook PROJECT android main
+pwsh -NoProfile -File tools/be.ps1 asset cook PROJECT ios main
+pwsh -NoProfile -File tools/be.ps1 asset cook PROJECT windows main
+pwsh -NoProfile -File tools/be.ps1 asset cook PROJECT android main
+```
+
+- 使用 `-Platform` 时校验资源图，只烘焙选择组引用的纹理、声音和场景。工程的主场景不同时也打入首包。小游戏直接使用原场景。签名发布仍按完整图处理。
+- 纹理分开缓存解码后的各层、各压缩格式的块和按图层顺序组装的结果。键包含输入内容、实际生效的格式及相关工具版本。Android 与 iOS 设置一致时复用 ASTC，切换到 Windows 可复用解码结果。单层变化只重新处理变化的内容，数组容器按需重组。
+- `cooked`、`reused` 列出资源 ID。 `texture.decoded` 和 `texture.encoded` 统计实际处理的不同层数，`cacheHit` 指数组命中，`written` 指输出文件写入。命中时仍读取输入并核对摘要。相同内容保留原文件时间。缓存丢失、校验失败或相关工具变更会触发重建。
+- 首包纹理使用单级纹理，最大 2048×2048，总计最多 4194304 个像素。独立 [KTX 导出](texture-pack.md) 支持完整 mip 链。签名更新只使用 BTX1、BTX2。
+
 ## 从图构建首包
 
 ```powershell

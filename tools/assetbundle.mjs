@@ -48,9 +48,22 @@ async function* source(path,stat) {
   }
 }
 async function collect(root) {
+  // Never traverse authoring-only subtrees, even when the user explicitly
+  // selects a subdirectory of assets/ instead of packing the project root.
+  for (let dir=root;dirname(dir)!==dir;dir=dirname(dir)) {
+    const marker=await lstat(join(dir,'blackengine.project.json')).catch(e=>{
+      if (e.code!=='ENOENT') throw e;
+    });
+    if (marker?.isFile()) break; // The checkout itself can have any name.
+    const name=basename(dir);
+    requireThat(!/^pm[. ]*$/i.test(name) &&
+      !(name.startsWith('_') && (dir===root || dirname(dir).split(sep).some(p=>p.toLowerCase()==='assets'))),
+      'Editor-only asset bundle input');
+  }
   const entries=[];
   async function visit(folder,prefix) {
     for (const name of await readdir(folder)) {
+      if (name.startsWith('_') || /^pm[. ]*$/i.test(name)) continue;
       const path=join(folder,name),id=prefix+name,stat=await lstat(path);
       if (stat.isDirectory()) await visit(path,id+'/');
       else {

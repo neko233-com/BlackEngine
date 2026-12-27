@@ -11,6 +11,7 @@ import java.util.function.IntConsumer;
 
 /** Native multi-pointer overlay: left virtual stick plus simultaneous actions on the right. */
 final class PlayerControls extends View {
+    private static final float HUD_BOTTOM = 50f;
     private final PlayerGame game;
     private final IntConsumer cue;
     private final Runnable pauseToggle;
@@ -79,6 +80,10 @@ final class PlayerControls extends View {
     void setGameplayPaused(boolean paused) {
         gameplayPaused=paused;
         postInvalidateOnAnimation();
+    }
+
+    int subtitleTopInset() {
+        return PlayerConfig.SPRITES ? 0 : (int)Math.ceil(HUD_BOTTOM * unit);
     }
 
     void release() {
@@ -169,8 +174,8 @@ final class PlayerControls extends View {
         canvas.scale(unit,unit);
         float w=getWidth()/unit, h=getHeight()/unit;
         paint.setColor(0xdd131a30);
-        canvas.drawRoundRect(16,16,134,50,17,17,paint);
-        canvas.drawRoundRect(w-83,16,w-16,50,17,17,paint);
+        canvas.drawRoundRect(16,16,134,HUD_BOTTOM,17,17,paint);
+        canvas.drawRoundRect(w-83,16,w-16,HUD_BOTTOM,17,17,paint);
         if (PlayerConfig.PLAYER_POSITION_HUD) {
             paint.setColor(0xffedf3ff);
             paint.setTextSize(13);

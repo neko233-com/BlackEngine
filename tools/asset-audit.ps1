@@ -78,6 +78,7 @@ foreach($kind in 'files','folders'){
     if($spec[$kind] -isnot [array]){throw "Expected array for $kind"}
     foreach($path in $spec[$kind]){
         if($path -isnot [string] -or $path -cnotmatch '\Aassets(?:/|\z)' -or $path.Length -gt 4090){throw 'Expected relative assets path'}
+        if(Test-BeEditorPath $path){throw "Editor-only audit input: $path"}
         if($kind -eq 'files'){Add-AuditSource $path;continue}
         $null=Get-AuditInput $path $true
         $queue=[Collections.Generic.Queue[string]]::new()
@@ -86,9 +87,10 @@ foreach($kind in 'files','folders'){
         while($queue.Count){
             $folder=$queue.Dequeue()
             foreach($file in Get-ChildItem -LiteralPath "$root/$folder" -Force){
+                $relative="$folder/$($file.Name)"
+                if(Test-BeEditorPath $relative){continue}
                 if($file.Attributes -band [IO.FileAttributes]::ReparsePoint){throw 'Linked audit folder entry'}
                 if($file.Name.EndsWith('~',[StringComparison]::Ordinal)){continue}
-                $relative="$folder/$($file.Name)"
                 if($file.PSIsContainer){$queue.Enqueue($relative);continue}
                 if($file.Name -match '_audit\.[^.]+\z'){continue}
                 if($file.Extension -in '.sp','.atlas','.skel','.bytes','.png','.bmp','.jpg','.jpeg','.webp','.gif','.tga','.ktx','.ktx2','.svg','.avif','.psd','.spine','.json','.txt'){

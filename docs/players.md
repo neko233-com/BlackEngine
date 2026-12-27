@@ -62,10 +62,16 @@ pwsh -NoProfile -File tools/test-player.ps1
 |---|---|---|
 | [Windows x64](windows-player.md) | 默认 [D3D12](windows-graphics.md)，WGL 可显式选择 | 使用 Wang Embed，在 Windows x64 验证 EXE 和 MSI |
 | macOS arm64 | 原生 Metal、Wang Embed | 依赖锁定的 Metal 宿主，支持无贴图、无音频库的主场景 |
-| Linux x64 | 原生 Vulkan、Wang Embed | X11／XWayland，无贴图 3D 场景 |
+| Linux x64 | 原生 Vulkan、Wang Embed | X11／XWayland，支持带贴图的 3D 场景。用 `-PresentationUrl`、`-PresentationPublicKey` 和 `-PresentationChannel` 配置签名演出 |
 | [Android](android-player.md) | APK 或 AAB，Wang Embed WBC、JNI + Vulkan 1.0，arm64-v8a/x86_64 | API 26 起，需 Vulkan 设备，真机验证待完成 |
 | iOS arm64 | `BlackEngine-iOS.zip`，Wang Embed WBC、Swift UIScene、Metal、XcodeGen 描述 | 源码包需在 Apple Silicon Mac 构建及签名 |
 | [Web](webgpu-web-validation.md) | `dist/web/index.html`，单线程 Wasm，优先 WebGPU，支持 WebGL2 | HTTP localhost 或 HTTPS；无 GPU 明确报错，不回退 Canvas2D |
+
+### Linux 演出和呈现
+
+有启用的首包后处理或签名演出频道时，Vulkan 使用可采样 RGBA8 场景颜色和深度目标。全屏 pass 应用后处理、字幕和淡出。数据版本切换无需重新编译着色器。签名频道使用系统 `libcrypto.so.3` 校验 P-256，`curl` 执行 HTTPS 下载。字幕按 `os.locale` 选择简中、繁中或英文，由随包 Wang 字体光栅器生成覆盖图。Enter、Backspace 和数字键用于发送演出信号。
+
+默认向窗口管理器请求最大化，显式宽高优先。交换链和演出目标跟随实际客户区，FIFO 呈现跟随显示器。玩法和叙事继续使用固定 60 tick/s。`tools/linux/test-player.ps1` 复验基础和后处理着色器、场景及 gameplay WBC 的无窗口入口。`tools/linux/test-presentation-trust.ps1` 在 Linux 验证 OpenSSL 签名，并可在 Apple Silicon 上做同 ABI 互操作。
 
 ### iOS 接力
 

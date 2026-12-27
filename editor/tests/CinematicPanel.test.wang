@@ -1,0 +1,144 @@
+import "../src/CinematicPanel.wang" as panel;
+import "../../src/render/CinematicTimeline.wang" as timeline;
+import "../../src/game/CinematicDirector.wang" as director;
+@Version("1")
+
+fn StoryTimelineText()->string{
+    return r#"{"format":"be.cinematic/1","name":"Story test","scene":"story.film-scene.json","durationMs":20,"aspect":1.0,"shots":[{"id":"wide","startMs":0,"endMs":20,"blendMs":0,"keys":[{"atMs":0,"eye":[0,1,5],"target":[0,0,0],"focal":35,"focus":5,"aperture":0,"ev":0}]}],"captions":[],"fades":[]}"#;
+}
+
+fn StoryDirectorText()->string{
+    return r#"{"format":"be.director/1","entry":"intro","beats":[{"id":"intro","startMs":0,"endMs":10,"wait":true,"transitions":[{"target":"next","signal":"intercept","fact":"target_visible","equals":1}],"cues":[{"atMs":0,"id":"request","kind":"decision"}]},{"id":"next","startMs":10,"endMs":20,"wait":false,"transitions":[],"cues":[]}] }"#;
+}
+
+fn StorySceneText()->string{
+    return r#"{"format":"be.cinematic-scene/1","ambient":0.5,"clearColor":12345,"objects":[{"id":1,"name":"Lantern","shape":"box","position":[0,0,0],"scale":[1,1,1],"color":12648430}]}"#;
+}
+
+fn StoryPostText()->string{
+    return r#"{"format":"be.post/1","enabled":true,"brightness":16,"contrast":256,"saturation":256,"vignette_strength":0,"vignette_radius":128,"bloom_threshold":200,"bloom_strength":0,"tonemap":false}"#;
+}
+
+fn CheckedFs(result:json){
+    if(!Json.AsBool(Json.Get(result,"ok"))){Panic(Json.Stringify(result));}
+}
+
+@Test
+fn StoppedCinematicPanelRejectsExternalPathsWithoutOpeningAnything(){
+    let view=panel.View();
+    Assert(!panel.Active(view));
+    Assert(!panel.Play(view));
+    Assert(!panel.Step(view,1));
+    Assert(!panel.Update(view,Time.NowMs(),true));
+    panel.Open(view,"/tmp","../outside.cinematic.json",false);
+    Assert(panel.Active(view));
+    Assert(view.error!="");
+    Assert(!view.playing);
+    panel.Close(view);
+    Assert(!panel.Active(view));
+}
+
+@Test("waiting story pauses until a choice and Restart clears the branch state")
+fn StoryWaitingAndRestart(){
+    let view=panel.View();
+    view.active=true;view.language="en";view.duration=20;
+    view.project=timeline.Decode(StoryTimelineText());
+    AssertEq(view.project.error,"");
+    view.frame=timeline.Sample(view.project,0,"en");
+    AssertEq(view.frame.error,"");
+    view.directorProgram=director.Decode(StoryDirectorText(),20);
+    AssertEq(view.directorProgram.error,"");
+    view.directorReady=true;view.directorStarted=true;view.storyMode=true;
+    view.directorSession=director.Start(view.directorProgram);
+    view.facts=Map.New();
+    Assert(director.Step(view.directorProgram,view.directorSession,10,view.facts));
+    Assert(view.directorSession.waiting);
+    view.facts.Set("target_visible",1);
+    Assert(director.Post(view.directorSession,"intercept"));
+    AssertEq(view.directorSession.signals.Len(),1);
+    Assert(!panel.Play(view));
+    Assert(panel.RestartStory(view));
+    Assert(view.storyMode && !view.playing);
+    AssertEq(view.directorSession.beatId,"intro");
+    AssertEq(view.directorSession.timeMs,0);
+    Assert(!view.directorSession.waiting && !view.directorSession.finished);
+    AssertEq(view.directorSession.signals.Len(),0);
+    AssertEq(view.facts.Len(),0);
+    AssertEq(view.storyCue.id,"request");
+}
+
+@Test("Refresh Assets stages scene, timeline, director and post profile before replacing the preview")
+fn RefreshAssetsKeepsActivePreviewOnRejectedCandidate(){
+    let fixture=Sys.FsTempDir("cinematic-refresh");
+    CheckedFs(fixture);
+    let root=Json.AsString(Json.Get(fixture,"value"));
+    let prior=Json.AsString(Json.Get(Sys.FsRoot(),"value"));
+    Assert(root!="" && root!=prior);
+    CheckedFs(Sys.FsSetRoot(root));
+    let localRoot=Json.AsString(Json.Get(Sys.FsRoot(),"value"));
+    CheckedFs(Sys.FsMkdir("assets"));
+    let timelinePath="assets/story.cinematic.json";
+    let scenePath="assets/story.film-scene.json";
+    let directorPath="assets/story.director.json";
+    let postPath="assets/post.json";
+    CheckedFs(Sys.FsWriteTextAtomic(timelinePath,StoryTimelineText()));
+    CheckedFs(Sys.FsWriteTextAtomic(scenePath,StorySceneText()));
+    CheckedFs(Sys.FsWriteTextAtomic(directorPath,StoryDirectorText()));
+    CheckedFs(Sys.FsWriteTextAtomic(postPath,StoryPostText()));
+
+    let view=panel.View();
+    panel.Open(view,localRoot,timelinePath,false);
+    AssertEq(view.error,"");
+    Assert(view.rig.useVolume);
+    AssertEq(view.rig.volume.brightness,16);
+    Assert(panel.EnterStory(view));
+    Assert(panel.Step(view,1));
+    Assert(view.directorSession.waiting);
+    Assert(director.Post(view.directorSession,"intercept"));
+    view.facts.Set("target_visible",0);
+    view.rig.output.StoreRgb(0,11,22,33);
+
+    CheckedFs(Sys.FsWriteTextAtomic(timelinePath,StoryTimelineText().Replace(r#""focal":35"#,r#""focal":62"#)));
+    CheckedFs(Sys.FsWriteTextAtomic(scenePath,StorySceneText().Replace("12345","45678")));
+    CheckedFs(Sys.FsWriteTextAtomic(postPath,r#"{}"#));
+    Assert(!panel.Reload(view));
+    Assert(view.refreshFailed && view.error=="");
+    AssertEq(view.frame.camera.focal,35.0);
+    AssertEq(view.stage.clearColor,12345);
+    AssertEq(view.rig.volume.brightness,16);
+
+    CheckedFs(Sys.FsWriteTextAtomic(postPath,StoryPostText().Replace(r#""brightness":16"#,r#""brightness":24"#)));
+    CheckedFs(Sys.FsWriteTextAtomic(directorPath,StoryDirectorText().Replace("intercept","investigate")));
+    Assert(!panel.Reload(view));
+    Assert(view.directorSession.waiting);
+    AssertEq(view.directorSession.signals.Get(0),"intercept");
+    AssertEq(view.frame.camera.focal,35.0);
+    CheckedFs(Sys.FsWriteTextAtomic(directorPath,StoryDirectorText()));
+
+    let invalidCamera=StoryTimelineText().Replace(r#""endMs":20,"blendMs":0"#,r#""endMs":15,"blendMs":0"#)
+        .Replace(r#"}]}],"captions"#,r#"}]},{"id":"reverse","startMs":5,"endMs":20,"blendMs":10,"keys":[{"atMs":0,"eye":[0,0,-5],"target":[0,1,0],"focal":50,"focus":5,"aperture":0,"ev":0}]}],"captions"#);
+    CheckedFs(Sys.FsWriteTextAtomic(timelinePath,invalidCamera));
+    Assert(!panel.Reload(view));
+    AssertEq(view.frame.camera.focal,35.0);
+    CheckedFs(Sys.FsWriteTextAtomic(timelinePath,StoryTimelineText().Replace(r#""focal":35"#,r#""focal":62"#)));
+
+    Assert(panel.Reload(view));
+    Assert(!view.refreshFailed && view.directorSession.waiting && !view.playing);
+    AssertEq(view.current,10);
+    AssertEq(view.directorSession.signals.Get(0),"intercept");
+    AssertEq(view.facts.Get("target_visible"),0);
+    AssertEq(view.storyCue.id,"request");
+    AssertEq(view.frame.camera.focal,62.0);
+    AssertEq(view.stage.clearColor,45678);
+    AssertEq(view.rig.volume.brightness,24);
+    AssertEq(view.rig.output.rgb.Get(0),11);
+
+    panel.EnterTimeline(view);
+    Assert(panel.Play(view));
+    CheckedFs(Sys.FsRename(postPath,"assets/post.previous.json"));
+    Assert(panel.Reload(view));
+    Assert(view.playing && !view.rig.useVolume);
+    AssertEq(view.current,10);
+    Assert(view.directorSession.waiting);
+    panel.Close(view);
+}

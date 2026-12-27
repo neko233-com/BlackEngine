@@ -7,7 +7,7 @@ $bin = (Get-Item -LiteralPath "$PSScriptRoot/../../build/pm/blackengine-PM.exe")
 $lease = New-BeRunCache
 try {
     $root = $lease.FullName
-    $editor = [IO.Directory]::CreateDirectory((Join-Path $root 'Editor')).FullName
+    $editor = [IO.Directory]::CreateDirectory((Join-Path $root 'PM')).FullName
     $board = Join-Path $editor 'production.tsv'
     $plan = Join-Path $editor 'acceptance.tsv'
     $results = Join-Path $root 'external.tsv'

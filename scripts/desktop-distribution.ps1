@@ -49,6 +49,9 @@ function Get-BeAgentSkillsInputs([string]$Root) {
 }
 
 function Get-BeDesktopInputs([string]$Root) {
+    'editor/tools/cdn-upload.ps1','editor/tools/cdn-rclone.ps1','editor/tools/cdn-ssh.ps1','editor/tools/cdn-aliyun-cache.ps1',
+    'editor/tools/cdn-local.ps1','editor/tools/build-config.ps1','editor/tools/build-helpers.ps1','editor/tools/build-nodes.ps1',
+    'editor/examples/cdn/cdn.json','editor/examples/cdn/machine.json','editor/examples/BuildConfigs/mini.json','editor/examples/BuildConfigs/offline.json','editor/examples/BuildConfigs/release.json',
     'wang.toml','editor/wang.toml','editor/wang.lock','editor/tools/resolve-compiler.ps1','assets/branding/default/app.ico','assets/branding/app.svg',
     'scripts/guard.ps1','scripts/build-cache.ps1','scripts/platform.ps1','scripts/editor.ps1',
     'tools/wang.ps1','tools/be.ps1','tools/resolve-gui.ps1','tools/desktop-runtime.ps1','tools/bootstrap.ps1',
@@ -155,6 +158,13 @@ function Get-BeDesktopPlan {
     $apps['gltf-inspect']='src/tools/GltfInspect.wang'
     $inputs=@(Get-BeDesktopInputs $root) + @(Get-BeAiAuthoringInputs $root) + @('editor/wang-release.json')
     if ($Profile -eq 'Full') {
+        $inputs+=@('tools/art-batch.ps1','docs/portable-art.md','docs/asset-library.md',
+            'packages/asset-library/src/ArtImport.wang','packages/asset-library/src/PortableAsset.wang',
+            'packages/asset-library/src/UnrealPackage.wang','packages/asset-library/src/UnityArchive.wang',
+            'packages/wang-obj/src/lib.wang')
+        if ($Target -cne 'windows-x64') {
+            $inputs+=@('tools/asset-library.ps1','packages/asset-library/wang.toml','packages/asset-library/src/Library.wang')
+        }
         $inputs+=@('packages/video/wang.toml','packages/video/README.md','packages/video/src/Video.wang',
             'packages/video/src/ApplePlayer.wang','src/platform/Cursor.wang','docs/agent-cli.md',
             'tools/diagram.ps1','src/tools/DiagramCli.wang','src/editor/DiagramDesign.wang',
@@ -168,6 +178,14 @@ function Get-BeDesktopPlan {
         $apps.agent='src/AgentCli.wang'
         $apps['package-inspect']='src/tools/PackageInspect.wang'
         $apps['module-pack']='src/tools/ModulePack.wang'
+        $apps['cinematic']='src/tools/CinematicTimelineCli.wang'
+        $inputs+=@('tools/cinematic.ps1','tools/project-git.ps1','tools/project-git-excel.ps1','docs/cinematic.md')
+        foreach ($lesson in 'atrium-reveal','checkpoint-dialogue','signal-pursuit') {
+            foreach ($leaf in 'main.cinematic.json','main.film-scene.json','README.md') {
+                $inputs+="examples/cinematic-lessons/$lesson/$leaf"
+            }
+        }
+        $inputs+='examples/cinematic-lessons/signal-pursuit/main.director.json'
         $inputs+=@('tools/build-wanglib.ps1','tools/package-graph.ps1','tools/stage-game.ps1',
             'tools/stage-damage-prefab.ps1','tools/stage-framework.ps1','tools/platform-modules.ps1')
         foreach ($platform in 'android','ios','web') {
@@ -182,6 +200,9 @@ function Get-BeDesktopPlan {
         $inputs+='tools/model-preview.ps1'
     }
     # Windows Full already includes the capture reader in its authoring tools.
+    if ($Target -cne 'windows-x64' -or $Profile -cne 'Full') {
+        $inputs+=@('tools/hot-server.mjs','tools/hot-server.ps1','tools/assetbundle.mjs','web/assetbundle.mjs')
+    }
     if ($Target -cne 'windows-x64' -or $Profile -cne 'Full') { $inputs+='scripts/bmp.ps1' }
     if ($WithDownloader) { $apps.fetch='../wang/tools/wang-fetch/src/main.wang';$inputs+='tools/plugin.ps1' }
     $fonts=@('NotoSansSC-Regular.ttf','NotoSerifSC-Regular.ttf','OFL-NotoSansSC.txt','OFL-NotoSerifSC.txt')
@@ -196,6 +217,7 @@ function Get-BeDesktopPlan {
         $inputs+=@(Get-BeWindowsToolInputs)
         $inputs+='platforms/windows/module.json','platforms/windows/SKILL.md'
         $files+='sdk/windows-x64/wang_embed.lib','sdk/windows-x64/windows-embed.json'
+        $files+='sdk/web/web-embed.json','sdk/web/wang_embed.wasm','sdk/web/wang_wasm.wasm'
         $files+=@('blackengine.exe','blackengine-studio.exe','BlackEngine-Editor.exe','studio.ps1','pm/blackengine-PM.exe','pm/pm.html')
         if ([IO.File]::Exists("$root/src/game/RunMario.wang")) { $files+='blackengine-mario.exe' }
         foreach ($font in $fonts) { $files+="fonts/$font" }
@@ -249,7 +271,7 @@ function New-BeDesktopApp([string]$name,[string]$path,[string]$Root,[string]$Wor
         $opts.Wang=Resolve-EditorCompiler $Wang
         $opts.Root=$folder
         $opts.LockedEditor=$true
-    } elseif ($name -in 'agent','mmd-inspect','gltf-inspect','package-inspect','module-pack') {
+    } elseif ($name -in 'agent','cinematic','mmd-inspect','gltf-inspect','package-inspect','module-pack') {
         $folder=$Root
     } elseif ($name -eq 'fetch') {
         . "$Root/tools/plugin.ps1"
@@ -342,17 +364,31 @@ function New-BeWindowsEmbedSdk([string]$Root,[string]$Dest,[string]$Work,[string
     if ((Get-BeRuntimeHash $archive) -cne $build.sha256 -or ([IO.FileInfo]$archive).Length -ne $build.bytes) {
         throw 'Staged Windows Embed library changed'
     }
-    $receipt=New-BeWindowsEmbedMetadata $build.commit ($build.tag.Substring(1)) $build.compilerSha256 $build.sha256 $build.bytes $build.nativeLibraries
+    $publisher=$build.PSObject.Properties['publisherArchives'] -and $build.publisherArchives -eq $true
+    $receipt=New-BeWindowsEmbedMetadata $build.commit $build.version $build.compilerSha256 $build.sha256 $build.bytes $build.nativeLibraries -PublisherArchives:$publisher -CompilerVersion $build.compilerVersion
     [IO.File]::WriteAllText("$sdk/windows-embed.json",$receipt)
 
     . "$Root/tools/windows/msvc.ps1"
     $unit=Join-Path $Work 'embed-check.cpp'
     $exe=Join-Path $Work 'embed-check.exe'
-    [IO.File]::WriteAllText($unit,@'
+    $check=@'
 #include "WangEmbed.h"
 static_assert(WANG_EMBED_ABI_VERSION == 2, "ABI header mismatch");
 int main() { return wang_embed_abi_version() == WANG_EMBED_ABI_VERSION ? 0 : 1; }
-'@)
+'@
+    if($publisher){
+        $check=@'
+#include "WangEmbed.h"
+static_assert(WANG_EMBED_ABI_VERSION == 2, "ABI header mismatch");
+int main() {
+    auto volatile configure = &wang_embed_enable_signed_updates;
+    auto volatile apply = &wang_embed_apply_signed_update;
+    auto volatile epoch = &wang_embed_signed_update_epoch;
+    return wang_embed_abi_version() == WANG_EMBED_ABI_VERSION && configure && apply && epoch ? 0 : 1;
+}
+'@
+    }
+    [IO.File]::WriteAllText($unit,$check)
     $flags=@('/nologo','/MT','/std:c++17',"/I$Dest/tools/ios","/I$vc/include","/I$include/ucrt","/I$include/shared",
         "/I$include/um","/Fo$Work/embed-check.obj","/Fe$exe",$unit,$archive,'/link','/MACHINE:X64',
         "/LIBPATH:$vc/lib/x64","/LIBPATH:$lib/ucrt/x64","/LIBPATH:$lib/um/x64",'user32.lib','gdi32.lib')+$build.nativeLibraries
@@ -363,6 +399,13 @@ int main() { return wang_embed_abi_version() == WANG_EMBED_ABI_VERSION ? 0 : 1; 
 function New-BeWindowsTools($Plan,[string]$Root,[string]$Dest,[string]$Work,[string]$Wang) {
     if (!$IsWindows) { throw 'Native Windows tools require the Windows host' }
     New-BeWindowsEmbedSdk $Root $Dest $Work $Wang
+    . "$Root/tools/wang.ps1"
+    . "$Root/web/embed-sdk.ps1"
+    $webSdk=Get-BeWebSdk $Wang
+    foreach($leaf in 'wang_wasm.wasm','wang_embed.wasm','web-embed.json'){
+        Copy-BeDesktopFile "$($webSdk.directory)/$leaf" "$Dest/sdk/web/$leaf"
+    }
+    $null=Read-BeWebSdk "$Dest/sdk/web" $webSdk.compilerSha256 $webSdk.source
     . "$Root/tools/windows/long-path.ps1"
     $entries=[ordered]@{'blackengine.exe'='src/main.wang';'blackengine-studio.exe'='src/editor/Desktop.wang'}
     if ('blackengine-mario.exe' -cin $Plan.files) { $entries['blackengine-mario.exe']='src/game/RunMario.wang' }
@@ -419,6 +462,8 @@ function Test-BeDesktopInstallation($Plan,[string]$Dest) {
     if (([IO.FileInfo]$path).Length -gt 1MB -or [IO.File]::ReadAllText($path) -cne (Get-BeDesktopManifest $Plan $Dest)) {throw 'Desktop file mismatch'}
     $bundle="$Dest/$($Plan.bundle)"
     $lock=Read-BeRuntimeLock $bundle "$Dest/editor"
+    $release=Get-Content -LiteralPath "$Dest/editor/wang-release.json" -Raw | ConvertFrom-Json -AsHashtable
+    if($lock.wang.sha256 -cne $release.assets[$Plan.target].compilerSha256){throw 'Packaged compiler differs from the Wang release'}
     if ($lock.release -cne $Plan.release -or $lock.apps.Count -ne $Plan.apps.Count) {throw 'Desktop runtime release mismatch'}
     foreach ($name in $Plan.apps.Keys) {
         if (!(Read-BeRuntimeApp $bundle $lock $name)) {throw "Desktop application missing: $name"}
@@ -430,7 +475,9 @@ function Test-BeDesktopInstallation($Plan,[string]$Dest) {
     Assert-BeNativeTarget "$bundle/$($lock.wang.file)"
     if ($Plan.target -ceq 'windows-x64' -and $Plan.profile -ceq 'Full') {
         . "$PSScriptRoot/../tools/windows/embed-sdk.ps1"
-        $null=Read-BeWindowsEmbedSdk $Dest "$bundle/$($lock.wang.file)" -ExpectedCommit $env:BE_WINDOWS_EMBED_COMMIT
+        $native=Read-BeWindowsEmbedSdk $Dest "$bundle/$($lock.wang.file)" -ExpectedCommit $release.commit -ExpectedVersion $release.version -ExpectedCompilerVersion $release.version -RequirePublisherArchives
+        . "$PSScriptRoot/../web/embed-sdk.ps1"
+        $null=Read-BeInstalledWebSdk $Dest "$bundle/$($lock.wang.file)" $native.commit
     }
     [ordered]@{ok=$true;target=$Plan.target;profile=$Plan.profile;files=$Plan.files.Count;apps=@($Plan.apps.Keys)
         launcher=$Plan.launcher;sha256=Get-BeRuntimeHash $path;compiler=$lock.wang.sha256;installed=$false}

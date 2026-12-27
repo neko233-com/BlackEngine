@@ -5,6 +5,10 @@ using namespace System.Security.Cryptography
 param(
     [Parameter(Mandatory)][string]$Graph,
     [string]$Cache = "$PSScriptRoot/../build/graph-cache",
+    [ValidateSet('android','ios','windows','linux','macos','web','wechat','douyin','taptap')][string]$Platform,
+    [string]$AssetGroup,
+    [string]$Project,
+    [string]$AuditProfile,
     [switch]$Rebuild,
     [switch]$Inspect
 )
@@ -91,13 +95,14 @@ function Cached-Output([string]$Path,[string]$Pointer,[int]$Limit) {
     $digest = [IO.File]::ReadAllText($Pointer)
     if ($digest -cmatch '\A[a-f0-9]{64}\z' -and (File-Hash $Path) -ceq $digest) { return $digest }
 }
-function Cook-Snapshot([string]$Type,[string]$Source,[string]$Dest,[array]$Dependencies) {
+function Cook-Snapshot([string]$Type,[string]$Source,[string]$Dest,[array]$Dependencies,[string]$Tint) {
     # Guard against a save during import poisoning the old recipe key. Even if
     # the final input check fails, the cached artifact came from these bytes.
     if ($Type -eq 'texture') {
         $files = @($Source)
         if ($Dependencies.Count) { $files=$Dependencies }
-        $data = Invoke-BeTextureCook $files $inputs
+        . "$PSScriptRoot/texture-platform.ps1"
+        $data = Get-BeRawLayers $files $inputs $base.FullName @{}
         if ((File-Hash $Source) -cne $inputs[$Source]) { throw "Source changed while cooking: $Source" }
         Write-BeTextureFile $Dest $data
         return
@@ -110,8 +115,14 @@ function Cook-Snapshot([string]$Type,[string]$Source,[string]$Dest,[array]$Depen
             [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($copy))
             if (![IO.File]::Exists($copy)) { [IO.File]::Copy($path,$copy) }
             if ((File-Hash $copy) -cne $inputs[$path]) { throw "Input changed before cook: $path" }
+            if ($Type -eq 'scene' -and $path -cne $Source -and [IO.File]::Exists("$path.meta")) {
+                $sidecar=Get-Item -LiteralPath "$path.meta" -Force
+                if($sidecar.LinkType -or $sidecar.Length -gt 1024){throw 'Invalid model sidecar'}
+                [IO.File]::Copy($sidecar.FullName,"$copy.meta")
+            }
         }
         $arg = @{OutFile=$Dest; $Type=[IO.Path]::Combine($tmp.FullName,[IO.Path]::GetFileName($Source))}
+        if ($Tint) { $arg.Tint=$Tint }
         & "$PSScriptRoot/cook-$Type.ps1" @arg | Out-Null
     } finally {
         $item = Get-Item -LiteralPath $tmp.FullName
@@ -131,15 +142,31 @@ if ([IO.FileInfo]::new($source).Length -gt 262144 -or [IO.File]::GetAttributes($
 }
 Assert-BePlayerInput $source
 $null = Input-Hash $source
-$plan = & "$PSScriptRoot/read-graph.ps1" -Graph $source
+if ($Project) {
+    if (!$Platform -or $source -cne [IO.Path]::GetFullPath("$Project/assets/game.graph.json",$PWD.Path)) { throw 'Expected the player project graph' }
+    $options=@{}
+    if ($AuditProfile) {$options.AuditProfile=$AuditProfile}
+    $plan=& "$PSScriptRoot/project-graph.ps1" -Project $Project -AssetGroup $AssetGroup @options
+    if($AuditProfile -and $plan.Audit.replaced -ne $plan.Audit.declared){throw 'Player requires a graph-only audit selection'}
+} else {
+    $plan = & "$PSScriptRoot/read-graph.ps1" -Graph $source -AssetGroup $AssetGroup
+}
 $base = [IO.Directory]::CreateDirectory($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Cache))
 if ($base.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected cache link' }
 $misses = [List[string]]::new()
 $hits = [List[string]]::new()
-foreach ($item in $plan.Assets.GetEnumerator()) {
-    $leaf = $item.Value
+function Cook-Leaf($leaf,[string]$Id,[string]$Tint) {
     $type = $leaf.Type
-    if ($type -eq 'rgb') { continue }
+    if ($type -eq 'rgb') { return }
+    if ($Platform -and $type -eq 'texture') {
+        $hashes=$null
+        $r=& "$PSScriptRoot/cook-texture.ps1" -Texture $leaf.Value -Platform $Platform -Cache (Join-Path $base.FullName 'textures') -Rebuild:$Rebuild -CacheOnly -PassThru -SourceHashes ([ref]$hashes)
+        $leaf.Path=$r.path;$leaf.Digest=$r.sha256.ToLowerInvariant();$leaf.Limit=$limits.texture
+        $plan.TextureCook=$r
+        if($r.cacheHit){$hits.Add($Id)}else{$misses.Add($Id)}
+        foreach ($pair in $hashes.GetEnumerator()) { $inputs.TryAdd($pair.Key,$pair.Value) | Out-Null }
+        return
+    }
     $deps = @()
     if ($type -eq 'scene') {
         $null = & "$PSScriptRoot/read-scene.ps1" -Scene $leaf.Value -Dependencies ([ref]$deps)
@@ -152,10 +179,11 @@ foreach ($item in $plan.Assets.GetEnumerator()) {
     foreach ($dep in $deps) { Assert-BePlayerInput $dep }
     $parts = @(
         Recipe $type
+        if($Tint){$Tint}
         [IO.Path]::GetExtension($leaf.Value).ToLowerInvariant()
         Input-Hash $leaf.Value
         foreach ($dep in $deps) {
-            if ($type -eq 'texture') { [IO.Path]::GetExtension($dep).ToLowerInvariant() }
+            [IO.Path]::GetExtension($dep).ToLowerInvariant()
             Input-Hash $dep
         }
     )
@@ -164,18 +192,36 @@ foreach ($item in $plan.Assets.GetEnumerator()) {
     $pointer = "$dest.sha256"
     $digest = Cached-Output $dest $pointer $limits[$type]
     if (!$digest) {
-        $misses.Add($item.Key)
-        Cook-Snapshot $type $leaf.Value $dest $deps
+        $misses.Add($Id)
+        Cook-Snapshot $type $leaf.Value $dest $deps $Tint
         $digest = File-Hash $dest
         $temp = "$pointer.$([guid]::NewGuid()).tmp"
         try {
             [IO.File]::WriteAllText($temp,$digest)
             [IO.File]::Move($temp,$pointer,$true)
         } finally { [IO.File]::Delete($temp) }
-    } else { $hits.Add($item.Key) }
+    } else { $hits.Add($Id) }
     $leaf.Path = $dest
     $leaf.Digest = $digest
     $leaf.Limit = $limits[$type]
+}
+if ($Platform) {
+    # Mini-game exporters consume the source scene directly.
+    $sourceScene=$Platform -in 'wechat','douyin','taptap'
+    foreach ($type in 'scene','audio','texture') {
+        if ($sourceScene -and $type -eq 'scene') {continue}
+        $id=$plan.Slots[$plan.Group][$type]
+        if (!$id) {continue}
+        $tint=if($type -eq 'scene'){$plan.Selected.rgb}
+        Cook-Leaf $plan.Assets[$id] $id $tint
+    }
+    if(!$sourceScene -and $Project -and ($plan.Selected.scene -cne $plan.MainScene -or $plan.Selected.rgb -cne $plan.MainTint)){
+        $main=@{Type='scene';Value=$plan.MainScene}
+        Cook-Leaf $main 'main.scene' $plan.MainTint
+        $plan.MainCooked=$main.Path
+    }
+} else {
+    foreach ($item in $plan.Assets.GetEnumerator()) {Cook-Leaf $item.Value $item.Key ''}
 }
 foreach ($kv in $inputs.GetEnumerator()) {
     if ((File-Hash $kv.Key) -cne $kv.Value) { throw "Source changed while cooking: $($kv.Key)" }

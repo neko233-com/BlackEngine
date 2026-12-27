@@ -188,8 +188,14 @@ function readGuidMap(root) {
       const text = new TextDecoder('utf-8', {fatal:true}).decode(readFileSync(full));
       let doc;
       try { doc = JSON.parse(text); } catch { throw new Error('Invalid asset metadata: ' + rel); }
+      const targets={android:"astc",ios:"astc",windows:"bc7",macos:"rgba8",linux:"rgba8",
+        web:"rgba8",wechat:"rgba8",douyin:"rgba8",taptap:"rgba8"};
+      const settings=doc?.texture;
       check(doc !== null && typeof doc === 'object' && !Array.isArray(doc) &&
-        Object.keys(doc).length === 2 && doc.format === 'be.asset/1' &&
+        (Object.keys(doc).length === 2 || (Object.keys(doc).length===3 && settings &&
+          typeof settings==="object" && Object.keys(settings).length &&
+          Object.entries(settings).every(([p,v])=>Object.hasOwn(targets,p) && (v==="rgba8" || v===targets[p])))) &&
+        doc.format === 'be.asset/1' &&
         typeof doc.guid === 'string' && GUID_PATTERN.test(doc.guid), 'Invalid asset metadata: ' + rel);
       check(!map.has(doc.guid), 'Duplicate asset GUID: ' + doc.guid);
       check(rel.length > 5, 'Invalid asset metadata: ' + rel);

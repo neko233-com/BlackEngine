@@ -3,26 +3,21 @@
 import gui;
 import "Local.wang" as lang;
 import "Host.wang" as host;
+import "BuildPanel.wang" as upload;
+import "BuildWindow.wang" as panel;
+import "Chrome.wang" as chrome;
+import "CdnLocal.wang" as localServer;
 @Version("1")
 
 let DEFAULT_PORT:int64=6570;
 let CONFIG_NAME:string=".server.json";
-let INK:int64=0xe6e6e6;
-let MUTED:int64=0xaab2bb;
-let BODY:int64=0x252525;
-let CARD:int64=0x303030;
-let FIELD:int64=0x1b1b1b;
-let PANEL:int64=0x3a3a3a;
-let HEAD:int64=0x4a4a4a;
-let ACCENT:int64=0x31516e;
-let PRIMARY:int64=0x2f6fb3;
 let SUCCESS:int64=0x4cc38a;
 let WARN:int64=0xe3b341;
 let DANGER:int64=0xf85149;
 let IDLE:int64=0x6e7681;
-let LINK:int64=0x86bde4;
 
 pub class Session {
+    cloud:upload.Panel;service:localServer.Supervisor;
     engine:string; project:string; root:string;
     port:int64; mode:string;
     running:bool; starting:bool; failed:bool; error:string;
@@ -45,8 +40,23 @@ pub class Session {
         if(ValidMode(mode)){self.mode=mode;}
     }
     pub fn Tick()->bool{
-        if(!host.Running(self.task)){return false;}
-        var changed=host.Update(self.task);
+        let uploaded=self.cloud.Poll();
+        if(self.service.Busy()){
+            let text=self.service.Poll();
+            if(text.StartsWith("!")){
+                self.running=false;self.starting=false;self.failed=true;
+                self.error=LastMessage(text);return true;
+            }
+            if(text!="" && text!=self.task.lines){
+                self.task.lines=text;
+                self.readyUrl=ReadyIn(text);
+                if(self.readyUrl!=""){self.running=true;self.starting=false;}
+                return true;
+            }
+            return uploaded;
+        }
+        if(!host.Running(self.task)){return uploaded;}
+        var changed=host.Update(self.task) || uploaded;
         if(!host.Running(self.task)){
             if(self.starting || self.running){
                 self.starting=false;self.running=false;self.failed=true;
@@ -65,14 +75,18 @@ pub class Session {
         return changed;
     }
     fn StopServer(){
+        self.service.Stop();
         if(host.Running(self.task)){host.Stop(self.task);}
         self.running=false;self.starting=false;self.failed=false;self.error="";self.message="stopped";
     }
     fn StartServer(){
-        if(host.Running(self.task)){return;}
+        if(host.Running(self.task) || self.service.Busy()){return;}
         self.running=false;self.starting=true;self.failed=false;self.error="";self.readyUrl="";
         self.clearAt=0;self.focused=true;self.message="";
-        if(!host.LocalCdn(self.task,self.engine,self.project,self.port,self.mode)){
+        var ok=false;
+        if(host.IsWindows()){ok=host.LocalCdn(self.task,self.engine,self.project,self.port,self.mode);}
+        else{self.task.lines="";ok=self.service.Start(self.engine,self.project,self.port,self.mode);}
+        if(!ok){
             self.starting=false;self.failed=true;
             self.error="Unable to launch built-in hot server (check engine tools/hot-server.ps1)";
         }
@@ -86,11 +100,22 @@ pub class Session {
         return true;
     }
     pub fn Shutdown(){
+        self.service.Stop();
+        self.cloud.Close();
         if(host.Running(self.task)){host.Stop(self.task);}
         Ptr.Free(self.task.scratch);
         self.running=false;self.starting=false;
     }
     pub fn Input(v:gui.Ui,zh:bool)->bool{
+        if(v.key==513 && v.target=="Cdn:Local" && !self.cloud.editing){
+            self.cloud.active=false;return true;
+        }
+        if(self.cloud.active || (v.key==513 && !v.target.StartsWith("Cdn:"))){
+            if(v.key==513 && (v.target.StartsWith("pick:") || v.target=="new" || v.target=="reload")){
+                self.cloud.active=true;self.editing=false;
+            }
+            return panel.Input(self.cloud,v);
+        }
         if(v.key==513){
             self.focused=true;
             let target=v.target;
@@ -171,7 +196,8 @@ pub fn Create(engine:string,project:string)->Session{
     while(proj.Len()>3 && proj.EndsWith("\\")){proj=proj.Substr(0,proj.Len()-1);}
     var root="";
     if(proj!=""){root=proj+"\\.local-cdn-server";}
-    let s=new Session{engine:engine,project:proj,root:root,port:DEFAULT_PORT,mode:"auto",
+    if(project.StartsWith("/")){proj=project;root=project+"/.local-cdn-server";}
+    let s=new Session{cloud:upload.New(engine,project),service:localServer.New(),engine:engine,project:proj,root:root,port:DEFAULT_PORT,mode:"auto",
         running:false,starting:false,failed:false,error:"",task:host.Task(),readyUrl:"",clearAt:0,
         editing:false,draft:ToString(DEFAULT_PORT),replace:false,focused:false,message:""};
     LoadConfig(s);
@@ -239,6 +265,13 @@ fn Encode(s:Session)->string{
 fn LoadConfig(s:Session){s.LoadConfig();}
 fn SaveConfig(s:Session)->bool{
     if(s.project=="" || !host.Safe(s.project)){return false;}
+    if(!host.IsWindows()){
+        if(!host.PhysicalPath(s.project,"dir") || !host.EnsureDir(s.root) || !host.PhysicalPath(s.root,"dir")){return false;}
+        let tmp=s.root+"/.server."+host.NewRoom()+".tmp";
+        if(!host.CreateExclusive(tmp,Encode(s))){return false;}
+        if(host.PublishStaged(tmp,s.root+"/"+CONFIG_NAME,true)){return true;}
+        host.RemovePath(tmp);return false;
+    }
     if(!EnsureDir(s.root)){return false;}
     let id=host.NewRoom();
     if(id==""){return false;}
@@ -325,18 +358,6 @@ pub fn Save(s:Session)->bool{return SaveConfig(s);}
 pub fn Shutdown(s:Session){s.Shutdown();}
 
 pub fn Input(s:Session,v:gui.Ui,zh:bool)->bool{return s.Input(v,zh);}
-fn Hover(v:gui.Ui,x:int64,y:int64,w:int64,h:int64)->bool{
-    return v.host.hover_x>=x && v.host.hover_x<x+w && v.host.hover_y>=y && v.host.hover_y<y+h;
-}
-fn Button(v:gui.Ui,id:string,x:int64,y:int64,w:int64,h:int64,title:string,bg:int64,ink:int64,enabled:bool){
-    var fill=bg;
-    var inkColor=ink;
-    if(enabled && Hover(v,x,y,w,h)){fill=HEAD;}
-    if(!enabled){fill=0x343434;inkColor=0x777777;}
-    gui.box(v,x,y,w,h,fill);
-    gui.label(v,x+10,y+(h-18)/2,w-16,title,inkColor,fill);
-    if(enabled){gui.hit(v,id,x,y,w,h);}
-}
 fn ModeTitle(mode:string)->string{
     if(mode=="cdn"){return "CDN";}
     if(mode=="feed"){return "Feed";}
@@ -366,118 +387,49 @@ fn LogSource(s:Session)->string{
     return text.Substr(s.clearAt as int32,(text.Len()-s.clearAt) as int32);
 }
 pub fn Draw(s:Session,v:gui.Ui,zh:bool){
-    let cw=Math.Imin(880,Math.Imax(360,v.width-60));
-    var x=(v.width-cw)/2;
-    if(x<12){x=12;}
-    let y:int64=56;
-    let color=Color(s);
-    // Status card.
-    gui.box(v,x,y,cw,98,CARD);
-    gui.box(v,x,y,4,98,color);
-    gui.box(v,x+18,y+22,14,14,color);
-    var title=lang.Pick(zh,"已停止","Stopped");
-    if(s.running){title=lang.Pick(zh,"运行中","Running");}
-    else if(s.starting){title=lang.Pick(zh,"启动中…","Starting...");}
-    else if(s.failed){title=lang.Pick(zh,"启动失败","Start failed");}
-    gui.label(v,x+44,y+18,cw-64,title,INK,CARD);
-    gui.label(v,x+44,y+40,cw-64,lang.Pick(zh,"端点  ","Endpoint  ")+Endpoint(s,s.port),LINK,CARD);
-    if(s.error!=""){
-        gui.label(v,x+44,y+64,cw-64,s.error,DANGER,CARD);
-    }else if(s.failed){
-        gui.label(v,x+44,y+64,cw-64,lang.Pick(zh,"查看下方日志","See server log below"),WARN,CARD);
-    }else{
-        var tip=lang.Pick(zh,"项目 CDN 根目录  ","Project CDN root  ")+s.root;
-        gui.label(v,x+44,y+64,cw-64,tip,MUTED,CARD);
-    }
-    // Primary controls.
-    let ry=y+108;
-    if(s.running || s.starting){
-        Button(v,"Cdn:Toggle",x,ry,112,32,lang.Pick(zh,"停止","Stop"),0x5a3030,INK,true);
-    }else{
-        Button(v,"Cdn:Toggle",x,ry,112,32,lang.Pick(zh,"启动","Start"),PRIMARY,0xffffff,true);
-    }
-    Button(v,"Cdn:CopyUrl",x+120,ry,108,32,lang.Pick(zh,"复制 URL","Copy URL"),PANEL,INK,true);
-    Button(v,"Cdn:CopyRoot",x+236,ry,108,32,lang.Pick(zh,"复制根目录","Copy root"),PANEL,INK,s.root!="");
-    let state=MessageText(s,zh);
-    if(state!=""){
-        var ink=MUTED;
-        if(s.message=="invalid" || s.message=="config_failed" || s.message=="copy_failed"){ink=DANGER;}
-        else if(s.message=="busy"){ink=WARN;}
-        else if(s.message=="saved" || s.message=="copied"){ink=SUCCESS;}
-        gui.label(v,x+356,ry+7,cw-360,state,ink,BODY);
-    }
-    // Configuration card.
-    let cy=ry+46;
-    gui.box(v,x,cy,cw,200,CARD);
-    gui.label(v,x+16,cy+12,cw-32,lang.Pick(zh,"项目 CDN 根目录（仓库内 .local-cdn-server/）","Project CDN root (.local-cdn-server in the repository)"),MUTED,CARD);
-    gui.box(v,x+16,cy+32,cw-32,30,FIELD);
-    var rootText=s.root;
-    if(rootText==""){rootText=lang.Pick(zh,"未打开项目","No project open");}
-    gui.label(v,x+24,cy+38,cw-48,rootText,INK,FIELD);
-    gui.label(v,x+16,cy+82,104,lang.Pick(zh,"HTTP 端口","HTTP port"),INK,CARD);
-    var fieldBg=FIELD;
-    if(s.editing){fieldBg=0x1d2c3a;}
-    gui.box(v,x+124,cy+76,112,30,fieldBg);
-    if(s.editing){gui.box(v,x+124,cy+105,112,1,LINK);}
-    var portText=ToString(s.port);
-    if(s.editing){portText=s.draft;}
-    gui.label(v,x+132,cy+82,96,portText,INK,fieldBg);
-    if(!(s.running || s.starting)){gui.hit(v,"Cdn:Port",x+124,cy+76,112,30);}
-    gui.label(v,x+248,cy+82,Math.Imin(300,cw-260),lang.Pick(zh,"1024-65535 · 默认 6570","1024-65535 · default 6570"),MUTED,CARD);
-    gui.label(v,x+16,cy+124,104,lang.Pick(zh,"模式","Mode"),INK,CARD);
-    let modes:List<string> = List.New();
-    modes.Push("auto");modes.Push("cdn");modes.Push("feed");modes.Push("static");
+    if(s.cloud.active){panel.Draw(s.cloud,v,zh,s.running);return;}
+    panel.Rail(s.cloud,v,zh,true,s.running);
+    let x:int64=284;let w=panel.Width(v)-x-32;
     let locked=s.running || s.starting;
-    var mi:int32=0;
-    while(mi<4){
-        let mode=modes.Get(mi);
-        var fill=PANEL;
-        if(mode==s.mode){fill=ACCENT;}
-        let bx=x+124+mi*76;
-        if(!locked && Hover(v,bx,cy+118,70,30)){fill=HEAD;}
-        if(locked){fill=0x343434;}
-        gui.box(v,bx,cy+118,70,30,fill);
-        var mink=INK;
-        if(locked){mink=0x777777;}
-        gui.label(v,bx+8,cy+124,60,ModeTitle(mode),mink,fill);
-        if(!locked){gui.hit(v,"Cdn:Mode:"+mode,bx,cy+118,70,30);}
-        mi+=1;
+    gui.label(v,x,28,w-180,lang.Pick(zh,"本机模拟    /    Loopback","Local server    /    Loopback"),panel.FG,panel.BG);
+    var action=lang.Pick(zh,"启动服务器","Start server");var fill=panel.BLUE;
+    if(locked){action=lang.Pick(zh,"停止服务器","Stop server");fill=0x803d4a;}
+    panel.Button(v,x+w-152,22,152,"Cdn:Toggle",action,fill,panel.BG,true);
+    gui.box(v,x,72,w,1,panel.EDGE);
+    chrome.Fill(v,x,92,w,150,10,panel.SURFACE,panel.BG,false);
+    chrome.Fill(v,x+21,117,10,10,5,Color(s),panel.SURFACE,false);
+    var state=lang.Pick(zh,"已停止","Stopped");
+    if(s.running){state=lang.Pick(zh,"运行中","Running");}
+    else if(s.starting){state=lang.Pick(zh,"正在启动","Starting");}
+    else if(s.failed){state=lang.Pick(zh,"启动失败","Failed");}
+    gui.label(v,x+43,110,w-250,state,panel.FG,panel.SURFACE);
+    gui.label(v,x+19,150,w-200,Url(s),panel.SKY,panel.SURFACE);
+    gui.label(v,x+19,191,w-200,s.root,panel.DIM,panel.SURFACE);
+    panel.Button(v,x+w-158,144,140,"Cdn:CopyUrl",lang.Pick(zh,"复制地址","Copy URL"),panel.EDGE,panel.SURFACE,true);
+    panel.Button(v,x+w-158,185,140,"Cdn:CopyRoot",lang.Pick(zh,"复制目录","Copy folder"),panel.EDGE,panel.SURFACE,true);
+    chrome.Fill(v,x,262,w,126,10,panel.SURFACE,panel.BG,false);
+    gui.label(v,x+20,285,90,lang.Pick(zh,"端口","Port"),panel.DIM,panel.SURFACE);
+    var port=PortText(s);
+    if(s.editing){port=s.draft+"│";}
+    panel.Button(v,x+90,280,100,"Cdn:Port",port,panel.BG,panel.SURFACE,!locked);
+    var left=x+218;
+    for mode in ["auto","cdn","feed","static"]{
+        var bg=panel.EDGE;
+        if(mode==s.mode){bg=panel.BLUE;}
+        panel.Button(v,left,280,91,"Cdn:Mode:"+mode,ModeTitle(mode),bg,panel.SURFACE,!locked);left+=100;
     }
-    gui.label(v,x+16,cy+164,cw-32,ModeHint(s,zh),MUTED,CARD);
-    // Log panel.
-    let ly=cy+214;
-    gui.label(v,x,ly,cw-120,lang.Pick(zh,"服务器日志","Server log"),INK,BODY);
-    Button(v,"Cdn:ClearLog",x+cw-96,ly-3,96,24,lang.Pick(zh,"清空","Clear"),PANEL,INK,true);
-    let boxY=ly+28;
-    let boxH=Math.Imax(90,v.height-boxY-34);
-    gui.box(v,x,boxY,cw,boxH,FIELD);
-    let raw=LogSource(s);
-    let rows=Math.Imax(1,(boxH-16)/18);
-    var shown:int32=0;
-    if(raw.Trim()==""){
-        gui.label(v,x+12,boxY+9,cw-24,lang.Pick(zh,"暂无输出，点击“启动”运行内置服务器","No output yet. Click Start to launch the built-in server."),MUTED,FIELD);
-    }else{
-        let lines=raw.Split("\n");
-        var n:int32=lines.Len();
-        if(n>0 && lines.Get(n-1).Trim()==""){n-=1;}
-        let start=Math.Imax(0,n-rows) as int32;
-        var i:int32=start;
-        while(i<n && shown<rows){
-            let line=lines.Get(i).Trim();
-            if(line!=""){
-                var ink=MUTED;
-                if(line.StartsWith("Hot server ready:")){ink=SUCCESS;}
-                else if(line.Contains("Error") || line.Contains("error") || line.Contains("failed") ||
-                    line.Contains("Exception") || line.Contains("EADDRINUSE")){ink=DANGER;}
-                else if(line.StartsWith("Mount ") || line.StartsWith("GET ") || line.StartsWith("HEAD ")){ink=INK;}
-                gui.label(v,x+12,boxY+9+shown*18,cw-24,line,ink,FIELD);
-                shown+=1;
-            }
-            i+=1;
-        }
-        if(shown==0){
-            gui.label(v,x+12,boxY+9,cw-24,lang.Pick(zh,"暂无输出","No output yet"),MUTED,FIELD);
-        }
+    gui.label(v,x+20,339,w-40,ModeHint(s,zh),panel.DIM,panel.SURFACE);
+    gui.label(v,x,419,w-138,lang.Pick(zh,"访问日志","Requests"),panel.FG,panel.BG);
+    panel.Button(v,x+w-112,412,112,"Cdn:ClearLog",lang.Pick(zh,"清空日志","Clear log"),panel.EDGE,panel.BG,true);
+    let h=panel.Height(v)-526;
+    chrome.Fill(v,x,460,w,h,9,panel.RAIL,panel.BG,false);
+    let lines=LogSource(s).Trim().Split("\n");
+    let start=Math.Imax(0,lines.Len()-(h-28)/24) as int32;
+    for i in start..lines.Len(){
+        gui.label(v,x+16,474+(i-start)*24,w-32,lines.Get(i as int32),panel.DIM,panel.RAIL);
     }
-    gui.label(v,x,v.height-22,cw,lang.Pick(zh,"仅监听 127.0.0.1 回环地址 · Enter 应用端口 · Esc 取消编辑","Loopback 127.0.0.1 only · Enter applies port · Esc cancels edit"),MUTED,BODY);
+    var note=MessageText(s,zh);
+    if(note==""){note=lang.Pick(zh,"仅监听 127.0.0.1    ·    Enter 应用端口    ·    Esc 取消","Loopback only    ·    Enter applies port    ·    Esc cancels");}
+    if(s.error!=""){note=s.error;}
+    gui.label(v,x,panel.Height(v)-45,w,note,panel.DIM,panel.BG);
 }

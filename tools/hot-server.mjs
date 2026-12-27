@@ -10,7 +10,7 @@ import {pipeline} from 'node:stream/promises';
 import {pathToFileURL} from 'node:url';
 
 const FEED_NAME=/^(?:(?:bundle|manifest|texture|scene|audio)\.txt|[0-9a-f]{64}\.(?:becat|bechunk|bemesh|betex|beaudio|rgb))$/;
-const CDN_EXT=new Set(['.png','.jpg','.jpeg','.webp','.gif','.bmp','.bin','.wav','.ogg','.mp3','.m4a','.mp4','.json','.txt']);
+const CDN_EXT=new Set(['.png','.jpg','.jpeg','.webp','.gif','.bmp','.bin','.ab','.assetbundle','.wav','.ogg','.mp3','.m4a','.mp4','.json','.txt']);
 const MIME=Object.freeze({
   '.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.gif':'image/gif',
   '.bin':'application/octet-stream','.wav':'audio/wav','.ogg':'audio/ogg','.mp3':'audio/mpeg',

@@ -268,14 +268,13 @@ export function assemble(stage, dir) {
     input.config.hd = hd;
   }
 
-  // Optional SDK adapters: only staged when their macro is enabled; disabled
-  // adapters never enter the export. FeatureConfig.wang is always present.
+  // Validate build inputs, then ship only the runtime feature manifest.
   const sdkStage = join(stage, 'sdk');
   check(existsSync(join(sdkStage, 'feature-config.json')), 'Missing TapTap SDK feature configuration');
   const stagedSdk = readdirSync(sdkStage).sort();
   const expectedSdk = ['FeatureConfig.wang', 'feature-config.json', ...input.sdkFeatures.adapters].sort();
   check(stagedSdk.join(',') === expectedSdk.join(','), 'Unexpected staged SDK adapter set');
-  for (const name of stagedSdk) add('sdk/' + name, read(join(sdkStage, name)));
+  add('sdk/feature-config.json', read(join(sdkStage, 'feature-config.json')));
 
   let sharedPostSha = '';
   for (const name of sharedHosts) {

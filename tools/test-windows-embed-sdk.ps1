@@ -31,7 +31,8 @@ try{
     [Convert]::FromHexString('213C617263683E0A').CopyTo($bytes,0)
     [IO.File]::WriteAllBytes($library,$bytes)
     $commit='a'*40
-    $metadata=New-BeWindowsEmbedMetadata $commit '1.0.5' (Get-BeRuntimeHash $compiler) (Get-BeRuntimeHash $library) $bytes.Length @('user32.lib','kernel32.lib')
+    $version=(Get-Content "$PSScriptRoot/../editor/wang-release.json" -Raw|ConvertFrom-Json).version
+    $metadata=New-BeWindowsEmbedMetadata $commit $version (Get-BeRuntimeHash $compiler) (Get-BeRuntimeHash $library) $bytes.Length @('user32.lib','kernel32.lib') -CompilerVersion $version
     function Write-EmbedFixture([string]$Data){
         [IO.File]::WriteAllText($receipt,$Data)
         $manifest=[ordered]@{schema='be.desktop-distribution/1';target='windows-x64';profile='Full';files=[ordered]@{}}
@@ -39,12 +40,14 @@ try{
         [IO.File]::WriteAllText("$root/distribution.json",($manifest | ConvertTo-Json -Compress))
     }
     Write-EmbedFixture $metadata
-    $sdk=Read-BeWindowsEmbedSdk $root $compiler '1.0.5' $commit
+    $sdk=Read-BeWindowsEmbedSdk $root $compiler $version $commit
     if ($sdk.library -cne $library -or $sdk.abi -ne 2 -or $sdk.nativeLibraries.Count -ne 2 -or $metadata.Contains($root)){
         throw 'Invalid Windows Embed fixture output'
     }
-    Assert-SdkRejected {Read-BeWindowsEmbedSdk $root $compiler '1.0.6'}
-    Assert-SdkRejected {Read-BeWindowsEmbedSdk $root $compiler '1.0.5' ('b'*40)}
+    Assert-SdkRejected {Read-BeWindowsEmbedSdk $root $compiler '0.0.0'}
+    Assert-SdkRejected {Read-BeWindowsEmbedSdk $root $compiler $version ('b'*40)}
+    Assert-SdkRejected {New-BeWindowsEmbedMetadata $commit $version (Get-BeRuntimeHash $compiler) (Get-BeRuntimeHash $library) $bytes.Length @('user32.lib','kernel32.lib') -CompilerVersion '0.0.0'}
+    Assert-SdkRejected {Read-BeWindowsEmbedSdk $root $compiler -ExpectedCompilerVersion '0.0.0'}
     foreach($bad in $metadata.Replace('user32.lib','../other.lib'),$metadata.Replace('wang_embed.lib','other.lib'),
         $metadata.Replace('"abi":2','"abi":1'),$metadata.Replace('x86_64','aarch64'),$metadata.Replace('"bytes":2048','"bytes":4096'),
         $metadata.Replace('"format":','"extra":"path","format":')){

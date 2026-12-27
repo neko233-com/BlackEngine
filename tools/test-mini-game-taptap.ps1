@@ -68,9 +68,9 @@ function Check-Export([string]$Name,[hashtable]$Param,[string]$ExpectedBackend,[
         throw "Invalid TapTap SDK feature gate in $Name"
     }
     $sdkFiles=@(Get-ChildItem -LiteralPath (Join-Path $out 'sdk') -File | ForEach-Object { $_.Name } | Sort-Object)
-    $expectedSdkFiles=@(@('FeatureConfig.wang','feature-config.json') + $expectedAdapters | Sort-Object)
+    $expectedSdkFiles=@('feature-config.json')
     if (($sdkFiles -join ',') -cne ($expectedSdkFiles -join ',')) {
-        throw "Disabled SDK adapter leaked into $Name"
+        throw "Unexpected SDK sources or missing runtime configuration in $Name"
     }
     $postPath="$PSScriptRoot/../minigame/runtime/post.js"
     $postHash=(Get-FileHash -LiteralPath $postPath -Algorithm SHA256).Hash.ToLowerInvariant()

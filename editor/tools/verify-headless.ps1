@@ -12,9 +12,9 @@ $report=[ordered]@{ok=$false;full=[bool]$Full;files=0;interpreter=0;native=0;ski
 # Reviewed test entry points. Adding a test to the directory is not approval
 # to execute it unattended. GUI probes are never selected by this command.
 $approved=@"
-active_geometry active_structure active_view agentedit ancestry asset-icons audio_peaks audio_player audio_range audio_snapshot batch_edit branch_clipboard branch_structure
-browser canvas_draft canvas_geometry component_menu component_order component_values console_interactions console console_float damage_prefab damage_preview desktop_targets
-docktree dock_options dock_guides tab_strip document project_history empty_structure empty_view fbx_preview_panel game_aspects game_frames group_drag group_mask hierarchy-rows identity
+asset_guid asset_index asset_index_stress import_queue library_index active_geometry active_structure active_view agentedit ancestry asset-icons audio_peaks audio_player audio_range audio_snapshot batch_edit branch_clipboard branch_structure
+browser canvas_draft canvas_geometry cinematic_panel component_menu component_order component_values console_interactions console console_float damage_prefab damage_preview desktop_targets
+docktree dock_options dock_guides tab_strip document project_history empty_structure empty_view fbx_preview_panel game_aspects game_frames git_window group_drag group_mask hierarchy-rows identity
 inspector_rules inspector-search installed_startup journal keyboard_bindings layouts layout_history layout_preview lens linked_debug live_preview local marquee material_catalog
 material_values mesh_data mesh_motion mesh_obj mesh_raster move_handles network-duo pad_data pad_editor parent_data parent_snap particle_preview particles
 perf_stream perspective_lenses play_reload piercing plane_handles post_settings rig_panel rig_stage row_drag row_edits scene
@@ -103,8 +103,8 @@ try {
     }else{ $entries=$targets }
     foreach($file in $entries){
         $entry=Get-Item -LiteralPath "$root/$file"
-        # The FBX fixture and CPU image and volume references are shared with the engine tests.
-        if($entry.LinkType -or (Get-Content -LiteralPath $entry.FullName -Raw) -match '(?i)\b(window|maximized_window|open_mode|SetForegroundWindow|CreateWindowExW|SendInput|SetCursorPos)\s*\(|\bPtr\s*\.\s*(Resolve|Call\w*)\b|\bextern\s+"|\bimport\s+"(?!\.\./src/|\.\./\.\./(?:tests/FbxPreviewFixture|src/core/Image|src/render/PostVolume)\.wang")'){
+        # Shared fixtures and data-only engine modules used by headless editor tests.
+        if($entry.LinkType -or (Get-Content -LiteralPath $entry.FullName -Raw) -match '(?i)\b(window|maximized_window|open_mode|SetForegroundWindow|CreateWindowExW|SendInput|SetCursorPos)\s*\(|\bPtr\s*\.\s*(Resolve|Call\w*)\b|\bextern\s+"|\bimport\s+"(?!\.\./src/|\.\./\.\./(?:tests/FbxPreviewFixture|src/core/Image|src/render/(?:PostVolume|CinematicTimeline)|src/game/CinematicDirector)\.wang")'){
             throw "Review potentially interactive test: $file"
         }
     }

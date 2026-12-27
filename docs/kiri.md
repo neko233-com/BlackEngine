@@ -1,6 +1,27 @@
 # Kiri 容器验证（Linux x86 + Windows x86 MinGW/Wine）
 
-Kiri 是轻量容器引擎（Docker 替代），仓库为 [`libracoder/kiri`](https://github.com/libracoder/kiri)（v0.3.3，Apache-2.0；`neko233-com/kiri` 不存在）。`AGENTS.md` 约定：Linux/Windows x86_64 经 Kiri 容器（含 MinGW/Wine）跑通即按真机验证记账。
+桌面热更发布以 [Kiri](https://github.com/libracoder/kiri) 的增量结果验收。Windows x64 通过 Wine 运行 PE，Linux x64 在容器里执行。只改一个平台时加 `-Platform windows` 或 `-Platform linux`。默认并行运行两项，输出一行 JSON。每个目标只保留一份摘要，源码、镜像和工具不变时直接返回缓存结果。加 `-Refresh` 可强制重跑。容器用完即删，缺镜像、执行失败或缺少目标回执都会失败。
+
+```powershell
+pwsh -NoProfile -File ./tools/test-kiri-updates.ps1
+```
+
+这项检查不采集 GPU 像素，也不安装 MSI。Windows 的 ZIP 和 MSI 仍由 Windows 构建任务生成，macOS arm64 ZIP 在 Apple Silicon 构建。以下全套工具供首次准备镜像和排查环境问题时选用。
+
+## CDN 实测与复用
+
+上传适配器、AB 投递、缓存处理或相关协议改动时，在仓库根目录运行以下命令。
+
+```powershell
+pwsh -NoProfile -File ./tools/test-kiri-cdn.ps1
+```
+
+脚本使用已有的 `blackengine-kiri-linux:local`。首次运行下载并校验固定版本的 Linux x64 Node 和 rclone，随后只复制列出的测试输入到临时容器。容器关闭外网和宿主端口映射。账号、SSH 密钥和测试资源在容器内临时生成。无须授权访问生产站点。
+
+- 真实传输覆盖 SFTP 密码、密钥及两种认证顺序，S3 兼容源站上传与下载，本地 HTTP 回读和逐字节摘要比对。
+- 五家云的 rclone 参数通过本地别名验证。刷新、预热和失败中止由测试适配器验证。报告中请把这些结果与公网云账号实测分开。
+- 通过后将回执保存到 `build/kiri-cdn-tools/<key>.json`。key 覆盖脚本中列举的协议、打包器、适配器、样例和测试输入。相同输入直接返回 `cached=true`，连 Docker 都不会启动。没有定时或强制重跑。失败不留通过回执。保留本地缓存目录，换机或删除回执后需要重新取得证据。
+- 增加传输依赖或测试文件时同步修改脚本的 `$files` 列表。纯界面改动只跑相关 Editor 用例。需要检查 BE 主窗口时，用 `pwsh -NoProfile -File ./editor/tests/build-window.ps1`，PNG 保存在 `build/shots/`。
 
 ## 入口
 

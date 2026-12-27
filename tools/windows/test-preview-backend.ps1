@@ -75,9 +75,7 @@ Reject { & $live -Launch -GraphicsBackend d3d12 -Player 'unused' } 'GraphicsBack
 Reject { & $templates -Action Build -Project "$run/software" -GraphicsBackend d3d12 } 'GraphicsBackend requires'
 & $templates -Action Create -Id demo3d -ScenePreset gameplay -Project $project | Out-Null
 $app=(& "$root/tools/player-identity.ps1" -Project $project).applicationId
-& $templates -Action Build -Project $project -GraphicsBackend wgl *> "$run/wgl.log"
-Assert-Build wgl
-Reject { & $check -Project $project } 'backend mismatch'
+Reject { & $templates -Action Build -Project $project -GraphicsBackend wgl } 'd3d12'
 & $templates -Action Verify -Project $project *> "$run/verify.log"
 Assert-Build d3d12
 $null=& $check -Project $project

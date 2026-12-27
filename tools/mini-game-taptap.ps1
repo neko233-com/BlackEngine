@@ -188,7 +188,7 @@ $postDigest=$null
 $post=& "$PSScriptRoot/read-post-settings.ps1" -Project $Project -Digest ([ref]$postDigest)
 $settings=& "$PSScriptRoot/read-game-settings.ps1" -Project $Project
 $group=if ($settings.palette) {'night'} else {'main'}
-$plan=& "$PSScriptRoot/project-graph.ps1" -Project $Project -AssetGroup $group
+$plan=& "$PSScriptRoot/cook-graph.ps1" -Graph "$Project/assets/game.graph.json" -Project $Project -AssetGroup $group -Platform taptap
 $meta=Get-Content -LiteralPath "$Project/blackengine.project.json" -Raw | ConvertFrom-Json -AsHashtable -DateKind String
 if ($meta['template'] -cne 'demo2d' -or $meta['gameplay'] -cnotin @('src/gameplay.wang','src/GamePlay.wang') -or
     $meta['scene'] -cne 'assets/main.scene' -or $plan.Selected.scene -cne $plan.MainScene) {
@@ -248,12 +248,11 @@ try {
     $after=& "$PSScriptRoot/reload-schema.ps1" -Source "$stage/src/project" -PackageRoot $stage
     if ($before.Digest -cne $after.Digest -or $before.Schema -cne $after.Schema) { throw 'Gameplay changed during TapTap export' }
     $texture="$stage/atlas.betex"
-    $null=& "$PSScriptRoot/cook-texture.ps1" -Texture $plan.Selected.texture -OutFile $texture
+    foreach ($dep in $plan.Inputs.Keys) { Check-Path $dep }
+    [IO.File]::Copy($plan.TextureCook.path,$texture)
     $null=& "$PSScriptRoot/update-player.ps1" -Texture -Sprites -ValidatePayload ([IO.File]::ReadAllBytes($texture))
     if ($plan.Selected['audio']) {
-        $deps=@()
-        $null=& "$PSScriptRoot/cook-audio.ps1" -Audio $plan.Selected.audio -OutFile "$stage/audio.beaudio" -Dependencies ([ref]$deps)
-        foreach ($dep in $deps) { Check-Path $dep }
+        [IO.File]::Copy($plan.Assets[$plan.Slots[$plan.Group].audio].Path,"$stage/audio.beaudio")
     }
     [IO.File]::Copy($plan.MainScene,"$stage/main.scene")
     if ($profile['hd'] -ne $false) {

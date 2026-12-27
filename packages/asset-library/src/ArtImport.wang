@@ -5,6 +5,7 @@ import "Tga.wang" as tga;
 import "Gzip.wang" as gzip;
 import "UnityArchive.wang" as archive;
 import "PortableAsset.wang" as portable;
+import "UnrealPackage.wang" as unreal;
 @Version("1")
 
 fn Done(status:json)->bool { return Json.AsBool(Json.Get(status,"ok")); }
@@ -92,6 +93,36 @@ class Catalog {
         return self.Save(item,id,file,data.Slice(at,at+n),source);
     }
 
+    fn Unreal(path:string,id:string,raw:bytes)->string {
+        let a=unreal.Read(raw);
+        if(a.error!="" && a.error!="unsupported_unreal_version" && a.error!="cooked_unreal_package" &&
+           a.error!="ambiguous_unreal_exports" && a.error!="unreal_export_required" && a.error!="unreal_bulk_export_required" &&
+           a.error!="unreal_audio_export_required" && a.error!="unreal_texture_export_required" &&
+           a.error!="unreal_texture_format"){return a.error;}
+        let item=Json.Object();
+        Json.Put(item,"id",Json.FromString(id));
+        Json.Put(item,"path",Json.FromString(path));
+        Json.Put(item,"ue4",Json.FromI64(a.ue4));Json.Put(item,"ue5",Json.FromI64(a.ue5));
+        Json.Put(item,"class",Json.FromString(a.kind));Json.Put(item,"object",Json.FromString(a.object));
+        if(a.width>0){
+            Json.Put(item,"width",Json.FromI64(a.width));Json.Put(item,"height",Json.FromI64(a.height));
+            Json.Put(item,"sourceFormat",Json.FromString(a.format));
+        }
+        if(a.error!=""){
+            self.skipped+=1;
+            Json.Put(item,"kind",Json.FromString("requires_export"));
+            Json.Put(item,"reason",Json.FromString(a.error));
+            Json.Push(self.files,item);return "";
+        }
+        self.rasterBytes+=a.data.Len();
+        if(self.rasterBytes>268435456){return "converted_size_limit";}
+        self.accepted+=1;self.converted+=1;
+        let file=id+"."+a.extension;
+        Json.Put(item,"kind",Json.FromString("unreal/"+a.extension));
+        Json.Put(item,"file",Json.FromString("assets/"+file));
+        return self.Save(item,id,file,a.data,false);
+    }
+
     fn Publish(name:string)->bool {
         if (!Done(Sys.FsWriteTextAtomic("out/report.json",Json.Stringify(self.files)))) { return false; }
         if (self.accepted==0) { return true; }
@@ -140,8 +171,33 @@ fn Import(path:string,name:string,write:bool)->json {
     return result;
 }
 
+// Inputs are private numbered snapshots. Never use a native object name,
+// a source directory name or an archive path to resolve a local file.
+fn Batch()->json{
+    let read=Sys.FsReadText("batch.txt");
+    if(!Done(read)){return Reject("batch_read","");}
+    let extensions=Json.AsString(Json.Get(read,"value")).Split("\n");
+    if(extensions.Len()<1 || extensions.Len()>256){return Reject("batch_size","");}
+    let cat=new Catalog{rows:Json.Array(),files:Json.Array(),accepted:0,sources:0,skipped:0,
+        write:true,converted:0,rasterBytes:0};
+    if(!Done(Sys.FsMkdir("out")) || !Done(Sys.FsMkdir("out/assets")) ||
+       !Done(Sys.FsMkdir("out/sources"))){return Reject("stage_directory","");}
+    for i in 0..extensions.Len(){
+        let ext=extensions.Get(i);let id="f"+ToString(i);
+        let data=Sys.FsReadByteBuf(id+".bin");
+        if(data.Len()==0 || data.Len()>gzip.MaxInput){return Reject("input_size",id);}
+        var issue="";
+        if(ext=="uasset" || ext=="umap"){issue=cat.Unreal(id+"."+ext,id,data);}
+        else{issue=cat.Add(id+"."+ext,id,data,0,data.Len());}
+        if(issue!=""){return Reject(issue,id);}
+    }
+    if(!cat.Publish("preview")){return Reject("catalog_write","");}
+    let result=Json.Object();Json.Put(result,"ok",Json.FromBool(true));return result;
+}
+
 fn main() {
     let args=Os.Args();
+    if(args.Len()==1 && args.Get(0)=="batch"){Io.Println(Json.Stringify(Batch()));return;}
     if (args.Len()!=3) { Io.Println(Json.Stringify(Reject("arguments",""))); return; }
     Io.Println(Json.Stringify(Import(args.Get(1),args.Get(2),args.Get(0)=="stage")));
 }

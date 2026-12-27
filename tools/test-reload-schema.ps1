@@ -1,9 +1,10 @@
-#requires -Version 7.5
+#requires -Version 7.7
 # Test entry guards without compiling or loading a candidate.
 param()
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
-$base=[IO.Directory]::CreateTempSubdirectory('be-shape-')
+. "$PSScriptRoot/../scripts/guard.ps1"
+$base=New-BeRunCache
 $bad=0
 function Refuse([scriptblock]$Run,[string]$Why) {
     try { $null=& $Run } catch {
@@ -188,5 +189,5 @@ var local = "class var ptr"; /* import xyz; */
     if ((With-Package).Digest -cne $known.Digest -or (With-Package).Schema -cne $known.Schema) { throw 'Recovery failed' }
     "PASS reload schema: $bad refusals"
 } finally {
-    $base.Delete($true)
+    Close-BeRunCache $base
 }

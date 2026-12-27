@@ -14,10 +14,12 @@ const sprites = canvas.hasAttribute("data-sprites");
 const status = document.querySelector("output");
 let failed = false;
 let post;
+let presentation;
 
 function fail(error) {
   if (failed) return;
   failed = true;
+  presentation?.close();
   post?.destroy();
   gl?.destroy();
   status.textContent = "BlackEngine " + (canvas.dataset.graphics || "Web") + ": " + error.message;
@@ -132,8 +134,10 @@ async function start() {
     device.addEventListener("uncapturederror", event => fail(event.error));
   }
   let volume = null, postModule;
-  if (canvas.dataset.post !== undefined) {
+  if (canvas.dataset.post !== undefined || (device && canvas.dataset.presentation !== undefined)) {
     postModule = await import("./post.mjs");
+  }
+  if (canvas.dataset.post !== undefined) {
     volume = postModule.validatePost(JSON.parse(canvas.dataset.post));
     if (!volume.enabled) throw Error("Invalid Web post processing marker");
   }
@@ -419,8 +423,22 @@ async function start() {
   const schedule = () => {
     if (ready && !failed && !request) request = requestAnimationFrame(render);
   };
+  if (canvas.dataset.presentation !== undefined) {
+    if (!device || !project) {
+      canvas.dataset.presentationError = "Signed presentation requires a WebGPU project player";
+    } else try {
+      const {createPresentation} = await import("./presentation-render.mjs");
+      presentation = await createPresentation({canvas,device,format,postModule,wake:schedule,uniformSize:uniforms.length,
+        replacePost(next) { post?.destroy(); post=next; }});
+      if (failed) { presentation.close(); return; }
+    } catch (error) {
+      canvas.dataset.presentationError=error.message;
+      console.warn("Presentation unavailable:",error.message);
+    }
+  }
   const aspect = canvas.width / canvas.height;
   function resize() {
+    presentation?.resize();
     const limit = Math.min(8192, gl ? gl.limit : device.limits.maxTextureDimension2D);
     const physical = canvas.getBoundingClientRect().width * devicePixelRatio * qualityScale;
     const width = Math.min(limit, limit * aspect, physical);
@@ -485,7 +503,9 @@ async function start() {
         uniforms[24] = 0;
       }
       last = document.hidden ? undefined : now;
-      const pages = sprites ? null : vbo.select(uniforms);
+      const sceneUniforms = presentation ? presentation.frame(uniforms,ticks,project.presentationSignals(),
+        Math.trunc(uniforms[29]),sprites) : uniforms;
+      const pages = sprites ? null : vbo.select(sceneUniforms);
       if (pages) {
         canvas.dataset.geometryResident=String(vbo.resident);
         canvas.dataset.geometryVisible=String(pages.length);
@@ -494,7 +514,7 @@ async function start() {
         gl.draw({uniforms,vbo,pages,detail,batch:refreshed ? batch : null,count,
           width:canvas.width,height:canvas.height,particles:project?.particles});
       } else {
-        device.queue.writeBuffer(ubo, 0, uniforms, 0, sprites ? 2 : uniforms.length);
+        device.queue.writeBuffer(ubo, 0, sceneUniforms, 0, sprites ? 2 : sceneUniforms.length);
         const encoder = device.createCommandEncoder();
         if (computeGi && giDenoise && (canvas.dataset.giFrame === undefined || (ticks && vsmFrame % 30 === 0))) {
           const sun = uniforms.subarray(16, 19);
@@ -539,9 +559,9 @@ async function start() {
           pass.setVertexBuffer(0,page);
           pass.draw(page.size / 44);
         }
-        drawParticles?.(pass,canvas.width,canvas.height,uniforms);
+        drawParticles?.(pass,canvas.width,canvas.height,sceneUniforms);
         pass.end();
-        if (virtualGeometry && visibilityBuffer) {
+        if (virtualGeometry && visibilityBuffer && sceneUniforms===uniforms) {
           const vgCamera = virtualGeometryFrameCamera(virtualGeometry.clusters, canvas.width / canvas.height);
           if (vgCamera) {
             virtualGeometry.encodeCull(encoder, {camera: vgCamera, limit: 1.0e12});
@@ -554,6 +574,7 @@ async function start() {
         }
         // CSS fits the canvas to the page, so the full drawable is the picture.
         post?.draw(encoder,canvasView);
+        presentation?.draw(encoder,canvasView);
         device.queue.submit([encoder.finish()]);
       }
       if (sampleStart===undefined) sampleStart=now;
@@ -607,7 +628,7 @@ async function start() {
   });
   window.addEventListener("pagehide", event => {
     last = undefined;
-    if (!event.persisted) { depth?.destroy(); msaa?.destroy(); post?.destroy(); gl?.destroy(); }
+    if (!event.persisted) { depth?.destroy(); msaa?.destroy(); presentation?.close(); post?.destroy(); gl?.destroy(); }
   });
   resize();
   window.addEventListener("resize", resize);

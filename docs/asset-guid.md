@@ -4,7 +4,7 @@
 
 ## 侧车格式
 
-资产旁的同名 `.meta` 文件只保存格式与 GUID，UTF-8 无 BOM，单行 LF：
+资产旁的同名 `.meta` 文件保存格式、GUID 和可选的纹理设置。使用 UTF-8 无 BOM，单行 LF。已有的双字段记录继续有效。
 
 ```json
 {"format":"be.asset/1","guid":"cb8970e96dea4b6189a239d101f8c0a0"}
@@ -16,6 +16,16 @@
 - 资产或目录出现符号链接/重解析点、侧车格式错误、GUID 非法或重复、存在无主侧车（资产已删除但 `.meta` 还在）时拒绝操作，不会猜测或静默丢弃。资产文件缺失对应侧车时 `verify` 拒绝，`ensure` 补建。
 - 新建侧车与改写文档都写入同目录临时文件后原子移动；无法覆盖时清理临时文件并失败。
 
+## 按平台设置纹理
+
+`ensure` 为新纹理和图层描述文件生成如下配置。旧侧车缺失的字段按默认值读取，无需批量迁移。仅在需要调整单个资产时使用 `asset texture`。打包参数决定本次读取的字段，侧车不保存当前平台、缓存路径或打包时间。
+
+```json
+{"format":"be.asset/1","guid":"cb8970e96dea4b6189a239d101f8c0a0","texture":{"android":"astc","ios":"astc","windows":"bc7","macos":"rgba8","linux":"rgba8","web":"rgba8","wechat":"rgba8","douyin":"rgba8","taptap":"rgba8"}}
+```
+
+Android 和 iOS 默认 ASTC 4×4 LDR，Windows 默认 BC7。上述平台均可对文字、像素图或不支持压缩格式的目标设备选择 `rgba8`。其余平台当前使用 `rgba8`。同一 GPU 纹理数组的所有层共享格式，任一层或描述文件显式要求无损时，该平台的整组使用 RGBA8。详见[增量打包](asset-graph.md)。
+
 ## 命令
 
 在引擎根目录用 pwsh 7.7+：
@@ -23,6 +33,8 @@
 ```powershell
 pwsh -NoProfile -File ./tools/be.ps1 asset ensure PROJECT
 pwsh -NoProfile -File ./tools/be.ps1 asset verify PROJECT
+pwsh -NoProfile -File ./tools/be.ps1 asset texture PROJECT assets/ui.png ios rgba8
+pwsh -NoProfile -File ./tools/be.ps1 asset cook PROJECT ios
 pwsh -NoProfile -File ./tools/be.ps1 asset resolve PROJECT ASSET_OR_GUID
 pwsh -NoProfile -File ./tools/be.ps1 asset refs PROJECT [ASSET_OR_GUID]
 pwsh -NoProfile -File ./tools/be.ps1 asset pin PROJECT [ASSET_OR_GUID]
@@ -35,6 +47,8 @@ pwsh -NoProfile -File ./tools/be.ps1 asset move PROJECT ASSET_OR_GUID NEW_PATH
 | 命令 | 行为 | 输出 |
 | --- | --- | --- |
 | `ensure` | 校验已有侧车；只给缺失侧车的资产生成新 GUID。重复执行不改变已有侧车字节 | `action=ensure`、`assets`、`guids`、`created`、`existing` |
+| `texture` | 按路径或 GUID 定位，更新一个平台。已有配置相同时跳过写入 | `changed`、`guid`、`texture` |
+| `cook` | 预生成目标平台指定资源组，省略组名时使用图的默认组 | `cooked`、`reused`、`texture` |
 | `verify` | 校验侧车完整、无重复/无主，并扫描支持文档中的引用，确认目标存在且大小写精确 | `action=verify`、`assets`、`guids`、`references`、`files` |
 | `resolve` | 用 `assets/...` 路径或 32 位 GUID 查询同一资产，路径不对应文件系统实际大小写时失败 | `action=resolve`、`guid`、`path` |
 | `refs` | 列出从文档字段指向资产的引用边，可按资产路径或 GUID 过滤；不修改文件 | `action=refs`、`count`、`references[{file,field,target,guid,value}]` |

@@ -7,6 +7,7 @@ import "Chrome.wang" as chrome;
 import "Host.wang" as host;
 import "Local.wang" as lang;
 import "Texdecode.wang" as td;
+import "ImportQueue.wang" as work;
 import "AssetIcons.wang" as icons;
 import "ScriptIde.wang" as ide;
 import "Pointer.wang" as pointer;
@@ -102,13 +103,15 @@ class Scan {
         if(name!="." && name!=".."){
             let attrs=Ptr.LoadI32(self.data);
             let path=Join(self.dir,name);
-            if(attrs/1024%2!=0 || !Allowed(name) || !limits.Fits(path,0)){self.skipped=true;}
-            else if(attrs/16%2!=0){
-                if(Directory(path) && self.directories<DirectoryLimit()){
-                    self.queue.Push(path);
-                    self.directories+=1;
-                }else{self.skipped=true;}
-            }else{self.CountFile(Full(b,path));}
+            if(!ReferenceOnly(path)){
+                if(attrs/1024%2!=0 || !Allowed(name) || !limits.Fits(path,0)){self.skipped=true;}
+                else if(attrs/16%2!=0){
+                    if(Directory(path) && self.directories<DirectoryLimit()){
+                        self.queue.Push(path);
+                        self.directories+=1;
+                    }else{self.skipped=true;}
+                }else{self.CountFile(Full(b,path));}
+            }
         }
         self.counted+=1;
         if(self.counted>=StepLimit()){
@@ -138,7 +141,13 @@ fn Scanner()->Scan {
 fn Entry(name:string,path:string,folder:bool,n:int64)->Item {
     return new Item{name:name,path:path,folder:folder,bytes:n,ready:!folder,incomplete:false,stamp:0};
 }
+fn DecodeThumbnail(path:string,reply:Channel<string>){td.ThumbnailWorker(path,reply);}
+class Import {
+    job:int64;ticket:int64;row:int32;path:string;stamp:int64;size:int64;
+    task:Task;reply:Channel<string>;
+}
 class Thumb { path:string; stamp:int64; bytes:int64; tex:gui.Texture; frame:int64; }
+class Preview { stamp:int64; size:int64; pixels:bytes; }
 // Only explicitly expanded folders have a snapshot. The empty path is
 // the (invisible) project root. No recursive disk reads during filtering.
 pub class Branch { path:string; children:List<Item>; stamp:int64; partial:bool; }
@@ -170,7 +179,10 @@ pub class View {
     routeExternal:bool; external:string; folders:bool; treeCursor:int64;
     mode:int64; columns:int64; linesVisible:int64;
     thumbs:List<Thumb>; frame:int64; pending:int64;
-    listings:List<Scan>;
+    imports:work.Queue; workers:List<Import>; importRows:List<int32>;
+    visibleMisses:List<int64>; generation:int64;
+    changedRows:List<int32>;listings:List<Scan>;imported:Map<string,Preview>;
+    previews:List<Preview>;previewSlot:int32;
     scan:Scan;
     // Transient suffix of metadata below collapsed folders. Only populated
     // during an active single-column search; never mutates expansion state.
@@ -291,8 +303,20 @@ pub class View {
         self.inspect="";self.enlarge=false;self.external="";self.folders=false;
     }
 
+    pub fn TakeChanged()->int32{return self.changedRows.Pop();}
+    fn ResetImports(){
+        self.generation+=1;self.imports.Reset();self.importRows.Clear();self.visibleMisses.Clear();
+        self.changedRows.Clear();
+        self.pending= -1;
+    }
+    pub fn Shutdown(){
+        self.Close();
+        while(self.workers.Len()>0){
+            let job=self.workers.Pop();job.task.Join();job.reply.Close();
+        }
+    }
     fn Close(){
-        self.StopListing();
+        self.StopListing();self.ResetImports();
         self.lookup.ReleaseScan();self.more=false;
         self.Blur();
         while(self.thumbs.Len()>0){gui.release_texture(self.thumbs.Pop().tex);}
@@ -306,10 +330,22 @@ pub class View {
     fn Step()->bool{
         let s=self.scan;
         let item=self.entries.Get(s.index);
+        if(item.folder && ReferenceOnly(item.path)){
+            let changed=!item.ready || item.bytes!=0;
+            item.ready=true;item.bytes=0;item.incomplete=false;s.index+=1;
+            return changed;
+        }
         if(!host.IsWindows()){
             var changed=!item.ready || item.incomplete;
             item.ready=true;item.incomplete=false;
-            if(item.stamp==0 && !item.folder){item.stamp=host.LStatStamp(Full(self,item.path));changed=true;}
+            if(!item.folder){
+                let file=Full(self,item.path);
+                let stamp=host.LStatStamp(file);
+                if(item.stamp!=stamp){
+                    item.stamp=stamp;item.bytes=host.LStatSize(file);
+                    self.changedRows.Push(s.index);changed=true;
+                }
+            }
             s.index+=1;s.total=0;s.skipped=false;s.counted=0;s.directories=0;s.hash=0;
             return changed;
         }
@@ -329,6 +365,7 @@ pub class View {
         item.ready=true;
         item.incomplete=s.skipped;
         item.stamp=s.hash;
+        if(changed && !item.folder){self.changedRows.Push(s.index);}
         s.index+=1;s.total=0;s.skipped=false;s.counted=0;s.directories=0;s.hash=0;
         return changed;
     }
@@ -374,6 +411,7 @@ pub class View {
         self.lookup.ReleaseScan();
         self.lookup=Scanner();self.more=false;self.truncated=false;self.awaiting="";
         if(self.listed>=0){
+            self.ResetImports();
             self.scan.ReleaseScan();self.scan=Scanner();
             while(self.entries.Len()>self.listed){self.entries.Pop();self.labels.Pop();}
             while(self.keys.Len()>self.listed){self.keys.Pop();}
@@ -576,7 +614,7 @@ pub class View {
         self.tree.Clear();self.tree.Push("");
         let pins=NewPins();
         if(LockPath(self,dir,pins)){
-            self.Folder("assets");self.Folder("src");self.Folder("Editor");self.Folder("docs");self.Folder("web");
+            self.Folder("assets");self.Folder("src");self.Folder("Editor");self.Folder("PM");self.Folder("docs");self.Folder("web");
             self.scan.stamp=Timestamp(Full(self,dir));
             self.Enumerate();
         }else{self.failed=true;}
@@ -608,6 +646,7 @@ pub class View {
 
     fn Open(root:string){
         self.StopListing();
+        let previousRoot=self.root;
         if(self.single){self.mode=self.priorMode;}
         self.single=false;self.expanded.Clear();
         self.focused=true;
@@ -615,6 +654,7 @@ pub class View {
         if(!host.IsWindows()){sep="/";self.root=root;}else{self.root=root.Replace("/","\\");}
         if(self.root.EndsWith(sep)){self.root=self.root.Substr(0,self.root.Len()-1);}
         if(!host.Safe(self.root)){self.root="";}
+        if(self.root!=previousRoot){self.imported.Clear();self.previews.Clear();self.previewSlot=0;}
         if(self.root!="" && host.Safe(Full(self,"assets"))){self.Refresh("assets");}
         else{self.Refresh("");}
     }
@@ -647,11 +687,11 @@ pub class View {
         if(!host.IsWindows()){
             // Refresh checks model metadata every poll. Only MediaSnapshot reads
             // the MMD bytes, after rechecking the single-link file and stamp.
-            if(named || (kind=="model" && (MmdPath(path) || path.ToLower().EndsWith(".fbx") || sibling))){
+            if(kind=="picture" || named || (kind=="model" && (MmdPath(path) || path.ToLower().EndsWith(".fbx") || sibling))){
                 let file=Full(self,path);
                 if(!host.Safe(file) || host.LStatKind(file)!="file" || host.LStatNlink(file)!=1){return info;}
                 let size=host.LStatSize(file);
-                var cap=ModelBudget(path);if(named){cap=16777216;}
+                var cap=ModelBudget(path);if(named){cap=16777216;}if(kind=="picture"){cap=td.Budget(name);}
                 if(size>0 && size<=cap){info.bytes=size;info.stamp=host.LStatStamp(file);}
                 return info;
             }
@@ -738,45 +778,144 @@ pub class View {
         return result;
     }
 
-    // Positive and negative cache entries share the same stamp and budget.
-    // Draw requests at most one visible miss for the next tick; a full viewport
-    // never evicts itself, even on displays larger than the cache.
+    // Metadata scans schedule background work. Visible misses may jump
+    // the queue, but neither drawing nor navigation ever waits for a task.
+    pub fn RequestImport(row:int32,visible:bool){
+        if(row<0 || row>=self.entries.Len()){return;}
+        let item=self.entries.Get(row);
+        if(item.folder || item.incomplete || item.bytes<8 || !td.Supports(item.name) ||
+           item.bytes>td.Budget(item.name) || !PictureRoot(item.path)){return;}
+        if(self.imported.Has(item.path)){
+            let saved=self.imported.Get(item.path);
+            if(saved.stamp==item.stamp && saved.size==item.bytes && (!visible || saved.pixels.Len()>0)){
+                if(visible && self.pending<0){self.pending=row;}
+                return;
+            }
+        }
+        let key=ToString(item.stamp)+"/"+ToString(item.bytes);
+        let q=self.imports;
+        let previous=work.Find(q,item.path);
+        if(previous>=0 && q.jobs.Get(previous as int32).hash==key){
+            let state=q.jobs.Get(previous as int32).state;
+            if(state=="running" || state=="failed"){return;}
+            if(state=="done"){
+                if(!visible){return;}
+                q.Invalidate(item.path);
+            }
+        }else{q.Enqueue(item.path,key,2);}
+        let at=work.Find(q,item.path);
+        if(at==self.importRows.Len()){self.importRows.Push(row);}
+        else{self.importRows.Set(at as int32,row);}
+        if(visible && self.visibleMisses.Len()<8){self.visibleMisses.Push(at);}
+    }
     fn Thumbnail(index:int64,item:Item)->int32{
-        if(item.folder || item.incomplete || item.bytes<8 || !td.Supports(item.name) || item.bytes>td.Budget(item.name)){return -1;}
-        var i:int32=0;
-        while(i<self.thumbs.Len()){
+        if(item.folder || item.incomplete || item.bytes<8 || !PictureRoot(item.path) ||
+           !td.Supports(item.name) || item.bytes>td.Budget(item.name)){return -1;}
+        for i in 0..self.thumbs.Len(){
             let thumb=self.thumbs.Get(i);
             if(thumb.path==item.path && thumb.bytes==item.bytes && thumb.stamp==item.stamp){
-                thumb.frame=self.frame;
-                return i;
+                thumb.frame=self.frame;return i;
             }
-            i+=1;
         }
-        if(self.pending<0){self.pending=index;}
+        self.RequestImport(index as int32,true);
+        if(self.pending<0 && work.State(self.imports,item.path)!="failed"){self.pending=index;}
         return -1;
     }
-
-    fn UploadNext()->bool{
-        let index=self.pending;self.pending=-1;
-        if(index<0 || index>=self.entries.Len()){return false;}
-        let item=self.entries.Get(index as int32);
-        var slot:int32=-1;
-        var age=self.frame;
-        var i:int32=0;
-        while(i<self.thumbs.Len()){
+    fn Dispatch(){
+        let q=self.imports;
+        var budget:int32=2;
+        while(self.workers.Len()<2 && budget>0){
+            budget-=1;
+            var at:int64= -1;
+            while(self.visibleMisses.Len()>0 && at<0){
+                let candidate=self.visibleMisses.Get(0);self.visibleMisses.Remove(0);
+                if(q.Start(candidate)){at=candidate;}
+            }
+            if(at<0){at=q.Claim();}
+            if(at<0){return;}
+            let job=q.jobs.Get(at as int32);
+            let row=self.importRows.Get(at as int32);
+            if(row>=self.entries.Len() || self.entries.Get(row).path!=job.path){q.Cancel(at);continue;}
+            let item=self.entries.Get(row);
+            let reply:Channel<string> = Channel.Create(1);
+            let task=Task.Launch(DecodeThumbnail,Full(self,item.path),reply);
+            self.workers.Push(new Import{job:at,ticket:job.revision,row:row,path:item.path,
+                stamp:item.stamp,size:item.bytes,task:task,reply:reply});
+        }
+    }
+    fn Publish(row:int32,encoded:string)->bool{
+        let item=self.entries.Get(row);
+        let info=self.PictureInfo(item.path);
+        if(info.bytes!=item.bytes || info.stamp!=item.stamp){
+            if(info.bytes>=0){
+                item.bytes=info.bytes;item.stamp=info.stamp;self.changedRows.Push(row);
+            }else{item.incomplete=true;}
+            return true;
+        }
+        // Keep the fingerprint even when the CPU ring evicts the pixels.
+        // 1024 * (128 * 128 * 4 + 2) bytes max, independent of project size.
+        if(encoded!=""){
+            let pixels=Crypto.HexDecodeBytes(encoded);
+            let saved=new Preview{stamp:item.stamp,size:item.bytes,pixels:pixels};
+            if(self.previews.Len()<1024){self.previews.Push(saved);}
+            else{
+                self.previews.Get(self.previewSlot).pixels=Bytes.New(0);
+                self.previews.Set(self.previewSlot,saved);
+                self.previewSlot=(self.previewSlot+1)%1024;
+            }
+            if(self.imported.Len()>=TreeLimit() && !self.imported.Has(item.path)){self.imported.Clear();}
+            self.imported.Set(item.path,saved);
+        }
+        var slot:int32= -1;var age=self.frame;
+        for i in 0..self.thumbs.Len(){
             let thumb=self.thumbs.Get(i);
             if(thumb.path==item.path){slot=i;break;}
             if(self.thumbs.Len()>=256 && thumb.frame<age){age=thumb.frame;slot=i;}
-            i+=1;
         }
         if(slot<0 && self.thumbs.Len()>=256){return false;}
-        let decoded=self.LoadPicture(item.path,128,"RGB");
-        let thumb=new Thumb{path:item.path,stamp:item.stamp,bytes:item.bytes,tex:decoded.tex,frame:self.frame};
+        let texture=td.UploadThumbnail(self.imported.Get(item.path).pixels);
+        if(texture.width<=0){return false;}
+        let thumb=new Thumb{path:item.path,stamp:item.stamp,bytes:item.bytes,tex:texture,frame:self.frame};
         if(slot<0){self.thumbs.Push(thumb);}
         else{gui.release_texture(self.thumbs.Get(slot).tex);self.thumbs.Set(slot,thumb);}
         return true;
     }
-
+    fn UploadNext()->bool{
+        if(self.pending>=0 && self.pending<self.entries.Len()){
+            let row=self.pending as int32;
+            let item=self.entries.Get(row);
+            if(self.imported.Has(item.path)){
+                let saved=self.imported.Get(item.path);
+                if(saved.stamp==item.stamp && saved.size==item.bytes && saved.pixels.Len()>0){
+                    self.pending= -1;
+                    self.Dispatch();
+                    return self.Publish(row,"");
+                }
+            }
+        }
+        var changed=false;
+        for i in 0..self.workers.Len(){
+            let job=self.workers.Get(i);
+            if(!job.task.IsDone()){continue;}
+            let ok=job.task.Join();job.reply.Close();
+            var encoded="";
+            if(ok && job.reply.Len()>0){encoded=job.reply.Receive();}
+            self.workers.Remove(i);
+            var issue="";if(encoded==""){issue="Decode failed";}
+            if(self.imports.Finish(job.job,job.ticket,issue)){
+                if(issue!=""){changed=true;}
+                else if(job.row<self.entries.Len()){
+                    let item=self.entries.Get(job.row);
+                    if(item.path==job.path && item.bytes==job.size && item.stamp==job.stamp){
+                        changed=self.Publish(job.row,encoded);
+                    }
+                }
+            }
+            break;
+        }
+        self.Dispatch();
+        return changed;
+    }
     fn RigText(path:string)->RigText{
         let result=new RigText{text:"",missing:false};
         let dir=Up(path);
@@ -826,7 +965,7 @@ pub class View {
 
     fn Inspect(item:Item,file:ptr,bytes:int64,read:ptr)->bool{
         let suffix=item.name.ToLower();
-        if(item.path.StartsWith("assets/") && suffix.EndsWith(".png")){
+        if(item.path.StartsWith("assets/") && !ReferenceOnly(item.path) && suffix.EndsWith(".png")){
             if(!Png(file,bytes,read)){return false;}
             self.selected=item.path;
             return true;
@@ -878,7 +1017,7 @@ pub class View {
         if(ok && image){
             if(suffix.EndsWith(".png")){ok=PngHeader(blob.data,blob.size);}
             if(ok){
-                if(item.path.StartsWith("assets/") && suffix.EndsWith(".png")){self.selected=item.path;}
+                if(item.path.StartsWith("assets/") && !ReferenceOnly(item.path) && suffix.EndsWith(".png")){self.selected=item.path;}
                 else{self.inspect=item.path;self.enlarge=true;}
             }
         }else if(ok){ok=self.ShowDocument(item,Decode(blob.data,blob.size));}
@@ -1203,7 +1342,7 @@ pub class View {
     fn RebuildTree(selection:string,query:string){
         // Entries can move between indices. Drop outstanding scan and upload
         // indices but retain the path-keyed texture cache.
-        self.ResetLookup();self.scan.ReleaseScan();
+        self.ResetImports();self.ResetLookup();self.scan.ReleaseScan();
         self.scan=Scanner();self.pending=-1;self.lastPath="";
         self.columns=1;self.mode=0;self.partial=false;self.picked=false;
         self.order.Clear();self.entries.Clear();self.labels.Clear();self.keys.Clear();
@@ -2220,7 +2359,7 @@ pub class View {
     }
 
     pub fn DrawArea(v:gui.Ui,zh:bool,right:int64,y:int64,bottom:int64){
-        self.frame+=1;self.pending=-1;
+        self.frame+=1;self.pending=-1;self.visibleMisses.Clear();
         let w=right-4;
         let height=bottom-y-v.origin_y;
         if(w<180 || height<56){return;}
@@ -2326,7 +2465,7 @@ pub fn View()->View {
         repaint:false,
         single:false,preference:0,priorMode:0,watch:0,expanded:List.New(),
         inspect:"",enlarge:false,routeExternal:false,external:"",folders:false,treeCursor:0,mode:0,columns:1,linesVisible:5,
-        thumbs:List.New(),frame:0,pending:-1,listings:List.New(),
+        thumbs:List.New(),frame:0,pending:-1,imports:work.Queue(),workers:List.New(),importRows:List.New(),visibleMisses:List.New(),generation:0,changedRows:List.New(),listings:List.New(),imported:Map.New(),previews:List.New(),previewSlot:0,
         focused:false,lastPath:"",lastClick:0,lastX:0,lastY:0,
         root:"",path:"",selected:"",picked:false,entries:List.New(),labels:List.New(),tree:List.New(),scan:Scanner(),
         lookup:Scanner(),listed:-1,more:false,truncated:false,awaiting:"",terms:Query(""),keys:List.New(),order:ordering.New(),folderHits:0,matchingFiles:List.New(),
@@ -2366,7 +2505,14 @@ pub fn Allowed(name:string)->bool{
        "0123456789¹²³".IndexOf(stem.Substr(3,1))>=0){return false;}
     return true;
 }
-fn First(name:string)->bool{return name=="assets" || name=="src" || name=="Editor" || name=="docs" || name=="web";}
+// Retain real file lengths for guarded decoding and refresh checks only.
+// Reference material has no contribution to the runtime asset inventory.
+pub fn ReferenceOnly(path:string)->bool{
+    return path=="PM" || path.StartsWith("PM/") ||
+        (path.StartsWith("assets/") && (path.Contains("/_") || path.ToLower().Contains("/pm/") || path.ToLower().EndsWith("/pm")));
+}
+fn PictureRoot(path:string)->bool{return path.StartsWith("assets/") || path.StartsWith("PM/");}
+fn First(name:string)->bool{return name=="assets" || name=="src" || name=="Editor" || name=="PM" || name=="docs" || name=="web";}
 fn Manifest(name:string)->bool{
     return ide.RootDocument(name) || name=="blackengine.project.json" || name=="game.settings.json" || name=="gamepad.settings.json" ||
         name=="keyboard.settings.json" || name=="player.settings.json" || name=="wang.toml";
@@ -2513,7 +2659,7 @@ pub fn ModelPath(path:string)->bool{
         Directory(Up(path)) && Allowed(Leaf(path)) && path==Join(Up(path),Leaf(path));
 }
 fn SceneModelPath(path:string)->bool{
-    return ModelPath(path) && (path.ToLower().EndsWith(".glb") || MmdPath(path));
+    return !ReferenceOnly(path) && ModelPath(path) && (path.ToLower().EndsWith(".glb") || MmdPath(path));
 }
 // Read the directory spelling before consulting a metadata or byte snapshot.
 // Keep link names in the inventory so a rejected name can never turn into
@@ -2725,6 +2871,7 @@ fn Amount(v:gui.Ui,item:Item,right:int64,y:int64,compact:bool,bg:int64)->int64{
             else{text="—";}
         }
     }
+    if(ReferenceOnly(item.path)){text="REF";}
     let width=Math.Imin(114,Extent(v,text)+12);
     var band:int64=117;
     if(compact){band=Math.Imax(60,width+6);}

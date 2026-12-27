@@ -50,7 +50,10 @@ try{
     $orbitDigest=Get-Digest "$p3/assets/models/orbit.glb"
     Write-Utf8 "$p3/assets/items.catalog.json" ('[{"id":"orbit","file":"models/orbit.glb","sha256":"'+$orbitDigest+'"}]')
     $assetCount=13
+    Write-Utf8 "$p3/assets/_layout.png" "editor reference"
+    Write-Utf8 "$p3/assets/ui/_draft/overlay.png" "editor reference"
     $first=Invoke-Be @('asset','ensure',$p3)
+    Assert-True (![IO.File]::Exists("$p3/assets/_layout.png.meta") -and ![IO.File]::Exists("$p3/assets/ui/_draft/overlay.png.meta")) 'References received runtime sidecars'
     Assert-True ($first.format -ceq 'blackengine.asset/1' -and $first.action -ceq 'ensure') 'Wrong ensure envelope'
     Assert-True ($first.assets -eq $assetCount -and $first.created -eq $assetCount -and $first.existing -eq 0 -and $first.guids -eq $assetCount) "Wrong ensure counts: $($first|ConvertTo-Json -Compress)"
     $metas=@(Get-ChildItem -LiteralPath "$p3/assets" -Recurse -Filter *.meta -File)

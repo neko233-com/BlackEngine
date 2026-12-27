@@ -31,11 +31,19 @@ $sdk = (& xcrun --sdk iphonesimulator --show-sdk-path).Trim()
 if ($LASTEXITCODE -ne 0 -or !$sdk) { throw 'xcrun iphonesimulator SDK not found' }
 
 $sources = @(Get-ChildItem -LiteralPath $player -Filter '*.swift' | Sort-Object Name | ForEach-Object FullName)
+$projectSpec = Get-Content -LiteralPath (Join-Path $work 'project.yml') -Raw
+$conditions = @()
+if ($projectSpec -cmatch '(?m)^\s*SWIFT_ACTIVE_COMPILATION_CONDITIONS: "\$\(inherited\) ([A-Z_ ]+)"\s*$') {
+    foreach ($flag in $Matches[1].Split(' ',[StringSplitOptions]::RemoveEmptyEntries)) {
+        if ($flag -cnotin 'BE_POST','BE_PRESENTATION','BE_PARTICLES') { throw 'Unknown Player compilation condition' }
+        $conditions += @('-D',$flag)
+    }
+}
 $args = @(
     '--sdk','iphonesimulator','swiftc','-target','arm64-apple-ios16.0-simulator','-sdk',$sdk,
     '-O','-whole-module-optimization','-module-name','BlackEngine',
     '-import-objc-header',(Join-Path $player 'Bridge.h')
-) + $sources + @(
+) + $conditions + $sources + @(
     '-L',(Split-Path -Parent $embed.Simulator),'-lwang_embed',
     '-framework','UIKit','-framework','Metal','-framework','MetalKit','-framework','QuartzCore','-framework','CoreText','-framework','CoreGraphics',
     '-framework','GameController','-framework','AVFoundation','-framework','Foundation',
@@ -47,7 +55,8 @@ if ($LASTEXITCODE -ne 0) { throw 'Swift simulator compilation failed' }
 $arch=& xcrun lipo -archs (Join-Path $app 'BlackEngine')
 if($LASTEXITCODE -ne 0 -or $arch.Trim() -cne 'arm64'){throw "Expected an arm64-only iOS Simulator binary, got: $arch"}
 
-foreach ($name in 'default.bemesh','default.betex','default.beaudio','gameplay.wanglib','gameplay.pack.json','modules.json','Player.metal','game.json') {
+foreach ($name in 'default.bemesh','default.betex','default.beaudio','gameplay.wanglib','gameplay.pack.json','modules.json',
+                   'Player.metal','Post.metal','game.json','updates.json','presentation.wanglib','presentation.json') {
     $src = Join-Path $player $name
     if (Test-Path -LiteralPath $src -PathType Leaf) { Copy-Item -LiteralPath $src -Destination $app -Force }
 }
@@ -89,6 +98,7 @@ $plist = @"
   <key>LSRequiresIPhoneOS</key><true/>
   <key>MinimumOSVersion</key><string>16.0</string>
   <key>UIDeviceFamily</key><array><integer>1</integer><integer>2</integer></array>
+  <key>CADisableMinimumFrameDurationOnPhone</key><true/>
   <key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
   <key>UILaunchScreen</key><dict/>
   <key>UIRequiresFullScreen</key><true/>

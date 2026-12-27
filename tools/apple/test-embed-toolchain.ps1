@@ -19,6 +19,17 @@ try{
     if($plan.links.macosArm64.runtime -cne $plan.macosRuntime -or
         $plan.links.macosArm64.bundlePath -cne 'Contents/Frameworks/libwang_embed.dylib' -or
         $plan.links.macosArm64.loader -cne 'bundle-local only'){throw 'Wrong bundled macOS Embed runtime contract'}
+    $publisherRoot=Join-Path $work 'publisher'
+    $publisherPlan=& $tool -Action Plan -PublisherArchives -TargetRoot $publisherRoot | ConvertFrom-Json -AsHashtable
+    if($plan.publisherArchives -or !$publisherPlan.publisherArchives -or
+        $publisherPlan.targets.Count -ne 1 -or $publisherPlan.targets[0].triple -cne 'aarch64-apple-darwin' -or
+        $publisherPlan.links.Contains('iosSourceExport') -or $publisherPlan.links.Contains('iosDevice') -or
+        $publisherPlan.targetRoot -cne $publisherRoot -or (Test-Path -LiteralPath $publisherRoot)){
+        throw 'Protected publisher plan must isolate the macOS SDK from iOS'
+    }
+    $baseDefault=& $tool -Action Plan | ConvertFrom-Json -AsHashtable
+    $publisherDefault=& $tool -Action Plan -PublisherArchives | ConvertFrom-Json -AsHashtable
+    if($baseDefault.targetRoot -ceq $publisherDefault.targetRoot){throw 'Publisher SDK shares the default cache'}
     foreach($entry in 'build-sim.ps1','build-ipa.ps1'){
         $source=Get-Content -LiteralPath (Join-Path (Join-Path $root 'tools/ios') $entry) -Raw
         if(!$source.Contains("Join-Path `$PSScriptRoot 'embed-lock.ps1'") -or $source.Contains("Join-Path `$work 'embed-lock.ps1'")){
@@ -61,17 +72,33 @@ try{
         abiVersion=2;headerSha256=(Get-FileHash $abiHeader -Algorithm SHA256).Hash.ToLowerInvariant()
         macosRuntime=[ordered]@{path='aarch64-apple-darwin/release/libwang_embed.dylib';bytes=(Get-Item $runtimePath).Length
             sha256=(Get-FileHash $runtimePath -Algorithm SHA256).Hash.ToLowerInvariant()}
-        compiler=[ordered]@{path=$wang;version=$sourcePin.Version;sha256=(Get-FileHash $wang -Algorithm SHA256).Hash.ToLowerInvariant()};targets=$libRows}
+        compiler=[ordered]@{path=$wang;version=$sourcePin.CompilerVersion;sha256=(Get-FileHash $wang -Algorithm SHA256).Hash.ToLowerInvariant()};targets=$libRows}
     [IO.File]::WriteAllText((Join-Path $targetRoot 'be-embed-release.json'),($manifest|ConvertTo-Json -Depth 6 -Compress),[Text.UTF8Encoding]::new($false))
     $complete=& $tool -Action Status -TargetRoot $targetRoot | ConvertFrom-Json -AsHashtable
     if($complete.installed -ne $true -or @($complete.targets | Where-Object {!$_.present -or $_.bytes -le 0 -or !$_.sha256}).Count){
         throw "Complete status did not report all libraries: $($complete|ConvertTo-Json -Depth 6 -Compress)"
     }
+    $wrongProfile=& $tool -Action Status -PublisherArchives -TargetRoot $targetRoot | ConvertFrom-Json -AsHashtable
+    if($wrongProfile.installed -or $wrongProfile.macosRuntime.publisherArchives -or $complete.macosRuntime.publisherArchives){
+        throw 'A baseline receipt was accepted as a protected publisher SDK'
+    }
+    if(!$publisherPlan.publisherAvailable){
+        $rejected=$false
+        try{& $tool -Action Ensure -PublisherArchives | Out-Null}
+        catch{
+            if($_.Exception.Message -notlike '*Approved Wang source*lacks the macOS Embed publisher-archives feature*'){throw}
+            $rejected=$true
+        }
+        if(!$rejected -or $wrongProfile.reason -cne 'publisher-archives-unavailable'){
+            throw 'Expected a protected build to refuse the approved source without publisher-archives'
+        }
+    }
     $manifest.compiler.sha256='0'*64
     [IO.File]::WriteAllText((Join-Path $targetRoot 'be-embed-release.json'),($manifest|ConvertTo-Json -Depth 6 -Compress),[Text.UTF8Encoding]::new($false))
     $badCompiler=& $tool -Action Status -TargetRoot $targetRoot | ConvertFrom-Json -AsHashtable
     if($badCompiler.installed -ne $false -or $badCompiler.compilerValid -ne $false){throw 'Mismatched compiler hash was trusted'}
-    [ordered]@{ok=$true;targets=$triples.Count;planOffline=$true;statusOffline=$true;builds=$false}|ConvertTo-Json -Compress
+    [ordered]@{ok=$true;targets=$triples.Count;planOffline=$true;statusOffline=$true;builds=$false
+        publisherTargets=$publisherPlan.targets.Count;publisherAvailable=$publisherPlan.publisherAvailable;profileIsolated=$true}|ConvertTo-Json -Compress
 }finally{
     if(Test-Path -LiteralPath $work){Remove-Item -LiteralPath $work -Recurse -Force}
 }

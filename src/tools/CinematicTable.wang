@@ -1,0 +1,95 @@
+// Convert an authored camera table, with explicitly exported positions and look targets.
+import "../render/CinematicAssetJson.wang" as assetJson;
+import "../render/CinematicTimeline.wang" as timeline;
+@Version("1")
+
+pub class Conversion {body:string; error:string;}
+class Point {ok:bool; x:float64; y:float64; z:float64;}
+
+fn Bad(reason:string)->Conversion{return new Conversion{body:"",error:reason};}
+
+fn At(items:json,i:int32)->json{return Json.Get(items,"["+ToString(i)+"]");}
+fn Number(n:json)->bool{
+    let kind=Json.Type(n);
+    return kind=="int" || kind=="float" || kind=="uint";
+}
+fn ReadPoint(value:json)->Point{
+    let point=new Point{ok:false,x:0.0,y:0.0,z:0.0};
+    if(Json.Type(value)!="array" || Json.Len(value)!=3){return point;}
+    let x=At(value,0);let y=At(value,1);let z=At(value,2);
+    if(!Number(x) || !Number(y) || !Number(z)){return point;}
+    point.x=Json.AsF64(x);point.y=Json.AsF64(y);point.z=Json.AsF64(z);
+    point.ok=Math.Abs(point.x)<=10000000.0 && Math.Abs(point.y)<=10000000.0 && Math.Abs(point.z)<=10000000.0;
+    return point;
+}
+fn PointJson(point:Point,unreal:bool)->json{
+    let row=Json.Array();
+    if(unreal){
+        Json.Push(row,Json.FromF64(point.y/100.0));Json.Push(row,Json.FromF64(point.z/100.0));
+        Json.Push(row,Json.FromF64(-point.x/100.0));
+    }else{
+        Json.Push(row,Json.FromF64(point.x));Json.Push(row,Json.FromF64(point.y));
+        Json.Push(row,Json.FromF64(-point.z));
+    }
+    return row;
+}
+
+fn ConvertKey(key:json,unreal:bool)->string{
+    if(Json.Type(key)!="object"){return "camera key must be an object";}
+    let eye=ReadPoint(Json.Get(key,"eye"));let target=ReadPoint(Json.Get(key,"target"));
+    if(!eye.ok || !target.ok){return "eye and target must be bounded three-coordinate arrays";}
+    Json.Put(key,"eye",PointJson(eye,unreal));Json.Put(key,"target",PointJson(target,unreal));
+    if(unreal && Json.Has(key,"focus")){
+        let focus=Json.Get(key,"focus");
+        if(!Number(focus)){return "focus must be a number in source units";}
+        Json.Put(key,"focus",Json.FromF64(Json.AsF64(focus)/100.0));
+    }
+    return "";
+}
+
+pub fn Convert(text:string)->Conversion{
+    if(text.Len()>131072){return Bad("camera table exceeds 128 KiB");}
+    let bytes=text.AsBytes();
+    // Sample tables use ordinary decimal values. Bound the lexical form before
+    // decoding so overflow in untrusted scientific notation cannot trap.
+    if(!assetJson.Valid(bytes,131072,20,32768,20,false)){
+        return Bad("invalid camera table JSON or nondecimal number");
+    }
+    let input=Json.Parse(text);
+    if(Json.Type(input)!="object" || Json.Type(Json.Get(input,"format"))!="string" ||
+        Json.AsString(Json.Get(input,"format"))!="be.camera-table/1"){return Bad("expected be.camera-table/1");}
+    let origin=Json.Get(input,"source");
+    if(Json.Type(origin)!="string"){return Bad("expected source unity or unreal");}
+    let source=Json.AsString(origin);
+    if(source!="unity" && source!="unreal"){return Bad("expected source unity or unreal");}
+    let shots=Json.Get(input,"shots");
+    if(Json.Type(shots)!="array" || Json.Len(shots)>64 || Json.Len(shots)==0){return Bad("expected 1..64 shots");}
+    let convertedShots=Json.Array();
+    for i in 0..Json.Len(shots){
+        let shot=At(shots,i as int32);
+        if(Json.Type(shot)!="object"){return Bad("shot must be an object");}
+        let keys=Json.Get(shot,"keys");
+        if(Json.Type(keys)!="array" || Json.Len(keys)>256 || Json.Len(keys)==0){return Bad("expected 1..256 keys per shot");}
+        let convertedKeys=Json.Array();
+        for j in 0..Json.Len(keys){
+            let key=At(keys,j as int32);
+            let error=ConvertKey(key,source=="unreal");
+            if(error!=""){return Bad("shot "+ToString(i+1)+", key "+ToString(j+1)+": "+error);}
+            Json.Push(convertedKeys,key);
+        }
+        Json.Put(shot,"keys",convertedKeys);
+        Json.Push(convertedShots,shot);
+    }
+    let out=Json.Object();
+    Json.Put(out,"format",Json.FromString("be.cinematic/1"));
+    Json.Put(out,"shots",convertedShots);
+    let names=["name","scene","durationMs","aspect","captions","fades"];
+    for i in 0..names.Len(){
+        let field=names.Get(i);
+        if(Json.Has(input,field)){Json.Put(out,field,Json.Get(input,field));}
+    }
+    let body=Json.Stringify(out);
+    let parsed=timeline.Decode(body);
+    if(parsed.error!=""){return Bad(parsed.error);}
+    return new Conversion{body:body,error:""};
+}

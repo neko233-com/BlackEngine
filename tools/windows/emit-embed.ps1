@@ -1,11 +1,22 @@
 #requires -Version 7.7
 # Emit the platform-neutral Wang Embed boundary for the temporary Win32 host.
-param([Parameter(Mandatory)][string]$Unit,[switch]$Game,[switch]$Sprites,[switch]$CoreOnly)
+param([Parameter(Mandatory)][string]$Unit,[switch]$Game,[switch]$Sprites,[switch]$CoreOnly,
+      [System.Collections.IDictionary]$SignedCode,[switch]$ProtectedCore)
 $ErrorActionPreference='Stop'
 if ($Sprites -and !$Game) { throw 'The sprite profile requires gameplay WBC' }
+if (($SignedCode -and (!$Game -or $CoreOnly)) -or ($ProtectedCore -and !$CoreOnly)) {
+    throw 'A signed feed requires gameplay; protected ABI-only generation requires CoreOnly'
+}
+if ($SignedCode -and ($SignedCode.applicationId -cnotmatch '\A[a-z][a-z0-9]{0,31}(?:\.[a-z][a-z0-9]{0,31}){2,}\z' -or
+    $SignedCode.channel -cnotmatch '\A[a-z][a-z0-9_-]{0,31}\z' -or $SignedCode.minimumEpoch -lt 1 -or
+    $SignedCode.key -isnot [byte[]] -or $SignedCode.key.Length -ne 32 -or
+    $SignedCode.url -cnotmatch '\Ahttps://[^\x00-\x20\x7f\\?#]+\z' -or $SignedCode.url.Length -gt 2048)) {
+    throw 'Invalid protected Windows Player constants'
+}
 $source=@'
 #include "WangEmbed.h"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
@@ -18,6 +29,7 @@ $source=@'
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 class BeEmbed {
@@ -47,6 +59,17 @@ public:
             wang_embed_load_bytecode(engine,bytes,size)!=WANG_OK)
             throw std::runtime_error("Cannot load packaged WBC image");
     }
+#ifdef BE_SIGNED_CODE
+    void protect(const WangProtectedUpdateConfig& config) {
+        if (wang_embed_enable_signed_updates(engine,&config)!=WANG_OK ||
+            !wang_embed_signed_update_epoch(engine))
+            throw std::runtime_error("Cannot configure protected Wang Embed gameplay");
+    }
+    uint64_t updateEpoch() const { return wang_embed_signed_update_epoch(engine); }
+    bool offer(const std::vector<uint8_t>& wire) {
+        return !wire.empty() && wang_embed_apply_signed_update(engine,wire.data(),wire.size())==WANG_OK;
+    }
+#endif
     static WangValue integer(int64_t n) { WangValue v{}; v.kind=WANG_KIND_INT; v.i=n; return v; }
     static WangValue boolean(bool b) { WangValue v{}; v.kind=WANG_KIND_BOOL; v.i=b ? 1 : 0; return v; }
     static WangValue text(const std::string& s) { WangValue v{}; v.kind=WANG_KIND_STR; v.s=s.data(); v.s_len=s.size(); return v; }
@@ -73,13 +96,14 @@ public:
         if (value.kind==WANG_KIND_UINT) return double(value.u);
         throw std::runtime_error("Expected numeric WBC result");
     }
-    uint64_t start(const char* name) {
-        const auto value=call(name);
+    uint64_t start(const char* name,std::initializer_list<WangValue> args={}) {
+        const auto value=call(name,args);
         const auto result=wang_embed_result_handle(engine);
         if (!result || (value.kind!=WANG_KIND_OBJ && value.kind!=WANG_KIND_HANDLE))
             throw std::runtime_error("Wang WBC session handle unavailable");
         return result;
     }
+    void release(uint64_t value) noexcept { if (value) wang_embed_value_release(engine,value); }
     template<class Take> size_t numbers(const char* name,std::initializer_list<WangValue> args,size_t capacity,Take take) {
         const auto value=call(name,args);
         const auto result=wang_embed_result_handle(engine);
@@ -148,8 +172,15 @@ struct BeEmbeddedGame {
     bool hasLight=true;
     int64_t indirect=0;
     explicit BeEmbeddedGame(bool sprites) : frameField(sprites ? "info" : "poses") {}
-    void load(const uint8_t* bytes,size_t size) {
+    void load(const uint8_t* bytes,size_t size
+#ifdef BE_SIGNED_CODE
+              ,const WangProtectedUpdateConfig* trust=nullptr
+#endif
+    ) {
         embed.load(bytes,size);
+#ifdef BE_SIGNED_CODE
+        if (trust) embed.protect(*trust);
+#endif
         frameApi=embed.callInt("project_frame_api");
         if (frameApi!=1 && frameApi!=2) throw std::runtime_error("Unsupported Wang gameplay frame ABI");
         session=embed.start("project_create");
@@ -265,22 +296,108 @@ public:
     }
 };
 
+#ifdef BE_SIGNED_CODE
+// The transport owns no interpreter, session pointer or rendering state.
+// One completed offer is dropped on replacement or moved at a tick boundary.
+class BeCodeOffers {
+    std::mutex lock;
+    std::condition_variable wake;
+    std::atomic<bool> closing{false};
+    std::vector<uint8_t> pending;
+    std::thread worker;
+public:
+    bool stopped() const { return closing.load(); }
+    void stop() {
+        { std::lock_guard<std::mutex> guard(lock); closing.store(true); }
+        wake.notify_one();
+        if (worker.joinable()) worker.join();
+    }
+    ~BeCodeOffers() { stop(); }
+    template<class Fetch> void start(Fetch fetch) {
+        worker=std::thread([this,fetch]{
+            while (!stopped()) {
+                try {
+                    auto wire=fetch(*this);
+                    if (!wire.empty()) {
+                        std::lock_guard<std::mutex> guard(lock);
+                        if (!stopped()) pending.swap(wire);
+                    }
+                } catch (const std::exception&) { std::cerr << "Signed WBC offer transport failed\n"; }
+                std::unique_lock<std::mutex> guard(lock);
+                wake.wait_for(guard,std::chrono::minutes(1),[this]{return stopped();});
+            }
+        });
+    }
+    std::vector<uint8_t> take() {
+        std::vector<uint8_t> offer;
+        std::unique_lock<std::mutex> guard(lock,std::try_to_lock);
+        if (guard) offer.swap(pending);
+        return offer;
+    }
+};
+#endif
+
 class BeGameOwner {
     BeOwner lane;
     std::unique_ptr<BeEmbeddedGame> game;
+#ifdef BE_SIGNED_CODE
+    BeCodeOffers offers;
+    bool protectedGame=false;
+#endif
 public:
     float indirect=0;
     BeGameOwner(bool sprites,bool separate) : lane(separate) {
         lane.sync([&]{ game=std::make_unique<BeEmbeddedGame>(sprites); });
     }
-    ~BeGameOwner() { lane.sync([this]{ game.reset(); }); }
-    void load(const uint8_t* bytes,size_t count) { lane.sync([&]{ game->load(bytes,count); }); }
+    ~BeGameOwner() {
+#ifdef BE_SIGNED_CODE
+        offers.stop();
+#endif
+        lane.sync([this]{ game.reset(); });
+    }
+    void load(const uint8_t* bytes,size_t count
+#ifdef BE_SIGNED_CODE
+              ,const WangProtectedUpdateConfig* trust=nullptr
+#endif
+    ) {
+#ifdef BE_SIGNED_CODE
+        lane.sync([&]{ game->load(bytes,count,trust); });
+        protectedGame=trust!=nullptr;
+#else
+        lane.sync([&]{ game->load(bytes,count); });
+#endif
+    }
+#ifdef BE_SIGNED_CODE
+    template<class Fetch> void startOffers(Fetch fetch) {
+        if (!protectedGame) throw std::runtime_error("Cannot start an unprotected WBC offer channel");
+        offers.start(fetch);
+    }
+    // An explicit offer uses the same owner and applies before simulation.
+    bool signedFrame(int32_t ticks,int32_t keys,float* out,const std::vector<uint8_t>& wire) {
+        bool ok=false;
+        lane.sync([&]{
+            if (protectedGame && ticks>0 && ticks<=8 && keys>=0 && keys<=255 && out && !wire.empty()) {
+                const auto before=game->embed.updateEpoch();
+                const bool accepted=game->embed.offer(wire);
+                const auto after=game->embed.updateEpoch();
+                if (!after) throw std::runtime_error("Protected Wang Embed update custody unavailable");
+                if (accepted && after>before) std::cerr << "Signed WBC accepted epoch " << after << '\n';
+            }
+            ok=game->frame(ticks,keys,out);
+            indirect=float(game->indirect);
+        });
+        return ok;
+    }
+#endif
     bool speed(int32_t value) {
         bool ok=false;
         lane.sync([&]{ ok=game->speed(value); });
         return ok;
     }
     bool frame(int32_t ticks,int32_t keys,float* out) {
+#ifdef BE_SIGNED_CODE
+        if (protectedGame && ticks>0 && ticks<=8 && keys>=0 && keys<=255 && out) return signedFrame(ticks,keys,out,offers.take());
+#endif
         bool ok=false;
         lane.sync([&]{ ok=game->frame(ticks,keys,out); indirect=float(game->indirect); });
         return ok;
@@ -292,6 +409,7 @@ public:
     }
 };
 '@
+if ($SignedCode -or $ProtectedCore) { $source="#define BE_SIGNED_CODE 1`n"+$source }
 [IO.File]::WriteAllText($Unit,$source+[Environment]::NewLine)
 if ($CoreOnly) { return }
 Add-Content -LiteralPath $Unit -Encoding utf8NoBOM -Value @'
@@ -313,14 +431,119 @@ static int beFrameOwners() {
     return lanes;
 }
 
-template<class Runtime> static void beLoadResource(Runtime& runtime,WORD id) {
+template<class Runtime,class... Args> static void beLoadResource(Runtime& runtime,WORD id,Args&&... args) {
     auto resource=FindResourceW(nullptr,MAKEINTRESOURCEW(id),MAKEINTRESOURCEW(10));
     auto handle=resource ? LoadResource(nullptr,resource) : nullptr;
     const uint8_t* data=handle ? static_cast<const uint8_t*>(LockResource(handle)) : nullptr;
     if (!data) throw std::runtime_error("Missing packaged Wang WBC resource");
-    runtime.load(data,SizeofResource(nullptr,resource));
+    runtime.load(data,SizeofResource(nullptr,resource),std::forward<Args>(args)...);
 }
 '@
+if ($SignedCode) {
+    $url=($SignedCode.url.ToCharArray() | ForEach-Object { [int]$_ }) -join ','
+    $product=($SignedCode.applicationId.ToCharArray() | ForEach-Object { [int]$_ }) -join ','
+    $channel=($SignedCode.channel.ToCharArray() | ForEach-Object { [int]$_ }) -join ','
+    $key=$SignedCode.key -join ','
+    $epoch=([long]$SignedCode.minimumEpoch).ToString([Globalization.CultureInfo]::InvariantCulture)
+    Add-Content -LiteralPath $Unit -Encoding ascii -Value @"
+static constexpr wchar_t beSignedEndpoint[]={$url,0};
+static constexpr char beSignedApplication[]={$product,0};
+static constexpr char beSignedChannel[]={$channel,0};
+static constexpr uint8_t beSignedPublisher[]={${key}};
+static constexpr uint64_t beSignedMinimumEpoch=${epoch}ULL;
+"@
+    Add-Content -LiteralPath $Unit -Encoding utf8NoBOM -Value @'
+#include <array>
+#include <iterator>
+#include <winhttp.h>
+#include <shlobj.h>
+
+// A packaged update endpoint is HTTPS and has no credentials, query or
+// fragment. This opt-in worker transmits no cookies, login or player data.
+struct BeHttpHandle {
+    HINTERNET value;
+    explicit BeHttpHandle(HINTERNET handle) : value(handle) {}
+    BeHttpHandle(const BeHttpHandle&)=delete;
+    ~BeHttpHandle(){ if (value) WinHttpCloseHandle(value); }
+};
+
+static std::vector<uint8_t> beDownloadSignedWbc(const BeCodeOffers& owner) {
+    constexpr size_t maximum=64u*1024u*1024u+256u;
+    URL_COMPONENTS parts{};
+    parts.dwStructSize=sizeof(parts);
+    parts.dwSchemeLength=parts.dwHostNameLength=parts.dwUrlPathLength=parts.dwExtraInfoLength=
+        parts.dwUserNameLength=parts.dwPasswordLength=DWORD(-1);
+    if (!WinHttpCrackUrl(beSignedEndpoint,DWORD(std::size(beSignedEndpoint)-1),ICU_REJECT_USERPWD,&parts) ||
+        parts.nScheme!=INTERNET_SCHEME_HTTPS || !parts.dwHostNameLength || parts.dwUserNameLength ||
+        parts.dwPasswordLength || parts.dwExtraInfoLength) return {};
+    const std::wstring host(parts.lpszHostName,parts.dwHostNameLength);
+    const std::wstring path=parts.dwUrlPathLength ? std::wstring(parts.lpszUrlPath,parts.dwUrlPathLength) : L"/";
+    const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(25);
+    const auto expired=[&]{return owner.stopped() || std::chrono::steady_clock::now()>=deadline;};
+    BeHttpHandle http(WinHttpOpen(L"BlackEngine-Signed-WBC/1",WINHTTP_ACCESS_TYPE_NO_PROXY,
+        WINHTTP_NO_PROXY_NAME,WINHTTP_NO_PROXY_BYPASS,0));
+    if (!http.value || !WinHttpSetTimeouts(http.value,5000,5000,5000,5000) || expired()) return {};
+    BeHttpHandle connection(WinHttpConnect(http.value,host.c_str(),parts.nPort,0));
+    if (!connection.value || expired()) return {};
+    BeHttpHandle request(WinHttpOpenRequest(connection.value,L"GET",path.c_str(),nullptr,WINHTTP_NO_REFERER,
+        WINHTTP_DEFAULT_ACCEPT_TYPES,WINHTTP_FLAG_SECURE));
+    if (!request.value || expired()) return {};
+    DWORD disabled=WINHTTP_DISABLE_COOKIES|WINHTTP_DISABLE_AUTHENTICATION|WINHTTP_DISABLE_REDIRECTS;
+    DWORD autoLogon=WINHTTP_AUTOLOGON_SECURITY_LEVEL_HIGH, noRedirect=WINHTTP_OPTION_REDIRECT_POLICY_NEVER;
+    DWORD maxHeaders=65536;
+    if (!WinHttpSetOption(request.value,WINHTTP_OPTION_DISABLE_FEATURE,&disabled,sizeof(disabled)) ||
+        !WinHttpSetOption(request.value,WINHTTP_OPTION_AUTOLOGON_POLICY,&autoLogon,sizeof(autoLogon)) ||
+        !WinHttpSetOption(request.value,WINHTTP_OPTION_REDIRECT_POLICY,&noRedirect,sizeof(noRedirect)) ||
+        !WinHttpSetOption(request.value,WINHTTP_OPTION_MAX_RESPONSE_HEADER_SIZE,&maxHeaders,sizeof(maxHeaders)) ||
+        !WinHttpSendRequest(request.value,WINHTTP_NO_ADDITIONAL_HEADERS,0,WINHTTP_NO_REQUEST_DATA,0,0,0) ||
+        expired() || !WinHttpReceiveResponse(request.value,nullptr)) return {};
+    DWORD status=0, length=sizeof(status);
+    if (!WinHttpQueryHeaders(request.value,WINHTTP_QUERY_STATUS_CODE|WINHTTP_QUERY_FLAG_NUMBER,
+            WINHTTP_HEADER_NAME_BY_INDEX,&status,&length,WINHTTP_NO_HEADER_INDEX) || status!=200) return {};
+    std::array<uint8_t,65536> chunk{};
+    std::vector<uint8_t> wire;
+    while (!expired()) {
+        DWORD count=0;
+        if (!WinHttpReadData(request.value,chunk.data(),DWORD(chunk.size()),&count) ||
+            count>chunk.size() || count>maximum-wire.size() || expired()) return {};
+        if (!count) return wire;
+        const auto required=wire.size()+count;
+        if (required>wire.capacity()) wire.reserve((std::min)(maximum,(std::max)(required,wire.capacity()*2)));
+        wire.insert(wire.end(),chunk.begin(),chunk.begin()+count);
+    }
+    return {};
+}
+
+static std::string beSignedDirectory() {
+    const HRESULT com=CoInitializeEx(nullptr,COINIT_APARTMENTTHREADED);
+    if (FAILED(com) && com!=RPC_E_CHANGED_MODE) throw std::runtime_error("Cannot open private WBC state location");
+    struct ComLease { bool release; ~ComLease(){ if (release) CoUninitialize(); } } apartment{SUCCEEDED(com)};
+    struct Folder { PWSTR value=nullptr; ~Folder(){ CoTaskMemFree(value); } } folder;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_LocalAppData,0,nullptr,&folder.value)) || !folder.value || !*folder.value)
+        throw std::runtime_error("Windows LocalAppData unavailable for protected WBC");
+    std::wstring path(folder.value);
+    const std::wstring application = L"app-" + std::wstring(beSignedApplication,beSignedApplication+sizeof(beSignedApplication)-1);
+    const std::wstring channel = L"channel-" + std::wstring(beSignedChannel,beSignedChannel+sizeof(beSignedChannel)-1);
+    const std::wstring parts[]={L"BlackEngine",L"SignedCode",application,channel};
+    for (const auto& part:parts) {
+        path.push_back(L'\\'); path+=part;
+        if (!CreateDirectoryW(path.c_str(),nullptr) && GetLastError()!=ERROR_ALREADY_EXISTS)
+            throw std::runtime_error("Cannot create private WBC state directory");
+        const DWORD attributes=GetFileAttributesW(path.c_str());
+        if (attributes==INVALID_FILE_ATTRIBUTES || !(attributes&FILE_ATTRIBUTE_DIRECTORY) || (attributes&FILE_ATTRIBUTE_REPARSE_POINT))
+            throw std::runtime_error("Invalid private WBC state directory");
+    }
+    const int count=WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,path.data(),int(path.size()),nullptr,0,nullptr,nullptr);
+    if (!count) throw std::runtime_error("Cannot encode private WBC state directory");
+    std::string utf8(size_t(count),'\0');
+    if (WideCharToMultiByte(CP_UTF8,WC_ERR_INVALID_CHARS,path.data(),int(path.size()),utf8.data(),count,nullptr,nullptr)!=count)
+        throw std::runtime_error("Cannot encode private WBC state directory");
+    return utf8;
+}
+
+static bool beSignedOnline=true;
+'@
+}
 if ($Sprites) { Add-Content -LiteralPath $Unit -Encoding utf8NoBOM -Value '#define BE_PROJECT_SPRITES 1' }
 if ($Game) {
     Add-Content -LiteralPath $Unit -Encoding utf8NoBOM -Value @'
@@ -331,7 +554,16 @@ static void* BEGameCreate() {
 #else
     auto game=std::make_unique<BeGameOwner>(false,beFrameOwners()>1);
 #endif
+#ifdef BE_SIGNED_CODE
+    const auto directory=beSignedDirectory();
+    const WangProtectedUpdateConfig trust{sizeof(WangProtectedUpdateConfig),0,beSignedMinimumEpoch,
+         beSignedPublisher,sizeof(beSignedPublisher),beSignedApplication,sizeof(beSignedApplication)-1,
+         beSignedChannel,sizeof(beSignedChannel)-1,directory.data(),directory.size()};
+    beLoadResource(*game,313,&trust);
+    if (beSignedOnline) game->startOffers(beDownloadSignedWbc);
+#else
     beLoadResource(*game,313);
+#endif
     return game.release();
 }
 static void BEGameDestroy(void* game) { delete static_cast<BeGameOwner*>(game); }

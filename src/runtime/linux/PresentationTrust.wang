@@ -1,0 +1,98 @@
+// P-256 BEPRES admission through OpenSSL. The Player supplies a pinned SPKI
+// key. OpenSSL reads the key and converts the fixed-width ECDSA wire signature.
+import "../PresentationFeed.wang" as feed;
+@Version("1")
+
+pub class Verifier implements feed.SignatureVerifier {
+    library:string;
+    key:ptr;
+
+    pub fn Valid()->bool{return !Ptr.IsNull(self.key);}
+
+    pub fn Close(){
+        if(!Ptr.IsNull(self.key)){
+            Ptr.CallVoid(Ptr.Resolve(self.library,"EVP_PKEY_free"),self.key);
+            self.key=Ptr.Null();
+        }
+    }
+
+    fn Der(signatureBase64:string,out:ptr)->int64 {
+        let raw=Ptr.Alloc(72);
+        let encoded=Ptr.ToCstr(signatureBase64);
+        if(Ptr.IsNull(raw) || Ptr.IsNull(encoded)){Ptr.Free(encoded);Ptr.Free(raw);return 0;}
+        let lib=self.library;
+        let size=Ptr.CallI32(Ptr.Resolve(lib,"EVP_DecodeBlock"),raw,encoded,88);
+        Ptr.Free(encoded);
+        if(size!=66){Ptr.Free(raw);return 0;}
+        let bn=Ptr.Resolve(lib,"BN_bin2bn");
+        let r=Ptr.CallPtr(bn,raw,32,Ptr.Null());
+        let s=Ptr.CallPtr(bn,Ptr.Add(raw,32),32,Ptr.Null());
+        Ptr.Free(raw);
+        let signature=Ptr.CallPtr(Ptr.Resolve(lib,"ECDSA_SIG_new"));
+        var written:int64=0;
+        if(!Ptr.IsNull(r) && !Ptr.IsNull(s) && !Ptr.IsNull(signature) &&
+           Ptr.CallI32(Ptr.Resolve(lib,"ECDSA_SIG_set0"),signature,r,s)==1){
+            let slot=Ptr.Alloc(8);
+            if(!Ptr.IsNull(slot)){
+                Ptr.StorePtr(slot,out);
+                written=Ptr.CallI32(Ptr.Resolve(lib,"i2d_ECDSA_SIG"),signature,slot);
+                Ptr.Free(slot);
+            }
+        }else{
+            let free=Ptr.Resolve(lib,"BN_free");
+            if(!Ptr.IsNull(r)){Ptr.CallVoid(free,r);}
+            if(!Ptr.IsNull(s)){Ptr.CallVoid(free,s);}
+        }
+        if(!Ptr.IsNull(signature)){Ptr.CallVoid(Ptr.Resolve(lib,"ECDSA_SIG_free"),signature);}
+        return written;
+    }
+
+    fn Verify(message:string,signatureBase64:string)->bool {
+        if(!self.Valid() || signatureBase64.Len()!=88 || message.Len()<1 || message.Len()>612){return false;}
+        let der=Ptr.Alloc(72);
+        if(Ptr.IsNull(der)){return false;}
+        let length=self.Der(signatureBase64,der);
+        if(length<8 || length>72){Ptr.Free(der);return false;}
+        let lib=self.library;
+        let ctx=Ptr.CallPtr(Ptr.Resolve(lib,"EVP_MD_CTX_new"));
+        var ok=false;
+        if(!Ptr.IsNull(ctx)){
+            let sha=Ptr.CallPtr(Ptr.Resolve(lib,"EVP_sha256"));
+            if(!Ptr.IsNull(sha) && Ptr.CallI32(Ptr.Resolve(lib,"EVP_DigestVerifyInit"),ctx,Ptr.Null(),sha,Ptr.Null(),self.key)==1){
+                let input=Ptr.ToCstr(message);
+                if(!Ptr.IsNull(input)){ok=Ptr.CallI32(Ptr.Resolve(lib,"EVP_DigestVerify"),ctx,der,length,input,message.Len())==1;}
+                Ptr.Free(input);
+            }
+            Ptr.CallVoid(Ptr.Resolve(lib,"EVP_MD_CTX_free"),ctx);
+        }
+        Ptr.Free(der);
+        return ok;
+    }
+}
+
+pub fn Open(spki:bytes,library:string)->Verifier {
+    let result=new Verifier{library:library,key:Ptr.Null()};
+    if(library=="" || spki.Len()!=91 || spki[26]!=4 ||
+        Crypto.HexEncode(spki.Slice(0,26))!="3059301306072a8648ce3d020106082a8648ce3d030107034200"){return result;}
+    for name in ["d2i_PUBKEY","EVP_PKEY_free","EVP_DecodeBlock","BN_bin2bn","BN_free","ECDSA_SIG_new",
+                 "ECDSA_SIG_free","ECDSA_SIG_set0","i2d_ECDSA_SIG","EVP_MD_CTX_new","EVP_MD_CTX_free",
+                 "EVP_sha256","EVP_DigestVerifyInit","EVP_DigestVerify"]{
+        if(Ptr.IsNull(Ptr.Resolve(library,name))){return result;}
+    }
+    let data=Ptr.Alloc(96);
+    let cursor=Ptr.Alloc(8);
+    if(Ptr.IsNull(data) || Ptr.IsNull(cursor)){Ptr.Free(data);Ptr.Free(cursor);return result;}
+    for i in 0..23{
+        let at=i*4;
+        var packed:int64=spki[at] as int64;
+        if(at+1<spki.Len()){packed+=(spki[at+1] as int64)*256;}
+        if(at+2<spki.Len()){packed+=(spki[at+2] as int64)*65536;}
+        if(at+3<spki.Len()){packed+=(spki[at+3] as int64)*16777216;}
+        Ptr.StoreI32(Ptr.Add(data,at),packed);
+    }
+    Ptr.StorePtr(cursor,data);
+    result.key=Ptr.CallPtr(Ptr.Resolve(library,"d2i_PUBKEY"),Ptr.Null(),cursor,spki.Len());
+    if(Ptr.LoadPtr(cursor)!=Ptr.Add(data,spki.Len())){result.Close();}
+    Ptr.Free(cursor);Ptr.Free(data);
+    return result;
+}

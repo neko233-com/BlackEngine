@@ -25,11 +25,17 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
     private String renderer;
     final String rendererName() { return renderer; }
     private PlayerGame game;
+    private PlayerPresentation presentation;
+    private PlayerCodeFeed signedCode;
+    private android.widget.TextView subtitle;
     private PlayerBehavior behavior;
     private FramePipeline pipeline;
     private SceneFrame nextFrame, otherFrame;
     private volatile boolean destroyed;
-    private final Runnable releaseGame = () -> { if (game != null) game.close(); };
+    private final Runnable releaseGame = () -> {
+        if (presentation != null) presentation.closeRuntime();
+        if (game != null) game.close();
+    };
     // No retained ParticleBatch field descriptor: inactive APKs omit that class.
     private Object particles;
     private int particleSample = -1;
@@ -42,7 +48,7 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
     private final PlayerUpdate updates = new PlayerUpdate();
     private SurfaceView view;
     private boolean paused;
-    private int width, height, vertexCount, meshId, activeVersion, rejectedVersion;
+    private int width, height, surfaceWidth, surfaceHeight, vertexCount, meshId, activeVersion, rejectedVersion;
     private int textureId, textureVersion, rejectedTextureVersion;
     private int bundleColor = -1;
     private BundleStore.Release failedUpload;
@@ -57,6 +63,8 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
         super.onCreate(saved);
         game = PlayerConfig.GAME ? new PlayerGame(getAssets()) : null;
         if (game == null) throw new IllegalStateException("Android requires a Wang session");
+        presentation = PlayerPresentation.load(this, text -> runOnUiThread(() -> showSubtitle(text)));
+        signedCode = PlayerCodeFeed.load(this);
         behavior = new PlayerBehavior(game::behaviorStep);
         PlayerLog.start(this);
         if (getIntent().getBooleanExtra("beProbe", false)) {
@@ -82,13 +90,29 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
                 " powerSave=" + lowPower + " RHI=BE-RHI Vulkan");
         view = new SurfaceView(this);
         view.getHolder().setFormat(android.graphics.PixelFormat.RGBA_8888);
-        rhi = new Vulkan(view.getHolder(),this);
+        rhi = new Vulkan(view,this,probe != null);
         if (game != null) {
             inputs = (InputManager)getSystemService(INPUT_SERVICE);
             controls = new PlayerControls(this, game, cue -> action(cue, false), this::toggleGameplayPause);
             android.widget.FrameLayout layout = new android.widget.FrameLayout(this);
             layout.addView(view);
             layout.addView(controls);
+            if (presentation != null) {
+                subtitle = new android.widget.TextView(this);
+                subtitle.setTextColor(android.graphics.Color.WHITE);
+                subtitle.setBackgroundColor(0xc0000000);
+                subtitle.setTextSize(17);
+                subtitle.setGravity(android.view.Gravity.CENTER);
+                int margin = Math.round(12 * getResources().getDisplayMetrics().density);
+                subtitle.setPadding(margin, margin/2, margin, margin/2);
+                subtitle.setVisibility(View.GONE);
+                android.widget.FrameLayout.LayoutParams pos = new android.widget.FrameLayout.LayoutParams(
+                        -2,-2,android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL);
+                pos.setMargins(margin,margin,margin,margin);
+                layout.addView(subtitle,pos);
+                controls.addOnLayoutChangeListener((child,l,t,r,b,oldL,oldT,oldR,oldB) ->
+                        subtitle.setTranslationY(controls.subtitleTopInset()));
+            }
             setContentView(layout);
         } else {
             view.setOnClickListener(v -> action(1, true));
@@ -96,6 +120,12 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
             setContentView(view);
         }
         getWindow().addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON);
+    }
+
+    private void showSubtitle(String text) {
+        if (destroyed || subtitle == null) return;
+        subtitle.setText(text);
+        subtitle.setVisibility(text.isEmpty() ? View.GONE : View.VISIBLE);
     }
 
     private static int keyboardSlot(int key) {
@@ -270,6 +300,8 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
         PlayerLog.info(PlayerLog.Event.RESUME,0);
         audio = new PlayerAudio(PlayerConfig.DEVELOPMENT || probe != null);
         updates.start(getApplicationContext());
+        if (presentation != null) presentation.start();
+        if (signedCode != null) signedCode.start();
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
                 | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
         rhi.enqueue(() -> {
@@ -288,6 +320,8 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
     @Override protected void onDestroy() {
         PlayerLog.info(PlayerLog.Event.DESTROY,0);
         destroyed = true;
+        if (presentation != null) presentation.stop();
+        if (signedCode != null) signedCode.stop();
         rhi.shutdown();
         super.onDestroy();
     }
@@ -301,6 +335,8 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
         audio.close();
         audio = null;
         updates.stop();
+        if (presentation != null) presentation.stop();
+        if (signedCode != null) signedCode.stop();
         super.onPause();
     }
 
@@ -324,7 +360,7 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
     @Override public void openSurface(Surface surface) {
         pipeline.invalidate();
         device = Vulkan.open(surface, getAssets(), PlayerConfig.SPRITES,
-                PlayerConfig.PARTICLES, PlayerConfig.POST, probe != null);
+                PlayerConfig.PARTICLES, PlayerConfig.POST || presentation != null, probe != null);
         if (device == 0) throw new IllegalStateException("Cannot open Vulkan surface");
         renderer = Vulkan.name(device);
         failedUpload = null;
@@ -358,7 +394,8 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
         }
         if (liveMesh == null) {
             pipeline.game(() -> {
-                game.open(referenceGame);
+                game.open(referenceGame,signedCode);
+                if (presentation != null) presentation.openRuntime();
                 if (probe != null || PlayerConfig.DEVELOPMENT) {
                     PlayerBehavior.verify(game::behaviorStep);
                     Log.i(TAG, "Wang AOT behavior vectors passed");
@@ -565,8 +602,8 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
 
     @Override public void onSurfaceChanged(int w, int h) {
         pipeline.invalidate();
-        width = w;
-        height = h;
+        surfaceWidth = w;
+        surfaceHeight = h;
         last = 0;
     }
 
@@ -576,11 +613,13 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
     private final class SceneFrame extends FramePipeline.Frame {
         final float[] poses = new float[68];
         final float[] vp = PlayerConfig.PARTICLES ? new float[16] : null;
+        final float[] cinematic = presentation != null && !PlayerConfig.SPRITES ? new float[16] : null;
+        final int[] post = presentation != null ? new int[11] : null;
         final ByteBuffer instances = PlayerConfig.SPRITES ?
                 ByteBuffer.allocateDirect(1024 * 8 * Float.BYTES).order(ByteOrder.nativeOrder()) : null;
         final ByteBuffer rows = PlayerConfig.PARTICLES ?
                 ByteBuffer.allocateDirect(ParticleBatch.ROW_BYTES).order(ByteOrder.nativeOrder()) : null;
-        boolean captureOnly, pauseGame, running, buttonsChanged;
+        boolean captureOnly, pauseGame, running, buttonsChanged, cinematicCamera;
         long number, presented, elapsedNanos, gameElapsed, particleTick, particleHash, cpuNanos;
         int indirect, w, h, phase, tint, behaviorTint, lift, spriteCount, space, entries, particleCount;
         float angle, ratio, offset, fit;
@@ -641,6 +680,12 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
                         debugState = game.state();
                 }
             }
+            if (presentation != null) {
+                int rising = game.buttons & ~game.lastButtons;
+                int signals = (rising & PlayerGame.PICKUP) != 0 ? 1 : 0;
+                if ((rising & PlayerGame.RESET) != 0) signals |= 2;
+                cinematicCamera = presentation.renderTick(captureOnly ? 0 : game.ticks,signals,(int)poses[1],cinematic,post);
+            }
             if (instances == null) {
                 indirect = game.light();
                 running = behavior.active();
@@ -652,7 +697,7 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
             }
             if (PlayerConfig.PARTICLES) {
                 space = game.particleSpace;
-                if (space == 1) System.arraycopy(liveMesh,0,vp,0,16);
+                if (space == 1) System.arraycopy(cinematicCamera ? cinematic : liveMesh,0,vp,0,16);
                 entries = space == 0 ? 0 : ParticleBatch.snapshot(game.emitter, rows);
                 if (entries < 0 || entries > 4096) throw new IllegalStateException("Invalid Wang particle snapshot");
                 if (PlayerConfig.DEVELOPMENT) {
@@ -680,12 +725,19 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
                 }
             }
             if (PlayerConfig.PARTICLES)
-                particleCount = ((ParticleBatch)particles).prepare(rows,entries,space == 2,vp,w,h,poses[0]);
+                particleCount = ((ParticleBatch)particles).prepare(rows,entries,space == 2,vp,w,h,cinematicCamera ? 0 : poses[0]);
             if (timed) cpuNanos += android.os.Debug.threadCpuTimeNanos() - start;
         }
     }
 
     @Override public void onDrawFrame(long frameTimeNanos) {
+        long drawable = Vulkan.drawableSize(device,surfaceWidth,surfaceHeight);
+        if(drawable==0){last=0;return;}
+        int w=(int)(drawable>>>32), h=(int)drawable;
+        if(width!=w || height!=h){
+            pipeline.invalidate();
+            width=w; height=h; last=0;
+        }
         long cpu = android.os.Debug.threadCpuTimeNanos();
         long now = frameTimeNanos;
         if (frame == 0) started = now;
@@ -713,7 +765,8 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
         nextFrame = otherFrame;
         otherFrame = swap;
         if (!Vulkan.begin(device,width,height,meshId,textureId,ready.poses,ambient,ready.ratio,ready.angle,
-                ready.tint,ready.offset,ready.fit,ready.indirect,ready.instances,ready.spriteCount)) return;
+                ready.tint,ready.offset,ready.fit,ready.indirect,ready.instances,ready.spriteCount,
+                ready.cinematicCamera ? ready.cinematic : null)) return;
         if (game != null) controls.update(ready.poses);
         if (PlayerConfig.SPRITES && (probe != null || PlayerConfig.DEVELOPMENT) &&
                 (frame == 0 || frame == 24 || frame == 119)) {
@@ -730,7 +783,8 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
                 last = 0; // Exclude synchronous readback time from the next simulation tick.
             }
         }
-        if (PlayerConfig.POST) Vulkan.post(device);
+        if (presentation != null) Vulkan.postPresentation(device,ready.post);
+        else if (PlayerConfig.POST) Vulkan.post(device);
         if (probe != null && (frame == 0 || frame == 24)) {
             int size = Math.max(1,Math.min(256, Math.min(width, height) / 2));
             probe.clear();

@@ -14,7 +14,7 @@ PM 对照策划清单和外部测试器给出的实测结果，按用例列出�
 
 ## 一次验收
 
-在项目 `Editor/acceptance.tsv` 写入分组清单，任务 ID 必须已登记在 `Editor/production.tsv`。下例假定有一项名为 `menu` 的任务。分隔符是制表符，文件没有表头列名。第一行末列是本次被测的游戏构建版本。
+在项目 `PM/acceptance.tsv` 写入分组清单，任务 ID 必须已登记在 `PM/production.tsv`。下例假定有一项名为 `menu` 的任务。分隔符是制表符，文件没有表头列名。第一行末列是本次被测的游戏构建版本。
 
 ```text
 BEACCEPT1	build.2026.12.17
