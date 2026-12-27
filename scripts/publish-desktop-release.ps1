@@ -4,9 +4,12 @@ param(
     [Parameter(Mandatory)][ValidatePattern('^\d+\.\d+\.\d+$')][string]$Version,
     [Parameter(Mandatory)][string]$Windows,
     [Parameter(Mandatory)][string]$Mac,
+    [ValidatePattern('^[a-f0-9]{40}$')][string]$BuildCommit,
+    [ValidatePattern('^[1-9][0-9]{0,18}$')][string]$WindowsRun,
     [switch]$Publish
 )
 $ErrorActionPreference='Stop'
+if ([bool]$BuildCommit -ne [bool]$WindowsRun) {throw 'Specify BuildCommit and WindowsRun together'}
 $root=Split-Path -Parent $PSScriptRoot
 $Windows=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Windows)
 $Mac=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Mac)
@@ -72,8 +75,8 @@ try {
         return
     }
 
-    $git=(Get-Command git -CommandType Application -ErrorAction Stop).Source
-    $gh=(Get-Command gh -CommandType Application -ErrorAction Stop).Source
+    $git=(Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+    $gh=(Get-Command gh -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
     $branch=Invoke-BeProcess $git @('branch','--show-current') 30
     $readOrigin=Invoke-BeProcess $git @('remote','get-url','origin') 30
     $writeOrigin=Invoke-BeProcess $git @('remote','get-url','--push','origin') 30
@@ -86,6 +89,18 @@ try {
     $remote=Invoke-BeProcess $gh @('api',"repos/$repository/commits/main",'--jq','.sha') 60
     if ($info.visibility -cne 'public' -or $info.default_branch -cne 'main' -or $remote -cne $head) {
         throw 'The reviewed source must be present on the public main branch before publishing'
+    }
+    if ($BuildCommit) {
+        # Both hosts build a fixed revision. Never label prebuilt assets with
+        # the next main commit if another developer pushed during packaging.
+        $job=Invoke-BeProcess $gh @('api',"repos/$repository/actions/runs/$WindowsRun") 60 | ConvertFrom-Json -AsHashtable
+        if ($job.head_branch -cne 'main' -or $job.head_sha -cne $BuildCommit -or
+            $job.head_repository.full_name -cne $repository -or $job.event -cne 'workflow_dispatch' -or
+            $job.path -cne '.github/workflows/windows-desktop.yml' -or $job.conclusion -cne 'success') {
+            throw 'Expected successful native Windows packaging of the reviewed main commit'
+        }
+        $null=Invoke-BeProcess $git @('merge-base','--is-ancestor',$BuildCommit,$head) 30
+        $head=$BuildCommit
     }
     $tagCommit=Get-PublishedTagCommit
     if ($tagCommit -and $tagCommit -cne $head) { throw "Remote $tag points to another commit" }

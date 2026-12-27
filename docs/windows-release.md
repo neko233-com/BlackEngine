@@ -45,6 +45,8 @@ pwsh -NoProfile -File ./scripts/verify-desktop-release.ps1 -Version $version -Wi
 
 也可用 `scripts/publish-desktop-release.ps1 -Version $version -Windows $windowsArtifacts -Mac $macArtifacts` 检查完整的上传清单。等各平台验收通过、版本和 CHANGELOG 已提交到公开 `main` 后，加 `-Publish`。它先上传到 GitHub 草稿，逐项核对服务器返回的大小和 SHA-256，再公开发布。上传中断可用同一命令继续；若草稿中有内容不匹配的附件，先检查草稿。
 
+两台机器应从同一已审查的提交打包。制包期间若主线继续前进，可给发布脚本同时传 `-BuildCommit` 和 `-WindowsRun`。脚本仍要求本地 main 与公开远端完全一致，还会检查指定提交属于主线，核对 Windows 构建来源仓库、分支、工作流、成功状态及完整提交号，再读取该提交的版本和变更记录。标签必须指向制包时的提交。
+
 两种格式共用[桌面 Full 暂存](desktop-distribution.md)。核心工具和模板逐项选取，额外的 Windows 创作依赖按 `scripts/windows-authoring.txt` 加入，包括预览、玩家导出和编译输入。保留旧版命令入口、两套私有字体和许可证、PM 与离线页面、UI 预设、2D 着色器和资产库。源目录中的测试、工作区和未列出的模型不随包分发。桌面工具链只供创作端使用。ZIP 逐条回读，MSI 用 WiX 反编译并核对文件摘要、身份和快捷方式。
 
 ### Windows x64 创作工具
