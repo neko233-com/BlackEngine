@@ -9,6 +9,21 @@ function Get-BeWindowsEmbedPin {
     }
 }
 
+# Rust prints the static MSVC runtime as a directive. Convert only this
+# one known spelling to a library. Never forward free-form linker options.
+function ConvertTo-BeWindowsLinkLibraries([string]$Line) {
+    if (!$Line.Trim()) {throw 'Missing Windows Wang Embed link requirements'}
+    foreach ($token in ($Line.Trim() -split '\s+')) {
+        if ($token -ieq '/defaultlib:libcmt' -or $token -ieq '/defaultlib:libcmt.lib') {
+            'libcmt.lib'
+        } elseif ($token -cmatch '\A[A-Za-z0-9_]{1,80}\.lib\z') {
+            $token
+        } else {
+            throw "Unexpected Windows Wang Embed link requirement: $token"
+        }
+    }
+}
+
 function New-BeWindowsEmbedMetadata([string]$Commit,[string]$Version,[string]$CompilerHash,[string]$LibraryHash,[long]$Bytes,[string[]]$Libraries) {
     $pin=Get-BeWindowsEmbedPin
     if ($Commit -cnotmatch '\A[0-9a-f]{40}\z' -or $Version -cnotmatch '\A\d{1,9}\.\d{1,9}\.\d{1,9}\z') {throw 'Invalid Windows Embed revision'}

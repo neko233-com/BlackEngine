@@ -140,10 +140,7 @@ try {
         }
         $note=$log | Select-String -Pattern '^note: native-static-libs: (.+)$' | Select-Object -Last 1
         if (!$note -or ![IO.File]::Exists($library)) { throw 'Rust did not publish the Wang Embed library and native link requirements' }
-        $dependencies=@($note.Matches[0].Groups[1].Value.Trim() -split '\s+' | Select-Object -Unique)
-        if (@($dependencies.Where({ $_ -cnotmatch '\A[0-9A-Za-z_]+\.lib\z' })).Count) {
-            throw 'Unexpected Windows Wang Embed link requirement'
-        }
+        $dependencies=@(ConvertTo-BeWindowsLinkLibraries $note.Matches[0].Groups[1].Value | Select-Object -Unique)
         $receipt=[ordered]@{}
         foreach ($key in $request.Keys) { $receipt[$key]=$request[$key] }
         $receipt.bytes=(Get-Item -LiteralPath $library).Length

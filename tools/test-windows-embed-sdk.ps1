@@ -9,6 +9,11 @@ function Assert-SdkRejected([scriptblock]$Action){
     try {$null=& $Action} catch {return}
     throw 'Unexpected acceptance of an invalid Windows Embed SDK fixture'
 }
+$systemLibs=@(ConvertTo-BeWindowsLinkLibraries 'kernel32.lib ntdll.lib userenv.lib ws2_32.lib dbghelp.lib synchronization.lib /defaultlib:libcmt')
+if ($systemLibs.Count -ne 7 -or $systemLibs[-1] -cne 'libcmt.lib'){throw 'Expected the MSVC static CRT library'}
+foreach ($switch in '/defaultlib:other.lib','/link','/defaultlib:../libcmt','../foo.lib','@file','/out:test.exe',''){
+    Assert-SdkRejected {ConvertTo-BeWindowsLinkLibraries $switch}
+}
 . "$PSScriptRoot/../scripts/guard.ps1"
 $folder=New-BeRunCache
 try{
