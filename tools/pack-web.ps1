@@ -154,7 +154,7 @@ if ($Bundle -or $UpdateUrl -or $PublicKey) {
 
 $hostFiles = @('index.html', 'player.mjs', 'graphics.mjs', 'virtual_shadow_map_3d.mjs', 'player_vsm.wgsl', 'rt_accel.mjs', 'rt_probe.wgsl', 'temporal_gi.wgsl', 'visibility_buffer.mjs', 'visibility_buffer.wgsl', 'virtual-geometry-cull-mask.wgsl', 'live_clusters.mjs', 'webgl2.mjs', 'geometry.mjs', 'behavior.mjs', 'audio.mjs', 'updates.mjs', 'bundle.mjs', 'assetbundle.mjs', 'asset_cache.mjs', 'texture_runtime.mjs', 'scene-worker.mjs', 'player.wgsl', 'virtual-geometry.wgsl', 'virtual_geometry.mjs')
 $standard = @('bundle.json','wang_wasm.wasm','wang.pack.json')
-$common = $hostFiles + @('app-icon.png','updates.json','base.betex','base.beaudio')
+$common = $hostFiles + @('app-icon.png','updates.json','base.betex','base.beaudio','preload.json')
 $gameFiles = @('game.mjs','gameplay.mjs','gameplay.wasm')
 $moduleNames = @('modules.json','gameplay.pack.json','gameplay.wanglib')
 $known = $common + $standard + $gameFiles + @('base.bemesh','main.bemesh','sprites.wgsl','particles.mjs','post.mjs','virtual-geometry.wgsl','virtual-geometry.json','virtual-geometry.bin','virtual_shadow_map_3d.mjs','player_vsm.wgsl','rt_accel.mjs','rt_probe.wgsl','temporal_gi.wgsl','visibility_buffer.mjs','visibility_buffer.wgsl','virtual-geometry-cull-mask.wgsl', 'live_clusters.mjs')
@@ -164,6 +164,7 @@ if ($Sprites) {
     $common = @($common -ne 'player.wgsl') + 'sprites.wgsl'
 }
 $files = if ($BaseScene) { $common + 'base.bemesh' } else { $common + $standard }
+if ($BaseScene -and !$Game) { $files += 'wang_wasm.wasm' }
 if ($Game) { $files += $gameFiles }
 if ($MainScene) { $files += 'main.bemesh' }
 if (Test-Path -LiteralPath $OutDir) {
@@ -214,6 +215,16 @@ try {
                 Where-Object { $_ -notlike 'wang wasm: serve it with*' }
         } catch { throw "Web build failed: $_" }
     }
+    # Export only the loader program. Standard and game packages already
+    # contain this compiler's Web runtime. Baked scenes alone need a copy.
+    $loaderDir = Join-Path $webRun.FullName 'preload'
+    Invoke-BeProcess $wang @('build',"$root/web/AssetPreload.wang",'--target','wasm','--mode','app','-o',$loaderDir) 600 |
+        Where-Object { $_ -notlike 'wang wasm: serve it with*' }
+    Copy-Item -LiteralPath "$loaderDir/bundle.json" -Destination "$stage/preload.json"
+    if ($BaseScene -and !$Game) {
+        Copy-Item -LiteralPath "$loaderDir/wang_wasm.wasm" -Destination $stage
+    }
+    $loaderHash = (Get-FileHash -LiteralPath "$stage/preload.json" -Algorithm SHA256).Hash.ToLowerInvariant()
     foreach ($name in $hostFiles) {
         Copy-Item -LiteralPath (Join-Path $root "web/$name") -Destination $stage -Force
     }
@@ -226,6 +237,7 @@ try {
     }
     Copy-Item -LiteralPath "$IconDir/icon-192.png" -Destination "$stage/app-icon.png"
     $html = [IO.File]::ReadAllText("$stage/index.html")
+    $html = $html.Replace('<canvas ',('<canvas data-preload="{0}" ' -f $loaderHash))
     if ($vgDir) { $html = $html.Replace('<canvas ', '<canvas data-virtual-geometry ') }
     if ($Quality) { $html = $html.Replace('<canvas ', ('<canvas data-quality="' + $Quality + '" ')) }
     if ($Game) {

@@ -4,7 +4,7 @@ import {audioPlayer} from "./audio.mjs";
 import {Behavior, readBehavior, VERTEX_OFFSET} from "./behavior.mjs";
 
 import {browserGraphics} from "./graphics.mjs";
-import {createAssetLoader} from "./asset_cache.mjs";
+import {createAssetLoader, createAssetDispatcher} from "./asset_cache.mjs";
 import {createTextureRuntime} from "./texture_runtime.mjs";
 
 let canvas = document.querySelector("canvas");
@@ -75,14 +75,37 @@ async function initialScene() {
   return geometry(runtime, new Uint8Array(payload));
 }
 
-async function projectControls(audio,uniforms) {
+let gameBytes;
+async function gameBinary() {
+  if (gameBytes) return gameBytes;
   const digest = canvas.dataset.game;
-  if (digest === undefined && !sprites) return;
   if (!/^[0-9a-f]{64}$/.test(digest)) throw Error("invalid Wang game digest");
   const bytes = await download("gameplay.wasm",32*1024*1024);
   if (await sha256(bytes) !== digest) throw Error("gameplay.wasm digest mismatch");
+  return gameBytes = bytes;
+}
+
+async function projectControls(audio,uniforms) {
+  if (canvas.dataset.game === undefined && !sprites) return;
+  const bytes = await gameBinary();
+  gameBytes = undefined;
   const {createGame, controls} = await import("./game.mjs");
   return controls(await createGame(bytes,sprites),canvas,audio,uniforms.subarray(28),sprites);
+}
+
+async function startupLoader() {
+  const {preload,game} = canvas.dataset;
+  // Standalone, unpackaged scene fixtures have no Wang bundle.
+  if (preload === undefined) return {run: items => Promise.all(items.map(item => item.run())), close() {}};
+  if (!/^[0-9a-f]{64}$/.test(preload)) throw Error("invalid Wang preload digest");
+  const [payload, binary] = await Promise.all([
+    download("preload.json", 1024*1024),
+    game === undefined ? assetCache.load("wang_wasm.wasm") : gameBinary(),
+  ]);
+  if (await sha256(payload) !== preload) throw Error("preload.json digest mismatch");
+  // Reuse the verified gameplay runtime without loading gameplay into the asset VM.
+  const runtime = game === undefined ? binary : (await import("./gameplay.mjs")).splitBundle(binary).wasm;
+  return createAssetDispatcher(runtime, payload);
 }
 
 async function start() {
@@ -93,7 +116,7 @@ async function start() {
   }
   let qualityScale = qualityName === "low" ? 0.67 : qualityName === "medium" ? 0.75 : 1;
   const vsmOn = !!navigator.gpu && (qualityName === "high" || qualityName === "ultra" || canvas.dataset.vsm !== undefined);
-  const graphics = await browserGraphics(canvas,navigator.gpu,preferred);
+  const [graphics, loader] = await Promise.all([browserGraphics(canvas,navigator.gpu,preferred), startupLoader()]);
   const {device,context,format} = graphics;
   canvas = graphics.canvas;
   canvas.dataset.graphics = graphics.backend;
@@ -117,12 +140,12 @@ async function start() {
   }
   let vsm = null, vsmFrame = 0, vsmBox = null, computeGi = null, giDenoise = null;
   const useVsm = vsmOn && !gl && !sprites;
-  const [scene, code, config, baseTexture, baseAudio] = await Promise.all([
-    initialScene(),
-    gl ? null : asset(sprites ? "sprites.wgsl" : useVsm ? "player_vsm.wgsl" : "player.wgsl").then(r => r.text()),
-    asset("updates.json").then(r => r.json()).then(feed => updateConfig(canvas.dataset,feed)),
-    asset("base.betex").then(r => r.arrayBuffer()),
-    asset("base.beaudio").then(r => r.arrayBuffer()).catch(err => console.warn("Audio load failed:", err.message)),
+  const [scene, code, config, baseTexture, baseAudio] = await loader.run([
+    {priority: 2, run: initialScene},
+    {priority: 1, run: () => gl ? null : asset(sprites ? "sprites.wgsl" : useVsm ? "player_vsm.wgsl" : "player.wgsl").then(r => r.text())},
+    {priority: 3, run: () => asset("updates.json").then(r => r.json()).then(feed => updateConfig(canvas.dataset,feed))},
+    {priority: 1, run: () => asset("base.betex").then(r => r.arrayBuffer())},
+    {speculative: true, run: () => asset("base.beaudio").then(r => r.arrayBuffer()).catch(err => console.warn("Audio load failed:", err.message))},
   ]);
   const {uniforms, vertices, maxLayer, behavior} = scene;
   if (useVsm) {
@@ -137,8 +160,12 @@ async function start() {
       probes, rays: 16, boundsMin: [-2.5, -1.0, -2.5], boundsMax: [2.5, 2.5, 2.5],
       sun: dir || [0.35, 0.9, 0.25],
     });
-    const probeMod = device.createShaderModule({code: await asset("rt_probe.wgsl").then(r => r.text())});
-    const denoiseMod = device.createShaderModule({code: await asset("temporal_gi.wgsl").then(r => r.text())});
+    const [probe, denoise] = await loader.run([
+      {run: () => asset("rt_probe.wgsl").then(r => r.text())},
+      {run: () => asset("temporal_gi.wgsl").then(r => r.text())},
+    ]);
+    const probeMod = device.createShaderModule({code: probe});
+    const denoiseMod = device.createShaderModule({code: denoise});
     const rtPipeline = await device.createComputePipelineAsync({layout:"auto", compute:{module:probeMod, entryPoint:"main"}});
     const giDenoisePipeline = await device.createComputePipelineAsync({layout:"auto", compute:{module:denoiseMod, entryPoint:"main"}});
     const giCurrent = device.createBuffer({size:probes*32, usage:GPUBufferUsage.STORAGE});
@@ -224,20 +251,21 @@ async function start() {
     const vg = await import("./virtual_geometry.mjs");
     const manifest = JSON.parse(await asset("virtual-geometry.json").then(r => r.text()));
     const loadPage = async id => new Uint8Array(await asset(`page-${id}.vgp`).then(r => r.arrayBuffer()));
-    const [baked, geometryBytes, vgShader, vbShader, maskShader] = await Promise.all([
-      vg.loadBakedClusters(manifest, loadPage, {geometry: true}),
-      asset("virtual-geometry.bin").then(r => r.arrayBuffer()).then(b => new Uint8Array(b)),
-      asset("virtual-geometry.wgsl").then(r => r.text()),
-      asset("visibility_buffer.wgsl").then(r => r.text()),
-      asset("virtual-geometry-cull-mask.wgsl").then(r => r.text()),
+    const [baked, geometryBytes, vbShader, maskShader] = await loader.run([
+      {run: () => vg.loadBakedClusters(manifest, loadPage, {geometry: true, concurrency: 1})},
+      {run: () => asset("virtual-geometry.bin").then(r => r.arrayBuffer()).then(b => new Uint8Array(b))},
+      {run: () => asset("visibility_buffer.wgsl").then(r => r.text())},
+      {run: () => asset("virtual-geometry-cull-mask.wgsl").then(r => r.text())},
     ]);
     await initClusterPath(baked.clusters, vg.decodeGeometry(geometryBytes), vg.frameCamera, maskShader, vbShader);
     canvas.dataset.vgPages = String(baked.reports.length);
     canvas.dataset.vgLive = "0";
   } else if (device && !sprites && useVsm) {
     const live = await import("./live_clusters.mjs");
-    const vbShader = await asset("visibility_buffer.wgsl").then(r => r.text());
-    const maskShader = await asset("virtual-geometry-cull-mask.wgsl").then(r => r.text());
+    const [vbShader, maskShader] = await loader.run([
+      {run: () => asset("visibility_buffer.wgsl").then(r => r.text())},
+      {run: () => asset("virtual-geometry-cull-mask.wgsl").then(r => r.text())},
+    ]);
     const built = live.buildLiveClusters(vertices);
     liveClusterBuilder = live;
     const cameraFn = (c, aspect) => live.cameraFromViewProj(uniforms.subarray(0, 16), aspect);
@@ -245,6 +273,7 @@ async function start() {
     canvas.dataset.vgLive = "1";
     canvas.dataset.vgLevels = String(built.levels);
   }
+  loader.close();
   // Pair each allocation and upload with its error scopes before yielding; BE2 and
   // BE3 can arrive together, and neither may consume the other's device errors.
   async function stage(create, upload) {

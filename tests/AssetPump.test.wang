@@ -1,0 +1,186 @@
+import "../src/assets/AssetPump.wang" as pump;
+import "../src/assets/Manager.wang" as assets;
+
+@Version("1")
+
+@Test
+fn NativeClaimsAreDistinctAndPublishOutOfOrder() {
+    let p = pump.New(2, 4);
+    let far = pump.Request(p, "ground", 1, true);
+    let sky = pump.Request(p, "sky", 7, false);
+    let hud = pump.Request(p, "hud", 3, false);
+    AssertEq(pump.Request(p, "ground", 9, false), far);
+    AssertEq(assets.ManagerPendingCount(p.assets), 3);
+    pump.Begin(p, 3);
+    let a = pump.Claim(p);
+    let b = pump.Claim(p);
+    AssertEq(pump.RequestId(p, a), far);
+    AssertEq(pump.Path(p, b), "sky");
+    AssertEq(pump.Request(p, "sky", 20, false), sky);
+    AssertEq(pump.Claim(p), -1);
+    Assert(pump.Complete(p, b, 120, 100, 14));
+    Assert(!pump.Complete(p, b, 900, 900, 900));
+    let c = pump.Claim(p);
+    AssertEq(pump.RequestId(p, c), hud);
+    Assert(pump.Complete(p, c, 1, 2, 3));
+    Assert(pump.Complete(p, a, 33, 44, 55));
+    AssertEq(assets.ManagerEventCount(p.assets), 3);
+    AssertEq(assets.ManagerEvent(p.assets, 0).path, "sky");
+    AssertEq(assets.ManagerEvent(p.assets, 2).path, "ground");
+    AssertEq(assets.ManagerPendingCount(p.assets), 0);
+}
+
+@Test
+fn CooperativeOwnerYieldsOncePerTurn() {
+    let p = pump.New(0, 3);
+    let left = pump.Request(p, "left", 1, false);
+    let right = pump.Request(p, "right", 1, false);
+    pump.Begin(p, 0);
+    AssertEq(pump.Claim(p), -1);
+    pump.Begin(p, 99);
+    let t = pump.Claim(p);
+    AssertEq(pump.RequestId(p, t), left);
+    Assert(pump.Complete(p, t, 1, 2, 3));
+    AssertEq(pump.Claim(p), -1);
+    pump.Begin(p, 99);
+    let u = pump.Claim(p);
+    AssertEq(pump.RequestId(p, u), right);
+    Assert(pump.Fail(p, u, "fetch failed"));
+    AssertEq(assets.ManagerRequestError(p.assets, right), "fetch failed");
+    AssertEq(assets.ManagerEvent(p.assets, 1).kind, "failed");
+}
+
+@Test
+fn CancelDrainAndRetryIgnoreLateCallbacks() {
+    let p = pump.New(2, 3);
+    let old = pump.Request(p, "player", 3, false);
+    let queued = pump.Request(p, "rain", 1, false);
+    pump.Begin(p, 3);
+    let expired = pump.Claim(p);
+    Assert(pump.Cancel(p, queued));
+    Assert(!pump.Cancel(p, queued));
+    Assert(pump.Cancel(p, old));
+    let retry = pump.Request(p, "player", 8, false);
+    Assert(old != retry);
+    let fresh = pump.Claim(p);
+    AssertEq(pump.RequestId(p, fresh), retry);
+    Assert(pump.Complete(p, fresh, 100, 110, 120));
+    Assert(!pump.Complete(p, expired, 1, 2, 3));
+    Assert(!pump.Fail(p, fresh, "late"));
+    AssertEq(pump.Claim(p), -1);
+    AssertEq(assets.ManagerRequestState(p.assets, old), "cancelled");
+    let h = assets.ManagerRequestHandle(p.assets, retry);
+    AssertEq(assets.ManagerHash(p.assets, h), 120);
+    AssertEq(assets.ManagerGeneration(p.assets, h), 1);
+    AssertEq(assets.ManagerEventCount(p.assets), 3);
+    AssertEq(assets.ManagerPendingCount(p.assets), 0);
+}
+
+@Test
+fn CacheHitAndOverflowDoNotConsumeDispatch() {
+    let p = pump.New(1, 1);
+    let h = assets.ManagerLoad(p.assets, "cached", true, 64);
+    let pending = pump.Request(p, "other", 1, false);
+    let full = pump.Request(p, "overflow", 2, false);
+    AssertEq(assets.ManagerRequestState(p.assets, full), "failed");
+    let hit = pump.Request(p, "cached", 10, false);
+    AssertEq(assets.ManagerRequestHandle(p.assets, hit), h);
+    AssertEq(assets.ManagerRefs(p.assets, h), 2);
+    Assert(!pump.Cancel(p, hit));
+    pump.Begin(p, 3);
+    let t = pump.Claim(p);
+    AssertEq(pump.RequestId(p, t), pending);
+    Assert(pump.Complete(p, t, 64, 12, 34));
+    AssertEq(pump.Claim(p), -1);
+    AssertEq(assets.ManagerDiskReads(p.assets), 2);
+    AssertEq(assets.ManagerPendingCount(p.assets), 0);
+}
+
+@Test
+fn ReacquireAndTrimOnlyDropIdleHandles() {
+    let p = pump.New(2, 4);
+    let a = assets.ManagerLoad(p.assets, "mountain", true, 10);
+    let b = assets.ManagerLoad(p.assets, "ocean", true, 20);
+    let c = assets.ManagerLoad(p.assets, "city", true, 30);
+    AssertEq(pump.Release(p, a, 2), -1);
+    AssertEq(pump.Release(p, b, 2), -1);
+    AssertEq(pump.Release(p, a, 0), -1);
+    let again = pump.Request(p, "mountain", 7, false);
+    AssertEq(assets.ManagerRequestHandle(p.assets, again), a);
+    AssertEq(assets.ManagerRefs(p.assets, a), 1);
+    AssertEq(assets.ManagerDiskReads(p.assets), 3);
+    AssertEq(pump.Release(p, a, 2), -1);
+    AssertEq(pump.Release(p, c, 2), b);
+    Assert(!assets.ManagerIsLoaded(p.assets, b));
+    let active = pump.Request(p, "city", 1, false);
+    let second = pump.Request(p, "city", 1, false);
+    AssertEq(assets.ManagerRequestHandle(p.assets, active), c);
+    AssertEq(assets.ManagerRequestHandle(p.assets, second), c);
+    AssertEq(pump.Release(p, c, 0), -1);
+    AssertEq(pump.Trim(p, 0), a);
+    AssertEq(pump.Trim(p, 0), -1);
+    Assert(assets.ManagerIsLoaded(p.assets, c));
+    AssertEq(pump.Release(p, c, 0), c);
+    AssertEq(pump.Release(p, c, 0), -1);
+    Assert(!assets.ManagerIsLoaded(p.assets, c));
+    let reload = pump.Request(p, "city", 1, false);
+    pump.Begin(p, 1);
+    let t = pump.Claim(p);
+    Assert(pump.Complete(p, t, 30, 1, 2));
+    AssertEq(assets.ManagerRequestHandle(p.assets, reload), c);
+    AssertEq(assets.ManagerGeneration(p.assets, c), 2);
+}
+
+@Test
+fn NewGenerationWinsOverStaleWorker() {
+    let p = pump.New(1, 2);
+    let h = assets.ManagerWatch(p.assets, "map", true, 30, 10, 11);
+    let id = pump.Request(p, "map", 1, false);
+    pump.Begin(p, 2);
+    let t = pump.Claim(p);
+    AssertEq(assets.ManagerPoll(p.assets, "map", true, 35, 12, 13), 1);
+    Assert(!pump.Complete(p, t, 30, 10, 11));
+    AssertEq(assets.ManagerRequestState(p.assets, id), "cancelled");
+    AssertEq(assets.ManagerHash(p.assets, h), 13);
+    let fresh = pump.Request(p, "map", 2, false);
+    let u = pump.Claim(p);
+    Assert(pump.Complete(p, u, 35, 12, 13));
+    AssertEq(assets.ManagerRequestHandle(p.assets, fresh), h);
+    AssertEq(pump.Release(p, h, 1), -1);
+    AssertEq(assets.ManagerPoll(p.assets, "map", false, 0, 15, 0), 2);
+    let absent = pump.Request(p, "map", 1, false);
+    AssertEq(assets.ManagerRequestState(p.assets, absent), "queued");
+    AssertEq(assets.ManagerRefs(p.assets, h), 0);
+    AssertEq(pump.Trim(p, 0), -1);
+}
+
+@Test
+fn InvalidLengthFreesLaneWithoutPublishing() {
+    let p = pump.New(1, 1);
+    let id = pump.Request(p, "bad", 1, false);
+    pump.Begin(p, 2);
+    let ticket = pump.Claim(p);
+    Assert(!pump.Complete(p, ticket, -1, 0, 0));
+    AssertEq(assets.ManagerRequestState(p.assets, id), "failed");
+    AssertEq(assets.ManagerLookup(p.assets, "bad"), -1);
+    let retry = pump.Request(p, "bad", 1, false);
+    let next = pump.Claim(p);
+    Assert(pump.Complete(p, next, 0, 2, 3));
+    AssertEq(assets.ManagerRequestState(p.assets, retry), "done");
+}
+
+@Test
+fn HistoryCanBeRetiredAtIdle() {
+    let p = pump.New(1, 2);
+    let old = pump.Request(p, "old", 2, false);
+    AssertEq(pump.ClearHistory(p), false);
+    pump.Begin(p, 1);
+    let ticket = pump.Claim(p);
+    Assert(pump.Cancel(p, old));
+    AssertEq(pump.ClearHistory(p), false);
+    AssertEq(pump.Complete(p, ticket, 8, 1, 1), false);
+    Assert(pump.ClearHistory(p));
+    AssertEq(assets.ManagerRequestState(p.assets, old), "missing");
+    AssertEq(assets.ManagerEventCount(p.assets), 0);
+    Assert(pump.Request(p, "old", 2, false) > old);
+}

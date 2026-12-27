@@ -1,0 +1,90 @@
+// Small, trusted, immutable packaged files on hosts with Wang Task support.
+// Wang VM channels copy strings but cannot transfer mutable byte arrays.
+// Cap both the transport expansion and the decoding work.
+import "AssetPump.wang" as pump;
+@Version("1")
+
+fn Read(path: string, output: Channel<string>, limit: int64) {
+    let stat = Sys.FsStat(path, false);
+    if (!Json.AsBool(Json.Get(stat, "ok"))) { return; }
+    let info = Json.Get(stat, "value");
+    if (!Json.AsBool(Json.Get(info, "is_file")) || Json.AsBool(Json.Get(info, "is_symlink"))) { return; }
+    let size = Json.AsI64(Json.Get(info, "size"));
+    if (size < 0 || size > limit) { return; }
+    let result = Sys.FsReadBytes(path);
+    if (!Json.AsBool(Json.Get(result, "ok"))) { return; }
+    let encoded = Json.AsString(Json.Get(result, "value"));
+    if (encoded.Len() as int64 == size * 2) { output.Send(encoded); }
+}
+
+class Worker {
+    ticket: int64;
+    task: Task;
+    output: Channel<string>;
+}
+
+pub class Reader {
+    loader: pump.Pump;
+    active: List<Worker>;
+    limit: int64;
+    encoded: string;
+
+    fn Begin(budget: int64) {
+        pump.Begin(self.loader, budget);
+        var ticket = pump.Claim(self.loader);
+        while (ticket >= 0) {
+            let path = pump.Path(self.loader, ticket);
+            let output: Channel<string> = Channel.Create(1);
+            let task = Task.Launch(Read, path, output, self.limit);
+            self.active.Push(new Worker { ticket: ticket, task: task, output: output });
+            ticket = pump.Claim(self.loader);
+        }
+    }
+
+    fn Poll() -> int64 {
+        var i: int32 = 0;
+        while (i < self.active.Len()) {
+            let w = self.active.Get(i);
+            if (w.task.IsDone()) {
+                let id = pump.RequestId(self.loader, w.ticket);
+                let ok = w.task.Join();
+                w.output.Close();
+                self.active.Remove(i);
+                self.encoded = "";
+                if (!ok || w.output.Len() == 0) {
+                    pump.Fail(self.loader, w.ticket, "asset unreadable or above size limit");
+                    return id;
+                }
+                let encoded = w.output.Receive();
+                let length = encoded.Len() as int64;
+                if (pump.Complete(self.loader, w.ticket, length / 2, 0, 0)) {
+                    self.encoded = encoded;
+                }
+                return id;
+            }
+            i += 1;
+        }
+        return -1;
+    }
+
+    fn Take() -> bytes {
+        let data = Crypto.HexDecodeBytes(self.encoded);
+        self.encoded = "";
+        return data;
+    }
+}
+
+pub fn New(workers: int64, capacity: int64, maxBytes: int64) -> Reader {
+    Assert(workers > 0 && capacity > 0 && maxBytes > 0 && maxBytes <= 1048576);
+    return new Reader { loader: pump.New(workers, capacity), active: List.New(), limit: maxBytes, encoded: "" };
+}
+
+// Queue paths through AssetPump.Request(reader.loader, ...). The host owns
+// published data by handle and serves immediate cache hits itself.
+pub fn Begin(reader: Reader, budget: int64) { reader.Begin(budget); }
+
+// Drain active tasks even after cancellation. Returns -1 if none finished,
+// otherwise a Manager request id. Take the payload before the next poll.
+pub fn Poll(reader: Reader) -> int64 { return reader.Poll(); }
+pub fn Take(reader: Reader) -> bytes { return reader.Take(); }
+pub fn Active(reader: Reader) -> int32 { return reader.active.Len(); }

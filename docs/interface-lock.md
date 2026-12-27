@@ -2,6 +2,18 @@
 
 Frozen contract for parallel lanes. **Do not change a signature here without editing this file in the same commit.**
 
+### 通用分帧任务
+
+- [分帧调度器](frame-scheduler.md) `runtime/FrameScheduler.New(capacity)` 每个逻辑线程独立持有。Add 建立有限区间或开放任务。Begin 使用单调帧号、微秒时钟、时间预算和片段数上限。Claim 领取一个片段，Key、Offset、Count 给出业务键及工作区间。Advance 归还进度并可延迟，Done 提前结束，Cancel 取消，Pause、Resume 控制暂停，Pending 返回未结束数。
+- `game/GridSearch.New(width,height)` 提供稀疏四邻格查询。SetBlocked 更新障碍并使旧版本查询失效。Start 加入主调度器，Step 只能处理已领取的查询。State、Length、Cell 返回结果，Cancel、Release 管理查询生命周期。
+
+### 跨平台资产预加载
+
+- [资产预加载](asset-preload.md)的 `Preload.New(workers,capacity)` 创建单所有者队列。按帧或事件循环调用 `Begin`，用 `Request/Claim/Key/Finish/Cancel` 管理任务票号。零工作线程每轮最多派发一个异步操作。独立的即时模式用 `TryStart`，闲置资源用 `Keep/Take/Trim`。
+- `AssetPump.New(workers,capacity)` 将路径请求绑定至 `Manager`。Request 返回请求号，Claim 返回任务票号，Complete、Fail 按票号回收，Cancel 按请求号取消。Release、Trim 返回待释放的宿主句柄或 -1。空闲时由使用者确认 ClearHistory。
+- `FilePreloader.New(workers,capacity,maxBytes)` 供支持 Wang Task 的本地宿主读取可信小文件。Begin 发起，Poll 返回已结束的请求号或 -1，Take 消费字节，Active 给出待回收任务数。
+- Web 导出增加 `preload.json` 和 HTML `data-preload` SHA-256。`createAssetDispatcher(runtime,payload)` 返回异步 run(requests,signal?) 与 close()，一批至多 256 项且结果按原索引返回。ABI v2 持久会话逐任务确认，ABI v1 使用 Wang 批计划。
+
 ### 0.4.2 · 玩法帧与安装版 Agent
 
 - [新建项目](frame-api.md)的 `FrameApiVersion() -> int64` 返回 2。`frame(session: Session, ticks: int64, keys: int64)` 更新 3D 的 `poses` 或 2D 的 `info`，`sprites(session: Session, width: int64, height: int64)` 更新 `batch`。三者均由当前 Session 持有。`Duo.frame` 同样原位更新。无接口版本声明的项目继续使用已有的生成约定。

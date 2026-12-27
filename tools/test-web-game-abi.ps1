@@ -19,6 +19,18 @@ try {
     if ($LASTEXITCODE -ne 0 -or $verify -notmatch 'Wang project ABI OK') { throw "Game ABI verify failed: $verify" }
     $html = [IO.File]::ReadAllText("$out/index.html")
     if (!$html.Contains('data-player-position-hud')) { throw 'Position HUD was not included in the Web player' }
+    $previousStage = $env:BE_PRELOAD_STAGE
+    $previousFrames = $env:BE_FRAME_STAGE
+    try {
+        $env:BE_PRELOAD_STAGE = $out
+        $env:BE_FRAME_STAGE = Join-Path $out "frame-scheduler"
+        Invoke-BeProcess $wang @("build","$root/tests/fixtures/FrameSchedulerWeb.wang","--target","wasm","--mode","app","-o",$env:BE_FRAME_STAGE) 600 | Out-Null
+        $assetTests = @(node --test web/asset_cache.test.mjs 2>&1) -join "`n"
+        if ($LASTEXITCODE -ne 0 -or $assetTests -notmatch "pass 5") { throw "Web asset dispatch failed: $assetTests" }
+    } finally {
+        $env:BE_PRELOAD_STAGE = $previousStage
+        $env:BE_FRAME_STAGE = $previousFrames
+    }
     $nodeTests = @(node --test web/gameplay.test.mjs 2>&1) -join "`n"
     if ($LASTEXITCODE -ne 0 -or $nodeTests -notmatch 'pass 6') { throw "gameplay.mjs tests failed: $nodeTests" }
     $hudTests = @(node --test web/position-hud.test.mjs 2>&1) -join "`n"

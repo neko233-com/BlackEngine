@@ -1,0 +1,175 @@
+// Cooperative CPU slices. No dependency on an asset store, renderer, wall
+// clock or threading runtime. Each scheduler belongs to one logical owner.
+@Version("1")
+
+pub class Work {
+    id:int64;
+    key:int64;
+    priority:int64;
+    total:int64;
+    chunk:int64;
+    offset:int64;
+    ready:int64;
+    order:int64;
+    paused:bool;
+}
+
+pub class Scheduler {
+    slots:List<Work>;
+    capacity:int64;
+    serial:int64;
+    frame:int64;
+    start:int64;
+    observed:int64;
+    budget:int64;
+    remaining:int64;
+    active:int32;
+    live:int64;
+
+    fn Add(key:int64, priority:int64, total:int64, chunk:int64) -> int64 {
+        if (key < 0 || priority < 0 || priority > 3 || chunk < 1 || total == 0 || total < -1) { return -1; }
+        if (self.live >= self.capacity) { return -1; }
+        var slot:int32 = 0;
+        while (slot < self.slots.Len() && self.slots.Get(slot).id != 0) { slot += 1; }
+        if (slot == self.slots.Len()) {
+            self.slots.Push(new Work { id:0,key:0,priority:0,total:0,chunk:0,offset:0,ready:0,order:0,paused:false });
+        }
+        let job = self.slots.Get(slot);
+        self.serial += 1;
+        self.live += 1;
+        job.id = self.serial;
+        job.key = key;
+        job.priority = priority;
+        job.chunk = chunk;
+        job.total = total;
+        job.offset = 0;
+        job.paused = false;
+        job.order = self.serial;
+        job.ready = self.frame;
+        return job.id;
+    }
+
+    fn Begin(frame:int64, nowUs:int64, budgetUs:int64, maxSteps:int64) -> bool {
+        if (self.active >= 0 || frame <= self.frame || nowUs < self.observed || budgetUs < 0 || maxSteps < 0) {
+            return false;
+        }
+        self.frame = frame;
+        self.start = nowUs;
+        self.observed = nowUs;
+        self.budget = budgetUs;
+        self.remaining = maxSteps;
+        return true;
+    }
+
+    fn Claim(nowUs:int64) -> int64 {
+        if (self.active >= 0 || nowUs < self.observed || self.frame < 0) { return -1; }
+        self.observed = nowUs;
+        if (self.remaining == 0 || nowUs - self.start >= self.budget || self.live == 0) { return -1; }
+        var best:int32 = -1;
+        var score:int64 = -1;
+        var order:int64 = 0;
+        var i:int32 = 0;
+        while (i < self.slots.Len()) {
+            let w = self.slots.Get(i);
+            if (w.id > 0 && !w.paused && w.ready <= self.frame) {
+                // A continuously waiting job gains one rank every four frames.
+                let rank = w.priority + (self.frame - w.ready) / 4;
+                if (rank > score || (rank == score && w.order < order)) {
+                    best = i;
+                    score = rank;
+                    order = w.order;
+                }
+            }
+            i += 1;
+        }
+        if (best < 0) { return -1; }
+        self.active = best;
+        self.remaining -= 1;
+        return self.slots.Get(best).id;
+    }
+
+    fn Remove(i:int32) -> bool {
+        if (i < 0) { return false; }
+        self.slots.Get(i).id = 0;
+        self.live -= 1;
+        if (self.active == i) { self.active = -1; }
+        return true;
+    }
+
+    fn Advance(id:int64, used:int64, delayFrames:int64) -> bool {
+        let count = Count(self,id);
+        if (count == 0 || used < 0 || used > count || delayFrames < 0 || (used == 0 && delayFrames == 0)) {
+            return false;
+        }
+        let job = self.slots.Get(self.active);
+        job.offset += used;
+        if (job.offset == job.total) { return self.Remove(self.active); }
+        job.ready = self.frame + delayFrames;
+        self.serial += 1;
+        job.order = self.serial;
+        self.active = -1;
+        return true;
+    }
+
+    fn SetPaused(id:int64, paused:bool) -> bool {
+        let i = Index(self,id);
+        if (i < 0 || i == self.active) { return false; }
+        let w = self.slots.Get(i);
+        if (w.paused == paused) { return false; }
+        w.paused = paused;
+        if (!paused && w.ready < self.frame) { w.ready = self.frame; }
+        return true;
+    }
+}
+
+pub fn New(capacity:int64) -> Scheduler {
+    return new Scheduler { slots:List.New(),capacity:capacity,serial:0,frame:-1,start:0,
+        observed:0,budget:0,remaining:0,active:-1,live:0 };
+}
+
+fn Index(s:Scheduler, id:int64) -> int32 {
+    if (id < 1) { return -1; }
+    if (s.active >= 0 && s.slots.Get(s.active).id == id) { return s.active; }
+    var i:int32 = 0;
+    while (i < s.slots.Len()) {
+        if (s.slots.Get(i).id == id) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn Add(s:Scheduler, key:int64, priority:int64, total:int64, chunk:int64) -> int64 {
+    return s.Add(key,priority,total,chunk);
+}
+pub fn Begin(s:Scheduler, frame:int64, nowUs:int64, budgetUs:int64, maxSteps:int64) -> bool {
+    return s.Begin(frame,nowUs,budgetUs,maxSteps);
+}
+pub fn Claim(s:Scheduler, nowUs:int64) -> int64 { return s.Claim(nowUs); }
+pub fn Key(s:Scheduler, id:int64) -> int64 {
+    let i = Index(s,id);
+    if (i < 0) { return -1; }
+    return s.slots.Get(i).key;
+}
+pub fn Offset(s:Scheduler, id:int64) -> int64 {
+    let i = Index(s,id);
+    if (i < 0) { return -1; }
+    return s.slots.Get(i).offset;
+}
+pub fn Count(s:Scheduler, id:int64) -> int64 {
+    if (s.active < 0) { return 0; }
+    let w = s.slots.Get(s.active);
+    if (w.id != id) { return 0; }
+    if (w.total >= 0 && w.total - w.offset < w.chunk) { return w.total - w.offset; }
+    return w.chunk;
+}
+pub fn Advance(s:Scheduler, id:int64, used:int64, delayFrames:int64) -> bool {
+    return s.Advance(id,used,delayFrames);
+}
+pub fn Done(s:Scheduler, id:int64) -> bool {
+    if (Count(s,id) == 0) { return false; }
+    return s.Remove(s.active);
+}
+pub fn Cancel(s:Scheduler, id:int64) -> bool { return s.Remove(Index(s,id)); }
+pub fn Pause(s:Scheduler, id:int64) -> bool { return s.SetPaused(id,true); }
+pub fn Resume(s:Scheduler, id:int64) -> bool { return s.SetPaused(id,false); }
+pub fn Pending(s:Scheduler) -> int64 { return s.live; }

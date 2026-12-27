@@ -1,0 +1,168 @@
+// Four-way, uniform-cost paths. A cell is y * width + x, with y increasing
+// downward. Each grid belongs to one scheduler. The owner claims and dispatches
+// tasks, so file, animation and path queries can share the same frame budget.
+import "../runtime/FrameScheduler.wang" as frames;
+@Version("1")
+
+class Search {
+    key: int64;
+    start: int64;
+    goal: int64;
+    revision: int64;
+    state: string;
+    frontier: Queue<int64>;
+    parent: Map<int64, int64>;
+    cursor: int64;
+    reverse: List<int64>;
+
+    fn Visit(blocked: Map<int64, bool>, from: int64, cell: int64) {
+        if (!blocked.Has(cell) && !self.parent.Has(cell)) {
+            self.parent.Set(cell, from);
+            self.frontier.Enqueue(cell);
+        }
+    }
+
+    // Charge one step per expanded cell, then one per output cell. Keep
+    // goal-to-start storage so the final step never reverses a long path.
+    fn Run(width: int64, area: int64, blocked: Map<int64, bool>, count: int64) -> int64 {
+        var used: int64 = 0;
+        while (used < count) {
+            used += 1;
+            if (self.state == "tracing") {
+                self.reverse.Push(self.cursor);
+                if (self.cursor == self.start) {
+                    self.state = "found";
+                    break;
+                }
+                self.cursor = self.parent.Get(self.cursor);
+            } else {
+                let cell = self.frontier.Dequeue();
+                if (cell == self.goal) {
+                    self.state = "tracing";
+                } else {
+                    // Stable tie order: right, down, left, up.
+                    let x = cell % width;
+                    if (x + 1 < width) { self.Visit(blocked, cell, cell + 1); }
+                    if (cell + width < area) { self.Visit(blocked, cell, cell + width); }
+                    if (x > 0) { self.Visit(blocked, cell, cell - 1); }
+                    if (cell >= width) { self.Visit(blocked, cell, cell - width); }
+                    if (self.frontier.Len() == 0) {
+                        self.state = "unreachable";
+                        break;
+                    }
+                }
+            }
+        }
+        return used;
+    }
+}
+
+pub class Grid {
+    width: int64;
+    area: int64;
+    revision: int64;
+    blocked: Map<int64, bool>;
+    searches: Map<int64, Search>;
+
+    fn SetBlocked(cell: int64, blocked: bool) -> bool {
+        if (cell < 0 || cell >= self.area) { return false; }
+        if (self.blocked.Has(cell) != blocked) {
+            if (blocked) { self.blocked.Set(cell, true); }
+            else { self.blocked.Remove(cell); }
+            self.revision += 1;
+        }
+        return true;
+    }
+
+    fn Start(s: frames.Scheduler, key: int64, start: int64, goal: int64, priority: int64, chunk: int64) -> int64 {
+        if (start < 0 || start >= self.area || goal < 0 || goal >= self.area) { return -1; }
+        if (self.blocked.Has(start) || self.blocked.Has(goal)) { return -1; }
+        let id = frames.Add(s, key, priority, -1, chunk);
+        if (id < 1) { return -1; }
+        if (self.searches.Has(id)) {
+            frames.Cancel(s, id);
+            return -1;
+        }
+        let q = new Search {
+            key: key, start: start, goal: goal, revision: self.revision,
+            state: "searching", frontier: Queue.New(), parent: Map.New(),
+            cursor: goal, reverse: List.New(),
+        };
+        q.frontier.Enqueue(start);
+        q.parent.Set(start, start);
+        self.searches.Set(id, q);
+        return id;
+    }
+
+    fn Step(s: frames.Scheduler, id: int64) -> int64 {
+        let count = frames.Count(s, id);
+        if (count <= 0 || !self.searches.Has(id)) { return -1; }
+        let q = self.searches.Get(id);
+        if (frames.Key(s, id) != q.key) { return -1; }
+        if (q.revision != self.revision) {
+            q.state = "invalidated";
+            frames.Done(s, id);
+            return 0;
+        }
+        let used = q.Run(self.width, self.area, self.blocked, count);
+        if (Pending(q)) { frames.Advance(s, id, used, 0); }
+        else { frames.Done(s, id); }
+        return used;
+    }
+
+    fn Cancel(s: frames.Scheduler, id: int64) -> bool {
+        if (!self.searches.Has(id)) { return false; }
+        let q = self.searches.Get(id);
+        if (!Pending(q) || frames.Key(s, id) != q.key || !frames.Cancel(s, id)) { return false; }
+        q.state = "cancelled";
+        return true;
+    }
+
+    fn Release(id: int64) -> bool {
+        if (!self.searches.Has(id) || Pending(self.searches.Get(id))) { return false; }
+        self.searches.Remove(id);
+        return true;
+    }
+}
+
+fn Pending(q: Search) -> bool { return q.state == "searching" || q.state == "tracing"; }
+
+pub fn New(width: int64, height: int64) -> Grid {
+    // Queue and List index counts are int32. No width x height allocation.
+    Assert(width > 0 && height > 0 && width <= 2147483647 / height);
+    return new Grid { width: width, area: width * height, revision: 0,
+        blocked: Map.New(), searches: Map.New() };
+}
+
+pub fn SetBlocked(g: Grid, cell: int64, blocked: bool) -> bool { return g.SetBlocked(cell, blocked); }
+
+pub fn Start(g: Grid, s: frames.Scheduler, key: int64, start: int64, goal: int64, priority: int64, chunk: int64) -> int64 {
+    return g.Start(s, key, start, goal, priority, chunk);
+}
+
+// Only dispatch an id already claimed by the host. A foreign or unclaimed
+// task returns -1 without altering the scheduler or any other query.
+pub fn Step(g: Grid, s: frames.Scheduler, id: int64) -> int64 { return g.Step(s, id); }
+pub fn Cancel(g: Grid, s: frames.Scheduler, id: int64) -> bool { return g.Cancel(s, id); }
+pub fn Release(g: Grid, id: int64) -> bool { return g.Release(id); }
+
+pub fn State(g: Grid, id: int64) -> string {
+    if (!g.searches.Has(id)) { return "missing"; }
+    let q = g.searches.Get(id);
+    if ((q.state == "found" || q.state == "unreachable") && q.revision != g.revision) {
+        return "invalidated";
+    }
+    return q.state;
+}
+
+pub fn Length(g: Grid, id: int64) -> int64 {
+    if (State(g, id) != "found") { return 0; }
+    return g.searches.Get(id).reverse.Len() as int64;
+}
+
+pub fn Cell(g: Grid, id: int64, index: int64) -> int64 {
+    let count = Length(g, id);
+    if (index < 0 || index >= count) { return -1; }
+    let offset = count - index - 1;
+    return g.searches.Get(id).reverse.Get(offset as int32);
+}
