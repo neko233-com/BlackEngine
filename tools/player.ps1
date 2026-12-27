@@ -153,6 +153,12 @@ if ($PSBoundParameters.ContainsKey('Project')) {
     $settings = & "$PSScriptRoot/read-game-settings.ps1" -Project $Project
     $gamepadMap = & "$PSScriptRoot/gamepad-map.ps1" -Project $Project
     $padFingerprint = (& "$PSScriptRoot/gamepad-map.ps1" -Map $gamepadMap) -join ','
+    if($Target -eq 'macos'){
+        $defaultGamepad=& "$PSScriptRoot/gamepad-map.ps1"
+        if($padFingerprint -cne ((& "$PSScriptRoot/gamepad-map.ps1" -Map $defaultGamepad) -join ',')){
+            throw 'macOS Metal Player currently supports keyboard input only; restore the default gamepad bindings.'
+        }
+    }
     if (![string]::Equals($settings.title,$identity.title,[StringComparison]::Ordinal)) { throw 'Project title changed while reading settings' }
     $androidIdentity = @{Package=$identity.applicationId;Label=$identity.title;VersionCode=$identity.build;VersionName=$identity.version}
     $sprites = $meta.template -ceq 'demo2d'
@@ -214,6 +220,12 @@ if ($Graph) {
     $Scene = $plan.Selected.scene
     $Texture = $plan.Selected.texture
     $Audio = $plan.Selected['audio']
+}
+if($Target -eq 'macos'){
+    if($Texture -or $Audio){throw 'macOS Metal Player currently supports untextured scenes with no audio bank.'}
+    if($Project -and ($Scene -cne $plan.MainScene -or $plan.Selected.rgb -cne $plan.MainTint)){
+        throw 'macOS Metal Player currently supports only the project main scene and tint.'
+    }
 }
 $modelInputs = @()
 $doc = & "$PSScriptRoot/read-scene.ps1" -Scene $Scene -Dependencies ([ref]$modelInputs)
@@ -421,9 +433,13 @@ try {
             if (!$Project -or !$asset.ContainsKey('ModuleDirectory') -or !$asset.ContainsKey('BaseScene')) {
                 throw 'macOS Metal Player requires a staged project, scene and WBC module set'
             }
-            & "$PSScriptRoot/apple/pack-macos.ps1" -Entry $entry -OutDir $dest -BaseScene $asset.BaseScene `
-                -ModuleDirectory $asset.ModuleDirectory -Project $Project -Identity $identity -Width $Width -Height $Height `
-                -Game -KeyboardMap $keyboardMap
+            $macOptions=@{Entry=$entry;OutDir=$dest;BaseScene=$asset.BaseScene;ModuleDirectory=$asset.ModuleDirectory
+                Project=$Project;Identity=$identity;Width=$Width;Height=$Height;Game=$true
+                KeyboardMap=$keyboardMap;GamepadMap=$gamepadMap}
+            foreach($key in 'BaseTexture','BaseAudio','MainScene'){
+                if($asset.ContainsKey($key)){$macOptions[$key]=$asset[$key]}
+            }
+            & "$PSScriptRoot/apple/pack-macos.ps1" @macOptions
         }
         'android' {
             if (!$Project -or !$asset.ContainsKey('ModuleDirectory') -or !$asset.ContainsKey('BaseScene')) {

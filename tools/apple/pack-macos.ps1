@@ -6,11 +6,15 @@ param(
     [Parameter(Mandatory)][string]$BaseScene,
     [Parameter(Mandatory)][string]$Project,
     [Parameter(Mandatory)][string]$ModuleDirectory,
+    [string]$BaseTexture,
+    [string]$BaseAudio,
+    [string]$MainScene,
     [Parameter(Mandatory)][System.Collections.IDictionary]$Identity,
     [ValidateRange(240,8192)][int]$Width=1920,
     [ValidateRange(240,8192)][int]$Height=1080,
     [switch]$Game,
-    [int[]]$KeyboardMap
+    [int[]]$KeyboardMap,
+    [int[]]$GamepadMap
 )
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
@@ -20,11 +24,19 @@ if(!$IsMacOS -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -n
     throw 'macOS Metal Player packaging requires a native Apple Silicon arm64 host.'
 }
 if(!$Game){throw 'macOS Metal Player packaging requires a gameplay project.'}
+if($BaseTexture -or $BaseAudio -or $MainScene){
+    throw 'macOS Metal Player currently supports one untextured base scene with no audio bank or alternate startup mesh.'
+}
 . "$root/tools/player-boundary.ps1"
 . "$root/tools/wang.ps1"
 . "$PSScriptRoot/metal-host-lock.ps1"
 $wang=Get-Wang
 $compilerHash=(Get-FileHash -LiteralPath $wang -Algorithm SHA256).Hash.ToLowerInvariant()
+$defaultGamepad=& "$root/tools/gamepad-map.ps1"
+$selectedGamepad=& "$root/tools/gamepad-map.ps1" -Map $GamepadMap
+if(($selectedGamepad -join ',') -cne ($defaultGamepad -join ',')){
+    throw 'macOS Metal Player currently supports keyboard input only; restore the default gamepad bindings.'
+}
 $appIdentity=& "$root/tools/player-identity.ps1" -Identity $Identity
 $projectRoot=(Get-Item -LiteralPath $Project -Force)
 if(!$projectRoot.PSIsContainer -or $projectRoot.LinkType){throw 'Expected an unlinked macOS gameplay project directory'}
@@ -92,6 +104,12 @@ try{
     $resources=[IO.Directory]::CreateDirectory((Join-Path $contents 'Resources')).FullName
     $frameworks=[IO.Directory]::CreateDirectory((Join-Path $contents 'Frameworks')).FullName
     $buildOut=Join-Path $temp 'native-build'
+    $configPath=Join-Path $entryFile.Directory.FullName 'MacPlayerConfig.wang'
+    if([IO.File]::Exists($configPath)){throw 'Staged macOS Player config already exists.'}
+    $configSource='@Version("1")'+[Environment]::NewLine+
+        'pub let width: int64 = '+$Width+';'+[Environment]::NewLine+
+        'pub let height: int64 = '+$Height+';'+[Environment]::NewLine
+    [IO.File]::WriteAllText($configPath,$configSource,[Text.UTF8Encoding]::new($false))
     $built=Invoke-BeBuildBin -Wang $wang -Root $stageRoot -Entry $entryFile.FullName -OutDir $buildOut `
         -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 900 -SlotWaitSeconds 30 -RequireOwnership
     if((Get-FileHash -LiteralPath $wang -Algorithm SHA256).Hash.ToLowerInvariant() -cne $compilerHash){
