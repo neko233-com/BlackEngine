@@ -11,7 +11,7 @@ final class OverlayRenderer {
     private let gpu: MTLDevice
     private let pipeline: MTLRenderPipelineState
     private let depthState: MTLDepthStencilState
-    private let texture: MTLTexture
+    private let textures: [MTLTexture]
     let designWidth: Int
     let designHeight: Int
 
@@ -44,19 +44,22 @@ final class OverlayRenderer {
         ["磁力核心", "拾取范围+46", "MAGNET CORE", "PICKUP RANGE +46"]
     ]
 
-    init(gpu: MTLDevice, library: MTLLibrary, colorFormat: MTLPixelFormat, depthFormat: MTLPixelFormat) throws {
+    init(gpu: MTLDevice, library: MTLLibrary, colorFormat: MTLPixelFormat, depthFormat: MTLPixelFormat,
+         slots: Int) throws {
         self.gpu = gpu
         let size = Self.loadDesignSize()
         designWidth = size.0
         designHeight = size.1
-        guard let texture = gpu.makeTexture(descriptor: {
-            let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm,
-                                                                 width: size.0, height: size.1, mipmapped: false)
-            desc.storageMode = .shared
-            desc.usage = .shaderRead
-            return desc
-        }()) else { throw PlayerError.metal }
-        self.texture = texture
+        // The CPU canvas can be reused after replace(). Each submitted
+        // command needs its own immutable texture until GPU completion.
+        let surface = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm,
+                                                               width: size.0, height: size.1, mipmapped: false)
+        surface.storageMode = .shared
+        surface.usage = .shaderRead
+        textures = try (0..<slots).map { _ in
+            guard let texture = gpu.makeTexture(descriptor: surface) else { throw PlayerError.metal }
+            return texture
+        }
 
         let byteCount = size.0 * size.1 * 4
         let buffer = UnsafeMutableRawPointer.allocate(byteCount: byteCount, alignment: 16)
@@ -402,7 +405,7 @@ final class OverlayRenderer {
     }
 
     /// Queries gameplay.texts, rasterizes the batch and encodes the overlay quad.
-    func encode(gameHandle: UnsafeMutableRawPointer, encoder: MTLRenderCommandEncoder) {
+    func encode(gameHandle: UnsafeMutableRawPointer, encoder: MTLRenderCommandEncoder, slot: Int) {
         let count = commands.withUnsafeMutableBufferPointer { buf -> Int32 in
             guard let base = buf.baseAddress else { return -1 }
             return BEGameTexts(gameHandle, Int32(designWidth), Int32(designHeight), base, Int32(buf.count))
@@ -410,6 +413,7 @@ final class OverlayRenderer {
         guard count >= 0, count <= 1024 else { return }
         // Clear even when the batch is empty so a previous HUD cannot linger.
         paint(ctx: context, count: Int(count))
+        let texture = textures[slot]
         texture.replace(region: MTLRegionMake2D(0, 0, designWidth, designHeight), mipmapLevel: 0,
                         withBytes: pixels, bytesPerRow: designWidth * 4)
         encoder.setRenderPipelineState(pipeline)

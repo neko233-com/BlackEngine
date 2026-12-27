@@ -1,51 +1,24 @@
-# 游戏逻辑、渲染和设备提交
+# 游戏逻辑、渲染与设备提交
 
-BlackEngine 把每帧工作划分为 Game、Render 和 RHI 三个阶段。逻辑产生绘制数据，渲染器读取完整数据并编码，RHI 向图形设备提交命令。后台文件和资源任务有各自的执行预算。
+`src/runtime/ExecutionPlan.wang` 在启动时根据逻辑核数、内存和宿主可提供的功耗或温度限制选择拓扑。运行过程中不迁移图形上下文，不改变模拟步长、采样、分辨率或画质。线程数是预算，不能用于推算帧率。
 
-## 已接入的宿主
+| 条件 | 拓扑 | 线程归属 |
+|---|---|---|
+| Web 或单核 | solo | 三个阶段在同一执行线程 |
+| 至少六个逻辑核、6 GiB 内存且未受限 | split | 逻辑、渲染准备、设备提交各有所有者 |
+| 其他原生设备 | paired | 逻辑独立，渲染和设备提交合并 |
 
-| 路径 | 游戏逻辑 | 渲染与提交 | 资源 |
-|---|---|---|---|
-| iOS 原生模板 `tools/ios/WangGame.swift` | 每个 Wang 实例独占一个 pthread | 主线程读取同步调用的结果并调用 Metal | 宿主按需调度 |
-| FlyPet iOS 独立 AOT 项目 | 独立常驻线程持有游戏堆 | 主线程获取 drawable，等待本帧结果后编码与提交 | 四个复用的准备线程，批量图片解码另由系统队列执行 |
-| Web Player | 同一事件循环 | 同一事件循环 | 异步加载与可选签名更新也走该事件循环 |
+`Lanes` 与 `Loaders` 使用 MiB，`Threading.Choose` 和 `Create` 使用字节。Web 加载线程预算为零。原生受限、至多双核或内存低于 3 GiB 时建议一个加载线程，高档四个，其他两个。文件读取池需要由宿主显式启动。后台工作和分帧调度见[资源预取](asset-preload.md)与[分帧任务](frame-scheduler.md)。
 
-iOS 原生模板和 FlyPet 使用不同的宿主绑定。模板在创建会话前验证嵌入库的 ABI 版本，当前要求 ABI 2。调用返回前，借用的输出指针必须保持有效。销毁时先撤销句柄，再等待已经接受的操作并回收线程。FlyPet 使用静态 Wang AOT，主线程拿到本帧结果再提交。两个路径都避免积压多帧输入，耗时很长的单步仍会延迟同帧渲染。没有独立 RHI 线程。
+`Threading.StartFrame → SubmitRender → SubmitRhi → EndFrame` 检查阶段顺序。`Actual` 和 `Physical` 报告逻辑映射，创建该状态不会启动系统线程。`Queue` 只允许同一所有者或已同步的宿主访问。线程间交接使用通道、受保护的邮箱或有界帧槽。同步交接会等待本帧工作结束，不能保证跨帧重叠。
 
-Web Player 无需创建 Worker。浏览器自身的网络、音频和图形驱动线程不受游戏调度器管理。支持 Wang 并发运行时的原生程序可以选择[小文件读取池](asset-preload.md)，文件池不会自动接管所有宿主的资源。
+## 宿主行为
 
-## 逻辑协议
+- iOS 模板由每个 Wang 会话独占一个 pthread，主线程编码 Metal 命令。该模板至少使用 paired。高档在独立 pthread 上按 FIFO 提交，资源槽保留到 GPU 完成回调，暂停和关闭前排空提交。
+- Web Player 逻辑、呈现和异步更新都使用同一事件循环，不创建 Worker。浏览器内部的网络、音频和驱动线程由浏览器管理。耗时解码仍需主动分帧。
+- 独立项目 FlyPet 通过 Wang AOT 调用相同的启动策略。Apple 设备由主线程编码，再按所选拓扑提交。Android 使用 Vulkan，Windows 使用 D3D12。原生通用模板的跨平台实现见主仓 main 分支。
 
-`src/runtime/Threading.wang` 记录宿主选择的拓扑与阶段，调用 `StartFrame → SubmitRender → SubmitRhi → EndFrame`。阶段错误可通过 `Rejected` 查询。`Queue` 使用普通 List，仅在同一所有者或宿主提供同步的边界上访问。物理线程间传递消息应使用受保护的邮箱或通道。
-
-| 模式 | 含义 |
-|---|---|
-| solo | 三个阶段共享一个线程 |
-| paired | 逻辑独立，渲染和设备提交共享线程 |
-| split | 三个阶段各占一个线程 |
-
-`Actual` 和 `Physical` 返回所选拓扑中的数量和编号。创建逻辑状态不会启动任何系统线程。核验宿主要读取运行时线程 ID、检查交接顺序并验证停止路径。下表是资源规划建议，其他平台的物理接线仍需按宿主单独验证。
-
-## 平台能力与并行预算
-
-`Threading.Create(os, arch, target, logical, memory_bytes)` 生成纯数据 `Profile`；`Threading.Detect()` 从 `Runtime.Platform/Cpu/Memory` 探测。
-
-| 平台 | 逻辑车道 | 建议拓扑 | 计算 worker | 说明 |
-|---|---|---|---|---|
-| 桌面（Windows/macOS/Linux） | Game/Render/RHI | split（≥3 核）/ paired（2 核）/ solo（1 核） | `min(192, CPU×2) - 1`，预留 1 个交互线程 | 计算任务按 worker 上限切分 |
-| Android / iOS | 同上 | paired（Render+RHI 合并） | `min(6, CPU×2) - 1`，最低 1 | 预留主/UI 线程，控制发热和核心占用 |
-| WebGL / WebGPU / wasm | 同上（协议不变） | solo（三车道共享唯一线程） | 1 | `PlanTasks/SplitChunks` 退化为串行单块 |
-
-`PlanTasks(profile, n)` 与 `SplitChunks(profile, total, min_chunk)` 输出 `workers/tasks/serial/chunk`，任何宿主都不能超过其 worker 预算；单线程/Web 宿主始终 `serial=true`、`workers=1`。测试：`tests/Threading.test.wang`。
-
-## Linux x64 实测（2026-12-19）
-
-- VM（解释器）：`wang test tests/Threading.test.wang -q` → 8 passed, 0 failed。
-- native（`--native` 测试宿主编译出的 AOT 二进制）：`wang test tests/Threading.test.wang -q --native` → 8 passed, 0 failed, 0 unsupported。
-- 独立 AOT：`wang build-bin <driver> --backend native --no-plugins` 生成 Cranelift 可执行文件后直跑，profile/plan 断言全部通过。
-- `Detect()` 在本机返回 `os=linux arch=x86_64 target=x86_64-unknown-linux-gnu logical=4 mode=split max_workers=8 compute_workers=7`，与桌面档规则一致。
-
-未验证：真实 OS 线程绑定/优先级、移动与浏览器宿主的 `Thread.AvailableParallelism` 取值、跨进程线程竞争；本层只做逻辑车道与预算计算，不启动物理线程。
+本次 FlyPet 极高档 iOS 模拟器长测 30 秒，P99 16.722 ms，最长 23.485 ms。包含短测在内的 3,681 个战斗间隔均未超过 25 ms。已通过真实线程 ID 区分游戏、编码、提交和四个场景加载线程。登录页另有一次 33.347 ms 间隔。以下为此前版本的记录。
 
 ## iOS 模板构建与复验
 

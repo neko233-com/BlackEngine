@@ -4,6 +4,8 @@ Frozen contract for parallel lanes. **Do not change a signature here without edi
 
 ### 帧执行与资源工作线程
 
+- ExecutionPlan.Lanes(cpus:int64,memoryMiB:int64,constrained:bool,web:bool) 与 Loaders 同参并返回 int64。Threading.Choose(logical:int32,memoryBytes:int64,constrained:bool,web:bool) 返回 solo、paired 或 split。Web 始终 solo，加载线程数为 0。iOS 模板 MetalSubmission 在 split 下按序提交，帧槽由 GPU 完成回调释放。
+
 - [线程归属](threading.md)由宿主提供。iOS 模板的 BEGame 调用保持同步 ABI，每个会话由一个逻辑线程执行。Web Player 由事件循环调度。逻辑 Threading.Queue 只允许所有者或已同步的宿主访问。
 - iOS 模板使用 Wang Embed ABI 2，导出同时包含 Embed/iphoneos 和 Embed/iphonesimulator 两个静态库，Embed/receipt.json 格式为 be.ios-embed/1。resolve-embed.ps1 按平台校验库和头文件。Web 的可选签名更新改为 scene-updates.mjs，保留原有缓存标识。
 - `Preload.TryStart` 的推测请求同时计入已缓存、已发出但尚未归还的推测票数。主请求仍可并行。宿主负责按设备容量设置 limit。

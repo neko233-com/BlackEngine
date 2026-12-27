@@ -12,6 +12,59 @@ enum LogicThreadProbe {
     private static let resume = DispatchSemaphore(value: 0)
     private static var pauseNext = false
 
+    static func checkSubmission() {
+        let ram: UInt64 = 6 << 30
+        precondition(RenderTopology.choose(cores: 6, memory: ram, lowPower: false, thermal: .fair) == .split)
+        precondition(RenderTopology.choose(cores: 5, memory: ram, lowPower: false, thermal: .nominal) == .paired)
+        precondition(RenderTopology.choose(cores: 6, memory: ram - 1, lowPower: false, thermal: .nominal) == .paired)
+        precondition(RenderTopology.choose(cores: 8, memory: ram, lowPower: true, thermal: .nominal) == .paired)
+        precondition(RenderTopology.choose(cores: 8, memory: ram, lowPower: false, thermal: .serious) == .paired)
+        precondition(RenderTopology.choose(cores: 8, memory: ram, lowPower: false, thermal: .critical) == .paired)
+
+        let slots = MetalFrameSlots(count: 3)
+        precondition(slots.acquire() == 0 && slots.acquire() == 1 && slots.acquire() == 2)
+        precondition(slots.acquire() == nil)
+        slots.release(1)
+        precondition(slots.acquire() == 1 && slots.acquire() == nil)
+        let paired = MetalSubmission(.paired, capacity: 1)
+        var immediate = false
+        precondition(paired.submit { immediate = Thread.isMainThread })
+        precondition(immediate)
+        paired.close()
+        precondition(!paired.submit { fatalError("Closed paired queue") })
+
+        let split = MetalSubmission(.split, capacity: 2)
+        precondition(split.topology == .split)
+        let started = DispatchSemaphore(value: 0), unblock = DispatchSemaphore(value: 0)
+        var seen = [Int]()
+        var thread: UInt64 = 0
+        let gameThread = owner
+        func record(_ frame: Int) {
+            var id: UInt64 = 0
+            precondition(pthread_threadid_np(nil, &id) == 0 && !Thread.isMainThread && id != gameThread)
+            if thread == 0 { thread = id }
+            precondition(thread == id)
+            seen.append(frame)
+        }
+        precondition(split.submit {
+            record(0)
+            started.signal()
+            precondition(unblock.wait(timeout: .now() + 5) == .success)
+        })
+        precondition(started.wait(timeout: .now() + 5) == .success)
+        precondition(split.submit { record(1) } && split.submit { record(2) })
+        precondition(!split.submit { fatalError("Over capacity") })
+        unblock.signal()
+        split.drain()
+        precondition(seen == [0, 1, 2])
+        precondition(split.submit { record(3) } && split.submit { record(4) })
+        split.close()
+        split.close()
+        precondition(!split.submit { fatalError("Closed split queue") })
+        precondition(seen == [0, 1, 2, 3, 4])
+        print("Metal paired/split topology, distinct RHI pthread, FIFO, backpressure, drain and shutdown passed")
+    }
+
     static func observe(_ event: String) {
         var id: UInt64 = 0
         precondition(pthread_main_np() == 0 && pthread_threadid_np(nil, &id) == 0)
@@ -41,6 +94,7 @@ enum LogicThreadProbe {
             return
         }
         guard let game = BEGameCreate() else { fatalError("Cannot open WBC fixture") }
+        checkSubmission()
         var pose = [Float](repeating: -1, count: 68)
         precondition(BEGameSpeed(game, 2) == 1)
         precondition(BEGameFrame(game, 3, 4, &pose) == 1 && pose[0] == 10 && pose[67] == 77)

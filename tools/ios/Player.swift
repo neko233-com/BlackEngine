@@ -71,7 +71,8 @@ final class PlayerScene: UIResponder, UIWindowSceneDelegate {
 
     func sceneDidDisconnect(_ scene: UIScene) {
         updates?.cancel()
-        renderer?.suspend()
+        renderer?.disconnect()
+        renderer = nil
     }
 
     func sceneWillResignActive(_ scene: UIScene) {
@@ -276,8 +277,9 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var activeSpeed: Int32 = 0 // 0 selects the project's compiled speed
     private var gamepad: AppleGamepad?
     private var batches: [MTLBuffer] = []
-    private var nextBatch = 0
-    private let slots = DispatchSemaphore(value: inFlightFrames)
+    private let slots = MetalFrameSlots(count: inFlightFrames)
+    private let submission: MetalSubmission
+    private var active = false
 #if BE_POST
     private let post: PostPass
 #endif
@@ -302,6 +304,8 @@ final class Renderer: NSObject, MTKViewDelegate {
         view.depthStencilPixelFormat = .depth32Float
         view.clearColor = MTLClearColorMake(21/255, 33/255, 56/255, 1)
         view.preferredFramesPerSecond = 60
+        // Presentation is ordered by the command queue, not a UI transaction.
+        view.presentsWithTransaction = false
         let desc = MTLRenderPipelineDescriptor()
         // Prefer a bundled .metallib; fall back to compiling Player.metal when
         // the offline Metal toolchain is unavailable (for example on simulator hosts).
@@ -337,13 +341,15 @@ final class Renderer: NSObject, MTKViewDelegate {
             else { throw PlayerError.metal }
         queue = q
         depth = z
+        submission = MetalSubmission(.current(), capacity: inFlightFrames)
         super.init()
+        NSLog("BlackEngine: Metal topology %@", submission.topology.rawValue)
         view.overlayTapHandler = { [weak self] point in self?.handleOverlayTap(point) ?? false }
         hd = Self.loadHD(gpu)
         if sprites {
             guard let library = library else { throw PlayerError.geometry }
             overlay = try OverlayRenderer(gpu: gpu, library: library, colorFormat: view.colorPixelFormat,
-                                          depthFormat: view.depthStencilPixelFormat)
+                                          depthFormat: view.depthStencilPixelFormat, slots: inFlightFrames)
             for _ in 0..<inFlightFrames {
                 guard let batch = gpu.makeBuffer(length: 8192 * MemoryLayout<Float>.stride, options: .storageModeShared)
                     else { throw PlayerError.metal }
@@ -563,22 +569,40 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         return ok
     }
-    func suspend() { view.isPaused = true; view.resetInput(); gamepad?.reset(); carry = 0; sound.suspend() }
+    func suspend() {
+        active = false
+        view.isPaused = true
+        submission.drain()
+        view.resetInput()
+        gamepad?.reset()
+        carry = 0
+        sound.suspend()
+    }
+    func disconnect() {
+        suspend()
+        view.delegate = nil
+        submission.close()
+    }
     func resume() {
+        active = true
         last = nil
         // A game must not consume even one tick at the compiled rate before
         // inspecting the local signed bundle. Never wait for the network.
         view.isPaused = game != nil
     }
     func finishLocalRestore() {
-        guard game != nil, !Task.isCancelled else { return }
+        guard active, game != nil, !Task.isCancelled else { return }
         last = nil
         view.isPaused = false
     }
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
 
     func draw(in view: MTKView) {
-        guard view.drawableSize.width > 0, view.drawableSize.height > 0, let drawable = view.currentDrawable,
+        guard active, view.drawableSize.width > 0, view.drawableSize.height > 0,
+              let slot = slots.acquire() else { return }
+        var submitted = false
+        defer { if !submitted { slots.release(slot) } }
+        guard let drawable = view.currentDrawable,
               let pass = view.currentRenderPassDescriptor, let command = queue.makeCommandBuffer() else { return }
 #if BE_POST
         guard post.redirect(pass, output: drawable.texture) else {
@@ -601,21 +625,12 @@ final class Renderer: NSObject, MTKViewDelegate {
             else if !paused { elapsed += Double(now - last) / 1_000_000_000 }
         }
         last = now
-        // Sprites and particles share a slot, not a buffer. A single command
-        // queue completes in submission order; never reuse live GPU memory.
-#if BE_PARTICLES
-        let usesSlot = true
-#else
-        let usesSlot = !batches.isEmpty
-#endif
-        if usesSlot && slots.wait(timeout: .now()) != .success { encoder.endEncoding(); return }
         let width = drawable.texture.width, height = drawable.texture.height
         if let game, !batches.isEmpty {
-            let batch = batches[nextBatch]
+            let batch = batches[slot]
             let count = BEGameSprites(game.handle, Int32(width), Int32(height),
                                       batch.contents().assumingMemoryBound(to: Float.self))
             guard (1...1024).contains(count) else {
-                slots.signal()
                 encoder.endEncoding()
                 view.isPaused = true
                 NSLog("BlackEngine: invalid Wang sprite batch")
@@ -632,8 +647,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             encodeScene(encoder, width: width, height: height)
         }
 #if BE_PARTICLES
-        guard let particles, particles.encode(encoder, slot: nextBatch, width: width, height: height, uniforms: uniforms) else {
-            slots.signal()
+        guard let particles, particles.encode(encoder, slot: slot, width: width, height: height, uniforms: uniforms) else {
             encoder.endEncoding()
             view.isPaused = true
             NSLog("BlackEngine: invalid Wang particle batch")
@@ -641,23 +655,21 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
 #endif
         if let overlay, let game {
-            overlay.encode(gameHandle: game.handle, encoder: encoder)
+            overlay.encode(gameHandle: game.handle, encoder: encoder, slot: slot)
         }
         encoder.endEncoding()
 #if BE_POST
         guard post.encode(command, output: drawable.texture) else {
-            if usesSlot { slots.signal() }
             view.isPaused = true
             NSLog("BlackEngine: cannot encode Metal post pass")
             return
         }
 #endif
-        if usesSlot {
-            nextBatch = (nextBatch + 1) % inFlightFrames
-            command.addCompletedHandler { [slots] _ in slots.signal() }
+        command.addCompletedHandler { [slots] completed in
+            slots.release(slot)
+            if let error = completed.error { NSLog("BlackEngine: Metal submission failed: %@", error.localizedDescription) }
         }
-        command.present(drawable)
-        command.commit()
+        submitted = submission.present(command, drawable: drawable)
     }
 
     private func syncSafeArea() {
