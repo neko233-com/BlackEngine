@@ -47,6 +47,12 @@ pwsh -NoProfile -File ./scripts/verify-desktop-release.ps1 -Version $version -Wi
 
 两种格式共用[桌面 Full 暂存](desktop-distribution.md)。核心工具和模板逐项选取，额外的 Windows 创作依赖按 `scripts/windows-authoring.txt` 加入，包括预览、玩家导出和编译输入。保留旧版命令入口、两套私有字体和许可证、PM 与离线页面、UI 预设、2D 着色器和资产库。源目录中的测试、工作区和未列出的模型不随包分发。桌面工具链只供创作端使用。ZIP 逐条回读，MSI 用 WiX 反编译并核对文件摘要、身份和快捷方式。
 
+### Windows x64 创作工具
+
+Full 包包含 Windows 平台声明和 `sdk/windows-x64/wang_embed.lib`。内置 SDK 的回执校验 Wang 编译器、ABI 2 头文件、库和系统依赖。发行工具从指定的 Wang 提交归档构建，用临时 C++ 程序进行链接和 ABI 校验。安装后构建 Windows 玩家不再需要相邻的 Wang 源码或 Rust 工具链，仍需要 Windows SDK、MSVC 和项目选用的图形工具。
+
+手动触发 GitHub 的 Windows desktop artifacts 时，传入已审核 Wang 主线的完整提交 SHA。工作流在原生 x64 Windows 上设置 `BE_WINDOWS_EMBED_COMMIT`，打包器拒绝与实际检出不匹配的提交。未设置此变量的本地打包仍校验精确版本标签。
+
 ## 使用与复验
 
 - 解压后保留完整目录。入口为 `bootstrap/windows-x64/bin/Editor.exe`，MSI 的 **BlackEngine Studio** 快捷方式无参数直接指向该文件。启动该原生程序无需安装 PowerShell、Git、Wang 或 C 编译器。旧 `studio.ps1` 仍供 PowerShell 7.7+ 用户使用。

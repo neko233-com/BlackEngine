@@ -1,23 +1,50 @@
 #requires -Version 7.7
-# Build the Wang Embed static library from the exact installed Release tag.
+# Full installations consume a verified static SDK. Source builds require the exact release tag.
 [CmdletBinding()]
-param([ValidateSet('Plan','Ensure')][string]$Action='Plan')
+param([ValidateSet('Plan','Ensure')][string]$Action='Plan',
+      [switch]$Pack,[string]$SourceCommit,[string]$PackRoot,[string]$WangExe)
 $ErrorActionPreference='Stop'
 $root=Get-Item (Join-Path $PSScriptRoot '../..')
 . "$root/tools/wang.ps1"
 $wangRoot=[IO.Path]::GetFullPath((Join-Path $root.FullName '../wang'))
-$wang=Get-Wang
+$bundle=Get-BeInstalledBundle
+if ($Pack -and ($bundle -or $Action -cne 'Ensure' -or ![IO.Path]::IsPathFullyQualified($PackRoot) -or
+    (($SourceCommit -or $env:GITHUB_ACTIONS -ceq 'true') -and $SourceCommit -cnotmatch '\A[a-f0-9]{40}\z'))) {
+    throw 'Packing needs a fixed Wang source SHA and a private stage on the Windows build host'
+}
+if (!$Pack -and ($SourceCommit -or $PackRoot)) {throw 'The release source override is only valid with -Pack'}
+$wang=Get-Wang -WangExe $WangExe
 $versionText=(& $wang --version | Out-String).Trim()
 if ($LASTEXITCODE -or $versionText -cnotmatch '\Awang (\d+\.\d+\.\d+)\z') {
     throw "Expected an exact Wang Release version, got: $versionText"
 }
 $version=$Matches[1]
+. "$root/tools/bootstrap/runtime.ps1"
+. "$PSScriptRoot/embed-sdk.ps1"
+$pin=Get-BeWindowsEmbedPin
+if ($bundle) {
+    $install=[IO.Path]::GetFullPath("$bundle/../..")
+    $sdk=Read-BeWindowsEmbedSdk $install $wang -ExpectedVersion $version
+    if ((Get-BeRuntimeHash "$root/tools/ios/WangEmbed.h") -cne $sdk.headerSha256) {throw 'Windows Embed SDK header mismatch'}
+    return $sdk
+}
 $tag="v$version"
-$tagCommit=(& git -C $wangRoot rev-parse --verify "$tag^{commit}" | Out-String).Trim()
-if ($LASTEXITCODE -or $tagCommit -cnotmatch '\A[0-9a-f]{40}\z') { throw "Missing exact Wang source tag: $tag" }
-$triple='x86_64-pc-windows-msvc'
+if ($Pack -and $SourceCommit) {
+    $tagCommit=(& git -C $wangRoot rev-parse --verify 'HEAD^{commit}' | Out-String).Trim()
+    if ($LASTEXITCODE -or $tagCommit -cne $SourceCommit) {throw 'Wang checkout differs from the reviewed package revision'}
+} else {
+    $tagCommit=(& git -C $wangRoot rev-parse --verify "$tag^{commit}" | Out-String).Trim()
+    if ($LASTEXITCODE -or $tagCommit -cnotmatch '\A[0-9a-f]{40}\z') { throw "Missing exact Wang source tag: $tag" }
+}
+$triple=$pin.target
 $compilerHash=Get-BeSha256File $wang
 $target=Join-Path $wangRoot "target/be-windows-embed/$tag-$tagCommit-$($compilerHash.Substring(0,16))"
+if ($Pack) {
+    # Never consume a cached staticlib or receipt prepared by another run.
+    $target=Join-Path $PackRoot 'embed-target'
+    Assert-BeRuntimePath $target
+    if ([IO.Path]::Exists($target)) {throw 'Expected a fresh Windows Embed stage'}
+}
 $library=Join-Path $target "$triple/release/wang_embed.lib"
 $manifest=Join-Path $target 'windows-embed.json'
 $header=Join-Path $root.FullName 'tools/ios/WangEmbed.h'
@@ -51,8 +78,10 @@ try {
     try { $locked=$mutex.WaitOne([TimeSpan]::FromMinutes(10)) }
     catch [Threading.AbandonedMutexException] { $locked=$true }
     if (!$locked) { throw 'Timed out waiting for the Windows Wang Embed cache' }
-    $ready=Get-ReadyEmbed
-    if ($ready) { return $ready }
+    if (!$Pack) {
+        $ready=Get-ReadyEmbed
+        if ($ready) { return $ready }
+    }
 
     . "$PSScriptRoot/msvc.ps1"
     $cargo=(Get-Command cargo -CommandType Application -ErrorAction Stop).Source
@@ -73,9 +102,22 @@ try {
         if ((Get-BeSha256File $releaseHeader) -cne $request.headerSha256) {
             throw "BlackEngine Wang Embed ABI header differs from Wang Release $tag"
         }
+        if ($Pack) {
+            $cargoToml=[IO.File]::ReadAllText("$source/Cargo.toml")
+            if ($request.headerSha256 -cne $pin.headerSha256 -or $cargoToml -cnotmatch ('(?m)^version\s*=\s*"'+[regex]::Escape($version)+'"\s*$')) {
+                throw 'Unapproved ABI header or compiler version differs from the reviewed Wang source'
+            }
+        }
+        $flags=@('-C','target-feature=+crt-static')
+        if ($Pack) {
+            # Avoid host-specific paths from compiler diagnostics in the SDK.
+            foreach ($base in @($source,$target,$sysroot,$env:CARGO_HOME,$env:RUSTUP_HOME,$HOME,$work)) {
+                if ($base) {$flags+="--remap-path-prefix=$base=/wang"}
+            }
+        }
         $variables=@{
             CARGO_TARGET_DIR=$target
-            CARGO_ENCODED_RUSTFLAGS=('-C'+[char]31+'target-feature=+crt-static')
+            CARGO_ENCODED_RUSTFLAGS=($flags -join [char]31)
             CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER="$vc/bin/Hostx64/x64/link.exe"
             LIB=("$vc/lib/x64","$lib/ucrt/x64","$lib/um/x64" -join ';')
             INCLUDE=("$vc/include","$include/ucrt","$include/shared","$include/um","$include/winrt" -join ';')
@@ -104,6 +146,7 @@ try {
         $receipt.bytes=(Get-Item -LiteralPath $library).Length
         $receipt.sha256=Get-BeSha256File $library
         $receipt.nativeLibraries=$dependencies
+        if ($Pack) {return [pscustomobject]$receipt}
         $temporary=Join-Path $target "$([guid]::NewGuid().ToString('N')).json"
         [IO.File]::WriteAllText($temporary,($receipt | ConvertTo-Json -Compress))
         [IO.File]::Move($temporary,$manifest,$true)

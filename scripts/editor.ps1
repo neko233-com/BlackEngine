@@ -117,6 +117,30 @@ if ($installed -and (!$Project -or $Project -ceq 'startup-check')) {
     Invoke-BeEditorProc $installed.path @($launch) $timeout $true
     return
 }
+if ($installed -and $Project -ceq 'smoke') {
+    # Use the verified, prebuilt editor. The installed tree is read-only.
+    . "$PSScriptRoot/bmp.ps1"
+    $data=Get-BeInstalledData
+    $run=New-BeRunCache
+    $prior=$env:LOCALAPPDATA
+    try {
+        $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$($run.FullName)/profile").FullName
+        $folder=Join-Path $run.FullName 'demo3d'
+        & "$root/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $folder | Out-Null
+        $capture=[IO.Directory]::CreateDirectory("$($run.FullName)/capture").FullName
+        Push-Location -LiteralPath $folder
+        try { Invoke-BeEditorProc $installed.path @('--engine',$root,'--project',$folder,'--smoke',$capture) 90 $true }
+        finally { Pop-Location }
+        $frame=Read-BeBmpInfo "$capture/scene.bmp"
+        $colors=Get-BeBmpSampleColors $frame 11
+        if ($colors -lt 12 -or $frame.Width -lt 1280 -or $frame.Height -lt 720) {throw 'Incomplete installed editor capture'}
+        if (!(Convert-BeBmpToPng "$capture/scene.bmp" "$capture/scene.png")) {throw 'Cannot convert editor capture'}
+        $target=Join-Path ([IO.Directory]::CreateDirectory("$data/shots").FullName) "editor-$([guid]::NewGuid().ToString('N')).png"
+        [IO.File]::Move("$capture/scene.png",$target)
+        "Installed Editor $($frame.Width)x$($frame.Height) sampleColors=$colors $target"
+    } finally { $env:LOCALAPPDATA=$prior; Close-BeRunCache $run }
+    return
+}
 function Copy-BeSourceEditorFonts([string]$GuiRoot,[string]$Bin) {
     # Both native POSIX backends search next to the executable first.
     $fonts=[IO.Directory]::CreateDirectory((Join-Path $Bin 'fonts'))

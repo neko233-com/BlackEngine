@@ -15,19 +15,30 @@ function Assert-WangNotice($Plan) {
 }
 foreach ($target in 'windows-x64','macos-arm64','linux-x64') {
     $plan=& $tool -Target $target | ConvertFrom-Json
+    $extensionTemplates=@('Methods','Extensions','EditorApi','EditorAttributes') | ForEach-Object {"editor/examples/hot-extensions/$_.wang"}
+    foreach ($template in $extensionTemplates) {
+        if ($template -cnotin $plan.files) {throw "Missing trusted extension template $template"}
+    }
     $ext=if ($target -like 'windows-*') {'.exe'} else {''}
     if ($plan.target -cne $target -or $plan.launcher -cne "bootstrap/$target/bin/Editor$ext" -or
         $plan.files -cnotcontains $plan.launcher -or $plan.files -cnotcontains "bootstrap/$target/bin/DesktopRuntimeProbe$ext" -or
         $plan.files -cnotcontains "bootstrap/$target/bin/Pet$ext" -or $plan.files -cnotcontains "bootstrap/$target/blackengine-wang-$target$ext" -or
         $plan.files -cnotcontains 'Projects/Demo3D/assets/main.scene' -or $plan.files -cnotcontains 'tools/bootstrap.ps1' -or
-        $plan.files -match '(^|/)(tests?|build|dist|examples)/|\.test\.wang|\.(pmx|pmd|fbx)$' -or $plan.install) {
+        @($plan.files | Where-Object {$_ -cnotin $extensionTemplates}) -match '(^|/)(tests?|build|dist|examples)/|\.test\.wang|\.(pmx|pmd|fbx)$' -or $plan.install) {
         throw "Bad Core plan for $target"
     }
     if ($plan.withModel -or $plan.withDownloader -or 'tools/asset-guid.ps1' -cnotin $plan.files -or 'tools/asset-guid-map.ps1' -cnotin $plan.files) { throw "Core tool mismatch for $target" }
     $full=& $tool -Target $target -Profile Full | ConvertFrom-Json
     if (!$full.withModel -or !$full.withDownloader -or 'tools/model-preview.ps1' -cnotin $full.files -or 'tools/plugin.ps1' -cnotin $full.files) { throw "Incomplete Full tools for $target" }
     $slim=& $tool -Target $target -Profile Full -WithModel:$false -WithDownloader:$false | ConvertFrom-Json
-    foreach ($variant in $plan,$full,$slim) {Assert-WangNotice $variant}
+    foreach ($variant in $plan,$full,$slim) {
+        Assert-WangNotice $variant
+        $windowsFull=$target -ceq 'windows-x64' -and $variant.profile -ceq 'Full'
+        foreach ($sdkFile in 'sdk/windows-x64/wang_embed.lib','sdk/windows-x64/windows-embed.json',
+                 'tools/windows/embed-sdk.ps1','platforms/windows/module.json','platforms/windows/SKILL.md') {
+            if (($sdkFile -cin $variant.files) -ne $windowsFull) {throw "Wrong target or profile for $sdkFile"}
+        }
+    }
     foreach ($variant in $plan,$full,$slim) {
         if ($variant.apps.'gltf-inspect' -cne 'src/tools/GltfInspect.wang' -or
             @($variant.files -ceq "bootstrap/$target/bin/GltfInspect$ext").Count -ne 1 -or

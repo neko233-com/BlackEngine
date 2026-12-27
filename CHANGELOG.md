@@ -22,6 +22,7 @@
 - Add a customizable Inspector preview, play-bar tools and session time scale, searchable project preferences, project icons and guided tours.
 - Edit all three local rotation axes, link scale values, and record Scene, Game or the full editor window.
 - Strip editor-only code and metadata from player output. Shared game sources should use `@Editor.*` or `@EditorOnly`. Existing extension entry points with a manual `main()` continue to work.
+- Include the Windows x64 platform module and a verified Wang Embed ABI 2 static library in the Full package. Run the editor smoke check directly against the installed application.
 - Read [the extension guide](https://github.com/neko233-com/BlackEngine/blob/v0.4.5/editor/docs/desktop-review.md) for setup and migration.
 
 ## 0.4.4

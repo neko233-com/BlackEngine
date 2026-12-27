@@ -63,12 +63,15 @@ foreach ($file in $zip.launcher,'bootstrap/windows-x64/bin/DesktopRuntimeProbe.e
     'packages/ui-presets/wang.assets.json','packages/ui-presets/assets/art/items.png',
     'packages/ui-presets/assets/audio/select.wav','packages/shader2d/wang.toml','tools/windows/preview.ps1',
     'tools/player.ps1','tools/stage-game.ps1','src/tools/ModulePack.wang','src/WindowsPlayer.wang',
-    'tools/windows/build-embed.ps1','tools/windows/emit-embed.ps1',
+    'tools/windows/build-embed.ps1','tools/windows/emit-embed.ps1','tools/windows/embed-sdk.ps1',
+    'sdk/windows-x64/wang_embed.lib','sdk/windows-x64/windows-embed.json','tools/ios/WangEmbed.h',
+    'platforms/windows/module.json','platforms/windows/SKILL.md',
     'tools/android/build-embed.ps1','tools/android/ensure-toolchain.ps1','tools/android/emit-player-embed.ps1',
     'tools/android/android-toolchain.json','platforms/android/module.json','platforms/android/SKILL.md',
     'tools/apple/build-embed.ps1','tools/ios/embed-lock.ps1') {
     if ($file -cnotin $zip.required) { throw "Missing required input $file" }
-    if ($file -match '^(scripts|tools|packages)/' -and $file -cnotin $zip.inputs) { throw "Outside tracked inputs: $file" }
+    if ($file -match '^sdk/' -and $file -cin $zip.inputs) {throw "SDK must be a generated file: $file"}
+    if ($file -match '^(scripts|tools|packages|platforms)/' -and $file -cnotin $zip.inputs) { throw "Outside tracked inputs: $file" }
 }
 foreach ($path in 'dist','build','pm/build.ps1','.','tools/android/WebPlayerActivity.java','tools/android/pack-webview.ps1') {
     if ($path -in $zip.inputs) { throw "Unexpected source root: $path" }

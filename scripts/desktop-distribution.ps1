@@ -179,6 +179,8 @@ function Get-BeDesktopPlan {
         $apps['mmd-inspect']='src/tools/MmdInspect.wang'
         $inputs+='tools/model-preview.ps1'
     }
+    # Windows Full already includes the capture reader in its authoring tools.
+    if ($Target -cne 'windows-x64' -or $Profile -cne 'Full') { $inputs+='scripts/bmp.ps1' }
     if ($WithDownloader) { $apps.fetch='../wang/tools/wang-fetch/src/main.wang';$inputs+='tools/plugin.ps1' }
     $fonts=@('NotoSansSC-Regular.ttf','NotoSerifSC-Regular.ttf','OFL-NotoSansSC.txt','OFL-NotoSerifSC.txt')
     $files=@('distribution.json','licenses/Wang-MIT.txt',"$bundle/runtime.json","$bundle/blackengine-wang-$Target$ext","$bundle/$(Get-BeRuntimeAsset gui $Target $pin)")
@@ -190,6 +192,8 @@ function Get-BeDesktopPlan {
     foreach ($name in Get-BeDesktopSeedFiles) { $files+="Projects/Demo3D/$name" }
     if ($Target -ceq 'windows-x64' -and $Profile -eq 'Full') {
         $inputs+=@(Get-BeWindowsToolInputs)
+        $inputs+='platforms/windows/module.json','platforms/windows/SKILL.md'
+        $files+='sdk/windows-x64/wang_embed.lib','sdk/windows-x64/windows-embed.json'
         $files+=@('blackengine.exe','blackengine-studio.exe','BlackEngine-Editor.exe','studio.ps1','pm/blackengine-PM.exe','pm/pm.html')
         if ([IO.File]::Exists("$root/src/game/RunMario.wang")) { $files+='blackengine-mario.exe' }
         foreach ($font in $fonts) { $files+="fonts/$font" }
@@ -317,8 +321,44 @@ function Get-BeWindowsToolInputs {
     'packages/asset-library/examples/field-guide/src/main.wang','packages/asset-library/examples/field-guide/src/Guide.wang'
 }
 
+# Only the static library and a portable, content-bound receipt are shipped.
+# The ABI check executable is local to the packaging run.
+function New-BeWindowsEmbedSdk([string]$Root,[string]$Dest,[string]$Work,[string]$Wang) {
+    . "$Root/tools/windows/embed-sdk.ps1"
+    $pin=Get-BeWindowsEmbedPin
+    $build=& "$Root/tools/windows/build-embed.ps1" -Action Ensure -Pack -PackRoot $Work -WangExe $Wang -SourceCommit $env:BE_WINDOWS_EMBED_COMMIT
+    if ($build.abi -ne $pin.abi -or $build.target -cne $pin.target -or
+        $build.compilerSha256 -cne (Get-BeRuntimeHash $Wang) -or $build.headerSha256 -cne $pin.headerSha256 -or
+        ($env:BE_WINDOWS_EMBED_COMMIT -and $build.commit -cne $env:BE_WINDOWS_EMBED_COMMIT)) {
+        throw 'Windows Embed build did not match the reviewed compiler and header'
+    }
+    $sdk="$Dest/sdk/windows-x64"
+    $archive="$sdk/wang_embed.lib"
+    Copy-BeDesktopFile $build.library $archive
+    if ((Get-BeRuntimeHash $archive) -cne $build.sha256 -or ([IO.FileInfo]$archive).Length -ne $build.bytes) {
+        throw 'Staged Windows Embed library changed'
+    }
+    $receipt=New-BeWindowsEmbedMetadata $build.commit ($build.tag.Substring(1)) $build.compilerSha256 $build.sha256 $build.bytes $build.nativeLibraries
+    [IO.File]::WriteAllText("$sdk/windows-embed.json",$receipt)
+
+    . "$Root/tools/windows/msvc.ps1"
+    $unit=Join-Path $Work 'embed-check.cpp'
+    $exe=Join-Path $Work 'embed-check.exe'
+    [IO.File]::WriteAllText($unit,@'
+#include "WangEmbed.h"
+static_assert(WANG_EMBED_ABI_VERSION == 2, "ABI header mismatch");
+int main() { return wang_embed_abi_version() == WANG_EMBED_ABI_VERSION ? 0 : 1; }
+'@)
+    $flags=@('/nologo','/MT','/std:c++17',"/I$Dest/tools/ios","/I$vc/include","/I$include/ucrt","/I$include/shared",
+        "/I$include/um","/Fo$Work/embed-check.obj","/Fe$exe",$unit,$archive,'/link','/MACHINE:X64',
+        "/LIBPATH:$vc/lib/x64","/LIBPATH:$lib/ucrt/x64","/LIBPATH:$lib/um/x64",'user32.lib','gdi32.lib')+$build.nativeLibraries
+    $null=Invoke-BeProcess "$vc/bin/Hostx64/x64/cl.exe" $flags 180 -SlotWaitSeconds 30
+    $null=Invoke-BeProcess $exe @() 30 -SlotWaitSeconds 30
+}
+
 function New-BeWindowsTools($Plan,[string]$Root,[string]$Dest,[string]$Work,[string]$Wang) {
     if (!$IsWindows) { throw 'Native Windows tools require the Windows host' }
+    New-BeWindowsEmbedSdk $Root $Dest $Work $Wang
     . "$Root/tools/windows/long-path.ps1"
     $entries=[ordered]@{'blackengine.exe'='src/main.wang';'blackengine-studio.exe'='src/editor/Desktop.wang'}
     if ('blackengine-mario.exe' -cin $Plan.files) { $entries['blackengine-mario.exe']='src/game/RunMario.wang' }
@@ -387,6 +427,10 @@ function Test-BeDesktopInstallation($Plan,[string]$Dest) {
         if (([IO.FileInfo]$file).Length -ne $asset.bytes -or (Get-BeRuntimeHash $file) -cne $asset.sha256) {throw "Desktop runtime mismatch: $file"}
     }
     Assert-BeNativeTarget "$bundle/$($lock.wang.file)"
+    if ($Plan.target -ceq 'windows-x64' -and $Plan.profile -ceq 'Full') {
+        . "$PSScriptRoot/../tools/windows/embed-sdk.ps1"
+        $null=Read-BeWindowsEmbedSdk $Dest "$bundle/$($lock.wang.file)" -ExpectedCommit $env:BE_WINDOWS_EMBED_COMMIT
+    }
     [ordered]@{ok=$true;target=$Plan.target;profile=$Plan.profile;files=$Plan.files.Count;apps=@($Plan.apps.Keys)
         launcher=$Plan.launcher;sha256=Get-BeRuntimeHash $path;compiler=$lock.wang.sha256;installed=$false}
 }

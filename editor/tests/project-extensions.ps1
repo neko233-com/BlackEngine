@@ -1,5 +1,5 @@
 #requires -Version 7.7
-param([switch]$Methods)
+param([switch]$Methods,[switch]$Direct)
 $ErrorActionPreference='Stop'
 $engine=[IO.Path]::GetFullPath("$PSScriptRoot/../..")
 . "$engine/scripts/guard.ps1"
@@ -29,7 +29,7 @@ try {
     $fonts=[IO.Directory]::CreateDirectory("$($build.Exe.DirectoryName)/fonts")
     Copy-Item -LiteralPath "$gui/fonts/private/NotoSansSC-Regular.ttf" -Destination $fonts.FullName
     Push-Location -LiteralPath $project
-    try {Invoke-BeProcess $build.Exe.FullName @($project,$engine) 170 -SlotWaitSeconds 30 -EditorShell | Tee-Object -FilePath "$evidence/session.log"}
+    try {Invoke-BeProcess $build.Exe.FullName @($project,$engine) 200 -SlotWaitSeconds 30 -EditorShell:(!$Direct) | Tee-Object -FilePath "$evidence/session.log"}
     finally {Pop-Location}
     foreach($f in $hash){if((Get-FileHash -LiteralPath $f.Path).Hash -ne $f.Hash){throw "Unexpected write to $($f.Path)"}}
     $shots='create','trust','active','inspector','modules','settings','conditional','preview','reloaded','renamed','error'

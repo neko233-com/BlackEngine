@@ -2,6 +2,10 @@
 
 Frozen contract for parallel lanes. **Do not change a signature here without editing this file in the same commit.**
 
+### Windows 创作 SDK
+
+- `New-BeWindowsEmbedSdk` 为 Windows Full 打包 ABI 2 静态库和内容校验回执。 `tools/windows/build-embed.ps1 -Action Ensure -Pack -PackRoot <目录> -SourceCommit <SHA>` 仅允许在源码构建使用指定提交，必须与相邻 Wang 检出一致。安装后的 `Read-BeWindowsEmbedSdk` 读取 `sdk/windows-x64/windows-embed.json`，校验发布清单和库再交给链接器。
+
 ### 注解方法与玩家边界
 
 - 项目 `Editor/Extensions.wang` 省略 `main` 时，可信进程用 `tools/editor-bridge.ps1` 与编译器的 `wang-ast/1` 生成静态调用。用户手写 `main` 的原有模式继续有效。 `BEEXT1` 新增 hooks 和表单 button，`BEACTION1` 支持 predicate 与 patch。反馈带对象、草稿和源码版本约束。方法修改通过 `InspectorValues.Store.ApplyScript` 或 `ProjectPreferences.Space.ApplyScript` 整批校验，界面通过 `SettingsCatalog.Catalog.SetPredicate` 及 `ClearPredicates` 查询、失效条件结果。
