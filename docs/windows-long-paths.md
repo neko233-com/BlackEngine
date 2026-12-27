@@ -36,7 +36,7 @@ pwsh -NoProfile -File ./tools/be.ps1 asset move $project 'assets/模型 01/白 �
 | --- | --- |
 | Windows Player、Live 预览和模板 Game.exe | [Player](../tools/windows/build.ps1) 与 [模板](../tools/demo-player/build.ps1) 通过已有 SDK 资源步骤嵌入类型 24、编号 1 的清单。链接时关闭自动生成的第二份清单。Windows Full 的[创作工具清单](../scripts/windows-authoring.txt)包含这份 XML。 |
 | 编辑器、桌面演示与工具中的 Wang 原生程序 | [桌面分发](../scripts/desktop-distribution.ps1)和[独立编辑器构建](../editor/tools/native-editor.ps1)调用[资源步骤](../tools/windows/long-path.ps1)。[Wang 工具](../tools/windows/LongPath.wang)在临时副本上写入资源并逐字节读回。验证成功才替换构建输出并重算 SHA-256。 |
-| 外部 Wang 编译器、[WangFetch](plugin-downloader.md) 和 VM 版 `blackengine-studio.exe` | 这些程序不进入上述资源写入步骤。各自的文件名限制和长路径能力需分别验证。 |
+| 外部 Wang 编译器、[WangFetch](plugin-downloader.md) | 这些程序不进入上述资源写入步骤。各自的文件名限制和长路径能力需分别验证。 |
 
 资源步骤只处理适用的 Windows x64 原生程序。已有资源表、签名、校验和或末尾附加载荷会阻止写入。日常直接执行 `wang build-bin`、命中构建缓存或另行复制源码都不会自动触发分发步骤。请在对应出包入口复验，不要修改已安装的程序。
 

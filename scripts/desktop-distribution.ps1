@@ -363,13 +363,10 @@ function New-BeWindowsTools($Plan,[string]$Root,[string]$Dest,[string]$Work,[str
     $entries=[ordered]@{'blackengine.exe'='src/main.wang';'blackengine-studio.exe'='src/editor/Desktop.wang'}
     if ('blackengine-mario.exe' -cin $Plan.files) { $entries['blackengine-mario.exe']='src/game/RunMario.wang' }
     foreach ($name in $entries.Keys) {
-        $backend=if ($name -eq 'blackengine-studio.exe') {'vm'} else {'native'}
-        $app=Invoke-BeBuildBin -Wang $Wang -Root $Root -Entry "$Root/$($entries[$name])" -OutDir "$Work/$name-bin" -ExtraArgs @('--backend',$backend,'--no-plugins') -TimeoutSeconds 600
+        # Studio uses the desktop host APIs, which need the native backend.
+        $app=Invoke-BeBuildBin -Wang $Wang -Root $Root -Entry "$Root/$($entries[$name])" -OutDir "$Work/$name-bin" -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 600
         Copy-BeDesktopFile $app.Exe.FullName "$Dest/$name"
-        # The VM bundle carries an overlay. Preserve the upstream runner.
-        if ($backend -ceq 'native') {
-            $null=Set-BeWindowsLongPath -File "$Dest/$name" -Wang $Wang -Root $Root -Work $Work -Stage $Dest
-        }
+        $null=Set-BeWindowsLongPath -File "$Dest/$name" -Wang $Wang -Root $Root -Work $Work -Stage $Dest
     }
     Copy-BeDesktopFile "$Dest/$($Plan.launcher)" "$Dest/BlackEngine-Editor.exe"
     Copy-BeDesktopFile "$Root/scripts/studio.ps1" "$Dest/studio.ps1"
