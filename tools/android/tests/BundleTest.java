@@ -97,7 +97,7 @@ public final class BundleTest {
 
         store.refresh(source("v1"));
         require(store.next().index.version == 1 && !Files.exists(dir.resolve("active.bpk")), "no early activation");
-        store.reject(store.next()); // simulated GL resource failure
+        store.reject(store.next()); // simulated GPU resource failure
         require(store.next() == null && !Files.exists(dir.resolve("active.bpk")), "rejected GPU payload");
         store.refresh(source("v1"));
         store.commit(store.next());

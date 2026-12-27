@@ -1,6 +1,6 @@
 # Shared desktop/mobile LDR grading math. Only validated integral constants reach the compilers.
 param([Parameter(Mandatory)][Collections.IDictionary]$Volume,
-      [Parameter(Mandatory)][ValidateSet('wgl','d3d12','gles','effect')][string]$Backend)
+      [Parameter(Mandatory)][ValidateSet('wgl','d3d12','vulkan','effect')][string]$Backend)
 $ErrorActionPreference='Stop'
 $defines=foreach ($key in 'brightness','contrast','saturation','vignette_strength','vignette_radius','bloom_threshold','bloom_strength','tonemap') {
     '#define POST_'+$key.ToUpperInvariant()+' ('+([int]$Volume[$key]).ToString([Globalization.CultureInfo]::InvariantCulture)+')'
@@ -43,25 +43,22 @@ float4 applyVolume(int2 p,int2 size) {
 }
 '@
 if ($Backend -eq 'effect') { return $effect }
-if ($Backend -eq 'gles') {
+if ($Backend -eq 'vulkan') {
     $vertex=@'
-#version 300 es
-precision highp float;
-precision highp int;
+#version 450
 void main() {
-    gl_Position=vec4(gl_VertexID==1 ? 3.0 : -1.0,gl_VertexID==2 ? 3.0 : -1.0,0.0,1.0);
+    gl_Position=vec4(gl_VertexIndex==1 ? 3.0 : -1.0,gl_VertexIndex==2 ? 3.0 : -1.0,0.0,1.0);
 }
 '@
     $prefix=@'
-#version 300 es
-precision highp float;
-precision highp int;
+#version 450
 #define float4 vec4
 #define float3 vec3
 #define float2 vec2
 #define int2 ivec2
-uniform highp sampler2D sourceColor;
-out vec4 resultColor;
+layout(set=0, binding=1) uniform sampler2D sourceColor;
+layout(location=0) out vec4 resultColor;
+// Vulkan fragment coordinates and the offscreen image both start at top left.
 vec4 readColor(ivec2 p) { return texelFetch(sourceColor,p,0); }
 '@
     $suffix=@'

@@ -5,6 +5,7 @@
 //   split  - Game, Render and RHI have distinct physical threads
 // Engine code only uses logical lanes and frame barriers, so it cannot tell
 // whether three physical threads or one are behind the API.
+import "ExecutionPlan.wang" as plan;
 @Version("1")
 
 pub fn Game()->int32{return 0;}
@@ -20,10 +21,7 @@ pub fn Name(lane:int32)->string{
 }
 
 pub fn ModeAuto()->string{
-    let n=Thread.AvailableParallelism();
-    if(n<=1){return "solo";}
-    if(n==2){return "paired";}
-    return "split";
+    return Detect().mode;
 }
 
 pub fn ValidMode(mode:string)->bool{
@@ -67,6 +65,16 @@ pub fn Concurrent(mode:string,a:int32,b:int32)->bool{
 pub class State {
     mode:string; actual:int32; lane:int32; physical:int32;
     phase:int32; frame:int64; transitions:int64; rejected:int32;
+    fn Reject() { self.rejected+=1; }
+    fn Move(next:int32) {
+        self.lane=next;
+        self.physical=Physical(self.mode,next);
+        self.transitions+=1;
+    }
+    fn Advance(next:int32) {
+        if(next==0){self.frame+=1;}
+        self.phase=next;
+    }
 }
 
 // phase: 3 between frames, 0 game, 1 render, 2 rhi.
@@ -87,57 +95,61 @@ pub fn Rejected(s:State)->int32{return s.rejected;}
 
 fn Accept(s:State,want:int32)->bool{
     if(s.lane==want){return true;}
-    s.rejected+=1;
+    s.Reject();
     return false;
-}
-
-fn Move(s:State,next:int32){
-    s.lane=next;
-    s.physical=Physical(s.mode,next);
-    s.transitions+=1;
 }
 
 pub fn StartFrame(s:State)->bool{
     if(!Accept(s,0) || s.phase!=3){return false;}
-    s.frame+=1;
-    s.phase=0;
+    s.Advance(0);
     return true;
 }
 
 pub fn SubmitRender(s:State)->bool{
     if(!Accept(s,0) || s.phase!=0){return false;}
-    s.phase=1;
-    Move(s,1);
+    s.Advance(1);
+    s.Move(1);
     return true;
 }
 
 pub fn SubmitRhi(s:State)->bool{
     if(!Accept(s,1) || s.phase!=1){return false;}
-    s.phase=2;
-    Move(s,2);
+    s.Advance(2);
+    s.Move(2);
     return true;
 }
 
 pub fn EndFrame(s:State)->bool{
     if(!Accept(s,2) || s.phase!=2){return false;}
-    s.phase=3;
-    Move(s,0);
+    s.Advance(3);
+    s.Move(0);
     return true;
 }
 
 // Host-level lane switch when a platform drives lanes separately. A split or
 // paired host must still respect frame barriers; solo hosts call the same API.
 pub fn Enter(s:State,lane:int32)->bool{
-    if(lane<0 || lane>=3){s.rejected+=1;return false;}
-    Move(s,lane);
+    if(lane<0 || lane>=3){s.Reject();return false;}
+    s.Move(lane);
     return true;
 }
 
-// Frame-boundary command queue. Producers enqueue from any lane; the target
+// Frame-boundary command queue. Access only from a single owner or under host synchronization; the target
 // lane drains a bounded batch at its safe point. Bounded capacity prevents a
 // slow lane from growing memory without limit.
 pub class Queue {
     lane:int32; limit:int32; items:List<string>; dropped:int64;
+    fn Append(message:string)->bool{
+        if(self.items.Len()>=self.limit){self.dropped+=1;return false;}
+        self.items.Push(message);
+        return true;
+    }
+    fn DropFirst(n:int32){
+        var i:int32=n;
+        while(i<self.items.Len()){self.items.Set(i-n,self.items.Get(i));i+=1;}
+        var j:int32=0;
+        while(j<n){self.items.Pop();j+=1;}
+    }
 }
 pub fn QueueNew(lane:int32,limit:int32)->Queue{
     let items:List<string> = List.New();
@@ -148,9 +160,7 @@ pub fn QueueLen(q:Queue)->int32{return q.items.Len();}
 pub fn QueueDropped(q:Queue)->int64{return q.dropped;}
 pub fn QueuePush(q:Queue,message:string)->bool{
     if(q.limit<=0 || message==""){return false;}
-    if(q.items.Len()>=q.limit){q.dropped+=1;return false;}
-    q.items.Push(message);
-    return true;
+    return q.Append(message);
 }
 pub fn QueueDrain(q:Queue,budget:int32)->List<string>{
     let batch:List<string> = List.New();
@@ -158,17 +168,14 @@ pub fn QueueDrain(q:Queue,budget:int32)->List<string>{
     let take=(Math.Imin(budget,q.items.Len())) as int32;
     var i:int32=0;
     while(i<take){batch.Push(q.items.Get(i));i+=1;}
-    let remain:List<string> = List.New();
-    var j:int32=take;
-    while(j<q.items.Len()){remain.Push(q.items.Get(j));j+=1;}
-    q.items=remain;
+    q.DropFirst(take);
     return batch;
 }
 
 // Host capability profile. Logical lanes stay identical, while the physical
 // plan adapts to desktop, mobile and browser targets:
 //   web/wasm   : one physical worker, all lanes share it (WebGL/WebGPU rules)
-//   android/iOS: reserve the UI/main thread, keep Render+RHI paired, cap workers
+//   android/iOS: reserve the UI/main thread, merge Render+RHI on constrained hardware, cap workers
 //   desktop    : scale compute workers up to min(192, CPU*2), reserve one lane
 pub class Profile {
     os:string; arch:string; target:string;
@@ -179,10 +186,10 @@ pub class Profile {
     reserve_main:bool;
 }
 
-fn ResolveMode(logical:int32,web:bool,mobile:bool)->string{
-    if(web || logical<=1){return "solo";}
-    if(mobile){return "paired";}
-    if(logical==2){return "paired";}
+pub fn Choose(logical:int32,memoryBytes:int64,constrained:bool,web:bool)->string{
+    let count=plan.Lanes(logical as int64,memoryBytes/1048576,constrained,web);
+    if(count==1){return "solo";}
+    if(count==2){return "paired";}
     return "split";
 }
 
@@ -214,7 +221,7 @@ pub fn Create(os:string,arch:string,target:string,logical:int32,memory_bytes:int
         compute=max_workers-1;
         if(compute<1){compute=1;}
     }
-    let mode=ResolveMode(cpus,web,mobile);
+    let mode=Choose(cpus,memory_bytes,false,web);
     let actual=ActualThreads(mode);
     return new Profile{
         os:os,arch:arch,target:target,logical:cpus,memory_bytes:memory_bytes,

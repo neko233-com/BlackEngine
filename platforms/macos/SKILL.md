@@ -5,7 +5,7 @@ description: BlackEngine macOS 平台模块内置技能；平台模块激活时�
 # BlackEngine macOS 平台技能
 
 - 运行时固定为 **hybrid AOT + wanglib 解释**：AppKit/Metal 宿主承载 AOT 桥，玩法由 `gameplay.wanglib` 解释加载。
-- 当前正式导出入口尚未接线；模块元数据与技能先纳入统一注册表，后续宿主按 `wang-embed` 接入。
+- 在 Apple Silicon 上用 `tools/player.ps1 macos -Project <dir>` 构建。须有带 Metal 接口的锁定 wang-gui 版本和匹配的 Wang Embed。当前支持无贴图、无音频库的主场景。
 - 模拟器/构建主机验收与 iOS `.app` 区分；iOS 测试使用 `.app`，不使用 `.ipa`。
 - 生命周期：`register -> load -> resolveSkill -> activate -> ready`，停用触发 `deactivate`。
 - 项目覆盖：`platform-skills/macos/SKILL.md` 或 `platformSkillOverrides.macos`；模块开关：`platformModules.macos`。

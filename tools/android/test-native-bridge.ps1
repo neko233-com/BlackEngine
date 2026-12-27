@@ -1,5 +1,5 @@
 #requires -Version 7.7
-# Headless compile gate for the Android Wang Embed JNI/GLES native libraries.
+# Headless compile gate for the Android Wang Embed JNI/Vulkan native libraries.
 [CmdletBinding()]
 param([string]$Root=(Split-Path -Parent (Split-Path -Parent $PSScriptRoot)))
 $ErrorActionPreference='Stop'
@@ -68,7 +68,7 @@ try{
         $args=@("--target=$($library.target)26",'-std=c++17','-Os','-DNDEBUG','-fPIC','-shared','-static-libstdc++',
             '-fvisibility=hidden','-ffunction-sections','-fdata-sections',"-I$(Join-Path $Root 'tools/ios')","-L$folder",
             "-Wl,-rpath-link,$folder",'-Wl,--gc-sections,--exclude-libs,ALL,-z,defs,-z,relro,-z,now,-z,max-page-size=16384',
-            '-Wl,-soname,libblackengine.so','-s',$cpp,'-lwang_embed','-llog','-o',$output)
+            '-Wl,-soname,libblackengine.so','-s',$cpp,"$PSScriptRoot/Vulkan.cpp",'-lwang_embed','-lvulkan','-landroid','-llog','-o',$output)
         $compileLog=Join-Path $work "$($library.abi)-clang.stderr.log"
         try{Invoke-BeProcess -FilePath $clang -ArgumentList $args -TimeoutSeconds 180 -MinFreeMiB 512 -ErrorFile $compileLog|Out-Null}
         catch{
@@ -76,6 +76,12 @@ try{
             throw "Android JNI compile failed for $($library.abi): $($_.Exception.Message)`n$tail"
         }
         if(!(Test-RegularFile $output)){throw "NDK clang did not publish the JNI library for $($library.abi)"}
+        $exports=Invoke-BeProcess -FilePath $readelf -ArgumentList @('-W','--dyn-syms',$output) -TimeoutSeconds 30 -MinFreeMiB 512
+        foreach ($method in 'open','name','close','mesh','texture','release','begin','particles','post','read','end') {
+            if (!(($exports -join "`n") -cmatch "GLOBAL\s+DEFAULT\s+\d+\s+Java_com_blackengine_player_Vulkan_$method\b")) {
+                throw "Missing Vulkan JNI export $method for $($library.abi)"
+            }
+        }
         $lines=@(Invoke-BeProcess -FilePath $readelf -ArgumentList @('-W','-l',$output) -TimeoutSeconds 30 -MinFreeMiB 512)
         $loadLines=@(($lines -join [char]10) -split '\r?\n'|Where-Object {$_ -match '^\s*LOAD\s+'})
         if(!$loadLines.Count){throw "Android JNI ELF has no readable LOAD segments: $($library.abi)"}

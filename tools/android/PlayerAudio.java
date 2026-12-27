@@ -59,7 +59,7 @@ final class PlayerAudio {
                             .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
                     .setTransferMode(AudioTrack.MODE_STATIC).setBufferSizeInBytes(count).build();
             // MODE_STATIC copies just this clip into device-owned memory. No running voice
-            // points back into a replaced bank, and no stream write blocks the UI / GL threads.
+            // points back into a replaced bank, and no stream write blocks the UI / RHI threads.
             if (track.write(bank.data, bank.offsets[i], count) != count
                     || track.setVolume(probe ? 0f : 1f) != AudioTrack.SUCCESS) {
                 throw new IllegalStateException("cannot load PCM or set local gain");

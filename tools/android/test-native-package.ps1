@@ -7,6 +7,7 @@ param(
     [string]$Root=(Split-Path -Parent (Split-Path -Parent $PSScriptRoot))
 )
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/build-tooling/vulkan-package.ps1"
 $Root=[IO.Path]::GetFullPath($Root)
 $toolchain=& "$PSScriptRoot/ensure-toolchain.ps1" -Action status -Root $Root|ConvertFrom-Json -AsHashtable -DateKind String
 if(!$toolchain.installed){throw "Managed Android toolchain incomplete: $($toolchain.missing -join ', ')"}
@@ -15,6 +16,7 @@ if($apkItem.PSIsContainer -or $apkItem.LinkType -or ($apkItem.Attributes -band [
    $apkItem.Length -lt 4096 -or $apkItem.Length -gt 512MB){throw 'Invalid Android APK file'}
 $zip=[IO.Compression.ZipFile]::OpenRead($apkItem.FullName)
 try{
+    Assert-VulkanPackage $zip
     $names=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach($entry in $zip.Entries){
         if(!$names.Add($entry.FullName)){throw "Duplicate APK entry: $($entry.FullName)"}
@@ -49,6 +51,8 @@ if(!$state.jdkHome){throw 'Managed JDK home is missing from the Android toolchai
 $java=Join-Path $state.jdkHome "bin/java$suffix"
 $badging=& $aapt 'dump' 'badging' $apkItem.FullName 2>&1
 if($LASTEXITCODE -or !($badging -match "package: name='$([regex]::Escape($Package))'")){throw 'AAPT2 rejected Android package identity'}
+if (!($badging -match "uses-feature: name='android.hardware.vulkan.version'") -or
+    ($badging -match 'uses-gl-es:|uses-feature: name=.android.hardware.opengles')) { throw 'Expected Vulkan feature in the native Android manifest' }
 $signature=& $java '-jar' $apksigner 'verify' '--verbose' $apkItem.FullName 2>&1
 if($LASTEXITCODE){throw "APK signature verification failed: $($signature -join ' ')"}
 
@@ -64,6 +68,12 @@ try{
             $stream=$entry.Open();$target=[IO.File]::Create($file)
             try{$stream.CopyTo($target)}finally{$stream.Dispose();$target.Dispose()}
             try{
+                if ($leaf -eq 'libblackengine.so') {
+                    $deps=& $readelf '-W' '-d' $file 2>&1
+                    if ($LASTEXITCODE -or !($deps -match 'NEEDED.*libvulkan\.so') -or ($deps -match 'NEEDED.*lib(GLES|EGL)')) {
+                        throw "Expected native Vulkan dependencies for $abi/$leaf"
+                    }
+                }
                 $lines=& $readelf '-W' '-l' $file 2>&1
                 if($LASTEXITCODE){throw "llvm-readelf failed for $abi/$leaf"}
                 $loads=@($lines|Where-Object {$_ -match '^\s*LOAD\s+'})

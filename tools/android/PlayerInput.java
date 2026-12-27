@@ -2,7 +2,7 @@ package com.blackengine.player;
 
 import java.util.ArrayList;
 
-/** UI events enter per device. GL consumes one snapshot per nonempty fixed-step batch. */
+/** UI events enter per device. Game consumes one snapshot per nonempty fixed-step batch. */
 final class PlayerInput {
     // Bits 8..25 are the
     // physical slots in be.gamepad/1 order, never the resulting actions.
@@ -30,7 +30,7 @@ final class PlayerInput {
         long pressed;
         int keyboardMask, keyboardPending;
 
-        // Map only on key transitions. The GL thread never scans the key table.
+        // Map only on key transitions. The game owner never scans the key table.
         int updateKeyboard() {
             int previous = 0;
             for (int i=0;i<devices.size();i++) previous |= devices.get(i).keyboardMask;
@@ -141,7 +141,7 @@ final class PlayerInput {
     }
     synchronized void clear() { devices.clear(); cancelTouch(); }
 
-    // Low byte for tick 1, high byte for the rest. No allocation on the GL thread.
+    // Low byte for tick 1, high byte for the rest. No allocation on the game owner.
     synchronized int consume() {
         int held=touch, pending=touchPending;
         touchPending=0;

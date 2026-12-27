@@ -324,6 +324,20 @@ try {
         if ($Platform -eq 'macos') { $filter.MacMetalEmbedHost=$true }
         & "$PSScriptRoot/stage-game.ps1" -Project $Source -Stage $stage -Entry $playerFile.FullName -Speed $Speed @filter
         Copy-Item -LiteralPath "$stage/src/project" -Destination "$lib/src/project" -Recurse
+        if($nativePlayerAbi -and $Platform -in 'android','ios'){
+            # Ship the same trusted Wang clock in the verified entry graph.
+            # Keep optional lighting separate from the 68 gameplay pose values.
+            $rootEntry="$lib/src/BeGameModules_$Platform.wang"
+            $clock=[IO.File]::ReadAllText("$engine/src/PlayerClock.wang")
+            if(!$clock.StartsWith('@Version("1")')){throw 'Unexpected PlayerClock version'}
+            $light='0'
+            if($meta.template -ceq 'demo3d' -and $meta.PSObject.Properties['render'] -and
+                $meta.render.PSObject.Properties['dynamicGi'] -and $meta.render.dynamicGi -eq $true){
+                $light='session.worldRender.indirectRgb'
+            }
+            $body=$clock.Substring('@Version("1")'.Length)
+            [IO.File]::AppendAllText($rootEntry,"`n$body`npub fn project_light(session:gameplay.Session)->int64 { return $light; }`n")
+        }
         if($nativeVfxEnabled){
             foreach($relative in 'src/BePlayerVfx.wang','src/particles/PlayerEmitter.wang','packages/vfx/src/Vfx.wang'){
                 $sourcePath=Join-Path $stage $relative

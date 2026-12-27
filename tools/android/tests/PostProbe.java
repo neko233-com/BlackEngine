@@ -7,7 +7,6 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.channels.FileChannel;
-import static android.opengl.GLES30.*;
 
 /** Only the disposable offline post APK stages these calls. No shader or pixel math here. */
 final class PostProbe {
@@ -15,7 +14,7 @@ final class PostProbe {
     private static int next;
 
     // One file per frame, in draw order: scene, scene + particles, final framebuffer.
-    static void sample(Context context, long frame, int width, int height, int phase) {
+    static void sample(Context context, long device, long frame, int width, int height, int phase) {
         if (frame != 8 && frame != 24) return;
         long size = (long)width * height * 4;
         if (width <= 0 || height <= 0 || size > 32L * 1024 * 1024 ||
@@ -24,9 +23,7 @@ final class PostProbe {
         if (rgba == null) rgba = ByteBuffer.allocateDirect((int)size);
         if (rgba.capacity() != size) throw new IllegalStateException("Post probe resized");
         rgba.clear();
-        glReadPixels(0, 0, width, height, GL_RGBA, GL_UNSIGNED_BYTE, rgba);
-        int error = glGetError();
-        if (error != GL_NO_ERROR) throw new IllegalStateException("Post probe GLES error " + error);
+        Vulkan.read(device,0,0,width,height,rgba);
         File dir = context.getExternalFilesDir(null);
         if (dir == null) throw new IllegalStateException("No app-specific external storage");
         File file = new File(dir, "post-" + frame + ".rgba");

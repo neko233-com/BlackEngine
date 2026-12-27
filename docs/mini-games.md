@@ -129,7 +129,7 @@ pwsh -NoProfile -File tools/wechat-ide.ps1 -Export $pkg.output -Sha256 $pkg.sha2
 
 - 不直接打包 250 MB 原始 RGBA，也不使用 `.webp`：微信代码包后缀白名单不含 webp，且真机 `wx.createImage` 对本地 webp 解码不可靠，只用白名单内的 PNG/JPEG。
 - 导出时 `mini-game.ps1` 把 `assets/hd/mini/` 复制进包的 `assets/hd/`，`game.js` 的 `config.hd` 列出各层路径；若工程存在 `assets/hd/hd.bin` 却没有烘焙包，导出直接报错，不再生成缺图的黑屏包。
-- 运行时协议与 WGL/GLES/Metal 一致：`tile >= 4096` 取第 `tile - 4096` 层，线性过滤另存一张 `TEXTURE_2D_ARRAY`（`hdMap`，WebGL2 `texImage3D` 先分配空层 + 按需 `texSubImage3D`；WebGPU 按需 `copyExternalImageToTexture`/`writeTexture` 写数组层），最多 64 层、单边 8..4096。没有 HD 包时绑定 1×1 白色占位层，着色器与旧包不变。
+- 运行时协议与 WGL/Vulkan/Metal 一致：`tile >= 4096` 取第 `tile - 4096` 层，线性过滤另存一张 `TEXTURE_2D_ARRAY`（`hdMap`，WebGL2 `texImage3D` 先分配空层 + 按需 `texSubImage3D`；WebGPU 按需 `copyExternalImageToTexture`/`writeTexture` 写数组层），最多 64 层、单边 8..4096。没有 HD 包时绑定 1×1 白色占位层，着色器与旧包不变。
 - 微信 WebGL2 渲染兜底：精灵/粒子顶点着色器不再对常量数组做动态下标，HD 采样用 `textureLod(...,0.0)`；HD 层或图集直接用 `Image` 上传失败时，自动用 2D 离屏 Canvas `drawImage`+`getImageData` 解码为 RGBA 字节再上传（`wx.createOffscreenCanvas`，缺失时回退离屏 `createCanvas`）；窗口信息读取 `getWindowInfo` 失败回退 `getSystemInfoSync`；加载期间显示原生 `showLoading` 并在首帧后隐藏。
 - 导出预算仍为 16 MiB 原始本地包总量（`remote/` 目录不计入）；微信主包 4 MB / 总包 30 MB 限制由 `subpackages` 自动拆包处理，见上节。`GameGlobal.BlackEngine.stats()` 新增 `packages`（已加载/全部包）、`remote`（下载成功/失败计数）、`gpu.hdLoaded`（已上传 HD 层数）；`gpu.hdLayers` 为配置的 HD 总层数。
 - 仅支持符合引擎受信任 gameplay 源码扫描约束的项目，使用固定本地导入和可选的项目内 Framework233 副本。不支持 3D、GLB、启用的粒子发射器或平台支付；分包支持普通分包与独立分包，资源支持远程 CDN（不支持远程代码）。原始本地包导出总量不得超过 16 MiB，这是本工具的保守预算，不等同于平台压缩后限额。
@@ -222,10 +222,10 @@ cli auto-preview --project <export> --auto-preview-type mobile --info-output <js
 
 ### 其它平台对照
 
-- Windows：`WGL` 默认，`-GraphicsBackend d3d12` 显式切换，不支持显式报错；无多级回退。
+- Windows 默认 D3D12，可显式指定 `-GraphicsBackend wgl`。
 - macOS / iOS 原生：`MTLDevice`（Metal）；iOS Simulator 若无 `supportsRaytracing` 显式报告能力不足。
-- Android 原生：GLES3 + BE2/BEM3；不复用微信 Metal 桥。
-- Web 浏览器：WebGPU 或 WebGL2 显式选择；浏览器与小游戏共享 `web/webgl2.mjs`、不复制分叉。
+- Android 原生 Player 使用 Vulkan 1.0 和 BE2/BEM3。
+- Web 浏览器使用单线程，默认优先 WebGPU。浏览器与小游戏共享 `web/webgl2.mjs`。
 
 ### 关键实现与证据
 

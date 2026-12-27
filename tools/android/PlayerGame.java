@@ -6,7 +6,7 @@ import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 
-/** One Wang instance per Activity. Kept across EGL resets, pauses and BE2 / BE4 generations. */
+/** One Wang instance per Activity. Kept across native window changes, pauses and BE2 / BE4 generations. */
 final class PlayerGame {
     static final int LEFT=1, RIGHT=2, FORWARD=4, BACK=8, CCW=16, CW=32, PICKUP=64, RESET=128;
     private static native int sprites(long game, int width, int height, java.nio.ByteBuffer batch);
@@ -14,8 +14,18 @@ final class PlayerGame {
     private static native boolean setSpeed(long game, int speed);
     private static native void sample(long game, int ticks, int buttons, float[] output);
     private static native void destroy(long game);
+    private static native int indirect(long game);
+    private static native float angle(long game, long elapsed);
+    private static native long transition(long game, long cursor, long ticks, long event, long after,
+                                          long next, long primary, long secondary, long speed);
 
-    // The GL thread owns the session, fractional time and reusable uniform array.
+    int light() { return indirect(handle); }
+    float yaw(long elapsed) { return angle(handle, elapsed); }
+    long behaviorStep(long cursor, long ticks, long event, long after, long next, long primary, long secondary, long speed) {
+        return transition(handle,cursor,ticks,event,after,next,primary,secondary,speed);
+    }
+
+    // Only the game owner may access Wang Embed, including setup and destruction.
     private long handle, fraction;
     private final AssetManager assets;
     long emitter;
@@ -45,7 +55,7 @@ final class PlayerGame {
         }
     }
 
-    int particleMode() { return ParticleBatch.mode(handle); }
+    int particleMode() { return PlayerConfig.PARTICLES ? ParticleBatch.mode(handle) : 0; }
 
     void pointers(int mask) { input.pointers(mask); }
 
@@ -80,7 +90,7 @@ final class PlayerGame {
         }
     }
 
-    // Called only by the renderer, never by the download or UI thread.
+    // Called on the game owner at a frame boundary.
     // Live BPQ1 quality receipt: [tier, mask, 14 canonical values] or null.
     int[] quality;
 
@@ -129,6 +139,7 @@ final class PlayerGame {
     }
 
     void pauseTransition() {
+        if (handle == 0) return;
         fraction=0;
         step(0,128);
         step(0,0); // Re-arm the project's edge detector for the next transition.

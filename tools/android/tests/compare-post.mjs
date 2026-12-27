@@ -1,4 +1,4 @@
-// Raw GLES readbacks, not Android screenshots (the latter include the native controls).
+// Vulkan.read returns bottom-up RGBA. Native controls are outside the render target.
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
 import {readFileSync, writeFileSync} from 'node:fs';

@@ -255,3 +255,87 @@ export function createAssetLoader(options = {}) {
 
   return { load, getSync, peekSync, refresh, invalidate, clear, watch, pollWatches, stats, entryAt };
 }
+
+// Browser I/O bridge only. Wang owns admission, priority and dispatch order.
+// One runtime per owner, reused across batches. No Worker or shared memory.
+export async function createAssetDispatcher(runtime, payload) {
+  const decoder = new TextDecoder();
+  let words = [], cursor = 0, output = '', errors = '';
+  const { instance } = await WebAssembly.instantiate(runtime, { env: {
+    wang_host_now_ms: () => words[cursor++],
+    wang_host_print(ptr, n, error) {
+      const text = decoder.decode(new Uint8Array(w.memory.buffer, ptr, n));
+      if (error) errors += text;
+      else output += text;
+    },
+  } });
+  const w = instance.exports;
+  const abi = w.wang_abi_version();
+  if (abi !== 1 && abi !== 2) throw Error('Unsupported Wang preload ABI');
+  const ptr = w.wang_alloc(payload.length);
+  new Uint8Array(w.memory.buffer, ptr, payload.length).set(payload);
+  let loaded = false, closed = false, busy = false;
+  function load() {
+    if (abi !== 2 || loaded) return;
+    errors = '';
+    if (w.wang_load_bundle(ptr, payload.length)) throw Error(errors || 'Wang preload failed');
+    loaded = true;
+  }
+  function close() {
+    if (closed) return;
+    closed = true;
+    if (loaded) w.wang_unload();
+    w.wang_free(ptr, payload.length);
+  }
+  function call(input) {
+    words = input;
+    cursor = 0;
+    output = errors = '';
+    const code = abi === 2 ? w.wang_run_loaded() : w.wang_run_bundle(ptr, payload.length);
+    if (code || errors) throw Error(errors || 'Wang preload exited ' + code);
+    if (output.trim() === '-1') throw Error('Wang preload queue full');
+    if (cursor !== input.length) throw Error('Invalid Wang preload input');
+    return output.trim() ? output.trim().split(/\s+/).map(Number) : [];
+  }
+  async function dispatch(requests, signal) {
+    const inputs = [abi === 2 ? requests.length : -requests.length];
+    for (const {priority = 0, speculative = false} of requests) {
+      if (!Number.isSafeInteger(priority)) throw Error('Invalid asset priority');
+      inputs.push(priority, Number(speculative));
+    }
+    load();
+    let plan = call(inputs);
+    const results = [];
+    for (let i = 0; i < requests.length; ++i) {
+      const id = plan.shift();
+      if (!Number.isInteger(id) || id < 0 || id >= requests.length || Object.hasOwn(results, id))
+        throw Error('Invalid Wang preload dispatch');
+      // A cached read may settle in the same microtask. Yield a real turn
+      // between jobs so paint and input can run even when every asset hits.
+      if (i) await (globalThis.scheduler?.yield?.() ?? new Promise(resolve => setTimeout(resolve, 0)));
+      if (closed) throw Error('Wang preload closed');
+      signal?.throwIfAborted();
+      results[id] = await requests[id].run(signal);
+      if (closed) throw Error('Wang preload closed');
+      signal?.throwIfAborted();
+      if (abi === 2) plan = call([0, id]);
+    }
+    if (plan.length) throw Error('Unexpected Wang preload work');
+    return results;
+  }
+  async function run(requests, signal) {
+    if (closed || busy) throw Error('Wang preload closed or busy');
+    signal?.throwIfAborted();
+    if (!requests.length) return [];
+    busy = true;
+    try { return await dispatch(requests, signal); }
+    catch (error) {
+      // A failed batch cannot leak pending tickets into the next one.
+      if (!closed && loaded) w.wang_unload();
+      loaded = false;
+      throw error;
+    } finally { busy = false; }
+  }
+  load();
+  return {run, close};
+}

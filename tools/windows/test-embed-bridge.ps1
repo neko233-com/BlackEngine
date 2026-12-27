@@ -1,7 +1,7 @@
 #requires -Version 7.7
 # Exercise the Windows host's renderer-free C ABI against real Wang WBC.
 [CmdletBinding()]
-param([string[]]$GameplayModule=@())
+param([string[]]$GameplayModule=@(), [switch]$InteropOnly)
 $ErrorActionPreference='Stop'
 $root=(Get-Item "$PSScriptRoot/../..").FullName
 . "$root/tools/wang.ps1"
@@ -66,7 +66,7 @@ int main(int argc,char** argv) try {
         require(argument.size()>2 && argument[1]=='=' && (argument[0]=='2' || argument[0]=='3'),"expected 2=path or 3=path");
         const auto program=read(argument.c_str()+2);
         const bool spritesGame=argument[0]=='2';
-        BeEmbeddedGame game(spritesGame), unchanged(spritesGame);
+        BeGameOwner game(spritesGame,true), unchanged(spritesGame,false);
         game.load(program.data(),program.size());
         unchanged.load(program.data(),program.size());
         require(game.speed(4) && game.speed(0) && !game.speed(5),"game speed protocol");
@@ -93,7 +93,13 @@ int main(int argc,char** argv) try {
     if ($IsMacOS) {
         $apple=& "$root/tools/apple/build-embed.ps1" -Action Status | ConvertFrom-Json
         $library=($apple.targets | Where-Object triple -CEQ 'aarch64-apple-darwin').library
-        if (!$apple.installed -or !$library) { throw 'Build the verified Apple arm64 Wang Embed library before the portable bridge test' }
+        if (!$apple.manifestValid -or !$apple.headerValid -or !$apple.hashesValid -or !$library -or $apple.abiVersion -ne 2) {
+            throw "Invalid Apple Embed libraries or ABI: $($apple.reason)"
+        }
+        if (!$apple.installed) {
+            if (!$InteropOnly -or $apple.reason -cne "compiler-hash-mismatch") { throw "Apple Embed release mismatch: $($apple.reason)" }
+            Write-Warning "Headless WBC interoperability only. Release compiler hash mismatch."
+        }
         $compiler=(Get-Command clang++ -CommandType Application -ErrorAction Stop).Source
         $exe=Join-Path $run.FullName 'bridge'
         Invoke-BeProcess $compiler @('-std=c++17','-Wall','-Wextra','-Werror',"-I$root/tools/ios",$unit,$library,

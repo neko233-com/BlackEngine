@@ -1,6 +1,6 @@
 ---
 name: blackengine-rendering
-description: BlackEngine 渲染与图形：软件光栅参考、WGL/D3D12/GLES/WebGPU 后端边界、3D 场景与材质、PBR 数学库、NPR/PBR 模板、SRP 构建流水线、RenderGraph、PostFX、后处理卷、Wang Shader（*.wshader/wsc）、ShaderGraph、2D Shader、粒子/VFX、VirtualGeometry 与性能档位。用于材质、Shader、后处理、渲染管线与画面验收。
+description: BlackEngine 渲染与图形：软件光栅参考、D3D12/WGL/Vulkan/Metal/WebGPU 后端边界、3D 场景与材质、PBR 数学库、NPR/PBR 模板、SRP 构建流水线、RenderGraph、PostFX、后处理卷、Wang Shader（*.wshader/wsc）、ShaderGraph、2D Shader、粒子/VFX、VirtualGeometry 与性能档位。用于材质、Shader、后处理、渲染管线与画面验收。
 license: MIT
 metadata:
   author: neko233-com
@@ -18,7 +18,7 @@ metadata:
 | 层 | 入口 / 文档 | 边界 |
 | --- | --- | --- |
 | 软件光栅 | `src/render/*`、`docs/bench.md` | 参考实现与离屏回读；透视图元、深度、方向光、阴影 |
-| 原生 GPU 宿主 | WGL（Windows 默认）、D3D12（可选）、Android GLES3、Web WebGPU、iOS Metal 源包 | 各端实测范围见 `docs/windows-graphics.md`、`docs/webgpu-web-validation.md`、`docs/android-player.md` |
+| 原生 GPU 宿主 | Windows 默认 D3D12，可显式选 WGL。Android 与 Linux 使用 Vulkan，macOS 与 iOS 使用 Metal，浏览器单线程优先 WebGPU | 各端实测范围见 `docs/windows-graphics.md`、`docs/webgpu-web-validation.md`、`docs/android-player.md` |
 | 3D 场景 / 材质 | `assets/*.scene`、`docs/scene-format.md`、`docs/scene-gpu.md` | 静态场景可烘焙 upack；动态角色/蒙皮能力分模块 |
 | PBR | `BlackEngine-PBR`、`blackengine-pbr`、`BlackEngine-template-PBR` | 着色数学库；不等于完整 PBR 渲染管线 |
 | NPR / 卡通 | `BlackEngine-template-NPR`、`blackengine-template-npr` | 风格化渲染模板 |

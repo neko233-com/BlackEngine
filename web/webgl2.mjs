@@ -82,7 +82,7 @@ void main() {
   gl_Position=vec4(center*vec2(2,-2)+vec2(-1,1),0,1);
   if (rect.z<0.0) uv.x=1.0-uv.x;
   int tile=int(style.x);
-  // HD layer protocol (shared with WGL/GLES/Metal/WGSL): tile >= 4096
+  // HD layer protocol (shared with WGL/Vulkan/Metal/WGSL): tile >= 4096
   // selects a full-resolution texture-array layer.
   hdLayer=tile>=4096 ? tile-4096 : -1;
   origin=ivec2(tile%16,tile/16)*32;

@@ -31,7 +31,9 @@ vertex Vertex playerVertex(uint i [[vertex_id]], const device float *stream [[bu
     if (pose.w == 100.0f) clip = float4(2,2,2,1);
     const uint rgb = uint((flags & 2u) != 0u && f.state.w >= 0 ? f.state.w : v[6]);
     float3 color = float3(rgb >> 16, (rgb >> 8) & 255, rgb & 255)/255.0f;
-    color *= saturate(f.state.x + max(0.0f, dot(n, -f.light.xyz))*f.light.w);
+    const uint probe = uint(f.action.z);
+    const float3 bounce = float3(probe >> 16, (probe >> 8) & 255, probe & 255) * (0.125f / 255.0f);
+    color *= saturate(f.state.x + max(0.0f, dot(n, -f.light.xyz))*f.light.w + bounce);
     return Vertex{clip,color,uv,flags >> 2u};
 }
 

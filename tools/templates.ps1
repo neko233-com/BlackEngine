@@ -2,8 +2,9 @@
 # Catalog, Hub and agent CLI share one implementation. No execution on List/Create.
 [CmdletBinding()]
 param(
-    [ValidateSet('List','Create','Info','Check','Test','Replay','Build','Play','Verify')][string]$Action='List',
+    [ValidateSet('List','Profiles','Create','Info','Check','Test','Replay','Build','Play','Verify')][string]$Action='List',
     [ValidateSet('demo2d','demo3d')][string]$Id,
+    [ValidateSet('2d','3d','hd2d')][string]$RenderPreset,
     [string]$Project,
     [string]$ApplicationId,
     [switch]$ReportPlayer,
@@ -28,6 +29,13 @@ if ($PSBoundParameters.ContainsKey('ApplicationId')) {
     $identityOptions.ApplicationId = $ApplicationId
 }
 $engine = Split-Path $PSScriptRoot
+if ($Action -in "Create","Profiles") { . "$engine/templates/render-presets.ps1" }
+if ($Action -ne 'Create' -and $RenderPreset) { throw 'RenderPreset requires Create' }
+if ($Action -eq 'Profiles') {
+    $profiles = @(foreach ($name in '2d','3d','hd2d') { Get-BeRenderPreset $name })
+    ConvertTo-Json -InputObject $profiles -Depth 4 -Compress
+    return
+}
 # Only the installed copy has this flag set by the desktop staging script.
 # Never infer it from a missing file, a project option or the environment.
 $desktopTemplates = $false
@@ -157,7 +165,9 @@ function New-TemplateProject($Template,[string]$Path) {
         $projectInfo = [ordered]@{format='blackengine.project/1';name=$name;template=$Template.id;revision=$Template.revision
             entry='src/main.wang';scene='assets/main.scene';graph='assets/game.graph.json';preview='assets/preview.png'}
         if ($ScenePreset -eq 'gameplay') { $projectInfo.gameplay = 'src/gameplay.wang' }
-        $projectInfo | ConvertTo-Json | Set-Content -LiteralPath "$staging/blackengine.project.json" -Encoding utf8NoBOM
+        Install-BeRenderPreset $profile $staging ($ScenePreset -eq 'gameplay')
+        $projectInfo.render = $profile
+        $projectInfo | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath "$staging/blackengine.project.json" -Encoding utf8NoBOM
         [ordered]@{format='be.game/1';title=$name;palette=0;speed=1;width=1920;height=1080} | ConvertTo-Json |
             Set-Content -LiteralPath "$staging/game.settings.json" -Encoding utf8NoBOM
         $null = & "$engine/tools/player-identity.ps1" -Project $staging -Initialize @identityOptions
@@ -177,7 +187,7 @@ function New-TemplateProject($Template,[string]$Path) {
                 Start-Sleep -Milliseconds (60 * (1 -shl $attempt))
             }
         }
-        $projectInfo | ConvertTo-Json -Compress
+        $projectInfo | ConvertTo-Json -Depth 5 -Compress
     } finally {
         if ([IO.Directory]::Exists($staging)) {
             $actual = Get-Item -LiteralPath $staging -Force
@@ -197,6 +207,9 @@ if ([string]::IsNullOrWhiteSpace($Project)) { throw '-Project is required' }
 $path = [IO.Path]::TrimEndingDirectorySeparator($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Project))
 if ($Action -eq 'Create') {
     if (!$Id) { throw 'Create requires -Id demo2d or demo3d' }
+    if (!$RenderPreset) { $RenderPreset = $Id.Substring(4) }
+    $profile = Get-BeRenderPreset $RenderPreset
+    if ($profile.source -ne $Id) { throw 'Incompatible render profile and source template' }
     $item = $catalog.templates | Where-Object id -eq $Id
     New-TemplateProject (Get-Template $item) $path
     exit 0
@@ -243,6 +256,7 @@ if ($Action -eq 'Info') {
     }
     [ordered]@{format='be.project-info/1';scene=[IO.Path]::GetRelativePath($path,$entryPlan.MainScene).Replace('\','/');template=$meta.template;presentation=$mode;player=$identity
         resolution=@($settings.width,$settings.height);speed=$settings.speed;palette=$settings.palette;group=$plan.Group
+        render=if ($meta.PSObject.Properties['render']) { $meta.render } else { $null }
         assets=$assets;output=if ($gameEntry) { "dist/projects/$($identity.applicationId)" } else { $null }
     } | ConvertTo-Json -Depth 4 -Compress
     return

@@ -196,13 +196,112 @@ struct BeEmbeddedGame {
         return int32_t(count/8);
     }
 };
+#include <condition_variable>
+#include <exception>
+#include <mutex>
+#include <system_error>
+
+// One producer, one outstanding command. Calls borrow pointers only until
+// the return barrier. No per-frame allocation or re-entry into the UI pump.
+class BeOwner {
+    std::mutex lock;
+    std::condition_variable wake;
+    std::thread thread;
+    bool closing=false;
+    void* context=nullptr;
+    void (*invoke)(void*)=nullptr;
+    std::exception_ptr failure;
+
+    void loop() {
+        std::unique_lock<std::mutex> guard(lock);
+        for (;;) {
+            wake.wait(guard,[this]{return closing || invoke;});
+            if (closing) return;
+            guard.unlock();
+            try { invoke(context); } catch (...) { failure=std::current_exception(); }
+            guard.lock();
+            context=nullptr;
+            invoke=nullptr;
+            wake.notify_one();
+        }
+    }
+public:
+    explicit BeOwner(bool independent) {
+        if (independent) {
+            try { thread=std::thread([this]{loop();}); }
+            catch (const std::system_error&) { /* Run on caller if OS quota is exhausted. */ }
+        }
+    }
+    bool active() const { return thread.joinable(); }
+    ~BeOwner() {
+        if (!active()) return;
+        { std::lock_guard<std::mutex> guard(lock); closing=true; }
+        wake.notify_one();
+        thread.join();
+    }
+    template<class F> void sync(F fn) {
+        if (!active()) { fn(); return; }
+        std::unique_lock<std::mutex> guard(lock);
+        if (invoke || closing || thread.get_id()==std::this_thread::get_id())
+            throw std::runtime_error("Invalid player handoff");
+        context=&fn;
+        invoke=[](void* ctx){ (*static_cast<F*>(ctx))(); };
+        wake.notify_one();
+        wake.wait(guard,[this]{return !invoke;});
+        if (failure) {
+            auto error=failure;
+            failure=nullptr;
+            std::rethrow_exception(error);
+        }
+    }
+};
+
+class BeGameOwner {
+    BeOwner lane;
+    std::unique_ptr<BeEmbeddedGame> game;
+public:
+    BeGameOwner(bool sprites,bool separate) : lane(separate) {
+        lane.sync([&]{ game=std::make_unique<BeEmbeddedGame>(sprites); });
+    }
+    ~BeGameOwner() { lane.sync([this]{ game.reset(); }); }
+    void load(const uint8_t* bytes,size_t count) { lane.sync([&]{ game->load(bytes,count); }); }
+    bool speed(int32_t value) {
+        bool ok=false;
+        lane.sync([&]{ ok=game->speed(value); });
+        return ok;
+    }
+    bool frame(int32_t ticks,int32_t keys,float* out) {
+        bool ok=false;
+        lane.sync([&]{ ok=game->frame(ticks,keys,out); });
+        return ok;
+    }
+    int32_t sprites(int32_t width,int32_t height,float* out) {
+        int32_t count=-1;
+        lane.sync([&]{ count=game->sprites(width,height,out); });
+        return count;
+    }
+};
 '@
 [IO.File]::WriteAllText($Unit,$source+[Environment]::NewLine)
 if ($CoreOnly) { return }
 Add-Content -LiteralPath $Unit -Encoding utf8NoBOM -Value @'
 
+#ifndef NOMINMAX
 #define NOMINMAX
+#endif
 #include <windows.h>
+static int beFrameOwners() {
+    static const int lanes=[] {
+        MEMORYSTATUSEX memory{};
+        memory.dwLength=sizeof(memory);
+        SYSTEM_POWER_STATUS power{};
+        auto cpus=GetActiveProcessorCount(ALL_PROCESSOR_GROUPS);
+        if (cpus<=1) return 1;
+        if (GetSystemPowerStatus(&power) && power.SystemStatusFlag==1) return 2;
+        return cpus>=6 && GlobalMemoryStatusEx(&memory) && (memory.ullTotalPhys>>20)>=6144 ? 3 : 2;
+    }();
+    return lanes;
+}
 
 template<class Runtime> static void beLoadResource(Runtime& runtime,WORD id) {
     auto resource=FindResourceW(nullptr,MAKEINTRESOURCEW(id),MAKEINTRESOURCEW(10));
@@ -218,20 +317,20 @@ if ($Game) {
 #define BE_PROJECT_GAME 1
 static void* BEGameCreate() {
 #ifdef BE_PROJECT_SPRITES
-    auto game=std::make_unique<BeEmbeddedGame>(true);
+    auto game=std::make_unique<BeGameOwner>(true,beFrameOwners()>1);
 #else
-    auto game=std::make_unique<BeEmbeddedGame>(false);
+    auto game=std::make_unique<BeGameOwner>(false,beFrameOwners()>1);
 #endif
     beLoadResource(*game,313);
     return game.release();
 }
-static void BEGameDestroy(void* game) { delete static_cast<BeEmbeddedGame*>(game); }
+static void BEGameDestroy(void* game) { delete static_cast<BeGameOwner*>(game); }
 static int32_t BEGameSpeed(void* game,int32_t speed) {
-    try { return game && static_cast<BeEmbeddedGame*>(game)->speed(speed); }
+    try { return game && static_cast<BeGameOwner*>(game)->speed(speed); }
     catch (...) { return 0; }
 }
 static int32_t BEGameFrame(void* game,int32_t ticks,int32_t buttons,float* out68) {
-    try { return game && static_cast<BeEmbeddedGame*>(game)->frame(ticks,buttons,out68); }
+    try { return game && static_cast<BeGameOwner*>(game)->frame(ticks,buttons,out68); }
     catch (...) { return 0; }
 }
 '@
@@ -239,7 +338,7 @@ static int32_t BEGameFrame(void* game,int32_t ticks,int32_t buttons,float* out68
 if ($Sprites) {
     Add-Content -LiteralPath $Unit -Encoding utf8NoBOM -Value @'
 static int32_t BEGameSprites(void* game,int32_t width,int32_t height,float* out8192) {
-    try { return game ? static_cast<BeEmbeddedGame*>(game)->sprites(width,height,out8192) : -1; }
+    try { return game ? static_cast<BeGameOwner*>(game)->sprites(width,height,out8192) : -1; }
     catch (...) { return -1; }
 }
 '@

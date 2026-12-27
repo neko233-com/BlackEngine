@@ -8,8 +8,8 @@ Editor 使用宿主平台的图形 API，Player 使用游戏发布目标的图�
 | macOS arm64 | Metal | 原生 Metal 窗口、网格深度和 BE2 几何读回已在 Apple M4 验证。Editor 当前使用 CGL，Metal Player 导出依赖带 Metal API 的 wang-gui 标签 |
 | Linux x64 | Vulkan | X11／XWayland 原生 Player 支持无贴图 3D 构建入口。Linux 本机 GPU 和呈现待验。Editor 使用 GLX |
 | iOS / iPadOS arm64 | Metal | Metal 工程导出。源码、模拟器编译、实际运行和真机签名分别验证 |
-| Android | Vulkan | 主仓 Player 使用原生 OpenGL ES 3。独立 Vulkan 原型曾在 BlueStacks Air 呈现 Demo2D 120 帧，Wang 渲染层接入待完成 |
-| 浏览器 | WebGPU | 优先 WebGPU，按 Web 平台策略支持 WebGL2 |
+| Android | Vulkan | API 26 起使用原生 Vulkan 1.0。构建时校验 SPIR-V，实际呈现与帧耗时须在目标设备上验证 |
+| 浏览器 | WebGPU | 单线程，默认优先 WebGPU。初始化失败时尝试 WebGL2，显式选择时只使用指定后端 |
 
 Windows Vulkan 和 D3D12 另有独立诊断入口。软件光栅用于离线校验和参考比对。
 
@@ -23,9 +23,9 @@ Vulkan 调试使用 `VK_LAYER_KHRONOS_validation` 和 `VK_EXT_debug_utils`。开
 
 ## Android Vulkan 原生宿主
 
-目标是由 Wang AOT 持有 Vulkan 设备、交换链、资源与帧循环。Android 系统边界交付窗口、生命周期和输入事件。可用稳定导出符号接入 NativeActivity，或在需要 Android UI 和服务时复用薄 Activity 适配。两者都能让逐帧数据留在原生 Player。窗口销毁时，渲染线程须先停止使用该窗口。参见 [Android NativeActivity 生命周期](https://developer.android.com/ndk/reference/struct/a-native-activity-callbacks)。
+`PlayerActivity` 接收窗口生命周期和输入，`Vulkan.java` 在 RHI 线程调度帧，`Vulkan.cpp` 通过 JNI 持有 Vulkan 设备、交换链与资源。Wang Embed 负责游戏逻辑。窗口销毁时先停用该表面，保留游戏会话以便恢复。原生生命周期参见 [Android NativeActivity 生命周期](https://developer.android.com/ndk/reference/struct/a-native-activity-callbacks)。
 
-Wang Release 1.0.0 已能生成 AArch64 Android 目标文件。NDK API 26 原型经导出符号隔离和链接裁剪生成了带 NativeActivity 入口的 ELF 共享库，四个加载段均为 16 KiB 对齐。产品化还需要 Wang 的共享库构建模式、稳定 C ABI 符号和库初始化入口，以及 Android 上的生命周期和 Vulkan 呈现验收。
+独立 NativeActivity 原型曾验证 Wang Release 1.0.0 的 AArch64 目标文件和 ELF 对齐。标准 Player 的入口、构建要求与验收命令见 [Android Player](android-player.md)。
 
 Linux 和 Android 共享 Vulkan 命令录制、资源上传和同步规则，各自负责创建平台表面。先证明两个提交槽，按槽回收 CPU 上传区和命令缓冲，按交换链图像回收 present semaphore。避免现有原型中的逐帧姿势数组拷贝和单 fence 串行等待。用同设备同场景比较 CPU/GPU 帧耗时、p95/p99、丢帧和输入延迟；Android 帧节奏可接 AGDK Frame Pacing。参见 [Khronos 帧并行](https://docs.vulkan.org/tutorial/latest/03_Drawing_a_triangle/03_Drawing/03_Frames_in_flight.html)、[swapchain 信号量复用](https://docs.vulkan.org/guide/latest/swapchain_semaphore_reuse.html) 和 [Android Frame Pacing](https://developer.android.com/games/sdk/frame-pacing)。
 

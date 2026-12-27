@@ -181,6 +181,7 @@ function Test-TemplateProject([string]$root,$row) {
     $before=Get-SourceSnapshot $row.source
     $dir="$root/示例 $($row.id)"
     $meta=& $cli -Action Create -Project $dir -Id $row.id | ConvertFrom-Json
+    if ($meta.render.id -cne $row.id.Substring(4)) { throw 'Default render preset mismatch' }
     if ($meta.revision -cne $row.revision -or $meta.template -cne $row.id) { throw 'Revision mismatch' }
     foreach ($file in '.git','.gitmodules','build','dist') {
         if (Test-Path -LiteralPath "$dir/$file") { throw "Unexpected output: $file" }
@@ -237,6 +238,41 @@ function Test-TemplateProject([string]$root,$row) {
     }
     if (Compare-Object $before (Get-SourceSnapshot $row.source)) { throw 'Template source changed' }
 }
+function Test-RenderProfiles([string]$root) {
+    $be = "$PSScriptRoot/be.ps1"
+    $rows = & $be init template | ConvertFrom-Json
+    if (($rows.id -join ',') -cne '2d,3d,hd2d') { throw 'Missing render presets' }
+    foreach ($row in $rows) {
+        $dir = "$root/init $($row.id)"
+        $meta = & $be init template $row.id $dir | ConvertFrom-Json
+        $info = & $cli -Action Info -Project $dir | ConvertFrom-Json
+        $world = $row.id -ne '2d'
+        $sprite = $row.id -ne '3d'
+        if ($info.render.id -cne $row.id -or $meta.render.spatial -ne $world -or
+            $meta.render.sprites -ne $sprite -or ($meta.template -eq 'demo3d') -ne $world) {
+            throw 'Render preset and template disagree'
+        }
+        foreach ($flag in 'dynamicGi','virtualGeometry','virtualShadows') {
+            if ($row.$flag -ne $world -or $info.render.$flag -ne $world -or $meta.render.$flag -ne $world) {
+                throw "Wrong default for $flag in $($row.id)"
+            }
+        }
+        if ([IO.File]::Exists("$dir/src/WorldRender.wang") -ne $world -or
+            [IO.File]::Exists("$dir/src/SpriteRender.wang") -ne $sprite) { throw 'Wrong render entry points' }
+        foreach ($file in 'graphics/VirtualGeometry','render/DynamicGi','render/VirtualShadowMap','render/RayTracingAccel') {
+            if ([IO.File]::Exists("$dir/src/be/$file.wang") -ne $world) { throw "Wrong dependency $file" }
+        }
+        if ([IO.File]::Exists("$dir/src/be/render/SpriteLighting.wang") -ne $sprite -or
+            [IO.File]::Exists("$dir/assets/sprites.png") -ne $sprite) { throw 'Wrong sprite inventory' }
+        if (!$CreateOnly) { & $cli -Action Check -Project $dir }
+    }
+    try {
+        & $cli -Action Create -Project "$root/mismatch" -Id demo2d -RenderPreset 3d
+        throw 'Mismatched profile accepted'
+    } catch { if ($_.Exception.Message -notmatch 'Incompatible render profile') { throw } }
+    if ([IO.Path]::Exists("$root/mismatch")) { throw 'Mismatched profile left output' }
+    'PASS init template 2d, 3d, hd2d and rejected mismatched profile'
+}
 function Test-TemplateIntegrity([string]$root) {
     # Tamper only with a private fixture, without a repository or a compiler.
     $mirror="$root/fixture"
@@ -244,7 +280,7 @@ function Test-TemplateIntegrity([string]$root) {
     [void][IO.Directory]::CreateDirectory("$mirror/templates")
     $scriptPath="$mirror/tools/templates.ps1"
     [IO.File]::Copy($cli,$scriptPath)
-    foreach ($entry in 'catalog.json','previews','sources') {
+    foreach ($entry in 'catalog.json','previews','sources','render-presets.ps1') {
         Copy-Item -LiteralPath "$engine/templates/$entry" -Destination "$mirror/templates" -Recurse -Force
     }
     $source="$mirror/templates/sources/demo2d"
@@ -274,6 +310,7 @@ try {
     $catalog = & $cli -Action List | ConvertFrom-Json
     if (@($catalog).Count -ne 2 -or ($catalog.id -join ',') -cne 'demo2d,demo3d') { throw 'Incomplete catalog' }
     foreach ($row in $catalog) { Test-TemplateProject $run.FullName $row }
+    Test-RenderProfiles $run.FullName
     Test-TemplateIntegrity $run.FullName
 } finally {
     Close-BeRunCache $run

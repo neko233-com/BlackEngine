@@ -47,6 +47,7 @@ struct Behavior {
 }
 
 struct BehaviorClock {
+    var game: UnsafeMutableRawPointer?
     private(set) var table: Behavior?
     private var cursor: Int64 = 0
     private var fraction: UInt64 = 0
@@ -73,7 +74,7 @@ struct BehaviorClock {
         var remaining = ticks
         repeat {
             guard let current = row else { return }
-            let word = BEStep(cursor, remaining, event, current.after, current.next,
+            let word = BEStep(game, cursor, remaining, event, current.after, current.next,
                               current.primary, current.secondary, current.speed)
             cursor = word / 256
             remaining = word % 256

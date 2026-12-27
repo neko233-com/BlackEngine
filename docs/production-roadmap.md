@@ -72,4 +72,4 @@ Q16 纯 Wang `src/render/RtSceneAccel.wang` 与 WebGPU `web/rt_accel.mjs` + `web
 
 ### Android 原生打包与本机验收
 
-Android 构建恢复 Wang Embed 和 OpenGL ES 3。macOS 的本机验收使用 BlueStacks Air，Windows 可用 MuMu 或 BlueStacks。Windows 与 Apple 宿主按各自日志记录验证。参见[构建模块及验收](android-player.md)。
+Android 构建使用 Wang Embed 和 Vulkan 1.0。macOS 的本机验收使用 BlueStacks Air，Windows 可用 MuMu 或 BlueStacks。Windows 与 Apple 宿主按各自日志记录验证。参见[构建模块及验收](android-player.md)。

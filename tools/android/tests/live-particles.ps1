@@ -42,7 +42,7 @@ function Read-Probe([string]$Pattern) {
         if ($start) {
             $current=$log[($start.LineNumber-1)..($log.Count-1)]
             $current | Set-Content -LiteralPath "$out/live-$appPid.log" -Encoding utf8NoBOM
-            if ($current -cmatch 'BE4 active v9[01] |preparation failed|GLES error') { throw 'Unexpected activation or GPU failure' }
+            if ($current -cmatch 'BE4 active v9[01] |preparation failed|Vulkan error|VkResult=') { throw 'Unexpected activation or GPU failure' }
             $match=$current -cmatch $Pattern | Select-Object -Last 1
             if ($match) { return $match }
         }

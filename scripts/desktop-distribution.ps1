@@ -3,7 +3,10 @@
 . "$PSScriptRoot/../tools/bootstrap/runtime.ps1"
 . "$PSScriptRoot/../tools/bootstrap/apps.ps1"
 
+. "$PSScriptRoot/../templates/render-presets.ps1"
 function Get-BeDesktopSeedFiles {
+    'src/WorldRender.wang'
+    foreach ($module in (Get-BeRenderPreset 3d).modules) { "src/be/$module.wang" }
     'blackengine.project.json','game.settings.json','player.settings.json','wang.toml',
     'assets/devices.json','assets/game.graph.json','assets/icon.svg','assets/main.scene','assets/night.scene.json',
     'assets/player.audio.json','assets/player.texture.json','assets/preview.png','assets/stone.texture.json',
@@ -65,6 +68,8 @@ function Get-BeDesktopInputs([string]$Root) {
     'packages/BlackEngine-SimpleCloudServer/vendor/wang-bytes/LICENSE',
     'packages/BlackEngine-SimpleCloudServer/tools/ServiceProbe.wang'
     foreach ($f in Get-BeAgentSkillsInputs $Root) { $f }
+    'templates/render-presets.ps1','templates/WorldRender.wang.in','templates/SpriteRender.wang.in'
+    foreach ($module in (Get-BeRenderPreset hd2d).modules) { "src/$module.wang" }
     'templates/prepare.ps1','templates/prepare-hit.ps1','templates/catalog.json','templates/PROJECT-DESKTOP-AGENTS.md',
     'templates/gameplay.wang.in','templates/sprites.wang.in','templates/sprites.graph.json','templates/devices.json',
     'templates/previews/demo2d.png','templates/previews/demo3d.png','templates/previews/gameplay.png','templates/previews/sprites.png',
@@ -152,7 +157,7 @@ function Get-BeDesktopPlan {
             'tools/diagram.ps1','src/tools/DiagramCli.wang','src/editor/DiagramDesign.wang',
             'tools/build-profile.ps1','src/tools/BuildProfiles.wang')
         if ($Target -cne 'windows-x64') {
-            $inputs+=@('src/core/Deflate.wang','src/core/Image.wang','src/core/Png.wang','src/core/PngDecode.wang',
+            $inputs+=@('src/core/PngDecode.wang',
                 'src/core/PngPalette.wang','src/core/WebP.wang','src/core/Gif.wang','src/core/RasterDecode.wang',
                 'src/graphics/DesktopGL.wang','packages/asset-library/src/Tga.wang','packages/asset-library/src/Gzip.wang',
                 'web/media.mjs','tools/stage-media.ps1')

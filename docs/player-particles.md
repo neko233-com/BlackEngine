@@ -1,6 +1,6 @@
 # Player：世界粒子与 Canvas
 
-适用于 Demo3D / Demo2D 的 GPU gameplay 工程。Windows 提供 D3D12 / WGL，Android 走原生 GLES 3，Web 为 WebGPU HTML。iOS 导出包含 Metal 实现，尚无真机验证。以 **Tools → Particle Inspector…** 打开编辑器面板，选中 **Enable particles**，保存后重新 Play。3D 默认在世界中发射，需盖在画面上时勾选 **Canvas**；2D 仅允许 Canvas。检查器可用同一个 Wang 发射器预览前 120 步，但这是发射器局部视图。查看实际遮挡和位置需要运行游戏。
+适用于 Demo3D / Demo2D 的 GPU gameplay 工程。Windows 的 Wang Embed Player 暂不支持启用粒子的工程。Android 使用 Vulkan，Web 使用 WebGPU。iOS 导出包含 Metal 实现，尚无真机验证。以 **Tools → Particle Inspector…** 打开编辑器面板，选中 **Enable particles**，保存后重新 Play。3D 默认在世界中发射，需盖在画面上时勾选 **Canvas**；2D 仅允许 Canvas。检查器可用同一个 Wang 发射器预览前 120 步，但这是发射器局部视图。查看实际遮挡和位置需要运行游戏。
 
 需要在运行中修改时，先确保第一次构建启用了粒子，再使用 [BPK4 粒子热更](live-particle-settings.md)。也可以直接在项目中新建 `assets/particles.json`：
 

@@ -45,12 +45,14 @@ if ($Bundle -and (!$UpdateUrl -or !$PublicKey)) { throw 'BE4 requires an HTTPS U
 . "$PSScriptRoot/wang.ps1"
 if ($PSBoundParameters.ContainsKey('GamepadMap') -and !$Game) { throw 'GamepadMap requires -Game' }
 $GamepadMap = & "$PSScriptRoot/gamepad-map.ps1" -Map $GamepadMap
-if (!$Game -or !$Sprites -or !$Project) {
-    throw 'iOS export requires a sprites project with wang-embed (-Game -Sprites -Project <dir>).'
+if (!$Game -or !$Project) {
+    throw 'iOS export requires a Wang gameplay project (-Game -Project <dir>).'
 }
 if (!$BaseScene) { throw 'Project gameplay requires BaseScene' }
 if (!$Identity) { throw 'iOS project gameplay requires project identity' }
-if (!$BaseTexture) { throw 'Sprites requires Game and BaseTexture' }
+if ($Sprites -and !$BaseTexture) { throw 'Sprites requires Game and BaseTexture' }
+$template=(Get-Content -Raw -LiteralPath "$Project/blackengine.project.json" | ConvertFrom-Json).template
+if ($template -cnotin 'demo2d','demo3d' -or ($template -ceq 'demo2d') -ne $Sprites.IsPresent) { throw 'iOS template and pipeline disagree' }
 $gameplay = (Get-Content -Raw -LiteralPath "$Project/blackengine.project.json" | ConvertFrom-Json).gameplay
 if ($gameplay -isnot [string] -or $gameplay -cnotin 'src/gameplay.wang','src/GamePlay.wang' -or !(Test-Path -LiteralPath "$Project/$gameplay" -PathType Leaf)) {
     throw "Invalid or missing Wang gameplay entry: $gameplay"
@@ -107,8 +109,12 @@ try {
         & "$PSScriptRoot/update-player.ps1" -Audio -ValidatePayload ([IO.File]::ReadAllBytes("$player/default.beaudio"))
     }
     $depth = 1
-    Copy-Item -LiteralPath $BaseTexture -Destination "$player/default.betex"
-    & "$PSScriptRoot/update-player.ps1" -Texture -Sprites -ValidatePayload ([IO.File]::ReadAllBytes("$player/default.betex")) -LayerCount ([ref]$depth)
+    if ($BaseTexture) {
+        Copy-Item -LiteralPath $BaseTexture -Destination "$player/default.betex"
+    } else {
+        [IO.File]::WriteAllBytes("$player/default.betex",[Convert]::FromHexString('425458310100000001000000FFFFFFFF'))
+    }
+    & "$PSScriptRoot/update-player.ps1" -Texture -Sprites:$Sprites -ValidatePayload ([IO.File]::ReadAllBytes("$player/default.betex")) -LayerCount ([ref]$depth)
     if ($null -ne $mainData) { [IO.File]::WriteAllBytes("$player/main.bemesh",$mainData) }
     $mesh = Get-Item -LiteralPath $BaseScene
     if ($mesh.PSIsContainer -or $mesh.Length -gt 8650836) { throw 'Invalid embedded BE2 size' }
@@ -148,7 +154,7 @@ try {
         $spec = $pattern.Replace($spec,[Text.RegularExpressions.MatchEvaluator]{ param($match) "        ${field}: $value" })
     }
     $app | ConvertTo-Json | Set-Content -LiteralPath "$temp/player-identity.json" -Encoding utf8NoBOM
-    foreach ($name in 'Player.metal','Player.swift','PlayerUI.swift','PadState.swift','AppleGamepad.swift','PlayerAudio.swift','Behavior.swift','Feed.swift','BundleFeed.swift','UpdateSignature.swift','Bem3.swift') { Copy-Item -LiteralPath "$PSScriptRoot/ios/$name" -Destination $player }
+    foreach ($name in 'Player.metal','Player.swift','MetalSubmission.swift','PlayerUI.swift','PadState.swift','AppleGamepad.swift','PlayerAudio.swift','Behavior.swift','Feed.swift','BundleFeed.swift','UpdateSignature.swift','Bem3.swift') { Copy-Item -LiteralPath "$PSScriptRoot/ios/$name" -Destination $player }
     if ($UpdateUrl -or $PublicKey) {
         $uri = [uri]$UpdateUrl
         if (!$PublicKey -or !$uri.IsAbsoluteUri -or !$uri.Host -or $uri.Scheme -ne 'https' -or $uri.UserInfo -or $uri.Query -or $uri.Fragment) {
@@ -164,6 +170,7 @@ try {
         @{ url=$uri.AbsoluteUri; spki=[Convert]::ToBase64String($der); bundle=[bool]$Bundle; assetGroup=$AssetGroup } | ConvertTo-Json | Set-Content "$player/updates.json"
     }
     Copy-Item -LiteralPath "$PSScriptRoot/ios/WangGame.swift" -Destination $player
+    "let beSpritePipeline: Int32 = $([int]$Sprites.IsPresent)" | Add-Content "$player/SceneBuild.swift"
     Copy-Item -LiteralPath "$PSScriptRoot/ios/WangEmbed.h" -Destination $player
     $deviceEmbedDir=[IO.Directory]::CreateDirectory("$temp/Embed/ios-device").FullName
     $simulatorEmbedDir=[IO.Directory]::CreateDirectory("$temp/Embed/ios-simulator").FullName
@@ -203,8 +210,8 @@ int32_t BEGameTexts(void *game, int32_t width, int32_t height, float *out, int32
 int32_t BEGameLayout(void *game, int32_t top, int32_t bottom, int32_t left, int32_t right, int32_t capLeft, int32_t capTop, int32_t capRight, int32_t capBottom);
 float *BEGeometry(int32_t *count);
 void BEFree(float *ptr);
-float BEYaw(int64_t elapsed);
-int64_t BEStep(int64_t cursor, int64_t ticks, int64_t event, int64_t after,
+float BEYaw(void *game, int64_t elapsed);
+int64_t BEStep(void *game, int64_t cursor, int64_t ticks, int64_t event, int64_t after,
                int64_t next, int64_t primary, int64_t secondary, int64_t speed);
 '@ | Set-Content "$player/Bridge.h"
     if ($spec -cnotmatch '(?m)^    wanglib:\s*$') {

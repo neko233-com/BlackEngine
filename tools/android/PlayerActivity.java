@@ -1,7 +1,8 @@
 package com.blackengine.player;
 
 import android.app.Activity;
-import android.opengl.GLSurfaceView;
+import android.view.Surface;
+import android.view.SurfaceView;
 import android.os.Bundle;
 import android.util.Log;
 import android.hardware.input.InputManager;
@@ -10,34 +11,27 @@ import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.View;
 import android.view.WindowManager;
-import java.io.BufferedReader;
-import java.io.InputStreamReader;
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
-import java.nio.FloatBuffer;
-import java.nio.charset.StandardCharsets;
-import javax.microedition.khronos.egl.EGLConfig;
-import javax.microedition.khronos.opengles.GL10;
-import static android.opengl.GLES30.*;
 
-/** Android lifecycle and GL presentation. The Wang AOT library owns geometry and animation. */
-public final class PlayerActivity extends Activity implements GLSurfaceView.Renderer, InputManager.InputDeviceListener {
+/** Android lifecycle and Vulkan presentation. Wang owns the game session. */
+public final class PlayerActivity extends Activity implements Vulkan.Renderer, InputManager.InputDeviceListener {
     private InputManager inputs;
     private boolean acceptingInput;
     static { System.loadLibrary("wang_embed"); System.loadLibrary("blackengine"); }
-    private static native void initialize();
-    private static native float[] geometry();
-    private static native float yaw(long elapsedMillis);
-    private static native long step(long cursor, long ticks, long event, long after, long next,
-                                    long primary, long secondary, long speed);
-    private final PlayerBehavior behavior = new PlayerBehavior(PlayerActivity::step);
-    private int liftLocation, posesLocation, fitLocation;
+    private Vulkan rhi;
+    private long device;
+    private String renderer;
+    final String rendererName() { return renderer; }
     private PlayerGame game;
-    private final SpriteBatch sprites = PlayerConfig.SPRITES ? new SpriteBatch() : null;
+    private PlayerBehavior behavior;
+    private FramePipeline pipeline;
+    private SceneFrame nextFrame, otherFrame;
+    private volatile boolean destroyed;
+    private final Runnable releaseGame = () -> { if (game != null) game.close(); };
     // No retained ParticleBatch field descriptor: inactive APKs omit that class.
     private Object particles;
-    private Object post; // Likewise, PostPass and its shaders ship only when enabled.
     private int particleSample = -1;
     private PlayerControls controls;
     private boolean referenceGame;
@@ -46,14 +40,15 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
     private UpdateManifest.Texture liveTexture;
     private static final String TAG = "BlackEngine";
     private final PlayerUpdate updates = new PlayerUpdate();
-    private GLSurfaceView view;
+    private SurfaceView view;
     private boolean paused;
-    private int program, frameLocation, width, height, vertexCount, vertexBuffer, activeVersion, rejectedVersion;
+    private int width, height, vertexCount, meshId, activeVersion, rejectedVersion;
     private int textureId, textureVersion, rejectedTextureVersion;
     private int bundleColor = -1;
     private BundleStore.Release failedUpload;
     private float ambient;
-    private long frame, last, elapsed, started, cpuTotal;
+    private long frame, last, elapsed, started, cpuTotal, workerCpu;
+    final long workerCpuNanos() { return workerCpu; }
     private ByteBuffer probe;
     private volatile PlayerAudio audio;
     private UpdateManifest.Bank baseBank, bank;
@@ -61,6 +56,8 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
         game = PlayerConfig.GAME ? new PlayerGame(getAssets()) : null;
+        if (game == null) throw new IllegalStateException("Android requires a Wang session");
+        behavior = new PlayerBehavior(game::behaviorStep);
         PlayerLog.start(this);
         if (getIntent().getBooleanExtra("beProbe", false)) {
             IdentityProbe.report(this);
@@ -70,10 +67,22 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
         referenceGame = PlayerConfig.DEVELOPMENT && probe != null && getIntent().getBooleanExtra("beGameProbe", false);
         if (PlayerConfig.PARTICLES && PlayerConfig.DEVELOPMENT && probe != null && getIntent().getBooleanExtra("beParticles", false))
             particleSample = 0;
-        view = new GLSurfaceView(this);
-        view.setEGLContextClientVersion(3);
-        view.setEGLConfigChooser(8, 8, 8, 8, 24, 0);
-        view.setRenderer(this);
+        android.app.ActivityManager manager = (android.app.ActivityManager)getSystemService(ACTIVITY_SERVICE);
+        android.app.ActivityManager.MemoryInfo memory = new android.app.ActivityManager.MemoryInfo();
+        if (manager != null) manager.getMemoryInfo(memory);
+        android.os.PowerManager power = (android.os.PowerManager)getSystemService(POWER_SERVICE);
+        int cores = Runtime.getRuntime().availableProcessors();
+        boolean lowPower = power == null || power.isPowerSaveMode() ||
+                (android.os.Build.VERSION.SDK_INT >= 29 &&
+                 power.getCurrentThermalStatus() >= android.os.PowerManager.THERMAL_STATUS_SEVERE);
+        pipeline = new FramePipeline(FramePipeline.select(cores, memory.totalMem, lowPower));
+        nextFrame = new SceneFrame();
+        otherFrame = pipeline.mode == FramePipeline.Mode.SOLO ? nextFrame : new SceneFrame();
+        Log.i(TAG, "Android frames=" + pipeline.mode + " cores=" + cores + " memory=" + memory.totalMem +
+                " powerSave=" + lowPower + " RHI=BE-RHI Vulkan");
+        view = new SurfaceView(this);
+        view.getHolder().setFormat(android.graphics.PixelFormat.RGBA_8888);
+        rhi = new Vulkan(view.getHolder(),this);
         if (game != null) {
             inputs = (InputManager)getSystemService(INPUT_SERVICE);
             controls = new PlayerControls(this, game, cue -> action(cue, false), this::toggleGameplayPause);
@@ -171,8 +180,10 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
             controls.setGameplayPaused(gameplayPaused);
             controls.release();
         }
-        view.queueEvent(() -> {
-            game.pauseTransition();
+        rhi.enqueue(() -> {
+            if (destroyed) return;
+            pipeline.invalidate();
+            pipeline.game(game::pauseTransition);
             controls.update(game.poses);
         });
     }
@@ -205,7 +216,7 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
         }
         if (event.getActionMasked() != MotionEvent.ACTION_MOVE)
             return super.dispatchGenericMotionEvent(event);
-        // Keep the full coalesced history: a short flick can start and end between GL frames.
+        // Keep the full coalesced history: a short flick can start and end between frames.
         int rising=0;
         synchronized (game.input) {
             for (int h=0;h<event.getHistorySize();h++) rising |= samplePad(event,h);
@@ -222,11 +233,13 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
         }
     }
 
-    private void traceState(String source) {
+    private void traceState(String source) { traceState(source, frame); }
+
+    private void traceState(String source, long number) {
         if ((PlayerConfig.DEVELOPMENT || probe != null) && behavior.active()) {
             Log.i(TAG, "Behavior " + source + " id=" + behavior.id() + " age=" + behavior.age() +
                     " phase=" + behavior.phase() + " rgb=" + behavior.rgb() + " lift=" + behavior.lift() +
-                    " paused=" + paused + " frame=" + frame);
+                    " paused=" + paused + " frame=" + number);
         }
     }
 
@@ -234,17 +247,19 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
         PlayerAudio player = audio;
         // A cue belongs to one complete rendered generation.
         if (player == null) return;
-        view.queueEvent(() -> {
-            if (player != audio) return;
+        rhi.enqueue(() -> {
+            if (destroyed || player != audio) return;
+            pipeline.awaitGame();
             if (behavior.active()) {
-                behavior.event(cue);
+                pipeline.invalidate();
+                pipeline.game(() -> behavior.event(cue));
                 traceState(cue == 1 ? "primary" : "secondary");
             } else if (tap) {
+                pipeline.invalidate();
                 paused = !paused;
                 if (PlayerConfig.DEVELOPMENT) Log.i(TAG, "Tap paused=" + paused);
             }
             player.play(bank, cue);
-            view.requestRender();
         });
     }
 
@@ -257,11 +272,12 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
         updates.start(getApplicationContext());
         getWindow().getDecorView().setSystemUiVisibility(View.SYSTEM_UI_FLAG_FULLSCREEN
                 | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY);
-        view.queueEvent(() -> {
+        rhi.enqueue(() -> {
+            pipeline.invalidate();
             last = 0;
             traceState("resume");
         });
-        view.onResume();
+        rhi.resume();
     }
 
     @Override public void onWindowFocusChanged(boolean focused) {
@@ -271,8 +287,8 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
 
     @Override protected void onDestroy() {
         PlayerLog.info(PlayerLog.Event.DESTROY,0);
-        // onPause has already suspended the renderer and drained the last in-flight step.
-        if (game != null) game.close();
+        destroyed = true;
+        rhi.shutdown();
         super.onDestroy();
     }
 
@@ -281,68 +297,46 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
         acceptingInput = false;
         if (inputs != null) inputs.unregisterInputDeviceListener(this);
         releaseInput();
+        rhi.pause();
         audio.close();
         audio = null;
         updates.stop();
-        view.onPause();
         super.onPause();
     }
 
-    private int shader(int kind, String name) {
-        StringBuilder text = new StringBuilder();
-        try (BufferedReader in = new BufferedReader(new InputStreamReader(
-                getAssets().open(name), StandardCharsets.UTF_8))) {
-            String line;
-            while ((line = in.readLine()) != null) text.append(line).append('\n');
-        } catch (IOException e) {
-            throw new IllegalStateException("Cannot read shader " + name, e);
+    @Override public void pauseFrames() {
+        pipeline.invalidate();
+        last = 0;
+    }
+
+    @Override public void closeSurface() {
+        try { pauseFrames(); }
+        finally {
+            long previous = device;
+            device = 0;
+            meshId = textureId = 0;
+            if (previous != 0) Vulkan.close(previous);
         }
-        int id = glCreateShader(kind);
-        glShaderSource(id, text.toString());
-        glCompileShader(id);
-        int[] ok = new int[1];
-        glGetShaderiv(id, GL_COMPILE_STATUS, ok, 0);
-        if (ok[0] == 0) throw new IllegalStateException(glGetShaderInfoLog(id));
-        return id;
     }
 
-    private int link(String pipeline) {
-        int vertex = shader(GL_VERTEX_SHADER, pipeline + ".vert");
-        int fragment = shader(GL_FRAGMENT_SHADER, pipeline + ".frag");
-        int program = glCreateProgram();
-        glAttachShader(program, vertex);
-        glAttachShader(program, fragment);
-        glLinkProgram(program);
-        glDeleteShader(vertex);
-        glDeleteShader(fragment);
-        int[] id = new int[1];
-        glGetProgramiv(program, GL_LINK_STATUS, id, 0);
-        if (id[0] == 0) throw new IllegalStateException(glGetProgramInfoLog(program));
-        return program;
-    }
+    @Override public void closeSession() { pipeline.close(releaseGame); }
 
-    @Override public void onSurfaceCreated(GL10 ignored, EGLConfig config) {
-        program = link(sprites == null ? "player" : "sprite");
-        if (PlayerConfig.POST) post = new PostPass(link("post"));
-        glUseProgram(program);
-        frameLocation = glGetUniformLocation(program, "frame");
-        posesLocation = glGetUniformLocation(program, "poses[0]");
-        fitLocation = glGetUniformLocation(program, "gameFit");
-        if (sprites == null && (posesLocation < 0 || fitLocation < 0)) throw new IllegalStateException("missing actor uniforms");
-        liftLocation = glGetUniformLocation(program, "lift");
-        if (sprites == null && liftLocation < 0) throw new IllegalStateException("missing lift uniform");
+    @Override public void openSurface(Surface surface) {
+        pipeline.invalidate();
+        device = Vulkan.open(surface, getAssets(), PlayerConfig.SPRITES,
+                PlayerConfig.PARTICLES, PlayerConfig.POST, probe != null);
+        if (device == 0) throw new IllegalStateException("Cannot open Vulkan surface");
+        renderer = Vulkan.name(device);
         failedUpload = null;
-        vertexBuffer = rejectedVersion = textureId = rejectedTextureVersion = 0;
-        glUniform1i(glGetUniformLocation(program, "detailMap"), 0);
-        // On GL context recreation, restore the actual active pair. Do not briefly
-        // rebind the embedded state machine or consume elapsed background time.
+        rejectedVersion = rejectedTextureVersion = 0;
+        // A new Surface must restore the active asset pair without rebinding
+        // the embedded state machine or consuming elapsed background time.
         float[] mesh = liveMesh;
         UpdateManifest.Texture base = liveMesh == null && PlayerConfig.BUNDLED
                 ? PlayerUpdate.bundledTexture(this) : liveTexture;
         boolean independent = !PlayerConfig.BUNDLE_MODE && (PlayerConfig.DEVELOPMENT || !PlayerConfig.URL.isEmpty());
         int layers = independent || base == null ? 1 : base.layers;
         if (mesh == null) {
-            initialize();
             if (PlayerConfig.SCENE_BYTES != 0) {
                 try (java.io.InputStream source = getAssets().open("base.bemesh")) {
                     mesh = UpdateManifest.bundledScene(source, PlayerConfig.SCENE_BYTES, PlayerConfig.SCENE_HASH, layers);
@@ -351,8 +345,7 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
                 }
                 Log.i(TAG, "BE2 bundled sha256=" + PlayerConfig.SCENE_HASH + " bytes=" + PlayerConfig.SCENE_BYTES);
             } else {
-                mesh = geometry();
-                UpdateManifest.validateScene(mesh, layers);
+                throw new IllegalStateException("Missing packaged scene");
             }
         } else {
             UpdateManifest.validateScene(mesh, layers);
@@ -361,116 +354,67 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
             uploadTexture(base);
             if (liveMesh == null) Log.i(TAG, "BE3 bundled size=" + base.width + "x" + base.height + " layers=" + base.layers);
         } else {
-            uploadTexture(1, 1, 1, ByteBuffer.wrap(new byte[] {-1, -1, -1, -1}));
+            bindTexture(Vulkan.texture(device,1,1,1,new byte[] {-1,-1,-1,-1},0));
         }
-        if ((probe != null || PlayerConfig.DEVELOPMENT) && game == null) {
-            PlayerBehavior.verify(PlayerActivity::step);
-            Log.i(TAG, "Wang AOT behavior vectors passed");
-        }
-        if (game != null && liveMesh == null) {
-            game.open(referenceGame);
-            if (referenceGame) Log.i(TAG, sprites != null ? "Wang AOT sprite movement and reset passed" :
+        if (liveMesh == null) {
+            pipeline.game(() -> {
+                game.open(referenceGame);
+                if (probe != null || PlayerConfig.DEVELOPMENT) {
+                    PlayerBehavior.verify(game::behaviorStep);
+                    Log.i(TAG, "Wang AOT behavior vectors passed");
+                }
+            });
+            if (referenceGame) Log.i(TAG, PlayerConfig.SPRITES ? "Wang AOT sprite movement and reset passed" :
                     "Wang AOT 24 right, pickup and reset passed");
         }
-        if (sprites != null) sprites.open(program);
-        else {
-            glEnable(GL_DEPTH_TEST);
-            glEnable(GL_CULL_FACE);
-        }
-        bindGeometry(sprites == null ? prepareGeometry(mesh) : 0, mesh, true);
-        if (PlayerConfig.PARTICLES)
+        bindGeometry(!PlayerConfig.SPRITES ? prepareGeometry(mesh) : 0, mesh, true);
+        if (PlayerConfig.PARTICLES && particles == null)
             particles = PlayerConfig.DEVELOPMENT ?
                     new ParticleProbe(probe != null && getIntent().getBooleanExtra("beLiveParticles", false)) :
                     new ParticleBatch();
-        glClearColor(21f / 255f, 33f / 255f, 56f / 255f, 1f);
-        checkGL();
-        PlayerLog.info(PlayerLog.Event.GLES_READY,vertexCount / 3);
-        Log.i(TAG, glGetString(GL_VERSION) + " renderer=" + glGetString(GL_RENDERER) +
-                (sprites == null ? " triangles=" + vertexCount / 3 : " pipeline=sprites") + " probe=" + (probe != null));
+        PlayerLog.info(PlayerLog.Event.VULKAN_READY,vertexCount / 3);
+        Log.i(TAG, "Vulkan 1.0 renderer=" + renderer +
+                (!PlayerConfig.SPRITES ? " triangles=" + vertexCount / 3 : " pipeline=sprites") + " probe=" + (probe != null));
         frame = cpuTotal = last = 0;
     }
 
     private int prepareGeometry(float[] data) {
-        int start = PlayerBehavior.vertexStart(data);
-        int count = (data.length - start) / 11;
-        FloatBuffer buffer = ByteBuffer.allocateDirect(count * 44)
-                .order(ByteOrder.nativeOrder()).asFloatBuffer();
-        buffer.put(data, start, count * 11);
-        buffer.position(0);
-        int[] id = new int[1];
-        glGenBuffers(1, id, 0);
-        glBindBuffer(GL_ARRAY_BUFFER, id[0]);
-        glBufferData(GL_ARRAY_BUFFER, count * 44, buffer, GL_STATIC_DRAW);
-        // Do not change the live attribute bindings until the new GPU buffer is complete.
-        try { checkGL(); }
-        catch (IllegalStateException e) {
-            glDeleteBuffers(1, id, 0);
-            glBindBuffer(GL_ARRAY_BUFFER, vertexBuffer);
-            throw e;
-        }
-        return id[0];
+        return Vulkan.mesh(device,data,PlayerBehavior.vertexStart(data));
     }
 
     private void bindGeometry(int buffer, float[] data, boolean cold) {
-        if (sprites != null) {
+        if (PlayerConfig.SPRITES) {
             // Retain the verified companion BE2 for bundle integrity only, never draw it.
             liveMesh = data;
             return;
         }
-        glBindBuffer(GL_ARRAY_BUFFER, buffer);
-        int[] sizes = {3, 3, 1, 3, 1};
-        for (int i = 0, offset = 0; i < sizes.length; ++i) {
-            glEnableVertexAttribArray(i);
-            glVertexAttribPointer(i, sizes[i], GL_FLOAT, false, 44, offset);
-            offset += 4 * sizes[i];
-        }
-        glUniformMatrix4fv(glGetUniformLocation(program, "vp"), 1, false, data, 0);
-        glUniform4fv(glGetUniformLocation(program, "sun"), 1, data, 16);
         ambient = data[20];
         vertexCount = (data.length - PlayerBehavior.vertexStart(data)) / 11;
         if (data != liveMesh) {
-            traceState("before");
-            boolean retained = behavior.bind(data, cold);
+            pipeline.game(() -> {
+                traceState("before");
+                boolean retained = behavior.bind(data, cold);
+                traceState(retained ? "retained" : "initial");
+            });
             liveMesh = data;
-            traceState(retained ? "retained" : "initial");
         }
-        int previous = vertexBuffer;
-        vertexBuffer = buffer;
-        if (previous != 0) glDeleteBuffers(1, new int[]{previous}, 0);
+        int previous = meshId;
+        meshId = buffer;
+        if (previous != 0) Vulkan.release(device,previous);
     }
 
-    private void uploadTexture(int w, int h, int layers, ByteBuffer pixels) {
-        bindTexture(prepareTexture(w, h, layers, pixels));
-    }
-
-    private int prepareTexture(int w, int h, int layers, ByteBuffer pixels) {
-        int[] id = new int[1];
-        glActiveTexture(GL_TEXTURE0);
-        glGenTextures(1, id, 0);
-        glBindTexture(GL_TEXTURE_2D_ARRAY, id[0]);
-        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
-        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_S, GL_REPEAT);
-        glTexParameteri(GL_TEXTURE_2D_ARRAY, GL_TEXTURE_WRAP_T, GL_REPEAT);
-        glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, w, h, layers, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
-        try { checkGL(); }
-        catch (IllegalStateException e) {
-            glDeleteTextures(1, id, 0);
-            glBindTexture(GL_TEXTURE_2D_ARRAY, textureId);
-            throw e;
-        }
-        return id[0];
+    private int prepareTexture(UpdateManifest.Texture texture) {
+        return Vulkan.texture(device,texture.width,texture.height,texture.layers,texture.data,12);
     }
 
     private void bindTexture(int texture) {
         int previous = textureId;
         textureId = texture;
-        if (previous != 0) glDeleteTextures(1, new int[]{previous}, 0);
+        if (previous != 0) Vulkan.release(device,previous);
     }
 
     private void uploadTexture(UpdateManifest.Texture texture) {
-        // Android JNI uses the heap buffer position, skipping the 12-byte header without another copy.
-        uploadTexture(texture.width, texture.height, texture.layers, ByteBuffer.wrap(texture.data, 12, texture.data.length - 12));
+        bindTexture(prepareTexture(texture));
         liveTexture = texture;
     }
 
@@ -479,27 +423,27 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
 
     // BPQ1 four-tier presentation scaling; simulation ticks stay fixed.
     private void applyQuality(int[] quality) {
-        if (view == null || view.getHolder() == null) return;
-        int w = view.getWidth(), h = view.getHeight();
-        if (w <= 0 || h <= 0) return;
         int percent = quality == null ? 100 : Math.max(50, Math.min(200, quality[2]));
-        int rw = Math.max(64, (w * percent) / 100);
-        int rh = Math.max(64, (h * percent) / 100);
-        view.getHolder().setFixedSize(rw, rh);
+        view.post(() -> {
+            if (destroyed) return;
+            int w = view.getWidth(), h = view.getHeight();
+            if (w <= 0 || h <= 0) return;
+            int rw = Math.max(64, (w * percent) / 100);
+            int rh = Math.max(64, (h * percent) / 100);
+            view.getHolder().setFixedSize(rw, rh);
+        });
     }
 
-    private void applyBundle() {
-        BundleStore owner = PlayerUpdate.store;
-        if (owner == null) return;
-        BundleStore.Release next = owner.next();
-        if (next == null || next.index.version <= activeVersion || next == failedUpload) return;
-        int buffer = 0, texture = 0;
-        long staged = 0;
-        int space = 0;
-        boolean committed, applied = false;
-        try {
-            // Acquire (or borrow) a clock before changing anything on screen.
-            // A null settings array requests the compiled defaults for BPK1..3.
+    // A bundle boundary is fenced. The RHI owner prepares uploads and commits
+    // the signed release. Every operation involving Wang stays on Game.
+    private final class GameRelease {
+        final BundleStore.Release next;
+        long staged;
+        int space;
+        boolean applied;
+        GameRelease(BundleStore.Release next) { this.next = next; }
+
+        void prepare() {
             if (PlayerConfig.PARTICLES) {
                 int[] settings = next.catalog.emitter();
                 staged = ParticleBatch.candidate(game.emitter, settings);
@@ -508,29 +452,53 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
                 int expected = settings == null ? game.particleMode() : settings[0] == 0 ? 0 : settings[1] + 1;
                 if (space != expected) throw new IllegalStateException("Wrong emitter space");
             }
-            // Do not modify live vertex pointers, uniforms or ownership until both uploads succeed.
-            if (sprites == null) buffer = prepareGeometry(next.mesh);
-            UpdateManifest.Texture image = next.texture;
-            texture = prepareTexture(image.width, image.height, image.layers, ByteBuffer.wrap(image.data, 12, image.data.length - 12));
-            // One GL-thread transaction: no simulation steps while the new speed is provisional.
-            if (game != null) {
-                game.setSpeed(next.catalog.speed);
-                int[] quality = next.catalog.quality();
-                if (quality != null) game.quality = quality;
-                applied = true;
-            }
-            committed = owner.commit(next);
-        } catch (IOException | IllegalStateException error) {
+        }
+        void apply() {
+            if (game == null) return;
+            game.setSpeed(next.catalog.speed);
+            applied = true;
+            int[] quality = next.catalog.quality();
+            if (quality != null) game.quality = quality;
+        }
+        void rollback() {
             if (PlayerConfig.PARTICLES && staged != 0 && staged != game.emitter) ParticleBatch.destroy(staged);
             if (applied) {
                 game.setSpeed(activeSpeed);
                 game.quality = activeQualityTier < 0 ? null : cachedQuality;
-                applyQuality(game.quality);
             }
-            glBindTexture(GL_TEXTURE_2D_ARRAY, textureId);
-            glBindBuffer(GL_ARRAY_BUFFER, vertexBuffer);
-            if (texture != 0) glDeleteTextures(1, new int[]{texture}, 0);
-            if (buffer != 0) glDeleteBuffers(1, new int[]{buffer}, 0);
+        }
+        void publish() {
+            if (PlayerConfig.PARTICLES) {
+                long previous = game.emitter;
+                game.emitter = staged;
+                game.particleSpace = space;
+                if (previous != staged) ParticleBatch.destroy(previous);
+                if (PlayerConfig.DEVELOPMENT)
+                    ((ParticleProbe)particles).activated(game,next.index.version,previous == staged);
+            }
+        }
+    }
+
+    private void applyBundle() {
+        BundleStore owner = PlayerUpdate.store;
+        if (owner == null) return;
+        BundleStore.Release next = owner.next();
+        if (next == null || next.index.version <= activeVersion || next == failedUpload) return;
+        int buffer = 0, texture = 0;
+        GameRelease candidate = new GameRelease(next);
+        boolean committed;
+        try {
+            pipeline.game(candidate::prepare);
+            // Do not modify live vertex pointers, uniforms or ownership until both uploads succeed.
+            if (!PlayerConfig.SPRITES) buffer = prepareGeometry(next.mesh);
+            texture = prepareTexture(next.texture);
+            pipeline.game(candidate::apply);
+            committed = owner.commit(next);
+        } catch (IOException | IllegalStateException error) {
+            pipeline.game(candidate::rollback);
+            if (candidate.applied) applyQuality(game.quality);
+            if (texture != 0) Vulkan.release(device,texture);
+            if (buffer != 0) Vulkan.release(device,buffer);
             owner.reject(next);
             failedUpload = next;
             Log.w(TAG, "BE4 preparation failed; keeping v" + activeVersion, error);
@@ -538,14 +506,7 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
             return;
         }
         failedUpload = null;
-        if (PlayerConfig.PARTICLES) {
-            long previous = game.emitter;
-            game.emitter = staged;
-            game.particleSpace = space;
-            if (previous != staged) ParticleBatch.destroy(previous);
-            if (PlayerConfig.DEVELOPMENT)
-                ((ParticleProbe)particles).activated(game,next.index.version,previous == staged);
-        }
+        pipeline.game(candidate::publish);
         bindGeometry(buffer, next.mesh, !committed);
         liveTexture = next.texture;
         bindTexture(texture);
@@ -591,7 +552,7 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
         PlayerUpdate.Scene next = PlayerUpdate.scene;
         if (next == null || next.version <= activeVersion || next.version == rejectedVersion) return;
         try {
-            bindGeometry(sprites == null ? prepareGeometry(next.data) : 0, next.data, next.restored);
+            bindGeometry(!PlayerConfig.SPRITES ? prepareGeometry(next.data) : 0, next.data, next.restored);
             activeVersion = next.version;
             PlayerLog.info(PlayerLog.Event.MESH_ACTIVE,activeVersion);
             Log.i(TAG, "BE2 active version=" + activeVersion + " triangles=" + vertexCount / 3 + " frame=" + frame);
@@ -602,31 +563,137 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
         }
     }
 
-    @Override public void onSurfaceChanged(GL10 ignored, int w, int h) {
+    @Override public void onSurfaceChanged(int w, int h) {
+        pipeline.invalidate();
         width = w;
         height = h;
-        glViewport(0, 0, w, h);
-        if (PlayerConfig.POST) {
-            ((PostPass)post).resize(w,h);
-            checkGL();
-        }
-        if (sprites != null) sprites.resize(w,h);
-        else if (game != null) glUniform1f(fitLocation, h > w ? (float)w / h : 1f);
+        last = 0;
     }
 
-    @Override public void onDrawFrame(GL10 ignored) {
-        long cpu = android.os.Debug.threadCpuTimeNanos();
-        long now = System.nanoTime();
-        if (frame == 0) started = now;
-        long gameElapsed = last == 0 || updates.recovering() ? 0 : now - last;
-        if (last != 0 && particleSample < 0) {
-            if (behavior.active()) {
-                int previous = behavior.id();
-                behavior.advance(now - last);
-                if (behavior.id() != previous) traceState("timer");
-            } else if (!paused) elapsed += Math.min(now - last, 100_000_000L);
+    // Fixed storage. Game publishes the raw pose/instance rows. Only Render
+    // derives uniforms, instance ranges and the projected particle stream.
+    // No native Wang handle is passed to prepare() or presentation.
+    private final class SceneFrame extends FramePipeline.Frame {
+        final float[] poses = new float[68];
+        final float[] vp = PlayerConfig.PARTICLES ? new float[16] : null;
+        final ByteBuffer instances = PlayerConfig.SPRITES ?
+                ByteBuffer.allocateDirect(1024 * 8 * Float.BYTES).order(ByteOrder.nativeOrder()) : null;
+        final ByteBuffer rows = PlayerConfig.PARTICLES ?
+                ByteBuffer.allocateDirect(ParticleBatch.ROW_BYTES).order(ByteOrder.nativeOrder()) : null;
+        boolean captureOnly, pauseGame, running, buttonsChanged;
+        long number, presented, elapsedNanos, gameElapsed, particleTick, particleHash, cpuNanos;
+        int indirect, w, h, phase, tint, behaviorTint, lift, spriteCount, space, entries, particleCount;
+        float angle, ratio, offset, fit;
+        String debugState;
+
+        void configure(long delta, long duration, boolean initial) {
+            w = width;
+            h = height;
+            number = frame;
+            presented = number + (pipeline.mode != FramePipeline.Mode.SOLO && probe == null && !initial ? 1 : 0);
+            elapsedNanos = delta;
+            gameElapsed = duration;
+            pauseGame = gameplayPaused;
+            captureOnly = initial;
+            tint = PlayerConfig.BUNDLE_MODE ? bundleColor : PlayerUpdate.color;
         }
+
+        private void advanceGame() {
+            int before = (int)game.poses[0];
+            if (PlayerConfig.PLAYER_POSITION_HUD && pauseGame) game.pauseFrame();
+            else if (PlayerConfig.PARTICLES && PlayerConfig.DEVELOPMENT && particleSample >= 0)
+                ParticleProbe.step(game,particleSample);
+            else game.advance(gameElapsed);
+            if (PlayerConfig.DEVELOPMENT && PlayerConfig.SPRITES && game.ticks > 0 && game.buttons == 0 &&
+                    game.poses[2] == 0 && (activeVersion != lastRateVersion || number % 60 == 0)) {
+                Log.i(TAG, "Wang rate v" + activeVersion + " speed=" + activeSpeed + " before=" + before +
+                        " steps=" + game.ticks + " after=" + (int)game.poses[0] + " frame=" + number);
+                lastRateVersion = activeVersion;
+            }
+            int status = !PlayerConfig.SPRITES ? -1 : (int)game.poses[2];
+            if ((probe != null || PlayerConfig.DEVELOPMENT) &&
+                    (game.buttons != game.lastButtons || activeVersion != lastVersion || number == 0 || status != lastStatus)) {
+                Log.i(TAG,"Wang game v" + activeVersion + " " + game.state() + " frame=" + number);
+            }
+            lastVersion = activeVersion;
+            lastStatus = status;
+        }
+
+        @Override public void run() {
+            boolean timed = pipeline.mode != FramePipeline.Mode.SOLO;
+            long start = timed ? android.os.Debug.threadCpuTimeNanos() : 0;
+            if (!captureOnly) {
+                if (elapsedNanos > 0 && particleSample < 0) {
+                    if (behavior.active()) {
+                        int previous = behavior.id();
+                        behavior.advance(elapsedNanos);
+                        if (behavior.id() != previous) traceState("timer", number);
+                    } else if (!paused) elapsed += Math.min(elapsedNanos, 100_000_000L);
+                }
+                if (game != null) advanceGame();
+            }
+            if (game != null) {
+                System.arraycopy(game.poses, 0, poses, 0, poses.length);
+                if (instances != null) {
+                    instances.clear();
+                    spriteCount = game.sprites(w,h,instances);
+                    if ((probe != null || PlayerConfig.DEVELOPMENT) && (presented == 0 || presented == 24 || presented == 119))
+                        debugState = game.state();
+                }
+            }
+            if (instances == null) {
+                indirect = game.light();
+                running = behavior.active();
+                if (running) {
+                    phase = behavior.phase();
+                    behaviorTint = behavior.rgb();
+                    lift = behavior.lift();
+                } else angle = game.yaw(elapsed / 1_000_000L);
+            }
+            if (PlayerConfig.PARTICLES) {
+                space = game.particleSpace;
+                if (space == 1) System.arraycopy(liveMesh,0,vp,0,16);
+                entries = space == 0 ? 0 : ParticleBatch.snapshot(game.emitter, rows);
+                if (entries < 0 || entries > 4096) throw new IllegalStateException("Invalid Wang particle snapshot");
+                if (PlayerConfig.DEVELOPMENT) {
+                    buttonsChanged = game.buttons != game.lastButtons;
+                    particleTick = ParticleBatch.tick(game.emitter);
+                    if (((ParticleProbe)particles).needsHash(space, particleTick, buttonsChanged, particleSample, presented))
+                        particleHash = ParticleBatch.hash(game.emitter);
+                }
+            }
+            cpuNanos = timed ? android.os.Debug.threadCpuTimeNanos() - start : 0;
+        }
+
+        @Override void prepare() {
+            boolean timed = pipeline.mode == FramePipeline.Mode.SPLIT;
+            long start = timed ? android.os.Debug.threadCpuTimeNanos() : 0;
+            ratio = (float)h / w;
+            fit = PlayerConfig.GAME && h > w ? (float)w / h : 1f;
+            if (instances != null) {
+                instances.limit(spriteCount * 8 * Float.BYTES);
+            } else {
+                offset = running ? lift / 1000f : 0f;
+                if (running) {
+                    angle = (float)Math.toRadians(phase);
+                    if (behaviorTint >= 0) tint = behaviorTint;
+                }
+            }
+            if (PlayerConfig.PARTICLES)
+                particleCount = ((ParticleBatch)particles).prepare(rows,entries,space == 2,vp,w,h,poses[0]);
+            if (timed) cpuNanos += android.os.Debug.threadCpuTimeNanos() - start;
+        }
+    }
+
+    @Override public void onDrawFrame(long frameTimeNanos) {
+        long cpu = android.os.Debug.threadCpuTimeNanos();
+        long now = frameTimeNanos;
+        if (frame == 0) started = now;
+        pipeline.awaitGame();
+        long delta = last == 0 ? 0 : now - last;
+        long gameElapsed = updates.recovering() ? 0 : delta;
         last = now;
+        int generation = activeVersion;
         if (PlayerConfig.BUNDLE_MODE) applyBundle();
         else {
             applyScene();
@@ -638,76 +705,47 @@ public final class PlayerActivity extends Activity implements GLSurfaceView.Rend
                 Log.i(TAG, "BE5 active version=" + bank.version + " cues=" + bank.ids.length + " frame=" + frame);
             }
         }
-        if (game != null) {
-            int before = (int)game.poses[0];
-            if (PlayerConfig.PLAYER_POSITION_HUD && gameplayPaused) game.pauseFrame();
-            else if (PlayerConfig.PARTICLES && PlayerConfig.DEVELOPMENT && particleSample >= 0)
-                ParticleProbe.step(game,particleSample);
-            else game.advance(gameElapsed);
-            if (PlayerConfig.DEVELOPMENT && sprites != null && game.ticks > 0 && game.buttons == 0 &&
-                    game.poses[2] == 0 && (activeVersion != lastRateVersion || frame % 60 == 0)) {
-                Log.i(TAG, "Wang rate v" + activeVersion + " speed=" + activeSpeed + " before=" + before +
-                        " steps=" + game.ticks + " after=" + (int)game.poses[0] + " frame=" + frame);
-                lastRateVersion = activeVersion;
-            }
-            if (sprites == null) glUniform4fv(posesLocation, 17, game.poses, 0);
-            controls.update(game.poses);
-            int status = sprites == null ? -1 : (int)game.poses[2];
-            if ((probe != null || PlayerConfig.DEVELOPMENT) &&
-                    (game.buttons != game.lastButtons || activeVersion != lastVersion || frame == 0 || status != lastStatus)) {
-                Log.i(TAG,"Wang game v" + activeVersion + " " + game.state() + " frame=" + frame);
-            }
-            lastVersion = activeVersion;
-            lastStatus = status;
-        }
-        if (sprites != null) {
-            int count = sprites.draw(game,width,height);
-            if ((probe != null || PlayerConfig.DEVELOPMENT) && (frame == 0 || frame == 24 || frame == 119)) {
-                checkGL();
-                Log.i(TAG, "Wang GPU sprite instances=" + count + " draws=1 size=" + width + "x" + height +
-                        " frame=" + frame + " " + game.state());
-            }
-        } else {
-            int color = PlayerConfig.BUNDLE_MODE ? bundleColor : PlayerUpdate.color;
-            boolean running = behavior.active();
-            float angle = running ? (float)Math.toRadians(behavior.phase()) : yaw(elapsed / 1_000_000L);
-            if (running && behavior.rgb() >= 0) color = behavior.rgb();
-            glUniform1f(liftLocation, running ? behavior.lift() / 1000f : 0f);
-            glUniform4f(frameLocation, ambient, (float)height / width, angle, color);
-            glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
-            glDrawArrays(GL_TRIANGLES, 0, vertexCount);
+        if (activeVersion != generation) pipeline.invalidate();
+        nextFrame.configure(delta, gameElapsed, false);
+        if (pipeline.needsSeed()) otherFrame.configure(0, 0, true);
+        SceneFrame ready = (SceneFrame)pipeline.produce(nextFrame,otherFrame,probe != null);
+        SceneFrame swap = nextFrame;
+        nextFrame = otherFrame;
+        otherFrame = swap;
+        if (!Vulkan.begin(device,width,height,meshId,textureId,ready.poses,ambient,ready.ratio,ready.angle,
+                ready.tint,ready.offset,ready.fit,ready.indirect,ready.instances,ready.spriteCount)) return;
+        if (game != null) controls.update(ready.poses);
+        if (PlayerConfig.SPRITES && (probe != null || PlayerConfig.DEVELOPMENT) &&
+                (frame == 0 || frame == 24 || frame == 119)) {
+            Log.i(TAG, "Wang GPU sprite instances=" + ready.spriteCount + " draws=1 size=" + width + "x" + height +
+                    " frame=" + frame + " " + ready.debugState);
         }
         if (PlayerConfig.PARTICLES) {
             if (PlayerConfig.DEVELOPMENT)
-                ((ParticleProbe)particles).present(game,liveMesh,width,height,program,particleSample,frame);
-            else ((ParticleBatch)particles).render(game,liveMesh,width,height,program);
+                ((ParticleProbe)particles).present(ready.particleCount,ready.space,ready.particleTick,ready.particleHash,
+                        ready.buttonsChanged,width,height,device,particleSample,frame);
+            else ((ParticleBatch)particles).render(ready.particleCount,ready.space == 2,device);
             if (PlayerConfig.DEVELOPMENT && particleSample >= 0 && ++particleSample == 18) {
                 particleSample = -1;
                 last = 0; // Exclude synchronous readback time from the next simulation tick.
             }
         }
-        if (PlayerConfig.POST) ((PostPass)post).draw(program);
+        if (PlayerConfig.POST) Vulkan.post(device);
         if (probe != null && (frame == 0 || frame == 24)) {
-            int size = Math.min(256, Math.min(width, height) / 2);
+            int size = Math.max(1,Math.min(256, Math.min(width, height) / 2));
             probe.clear();
             int center = game == null ? width * 2 / 5 : width / 2;
-            glReadPixels(center - size / 2, height / 2 - size / 2,
-                    size, size, GL_RGBA, GL_UNSIGNED_BYTE, probe);
-            checkGL();
+            Vulkan.read(device,center - size / 2,height / 2 - size / 2,size,size,probe);
             probe.limit(size * size * 4);
             Log.i(TAG, "Wang AOT tick=" + frame + " frame=" + Integer.toHexString(probe.hashCode()));
         }
-        cpuTotal += android.os.Debug.threadCpuTimeNanos() - cpu;
+        Vulkan.end(device);
+        workerCpu = ready.cpuNanos;
+        cpuTotal += android.os.Debug.threadCpuTimeNanos() - cpu + workerCpu;
         if (++frame == 120 || frame % 1800 == 0) {
-            checkGL();
             Log.i(TAG, "frames=" + frame + " avgCpuUs=" + cpuTotal / frame / 1000 +
                     " avgFrameUs=" + (now - started) / (frame - 1) / 1000 + " intervalMs=" +
                     (now - started) / 1_000_000 + " size=" + width + "x" + height);
         }
-    }
-
-    private static void checkGL() {
-        int error = glGetError();
-        if (error != GL_NO_ERROR) throw new IllegalStateException("GLES error " + Integer.toHexString(error));
     }
 }

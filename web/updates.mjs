@@ -192,7 +192,7 @@ export async function createUpdater(config, stream, prepare) {
 let downloads = null;
 export function bundleDownloads() { return downloads; }
 
-function bundleControls(worker, config, canActivate) {
+function bundleControls(run, config, canActivate) {
   let serial = 0, current, queued, closed = false, automatic = config.bundleManual !== true;
   let state = Object.freeze({phase:"idle", active:0, prefetched:false});
   const listeners = new Set();
@@ -202,14 +202,19 @@ function bundleControls(worker, config, canActivate) {
       try { fn(state); } catch { /* UI observers are isolated from the player. */ }
     }
   }
-  function start() {
+  async function start() {
     if (current || !queued) return;
     current = queued;
     queued = undefined;
     const {id, mode} = current;
+    const controller = current.controller = new AbortController();
     try {
       if (closed || !canActivate()) throw Error("BE4 renderer unavailable");
-      worker.postMessage({...config, bundleRequest:id, bundleMode:mode});
+      const status = await run({mode, signal:controller.signal, onProgress:progress=>{
+        if (["waiting","checking","downloading","preparing","committing"].includes(progress.phase))
+          receive({bundleStatus:id, status:progress});
+      }});
+      receive({bundleDone:id, status});
     } catch (error) {
       receive({bundleDone:id, status:{phase:"error", mode, error:error.message}});
     }
@@ -217,7 +222,7 @@ function bundleControls(worker, config, canActivate) {
   function interrupt() {
     if (!current || current.cancelling || current.committing) return false;
     current.cancelling = true;
-    worker.postMessage({bundleCancel:current.id});
+    current.controller.abort();
     return true;
   }
   function clearQueue() {
@@ -271,14 +276,15 @@ function bundleControls(worker, config, canActivate) {
     resume() { automatic = true; return submit("auto"); },
   });
   return {
-    api, receive,
+    api,
     boot() { submit(automatic && !document.hidden ? "auto" : "restore"); },
     poll() { if (automatic && !current && !queued && !closed) submit("auto"); },
     close() {
       closed = true;
       automatic = false;
       clearQueue();
-      notify({...state, phase:"error", error:"BE4 worker unavailable"});
+      interrupt();
+      notify({...state, phase:"error", error:"BE4 renderer unavailable"});
       current?.resolve(state);
       current = undefined;
       listeners.clear();
@@ -287,121 +293,38 @@ function bundleControls(worker, config, canActivate) {
   };
 }
 
-export async function watchUpdates(config, applyColor, prepareScene, prepareTexture, prepareAudio, prepareSettings,
-                                   canActivate=()=>true) {
+export async function watchUpdates(config, applyColor, prepareScene, prepareTexture, prepareAudio,
+                                   prepareSettings, qualityOrAlive, alive) {
   if (!config) return;
-  const rgb = {
-    kind:"BE1", name:"RGB", file:"manifest.txt", suffix:".rgb", limit:3,
-    decode: bytes => bytes[0] * 65536 + bytes[1] * 256 + bytes[2],
-  };
-  const checkColor = config.bundle ? null : await createUpdater(config, rgb, (version, color) =>
-    accepted => { if (accepted) applyColor(version, color); });
-  async function prepareBundle(version, {color, scene, texture, audio, speed, particles, reuse, quality}, cold) {
-    if ((config.applicationId || quality) && !prepareSettings) throw Error("missing Wang activation");
-    // The worker waits for this phase before installing the new signed floor.
-    // Even a settings-only release may need a fresh Wang emitter.
-    if (reuse) return prepareSettings?.(version,speed,particles,true,quality);
-    const finishAudio = prepareAudio(version, audio);
-    let finishScene,finishTexture,finishSettings;
-    try {
-      finishScene = await prepareScene(version, scene, cold);
-      finishTexture = await prepareTexture(version, texture);
-      if (config.applicationId || quality) finishSettings=prepareSettings(version,speed,particles,false,quality);
-    } catch (err) {
-      finishScene?.(false);
-      finishTexture?.(false);
-      finishAudio(false);
-      throw err;
-    }
-    // Synchronous: the next RAF cannot observe a partially swapped generation.
-    return accepted => {
-      try {finishSettings?.(accepted);}
-      catch (error) { finishScene(false);finishTexture(false);finishAudio(false);throw error; }
-      finishScene(accepted);
-      finishTexture(accepted);
-      finishAudio(accepted);
-      if (accepted) applyColor(version, color);
-    };
+  // Keep the earlier seven-argument host contract. The player also passes a
+  // separate quality staging callback before its renderer availability check.
+  const canActivate = alive ?? qualityOrAlive ?? (()=>true);
+  const prepareQuality = alive ? qualityOrAlive : undefined;
+  const host = {applyColor,prepareScene,prepareTexture,prepareAudio,prepareSettings,prepareQuality,canActivate};
+  const {bundlePoll, independentPoll} = await import("./scene-updates.mjs");
+  if (!canActivate()) return;
+  let ready, controls, refresh;
+  const boot = config.bundle && config.applicationId ? new Promise(resolve=>{ready=resolve;}) : undefined;
+  if (config.bundle) {
+    controls = bundleControls(bundlePoll(config,host,ready), config, canActivate);
+    downloads = controls.api;
+  } else {
+    refresh = independentPoll(config,host,createUpdater);
   }
-  let worker, ready, abortBundle, controls, timer, stopped=false;
-  const boot=config.bundle && config.applicationId ? new Promise(resolve=>{ready=resolve;}) : undefined;
-  try {
-    worker = new Worker(new URL("./scene-worker.mjs", import.meta.url), {
-      type:"module", name:config.applicationId ?? "BlackEngine",
-    });
-    if (config.bundle) {
-      controls = bundleControls(worker, config, canActivate);
-      downloads = controls.api;
-    }
-    function stopWorker() {
-      if (config.bundle && !stopped) {
-        stopped=true;
-        clearInterval(timer);
-        controls.close();
-        worker.terminate();
-        abortBundle?.();
-        console.warn("BE4 worker unavailable; cache status unknown, no pending generation activated");
-      }
-      ready?.();
-    }
-    worker.addEventListener("error",stopWorker);
-    worker.addEventListener("messageerror",stopWorker);
-    worker.onmessage = async ({data, ports:[reply]=[]}) => {
-      if (data.bundleStatus || data.bundleDone) { controls?.receive(data); return; }
-      if (data.noCache) { ready?.(); return; }
-      try {
-        const prepare = config.bundle ? prepareBundle :
-          {BE2:prepareScene, BE3:prepareTexture, BE5:prepareAudio}[data.kind];
-        const finish = await prepare(data.version, data.values, data.cold);
-        // Device loss can race both GPU upload and the worker's IndexedDB
-        // transaction. Reject the *whole* bundle, including audio and tint.
-        function requireRenderer() {
-          if (config.bundle && (stopped || !canActivate())) {
-            finish(false);
-            throw Error("renderer unavailable for BE4 activation");
-          }
-        }
-        requireRenderer();
-        // The BE4 worker serializes prepares; abort its outstanding candidate
-        // if the channel dies without reporting whether the cache committed.
-        if (config.bundle) abortBundle=()=>{
-          abortBundle=undefined;
-          reply.onmessage=null;
-          reply.close();
-          finish(false);
-        };
-        reply.onmessage = ({data:accepted}) => {
-          abortBundle=undefined;
-          try {
-            if (accepted) requireRenderer();
-            finish(accepted);
-            if (config.bundle && accepted) reply.postMessage(true);
-          } catch (error) {
-            if (config.bundle && accepted) reply.postMessage(false);
-            console.error("Activation failed:",error);
-          } finally {
-            if (data.cold) ready?.();
-            reply.close();
-          }
-        };
-        reply.postMessage(true);
-      } catch (err) {
-        console.warn("Resource preparation failed:", data.kind, err.message);
-        reply.postMessage(false);
-        reply.close();
-      }
-    };
-  } catch (err) { ready?.();console.warn("Worker updates disabled:", err.message); }
   function poll() {
-    if (stopped || !canActivate()) { ready?.(); return; }
+    if (!canActivate()) {
+      clearInterval(timer);
+      controls?.close();
+      ready?.();
+      return;
+    }
     if (document.hidden) return;
-    checkColor?.();
     if (controls) controls.poll();
-    else worker?.postMessage(config);
+    else refresh();
   }
+  const timer = setInterval(poll, 30000);
   if (controls) controls.boot();
   else poll();
   if (document.hidden && boot) document.addEventListener("visibilitychange",poll,{once:true});
-  timer = setInterval(poll, 30000);
   return boot;
 }

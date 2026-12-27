@@ -1,7 +1,7 @@
 #requires -Version 7.5
-# Emit the temporary JNI boundary between Android GLES and the Wang Embed C ABI.
+# Emit the JNI boundary between the Android Vulkan player and the Wang Embed C ABI.
 [CmdletBinding()]
-param([Parameter(Mandatory)][string]$OutFile)
+param([Parameter(Mandatory)][string]$OutFile, [bool]$Particles=$true)
 $ErrorActionPreference='Stop'
 $source=@'
 #include <jni.h>
@@ -14,16 +14,18 @@ $source=@'
 #include "WangEmbed.h"
 
 struct BeGame { WangEngine* engine=nullptr; uint64_t session=0; bool sprites=false; int32_t frameApi=0; int64_t speed=1; };
-struct BeParticleItem { float values[8]{}; float depth=0; unsigned order=0; };
+#if BE_PARTICLES
+struct BeParticleItem { float values[8]; float depth; unsigned order; };
+struct BeParticleStream { BeParticleItem items[4096]; };
+static_assert(sizeof(BeParticleStream)==4096*40);
 struct BeParticles {
     BeGame* game=nullptr;
     uint64_t world=0;
     int32_t settings[10]{};
     int64_t tick=0;
     double previousFrame=0;
-    unsigned active=0;
-    BeParticleItem sorted[4096];
 };
+#endif
 
 static void Fail(JNIEnv* env,const char* message) {
     jclass type=env->FindClass("java/lang/IllegalStateException");
@@ -67,6 +69,7 @@ static bool ReadArray(WangEngine* engine,float* output,size_t capacity,size_t* c
     *count=length;
     return true;
 }
+#if BE_PARTICLES
 static bool ReadEmitterDefaults(BeGame* game,int32_t* settings) {
     WangValue result{};
     if(Call(game->engine,"src/BePlayerVfx.wang","project_vfx_defaults",nullptr,0,&result)!=WANG_OK) return false;
@@ -90,6 +93,7 @@ static uint64_t CreateEmitter(BeGame* game,const int32_t* settings) {
     if(Call(game->engine,"src/BePlayerVfx.wang","project_vfx_create",args,9,&result)!=WANG_OK) return 0;
     return wang_embed_result_handle(game->engine);
 }
+#endif
 static bool CreateGame(JNIEnv* env,jbyteArray bytecode,jboolean sprites,BeGame** output) {
     if(!bytecode) return false;
     const jsize length=env->GetArrayLength(bytecode);
@@ -139,15 +143,36 @@ static bool CreateGame(JNIEnv* env,jbyteArray bytecode,jboolean sprites,BeGame**
     return true;
 }
 
-extern "C" JNIEXPORT void JNICALL
-Java_com_blackengine_player_PlayerActivity_initialize(JNIEnv*,jclass) {}
-extern "C" JNIEXPORT jfloatArray JNICALL
-Java_com_blackengine_player_PlayerActivity_geometry(JNIEnv*,jclass) { return nullptr; }
+extern "C" JNIEXPORT jint JNICALL
+Java_com_blackengine_player_PlayerGame_indirect(JNIEnv* env,jclass,jlong raw) {
+    auto* g=reinterpret_cast<BeGame*>(raw);
+    WangValue result{},arg=HandleValue(g ? g->session : 0);
+    if(!g || Call(g->engine,nullptr,"project_light",&arg,1,&result)!=WANG_OK ||
+       result.kind!=WANG_KIND_INT || result.i<0 || result.i>0xffffff) {
+        Fail(env,"Invalid Wang indirect light");return 0;
+    }
+    return jint(result.i);
+}
 extern "C" JNIEXPORT jfloat JNICALL
-Java_com_blackengine_player_PlayerActivity_yaw(JNIEnv*,jclass,jlong) { return 0; }
+Java_com_blackengine_player_PlayerGame_angle(JNIEnv* env,jclass,jlong raw,jlong elapsed) {
+    auto* g=reinterpret_cast<BeGame*>(raw);
+    WangValue result{},arg=IntValue(elapsed);
+    if(!g || Call(g->engine,nullptr,"Yaw",&arg,1,&result)!=WANG_OK || result.kind!=WANG_KIND_FLOAT) {
+        Fail(env,"Invalid Wang presentation clock");return 0;
+    }
+    return jfloat(result.f);
+}
 extern "C" JNIEXPORT jlong JNICALL
-Java_com_blackengine_player_PlayerActivity_step(JNIEnv*,jclass,jlong,jlong,jlong,jlong,jlong,jlong,jlong,jlong) { return 0; }
-
+Java_com_blackengine_player_PlayerGame_transition(JNIEnv* env,jclass,jlong raw,jlong cursor,jlong ticks,
+    jlong event,jlong after,jlong next,jlong primary,jlong secondary,jlong speed) {
+    auto* g=reinterpret_cast<BeGame*>(raw);
+    WangValue args[]={IntValue(cursor),IntValue(ticks),IntValue(event),IntValue(after),
+                      IntValue(next),IntValue(primary),IntValue(secondary),IntValue(speed)}, result{};
+    if(!g || Call(g->engine,nullptr,"Step",args,8,&result)!=WANG_OK || result.kind!=WANG_KIND_INT) {
+        Fail(env,"Invalid Wang behavior step");return -1;
+    }
+    return result.i;
+}
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_blackengine_player_PlayerGame_create(JNIEnv* env,jclass,jbyteArray bytecode,jboolean sprites) {
     BeGame* game=nullptr;
@@ -195,6 +220,7 @@ Java_com_blackengine_player_PlayerGame_destroy(JNIEnv*,jclass,jlong raw) {
     wang_embed_shutdown(game->engine);delete game;
 }
 
+#if BE_PARTICLES
 extern "C" JNIEXPORT jint JNICALL
 Java_com_blackengine_player_ParticleBatch_mode(JNIEnv* env,jclass,jlong raw) {
     auto* game=reinterpret_cast<BeGame*>(raw);if(!game) return -1;
@@ -257,46 +283,65 @@ Java_com_blackengine_player_ParticleBatch_advance(JNIEnv* env,jclass,jlong raw,j
     fx->tick=result.i;return JNI_TRUE;
 }
 extern "C" JNIEXPORT jint JNICALL
-Java_com_blackengine_player_ParticleBatch_draw(JNIEnv* env,jclass,jlong raw,jfloatArray view,jint width,jint height,jfloat yaw,jobject output) {
+Java_com_blackengine_player_ParticleBatch_snapshot(JNIEnv* env,jclass,jlong raw,jobject output) {
     auto* fx=reinterpret_cast<BeParticles*>(raw);
-    if(!fx || !view || env->GetArrayLength(view)!=16 || width<=0 || height<=0 || !std::isfinite(yaw) || !output ||
-       env->GetDirectBufferCapacity(output)!=32768*sizeof(float)) return -1;
-    auto* stream=static_cast<float*>(env->GetDirectBufferAddress(output));if(!stream) return -1;
+    if(!fx || !output || env->GetDirectBufferCapacity(output)!=4096*7*sizeof(float)) return -1;
+    auto* snapshot=static_cast<float*>(env->GetDirectBufferAddress(output));if(!snapshot) return -1;
     if(!fx->settings[0]) return 0;
-    float camera[96]{};camera[21]=float(height)/width;camera[93]=(std::min)(1.f,float(width)/height);camera[94]=float(width);camera[95]=float(height);
-    if(!fx->settings[1]){env->GetFloatArrayRegion(view,0,16,camera);if(env->ExceptionCheck()) return -1;camera[21]=float(height)/width;
-        camera[93]=(std::min)(1.f,float(width)/height);camera[94]=float(width);camera[95]=float(height);camera[24]=yaw;}
     WangValue arg=HandleValue(fx->world),result{};size_t length=0;
     if(Call(fx->game->engine,"src/BePlayerVfx.wang","project_vfx_draw",&arg,1,&result)!=WANG_OK) return -1;
     const uint64_t handle=wang_embed_result_handle(fx->game->engine);
     if(!handle) return -1;
     if(wang_embed_value_len(fx->game->engine,handle,&length)!=WANG_OK || length%7 || length>4096*7){wang_embed_value_release(fx->game->engine,handle);return -1;}
-    const unsigned entries=static_cast<unsigned>(length/7);const float sn=std::sin(camera[24]),cs=std::cos(camera[24]);
-    const float fy=std::sqrt(camera[1]*camera[1]+camera[5]*camera[5]+camera[9]*camera[9]);const float fit=camera[93]>0?camera[93]:1.f;
-    unsigned kept=0;
+    const unsigned entries=static_cast<unsigned>(length/7);
     for(unsigned i=0;i<entries;i++){
-        float a[7];
+        float* a=snapshot+i*7;
         for(unsigned j=0;j<7;j++){WangValue v{};if(wang_embed_value_get_index(fx->game->engine,handle,i*7+j,&v)!=WANG_OK){wang_embed_value_release(fx->game->engine,handle);return -1;}
             if(v.kind==WANG_KIND_FLOAT)a[j]=float(v.f);else if(v.kind==WANG_KIND_INT)a[j]=float(v.i);else{wang_embed_value_release(fx->game->engine,handle);return -1;}
             if(!std::isfinite(a[j]) || std::abs(a[j])>1e10f){wang_embed_value_release(fx->game->engine,handle);return -1;}}
         if(a[0]!=float(fx->settings[1]) || a[4]<=0 || a[5]<0 || a[5]>16777215 || std::floor(a[5])!=a[5] || a[6]<0 || a[6]>1){wang_embed_value_release(fx->game->engine,handle);return -1;}
-        auto& item=fx->sorted[kept];float* p=item.values;
-        if(fx->settings[1]){p[0]=2*a[1]/camera[94];p[1]=-2*a[2]/camera[95];p[2]=0;p[3]=1;p[4]=(std::max)(1.f,a[4])/camera[94];p[5]=(std::max)(1.f,a[4])/camera[95];}
+    }
+    wang_embed_value_release(fx->game->engine,handle);
+    return static_cast<jint>(entries);
+}
+
+// Pure presentation work. No Wang handle, engine, emitter or GL context
+// crosses into the render owner. Compact the sorted records in place.
+extern "C" JNIEXPORT jint JNICALL
+Java_com_blackengine_player_ParticleBatch_draw(JNIEnv* env,jclass,jobject input,jint count,jboolean canvas,jfloatArray view,jint width,jint height,jfloat yaw,jobject output) {
+    if(!input || count<0 || count>4096 || !view || env->GetArrayLength(view)!=16 || width<=0 || height<=0 || !std::isfinite(yaw) || !output ||
+       env->GetDirectBufferCapacity(input)!=4096*7*sizeof(float) || env->GetDirectBufferCapacity(output)!=sizeof(BeParticleStream)) return -1;
+    auto* snapshot=static_cast<const float*>(env->GetDirectBufferAddress(input));
+    void* storage=env->GetDirectBufferAddress(output);
+    if(!snapshot || !storage || reinterpret_cast<uintptr_t>(storage)%alignof(BeParticleStream)) return -1;
+    auto* sorted=(new(storage) BeParticleStream)->items;
+    const unsigned entries=static_cast<unsigned>(count);
+    float camera[96]{};camera[21]=float(height)/width;camera[93]=(std::min)(1.f,float(width)/height);camera[94]=float(width);camera[95]=float(height);
+    if(!canvas){env->GetFloatArrayRegion(view,0,16,camera);if(env->ExceptionCheck()) return -1;camera[24]=yaw;}
+    const float sn=std::sin(camera[24]),cs=std::cos(camera[24]);
+    const float fy=std::sqrt(camera[1]*camera[1]+camera[5]*camera[5]+camera[9]*camera[9]);const float fit=camera[93]>0?camera[93]:1.f;
+    unsigned kept=0;
+    for(unsigned i=0;i<entries;i++){
+        const float* a=snapshot+i*7;
+        auto& item=sorted[kept];float* p=item.values;
+        if(canvas){p[0]=2*a[1]/camera[94];p[1]=-2*a[2]/camera[95];p[2]=0;p[3]=1;p[4]=(std::max)(1.f,a[4])/camera[94];p[5]=(std::max)(1.f,a[4])/camera[95];}
         else{float x=cs*a[1]+sn*a[3],z=cs*a[3]-sn*a[1];for(int k=0;k<4;k++)p[k]=camera[k]*x+camera[4+k]*a[2]+camera[8+k]*z+camera[12+k];
             if(p[3]<=0 || p[2]<-p[3] || p[2]>p[3]) continue;p[0]*=camera[21]*fit;p[1]*=fit;p[5]=(std::max)(p[3]/camera[95],a[4]*0.5f*fy*fit);p[4]=p[5]*camera[21];}
         if(std::abs(p[0])>p[3]+p[4] || std::abs(p[1])>p[3]+p[5]) continue;
         p[6]=a[5];p[7]=a[6];item.depth=p[2]/p[3];item.order=i;kept++;
     }
-    wang_embed_value_release(fx->game->engine,handle);
-    if(!fx->settings[1])std::sort(fx->sorted,fx->sorted+kept,[](const BeParticleItem& a,const BeParticleItem& b){return a.depth==b.depth?a.order<b.order:a.depth>b.depth;});
-    for(unsigned i=0;i<kept;i++)std::memcpy(stream+i*8,fx->sorted[i].values,8*sizeof(float));
-    fx->active=entries;return static_cast<jint>(kept);
+    if(!canvas)std::sort(sorted,sorted+kept,[](const BeParticleItem& a,const BeParticleItem& b){return a.depth==b.depth?a.order<b.order:a.depth>b.depth;});
+    auto* packed=static_cast<unsigned char*>(storage);
+    for(unsigned i=1;i<kept;i++)std::memmove(packed+i*8*sizeof(float),sorted[i].values,8*sizeof(float));
+    return static_cast<jint>(kept);
 }
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_blackengine_player_ParticleBatch_tick(JNIEnv*,jclass,jlong raw){auto* fx=reinterpret_cast<BeParticles*>(raw);return fx?fx->tick:-1;}
 extern "C" JNIEXPORT jlong JNICALL
 Java_com_blackengine_player_ParticleBatch_hash(JNIEnv*,jclass,jlong raw){auto* fx=reinterpret_cast<BeParticles*>(raw);if(!fx)return -1;
     WangValue arg=HandleValue(fx->world),result{};if(Call(fx->game->engine,"src/BePlayerVfx.wang","project_vfx_hash",&arg,1,&result)!=WANG_OK || result.kind!=WANG_KIND_INT)return -1;return result.i;}
+#endif
 '@
+$source = "#define BE_PARTICLES $([int]$Particles)`n" + $source
 [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName([IO.Path]::GetFullPath($OutFile)))
 [IO.File]::WriteAllText([IO.Path]::GetFullPath($OutFile),$source,[Text.UTF8Encoding]::new($false))

@@ -76,6 +76,7 @@ if ($Target -eq 'windows') {
     }
     if ($Bundle -or $UpdateUrl -or $PublicKey) { throw 'Linux Vulkan Player currently packages a fixed local asset set' }
 } elseif ($Target -eq 'macos') {
+    if ($GraphicsBackend -notin 'auto','metal') { throw 'macOS Player requires the Metal graphics backend' }
     if (!$IsMacOS -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'Arm64' -or
         [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'Arm64') {
         throw 'macOS Metal Player builds require a native Apple Silicon arm64 host'
@@ -86,8 +87,15 @@ if ($Target -eq 'windows') {
     }
     . "$PSScriptRoot/apple/metal-host-lock.ps1"
     $null=Resolve-BeMacMetalHost -Editor "$root/editor"
-} elseif ($ReadbackOnly -or $PSBoundParameters.ContainsKey('GraphicsBackend')) {
-    throw 'Explicit graphics selection and hardware readback are Windows-only'
+} elseif ($Target -eq 'android') {
+    if ($ReadbackOnly) { throw 'Android Player does not support ReadbackOnly' }
+    if ($GraphicsBackend -notin 'auto','vulkan') { throw 'Android Player requires the Vulkan graphics backend' }
+} elseif ($ReadbackOnly) {
+    throw 'Hardware readback requires the Windows Player'
+} elseif ($Target -eq 'ios' -and $GraphicsBackend -notin 'auto','metal') {
+    throw 'iOS Player requires the Metal graphics backend'
+} elseif ($Target -eq 'web' -and $GraphicsBackend -notin 'auto','webgpu','webgl2') {
+    throw 'Web Player requires auto, WebGPU or WebGL2'
 }
 if ($ReadbackOnly) {
     # Resolve assets only. No project source, hooks, installer or feed runs here.
@@ -418,7 +426,7 @@ try {
     if ($Bundle -and $pinnedGroup) { $feed.AssetGroup = $pinnedGroup }
     switch ($Target) {
         'windows' {
-            & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform windows -Materialize | Out-Null
+            if ($Project) { & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform windows -Materialize | Out-Null }
             & $graphics.Entry -Entry $entry -OutDir $dest -VerifyInstall:$VerifyInstall -Scene $Scene -GraphRgb $graphRgb -GraphicsBackend $graphics.Id @asset
             if ($WatchCode) {
                 $sessionInfo=[ordered]@{schema=$snapshot.Schema;digest=$snapshot.Digest;applicationId=$identity.applicationId
@@ -473,7 +481,10 @@ try {
                 }
             }
         }
-        'web' { & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform web -Materialize | Out-Null; & "$PSScriptRoot/pack-web.ps1" -Entry $entry -OutDir $dest @feed @asset }
+        'web' {
+            if ($Project) { & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform web -Materialize | Out-Null }
+            & "$PSScriptRoot/pack-web.ps1" -Entry $entry -OutDir $dest -GraphicsBackend $GraphicsBackend @feed @asset
+        }
         'ios' { & "$PSScriptRoot/pack-ios.ps1" -Entry $entry -OutFile "$dest/BlackEngine-iOS.zip" @feed @asset }
     }
 } finally {

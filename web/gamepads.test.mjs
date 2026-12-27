@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import {controls,gamepadInput} from "./game.mjs";
 
 for (const sprites of [true,false]) test(sprites?"2D pad controls":"3D pad controls",t=>{
-  const hud={setAttribute(){},querySelectorAll:()=>[],querySelector:()=>({classList:{toggle(){}}})};
+  const hud={hasAttribute:()=>false,setAttribute(){},querySelectorAll:()=>[],querySelector:()=>({classList:{toggle(){}}})};
   const canvas=Object.assign(new EventTarget(),hud);
   const document=Object.assign(new EventTarget(),{
     body:{append(){}},createElement:()=>hud,hasFocus:()=>true

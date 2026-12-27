@@ -1282,7 +1282,7 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 ### 4.60 可信开发会话 / BES1
 
-- [Android 离线对照](android-code-preview.md)限定 `android -PreviewOnly -Project A -CompareProject B`。固定链接第二份原生玩法，GL 线程 JNI 切换返回 0（A）、1（B）、-1（拒绝，原模块继续）；不跨库释放对象。仅预览生成 be.android-comparison/1，字段 package、project、template、schema、sourceA、sourceB、sha256。正常玩家不暴露该 JNI 或备用库。
+- [Android 离线对照](android-code-preview.md)限定 `android -PreviewOnly -Project A -CompareProject B`。旧版固定链接第二份原生玩法，当前 Embed 宿主在双会话接入前拒绝该入口。旧版 JNI 切换返回 0（A）、1（B）、-1（拒绝，原模块继续）；不跨库释放对象。仅预览生成 be.android-comparison/1，字段 package、project、template、schema、sourceA、sourceB、sha256。正常玩家不暴露该 JNI 或备用库。
 
 - [implemented] 依赖摘要：`tools/reload-schema.ps1 -Source <src> -PackageRoot <工程根>`；隔离副本改传 `<stage>/src/project`、`<stage>`。两处及发布前的 `-DigestOnly` 使用同一个 `stage-framework.ps1 -Project <根> -Snapshot` 只读校验。项目与框架分别解析相对导入，只有项目可以通过别名 fw 引用已安装副本。未声明则保留原摘要；已声明则追加包版本及按序排列的框架文件。方法内容参与 digest，版本、文件集合、类与导入参与 schema。开发者仍须保证状态不含外部句柄。见[复验](native-gameplay-reload.md)。
 - 仅 Windows `live-graph.ps1 -Project P -Launch -WatchCode` 自动监听。普通 Live 和安装包无加载器。Windows 私有目录下 `source.json` 锁定初始 schema、digest、applicationId、sprites、speed。每代只写 game-N.dll，再原子发布 ASCII `code.ready`：`BEC1:N:<DLL小写SHA256>`，回执 `code.status` 为 `accepted:N` 或 `rejected:N`。正向代号，单写者。同一帧线程迁移、试帧、切换；对象只能由所属模块释放。DLL 另导出 int32_t BEGameInit(void)，初始化成功返回 1。
@@ -1392,7 +1392,7 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 ### 4.77 移动端本地导出 [partial]
 
-- 仅对可信 gameplay 工程调用 tools/export-mobile.ps1 -Project … -Format apk|aab|ios。返回单行 JSON：platform 与格式相同；backend 为 gles3 或 metal；entry 为 blackengine-game.apk、blackengine-game.aab 或 BlackEngine-iOS.zip。output 为工程内 build/<格式>-<32 位小写十六进制> 的绝对路径，sha256 为单文件摘要，localOnly 为 true；applicationId 是工程应用标识，post 为 null 或完整 be.post/1。
+- 仅对可信 gameplay 工程调用 tools/export-mobile.ps1 -Project … -Format apk|aab|ios。返回单行 JSON：platform 与格式相同；backend 为 vulkan 或 metal；entry 为 blackengine-game.apk、blackengine-game.aab 或 BlackEngine-iOS.zip。output 为工程内 build/<格式>-<32 位小写十六进制> 的绝对路径，sha256 为单文件摘要，localOnly 为 true；applicationId 是工程应用标识，post 为 null 或完整 be.post/1。
 - [后处理](mobile-post-volume.md)采用构建时配置，Android 原生包与 iOS 源码包分别验收。不能把开发签名或源码包标记为可发布。
 - 移动 Player 通过 Wang Embed 调用 WBC 入口模块 `BeGameModules_<platform>.wang`，ABI 调用的模块名为空。入口导出 `project_create() -> Session`、`project_frame_api() -> int64`、`project_speed(Session, int64) -> int64` 和 `project_frame(Session, int64, int64) -> List<float64>`。速度 0 恢复构建时速度，1 至 4 设置速度，其他值返回 -1。帧接口 1 直接返回玩法列表，接口 2 更新会话再返回同一列表。Demo2D 另导出 `project_sprites(Session, int64, int64) -> List<float64>`。
 
@@ -1932,7 +1932,7 @@ pub fn LastError(s: Store) -> string
 
 - `tools/ios/RtAccel.swift`：`BEMetalRtCaps{backend="metal",hardware_extension,hardware_rt,driver_status,maxInstances,maxTriangles}`、`BEProbeMetalRtCaps(device)->BEMetalRtCaps`、`BEMetalRtInstance{blas,transform:[Float]16,mask}`、`BEMetalRtScene(device,queue,meshes,instances)` 用 `MTLPrimitiveAccelerationStructureDescriptor` + `MTLInstanceAccelerationStructureDescriptor` 在 Metal 设备上构建真实 BLAS/TLAS 并等待命令缓冲完成；不支持 RK 的宿主（如 iOS Simulator）显式报告 `supportsRaytracing=false`。Swift 6.4 arm64e debug 代码生成在 `MTLAccelerationStructureInstanceDescriptor` 上有编译器缺陷，须以 `-O` 构建。
 - `src/render/RtSceneAccel.wang` 的 `ProbeCaps` 继续只描述 Wang AOT 侧绑定状态（`hardware_rt=false`）；iOS 原生 Swift 播放器另行使用 `BEMetalRtScene`。
-- BPQ1 四档呈现缩放（不改 tick 与玩法）：iOS `Renderer.applyQuality` 调整 `MTKView.contentScaleFactor` 与 `preferredFramesPerSecond`；Android `PlayerActivity.applyQuality` 调用 `GLSurfaceView.getHolder().setFixedSize` 缩放绘制分辨率，失败时回滚。
+- BPQ1 四档呈现缩放（不改 tick 与玩法）：iOS `Renderer.applyQuality` 调整 `MTKView.contentScaleFactor` 与 `preferredFramesPerSecond`；Android `PlayerActivity.applyQuality` 调用 `SurfaceView.getHolder().setFixedSize` 缩放绘制分辨率，失败时回滚。
 
 ## 2026-12-26 Metal 硬件 GI 与 BlueStacks Air
 

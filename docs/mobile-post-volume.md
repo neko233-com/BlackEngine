@@ -4,7 +4,7 @@
 
 |格式|文件|使用限制|
 |---|---|---|
-|APK|blackengine-game.apk|Android，原生 GLES 3，arm64-v8a 和 x86_64，本地开发签名|
+|APK|blackengine-game.apk|Android，原生 Vulkan 1.0，arm64-v8a 和 x86_64，本地开发签名|
 |AAB|blackengine-game.aab|同一渲染器；本地开发签名，不能当作 APK 直接安装|
 |iOS|BlackEngine-iOS.zip|Metal + Swift + 原生玩法源码，含 project.yml，需在 Mac 上生成工程、编译和签名；不是 IPA|
 
@@ -21,7 +21,7 @@ pwsh -NoProfile -File tools/export-mobile.ps1 -Project $project -Format ios
 ## 渲染
 
 - 使用 [be.post/1](windows-post-volume.md) 的数值与顺序。对场景和粒子的合成结果做一次全屏 LDR 调色；不是 HDR、独立灯光或帧间效果。保存后须重新构建，不随热更包改变。Android A/B 预览两份配置需逐字节相同。
-- Android 从当前帧缓冲复制到复用的 RGBA8 纹理，再画全屏三角形，无 CPU 截图路径。iOS 源码将主批和粒子写入一张可采样的 BGRA8 纹理，再输出到 drawable。均随表面尺寸变化重新分配，启用时额外颜色纹理约为宽 × 高 × 4 字节。
+- Android 在 Vulkan 中将场景和粒子绘制到可采样图像，再通过全屏三角形输出调色结果。iOS 源码将主批和粒子写入一张可采样的 BGRA8 纹理，再输出到 drawable。均随表面尺寸变化重新分配，启用时额外颜色纹理约为宽 × 高 × 4 字节。
 - 缺省或关闭时不带后处理着色器，不分配中间纹理，不增加绘制。关闭仍需配置合法。
 
 ## 复验

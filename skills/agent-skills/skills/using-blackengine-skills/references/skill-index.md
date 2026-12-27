@@ -27,7 +27,7 @@
 | `blackengine-physics` | BlackEngine 定点物理：共享 physics_core（固定 tick、接触流形、定点材料、Solver、NetSync）、Physics2D（圆 + OBB、顺序冲量、休眠、射线、弹道）与 Physics3D（Q20 定点刚体、碰撞、关节、事件），以及 wang-fixed / wang-spatial 与空间索引。用于 2D/3D 物理、碰撞、射线、确定性模拟。 |
 | `blackengine-platform-export` | 导出与发布 BlackEngine 工程：Windows（WGL/D3D12）、Android（APK/AAB）、iOS 源码导出、Web WebGPU、微信/抖音/TapTap 小游戏；平台模块（platforms/<id>/module.json、platform-skills 覆盖、platformModules 开关、生命周期回调）、签名更新（BE4/applicationId）、SDK 宏（SDK_*）与本地 CDN。用于打包、平台能力确认、发布与更新。 |
 | `blackengine-project-setup` | 创建、检查并理解 BlackEngine 工程：模板（demo2d/demo3d）、blackengine.project.json、player.settings.json 身份、game.settings.json、目录结构、Check/Test/Build/Play 命令与工具链解析。用于新建工程、接手工程、改工程配置或准备构建环境。 |
-| `blackengine-rendering` | BlackEngine 渲染与图形：软件光栅参考、WGL/D3D12/GLES/WebGPU 后端边界、3D 场景与材质、PBR 数学库、NPR/PBR 模板、SRP 构建流水线、RenderGraph、PostFX、后处理卷、Wang Shader（*.wshader/wsc）、ShaderGraph、2D Shader、粒子/VFX、VirtualGeometry 与性能档位。用于材质、Shader、后处理、渲染管线与画面验收。 |
+| `blackengine-rendering` | BlackEngine 渲染与图形：软件光栅参考、D3D12/WGL/Vulkan/Metal/WebGPU 后端边界、3D 场景与材质、PBR 数学库、NPR/PBR 模板、SRP 构建流水线、RenderGraph、PostFX、后处理卷、Wang Shader（*.wshader/wsc）、ShaderGraph、2D Shader、粒子/VFX、VirtualGeometry 与性能档位。用于材质、Shader、后处理、渲染管线与画面验收。 |
 | `blackengine-save-data` | BlackEngine 存档与数据：SaveSystem（JSON 槽位、校验和、版本迁移、自动存档轮换、容量）、src/business 二方服务（Modules/Events/Save/Locale/Dialogue/Logic，默认关闭按需开启）、业务数据与配置热更、业务事件总线、资源图与签名更新（BE4）、实时游戏设置（speed/palette）。用于存档、配置表、事件、数据版本迁移与热更数据。 |
 | `blackengine-taptap-minigame` | BlackEngine TapTap 小游戏平台模块内置技能；平台模块激活时自动加载，可被项目覆盖。 / Built-in TapTap mini-game platform skill. |
 | `blackengine-testing` | BlackEngine 测试与验收：wang check、@Test 单元（VM 与 --native 双跑）、templates.ps1 Check/Replay/Test、be test/dev/impact、tools/test-*.ps1 定向回归、构建与安装读回、证据记录与未验证项声明。用于验证改动、补回归测试、写验收报告。 |

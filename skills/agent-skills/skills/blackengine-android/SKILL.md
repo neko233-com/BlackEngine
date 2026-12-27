@@ -4,8 +4,8 @@ description: BlackEngine Android 平台模块内置技能；平台模块激活�
 ---
 # BlackEngine Android 平台技能
 
-- 运行时固定为 **hybrid AOT + wanglib 解释**：JNI/GLES 宿主通过 `wang-embed` 加载 `gameplay.wanglib`，不再生成 C++ AOT 源码。
-- 导出：`tools/player.ps1 android -Project <dir>`；当前旧宿主待迁移到 `wang-embed`，迁移前入口显式报 retired。
+- Android API 26 起使用原生 Vulkan 1.0。JNI 宿主通过 `wang-embed` 加载 `gameplay.wanglib`，无需 WebView。
+- 用 `tools/player.ps1 android -Project <dir>` 导出 APK，追加 `-AppBundle` 导出 AAB。NDK 在构建时编译并验证 SPIR-V，按项目开关包含粒子和后处理。
 - 触摸、生命周期日志、AAB/APK 打包沿用平台模块能力声明。
 - 生命周期：`register -> load -> resolveSkill -> activate -> ready`，停用触发 `deactivate`。
 - 项目覆盖：`platform-skills/android/SKILL.md` 或 `platformSkillOverrides.android`；模块开关：`platformModules.android`。

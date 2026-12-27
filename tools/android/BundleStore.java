@@ -18,7 +18,7 @@ import java.util.function.Consumer;
 
 /**
  * BE4 content store. One downloader thread prepares immutable candidates.
- * The GL thread publishes only after both GPU allocations have succeeded.
+ * The RHI thread publishes only after both GPU allocations have succeeded.
  * active.bpk is a compact signed descriptor: index + LF + catalog. The
  * referenced chunks stay pinned; no second copy of the scene is required.
  */
@@ -473,7 +473,7 @@ final class BundleStore {
         pending = release;
     }
 
-    // Only the renderer calls these methods. No network or payload I/O under the GL lock.
+    // Only the renderer calls these methods. No network or payload I/O under the renderer lock.
     Release next() {
         Release candidate = pending;
         return candidate != null ? candidate : active;

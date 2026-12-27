@@ -1,4 +1,5 @@
 # be — BlackEngine one-stop local CLI (no CI, no MSVC required for the Cranelift path).
+#   be init PROJECT | init template [2d|3d|hd2d PROJECT] | init PROJECT --template 2d|3d|hd2d
 #   be modules init PROJECT | plan PROJECT [LEVEL [PLATFORM]] | build PROJECT NEW_DIRECTORY [LEVEL [PLATFORM]]
 #   be modules verify PLAYER_OR_DIR | check-update PLAYER_OR_DIR CANDIDATE_DIRECTORY
 #   be package list | plan PROJECT ALIAS ... | verify PROJECT
@@ -71,6 +72,38 @@ function Invoke-BeStudio([string]$Mode) {
     } finally { Pop-Location }
 }
 switch ($Command.ToLower()) {
+    "init" {
+        $cli = "$root/tools/templates.ps1"
+        if (!$Rest.Count -or ($Rest.Count -eq 1 -and $Rest[0] -eq 'template')) {
+            & $cli -Action Profiles
+            return
+        }
+        if ($Rest.Count -eq 1) {
+            $destination = $Rest[0]
+            $title = switch -Regex ([Globalization.CultureInfo]::CurrentUICulture.Name) {
+                '^zh-(Hant|TW|HK|MO)' { '選擇專案範本'; break }
+                '^zh' { '选择项目模板'; break }
+                default { 'Choose a project template' }
+            }
+            $rows = & $cli -Action Profiles | ConvertFrom-Json
+            for ($i = 0; $i -lt $rows.Count; ++$i) {
+                Write-Host ("[{0}] {1}  {2}" -f ($i+1),$rows[$i].id.ToUpperInvariant(),($rows[$i].modules -join ', '))
+            }
+            $inputName = Read-Host $title
+            if ($inputName -cmatch '^[1-3]$') { $name = $rows[[int]$inputName - 1].id }
+            elseif ($inputName -in $rows.id) { $name = $inputName }
+            else { throw "$title (1, 2, 3)" }
+        } elseif ($Rest.Count -eq 3 -and $Rest[0] -eq 'template') {
+            $name = $Rest[1]
+            $destination = $Rest[2]
+        } elseif ($Rest.Count -eq 3 -and $Rest[1] -eq '--template') {
+            $name = $Rest[2]
+            $destination = $Rest[0]
+        } else { throw 'Usage: be init template [2d|3d|hd2d PROJECT] | be init PROJECT --template NAME' }
+        . "$root/templates/render-presets.ps1"
+        $preset = Get-BeRenderPreset $name
+        & $cli -Action Create -Id $preset.source -Project $destination -ScenePreset gameplay -RenderPreset $preset.id
+    }
     "plugin" {
         if (![IO.File]::Exists("$root/tools/plugin.ps1")) { throw 'Downloader unavailable. Select Full or include -WithDownloader in the desktop build.' }
         . "$root/tools/plugin.ps1"

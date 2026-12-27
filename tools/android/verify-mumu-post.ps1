@@ -7,15 +7,17 @@ param(
     [switch]$BuildOnly
 )
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/build-tooling/vulkan-package.ps1"
 $root=(Get-Item "$PSScriptRoot/../..").FullName
 . "$root/tools/wang.ps1"
 $compiler=(Get-FileHash -LiteralPath (Get-Wang)).Hash
 $run=[IO.Directory]::CreateDirectory("$root/build/android-post/$([guid]::NewGuid().ToString('N'))").FullName
 Write-Host "MuMu post evidence: $run"
 
-function Assert-ProbeApk($apk,$package,$enabled) {
+function Assert-ProbeApk($apk,$package,$enabled,$sprites) {
     $zip=[IO.Compression.ZipFile]::OpenRead($apk)
     try {
+        Assert-VulkanPackage $zip -Sprites $sprites -Particles $true -Post $enabled
         $reader=[IO.StreamReader]::new($zip.GetEntry('assets/player.identity.json').Open())
         try { $identity=$reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
         if ($identity.applicationId -cne $package -or $zip.Entries.FullName -match '\.(wasm|html?|m?js)$' -or
@@ -25,10 +27,7 @@ function Assert-ProbeApk($apk,$package,$enabled) {
         $reader=[IO.StreamReader]::new($zip.GetEntry('classes.dex').Open(),[Text.Encoding]::ASCII)
         try { $dex=$reader.ReadToEnd() } finally { $reader.Dispose() }
         if ($dex.Contains('android/webkit/WebView') -or !$dex.Contains('Lcom/blackengine/player/PostProbe;') -or
-            !$dex.Contains('Lcom/blackengine/player/ParticleBatch;') -or
-            $dex.Contains('Lcom/blackengine/player/PostPass;') -ne $enabled -or
-            [bool]$zip.GetEntry('assets/post.vert') -ne $enabled -or
-            [bool]$zip.GetEntry('assets/post.frag') -ne $enabled) {
+            !$dex.Contains('Lcom/blackengine/player/ParticleBatch;')) {
             throw "Unexpected probe, post shaders or runtime: $apk"
         }
     } finally { $zip.Dispose() }
@@ -46,10 +45,6 @@ function New-Probes($template) {
         seed=233;count=48;life=48;interval=24;x=0;y=1000;z=0;rgb='FFB84D'
     } | ConvertTo-Json | Set-Content -LiteralPath "$project/assets/particles.json" -Encoding utf8NoBOM
     $plan=& "$root/tools/cook-graph.ps1" -Graph "$project/assets/game.graph.json" -Cache "$dir/cache"
-    $stage=[IO.Directory]::CreateDirectory("$dir/stage").FullName
-    Copy-Item -LiteralPath "$root/wang.toml","$root/src" -Destination $stage -Recurse
-    $entry="$stage/src/PlayerGeometry.wang"
-    & "$root/tools/stage-game.ps1" -Project $project -Stage $stage -Entry $entry -Speed 1 *> "$dir/stage.log"
     foreach ($mode in 'missing','off','on') {
         Write-Host "Packaging $template $mode"
         $out=[IO.Directory]::CreateDirectory("$dir/$mode").FullName
@@ -63,16 +58,17 @@ function New-Probes($template) {
         }
         $digest=$null
         $null=& "$root/tools/read-post-settings.ps1" -Project $project -Digest ([ref]$digest)
-        $options=@{
-            Game=$true; Sprites=$sprites; Entry=$entry; Project=$project; OutDir=$out
-            Package=$package; VersionName='1.0.0'; Label="Post probe $template $mode"
+        $options=New-AndroidProbe $project $out $package
+        $options+=@{
+            Game=$true; Sprites=$sprites; OutDir=$out
+            Package=$package; Label="Post probe $template $mode"
             BaseScene=$plan.Assets[$plan.Slots.main.scene].Path
             BaseTexture=$plan.Assets[$plan.Slots.main.texture].Path
             PostProbe=$true; PostDigest=[string]$digest
         }
         & "$root/tools/pack-apk.wang.ps1" @options *> "$out/build.log"
         $apk="$out/blackengine-game.apk"
-        Assert-ProbeApk $apk $package ($mode -eq 'on')
+        Assert-ProbeApk $apk $package ($mode -eq 'on') $sprites
         [pscustomobject]@{
             template=$template;mode=$mode;package=$package;apk=$apk;out=$out;postDigest=$digest
             sha256=(Get-FileHash -LiteralPath $apk).Hash;scene=(Get-FileHash -LiteralPath $options.BaseScene).Hash
@@ -148,11 +144,11 @@ function Test-Probe($case) {
             if ($lines -cmatch 'Wang AOT tick=24 frame=') { break }
         } while ([datetime]::UtcNow -lt $deadline)
         $draw=$case.template -ceq 'demo2d' ? 'pipeline=sprites' : 'triangles=[1-9]\d*'
-        $gles=$lines -cmatch "OpenGL ES .* $draw probe=true" | Select-Object -Last 1
+        $vulkan=$lines -cmatch "Vulkan 1\.0 renderer=\S.* $draw probe=true" | Select-Object -Last 1
         $frames=@($lines -cmatch 'Post probe frame=')
-        if (!$gles -or !($lines -match "BE2 bundled sha256=$($case.scene) ") -or
+        if (!$vulkan -or !($lines -match "BE2 bundled sha256=$($case.scene) ") -or
             !($lines -cmatch 'Wang AOT behavior vectors passed') -or !($lines -cmatch 'Wang AOT tick=24 frame=') -or
-            ($lines -match 'GLES error') -or $frames.Count -ne 2 -or
+            ($lines -match 'Vulkan error|VkResult=') -or $frames.Count -ne 2 -or
             $frames[0] -cnotmatch 'Post probe frame=8 size=(\d+)x(\d+)$') {
             throw "Missing native scene or readback: $out"
         }
@@ -176,7 +172,7 @@ function Test-Probe($case) {
         }
     }
     Write-Host "Captured $($case.template) $($case.mode) $($width)x$height; removed $package"
-    [pscustomobject]@{mode=$case.mode;package=$package;sha256=$case.sha256;pid=[int]$appPid;gles=$gles
+    [pscustomobject]@{mode=$case.mode;package=$package;sha256=$case.sha256;pid=[int]$appPid;vulkan=$vulkan
         width=$width;height=$height;uninstalled=$true}
 }
 

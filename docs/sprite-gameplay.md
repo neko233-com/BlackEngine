@@ -36,7 +36,7 @@ pwsh -NoProfile -File tools/player.ps1 ios -Project $p
 
 - WASD、方向键或拖动移动。自动攻击，捡取经验宝石。升级时按 1/2/3 或点左、中、右三栏；R 或右上图标从头开始。
 - 默认 1920×1080 横屏，打包可加 -Portrait 或 -Device。世界短轴 90 单位，长轴随画幅。绘制直接对应窗口像素；图块为有意的 32 像素像素画，不是放大 160×90 离屏帧。
-- Windows 走 WGL、Android 走 GLES；原生 Wang AOT，不依赖 WebView 或 Wasm。只有 HTML/WebGPU 用浏览器 Wasm 运行同一套游戏逻辑。iOS 输出 XcodeGen 源工程，**未在 Apple 设备上编译运行**。
+- Windows 默认 D3D12，可显式选择 WGL。Android 使用 Vulkan，iOS 使用 Metal。原生 Player 通过 Wang Embed 加载随包玩法，无需 WebView。浏览器使用单线程 Wasm 和 WebGPU，支持 WebGL2。
 
 ## 最短修改路径
 

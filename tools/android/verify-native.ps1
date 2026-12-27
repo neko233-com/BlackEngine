@@ -1,5 +1,5 @@
 #requires -Version 7.5
-# Install and verify the native GLES/Wang Embed APK on a configured Windows BlueStacks device.
+# Install and verify the native Vulkan/Wang Embed APK on a configured Windows BlueStacks device.
 [CmdletBinding()]
 param(
     [Parameter(Mandatory)][string]$Apk,
@@ -14,6 +14,7 @@ param(
     [string]$OutDir=''
 )
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/build-tooling/vulkan-package.ps1"
 if(!$IsWindows){throw 'Windows native Android verification uses verify-mumu.ps1 or macOS verify-bluestacks.ps1 instead'}
 if($Package -cnotmatch '\A[a-zA-Z][a-zA-Z0-9_]*(\.[a-zA-Z][a-zA-Z0-9_]*)+\z'){throw 'Invalid Android package identity'}
 $root=Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
@@ -54,6 +55,7 @@ function Assert-NativeElf([IO.Compression.ZipArchive]$Archive,[string]$Name,[int
 
 $zip=[IO.Compression.ZipFile]::OpenRead($apkItem.FullName)
 try{
+    Assert-VulkanPackage $zip
     $names=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach($entry in $zip.Entries){if(!$names.Add($entry.FullName)){throw "Duplicate APK entry: $($entry.FullName)"}}
     foreach($name in 'classes.dex','assets/modules/gameplay.wanglib','assets/player.identity.json'){if(!$zip.GetEntry($name)){throw "Native APK is missing $name"}}
@@ -98,12 +100,12 @@ $deadline=[DateTime]::UtcNow.AddSeconds(20);$logs=@();$ready=$false
 do{
     $logs=@(Device @('logcat','-d',"--pid=$appPid",'-s','BlackEngine:I')|Where-Object {$_})
     $ready=($logs -match 'Wang Embed WBC gameplay ready') -and
-        ($logs -match 'OpenGL ES 3\.[0-9].*renderer=') -and
+        ($logs -match 'Vulkan 1\.0 renderer=\S') -and
         ($logs -match 'frames=120 .*size=[1-9]\d*x[1-9]\d*')
     if($ready){break}
     Start-Sleep -Milliseconds 350
 }while([DateTime]::UtcNow -lt $deadline)
-if(!$ready){throw "Native Android gameplay did not complete 120 GLES frames: $($logs -join ' ')"}
+if(!$ready){throw "Native Android gameplay did not complete 120 Vulkan frames: $($logs -join ' ')"}
 if((@(Device @('shell','pidof',$Package)) -join '').Trim() -ne $pidLine){
     throw "Native Android player exited or restarted before capture: $Package"
 }
@@ -120,7 +122,7 @@ $bitmap=[Drawing.Bitmap]::FromFile($shot);$nonBlack=0;$screenSize="$($bitmap.Wid
 try{for($y=0;$y -lt $bitmap.Height;$y+=8){for($x=0;$x -lt $bitmap.Width;$x+=8){$pixel=$bitmap.GetPixel($x,$y);if($pixel.R+$pixel.G+$pixel.B -gt 24){$nonBlack++}}}}finally{$bitmap.Dispose()}
 if($nonBlack -lt 16){throw "Native Android screenshot is blank ($nonBlack samples)"}
 $report=[ordered]@{ok=$true;host='windows';device=$Serial;model=$model;release=$release;package=$Package;component=$component
-    nativeRenderer='android-gles3+wang-embed';apkSha256=(Get-FileHash -LiteralPath $apkItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+    nativeRenderer='android-vulkan+wang-embed';apkSha256=(Get-FileHash -LiteralPath $apkItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
     nonBlackSamples=$nonBlack;screen=$screenSize;screenshot=$shot;logLines=$logs.Count}
 [IO.File]::WriteAllText((Join-Path $OutDir 'report.json'),($report|ConvertTo-Json -Depth 5),[Text.UTF8Encoding]::new($false))
 $report|ConvertTo-Json -Compress

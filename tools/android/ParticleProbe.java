@@ -4,12 +4,11 @@ import android.util.Log;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
 import java.util.zip.CRC32;
-import static android.opengl.GLES30.*;
 
 /** Compiled for type checks but stripped from all non-development DEX files. */
 final class ParticleProbe extends ParticleBatch {
     private final boolean verifyUpdates;
-    private int pending;
+    private volatile int pending;
 
     ParticleProbe(boolean verifyUpdates) { this.verifyUpdates = verifyUpdates; }
 
@@ -36,8 +35,13 @@ final class ParticleProbe extends ParticleBatch {
         return hex.substring(hex.length()-8);
     }
 
-    void present(PlayerGame game, float[] mesh, int width, int height, int scene, int sample, long frame) {
-        boolean snapshot = sample < 0 && pending != 0 && (game.particleSpace == 0 || tick(game.emitter) >= 8);
+    boolean needsHash(int space, long tick, boolean buttonsChanged, int sample, long frame) {
+        return sample >= 0 || (pending != 0 && (space == 0 || tick >= 8)) ||
+                frame == 24 || frame == 119 || frame % 120 == 0 || buttonsChanged;
+    }
+
+    void present(int count, int space, long tick, long hash, boolean buttonsChanged, int width, int height, long device, int sample, long frame) {
+        boolean snapshot = sample < 0 && pending != 0 && (space == 0 || tick >= 8);
         if (sample >= 0 || snapshot) {
             long bytes = (long)width*height*4;
             if (bytes <= 0 || bytes > 32L*1024*1024) throw new IllegalStateException("Invalid probe surface");
@@ -46,16 +50,15 @@ final class ParticleProbe extends ParticleBatch {
                 after = ByteBuffer.allocateDirect((int)bytes).order(ByteOrder.LITTLE_ENDIAN);
             }
             before.clear();
-            glReadPixels(0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,before);
+            Vulkan.read(device,0,0,width,height,before);
         }
-        int count = render(game,mesh,width,height,scene);
-        if (sample >= 0 || snapshot || frame == 0 || frame == 24 || frame == 119 ||
-                frame % 120 == 0 || game.buttons != game.lastButtons) {
+        render(count,space==2,device);
+        if (needsHash(space,tick,buttonsChanged,sample,frame)) {
             String msg = "VFX " + (sample >= 0 ? "frame="+sample : snapshot ? "update v"+pending : "live frame="+frame) +
-                    " tick="+tick(game.emitter)+" active="+count+" canvas="+(game.particleSpace == 2 ? 1 : 0)+" hash="+hash(game.emitter);
+                    " tick="+tick+" active="+count+" canvas="+(space == 2 ? 1 : 0)+" hash="+hash;
             if (sample >= 0 || snapshot) {
                 after.clear();
-                glReadPixels(0,0,width,height,GL_RGBA,GL_UNSIGNED_BYTE,after);
+                Vulkan.read(device,0,0,width,height,after);
                 int changed = 0;
                 for (int i=0;i<before.capacity();i+=4) {
                     if (((before.getInt(i)^after.getInt(i)) & 0xffffff) != 0) ++changed;
@@ -64,8 +67,6 @@ final class ParticleProbe extends ParticleBatch {
                 if (sample == 17 || snapshot) before = after = null;
                 if (snapshot) pending = 0;
             }
-            int error = glGetError();
-            if (error != GL_NO_ERROR) throw new IllegalStateException("Particle GLES error "+error);
             Log.i("BlackEngine",msg+" size="+width+"x"+height);
         }
     }

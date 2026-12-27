@@ -2,6 +2,7 @@
 # Build both formats offline; the reserved test endpoint is never contacted.
 param([string]$Project="$PSScriptRoot/../../build/garden-v2",[string]$Bundletool)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/build-tooling/vulkan-package.ps1"
 $root=(Get-Item "$PSScriptRoot/../..").FullName
 . "$root/scripts/guard.ps1"
 $null=Get-Wang
@@ -32,6 +33,8 @@ if (Test-Path $apk) { throw 'A rejected request emitted an APK' }
 & $player android -Project $Project -OutDir $dir *> "$dir/apk.log"
 if (Test-Path $aab) { throw 'Default build unexpectedly emitted an AAB' }
 $before=(Get-FileHash $apk).Hash
+$zip=[IO.Compression.ZipFile]::OpenRead($apk)
+try { Assert-VulkanPackage $zip } finally { $zip.Dispose() }
 $ec=[Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve+NamedCurves]::nistP256)
 try { $public=$ec.ExportSubjectPublicKeyInfo() } finally { $ec.Dispose() }
 [IO.File]::WriteAllBytes("$dir/fixture.der",$public)
@@ -43,6 +46,7 @@ Reject { & $player android -Project $Project -AppBundle -Bundletool "$dir/missin
 if ((Get-FileHash $aab).Hash -ne $digest) { throw 'Failed export changed a valid AAB' }
 $zip=[IO.Compression.ZipFile]::OpenRead($aab)
 try {
+    Assert-VulkanPackage $zip -Prefix 'base/'
     $reader=[IO.StreamReader]::new($zip.GetEntry('base/dex/classes.dex').Open(),[Text.Encoding]::ASCII)
     try { $dex=$reader.ReadToEnd() } finally { $reader.Dispose() }
     foreach ($text in $url,([Convert]::ToBase64String($public)), 'Lcom/blackengine/player/BundleStore;') {

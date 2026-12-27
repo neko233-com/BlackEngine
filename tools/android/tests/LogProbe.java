@@ -16,7 +16,7 @@ final class LogProbe {
                         File[] logs = RollingLogTest.files(dir);
                         if (logs.length == 1 && logs[0].length() < 16384) {
                             String data = new String(Files.readAllBytes(logs[0].toPath()),StandardCharsets.UTF_8);
-                            if (data.contains(" I CREATE ") && data.contains(" I RESUME ") && data.contains(" I GLES_READY ")) {
+                            if (data.contains(" I CREATE ") && data.contains(" I RESUME ") && data.contains(" I VULKAN_READY ")) {
                                 for (String entry : data.trim().split("\n")) {
                                     RollingLogTest.check(entry.matches("[0-9T.:+Z-]+ [IW] [A-Z_]+ value=-?[0-9]+"));
                                 }

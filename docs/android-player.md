@@ -1,8 +1,8 @@
 # Android Player
 
-`tools/player.ps1 android -Project <项目>` 默认使用原生 Android Activity、OpenGL ES 3 和 Wang Embed。APK 内置 Wang WBC 与 `arm64-v8a`、`x86_64` 两套 JNI 库。
+`tools/player.ps1 android -Project <项目>` 默认使用原生 Android Activity、Vulkan 1.0 和 Wang Embed。最低 Android API 26。设备须支持 Vulkan。构建与运行均无需 WebView。APK 内置 Wang WBC 与 `arm64-v8a`、`x86_64` 两套 JNI 库。
 
-项目启用粒子时，构建把引擎的 Wang 粒子入口放入 WBC。打包会核对暂存 WBC 的粒子入口和工程设置。
+NDK 的 `glslc` 和 `spirv-val` 在打包前编译并验证 SPIR-V。2D 选择 `sprite`，3D 选择 `player`，启用粒子或后处理时分别增加 `particle` 或 `post`。每个管线在 APK 的 `assets/` 或 AAB 的 `base/assets/` 下各有一个 `.vert.spv` 和一个 `.frag.spv`。项目启用粒子时，构建把引擎的 Wang 粒子入口放入 WBC。打包会核对暂存 WBC 的粒子入口和工程设置。
 
 ```powershell
 pwsh -NoProfile -File ./tools/player.ps1 android -Project ./MyGame -OutDir ./build/android/MyGame
@@ -42,6 +42,10 @@ pwsh -NoProfile -File ./tools/be.ps1 android ensure
 
 普通 Android Player 执行随包 WBC。复验请使用一次性 applicationId 工程。验收命令为 `tools/android/test-native-package.ps1 -Apk <文件> -Package <applicationId>` 及上文的 `-VerifyInstall`。
 
-本次在 Apple Silicon 的 BlueStacks Air（Android 16）安装 Demo3D。日志确认 WBC 会话和 OpenGL ES 3.2，完成 120 帧，实测绘制区域为 670×1112。Demo2D 的 WBC 在同版 Wang Embed 的无窗口探针中返回 68 项帧数据和 117 个精灵。APK 已核对两套 ABI、16 KiB ELF 对齐和签名。Windows 模拟器、AAB 分包安装和实体设备另验。
+验收时检查 logcat 中的 `Vulkan 1.0 renderer=` 及 120 帧记录。私有日志事件为 `VULKAN_READY`。旧版的设备测试结果仅供历史参考，当前 Vulkan 路径须单独验收。
+
+## 旧版设备记录
+
+旧版在 Apple Silicon 的 BlueStacks Air（Android 16）安装 Demo3D。日志确认 WBC 会话和 OpenGL ES 3.2，完成 120 帧，实测绘制区域为 670×1112。Demo2D 的 WBC 在同版 Wang Embed 的无窗口探针中返回 68 项帧数据和 117 个精灵。APK 已核对两套 ABI、16 KiB ELF 对齐和签名。Windows 模拟器、AAB 分包安装和实体设备另验。
 
 启用粒子的 Demo2D APK 也在同一环境跑过 120 帧。无窗口探针另验证了 48 个粒子的初始化、推进、绘制批次和状态摘要。

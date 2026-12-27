@@ -10,6 +10,7 @@ param(
     [string]$Adb='', [string]$Bundletool
 )
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/build-tooling/vulkan-package.ps1"
 if (!$IsWindows -or !$MuMu) { throw 'MuMu split installation requires Windows and explicit -MuMu' }
 $root=(Get-Item "$PSScriptRoot/../..").FullName
 . "$PSScriptRoot/build-tooling/bundle.ps1"
@@ -53,6 +54,7 @@ function Entry-Hash($Part) {
 function Test-Delivery($Source,$Parts,$Abi) {
     $bundle=[IO.Compression.ZipFile]::OpenRead($Source)
     try {
+        Assert-VulkanPackage $bundle -Prefix 'base/' -Sprites $sprites
         $expected=@{}
         foreach ($part in $bundle.Entries) {
             if ($part.FullName -cmatch "^base/(assets/.+|lib/$Abi/.+|dex/classes\.dex|res/mipmap-.+/ic_launcher\.png)$") {

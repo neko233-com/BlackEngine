@@ -14,7 +14,7 @@ import java.util.concurrent.TimeUnit;
  * Never mirror arbitrary logcat lines, Throwable details, URLs, paths or user strings. */
 final class PlayerLog {
     enum Event {
-        CREATE, RESUME, PAUSE, DESTROY, GLES_READY, AUDIO_UNAVAILABLE,
+        CREATE, RESUME, PAUSE, DESTROY, VULKAN_READY, AUDIO_UNAVAILABLE,
         UPDATE_REJECTED, CACHE_RESTORED, BUNDLE_ACTIVE, TINT_ACTIVE,
         MESH_ACTIVE, TEXTURE_ACTIVE, AUDIO_ACTIVE, GPU_REJECTED
     }

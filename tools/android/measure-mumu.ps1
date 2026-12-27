@@ -10,6 +10,7 @@ param(
     [string]$Adb='adb.exe'
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/build-tooling/vulkan-package.ps1"
 $root = (Get-Item "$PSScriptRoot/../..").FullName
 . "$root/tools/wang.ps1"
 $compiler = (Get-FileHash -LiteralPath (Get-Wang)).Hash
@@ -31,24 +32,20 @@ function Get-Serial {
     return $endpoint
 }
 function Build-Probe {
-    $identity = & "$root/tools/player-identity.ps1" -Project $project -RequireGraph
+    $null = & "$root/tools/player-identity.ps1" -Project $project -RequireGraph
     $settings = & "$root/tools/read-game-settings.ps1" -Project $project
     $meta = Get-Content -LiteralPath "$project/blackengine.project.json" -Raw | ConvertFrom-Json
     if ($meta.template -cne $kind -or $settings.speed -ne 1 -or $settings.palette -ne 0) {
         throw 'Expected the stock gameplay settings (speed 1, palette 0) and matching template'
     }
     $plan = & "$root/tools/cook-graph.ps1" -Graph "$project/assets/game.graph.json" -Cache "$out/cache"
-    $stage = [IO.Directory]::CreateDirectory("$out/stage").FullName
-    Copy-Item -LiteralPath "$root/wang.toml" -Destination $stage
-    Copy-Item -LiteralPath "$root/src" -Destination $stage -Recurse
-    $entry = "$stage/src/PlayerGeometry.wang"
-    & "$root/tools/stage-game.ps1" -Project $project -Stage $stage -Entry $entry -Speed $settings.speed
-    $options = @{
-        Package=$package; Label="Frame probe $kind"; VersionCode=$identity.build; VersionName=$identity.version
+    $options = New-AndroidProbe $project $out $package $settings.speed
+    $options += @{
+        Package=$package; Label="Frame probe $kind"
         BaseScene=$plan.Assets[$plan.Slots.main.scene].Path
         BaseTexture=$plan.Assets[$plan.Slots.main.texture].Path
         BaseAudio=$plan.Assets[$plan.Slots.main.audio].Path
-        Game=$true; Sprites=($kind -ceq 'demo2d'); Entry=$entry
+        Game=$true; Sprites=($kind -ceq 'demo2d')
         Width=$settings.width; Height=$settings.height; OutDir=$out; MeasureFrames=$Frames
     }
     & "$root/tools/pack-apk.wang.ps1" @options
@@ -62,7 +59,7 @@ function Save-Evidence {
     if ($LASTEXITCODE) { throw 'Screenshot capture failed' }
     $bitmap = [Drawing.Bitmap]::FromFile("$out/$name")
     try {
-        if ($bitmap.Width -ne $result.width -or $bitmap.Height -ne $result.height) { throw 'Screen and GLES sizes differ' }
+        if ($bitmap.Width -ne $result.width -or $bitmap.Height -ne $result.height) { throw 'Screen and Vulkan sizes differ' }
         $colors = [Collections.Generic.HashSet[int]]::new()
         for ($y=10;$y -lt 90;$y+=2) {
             for ($x=10;$x -lt 90;$x+=2) {
@@ -101,6 +98,7 @@ foreach ($kind in 'demo2d','demo3d') {
     $apk = "$out/blackengine-game.apk"
     $zip = [IO.Compression.ZipFile]::OpenRead($apk)
     try {
+        Assert-VulkanPackage $zip -Sprites ($kind -ceq 'demo2d')
         if (!$zip.GetEntry("lib/x86_64/libblackengine.so") -or !$zip.GetEntry("lib/arm64-v8a/libblackengine.so") -or
             $zip.Entries.FullName -match '\.(wasm|html?|m?js)$') { throw 'Expected a native dual-ABI player' }
         $dex = [IO.StreamReader]::new($zip.GetEntry('classes.dex').Open(),[Text.Encoding]::ASCII)
@@ -136,7 +134,7 @@ foreach ($kind in 'demo2d','demo3d') {
         $hashes = foreach ($line in $log) {
             if ($line -match 'Wang AOT tick=(0|24) frame=([a-f0-9]+)') { $Matches[2] }
         }
-        if (!($log -match "Frame probe complete: samples=$Frames ") -or !($log -match 'OpenGL ES .* probe=true') -or
+        if (!($log -match "Frame probe complete: samples=$Frames ") -or !($log -match 'Vulkan 1\.0 renderer=\S.* probe=true') -or
             @($hashes | Sort-Object -Unique).Count -ne 2 -or (Device shell pidof $package) -ne $processId) {
             throw "Missing native draw, changing GPU readback or complete process: $out/device.log"
         }

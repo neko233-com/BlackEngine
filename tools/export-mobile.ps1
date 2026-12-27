@@ -44,10 +44,24 @@ function Confirm-MobileArchive {
             'lib/x86_64/libwang_embed.so','lib/arm64-v8a/libwang_embed.so') {
             Require-Entry ($prefix+$file)
         }
-        foreach ($file in 'assets/post.vert','assets/post.frag') { Require-Entry ($prefix+$file) $enabled }
         $dex=Read-Entry ($prefix ? 'base/dex/classes.dex' : 'classes.dex') ([Text.Encoding]::Latin1)
-        if ($dex.Contains('Lcom/blackengine/player/PostPass;') -ne $enabled -or
-            $dex.Contains('PostProbe') -or $dex.Contains('android/webkit/WebView')) { throw 'Unexpected Android player code' }
+        if (!$dex.Contains('Lcom/blackengine/player/Vulkan;') -or !$dex.Contains('VULKAN_READY') -or
+            $dex -cmatch 'Landroid/opengl/(GLES|EGL|GLSurfaceView)|PostProbe|android/webkit/WebView') {
+            throw 'Unexpected Android player code'
+        }
+        $sprites=$meta.template -ceq 'demo2d'
+        $particles=& "$PSScriptRoot/read-particle-settings.ps1" -Project $Project -Sprites:$sprites
+        $hasParticles=$null -ne $particles -and $particles.enabled
+        if ($dex.Contains('Lcom/blackengine/player/ParticleBatch;') -ne $hasParticles) { throw 'Unexpected particle player code' }
+        $pipelines=@($sprites ? 'sprite' : 'player')
+        if ($hasParticles) { $pipelines+='particle' }
+        if ($enabled) { $pipelines+='post' }
+        foreach ($pipeline in $pipelines) {
+            foreach ($stage in 'vert','frag') { Require-Entry "${prefix}assets/$pipeline.$stage.spv" }
+        }
+        if (@($archive.Entries.FullName -match '\.(spv|glsl|vert|frag)$').Count -ne 2*$pipelines.Count) {
+            throw 'Unexpected Android shader inventory'
+        }
     }
     foreach ($file in 'modules.json','gameplay.pack.json','gameplay.wanglib') { Require-Entry ($moduleRoot+$file) }
     $actual=& "$PSScriptRoot/player-identity.ps1" -Identity ((Read-Entry $record) | ConvertFrom-Json -AsHashtable -DateKind String)
@@ -67,7 +81,7 @@ Invoke-LocalExport $Project $Format {
     if (@(Get-ChildItem -LiteralPath $stage -Force).Count -ne 1) { throw 'Expected exactly one mobile output' }
     $archive=[IO.Compression.ZipFile]::OpenRead("$stage/$entry")
     try { Confirm-MobileArchive } finally { $archive.Dispose() }
-    $backend=$Format -eq 'ios' ? 'metal' : 'gles3'
+    $backend=$Format -eq 'ios' ? 'metal' : 'vulkan'
     [ordered]@{platform=$Format;backend=$backend;localOnly=$true;output=$dest;entry=$entry
         applicationId=$identity.applicationId;post=$post;sha256=(Get-FileHash -LiteralPath "$stage/$entry").Hash} | ConvertTo-Json -Compress
 }

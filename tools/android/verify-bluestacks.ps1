@@ -1,6 +1,6 @@
 #requires -Version 7.5
 using namespace System.Security.Cryptography
-# Install and verify a native GLES/Wang Embed APK on the configured BlueStacks host.
+# Install and verify a native Vulkan/Wang Embed APK on the configured BlueStacks host.
 param(
     [Parameter(Mandatory)][string]$Apk,
     [string]$Package = '',
@@ -17,6 +17,7 @@ param(
     [string]$OutDir = ''
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/build-tooling/vulkan-package.ps1"
 $root = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 if (!$Sdk) { $Sdk=Join-Path $root '.env_local/android/toolchain/sdk' }
 $Sdk=(Get-Item -LiteralPath $Sdk -Force).FullName
@@ -41,10 +42,11 @@ function Device([string[]]$AdbArgs) {
     if ($LASTEXITCODE) { throw "ADB failed ($($AdbArgs -join ' ')): $($out -join ' ')" }
     return $out
 }
-# Android gameplay uses the Wang Embed VM and native GLES surface. No WebView
+# Android gameplay uses the Wang Embed VM and native Vulkan surface. No WebView
 # shell or browser payload is accepted in this APK.
 $zip = [IO.Compression.ZipFile]::OpenRead($apkItem.FullName)
 try {
+    Assert-VulkanPackage $zip
     $dex = $zip.Entries | Where-Object { $_.FullName -like 'classes*.dex' }
     if (!$dex) { throw 'APK has no classes.dex' }
     foreach ($entry in $dex) {
@@ -85,13 +87,13 @@ $deadline = [datetime]::UtcNow.AddSeconds(20)
 do {
     $logs = @(Device @('logcat','-d',"--pid=$appPid",'-s','BlackEngine:I') | Where-Object { $_ })
     $ready = ($logs -match 'Wang Embed WBC gameplay ready') -and
-        ($logs -match 'OpenGL ES 3\.[0-9].*renderer=') -and
+        ($logs -match 'Vulkan 1\.0 renderer=\S') -and
         ($logs -match 'frames=120 .*size=[1-9]\d*x[1-9]\d*')
     if ($ready) { break }
     Start-Sleep -Milliseconds 500
 } while ([datetime]::UtcNow -lt $deadline)
 if (!$ready) {
-    throw "BlueStacks Air did not complete 120 GLES frames with Wang gameplay: $($logs -join ' ')"
+    throw "BlueStacks Air did not complete 120 Vulkan frames with Wang gameplay: $($logs -join ' ')"
 }
 if ((@(Device @('shell','pidof',$Package)) -join '').Trim() -ne $pidLine) {
     throw "BlueStacks Air player exited or restarted before capture: $Package"
@@ -147,7 +149,7 @@ if ($nonBlack -lt 16) { throw "BlueStacks Air screenshot is blank ($nonBlack lit
 $report = [ordered]@{
     ok = $true; device = $serial; instance = $blue.instance; model = $blue.model;
     release = $blue.release; package = $Package; component = $component;
-    nativeRenderer = 'android-gles3+wang-embed'; apkSha256 = (Get-FileHash -LiteralPath $apkItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant();
+    nativeRenderer = 'android-vulkan+wang-embed'; apkSha256 = (Get-FileHash -LiteralPath $apkItem.FullName -Algorithm SHA256).Hash.ToLowerInvariant();
     nonBlackSamples = $nonBlack; screen = "${width}x${height}"; logLines = $logs.Count; screenshot = $shot;
     interactionLog = @($logs | ForEach-Object { "$_" });
 }

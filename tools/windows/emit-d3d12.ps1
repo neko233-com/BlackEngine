@@ -17,6 +17,7 @@ Add-Content -LiteralPath $Unit -Encoding utf8NoBOM -Value @'
 #pragma comment(lib,"d3d12.lib")
 
 struct BeD3D12 {
+    BeOwner rhi{beFrameOwners()==3};
     struct DeviceLost : std::runtime_error { using std::runtime_error::runtime_error; };
 private:
     template<class T> using Ref = Microsoft::WRL::ComPtr<T>;
@@ -387,8 +388,6 @@ private:
         return mapWrite(staging.Get());
     }
     unsigned publish(Asset asset) {
-        execute(transfer);
-        signal(transfer);
         wait(transfer.ticket);
         do { ++serial; } while (!serial || assets.count(serial));
         assets.emplace(serial,std::move(asset));
@@ -703,7 +702,9 @@ public:
 #endif
         if (bgraBottomUpOrNull) copyFrame(list,target);
         else transition(list,target,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PRESENT);
-        execute(slot.cmd);
+        // Keep DXGI Present on the message owner. Queue execution and
+        // retirement are handed off in order before reusing this slot.
+        rhi.sync([&]{ execute(slot.cmd); });
 #ifdef BE_PROFILE_IDS
         if (perf) perf->presentStart=std::chrono::steady_clock::now();
 #endif
@@ -711,7 +712,7 @@ public:
 #ifdef BE_PROFILE_IDS
         if (perf) perf->presentEnd=std::chrono::steady_clock::now();
 #endif
-        signal(slot.cmd);
+        rhi.sync([&]{ signal(slot.cmd); });
         check(present,"Present");
 #ifdef BE_PROFILE_IDS
         // Never label an occluded frame or an attempt lost before Signal.

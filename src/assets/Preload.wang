@@ -1,0 +1,241 @@
+// Owner-thread queue. A ticket identifies one attempt, never a path or a
+// worker. Hosts submit async work and return the ticket on completion.
+@Version("1")
+
+pub class Job {
+    key: int64;
+    ticket: int64;
+    priority: int64;
+    speculative: bool;
+    running: bool;
+    cancelled: bool;
+}
+
+pub class Queue {
+    slots: List<Job>;
+    workers: int64;
+    capacity: int64;
+    serial: int64;
+    running: int64;
+    budget: int64;
+    spare: List<int64>;
+
+    fn Request(key:int64, priority:int64, speculative:bool) -> int64 {
+        if (key < 0) { return -1; }
+        var free:int32 = -1;
+        var i:int32 = 0;
+        while (i < self.slots.Len()) {
+            let j = self.slots.Get(i);
+            if (j.ticket == 0) {
+                free = i;
+            } else if (j.key == key && !j.cancelled) {
+                if (!speculative) { j.speculative = false; }
+                if (priority > j.priority) { j.priority = priority; }
+                return j.ticket;
+            }
+            i += 1;
+        }
+        if (free < 0) {
+            if (i as int64 >= self.capacity) { return -1; }
+            free = i;
+            self.slots.Push(new Job { key:0, ticket:0, priority:0, speculative:false, running:false, cancelled:false });
+        }
+        self.serial += 1;
+        let job = self.slots.Get(free);
+        job.ticket = self.serial;
+        job.key = key;
+        job.priority = priority;
+        job.speculative = speculative;
+        job.running = false;
+        job.cancelled = false;
+        return job.ticket;
+    }
+
+    fn Begin(budget:int64) {
+        self.budget = budget;
+        if (self.workers == 0 && self.budget > 1) { self.budget = 1; }
+    }
+
+    fn Claim() -> int64 {
+        var lanes = self.workers;
+        if (lanes == 0) { lanes = 1; }
+        if (self.budget <= 0 || self.running >= lanes) { return -1; }
+        var best:int32 = -1;
+        var i:int32 = 0;
+        var speculative:int64 = 0;
+        while (i < self.slots.Len()) {
+            let j = self.slots.Get(i);
+            if (j.ticket > 0) {
+                if (j.running) {
+                    if (j.speculative) { speculative += 1; }
+                } else if (best < 0) {
+                    best = i;
+                } else if (Earlier(j, self.slots.Get(best))) {
+                    best = i;
+                }
+            }
+            i += 1;
+        }
+        if (best < 0) { return -1; }
+        let job = self.slots.Get(best);
+        if (job.speculative && lanes > 1 && speculative >= lanes - 1) { return -1; }
+        job.running = true;
+        self.running += 1;
+        self.budget -= 1;
+        return job.ticket;
+    }
+
+    fn Cancel(ticket:int64) -> bool {
+        let i = Index(self,ticket);
+        if (i < 0) { return false; }
+        let job = self.slots.Get(i);
+        if (job.cancelled) { return false; }
+        job.cancelled = true;
+        if (!job.running) { job.ticket = 0; }
+        return true;
+    }
+
+    fn Finish(ticket:int64) -> bool {
+        let i = Index(self,ticket);
+        if (i < 0) { return false; }
+        let job = self.slots.Get(i);
+        if (!job.running) { return false; }
+        self.running -= 1;
+        job.ticket = 0;
+        job.running = false;
+        return !job.cancelled;
+    }
+
+    fn Take(key:int64) -> bool {
+        var i:int32 = 0;
+        while (i < self.spare.Len()) {
+            if (self.spare.Get(i) == key) {
+                while (i + 1 < self.spare.Len()) {
+                    self.spare.Set(i, self.spare.Get(i + 1));
+                    i += 1;
+                }
+                self.spare.Pop();
+                return true;
+            }
+            i += 1;
+        }
+        return false;
+    }
+
+    fn Trim(limit:int64) -> int64 {
+        if (self.spare.Len() == 0 || self.spare.Len() as int64 <= limit) { return -1; }
+        let old = self.spare.Get(0);
+        Take(self,old);
+        return old;
+    }
+
+    fn Keep(key:int64, limit:int64) -> int64 {
+        if (key < 0) { return -1; }
+        Take(self,key);
+        if (limit <= 0) { return key; }
+        self.spare.Push(key);
+        return Trim(self,limit);
+    }
+}
+
+pub fn New(workers:int64, capacity:int64) -> Queue {
+    var count = workers;
+    if (count < 0) { count = 0; }
+    return new Queue { slots: List.New(), workers: count, capacity: capacity,
+        serial: 0, running: 0, budget: 0, spare: List.New() };
+}
+
+fn Index(q:Queue, ticket:int64) -> int32 {
+    if (ticket < 1) { return -1; }
+    var i:int32 = 0;
+    while (i < q.slots.Len()) {
+        if (q.slots.Get(i).ticket == ticket) { return i; }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn Key(q:Queue, ticket:int64) -> int64 {
+    let i = Index(q,ticket);
+    if (i < 0) { return -1; }
+    return q.slots.Get(i).key;
+}
+
+pub fn Ticket(q:Queue, key:int64) -> int64 {
+    var i:int32 = 0;
+    while (i < q.slots.Len()) {
+        let j = q.slots.Get(i);
+        if (j.ticket > 0 && j.key == key && !j.cancelled) { return j.ticket; }
+        i += 1;
+    }
+    return -1;
+}
+
+pub fn Request(q:Queue, key:int64, priority:int64, speculative:bool) -> int64 {
+    return q.Request(key, priority, speculative);
+}
+
+pub fn Begin(q:Queue, budget:int64) {
+    q.Begin(budget);
+}
+
+fn Earlier(a:Job, b:Job) -> bool {
+    if (a.speculative != b.speculative) { return !a.speculative; }
+    if (a.priority != b.priority) { return a.priority > b.priority; }
+    return a.ticket < b.ticket;
+}
+
+pub fn Claim(q:Queue) -> int64 {
+    return q.Claim();
+}
+
+pub fn Cancel(q:Queue, ticket:int64) -> bool {
+    return q.Cancel(ticket);
+}
+
+pub fn Finish(q:Queue, ticket:int64) -> bool {
+    return q.Finish(ticket);
+}
+
+// Oldest first. Only spare, unpinned resources belong here. The host retains
+// ownership of the payload and releases exactly the key returned by Keep/Trim.
+pub fn Cached(q:Queue, key:int64) -> bool {
+    var i:int32 = 0;
+    while (i < q.spare.Len()) {
+        if (q.spare.Get(i) == key) { return true; }
+        i += 1;
+    }
+    return false;
+}
+
+pub fn Take(q:Queue, key:int64) -> bool {
+    return q.Take(key);
+}
+
+pub fn Trim(q:Queue, limit:int64) -> int64 {
+    return q.Trim(limit);
+}
+
+pub fn Keep(q:Queue, key:int64, limit:int64) -> int64 {
+    return q.Keep(key, limit);
+}
+
+// Immediate mode for hosts which resubmit current demand every update.
+// Use a dedicated queue: no obsolete selections accumulate between turns.
+pub fn TryStart(q:Queue, key:int64, speculative:bool, limit:int64) -> int64 {
+    if (q.budget <= 0 || key < 0 || Cached(q,key) || Ticket(q,key) > 0) { return -1; }
+    var reserved = q.spare.Len() as int64;
+    var i:int32 = 0;
+    while (i < q.slots.Len()) {
+        let s = q.slots.Get(i);
+        if (s.ticket > 0 && !s.running) { return -1; }
+        if (s.ticket > 0 && s.speculative) { reserved += 1; }
+        i += 1;
+    }
+    if (speculative && reserved >= limit) { return -1; }
+    let ticket = Request(q,key,0,speculative);
+    if (ticket < 0) { return -1; }
+    if (Claim(q) == ticket) { return ticket; }
+    Cancel(q,ticket);
+    return -1;
+}

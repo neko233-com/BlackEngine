@@ -1,8 +1,7 @@
 import Foundation
 
 // Native iOS game host backed by the Wang interpreter (wang-embed).
-// The project's pure-Wang gameplay
-// archive (`gameplay.wanglib`, legacy source archive) is loaded at startup.
+// The interpreter and its handles stay on one thread for the whole session.
 
 private final class WangGameState {
     var engine: OpaquePointer?
@@ -27,6 +26,9 @@ private final class WangGameState {
         config.allow_ffi = 0
         config.allow_native_pointer = 0
         config.single_thread = 1
+#if BE_LOGIC_PROBE
+        LogicThreadProbe.observe("init")
+#endif
         var created: OpaquePointer?
         guard wang_embed_init(&config, &created) == Int32(WANG_OK.rawValue), let e = created else { return nil }
         engine = e
@@ -57,11 +59,17 @@ private final class WangGameState {
     }
 
     deinit {
+#if BE_LOGIC_PROBE
+        LogicThreadProbe.observe("shutdown")
+#endif
         if let e = engine { wang_embed_shutdown(e) }
     }
 
     private func call(_ module: String, _ name: String, _ args: [WangValue]) -> WangValue? {
         guard let e = engine else { return nil }
+#if BE_LOGIC_PROBE
+        LogicThreadProbe.observe(name)
+#endif
         var out = WangValue()
         let rc: Int32 = module.withCString { m in
             name.withCString { fn in
@@ -72,6 +80,22 @@ private final class WangGameState {
         }
         lastCallStatus = rc
         return rc == Int32(WANG_OK.rawValue) ? out : nil
+    }
+
+    func scalar(_ name: String, _ values: [Int64]) -> WangValue? {
+        var args = values.map { value -> WangValue in
+            var v = WangValue()
+            v.kind = Int32(WANG_KIND_INT.rawValue)
+            v.i = value
+            return v
+        }
+        if name == "project_light" {
+            var handle = WangValue()
+            handle.kind = Int32(WANG_KIND_HANDLE.rawValue)
+            handle.u = session
+            args.append(handle)
+        }
+        return call("", name, args)
     }
 
     func frame(steps: Int32, keys: Int32, pose: UnsafeMutablePointer<Float>) -> Int32 {
@@ -168,7 +192,7 @@ private final class WangGameState {
             return 0
         }
         guard result.kind == Int32(WANG_KIND_INT.rawValue) else { return 0 }
-        return Int32(result.i)
+        return Int32(exactly: result.i) ?? 0
     }
 
     func setSpeed(_ value: Int32) -> Int32 {
@@ -178,6 +202,104 @@ private final class WangGameState {
         guard let result = call("", "project_speed", [s, v]),
               result.kind == Int32(WANG_KIND_INT.rawValue) else { return 0 }
         return 1
+    }
+}
+
+// Dispatch queues can change pthread between operations. Use a joinable
+// thread and a single synchronous mailbox so the borrowed frame / batch
+// pointers are written completely before the main thread encodes Metal.
+private final class WangLogicThread {
+    private let submit = NSLock()
+    private let wake = DispatchSemaphore(value: 0)
+    private let replied = DispatchSemaphore(value: 0)
+    private var thread: pthread_t?
+    private var operation: ((WangGameState) -> Int32)?
+    private var result: Int32 = 0
+    private var closed = false
+
+    init?() {
+        var attributes = pthread_attr_t()
+        guard pthread_attr_init(&attributes) == 0 else { return nil }
+        defer { pthread_attr_destroy(&attributes) }
+        // Allow the interpreter a deeper stack than the default iOS worker.
+        guard pthread_attr_setstacksize(&attributes, 4 * 1024 * 1024) == 0 else { return nil }
+        let context = Unmanaged.passUnretained(self).toOpaque()
+        guard pthread_create(&thread, &attributes, { context in
+            let owner = Unmanaged<WangLogicThread>.fromOpaque(context).takeUnretainedValue()
+            autoreleasepool { owner.run() }
+            return nil
+        }, context) == 0, let thread else { return nil }
+        replied.wait()
+        if result == 0 {
+            pthread_join(thread, nil)
+            return nil
+        }
+    }
+
+    private func run() {
+        pthread_setname_np("BlackEngine.WangLogic")
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0)
+        guard let state = autoreleasepool(invoking: { WangGameState() }) else {
+            replied.signal()
+            return
+        }
+        result = 1
+        replied.signal()
+        while true {
+            wake.wait()
+            guard let operation else { return }
+            result = autoreleasepool { operation(state) }
+            replied.signal()
+        }
+    }
+
+    var isCurrent: Bool { pthread_equal(pthread_self(), thread!) != 0 }
+
+    func sync(_ failure: Int32 = 0, _ work: @escaping (WangGameState) -> Int32) -> Int32 {
+        submit.lock()
+        defer { submit.unlock() }
+        guard !closed else { return failure }
+        operation = work
+        wake.signal()
+        replied.wait()
+        operation = nil
+        return result
+    }
+
+    func stop() {
+        submit.lock()
+        defer { submit.unlock() }
+        guard !closed else { return }
+        closed = true
+        wake.signal()
+        pthread_join(thread!, nil)
+    }
+}
+
+// Opaque non-recycled tokens let destroy revoke access before joining the
+// owner. A call already in progress keeps its owner alive until the barrier.
+private final class WangGames {
+    static let shared = WangGames()
+    private let lock = NSLock()
+    private var next: UInt = 0
+    private var games = [UInt: WangLogicThread]()
+
+    func add(_ game: WangLogicThread) -> UnsafeMutableRawPointer {
+        lock.lock()
+        defer { lock.unlock() }
+        next += 1
+        games[next] = game
+        return UnsafeMutableRawPointer(bitPattern: next)!
+    }
+
+    func lookup(_ token: UnsafeMutableRawPointer?, remove: Bool = false) -> WangLogicThread? {
+        guard let token else { return nil }
+        let key = UInt(bitPattern: token)
+        lock.lock()
+        defer { lock.unlock() }
+        guard let game = games[key], !game.isCurrent else { return nil }
+        if remove { games.removeValue(forKey: key) }
+        return game
     }
 }
 
@@ -210,54 +332,52 @@ public func BEGameEnabled() -> Int32 { 1 }
 
 @_cdecl("BEGameCreate")
 public func BEGameCreate() -> UnsafeMutableRawPointer? {
-    guard let state = WangGameState() else { return nil }
-    return Unmanaged.passRetained(state).toOpaque()
+    guard let owner = WangLogicThread() else { return nil }
+    return WangGames.shared.add(owner)
 }
 
 @_cdecl("BEGameDestroy")
 public func BEGameDestroy(_ game: UnsafeMutableRawPointer?) {
-    guard let game else { return }
-    Unmanaged<WangGameState>.fromOpaque(game).release()
+    WangGames.shared.lookup(game, remove: true)?.stop()
 }
 
 @_cdecl("BEGameSpeed")
 public func BEGameSpeed(_ game: UnsafeMutableRawPointer?, _ speed: Int32) -> Int32 {
-    guard let game else { return 0 }
-    return Unmanaged<WangGameState>.fromOpaque(game).takeUnretainedValue().setSpeed(speed)
+    WangGames.shared.lookup(game)?.sync { $0.setSpeed(speed) } ?? 0
 }
 
 @_cdecl("BEGameFrame")
 public func BEGameFrame(_ game: UnsafeMutableRawPointer?, _ ticks: Int32, _ buttons: Int32,
                         _ out: UnsafeMutablePointer<Float>?) -> Int32 {
-    guard let game, let out else { return 0 }
-    return Unmanaged<WangGameState>.fromOpaque(game).takeUnretainedValue().frame(steps: ticks, keys: buttons, pose: out)
+    guard let owner = WangGames.shared.lookup(game), let out else { return 0 }
+    return owner.sync { $0.frame(steps: ticks, keys: buttons, pose: out) }
 }
 
 @_cdecl("BESpritesEnabled")
-public func BESpritesEnabled() -> Int32 { 1 }
+public func BESpritesEnabled() -> Int32 { beSpritePipeline }
 
 @_cdecl("BEGameSprites")
 public func BEGameSprites(_ game: UnsafeMutableRawPointer?, _ width: Int32, _ height: Int32,
                           _ out: UnsafeMutablePointer<Float>?) -> Int32 {
-    guard let game, let out else { return -1 }
-    return Unmanaged<WangGameState>.fromOpaque(game).takeUnretainedValue().spriteBatch(width: width, height: height, out: out)
+    guard let owner = WangGames.shared.lookup(game), let out else { return -1 }
+    return owner.sync(-1) { $0.spriteBatch(width: width, height: height, out: out) }
 }
 
 @_cdecl("BEGameTexts")
 public func BEGameTexts(_ game: UnsafeMutableRawPointer?, _ width: Int32, _ height: Int32,
                         _ out: UnsafeMutablePointer<Float>?, _ capacity: Int32) -> Int32 {
-    guard let game, let out else { return -1 }
-    return Unmanaged<WangGameState>.fromOpaque(game).takeUnretainedValue()
-        .textBatch(width: width, height: height, out: out, capacity: capacity)
+    guard let owner = WangGames.shared.lookup(game), let out else { return -1 }
+    return owner.sync(-1) { $0.textBatch(width: width, height: height, out: out, capacity: capacity) }
 }
 
 @_cdecl("BEGameLayout")
 public func BEGameLayout(_ game: UnsafeMutableRawPointer?, _ top: Int32, _ bottom: Int32, _ left: Int32, _ right: Int32,
                          _ capLeft: Int32, _ capTop: Int32, _ capRight: Int32, _ capBottom: Int32) -> Int32 {
-    guard let game else { return 0 }
-    return Unmanaged<WangGameState>.fromOpaque(game).takeUnretainedValue()
-        .layout(top: top, bottom: bottom, left: left, right: right,
-                capLeft: capLeft, capTop: capTop, capRight: capRight, capBottom: capBottom)
+    guard let owner = WangGames.shared.lookup(game) else { return 0 }
+    return owner.sync {
+        $0.layout(top: top, bottom: bottom, left: left, right: right,
+                  capLeft: capLeft, capTop: capTop, capRight: capRight, capBottom: capBottom)
+    }
 }
 
 @_cdecl("BEGeometry")
@@ -272,9 +392,38 @@ public func BEFree(_ ptr: UnsafeMutablePointer<Float>?) {
     free(ptr)
 }
 
+// No global current game. Both clock calls obey the session owner's lifetime.
 @_cdecl("BEYaw")
-public func BEYaw(_ elapsed: Int64) -> Float { 0 }
+public func BEYaw(_ game: UnsafeMutableRawPointer?, _ elapsed: Int64) -> Float {
+    guard let owner = WangGames.shared.lookup(game) else { return 0 }
+    var angle: Float = 0
+    _ = owner.sync { state in
+        guard let value = state.scalar("Yaw", [elapsed]), value.kind == Int32(WANG_KIND_FLOAT.rawValue) else { return 0 }
+        angle = Float(value.f)
+        return 1
+    }
+    return angle
+}
+
+func indirectLight(_ game: UnsafeMutableRawPointer?) -> Float {
+    guard let owner = WangGames.shared.lookup(game) else { return 0 }
+    return Float(owner.sync { state in
+        guard let v = state.scalar("project_light", []), v.kind == Int32(WANG_KIND_INT.rawValue),
+              (0...0xffffff).contains(v.i) else { return 0 }
+        return Int32(v.i)
+    })
+}
 
 @_cdecl("BEStep")
-public func BEStep(_ cursor: Int64, _ ticks: Int64, _ event: Int64, _ after: Int64,
-                   _ next: Int64, _ primary: Int64, _ secondary: Int64, _ speed: Int64) -> Int64 { 0 }
+public func BEStep(_ game: UnsafeMutableRawPointer?, _ cursor: Int64, _ ticks: Int64, _ event: Int64, _ after: Int64,
+                   _ next: Int64, _ primary: Int64, _ secondary: Int64, _ speed: Int64) -> Int64 {
+    guard let owner = WangGames.shared.lookup(game) else { return cursor * 256 }
+    var word = cursor * 256
+    _ = owner.sync { state in
+        guard let v = state.scalar("Step", [cursor,ticks,event,after,next,primary,secondary,speed]),
+              v.kind == Int32(WANG_KIND_INT.rawValue) else { return 0 }
+        word = v.i
+        return 1
+    }
+    return word
+}

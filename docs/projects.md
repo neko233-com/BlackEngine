@@ -122,3 +122,17 @@ foreach ($g in 'main','night') {
 }
 pwsh -NoProfile -File tools/test-project-main.ps1 -Packages $root
 ```
+
+## 按渲染类型创建工程
+
+运行 `pwsh -NoProfile -File tools/be.ps1 init template` 查看模板。将目录换成一个尚不存在的路径。
+
+```powershell
+pwsh -NoProfile -File tools/be.ps1 init template 3d ./MyWorld
+pwsh -NoProfile -File tools/be.ps1 init template hd2d ./MyHybrid
+pwsh -NoProfile -File tools/be.ps1 init template 2d ./MySprites
+```
+
+3D 和 HD2D 的 `blackengine.project.json` 默认声明 dynamicGi、virtualGeometry 和 virtualShadows。新建会话从首个地面范围生成两个叶簇与一个父簇，用玩家位置选择可见地面、采样间接光并请求虚拟阴影页。HD2D 还初始化精灵光照。纯 2D 仅带精灵相关的渲染模块。已有工程不会自动改写。
+
+移动模板保留 68 个姿态值，另用 Wang 的 project_light 传递 RGB24 间接光，供 Metal 和 Vulkan 着色器使用。地面簇选择与阴影页驻留是会话数据。导入模型仍走原网格绘制，未自动转换为流式虚拟几何体。初始化加速结构也不会自动启用硬件光追。各平台的默认图形接口和线程归属见[渲染后端](graphics-backends.md)与[线程调度](threading.md)。

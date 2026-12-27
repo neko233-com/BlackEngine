@@ -1,6 +1,5 @@
 package com.blackengine.player;
 
-import android.opengl.GLES30;
 import android.os.Debug;
 import android.util.JsonWriter;
 import android.util.Log;
@@ -10,7 +9,6 @@ import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
-import javax.microedition.khronos.opengles.GL10;
 
 /** Only staged into a unique local test APK, never the regular player. */
 public final class FrameActivity extends PlayerActivity {
@@ -27,8 +25,8 @@ public final class FrameActivity extends PlayerActivity {
         super.onPause();
     }
 
-    @Override public void onSurfaceChanged(GL10 gl, int w, int h) {
-        super.onSurfaceChanged(gl,w,h);
+    @Override public void onSurfaceChanged(int w, int h) {
+        super.onSurfaceChanged(w,h);
         if (callback != 0 && (width != w || height != h)) interrupted = true;
         width = w;
         height = h;
@@ -51,13 +49,13 @@ public final class FrameActivity extends PlayerActivity {
         }
     }
 
-    @Override public void onDrawFrame(GL10 gl) {
+    @Override public void onDrawFrame(long frameTimeNanos) {
         final long now = System.nanoTime();
         int sample = callback++ - WARMUP;
         if (interrupted && sample <= N) throw new IllegalStateException("Interrupted measurement");
         if (sample == 0) {
             if (!getIntent().getBooleanExtra("beProbe",false)) throw new IllegalStateException("Verification launch required");
-            renderer = GLES30.glGetString(GLES30.GL_RENDERER);
+            renderer = rendererName();
             startStep = game.steps;
             begin = now;
         }
@@ -73,16 +71,15 @@ public final class FrameActivity extends PlayerActivity {
         }
         if (sample == N) {
             game.pointers(0);
-            if (GLES30.glGetError() != GLES30.GL_NO_ERROR) throw new IllegalStateException("GLES error");
             writeReport(now-begin);
         }
-        if (sample >= N) { super.onDrawFrame(gl); return; }
+        if (sample >= N) { super.onDrawFrame(frameTimeNanos); return; }
         game.pointers(input());
         float x=game.poses[4], z=game.poses[6], score=game.poses[1];
         long start = Debug.threadCpuTimeNanos();
-        super.onDrawFrame(gl);
+        super.onDrawFrame(frameTimeNanos);
         if (sample < 0) return;
-        cpu[sample] = Debug.threadCpuTimeNanos()-start;
+        cpu[sample] = Debug.threadCpuTimeNanos()-start+workerCpuNanos();
         if (game.ticks > 0) {
             ++submitted;
             if (game.buttons != 0) ++pressed;
@@ -115,7 +112,7 @@ public final class FrameActivity extends PlayerActivity {
             out.name("frames").value(N);
             out.name("warmup").value(WARMUP);
             out.name("durationMs").value(duration / 1e6);
-            out.name("timing").value("GLSurfaceView callback start-to-start (System.nanoTime), includes pacing, swaps and two PSS reads; not display or GPU time");
+            out.name("timing").value("Vulkan RHI callback start-to-start (System.nanoTime), including pacing, presentation and two PSS reads");
             out.name("samplesMs").beginArray();
             for (long t : pacing) out.value(t/1e6);
             out.endArray();
@@ -124,7 +121,7 @@ public final class FrameActivity extends PlayerActivity {
             for (long b : pss) out.value(b);
             out.endArray();
             out.name("evidence").value(PlayerConfig.SPRITES ? "garden.png" : "islands.png");
-            out.name("cpuTiming").value("GL thread CPU in PlayerActivity.onDrawFrame; excludes swap and sampler");
+            out.name("cpuTiming").value("Vulkan RHI callback CPU plus distinct game and prepare CPU for the submitted snapshot");
             out.name("cpuMs").beginArray();
             for (long t : cpu) out.value(t/1e6);
             out.endArray();

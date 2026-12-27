@@ -9,6 +9,7 @@ param(
     [switch]$BuildOnly
 )
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/build-tooling/vulkan-package.ps1"
 $root=(Get-Item "$PSScriptRoot/../..").FullName
 . "$root/tools/wang.ps1"
 $particleCompiler=Get-Wang
@@ -38,18 +39,15 @@ function New-Fixture([string]$Mode) {
         seed=233;count=48;life=48;interval=24;x=0;y=1000;z=0;rgb='FFB84D'
     } | ConvertTo-Json -Compress | Set-Content -LiteralPath "$project/assets/particles.json" -Encoding utf8NoBOM
     $plan=& "$root/tools/cook-graph.ps1" -Graph "$project/assets/game.graph.json" -Cache "$out/cache"
-    $stage=[IO.Directory]::CreateDirectory("$out/stage").FullName
-    Copy-Item -LiteralPath "$root/wang.toml","$root/src" -Destination $stage -Recurse
-    $entry="$stage/src/PlayerGeometry.wang"
-    & "$root/tools/stage-game.ps1" -Project $project -Stage $stage -Entry $entry -Speed 1
+    $options=New-AndroidProbe $project $out "$id.dev"
     $signer=[Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve+NamedCurves]::nistP256)
     try {
         [IO.File]::WriteAllBytes("$out/public.der",$signer.ExportSubjectPublicKeyInfo())
         if ($Live) { New-ParticleFeed "$id.dev" $signer *> "$out/publish.log" }
     }
     finally { $signer.Dispose() }
-    $options=@{
-        Game=$true; Sprites=$sprites; Entry=$entry; Package=$id; Label="VFX probe $Mode"; OutDir=$out
+    $options+=@{
+        Game=$true; Sprites=$sprites; Package=$id; Label="VFX probe $Mode"; OutDir=$out
         BaseScene=$plan.Assets[$plan.Slots.main.scene].Path
         BaseTexture=$plan.Assets[$plan.Slots.main.texture].Path
         DevelopmentFeed=$true; PublicKey="$out/public.der"; Bundle=$true
@@ -59,6 +57,7 @@ function New-Fixture([string]$Mode) {
     $package="$id.dev"
     $archive=[IO.Compression.ZipFile]::OpenRead($apk)
     try {
+        Assert-VulkanPackage $archive -Sprites $sprites -Particles $enabled -Post $false
         if ($archive.Entries.FullName -match '\.(wasm|html?|m?js)$') { throw 'Unexpected web payload' }
         $reader=[IO.StreamReader]::new($archive.GetEntry('assets/player.identity.json').Open())
         try { $identity=$reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
@@ -77,7 +76,7 @@ function New-Fixture([string]$Mode) {
             }
             $elf=[Text.Encoding]::ASCII.GetString($bytes)
             $jni='Java_com_blackengine_player_ParticleBatch_'
-            foreach ($method in 'mode','create','destroy','advance','draw','tick','hash','candidate','space') {
+            foreach ($method in 'mode','create','destroy','advance','draw','snapshot','tick','hash','candidate','space') {
                 if ($elf.Contains($jni+$method+[char]0) -ne $enabled) { throw "$abi unexpected JNI coverage: $method in $Mode" }
             }
             if (!$enabled -and $elf.Contains($jni)) { throw "Particle JNI in disabled $abi build" }
@@ -157,7 +156,7 @@ function Capture-Player {
     if ($LASTEXITCODE -or !(Foreground $component)) { throw 'Probe screenshot unavailable' }
     $image=[Drawing.Bitmap]::FromFile($path)
     try {
-        if ($image.Width -ne $width -or $image.Height -ne $height) { throw 'Screen and GLES sizes differ' }
+        if ($image.Width -ne $width -or $image.Height -ne $height) { throw 'Screen and Vulkan sizes differ' }
         $colors=[Collections.Generic.HashSet[int]]::new()
         for ($y=10;$y -lt 90;$y+=2) {
             for ($x=10;$x -lt 90;$x+=2) {
@@ -273,9 +272,9 @@ function Test-Apk($case) {
         $draw=$case.sprites ? 'pipeline=sprites' : 'triangles=[1-9]\d*'
         $reference=$case.sprites ? 'Wang AOT sprite movement and reset passed' : 'Wang AOT 24 right, pickup and reset passed'
         if ($case.mode -eq 'upgrade2d') { $reference='Wang game v0 .* tick=1 .* status=1 .* frame=1$' }
-        $gles=$lines -cmatch "OpenGL ES .* $draw probe=true" | Select-Object -Last 1
-        if (!$gles -or !($lines -cmatch $reference) -or !($lines -match "BE2 bundled sha256=$($case.scene) ") -or
-            !($lines -cmatch 'Wang AOT behavior vectors passed') -or ($lines -match 'GLES error|AudioTrack v\d+ cue=')) {
+        $vulkan=$lines -cmatch "Vulkan 1\.0 renderer=\S.* $draw probe=true" | Select-Object -Last 1
+        if (!$vulkan -or !($lines -cmatch $reference) -or !($lines -match "BE2 bundled sha256=$($case.scene) ") -or
+            !($lines -cmatch 'Wang AOT behavior vectors passed') -or ($lines -match 'Vulkan error|VkResult=|AudioTrack v\d+ cue=')) {
             throw "Missing native scene or gameplay verification: $out"
         }
         $readback=@{}
@@ -284,7 +283,7 @@ function Test-Apk($case) {
         }
         if ($readback.Count -ne 2 -or $readback.'0' -ceq $readback.'24') { throw 'Missing dynamic game readback' }
         $result=[ordered]@{mode=$case.mode;package=$package;pid=[int]$appPid;sha256=$case.sha256;scene=$case.scene
-            width=$width;height=$height;gles=$gles;timing=$timing;gameReadback=$readback}
+            width=$width;height=$height;vulkan=$vulkan;timing=$timing;gameReadback=$readback}
         $frames=@(Check-Vfx)
         Capture-Player
         if ((Device shell pidof $package) -ne $appPid) { throw 'Unexpected player restart' }

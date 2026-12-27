@@ -1,0 +1,108 @@
+import "../src/assets/FilePool.wang" as pool;
+import "../src/assets/AssetPump.wang" as pump;
+import "../src/assets/Manager.wang" as assets;
+@Version("1")
+
+fn Next(p: pool.Pool) -> int64 {
+    var i = 0;
+    while (i < 200000) {
+        let id = pool.Poll(p);
+        if (id >= 0) { return id; }
+        if (i % 100 == 0) { Time.SleepMs(1); }
+        i += 1;
+    }
+    return -1;
+}
+
+fn Shutdown(p: pool.Pool) {
+    var i = 0;
+    while (i < 200000 && !pool.Close(p)) {
+        if (i % 100 == 0) { Time.SleepMs(1); }
+        i += 1;
+    }
+    Assert(pool.Close(p));
+    AssertEq(pool.Active(p), 0);
+    AssertEq(pool.Begin(p, 1), 0);
+    AssertEq(pool.Poll(p), -1);
+    AssertEq(pool.Request(p, "after", 1, false), -1);
+    AssertEq(assets.ManagerPendingCount(p.loader.assets), 0);
+    Assert(pump.ClearHistory(p.loader));
+}
+
+@Test
+fn ReuseLanesAcrossOwnerTurns() {
+    let owner = Thread.Id();
+    let p = pool.New(2, 3, 65536);
+    let first = "assets/branding/default/icon-16.png";
+    let second = "assets/branding/default/icon-48.png";
+    var n = 0;
+    while (n < 16) {
+        let a = pool.Request(p, first, 1, false);
+        let b = pool.Request(p, second, 1, false);
+        AssertEq(pool.Request(p, first, 3, false), a);
+        AssertEq(pool.Begin(p, 0), 0);
+        AssertEq(pool.Begin(p, 1), 1);
+        AssertEq(pool.Begin(p, 3), 1);
+        AssertEq(pool.Begin(p, 3), 0);
+        AssertEq(pool.Active(p), 2);
+        var remaining = 2;
+        while (remaining > 0) {
+            let id = Next(p);
+            Assert(id == a || id == b);
+            Assert(pool.LastWorker(p) != owner);
+            AssertEq(pool.Poll(p), -1);
+            let data = pool.Take(p);
+            AssertEq(data[0], 137);
+            AssertEq(data[1], 80);
+            if (id == a) { AssertEq(data[19], 16); }
+            else { AssertEq(data[19], 48); }
+            let h = assets.ManagerRequestHandle(p.loader.assets, id);
+            AssertEq(assets.ManagerGeneration(p.loader.assets, h), n + 1);
+            AssertEq(pump.Release(p.loader, h, 0), h);
+            remaining -= 1;
+        }
+        AssertEq(pool.Active(p), 0);
+        Assert(pump.ClearHistory(p.loader));
+        n += 1;
+    }
+    AssertEq(assets.ManagerDiskReads(p.loader.assets), 32);
+    Shutdown(p);
+}
+
+@Test
+fn ErrorsAndOverflowDoNotBlockLaterReads() {
+    let p = pool.New(1, 2, 1024);
+    let missing = pool.Request(p, "assets/not-a-real-file", 2, false);
+    let large = pool.Request(p, "assets/branding/default/icon-144.png", 1, false);
+    let full = pool.Request(p, "full", 1, false);
+    AssertEq(assets.ManagerRequestState(p.loader.assets, full), "failed");
+    AssertEq(pool.Begin(p, 4), 1);
+    AssertEq(Next(p), missing);
+    AssertEq(assets.ManagerRequestState(p.loader.assets, missing), "failed");
+    AssertEq(pool.Begin(p, 4), 1);
+    AssertEq(Next(p), large);
+    AssertEq(assets.ManagerRequestState(p.loader.assets, large), "failed");
+    let valid = pool.Request(p, "assets/branding/default/icon-16.png", 1, false);
+    AssertEq(pool.Begin(p, 4), 1);
+    AssertEq(Next(p), valid);
+    let h = assets.ManagerRequestHandle(p.loader.assets, valid);
+    AssertEq(assets.ManagerRefs(p.loader.assets, h), 1);
+    Shutdown(p);
+    AssertEq(assets.ManagerRefs(p.loader.assets, h), 0);
+}
+
+@Test
+fn CloseCancelsQueuedAndDrainsInFlight() {
+    let p = pool.New(2, 4, 65536);
+    let a = pool.Request(p, "assets/branding/default/icon-16.png", 3, false);
+    let b = pool.Request(p, "assets/branding/default/icon-48.png", 2, false);
+    let c = pool.Request(p, "assets/branding/default/icon-144.png", 1, false);
+    AssertEq(pool.Begin(p, 4), 2);
+    Assert(!pool.Close(p));
+    AssertEq(pool.Request(p, "after", 1, false), -1);
+    AssertEq(assets.ManagerRequestState(p.loader.assets, a), "cancelled");
+    AssertEq(assets.ManagerRequestState(p.loader.assets, b), "cancelled");
+    AssertEq(assets.ManagerRequestState(p.loader.assets, c), "cancelled");
+    Shutdown(p);
+    AssertEq(assets.ManagerDiskReads(p.loader.assets), 0);
+}

@@ -4,6 +4,7 @@ import "../../src/graphics/VulkanX11Present.wang" as present;
 import "../../src/graphics/VulkanX11Mesh.wang" as mesh;
 import "../../src/graphics/VulkanPlayerScene.wang" as model;
 import "../../src/platform/EmbeddedGame.wang" as gameplay;
+import "../../src/runtime/DesktopFrame.wang" as desktop;
 import fs;
 import os;
 @Version("1")
@@ -197,20 +198,52 @@ fn ConfigRead() -> Config {
     return new Config {title:title,width:width,height:height,game:Json.AsBool(Json.Get(json,"game")),keyboard:keyboard};
 }
 
-fn Step(s: model.Scene,game: gameplay.Game,enabled: bool,ticks: int64,held: int64,taps: int64) -> bool {
-    if (ticks > 0 && taps != 0) {
-        let combined = JoinKeys(held,taps);
-        s.Advance(1,combined);
-        if (enabled && !game.Step(1,combined)) { return false; }
-        if (ticks == 1) { return true; }
-        s.Advance(ticks-1,held);
-        return !enabled || game.Step(ticks-1,held);
-    }
-    s.Advance(ticks,held);
-    return !enabled || game.Step(ticks,held);
+fn LowPower(path: string) -> bool {
+    let result = Sys.FsReadText(path);
+    if (!Json.AsBool(Json.Get(result,"ok"))) { return false; }
+    let profile = Json.AsString(Json.Get(result,"value")).Trim();
+    return profile == "low-power" || profile == "power" || profile == "balance_power";
 }
 
-fn Draw(window: Window,cfg: Config,scene: model.Scene,game: gameplay.Game,vertex: bytes,fragment: bytes) -> bool {
+fn StepGame(game: gameplay.Game,ticks: int64,held: int64,taps: int64) -> bool {
+    if (ticks > 0 && taps != 0) {
+        if (!game.Step(1,JoinKeys(held,taps))) { return false; }
+        return ticks == 1 || game.Step(ticks-1,held);
+    }
+    return game.Step(ticks,held);
+}
+
+fn GameWorker(library: string,input: Channel<int64>,output: Channel<int64>) {
+    if (!desktop.Enter(input,output)) { return; }
+    let game = gameplay.New();
+    if (!game.Open(library,fs.read_byte_buf("gameplay.wanglib"),false) || !game.Step(0,0)) {
+        game.Close(); output.TrySend(0); return;
+    }
+    if (!output.TrySend(game.frameApi)) { game.Close(); return; }
+    var ticks = input.Receive();
+    while (ticks >= 0) {
+        let held = input.Receive();
+        let taps = input.Receive();
+        let phase = input.Receive();
+        if (!StepGame(game,ticks,held,taps)) { Io.Println(game.error); output.Send(-2); break; }
+        if (!desktop.Publish(output,phase,game.poses)) { break; }
+        ticks = input.Receive();
+    }
+    game.Close();
+}
+
+fn Step(s: model.Scene,game: gameplay.Game,pipe: desktop.Pipeline,ticks: int64,held: int64,taps: int64) -> bool {
+    if (ticks > 0 && taps != 0) {
+        s.Advance(1,JoinKeys(held,taps));
+        if (ticks > 1) { s.Advance(ticks-1,held); }
+    } else { s.Advance(ticks,held); }
+    if (pipe.lanes > 1) { return pipe.Step(s.packet,ticks,held,taps,s.phase); }
+    if (s.hasGame && !StepGame(game,ticks,held,taps)) { return false; }
+    s.Prepare(game);
+    return true;
+}
+
+fn Draw(window: Window,cfg: Config,scene: model.Scene,game: gameplay.Game,pipe: desktop.Pipeline,vertex: bytes,fragment: bytes) -> bool {
     let probe = wsi.WsiProbeX11(window.display,window.handle,window.width,window.height);
     if (!probe.ok) { Io.Println(probe.error); return false; }
     let target = present.New();
@@ -241,7 +274,7 @@ fn Draw(window: Window,cfg: Config,scene: model.Scene,game: gameplay.Game,vertex
         carry = scaled%1000;
         var edges: int64 = 0;
         if (ticks > 0) { edges = window.TakeTaps(); }
-        ok = Step(scene,game,cfg.game,ticks,window.Held(cfg.keyboard),edges) && scene.Upload(gpu,game) && gpu.Record(target,scene.count);
+        ok = Step(scene,game,pipe,ticks,window.Held(cfg.keyboard),edges) && scene.UploadPrepared(gpu) && gpu.Record(target,scene.count);
         if (ok) {
             let done = target.End();
             if (done == 2) { window.ResizePending(true); }
@@ -256,7 +289,7 @@ fn Draw(window: Window,cfg: Config,scene: model.Scene,game: gameplay.Game,vertex
     return ok;
 }
 
-fn Launch(cfg: Config,scene: model.Scene,game: gameplay.Game,vertex: bytes,fragment: bytes) -> bool {
+fn Launch(cfg: Config,scene: model.Scene,game: gameplay.Game,pipe: desktop.Pipeline,vertex: bytes,fragment: bytes) -> bool {
     if (os.platform() != "linux") { Io.Println("Linux Vulkan Player requires Linux"); return false; }
     let pressed: List<bool> = List.New();
     var i: int32 = 0;
@@ -266,7 +299,7 @@ fn Launch(cfg: Config,scene: model.Scene,game: gameplay.Game,vertex: bytes,fragm
     var ok = window.Open(cfg.title,cfg.width,cfg.height);
     if (!ok) { Io.Println(window.error); }
     while (ok && window.running) {
-        ok = Draw(window,cfg,scene,game,vertex,fragment);
+        ok = Draw(window,cfg,scene,game,pipe,vertex,fragment);
         if (window.resize) { window.Poll(cfg.keyboard); }
     }
     window.Close();
@@ -283,24 +316,27 @@ fn Run() -> bool {
     let fragment = fs.read_byte_buf("mesh.frag.spv");
     if (!mesh.ValidShader(vertex) || !mesh.ValidShader(fragment)) { Io.Println("Linux Vulkan mesh shader payload is invalid"); return false; }
     let game = gameplay.New();
+    let pipe = desktop.New();
     if (cfg.game) {
         var library = os.cwd()+"/libwang_embed.so";
         if (args.Len() == 2) { library = args.Get(1); }
-        if (!game.Open(library,fs.read_byte_buf("gameplay.wanglib"),false) || !game.Step(0,0)) {
-            Io.Println(game.error); game.Close(); return false;
+        let lanes = desktop.Lanes(LowPower("/sys/firmware/acpi/platform_profile") ||
+            LowPower("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"));
+        if (lanes > 1) { pipe.Attach(Task.Launch(GameWorker,library,pipe.input,pipe.poses),lanes); }
+        if (pipe.lanes == 1 && (!game.Open(library,fs.read_byte_buf("gameplay.wanglib"),false) || !game.Step(0,0))) {
+            Io.Println(game.error); game.Close(); pipe.Close(); return false;
         }
     }
     var ok = true;
     if (args.Len() == 0) {
-        ok = Launch(cfg,scene,game,vertex,fragment);
+        ok = Launch(cfg,scene,game,pipe,vertex,fragment);
     } else {
         scene.Extent(cfg.width,cfg.height);
-        scene.Prepare(game);
-        ok = scene.Project(0,game);
-        if (ok) { Io.Println("LINUX_PLAYER_ASSETS_OK vertices="+ToString(scene.count)+" gameplay="+ToString(cfg.game)); }
+        ok = Step(scene,game,pipe,0,0,0) && scene.ProjectPrepared(0);
+        if (ok) { Io.Println("LINUX_PLAYER_ASSETS_OK vertices="+ToString(scene.count)+" gameplay="+ToString(cfg.game)+" lanes="+ToString(pipe.lanes)); }
     }
     game.Close();
-    return ok;
+    return pipe.Close() && ok;
 }
 
 fn main() { Assert(Run()); }

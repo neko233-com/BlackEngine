@@ -4,6 +4,7 @@
 # bundletool. No release credentials: this is not a store submission.
 param([string]$Bundletool,[ValidateRange(1,4)][int]$Jobs=2)
 $ErrorActionPreference='Stop'
+. "$PSScriptRoot/build-tooling/vulkan-package.ps1"
 $root=(Get-Item "$PSScriptRoot/../..").FullName
 . "$PSScriptRoot/build-tooling/bundle.ps1"
 if (!$env:WANG_EXE) { $env:WANG_EXE=(Get-Item "$root/../wang/target/release/wang.exe").FullName }
@@ -47,11 +48,8 @@ function Read-Dex([string]$Path,[bool]$Enabled) {
     # path. Only a particle readback, debug branch or CRC helper is forbidden.
     if ($particle.Value -cmatch 'CRC32|glReadPixels|ByteBuffer;\.getInt:|VFX |name\s+: .(before|after|crc).' -or
         $code -cmatch 'invoke-[^\n]+PlayerGame;\.probeStep:') { throw "Particle debugging survived release DEX: $Path" }
-    foreach ($token in 'in vec4 centerClip','gl_VertexID','corner*style.xy','dot(corner,corner)',
-        'glDrawArraysInstanced:','glVertexAttribDivisor:','glBlendFuncSeparate:','glDepthMask:') {
-        if (!$particle.Value.Contains($token)) { throw "Particle shader or rendering operation missing: $token ($Path)" }
-    }
-    foreach ($method in 'create','destroy','mode','draw','advance','space','candidate') {
+    if (!$particle.Value.Contains('Vulkan;.particles:')) { throw "Missing native Vulkan particle submission in $Path" }
+    foreach ($method in 'create','destroy','mode','draw','snapshot','advance','space','candidate') {
         if (!$code.Contains("ParticleBatch;.$method" + ':')) { throw "Missing native particle call $method in $Path" }
     }
 }
@@ -69,7 +67,7 @@ function Check-Library([string]$Path,[string]$Abi,[bool]$Enabled) {
     $symbols | Set-Content "$Path.symbols" -Encoding utf8NoBOM
     $jni=@($symbols -cmatch ' T Java_com_blackengine_player_ParticleBatch_' -creplace '^.*ParticleBatch_','' | Sort-Object)
     if ($Enabled) {
-        if (($jni -join ',') -cne 'advance,candidate,create,destroy,draw,hash,mode,space,tick') { throw "Bad particle JNI for $Abi : $jni" }
+        if (($jni -join ',') -cne 'advance,candidate,create,destroy,draw,hash,mode,snapshot,space,tick') { throw "Bad particle JNI for $Abi : $jni" }
     } elseif ($jni.Count -or ($symbols -cmatch 'ParticleBatch|BEParticles')) {
         throw "Unexpected particle exports in $Path"
     }
@@ -84,9 +82,10 @@ function Check-Package($job) {
     $dex=$isBundle ? 'base/dex/classes.dex' : 'classes.dex'
     $zip=[IO.Compression.ZipFile]::OpenRead($file)
     try {
+        Assert-VulkanPackage $zip -Prefix $prefix -Sprites ($job.mode.EndsWith('2d')) -Particles $job.enabled -Post $false
         $names=$zip.Entries.FullName
         $classes=@($names -cmatch '\.dex$')
-        if ($classes.Count -ne 1 -or $classes[0] -cne $dex -or @($names -cmatch '\.so$').Count -ne 2 -or
+        if ($classes.Count -ne 1 -or $classes[0] -cne $dex -or @($names -cmatch '\.so$').Count -ne 4 -or
             ($names -match '\.(wasm|html?|m?js)$|/particles\.json$')) { throw "Unexpected executable or asset set: $file" }
         $reader=[IO.StreamReader]::new($zip.GetEntry($prefix+'assets/player.identity.json').Open())
         try { $identity=$reader.ReadToEnd() | ConvertFrom-Json } finally { $reader.Dispose() }
@@ -97,6 +96,7 @@ function Check-Package($job) {
         [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry($dex),"$dir/classes.dex")
         Read-Dex "$dir/classes.dex" $job.enabled
         $libs=foreach ($abi in 'x86_64','arm64-v8a') {
+            if (!$zip.GetEntry($prefix+"lib/$abi/libwang_embed.so")) { throw "Missing $abi Wang Embed runtime" }
             $path="$dir/$abi.so"
             [IO.Compression.ZipFileExtensions]::ExtractToFile($zip.GetEntry($prefix+"lib/$abi/libblackengine.so"),$path)
             Check-Library $path $abi $job.enabled

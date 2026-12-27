@@ -17,7 +17,7 @@ final class CodePreview {
     private final GradientDrawable pill = new GradientDrawable();
     private final AtomicBoolean requested = new AtomicBoolean();
     private boolean busy;             // UI thread: consume taps until the result is visible.
-    private boolean usingB;           // GL thread: follows the live Wang session across EGL resets.
+    private boolean usingB;           // game owner: follows the live Wang session across native window changes.
 
     CodePreview(Context context, FrameLayout layout) {
         button = new Button(context);
@@ -64,7 +64,7 @@ final class CodePreview {
         busy = false;
     }
 
-    // Before input/advance on the GL thread, never during a sample or draw.
+    // Before input/advance on the game owner, never during a sample or draw.
     void apply(PlayerGame game, long token, int width, int height) {
         if (!requested.get() || token == 0 || width <= 0 || height <= 0) return;
         requested.set(false);

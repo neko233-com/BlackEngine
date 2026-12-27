@@ -60,12 +60,12 @@ pwsh -NoProfile -File tools/test-player.ps1
 
 | 产物 | 实现与复验 | 边界 |
 |---|---|---|
-| [Windows x64](windows-player.md) | 默认 [D3D12](windows-graphics.md)，WGL 可显式选择 | Player 打包需迁移至 Wang Embed |
-| macOS arm64 | 目标 Metal | 桌面 Player 出包入口待接入 |
-| Linux x64 | 目标 Vulkan | 桌面 Player 出包入口待接入 |
-| [Android](android-player.md) | APK 或 AAB，Wang Embed WBC、JNI + OpenGL ES 3，arm64-v8a/x86_64 | Vulkan 和真机验证待完成 |
+| [Windows x64](windows-player.md) | 默认 [D3D12](windows-graphics.md)，WGL 可显式选择 | 使用 Wang Embed，在 Windows x64 验证 EXE 和 MSI |
+| macOS arm64 | 原生 Metal、Wang Embed | 依赖锁定的 Metal 宿主，支持无贴图、无音频库的主场景 |
+| Linux x64 | 原生 Vulkan、Wang Embed | X11／XWayland，无贴图 3D 场景 |
+| [Android](android-player.md) | APK 或 AAB，Wang Embed WBC、JNI + Vulkan 1.0，arm64-v8a/x86_64 | API 26 起，需 Vulkan 设备，真机验证待完成 |
 | iOS arm64 | `BlackEngine-iOS.zip`，Wang Embed WBC、Swift UIScene、Metal、XcodeGen 描述 | 源码包需在 Apple Silicon Mac 构建及签名 |
-| [Web](webgpu-web-validation.md) | `dist/web/index.html`，Wasm 仅在浏览器中初始化场景；WGSL + WebGPU 提交绘制 | HTTP localhost 或 HTTPS；无 GPU 明确报错，不回退 Canvas2D |
+| [Web](webgpu-web-validation.md) | `dist/web/index.html`，单线程 Wasm，优先 WebGPU，支持 WebGL2 | HTTP localhost 或 HTTPS；无 GPU 明确报错，不回退 Canvas2D |
 
 ### iOS 接力
 
@@ -229,7 +229,7 @@ try {
 
 ## 浏览器和移动端图形选择
 
-浏览器默认优先 WebGPU，适配器、设备或画布初始化失败后尝试 WebGL2。用 `?graphics=webgl2` 跳过 WebGPU，或用 `?graphics=webgpu` 禁止回退。可从 canvas.dataset.graphics、graphicsFallback、state 读取实际结果。内容校验错误、运行中设备丢失会停止并报告。macOS 可走浏览器路径，未在 Mac 验证。iOS 回退网页方案已随 C++ emitter 退役移除；模拟器验收使用 `BlackEngine-iOS.zip` 经 `tools/ios/build-sim.ps1` 构建的 `.app`（不是 `.ipa`），微信参见[原生小游戏](mini-games.md)。
+浏览器默认优先 WebGPU，适配器、设备或画布初始化失败后尝试 WebGL2。用 `?graphics=webgl2` 跳过 WebGPU，或用 `?graphics=webgpu` 禁止回退。可从 canvas.dataset.graphics、graphicsFallback、state 读取实际结果。内容校验错误、运行中设备丢失会停止并报告。macOS 原生 Player 使用 Metal，浏览器构建使用 Web 入口。iOS 回退网页方案已随 C++ emitter 退役移除；模拟器验收使用 `BlackEngine-iOS.zip` 经 `tools/ios/build-sim.ps1` 构建的 `.app`（不是 `.ipa`），微信参见[原生小游戏](mini-games.md)。
 
 以下命令在已安装 Playwright Core 和 Chromium 的机器上离线运行。可设置 PLAYWRIGHT_CORE 指向本地模块。传入可信的已导出工程目录和全新的截图目录。每个工程验证默认启动和禁用 WebGPU 后启动两次，检查输入后的 playing 状态。该脚本使用 SwiftShader。
 

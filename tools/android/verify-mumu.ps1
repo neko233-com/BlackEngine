@@ -11,6 +11,7 @@ param(
     [string]$Package = 'com.neko233.blackengine.game'
 )
 $ErrorActionPreference = 'Stop'
+. "$PSScriptRoot/build-tooling/vulkan-package.ps1"
 if ($PSBoundParameters.ContainsKey('SplitApks') -and (!$Installed -or !$Apk -or !$SplitApks)) {
     throw 'SplitApks requires -Installed and the matching base -Apk'
 }
@@ -26,6 +27,7 @@ $evidence = (New-Item -Path $EvidenceDir -ItemType Directory -Force).FullName
 
 $zip = [IO.Compression.ZipFile]::OpenRead($Apk)
 try {
+    Assert-VulkanPackage $zip -Sprites ([bool]$Sprites)
     $record = $zip.GetEntry('assets/player.identity.json')
     $expected = $null
     if ($record) {
@@ -52,7 +54,8 @@ try {
                 if ($split.Entries.FullName -match '\.(wasm|html?|m?js|dex)$') { throw 'Unexpected code in config split' }
                 $libs = @($split.Entries.FullName -cmatch '^lib/')
                 if ($libs.Count) {
-                    if ($abiSplit -or $libs.Count -ne 1 -or $libs[0] -cne 'lib/x86_64/libblackengine.so') {
+                    if ($abiSplit -or $libs.Count -ne 2 -or $libs -cnotcontains 'lib/x86_64/libblackengine.so' -or
+                        $libs -cnotcontains 'lib/x86_64/libwang_embed.so') {
                         throw 'Invalid MuMu native split'
                     }
                     $abiSplit = $file
@@ -66,6 +69,7 @@ try {
     try {
         $abis = $SplitApks ? @('x86_64') : @('x86_64','arm64-v8a')
         foreach ($abi in $abis) {
+            if (!$libraries.GetEntry("lib/$abi/libwang_embed.so")) { throw "Missing $abi Wang Embed runtime" }
             $item = $libraries.GetEntry("lib/$abi/libblackengine.so")
             if (!$item) { throw "Missing $abi native library" }
             $stream = $item.Open()
@@ -140,10 +144,7 @@ try {
     try {
         if ($reader.ReadToEnd() -match 'android/webkit/WebView') { throw 'WebView reference in player' }
     } finally { $reader.Dispose() }
-    foreach($name in 'assets/modules/gameplay.wanglib','lib/x86_64/libblackengine.so','lib/arm64-v8a/libblackengine.so',
-        'lib/x86_64/libwang_embed.so','lib/arm64-v8a/libwang_embed.so'){
-        if(!$zip.GetEntry($name)){throw "Native Wang Embed APK is missing $name"}
-    }
+    if (!$zip.GetEntry('assets/modules/gameplay.wanglib')) { throw 'Native Wang Embed APK is missing gameplay.wanglib' }
 } finally { $zip.Dispose() }
 
 function Get-InstanceInfo {
@@ -237,7 +238,7 @@ if ($expected) {
 }
 if (!$AllowStatic -and $readbacks.'0' -eq $readbacks.'24') { throw 'Missing changing native frames' }
 $drawPattern = $Sprites ? 'pipeline=sprites' : 'triangles=[1-9][0-9]*'
-if (!($lines -match "OpenGL ES .* $drawPattern probe=true")) { throw 'Missing native GLES draw' }
+if (!($lines -match "Vulkan 1\.0 renderer=\S.* $drawPattern probe=true")) { throw 'Missing native Vulkan draw' }
 $instanceCounts = @{}
 if ($Sprites) {
     foreach ($line in $lines) {
@@ -251,7 +252,7 @@ if ($Sprites) {
 }
 if ($baseMesh) {
     if (!($lines -match "BE2 bundled sha256=$sceneHash bytes=$($mesh.Length)\b") -or
-        (!$Sprites -and !($lines -match "OpenGL ES .* triangles=$triangles probe=true"))) {
+        (!$Sprites -and !($lines -match "Vulkan 1\.0 renderer=\S.* triangles=$triangles probe=true"))) {
         throw 'Bundled BE2 digest or initial draw count mismatch'
     }
 } elseif ($lines -match 'BE2 bundled') { throw 'Unexpected bundled BE2' }
@@ -315,7 +316,7 @@ if ($baseAudio) {
     }
 }
 $report = [ordered]@{
-    mode = "MuMu GLES submission timing with two 256x256 GPU readbacks; not displayed FPS"
+    mode = "MuMu Vulkan submission timing with two 256x256 GPU readbacks; not displayed FPS"
     game = [bool]$Game
     sprites = [bool]$Sprites
     spriteInstances = $instanceCounts

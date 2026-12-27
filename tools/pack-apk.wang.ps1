@@ -336,22 +336,24 @@ try {
     if ($particles -ne ('src/BePlayerVfx.wang' -cin $expectedModules.compiled)) {
         throw 'Android particle settings differ from the staged WBC modules. Rebuild the player.'
     }
+    $spirv = & "$PSScriptRoot/android/compile-vulkan.ps1" -Ndk $Ndk -Sprites:$Sprites -Particles:$particles -PostVolume $postVolume
     & "$PSScriptRoot/android/build-embed.ps1" -Action build -Root $root | ForEach-Object { Write-Host ([string]$_) }
     $embedBuild = & "$PSScriptRoot/android/build-embed.ps1" -Action status -Root $root | ConvertFrom-Json -AsHashtable -DateKind String
     if(!$embedBuild.verified){throw 'Android Wang Embed Release libraries failed 16 KB or compiler-hash verification'}
     $embedLibraries = @{}
     foreach ($library in @($embedBuild.libraries)) { $embedLibraries[[string]$library.abi] = [string]$library.libraryPath }
     $jniSource = Join-Path $work 'android-player.cpp'
-    & "$PSScriptRoot/android/emit-player-embed.ps1" -OutFile $jniSource
+    & "$PSScriptRoot/android/emit-player-embed.ps1" -OutFile $jniSource -Particles:$particles
     $abis = [ordered]@{ 'x86_64' = 'x86_64-linux-android'; 'arm64-v8a' = 'aarch64-linux-android' }
     foreach ($abi in $abis.Keys) {
         if (!$embedLibraries.Contains($abi)) { throw "Wang Embed library missing for Android ABI $abi" }
         $folder = [IO.Directory]::CreateDirectory("$work/lib/$abi").FullName
         Copy-Item -LiteralPath $embedLibraries[$abi] -Destination "$folder/libwang_embed.so"
-        $cc = @("--target=$($abis[$abi])26", '-std=c++17', '-Os', '-DNDEBUG', '-fPIC', '-shared', '-static-libstdc++',
+        $cc = @("--target=$($abis[$abi])26", '-std=c++17', '-fexceptions', '-Os', '-DNDEBUG', '-fPIC', '-shared', '-static-libstdc++',
             '-fvisibility=hidden', '-ffunction-sections', '-fdata-sections', "-I$PSScriptRoot/ios", "-L$folder",
             "-Wl,-rpath-link,$folder", '-Wl,--gc-sections,--exclude-libs,ALL,-z,defs,-z,relro,-z,now,-z,max-page-size=16384',
-            '-Wl,-soname,libblackengine.so', '-s', $jniSource, '-lwang_embed', '-llog', '-o', "$folder/libblackengine.so")
+            '-Wl,-soname,libblackengine.so', '-s', $jniSource, "$PSScriptRoot/android/Vulkan.cpp",
+            '-lwang_embed', '-lvulkan', '-landroid', '-llog', '-o', "$folder/libblackengine.so")
         Invoke-Tool $clang $cc
     }
     $orientation = if ($Height -gt $Width) { 'sensorPortrait' } else { 'sensorLandscape' }
@@ -376,7 +378,7 @@ try {
 <manifest xmlns:android="http://schemas.android.com/apk/res/android" package="$Package"
     android:versionCode="$VersionCode" android:versionName="$VersionName">
     <uses-sdk android:minSdkVersion="26" android:targetSdkVersion="35"/>
-    <uses-feature android:glEsVersion="0x00030000" android:required="true"/>
+    <uses-feature android:name="android.hardware.vulkan.version" android:version="0x00400000" android:required="true"/>
     $permission
     <application android:label="@string/app_name"
         android:icon="@mipmap/ic_launcher" android:roundIcon="@mipmap/ic_launcher"
@@ -408,7 +410,7 @@ try {
     $config = $config.Replace("final class PlayerConfig {","final class PlayerConfig { static final int[] GAMEPAD_MAP = {$($padBindings -join ',')};")
     $config = $config.Replace("final class PlayerConfig {","final class PlayerConfig { static final int[] KEYBOARD_MAP = {$($keyboardBindings -join ',')};")
     [IO.File]::WriteAllText("$work/PlayerConfig.java", $config)
-    Invoke-Tool $aapt2 @('link','-I',$androidJar,'-A',"$PSScriptRoot/android/shaders",'--manifest',"$work/AndroidManifest.xml",'-o',"$work/raw.apk","$work/icons.zip")
+    Invoke-Tool $aapt2 @('link','-I',$androidJar,'--manifest',"$work/AndroidManifest.xml",'-o',"$work/raw.apk","$work/icons.zip")
     $badging = & $aapt2 dump badging "$work/raw.apk"
     if ($LASTEXITCODE -or !$badging[0].StartsWith("package: name='$Package' versionCode='$VersionCode' versionName='$VersionName' ", [StringComparison]::Ordinal)) {
         throw 'AAPT2 compiled a different Android package or version'
@@ -447,7 +449,6 @@ try {
         '-d',"$work/classes","$work/PlayerConfig.java") + $sources)
     $classes = @(Get-ChildItem -LiteralPath "$work/classes" -Recurse -Filter '*.class' |
         Where-Object {
-            ($postEnabled -or $_.BaseName -notmatch '^PostPass(?:\$|$)') -and
             ($particles -or $_.BaseName -notmatch '^ParticleBatch(?:\$|$)') -and
             (($particles -and $DevelopmentFeed) -or $_.BaseName -notmatch '^ParticleProbe(?:\$|$)')
         } | ForEach-Object FullName)
@@ -467,15 +468,11 @@ try {
         }
         if ($archive.GetEntry('assets/base.bemesh') -or $archive.GetEntry('assets/main.bemesh')) { throw 'Unexpected staged scene' }
         # Bundletool imports exactly these same APK assets into the base module.
-        if ($archive.GetEntry('assets/post.vert') -or $archive.GetEntry('assets/post.frag')) { throw 'Unexpected staged post shaders' }
-        if ($postEnabled) {
-            $shaders=& "$PSScriptRoot/windows/post-shader.ps1" -Volume $postVolume -Backend gles
-            foreach ($stage in 'Vertex','Fragment') {
-                $extension=$stage -eq 'Vertex' ? 'vert' : 'frag'
-                $stream=$archive.CreateEntry("assets/post.$extension",'NoCompression').Open()
-                try { $stream.Write([Text.Encoding]::UTF8.GetBytes($shaders[$stage])) }
-                finally { $stream.Dispose() }
-            }
+        foreach ($shader in $spirv.Keys) {
+            $path = "assets/$shader"
+            if ($archive.GetEntry($path)) { throw "Duplicate Vulkan shader $path" }
+            $stream = $archive.CreateEntry($path,'NoCompression').Open()
+            try { $stream.Write($spirv[$shader]) } finally { $stream.Dispose() }
         }
         if ($null -ne $mainData) {
             $main = $archive.CreateEntry('assets/main.bemesh', 'NoCompression').Open()

@@ -1,6 +1,6 @@
 package com.blackengine.player;
 
-/** Checked BE2 table plus a GL-thread cursor. Only the Wang AOT function performs transitions. */
+/** Checked BE2 table plus a game-owner cursor. Only the Wang AOT function performs transitions. */
 final class PlayerBehavior {
     static final int LEGACY = 21, EXTENDED = 120, FIRST = 24;
     static final float MAGIC = -16777216f;

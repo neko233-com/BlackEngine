@@ -1,12 +1,15 @@
-#version 300 es
-precision highp float;
-precision highp int;
-precision highp sampler2DArray;
+#version 330 core
+#ifdef BE_VULKAN
+#define LINK(i) layout(location=i)
+layout(set=0, binding=1) uniform sampler2DArray detailMap;
+#else
+#define LINK(i)
 uniform sampler2DArray detailMap;
-in vec3 color;
-in vec2 detailUV;
-flat in int detailLayer;
-out vec4 rgba;
+#endif
+LINK(0) in vec3 color;
+LINK(1) in vec2 detailUV;
+LINK(2) flat in int detailLayer;
+layout(location=0) out vec4 rgba;
 void main() {
     vec3 lit = color;
     if (detailLayer > 0 && detailLayer <= textureSize(detailMap, 0).z) {

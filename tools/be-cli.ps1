@@ -27,7 +27,7 @@ Built-in commands:
   pack      build versioned zip + SHA256SUMS into dist/
   project   -Action List|Create|Info|Check|Test|Replay|Build|Play|Verify [-Project path]
   verify-project -Project path [-Installed] [-MuMu]  read back all four packages
-  player    windows|android|ios|web -Project path [-VerifyInstall]
+  player    windows|macos|linux|android|ios|web -Project path
   player    windows|android|ios|web [-Graph assets/player.graph.json] [-AssetGroup main] [-VerifyInstall] [-Bundle -UpdateUrl url -PublicKey key.der]
             Without -Graph: [-Scene path] [-Texture palette.json|image.png] [-Audio bank.json|clip.wav]
   live      -Scene path [-Launch]   rebuild changed scenes only
@@ -65,8 +65,8 @@ switch ($cmd) {
         Write-Output 'backend status:'
         Write-Output '  soft: implemented'
         Write-Output '  vulkan: partial (local GPU verified; cross platform blocked)'
-        Write-Output '  native players: Win32/OpenGL and Android/GLES3; iOS Metal source export only'
-        Write-Output '  webgpu: HTML player (WebGPU required, no software fallback)'
+        Write-Output '  native player defaults: Windows D3D12 (optional WGL), Linux and Android Vulkan, macOS and iOS Metal'
+        Write-Output '  web: single-threaded WebGPU, WebGL2 fallback'
         Write-Output '  wechat / douyin: tools/mini-game.ps1 -Platform wechat|douyin -Project <path> (local demo2d gameplay export, no active emitters; docs/mini-games.md)'
     }
     'check' { Invoke-Wang @('check', 'src/main.wang') }

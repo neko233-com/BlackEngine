@@ -1,6 +1,6 @@
 # Windows 游戏画面的后处理
 
-在 BlackEngine Editor 的 Project Settings → Post Processing 调整数值，保存后启动新的 Play 或构建 Windows 包。也可以在工程中手写 `assets/post.json`。Windows gameplay 玩家支持 WGL 和 D3D12、2D 和 3D。[浏览器和小游戏的 WebGPU 玩家](webgpu-web-validation.md#工程后处理)也读取这一配置。[Android GLES 和 iOS Metal 源码包](mobile-post-volume.md)也使用相同参数。不改变 Scene 或静态预览。
+在 BlackEngine Editor 的 Project Settings → Post Processing 调整数值，保存后启动新的 Play 或构建 Windows 包。也可以在工程中手写 `assets/post.json`。Windows gameplay 玩家支持 WGL 和 D3D12、2D 和 3D。[浏览器和小游戏的 WebGPU 玩家](webgpu-web-validation.md#工程后处理)也读取这一配置。[Android Vulkan 和 iOS Metal 源码包](mobile-post-volume.md)也使用相同参数。不改变 Scene 或静态预览。
 
 ```json
 {

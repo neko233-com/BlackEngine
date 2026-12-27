@@ -1,0 +1,200 @@
+// Native desktop players. The AppKit/X11 owner keeps the graphics context.
+// Only fixed-size, by-value numeric snapshots cross a lane boundary. The
+// Embed session, lists, native objects and scratch buffers never change owner.
+import "ExecutionPlan.wang" as plan;
+import os;
+@Version("1")
+
+pub fn Lanes(constrained: bool) -> int64 {
+    let memory = Json.AsI64(Json.Get(Runtime.Memory(),"total_bytes"));
+    return plan.Lanes(Thread.AvailableParallelism(),memory/1048576,constrained,false);
+}
+
+fn Write(output: Channel<int64>, values: List<float64>) {
+    var i: int32 = 0;
+    while (i < 68) {
+        output.Send(Math.Float64ToBits(values.Get(i)) as int64);
+        i += 1;
+    }
+}
+
+// A nonnegative phase precedes a complete pose snapshot. Negative values
+// terminate the stream (-1 orderly stop, -2 failed frame).
+pub fn Publish(output: Channel<int64>, phase: int64, poses: List<float64>) -> bool {
+    if (phase < 0 || poses.Len() < 68) { output.Send(-2); return false; }
+    output.Send(phase);
+    Write(output,poses);
+    return true;
+}
+
+pub class Packet {
+    poses: List<float64>;
+    // Four coefficients per actor: sin/cos of pose and of animated rotation.
+    rotations: List<float64>;
+
+    pub fn Build(phase: int64) {
+        let radians = (phase as float64) * Math.Pi() / 180.0;
+        var i: int32 = 0;
+        while (i < 68) {
+            var angle = self.poses.Get(i+3);
+            var spin = angle + radians;
+            if (i == 0) { angle = self.poses.Get(0); spin = radians; }
+            self.rotations.Set(i,Math.Sin(angle));
+            self.rotations.Set(i+1,Math.Cos(angle));
+            self.rotations.Set(i+2,Math.Sin(spin));
+            self.rotations.Set(i+3,Math.Cos(spin));
+            i += 4;
+        }
+    }
+
+    pub fn Prepare(poses: List<float64>, phase: int64) -> bool {
+        if (poses.Len() < 68) { return false; }
+        var i: int32 = 0;
+        while (i < 68) { self.poses.Set(i,poses.Get(i)); i += 1; }
+        self.Build(phase);
+        return true;
+    }
+
+    fn Read(input: Channel<int64>, prepared: bool) -> int64 {
+        let phase = input.Receive();
+        if (phase < 0) { return phase; }
+        var i: int32 = 0;
+        while (i < 68) {
+            self.poses.Set(i,Math.Float64FromBits(input.Receive() as uint64));
+            i += 1;
+        }
+        if (!prepared) { self.Build(phase); }
+        else {
+            i = 0;
+            while (i < 68) {
+                self.rotations.Set(i,Math.Float64FromBits(input.Receive() as uint64));
+                i += 1;
+            }
+        }
+        return phase;
+    }
+}
+
+pub fn Empty() -> Packet {
+    let p = new Packet {poses:List.New(),rotations:List.New()};
+    var i: int32 = 0;
+    while (i < 68) { p.poses.Push(0.0); p.rotations.Push(0.0); i += 1; }
+    return p;
+}
+
+fn Render(input: Channel<int64>, output: Channel<int64>, gate: Channel<int64>) {
+    let p = Empty();
+    if (!output.TrySend(Thread.Id())) { gate.Close(); return; }
+    let accepted = gate.Receive();
+    gate.Close();
+    if (accepted != 1) { return; }
+    while (true) {
+        let phase = p.Read(input,false);
+        if (phase == -1) { return; }
+        if (phase < 0) { output.Send(-2); return; }
+        output.Send(phase);
+        Write(output,p.poses);
+        Write(output,p.rotations);
+    }
+}
+
+// Don't queue a second blocking task behind a saturated worker pool. A late
+// worker consumes a prebuffered rejection before touching game or pose data.
+fn Ready(task: Task, output: Channel<int64>, deadlineMs: int64) -> int64 {
+    let start = os.monotonic_ms();
+    while (output.Len() == 0) {
+        if (task.IsDone() || os.monotonic_ms()-start >= deadlineMs) { return 0; }
+        Time.SleepMs(1);
+    }
+    return output.Receive();
+}
+
+pub fn Enter(input: Channel<int64>, output: Channel<int64>) -> bool {
+    if (!output.TrySend(Thread.Id())) { return false; }
+    return input.Receive() == 1;
+}
+
+pub class Pipeline {
+    lanes: int64;
+    gameId: int64;
+    renderId: int64;
+    rhiId: int64;
+    api: int64;
+    input: Channel<int64>;
+    poses: Channel<int64>;
+    commands: Channel<int64>;
+    tasks: List<Task>;
+    closed: bool;
+    failed: bool;
+
+    pub fn Attach(game: Task, requested: int64) {
+        let id = Ready(game,self.poses,500);
+        if (id <= 0 || id == self.rhiId) {
+            self.input.Send(-1);
+            if (game.IsDone()) { game.Join(); }
+            return;
+        }
+        self.input.Send(1);
+        self.api = Ready(game,self.poses,10000);
+        if (self.api <= 0) {
+            self.input.Send(-1);
+            if (game.IsDone()) { game.Join(); }
+            return;
+        }
+        self.gameId = id;
+        self.lanes = 2;
+        self.tasks.Push(game);
+        if (requested < 3) { return; }
+        let gate: Channel<int64> = Channel.Create(1);
+        let worker = Task.Launch(Render,self.poses,self.commands,gate);
+        let renderer = Ready(worker,self.commands,500);
+        if (renderer <= 0 || renderer == id || renderer == self.rhiId) {
+            gate.Send(-1);
+            if (worker.IsDone()) { worker.Join(); }
+            return;
+        }
+        gate.Send(1);
+        self.renderId = renderer;
+        self.lanes = 3;
+        self.tasks.Push(worker);
+    }
+
+    // At most one outstanding frame. The game publishes directly to the
+    // render worker in split mode, or to the merged render/RHI owner.
+    pub fn Step(p: Packet, ticks: int64, held: int64, taps: int64, phase: int64) -> bool {
+        if (self.closed || self.failed || self.lanes < 2 || ticks < 0 || phase < 0) { return false; }
+        self.input.Send(ticks);
+        self.input.Send(held);
+        self.input.Send(taps);
+        self.input.Send(phase);
+        if (self.lanes == 3) { self.failed = p.Read(self.commands,true) != phase; }
+        else { self.failed = p.Read(self.poses,false) != phase; }
+        return !self.failed;
+    }
+
+    pub fn Close() -> bool {
+        if (self.closed) { return true; }
+        self.closed = true;
+        var ok = true;
+        if (self.lanes >= 2) {
+            self.input.Send(-1);
+            ok = self.tasks.Get(0).Join();
+        }
+        if (self.lanes == 3) {
+            self.poses.Send(-1);
+            if (!self.tasks.Get(1).Join()) { ok = false; }
+        }
+        self.tasks.Clear();
+        self.input.Close();
+        self.poses.Close();
+        self.commands.Close();
+        return ok;
+    }
+}
+
+pub fn New() -> Pipeline {
+    let id = Thread.Id();
+    return new Pipeline {lanes:1,gameId:id,renderId:id,rhiId:id,api:0,
+        input:Channel.Create(4),poses:Channel.Create(69),commands:Channel.Create(137),
+        tasks:List.New(),closed:false,failed:false};
+}
