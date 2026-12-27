@@ -16,7 +16,8 @@ function Get-PlainPath([string]$Path) {
     return $item.FullName
 }
 function Read-Export([string]$Directory) {
-    $raw=& node "$PSScriptRoot/../minigame/package.mjs" --inspect $Directory wechat 2>$null
+    $parser=if ([IO.File]::Exists("$Directory/display.bin")) {'display/package.mjs'} else {'package.mjs'}
+    $raw=& node "$PSScriptRoot/../minigame/$parser" --inspect $Directory wechat 2>$null
     if ($LASTEXITCODE) { throw 'WeChat export rejected; use a fresh, unmodified export' }
     $info=$raw | ConvertFrom-Json
     if ($info.platform -cne 'wechat' -or $info.backend -cnotin 'auto','webgpu','webgl2') { throw 'Expected WeChat export' }
@@ -41,17 +42,21 @@ if ($Open -or $PSBoundParameters.ContainsKey('Sha256')) {
 $status=if ($info.localOnly) { 'local-only' } else { 'configured' }
 if ($Open) {
     if ($info.localOnly) { throw 'Missing WeChat Mini Game AppID; export again with -AppId or minigame.settings.json' }
-    if (!$IsWindows -or !$Cli -or ![IO.Path]::IsPathFullyQualified($Cli) -or
+    if ($IsMacOS) {
+        if (!$Cli) { $Cli='/Applications/wechatwebdevtools.app/Contents/MacOS/cli' }
+        if (!$Cli.EndsWith('/wechatwebdevtools.app/Contents/MacOS/cli',[StringComparison]::Ordinal) -or
+            ![IO.Path]::IsPathFullyQualified($Cli)) { throw 'Specify the installed WeChat IDE macOS CLI absolute path' }
+    } elseif (!$IsWindows -or !$Cli -or ![IO.Path]::IsPathFullyQualified($Cli) -or
         [IO.Path]::GetFileName($Cli) -ine 'cli.bat') { throw 'Specify the installed Windows IDE -Cli absolute path to cli.bat' }
     $program=Get-PlainPath $Cli
     # cli.bat expands its arguments a second time. Limit both paths before
     # dispatch; never build a command string from project input.
     foreach ($path in $program,$dir) {
-        if ($path -notmatch '^[A-Za-z]:\\' -or $path -match '[\p{Cc}"&|<>^%!()]') {
+        if (($IsWindows -and $path -notmatch '^[A-Za-z]:\\') -or $path -match '[\p{Cc}"&|<>^%!()]') {
             throw 'Use plain local IDE and export paths without shell metacharacters'
         }
     }
-    if ($program.StartsWith($dir+'\',[StringComparison]::OrdinalIgnoreCase)) { throw 'CLI cannot be part of the game' }
+    if ($program.StartsWith($dir+[IO.Path]::DirectorySeparatorChar,[StringComparison]::OrdinalIgnoreCase)) { throw 'CLI cannot be part of the game' }
     $login=Invoke-LocalIDE $program islogin $dir
     if ($login -ne 'logged-in') { throw "WeChat IDE login not confirmed: $login" }
     if ((Read-Export $dir).sha256 -ne $Sha256) { throw 'Export SHA256 changed during login check' }

@@ -51,6 +51,9 @@ Assert-Status islogin '{"login":"true"}' 0 unconfirmed
 Assert-Status islogin '{"login":true,"login":false}' 0 unconfirmed
 Assert-Status islogin '' 0 unconfirmed
 Assert-Status open '[success] open' 0 open-requested
+Assert-Status open '✔ open' 0 open-requested
+Assert-Status open '✔ open' 1 failed
+Assert-Status open '✔ open-other' 0 unconfirmed
 Assert-Status open "`e[32m[success]`e[0m open" 0 open-requested
 Assert-Status open '[success] open' 1 failed
 Assert-Status open '[error] open failed' 0 failed

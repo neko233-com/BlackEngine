@@ -400,6 +400,8 @@ export function resolveProfile(text, platform, defaults = {}, internal = {}) {
   if (!PLATFORMS.includes(platform)) throw Error('Unknown mini-game platform');
   const root = text.trim() ? parseStrictJson(text) : {};
   if (!plain(root)) throw Error('Invalid minigame.settings.json');
+  if (internal.named && (!own(root, platform) || Object.keys(root).length !== 1))
+    throw Error('Named profile requires exactly one ' + platform + ' section');
   for (const key of Object.keys(root)) {
     if (!PLATFORMS.includes(key)) throw Error('Unexpected mini-game platform: ' + key);
   }
@@ -555,10 +557,10 @@ function readSettingsFile(file) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  const [file, platform, defaultsJson] = process.argv.slice(2);
+  const [file, platform, defaultsJson, name] = process.argv.slice(2);
   try {
     const defaults = defaultsJson ? JSON.parse(defaultsJson) : {};
-    const resolved = resolveProfile(readSettingsFile(file), platform, defaults);
+    const resolved = resolveProfile(readSettingsFile(file), platform, defaults, {named: !!name});
     console.log(JSON.stringify(resolved));
   } catch (error) {
     console.error(String(error && error.message || error));

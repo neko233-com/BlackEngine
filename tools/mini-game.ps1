@@ -6,6 +6,8 @@
 param([Parameter(Mandatory)][string]$Project,
       [Parameter(Mandatory)][ValidateSet('wechat','douyin')][string]$Platform,
       [string]$OutDir,[string]$AppId,
+      [Alias('Profile')][ValidatePattern('^[a-z][a-z0-9_-]{0,47}$')][string]$ProfileName,
+      [string]$DisplayPack,
       [ValidateSet('auto','metal','webgpu','webgl2')][string]$GraphicsBackend,
       [switch]$Serve,
       [switch]$WriteAssetPlan = $true,
@@ -13,9 +15,8 @@ param([Parameter(Mandatory)][string]$Project,
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/wang.ps1"
-$moduleReport = & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform $Platform -Materialize | ConvertFrom-Json
+$moduleReport = & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform $Platform -Materialize:(!$ProfileName -and !$DisplayPack) | ConvertFrom-Json
 if (!$moduleReport.activated -and $moduleReport.reason -ceq "disabled") { throw "Platform module disabled: $Platform" }
-Assert-BeWasmHost (Get-Wang)
 . "$PSScriptRoot/player-boundary.ps1"
 $engine=Split-Path $PSScriptRoot
 $Platform=$Platform.ToLowerInvariant()
@@ -33,7 +34,7 @@ function Resolve-MiniProfile([string]$File,[string]$Platform,[hashtable]$Default
         if ((Get-Item -LiteralPath $File).Length -gt 8192) { throw 'Oversize minigame.settings.json' }
     }
     $defaultsJson=$Defaults | ConvertTo-Json -Compress
-    $raw=& node "$engine/minigame/settings.mjs" $File $Platform $defaultsJson 2>&1
+    $raw=& node "$engine/minigame/settings.mjs" $File $Platform $defaultsJson $ProfileName 2>&1
     if ($LASTEXITCODE) { throw (($raw | Out-String).Trim()) }
     ($raw | Out-String) | ConvertFrom-Json -AsHashtable
 }
@@ -66,35 +67,30 @@ $identity=& "$PSScriptRoot/player-identity.ps1" -Project $Project -RequireGraph
 $postDigest=$null
 $post=& "$PSScriptRoot/read-post-settings.ps1" -Project $Project -Digest ([ref]$postDigest)
 $settings=& "$PSScriptRoot/read-game-settings.ps1" -Project $Project
-$group=if ($settings.palette) {'night'} else {'main'}
-$plan=& "$PSScriptRoot/project-graph.ps1" -Project $Project -AssetGroup $group
 $meta=Get-Content -LiteralPath "$Project/blackengine.project.json" -Raw | ConvertFrom-Json -AsHashtable -DateKind String
-if ($meta['template'] -cne 'demo2d' -or $meta['gameplay'] -cnotin @('src/gameplay.wang','src/GamePlay.wang') -or
-    $meta['scene'] -cne 'assets/main.scene' -or $plan.Selected.scene -cne $plan.MainScene) {
-    throw 'Mini-game export requires a demo2d gameplay project using assets/main.scene'
-}
-$fx=& "$PSScriptRoot/read-particle-settings.ps1" -Project $Project -Sprites
-if ($fx -and $fx.enabled) { throw 'Mini-game export cannot include enabled particle emitters' }
-Check-Path $plan.MainScene
-Check-Path $plan.Selected.texture
-if ($plan.Selected['audio']) { Check-Path $plan.Selected.audio }
-$scene=& "$PSScriptRoot/read-scene.ps1" -Scene $plan.MainScene
-if ($scene.nodes.Where({$_.mesh -clike '*.glb'},'First').Count) { throw 'Mini-game sprite scenes cannot reference 3D model assets' }
 $defaults=@{title=$identity.title;width=$settings.width;height=$settings.height}
 if ($PSBoundParameters.ContainsKey('AppId')) { $defaults.appid=$AppId }
 if ($PSBoundParameters.ContainsKey('GraphicsBackend')) { $defaults.backend=$GraphicsBackend }
-$profile=Resolve-MiniProfile "$Project/minigame.settings.json" $Platform $defaults
+$config="$Project/minigame.settings.json"
+$label=$Platform
+if ($PSBoundParameters.ContainsKey('ProfileName')) {
+    if ($ProfileName -cnotmatch '\A[a-z][a-z0-9_-]{0,47}\z') { throw 'Invalid profile name' }
+    $config="$Project/config/minigame/$Platform/$ProfileName.json"
+    if (![IO.File]::Exists($config)) { throw "Unknown $Platform profile: $ProfileName" }
+    $label="$Platform-$ProfileName"
+}
+$profile=Resolve-MiniProfile $config $Platform $defaults
 $AppId=$profile['appid']
 $GraphicsBackend=$profile['backend']
 $devServer=$profile['devServer']
 $serveEnabled=[bool]$Serve -or $ServePort -gt 0 -or ($null -ne $devServer -and [bool]$devServer['enabled'])
 $servePortValue=if ($ServePort -gt 0) { $ServePort } elseif ($null -ne $devServer -and $devServer['port']) { [int]$devServer['port'] } else { 6570 }
 if ($serveEnabled -and $null -eq $profile['remote']) { throw 'devServer/-Serve requires platform remote assets configuration' }
-$cdnRoot=Join-Path $Project '.local-cdn-server'
+$cdnRoot=Join-Path $Project $(if ($ProfileName) {".local-cdn-server-$label"} else {'.local-cdn-server'})
 
 $build=[IO.Path]::Combine($Project,'build')
 if (!$PSBoundParameters.ContainsKey('OutDir')) {
-    $OutDir=Join-Path $build "$Platform-$([guid]::NewGuid().ToString('N'))"
+    $OutDir=Join-Path $build "$label-$([guid]::NewGuid().ToString('N'))"
 }
 if ([string]::IsNullOrWhiteSpace($OutDir)) { throw 'Choose a new mini-game output directory' }
 $dest=[IO.Path]::TrimEndingDirectorySeparator($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutDir))
@@ -106,6 +102,41 @@ $relative=[IO.Path]::GetRelativePath($Project,$dest).Replace('\','/')
 if (!$relative.StartsWith('../') -and ![IO.Path]::IsPathRooted($relative) -and !$relative.StartsWith('build/')) {
     throw 'In-project mini-game output must be under build/'
 }
+
+if ($PSBoundParameters.ContainsKey('DisplayPack')) {
+    if ($Platform -cne 'wechat' -or $meta['template'] -cne 'demo3d') { throw 'Display packs require WeChat and demo3d' }
+    Check-Path $DisplayPack
+    $bundle=New-Item -ItemType Directory -Path (Join-Path $parent ('be-mini-'+[guid]::NewGuid().ToString('N')))
+    try {
+        $json=$profile | ConvertTo-Json -Compress -Depth 16
+        $summary=& node "$engine/minigame/display/package.mjs" $DisplayPack $bundle.FullName $json
+        if ($LASTEXITCODE) { throw 'WeChat display pack failed' }
+        $result=$summary | ConvertFrom-Json -AsHashtable
+        $result.output=$dest
+        $result.applicationId=$identity.applicationId
+        $result.profile=$ProfileName
+        Check-Path $parent
+        [IO.Directory]::Move($bundle.FullName,$dest)
+        $result | ConvertTo-Json -Compress
+    } finally {
+        if ([IO.Directory]::Exists($bundle.FullName)) { Remove-Scratch $bundle $parent }
+    }
+    return
+}
+Assert-BeWasmHost (Get-Wang)
+$group=if ($settings.palette) {'night'} else {'main'}
+$plan=& "$PSScriptRoot/project-graph.ps1" -Project $Project -AssetGroup $group
+if ($meta['template'] -cne 'demo2d' -or $meta['gameplay'] -cnotin @('src/gameplay.wang','src/GamePlay.wang') -or
+    $meta['scene'] -cne 'assets/main.scene' -or $plan.Selected.scene -cne $plan.MainScene) {
+    throw 'Mini-game export requires a demo2d gameplay project using assets/main.scene'
+}
+$fx=& "$PSScriptRoot/read-particle-settings.ps1" -Project $Project -Sprites
+if ($fx -and $fx.enabled) { throw 'Mini-game export cannot include enabled particle emitters' }
+Check-Path $plan.MainScene
+Check-Path $plan.Selected.texture
+if ($plan.Selected['audio']) { Check-Path $plan.Selected.audio }
+$scene=& "$PSScriptRoot/read-scene.ps1" -Scene $plan.MainScene
+if ($scene.nodes.Where({$_.mesh -clike '*.glb'},'First').Count) { throw 'Mini-game sprite scenes cannot reference 3D model assets' }
 
 # The gameplay-only profile has no GPU dependencies or user project build hooks.
 # Validate linked files, imports, sizes and profile parity before invoking Wang.
@@ -172,6 +203,7 @@ try {
     if ($profile['hd'] -eq $false) { $options['hd']=$false }
     if ($serveEnabled) { $options['devServer']=@{enabled=$true;port=$servePortValue} }
     $assetPlanFile=Join-Path $Project 'assets/asset-plan.json'
+    if ($ProfileName) { $assetPlanFile=Join-Path $Project "assets/asset-plan.$label.json" }
     $assetGraphFile=Join-Path $Project 'assets/asset-plan.graph.json'
     if (Test-Path -LiteralPath $assetGraphFile -PathType Leaf) {
         Check-Path $assetGraphFile
@@ -200,6 +232,7 @@ try {
         if ($result.backend -cne $GraphicsBackend) { throw "Expected mini-game graphics policy $GraphicsBackend" }
         $result.output=$dest
         $result.applicationId=$identity.applicationId
+        if ($ProfileName) { $result.profile=$ProfileName }
         $report=$result | ConvertTo-Json -Compress
         $finalDigest=$null
         $null=& "$PSScriptRoot/read-post-settings.ps1" -Project $Project -Digest ([ref]$finalDigest)
@@ -225,7 +258,7 @@ try {
             Write-Host ''
             Write-Host "Serving project CDN root for local CDN checks: $url ($cdnRoot)"
             Write-Host 'Set remote.baseUrl to this URL and disable domain validation in WeChat devtools. Ctrl+C stops the server.'
-            & "$PSScriptRoot/hot-server.ps1" -Project $Project -Port $servePortValue -Mode cdn
+            & "$PSScriptRoot/hot-server.ps1" -Root $cdnRoot -Port $servePortValue -Mode cdn
         }
     } finally {
         if ([IO.Directory]::Exists($bundle.FullName)) { Remove-Scratch $bundle $parent }

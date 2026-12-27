@@ -60,6 +60,27 @@ function Check-Export([string]$Platform,[string]$Orientation) {
 $null=& "$PSScriptRoot/templates.ps1" -Action Create -Id demo2d -ScenePreset gameplay -Project $project
 $sourceHash=(Get-FileHash -LiteralPath "$project/src/gameplay.wang").Hash
 $ids="$project/minigame.settings.json"
+# Synthetic IDs only. Named profiles must never inherit the active account
+# from the legacy file, nor overwrite each other's generated plans.
+$profiles=[IO.Directory]::CreateDirectory("$project/config/minigame/wechat").FullName
+[IO.File]::WriteAllText($ids,'{"wechat":"wx0000000000000000"}')
+$plans=@{}
+foreach ($name in 'first','second') {
+    $appid=if ($name -eq 'first') {'wx1111111111111111'} else {'wx2222222222222222'}
+    $text=@{wechat=@{title="Game $name";appid=$appid;orientation='portrait';backend='webgl2'}} | ConvertTo-Json
+    [IO.File]::WriteAllText("$profiles/$name.json",$text)
+    $r=& $builder -Project $project -Platform wechat -Profile $name | ConvertFrom-Json
+    $config=Get-Content -LiteralPath "$($r.output)/project.config.json" -Raw | ConvertFrom-Json
+    if ($r.profile -cne $name -or $config.appid -cne $appid -or $config.projectname -cne "Game $name" -or
+        $r.localOnly -or $r.backend -cne 'webgl2') { throw 'Wrong named profile' }
+    $plans[$name]="$project/assets/asset-plan.wechat-$name.json"
+}
+if (![IO.File]::Exists($plans.first) -or ![IO.File]::Exists($plans.second)) { throw 'Profile plan collision' }
+Refuse { & $builder -Platform wechat -Project $project -Profile '../first' -OutDir $report } 'ProfileName|pattern'
+Refuse { & $builder -Platform wechat -Project $project -Profile absent -OutDir $report } 'Unknown wechat profile'
+Refuse { & $builder -Platform wechat -Project $project -Profile first -AppId 'wx2222222222222222' -OutDir $report } 'AppId conflicts'
+[IO.File]::WriteAllText("$profiles/empty.json",'{}')
+Refuse { & $builder -Platform wechat -Project $project -Profile empty -OutDir $report } 'exactly one wechat'
 foreach ($inputText in '{"wechat":"wrong"}','{"douyin":"wrong"}','{"unknown":"other"}','{"wechat":false}',
     '{"wechat":{"extra":1}}','{"wechat":{"ui":{"touch":{"zones":[{"key":"X","x":0,"y":0,"w":1,"h":1}]}}}}',
     '{"wechat":{"subpackages":{"mainLimitMB":5}}}','{"wechat":{"subpackages":{"mode":"lazy"}}}',

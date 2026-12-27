@@ -21,7 +21,7 @@ function Get-WeChatCliStatus {
             if ($answers[0].Groups[1].Value -ceq 'true') { return 'logged-in' }
             return 'signed-out'
         }
-    } elseif ($plain -match '(?m)^\s*\[success\]') {
+    } elseif ($plain -match '(?m)^\s*(?:\[success\]|[✔✓]\s+open\s*$)') {
         return 'open-requested'
     }
     return 'unconfirmed'

@@ -257,3 +257,21 @@ test('cross-platform settings sections are validated without leaking wechat-only
   assert.equal(resolved.projectConfig, null);
   assert.equal(resolved.showStatusBar, false);
 });
+
+test('named profiles select a single platform and keep each WeChat identity isolated', () => {
+  const profile = (input,defaults=base) => resolveProfile(input,'wechat',defaults,{named:true});
+  const first = profile(JSON.stringify({wechat:{appid:wxId,title:'First',orientation:'portrait'}}));
+  const second = profile('{"wechat":{"appid":"wx2222222222222222","title":"Second"}}');
+  const firstFiles = buildPlatformFiles({...first,platform:'wechat'});
+  const secondFiles = buildPlatformFiles({...second,platform:'wechat'});
+  assert.equal(firstFiles.project.appid,wxId);
+  assert.equal(firstFiles.game.deviceOrientation,'portrait');
+  assert.equal(secondFiles.project.appid,'wx2222222222222222');
+  assert.equal(secondFiles.project.projectname,'Second');
+  assert.equal(secondFiles.game.deviceOrientation,'landscape');
+  for(const text of ['', '{}', '{"douyin":{}}', '{"wechat":{}, "douyin":{}}'])
+    assert.throws(()=>profile(text),/exactly one wechat/);
+  assert.throws(()=>profile('{"wechat":{"secret":"no"}}'),/Unknown/);
+  assert.throws(()=>profile('{"wechat":{},"wechat":{}}'),/Duplicate/);
+  assert.throws(()=>profile(JSON.stringify({wechat:wxId}),{...base,appid:second.appid}),/conflicts/);
+});

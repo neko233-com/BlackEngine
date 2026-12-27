@@ -14,6 +14,30 @@ pwsh -NoProfile -File tools/mini-game.ps1 -Project "$pwd/build/island" -Platform
 - 抖音开发者工具：选择小游戏导入，同样选择输出根目录。文件与启动约定见[抖音小游戏开发指南](https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/develop/guide/dev-guide/bytedance-mini-game)，方向见[小游戏配置](https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/develop/framework/mini-game-configuration)。
 - 需要绑定真实账号时，导出时传对应平台的 `-AppId`，或在工程根目录创建 `minigame.settings.json`。旧的 `{"wechat":"wx…","douyin":"tt…"}` 字符串写法继续有效；新写法按平台放独立对象，见下节。不要填密钥。重复键、未知键、格式不符或命令行与文件冲突会拒绝。只校验格式，不代表平台授权。BlackEngine 的反向域名 `applicationId` 不是 AppID。未配置时省略 `appid`，返回 `localOnly:true`，仅供本地开发；若 IDE 要求登录或选择 AppID，请用本人的平台账号完成。工具不登录、不上传、不提审。
 
+## 同一平台使用多个 AppID
+
+为每个 AppID 在项目的 `config/minigame/wechat/` 下保存一份独立 JSON。举例，创建 `studio.json` 和 `partner.json`，每份文件只含一个 `wechat` 字段。使用下方配置时将示例 ID 改为相应账号的小游戏 AppID。
+
+```json
+{"wechat":{"appid":"wx0123456789abcdef","title":"小岛","orientation":"portrait","backend":"webgl2"}}
+```
+
+```powershell
+pwsh -NoProfile -File tools/mini-game.ps1 -Project $project -Platform wechat -Profile studio
+pwsh -NoProfile -File tools/mini-game.ps1 -Project $project -Platform wechat -Profile partner
+```
+
+名称以小写字母开头，最多 48 个字符，后续可用小写字母、数字、下划线和短横线。指定名称时只读取该文件，缺失、链接、重复键、跨平台字段或命令行 AppID 冲突都会报错。不传 `-Profile` 时继续使用根目录的 `minigame.settings.json`。抖音配置存放在 `config/minigame/douyin/`。每次导出到新目录，命名的 2D 配置分别写入 `assets/asset-plan.<平台>-<名称>.json` 和 `.local-cdn-server-<平台>-<名称>`。项目的原生 `applicationId` 保持原值。
+
+## 微信 3D 绘制指令接口
+
+接入此接口的 `demo3d` 工程可以用 `-DisplayPack <暂存目录>` 和同一套命名配置导出。项目构建工具先运行 `tools/wechat-wang.ps1 -Source <入口> -Stage <暂存目录>`，再准备 `display.wasm` 和 `pack/`。导出工具只读取产物。普通 3D 工程需先适配下列接口。
+
+- Wang 入口导出 `Boot(lang)`、`Input(player, kind, id, x, y)` 和 `Present(player, ticks, keys)`。玩家提供 `ops`、`s.poses` 和 `labels`。运行时从固定版本的 Wang 源码在临时目录编译，当前支持 1.0.5。模块安装时校验整份字节码和栈图，复用只读模块，逐次检查入参。拒绝未完整编译的入口。
+- 渲染模块导出 `memory`、`_initialize`、`receive`、`render`、`warm`，导入接口见 `minigame/display/runtime.js` 和 `webgl.js`。帧数据为 4 个小端 u32，依次记录绘制数值个数、姿态数值个数、文本条数和保留位。两组数值用 f64，每条 UTF-8 文本以 u32 字节长度开头。
+- `pack/` 存放 `textures`、`audio`、`worlds`、资源文件、`shaders/uniforms` 及 GLSL ES 3.00 源码。WebGL2 使用设备像素，触摸坐标按同一视口转换。资源随包提供，大文件独立无损切片，导出和 IDE 检查都会解压并核对摘要。菜单预热可由 `subpackages.prefetch` 控制。此接口在启动时加载所有资源分包。
+- 对刚构建的可信工程运行 `node minigame/tests/display-host.mjs <导出目录> <sha256>` 检查单线程调度、资源与微信接口。此测试使用无画面的绘制接收器。实际画面需要在微信开发者工具或设备上验证。
+
 ## 平台打包配置（minigame.settings.json）
 
 文件不超过 8 KiB，支持 UTF-8 JSON；每个平台键（`wechat`、`douyin`）的值可以是 AppID 字符串，也可以是对象。对象字段按平台白名单校验，输出到 `project.config.json`、`game.json` 和入口 `config.ui`；命令行 `-AppId`、`-GraphicsBackend` 与文件冲突时直接报错，未写时用命令行值或平台默认值。
@@ -86,7 +110,7 @@ pwsh -NoProfile -File tools/mini-game.ps1 -Project "$pwd/build/island" -Platform
 
 ## 微信开发者工具：检查与打开
 
-`mini-game.ps1` 仍然只导出。只对自己刚构建的可信包使用下面的独立命令。默认仅检查，不调用 IDE；`-Open` 仅在 Windows 可用。示例中的 `$project` 是你的工程路径，`$appId` 是当前账号有权限的小游戏 AppID。已配置 `minigame.settings.json` 时可删除 `-AppId $appId`。
+`mini-game.ps1` 只导出。只对自己刚构建的可信包使用下面的独立命令。默认仅检查，`-Open` 支持 Windows 和 macOS。macOS 可省略 `-Cli`，默认使用 `/Applications/wechatwebdevtools.app/Contents/MacOS/cli`。已配置 AppID 时可省略 `-AppId $appId`，命名配置传 `-Profile <名称>`。
 
 ```powershell
 $pkg = pwsh -NoProfile -File tools/mini-game.ps1 -Project $project -Platform wechat -AppId $appId | ConvertFrom-Json
