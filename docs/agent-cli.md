@@ -4,7 +4,7 @@
 
 ## 批量资源与平台切换
 
-用 `be art inspect PATH` 查看 Unreal、Unity 或 Godot 素材。目录和 UE 原生包的结果带 `requiresExport`。有待导出的文件时，先执行 `be art stage PATH NAME NEW_DIRECTORY` 查看完整清单。确认组内容后使用 `be art import PATH NAME PROJECT`。参见[导入范围和 UE 编辑器连接](portable-art.md)。
+先用 `be art list PATH --filter TEXT --skip 0 --take 32` 分页查看 Unreal、Unity 或 Godot 素材。用 `be art inspect PATH --select ID` 检查依赖，再执行 `be art import PATH NAME PROJECT --select ID`。可重复传入 `--select`。检查 `unresolved` 与 `requiresExport`，通过 `be art scene PROJECT NAME ID assets/Demo.scene` 生成新场景。参见[离线导入及骨骼动画绑定](portable-art.md)。
 
 先用 `be asset ensure PROJECT` 补齐缺失的 GUID。单独修改某张图的某个平台时执行 `be asset texture PROJECT assets/ui.png android rgba8`。切换目标直接执行 `be asset cook PROJECT PLATFORM [GROUP]`，无需重写配置或预先清理缓存。Agent 可读取 [JSON 中的命中和编码次数](asset-graph.md)，定位重复处理。
 

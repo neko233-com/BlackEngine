@@ -158,7 +158,8 @@ function Get-BeDesktopPlan {
     $apps['gltf-inspect']='src/tools/GltfInspect.wang'
     $inputs=@(Get-BeDesktopInputs $root) + @(Get-BeAiAuthoringInputs $root) + @('editor/wang-release.json')
     if ($Profile -eq 'Full') {
-        $inputs+=@('tools/art-batch.ps1','docs/portable-art.md','docs/asset-library.md',
+        $inputs+=@('tools/art-batch.ps1','tools/art-catalog.ps1','tools/art-instance.ps1','tools/art-scenes.ps1',
+            'tools/art-unreal.ps1','tools/art-mesh.ps1','tools/art-skin.ps1','docs/portable-art.md','docs/asset-library.md',
             'packages/asset-library/src/ArtImport.wang','packages/asset-library/src/PortableAsset.wang',
             'packages/asset-library/src/UnrealPackage.wang','packages/asset-library/src/UnityArchive.wang',
             'packages/wang-obj/src/lib.wang')

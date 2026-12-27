@@ -1,15 +1,21 @@
 #requires -Version 7.7
 # Explicit authoring only. All conversions run on numbered, immutable snapshots.
-param([Parameter(Mandatory)][ValidateSet('inspect','stage','import','pull')][string]$Action,
+param([Parameter(Mandatory)][ValidateSet('list','inspect','stage','import','pull')][string]$Action,
       [Parameter(Mandatory)][string]$Source,[Parameter(Mandatory)][string]$Name,
+      [string[]]$Selection=@(),[string]$Filter,[ValidateRange(0,65536)][int]$Skip=0,[ValidateRange(1,1024)][int]$Take=64,
       [string]$Destination,[ValidateRange(1,65535)][int]$Port=30010)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $root=Split-Path $PSScriptRoot
 . "$root/scripts/guard.ps1"
 . "$PSScriptRoot/player-boundary.ps1"
+. "$PSScriptRoot/art-catalog.ps1"
 if($Name -cnotmatch '\A[a-z][a-z0-9_-]{0,63}\z' -or $Name -match '\A(con|prn|aux|nul|com[0-9]|lpt[0-9])\z'){throw 'Invalid art library name'}
-if($Action -ne 'inspect' -and !$Destination){throw 'Expected art destination'}
+if($Action -notin 'list','inspect' -and !$Destination){throw 'Expected art destination'}
+function New-ArtImporter([string]$Work){
+    $app=Invoke-BeBuildBin -Wang (Get-Wang) -Root $root -Entry 'packages/asset-library/src/ArtImport.wang' -OutDir "$Work/bin" -RequireOwnership -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 180 -SlotWaitSeconds 30
+    return $app.Exe.FullName
+}
 function Assert-ArtPath([string]$Path){
     $file=Get-Item -LiteralPath $Path -Force
     if($file.Attributes -band [IO.FileAttributes]::ReparsePoint){throw "Linked art input: $Path"}
@@ -78,9 +84,10 @@ function Read-ArtResult([string]$Path,[string]$Key){
         $row=[IO.File]::ReadAllText($Path)|ConvertFrom-Json -AsHashtable -DateKind String
         if($row.key -cne $Key){return}
         if($row.kind -cin 'requires_export','source/fbx','source/obj'){return $row}
-        if($row.kind -cnotin 'image/png','image/jpeg','image/tga','model/glb','audio/wav','unreal/png','unreal/wav'){return}
+        if($row.kind -cnotin 'image/png','image/jpeg','image/tga','model/glb','audio/wav','unreal/png','unreal/wav' -and
+            $row.kind -cnotmatch '^(unity|godot|unreal)/(scene|material|animation|skeleton)$'){return}
         if($row.sha256 -isnot [string] -or $row.sha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
-           $row.ext -isnot [string] -or $row.ext -cnotin 'png','jpeg','glb','wav'){return}
+           $row.ext -isnot [string] -or $row.ext -cnotin 'png','jpeg','glb','wav','asset'){return}
         $file=Get-ArtObject $row
         if([IO.File]::Exists($file) -and !(Get-Item -LiteralPath $file -Force).LinkType -and (Get-BeSha256File $file) -ceq $row.sha256){return $row}
     }catch{return}
@@ -93,7 +100,7 @@ function Save-ArtResult($Job,$Row,[string]$Folder){
     $Row.key=$Job.key
     if($Row.kind -cnotin 'requires_export','source/fbx','source/obj'){
         $leaf=$Row.file
-        if($leaf -cnotmatch '\Aassets/f[0-9]+\.(png|jpeg|glb|wav)\z'){throw 'Invalid art output path'}
+        if($leaf -cnotmatch '\Aassets/f[0-9]+\.(png|jpeg|glb|wav|asset)\z'){throw 'Invalid art output path'}
         $Row.ext=$Matches[1]
         if($Row.sha256 -cne (Get-BeSha256File "$Folder/$leaf")){throw 'Art digest mismatch'}
         $object=Get-ArtObject $Row
@@ -148,6 +155,19 @@ try{
             $inputItem=Assert-ArtPath $inputItem.DirectoryName
         }
     }
+    $catalogSource=Get-ArtSources $inputItem $dir
+    if($Action -ceq 'list'){
+        $page=[Collections.Generic.List[object]]::new();$total=0
+        foreach($entry in $catalogSource.paths.Values){
+            if($Filter -and !$entry.path.Contains($Filter,[StringComparison]::OrdinalIgnoreCase)){continue}
+            if($total -ge $Skip -and $page.Count -lt $Take){
+                $page.Add([ordered]@{id=$entry.id;path=$entry.path;type=$entry.ext;bytes=$entry.bytes})
+            }
+            $total++
+        }
+        [ordered]@{format='be.art-list/1';total=$total;skip=$Skip;more=($Skip+$page.Count -lt $total);files=$page}|ConvertTo-Json -Compress -Depth 5
+        return
+    }
     $base=if(Get-BeInstalledBundle){Get-BeInstalledData}else{$root}
     $buildRoot=Get-ArtDirectory "$base/build"
     $cache=Get-ArtDirectory "$buildRoot/art-cache"
@@ -160,38 +180,64 @@ try{
         }
         Get-BeSha256File "$root/packages/wang-obj/src/lib.wang"
     ) -join ':')
+    $documentRecipe=Get-BeSha256Text (@($recipe;foreach($part in 'unreal','catalog','mesh','skin','scenes','batch'){
+        Get-BeSha256File "$PSScriptRoot/art-$part.ps1"
+    }) -join ':')
     $jobs=[Collections.Generic.SortedDictionary[string,object]]::new([StringComparer]::Ordinal)
     $unique=@{};$pending=[Collections.Generic.List[object]]::new()
-    $skipped=0;$hit=0;$bytes=0L
-    foreach($f in Get-ArtFiles $inputItem){
-        $rel=if($inputItem.PSIsContainer){[IO.Path]::GetRelativePath($inputItem.FullName,$f.FullName).Replace('\','/')}else{$f.Name}
-        if(Test-BeEditorPath $rel){$skipped++;continue}
-        $ext=$f.Extension.TrimStart('.').ToLowerInvariant()
-        if($ext -cnotin 'uasset','umap','png','jpg','jpeg','glb','tga','wav','fbx','obj'){$skipped++;continue}
-        $info=Assert-ArtPath $f.FullName
-        $bytes+=$info.Length
-        if($info.Length -lt 1 -or $info.Length -gt 128MB -or $bytes -gt 8GB -or $jobs.Count -ge 65536){throw "Art input exceeds limits: $f"}
-        if($rel.Length -gt 1024 -or $rel -match '[\x00-\x1f]'){throw 'Invalid art path'}
-        $id=if($inputItem.PSIsContainer){'u'+(Get-BeSha256Text $rel).Substring(0,32)}else{'main'}
-        $digest=Get-BeSha256File $f.FullName
-        $key=Get-BeSha256Text "$recipe/$ext/$digest"
+    $skipped=$catalogSource.skipped;$stats=@{hits=0;bytes=0L}
+    $products=Get-ArtDirectory "$dir/products"
+    $null=Get-ArtDirectory "$products/assets"
+    function Add-ArtJob($Entry){
+        $ext=$Entry.ext;$rel=$Entry.path;$id=$Entry.id
+        $info=Assert-ArtPath $Entry.full
+        $stats.bytes+=$info.Length
+        if($info.Length -lt 1 -or $info.Length -gt 128MB -or $stats.bytes -gt 8GB){throw "Art input exceeds limits: $rel"}
+        $digest=Get-BeSha256File $info.FullName
+        $native=$ext -in 'uasset','umap','tscn','tres','unity','prefab','mat'
+        $version=if($native){$documentRecipe}else{$recipe}
+        $key=Get-BeSha256Text "$version/$ext/$digest"
         if(!$unique.ContainsKey($key)){
             $record="$cache/$key.json"
             $result=Read-ArtResult $record $key
+            if($result -and $result.Contains('dependencies')){
+                foreach($link in $result.dependencies){
+                    $target=Get-ArtReference $result.kind.Split('/')[0] $link.ref $catalogSource
+                    if(($target -and $link.id -cne $target.id) -or (!$target -and $link.id)){$result=$null;break}
+                }
+            }
             $job=@{full=$info.FullName;rel=$rel;key=$key;record=$record;ext=$ext;digest=$digest;result=$result;size=$info.Length}
             $unique[$key]=$job
-            if($result){$hit++}else{$pending.Add($job)}
+            if($result){$stats.hits++}
+            else{
+                $product=$null
+                if($native){
+                    $raw=[IO.File]::ReadAllBytes($info.FullName)
+                    if([Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($raw)) -cne $digest){throw "Art changed: $rel"}
+                    $product=Convert-ArtDocument $Entry $catalogSource $raw
+                }
+                if($product){
+                    $row=$product.row;$row.id="f$($unique.Count)";$row.file="assets/$($row.id).$($product.ext)"
+                    $row.sha256=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($product.data))
+                    [IO.File]::WriteAllBytes("$products/$($row.file)",$product.data)
+                    Save-ArtResult $job $row $products
+                    $job.result=$row
+                }else{$pending.Add($job)}
+            }
         }
         $jobs.Add($rel,@{id=$id;job=$unique[$key];full=$info.FullName})
+        $r=$unique[$key].result
+        if($r -and $r.Contains('dependencies')){foreach($link in $r.dependencies){if($link.id){$link.id}}}
     }
+    Get-ArtPlan $catalogSource $Selection
     if(!$jobs.Count){throw 'No supported art inputs'}
     if($pending.Count){
-        $app=Invoke-BeBuildBin -Wang $wang -Root $root -Entry 'packages/asset-library/src/ArtImport.wang' -OutDir "$dir/bin" -RequireOwnership -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 180 -SlotWaitSeconds 30
+        $exe=New-ArtImporter $dir
         $i=0
         while($i -lt $pending.Count){
             $start=$i;$size=0L
             while($i -lt $pending.Count -and $i-$start -lt 32 -and $size+$pending[$i].size -le 128MB){$size+=$pending[$i].size;$i++}
-            Invoke-ArtBatch ($pending.GetRange($start,$i-$start)) $app.Exe.FullName "$dir/batch-$start"
+            Invoke-ArtBatch ($pending.GetRange($start,$i-$start)) $exe "$dir/batch-$start"
         }
     }
     $out=Get-ArtDirectory "$dir/out"
@@ -205,7 +251,7 @@ try{
         $id=$entry.id
         $row=[ordered]@{path=$pair.Key;id=$id;kind=$r.kind}
         if($pullClass){$row.path=$Source;$row.class=$pullClass}
-        foreach($property in 'class','object','sourceFormat','width','height','ue4','ue5','reason','rgbaSha256'){
+        foreach($property in 'class','object','sourceFormat','width','height','ue4','ue5','reason','rgbaSha256','dependencies','nodes','bones','tracks','expressions'){
             if($r.Contains($property)){$row[$property]=$r[$property]}
         }
         if((Get-BeSha256File $entry.full) -cne $j.digest){throw "Art changed during import: $($pair.Key)"}
@@ -216,7 +262,7 @@ try{
             if($Action -eq 'stage'){[IO.File]::Copy($entry.full,"$out/$($row.file)")}
             continue
         }
-        if($r.kind -in 'image/tga','unreal/png','unreal/wav'){$converted++}
+        if($r.kind -eq 'image/tga' -or $j.ext -in 'uasset','umap','prefab','unity','mat','tscn','tres'){$converted++}
         $row.sha256=$r.sha256
         $leaf="$($r.sha256.Substring(0,2))/$($r.sha256).$($r.ext)"
         if($Action -eq 'stage'){
@@ -231,7 +277,10 @@ try{
         $catalog.Add([ordered]@{id=$id;file=$leaf;sha256=$r.sha256})
     }
     $result=[ordered]@{ok=$true;accepted=$catalog.Count;converted=$converted;sources=$sources;skipped=$skipped;
-        requiresExport=$needs;processed=$pending.Count;cached=$hit;unique=$unique.Count}
+        requiresExport=$needs;processed=($unique.Count-$stats.hits);cached=$stats.hits;unique=$unique.Count}
+    $result.unresolved=@($(foreach($file in $files){
+        if($file.Contains('dependencies')){foreach($dep in $file.dependencies){if(!$dep.id){$dep.ref}}}
+    }) | Sort-Object -Unique)
     if($files.Count -le 64){$result.files=$files}
     if($Action -ne 'inspect'){
         [IO.File]::WriteAllText("$out/report.json",(ConvertTo-Json -InputObject $files -Compress -Depth 5))
@@ -247,7 +296,7 @@ try{
         }else{
             if(!$catalog.Count){throw 'No portable assets. Export via Unreal Editor or use be art pull for a loaded mesh or level.'}
             if($needs){throw "Unresolved UE assets ($needs). Use be art stage to review the supported subset before replacing a library."}
-            $result.library=& "$PSScriptRoot/asset-library.ps1" -Action import -Package $out -Group art -Project $Destination -ArtObjectRoot $store | ConvertFrom-Json -AsHashtable
+            $result.library=& "$PSScriptRoot/asset-library.ps1" -Action import -Package $out -Group art -Project $Destination -ArtObjectRoot $store -MergeArt:([bool]$Selection.Count) | ConvertFrom-Json -AsHashtable
         }
     }
     $result|ConvertTo-Json -Compress -Depth 8

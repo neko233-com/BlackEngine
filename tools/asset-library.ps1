@@ -7,6 +7,7 @@ param(
     [string]$Project,
     [string]$ExpectedIndexSha256,
     [string]$ArtObjectRoot,
+    [switch]$MergeArt,
     [switch]$RequireGuid
 )
 $ErrorActionPreference='Stop'
@@ -201,6 +202,23 @@ try {
     if([IO.Path]::Exists($index)){
         $old=Read-LibraryText $index 16MB
         if(!$old.StartsWith($prefix,[StringComparison]::Ordinal)){throw "Refusing to replace unrelated index: $index"}
+        if($MergeArt){
+            if($Group -cne 'art'){throw 'Incremental selection requires an art group'}
+            $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+            foreach($line in ($old.Split("`n")|Select-Object -Skip 1)){
+                if(!$line){continue}
+                $fields=$line.Split("`t")
+                if($fields.Count -ne 2 -or !$seen.Add($fields[0]) -or $fields[1] -cnotmatch '\A[0-9a-f]{64}\.[a-z0-9]{3,5}\z'){throw 'Invalid existing art index'}
+                Assert-LibraryId $fields[0]
+                if(!$entries.ContainsKey($fields[0])){
+                    $file=Get-LibraryFile $store "$($fields[1].Substring(0,2))/$($fields[1])"
+                    if((Get-LibraryHash $file) -cne $fields[1].Substring(0,64)){throw 'Corrupt retained art object'}
+                    $entries.Add($fields[0],$fields[1])
+                }
+            }
+            if($entries.Count -gt 65536){throw 'Too many objects in merged group'}
+            $result.entries=$entries.Count
+        }
     }
     $data=[Text.StringBuilder]::new()
     [void]$data.Append("$prefix$version`n")

@@ -1860,6 +1860,10 @@ pub fn LastError(s: Store) -> string
 
 ## 2026-12-22 可移植美术资源
 
+`be art list PATH [--filter TEXT --skip N --take N]` 返回 `be.art-list/1`。inspect、stage、import 可重复指定 `--select PATH_OR_ID`。选中条目及可解析的依赖以 WAL1 的 art 组为单位合并，无选择时仍替换整组。Unity 目录内存在 Unity GUID 时优先沿用。 `be art scene PROJECT NAME ID assets/NAME.scene` 和 `be art animate PROJECT NAME SKIN_ID CLIP_ID assets/NAME.glb` 只创建新文件。
+
+资源库的 `Art(group,id) -> json` 按摘要读取 `be.art/1`，`Dependency(group,doc,reference) -> string` 只返回已入库的 ID，未匹配时返回空串。 `Pose() -> LocalPose` 与 `LocalPose.Sample(track,phase) -> bool` 在 0 到 1 的进度范围内对源空间的位置、缩放和最短弧四元数插值。
+
 [美术导入](portable-art.md) 的 `be art inspect PATH`、`stage PATH NAME NEW_DIRECTORY`、`import PATH NAME PROJECT` 和 `pull /Game/Path.Object NAME PROJECT [PORT]` 返回 JSON。accepted 为可入库文件数，converted 包含 TGA 转换和 Unreal 原生提取，sources 为仅保留的源文件数，skipped 为未复制数。stage 输出 report.json 和可选的 wang.assets/1 包。import 复用 WAL1 的 art 组，单文件 ID 为 main，Unity ID 为 u 加原始 32 位十六进制 GUID 小写形式，目录内 ID 为 u 加相对路径 SHA-256 的前 32 个小写十六进制字符。失败返回非零，不替换已有索引。
 
 `UnrealPackage.Read(raw:bytes) -> Asset` 解析单个 UE 编辑器包。返回类型、对象名、版本、错误、可提取的扩展名和数据。目录导入结果包含 `requiresExport`、`processed`、`cached` 和 `unique`。只有显式 pull 连接本机 Unreal Editor。`asset-library.ps1 -ArtObjectRoot` 仅接受 art 组和按摘要组织的对象。

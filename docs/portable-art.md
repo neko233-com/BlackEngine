@@ -1,6 +1,43 @@
 # 导入 Unreal、Unity 和 Godot 美术资源
 
-在 BlackEngine 仓根执行。先用 `inspect` 查看分类。想保留源文件或逐项审查时，使用 `stage` 生成新目录，再从该目录导入已核验的组。命令不会安装 Unity、UE 或运行包内代码。
+从仓库或 Full 发行包根目录运行以下命令。离线导入无需安装 Unity、Unreal Editor 或 Godot。仅解析本地数据，不运行项目脚本。使用 `stage` 暂存到新目录，审阅后再导入。
+
+## 挑选资源并生成 Demo
+
+```powershell
+$src = './Island/Island.uproject'
+$game = './MyGame'
+$page = ./tools/be.ps1 art list $src --filter .umap --skip 0 --take 32 | ConvertFrom-Json
+$page.files | Format-Table id,path,bytes
+$id = $page.files[0].id
+./tools/be.ps1 art inspect $src --select $id
+./tools/be.ps1 art import $src island $game --select $id --select Props/Chair.uasset
+./tools/be.ps1 art scene $game island $id assets/Island.scene
+./tools/be.ps1 art import ./Characters characters $game --select Body.uasset --select Idle.uasset
+```
+
+`list` 只列清单，可按路径子串过滤，默认返回 64 项。按返回的完整路径或 ID 选择，大小写必须匹配。选择模式合并到原库，已有的其他条目继续有效。Unity 包需要先解开压缩流并校验所有成员，只有选择的资源和支持的依赖才会转换入库。重复内容共用对象。查看 `files[].dependencies`、`unresolved` 和 `requiresExport`，检查缺失的资源。仅有源文件的 FBX、OBJ 需要单独转换。
+
+用 `be art animate PROJECT NAME SKIN_ID CLIP_ID assets/Idle.glb` 按骨名绑定已入库的 Unreal 骨骼网格与动画。命令返回匹配轨道数和未匹配的骨名。用 `be asset gltf PROJECT assets/Idle.glb --skinned` 读取蒙皮及采样动画。场景和动画输出路径必须是工程 assets 根目录中的新文件。生成场景时保留父子层级，把源坐标转换为 BE 坐标，并为缺失模型列出警告；不覆盖启动场景。
+
+Wang 代码通过资源库读取已经校验摘要的对象。动画时间参数是 0 到 1 的归一化进度，返回源坐标系的局部位置、四元数和缩放。
+
+```wang
+import lib;
+@Version("1")
+fn Sample(clipId:string){
+    let group=lib.Create();
+    Assert(lib.Load(group,".","characters","art"));
+    let clip=lib.Art(group,clipId);
+    let track=Json.Get(Json.Get(clip,"tracks"),"[0]");
+    let pose=lib.Pose();
+    Assert(pose.Sample(track,0.5));
+}
+```
+
+## Unity 和 Godot
+
+Unity 支持 [文本序列化](https://docs.unity3d.com/ru/current/Manual/FormatDescription.html) 的 `.prefab`、`.unity` 和 `.mat`。从 GameObject 与 Transform 还原父子关系、名称和局部变换，按 `.meta` 或包内 GUID 解析网格、材质与嵌套 Prefab。Godot 支持 [TSCN 文本格式](https://docs.godotengine.org/en/latest/engine_details/file_formats/tscn.html) 的 `.tscn` 与 `.tres`，解析节点、外部资源、子资源、嵌套场景和常用变换。生成 BE 场景时支持基础几何、GLB 和常见纯色材质。二进制场景、脚本行为、Prefab 覆盖规则、复杂着色器和完整 UI 布局不做等价还原。
 
 ```powershell
 $file = Read-Host '本机 .unitypackage 的完整路径'
@@ -24,7 +61,7 @@ pwsh -NoProfile -File ./tools/be.ps1 art import ./Island/Content/Props/T_Stone.u
 pwsh -NoProfile -File ./tools/be.ps1 art import ./Garden/project.godot garden ./MyGame
 ```
 
-同一库名的导入会更新整个 `art` 组。目录内的 ID 由相对路径生成，内容变化保留 ID，移动或改名会改变 ID。单文件 ID 为 `main`。通过 `files[].file` 或 `Library.Path` 获取导入后的实际路径。工程原有场景、资产图和侧车保持原样。要给新增文件补 GUID，执行 `be asset ensure PROJECT`。
+不带 `--select` 的导入会更新同名库的整个 `art` 组。目录内的 ID 优先使用 Unity GUID，其他文件按相对路径生成。独立美术文件的 ID 通常为 `main`，按返回的 `files[].id` 使用。通过 `files[].file` 或 `Library.Path` 获取实际路径。导入保留原有场景、资产图和侧车。用 `be asset ensure PROJECT` 补齐新增对象的 GUID。
 
 目录和原生包每文件上限 128 MiB，一次最多 65536 个候选、8 GiB。按扩展名、文件摘要和工具版本复用本机 `build/art-cache`。同一内容仅处理一次，重复导入仍校验原文件和已存对象。`processed`、`cached` 分别是新处理和复用的不同输入数。`library.copied` 是本次复制的对象数，`library.changed` 表示索引是否改变。检查和暂存也会填充本机缓存。
 
@@ -35,9 +72,13 @@ pwsh -NoProfile -File ./tools/be.ps1 art import ./Garden/project.godot garden ./
 | UE4、UE5 带版本信息的编辑器包 | 检查包头、名称表、类引用和顶层导出。报告 `class`、`object`、`ue4`、`ue5`，后两项是序列化版本号 |
 | Texture2D | 提取单层、单 mip 的 G8 或 BGRA8 源像素，生成 RGBA8 PNG。也接受尺寸一致、通过校验的内嵌 RGB8 或 RGBA8 PNG。跳过编辑器缩略图 |
 | SoundWave | 支持 UE5 可直接读取的内嵌 PCM16 WAV |
-| StaticMesh、SkeletalMesh、Material、World 等 | 检查类型，按下文经 Unreal Editor 导出。关卡只交换 glTF 可表达的美术内容 |
+| StaticMesh | 支持 UE4 RawMesh 和稠密三角形 MeshDescription 的源数据，生成包含位置及可用法线、UV 的 GLB |
+| Skeleton、SkeletalMesh | 提取参考骨架。支持部分 UE4 单分段可编辑 LOD、16 位索引和每顶点至多四个权重，生成带逆绑定矩阵的蒙皮 GLB |
+| AnimSequence | 读取原始轨道或可解析的 AnimDataModel，保留骨名、时长及局部变换采样 |
+| Material、MaterialInstanceConstant | 提取标量、颜色、纹理引用、父材质和可读表达式连接，供代码检查和复用。不编译 UE 着色器 |
+| World | 从关卡中的静态网格、骨骼网格等组件提取归属、引用和局部变换，保留厘米单位直至生成 BE 场景 |
 
-原生读取覆盖 UE4 的文件末尾原始或分块 zlib 数据，以及 UE5 文件内有明确偏移的未压缩 FCompressedBuffer。不同 UE 版本的标签和数据布局可能不同。外置、虚拟化、Oodle 压缩、已烘焙游戏包、蓝图逻辑和原生着色器不在转换范围内。Godot 的 `.tscn`、`.tres`、`.pck` 和 Unity 的脚本、场景也不会被翻译。
+原生读取覆盖部分 UE4 文件末尾原始或分块 zlib 数据，以及 UE5 文件内可识别的未压缩 FCompressedBuffer。兼容性由序列化布局决定。外置、虚拟化、Oodle 压缩、已烘焙游戏包、蓝图逻辑、Godot PCK 和原生着色器不在转换范围内。
 
 出现 `requiresExport` 时，直接导入会停止，保留已有索引。用以下命令审阅可用部分。损坏的表、非法偏移或校验失败会报错。
 
@@ -49,7 +90,7 @@ pwsh -NoProfile -File ./tools/be.ps1 library import ./island-review art ./MyGame
 
 包表布局参考 [FPackageFileSummary](https://github.com/FabianFG/CUE4Parse/blob/master/CUE4Parse/UE4/Objects/UObject/FPackageFileSummary.cs) 和 [ObjectResource](https://github.com/FabianFG/CUE4Parse/blob/master/CUE4Parse/UE4/Objects/UObject/ObjectResource.cs)。图像源格式和外层压缩须分别判断。[Epic FTextureSource](https://dev.epicgames.com/documentation/unreal-engine/API/Runtime/Engine/FTextureSource/GetSourceCompression)
 
-## 从 Unreal Editor 导出
+## 可选的 Unreal Editor 联机导出
 
 已在本机可信的 Unreal Editor 项目里启用 Remote Control API 和 glTF Exporter，并启动本机 HTTP 服务时，可按已加载的对象完整路径拉取。只连接 `127.0.0.1`，端口默认 30010。先用描述接口核对对象名和类型，再请求导出到临时 GLB，校验通过才更新库。保持服务仅供本机使用。接口依据 [Epic Remote Control HTTP](https://dev.epicgames.com/documentation/unreal-engine/remote-control-api-http-reference-for-unreal-engine) 和 [ExportToGLTF](https://dev.epicgames.com/documentation/unreal-engine/API/Plugins/GLTFExporter/Exporters/UGLTFExporter/ExportToGLTF/2?application_version=5.5)。
 
@@ -82,7 +123,7 @@ pwsh -NoProfile -File ./tools/be.ps1 art import ./assets/models/orbit.glb orbit_
 
 ## 边界与复验
 
-执行 `pwsh -NoProfile -File ./tools/test-unreal-art.ps1` 验证批量入库、增量处理、拒绝坏包、模拟本机 UE 接口和 GLB 读回。执行 `pwsh -NoProfile -File ./tools/test-asset-library.ps1` 复验 Wang 解释器及原生后端。测试使用合成包和仓库已有的模型，未包含第三方素材。
+执行 `pwsh -NoProfile -File ./tools/test-art-scenes.ps1` 验证 Unity 包选择、场景层级和 Godot 嵌套实例。执行 `pwsh -NoProfile -File ./tools/test-unreal-art.ps1` 验证批量入库、增量处理、拒绝坏包、模拟本机 UE 接口和 GLB 读回。执行 `pwsh -NoProfile -File ./tools/test-asset-library.ps1` 复验 Wang 解释器及原生后端。测试使用合成包和仓库已有的模型，未包含第三方素材。
 
 输入为 1 字节至 128 MiB 的本地普通文件。Unity 包要求单成员 gzip 和受支持的 tar 布局，解压上限 256 MiB、65536 个 GUID。校验 CRC、tar 头、成员边界、Assets 路径与重复项，拒绝链接、穿越、坏包和格式校验失败的已知资产。检查容器结构不能保证完整解码或渲染。损坏输入不会替换已发布的项目索引。
 

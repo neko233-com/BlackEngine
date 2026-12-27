@@ -31,7 +31,7 @@
 #   be android plan|status|ensure | embed plan|status|build    local native Android toolchain
 #   be libraries   resolve official Wang libraries from current compiler install
 #   be library list PACKAGE | verify PACKAGE GROUP | import PACKAGE GROUP PROJECT | export PACKAGE NEW_DIRECTORY [RESOURCE ...]
-#   be art inspect PATH | stage PATH NAME NEW_DIRECTORY | import PATH NAME PROJECT | pull /Game/Path.Object NAME PROJECT [PORT]
+#   be art list PATH [--filter TEXT --skip N --take N] | inspect PATH | stage PATH NAME NEW_DIRECTORY | import PATH NAME PROJECT [--select PATH_OR_ID ...] | scene PROJECT NAME ID OUTPUT | animate PROJECT NAME SKIN_ID CLIP_ID OUTPUT | pull /Game/Path.Object NAME PROJECT [PORT]
 #   be asset cook PROJECT PLATFORM [GROUP] | texture PROJECT ASSET PLATFORM CODEC | ensure PROJECT | verify PROJECT | resolve PROJECT ID | refs PROJECT [ID] | pin PROJECT [ID] | rename PROJECT ASSET NAME | move PROJECT ASSET PATH [--preview | --apply --expect SHA256] | aseprite PROJECT ASSET [FRAME] | gltf PROJECT ASSET [--skinned] | mmd PROJECT ASSET [--motion assets/clip.vmd] [--textures]
 #   be shots    render reference frames into build\shots
 #   be serve -Project DIR | -Root DIR [-Mode feed|cdn|auto|static] [-Port 6570] | -Mount [mode:]PREFIX=DIR ...   local hot-update/CDN server
@@ -327,11 +327,33 @@ switch ($Command.ToLower()) {
         }else{throw 'Usage: be audit check PROJECT REGION/VENDOR | stage PROJECT REGION/VENDOR NEW_DIRECTORY'}
     }
     "art" {
-        $usage='Usage: be art inspect PATH | stage PATH NAME NEW_DIRECTORY | import PATH NAME PROJECT | pull /Game/Path.Object NAME PROJECT [PORT]'
-        if(!$Rest.Count -or $Rest[0] -cnotin 'inspect','stage','import','pull'){throw $usage}
+        $usage='Usage: be art list PATH [--filter TEXT --take N --skip N] | inspect PATH | stage PATH NAME NEW_DIRECTORY | import PATH NAME PROJECT [--select PATH_OR_ID ...] | scene PROJECT NAME ID OUTPUT | animate PROJECT NAME SKIN_ID CLIP_ID OUTPUT | pull /Game/Path.Object NAME PROJECT [PORT]'
+        if(!$Rest.Count -or $Rest[0] -cnotin 'list','inspect','stage','import','pull','scene','animate'){throw $usage}
         $action=$Rest[0]
+        if($action -ceq 'animate'){
+            if($Rest.Count -ne 6){throw 'Usage: be art animate PROJECT NAME SKIN_ID CLIP_ID assets/NEW.glb'}
+            & "$root/tools/art-instance.ps1" -Project $Rest[1] -Name $Rest[2] -Id $Rest[3] -Clip $Rest[4] -OutFile $Rest[5]
+            return
+        }
+        if($action -ceq 'scene'){
+            if($Rest.Count -ne 5){throw $usage}
+            & "$root/tools/art-instance.ps1" -Project $Rest[1] -Name $Rest[2] -Id $Rest[3] -OutFile $Rest[4]
+            return
+        }
+        $extra=@{};$selection=[Collections.Generic.List[string]]::new()
+        $start=if($action -cin 'inspect','list'){2}else{4}
+        if($action -ne 'pull' -and $Rest.Count -gt $start){
+            for($i=$start;$i -lt $Rest.Count;$i+=2){
+                if($i+1 -ge $Rest.Count){throw $usage}
+                $key=$Rest[$i];$value=$Rest[$i+1]
+                if($key -ceq '--select' -and $action -cne 'list'){$selection.Add($value)}
+                elseif($action -ceq 'list' -and $key -cin '--filter','--skip','--take'){$extra[$key.Substring(2)]=$value}
+                else{throw $usage}
+            }
+            $Rest=$Rest[0..($start-1)]
+        }
         $name='preview'
-        if($action -ceq 'inspect'){
+        if($action -cin 'inspect','list'){
             if($Rest.Count -ne 2){throw $usage}
         }else{
             if($Rest.Count -ne 4 -and !($action -ceq 'pull' -and $Rest.Count -eq 5)){throw $usage}
@@ -342,13 +364,14 @@ switch ($Command.ToLower()) {
                 throw 'Stage requires a new directory under an existing parent'
             }
         }
-        if($action -ceq 'pull' -or [IO.Directory]::Exists([IO.Path]::GetFullPath($Rest[1],$PWD.Path)) -or
-           [IO.Path]::GetExtension($Rest[1]) -in '.uasset','.umap','.uproject' -or
+        if($action -cin 'pull','list' -or $selection.Count -or [IO.Directory]::Exists([IO.Path]::GetFullPath($Rest[1],$PWD.Path)) -or
+           [IO.Path]::GetExtension($Rest[1]) -in '.uasset','.umap','.uproject','.unitypackage','.prefab','.unity','.mat','.tscn','.tres' -or
            [IO.Path]::GetFileName($Rest[1]) -ieq 'project.godot'){
             $options=@{Action=$action;Source=$Rest[1];Name=$name}
-            if($action -cne 'inspect'){$options.Destination=$dest}
+            if($action -cnotin 'inspect','list'){$options.Destination=$dest}
+            if($selection.Count){$options.Selection=$selection.ToArray()}
             if($Rest.Count -eq 5){$options.Port=$Rest[4]}
-            & "$root/tools/art-batch.ps1" @options
+            & "$root/tools/art-batch.ps1" @options @extra
             return
         }
         $item=Get-Item -LiteralPath $Rest[1] -Force

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.7
+
+- Browse local art with `be art list` and import individual paths or stable IDs with repeated `--select` arguments. Selections follow supported dependencies and preserve other entries in the same library.
+- Read supported Unreal editor packages offline. Import static meshes, single-section skeletal meshes, reference skeletons, editable animation tracks, material parameters and level components. Bind matching animation tracks to skinned GLB models with `be art animate`.
+- Import text Unity Prefabs and Godot scenes, including nested resources. Generate new BlackEngine scenes with `be art scene` and load verified documents from Wang. These tools run without the source editors. Cooked and virtualized payloads, proprietary compression, custom scripts and arbitrary shader graphs remain outside this import path.
+
 ## 0.4.6
 
 - Edit Markdown, HTML, CSS, JavaScript and TypeScript in code with syntax highlighting and language-specific editing. Opening a document never runs its scripts.
