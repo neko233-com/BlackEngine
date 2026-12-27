@@ -36,7 +36,7 @@ Live 每次会话使用独立的临时密钥、发布目录和缓存。错误草
 先部署不可变块和 `.becat` 目录，最后原子替换 `bundle.txt`。回滚也要用更高版本重新签发。包名由项目指定，签名使用 `BEP1:<applicationId>:` 域，Android 开发包以最终 `.dev` 包名为准。私钥不放入工程、命令行或客户端。旧读者拒绝 BPK4；升级前分开发布目录。不要向精简版混发启用粒子的版本，否则同代倍率、贴图等也不能采用。
 
 - **Windows**：用随包的 `update-bundle.ps1`，安装版绑定项目和构建能力。仓库工具在隔离缓存验证时须显式传 `-ApplicationId`，2D 加 `-Sprites`，仅目标二进制确实含粒子时加 `-Particles`。该开关声明能力，不会注入代码。发布工具和运行时是不同进程：磁盘接受成功不等于 GPU 已切换；可用 `-Offline` 从已接受的签名记录和分块重建。
-- **Android / Web / iOS 导出**：使用 `tools/player.ps1 <android|web|ios> -Project <目录> -Bundle -UpdateUrl <HTTPS根地址> -PublicKey <SPKI文件>`。没有配置更新源的普通构建不主动下载。安卓开发测试使用隔离文件源；Web 由 Worker 验证和写入 IndexedDB，渲染线程再确认。若设备在两阶段之间丢失，缓存可能已写入，但不得报告当前帧已切换；刷新页面后重新验签并恢复。iOS 的 Metal 运行结果待 Apple 设备验证。
+- **Android / Web / iOS 导出**：使用 `tools/player.ps1 <android|web|ios> -Project <目录> -Bundle -UpdateUrl <HTTPS根地址> -PublicKey <SPKI文件>`。没有配置更新源的普通构建不主动下载。安卓开发测试使用隔离文件源；Web 在同一事件循环中异步验证并提交 IndexedDB，然后由渲染器确认。若设备在两阶段之间丢失，缓存可能已写入，但不得报告当前帧已切换；刷新页面后重新验签并恢复。iOS 的 Metal 运行结果待 Apple 设备验证。
 
 独立 BE1/2/3/5 通道不能改变粒子参数。`-AssetGroup` 仅固定组，不固定速度或粒子。只改参数时，内容未变的块通过重新校验可以复用；不保证没有网络请求或 GPU 资源重新上传。冷启动恢复设置，不恢复上一局的时钟、分数或粒子对象。
 

@@ -1,5 +1,5 @@
 // Same browser context, origin, deployment path, update URL and signing key.
-// Swap only which build the server mounts. Even the worker URL stays constant.
+// Swap only which build the server mounts. The page URL stays constant.
 import assert from "node:assert/strict";
 import {createHash} from "node:crypto";
 import {createRequire} from "node:module";
@@ -130,8 +130,8 @@ await ctx.addInitScript(()=>{
   const write=GPUQueue.prototype.writeTexture;
   globalThis.draws=0;
   globalThis.workers=[];
-  globalThis.Worker=class extends Worker {
-    constructor(url,opts) { super(url,opts); workers.push(opts?.name); }
+  globalThis.Worker=class {
+    constructor(url) { workers.push(String(url)); throw Error("Unexpected Web Worker"); }
   };
   GPURenderPassEncoder.prototype.draw=function(vertices,instances,...args){
     globalThis.lastDraw=[vertices,instances??1];
@@ -161,7 +161,7 @@ async function check(page,mount,name,n,label) {
     const d=document.querySelector("canvas").dataset;
     return [d.version,d.sceneVersion,d.textureVersion,d.audioVersion].every(v=>v===String(n));
   },n,{timeout:15000});
-  // Also run the shipping independent updater and its off-thread channels
+  // Also run the shipping independent updater on the same event loop
   // without applying these standalone assets to the multi-layer 3D renderer.
   await page.evaluate(async ({url,spki})=>{
     const {watchUpdates,updateConfig}=await import("./updates.mjs");
@@ -178,7 +178,7 @@ async function check(page,mount,name,n,label) {
       draws,lastDraw,workers,streams,texture:Array.from(new Uint8Array(hash),b=>b.toString(16).padStart(2,"0")).join("")};
   });
   assert.equal(snapshot.fallback,false);
-  assert.deepEqual(snapshot.workers,[id(game),id(game)]);
+  assert.deepEqual(snapshot.workers,[]);
   assert(snapshot.draws>0);
   if (game==="garden") assert(snapshot.lastDraw[0]===6 && snapshot.lastDraw[1]>50);
   else assert.deepEqual(snapshot.lastDraw,[21678*3,1]);

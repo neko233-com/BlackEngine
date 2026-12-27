@@ -1,37 +1,25 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import {watchUpdates} from "./updates.mjs";
+import {bundleActivation} from "./scene-updates.mjs";
 
-// Mirror the BE4 worker's prepare -> IDB -> activate handshake. Keep both
-// the boolean ACKs and the actual decisions seen by every staged resource.
-function session(t,project=true) {
-  let worker,alive=true,closed=0;
-  class Worker extends EventTarget {
-    constructor() { super();worker=this; }
-    postMessage() {}
-    terminate() { this.terminated=true; }
-  }
-  for (const [name,value] of Object.entries({Worker,document:{hidden:false},setInterval(){}})) {
-    const old=Object.getOwnPropertyDescriptor(globalThis,name);
-    Object.defineProperty(globalThis,name,{configurable:true,value});
-    t.after(()=>old ? Object.defineProperty(globalThis,name,old) : delete globalThis[name]);
-  }
-  t.mock.method(console,"warn",()=>{});
-  t.mock.method(console,"error",()=>{});
-  const events=[],acks=[];
+function session(project=true) {
+  let alive=true, ready=0;
+  const events=[];
   const prepare=id=>()=>ok=>events.push([id,ok]);
-  const config=project?{bundle:true,applicationId:"example.test.demo"}:{bundle:true};
-  const ready=watchUpdates(config,()=>events.push(["color",true]),prepare("scene"),prepare("texture"),
-                           prepare("audio"),project?prepare("settings"):undefined,()=>alive);
-  const port={postMessage:value=>acks.push(value),close:()=>closed++};
+  const host={
+    applyColor:()=>events.push(["color",true]),
+    prepareScene:prepare("scene"), prepareTexture:prepare("texture"),
+    prepareAudio:prepare("audio"), prepareSettings:project?prepare("settings"):undefined,
+    canActivate:()=>alive,
+  };
+  const stage=bundleActivation(project?{applicationId:"example.test.demo"}:{},host,()=>{ready++;});
   return {
-    ready,worker,events,acks,
-    get closed() { return closed; },
+    host,events,
+    get ready() { return ready; },
     lose() { alive=false; },
-    stage(reuse) {
-      return worker.onmessage({data:{kind:"BE4",version:2,values:{reuse},cold:true},ports:[port]});
+    stage(reuse=false,quality) {
+      return stage(2,{reuse,quality,texture:{pixels:new Uint8Array(4)}},undefined,true);
     },
-    publish() { port.onmessage({data:true}); },
   };
 }
 
@@ -40,36 +28,41 @@ for (const [name,project,reuse,resources] of [
   ["full",true,false,["settings","scene","texture","audio"]],
   ["scene only",false,false,["scene","texture","audio"]],
 ]) {
-  test("device lost after prepare ACK: "+name,async t=>{
-    const s=session(t,project);
-    await s.stage(reuse);
+  test("device lost after preparation: "+name,async ()=>{
+    const s=session(project);
+    const publish=await s.stage(reuse);
+    assert.equal(s.ready,0);
+    assert.deepEqual(s.events,[]);
     s.lose();
-    s.publish();
-    await s.ready;
-    assert.deepEqual(s.acks,[true,false]);
+    assert.throws(()=>publish(true),/cached but not activated/);
     assert.deepEqual(s.events,resources.map(id=>[id,false]));
-    assert.equal(s.closed,1);
+    assert.equal(s.ready,1);
   });
 }
-test("device lost during upload rejects before cache publication",async t=>{
-  const s=session(t);
+test("device lost during upload rejects before cache publication",async ()=>{
+  const s=session();
   const upload=s.stage(false);
   s.lose();
-  await upload;
-  assert.deepEqual(s.acks,[false]);
+  await assert.rejects(upload,/renderer unavailable/);
   assert.deepEqual(s.events,[["settings",false],["scene",false],["texture",false],["audio",false]]);
-  // The worker reports no usable cold cache after prepare rejection.
-  await s.worker.onmessage({data:{noCache:true},ports:[]});
-  await s.ready;
+  assert.equal(s.ready,0);
 });
-test("worker failure with unknown cache status discards staging exactly once",async t=>{
-  const s=session(t);
-  await s.stage(false);
-  s.worker.dispatchEvent(new Event("error"));
-  s.worker.dispatchEvent(new Event("messageerror"));
-  await s.ready;
-  assert(s.worker.terminated);
-  assert.equal(s.closed,1);
-  assert.deepEqual(s.acks,[true]);
+test("aborted commit discards staging exactly once",async ()=>{
+  const s=session();
+  const publish=await s.stage();
+  publish(false);
+  assert.throws(()=>publish(true),/already delivered/);
+  assert.equal(s.ready,1);
   assert.deepEqual(s.events,[["settings",false],["scene",false],["texture",false],["audio",false]]);
+});
+test("quality joins a single synchronous activation after commit",async ()=>{
+  const s=session();
+  s.host.prepareQuality=(version,speed,particles,reuse,quality)=>{
+    assert.equal(quality.tier,3);
+    return accepted=>s.events.push(["quality",accepted]);
+  };
+  const publish=await s.stage(false,{tier:3});
+  assert.deepEqual(s.events,[]);
+  publish(true);
+  assert.deepEqual(s.events,["settings","scene","texture","audio","quality","color"].map(key=>[key,true]));
 });

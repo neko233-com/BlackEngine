@@ -158,15 +158,15 @@ $checked=& $resolve -Project $dir
 if ($checked.applicationId -cne $app.applicationId -or $checked.version -cne $new.version -or $checked.build -ne 9999) { throw 'Upper bound' }
 . "$PSScriptRoot/wang.ps1"
 $iosExport = 'passed'
-$embedLib = $env:BE_WANG_EMBED_LIB
-if (!$embedLib) {
-    $candidate = Join-Path (Split-Path (Split-Path (Get-Wang))) 'aarch64-apple-ios-sim/release/libwang_embed.a'
-    if (Test-Path -LiteralPath $candidate -PathType Leaf) { $embedLib = $candidate }
-}
-if ($embedLib -and (Test-Path -LiteralPath $embedLib -PathType Leaf)) {
+$release = $env:BE_APPLE_EMBED_RELEASE
+if (!$release) { $release = "$root/../wang/target/be-embed-release-1.0.0" }
+if ($env:BE_WANG_EMBED_LIB -or $env:BE_APPLE_EMBED_RELEASE -or (Test-Path -LiteralPath "$release/be-embed-release.json")) {
     $null=& "$PSScriptRoot/player.ps1" ios -Project $dir -OutDir "$out/export" -Portrait
     $zip=[IO.Compression.ZipFile]::OpenRead("$out/export/BlackEngine-iOS.zip")
     try {
+        foreach ($entry in "resolve-embed.ps1", "Embed/receipt.json", "Embed/iphoneos/libwang_embed.a", "Embed/iphonesimulator/libwang_embed.a") {
+            if (!$zip.GetEntry($entry)) { throw "Missing platform payload $entry" }
+        }
         $reader=[IO.StreamReader]::new($zip.GetEntry('project.yml').Open())
         try { $spec=$reader.ReadToEnd() } finally { $reader.Dispose() }
         if (!$spec.Contains('PRODUCT_BUNDLE_IDENTIFIER: "org.example.moongarden"') -or

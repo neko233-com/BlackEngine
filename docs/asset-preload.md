@@ -27,8 +27,17 @@
 
 ## Web
 
-导出器生成 Wang 调度程序并记录摘要。浏览器复用已有运行时，纯烘焙场景带一份运行时。宿主验证程序摘要后创建调度器。每批请求提供 run(signal)、整数 priority 和布尔 speculative。启动资源、光照着色器和虚拟几何体按批次调度。单个调度器同一时间处理一批，按请求的原始索引返回结果，每个任务间让出事件循环。取消信号由异步读取函数处理。任务失败或取消后可发起下一批。资源缓存继续使用原有路径去重、内容校验与 LRU。单线程并不要求平台禁用 Worker，也不意味着网络请求本身必须阻塞。
+导出器生成 Wang 调度程序并记录摘要。浏览器复用已有运行时，纯烘焙场景带一份运行时。宿主验证程序摘要后创建调度器。每批请求提供 run(signal)、整数 priority 和布尔 speculative。启动资源、光照着色器和虚拟几何体按批次调度。单个调度器同一时间处理一批，按请求的原始索引返回结果，每个任务间让出事件循环。取消信号由异步读取函数处理。任务失败或取消后可发起下一批。资源缓存继续使用原有路径去重、内容校验与 LRU。可选签名更新沿用事件循环，保留校验和激活边界。
 
 ## 无窗口复验
 
-运行 `wang check tests/Preload.test.wang --ownership` 和 `wang test tests/Preload.test.wang -j 1`，后者再加 `--native`。对 AssetManager、AssetPump、FilePreloader 采用相同步骤。Web 运行 `pwsh -NoProfile -File tools/test-web-game-abi.ps1`。对已导出的独立目录将 BE_PRELOAD_STAGE 指向该目录后运行 `node --test web/asset_cache.test.mjs`。
+运行 `wang check tests/Preload.test.wang --ownership` 和 `wang test tests/Preload.test.wang -j 1`，后者再加 `--native`。对 AssetManager、AssetPump、FilePreloader、FilePool 采用相同步骤。Web 运行 `pwsh -NoProfile -File tools/test-web-game-abi.ps1`。对已导出的独立目录将 BE_PRELOAD_STAGE 指向该目录后运行 `node --test web/asset_cache.test.mjs`。
+
+### 原生小文件读取池
+
+`src/assets/FilePool.wang` 使用 Wang VM 或 native AOT 的常驻工作线程池。通过 `wang func` 提交一次性读取任务，复用固定数量的结果通道。只有宿主线程持有 `AssetPump`、资产句柄和 GPU 数据。工作任务接收不可变路径和大小限制，发送结果及 `Thread.Id()` 回执后退出，空闲时不占用后台线程。线程数由运行时管理，槽位不绑定指定 OS 线程。
+
+- `New(workers, capacity, maxBytes) -> Pool` 约束为 `0 < workers <= capacity`、`0 < maxBytes <= 1048576`。workers 限制同时在途的读取数，capacity 含排队和在途。仅处理可信且不改写的普通文件。共用 `FilePreloader.ReadHex(path, limit)`，它是工作任务内同步调用的函数。先查文件类型和大小，再通过 `Sys.FsReadBytes` 读取。失败返回 `"!"`，空文件为 `""`。VM 任务通道不能共享可变 bytes，传输时 hex 字符串约占原文件的两倍字节。大型纹理和网格应使用宿主原生读取与上传路径。
+- `Request(p, path, priority, speculative)` 返回 Manager 请求 id。待处理路径合并，缓存命中立即获取既有句柄，满载返回状态 failed 的请求，关闭后返回 -1。通过 `p.loader.assets` 查请求状态、句柄和事件。取消使用 `AssetPump.Cancel(p.loader, id)`。
+- 宿主每轮调用 `Begin(p, budget)`，返回本次发起数。`Active(p)` 返回已发起但尚未消费回执的数量。`Poll(p)` 不等待，最多取一个完成的请求 id，没有结果时返回 -1。`LastWorker(p)` 给出最近回执的线程 id。每次成功后必须用 `Take(p) -> bytes` 取走结果并按句柄保存，未取走时后续 Poll 暂停。Take 在调用方解码，文件大小和每帧消费量都应依据帧预算限制。缓存命中没有回执，直接从宿主取已保存的资产。
+- `Close(p)` 停止接单、取消未完成请求、丢弃未取走的结果，每次最多回收一个在途回执。后续各轮重复调用直到返回 true，所有槽位均已关闭。已发布资产和备用缓存仍由宿主使用 `AssetPump.Release/Trim` 释放。消费记录后在空闲时调用 `AssetPump.ClearHistory(p.loader)`。关闭不会停止共享的 Wang 工作线程池。

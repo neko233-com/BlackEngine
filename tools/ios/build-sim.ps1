@@ -19,6 +19,7 @@ if (Test-Path -LiteralPath $app) { Remove-Item -LiteralPath $app -Recurse -Force
 $null = [IO.Directory]::CreateDirectory($Out)
 Expand-Archive -LiteralPath $Package -DestinationPath $work -Force
 $player = Join-Path $work 'Player'
+$embedLib = & "$PSScriptRoot/resolve-embed.ps1" -Target simulator -PackageRoot $work
 $null = [IO.Directory]::CreateDirectory($app)
 
 $scene = Get-Content -LiteralPath (Join-Path $player 'SceneBuild.swift') -Raw
@@ -32,7 +33,7 @@ $args = @(
     '-O','-whole-module-optimization','-module-name','BlackEngine',
     '-import-objc-header',(Join-Path $player 'Bridge.h')
 ) + $sources + @(
-    '-L',$player,'-lwang_embed',
+    $embedLib,
     '-framework','UIKit','-framework','Metal','-framework','MetalKit','-framework','QuartzCore','-framework','CoreText','-framework','CoreGraphics',
     '-framework','GameController','-framework','AVFoundation','-framework','Foundation',
     '-framework','CryptoKit','-framework','Security','-lresolv',

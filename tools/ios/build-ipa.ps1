@@ -17,10 +17,6 @@ $work = Join-Path $Out 'work'
 $payload = Join-Path $Out 'Payload'
 $app = Join-Path $payload 'BlackEngine.app'
 $ipa = Join-Path $Out 'BlackEngine-unsigned.ipa'
-if (!$EmbedLib) {
-    $EmbedLib = Join-Path (Split-Path (Split-Path (Split-Path $PSScriptRoot -Parent) -Parent) -Parent) 'wang/target/aarch64-apple-ios/release/libwang_embed.a'
-}
-if (!(Test-Path -LiteralPath $EmbedLib -PathType Leaf)) { throw "iOS device wang-embed library not found: $EmbedLib" }
 foreach ($p in $work, $payload) {
     if (Test-Path -LiteralPath $p) { Remove-Item -LiteralPath $p -Recurse -Force }
 }
@@ -28,6 +24,7 @@ if (Test-Path -LiteralPath $ipa) { Remove-Item -LiteralPath $ipa -Force }
 $null = [IO.Directory]::CreateDirectory($Out)
 Expand-Archive -LiteralPath $Package -DestinationPath $work -Force
 $player = Join-Path $work 'Player'
+$EmbedLib = & "$PSScriptRoot/resolve-embed.ps1" -Target device -PackageRoot $work -Library $EmbedLib
 $null = [IO.Directory]::CreateDirectory($app)
 
 $scene = Get-Content -LiteralPath (Join-Path $player 'SceneBuild.swift') -Raw

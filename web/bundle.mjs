@@ -1,4 +1,4 @@
-// BE4 is an explicit alternative to independent polling. Runs inside the asset worker.
+// BE4 is an explicit alternative to independent polling on the player event loop.
 import {authenticate, download, importKey, sha256} from "./updates.mjs";
 
 const CHUNK = 262144;
@@ -285,8 +285,9 @@ export async function createBundleUpdater({url,spki,assetGroup="",applicationId,
   if (typeof assetGroup !== "string" || (assetGroup && !ID.test(assetGroup))) throw Error("invalid BPK2 selector");
   const key = await importKey(spki);
   // Project upgrades keep the signed floor and verified chunks even after
-  // relocation. Bare scene fixtures retain the existing worker-path scope.
-  const identity = applicationId ? ["app",applicationId,url,spki] : [location.pathname,url,spki];
+  // relocation. Keep the original bare-scene cache namespace even after
+  // moving the updater to the page. This URL is only an ID, never fetched.
+  const identity = applicationId ? ["app",applicationId,url,spki] : [new URL("./scene-worker.mjs", import.meta.url).pathname,url,spki];
   if (assetGroup) identity.push(assetGroup); // Preserve the existing default profile's cache and anti-rollback floor.
   const scope = await sha256(new TextEncoder().encode(JSON.stringify(identity)));
   const name = (applicationId ? "blackengine-bundle-BEP1-" : "blackengine-bundle-") + scope;
@@ -363,7 +364,7 @@ export async function createBundleUpdater({url,spki,assetGroup="",applicationId,
     catch (err) { console.warn("BE4 restore failed:", err.message); }
     finally { if (boot && !active) noCache?.(); }
   }
-  // The small signed descriptor belongs to this worker only. A prepared
+  // The small signed descriptor belongs to this session only. A prepared
   // download is never an active pointer or a new anti-rollback floor.
   let prefetched;
   async function refresh(mode, signal, progress) {

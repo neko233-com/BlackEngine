@@ -1,4 +1,4 @@
-// Exercise the shipping verifier and worker protocol with no network, browser
+// Exercise the shipping verifier and player event loop with no network, browser
 // or persistent IDB. All keys, chunks and transactions live in this process.
 import test from "node:test";
 import assert from "node:assert/strict";
@@ -22,7 +22,7 @@ function replace(t, name, value) {
 // or pointer writes. Reads clone data so in-place corruption is observable.
 function database() {
   const db = {
-    state:new Map([["bucket",42]]), chunks:new Map(), failCommit:false,
+    state:new Map([["bucket",42]]), chunks:new Map(), assets:new Map(), failCommit:false,
     transaction() {
       const operations = [];
       let committing = false, aborted = false;
@@ -33,7 +33,7 @@ function database() {
           return {
             get(key) {
               const req = {};
-              operations.push(()=>{ req.result=structuredClone(store.get(key)); });
+              operations.push(()=>{ req.result=structuredClone(store.get(key)); req.onsuccess?.(); });
               return req;
             },
             put(value,key) {
@@ -62,7 +62,7 @@ function database() {
           tx.error=Error("quota");
           tx.onabort?.();
         } else {
-          operations.forEach(run=>run());
+          for (const run of operations) run();
           tx.oncomplete();
         }
       });
@@ -108,6 +108,28 @@ function fixture(t) {
   });
   t.mock.method(console,"warn",()=>{});
   t.mock.method(console,"info",()=>{});
+  env.publishPlayer=version=>{
+    const streams=[
+      ["manifest.txt","BE1",".rgb",Buffer.from([1,2,3])],
+      ["scene.txt","BE2",".bemesh",Buffer.alloc(216)],
+      ["texture.txt","BE3",".betex",Buffer.from("425458310100000001000000ffffffff","hex")],
+      ["audio.txt","BE5",".beaudio",Buffer.from("42414b3180bb000001000000010000000100000000000000","hex")],
+    ];
+    const publish=([file,kind,suffix,bytes])=>{
+      const digest=hash(bytes), message=kind+":"+version+":"+digest;
+      const signature=sign("sha256", Buffer.from("BEP1:"+app+":"+message),
+        {key:privateKey,dsaEncoding:"ieee-p1363"}).toString("base64");
+      files.set(file,message+":"+signature);
+      files.set(digest+suffix,bytes);
+      files.set(digest+".bechunk",bytes);
+      return "A:asset"+kind.slice(2)+":"+kind+":"+bytes.length+":"+digest;
+    };
+    const lines=streams.map(publish);
+    const catalog=Buffer.from(["BPQ1:10000:night:3:target_fps=120",...lines,
+      "P:night:asset1,asset2,asset3,asset5"].join("\n"));
+    publish(["bundle.txt","BE4",".becat",catalog]);
+    return files.get("bundle.txt");
+  };
   env.publish=(version,{identity=app,rollout=10000}={})=>{
     function block(n,id) {
       const bytes=Buffer.alloc(n,id);
@@ -236,20 +258,14 @@ test("GPU prepare, late cancellation and transaction failure preserve playable b
   assert.equal(f.requests.length,0);
 });
 
-test("player and worker bridge: manual boot, coalesced prefetch, cancel, resume",async t=>{
+test("single-thread player: manual boot, coalesced prefetch, cancel, resume",async t=>{
   const f=fixture(t);
-  let worker, tick;
-  const scope={postMessage(data){queueMicrotask(()=>worker.onmessage({data}));}};
-  replace(t,"self",scope);
+  let tick, alive=true;
   replace(t,"document",{hidden:false});
   replace(t,"setInterval",fn=>{tick=fn;});
-  replace(t,"Worker",class extends EventTarget {
-    constructor(){super();worker=this;}
-    postMessage(data){queueMicrotask(()=>scope.onmessage({data}));}
-    terminate(){}
-  });
-  await import("./scene-worker.mjs?offline-test");
-  await watchUpdates({...f.config,bundleManual:true});
+  replace(t,"Worker",undefined);
+  replace(t,"MessageChannel",undefined);
+  await watchUpdates({...f.config,bundleManual:true},null,null,null,null,null,()=>alive);
   await turn();
   const api=bundleDownloads();
   assert.equal(api.automatic,false);
@@ -274,6 +290,68 @@ test("player and worker bridge: manual boot, coalesced prefetch, cancel, resume"
   assert.equal((await api.resume()).phase,"deferred");
   assert(api.automatic);
   unsubscribe();
-  worker.dispatchEvent(new Event("error"));
+  alive=false;
+  tick();
   assert.equal(bundleDownloads(),null);
+});
+
+test("signed BE4 from fetch through commit, device loss and offline restore on the player loop", async t=>{
+  const f=fixture(t);
+  replace(t,"Worker",undefined);
+  replace(t,"MessageChannel",undefined);
+  replace(t,"document",{hidden:false});
+  replace(t,"setInterval",()=>{});
+  let alive=true;
+  const events=[];
+  const prepare=kind=>version=>accepted=>events.push([kind,version,accepted]);
+  const boot=()=>watchUpdates({...f.config,bundleManual:true}, v=>events.push(["color",v,true]),
+    prepare("scene"),prepare("texture"),prepare("audio"),prepare("settings"),
+    (v,speed,particles,reuse,quality)=>{
+      assert.deepEqual(quality,{tier:3,overrides:[["target_fps",120]]});
+      return prepare("quality")(v);
+    },()=>alive);
+  await boot();
+  const api=bundleDownloads();
+  const first=f.publishPlayer(1);
+  assert.equal((await api.update()).phase,"active");
+  assert.equal(f.db.state.get("index"),first);
+  const full=["settings","scene","texture","audio","quality","color"];
+  assert.deepEqual(events.splice(0),full.map(k=>[k,1,true]));
+  const next=f.publishPlayer(2);
+  api.subscribe(s=>{ if (s.phase==="committing") alive=false; });
+  const lost=await api.update();
+  assert.match(lost.error,/cached but not activated/);
+  assert.equal(lost.active,1);
+  assert.equal(f.db.state.get("index"),next);
+  assert.deepEqual(events.splice(0),[["settings",2,false],["quality",2,false]]);
+  f.online=false;alive=true;f.requests.length=0;
+  await boot();
+  assert.deepEqual(events,full.map(k=>[k,2,true]));
+  assert.deepEqual(f.requests,[]);
+});
+
+test("single-thread independent signed streams preserve texture reuse",async t=>{
+  const f=fixture(t);
+  replace(t,"Worker",undefined);
+  replace(t,"MessageChannel",undefined);
+  replace(t,"document",{hidden:false});
+  let tick;
+  replace(t,"setInterval",fn=>{tick=fn;});
+  const active={}, textures=[];
+  const prepare=kind=>(version,value)=>ok=>{
+    if (ok) active[kind]=version;
+    if (kind==="texture") textures.push(value);
+  };
+  async function wait(version) {
+    for (let i=0;i<200 && !["color","scene","texture","audio"].every(k=>active[k]===version);i++) await turn();
+    assert.deepEqual(active,{color:version,scene:version,texture:version,audio:version});
+  }
+  f.publishPlayer(1);
+  await watchUpdates({...f.config,bundle:false},v=>{active.color=v;},prepare("scene"),prepare("texture"),prepare("audio"));
+  await wait(1);
+  f.publishPlayer(2);
+  tick();
+  await wait(2);
+  assert.equal(textures[0].pixels.length,4);
+  assert.equal(textures[1],null);
 });

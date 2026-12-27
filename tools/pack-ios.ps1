@@ -66,15 +66,8 @@ if ($PSBoundParameters.ContainsKey('MainScene')) {
 if (!$ModuleDirectory) { throw 'The iOS interpreter requires the verified WBC module set from tools/player.ps1' }
 $moduleSet=Read-BePlayerModules $ModuleDirectory 'ios' $app.applicationId $app.version $app.build
 if (!$moduleSet.Manifest.wbcComplete) { throw "iOS requires complete interpreter code: $($moduleSet.Manifest.blocked)" }
-$wang = Get-Wang
-$embedLib = $env:BE_WANG_EMBED_LIB
-if (!$embedLib) {
-    $candidate = Join-Path (Split-Path (Split-Path $wang)) 'aarch64-apple-ios-sim/release/libwang_embed.a'
-    if (Test-Path -LiteralPath $candidate -PathType Leaf) { $embedLib = $candidate }
-}
-if (!$embedLib -or !(Test-Path -LiteralPath $embedLib -PathType Leaf)) {
-    throw 'BE_WANG_EMBED_LIB must point to libwang_embed.a built for iOS (wang-embed).'
-}
+$embedLib = & "$PSScriptRoot/ios/resolve-embed.ps1" -Target simulator -Library $env:BE_WANG_EMBED_LIB
+$deviceLib = & "$PSScriptRoot/ios/resolve-embed.ps1" -Target device
 $dest = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutFile)
 if (!$dest.EndsWith('.zip')) { throw 'Expected a .zip destination' }
 [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest)) | Out-Null
@@ -100,7 +93,7 @@ try {
     $sceneHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
     ('enum SceneBuild { static let sha256 = "' + $sceneHash + '"; static let applicationID = "' + $app.applicationId + '" }') | Set-Content "$player/SceneBuild.swift"
     "let beGamepadMap: [Int32] = [$($GamepadMap -join ',')]" | Add-Content "$player/SceneBuild.swift"
-    foreach ($name in 'archive.ps1','project.yml','SignatureProbe.swift','GamepadProbe.swift') { Copy-Item -LiteralPath "$PSScriptRoot/ios/$name" -Destination $temp }
+    foreach ($name in 'archive.ps1','resolve-embed.ps1','project.yml','SignatureProbe.swift','GamepadProbe.swift') { Copy-Item -LiteralPath "$PSScriptRoot/ios/$name" -Destination $temp }
     $catalog = "$player/Assets.xcassets"
     $set = [IO.Directory]::CreateDirectory("$catalog/AppIcon.appiconset").FullName
     '{"info":{"version":1,"author":"xcode"}}' | Set-Content -LiteralPath "$catalog/Contents.json"
@@ -145,7 +138,18 @@ try {
     }
     Copy-Item -LiteralPath "$PSScriptRoot/ios/WangGame.swift" -Destination $player
     Copy-Item -LiteralPath "$PSScriptRoot/ios/WangEmbed.h" -Destination $player
-    Copy-Item -LiteralPath $embedLib -Destination "$player/libwang_embed.a"
+    foreach ($sdk in "iphoneos","iphonesimulator") {
+        $null = [IO.Directory]::CreateDirectory("$temp/Embed/$sdk")
+        $lib = if ($sdk -eq "iphoneos") { $deviceLib } else { $embedLib }
+        Copy-Item -LiteralPath $lib -Destination "$temp/Embed/$sdk/libwang_embed.a"
+    }
+    [ordered]@{
+        format = "be.ios-embed/1"
+        abiVersion = 2
+        iphoneos = (Get-FileHash -LiteralPath $deviceLib).Hash
+        iphonesimulator = (Get-FileHash -LiteralPath $embedLib).Hash
+        header = (Get-FileHash -LiteralPath "$player/WangEmbed.h").Hash
+    } | ConvertTo-Json -Compress | Set-Content "$temp/Embed/receipt.json"
     # The interpreter and the manifest must refer to the same stripped bytes.
     foreach ($leaf in $moduleSet.Files.Keys) { [IO.File]::WriteAllBytes("$player/$leaf",$moduleSet.Files[$leaf]) }
     $modules = & "$PSScriptRoot/platform-modules.ps1" -Action Activate -Project $Project -Platform ios -OutDir $player | ConvertFrom-Json
@@ -183,7 +187,7 @@ int64_t BEStep(int64_t cursor, int64_t ticks, int64_t event, int64_t after,
     }
     $anchor = '        OTHER_LDFLAGS: "$(inherited) -lc++"'
     if (!$spec.Contains($anchor)) { throw 'Missing iOS linker setting' }
-    $spec = $spec.Replace($anchor, '        LIBRARY_SEARCH_PATHS: "$(inherited) $(PROJECT_DIR)/Player"
+    $spec = $spec.Replace($anchor, '        LIBRARY_SEARCH_PATHS: "$(inherited) $(PROJECT_DIR)/Embed/$(PLATFORM_NAME)"
         OTHER_LDFLAGS: "$(inherited) -lwang_embed -lresolv -framework Security"')
     $conditions = @()
     if ($postVolume -and $postVolume.enabled) {

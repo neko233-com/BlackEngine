@@ -1,4 +1,4 @@
-// Same-page BEP1 feed, real asset worker, IndexedDB and WebGPU. Test hooks
+// Same-page BEP1 feed, player event loop, IndexedDB and WebGPU. Test hooks
 // control time and force IDB abort/device loss at specific commit boundaries.
 import assert from "node:assert/strict";
 import {readFile,writeFile,lstat,mkdtemp} from "node:fs/promises";
@@ -48,14 +48,30 @@ const server=createServer(async(req,res)=>{
   if (mount==="play" && /^[a-z_-]+\.[a-z]+$/.test(file)) {
     try {
       let body=await readFile(join(directory,site,file));
+      if (file==="graphics.mjs") {
+        const anchor="device = await adapter.requestDevice();";
+        assert.equal(body.toString().split(anchor).length,2);
+        body=body.toString().replace(anchor,anchor+"globalThis.testAdapter=adapter;");
+      }
       if (file==="player.mjs") {
         const anchor="const project = await projectControls(audio,uniforms);";
         const text=body.toString();
         assert.equal(text.split(anchor).length,2);
-        body=text.replace(anchor,anchor+`globalThis.observed={project,uniforms,adapter,device,context,format,
+        body=text.replace(anchor,anchor+`globalThis.observed={project,uniforms,adapter:globalThis.testAdapter,device,context,format,
           active:()=>[activeVersion,sceneVersion,textureVersion,canvas.dataset.audioVersion,tint]};`);
       }
-      if (file==="scene-worker.mjs" && !lossVersion) body=abortOnce+"\n"+body;
+      if (file==="scene-updates.mjs" && !lossVersion) body=abortOnce+"\n"+body;
+      if (file==="bundle.mjs" && lossVersion) {
+        const anchor="await finish(accepted);";
+        assert.equal(body.toString().split(anchor).length,2);
+        body=body.toString().replace(anchor,`
+          if (globalThis.loseDevice && version===${lossVersion} && accepted) {
+            const device=globalThis.observed.device;
+            device.destroy();
+            globalThis.trace={reuse:!!values.reuse,version,loss:(await device.lost).reason};
+          }
+          ${anchor}`);
+      }
       return res.writeHead(200,{"Content-Type":types[file.split(".").pop()]??"application/octet-stream"}).end(body);
     } catch (error) {return res.writeHead(500).end(error.message);}
   }
@@ -199,8 +215,7 @@ async function run(browser,game,stripped=false) {
   } finally {await page.close();}
 }
 
-// Destroy the actual device just after the prepare ACK. Hold only delivery
-// of the commit message until device.lost resolves (not the IDB transaction).
+// Destroy the actual device between IDB commit and synchronous activation.
 async function deviceLoss(browser,version) {
   directory=join(root,"demo3d");
   site="site";
@@ -211,36 +226,14 @@ async function deviceLoss(browser,version) {
   const errors=[];
   page.on("pageerror",e=>errors.push(e.message));
   await page.addInitScript(observe);
-  await page.addInitScript(target=>{
+  await page.addInitScript(()=>{
     const interval=setInterval.bind(globalThis);
     globalThis.setInterval=(cb,delay,...args)=>{
       if (delay===30000) globalThis.poll=cb;
       else return interval(cb,delay,...args);
     };
-    globalThis.Worker=class extends Worker {
-      constructor(...args) {
-        super(...args);
-        this.addEventListener("message",event=>{
-          if(event.data.kind!=="BE4" || event.data.version!==target || !globalThis.loseDevice) return;
-          const port=event.ports[0],post=port.postMessage.bind(port);
-          const trace=globalThis.trace={acks:[],reuse:!!event.data.values.reuse};
-          port.postMessage=value=>{
-            trace.acks.push(value);
-            if (trace.acks.length===1) {
-              const deliver=port.onmessage;
-              const {device}=globalThis.observed;
-              port.onmessage=async message=>{
-                trace.loss=(await device.lost).reason;
-                deliver(message);
-              };
-              post(value);
-              device.destroy();
-            } else post(value);
-          };
-        });
-      }
-    };
-  },version);
+    globalThis.Worker=undefined;
+  });
   const wait=v=>page.waitForFunction(v=>globalThis.scheduled && observed.active()[3]===String(v),v,{polling:30});
   try {
     await page.goto(origin+"/play/index.html");
@@ -263,7 +256,7 @@ async function deviceLoss(browser,version) {
       fx.prepare(null)(false); // Must not still have a pending candidate.
       return {hash:fx.hash(),active:observed.active(),state:document.querySelector("canvas").dataset.state,...trace};
     });
-    assert.deepEqual(after.acks,[true,false]);
+    assert.equal(after.version,version);
     assert.equal(after.loss,"destroyed");
     assert.equal(after.state,"failed");
     assert.equal(after.reuse,version===3);
@@ -279,7 +272,7 @@ async function deviceLoss(browser,version) {
     assert.equal(restored.instances,7);
     assert.equal(restored.mode,2);
     assert.deepEqual(errors,[]);
-    console.log("PASS device loss between prepare and commit",version,after.acks,warning);
+    console.log("PASS device loss between commit and activation",version,warning);
     return {version,before,after,warning,restored};
   } finally {lossVersion=undefined;await page.close();}
 }

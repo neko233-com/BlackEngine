@@ -1,0 +1,152 @@
+// Persistent owner-side file lanes on Wang's shared VM/native worker pool.
+// A worker runs one bounded read and exits. No resident task waits for work
+// or holds a scheduler thread while the rendering owner is idle.
+import "AssetPump.wang" as pump;
+import "FilePreloader.wang" as files;
+import "Manager.wang" as assets;
+@Version("1")
+
+class Lane {
+    ticket: int64;
+    data: Channel<string>;
+    receipt: Channel<int64>;
+}
+
+fn Read(path: string, limit: int64, data: Channel<string>, receipt: Channel<int64>) {
+    // One writer and one message per channel. The final send hands ownership
+    // back to the polling side, including on cancellation or read failure.
+    data.Send(files.ReadHex(path, limit));
+    receipt.Send(Thread.Id());
+}
+
+pub class Pool {
+    loader: pump.Pump;
+    lanes: List<Lane>;
+    maxBytes: int64;
+    cursor: int32;
+    closing: bool;
+    closed: bool;
+    lastWorker: int64;
+    ready: int64;
+    encoded: string;
+
+    fn Begin(budget: int64) -> int64 {
+        if (self.closing || budget < 1) { return 0; }
+        pump.Begin(self.loader, budget);
+        var i: int32 = 0;
+        var started: int64 = 0;
+        while (i < self.lanes.Len() && started < budget) {
+            let lane = self.lanes.Get(i);
+            if (lane.ticket == 0) {
+                let t = pump.Claim(self.loader);
+                if (t < 0) { break; }
+                lane.ticket = t;
+                let path = pump.Path(self.loader, t);
+                wang func Read(path, self.maxBytes, lane.data, lane.receipt);
+                started += 1;
+            }
+            i += 1;
+        }
+        return started;
+    }
+
+    fn Poll() -> int64 {
+        if (self.closed || self.ready >= 0) { return -1; }
+        var i: int32 = 0;
+        while (i < self.lanes.Len()) {
+            let lane = self.lanes.Get(self.cursor);
+            self.cursor += 1;
+            if (self.cursor == self.lanes.Len()) { self.cursor = 0; }
+            i += 1;
+            if (lane.ticket > 0 && lane.receipt.Len() > 0) {
+                let t = lane.ticket;
+                let id = pump.RequestId(self.loader, t);
+                self.lastWorker = lane.receipt.Receive();
+                let encoded = lane.data.Receive();
+                lane.ticket = 0;
+                if (encoded == "!") {
+                    pump.Fail(self.loader, t, "asset unreadable or above size limit");
+                } else {
+                    let length = encoded.Len() as int64;
+                    if (pump.Complete(self.loader, t, length / 2, 0, 0)) {
+                        self.encoded = encoded;
+                        self.ready = assets.ManagerRequestHandle(self.loader.assets, id);
+                    }
+                }
+                return id;
+            }
+        }
+        return -1;
+    }
+
+    fn Take() -> bytes {
+        let result = Crypto.HexDecodeBytes(self.encoded);
+        self.encoded = "";
+        self.ready = -1;
+        return result;
+    }
+
+    fn Close() -> bool {
+        if (self.closed) { return true; }
+        if (!self.closing) {
+            self.closing = true;
+            if (self.ready >= 0) {
+                pump.Release(self.loader, self.ready, 0);
+                self.ready = -1;
+                self.encoded = "";
+            }
+            // Stop admission and invalidate both queued and running keys.
+            // Running jobs retain their slots until the receipt is consumed.
+            let slots = self.loader.queue.slots;
+            var j: int32 = 0;
+            while (j < slots.Len()) {
+                let job = slots.Get(j);
+                if (job.ticket > 0) { pump.Cancel(self.loader, job.key); }
+                j += 1;
+            }
+        }
+        if (self.loader.queue.running > 0) {
+            self.Poll();
+            if (self.loader.queue.running > 0) { return false; }
+        }
+        var i: int32 = 0;
+        while (i < self.lanes.Len()) {
+            self.lanes.Get(i).data.Close();
+            self.lanes.Get(i).receipt.Close();
+            i += 1;
+        }
+        self.lanes.Clear();
+        self.closed = true;
+        return true;
+    }
+}
+
+pub fn New(workers: int64, capacity: int64, maxBytes: int64) -> Pool {
+    Assert(workers > 0 && workers <= capacity && maxBytes > 0 && maxBytes <= 1048576);
+    let lanes: List<Lane> = List.New();
+    var i: int64 = 0;
+    while (i < workers) {
+        let data: Channel<string> = Channel.Create(1);
+        let receipt: Channel<int64> = Channel.Create(1);
+        lanes.Push(new Lane { ticket: 0, data: data, receipt: receipt });
+        i += 1;
+    }
+    return new Pool { loader: pump.New(workers, capacity), lanes: lanes, maxBytes: maxBytes,
+        cursor: 0, closing: false, closed: false, lastWorker: -1, ready: -1, encoded: "" };
+}
+
+// Use this entry point for admission. A cache hit completes synchronously
+// with the existing handle. Saturation yields a failed Manager request.
+pub fn Request(p: Pool, path: string, priority: int64, speculative: bool) -> int64 {
+    if (p.closing) { return -1; }
+    return pump.Request(p.loader, path, priority, speculative);
+}
+
+pub fn Begin(p: Pool, budget: int64) -> int64 { return p.Begin(budget); }
+pub fn Active(p: Pool) -> int64 { return p.loader.queue.running; }
+pub fn LastWorker(p: Pool) -> int64 { return p.lastWorker; }
+// Returns a Manager id or -1. Take each success before polling for more.
+pub fn Poll(p: Pool) -> int64 { return p.Poll(); }
+pub fn Take(p: Pool) -> bytes { return p.Take(); }
+// Call once per turn until true. Does not terminate the shared Wang pool.
+pub fn Close(p: Pool) -> bool { return p.Close(); }

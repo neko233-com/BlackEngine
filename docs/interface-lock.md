@@ -2,6 +2,13 @@
 
 Frozen contract for parallel lanes. **Do not change a signature here without editing this file in the same commit.**
 
+### 帧执行与资源工作线程
+
+- [线程归属](threading.md)由宿主提供。iOS 模板的 BEGame 调用保持同步 ABI，每个会话由一个逻辑线程执行。Web Player 由事件循环调度。逻辑 Threading.Queue 只允许所有者或已同步的宿主访问。
+- iOS 模板使用 Wang Embed ABI 2，导出同时包含 Embed/iphoneos 和 Embed/iphonesimulator 两个静态库，Embed/receipt.json 格式为 be.ios-embed/1。resolve-embed.ps1 按平台校验库和头文件。Web 的可选签名更新改为 scene-updates.mjs，保留原有缓存标识。
+- `Preload.TryStart` 的推测请求同时计入已缓存、已发出但尚未归还的推测票数。主请求仍可并行。宿主负责按设备容量设置 limit。
+- [文件池](asset-preload.md) `FilePool.New(workers,capacity,maxBytes)` 复用 Wang 运行时工作线程。使用 Request、Begin、Poll、Take，Active 和 LastWorker 可供观测。每轮调用 Close 至返回 true。`FilePreloader.ReadHex(path,limit)` 只在工作任务内使用，失败返回感叹号。
+
 ### 通用分帧任务
 
 - [分帧调度器](frame-scheduler.md) `runtime/FrameScheduler.New(capacity)` 每个逻辑线程独立持有。Add 建立有限区间或开放任务。Begin 使用单调帧号、微秒时钟、时间预算和片段数上限。Claim 领取一个片段，Key、Offset、Count 给出业务键及工作区间。Advance 归还进度并可延迟，Done 提前结束，Cancel 取消，Pause、Resume 控制暂停，Pending 返回未结束数。

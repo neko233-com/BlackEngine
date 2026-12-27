@@ -10,6 +10,9 @@ foreach ($cmd in 'xcodegen','xcodebuild','codesign','xcrun','plutil') {
 }
 Push-Location $PSScriptRoot
 try {
+    foreach ($target in 'device','simulator') {
+        $null = & "$PSScriptRoot/resolve-embed.ps1" -Target $target -PackageRoot $PSScriptRoot
+    }
     $identity = Get-Content -LiteralPath 'player-identity.json' -Raw | ConvertFrom-Json -AsHashtable -DateKind String
     $expectedScope = if ($identity.applicationId -ceq 'com.neko233.blackengine.player') { '' } else { $identity.applicationId }
     if (![IO.File]::ReadAllText("$PSScriptRoot/Player/SceneBuild.swift").Contains('static let applicationID = "' + $expectedScope + '"')) {
