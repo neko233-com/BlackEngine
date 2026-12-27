@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Added a separate Live Preview Manager window for stopped Editor sessions. Pause Spine, FBX, particles, combat effects, and Canvas independently while retaining manual timeline control.
+- Added static post-processing presets with revision-checked saving on macOS and Windows. The stopped material and model preview also accepts timed monochrome, black, and white flash components.
 - Added saved Build Profiles, JSON-driven Diagram Design with SVG export, and a revision-checked asset GUID refactor workflow.
 - Windows GPU projects select Direct3D 12 by default. The standalone Windows Player host uses Wang Embed ABI 2. Windows-target 2D and 3D bytecode calls passed on Apple Silicon. Windows x64 linking, D3D12 presentation, and MSI installation still require native verification. Source reload, embedded Editor Play, Duo, and particles remain outside the migrated Windows path.
 - Added the macOS arm64 Metal Player build route. An arm64 probe rendered a 21,678-triangle BE2 scene from a WBC gameplay frame. Production export requires a wang-gui tag that provides the Metal scene API.

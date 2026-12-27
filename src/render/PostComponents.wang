@@ -1,0 +1,265 @@
+// Timed presentation components composed over the fixed-point PostVolume.
+// Clock input is explicit; sampling is pure and reversible. The post-volume
+// chain completes first, then active flash components combine into one RGB
+// transform and one final pixel pass. Depth is never changed by flashes.
+
+import "../core/Image.wang" as image;
+import "PostVolume.wang" as volume;
+
+@Version("1")
+
+pub let FLASH_MONO:int64=0;
+pub let FLASH_BLACK:int64=1;
+pub let FLASH_WHITE:int64=2;
+pub let EASE_LINEAR:int64=0;
+pub let EASE_SMOOTH:int64=1;
+pub let EASE_OUT:int64=2;
+pub let MAX_COMPONENTS:int64=32;
+pub let MAX_PRESENTATION_MS:int64=86400000;
+pub let COMPOSITE_Q24:int64=16777216;
+
+pub class FlashSettings {
+    mode:int64;
+    attack_ms:int64;
+    hold_ms:int64;
+    release_ms:int64;
+    strength_q8:int64;
+    easing:int64;
+}
+
+pub class FlashComponent {
+    start_ms:int64;
+    mode:int64;
+    attack_ms:int64;
+    hold_ms:int64;
+    release_ms:int64;
+    strength_q8:int64;
+    easing:int64;
+}
+
+pub class PostComponentStack {
+    flashes:List<FlashComponent>;
+    error:string;
+
+    pub fn Add(start_ms:int64,settings:FlashSettings)->bool {
+        if(self.flashes.Len()>=MAX_COMPONENTS){self.error="post_components: component stack is full";return false;}
+        let issue=SettingsError(settings);
+        if(issue!=""){self.error=issue;return false;}
+        let total=settings.attack_ms+settings.hold_ms+settings.release_ms;
+        if(start_ms<0 || start_ms>MAX_PRESENTATION_MS || total==0 || total>MAX_PRESENTATION_MS ||
+           start_ms+total>MAX_PRESENTATION_MS){
+            self.error="post_components: component presentation window is out of range";
+            return false;
+        }
+        self.flashes.Push(new FlashComponent{
+            start_ms:start_ms,mode:settings.mode,attack_ms:settings.attack_ms,
+            hold_ms:settings.hold_ms,release_ms:settings.release_ms,
+            strength_q8:settings.strength_q8,easing:settings.easing});
+        self.error="";
+        return true;
+    }
+
+    // A realtime owner can reclaim expired entries once it no longer needs
+    // earlier samples. Seeking and rendering never retire components.
+    pub fn RetireBefore(presentation_ms:int64)->int64 {
+        if(presentation_ms<0 || presentation_ms>MAX_PRESENTATION_MS){
+            self.error="post_components: presentation time out of range";
+            return -1;
+        }
+        let issue=ComponentStackValidate(self);
+        if(issue!=""){self.error=issue;return -1;}
+        let count=self.flashes.Len();
+        var i=count-1;
+        while(i>=0){
+            let component=self.flashes.Get(i);
+            let end=component.start_ms+component.attack_ms+component.hold_ms+component.release_ms;
+            if(end<=presentation_ms){self.flashes.RemoveAt(i);}
+            i-=1;
+        }
+        self.error="";
+        return (count-self.flashes.Len()) as int64;
+    }
+}
+
+pub class FlashComposite {
+    ok:bool;
+    error:string;
+    rgb_gain_q24:int64;
+    luma_gain_q24:int64;
+    offset_q24:int64;
+    active:int64;
+}
+
+pub fn FlashSettingsDefault()->FlashSettings{
+    return new FlashSettings{mode:FLASH_WHITE,attack_ms:80,hold_ms:0,release_ms:180,
+        strength_q8:256,easing:EASE_SMOOTH};
+}
+
+pub fn FlashSettingsNew(mode:int64,attack_ms:int64,hold_ms:int64,release_ms:int64,
+                        strength_q8:int64,easing:int64)->FlashSettings{
+    return new FlashSettings{mode:mode,attack_ms:attack_ms,hold_ms:hold_ms,
+        release_ms:release_ms,strength_q8:strength_q8,easing:easing};
+}
+
+pub fn ComponentStackNew()->PostComponentStack{
+    return new PostComponentStack{flashes:List.New(),error:""};
+}
+
+pub fn ComponentStackAdd(stack:PostComponentStack,start_ms:int64,settings:FlashSettings)->bool{
+    return stack.Add(start_ms,settings);
+}
+
+fn SettingsError(settings:FlashSettings)->string{
+    if(settings.mode<FLASH_MONO || settings.mode>FLASH_WHITE){return "post_components: unknown flash mode";}
+    if(settings.attack_ms<0 || settings.attack_ms>MAX_PRESENTATION_MS ||
+       settings.hold_ms<0 || settings.hold_ms>MAX_PRESENTATION_MS ||
+       settings.release_ms<0 || settings.release_ms>MAX_PRESENTATION_MS){
+        return "post_components: flash duration out of range";
+    }
+    let total=settings.attack_ms+settings.hold_ms+settings.release_ms;
+    if(total==0 || total>MAX_PRESENTATION_MS){return "post_components: total flash duration must be in 1..86400000 ms";}
+    if(settings.strength_q8<0 || settings.strength_q8>256){return "post_components: strength_q8 out of range [0,256]";}
+    if(settings.easing<EASE_LINEAR || settings.easing>EASE_OUT){return "post_components: unknown easing mode";}
+    return "";
+}
+
+fn ComponentError(component:FlashComponent)->string{
+    if(component.mode<FLASH_MONO || component.mode>FLASH_WHITE){return "post_components: unknown flash mode";}
+    if(component.attack_ms<0 || component.attack_ms>MAX_PRESENTATION_MS ||
+       component.hold_ms<0 || component.hold_ms>MAX_PRESENTATION_MS ||
+       component.release_ms<0 || component.release_ms>MAX_PRESENTATION_MS){
+        return "post_components: flash duration out of range";
+    }
+    let total=component.attack_ms+component.hold_ms+component.release_ms;
+    if(total==0 || total>MAX_PRESENTATION_MS || component.start_ms<0 ||
+       component.start_ms>MAX_PRESENTATION_MS-total){
+        return "post_components: component presentation window is out of range";
+    }
+    if(component.strength_q8<0 || component.strength_q8>256){return "post_components: strength_q8 out of range [0,256]";}
+    if(component.easing<EASE_LINEAR || component.easing>EASE_OUT){return "post_components: unknown easing mode";}
+    return "";
+}
+
+pub fn ComponentStackValidate(stack:PostComponentStack)->string{
+    if(stack.flashes.Len()>MAX_COMPONENTS){return "post_components: component stack is full";}
+    var i:int32=0;
+    while(i<stack.flashes.Len()){
+        let issue=ComponentError(stack.flashes.Get(i));
+        if(issue!=""){return issue;}
+        i+=1;
+    }
+    return "";
+}
+
+fn EaseQ8(value:int64,easing:int64)->int64{
+    if(easing==EASE_LINEAR){return value;}
+    if(easing==EASE_SMOOTH){return value*value*(768-2*value)/65536;}
+    return 256-(256-value)*(256-value)/256;
+}
+
+// Return a Q8 opacity at an absolute presentation timestamp. No state is
+// advanced, so asking for an earlier timestamp reproduces the same weight.
+fn WeightAt(component:FlashComponent,presentation_ms:int64)->int64{
+    let elapsed=presentation_ms-component.start_ms;
+    if(elapsed<0){return 0;}
+    if(component.attack_ms>0 && elapsed<component.attack_ms){
+        let progress=elapsed*256/component.attack_ms;
+        return component.strength_q8*EaseQ8(progress,component.easing)/256;
+    }
+    let release_start=component.attack_ms+component.hold_ms;
+    if(elapsed<release_start){return component.strength_q8;}
+    if(component.release_ms==0){return 0;}
+    let release_elapsed=elapsed-release_start;
+    if(release_elapsed>=component.release_ms){return 0;}
+    let remaining=component.release_ms-release_elapsed;
+    let progress=remaining*256/component.release_ms;
+    return component.strength_q8*EaseQ8(progress,component.easing)/256;
+}
+
+pub fn ComponentWeight(component:FlashComponent,presentation_ms:int64)->int64{
+    if(ComponentError(component)!="" || presentation_ms<0 || presentation_ms>MAX_PRESENTATION_MS){return -1;}
+    return WeightAt(component,presentation_ms);
+}
+
+fn CompositeFailure(issue:string)->FlashComposite{
+    return new FlashComposite{ok:false,error:issue,rgb_gain_q24:0,luma_gain_q24:0,offset_q24:0,active:0};
+}
+
+// Ordered affine composition for each supported component. The result maps
+// source RGB and source luma to final RGB using Q24 fixed-point coefficients.
+pub fn ComponentCompositeAt(stack:PostComponentStack,presentation_ms:int64)->FlashComposite{
+    if(presentation_ms<0 || presentation_ms>MAX_PRESENTATION_MS){return CompositeFailure("post_components: presentation time out of range");}
+    let issue=ComponentStackValidate(stack);
+    if(issue!=""){return CompositeFailure(issue);}
+    var rgb_gain=COMPOSITE_Q24;
+    var luma_gain:int64=0;
+    var offset:int64=0;
+    var active:int64=0;
+    var i:int32=0;
+    while(i<stack.flashes.Len()){
+        let component=stack.flashes.Get(i);
+        let weight=WeightAt(component,presentation_ms);
+        if(weight>0){
+            let old_rgb=rgb_gain;
+            let remain=256-weight;
+            rgb_gain=rgb_gain*remain/256;
+            if(component.mode==FLASH_MONO){
+                luma_gain+=old_rgb*weight/256;
+            }else{
+                luma_gain=luma_gain*remain/256;
+                offset=offset*remain/256;
+                if(component.mode==FLASH_WHITE){offset+=255*weight*COMPOSITE_Q24/256;}
+            }
+            active+=1;
+        }
+        i+=1;
+    }
+    return new FlashComposite{ok:true,error:"",rgb_gain_q24:rgb_gain,
+        luma_gain_q24:luma_gain,offset_q24:offset,active:active};
+}
+
+fn Luma8(r:int64,g:int64,b:int64)->int64{
+    return (r*54+g*183+b*19)/256;
+}
+
+fn CompositePass(dst:image.Image,coeff:FlashComposite)->int64{
+    var nonblack:int64=0;
+    var i:int64=0;
+    while(i<dst.w*dst.h){
+        let base=(i*3) as int32;
+        let r=dst.rgb.Get(base);let g=dst.rgb.Get(base+1);let b=dst.rgb.Get(base+2);
+        let luma=Luma8(r,g,b);
+        let shared=coeff.luma_gain_q24*luma+coeff.offset_q24;
+        let red=(coeff.rgb_gain_q24*r+shared)/COMPOSITE_Q24;
+        let green=(coeff.rgb_gain_q24*g+shared)/COMPOSITE_Q24;
+        let blue=(coeff.rgb_gain_q24*b+shared)/COMPOSITE_Q24;
+        dst.StoreRgb(base,red,green,blue);
+        if(red!=0 || green!=0 || blue!=0){nonblack+=1;}
+        i+=1;
+    }
+    return nonblack;
+}
+
+fn FailureStats(src:image.Image,issue:string)->volume.VolumeStats{
+    return new volume.VolumeStats{ok:false,error:issue,width:src.w,height:src.h,pixels:src.w*src.h,
+        nonblack:0,bright_px:0,frame_hash:0};
+}
+
+// Existing volume passes remain authoritative. Active timed components are a
+// single final RGB composition; alpha is absent from Image, and depth remains
+// the value produced/copied by VolumeRender.
+pub fn PostComponentsRender(src:image.Image,scratch:volume.VolumeScratch,dst:image.Image,
+                            params:volume.VolumeParams,stack:PostComponentStack,
+                            presentation_ms:int64)->volume.VolumeStats{
+    if(presentation_ms<0 || presentation_ms>MAX_PRESENTATION_MS){
+        return FailureStats(src,"post_components: presentation time out of range");
+    }
+    if(stack.flashes.Len()==0){return volume.VolumeRender(src,scratch,dst,params);}
+    let coeff=ComponentCompositeAt(stack,presentation_ms);
+    if(!coeff.ok){return FailureStats(src,coeff.error);}
+    let stats=volume.VolumeRender(src,scratch,dst,params);
+    if(!stats.ok || coeff.active==0){return stats;}
+    stats.nonblack=CompositePass(dst,coeff);
+    stats.frame_hash=image.FrameHash(dst);
+    return stats;
+}

@@ -1,4 +1,7 @@
 import "../src/PostSettings.wang" as post;
+import "../src/Host.wang" as host;
+import "../../src/core/Image.wang" as image;
+import "../../src/render/PostVolume.wang" as volume;
 @Version("1")
 
 let BASE:string="\{\"format\":\"be.post/1\",\"enabled\":false,\"brightness\":0,\"contrast\":256,\"saturation\":256,\"vignette_strength\":0,\"vignette_radius\":256,\"bloom_threshold\":190,\"bloom_strength\":0,\"tonemap\":false\}";
@@ -6,6 +9,14 @@ fn Fresh()->post.View{
     let m=post.View();post.Begin(m,"","");return m;
 }
 fn Reject(text:string){AssertEq(post.Decode(text).Len(),0);}
+fn CheckedFs(result:json){
+    if(!Json.AsBool(Json.Get(result,"ok"))){Panic(Json.Stringify(result));}
+}
+fn DiskPost()->string{
+    let result=Sys.FsReadText("assets/post.json");
+    CheckedFs(result);
+    return Json.AsString(Json.Get(result,"value"));
+}
 
 @Test
 fn MissingIsDisabledAndCleanWithoutLosingRawRevision(){
@@ -84,6 +95,92 @@ fn PresetsHistoryBranchAndBoundedUndo(){
     AssertEq(m.history.Len(),49);AssertEq(m.index,48);
     post.Click(m,"enabled");AssertEq(m.values.Get(8),"true");
     post.Click(m,"undo");Assert(!post.Dirty(m));
+}
+
+@Test
+fn StaticScreenPresetsRenderExactColorsWithoutChangingSavedRevision(){
+    let m=Fresh();
+    post.Begin(m,"",BASE);
+    let baseline=m.baseline;
+    let revision=m.revision;
+    let source=image.ImageNew(2,1);
+    source.StoreRgb(0,9,188,75);
+    source.StoreRgb(3,237,41,150);
+    let output=image.ImageNew(2,1);
+    let scratch=volume.VolumeScratchNew(2,1);
+    let presets=["neutral","mono","black","white"];
+    let expected:List<List<int64>> = [[9,188,75,237,41,150],[141,141,141,90,90,90],[0,0,0,0,0,0],[255,255,255,255,255,255]];
+    var i:int32=0;
+    while(i<presets.Len()){
+        post.Click(m,presets.Get(i));
+        Assert(m.valid && post.Dirty(m));
+        AssertEq(m.index,i+1);
+        let values=post.Decode(post.Encode(m.values));
+        AssertEq(values.Get(8),"true");
+        let p=new volume.VolumeParams{brightness:ParseI64(values.Get(0)),contrast:ParseI64(values.Get(1)),
+            saturation:ParseI64(values.Get(2)),vignette_strength:ParseI64(values.Get(3)),vignette_radius:ParseI64(values.Get(4)),
+            bloom_threshold:ParseI64(values.Get(5)),bloom_strength:ParseI64(values.Get(6)),tonemap:values.Get(7)=="true"};
+        Assert(volume.VolumeRender(source,scratch,output,p).ok);
+        let channels=expected.Get(i);
+        var j:int32=0;
+        while(j<channels.Len()){AssertEq(output.rgb.Get(j),channels.Get(j));j+=1;}
+        AssertEq(m.baseline,baseline);
+        AssertEq(m.revision,revision);
+        i+=1;
+    }
+    post.Click(m,"white");AssertEq(m.index,4);
+    post.Click(m,"undo");AssertEq(m.values.Get(0),"-128");
+    post.Click(m,"redo");AssertEq(m.values.Get(0),"128");
+    post.Click(m,"reset");Assert(!post.Dirty(m));
+}
+
+@Test
+fn PosixStaticDraftSaveCreatesAndPreservesExternalRevision(){
+    if(host.IsWindows()){return;}
+    let fixture=Sys.FsTempDir("post-settings");
+    CheckedFs(fixture);
+    let temporary=Json.AsString(Json.Get(fixture,"value"));
+    let prior=Json.AsString(Json.Get(Sys.FsRoot(),"value"));
+    Assert(temporary!="" && temporary!=prior);
+    CheckedFs(Sys.FsSetRoot(temporary));
+    let root=Json.AsString(Json.Get(Sys.FsRoot(),"value"));
+    CheckedFs(Sys.FsMkdir("assets"));
+    let path=root+"/assets/post.json";
+    let view=post.View();
+    post.Open(view,root+"/");
+    Assert(view.valid && !post.Dirty(view) && view.revision=="");
+    post.Click(view,"black");
+    Assert(post.Dirty(view) && host.Absent(path));
+    post.Click(view,"undo");
+    Assert(!post.Dirty(view) && host.Absent(path));
+    post.Click(view,"redo");
+    let black=post.Encode(view.values);
+    post.Click(view,"save");
+    Assert(view.message=="saved" && !post.Dirty(view));
+    AssertEq(view.revision,Crypto.Sha256(black));
+    AssertEq(DiskPost(),black);
+    AssertEq(host.ListDir(root+"/assets").Len(),1);
+
+    post.Click(view,"white");
+    Assert(post.Dirty(view) && DiskPost()==black);
+    let white=post.Encode(view.values);
+    let savedIndex=view.index;
+    CheckedFs(Sys.FsWriteTextAtomic("assets/post.json",BASE));
+    post.Click(view,"save");
+    Assert(view.conflict && post.Dirty(view) && view.index==savedIndex);
+    AssertEq(post.Encode(view.values),white);
+    AssertEq(view.revision,Crypto.Sha256(black));
+    AssertEq(DiskPost(),BASE);
+    post.Click(view,"undo");
+    Assert(!post.Dirty(view) && DiskPost()==BASE);
+
+    let reload=post.View();
+    post.Open(reload,root);
+    Assert(reload.valid && !post.Dirty(reload));
+    post.Click(reload,"white");
+    post.Click(reload,"save");
+    Assert(reload.message=="saved" && !post.Dirty(reload) && DiskPost()==white);
+    AssertEq(host.ListDir(root+"/assets").Len(),1);
 }
 
 @Test

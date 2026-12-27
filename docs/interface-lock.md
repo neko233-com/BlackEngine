@@ -723,6 +723,8 @@ pub fn box_blur(img: Image, radius: int64)
 pub fn post_apply(img: Image, scratch: Image, s: PostSettings)   // bloom -> tonemap -> vignette -> saturation -> gamma
 ```
 
+`PostComponentsRender(src, scratch, dst, params, stack, presentation_ms) -> VolumeStats` 在 `PostVolume.VolumeRender` 之后按添加顺序合成黑、白和灰度闪屏。输入是明确的呈现毫秒数。采样和渲染保留实例，以便预览反向寻帧。实时调用方可显式调用 `PostComponentStack.RetireBefore(presentation_ms)` 回收已结束的实例。输出使用同一个 `dst`，深度按照原图精确复制。内部 `Image.StoreDepth(index, value: float64)` 保留未绘制像素的 `1.0` 深度值。
+
 ### 4.12 `scene/ObjLoader.wang`
 
 ```wang

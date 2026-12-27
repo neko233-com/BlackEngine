@@ -61,7 +61,7 @@ foreach($c in $Commands){
         if($c -cnotmatch '\A(?:capture|(?:seek|span)=[0-9]{1,9})\z'){throw "Invalid audio preview token: $c"}
         continue
     }
-    if($c -cnotmatch '\A(?:capture|auto|color=[a-fA-F0-9]{6}|(?:seek|step|bloom|saturation|fov|roughness|metallic)=[0-9]{1,6})\z'){
+    if($c -cnotmatch '\A(?:capture|auto|flash=(?:mono|black|white|off)|color=[a-fA-F0-9]{6}|(?:seek|step|bloom|saturation|fov|roughness|metallic)=[0-9]{1,6})\z'){
         throw "Invalid preview token: $c"
     }
 }
@@ -134,7 +134,13 @@ try {
                 $frame
                 return
             }
-            $command=$prefix+" seek=$($frame.time_ms) fov=$($frame.fov) bloom=$($frame.bloom) saturation=$($frame.saturation) color=$($frame.color)"
+            $command=$prefix
+            if($frame.Contains('flash')){
+                if($frame.flash -cnotin 'mono','black','white' -or $frame.flash_start_ms -isnot [long] -or
+                    $frame.flash_start_ms -lt 0 -or $frame.flash_start_ms -gt 4000){throw 'Unexpected flash metadata'}
+                $command+=" seek=$($frame.flash_start_ms) flash=$($frame.flash)"
+            }
+            $command+=" seek=$($frame.time_ms) fov=$($frame.fov) bloom=$($frame.bloom) saturation=$($frame.saturation) color=$($frame.color)"
             if($Mode -eq 'material'){$command+=" roughness=$($frame.roughness) metallic=$($frame.metallic)"}
             $frame.command=$command+' capture'
             $frame

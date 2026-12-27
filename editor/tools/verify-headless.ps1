@@ -103,8 +103,8 @@ try {
     }else{ $entries=$targets }
     foreach($file in $entries){
         $entry=Get-Item -LiteralPath "$root/$file"
-        # FBX shares a byte-only fixture with the engine's importer tests.
-        if($entry.LinkType -or (Get-Content -LiteralPath $entry.FullName -Raw) -match '(?i)\b(window|maximized_window|open_mode|SetForegroundWindow|CreateWindowExW|SendInput|SetCursorPos)\s*\(|\bPtr\s*\.\s*(Resolve|Call\w*)\b|\bextern\s+"|\bimport\s+"(?!\.\./src/|\.\./\.\./tests/FbxPreviewFixture\.wang")'){
+        # The FBX fixture and CPU image and volume references are shared with the engine tests.
+        if($entry.LinkType -or (Get-Content -LiteralPath $entry.FullName -Raw) -match '(?i)\b(window|maximized_window|open_mode|SetForegroundWindow|CreateWindowExW|SendInput|SetCursorPos)\s*\(|\bPtr\s*\.\s*(Resolve|Call\w*)\b|\bextern\s+"|\bimport\s+"(?!\.\./src/|\.\./\.\./(?:tests/FbxPreviewFixture|src/core/Image|src/render/PostVolume)\.wang")'){
             throw "Review potentially interactive test: $file"
         }
     }
