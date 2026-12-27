@@ -1,0 +1,153 @@
+// BE's native model instance. Only the caller-supplied, pinned Purism Core
+// library is loaded. It evaluates MOC3; drawing is owned by the host.
+import binary;
+import "Live2D.wang" as motion;
+@Version("1")
+
+pub fn Float(p:ptr,i:int32)->float64{
+    return Math.Float32FromBits(Ptr.LoadI32(Ptr.Add(p,i*4)) as uint32);
+}
+pub fn Put(p:ptr,i:int32,x:float64){
+    Ptr.StoreI32(Ptr.Add(p,i*4),Math.Float32ToBits(x as float32) as int64);
+}
+pub fn Int(p:ptr,i:int32)->int32{return Ptr.LoadI32(Ptr.Add(p,i*4)) as int32;}
+pub fn Address(p:ptr,i:int32)->ptr{return Ptr.LoadPtr(Ptr.Add(p,i*8));}
+pub fn Transfer(p:ptr,data:bytes){
+    var i:int32=0;
+    while(i<=data.Len()-4){
+        Ptr.StoreI32(Ptr.Add(p,i),binary.read_le(data,i,4));i+=4;
+    }
+    if(i<data.Len()){Ptr.StoreI32(Ptr.Add(p,i),binary.read_le(data,i,data.Len()-i));}
+}
+fn Align(base:ptr,boundary:int64)->ptr{
+    let slot=Ptr.Alloc(8);Ptr.StorePtr(slot,base);
+    let bits=Ptr.LoadI64(slot);Ptr.Free(slot);
+    return Ptr.Add(base,(boundary-bits%boundary)%boundary);
+}
+
+pub class Mesh {
+    n:int32;count:int32;texture:int32;flags:int32;
+    positions:ptr;uv:ptr;indices:ptr;masks:List<int32>;
+}
+pub class Actor {
+    error:string;library:string;mocBase:ptr;modelBase:ptr;model:ptr;
+    width:float64;height:float64;originX:float64;originY:float64;ppu:float64;
+    values:ptr;minimum:ptr;maximum:ptr;defaults:ptr;parameters:List<string>;
+    parts:ptr;partIds:List<string>;initialParts:List<float64>;
+    meshes:List<Mesh>;order:List<int32>;opacity:ptr;dynamic:ptr;ranks:ptr;
+    multiply:ptr;screen:ptr;reset:ptr;update:ptr;lastError:ptr;
+    triangles:int64;masked:int32;vertices:int64;
+
+    pub fn Close(){
+        if(!Ptr.IsNull(self.modelBase)){Ptr.Free(self.modelBase);self.modelBase=Ptr.Null();}
+        if(!Ptr.IsNull(self.mocBase)){Ptr.Free(self.mocBase);self.mocBase=Ptr.Null();}
+        self.model=Ptr.Null();self.meshes.Clear();self.order.Clear();
+        self.parameters.Clear();self.partIds.Clear();self.initialParts.Clear();
+    }
+    fn Get(name:string)->ptr{return Ptr.CallPtr(Ptr.Resolve(self.library,"csmGet"+name),self.model);}
+    fn Count(name:string)->int32{return Ptr.CallI32(Ptr.Resolve(self.library,"csmGet"+name+"Count"),self.model) as int32;}
+    fn Bind(raw:bytes,textures:int32)->string{
+        if(raw.Len()<704 || raw.Len()>134217728 || binary.read_be(raw,0,4)!=0x4d4f4333){return "invalid MOC3 header";}
+        if(textures<1 || textures>256){return "invalid texture count";}
+        self.mocBase=Ptr.Alloc(raw.Len()+68);
+        if(Ptr.IsNull(self.mocBase)){return "MOC3 allocation";}
+        let blob=Align(self.mocBase,64);Transfer(blob,raw);
+        if(Ptr.CallI32(Ptr.Resolve(self.library,"csmHasMocConsistency"),blob,raw.Len())!=1){return "MOC3 consistency check failed";}
+        let moc=Ptr.CallPtr(Ptr.Resolve(self.library,"csmReviveMocInPlace"),blob,raw.Len());
+        if(Ptr.IsNull(moc)){return "MOC3 version or data unsupported";}
+        let size=Ptr.CallI32(Ptr.Resolve(self.library,"csmGetSizeofModel"),moc);
+        if(size<=0 || size>268435456){return "model size limit";}
+        self.modelBase=Ptr.Alloc(size+16);
+        if(Ptr.IsNull(self.modelBase)){return "model allocation";}
+        self.model=Ptr.CallPtr(Ptr.Resolve(self.library,"csmInitializeModelInPlace"),moc,Align(self.modelBase,16),size);
+        if(Ptr.IsNull(self.model)){return "model creation failed";}
+        if(self.Count("Offscreen")!=0){return "offscreen layer composition unsupported";}
+        let info=Ptr.Alloc(20);
+        Ptr.CallVoid(Ptr.Resolve(self.library,"csmReadCanvasInfo"),self.model,info,Ptr.Add(info,8),Ptr.Add(info,16));
+        self.width=Float(info,0);self.height=Float(info,1);
+        self.originX=Float(info,2);self.originY=Float(info,3);self.ppu=Float(info,4);Ptr.Free(info);
+        if(!(self.width>0.0 && self.width<=1000000.0 && self.height>0.0 && self.height<=1000000.0 &&
+          self.ppu>0.0 && self.ppu<=1000000.0 && Math.Abs(self.originX)<=1000000.0 && Math.Abs(self.originY)<=1000000.0)){
+            return "invalid canvas";
+        }
+        let pc=self.Count("Parameter");let nodes=self.Count("Part");let n=self.Count("Drawable");
+        if(pc<0 || pc>16384 || nodes<0 || nodes>16384 || n<1 || n>8192){return "model limits";}
+        let ids=self.Get("ParameterIds");let parts=self.Get("PartIds");
+        self.values=self.Get("ParameterValues");self.minimum=self.Get("ParameterMinimumValues");
+        self.maximum=self.Get("ParameterMaximumValues");self.defaults=self.Get("ParameterDefaultValues");
+        self.parts=self.Get("PartOpacities");
+        for i in 0..pc{self.parameters.Push(Ptr.ReadCstr(Address(ids,i)));}
+        for i in 0..nodes{
+            self.partIds.Push(Ptr.ReadCstr(Address(parts,i)));self.initialParts.Push(Float(self.parts,i));
+        }
+        self.ranks=self.Get("RenderOrders");self.opacity=self.Get("DrawableOpacities");
+        self.dynamic=self.Get("DrawableDynamicFlags");
+        self.multiply=self.Get("DrawableMultiplyColors");self.screen=self.Get("DrawableScreenColors");
+        let flags=self.Get("DrawableConstantFlags");let texture=self.Get("DrawableTextureIndices");
+        let counts=self.Get("DrawableVertexCounts");let indices=self.Get("DrawableIndices");
+        let lengths=self.Get("DrawableIndexCounts");let positions=self.Get("DrawableVertexPositions");
+        let uvs=self.Get("DrawableVertexUvs");let maskCounts=self.Get("DrawableMaskCounts");
+        let maskSlots=self.Get("DrawableMasks");let modes=self.Get("DrawableBlendModes");
+        var maskTotal:int64=0;
+        for i in 0..n{
+            let verts=Int(counts,i);let count=Int(lengths,i);let slot=Int(texture,i);let masks=Int(maskCounts,i);
+            if(verts<0 || verts>65536 || count<0 || count%3!=0 || slot<0 || slot>=textures || masks<0 || masks>n){
+                return "invalid drawable table";
+            }
+            self.vertices+=verts;self.triangles+=count/3;maskTotal+=masks;
+            if(self.vertices>4194304 || self.triangles>4194304 || maskTotal>65536){return "mesh budget exceeded";}
+            let face=new Mesh{n:verts,count:count,texture:slot,flags:Ptr.LoadU8(Ptr.Add(flags,i)) as int32,
+                positions:Address(positions,i),uv:Address(uvs,i),indices:Address(indices,i),masks:List.New()};
+            if(Int(modes,i)<0 || Int(modes,i)>2){return "advanced blending unsupported";}
+            if(count>0 && (Ptr.IsNull(face.positions) || Ptr.IsNull(face.uv) || Ptr.IsNull(face.indices))){return "missing geometry";}
+            for j in 0..count{
+                let a=Ptr.Add(face.indices,2*j);
+                if(Ptr.LoadU8(a)+256*Ptr.LoadU8(Ptr.Add(a,1))>=verts){return "triangle outside vertex array";}
+            }
+            if(masks>0){self.masked+=1;}
+            for j in 0..masks{
+                let m=Int(Address(maskSlots,i),j);
+                if(m<0 || m>=n || m==i){return "invalid mask reference";}
+                face.masks.Push(m);
+            }
+            self.order.Push(i);self.meshes.Push(face);
+        }
+        self.reset=Ptr.Resolve(self.library,"csmResetDrawableDynamicFlags");
+        self.update=Ptr.Resolve(self.library,"csmUpdateModel");
+        self.lastError=Ptr.Resolve(self.library,"csmGetLastError");
+        return "";
+    }
+    pub fn Apply(state:motion.State)->bool{
+        if(Ptr.IsNull(self.model)){return false;}
+        for i in 0..self.parameters.Len(){
+            let id=self.parameters.Get(i);
+            var value=state.values.GetOr(id,Float(self.defaults,i));
+            if(value<Float(self.minimum,i)){value=Float(self.minimum,i);}
+            if(value>Float(self.maximum,i)){value=Float(self.maximum,i);}
+            Put(self.values,i,value);
+        }
+        for i in 0..self.partIds.Len(){
+            Put(self.parts,i,state.parts.GetOr(self.partIds.Get(i),self.initialParts.Get(i)));
+        }
+        Ptr.CallVoid(self.reset,self.model);Ptr.CallVoid(self.update,self.model);
+        if(Ptr.CallI32(self.lastError,self.model)!=0){self.error="model update failed";return false;}
+        // Render orders are a permutation for models without offscreen groups.
+        for i in 0..self.order.Len(){self.order.Set(i,-1);}
+        for i in 0..self.meshes.Len(){
+            let pos=Int(self.ranks,i);
+            if(pos<0 || pos>=self.order.Len() || self.order.Get(pos)!= -1){self.error="invalid render order";return false;}
+            self.order.Set(pos,i);
+        }
+        return true;
+    }
+}
+pub fn Open(library:string,data:bytes,textures:int32)->Actor{
+    let a=new Actor{error:"",library:library,mocBase:Ptr.Null(),modelBase:Ptr.Null(),model:Ptr.Null(),
+        width:0.0,height:0.0,originX:0.0,originY:0.0,ppu:0.0,values:Ptr.Null(),minimum:Ptr.Null(),maximum:Ptr.Null(),
+        defaults:Ptr.Null(),parameters:List.New(),parts:Ptr.Null(),partIds:List.New(),initialParts:List.New(),
+        meshes:List.New(),order:List.New(),opacity:Ptr.Null(),dynamic:Ptr.Null(),ranks:Ptr.Null(),
+        multiply:Ptr.Null(),screen:Ptr.Null(),reset:Ptr.Null(),update:Ptr.Null(),lastError:Ptr.Null(),triangles:0,masked:0,vertices:0};
+    a.error=a.Bind(data,textures);
+    if(a.error!=""){a.Close();}
+    return a;
+}

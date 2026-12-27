@@ -46,6 +46,29 @@ function Copy-BeFocusedInputs([string]$Root,[string]$Destination,[string[]]$Test
     $extras=@{
         'FontHostWiring.test.wang'=@('assets/fonts/NotoSansSC-Regular.ttf')
     }
+    if($Tests -contains 'OptionalPackages.test.wang'){
+        # These tests inspect the local catalog. Stage only its manifests,
+        # declared entry files and explicit presence checks, never demos' assets.
+        $catalog=[IO.File]::ReadAllText("$Root/src/tools/OptionalPackages.wang")
+        $inputs=@(
+            foreach($folder in 'templates/sources/demo2d','templates/sources/demo3d','examples/ChronoArena',
+                'examples/optional-gameplay','packages/asset-library/examples/field-guide'){
+                "$folder/wang.toml"
+                if([IO.File]::Exists("$Root/$folder/wang.lock")){"$folder/wang.lock"}
+            }
+            foreach($row in [regex]::Matches($catalog,'c\.Local\("[\w_]+","[\w-]+","([\w-]+)","([\w./-]+\.wang)"')){
+                $folder="packages/$($row.Groups[1].Value)"
+                "$folder/wang.toml"
+                $entry=[IO.Path]::GetFullPath("$Root/$folder/$($row.Groups[2].Value)")
+                $rel=[IO.Path]::GetRelativePath($Root,$entry).Replace('\','/')
+                if($rel -cnotmatch '^(src|packages)/'){throw 'Unexpected local package entry'}
+                $rel
+            }
+            'packages/wang-gltf/src/SkinPose.wang','src/render/SkinUpload.wang','src/render/SkinBatches.wang',
+            'src/core/Image.wang','src/core/Bmath.wang','src/core/Scene.wang'
+        )
+        $extras['OptionalPackages.test.wang']=@($inputs|Where-Object {$files.Add($_)})
+    }
     foreach ($test in $Tests) {
         $leaf=[IO.Path]::GetFileName($test)
         if (!$extras.ContainsKey($leaf)) { continue }

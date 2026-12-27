@@ -1,0 +1,167 @@
+// Native Live2D viewer and frame capture. No game scripts or browser.
+import gui;
+import binary;
+import fs;
+import png;
+import "../../packages/BlackEngine-Live2D/src/Live2D.wang" as live;
+import "../../packages/BlackEngine-Live2D/src/Native.wang" as native;
+import "../../src/graphics/Live2DGL.wang" as gl;
+import "../../src/core/PngDecode.wang" as image;
+@Version("1")
+
+class File{start:int32;end:int32;}
+class Bundle{
+    files:Map<string,File>;names:List<string>;
+    fn Read(data:bytes)->bool{
+        if(data.Len()<8 || binary.read_be(data,0,4)!=0x4c324431){return false;}
+        let length=binary.read_le(data,4,4);
+        if(length<2 || length>4194304 || length>data.Len()-8){return false;}
+        var at=8+(length as int32);
+        let table=Json.Parse(data.Slice(8,at).AsString());
+        let files=Json.Get(table,"files");
+        if(Json.AsString(Json.Get(table,"format"))!="be.live2d/1" || Json.Len(files)<2 || Json.Len(files)>4097){return false;}
+        for i in 0..(Json.Len(files) as int32){
+            let f=Json.Get(files,"["+ToString(i)+"]");
+            let n=Json.AsI64(Json.Get(f,"bytes"));let name=Json.AsString(Json.Get(f,"name"));
+            if(n<1 || n>134217728 || n>data.Len()-at || name=="" || self.files.Has(name)){return false;}
+            self.files.Set(name,new File{start:at,end:at+(n as int32)});
+            self.names.Push(name);at+=n as int32;
+        }
+        return at==data.Len();
+    }
+    fn BytesFor(raw:bytes,name:string)->bytes{
+        if(!self.files.Has(name)){return Bytes.New(0);}
+        let f=self.files.Get(name);return raw.Slice(f.start,f.end);
+    }
+}
+fn LoadSignals(p:live.Player,b:Bundle,data:bytes,config:json){
+    let model=b.BytesFor(data,b.names.Get(0)).AsString();
+    if(!p.LoadModel(model,b.names)){Panic(p.error);}
+    let expression=Json.AsString(Json.Get(config,"expression"));
+    if(expression!=""){
+        for i in 0..p.model.expressions.Len(){
+            let e=p.model.expressions.Get(i);
+            if(e.name==expression && !p.LoadExpression(b.BytesFor(data,e.file).AsString())){Panic(p.error);}
+        }
+        if(!p.expression.ok){Panic("Unknown Live2D expression");}
+    }
+    if(Json.Has(config,"motion")){
+        let group=Json.AsString(Json.Get(config,"motion"));
+        var selected=Json.AsI64(Json.Get(config,"index"));
+        for i in 0..p.model.motions.Len(){
+            let item=p.model.motions.Get(i);
+            if(item.name==group){
+                if(selected==0 && !p.LoadMotion(b.BytesFor(data,item.file).AsString())){Panic(p.error);}
+                selected-=1;
+            }
+        }
+        if(!p.motion.ok){Panic("Unknown Live2D motion");}
+    }
+}
+fn Seed(actor:native.Actor,state:live.State){
+    for i in 0..actor.parameters.Len(){
+        Assert(state.Set(actor.parameters.Get(i),native.Float(actor.defaults,i)));
+    }
+}
+fn Groups(state:live.State,model:live.Model){
+    if(state.model.Has("EyeBlink")){
+        for i in 0..model.eyeBlink.Len(){state.Set(model.eyeBlink.Get(i),state.ModelValue("EyeBlink"));}
+    }
+    if(state.model.Has("LipSync")){
+        for i in 0..model.lipSync.Len(){state.Set(model.lipSync.Get(i),state.ModelValue("LipSync"));}
+    }
+}
+fn Save(r:gl.Renderer){
+    let pixels=r.Pixels();let w=r.width;let h=r.height;
+    Assert(pixels.Len()==w*h*4);
+    let file=png.encode_rgba8(pixels,0,w,h,w*4,png.encoded_len_rgba8(w,h));
+    Assert(file.ok);
+    Assert(Json.AsBool(Json.Get(Sys.FsWriteByteBuf("frame.png",file.data),"ok")));
+}
+fn main(){
+    let config=Json.Parse(fs.read_text("view.json"));
+    let raw=Sys.FsReadByteBuf("be-live2d.bin");
+    let bundle=new Bundle{files:Map.New(),names:List.New()};
+    if(!bundle.Read(raw)){Panic("Invalid Live2D bundle");}
+    let player=live.New();
+    LoadSignals(player,bundle,raw,config);
+    let meta=player.model;
+    let args=Os.Args();
+    if(args.Len()!=1){Panic("Live2D requires the verified evaluator path");}
+    let actor=native.Open(args.Get(0),bundle.BytesFor(raw,meta.moc),meta.textures.Len());
+    if(actor.error!=""){Panic(actor.error);}
+    let parameters=Json.Get(config,"parameters");
+    let ids:List<string> = List.New();let values:List<float64> = List.New();
+    for i in 0..(Json.Len(parameters) as int32){
+        let arg=Json.Get(parameters,"["+ToString(i)+"]");
+        let id=Json.AsString(Json.Get(arg,"id"));
+        if(!actor.parameters.Contains(id)){Panic("Unknown Live2D parameter: "+id);}
+        ids.Push(id);values.Push(Json.AsF64(Json.Get(arg,"value")));
+    }
+    let capture=Json.AsBool(Json.Get(config,"capture"));
+    let limit=Json.AsI64(Json.Get(config,"frames"));
+    let weight=Json.AsF64(Json.Get(config,"weight"));
+    let ms=Json.AsI64(Json.Get(config,"sampleMs"));
+    let width=Json.AsI64(Json.Get(config,"width"));let height=Json.AsI64(Json.Get(config,"height"));
+    if(width<1 || height<1 || width>8192 || height>8192 || width*height>16777216){Panic("Invalid Live2D size");}
+    var windowWidth=width;var windowHeight=height;
+    if(capture){windowWidth=480;windowHeight=270;}
+    let v=gui.window("BlackEngine Live2D",windowWidth,windowHeight);
+    gui.poll(v);Assert(gui.activate(v));
+    let renderer=gl.New();
+    var budget:int32=33554432;
+    for i in 0..meta.textures.Len(){
+        let tex=image.Decode(bundle.BytesFor(raw,meta.textures.Get(i)),budget);
+        Assert(tex.ok && tex.width<=4096 && tex.height<=4096);
+        budget-=tex.width*tex.height;
+        Assert(renderer.AddTexture(tex.width,tex.height,tex.data));
+    }
+    let state=live.Parameters();
+    let start=Time.NowMs();
+    var frame:int64=0;var ok=true;
+    while(!v.close && (limit==0 || frame<limit)){
+        gui.poll(v);
+        if(v.close || v.key==27){break;}
+        if(v.width<1 || v.height<1){Time.SleepMs(10);continue;}
+        let tick=Time.NowMs();
+        var elapsed=ms;
+        if(!capture){elapsed+=tick-start;}
+        state.parts.Clear();state.model.Clear();Seed(actor,state);
+        if(player.motion.ok){Assert(state.Sample(player.motion,(elapsed as float64)/1000.0));Groups(state,meta);}
+        if(player.expression.ok){Assert(state.Apply(player.expression,weight));}
+        if(!capture && !player.motion.ok){
+            let x=(v.host.x as float64)/(v.width as float64)-0.5;
+            let y=0.5-(v.host.y as float64)/(v.height as float64);
+            if(state.values.Has("ParamAngleX")){state.Set("ParamAngleX",60.0*x);}
+            if(state.values.Has("ParamAngleY")){state.Set("ParamAngleY",60.0*y);}
+        }
+        for i in 0..ids.Len(){Assert(state.Set(ids.Get(i),values.Get(i)));}
+        if(!actor.Apply(state)){ok=false;break;}
+        var w=v.width;var h=v.height;
+        if(capture){w=width;h=height;}
+        gui.begin(v);
+        if(!renderer.Draw(actor,w as int32,h as int32,capture,state.model.GetOr("Opacity",1.0))){ok=false;break;}
+        frame+=1;
+        if(capture){if(frame==limit){Save(renderer);}}
+        else{
+            gui.present(v);
+            let spare=16-(Time.NowMs()-tick);if(spare>0){Time.SleepMs(spare as int32);}
+        }
+    }
+    let report=Json.Object();
+    Json.Put(report,"ok",Json.FromBool(ok && frame>0));
+    Json.Put(report,"backend",Json.FromString(gui.backend(v)));
+    Json.Put(report,"drawables",Json.FromI64(actor.meshes.Len()));
+    Json.Put(report,"submitted",Json.FromI64(renderer.submitted));
+    Json.Put(report,"masked",Json.FromI64(actor.masked));
+    Json.Put(report,"maskPasses",Json.FromI64(renderer.maskPasses));
+    Json.Put(report,"triangles",Json.FromI64(actor.triangles));
+    Json.Put(report,"vertices",Json.FromI64(actor.vertices));
+    Json.Put(report,"frames",Json.FromI64(frame));
+    Json.Put(report,"elapsedMs",Json.FromI64(Time.NowMs()-start));
+    let names=Json.Array();
+    for i in 0..actor.parameters.Len(){Json.Push(names,Json.FromString(actor.parameters.Get(i)));}
+    Json.Put(report,"parameters",names);
+    renderer.Close();actor.Close();gui.shutdown(v);
+    Io.Println(Json.Stringify(report));
+}

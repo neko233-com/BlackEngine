@@ -26,9 +26,35 @@ if (!(Test-Path -LiteralPath $Stage -PathType Container)) {
     throw "Stage directory missing: $Stage"
 }
 $work = Join-Path ([IO.Path]::GetTempPath()) ("be-game-wasm-" + [guid]::NewGuid().ToString('N'))
+$savedImports=[Collections.Generic.List[object]]::new()
 try {
     [void][IO.Directory]::CreateDirectory($work)
     $compileEntry = $entryItem.FullName
+    # The Web source bundle has no package alias table. Bind the verified
+    # Live2D sources in the private gameplay snapshot only. WBC keeps the
+    # original import and its archive link.
+    $webRoot=$entryItem.Directory.Parent.FullName
+    $liveRoot="$webRoot/vendor/BlackEngine-Live2D"
+    if(($ProjectGameplay -or $MiniGame) -and [IO.Directory]::Exists($liveRoot)){
+        foreach($rel in 'wang.toml','src/Live2D.wang','src/Document.wang'){
+            if((Get-BeSha256File "$liveRoot/$rel") -cne (Get-BeSha256File "$root/packages/BlackEngine-Live2D/$rel")){
+                throw "Unverified staged Live2D file: $rel"
+            }
+        }
+        foreach($file in Get-ChildItem -LiteralPath "$webRoot/src/project" -File -Filter '*.wang' -Recurse){
+            $body=[IO.File]::ReadAllText($file.FullName)
+            $relative=[IO.Path]::GetRelativePath($file.DirectoryName,"$liveRoot/src/Live2D.wang").Replace('\','/')
+            $resolved=[regex]::Replace($body,'(?m)^([ \t]*)import[ \t]+live2d(?:[ \t]+as[ \t]+([A-Za-z_]\w*))?[ \t]*;',{
+                param($hit)
+                $alias=if($hit.Groups[2].Success){$hit.Groups[2].Value}else{'live2d'}
+                $hit.Groups[1].Value+'import "'+$relative+'" as '+$alias+';'
+            })
+            if($body -cne $resolved){
+                $savedImports.Add(@{path=$file.FullName;bytes=[IO.File]::ReadAllBytes($file.FullName);staged=$resolved})
+                [IO.File]::WriteAllText($file.FullName,$resolved)
+            }
+        }
+    }
     $apiFile = 'PlayerGeometry.wang'
     if (($ProjectGameplay -or $MiniGame) -and [IO.File]::Exists("$($entryItem.DirectoryName)/WebSession.wang")) {
         $apiFile='WebSession.wang'
@@ -193,5 +219,10 @@ fn main() {
         projectGameplay = [bool]$ProjectGameplay
     } | ConvertTo-Json -Compress
 } finally {
+    foreach($snapshot in $savedImports){
+        if([IO.File]::Exists($snapshot.path) -and [IO.File]::ReadAllText($snapshot.path) -ceq $snapshot.staged){
+            [IO.File]::WriteAllBytes($snapshot.path,$snapshot.bytes)
+        }
+    }
     if (Test-Path -LiteralPath $work) { Remove-Item -LiteralPath $work -Recurse -Force }
 }

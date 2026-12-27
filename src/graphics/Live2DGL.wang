@@ -1,0 +1,228 @@
+// BlackEngine Live2D renderer. The host owns a current desktop GL 2.1+
+// compatibility context and brackets this pass outside GUI primitive batches.
+import "DesktopGL.wang" as desktop;
+import "../../packages/BlackEngine-Live2D/src/Native.wang" as native;
+@Version("1")
+
+fn Need(name:string)->ptr{
+    var p=desktop.Proc(name);
+    if(Ptr.IsNull(p) && name.Contains("Framebuffer")){p=desktop.Proc(name+"EXT");}
+    if(Ptr.IsNull(p)){Panic("Live2D needs "+name);}
+    return p;
+}
+fn Shader(kind:int64,src:string,cell:ptr)->int64{
+    let s=Ptr.CallI32(Need("glCreateShader"),kind);
+    let text=Ptr.ToCstr(src);Ptr.StorePtr(cell,text);
+    Ptr.CallVoid(Need("glShaderSource"),s,1,cell,Ptr.Null());Ptr.Free(text);
+    Ptr.CallVoid(Need("glCompileShader"),s);
+    Ptr.CallVoid(Need("glGetShaderiv"),s,35713,cell);
+    if(Ptr.LoadI32(cell)==0){
+        Ptr.CallVoid(Need("glGetShaderInfoLog"),s,1023,Ptr.Null(),cell);
+        Panic("Live2D shader: "+Ptr.ReadCstr(cell));
+    }
+    return s;
+}
+fn Program(cell:ptr)->int64{
+    let vs=Shader(35633,r#"#version 120
+attribute vec2 position;
+attribute vec2 uv;
+uniform vec4 transform;
+varying vec2 texcoord;
+void main(){
+    gl_Position=vec4(position*transform.xy+transform.zw,0.,1.);
+    texcoord=vec2(uv.x,1.-uv.y);
+}"#,cell);
+    let fs=Shader(35632,r#"#version 120
+varying vec2 texcoord;
+uniform sampler2D atlas;
+uniform sampler2D clipMap;
+uniform vec4 options;
+uniform vec4 multiplyColor;
+uniform vec4 screenColor;
+void main(){
+    vec4 color=texture2D(atlas,texcoord);
+    color.rgb*=multiplyColor.rgb;
+    color.rgb+=screenColor.rgb*(vec3(1.)-color.rgb);
+    float a=color.a*options.x;
+    if(options.y!=0.0){
+        float cover=texture2D(clipMap,gl_FragCoord.xy*options.zw).a;
+        a*=options.y>0.0?cover:1.0-cover;
+    }
+    gl_FragColor=vec4(color.rgb*a,a);
+}"#,cell);
+    let program=Ptr.CallI32(Need("glCreateProgram"));
+    let attach=Need("glAttachShader");Ptr.CallVoid(attach,program,vs);Ptr.CallVoid(attach,program,fs);
+    let bind=Need("glBindAttribLocation");
+    let name=Ptr.ToCstr("position");Ptr.CallVoid(bind,program,0,name);Ptr.Free(name);
+    let coord=Ptr.ToCstr("uv");Ptr.CallVoid(bind,program,1,coord);Ptr.Free(coord);
+    Ptr.CallVoid(Need("glLinkProgram"),program);
+    let del=Need("glDeleteShader");Ptr.CallVoid(del,vs);Ptr.CallVoid(del,fs);
+    Ptr.CallVoid(Need("glGetProgramiv"),program,35714,cell);
+    if(Ptr.LoadI32(cell)==0){Panic("Live2D shader link");}
+    return program;
+}
+fn Uniform(program:int64,name:string)->int64{
+    let label=Ptr.ToCstr(name);let loc=Ptr.CallI32(Need("glGetUniformLocation"),program,label);
+    Ptr.Free(label);Assert(loc>=0);return loc;
+}
+
+pub class Renderer {
+    width:int32;height:int32;program:int64;transform:int64;options:int64;mult:int64;screen:int64;
+    mask:int64;target:int64;color:int64;frame:int64;textures:List<int64>;
+    cell:ptr;use:ptr;active:ptr;bind:ptr;bindFrame:ptr;viewport:ptr;uniform:ptr;
+    enable:ptr;disable:ptr;enableAttr:ptr;disableAttr:ptr;attrib:ptr;draw:ptr;
+    blend:ptr;clear:ptr;error:ptr;submitted:int32;maskPasses:int32;
+
+    fn Texture(w:int32,h:int32,p:ptr)->int64{
+        Ptr.CallVoid(Need("glGenTextures"),1,self.cell);
+        let id=Ptr.LoadI32(self.cell);
+        Ptr.CallVoid(self.bind,3553,id);
+        let param=Need("glTexParameteri");
+        Ptr.CallVoid(param,3553,10241,9729);Ptr.CallVoid(param,3553,10240,9729);
+        Ptr.CallVoid(param,3553,10242,33071);Ptr.CallVoid(param,3553,10243,33071);
+        Ptr.CallVoid(Need("glTexImage2D"),3553,0,32856,w,h,0,6408,5121,p);
+        return id;
+    }
+    fn Target(tex:int64)->int64{
+        Ptr.CallVoid(Need("glGenFramebuffers"),1,self.cell);
+        let id=Ptr.LoadI32(self.cell);Ptr.CallVoid(self.bindFrame,36160,id);
+        Ptr.CallVoid(Need("glFramebufferTexture2D"),36160,36064,3553,tex,0);
+        if(Ptr.CallI32(Need("glCheckFramebufferStatus"),36160)!=36053){Panic("Live2D framebuffer incomplete");}
+        Ptr.CallVoid(self.bindFrame,36160,0);
+        return id;
+    }
+    // Upload each PNG once. The renderer never retains the caller's pixel buffer.
+    pub fn AddTexture(w:int32,h:int32,rgba:bytes)->bool{
+        if(Ptr.IsNull(self.cell) || w<1 || h<1 || w>4096 || h>4096 || rgba.Len()!=w*h*4 || self.textures.Len()>=256){return false;}
+        let p=Ptr.Alloc(rgba.Len()+4);if(Ptr.IsNull(p)){return false;}
+        native.Transfer(p,rgba);
+        Ptr.CallVoid(self.active,33984);
+        let id=self.Texture(w,h,p);Ptr.Free(p);
+        self.textures.Push(id);return id!=0 && Ptr.CallI32(self.error)==0;
+    }
+    fn Quad(slot:int64,x:float64,y:float64,z:float64,w:float64){
+        native.Put(self.cell,0,x);native.Put(self.cell,1,y);
+        native.Put(self.cell,2,z);native.Put(self.cell,3,w);
+        Ptr.CallVoid(self.uniform,slot,1,self.cell);
+    }
+    fn Pass(actor:native.Actor,index:int32,clip:float64,alpha:float64,w:int32,h:int32,maskPass:bool){
+        let face=actor.meshes.Get(index);
+        if(face.count==0){return;}
+        Ptr.CallVoid(self.bind,3553,self.textures.Get(face.texture));
+        Ptr.CallVoid(self.attrib,0,2,5126,0,0,face.positions);
+        Ptr.CallVoid(self.attrib,1,2,5126,0,0,face.uv);
+        Ptr.CallVoid(self.uniform,self.mult,1,Ptr.Add(actor.multiply,16*index));
+        Ptr.CallVoid(self.uniform,self.screen,1,Ptr.Add(actor.screen,16*index));
+        self.Quad(self.options,alpha,clip,1.0/(w as float64),1.0/(h as float64));
+        if(!maskPass && face.flags%2==1){Ptr.CallVoid(self.blend,1,1,0,1);}
+        else if(!maskPass && face.flags/2%2==1){Ptr.CallVoid(self.blend,774,771,0,1);}
+        else{Ptr.CallVoid(self.blend,1,771,1,771);}
+        Ptr.CallVoid(self.draw,4,face.count,5123,face.indices);
+    }
+    // Offscreen and preview share the identical mesh submission path.
+    pub fn Draw(actor:native.Actor,w:int32,h:int32,offscreen:bool,alpha:float64)->bool{
+        if(Ptr.IsNull(self.cell) || Ptr.IsNull(actor.model) || w<1 || h<1 || w>8192 || h>8192 ||
+           !(alpha>=0.0 && alpha<=1.0)){return false;}
+        for i in 0..actor.meshes.Len(){if(actor.meshes.Get(i).texture>=self.textures.Len()){return false;}}
+        if(w!=self.width || h!=self.height){
+            self.DropTargets();self.width=w;self.height=h;
+            Ptr.CallVoid(self.active,33984);
+            self.mask=self.Texture(w,h,Ptr.Null());self.target=self.Target(self.mask);
+            self.color=self.Texture(w,h,Ptr.Null());self.frame=self.Target(self.color);
+        }
+        var output:int64=0;if(offscreen){output=self.frame;}
+        Ptr.CallVoid(self.bindFrame,36160,output);Ptr.CallVoid(self.viewport,0,0,w,h);
+        Ptr.CallVoid(self.disable,2929);Ptr.CallVoid(self.disable,2884);Ptr.CallVoid(self.disable,3089);
+        Ptr.CallVoid(self.enable,3042);
+        Ptr.CallVoid(self.clear,16384);
+        Ptr.CallVoid(self.use,self.program);
+        Ptr.CallVoid(self.enableAttr,0);Ptr.CallVoid(self.enableAttr,1);
+        let fw=w as float64;let fh=h as float64;
+        var scale=fw/actor.width;
+        if(scale>fh/actor.height){scale=fh/actor.height;}
+        self.Quad(self.transform,2.0*scale*actor.ppu/fw,2.0*scale*actor.ppu/fh,
+            scale*(2.0*actor.originX-actor.width)/fw,scale*(actor.height-2.0*actor.originY)/fh);
+        Ptr.CallVoid(self.active,33985);Ptr.CallVoid(self.bind,3553,self.mask);Ptr.CallVoid(self.active,33984);
+        self.submitted=0;self.maskPasses=0;
+        for k in 0..actor.order.Len(){
+            let i=actor.order.Get(k);
+            let opacity=native.Float(actor.opacity,i);
+            if(Ptr.LoadU8(Ptr.Add(actor.dynamic,i))%2==0 || opacity<=0.0){continue;}
+            let face=actor.meshes.Get(i);
+            var clip=0.0;
+            if(face.masks.Len()>0){
+                Ptr.CallVoid(self.active,33985);Ptr.CallVoid(self.bind,3553,self.textures.Get(0));Ptr.CallVoid(self.active,33984);
+                Ptr.CallVoid(self.bindFrame,36160,self.target);Ptr.CallVoid(self.clear,16384);
+                for j in 0..face.masks.Len(){self.Pass(actor,face.masks.Get(j),0.0,1.0,w,h,true);}
+                self.maskPasses+=1;
+                Ptr.CallVoid(self.bindFrame,36160,output);
+                Ptr.CallVoid(self.active,33985);Ptr.CallVoid(self.bind,3553,self.mask);Ptr.CallVoid(self.active,33984);
+                clip=1.0;if(face.flags/8%2==1){clip= -1.0;}
+            }
+            self.Pass(actor,i,clip,opacity*alpha,w,h,false);self.submitted+=1;
+        }
+        Ptr.CallVoid(self.disableAttr,1);Ptr.CallVoid(self.disableAttr,0);Ptr.CallVoid(self.use,0);
+        Ptr.CallVoid(self.bind,3553,0);Ptr.CallVoid(self.blend,770,771,1,771);
+        Ptr.CallVoid(self.bindFrame,36160,0);
+        return Ptr.CallI32(self.error)==0;
+    }
+    // PNG uses straight alpha and top-down scanlines. Only read back on request.
+    pub fn Pixels()->bytes{
+        if(self.frame==0){return Bytes.New(0);}
+        let n=self.width*self.height*4;
+        let p=Ptr.Alloc(n);if(Ptr.IsNull(p)){return Bytes.New(0);}
+        Ptr.CallVoid(self.bindFrame,36160,self.frame);
+        Ptr.CallVoid(Need("glReadPixels"),0,0,self.width,self.height,6408,5121,p);
+        Ptr.CallVoid(self.bindFrame,36160,0);
+        if(Ptr.CallI32(self.error)!=0){Ptr.Free(p);return Bytes.New(0);}
+        let data=Bytes.New(n);
+        for y in 0..self.height{
+            let a=(self.height-1-y)*self.width*4;
+            for x in 0..self.width{
+                let src=Ptr.Add(p,a+4*x);let pos=4*(y*self.width+x);
+                let alpha=Ptr.LoadU8(Ptr.Add(src,3)) as int32;
+                if(alpha>0){
+                    for j in 0..3{
+                        var value=((Ptr.LoadU8(Ptr.Add(src,j)) as int32)*255+alpha/2)/alpha;
+                        if(value>255){value=255;}
+                        data[pos+j]=value;
+                    }
+                    data[pos+3]=alpha;
+                }
+            }
+        }
+        Ptr.Free(p);return data;
+    }
+    fn DropTargets(){
+        if(self.target!=0){
+            Ptr.StoreI32(self.cell,self.target);Ptr.StoreI32(Ptr.Add(self.cell,4),self.frame);
+            Ptr.CallVoid(Need("glDeleteFramebuffers"),2,self.cell);
+            Ptr.StoreI32(self.cell,self.mask);Ptr.StoreI32(Ptr.Add(self.cell,4),self.color);
+            Ptr.CallVoid(Need("glDeleteTextures"),2,self.cell);
+            self.target=0;self.frame=0;
+        }
+    }
+    pub fn Close(){
+        if(Ptr.IsNull(self.cell)){return;}
+        self.DropTargets();
+        let del=Need("glDeleteTextures");
+        while(self.textures.Len()>0){Ptr.StoreI32(self.cell,self.textures.Pop());Ptr.CallVoid(del,1,self.cell);}
+        Ptr.CallVoid(Need("glDeleteProgram"),self.program);Ptr.Free(self.cell);self.cell=Ptr.Null();
+    }
+}
+pub fn New()->Renderer{
+    let cell=Ptr.Alloc(1024);
+    let program=Program(cell);
+    let r=new Renderer{width:0,height:0,program:program,transform:Uniform(program,"transform"),options:Uniform(program,"options"),
+        mult:Uniform(program,"multiplyColor"),screen:Uniform(program,"screenColor"),mask:0,target:0,color:0,frame:0,
+        textures:List.New(),cell:cell,use:Need("glUseProgram"),active:Need("glActiveTexture"),bind:Need("glBindTexture"),
+        bindFrame:Need("glBindFramebuffer"),viewport:Need("glViewport"),uniform:Need("glUniform4fv"),
+        enable:Need("glEnable"),disable:Need("glDisable"),enableAttr:Need("glEnableVertexAttribArray"),
+        disableAttr:Need("glDisableVertexAttribArray"),attrib:Need("glVertexAttribPointer"),draw:Need("glDrawElements"),
+        blend:Need("glBlendFuncSeparate"),clear:Need("glClear"),error:Need("glGetError"),submitted:0,maskPasses:0};
+    Ptr.CallVoid(r.use,program);
+    Ptr.CallVoid(Need("glUniform1i"),Uniform(program,"atlas"),0);
+    Ptr.CallVoid(Need("glUniform1i"),Uniform(program,"clipMap"),1);
+    Ptr.CallVoid(r.use,0);
+    return r;
+}

@@ -158,6 +158,13 @@ function Get-BeDesktopPlan {
     $apps['gltf-inspect']='src/tools/GltfInspect.wang'
     $inputs=@(Get-BeDesktopInputs $root) + @(Get-BeAiAuthoringInputs $root) + @('editor/wang-release.json')
     if ($Profile -eq 'Full') {
+        $inputs+=@('tools/live2d-package.ps1','tools/live2d-native.ps1','tools/live2d-runtime.ps1',
+            'packages/BlackEngine-Live2D/wang.toml','packages/BlackEngine-Live2D/README.md',
+            'packages/BlackEngine-Live2D/src/Native.wang','src/graphics/Live2DGL.wang','editor/src/Live2DHost.wang','web/live2d.mjs')
+        if ($Target -cne 'windows-x64') {
+            $inputs+=@('packages/BlackEngine-Live2D/src/Live2D.wang','packages/BlackEngine-Live2D/src/Document.wang',
+                'src/tools/Live2DInspect.wang','tools/live2d-asset.ps1')
+        }
         $inputs+=@('tools/art-batch.ps1','tools/art-catalog.ps1','tools/art-instance.ps1','tools/art-scenes.ps1',
             'tools/art-unreal.ps1','tools/art-mesh.ps1','tools/art-skin.ps1','docs/portable-art.md','docs/asset-library.md',
             'packages/asset-library/src/ArtImport.wang','packages/asset-library/src/PortableAsset.wang',

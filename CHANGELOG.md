@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.8
+
+- Enable Live2D per project with `be package enable PROJECT live2d --model assets/hero/hero.model3.json`. It is disabled by default. The first opt-in downloads and verifies the MIT-licensed Purism Core 1.1.0 evaluator. No proprietary Cubism Core is included or required.
+- Preview models in a native desktop window, render transparent PNGs, or export a standalone desktop player. The Wang/OpenGL renderer supports parameter overrides, motion and expression sampling, drawable ordering, masks and compatible blend modes. Use the optional WebGL2 module in Web builds.
+- Verified native rendering on Apple Silicon and WebGL2 in Chrome with a CC0 model. Advanced offscreen effects, physics and automatic embedding in other native rendering backends are not supported. See [Live2D usage](https://github.com/neko233-com/BlackEngine/blob/v0.4.8/packages/BlackEngine-Live2D/README.md).
+
 ## 0.4.7
 
 - Browse local art with `be art list` and import individual paths or stable IDs with repeated `--select` arguments. Selections follow supported dependencies and preserve other entries in the same library.

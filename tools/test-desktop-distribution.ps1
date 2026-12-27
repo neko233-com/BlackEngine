@@ -31,6 +31,12 @@ foreach ($target in 'windows-x64','macos-arm64','linux-x64') {
     }
     if ($plan.withModel -or $plan.withDownloader -or 'tools/asset-guid.ps1' -cnotin $plan.files -or 'tools/asset-guid-map.ps1' -cnotin $plan.files) { throw "Core tool mismatch for $target" }
     $full=& $tool -Target $target -Profile Full | ConvertFrom-Json
+    foreach($file in 'tools/live2d-package.ps1','tools/live2d-asset.ps1','src/tools/Live2DInspect.wang',
+        'packages/BlackEngine-Live2D/wang.toml','packages/BlackEngine-Live2D/src/Live2D.wang',
+        'packages/BlackEngine-Live2D/src/Document.wang','web/live2d.mjs','tools/live2d-native.ps1','tools/live2d-runtime.ps1',
+        'editor/src/Live2DHost.wang','src/graphics/Live2DGL.wang','packages/BlackEngine-Live2D/src/Native.wang'){
+        if($file -cnotin $full.files -or $file -cin $plan.files){throw "Unexpected Live2D package selection $file for $target"}
+    }
     foreach ($file in 'tools/art-batch.ps1','tools/asset-library.ps1','packages/asset-library/src/ArtImport.wang',
         'packages/asset-library/src/UnrealPackage.wang','packages/asset-library/src/Gzip.wang','packages/wang-obj/src/lib.wang'){
         if($file -cnotin $full.files){throw "Missing art importer $file for $target"}

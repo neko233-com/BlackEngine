@@ -186,6 +186,11 @@ if ($Bundle -or $UpdateUrl -or $PublicKey) {
 
 $hostFiles = @('index.html', 'player.mjs', 'graphics.mjs', 'virtual_shadow_map_3d.mjs', 'player_vsm.wgsl', 'rt_accel.mjs', 'rt_probe.wgsl', 'temporal_gi.wgsl', 'visibility_buffer.mjs', 'visibility_buffer.wgsl', 'virtual-geometry-cull-mask.wgsl', 'live_clusters.mjs', 'webgl2.mjs', 'geometry.mjs', 'behavior.mjs', 'audio.mjs', 'updates.mjs', 'bundle.mjs', 'assetbundle.mjs', 'asset_cache.mjs', 'texture_runtime.mjs', 'scene-updates.mjs', 'player.wgsl', 'virtual-geometry.wgsl', 'virtual_geometry.mjs')
 $hostFiles += 'media.mjs'
+$live2d=$null
+if($Project -and [IO.File]::Exists("$Project/vendor/BlackEngine-Live2D/be-live2d.json")){
+    $live2d=& "$PSScriptRoot/live2d-package.ps1" -Project $Project -Action resolve
+    if($live2d.enabled){$hostFiles+='live2d.mjs'}
+}
 $presentationHost = @('presentation.mjs','presentation-render.mjs','presentation-wasm.mjs')
 $presentationData = @('presentation.json','presentation-embed.wasm','presentation.wanglib')
 if ($presentation) { $hostFiles += $presentationHost }
@@ -195,6 +200,7 @@ $gameFiles = @('game.mjs','gameplay.mjs','gameplay.wasm')
 $moduleNames = @('modules.json','gameplay.pack.json','gameplay.wanglib')
 $known = $common + $standard + $gameFiles + @('base.bemesh','main.bemesh','sprites.wgsl','particles.mjs','post.mjs','virtual-geometry.wgsl','virtual-geometry.json','virtual-geometry.bin','virtual_shadow_map_3d.mjs','player_vsm.wgsl','rt_accel.mjs','rt_probe.wgsl','temporal_gi.wgsl','visibility_buffer.mjs','visibility_buffer.wgsl','virtual-geometry-cull-mask.wgsl', 'live_clusters.mjs') + 'scene-worker.mjs'
 $known+=@('be-media.json','be-cursor.webp','be-cursor.png','be-video.mp4')
+$known+=@('live2d.mjs','be-live2d.bin','be-live2d-core.mjs','be-live2d-LICENSE.txt')
 $known+=$presentationHost+$presentationData
 if ($ModuleDirectory) { $known+=$moduleNames }
 if ($Sprites) {
@@ -221,10 +227,10 @@ $previousRuntime=[Environment]::GetEnvironmentVariable('WANG_WASM_RUNTIME','Proc
 try {
     $stage = [IO.Directory]::CreateDirectory("$($webRun.FullName)/web").FullName
     $built=$null
-    # Demo3D imports JsonWire for state checkpoints. The older CLI's embedded
+    # Demo3D and the optional Live2D package import JsonWire. The older CLI's embedded
     # browser runtime cannot resolve that package. Use the reviewed SDK bytes
     # for the entire Player build without changing the selected compiler.
-    if($presentation -or ($Game -and $Project -and !$Sprites)){
+    if($presentation -or ($Game -and $Project -and (!$Sprites -or ($live2d -and $live2d.enabled)))){
         $built=& "$root/web/build-presentation.ps1" -Stage $stage -GameplayOnly:(!$presentation) | ConvertFrom-Json
         if((Get-BeSha256File $wang) -cne $built.compilerSha256 -or
             (Get-BeSha256File $built.gameplayRuntime) -cne $built.gameplaySha256){
@@ -298,6 +304,19 @@ try {
         $html = $html.Replace('<canvas ', ('<canvas data-graphics-backend="' + $GraphicsBackend.ToLowerInvariant() + '" '))
     }
     if ($Project) {
+        if($live2d -and $live2d.enabled){
+            $runtime=& "$PSScriptRoot/live2d-runtime.ps1" -Target web
+            [IO.File]::Copy($runtime.web,"$stage/be-live2d-core.mjs")
+            [IO.File]::Copy((Join-Path (Split-Path $runtime.web) 'LICENSE'),"$stage/be-live2d-LICENSE.txt")
+            if((Get-BeSha256File "$stage/be-live2d-core.mjs") -cne $runtime.webSha256 -or
+                (Get-BeSha256File "$stage/be-live2d-LICENSE.txt") -cne $runtime.licenseSha256){throw 'Live2D Web runtime changed'}
+            [IO.File]::AppendAllText("$stage/be-live2d-core.mjs","`nexport default PurismCore;`n")
+            $files+=@('be-live2d-core.mjs','be-live2d-LICENSE.txt')
+        }
+        if($live2d -and $live2d.enabled -and $live2d.model){
+            $null=& "$PSScriptRoot/live2d-asset.ps1" -Project $Project -Asset $live2d.model -WebStage $stage
+            $files+='be-live2d.bin'
+        }
         . "$PSScriptRoot/stage-media.ps1"
         $mediaFiles=@(Copy-BePlayerMedia $Project $stage)
         if ($mediaFiles.Count) {

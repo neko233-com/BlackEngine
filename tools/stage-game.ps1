@@ -4,7 +4,7 @@
 param([Parameter(Mandatory)][string]$Project,[Parameter(Mandatory)][string]$Stage,
       [string]$Entry,[ValidateRange(1,4)][int]$Speed=1,
       [switch]$GameplayOnly,[switch]$ModuleSourcesOnly,[switch]$WindowsEmbedHost,[switch]$LinuxEmbedHost,
-      [switch]$MacMetalEmbedHost,[string[]]$ModuleFiles)
+      [switch]$MacMetalEmbedHost,[switch]$DeferLive2D,[string[]]$ModuleFiles)
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/player-boundary.ps1"
 $dir = (Get-Item -LiteralPath "$Stage/src").FullName
@@ -31,6 +31,9 @@ if ([IO.Path]::Exists("$Project/src/damage_binding.wang") -or [IO.Path]::Exists(
     [IO.File]::WriteAllText("$dir/project/damage_binding.wang",$binding)
 }
 & "$PSScriptRoot/stage-framework.ps1" -Project $Project -Stage $Stage
+if(!$DeferLive2D -and [IO.File]::Exists("$Project/vendor/BlackEngine-Live2D/be-live2d.json")){
+    & "$PSScriptRoot/live2d-package.ps1" -Project $Project -Action stage -Stage $Stage
+}
 if ($ModuleSourcesOnly) { return }
 $source = [IO.File]::ReadAllText($unit.FullName)
 $geometryLength=$source.Length

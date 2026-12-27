@@ -315,7 +315,7 @@ try {
     $stageArgs+=@($lib)
     $plan=Invoke-ModuleTool $stageArgs | ConvertFrom-Json -DateKind String
     [IO.File]::Move("$lib/wang.toml","$temp/gameplay.toml")
-    $filter=@{}
+    $filter=@{DeferLive2D=$true}
     if ($plan.managed) { $filter.ModuleFiles=$plan.files }
     if ($PlayerEntry) {
         # The normal Player and the WBC build consume one immutable snapshot.
@@ -405,6 +405,18 @@ pub fn project_restore_state(session:$bridge,snapshot:string)->int64 {
             if ($line) { Add-Content -LiteralPath "$lib/wang.toml" -Value $line -Encoding utf8NoBOM }
         }
     }
+    # External projects can live outside the package inspector's read root.
+    # Only an exact, verified project mirror selects the engine-owned source.
+    if([IO.File]::Exists("$Source/vendor/BlackEngine-Live2D/be-live2d.json")){
+        $live=& "$PSScriptRoot/live2d-package.ps1" -Action resolve -Project $Source
+        if($live.enabled -and !($libraries | Where-Object alias -CEQ live2d)){
+            $item=[pscustomobject]@{alias='live2d';state='declared';scope='path';requires='';playerCandidate=$true
+                source='packages/BlackEngine-Live2D';entry='src/Live2D.wang'}
+            $line=Copy-PlayerLibrary $item $lib
+            Add-Content -LiteralPath "$lib/wang.toml" -Value $line -Encoding utf8NoBOM
+            $libraries+=$item
+        }
+    }
     $graph="$temp/portable.json"
     if ($BuildTimings) { $graphTimer=[Diagnostics.Stopwatch]::StartNew() }
     . "$PSScriptRoot/player-boundary.ps1"
@@ -490,21 +502,21 @@ pub fn project_restore_state(session:$bridge,snapshot:string)->int64 {
     if ($CacheStatus) { $CacheStatus.Value=$hit }
     Write-Verbose "WBC cache hit=$hit key=$cacheKey"
     Assert-ModuleSet $payload
-    if ($PlayerEntry -and $plan.managed) {
+    if ($PlayerEntry -and $libraries.Count) {
         # The compiler may ignore a declared dependency after its only
         # importer is stripped. Do not forward an unused tree to the Player.
-        if ($libraries.Count) {
-            $compiled=($receipt | ConvertFrom-Json -DateKind String).compiled
-            foreach ($item in $libraries) {
-                $folder=[IO.Path]::GetFileName($item.source)
-                if (!($compiled -clike "vendor/$folder/src/*")) { continue }
-                [void][IO.Directory]::CreateDirectory("$stage/vendor")
-                Copy-Item -LiteralPath "$lib/vendor/$folder" -Destination "$stage/vendor/$folder" -Recurse
-                if ($item.state -ceq 'indirect') { continue }
-                $line=$item.alias+' = { path = "vendor/'+$folder+'" }'
-                Add-Content -LiteralPath "$stage/wang.toml" -Value $line -Encoding utf8NoBOM
-            }
+        $compiled=($receipt | ConvertFrom-Json -DateKind String).compiled
+        foreach ($item in $libraries) {
+            $folder=[IO.Path]::GetFileName($item.source)
+            if (!($compiled -clike "vendor/$folder/src/*")) { continue }
+            [void][IO.Directory]::CreateDirectory("$stage/vendor")
+            Copy-Item -LiteralPath "$lib/vendor/$folder" -Destination "$stage/vendor/$folder" -Recurse
+            if ($item.state -ceq 'indirect') { continue }
+            $line=$item.alias+' = { path = "vendor/'+$folder+'" }'
+            Add-Content -LiteralPath "$stage/wang.toml" -Value $line -Encoding utf8NoBOM
         }
+    }
+    if ($PlayerEntry -and $plan.managed) {
         $name="BeGameModules_$Platform.wang"
         [IO.File]::Copy("$lib/src/$name","$stage/src/$name",$false)
         $import='import "'+$name+'" as be_game_modules;'+[char]10

@@ -5,7 +5,8 @@
 param(
     [Parameter(Mandatory)][string]$Project,
     [Parameter(Mandatory)][string]$Asset,
-    [string]$SampleMs='0'
+    [string]$SampleMs='0',
+    [string]$WebStage
 )
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/wang.ps1"
@@ -62,8 +63,9 @@ while ($directory) {
 $marker=Get-Live2DInput 'blackengine.project.json' 4MB
 $declaration=Get-Live2DInput $Asset 4MB
 $engine=Split-Path -Parent $PSScriptRoot
-$built=Invoke-BeBuildBin -Wang (Get-Wang) -Entry (Join-Path $engine 'src/tools/Live2DInspect.wang') -OutDir (Join-Path $engine 'build/live2d-inspect') `
-    -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 180 -Root $engine
+$storage=if(Get-BeInstalledBundle){Get-BeInstalledData}else{$engine}
+$built=Invoke-BeBuildBin -Wang (Get-Wang) -Entry (Join-Path $engine 'src/tools/Live2DInspect.wang') -OutDir (Join-Path $storage 'build/live2d-inspect') `
+    -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 180 -Root $engine -SlotWaitSeconds 30
 $exe=$built.Exe.FullName
 $inventory=Invoke-Live2DPass @($Asset,'--inventory')
 $prefix=$Asset.Substring(0,$Asset.LastIndexOf('/')+1)
@@ -81,5 +83,45 @@ foreach ($pair in $inputs.GetEnumerator()) {
     if ($current.Length -ne $pair.Value.Length -or $current.LastWriteTimeUtc -ne $pair.Value.LastWriteTimeUtc) {
         throw "Live2D input changed during inspection: $($pair.Key)"
     }
+}
+if($WebStage){
+    . "$PSScriptRoot/player-boundary.ps1"
+    $selection=& "$PSScriptRoot/live2d-package.ps1" -Action resolve -Project $root
+    if(!$selection.enabled -or $selection.model -cne $Asset){throw 'Model not selected for Web export'}
+    $stage=Get-Item -LiteralPath $WebStage -Force
+    if(!$stage.PSIsContainer -or $stage.LinkType -or $stage.FullName -eq $root){throw 'Expected a fresh Web stage'}
+    $paths=@($Asset.Substring($prefix.Length))+@($inventory.files)
+    $table=[Collections.Generic.List[object]]::new()
+    foreach($path in $paths){
+        $item=$inputs[$prefix+$path]
+        Assert-BePlayerInput $item.FullName $root
+        $table.Add([ordered]@{name=$path;bytes=$item.Length})
+    }
+    $index=[ordered]@{format='be.live2d/1';files=$table}|ConvertTo-Json -Depth 4 -Compress
+    $header=[Text.Encoding]::UTF8.GetBytes($index)
+    if($header.Length -gt 4MB){throw 'Live2D file table too large'}
+    $destination=Join-Path $stage.FullName 'be-live2d.bin'
+    $out=[IO.File]::Open($destination,'CreateNew','Write','None')
+    try{
+        $out.Write([Text.Encoding]::ASCII.GetBytes('L2D1'))
+        $out.Write([BitConverter]::GetBytes([int]$header.Length))
+        $out.Write($header)
+        foreach($path in $paths){
+            $old=$inputs[$prefix+$path]
+            $item=Get-Live2DInput ($prefix+$path) 128MB
+            if($item.Length -ne $old.Length -or $item.LastWriteTimeUtc -ne $old.LastWriteTimeUtc){throw "Live2D file changed: $path"}
+            $stream=$item.OpenRead()
+            try{
+                if($path -ceq $report.moc){
+                    $signature=[byte[]]::new(4)
+                    $stream.ReadExactly($signature)
+                    if([Text.Encoding]::ASCII.GetString($signature) -cne 'MOC3'){throw 'Expected a Cubism MOC3 file'}
+                    $stream.Position=0
+                }
+                $stream.CopyTo($out)
+                if($stream.Position -ne $old.Length){throw "Live2D file length changed: $path"}
+            }finally{$stream.Dispose()}
+        }
+    }finally{$out.Dispose()}
 }
 $report | ConvertTo-Json -Depth 12 -Compress

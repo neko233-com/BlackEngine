@@ -1,8 +1,63 @@
 # BlackEngine-Live2D
 
-纯 Wang 的 Cubism 3 数据包。可核对模型引用，读取表情、动作并采样参数。没有文件、网络、图形或原生库依赖。所有测试使用原创信号和虚构文件名，无角色素材。
+Live2D 按项目启用，默认关闭。纯 Wang 层读取模型声明、采样动作及混合表情。桌面使用 BE 的 Wang/OpenGL 渲染器，Web 使用 WebGL2。两者都可以直接加载真实 MOC3，无需安装 Live2D 编辑器或配置官方 SDK。
 
-**模型边界**　本包只保留 `.moc3` 路径。它不解析二进制模型、不生成网格，也不执行物理、蒙版、口型分析或渲染。文件清单核对不能证明模型内部的参数 ID、范围或可绘制对象有效。
+**运行时**　BE 使用 MIT 许可的 [Purism Core 1.1.0](https://github.com/SakuraMotion/PurismCore/releases/tag/v1.1.0) 计算模型顶点。首次显式启用会从固定的 GitHub Release 获取当前桌面平台的动态库及 Web 解释器，校验归档和每个文件的 SHA-256，并保留许可文本。文件保存在用户本地应用数据目录的 BlackEngine/live2d 中。设置 BLACKENGINE_RUNTIME_ROOT 可指定缓存根目录。缓存准备后可设置 BLACKENGINE_OFFLINE=1 离线使用。关闭的项目不触发下载。不会下载或分发官方 Cubism Core。
+
+## BlackEngine 项目开关
+
+从引擎源码或 Full 工具目录运行。只需要动作与表情计算时省略 `--model`。
+
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 package status ./MyGame live2d
+pwsh -NoProfile -File ./tools/be.ps1 package enable ./MyGame live2d --model assets/hero/hero.model3.json
+pwsh -NoProfile -File ./tools/be.ps1 package verify ./MyGame
+pwsh -NoProfile -File ./tools/be.ps1 package disable ./MyGame live2d
+```
+
+启用命令检查项目和可选模型，写入 `vendor/BlackEngine-Live2D`、`wang.toml` 与 `wang.lock`。不会启动游戏。重复启用保留所选模型，换模型时再次指定 `--model`。停用前移除项目中的 Live2D 导入。停用保留模型原件和可共享的运行时缓存。若项目内的库文件被改动，操作会停止并保留改动。未实际引用的 Wang 模块会在打包时裁剪。
+
+## 桌面原生绘制
+
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 package enable ./MyGame live2d --model assets/hero/hero.model3.json
+pwsh -NoProfile -File ./tools/be.ps1 live2d preview ./MyGame
+pwsh -NoProfile -File ./tools/be.ps1 live2d render ./MyGame ./pose.png --size 1920x1080 --param ParamAngleX=20
+pwsh -NoProfile -File ./tools/be.ps1 live2d export ./MyGame ./DesktopActor
+pwsh -NoProfile -File ./DesktopActor/Play.ps1
+```
+
+原生窗口使用当前桌面的 OpenGL 兼容上下文。预览默认跟随鼠标调整模型中存在的 ParamAngleX 和 ParamAngleY，Esc 退出。可用 `--frames 90` 控制退出时机。渲染命令生成透明 PNG，输出文件或导出目录须为新路径。独立导出包含当前主机的原生程序、所选模型、动态库和许可，运行不需要 BE、浏览器或网络。请另行保留素材所要求的署名与许可。
+
+`--motion Idle --index 0 --sample 500` 指定组名、组内序号和起始毫秒。`--expression Smile --weight 0.75` 混合表情。`--param ID=VALUE` 可重复传入，最后应用。组名、表情名和参数 ID 应以实际模型为准。渲染和预览的 JSON 报告列出参数、三角形数、遮罩及提交次数。
+
+原生 Wang 宿主可用 `be live2d runtime PROJECT` 取得经校验的动态库路径。项目的 `vendor/BlackEngine-Live2D/native/Native.wang` 提供 `Open(library,mocBytes,textureCount)`、`Actor.Apply(state)` 和 `Actor.Close()`。在当前独立的 OpenGL 上下文里调用同目录 `Live2DGL.wang` 的 `New()`，按模型纹理顺序调用 `AddTexture(width,height,rgba)`，逐帧调用 `Draw(actor,width,height,offscreen,opacity)`，离屏绘制后可用 `Pixels()` 读回。关闭上下文前先调用渲染器的 `Close()`。见 [桌面宿主](../../editor/src/Live2DHost.wang)。
+
+当前桌面渲染器是可独立使用的原生绘制接口和播放器。普通游戏的 Metal、D3D12、Vulkan、Android 及 iOS 渲染管线没有自动叠加模型。支持常规透明、兼容加色、乘色与正反遮罩。复杂离屏图层和高级混合模式会明确报错。当前未实现物理模拟、自动口型跟踪或声音同步。
+
+## Web 播放
+
+启用后 Web 导出附带 `live2d.mjs`、`be-live2d-core.mjs` 和 `be-live2d-LICENSE.txt`。指定模型时附带所选声明与引用文件组成的 `be-live2d.bin`。再次关闭并重新导出会清除这些文件。页面提供一个独立的透明画布。首次调用时从同目录加载解释器，无需设置全局 Core。
+
+```js
+import {openLive2D} from './live2d.mjs';
+const actor = await openLive2D(document.querySelector('#portrait'));
+if (actor.groups.includes('Idle')) actor.play('Idle', 0);
+if (actor.expressions.length) actor.expression(actor.expressions[0], 0.75);
+const start = performance.now();
+let frame;
+function render(now) {
+  actor.draw((now - start) / 1000);
+  frame = requestAnimationFrame(render);
+}
+frame = requestAnimationFrame(render);
+window.addEventListener('pagehide', () => {
+  cancelAnimationFrame(frame);
+  actor.dispose();
+}, {once: true});
+```
+
+`draw(seconds)` 使用从当前动作起点算起的秒数。`play(null)` 和 `expression(null)` 清空选择。`set(id, value)` 在表情之后覆盖参数并限制范围，传入 `null` 解除覆盖。可以用 `source` 传入打包数据的 ArrayBuffer 或 URL。支持基础绘制顺序、透明度、普通/加色/乘色混合以及正反遮罩。未实现物理模拟、自动口型、声音同步和新版离屏层合成。模型不兼容或缺少 Core 会明确报错。
 
 ## 在项目中使用
 
@@ -71,6 +126,8 @@ pwsh -NoProfile -File ./tools/be.ps1 asset live2d ./MyProject assets/hero/hero.m
 - `.moc3` 仅检查普通非空文件及尺寸，最多 128 MiB。引用文件总量上限 256 MiB，动作与表情样本的累计编码上限 4 MiB。缺失、陈旧或非法输入都会报错。
 
 ## 验证
+
+用 `pwsh -NoProfile -File ./tools/test-live2d-package.ps1 -Web` 验证开关、归档裁剪、修改保护和重复导出。用 `pwsh -NoProfile -File ./tools/test-live2d-native.ps1 -FetchSample` 验证 [CC0 模型](https://github.com/Speykious/arch-chan) 的三种姿态、原生窗口和独立导出。也可用 `-SampleRoot PATH` 指向同版本 Live2D 文件夹。测试素材不会进入引擎发行包。
 
 在 BlackEngine 根目录使用本机已准备的 Wang 编译器。只运行受影响的文件。
 

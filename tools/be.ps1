@@ -3,6 +3,8 @@
 #   be modules init PROJECT | plan PROJECT [LEVEL [PLATFORM]] | build PROJECT NEW_DIRECTORY [LEVEL [PLATFORM]]
 #   be modules verify PLAYER_OR_DIR | check-update PLAYER_OR_DIR CANDIDATE_DIRECTORY
 #   be package list | plan PROJECT ALIAS ... | verify PROJECT
+#   be package status|enable|disable PROJECT live2d [--model assets/NAME.model3.json]
+#   be live2d render PROJECT NEW.png | preview PROJECT | export PROJECT NEW_DIR | runtime PROJECT
 #   be pm build|test|open PROJECT    standalone production planner
 #   be target List|Plan|ExportConfig|Build|Install|Add|Remove -Project ABS_PATH [-Target ID] [-Trusted]
 #   be build    native AOT build of src/main.wang
@@ -433,26 +435,62 @@ switch ($Command.ToLower()) {
         } else { throw $usage }
         & "$root/tools/build-wanglib.ps1" @opts
     }
+    "live2d" {
+        $usage='Usage: be live2d render PROJECT NEW.png | preview PROJECT | export PROJECT NEW_DIR | runtime PROJECT [--param ID=VALUE --motion GROUP --index N --sample MS --expression NAME --weight 0..1 --size WIDTHxHEIGHT --frames N]'
+        if($Rest.Count -lt 2 -or $Rest[0] -cnotin 'render','preview','export','runtime'){throw $usage}
+        $opts=@{Action=$Rest[0];Project=$Rest[1]}
+        $start=2
+        if($Rest[0] -cin 'render','export'){
+            if($Rest.Count -lt 3){throw $usage}
+            $opts.Output=$Rest[2];$start=3
+        }
+        if($Rest.Count -gt $start){
+            if($Rest[0] -ceq 'runtime'){throw $usage}
+            $opts.Options=@($Rest[$start..($Rest.Count-1)])
+        }
+        & "$root/tools/live2d-native.ps1" @opts
+        return
+    }
     "package" {
+        if($Rest.Count -and $Rest[0] -cin 'enable','disable','status'){
+            if($Rest.Count -notin 3,5 -or $Rest[2] -cne 'live2d' -or
+               ($Rest.Count -eq 5 -and ($Rest[0] -cne 'enable' -or $Rest[3] -cne '--model'))){
+                throw 'Usage: be package status|enable|disable PROJECT live2d [--model assets/NAME.model3.json]'
+            }
+            $opt=@{Action=$Rest[0];Project=$Rest[1]}
+            if($Rest.Count -eq 5){$opt.Model=$Rest[4]}
+            & "$root/tools/live2d-package.ps1" @opt
+            return
+        }
         if (!$Rest.Count -or !(($Rest[0] -ceq 'list' -and $Rest.Count -eq 1) -or
             ($Rest[0] -ceq 'verify' -and $Rest.Count -eq 2) -or ($Rest[0] -ceq 'plan' -and $Rest.Count -ge 3))) {
             throw 'Usage: be package list | plan PROJECT ALIAS ... | verify PROJECT'
         }
         if ($Rest.Count -gt 1) { $Rest[1]=[IO.Path]::GetFullPath($Rest[1],(Get-Location).Path) }
         $packageRoot=$root
+        $portable=$false
+        if($Rest.Count -gt 1){
+            $rel=[IO.Path]::GetRelativePath($root,$Rest[1]).Replace('\','/')
+            $outside=$rel.StartsWith('../') -or [IO.Path]::IsPathRooted($rel)
+            if([IO.File]::Exists("$($Rest[1])/vendor/BlackEngine-Live2D/be-live2d.json")){
+                $null=& "$root/tools/live2d-package.ps1" -Project $Rest[1] -Action resolve
+                $portable=$outside
+            }
+            if($outside -and $Rest.Count -eq 3 -and $Rest[2] -ceq 'live2d'){$portable=$true}
+        }
         if ((Get-BeInstalledBundle) -or [IO.File]::Exists("$root/distribution.json")) {
             $app=Get-BeInstalledApp 'package-inspect'
             if (!$app) {throw 'PackageInspect unavailable. Use an intact Full desktop installation.'}
             $packageTool=$app.path
             if ($Rest.Count -gt 1) {
                 # Resolve this game's files in its own working directory, preserving any explicit sandbox.
-                $packageRoot=$Rest[1]
-                $Rest[0]='portable-'+$Rest[0]
+                $portable=$true
             }
         } else {
             $bin=Invoke-BeBuildBin -Wang (Get-Wang) -Root $root -Entry "$root/src/tools/PackageInspect.wang" -OutDir "$root/build/package-tools" -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 120 -RequireOwnership
             $packageTool=$bin.Exe.FullName
         }
+        if($portable){$packageRoot=$Rest[1];$Rest[1]='.';$Rest[0]='portable-'+$Rest[0]}
         Push-Location -LiteralPath $packageRoot -ErrorAction Stop
         try { Invoke-BeProcess $packageTool $Rest 40 } finally { Pop-Location }
     }

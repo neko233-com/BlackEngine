@@ -2,6 +2,11 @@
 
 Frozen contract for parallel lanes. **Do not change a signature here without editing this file in the same commit.**
 
+### Live2D 可选库
+
+- `be package status|enable|disable PROJECT live2d` 返回 `be.package-state/1`。仅 enable 接受可选的 `--model assets/NAME.model3.json`。默认关闭。受管依赖固定为 `vendor/BlackEngine-Live2D`。项目只显式启用一次，后续按实际导入裁剪 Wang 模块。
+- `be live2d render PROJECT NEW.png`、`preview PROJECT`、`export PROJECT NEW_DIRECTORY` 和 `runtime PROJECT` 仅用于已启用项目。 `Native.Open(library,data,textures)` 持有对齐的模型内存，`Actor.Apply/Close` 更新并释放。 `Live2DGL.New()` 创建当前上下文的渲染器，`AddTexture/Draw/Pixels/Close` 负责纹理、提交、离屏读回和释放。 Web 入口 `openLive2D(canvas,{core,source,signal})` 默认使用本地 Purism Core。L2D1 包含小端 u32 表长度、be.live2d/1 UTF-8 文件表和依序排列的原始数据，模型声明排第一。
+
 ### Editor 构建流水线和 CDN 管理
 
 - `CdnServer.Session.cloud` 由 `BuildPanel.New(engine,project) -> Panel` 创建。显式点击后使用 `ExtensionWorker.TrustedShell(root) -> string` 和固定的 `editor/tools/cdn-upload.ps1`。 `Panel.Start(action) -> bool`、`Poll() -> bool`、`Close()` 管理单个后台任务。 `Select(index:int32) -> bool` 清除已有预览。
