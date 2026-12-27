@@ -166,6 +166,13 @@ function face(a,b,c){
 function writeMesh(out,offset,mesh,node){
   const {position,scale,spin,tint,layer,color}=node;
   const angle=node.yaw??0, c=Math.cos(angle), s=Math.sin(angle);
+  const cx=Math.cos(node.pitch??0), sx=Math.sin(node.pitch??0);
+  const cz=Math.cos(node.roll??0), sz=Math.sin(node.roll??0);
+  function rotate(x,y,z){
+    const up=cx*y-sx*z, depth=sx*y+cx*z;
+    const side=c*x+s*depth;
+    return [cz*side-sz*up,sz*side+cz*up,c*depth-s*x];
+  }
   const binding=4*layer+(spin?1:0)+(tint?2:0);
   const actor=uint(node.actor??0,16);
   const code=actor?actor*1024+256+binding:binding===0?0:binding===7?1:256+binding;
@@ -181,15 +188,15 @@ function writeMesh(out,offset,mesh,node){
       const vertices=ids.map(pos.read);
       let flat=normal?null:face(...vertices);
       for(let k=0;k<3;k++){
-        const [x,y,z]=vertices[k].map((v,j)=>v*scale[j]);
-        put(c*x+s*z+position[0]); put(y+position[1]); put(c*z-s*x+position[2]);
+        const [x,y,z]=rotate(...vertices[k].map((v,j)=>v*scale[j]));
+        put(x+position[0]); put(y+position[1]); put(z+position[2]);
         let sourceNormal=flat??normal.read(ids[k]);
         if(Math.hypot(...sourceNormal)===0){
           if(flat===null) flat=face(...vertices);
           sourceNormal=flat;
         }
-        const [nx,ny,nz]=unit(sourceNormal.map((v,j)=>v/scale[j]));
-        put(c*nx+s*nz); put(ny); put(c*nz-s*nx);
+        const [nx,ny,nz]=rotate(...unit(sourceNormal.map((v,j)=>v/scale[j])));
+        put(nx); put(ny); put(nz);
         put(color); for(const v of position) put(v);
         put(code);
       }

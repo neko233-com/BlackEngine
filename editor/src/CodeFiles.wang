@@ -1,0 +1,98 @@
+// Only existing project scripts and four explicitly supported BEUI files.
+// Opening a document never compiles or executes it.
+import "EditorGuide.wang" as tours;
+import "PreviewRegistry.wang" as previews;
+import "Toolbar.wang" as toolbar;
+import "CodeBuffer.wang" as code;
+import "Host.wang" as host;
+import "ScriptIde.wang" as ide;
+import "SettingsCatalog.wang" as catalog;
+@Version("1")
+
+pub fn Supports(path:string)->bool{
+    if(path.EndsWith(".beui")){return ide.Supports(path);}
+    return path.ToLower().EndsWith(".wang") && (path.StartsWith("src/") || path.StartsWith("assets/") ||
+        path.StartsWith("Editor/")) && ide.Supports(path);
+}
+fn Bound(root:string,path:string)->bool{
+    if(root=="" || !Supports(path)){return false;}
+    var base=Json.AsString(Json.Get(Sys.FsRoot(),"value"));
+    if(host.IsWindows()){
+        if(base.StartsWith("\\\\?\\")){base=base.Substr(4,base.Len()-4);}
+        return base.Replace("/","\\").ToLower()==root.Replace("/","\\").ToLower() && ide.Document(root,path)!="";
+    }
+    return base==root && host.PhysicalPath(root+"/"+path,"file");
+}
+pub class Source {ok:bool;text:string;}
+pub fn Read(root:string,path:string)->Source{
+    let failed=new Source{ok:false,text:""};
+    if(!Bound(root,path)){return failed;}
+    let blob=host.BoundedSnapshot(root+"/"+path,262144,true,0);
+    if(Ptr.IsNull(blob.data)){return failed;}
+    let bytes=Bytes.New(blob.size as int32);
+    var valid=true;
+    for i in 0..bytes.Len(){
+        let c=Ptr.LoadU8(Ptr.Add(blob.data,i)) as int32;
+        if((c<32 && c!=9 && c!=10 && c!=13) || c==127){valid=false;break;}
+        bytes[i]=c;
+    }
+    Ptr.Free(blob.data);
+    if(!valid || !Bytes.IsValidUtf8(bytes)){return failed;}
+    let text=bytes.AsString();
+    if(text.Replace("\r\n","").Contains("\r")){return failed;}
+    return new Source{ok:true,text:text};
+}
+pub fn Save(root:string,b:code.Buffer,trusted:bool)->string{
+    if(!trusted || !Bound(root,b.path)){return "denied";}
+    if(b.path.EndsWith(".beui") && (b.text=="" || b.bom!="" || b.Encoded().AsBytes().Len()>65536)){return "schema";}
+    if(b.path=="Editor/previews.beui" && (b.Encoded().AsBytes().Len()>32768 || previews.Parse(b.text).error!=0)){return "schema";}
+    if(b.path=="Editor/editor-guide.beui" && (b.Encoded().AsBytes().Len()>32768 || tours.Parse(b.text).error!="")){return "schema";}
+    if(b.path=="Editor/toolbar.beui"){
+        let tools=toolbar.Tools();let ok=tools.Parse(b.Encoded());toolbar.Dispose(tools);
+        if(!ok){return "schema";}
+    }
+    if(b.path=="Editor/settings.beui"){
+        let parsed=catalog.Parse(b.text);
+        if(parsed.error!=""){return "schema "+parsed.error;}
+    }
+    let gate=host.TryLock(root+"/"+b.path);
+    if(Ptr.IsNull(gate)){return "busy";}
+    let disk=Read(root,b.path);
+    var status="conflict";
+    if(disk.ok && disk.text==b.original){
+        let next=b.Encoded();
+        status="failed";
+        if(next.AsBytes().Len()<=262144 && Json.AsBool(Json.Get(Sys.FsWriteTextAtomic(b.path,next),"ok"))){
+            let check=Read(root,b.path);
+            if(check.ok && check.text==next){b.Saved(next);status="saved";}
+        }
+    }
+    host.Release(gate);
+    return status;
+}
+
+// Turn only local compiler spans into navigation. Diagnostics are arbitrary
+// process output and never grant file or command access by themselves.
+pub class Location {path:string;line:int64;column:int64;}
+fn Positive(token:string)->int64{
+    if(token=="" || token.Len()>8){return 0;}
+    for i in 0..token.Len(){if(!"0123456789".Contains(token.Substr(i as int32,1))){return 0;}}
+    return ParseI64(token);
+}
+pub fn Locate(root:string,diagnostic:string)->Location{
+    let prefix=root.Replace("\\","/")+"/";
+    let lines=diagnostic.Replace("\r","").Split("\n");
+    for i in 0..lines.Len(){
+        let line=lines.Get(i as int32).Trim();
+        if(!line.StartsWith("--> ")){continue;}
+        var text=line.Substr(4,line.Len()-4).Replace("\\","/");
+        if(text.StartsWith(prefix)){text=text.Substr(prefix.Len(),text.Len()-prefix.Len());}
+        let parts=text.Split(":");
+        if(parts.Len()!=3){continue;}
+        let path=parts.Get(0);let row=Positive(parts.Get(1));let column=Positive(parts.Get(2));
+        if(row>0 && column>0 && path.StartsWith("Editor/") && path.ToLower().EndsWith(".wang") && Supports(path)){
+            return new Location{path:path,line:row,column:column};
+        }
+    }
+    return new Location{path:"",line:0,column:0};
+}

@@ -4,8 +4,10 @@
 param([Parameter(Mandatory)][string]$Destination)
 $ErrorActionPreference='Stop'
 $modules=@{
-    'core'='Bmath Deflate Image Png PngDecode Scene Texture TextureAstc TextureAstcWeights TextureAstcColor TextureBc TextureBc7 TextureBc7Tables TextureEtc2'
-    'render'='Pipeline Raster Shade Shadow Billboard SpriteMips MmdSpace MmdStatic MmdSkin MmdMotion MmdTextures'
+    'core'='Bmath Deflate Image Png PngDecode PngPalette RasterDecode Gif WebP Scene Texture TextureAstc TextureAstcWeights TextureAstcColor TextureBc TextureBc7 TextureBc7Tables TextureEtc2'
+    'render'='Pipeline Raster Shade Shadow Billboard SpriteMips MmdSpace MmdStatic MmdSkin MmdMotion MmdTextures AutoGi Post PostVolume PostVolumeReload PostComponents'
+    'editor'='DiagramDesign FbxPreview ProjectStudio AudioStudio AtlasStudio TerrainStudio VfxStudio VfxNaming VfxTextures PixelStudio'
+    'tools'='BuildProfiles ModulePolicy Asmdef ModuleStrip'
     'particles'='Pool Sim'
     'graphics'='CanvasGl WglContext DesktopGL DesktopRuntime'
     'ui'='CanvasAsset CanvasEmitter CanvasStage CanvasSystem Canvas WorldCanvas Event Batch Text TextField'
@@ -22,7 +24,8 @@ foreach($folder in $modules.Keys){
     }
 }
 $packages=@{
-    'asset-library'=@('Gzip.wang')
+    'asset-library'=@('Gzip.wang','Fbx.wang','FbxMesh.wang','FbxRig.wang','Tga.wang')
+    'vfx'=@('Vfx.wang')
     'wang-mmd'=@('Mmd.wang','LegacyName.wang','Cp932.wang','Vmd.wang')
     'wang-gltf'=@('lib.wang','SkinnedAsset.wang','SkinPose.wang')
     'wang-aseprite'=@('lib.wang','Zlib.wang')

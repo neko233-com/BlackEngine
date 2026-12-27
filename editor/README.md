@@ -1,5 +1,11 @@
 # BlackEngine Editor
 
+**[项目 Wang 扩展与热重载](docs/desktop-review.md#项目-wang-扩展与热重载)**　点击顶部「Wang 扩展」创建示例。检查代码后选择「信任并启用热重载」。保存 `Editor/Extensions.wang` 或其导入模块，即可更新预览器、播放栏、检查器和项目设置。示例包括[入口](examples/hot-extensions/Extensions.wang)和[项目端 API](examples/hot-extensions/EditorApi.wang)。
+
+**[方法回调示例](examples/hot-extensions/Methods.wang)**　把类和方法写在项目 `Editor/Extensions.wang`。使用自动入口时，按钮直接标在方法上，条件方法返回 bool，字段变化后可运行校验或计算。游戏共享源码用 `@Editor.*` 和 `@EditorOnly`，玩家构建剔除这些声明和元数据。
+
+**[注解绘制](docs/desktop-review.md#用注解生成控件)**　用 `@Inspector` 声明每个对象的属性，用 `@ProjectSettings` 声明共享设置。字段增删、改名和类型变化均支持热重载。[注解 SDK](examples/hot-extensions/EditorAttributes.wang) 使用 Wang 的 `nameof`、`typeof` 与字段反射。
+
 [本机草稿恢复](docs/document-history.md) · [文件浏览与选择](docs/browser-scale.md) · [层级导航](docs/hierarchy-bench.md) · [整窗基准](docs/editor-bench.md) · [生产验证差距](../docs/editor-production.md)
 
 [Apple Silicon Full 包](../docs/desktop-distribution.md)可直接打开 `bootstrap/macos-arm64/bin/Editor`。要让 Agent 检查工程并预览局部修改，见[局部编辑与冲突处理](docs/agent-local-edit.md)。
@@ -54,10 +60,12 @@
 - **Inspector 搜索**：在 Scene 选中 GameObject，按 Ctrl+Shift+F 或点对象名下方的搜索框。输入 `Transform` 查看整组，输入 `缩放` 只看缩放字段。Enter 跳到首个匹配字段。[搜索操作](docs/desktop-review.md#inspector-搜索)
 
 - **资源缩略图**：Project 搜索框旁切换列表、网格和大图。选中 PNG、JPEG、BMP、GIF、ICO、静态 SVG 或 `.betex` 后按 Space 在 Inspector 看像素、尺寸与通道。双击 assets 下的 PNG 进入精灵编辑器。[图片格式限制](docs/browser.md#图片与纹理)
-- **[打开脚本](docs/desktop-review.md#project-与外部编辑器)**：Project 单击脚本只选中。双击或 Enter 将 Wang、JSON（包括 `.texture.json`）等文档交给外部编辑器。优先使用手动绑定，其次寻找 VS Code、Rider；找不到时再提示选择。只传入文件，不执行工程代码。
-- **项目与构建设置**：点左上项目名（Ctrl+,）配置玩家、设备与编辑器偏好；点 Build 右侧小箭头（Ctrl+Shift+B）查看场景、Windows x64 构建目标与输出路径。两者为工作区内的模态窗口，打开不会执行工程代码。[设置操作指南](docs/desktop-review.md#项目设置与构建设置)
+- **[内置 code 窗口](docs/desktop-review.md#code-脚本与文档)**。按 Ctrl+6，或在 Project 中双击 Wang 脚本。窗口提供多标签编辑、结构导航、补全和可搜索的 Wang 与 BlackEngine 离线文档。首次保存需确认脚本写入权限。Windows 上可用 Shift+Enter [交给外部编辑器](docs/desktop-review.md#project-与外部编辑器)。
+- **[录制教学视频](docs/desktop-review.md#录制教学视频)**。点击右上角“录制视频”，可选整个编辑器窗口、Scene 或 Game。整窗录制会标出鼠标和点击位置。按 F12 或点红色停止按钮保存无声 MP4。
+- **[项目设置与搜索](docs/desktop-review.md#项目设置与构建设置)**。按 **Ctrl+,** 后直接输入关键词，或在设置里按 **Ctrl+F**，用方向键和 Enter 跳到目标字段。**Ctrl+Shift+B** 打开构建设置。
+- **[项目图标与扩展模块](docs/desktop-review.md#项目图标与扩展模块)**。在项目图标页选择 `assets/` 里的图片。扩展模块页可以创建示例，在 code 里修改声明并重新载入。[多模块示例](examples/Settings/settings.beui)
 
-- **场景 Ctrl+1**：在 Hierarchy 点选或按 Ctrl+K 搜索，也可点几何物体选择。按住右键拖动观察，WASD 移动、QE 升降，滚轮按鼠标位置缩放。检查器可改 `position`、`scale`、`yaw`（弧度）、`rgb`。分轴编辑，Tab / Shift+Tab 切换字段，颜色用六位 HEX。这里是 `assets/main.scene` 的几何编辑视图，不模拟完整光照、行为和纹理。原生预览委托引擎的 `live-graph.ps1` 构建并运行独立玩家。
+- **场景 Ctrl+1**：在 Hierarchy 点选或按 Ctrl+K 搜索，也可点几何物体选择。按住右键拖动观察，WASD 移动、QE 升降，滚轮按鼠标位置缩放。检查器可改 `position`、`scale`、XYZ 旋转（面板输入度，磁盘保存弧度）、`rgb`。分轴编辑，Tab / Shift+Tab 切换字段，颜色用六位 HEX。这里是 `assets/main.scene` 的几何编辑视图，不模拟完整光照、行为和纹理。原生预览委托引擎的 `live-graph.ps1` 构建并运行独立玩家。
 - **游戏 Ctrl+2**：编辑 `game.settings.json` 标题、倍率 1–4、配色 0/1、宽高 240–8192。可一键 1920×1080、选择设备和交换横竖方向。设备列表来自工程的 `assets/devices.json`；输入过滤，↑↓、PgUp/PgDn、滚轮导航，Enter 或点击确定。仅是实际像素尺寸选择，不模拟机型性能、系统或屏幕，旧游戏的像素画逻辑分辨率不会因此提高。
 - **输入和保存**：点击字段默认为全选替换，左右键可切换为在末尾追加，支持 Ctrl+V、退格、Esc 取消，Enter 应用。Ctrl+S 保存当前文档，Ctrl+Z/Y 对当前文档撤销或重做，最多 48 个回退步骤。应用修改只改内存。脏文档会保护系统关闭按钮，请先保存或重载。重载脏文档需再次确认。
 - **运行**：F5 构建并启动外部原生游戏，Ctrl+B 构建；检查、测试、验证、回放分别对应 Check、Test、Verify、Replay。停止按钮结束此工具启动的进程树。模板图和回放帧是静态只读 PNG，并不是实时游戏。游戏与附加场景的发布方式不同。
@@ -166,7 +174,7 @@ $row = & $editor --project $project --inspect scene --node 35 | ConvertFrom-Json
 
 在可信的 2D / 3D GPU 实战工程保存场景和设置，按 Ctrl+P，首次选择「信任并播放」（Esc 取消）。本次打开期间的单人 Play 默认监听玩法代码和资源，停止后不再监听；仅打开工程不执行代码。独立预览保留在「工具」菜单：代码热更需逐次确认，资源热更不监听代码。
 
-启动后在外部编辑器修改 src 下的 Wang 玩法函数。控制台 code-ready 仅表示编译完成，code-accepted 才是同一玩家接管成功。编译或试帧失败保留旧局，修改状态字段要重新启动。停止按钮关闭本次任务树。这不是沙箱，崩溃和死循环不能自动回滚。详见相邻 BlackEngine/docs/native-gameplay-reload.md。
+启动后在 code 窗口或外部编辑器修改并保存 src 下的 Wang 玩法函数。控制台 code-ready 仅表示编译完成，code-accepted 才是同一玩家接管成功。编译或试帧失败保留旧局，修改状态字段要重新启动。停止按钮关闭本次任务树。这不是沙箱，崩溃和死循环不能自动回滚。详见相邻 BlackEngine/docs/native-gameplay-reload.md。
 
 ```powershell
 pwsh -NoProfile -File verify-gameplay.ps1 -CodeLive

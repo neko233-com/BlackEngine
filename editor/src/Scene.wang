@@ -12,6 +12,7 @@ import "Perspective.wang" as lens;
 import "PlaneHandles.wang" as planes;
 import "Source.wang" as src;
 import "Models.wang" as models;
+import "Rotation.wang" as rotation;
 @Version("1")
 
 pub class Vertex {x:int64;y:int64;}
@@ -50,7 +51,8 @@ pub class Item {
     hidden:bool; unpickable:bool; chosen:bool; groupOutline:bool;
     mesh_index:int64;
     id:string; name:string; kind:string; detached:bool; rgb:string; color:int64; layer:int64; tint:bool;
-    position:string; scale:string; yaw:string;
+    position:string; scale:string; pitch:string; yaw:string; roll:string;
+    axes:rotation.Basis;worldPitch:float64;worldRoll:float64;turnDelta:float64;
     // Unarranged handle origins. Inspector tokens above stay local.
     worldPosition:string; worldScale:string; worldYaw:string;
     px:float64; py:float64; pz:float64;
@@ -76,8 +78,12 @@ pub class Item {
                     let k=v/(nav.rise*nav.rise+nav.up*nav.up);
                     angle=nav.origin_angle;w=nav.rise*k;y=Constrained(b,-nav.up*k);
                 }else{y=Constrained(b,v);}
-                let cs=Math.Cos(angle);let sn=Math.Sin(angle);
-                x=Constrained(a,cs*u+sn*w);z=Constrained(c,cs*w-sn*u);
+                if(!nav.screenPlane && nav.tiltedAxes){
+                    x=Constrained(a,self.axes.X(u,v,w));y=Constrained(b,self.axes.Y(u,v,w));z=Constrained(c,self.axes.Z(u,v,w));
+                }else{
+                    let cs=Math.Cos(angle);let sn=Math.Sin(angle);
+                    x=Constrained(a,cs*u+sn*w);z=Constrained(c,cs*w-sn*u);
+                }
             }else{
                 if(mx!=0.0){x=Moved(nav.snap,a,mx,nav.axis>0);}
                 if(my!=0.0){y=Moved(nav.snap,b,my,nav.axis>0);}
@@ -105,12 +111,42 @@ pub class Item {
             self.px+=Math.Cos(a)*2.65;self.pz+=Math.Sin(a)*2.65;
         }
     }
-    fn RotateTo(value:float64){self.s=Math.Sin(value);self.c=Math.Cos(value);}
+    pub fn RotateTo(value:float64){
+        self.s=Math.Sin(value);self.c=Math.Cos(value);
+        self.turnDelta=value-ParseF64(self.worldYaw);
+        self.axes.Set(self.worldPitch,value,self.worldRoll);
+    }
     pub fn SetChosen(value:bool){self.chosen=value;}
     pub fn SetVisibility(hidden:bool,unpickable:bool){
         self.hidden=hidden;self.unpickable=unpickable;
     }
     pub fn SetOutline(value:bool){self.groupOutline=self.activeInHierarchy && value;}
+    // Inspector scrubs change only display copies. Source tokens stay
+    // immutable until release, including when dragging back to the origin.
+    pub fn PreviewLocal(field:string,value:string,linked:bool){
+        if(field.StartsWith("scale")){
+            let parts=src.Parts(self.scale);
+            self.sx=Num(parts,0);self.sy=Num(parts,1);self.sz=Num(parts,2);
+            if(value!=""){
+                let k=ParseF64(value);
+                if(linked || field=="scaleX"){self.sx=k;}
+                if(linked || field=="scaleY"){self.sy=k;}
+                if(linked || field=="scaleZ"){self.sz=k;}
+            }
+        }else{
+            var x=ParseF64(self.pitch);var y=ParseF64(self.yaw);var z=ParseF64(self.roll);
+            if(value!=""){
+                if(field=="pitch"){x=ParseF64(value);}
+                if(field=="yaw"){y=ParseF64(value);}
+                if(field=="roll"){z=ParseF64(value);}
+            }
+            self.axes.Set(x,y,z);
+        }
+    }
+    pub fn InheritPreview(parent:Item,field:string){
+        if(field.StartsWith("scale")){self.sx*=parent.sx;self.sy*=parent.sy;self.sz*=parent.sz;}
+        else{self.axes.Compose(parent.axes,false);}
+    }
     pub fn ApplyWorld(w:src.World){
         self.activeInHierarchy=w.activeInHierarchy;
         self.worldPosition=src.WorldValue(w,"position");
@@ -118,13 +154,15 @@ pub class Item {
         self.worldYaw=src.WorldValue(w,"yaw");
         self.px=w.px;self.py=w.py;self.pz=w.pz;
         self.sx=w.sx;self.sy=w.sy;self.sz=w.sz;
-        self.RotateTo(w.yaw);
+        self.worldPitch=w.pitch;self.worldRoll=w.roll;self.RotateTo(w.yaw);self.turnDelta=0.0;
     }
     pub fn PreviewChild(p:Item,lx:float64,ly:float64,lz:float64,sx:float64,sy:float64,sz:float64,c:float64,s:float64){
-        let x=lx*p.sx;let z=lz*p.sz;
-        self.px=p.px+(p.c*x+p.s*z);self.py=p.py+p.sy*ly;self.pz=p.pz+(p.c*z-p.s*x);
+        let x=lx*p.sx;let y=ly*p.sy;let z=lz*p.sz;
+        self.px=p.px+p.axes.X(x,y,z);self.py=p.py+p.axes.Y(x,y,z);self.pz=p.pz+p.axes.Z(x,y,z);
         self.sx=p.sx*sx;self.sy=p.sy*sy;self.sz=p.sz*sz;
         self.c=p.c*c-p.s*s;self.s=p.s*c+p.c*s;
+        self.axes.Set(ParseF64(self.pitch),ParseF64(self.yaw),ParseF64(self.roll));
+        self.axes.Compose(p.axes,false);
     }
 }
 pub fn Decode(node:string)->Item {
@@ -139,8 +177,7 @@ pub fn Decode(node:string)->Item {
     var rgb=src.StringValue(src.Field(fields,"rgb"));
     if(detached){rgb="FFFFFF";}
     let legacy=id=="1" && !detached;
-    var yaw=src.Field(fields,"yaw");
-    if(yaw==""){yaw="0";}
+    let pitch=src.Angle(fields,"pitch");let yaw=src.Angle(fields,"yaw");let roll=src.Angle(fields,"roll");
     var actor=src.Field(fields,"actor");
     if(actor==""){actor="0";}
     let active=src.Field(fields,"active")!="false";
@@ -150,7 +187,8 @@ pub fn Decode(node:string)->Item {
         mesh_index:src.IndexValue(src.Field(fields,"meshIndex")),
         id:id,name:src.StringValue(src.Field(fields,"name")),kind:kind,detached:detached,rgb:rgb,color:src.Color(rgb),
         layer:mv.Detail(src.Field(fields,"layer"),legacy),tint:mv.Flag(src.Field(fields,"tint"),legacy),
-        position:position,scale:scale,yaw:yaw,
+        position:position,scale:scale,pitch:pitch,yaw:yaw,roll:roll,
+        axes:rotation.Euler(ParseF64(pitch),ParseF64(yaw),ParseF64(roll)),worldPitch:ParseF64(pitch),worldRoll:ParseF64(roll),turnDelta:0.0,
         worldPosition:position,worldScale:scale,worldYaw:yaw,
         px:Num(p,0),py:Num(p,1),pz:Num(p,2),
         sx:Num(t,0),sy:Num(t,1),sz:Num(t,2),
@@ -199,19 +237,21 @@ fn Column(m:ptr,x:float64,y:float64,z:float64){
     Ptr.StoreF64(Ptr.Add(m,8),y);
     Ptr.StoreF64(Ptr.Add(m,16),z);
 }
+fn ViewColumn(m:ptr,cam:Camera,x:float64,y:float64,z:float64,scale:float64){
+    let d=cam.s*x+cam.c*z;
+    Column(m,scale*(cam.c*x-cam.s*z),scale*(cam.rise*d-cam.up*y),scale*(cam.up*d+cam.rise*y));
+}
 fn SceneMatrix(cam:Camera,node:Item,m:ptr){
-    // Column-major local scale -> node yaw -> camera yaw/pitch -> screen.
-    let c=cam.c*node.c+cam.s*node.s;
-    let s=cam.s*node.c-cam.c*node.s;
+    let r=node.axes;
     let p=cam.eye;
     var scale=cam.zoom;
     if(p.f>0.0){scale=1.0;}
     let x=scale*node.sx;
     let y=scale*node.sy;
     let z=scale*node.sz;
-    Column(m,c*x,cam.rise*s*x,cam.up*s*x);
-    Column(Ptr.Add(m,32),0.0,-cam.up*y,cam.rise*y);
-    Column(Ptr.Add(m,64),-s*z,cam.rise*c*z,cam.up*c*z);
+    ViewColumn(m,cam,r.xx,r.yx,r.zx,x);
+    ViewColumn(Ptr.Add(m,32),cam,r.xy,r.yy,r.zy,y);
+    ViewColumn(Ptr.Add(m,64),cam,r.xz,r.yz,r.zz,z);
     let depth=cam.s*(node.px-p.x)+cam.c*(node.pz-p.z);
     var u=scale*(cam.c*(node.px-p.x)-cam.s*(node.pz-p.z));
     var vpos=scale*(cam.rise*depth-cam.up*(node.py-p.y));
@@ -230,7 +270,7 @@ fn Model(v:gui.Ui,node:Item,mesh:models.Mesh,m:ptr,pass:int64,preview:surface.Pr
         }else{
             var color=node.color;
             if(preview.drawing){
-                surface.Bind(preview,node.layer,node.tint,color,node.sx,node.sy,node.sz,node.c,node.s,Ptr.IsNull(b.normal.data));
+                surface.Bind(preview,node.layer,node.tint,color,node.sx,node.sy,node.sz,node.axes,Ptr.IsNull(b.normal.data));
             }else if(pass<0){color=Shade(color,75)+0x14313f;}
             gui.mesh(v,m,color,b.pos.data,b.pos.stride,b.normal.data,b.normal.stride,b.indices.data,b.indices.code,b.count);
         }
@@ -466,9 +506,10 @@ pub fn GameClipped(v:gui.Ui,nodes:List<Item>,lib:models.Library,x:int64,y:int64,
     while(i<nodes.Len()){
         let n=nodes.Get(i);
         if(n.activeInHierarchy && n.kind!="empty"){
-            Column(m,n.c*n.sx,0.0,-n.s*n.sx);
-            Column(Ptr.Add(m,32),0.0,n.sy,0.0);
-            Column(Ptr.Add(m,64),n.s*n.sz,0.0,n.c*n.sz);
+            let r=n.axes;
+            Column(m,r.xx*n.sx,r.yx*n.sx,r.zx*n.sx);
+            Column(Ptr.Add(m,32),r.xy*n.sy,r.yy*n.sy,r.zy*n.sy);
+            Column(Ptr.Add(m,64),r.xz*n.sz,r.yz*n.sz,r.zz*n.sz);
             Column(Ptr.Add(m,96),n.px,n.py,n.pz);
             Ptr.StoreF64(Ptr.Add(m,120),1.0);
             Submit(v,n,lib,shapes,m,0);
@@ -746,6 +787,7 @@ pub fn Pierce(v:gui.Ui,nav:Navigation,nodes:List<Item>,lib:models.Library,shapes
 // the arranged display position, whereas the result edits only source fields.
 pub class Navigation {
     snap:snap.Settings;
+    tiltedAxes:bool;axisView:rotation.Basis;
     localAxes:bool; screenPlane:bool; faces:planes.Basis; hoverAxis:int64;
     perspective:bool;slopeX:float64;slopeY:float64;
     lensMode:int64;gridVisible:bool;labelsVisible:bool;rotationLocked:bool;fullElevation:bool;
@@ -879,8 +921,27 @@ pub class Navigation {
         return Math.Max(0.04,Math.Min(32.0,zoom/(inverse*self.camera.zoom)));
     }
     pub fn SetupAxes(angle:float64,worldYaw:float64){
+        self.tiltedAxes=false;
         self.basis=angle;
         if(self.tool=="Scale" || (self.tool=="Move" && self.localAxes)){self.basis-=worldYaw;}
+        self.ProjectHandles();
+    }
+    pub fn ObjectAxes(angle:float64,n:Item){
+        if((self.tool!="Scale" && !(self.tool=="Move" && self.localAxes)) ||
+            (n.worldPitch==0.0 && n.worldRoll==0.0)){
+            self.SetupAxes(angle,ParseF64(n.worldYaw));return;
+        }
+        // Project the three columns through camera yaw before applying the
+        // elevation and perspective terms shared with the drag inverse.
+        self.tiltedAxes=true;
+        let m=self.axisView;let a=n.axes;
+        let c=Math.Cos(angle);let s=Math.Sin(angle);
+        m.xx=c*a.xx-s*a.zx;m.xy=c*a.xy-s*a.zy;m.xz=c*a.xz-s*a.zz;
+        m.yx=a.yx;m.yy=a.yy;m.yz=a.yz;
+        m.zx=s*a.xx+c*a.zx;m.zy=s*a.xy+c*a.zy;m.zz=s*a.xz+c*a.zz;
+        self.ProjectHandles();
+    }
+    fn ProjectHandles(){
         if(self.tool!="Move"){return;}
         var i:int64=1;
         while(i<=3){
@@ -910,7 +971,7 @@ pub class Navigation {
                 }
                 self.cx=p.x;self.cy=p.y;self.id=id;
                 // A changing pivot depth must not change the drag inverse.
-                if(!editing){SetupAxes(self,angle,ParseF64(n.worldYaw));}
+                if(!editing){self.ObjectAxes(angle,n);}
                 if(self.tool=="Pan"){
                     // Hierarchy-only origin marker: neither a hit target nor geometry.
                     if(masked && n.kind=="empty" && p.x>=cam.left && p.x<cam.right && p.y>=cam.top && p.y<cam.bottom){
@@ -1238,6 +1299,7 @@ pub fn Navigation()->Navigation{
     let empty_camera=new Camera{eye:lens.Create(),cx:0,cy:0,s:0.0,c:1.0,zoom:0.0,rise:0.46,up:0.89,left:0,top:0,right:0,bottom:0};
     return new Navigation{
         snap:snap.Defaults(),localAxes:false,screenPlane:false,faces:planes.Basis(),hoverAxis:0,
+        tiltedAxes:false,axisView:rotation.Euler(0.0,0.0,0.0),
         lensMode:0,gridVisible:true,labelsVisible:true,rotationLocked:false,fullElevation:false,
         slotLabel:" Slot ",speed:4.0,oldSpeed:4.0,locked:false,perspective:false,slopeX:0.0,slopeY:0.0,camera:empty_camera,width:0,height:0,dragZoom:1.0,zoomFactor:1.0,
         fly_x:0.0,fly_y:0.0,fly_z:0.0,last_x:0.0,last_y:0.0,last_z:0.0,sample_ms:0,
@@ -1333,13 +1395,16 @@ class MeshBounds {
         if(!local.valid){return;}
         let x=(local.minX+local.maxX)*n.sx*0.5;
         let z=(local.minZ+local.maxZ)*n.sz*0.5;
-        let cx=n.px+x*n.c+z*n.s;let cz=n.pz+z*n.c-x*n.s;
+        let y=(local.minY+local.maxY)*n.sy*0.5;let r=n.axes;
+        let cx=n.px+r.X(x,y,z);let cy=n.py+r.Y(x,y,z);let cz=n.pz+r.Z(x,y,z);
         let dx=(local.maxX-local.minX)*Math.Abs(n.sx)*0.5;
+        let dy=(local.maxY-local.minY)*Math.Abs(n.sy)*0.5;
         let dz=(local.maxZ-local.minZ)*Math.Abs(n.sz)*0.5;
-        let rx=dx*Math.Abs(n.c)+dz*Math.Abs(n.s);
-        let rz=dz*Math.Abs(n.c)+dx*Math.Abs(n.s);
-        IncludePoint(b,cx-rx,n.py+local.minY*n.sy,cz-rz);
-        IncludePoint(b,cx+rx,n.py+local.maxY*n.sy,cz+rz);
+        let rx=dx*Math.Abs(r.xx)+dy*Math.Abs(r.xy)+dz*Math.Abs(r.xz);
+        let ry=dx*Math.Abs(r.yx)+dy*Math.Abs(r.yy)+dz*Math.Abs(r.yz);
+        let rz=dx*Math.Abs(r.zx)+dy*Math.Abs(r.zy)+dz*Math.Abs(r.zz);
+        IncludePoint(b,cx-rx,cy-ry,cz-rz);
+        IncludePoint(b,cx+rx,cy+ry,cz+rz);
     }
 }
 pub fn FrameSelection(nav:Navigation,nodes:List<Item>,lib:models.Library,id:string,angle:float64,zoom:float64,follow:bool)->float64{return nav.FrameSelection(nodes,lib,id,angle,zoom,follow);}
@@ -1347,12 +1412,23 @@ fn Pressed(v:gui.Ui,code:int64)->bool{return mouse.Pressed(v,code);}
 // Project each world axis with the same camera used by shape() and Model().
 // Scaling uses local axes; normalize only for displaying the pixel handles.
 fn Toward(nav:Navigation,axis:int64)->float64{
+    if(nav.tiltedAxes){
+        let a=nav.axisView;
+        if(axis==1){return nav.up*a.zx+nav.rise*a.yx;}
+        if(axis==3){return nav.up*a.zz+nav.rise*a.yz;}
+        return nav.up*a.zy+nav.rise*a.yy;
+    }
     if(axis==1){return nav.up*Math.Sin(nav.basis);}
     if(axis==3){return nav.up*Math.Cos(nav.basis);}
     return nav.rise;
 }
 fn Ax(nav:Navigation,axis:int64)->float64{
     let extra=nav.slopeX*Toward(nav,axis);
+    if(nav.tiltedAxes){
+        if(axis==1){return nav.axisView.xx+extra;}
+        if(axis==3){return nav.axisView.xz+extra;}
+        return nav.axisView.xy+extra;
+    }
     if(axis==1){return Math.Cos(nav.basis)+extra;}
     if(axis==3){return -Math.Sin(nav.basis)+extra;}
     return extra;
@@ -1360,6 +1436,12 @@ fn Ax(nav:Navigation,axis:int64)->float64{
 fn Ay(nav:Navigation,axis:int64)->float64{
     let angle=nav.basis;
     let extra=nav.slopeY*Toward(nav,axis);
+    if(nav.tiltedAxes){
+        let a=nav.axisView;
+        if(axis==1){return nav.rise*a.zx-nav.up*a.yx+extra;}
+        if(axis==3){return nav.rise*a.zz-nav.up*a.yz+extra;}
+        return nav.rise*a.zy-nav.up*a.yy+extra;
+    }
     if(axis==1){return nav.rise*Math.Sin(angle)+extra;}
     if(axis==3){return nav.rise*Math.Cos(angle)+extra;}
     return -nav.up+extra;
@@ -1605,3 +1687,43 @@ fn Direction(v:gui.Ui,pos:int64,neg:int64)->int64{
 }
 pub fn BeginDrag(nav:Navigation,v:gui.Ui,n:Item,angle:float64){nav.BeginDrag(v,n,angle);}
 pub fn UpdateDrag(nav:Navigation,v:gui.Ui,n:Item,cancel:bool)->string{return nav.UpdateDrag(v,n,cancel);}
+
+// A separate camera for the Inspector. Reuse resident scene geometry, never
+// move a source node or change visibility, selection, undo or the game view.
+pub class Turntable {
+    camera:Camera;bounds:MeshBounds;matrix:ptr;
+    pub fn Reset(){self.bounds.cache.Clear();self.bounds.boxes.Clear();}
+    pub fn Release(){if(!Ptr.IsNull(self.matrix)){Ptr.Free(self.matrix);self.matrix=Ptr.Null();}}
+    pub fn Paint(v:gui.Ui,n:Item,lib:models.Library,shapes:Primitives,x:int64,y:int64,w:int64,h:int64,
+                 yaw:int64,pitch:int64,zoom:int64)->bool{
+        if(n.kind=="empty" || Ptr.IsNull(v.host.rc)){return false;}
+        let box=FrameBox();self.bounds.FrameNode(box,n,lib);
+        if(!box.valid){return false;}
+        let cam=self.camera;let p=cam.eye;
+        p.x=(box.maxX+box.minX)*0.5;p.y=(box.maxY+box.minY)*0.5;p.z=(box.maxZ+box.minZ)*0.5;
+        let rad=0.017453292519943295;
+        cam.s=Math.Sin((yaw as float64)*rad);cam.c=Math.Cos((yaw as float64)*rad);
+        cam.rise=Math.Sin((pitch as float64)*rad);cam.up=Math.Cos((pitch as float64)*rad);
+        cam.cx=x+w/2;cam.cy=y+h/2;
+        let dx=box.maxX-box.minX;let dz=box.maxZ-box.minZ;let dy=box.maxY-box.minY;
+        // A yaw-invariant framing radius prevents the model from pulsing
+        // between narrow and wide silhouettes during automatic rotation.
+        let side=Math.Sqrt(dx*dx+dz*dz);
+        let height=cam.up*dy+Math.Abs(cam.rise)*side;
+        cam.zoom=Math.Min((w as float64)/Math.Max(0.001,side),(h as float64)/Math.Max(0.001,height))*(zoom as float64)*0.0076;
+        if(Ptr.IsNull(self.matrix)){self.matrix=Ptr.Alloc(128);}
+        let m=self.matrix;
+        gui.begin_mesh(v);
+        // Only clear depth inside the Inspector scissor.
+        Ptr.CallVoid(Gl("glClear"),256);
+        SceneMatrix(cam,n,m);
+        shapes.BeginPreview(true);
+        Submit(v,n,lib,shapes,m,0);
+        surface.Finish(shapes.preview);
+        gui.end_mesh();return true;
+    }
+}
+pub fn Turntable()->Turntable{
+    let c=new Camera{eye:lens.Create(),cx:0,cy:0,s:0.0,c:1.0,zoom:1.0,rise:0.0,up:1.0,left:0,top:0,right:0,bottom:0};
+    return new Turntable{camera:c,bounds:new MeshBounds{cache:Map.New(),boxes:List.New()},matrix:Ptr.Null()};
+}

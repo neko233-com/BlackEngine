@@ -245,7 +245,7 @@ int64_t BEStep(void *game, int64_t cursor, int64_t ticks, int64_t event, int64_t
         $spec = $spec.Replace($anchor,$anchor+[char]10+$condition)
     }
     [IO.File]::WriteAllText("$temp/project.yml",$spec)
-    Assert-BePlayerTree $temp
+    Assert-BePlayerTree $temp -NoSources
     [IO.Compression.ZipFile]::CreateFromDirectory($temp, $zip)
     Assert-BePublishedModules $zip $moduleSet.Manifest
     if ($Project) {

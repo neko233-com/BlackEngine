@@ -204,7 +204,7 @@ try {
         $finalDigest=$null
         $null=& "$PSScriptRoot/read-post-settings.ps1" -Project $Project -Digest ([ref]$finalDigest)
         if ($finalDigest -cne $postDigest) { throw 'assets/post.json changed during mini-game export' }
-        Assert-BePlayerTree $bundle.FullName
+        Assert-BePlayerTree $bundle.FullName -NoSources
         [IO.Directory]::Move($bundle.FullName,$dest)
         if ($WriteAssetPlan) {
             $assetsDir=Split-Path -Parent $assetPlanFile

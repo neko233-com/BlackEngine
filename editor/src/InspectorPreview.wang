@@ -1,0 +1,377 @@
+// A single dock belongs to the workspace, not to the Inspector's scroll view.
+import gui;
+import "Host.wang" as host;
+import "Local.wang" as lang;
+import "Chrome.wang" as chrome;
+import "Pointer.wang" as mouse;
+import "Browser.wang" as browser;
+import "PreviewRegistry.wang" as providers;
+import "PreviewCommands.wang" as commands;
+import "SettingsCatalog.wang" as clean;
+import "WindowSurface.wang" as gpu;
+import "Scene.wang" as scene;
+import "Models.wang" as models;
+@Version("1")
+let BASE:int64=0x1d2026;
+let HEAD:int64=0x292e36;
+let TEXT:int64=0xdce4ee;
+let DIM:int64=0x9aaac0;
+fn Tool(v:gui.Ui,x:int64,y:int64,id:string,on:bool){
+    var bg=HEAD;var fg=DIM;
+    if(chrome.Over(v,x,y,27,25)){bg=0x39414d;fg=TEXT;}
+    if(on){bg=0x244e82;fg=0xc9e7ff;}
+    if(bg!=HEAD){chrome.Fill(v,x+1,y+1,25,23,6,bg,HEAD,false);}
+    let cx=x+13;let cy=y+13;
+    if(id=="spin"){
+        if(on){gui.box(v,cx-4,cy-5,3,10,fg);gui.box(v,cx+2,cy-5,3,10,fg);}
+        else{gui.tri(v,cx-3,cy-6,cx-3,cy+6,cx+6,cy,fg);}
+    }else if(id=="grid"){
+        for i in 0..3{
+            gui.box(v,cx-5+i*5,cy-5,1,11,fg);gui.box(v,cx-5,cy-5+i*5,11,1,fg);
+        }
+    }else if(id=="pin"){
+        gui.box(v,cx-4,cy-6,9,2,fg);gui.box(v,cx-3,cy-5,7,6,fg);
+        gui.tri(v,cx-6,cy+2,cx,cy-4,cx+6,cy+2,fg);
+        gui.box(v,cx,cy+2,1,5,fg);
+    }else if(id=="fit"){
+        for i in 0..2{
+            for j in 0..2{
+                gui.box(v,cx-6+i*9,cy-6+j*11,4,2,fg);
+                gui.box(v,cx-6+i*11,cy-6+j*9,2,4,fg);
+            }
+        }
+    }else{chrome.ResetArrow(v,cx,cy,fg);}
+    gui.hit(v,"preview:"+id,x,y,27,25);
+}
+fn Hex(n:int64)->string{
+    let a="0123456789ABCDEF";return a.Substr((n/16%16) as int32,1)+a.Substr((n%16) as int32,1);
+}
+pub class Panel {
+    assets:models.Library;packed:ptr;model:scene.Item;
+    registry:providers.Registry;table:scene.Turntable;cache:gpu.Sheet;image:gui.Texture;
+    scripts:providers.Catalog;script:commands.Session;rematch:bool;
+    panX:int64;panY:int64;oldPanX:int64;oldPanY:int64;
+    path:string;source:string;node:string;mode:string;en:string;zh:string;lines:List<string>;
+    expanded:bool;pinned:bool;grid:bool;spin:bool;stamp:int64;carry:int64;
+    request:int64;yaw:int64;pitch:int64;zoom:int64;offset:int64;dirty:bool;rendered:int64;
+    drag:string;sx:int64;sy:int64;oldYaw:int64;oldPitch:int64;oldHeight:int64;oldRequest:int64;height:int64;
+    visible:bool;left:int64;top:int64;right:int64;bottom:int64;room:int64;
+    // The controller only calls this after the project registration batch
+    // validates. Never touch GL resources from the worker's completion path.
+    pub fn SetScripts(text:string){
+        let next=providers.ParseScripts(text);
+        if(next.error!=0){return;}
+        self.scripts=next;
+        if(self.source==""){return;}
+        let index=self.scripts.Match(self.source);
+        if(self.mode=="script"){
+            if(index>=0){self.BindScript(index);return;}
+            self.script.Clear();self.mode="pending";self.dirty=true;
+            self.en="Preview";self.zh="预览";self.rematch=true;
+        }else if(index>=0){self.rematch=true;}
+    }
+    fn BindScript(index:int32){
+        let rule=self.scripts.rules.Get(index);
+        self.mode="script";self.en=rule.en;self.zh=rule.zh;
+        self.RefreshScript();
+    }
+    pub fn RefreshScript(){
+        if(self.mode=="script"){self.script.Queue();}
+    }
+    pub fn Pending()->string{
+        if(self.mode=="script" && self.script.pending && self.expanded &&
+            (self.pinned || self.source==self.path) && providers.Safe(self.source)){return self.source;}
+        return "";
+    }
+    pub fn BeginJob()->string{
+        let path=self.Pending();
+        if(path!=""){self.script.Begin();}
+        return path;
+    }
+    pub fn Complete(path:string,output:string,error:string){
+        if(self.mode!="script" || self.source!=path || !self.script.loading){return;}
+        self.script.Complete(output,error);
+        if(self.script.error==""){self.dirty=true;}
+    }
+    pub fn Release(){
+        self.script.Clear();self.rematch=false;
+        self.registry.Release();self.cache.Release();
+        if(!Ptr.IsNull(self.packed)){
+            self.assets.meshes.Clear();Ptr.Free(self.packed);self.packed=Ptr.Null();self.table.Reset();
+        }
+        if(self.image.image.id!=0){gui.release_texture(self.image);}
+        self.lines.Clear();self.source="";self.node="";self.mode="";self.dirty=true;
+    }
+    pub fn Close(){self.Release();self.table.Release();}
+    pub fn Reset(){
+        self.yaw=34;self.pitch=22;self.zoom=100;self.offset=0;self.dirty=true;self.carry=0;self.stamp=0;
+        self.panX=0;self.panY=0;
+    }
+    pub fn Changed(){self.table.Reset();self.dirty=true;}
+    pub fn Select(path:string){
+        if(path=="" || providers.Safe(path)){self.path=path;}
+        else{self.path="";}
+    }
+    pub fn Size(available:int64)->int64{
+        if(available<196){return 0;}
+        if(!self.expanded || available<296){return 33;}
+        if(self.request==0){return Math.Imax(124,Math.Imin(220,available-520));}
+        return Math.Imin(available-168,Math.Imax(124,self.request));
+    }
+    pub fn Sample(x:int64,y:int64,cancel:bool){
+        if(self.drag=="pan"){
+            let limitX=Math.Imax(0,self.right-self.left)*self.zoom/100;
+            let limitY=Math.Imax(0,self.height-55)*self.zoom/100;
+            self.panX=Math.Imax(-limitX,Math.Imin(limitX,self.oldPanX+x-self.sx));
+            self.panY=Math.Imax(-limitY,Math.Imin(limitY,self.oldPanY+y-self.sy));
+            if(cancel){self.panX=self.oldPanX;self.panY=self.oldPanY;}
+            self.dirty=true;return;
+        }
+        if(cancel){self.request=self.oldRequest;self.yaw=self.oldYaw;self.pitch=self.oldPitch;self.dirty=true;return;}
+        if(self.drag=="size"){self.request=Math.Imax(124,Math.Imin(720,self.oldHeight+self.sy-y));}
+        else if(self.drag=="orbit"){
+            self.yaw=(self.oldYaw+x-self.sx)%360;
+            self.pitch=Math.Imax(-89,Math.Imin(89,self.oldPitch+y-self.sy));
+        }
+        self.dirty=true;
+    }
+    pub fn Tick(now:int64,rate:int64,show:bool)->bool{
+        if(!show || !self.spin || !self.visible || !self.expanded || rate==0 ||
+           (self.mode!="scene" && self.mode!="mesh" && self.mode!="native") || self.drag!=""){self.stamp=0;return false;}
+        if(self.stamp==0 || now<self.stamp){self.stamp=now;return false;}
+        if(now-self.stamp<33){return false;}
+        let delta=Math.Imin(150,now-self.stamp)*rate*45+self.carry;
+        self.stamp=now;self.carry=delta%100000;
+        if(delta<100000){return false;}
+        self.yaw=(self.yaw+delta/100000)%360;self.dirty=true;return true;
+    }
+    pub fn Event(v:gui.Ui,b:browser.View)->bool{
+        if(self.drag!=""){
+            let cancel=v.key==27 || v.key==516 || v.close || !mouse.Owns(v);
+            if(cancel || v.key==512 || v.key==514){
+                self.Sample(v.host.x,v.host.y,cancel);
+                if(cancel || v.key==514){
+                    self.drag="";gui.drag_samples(v,false);if(mouse.Owns(v)){mouse.Release(v);}
+                }
+            }
+            return !v.close;
+        }
+        if(!self.visible || !v.target.StartsWith("preview:")){return false;}
+        if(v.wheel!=0){
+            if(self.lines.Len()>0){self.offset=Math.Imax(0,Math.Imin(Math.Imax(0,self.lines.Len()-1),self.offset-3*v.wheel));}
+            else{self.zoom=Math.Imax(25,Math.Imin(400,self.zoom+10*v.wheel));self.dirty=true;}
+            return true;
+        }
+        if(v.key!=513 && v.key!=516){return false;}
+        let id=v.target;
+        if(id=="preview:fold"){self.expanded=!self.expanded;}
+        if(id=="preview:pin"){self.pinned=!self.pinned;}
+        if(id=="preview:reload"){
+            self.registry.Refresh(b.root);self.Changed();
+            if(self.mode=="script"){self.RefreshScript();}
+            else if(self.mode!="scene"){self.Load(b,self.source);}
+        }
+        if(id=="preview:fit" || (id=="preview:body" && v.key==516)){self.Reset();}
+        if(id=="preview:grid"){self.grid=!self.grid;self.dirty=true;}
+        if(id=="preview:spin"){self.spin=!self.spin;self.stamp=0;}
+        if(v.key==513 && (id=="preview:size" || (id=="preview:body" && (self.mode=="scene" || self.mode=="mesh" || self.mode=="native" || self.mode=="script")))){
+            mouse.Capture(v);
+            if(mouse.Owns(v)){
+                self.drag="orbit";if(id=="preview:size"){self.drag="size";}
+                else if(self.mode=="script"){self.drag="pan";self.oldPanX=self.panX;self.oldPanY=self.panY;}
+                self.sx=v.host.x;self.sy=v.host.y;self.oldHeight=self.height;self.oldRequest=self.request;
+                self.oldYaw=self.yaw;self.oldPitch=self.pitch;gui.drag_samples(v,true);
+            }
+        }
+        return true;
+    }
+    fn Load(b:browser.View,path:string){
+        let name=path;
+        self.Release();self.source=name;self.Reset();
+        self.mode="unknown";self.en="Preview";self.zh="预览";
+        if(!self.registry.known){self.registry.Refresh(b.root);}
+        if(!providers.Safe(name)){return;}
+        let file=b.root+"/"+name;
+        if(!host.IsWindows() && !host.PhysicalPath(file,"file")){return;}
+        let scriptIndex=self.scripts.Match(name);
+        if(scriptIndex>=0){
+            if(host.IsWindows() && !host.Safe(file)){return;}
+            self.BindScript(scriptIndex);return;
+        }
+        let book=self.registry.catalog;
+        let at=book.Match(name);var rank:int32= -1;
+        var picture="";
+        if(at>=0){
+            let row=book.rules.Get(at);self.en=row.en;self.zh=row.zh;self.mode=row.kind;rank=row.priority;
+            if(row.kind=="image"){picture=name+row.overlay;}
+        }else if(clean.Image(name)){self.mode="image";picture=name;}
+        else if(name.EndsWith(".json") || name.EndsWith(".txt") || name.EndsWith(".wang") || name.EndsWith(".scene")){self.mode="text";}
+        let native=self.registry.Find(name,rank);
+        if(native>=0){
+            let blob=host.BoundedSnapshot(file,1048576,true,1);
+            if(!Ptr.IsNull(blob.data)){
+                let bytes=Bytes.New(blob.size as int32);
+                for i in 0..blob.size{bytes[i as int32]=Ptr.LoadU8(Ptr.Add(blob.data,i)) as int32;}
+                Ptr.Free(blob.data);
+                if(self.registry.Load(native,name,bytes)){self.mode="native";return;}
+            }
+        }
+        if(self.mode=="unknown" && name.ToLower().EndsWith(".glb") && browser.ModelPath(name)){
+            let info=browser.ModelInfo(b,name);
+            let blob=browser.ModelSnapshot(b,name,info);
+            if(Ptr.IsNull(blob.data)){self.mode="invalidMesh";return;}
+            let slice=models.Inspect(blob,0);
+            if(slice.batches.Len()==0){Ptr.Free(blob.data);self.mode="invalidMesh";return;}
+            self.packed=blob.data;
+            self.assets.meshes.Push(new models.Mesh{path:self.model.kind,index:0,batches:slice.batches,triangles:0});
+            self.mode="mesh";self.en="GLB  /  Mesh 1";self.zh="GLB  /  网格 1";self.table.Reset();return;
+        }
+        if(self.mode=="image" && clean.Image(picture)){
+            let result=browser.LoadPicture(b,picture,768,"RGB");
+            self.image=result.tex;
+            if(self.image.image.id==0){self.mode="missing";self.lines.Push(picture);}
+            return;
+        }
+        if(self.mode!="text" && self.mode!="hex"){return;}
+        let data=host.BoundedSnapshot(file,262144,true,1);
+        if(Ptr.IsNull(data.data)){self.mode="unavailable";return;}
+        if(self.mode=="text"){
+            let text=host.DecodeText(data,true);
+            if(text==""){self.mode="unavailable";}
+            else{
+                let rows=text.Substr(0,Math.Imin(8192,text.Len()) as int32).Replace("\r","").Split("\n");
+                for i in 0..Math.Imin(128,rows.Len()){
+                    let row=rows.Get(i as int32).Replace("\t","  ");
+                    self.lines.Push(row.Substr(0,Math.Imin(160,row.Len()) as int32));
+                }
+            }
+        }else{
+            var i:int64=0;
+            while(i<Math.Imin(data.size,1024)){
+                var row=Hex(i/256)+Hex(i)+"    ";
+                for j in 0..8{
+                    if(i>=data.size){break;}
+                    row+=Hex(Ptr.LoadU8(Ptr.Add(data.data,i)))+" ";i+=1;
+                }
+                self.lines.Push(row);
+            }
+        }
+        Ptr.Free(data.data);
+    }
+    pub fn Prepare(b:browser.View,selected:string){
+        var path=self.path;
+        if(self.pinned && self.node!=""){return;}
+        if(self.pinned && self.source!=""){path=self.source;}
+        if(path!=""){
+            if(self.rematch || path!=self.source){self.Load(b,path);}
+        }else if(self.node!=selected || self.mode!="scene"){
+            self.Release();self.Reset();self.node=selected;self.mode="scene";self.en="Preview";self.zh="预览";
+        }
+    }
+    fn Back(v:gui.Ui,x:int64,y:int64,w:int64,h:int64){
+        gui.box(v,x,y,w,h,BASE);
+        if(!self.grid){return;}
+        let cx=x+w/2;let horizon=y+h*3/5;
+        for i in 0..15{let d=i-7;gui.line(v,cx+d*w/20,horizon,cx+d*w/8,y+h,0x303743);}
+        for i in 0..6{let line=horizon+(y+h-horizon)*i*i/30;gui.box(v,x,line,w,1,0x303743);}
+    }
+    pub fn Draw(v:gui.Ui,zh:bool,nodes:List<scene.Item>,lib:models.Library,shapes:scene.Primitives,x:int64,top:int64,w:int64,total:int64){
+        self.visible=true;self.height=total;
+        gui.box(v,x,top,w,33,HEAD);gui.box(v,x,top,w,1,0x0e1116);
+        gui.box(v,x+w/2-17,top+3,34,2,0x566170);
+        if(total>33){
+            gui.hit(v,"preview:size",x,top-2,w,9);
+            gui.resize_zone(v,x,top-2,w,9,true);
+        }
+        if(total>33){gui.tri(v,x+10,top+16,x+20,top+16,x+15,top+21,DIM);}
+        else{gui.tri(v,x+13,top+13,x+13,top+23,x+18,top+18,DIM);}
+        let rot=self.mode=="scene" || self.mode=="mesh" || self.mode=="native";
+        var controls:int64=84;if(rot){controls=138;}
+        let a=x+w-controls-4;
+        gui.label(v,x+23,top+6,w-controls-31,lang.Pick(zh,self.zh,self.en),TEXT,HEAD);
+        gui.hit(v,"preview:fold",x,top+7,w-controls-5,26);
+        if(rot){Tool(v,a,top+6,"spin",self.spin);Tool(v,a+27,top+6,"grid",self.grid);}
+        let end=x+w-88;
+        Tool(v,end,top+6,"fit",false);Tool(v,end+27,top+6,"reload",false);
+        Tool(v,end+54,top+6,"pin",self.pinned);
+        if(total<=33){return;}
+        let y=top+33;let h=total-33;
+        gui.hit(v,"preview:body",x,y,w,h);
+        self.Content(v,zh,nodes,lib,shapes,x,y,w,h);
+    }
+    pub fn Content(v:gui.Ui,zh:bool,nodes:List<scene.Item>,lib:models.Library,shapes:scene.Primitives,x:int64,y:int64,w:int64,h:int64){
+        let rot=self.mode=="scene" || self.mode=="mesh" || self.mode=="native";
+        gui.clip(v,x,y,w,h);
+        var title=self.source;var why="";
+        var titleColor=DIM;
+        if(self.mode=="script"){
+            let session=self.script;let canvas=h-24;
+            if(session.frame.items.Len()==0){
+                gui.box(v,x,y,w,h,BASE);
+                if(session.error==""){why=lang.Pick(zh,"正在生成预览…","Loading preview…");}
+                else{why=lang.Pick(zh,"无法生成预览","Preview failed");}
+            }else if(self.dirty || !self.cache.Replay(v,x,y,w,canvas)){
+                gui.box(v,x,y,w,canvas,BASE);
+                commands.Draw(session.frame,v,x,y,w,canvas,self.zoom,self.panX,self.panY,BASE);
+                self.cache.Snapshot(v,x,y,w,canvas);self.dirty=false;self.rendered+=1;
+            }
+            gui.clip(v,x,y,w,h);
+            if(session.error!=""){title=lang.Pick(zh,"预览错误 · ","Preview error · ")+session.error;titleColor=0xffbb88;}
+            else if(session.loading || session.pending){title=lang.Pick(zh,"更新中 · ","Updating · ")+title;}
+        }else if(self.mode=="mesh"){
+            if(!self.dirty && self.cache.Replay(v,x,y,w,h)){gui.clip(v,0,0,0,0);return;}
+            self.Back(v,x,y,w,h);
+            if(self.table.Paint(v,self.model,self.assets,shapes,x,y,w,h-18,self.yaw,self.pitch,self.zoom)){self.rendered+=1;}
+            else{why=lang.Pick(zh,"无法预览网格","Mesh unavailable");}
+        }else if(self.mode=="scene"){
+            var index:int32= -1;
+            for i in 0..nodes.Len(){if(nodes.Get(i as int32).id==self.node){index=i as int32;break;}}
+            if(index>=0){
+                let n=nodes.Get(index);title=n.name;
+                if(!self.dirty && self.cache.Replay(v,x,y,w,h)){gui.clip(v,0,0,0,0);return;}
+                self.Back(v,x,y,w,h);
+                if(self.table.Paint(v,n,lib,shapes,x,y,w,h-18,self.yaw,self.pitch,self.zoom)){
+                    self.rendered+=1;
+                }else{why=lang.Pick(zh,"没有可预览的网格","No mesh to preview");}
+            }else{gui.box(v,x,y,w,h,BASE);why=lang.Pick(zh,"对象不存在","Object unavailable");}
+        }else{
+            gui.box(v,x,y,w,h,BASE);
+            if(self.mode=="native"){
+                self.Back(v,x,y,w,h);
+                self.registry.Draw(v,x,y,w,h-22,self.yaw,self.pitch,self.zoom);
+            }else if(self.mode=="image"){
+                let t=self.image;
+                let size=Math.Imin((w-12)*1000/t.width,(h-30)*1000/t.height)*self.zoom/100;
+                let dw=Math.Imax(1,t.width*size/1000);let dh=Math.Imax(1,t.height*size/1000);
+                gui.regions_begin(v,t,false);
+                gui.region(v,t,0,0,t.width,t.height,x+(w-dw)/2,y+(h-22-dh)/2,dw,dh);
+                gui.regions_end(v);
+            }else if(self.mode=="invalidMesh"){why=lang.Pick(zh,"网格不可用 · 双击检查文件","Mesh unavailable · double-click to inspect");}
+            else if(self.mode=="unknown"){
+                why=lang.Pick(zh,"可在 Editor/previews.beui 注册预览","Register in Editor/previews.beui");
+            }else if(self.mode=="missing"){why=lang.Pick(zh,"找不到可用的预览图","Preview image unavailable");}
+            else if(self.mode=="unavailable"){why=lang.Pick(zh,"无法读取或文件超过 256 KiB","Unreadable or exceeds 256 KiB");}
+            for i in 0..((h-27)/22){
+                let row=self.offset+i;if(row>=self.lines.Len()){break;}
+                gui.label(v,x+10,y+3+i*22,w-20,self.lines.Get(row as int32),TEXT,BASE);
+            }
+            if(self.registry.catalog.error!=0){why="Editor/previews.beui  ·  "+ToString(self.registry.catalog.error);}
+        }
+        if(why!=""){gui.label(v,x+10,y+h/2-14,w-20,why,DIM,BASE);}
+        gui.box(v,x,y+h-24,w,24,BASE);
+        gui.label(v,x+9,y+h-24,w-88,title,titleColor,BASE);
+        if(rot || self.mode=="image" || self.mode=="script"){gui.label(v,x+w-63,y+h-24,59,ToString(self.zoom)+"%",DIM,BASE);}
+        if((self.mode=="scene" || self.mode=="mesh") && !self.spin && self.drag==""){
+            self.cache.Snapshot(v,x,y,w,h);self.dirty=false;
+        }
+        gui.clip(v,0,0,0,0);
+    }
+}
+pub fn New()->Panel{
+    let mesh=scene.Decode("\{\"id\":2,\"name\":\"Preview\",\"mesh\":\"preview.glb\",\"meshIndex\":0,\"position\":[0,0,0],\"scale\":[1,1,1],\"rgb\":\"ACCCF2\"\}");
+    return new Panel{assets:models.Empty(),packed:Ptr.Null(),model:mesh,registry:providers.New(),table:scene.Turntable(),cache:gpu.New(),image:gui.blank(),
+        scripts:providers.ParseScripts(""),script:commands.New(),rematch:false,panX:0,panY:0,oldPanX:0,oldPanY:0,
+        path:"",source:"",node:"",mode:"",en:"Preview",zh:"预览",lines:List.New(),expanded:true,pinned:false,
+        grid:true,spin:false,stamp:0,carry:0,request:0,yaw:34,pitch:22,zoom:100,offset:0,dirty:true,rendered:0,
+        drag:"",sx:0,sy:0,oldYaw:0,oldPitch:0,oldHeight:0,oldRequest:0,height:0,visible:false,left:0,top:0,right:0,bottom:0,room:0};
+}

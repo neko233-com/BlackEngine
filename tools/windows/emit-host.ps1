@@ -852,7 +852,8 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
         last=now;
         if (probe) elapsed=remaining ? (token=='U' ? 133333334 : 16666667) : (token=='T' ? probeNs : 0);
 #ifdef BE_PROFILE_IDS
-        if (input.paused || input.steps || sync) elapsed=0;
+        if (sync) elapsed=0;
+        else elapsed=input.scaledElapsed(elapsed);
 #endif
 #ifndef BE_PROJECT_SPRITES
         if (!input.resetClock && clockActive)

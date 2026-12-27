@@ -335,8 +335,7 @@ try {
         }
     }
     Copy-Item -LiteralPath "$root/wang.toml" -Destination $stage
-    Copy-Item -LiteralPath "$root/src" -Destination $stage -Recurse
-    Assert-BePlayerTree "$stage/src"
+    Copy-BePlayerSources "$root/src" "$stage/src"
     # Route filtered rows and any ancestry through the same BE2 cooker.
     # The primitive constant emitter expects a flat, all-renderable list.
     if ($Target -in 'windows','macos','linux' -or $modelInputs.Count -or $Project -or $geometry.Count -ne $doc.nodes.Count -or $doc.nodes.Where({ $null -ne $_['parent'] },'First').Count) {
@@ -368,7 +367,7 @@ try {
         if ($WatchCode) { $before = & "$PSScriptRoot/reload-schema.ps1" -Source "$Project/src" -PackageRoot $Project }
         if ($WatchCode -or $comparison) {
             # Development source reloading and dual-project comparisons keep
-            # the entire original source tree and never publish a WBC receipt.
+            # all runtime sources and never publish a WBC receipt.
             & "$PSScriptRoot/stage-game.ps1" -Project $Project -Stage $stage -Entry $entry -Speed $settings.speed
         } else {
             $moduleDir=Join-Path $stage 'gameplay-modules'
@@ -419,7 +418,7 @@ try {
     }
     [void][IO.Directory]::CreateDirectory($OutDir)
     # Diagnostics belong to the build process, never to the player's allowlisted output.
-    Invoke-BeProcess (Get-Wang) @('check',$entry) 120 -SlotWaitSeconds 30 | ForEach-Object { Write-Verbose $_ }
+    Invoke-BeProcess (Get-Wang) @('check',$entry,'--strip-editor') 120 -SlotWaitSeconds 30 | ForEach-Object { Write-Verbose $_ }
     $feed = @{ UpdateUrl=$UpdateUrl; PublicKey=$PublicKey }
     if ($Bundle) { $feed.Bundle = $true }
     # A local palette chooses embedded content only, not the remote selector.

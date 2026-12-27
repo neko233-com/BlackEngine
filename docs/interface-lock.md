@@ -2,6 +2,53 @@
 
 Frozen contract for parallel lanes. **Do not change a signature here without editing this file in the same commit.**
 
+### 注解方法与玩家边界
+
+- 项目 `Editor/Extensions.wang` 省略 `main` 时，可信进程用 `tools/editor-bridge.ps1` 与编译器的 `wang-ast/1` 生成静态调用。用户手写 `main` 的原有模式继续有效。 `BEEXT1` 新增 hooks 和表单 button，`BEACTION1` 支持 predicate 与 patch。反馈带对象、草稿和源码版本约束。方法修改通过 `InspectorValues.Store.ApplyScript` 或 `ProjectPreferences.Space.ApplyScript` 整批校验，界面通过 `SettingsCatalog.Catalog.SetPredicate` 及 `ClearPredicates` 查询、失效条件结果。
+- 玩家只使用 `--strip-editor` 投影后的源码与缓存，禁止引入 Editor 目录。 `@Editor.*` 元数据、`@EditorOnly` 声明和编辑器专有函数在前端裁剪。共享字段仍按游戏数据布局保留。仓库开发工具与项目编辑器扩展继续读取完整元数据。编译器基线为 Wang `0009e2ab344bb2b9e5b38174678253a515a91117`。
+
+### 注解绘制与字段迁移
+
+- Wang Release 的 `nameof` 返回声明短名，`typeof` 返回静态类型字符串。注解参数支持以声明路径查询。项目 SDK [EditorAttributes.wang](../editor/examples/hot-extensions/EditorAttributes.wang) 的 `Begin() -> Editor`、`Editor.Draw(name)`、`Editor.Bind(name) -> bool`、`Editor.Property(module,key) -> string` 基于编译器反射，保留原有手动注册 API。
+- `BEEXT1` 增加 `object` 声明，`ExtensionProtocol.Contributions.objects` 保存解析好的对象目录，回调上下文增加 `properties` 与 `suffix`。 `BESETTINGS1` 支持 float 和字段后的 meta 行。各列依次为 meta、字段 ID、逗号分隔的标志、分组、提示、显示条件、启用条件、旧字段名、步进。缺省元数据填 `-`。 `SettingsCatalog.Module.Visible/Enabled/Index`、`Option.Numeric/Number/Format/Nudge/Sample/Offset/Range`、`Values.Has/Store/Reset/Migrate/NeedsMigration` 供两种表单共用。
+- `InspectorValues.Store.Select/Change/Undo/Refresh` 按场景路径与源 ID 管理单选值。 `PanelStorage.ObjectValues` 使用原文比较与原子写入，文件 `Editor/inspector-values.json` 的格式为 `be.editor-inspector/1`。每个记录与项目设置均使用 `be.editor-settings/1`。除原有 `values` 外，可选 `types` 与 `retained` 区别同形类型并保留历史类型。 `AnnotatedInspector.Panel` 管理布局、折叠、过滤和交互，`ProjectPreferences.Space.Start/Sample` 管理设置滑杆草稿。
+- `ExtensionWorker.Worker.Survey(root)` 与 `StartChecked(engine,root,action,path,payload,revision)` 在后台核验内容版本。 `ProjectExtensions.Session.Observe(revision,now)` 合并连续变化并拒绝过期响应。 `CodeSession.TakeScriptSave` 通知保存。 `CodeFiles.Locate` 与 `CodeSession.AtIssue` 只定位项目 Editor 脚本，不覆盖未保存修改。
+
+### 项目 Wang 热重载
+
+- `editor/src/ProjectExtensions.wang` 的 `Session.Enable(root,engine,now)` 只由项目扩展管理器的明确授权触发。 `Workspace.State.ExtensionTick(now,check)` 轮询源码与当前预览文件、调度回调并丢弃过期响应。 `Disable()` 撤销当前会话，`Close()` 收回任务。打开项目不运行脚本。
+- `ExtensionWorker.Worker.Start(engine,root,action,path,payload) -> bool` 通过 `tools/editor-extension.ps1` 和 `Get-Wang` 执行固定入口 `Editor/Extensions.wang`。 `Busy()`、`Poll()`、`Close()` 管理单个工作进程的结果。参数依次为动作、目标和 JSON 上下文。 `register`、`inspect`、`preview`、`command` 输出分别为 `BEEXT1`、`BEFIELDS1`、`BEDRAW1`、`BEACTION1`。工程端 API 见 [EditorApi.wang](../editor/examples/hot-extensions/EditorApi.wang)。
+- `ExtensionProtocol.Parse/Inspect/Reply` 分别校验注册、检查器字段和命令结果。 `Toolbar.Tools.CanScripts/SetScripts`、`InspectorRules.Merge`、`SettingsCatalog.Merge`、`ProjectPreferences.Space.CanScripts/SetScripts` 与 `InspectorPreview.Panel.SetScripts` 将声明合入各自的界面，保持静态文件不变。脚本热重载错误保留已生效的注册，错误版本不会触发新回调。 `PreviewCommands.Parse` 验证并保留绘图指令，`Pending/BeginJob/Complete/RefreshScript` 负责所选资源的请求。 `PanelStorage.CreateExtensions` 创建缺失的入口与两个 SDK 模板文件。`InstallHelpers` 仅补齐缺失的 SDK。
+- `MaterialCatalog.Stamp(path)` 返回文件版本。 `ExtensionManager` 提供管理窗口、入口标志和动态检查器行。 `CodeHelp.Build` 包含项目 API 文档。
+
+### Inspector 预览、播放栏与使用指引
+
+- `PreviewRegistry.New() -> Registry`、`Registry.Register(suffix,priority,renderer) -> bool` 接受已编译进宿主的 Wang `Renderer`。生命周期为 `Load(path:string,data:bytes) -> bool`、`Draw(v,x,y,w,h,yaw,pitch,zoom)`、`Release()`。返回失败也释放资源。宿主在首次选择前通过 `state.preview.registry` 注册。项目声明 `Editor/previews.beui` 使用 `BEPREVIEW1`。 `InspectorPreview.Panel.Select(path)` 跟随项目选择，空路径回到场景。 `Scene.Turntable` 只使用独立视角与已校验的网格。
+- `EditorGuide.Parse(text) -> Book` 解析 `Editor/editor-guide.beui` 的 `BEGUIDE1`。 `Session.Open(root,settings)` 进入选择页，`Locate(hits,width,height)` 每帧定位。 `Input(key,id,wheel,width,height) -> bool` 返回是否消费输入。引导期间只允许当前步指定的导航点击通过。
+- `Toolbar.Before(t,zh,start)` 和 `Toolbar.After(t,v,zh,pos)` 分配 `play-before` 与 `play-after`。 `PlayRate.Parse(text)`、`Format(rate)` 与 `Clock.Scale(elapsed,rate)` 使用百分之一倍整数。Windows 已握手的本地嵌入玩家使用 `WM_APP+31` 命令 18，`lParam=0..200`，100 为原速。联机、越界或失去父窗口的命令返回 0。原有暂停和单步仍单独处理。
+- `CodeFiles` 支持已有的 `Editor/{settings,previews,editor-guide,toolbar}.beui`，保存前校验对应格式。 `Workspace.State.AdvancePreview(now,show)` 使用编辑器时间，仅驱动模型展示。 `WindowSurface.Sheet` 与 `Motion` 的 GPU 缓存归主窗口所有，普通重绘优先于预览的局部重绘。
+
+### 编辑器项目设置
+
+- `SettingsCatalog.Parse(text)` 处理 `Editor/settings.beui` 的 `BESETTINGS1` 模块声明。`SettingsCatalog.Decode(text)` 读取 `Editor/project-settings.json` 的 `be.editor-settings/1` 覆盖值。字段键为 `module.field`，图标键为 `icon.slot`。示例和约束见[项目设置](../editor/docs/desktop-review.md#项目图标与扩展模块)。
+- `PanelStorage.ReadOptions(root,definitions)` 只允许这两个固定路径。`SaveOptions(root,expected,text)` 比较原文后写入覆盖值，`CreateOptions(root)` 仅创建不存在的示例声明。POSIX 的 `Host.PublishStaged(temp,path,replace)` 区分首次创建和替换。读取或搜索不运行项目脚本。
+
+### Inspector 变换
+
+- `be.scene/1` 的可选局部旋转字段 `pitch`、`yaw`、`roll` 分别对应 X、Y、Z 弧度，缺省为零。编辑器和构建共用 `Rz · Ry · Rx` 约定。子节点使用 X 或 Z 旋转时，父级世界缩放须均匀。Inspector 数值显示和输入为度。
+- `Source.UniformScale(scene,ids,value)` 原子修改选中节点的局部缩放。`Workspace.State.scaleLocked` 是会话开关。`ScrubSample(v,focusedCapture,down,fine,fast)` 接收拖动采样，松开时提交。场景与 Game 的绘制、选取和 `SurfacePreview.Bind` 使用 `Rotation.Basis` 表达旋转。
+
+### 编辑器视频录制
+
+- `Recording.Session.Begin(mode) -> bool` 只接受 `Editor`、`Scene` 和 `Game`。`Mark(target,x,y,w,h)` 使用左上角客户区坐标，`Capture(v,root,nativePlayer,zh,now)` 在交换缓冲之前取样，`Stop(now,zh,reason)` 结束 MP4。时间参数为编辑器毫秒，不影响模拟。
+- `Journal.RecordingScope(project) -> WriteSet` 仅在显式开始录制时创建用户视频目录。主窗口用 `Toolbar.RecordingOptions(t,group,zh,active,saved)` 提供录制范围、停止和文件定位命令。录制独立于游戏任务和回放。
+
+### 编辑器 code 窗口
+
+- `Layouts.PanelKey(54,false,false)` 返回 `window:Code`。独立窗口管理器为 `Code` 保留一个 `CodeSession.Session`，不参与停靠。`EditorWindows.ShouldPoll(m:Manager,v:gui.Ui) -> bool` 在 macOS 按事件所属窗口分配输入。
+- `CodeSession.Session.Start(root,path,zh)` 打开脚本，`RequestClose() -> bool` 检查全部标签。`CodeBuffer.Buffer.Select(anchor,caret)` 使用从零开始的 Unicode 码点偏移，`Go(line)` 使用从一开始的行号。`CodeHelp.Build(zh)` 提供离线帮助。
+- `CodeFiles.Read(root,path) -> Source` 将空脚本与读取失败分开。`CodeFiles.Save(root,buffer,trusted) -> string` 先核验工程根、权限和原文。`Host.PhysicalPath(path,kind) -> bool` 提供 POSIX 逐级目录检查。`Host.BoundedSnapshot` 在 Windows 也允许显式设置最小长度为零。
+
 ### 编辑器日志
 
 - `Journal.GameStarted(projectRoot:string,event:string) -> bool` 只接受 `play`、`live` 和 `duo`。普通 `Record` 不触发新局换卷。`Console.Buffer.BeginRun()` 标记构建起点，`CommitRun() -> bool` 只提交一次，`CancelRun()` 保留已有内容。

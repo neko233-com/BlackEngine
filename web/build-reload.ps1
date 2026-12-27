@@ -9,6 +9,7 @@ $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot
 $tools="$root/tools"
 . "$tools/wang.ps1"
+. "$tools/player-boundary.ps1"
 function Check-Item([string]$Path,[bool]$Directory) {
     $file=Get-Item -Force -LiteralPath $Path
     if ($file.PSIsContainer -ne $Directory -or $file.Attributes -band [FileAttributes]::ReparsePoint) {
@@ -81,7 +82,8 @@ $run=New-BeRunCache
 $work=$run.FullName
 $clock=[Diagnostics.Stopwatch]::StartNew()
 try {
-    Copy-Item -LiteralPath "$root/src","$root/wang.toml" -Destination $work -Recurse
+    Copy-Item -LiteralPath "$root/wang.toml" -Destination $work
+    Copy-BePlayerSources "$root/src" "$work/src"
     $entry="$work/src/PlayerGeometry.wang"
     & "$tools/stage-game.ps1" -Project $Project -Stage $work -Entry $entry -Speed $settings.speed
     $stagedFx=& "$tools/read-particle-settings.ps1" -Project $Project -Sprites:$sprites
@@ -90,7 +92,7 @@ try {
     $copy=& "$tools/reload-schema.ps1" -Source "$work/src/project" -PackageRoot $work
     if ($copy.Digest -cne $code.Digest -or $copy.Schema -cne $code.Schema) {throw 'Sources changed during staging'}
     $wang=Get-Wang
-    try { Invoke-BeProcess $wang @('check',$entry) 120 }
+    try { Invoke-BeProcess $wang @('check',$entry,'--strip-editor') 120 }
     catch { throw "Wang check failed: $_" }
     if (!$Generation) {
         $group=($settings.palette -eq 1) ? 'night' : ''

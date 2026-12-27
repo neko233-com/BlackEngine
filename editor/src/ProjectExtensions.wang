@@ -1,0 +1,194 @@
+// One explicit trust grant per open project. No process, scan or project
+// writes during construction. One outstanding job, with stale reply rejection.
+import "ExtensionWorker.wang" as process;
+import "ExtensionProtocol.wang" as protocol;
+import "MaterialCatalog.wang" as files;
+import "ProjectPreferences.wang" as prefs;
+import "Toolbar.wang" as bar;
+import "InspectorRules.wang" as rules;
+import "InspectorPreview.wang" as previews;
+import "PreviewCommands.wang" as drawing;
+import "Local.wang" as lang;
+@Version("1")
+
+pub fn SourceStamp(root:string)->string{return process.SourceStamp(root);}
+pub class Session {
+    baseline:string;entryReady:bool;
+    worker:process.Worker;root:string;engine:string;enabled:bool;stamp:string;due:int64;verified:int64;
+    task:string;path:string;requestKey:string;candidate:string;staged:bool;
+    live:protocol.Contributions;version:int64;broken:bool;error:string;issue:string;notice:string;
+    fields:protocol.Fields;focus:string;inspected:string;file:string;fileStamp:string;
+    command:string;payload:string;result:protocol.Reply;
+    queuedFor:string;sentFor:string;appliedFor:string;seenSpace:int64;seenObject:int64;
+    pub fn Ready()->bool{return self.enabled && !self.broken && self.version>0 && self.due==0 && !self.staged && self.task!="register";}
+    pub fn Loading()->bool{return self.worker.Busy() || self.due!=0 || self.staged;}
+    pub fn Entry(root:string)->bool{return files.Stamp(root+"/Editor/Extensions.wang")!="";}
+    pub fn Reload(now:int64){
+        if(!self.enabled){return;}
+        if(self.worker.Busy()){self.task="retired";}
+        self.staged=false;self.candidate="";self.command="";self.payload="";self.queuedFor="";self.sentFor="";
+        self.due=Math.Imax(1,now);self.error="";self.issue="";self.broken=false;
+        self.notice="";self.result=protocol.Reply("");
+    }
+    pub fn Enable(root:string,engine:string,now:int64){
+        if(self.enabled && self.root!=root){self.Disable();}
+        self.root=root;self.engine=engine;self.enabled=true;
+        self.stamp="";self.Reload(now);
+    }
+    pub fn Disable(){
+        self.enabled=false;self.version=0;self.due=0;self.verified=0;self.broken=false;self.issue="";
+        self.live=protocol.Empty();self.fields=protocol.Fields();self.focus="";self.inspected="";
+        self.queuedFor="";self.sentFor="";self.appliedFor="";self.seenSpace= -1;self.seenObject= -1;
+        self.command="";self.payload="";self.notice="";self.error="";self.stamp="";self.file="";self.fileStamp="";
+        self.staged=false;self.candidate="";self.result=protocol.Reply("");
+        if(self.worker.Busy()){self.task="retired";}else{self.task="";}
+    }
+    pub fn Close(){self.Disable();self.worker.Close();}
+    fn Fail(message:string,action:string,zh:bool){
+        self.issue=action;self.error=message;self.notice=lang.Pick(zh,"Wang 扩展错误 · 查看控制台","Wang extension error · see Console");
+        if(action=="register"){self.broken=true;self.command="";self.payload="";}
+    }
+    fn Recovered(action:string){
+        if(self.issue==action){self.error="";self.issue="";}
+    }
+    pub fn Selection(key:string){
+        if(key==self.focus){return;}
+        if(self.task=="inspect"){self.task="retired";}
+        self.Recovered("inspect");
+        self.focus=key;self.inspected="";self.fields=protocol.Fields();
+    }
+    pub fn Queue(id:string,context:string)->bool{
+        if(!self.Ready() || self.command!="" || !protocol.Id(id)){return false;}
+        self.command=id;self.payload=context;return true;
+    }
+    pub fn QueueFor(id:string,context:string,revision:string)->bool{
+        if(!self.Queue(id,context)){return false;}
+        self.queuedFor=revision;return true;
+    }
+    fn WatchAsset(dock:previews.Panel){
+        if(dock.mode=="script" && self.file==dock.source && self.file!=""){
+            let version=files.Stamp(self.root+"/"+self.file);
+            if(self.fileStamp!=version){self.fileStamp=version;dock.RefreshScript();}
+        }else{
+            self.Recovered("preview");
+        }
+    }
+    pub fn Watch(now:int64,dock:previews.Panel){
+        if(!self.enabled){return;}
+        self.WatchAsset(dock);
+        // Dispatch verifies on both sides of its job. A registration result
+        // can be committed in the same tick, but an edit/menu may defer it:
+        // in that case validate again before publishing the staged result.
+        if(self.worker.Busy() || self.due!=0 || (self.staged && now-self.verified<180)){return;}
+        if(self.worker.Survey(self.root)){self.task="survey";}
+    }
+    // A changed path or contents restarts the settling interval. A mere
+    // timestamp change, including a same-content atomic save, does not.
+    pub fn Observe(revision:string,now:int64)->bool{
+        if(!self.enabled || revision==self.stamp){return false;}
+        self.stamp=revision;self.Reload(now+180);return true;
+    }
+    // Poll and stage the complete set first. Never replace controls halfway
+    // through a menu click, object edit or a partially typed setting.
+    pub fn Collect(now:int64,dock:previews.Panel,zh:bool)->bool{
+        if(!self.worker.Poll()){return false;}
+        let action=self.task;self.task="";
+        if(!self.enabled || action=="retired"){return true;}
+        self.verified=now;
+        let data=self.worker.output;let err=self.worker.error;
+        if(action=="survey"){
+            if(err!=""){self.staged=false;self.candidate="";self.Fail(err,"register",zh);return true;}
+            return self.Observe(self.worker.revision,now);
+        }
+        if(self.worker.stale){
+            if(self.Observe(self.worker.revision,now)){return true;}
+            if(self.worker.revision==""){
+                self.Fail(lang.Pick(zh,"找不到安全的 Editor/Extensions.wang 或项目扩展目录过大","Missing or unsafe Editor/Extensions.wang or oversized extension directory"),"register",zh);
+            }else{self.Reload(now+180);}
+            return true;
+        }
+        if(action=="register"){self.stamp=self.worker.revision;}
+        if(action=="preview"){
+            self.WatchAsset(dock);
+            if(dock.mode!="script" || dock.source!=self.path || !dock.script.loading){return false;}
+            dock.Complete(self.path,data,err);
+            if(err!=""){self.Fail(err,action,zh);}
+            else if(dock.script.error!=""){self.Fail(dock.script.error,action,zh);}
+            else{self.Recovered(action);}
+            return true;
+        }
+        if(action=="inspect" && (self.requestKey!=self.focus || self.requestKey!=self.inspected)){return false;}
+        if(err!=""){self.Fail(err,action,zh);return true;}
+        if(action=="register"){self.candidate=data;self.staged=true;return true;}
+        if(action=="inspect"){
+            let fields=protocol.Inspect(data);
+            if(fields.error!=""){self.Fail(fields.error,action,zh);}
+            else{self.Recovered(action);self.fields=fields;}
+        }
+        if(action=="command"){
+            self.result=protocol.Reply(data);
+            if(!self.result.ok){self.Fail("BEACTION1",action,zh);}
+            else{
+                self.Recovered(action);
+                self.notice=self.result.message;
+                if(self.result.refresh){self.inspected="";dock.RefreshScript();}
+            }
+        }
+        return true;
+    }
+    pub fn Commit(tools:bar.Tools,space:prefs.Space,dock:previews.Panel,zh:bool)->bool{
+        if(!self.enabled || !self.staged || self.worker.Busy() || !space.loaded || space.Editing() || space.focus=="filter"){return false;}
+        let c=protocol.Parse(self.candidate);
+        self.candidate="";self.staged=false;
+        var reason=c.error;
+        if(reason=="" && !tools.CanScripts(c.tools)){reason="Toolbar / BEUI1";}
+        if(reason=="" && !drawing.ValidScripts(c.previews)){reason="Preview / BEPREVIEW1";}
+        if(reason=="" && c.rules!="" && rules.Merge(rules.Load(self.root),c.rules).error!=0){reason="Inspector / BEINSPECTOR1";}
+        if(reason=="" && !space.CanScripts(c.settings)){reason="Settings / BESETTINGS1";}
+        if(reason=="" && !space.SetScripts(c.settings)){reason="Settings / active field";}
+        if(reason!=""){
+            self.Fail(lang.Pick(zh,"扩展注册无效  ","Invalid extension registration  ")+reason,"register",zh);return false;
+        }
+        // A method-only edit leaves the schema unchanged. Do not expose a
+        // control based on a predicate result from the previous revision.
+        space.ClearPredicates();
+        tools.SetScripts(c.tools);dock.SetScripts(c.previews);
+        self.appliedFor="";self.seenSpace=space.revision;self.seenObject= -1;
+        self.live=c;self.version+=1;self.error="";self.issue="";self.broken=false;
+        self.inspected="";self.file="";self.fileStamp="";
+        self.fields=protocol.Fields();
+        self.notice=lang.Pick(zh,"Wang 扩展已加载  ·  版本 ","Wang extensions loaded  ·  revision ")+ToString(self.version);
+        return true;
+    }
+    pub fn Want(now:int64,dock:previews.Panel,visible:bool)->string{
+        if(!self.enabled || self.worker.Busy() || self.staged){return "";}
+        if(self.due!=0 && now>=self.due){return "register";}
+        if(!self.Ready()){return "";}
+        if(self.command!=""){return "command";}
+        if(!visible){return "";}
+        if(dock.Pending()!=""){return "preview";}
+        if(self.live.inspect && self.focus!="" && self.inspected!=self.focus){return "inspect";}
+        return "";
+    }
+    pub fn Dispatch(action:string,context:string,now:int64,dock:previews.Panel,zh:bool)->bool{
+        if(action=="" || self.Want(now,dock,true)!=action){return false;}
+        if(action=="register"){self.due=0;}
+        var payload=context;self.path="";self.requestKey=self.focus;
+        if(action=="preview"){
+            self.path=dock.BeginJob();self.file=self.path;self.fileStamp=files.Stamp(self.root+"/"+self.file);
+        }
+        if(action=="command"){self.sentFor=self.queuedFor;self.queuedFor="";self.path=self.command;self.command="";payload=self.payload;self.payload="";}
+        if(action=="inspect"){self.inspected=self.focus;}
+        if(!self.worker.StartChecked(self.engine,self.root,action,self.path,payload,self.stamp)){
+            if(action=="preview"){dock.Complete(self.path,"",self.worker.error);}
+            self.Fail(self.worker.error,action,zh);return false;
+        }
+        self.task=action;return true;
+    }
+    pub fn Consume(){self.result=protocol.Reply("");self.notice="";}
+}
+pub fn New()->Session{
+    return new Session{queuedFor:"",sentFor:"",appliedFor:"",seenSpace:-1,seenObject:-1,baseline:"",entryReady:false,worker:process.New(),root:"",engine:"",enabled:false,stamp:"",due:0,verified:0,task:"",path:"",requestKey:"",
+        candidate:"",staged:false,live:protocol.Empty(),version:0,broken:false,error:"",issue:"",notice:"",
+        fields:protocol.Fields(),focus:"",inspected:"",file:"",fileStamp:"",command:"",payload:"",result:protocol.Reply("")};
+}

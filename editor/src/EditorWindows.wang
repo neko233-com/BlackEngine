@@ -14,13 +14,18 @@ import "ProjectTheme.wang" as themes;
 import "PanelManifest.wang" as manifest;
 import "ExtensionPanel.wang" as extension;
 import "Pointer.wang" as mouse;
+import "CodeSession.wang" as scripts;
+import "CodeWindow.wang" as codeView;
+import "WindowEvents.wang" as events;
+import "WindowSurface.wang" as surface;
 @Version("1")
 
 fn Custom(id:string)->bool{
-    return id!="Console" && id!="Performance" && id!="CdnServer" && id!="LivePreview";
+    return id!="Console" && id!="Performance" && id!="CdnServer" && id!="LivePreview" && id!="Code";
 }
 fn OpenView(id:string,title:string)->gui.Ui{
     let name=title+" — BlackEngine Editor";
+    if(id=="Code"){return gui.window(name,1280,800);}
     if(id=="LivePreview"){return gui.window(name,624,430);}
     return gui.maximized_window(name,1920,1080);
 }
@@ -86,9 +91,15 @@ pub class Manager {
     blocked:bool;cursor:int32;streams:List<perf.Stream>;primary:List<Primary>;
     cdn:cdn.Session;
     livePreview:previews.Policy;
+    code:scripts.Session;
     pub fn BlockInput(value:bool){self.blocked=value;}
     pub fn Attach(v:Rc<gui.Ui>){
-        if(self.primary.Len()==0){self.primary.Push(new Primary{ui:v.Clone()});}
+        if(self.primary.Len()==0){self.primary.Push(new Primary{ui:v.Clone()});self.Compact();}
+    }
+    pub fn Compact(){
+        if(self.primary.Len()==0){return;}
+        let h=self.primary.Get(0).ui.Get().host;
+        h.font=surface.CompactFont(h.font,h.text_dc);
     }
     pub fn Focus(id:string)->bool{
         let at=Index(self,id);
@@ -100,10 +111,16 @@ pub class Manager {
     }
     pub fn Open(id:string,live:extension.View,style:themes.Slot,engine:string,zh:bool)->bool{
         self.error="";
-        if(Index(self,id)>=0){return Focus(self,id);}
+        let existing=Index(self,id);
+        if(existing>=0){
+            if(id=="Code"){events.Raise(self.windows.Get(existing).ui);}
+            return Focus(self,id);
+        }
         if(self.windows.Len()>=8){self.error="EditorWindow limit reached (8)";return false;}
         var title=lang.Pick(zh,"控制台","Console");
-        if(id=="Performance"){
+        if(id=="Code"){
+            title="code";
+        }else if(id=="Performance"){
             if(self.streams.Len()==0){self.error="No performance stream";return false;}
             title=lang.Pick(zh,"性能","Performance");
         }else if(id=="CdnServer"){
@@ -137,6 +154,7 @@ pub class Manager {
     pub fn Close(id:string)->bool{
         var i=Index(self,id);
         if(i<0){return false;}
+        if(id=="Code"){self.code.Dispose();}
         gui.shutdown(self.windows.Get(i).ui);
         Resume(self);
         while(i+1<self.windows.Len()){self.windows.Swap(i,i+1);i+=1;}
@@ -149,7 +167,7 @@ pub class Manager {
         return true;
     }
     pub fn Dock(id:string)->string{
-        if(self.blocked || !Close(self,id)){return "";}
+        if(id=="Code" || self.blocked || !Close(self,id)){return "";}
         self.source=id;
         return "dock:"+id;
     }
@@ -186,6 +204,26 @@ pub class Manager {
         let at=Index(self,id);
         if(at<0){return "";}
         let w=self.windows.Get(at);let v=w.ui;
+        if(id=="Code"){
+            if(v.close){
+                if(self.code.RequestClose()){Close(self,id);return "repaint";}
+                v.close=false;v.host.closed=false;v.dirty=true;
+                return "";
+            }
+            if(v.key==0 && v.wheel==0 && v.text==""){return "";}
+            if(v.ctrl && v.key==188 && self.code.prompt=="" && self.primary.Len()>0){
+                events.Raise(self.primary.Get(0).ui.Get());
+                if(!self.blocked){self.source=id;return "ProjectSettings";}
+                return "";
+            }
+            if(w.width!=v.width || w.height!=v.height || v.width<590 || v.height<390){return "";}
+            if(v.key==513 && self.active!=id){Focus(self,id);}
+            let dirty=self.code.Dirty();
+            if(codeView.Input(self.code,v)){Close(self,id);return "repaint";}
+            if(v.key!=512 || self.code.dragging){v.dirty=true;}
+            if(dirty!=self.code.Dirty()){return "repaint";}
+            return "";
+        }
         if(v.close){Close(self,id);return "";}
         if(v.key==0 && v.wheel==0){return "";}
         if(v.key==513 || v.key==9 || v.key==13){Focus(self,id);}
@@ -239,11 +277,16 @@ pub class Manager {
             left-=1;
             if(self.cursor>=self.windows.Len()){self.cursor=0;}
             let w=self.windows.Get(self.cursor);let v=w.ui;
-            mouse.Poll(v);
-            let result=Input(self,w.id,history);
+            var result="";
+            if(ShouldPoll(self,v)){
+                mouse.Poll(v);
+                if(v.key==513 && !mouse.Foreground(v)){events.Raise(v);}
+                result=Input(self,w.id,history);
+            }
             if(Index(self,w.id)>=0){
                 self.cursor+=1;
-                if((refresh && w.id!="LivePreview") || w.zh!=zh || w.blocked!=self.blocked || w.width!=v.width || w.height!=v.height ||
+                if(w.id=="Code" && self.code.Scan()){v.dirty=true;}
+                if((refresh && w.id!="LivePreview" && w.id!="Code") || w.zh!=zh || w.blocked!=self.blocked || w.width!=v.width || w.height!=v.height ||
                     (w.id=="Console" && (w.serial!=history.serial || w.total!=history.total)) ||
                     (w.id=="CdnServer" && refresh)){v.dirty=true;}
                 if(w.id=="Performance"){
@@ -263,6 +306,9 @@ pub class Manager {
         if(v.close || v.width<1 || v.height<1){return false;}
         css.Viewport(w.theme,v.width);
         w.width=v.width;w.height=v.height;w.zh=zh;w.blocked=self.blocked;
+        if(id=="Code"){
+            self.code.Language(zh);codeView.Draw(self.code,v);return true;
+        }
         gui.begin(v);
         gui.box(v,0,0,v.width,v.height,0x292929);
         gui.box(v,0,0,v.width,38,0x363636);
@@ -327,9 +373,19 @@ pub class Manager {
     }
 }
 pub fn Create()->Manager{
-    return new Manager{windows:List.New(),active:"",source:"",error:"",blocked:false,cursor:0,streams:List.New(),primary:List.New(),cdn:cdn.Create("",""),livePreview:previews.New()};
+    return new Manager{windows:List.New(),active:"",source:"",error:"",blocked:false,cursor:0,streams:List.New(),primary:List.New(),cdn:cdn.Create("",""),livePreview:previews.New(),code:scripts.New()};
 }
 pub fn Attach(m:Manager,v:Rc<gui.Ui>){m.Attach(v);}
+pub fn ShouldPoll(m:Manager,v:gui.Ui)->bool{
+    if(m.windows.Len()==0 || Ptr.IsNull(v.host.hwnd)){return true;}
+    let target=events.Pending();
+    if(target<=0 || events.Number(v)==target){return true;}
+    if(m.primary.Len()>0 && events.Number(m.primary.Get(0).ui.Get())==target){return false;}
+    for i in 0..m.windows.Len(){
+        if(events.Number(m.windows.Get(i as int32).ui)==target){return false;}
+    }
+    return true;
+}
 fn Resume(m:Manager){
     if(m.primary.Len()==0){return;}
     let v=m.primary.Get(0).ui.Get();

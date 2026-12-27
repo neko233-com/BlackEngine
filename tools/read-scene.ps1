@@ -17,6 +17,17 @@ function Check-Fields($obj, $allowed) {
     if ($obj -isnot [Collections.IDictionary]) { throw 'Expected object' }
     foreach ($k in $obj.psbase.Keys) { if ($k -cnotin $allowed) { throw "Unknown field: $k" } }
 }
+# Row-major rotation coefficients, matching Bmath.Mat4Trs on column vectors.
+function Get-BeSceneBasis($node) {
+    $cx=[Math]::Cos([double]$node['pitch']); $sx=[Math]::Sin([double]$node['pitch'])
+    $cy=[Math]::Cos([double]$node['yaw']); $sy=[Math]::Sin([double]$node['yaw'])
+    $cz=[Math]::Cos([double]$node['roll']); $sz=[Math]::Sin([double]$node['roll'])
+    return ,([double[]]@(
+        ($cz*$cy), ($cz*$sy*$sx-$sz*$cx), ($cz*$sy*$cx+$sz*$sx),
+        ($sz*$cy), ($sz*$sy*$sx+$cz*$cx), ($sz*$sy*$cx-$cz*$sx),
+        (-$sy), ($cy*$sx), ($cy*$cx)
+    ))
+}
 function Resolve-SceneParents($nodes) {
     # Only the current branch can own the next row. Popping once per edge
     # also rejects forward references, cycles and noncontiguous subtrees.
@@ -39,25 +50,42 @@ function Resolve-SceneParents($nodes) {
             if ($p['spin'] -or $node['spin']) { throw "Cannot parent spinning node: $parent -> $($node.id)" }
             if (($node['actor'] ?? 0L) -ne ($p['actor'] ?? 0L)) { throw "Parent actor mismatch for node $($node.id)" }
 
-            # Ry * S: positive yaw turns +X toward -Z. Keep source rows local
-            # for inspection; only the cooker's private parsed copy is flattened.
+            if (($node['pitch'] -or $node['roll']) -and $p.scale[0] -ne $p.scale[1]) {
+                throw "X/Z rotation requires uniform parent scale at node $($node.id)"
+            }
+            # Keep source rows local. Only the cooker's private copy is flattened.
             if (!$WorldSpace) { $world = $node.Clone() }
-            $a = [double]$p['yaw']
-            $c = [Math]::Cos($a)
-            $s = [Math]::Sin($a)
+            $basis = Get-BeSceneBasis $p
             $pos = [double[]]::new(3)
             $size = [double[]]::new(3)
             for ($i=0; $i -lt 3; $i++) {
                 $pos[$i] = [double]$p.scale[$i] * $node.position[$i]
                 $size[$i] = [double]$p.scale[$i] * $node.scale[$i]
             }
-            $world.position = @(
-                ($p.position[0] + $c*$pos[0] + $s*$pos[2])
-                ($p.position[1] + $pos[1])
-                ($p.position[2] - $s*$pos[0] + $c*$pos[2])
-            )
+            $world.position = @(for ($i=0; $i -lt 3; $i++) {
+                $p.position[$i] + $basis[3*$i]*$pos[0] + $basis[3*$i+1]*$pos[1] + $basis[3*$i+2]*$pos[2]
+            })
             $world.scale = $size
-            $world.yaw = $a + [double]$node['yaw']
+            if (!$p['pitch'] -and !$p['roll'] -and !$node['roll']) {
+                $world.yaw = [double]$p['yaw'] + [double]$node['yaw']
+            } else {
+                $child = Get-BeSceneBasis $node
+                $r = [double[]]::new(9)
+                for ($i=0; $i -lt 9; $i+=3) {
+                    for ($j=0; $j -lt 3; $j++) {
+                        $r[$i+$j]=$basis[$i]*$child[$j]+$basis[$i+1]*$child[$j+3]+$basis[$i+2]*$child[$j+6]
+                    }
+                }
+                $horizontal=[Math]::Sqrt($r[0]*$r[0]+$r[3]*$r[3])
+                $world.yaw=[Math]::Atan2(-$r[6],$horizontal)
+                if ($horizontal -lt 1e-11) {
+                    $world.pitch=[Math]::Atan2(-$r[5],$r[4])
+                    $world.roll=0.0
+                } else {
+                    $world.pitch=[Math]::Atan2($r[7],$r[8])
+                    $world.roll=[Math]::Atan2($r[3],$r[0])
+                }
+            }
             try {
                 Check-Vector $world.position
                 Check-Vector $world.scale 0.0001
@@ -210,7 +238,7 @@ $models = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]:
 $modelBytes = 0L
 $hasParentField = $false
 foreach ($node in $doc.nodes) {
-    Check-Fields $node @('id','name','mesh','meshIndex','material','rgb','position','scale','yaw','layer','spin','tint','actor','parent','active')
+    Check-Fields $node @('id','name','mesh','meshIndex','material','rgb','position','scale','pitch','yaw','roll','layer','spin','tint','actor','parent','active')
     if ($node.Contains('parent')) { $hasParentField = $true }
     if ($node['id'] -isnot [long] -or $node.id -lt 0 -or !$ids.Add($node.id)) { throw "Invalid or duplicate node id: $($node['id'])" }
     if (!$node.Contains('active')) { $node.active = $true }
@@ -222,7 +250,9 @@ foreach ($node in $doc.nodes) {
     if ($node['name'] -isnot [string] -or !$node.name -or $node['mesh'] -isnot [string]) { throw "Invalid node $($node.id)" }
     Check-Vector $node['position']
     Check-Vector $node['scale'] 0.0001
-    if ($node.Contains('yaw')) { Check-Number $node.yaw -10000 10000 }
+    foreach ($angle in 'pitch','yaw','roll') {
+        if ($node.Contains($angle)) { Check-Number $node[$angle] -10000 10000 }
+    }
     if ($node.mesh -ceq 'empty') {
         # ID 1 has special renderer defaults, but an empty object never has
         # a renderer. Its actor only constrains parent/child compatibility.

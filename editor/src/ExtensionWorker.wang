@@ -1,0 +1,176 @@
+// Only the workspace's explicitly trusted extension session calls Start.
+// Process I/O and compiler startup stay off the editor's event/render thread.
+import "Host.wang" as host;
+import "AssetGuid.wang" as assets;
+import "MaterialCatalog.wang" as files;
+@Version("1")
+
+class Job {
+    task:Task;
+    reply:Channel<string>;
+}
+
+// Register and serve only one coherent revision. Walking, reading and
+// hashing are done here, never on the render thread. Directory traversal
+// yields stable relative path order on Wang's VM and native backends.
+fn FileDigest(path:string)->string{
+    if(files.Stamp(path)==""){return "";}
+    let raw=Sys.FsReadText(path);
+    if(!Json.AsBool(Json.Get(raw,"ok"))){return "";}
+    return Crypto.Sha256(Json.AsString(Json.Get(raw,"value")));
+}
+pub fn Tracked(name:string)->bool{
+    if(name=="" || name.StartsWith(".") || name.Contains("/.") || name.Contains("\n") || name.Contains("\r")){return false;}
+    let lower=name.ToLower();
+    return lower.EndsWith(".wang") || lower=="wang.lock" || lower=="wang.toml" ||
+        lower.EndsWith("/wang.lock") || lower.EndsWith("/wang.toml");
+}
+pub fn SourceStamp(root:string)->string{
+    if(root==""){return "";}
+    let dir=root+"/Editor";
+    let tree=Sys.FsWalk(dir);
+    if(!Json.AsBool(Json.Get(tree,"ok"))){return "";}
+    let paths=Json.Get(tree,"value");
+    if(Json.Len(paths)>16384){return "";}
+    var found=false;
+    let entries:List<string> = List.New();
+    for i in 0..Json.Len(paths){
+        let file=Json.AsString(Json.Get(paths,"["+ToString(i)+"]")).Replace("\\","/");
+        if(!Tracked(file)){continue;}
+        if(entries.Len()>=1024){return "";}
+        let digest=FileDigest(dir+"/"+file);
+        if(digest==""){return "";}
+        if(file=="Extensions.wang"){found=true;}
+        entries.Push(digest+"  Editor/"+file);
+    }
+    if(!found){return "";}
+    for i in 0..2{
+        var name="wang.toml";
+        if(i==1){name="wang.lock";}
+        if(!host.Absent(root+"/"+name)){
+            let digest=FileDigest(root+"/"+name);
+            if(digest==""){return "";}
+            entries.Push(digest+"  "+name);
+        }
+    }
+    return Crypto.Sha256(entries.Join("\n"));
+}
+fn Scan(root:string,reply:Channel<string>){
+    reply.Send(SourceStamp(root));reply.Send("=");
+}
+fn Run(program:string,engine:string,request:string)->string{
+    let args:List<string> = List.New();
+    args.Push("-NoProfile");args.Push("-NonInteractive");args.Push("-File");
+    args.Push(engine+"/tools/editor-extension.ps1");
+    // One opaque argument avoids CLI parsing of project text, especially
+    // JSON strings, paths with spaces, empty selectors and leading switches.
+    args.Push("-Request");args.Push(Crypto.Base64Encode(request));
+    let result=Sys.Exec(program,args,engine);
+    let code=Json.AsI64(Json.Get(result,"code"));
+    if(code!=0){
+        var message=Json.AsString(Json.Get(result,"stderr")).Trim();
+        if(message==""){message="Extension process exited "+ToString(code);}
+        if(message.Len()>4096){message=message.Substr(0,4096);}
+        return "!"+message;
+    }
+    let output=Json.AsString(Json.Get(result,"stdout")).Replace("\r\n","\n").Replace("\r","\n");
+    if(output.AsBytes().Len()>262144){return "!Extension output exceeded 256 KiB";}
+    return "+"+output;
+}
+fn Execute(program:string,engine:string,request:string,reply:Channel<string>){
+    let data=Json.Parse(request);
+    let root=Json.AsString(Json.Get(data,"project"));
+    let prior=Json.AsString(Json.Get(data,"revision"));
+    let before=SourceStamp(root);
+    if(before=="" || (prior!="" && prior!=before)){
+        reply.Send(before);reply.Send("~");return;
+    }
+    let result=Run(program,engine,request);
+    let after=SourceStamp(root);
+    reply.Send(after);
+    if(before!=after){reply.Send("~");return;}
+    reply.Send(result);
+}
+
+fn ValidTarget(action:string,path:string)->bool{
+    if(action=="register" || action=="inspect"){return path=="";}
+    if(action=="preview"){
+        return assets.SafeAssetPath(path) && !path.Contains("/.") && !path.Contains("..");
+    }
+    if(action!="command" || path.Len()<1 || path.Len()>32){return false;}
+    let letters="abcdefghijklmnopqrstuvwxyz";
+    if(!letters.Contains(path.Substr(0,1))){return false;}
+    let valid=letters+"0123456789_";
+    for i in 1..path.Len(){if(!valid.Contains(path.Substr(i as int32,1))){return false;}}
+    return true;
+}
+
+fn RealFile(path:string)->bool{
+    if(host.IsWindows()){return host.Safe(path);}
+    return host.PhysicalPath(path,"file");
+}
+
+pub class Worker {
+    jobs:List<Job>;output:string;error:string;revision:string;stale:bool;
+    pub fn Busy()->bool{return self.jobs.Len()!=0;}
+    pub fn Survey(root:string)->bool{
+        if(self.Busy() || root==""){return false;}
+        let reply:Channel<string> = Channel.Create(2);
+        let task=Task.Launch(Scan,root,reply);
+        self.jobs.Push(new Job{task:task,reply:reply});
+        return true;
+    }
+    pub fn Start(engine:string,root:string,action:string,path:string,payload:string)->bool{
+        return self.StartChecked(engine,root,action,path,payload,"");
+    }
+    pub fn StartChecked(engine:string,root:string,action:string,path:string,payload:string,revision:string)->bool{
+        if(self.Busy()){return false;}
+        self.output="";self.error="";self.stale=false;self.revision="";
+        if(!ValidTarget(action,path) || payload.AsBytes().Len()>8192){
+            self.error="Invalid extension target or context";return false;
+        }
+        let program=host.Getenv("BLACKENGINE_PWSH");
+        let shell=program.Replace("\\","/").ToLower();
+        let base=root.Replace("\\","/").ToLower()+"/";
+        var leaf="/pwsh";if(host.IsWindows()){leaf="/pwsh.exe";}
+        if(!shell.EndsWith(leaf) || shell.StartsWith(base) || !RealFile(program)){
+            self.error="Start the editor with be editor to enable Wang extensions";return false;
+        }
+        if(!RealFile(engine+"/tools/editor-extension.ps1") || !RealFile(root+"/Editor/Extensions.wang")){
+            self.error="Missing or linked Editor/Extensions.wang or editor-extension.ps1";return false;
+        }
+        let data=Json.Object();
+        Json.Put(data,"project",Json.FromString(root));Json.Put(data,"action",Json.FromString(action));
+        Json.Put(data,"path",Json.FromString(path));Json.Put(data,"payload",Json.FromString(payload));
+        Json.Put(data,"revision",Json.FromString(revision));
+        let reply:Channel<string> = Channel.Create(2);
+        let task=Task.Launch(Execute,program,engine,Json.Stringify(data),reply);
+        self.jobs.Push(new Job{task:task,reply:reply});
+        return true;
+    }
+    fn Finish(){
+        let job=self.jobs.Get(0);
+        let joined=job.task.Join();
+        job.reply.Close();self.output="";self.error="Extension worker did not return a result";
+        self.stale=false;self.revision="";
+        if(joined && job.reply.Len()==2){
+            self.revision=job.reply.Receive();
+            let value=job.reply.Receive();
+            if(value.StartsWith("+")){self.output=value.Substr(1,value.Len()-1);self.error="";}
+            else if(value.StartsWith("!")){self.error=value.Substr(1,value.Len()-1);}
+            else if(value=="="){self.error="";}
+            else if(value=="~"){self.error="";self.stale=true;}
+        }
+        self.jobs.Clear();
+    }
+    pub fn Poll()->bool{
+        if(!self.Busy() || !self.jobs.Get(0).task.IsDone()){return false;}
+        self.Finish();return true;
+    }
+    pub fn Close(){
+        // Never detach a callback which may still be writing project data.
+        // The PowerShell owner caps execution and kills timed-out descendants.
+        if(self.Busy()){self.Finish();}
+    }
+}
+pub fn New()->Worker{return new Worker{jobs:List.New(),output:"",error:"",revision:"",stale:false};}

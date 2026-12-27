@@ -50,7 +50,7 @@ function Invoke-LocalExport([string]$Project,[string]$Format,[scriptblock]$Build
         $confirmed=$null
         $null=& "$PSScriptRoot/read-post-settings.ps1" -Project $Project -Digest ([ref]$confirmed)
         if ($confirmed -cne $digest) { throw "assets/post.json changed during $Format export" }
-        Assert-BePlayerTree $stage
+        Assert-BePlayerTree $stage -NoSources
         [IO.Directory]::Move($stage,$dest)
         $report
     } finally {

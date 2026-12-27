@@ -214,14 +214,14 @@ try {
     } else {
         $wang = Get-Wang
         try {
-            Invoke-BeProcess $wang @('build',$Entry,'--target','wasm','--mode','app','-o',$stage) 600 |
+            Invoke-BeProcess $wang @('build',$Entry,'--target','wasm','--mode','app','-o',$stage,'--strip-editor') 600 |
                 Where-Object { $_ -notlike 'wang wasm: serve it with*' }
         } catch { throw "Web build failed: $_" }
     }
     # Export only the loader program. Standard and game packages already
     # contain this compiler's Web runtime. Baked scenes alone need a copy.
     $loaderDir = Join-Path $webRun.FullName 'preload'
-    Invoke-BeProcess $wang @('build',"$root/web/AssetPreload.wang",'--target','wasm','--mode','app','-o',$loaderDir) 600 |
+    Invoke-BeProcess $wang @('build',"$root/web/AssetPreload.wang",'--target','wasm','--mode','app','-o',$loaderDir,'--strip-editor') 600 |
         Where-Object { $_ -notlike 'wang wasm: serve it with*' }
     Copy-Item -LiteralPath "$loaderDir/bundle.json" -Destination "$stage/preload.json"
     if ($BaseScene -and !$Game) {

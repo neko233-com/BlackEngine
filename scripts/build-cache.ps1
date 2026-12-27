@@ -68,14 +68,16 @@ function Get-BeNativeInputHash([string]$Root,[string]$Name,$Hasher=$null,[string
 }
 
 function Get-BeNativeInputNames {
-    param([string]$Wang, [string]$EntryPath, [string]$Root, [int]$TimeoutSeconds = 60, [string]$LockedGuiRoot='')
+    param([string]$Wang, [string]$EntryPath, [string]$Root, [int]$TimeoutSeconds = 60, [string]$LockedGuiRoot='', [switch]$StripEditor)
     # package-graph can select manifest.entry instead of the requested file,
     # and reports dependency files relative to per-package roots that may be
     # null. Ask the compiler which absolute modules this exact entry loaded.
     # Use the same cwd as build-bin, not the potentially wider cache boundary.
     $entry=[IO.Path]::GetRelativePath($Root,$EntryPath).Replace('\','/')
     if ($entry.StartsWith('../') -or [IO.Path]::IsPathRooted($entry)) {return $null}
-    $report=Invoke-BeProcess $Wang @('symbols',$EntryPath,'--json') $TimeoutSeconds -SlotWaitSeconds 30 |
+    $symbolArgs=@('symbols',$EntryPath,'--json')
+    if ($StripEditor) { $symbolArgs+='--strip-editor' }
+    $report=Invoke-BeProcess $Wang $symbolArgs $TimeoutSeconds -SlotWaitSeconds 30 |
         ConvertFrom-Json -AsHashtable -Depth 90 -DateKind String
     if ($report.format -cne 'wang-symbols/1' -or !$report.ok -or !$report.modules) {return $null}
     $names=[Collections.Generic.SortedSet[string]]::new([StringComparer]::Ordinal)
@@ -239,7 +241,10 @@ function Get-BeIncrementalBuildInfo {
     if (!$Common) {
         $Common = Get-BeBuildKeyParts -Wang $Wang -EntryPath $EntryPath -Root $Root -ExtraArgs $ExtraArgs -ArtifactName $ArtifactName -NativeInputs
     }
-    $names=Get-BeNativeInputNames $Wang $EntryPath $Root -LockedGuiRoot $LockedGuiRoot
+    # Match build-bin's projected module closure on Player builds. The
+    # complete argument list is already part of the content-addressed key.
+    $stripEditor=$Common.Parts -ccontains 'arg=--strip-editor'
+    $names=Get-BeNativeInputNames $Wang $EntryPath $Root -LockedGuiRoot $LockedGuiRoot -StripEditor:$stripEditor
     if (!$names) {return $null}
     $parts = [Collections.Generic.List[string]]::new()
     foreach ($p in $common.Parts) { $parts.Add($p) }
@@ -624,7 +629,9 @@ function Invoke-BeBuildBin {
         if ($RequireOwnership) {
             $diagnostics=[Collections.Generic.List[string]]::new()
             try {
-                Invoke-BeProcess -FilePath $Wang -ArgumentList @('check',$entryPath,'--ownership') -TimeoutSeconds $TimeoutSeconds -SlotWaitSeconds $SlotWaitSeconds |
+                $checkArgs=@('check',$entryPath,'--ownership')
+                if ($ExtraArgs -ccontains '--strip-editor') { $checkArgs+='--strip-editor' }
+                Invoke-BeProcess -FilePath $Wang -ArgumentList $checkArgs -TimeoutSeconds $TimeoutSeconds -SlotWaitSeconds $SlotWaitSeconds |
                     ForEach-Object {if ($diagnostics.Count -lt 24){$diagnostics.Add([string]$_)}}
             } catch {
                 throw ($_.Exception.Message+"`n"+($diagnostics -join "`n"))

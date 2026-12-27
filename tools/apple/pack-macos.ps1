@@ -111,7 +111,7 @@ try{
         'pub let height: int64 = '+$Height+';'+[Environment]::NewLine
     [IO.File]::WriteAllText($configPath,$configSource,[Text.UTF8Encoding]::new($false))
     $built=Invoke-BeBuildBin -Wang $wang -Root $stageRoot -Entry $entryFile.FullName -OutDir $buildOut `
-        -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 900 -SlotWaitSeconds 30 -RequireOwnership
+        -ExtraArgs @('--backend','native','--no-plugins','--strip-editor') -TimeoutSeconds 900 -SlotWaitSeconds 30 -RequireOwnership
     if((Get-FileHash -LiteralPath $wang -Algorithm SHA256).Hash.ToLowerInvariant() -cne $compilerHash){
         throw 'Wang Release compiler changed while building the macOS Player.'
     }

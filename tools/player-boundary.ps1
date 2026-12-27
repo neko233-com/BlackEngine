@@ -1,38 +1,110 @@
 #requires -Version 7.5
-# An extra check for the editor's production ledger. Existing type checks,
-# allowlists, size limits and dependency validation remain authoritative.
-function Assert-BePlayerInput([string]$Path) {
+# Editor directories are reserved at every depth, including case variants
+# that would alias the same folder on Windows and macOS.
+function Test-BeEditorPath([string]$Relative) {
+    return $Relative -match '(?:\A|[\\/])editor[. ]*(?:[\\/]|$)'
+}
+
+function Assert-BePlayerInput([string]$Path,[string]$Root='') {
     if (!$Path) { return }
     $file = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
     $leaf = [IO.Path]::GetFileName($file).Split(':')[0].TrimEnd(' ','.')
     if ($leaf -match '\Aproduction\.tsv(?:\.[^\\/]+\.tmp)?\z') {
         throw 'Editor production metadata cannot be a player input'
     }
+    $relative=if ($Root) { [IO.Path]::GetRelativePath($Root,$file) } else { $file }
+    if (!$Root -and (Test-BeEditorPath $relative)) {
+        # An outer checkout or project itself may be named Editor.
+        for ($dir=[IO.Path]::GetDirectoryName($file); $dir; $dir=[IO.Path]::GetDirectoryName($dir)) {
+            if ([IO.File]::Exists((Join-Path $dir 'blackengine.project.json'))) {
+                $relative=[IO.Path]::GetRelativePath($dir,$file)
+                break
+            }
+        }
+    }
+    if ((Test-BeEditorPath $relative) -or $leaf -match '\.beui(?:\.[^\\/]+\.tmp)?\z') {
+        throw "Editor-only player input: $relative"
+    }
     # Leave absent optional inputs to their original caller. Inspect only
     # the first line's marker, including for renamed files and link aliases.
     if (![IO.File]::Exists($file)) { return }
     $inputFile = [IO.File]::OpenRead($file)
     try {
-        $head = [byte[]]::new([int][Math]::Min(12L,$inputFile.Length))
+        $head = [byte[]]::new([int][Math]::Min(24L,$inputFile.Length))
         $inputFile.ReadExactly($head,0,$head.Length)
-        if ([Text.Encoding]::UTF8.GetString($head) -cmatch '\A\uFEFF?BEPROD1(?:\r?\n|\z)') {
+        $prefix=[Text.Encoding]::UTF8.GetString($head)
+        if ($prefix -cmatch '\A\uFEFF?BEPROD1(?:\r?\n|\z)') {
             throw 'Editor production metadata cannot be a player input'
+        }
+        if ($prefix -cmatch '\A\uFEFF?BE(?:UI|SETTINGS|INSPECTOR|PREVIEW|GUIDE|PANELS?|EXT|ACTION|DRAW|FIELDS)1(?:\r?\n|\z)') {
+            throw 'Editor-only declaration cannot be a player input'
         }
     } finally { $inputFile.Dispose() }
 }
 
+# Stage only runtime Wang sources. Check the original and the copy, keep
+# paths relative to the selected source root and never descend into Editor.
+function Copy-BePlayerSources([string]$Source,[string]$Destination,[string[]]$ModuleFiles) {
+    $base=Get-Item -Force -LiteralPath $Source -ErrorAction Stop
+    if (!$base.PSIsContainer -or $base.Attributes -band [IO.FileAttributes]::ReparsePoint) {
+        throw 'Refusing a linked game source'
+    }
+    if ([IO.Path]::Exists($Destination)) { throw 'Expected a fresh player source directory' }
+    $pending=[Collections.Generic.Stack[IO.DirectoryInfo]]::new()
+    $pending.Push($base)
+    [void][IO.Directory]::CreateDirectory($Destination)
+    while ($pending.Count) {
+        $dir=$pending.Pop()
+        foreach ($file in $dir.EnumerateFileSystemInfos()) {
+            if ($file.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw "Refusing a linked game source: $file"}
+            if ($file -is [IO.DirectoryInfo]) {
+                if (!(Test-BeEditorPath $file.Name)) { $pending.Push($file) }
+                continue
+            }
+            if ($file.Extension -cne '.wang') {continue}
+            $path=[IO.Path]::GetRelativePath($base.FullName,$file.FullName)
+            if ($ModuleFiles -and ('src/'+$path.Replace('\','/')) -cnotin $ModuleFiles) {continue}
+            if ((Get-Item -Force -LiteralPath $file.FullName).LinkType) {throw "Refusing a linked game source: $file"}
+            $out=Join-Path $Destination $path
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($out))
+            [IO.File]::Copy($file.FullName,$out)
+            Assert-BePlayerInput $out $Destination
+        }
+    }
+}
+
+# This graph is the compiler's resolved dependency closure, including
+# transitive modules. Check before consulting any cached player image.
+function Assert-BePlayerGraph($Report) {
+    if ($Report.format -cne 'wang-package-graph/portable-1' -or !$Report.ok) {throw 'Expected a portable Player module graph'}
+    foreach ($row in $Report.graph.modules) {
+        $identity=$row.identity
+        if ($identity.kind -ceq 'embedded') {continue}
+        if ((Test-BeEditorPath $identity.root) -or (Test-BeEditorPath $identity.file)) {
+            throw "Editor-only module in player dependency graph: $($identity.file)"
+        }
+    }
+}
+
 # Only inspect a fresh private stage, never scan the project or its Editor
 # folder. Make this check before a directory is moved or archived en bloc.
-function Assert-BePlayerTree([string]$Root) {
+function Assert-BePlayerTree([string]$Root,[switch]$NoSources) {
     $pending = [Collections.Generic.Stack[string]]::new()
     $pending.Push($Root)
+    $editorFolder=$false
     while ($pending.Count) {
         foreach ($item in Get-ChildItem -LiteralPath $pending.Pop() -Force -ErrorAction Stop) {
             if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Linked player stage entry' }
-            if ($item.PSIsContainer) { $pending.Push($item.FullName) }
-            else { Assert-BePlayerInput $item.FullName }
+            if ($item.PSIsContainer) {
+                if (Test-BeEditorPath $item.Name) {$editorFolder=$true}
+                $pending.Push($item.FullName)
+            } else {
+                Assert-BePlayerInput $item.FullName $Root
+                if ($NoSources -and $item.Extension -ieq '.wang') {throw "Wang source in player output: $($item.Name)"}
+            }
         }
     }
+    if ($editorFolder) {throw 'Editor-only directory in player output'}
 }
 
 # Only the three verified, locally built files cross into a project player.
@@ -53,6 +125,7 @@ function Copy-BeMobileModuleSet([string]$Package,[string]$Directory) {
         $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
         foreach ($e in $archive.Entries) {
             if (!$seen.Add($e.FullName) -or $e.FullName.Contains('\') -or $e.FullName -cmatch '(?:^|/)\.\.?(?:/|$)') { throw 'Duplicate or ambiguous player archive entry' }
+            if ((Test-BeEditorPath $e.FullName) -or $e.FullName -match '\.(?:wang|beui)$') {throw 'Editor-only data or Wang source in player archive'}
         }
         $limits=[ordered]@{'modules.json'=4MB;'gameplay.pack.json'=1MB;'gameplay.wanglib'=16MB}
         foreach ($leaf in @($limits.Keys)+@('identity')) {
@@ -114,6 +187,9 @@ function Read-BePlayerModules([string]$Directory,[string]$Platform,[string]$Appl
             [IO.File]::WriteAllBytes((Join-Path $scratch.FullName $name),$data)
         }
         $manifest=& "$PSScriptRoot/build-wanglib.ps1" -Action Verify -Source $scratch.FullName | ConvertFrom-Json -DateKind String
+        foreach ($file in $manifest.compiled) {
+            if (Test-BeEditorPath $file) {throw "Editor-only module in player inventory: $file"}
+        }
         if ($manifest.applicationId -cne $ApplicationId -or $manifest.platform -cne $Platform -or
             $manifest.version -cne $Version -or $manifest.build -ne $Build -or $manifest.scope -cne 'gameplay-wbc') {
             throw 'The WBC inventory belongs to a different application, platform, version or build'

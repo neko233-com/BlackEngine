@@ -7,6 +7,7 @@ import "ProjectBoard.wang" as board;
 import "Browser.wang" as browser;
 import "../../src/ui/CanvasAsset.wang" as canvas_asset;
 import "ProjectPaths.wang" as limits;
+import "SettingsCatalog.wang" as options;
 @Version("1")
 
 pub class Snapshot {ok:bool;missing:bool;text:string;error:string;}
@@ -39,6 +40,7 @@ class DirectoryPins {
 }
 fn Raw(path:string)->string{
     var limit:int64=65536;
+    if(path.EndsWith("inspector-values.json")){limit=1048576;}
     if(path.ToLower().EndsWith(".canvas")){limit=32768;}
     let blob=host.BoundedSnapshot(path,limit,true,1);
     if(Ptr.IsNull(blob.data)){return "";}
@@ -51,6 +53,7 @@ fn Current(path:string)->Snapshot{
     if(host.Absent(path)){return Found("");}
     let text=Raw(path);
     if(text==""){return Failed("Unsafe, unreadable, empty or oversized editor document");}
+    if(path.EndsWith("settings.beui") || path.EndsWith("project-settings.json") || path.EndsWith("inspector-values.json")){return Found(text);}
     if(path.EndsWith("production.tsv")){
         let data=board.Parse(text);
         if(!data.ok){return Failed(data.error);}
@@ -176,15 +179,14 @@ fn LockedCanvas(handles:DirectoryPins,buf:ptr,project:string,path:string,relativ
     if(!Write(path,before,text,buf)){return Failed("Cannot replace canvas or file changed");}
     return Found(text);
 }
-fn Access(root:string,writing:bool,expected:string,text:string,production:bool,asset:string)->Snapshot{
-    if(!host.IsWindows()){return PosixAccess(root,writing,expected,text,production,asset);}
+fn Access(root:string,writing:bool,expected:string,text:string,leaf:string,asset:string)->Snapshot{
+    if(!host.IsWindows()){return PosixAccess(root,writing,expected,text,leaf,asset);}
     var project=root.Replace("/","\\");
     while(project.Len()>3 && project.EndsWith("\\")){project=project.Substr(0,project.Len()-1);}
     if(project.Len()<4 || !"abcdefghijklmnopqrstuvwxyz".Contains(project.Substr(0,1).ToLower()) ||
         !host.Safe(project)){return Failed("Invalid project root");}
     let folder=project+"\\Editor";
-    var path=folder+"\\panels.beui";
-    if(production){path=folder+"\\production.tsv";}
+    var path=folder+"\\"+leaf;
     if(asset!=""){path=project+"\\"+asset.Replace("/","\\");}
     let gate=host.Lock(path);
     if(Ptr.IsNull(gate)){return Failed("Editor document is busy");}
@@ -200,7 +202,7 @@ fn PosixWrite(path:string,expected:string,text:string)->bool{
     if(expected!="" && Raw(path)!=expected){return false;}
     let temp=limits.Sibling(path,host.NewRoom(),"/");
     if(temp=="" || !host.CreateExclusive(temp,text)){return false;}
-    if(!host.RenamePath(temp,path)){
+    if((expected!="" && Raw(path)!=expected) || !host.PublishStaged(temp,path,expected!="")){
         host.RemovePath(temp);
         return false;
     }
@@ -245,7 +247,7 @@ fn PosixLockedCanvas(project:string,path:string,relative:string,writing:bool,exp
     if(!PosixWrite(path,before,text)){return Failed("Cannot replace canvas or file changed");}
     return Found(text);
 }
-fn PosixAccess(root:string,writing:bool,expected:string,text:string,production:bool,asset:string)->Snapshot{
+fn PosixAccess(root:string,writing:bool,expected:string,text:string,leaf:string,asset:string)->Snapshot{
     var project=root;
     while(project.EndsWith("/") && project!="/"){
         let parts=project.Split("/");
@@ -256,8 +258,7 @@ fn PosixAccess(root:string,writing:bool,expected:string,text:string,production:b
     }
     if(project.AsBytes().Len()<2 || !project.StartsWith("/") || !host.Safe(project)){return Failed("Invalid project root");}
     let folder=project+"/Editor";
-    var path=folder+"/panels.beui";
-    if(production){path=folder+"/production.tsv";}
+    var path=folder+"/"+leaf;
     if(asset!=""){path=project+"/"+asset;}
     let gate=host.Lock(path);
     if(Ptr.IsNull(gate)){return Failed("Editor document is busy");}
@@ -289,22 +290,43 @@ fn PosixAccess(root:string,writing:bool,expected:string,text:string,production:b
     return result;
 }
 pub fn Read(root:string)->Snapshot{
-    return Access(root,false,"","",false,"");
+    return Access(root,false,"","","panels.beui","");
 }
+// These are the only editor settings paths a UI extension can affect.
+fn Options(root:string,definitions:bool,writing:bool,expected:string,text:string)->Snapshot{
+    if(!host.IsWindows() && !host.PhysicalPath(root,"dir")){return Failed("Invalid project root");}
+    var leaf="project-settings.json";
+    if(definitions){leaf="settings.beui";}
+    if(writing){
+        var bound=Json.AsString(Json.Get(Sys.FsRoot(),"value"));
+        if(host.IsWindows()){
+            if(bound.StartsWith("\\\\?\\")){bound=bound.Substr(4,bound.Len()-4);}
+            if(bound.Replace("/","\\").ToLower()!=root.Replace("/","\\").ToLower()){return Failed("Project root changed");}
+        }else if(bound!=root){return Failed("Project root changed");}
+        if(text=="" || text.AsBytes().Len()>65536 || expected.AsBytes().Len()>65536){return Failed("Invalid settings size");}
+        if(definitions){
+            if(expected!="" || text!=options.Starter()){return Failed("Cannot replace module declarations");}
+        }else if(!options.Decode(expected).valid || !options.Decode(text).valid){return Failed("Invalid project settings");}
+    }
+    return Access(root,writing,expected,text,leaf,"");
+}
+pub fn ReadOptions(root:string,definitions:bool)->Snapshot{return Options(root,definitions,false,"","");}
+pub fn SaveOptions(root:string,expected:string,text:string)->Snapshot{return Options(root,false,true,expected,text);}
+pub fn CreateOptions(root:string)->Snapshot{return Options(root,true,true,"",options.Starter());}
 pub fn Save(root:string,expected:string,text:string)->Snapshot{
     let parsed=manifest.Parse(text);
     if(!parsed.ok){return Failed(parsed.error);}
     if(expected.Len()>65536 || expected.AsBytes().Len()>65536){return Failed("Invalid original panel snapshot");}
-    return Access(root,true,expected,text,false,"");
+    return Access(root,true,expected,text,"panels.beui","");
 }
 pub fn ReadBoard(root:string)->Snapshot{
-    return Access(root,false,"","",true,"");
+    return Access(root,false,"","","production.tsv","");
 }
 pub fn SaveBoard(root:string,expected:string,text:string)->Snapshot{
     if(text=="" || expected.Len()>65536 || expected.AsBytes().Len()>65536){return Failed("Invalid board snapshot");}
     let parsed=board.Parse(text);
     if(!parsed.ok){return Failed(parsed.error);}
-    return Access(root,true,expected,text,true,"");
+    return Access(root,true,expected,text,"production.tsv","");
 }
 fn CanvasPath(root:string,path:string)->bool{
     if(!limits.Fits(path,0) || !path.StartsWith("assets/") ||
@@ -328,7 +350,7 @@ fn CanvasPath(root:string,path:string)->bool{
 }
 pub fn ReadCanvas(root:string,path:string)->Snapshot{
     if(!CanvasPath(root,path)){return Failed("Invalid canvas path");}
-    return Access(root,false,"","",false,path);
+    return Access(root,false,"","","",path);
 }
 pub fn SaveCanvas(root:string,path:string,expected:string,text:string)->Snapshot{
     if(!CanvasPath(root,path)){return Failed("Invalid canvas path");}
@@ -337,5 +359,42 @@ pub fn SaveCanvas(root:string,path:string,expected:string,text:string)->Snapshot
     }
     let parsed=canvas_asset.Decode(text);
     if(parsed.error!=""){return Failed(parsed.error);}
-    return Access(root,true,expected,text,false,path);
+    return Access(root,true,expected,text,"",path);
 }
+
+pub fn ObjectValues(root:string,writing:bool,expected:string,text:string)->Snapshot{
+    if(writing && (text=="" || text.AsBytes().Len()>1048576 || expected.AsBytes().Len()>1048576)){return Failed("Inspector data limit");}
+    var bound=Json.AsString(Json.Get(Sys.FsRoot(),"value")).Replace("\\","/");
+    if(bound.StartsWith("//?/")){bound=bound.Substr(4,bound.Len()-4);}
+    if(root=="" || bound!=root.Replace("\\","/")){return Failed("Project root changed");}
+    return Access(root,writing,expected,text,"inspector-values.json","");
+}
+
+// Only explicit template actions enter here. Copy the SDK to fixed,
+// missing destinations. Existing SDK files and user code stay untouched.
+fn ExtensionFiles(root:string,engine:string,create:bool,methods:bool)->Snapshot{
+    var bound=Json.AsString(Json.Get(Sys.FsRoot(),"value")).Replace("\\","/");
+    if(bound.StartsWith("//?/")){bound=bound.Substr(4,bound.Len()-4);}
+    if(root=="" || bound!=root.Replace("\\","/") || !host.Safe(engine)){return Failed("Project root changed");}
+    let entry=root+"/Editor/Extensions.wang";
+    if(create && !host.Absent(entry)){return Failed("Editor/Extensions.wang already exists");}
+    let folder=engine+"/editor/examples/hot-extensions/";
+    var source="Extensions.wang";if(methods){source="Methods.wang";}
+    let sample=Raw(folder+source);
+    let sdk=Raw(folder+"EditorApi.wang");
+    let attributes=Raw(folder+"EditorAttributes.wang");
+    if(sample=="" || sdk=="" || attributes==""){return Failed("Extension templates unavailable");}
+    if(host.Absent(root+"/Editor/EditorApi.wang")){
+        let api=Access(root,true,"",sdk,"EditorApi.wang","");
+        if(!api.ok){return api;}
+    }
+    if(host.Absent(root+"/Editor/EditorAttributes.wang")){
+        let binding=Access(root,true,"",attributes,"EditorAttributes.wang","");
+        if(!binding.ok){return binding;}
+    }
+    if(!create){return Found("installed");}
+    return Access(root,true,"",sample,"Extensions.wang","");
+}
+pub fn CreateExtensions(root:string,engine:string)->Snapshot{return ExtensionFiles(root,engine,true,false);}
+pub fn CreateMethods(root:string,engine:string)->Snapshot{return ExtensionFiles(root,engine,true,true);}
+pub fn InstallHelpers(root:string,engine:string)->Snapshot{return ExtensionFiles(root,engine,false,false);}

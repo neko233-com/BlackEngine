@@ -1,0 +1,147 @@
+// The project SDK reads compiler metadata. No source parser or editor rebuild.
+import "EditorApi.wang" as ui;
+@Version("1")
+
+fn Or(value:string,other:string)->string{if(value==""){return other;}return value;}
+fn Column(value:string)->string{
+    if(value.Contains("\t") || value.Contains("\n") || value.Contains("\r")){Panic("Expected a single-line editor annotation");}
+    return value;
+}
+fn Has(tags:[string],key:string)->bool{
+    for i in 0..tags.Len(){if(tags[i as int32]==key || tags[i as int32]=="Editor."+key){return true;}}
+    return false;
+}
+fn Param(t:string,n:string,tag:string,index:string)->string{
+    let value=Reflect.FieldGet(t,n,tag,index);
+    if(value==""){return Column(Reflect.FieldGet(t,n,"Editor."+tag,index));}
+    return Column(value);
+}
+fn Condition(t:string,n:string,tags:[string],tag:string)->string{
+    if(!Has(tags,tag)){return "-";}
+    let field=Param(t,n,tag,"0");
+    if(field==""){Panic(t+"."+n+"  @"+tag+" needs a field");}
+    let pieces=field.Split(".");
+    var key=pieces.Get(pieces.Len()-1);
+    if(pieces.Len()>1 || Reflect.FieldType(t,key)==""){key="@"+key;}
+    return key+"="+Or(Param(t,n,tag,"1"),"true");
+}
+fn Order(t:string,n:string)->int32{
+    let token=Param(t,n,"Order","0");
+    if(token==""){return 0;}
+    if(token.Len()>6){Panic("@Order is outside the supported range");}
+    return ParseI32(token);
+}
+
+fn Emit(t:string,n:string,prefix:string){
+    let tags=Reflect.FieldAnnotations(t,n);
+    let fieldType=Reflect.FieldType(t,n);
+    let en=Or(Param(t,n,"Label","0"),n);
+    let zh=Or(Param(t,n,"Label","1"),en);
+    let title="\t"+n+"\t"+en+"\t"+zh+"\t";
+    let initial=Param(t,n,"Default","0");
+    let range=Has(tags,"Range");let choice=Has(tags,"Dropdown");
+    let integer=fieldType=="int" || fieldType=="int32" || fieldType=="int64";
+    let number=integer || fieldType=="float" || fieldType=="float32" || fieldType=="float64";
+    if((range && !number) || (choice && fieldType!="string") || (Has(tags,"Required") && fieldType!="string")){
+        Panic(t+"."+n+"  annotation conflicts with "+fieldType);
+    }
+    if(choice){
+        let items=Param(t,n,"Dropdown","0");
+        Io.Println(prefix+"choice"+title+Or(initial,items.Split("|").Get(0))+"\t"+items);
+    }else if(number){
+        var low="-1000000000";var high="1000000000";var kind="int";
+        if(!integer){kind="float";}
+        if(range){
+            low=Param(t,n,"Range","0");high=Param(t,n,"Range","1");
+            if(low=="" || high==""){Panic(t+"."+n+"  @Range needs low and high");}
+        }else{
+            low=Or(Param(t,n,"Min","0"),low);high=Or(Param(t,n,"Max","0"),high);
+        }
+        var fallback="0";
+        if(ParseF64(low)>0.0){fallback=low;}else if(ParseF64(high)<0.0){fallback=high;}
+        Io.Println(prefix+kind+title+Or(initial,fallback)+"\t"+low+"\t"+high);
+    }else if(fieldType=="bool"){Io.Println(prefix+"bool"+title+Or(initial,"false"));}
+    else if(fieldType=="string"){Io.Println(prefix+"text"+title+initial);}
+    else{Panic(t+"."+n+"  unsupported field "+fieldType+"  (use @HideInInspector)");}
+    let flags:List<string> = List.New();
+    if(Has(tags,"ReadOnly")){flags.Push("readOnly");}
+    if(Has(tags,"Required")){flags.Push("required");}
+    if(range){flags.Push("slider");}
+    let group=Param(t,n,"Group","0");let hint=Param(t,n,"Tooltip","0");
+    let former=Param(t,n,"FormerlySerializedAs","0");let step=Param(t,n,"Step","0");
+    let show=Condition(t,n,tags,"ShowIf");let enable=Condition(t,n,tags,"EnableIf");
+    if(flags.Len()>0 || group!="" || hint!="" || former!="" || step!="" || show!="-" || enable!="-"){
+        Io.Println(prefix+"meta\t"+n+"\t"+Or(flags.Join(","),"-")+"\t"+Or(group,"-")+"\t"+Or(hint,"-")+
+            "\t"+show+"\t"+enable+"\t"+Or(former,"-")+"\t"+Or(step,"-"));
+    }
+}
+
+pub class Editor {
+    request:ui.Request;inspect:bool;
+    pub fn Draw(name:string){self.Declare(name,false);}
+    pub fn Declare(name:string,buttons:bool){
+        if(self.request.action!="register"){return;}
+        let target="type:"+name;
+        let project=Reflect.Has(target,"ProjectSettings") || Reflect.Has(target,"Editor.ProjectSettings");
+        if(project==(Reflect.Has(target,"Inspector") || Reflect.Has(target,"Editor.Inspector"))){Panic(name+"  choose @Inspector or @ProjectSettings");}
+        var label="Inspector";var prefix="object\t";
+        if(project){label="ProjectSettings";prefix="setting\t";}
+        if(Reflect.Has(target,"Editor."+label)){label="Editor."+label;}
+        let id=Or(Column(Reflect.Get(target,label,"0")),name);
+        let en=Or(Column(Reflect.Get(target,label,"1")),name);
+        let zh=Or(Column(Reflect.Get(target,label,"2")),en);
+        let fields=Reflect.Fields(target);
+        let names:List<string> = List.New();let order:List<int32> = List.New();
+        for i in 0..fields.Len(){
+            let n=fields[i as int32];
+            if(Has(Reflect.FieldAnnotations(target,n),"HideInInspector")){continue;}
+            let rank=Order(target,n);
+            names.Push(n);order.Push(rank);
+            var j=names.Len()-1;
+            while(j>0 && order.Get(j-1)>rank){
+                names.Swap(j,j-1);order.Swap(j,j-1);j-=1;
+            }
+        }
+        // Removing just the last field removes the panel without invalidating other modules.
+        if(names.Len()==0 && !buttons){return;}
+        Io.Println(prefix+"module\t"+id+"\t"+en+"\t"+zh);
+        for i in 0..names.Len(){Emit(target,names.Get(i as int32),prefix);}
+    }
+    pub fn Property(module:string,key:string)->string{
+        return Json.AsString(Json.Get(Json.Get(Json.Get(self.request.context,"properties"),module),key));
+    }
+    // Wang calls the statically named handler only for the matching event.
+    pub fn Bind(name:string)->bool{
+        let r=self.request;let fnName="fn:"+name;
+        var preview="Preview";if(Reflect.Has(fnName,"Editor.Preview")){preview="Editor.Preview";}
+        if(Reflect.Has(fnName,preview)){
+            let suffix=Column(Reflect.Get(fnName,preview,"0"));
+            if(r.action=="register"){
+                let en=Or(Column(Reflect.Get(fnName,preview,"1")),name);
+                let zh=Or(Column(Reflect.Get(fnName,preview,"2")),en);
+                let rank=Or(Reflect.Get(fnName,preview,"priority"),"50");
+                ui.Preview(suffix,ParseI32(rank),en,zh);
+            }
+            return r.action=="preview" && r.Get("suffix")==suffix;
+        }
+        var tag="Button";
+        if(Reflect.Has(fnName,"Toolbar") || Reflect.Has(fnName,"Editor.Toolbar")){tag="Toolbar";}
+        let control=tag;
+        if(Reflect.Has(fnName,"Editor."+tag)){tag="Editor."+tag;}
+        if(!Reflect.Has(fnName,tag)){Panic(name+"  expected @Button, @Toolbar or @Preview");}
+        let id=Or(Column(Reflect.Get(fnName,tag,"id")),name.ToLower());
+        let en=Or(Column(Reflect.Get(fnName,tag,"0")),name);
+        let zh=Or(Column(Reflect.Get(fnName,tag,"1")),en);
+        if(control=="Toolbar" && r.action=="register"){
+            let tint=Or(Column(Reflect.Get(fnName,tag,"tint")),"blue");
+            let lane=Or(Column(Reflect.Get(fnName,tag,"zone")),"play-after");
+            ui.Tool(id,tint,"Callback",en,zh,lane);
+        }
+        if(control=="Button"){
+            if(r.action=="register" && !self.inspect){ui.Inspector();self.inspect=true;}
+            if(r.action=="inspect"){ui.InspectorButton(id,r.Local(en,zh));}
+        }
+        return r.action=="command" && r.target==id;
+    }
+}
+pub fn Begin()->Editor{return new Editor{request:ui.Begin(),inspect:false};}

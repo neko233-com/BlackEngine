@@ -53,10 +53,12 @@ $classic='find|blue|Find|Find|搜索'
 $menu='browse|neutral|Project|Files|文件|menu'
 $invalid='Invalid toolbar command'
 $parentError='Toolbar child requires a previously declared dropdown'
-$zoneError='Toolbar dropdown requires a top, left, right, scene, game or inspector zone'
+$zoneError='Toolbar dropdown requires a top, left, right, play-before, play-after, scene, game or inspector zone'
 
 Register 'orphan-in-new-project' @($leaf) $parentError
 Register 'legacy' @($classic,$menu,'off|gold|Console|Log|日志|hidden')
+Register 'play-bar' @('code|blue|window:Code|Scripts|脚本|play-before',$b.Replace('right','play-after'),'slow|neutral|TimeScale:0.25|Slow|慢放|group:qa','fast|green|TimeScale:2|Fast|快放|group:qa')
+Register 'invalid-rate' @('rate|blue|TimeScale:2.01|Fast|快放|play-after') $invalid
 Register 'view-buttons' @('focus|blue|Find|Locate|定位|scene','check|gold|Run|Inspect|检查|game')
 Register 'inspector-buttons' @('inspect|green|Run|Validate|校验|inspector',$b.Replace('right','inspector'),$run)
 Register 'inspector-case' @('inspect|green|Run|Validate|校验|Inspector') $invalid

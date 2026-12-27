@@ -37,16 +37,16 @@ try {
             $parts[3].Trim().Length -eq 0 -or $parts[4].Trim().Length -eq 0 -or
             $parts[3].Length -gt 40 -or $parts[4].Length -gt 40) {throw 'Invalid toolbar command'}
         if ($parts[2] -cmatch '\ADropdown\z') {
-            if ($parts.Count -ne 6 -or $parts[5] -cnotmatch '\A(?:top|left|right|scene|game|inspector)\z') {
-                throw 'Toolbar dropdown requires a top, left, right, scene, game or inspector zone'
+            if ($parts.Count -ne 6 -or $parts[5] -cnotmatch '\A(?:top|left|right|play-before|play-after|scene|game|inspector)\z') {
+                throw 'Toolbar dropdown requires a top, left, right, play-before, play-after, scene, game or inspector zone'
             }
             $groups.Add($parts[0],0)
             continue
         }
-        if ($parts[2] -cnotmatch '\A(?:Scene|Find|Game|Devices|Project|Console|Identity|node[0-9]{1,9}|Run)\z') {
+        if ($parts[2] -cnotmatch '\A(?:Scene|Find|Game|Devices|Project|Console|Identity|window:Code|ProjectSettings|Performance|TimeScale:(?:[01](?:\.[0-9]?[1-9])?|2)|node[0-9]{1,9}|Run)\z') {
             throw 'Invalid toolbar command'
         }
-        if ($parts.Count -eq 6 -and $parts[5] -cnotmatch '\A(?:top|left|right|scene|game|inspector|menu|hidden)\z') {
+        if ($parts.Count -eq 6 -and $parts[5] -cnotmatch '\A(?:top|left|right|play-before|play-after|scene|game|inspector|menu|hidden)\z') {
             if ($parts[5] -cnotmatch '\Agroup:([a-z][a-z0-9_]{0,31})\z') {throw 'Invalid toolbar command'}
             $parent=$Matches[1]
             if (!$groups.ContainsKey($parent)) {throw 'Toolbar child requires a previously declared dropdown'}

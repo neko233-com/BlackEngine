@@ -109,6 +109,32 @@ foreach ($type in 'cube','orbit.glb') {
     if ($type -eq 'orbit.glb') { Check-SignedUpdate $nodes $flat }
 }
 
+# A quarter-turn on X followed by Z maps (x,y,z) to (z,x,y).
+# Check both cookers, including the inverse-scaled vertex normals.
+$tilted=@((Row 0),(Row 2))
+$tilted[1].mesh='orbit.glb'
+Save $tilted "$out/axes.scene"
+& $cook -Scene "$out/axes.scene" -OutFile "$out/straight.bemesh"
+foreach($row in $tilted){$row.pitch=$quarter;$row.roll=$quarter}
+Save $tilted "$out/axes.scene"
+& $cook -Scene "$out/axes.scene" -OutFile "$out/tilted.bemesh"
+$a=[IO.File]::ReadAllBytes("$out/straight.bemesh")
+$b=[IO.File]::ReadAllBytes("$out/tilted.bemesh")
+Expect ($a.Length -eq $b.Length -and $a.Length -gt 84+36*44) 'Missing cooked axes or GLB data'
+for($i=84;$i -lt $a.Length;$i+=44){
+    foreach($offset in 0,12){
+        for($j=0;$j -lt 3;$j++){
+            $expected=[BitConverter]::ToSingle($a,$i+$offset+4*(($j+2)%3))
+            $actual=[BitConverter]::ToSingle($b,$i+$offset+4*$j)
+            if([Math]::Abs($expected-$actual) -gt 0.00001){throw "Wrong X/Z rotation at $i / $offset / $j"}
+        }
+    }
+}
+$tilted[1].parent=0;$tilted[1].position=@(1,2,3)
+Save $tilted "$out/axes.scene"
+$child=(& $reader "$out/axes.scene" -WorldSpace).nodes[1]
+Expect ([Math]::Abs($child.position[0]-3) -lt 1e-8 -and [Math]::Abs($child.position[1]-1) -lt 1e-8 -and
+    [Math]::Abs($child.position[2]-2) -lt 1e-8) 'Parent pitch/roll did not transform child position'
 $lastGood = Digest "$out/live.bemesh"
 $negative = 0
 function Reject($rows,[string]$reason) {
@@ -122,6 +148,10 @@ function Reject($rows,[string]$reason) {
     throw "Expected rejection: $reason"
 }
 $p = Row 0; $q = Row 2; $r = Row 3; $r.parent=2
+$tilted[0].scale=@(2,3,2)
+Reject $tilted 'uniform parent scale'
+Reject @(@{pitch='90'} + (Row 7)) 'Expected number'
+Reject @(@{roll=10001} + (Row 7)) 'Expected number'
 foreach ($bad in '0',0.5,-1,$false,@(0),@{id=0}) {
     $q.parent=$bad
     Reject @($p,$q) 'Invalid parent'

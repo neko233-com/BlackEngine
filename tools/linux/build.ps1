@@ -57,7 +57,7 @@ try {
     [IO.File]::WriteAllText("$temp/player.json",($config | ConvertTo-Json -Compress))
     & "$PSScriptRoot/compile-shaders.ps1" -OutDir $temp | ForEach-Object { Write-Verbose $_ }
     $result=Invoke-BeBuildBin -Wang $wang -Entry "$PSScriptRoot/Player.wang" -OutDir $temp -ExtraArgs @(
-        '--backend','native','--no-plugins','--target','x86_64-unknown-linux-gnu') -TimeoutSeconds 600
+        '--backend','native','--no-plugins','--target','x86_64-unknown-linux-gnu','--strip-editor') -TimeoutSeconds 600
     [IO.File]::Move($result.Exe,"$temp/BlackEnginePlayer")
     if ((Get-BeSha256File $wang) -cne $compiler) { throw 'Wang Release compiler changed during Linux Player compilation' }
     Push-Location -LiteralPath $temp

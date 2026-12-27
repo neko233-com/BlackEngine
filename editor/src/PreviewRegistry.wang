@@ -1,0 +1,124 @@
+// Project declarations never instantiate code. A host can also explicitly
+// register compiled renderers before opening a project.
+import gui;
+import "Host.wang" as host;
+import "AssetGuid.wang" as asset;
+import "SettingsCatalog.wang" as clean;
+@Version("1")
+pub interface Renderer {
+    fn Load(path:string,data:bytes)->bool;
+    fn Draw(v:gui.Ui,x:int64,y:int64,w:int64,h:int64,yaw:int64,pitch:int64,zoom:int64);
+    fn Release();
+}
+class Provider {renderer:Renderer;}
+class Binding {suffix:string;priority:int32;owner:Rc<Provider>;}
+pub class Rule {suffix:string;kind:string;priority:int32;en:string;zh:string;overlay:string;}
+pub class Catalog {
+    rules:List<Rule>;error:int32;
+    pub fn Match(path:string)->int32{
+        var best:int32= -1;var rank:int32= -1;var len:int32=0;
+        let lower=path.ToLower();
+        for i in 0..self.rules.Len(){
+            let row=self.rules.Get(i as int32);
+            if(lower.EndsWith(row.suffix) && (row.priority>rank || (row.priority==rank && row.suffix.Len()>len))){
+                rank=row.priority;len=row.suffix.Len();best=i as int32;
+            }
+        }
+        return best;
+    }
+}
+fn Empty(line:int32)->Catalog{return new Catalog{rules:List.New(),error:line};}
+fn Suffix(s:string)->bool{
+    if(!s.StartsWith(".") || s.EndsWith(".") || s.Contains("..") || s.Len()>32){return false;}
+    for i in 1..s.Len(){
+        if(!"0123456789abcdefghijklmnopqrstuvwxyz.-_".Contains(s.Substr(i as int32,1))){return false;}
+    }
+    return true;
+}
+pub fn Safe(path:string)->bool{
+    return asset.SafeAssetPath(path) && clean.Clean(path,512) && !path.Contains("/.") && !path.Contains("..");
+}
+pub fn Parse(text:string)->Catalog{return ParseRules(text,false);}
+// Only the trusted extension host can supply a custom renderer. The
+// ordinary on-disk previews.beui parser remains strictly data-only.
+pub fn ParseScripts(text:string)->Catalog{
+    if(text==""){return Empty(0);}
+    return ParseRules(text,true);
+}
+fn ParseRules(text:string,script:bool)->Catalog{
+    if(text.AsBytes().Len()>32768){return Empty(1);}
+    let lines=text.Replace("\r\n","\n").Split("\n");
+    if(lines.Len()>132 || lines.Get(0)!="BEPREVIEW1"){return Empty(1);}
+    let c=Empty(0);
+    let keys:Map<string,bool> = Map.New();
+    for i in 1..lines.Len(){
+        let line=lines.Get(i as int32);let no=(i+1) as int32;
+        if(line=="" || line.StartsWith("#")){continue;}
+        let fields=line.Split("\t");
+        if(fields.Len()!=6 || c.rules.Len()>=64){return Empty(no);}
+        let ext=fields.Get(0);let kind=fields.Get(1);let priority=fields.Get(2);
+        let en=fields.Get(3);let zh=fields.Get(4);let side=fields.Get(5);
+        if(!Suffix(ext) || !clean.Clean(en,36) || !clean.Clean(zh,24) || en.Trim()=="" || zh.Trim()=="" ||
+           priority.Len()<1 || priority.Len()>3 || (priority.StartsWith("0") && priority!="0")){return Empty(no);}
+        for j in 0..priority.Len(){
+            if(!"0123456789".Contains(priority.Substr(j as int32,1))){return Empty(no);}
+        }
+        if(script){
+            if(kind!="custom" || side!="-"){return Empty(no);}
+        }else if(kind=="image"){
+            if(!Suffix(side) || !clean.Image("assets/test"+side)){return Empty(no);}
+        }else if((kind!="text" && kind!="hex") || side!="-"){return Empty(no);}
+        let key=ext+":"+priority;if(keys.Has(key)){return Empty(no);}
+        keys.Set(key,true);
+        c.rules.Push(new Rule{suffix:ext,kind:kind,priority:ParseI32(priority),en:en,zh:zh,overlay:side});
+    }
+    return c;
+}
+pub class Registry {
+    catalog:Catalog;native:List<Binding>;active:int32;known:bool;
+    pub fn Register(suffix:string,priority:int32,renderer:Renderer)->bool{
+        if(!Suffix(suffix) || priority<0 || priority>999 || self.native.Len()>=64){return false;}
+        for i in 0..self.native.Len(){
+            let other=self.native.Get(i as int32);
+            if(other.suffix==suffix && other.priority==priority){return false;}
+        }
+        self.native.Push(new Binding{suffix:suffix,priority:priority,owner:Rc.New(new Provider{renderer:renderer})});
+        return true;
+    }
+    pub fn Release(){
+        if(self.active>=0){self.native.Get(self.active).owner.Get().renderer.Release();}
+        self.active= -1;
+    }
+    pub fn Find(path:string,min:int32)->int32{
+        var best:int32= -1;var rank=min;var len:int32=0;let lower=path.ToLower();
+        for i in 0..self.native.Len(){
+            let b=self.native.Get(i as int32);
+            if(lower.EndsWith(b.suffix) && (b.priority>rank || (b.priority==rank && b.suffix.Len()>len))){
+                best=i as int32;rank=b.priority;len=b.suffix.Len();
+            }
+        }
+        return best;
+    }
+    pub fn Load(index:int32,path:string,raw:bytes)->bool{
+        self.Release();
+        if(index<0 || index>=self.native.Len() || !Safe(path) || raw.Len()>1048576){return false;}
+        let provider=self.native.Get(index).owner.Get();
+        if(!provider.renderer.Load(path,raw)){provider.renderer.Release();return false;}
+        self.active=index;return true;
+    }
+    pub fn Draw(v:gui.Ui,x:int64,y:int64,w:int64,h:int64,yaw:int64,pitch:int64,zoom:int64){
+        if(self.active>=0){self.native.Get(self.active).owner.Get().renderer.Draw(v,x,y,w,h,yaw,pitch,zoom);}
+    }
+    pub fn Refresh(root:string){
+        self.known=true;self.catalog=Empty(0);
+        let path=root+"/Editor/previews.beui";
+        if(root=="" || host.Absent(path)){return;}
+        self.catalog=Empty(-1);
+        if(!host.IsWindows() && !host.PhysicalPath(path,"file")){return;}
+        let b=host.BoundedSnapshot(path,32768,true,1);
+        if(Ptr.IsNull(b.data)){return;}
+        let text=host.DecodeText(b,true);Ptr.Free(b.data);
+        if(text.AsBytes().Len()==b.size){self.catalog=Parse(text);}
+    }
+}
+pub fn New()->Registry{return new Registry{catalog:Empty(0),native:List.New(),active:-1,known:false};}

@@ -1,0 +1,148 @@
+// Unit fixtures use their own sandbox. The standalone process test below
+// additionally requires the fresh project created by test-editor-extension.
+import "../src/ProjectExtensions.wang" as ext;
+import "../src/ExtensionWorker.wang" as background;
+import "../src/InspectorPreview.wang" as preview;
+import "../src/Toolbar.wang" as bar;
+import "../src/ProjectPreferences.wang" as prefs;
+import "../src/Host.wang" as host;
+@Version("1")
+fn Done(result:json){
+    if(!Json.AsBool(Json.Get(result,"ok"))){Panic(Json.Stringify(result));}
+}
+fn Fixture()->string{
+    let dir=Sys.FsTempDir("extension-watch");
+    Done(dir);
+    let root=Json.AsString(Json.Get(dir,"value"));
+    Assert(root!="" && root!=Json.AsString(Json.Get(Sys.FsRoot(),"value")));
+    Done(Sys.FsSetRoot(root));
+    Done(Sys.FsMkdirAll("Editor/Controls/Details"));
+    Done(Sys.FsWriteTextAtomic("Editor/Extensions.wang","fn main()\{\}\n"));
+    return root;
+}
+
+@Test
+fn SameBytesDoNotReloadButInventoryAndPackageChangesDo(){
+    let root=Fixture();
+    let first=ext.SourceStamp(root);
+    AssertEq(first.Len(),64);
+    Done(Sys.FsWriteTextAtomic("Editor/Extensions.wang","fn main()\{\}\n"));
+    Done(Sys.FsWriteTextAtomic("Editor/temporary.txt","discard"));
+    Done(Sys.FsWriteTextAtomic("Editor/.save.wang","temporary"));
+    AssertEq(ext.SourceStamp(root),first);
+    let nested="Editor/Controls/Details/按钮.wang";
+    let moved="Editor/Controls/按钮.wang";
+    Done(Sys.FsWriteTextAtomic(nested,"int32"));
+    let next=ext.SourceStamp(root);Assert(next!="" && next!=first);
+    Done(Sys.FsWriteTextAtomic(nested,"int64"));
+    let changed=ext.SourceStamp(root);Assert(changed!="" && changed!=next);
+    Done(Sys.FsRename(nested,moved));Assert(ext.SourceStamp(root)!=changed);
+    Done(Sys.FsRename(moved,"removed.wang"));AssertEq(ext.SourceStamp(root),first);
+    let configs=["wang.toml","wang.lock","Editor/wang.toml","Editor/Controls/wang.lock"];
+    for i in 0..configs.Len(){
+        let config=configs.Get(i as int32);
+        Done(Sys.FsWriteTextAtomic(config,"package"));
+        let withConfig=ext.SourceStamp(root);
+        Assert(withConfig!="" && withConfig!=first);
+        Done(Sys.FsRename(config,config+".bak"));AssertEq(ext.SourceStamp(root),first);
+    }
+    Done(Sys.FsRename("Editor/Extensions.wang","removed-entry.wang"));AssertEq(ext.SourceStamp(root),"");
+}
+@Test
+fn SurveyIsNonblockingAndStopDiscardsInFlightResults(){
+    let root=Fixture();let target=ext.SourceStamp(root);AssertEq(target.Len(),64);
+    let worker=background.New();
+    Assert(worker.Survey(root));Assert(worker.Busy());Assert(!worker.Survey(root));
+    worker.Close();Assert(!worker.Busy());AssertEq(worker.error,"");AssertEq(worker.revision,target);
+    let e=ext.New();let d=preview.New();
+    e.root=root;e.enabled=true;e.version=1;e.stamp="outdated";
+    e.Watch(10,d);Assert(e.worker.Busy());e.Disable();Assert(!e.Ready());
+    let end=Time.NowMs()+5000;
+    while(e.worker.Busy() && Time.NowMs()<end){e.Collect(11,d,false);Time.SleepMs(1);}
+    Assert(!e.worker.Busy() && !e.enabled && !e.staged && !e.result.ok);
+    AssertEq(e.stamp,"");AssertEq(e.Want(999,d,true),"");
+    e.Close();d.Close();
+}
+@Test
+fn SavesCoalesceAndSupersedeAnUncommittedRegistration(){
+    let e=ext.New();let d=preview.New();
+    Assert(!e.Observe("a",5));
+    e.enabled=true;e.version=4;e.stamp="a";e.staged=true;e.candidate="BEEXT1";
+    Assert(!e.Observe("a",20));Assert(e.staged);
+    Assert(e.Observe("b",30));Assert(!e.staged && !e.Ready() && e.candidate=="");
+    AssertEq(e.due,210);
+    Assert(e.Observe("c",100));AssertEq(e.due,280);
+    Assert(!e.Observe("c",155));AssertEq(e.due,280);
+    AssertEq(e.Want(279,d,true),"");AssertEq(e.Want(280,d,true),"register");
+    Assert(!e.Queue("stale",""));AssertEq(e.version,4);
+    e.Close();d.Close();
+}
+@Test
+fn InspectionSelectionChangeRetiresEarlierReplyEvenOnReselect(){
+    let e=ext.New();e.enabled=true;e.task="inspect";e.requestKey="a";e.focus="a";e.inspected="a";
+    e.Selection("b");e.Selection("a");
+    AssertEq(e.task,"retired");AssertEq(e.inspected,"");AssertEq(e.fields.rows.Len(),0);
+    e.Close();
+}
+
+// Same cadence as the native UI probe. An unchanged survey must settle, not
+// arrange another full scan on every frame while waiting to commit.
+class Loop {
+    session:ext.Session;dock:preview.Panel;tools:bar.Tools;space:prefs.Space;
+    fn Settle(){
+        let e=self.session;
+        let end=Time.NowMs()+18000;var check:int64=0;
+        while(Time.NowMs()<end){
+            let now=Time.NowMs();
+            if(e.enabled && now>=check){e.Watch(now,self.dock);check=now+500;}
+            e.Collect(now,self.dock,false);
+            if(e.staged){
+                e.Watch(now,self.dock);e.Commit(self.tools,self.space,self.dock,false);
+            }
+            let action=e.Want(now,self.dock,true);
+            if(action!=""){e.Dispatch(action,"",now,self.dock,false);}
+            if(!e.Loading() && e.command==""){return;}
+            Time.SleepMs(10);
+        }
+        Panic("Watcher did not settle: "+e.task+" "+e.error);
+    }
+    fn BeginDelayed(id:string){
+        let e=self.session;Assert(e.Queue(id,""));
+        Assert(e.Dispatch("command","",Time.NowMs(),self.dock,false));
+        let end=Time.NowMs()+10000;
+        while(Time.NowMs()<end){
+            if(host.Exists(e.root+"/assets/"+id+".started")){return;}
+            if(e.Collect(Time.NowMs(),self.dock,false)){break;}
+            Time.SleepMs(10);
+        }
+        Panic("Delayed command not started "+e.error);
+    }
+    fn Run(){
+        let e=self.session;self.Settle();
+        if(e.error!=""){Panic(e.error);}
+        AssertEq(e.version,1);
+        let path="Editor/Controls/Nested.wang";
+        let before=Json.AsString(Json.Get(Sys.FsReadText(path),"value"));
+        Done(Sys.FsWriteTextAtomic(path,before));self.Settle();AssertEq(e.version,1);
+        self.BeginDelayed("changing");
+        Done(Sys.FsWriteTextAtomic(path,before.Replace("v1","v2")));
+        self.Settle();AssertEq(e.version,2);Assert(!e.result.ok);
+        Assert(e.Queue("now",""));self.Settle();AssertEq(e.result.message,"v2");e.Consume();
+        Done(Sys.FsWriteTextAtomic(path,"fn bad("));
+        self.Settle();Assert(e.broken && e.version==2 && !e.Queue("now",""));
+        Done(Sys.FsWriteTextAtomic(path,before));
+        self.Settle();Assert(!e.broken && e.version==3 && e.error=="");
+        self.BeginDelayed("stopped");e.Disable();self.Settle();
+        Assert(!e.enabled && !e.result.ok && e.version==0 && e.error=="");
+    }
+}
+fn main(){
+    let args=host.Args();AssertEq(args.Len(),2);
+    let root=args.Get(0);Assert(host.Exists(root+"/.watch-qa"));
+    Done(Sys.FsSetRoot(root));
+    let loop=new Loop{session:ext.New(),dock:preview.New(),tools:bar.Tools(),space:prefs.New()};
+    loop.space.loaded=true;
+    loop.session.Enable(root,args.Get(1),Time.NowMs());
+    loop.Run();loop.session.Close();loop.dock.Close();bar.Dispose(loop.tools);
+    Io.Println("PASS async watch settling, identical saves, in-flight change, broken source recovery and stop");
+}

@@ -69,10 +69,47 @@ Editor 自绘区只使用随包的 TTF。Windows 进程私有注册后按字形�
 
 按 **Ctrl+5** 打开 Project。绿色列显示文件逻辑大小和目录递归总量，1024 进位。**…** 正在统计，**~** 仅部分可读，**—** 无可用大小。每次递归处理至多 32 步，目标 2 ms 后让出，轮次结束后 2 秒复查。首层枚举为同步操作，最多 4096 项，慢盘和超大目录仍可能延迟；这不是磁盘占用分析器。详见 [统计上限和验证](browser.md)。
 
+### 录制教学视频
+
+1. 打开工程，先调好窗口大小和布局。点右上角 **录制视频**。
+2. 演示 Agent 操作或讲解制作流程时，选择 **录制整个编辑器窗口**。视频包含场景、游戏预览、层级、检查器、项目、控制台以及主窗口内的菜单和弹窗。白色指针和黄色点击圈能帮助观众跟上操作。录制前请检查画面中是否有不便公开的文件名、路径或日志。
+3. 只需要画面时，选择 **仅录制场景视图** 或 **仅录制游戏视图**。这两个范围按当前布局裁切，跳过主窗口的菜单、弹窗和教学指针。
+4. 右上角的红色区域显示录制目标和时长。点它或按 **F12** 停止。再打开 **录制视频**，可在文件夹中定位上次录制，或复制视频路径。
+
+文件为无声 H.264 MP4，按实际操作时间写入，静止时保留停留时长。文件保存在用户目录，工程文件和导出包都不包含这些视频。macOS 默认目录为 `~/Library/Application Support/BlackEngine/Editor/Recordings`，Windows 使用 `%LOCALAPPDATA%\BlackEngine\Editor\Recordings`。
+
+整窗指主窗口的客户区，不含系统标题栏、桌面、其他应用、系统对话框或独立的 code 等窗口。不会采集麦克风、系统声音或键盘文本日志。录制不会启动游戏。Game 录制支持编辑器内绘制的预览，Windows 原生嵌入玩家使用独立表面，启动时会结束整窗或 Game 录制。
+
+编码尺寸固定，宽高为奇数时从右侧或底部去掉一个像素。录制目标隐藏、编码尺寸改变或正常退出时，编辑器会结束录制并保存已有片段。上限为每边 4096 像素且总计 8,847,360 像素。系统编码器适用于 macOS arm64 和 Windows x64，其他平台会明确提示不可用。
+
+源码验收可执行 `pwsh -NoProfile -File ./tools/be.ps1 unit recording journal toolbar game_aspects game_frames`，再运行 `pwsh -NoProfile -File ./editor/tests/recording.ps1`。后者在临时 3D 工程内操作真实窗口、新建立方体并撤销，检查三种范围和场景原文，保留 MP4 和 PNG 到 `build/shots/recording-*`。
+
+### code 脚本与文档
+
+选 **窗口 → code** 或按 **Ctrl+6** 打开独立窗口。Project 单击选中脚本，双击或 Enter 在 code 里打开。没有选中脚本时，第一次打开默认显示 `src/main.wang`。之后重用同一个窗口，各标签独立保留光标、选择和撤销记录。左侧列出项目脚本，点击下方的函数或类型跳转到声明。
+
+右侧可以切换 **Wang** 和 **BlackEngine**，搜索两个分类的条目、示例和 API 名称。例如在 `src/gameplay.wang` 中把光标放在 `frame` 上按 **Ctrl+Q**，查看对应模板的帧数据。点顶部 **文档** 可收起或展开侧栏。帮助随编辑器编译，可以离线查看。
+
+| 操作 | code 窗口快捷键 |
+|---|---|
+| 按文件名筛选、切换标签、关闭当前标签 | Ctrl+Shift+N、Ctrl+Tab / Ctrl+Shift+Tab、Ctrl+W |
+| 查找、下一个匹配、替换一次、跳行 | Ctrl+F、F3、Ctrl+R、Ctrl+G |
+| 跳到已打开脚本中的同名声明、快速文档 | Ctrl+B 或 Ctrl+单击、Ctrl+Q 或 F1 |
+| 按前缀补全已打开的声明和帮助词条 | Ctrl+Space，↑ / ↓ 选择，Enter 或 Tab 接受，Esc 取消 |
+| 复制选区或当前行、删除行、切换行注释 | Ctrl+D、Ctrl+Y、Ctrl+/ |
+| 缩进、取消缩进、按词移动 | Tab、Shift+Tab、Ctrl+← / → |
+| 撤销、重做、保存当前脚本 | Ctrl+Z、Ctrl+Shift+Z、Ctrl+S |
+
+查找区分大小写，到文件末尾后从开头继续。替换时先确认搜索词，再输入替换内容并按 Enter。导航和补全按名称匹配，不做类型推断。快捷键只作用于 code，场景窗口仍用 Ctrl+Y 重做。macOS 也可用系统未占用的 Command 组合键。
+
+最多同时打开 12 个标签。支持项目 `src/`、`assets/` 和 `Editor/` 下已有的普通 UTF-8 `.wang` 文件，单文件上限 256 KiB。首次保存确认的写入授权仅在本次 code 窗口有效。打开和浏览不会编译或运行脚本。如果已手动启动受信任的代码热更，保存可能触发该会话的编译和执行。
+
+保存会核对磁盘原文。遇到外部修改，先复制需要保留的内容，再点 **重新载入**，确认放弃旧草稿后手工合并。关闭标签或退出时会拦截未保存的修改。用 Esc 取消关闭即可回到编辑区。
+
 ### Project 与外部编辑器
 
 - 宽栏左侧是目录树。窄栏点路径右端的**文件夹图标**在目录树和全宽列表间切换。树中可用 ↑、↓、Home、End、PgUp、PgDn 移动，Enter 进入，Esc 返回文件列表。点上箭头或在非输入状态按 Backspace 回到上级。Ctrl+F 搜当前目录，视图按钮切换列表、网格和大图。
-- 单击脚本或配置文件只选中，不展开源码。双击或按 Enter 激活目录、导入器或文档。新工程启动场景是 `assets/main.scene`，旧工程按原清单读取；`.scene` 可在 Project 内只读预览，不会因此替换当前场景。Wang、JSON（包括 `.texture.json`）、TOML、常见代码、着色器和文本文件交给外部编辑器，不走内联文本预览的 64 KiB 解码限制。
+- 单击脚本或配置文件只选中。双击或按 Enter 激活目录、导入器或文档。新工程启动场景是 `assets/main.scene`，旧工程按原清单读取。`.scene` 可在 Project 内只读预览，不会因此替换当前场景。Wang 默认在 code 中打开。Windows 上可按 Shift+Enter 或点 code 中的 **外部打开**。JSON（包括 `.texture.json`）、TOML、其他代码、着色器和文本文件沿用外部编辑器。
 - **编辑器选择**：优先使用当前 Windows 用户绑定的程序，否则依次查找 VS Code 和 Rider。Rider 按能识别的 `RD-` 构建号选择较新版。找不到时弹出文件选择器；可在 Project / Console 右侧的 **⋮** 菜单中重新绑定 IDE。
 - 选择工程目录外、本机固定磁盘上的可信可执行文件，例如 `Code.exe`、`rider64.exe` 或 `notepad++.exe`。只接受支持的程序名和普通文件，拒绝链接、盘符别名等不满足路径检查的目标。绑定保存在当前用户偏好中，不写入工程。编辑器不从项目或 PATH 搜索命令，也不通过系统文件关联启动脚本。
 - 每次只传入选中的文件，不传工程目录。状态栏“已发送到编辑器”表示启动请求成功，不表示 IDE 已显示该文件或完成保存。外部编辑后若出现磁盘冲突，请先保留本地草稿再合并。
@@ -123,7 +160,7 @@ Hierarchy 有焦点时 Ctrl+F 筛选，F2 改名、Ctrl+D 复制、Delete 删除
 在 3D Scene 选中物体，按 **W**。正交和透视下都能使用。操作参考 [Unity 7 移动手柄](https://docs.unity.com/en-us/engine/7000.0/manual/working-with-scenes/scenes-manage-gameobjects/positioning-game-objects)。
 
 - 拖箭头只改一轴，拖方块同时改两轴。方块颜色表示**不动的轴**：蓝色 XY、绿色 XZ、红色 YZ。悬停显示金色和状态提示。看不到某个方块时，稍微转动视角；几乎侧对镜头的平面不可拖。
-- 点 **Global / Local** 或按 **X** 切换移动方向。Global 默认沿世界轴；Local 使用当前活动物体的朝向，包含父级绕 Y 的旋转。例如要把一排旋转过的货架向前移，选中整排，最后选中朝向正确的货架，再沿 Local 的 Z 箭头拖动。所有选中根节点移动相同的世界距离，子节点不会移动两次。
+- 点 **Global / Local** 或按 **X** 切换移动方向。Global 默认沿世界轴。Local 使用当前活动物体的朝向，包含从父级继承的三轴旋转。例如要把一排旋转过的货架向前移，选中整排，最后选中朝向正确的货架，再沿 Local 的 Z 箭头拖动。所有选中根节点移动相同的世界距离，子节点不会移动两次。
 - 普通拖中心保留原来的自由移动。在按下鼠标前按住 **Shift** 拖中心，物体沿平行于屏幕的平面移动；途中松开 Shift 不会改变平面。超出坐标范围的受约束移动不截断单个分量，而是回到起点。
 - 方向切换只影响本次会话的移动工具，不改场景或撤销记录。相机 Reset 保留选择。旋转仍绕 Y，缩放仍沿局部轴。输入文字和 Ctrl+X 剪切不切换方向。
 
@@ -342,9 +379,11 @@ In single Game view, use the row under the tab for aspect, scale and play focus.
 在 Scene 选中物体，点 **Transform** 或 **Material** 右侧的 **⋮**，也可右击标题。左键点标题仍只折叠或展开。菜单可直接输入中英文搜索，用方向键、Enter 和 Esc 操作。
 
 - **复制局部变换**：在源物体选 **Copy Component**，再选一个或多个目标，点 **Paste Component Values**。例如复制位置 `[0,1,0]` 到 Y 缩放为 2 的父物体下，子物体相对父级向上 2 个世界单位（父级未旋转、无其他缩放时）。不会复制父级、Actor、模型、名称或启用状态。
-- **数值输入**：旋转 Y 输入和显示用度，文件与组件复制仍用局部弧度。左右拖动 X、Y、Z 轴标签或旋转 Y 标签调整草稿；Shift 精调、Ctrl 加速，松开提交一次，Esc、右键或失去捕获时取消。不同值的多选项用键盘输入目标值。
+- **三轴旋转**。Transform 里的 X、Y、Z 使用局部角度，分别对应场景文件的 `pitch`、`yaw`、`roll`，文件单位为弧度。缺失的角度按 0 处理。物体先沿局部轴缩放，再按 X、Y、Z 的顺序旋转。已有的 Y 轴旋转环仍可使用。为了避免剪切变形，子物体有 X 或 Z 旋转时，父级的世界缩放需要三轴相等。
+- **同步缩放**。缩放标签旁的锁默认打开。点击使锁变蓝后，输入任一轴的值或左右拖动任一轴的字母，X、Y、Z 都采用同一个值。例如原来是 `[1,2,3]`，在 X 重新输入 `1` 并按 Enter，就会得到 `[1,1,1]`。只点锁或按 Tab 不改变现有数值。再点一次即可分轴编辑。锁只作用于本次编辑器会话的 Inspector，不写入场景。
+- **拖动数值**。左右拖动轴字母预览缩放和旋转，Shift 精调、Ctrl 加速，松开提交一次，Esc、右键或失去捕获时取消。多选时输入值会应用到全部所选物体。锁定后也能从当前活动物体的缩放开始拖动。
 
-**只改一项**：右击位置、旋转 Y、缩放的标签或输入框；输入框有焦点时也可以按 **Shift+F10** 或键盘菜单键。先校验当前输入，无效时保留草稿。X/Y/Z 菜单作用于整组三轴。完整变换可以只粘其中一项，单项不能反向覆盖整组。旋转仍是 Y 轴弧度。重置位置与旋转为 0，缩放为 1。
+**只改一项**。右击位置、旋转、缩放的标签或输入框。输入框有焦点时也可以按 **Shift+F10** 或键盘菜单键。先校验当前输入，无效时保留草稿。X/Y/Z 菜单作用于整组三轴。完整变换可以只粘其中一项，单项不能反向覆盖整组。重置位置与旋转为 0，缩放为 1。
 - **基础色**：在材质标题或颜色行复制、粘贴或重置为白色。只改 `rgb`，不替换贴图或清除 `tint`；资产组仍可在烘焙时覆盖颜色。选择包含空物体时不显示材质。2D gameplay 的工具节点不控制运行时精灵。
 - **多选**从当前活动对象复制，菜单显示源 ID；粘贴或重置作用于所有选中对象，包括同时选中的父子。全部合法才一起应用，Ctrl+Z 一步撤销，Ctrl+Y 重做。值相同不增加历史。组件剪贴板只在本次工作区有效，与层级对象和系统文本剪贴板分开。
 - **Ctrl+S** 才保存。外部场景变化时旧菜单失效；如遇冲突，先保留本地草稿再决定是否重载。
@@ -357,7 +396,187 @@ In single Game view, use the row under the tab for aspect, scale and play focus.
 - 在搜索框按 Enter 或 Tab 编辑首个匹配字段，Shift+Tab 从末项开始。编辑时 Tab / Shift+Tab 只在匹配且展开的字段中循环。
 - 点 **×** 清空并继续输入，搜索框内按 **Esc** 清空并退出搜索。筛选本身不修改场景，不占用撤销记录。
 
+## 项目 Wang 扩展与热重载
+
+1. 用 `pwsh -NoProfile -File ./tools/be.ps1 editor <工程目录>` 启动编辑器。点顶部 **Wang 扩展**，也可在工具菜单找到「Wang 项目扩展与热重载」。
+2. 选择 **信任并创建注解示例** 使用[自动方法入口](../examples/hot-extensions/Methods.wang)，或选择 **创建完整回调示例** 查看手动分发。两者均在项目 `Editor/` 下创建 [Extensions.wang](../examples/hot-extensions/Extensions.wang)、[EditorApi.wang](../examples/hot-extensions/EditorApi.wang) 和 [EditorAttributes.wang](../examples/hot-extensions/EditorAttributes.wang)。创建不会运行代码，也不会覆盖已有文件。已有工程可在停用状态下点 **信任并补齐 SDK** 添加缺少的文件。
+3. 点击 **在 code 中编辑**，审查入口和导入文件。回到扩展窗口，选择 **信任并启用热重载**。授权只针对本次打开的工程。授权后，脚本以本机用户权限运行，能读写文件，保存和选择都可触发执行。只启用自己信任的代码。
+4. 在内置 code 或外部 IDE 保存，编辑器自动监视 `Editor/` 中的 Wang 文件，入口可以导入子目录里的模块。修复错误后保存即可重试。需要立即刷新时点 **重新加载**。**停用扩展** 会撤下本次注册、恢复静态声明并保留设置值，已派发的任务允许结束，返回内容会丢弃。
+
+### 直接在方法上标注按钮
+
+建议在项目 `Editor/Extensions.wang` 中只声明类和方法，省略 `main`。以下是完整入口，需同目录有两个 SDK 文件。
+
+```wang
+@Version("1")
+@Inspector("health","Health","生命值")
+class Health {
+    @Default(true) enabled:bool;
+    @Label("HP","生命值") @Range(0,100) @Default(60)
+    @ShowIf(Health.Visible) @OnValueChanged(Health.UpdateText)
+    hp:int32;
+    @ReadOnly summary:string;
+
+    fn Visible()->bool { return self.enabled; }
+    fn UpdateText(){ self.summary=ToString(self.hp)+"/100"; }
+
+    @Button("Restore","回满") @EnableIf(Health.Visible)
+    fn Restore(){ self.hp=100;self.UpdateText(); }
+}
+```
+
+保存后，改变 `hp` 会重算摘要。取消勾选 `enabled` 会隐藏数值，并禁用「回满」按钮。按钮可以一次更改多个字段。更改先通过类型和范围校验，然后一次写入当前对象，可撤销。项目设置中的按钮只修改草稿，需按 Ctrl+S 保存。条件方法应为无参、无副作用、返回 bool 的实例方法。优先用字段条件处理简单开关，复杂逻辑再使用方法。字段变化回调只由用户编辑触发，回调自身写入不会递归调用。
+
+自动模式从 Wang 编译器的 AST 读取入口中的类和方法，生成静态调用。回调接收当前字段快照，每次请求结束后销毁临时实例。按钮及修改回调可无参，或接收一个 `ui.Request` 或 `forms.Editor`。同一对象上的按钮与数据键需唯一。顶层函数可标注 `@Toolbar`、`@Preview` 或 `@Button`。工程已有手写 `main` 时保留原调用方式，使用下方的 `Draw` 和 `Bind`，移除手写入口才启用自动分发。
+
+### 玩家构建边界
+
+`Editor/` 内可以用短注解名。玩家构建排除整个目录，游戏逻辑也不能导入其文件。游戏与工具共用的源文件请显式使用 `@Editor.Label`、`@Editor.Range`、`@Editor.ShowIf` 等命名空间形式。仅供编辑器使用的声明标记 `@EditorOnly`，按钮、条件和修改回调分别用 `@Editor.Button`、`@Editor.Predicate`、`@Editor.OnChanged`。所有玩家编译入口使用 `--strip-editor`，在生成反射表和编译产物之前去掉编辑器元数据与专用方法。游戏需要的实际字段仍保留。第三方普通短注解保留原有含义。
+
+### 用注解生成控件
+
+使用支持 `nameof` 和 `typeof` 的 Wang Release。使用手写入口时，在 `Editor/Extensions.wang` 中为每个表单调用一次 `Draw`。下面示例中的增益滑杆由开关控制，增加字段只需编辑类。内置 code 支持注解补全和 Ctrl+Q 快速帮助。
+
+```wang
+import "EditorAttributes.wang" as forms;
+@Version("1")
+
+@Inspector("wave", "Waveform", "波形")
+class Wave {
+    @Label("Amplify", "启用增益") @Default(true)
+    enabled:bool;
+
+    @Label("Gain", "增益") @Range(0,2) @Step(0.05) @Default(1.0)
+    @EnableIf(nameof(Wave.enabled))
+    gain:float64;
+}
+
+@ProjectSettings("review", "Playback", "播放")
+class Review {
+    @Dropdown("0.25|0.5|0.75") @Default("0.5")
+    rate:string;
+}
+
+fn main(){
+    let form=forms.Begin();
+    form.Draw(typeof(Wave));
+    form.Draw(typeof(Review));
+}
+```
+
+| 注解 | 行为 |
+|---|---|
+| `@Inspector`、`@ProjectSettings` | 每个类选一种。参数依次为稳定 ID、英文名和中文名。缺省使用类名。单选物体后编辑对象属性，Ctrl+, 中编辑项目设置。 |
+| `@Label("Gain","增益")`、`@Tooltip("说明")`、`@Group("音频")` | 设置字段标签、提示和分组。检查器支持按中英文名、分组和字段名搜索。 |
+| `@Default(value)`、`@Order(-1)` | 覆盖默认值，或改变顺序。顺序值相同时保持源码顺序。 |
+| `@Range(0,2)`、`@Step(0.05)`、`@Min(0)`、`@Max(50)` | 数值上下界与步进。`Range` 生成可拖动滑杆和输入框。浮点数最多六位小数。 |
+| `@Dropdown("A\|B\|C")`、`@Required`、`@ReadOnly` | 字符串选择、必填文本、只读。选项在 Wang 字符串里用竖线分隔。 |
+| `@ShowIf(nameof(Wave.enabled))`、`@EnableIf(nameof(Wave.enabled),false)` | 使用同一表单的字段控制显示或启用。省略第二个参数时与 true 比较。拒绝不存在的引用和循环依赖。 |
+| `@HideInInspector` | 忽略该字段。可用于隐藏容器等不支持自动绘制的类型。 |
+| `@FormerlySerializedAs("gain")` | 将旧名写在新字段上，读取兼容旧值。新键已有值时优先保留，下一次确认修改或保存时迁移。 |
+| `@Toolbar`、`@Button`、`@Preview` | 标在函数上。分别注册工具栏按钮、Inspector 按钮、指定文件后缀的绘制回调。入口用 `if(form.Bind(nameof(Slow))){Slow(form.request);}` 绑定。 |
+
+自动表单支持 bool、int32、int64、float32、float64 和 string。通过 `form.Property("wave",nameof(Wave.gain))` 或 `form.request.Option("review",nameof(Review.rate))` 读取规范化字符串。名称查询不会运行传入的表达式。声明引用拼错会产生编译诊断，扩展管理器中点击 **在 code 中定位** 可以打开工程 Editor 目录下的报错位置。已有未保存修改会保留。
+
+### 热重载与持久化
+
+- 编辑器后台检查 `Editor/` 中的 Wang 脚本、子目录模块、包配置和项目根目录的 Wang 配置。内容相同的保存不增加版本，连续变化合并后等待 180 毫秒再执行。内置 code 保存会主动通知监视器，外部编辑器依赖定期扫描。
+- 重载会等待输入确认、拖动释放或取消。注册内容通过全部校验后一起切换。慢回调结束时会复核源码，过期回复不会覆盖新版本。脚本已在本机执行的外部操作不会被自动撤销。
+- Inspector 编辑值以场景相对路径和稳定物体 ID 为键，存入 `Editor/inspector-values.json`。回车、切换开关和释放滑杆时保存。支持当前对象的撤销、重做与字段重置。文件被外部修改时，会阻止覆盖并提供重载。此文件用于编辑器扩展，不会自动向玩家添加游戏组件。
+- 项目设置保存在 `Editor/project-settings.json`，需要显式保存。两种作用域均按模块 ID 与字段名匹配，重排不改变值。删除字段保留旧覆盖值，恢复相同字段后重新使用。切换类型时单独保留不同类型的覆盖值。单个表单最多 32 个字段，每个作用域最多 24 个表单。
+
+### 手动注册与绘制
+
+把下面代码放在项目 `Editor/Extensions.wang`，同目录保留 `EditorApi.wang`。保存后点击播放键旁的「慢放」，或在 Ctrl+, 中搜索「慢放倍速」设置默认值。打开任意 `assets/*.badge` 就能看到圆形预览。
+
+```wang
+import "EditorApi.wang" as ui;
+@Version("1")
+
+fn main(){
+    let r=ui.Begin();
+    if(r.action=="register"){
+        ui.Button("slow","Slow","慢放","play-after");
+        ui.Module("review","Review","审查");
+        ui.Choice("rate","Slow motion","慢放倍速","0.5","0.25|0.5|0.75");
+        ui.Preview(".badge",90,"Badge","徽章");
+        ui.Inspector();
+    }
+    if(r.action=="inspect"){
+        ui.Field(r.Local("Object","物体"),r.Get("name"));
+        ui.InspectorButton("slow",r.Local("Slow motion","慢放"));
+    }
+    if(r.action=="command" && r.target=="slow"){
+        ui.TimeScale(r.Option("review","rate"));
+        ui.Status(r.Local("Slow motion enabled","慢放已启用"));
+    }
+    if(r.action=="preview"){ui.Circle(500,500,340,"75C5FF");}
+}
+```
+
+### 回调和数据
+
+每次回调由独立进程调用项目入口，不会重编或重启编辑器。手动注册使用 `ui.Begin()`，注解模式使用 `forms.Begin()`，每次回调只调用其中一个。标准输出留给 SDK。跨回调数据用项目设置或自己的数据文件保存。上面的示例用四种回调，完整示例还展示了怎样解析二进制 `.amp` 自定义资源并按内容绘制。
+
+| 回调 | 可以做什么 |
+|---|---|
+| `register` | 调用 `Preview`、`Button`、`Tool`、`Inspector`、`Rule`、`Module` 等。各注册项合并校验通过后一起生效。已有 `toolbar.beui`、`inspector.beui`、`settings.beui` 仍可使用，避免重复 ID 和规则键。 |
+| `inspect` | 单选物体后按上下文生成 `Field` 只读行与 `InspectorButton` 按钮，最多 16 行。多选和属性过滤期间隐藏自定义行。 |
+| `preview` | 从 `r.target` 读取项目内选中的资源。用 `Box`、`Line`、`Triangle`、`Circle` 和 `Label` 绘制。坐标与尺寸使用 0–1000，颜色用六位 RGB。最多 1024 条绘图指令，其中标签至多 64 个，圆至多 128 个。画面可固定、平移和缩放，重绘复用已校验的结果。 |
+| `command` | 点击项目按钮后按 `r.target` 区分 ID。可以调用自身逻辑、`Status`、`TimeScale`，或用 `Refresh` 更新检查器和当前预览。 |
+
+`r.Get("id")`、`name`、`mesh`、`position`、`scale`、`pitch`、`yaw`、`roll`、`asset`、`rate`、`language` 均为字符串。布尔字段 `playing`、`paused`、`active` 和数字 `actor` 通过 `Json.Get(r.context,key)` 访问。 `r.Option(module,key)` 读取脚本模块已保存的值或默认值。支持 `Toggle`、`Integer`、`Choice`、`Input` 四类设置。保留模块和字段 ID 可以延续已有配置。
+
+工程仅在明确启用后才会启动 Wang。监视范围为 `Editor/` 下最多 1024 个源码及包配置文件，目录遍历上限 16384 项。请求上下文上限 8 KiB，标准输出上限 256 KiB，单次脚本运行约 9 秒超时。保存出错时保留上次有效的注册和现有画面，暂停脚本回调，避免在编译失败时调用新代码。点击扩展窗口的 **控制台** 查看详情。
+
+## 检查器底部预览
+
+在 3D 场景里选择物体，检查器底部独立显示它的网格。拖动模型旋转，滚轮缩放，右键复位。点标题折叠，拖动上沿调整高度。工具从左到右依次控制自动旋转、地面、复位、重载、固定。固定后可切换选择，对照其他物体的属性。选择项目中的 GLB 显示第一份网格，双击可进入完整模型检查器。播放栏的[时间缩放](toolbar.md#播放键与时间缩放)也控制自动旋转。
+
+在项目 `Editor/` 中添加 [previews.beui](../examples/inspector-preview/previews.beui)，可为自定义资源注册预览。用 Tab 分列，UTF-8 文件上限 32 KiB，最多 64 项。单击项目资源后可用预览栏的刷新按钮重读声明和文件。
+
+```text
+BEPREVIEW1
+.tide	image	60	Tide map	潮汐图	.thumb.png
+.wave	text	30	Forecast	潮汐预报	-
+.packet	hex	10	Packet	数据包	-
+```
+
+每行依次是小写文件后缀、适配方式、0 至 999 的优先级、英文名、中文名、缩略图后缀或 `-`。相同后缀与优先级不可重复。优先级高者优先，同级选择更长的后缀。例中导出器只要在 `assets/Lake.tide` 旁生成 `Lake.tide.thumb.png` 就能展示自定义格式。文本与十六进制模式限 256 KiB 文件，分别展示最多 128 行与前 1024 字节。未知格式提示注册位置。项目声明只能选择数据适配方式。
+
+需要编写自定义绘制逻辑时，优先使用[项目 Wang 扩展与热重载](#项目-wang-扩展与热重载)。启用的项目预览器优先于数据声明，停用后恢复原预览。底层宿主仍可实现 `PreviewRegistry.Renderer`，普通项目无需修改编辑器源码。
+
+## F1 使用指引
+
+主窗口按 **F1** 或点顶部问号。方向键和回车切换步骤，Esc 退出。设置窗口内也能启动。录制整个编辑器可把提示、聚光区域和面板操作一起录下来。独立 code 窗口中的 F1 仍查询代码文档。
+
+项目可在 [editor-guide.beui](../examples/inspector-preview/editor-guide.beui) 增加最多 8 套双语引导，每套最多 24 步。文件以 `BEGUIDE1` 开头，用 Tab 分列。第二行起使用 `tour / 标识 / 英文名 / 中文名` 和 `step / 控件 ID / 触发方式 / 英文标题 / 中文标题 / 英文正文 / 中文正文`。重新打开 F1 即可读取。控件 ID 来自该帧注册的命中区域。折叠面板或改变布局后，找不到目标时可跳过该步。
+
+`show` 仅提示，适合 `preview:pin`、`PlayMode`、`rate:edit` 等。 `click` 等待用户实际点击导航控件，只支持 `ProjectSettings` 和 `prefs:` 下的 Player、Identification、Editor、Icons、Modules、Overview。指引不会代点授权、播放或保存。已有的三种扩展声明均可从项目面板在 code 中打开。Tab 输入真实制表符，保存前检查文件格式。
+
 ## 项目设置与构建设置
+
+**Ctrl+,** 从工作区或 code 打开项目设置。也可点击左上角的项目名。在玩家设置页直接输入关键词，或在设置里再按 **Ctrl+,** 聚焦全局搜索。**Ctrl+F** 在键盘和手柄页搜索按键，在其他页面搜索全部设置。中英文可混搜，空格分隔的关键词要同时命中。例如输入“分辨率 宽”后按 Enter，光标会落到宽度输入框。用 ↑ ↓ 或 Page Up / Page Down 选结果，Esc 取消搜索。已修改的键位、后处理或扩展值须先保存或放弃，跨页搜索不会丢弃草稿。
+
+### 项目图标与扩展模块
+
+进入 **项目图标** 后，在左侧选择替换位置，在右侧搜索项目图片并单击预览。支持 `assets/` 内的 PNG、JPG、JPEG、WebP、BMP 和 TGA。优先使用带透明边缘的方形 PNG。替换位置包括项目标志、播放控制、代码入口、视图标签、组件及项目自己添加的设置模块。点击 **恢复默认** 可移除当前覆盖。图片缺失或无法解码时显示内置图标。这里改变的是编辑器显示，发布应用的图标和应用 ID 保持原样。
+
+**扩展模块** 可以创建示例。已有声明时，点 **在 code 中编辑** 打开 `Editor/settings.beui`。使用 UTF-8 和 Tab 分列，第一行写 `BESETTINGS1`。按 Ctrl+S 保存后，用 Ctrl+, 再次打开设置或点 **重载**。模块和字段会加入导航和搜索，无需重新编译编辑器。[完整示例](../examples/Settings/settings.beui) 包含玩法和音频两个模块。
+
+| 行类型 | 按顺序填写的列 |
+|---|---|
+| 模块 | `module`、模块 ID、英文标题、中文标题 |
+| 开关 | `bool`、字段 ID、英文名称、中文名称、`true` 或 `false` |
+| 整数 | `int`、字段 ID、英文名称、中文名称、默认值、最小值、最大值 |
+| 选项 | `choice`、字段 ID、英文名称、中文名称、默认值、用 `|` 分隔的可选值 |
+| 文本 | `text`、字段 ID、英文名称、中文名称、默认值 |
+
+ID 以英文字母开头，只用字母、数字和下划线，最多 32 个字符。`icon` 是保留模块名。每个文件最多 24 个模块，每个模块最多 32 个字段。文件上限 64 KiB。声明只生成表单，不会执行脚本。
+
+点击 **保存设置** 或按 **Ctrl+S** 保存图标和模块草稿。首次写入需确认信任本项目。覆盖值存入 `Editor/project-settings.json` 的 `values` 对象。例如 `gameplay.lives` 是整数，`icon.Scene` 是项目相对路径。未覆盖的字段沿用声明里的默认值。项目模块需要主动读取这些值，编辑器不会自动改变游戏逻辑。外部文件变化会阻止覆盖，保留草稿。再次点击 **重载** 确认放弃草稿后才能用磁盘版本替换它。
+
+### 内置设置
 
 - **Ctrl+, → Keyboard**：[键盘改键](keyboard.md)。按键定位后可勾选多个动作或交换两键。R 保留用于重启。Ctrl+S 只保存键盘设置，重建玩家后生效。
 - **Ctrl+, → Gamepad**：[手柄改键](gamepad.md)。2D / 3D 游戏工程可搜索按键、交换或勾选多个动作。Ctrl+S 单独保存手柄映射，重新构建玩家后生效。
@@ -420,6 +639,7 @@ pwsh -NoProfile -File verify-network-duo.ps1 -Mode state -GraphicsBackend d3d12 
 | 3D Scene 平移视图、平面移动、绕 Y 旋转、等比缩放、聚焦 | Q / W / E / R / F |
 | Inspector 搜索（已选中 GameObject） | Ctrl+Shift+F |
 | Inspector 位置、旋转 Y、缩放或颜色输入框的属性菜单 | Shift+F10 或菜单键 |
+| 使用指引 | F1 |
 | 项目设置 / 构建设置 | Ctrl+, / Ctrl+Shift+B |
 | 保存、撤销、重做、构建 | Ctrl+S / Ctrl+Z / Ctrl+Y / Ctrl+B |
 | 嵌入单人播放或停止 / 暂停或继续 / 单步 | Ctrl+P / Ctrl+Shift+P / Ctrl+Alt+P |

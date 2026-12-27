@@ -1,0 +1,309 @@
+// Immediate-mode Inspector for object-scoped @Inspector declarations.
+// Layout, input and undo use the same named schema as project settings.
+import gui;
+import "Chrome.wang" as chrome;
+import "Local.wang" as lang;
+import "InspectorValues.wang" as records;
+import "SettingsCatalog.wang" as schema;
+import "SettingsSearch.wang" as search;
+import "Pointer.wang" as mouse;
+import "MaterialCatalog.wang" as files;
+import "../../src/ui/TextField.wang" as field;
+@Version("1")
+let BODY:int64=0x2c2e33;
+let HEAD:int64=0x383d46;
+let FG:int64=0xe2e7ef;
+let DIM:int64=0x9da9bb;
+let BLUE:int64=0x72b7ff;
+let DARK:int64=0x202329;
+let WARN:int64=0xffbd7b;
+
+class Row {group:int32;index:int32;header:string;top:int64;}
+fn Button(v:gui.Ui,id:string,label:string,x:int64,y:int64,w:int64,enabled:bool,on:bool){
+    var bg=DARK;var ink=FG;
+    if(on){bg=0x245d9f;}
+    if(!enabled){ink=0x8994a5;bg=0x343840;}
+    else{
+        if(chrome.Over(v,x,y,w,24)){bg=0x3c536d;}
+        gui.hit(v,"attr:"+id,x,y,w,24);
+    }
+    chrome.Fill(v,x,y,w,24,6,bg,BODY,false);
+    gui.label(v,x+3,y,w-6,label,ink,bg);
+}
+fn Match(m:schema.Module,opt:schema.Option,query:string)->bool{
+    if(query==""){return true;}
+    let index=(m.id+" "+m.en+" "+m.zh+" "+opt.key+" "+opt.group+" "+opt.en+" "+opt.zh+" "+opt.hint).ToLower();
+    let words=query.Split(" ");
+    for i in 0..words.Len(){if(!index.Contains(words.Get(i as int32))){return false;}}
+    return true;
+}
+pub class Panel {
+    store:records.Store;rows:List<Row>;folded:Map<string,bool>;height:int64;
+    version:int64;query:string;stale:bool;stamp:string;
+    edit:string;input:field.Field;group:int32;index:int32;moving:bool;dragX:int64;dragW:int64;
+    lastKey:string;command:string;sample:string;invalid:bool;changed:bool;focus:bool;
+    pub fn Busy()->bool{return self.edit!="" || self.moving;}
+    pub fn Cancel(){self.edit="";self.moving=false;self.invalid=false;field.Blur(self.input);}
+    pub fn Clear(){
+        self.Cancel();self.store.Clear();self.stale=true;self.rows.Clear();self.height=0;
+        self.lastKey="";self.command="";self.focus=false;self.changed=false;self.stamp="";self.folded.Clear();
+    }
+    pub fn Select(root:string,scene:string,id:string,check:bool){
+        if(id==""){self.Clear();return;}
+        if(self.store.key!=scene+"#"+id || self.store.root!=root){
+            self.Cancel();self.lastKey="";self.command="";self.focus=false;self.stale=true;self.store.Select(root,scene,id);
+            self.stamp=files.Stamp(root+"/Editor/inspector-values.json");
+        }
+        if(check && !self.Busy() && !self.store.conflict){
+            let stamp=files.Stamp(root+"/Editor/inspector-values.json");
+            if(stamp!=self.stamp){
+                self.stamp=stamp;
+                if(self.store.Refresh()){self.lastKey="";self.stale=true;self.changed=true;}
+            }
+        }
+    }
+    pub fn TakeChanged()->bool{let result=self.changed;self.changed=false;return result;}
+    fn Row(group:int32,index:int32,header:string){
+        self.rows.Push(new Row{group:group,index:index,header:header,top:self.height});
+        if(index== -2){self.height+=23;}else{self.height+=30;}
+    }
+    pub fn Layout(book:schema.Catalog,version:int64,query:string){
+        if(self.version==version && self.query==query && !self.stale){return;}
+        self.stale=false;self.query=query;self.version=version;self.rows.Clear();self.height=0;
+        if(self.store.key==""){return;}
+        let filter=query.Trim().ToLower();let values=self.store.values;
+        if(self.store.conflict){self.Row(0,-3,"");}
+        for i in 0..book.modules.Len(){
+            let group=i as int32;let m=book.modules.Get(group);
+            var opened=false;var last="";
+            for j in 0..m.options.Len(){
+                let idx=j as int32;let opt=m.options.Get(idx);
+                if(!m.Visible(values,idx) || !Match(m,opt,filter)){continue;}
+                if(!opened){
+                    self.Row(group,-1,m.id);opened=true;
+                    if(filter=="" && self.folded.Has(m.id) && self.folded.Get(m.id)){break;}
+                }
+                if(opt.group!="" && last!=opt.group){self.Row(group,-2,opt.group);}
+                last=opt.group;self.Row(group,idx,"");
+            }
+        }
+        if(self.height>0){self.height+=6;}
+    }
+    pub fn Context(book:schema.Catalog)->json{
+        let result=Json.Object();
+        if(self.store.key=="" || self.store.conflict){return result;}
+        for i in 0..book.modules.Len(){
+            let m=book.modules.Get(i as int32);let values=Json.Object();
+            for j in 0..m.options.Len(){
+                let opt=m.options.Get(j as int32);if(opt.kind=="button"){continue;}
+                Json.Put(values,opt.key.Substr(m.id.Len()+1,opt.key.Len()-m.id.Len()-1),Json.FromString(self.store.values.Value(opt)));
+            }
+            Json.Put(result,m.id,values);
+        }
+        return result;
+    }
+    fn Changed(){
+        self.changed=true;self.stale=true;self.Cancel();
+        self.stamp=files.Stamp(self.store.root+"/Editor/inspector-values.json");
+    }
+    fn Apply(book:schema.Catalog,value:string,reset:bool)->bool{
+        if(!self.store.Change(book,self.group,self.index,value,reset)){
+            self.stale=true;self.invalid=true;
+            if(self.store.conflict){self.Cancel();}
+            return false;
+        }
+        self.lastKey=book.modules.Get(self.group).options.Get(self.index).key;
+        self.Changed();return true;
+    }
+    pub fn ApplyScript(book:schema.Catalog,module:string,patch:string)->bool{
+        if(self.Busy() || !self.store.ApplyScript(book,module,patch)){self.stale=true;return false;}
+        self.lastKey="";self.Changed();return true;
+    }
+    pub fn TakeCommand()->string{let id=self.command;self.command="";return id;}
+    pub fn Event(book:schema.Catalog,v:gui.Ui)->bool{
+        if(self.moving){
+            let cancel=v.close || v.key==27 || v.key==516 || !mouse.Owns(v);
+            if(cancel || v.key==512 || v.key==514){
+                let opt=book.modules.Get(self.group).options.Get(self.index);
+                self.sample=opt.Sample(v.host.x-self.dragX,self.dragW);
+                if(cancel || v.key==514){
+                    if(mouse.Owns(v)){mouse.Release(v);}gui.drag_samples(v,false);
+                    self.moving=false;if(!cancel){self.Apply(book,self.sample,false);}
+                }
+            }
+            return !v.close;
+        }
+        if(v.close){self.Cancel();return false;}
+        let id=v.target;let click=v.key==513 || v.key==516;
+        if(self.edit!=""){
+            if(v.key==27){self.Cancel();return true;}
+            if(v.ctrl && v.key==188){return !self.Apply(book,self.input.value,false);}
+            if(v.key==13 || v.key==9 || (v.ctrl && v.key==83) || click){
+                if(!self.Apply(book,self.input.value,false) || !click){return true;}
+            }else{
+                if(v.key!=0 && search.Type(self.input,v,mouse.Pressed(v,16))){self.invalid=false;}
+                return true;
+            }
+        }
+        if(self.focus && v.ctrl && (v.key==90 || v.key==89)){
+            if(self.store.Undo(v.key==89 || mouse.Pressed(v,16))){self.lastKey="";self.Changed();}
+            self.stale=true;return true;
+        }
+        if(!click){return false;}
+        self.focus=id.StartsWith("attr:");
+        if(!self.focus){return false;}
+        if(id=="attr:reload"){self.store.Refresh();self.Changed();return true;}
+        if(id=="attr:undo" || id=="attr:redo"){
+            if(self.store.Undo(id=="attr:redo")){self.lastKey="";self.Changed();}
+            self.stale=true;return true;
+        }
+        let parts=id.Split(":");if(parts.Len()!=3){return true;}
+        let action=parts.Get(1);let key=parts.Get(2);
+        if(action=="tip" && v.key==513){return true;}
+        if(action=="fold"){
+            let closed=self.folded.Has(key) && self.folded.Get(key);
+            self.folded.Set(key,!closed);self.stale=true;return true;
+        }
+        for i in 0..book.modules.Len(){
+            let m=book.modules.Get(i as int32);
+            let j=m.Index(key);if(j<0){continue;}
+            if(self.store.conflict || !m.Enabled(self.store.values,j)){return true;}
+            self.group=i as int32;self.index=j;self.invalid=false;
+            let opt=m.options.Get(j);let current=self.store.values.Value(opt);
+            if(opt.kind=="button"){
+                if(action=="button" && v.key==513){self.command=opt.key.Substr(m.id.Len()+1,opt.key.Len()-m.id.Len()-1);}
+                return true;
+            }
+            if(v.key==516 || action=="reset"){self.Apply(book,"",true);return true;}
+            if(opt.kind=="bool"){
+                var next="true";if(current=="true"){next="false";}
+                self.Apply(book,next,false);return true;
+            }
+            if(opt.kind=="choice"){
+                var idx:int32=0;
+                while(idx<opt.choices.Len() && opt.choices.Get(idx)!=current){idx+=1;}
+                var delta:int32=1;if(action=="dec"){delta=opt.choices.Len()-1;}
+                self.Apply(book,opt.choices.Get((idx+delta)%opt.choices.Len()),false);return true;
+            }
+            if(opt.Numeric() && (action=="inc" || action=="dec")){
+                var step:int64=1;if(action=="dec"){step= -1;}
+                self.Apply(book,opt.Nudge(current,step),false);return true;
+            }
+            if(opt.slider && action=="slide"){
+                for k in 0..v.hits.Len(){
+                    let hit=v.hits.Get(k as int32);if(hit.id!=id){continue;}
+                    self.dragX=hit.x+6;self.dragW=hit.w-12;
+                    self.sample=opt.Sample(v.host.x-self.dragX,self.dragW);
+                    mouse.Capture(v);self.moving=mouse.Owns(v);gui.drag_samples(v,self.moving);
+                    if(!self.moving){self.Apply(book,self.sample,false);}
+                    return true;
+                }
+                return true;
+            }
+            self.edit=key;field.Focus(self.input,current);field.Select(self.input,0,current.Len());return true;
+        }
+        return true;
+    }
+    pub fn Hint(book:schema.Catalog,id:string)->string{
+        if(!id.StartsWith("attr:")){return "";}
+        let parts=id.Split(":");if(parts.Len()!=3){return "";}
+        let key=parts.Get(2);
+        for i in 0..book.modules.Len(){
+            let m=book.modules.Get(i as int32);let at=m.Index(key);if(at<0){continue;}
+            let opt=m.options.Get(at);var detail=key;
+            if(opt.Numeric()){detail+="     "+opt.Range();}
+            if(opt.hint!=""){detail+="     "+opt.hint;}
+            return detail;
+        }
+        return "";
+    }
+    fn Control(v:gui.Ui,m:schema.Module,r:Row,zh:bool,x:int64,y:int64,w:int64,live:bool){
+        let opt=m.options.Get(r.index);let key=opt.key;let values=self.store.values;
+        let enabled=live && !self.store.conflict && m.Enabled(values,r.index);
+        var value=values.Value(opt);
+        let editing=self.edit==key;
+        let dragging=self.moving && self.group==r.group && self.index==r.index;
+        if(dragging){value=self.sample;}
+        let nameW=Math.Imin(142,Math.Imax(76,w/3));
+        var ink=FG;if(!enabled){ink=DIM;}
+        var label=lang.Pick(zh,opt.zh,opt.en);
+        if(opt.kind=="button"){
+            Button(v,"button:"+key,label,x,y,w,enabled,true);return;
+        }
+        if(opt.required){label+=" *";if(value.Trim()==""){ink=WARN;}}
+        if(editing && self.invalid){ink=WARN;}
+        gui.label(v,x,y,nameW-4,label,ink,BODY);gui.hit(v,"attr:tip:"+key,x,y,nameW-4,24);
+        let a=x+nameW;let span=w-nameW-31;
+        if(!enabled){
+            gui.label(v,a+2,y,span-2,value,DIM,BODY);
+            gui.label(v,x+w-32,y,32,lang.Pick(zh,"锁","R"),DIM,BODY);return;
+        }
+        if(opt.kind=="bool"){
+            let on=value=="true";var track:int64=0x565e6a;var left=a+2;
+            if(on){track=0x2474dd;left=a+17;}
+            chrome.Fill(v,a,y+3,35,18,9,track,BODY,false);
+            chrome.Fill(v,left,y+5,14,14,7,0xf4f8ff,track,false);
+            gui.hit(v,"attr:toggle:"+key,a,y,span,24);
+        }else if(opt.kind=="choice"){
+            Button(v,"dec:"+key,"‹",a,y,26,true,false);
+            Button(v,"choice:"+key,value,a+29,y,span-58,true,false);
+            Button(v,"inc:"+key,"›",a+span-26,y,26,true,false);
+        }else{
+            var left=a;var width=span;
+            if(opt.slider && span>=128){
+                let sw=span-76;
+                gui.box(v,a+6,y+11,sw-12,3,0x535e70);
+                let amount=opt.Offset(value,sw-12);
+                gui.box(v,a+6,y+11,amount,3,BLUE);
+                chrome.Fill(v,a+amount,y+6,12,12,6,FG,BODY,false);
+                gui.hit(v,"attr:slide:"+key,a,y,sw,24);
+                left+=sw+6;width=70;
+            }else if(opt.Numeric()){
+                width-=56;
+                Button(v,"dec:"+key,"−",a+width+3,y,25,true,false);
+                Button(v,"inc:"+key,"+",a+width+31,y,25,true,false);
+            }
+            var color=DARK;
+            if(editing){
+                color=0x234974;if(self.invalid){color=0x71382c;}
+                value=search.Display(self.input,width-15);
+            }
+            chrome.Fill(v,left,y,width,24,5,color,BODY,false);
+            gui.label(v,left+3,y,width-6,value,FG,color);
+            gui.hit(v,"attr:edit:"+key,left,y,width,24);
+        }
+        if(values.Has(opt)){
+            let last=x+w-27;
+            if(chrome.Over(v,last,y,27,24)){chrome.Fill(v,last,y,27,24,6,HEAD,BODY,false);}
+            chrome.ResetArrow(v,last+13,y+12,BLUE);gui.hit(v,"attr:reset:"+key,last,y,27,24);
+        }
+    }
+    pub fn Draw(v:gui.Ui,book:schema.Catalog,zh:bool,x:int64,y:int64,w:int64,live:bool){
+        for i in 0..self.rows.Len(){
+            let r=self.rows.Get(i as int32);let top=y+r.top;
+            if(top+v.origin_y+30<0 || top+v.origin_y>=v.height){continue;}
+            if(r.index== -3){
+                gui.label(v,x,top,w-94,lang.Pick(zh,"属性文件冲突 · 未写入","File conflict · unchanged"),WARN,BODY);
+                Button(v,"reload",lang.Pick(zh,"重载","Reload"),x+w-90,top,90,true,false);continue;
+            }
+            let m=book.modules.Get(r.group);
+            if(r.index== -1){
+                let closed=self.query=="" && self.folded.Has(m.id) && self.folded.Get(m.id);
+                chrome.Fill(v,x,top,w,26,6,HEAD,BODY,false);
+                var arrow="▾";if(closed){arrow="›";}
+                gui.label(v,x+6,top+1,w-122,arrow+"   "+lang.Pick(zh,m.zh,m.en),FG,HEAD);
+                gui.hit(v,"attr:fold:"+m.id,x,top,w-105,26);
+                gui.label(v,x+w-102,top+1,49,"Wang",BLUE,HEAD);
+                if(i==0){
+                    Button(v,"undo","‹",x+w-52,top+1,25,self.store.at>0,false);
+                    Button(v,"redo","›",x+w-26,top+1,25,self.store.at+1<self.store.history.Len(),false);
+                }
+            }else if(r.index== -2){gui.label(v,x+1,top,w-4,r.header,BLUE,BODY);}
+            else{self.Control(v,m,r,zh,x,top,w,live);}
+        }
+    }
+}
+pub fn New()->Panel{
+    return new Panel{store:records.New(),rows:List.New(),folded:Map.New(),height:0,version:0,query:"",stale:true,stamp:"",
+        edit:"",input:field.Create(96),group:0,index:0,moving:false,dragX:0,dragW:0,lastKey:"",command:"",sample:"",invalid:false,changed:false,focus:false};
+}

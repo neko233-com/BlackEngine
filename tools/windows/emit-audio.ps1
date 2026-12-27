@@ -6,6 +6,7 @@ Add-Content -LiteralPath $Unit -Encoding utf8NoBOM -Value @'
 #include <windows.h>
 #include <bcrypt.h>
 #include <xaudio2.h>
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <memory>
@@ -284,6 +285,20 @@ struct WindowInput {
         if (!parent || !GetClassNameW(parent,name,64) || wcscmp(name,L"WangGpuDesktop")) return nullptr;
         return parent;
     }
+    int64_t editorRate=100, rateCarry=0;
+    LRESULT timeScale(HWND win, LPARAM rate) {
+        auto parent=dock(win);
+        if (!parent || parent!=editor || controlsParent!=parent || linked || rate<0 || rate>200) return 0;
+        editorRate=rate;
+        return 1;
+    }
+    int64_t scaledElapsed(int64_t elapsed) {
+        if (resetClock || paused || steps) { rateCarry=0; return 0; }
+        if (editorRate==100 && !rateCarry) return elapsed;
+        const int64_t total=(std::clamp)(elapsed,int64_t(0),int64_t(1000000000))*editorRate+rateCarry;
+        rateCarry=total%100;
+        return total/100;
+    }
     LRESULT transport(HWND win, WPARAM command) {
         auto parent=dock(win);
         if (!parent || command>16) return 0;
@@ -436,6 +451,7 @@ static LRESULT CALLBACK playerWindow(HWND win,UINT msg,WPARAM key,LPARAM data) {
 #ifdef BE_PROFILE_IDS
     if (input) {
         if (msg==WM_APP+33) return input->inspect(win,key,data);
+        if (msg==WM_APP+31 && key==18) return input->timeScale(win,data);
         if (msg==WM_APP+31) return data==0 ? input->transport(win,key) : 0;
         if ((msg==WM_KEYDOWN || msg==WM_SYSKEYDOWN) && key=='P' && input->shortcut(win,data)) return 0;
         if (msg==WM_CLOSE && input->steps) { input->closeAfterSteps=true; return 0; }

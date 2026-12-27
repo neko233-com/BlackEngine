@@ -1,0 +1,124 @@
+// A trusted project process returns a bounded display list. It cannot add
+// commands to the editor event loop or draw above another pane.
+import gui;
+import "PreviewRegistry.wang" as registry;
+import "SettingsCatalog.wang" as clean;
+import "Source.wang" as source;
+@Version("1")
+
+pub fn ValidScripts(text:string)->bool{return registry.ParseScripts(text).error==0;}
+
+pub class Item {
+    kind:string;x:int64;y:int64;a:int64;b:int64;c:int64;d:int64;rgb:int64;text:string;
+}
+pub class Frame {items:List<Item>;error:int32;}
+fn Empty(line:int32)->Frame{return new Frame{items:List.New(),error:line};}
+fn Number(token:string)->int64{
+    let raw=token.AsBytes();
+    if(raw.Len()==0 || raw.Len()>4){return -1;}
+    var n:int64=0;
+    for i in 0..raw.Len(){
+        let ch=raw[i as int32];
+        if(ch<48 || ch>57){return -1;}
+        n=n*10+(ch-48);
+    }
+    if(n>1000){return -1;}
+    return n;
+}
+pub fn Parse(text:string)->Frame{
+    if(text.AsBytes().Len()>262144){return Empty(1);}
+    let lines=text.Replace("\r\n","\n").Split("\n");
+    if(lines.Len()>1026 || lines.Get(0)!="BEDRAW1"){return Empty(1);}
+    let frame=Empty(0);
+    var labels:int32=0;var circles:int32=0;
+    for i in 1..lines.Len(){
+        let row=lines.Get(i as int32);let line=(i+1) as int32;
+        if(row=="" && i+1==lines.Len()){break;}
+        if(row.Len()>160 || frame.items.Len()>=1024){return Empty(line);}
+        let fields=row.Split("\t");let kind=fields.Get(0);
+        var color:int32=5;
+        if(kind=="circle"){
+            circles+=1;
+            if(circles>128 || fields.Len()!=5){return Empty(line);}
+            color=4;
+        }else if(kind=="label"){
+            labels+=1;
+            if(labels>64 || fields.Len()!=6 || fields.Get(5).Trim()=="" || !clean.Clean(fields.Get(5),120)){return Empty(line);}
+            color=4;
+        }else if(kind=="tri"){
+            if(fields.Len()!=8){return Empty(line);}
+            color=7;
+        }else if((kind!="box" && kind!="line") || fields.Len()!=6){return Empty(line);}
+        let rgb=source.Color(fields.Get(color));
+        let x=Number(fields.Get(1));let y=Number(fields.Get(2));let a=Number(fields.Get(3));
+        var b:int64=0;var c:int64=0;var d:int64=0;var label="";
+        if(color>=5){b=Number(fields.Get(4));}
+        if(color==7){c=Number(fields.Get(5));d=Number(fields.Get(6));}
+        if(kind=="label"){label=fields.Get(5);}
+        if(rgb<0 || x<0 || y<0 || a<0 || b<0 || c<0 || d<0 ||
+           (color==4 && a==0) || (kind=="box" && (a==0 || b==0))){return Empty(line);}
+        frame.items.Push(new Item{kind:kind,x:x,y:y,a:a,b:b,c:c,d:d,rgb:rgb,text:label});
+    }
+    if(frame.items.Len()==0){return Empty(1);}
+    return frame;
+}
+
+// Only a complete frame can replace the last successful display list. The
+// host serializes jobs. A queued refresh retires the preceding response.
+pub class Session {
+    frame:Frame;pending:bool;loading:bool;error:string;
+    pub fn Clear(){
+        self.frame.items.Clear();self.pending=false;self.loading=false;self.error="";
+    }
+    pub fn Queue(){self.pending=true;self.loading=false;self.error="";}
+    pub fn Begin(){self.pending=false;self.loading=true;}
+    pub fn Complete(output:string,error:string){
+        if(!self.loading){return;}
+        self.loading=false;
+        if(error!=""){
+            let first=error.Substr(0,Math.Imin(160,error.Len()) as int32).Replace("\r","").Split("\n").Get(0);
+            self.error="Editor/Extensions.wang";
+            if(first.Trim()!="" && clean.Clean(first,160)){self.error=first;}
+            return;
+        }
+        let next=Parse(output);
+        if(next.error!=0){self.error="BEDRAW1 · "+ToString(next.error);return;}
+        self.frame=next;self.error="";
+    }
+}
+pub fn New()->Session{return new Session{frame:Empty(0),pending:false,loading:false,error:""};}
+
+fn Circle(v:gui.Ui,x:int64,y:int64,r:int64,ink:int64){
+    if(r<3){gui.box(v,x-r,y-r,r*2,r*2,ink);return;}
+    var px=x+r;var py=y;
+    let steps=Math.Imax(12,Math.Imin(32,r));
+    for i in 1..(steps+1){
+        let angle=6.283185307179586*(i as float64)/(steps as float64);
+        let nx=x+(Math.Cos(angle)*(r as float64)) as int64;
+        let ny=y+(Math.Sin(angle)*(r as float64)) as int64;
+        gui.tri(v,x,y,px,py,nx,ny,ink);px=nx;py=ny;
+    }
+}
+pub fn Draw(frame:Frame,v:gui.Ui,x:int64,y:int64,w:int64,h:int64,zoom:int64,panX:int64,panY:int64,background:int64){
+    if(w<=0 || h<=0){return;}
+    let width=w*zoom/100;let height=h*zoom/100;
+    let left=x+(w-width)/2+panX;let top=y+(h-height)/2+panY;
+    gui.clip(v,x,y,w,h);
+    for i in 0..frame.items.Len(){
+        let q=frame.items.Get(i as int32);
+        let a=left+width*q.x/1000;let b=top+height*q.y/1000;
+        if(q.kind=="box"){
+            let right=left+width*(q.x+q.a)/1000;let bottom=top+height*(q.y+q.b)/1000;
+            gui.box(v,a,b,Math.Imax(1,right-a),Math.Imax(1,bottom-b),q.rgb);
+        }else if(q.kind=="label"){
+            let size=Math.Imin(1536,Math.Imax(1,width*q.a/1000));
+            if(a+size>x && a<x+w && b+24>y && b<y+h){gui.label(v,a,b,size,q.text,q.rgb,background);}
+        }else if(q.kind=="circle"){
+            Circle(v,a,b,Math.Imax(1,Math.Imin(width,height)*q.a/1000),q.rgb);
+        }else if(q.kind=="line"){
+            gui.line(v,a,b,left+width*q.a/1000,top+height*q.b/1000,q.rgb);
+        }else if(q.kind=="tri"){
+            gui.tri(v,a,b,left+width*q.a/1000,top+height*q.b/1000,left+width*q.c/1000,top+height*q.d/1000,q.rgb);
+        }
+    }
+}

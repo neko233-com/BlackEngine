@@ -18,7 +18,7 @@ docktree dock_options dock_guides tab_strip document project_history empty_struc
 inspector_rules inspector-search installed_startup journal keyboard_bindings layouts layout_history layout_preview lens linked_debug live_preview local marquee material_catalog
 material_values mesh_data mesh_motion mesh_obj mesh_raster move_handles network-duo pad_data pad_editor parent_data parent_snap particle_preview particles
 perf_stream perspective_lenses play_reload piercing plane_handles post_settings rig_panel rig_stage row_drag row_edits scene
-script_ide selection shot_gizmo shot snap_panel snapping_handles snapping structure stylesheet rounded_box flex grid_layout panel_manifest panel_draft panel_viewport project_board surface_assets toolbar visibility cdn_server
+annotated_settings annotated_inspector extension_watch project_extensions preview_commands extension_settings editor_guide inspector_preview play_rate project_preferences recording code_window script_ide selection shot_gizmo shot snap_panel snapping_handles snapping structure stylesheet rounded_box flex grid_layout panel_manifest panel_draft panel_viewport project_board surface_assets toolbar visibility cdn_server
 "@ -split '\s+'
 
 function Run-Unit([string]$target,[string]$backend,[string]$nameFilter) {

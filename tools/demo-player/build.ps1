@@ -22,15 +22,7 @@ function Plain-Path($Path) {
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing link: $Path" }
     return $item
 }
-function Copy-Sources($Source,$Dest) {
-    $null=Plain-Path $Source
-    $null=[IO.Directory]::CreateDirectory($Dest)
-    foreach ($item in Get-ChildItem -LiteralPath $Source -Force) {
-        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Refusing linked source: $item" }
-        if ($item.PSIsContainer) { Copy-Sources $item.FullName "$Dest/$($item.Name)" }
-        elseif ($item.Extension -eq '.wang') { Copy-Item -LiteralPath $item.FullName -Destination $Dest }
-    }
-}
+. "$PSScriptRoot/../player-boundary.ps1"
 $projectPath=(Plain-Path $Project).FullName
 $settings=& "$PSScriptRoot/../read-game-settings.ps1" -Project $projectPath
 $title,$speed,$palette,$width,$height=$settings.title,$settings.speed,$settings.palette,$settings.width,$settings.height
@@ -68,7 +60,7 @@ try {
         & $rc /nologo /fo game.res game.rc
         if ($LASTEXITCODE) { throw 'Failed to embed Windows icon' }
     } finally { Pop-Location }
-    Copy-Sources "$projectPath/src" "$stage/src"
+    Copy-BePlayerSources "$projectPath/src" "$stage/src"
     if (![IO.File]::Exists("$stage/src/main.wang")) { throw 'Missing template entry src/main.wang' }
     @('[package]','name="game"','version="1.0.0"','entry="adapter.wang"') | Set-Content -LiteralPath "$stage/wang.toml"
     Copy-Item -LiteralPath "$PSScriptRoot/$Id.wang.in" -Destination "$stage/adapter.wang"
@@ -89,11 +81,11 @@ fn main() {
     }
 }
 '@
-    try { Invoke-BeProcess $wang @('check',"$stage/src/main.wang") 120 }
+    try { Invoke-BeProcess $wang @('check',"$stage/src/main.wang",'--strip-editor') 120 }
     catch { throw "Wang game check failed: $_" }
     try {
         $objectBuild=Invoke-BeBuildBin -Wang $wang -Entry "$stage/adapter.wang" -OutDir "$stage/obj" `
-            -ExtraArgs @('--mode','app','--backend','native','--no-plugins') -TimeoutSeconds 600 `
+            -ExtraArgs @('--mode','app','--backend','native','--no-plugins','--strip-editor') -TimeoutSeconds 600 `
             -ArtifactName 'game.obj' -Root $stage -CacheRoot $objectCacheRoot
     } catch { throw "Wang native object emission failed: $_" }
     if (![IO.File]::Exists("$stage/obj/game.obj")) { throw 'Wang native object emission failed' }

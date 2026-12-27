@@ -108,7 +108,7 @@ $spriteBody
         [IO.File]::WriteAllText("$projectSourceDir/WangWasmEntry.wang", $body)
         Push-Location $projectSourceDir
         try {
-            $log = & $Wang build 'WangWasmEntry.wang' '--target' 'wasm' '--mode' 'app' '-o' $work 2>&1
+            $log = & $Wang build 'WangWasmEntry.wang' '--strip-editor' '--target' 'wasm' '--mode' 'app' '-o' $work 2>&1
             if ($LASTEXITCODE -ne 0) { throw "Wang project wasm build failed: $($log -join ' ')" }
         } finally { Pop-Location }
     } elseif ($MiniGame) {
@@ -143,11 +143,11 @@ fn main() {
         [IO.File]::WriteAllText("$Stage/src/WangWasmEntry.wang", $body)
         Push-Location $Stage
         try {
-            $log = & $Wang build 'src/WangWasmEntry.wang' '--target' 'wasm' '--mode' 'app' '-o' $work 2>&1
+            $log = & $Wang build 'src/WangWasmEntry.wang' '--strip-editor' '--target' 'wasm' '--mode' 'app' '-o' $work 2>&1
             if ($LASTEXITCODE -ne 0) { throw "Wang mini-game wasm build failed: $($log -join ' ')" }
         } finally { Pop-Location }
     } else {
-        $log = & $Wang build $compileEntry '--target' 'wasm' '--mode' 'app' '-o' $work 2>&1
+        $log = & $Wang build $compileEntry '--strip-editor' '--target' 'wasm' '--mode' 'app' '-o' $work 2>&1
         if ($LASTEXITCODE -ne 0) { throw "Wang wasm gameplay build failed: $($log -join ' ')" }
     }
     $runtimePath = Join-Path $work 'wang_wasm.wasm'

@@ -2,6 +2,7 @@
 // backend: preserve unedited tokens, formatting and fractional transforms.
 import "AssetGuid.wang" as asset_guid;
 import "ProjectPaths.wang" as limits;
+import "Rotation.wang" as rotation;
 @Version("1")
 
 // Authoring-scale bounds shared by scene editing, clipboard and tools.
@@ -388,8 +389,13 @@ pub class World {
     id:string; parent:string; depth:int64;
     activeSelf:bool; activeInHierarchy:bool;
     px:float64; py:float64; pz:float64;
-    sx:float64; sy:float64; sz:float64; yaw:float64;
+    sx:float64; sy:float64; sz:float64; pitch:float64; yaw:float64; roll:float64;
+    axes:rotation.Basis;localYaw:float64;
 }
+pub fn Angle(f:Fields,key:string)->string{
+    let value=Field(f,key);if(value==""){return "0";}return value;
+}
+pub fn RotationField(field:string)->bool{return field=="pitch" || field=="yaw" || field=="roll";}
 class Ancestor { pose:World; actor:string; fixed:bool; horizontal:bool; }
 
 fn Within(value:float64,min:float64)->bool{
@@ -397,7 +403,8 @@ fn Within(value:float64,min:float64)->bool{
 }
 fn LegalPose(w:World)->bool{
     return Within(w.px,-10000.0) && Within(w.py,-10000.0) && Within(w.pz,-10000.0) &&
-        Within(w.sx,0.0001) && Within(w.sy,0.0001) && Within(w.sz,0.0001) && Within(w.yaw,-10000.0);
+        Within(w.sx,0.0001) && Within(w.sy,0.0001) && Within(w.sz,0.0001) && Within(w.yaw,-10000.0) &&
+        Within(w.pitch,-10000.0) && Within(w.roll,-10000.0);
 }
 fn ParentId(item:Fields)->string{
     let id=Field(item,"parent");
@@ -414,8 +421,7 @@ class AncestorStack{
         let position=Parts(Field(item,"position"));
         let scale=Parts(Field(item,"scale"));
         if(position.Len()!=3 || scale.Len()!=3){return false;}
-        var yaw=Field(item,"yaw");
-        if(yaw==""){yaw="0";}
+        let pitch=ParseF64(Angle(item,"pitch"));let yaw=ParseF64(Angle(item,"yaw"));let roll=ParseF64(Angle(item,"roll"));
         var actor=Field(item,"actor");
         if(actor==""){actor="0";}
         let spin=Field(item,"spin");
@@ -424,19 +430,26 @@ class AncestorStack{
         let w=new World{id:id,parent:parent,depth:self.path.Len() as int64,
             activeSelf:active,activeInHierarchy:active,
             px:ParseF64(position.Get(0)),py:ParseF64(position.Get(1)),pz:ParseF64(position.Get(2)),
-            sx:ParseF64(scale.Get(0)),sy:ParseF64(scale.Get(1)),sz:ParseF64(scale.Get(2)),yaw:ParseF64(yaw)};
+            sx:ParseF64(scale.Get(0)),sy:ParseF64(scale.Get(1)),sz:ParseF64(scale.Get(2)),
+            pitch:pitch,yaw:yaw,roll:roll,localYaw:yaw,axes:rotation.Euler(pitch,yaw,roll)};
         let horizontal=w.sx==w.sz;
         if(parent!=""){
             let frame=self.path.Get(self.path.Len()-1);
             let p=frame.pose;
             if(!fixed || !frame.fixed || actor!=frame.actor || !frame.horizontal){return false;}
             w.activeInHierarchy=active && p.activeInHierarchy;
-            let c=Math.Cos(p.yaw);let sin=Math.Sin(p.yaw);
-            let x=p.sx*w.px;let z=p.sz*w.pz;
-            w.px=p.px+c*x+sin*z;
-            w.py=p.py+p.sy*w.py;
-            w.pz=p.pz-sin*x+c*z;
-            w.sx*=p.sx;w.sy*=p.sy;w.sz*=p.sz;w.yaw+=p.yaw;
+            // A tilted child cannot inherit a non-uniform vertical scale
+            // without introducing shear, which the scene TRS cannot store.
+            if((pitch!=0.0 || roll!=0.0) && p.sx!=p.sy){return false;}
+            let x=p.sx*w.px;let y=p.sy*w.py;let z=p.sz*w.pz;
+            w.px=p.px+p.axes.X(x,y,z);w.py=p.py+p.axes.Y(x,y,z);w.pz=p.pz+p.axes.Z(x,y,z);
+            w.sx*=p.sx;w.sy*=p.sy;w.sz*=p.sz;
+            if(p.pitch==0.0 && p.roll==0.0 && roll==0.0){
+                w.yaw+=p.yaw;w.axes.Set(pitch,w.yaw,roll);
+            }else{
+                w.axes.Compose(p.axes,false);
+                w.pitch=w.axes.Pitch();w.yaw=w.axes.Yaw();w.roll=w.axes.Roll();
+            }
             if(!LegalPose(w)){return false;}
         }
         self.path.Push(new Ancestor{pose:w,actor:actor,fixed:fixed,horizontal:horizontal});
@@ -483,15 +496,24 @@ pub fn WorldValue(w:World,field:string)->string{
     if(field=="position"){return PoseVector(w.px,w.py,w.pz,-10000.0);}
     if(field=="scale"){return PoseVector(w.sx,w.sy,w.sz,0.0001);}
     if(field=="yaw" && Within(w.yaw,-10000.0)){return PoseDecimal(w.yaw);}
+    if(field=="pitch" && Within(w.pitch,-10000.0)){return PoseDecimal(w.pitch);}
+    if(field=="roll" && Within(w.roll,-10000.0)){return PoseDecimal(w.roll);}
     return "";
 }
 fn InversePosition(p:World,x:float64,y:float64,z:float64)->string{
-    let c=Math.Cos(p.yaw);let sin=Math.Sin(p.yaw);
-    let dx=x-p.px;let dz=z-p.pz;
-    return PoseVector((c*dx-sin*dz)/p.sx,(y-p.py)/p.sy,(sin*dx+c*dz)/p.sz,-10000.0);
+    let dx=x-p.px;let dy=y-p.py;let dz=z-p.pz;
+    return PoseVector(p.axes.InverseX(dx,dy,dz)/p.sx,p.axes.InverseY(dx,dy,dz)/p.sy,p.axes.InverseZ(dx,dy,dz)/p.sz,-10000.0);
 }
 fn InverseYaw(p:World,yaw:float64)->string{
     let local=yaw-p.yaw;
+    if(!Within(local,-10000.0)){return "";}
+    return PoseDecimal(local);
+}
+// The one-axis ring edits the authored Y channel. Subtracting the parent's
+// Euler Y is only valid for rotations about the same axis.
+pub fn RingYaw(w:World,token:string)->string{
+    if(!Scalar(token,-10000.0)){return "";}
+    let local=w.localYaw+(ParseF64(token)-w.yaw);
     if(!Within(local,-10000.0)){return "";}
     return PoseDecimal(local);
 }
@@ -521,6 +543,8 @@ fn Detached(item:Fields)->bool{
 }
 fn ValidItem(item:Fields,id:string)->bool{
     let yaw=Field(item,"yaw");
+    let pitch=Field(item,"pitch");let roll=Field(item,"roll");
+    if((pitch!="" && !Scalar(pitch,-10000.0)) || (roll!="" && !Scalar(roll,-10000.0))){return false;}
     let actor=Field(item,"actor");
     // The effective value is derived from the checked hierarchy. Never
     // trust a cached flag supplied by a scene or a clipboard snapshot.
@@ -540,6 +564,8 @@ fn ValidItem(item:Fields,id:string)->bool{
         var allowed:int32=5;
         if(Field(item,"parent")!=""){allowed+=1;}
         if(yaw!=""){allowed+=1;}
+        if(pitch!=""){allowed+=1;}
+        if(roll!=""){allowed+=1;}
         if(actor!=""){allowed+=1;}
         if(active!=""){allowed+=1;}
         if(item.names.Len()!=allowed){return false;}
@@ -641,7 +667,7 @@ fn EditToken(key:string,text:string)->string{
     }else if(key=="rgb"){
         if(Color(text)<0){return "";}
         tokenValue=Quote(text);
-    }else if(key=="yaw"){
+    }else if(RotationField(key)){
         if(!Scalar(text,-10000.0)){return "";}
     }else if(key=="actor"){
         if(!Uint(text,0,16)){return "";}
@@ -929,9 +955,15 @@ pub fn SetActive(s:string,ids:List<string>,enabled:bool)->string{
     return PatchScene(s,ids,"active",-1,token,none);
 }
 
+pub fn UniformScale(s:string,ids:List<string>,value:string)->string{
+    let v=value.Trim();
+    if(!Scalar(v,0.0001)){return "";}
+    let none:List<string> = List.New();
+    return PatchScene(s,ids,"scale",-1,"["+v+","+v+","+v+"]",none);
+}
 pub fn BatchEdit(s:string,ids:List<string>,field:string,value:string)->string{
     let none:List<string> = List.New();
-    if(field=="name" || field=="rgb" || field=="actor" || field=="yaw"){
+    if(field=="name" || field=="rgb" || field=="actor" || RotationField(field)){
         let token=EditToken(field,value);
         if(token==""){return "";}
         return PatchScene(s,ids,field,-1,token,none);
@@ -1325,12 +1357,18 @@ pub fn AttachPose(item:string,w:World,nodes:List<SceneNode>,target:int32,local:b
     var position="";
     var scale="";
     var yaw="";
+    var pitch=WorldValue(w,"pitch");var roll=WorldValue(w,"roll");
     if(target>=0){
         let p=nodes.Get(target).pose;
         if(p.sx!=p.sz){return "";}
         position=InversePosition(p,w.px,w.py,w.pz);
         scale=PoseVector(w.sx/p.sx,w.sy/p.sy,w.sz/p.sz,0.0001);
-        yaw=InverseYaw(p,w.yaw);
+        if(p.pitch==0.0 && p.roll==0.0 && w.roll==0.0){yaw=InverseYaw(p,w.yaw);}
+        else{
+            let localAxes=rotation.Euler(w.pitch,w.yaw,w.roll);
+            localAxes.Compose(p.axes,true);
+            pitch=PoseDecimal(localAxes.Pitch());yaw=PoseDecimal(localAxes.Yaw());roll=PoseDecimal(localAxes.Roll());
+        }
     }else{
         position=WorldValue(w,"position");
         scale=WorldValue(w,"scale");
@@ -1340,6 +1378,8 @@ pub fn AttachPose(item:string,w:World,nodes:List<SceneNode>,target:int32,local:b
     text=Set(text,"position",position);
     text=Set(text,"scale",scale);
     if(yaw!="0" || Raw(text,"yaw")!=""){text=Set(text,"yaw",yaw).Trim();}
+    if(pitch!="0" || Raw(text,"pitch")!=""){text=Set(text,"pitch",pitch).Trim();}
+    if(roll!="0" || Raw(text,"roll")!=""){text=Set(text,"roll",roll).Trim();}
     return text;
 }
 

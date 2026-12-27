@@ -325,7 +325,7 @@ try {
         $finalDigest=$null
         $null=& "$PSScriptRoot/read-post-settings.ps1" -Project $Project -Digest ([ref]$finalDigest)
         if ($finalDigest -cne $postDigest) { throw 'assets/post.json changed during TapTap export' }
-        Assert-BePlayerTree $bundle.FullName
+        Assert-BePlayerTree $bundle.FullName -NoSources
         [IO.Directory]::Move($bundle.FullName,$dest)
         $scenario=if ($GraphicsBackend -in @('auto','webgpu','metal','webgl2')) { $GraphicsBackend } else { 'auto' }
         $simRaw=& node "$engine/platforms/taptap-minigame/verify-host.mjs" $dest $scenario 2>&1

@@ -7,21 +7,6 @@ param([Parameter(Mandatory)][string]$Project,[Parameter(Mandatory)][string]$Stag
       [switch]$MacMetalEmbedHost,[string[]]$ModuleFiles)
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/player-boundary.ps1"
-function Copy-GameSource($src,$dst) {
-    if ((Get-Item -Force -LiteralPath $src).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-        throw 'Refusing a linked game source'
-    }
-    [void][IO.Directory]::CreateDirectory($dst)
-    foreach ($f in Get-ChildItem -Force -LiteralPath $src) {
-        if ($f.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing a linked game source' }
-        if ($f.PSIsContainer) { Copy-GameSource $f.FullName "$dst/$($f.Name)" }
-        elseif ($f.Extension -ceq '.wang') {
-            if ($ModuleFiles -and [IO.Path]::GetRelativePath($Project,$f.FullName).Replace('\','/') -cnotin $ModuleFiles) { continue }
-            Assert-BePlayerInput $f.FullName
-            [IO.File]::Copy($f.FullName,"$dst/$($f.Name)")
-        }
-    }
-}
 $dir = (Get-Item -LiteralPath "$Stage/src").FullName
 $projectInfo = Get-Content -LiteralPath "$Project/blackengine.project.json" -Raw | ConvertFrom-Json
 $gameplayRel = [string]$projectInfo.gameplay
@@ -38,7 +23,7 @@ if (!$ModuleSourcesOnly) {
     if ($MacMetalEmbedHost -and $unit.Name -cne 'MacMetalPlayer.wang') { throw 'MacMetalEmbedHost requires MacMetalPlayer.wang' }
 }
 if ([IO.Path]::Exists("$dir/project")) { throw 'Project already staged' }
-Copy-GameSource "$Project/src" "$dir/project"
+Copy-BePlayerSources "$Project/src" "$dir/project" $ModuleFiles
 if (![IO.File]::Exists("$dir/project/$gameplayFile")) { throw "Project requires $gameplayRel" }
 if ([IO.Path]::Exists("$Project/src/damage_binding.wang") -or [IO.Path]::Exists("$Project/assets/damage.prefab")) {
     # Regenerate in the isolated copy only, including gameplay-only stages.

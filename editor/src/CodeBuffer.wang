@@ -1,0 +1,272 @@
+// The editor and its undo stack use Unicode scalar offsets. Disk encoding is
+// handled at the boundary, so a CRLF is always one navigation step.
+@Version("1")
+
+let LIMIT:int64=262144;
+
+pub fn Identifier(c:string)->bool{
+    return c!="" && "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".Contains(c);
+}
+pub class Symbol {name:string;kind:string;row:int32;at:int64;}
+fn Indent(line:string)->int32{
+    let bytes=line.AsBytes();var i:int32=0;
+    while(i<bytes.Len() && (bytes[i]==32 || bytes[i]==9)){i+=1;}
+    return i;
+}
+fn Valid(text:string)->bool{
+    let data=text.AsBytes();
+    if(data.Len()>LIMIT){return false;}
+    for i in 0..data.Len(){
+        let c=data[i];
+        if((c<32 && c!=9 && c!=10) || c==127){return false;}
+    }
+    return true;
+}
+class Change {text:string;size:int32;anchor:int64;caret:int64;}
+pub class Buffer {
+    path:string;text:string;original:string;baseline:string;ending:string;bom:string;
+    lines:List<string>;starts:List<int64>;caret:int64;anchor:int64;preferred:int64;
+    past:List<Change>;future:List<Change>;top:int64;left:int64;symbols:List<Symbol>;
+    pub fn Saved(disk:string){self.original=disk;self.baseline=self.text;}
+    pub fn View(top:int64,left:int64){self.top=top;self.left=left;}
+    pub fn Dirty()->bool{return self.text!=self.baseline;}
+    pub fn Encoded()->string{
+        if(self.ending=="\n"){return self.bom+self.text;}
+        return self.bom+self.text.Replace("\n",self.ending);
+    }
+    fn Declaration(line:string,row:int32,offset:int64){
+        let first=Indent(line);
+        var tail=line.Substr(first,line.Len()-first);
+        if(tail.StartsWith("pub ")){tail=tail.Substr(4,tail.Len()-4).Trim();}
+        if(!tail.StartsWith("fn ") && !tail.StartsWith("class ") && !tail.StartsWith("interface ")){return;}
+        let space=tail.IndexOf(" ");let kind=tail.Substr(0,space);
+        let name=tail.Substr(space+1,tail.Len()-space-1);
+        let skip=Indent(name);var n=skip;
+        while(n<name.Len() && n-skip<128 && Identifier(name.Substr(n,1))){n+=1;}
+        if(n==skip){return;}
+        let at=line.IndexOf(kind)+space+1+skip;
+        self.symbols.Push(new Symbol{name:name.Substr(skip,n-skip),kind:kind,row:row,at:offset+at});
+    }
+    fn Index(){
+        let parts=self.text.Split("\n");
+        self.starts.Clear();self.lines.Clear();self.symbols.Clear();
+        var offset:int64=0;
+        for i in 0..parts.Len(){
+            self.lines.Push(parts.Get(i as int32));
+            self.Declaration(parts.Get(i as int32),i as int32,offset);
+            self.starts.Push(offset);offset+=self.lines.Get(i as int32).Len()+1;
+        }
+        if(offset<=self.text.Len()){self.starts.Push(offset);self.lines.Push("");}
+    }
+    pub fn Row(at:int64)->int32{
+        var a:int32=0;var b=self.starts.Len();
+        while(a+1<b){
+            let mid=(a+b)/2;
+            if(self.starts.Get(mid)<=at){a=mid;}else{b=mid;}
+        }
+        return a;
+    }
+    pub fn End(row:int32)->int64{return self.starts.Get(row)+self.lines.Get(row).Len();}
+    pub fn Select(anchor:int64,caret:int64){
+        self.anchor=Math.Imax(0,Math.Imin(anchor,self.text.Len()));
+        self.caret=Math.Imax(0,Math.Imin(caret,self.text.Len()));
+        self.preferred= -1;
+    }
+    pub fn Move(at:int64,extend:bool){
+        if(extend){self.Select(self.anchor,at);}else{self.Select(at,at);}
+    }
+    pub fn Selection()->string{
+        let lo=Math.Imin(self.anchor,self.caret);
+        return self.text.Substr(lo as int32,(Math.Imax(self.anchor,self.caret)-lo) as int32);
+    }
+    pub fn Word()->string{
+        if(self.anchor!=self.caret){return self.Selection();}
+        let row=self.Row(self.caret);let line=self.lines.Get(row);
+        var start=(self.caret-self.starts.Get(row)) as int32;var stop=start;
+        while(start>0 && Identifier(line.Substr(start-1,1))){start-=1;}
+        while(stop<line.Len() && Identifier(line.Substr(stop,1))){stop+=1;}
+        return line.Substr(start,stop-start);
+    }
+    pub fn Prefix()->string{
+        let row=self.Row(self.caret);let line=self.lines.Get(row);
+        let col=(self.caret-self.starts.Get(row)) as int32;
+        var start=col;
+        while(start>0 && Identifier(line.Substr(start-1,1))){start-=1;}
+        return line.Substr(start,col-start);
+    }
+    fn WordBoundary(back:bool)->int64{
+        let row=self.Row(self.caret);let line=self.lines.Get(row);
+        var col=(self.caret-self.starts.Get(row)) as int32;
+        if(back){
+            if(col==0){return Math.Imax(0,self.caret-1);}
+            while(col>0 && !Identifier(line.Substr(col-1,1))){col-=1;}
+            while(col>0 && Identifier(line.Substr(col-1,1))){col-=1;}
+        }else{
+            if(col==line.Len()){return Math.Imin(self.caret+1,self.text.Len());}
+            while(col<line.Len() && Identifier(line.Substr(col,1))){col+=1;}
+            while(col<line.Len() && !Identifier(line.Substr(col,1))){col+=1;}
+        }
+        return self.starts.Get(row)+col;
+    }
+    pub fn Complete(name:string)->bool{
+        let prefix=self.Prefix();
+        if(self.anchor!=self.caret || !name.StartsWith(prefix)){return false;}
+        let start=self.caret-prefix.Len();
+        return self.Replace(start,start+self.Word().Len(),name);
+    }
+    fn Remember(redo:bool){
+        var stack=self.past;if(redo){stack=self.future;}
+        // At most 64 changes and roughly 2 MiB of UTF-8 per direction.
+        var remaining:int64=2097152-self.text.AsBytes().Len();
+        var first=stack.Len();
+        while(first>0 && stack.Len()-first<63){
+            remaining-=stack.Get(first-1).size;
+            if(remaining<0){break;}
+            first-=1;
+        }
+        if(first>0){
+            var i=first;
+            while(i<stack.Len()){stack.Swap(i-first,i);i+=1;}
+            while(first>0){stack.Pop();first-=1;}
+        }
+        stack.Push(new Change{text:self.text,size:self.text.AsBytes().Len(),anchor:self.anchor,caret:self.caret});
+    }
+    pub fn Undo(redo:bool){
+        var from=self.past;
+        if(redo){from=self.future;}
+        if(from.Len()==0){return;}
+        let change=from.Pop();
+        self.Remember(!redo);
+        self.text=change.text;self.Index();self.Select(change.anchor,change.caret);
+    }
+    fn Replace(lo:int64,hi:int64,value:string)->bool{
+        if(value.Len()>LIMIT || !Valid(value)){return false;}
+        let next=self.text.Substr(0,lo as int32)+value+self.text.Substr(hi as int32,self.text.Len()-(hi as int32));
+        let size=next.AsBytes().Len()+self.bom.AsBytes().Len();
+        if(size>LIMIT || (self.ending!="\n" && next.Replace("\n",self.ending).AsBytes().Len()+self.bom.AsBytes().Len()>LIMIT)){return false;}
+        if(self.text!=next){
+            self.Remember(false);self.future.Clear();self.text=next;self.Index();
+        }
+        self.Move(lo+value.Len(),false);
+        return true;
+    }
+    pub fn Insert(value:string)->bool{
+        return self.Replace(Math.Imin(self.anchor,self.caret),Math.Imax(self.anchor,self.caret),value.Replace("\r\n","\n").Replace("\r","\n"));
+    }
+    pub fn Find(needle:string)->bool{
+        if(needle==""){return false;}
+        let from=Math.Imax(self.anchor,self.caret) as int32;
+        var at=self.text.Substr(from,self.text.Len()-from).IndexOf(needle);
+        if(at<0){at=self.text.IndexOf(needle);}else{at+=from;}
+        if(at<0){return false;}
+        self.Select(at,at+needle.Len());return true;
+    }
+    pub fn Go(line:int64)->bool{
+        if(line<1 || line>self.lines.Len()){return false;}
+        self.Move(self.starts.Get((line-1) as int32),false);return true;
+    }
+    // Include the last touched line, excluding a selection ending at column 1.
+    fn Block(action:string)->bool{
+        let lo=Math.Imin(self.caret,self.anchor);let hi=Math.Imax(self.caret,self.anchor);
+        let first=self.Row(lo);let last=self.Row(Math.Imax(lo,hi-1));
+        let start=self.starts.Get(first);let stop=self.End(last);
+        if(action=="deleteLine"){
+            if(stop<self.text.Len()){return self.Replace(start,stop+1,"");}
+            return self.Replace(Math.Imax(0,start-1),stop,"");
+        }
+        if(action=="duplicate"){
+            if(hi>lo){
+                if(!self.Replace(hi,hi,self.Selection())){return false;}
+                self.Select(hi,hi+hi-lo);return true;
+            }
+            if(!self.Replace(stop,stop,"\n"+self.lines.Get(first))){return false;}
+            self.Move(stop+1+lo-start,false);return true;
+        }
+        var remove=action=="comment";
+        var i=first;
+        while(i<=last && remove){
+            let line=self.lines.Get(i).Trim();
+            if(line!="" && !line.StartsWith("//")){remove=false;}
+            i+=1;
+        }
+        let out:List<string> = List.New();
+        i=first;
+        var delta:int64=0;
+        while(i<=last){
+            let line=self.lines.Get(i);let indent=Indent(line);
+            var next=line;
+            if(action=="indent"){next="    "+line;}
+            else if(action=="unindent"){
+                var count:int32=0;
+                while(count<indent && count<4 && line.Substr(count,1)==" "){count+=1;}
+                if(count==0 && indent>0){count=1;}
+                next=line.Substr(count,line.Len()-count);
+            }else if(indent<line.Len() || first==last){
+                let tail=line.Substr(indent,line.Len()-indent);
+                var prefix="// ";
+                var cut:int32=0;
+                if(remove && tail.StartsWith("//")){
+                    prefix="";cut=2;if(tail.StartsWith("// ")){cut=3;}
+                }
+                next=line.Substr(0,indent)+prefix+tail.Substr(cut,tail.Len()-cut);
+            }
+            delta=next.Len()-line.Len();out.Push(next);i+=1;
+        }
+        if(!self.Replace(start,stop,out.Join("\n"))){return false;}
+        if(hi>lo){self.Select(start,self.caret);}
+        else{self.Move(Math.Imax(start,lo+delta),false);}
+        return true;
+    }
+    pub fn Edit(action:string,shift:bool,page:int64)->bool{
+        let at=self.caret;let row=self.Row(at);let start=self.starts.Get(row);
+        let lo=Math.Imin(self.anchor,at);let hi=Math.Imax(self.anchor,at);
+        if(action=="all"){self.Select(0,self.text.Len());}
+        else if(action=="undo" || action=="redo"){self.Undo(action=="redo");}
+        else if(action=="wordLeft" || action=="wordRight"){self.Move(self.WordBoundary(action=="wordLeft"),shift);}
+        else if(action=="eraseLeft" || action=="eraseRight"){
+            if(lo!=hi){return self.Insert("");}
+            let edge=self.WordBoundary(action=="eraseLeft");
+            return self.Replace(Math.Imin(at,edge),Math.Imax(at,edge),"");
+        }
+        else if(action=="left" || action=="right"){
+            if(!shift && lo!=hi){
+                if(action=="left"){self.Move(lo,false);}else{self.Move(hi,false);}
+            }else if(action=="left"){self.Move(at-1,shift);}else{self.Move(at+1,shift);}
+        }else if(action=="up" || action=="down" || action=="pageUp" || action=="pageDown"){
+            var target:int64=row;var column=self.preferred;
+            if(column<0){column=at-start;}
+            if(action=="up"){target-=1;}else if(action=="down"){target+=1;}
+            else if(action=="pageUp"){target-=page;}else{target+=page;}
+            let r=Math.Imax(0,Math.Imin(self.lines.Len()-1,target)) as int32;
+            self.Move(Math.Imin(self.End(r),self.starts.Get(r)+column),shift);self.preferred=column;
+        }else if(action=="home"){self.Move(start,shift);}
+        else if(action=="end"){self.Move(self.End(row),shift);}
+        else if(action=="first"){self.Move(0,shift);}
+        else if(action=="last"){self.Move(self.text.Len(),shift);}
+        else if(action=="backspace" || action=="delete"){
+            if(lo!=hi){return self.Insert("");}
+            if(action=="backspace"){return self.Replace(Math.Imax(0,at-1),at,"");}
+            return self.Replace(at,Math.Imin(at+1,self.text.Len()),"");
+        }else if(action=="enter"){
+            let r=self.Row(lo);let line=self.lines.Get(r);
+            let before=line.Substr(0,(lo-self.starts.Get(r)) as int32);
+            var pad=before.Substr(0,Indent(before));
+            if(before.Trim().EndsWith("\{")){pad+="    ";}
+            return self.Insert("\n"+pad);
+        }else if(action=="indent" && lo==hi){return self.Insert("    ");}
+        else if(action=="duplicate" || action=="deleteLine" || action=="comment" || action=="indent" || action=="unindent"){
+            return self.Block(action);
+        }else{return false;}
+        return true;
+    }
+}
+pub fn New(path:string,source:string)->Buffer{
+    var bom="";var text=source;
+    if(text.StartsWith("﻿")){bom=text.Substr(0,1);text=text.Substr(1,text.Len()-1);}
+    var ending="\n";
+    if(text.Contains("\r\n")){ending="\r\n";}
+    text=text.Replace("\r\n","\n");
+    let b=new Buffer{path:path,text:text,original:source,baseline:text,bom:bom,ending:ending,lines:List.New(),starts:List.New(),
+        caret:0,anchor:0,preferred:-1,past:List.New(),future:List.New(),top:0,left:0,symbols:List.New()};
+    b.Index();return b;
+}

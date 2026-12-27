@@ -174,7 +174,7 @@ try {
         throw 'Wang Release compiler changed during Windows Player staging'
     }
     $runtime=Join-Path $temp 'windows-player.wanglib'
-    Invoke-BeProcess $wang @('build-lib',"$root/src/WindowsPlayer.wang",'-o',$runtime,'--target','server') 180 -SlotWaitSeconds 20 |
+    Invoke-BeProcess $wang @('build-lib',"$root/src/WindowsPlayer.wang",'-o',$runtime,'--target','server','--strip-editor') 180 -SlotWaitSeconds 20 |
         ForEach-Object { Write-Verbose $_ }
     if ((Get-BeSha256File $wang) -cne $compilerHash) { throw 'Wang Release compiler changed during WBC compilation' }
     $rcLines += '314 RCDATA "windows-player.wanglib"'

@@ -19,7 +19,11 @@ while ($pending.Count) {
         if ($child.Attributes -band [IO.FileAttributes]::ReparsePoint -or (Get-Item -Force -LiteralPath $child.FullName).LinkType) {
             throw "Linked source: $($child.Name)"
         }
-        if ($child -is [IO.DirectoryInfo]) { $pending.Push($child);continue }
+        if ($child -is [IO.DirectoryInfo]) {
+            # Match stage-game's runtime-only source tree.
+            if ($child.Name.TrimEnd(' ','.') -ine 'Editor') { $pending.Push($child) }
+            continue
+        }
         if ($child.Extension -cne '.wang') { continue }
         $name=[IO.Path]::GetRelativePath($base.FullName,$child.FullName).Replace('\','/')
         $size+=$child.Length
@@ -57,10 +61,34 @@ $signature="(?:pub\s+)?fn\s+$id\s*\(\s*(?:$named(?:\s*,\s*$named)*\s*)?\)(?:\s*-
 $body='\{(?>[^{}]+|\{(?<block>)|\}(?<-block>))*(?(block)(?!))\}'
 $timeout=[TimeSpan]::FromSeconds(2)
 $classesPattern=[regex]::new("\bclass\s+$id\s*\{(?>\s+|$named\s*;|(?<method>$signature\s*$body))*\}",'CultureInvariant',$timeout)
+function Get-PlayerLayoutText([byte[]]$Snapshot) {
+    # Only the compiler distinguishes attributes from string/comment text.
+    # Parse the exact bounded snapshot used by the source digest, not the
+    # (possibly changing) project file. Never run project hooks here.
+    . "$PSScriptRoot/wang.ps1"
+    $compiler=Get-Wang
+    $run=New-BeRunCache
+    try {
+        $inputPath=Join-Path $run.FullName 'layout.wang'
+        [IO.File]::WriteAllBytes($inputPath,$Snapshot)
+        $lines=Invoke-BeProcess $compiler @('ast',$inputPath,'--json','--strip-editor') 90 -SlotWaitSeconds 30
+        $doc=[Text.Json.JsonDocument]::Parse([string]($lines -join [char]10))
+        try {
+            $r=$doc.RootElement
+            if ($r.GetProperty('format').GetString() -cne 'wang-ast/1' -or !$r.GetProperty('ok').GetBoolean()) {
+                throw 'Expected a Wang player AST for the gameplay layout'
+            }
+            return $r.GetProperty('source').GetProperty('player_text').GetString()
+        } finally { $doc.Dispose() }
+    } finally { Close-BeRunCache $run }
+}
 function Add-Source([string]$Name,[byte[]]$Bytes,[string]$Directory,[switch]$Dependency) {
     [void]$tree.Append($Name).Append(':').Append((Sha $Bytes)).Append([char]10)
     if ($DigestOnly) { return }
     $text=$utf.GetString($bytes).TrimStart([char]0xfeff)
+    if ($text.Contains('@') -and $text.Contains('Editor')) {
+        $text=(Get-PlayerLayoutText $Bytes).TrimStart([char]0xfeff)
+    }
     # Only simple data classes and ordinary literals. No native handles or tasks
     # that could outlive their originating module. Wang is still type checked.
     $pattern='(?s:\b[rb](?<h>#*)"[\s\S]*?"\k<h>)|//[^\n]*|/\*(?>[^*]+|\*(?!/))*\*/|"(?:[^"\\]|\\.)*"|/\*|"'

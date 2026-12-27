@@ -15,6 +15,15 @@
 - Enabled native Android particles through the shared WBC runtime. An enabled Demo2D APK ran for 120 frames on BlueStacks Air. A separate no-window ABI check verified 48 particle instances and the state hash.
 - iOS Metal source exports carry matching arm64 Wang Embed archives for the device and simulator. The exported project built an arm64 simulator app and an unsigned arm64 device IPA, both targeting iOS 16.0.
 
+## 0.4.5
+
+- Build project tools in Wang with hot reload, annotation-driven Inspector fields, method buttons, conditional controls and project settings. Opening a project does not execute its scripts.
+- Keep per-object edits across schema changes, detect save conflicts, and jump from compiler errors to the independent code window.
+- Add a customizable Inspector preview, play-bar tools and session time scale, searchable project preferences, project icons and guided tours.
+- Edit all three local rotation axes, link scale values, and record Scene, Game or the full editor window.
+- Strip editor-only code and metadata from player output. Shared game sources should use `@Editor.*` or `@EditorOnly`. Existing extension entry points with a manual `main()` continue to work.
+- Read [the extension guide](https://github.com/neko233-com/BlackEngine/blob/v0.4.5/editor/docs/desktop-review.md) for setup and migration.
+
 ## 0.4.4
 
 ### Project Studio, images and playback

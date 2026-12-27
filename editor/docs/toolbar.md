@@ -24,6 +24,28 @@ fn main(){
 2. `left`、`right` 分别放在播放控件组两侧；`top` 放在顶端菜单行；`menu` 只列入工具及全局命令菜单；`hidden` 两处均隐藏。每区按声明顺序放置。空间不足时到 **Tools** 找到完整命令；图片导入始终可从 **Window → Sprite import / 9-slice** 打开。
 3. `Run` 只对应 `Editor/Commands/<id>.wang`，上例对应 `Editor/Commands/Report.wang`。点按钮或菜单项后先核对路径，再选择 **Trust and run once**。执行一次需确认一次。挂起时如果清单改变，需重选。命令输出进入控制台。注册和命令都执行实际 Wang 代码，**不是沙箱**；请先审核工程与依赖。播放中、已有任务或未保存时须先停止或保存。
 
+## 热重载按钮
+
+在[项目扩展](desktop-review.md#项目-wang-扩展与热重载)的 `register` 回调中调用 `ui.Button("slow","Slow","慢放","play-after")`。用户点击时，入口收到 `command` 和 `r.target=="slow"`。在回调里用 `ui.TimeScale("0.5")` 即可让本地播放和预览减速。项目按钮也可以放在 `play-before`、`inspector`、`scene`、`game` 等位置。
+
+动态下拉组用 `ui.Tool("pace","blue","Dropdown","Pace","倍速","play-after")` 注册，子项用 `ui.Button("slow","Slow","慢放","group:pace")`。按钮 ID 需匹配 `[a-z][a-z0-9_]{0,31}`。脚本声明中的 `Callback` 只在已信任会话生效，静态 BEUI1 文件不接受这一动作。
+
+## 播放键与时间缩放
+
+播放、暂停、单帧右侧的滑条控制本次本地播放与模型预览。拖到中点是 1 倍，最左端停在当前帧，最右端是 2 倍。点击数值可输入 `0.35` 等倍率，回车确认，Esc 取消。滚轮每格调 0.05，右键或回转箭头恢复 1 倍。窄窗口优先保留数值框。
+
+`play-before` 紧邻播放键左侧，`play-after` 从倍速控件右侧开始。两区都支持按钮、下拉组与工具菜单溢出。预设使用 `TimeScale:0` 至 `TimeScale:2`，最多两位小数，去掉末尾多余的零。可直接参考 [BEUI1 示例](../examples/inspector-preview/toolbar.beui)，或用项目里的 ToolbarApi 注册。
+
+```wang
+ui.Place("quickcode","blue","window:Code","Scripts","脚本","play-before");
+ui.Dropdown("pace","blue","Speed","倍速","play-after");
+ui.Item("pace","slow","neutral","TimeScale:0.25","Quarter speed","四分之一速");
+ui.Item("pace","reset","green","TimeScale:1","Real time","原速");
+ui.Item("pace","fast","gold","TimeScale:2","Double speed","两倍速");
+```
+
+嵌入式播放由 Windows 玩家接收，独立双开时同时更新两席。联机模式沿用房间的同步时钟。暂停与单步仍可独立操作。倍率只缩放累积时间，固定模拟步长、工程设置中的模拟速度与录制时钟保持原值。macOS 可用检查器模型和动画预览验证倍率。
+
 ## Scene / Game 视图扩展 · View tools
 
 用 `scene` 把工程按钮或菜单放在场景标题栏，用 `game` 放在游戏标题栏。**位置和动作不同**：小写 `game` 指按钮放在哪里，大写 `Game` 指切换到游戏视图。视图未显示或标题栏放不下完整按钮时，去 **工具 / Tools** 或全局搜索找同一条命令。没有声明就不留空位。
@@ -69,11 +91,11 @@ ui.Item("links","assets","neutral","Project","Project assets","项目资源");
 |---|---|
 | id | 唯一，匹配 `[a-z][a-z0-9_]{0,31}` |
 | tint | `green`、`blue`、`gold`、`neutral` |
-| action | `Scene`、`Find`、`Game`、`Devices`、`Project`、`Console`、`Identity`、`node` 紧跟 1–9 位十进制数字、`Run` 或父项专用 `Dropdown`；不接收 Shell 字符串及任意路径 |
+| action | `Scene`、`Find`、`Game`、`Devices`、`Project`、`Console`、`Identity`、`window:Code`、`ProjectSettings`、`Performance`、`TimeScale:<倍率>`、`node` 紧跟 1–9 位十进制数字、`Run` 或父项专用 `Dropdown`；不接收 Shell 字符串及任意路径 |
 | en / zh | 非空，分别最多 40 字符，不含控制字符 |
-| zone | `top`、`left`、`right`、`scene`、`game`、`inspector`、`menu`、`hidden` 或子项专用 `group:<父项 id>` |
+| zone | `top`、`left`、`right`、`play-before`、`play-after`、`scene`、`game`、`inspector`、`menu`、`hidden` 或子项专用 `group:<父项 id>` |
 
-父项必须显式指定 `top`、`left`、`right`、`scene`、`game` 或 `inspector`，先声明父项再声明子项，可以交错声明。父子项共享 128 行和全局唯一 ID 限制。拒绝空组、前向引用、嵌套或重复 ID。旧版本不识别分组，回退前改成普通按钮并重新注册。
+父项必须显式指定 `top`、`left`、`right`、`play-before`、`play-after`、`scene`、`game` 或 `inspector`，先声明父项再声明子项，可以交错声明。父子项共享 128 行和全局唯一 ID 限制。拒绝空组、前向引用、嵌套或重复 ID。旧版本不识别分组，回退前改成普通按钮并重新注册。
 
 非法注册不会覆盖现有清单。损坏的清单保留旧布局但禁用项目按钮，系统菜单仍可用。隐藏只是 UI 选择，不是文件访问控制。
 

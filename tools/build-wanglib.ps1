@@ -84,9 +84,11 @@ function Invoke-ModuleTool([string[]]$Argv) {
     }
     return $json[0]
 }
-function Invoke-ArchiveCompiler([string]$InputDirectory,[string]$Image,[string]$WbcTarget) {
+function Invoke-ArchiveCompiler([string]$InputDirectory,[string]$Image,[string]$WbcTarget,[switch]$Player) {
     if ($BuildTimings) { $compileTimer=[Diagnostics.Stopwatch]::StartNew() }
-    Invoke-BeProcess $wang @('build-lib',$InputDirectory,'-o',$Image,'--target',$WbcTarget) 180 -SlotWaitSeconds 30 | ForEach-Object { Write-Verbose $_ }
+    $arguments=@('build-lib',$InputDirectory,'-o',$Image,'--target',$WbcTarget)
+    if ($Player) { $arguments+='--strip-editor' }
+    Invoke-BeProcess $wang $arguments 180 -SlotWaitSeconds 30 | ForEach-Object { Write-Verbose $_ }
     if ($BuildTimings) { $timings.compile+=$compileTimer.Elapsed.TotalMilliseconds }
     Assert-LocalModuleFile $Image 16MB
     Assert-LocalModuleFile ([IO.Path]::ChangeExtension($Image,'pack.json')) 1MB
@@ -380,7 +382,9 @@ try {
     }
     $graph="$temp/portable.json"
     if ($BuildTimings) { $graphTimer=[Diagnostics.Stopwatch]::StartNew() }
-    $null=& "$PSScriptRoot/package-graph.ps1" -Path $lib -Portable -OutFile $graph -WangExe $wang
+    . "$PSScriptRoot/player-boundary.ps1"
+    $resolved=& "$PSScriptRoot/package-graph.ps1" -Path $lib -Portable -OutFile $graph -WangExe $wang | ConvertFrom-Json -Depth 80 -DateKind String
+    Assert-BePlayerGraph $resolved
     if ($BuildTimings) { $timings.graph=$graphTimer.Elapsed.TotalMilliseconds }
     if ($Action -eq 'Init') {
         $draft="$temp/draft.json"
@@ -394,7 +398,9 @@ try {
         return $report
     }
     $image="$payload/gameplay.wanglib"
-    $hostKey=[Runtime.InteropServices.RuntimeInformation]::RuntimeIdentifier
+    # Never reuse a pre-projection WBC image, even if the CLI binary and
+    # project sources have not changed since its last build.
+    $hostKey=[Runtime.InteropServices.RuntimeInformation]::RuntimeIdentifier+'|--strip-editor'
     $compiler=Get-BeSha256File $wang
     $keyArgs=$inputs+@($graph,$lib,$compiler,$hostKey)
     # One replaceable slot per application, platform and effective level.
@@ -440,10 +446,10 @@ try {
             [IO.File]::Delete($image)
             [IO.File]::Delete("$payload/gameplay.pack.json")
             if ($PlayerEntry -and $Platform -in 'windows','linux','macos') {
-                Invoke-BeProcess $wang @('check',"$lib/src/BeGameModules_$Platform.wang") 120 -SlotWaitSeconds 20 |
+                Invoke-BeProcess $wang @('check',"$lib/src/BeGameModules_$Platform.wang",'--strip-editor') 120 -SlotWaitSeconds 20 |
                     ForEach-Object { Write-Verbose $_ }
             }
-            Invoke-ArchiveCompiler $lib $image $Target
+            Invoke-ArchiveCompiler $lib $image $Target -Player
             $receipt=Invoke-ModuleTool (@('manifest')+$inputs+@($graph,$payload,[string]$identity.build))
             Assert-ModuleSet $payload
             $cache=@{owner='be.wbc-cache/1';slot=$slotName;key=$cacheKey;image=(Get-BeSha256File $image);pack=(Get-BeSha256File "$payload/gameplay.pack.json")}

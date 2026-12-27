@@ -1,0 +1,197 @@
+// Capture only this editor's current back buffer. No desktop, microphone,
+// input log, project executable, or temporary frame sequence is involved.
+import gui;
+import os;
+import "Host.wang" as host;
+import "Local.wang" as lang;
+import "Journal.wang" as journal;
+import "RecordingApple.wang" as apple;
+import "RecordingWindows.wang" as win;
+@Version("1")
+
+pub fn Target(mode:string)->bool{return mode=="Editor" || mode=="Scene" || mode=="Game";}
+pub fn Title(mode:string,zh:bool)->string{
+    if(mode=="Editor"){return lang.Pick(zh,"整个编辑器窗口","Entire editor window");}
+    if(mode=="Scene"){return lang.Pick(zh,"场景视图","Scene view");}
+    if(mode=="Game"){return lang.Pick(zh,"游戏视图","Game view");}
+    return "";
+}
+pub fn Size(w:int64,h:int64)->bool{
+    return w>=16 && h>=16 && w<=4096 && h<=4096 && w*h<=8847360;
+}
+pub fn Inside(x:int64,y:int64,w:int64,h:int64,cw:int64,ch:int64)->bool{
+    return Size(w,h) && x>=0 && y>=0 && x<=cw-w && y<=ch-h;
+}
+fn Two(n:int64)->string{if(n<10){return "0"+ToString(n);}return ToString(n);}
+pub fn Clock(ms:int64)->string{
+    let seconds=Math.Imax(0,ms)/1000;
+    return Two(seconds/60)+":"+Two(seconds%60);
+}
+// A small high-contrast pointer and an amber click ring are burnt into
+// the full-window movie only. Never draw over the user's actual workspace.
+fn Dot(p:ptr,w:int64,h:int64,x:int64,y:int64,color:int64){
+    if(x>=0 && y>=0 && x<w && y<h){Ptr.StoreI32(Ptr.Add(p,((h-1-y)*w+x)*4),color-16777216);}
+}
+pub fn Pointer(p:ptr,w:int64,h:int64,x:int64,y:int64,clickX:int64,clickY:int64,click:bool){
+    if(click && clickX>=0 && clickY>=0 && clickX<w && clickY<h){
+        for j in 0..35{
+            for i in 0..35{
+                let d=(i-17)*(i-17)+(j-17)*(j-17);
+                if(d>=196 && d<=289){Dot(p,w,h,clickX+i-17,clickY+j-17,0xffb840);}
+            }
+        }
+    }
+    if(x<0 || y<0 || x>=w || y>=h){return;}
+    for j in 0..20{
+        for i in 0..15{
+            if(i*5<=j*4 && j+i/2<=19 && (j<=14 || i<=19-j)){
+                var color=0xffffff;
+                if(i==0 || i*5+6>j*4 || j+i/2>=18 || (j>=14 && i>=18-j)){color=0x17212e;}
+                Dot(p,w,h,x+i,y+j,color);
+            }
+        }
+    }
+}
+
+pub class Session {
+    mode:string;file:string;lastFile:string;frames:int64;scope:List<journal.WriteSet>;
+    mac:apple.Writer;windows:win.Writer;data:ptr;read:ptr;error:ptr;
+    width:int64;height:int64;x:int64;y:int64;w:int64;h:int64;
+    start:int64;last:int64;pending:bool;attempt:int64;
+    px:int64;py:int64;clickX:int64;clickY:int64;clickUntil:int64;
+    notice:string;
+
+    pub fn Active()->bool{return self.mode!="";}
+    pub fn Reveal()->bool{
+        if(self.lastFile=="" || !host.Safe(self.lastFile)){return false;}
+        if(host.IsWindows()){return win.Reveal(self.lastFile);}
+        return os.platform()=="macos" && host.PhysicalPath(self.lastFile,"file") && apple.Reveal(self.lastFile);
+    }
+    pub fn Begin(mode:string)->bool{
+        if(self.Active() || !Target(mode)){return false;}
+        self.mode=mode;self.file="";self.frames=0;self.notice="";
+        self.start=0;self.last=0;self.attempt=0;self.pending=true;
+        self.width=0;self.height=0;self.w=0;self.h=0;
+        self.px= -1;self.py= -1;self.clickUntil=0;
+        return true;
+    }
+    pub fn ResetBounds(){self.w=0;self.h=0;}
+    pub fn Mark(target:string,x:int64,y:int64,w:int64,h:int64){
+        if(target!=self.mode){return;}
+        self.x=x;self.y=y;self.w=w;self.h=h;
+    }
+    pub fn Ready(now:int64)->bool{
+        return self.Active() && (self.attempt==0 || now-self.attempt>=34);
+    }
+    pub fn Observe(v:gui.Ui,now:int64)->bool{
+        if(!self.Active()){return false;}
+        if(self.mode=="Editor"){
+            var x=self.px;var y=self.py;
+            if(v.host.hover){x=v.host.hover_x;y=v.host.hover_y;}
+            if(v.key>=512 && v.key<=522){x=v.host.x;y=v.host.y;}
+            if(v.key==513 || v.key==516 || v.key==519){
+                self.clickX=x;self.clickY=y;self.clickUntil=now+330;self.pending=true;
+            }
+            if(self.clickUntil!=0 && self.clickUntil<=now){self.clickUntil=0;self.pending=true;}
+            if(x!=self.px || y!=self.py){self.px=x;self.py=y;self.pending=true;}
+        }
+        return self.Ready(now) && (self.pending || now-self.last>=1000);
+    }
+    fn Open(root:string,now:int64,zh:bool)->string{
+        if(!host.IsWindows() && !apple.Supported()){
+            return lang.Pick(zh,"录制需要 macOS arm64 或 Windows x64","Recording requires macOS arm64 or Windows x64");
+        }
+        self.read=gui.gl_proc("glReadPixels");self.error=gui.gl_proc("glGetError");
+        if(Ptr.IsNull(self.read) || Ptr.IsNull(self.error)){return lang.Pick(zh,"无法读取编辑器画面","Editor readback unavailable");}
+        self.scope.Push(journal.RecordingScope(root));
+        let folder=self.scope.Get(0).folder;let nonce=host.NewRoom();
+        if(folder=="" || nonce==""){return lang.Pick(zh,"无法创建录制目录","Cannot create recordings folder");}
+        var sep="/";if(host.IsWindows()){sep="\\";}
+        self.file=folder+sep+self.mode+"-"+ToString(now)+"-"+nonce.Substr(0,8)+".mp4";
+        if(!host.Absent(self.file)){return lang.Pick(zh,"录制路径不可用","Recording path unavailable");}
+        self.width=self.w;self.height=self.h;self.start=now;
+        self.data=Ptr.Alloc(self.w*self.h*4);
+        if(Ptr.IsNull(self.data)){return lang.Pick(zh,"录制缓冲区不足","Cannot allocate the video buffer");}
+        var ok=false;
+        if(host.IsWindows()){ok=self.windows.Open(self.file,self.w,self.h);}
+        else{ok=self.mac.Open(self.file,self.w,self.h);}
+        if(!ok){return lang.Pick(zh,"无法初始化 H.264 编码器或创建 MP4","Cannot start the H.264 encoder or create the MP4");}
+        return "";
+    }
+    pub fn Stop(now:int64,zh:bool,reason:string){
+        if(!self.Active()){return;}
+        var end:int64=0;
+        if(self.frames>0){end=Math.Imax(now-self.start,self.last-self.start+34);}
+        var ok=false;
+        if(host.IsWindows()){ok=self.windows.Close(end);}
+        else if(os.platform()=="macos"){ok=self.mac.Close(end);}
+        if(!Ptr.IsNull(self.data)){Ptr.Free(self.data);self.data=Ptr.Null();}
+        self.mode="";self.notice=reason;
+        if(ok && self.frames>0 && host.Safe(self.file)){
+            self.lastFile=self.file;
+            if(reason!=""){self.notice+="    ";}
+            self.notice+=lang.Pick(zh,"录制已保存    ","Recording saved    ")+self.file;
+        }else if(self.frames>0 || reason==""){
+            self.notice+=lang.Pick(zh,"  录制未能完成，请检查磁盘空间和编码器","  Recording incomplete. Check disk space and encoder.");
+        }
+        if(self.scope.Len()>0){journal.Release(self.scope.Pop());}
+    }
+    pub fn TakeNotice()->string{
+        let text=self.notice;self.notice="";return text;
+    }
+    // Called after painting the selected content but before swapping buffers.
+    // Do not let a hidden pane silently switch the recording to the full UI.
+    pub fn Capture(v:gui.Ui,root:string,nativePlayer:bool,zh:bool,now:int64){
+        if(!self.Active()){return;}
+        if(nativePlayer && self.mode!="Scene"){
+            self.Stop(now,zh,lang.Pick(zh,"原生玩家子窗口不在编辑器画面内，录制已停止","Native player is a separate surface. Recording stopped."));return;
+        }
+        if(self.mode=="Editor"){self.Mark("Editor",0,0,v.width,v.height);}
+        if(!Inside(self.x,self.y,self.w,self.h,v.width,v.height)){
+            self.Stop(now,zh,lang.Pick(zh,"录制目标不可见或尺寸不支持","Recording target hidden or outside supported size"));return;
+        }
+        // 4:2:0 encoders require even dimensions. Keep the top-left anchored.
+        self.w-=self.w%2;self.h-=self.h%2;
+        if(self.width!=0 && (self.width!=self.w || self.height!=self.h)){
+            self.Stop(now,zh,lang.Pick(zh,"录制区域尺寸已改变，已停止","Recording stopped after resize"));return;
+        }
+        if(!self.Ready(now)){self.pending=true;return;}
+        if(self.width==0){
+            let error=self.Open(root,now,zh);
+            if(error!=""){self.Stop(now,zh,error);return;}
+        }
+        self.attempt=now;
+        gui.clip(v,0,0,0,0);
+        Ptr.CallVoid(self.read,self.x,v.height-self.y-self.h,self.w,self.h,32993,5121,self.data);
+        if(Ptr.CallI32(self.error)!=0){
+            self.Stop(now,zh,lang.Pick(zh,"画面读取失败","Video readback failed"));return;
+        }
+        if(self.mode=="Editor"){Pointer(self.data,self.w,self.h,self.px,self.py,self.clickX,self.clickY,now<self.clickUntil);}
+        var result:int64=0;
+        var ms=now-self.start;if(self.frames==0){ms=0;}
+        if(host.IsWindows()){result=self.windows.Frame(self.data,self.w,self.h,ms);}
+        else{result=self.mac.Frame(self.data,self.w,self.h,ms);}
+        if(result==1){
+            if(self.frames==0){self.start=now;}
+            self.last=now;self.frames+=1;self.pending=false;return;
+        }
+        if(result==0 && now-Math.Imax(self.start,self.last)<3000){self.pending=true;return;}
+        self.Stop(now,zh,lang.Pick(zh,"视频编码失败","Video encoding failed"));
+    }
+    pub fn Badge(v:gui.Ui,zh:bool,now:int64){
+        if(!self.Active() || v.width<196){return;}
+        gui.origin(v,0,0);
+        if(self.mode=="Editor"){gui.hover_samples(v,true);}
+        let x=v.width-196;
+        let base:int64=0x802f39;
+        gui.box(v,x,0,196,24,base);gui.box(v,x+10,7,10,10,0xffebea);
+        var clock="00:00";if(self.frames>0){clock=Clock(now-self.start);}
+        gui.label(v,x+26,0,168,self.mode+"   "+clock+lang.Pick(zh,"  停止","  Stop"),0xffffff,base);
+        gui.hit(v,"RecordingStop",x,0,196,24);
+    }
+}
+pub fn New()->Session{
+    return new Session{mode:"",file:"",lastFile:"",frames:0,scope:List.New(),mac:apple.New(),windows:win.New(),
+        data:Ptr.Null(),read:Ptr.Null(),error:Ptr.Null(),width:0,height:0,x:0,y:0,w:0,h:0,start:0,last:0,pending:false,
+        attempt:0,px:-1,py:-1,clickX:0,clickY:0,clickUntil:0,notice:""};
+}

@@ -1,0 +1,462 @@
+// One native host, three coordinated views. Only visible source rows are
+// painted. Pointer hit tests and the caret share the same glyph advances.
+import gui;
+import "CodeMetrics.wang" as metrics;
+import "Local.wang" as lang;
+import "Pointer.wang" as mouse;
+import "CodeBuffer.wang" as code;
+import "CodeSession.wang" as session;
+import "ScriptIde.wang" as ide;
+@Version("1")
+
+let PAPER:int64=0x191d24;
+let PANEL:int64=0x20252e;
+let BAR:int64=0x272d38;
+let RULE:int64=0x353d49;
+let TEXT:int64=0xdce3ed;
+let DIM:int64=0x98a8bc;
+let BLUE:int64=0x82bdff;
+let ACTIVE:int64=0x304865;
+let GREEN:int64=0x87dabe;
+let TOP:int64=88;
+let CELL:int64=10;
+let ROW:int64=25;
+
+fn Side(w:int64,docs:bool)->int64{
+    if(w<740 || (docs && w<1024)){return 0;}
+    return Math.Imin(306,Math.Imax(220,w/6));
+}
+fn Right(w:int64,docs:bool)->int64{
+    if(!docs){return w;}
+    return w-Math.Imin(424,Math.Imax(328,w/4));
+}
+fn Rows(h:int64)->int64{return Math.Imax(1,(h-TOP-32)/ROW);}
+fn Clamp(value:int64,limit:int64)->int64{return Math.Imax(0,Math.Imin(value,limit));}
+fn Button(v:gui.Ui,id:string,x:int64,y:int64,w:int64,label:string,on:bool){
+    var bg=BAR;var fg=TEXT;
+    if(on){bg=ACTIVE;fg=0xe6f3ff;}
+    if(v.host.hover && v.host.hover_x>=x && v.host.hover_x<x+w && v.host.hover_y>=y && v.host.hover_y<y+30){bg=0x3c5068;}
+    gui.box(v,x,y,w,30,bg);gui.label(v,x+6,y+3,w-10,label,fg,bg);gui.hit(v,id,x,y,w,30);
+}
+fn Units(c:string)->int64{
+    if(c=="\t"){return 4;}
+    if(c.AsBytes().Len()>1){return 2;}
+    return 1;
+}
+fn Column(widths:metrics.Widths,line:string,at:int64)->int64{
+    var units:int64=0;var i:int32=0;
+    while(i<at){units+=widths.Advance(line.Substr(i,1));i+=1;}
+    return (units+32)/64;
+}
+fn Point(widths:metrics.Widths,b:code.Buffer,x:int64,y:int64,rows:int64)->int64{
+    let row=Clamp(b.top+Clamp(y/ROW,rows-1),b.lines.Len()-1) as int32;
+    let line=b.lines.Get(row);var i:int32=0;var pos= -b.left*64;
+    while(i<line.Len()){
+        let width=widths.Advance(line.Substr(i,1));
+        if(x*64<pos+width/2){break;}
+        pos+=width;i+=1;
+    }
+    return b.starts.Get(row)+i;
+}
+fn Color(word:string,call:bool)->int64{
+    if(("|pub|fn|let|var|import|as|class|nameof|typeof|new|return|if|else|for|in|while|continue|break|true|false|self|interface|implements|").Contains("|"+word+"|")){return 0xe9a777;}
+    if(("|int32|int64|float64|bool|string|ptr|bytes|json|List|Map|Rc|").Contains("|"+word+"|")){return GREEN;}
+    if("0123456789".Contains(word.Substr(0,1))){return 0xb7a1ef;}
+    if(call){return BLUE;}
+    return TEXT;
+}
+fn Run(v:gui.Ui,line:string,first:int32,last:int32,x:int64,y:int64,w:int64,pad:int64,ink:int64,fill:int64){
+    if(w<=0 || first>=last){return;}
+    if(fill==0x345883){gui.box(v,x,y,w,ROW,fill);}
+    let text=line.Substr(first,last-first).Replace("\t","    ");
+    if(text.Trim()==""){return;}
+    gui.clip(v,x,y,w,24);
+    gui.label(v,x-pad,y,w+20,text,ink,fill);
+    gui.clip(v,0,0,0,0);
+}
+fn SourceLine(v:gui.Ui,widths:metrics.Widths,b:code.Buffer,row:int32,x:int64,y:int64,right:int64,current:bool){
+    let line=b.lines.Get(row);let offset=b.starts.Get(row);
+    var bg=PAPER;if(current){bg=0x222b38;gui.box(v,x,y,right-x,ROW,bg);}
+    var number:int64=0x75869a;if(current){number=BLUE;}
+    let n=ToString(row+1);gui.label(v,x+50-10*n.Len(),y,60,n,number,bg);
+    let left=x+68;var pos=left-b.left;var units:int64=32;
+    var runX=pos;var first:int32=0;var fg=TEXT;var fill=bg;
+    var i:int32=0;var end:int32=0;var ink=TEXT;
+    var stringLiteral=false;var escape=false;var comment=false;
+    let low=Math.Imin(b.caret,b.anchor);let high=Math.Imax(b.caret,b.anchor);
+    var caretX:int64= -1;
+    while(i<line.Len() && pos<right-5){
+        let c=line.Substr(i,1);
+        if(comment){ink=0x81968a;}
+        else if(stringLiteral){
+            if(!escape && c=="\""){stringLiteral=false;}
+            escape=!escape && c=="\\";
+        }else if(i>=end){
+            ink=TEXT;
+            if(c=="/" && i+1<line.Len() && line.Substr(i+1,1)=="/"){comment=true;ink=0x81968a;}
+            else if(c=="\""){stringLiteral=true;ink=0xa6cf88;}
+            else if(code.Identifier(c)){
+                end=i+1;
+                while(end<line.Len() && end-i<128 && code.Identifier(line.Substr(end,1))){end+=1;}
+                ink=Color(line.Substr(i,end-i),end<line.Len() && line.Substr(end,1)=="(");
+                if(i>0 && line.Substr(i-1,1)=="@"){ink=0xe6c76d;}
+            }
+        }
+        units+=widths.Advance(c);
+        let next=left-b.left+units/64;
+        if(next>right-4){break;}
+        if(pos>=left){
+            var color=bg;
+            if(offset+i>=low && offset+i<high){color=0x345883;}
+            if(fg!=ink || fill!=color || i-first>=48){
+                Run(v,line,first,i,runX,y,pos-runX,widths.padding,fg,fill);
+                first=i;runX=pos;fg=ink;fill=color;
+            }
+            if(offset+i==b.caret){caretX=pos;}
+        }else{first=i+1;runX=next;}
+        pos=next;i+=1;
+    }
+    Run(v,line,first,i,runX,y,pos-runX,widths.padding,fg,fill);
+    if(current && b.caret==offset+line.Len() && i==line.Len()){caretX=pos;}
+    if(caretX>=left && caretX<right-3){gui.box(v,caretX,y+2,2,21,0x94caff);}
+}
+fn Scroll(v:gui.Ui,x:int64,y:int64,h:int64,first:int64,count:int64,page:int64){
+    if(count<=page || page<=0){return;}
+    let size=Math.Imax(12,h*page/count);
+    gui.box(v,x,y+(h-size)*first/(count-page),4,size,0x56657a);
+}
+fn Editor(s:session.Session,v:gui.Ui,x:int64,right:int64){
+    gui.box(v,x,TOP-4,right-x,v.height-TOP-26,PAPER);
+    if(s.active<0){
+        gui.label(v,x+24,TOP+23,right-x-48,lang.Pick(s.zh,"打开 Wang 脚本","Open a Wang script")+"    Ctrl+Shift+N",BLUE,PAPER);return;
+    }
+    let b=s.tabs.Get(s.active);let row=b.Row(b.caret);let rows=Rows(v.height);
+    var top=b.top;var left=b.left;
+    if(s.reveal){
+        if(row<top){top=row;}
+        if(row>=top+rows){top=row-rows+1;}
+        let col=Column(s.widths,b.lines.Get(row),b.caret-b.starts.Get(row));
+        let room=Math.Imax(20,right-x-92);
+        if(col<left){left=Math.Imax(0,col-40);}
+        if(col>=left+room){left=col-room+1;}
+        s.Reveal(false);
+    }
+    b.View(Clamp(top,b.lines.Len()-rows),left);
+    for i in 0..rows{
+        if(b.top+i>=b.lines.Len()){break;}
+        SourceLine(v,s.widths,b,(b.top+i) as int32,x,TOP+i*ROW,right,b.top+i==row);
+    }
+    gui.box(v,x+59,TOP-4,1,v.height-TOP-26,0x2c3340);
+    gui.hit(v,"body",x,TOP-4,right-x,v.height-TOP-26);
+    Scroll(v,right-5,TOP,v.height-TOP-31,b.top,b.lines.Len(),rows);
+}
+fn Sidebar(s:session.Session,v:gui.Ui,w:int64){
+    if(w==0){return;}
+    let split=46+(v.height-76)/2;
+    gui.box(v,0,46,w,v.height-76,PANEL);gui.box(v,w-1,46,1,v.height-76,RULE);
+    gui.label(v,12,53,w-72,lang.Pick(s.zh,"项目脚本","Scripts")+"    "+ToString(s.paths.Len()),TEXT,PANEL);
+    Button(v,"refresh",w-93,49,83,lang.Pick(s.zh,"刷新","Refresh"),false);
+    let slots=(split-88)/27;var count:int64=0;
+    gui.hit(v,"scripts",0,46,w,split-46);
+    for j in 0..s.paths.Len(){
+        let path=s.paths.Get(j as int32);
+        if(!s.PathMatches(path)){continue;}
+        let i=count-s.fileTop;count+=1;
+        if(i<0 || i>=slots){continue;}
+        let y=85+27*i;var bg=PANEL;var fg=TEXT;
+        if(s.active>=0 && s.tabs.Get(s.active).path==path){bg=ACTIVE;fg=0xffffff;gui.box(v,6,y,w-14,27,bg);}
+        gui.label(v,12,y+1,26,"W",GREEN,bg);
+        gui.label(v,38,y+1,w-49,path,fg,bg);gui.hit(v,"file:"+ToString(j),6,y,w-14,27);
+    }
+    Scroll(v,w-6,85,split-88,s.fileTop,count,slots);
+    gui.box(v,10,split,w-21,1,RULE);
+    gui.label(v,12,split+7,w-24,lang.Pick(s.zh,"结构","Structure"),DIM,PANEL);
+    if(s.active<0){return;}
+    let b=s.tabs.Get(s.active);let page=(v.height-split-70)/26;
+    s.Scroll("outline",0,page);
+    for i in 0..page{
+        let at=s.outlineTop+i;
+        if(at>=b.symbols.Len()){break;}
+        let symbol=b.symbols.Get(at as int32);let j=symbol.row;
+        let y=split+36+i*26;
+        var kind="fn";var ink=BLUE;
+        if(symbol.kind!="fn"){kind="C";ink=GREEN;}
+        gui.label(v,12,y,25,kind,ink,PANEL);
+        gui.label(v,38,y,w-90,symbol.name,TEXT,PANEL);gui.label(v,w-54,y,47,ToString(j+1),DIM,PANEL);
+        gui.hit(v,"jump:"+ToString(j+1),6,y,w-14,26);
+    }
+    Scroll(v,w-6,split+36,v.height-split-70,s.outlineTop,b.symbols.Len(),page);
+}
+fn Tabs(s:session.Session,v:gui.Ui,x:int64,right:int64){
+    gui.box(v,x,46,right-x,38,PANEL);
+    if(s.mode!="" && s.mode!="complete"){
+        var label=lang.Pick(s.zh,"查找","Find");
+        if(s.mode=="replace"){label=lang.Pick(s.zh,"替换","Replace");}
+        if(s.mode=="with"){label=lang.Pick(s.zh,"替换为","With");}
+        if(s.mode=="goto"){label=lang.Pick(s.zh,"行号","Line");}
+        if(s.mode=="files"){label=lang.Pick(s.zh,"脚本","File");}
+        if(s.mode=="docs"){label=lang.Pick(s.zh,"文档","Docs");}
+        gui.label(v,x+8,53,78,label,BLUE,PANEL);
+        let width=right-x-152;
+        gui.box(v,x+86,50,width,30,PAPER);gui.box(v,x+86,79,width,1,BLUE);
+        let q=s.query;var display=q.value.Substr(0,q.caret as int32)+"|"+q.value.Substr(q.caret as int32,q.value.Len()-(q.caret as int32));
+        if(q.anchor!=q.caret){display="["+q.value+"]";}
+        gui.label(v,x+91,53,width-10,display,TEXT,PAPER);
+        Button(v,"enter",right-61,50,56,"OK",true);return;
+    }
+    let slots=Math.Imax(1,(right-x-68)/175) as int32;
+    s.TabStart(slots);
+    let w=Math.Imin(200,(right-x-66)/slots);
+    var i=s.tabStart;
+    while(i<s.tabs.Len() && i<s.tabStart+slots){
+        let b=s.tabs.Get(i);let at=x+(i-s.tabStart)*w;
+        let parts=b.path.Split("/");var title=parts.Get(parts.Len()-1);var bg=PANEL;var fg=DIM;
+        if(i==s.active){bg=PAPER;fg=TEXT;gui.box(v,at,46,w-1,38,bg);gui.box(v,at,46,w-1,2,BLUE);}
+        if(b.Dirty()){title="•  "+title;fg=0xffcb85;}
+        gui.label(v,at+10,53,w-43,title,fg,bg);gui.hit(v,"tab:"+ToString(i),at,46,w-1,38);
+        if(i==s.active){gui.label(v,at+w-27,53,24,"×",DIM,bg);gui.hit(v,"close",at+w-32,49,30,32);}
+        i+=1;
+    }
+    if(s.tabs.Len()>slots){
+        Button(v,"previousTab",right-64,50,29,"<",false);Button(v,"nextTab",right-32,50,29,">",false);
+    }
+}
+fn Completion(s:session.Session,v:gui.Ui,x:int64,right:int64){
+    let b=s.tabs.Get(s.active);let row=b.Row(b.caret);
+    let col=Column(s.widths,b.lines.Get(row),b.caret-b.starts.Get(row));
+    let w=Math.Imin(right-x-10,265);
+    let left=Math.Imax(x+5,Math.Imin(x+68+col-b.left,right-w-5));
+    let h=27*s.choices.Len()+8;
+    var y=TOP+(row-b.top+1)*ROW;
+    if(y+h>v.height-30){y=Math.Imax(TOP,y-ROW-h);}
+    gui.box(v,left-1,y-1,w+2,h+2,0x526077);gui.box(v,left,y,w,h,PANEL);
+    for i in 0..s.choices.Len(){
+        let top=y+4+27*i;var bg=PANEL;
+        if(i==s.choice){bg=ACTIVE;gui.box(v,left+4,top,w-8,27,bg);}
+        gui.label(v,left+10,top+1,w-18,s.choices.Get(i as int32),TEXT,bg);
+        gui.hit(v,"complete:"+ToString(i),left+4,top,w-8,27);
+    }
+}
+// Wrap prose separately from examples. English wraps on words, Chinese
+// can break between characters. Height is limited by the current viewport.
+fn Paragraph(v:gui.Ui,x:int64,y:int64,w:int64,body:string)->int64{
+    var first:int32=0;var last:int32=0;var top=y;
+    while(first<body.Len()){
+        var space:int32= -1;var width:int64=0;last=first;
+        while(last<body.Len() && width<w-23){
+            let c=body.Substr(last,1);
+            if(c==" "){space=last;}
+            width+=Units(c)*8;last+=1;
+        }
+        if(last<body.Len() && space>first+(last-first)/2){last=space+1;}
+        gui.label(v,x,top,w,body.Substr(first,last-first).Trim(),TEXT,PANEL);
+        first=last;top+=24;
+    }
+    return top;
+}
+fn TopicRows(h:int64)->int64{return Math.Imax(2,Clamp((h-480)/27,9));}
+fn Docs(s:session.Session,v:gui.Ui,x:int64){
+    if(!s.docs){return;}
+    let w=v.width-x;
+    gui.box(v,x,46,w,v.height-76,PANEL);gui.box(v,x,46,1,v.height-76,RULE);
+    Button(v,"Wang",x+12,53,85,"Wang",s.section=="Wang");
+    Button(v,"BlackEngine",x+101,53,126,"BlackEngine",s.section=="BlackEngine");
+    Button(v,"docs",x+231,53,w-243,lang.Pick(s.zh,"搜索","Search"),s.mode=="docs");
+    let page=TopicRows(v.height);
+    s.Scroll("docs",0,page);
+    var count:int64=0;
+    for j in 0..s.guide.pages.Len(){
+        if(!s.Matches(j as int32)){continue;}
+        let index=count-s.docTop;count+=1;
+        if(index<0 || index>=page){continue;}
+        let y=94+index*27;let p=s.guide.pages.Get(j as int32);
+        var bg=PANEL;var fg=TEXT;
+        if(s.topic==j){bg=ACTIVE;fg=0xf3f6fb;gui.box(v,x+10,y,w-20,27,bg);}
+        gui.label(v,x+17,y+1,w-145,p.title,fg,bg);
+        gui.label(v,x+w-131,y+1,117,p.keywords.Split(" ").Get(0),DIM,bg);
+        gui.hit(v,"topic:"+ToString(j),x+10,y,w-20,27);
+    }
+    if(count==0){gui.label(v,x+16,100,w-28,lang.Pick(s.zh,"没有匹配的文档","No topics found"),DIM,PANEL);}
+    Scroll(v,v.width-7,94,page*27,s.docTop,count,page);
+    let divider=103+page*27;
+    let room=v.height-31-divider;
+    gui.box(v,x+14,divider,w-28,1,RULE);
+    gui.clip(v,x+1,divider+1,w-2,room);
+    let y=divider-s.detail;
+    let p=s.guide.pages.Get(s.topic);
+    gui.label(v,x+16,y+13,w-30,p.title,BLUE,PANEL);
+    gui.label(v,x+16,y+39,w-30,p.source,DIM,PANEL);
+    let top=Paragraph(v,x+16,y+75,w-32,p.info)+13;
+    let sample=p.example.Split("\n");
+    let h=20+sample.Len()*24;
+    gui.box(v,x+14,top,w-28,h,PAPER);gui.box(v,x+14,top,2,h,0x4780b6);
+    for i in 0..sample.Len(){
+        gui.label(v,x+25,top+10+i*24,w-46,sample.Get(i as int32),GREEN,PAPER);
+    }
+    gui.label(v,x+16,top+h+16,w-32,lang.Pick(s.zh,"快速文档","Quick documentation")+"    Ctrl+Q  /  F1",DIM,PANEL);
+    gui.label(v,x+16,top+h+42,w-32,lang.Pick(s.zh,"跳到声明","Go to declaration")+"    Ctrl+B",DIM,PANEL);
+    gui.clip(v,0,0,0,0);
+    let content=top+h+78-y;
+    s.DetailLimit(content-room);
+    Scroll(v,v.width-7,divider+1,room,s.detail,content,room);
+}
+fn Header(s:session.Session,v:gui.Ui){
+    let w=v.width;let zh=s.zh;
+    gui.box(v,0,0,w,46,BAR);
+    gui.label(v,10,11,83,"</>  code",BLUE,BAR);
+    var start=w-584;
+    if(w>=925){start-=113;Button(v,"external",start,8,110,lang.Pick(zh,"外部打开","External"),false);}
+    if(w>=815){Button(v,"reload",w-584,8,90,lang.Pick(zh,"重新载入","Reload"),false);}
+    if(s.active>=0 && start>150){gui.label(v,98,11,start-110,s.tabs.Get(s.active).path,DIM,BAR);}
+    Button(v,"files",w-493,8,83,lang.Pick(zh,"脚本","Files"),s.mode=="files");
+    Button(v,"find",w-408,8,85,lang.Pick(zh,"查找","Find"),s.mode=="find");
+    Button(v,"goto",w-321,8,82,lang.Pick(zh,"跳行","Go to"),s.mode=="goto");
+    Button(v,"toggle",w-237,8,91,lang.Pick(zh,"文档","Docs"),s.docs);
+    Button(v,"save",w-140,8,89,lang.Pick(zh,"保存","Save"),true);
+    Button(v,"exit",w-43,8,36,"×",false);
+}
+fn Prompt(s:session.Session,v:gui.Ui){
+    let zh=s.zh;let w=Math.Imin(624,v.width-40);let x=(v.width-w)/2;let y=(v.height-186)/2;
+    var title=lang.Pick(zh,"放弃此标签页的未保存修改？","Discard unsaved edits in this tab?");
+    var action=lang.Pick(zh,"放弃并关闭","Discard and close");
+    var detail=s.tabs.Get(s.active).path;
+    if(s.prompt=="trust"){
+        title=lang.Pick(zh,"允许 code 在本次窗口中保存此项目的脚本？","Trust this project for script saves in this window?");
+        detail=s.root;
+        action=lang.Pick(zh,"信任并保存","Trust and save");
+    }else if(s.prompt=="reload"){action=lang.Pick(zh,"放弃并重新载入","Discard and reload");}
+    gui.box(v,x-2,y-2,w+4,190,0x577190);gui.box(v,x,y,w,186,BAR);
+    gui.hit(v,"modal",0,0,v.width,v.height);
+    gui.label(v,x+20,y+18,w-40,title,TEXT,BAR);
+    gui.label(v,x+20,y+52,w-40,detail,BLUE,BAR);
+    if(s.prompt=="trust"){gui.label(v,x+20,y+83,w-40,lang.Pick(zh,"此授权仅用于写入脚本。已启动的热更可能会执行修改。","An active hot reload session may execute saved edits."),0xeabb83,BAR);}
+    Button(v,"escape",x+w-319,y+134,122,lang.Pick(zh,"取消","Cancel")+"    Esc",false);
+    Button(v,"accept",x+w-189,y+134,171,action,true);
+}
+pub fn Draw(s:session.Session,v:gui.Ui){
+    gui.guard(v,s.Dirty());gui.begin(v);gui.hover_samples(v,true);
+    gui.box(v,0,0,v.width,v.height,PAPER);
+    if(v.width<590 || v.height<390){
+        gui.label(v,12,10,v.width-24,lang.Pick(s.zh,"请放大 code 窗口","Enlarge the code window"),TEXT,PAPER);gui.present(v);return;
+    }
+    let x=Side(v.width,s.docs);let right=Right(v.width,s.docs);
+    s.widths.Measure(v);
+    Header(s,v);Sidebar(s,v,x);Tabs(s,v,x,right);Editor(s,v,x,right);Docs(s,v,right);
+    if(s.mode=="complete"){Completion(s,v,x,right);}
+    let y=v.height-30;gui.box(v,0,y,v.width,30,BAR);
+    var status=s.notice;var tint=0xf5bf84;
+    if(status==""){
+        status="Ctrl+D  "+lang.Pick(s.zh,"复制行","Duplicate")+"      Ctrl+Y  "+lang.Pick(s.zh,"删除行","Delete line")+
+            "      Ctrl+/  "+lang.Pick(s.zh,"注释","Comment")+"      Ctrl+Shift+Z  "+lang.Pick(s.zh,"重做","Redo");
+        if(s.mode!=""){status=lang.Pick(s.zh,"Enter 确认    Esc 取消","Enter to confirm     Esc to cancel");}
+        else if(v.width>=1100){status+="      Ctrl+Space  "+lang.Pick(s.zh,"补全","Complete")+"      Ctrl+R  "+lang.Pick(s.zh,"替换","Replace");}
+        tint=0x98a8bc;
+    }
+    gui.label(v,10,y+3,v.width-258,status,tint,BAR);
+    if(s.active>=0){
+        let b=s.tabs.Get(s.active);let row=b.Row(b.caret);var eol="LF";if(b.ending=="\r\n"){eol="CRLF";}
+        let pos=ToString(row+1)+":"+ToString(b.caret-b.starts.Get(row)+1);
+        var syntax="Wang";if(b.path.EndsWith(".beui")){syntax="BEUI";}
+        gui.label(v,v.width-236,y+3,232,pos+"       "+eol+"      UTF-8      "+syntax,BLUE,BAR);
+    }
+    if(s.prompt!=""){Prompt(s,v);}
+    gui.present(v);
+}
+
+fn Clipboard(s:session.Session,action:string){
+    if(action=="paste"){
+        let text=gui.paste();
+        if(text!=""){s.Command("",text,false,1);}
+        return;
+    }
+    if(s.mode!="" || s.active<0){return;}
+    let b=s.tabs.Get(s.active);
+    var selected=b.Selection();
+    let line=selected=="";
+    if(line){selected=b.lines.Get(b.Row(b.caret))+"\n";}
+    if(!gui.copy(selected)){s.Message(lang.Pick(s.zh,"剪贴板不可用","Clipboard unavailable"));return;}
+    if(action=="cut"){
+        if(line){b.Edit("deleteLine",false,1);}else{b.Insert("");}
+        s.Reveal(true);
+    }
+}
+fn Click(s:session.Session,v:gui.Ui,x:int64,shift:bool){
+    let id=v.target;
+    if(s.prompt!=""){s.Confirm(id);return;}
+    if(id.StartsWith("complete:")){s.Accept(ParseI32(id.Substr(9,id.Len()-9)));return;}
+    if(id=="body" && s.active>=0){
+        let b=s.tabs.Get(s.active);
+        let pos=Point(s.widths,b,v.host.x-x-68,v.host.y-TOP,Rows(v.height));
+        b.Move(pos,shift);s.Activate(s.active);
+        if(v.ctrl){s.Command("definition","",false,1);return;}
+        s.SetDragging(true);mouse.Capture(v);gui.drag_samples(v,true);return;
+    }
+    if(id=="external" && s.active>=0){
+        let b=s.tabs.Get(s.active);
+        if(b.Dirty()){s.Message(lang.Pick(s.zh,"请先保存脚本","Save this script first"));return;}
+        s.Message(ide.Open(s.root,b.path,v.host.hwnd,s.zh));return;
+    }
+    if(id=="toggle"){s.ShowDocs(!s.docs);return;}
+    if(id=="refresh"){s.Refresh();return;}
+    if(id=="Wang" || id=="BlackEngine"){
+        for i in 0..s.guide.pages.Len(){
+            if(s.guide.pages.Get(i as int32).section==id){s.Topic(i as int32);return;}
+        }
+    }
+    if(id.StartsWith("topic:")){s.Topic(ParseI32(id.Substr(6,id.Len()-6)));return;}
+    if(id.StartsWith("tab:")){s.Activate(ParseI32(id.Substr(4,id.Len()-4)));return;}
+    if(id.StartsWith("file:")){
+        let at=ParseI32(id.Substr(5,id.Len()-5));
+        if(at>=0 && at<s.paths.Len()){s.Open(s.paths.Get(at));}
+        return;
+    }
+    if(id.StartsWith("jump:") && s.active>=0){
+        s.tabs.Get(s.active).Go(ParseI64(id.Substr(5,id.Len()-5)));
+        s.Activate(s.active);return;
+    }
+    if(id!=""){s.Command(id,"",false,Rows(v.height));}
+}
+// Return true only for an accepted close. A prompt always consumes the
+// whole event, including clicks that would otherwise switch documents.
+pub fn Input(s:session.Session,v:gui.Ui)->bool{
+    let x=Side(v.width,s.docs);let right=Right(v.width,s.docs);let rows=Rows(v.height);
+    if(s.dragging){
+        if(s.active>=0 && (v.key==512 || v.key==514)){
+            let b=s.tabs.Get(s.active);
+            b.Move(Point(s.widths,b,v.host.x-x-68,v.host.y-TOP,rows),true);
+        }
+        if(v.key==514 || v.key==27 || !mouse.Owns(v)){
+            s.SetDragging(false);mouse.Release(v);gui.drag_samples(v,false);
+        }
+        return false;
+    }
+    if(v.key==513){
+        if(v.target=="exit" && s.prompt==""){return s.RequestClose();}
+        Click(s,v,x,mouse.Pressed(v,16));return false;
+    }
+    if(v.wheel!=0 && s.prompt==""){
+        let delta= -v.wheel*3;
+        let split=46+(v.height-76)/2;
+        if(v.host.x>=right){
+            let page=TopicRows(v.height);
+            if(v.host.y>=103+page*27){s.Scroll("detail",delta,page);}
+            else{s.Scroll("docs",delta,page);}
+        }
+        else if(v.host.x<x && v.host.y<split){s.Scroll("files",delta,(split-88)/27);}
+        else if(v.host.x<x){s.Scroll("outline",delta,(v.height-split-70)/26);}
+        else if(s.active>=0){
+            let b=s.tabs.Get(s.active);
+            if(mouse.Pressed(v,16)){b.View(b.top,Clamp(b.left+delta*CELL,262144*CELL*4));}
+            else{b.View(Clamp(b.top+delta,b.lines.Len()-rows),b.left);}
+        }
+        return false;
+    }
+    if(v.key>=512){return false;}
+    let shift=mouse.Pressed(v,16);
+    let action=session.Action(v.key,v.ctrl,shift);
+    if(s.prompt!=""){s.Confirm(action);return false;}
+    if(action=="cut" || action=="copy" || action=="paste"){Clipboard(s,action);return false;}
+    if(action!=""){s.Command(action,"",shift,rows);}
+    else if((!v.ctrl || v.key==258) && v.text!="" && (v.key<112 || v.key>135)){s.Command("",v.text,shift,rows);}
+    return false;
+}

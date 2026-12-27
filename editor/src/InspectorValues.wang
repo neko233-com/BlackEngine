@@ -1,0 +1,131 @@
+// Editor-only data. Persist by source scene + stable object ID and named
+// field, never by row, selection index or serialized memory layout.
+import "PanelStorage.wang" as storage;
+import "SettingsCatalog.wang" as schema;
+import "Source.wang" as src;
+@Version("1")
+
+pub class Document {
+    valid:bool;keys:List<string>;records:List<string>;index:Map<string,int32>;
+    pub fn Read(key:string)->string{
+        if(!self.index.Has(key)){return "";}
+        return self.records.Get(self.index.Get(key));
+    }
+    pub fn Replace(key:string,value:string)->string{
+        if(!self.valid || key=="" || !schema.Clean(key,1024) || !schema.Decode(value).valid){return "";}
+        let rows:List<string> = List.New();
+        for i in 0..self.keys.Len(){
+            let at=i as int32;
+            if(self.keys.Get(at)!=key){rows.Push(src.Quote(self.keys.Get(at))+":"+self.records.Get(at));}
+        }
+        if(value!="" && value.Trim()!=schema.Decode("").Encode().Trim()){
+            rows.Push(src.Quote(key)+":"+value.Trim());
+        }
+        let text="\{\"format\":\"be.editor-inspector/1\",\"objects\":\{"+rows.Join(",")+"\}\}\n";
+        if(text.AsBytes().Len()>1048576){return "";}
+        return text;
+    }
+}
+fn Empty(valid:bool)->Document{return new Document{valid:valid,keys:List.New(),records:List.New(),index:Map.New()};}
+pub fn Decode(text:string)->Document{
+    if(text==""){return Empty(true);}
+    if(text.AsBytes().Len()>1048576 || !src.Valid(text)){return Empty(false);}
+    let root=src.Fields(text);let data=src.Field(root,"objects");
+    if(root.names.Len()!=2 || src.Field(root,"format")!="\"be.editor-inspector/1\"" || !data.StartsWith("\{")){return Empty(false);}
+    let doc=Empty(true);let objects=src.Fields(data);
+    for i in 0..objects.names.Len(){
+        let at=i as int32;let token=objects.names.Get(at);let key=src.StringValue(token);
+        let value=objects.values.Get(at);
+        if(key=="" || !schema.Clean(key,1024) || token!=src.Quote(key) || doc.index.Has(key) ||
+           !value.StartsWith("\{") || !schema.Decode(value).valid){return Empty(false);}
+        doc.index.Set(key,at);doc.keys.Push(key);doc.records.Push(value);
+    }
+    return doc;
+}
+
+pub class Store {
+    root:string;key:string;source:string;data:Document;values:schema.Values;
+    conflict:bool;serial:int64;history:List<string>;at:int32;
+    pub fn Clear(){
+        self.root="";self.key="";self.source="";self.data=Empty(true);
+        self.values=schema.Decode("");self.history.Clear();self.at=0;self.conflict=false;
+    }
+    fn Current(){
+        self.values=schema.Decode(self.data.Read(self.key));self.history.Clear();
+        self.history.Push(self.values.Encode());self.at=0;
+    }
+    pub fn Refresh()->bool{
+        if(self.root==""){return false;}
+        let before=storage.ObjectValues(self.root,false,"","");
+        if(!before.ok){let changed=!self.conflict;self.conflict=true;return changed;}
+        if(self.source==before.text && !self.conflict){return false;}
+        let doc=Decode(before.text);
+        if(!doc.valid){let changed=!self.conflict;self.conflict=true;return changed;}
+        self.conflict=false;self.data=doc;self.source=before.text;self.Current();self.serial+=1;return true;
+    }
+    pub fn Select(root:string,scene:string,id:string){
+        if(root=="" || scene=="" || !src.NodeId(id)){self.Clear();return;}
+        let target=scene+"#"+id;
+        if(self.root==root && self.key==target){return;}
+        if(self.root!=root){self.Clear();self.root=root;self.Refresh();}
+        self.key=target;self.Current();
+    }
+    fn Publish(value:string)->bool{
+        if(self.conflict || self.root=="" || self.key==""){return false;}
+        let next=self.data.Replace(self.key,value);
+        if(next==""){return false;}
+        let snapshot=storage.ObjectValues(self.root,true,self.source,next);
+        if(!snapshot.ok){self.conflict=true;return false;}
+        self.source=snapshot.text;self.data=Decode(snapshot.text);
+        self.values=schema.Decode(value);self.serial+=1;return true;
+    }
+    pub fn Change(book:schema.Catalog,group:int32,idx:int32,value:string,reset:bool)->bool{
+        if(self.conflict || group<0 || group>=book.modules.Len()){return false;}
+        let m=book.modules.Get(group);
+        if(!m.Enabled(self.values,idx)){return false;}
+        let opt=m.options.Get(idx);let after=schema.Decode(self.values.Encode());
+        after.Migrate(book);
+        if(reset){after.Reset(opt);}else if(!after.Store(opt,value)){return false;}
+        let next=after.Encode();
+        if(next==self.values.Encode()){return true;}
+        if(!self.Publish(next)){return false;}
+        self.Remember(next);return true;
+    }
+    pub fn ApplyScript(book:schema.Catalog,module:string,patch:string)->bool{
+        if(self.conflict || self.key=="" || !patch.StartsWith("\{") || !src.Valid(patch)){return false;}
+        let data=src.Fields(patch);
+        if(data.names.Len()==0 || data.names.Len()>32){return false;}
+        for i in 0..book.modules.Len(){
+            let m=book.modules.Get(i as int32);
+            if(m.id!=module){continue;}
+            let after=schema.Decode(self.values.Encode());after.Migrate(book);
+            let seen:Map<string,bool> = Map.New();
+            for k in 0..data.names.Len(){
+                let j=k as int32;let name=src.StringValue(data.names.Get(j));
+                let idx=m.Index(module+"."+name);let token=data.values.Get(j);
+                if(idx<0 || seen.Has(name) || !token.StartsWith("\"")){return false;}
+                let opt=m.options.Get(idx);
+                if(opt.kind=="button" || !after.Assign(opt,src.StringValue(token))){return false;}
+                seen.Set(name,true);
+            }
+            let text=after.Encode();if(text==self.values.Encode()){return true;}
+            if(!self.Publish(text)){return false;}
+            self.Remember(text);return true;
+        }
+        return false;
+    }
+    fn Remember(next:string){
+        while(self.history.Len()>self.at+1){self.history.Pop();}
+        if(self.history.Len()>=32){self.history.Remove(0);}
+        self.history.Push(next);self.at=self.history.Len()-1;
+    }
+    pub fn Undo(forward:bool)->bool{
+        var target=self.at-1;if(forward){target=self.at+1;}
+        if(target<0 || target>=self.history.Len() || !self.Publish(self.history.Get(target))){return false;}
+        self.at=target;return true;
+    }
+}
+pub fn New()->Store{
+    return new Store{root:"",key:"",source:"",data:Empty(true),values:schema.Decode(""),conflict:false,
+        serial:0,history:List.New(),at:0};
+}

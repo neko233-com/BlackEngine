@@ -9,7 +9,9 @@ function New-AndroidProbe {
     }
     $identity=& "$tools/player-identity.ps1" -Project $copy -Initialize -ApplicationId $Id
     $stage=(New-Item -ItemType Directory -Path "$Out/stage").FullName
-    Copy-Item -LiteralPath "$tools/../wang.toml","$tools/../src" -Destination $stage -Recurse
+    . "$tools/player-boundary.ps1"
+    Copy-Item -LiteralPath "$tools/../wang.toml" -Destination $stage
+    Copy-BePlayerSources "$tools/../src" "$stage/src"
     $entry="$stage/src/PlayerGeometry.wang"
     $modules="$Out/modules"
     $receipt=& "$tools/build-wanglib.ps1" -Source $copy -Action Build -Platform android -Speed $Speed -PlayerEntry $entry -Out $modules |
