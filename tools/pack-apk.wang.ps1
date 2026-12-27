@@ -201,7 +201,7 @@ $sceneHash = ''
 if ($PSBoundParameters.ContainsKey('BaseScene')) {
     if (![IO.Path]::IsPathFullyQualified($BaseScene)) { throw 'BaseScene requires an absolute .bemesh file' }
     $asset = Get-Item -LiteralPath $BaseScene
-    if ($asset.PSIsContainer -or $asset.Extension -ne '.bemesh' -or $asset.Length -lt 216 -or $asset.Length -gt 8650836) {
+    if ($asset.PSIsContainer -or $asset.Extension -ne '.bemesh' -or $asset.Length -lt 216 -or $asset.Length -gt 138674680) {
         throw 'Invalid base scene'
     }
     $sceneData = [IO.File]::ReadAllBytes($asset.FullName)

@@ -253,6 +253,15 @@ try {
         }
     }
     if ($vgDir) { $html = $html.Replace('<canvas ', '<canvas data-virtual-geometry ') }
+    if ($Project -and !$Sprites) {
+        $settings=Get-Content -LiteralPath "$Project/blackengine.project.json" -Raw | ConvertFrom-Json -AsHashtable
+        if ($settings.render -and $settings.render.dynamicGi -eq $true -and !$Quality) {
+            $Quality='high'
+        }
+        if ($settings.render -and $settings.render.virtualGeometry -eq $true) {
+            $html=$html.Replace('<canvas ','<canvas data-geometry-pages="1" ')
+        }
+    }
     if ($Quality) { $html = $html.Replace('<canvas ', ('<canvas data-quality="' + $Quality + '" ')) }
     if ($Game) {
         if ($Hud -eq 'player-position') { $html = $html.Replace('<canvas ', '<canvas data-player-position-hud ' ) }

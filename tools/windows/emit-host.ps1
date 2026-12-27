@@ -145,7 +145,7 @@ struct Playback {
 // Validate each triangle's flat binding before any GPU preparation.
 // A zero return means no samples; negative means malformed.
 static int required_layers(const std::vector<float>& out, Behavior& table) {
-    if (out.size()<54 || out.size()>21+33*1048576 || !table.decode(out)) return -1;
+    if (out.size()<54 || out.size()>120+33*1048576 || !table.decode(out)) return -1;
     const size_t first=table.first();
     if ((out.size()-first)%33) return -1;
     int maximum=0;
@@ -1016,6 +1016,9 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
         // Shared frame layout in floats: vp[16], sun[4], frame[4],
         // actor poses[17][4], lift, fit and viewport[2].
         float constants[96]{};
+#ifdef BE_D3D12
+        float indirect=0;
+#endif
         constants[94]=float(w); constants[95]=float(h);
         unsigned map=pack.active ? bundleMap : detail.current;
 #ifdef BE_FRAME_COUNT
@@ -1067,6 +1070,9 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
 #ifdef BE_PROJECT_GAME
         std::memcpy(constants+24,project.poses,sizeof(project.poses));
         constants[93]=(std::min)(1.f,float(w)/h);
+#if defined(BE_D3D12) && !defined(BE_HOT_SCHEMA)
+        indirect=static_cast<BeGameOwner*>(project.code.game)->indirect;
+#endif
 #endif
         constants[92]=offset;
         const unsigned drawMesh=scene.vbo;
@@ -1083,6 +1089,9 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
 #ifdef BE_PROFILE_IDS
                  ,perf
 #endif
+#ifdef BE_D3D12
+                 ,indirect
+#endif
         );
 #ifdef BE_PROFILE_IDS
         if (presented && input.editor) {
@@ -1091,6 +1100,9 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
                 perf->remember(w,h,map,drawMesh,drawCount,constants,drawInstances,commits,meshUploads,detail.uploads
 #ifdef BE_PARTICLES
                                ,drawFx
+#endif
+#ifdef BE_D3D12
+                               ,indirect
 #endif
                 );
                 perf->publish(w,h);

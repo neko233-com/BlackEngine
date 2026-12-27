@@ -108,7 +108,7 @@ try {
     $sceneHash = $triangles = $null
     $baseMesh = $zip.GetEntry('assets/base.bemesh')
     if ($baseMesh) {
-        if ($baseMesh.Length -lt 216 -or $baseMesh.Length -gt 8650836 -or
+        if ($baseMesh.Length -lt 216 -or $baseMesh.Length -gt 138674680 -or
             @($zip.Entries | Where-Object FullName -CEQ 'assets/base.bemesh').Count -ne 1) {
             throw 'Invalid or ambiguous bundled BE2 asset'
         }

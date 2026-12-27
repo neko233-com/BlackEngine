@@ -2,6 +2,7 @@
 # Embedded DXBC: main 305/306, optional particles 307/308 and post 309/310.
 param([Parameter(Mandatory)][string]$Unit)
 $ErrorActionPreference='Stop'
+Add-Content -LiteralPath $Unit -Encoding utf8NoBOM -Value ([IO.File]::ReadAllText("$PSScriptRoot/../GeometryPages.h"))
 Add-Content -LiteralPath $Unit -Encoding utf8NoBOM -Value @'
 
 #include <windows.h>
@@ -9,6 +10,7 @@ Add-Content -LiteralPath $Unit -Encoding utf8NoBOM -Value @'
 #include <d3d12.h>
 #include <wrl/client.h>
 #include <map>
+#include <vector>
 #include <stdexcept>
 #include <iostream>
 #include <cstring>
@@ -72,7 +74,8 @@ private:
         D3D12_CPU_DESCRIPTOR_HANDLE rtv{}, srv{};
         D3D12_GPU_DESCRIPTOR_HANDLE gpuSrv{};
         // The game may retire an asset before this back buffer completes.
-        Resource textureRef, vertexRef;
+        Resource textureRef;
+        std::vector<Resource> pageRefs;
     } slots[frames];
     Commands transfer;
     Resource staging, z, readback;
@@ -96,9 +99,16 @@ private:
     Ref<IDXGISwapChain3> swap;
     UINT width{}, height{};
     bool pendingSize{};
+    struct Page {
+        BeGeometryPage bounds{};
+        Resource gpu;
+        unsigned cold{};
+    };
     struct Asset {
         Resource gpu;
         UINT bytes{}, layers{};
+        std::vector<float> source;
+        std::vector<Page> pages;
     };
     std::map<unsigned,Asset> assets;
     unsigned serial{};
@@ -388,7 +398,6 @@ private:
         return mapWrite(staging.Get());
     }
     unsigned publish(Asset asset) {
-        wait(transfer.ticket);
         do { ++serial; } while (!serial || assets.count(serial));
         assets.emplace(serial,std::move(asset));
         return serial;
@@ -522,7 +531,7 @@ public:
         return pixels && w && h && layers && w<=2048 && h<=2048 && layers<=64 && w*h<=4194304/layers;
     }
     static bool validMesh(const float* data,size_t bytes) {
-        return data && bytes && bytes%132==0 && bytes<=65536*132;
+        return data && bytes && bytes%132==0 && bytes<=1048576*132;
     }
     unsigned texture(unsigned w,unsigned h,unsigned layers,const BYTE* pixels) try {
         if (!validTexture(w,h,layers,pixels)) return 0;
@@ -553,18 +562,22 @@ public:
             list->CopyTextureRegion(&dst,0,0,0,&src,nullptr);
         }
         transition(list,tex.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
-        return publish({std::move(tex),0,layers});
+        rhi.sync([&]{ execute(transfer); signal(transfer); });
+        wait(transfer.ticket);
+        return publish({std::move(tex),0,layers,{},{}});
     } catch (const std::bad_alloc&) { return 0; }
 
     unsigned mesh(const float* data,size_t bytes) try {
         if (!validMesh(data,bytes)) return 0;
-        auto vb=buffer(bytes,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST);
-        std::memcpy(stage(bytes),data,bytes);
-        staging->Unmap(0,nullptr);
-        auto list=begin(transfer);
-        list->CopyBufferRegion(vb.Get(),0,staging.Get(),0,bytes);
-        transition(list,vb.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
-        return publish({std::move(vb),UINT(bytes),0});
+        Asset asset{};
+        asset.bytes=UINT(bytes);
+        asset.source.assign(data,data+bytes/4);
+        for(UINT i=0;i<bytes/44;i+=BE_PAGE_VERTICES) {
+            UINT n=UINT(bytes/44)-i;
+            if(n>BE_PAGE_VERTICES) n=BE_PAGE_VERTICES;
+            asset.pages.push_back({beGeometryPage(data+i*11,n),{},0});
+        }
+        return publish(std::move(asset));
     } catch (const std::bad_alloc&) { return 0; }
 
     bool draw(int w,int h,unsigned textureId,unsigned meshId,int count,const float* constants96,
@@ -575,7 +588,7 @@ public:
 #ifdef BE_PROFILE_IDS
               ,BePerformanceStream* perf
 #endif
-              ) {
+              ,float indirect=0) {
         if (w<=0 || h<=0 || (!verifying && IsIconic(window))) return false;
 #ifdef BE_PROFILE_IDS
         const bool mainPass=!perf || perf->drawMain();
@@ -605,6 +618,7 @@ public:
         resize(UINT(w),UINT(h));
         Slot& slot=slots[swap->GetCurrentBackBufferIndex()];
         auto list=begin(slot.cmd,pipeline.Get());
+        slot.pageRefs.clear(); // begin waited for the previous use of this slot.
 #ifdef BE_PROFILE_IDS
         auto* timestamps=prepareTimer(slot.timer,perf,sequence);
 #endif
@@ -621,6 +635,7 @@ public:
             device->CreateShaderResourceView(slot.textureRef.Get(),&srv,slot.srv);
         }
         std::memcpy(slot.mapped,constants96,96*sizeof(float));
+        std::memcpy(slot.mapped+96*sizeof(float),&indirect,sizeof(float));
         ID3D12DescriptorHeap* heaps[]={srvs.Get()};
         list->SetDescriptorHeaps(1,heaps);
         list->SetGraphicsRootSignature(root.Get());
@@ -661,10 +676,29 @@ public:
         list->OMSetRenderTargets(1,&color,FALSE,&depth);
         list->ClearDepthStencilView(depth,D3D12_CLEAR_FLAG_DEPTH,1.0f,0,0,nullptr);
         if (mainPass) {
-            slot.vertexRef=meshIt->second.gpu;
-            D3D12_VERTEX_BUFFER_VIEW vb{slot.vertexRef->GetGPUVirtualAddress(),meshIt->second.bytes,44};
-            list->IASetVertexBuffers(0,1,&vb);
-            list->DrawInstanced(count,1,0,0);
+            auto& asset=meshIt->second;
+            size_t offset=0;
+            for(auto& page:asset.pages) {
+                UINT bytes=page.bounds.count*44;
+                if(bePageVisible(page.bounds,constants96,constants96+24,constants96[21],constants96[93],
+                                 constants96[22],constants96[92])) {
+                    if(!page.gpu) {
+                        auto upload=buffer(bytes,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
+                        std::memcpy(mapWrite(upload.Get()),asset.source.data()+offset,bytes);
+                        upload->Unmap(0,nullptr);
+                        page.gpu=buffer(bytes,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_COPY_DEST);
+                        list->CopyBufferRegion(page.gpu.Get(),0,upload.Get(),0,bytes);
+                        transition(list,page.gpu.Get(),D3D12_RESOURCE_STATE_COPY_DEST,D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER);
+                        slot.pageRefs.push_back(std::move(upload));
+                    }
+                    page.cold=0;
+                    slot.pageRefs.push_back(page.gpu);
+                    D3D12_VERTEX_BUFFER_VIEW vb{page.gpu->GetGPUVirtualAddress(),bytes,44};
+                    list->IASetVertexBuffers(0,1,&vb);
+                    list->DrawInstanced(page.bounds.count,1,0,0);
+                } else if(page.gpu && ++page.cold>=BE_PAGE_GRACE) page.gpu.Reset();
+                offset+=bytes/4;
+            }
         }
 #endif
 #ifdef BE_PARTICLES

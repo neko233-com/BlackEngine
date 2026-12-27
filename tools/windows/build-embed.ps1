@@ -1,5 +1,5 @@
 #requires -Version 7.7
-# Full installations consume a verified static SDK. Source builds require the exact release tag.
+# Full installations consume a verified static SDK. Source builds use the verified Wang source pin.
 [CmdletBinding()]
 param([ValidateSet('Plan','Ensure')][string]$Action='Plan',
       [switch]$Pack,[string]$SourceCommit,[string]$PackRoot,[string]$WangExe)
@@ -33,8 +33,9 @@ if ($Pack -and $SourceCommit) {
     $tagCommit=(& git -C $wangRoot rev-parse --verify 'HEAD^{commit}' | Out-String).Trim()
     if ($LASTEXITCODE -or $tagCommit -cne $SourceCommit) {throw 'Wang checkout differs from the reviewed package revision'}
 } else {
-    $tagCommit=(& git -C $wangRoot rev-parse --verify "$tag^{commit}" | Out-String).Trim()
-    if ($LASTEXITCODE -or $tagCommit -cnotmatch '\A[0-9a-f]{40}\z') { throw "Missing exact Wang source tag: $tag" }
+    $source=Get-BeEmbedSource $wangRoot $wang
+    $tag=$source.Label
+    $tagCommit=$source.Commit
 }
 $triple=$pin.target
 $compilerHash=Get-BeSha256File $wang

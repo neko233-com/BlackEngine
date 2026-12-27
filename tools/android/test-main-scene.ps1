@@ -15,7 +15,7 @@ $meta=Get-Content -Raw -LiteralPath "$project/blackengine.project.json" | Conver
 if ($meta.scene -cne 'assets/main.scene' -or $meta.template -cne 'demo3d') {throw 'Unexpected scene fixture'}
 function EntryHash($Zip,[string]$Name) {
     $entry=$Zip.GetEntry($Name)
-    if (!$entry -or $entry.Length -lt 216 -or $entry.Length -gt 8650836) { throw "Missing or invalid mesh: $Name" }
+    if (!$entry -or $entry.Length -lt 216 -or $entry.Length -gt 138674680) { throw "Missing or invalid mesh: $Name" }
     $stream=$entry.Open()
     try { [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($stream)) }
     finally { $stream.Dispose() }

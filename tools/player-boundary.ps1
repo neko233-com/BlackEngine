@@ -201,3 +201,20 @@ function Read-BePlayerModules([string]$Directory,[string]$Platform,[string]$Appl
         return [pscustomobject]@{Manifest=$manifest;Files=$files}
     } finally { Close-BeRunCache $scratch }
 }
+
+# Bundle only the exact bytes that passed the shared runtime asset validation.
+function Copy-BeDesktopMedia([string]$Directory,[string]$TexturePath,[string]$AudioPath) {
+    foreach ($path in @($TexturePath,$AudioPath)) {
+        if (!$path) { continue }
+        Assert-BePlayerInput $path
+        $payload=[IO.File]::ReadAllBytes((Get-Item -LiteralPath $path).FullName)
+        if ($path -ceq $TexturePath) {
+            & "$PSScriptRoot/update-player.ps1" -Texture -ValidatePayload $payload
+            $leaf='default.betex'
+        } else {
+            & "$PSScriptRoot/update-player.ps1" -Audio -ValidatePayload $payload
+            $leaf='default.beaudio'
+        }
+        [IO.File]::WriteAllBytes((Join-Path $Directory $leaf),$payload)
+    }
+}

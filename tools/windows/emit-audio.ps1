@@ -142,7 +142,7 @@ struct PlayerAudio final : IXAudio2EngineCallback {
             if (!ok(CoInitializeEx(nullptr,COINIT_MULTITHREADED))) return false;
             com=true;
         }
-        if (!ok(XAudio2Create(&engine)) || !ok(engine->RegisterForCallbacks(this)) ||
+        if (!ok(XAudio2Create(&engine,0,XAUDIO2_DEFAULT_PROCESSOR)) || !ok(engine->RegisterForCallbacks(this)) ||
             !ok(engine->CreateMasteringVoice(&master))) return false;
         // Focus loss and device errors can tear down the entire audio graph.
         if (muted && !setMuted(true)) return false;

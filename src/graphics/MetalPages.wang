@@ -1,0 +1,215 @@
+// Native Metal geometry for cooked BE2 and BEM3 triangles. No MetalKit or
+// OBJ conversion: keep the original eleven Float32 fields per vertex.
+import "GeometryPages.wang" as pages;
+import "PageAssets.wang" as assets;
+import "../runtime/DesktopFrame.wang" as desktop;
+@Version("1")
+
+fn Source()->string{
+    return r#"#include <metal_stdlib>
+using namespace metal;
+struct Frame { float4x4 mvp; float4 sun; float4 light; };
+struct V { float4 position [[position]]; float3 rgb; float2 uv; uint layer [[flat]]; };
+vertex V page_vertex(uint id [[vertex_id]], device const float *in [[buffer(0)]],
+                     constant Frame &f [[buffer(1)]]) {
+    device const float *a=in+11*id;
+    float3 p=float3(a[0],a[1],a[2]), n=float3(a[3],a[4],a[5]);
+    float3 local=p-float3(a[7],a[8],a[9]), axis=abs(n);
+    uint code=uint(a[10])&1023u;
+    V o;
+    o.position=f.mvp*float4(p,1);
+    o.uv=axis.x>=max(axis.y,axis.z)?local.zy:(axis.y>=axis.z?local.xz:local.xy);
+    o.layer=code==1u?1u:(code>=256u?(code-256u)/4u:0u);
+    float c=f.light.y, s=f.light.z;
+    n=float3(c*n.x+s*n.z,n.y,c*n.z-s*n.x);
+    uint rgb=uint(a[6]);
+    float diffuse=max(0.f,dot(-f.sun.xyz,n));
+    uint gi=uint(f.light.w);
+    float3 bounce=float3(gi>>16,(gi>>8)&255u,gi&255u)*(0.125f/255.f);
+    float3 brightness=saturate(f.light.x+f.sun.w*diffuse+bounce);
+    o.rgb=float3(rgb>>16,(rgb>>8)&255u,rgb&255u)*(brightness/255.f);
+    return o;
+}
+float4 detailAt(device const uint *t,uint layer,uint2 q) {
+    uint rgba=t[3u+((layer-1u)*t[1]+q.y%t[1])*t[0]+q.x%t[0]];
+    return float4(rgba&255u,(rgba>>8)&255u,(rgba>>16)&255u,rgba>>24)/255.f;
+}
+fragment float4 page_fragment(V v [[stage_in]],device const uint *t [[buffer(0)]]) {
+    uint l=v.layer;
+    if(l==0u || l>t[2]) return float4(v.rgb,1);
+    float2 size=float2(t[0],t[1]);
+    float2 p=fract(v.uv)*size-0.5f, f=fract(p);
+    uint2 a=uint2(floor(p)+size);
+    float4 d=mix(mix(detailAt(t,l,a),detailAt(t,l,a+uint2(1,0)),f.x),
+                 mix(detailAt(t,l,a+uint2(0,1)),detailAt(t,l,a+uint2(1,1)),f.x),f.y);
+    return float4(v.rgb*mix(float3(1.f),d.rgb,d.a),1.f);
+}
+"#;
+}
+
+fn Lookup(symbol:string,name:string)->ptr{
+    let s=Ptr.ToCstr(name);
+    let handle=Ptr.CallPtr(Ptr.Resolve("/usr/lib/libobjc.A.dylib",symbol),s);
+    Ptr.Free(s);
+    return handle;
+}
+
+fn Sel(name:string)->ptr{return Lookup("sel_registerName",name);}
+
+fn Text(msg:ptr,s:string)->ptr{
+    let utf8=Ptr.ToCstr(s);
+    let text=Ptr.CallPtr(msg,Lookup("objc_getClass","NSString"),Sel("stringWithUTF8String:"),utf8);
+    Ptr.Free(utf8);
+    return text;
+}
+
+fn Pipeline(msg:ptr,device:ptr)->ptr{
+    let null=Ptr.Null();
+    let library=Ptr.CallPtr(msg,device,Sel("newLibraryWithSource:options:error:"),Text(msg,Source()),null,null);
+    if (Ptr.IsNull(library)){return null;}
+    let vertex=Ptr.CallPtr(msg,library,Sel("newFunctionWithName:"),Text(msg,"page_vertex"));
+    let fragment=Ptr.CallPtr(msg,library,Sel("newFunctionWithName:"),Text(msg,"page_fragment"));
+    let desc=Ptr.CallPtr(msg,Lookup("objc_getClass","MTLRenderPipelineDescriptor"),Sel("new"));
+    Ptr.CallVoid(msg,desc,Sel("setVertexFunction:"),vertex);
+    Ptr.CallVoid(msg,desc,Sel("setFragmentFunction:"),fragment);
+    Ptr.CallVoid(msg,desc,Sel("setDepthAttachmentPixelFormat:"),252);
+    let colors=Ptr.CallPtr(msg,desc,Sel("colorAttachments"));
+    let first=Ptr.CallPtr(msg,colors,Sel("objectAtIndexedSubscript:"),0);
+    Ptr.CallVoid(msg,first,Sel("setPixelFormat:"),80);
+    let result=Ptr.CallPtr(msg,device,Sel("newRenderPipelineStateWithDescriptor:error:"),desc,null);
+    Ptr.CallVoid(msg,desc,Sel("release"));
+    Ptr.CallVoid(msg,vertex,Sel("release"));
+    Ptr.CallVoid(msg,fragment,Sel("release"));
+    Ptr.CallVoid(msg,library,Sel("release"));
+    return result;
+}
+
+fn Float(dst:ptr,offset:int64,value:float64){
+    Ptr.StoreI32(Ptr.Add(dst,offset),Math.Float32ToBits(value as float32) as int64);
+}
+
+class Resident {
+    page:pages.Page;
+    buffer:ptr;
+    cold:int64;
+}
+
+pub class Cache {
+    items:List<Resident>;
+    device:ptr;
+    msg:ptr;
+    pipeline:ptr;
+    atlas:ptr;
+    constants:ptr;
+    bind:ptr;
+    uniform:ptr;
+    draw:ptr;
+    release:ptr;
+
+    pub fn Valid()->bool{
+        return !Ptr.IsNull(self.pipeline) && !Ptr.IsNull(self.atlas) && self.items.Len()>0;
+    }
+
+    pub fn Close(){
+        var i:int32=0;
+        while(i<self.items.Len()){
+            let item=self.items.Get(i);
+            Ptr.CallVoid(self.msg,item.buffer,self.release);
+            item.buffer=Ptr.Null();
+            i+=1;
+        }
+        Ptr.CallVoid(self.msg,self.atlas,self.release);
+        Ptr.CallVoid(self.msg,self.pipeline,self.release);
+        self.atlas=Ptr.Null();self.pipeline=Ptr.Null();
+        Ptr.Free(self.constants);
+        self.constants=Ptr.Null();
+    }
+
+    fn Upload(index:int32,v:List<float64>)->bool{
+        let item=self.items.Get(index);
+        item.cold=0;
+        if(!Ptr.IsNull(item.buffer)){return true;}
+        let count=item.page.vertices*11;
+        item.buffer=Ptr.CallPtr(self.msg,self.device,Sel("newBufferWithLength:options:"),count*4,0);
+        if(Ptr.IsNull(item.buffer)){return false;}
+        let address=Ptr.CallPtr(self.msg,item.buffer,Sel("contents"));
+        var k:int64=0;
+        while(k<count){
+            Float(address,k*4,v.Get(item.page.first+(k as int32)));
+            k+=1;
+        }
+        return true;
+    }
+
+    pub fn Draw(encoder:ptr,v:List<float64>,packet:desktop.Packet,vp:ptr,aspect:float64,customCamera:bool)->bool{
+        if(!self.Valid() || Ptr.IsNull(encoder)){return false;}
+        Ptr.CallVoid(self.msg,encoder,Sel("setRenderPipelineState:"),self.pipeline);
+        Ptr.CallVoid(self.msg,encoder,Sel("setFragmentBuffer:offset:atIndex:"),self.atlas,0,0);
+        let out=self.constants;
+        Float(out,92,packet.light as float64);
+        var fit=1.0;
+        if(aspect>1.0){fit=1.0/aspect;}
+        var i:int32=0;
+        while(i<self.items.Len()){
+            let item=self.items.Get(i);
+            let p=item.page;
+            i+=1;
+            if(!p.PlaceForView(packet,customCamera) || (!customCamera && !p.Visible(v,aspect,fit))){
+                if(!Ptr.IsNull(item.buffer)){
+                    item.cold+=1;
+                    if(item.cold>=60){
+                        Ptr.CallVoid(self.msg,item.buffer,self.release);
+                        item.buffer=Ptr.Null();
+                    }
+                }
+                continue;
+            }
+            if(!self.Upload(i-1,v)){return false;}
+            var row:int64=0;
+            while(row<16){
+                let x=Ptr.LoadF64(Ptr.Add(vp,row*2));
+                let y=Ptr.LoadF64(Ptr.Add(vp,32+row*2));
+                let z=Ptr.LoadF64(Ptr.Add(vp,64+row*2));
+                let w=Ptr.LoadF64(Ptr.Add(vp,96+row*2));
+                Float(out,row,p.c*x-p.s*z);
+                Float(out,16+row,y);
+                Float(out,32+row,p.s*x+p.c*z);
+                Float(out,48+row,p.tx*x+p.ty*y+p.tz*z+w);
+                row+=4;
+            }
+            // Lighting uses model rotation only, independently of camera yaw.
+            var c=1.0;var s=0.0;
+            if(p.spin || p.actor>0){
+                var j=p.actor*4;
+                if(p.spin){j+=2;}
+                c=packet.rotations.Get(j+1);s=packet.rotations.Get(j);
+            }
+            Float(out,84,c);Float(out,88,s);
+            Ptr.CallVoid(self.msg,encoder,self.bind,item.buffer,0,0);
+            Ptr.CallVoid(self.msg,encoder,self.uniform,out,96,1);
+            Ptr.CallVoid(self.msg,encoder,self.draw,3,0,p.vertices);
+        }
+        return true;
+    }
+}
+
+pub fn Open(device:ptr,v:List<float64>,prefix:int32,tex:assets.Texture)->Cache{
+    let msg=Ptr.Resolve("/usr/lib/libobjc.A.dylib","objc_msgSend");
+    let cache=new Cache{items:List.New(),device:device,msg:msg,pipeline:Pipeline(msg,device),
+        atlas:Ptr.Null(),constants:Ptr.Alloc(96),bind:Sel("setVertexBuffer:offset:atIndex:"),
+        uniform:Sel("setVertexBytes:length:atIndex:"),draw:Sel("drawPrimitives:vertexStart:vertexCount:"),release:Sel("release")};
+    let dir=pages.Directory(v,prefix);
+    if(tex.layers<1 || dir.Len()==0 || Ptr.IsNull(cache.pipeline)){return cache;}
+    cache.atlas=Ptr.CallPtr(msg,device,Sel("newBufferWithLength:options:"),tex.Size(),0);
+    if(Ptr.IsNull(cache.atlas)){return cache;}
+    tex.Store(Ptr.CallPtr(msg,cache.atlas,Sel("contents")));
+    var i:int32=0;
+    while(i<dir.Len()){
+        cache.items.Push(new Resident{page:dir.Get(i),buffer:Ptr.Null(),cold:0});
+        i+=1;
+    }
+    i=16;
+    while(i<21){Float(cache.constants,(i as int64)*4,v.Get(i));i+=1;}
+    Float(cache.constants,92,0.0);
+    return cache;
+}

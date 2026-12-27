@@ -10,8 +10,9 @@ param(
 $ErrorActionPreference='Stop'
 if (!$IsLinux -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64' -or
     [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') { throw 'Linux Vulkan Player builds require a native x64 Linux host' }
-if ($Sprites -or $BaseTexture -or $BaseAudio -or $PSBoundParameters.ContainsKey('GamepadMap')) {
-    throw 'Linux Vulkan Player currently requires untextured 3D geometry, keyboard input, and no audio bank'
+if ($Sprites) { throw 'Linux Vulkan Player requires a 3D project' }
+if ($GamepadMap -and (($GamepadMap -join ',') -cne ((& "$PSScriptRoot/../gamepad-map.ps1") -join ','))) {
+    throw 'Linux Vulkan Player currently supports keyboard input only'
 }
 if ($Game -and (!$ModuleDirectory -or !$Identity -or !$Project)) { throw 'Linux project Player requires the verified project and WBC inventory' }
 $root=(Get-Item "$PSScriptRoot/../..").FullName
@@ -37,6 +38,7 @@ $temp=[IO.Directory]::CreateDirectory((Join-Path $parent ('.be-linux-player-'+[g
 try {
     Assert-BePlayerInput $BaseScene
     [IO.File]::Copy((Get-Item -LiteralPath $BaseScene).FullName,"$temp/scene.bemesh")
+    Copy-BeDesktopMedia $temp $BaseTexture $BaseAudio
     $title='BlackEngine Player'
     if ($Game) {
         $snapshot=& "$root/tools/player-identity.ps1" -Project $Project

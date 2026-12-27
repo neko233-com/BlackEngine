@@ -24,8 +24,8 @@ if(!$IsMacOS -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -n
     throw 'macOS Metal Player packaging requires a native Apple Silicon arm64 host.'
 }
 if(!$Game){throw 'macOS Metal Player packaging requires a gameplay project.'}
-if($BaseTexture -or $BaseAudio -or $MainScene){
-    throw 'macOS Metal Player currently supports one untextured base scene with no audio bank or alternate startup mesh.'
+if($MainScene){
+    throw 'macOS Metal Player currently supports one base scene without an alternate startup mesh.'
 }
 . "$root/tools/player-boundary.ps1"
 . "$root/tools/wang.ps1"
@@ -69,7 +69,7 @@ $guiFile=Get-Item -LiteralPath $guiHost.Path -Force
 $embed=& "$PSScriptRoot/build-embed.ps1" -Action Ensure | ConvertFrom-Json -AsHashtable -DateKind String
 if(!$embed.installed -or !$embed.compiler -or $embed.compiler.path -cne [IO.Path]::GetFullPath($wang) -or
    $embed.compiler.sha256 -cne $compilerHash -or $embed.abiVersion -ne 2 -or !$embed.macosRuntime.valid){
-    throw 'macOS Player requires the verified wang-embed Release 1.0.0 macOS arm64 dylib built by the selected Get-Wang compiler.'
+    throw 'macOS Player requires the verified wang-embed Release macOS arm64 dylib built by the selected Get-Wang compiler.'
 }
 $runtime=Get-Item -LiteralPath $embed.macosRuntime.path -Force
 if($runtime.PSIsContainer -or $runtime.LinkType -or ($runtime.Attributes -band [IO.FileAttributes]::ReparsePoint) -or
@@ -110,6 +110,7 @@ try{
         'pub let width: int64 = '+$Width+';'+[Environment]::NewLine+
         'pub let height: int64 = '+$Height+';'+[Environment]::NewLine
     [IO.File]::WriteAllText($configPath,$configSource,[Text.UTF8Encoding]::new($false))
+    Invoke-BeProcess $wang @('check',$entryFile.FullName,'--strip-editor') 120 -SlotWaitSeconds 30 | ForEach-Object { Write-Verbose $_ }
     $built=Invoke-BeBuildBin -Wang $wang -Root $stageRoot -Entry $entryFile.FullName -OutDir $buildOut `
         -ExtraArgs @('--backend','native','--no-plugins','--strip-editor') -TimeoutSeconds 900 -SlotWaitSeconds 30 -RequireOwnership
     if((Get-FileHash -LiteralPath $wang -Algorithm SHA256).Hash.ToLowerInvariant() -cne $compilerHash){
@@ -117,16 +118,23 @@ try{
     }
     $binary=Join-Path $macos 'BlackEngine'
     [IO.File]::Copy($built.Exe,$binary)
+    [IO.Directory]::Delete($buildOut,$true)
     $binaryArch=& xcrun lipo -archs $binary
     if($LASTEXITCODE -ne 0 -or $binaryArch.Trim() -cne 'arm64'){
         throw "Expected an arm64-only macOS Metal Player, got: $binaryArch"
     }
 
+    # Stripped Wang executables can be smaller than 1 MB. Require executable
+    # Mach-O load commands and a valid arm64 signature, independent of size.
+    $commands=& xcrun otool -l $binary | Out-String
+    if($LASTEXITCODE -ne 0 -or $commands -cnotmatch '(?m)^\s*cmd LC_MAIN\s*$' -or
+       $commands -cnotmatch '(?m)^\s*sectname __text\s*$'){throw 'Invalid macOS Player Mach-O executable.'}
     foreach($leaf in 'gameplay.wanglib','gameplay.pack.json','modules.json'){
         $bytes=$moduleSet.Files[$leaf]
         [IO.File]::WriteAllBytes((Join-Path $resources $leaf),$bytes)
     }
     [IO.File]::Copy((Get-Item -LiteralPath $BaseScene).FullName,(Join-Path $resources 'default.bemesh'))
+    Copy-BeDesktopMedia $resources $BaseTexture $BaseAudio
     [IO.File]::Copy($runtime.FullName,(Join-Path $frameworks 'libwang_embed.dylib'))
     $keys=& "$root/tools/keyboard-map.ps1" -Map $KeyboardMap
     $receipt=[ordered]@{
@@ -134,7 +142,7 @@ try{
         version=$appIdentity.version;build=$appIdentity.build;platform='macos';architecture='arm64';renderer='Metal'
         frameWidth=$Width;frameHeight=$Height;wangCompiler=[ordered]@{path=[IO.Path]::GetFullPath($wang);sha256=$compilerHash}
         gui=[ordered]@{tag=$guiHost.Tag;commit=$guiHost.Commit;metalHostSha256=$guiHost.Sha256}
-        embed=[ordered]@{wangVersion='1.0.0';tag='v1.0.0';abi=2;sha256=$embed.macosRuntime.sha256}
+        embed=[ordered]@{wangVersion=$embed.wangVersion;tag=$embed.wangTag;commit=$embed.tagCommit;abi=2;sha256=$embed.macosRuntime.sha256}
         sceneSha256=(Get-FileHash -LiteralPath $BaseScene -Algorithm SHA256).Hash.ToLowerInvariant()
         gameplaySha256=(Get-BeSha256File (Join-Path $ModuleDirectory 'gameplay.wanglib'));keyboard=$keys
     }
@@ -162,12 +170,17 @@ try{
     [IO.File]::WriteAllText((Join-Path $contents 'Info.plist'),$plist,[Text.UTF8Encoding]::new($false))
     $null=& plutil -lint (Join-Path $contents 'Info.plist')
     if($LASTEXITCODE -ne 0){throw 'macOS Info.plist validation failed.'}
+    # Sign the final app once all resources are in place. This is a local
+    # ad-hoc build, independent of a developer identity or signing keychain.
+    & codesign --force --sign - --timestamp=none $app
+    if($LASTEXITCODE -ne 0){throw 'Cannot sign the local macOS Player.'}
+    & codesign --verify --strict --deep $app
+    if($LASTEXITCODE -ne 0){throw 'Invalid macOS Player code signature.'}
     $zip=Join-Path $temp 'BlackEngine-macos-arm64.zip'
     & ditto -c -k --sequesterRsrc --keepParent $app $zip
     if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $zip -PathType Leaf)){throw 'Could not create the macOS arm64 app ZIP.'}
     $sum=(Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
     [IO.File]::WriteAllText((Join-Path $temp 'BlackEngine-macos-arm64.zip.sha256'),"$sum  BlackEngine-macos-arm64.zip`n",[Text.UTF8Encoding]::new($false))
-    if((Get-Item -LiteralPath $binary).Length -lt 1000000){throw 'macOS Player executable is unexpectedly small.'}
     if([IO.Directory]::Exists($destination)){[IO.Directory]::Delete($destination,$false)}
     [IO.Directory]::Move($temp,$destination)
     "App=$destination/BlackEngine.app"

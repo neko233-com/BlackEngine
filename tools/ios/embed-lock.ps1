@@ -12,8 +12,11 @@ function Read-BeIosEmbedLock([string]$Root){
         throw 'Missing or unsafe Apple Embed receipt'
     }
     $receipt=Get-Content -LiteralPath $receiptFile.FullName -Raw | ConvertFrom-Json -AsHashtable -DateKind String
-    if($receipt.format -cne 'be.ios-embed-lock/1' -or $receipt.wangVersion -cne '1.0.0' -or
-        $receipt.wangTag -cne 'v1.0.0' -or $receipt.abiVersion -ne 2 -or
+    $sourceMatches=$receipt.wangVersion -cmatch '\A\d+\.\d+\.\d+\z' -and $receipt.wangTag -ceq "v$($receipt.wangVersion)"
+    if($receipt.wangVersion -ceq '1.0.5'){
+        $sourceMatches=$receipt.tagCommit -ceq '3465f4ee56578bbb570256fe11b534818c506a25' -and $receipt.wangTag -ceq "rev-$($receipt.tagCommit)"
+    }
+    if($receipt.format -cne 'be.ios-embed-lock/1' -or !$sourceMatches -or $receipt.abiVersion -ne 2 -or
         $receipt.tagCommit -cnotmatch '\A[0-9a-f]{40}\z' -or $receipt.compilerSha256 -cnotmatch '\A[0-9a-f]{64}\z' -or
         $receipt.headerSha256 -cnotmatch '\A[0-9a-f]{64}\z'){
         throw 'Apple Embed receipt version or ABI mismatch'

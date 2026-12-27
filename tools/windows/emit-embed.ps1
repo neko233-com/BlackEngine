@@ -145,6 +145,8 @@ struct BeEmbeddedGame {
     int64_t frameApi=0;
     const char* frameField;
     float batch[8192]{};
+    bool hasLight=true;
+    int64_t indirect=0;
     explicit BeEmbeddedGame(bool sprites) : frameField(sprites ? "info" : "poses") {}
     void load(const uint8_t* bytes,size_t size) {
         embed.load(bytes,size);
@@ -173,6 +175,13 @@ struct BeEmbeddedGame {
             });
         if (count!=68) return false;
         std::memcpy(out68,batch,68*sizeof(float));
+        if (hasLight) {
+            // Keep the optional GI sample on the same logic owner as the session.
+            try {
+                auto light=embed.callInt("project_light",{embed.handle(session)});
+                indirect=(light>=0 && light<=0xffffff) ? light : 0;
+            } catch (const std::runtime_error&) { hasLight=false; indirect=0; }
+        }
         return true;
     }
     int32_t sprites(int32_t width,int32_t height,float* out8192) {
@@ -260,6 +269,7 @@ class BeGameOwner {
     BeOwner lane;
     std::unique_ptr<BeEmbeddedGame> game;
 public:
+    float indirect=0;
     BeGameOwner(bool sprites,bool separate) : lane(separate) {
         lane.sync([&]{ game=std::make_unique<BeEmbeddedGame>(sprites); });
     }
@@ -272,7 +282,7 @@ public:
     }
     bool frame(int32_t ticks,int32_t keys,float* out) {
         bool ok=false;
-        lane.sync([&]{ ok=game->frame(ticks,keys,out); });
+        lane.sync([&]{ ok=game->frame(ticks,keys,out); indirect=float(game->indirect); });
         return ok;
     }
     int32_t sprites(int32_t width,int32_t height,float* out) {

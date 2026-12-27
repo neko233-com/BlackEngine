@@ -417,7 +417,7 @@ export function createWebGL2(canvas,sprites,fail,volume=null,smooth=false) {
     else gl.disable(gl.DEPTH_TEST);
     gl.drawArraysInstanced(gl.TRIANGLES,0,6,particles.count);
   }
-  function draw({uniforms,vbo,detail,hd,batch,start=0,count,width,height,view,particles}) {
+  function draw({uniforms,vbo,pages,detail,hd,batch,start=0,count,width,height,view,particles}) {
     available();
     const w=gl.drawingBufferWidth,h=gl.drawingBufferHeight;
     const x=view ? (view.left!==undefined ? view.left : (view.x!==undefined ? view.x : 0)) : 0;
@@ -461,8 +461,10 @@ export function createWebGL2(canvas,sprites,fail,volume=null,smooth=false) {
       gl.disable(gl.BLEND);
       gl.bindBuffer(gl.UNIFORM_BUFFER,camera);
       gl.bufferSubData(gl.UNIFORM_BUFFER,0,uniforms,0,96);
-      gl.bindVertexArray(vbo.vao);
-      gl.drawArrays(gl.TRIANGLES,0,vbo.size/44);
+      for (const page of pages ?? [vbo]) {
+        gl.bindVertexArray(page.vao);
+        gl.drawArrays(gl.TRIANGLES,0,page.size/44);
+      }
     }
     drawParticles(particles,width,height,uniforms);
     if (post) {

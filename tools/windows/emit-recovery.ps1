@@ -139,7 +139,7 @@ public:
 #ifdef BE_PROFILE_IDS
               ,BePerformanceStream* perf
 #endif
-              ) {
+              ,float indirect=0) {
 #ifdef BE_PROFILE_IDS
         // A recovery retry belongs to the same frame; charge its wait to draw.
         if (perf) perf->beginDraw(count);
@@ -153,7 +153,7 @@ public:
 #ifdef BE_PROFILE_IDS
                          ,perf
 #endif
-            );
+                         ,indirect);
         })!=0;
     }
 };

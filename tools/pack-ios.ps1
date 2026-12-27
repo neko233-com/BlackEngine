@@ -74,7 +74,7 @@ if(!$embed.installed -or !$embed.compiler -or $embed.compiler.path -cne [IO.Path
     $embed.compiler.sha256 -cne (Get-FileHash -LiteralPath $wang -Algorithm SHA256).Hash.ToLowerInvariant() -or
     $embed.abiVersion -ne 2 -or
     $embed.headerSha256 -cne (Get-FileHash -LiteralPath "$PSScriptRoot/ios/WangEmbed.h" -Algorithm SHA256).Hash.ToLowerInvariant()) {
-    throw 'iOS export requires wang-embed Release 1.0.0 built by the selected Get-Wang compiler.'
+    throw 'iOS export requires wang-embed Release built by the selected Get-Wang compiler.'
 }
 $deviceEmbed=@($embed.targets | Where-Object {$_.triple -ceq 'aarch64-apple-ios'})
 $simulatorEmbed=@($embed.targets | Where-Object {$_.triple -ceq 'aarch64-apple-ios-sim'})
@@ -117,7 +117,7 @@ try {
     & "$PSScriptRoot/update-player.ps1" -Texture -Sprites:$Sprites -ValidatePayload ([IO.File]::ReadAllBytes("$player/default.betex")) -LayerCount ([ref]$depth)
     if ($null -ne $mainData) { [IO.File]::WriteAllBytes("$player/main.bemesh",$mainData) }
     $mesh = Get-Item -LiteralPath $BaseScene
-    if ($mesh.PSIsContainer -or $mesh.Length -gt 8650836) { throw 'Invalid embedded BE2 size' }
+    if ($mesh.PSIsContainer -or $mesh.Length -gt 138674680) { throw 'Invalid embedded mesh size' }
     $bytes = [IO.File]::ReadAllBytes($mesh.FullName)
     $required = 0
     & "$PSScriptRoot/update-player.ps1" -Scene -ValidatePayload $bytes -LayerCount ([ref]$required)
@@ -171,7 +171,7 @@ try {
     }
     Copy-Item -LiteralPath "$PSScriptRoot/ios/WangGame.swift" -Destination $player
     "let beSpritePipeline: Int32 = $([int]$Sprites.IsPresent)" | Add-Content "$player/SceneBuild.swift"
-    Copy-Item -LiteralPath "$PSScriptRoot/ios/WangEmbed.h" -Destination $player
+    Copy-Item -LiteralPath "$PSScriptRoot/ios/WangEmbed.h","$PSScriptRoot/GeometryPages.h" -Destination $player
     $deviceEmbedDir=[IO.Directory]::CreateDirectory("$temp/Embed/ios-device").FullName
     $simulatorEmbedDir=[IO.Directory]::CreateDirectory("$temp/Embed/ios-simulator").FullName
     Copy-Item -LiteralPath $deviceEmbed[0].library -Destination "$deviceEmbedDir/libwang_embed.a"
@@ -197,6 +197,7 @@ try {
     }
     @'
 #include "WangEmbed.h"
+#include "GeometryPages.h"
 #include <stdint.h>
 int32_t BEPrepare(void);
 int32_t BEGameEnabled(void);

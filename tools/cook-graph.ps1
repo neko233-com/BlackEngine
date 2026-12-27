@@ -124,7 +124,7 @@ function Cook-Snapshot([string]$Type,[string]$Source,[string]$Dest,[array]$Depen
 $inputs = [Dictionary[string,string]]::new([StringComparer]::Ordinal)
 $recipes = @{}
 $extensions = @{scene='bemesh'; texture='betex'; audio='beaudio'}
-$limits = @{scene=8650836; texture=16777228; audio=6291456}
+$limits = @{scene=138674680; texture=16777228; audio=6291456}
 $source = (Get-Item -LiteralPath $Graph).FullName
 if ([IO.FileInfo]::new($source).Length -gt 262144 -or [IO.File]::GetAttributes($source) -band [IO.FileAttributes]::ReparsePoint) {
     throw 'Invalid graph source'

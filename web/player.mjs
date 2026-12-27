@@ -1,4 +1,4 @@
-import {bakedGeometry, checkAtlas, checkEmbedded, decodeTexture, geometry, sceneLimit} from "./geometry.mjs";
+import {geometryPages, bakedGeometry, checkAtlas, checkEmbedded, decodeTexture, geometry, sceneLimit} from "./geometry.mjs";
 import {download, sha256, updateConfig, watchUpdates} from "./updates.mjs";
 import {audioPlayer} from "./audio.mjs";
 import {installMedia} from "./media.mjs";
@@ -153,7 +153,7 @@ async function start() {
   const {uniforms, vertices, maxLayer, behavior} = scene;
   if (useVsm) {
     const {createVirtualShadowMap3D} = await import("./virtual_shadow_map_3d.mjs");
-    const sun = new Float32Array(uniforms.subarray(3, 6));
+    const sun = new Float32Array(uniforms.subarray(16, 19));
     const len = Math.hypot(sun[0], sun[1], sun[2]);
     const dir = len > 0.0001 ? [sun[0] / len, sun[1] / len, sun[2] / len] : undefined;
     vsm = await createVirtualShadowMap3D(device, format, dir ? lightBasisOf(dir) : undefined);
@@ -266,7 +266,9 @@ async function start() {
     await initClusterPath(baked.clusters, vg.decodeGeometry(geometryBytes), vg.frameCamera, maskShader, vbShader);
     canvas.dataset.vgPages = String(baked.reports.length);
     canvas.dataset.vgLive = "0";
-  } else if (device && !sprites && useVsm) {
+  } else if (device && !sprites && useVsm && canvas.dataset.geometryPages === undefined) {
+    // The separate live-cluster visualization is an overlay. A paged Player
+    // already draws its scene with the original materials and pose bindings.
     const live = await import("./live_clusters.mjs");
     const [vbShader, maskShader] = await loader.run([
       {run: () => asset("visibility_buffer.wgsl").then(r => r.text())},
@@ -301,26 +303,28 @@ async function start() {
     }
   }
   function upload(data) {
-    if (gl) return gl.upload(data);
-    return stage(
-      () => device.createBuffer({size: data.byteLength, usage: GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST}),
-      buffer => { device.queue.writeBuffer(buffer, 0, data); return buffer; },
-    );
+    return geometryPages(data, page => {
+      if (gl) return gl.upload(page);
+      const buffer = device.createBuffer({size:page.byteLength, usage:GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST});
+      try { device.queue.writeBuffer(buffer,0,page); return buffer; }
+      catch (error) { buffer.destroy(); throw error; }
+    });
   }
   const batch = sprites ? new Float32Array(8192) : null;
   let count = 0;
   let vbo = sprites ? device?.createBuffer({size:batch.byteLength,usage:GPUBufferUsage.VERTEX|GPUBufferUsage.COPY_DST})
                     : await upload(vertices);
-  if (vsm && vertices.length >= 33) {
-    const casters = [];
-    const stride = Math.min(300, Math.floor(vertices.length / 33));
-    for (let i = 0; i < stride; i++) {
-      const o = i * 33;
-      for (const v of [0, 11, 22]) casters.push(vertices[o + v], vertices[o + v + 1], vertices[o + v + 2]);
+  function updateCasters(stream) {
+    if (!vsm) return;
+    const casters = new Float32Array(stream.length / 11 * 3);
+    for (let i = 0, j = 0; i < stream.length; i += 11) {
+      casters[j++] = stream[i]; casters[j++] = stream[i+1]; casters[j++] = stream[i+2];
     }
-    vsmBox = vsm.setCasterTriangles(new Float32Array(casters));
-    canvas.dataset.vsmCasters = String(stride);
+    vsmBox = vsm.setCasterTriangles(casters);
+    canvas.dataset.vsmCasters = String(casters.length / 9);
+    delete canvas.dataset.vsmDirty;
   }
+  updateCasters(vertices);
   const ubo = device?.createBuffer({size: sprites ? 8 : uniforms.byteLength, usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST});
   const sampler = sprites || gl ? null : device.createSampler({
     addressModeU: "repeat", addressModeV: "repeat", magFilter: "linear", minFilter: "linear",
@@ -481,14 +485,19 @@ async function start() {
         uniforms[24] = 0;
       }
       last = document.hidden ? undefined : now;
+      const pages = sprites ? null : vbo.select(uniforms);
+      if (pages) {
+        canvas.dataset.geometryResident=String(vbo.resident);
+        canvas.dataset.geometryVisible=String(pages.length);
+      }
       if (gl) {
-        gl.draw({uniforms,vbo,detail,batch:refreshed ? batch : null,count,
+        gl.draw({uniforms,vbo,pages,detail,batch:refreshed ? batch : null,count,
           width:canvas.width,height:canvas.height,particles:project?.particles});
       } else {
         device.queue.writeBuffer(ubo, 0, uniforms, 0, sprites ? 2 : uniforms.length);
         const encoder = device.createCommandEncoder();
-        if (computeGi && giDenoise && (canvas.dataset.giFrame === undefined || (ticks && Number(canvas.dataset.giFrame) % 30 === 0))) {
-          const sun = uniforms.subarray(3, 6);
+        if (computeGi && giDenoise && (canvas.dataset.giFrame === undefined || (ticks && vsmFrame % 30 === 0))) {
+          const sun = uniforms.subarray(16, 19);
           const len = Math.hypot(sun[0], sun[1], sun[2]);
           const sunDir = len > 0.0001 ? [sun[0]/len, sun[1]/len, sun[2]/len] : [0.35, 0.9, 0.25];
           device.queue.writeBuffer(computeGi.paramsBuffer, 0, computeGi.pack(sunDir));
@@ -524,10 +533,12 @@ async function start() {
           },
         });
         pass.setPipeline(pipeline);
-        pass.setVertexBuffer(0, vbo);
         pass.setBindGroup(0, detail.group);
-        if (sprites) pass.draw(6,count);
-        else pass.draw(vbo.size / 44);
+        if (sprites) { pass.setVertexBuffer(0,vbo); pass.draw(6,count); }
+        else for (const page of pages) {
+          pass.setVertexBuffer(0,page);
+          pass.draw(page.size / 44);
+        }
         drawParticles?.(pass,canvas.width,canvas.height,uniforms);
         pass.end();
         if (virtualGeometry && visibilityBuffer) {
@@ -621,6 +632,7 @@ async function start() {
       if (!accepted || failed) { next.destroy(); return; }
       const old = vbo;
       vbo = next;
+      updateCasters(values.subarray(table ? VERTEX_OFFSET : 21));
       uniforms.set(values.subarray(0, 21)); // Preserve aspect, animation and independent BE1 override.
       if (liveClusterBuilder && virtualGeometry && visibilityBuffer) {
         const built = liveClusterBuilder.buildLiveClusters(values.subarray(table ? VERTEX_OFFSET : 21));

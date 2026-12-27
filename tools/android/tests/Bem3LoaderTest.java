@@ -37,6 +37,8 @@ public final class Bem3LoaderTest {
         for (int i = 0; i < second * 33; ++i) buf.putFloat(at + i * 4, i % 33 == 6 ? 16777215f : 0f);
         float[] big = UpdateManifest.decodeScene(data, 1);
         check(big.length == prefix + triangles * 33, "65537 triangle decode");
+        check(Arrays.equals(big, UpdateManifest.bundledScene(new java.io.ByteArrayInputStream(data),
+            data.length, UpdateManifest.sha256(data), 1)), "bundled BEM3 mismatch");
 
         byte[] bad = Arrays.copyOf(data, data.length);
         bad[4] = 2;

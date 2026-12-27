@@ -109,12 +109,37 @@ try {
         }
     }
     $n = ((Get-Item -LiteralPath $tmp).Length/4 - 21 - $prefix)/33
-    if ($n -lt 1 -or $n -gt (65536-$prefix/33) -or $n % 1) { throw 'Invalid triangle count' }
-    if ($Bem3) {
+    if ($n -lt 1 -or $n -gt 1048576 -or $n % 1) { throw 'Invalid triangle count' }
+    # Keep legacy BE2 byte identity where possible. Larger GLB/MMD instances
+    # and explicit BEM3 exports use full-detail pages aligned to whole triangles.
+    if ($Bem3 -or $n + $prefix/33 -gt 65536) {
         $converted = "$tmp.bem3"
-        $null = Invoke-BeProcess $wang @('run',"$PSScriptRoot/../src/tools/ConvertBem3.wang",'--',$tmp,$converted,'65536') 120
-        [IO.File]::Delete($tmp)
-        $tmp = $converted
+        try {
+            $source = [IO.File]::OpenRead($tmp)
+            try {
+                $writer = [IO.BinaryWriter]::new([IO.File]::Open($converted,'CreateNew','Write','None'))
+                try {
+                    $page = 2048
+                    $writer.Write([Text.Encoding]::ASCII.GetBytes('BEM3'))
+                    $writer.Write([int]1)
+                    $writer.Write([int]($prefix -ne 0))
+                    $writer.Write([int][Math]::Ceiling($n / $page))
+                    $writer.Write([int]$n)
+                    $buffer = [byte[]]::new($page*132)
+                    $writer.Write([int]0)
+                    $header = (21+$prefix)*4
+                    $source.ReadExactly($buffer,0,$header)
+                    $writer.Write($buffer,0,$header)
+                    for ($first=0; $first -lt $n; $first+=$page) {
+                        $count = [Math]::Min($page,[int]($n-$first))
+                        $writer.Write([int]$count)
+                        $source.ReadExactly($buffer,0,$count*132)
+                        $writer.Write($buffer,0,$count*132)
+                    }
+                } finally { $writer.Dispose() }
+            } finally { $source.Dispose() }
+            [IO.File]::Move($converted,$tmp,$true)
+        } finally { [IO.File]::Delete($converted) }
     }
     [IO.File]::Move($tmp, $dest, $true)
     if ($null -ne $Dependencies) { $Dependencies.Value = $deps }

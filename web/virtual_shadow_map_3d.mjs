@@ -339,7 +339,12 @@ export class VirtualShadowMap3D {
   }
 
   setCasterTriangles(data, box = null) {
-    if (data.length > this.casterVertex.size || data.length % 9 !== 0) throw Error("invalid caster triangles");
+    if (!(data instanceof Float32Array) || data.length > 1048576*9 || data.length % 9 !== 0) throw Error("invalid caster triangles");
+    if (data.byteLength > this.casterVertex.size) {
+      const previous = this.casterVertex;
+      this.casterVertex = this.device.createBuffer({size:data.byteLength, usage:GPUBufferUsage.VERTEX | GPUBufferUsage.COPY_DST});
+      previous.destroy();
+    }
     this.device.queue.writeBuffer(this.casterVertex, 0, data);
     this.casterFloatCount = data.length;
     if (box) return box;

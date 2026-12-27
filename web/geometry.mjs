@@ -29,7 +29,7 @@ export function material(code) {
 
 export const BE2_MAX_TRIANGLES = 65536;
 export const BEM3_MAX_TRIANGLES = 1048576;
-export const sceneLimit = (21 + 33 * BEM3_MAX_TRIANGLES) * 4 + 65536 * 4 + 24;
+export const sceneLimit = (120 + 33 * BEM3_MAX_TRIANGLES) * 4 + 65536 * 4 + 24;
 
 function isBem3(bytes) {
   return bytes instanceof Uint8Array && bytes.length >= 24 &&
@@ -160,4 +160,79 @@ function initial(values, maxTriangles = BE2_MAX_TRIANGLES) {
   uniforms.set(values.subarray(0, 21));
   uniforms[23] = -1; // use the scene's own albedo until authenticated
   return {uniforms, vertices: values.subarray(start), maxLayer, behavior};
+}
+
+// Same 2048-triangle address space as GeometryPages.h. Backing data is the
+// validated CPU snapshot; GPU resources exist only for recently visible pages.
+export const pageTriangles = 2048;
+export function geometryPages(vertices, upload) {
+  if (!(vertices instanceof Float32Array) || !vertices.length || vertices.length % 33 ||
+      vertices.length > BEM3_MAX_TRIANGLES * 33) throw Error("invalid geometry page stream");
+  const pages = [];
+  for (let at=0; at<vertices.length; at+=pageTriangles*33) {
+    const v=vertices.subarray(at, at+pageTriangles*33);
+    const lo=[Infinity,Infinity,Infinity],hi=[-Infinity,-Infinity,-Infinity];
+    let actor=v[10]>>10, scale=1;
+    const spin=v[10]&1,px=v[7],pz=v[9];
+    for(let i=0;i<v.length;i+=11) {
+      if((v[i+10]>>10)!==actor || (v[i+10]&1)!==spin ||
+          ((spin || actor) && (px!==v[i+7] || pz!==v[i+9]))) actor=-1;
+      for(let j=0;j<3;j++) {
+        lo[j]=Math.min(lo[j],v[i+j]);
+        hi[j]=Math.max(hi[j],v[i+j]);
+        scale=Math.max(scale,Math.abs(v[i+j+7]));
+      }
+    }
+    const [x,y,z]=hi.map((h,i)=>(lo[i]+h)*0.5);
+    const r=Math.hypot(hi[0]-lo[0],hi[1]-lo[1],hi[2]-lo[2])*0.5+
+      1e-5*(scale+Math.abs(x)+Math.abs(y)+Math.abs(z));
+    pages.push({x,y,z,px,pz,r,spin,actor,v,buffer:null,cold:0});
+  }
+  const active=[];
+  return {
+    size:vertices.byteLength, count:pages.length, resident:0,
+    select(u) {
+      active.length=0;
+      for(const p of pages) {
+        if (pageVisible(p,u)) {
+          if(!p.buffer) { p.buffer=upload(p.v); this.resident++; }
+          p.cold=0;
+          active.push(p.buffer);
+        } else if(p.buffer && ++p.cold>=60) {
+          p.buffer.destroy(); p.buffer=null; this.resident--;
+        }
+      }
+      return active;
+    },
+    destroy() {
+      for(const p of pages) p.buffer?.destroy();
+      this.resident=0;
+      active.length=pages.length=0;
+    }
+  };
+}
+
+function pageVisible(p,u) {
+  if(p.actor<0) return true; // mixed poses
+  let {x,y,z}=p;
+  const pose=28+p.actor*4;
+  if(p.actor && u[pose+3]===100) return false;
+  if(p.spin || p.actor) {
+    const a=(p.spin?u[22]:0)+(p.actor?u[pose+3]:0), c=Math.cos(a), s=Math.sin(a);
+    const dx=x-p.px,dz=z-p.pz;
+    x=c*dx+s*dz+p.px; z=c*dz-s*dx+p.pz;
+    if(p.spin) y+=u[24];
+    if(p.actor) { x+=u[pose]; y+=u[pose+1]; z+=u[pose+2]; }
+  }
+  const r=p.r+1e-5*(1+Math.abs(x)+Math.abs(y)+Math.abs(z));
+  const c=Math.cos(u[28]),s=Math.sin(u[28]),wx=c*x+s*z,wz=c*z-s*x;
+  for(let k=0;k<3;k++) {
+    const f=k===0?u[21]*u[25]:k===1?u[25]:1;
+    for(let side=-1;side<=1;side+=2) {
+      const a=u[3]+side*f*u[k],b=u[7]+side*f*u[k+4],d=u[11]+side*f*u[k+8];
+      const dot=a*wx+b*y+d*wz+u[15]+side*f*u[k+12];
+      if(dot < -1e-5 && dot*dot>r*r*(a*a+b*b+d*d)) return false;
+    }
+  }
+  return true;
 }

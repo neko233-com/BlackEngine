@@ -161,7 +161,7 @@ final class UpdateManifest {
     // Length and digest are bound into the signed APK alongside the scene. A missing,
     // stale or malformed asset must fail the build profile, never fall back to a demo.
     static float[] bundledScene(java.io.InputStream source, int size, String expected, int layers) throws Exception {
-        if (size < 216 || size > MAX_MESH_BYTES || (size - 84) % 132 != 0)
+        if (size < 216 || size > MAX_MESH_BYTES)
             throw new IllegalArgumentException("bundled scene length");
         byte[] data = new byte[size];
         new java.io.DataInputStream(source).readFully(data);
@@ -223,7 +223,7 @@ final class UpdateManifest {
             at += count * 132;
             done += count;
         }
-        if (done != triangles || at != data.length) throw new IllegalArgumentException("BEM3 length");
+        if (done != triangles || at != data.length || (values[21] == -16777216f) != (flags == 1)) throw new IllegalArgumentException("BEM3 length");
         return values;
     }
 

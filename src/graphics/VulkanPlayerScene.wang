@@ -1,10 +1,17 @@
-// The first X11 Player profile draws untextured BE2/BEM3 color geometry.
+import "PageAssets.wang" as assets;
 // Projection follows the shared desktop scene ABI and keeps raster/depth on Vulkan.
 import "../core/SceneFormat.wang" as format;
 import "../platform/EmbeddedGame.wang" as gameplay;
 import "VulkanX11Mesh.wang" as vk;
 import "../runtime/DesktopFrame.wang" as desktop;
+import "GeometryPages.wang" as pages;
 @Version("1")
+
+fn Lit(channel:int64,intensity:float64,indirect:int64)->float64{
+    var scale=intensity+(indirect as float64)*(0.125/255.0);
+    if (scale>1.0) { scale=1.0; }
+    return (channel as float64)*scale/255.0;
+}
 
 pub class Vertex {
     x: float64;
@@ -20,10 +27,13 @@ pub class Scene {
     ok: bool;
     error: string;
     data: format.SceneStreamResult;
+    texture: assets.Texture;
     vertex: Vertex;
     width: int64;
     height: int64;
     count: int64;
+    visible: int64;
+    directory: List<pages.Page>;
     phase: int64;
     hasGame: bool;
     packet: desktop.Packet;
@@ -42,6 +52,7 @@ pub class Scene {
 
     pub fn Prepare(game: gameplay.Game) {
         self.packet.Prepare(game.poses,self.phase);
+        if (self.hasGame) { self.packet.light=game.Light(); }
     }
 
     pub fn Project(index: int64,game: gameplay.Game) -> bool {
@@ -101,9 +112,10 @@ pub class Scene {
         if (light > 1.0) { light = 1.0; }
         if (light < 0.0) { light = 0.0; }
         let color = data.Get(at+6) as int64;
-        self.vertex.r = ((color / 65536) as float64) * light / 255.0;
-        self.vertex.g = ((color / 256 % 256) as float64) * light / 255.0;
-        self.vertex.b = ((color % 256) as float64) * light / 255.0;
+        let gi=self.packet.light;
+        self.vertex.r=Lit(color/65536,light,gi/65536);
+        self.vertex.g=Lit(color/256%256,light,gi/256%256);
+        self.vertex.b=Lit(color%256,light,gi%256);
         return true;
     }
 
@@ -113,27 +125,38 @@ pub class Scene {
     }
 
     pub fn UploadPrepared(mesh: vk.Mesh) -> bool {
-        var i: int64 = 0;
-        while (i < self.count) {
-            if (!self.ProjectPrepared(i)) { return false; }
-            let v = self.vertex;
-            if (!mesh.Vertex(i,v.x,v.y,v.z,v.w,v.r,v.g,v.b,1.0)) { return false; }
-            i += 1;
+        if (self.width<=0 || self.height<=0 || !self.ok) { return false; }
+        let aspect=(self.height as float64)/(self.width as float64);
+        var fit=1.0;
+        if (self.hasGame && aspect>1.0) { fit=1.0/aspect; }
+        if (!mesh.BeginPages(self.directory.Len())) { return false; }
+        var index:int32=0;
+        while (index<self.directory.Len()) {
+            if (!mesh.Queue(index,self.directory.Get(index),self.data.values,self.packet,aspect,fit)) { return false; }
+            index+=1;
         }
+        self.visible=mesh.queued;
         return true;
     }
 }
 
 pub fn Read(data: bytes,hasGame: bool) -> Scene {
+    return ReadWithTexture(data,hasGame,"");
+}
+
+pub fn ReadWithTexture(data:bytes,hasGame:bool,path:string)->Scene {
+    let texture=assets.Load(path);
     let decoded = format.DecodeSceneBytes(data);
     var error = decoded.error;
     if (decoded.behavior) { error = "Linux Vulkan scene behavior tables are unavailable"; }
     // Without a texture asset, the engine's first layer is solid white.
-    if (decoded.max_layer > 1) { error = "Linux Vulkan texture layers are unavailable"; }
-    if (decoded.triangles > 65536) { error = "Linux Vulkan Player vertex limit exceeded"; }
-    let result = new Scene {ok:decoded.ok && error=="",error:error,data:decoded,
+    if (texture.layers<1 || decoded.max_layer>texture.layers) { error = "Invalid or missing Vulkan texture layers"; }
+    let result = new Scene {ok:decoded.ok && error=="",error:error,data:decoded,texture:texture,
         vertex:new Vertex {x:0.0,y:0.0,z:0.0,w:1.0,r:0.0,g:0.0,b:0.0},
-        width:0,height:0,count:0,phase:0,hasGame:hasGame,packet:desktop.Empty()};
-    if (result.ok) { result.count = result.data.triangles*3; }
+        width:0,height:0,count:0,visible:0,directory:List.New(),phase:0,hasGame:hasGame,packet:desktop.Empty()};
+    if (result.ok) {
+        result.count=result.data.triangles*3;
+        result.directory=pages.Directory(result.data.values,21);
+    }
     return result;
 }

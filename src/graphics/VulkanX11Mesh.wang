@@ -1,11 +1,14 @@
-// Reusable Vulkan color mesh. Vertices contain a homogeneous clip position
-// and RGBA. The renderer rasterizes and tests D32 depth on the Vulkan device.
+// A device-local draw list with immutable object-space ranges in one mapped
+// vertex buffer. Poses change through 128-byte Vulkan 1.0 push constants.
+import "GeometryPages.wang" as pages;
+import "../runtime/DesktopFrame.wang" as desktop;
+import "PageAssets.wang" as assets;
 import "VulkanX11Present.wang" as present;
 import "Swapchain.wang" as wsi;
 
 @Version("1")
 
-let STRIDE: int64 = 32;
+let STRIDE: int64 = 44;
 let D32: int64 = 126;
 let PRESENT_LAYOUT: int64 = 1000001002;
 
@@ -37,11 +40,22 @@ fn MemoryType(properties: ptr,bits: int64,required: int64) -> int64 {
     return -1;
 }
 
+class Draw {
+    first:int64;
+    count:int64;
+    ready:bool;
+    constants:ptr;
+}
+
 pub class Mesh {
+    draws:List<Draw>;
+    queued:int64;
+    uploaded:int64;
     error: string;
     work: ptr;
     mapped: ptr;
     capacity: int64;
+    detail:ptr; detailMemory:ptr; detailLayout:ptr; detailPool:ptr; detailSet:ptr;
     vertexBuffer: ptr;
     vertexMemory: ptr;
     depthImage: ptr;
@@ -206,13 +220,75 @@ pub class Mesh {
         return Ptr.LoadPtr(out);
     }
 
+    fn MakeDetail(host:present.Presenter,props:ptr,atlas:assets.Texture)->bool {
+        let dev=host.device;
+        let work=self.Work(128);
+        let out=Ptr.Add(work,112);
+        let size=atlas.Size();
+        Ptr.StoreI32(work,12);
+        Ptr.StoreI64(Ptr.Add(work,24),size);
+        Ptr.StoreI32(Ptr.Add(work,32),32); // STORAGE_BUFFER
+        if (!self.Check("detail buffer",Ptr.CallI32(host.Proc("vkCreateBuffer"),dev,work,Ptr.Null(),out))) { return false; }
+        self.detail=Ptr.LoadPtr(out);
+        Ptr.CallVoid(host.Proc("vkGetBufferMemoryRequirements"),dev,self.detail,work);
+        self.detailMemory=self.Allocate(host,props,work,6);
+        if (Ptr.IsNull(self.detailMemory) ||
+            !self.Check("bind detail",Ptr.CallI32(host.Proc("vkBindBufferMemory"),dev,self.detail,self.detailMemory,0)) ||
+            !self.Check("map detail",Ptr.CallI32(host.Proc("vkMapMemory"),dev,self.detailMemory,0,size,0,out))) { return false; }
+        atlas.Store(Ptr.LoadPtr(out));
+        Ptr.CallVoid(host.Proc("vkUnmapMemory"),dev,self.detailMemory);
+        self.Work(128);
+        Ptr.StoreI32(work,32); // VkDescriptorSetLayoutCreateInfo
+        Ptr.StoreI32(Ptr.Add(work,20),1);
+        Ptr.StorePtr(Ptr.Add(work,24),Ptr.Add(work,64));
+        Ptr.StoreI32(Ptr.Add(work,68),7);
+        Ptr.StoreI32(Ptr.Add(work,72),1);
+        Ptr.StoreI32(Ptr.Add(work,76),16);
+        if (!self.Check("detail layout",Ptr.CallI32(host.Proc("vkCreateDescriptorSetLayout"),dev,work,Ptr.Null(),out))) { return false; }
+        self.detailLayout=Ptr.LoadPtr(out);
+        self.Work(128);
+        Ptr.StoreI32(work,33); // VkDescriptorPoolCreateInfo
+        Ptr.StoreI32(Ptr.Add(work,20),1);
+        Ptr.StoreI32(Ptr.Add(work,24),1);
+        Ptr.StorePtr(Ptr.Add(work,32),Ptr.Add(work,64));
+        Ptr.StoreI32(Ptr.Add(work,64),7);
+        Ptr.StoreI32(Ptr.Add(work,68),1);
+        if (!self.Check("detail pool",Ptr.CallI32(host.Proc("vkCreateDescriptorPool"),dev,work,Ptr.Null(),out))) { return false; }
+        self.detailPool=Ptr.LoadPtr(out);
+        self.Work(128);
+        Ptr.StoreI32(work,34);
+        Ptr.StorePtr(Ptr.Add(work,16),self.detailPool);
+        Ptr.StoreI32(Ptr.Add(work,24),1);
+        Ptr.StorePtr(Ptr.Add(work,32),Ptr.Add(work,64));
+        Ptr.StorePtr(Ptr.Add(work,64),self.detailLayout);
+        if (!self.Check("detail set",Ptr.CallI32(host.Proc("vkAllocateDescriptorSets"),dev,work,out))) { return false; }
+        self.detailSet=Ptr.LoadPtr(out);
+        self.Work(128);
+        Ptr.StoreI32(work,35); // VkWriteDescriptorSet
+        Ptr.StorePtr(Ptr.Add(work,16),self.detailSet);
+        Ptr.StoreI32(Ptr.Add(work,32),1);
+        Ptr.StoreI32(Ptr.Add(work,36),7);
+        Ptr.StorePtr(Ptr.Add(work,48),Ptr.Add(work,72));
+        Ptr.StorePtr(Ptr.Add(work,72),self.detail);
+        Ptr.StoreI64(Ptr.Add(work,88),size);
+        Ptr.CallVoid(host.Proc("vkUpdateDescriptorSets"),dev,1,work,0,Ptr.Null());
+        return true;
+    }
+
     fn MakePipeline(host: present.Presenter,vertex: ptr,fragment: ptr) -> bool {
-        let work = self.Work(800);
+        let work = self.Work(864);
         Ptr.StoreI32(work,30);
+        Ptr.StoreI32(Ptr.Add(work,20),1);
+        Ptr.StorePtr(Ptr.Add(work,24),Ptr.Add(work,64));
+        Ptr.StorePtr(Ptr.Add(work,64),self.detailLayout);
+        Ptr.StoreI32(Ptr.Add(work,32),1);
+        Ptr.StorePtr(Ptr.Add(work,40),Ptr.Add(work,72));
+        Ptr.StoreI32(Ptr.Add(work,72),1); // VK_SHADER_STAGE_VERTEX_BIT
+        Ptr.StoreI32(Ptr.Add(work,80),128);
         let out = Ptr.Add(work,792);
         if (!self.Check("vkCreatePipelineLayout",Ptr.CallI32(host.Proc("vkCreatePipelineLayout"),host.device,work,Ptr.Null(),out))) { return false; }
         self.pipeLayout = Ptr.LoadPtr(out);
-        self.Work(800);
+        self.Work(864);
         let entry = Ptr.ToCstr("main");
         let stages = Ptr.Add(work,144);
         Ptr.StoreI32(stages,18);
@@ -226,17 +302,20 @@ pub class Mesh {
         Ptr.StorePtr(Ptr.Add(fs,32),entry);
         let vici = Ptr.Add(work,240);
         let binding = Ptr.Add(work,288);
-        let attributes = Ptr.Add(work,304);
+        let attributes = Ptr.Add(work,800);
         Ptr.StoreI32(vici,19);
         Ptr.StoreI32(Ptr.Add(vici,20),1);
         Ptr.StorePtr(Ptr.Add(vici,24),binding);
-        Ptr.StoreI32(Ptr.Add(vici,32),2);
+        Ptr.StoreI32(Ptr.Add(vici,32),3);
         Ptr.StorePtr(Ptr.Add(vici,40),attributes);
         Ptr.StoreI32(Ptr.Add(binding,4),STRIDE);
         Ptr.StoreI32(Ptr.Add(attributes,8),109); // R32G32B32A32_SFLOAT
         Ptr.StoreI32(Ptr.Add(attributes,16),1);
         Ptr.StoreI32(Ptr.Add(attributes,24),109);
         Ptr.StoreI32(Ptr.Add(attributes,28),16);
+        Ptr.StoreI32(Ptr.Add(attributes,32),2);
+        Ptr.StoreI32(Ptr.Add(attributes,40),106); // R32G32B32_SFLOAT
+        Ptr.StoreI32(Ptr.Add(attributes,44),32);
         let input = Ptr.Add(work,336);
         Ptr.StoreI32(input,20);
         Ptr.StoreI32(Ptr.Add(input,20),3); // TRIANGLE_LIST
@@ -291,16 +370,22 @@ pub class Mesh {
     }
 
     pub fn Open(host: present.Presenter,info: wsi.WsiInfo,capacity: int64,vertex: bytes,fragment: bytes) -> bool {
+        return self.OpenTextured(host,info,capacity,vertex,fragment,assets.Load(""));
+    }
+
+    pub fn OpenTextured(host: present.Presenter,info: wsi.WsiInfo,capacity: int64,vertex: bytes,fragment: bytes,atlas:assets.Texture) -> bool {
+        if (atlas.layers<1) { self.error="Invalid texture";return false; }
         if (!Ptr.IsNull(self.work)) { self.error = "Vulkan mesh is already open"; return false; }
         if (!info.ok || Ptr.IsNull(host.device) || capacity < 3 || capacity > 3145728 || !ValidShader(vertex) || !ValidShader(fragment)) {
             self.error = "Vulkan mesh requires a live swapchain, valid shaders and a bounded vertex capacity";
             return false;
         }
-        let commands: List<string> = ["vkCreateBuffer","vkDestroyBuffer","vkGetBufferMemoryRequirements","vkAllocateMemory","vkFreeMemory",
+        let commands: List<string> = ["vkCreateDescriptorPool","vkDestroyDescriptorPool","vkCreateDescriptorSetLayout","vkDestroyDescriptorSetLayout",
+            "vkAllocateDescriptorSets","vkUpdateDescriptorSets","vkCmdBindDescriptorSets","vkCreateBuffer","vkDestroyBuffer","vkGetBufferMemoryRequirements","vkAllocateMemory","vkFreeMemory",
             "vkBindBufferMemory","vkMapMemory","vkUnmapMemory","vkCreateImage","vkDestroyImage","vkGetImageMemoryRequirements","vkBindImageMemory",
             "vkCreateImageView","vkDestroyImageView","vkCreateRenderPass","vkDestroyRenderPass","vkCreateFramebuffer","vkDestroyFramebuffer",
             "vkCreateShaderModule","vkDestroyShaderModule","vkCreatePipelineLayout","vkDestroyPipelineLayout","vkCreateGraphicsPipelines","vkDestroyPipeline",
-            "vkCmdBeginRenderPass","vkCmdEndRenderPass","vkCmdBindPipeline","vkCmdBindVertexBuffers","vkCmdDraw"];
+            "vkCmdBeginRenderPass","vkCmdEndRenderPass","vkCmdPushConstants","vkCmdBindPipeline","vkCmdBindVertexBuffers","vkCmdDraw"];
         var i: int32 = 0;
         while (i < commands.Len()) {
             let name = commands.Get(i);
@@ -310,13 +395,13 @@ pub class Mesh {
         let memory = info.InstanceProc("vkGetPhysicalDeviceMemoryProperties");
         let formats = info.InstanceProc("vkGetPhysicalDeviceFormatProperties");
         if (Ptr.IsNull(memory) || Ptr.IsNull(formats)) { self.error = "Vulkan mesh physical device queries unavailable"; return false; }
-        self.work = Ptr.Alloc(800);
+        self.work = Ptr.Alloc(864);
         self.capacity = capacity;
         let props = Ptr.Alloc(520);
         Ptr.CallVoid(memory,info.physical_device,props);
         Ptr.CallVoid(formats,info.physical_device,D32,self.work);
         let depth = (Ptr.LoadI32(Ptr.Add(self.work,4))/512) % 2 == 1;
-        let allocated = depth && self.MakeVertexBuffer(host,props) && self.MakeDepth(host,props);
+        let allocated = depth && self.MakeDetail(host,props,atlas) && self.MakeVertexBuffer(host,props) && self.MakeDepth(host,props);
         Ptr.Free(props);
         if (!depth) { self.error = "Vulkan mesh requires D32 depth attachment support"; }
         if (!allocated || !self.MakePass(host)) { self.Close(host); return false; }
@@ -340,12 +425,82 @@ pub class Mesh {
         WriteF32(Ptr.Add(dst,20),g);
         WriteF32(Ptr.Add(dst,24),b);
         WriteF32(Ptr.Add(dst,28),a);
+        Ptr.StoreI32(Ptr.Add(dst,32),0);
+        Ptr.StoreI32(Ptr.Add(dst,36),0);
+        Ptr.StoreI32(Ptr.Add(dst,40),0);
         return true;
+    }
+
+    // A new scene opens a new mesh. On camera or pose changes reuse both
+    // the static vertices and the original per-page matrix/light constants.
+    pub fn BeginPages(count:int32)->bool{
+        if(Ptr.IsNull(self.mapped) || count<=0 || (count as int64)>self.capacity/3){return false;}
+        if(self.draws.Len()==0){
+            while(self.draws.Len()<count){
+                self.draws.Push(new Draw{first:0,count:0,ready:false,constants:Ptr.Null()});
+            }
+        }
+        if(self.draws.Len()!=count){return false;}
+        self.queued=0;
+        return true;
+    }
+
+    pub fn Queue(index:int32,p:pages.Page,v:List<float64>,packet:desktop.Packet,aspect:float64,fit:float64)->bool{
+        if(index<0 || index>=self.draws.Len() || p.first<21 || p.vertices<=0 || p.vertices%3!=0 ||
+           (p.first-21)%33!=0 || (p.first as int64)+p.vertices*11>v.Len()){return false;}
+        let draw=self.draws.Get(index);
+        draw.ready=false;
+        if(!p.Place(packet) || !p.Visible(v,aspect,fit)){return true;}
+        let first=((p.first-21)/11) as int64;
+        if(first+p.vertices>self.capacity){return false;}
+        if(Ptr.IsNull(draw.constants)){
+            draw.constants=Ptr.Alloc(128);
+            if(Ptr.IsNull(draw.constants)){return false;}
+            draw.first=first; draw.count=p.vertices;
+            var i:int32=0;
+            while(i<16){WriteF32(Ptr.Add(draw.constants,(i as int64)*4),v.Get(i));i+=1;}
+            while(i<20){WriteF32(Ptr.Add(draw.constants,96+((i-16) as int64)*4),v.Get(i));i+=1;}
+            WriteF32(Ptr.Add(draw.constants,76),1.0);
+            WriteF32(Ptr.Add(draw.constants,120),v.Get(20));
+            let dst=Ptr.Add(self.mapped,first*STRIDE);
+            var at:int64=0;
+            while(at<p.vertices*11){
+                WriteF32(Ptr.Add(dst,at*4),v.Get(p.first+(at as int32)));
+                at+=1;
+            }
+            self.uploaded+=p.vertices;
+        }
+        if(draw.first!=first || draw.count!=p.vertices){return false;}
+        let f=draw.constants;
+        WriteF32(Ptr.Add(f,64),p.tx);WriteF32(Ptr.Add(f,68),p.ty);WriteF32(Ptr.Add(f,72),p.tz);
+        WriteF32(Ptr.Add(f,80),p.c);WriteF32(Ptr.Add(f,84),p.s);
+        var c=1.0;var s=0.0;
+        if(p.spin || p.actor>0){
+            var j=p.actor*4;
+            if(p.spin){j+=2;}
+            c=packet.rotations.Get(j+1);s=packet.rotations.Get(j);
+        }
+        WriteF32(Ptr.Add(f,88),c); WriteF32(Ptr.Add(f,92),s);
+        WriteF32(Ptr.Add(f,112),aspect*fit);WriteF32(Ptr.Add(f,116),-fit);
+        WriteF32(Ptr.Add(f,124),packet.light as float64);
+        draw.ready=true;
+        self.queued+=p.vertices;
+        return true;
+    }
+
+    pub fn ClearPages(){
+        var index:int32=0;
+        while(index<self.draws.Len()){
+            let draw=self.draws.Get(index);
+            if(!Ptr.IsNull(draw.constants)){Ptr.Free(draw.constants);draw.constants=Ptr.Null();}
+            index+=1;
+        }
+        self.draws=List.New();self.queued=0;self.uploaded=0;
     }
 
     pub fn Record(host: present.Presenter,vertices: int64) -> bool {
         if (!host.recording || Ptr.IsNull(self.pipeline) || host.imageIndex < 0 || host.imageIndex >= self.framebuffers.Len() ||
-            vertices < 0 || vertices > self.capacity || vertices % 3 != 0) {
+            (self.draws.Len()>0 && self.queued!=vertices) || vertices < 0 || vertices > self.capacity || vertices % 3 != 0) {
             self.error = "Vulkan mesh draw has no active frame or a bad vertex count";
             return false;
         }
@@ -366,10 +521,28 @@ pub class Mesh {
         Ptr.CallVoid(host.Proc("vkCmdBeginRenderPass"),host.command,work,0);
         if (vertices > 0) {
             Ptr.CallVoid(host.Proc("vkCmdBindPipeline"),host.command,0,self.pipeline);
+            let descriptor=Ptr.Add(work,96);
+            Ptr.StorePtr(descriptor,self.detailSet);
+            Ptr.CallVoid(host.Proc("vkCmdBindDescriptorSets"),host.command,0,self.pipeLayout,0,1,descriptor,0,Ptr.Null());
             let buffer = Ptr.Add(work,96);
             Ptr.StorePtr(buffer,self.vertexBuffer);
             Ptr.CallVoid(host.Proc("vkCmdBindVertexBuffers"),host.command,0,1,buffer,Ptr.Add(work,104));
-            Ptr.CallVoid(host.Proc("vkCmdDraw"),host.command,vertices,1,0,0);
+            let push=host.Proc("vkCmdPushConstants");
+            let issue=host.Proc("vkCmdDraw");
+            if(self.draws.Len()==0){
+                Ptr.CallVoid(push,host.command,self.pipeLayout,1,0,128,self.Work(128));
+                Ptr.CallVoid(issue,host.command,vertices,1,0,0);
+            }else{
+                var index:int32=0;
+                while(index<self.draws.Len()){
+                    let item=self.draws.Get(index);
+                    if(item.ready){
+                        Ptr.CallVoid(push,host.command,self.pipeLayout,1,0,128,item.constants);
+                        Ptr.CallVoid(issue,host.command,item.count,1,item.first,0);
+                    }
+                    index+=1;
+                }
+            }
         }
         Ptr.CallVoid(host.Proc("vkCmdEndRenderPass"),host.command);
         return true;
@@ -387,6 +560,12 @@ pub class Mesh {
         self.colorViews.Clear();
         if (!Ptr.IsNull(self.pipeline)) { Ptr.CallVoid(host.Proc("vkDestroyPipeline"),dev,self.pipeline,Ptr.Null()); }
         if (!Ptr.IsNull(self.pipeLayout)) { Ptr.CallVoid(host.Proc("vkDestroyPipelineLayout"),dev,self.pipeLayout,Ptr.Null()); }
+        if (!Ptr.IsNull(self.detailPool)) { Ptr.CallVoid(host.Proc("vkDestroyDescriptorPool"),dev,self.detailPool,Ptr.Null()); }
+        if (!Ptr.IsNull(self.detailLayout)) { Ptr.CallVoid(host.Proc("vkDestroyDescriptorSetLayout"),dev,self.detailLayout,Ptr.Null()); }
+        if (!Ptr.IsNull(self.detail)) { Ptr.CallVoid(host.Proc("vkDestroyBuffer"),dev,self.detail,Ptr.Null()); }
+        if (!Ptr.IsNull(self.detailMemory)) { Ptr.CallVoid(host.Proc("vkFreeMemory"),dev,self.detailMemory,Ptr.Null()); }
+        self.detail=Ptr.Null();self.detailMemory=Ptr.Null();self.detailPool=Ptr.Null();
+        self.detailLayout=Ptr.Null();self.detailSet=Ptr.Null();
         if (!Ptr.IsNull(self.renderPass)) { Ptr.CallVoid(host.Proc("vkDestroyRenderPass"),dev,self.renderPass,Ptr.Null()); }
         if (!Ptr.IsNull(self.depthView)) { Ptr.CallVoid(host.Proc("vkDestroyImageView"),dev,self.depthView,Ptr.Null()); }
         if (!Ptr.IsNull(self.depthImage)) { Ptr.CallVoid(host.Proc("vkDestroyImage"),dev,self.depthImage,Ptr.Null()); }
@@ -394,6 +573,7 @@ pub class Mesh {
         if (!Ptr.IsNull(self.mapped)) { Ptr.CallVoid(host.Proc("vkUnmapMemory"),dev,self.vertexMemory); }
         if (!Ptr.IsNull(self.vertexBuffer)) { Ptr.CallVoid(host.Proc("vkDestroyBuffer"),dev,self.vertexBuffer,Ptr.Null()); }
         if (!Ptr.IsNull(self.vertexMemory)) { Ptr.CallVoid(host.Proc("vkFreeMemory"),dev,self.vertexMemory,Ptr.Null()); }
+        self.ClearPages();
         Ptr.Free(self.work);
         self.work = Ptr.Null();
         self.mapped = Ptr.Null();
@@ -410,6 +590,7 @@ pub class Mesh {
 
 pub fn New() -> Mesh {
     let nil = Ptr.Null();
-    return new Mesh {error:"",work:nil,mapped:nil,capacity:0,vertexBuffer:nil,vertexMemory:nil,depthImage:nil,depthMemory:nil,
+    return new Mesh {draws:List.New(),queued:0,uploaded:0,error:"",work:nil,mapped:nil,capacity:0,detail:nil,detailMemory:nil,detailLayout:nil,
+        detailPool:nil,detailSet:nil,vertexBuffer:nil,vertexMemory:nil,depthImage:nil,depthMemory:nil,
         depthView:nil,colorViews:List.New(),framebuffers:List.New(),renderPass:nil,pipeLayout:nil,pipeline:nil};
 }

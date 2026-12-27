@@ -26,11 +26,10 @@ if(!(Test-Path -LiteralPath (Join-Path $wangRepo 'crates/wang-embed/Cargo.toml')
 }
 $git=Get-Command git -CommandType Application -ErrorAction SilentlyContinue|Select-Object -First 1
 if(!$git){throw 'Git is required to pin the sibling Wang Embed source commit'}
-$versionText=(& $wangItem.FullName '--version' 2>&1|Out-String).Trim()
-if($LASTEXITCODE -or $versionText -notmatch '(?m)^wang\s+(\d+\.\d+\.\d+)\s*$'){throw 'Could not read the current Wang Release version'}
-$releaseVersion=$Matches[1];$releaseTag="v$releaseVersion"
-$releaseCommit=(& $git.Source -C $wangRepo rev-list -n 1 $releaseTag 2>&1|Out-String).Trim()
-if($LASTEXITCODE -or $releaseCommit -cnotmatch '\A[0-9a-f]{40}\z'){throw "Current Wang Release source tag is missing: $releaseTag"}
+$pin=Get-BeEmbedSource $wangRepo $wang
+$releaseVersion=$pin.Version
+$releaseTag=$pin.Label
+$releaseCommit=$pin.Commit
 $wangSourceCommit=(& $git.Source -C $wangRepo rev-parse HEAD 2>&1 | Out-String).Trim()
 if($LASTEXITCODE -or $wangSourceCommit -cnotmatch '\A[0-9a-f]{40}\z'){throw 'Could not read current sibling Wang source commit'}
 $wangSourceStatus=(& $git.Source -C $wangRepo status --porcelain --untracked-files=all 2>&1 | Out-String).Trim()
@@ -259,7 +258,7 @@ $archive=Join-Path $sourceTemp 'wang-release.tar'
 $libraries=[Collections.Generic.List[object]]::new()
 $timer=[Diagnostics.Stopwatch]::StartNew()
 try{
-    & $git.Source -C $wangRepo archive '--format=tar' "--output=$archive" $releaseTag
+    & $git.Source -C $wangRepo archive '--format=tar' "--output=$archive" $releaseCommit
     if($LASTEXITCODE -or !(Test-RegularFile $archive)){throw "Could not archive matching Wang Release source $releaseTag"}
     $tar=Get-Command tar -CommandType Application -ErrorAction SilentlyContinue|Select-Object -First 1
     if(!$tar){throw 'tar is required to materialize the pinned Wang Release source archive'}

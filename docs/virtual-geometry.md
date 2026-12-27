@@ -2,6 +2,25 @@
 
 参考三js-nanites 的 cluster 层级与屏幕误差 LOD 思路，**不是 UE5 Nanite**。纯 Wang、int64 Q16 定点、确定性、无全局可变。
 
+## 导入模型的自动分页
+
+`tools/cook-scene.ps1` 把活动节点、模型实例和基础几何合并成完整三角形流。支持已有导入器能转换成该流的模型，包括 GLB 和经转换的 MMD 资产。无需给每个模型手写分页清单。模型索引、顶点顺序、颜色、材质、枢轴和角色绑定保持原样。
+
+- 可放入 BE2 的场景保持原有文件字节，运行时也会分页。超过 BE2 容量时自动选择 BEM3，也可用 `-Bem3` 显式输出。每页最多 2,048 个三角形，尾页保留实际数量。一个场景最多 1,048,576 个三角形，超限会报错。独立签名更新仍遵守原 BE2 协议。
+- 视锥测试使用完整包围球，考虑相机旋转、角色运动、枢轴和竖屏适配。无法通过同一个刚体变换安全判断的混合页保留绘制。分页本身不做减面、纹理降采样或分辨率缩放。
+- iOS、macOS、Android、Windows 和 Web 按可见性创建 GPU 页，连续 60 帧不可见后可释放。GPU 在途命令仍持有资源。Linux 在打开场景时预留一块映射缓冲区，按首次可见写入各页，后续只更新姿态和光照常量。桌面音效使用 macOS 的 NSSound 或 Linux 的 SDL2。
+- 运行时保留 CPU 场景数据。此路径的分页用于绘制和 GPU 上传，磁盘或网络上的独立页、层级 LOD 和误差阈值由下文的可选模块处理。光照探针、阴影和几何绘制的预算彼此独立。
+- 跨平台原生 Embed 源码由 `Get-BeEmbedSource` 解析。Wang 1.0.5 对应提交 `3465f4ee56578bbb570256fe11b534818c506a25`。其他版本要求同版本发布标签。构建检查工作区版本和 ABI 头文件，缓存同时校验编译器和库摘要。Windows 已安装 SDK 继续验证发行包收据。
+
+在引擎根目录运行以下无窗口回归。大场景用例通过真实 GLB 导入验证自动格式切换、尾页和损坏数据拒绝。
+
+```sh
+pwsh -NoProfile -File tools/test-geometry-pages.ps1
+pwsh -NoProfile -File tools/test-scene-format.ps1
+../wang/target/release/wang test tests/GeometryPages.test.wang --native --strict
+node --test web/geometry-pages.test.mjs
+```
+
 ## 接口
 
 `ClusterAdd / TriAdd / BuildHierarchy / Select / SelectHierarchy / SelectFrustum / Render / MeshNew / CameraNew / CameraSetFrustum / QOne`，公开 API PascalCase。

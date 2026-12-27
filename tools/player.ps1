@@ -230,7 +230,6 @@ if ($Graph) {
     $Audio = $plan.Selected['audio']
 }
 if($Target -eq 'macos'){
-    if($Texture -or $Audio){throw 'macOS Metal Player currently supports untextured scenes with no audio bank.'}
     if($Project -and ($Scene -cne $plan.MainScene -or $plan.Selected.rgb -cne $plan.MainTint)){
         throw 'macOS Metal Player currently supports only the project main scene and tint.'
     }
@@ -418,7 +417,10 @@ try {
     }
     [void][IO.Directory]::CreateDirectory($OutDir)
     # Diagnostics belong to the build process, never to the player's allowlisted output.
-    Invoke-BeProcess (Get-Wang) @('check',$entry,'--strip-editor') 120 -SlotWaitSeconds 30 | ForEach-Object { Write-Verbose $_ }
+    # macOS stages its pinned Metal host and display constants in pack-macos.
+    if ($Target -ne 'macos') {
+        Invoke-BeProcess (Get-Wang) @('check',$entry,'--strip-editor') 120 -SlotWaitSeconds 30 | ForEach-Object { Write-Verbose $_ }
+    }
     $feed = @{ UpdateUrl=$UpdateUrl; PublicKey=$PublicKey }
     if ($Bundle) { $feed.Bundle = $true }
     # A local palette chooses embedded content only, not the remote selector.

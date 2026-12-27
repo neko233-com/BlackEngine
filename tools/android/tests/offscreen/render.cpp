@@ -22,11 +22,13 @@ int main() try {
         tex.w = tex.h = 512;
         tex.layers = 1;
         Mesh &m = r.meshes[1];
-        m.count = 3;
-        r.buffer(m.vertices, 33 * 4, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
         float data[33] = {-1,       -1, 0, 0, 1, 0, 16711680, 0, 0, 0, 0, 1,        -1, 0, 0, 1, 0,
                           16711680, 0,  0, 0, 0, 0, 1,        0, 0, 1, 0, 16711680, 0,  0, 0, 0};
-        memcpy(m.vertices.map, data, sizeof(data));
+        // The first, completely offscreen page must never be uploaded.
+        m.source.resize(BE_PAGE_VERTICES * 11);
+        for (int i=0; i<BE_PAGE_VERTICES; ++i) m.source[i*11]=5;
+        m.source.insert(m.source.end(), data, data+33);
+        m.index();
         for (int i = 0; i < 4; ++i)
             m.constants[i * 5] = 1;
         for (int frame = 0; frame < 6; ++frame) {
@@ -42,6 +44,10 @@ int main() try {
             float sprite[] = {.5, .5, .6, .6, 0, 16711680, 1, 0};
             float fx[] = {0, 0, -.2, 1, .3, .3, 65280, 1};
             assert(r.begin(w, h, 1, 1, u, sprite, 1));
+            if (!r.sprites) {
+                assert(m.pages.size()==2 && !m.pages[0].vertices.buffer);
+                assert(m.pages[1].vertices.buffer && m.pages[1].bounds.count==3);
+            }
             if (!r.probe) {
                 if (r.particles)
                     r.emit(fx, 1, frame % 2);

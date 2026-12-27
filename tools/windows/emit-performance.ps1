@@ -44,6 +44,7 @@ class BePerformanceStream {
         unsigned map,mesh,meshVersion,textureVersion;
         int commits;
         float constants[96];
+        float indirect=0;
         std::vector<float> instances;
 #ifdef BE_PARTICLES
         std::vector<float> fx;
@@ -91,12 +92,13 @@ public:
 #ifdef BE_PARTICLES
                   ,const BeParticleBatch& fx
 #endif
-                  ) {
+                  ,float indirect=0) {
         if (!history) return;
         auto& f=history[latest%capacity];
         f.id=0;
         f.width=w; f.height=h; f.map=map; f.mesh=mesh; f.count=count;
         f.commits=commits; f.meshVersion=meshVersion; f.textureVersion=textureVersion;
+        f.indirect=indirect;
         std::memcpy(f.constants,constants,sizeof(f.constants));
         try {
             if (instances) f.instances.assign(instances,instances+count*8);
@@ -131,7 +133,11 @@ public:
 #ifdef BE_PARTICLES
                          ,*scratch
 #endif
-                         ,this);
+                         ,this
+#ifdef BE_D3D12
+                         ,f.indirect
+#endif
+                         );
         stage=0;
         previous=Time{};
         gpuSource=gpuTime=0;

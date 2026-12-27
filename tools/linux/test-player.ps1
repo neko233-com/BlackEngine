@@ -17,13 +17,8 @@ try {
     $receipt=& "$root/tools/build-wanglib.ps1" -Action Build -Platform linux -Source $project -PlayerEntry $entry -Out $payload | ConvertFrom-Json
     if (!$receipt.wbcComplete -or $receipt.platform -cne 'linux') { throw 'Linux gameplay WBC receipt is incomplete' }
     Invoke-BeProcess $wang @('check',$entry) 60 -SlotWaitSeconds 20 | ForEach-Object { Write-Verbose $_ }
-    # The default template includes texture layers. Keep this disposable
-    # fixture's nodes/actors and make a separate scene for the color profile.
-    $scene=Get-Content -LiteralPath "$project/assets/main.scene" -Raw | ConvertFrom-Json -AsHashtable
-    foreach ($node in $scene.nodes) { if ($node.Contains('layer')) { $node['layer']=0 } }
-    $source="$project/assets/linux-probe.scene"
-    [IO.File]::WriteAllText($source,($scene|ConvertTo-Json -Depth 12))
-    & "$root/tools/cook-scene.ps1" -Scene $source -OutFile "$payload/scene.bemesh" | Out-Null
+    & "$root/tools/cook-texture.ps1" -Texture "$project/assets/warm.layers.json" -OutFile "$payload/default.betex" | Out-Null
+    & "$root/tools/cook-scene.ps1" -Scene "$project/assets/main.scene" -OutFile "$payload/scene.bemesh" | Out-Null
     & "$PSScriptRoot/compile-shaders.ps1" -OutDir $payload | Out-Null
     $keyboard=& "$root/tools/keyboard-map.ps1"
     $config=@{format='be.linux-player/1';title='BlackEngine Linux Player probe';width=1920;height=1080;game=$true;keyboard=$keyboard}

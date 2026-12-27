@@ -270,7 +270,14 @@ final class Renderer: NSObject, MTKViewDelegate {
     private let queue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
     private let depth: MTLDepthStencilState
-    private var mesh: MTLBuffer!
+    private struct Page {
+        let offset: Int
+        let bounds: BeGeometryPage
+        var buffer: MTLBuffer?
+        var cold = 0
+    }
+    private var source = Data()
+    private var pages = [Page]()
     private var detail: MTLTexture!
     private var uniforms = [Float](repeating: 0, count: 28 + 68)
     private var game: GameInstance?
@@ -426,20 +433,26 @@ final class Renderer: NSObject, MTKViewDelegate {
             }
             return { self.detail = texture }
         }
-        let (meshBuffer, header, table) = try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> (MTLBuffer, [Float], Behavior?) in
+        let payload = try scenePayload(data)
+        let (directory, header, table) = try payload.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> ([Page], [Float], Behavior?) in
             let table = try Behavior.decode(raw)
             let offset = table == nil ? 84 : 480
-            guard let bytes = raw.baseAddress,
-                  let buffer = gpu.makeBuffer(bytes: bytes.advanced(by: offset), length: raw.count-offset, options: .storageModeShared)
-                else { throw PlayerError.metal }
-            return (buffer, (0..<21).map { raw.loadUnaligned(fromByteOffset: $0*4, as: Float.self) }, table)
+            guard raw.count >= offset + 132, (raw.count-offset)%132 == 0 else { throw PlayerError.geometry }
+            let base = raw.baseAddress!.assumingMemoryBound(to: Float.self)
+            var directory = [Page]()
+            for start in stride(from: offset, to: raw.count, by: Int(BE_PAGE_VERTICES)*44) {
+                let count = min(Int(BE_PAGE_VERTICES), (raw.count-start)/44)
+                directory.append(Page(offset: start, bounds: beGeometryPage(base + start/4, UInt32(count))))
+            }
+            return (directory, Array(UnsafeBufferPointer(start: base, count: 21)), table)
         }
         return {
             // Capture the current cursor only at activation, not while staging the upload.
             self.behavior.install(table, reset: cached && !self.hasExternalScene)
             if !embedded { self.hasExternalScene = true }
             self.uniforms.replaceSubrange(0..<21, with: header)
-            self.mesh = meshBuffer
+            self.source = payload
+            self.pages = directory
         }
     }
 
@@ -645,7 +658,12 @@ final class Renderer: NSObject, MTKViewDelegate {
             encoder.setFragmentTexture(hd, index: 1)
             encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: 6, instanceCount: Int(count))
         } else {
-            encodeScene(encoder, width: width, height: height)
+            guard encodeScene(encoder, width: width, height: height) else {
+                encoder.endEncoding()
+                view.isPaused = true
+                NSLog("BlackEngine: cannot allocate visible geometry page")
+                return
+            }
         }
 #if BE_PARTICLES
         guard let particles, particles.encode(encoder, slot: slot, width: width, height: height, uniforms: uniforms) else {
@@ -700,7 +718,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         return true
     }
 
-    private func encodeScene(_ encoder: MTLRenderCommandEncoder, width: Int, height: Int) {
+    private func encodeScene(_ encoder: MTLRenderCommandEncoder, width: Int, height: Int) -> Bool {
         uniforms[21] = Float(height) / Float(width)
         uniforms[25] = game == nil ? 1 : min(1, 1 / uniforms[21])
         uniforms[26] = indirectLight(game?.handle)
@@ -715,9 +733,32 @@ final class Renderer: NSObject, MTKViewDelegate {
         }
         encoder.setRenderPipelineState(pipeline)
         encoder.setDepthStencilState(depth)
-        encoder.setVertexBuffer(mesh, offset: 0, index: 0)
         encoder.setFragmentTexture(detail, index: 0)
         uniforms.withUnsafeBytes { encoder.setVertexBytes($0.baseAddress!, length: $0.count, index: 1) }
-        encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: mesh.length / 44)
+        return uniforms.withUnsafeBufferPointer { frame in
+            let vp = frame.baseAddress!
+            for i in pages.indices {
+                let bounds = pages[i].bounds
+                if bePageVisible(bounds, vp, vp + 28, vp[21], vp[25], vp[22], vp[24]) == 0 {
+                    if pages[i].buffer != nil {
+                        pages[i].cold += 1
+                        if pages[i].cold >= BE_PAGE_GRACE { pages[i].buffer = nil }
+                    }
+                    continue
+                }
+                pages[i].cold = 0
+                if pages[i].buffer == nil {
+                    let offset = pages[i].offset
+                    pages[i].buffer = source.withUnsafeBytes { raw in
+                        gpu.makeBuffer(bytes: raw.baseAddress! + offset, length: Int(bounds.count)*44, options: .storageModeShared)
+                    }
+                }
+                guard let buffer = pages[i].buffer else { return false }
+                // The command buffer retains its page through GPU completion.
+                encoder.setVertexBuffer(buffer, offset: 0, index: 0)
+                encoder.drawPrimitives(type: .triangle, vertexStart: 0, vertexCount: Int(bounds.count))
+            }
+            return true
+        }
     }
 }

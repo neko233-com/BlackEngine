@@ -7,12 +7,10 @@ if (!$IsLinux -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitect
 $engine=(Get-Item "$PSScriptRoot/../..").FullName
 . "$engine/tools/wang.ps1"
 $wang=Get-Wang
-$version=(& $wang --version | Out-String).Trim()
-if ($LASTEXITCODE -or $version -cnotmatch '\Awang (\d+\.\d+\.\d+)\z') { throw 'Invalid Wang Release version' }
-$tag='v'+$Matches[1]
 $sibling=[IO.Path]::GetFullPath((Join-Path $engine '../wang'))
-$commit=(& git -C $sibling rev-parse --verify "$tag^{commit}" | Out-String).Trim()
-if ($LASTEXITCODE -or $commit -cnotmatch '\A[0-9a-f]{40}\z') { throw "Missing sibling Wang source tag $tag" }
+$pin=Get-BeEmbedSource $sibling $wang
+$tag=$pin.Label
+$commit=$pin.Commit
 $triple='x86_64-unknown-linux-gnu'
 $compiler=Get-BeSha256File $wang
 $header=Get-BeSha256File "$engine/tools/ios/WangEmbed.h"

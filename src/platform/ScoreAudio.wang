@@ -1,0 +1,107 @@
+// The first BAK1 cue is the score cue. Decode once on the window owner,
+// submit asynchronously and leave the device alone in headless runs.
+import "../graphics/PageAssets.wang" as binary;
+import fs;
+@Version("1")
+
+fn Darwin(name:string)->ptr{return Ptr.Resolve("/usr/lib/libobjc.A.dylib",name);}
+fn Lookup(symbol:string,name:string)->ptr{
+    let v=Ptr.ToCstr(name);
+    let address=Ptr.CallPtr(Darwin(symbol),v);
+    Ptr.Free(v);
+    return address;
+}
+fn Sel(name:string)->ptr{return Lookup("sel_registerName",name);}
+fn Sdl(name:string)->ptr{return Ptr.Resolve("libSDL2-2.0.so.0",name);}
+
+pub class Cue {
+    wav:ptr;
+    size:int64;
+    previous:float64;
+    sound:ptr;
+    device:int64;
+    initialized:bool;
+
+    fn Mac(){
+        let msg=Darwin("objc_msgSend");
+        let data=Ptr.CallPtr(msg,Lookup("objc_getClass","NSData"),Sel("dataWithBytes:length:"),self.wav,self.size+44);
+        let alloc=Ptr.CallPtr(msg,Lookup("objc_getClass","NSSound"),Sel("alloc"));
+        self.sound=Ptr.CallPtr(msg,alloc,Sel("initWithData:"),data);
+    }
+
+    fn Linux(){
+        let init=Sdl("SDL_InitSubSystem");
+        if(Ptr.IsNull(init) || Ptr.IsNull(Sdl("SDL_QueueAudio")) || Ptr.CallI32(init,16)!=0){return;}
+        self.initialized=true;
+        let spec=Ptr.Alloc(32);
+        Ptr.StoreI32(spec,48000);
+        Ptr.StoreI32(Ptr.Add(spec,4),163856); // AUDIO_S16LSB, two channels
+        Ptr.StoreI64(Ptr.Add(spec,8),1024);
+        Ptr.StoreI64(Ptr.Add(spec,16),0);
+        Ptr.StoreI64(Ptr.Add(spec,24),0);
+        self.device=Ptr.CallI32(Sdl("SDL_OpenAudioDevice"),Ptr.Null(),0,spec,Ptr.Null(),0);
+        Ptr.Free(spec);
+        if(self.device!=0){Ptr.CallVoid(Sdl("SDL_PauseAudioDevice"),self.device,0);}
+    }
+
+    pub fn Observe(score:float64){
+        let changed=score>self.previous;
+        self.previous=score;
+        if(!changed){return;}
+        if(!Ptr.IsNull(self.sound)){
+            Ptr.CallVoid(Darwin("objc_msgSend"),self.sound,Sel("stop"));
+            Ptr.CallI32(Darwin("objc_msgSend"),self.sound,Sel("play"));
+        }else if(self.device!=0){
+            Ptr.CallVoid(Sdl("SDL_ClearQueuedAudio"),self.device);
+            Ptr.CallI32(Sdl("SDL_QueueAudio"),self.device,Ptr.Add(self.wav,44),self.size);
+        }
+    }
+
+    pub fn Close(){
+        if(!Ptr.IsNull(self.sound)){
+            Ptr.CallVoid(Darwin("objc_msgSend"),self.sound,Sel("stop"));
+            Ptr.CallVoid(Darwin("objc_msgSend"),self.sound,Sel("release"));
+            self.sound=Ptr.Null();
+        }
+        if(self.device!=0){Ptr.CallVoid(Sdl("SDL_CloseAudioDevice"),self.device);self.device=0;}
+        if(self.initialized){Ptr.CallVoid(Sdl("SDL_QuitSubSystem"),16);self.initialized=false;}
+        if(!Ptr.IsNull(self.wav)){Ptr.Free(self.wav);self.wav=Ptr.Null();}
+    }
+}
+
+pub fn Decode(data:bytes)->Cue{
+    let cue=new Cue{wav:Ptr.Null(),size:0,previous:0.0,sound:Ptr.Null(),device:0,initialized:false};
+    if(data.Len()<24 || data[0]!=66 || data[1]!=65 || data[2]!=75 || data[3]!=49 ||
+       binary.Word(data,4)!=48000 || binary.Word(data,12)!=1){return cue;}
+    let count=binary.Word(data,8);
+    if(count<1 || count>64){return cue;}
+    var at:int32=12;
+    var i:int64=0;
+    var last:int64=0;
+    while(i<count){
+        if(at+8>data.Len()){return cue;}
+        let id=binary.Word(data,at);
+        let frames=binary.Word(data,at+4);
+        if(id<=last || id>65535 || frames<1 || frames>480000){return cue;}
+        at+=8+(frames as int32)*4;
+        last=id;i+=1;
+    }
+    if(at!=data.Len()){return cue;}
+    cue.size=binary.Word(data,16)*4;
+    cue.wav=Ptr.Alloc(44+cue.size);
+    let hdr:List<int64> = [1179011410,36+cue.size,1163280727,544501094,16,131073,48000,192000,1048580,1635017060,cue.size];
+    i=0;
+    while(i<11){Ptr.StoreI32(Ptr.Add(cue.wav,i*4),hdr.Get(i as int32));i+=1;}
+    i=0;
+    while(i<cue.size){Ptr.StoreI32(Ptr.Add(cue.wav,44+i),binary.Word(data,20+(i as int32)));i+=4;}
+    return cue;
+}
+
+pub fn Open(path:string,apple:bool,headless:bool)->Cue{
+    if(path=="" || !fs.exists(path)){return Decode(Bytes.New(0));}
+    let cue=Decode(fs.read_byte_buf(path));
+    if(!headless && cue.size>0){
+        if(apple){cue.Mac();}else{cue.Linux();}
+    }
+    return cue;
+}

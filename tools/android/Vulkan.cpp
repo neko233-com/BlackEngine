@@ -12,6 +12,7 @@
 #include <unordered_map>
 #include <vector>
 #include <vulkan/vulkan.h>
+#include "../GeometryPages.h"
 
 namespace {
 void require(bool ok, const char *msg) {
@@ -36,9 +37,19 @@ struct Image {
     uint32_t w{}, h{}, layers{};
 };
 struct Mesh {
-    Buffer vertices;
-    uint32_t count{};
+    struct Page {
+        BeGeometryPage bounds;
+        Buffer vertices{};
+        uint32_t cold{};
+    };
+    std::vector<float> source;
+    std::vector<Page> pages;
     float constants[20]{};
+    void index() {
+        uint32_t total = uint32_t(source.size()/11);
+        for (uint32_t i=0; i<total; i+=BE_PAGE_VERTICES)
+            pages.push_back({beGeometryPage(source.data()+i*11, std::min<uint32_t>(BE_PAGE_VERTICES, total-i))});
+    }
 };
 struct Uniforms {
     float constants[20], frame[4], poses[68], options[4], bounce[4];
@@ -670,7 +681,24 @@ struct Renderer {
         } else {
             auto &m = meshes.at(mesh);
             memcpy(data.constants, m.constants, sizeof(m.constants));
-            draw(scenePipe, m.vertices, m.count, 1);
+            size_t offset = 0;
+            for (auto &page : m.pages) {
+                auto &vb = page.vertices;
+                size_t bytes = page.bounds.count * 44;
+                if (bePageVisible(page.bounds, data.constants, data.poses, data.frame[1], data.options[1],
+                                  data.frame[2], data.options[0])) {
+                    if (!vb.buffer) {
+                        buffer(vb, bytes, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
+                        memcpy(vb.map, m.source.data() + offset, bytes);
+                    }
+                    page.cold = 0;
+                    draw(scenePipe, vb, page.bounds.count, 1);
+                } else if (vb.buffer && ++page.cold >= BE_PAGE_GRACE) {
+                    s.retiredBuffers.push_back(vb);
+                    vb = {};
+                }
+                offset += bytes / 4;
+            }
         }
         memcpy(s.uniform.map, &data, sizeof(data));
         return true;
@@ -799,7 +827,7 @@ struct Renderer {
                 drop(s.particles);
             }
             for (auto &m : meshes)
-                drop(m.second.vertices);
+                for (auto &page : m.second.pages) drop(page.vertices);
             for (auto &i : textures)
                 drop(i.second);
             drop(readback);
@@ -866,18 +894,14 @@ JNIENTRY(jint, mesh)(JNIEnv *env, jclass, jlong id, jfloatArray data, jint start
     int n = env->GetArrayLength(data);
     require(!r.active && start >= 20 && start < n && (n - start) % 33 == 0, "Invalid Vulkan triangle array");
     Mesh m{};
-    m.count = (n - start) / 11;
-    try {
-        r.buffer(m.vertices, size_t(n - start) * 4, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT);
-        env->GetFloatArrayRegion(data, 0, 20, m.constants);
-        env->GetFloatArrayRegion(data, start, n - start, static_cast<float *>(m.vertices.map));
-        require(!env->ExceptionCheck(), "Vulkan geometry transfer failed");
-        r.meshes.emplace(r.next, m);
-        return r.next++;
-    } catch (...) {
-        r.drop(m.vertices);
-        throw;
-    }
+    require((n-start)/33 <= 1048576, "Vulkan mesh limit");
+    m.source.resize(n-start);
+    env->GetFloatArrayRegion(data, 0, 20, m.constants);
+    env->GetFloatArrayRegion(data, start, n-start, m.source.data());
+    require(!env->ExceptionCheck(), "Vulkan geometry transfer failed");
+    m.index();
+    r.meshes.emplace(r.next, std::move(m));
+    return r.next++;
 }
 FAIL(0)
 JNIENTRY(jint, texture)(JNIEnv *env, jclass, jlong id, jint w, jint h, jint layers, jbyteArray data,
@@ -916,7 +940,8 @@ JNIENTRY(void, release)(JNIEnv *env, jclass, jlong id, jint key) try {
     // The most recent submission on this queue covers all earlier draws.
     auto &last = r.slots[r.index ^ 1];
     if (auto it = r.meshes.find(key); it != r.meshes.end()) {
-        last.retiredBuffers.push_back(it->second.vertices);
+        for (auto &page : it->second.pages)
+            if (page.vertices.buffer) last.retiredBuffers.push_back(page.vertices);
         r.meshes.erase(it);
     }
     if (auto it = r.textures.find(key); it != r.textures.end()) {

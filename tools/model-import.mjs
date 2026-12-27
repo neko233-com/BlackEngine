@@ -4,7 +4,7 @@ import {join} from 'node:path';
 import {pathToFileURL} from 'node:url';
 import {createHash} from 'node:crypto';
 
-const limit = 8650836;
+const be2Limit = 8650836;
 function check(ok, msg) { if (!ok) throw Error('GLB: '+msg); }
 function uint(n, max = 33554432) {
   check(Number.isSafeInteger(n) && n>=0 && n<=max, 'invalid integer');
@@ -76,7 +76,7 @@ function decode(bytes) {
     const a=item(accessors,id);
     if(cache.has(key)) return cache.get(key);
     check(a.normalized===false || a.normalized===undefined,'normalized accessor');
-    const count=uint(a.count,196608);
+    const count=uint(a.count,3145728);
     const width=indices ? new Map([[5121,1],[5123,2],[5125,4]]).get(a.componentType) : 12;
     check(count && width && (indices ? a.type==='SCALAR' :
       a.componentType===5126 && a.type==='VEC3'),'unsupported layout');
@@ -182,7 +182,7 @@ function writeMesh(out,offset,mesh,node){
     offset+=4;
   }
   for(const {pos,normal,index,count} of mesh) {
-    check(offset+count*44<=limit,'BE2 triangle limit');
+    check(offset+count*44<=out.length,'triangle limit');
     for(let i=0;i<count;i+=3){
       const ids=[i,i+1,i+2].map(j=>index?uint(index.read(j),Math.min(pos.count-1,2**(index.width*8)-2)):j);
       const vertices=ids.map(pos.read);
@@ -204,10 +204,11 @@ function writeMesh(out,offset,mesh,node){
   }
   return offset;
 }
-export function assemble(doc,primitives,load) {
+export function assemble(doc,primitives,load,paged=false) {
   const header=doc.behavior?480:84;
-  check(primitives.length>=header && primitives.length<=limit,'invalid Wang stream');
-  const out=Buffer.allocUnsafe(limit);
+  const limit=paged ? header+1048576*132 : be2Limit;
+  check(primitives.length>=header && primitives.length<=be2Limit,'invalid Wang stream');
+  let out=Buffer.allocUnsafe(be2Limit);
   primitives.copy(out,0,0,header);
   let offset=header, source=header;
   const models=new Map();
@@ -228,7 +229,16 @@ export function assemble(doc,primitives,load) {
         models.set(name,decode(bytes));
       }
       const mesh=models.get(name)(node.meshIndex??0);
-      if(node.activeInHierarchy!==false) offset=writeMesh(out,offset,mesh,node);
+      if(node.activeInHierarchy!==false) {
+        const needed=offset+mesh.reduce((bytes,p)=>bytes+p.count*44,0)+(primitives.length-source);
+        check(needed<=limit,'triangle limit');
+        if(needed>out.length) {
+          const larger=Buffer.allocUnsafe(Math.min(limit,Math.max(needed,2*out.length)));
+          out.copy(larger,0,0,offset);
+          out=larger;
+        }
+        offset=writeMesh(out,offset,mesh,node);
+      }
     }
   }
   check(source===primitives.length && offset>header,'unused Wang vertices or empty scene');
@@ -249,6 +259,6 @@ if(process.argv[1] && import.meta.url===pathToFileURL(process.argv[1]).href){
     const bytes=readFileSync(path);
     check(createHash('sha256').update(bytes).digest('hex')===doc.digests[name],'model changed while cooking');
     return bytes;
-  });
+  },true);
   writeFileSync(file,data);
 }

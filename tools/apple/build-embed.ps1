@@ -9,7 +9,10 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $repoRoot=Split-Path (Split-Path $PSScriptRoot)
 $wangRoot=[IO.Path]::GetFullPath((Join-Path $repoRoot '../wang'))
-$defaultTargetRoot=[IO.Path]::GetFullPath((Join-Path $wangRoot 'target/be-embed-release-1.0.0'))
+. "$repoRoot/tools/wang.ps1"
+$pin=Get-BeEmbedSource $wangRoot (Get-Wang)
+$release=$pin.Version
+$defaultTargetRoot=[IO.Path]::GetFullPath((Join-Path $wangRoot "target/be-apple-embed-$release"))
 if(!$TargetRoot){$TargetRoot=$defaultTargetRoot}else{$TargetRoot=[IO.Path]::GetFullPath($TargetRoot)}
 $wangExe=Join-Path $wangRoot $(if($IsWindows){'target/release/wang.exe'}else{'target/release/wang'})
 $abiHeader=Join-Path $repoRoot 'tools/ios/WangEmbed.h'
@@ -46,10 +49,10 @@ function Read-EmbedStatus([object[]]$Targets){
         !($manifestFile.Attributes -band [IO.FileAttributes]::ReparsePoint) -and $manifestFile.Length -le 65536){
         try{
             $manifest=Get-Content -LiteralPath $manifestFile.FullName -Raw | ConvertFrom-Json -AsHashtable -DateKind String
-            $manifestValid=$manifest.format -ceq 'be.apple-embed-release/1' -and $manifest.wangVersion -ceq '1.0.0' -and
-                $manifest.wangTag -ceq 'v1.0.0' -and $manifest.tagCommit -match '\A[0-9a-f]{40}\z' -and
+            $manifestValid=$manifest.format -ceq 'be.apple-embed-release/1' -and $manifest.wangVersion -ceq $release -and
+                $manifest.wangTag -ceq $pin.Label -and $manifest.tagCommit -match '\A[0-9a-f]{40}\z' -and
                 $manifest.compiler.path -ceq [IO.Path]::GetFullPath($wangExe) -and
-                $manifest.compiler.sha256 -match '\A[0-9a-f]{64}\z' -and $manifest.compiler.version -ceq '1.0.0' -and
+                $manifest.compiler.sha256 -match '\A[0-9a-f]{64}\z' -and $manifest.compiler.version -ceq $release -and
                 $manifest.abiVersion -eq 2 -and $manifest.headerSha256 -match '\A[0-9a-f]{64}\z' -and
                 $manifest.macosRuntime.path -ceq 'aarch64-apple-darwin/release/libwang_embed.dylib' -and
                 $manifest.macosRuntime.sha256 -match '\A[0-9a-f]{64}\z' -and $manifest.macosRuntime.bytes -gt 0 -and
@@ -81,15 +84,14 @@ function Read-EmbedStatus([object[]]$Targets){
                 $versionText=(& $currentWang --version 2>&1 | Out-String).Trim()
                 $currentHash=if($LASTEXITCODE -eq 0){(Get-FileHash -LiteralPath $currentWang -Algorithm SHA256).Hash.ToLowerInvariant()}else{''}
                 $compilerValid=$currentWang -ceq [IO.Path]::GetFullPath($wangExe) -and
-                    $versionText -match '\bwang\s+1\.0\.0\b' -and $currentHash -ceq $manifest.compiler.sha256
+                    $versionText -ceq "wang $release" -and $currentHash -ceq $manifest.compiler.sha256
             }catch{$compilerValid=$false}
             if(!$compilerValid){$reason='compiler-hash-mismatch'}
         }
         if($hashesValid -and $compilerValid){
             try{
                 $git=Get-Command git -ErrorAction Stop
-                $currentTag=(& $git.Source -C $wangRoot rev-parse --verify 'v1.0.0^{commit}' 2>$null | Select-Object -Last 1).ToString().Trim()
-                $tagValid=$LASTEXITCODE -eq 0 -and $currentTag -ceq $manifest.tagCommit
+                $tagValid=$pin.Commit -ceq $manifest.tagCommit
             }catch{$tagValid=$false}
             if(!$tagValid){$reason='source-tag-mismatch'}else{$reason='verified'}
         }
@@ -98,7 +100,7 @@ function Read-EmbedStatus([object[]]$Targets){
         $manifest.macosRuntime.sha256 -ceq $runtimeSha
     if($manifestValid -and !$runtimeValid){$reason='macos-runtime-hash-mismatch'}
     $installed=$manifestValid -and $hashesValid -and $runtimeValid -and $headerValid -and $compilerValid -and $tagValid -and $missing.Count -eq 0
-    [ordered]@{ok=$true;format='be.apple-embed-toolchain/1';action='status';wangVersion='1.0.0';wangTag='v1.0.0'
+    [ordered]@{ok=$true;format='be.apple-embed-toolchain/1';action='status';wangVersion=$release;wangTag=$pin.Label
         targetRoot=$TargetRoot;manifestPath=$manifestPath;manifestRequired=$true;manifestPresent=($null -ne $manifestFile)
         installed=$installed;missing=$missing;reason=$reason;manifestValid=$manifestValid;compilerValid=$compilerValid
         tagValid=$tagValid;hashesValid=$hashesValid;abiVersion=2;headerSha256=$(if($manifest){$manifest.headerSha256}else{''})
@@ -110,7 +112,7 @@ function Read-EmbedStatus([object[]]$Targets){
 }
 
 if($Action -ceq 'Plan'){
-    [ordered]@{ok=$true;format='be.apple-embed-toolchain/1';action='plan';wangVersion='1.0.0';wangTag='v1.0.0'
+    [ordered]@{ok=$true;format='be.apple-embed-toolchain/1';action='plan';wangVersion=$release;wangTag=$pin.Label;tagCommit=$pin.Commit
         wangRoot=$wangRoot;wangExe=$wangExe;sourceMode='git-archive';targetRoot=$TargetRoot
         buildHost='macos-arm64';cargoTargetDir='CARGO_TARGET_DIR';cargoPackage='wang-embed';crateType='staticlib'
         abiHeader='tools/ios/WangEmbed.h';abiVersion=2;usesDirtyCheckout=$false;cleansTarget=$false;manifestPath=$manifestPath;targets=$rows
@@ -134,7 +136,7 @@ if($Action -ceq 'Ensure'){
 }
 
 if($PSBoundParameters.ContainsKey('TargetRoot') -and $TargetRoot -cne $defaultTargetRoot){
-    throw 'Build output is fixed at ../wang/target/be-embed-release-1.0.0'
+    throw "Build output is fixed at ../wang/target/be-apple-embed-$release"
 }
 if(!$IsMacOS -or [Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne [Runtime.InteropServices.Architecture]::Arm64){
     throw 'Apple Embed Release builds require a macOS arm64 host with Apple toolchains.'
@@ -152,38 +154,32 @@ $resolvedWang=[IO.Path]::GetFullPath($resolvedWang)
 if($resolvedWang -cne [IO.Path]::GetFullPath($wangExe)){throw "Get-Wang did not resolve the required sibling Release compiler: $resolvedWang"}
 if(!(Test-Path -LiteralPath $resolvedWang -PathType Leaf)){throw "Wang Release compiler missing: $resolvedWang"}
 $versionText=(& $resolvedWang --version 2>&1 | Out-String).Trim()
-if($LASTEXITCODE -ne 0 -or $versionText -notmatch '\bwang\s+1\.0\.0\b'){
-    throw "Expected Wang Release 1.0.0 at $resolvedWang; got: $versionText"
+if($LASTEXITCODE -ne 0 -or $versionText -cne "wang $release"){
+    throw "Expected Wang Release ${release} at $resolvedWang; got: $versionText"
 }
 $compilerSha=(Get-FileHash -LiteralPath $resolvedWang -Algorithm SHA256).Hash.ToLowerInvariant()
 $git=Get-Command git -ErrorAction Stop
 $cargo=Get-Command cargo -ErrorAction Stop
-$tagCommit=& $git.Source -C $wangRoot rev-parse --verify 'v1.0.0^{commit}' 2>&1
-if($LASTEXITCODE -ne 0 -or !$tagCommit){throw "Wang source tag v1.0.0 is unavailable: $($tagCommit -join ' ')"}
-$tagCommit=($tagCommit | Select-Object -Last 1).ToString().Trim()
+$tagCommit=$pin.Commit
 $work=[IO.Directory]::CreateTempSubdirectory('be-apple-embed-').FullName
-$archive=Join-Path $work 'wang-v1.0.0.zip'
+$archive=Join-Path $work 'wang-source.zip'
 $source=Join-Path $work 'source'
 try{
     [void][IO.Directory]::CreateDirectory($source)
-    & $git.Source -C $wangRoot archive --format=zip "--output=$archive" v1.0.0
-    if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $archive -PathType Leaf)){throw 'git archive v1.0.0 failed'}
+    & $git.Source -C $wangRoot archive --format=zip "--output=$archive" $tagCommit
+    if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $archive -PathType Leaf)){throw 'git archive pinned source failed'}
     Expand-Archive -LiteralPath $archive -DestinationPath $source
     $cargoManifest=Join-Path $source 'Cargo.toml'
-    if(!(Test-Path -LiteralPath $cargoManifest -PathType Leaf)){throw 'Archived Wang tag has no Cargo.toml'}
-    $manifestText=Get-Content -LiteralPath $cargoManifest -Raw
-    if($manifestText -notmatch '(?ms)^\[workspace\.package\].*?^version\s*=\s*"1\.0\.0"\s*$'){
-        throw 'Archived Wang tag does not identify workspace version 1.0.0'
-    }
+    if(!(Test-Path -LiteralPath $cargoManifest -PathType Leaf)){throw 'Archived Wang source has no Cargo.toml'}
     $tagHeader=Join-Path $source 'examples/embed/wang_embed.h'
     if(!(Test-Path -LiteralPath $tagHeader -PathType Leaf) -or !(Test-Path -LiteralPath $abiHeader -PathType Leaf)){
-        throw 'Pinned Wang v1.0.0 Embed ABI header is missing.'
+        throw 'Pinned Wang Embed ABI header is missing.'
     }
     $tagHeaderSha=(Get-FileHash -LiteralPath $tagHeader -Algorithm SHA256).Hash.ToLowerInvariant()
     $blackEngineHeaderSha=(Get-FileHash -LiteralPath $abiHeader -Algorithm SHA256).Hash.ToLowerInvariant()
     if($tagHeaderSha -cne $blackEngineHeaderSha -or
         !(Select-String -LiteralPath $abiHeader -Pattern '^#define WANG_EMBED_ABI_VERSION 2$' -Quiet)){
-        throw 'BlackEngine WangEmbed.h does not match the v1.0.0 ABI 2 header.'
+        throw 'BlackEngine WangEmbed.h does not match the pinned source ABI 2 header.'
     }
     $oldTarget=$env:CARGO_TARGET_DIR
     try{
@@ -216,7 +212,7 @@ try{
                     $env:IPHONEOS_DEPLOYMENT_TARGET='16.0'
                     $env:IPHONESIMULATOR_DEPLOYMENT_TARGET='16.0'
                 }else{$env:MACOSX_DEPLOYMENT_TARGET='11.0'}
-                Write-Host "Apple Embed 1.0.0: cargo build wang-embed --target $triple"
+                Write-Host "Apple Embed ${release}: cargo build wang-embed --target $triple"
                 $errorLog=Join-Path $work "$triple.stderr.log"
                 try{
                     Invoke-BeProcess $cargo.Source @('build','--locked','-p','wang-embed','--lib','--release','--target',$triple) `
@@ -258,11 +254,11 @@ try{
             sha256=(Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}
     })
     $runtime=Get-Item -LiteralPath $macRuntimePath -Force
-    $releaseManifest=[ordered]@{format='be.apple-embed-release/1';wangVersion='1.0.0';wangTag='v1.0.0';tagCommit=$tagCommit
+    $releaseManifest=[ordered]@{format='be.apple-embed-release/1';wangVersion=$release;wangTag=$pin.Label;tagCommit=$tagCommit
         abiVersion=2;headerSha256=$blackEngineHeaderSha
         macosRuntime=[ordered]@{path='aarch64-apple-darwin/release/libwang_embed.dylib';bytes=$runtime.Length
             sha256=(Get-FileHash -LiteralPath $runtime.FullName -Algorithm SHA256).Hash.ToLowerInvariant()}
-        compiler=[ordered]@{path=$resolvedWang;version='1.0.0';sha256=$compilerSha};targets=$libraryRecords}
+        compiler=[ordered]@{path=$resolvedWang;version=$release;sha256=$compilerSha};targets=$libraryRecords}
     $manifestTemp="$manifestPath.$PID.tmp"
     [IO.File]::WriteAllText($manifestTemp,($releaseManifest|ConvertTo-Json -Depth 6 -Compress),[Text.UTF8Encoding]::new($false))
     [IO.File]::Move($manifestTemp,$manifestPath,$true)

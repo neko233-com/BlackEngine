@@ -27,38 +27,46 @@ func bem3F32(_ bytes: [UInt8], _ offset: Int) -> Float {
     return Float(bitPattern: UInt32(truncatingIfNeeded: bem3U32(bytes, offset)))
 }
 
-func decodeBem3Scene(_ data: [UInt8]) throws -> Bem3Scene {
-    if data.count < 244 || data.count > 138674680 { throw Bem3Error.size }
-    if bem3U32(data, 4) != 1 { throw Bem3Error.version }
-    let flags = bem3U32(data, 8), chunks = bem3U32(data, 12), triangles = bem3U32(data, 16)
-    if (flags != 0 && flags != 1) || bem3U32(data, 20) != 0 ||
-       chunks < 1 || chunks > 65536 || triangles < 1 || triangles > 1048576 {
-        throw Bem3Error.header
-    }
-    let prefix = flags == 1 ? 120 : 21
-    let headerBytes = 24 + prefix * 4
-    if data.count < headerBytes + chunks * 4 + triangles * 132 { throw Bem3Error.size }
-    var values = [Float](repeating: 0, count: prefix + triangles * 33)
-    var i = 0
-    while i < prefix {
-        values[i] = bem3F32(data, 24 + i * 4)
-        i += 1
-    }
-    var at = headerBytes, done = 0
-    for _ in 0..<chunks {
-        let count = bem3U32(data, at)
-        at += 4
-        if count < 1 || count > 65536 || done + count > triangles { throw Bem3Error.chunk }
-        var k = 0
-        while k < count * 33 {
-            values[prefix + done * 33 + k] = bem3F32(data, at + k * 4)
-            k += 1
+// Preserve mapped BE2 bytes. Strip only BEM3 headers, never reinterpret them
+// as vertex/behavior words. No per-float copy or second [UInt8] allocation.
+func scenePayload(_ data: Data) throws -> Data {
+    guard (216...138674680).contains(data.count), data.count % 4 == 0 else { throw Bem3Error.size }
+    return try data.withUnsafeBytes { (raw: UnsafeRawBufferPointer) -> Data in
+        func word(_ at: Int) -> Int {
+            Int(raw.loadUnaligned(fromByteOffset: at, as: UInt32.self))
         }
-        at += count * 132
-        done += count
+        guard word(0) == 0x334d4542 else {
+            guard data.count <= 8650836, (data.count - 84) % 132 == 0 else { throw Bem3Error.size }
+            return data
+        }
+        guard word(4) == 1, word(8) <= 1, word(20) == 0 else { throw Bem3Error.header }
+        let prefix = word(8) == 1 ? 480 : 84, chunks = word(12), triangles = word(16)
+        guard (1...65536).contains(chunks), (1...1048576).contains(triangles),
+              data.count == 24 + prefix + 4 * chunks + 132 * triangles,
+              (word(24+84) == Float(-16777216).bitPattern) == (prefix == 480)
+                else { throw Bem3Error.length }
+        let base = raw.baseAddress!.assumingMemoryBound(to: UInt8.self)
+        var output = Data(capacity: prefix + 132 * triangles)
+        output.append(base + 24, count: prefix)
+        var at = 24 + prefix, left = triangles
+        for _ in 0..<chunks {
+            let n = word(at)
+            guard (1...65536).contains(n), n <= left else { throw Bem3Error.chunk }
+            output.append(base + at + 4, count: n * 132)
+            at += 4 + n * 132
+            left -= n
+        }
+        guard left == 0 else { throw Bem3Error.length }
+        return output
     }
-    if done != triangles || at != data.count { throw Bem3Error.length }
-    return Bem3Scene(values: values, behavior: flags == 1, triangles: triangles)
+}
+
+func decodeBem3Scene(_ data: [UInt8]) throws -> Bem3Scene {
+    guard data.starts(with: [66,69,77,51]) else { throw Bem3Error.header }
+    let payload = try scenePayload(Data(data))
+    let values = payload.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+    let behavior = values[21] == -16777216
+    return Bem3Scene(values: values, behavior: behavior, triangles: (values.count - (behavior ? 120 : 21)) / 33)
 }
 
 func decodeBe2Scene(_ data: [UInt8]) throws -> Bem3Scene {

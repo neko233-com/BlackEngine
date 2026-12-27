@@ -48,7 +48,7 @@ $kind, $index, $suffix, $record, $limit = if ($Audio) {
 } elseif ($Texture) {
     "BE3","texture.txt","betex","accepted.be3",16777228
 } elseif ($Scene) {
-    "BE2","scene.txt","bemesh","accepted.be2",8650836
+    "BE2","scene.txt","bemesh","accepted.be2",$(if ($PSCmdlet.ParameterSetName -eq 'Check') {138674680} else {8650836})
 } else { "BE1","manifest.txt","rgb","accepted.be1",3 }
 $ascii = [Text.Encoding]::ASCII
 function Check-Behavior([float[]]$words) {
@@ -153,7 +153,33 @@ function Verify-Content([byte[]]$Bytes, [string]$Hash) {
         if ($LayerCount) { $LayerCount.Value = $depth }
         return
     }
-    if (($Scene -and ($Bytes.Length -lt 216 -or ($Bytes.Length-84)%132)) -or (!$Scene -and $Bytes.Length -ne 3)) { throw 'Asset integrity failure' }
+    # BEM3 is an embedded scene format. Keep independent signed BE2 limits.
+    $chunked=$Scene -and $Bytes.Length -ge 244 -and $ascii.GetString($Bytes,0,4) -ceq 'BEM3'
+    if ($chunked) {
+        if ($PSCmdlet.ParameterSetName -ne 'Check') { throw 'Expected a BE2 update' }
+        $flags=[BitConverter]::ToUInt32($Bytes,8)
+        $chunks=[BitConverter]::ToUInt32($Bytes,12)
+        $triangles=[BitConverter]::ToUInt32($Bytes,16)
+        if ([BitConverter]::ToUInt32($Bytes,4) -ne 1 -or $flags -gt 1 -or [BitConverter]::ToUInt32($Bytes,20) -ne 0 -or
+            $chunks -lt 1 -or $chunks -gt 65536 -or $triangles -lt 1 -or $triangles -gt 1048576) { throw 'Invalid BEM3 header' }
+        $prefix=84+396*$flags
+        if ($Bytes.Length -ne 24+$prefix+4*$chunks+132*$triangles -or
+            ([BitConverter]::ToSingle($Bytes,108) -eq -16777216) -ne [bool]$flags) { throw 'Invalid BEM3 layout' }
+        $decoded=[byte[]]::new($prefix+132*$triangles)
+        [Buffer]::BlockCopy($Bytes,24,$decoded,0,$prefix)
+        $at=24+$prefix
+        $written=$prefix
+        for($i=0;$i -lt $chunks;$i++){
+            $n=[BitConverter]::ToUInt32($Bytes,$at)
+            if ($n -lt 1 -or $n -gt 65536 -or $written+132*$n -gt $decoded.Length) { throw 'Invalid BEM3 page' }
+            [Buffer]::BlockCopy($Bytes,($at+4),$decoded,$written,(132*$n))
+            $written+=132*$n
+            $at+=4+132*$n
+        }
+        if ($written -ne $decoded.Length) { throw 'Incomplete BEM3 pages' }
+        $Bytes=$decoded
+    }
+    if (($Scene -and ($Bytes.Length -lt 216 -or (!$chunked -and $Bytes.Length -gt 8650836) -or ($Bytes.Length-84)%132)) -or (!$Scene -and $Bytes.Length -ne 3)) { throw 'Asset integrity failure' }
     if ($Scene) {
         if (![BitConverter]::IsLittleEndian) { throw 'Requires little endian CPU' }
         $values = [float[]]::new($Bytes.Length/4)

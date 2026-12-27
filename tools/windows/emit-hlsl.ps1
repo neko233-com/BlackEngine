@@ -5,7 +5,7 @@ $ErrorActionPreference = 'Stop'
 if (!(Test-Path -LiteralPath $Fxc -PathType Leaf)) { throw 'D3D12 packaging requires Windows SDK x64 fxc.exe' }
 
 $common = @'
-// 24 x float4 (384 bytes) at b0. Round to 512 bytes for a 256-byte CBV unit.
+// 25 x float4 (400 bytes) at b0. Round to 512 bytes for a 256-byte CBV unit.
 cbuffer Player : register(b0) {
     column_major float4x4 vp;
     float4 sun;
@@ -14,6 +14,7 @@ cbuffer Player : register(b0) {
     float lift;
     float gameFit;
     float2 viewport;
+    float indirect;
 };
 Texture2DArray<float4> detailMap : register(t0);
 SamplerState linearRepeat : register(s0);
@@ -111,7 +112,7 @@ MeshPixel VSMain(MeshVertex v) {
     o.position = p;
     uint rgb = (uint)(((flags & 2) != 0 && frame.w >= 0.0) ? frame.w : v.albedo);
     float diffuse = max(0.0, dot(yaw(v.normal, angle), -sun.xyz));
-    o.color = unpackRGB(rgb) * saturate(frame.x + diffuse * sun.w);
+    o.color = unpackRGB(rgb) * saturate(frame.x + diffuse * sun.w + unpackRGB((uint)indirect) * 0.125);
     return o;
 }
 

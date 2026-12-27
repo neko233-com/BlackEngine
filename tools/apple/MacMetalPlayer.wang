@@ -2,30 +2,15 @@
 // metal_host.wang is staged from the locked wang-gui dependency, never vendored.
 import os;
 import fs;
+import "platform/ScoreAudio.wang" as audio;
+import "graphics/MetalPages.wang" as pages;
+import "graphics/PageAssets.wang" as materials;
 import "core/SceneFormat.wang" as scene_format;
 import "runtime/DesktopFrame.wang" as desktop;
 import "WangEmbedHost.wang" as embed;
 import "MacPlayerConfig.wang" as config;
 import "metal_host.wang" as metal;
 @Version("1")
-
-fn F32Bits(tmp:ptr,value:float64)->int64{
-    var sign:int64=0;
-    if(value<0.0){sign=0x80000000;}
-    let magnitude=Math.Abs(value);
-    Ptr.StoreF64(tmp,magnitude);
-    let bits=Ptr.LoadI64(tmp);
-    let exponent=bits/4503599627370496;
-    if(exponent<897){
-        let bias=926*4503599627370496;
-        Ptr.StoreI64(tmp,bias);
-        Ptr.StoreF64(tmp,magnitude+Ptr.LoadF64(tmp));
-        return sign+Ptr.LoadI64(tmp)-bias;
-    }
-    let mantissa=bits%4503599627370496;
-    let rounded=(mantissa+268435455+mantissa/536870912%2)/536870912;
-    return sign+(exponent-896)*8388608+rounded;
-}
 
 fn ViewProjection(values:List<float64>,width:int64,height:int64)->ptr{
     let mvp:List<float64> = List.New();
@@ -35,6 +20,7 @@ fn ViewProjection(values:List<float64>,width:int64,height:int64)->ptr{
         while(row<4){
             var sum=values.Get(col*4+row);
             if(row==0){sum*=height as float64/width as float64;}
+            if(row<2 && height>width){sum*=width as float64/height as float64;}
             mvp.Push(sum);
             row+=1;
         }
@@ -51,55 +37,6 @@ fn ViewProjection(values:List<float64>,width:int64,height:int64)->ptr{
     var i:int32=0;
     while(i<16){Ptr.StoreF64(Ptr.Add(out,(i as int64)*8),mvp.Get(i));i+=1;}
     return out;
-}
-
-fn UploadGameplayMesh(host:metal.MetalHost,values:List<float64>,prefix:int32,packet:desktop.Packet)->metal.MetalMesh{
-    let vertexCount=((values.Len()-prefix)/11) as int64;
-    if(vertexCount<3 || vertexCount%3!=0){return new metal.MetalMesh{device:Ptr.Null(),vertices:Ptr.Null(),indices:Ptr.Null(),indexCount:0,indexType:0};}
-    let positions=Ptr.Alloc(vertexCount*12);
-    let indices=Ptr.Alloc(vertexCount*4);
-    let tmp=Ptr.Alloc(8);
-    let poses=packet.poses;
-    let cameraCos=packet.rotations.Get(1);let cameraSin=packet.rotations.Get(0);
-    var vertex:int64=0;
-    while(vertex<vertexCount){
-        let at=prefix+(vertex as int32)*11;
-        let actorCode=values.Get(at+10) as int64;
-        let actor=actorCode/1024;
-        let code=actorCode%1024;
-        var flags:int64=0;
-        if(code<2){flags=code*7;}else{flags=code-256;}
-        let px=values.Get(at);let py=values.Get(at+1);let pz=values.Get(at+2);
-        let pivotX=values.Get(at+7);let pivotY=values.Get(at+8);let pivotZ=values.Get(at+9);
-        var tx=0.0;var ty=0.0;var tz=0.0;var angle=0.0;var hidden=false;
-        if(actor>0){
-            let pose=actor*4;
-            if(pose+3>=poses.Len()){Ptr.Free(positions);Ptr.Free(indices);Ptr.Free(tmp);return new metal.MetalMesh{device:Ptr.Null(),vertices:Ptr.Null(),indices:Ptr.Null(),indexCount:0,indexType:0};}
-            tx=poses.Get(pose as int32);ty=poses.Get((pose+1) as int32);tz=poses.Get((pose+2) as int32);
-            angle=poses.Get((pose+3) as int32);
-            hidden=angle==100.0;
-        }
-        var x=px;var y=py;var z=pz;
-        if(actor>0 && (flags%2)!=0){
-            let localX=x-pivotX;let localZ=z-pivotZ;
-            let actorC=packet.rotations.Get((actor*4+1) as int32);let actorS=packet.rotations.Get((actor*4) as int32);
-            x=actorC*localX+actorS*localZ+pivotX;
-            z=actorC*localZ-actorS*localX+pivotZ;
-        }
-        let worldX=x+tx;let worldZ=z+tz;
-        x=cameraCos*worldX+cameraSin*worldZ;
-        z=cameraCos*worldZ-cameraSin*worldX;
-        y+=ty;
-        if(hidden){x=1000000.0;y=1000000.0;z=1000000.0;}
-        Ptr.StoreI32(Ptr.Add(positions,vertex*12),F32Bits(tmp,x));
-        Ptr.StoreI32(Ptr.Add(positions,vertex*12+4),F32Bits(tmp,y));
-        Ptr.StoreI32(Ptr.Add(positions,vertex*12+8),F32Bits(tmp,z));
-        Ptr.StoreI32(Ptr.Add(indices,vertex*4),vertex);
-        vertex+=1;
-    }
-    let mesh=metal.upload_mesh(host,positions,vertexCount,indices,vertexCount,4);
-    Ptr.Free(positions);Ptr.Free(indices);Ptr.Free(tmp);
-    return mesh;
 }
 
 fn InputMask(code:int64)->int64{
@@ -125,10 +62,10 @@ fn BundlePaths(paths:embed.AppPaths,libraryOverride:string,archiveOverride:strin
     return out;
 }
 
-fn RenderOne(host:metal.MetalHost,scene:metal.MetalScene,mesh:metal.MetalMesh,
+fn RenderOne(host:metal.MetalHost,scene:metal.MetalScene,cache:pages.Cache,packet:desktop.Packet,
              values:List<float64>,width:int64,height:int64)->bool{
     let mvp=ViewProjection(values,width,height);
-    if(!metal.begin_scene(scene,0x101827) || !metal.scene_mesh(scene,mesh,mvp,0x4FA9FF) || !metal.end_scene(scene)){
+    if(!metal.begin_scene(scene,0x101827) || !cache.Draw(scene.encoder,values,packet,mvp,(height as float64)/(width as float64),false) || !metal.end_scene(scene)){
         Ptr.Free(mvp);return false;
     }
     Ptr.Free(mvp);
@@ -171,7 +108,8 @@ fn GameWorker(library:string,archive:string,input:Channel<int64>,output:Channel<
         let keys=input.Receive();
         input.Receive(); // macOS already supplies the resolved key mask.
         let phase=input.Receive();
-        if(!desktop.Publish(output,phase,game.Frame(ticks,keys))){break;}
+        let poses=game.Frame(ticks,keys);
+        if(!desktop.PublishLit(output,phase,poses,game.Light())){break;}
         ticks=input.Receive();
     }
     game.Close();
@@ -186,6 +124,11 @@ fn main(){
         headless=true;libraryOverride=args.Get(1);archiveOverride=args.Get(2);sceneOverride=args.Get(3);capturePath=args.Get(4);
     }
     let paths=embed.AppBundlePaths();
+    // Finder does not promise an app-relative current directory. Constrain
+    // interactive reads to this signed bundle before starting any workers.
+    if(!headless && (paths.resources=="" || !Json.AsBool(Json.Get(Sys.FsSetRoot(paths.resources),"ok")))){
+        Panic("Cannot open macOS Player resources");
+    }
     let files=BundlePaths(paths,libraryOverride,archiveOverride,sceneOverride);
     if(files.Get(0)=="" || files.Get(1)=="" || files.Get(2)==""){Panic("Mac Player requires its bundled Embed dylib, WBC gameplay and BE2 scene");}
     let sceneBytes=fs.read_byte_buf(files.Get(2));
@@ -207,7 +150,11 @@ fn main(){
         api=game.frame_api;
     }
     let packet=desktop.Empty();
-    var mesh=new metal.MetalMesh{device:Ptr.Null(),vertices:Ptr.Null(),indices:Ptr.Null(),indexCount:0,indexType:0};
+    let texture=materials.Load(paths.resources+"/default.betex");
+    if(texture.layers<1 || decoded.max_layer>texture.layers){Panic("Invalid or missing texture layers");}
+    let cache=pages.Open(host.device,decoded.values,prefix,texture);
+    if(!cache.Valid()){Panic("Metal page pipeline creation failed");}
+    let cue=audio.Open(paths.resources+"/default.beaudio",true,headless);
     var last=os.monotonic_ms();var carry:int64=0;var frames:int64=0;
     var running=true;var error="";
     while(running){
@@ -224,22 +171,20 @@ fn main(){
         if(headless && frames==0){ticks=1;}
         var valid=false;
         if(pipe.lanes>1){valid=pipe.Step(packet,ticks,keys,0,0);}
-        else{valid=packet.Prepare(game.Frame(ticks,keys),0);}
+        else{valid=packet.Prepare(game.Frame(ticks,keys),0);packet.light=game.Light();}
         if(!valid){error="Invalid WBC frame pose buffer";break;}
-        let nextMesh=UploadGameplayMesh(host,decoded.values,prefix,packet);
-        if(!metal.mesh_valid(nextMesh)){error="Cannot upload gameplay-transformed BE2 mesh to Metal";break;}
-        if(!RenderOne(host,scene,nextMesh,decoded.values,config.width,config.height)){
-            metal.close_mesh(nextMesh);error="Metal frame submission failed";break;
+        cue.Observe(packet.poses.Get(1));
+        if(!RenderOne(host,scene,cache,packet,decoded.values,config.width,config.height)){
+            error="Metal frame submission failed";break;
         }
-        if(metal.mesh_valid(mesh)){metal.close_mesh(mesh);}
-        mesh=nextMesh;
         frames+=1;
         if(headless){
             if(!metal.capture(host,capturePath)){error="Metal offscreen readback failed";}
             running=false;
         }
     }
-    if(metal.mesh_valid(mesh)){metal.close_mesh(mesh);}
+    cue.Close();
+    cache.Close();
     metal.close_scene(scene);metal.close(host);game.Close();
     if(!pipe.Close() && error==""){error="Cannot close desktop frame workers";}
     if(error!=""){Panic(error);}

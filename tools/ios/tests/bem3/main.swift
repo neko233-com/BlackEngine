@@ -37,6 +37,7 @@ func put32(_ off: Int, _ v: Int) {
 }
 func putFloat(_ off: Int, _ v: Float) { put32(off, Int(v.bitPattern)) }
 put32(4, 1); put32(8, 1); put32(12, chunks); put32(16, triangles)
+putFloat(24 + 21 * 4, -16777216)
 var at = 24 + prefix * 4
 put32(at, first); at += 4
 for i in 0..<first * 33 {

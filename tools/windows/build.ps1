@@ -150,7 +150,7 @@ try {
         # the same snapshot even if the external cooker replaces its output.
         $stream = [IO.File]::OpenRead((Get-Item -LiteralPath $BaseScene).FullName)
         try {
-            if ($stream.Length -lt 216 -or $stream.Length -gt 8650836 -or ($stream.Length-84)%132) {
+            if ($stream.Length -lt 216 -or $stream.Length -gt 138674680) {
                 throw 'Invalid base BE2 size'
             }
             $bytes = [byte[]]::new($stream.Length)
