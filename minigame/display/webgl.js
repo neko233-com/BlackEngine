@@ -1,7 +1,7 @@
 'use strict';
 // BlackEngine display ABI. The device only consumes passes, it never simulates a scene.
 function createDevice(gl, index, memory, image) {
-  const resources=new Map(), pipelines=new Map();
+  const resources=new Map(), pipelines=new Map(), linking=new Map();
   const compileQueue=Object.keys(index.shaders).filter(k=>k.endsWith('.vert')).map(k=>k.slice(0,-5));
   const anisotropy=gl.getExtension('EXT_texture_filter_anisotropic');
   const samplers=['sheet','vapor','grain','elevation','leaves','turf','strata','cliff_normal','snow_normal'];
@@ -12,7 +12,8 @@ function createDevice(gl, index, memory, image) {
   });
   const attributes=['position','normal','uv','uv2','color','custom','instanceMatrix'];
   const widths=[3,3,2,2,4,4,3,3,3,3];
-  let serial=0, active, viewport;
+  let serial=0, active, viewport, state=-1;
+  const bound=[];
   const save=value=>{resources.set(++serial,value);return serial;};
   const glBuffer=(target,data)=>{
     const obj=gl.createBuffer();
@@ -20,13 +21,17 @@ function createDevice(gl, index, memory, image) {
     gl.bufferData(target,data,gl.STATIC_DRAW);
     return obj;
   };
-  function buffer(ptr,size) {
+  function buffer(ptr,size,indexPtr=ptr,indexSize=size) {
     const data=new Uint8Array(memory(),ptr,size);
+    const indices=new Uint8Array(memory(),indexPtr,indexSize);
     // GL disallows aliasing an element buffer with a vertex buffer.
-    return save({vertices:glBuffer(gl.ARRAY_BUFFER,data),indices:glBuffer(gl.ELEMENT_ARRAY_BUFFER,data)});
+    gl.bindVertexArray(null);
+    return save({vertices:glBuffer(gl.ARRAY_BUFFER,data),
+      indices:indexSize?glBuffer(gl.ELEMENT_ARRAY_BUFFER,indices):null,layouts:new Map()});
   }
   function texture(ptr,w,h,d,type,flags) {
     const value=gl.createTexture(), target=d>1?gl.TEXTURE_3D:gl.TEXTURE_2D;
+    bound.length=0;
     gl.bindTexture(target,value);
     gl.pixelStorei(gl.UNPACK_ALIGNMENT,1);
     const filter=(flags&1)?gl.NEAREST:gl.LINEAR;
@@ -51,25 +56,41 @@ function createDevice(gl, index, memory, image) {
   function dispose(id) {
     const r=resources.get(id);
     if(r.texture) gl.deleteTexture(r.texture);
-    else {gl.deleteBuffer(r.vertices);gl.deleteBuffer(r.indices);}
+    else {
+      for(const vao of r.layouts.values()) gl.deleteVertexArray(vao);
+      gl.deleteBuffer(r.vertices);
+      if(r.indices) gl.deleteBuffer(r.indices);
+    }
     resources.delete(id);
   }
-  function pipeline(name) {
-    if(pipelines.has(name)) return pipelines.get(name);
+  function link(name) {
     const program=gl.createProgram();
+    const shaders=[];
     for(const ext of ['vert','frag']){
       const source=index.shaders[name+'.'+ext];
       if(!source) throw Error('Missing shader '+name);
       const shader=gl.createShader(ext==='vert'?gl.VERTEX_SHADER:gl.FRAGMENT_SHADER);
       gl.shaderSource(shader,source);
       gl.compileShader(shader);
-      if(!gl.getShaderParameter(shader,gl.COMPILE_STATUS)) throw Error(name+'.'+ext+': '+gl.getShaderInfoLog(shader));
       gl.attachShader(program,shader);
-      gl.deleteShader(shader);
+      shaders.push({shader,ext});
     }
     attributes.forEach((key,i)=>gl.bindAttribLocation(program,i,key));
     gl.linkProgram(program);
-    if(!gl.getProgramParameter(program,gl.LINK_STATUS)) throw Error(name+': '+gl.getProgramInfoLog(program));
+    linking.set(name,{program,shaders});
+  }
+  function pipeline(name) {
+    if(pipelines.has(name)) return pipelines.get(name);
+    if(!linking.has(name)) link(name);
+    const {program,shaders}=linking.get(name);
+    linking.delete(name);
+    const linked=gl.getProgramParameter(program,gl.LINK_STATUS);
+    for(const {shader,ext} of shaders) {
+      if(!linked && !gl.getShaderParameter(shader,gl.COMPILE_STATUS))
+        throw Error(name+'.'+ext+': '+gl.getShaderInfoLog(shader));
+      gl.deleteShader(shader);
+    }
+    if(!linked) throw Error(name+': '+gl.getProgramInfoLog(program));
     gl.useProgram(program);
     const uniforms=[],units=[],slots=[];
     attributes.forEach((k,i)=>{
@@ -78,7 +99,8 @@ function createDevice(gl, index, memory, image) {
         if(i===6) slots.push(7,8,9);
       }
     });
-    for(let i=0;i<gl.getProgramParameter(program,gl.ACTIVE_UNIFORMS);++i) {
+    const count=gl.getProgramParameter(program,gl.ACTIVE_UNIFORMS);
+    for(let i=0;i<count;++i) {
       const u=gl.getActiveUniform(program,i), loc=gl.getUniformLocation(program,u.name);
       if(u.type===gl.SAMPLER_2D || u.type===gl.SAMPLER_3D) {
         const slot=Math.max(0,samplers.indexOf(u.name));
@@ -86,11 +108,12 @@ function createDevice(gl, index, memory, image) {
         units.push(slot);
       } else {
         if(fields[u.name]===undefined) throw Error('Unknown uniform '+u.name);
-        uniforms.push({type:u.type,loc,offset:fields[u.name]});
+        const size=u.type===gl.FLOAT_MAT4?16:u.type===gl.FLOAT_VEC4?4:u.type===gl.FLOAT_VEC3?3:u.type===gl.FLOAT_VEC2?2:1;
+        uniforms.push({type:u.type,loc,offset:fields[u.name],last:new Int32Array(size),dirty:true});
       }
     }
     active=null;
-    const obj={program,uniforms,slots,units};
+    const obj={program,uniforms,slots,units,layout:slots.join(',')+':'};
     pipelines.set(name,obj);
     return obj;
   }
@@ -100,6 +123,7 @@ function createDevice(gl, index, memory, image) {
     viewport=[(w-width)>>1,(h-height)>>1,width,height];
     gl.disable(gl.SCISSOR_TEST);
     gl.depthMask(true);
+    state=-1;
     gl.clearColor(0,0,0,1);
     gl.clear(gl.COLOR_BUFFER_BIT|gl.DEPTH_BUFFER_BIT);
     gl.viewport(...viewport);
@@ -116,18 +140,25 @@ function createDevice(gl, index, memory, image) {
     const p=pipeline(key);
     if(p!==active) {
       gl.useProgram(p.program);
-      for(let i=0;i<10;i++) {
-        if(p.slots.indexOf(i)<0) gl.disableVertexAttribArray(i);
-        else {gl.enableVertexAttribArray(i);gl.vertexAttribDivisor(i,i<5?0:1);}
-      }
       active=p;
     }
-    (flags&1)?gl.enable(gl.DEPTH_TEST):gl.disable(gl.DEPTH_TEST);
-    (flags&4)?gl.enable(gl.BLEND):gl.disable(gl.BLEND);
-    gl.depthMask(!!(flags&2));
+    if(state!==flags) {
+      (flags&1)?gl.enable(gl.DEPTH_TEST):gl.disable(gl.DEPTH_TEST);
+      (flags&4)?gl.enable(gl.BLEND):gl.disable(gl.BLEND);
+      gl.depthMask(!!(flags&2));
+      state=flags;
+    }
     const floats=new Float32Array(heap,params,512), ints=new Int32Array(heap,params,512);
     for(const u of p.uniforms) {
       const n=u.offset,l=u.loc;
+      // Uniform state belongs to the linked program. Compare raw bits so
+      // signed zero, ints and floats use exactly the same cache rule.
+      for(let i=0;i<u.last.length;++i) {
+        const v=ints[n+i];
+        if(u.last[i]!==v) {u.last[i]=v;u.dirty=true;}
+      }
+      if(!u.dirty) continue;
+      u.dirty=false;
       switch(u.type) {
         case gl.INT:case gl.BOOL:gl.uniform1i(l,ints[n]);break;
         case gl.FLOAT:gl.uniform1f(l,floats[n]);break;
@@ -140,24 +171,91 @@ function createDevice(gl, index, memory, image) {
     }
     const ids=new Int32Array(heap,textures,9);
     for(const unit of p.units) {
+      if(bound[unit]===ids[unit]) continue;
       const r=resources.get(ids[unit]);
-      if(r) {gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(r.target,r.texture);}
+      if(r) {gl.activeTexture(gl.TEXTURE0+unit);gl.bindTexture(r.target,r.texture);bound[unit]=ids[unit];}
     }
-    if(!mesh) {gl.drawArrays(gl.TRIANGLE_STRIP,0,4);return;}
+    if(!mesh) {gl.bindVertexArray(null);gl.drawArrays(gl.TRIANGLE_STRIP,0,4);return;}
     const r=resources.get(mesh), streams=new Uint32Array(heap,offsets,7);
-    gl.bindBuffer(gl.ARRAY_BUFFER,r.vertices);
-    for(const i of p.slots) gl.vertexAttribPointer(i,widths[i],gl.FLOAT,false,i<5?widths[i]*4:64,
-      i<6?streams[i]:streams[6]+(i-6)*12);
-    if(count) {
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,r.indices);
-      gl.drawElementsInstanced(gl.TRIANGLES,count,gl.UNSIGNED_INT,start,instances);
-    } else gl.drawArraysInstanced(gl.TRIANGLES,0,vertices,instances);
+    bindLayout(r,p,streams);
+    if(count) gl.drawElementsInstanced(gl.TRIANGLES,count,gl.UNSIGNED_INT,start,instances);
+    else gl.drawArraysInstanced(gl.TRIANGLES,0,vertices,instances);
   }
-  function warmProgram() {
-    while(compileQueue.length) {
-      const name=compileQueue.shift();
-      if(!pipelines.has(name)) {pipeline(name);return;}
+  function bindLayout(r,p,streams) {
+    const keyVAO=p.layout+streams.join(',');
+    let vao=r.layouts.get(keyVAO);
+    if(vao) gl.bindVertexArray(vao);
+    else {
+      vao=gl.createVertexArray();
+      r.layouts.set(keyVAO,vao);
+      gl.bindVertexArray(vao);
+      gl.bindBuffer(gl.ARRAY_BUFFER,r.vertices);
+      for(const i of p.slots) {
+        if(i<5 && streams[i]===0xffffffff) {
+          const v=i===4?1:0;
+          gl.vertexAttrib4f(i,v,v,v,1);
+          continue;
+        }
+        gl.enableVertexAttribArray(i);
+        gl.vertexAttribDivisor(i,i<5?0:1);
+        gl.vertexAttribPointer(i,widths[i],gl.FLOAT,false,i<5?widths[i]*4:64,
+          i<6?streams[i]:streams[6]+(i-6)*12);
+      }
+      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER,r.indices);
     }
   }
-  return {buffer,texture,dispose,beginFrame,submit,warmProgram};
+  // Submit all links before I/O completes. Querying status immediately after
+  // each individual compile forces a synchronous GPU process round trip.
+  function startPrograms() {for(const name of compileQueue) link(name);}
+  function finishPrograms() {
+    for(const name of compileQueue) pipeline(name);
+    // Linking alone can leave native pipeline creation until draw time. Use
+    // each real vertex layout and blend mode, with a degenerate triangle.
+    // This also covers materials not present in the initial scene.
+    const streams=new Uint32Array(7);
+    const mesh={vertices:glBuffer(gl.ARRAY_BUFFER,new Float32Array(16)),
+                indices:glBuffer(gl.ELEMENT_ARRAY_BUFFER,new Uint32Array(3)),layouts:new Map()};
+    gl.enable(gl.DEPTH_TEST);
+    gl.blendFuncSeparate(gl.SRC_ALPHA,gl.ONE_MINUS_SRC_ALPHA,gl.ONE,gl.ONE_MINUS_SRC_ALPHA);
+    for(const p of pipelines.values()) {
+      if(!p.slots.length) continue;
+      gl.useProgram(p.program);
+      bindLayout(mesh,p,streams);
+      gl.disable(gl.BLEND);
+      gl.drawElementsInstanced(gl.TRIANGLES,3,gl.UNSIGNED_INT,0,1);
+      gl.enable(gl.BLEND);
+      gl.drawElementsInstanced(gl.TRIANGLES,3,gl.UNSIGNED_INT,0,1);
+    }
+    gl.bindVertexArray(null);
+    for(const vao of mesh.layouts.values()) gl.deleteVertexArray(vao);
+    gl.deleteBuffer(mesh.vertices);
+    gl.deleteBuffer(mesh.indices);
+    active=null;
+  }
+  // Some WebGL bridges accept tens of frames before blocking a draw call.
+  // Poll without waiting on the JS thread. Commands remain in submission order.
+  const queue=[];
+  let sync=!!(gl.fenceSync && gl.clientWaitSync && gl.deleteSync);
+  function reset() {
+    for(const fence of queue) gl.deleteSync(fence);
+    queue.length=0;
+  }
+  function pending(limit) {
+    while(queue.length>=limit) {
+      const state=gl.clientWaitSync(queue[0],0,0);
+      if(state===gl.TIMEOUT_EXPIRED) return true;
+      if(state===gl.WAIT_FAILED) {reset();sync=false;break;}
+      gl.deleteSync(queue.shift());
+    }
+    return false;
+  }
+  function finishFrame() {
+    // The next frame clears the entire depth attachment. Avoid storing it
+    // across the multisample resolve on tile-based GPUs.
+    if(gl.invalidateFramebuffer) gl.invalidateFramebuffer(gl.FRAMEBUFFER,[gl.DEPTH]);
+    if(!sync) return;
+    const fence=gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE,0);
+    if(fence) {queue.push(fence);gl.flush();}
+  }
+  return {buffer,texture,dispose,beginFrame,submit,startPrograms,finishPrograms,pending,finishFrame,reset};
 }

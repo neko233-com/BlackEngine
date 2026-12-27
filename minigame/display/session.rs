@@ -17,6 +17,7 @@ struct Game {
     player: Value,
     input: String,
     present: String,
+    preview: Option<String>,
     frame: Vec<u8>,
 }
 thread_local! {
@@ -63,6 +64,7 @@ impl Game {
             player,
             input: export("Input")?,
             present: export("Present")?,
+            preview: export("DisplayPreview").ok(),
             frame: Vec::new(),
         })
     }
@@ -70,13 +72,15 @@ impl Game {
         self.vm
             .call_hybrid_export(&self.present, &[self.player.clone(), I(ticks.into()), I(0)])
             .map_err(|e| e.message)?;
-        let out = &mut self.frame;
+        Self::packet(&self.player, &mut self.frame)
+    }
+    fn packet(player: &Value, out: &mut Vec<u8>) -> Result<(), String> {
         out.clear();
         out.resize(16, 0);
         for (index, list) in [
-            field(&self.player, "ops")?,
-            field(&field(&self.player, "s")?, "poses")?,
-            field(&self.player, "labels")?,
+            field(player, "ops")?,
+            field(&field(player, "s")?, "poses")?,
+            field(player, "labels")?,
         ]
         .into_iter()
         .enumerate()
@@ -100,6 +104,27 @@ impl Game {
         }
         Ok(())
     }
+}
+// Optional project-owned warmup frames. Keep the live Player and its pending
+// input/audio untouched. Zero means the project did not opt in.
+#[no_mangle]
+pub extern "C" fn preview(lang: i32, phase: i32) -> i32 {
+    SESSION.with(|s| {
+        let mut session = s.borrow_mut();
+        let Some(g) = session.as_mut() else { return -1 };
+        let Some(entry) = &g.preview else { return 0 };
+        let result =
+            g.vm.call_hybrid_export(entry, &[I(lang.into()), I(phase.into())])
+                .map_err(|e| e.message)
+                .and_then(|player| Game::packet(&player, &mut g.frame));
+        match result {
+            Ok(()) => g.frame.len() as i32,
+            Err(e) => {
+                error(&e);
+                -1
+            }
+        }
+    })
 }
 #[no_mangle]
 pub extern "C" fn boot(lang: i32) -> usize {

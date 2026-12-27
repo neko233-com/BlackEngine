@@ -35,7 +35,9 @@ pwsh -NoProfile -File tools/mini-game.ps1 -Project $project -Platform wechat -Pr
 
 - Wang 入口导出 `Boot(lang)`、`Input(player, kind, id, x, y)` 和 `Present(player, ticks, keys)`。玩家提供 `ops`、`s.poses` 和 `labels`。运行时从固定版本的 Wang 源码在临时目录编译，当前支持 1.0.5。模块安装时校验整份字节码和栈图，复用只读模块，逐次检查入参。拒绝未完整编译的入口。
 - 渲染模块导出 `memory`、`_initialize`、`receive`、`render`、`warm`，导入接口见 `minigame/display/runtime.js` 和 `webgl.js`。帧数据为 4 个小端 u32，依次记录绘制数值个数、姿态数值个数、文本条数和保留位。两组数值用 f64，每条 UTF-8 文本以 u32 字节长度开头。
-- `pack/` 存放 `textures`、`audio`、`worlds`、资源文件、`shaders/uniforms` 及 GLSL ES 3.00 源码。WebGL2 使用设备像素，触摸坐标按同一视口转换。资源随包提供，大文件独立无损切片，导出和 IDE 检查都会解压并核对摘要。菜单预热可由 `subpackages.prefetch` 控制。此接口在启动时加载所有资源分包。
+- `pack/` 存放 `textures`、`audio`、`worlds`、资源文件、`shaders/uniforms` 及 GLSL ES 3.00 源码。WebGL2 使用设备像素，触摸坐标按同一视口转换。资源随包提供，大文件独立无损切片，导出和 IDE 检查都会解压并核对摘要。启动时加载所有资源分包。
+- `subpackages.prefetch` 启用时，加载期间并行发起着色器链接、分包读取和本地音效解码，按真实顶点布局预热图形管线。项目可提供 Wang 的 `DisplayPreview(lang, phase)`，用独立玩家生成阶段 1 和 2 的绘制列表。渲染模块通过 `prepared()` 通知初始资源就绪，`render(width, height, phase)` 必须在预热时抑制声音，实时帧的阶段为 0。预热后在同一任务内重绘初始页面。
+- 多场景项目可导出 `prepareRoutes()`，每次发起一组异步读取或安装一份已读资源，完成时返回 0。导出 `releaseIdleRoutes()` 后，微信内存告警会触发非当前场景资源回收。WebGL2 支持同步对象时最多允许两帧排队，等待期间不阻塞输入，恢复后按经过时间推进固定步长。
 - 对刚构建的可信工程运行 `node minigame/tests/display-host.mjs <导出目录> <sha256>` 检查单线程调度、资源与微信接口。此测试使用无画面的绘制接收器。实际画面需要在微信开发者工具或设备上验证。
 
 ## 平台打包配置（minigame.settings.json）
