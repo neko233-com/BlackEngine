@@ -24,6 +24,7 @@ if ($RunChild) {
             $info.RedirectStandardInput=$true
         }
         $child = [Diagnostics.Process]::Start($info)
+        if ($request.reportPlayer) { [Console]::Out.WriteLine("editor-play-pid=$($child.Id)") }
         if ($stream) {
             # The outer guard still enforces the whole wall-clock deadline
             # when a failed reader leaves the input pipe full.
@@ -324,7 +325,8 @@ function Invoke-BeProcess {
         [string]$ErrorFile,
         [object[]]$TestQueue,
         [ValidateRange(0, 30)][int]$SlotWaitSeconds = 0,
-        [switch]$EditorShell
+        [switch]$EditorShell,
+        [switch]$ReportPlayer
     )
     $ErrorActionPreference = 'Stop'
     if ($PSVersionTable.PSVersion -lt [version]'7.7') { throw 'BlackEngine process guard requires pwsh 7.7+' }
@@ -388,7 +390,7 @@ function Invoke-BeProcess {
         }
         $info.Environment['BE_CHILD_REQUEST'] = ConvertTo-Json -Compress -Depth 5 -InputObject @{
             exe = $FilePath; argv = $ArgumentList; timeout = $TimeoutSeconds; inputFile = $InputFile
-            testQueue = $TestQueue
+            testQueue = $TestQueue; reportPlayer = $ReportPlayer.IsPresent
         }
         foreach ($key in 'TEMP','TMP','TMPDIR') { $info.Environment[$key] = $run.FullName }
         $info.RedirectStandardOutput = $true

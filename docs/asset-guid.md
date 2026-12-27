@@ -26,8 +26,8 @@ pwsh -NoProfile -File ./tools/be.ps1 asset verify PROJECT
 pwsh -NoProfile -File ./tools/be.ps1 asset resolve PROJECT ASSET_OR_GUID
 pwsh -NoProfile -File ./tools/be.ps1 asset refs PROJECT [ASSET_OR_GUID]
 pwsh -NoProfile -File ./tools/be.ps1 asset pin PROJECT [ASSET_OR_GUID]
-pwsh -NoProfile -File ./tools/be.ps1 asset rename PROJECT ASSET NEW_NAME
-pwsh -NoProfile -File ./tools/be.ps1 asset move PROJECT ASSET NEW_PATH
+pwsh -NoProfile -File ./tools/be.ps1 asset rename PROJECT ASSET_OR_GUID NEW_NAME
+pwsh -NoProfile -File ./tools/be.ps1 asset move PROJECT ASSET_OR_GUID NEW_PATH
 ```
 
 全部命令向标准输出写一行 JSON，格式字段为 `blackengine.asset/1`。
@@ -43,6 +43,16 @@ pwsh -NoProfile -File ./tools/be.ps1 asset move PROJECT ASSET NEW_PATH
 | `move` | 把资产移动到 `assets/` 下的新路径，只创建缺少的目录；目标必须不存在 | `action=move`、同上传记字段 |
 
 `refs` 的 `guid` 对资产目标填写侧车 GUID，对 `entry` 等非资产文件为空字符串。`references` 是重写并发生变化的引用条数，`files` 是被重写的文档数。
+
+`rename` 和 `move` 可先预览，再应用已确认的改动。预览返回旧路径、新路径、GUID、将建目录、文件前后 SHA-256 和引用字段前后值，全程只读。`--apply --expect` 重新计算计划；选择的资产、侧车字节或引用改动发生变化时拒绝提交。直接调用和现有 Editor 操作仍可一步执行。同一工程内的资产命令串行完成，各工程可独立并行。
+
+```powershell
+$plan = pwsh -NoProfile -File ./tools/be.ps1 asset move PROJECT ASSET_OR_GUID NEW_PATH --preview | ConvertFrom-Json
+$plan.changes
+pwsh -NoProfile -File ./tools/be.ps1 asset move PROJECT ASSET_OR_GUID NEW_PATH --apply --expect $plan.planSha256
+```
+
+扫描按文件复用相同的相对路径解析，每次只检查一次同一个引用目标。Apple Silicon 上，同一临时工程内 1,400 条指向同一模型的引用，往返移动预热后各测六次，耗时中位数从 4,549 毫秒降至 379 毫秒。不同工程结构和磁盘需单独测量。
 
 示例（测试中模板工程的实际输出）：
 

@@ -1,5 +1,6 @@
 #requires -Version 7.5
 param([Parameter(Mandatory)][string]$Project,[switch]$NoLaunch,
+      [switch]$ReportPlayer,
       [ValidateSet('wgl','d3d12')][string]$GraphicsBackend='d3d12',
       [ValidateSet('default','disabled','low','medium','high')][string]$StripLevel='default')
 $ErrorActionPreference='Stop'
@@ -65,6 +66,7 @@ try {
             $start.WorkingDirectory=[IO.Path]::GetDirectoryName($game)
             $start.UseShellExecute=$false
             $process=[Diagnostics.Process]::Start($start)
+            if ($ReportPlayer) { "editor-play-pid=$($process.Id)" }
         }
     } finally { $writer.Dispose() }
 } finally {

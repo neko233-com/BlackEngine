@@ -1,6 +1,7 @@
 // Fixed diagnostic events only. Never pass console text, paths, project data
 // or command lines through to WriteFile. This does not own the UI ring.
 import gui;
+import os;
 import "Host.wang" as host;
 @Version("1")
 
@@ -39,7 +40,11 @@ pub class WriteSet {
     fn Prepare(project:string,leaf:string,create:bool)->bool{
         if(!host.IsWindows()){
             var base=host.Getenv("LOCALAPPDATA");
-            if(base==""){base=host.Getenv("HOME");if(base!=""){base=base+"/Library/Application Support";}}
+            let linuxLog=leaf=="logs" && os.platform()=="linux" && base=="";
+            if(linuxLog){
+                base=host.Getenv("XDG_STATE_HOME");
+                if(base=="" && host.Getenv("HOME")!=""){base=host.Getenv("HOME")+"/.local/state";}
+            }else if(base==""){base=host.Getenv("HOME");if(base!=""){base=base+"/Library/Application Support";}}
             var root=project.Replace("\\","/");
             while(root.EndsWith("/") && root!="/"){
                 let parts=root.Split("/");
@@ -48,11 +53,21 @@ pub class WriteSet {
                 if(next==root){break;}
                 root=next;
             }
-            if(base=="" || root=="" || !host.Safe(base) || !host.Safe(root)){return false;}
+            if(base=="" || root=="" || !host.Safe(root)){return false;}
             let lowBase=base.ToLower();let lowRoot=root.ToLower();
             if(lowBase==lowRoot || lowBase.StartsWith(lowRoot+"/") || lowRoot.StartsWith(lowBase+"/")){return false;}
+            if(linuxLog && create && host.LStatKind(base)=="missing" && !host.EnsureDir(base)){return false;}
+            if(!host.Safe(base) || (leaf=="logs" && !host.PlainDirectory(base))){return false;}
             let folder=base+"/BlackEngine/Editor";
-            if(create){
+            // Never follow a link to the project while creating log folders.
+            if(leaf=="logs"){
+                let dirs=[base+"/BlackEngine",folder,folder+"/logs"];
+                for j in 0..dirs.Len(){
+                    let dir=dirs.Get(j);
+                    if(create && host.LStatKind(dir)=="missing" && !host.EnsureDir(dir)){return false;}
+                    if(!host.PlainDirectory(dir)){return false;}
+                }
+            }else if(create){
                 if(!host.EnsureDir(folder) || host.LStatKind(folder)!="dir"){return false;}
                 if(!host.EnsureDir(folder+"/"+leaf)){return false;}
             }
@@ -144,8 +159,10 @@ pub fn ReadableSize(path:string,stat:ptr)->int64 {
     return Ptr.LoadI64(stat);
 }
 fn Volume(w:WriteSet,n:int64)->string {
-    if(n==0){return w.folder+"\\editor.log";}
-    return w.folder+"\\editor."+ToString(n)+".log";
+    var prefix=w.folder+"/editor";
+    if(host.IsWindows()){prefix=w.folder+"\\editor";}
+    if(n==0){return prefix+".log";}
+    return prefix+"."+ToString(n)+".log";
 }
 fn Attributes(path:string)->int64 {
     let name=gui.to_utf16(path);
@@ -158,7 +175,9 @@ fn Rotate(w:WriteSet)->bool {
     var i:int64=7;
     while(i>0){
         let path=Volume(w,i);
-        if(Attributes(path)>=0){
+        if(!host.IsWindows()){
+            if(host.LStatKind(path)!="missing" && host.LStatVersion(path)==""){return false;}
+        }else if(Attributes(path)>=0){
             let h=File(path,128,7,3,w.stat);
             if(Ptr.IsNull(h)){return false;}
             Close(h);
@@ -168,7 +187,9 @@ fn Rotate(w:WriteSet)->bool {
     i=7;
     while(i>0){
         let old=Volume(w,i-1);
-        if(i==1 || Attributes(old)>=0){
+        if(!host.IsWindows()){
+            if(host.LStatKind(old)!="missing" && !host.RenamePath(old,Volume(w,i))){return false;}
+        }else if(i==1 || Attributes(old)>=0){
             let src=gui.to_utf16(old);
             let dst=gui.to_utf16(Volume(w,i));
             let ok=Ptr.CallI32(K("MoveFileExW"),src,dst,1)!=0;
@@ -190,7 +211,7 @@ fn Two(value:int64)->string {
 fn Date(time:ptr)->string {
     return ToString(Word(time,0))+"-"+Two(Word(time,2))+"-"+Two(Word(time,6));
 }
-fn Append(w:WriteSet,event:string,now:ptr,utc:ptr,local:ptr)->bool {
+fn Append(w:WriteSet,event:string,fresh:bool,now:ptr,utc:ptr,local:ptr)->bool {
     let path=Volume(w,0);
     // FILE_APPEND_DATA | FILE_READ_ATTRIBUTES, readers allowed.
     var h=File(path,132,1,4,w.stat);
@@ -203,7 +224,7 @@ fn Append(w:WriteSet,event:string,now:ptr,utc:ptr,local:ptr)->bool {
     if(Ptr.CallI32(K("FileTimeToSystemTime"),Ptr.Add(w.stat,20),utc)==0 ||
        Ptr.CallI32(K("SystemTimeToTzSpecificLocalTime"),0,utc,local)==0){Close(h);return false;}
     if(Ptr.LoadI32(Ptr.Add(w.stat,32))!=0 || size<0 || size+line.Len()>5242880 ||
-       (size>0 && Date(local)!=today)){
+       (size>0 && (fresh || Date(local)!=today))){
         Close(h);
         if(!Rotate(w)){return false;}
         h=File(path,132,1,1,w.stat);
@@ -216,12 +237,66 @@ fn Append(w:WriteSet,event:string,now:ptr,utc:ptr,local:ptr)->bool {
     return ok;
 }
 
-pub fn Record(projectRoot:string,event:string)->bool {
+fn Lib()->string{
+    if(os.platform()=="macos"){return "libSystem.B.dylib";}
+    return "libc.so.6";
+}
+fn LocalTime(seconds:int64,buf:ptr)->string{
+    Ptr.StoreI64(buf,seconds);
+    let t=Ptr.Add(buf,8);
+    if(Ptr.IsNull(Ptr.CallPtr(Ptr.Resolve(Lib(),"localtime_r"),buf,t))){return "";}
+    return ToString(1900+Ptr.LoadI32(Ptr.Add(t,20)))+"-"+Two(1+Ptr.LoadI32(Ptr.Add(t,16)))+
+        "-"+Two(Ptr.LoadI32(Ptr.Add(t,12)))+" "+Two(Ptr.LoadI32(Ptr.Add(t,8)))+
+        ":"+Two(Ptr.LoadI32(Ptr.Add(t,4)))+":"+Two(Ptr.LoadI32(t));
+}
+fn AppendPosix(w:WriteSet,event:string,fresh:bool,buf:ptr)->bool{
+    let path=Volume(w,0);
+    let stamp=LocalTime(Ptr.CallI64(Ptr.Resolve(Lib(),"time"),0),buf);
+    if(stamp==""){return false;}
+    let line=stamp+" pid="+ToString(Ptr.CallI32(Ptr.Resolve(Lib(),"getpid")))+" event="+event+"\n";
+    if(host.LStatKind(path)=="missing"){return host.CreateExclusive(path,line);}
+    if(host.LStatVersion(path)==""){return false;}
+    let size=host.LStatSize(path);
+    if(size<0){return false;}
+    if(size>0 && (fresh || size+line.Len()>5242880 ||
+       !LocalTime(host.LStatStamp(path)/1000000000,buf).StartsWith(stamp.Substr(0,10)))){
+        return Rotate(w) && host.CreateExclusive(path,line);
+    }
+    // Open existing logs without following a substituted symlink. Avoid
+    // O_CREAT here so a missing file is created only by CreateExclusive.
+    let lib=Lib();
+    var flags:int64=133121; // Linux O_WRONLY | O_APPEND | O_NOFOLLOW
+    if(os.platform()=="macos"){flags=265;}
+    let name=Ptr.ToCstr(path);
+    let fd=Ptr.CallI32(Ptr.Resolve(lib,"open"),name,flags);
+    Ptr.Free(name);
+    if(fd<0){return false;}
+    let data=Ptr.ToCstr(line);
+    let ok=Ptr.CallI64(Ptr.Resolve(lib,"write"),fd,data,line.Len())==line.Len();
+    Ptr.Free(data);Ptr.CallI32(Ptr.Resolve(lib,"close"),fd);
+    return ok;
+}
+fn PosixRecord(w:WriteSet,event:string,fresh:bool)->bool{
+    // Lock the directory, not the inode we are about to rename.
+    let lib=Lib();
+    let dir=Ptr.ToCstr(w.folder);
+    let fd=Ptr.CallI32(Ptr.Resolve(lib,"open"),dir,0);
+    Ptr.Free(dir);
+    if(fd<0){return false;}
+    var ok=false;
+    if(Ptr.CallI32(Ptr.Resolve(lib,"flock"),fd,6)==0){
+        let buf=Ptr.Alloc(96);
+        if(!Ptr.IsNull(buf)){ok=AppendPosix(w,event,fresh,buf);Ptr.Free(buf);}
+    }
+    Ptr.CallI32(Ptr.Resolve(lib,"close"),fd);
+    return ok;
+}
+fn Write(projectRoot:string,event:string,fresh:bool)->bool {
     if(!Known(event)){return false;}
     if(!host.IsWindows()){
         let w=Scope(projectRoot,true,true);
         if(w.folder==""){Release(w);return false;}
-        let ok=host.AppendText(w.folder+"/editor.log","event="+event+"\n");
+        let ok=PosixRecord(w,event,fresh);
         Release(w);
         return ok;
     }
@@ -231,11 +306,17 @@ pub fn Record(projectRoot:string,event:string)->bool {
         let lock=File(w.folder+"\\writer.lock",132,0,4,w.stat);
         if(!Ptr.IsNull(lock)){
             let buf=Ptr.Alloc(48);
-            ok=Append(w,event,buf,Ptr.Add(buf,16),Ptr.Add(buf,32));
+            ok=Append(w,event,fresh,buf,Ptr.Add(buf,16),Ptr.Add(buf,32));
             Ptr.Free(buf);
             Close(lock);
         }
     }
     Release(w);
     return ok;
+}
+pub fn Record(projectRoot:string,event:string)->bool{return Write(projectRoot,event,false);}
+// Only a confirmed game launch can start a fresh active log.
+pub fn GameStarted(projectRoot:string,event:string)->bool{
+    if(event!="play" && event!="live" && event!="duo"){return false;}
+    return Write(projectRoot,event,true);
 }

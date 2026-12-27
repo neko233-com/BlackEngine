@@ -2,6 +2,18 @@
 
 要修改已有工程，使用 `be editor inspect`、`preview` 和 `patch`。它们在创建原生窗口前返回。要在同一个进程里拼装 Prefab、撤销和重做，使用 [`be agent batch`](#拼装-prefab)。两条路径都从 [tools/be.ps1](../tools/be.ps1) 进入。
 
+## Diagram Design
+
+流程图以 `assets/*.diagram.json` 保存。每个节点有稳定 ID、类型和标签，边引用节点 ID。Editor 的 **Assets → Diagram Design** 可以编辑所选流程图、复制 JSON 或 SVG。未选中文档时打开 `assets/flow.diagram.json`。
+
+从源码仓库可直接校验数据和生成 SVG，使用与 Editor 相同的布局。相同输入生成相同 SVG，不需要打开窗口。
+
+```powershell
+pwsh -NoProfile -File tools/diagram.ps1 -Action New -File ./MyGame/assets/flow.diagram.json
+pwsh -NoProfile -File tools/diagram.ps1 -Action Inspect -File ./MyGame/assets/flow.diagram.json
+pwsh -NoProfile -File tools/diagram.ps1 -Action Svg -File ./MyGame/assets/flow.diagram.json -Out ./flow.svg
+```
+
 ## 在工程里定位节点并试改
 
 在 Full 压缩包的解压目录或源码仓库根目录用 pwsh 7.7+ 运行。将 `./MyGame` 换成 Demo2D 或 Demo3D 工程目录。先读取当前 Editor 的 `be.agent/1` 能力表，再查询场景。`fields` 列出允许修改的字段，`query` 描述支持的查询选项。
@@ -159,6 +171,10 @@ Web 游戏在项目根目录放置可选的 `media.settings.json`。可省略任
 | `editor inspect PROJECT game` | `game.settings.json` 使用独立版本。用该版本执行 `editor preview PROJECT game --expect REV --speed 4`，确认后把 `preview` 换成 `patch`。 |
 | `editor inspect PROJECT player` | 只读 `player.settings.json` 中的应用身份。`library` 也只读。`production` 有单独的 `--op` 操作。 |
 | `modules build PROJECT NEW_DIRECTORY high web` | 在新目录生成 `modules.json`、`gameplay.pack.json` 和 `gameplay.wanglib`。工程预览和保存不会重建这些文件，也不会更新已发布的 Player。 |
+
+### 只看本次 Game 日志
+
+先运行 `pwsh -NoProfile -File ./tools/be.ps1 editor log`。默认读取当前 `editor.log` 最后 20 条固定事件。需要更早的记录时用 `--skip 20 --tail 20` 向前翻页。编译成功且确认新游戏启动后，旧日志自动归档；只有明确传入 `--archive 1` 至 `7` 才读取旧卷。编译错误正文保留在 Console。详见[本机日志](../editor/docs/journal.md)。
 
 ### 处理命令失败
 

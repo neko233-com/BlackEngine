@@ -1,0 +1,233 @@
+import gui;
+import "Host.wang" as host;
+import "Local.wang" as lang;
+import "StudioAssets.wang" as storage;
+import "../../src/editor/DiagramDesign.wang" as model;
+@Version("1")
+
+let BG:int64=0x141b27;
+let SIDE:int64=0x202b3b;
+let FG:int64=0xecf3fc;
+let SOFT:int64=0xa3b4ca;
+let ACCENT:int64=0x9bd8ff;
+
+fn Read(root:string,path:string,revision:string)->model.Graph{
+    if(revision=="missing"){return model.Starter();}
+    if(revision==""){return model.Empty("Cannot open diagram");}
+    let blob=host.BoundedSnapshot(root+"/"+path,131072,true,1);
+    if(Ptr.IsNull(blob.data)){return model.Empty("Cannot read diagram");}
+    if(!host.Utf8Valid(blob.data,blob.size)){Ptr.Free(blob.data);return model.Empty("Invalid UTF-8");}
+    let raw=Bytes.New(blob.size as int32);
+    for i in 0..raw.Len(){raw[i]=Ptr.LoadU8(Ptr.Add(blob.data,i)) as int32;}
+    Ptr.Free(blob.data);
+    if(storage.Digest(raw)!=revision){return model.Empty("Diagram changed while opening");}
+    return model.Decode(raw.AsString());
+}
+
+fn Button(v:gui.Ui,id:string,x:int64,y:int64,w:int64,text:string,enabled:bool){
+    if(enabled){gui.button(v,id,x,y,w,text,FG,0x315575);}
+    else{gui.label(v,x+8,y+3,w-12,text,SOFT,SIDE);}
+}
+
+fn TrimRune(text:string)->string{
+    let data=text.AsBytes();
+    if(data.Len()==0){return "";}
+    var i=data.Len()-1;
+    while(i>0 && data[i]>=128 && data[i]<192){i-=1;}
+    let result=Bytes.New(i);
+    var j:int32=0;
+    while(j<i){result[j]=data[j];j+=1;}
+    return result.AsString();
+}
+
+pub class Panel {
+    root:string; path:string; baseline:string; graph:model.Graph;
+    selected:int32; linkFrom:int32; editing:bool; draft:string; pending:string;
+    note:string; dirty:bool; published:bool;
+
+    fn Reload(){
+        self.baseline=storage.Revision(self.root,self.path);
+        self.graph=Read(self.root,self.path,self.baseline);
+        self.selected= -1;self.linkFrom= -1;self.note="";self.dirty=false;
+    }
+
+    fn Save(zh:bool){
+        if(self.graph.error!=""){return;}
+        let data=(Json.Stringify(self.graph.Data())+"\n").AsBytes();
+        if(!storage.Save(self.root,"diagram",self.path,data,self.baseline)){
+            self.note=lang.Pick(zh,"保存失败：请检查磁盘版本","Save failed: check the file on disk");return;
+        }
+        self.baseline=storage.Digest(data);
+        self.dirty=false;self.published=true;
+        self.note=lang.Pick(zh,"已保存流程图","Diagram saved");
+    }
+
+    fn PatchLabel(v:gui.Ui){
+        if(v.key==27){self.editing=false;return;}
+        if(v.key==13){
+            if(self.graph.Rename(self.selected,self.draft)){
+                self.dirty=true;self.editing=false;self.note="";
+            }
+            return;
+        }
+        if(v.key==8){self.draft=TrimRune(self.draft);return;}
+        var text=v.text;
+        if(v.ctrl){
+            if(v.key==65){self.draft="";return;}
+            if(v.key==86){text=gui.paste();}
+            else{return;}
+        }
+        let next=self.draft+text;
+        if(next.AsBytes().Len()<=240 && !text.Contains("\n") && !text.Contains("\r")){self.draft=next;}
+    }
+
+    pub fn Event(v:gui.Ui,zh:bool)->bool{
+        var id="";
+        if(v.key==513){id=v.target;}
+        if(self.pending!=""){
+            if(v.key==27 || id=="diagram:cancel"){self.pending="";return false;}
+            if(id=="diagram:discard"){
+                let close=self.pending=="close";
+                self.pending="";
+                if(close){return true;}
+                self.Reload();
+            }
+            return false;
+        }
+        if(self.editing && v.key!=513 && !v.close){
+            self.PatchLabel(v);return false;
+        }
+        self.editing=false;
+        if(v.close || v.key==27 || id=="diagram:close"){
+            if(self.dirty){self.pending="close";return false;}
+            return true;
+        }
+        if(id=="diagram:reload"){
+            if(self.dirty){self.pending="reload";}else{self.Reload();}
+            return false;
+        }
+        if(self.graph.error!=""){return false;}
+        if(id=="diagram:save" || (v.ctrl && v.key==83)){self.Save(zh);return false;}
+        if(id=="diagram:copy"){
+            if(gui.copy(Json.Stringify(self.graph.Data()))){self.note=lang.Pick(zh,"已复制 JSON","JSON copied");}
+            return false;
+        }
+        if(id=="diagram:svg"){
+            if(gui.copy(model.Svg(self.graph))){self.note=lang.Pick(zh,"已复制 SVG","SVG copied");}
+            return false;
+        }
+        if(id.StartsWith("diagram:add:")){
+            let index=self.graph.Add(id.Substr(12,id.Len()-12));
+            if(index>=0){self.selected=index;self.linkFrom= -1;self.dirty=true;}
+            return false;
+        }
+        if(id=="diagram:rename" && self.selected>=0){
+            self.draft=self.graph.nodes.Get(self.selected).label;self.editing=true;return false;
+        }
+        if(id=="diagram:link" && self.selected>=0){
+            self.linkFrom=self.selected;
+            self.note=lang.Pick(zh,"点选连线终点","Choose the end node");return false;
+        }
+        if(id=="diagram:remove" && self.graph.Remove(self.selected)){
+            self.selected= -1;self.linkFrom= -1;self.dirty=true;return false;
+        }
+        if(id.StartsWith("diagram:node:")){
+            let index=self.graph.Index(id.Substr(13,id.Len()-13));
+            if(index>=0){
+                if(self.linkFrom>=0 && self.graph.Connect(self.linkFrom,index,"")){self.dirty=true;}
+                self.selected=index;self.linkFrom= -1;
+            }
+        }
+        return false;
+    }
+
+    fn Paint(v:gui.Ui,left:int64,top:int64,w:int64,h:int64){
+        if(w<56 || h<64 || self.graph.error!=""){return;}
+        let scale=Math.Imax(4,Math.Imin(1100,Math.Imin(w*1000/self.graph.width,h*1000/self.graph.height)));
+        let ox=left+(w-self.graph.width*scale/1000)/2;
+        let oy=top+(h-self.graph.height*scale/1000)/2;
+        gui.clip(v,left,top,w,h);
+        var i:int32=0;
+        while(i<self.graph.edges.Len()){
+            let edge=self.graph.edges.Get(i);
+            let route=edge.points;
+            var j:int32=1;
+            while(j<route.Len()){
+                let a=route.Get(j-1);let b=route.Get(j);
+                let ax=ox+a.x*scale/1000;let ay=oy+a.y*scale/1000;
+                let bx=ox+b.x*scale/1000;let by=oy+b.y*scale/1000;
+                gui.line(v,ax,ay,bx,by,SOFT);
+                if(j==route.Len()-1 && scale>=240){
+                    if(bx>ax){gui.tri(v,bx,by,bx-7,by-3,bx-7,by+3,SOFT);}
+                    else if(by<ay){gui.tri(v,bx,by,bx-3,by+7,bx+3,by+7,SOFT);}
+                }
+                j+=1;
+            }
+            if(edge.label!="" && scale>=650){
+                let at=route.Get(1);
+                gui.label(v,ox+at.x*scale/1000+5,oy+at.y*scale/1000-25,132,edge.label,SOFT,BG);
+            }
+            i+=1;
+        }
+        i=0;
+        while(i<self.graph.nodes.Len()){
+            let node=self.graph.nodes.Get(i);
+            let x=ox+node.x*scale/1000;let y=oy+node.y*scale/1000;
+            let nw=Math.Imax(1,model.NodeWidth*scale/1000);let nh=Math.Imax(1,model.NodeHeight*scale/1000);
+            let color=model.Color(node.kind);
+            if(i==self.selected || i==self.linkFrom){gui.box(v,x-2,y-2,nw+4,nh+4,ACCENT);}
+            gui.box(v,x,y,nw,nh,color);
+            if(nw>=62 && nh>=24){gui.label(v,x+5,y+(nh-24)/2,nw-10,node.label,FG,color);}
+            gui.hit(v,"diagram:node:"+node.id,x,y,nw,nh);
+            i+=1;
+        }
+        gui.clip(v,0,0,0,0);
+    }
+
+    pub fn Draw(v:gui.Ui,zh:bool){
+        let right=v.width-286;
+        gui.box(v,0,0,v.width,v.height,BG);
+        gui.box(v,0,0,v.width,52,SIDE);
+        gui.box(v,right,52,286,v.height-52,SIDE);
+        gui.label(v,18,14,214,"Diagram Design",ACCENT,SIDE);
+        gui.label(v,242,14,Math.Imax(80,v.width-420),self.path,FG,SIDE);
+        Button(v,"diagram:close",v.width-110,10,94,lang.Pick(zh,"返回","Back"),true);
+        var status=self.note;
+        if(self.graph.error!=""){status=self.graph.error;}
+        if(status==""){status=ToString(self.graph.nodes.Len())+" / "+ToString(self.graph.edges.Len());}
+        gui.label(v,right+14,64,252,status,SOFT,SIDE);
+        let valid=self.graph.error=="";
+        let selected=valid && self.selected>=0;
+        Button(v,"diagram:save",right+14,100,124,lang.Pick(zh,"保存","Save"),valid && (self.dirty || self.baseline=="missing"));
+        Button(v,"diagram:reload",right+144,100,124,lang.Pick(zh,"重载","Reload"),true);
+        Button(v,"diagram:add:start",right+14,138,124,lang.Pick(zh,"开始","Start"),valid);
+        Button(v,"diagram:add:step",right+144,138,124,lang.Pick(zh,"步骤","Step"),valid);
+        Button(v,"diagram:add:decision",right+14,176,124,lang.Pick(zh,"分支","Decision"),valid);
+        Button(v,"diagram:add:end",right+144,176,124,lang.Pick(zh,"结束","End"),valid);
+        Button(v,"diagram:rename",right+14,222,124,lang.Pick(zh,"改标签","Rename"),selected);
+        Button(v,"diagram:link",right+144,222,124,lang.Pick(zh,"连线","Connect"),selected);
+        Button(v,"diagram:remove",right+14,260,124,lang.Pick(zh,"删除节点","Remove"),selected);
+        var label="";
+        if(selected){label=self.graph.nodes.Get(self.selected).label;}
+        if(self.editing){label=self.draft+"  │";}
+        gui.label(v,right+14,300,254,label,FG,SIDE);
+        Button(v,"diagram:copy",right+14,338,124,lang.Pick(zh,"复制 JSON","Copy JSON"),valid);
+        Button(v,"diagram:svg",right+144,338,124,lang.Pick(zh,"复制 SVG","Copy SVG"),valid);
+        self.Paint(v,18,70,right-36,v.height-90);
+        if(self.pending!=""){
+            gui.box(v,right+8,382,270,100,BG);
+            gui.label(v,right+16,393,252,lang.Pick(zh,"放弃未保存的修改？","Discard unsaved changes?"),ACCENT,BG);
+            Button(v,"diagram:discard",right+16,429,122,lang.Pick(zh,"放弃","Discard"),true);
+            Button(v,"diagram:cancel",right+144,429,122,lang.Pick(zh,"取消","Cancel"),true);
+        }
+    }
+}
+
+pub fn Open(root:string,selected:string)->Panel{
+    var path="assets/flow.diagram.json";
+    if(selected.StartsWith("assets/") && selected.EndsWith(".diagram.json")){path=selected;}
+    let revision=storage.Revision(root,path);
+    let graph=Read(root,path,revision);
+    return new Panel{root:root,path:path,baseline:revision,graph:graph,selected:-1,linkFrom:-1,
+        editing:false,draft:"",pending:"",note:"",dirty:false,published:false};
+}

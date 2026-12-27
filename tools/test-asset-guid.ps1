@@ -74,8 +74,42 @@ try{
     Assert-True (@($refs.references | Where-Object { $_.file -ceq 'assets/items.catalog.json' }).Count -eq 1) 'Catalog reference missing'
 
     # Move a model into a new subdirectory: every scene and catalog path is rewritten.
+    # JSON object order is unrelated to its schema. Keep the real scene with
+    # its format field last so a refactor cannot silently miss the mesh rows.
+    $mainScene="$p3/assets/main.scene"
+    $scene=Get-Content -LiteralPath $mainScene -Raw | ConvertFrom-Json -AsHashtable
+    [void]$scene.Remove('format')
+    $scene['format']='be.scene/1'
+    Write-Utf8 $mainScene ($scene | ConvertTo-Json -Depth 24 -Compress)
+    $sceneHash=Get-Digest $mainScene
+    $catalogHash=Get-Digest "$p3/assets/items.catalog.json"
+    $manifestHash=Get-Digest "$p3/blackengine.project.json"
     $orbitMetaDigest=Get-Digest "$p3/assets/models/orbit.glb.meta"
-    $move=Invoke-Be @('asset','move',$p3,'assets/models/orbit.glb','assets/art/characters/orbit.glb')
+    $previewArgs=@('asset','move',$p3,$orbit.guid,'assets/art/characters/orbit.glb','--preview')
+    $plan=Invoke-Be $previewArgs
+    Assert-True (!$plan.applied -and $plan.planSha256 -cmatch '\A[0-9a-f]{64}\z' -and $plan.references -eq 9 -and $plan.files -eq 2) 'Invalid move preview'
+    Assert-True ($plan.changes.Count -eq 9 -and $plan.documents.Count -eq 2 -and $plan.metaSha256 -ceq $orbitMetaDigest -and
+        @($plan.changes | Where-Object { $_.before -ceq 'models/orbit.glb' -and $_.after -ceq 'art/characters/orbit.glb' }).Count -eq 9) 'Preview omitted exact reference changes'
+    Assert-True (!(Test-Path "$p3/assets/art") -and (Get-Digest $mainScene) -ceq $sceneHash -and
+        (Get-Digest "$p3/assets/items.catalog.json") -ceq $catalogHash) 'Move preview changed the project'
+    Assert-True ((Invoke-Be $previewArgs).planSha256 -ceq $plan.planSha256) 'Unchanged preview digest differs'
+    $applyArgs=@('asset','move',$p3,'assets/models/orbit.glb','assets/art/characters/orbit.glb','--apply','--expect',$plan.planSha256)
+    $sourceScene=[IO.File]::ReadAllText($mainScene)
+    Write-Utf8 $mainScene ($sourceScene + "`n")
+    Assert-Rejection 'stale preview after document bytes change' { Invoke-Be $applyArgs } 'preview is stale'
+    Assert-True (!(Test-Path "$p3/assets/art") -and (Get-Digest $mainScene) -cne $sceneHash) 'Stale preview touched the project'
+    Write-Utf8 $mainScene $sourceScene
+    $modelPath="$p3/assets/models/orbit.glb"
+    $sourceBytes=[IO.File]::ReadAllBytes($modelPath)
+    [IO.File]::WriteAllBytes($modelPath,[byte[]]($sourceBytes + [byte]0))
+    Assert-Rejection 'stale preview after asset bytes change' { Invoke-Be $applyArgs } 'preview is stale'
+    Assert-True (!(Test-Path "$p3/assets/art") -and (Get-Digest "$p3/assets/models/orbit.glb.meta") -ceq $orbitMetaDigest) 'Stale asset preview moved its sidecar'
+    [IO.File]::WriteAllBytes($modelPath,$sourceBytes)
+    $move=Invoke-Be $applyArgs
+    Assert-True ($move.applied -and $move.planSha256 -ceq $plan.planSha256 -and (Get-Digest "$p3/blackengine.project.json") -ceq $manifestHash) 'Guarded move changed project metadata'
+    foreach($edit in $plan.documents){
+        Assert-True ((Get-Digest "$p3/$($edit.resultFile)") -ceq $edit.afterSha256) 'Applied document bytes differ from preview'
+    }
     Assert-True ($move.guid -ceq $orbit.guid -and $move.from -ceq 'assets/models/orbit.glb' -and $move.to -ceq 'assets/art/characters/orbit.glb') 'Move identity changed'
     Assert-True ($move.references -eq 9 -and $move.files -eq 2) "Wrong move rewrite counts: $($move|ConvertTo-Json -Compress)"
     Assert-True (!(Test-Path "$p3/assets/models/orbit.glb") -and !(Test-Path "$p3/assets/models/orbit.glb.meta")) 'Old model files remain'

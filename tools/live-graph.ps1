@@ -9,6 +9,7 @@ param(
     [switch]$Launch,
     [switch]$WatchCode,
     [switch]$EditorPlay,
+    [switch]$ReportPlayer,
     [string]$Player,
     [guid]$Session = [guid]::NewGuid(),
     [ValidateRange(0,2147483647)][int]$MaxCommits = 0,
@@ -158,7 +159,7 @@ try {
                     }
                     $start.Environment['LOCALAPPDATA'] = $profile
                     $client = [Diagnostics.Process]::Start($start)
-                    if ($EditorPlay) { "editor-play-pid=$($client.Id)" }
+                    if ($EditorPlay -or $ReportPlayer) { "editor-play-pid=$($client.Id)" }
                     if ($code) { "code-watch pid=$($client.Id) digest=$($code.Applied)" }
                 }
             } catch {

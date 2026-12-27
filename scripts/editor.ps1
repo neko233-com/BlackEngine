@@ -3,6 +3,61 @@ param([Parameter(Position=0)][string]$Project=$env:BLACKENGINE_PROJECT,[string[]
 $ErrorActionPreference='Stop'
 $root=Split-Path $PSScriptRoot
 . "$PSScriptRoot/guard.ps1"
+if ($Project -ceq 'log') {
+    # No project, compiler, Editor process or remote build service needed.
+    $limits=@{'--tail'=200;'--skip'=10000;'--archive'=7}
+    $opts=@{'--tail'=20;'--skip'=0;'--archive'=0}
+    $usage='Usage: be editor log [--tail 1..200] [--skip 0..10000] [--archive 1..7]'
+    for ($i=0;$i -lt $HeadlessArgs.Count;$i+=2) {
+        $key=$HeadlessArgs[$i]
+        if ($key -cnotin $limits.Keys -or $i+1 -ge $HeadlessArgs.Count -or
+            $HeadlessArgs[$i+1] -cnotmatch '\A[0-9]{1,5}\z') {throw $usage}
+        $value=[int]$HeadlessArgs[$i+1]
+        if ($value -gt $limits[$key] -or (!$value -and $key -cne '--skip')) {throw $usage}
+        $opts[$key]=$value
+        $limits.Remove($key)
+    }
+    $tail=$opts['--tail'];$skip=$opts['--skip'];$number=$opts['--archive']
+    $leaf=if ($number) {"editor.$number.log"} else {'editor.log'}
+    $base=$env:LOCALAPPDATA
+    if (!$base -and $IsLinux) {
+        $base=if ($env:XDG_STATE_HOME) {$env:XDG_STATE_HOME} else {Join-Path $HOME '.local/state'}
+    }
+    if (!$base -and !$IsWindows) { $base=Join-Path $HOME 'Library/Application Support' }
+    if (!$base -or ![IO.Path]::IsPathFullyQualified($base)) {throw 'Missing local Editor profile root'}
+    $path=$base
+    foreach ($part in '','BlackEngine','Editor','logs',$leaf) {
+        if ($part) { $path=Join-Path $path $part }
+        $item=Get-Item -LiteralPath $path -Force -ErrorAction SilentlyContinue
+        if (!$item) {break}
+        if ($item.LinkType -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint -or
+            ($part -ceq $leaf -and ($item.PSIsContainer -or (!$IsWindows -and $item.UnixStat.ItemType -ne 'File')))) {
+            throw 'Unsafe Editor journal path'
+        }
+    }
+    $rows=@()
+    if ($item) {
+        # Fixed event lines fit in 96 bytes. Read an extra line to detect
+        # older pages and discard a possible partial line at the left edge.
+        $file=[IO.File]::Open($path,'Open','Read','ReadWrite, Delete')
+        try {
+            $size=$file.Length
+            $n=[int][Math]::Min($size,[long](96*($tail+$skip+2)))
+            $file.Position=$size-$n
+            $bytes=[byte[]]::new($n)
+            $file.ReadExactly($bytes)
+        } finally { $file.Dispose() }
+        $text=[Text.Encoding]::ASCII.GetString($bytes)
+        if ($size -gt $n) { $text=$text.Substring($text.IndexOf([char]10)+1) }
+        $pattern='^(?:\d{4}-\d\d-\d\d \d\d:\d\d:\d\d pid=\d+ )?event=(?:open|close|save|build|play|live|stop|reload|duo|toolbar|import|info|warning|error)$'
+        $rows=@($text -split '\r?\n' | Where-Object {$_ -cmatch $pattern})
+    }
+    $end=[Math]::Max(0,$rows.Count-$skip)
+    $start=[Math]::Max(0,$end-$tail)
+    $lines=if ($end -gt $start) { $rows[$start..($end-1)] }
+    [ordered]@{file=$leaf;lines=@($lines | Where-Object {$_});hasOlder=($start -gt 0)} | ConvertTo-Json -Compress
+    return
+}
 $beRemoteProc=$null
 function Stop-BeRemoteBuild {
     if (!$script:beRemoteProc) { return }

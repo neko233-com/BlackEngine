@@ -14,8 +14,8 @@ $report=[ordered]@{ok=$false;full=[bool]$Full;files=0;interpreter=0;native=0;ski
 $approved=@"
 active_geometry active_structure active_view agentedit ancestry asset-icons audio_peaks audio_player audio_range audio_snapshot batch_edit branch_clipboard branch_structure
 browser canvas_draft canvas_geometry component_menu component_order component_values console_interactions console console_float damage_prefab damage_preview desktop_targets
-docktree dock_options dock_guides tab_strip document project_history empty_structure empty_view game_aspects game_frames group_drag group_mask hierarchy-rows identity
-inspector_rules inspector-search installed_startup journal keyboard_bindings layouts layout_history layout_preview lens linked_debug local marquee material_catalog
+docktree dock_options dock_guides tab_strip document project_history empty_structure empty_view fbx_preview_panel game_aspects game_frames group_drag group_mask hierarchy-rows identity
+inspector_rules inspector-search installed_startup journal keyboard_bindings layouts layout_history layout_preview lens linked_debug live_preview local marquee material_catalog
 material_values mesh_data mesh_motion mesh_obj mesh_raster move_handles network-duo pad_data pad_editor parent_data parent_snap particle_preview particles
 perf_stream perspective_lenses play_reload piercing plane_handles post_settings rig_panel rig_stage row_drag row_edits scene
 script_ide selection shot_gizmo shot snap_panel snapping_handles snapping structure stylesheet rounded_box flex grid_layout panel_manifest panel_draft panel_viewport project_board surface_assets toolbar visibility cdn_server
@@ -103,7 +103,8 @@ try {
     }else{ $entries=$targets }
     foreach($file in $entries){
         $entry=Get-Item -LiteralPath "$root/$file"
-        if($entry.LinkType -or (Get-Content -LiteralPath $entry.FullName -Raw) -match '(?i)\b(window|maximized_window|open_mode|SetForegroundWindow|CreateWindowExW|SendInput|SetCursorPos)\s*\(|\bPtr\s*\.\s*(Resolve|Call\w*)\b|\bextern\s+"|\bimport\s+"(?!\.\./src/)'){
+        # FBX shares a byte-only fixture with the engine's importer tests.
+        if($entry.LinkType -or (Get-Content -LiteralPath $entry.FullName -Raw) -match '(?i)\b(window|maximized_window|open_mode|SetForegroundWindow|CreateWindowExW|SendInput|SetCursorPos)\s*\(|\bPtr\s*\.\s*(Resolve|Call\w*)\b|\bextern\s+"|\bimport\s+"(?!\.\./src/|\.\./\.\./tests/FbxPreviewFixture\.wang")'){
             throw "Review potentially interactive test: $file"
         }
     }

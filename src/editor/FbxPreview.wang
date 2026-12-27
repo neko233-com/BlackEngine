@@ -1,0 +1,190 @@
+// Stopped FBX preview data. The caller supplies an explicit sample time
+// and owns the renderer. This adapter never opens a window or advances Play.
+import "../../packages/asset-library/src/Fbx.wang" as fbx;
+import "../../packages/asset-library/src/FbxMesh.wang" as geometry;
+import "../../packages/asset-library/src/FbxRig.wang" as skeleton;
+@Version("1")
+
+let MAX_BYTES: int32 = 67108864;
+let MAX_VERTICES: int32 = 300000;
+
+class ClipInfo {
+    name:string; stacks:int32; layers:int32; curves:int32;
+}
+
+fn InspectClip(doc:fbx.Document)->ClipInfo{
+    let result=new ClipInfo{name:"",stacks:0,layers:0,curves:0};
+    let root=fbx.Child(doc,0,"Objects");
+    if(root<0){return result;}
+    let objects=doc.nodes.Get(root).children;
+    var i:int32=0;
+    while(i<objects.Len()){
+        let object=doc.nodes.Get(objects.Get(i));
+        if(object.name=="AnimationStack"){
+            result.stacks+=1;
+            if(result.stacks==1 && object.props.Len()>=2 && object.props.Get(1).s.Len()<=128){result.name=object.props.Get(1).s;}
+        }else if(object.name=="AnimationLayer"){result.layers+=1;}
+        else if(object.name=="AnimationCurve"){result.curves+=1;}
+        i+=1;
+    }
+    return result;
+}
+
+pub class Preview {
+    ok:bool; error:string; hasClip:bool; clipName:string; durationSeconds:float64;
+    timeSeconds:float64; vertices:int32; parts:int32; paletteSlots:int32;
+    mesh:geometry.Mesh; rig:skeleton.Rig; weights:List<int32>;
+    pose0:List<float64>; pose1:List<float64>; active:bool; sampled:bool;
+
+    fn PrepareRig(name:string)->bool{
+        let animation=self.rig;
+        if(!animation.ok || !(animation.duration>0.0 && animation.duration<=86400.0)){
+            self.error="FBX motion: "+animation.error;
+            if(animation.ok){self.error="FBX motion duration is outside preview limits";}
+            return false;
+        }
+        self.clipName=name;
+        self.durationSeconds=animation.duration;
+        self.paletteSlots=animation.matrices.Len()/16;
+        self.hasClip=true;
+        var p:int32=0;
+        while(p<self.mesh.parts.Len()){
+            let part=self.mesh.parts.Get(p);
+            let slot=skeleton.Geometry(animation,part.geometry);
+            if(slot<0){self.error="FBX preview mesh has no rig binding";return false;}
+            let bind=animation.meshes.Get(slot);
+            var i:int32=0;
+            while(i<part.points.Len()){
+                let point=part.points.Get(i);
+                if(point<0 || point>=bind.weights.Len()/4){self.error="FBX preview control point exceeds rig binding";return false;}
+                var j:int32=0;
+                while(j<4){
+                    let joint=bind.joints.Get(point*4+j);
+                    if(joint<0 || joint>=self.paletteSlots){self.error="FBX preview palette index is invalid";return false;}
+                    j+=1;
+                }
+                i+=1;
+            }
+            self.weights.Push(slot);
+            p+=1;
+        }
+        var i:int32=0;
+        while(i<self.vertices*3){self.pose0.Push(0.0);self.pose1.Push(0.0);i+=1;}
+        return true;
+    }
+
+    fn AttachMotion(model:fbx.Document,clip:fbx.Document,explicit:bool){
+        let info=InspectClip(clip);
+        if(info.stacks>1 || info.layers>1){self.error="FBX preview accepts one animation stack and layer";return;}
+        if(info.curves==0){
+            if(explicit){self.error="The FBX motion file contains no animation curves";return;}
+            self.ok=true;return;
+        }
+        self.rig=skeleton.Read(model,clip);
+        if(!self.PrepareRig(info.name)){return;}
+        self.ok=true;
+        if(!self.Sample(0.0)){self.ok=false;}
+    }
+
+    // Return false without publishing a partially evaluated pose. The
+    // source model, GUID sidecar and saved transforms remain untouched.
+    pub fn Sample(seconds:float64)->bool{
+        if(!self.ok || !self.hasClip || !(seconds>=0.0 && seconds<=self.durationSeconds)){return false;}
+        skeleton.Sample(self.rig,seconds);
+        let matrices=self.rig.matrices;
+        var next=self.pose0;
+        if(!self.active){next=self.pose1;}
+        var p:int32=0;
+        var out:int32=0;
+        while(p<self.mesh.parts.Len()){
+            let part=self.mesh.parts.Get(p);
+            let bind=self.rig.meshes.Get(self.weights.Get(p));
+            var i:int32=0;
+            while(i<part.points.Len()){
+                let pos=i*3;
+                let point=part.points.Get(i)*4;
+                let x=part.positions.Get(pos);
+                let y=part.positions.Get(pos+1);
+                let z=part.positions.Get(pos+2);
+                var u=0.0;var v=0.0;var w=0.0;
+                var j:int32=0;
+                while(j<4){
+                    let weight=bind.weights.Get(point+j);
+                    if(weight>0.0){
+                        let at=bind.joints.Get(point+j)*16;
+                        u+=weight*(x*matrices.Get(at)+y*matrices.Get(at+4)+z*matrices.Get(at+8)+matrices.Get(at+12));
+                        v+=weight*(x*matrices.Get(at+1)+y*matrices.Get(at+5)+z*matrices.Get(at+9)+matrices.Get(at+13));
+                        w+=weight*(x*matrices.Get(at+2)+y*matrices.Get(at+6)+z*matrices.Get(at+10)+matrices.Get(at+14));
+                    }
+                    j+=1;
+                }
+                if(!(Math.Abs(u)<=1.0e12 && Math.Abs(v)<=1.0e12 && Math.Abs(w)<=1.0e12)){
+                    self.error="FBX sampled vertex is out of range";
+                    return false;
+                }
+                next.Set(out,u);next.Set(out+1,v);next.Set(out+2,w);
+                out+=3;i+=1;
+            }
+            p+=1;
+        }
+        self.active=!self.active;
+        self.timeSeconds=seconds;
+        self.sampled=true;
+        self.error="";
+        return true;
+    }
+
+    pub fn Coordinate(vertex:int32,axis:int32)->float64{
+        Assert(self.sampled && vertex>=0 && vertex<self.vertices && axis>=0 && axis<3);
+        let i=vertex*3+axis;
+        if(self.active){return self.pose1.Get(i);}
+        return self.pose0.Get(i);
+    }
+
+    // Packed binary32 triangle stream, no index buffer. `out` belongs to
+    // the preview view and can be kept across every seek.
+    pub fn WritePositions(out:ptr,capacity:int64)->bool{
+        if(!self.sampled || Ptr.IsNull(out) || capacity<(self.vertices as int64)*12){return false;}
+        var i:int32=0;
+        while(i<self.vertices){
+            var a:int32=0;
+            while(a<3){
+                let bits=Math.Float32ToBits(self.Coordinate(i,a) as float32) as int64;
+                Ptr.StoreI32(Ptr.Add(out,(i as int64)*12+(a as int64)*4),bits);
+                a+=1;
+            }
+            i+=1;
+        }
+        return true;
+    }
+}
+
+// Binary FBX 7400. An empty motion argument selects an embedded clip if
+// present; otherwise the result is mesh inventory only, with no pose.
+pub fn Read(model:bytes,motion:bytes)->Preview{
+    let empty=new geometry.Mesh{ok:false,error:"",parts:List.New()};
+    let result=new Preview{ok:false,error:"",hasClip:false,clipName:"",durationSeconds:0.0,timeSeconds:0.0,
+        vertices:0,parts:0,paletteSlots:0,mesh:empty,rig:skeleton.Procedural(),weights:List.New(),
+        pose0:List.New(),pose1:List.New(),active:false,sampled:false};
+    if(model.Len()<27 || model.Len()>MAX_BYTES || motion.Len()>MAX_BYTES){result.error="FBX preview expects inputs no greater than 64 MiB";return result;}
+    let source=fbx.Read(model);
+    if(!source.ok){result.error="FBX model: "+source.error;return result;}
+    let mesh=geometry.Read(source);
+    if(!mesh.ok){result.error="FBX mesh: "+mesh.error;return result;}
+    var p:int32=0;
+    var count:int32=0;
+    while(p<mesh.parts.Len()){
+        let vertices=mesh.parts.Get(p).points.Len();
+        if(vertices<3 || vertices%3!=0 || count>MAX_VERTICES-vertices){result.error="FBX preview vertex budget exceeded";return result;}
+        count+=vertices;p+=1;
+    }
+    result.vertices=count;
+    result.parts=mesh.parts.Len();
+    result.mesh=mesh;
+    if(motion.Len()>0){
+        let clip=fbx.Read(motion);
+        if(!clip.ok){result.error="FBX motion: "+clip.error;return result;}
+        result.AttachMotion(source,clip,true);
+    }else{result.AttachMotion(source,source,false);}
+    return result;
+}

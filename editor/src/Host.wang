@@ -710,6 +710,18 @@ pub class TaskHandle{
     scratch:ptr;
     status:int64; deadline:int64;
     lines:string; delta:string; carry:string;
+    expectedPlayer:string;
+    fn ExpectPlayer(path:string){self.expectedPlayer=path;}
+    pub fn PlayerStarted()->bool{
+        if(self.expectedPlayer=="" || !Running(self)){return false;}
+        let pid=EditorPlayPid(self.carry+self.delta);
+        if(pid<=0){return false;}
+        let child=VerifiedPlayer(self,self.expectedPlayer,pid);
+        if(Ptr.IsNull(child)){return false;}
+        Ptr.CallI32(Kernel("CloseHandle"),child);
+        self.expectedPlayer="";
+        return true;
+    }
     refactors:List<RefactorJob>;
     closePending:bool;
     // Retry the ordinary close once after collecting the terminal reply. The
@@ -749,6 +761,7 @@ pub class TaskHandle{
 
     // Take responsibility for all three handles together, before ResumeThread.
     fn Attach(process:ptr,input:ptr,job:ptr){
+        self.expectedPlayer="";
         self.process=process;self.pipe=input;self.job=job;
         self.lines="";self.delta="";self.carry="";self.status=259;self.deadline=0;
     }
@@ -756,6 +769,7 @@ pub class TaskHandle{
         self.deadline=Ptr.CallI64(Kernel("GetTickCount64"))+3600000;
     }
     fn Detach(){
+        self.expectedPlayer="";
         Ptr.CallI32(Kernel("CloseHandle"),self.job);
         Ptr.CallI32(Kernel("CloseHandle"),self.process);
         Ptr.CallI32(Kernel("CloseHandle"),self.pipe);
@@ -797,7 +811,7 @@ pub class TaskHandle{
     }
 }
 pub fn Task()->TaskHandle{
-    return new TaskHandle{process:Ptr.Null(),pipe:Ptr.Null(),job:Ptr.Null(),scratch:Ptr.Alloc(4104),status:0,deadline:0,lines:"",delta:"",carry:"",refactors:List.New(),closePending:false};
+    return new TaskHandle{process:Ptr.Null(),pipe:Ptr.Null(),job:Ptr.Null(),scratch:Ptr.Alloc(4104),status:0,deadline:0,lines:"",delta:"",carry:"",expectedPlayer:"",refactors:List.New(),closePending:false};
 }
 pub fn Refactoring(t:TaskHandle)->bool{return t.refactors.Len()>0;}
 pub fn Running(t:TaskHandle)->bool{return Refactoring(t) || !Ptr.IsNull(t.process);}
@@ -926,6 +940,18 @@ pub fn ModulePolicyState(project:string)->string{
 pub fn Launch(t:TaskHandle,engine_dir:string,project:string,action:string,graphics:string)->bool {
     return LaunchWithStrip(t,engine_dir,project,action,graphics,"default");
 }
+pub fn LaunchBuildProfile(t:TaskHandle,engine_dir:string,project:string,name:string)->bool{
+    if(!IsWindows() || Running(t) || !Safe(engine_dir) || !Safe(project) || name.Len()<1 || name.Len()>32){return false;}
+    var i:int32=0;
+    while(i<name.Len()){
+        if("abcdefghijklmnopqrstuvwxyz0123456789_-".IndexOf(name.Substr(i,1))<0){return false;}
+        i+=1;
+    }
+    let entry=GameplayPath(project,Manifest(project));
+    if(entry=="" || entry=="invalid"){return false;}
+    return ScriptTask(t,engine_dir,engine_dir+"\\tools\\build-profile.ps1",
+        " -Action Build -Project "+Quoted(project)+" -Name "+name);
+}
 pub fn LaunchWithStrip(t:TaskHandle,engine_dir:string,project:string,action:string,graphics:string,level:string)->bool {
     if(Running(t) || !Safe(engine_dir) || !Safe(project)){return false;}
     if(graphics!="" && graphics!="wgl" && graphics!="d3d12"){return false;}
@@ -981,7 +1007,19 @@ pub fn LaunchWithStrip(t:TaskHandle,engine_dir:string,project:string,action:stri
         }
     }
     if(action=="Build"){args=args+option.suffix;}
-    return ScriptTask(t,engine_dir,script,args);
+    var expected="";
+    if(action=="Play"){
+        expected=project.Replace("/","\\")+"\\build\\player\\Game.exe";
+        args+=" -ReportPlayer";
+    }
+    if(action=="Live" || action=="CodeLive"){
+        let session=NewRoom();
+        if(session==""){return false;}
+        expected=LivePath(engine_dir,session);
+        args+=" -ReportPlayer -Session "+session;
+    }
+    if(!ScriptTask(t,engine_dir,script,args)){return false;}
+    t.ExpectPlayer(expected);return true;
 }
 fn ScriptTask(t:TaskHandle,engine_dir:string,script:string,args:string)->bool{
     if(!IsWindows() || !Safe(script)){return false;}
@@ -1084,13 +1122,18 @@ pub fn EditorPlayPid(text:string)->int64{
 }
 // Never adopt a window solely on a line printed by a build tool.
 pub fn EditorPlayProcess(t:TaskHandle,engine:string,session:string,pid:int64)->ptr{
+    return VerifiedPlayer(t,LivePath(engine,session),pid);
+}
+fn LivePath(engine:string,session:string)->string{
+    return engine.Replace("/","\\")+"\\build\\graph-preview\\"+session+"\\native\\LivePlayer.exe";
+}
+fn VerifiedPlayer(t:TaskHandle,expected:string,pid:int64)->ptr{
     if(!Running(t) || pid<=0){return Ptr.Null();}
     let child=Ptr.CallPtr(Kernel("OpenProcess"),1052672,0,pid);
     if(Ptr.IsNull(child)){return Ptr.Null();}
     let info=Ptr.Alloc(8);
     let path=Ptr.Alloc(65536);
     Ptr.StoreI32(info,32767);
-    let expected=engine.Replace("/","\\")+"\\build\\graph-preview\\"+session+"\\native\\LivePlayer.exe";
     let ok=Ptr.CallI32(Kernel("IsProcessInJob"),child,t.job,Ptr.Add(info,4))!=0 &&
         Ptr.LoadI32(Ptr.Add(info,4))!=0 &&
         Ptr.CallI32(Kernel("QueryFullProcessImageNameW"),child,0,path,info)!=0 &&

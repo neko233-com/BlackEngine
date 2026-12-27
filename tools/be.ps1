@@ -17,6 +17,7 @@
 #   be asset vfx PROJECT assets/Hit.vfxgraph.json [--event NAME] [--ticks N] [--set ID FIELD VALUE [--apply --expect SHA256]]
 #   be asset live2d PROJECT assets/hero.model3.json [--sample MS]
 #   be editor inspect PROJECT agent|game|scene|player|library|production|studio [--node ID]
+#   be editor log [--tail 1..200] [--skip N] [--archive 1..7]
 #   be editor preview PROJECT game|scene --expect REVISION --FIELD VALUE ...
 #   be editor patch PROJECT game|scene --expect REVISION --FIELD VALUE ...
 #   be render   run the packed binary: demo | editor | game | bench
@@ -29,7 +30,7 @@
 #   be libraries   resolve official Wang libraries from current compiler install
 #   be library list PACKAGE | verify PACKAGE GROUP | import PACKAGE GROUP PROJECT | export PACKAGE NEW_DIRECTORY [RESOURCE ...]
 #   be art inspect FILE | stage FILE NAME NEW_DIRECTORY | import FILE NAME PROJECT
-#   be asset ensure PROJECT | verify PROJECT | resolve PROJECT ID | refs PROJECT [ID] | pin PROJECT [ID] | rename PROJECT ASSET NAME | move PROJECT ASSET PATH | aseprite PROJECT ASSET [FRAME] | gltf PROJECT ASSET [--skinned] | mmd PROJECT ASSET [--motion assets/clip.vmd] [--textures]
+#   be asset ensure PROJECT | verify PROJECT | resolve PROJECT ID | refs PROJECT [ID] | pin PROJECT [ID] | rename PROJECT ASSET NAME | move PROJECT ASSET PATH [--preview | --apply --expect SHA256] | aseprite PROJECT ASSET [FRAME] | gltf PROJECT ASSET [--skinned] | mmd PROJECT ASSET [--motion assets/clip.vmd] [--textures]
 #   be shots    render reference frames into build\shots
 #   be serve -Project DIR | -Root DIR [-Mode feed|cdn|auto|static] [-Port 6570] | -Mount [mode:]PREFIX=DIR ...   local hot-update/CDN server
 #   be asmdef validate DIR [--platform P] [--define D,D] | prune DIR --entries a,b [--disabled x,y]
@@ -398,7 +399,7 @@ switch ($Command.ToLower()) {
         & "$root/tools/asset-library.ps1" @options
     }
     "asset" {
-        $usage='Usage: be asset ensure PROJECT | verify PROJECT | resolve PROJECT ASSET_OR_GUID | refs PROJECT [ASSET_OR_GUID] | pin PROJECT [ASSET_OR_GUID] | rename PROJECT ASSET NEW_NAME | move PROJECT ASSET NEW_PATH | aseprite PROJECT ASSET [FRAME] | gltf PROJECT ASSET [--skinned] | mmd PROJECT ASSET [--motion assets/clip.vmd] [--textures] | live2d PROJECT ASSET [--sample MS] | vfx PROJECT ASSET [--event NAME] [--ticks N] [--set ID FIELD VALUE [--apply --expect SHA256]] | obj PROJECT ASSET | tiled PROJECT ASSET'
+        $usage='Usage: be asset ensure PROJECT | verify PROJECT | resolve PROJECT ASSET_OR_GUID | refs PROJECT [ASSET_OR_GUID] | pin PROJECT [ASSET_OR_GUID] | rename PROJECT ASSET_OR_GUID NEW_NAME [--preview | --apply --expect SHA256] | move PROJECT ASSET_OR_GUID NEW_PATH [--preview | --apply --expect SHA256] | aseprite PROJECT ASSET [FRAME] | gltf PROJECT ASSET [--skinned] | mmd PROJECT ASSET [--motion assets/clip.vmd] [--textures] | live2d PROJECT ASSET [--sample MS] | vfx PROJECT ASSET [--event NAME] [--ticks N] [--set ID FIELD VALUE [--apply --expect SHA256]] | obj PROJECT ASSET | tiled PROJECT ASSET'
         if(!$Rest.Count -or $Rest[0] -cnotin @('ensure','verify','resolve','refs','pin','rename','move','aseprite','gltf','mmd','live2d','vfx','obj','tiled')){throw $usage}
         $action=$Rest[0]
         if($action -ceq 'aseprite'){
@@ -446,12 +447,17 @@ switch ($Command.ToLower()) {
             return
         }
         $expected=@{ensure=2;verify=2;resolve=3;refs=2;pin=2;rename=4;move=4}[$action]
+        if($Rest.Count -lt 2){throw $usage}
+        $options=@{Action=$action;Project=$Rest[1]}
         if($action -in 'refs','pin'){
             if($Rest.Count -notin $expected,($expected+1)){throw $usage}
+        } elseif($action -in 'rename','move'){
+            if($Rest.Count -eq 5 -and $Rest[4] -ceq '--preview'){$options.Preview=$true}
+            elseif($Rest.Count -eq 7 -and $Rest[4] -ceq '--apply' -and $Rest[5] -ceq '--expect' -and $Rest[6] -cmatch '\A[0-9a-f]{64}\z'){$options.Expect=$Rest[6]}
+            elseif($Rest.Count -ne 4){throw $usage}
+            $options.Source=$Rest[2];$options.Target=$Rest[3]
         } elseif($Rest.Count -ne $expected){throw $usage}
-        $options=@{Action=$action;Project=$Rest[1]}
         if($Rest.Count -ge 3 -and $action -in 'resolve','refs','pin'){$options.Source=$Rest[2]}
-        if($Rest.Count -eq 4){$options.Source=$Rest[2];$options.Target=$Rest[3]}
         & "$root/tools/asset-guid.ps1" @options
     }
     "assetbundle" {
@@ -551,7 +557,7 @@ switch ($Command.ToLower()) {
     }
     { $_ -in 'studio','editor' } {
         if ($Rest.Count -and $Rest[0] -in 'admin','shots') { Invoke-BeStudio $Rest[0]; return }
-        if ($Rest.Count -and $Rest[0] -cin 'inspect','preview','patch','check') {
+        if ($Rest.Count -and $Rest[0] -cin 'inspect','preview','patch','check','log') {
             try {
                 & "$scripts/editor.ps1" -Project $Rest[0] -HeadlessArgs @($Rest | Select-Object -Skip 1)
             } catch {

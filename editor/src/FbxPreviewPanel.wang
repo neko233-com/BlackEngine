@@ -1,0 +1,303 @@
+// Read-only, stopped FBX preview. The existing bounded mesh rasterizer
+// keeps imported model data out of the native window's graphics commands.
+import gui;
+import "Browser.wang" as browser;
+import "Local.wang" as lang;
+import "MeshData.wang" as data;
+import "MeshRaster.wang" as raster;
+import "Pointer.wang" as mouse;
+import "../../src/editor/FbxPreview.wang" as fbx;
+@Version("1")
+
+let BASE:int64=0x23262c;
+let WELL:int64=0x151c26;
+let INK:int64=0xe4e8ed;
+let BLUE:int64=0x83cfff;
+let MUTED:int64=0xaab7c4;
+let WARN:int64=0xffba80;
+
+pub class View {
+    active:bool; repaint:bool; playing:bool; dirty:bool;
+    file:string; motion:string; error:string;
+    asset:fbx.Preview; mesh:data.Mesh; surface:raster.Surface;
+    at:int64; current:int64; duration:int64;
+    barX:int64;barW:int64;dragging:bool;
+
+    fn Close(){
+        self.active=false;self.playing=false;self.dirty=true;self.repaint=true;self.dragging=false;
+        self.at=0;self.current=0;self.duration=0;self.barX=0;self.barW=0;
+        self.file="";self.motion="";self.error="";
+        self.asset=fbx.Read(Bytes.New(0),Bytes.New(0));
+        self.mesh=data.Empty();self.surface=raster.Surface();
+    }
+
+    fn PoseToMesh(){
+        var v:int32=0;
+        while(v<self.asset.vertices){
+            let i=v*3;
+            self.mesh.xyz.Set(i,self.asset.Coordinate(v,0));
+            self.mesh.xyz.Set(i+1,self.asset.Coordinate(v,1));
+            self.mesh.xyz.Set(i+2,self.asset.Coordinate(v,2));
+            v+=1;
+        }
+        self.dirty=true;self.repaint=true;
+    }
+
+    fn FrameClip()->bool{
+        let mesh=self.mesh;
+        // Include the initial and final poses in one frame so a translating
+        // clip does not hit the static mesh raster bounds during playback.
+        if(!self.asset.Sample(self.asset.durationSeconds)){
+            self.error=self.asset.error;return false;
+        }
+        var lx=mesh.cx-mesh.dx*0.5;var hx=mesh.cx+mesh.dx*0.5;
+        var ly=mesh.cy-mesh.dy*0.5;var hy=mesh.cy+mesh.dy*0.5;
+        var lz=mesh.cz-mesh.dz*0.5;var hz=mesh.cz+mesh.dz*0.5;
+        var i:int32=0;
+        while(i<self.asset.vertices){
+            let x=self.asset.Coordinate(i,0);
+            let y=self.asset.Coordinate(i,1);
+            let z=self.asset.Coordinate(i,2);
+            lx=Math.Min(lx,x);hx=Math.Max(hx,x);
+            ly=Math.Min(ly,y);hy=Math.Max(hy,y);
+            lz=Math.Min(lz,z);hz=Math.Max(hz,z);
+            i+=1;
+        }
+        let dx=(hx-lx)*0.5;let dy=(hy-ly)*0.5;let dz=(hz-lz)*0.5;
+        let radius=Math.Sqrt(dx*dx+dy*dy+dz*dz);
+        if(!(radius>0.0 && radius<=20000.0)){self.error="FBX clip preview frame exceeds mesh bounds";return false;}
+        if(!self.asset.Sample(0.0)){self.error=self.asset.error;return false;}
+        self.mesh.cx=lx+dx;self.mesh.cy=ly+dy;self.mesh.cz=lz+dz;self.mesh.radius=radius;
+        return true;
+    }
+
+    fn Begin(file:string,motion:string){
+        self.Close();self.active=true;self.file=file;self.motion=motion;
+    }
+
+    fn Reject(file:string,motion:string,message:string){
+        self.Begin(file,motion);self.error=message;
+    }
+
+    fn Load(file:string,motion:string,raw:bytes,track:bytes){
+        self.Begin(file,motion);
+        if(raw.Len()>16777216 || track.Len()>16777216){self.error="FBX Editor preview exceeds 16 MiB per file";return;}
+        self.asset=fbx.Read(raw,track);
+        if(!self.asset.ok){self.error=self.asset.error;return;}
+        if(!self.asset.hasClip){return;}
+        if(self.asset.vertices>65536){self.error="FBX Editor preview exceeds 65,536 vertices";return;}
+        self.mesh.parts=self.asset.parts;
+        var i:int32=0;
+        while(i<self.asset.vertices){
+            self.mesh.indices.Push(i);
+            self.mesh.xyz.Push(0.0);self.mesh.xyz.Push(0.0);self.mesh.xyz.Push(0.0);
+            i+=1;
+        }
+        self.PoseToMesh();
+        if(!data.Finish(self.mesh)){self.error=self.mesh.error;return;}
+        if(!self.FrameClip()){return;}
+        self.duration=Math.Imax(1,Math.Round(self.asset.durationSeconds*1000.0) as int64);
+    }
+
+    fn Seek(ms:int64)->bool{
+        let wasPlaying=self.playing;
+        self.playing=false;self.at=0;
+        if(self.active && self.error=="" && self.duration>0 && self.current==ms){
+            if(wasPlaying){self.repaint=true;}
+            return true;
+        }
+        return self.Scrub(ms);
+    }
+
+    fn Scrub(ms:int64)->bool{
+        if(!self.active || self.error!="" || self.duration<=0 || !self.mesh.ok){return false;}
+        let sample=Math.Imin(self.duration,Math.Imax(0,ms));
+        var seconds=(sample as float64)/1000.0;
+        if(sample==self.duration){seconds=self.asset.durationSeconds;}
+        if(!self.asset.Sample(seconds)){
+            self.playing=false;self.error=self.asset.error;
+            if(self.error==""){self.error="FBX clip sample failed";}
+            self.repaint=true;return false;
+        }
+        self.current=sample;self.PoseToMesh();return true;
+    }
+
+    fn Play()->bool{
+        if(!self.active || self.error!="" || self.duration<=0){return false;}
+        if(!self.playing && self.current==self.duration && !self.Seek(0)){return false;}
+        self.playing=!self.playing;self.at=0;self.repaint=true;return true;
+    }
+
+    fn Update(now:int64,automatic:bool)->bool{
+        if(!automatic || !self.active || !self.playing){self.at=0;return false;}
+        let elapsed=now-self.at;
+        if(self.at<=0 || elapsed<0){self.at=now;return false;}
+        if(elapsed<24){return false;}
+        self.at=now;
+        let changed=self.Scrub(self.current+Math.Imin(elapsed,100));
+        if(self.current==self.duration){self.playing=false;self.at=0;}
+        return changed || self.repaint;
+    }
+
+    fn SeekX(x:int64)->bool{
+        if(self.barW<=0){return false;}
+        let offset=Math.Imax(0,Math.Imin(self.barW,x-self.barX));
+        return self.Seek(offset*self.duration/self.barW);
+    }
+
+    fn SetTrack(x:int64,w:int64){self.barX=x;self.barW=w;}
+
+    fn BeginDrag(v:gui.Ui){
+        if(!self.SeekX(v.host.x)){return;}
+        mouse.Capture(v);
+        if(mouse.Owns(v)){self.dragging=true;gui.drag_samples(v,true);}
+    }
+
+    fn Drag(v:gui.Ui)->bool{
+        let cancelled=v.close || v.key==27 || v.key==516 || !mouse.Owns(v) || !mouse.Foreground(v) ||
+            (v.key==0 && !mouse.Pressed(v,1));
+        if(!cancelled && (v.key==512 || v.key==514)){self.SeekX(v.host.x);}
+        if(cancelled || v.key==514){
+            self.dragging=false;gui.drag_samples(v,false);
+            if(mouse.Owns(v)){mouse.Release(v);}
+        }
+        return cancelled || v.key==512 || v.key==514;
+    }
+
+    fn Render(w:int32,h:int32)->bool{
+        if(!self.dirty && self.surface.w==w && self.surface.h==h){return self.surface.error=="";}
+        self.dirty=false;
+        return raster.Render(self.surface,self.mesh,w,h,0.42,0.24,1.0,0);
+    }
+
+    fn Paint(v:gui.Ui,x:int64,y:int64){
+        let surface=self.surface;
+        var row:int32=0;
+        while(row<surface.h){
+            let base=row*surface.w;
+            var col:int32=0;
+            while(col<surface.w){
+                let left=col;
+                let color=surface.pixels.Get(base+col);
+                col+=1;
+                while(col<surface.w && surface.pixels.Get(base+col)==color){col+=1;}
+                if(color>=0){gui.box(v,x+left,y+row,col-left,1,color);}
+            }
+            row+=1;
+        }
+    }
+}
+
+pub fn View()->View{
+    return new View{active:false,repaint:false,playing:false,dirty:true,file:"",motion:"",error:"",
+        asset:fbx.Read(Bytes.New(0),Bytes.New(0)),mesh:data.Empty(),surface:raster.Surface(),
+        at:0,current:0,duration:0,barX:0,barW:0,dragging:false};
+}
+
+fn Path(path:string)->bool{return path.ToLower().EndsWith(".fbx") && browser.ModelPath(path);}
+
+pub fn Selected(b:browser.View)->string{
+    let path=browser.SelectedPath(b);
+    if(Path(path)){return path;}
+    return "";
+}
+
+fn Snapshot(b:browser.View,path:string)->bytes{
+    if(!Path(path)){return Bytes.New(0);}
+    let info=browser.ModelInfo(b,path);
+    if(info.bytes<27 || info.bytes>16777216){return Bytes.New(0);}
+    let source=browser.ModelSnapshot(b,path,info);
+    if(Ptr.IsNull(source.data)){return Bytes.New(0);}
+    let bytes=Bytes.New(source.size as int32);
+    var i:int32=0;
+    while(i<bytes.Len()){bytes[i]=Ptr.LoadU8(Ptr.Add(source.data,i)) as int32;i+=1;}
+    Ptr.Free(source.data);
+    return bytes;
+}
+
+pub fn OpenPair(r:View,b:browser.View,model:string,motion:string,zh:bool){
+    let raw=Snapshot(b,model);
+    var clip=Bytes.New(0);
+    if(motion!=""){clip=Snapshot(b,motion);}
+    if(raw.Len()==0 || (motion!="" && clip.Len()==0)){
+        r.Reject(model,motion,lang.Pick(zh,"无法读取 FBX。请检查路径、文件大小和符号链接。","Cannot read FBX. Check the path, size and links."));
+        return;
+    }
+    r.Load(model,motion,raw,clip);
+}
+pub fn Open(r:View,b:browser.View,path:string,zh:bool){OpenPair(r,b,path,"",zh);}
+pub fn OpenBytes(r:View,name:string,model:bytes,motion:bytes){r.Load(name,"",model,motion);}
+pub fn Active(r:View)->bool{return r.active;}
+pub fn Close(r:View){r.Close();}
+pub fn Play(r:View)->bool{return r.Play();}
+pub fn Seek(r:View,ms:int64)->bool{return r.Seek(ms);}
+pub fn Update(r:View,now:int64,automatic:bool)->bool{return r.Update(now,automatic);}
+pub fn AnimateWhen(r:View,automatic:bool)->bool{return r.Update(Time.NowMs(),automatic);}
+pub fn Render(r:View,w:int32,h:int32)->bool{return r.Render(w,h);}
+
+pub fn Event(r:View,b:browser.View,v:gui.Ui,zh:bool)->bool{
+    if(!r.active){return false;}
+    if(r.dragging){return r.Drag(v);}
+    if(v.key==27){r.Close();return true;}
+    if(v.key==513){
+        if(v.target=="fbx:close" || v.target=="fbx:outside"){r.Close();return true;}
+        if(v.target=="fbx:play"){r.Play();return true;}
+        if(v.target=="fbx:time"){r.BeginDrag(v);return true;}
+        if(v.target=="fbx:reload"){OpenPair(r,b,r.file,r.motion,zh);return true;}
+        return true;
+    }
+    if(v.key==32){r.Play();return true;}
+    if(v.key==37){r.Seek(r.current-33);return true;}
+    if(v.key==39){r.Seek(r.current+33);return true;}
+    return v.key!=0 || v.wheel!=0;
+}
+
+pub fn Draw(r:View,v:gui.Ui,zh:bool){
+    if(!r.active){return;}
+    gui.box(v,0,0,v.width,v.height,0x16191e);
+    gui.hit(v,"fbx:outside",0,0,v.width,v.height);
+    let w=Math.Imin(760,v.width-40);let h=Math.Imin(520,v.height-40);
+    if(w<260 || h<180){return;}
+    let left=(v.width-w)/2;let top=(v.height-h)/2;
+    gui.box(v,left,top,w,h,BASE);
+    gui.hit(v,"fbx:panel",left,top,w,h);
+    gui.label(v,left+16,top+12,w-82,lang.Pick(zh,"FBX 动画预览","FBX Animation Preview"),INK,BASE);
+    gui.label(v,left+w-52,top+12,36," × ",INK,BASE);
+    gui.hit(v,"fbx:close",left+w-52,top+9,36,28);
+    gui.label(v,left+16,top+43,w-32,r.file,MUTED,BASE);
+    if(r.error!=""){
+        gui.label(v,left+16,top+79,w-32,r.error,WARN,BASE);
+        gui.label(v,left+16,top+110,w-32,"  ↻  "+lang.Pick(zh,"重新载入","Reload"),BLUE,BASE);
+        gui.hit(v,"fbx:reload",left+16,top+110,110,24);
+        return;
+    }
+    if(!r.asset.hasClip){
+        gui.label(v,left+16,top+79,w-32,lang.Pick(zh,"此 FBX 没有可预览的动画曲线","This FBX has no sampleable animation curves"),WARN,BASE);
+        return;
+    }
+    var name=r.asset.clipName;
+    if(name==""){name=lang.Pick(zh,"未命名动作","Unnamed clip");}
+    gui.label(v,left+16,top+75,w-32,name+"   ·   "+ToString(r.duration)+" ms",BLUE,BASE);
+    let innerTop=top+109;
+    let innerH=Math.Imax(1,h-191);
+    let pixelsW=Math.Imin(320,w-40) as int32;
+    let pixelsH=Math.Imin(240,innerH-2) as int32;
+    gui.box(v,left+16,innerTop,w-32,innerH,WELL);
+    if(pixelsH>0 && r.Render(pixelsW,pixelsH)){
+        r.Paint(v,left+(w-pixelsW)/2,innerTop+(innerH-pixelsH)/2);
+    }else if(r.surface.error!=""){gui.label(v,left+28,innerTop+7,w-56,r.surface.error,WARN,WELL);}
+    let controls=top+h-66;
+    var action=lang.Pick(zh,"播放","Play");
+    if(r.playing){action=lang.Pick(zh,"暂停","Pause");}
+    gui.label(v,left+16,controls,62,action,BLUE,BASE);
+    gui.hit(v,"fbx:play",left+16,controls,62,26);
+    let track=left+86;let length=w-222;
+    r.SetTrack(track+v.origin_x,length);
+    let progress=length*r.current/r.duration;
+    gui.box(v,track,controls+10,length,4,0x465567);
+    gui.box(v,track,controls+10,progress,4,BLUE);
+    gui.box(v,track+progress-1,controls+5,3,14,INK);
+    gui.hit(v,"fbx:time",track,controls,length,26);
+    gui.label(v,left+w-127,controls,111,ToString(r.current)+" ms",MUTED,BASE);
+    gui.label(v,left+16,controls+28,w-32,lang.Pick(zh,"二进制 FBX 7400 · 单动作层 · 无贴图","Binary FBX 7400 · Single animation layer · Untextured"),MUTED,BASE);
+}

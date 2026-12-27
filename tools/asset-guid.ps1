@@ -5,7 +5,9 @@ param(
     [Parameter(Mandatory)][ValidateSet('ensure','verify','resolve','refs','pin','rename','move')][string]$Action,
     [Parameter(Mandatory)][string]$Project,
     [string]$Source,
-    [string]$Target
+    [string]$Target,
+    [switch]$Preview,
+    [string]$Expect
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
@@ -18,6 +20,12 @@ $script:Utf8 = [Text.UTF8Encoding]::new($false, $true)
 $script:JsonOptions = [Text.Json.JsonDocumentOptions]::new()
 $script:JsonOptions.MaxDepth = 64
 $script:DirectoryCache = @{}
+if (($Preview -or $PSBoundParameters.ContainsKey('Expect')) -and $Action -notin 'rename','move') {
+    throw 'Preview and Expect require asset rename or move'
+}
+if ($PSBoundParameters.ContainsKey('Expect') -and ($Preview -or $Expect -cnotmatch '\A[0-9a-f]{64}\z')) {
+    throw 'Asset apply requires a lowercase SHA-256 preview and no Preview switch'
+}
 
 function Resolve-ProjectRoot([string]$Path) {
     $full = [IO.Path]::GetFullPath($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path))
@@ -82,7 +90,7 @@ function Move-AssetPair([string]$From, [string]$To, [bool]$CaseOnly) {
     }
 }
 
-function Write-AtomicFile([string]$Path, [byte[]]$Bytes, [bool]$Overwrite) {
+function Write-AtomicFile([string]$Path, [byte[]]$Bytes, [bool]$Overwrite, [string]$ExpectedHash='') {
     $dir = [IO.Path]::GetDirectoryName($Path)
     # Sibling temporaries must fit even if the final sidecar uses all 255 units.
     for ($attempt = 0; $attempt -lt 8; $attempt++) {
@@ -103,6 +111,9 @@ function Write-AtomicFile([string]$Path, [byte[]]$Bytes, [bool]$Overwrite) {
                 if ($Overwrite) {
                     $share=if ($IsWindows) {[IO.FileShare]::Delete} else {[IO.FileShare]::None}
                     $current=[IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::ReadWrite,$share)
+                    if ($ExpectedHash -and [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($current)) -cne $ExpectedHash) {
+                        throw "Document changed during asset refactor: $Path"
+                    }
                 }
                 [IO.File]::Move($tmp, $Path, $Overwrite)
             } finally { if ($null -ne $current) { $current.Dispose() } }
@@ -126,6 +137,18 @@ function ConvertTo-TextBytes([string]$Text, [bool]$Bom) {
     $all[0] = 0xEF; $all[1] = 0xBB; $all[2] = 0xBF
     [Array]::Copy($body, 0, $all, 3, $body.Length)
     return $all
+}
+
+function Get-RefactorHash([byte[]]$Bytes) {
+    return [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($Bytes))
+}
+
+function Get-RefactorFileHash([string]$Path) {
+    $item = Get-Item -LiteralPath $Path -Force
+    if ($item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { throw "Linked or invalid asset: $Path" }
+    $stream=[IO.File]::Open($Path,[IO.FileMode]::Open,[IO.FileAccess]::Read,[IO.FileShare]::Read)
+    try { return [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($stream)) }
+    finally { $stream.Dispose() }
 }
 
 function Get-MetaText([string]$Guid) {
@@ -329,9 +352,12 @@ function Read-JsonFormat([string]$Text, [string]$Rel) {
         $kind = $doc.RootElement.ValueKind
         $format = ''
         if ($kind -eq [Text.Json.JsonValueKind]::Object) {
+            $found=$false
             foreach ($prop in $doc.RootElement.EnumerateObject()) {
-                if ($prop.Name -ceq 'format' -and $prop.Value.ValueKind -eq [Text.Json.JsonValueKind]::String) { $format = $prop.Value.GetString() }
-                break
+                if ($prop.Name -cne 'format') { continue }
+                if ($found) { throw 'Duplicate document format' }
+                $found=$true
+                if ($prop.Value.ValueKind -eq [Text.Json.JsonValueKind]::String) { $format = $prop.Value.GetString() }
             }
         }
         return @{ ValueKind = $kind; Format = $format }
@@ -411,6 +437,7 @@ function Get-ProjectDocuments([string]$Root, [object]$State) {
         elseif ($kind -eq 'catalog') { $pattern = '"(?<kind>file)"\s*:\s*(?<value>"(?:[^"\\]|\\.)*")' }
         elseif ($kind -eq 'scene') { $pattern = '"(?<kind>mesh)"\s*:\s*(?<value>"(?:[^"\\]|\\.)*")' }
         $serial = 0
+        $pathTargets=[Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
         foreach ($m in [regex]::Matches($file.Text, $pattern)) {
             $serial++
             $group = $m.Groups['value']
@@ -431,8 +458,12 @@ function Get-ProjectDocuments([string]$Root, [object]$State) {
             } elseif ($kind -in @('graph','layers','catalog','scene') -and $value.StartsWith('guid:', [StringComparison]::Ordinal)) {
                 throw "Invalid asset reference in $rel ($field): $value"
             } else {
-                try { $target = Resolve-ReferencePath $baseDir $value $false }
-                catch { throw "Invalid asset reference in $rel ($field): $value" }
+                $target = $null
+                if (!$pathTargets.TryGetValue($value,[ref]$target)) {
+                    try { $target = Resolve-ReferencePath $baseDir $value $false }
+                    catch { throw "Invalid asset reference in $rel ($field): $value" }
+                    $pathTargets.Add($value,$target)
+                }
                 $ref = @{ DocRel = $rel; Field = $field; Value = $value; Raw = $raw; BaseDir = $baseDir; Style = 'relative'; Index = $group.Index; Length = $group.Length; Target = $target; GuidRef = $null }
             }
             $doc.Refs.Add($ref); $references.Add($ref)
@@ -472,8 +503,14 @@ function Test-ExactProjectFile([string]$Root, [string]$Rel) {
 
 function Assert-ReferenceIntegrity([string]$Root, [object]$Scan) {
     $missing = [Collections.Generic.List[string]]::new()
+    $targets=[Collections.Generic.Dictionary[string,bool]]::new([StringComparer]::Ordinal)
     foreach ($ref in $Scan.References) {
-        if (!(Test-ExactProjectFile $Root $ref.Target)) {
+        $exists=$false
+        if (!$targets.TryGetValue($ref.Target,[ref]$exists)) {
+            $exists=Test-ExactProjectFile $Root $ref.Target
+            $targets.Add($ref.Target,$exists)
+        }
+        if (!$exists) {
             $missing.Add("$($ref.DocRel) [$($ref.Field)] -> $($ref.Value)")
         }
     }
@@ -668,8 +705,8 @@ function Invoke-Pin([string]$Root) {
 function Invoke-Refactor([string]$Root, [string]$Mode) {
     if ([string]::IsNullOrEmpty($Source) -or [string]::IsNullOrEmpty($Target)) { throw "Expected asset path and destination for $Mode" }
     $state = Get-ProjectState $Root
-    $fromRel = Assert-ProjectRelativePath $Source 'source asset'
-    if (!$state.AssetSet.Contains($fromRel)) { throw "Asset not found: $fromRel" }
+    $asset = Resolve-AssetSelector $state $Source
+    $fromRel = $asset.Rel
     if ($Mode -eq 'rename') {
         $name = Assert-AssetName $Target
         $dir = [IO.Path]::GetDirectoryName($fromRel)
@@ -689,7 +726,11 @@ function Invoke-Refactor([string]$Root, [string]$Mode) {
     $lowerMetas = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($rel in $state.MetaSet) { [void]$lowerMetas.Add($rel) }
     $lowerDirs = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    $exactDirs = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    [void]$lowerDirs.Add('assets')
+    [void]$exactDirs.Add('assets')
     foreach ($rel in $state.DirRels) { [void]$lowerDirs.Add($rel) }
+    foreach ($rel in $state.DirRels) { [void]$exactDirs.Add($rel) }
     if (!$caseOnly) {
         if ($lowerAssets.Contains($toRel) -or $lowerMetas.Contains($toRel) -or $lowerMetas.Contains($toRel + '.meta') -or $lowerDirs.Contains($toRel)) {
             throw "Destination already exists: $toRel"
@@ -703,35 +744,50 @@ function Invoke-Refactor([string]$Root, [string]$Mode) {
     $cursor = ''
     for ($i = 0; $i -lt $parts.Length; $i++) {
         $cursor = if ($cursor) { $cursor + '/' + $parts[$i] } else { $parts[$i] }
-        if ($lowerDirs.Contains($cursor)) { continue }
+        if ($exactDirs.Contains($cursor)) { continue }
+        if ($lowerDirs.Contains($cursor)) { throw "Destination directory differs in case: $cursor" }
         if ($lowerAssets.Contains($cursor) -or $lowerMetas.Contains($cursor) -or $lowerMetas.Contains($cursor + '.meta')) {
             throw "Destination parent is a file: $cursor"
         }
         $missingDirs.Add($cursor)
         [void]$lowerDirs.Add($cursor)
+        [void]$exactDirs.Add($cursor)
     }
     # Reject destination path components blocked by existing files in any deeper directory.
     $scan = Get-ProjectDocuments $Root $state
     Assert-ReferenceIntegrity $Root $scan
-    $guid = $state.GuidByRel[$fromRel]
+    $guid = $asset.Guid
     $edits = [Collections.Generic.List[object]]::new()
+    $review = $Preview -or $Expect
+    $changes = [Collections.Generic.List[object]]::new()
+    $documents = [Collections.Generic.List[object]]::new()
     $rewriteCount = 0
     foreach ($doc in $scan.Documents) {
         $movedDoc = $doc.Rel -ceq $fromRel
         $newDocRel = if ($movedDoc) { $toRel } else { $doc.Rel }
         $newBase = if ($movedDoc) { [IO.Path]::GetDirectoryName($toRel).Replace('\', '/') } else { $doc.BaseDir }
         $docEdits = [Collections.Generic.List[object]]::new()
+        $relativePaths = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]::Ordinal)
         foreach ($ref in $doc.Refs) {
             if ($ref.GuidRef) { continue }
             $targetMoved = $ref.Target -ceq $fromRel
             if (!$movedDoc -and !$targetMoved) { continue }
             $mapped = if ($targetMoved) { $toRel } else { $ref.Target }
             if ($ref.Style -eq 'root') { $newValue = $mapped }
-            else { $newValue = Get-RelativeReference $newBase $mapped }
+            else {
+                $newValue = $null
+                if (!$relativePaths.TryGetValue($mapped,[ref]$newValue)) {
+                    $newValue=Get-RelativeReference $newBase $mapped
+                    $relativePaths.Add($mapped,$newValue)
+                }
+            }
             $newValue = Format-ReferenceValue $ref.Value $newValue
             if ($newValue -ceq $ref.Value) { continue }
             Assert-FormatReference $doc.Kind $ref.Field $newValue
             $docEdits.Add(@{ Index = $ref.Index; Length = $ref.Length; Value = $newValue; Field = $ref.Field })
+            if ($review) {
+                $changes.Add([ordered]@{file=$doc.Rel;resultFile=$newDocRel;field=$ref.Field;before=$ref.Value;after=$newValue})
+            }
         }
         if ($docEdits.Count -eq 0) { continue }
         $ordered = @($docEdits | Sort-Object { $_.Index } -Descending)
@@ -743,7 +799,14 @@ function Invoke-Refactor([string]$Root, [string]$Mode) {
         }
         $newText = $sb.ToString()
         $null = Read-JsonFormat $newText $newDocRel
-        $edits.Add(@{ DocRel = $doc.Rel; NewRel = $newDocRel; Text = $newText; Bom = $doc.Bom; OldText = $doc.Text; OldBom = $doc.Bom })
+        $old = ConvertTo-TextBytes $doc.Text $doc.Bom
+        $next = ConvertTo-TextBytes $newText $doc.Bom
+        $oldHash = Get-RefactorHash $old
+        $newHash = Get-RefactorHash $next
+        $edits.Add(@{ NewRel=$newDocRel; OldBytes=$old; NewBytes=$next; OldHash=$oldHash; NewHash=$newHash })
+        if ($review) {
+            $documents.Add([ordered]@{file=$doc.Rel;resultFile=$newDocRel;beforeSha256=$oldHash;afterSha256=$newHash})
+        }
     }
     # Apply directory creation, file move and document edits with rollback.
     $createdDirs = [Collections.Generic.List[string]]::new()
@@ -751,6 +814,34 @@ function Invoke-Refactor([string]$Root, [string]$Mode) {
     $written = [Collections.Generic.List[object]]::new()
     $fromFull = [IO.Path]::Combine($Root, $fromRel)
     $toFull = [IO.Path]::Combine($Root, $toRel)
+    $result=[ordered]@{
+        format = $script:ResultFormat; action = $Mode; guid = $guid; from = $fromRel; to = $toRel
+        references = $rewriteCount; files = $edits.Count
+    }
+    $metaHash=''
+    $assetHash=''
+    if ($review) {
+        $assetHash=Get-RefactorFileHash $fromFull
+        $metaHash=Get-RefactorFileHash ($fromFull+'.meta')
+        if ((Read-MetaGuid ($fromFull+'.meta') ($fromRel+'.meta')) -cne $guid) { throw 'Asset GUID changed during refactor planning' }
+        $planInputs=[ordered]@{
+            format='be.asset-refactor/1';project=$Root;action=$Mode;guid=$guid;from=$fromRel;to=$toRel
+            assetSha256=$assetHash;metaSha256=$metaHash;directories=@($missingDirs)
+            documents=@($documents);changes=@($changes)
+        }
+        $json=ConvertTo-Json -InputObject $planInputs -Depth 8 -Compress
+        $result.planSha256=Get-RefactorHash ($script:Utf8.GetBytes($json))
+        if ($Preview) {
+            $result.applied=$false
+            $result.assetSha256=$assetHash
+            $result.metaSha256=$metaHash
+            $result.directories=@($missingDirs)
+            $result.documents=@($documents)
+            $result.changes=@($changes)
+            return $result
+        }
+        if ($result.planSha256 -cne $Expect) { throw 'Asset refactor preview is stale. Preview the operation again.' }
+    }
     try {
         foreach ($dir in $missingDirs) {
             $fullDir = [IO.Path]::Combine($Root, $dir)
@@ -760,24 +851,28 @@ function Invoke-Refactor([string]$Root, [string]$Mode) {
                 $createdDirs.Add($fullDir)
             }
         }
+        if ($Expect -and ((Get-RefactorFileHash $fromFull) -cne $assetHash -or
+                          (Get-RefactorFileHash ($fromFull+'.meta')) -cne $metaHash)) {
+            throw 'Asset or metadata changed after refactor preview'
+        }
         Move-AssetPair $fromFull $toFull $caseOnly
         $moved = $true
         foreach ($edit in $edits) {
             $targetFull = [IO.Path]::Combine($Root, $edit.NewRel)
-            $bytes = ConvertTo-TextBytes $edit.Text $edit.Bom
-            Write-AtomicFile $targetFull $bytes $true
-            $written.Add(@{ Path = $targetFull; OldBytes = (ConvertTo-TextBytes $edit.OldText $edit.OldBom) })
+            Write-AtomicFile $targetFull $edit.NewBytes $true $edit.OldHash
+            $written.Add(@{ Path=$targetFull; OldBytes=$edit.OldBytes; NewHash=$edit.NewHash })
         }
         # Post-check the resulting project through the same verifier with fresh directory listings.
         $script:DirectoryCache.Clear()
         $newState = Get-ProjectState $Root
+        if (!$newState.GuidByRel.ContainsKey($toRel) -or $newState.GuidByRel[$toRel] -cne $guid) { throw 'Refactor changed the asset GUID' }
         $newScan = Get-ProjectDocuments $Root $newState
         Assert-ReferenceIntegrity $Root $newScan
     } catch {
         $failure = $_
         $rollback=[Collections.Generic.List[string]]::new()
         foreach ($w in $written) {
-            try { Write-AtomicFile $w.Path $w.OldBytes $true } catch { $rollback.Add($_.Exception.Message) }
+            try { Write-AtomicFile $w.Path $w.OldBytes $true $w.NewHash } catch { $rollback.Add($_.Exception.Message) }
         }
         if ($moved) {
             try {
@@ -790,20 +885,29 @@ function Invoke-Refactor([string]$Root, [string]$Mode) {
         if ($rollback.Count) { throw "$($failure.Exception.Message) Asset rollback incomplete. $($rollback -join ' | ')" }
         throw $failure
     }
-    return [ordered]@{
-        format = $script:ResultFormat; action = $Mode; guid = $guid; from = $fromRel; to = $toRel
-        references = $rewriteCount; files = $edits.Count
-    }
+    if ($Expect) { $result.applied=$true }
+    return $result
 }
 
 $root = Resolve-ProjectRoot $Project
-$result = switch ($Action) {
-    'ensure' { Invoke-Ensure $root }
-    'verify' { Invoke-Verify $root }
-    'resolve' { Invoke-Resolve $root }
-    'refs' { Invoke-Refs $root }
-    'pin' { Invoke-Pin $root }
-    'rename' { Invoke-Refactor $root 'rename' }
-    'move' { Invoke-Refactor $root 'move' }
+$name='BlackEngineAsset-'+(Get-RefactorHash ($script:Utf8.GetBytes($root.Normalize().ToUpperInvariant())))
+$mutex=[Threading.Mutex]::new($false,$name)
+$locked=$false
+try {
+    try { $locked=$mutex.WaitOne(2000) }
+    catch [Threading.AbandonedMutexException] { $locked=$true }
+    if (!$locked) { throw 'Another asset command is active in this project' }
+    $result = switch ($Action) {
+        'ensure' { Invoke-Ensure $root }
+        'verify' { Invoke-Verify $root }
+        'resolve' { Invoke-Resolve $root }
+        'refs' { Invoke-Refs $root }
+        'pin' { Invoke-Pin $root }
+        'rename' { Invoke-Refactor $root 'rename' }
+        'move' { Invoke-Refactor $root 'move' }
+    }
+} finally {
+    if ($locked) { $mutex.ReleaseMutex() }
+    $mutex.Dispose()
 }
 ConvertTo-Json -InputObject $result -Depth 8 -Compress

@@ -1,20 +1,33 @@
 # 编辑器本机诊断日志
 
-界面 Console 的文本、过滤器与折叠状态**不是日志来源**。文件只保留固定事件名、本机时间和进程号，不含命令行、项目路径、文件内容、任意控制台文本或用户身份；不上传。示例：
-
-```text
-2026-12-12 22:41:54 pid=51532 event=open
-```
-
-- 写入入口：`journal.record(projectRoot,event) -> bool`。允许 open、close、save、build、play、live、stop、reload、duo、toolbar、import、info、warning、error。是否记录取决于实际接入点，不表示操作一定成功。事件不属于列表直接拒绝。
-- `%LOCALAPPDATA%\BlackEngine\Editor\logs\editor.log`，归档 editor.1.log（最新）至 editor.7.log（最旧）。追加后将超过 5 MiB 或上次写入日期不在本地今天时先换卷；不按固定每隔 24 小时，不靠后台任务。
-- 仅现存、受信任的固定盘根。写入前逐段检查目录并持有不允许删除的句柄。与项目目录比较卷和文件对象标识，拒绝在当前工程内写入。拒绝重解析路径、链接文件，采用独占 writer.lock 保护一次追加和换卷。锁文件可保留，进程退出自动释放锁；争用不等待。不可写、路径不合规或并发占用时返回 false，UI 可继续工作；不承诺记录每个事件，非事务审计系统。
-- Windows x64 AOT 已测。其他系统未实测。诊断目录应只允许当前受信任开发账号写入；文件摘要、任意本地用户身份验证不在此协议内。
+Agent 默认只需要读取当前 `editor.log` 的最后 20 行。从引擎根目录运行以下命令，不会启动编辑器、编译项目或读取项目代码。
 
 ```powershell
-../wang/target/release/wang.exe test tests/Journal.test.wang -j 1 -v
-../wang/target/release/wang.exe test tests/Journal.test.wang -j 1 -v --native
-pwsh -NoProfile -File tests/journal.ps1
+pwsh -NoProfile -File ./tools/be.ps1 editor log
+pwsh -NoProfile -File ./tools/be.ps1 editor log --tail 10 --skip 20
+pwsh -NoProfile -File ./tools/be.ps1 editor log --archive 1 --tail 10
 ```
 
-本机验收：白名单解释器与 native 各通过 1 项；隔离目录中实际写满 5,242,880 字节，校验换卷前后内容哈希。调整上次写入时间模拟 9 次跨日，保留 7 个归档并验证顺序。文件锁、硬链接、目录联接、当前项目及后代均拒绝；同时启动 12 个原生进程验证每个成功追加有且仅有一行。证据见 `build/journal-edf875232c3841139e9eef877083f9b9/`。
+返回单行 JSON。文件名在 `file`，`lines` 按时间从早到晚排列，`hasOlder` 表示文件内还有更早的记录。`--tail` 可选 1–200，`--skip` 从末尾跳过 0–10000 行。只有显式指定 `--archive 1` 至 `7` 时才会读归档，1 最新。缺少日志时返回空列表。写入期间翻页的起点随文件末尾移动。
+
+## Game 启动
+
+- 默认在编译成功并确认新玩家启动后，将上一份非空日志滚到 `editor.1.log`。新的 `editor.log` 从 `play`、`duo` 或 `live` 事件开始。
+- 内嵌单人预览等待玩家就绪，双开等待两席都就绪。独立 Play、Live 和 Code Live 校验子进程归属、程序路径和运行状态。同一局内切换标签、暂停、恢复、热重载或重开单席都不会重复换卷。
+- 编译失败、取消或校验未通过不会触发新局换卷。界面 Console 仍可用滚轮和 Page Up / Page Down 查看历史。成功启动时只清除本次构建前的行，保留本次编译输出、警告和搜索设置。
+- 磁盘日志只保留本机时间、进程号和白名单事件，不含项目路径、命令行或 Console 正文。完整编译错误看 Console。日志仅在本机使用，不上传。
+
+## 文件和轮转
+
+所有项目共用当前账号的编辑器日志目录。设置了 `LOCALAPPDATA` 时使用其下的 `BlackEngine/Editor/logs`。macOS 默认使用 `~/Library/Application Support/BlackEngine/Editor/logs`。Linux 默认使用 `$XDG_STATE_HOME/BlackEngine/Editor/logs`，未设置时从 `~/.local/state` 开始。
+
+除新局启动外，追加后将超过 5 MiB 或上次写入日期与本地今天不同时也会换卷，最多保留 7 份归档。没有后台轮转任务。Windows 用独占的 `writer.lock`，macOS 和 Linux 对目录加非阻塞文件锁。写入不安全、锁被占用或不可写时跳过该次记录，编辑器继续运行。
+
+## 复验
+
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 unit journal console console_interactions play_reload
+pwsh -NoProfile -File ./editor/tests/journal.ps1
+```
+
+集成检查用隔离目录和一次性项目验证轮转、分页、并发写入、链接拒绝、失败保留以及两席分批就绪。工作区测试直接驱动启动状态，不执行游戏。
