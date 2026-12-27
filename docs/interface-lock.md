@@ -6,15 +6,20 @@ Frozen contract for parallel lanes. **Do not change a signature here without edi
 
 - `New-BeWindowsEmbedSdk` 为 Windows Full 打包 ABI 2 静态库和内容校验回执。 `tools/windows/build-embed.ps1 -Action Ensure -Pack -PackRoot <目录> -SourceCommit <SHA>` 仅允许在源码构建使用指定提交，必须与相邻 Wang 检出一致。安装后的 `Read-BeWindowsEmbedSdk` 读取 `sdk/windows-x64/windows-embed.json`，校验发布清单和库再交给链接器。
 
+### 编辑器显示密度
+
+- `editor/src/Density.wang` 的 `ListRow()` 为层级、资源列表和控制台提供 20 像素行距，`TreeTop()` 统一层级起点。绘制、命中、拖拽分组和插入线共用行高。保留原生字号，裁掉字形纹理上下各 2 像素的空白。
+- `PropertyRow()` 为 26 像素。项目设置分页共用 `OptionRows()`、`RailModules()`、`SearchRows()`、`IconRows()`，分别为 9、5、10、10。图标资源缩略图仍独立分页。暗色工作区和设置面板继续接受项目 `Editor/theme.css` 与 `Editor/admin.css` 的既有选择器。
+
 ### 注解方法与玩家边界
 
-- 项目 `Editor/Extensions.wang` 省略 `main` 时，可信进程用 `tools/editor-bridge.ps1` 与编译器的 `wang-ast/1` 生成静态调用。用户手写 `main` 的原有模式继续有效。 `BEEXT1` 新增 hooks 和表单 button，`BEACTION1` 支持 predicate 与 patch。反馈带对象、草稿和源码版本约束。方法修改通过 `InspectorValues.Store.ApplyScript` 或 `ProjectPreferences.Space.ApplyScript` 整批校验，界面通过 `SettingsCatalog.Catalog.SetPredicate` 及 `ClearPredicates` 查询、失效条件结果。
-- 玩家只使用 `--strip-editor` 投影后的源码与缓存，禁止引入 Editor 目录。 `@Editor.*` 元数据、`@EditorOnly` 声明和编辑器专有函数在前端裁剪。共享字段仍按游戏数据布局保留。仓库开发工具与项目编辑器扩展继续读取完整元数据。编译器基线为 Wang `0009e2ab344bb2b9e5b38174678253a515a91117`。
+- 项目 `Editor/Extensions.wang` 直接导入唯一的 `@Editor.Host`，可信请求固定使用 `wang run --editor-entry`。Wang 直接在内存中生成经检查的静态调用。无宿主或存在手写 main 时拒绝执行。 `BEEXT1` 新增 hooks 和表单 button，`BEACTION1` 支持 predicate 与 patch。反馈带对象、草稿和源码版本约束。方法修改通过 `InspectorValues.Store.ApplyScript` 或 `ProjectPreferences.Space.ApplyScript` 整批校验，界面通过 `SettingsCatalog.Catalog.SetPredicate` 及 `ClearPredicates` 查询、失效条件结果。
+- 玩家只使用 `--strip-editor` 投影后的源码与缓存，禁止引入 Editor 目录。 `@Editor.*` 元数据、`@Editor.Only` 声明和编辑器专有函数在前端裁剪。共享字段仍按游戏数据布局保留。仓库开发工具与项目编辑器扩展继续读取完整元数据。编译器必须同时支持互斥的 `--editor-entry` 与 `--strip-editor`。
 
 ### 注解绘制与字段迁移
 
-- Wang Release 的 `nameof` 返回声明短名，`typeof` 返回静态类型字符串。注解参数支持以声明路径查询。项目 SDK [EditorAttributes.wang](../editor/examples/hot-extensions/EditorAttributes.wang) 的 `Begin() -> Editor`、`Editor.Draw(name)`、`Editor.Bind(name) -> bool`、`Editor.Property(module,key) -> string` 基于编译器反射，保留原有手动注册 API。
-- `BEEXT1` 增加 `object` 声明，`ExtensionProtocol.Contributions.objects` 保存解析好的对象目录，回调上下文增加 `properties` 与 `suffix`。 `BESETTINGS1` 支持 float 和字段后的 meta 行。各列依次为 meta、字段 ID、逗号分隔的标志、分组、提示、显示条件、启用条件、旧字段名、步进。缺省元数据填 `-`。 `SettingsCatalog.Module.Visible/Enabled/Index`、`Option.Numeric/Number/Format/Nudge/Sample/Offset/Range`、`Values.Has/Store/Reset/Migrate/NeedsMigration` 供两种表单共用。
+- Wang Release 的 `nameof` 返回声明短名，`typeof` 返回静态类型字符串。[EditorApi.wang](../editor/examples/hot-extensions/EditorApi.wang) 的 `@Editor.Host Begin() -> Request` 提供 `Declare/Method/Trigger` 注册及派发、`Read/Change/Finish` 数据绑定、`Predicate` 条件反馈。项目入口只写 `@Editor.*` 声明。`PanelStorage.CreateExtensions/InstallSdk` 只写固定目的文件，保留定制 SDK。
+- `BEEXT1` 增加 `object` 声明，`ExtensionProtocol.Contributions.objects` 保存解析好的对象目录，回调上下文增加 `properties`、`suffix` 与 `priority`。 `BESETTINGS1` 支持 float 和字段后的 meta 行。各列依次为 meta、字段 ID、逗号分隔的标志、分组、提示、显示条件、启用条件、旧字段名、步进。缺省元数据填 `-`。 `SettingsCatalog.Module.Visible/Enabled/Index`、`Option.Numeric/Number/Format/Nudge/Sample/Offset/Range`、`Values.Has/Store/Reset/Migrate/NeedsMigration` 供两种表单共用。
 - `InspectorValues.Store.Select/Change/Undo/Refresh` 按场景路径与源 ID 管理单选值。 `PanelStorage.ObjectValues` 使用原文比较与原子写入，文件 `Editor/inspector-values.json` 的格式为 `be.editor-inspector/1`。每个记录与项目设置均使用 `be.editor-settings/1`。除原有 `values` 外，可选 `types` 与 `retained` 区别同形类型并保留历史类型。 `AnnotatedInspector.Panel` 管理布局、折叠、过滤和交互，`ProjectPreferences.Space.Start/Sample` 管理设置滑杆草稿。
 - `ExtensionWorker.Worker.Survey(root)` 与 `StartChecked(engine,root,action,path,payload,revision)` 在后台核验内容版本。 `ProjectExtensions.Session.Observe(revision,now)` 合并连续变化并拒绝过期响应。 `CodeSession.TakeScriptSave` 通知保存。 `CodeFiles.Locate` 与 `CodeSession.AtIssue` 只定位项目 Editor 脚本，不覆盖未保存修改。
 
@@ -1395,11 +1400,11 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - 编入粒子的移动端 / Web gameplay C ABI：`void *BEParticlesCandidate(void *fx, const int32_t *ten)` 借用有效句柄，`ten` 指向上述十项，传 NULL 表示烘焙值。失败返回 NULL；配置等效返回原指针；变化返回新句柄，时钟清零，继承 2D 上次消费帧。`int32_t BEParticlesSpace(void *fx)` 返回 −1 失败、0 停用、1 世界、2 Canvas；`BEParticlesMode()` 仍为编译时默认空间。停用时合法 Advance 成功、Draw 返回 0。
 - 提交由渲染线程串行完成。仅当候选非空且不同于原句柄时，失败释放候选，成功接管候选并释放旧值。若 2D 异步提交期间原会话继续推进，须在每次采样后以 0 步同步候选的消费帧号。签发、缓存与屏幕呈现的边界见 [BPK4](live-particle-settings.md)。
 
-### 4.70 项目工具栏 BEUI1 注册 [implemented]
+### 4.70 项目工具栏和静态 BEUI1
 
-- 仅显式调用 `tools/editor-tool.ps1 -Project <绝对路径> -Command Register` 时执行项目 `Editor/Toolbar.wang`。输出为 `BEUI1` 首行及 1–128 行声明，UTF-8 无 BOM、LF 换行，字段用制表符分隔：`id / tint / action / en / zh / zone`。全局 ID 不能重复，匹配 `[a-z][a-z0-9_]{0,31}`。旧五列普通按钮等价于 `top`。普通区域还允许 `left`、`right`、`scene`、`game`、`inspector`、`menu`、`hidden`。小写 `scene`、`game` 是视图标题栏位置，`inspector` 是单选对象属性下方的项目按钮位置，不改变动作白名单或执行授权。
-- 父行为 `action=Dropdown`，必须显式指定 `top`、`left`、`right`、`scene`、`game` 或 `inspector`。子行以 `zone=group:<父id>` 指向此前声明的父行，允许穿插其他行，保留输出顺序。子项允许动作与普通按钮相同，不能再作父项。父项和子项均计入总行数。空组、前向引用、嵌套、非法项或超限时拒绝整批，校验完成前不替换已有清单。
-- 注册脚本仅发布 `Editor/toolbar.beui`，不自动调度 `Run`。执行另需明确指定 `-Command <id>`，入口固定为 `Editor/Commands/<id>.wang`。用户必须先审查源码；这不是沙箱。引擎侧复验及项目示例见[工程工具](projects.md#可信工程的编辑器工具)，窗口交互由相邻 Editor 仓维护。
+- `@Editor.Toolbar` 注册的按钮与现有 `Editor/toolbar.beui` 一起校验。静态文件的首行是 `BEUI1`，其后最多 128 项。各列为 `id / tint / action / en / zh / zone`，用制表符分隔。ID 全局唯一，匹配 `[a-z][a-z0-9_]{0,31}`。默认位置是 `top`。
+- `Dropdown` 选择 `top`、`left`、`right`、`play-before`、`play-after`、`scene`、`game` 或 `inspector`。子项指定此前出现的 `group:<id>`。拒绝空组、前向引用、嵌套和重复 ID。
+- `tools/editor-tool.ps1 -Project <绝对路径> -Command <id>` 只处理已确认的静态 `Run` 动作，固定执行 `Editor/Commands/<id>.wang`。项目工具栏见[工程工具](projects.md#可信工程的编辑器工具)。
 
 ### 4.71 be.scene/1 父子变换（构建期）
 

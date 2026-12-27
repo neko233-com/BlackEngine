@@ -50,8 +50,8 @@ foreach ($face in 'NotoSansSC','NotoSerifSC') {
 }
 $example=[ordered]@{
     ToolbarManifest='wang.toml'
-    ToolbarApi='ToolbarApi.wang'
-    ToolbarEntry='Toolbar.wang'
+    ExtensionSdk='EditorApi.wang'
+    ExtensionEntry='Extensions.wang'
     ToolbarReport='Commands/Report.wang'
 }
 $digests=[ordered]@{}
@@ -69,7 +69,8 @@ foreach ($item in $runtime.GetEnumerator()) {
     Check $item.Key $item.Value $ref
 }
 foreach ($item in $example.GetEnumerator()) {
-    Check $item.Key "Sources/BlackEngine-Editor/examples/Editor/$($item.Value)" "$root/examples/Editor/$($item.Value)"
+    $exampleSource=if ($item.Key -ceq 'ExtensionSdk') {'hot-extensions'} else {'Editor'}
+    Check $item.Key "Sources/BlackEngine-Editor/examples/Editor/$($item.Value)" "$root/examples/$exampleSource/$($item.Value)"
 }
 function Stage($items,[string]$target) {
     foreach ($item in $items.GetEnumerator()) {
@@ -90,27 +91,32 @@ function Measure-ToolbarFrame([string]$stage,[string]$dir) {
     $bmp=[Drawing.Bitmap]::new("$dir/scene.bmp")
     try {
         $bmp.Save("$dir/scene.png",[Drawing.Imaging.ImageFormat]::Png)
-        # The green Review dropdown is the first left-of-Play item. Require
-        # enough width for the lane and inspect its fill plus the chevron.
+        # A fresh process must never auto-register a copied project extension.
         if ($bmp.Width -lt 1920 -or $bmp.Height -lt 1080) {throw 'Use at least a 1920 x 1080 client area'}
-        $left=168
-        $right=$left+88
+        $left=265
+        # The English and Chinese captions need 88 and 98 pixels.
+        $right=$left+98
         $green=0
         $arrow=0
         for ($y=22;$y -lt 52;$y++) {
             for ($x=$left;$x -lt $right;$x++) {
                 $rgb=$bmp.GetPixel($x,$y).ToArgb() -band 0xffffff
                 if ($rgb -eq 0x284334) { $green++ }
-                if ($x -ge ($right-17) -and $x -lt ($right-7) -and $rgb -eq 0xe4efeb) { $arrow++ }
+                if ($x -ge ($left+71) -and $x -lt ($right-7) -and $rgb -eq 0xe4efeb) { $arrow++ }
             }
         }
-        if ($stage -eq 'registered') {
-            if ($green -lt 1600 -or $arrow -lt 12) { throw "Dropdown not drawn ($green / $arrow)" }
+        if ($stage -ceq 'static') {
+            if ($green -lt 1600 -or $arrow -lt 12) { throw "Static dropdown missing ($green / $arrow)" }
         } elseif ($green -ne 0 -or (Test-Path -LiteralPath "$project/Editor/toolbar.beui")) {
-            throw "Toolbar present before registration: $stage"
+            throw "Toolbar present before trust: $stage"
         }
         [ordered]@{stage=$stage;width=$bmp.Width;height=$bmp.Height;green=$green;arrow=$arrow;sha256=(Digest "$dir/scene.png")}
     } finally { $bmp.Dispose() }
+}
+function Invoke-Example([string]$Action,[string]$Target) {
+    $data=[ordered]@{project=$project;action=$Action;path=$Target;payload='{"language":"en"}'}
+    $request=[Convert]::ToBase64String([Text.Encoding]::UTF8.GetBytes(($data | ConvertTo-Json -Compress)))
+    Invoke-BeProcess (Join-Path $PSHOME 'pwsh.exe') @('-NoProfile','-NonInteractive','-File',"$engine/tools/editor-extension.ps1",'-Request',$request) 30 -SlotWaitSeconds 30
 }
 $oldProfile=$env:LOCALAPPDATA
 $oldWang=$env:WANG_EXE
@@ -130,12 +136,18 @@ try {
     if ($AllowForeground) { $frames+=Frame 'clean' }
     Stage $example "$project/Editor"
     if ($AllowForeground) { $frames+=Frame 'copied' }
-    if (Test-Path -LiteralPath "$project/Editor/toolbar.beui") {throw 'Unexpected registration before explicit command'}
-    & "$engine/tools/editor-tool.ps1" -Project $project -Command Register
-    $manifest=Get-Content -LiteralPath "$project/Editor/toolbar.beui"
-    if ($LASTEXITCODE -or $manifest.Count -ne 6 -or $manifest[1] -cnotmatch '^review\tgreen\tDropdown\tReview\t画面审查\tleft$' -or
-        @($manifest -cmatch '\tgroup:review$').Count -ne 4) {throw 'Unexpected registered toolbar'}
-    if ($AllowForeground) { $frames+=Frame 'registered' }
+    $manifest=@(Invoke-Example 'register' '')
+    if ($manifest.Count -ne 13 -or $manifest[0] -cne 'BEEXT1' -or $manifest[1] -cnotmatch '^tool\treview\tgreen\tDropdown\tReview\t画面审查\tleft$' -or
+        @($manifest -cmatch '\tgroup:review$').Count -ne 4 -or @($manifest -cmatch '\tCallback\t').Count -ne 2) {throw 'Unexpected annotated toolbar'}
+    $reply=@(Invoke-Example 'command' 'report')
+    if ($reply.Count -ne 2 -or $reply[0] -cne 'BEACTION1' -or $reply[1] -cnotmatch '^status\tCheck camera framing') {throw 'Packaged callback did not run'}
+    if (Test-Path -LiteralPath "$project/Editor/toolbar.beui") {throw 'Extension created a static manifest'}
+    if ($AllowForeground) {
+        # Positive control for the same pixels, without trusting scripts on open.
+        $static="BEUI1`nreview`tgreen`tDropdown`tReview`t画面审查`tleft`nentry`tgreen`tFind`tFind object`t查找对象`tgroup:review`n"
+        [IO.File]::WriteAllText("$project/Editor/toolbar.beui",$static)
+        $frames+=Frame 'static'
+    }
     if ($before -cne ((Get-FileHash -LiteralPath $assets).Hash -join ':') -or (Test-Path "$project/build")) { throw 'Project changed or built' }
     [ordered]@{msi=$msiHash;installed=$false;files=$digests;frames=$frames} | ConvertTo-Json -Depth 5 | Set-Content "$out/proof.json"
     "PASS: verified cabinet, native repro, opt-in registration. Window frames: $($frames.Count). No installation. $out"

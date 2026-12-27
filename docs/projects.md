@@ -56,29 +56,34 @@ Check、Replay、Test 通过 scripts/guard.ps1 限时启动 Wang。Replay 及模
 
 ## 可信工程的编辑器工具
 
-把 `editor/examples/Editor` 复制到测试工程下（不要覆盖已有 Editor 目录），审查源码及依赖后，显式调用：
+打开编辑器顶部的 **Wang 扩展**，点击 **创建注解扩展示例**，在项目 `Editor/` 目录生成 [Extensions.wang](../editor/examples/hot-extensions/Extensions.wang) 和 [EditorApi.wang](../editor/examples/hot-extensions/EditorApi.wang)。默认游戏模板不带项目工具。已有 `Editor/` 时，保留原文件并合并所需声明。完整[工具栏示例](../editor/examples/Editor)还包含 `Commands/Report.wang`，复制后可在扩展面板中选择 **安装或更新 SDK**。
+
+下面的 `Editor/Extensions.wang` 在播放键左侧添加下拉菜单，其中一项打开内置对象查找，另一项直接调用项目函数。
+
+```wang
+import "EditorApi.wang" as ui;
+
+@Editor.Toolbar("Review tools","审查工具",id="review",zone="play-before",action="Dropdown")
+fn Review(){}
+
+@Editor.Toolbar("Search","查找",id="find",zone="group:review",action="Find")
+fn FindObject(){}
+
+@Editor.Toolbar("Review","审查报告",id="report",zone="group:review",tint="gold")
+fn Report(r:ui.Request){ui.Status(r.Local("Check camera framing","检查镜头构图"));}
+```
+
+在 **code** 中审查源码和依赖，再选择 **信任并启用热重载**。打开工程不会执行项目代码。授权只在本次会话有效，保存代码、选择物体和点击按钮都可能在本机执行回调。保存入口或其导入模块后，编辑器自动更新按钮、检查器、预览器和项目设置。编辑器扩展由 Wang 编译器生成入口，无需编写 `main` 或手动分发命令。
+
+设置 `zone="scene"`、`"game"` 或 `"inspector"`，可以把按钮和分组放在对应视图。`"play-after"` 紧接倍速控件。父项应先于子项声明，支持一层分组。空间不足时在 **工具** 或全局搜索查找。参见[项目工具栏](../editor/docs/toolbar.md)。
+
+静态配置可直接写入 `Editor/toolbar.beui`。其中 `Run` 只执行同 ID 的 `Editor/Commands/<id>.wang`，每次点击需单独授权。审查项目后也可以从引擎目录显式运行独立命令。
 
 ```powershell
-pwsh -NoProfile -File tools/editor-tool.ps1 -Project $game -Command Register
 pwsh -NoProfile -File tools/editor-tool.ps1 -Project $game -Command report
 ```
 
-`Register` 执行 `Editor/Toolbar.wang`，校验全部声明后原子写入 `Editor/toolbar.beui`；`report` 单独执行 `Editor/Commands/Report.wang`。注册表不是执行权限清单，路径和格式检查也不是代码沙箱。需要本机联机测试时另行启动[双人测试房间](test-sync.md)，不会随打开工程启动。
-
-要把多个项目命令放到播放键左侧的同一个下拉菜单，用支持分组的 Editor、`ToolbarApi.wang` 与本仓注册脚本，在项目的 `Editor/Toolbar.wang` 中声明并重新注册：
-
-```wang
-import "ToolbarApi.wang" as ui;
-fn main(){
-    ui.Dropdown("review","blue","Review tools","审查工具","left");
-    ui.Item("review","report","gold","Run","Review","审查报告");
-    ui.Item("review","find","blue","Find","Search","查找");
-}
-```
-
-视图扩展：普通按钮和下拉父项均可把最后一列设为 `scene`（场景）、`game`（游戏）或 `inspector`（对象属性下方）。示例：`ui.Place("devices","blue","Devices","Devices","设备","game");`。需要同时更新 Editor 和注册脚本；空间不足时在工具菜单查找。View zones affect placement only; registration never grants permission to run a project command.
-
-父项必须先声明，位置为 `top`、`left`、`right`、`scene`、`game` 或 `inspector`；子项可以和普通按钮交错，不能再嵌套下拉菜单。注册计数包含父项，不等于执行了命令。旧工程可继续用 `Button`、`Place`；旧版 Editor 不识别分组，降级前请重新注册为普通按钮。分组校验与原子替换回归：`pwsh -NoProfile -File tools/test-editor-tool.ps1`。项目工具不随默认模板生成。
+需要本机联机测试时另行启动[双人测试房间](test-sync.md)。
 
 ## 本机回归
 

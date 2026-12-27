@@ -1,8 +1,8 @@
 # Inspector 项目规则
 
-[注解绘制](desktop-review.md#用注解生成控件)可直接为选中物体定义可编辑字段、分组、滑杆和按钮。用 `@Inspector` 标记类，在入口调用 `form.Draw(typeof(MyClass))`。如果只需控制已有变换、材质行的名称和权限，使用下面的字段规则。
+[注解绘制](desktop-review.md#用注解生成控件)可直接为选中物体定义可编辑字段、分组、滑杆和按钮。在 `Editor/Extensions.wang` 导入 `EditorApi.wang`，用 `@Editor.Inspector` 标记类。如果只需控制已有变换、材质行的名称和权限，使用下面的字段规则。
 
-[项目 Wang 扩展](desktop-review.md#项目-wang-扩展与热重载)可在 `register` 回调中调用 `ui.Inspector()`，再通过 `inspect` 回调按选中物体生成信息行与按钮。也可使用 `ui.Rule("yaw","always","read","Angle","角度","Degrees","度")` 注册下列字段规则。脚本与静态文件中不能重复声明同一字段。保存项目 Wang 脚本即可重载。
+[项目 Wang 扩展](desktop-review.md#项目-wang-扩展与热重载)用 `@Editor.Inspect` 标记接收 `ui.Request` 的函数，调用 `ui.Field` 输出信息行。顶层 `@Editor.Button` 会生成按钮。也可在 `@Editor.Register` 函数中使用 `ui.Rule("yaw","always","read","Angle","角度","Degrees","度")` 注册下列字段规则。脚本与静态文件中不能重复声明同一字段。保存项目 Wang 脚本即可重载。
 
 在工程根目录创建 `Editor/inspector.beui`，复制下面内容，另存为 **UTF-8 无 BOM**。重新打开工程，单选一个 Scene 节点。展开「舞台布局」可见局部坐标；修改节点启用状态会改变尺寸栏的可见性。角色槽只显示数值，不能在该输入框中修改。
 

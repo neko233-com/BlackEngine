@@ -1,5 +1,5 @@
 #requires -Version 7.7
-param([switch]$Methods,[switch]$Direct)
+param([switch]$Direct)
 $ErrorActionPreference='Stop'
 $engine=[IO.Path]::GetFullPath("$PSScriptRoot/../..")
 . "$engine/scripts/guard.ps1"
@@ -17,7 +17,6 @@ try {
     @('[Workspace]','Language=zh-CN','Typeface=BlackEngine Sans') | Set-Content -LiteralPath "$env:LOCALAPPDATA/BlackEngine-Editor.ini"
     & "$engine/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $project | Out-Null
     [IO.File]::WriteAllText("$project/.extensions-qa",'test')
-    if($Methods){[IO.File]::WriteAllText("$project/.methods-qa",'test')}
     [IO.File]::WriteAllBytes("$project/assets/Sound.amp",[byte[]](0..95 | ForEach-Object {16+230*[math]::Abs([math]::Sin($_/5.0)*[math]::Cos($_/13.0))}))
     $hash=Get-FileHash -LiteralPath "$project/assets/main.scene","$project/game.settings.json","$project/player.settings.json","$project/blackengine.project.json"
     Push-Location -LiteralPath $editor
@@ -32,8 +31,7 @@ try {
     try {Invoke-BeProcess $build.Exe.FullName @($project,$engine) 200 -SlotWaitSeconds 30 -EditorShell:(!$Direct) | Tee-Object -FilePath "$evidence/session.log"}
     finally {Pop-Location}
     foreach($f in $hash){if((Get-FileHash -LiteralPath $f.Path).Hash -ne $f.Hash){throw "Unexpected write to $($f.Path)"}}
-    $shots='create','trust','active','inspector','modules','settings','conditional','preview','reloaded','renamed','error'
-    if($Methods){$shots='methods','changed','reset','hidden','method-settings','method-condition','new-method'}
+    $shots='create','trust','active','inspector','player','overview','icons','modules','settings','conditional','preview','reloaded','renamed','error','changed','reset','hidden','method-settings','method-condition','new-method'
     foreach($name in $shots){
         $bmp="$project/$name.bmp"
         $frame=Read-BeBmpInfo $bmp
@@ -42,8 +40,7 @@ try {
     }
     $movie=Get-ChildItem -LiteralPath "$env:LOCALAPPDATA/BlackEngine/Editor/Recordings" -Filter 'Editor-*.mp4' -File
     if(!$movie -or $movie.Length -lt 1024){throw 'Missing extension demonstration recording'}
-    $name=if($Methods){'MethodCallbacks'}else{'WangExtensions'}
-    Copy-Item -LiteralPath $movie.FullName -Destination "$evidence/$name.mp4"
+    Copy-Item -LiteralPath $movie.FullName -Destination "$evidence/WangExtensions.mp4"
     if (@(Get-ChildItem "$project/Editor" -Filter '.be-*.wang' -Force).Count -ne 0){throw 'Generated callback bridge leaked into project'}
     $evidence
 } finally {

@@ -20,35 +20,29 @@ try {
     & "$Engine/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $project
     if ($LASTEXITCODE -or (Test-Path -LiteralPath "$project/Editor/toolbar.beui")) { throw 'Expected a clean template' }
     [IO.File]::WriteAllText("$project/.editor-disposable",'toolbar groups')
-    Copy-Item -LiteralPath "$root/examples/Editor" -Destination "$project/Editor" -Recurse
-    # Hit the actual 128-row limit including parents. A second parent and a
-    # legacy button interrupt the first group before its final, executable item.
-    $source=@'
-import "ToolbarApi.wang" as ui;
-fn main(){
-    ui.Dropdown("review","green","Review","审查","top");
-    var i:int64=0;
-    while(i<123){
-        ui.Item("review","check"+ToString(i),"blue","Scene","Audit "+ToString(i),"检查 "+ToString(i));
-        i+=1;
-    }
-    ui.Dropdown("panels","blue","Panels","面板","left");
-    ui.Item("panels","log","neutral","Console","Console","控制台");
-    ui.Button("classic","neutral","Find","Find","查找");
-    ui.Item("review","report","gold","Run","Final checklist","最终报告");
-}
-'@
-    [IO.File]::WriteAllText("$project/Editor/Toolbar.wang",$source)
-    & "$Engine/tools/editor-tool.ps1" -Project $project -Command Register
+    [void][IO.Directory]::CreateDirectory("$project/Editor/Commands")
+    Copy-Item -LiteralPath "$root/examples/Editor/wang.toml" -Destination "$project/Editor"
+    Copy-Item -LiteralPath "$root/examples/Editor/Commands/Report.wang" -Destination "$project/Editor/Commands/report.wang"
+    # Mix two groups and a button at the actual 128-row limit.
+    $rows=@(
+        'BEUI1'
+        'review|green|Dropdown|Review|审查|top'
+        foreach ($n in 0..122) {"check$n|blue|Scene|Audit $n|检查 $n|group:review"}
+        'panels|blue|Dropdown|Panels|面板|left'
+        'log|neutral|Console|Console|控制台|group:panels'
+        'classic|neutral|Find|Find|查找|top'
+        'report|gold|Run|Final checklist|最终报告|group:review'
+    )
     $catalog="$project/Editor/toolbar.beui"
-    if ([IO.File]::ReadAllLines($catalog).Length -ne 129) {throw 'Expected 128 registered rows'}
+    [IO.File]::WriteAllText($catalog,($rows -join "`n").Replace('|',"`t")+"`n")
+    if ([IO.File]::ReadAllLines($catalog).Length -ne 129) {throw 'Expected 128 static rows'}
     $guarded=@($catalog,"$project/assets/main.scene","$project/game.settings.json","$project/player.settings.json")
     $before=(Get-FileHash -LiteralPath $guarded).Hash -join ':'
-    Invoke-BeBuildBin -Wang $Wang -Entry 'tests/ToolbarGroups.wang' -OutDir "$out/bin" -Root (Split-Path $PSScriptRoot) -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
+    $build=Invoke-BeBuildBin -Wang $Wang -Entry 'tests/ToolbarGroups.wang' -OutDir "$out/bin" -Root $root -LockedEditor -RequireOwnership -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300 -SlotWaitSeconds 30
     Copy-Item -Recurse -LiteralPath "$guiRoot/fonts/private" -Destination "$out/bin/fonts"
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$out/profile").FullName
-    & "$out/bin/BlackEngine-Editor.exe" $project $Engine $out | Tee-Object -FilePath "$out/test.log"
-    if ($LASTEXITCODE -or !(Select-String -LiteralPath "$out/test.log" -SimpleMatch 'Toolbar groups HWND PASS')) {
+    Invoke-BeProcess $build.Exe.FullName @($project,$Engine,$out) 180 -SlotWaitSeconds 30 -EditorShell | Tee-Object -FilePath "$out/test.log"
+    if (!(Select-String -LiteralPath "$out/test.log" -SimpleMatch 'Toolbar groups HWND PASS')) {
         throw "Native toolbar groups probe failed: $out/test.log"
     }
     if ($before -cne ((Get-FileHash -LiteralPath $guarded).Hash -join ':') -or (Test-Path -LiteralPath "$project/build")) {
@@ -69,7 +63,7 @@ fn main(){
             $height=[int]$m[4].Value
             $ink=0
             $background=0
-            $fill=if ($name -eq 'pending') {0x783d34} elseif ($name -eq 'closed') {0x284334} else {0x31516e}
+            $fill=if ($name -eq 'pending') {0x783d34} elseif ($name -eq 'closed') {0x284334} else {0x324f72}
             for ($j=$y;$j -lt $y+$height;$j++) {
                 for ($i=$x;$i -lt $x+$width;$i++) {
                     $pixel=$bmp.GetPixel($i,$j)

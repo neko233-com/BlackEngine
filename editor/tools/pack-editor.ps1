@@ -71,20 +71,21 @@ Include Runtime EditorExe $exe "$root/dist/$exe"
 if ((Get-Content -LiteralPath "$root/dist/SHA256SUMS.txt" -Raw).Trim() -cne "$($payload.EditorExe.sha256)  $exe") {throw 'Release digest mismatch'}
 if ((Package Editor 'BlackEngine-Editor' $root) -cne $version) {throw 'Editor version mismatch'}
 $gui=Package Gui 'wang-gui' "$guiRoot"
-# Copyable example only. Never harvest a local toolbar.beui or extra commands.
-foreach ($folder in 'examples','examples/Editor','examples/Editor/Commands') {
+# Ship the same SDK used by the main editor. Collect only named project files.
+foreach ($folder in 'examples','examples/Editor','examples/Editor/Commands','examples/hot-extensions') {
     $item=Get-Item -LiteralPath "$root/$folder" -Force
     if (!$item.PSIsContainer -or $item.Attributes -band [IO.FileAttributes]::ReparsePoint) {throw "Invalid example folder: $folder"}
 }
 $toolbar=[ordered]@{
     ToolbarManifest='wang.toml'
-    ToolbarApi='ToolbarApi.wang'
-    ToolbarEntry='Toolbar.wang'
+    ExtensionSdk='EditorApi.wang'
+    ExtensionEntry='Extensions.wang'
     ToolbarReport='Commands/Report.wang'
 }
 foreach ($file in $toolbar.GetEnumerator()) {
     $group=if ($file.Key -ceq 'ToolbarReport') {'ToolbarHandlers'} else {'ToolbarProject'}
-    Include $group $file.Key "Sources/BlackEngine-Editor/examples/Editor/$($file.Value)" "$root/examples/Editor/$($file.Value)"
+    $exampleSource=if ($file.Key -ceq 'ExtensionSdk') {'hot-extensions'} else {'Editor'}
+    Include $group $file.Key "Sources/BlackEngine-Editor/examples/Editor/$($file.Value)" "$root/examples/$exampleSource/$($file.Value)"
 }
 # Keep the editor's relative package path and its out-of-package entry intact.
 # Closed dependency list: never copy the engine checkout.

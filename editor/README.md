@@ -1,10 +1,12 @@
 # BlackEngine Editor
 
+工作区采用紧凑深色布局。层级、项目文件和控制台每行 20 像素。按 **Ctrl+,** 打开项目设置，搜索字段或替换项目图标。按 **Ctrl+6** 打开独立的 code 窗口。
+
 **[项目 Wang 扩展与热重载](docs/desktop-review.md#项目-wang-扩展与热重载)**　点击顶部「Wang 扩展」创建示例。检查代码后选择「信任并启用热重载」。保存 `Editor/Extensions.wang` 或其导入模块，即可更新预览器、播放栏、检查器和项目设置。示例包括[入口](examples/hot-extensions/Extensions.wang)和[项目端 API](examples/hot-extensions/EditorApi.wang)。
 
-**[方法回调示例](examples/hot-extensions/Methods.wang)**　把类和方法写在项目 `Editor/Extensions.wang`。使用自动入口时，按钮直接标在方法上，条件方法返回 bool，字段变化后可运行校验或计算。游戏共享源码用 `@Editor.*` 和 `@EditorOnly`，玩家构建剔除这些声明和元数据。
+**[方法回调示例](examples/hot-extensions/Extensions.wang)**　把类和方法写在项目 `Editor/Extensions.wang`。Wang 自动构造入口。按钮直接标在方法上，条件方法返回 bool，字段变化后可运行校验或计算。游戏共享源码用 `@Editor.*` 和 `@Editor.Only`，玩家构建剔除这些声明和元数据。
 
-**[注解绘制](docs/desktop-review.md#用注解生成控件)**　用 `@Inspector` 声明每个对象的属性，用 `@ProjectSettings` 声明共享设置。字段增删、改名和类型变化均支持热重载。[注解 SDK](examples/hot-extensions/EditorAttributes.wang) 使用 Wang 的 `nameof`、`typeof` 与字段反射。
+**[注解绘制](docs/desktop-review.md#用注解生成控件)**　用 `@Editor.Inspector` 声明每个对象的属性，用 `@Editor.ProjectSettings` 声明共享设置。字段增删、改名和类型变化均支持热重载。[注解 SDK](examples/hot-extensions/EditorApi.wang) 使用 Wang 的 `nameof`、`typeof` 与字段反射。
 
 [本机草稿恢复](docs/document-history.md) · [文件浏览与选择](docs/browser-scale.md) · [层级导航](docs/hierarchy-bench.md) · [整窗基准](docs/editor-bench.md) · [生产验证差距](../docs/editor-production.md)
 
@@ -18,7 +20,7 @@
 
 本目录包含原生编辑器源码。下文覆盖 Windows x64 工作流。编辑器、窗口及 GPU 调用使用 Wang。本地引擎包位于 `../packages`，GUI 使用锁定的 Git 依赖。
 
-**[0.1.0 工作区操作指南](docs/desktop-review.md)** · [Inspector 组件操作](docs/desktop-review.md#inspector-组件操作) · [键盘改键](docs/keyboard.md) · [手柄改键](docs/gamepad.md) · [文件与目录大小](docs/browser.md) · [字体与语言](docs/localization.md) · [业务工具栏示例](examples/Editor/Toolbar.wang) · [诊断日志](docs/journal.md)
+**[0.1.0 工作区操作指南](docs/desktop-review.md)** · [Inspector 组件操作](docs/desktop-review.md#inspector-组件操作) · [键盘改键](docs/keyboard.md) · [手柄改键](docs/gamepad.md) · [文件与目录大小](docs/browser.md) · [字体与语言](docs/localization.md) · [业务工具栏示例](examples/Editor/Extensions.wang) · [诊断日志](docs/journal.md)
 
 **[3D 材质](docs/desktop-review.md#3d-材质)**：选择对象，在 Inspector 中分配贴图层、检查平铺接缝、切换共享配色或自转。也可在 Project 选中已映射的贴图，按 Ctrl+Enter 应用。Scene 和停止播放的 Game 同步显示材质；在 Scene 的 Gizmos 菜单可以切回基础色对比。
 

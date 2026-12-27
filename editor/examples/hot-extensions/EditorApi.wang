@@ -1,12 +1,274 @@
-// Project-side Wang SDK. Keep stdout for the editor protocol.
+// Project SDK for Wang's checked @Editor.Host entry. Stdout carries one reply.
 import os;
 @Version("1")
+
+fn Or(value:string,fallback:string)->string{
+    if(value==""){return fallback;}
+    return value;
+}
+fn Column(value:string)->string{
+    if(value.Contains("\t") || value.Contains("\n") || value.Contains("\r")){
+        Panic("Editor annotation arguments must fit on one line");
+    }
+    return value;
+}
+fn Text(value:string)->string{return value.Replace("\t"," ").Replace("\n"," ").Replace("\r"," ");}
+fn Has(tags:[string],tag:string)->bool{
+    for i in 0..tags.Len(){if(tags[i as int32]==tag){return true;}}
+    return false;
+}
+fn Annotation(owner:string,tag:string,key:string)->string{
+    return Column(Reflect.Get(owner,tag,key));
+}
+fn Parameter(owner:string,field:string,tag:string,key:string)->string{
+    return Column(Reflect.FieldGet(owner,field,tag,key));
+}
+fn Condition(owner:string,field:string,method:string,tag:string)->string{
+    var reference="";var expected="";
+    if(method!=""){
+        if(!Reflect.Has(method,tag)){return "-";}
+        reference=Annotation(method,tag,"0");expected=Annotation(method,tag,"1");
+    }else{
+        if(!Has(Reflect.FieldAnnotations(owner,field),tag)){return "-";}
+        reference=Parameter(owner,field,tag,"0");expected=Parameter(owner,field,tag,"1");
+    }
+    if(reference==""){Panic(owner+"."+field+"  @"+tag+" needs a field or method");}
+    let path=reference.Split(".");
+    var key=path.Get(path.Len()-1);
+    if(Reflect.FieldType(owner,key)==""){key="@"+key;}
+    return key+"="+Or(expected,"true");
+}
+fn Metadata(scope:string,owner:string,key:string,method:string,flags:string){
+    var group="";var hint="";var former="";var step="";
+    if(method==""){
+        group=Parameter(owner,key,"Editor.Group","0");
+        hint=Parameter(owner,key,"Editor.Tooltip","0");
+        former=Parameter(owner,key,"Editor.FormerlySerializedAs","0");
+        step=Parameter(owner,key,"Editor.Step","0");
+    }else{
+        group=Annotation(method,"Editor.Group","0");
+        hint=Annotation(method,"Editor.Tooltip","0");
+    }
+    let show=Condition(owner,key,method,"Editor.ShowIf");
+    let enable=Condition(owner,key,method,"Editor.EnableIf");
+    if(flags=="" && group=="" && hint=="" && former=="" && step=="" && show=="-" && enable=="-"){return;}
+    Io.Println(scope+"\tmeta\t"+key+"\t"+Or(flags,"-")+"\t"+Or(group,"-")+"\t"+Or(hint,"-")+
+        "\t"+show+"\t"+enable+"\t"+Or(former,"-")+"\t"+Or(step,"-"));
+}
+fn Order(owner:string,name:string)->int32{
+    let rank=Parameter(owner,name,"Editor.Order","0");
+    if(rank==""){return 0;}
+    if(rank.Len()>6){Panic("@Editor.Order is outside the supported range");}
+    return ParseI32(rank);
+}
+fn EmitField(scope:string,owner:string,name:string){
+    let tags=Reflect.FieldAnnotations(owner,name);
+    let kind=Reflect.FieldType(owner,name);
+    let en=Or(Parameter(owner,name,"Editor.Label","0"),name);
+    let zh=Or(Parameter(owner,name,"Editor.Label","1"),en);
+    let title="\t"+name+"\t"+en+"\t"+zh+"\t";
+    let initial=Parameter(owner,name,"Editor.Default","0");
+    let range=Has(tags,"Editor.Range");let choice=Has(tags,"Editor.Dropdown");
+    let integer=kind=="int" || kind=="int32" || kind=="int64";
+    let numeric=integer || kind=="float" || kind=="float32" || kind=="float64";
+    let required=Has(tags,"Editor.Required");
+    if((range && !numeric) || ((choice || required) && kind!="string")){
+        Panic(owner+"."+name+" has an annotation incompatible with "+kind);
+    }
+    if(choice){
+        let items=Parameter(owner,name,"Editor.Dropdown","0");
+        Io.Println(scope+"\tchoice"+title+Or(initial,items.Split("|").Get(0))+"\t"+items);
+    }else if(numeric){
+        var low="";var high="";var wire="int";
+        if(!integer){wire="float";}
+        if(range){
+            low=Or(Parameter(owner,name,"Editor.Range","0"),Parameter(owner,name,"Editor.Range","min"));
+            high=Or(Parameter(owner,name,"Editor.Range","1"),Parameter(owner,name,"Editor.Range","max"));
+            if(low=="" || high==""){Panic(owner+"."+name+" needs both @Editor.Range bounds");}
+        }else{
+            low=Or(Parameter(owner,name,"Editor.Min","0"),"-1000000000");
+            high=Or(Parameter(owner,name,"Editor.Max","0"),"1000000000");
+        }
+        if(kind=="int32" && (ParseF64(low)< -2147483648.0 || ParseF64(high)>2147483647.0)){
+            Panic(owner+"."+name+" has bounds outside int32");
+        }
+        var fallback="0";
+        if(ParseF64(low)>0.0){fallback=low;}else if(ParseF64(high)<0.0){fallback=high;}
+        Io.Println(scope+"\t"+wire+title+Or(initial,fallback)+"\t"+low+"\t"+high);
+    }else if(kind=="bool"){
+        Io.Println(scope+"\tbool"+title+Or(initial,"false"));
+    }else if(kind=="string"){
+        Io.Println(scope+"\ttext"+title+initial);
+    }else{
+        Panic(owner+"."+name+" has an unsupported type. Use @Editor.HideInInspector.");
+    }
+    let flags:List<string> = List.New();
+    if(Has(tags,"Editor.ReadOnly")){flags.Push("readOnly");}
+    if(required){flags.Push("required");}
+    if(range){flags.Push("slider");}
+    Metadata(scope,owner,name,"",flags.Join(","));
+}
+fn IsProject(owner:string)->bool{return Reflect.Has("type:"+owner,"Editor.ProjectSettings");}
+fn Scope(owner:string)->string{if(IsProject(owner)){return "setting";}return "object";}
+fn ModuleId(owner:string)->string{
+    var tag="Editor.Inspector";if(IsProject(owner)){tag="Editor.ProjectSettings";}
+    return Or(Annotation("type:"+owner,tag,"0"),owner);
+}
+fn Title(method:string,tag:string,name:string)->string{
+    return Or(Annotation(method,tag,"0"),Or(Annotation(method,tag,"label"),name));
+}
+fn ToolAction(target:string)->string{
+    return Or(Annotation(target,"Editor.Toolbar","action"),"Callback");
+}
+fn EmitTool(target:string,id:string,en:string,zh:string){
+    let tint=Or(Annotation(target,"Editor.Toolbar","tint"),"blue");
+    let zone=Or(Annotation(target,"Editor.Toolbar","zone"),"play-after");
+    let action=ToolAction(target);
+    if(action=="Run"){Panic("Omit action to run the annotated Wang function");}
+    Io.Println("tool\t"+Column(id)+"\t"+tint+"\t"+action+"\t"+Text(en)+"\t"+Text(zh)+"\t"+zone);
+}
+
 pub class Request {
     action:string;target:string;context:json;
+    inspect:bool;selected:string;delta:json;dirty:bool;
+    bound:string;scope:string;module:string;values:json;
     pub fn Get(name:string)->string{return Json.AsString(Json.Get(self.context,name));}
-    pub fn Option(module:string,key:string)->string{return Json.AsString(Json.Get(Json.Get(Json.Get(self.context,"options"),module),key));}
+    pub fn Option(module:string,key:string)->string{
+        return Json.AsString(Json.Get(Json.Get(Json.Get(self.context,"options"),module),key));
+    }
+    pub fn Property(module:string,key:string)->string{
+        return Json.AsString(Json.Get(Json.Get(Json.Get(self.context,"properties"),module),key));
+    }
     pub fn Local(en:string,zh:string)->string{if(self.Get("language")=="zh"){return zh;}return en;}
+
+    // Wang provides declaration names and stable command IDs. Metadata is
+    // consulted only for display and value binding, never for invocation.
+    pub fn Declare(owner:string,buttons:bool){
+        if(self.action!="register"){return;}
+        let t="type:"+owner;
+        let project=IsProject(owner);
+        if(project==Reflect.Has(t,"Editor.Inspector")){Panic(owner+" needs one editor form annotation");}
+        var tag="Editor.Inspector";if(project){tag="Editor.ProjectSettings";}
+        let scope=Scope(owner);
+        let en=Or(Annotation(t,tag,"1"),owner);
+        let zh=Or(Annotation(t,tag,"2"),en);
+        let fields=Reflect.Fields(t);
+        let names:List<string> = List.New();let ranks:List<int32> = List.New();
+        for i in 0..fields.Len(){
+            let name=fields[i as int32];
+            if(Has(Reflect.FieldAnnotations(t,name),"Editor.HideInInspector")){continue;}
+            let rank=Order(t,name);
+            names.Push(name);ranks.Push(rank);
+            var j=names.Len()-1;
+            while(j>0 && ranks.Get(j-1)>rank){
+                names.Swap(j,j-1);ranks.Swap(j,j-1);j-=1;
+            }
+        }
+        if(names.Len()==0 && !buttons){return;}
+        Io.Println(scope+"\tmodule\t"+ModuleId(owner)+"\t"+en+"\t"+zh);
+        for i in 0..names.Len(){EmitField(scope,t,names.Get(i as int32));}
+    }
+    pub fn Method(owner:string,name:string,id:string){
+        let match=self.Matches(id);
+        if(self.action!="register" && !match){return;}
+        let target="fn:"+owner+"."+name;
+        var tag="Editor.Button";
+        if(Reflect.Has(target,"Editor.Toolbar")){tag="Editor.Toolbar";}
+        else if(!Reflect.Has(target,tag)){Panic("Unknown editor method "+target);}
+        if(match){
+            if(tag=="Editor.Button" || ToolAction(target)=="Callback"){self.selected=owner;}
+            return;
+        }
+        let en=Title(target,tag,name);let zh=Or(Annotation(target,tag,"1"),en);
+        if(tag=="Editor.Toolbar"){EmitTool(target,id,en,zh);return;}
+        let scope=Scope(owner);
+        Io.Println(scope+"\tbutton\t"+id+"\t"+en+"\t"+zh);
+        var flags="";if(Reflect.Has(target,"Editor.ReadOnly")){flags="readOnly";}
+        Metadata(scope,"type:"+owner,id,target,flags);
+    }
+    pub fn Hooks(){if(self.action=="register"){Io.Println("hooks");}}
+    pub fn Active(owner:string)->bool{
+        if(self.action!="command" || (self.target!="be_evaluate" && self.selected!=owner)){return false;}
+        let scope=Scope(owner);let id=ModuleId(owner);
+        var source="options";
+        if(scope=="object"){
+            if(self.Get("id")==""){return false;}
+            source="properties";
+        }
+        // A stale or conflicted selection has no snapshot to bind. A class
+        // containing only toolbar methods legitimately has no form at all.
+        let values=Json.Get(Json.Get(self.context,source),id);
+        if(Json.Type(values)!="object"){
+            if(self.selected!=owner){return false;}
+            let t="type:"+owner;let fields=Reflect.Fields(t);
+            for i in 0..fields.Len(){
+                if(!Has(Reflect.FieldAnnotations(t,fields[i as int32]),"Editor.HideInInspector")){return false;}
+            }
+        }
+        self.bound=owner;self.scope=scope;self.module=id;self.values=values;
+        return true;
+    }
+    pub fn Read(owner:string,field:string)->string{
+        if(self.bound!=owner || !Json.Has(self.values,field)){Panic("Missing editor field "+owner+"."+field);}
+        return Json.AsString(Json.Get(self.values,field));
+    }
+    pub fn Matches(id:string)->bool{return self.action=="command" && self.target==id;}
+    pub fn Edited(owner:string,field:string)->bool{
+        return self.bound==owner && self.Matches("be_evaluate") && self.Get("changed")==self.scope+"."+self.module+"."+field;
+    }
+    pub fn Change(field:string,value:string){
+        Json.Put(self.delta,field,Json.FromString(value));self.dirty=true;
+    }
+    pub fn Finish(owner:string){
+        if(!self.dirty){return;}
+        AssertEq(self.bound,owner);
+        Io.Println("patch\t"+self.scope+"\t"+self.module+"\t"+Json.Stringify(self.delta));
+        self.delta=Json.Object();self.dirty=false;
+    }
+    pub fn Predicate(owner:string,name:string,value:bool){
+        if(self.bound==owner){
+            Io.Println("predicate\t"+self.scope+"\t"+self.module+"\t"+name+"\t"+ToString(value));
+        }
+    }
+    fn ShowInspector(){
+        if(self.action=="register" && !self.inspect){Io.Println("inspect");self.inspect=true;}
+    }
+    pub fn Trigger(name:string,id:string)->bool{
+        if(self.action=="command" && self.target!=id){return false;}
+        let target="fn:"+name;
+        if(self.action=="preview" && !Reflect.Has(target,"Editor.Preview")){return false;}
+        if(Reflect.Has(target,"Editor.Register")){return self.action=="register";}
+        if(Reflect.Has(target,"Editor.Inspect")){
+            self.ShowInspector();return self.action=="inspect";
+        }
+        if(Reflect.Has(target,"Editor.Preview")){
+            let suffix=Annotation(target,"Editor.Preview","0");
+            let rank=ToString(ParseI32(Or(Annotation(target,"Editor.Preview","priority"),"50")));
+            if(self.action=="register"){
+                let en=Or(Annotation(target,"Editor.Preview","1"),name);
+                let zh=Or(Annotation(target,"Editor.Preview","2"),en);
+                Io.Println("preview\t"+suffix+"\t"+rank+"\t"+en+"\t"+zh);
+            }
+            return self.action=="preview" && self.Get("suffix")==suffix && self.Get("priority")==rank;
+        }
+        var tag="Editor.Button";
+        if(Reflect.Has(target,"Editor.Toolbar")){tag="Editor.Toolbar";}
+        else if(!Reflect.Has(target,tag)){Panic("Unknown editor function "+target);}
+        if(self.action=="command"){
+            return tag=="Editor.Button" || ToolAction(target)=="Callback";
+        }
+        let en=Title(target,tag,name);let zh=Or(Annotation(target,tag,"1"),en);
+        if(tag=="Editor.Toolbar"){
+            if(self.action=="register"){EmitTool(target,id,en,zh);}
+        }else{
+            self.ShowInspector();
+            if(self.action=="inspect"){Io.Println("button\t"+id+"\t"+self.Local(en,zh));}
+        }
+        return false;
+    }
 }
+
+@Editor.Host
 pub fn Begin()->Request{
     let a=os.args();AssertEq(a.Len(),3);
     let kind=a.Get(0);
@@ -15,49 +277,27 @@ pub fn Begin()->Request{
     else if(kind=="preview"){Io.Println("BEDRAW1");}
     else if(kind=="command"){Io.Println("BEACTION1");}
     else{Panic("Unknown editor request");}
-    return new Request{action:kind,target:a.Get(1),context:Json.Parse(a.Get(2))};
+    var context=Json.Object();
+    if(a.Get(2)!=""){context=Json.Parse(a.Get(2));}
+    return new Request{action:kind,target:a.Get(1),context:context,inspect:false,selected:"",
+        delta:Json.Object(),dirty:false,bound:"",scope:"",module:"",values:Json.Object()};
 }
-fn Text(s:string)->string{return s.Replace("\n"," ").Replace("\r"," ").Replace("\t"," ");}
 
-// Registration. Tool actions can also be built-ins, dropdowns or group items.
-pub fn Tool(id:string,tint:string,action:string,en:string,zh:string,zone:string){
-    Io.Println("tool\t"+id+"\t"+tint+"\t"+action+"\t"+Text(en)+"\t"+Text(zh)+"\t"+zone);
-}
-pub fn Button(id:string,en:string,zh:string,zone:string){Tool(id,"blue","Callback",en,zh,zone);}
-pub fn Preview(suffix:string,priority:int32,en:string,zh:string){
-    Io.Println("preview\t"+suffix+"\t"+ToString(priority)+"\t"+Text(en)+"\t"+Text(zh));
-}
-pub fn Inspector(){Io.Println("inspect");}
+// Dynamic @Editor.Register additions and callback output.
 pub fn Rule(key:string,when:string,mode:string,en:string,zh:string,hint:string,note:string){
-    Io.Println("rule\t"+key+"\t"+when+"\t"+mode+"\t"+Text(en)+"\t"+Text(zh)+"\t"+Text(hint)+"\t"+Text(note));
+    Io.Println("rule\t"+Column(key)+"\t"+Column(when)+"\t"+Column(mode)+"\t"+Text(en)+"\t"+Text(zh)+"\t"+Text(hint)+"\t"+Text(note));
 }
-pub fn Module(id:string,en:string,zh:string){Io.Println("setting\tmodule\t"+id+"\t"+Text(en)+"\t"+Text(zh));}
-pub fn Toggle(id:string,en:string,zh:string,initial:bool){
-    var value="false";if(initial){value="true";}
-    Io.Println("setting\tbool\t"+id+"\t"+Text(en)+"\t"+Text(zh)+"\t"+value);
-}
-pub fn Integer(id:string,en:string,zh:string,initial:int64,low:int64,high:int64){
-    Io.Println("setting\tint\t"+id+"\t"+Text(en)+"\t"+Text(zh)+"\t"+ToString(initial)+"\t"+ToString(low)+"\t"+ToString(high));
-}
-pub fn Input(id:string,en:string,zh:string,initial:string){
-    Io.Println("setting\ttext\t"+id+"\t"+Text(en)+"\t"+Text(zh)+"\t"+Text(initial));
-}
-pub fn Choice(id:string,en:string,zh:string,initial:string,items:string){
-    Io.Println("setting\tchoice\t"+id+"\t"+Text(en)+"\t"+Text(zh)+"\t"+Text(initial)+"\t"+Text(items));
-}
-// inspect
 pub fn Field(label:string,value:string){Io.Println("value\t"+Text(label)+"\t"+Text(value));}
-pub fn InspectorButton(id:string,label:string){Io.Println("button\t"+id+"\t"+Text(label));}
-// command
 pub fn Status(message:string){Io.Println("status\t"+Text(message));}
-pub fn TimeScale(value:string){Io.Println("rate\t"+value);}
+pub fn TimeScale(value:string){Io.Println("rate\t"+Column(value));}
 pub fn Refresh(){Io.Println("refresh");}
-// preview. Units are thousandths of the drawable area.
+
+// Drawing coordinates are thousandths of the available preview area.
 fn Pair(a:int64,b:int64)->string{return ToString(a)+"\t"+ToString(b)+"\t";}
-pub fn Box(x:int64,y:int64,w:int64,h:int64,rgb:string){Io.Println("box\t"+Pair(x,y)+Pair(w,h)+rgb);}
-pub fn Line(x:int64,y:int64,u:int64,v:int64,rgb:string){Io.Println("line\t"+Pair(x,y)+Pair(u,v)+rgb);}
+pub fn Box(x:int64,y:int64,w:int64,h:int64,rgb:string){Io.Println("box\t"+Pair(x,y)+Pair(w,h)+Column(rgb));}
+pub fn Line(x:int64,y:int64,u:int64,v:int64,rgb:string){Io.Println("line\t"+Pair(x,y)+Pair(u,v)+Column(rgb));}
 pub fn Triangle(x:int64,y:int64,u:int64,v:int64,a:int64,b:int64,rgb:string){
-    Io.Println("tri\t"+Pair(x,y)+Pair(u,v)+Pair(a,b)+rgb);
+    Io.Println("tri\t"+Pair(x,y)+Pair(u,v)+Pair(a,b)+Column(rgb));
 }
-pub fn Circle(x:int64,y:int64,r:int64,rgb:string){Io.Println("circle\t"+Pair(x,y)+ToString(r)+"\t"+rgb);}
-pub fn Label(x:int64,y:int64,w:int64,rgb:string,text:string){Io.Println("label\t"+Pair(x,y)+ToString(w)+"\t"+rgb+"\t"+Text(text));}
+pub fn Circle(x:int64,y:int64,r:int64,rgb:string){Io.Println("circle\t"+Pair(x,y)+ToString(r)+"\t"+Column(rgb));}
+pub fn Label(x:int64,y:int64,w:int64,rgb:string,text:string){Io.Println("label\t"+Pair(x,y)+ToString(w)+"\t"+Column(rgb)+"\t"+Text(text));}

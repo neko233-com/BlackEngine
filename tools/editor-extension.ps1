@@ -33,7 +33,6 @@ function Get-BeExtensionRemaining {
 }
 
 $child=$null
-$bridge=''
 try {
     . "$PSScriptRoot/wang.ps1"
     $compiler=Get-Wang
@@ -61,9 +60,6 @@ try {
         Assert-BeExtensionFile "$root/$($msg.path)"
     } else {throw 'Unknown extension action'}
 
-    . "$PSScriptRoot/editor-bridge.ps1"
-    $bridge=New-BeEditorBridge $compiler $root $entry
-    if ($bridge) {$entry="Editor/$([IO.Path]::GetFileName($bridge))"}
     $info=[Diagnostics.ProcessStartInfo]::new($compiler)
     $info.WorkingDirectory=$root
     $info.CreateNoWindow=$true
@@ -72,7 +68,7 @@ try {
     $info.RedirectStandardInput=$true
     $info.RedirectStandardOutput=$true
     $info.RedirectStandardError=$true
-    foreach ($arg in 'run',$entry,'--',$msg.action,$msg.path,$msg.payload) { $info.ArgumentList.Add($arg) }
+    foreach ($arg in 'run','--editor-entry',$entry,'--',$msg.action,$msg.path,$msg.payload) { $info.ArgumentList.Add($arg) }
     $child=[Diagnostics.Process]::Start($info)
     $child.StandardInput.Close()
     $stdout=New-BeExtensionRead $child.StandardOutput.BaseStream 262144
@@ -93,7 +89,6 @@ try {
     if ($child.ExitCode -ne 0) {
         $detail=$stderr.text.Trim()
         if (!$detail) {$detail=$stdout.text.Trim()}
-        if ($bridge){$detail=$detail.Replace([IO.Path]::GetFileName($bridge),'Extensions.wang')}
         if ($detail.Length -gt 4096) {$detail=$detail.Substring(0,4096)}
         throw "Wang extension failed ($($child.ExitCode)) $detail"
     }
@@ -111,5 +106,4 @@ try {
             }
         } finally { $child.Dispose() }
     }
-    if ($bridge -and [IO.File]::Exists($bridge)){[IO.File]::Delete($bridge)}
 }

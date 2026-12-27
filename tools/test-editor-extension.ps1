@@ -42,10 +42,21 @@ try {
     [IO.File]::WriteAllText("$project/assets/温度 样例.raw",'sample')
     Copy-Item -LiteralPath "$PSScriptRoot/../editor/examples/Editor/wang.toml" -Destination "$project/Editor/wang.toml"
     [IO.File]::WriteAllText("$project/Editor/Nested.wang",'pub fn Value()->string{return "v1";}')
+    [IO.File]::WriteAllText($entry,'fn main(){Io.Println("unexpected");}')
+    Invoke-BeExtensionFixture register -Failure 'E_EDITOR_ENTRY'
+    [IO.File]::WriteAllText("$project/Editor/ProbeHost.wang",@'
+pub class Request {
+    pub fn Trigger(name:string,id:string)->bool{return name=="Reply";}
+}
+@Editor.Host
+pub fn Start()->Request{return new Request{};}
+'@)
     [IO.File]::WriteAllText($entry,@'
 import os;
+import "ProbeHost.wang" as host;
 import "Nested.wang" as nested;
-fn main(){
+@Editor.Register
+fn Reply(){
     let args=os.args();AssertEq(args.Len(),3);
     let action=args.Get(0);let path=args.Get(1);let payload=args.Get(2);
     if(action=="preview"){AssertEq(Json.AsString(Json.Get(Sys.FsReadText(path),"value")),"sample");}
@@ -85,8 +96,10 @@ fn main(){
         [IO.File]::WriteAllText("$project/Editor/Controls/Nested.wang",'pub fn Value()->string{return "v1";}')
         [IO.File]::WriteAllText($entry,@'
 import os;
+import "ProbeHost.wang" as host;
 import "Controls/Nested.wang" as nested;
-fn main(){
+@Editor.Register
+fn Reply(){
     let a=os.args();let id=a.Get(1);
     if(a.Get(0)=="register"){Io.Println("BEEXT1");return;}
     if(id=="changing" || id=="stopped"){

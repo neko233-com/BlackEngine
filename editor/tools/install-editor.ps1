@@ -123,7 +123,7 @@ $requiredMeshPng=@(
     'Sources/BlackEngine/packages/asset-library/src/Gzip.wang'
 )
 $toolbarRoot='Sources/BlackEngine-Editor/examples/Editor'
-$toolbarFiles=@("$toolbarRoot/wang.toml","$toolbarRoot/ToolbarApi.wang","$toolbarRoot/Toolbar.wang","$toolbarRoot/Commands/Report.wang")
+$toolbarFiles=@("$toolbarRoot/wang.toml","$toolbarRoot/EditorApi.wang","$toolbarRoot/Extensions.wang","$toolbarRoot/Commands/Report.wang")
 foreach ($asset in ($requiredFonts + $requiredEmitter + $requiredSpine + $requiredMotion + $requiredInspectors + $requiredMmdMotion + $requiredMeshPng + $toolbarFiles)) {No-Link (Join-Path $dest $asset)}
 $report=[ordered]@{product=$product;version=$version;exe=$exe;shortcut=$link;arguments=$expected;verified=$false}
 if ($DryRun) {$report | ConvertTo-Json;return}
@@ -203,12 +203,10 @@ if ($meshPngCount -or $usesMeshPng) {
         throw 'Incomplete mesh texture inspector sources'
     }
 }
-# Earlier 0.1.0 releases did not ship this example. Never accept a partial copy.
+# The installed project example must include the SDK and its imported module.
 $exampleCount=@($toolbarFiles | Where-Object { $known.ContainsKey($_) }).Count
-if ($exampleCount) {
-    if ($exampleCount -ne $toolbarFiles.Count) {throw 'Incomplete toolbar example in release manifest'}
-    $report.toolbarExample=Join-Path $dest $toolbarRoot
-}
+if ($exampleCount -ne $toolbarFiles.Count) {throw 'Incomplete extension example in release manifest'}
+$report.toolbarExample=Join-Path $dest $toolbarRoot
 $digests.Add("$(Hash "$dest/release.json")  release.json")
 if ((Get-Content -LiteralPath "$dest/SHA256SUMS.txt" -Raw).Trim() -cne ($digests -join [Environment]::NewLine)) {throw 'Installed digest index mismatch'}
 & "$PSScriptRoot/native-editor.ps1" -Verify $exe

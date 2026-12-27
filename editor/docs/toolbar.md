@@ -1,120 +1,147 @@
 # 项目工具栏
 
-编辑器只提供布局、菜单及一次性授权。按钮和业务逻辑属于各自的项目；没有 `Editor/toolbar.beui` 时不显示任何项目按钮，也不预留按钮位。删除清单即可撤下该项目的所有按钮。修改的是项目副本，不是编辑器源码。
+在项目的 `Editor/Extensions.wang` 里给函数加 `@Editor.Toolbar`，保存后就能更新按钮和下拉菜单。Wang 编译器生成入口，编辑器负责布局与菜单搜索。项目可使用编辑器内置操作，也可直接绑定 Wang 函数。
 
 ## 使用
 
-将 [范例目录](../examples/Editor) 复制到**可信工程**根目录，保留它的独立 `wang.toml`。本版 Windows MSI 也附带相同的四份源码，在安装目录的 `Sources/BlackEngine-Editor/examples/Editor/`，不会自动复制进项目。已有 Editor 目录时手动合并，不要覆盖业务工具；旧版 [ToolbarApi.wang](../examples/Editor/ToolbarApi.wang) 需要合并 `Place`、`Dropdown`、`Item`。引擎侧也需要支持 [分组注册](../../BlackEngine/docs/projects.md) 的版本。
-
-下例是项目里的 `Editor/Toolbar.wang`，给播放键左侧添加一个审查菜单，右侧放独立的设备按钮。没有 Editor 脚本时不需要占位代码。
+1. 在顶部 **Wang 扩展** 中点击 **创建注解扩展示例**。若已存在 [Editor/Extensions.wang](../examples/hot-extensions/Extensions.wang)，可在停用扩展后选择 **安装或更新 SDK**，获取 [EditorApi.wang](../examples/hot-extensions/EditorApi.wang)。
+2. 在 **code** 中编辑 `Editor/Extensions.wang`。下面的示例可以单独保存为入口文件。合并进现有入口时，只保留一条 SDK 导入。
+3. 审查工程源码和依赖，选择 **信任并启用热重载**。打开工程不会执行项目代码。启用后，保存代码、切换选择和点击按钮都可能在本机执行项目代码。授权只在本次打开期间有效。
 
 ```wang
-import "ToolbarApi.wang" as ui;
+import "EditorApi.wang" as ui;
 
-fn main(){
-    ui.Dropdown("review","green","Review","画面审查","left");
-    ui.Item("review","locate","blue","Find","Find object","查找对象");
-    ui.Item("review","scene","green","Scene","Scene view","场景视图");
-    ui.Item("review","report","gold","Run","Shot checklist","镜头检查清单");
-    ui.Place("mobile","blue","Devices","Devices","设备","right");
+@Editor.Toolbar("Review","画面审查",id="review",zone="left",tint="green",action="Dropdown")
+fn Review(){}
+
+@Editor.Toolbar("Find object","查找对象",id="find",zone="group:review",action="Find")
+fn FindObject(){}
+
+@Editor.Toolbar("Shot checklist","镜头检查",id="report",zone="group:review",tint="gold")
+fn CheckShot(r:ui.Request){
+    ui.Status(r.Local("Check framing and contrast","检查构图与画面对比度"));
 }
 ```
 
-1. 在 **Tools → Register toolbar** 明确授权运行 `Editor/Toolbar.wang`。注册成功才用同目录临时文件替换清单。编辑源代码后需要重新注册。直接更新清单时，编辑器在轮询时重新读取，不执行项目代码。
-2. `left`、`right` 分别放在播放控件组两侧；`top` 放在顶端菜单行；`menu` 只列入工具及全局命令菜单；`hidden` 两处均隐藏。每区按声明顺序放置。空间不足时到 **Tools** 找到完整命令；图片导入始终可从 **Window → Sprite import / 9-slice** 打开。
-3. `Run` 只对应 `Editor/Commands/<id>.wang`，上例对应 `Editor/Commands/Report.wang`。点按钮或菜单项后先核对路径，再选择 **Trust and run once**。执行一次需确认一次。挂起时如果清单改变，需重选。命令输出进入控制台。注册和命令都执行实际 Wang 代码，**不是沙箱**；请先审核工程与依赖。播放中、已有任务或未保存时须先停止或保存。
+点击播放栏左侧的 **画面审查**。选择 **查找对象** 打开内置搜索，选择 **镜头检查** 显示 Wang 回调返回的提示。修改提示并保存，再次点击即可检查热重载。
+
+完整的[工具栏示例](../examples/Editor/Extensions.wang)还包含场景和游戏视图按钮。复制 [Editor 目录](../examples/Editor)时保留 `Commands/Report.wang`，再点击 **安装或更新 SDK**。Windows MSI 的 `Sources/BlackEngine-Editor/examples/Editor/` 已含 SDK。
 
 ## 热重载按钮
 
-在[项目扩展](desktop-review.md#项目-wang-扩展与热重载)的 `register` 回调中调用 `ui.Button("slow","Slow","慢放","play-after")`。用户点击时，入口收到 `command` 和 `r.target=="slow"`。在回调里用 `ui.TimeScale("0.5")` 即可让本地播放和预览减速。项目按钮也可以放在 `play-before`、`inspector`、`scene`、`game` 等位置。
+- 省略 `action` 时，点击按钮执行所标注的函数。它可以无参，也可以接收一个 `ui.Request`。用 `r.Local(en,zh)` 选择文案，`r.Option(module,key)` 读取项目设置，`ui.Status(text)` 显示结果。
+- 指定内置 `action` 时，编辑器直接处理点击，函数体保持为空。下拉菜单用 `action="Dropdown"`，子项用 `zone="group:父项ID"`。先写父项，至少一个子项，不支持嵌套。
+- `zone` 默认为 `play-after`，`tint` 默认为 `blue`。需要在分组、快捷方式或主题里引用按钮时，建议显式指定稳定的 `id`。静态清单与热重载按钮共用 ID 和总行数限制。
+- 保存入口或导入的模块后查看 **Wang 扩展** 中的版本号。若出现编译错误，在 **code** 中定位并保存修正。停用扩展会移除当前会话的脚本按钮，独立静态清单继续生效。
 
-动态下拉组用 `ui.Tool("pace","blue","Dropdown","Pace","倍速","play-after")` 注册，子项用 `ui.Button("slow","Slow","慢放","group:pace")`。按钮 ID 需匹配 `[a-z][a-z0-9_]{0,31}`。脚本声明中的 `Callback` 只在已信任会话生效，静态 BEUI1 文件不接受这一动作。
+| `zone` | 位置 |
+|---|---|
+| `top` | 顶部菜单行 |
+| `left`、`right` | 播放控件组两侧 |
+| `play-before`、`play-after` | 紧邻播放键左侧和倍速控件右侧 |
+| `scene`、`game` | 场景、游戏视图标题栏 |
+| `inspector` | 对象检查器底部 |
+| `menu` | 仅在工具菜单和全局搜索显示 |
+| `hidden` | 隐藏按钮及菜单项 |
 
 ## 播放键与时间缩放
 
-播放、暂停、单帧右侧的滑条控制本次本地播放与模型预览。拖到中点是 1 倍，最左端停在当前帧，最右端是 2 倍。点击数值可输入 `0.35` 等倍率，回车确认，Esc 取消。滚轮每格调 0.05，右键或回转箭头恢复 1 倍。窄窗口优先保留数值框。
+拖动播放键旁的倍速滑条，在 0 到 2 倍之间调整本次本地播放与模型预览。中点为 1 倍。点击数值可输入 `0.35` 等倍率，回车确认，Esc 取消。滚轮每格调 0.05，右键或回转箭头恢复 1 倍。窄窗口优先保留数值框。
 
-`play-before` 紧邻播放键左侧，`play-after` 从倍速控件右侧开始。两区都支持按钮、下拉组与工具菜单溢出。预设使用 `TimeScale:0` 至 `TimeScale:2`，最多两位小数，去掉末尾多余的零。可直接参考 [BEUI1 示例](../examples/inspector-preview/toolbar.beui)，或用项目里的 ToolbarApi 注册。
+可以把以下代码追加到上面的入口。内置 `TimeScale` 接受 0 到 2，最多两位小数，去掉末尾多余的零。需要按项目设置计算倍率时，在自定义回调中调用 `ui.TimeScale(value)`。
 
 ```wang
-ui.Place("quickcode","blue","window:Code","Scripts","脚本","play-before");
-ui.Dropdown("pace","blue","Speed","倍速","play-after");
-ui.Item("pace","slow","neutral","TimeScale:0.25","Quarter speed","四分之一速");
-ui.Item("pace","reset","green","TimeScale:1","Real time","原速");
-ui.Item("pace","fast","gold","TimeScale:2","Double speed","两倍速");
+@Editor.Toolbar("Speed","倍速",id="pace",zone="play-after",action="Dropdown")
+fn Speed(){}
+
+@Editor.Toolbar("Quarter speed","四分之一速",id="quarter",zone="group:pace",action="TimeScale:0.25")
+fn Quarter(){}
+
+@Editor.Toolbar("Real time","原速",id="normal",zone="group:pace",action="TimeScale:1")
+fn RealTime(){}
 ```
 
 嵌入式播放由 Windows 玩家接收，独立双开时同时更新两席。联机模式沿用房间的同步时钟。暂停与单步仍可独立操作。倍率只缩放累积时间，固定模拟步长、工程设置中的模拟速度与录制时钟保持原值。macOS 可用检查器模型和动画预览验证倍率。
 
 ## Scene / Game 视图扩展 · View tools
 
-用 `scene` 把工程按钮或菜单放在场景标题栏，用 `game` 放在游戏标题栏。**位置和动作不同**：小写 `game` 指按钮放在哪里，大写 `Game` 指切换到游戏视图。视图未显示或标题栏放不下完整按钮时，去 **工具 / Tools** 或全局搜索找同一条命令。没有声明就不留空位。
-
-仓库中的[视图范例](../examples/Editor/ToolbarViews.wang)是默认范例的可选替代入口，不随 MSI 自动启用。新工程先复制上面的 Editor 范例，保留 `ToolbarApi.wang` 和 `Commands/Report.wang`，将视图范例内容用作 `Editor/Toolbar.wang`。已有工具请合并声明，不要覆盖。注册后，场景里的「布景」可以定位对象、打开资源；游戏里的「设备」打开设备选择，「验收」包含镜头检查和控制台。
+`zone="game"` 把按钮放在游戏视图标题栏。`action="Game"` 才会切换到游戏视图。视图被隐藏或按钮放不下时，可以在 **工具** 或全局搜索中找到命令。
 
 ```wang
-ui.Dropdown("author","green","Author","布景","scene");
-ui.Item("author","locate","blue","Find","Find object","定位对象");
-ui.Place("devices","blue","Devices","Devices","设备","game");
-ui.Dropdown("checks","gold","Review","验收","game");
-ui.Item("checks","report","gold","Run","Shot checklist","镜头检查清单");
+@Editor.Toolbar("Find object","定位对象",id="locate",zone="scene",action="Find")
+fn Locate(){}
+
+@Editor.Toolbar("Devices","设备",id="devices",zone="game",action="Devices")
+fn Devices(){}
 ```
 
-**English.** Use lowercase `scene` or `game` as the last argument to `Place` or `Dropdown`. Copy the starter into a trusted project and merge the [view example](../examples/Editor/ToolbarViews.wang) into `Editor/Toolbar.wang`. Use **Tools → Register toolbar** after reviewing the source. A hidden or narrow view still exposes its actions through **Tools** and global search. Opening the project reads only the manifest; each **Run** requires separate confirmation of `Editor/Commands/<id>.wang`. This is not a sandbox or a per-frame script hook.
-
-编辑器与引擎的注册脚本必须同时支持这两个位置。降级前请改用 `top`、`left`、`right` 并重新注册。
+**English.** Add `@Editor.Toolbar` to functions in `Editor/Extensions.wang` and import `EditorApi.wang`. Choose `zone="scene"` or `zone="game"` for a view header. Review the [sample](../examples/Editor/Extensions.wang), then choose **Extensions → Trust and enable**. Save to reload. Commands also appear under **Tools** and in global search.
 
 ## Inspector 操作区
 
-项目代码还可把按钮、分组放在对象检查器底部。示例在 `Editor/Toolbar.wang` 的 `main` 里注册，配合 [字段分组、条件和只读规则](inspector-rules.md)：
+用 `zone="inspector"` 放置全局操作。单选对象、清空筛选并退出字段编辑后，检查器底部会在空间允许时显示按钮。
 
 ```wang
-ui.Place("audit","green","Run","Validate","校验","inspector");
-ui.Dropdown("links","blue","Locate","定位","inspector");
-ui.Item("links","assets","neutral","Project","Project assets","项目资源");
+@Editor.Toolbar("Project assets","项目资源",id="assets",zone="inspector",action="Project")
+fn ShowAssets(){}
 ```
 
-在 Tools 注册后，单选对象且没有过滤、未编辑字段、有可用空间时显示。超出宽度的项仍在 Tools 与全局搜索中。Validate 需要另备 `Editor/Commands/Audit.wang`，执行需逐次确认；这是项目命令，不自动传入所选对象，也不会在绘制时执行。没有注册则检查器不显示项目按钮。
+需要访问当前对象的扩展字段时，在 `@Editor.Inspector` 类中直接给方法添加 `@Editor.Button`。参见[增益重置、条件方法和字段变化回调](../examples/hot-extensions/Extensions.wang)与[检查器规则](inspector-rules.md)。
+
+如果要为内置属性指定提示，可在 `@Editor.Register` 函数中声明规则。以下代码保留缩放编辑功能，并添加双语提示。
+
+```wang
+@Editor.Register
+fn ScaleHint(){
+    ui.Rule("scale","always","edit","Scale","缩放","Relative size","相对尺寸");
+}
+```
 
 ## 操作
 
-- 单击父项展开，再点一次、点外部或按 Esc 收起。菜单跟随父项位置，窗口太窄时从 Tools 或全局搜索用「组名 / 命令名」查找。
-- 组内直接输入中英文名称或命令 ID，界面语言不限制搜索语言。右上角为匹配数 / 组内总数。使用滚轮、↑↓、Page Up/Down、Home/End，按 Enter 或单击选择。只绘制可见行，最多 12 行。移动鼠标才会更新悬停选项，键盘操作后静止的指针不会抢回选择。
-- `▶` 表示要运行项目代码。选择后只显示待确认入口。菜单打开或等待确认时，变更、删除或损坏清单会撤销旧选择。只改源码不会更新清单，也不会替你检查命令文件内容是否改变；执行前要重新审核。
-- `Scene` 只切到 Scene 视图，`Find` 只打开对象查找；给它们换名字并不能加载其他场景。这不是 C# asmdef 或任意控件嵌入接口。
+- 单击父项展开，再点一次、点外部或按 Esc 收起。使用 Ctrl+Shift+K 打开全局搜索，输入组名或命令名。
+- 组内可以输入中文、英文或命令 ID。使用滚轮、↑↓、Page Up/Down、Home/End 浏览，按 Enter 或单击选择。菜单最多绘制 12 行，移动鼠标后才更新悬停项。
+- `Scene` 切换到场景视图，`Find` 打开对象查找。按钮标题只改变显示文案。
 
 ## 数据约定
 
-`BEUI1` 首行，UTF-8 无 BOM，LF 分行，1–128 项，总大小不超过 65536 字节。旧版五列及 `ui.Button(id,tint,action,en,zh)` 等效于 `top`。第六列可选且区分大小写；列之间使用单个制表符。
+只需固定按钮时，可以直接保存 [Editor/toolbar.beui](../examples/inspector-preview/toolbar.beui)。编辑器读取静态配置并监听修改。删除该文件即可撤下静态按钮。注解扩展不会生成或改写它。
+
+首行写 `BEUI1`。使用 UTF-8 无 BOM、LF 换行，列之间用一个制表符。静态数据与脚本工具合计最多 128 项、65536 字节。分组也占一项。省略第六列时，普通按钮放到 `top`。
 
 | 列 | 允许值 |
 |---|---|
 | id | 唯一，匹配 `[a-z][a-z0-9_]{0,31}` |
 | tint | `green`、`blue`、`gold`、`neutral` |
-| action | `Scene`、`Find`、`Game`、`Devices`、`Project`、`Console`、`Identity`、`window:Code`、`ProjectSettings`、`Performance`、`TimeScale:<倍率>`、`node` 紧跟 1–9 位十进制数字、`Run` 或父项专用 `Dropdown`；不接收 Shell 字符串及任意路径 |
+| action | `Scene`、`Find`、`Game`、`Devices`、`Project`、`Console`、`Identity`、`window:Code`、`ProjectSettings`、`Performance`、`TimeScale:<倍率>`、`node` 后接 1–9 位十进制数字、`Run` 或父项专用 `Dropdown` |
 | en / zh | 非空，分别最多 40 字符，不含控制字符 |
-| zone | `top`、`left`、`right`、`play-before`、`play-after`、`scene`、`game`、`inspector`、`menu`、`hidden` 或子项专用 `group:<父项 id>` |
+| zone | 上表中的位置，子项使用 `group:<父项 id>` |
 
-父项必须显式指定 `top`、`left`、`right`、`play-before`、`play-after`、`scene`、`game` 或 `inspector`，先声明父项再声明子项，可以交错声明。父子项共享 128 行和全局唯一 ID 限制。拒绝空组、前向引用、嵌套或重复 ID。旧版本不识别分组，回退前改成普通按钮并重新注册。
+父项须指定可见区域，子项必须在同一来源内跟随已声明的父项。空组、嵌套、重复 ID 和非法动作会导致解析失败。损坏清单会禁用项目按钮并撤销旧选择，系统菜单仍可用。
 
-非法注册不会覆盖现有清单。损坏的清单保留旧布局但禁用项目按钮，系统菜单仍可用。隐藏只是 UI 选择，不是文件访问控制。
+静态 `Run` 只运行 `Editor/Commands/<id>.wang`，每次选择都需审查源码并确认 **信任并执行一次**。例如，`id` 为 `report` 时使用 `Editor/Commands/report.wang`，在区分大小写的文件系统上请按 ID 命名。命令输出进入控制台，等待确认期间修改清单会取消请求。静态文件不能声明 `Callback`，注解按钮不能使用 `Run`。项目代码在本机执行，隐藏按钮不构成访问控制。
 
 ## 验证
 
-```powershell
-../wang/target/release/wang.exe test tests/Toolbar.test.wang -j 1
-../wang/target/release/wang.exe test tests/Toolbar.test.wang --native -j 1
-pwsh -NoProfile -File tests/view_tools.ps1
+在 `editor/` 目录使用 PowerShell 7.7 或更新版本。无窗口测试先运行工具栏单元测试，再用原生加载器验证静态双语菜单、许可检查和损坏清单失效。
 
-# 以下验证会打开窗口，仅在允许前台测试时运行。
+```powershell
+. ./tools/resolve-compiler.ps1
+$wang = Resolve-EditorCompiler
+Invoke-BeProcess $wang @('test','tests/Toolbar.test.wang','-j','1')
+Invoke-BeProcess $wang @('test','tests/Toolbar.test.wang','--native','-j','1')
+pwsh -NoProfile -File tests/view_tools.ps1
+```
+
+以下 Windows 验证会打开窗口，请串行运行。`toolbar_groups.ps1` 用 128 项清单验证悬停、过滤、键盘、热刷新和一次性授权。`verify-review.ps1` 还会启动并停止本机 HTTP 和 WebSocket 测试服务。
+
+```powershell
 pwsh -NoProfile -File tests/toolbar.ps1
 pwsh -NoProfile -File tests/toolbar_groups.ps1
 pwsh -NoProfile -File verify-review.ps1
 ```
 
-`view_tools.ps1` 不创建窗口，在临时项目注册范例，再用原生加载器验证双语菜单、许可检查和损坏清单失效，不能代替标题栏像素与点击验证。串行运行窗口测试。`toolbar.ps1` 覆盖旧版按钮及失败保留，`toolbar_groups.ps1` 在隔离的 128 行项目中用 HWND 消息检查 124 个子命令、悬停、过滤、键盘、热刷新和授权，截图与日志位于 `build/toolbar-groups-*/`。`verify-review.ps1` 运行可复制的示例，还会启动并停止本机 HTTP/WS 测试服务。测试均不替换安装。
-
-验证发行文件时，从 Editor 源码目录执行以下命令。最后一步用 WiX 5 解包，在临时工程中核对原生 EXE、私有字体、示例和三次启动的实际画面，不调用安装程序。它验证的是本地构建，不能替代开始菜单、升级和卸载检查。
+验证 Windows 发行文件时，使用 WiX 5 解包并核对原生程序、私有字体、注解示例和回调。`toolbar_package.ps1` 不执行安装，加 `-AllowForeground` 可检查授权前的窗口画面。
 
 ```powershell
 pwsh -NoProfile -File build.ps1

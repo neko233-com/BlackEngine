@@ -19,7 +19,7 @@ function Reject([scriptblock]$Call,[string]$Pattern) {
 }
 function Check-Bytes([string]$File) {
     $raw=[Text.Encoding]::Latin1.GetString([IO.File]::ReadAllBytes($File))
-    foreach ($forbidden in $marker,'EditorProbeClass','EditorProbeCommand','@Editor.','@EditorOnly') {
+    foreach ($forbidden in $marker,'EditorProbeClass','EditorProbeCommand','@Editor.') {
         if ($raw.Contains($forbidden)) {throw "Found $forbidden in $File"}
     }
 }
@@ -44,7 +44,7 @@ pub class Session {
     @Editor.Label("PrivateEditorProbe893")
 '@)
     if ($annotated -ceq $original){throw 'Expected a Session class in the disposable template'}
-    $annotated+="`n@EditorOnly`npub class EditorProbeClass { value:int32; }`n"
+    $annotated+="`n@Editor.Only`npub class EditorProbeClass { value:int32; }`n"
     [IO.File]::WriteAllText($entry,$annotated)
     $hash=(Get-FileHash -LiteralPath $entry).Hash
     foreach ($dir in 'Editor','src/Mixed/eDiToR','assets/Editor') {

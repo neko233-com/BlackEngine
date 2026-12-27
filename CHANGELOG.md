@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Use Wang's checked `@Editor.Host` entry for project extensions. Merge the SDK and starters, remove generated Wang source and manual registration, and dispatch preview callbacks by suffix and priority. This change requires a Wang build with `--editor-entry`. Migrate editor-only declarations to `@Editor.Only`.
+- Switch the workspace, project settings, code and extension sheets to near-black surfaces. Fit more hierarchy, file, property and setting rows while keeping native text and matching hit areas.
 - Added the Simple Cloud Server client and `be cloud verify` for versioned KV and room synchronization over JSON, ByteMsg233, or Protobuf v3.
 - Added a separate Live Preview Manager window for stopped Editor sessions. Pause Spine, FBX, particles, combat effects, and Canvas independently while retaining manual timeline control.
 - Added static post-processing presets with revision-checked saving on macOS and Windows. The stopped material and model preview also accepts timed monochrome, black, and white flash components.

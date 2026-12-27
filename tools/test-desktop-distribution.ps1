@@ -15,7 +15,7 @@ function Assert-WangNotice($Plan) {
 }
 foreach ($target in 'windows-x64','macos-arm64','linux-x64') {
     $plan=& $tool -Target $target | ConvertFrom-Json
-    $extensionTemplates=@('Methods','Extensions','EditorApi','EditorAttributes') | ForEach-Object {"editor/examples/hot-extensions/$_.wang"}
+    $extensionTemplates=@('Extensions','EditorApi') | ForEach-Object {"editor/examples/hot-extensions/$_.wang"}
     foreach ($template in $extensionTemplates) {
         if ($template -cnotin $plan.files) {throw "Missing trusted extension template $template"}
     }

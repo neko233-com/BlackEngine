@@ -398,85 +398,69 @@ In single Game view, use the row under the tab for aspect, scale and play focus.
 
 ## 项目 Wang 扩展与热重载
 
-1. 用 `pwsh -NoProfile -File ./tools/be.ps1 editor <工程目录>` 启动编辑器。点顶部 **Wang 扩展**，也可在工具菜单找到「Wang 项目扩展与热重载」。
-2. 选择 **信任并创建注解示例** 使用[自动方法入口](../examples/hot-extensions/Methods.wang)，或选择 **创建完整回调示例** 查看手动分发。两者均在项目 `Editor/` 下创建 [Extensions.wang](../examples/hot-extensions/Extensions.wang)、[EditorApi.wang](../examples/hot-extensions/EditorApi.wang) 和 [EditorAttributes.wang](../examples/hot-extensions/EditorAttributes.wang)。创建不会运行代码，也不会覆盖已有文件。已有工程可在停用状态下点 **信任并补齐 SDK** 添加缺少的文件。
-3. 点击 **在 code 中编辑**，审查入口和导入文件。回到扩展窗口，选择 **信任并启用热重载**。授权只针对本次打开的工程。授权后，脚本以本机用户权限运行，能读写文件，保存和选择都可触发执行。只启用自己信任的代码。
-4. 在内置 code 或外部 IDE 保存，编辑器自动监视 `Editor/` 中的 Wang 文件，入口可以导入子目录里的模块。修复错误后保存即可重试。需要立即刷新时点 **重新加载**。**停用扩展** 会撤下本次注册、恢复静态声明并保留设置值，已派发的任务允许结束，返回内容会丢弃。
+1. 在工具菜单或主窗口顶部打开 **Wang 扩展**，点 **创建注解扩展示例**。新建的 [Extensions.wang](../examples/hot-extensions/Extensions.wang) 和 [EditorApi.wang](../examples/hot-extensions/EditorApi.wang) 都在项目的 `Editor/` 目录。创建或打开工程不会执行脚本。
+2. 点 **在 code 中编辑**，审查入口和导入模块。只对可信工程选择 **信任并启用热重载**。授权只在当前会话生效。保存源码、切换选中对象和点击按钮都可能以本机用户权限执行代码。
+3. 在 code 或外部 IDE 中保存即可更新。**重新加载** 会立即发起检查。**停用扩展** 会卸载本次注册并保留设置值，未完成的旧回调结果将被丢弃。
 
 ### 直接在方法上标注按钮
 
-建议在项目 `Editor/Extensions.wang` 中只声明类和方法，省略 `main`。以下是完整入口，需同目录有两个 SDK 文件。
+下面是一个完整的 `Editor/Extensions.wang`。保留同目录 SDK，在数字框改值，观察摘要，再点 **恢复**。关闭 **启用** 会隐藏数字框并禁用按钮。
 
 ```wang
-@Version("1")
-@Inspector("health","Health","生命值")
+import "EditorApi.wang" as ui;
+
+@Editor.Inspector("health", "Health", "生命值")
 class Health {
-    @Default(true) enabled:bool;
-    @Label("HP","生命值") @Range(0,100) @Default(60)
-    @ShowIf(Health.Visible) @OnValueChanged(Health.UpdateText)
+    @Editor.Label("Enabled", "启用") @Editor.Default(true)
+    enabled:bool;
+
+    @Editor.Label("HP", "点数") @Editor.Range(0, 100) @Editor.Default(100)
+    @Editor.ShowIf(nameof(Health.enabled))
+    @Editor.OnValueChanged(Health.Update)
     hp:int32;
-    @ReadOnly summary:string;
 
-    fn Visible()->bool { return self.enabled; }
-    fn UpdateText(){ self.summary=ToString(self.hp)+"/100"; }
+    @Editor.Label("Summary", "摘要") @Editor.ReadOnly
+    summary:string;
 
-    @Button("Restore","回满") @EnableIf(Health.Visible)
-    fn Restore(){ self.hp=100;self.UpdateText(); }
+    fn Update(){self.summary=ToString(self.hp)+"/100";}
+    fn CanReset()->bool{return self.enabled;}
+
+    @Editor.Button("Restore", "恢复", id="restore")
+    @Editor.EnableIf(Health.CanReset)
+    fn Reset(){self.hp=100;self.Update();}
 }
+
+@Editor.Toolbar("Slow", "慢放", zone="play-after")
+fn Slow(){ui.TimeScale("0.5");}
 ```
 
-保存后，改变 `hp` 会重算摘要。取消勾选 `enabled` 会隐藏数值，并禁用「回满」按钮。按钮可以一次更改多个字段。更改先通过类型和范围校验，然后一次写入当前对象，可撤销。项目设置中的按钮只修改草稿，需按 Ctrl+S 保存。条件方法应为无参、无副作用、返回 bool 的实例方法。优先用字段条件处理简单开关，复杂逻辑再使用方法。字段变化回调只由用户编辑触发，回调自身写入不会递归调用。
-
-自动模式从 Wang 编译器的 AST 读取入口中的类和方法，生成静态调用。回调接收当前字段快照，每次请求结束后销毁临时实例。按钮及修改回调可无参，或接收一个 `ui.Request` 或 `forms.Editor`。同一对象上的按钮与数据键需唯一。顶层函数可标注 `@Toolbar`、`@Preview` 或 `@Button`。工程已有手写 `main` 时保留原调用方式，使用下方的 `Draw` 和 `Bind`，移除手写入口才启用自动分发。
-
-### 玩家构建边界
-
-`Editor/` 内可以用短注解名。玩家构建排除整个目录，游戏逻辑也不能导入其文件。游戏与工具共用的源文件请显式使用 `@Editor.Label`、`@Editor.Range`、`@Editor.ShowIf` 等命名空间形式。仅供编辑器使用的声明标记 `@EditorOnly`，按钮、条件和修改回调分别用 `@Editor.Button`、`@Editor.Predicate`、`@Editor.OnChanged`。所有玩家编译入口使用 `--strip-editor`，在生成反射表和编译产物之前去掉编辑器元数据与专用方法。游戏需要的实际字段仍保留。第三方普通短注解保留原有含义。
+按钮也可用 `@Editor.Button("恢复",onClick=Health.Reset)` 指向类中的另一个方法。条件方法无参数且返回 bool。按钮和修改回调可无参或接收一个 `ui.Request`。每个请求用当前字段快照构造实例，只提交改动的字段。编译器检查方法签名、可见性和引用。声明顺序、标题或行号变化都不改变自动分配的命令 ID。重命名后仍需保留绑定时，显式填写以小写字母开头的 `id`，最多 32 个小写字母、数字或下划线。
 
 ### 用注解生成控件
 
-使用支持 `nameof` 和 `typeof` 的 Wang Release。使用手写入口时，在 `Editor/Extensions.wang` 中为每个表单调用一次 `Draw`。下面示例中的增益滑杆由开关控制，增加字段只需编辑类。内置 code 支持注解补全和 Ctrl+Q 快速帮助。
-
-```wang
-import "EditorAttributes.wang" as forms;
-@Version("1")
-
-@Inspector("wave", "Waveform", "波形")
-class Wave {
-    @Label("Amplify", "启用增益") @Default(true)
-    enabled:bool;
-
-    @Label("Gain", "增益") @Range(0,2) @Step(0.05) @Default(1.0)
-    @EnableIf(nameof(Wave.enabled))
-    gain:float64;
-}
-
-@ProjectSettings("review", "Playback", "播放")
-class Review {
-    @Dropdown("0.25|0.5|0.75") @Default("0.5")
-    rate:string;
-}
-
-fn main(){
-    let form=forms.Begin();
-    form.Draw(typeof(Wave));
-    form.Draw(typeof(Review));
-}
-```
-
 | 注解 | 行为 |
 |---|---|
-| `@Inspector`、`@ProjectSettings` | 每个类选一种。参数依次为稳定 ID、英文名和中文名。缺省使用类名。单选物体后编辑对象属性，Ctrl+, 中编辑项目设置。 |
-| `@Label("Gain","增益")`、`@Tooltip("说明")`、`@Group("音频")` | 设置字段标签、提示和分组。检查器支持按中英文名、分组和字段名搜索。 |
-| `@Default(value)`、`@Order(-1)` | 覆盖默认值，或改变顺序。顺序值相同时保持源码顺序。 |
-| `@Range(0,2)`、`@Step(0.05)`、`@Min(0)`、`@Max(50)` | 数值上下界与步进。`Range` 生成可拖动滑杆和输入框。浮点数最多六位小数。 |
-| `@Dropdown("A\|B\|C")`、`@Required`、`@ReadOnly` | 字符串选择、必填文本、只读。选项在 Wang 字符串里用竖线分隔。 |
-| `@ShowIf(nameof(Wave.enabled))`、`@EnableIf(nameof(Wave.enabled),false)` | 使用同一表单的字段控制显示或启用。省略第二个参数时与 true 比较。拒绝不存在的引用和循环依赖。 |
-| `@HideInInspector` | 忽略该字段。可用于隐藏容器等不支持自动绘制的类型。 |
-| `@FormerlySerializedAs("gain")` | 将旧名写在新字段上，读取兼容旧值。新键已有值时优先保留，下一次确认修改或保存时迁移。 |
-| `@Toolbar`、`@Button`、`@Preview` | 标在函数上。分别注册工具栏按钮、Inspector 按钮、指定文件后缀的绘制回调。入口用 `if(form.Bind(nameof(Slow))){Slow(form.request);}` 绑定。 |
+| `@Editor.Inspector`、`@Editor.ProjectSettings` | 每个类选一种。参数依次为稳定 ID、英文名和中文名。缺省使用类名。单选物体后编辑对象属性，Ctrl+, 中编辑项目设置。 |
+| `@Editor.Label("Gain","增益")`、`@Editor.Tooltip("说明")`、`@Editor.Group("音频")` | 设置字段标签、提示和分组。检查器支持按中英文名、分组和字段名搜索。 |
+| `@Editor.Default(value)`、`@Editor.Order(-1)` | 覆盖默认值，或改变顺序。顺序值相同时保持源码顺序。 |
+| `@Editor.Range(0,2)`、`@Editor.Step(0.05)`、`@Editor.Min(0)`、`@Editor.Max(50)` | 数值上下界与步进。`Range` 生成可拖动滑杆和输入框。浮点数最多六位小数。 |
+| `@Editor.Dropdown("A\|B\|C")`、`@Editor.Required`、`@Editor.ReadOnly` | 字符串选择、必填文本、只读。选项在 Wang 字符串里用竖线分隔。 |
+| `@Editor.ShowIf(nameof(Wave.enabled))`、`@Editor.EnableIf(nameof(Wave.enabled),false)` | 使用同一表单的字段控制显示或启用。省略第二个参数时与 true 比较。拒绝不存在的引用和循环依赖。 |
+| `@Editor.HideInInspector` | 忽略该字段。可用于隐藏容器等不支持自动绘制的类型。 |
+| `@Editor.FormerlySerializedAs("gain")` | 将旧名写在新字段上，读取兼容旧值。新键已有值时优先保留，下一次确认修改或保存时迁移。 |
+| `@Editor.Toolbar`、`@Editor.Button`、`@Editor.Preview` | 标在函数上。分别注册工具栏按钮、Inspector 按钮、指定文件后缀的绘制回调。Wang 根据事件调用已检查的函数。 |
 
-自动表单支持 bool、int32、int64、float32、float64 和 string。通过 `form.Property("wave",nameof(Wave.gain))` 或 `form.request.Option("review",nameof(Review.rate))` 读取规范化字符串。名称查询不会运行传入的表达式。声明引用拼错会产生编译诊断，扩展管理器中点击 **在 code 中定位** 可以打开工程 Editor 目录下的报错位置。已有未保存修改会保留。
+自动表单支持 `bool`、`int32`、`int64`、`float32`、`float64` 和 `string`。可用 `int` 和 `float` 表示相应的 64 位类型。用 `r.Property("wave",nameof(Wave.gain))` 和 `r.Option("review",nameof(Review.rate))` 读取值。名称和静态类型查询在编译时完成。报错后可在扩展窗口点 **在 code 中定位**。
+
+### 迁移已有工程
+
+- 先保存自己的扩展文件。停用后点 **安装或更新 SDK**。仅缺失的 SDK 和内容与出厂版本完全匹配的旧 SDK 会被写入。保留自行修改的文件，按新 SDK 的 `@Editor.Host` 入口手动合并。
+- 项目入口直接导入一个带 `@Editor.Host` 的 SDK。去掉原先的手写 `main`、`Draw`、`Bind` 和单独的注册程序。给扩展注解加上 `Editor.` 前缀，给回调传声明引用。完成引用迁移后即可移除旧辅助文件。多文件扩展在入口中直接导入需要注册的模块，并公开相应的类和回调。
+- 使用支持 `--editor-entry` 的 Wang Release。编辑器运行 `wang run --editor-entry Editor/Extensions.wang` 并传递当次请求。检查语法与类型可用 `wang check --editor-entry Editor/Extensions.wang --ownership`。缺失 SDK、手写主函数以及重复或不合法的命令 ID 会阻止本次加载。
+
+### 玩家构建边界
+
+游戏打包排除整个 `Editor/` 目录。共享源码用 `@Editor.Only` 标记只在编辑器使用的类型、函数、方法和全局。启用 `--strip-editor` 时，编译器剔除工具声明、事件函数和 `@Editor.*` 元数据，保留普通字段布局。游戏逻辑仍依赖工具声明时会报告错误。
 
 ### 热重载与持久化
 
@@ -485,49 +469,20 @@ fn main(){
 - Inspector 编辑值以场景相对路径和稳定物体 ID 为键，存入 `Editor/inspector-values.json`。回车、切换开关和释放滑杆时保存。支持当前对象的撤销、重做与字段重置。文件被外部修改时，会阻止覆盖并提供重载。此文件用于编辑器扩展，不会自动向玩家添加游戏组件。
 - 项目设置保存在 `Editor/project-settings.json`，需要显式保存。两种作用域均按模块 ID 与字段名匹配，重排不改变值。删除字段保留旧覆盖值，恢复相同字段后重新使用。切换类型时单独保留不同类型的覆盖值。单个表单最多 32 个字段，每个作用域最多 24 个表单。
 
-### 手动注册与绘制
-
-把下面代码放在项目 `Editor/Extensions.wang`，同目录保留 `EditorApi.wang`。保存后点击播放键旁的「慢放」，或在 Ctrl+, 中搜索「慢放倍速」设置默认值。打开任意 `assets/*.badge` 就能看到圆形预览。
-
-```wang
-import "EditorApi.wang" as ui;
-@Version("1")
-
-fn main(){
-    let r=ui.Begin();
-    if(r.action=="register"){
-        ui.Button("slow","Slow","慢放","play-after");
-        ui.Module("review","Review","审查");
-        ui.Choice("rate","Slow motion","慢放倍速","0.5","0.25|0.5|0.75");
-        ui.Preview(".badge",90,"Badge","徽章");
-        ui.Inspector();
-    }
-    if(r.action=="inspect"){
-        ui.Field(r.Local("Object","物体"),r.Get("name"));
-        ui.InspectorButton("slow",r.Local("Slow motion","慢放"));
-    }
-    if(r.action=="command" && r.target=="slow"){
-        ui.TimeScale(r.Option("review","rate"));
-        ui.Status(r.Local("Slow motion enabled","慢放已启用"));
-    }
-    if(r.action=="preview"){ui.Circle(500,500,340,"75C5FF");}
-}
-```
-
 ### 回调和数据
 
-每次回调由独立进程调用项目入口，不会重编或重启编辑器。手动注册使用 `ui.Begin()`，注解模式使用 `forms.Begin()`，每次回调只调用其中一个。标准输出留给 SDK。跨回调数据用项目设置或自己的数据文件保存。上面的示例用四种回调，完整示例还展示了怎样解析二进制 `.amp` 自定义资源并按内容绘制。
+SDK 保留标准输出供编辑器读取。每次请求使用独立进程，无需重编或重启编辑器。
 
-| 回调 | 可以做什么 |
+| 声明 | 可用操作 |
 |---|---|
-| `register` | 调用 `Preview`、`Button`、`Tool`、`Inspector`、`Rule`、`Module` 等。各注册项合并校验通过后一起生效。已有 `toolbar.beui`、`inspector.beui`、`settings.beui` 仍可使用，避免重复 ID 和规则键。 |
-| `inspect` | 单选物体后按上下文生成 `Field` 只读行与 `InspectorButton` 按钮，最多 16 行。多选和属性过滤期间隐藏自定义行。 |
-| `preview` | 从 `r.target` 读取项目内选中的资源。用 `Box`、`Line`、`Triangle`、`Circle` 和 `Label` 绘制。坐标与尺寸使用 0–1000，颜色用六位 RGB。最多 1024 条绘图指令，其中标签至多 64 个，圆至多 128 个。画面可固定、平移和缩放，重绘复用已校验的结果。 |
-| `command` | 点击项目按钮后按 `r.target` 区分 ID。可以调用自身逻辑、`Status`、`TimeScale`，或用 `Refresh` 更新检查器和当前预览。 |
+| `@Editor.Register` | 在注册时追加动态 `ui.Rule` 或 `ui.Tool`。保留静态 `toolbar.beui`、`inspector.beui`、`settings.beui` 时请避免重复 ID。 |
+| `@Editor.Inspect` | 通过 `ui.Field` 展示单选对象信息。顶层 `@Editor.Button` 生成动作行。总共最多 16 行。 |
+| `@Editor.Preview(".amp", "Peaks", "振幅", priority=90)` | 从 `r.target` 读取当前资源。编辑器按后缀和优先级选择绘制函数。使用 `Box`、`Line`、`Triangle`、`Circle` 和 `Label`，坐标范围为 0–1000，颜色用六位 RGB。最多 1024 条指令，标签至多 64 个，圆至多 128 个。 |
+| `@Editor.Toolbar`、`@Editor.Button` | 在回调中调用 `ui.Status`、`ui.TimeScale` 或 `ui.Refresh`。 |
 
-`r.Get("id")`、`name`、`mesh`、`position`、`scale`、`pitch`、`yaw`、`roll`、`asset`、`rate`、`language` 均为字符串。布尔字段 `playing`、`paused`、`active` 和数字 `actor` 通过 `Json.Get(r.context,key)` 访问。 `r.Option(module,key)` 读取脚本模块已保存的值或默认值。支持 `Toggle`、`Integer`、`Choice`、`Input` 四类设置。保留模块和字段 ID 可以延续已有配置。
+`r.Get("id")`、`name`、`mesh`、`position`、`scale`、`pitch`、`yaw`、`roll`、`asset`、`rate`、`language`、`suffix`、`priority` 为字符串。布尔字段 `playing`、`paused`、`active` 和数字 `actor` 可通过 `Json.Get(r.context,key)` 访问。
 
-工程仅在明确启用后才会启动 Wang。监视范围为 `Editor/` 下最多 1024 个源码及包配置文件，目录遍历上限 16384 项。请求上下文上限 8 KiB，标准输出上限 256 KiB，单次脚本运行约 9 秒超时。保存出错时保留上次有效的注册和现有画面，暂停脚本回调，避免在编译失败时调用新代码。点击扩展窗口的 **控制台** 查看详情。
+监视范围为 `Editor/` 下最多 1024 个源码及包配置文件，目录遍历上限 16384 项。请求上下文上限 8 KiB，标准输出上限 256 KiB，单次脚本运行约 9 秒超时。编译失败时保留上次有效界面并暂停回调。修复并保存后自动重试。
 
 ## 检查器底部预览
 
@@ -649,15 +604,7 @@ pwsh -NoProfile -File verify-network-duo.ps1 -Mode state -GraphicsBackend d3d12 
 
 ## 项目业务扩展
 
-复制 [Editor 范例](../examples/Editor/) 到可信工程根目录的 Editor 子目录，保留独立 wang.toml。修改 [Toolbar.wang](../examples/Editor/Toolbar.wang)，例如：
-
-```wang
-ui.Dropdown("review","green","Review","画面审查","left");
-ui.Item("review","entry","green","Find","Find object","查找对象");
-ui.Item("review","scene","green","Scene","Scene view","场景视图");
-```
-
-这些是项目示例按钮，不是内置工具。参见[按播放键左右分区、菜单和独立 Wang 命令](toolbar.md)。选择 **Tools → Register toolbar** 并确认。示例分别打开查找和 Scene，不会替换当前场景。编辑器启动只读取生成的 `Editor/toolbar.beui`（BEUI1、制表符分列，1–128 项），不执行项目脚本。使用白名单动作或 Run；后者需再次授权运行对应的独立 Wang 命令，例如 `Editor/Commands/Report.wang`。不是 C# asmdef 兼容层。Tools 还可开关本机更新源（HTTP 17840）和同步测试服务（WS 17841/sync）。
+[工具栏示例](../examples/Editor/Extensions.wang) 演示下拉菜单、视图按钮和项目命令。把需要的 `@Editor.Toolbar` 函数合并到项目入口，保存后由可信会话自动更新。详见[按钮位置、分组和独立命令](toolbar.md)。
 
 ## 图片和日志
 
