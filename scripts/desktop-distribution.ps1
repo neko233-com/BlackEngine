@@ -53,7 +53,17 @@ function Get-BeDesktopInputs([string]$Root) {
     'tools/templates.ps1','tools/player-identity.ps1','tools/read-game-settings.ps1','tools/player-boundary.ps1','tools/project-graph.ps1',
     'tools/read-graph.ps1','tools/read-scene.ps1','tools/asset-audit.ps1','tools/gltf-tool.ps1',
     'tools/asset-guid.ps1','tools/asset-guid-map.ps1','tools/gltf-asset.ps1',
-    'tools/ensure-vbuilder.ps1','tools/default-skills.ps1','tools/agent-skills.json','tools/ensure-agent-skills.ps1'
+    'tools/ensure-vbuilder.ps1','tools/default-skills.ps1','tools/agent-skills.json','tools/ensure-agent-skills.ps1',
+    'tools/simple-cloud-server.ps1','docs/simple-cloud-server.md',
+    'packages/BlackEngine-SimpleCloudServer/wang.toml','packages/BlackEngine-SimpleCloudServer/src/Lib.wang',
+    'packages/BlackEngine-SimpleCloudServer/src/Http.wang','packages/BlackEngine-SimpleCloudServer/src/Tcp.wang',
+    'packages/BlackEngine-SimpleCloudServer/src/Wire.wang','packages/BlackEngine-SimpleCloudServer/schema/game_server.proto',
+    'packages/BlackEngine-SimpleCloudServer/vendor/bytemsg233/GameProtocol.wang',
+    'packages/BlackEngine-SimpleCloudServer/vendor/wang-protobuf/src/lib.wang',
+    'packages/BlackEngine-SimpleCloudServer/vendor/wang-protobuf/LICENSE',
+    'packages/BlackEngine-SimpleCloudServer/vendor/wang-bytes/src/lib.wang',
+    'packages/BlackEngine-SimpleCloudServer/vendor/wang-bytes/LICENSE',
+    'packages/BlackEngine-SimpleCloudServer/tools/ServiceProbe.wang'
     foreach ($f in Get-BeAgentSkillsInputs $Root) { $f }
     'templates/prepare.ps1','templates/prepare-hit.ps1','templates/catalog.json','templates/PROJECT-DESKTOP-AGENTS.md',
     'templates/gameplay.wang.in','templates/sprites.wang.in','templates/sprites.graph.json','templates/devices.json',

@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added the Simple Cloud Server client and `be cloud verify` for versioned KV and room synchronization over JSON, ByteMsg233, or Protobuf v3.
 - Added a separate Live Preview Manager window for stopped Editor sessions. Pause Spine, FBX, particles, combat effects, and Canvas independently while retaining manual timeline control.
 - Added static post-processing presets with revision-checked saving on macOS and Windows. The stopped material and model preview also accepts timed monochrome, black, and white flash components.
 - Added saved Build Profiles, JSON-driven Diagram Design with SVG export, and a revision-checked asset GUID refactor workflow.

@@ -1,0 +1,240 @@
+// A single HTTP/1.1 exchange. No redirects, persistent sockets or chunking.
+import os;
+import jsonwire;
+import "Tcp.wang" as tcp;
+@Version("1")
+
+pub let MAX_BODY:int32=262144;
+let MAX_HEADER:int32=8192;
+
+class Head {status:int64;length:int32;mediaType:string;error:string;}
+
+pub class Payload {status:int64;mediaType:string;body:bytes;code:string;error:string;}
+
+pub fn Error(code:string,message:string)->json{
+    let r=Json.Object();
+    Json.Put(r,"ok",Json.FromBool(false));Json.Put(r,"status",Json.FromI64(0));
+    Json.Put(r,"code",Json.FromString(code));Json.Put(r,"error",Json.FromString(message));
+    return r;
+}
+
+pub fn ValidBearer(token:string)->bool{
+    if(token==""){return true;}
+    if(token.Len()>256){return false;}
+    let raw=token.AsBytes();
+    for i in 0..raw.Len(){if(raw[i]<33 || raw[i]>126){return false;}}
+    return true;
+}
+
+fn BadHead(message:string)->Head{return new Head{status:0,length:0,mediaType:"",error:message};}
+
+fn BadPayload(code:string,message:string)->Payload{
+    return new Payload{status:0,mediaType:"",body:Bytes.New(0),code:code,error:message};
+}
+
+fn Decimal(s:string)->int64{
+    if(s.Len()<1 || s.Len()>7){return -1;}
+    let raw=s.AsBytes();var n:int64=0;
+    for i in 0..raw.Len(){if(raw[i]<48 || raw[i]>57){return -1;}n=n*10+raw[i]-48;}
+    return n;
+}
+
+fn HeaderName(s:string)->bool{
+    if(s.Len()<1 || s.Len()>64){return false;}
+    let raw=s.AsBytes();
+    for i in 0..raw.Len(){
+        let c=raw[i];
+        if(!((c>=97 && c<=122) || (c>=48 && c<=57) || c==45 || c==95)){return false;}
+    }
+    return true;
+}
+
+fn MediaType(s:string)->bool{
+    if(s.Len()<3 || s.Len()>128){return false;}
+    let parts=s.Split("/");
+    if(parts.Len()!=2 || parts.Get(0)=="" || parts.Get(1)==""){return false;}
+    let raw=s.AsBytes();
+    for i in 0..raw.Len(){
+        let c=raw[i];
+        if(!((c>=97 && c<=122) || (c>=48 && c<=57) || c==45 || c==95 || c==46 || c==43 || c==47)){return false;}
+    }
+    return true;
+}
+
+fn Header(raw:bytes,expected:string)->Head{
+    if(raw.Len()<12 || raw.Len()>MAX_HEADER){return BadHead("Invalid HTTP response header size");}
+    for i in 0..raw.Len(){
+        let c=raw[i];
+        if(c>126 || (c<32 && c!=9 && c!=10 && c!=13)){return BadHead("Invalid HTTP header byte");}
+    }
+    let lines=raw.AsString().Split("\r\n");
+    if(lines.Len()>65){return BadHead("Too many HTTP headers");}
+    let first=lines.Get(0);
+    let statusLine=first.Split(" ");
+    if(first.Contains("\r") || first.Contains("\n") || first.Contains("\t") || statusLine.Len()<2 ||
+        statusLine.Get(0)!="HTTP/1.1" || statusLine.Get(1).Len()!=3){return BadHead("Expected an HTTP/1.1 status line");}
+    let status=Decimal(statusLine.Get(1));
+    if(status<200 || status>599){return BadHead("Invalid HTTP status code");}
+    let fields:Map<string,string> = Map.New();
+    for i in 1..lines.Len(){
+        let line=lines.Get(i);
+        let colon=line.IndexOf(":") as int32;
+        if(colon<1 || line.Contains("\n") || line.Contains("\r")){return BadHead("Malformed HTTP header field");}
+        let name=line.Substr(0,colon).ToLower();
+        if(!HeaderName(name) || fields.Has(name)){return BadHead("Invalid or duplicate HTTP header field");}
+        fields.Set(name,line.Substr(colon+1,line.Len()-colon-1).Trim());
+    }
+    if(fields.Has("transfer-encoding") || fields.GetOr("content-encoding","identity").ToLower()!="identity"){
+        return BadHead("Unsupported HTTP encoding");
+    }
+    let length=Decimal(fields.GetOr("content-length",""));
+    if(length<0 || length>MAX_BODY || (expected=="application/json" && length==0)){
+        return BadHead("Invalid or oversized Content-Length");
+    }
+    let media=fields.GetOr("content-type","").Split(";").Get(0).Trim().ToLower();
+    if(expected!="" && media!=expected){return BadHead("Expected "+expected);}
+    if(!MediaType(media)){return BadHead("Missing or invalid Content-Type");}
+    return new Head{status:status,length:length as int32,mediaType:media,error:""};
+}
+
+// A syntactically valid JSON number can still overflow the DOM's float64.
+fn NumberFits(raw:bytes,start:int32,end:int32)->bool{
+    if(end-start>256){return false;}
+    var i=start;if(raw[i]==45){i+=1;}
+    var seen:int32=0;var before:int32=0;var first:int32=-1;
+    var prefix:int64=0;var kept:int32=0;
+    var dot=false;var extra=false;
+    while(i<end && raw[i]!=69 && raw[i]!=101){
+        let c=raw[i];i+=1;
+        if(c==46){dot=true;continue;}
+        if(!dot){before+=1;}
+        if(first<0 && c!=48){first=seen;}
+        if(first>=0){
+            if(kept<17){prefix=prefix*10+c-48;kept+=1;}
+            else if(c!=48){extra=true;}
+        }
+        seen+=1;
+    }
+    var exponent:int32=0;var sign:int32=1;
+    if(i<end){
+        i+=1;
+        if(raw[i]==45){sign= -1;i+=1;}
+        else if(raw[i]==43){i+=1;}
+        while(i<end){
+            if(exponent>10000){return false;}
+            exponent=exponent*10+raw[i]-48;i+=1;
+        }
+    }
+    if(first<0){return true;}
+    let magnitude=exponent*sign+before-first-1;
+    if(magnitude!=308){return magnitude<308;}
+    while(kept<17){prefix*=10;kept+=1;}
+    return prefix<17976931348623157 || (prefix==17976931348623157 && !extra);
+}
+
+pub fn DecodeJson(body:bytes,status:int64)->json{
+    if(status<200 || status>599){return Error("invalid_response","Invalid HTTP status code");}
+    let scan=jsonwire.scan_window(body,0,body.Len(),MAX_BODY,32,32768);
+    if(!scan.ok){return Error("invalid_json","The server returned malformed or oversized JSON");}
+    let fields:Map<string,bool> = Map.New();
+    var depth:int32=0;
+    for i in 0..scan.tokens.Len(){
+        let t=scan.tokens.Get(i);
+        if(t.kind=="object_start" || t.kind=="array_start"){depth+=1;}
+        else if(t.kind=="object_end" || t.kind=="array_end"){depth-=1;}
+        else if(t.kind=="number" && !NumberFits(scan.data,t.start,t.end)){
+            return Error("invalid_json","A response number is out of range");
+        }else if(t.kind=="key" && depth==1){
+            let name=jsonwire.decode_string_window(scan.data,t.start,t.end-t.start,256,64);
+            if(!name.ok){return Error("invalid_response","Invalid response field name");}
+            let field=name.data.AsString();
+            if(fields.Has(field)){return Error("invalid_response","Duplicate response field");}
+            fields.Set(field,true);
+        }
+    }
+    let result=Json.Parse(body.AsString());
+    let outcome=Json.Get(result,"ok");let code=Json.Get(result,"status");
+    if(Json.Type(result)!="object" || Json.Type(outcome)!="bool" || Json.Type(code)!="int" || Json.AsI64(code)!=status){
+        return Error("invalid_response","The HTTP status and JSON envelope must agree");
+    }
+    if(Json.AsBool(outcome)){
+        if(status>=300 || !Json.Has(result,"data")){return Error("invalid_response","Invalid success envelope");}
+    }else if(status<400 || Json.Type(Json.Get(result,"code"))!="string" || Json.Type(Json.Get(result,"error"))!="string"){
+        return Error("invalid_response","Invalid error envelope");
+    }
+    return result;
+}
+
+fn Span(p:ptr,count:int32)->bytes{
+    let out=Bytes.New(count);
+    for i in 0..count{out[i]=Ptr.LoadU8(Ptr.Add(p,i)) as int32;}
+    return out;
+}
+
+fn End(p:ptr,first:int32,used:int32)->int32{
+    var i=Math.Imax(0,first) as int32;
+    while(i+3<used){
+        if(Ptr.LoadU8(Ptr.Add(p,i))==13 && Ptr.LoadU8(Ptr.Add(p,i+1))==10 &&
+            Ptr.LoadU8(Ptr.Add(p,i+2))==13 && Ptr.LoadU8(Ptr.Add(p,i+3))==10){return i;}
+        i+=1;
+    }
+    return -1;
+}
+
+fn Receive(socket:tcp.Socket,raw:ptr,deadline:int64,expected:string)->Payload{
+    var used:int32=0;
+    while(used<MAX_HEADER+4){
+        let n=tcp.ReadUntil(socket,Ptr.Add(raw,used),MAX_HEADER+4-used,deadline);
+        if(n<0){return BadPayload("receive_failed","HTTP response read failed or timed out");}
+        if(n==0){return BadPayload("malformed_http","The server closed before sending complete headers");}
+        let old=used;used+=n as int32;
+        let cut=End(raw,old-3,used);
+        if(cut>=0){
+            let head=Header(Span(raw,cut),expected);
+            if(head.error!=""){return BadPayload("malformed_http",head.error);}
+            let start=cut+4;
+            let target=start+head.length;
+            if(used>target){return BadPayload("malformed_http","Received bytes beyond Content-Length");}
+            while(used<target){
+                let got=tcp.ReadUntil(socket,Ptr.Add(raw,used),target-used,deadline);
+                if(got<0){return BadPayload("receive_failed","HTTP response read failed or timed out");}
+                if(got==0){return BadPayload("malformed_http","HTTP response body was truncated");}
+                used+=got as int32;
+            }
+            return new Payload{status:head.status,mediaType:head.mediaType,body:Span(Ptr.Add(raw,start),head.length),code:"",error:""};
+        }
+    }
+    return BadPayload("malformed_http","The response header exceeds 8192 bytes");
+}
+
+fn ExchangeBounded(endpoint:string,token:string,body:bytes,contentType:string,timeout:int64,expected:string)->Payload{
+    if(!ValidBearer(token)){return BadPayload("invalid_client","Invalid bearer token");}
+    if(!MediaType(contentType)){return BadPayload("invalid_request","Invalid request Content-Type");}
+    if(body.Len()>MAX_BODY){return BadPayload("request_limit","Invalid or oversized request");}
+    let socket=tcp.Connect(endpoint,timeout);
+    if(!tcp.Valid(socket)){return BadPayload("connection_failed",socket.error);}
+    let deadline=os.monotonic_ms()+timeout;
+    var header="POST /v1/request HTTP/1.1\r\nHost: "+endpoint+"\r\nConnection: close\r\n";
+    header+="Accept: "+contentType+"\r\nContent-Type: "+contentType+"\r\nContent-Length: "+ToString(body.Len())+"\r\n";
+    if(token!=""){header+="Authorization: Bearer "+token+"\r\n";}
+    if(!tcp.WriteUntil(socket,(header+"\r\n").AsBytes(),deadline) || !tcp.WriteUntil(socket,body,deadline)){
+        tcp.Close(socket);return BadPayload("send_failed","HTTP request write failed or timed out");
+    }
+    let raw=Ptr.Alloc(MAX_HEADER+4+MAX_BODY);
+    if(Ptr.IsNull(raw)){tcp.Close(socket);return BadPayload("receive_failed","Cannot allocate the response buffer");}
+    let answer=Receive(socket,raw,deadline,expected);
+    Ptr.Free(raw);tcp.Close(socket);
+    return answer;
+}
+
+pub fn ExchangePayload(endpoint:string,token:string,body:bytes,contentType:string,timeout:int64)->Payload{
+    return ExchangeBounded(endpoint,token,body,contentType.Trim().ToLower(),timeout,"");
+}
+
+pub fn Exchange(endpoint:string,token:string,body:bytes,timeout:int64)->json{
+    if(!ValidBearer(token)){return Error("invalid_client","Invalid bearer token");}
+    if(body.Len()<1 || body.Len()>MAX_BODY){return Error("request_limit","Invalid or oversized JSON request");}
+    let answer=ExchangeBounded(endpoint,token,body,"application/json",timeout,"application/json");
+    if(answer.error!=""){return Error(answer.code,answer.error);}
+    return DecodeJson(answer.body,answer.status);
+}

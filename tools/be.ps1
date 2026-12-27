@@ -33,6 +33,7 @@
 #   be asset ensure PROJECT | verify PROJECT | resolve PROJECT ID | refs PROJECT [ID] | pin PROJECT [ID] | rename PROJECT ASSET NAME | move PROJECT ASSET PATH [--preview | --apply --expect SHA256] | aseprite PROJECT ASSET [FRAME] | gltf PROJECT ASSET [--skinned] | mmd PROJECT ASSET [--motion assets/clip.vmd] [--textures]
 #   be shots    render reference frames into build\shots
 #   be serve -Project DIR | -Root DIR [-Mode feed|cdn|auto|static] [-Port 6570] | -Mount [mode:]PREFIX=DIR ...   local hot-update/CDN server
+#   be cloud check | verify | run [all|game|gateway] [SERVER_ROOT]   local cloud validation service
 #   be asmdef validate DIR [--platform P] [--define D,D] | prune DIR --entries a,b [--disabled x,y]
 #   be agent tools|resources|resource URI|stats|call TOOL [JSON]|batch JSON|pack [text]   engine automation CLI
 #   be agent data set-int assets/PATH.asset FIELD INTEGER [assets/GROUP.catalog.json]   run from the project directory
@@ -831,6 +832,14 @@ switch ($Command.ToLower()) {
     "serve" {
         & "$root/tools/hot-server.ps1" -CliArgs $Rest
         if ($LASTEXITCODE) { exit $LASTEXITCODE }
+    }
+    "cloud" {
+        if ($Rest.Count -gt 3) { throw 'Usage: be cloud check|verify|run [all|game|gateway] [SERVER_ROOT]' }
+        $options=@{}
+        if ($Rest.Count -ge 1) { $options.Action=$Rest[0] }
+        if ($Rest.Count -ge 2) { $options.Role=$Rest[1] }
+        if ($Rest.Count -eq 3) { $options.ServerRoot=$Rest[2] }
+        & "$root/tools/simple-cloud-server.ps1" @options
     }
     "render" {
         if ($Rest.Count -and $Rest[0] -eq "admin") { Invoke-BeStudio 'admin'; return }

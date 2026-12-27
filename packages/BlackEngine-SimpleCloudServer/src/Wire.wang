@@ -1,0 +1,399 @@
+// Bounded HTTP application envelope codecs: JSON, ByteMsg233 and Proto3.
+import binary;
+import jsonwire;
+import "../vendor/bytemsg233/GameProtocol.wang" as bytemsg;
+import "../vendor/wang-protobuf/src/lib.wang" as protobuf;
+@Version("1")
+
+pub let MAX_BODY_BYTES:int32=65536;
+let MAX_JSON_DEPTH:int32=64;
+let MAX_JSON_TOKENS:int32=32768;
+let MAX_OPERATION_BYTES:int32=4096;
+
+class JsonRead { ok:bool; value:json; }
+class RequestParts { ok:bool; op:string; game:string; args:json; argsJson:bytes; }
+class StatusRead { ok:bool; value:int64; }
+class ResponseParts {
+    valid:bool; success:bool; status:int64; data:json; dataJson:bytes; code:string; error:string;
+}
+class ProtoVarint { ok:bool; value:uint64; size:int32; }
+
+fn BadJsonRead()->JsonRead{return new JsonRead{ok:false,value:Json.Null()};}
+fn BadRequest()->RequestParts{return new RequestParts{ok:false,op:"",game:"",args:Json.Null(),argsJson:Bytes.New(0)};}
+fn BadStatus()->StatusRead{return new StatusRead{ok:false,value:0};}
+fn BadResponse()->ResponseParts{
+    return new ResponseParts{valid:false,success:false,status:0,data:Json.Null(),dataJson:Bytes.New(0),code:"",error:""};
+}
+fn BadProtoVarint()->ProtoVarint{return new ProtoVarint{ok:false,value:0,size:0};}
+
+fn SafeJsonNumber(raw:bytes)->bool{
+    let length=raw.Len();
+    if(length<1 || length>512){return false;}
+    var dot=false;
+    var before:int32=0;
+    var digits:int32=0;
+    var first:int32=-1;
+    var prefix:int64=0;
+    var kept:int32=0;
+    var extra=false;
+    var i:int32=0;
+    if(raw[0]==45){i=1;}
+    while(i<length && raw[i]!=101 && raw[i]!=69){
+        let c=raw[i];i+=1;
+        if(c==46){dot=true;continue;}
+        if(!dot){before+=1;}
+        if(first<0 && c!=48){first=digits;}
+        if(first>=0){
+            if(kept<17){prefix=prefix*10+c-48;kept+=1;}
+            else if(c!=48){extra=true;}
+        }
+        digits+=1;
+    }
+    if(i==length && !dot){
+        if(jsonwire.read_i64_window(raw,0,length).ok){return true;}
+        return raw[0]!=45 && (length<20 || (length==20 && raw.AsString()<="18446744073709551615"));
+    }
+    var exponent:int32=0;
+    var sign:int32=1;
+    if(i<length){
+        i+=1;
+        if(raw[i]==45){sign= -1;i+=1;}
+        else if(raw[i]==43){i+=1;}
+        while(i<length){
+            exponent=exponent*10+raw[i]-48;
+            if(exponent>10000){return false;}
+            i+=1;
+        }
+    }
+    if(first<0){return true;}
+    let order=before-first-1+exponent*sign;
+    if(order>308 || order< -323){return false;}
+    if(order<308){return true;}
+    while(kept<17){prefix*=10;kept+=1;}
+    return prefix<17976931348623157 || (prefix==17976931348623157 && !extra);
+}
+
+fn SafeJsonNumbers(scan:jsonwire.Scan)->bool{
+    for i in 0..scan.tokens.Len(){
+        let token=scan.tokens.Get(i);
+        if(token.kind=="number" && !SafeJsonNumber(scan.data.Slice(token.start,token.end))){return false;}
+    }
+    return true;
+}
+
+fn ReadJsonBody(body:bytes)->JsonRead{
+    if(body.Len()>MAX_BODY_BYTES || !Bytes.IsValidUtf8(body)){return BadJsonRead();}
+    let scan=jsonwire.scan_window(body,0,body.Len(),MAX_BODY_BYTES,MAX_JSON_DEPTH,MAX_JSON_TOKENS);
+    if(!scan.ok || !SafeJsonNumbers(scan)){return BadJsonRead();}
+    return new JsonRead{ok:true,value:Json.Parse(scan.data.AsString())};
+}
+
+fn JsonPayload(value:json)->bytes{
+    let text=Json.Stringify(value);
+    let payload=text.AsBytes();
+    if(payload.Len()>MAX_BODY_BYTES){return Bytes.New(0);}
+    return payload;
+}
+
+fn ReadRequest(value:json)->RequestParts{
+    if(Json.Type(value)!="object" || !Json.Has(value,"op") || !Json.Has(value,"game") || !Json.Has(value,"args")){
+        return BadRequest();
+    }
+    let opValue=Json.Get(value,"op");
+    let gameValue=Json.Get(value,"game");
+    if(Json.Type(opValue)!="string" || Json.Type(gameValue)!="string"){return BadRequest();}
+    let op=Json.AsString(opValue);
+    let game=Json.AsString(gameValue);
+    let opBytes=op.AsBytes();
+    let gameBytes=game.AsBytes();
+    if(opBytes.Len()>MAX_OPERATION_BYTES || gameBytes.Len()>MAX_OPERATION_BYTES){return BadRequest();}
+    let args=Json.Get(value,"args");
+    let argsJson=JsonPayload(args);
+    if(argsJson.Len()==0){return BadRequest();}
+    return new RequestParts{ok:true,op:op,game:game,args:args,argsJson:argsJson};
+}
+
+fn ReadStatus(value:json)->StatusRead{
+    if(Json.Type(value)!="int"){return BadStatus();}
+    let spelling=Json.Stringify(value).AsBytes();
+    let parsed=jsonwire.read_i64_window(spelling,0,spelling.Len());
+    if(!parsed.ok){return BadStatus();}
+    return new StatusRead{ok:true,value:parsed.value};
+}
+
+fn ReadResponse(value:json)->ResponseParts{
+    if(Json.Type(value)!="object" || !Json.Has(value,"ok") || !Json.Has(value,"status")){return BadResponse();}
+    let okValue=Json.Get(value,"ok");
+    let status=ReadStatus(Json.Get(value,"status"));
+    if(Json.Type(okValue)!="bool" || !status.ok){return BadResponse();}
+    let success=Json.AsBool(okValue);
+    if(success){
+        if(!Json.Has(value,"data")){return BadResponse();}
+        let data=Json.Get(value,"data");
+        let dataJson=JsonPayload(data);
+        if(dataJson.Len()==0){return BadResponse();}
+        return new ResponseParts{valid:true,success:true,status:status.value,data:data,dataJson:dataJson,code:"",error:""};
+    }
+    if(!Json.Has(value,"code") || !Json.Has(value,"error")){return BadResponse();}
+    let codeValue=Json.Get(value,"code");
+    let errorValue=Json.Get(value,"error");
+    if(Json.Type(codeValue)!="string" || Json.Type(errorValue)!="string"){return BadResponse();}
+    let code=Json.AsString(codeValue);
+    let error=Json.AsString(errorValue);
+    if(code=="" || error=="" || code.AsBytes().Len()>MAX_OPERATION_BYTES || error.AsBytes().Len()>MAX_OPERATION_BYTES){
+        return BadResponse();
+    }
+    return new ResponseParts{valid:true,success:false,status:status.value,data:Json.Null(),dataJson:Bytes.New(0),code:code,error:error};
+}
+
+fn RequestValue(op:string,game:string,args:json)->json{
+    let out=Json.Object();
+    Json.Put(out,"op",Json.FromString(op));
+    Json.Put(out,"game",Json.FromString(game));
+    Json.Put(out,"args",args);
+    return out;
+}
+
+fn ResponseValue(success:bool,status:int64,data:json,code:string,error:string)->json{
+    let out=Json.Object();
+    Json.Put(out,"ok",Json.FromBool(success));
+    Json.Put(out,"status",Json.FromI64(status));
+    if(success){Json.Put(out,"data",data);}
+    else{Json.Put(out,"code",Json.FromString(code));Json.Put(out,"error",Json.FromString(error));}
+    return out;
+}
+
+fn ProtoExpectedWire(response:bool,field:int64)->int64{
+    if(response){
+        if(field==1 || field==2){return 0;}
+        if(field>=3 && field<=5){return 2;}
+    }else if(field>=1 && field<=3){return 2;}
+    return -1;
+}
+
+fn ProtoStringField(response:bool,field:int64)->bool{
+    if(response){return field==4 || field==5;}
+    return field==1 || field==2;
+}
+
+fn ReadProtoVarint(data:bytes,offset:int32,stop:int32)->ProtoVarint{
+    if(offset<0 || stop<offset || stop>data.Len()){return BadProtoVarint();}
+    var pos=offset;
+    var factor:uint64=1;
+    var value:uint64=0;
+    while(pos<stop && pos-offset<10){
+        let current=data[pos] as int32;
+        let payload=current%128;
+        if(pos-offset==9 && payload>1){return BadProtoVarint();}
+        value+=(payload as uint64)*factor;
+        pos+=1;
+        if(current<128){return new ProtoVarint{ok:true,value:value,size:pos-offset};}
+        if(pos-offset==10){return BadProtoVarint();}
+        factor*=128;
+    }
+    return BadProtoVarint();
+}
+
+fn ValidateProto(body:bytes,response:bool)->bool{
+    if(body.Len()>MAX_BODY_BYTES){return false;}
+    var pos:int32=0;
+    let stop=body.Len();
+    while(pos<stop){
+        let header=ReadProtoVarint(body,pos,stop);
+        if(!header.ok || header.value<8 || header.value>4294967295){return false;}
+        let key=header.value as int64;
+        let field=key/8;
+        let wire=key%8;
+        if(field<1 || field>536870911){return false;}
+        let expected=ProtoExpectedWire(response,field);
+        if(expected>=0 && wire!=expected){return false;}
+        pos+=header.size;
+        if(wire==0){
+            let item=ReadProtoVarint(body,pos,stop);
+            if(!item.ok){return false;}
+            pos+=item.size;
+        }else if(wire==1){
+            if(stop-pos<8){return false;}
+            pos+=8;
+        }else if(wire==2){
+            let length=ReadProtoVarint(body,pos,stop);
+            if(!length.ok){return false;}
+            pos+=length.size;
+            if(length.value>(stop-pos) as uint64){return false;}
+            let count=length.value as int32;
+            if(ProtoStringField(response,field) && !Bytes.IsValidUtf8(body.Slice(pos,pos+count))){return false;}
+            pos+=count;
+        }else if(wire==5){
+            if(stop-pos<4){return false;}
+            pos+=4;
+        }else{return false;}
+    }
+    return pos==stop;
+}
+
+fn EncodeJsonValue(value:json)->bytes{
+    let text=Json.Stringify(value);
+    let body=text.AsBytes();
+    if(body.Len()>MAX_BODY_BYTES){return Bytes.New(0);}
+    return body;
+}
+
+fn EncodeByteMsgRequest(fields:RequestParts)->bytes{
+    let value=new bytemsg.ByteMsg_Request{v_Op:fields.op,v_Game:fields.game,v_ArgsJson:fields.argsJson};
+    let buffer=Bytes.New(MAX_BODY_BYTES);
+    let end=bytemsg.Append_Request(buffer,0,value);
+    if(end<0 || end>MAX_BODY_BYTES){return Bytes.New(0);}
+    return buffer.Slice(0,end);
+}
+
+fn EncodeByteMsgResponse(fields:ResponseParts)->bytes{
+    let value=new bytemsg.ByteMsg_Response{v_Ok:fields.success,v_Status:fields.status,v_DataJson:fields.dataJson,
+        v_Code:fields.code,v_Error:fields.error};
+    let buffer=Bytes.New(MAX_BODY_BYTES);
+    let end=bytemsg.Append_Response(buffer,0,value);
+    if(end<0 || end>MAX_BODY_BYTES){return Bytes.New(0);}
+    return buffer.Slice(0,end);
+}
+
+fn EncodeProtoRequest(fields:RequestParts)->bytes{
+    let writer=protobuf.NewWriter();
+    protobuf.WriteStringField(writer,1,fields.op);
+    protobuf.WriteStringField(writer,2,fields.game);
+    protobuf.WriteBytesField(writer,3,Crypto.HexEncode(fields.argsJson));
+    let hex=protobuf.Bytes(writer);
+    if(hex.Len()>MAX_BODY_BYTES*2){return Bytes.New(0);}
+    let body=Crypto.HexDecodeBytes(hex);
+    if(body.Len()>MAX_BODY_BYTES){return Bytes.New(0);}
+    return body;
+}
+
+fn EncodeProtoResponse(fields:ResponseParts)->bytes{
+    let writer=protobuf.NewWriter();
+    protobuf.WriteBoolField(writer,1,fields.success);
+    protobuf.WriteVarintField(writer,2,fields.status);
+    if(fields.success){protobuf.WriteBytesField(writer,3,Crypto.HexEncode(fields.dataJson));}
+    else{
+        protobuf.WriteStringField(writer,4,fields.code);
+        protobuf.WriteStringField(writer,5,fields.error);
+    }
+    let hex=protobuf.Bytes(writer);
+    if(hex.Len()>MAX_BODY_BYTES*2){return Bytes.New(0);}
+    let body=Crypto.HexDecodeBytes(hex);
+    if(body.Len()>MAX_BODY_BYTES){return Bytes.New(0);}
+    return body;
+}
+
+pub fn ContentType(codec:string)->string{
+    if(codec=="json"){return "application/json";}
+    if(codec=="bytemsg233"){return "application/x-bytemsg233";}
+    if(codec=="protobuf"){return "application/protobuf";}
+    return "";
+}
+
+pub fn EncodeRequest(codec:string,value:json)->bytes{
+    let fields=ReadRequest(value);
+    if(!fields.ok){return Bytes.New(0);}
+    if(codec=="json"){return EncodeJsonValue(RequestValue(fields.op,fields.game,fields.args));}
+    if(codec=="bytemsg233"){return EncodeByteMsgRequest(fields);}
+    if(codec=="protobuf"){return EncodeProtoRequest(fields);}
+    return Bytes.New(0);
+}
+
+pub fn EncodeResponse(codec:string,value:json)->bytes{
+    let fields=ReadResponse(value);
+    if(!fields.valid){return Bytes.New(0);}
+    if(codec=="json"){return EncodeJsonValue(ResponseValue(fields.success,fields.status,fields.data,fields.code,fields.error));}
+    if(codec=="bytemsg233"){return EncodeByteMsgResponse(fields);}
+    if(codec=="protobuf"){return EncodeProtoResponse(fields);}
+    return Bytes.New(0);
+}
+
+pub fn DecodeRequest(codec:string,body:bytes)->json{
+    if(codec=="json"){
+        let parsed=ReadJsonBody(body);
+        if(!parsed.ok){return Json.Null();}
+        let fields=ReadRequest(parsed.value);
+        if(!fields.ok){return Json.Null();}
+        return RequestValue(fields.op,fields.game,fields.args);
+    }
+    if(codec=="bytemsg233"){
+        if(body.Len()>MAX_BODY_BYTES){return Json.Null();}
+        let decoded=bytemsg.Decode_Request(body,0,body.Len());
+        if(!decoded.ok){return Json.Null();}
+        let value=decoded.value;
+        let parsed=ReadJsonBody(value.v_ArgsJson);
+        if(!parsed.ok){return Json.Null();}
+        return RequestValue(value.v_Op,value.v_Game,parsed.value);
+    }
+    if(codec=="protobuf"){return DecodeProtoRequest(body);}
+    return Json.Null();
+}
+
+pub fn DecodeResponse(codec:string,body:bytes)->json{
+    if(codec=="json"){
+        let parsed=ReadJsonBody(body);
+        if(!parsed.ok){return Json.Null();}
+        let fields=ReadResponse(parsed.value);
+        if(!fields.valid){return Json.Null();}
+        return ResponseValue(fields.success,fields.status,fields.data,fields.code,fields.error);
+    }
+    if(codec=="bytemsg233"){
+        if(body.Len()>MAX_BODY_BYTES){return Json.Null();}
+        let decoded=bytemsg.Decode_Response(body,0,body.Len());
+        if(!decoded.ok){return Json.Null();}
+        let value=decoded.value;
+        if(value.v_Ok){
+            let parsed=ReadJsonBody(value.v_DataJson);
+            if(!parsed.ok){return Json.Null();}
+            return ResponseValue(true,value.v_Status,parsed.value,"","");
+        }
+        if(value.v_Code=="" || value.v_Error==""){return Json.Null();}
+        return ResponseValue(false,value.v_Status,Json.Null(),value.v_Code,value.v_Error);
+    }
+    if(codec=="protobuf"){return DecodeProtoResponse(body);}
+    return Json.Null();
+}
+
+fn DecodeProtoRequest(body:bytes)->json{
+    if(!ValidateProto(body,false)){return Json.Null();}
+    let reader=protobuf.NewReader(Crypto.HexEncode(body));
+    var op="";var game="";var args=Bytes.New(0);var argsSeen=false;
+    while(!protobuf.BytesAtEnd(reader)){
+        let tag=protobuf.ReadTag(reader);
+        if(tag.Field==1){op=protobuf.ReadStringRaw(reader);}
+        else if(tag.Field==2){game=protobuf.ReadStringRaw(reader);}
+        else if(tag.Field==3){args=Crypto.HexDecodeBytes(protobuf.ReadBytesRaw(reader));argsSeen=true;}
+        else if(!protobuf.SkipField(reader,tag.Wire)){return Json.Null();}
+    }
+    if(!argsSeen){return Json.Null();}
+    let parsed=ReadJsonBody(args);
+    if(!parsed.ok){return Json.Null();}
+    if(op.AsBytes().Len()>MAX_OPERATION_BYTES || game.AsBytes().Len()>MAX_OPERATION_BYTES){return Json.Null();}
+    return RequestValue(op,game,parsed.value);
+}
+
+fn DecodeProtoResponse(body:bytes)->json{
+    if(!ValidateProto(body,true)){return Json.Null();}
+    let reader=protobuf.NewReader(Crypto.HexEncode(body));
+    var success=false;var status:int64=0;var data=Bytes.New(0);var dataSeen=false;
+    var code="";var error="";
+    while(!protobuf.BytesAtEnd(reader)){
+        let tag=protobuf.ReadTag(reader);
+        if(tag.Field==1){success=protobuf.ReadVarint(reader)!=0;}
+        else if(tag.Field==2){status=protobuf.ReadVarint(reader);}
+        else if(tag.Field==3){data=Crypto.HexDecodeBytes(protobuf.ReadBytesRaw(reader));dataSeen=true;}
+        else if(tag.Field==4){code=protobuf.ReadStringRaw(reader);}
+        else if(tag.Field==5){error=protobuf.ReadStringRaw(reader);}
+        else if(!protobuf.SkipField(reader,tag.Wire)){return Json.Null();}
+    }
+    if(success){
+        if(!dataSeen){return Json.Null();}
+        let parsed=ReadJsonBody(data);
+        if(!parsed.ok){return Json.Null();}
+        return ResponseValue(true,status,parsed.value,"","");
+    }
+    if(code=="" || error=="" || code.AsBytes().Len()>MAX_OPERATION_BYTES || error.AsBytes().Len()>MAX_OPERATION_BYTES){
+        return Json.Null();
+    }
+    return ResponseValue(false,status,Json.Null(),code,error);
+}
