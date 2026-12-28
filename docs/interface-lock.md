@@ -10,7 +10,7 @@ Frozen contract for parallel lanes. **Do not change a signature here without edi
 
 ### 引擎所有权与独立测试
 
-- 在仓库根目录运行 `pwsh -NoProfile -File ./tools/check-ownership.ps1 -Engine`。它按文件检查整个 `src/`，包括当前程序没有调用的导出函数。无参数时仍然只检查 Windows 和 Tween 的重点入口。
+- 在仓库根目录运行 `pwsh -NoProfile -File ./tools/check-ownership.ps1 -Engine`。它按文件检查整个 `src/`，包括当前程序没有调用的导出函数。加上 `-Packages` 同时检查各库源码、可选玩法示例和组合库用例。首次使用请先通过 `wang get` 准备对应清单锁定的依赖。无参数时只检查 Windows 和 Tween 的重点入口。
 - 保留已有的模块级函数签名。可变容器由所属对象的方法写入。使用 `PlayerOpenSized`、`WorldNew`、`NewPlayer`、`StackNew` 等工厂初始化内部存储。直接写对象字面量的调用方需改用对应工厂。不要直接替换工厂持有的共享容器。对象内部布局有变动，使用旧编译产物的项目需要重建。
 - 帧同步在提交时复制输入和快照值。场景热更新把路径、预制体和版本作为一条记录替换。皮肤优先级调整使用原地交换，保留用户覆盖层。已有场景和存档的磁盘格式不变。
 - `be test OfficialLibraries SharedLibraries` 在独立目录中使用 `tests/wang.toml` 和仓库内的库源码。发布包自身的 `wang.toml` 与 `wang.lock` 仍决定其独立构建时的依赖。`be test SceneFormat` 会为本次测试生成配对的 BE2 和 BEM3 数据。

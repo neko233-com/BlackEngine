@@ -11,11 +11,13 @@
 - RFC 6901 `Pointer` / `HasPointer`，支持 `~0` / `~1` 反转义
 - 非法文档通过 `Doc.Error` 显式拒绝
 
+对象和数组在插入与读取后共享内容。覆盖已有键时，键的位置保持不变。非法指针转义或数组下标会让 `Pointer` 返回 null，`HasPointer` 返回 false。
+
 ## 依赖示例
 
 ```toml
 [dependencies]
-json = { git = "https://github.com/neko233-com/wang-json", tag = "v0.1.0" }
+json = { git = "https://github.com/neko233-com/wang-json", tag = "v0.1.1" }
 ```
 
 ```wang

@@ -1,7 +1,5 @@
 // wang-deflate — clean-room DEFLATE (RFC 1951), zlib (RFC 1950) and gzip (RFC 1952)
-// decompression over lowercase hex byte windows. Depends on wang-bytes and wang-crc.
-//
-// Scope: decompression only. Compression/writing is intentionally not claimed yet.
+// compression and decompression over hex byte windows. Depends on wang-bytes and wang-crc.
 
 import bytes;
 import crc;
@@ -268,8 +266,32 @@ fn DistanceExtra(sym: int32) -> int32 {
 
 fn DecodeDynamicTables(r: BitReader) -> List<HuffTable> { return r.DecodeDynamicTables(); }
 
+// ByteAt returns zero outside its input window and for invalid nibbles.
+// Reject malformed input before interpreting any header or payload.
+fn HexError(h: string) -> string {
+    if (h.Len() % 2 != 0) { return "odd_hex_length"; }
+    var i: int32 = 0;
+    while (i < h.Len()) {
+        let c = h.Substr(i, 1);
+        if (!((c >= "0" && c <= "9") || (c >= "a" && c <= "f"))) { return "invalid_hex"; }
+        i += 1;
+    }
+    return "";
+}
+
+fn InvalidInput(reason: string) -> InflateResult {
+    return new InflateResult { Ok: false, Error: reason, Hex: "", ConsumedBytes: 0, OutputBytes: 0 };
+}
+
 pub fn InflateRaw(compressedHex: string, expectedSize: int32) -> InflateResult {
-    let r: BitReader = new BitReader { Hex: compressedHex.ToLower(), BytePos: 0, BitPos: 0, Error: "" };
+    let h = compressedHex.ToLower();
+    let error = HexError(h);
+    if (error != "") { return InvalidInput(error); }
+    return InflateBody(h, expectedSize);
+}
+
+fn InflateBody(h: string, expectedSize: int32) -> InflateResult {
+    let r: BitReader = new BitReader { Hex: h, BytePos: 0, BitPos: 0, Error: "" };
     let output: List<int64> = List.New();
     let fixedLit = Rc.New(BuildHuffman(FixedLiteralLengths()));
     let fixedDist = Rc.New(BuildHuffman(FixedDistanceLengths()));
@@ -284,10 +306,12 @@ pub fn InflateRaw(compressedHex: string, expectedSize: int32) -> InflateResult {
         finalBlock = bfinal == 1;
         if (btype == 0) {
             AlignToByte(r);
+            if (r.BytePos + 4 > h.Len() / 2) { r.Error = "unexpected_eof"; break; }
             let len: int32 = bytes.ReadU16LE(r.Hex, r.BytePos as int64) as int32;
             let nlen: int32 = bytes.ReadU16LE(r.Hex, (r.BytePos + 2) as int64) as int32;
             if ((len + nlen) != 65535) { r.Error = "bad_stored_nlen"; break; }
             r.BytePos += 4;
+            if (r.BytePos + len > h.Len() / 2) { r.Error = "unexpected_eof"; break; }
             var k: int32 = 0;
             while (k < len) {
                 output.Push(bytes.ByteAt(r.Hex, r.BytePos as int64));
@@ -356,6 +380,8 @@ pub fn InflateRaw(compressedHex: string, expectedSize: int32) -> InflateResult {
 
 pub fn InflateZlib(zlibHex: string) -> InflateResult {
     let h: string = zlibHex.ToLower();
+    let error = HexError(h);
+    if (error != "") { return InvalidInput(error); }
     if (h.Len() < 12) {
         return new InflateResult { Ok: false, Error: "truncated_zlib_header", Hex: "", ConsumedBytes: 0, OutputBytes: 0 };
     }
@@ -367,10 +393,11 @@ pub fn InflateZlib(zlibHex: string) -> InflateResult {
     if ((cmf * 256 + flg) % 31 != 0) {
         return new InflateResult { Ok: false, Error: "bad_zlib_checksum", Hex: "", ConsumedBytes: 0, OutputBytes: 0 };
     }
-    var start: int32 = 2;
-    if ((flg / 32) % 2 == 1) { start = 6; } // FDICT bit 5
-    let body: string = bytes.SliceBytes(h, start as int64, h.Len() / 2 - start);
-    let raw: InflateResult = InflateRaw(body, -1);
+    if (cmf / 16 > 7) { return InvalidInput("invalid_zlib_window"); }
+    if ((flg / 32) % 2 == 1) { return InvalidInput("unsupported_zlib_dictionary"); }
+    let start: int32 = 2;
+    let body: string = bytes.SliceBytes(h, start as int64, h.Len() / 2 - start - 4);
+    let raw: InflateResult = InflateBody(body, -1);
     if (!raw.Ok) { return raw; }
     let trailerPos: int64 = (start + raw.ConsumedBytes) as int64;
     let expectedAdler: int64 = bytes.ReadU32BE(h, trailerPos);
@@ -391,6 +418,8 @@ fn SkipUntilZero(h: string, pos: int32) -> int32 {
 
 pub fn InflateGzip(gzipHex: string) -> InflateResult {
     let h: string = gzipHex.ToLower();
+    let error = HexError(h);
+    if (error != "") { return InvalidInput(error); }
     if (h.Len() < 20 || bytes.SliceBytes(h, 0, 2) != "1f8b") {
         return new InflateResult { Ok: false, Error: "not_gzip", Hex: "", ConsumedBytes: 0, OutputBytes: 0 };
     }
@@ -399,11 +428,13 @@ pub fn InflateGzip(gzipHex: string) -> InflateResult {
         return new InflateResult { Ok: false, Error: "unsupported_gzip_method", Hex: "", ConsumedBytes: 0, OutputBytes: 0 };
     }
     let flags: int64 = bytes.ByteAt(h, 3);
+    if (flags >= 32) { return InvalidInput("reserved_gzip_flags"); }
     var pos: int32 = 10;
     if ((flags / 4) % 2 == 1) { // FEXTRA bit 2
         if (pos + 2 > h.Len() / 2) { return new InflateResult { Ok: false, Error: "truncated_extra", Hex: "", ConsumedBytes: 0, OutputBytes: 0 }; }
         let xlen: int32 = bytes.ReadU16LE(h, pos as int64) as int32;
         pos += 2 + xlen;
+        if (pos > h.Len() / 2) { return InvalidInput("truncated_extra"); }
     }
     if ((flags / 8) % 2 == 1) { // FNAME bit 3
         pos = SkipUntilZero(h, pos);
@@ -419,7 +450,7 @@ pub fn InflateGzip(gzipHex: string) -> InflateResult {
         return new InflateResult { Ok: false, Error: "truncated_gzip_trailer", Hex: "", ConsumedBytes: 0, OutputBytes: 0 };
     }
     let body: string = bytes.SliceBytes(h, pos as int64, total - 8 - pos);
-    let raw: InflateResult = InflateRaw(body, -1);
+    let raw: InflateResult = InflateBody(body, -1);
     if (!raw.Ok) { return raw; }
     let trailerPos: int64 = (pos + raw.ConsumedBytes) as int64;
     let expectedCrc: int64 = bytes.ReadU32LE(h, trailerPos);
@@ -929,8 +960,9 @@ fn EncodeDynamic(h: string, n: int32, tokens: List<Token>) -> string {
 pub fn CompressRaw(inputHex: string) -> PackResult {
     let h: string = inputHex.ToLower();
     let n: int32 = (h.Len() / 2) as int32;
-    if (h.Len() % 2 != 0) {
-        return new PackResult { Ok: false, Error: "odd_hex_length", Hex: "", InputBytes: n, OutputBytes: 0 };
+    let error = HexError(h);
+    if (error != "") {
+        return new PackResult { Ok: false, Error: error, Hex: "", InputBytes: n, OutputBytes: 0 };
     }
     if (n == 0) {
         let sink: BitSink = NewBitSink();

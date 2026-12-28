@@ -8,7 +8,7 @@ Pure-Wang decompression for **raw DEFLATE (RFC 1951)**, **zlib (RFC 1950)**, and
 
 ## Status
 
-v0.3.0 implements full decompression and dynamic-Huffman compression:
+v0.3.1 rejects truncated stored blocks, malformed hex, preset zlib dictionaries and reserved gzip flags. It supports the following operations.
 
 - Stored, fixed-Huffman, and dynamic-Huffman DEFLATE blocks
 - LZ77 length/distance copies, including overlapping back-references
@@ -31,7 +31,7 @@ import deflate;
 
 let raw = deflate.InflateRaw(compressedHex, -1);
 if (!raw.Ok) {
-    panic(raw.Error);
+    Panic(raw.Error);
 }
 
 let z = deflate.InflateZlib(zlibHex);

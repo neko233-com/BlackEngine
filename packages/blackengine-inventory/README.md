@@ -14,7 +14,7 @@ Part of the `BlackEngine-*` engine library family. Depends on `wang-json` (`wjso
 - `RemoveItem`, `Count`, `AvailableCount`, `CanAdd`
 - Slots can be locked (`SetSlotLocked`): locked stacks are skipped by auto-add, auto-remove and moves
 - `MoveItem` across containers with capacity/weight checks
-- Recipes with `CanCraft` and transactional `Craft` (rolls back inputs if output cannot fit)
+- Recipes with `CanCraft` and transactional `Craft` (rolls back inputs if output cannot fit). Repeated ingredients count toward one combined requirement.
 - Event log (`DrainEvents`) and JSON config loader
 - Default resources under `src/resources/` and test fixtures under `tests/resources/`
 
@@ -50,7 +50,7 @@ BlackEngine-Inventory/
 ## Resources and Testing
 
 - Default resources: `src/resources/manifest.json`, `src/resources/default-inventory.json`; test fixture `tests/resources/sample-inventory.json`
-- Tests: Inventory.test.wang (2), Resources.test.wang (1), Fixture.test.wang (1)
+- Tests: Inventory.test.wang (3), Resources.test.wang (1), Fixture.test.wang (1)
 - Run from the library root:
 
 ```bash

@@ -11,7 +11,7 @@ BlackEngine 输入动作系统：上下文栈、多按键动作绑定、改键�
 - Context stack (`PushContext`, `PopContext`, `ActiveContexts`): topmost context overrides an action, lower contexts remain as fallback
 - Multiple key/button codes per action (`Bind`, `Unbind`, `Rebind`, `BoundCode`)
 - Per-frame raw input feed (`Press`, `Release`, `Update(dtMs)`)
-- Buffered presses (`WasPressed`, `BufferWindowMs`, `Consume`) survive short frame gaps
+- 按键缓冲（`WasPressed`、`BufferWindowMs`、`Consume`）设为 0 时仅按下当帧有效。移除动作的最后一个绑定会清除按住状态和缓冲。
 - Queries `IsDown`, `WasReleased`, 1D `Axis`; event log (`DrainEvents`)
 - JSON config loader for contexts, bindings and initial stack
 - Default resources under `src/resources/` and test fixtures under `tests/resources/`
@@ -49,7 +49,7 @@ BlackEngine-Input/
 ## 资源与测试
 
 - 默认资源：`src/resources/manifest.json`, `src/resources/default-input.json`; test fixture `tests/resources/sample-input.json`
-- 测试：Input.test.wang (2), Resources.test.wang (1), Fixture.test.wang (1)
+- 测试：Input.test.wang (4), Resources.test.wang (1), Fixture.test.wang (1)
 - 在库根目录运行：
 
 ```bash
