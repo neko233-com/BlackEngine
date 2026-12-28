@@ -13,25 +13,143 @@ pub class Extension {
     target: string;     // inspector type, "*" for fallback
     enabled: bool;
     checked: bool;
+
+    fn BindChord(chord: string) { self.shortcut = chord; }
 }
 
+class ExtensionStore { items: List<Extension>; missing: Extension; }
+
 pub class Registry {
+    // Lookup returns live handles. Keep their storage for the owner lifetime.
+    storage: Rc<ExtensionStore>;
     entries: List<Extension>;  // declaration order, read-only to hosts
     missing: Extension;       // sentinel shared by failed queries
     queue: List<int64>;
     head: int64;
     pending: int64;
     last_error: string;
+
+    fn Reject(message: string) -> bool {
+        self.last_error = message;
+        return false;
+    }
+
+    fn AssignChord(entry: Extension, shortcut: string) -> bool {
+        let chord = Canonical(shortcut);
+        if (shortcut != "" && chord == "") { return Reject(self, "invalid shortcut"); }
+        let other = ByChord(self, chord);
+        if (other.id != 0 && other.id != entry.id) { return Reject(self, "duplicate shortcut"); }
+        entry.BindChord(chord);
+        self.last_error = "";
+        return true;
+    }
+
+    fn Register(owner: int64, id: int64, kind: string,
+                    path: string, shortcut: string, target: string) -> bool {
+        if (self.queue.Len() == 0) { return Reject(self, "invalid queue capacity"); }
+        if (owner < 1 || id < 1) { return Reject(self, "owner and id must be positive"); }
+        if (kind != "menu" && kind != "window" && kind != "inspector") {
+            return Reject(self, "unknown extension kind");
+        }
+        if (ValidPath(path) == false) { return Reject(self, "invalid extension path"); }
+        if (kind == "inspector" && (target == "" || target != target.Trim())) {
+            return Reject(self, "invalid inspector target");
+        }
+        var i: int32 = 0;
+        while (i < self.entries.Len()) {
+            let old = self.entries.Get(i);
+            if (old.id == id) { return Reject(self, "duplicate extension id"); }
+            if (old.kind == "inspector" && kind == "inspector" && old.target == target) {
+                return Reject(self, "duplicate inspector target");
+            }
+            if (old.kind != "inspector" && kind != "inspector" && old.path == path) {
+                return Reject(self, "duplicate menu path");
+            }
+            i += 1;
+        }
+        let entry = new Extension {
+            owner: owner, id: id, kind: kind, path: path, shortcut: "",
+            target: target, enabled: true, checked: false,
+        };
+        if (AssignChord(self, entry, shortcut) == false) { return false; }
+        self.entries.Push(entry);
+        return true;
+    }
+
+    fn Cancel(id: int64) {
+        var kept: int64 = 0;
+        var i: int64 = 0;
+        while (i < self.pending) {
+            let next = self.queue.Get(Slot(self, i));
+            if (next != id) {
+                if (i != kept) { self.queue.Set(Slot(self, kept), next); }
+                kept += 1;
+            }
+            i += 1;
+        }
+        self.pending = kept;
+    }
+
+    fn SetEnabled(id: int64, enabled: bool) -> bool {
+        let entry = Find(self, id);
+        if (entry.id == 0) { return Reject(self, "unknown extension"); }
+        if (enabled == false) { Cancel(self, id); }
+        entry.enabled = enabled;
+        self.last_error = "";
+        return true;
+    }
+
+    fn SetChecked(id: int64, checked: bool) -> bool {
+        let entry = Find(self, id);
+        if (entry.id == 0) { return Reject(self, "unknown extension"); }
+        entry.checked = checked;
+        self.last_error = "";
+        return true;
+    }
+
+    fn Unregister(owner: int64) -> int64 {
+        var count: int64 = 0;
+        var i: int64 = self.entries.Len() as int64;
+        while (i > 0) {
+            i -= 1;
+            let entry = self.entries.Get(i as int32);
+            if (entry.owner == owner) {
+                Cancel(self, entry.id);
+                // Invalidate held handles before a replacement reuses this id.
+                entry.enabled = false;
+                entry.owner = 0;
+                self.entries.Remove(i as int32);
+                count += 1;
+            }
+        }
+        self.last_error = "";
+        return count;
+    }
+
+    fn Enqueue(entry: Extension) -> bool {
+        if (entry.id == 0) { return Reject(self, "unknown extension"); }
+        if (entry.enabled == false) { return Reject(self, "extension disabled"); }
+        if (self.pending >= self.queue.Len()) { return Reject(self, "extension queue full"); }
+        self.queue.Set(Slot(self, self.pending), entry.id);
+        self.pending += 1;
+        self.last_error = "";
+        return true;
+    }
+
+    fn Poll() -> int64 {
+        if (self.pending == 0) { return 0; }
+        let id = self.queue.Get(self.head as int32);
+        self.head = Slot(self, 1) as int64;
+        self.pending -= 1;
+        return id;
+    }
 }
 
 pub interface ExtensionHandler {
     fn Execute(id: int64);
 }
 
-fn Reject(r: Registry, message: string) -> bool {
-    r.last_error = message;
-    return false;
-}
+fn Reject(r: Registry, message: string) -> bool { return r.Reject(message); }
 
 // Invalid capacities produce an inert registry and a diagnostic.
 pub fn RegistryNew(capacity: int64) -> Registry {
@@ -39,8 +157,9 @@ pub fn RegistryNew(capacity: int64) -> Registry {
         owner: 0, id: 0, kind: "", path: "", shortcut: "", target: "",
         enabled: false, checked: false,
     };
+    let items: List<Extension> = List.New();
     let r = new Registry {
-        entries: List.New(), missing: none, queue: List.New(),
+        storage: Rc.New(new ExtensionStore { items: items, missing: none }), entries: items, missing: none, queue: List.New(),
         head: 0, pending: 0, last_error: "",
     };
     if (capacity < 1 || capacity > 65536) {
@@ -58,19 +177,19 @@ pub fn RegistryNew(capacity: int64) -> Registry {
 pub fn Find(r: Registry, id: int64) -> Extension {
     var i: int32 = 0;
     while (i < r.entries.Len()) {
-        let entry = r.entries.Get(i);
+        let entry = r.storage.Get().items.Get(i);
         if (entry.id == id) { return entry; }
         i += 1;
     }
-    return r.missing;
+    return r.storage.Get().missing;
 }
 
 pub fn Inspector(r: Registry, target: string) -> Extension {
-    var fallback = r.missing;
+    var fallback = r.storage.Get().missing;
     if (target == "") { return fallback; }
     var i: int32 = 0;
     while (i < r.entries.Len()) {
-        let entry = r.entries.Get(i);
+        let entry = r.storage.Get().items.Get(i);
         if (entry.kind == "inspector" && entry.enabled) {
             if (entry.target == target) { return entry; }
             if (entry.target == "*") { fallback = entry; }
@@ -104,24 +223,16 @@ fn ByChord(r: Registry, chord: string) -> Extension {
     if (chord != "") {
         var i: int32 = 0;
         while (i < r.entries.Len()) {
-            let entry = r.entries.Get(i);
+            let entry = r.storage.Get().items.Get(i);
             if (entry.shortcut == chord) { return entry; }
             i += 1;
         }
     }
-    return r.missing;
+    return r.storage.Get().missing;
 }
 
 // Assign a chord only after conflict checks so a failed edit is atomic.
-fn AssignChord(r: Registry, entry: Extension, shortcut: string) -> bool {
-    let chord = Canonical(shortcut);
-    if (shortcut != "" && chord == "") { return Reject(r, "invalid shortcut"); }
-    let other = ByChord(r, chord);
-    if (other.id != 0 && other.id != entry.id) { return Reject(r, "duplicate shortcut"); }
-    entry.shortcut = chord;
-    r.last_error = "";
-    return true;
-}
+fn AssignChord(r: Registry, entry: Extension, shortcut: string) -> bool { return r.AssignChord(entry, shortcut); }
 
 pub fn Rebind(r: Registry, id: int64, shortcut: string) -> bool {
     let entry = Find(r, id);
@@ -130,36 +241,7 @@ pub fn Rebind(r: Registry, id: int64, shortcut: string) -> bool {
 }
 
 pub fn Register(r: Registry, owner: int64, id: int64, kind: string,
-                path: string, shortcut: string, target: string) -> bool {
-    if (r.queue.Len() == 0) { return Reject(r, "invalid queue capacity"); }
-    if (owner < 1 || id < 1) { return Reject(r, "owner and id must be positive"); }
-    if (kind != "menu" && kind != "window" && kind != "inspector") {
-        return Reject(r, "unknown extension kind");
-    }
-    if (ValidPath(path) == false) { return Reject(r, "invalid extension path"); }
-    if (kind == "inspector" && (target == "" || target != target.Trim())) {
-        return Reject(r, "invalid inspector target");
-    }
-    var i: int32 = 0;
-    while (i < r.entries.Len()) {
-        let old = r.entries.Get(i);
-        if (old.id == id) { return Reject(r, "duplicate extension id"); }
-        if (old.kind == "inspector" && kind == "inspector" && old.target == target) {
-            return Reject(r, "duplicate inspector target");
-        }
-        if (old.kind != "inspector" && kind != "inspector" && old.path == path) {
-            return Reject(r, "duplicate menu path");
-        }
-        i += 1;
-    }
-    let entry = new Extension {
-        owner: owner, id: id, kind: kind, path: path, shortcut: "",
-        target: target, enabled: true, checked: false,
-    };
-    if (AssignChord(r, entry, shortcut) == false) { return false; }
-    r.entries.Push(entry);
-    return true;
-}
+                path: string, shortcut: string, target: string) -> bool { return r.Register(owner, id, kind, path, shortcut, target); }
 
 fn Slot(r: Registry, offset: int64) -> int32 {
     let index = (r.head + offset) % (r.queue.Len() as int64);
@@ -168,65 +250,15 @@ fn Slot(r: Registry, offset: int64) -> int32 {
 
 // Compact the ring in FIFO order, including the wrapped segment. Reusing an
 // id after unloading must never deliver an event from the previous owner.
-fn Cancel(r: Registry, id: int64) {
-    var kept: int64 = 0;
-    var i: int64 = 0;
-    while (i < r.pending) {
-        let next = r.queue.Get(Slot(r, i));
-        if (next != id) {
-            if (i != kept) { r.queue.Set(Slot(r, kept), next); }
-            kept += 1;
-        }
-        i += 1;
-    }
-    r.pending = kept;
-}
+fn Cancel(r: Registry, id: int64) { r.Cancel(id); }
 
-pub fn SetEnabled(r: Registry, id: int64, enabled: bool) -> bool {
-    let entry = Find(r, id);
-    if (entry.id == 0) { return Reject(r, "unknown extension"); }
-    if (enabled == false) { Cancel(r, id); }
-    entry.enabled = enabled;
-    r.last_error = "";
-    return true;
-}
+pub fn SetEnabled(r: Registry, id: int64, enabled: bool) -> bool { return r.SetEnabled(id, enabled); }
 
-pub fn SetChecked(r: Registry, id: int64, checked: bool) -> bool {
-    let entry = Find(r, id);
-    if (entry.id == 0) { return Reject(r, "unknown extension"); }
-    entry.checked = checked;
-    r.last_error = "";
-    return true;
-}
+pub fn SetChecked(r: Registry, id: int64, checked: bool) -> bool { return r.SetChecked(id, checked); }
 
-pub fn Unregister(r: Registry, owner: int64) -> int64 {
-    var count: int64 = 0;
-    var i: int64 = r.entries.Len() as int64;
-    while (i > 0) {
-        i -= 1;
-        let entry = r.entries.Get(i as int32);
-        if (entry.owner == owner) {
-            Cancel(r, entry.id);
-            // Invalidate held handles before a replacement reuses this id.
-            entry.enabled = false;
-            entry.owner = 0;
-            r.entries.Remove(i as int32);
-            count += 1;
-        }
-    }
-    r.last_error = "";
-    return count;
-}
+pub fn Unregister(r: Registry, owner: int64) -> int64 { return r.Unregister(owner); }
 
-fn Enqueue(r: Registry, entry: Extension) -> bool {
-    if (entry.id == 0) { return Reject(r, "unknown extension"); }
-    if (entry.enabled == false) { return Reject(r, "extension disabled"); }
-    if (r.pending >= r.queue.Len()) { return Reject(r, "extension queue full"); }
-    r.queue.Set(Slot(r, r.pending), entry.id);
-    r.pending += 1;
-    r.last_error = "";
-    return true;
-}
+fn Enqueue(r: Registry, entry: Extension) -> bool { return r.Enqueue(entry); }
 
 pub fn Trigger(r: Registry, id: int64) -> bool {
     return Enqueue(r, Find(r, id));
@@ -239,20 +271,14 @@ pub fn InvokeShortcut(r: Registry, shortcut: string) -> bool {
 pub fn InvokeMenu(r: Registry, path: string) -> bool {
     var i: int32 = 0;
     while (i < r.entries.Len()) {
-        let entry = r.entries.Get(i);
+        let entry = r.storage.Get().items.Get(i);
         if (entry.kind != "inspector" && entry.path == path) { return Enqueue(r, entry); }
         i += 1;
     }
     return Reject(r, "unknown menu path");
 }
 
-pub fn Poll(r: Registry) -> int64 {
-    if (r.pending == 0) { return 0; }
-    let id = r.queue.Get(r.head as int32);
-    r.head = Slot(r, 1) as int64;
-    r.pending -= 1;
-    return id;
-}
+pub fn Poll(r: Registry) -> int64 { return r.Poll(); }
 
 // A single dispatch per call lets hosts set their own event budget.
 pub fn DispatchNext(r: Registry, handler: ExtensionHandler) -> int64 {
