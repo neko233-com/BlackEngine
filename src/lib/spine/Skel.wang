@@ -60,7 +60,7 @@ class Reader{
         else if(m.version.StartsWith("4.3.")){self.version=43;}
         else{self.Bad("expected Spine 4.1-4.3 binary, got "+m.version);return;}
         m.x=self.Num();m.y=self.Num();m.w=self.Num();m.h=self.Num();
-        if(self.version>=42){self.Skip(4);}self.extra=self.Byte()!=0;
+        m.modern=self.version==43;if(self.version>=42){m.unit=self.Num();}self.extra=self.Byte()!=0;
         if(self.extra){self.Skip(4);self.Str();self.Str();}
         let n=self.Limit(131072);
         for i in 0..n{if(m.error!=""){return;}self.strings.Push(self.Str());}
@@ -75,7 +75,7 @@ class Reader{
             b.length=self.Num();
             if(self.version<43){b.inherit=self.Byte();}
             if(b.inherit>4){self.Bad("invalid inheritance");return;}
-            self.Skip(1);
+            b.required=self.Byte()!=0;
             if(self.extra){
                 self.Skip(4);
                 if(self.version>=42){self.Str();if(self.version==43){self.Skip(8);}self.Skip(1);}
@@ -83,74 +83,109 @@ class Reader{
         }
         let ns=self.Limit(4096);
         for i in 0..ns{
-            let label=self.Str();let bone=self.Limit(nb-1);let color=self.Word();self.Skip(4);
+            let label=self.Str();let bone=self.Limit(nb-1);let color=self.Word();let dark=self.Word();
             let setup=self.Ref();let blend=self.Limit(3);
-            m.AddSlot(label,bone,setup,color,blend);
+            m.AddSlot(label,bone,setup,color,blend);if(m.error!=""){return;}
+            if(dark!=4294967295){m.slots.Get(i).dark=dark%16777216;}
             if(self.extra && self.version>=42){self.Skip(1);}if(m.error!=""){return;}
         }
     }
+    fn BinarySpring(index:int32){
+        let c=self.m.rules.Get(index);
+        c.target=self.Limit(self.m.bones.Len()-1);
+        let flags=self.Byte();c.required=Flag(flags,1);
+        c.offset.Set(1,self.Maybe(flags,2));c.offset.Set(2,self.Maybe(flags,4));c.offset.Set(0,self.Maybe(flags,8));
+        var stretch=self.Maybe(flags,16);
+        if(stretch< -2.0){c.mode=2;stretch= -2.0-stretch;}else if(stretch<0.0){c.mode=1;stretch= -1.0-stretch;}
+        c.offset.Set(3,stretch);c.offset.Set(5,self.Maybe(flags,32));
+        if(Flag(flags,64)){c.spring.limit=self.Num();}
+        let fps=self.Byte();if(fps<1){self.Bad("invalid physics frequency");return;}c.spring.dt=1.0/(fps as float64);
+        for k in 9..15{if(k!=12 || Flag(flags,128)){c.setup.Set(k,self.Num());}}
+        c.globals=self.Byte();if(Flag(c.globals,128)){c.setup.Set(0,self.Num());}
+    }
     fn Rules(){
         let m=self.m;
-        var sections:int32=4;if(self.version==41){sections=3;}else if(self.version==43){sections=1;}
+        var sections:int32=4;if(self.version==41){sections=3;}else if(m.modern){sections=1;}
         for section in 0..sections{
             let count=self.Limit(1024);
-            if(section==3 && count>0){self.Bad("physics constraints not supported");return;}
-            if(count>0){m.Warn("approximate constraints");}
             for i in 0..count{
                 if(m.error!=""){return;}
-                self.Str();var order=i;var kind=section;
-                if(self.version==43){
-                    let typeCode=self.Byte();if(typeCode>2){self.Bad("unsupported constraint");return;}
-                    if(typeCode==1){kind=2;}else if(typeCode==2){kind=1;}
+                let name=self.Str();var order=i;var kind=section;var required=false;
+                if(m.modern){
+                    let op=self.Byte();if(op>4){self.Bad("unsupported constraint "+ToString(op));return;}
+                    kind=[0,2,1,3,4].Get(op);
                 }else{
-                    order=self.Limit(4096);
-                    if(kind==2 || self.version==41){self.Skip(1);}
+                    order=self.Limit(4096);if(kind==2 || self.version==41){required=self.Byte()!=0;}
                 }
-                let c=data.Rule(kind,order,0);
+                let c=data.Rule(kind,order,0);c.name=name;c.required=required;m.rules.Push(c);
+                if(kind==4){
+                    let cfg=self.Byte();c.required=Flag(cfg,1);c.loop=Flag(cfg,2);c.additive=Flag(cfg,4);
+                    c.setup.Set(7,self.Maybe(cfg,8));
+                    if(!Flag(cfg,16)){c.setup.Set(0,0.0);}else if(Flag(cfg,32)){c.setup.Set(0,self.Num());}
+                    if(Flag(cfg,64)){
+                        c.local=Flag(cfg,128);c.target=self.Limit(m.bones.Len()-1);c.origin=self.Num();c.driver=self.Byte();
+                        c.bias=self.Num();c.slope=self.Num();
+                    }
+                    continue;
+                }
+                if(kind==3){self.BinarySpring(m.rules.Len()-1);continue;}
                 let n=self.Limit(2048);
                 for j in 0..n{c.bones.Push(self.Limit(m.bones.Len()-1));}
                 c.target=self.Limit(4095);
                 if(self.version==41){
                     if(kind==0){
-                        c.mix=self.Num();self.Skip(4);if(self.Byte()!=1){c.bend= -1.0;}self.Skip(3);
+                        c.setup.Set(0,self.Num());c.setup.Set(6,self.Num());if(self.Byte()!=1){c.setup.Set(15,-1.0);}
+                        c.setup.Set(16,self.Byte() as float64);c.setup.Set(17,self.Byte() as float64);c.mode=self.Byte();
                     }else if(kind==1){
-                        self.Skip(2);c.turn=self.Num();c.x=self.Num();c.y=self.Num();self.Skip(12);
-                        c.mix=self.Num();c.mx=self.Num();c.my=self.Num();self.Skip(12);
+                        c.local=self.Byte()!=0;c.localTarget=c.local;c.additive=self.Byte()!=0;
+                        for k in 0..6{c.offset.Set(k,self.Num());}for k in 0..6{c.setup.Set(k,self.Num());}
                     }else{
-                        self.Var();self.Var();self.Var();c.turn=self.Num();self.Num();c.spacing=self.Num();
-                        c.mix=self.Num();c.mx=self.Num();c.my=self.Num();
+                        c.positionMode=self.Limit(1);c.spacingMode=self.Limit(3);c.rotateMode=self.Limit(2);
+                        c.offset.Set(0,self.Num());c.setup.Set(7,self.Num());c.setup.Set(8,self.Num());
+                        for k in 0..3{c.setup.Set(k,self.Num());}
                     }
-                    m.rules.Push(c);continue;
+                    continue;
                 }
-                let flags=self.Byte();
+                let flags=self.Byte();if(kind!=2 || m.modern){c.required=Flag(flags,1);}
                 if(kind==0){
-                    if(self.version==43){
-                        if(Flag(flags,2)){self.Skip(1);}if(Flag(flags,4)){c.bend= -1.0;}
-                    }else if(!Flag(flags,2)){c.bend= -1.0;}
-                    if(!Flag(flags,32)){c.mix=0.0;}else if(Flag(flags,64)){c.mix=self.Num();}
-                    self.Maybe(flags,128);
-                }else if(kind==1 && self.version==43){
-                    for src in 0..(flags/32){
-                        self.Skip(5);let nout=self.Byte();self.Skip(nout*13);
+                    if(m.modern){
+                        if(Flag(flags,2)){c.mode=self.Byte();}if(Flag(flags,4)){c.setup.Set(15,-1.0);}
+                        if(Flag(flags,8)){c.setup.Set(16,1.0);}if(Flag(flags,16)){c.setup.Set(17,1.0);}
+                    }else{
+                        if(!Flag(flags,2)){c.setup.Set(15,-1.0);}if(Flag(flags,4)){c.setup.Set(16,1.0);}
+                        if(Flag(flags,8)){c.setup.Set(17,1.0);}if(Flag(flags,16)){c.mode=1;}
                     }
-                    let offsets=self.Byte();
-                    c.turn=self.Maybe(offsets,1);c.x=self.Maybe(offsets,2);c.y=self.Maybe(offsets,4);
-                    self.Maybe(offsets,8);self.Maybe(offsets,16);self.Maybe(offsets,32);
-                    let mixes=self.Byte();
-                    c.mix=self.Maybe(mixes,1);c.mx=self.Maybe(mixes,2);c.my=self.Maybe(mixes,4);
-                    self.Maybe(mixes,8);self.Maybe(mixes,16);self.Maybe(mixes,32);
+                    if(!Flag(flags,32)){c.setup.Set(0,0.0);}else if(Flag(flags,64)){c.setup.Set(0,self.Num());}
+                    c.setup.Set(6,self.Maybe(flags,128));
+                }else if(kind==1 && m.modern){
+                    c.local=Flag(flags,2);c.localTarget=Flag(flags,4);c.additive=Flag(flags,8);c.clamp=Flag(flags,16);
+                    for f in 0..(flags/32){
+                        let src=self.Byte();let base=self.Num();let size=self.Byte();
+                        for j in 0..size{
+                            let dst=self.Byte();let offset=self.Num();let hi=self.Num();let scale=self.Num();
+                            if(src>5 || dst>5){self.Bad("invalid transform channel");return;}
+                            c.mapping.Push(new data.Mapping{src:src,dst:dst,input:base,offset:offset,limit:hi,factor:scale});
+                        }
+                    }
+                    let offsets=self.Byte();var mask:int32=1;
+                    for k in 0..6{c.offset.Set(k,self.Maybe(offsets,mask));mask*=2;}
+                    let mixes=self.Byte();mask=1;for k in 0..6{c.setup.Set(k,self.Maybe(mixes,mask));mask*=2;}
                 }else if(kind==1){
-                    c.turn=self.Maybe(flags,8);c.x=self.Maybe(flags,16);c.y=self.Maybe(flags,32);
-                    self.Maybe(flags,64);self.Maybe(flags,128);
-                    let more=self.Byte();self.Maybe(more,1);
-                    c.mix=self.Maybe(more,2);c.mx=self.Maybe(more,4);c.my=self.Maybe(more,8);
-                    self.Maybe(more,16);self.Maybe(more,32);self.Maybe(more,64);
+                    c.local=Flag(flags,2);c.localTarget=c.local;c.additive=Flag(flags,4);
+                    var mask:int32=8;for k in 0..5{c.offset.Set(k,self.Maybe(flags,mask));mask*=2;}
+                    let more=self.Byte();c.offset.Set(5,self.Maybe(more,1));mask=2;
+                    for k in 0..6{c.setup.Set(k,self.Maybe(more,mask));mask*=2;}
                 }else{
-                    c.turn=self.Maybe(flags,128);self.Num();c.spacing=self.Num();c.mix=self.Num();c.mx=self.Num();c.my=self.Num();
+                    var bits=flags;if(m.modern){bits/=2;}
+                    c.positionMode=bits%2;c.spacingMode=bits/2%4;c.rotateMode=bits/8%4;
+                    c.offset.Set(0,self.Maybe(flags,128));c.setup.Set(7,self.Num());c.setup.Set(8,self.Num());
+                    for k in 0..3{c.setup.Set(k,self.Num());}
                 }
-                m.rules.Push(c);
             }
         }
+    }
+    fn Sequence(i:int32){
+        let p=self.m.pieces.Get(i);p.amount=self.Limit(4096);p.first=self.Limit(1000000);p.digits=self.Limit(32);p.setupIndex=self.Limit(4095);
     }
     fn Vertices(index:int32,weighted:bool,legacyCount:int32){
         let piece=self.m.pieces.Get(index);
@@ -195,16 +230,17 @@ class Reader{
             if(kind==3){
                 a.ownerName=self.Ref();a.parent=self.Ref();self.Skip(1);
             }
-            if(self.Byte()!=0){self.Bad("sequence attachments not supported");return;}
+            if(self.Byte()!=0){self.Sequence(idx);}
             if(self.extra && kind!=0){
                 if(kind==2){let count=self.Limit(393210);self.Skip(2*count);}
                 a.w=self.Num();a.h=self.Num();
             }
-        }else if(kind==4 || kind==1){
-            if(kind==4){self.Skip(2);}
+        }else if(kind==4 || kind==1 || kind==6){
+            if(kind==4){a.closed=self.Byte()!=0;a.constant=self.Byte()!=0;}
+            if(kind==6){a.endSlot=self.Limit(m.slots.Len()-1);}
             let n=self.Limit(65535);let weighted=self.Byte()!=0;
             self.Vertices(idx,weighted,n);
-            if(kind==4){self.Skip((n/3)*4);}
+            if(kind==4){for z in 0..(n/3){a.lengths.Push(self.Num());}}
             if(self.extra){self.Skip(4);}
         }else if(kind==5){self.Skip(12);if(self.extra){self.Skip(4);}}
         else{self.Bad("unsupported legacy attachment");}
@@ -218,7 +254,7 @@ class Reader{
         if(kind==0 || kind==2 || kind==3){
             if(Flag(flags,16)){p.path=self.Ref();}
             if(Flag(flags,32)){p.color=self.Word();}
-            if(Flag(flags,64)){self.Bad("sequence attachments not supported");return;}
+            if(Flag(flags,64)){self.Sequence(idx);}
         }
         if(kind==0){
             p.rotation=self.Maybe(flags,128);p.x=self.Num();p.y=self.Num();
@@ -239,24 +275,31 @@ class Reader{
             if(self.version==43){p.parentSlot=self.Limit(4095);}
             p.skin=self.Limit(511);p.parent=self.Ref();
             if(self.extra){p.w=self.Num();p.h=self.Num();}
-        }else if(kind==4 || kind==1){
+        }else if(kind==4 || kind==1 || kind==6){
+            if(kind==6){p.endSlot=self.Limit(m.slots.Len()-1);p.inverse=m.modern && Flag(flags,64);}
+            if(kind==4){p.closed=Flag(flags,16);p.constant=Flag(flags,32);}
             var weighted=Flag(flags,16);if(kind==4){weighted=Flag(flags,64);}
             self.Vertices(idx,weighted,-1);
-            if(kind==4){self.Skip((p.count/3)*4);}
+            if(kind==4){for z in 0..(p.count/3){p.lengths.Push(self.Num());}}
             if(self.extra){self.Skip(4);}
         }else if(kind==5){self.Skip(12);if(self.extra){self.Skip(4);}}
         else{self.Bad("unsupported attachment kind "+ToString(kind));}
     }
     fn Skin(first:bool){
         let m=self.m;var name="default";
+        let bones:List<int32> = List.New();let rules:List<int32> = List.New();
         if(!first){
             var lists:int32=5;
             if(self.version==41){name=self.Ref();lists=4;}
             else{name=self.Str();if(self.extra){self.Skip(4);}if(self.version==43){lists=2;}}
-            for k in 0..lists{let n=self.Limit(4096);for j in 0..n{self.Var();}}
+            for k in 0..lists{let n=self.Limit(4096);for j in 0..n{
+                let id=self.Limit(4095);
+                if(k==0){bones.Push(id);}else if(m.modern){rules.Push(id);}else{rules.Push(m.RuleIndex(k-1,id));}
+            }}
         }
         let groups=self.Limit(4096);if(first && groups==0){return;}
-        let skin=m.skins.Len();m.AddSkin(name);
+        let skin=m.skins.Len();m.AddSkin(name);if(m.error!=""){return;}
+        let row=m.skins.Get(skin);row.bones=bones;row.rules=rules;
         for i in 0..groups{
             let id=self.Limit(m.slots.Len()-1);let n=self.Limit(32768);
             for j in 0..n{if(m.error!=""){return;}self.Attachment(skin,id);}
@@ -281,21 +324,22 @@ class Reader{
                 var kind=op;var size:int32=1;
                 if(slots){
                     if(op==0){kind=10;}
-                    else if(op==1){size=4;kind=11;m.Warn("animated RGB tint");}
+                    else if(op<=4){size=[0,4,3,7,6].Get(op);kind=[0,15,17,19,40].Get(op);}
                     else if(op==5){kind=11;}
                     else{self.Bad("unsupported slot channel "+ToString(op));return;}
                 }else{
                     if(op==1 || op==4 || op==7){size=2;}
-                    if(op>9){self.Bad("unsupported bone channel");return;}
+                    if(op==10){kind=18;}else if(op>10){self.Bad("unsupported bone channel");return;}
                 }
                 let ch=new data.Channel{target:target,kind:kind,keys:List.New()};clip.channels.Push(ch);
-                if(kind!=10){self.Var();}
+                if(kind!=10 && kind!=18){self.Var();}
                 for k in 0..frames{
                     if(m.error!=""){return;}
                     let time=self.Num();let key=data.NewKey(time,0.0,0.0);
-                    if(kind==10){key.name=self.Ref();}
+                    if(kind==10){key.name=self.Ref();}else if(kind==18){key.offset=self.Byte();}
                     else{
-                        if(kind==11){self.Skip(size-1);key.x=(self.Byte() as float64)/255.0;}
+                        if(kind==11){key.x=(self.Byte() as float64)/255.0;}
+                        else if(slots){for u in 0..size{key.delta.Push((self.Byte() as float64)/255.0);}}
                         else{key.x=self.Num();if(size==2){key.y=self.Num();}}
                         if(k>0){self.Curve(clip.channels.Len()-1,size);}
                     }
@@ -304,21 +348,66 @@ class Reader{
             }
         }
     }
+    fn ControlKeys(id:int32,op:int32,channels:int32){
+        let m=self.m;let clip=m.clips.Get(m.clips.Len()-1);
+        let ch=new data.Channel{target:id,kind:op,keys:List.New()};clip.channels.Push(ch);
+        let n=self.Limit(65536);if(op!=32){self.Var();}
+        for j in 0..n{
+            if(m.error!=""){return;}
+            var flags:int32=0;if(op==20 && self.version!=41){flags=self.Byte();}
+            let key=data.NewKey(self.Num(),0.0,0.0);
+            if(op==20 && self.version!=41){
+                var mix=0.0;if(Flag(flags,1)){mix=1.0;if(Flag(flags,2)){mix=self.Num();}}
+                key.delta.Push(mix);key.delta.Push(self.Maybe(flags,4));
+                var bend= -1.0;if(Flag(flags,8)){bend=1.0;}key.delta.Push(bend);
+                for mask in [16,32]{var on=0.0;if(Flag(flags,mask as int32)){on=1.0;}key.delta.Push(on);}
+                if(j>0){
+                    let prev=ch.keys.Get(j-1);
+                    if(Flag(flags,64)){prev.step=true;}else if(Flag(flags,128)){for z in 0..8{prev.curve.Push(self.Num());}}
+                }
+            }else if(op!=32){
+                for z in 0..channels{key.delta.Push(self.Num());}
+                if(j>0){self.Curve(clip.channels.Len()-1,channels);}
+                if(op==20){
+                    var bend=1.0;if(self.Byte()!=1){bend= -1.0;}key.delta.Push(bend);
+                    key.delta.Push(self.Byte() as float64);key.delta.Push(self.Byte() as float64);
+                }
+            }
+            ch.keys.Push(key);
+        }
+    }
     fn Auxiliary(){
         let m=self.m;
         let ik=self.Limit(2048);
-        if(ik>0){self.Bad("animated IK not supported");return;}
+        for i in 0..ik{let index=self.Limit(4096);self.ControlKeys(m.RuleIndex(0,index),20,2);}
         let transforms=self.Limit(2048);
-        if(transforms>0){m.Warn("timeline transform");}
-        for i in 0..transforms{
-            self.Var();let n=self.Limit(65536);self.Var();
-            for j in 0..n{
-                self.Skip(28);
-                if(j>0 && self.Byte()==2){self.Skip(96);}
-                if(m.error!=""){return;}
+        for i in 0..transforms{let index=self.Limit(4096);self.ControlKeys(m.RuleIndex(1,index),21,6);}
+        let paths=self.Limit(2048);
+        for i in 0..paths{
+            let index=m.RuleIndex(2,self.Limit(4096));let size=self.Limit(3);
+            for j in 0..size{
+                let typeId=self.Byte();if(typeId>2){self.Bad("invalid path channel");return;}
+                if(typeId==2){self.ControlKeys(index,22,3);}else{self.ControlKeys(index,23+typeId,1);}
             }
         }
-        if(self.Var()!=0 || (self.version>=42 && self.Var()!=0) || (self.version==43 && self.Var()!=0)){self.Bad("animated paths, sliders or physics not supported");return;}
+        if(self.version>=42){
+            let dynamics=self.Limit(2048);
+            for i in 0..dynamics{
+                let ordinal=self.Limit(4097);var index=m.rules.Len();if(ordinal>0){index=m.RuleIndex(3,ordinal-1);}
+                let size=self.Limit(32);
+                for j in 0..size{
+                    let op=self.Byte();if(op>8 || op==3){self.Bad("unknown physics channel");return;}
+                    var key=op+25;if(op>3){key-=1;}self.ControlKeys(index,key,1);
+                }
+            }
+        }
+        if(m.modern){
+            let n=self.Limit(4096);
+            for j in 0..n{
+                let idx=m.RuleIndex(4,self.Limit(4095));let count=self.Limit(2);
+                for k in 0..count{let op=self.Byte();if(op>1){self.Bad("slider timeline");return;}self.ControlKeys(idx,33+op,1);}
+            }
+        }
         if(m.error!=""){return;}
         let clip=m.clips.Get(m.clips.Len()-1);
         let deforms=self.Limit(512);
@@ -328,7 +417,12 @@ class Reader{
                 let slot=self.Limit(m.slots.Len()-1);let count=self.Limit(32768);
                 for c in 0..count{
                     let label=self.Ref();let op=self.Byte();let n=self.Limit(65536);
-                    if(op!=0){self.Bad("sequences not supported");return;}
+                    if(op==1){
+                        let seq=new data.Channel{target:m.Resolve(skin,slot,label),kind:16,keys:List.New()};
+                        for j in 0..n{let time=self.Num();let bits=self.Word();let key=data.NewKey(time,(bits/16) as float64,self.Num());key.offset=(bits%16) as int32;seq.keys.Push(key);}
+                        clip.channels.Push(seq);continue;
+                    }
+                    if(op!=0){self.Bad("invalid attachment timeline");return;}
                     let ch=new data.Channel{target:m.Resolve(skin,slot,label),kind:12,keys:List.New()};
                     clip.channels.Push(ch);
                     self.Var();var t=self.Num();
@@ -362,13 +456,39 @@ class Reader{
             if(m.error!=""){return;}
         }
         if(orders>0){clip.channels.Push(order);}
-        if(self.version==43 && self.Var()!=0){self.Bad("animated folder order not supported");return;}
-        let events=self.Limit(65536);if(events>0){m.Warn("timeline events");}
-        for i in 0..events{
-            self.Num();let idx=self.Limit(self.audio.Len()-1);
-            if(m.error!=""){return;}
-            self.Var();self.Num();if(self.version!=41 || self.Byte()!=0){self.Str();}if(self.audio.Get(idx)){self.Skip(8);}
+        if(m.modern){
+            let nf=self.Limit(4096);
+            for q in 0..nf{
+                let slots:List<int32> = List.New();let size=self.Limit(m.slots.Len());
+                for k in 0..size{let id=self.Limit(m.slots.Len()-1);if(slots.Contains(id)){self.Bad("duplicate folder slot");return;}slots.Push(id);}
+                let frames=self.Limit(65536);if(size*frames>1048576){self.Bad("folder order budget");return;}
+                let ch=new data.Channel{kind:41,target:0,keys:List.New()};
+                for k in 0..frames{
+                    let key=data.NewKey(self.Num(),0.0,0.0);for k in 0..slots.Len(){key.folder.Push(slots.Get(k));}
+                    let count=self.Limit(size);let ids:List<int32> = List.New();let offsets:List<int32> = List.New();
+                    for j in 0..count{
+                        ids.Push(self.Limit(size-1));var move=self.Var();if(move>=2147483648){move-=4294967296;}
+                        offsets.Push(move as int32);
+                    }
+                    if(!key.Shift(size,ids,offsets)){self.Bad("invalid folder order");return;}
+                    ch.keys.Push(key);
+                }
+                clip.channels.Push(ch);
+            }
         }
+        let events=self.Limit(65536);let event=new data.Channel{target:0,kind:14,keys:List.New()};
+        for i in 0..events{
+            let time=self.Num();let idx=self.Limit(self.audio.Len()-1);
+            if(m.error!=""){return;}
+            let bits=self.Var();var num=bits/2;if(bits%2==1){num= -num-1;}
+            let key=data.NewKey(time,num as float64,self.Num());key.name=m.eventNames.Get(idx);
+            key.text=m.eventDefaults.Get(idx);key.sound=m.audio.Get(idx);
+            if(self.version==41){if(self.Byte()!=0){key.text=self.Str();}}
+            else if(self.Room(1) && self.raw[self.pos]!=0){key.text=self.Str();}else{self.Skip(1);}
+            if(self.audio.Get(idx)){key.delta.Push(self.Num());key.delta.Push(self.Num());}
+            event.keys.Push(key);
+        }
+        if(events>0){clip.channels.Push(event);}
     }
     fn Load(){
         self.Header();if(self.m.error!=""){return;}
@@ -377,8 +497,8 @@ class Reader{
         let n=self.Limit(512);for i in 0..n{if(self.m.error!=""){return;}self.Skin(false);}
         let events=self.Limit(8192);
         for i in 0..events{
-            if(self.version==41){self.Ref();}else{self.Str();}
-            self.Var();self.Num();self.Str();let hasSound=self.Str()!="";
+            if(self.version==41){self.m.eventNames.Push(self.Ref());}else{self.m.eventNames.Push(self.Str());}
+            self.Var();self.Num();self.m.eventDefaults.Push(self.Str());let name=self.Str();self.m.audio.Push(name);let hasSound=name!="";
             self.audio.Push(hasSound);if(hasSound){self.Skip(8);}
         }
         let count=self.Limit(1024);
@@ -388,6 +508,9 @@ class Reader{
             self.m.clips.Push(new data.Clip{name:name,duration:0.0,channels:List.New()});
             self.Channels(true);self.Channels(false);self.Auxiliary();
             if(self.version==43 && self.extra){self.Skip(4);}
+        }
+        for i in 0..self.m.rules.Len(){
+            let c=self.m.rules.Get(i);if(c.kind==4){c.slider=self.Limit(self.m.clips.Len()-1);}
         }
         if(self.pos!=self.raw.Len()){self.Bad("trailing data");}
     }

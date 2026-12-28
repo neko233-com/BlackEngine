@@ -235,7 +235,7 @@ function Get-BeDesktopPlan {
     }
     if ($Profile -eq 'Full') {
         foreach($file in 'tools/spine.ps1','src/tools/SpineInspect.wang','src/lib/spine/Atlas.wang',
-            'tools/spine-runtime.ps1','src/lib/spine/MacCore.wang','src/lib/spine/CoreAdapter.wang','src/lib/spine/Official.wang','docs/Spine.md',
+            'docs/Spine.md',
             'src/lib/spine/LICENSE-Spine-Runtimes.txt',
             'src/lib/spine/Data.wang','src/lib/spine/Export.wang','src/lib/spine/Pose.wang',
             'src/lib/spine/Runtime.wang','src/lib/spine/Skel.wang'){

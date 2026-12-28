@@ -8,7 +8,6 @@ Set-StrictMode -Version Latest
 . "$PSScriptRoot/wang.ps1"
 . "$PSScriptRoot/bootstrap/runtime.ps1"
 . "$PSScriptRoot/resolve-gui.ps1"
-. "$PSScriptRoot/spine-runtime.ps1"
 $engine=Split-Path $PSScriptRoot
 $root=(Get-Item -LiteralPath $Project -Force).FullName
 $selection="$root/spine.scene.json"
@@ -57,6 +56,56 @@ function Publish-Files([string]$From,[string]$To,[string[]]$Names){
         [IO.Directory]::Move($scratch,$To)
         return $true
     }finally{if([IO.Directory]::Exists($scratch)){[IO.Directory]::Delete($scratch,$true)}}
+}
+function Publish-SpineLibrary([string]$From,[string]$To,[string[]]$Files){
+    # 0.4.11 generated a different standalone API. Upgrade only an exact
+    # generated directory. Preserve edited or extended libraries unchanged.
+    Assert-BeRuntimePath $To
+    $legacy=@{
+        'Atlas.wang'='d59412858b7eea177e36f0949b7ae4825edce6ec93f753300435ed05e53e5b81'
+        'CoreAdapter.wang'='7bb3a2071393879b962d7e3ab223aed846cb3741431efc3fb5400d5a30febc1c'
+        'Data.wang'='c1be31be3b5f1eabec09e97e1da97e61f5ec2b3ae6508ff7b6ce6c1043891825'
+        'Document.wang'='c7442a4f78fac7be9bd44ae1941829a9c96b39b558e38f63e81e635057b0735a'
+        'Export.wang'='62807466905daefed3aabd25d9923c0da5478fd0e0437a92efffb373e39ff905'
+        'MacCore.wang'='1ed0399ef0062349d3eb20009d1daf08a7de0e10394f28762a418b6230168d33'
+        'Official.wang'='39662e7fe2debd40cf6b7d3711df946e9432c631577f7dfb838dde233693f203'
+        'Pose.wang'='4fdd2cd0a658f14a24e54be35f08017fb09515059bea72fc1f53c1c6e0bc3840'
+        'Runtime.wang'='b98865476994315b8ef9b86127f36e6f424996306850bbac4b14177f8d562381'
+        'Skel.wang'='34ce836b7d029f1999885f3ea9d5c11458a8403b243836d645a8098040283119'
+    }
+    $previous=$false
+    if([IO.Directory]::Exists($To)){
+        $previous=@(Get-ChildItem -LiteralPath $To -Force).Count -eq $legacy.Count
+        foreach($name in $legacy.Keys){
+            if(!$previous -or ![IO.File]::Exists("$To/$name")){$previous=$false;break}
+            $entry=Checked-Input "$To/$name" 1MB
+            if((Get-BeSha256File $entry.FullName) -ine $legacy[$name]){$previous=$false;break}
+        }
+    }
+    if(!$previous){return Publish-Files $From $To $Files}
+    $parent=Split-Path $To
+    $nonce=[guid]::NewGuid().ToString('N')
+    $new="$parent/.spine-new-$nonce"
+    $backup="$parent/.spine-previous-$nonce"
+    $null=Publish-Files $From $new $Files
+    [IO.Directory]::Move($To,$backup)
+    try{
+        foreach($file in $legacy.Keys){
+            if((Get-BeSha256File "$backup/$file") -ine $legacy[$file]){throw 'The project library changed during migration'}
+        }
+        [IO.Directory]::Move($new,$To)
+    }catch{
+        if(![IO.Path]::Exists($To)){[IO.Directory]::Move($backup,$To)}
+        throw
+    }
+    # Old files are preserved outside the compiled sources.
+    $history="$root/build/spine-0.4.11-$nonce"
+    try{
+        Assert-BeRuntimePath $history
+        $null=[IO.Directory]::CreateDirectory((Split-Path $history))
+        [IO.Directory]::Move($backup,$history)
+    }catch{Write-Warning "Previous generated modules retained at $backup"}
+    return $true
 }
 function Select-Source([string]$File,[string]$Atlas,[string]$Skeleton){
     $f=Checked-Input $File 16MB
@@ -119,8 +168,8 @@ while($pos -lt $Options.Count){
     $v=$Options[$pos];$pos++
     switch -CaseSensitive ($flag){
         '--runtime' {
-            if($Action -ne 'import' -or $v -cnotin 'portable','official'){throw 'Use --runtime portable|official on import'}
-            $play.runtime=$v
+            if($Action -ne 'import' -or $v -cnotin 'portable','wang'){throw 'Use --runtime wang. Official runtimes are only used in tests.'}
+            $play.runtime='wang'
         }
         '--physics' {
             if($v -cnotin 'on','off'){throw 'Use --physics on|off'}
@@ -154,7 +203,6 @@ if($Action -eq 'import'){
     $source=@('model.skel','model.json'|Where-Object {[IO.File]::Exists("$folder/$_")})
     if($source.Count -ne 1){throw "Missing or ambiguous Spine asset: $name"}
     $inputFiles=Select-Source "$folder/$($source[0])" "$folder/model.atlas" ''
-    if([IO.File]::Exists("$folder/spine-core.min.js") -or [IO.File]::Exists("$folder/Spine-Runtimes-LICENSE.txt")){$play.runtime='official'}
 }
 $filename='model'+$inputFiles.file.Extension.ToLowerInvariant()
 $assetDir="$root/assets/spine/$name"
@@ -168,12 +216,7 @@ try{
     [IO.File]::Copy($inputFiles.atlas.FullName,"$work/model.atlas")
     $pages=(Read-Report pages).pages
     $names=@($filename,'model.atlas')
-    if($play['runtime'] -ceq 'official'){
-        $existing=if($Action -ne 'import' -or [IO.Directory]::Exists($assetDir)){$assetDir}else{''}
-        $names+=@(Copy-BeSpineCore "$work/$filename" $work "$store/build/spine-runtime" $existing)
-    }elseif([IO.File]::Exists("$assetDir/spine-core.min.js")){
-        throw 'This asset already uses the official backend. Use --runtime official or a new name.'
-    }
+    $play.runtime='wang'
     $bytes=0
     foreach($page in $pages){
         $path=Page-Path $inputFiles.atlas.DirectoryName $page
@@ -196,8 +239,7 @@ try{
     }
     if($Action -in 'import','select'){
         $code=[IO.Directory]::CreateDirectory("$($run.FullName)/source").FullName
-        $files=@('Atlas.wang','Data.wang','Export.wang','Pose.wang','Skel.wang','Runtime.wang','Document.wang',
-            'CoreAdapter.wang','MacCore.wang','Official.wang')
+        $files=@('Atlas.wang','Data.wang','Export.wang','Pose.wang','Skel.wang','Runtime.wang','Document.wang')
         foreach($part in $files){
             $src=if($part -eq 'Document.wang'){"$engine/packages/BlackEngine-Live2D/src/Document.wang"}else{"$engine/src/lib/spine/$part"}
             $body=[IO.File]::ReadAllText($src).Replace('../../../packages/BlackEngine-Live2D/src/Document.wang','Document.wang')
@@ -208,7 +250,7 @@ try{
         if([Text.Encoding]::UTF8.GetByteCount($next) -gt 65536){throw 'Spine selection exceeds 64 KiB'}
         # Validate existing files before creating either new directory.
         if([IO.Directory]::Exists($assetDir)){$null=Publish-Files $work $assetDir $names}
-        $null=Publish-Files $code "$root/src/be/spine" $files
+        $null=Publish-SpineLibrary $code "$root/src/be/spine" $files
         $report.imported=Publish-Files $work $assetDir $names
         if($old -cne $next){
             $tmp="$selection.$([guid]::NewGuid().ToString('N')).tmp"
