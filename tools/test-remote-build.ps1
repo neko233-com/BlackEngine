@@ -116,7 +116,7 @@ try {
     }
     Assert-True ($null -ne $status -and $status.status -eq 'succeeded') "job status: $($status | ConvertTo-Json -Compress)"
     $log = Invoke-Remote "$base/jobs/$id/log" 'GET' $basic ''
-    $expectedToken = if ($FullPack) { 'blackengine-0.4.12-macos-arm64.zip' } else { 'be.pack/1' }
+    $expectedToken = if ($FullPack) { 'blackengine-0.4.13-macos-arm64.zip' } else { 'be.pack/1' }
     Assert-True ($log.Status -eq 200 -and $log.Body.Contains($expectedToken)) 'job log readback'
     if ($FullPack) {
         $artifactPath = Join-Path $run.FullName 'artifact.zip'

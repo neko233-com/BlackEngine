@@ -12,7 +12,7 @@ build/cli/blackengine self-test
 
 ## 选择 Wang 编译器
 
-[GetWang](../tools/source/Host.wang) 使用显式的 `WANG_EXE`，未设置时只取同级 Wang 仓库的 `target/release/wang`，Windows 加 `.exe`。路径无效时直接报错。编辑器、`unit` 和制包还要求编译器及宿主库符合 [发行版摘要](../editor/wang-release.json)。0.4.12 的源码检查和引擎测试也支持 Wang 1.0.8。编辑器和发行包仍锁定 1.0.7，需要对应版本的编译器、宿主库和平台运行库一起升级。
+[GetWang](../tools/source/Host.wang) 使用显式的 `WANG_EXE`，未设置时只取同级 Wang 仓库的 `target/release/wang`，Windows 加 `.exe`。路径无效时直接报错。编辑器、`unit` 和制包还要求编译器及宿主库符合 [发行版摘要](../editor/wang-release.json)。从 0.4.13 起，源码检查、测试、编辑器和平台运行库统一使用 Wang 1.0.9。macOS 仅支持 Apple Silicon。首次构建前运行 `be prepare-gui`，它会一并准备独立的 [Spine2D](https://github.com/neko233-com/BlackEngine-Spine2D) 库。
 
 ## 本地循环
 

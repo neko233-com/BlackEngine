@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.13
+
+- Upgrade the editor, build tools and all runtime modules to [Wang 1.0.9](https://github.com/neko233-com/wang-mig/releases/tag/v1.0.9). macOS requires Apple Silicon. Windows x64 continues to ship as ZIP and MSI.
+- Load Spine JSON, SKEL and ATLAS through the independently tested [BlackEngine-Spine2D library](https://github.com/neko233-com/BlackEngine-Spine2D/tree/7fdec326cac04b724987e904cd1ebeb1e6b2102d). Full includes its verified sources and license for offline project imports. The test models and the 2D demo remain outside the release.
+- On Mac, reuse GPU geometry while the mesh layout is stable. Update the pose, tint and deformation data each frame. Clipped meshes and unsupported weight counts use CPU rendering at the same tick.
+- Run `be spine select PROJECT NAME` to upgrade untouched 0.4.11 or 0.4.12 modules. The importer keeps a backup and refuses to overwrite edited files. [Usage and compatibility](https://github.com/neko233-com/BlackEngine/blob/v0.4.13/docs/Spine.md)
+- Preserve the normal update path when release metadata is unavailable by checking the official checksum list. Omit Apple filesystem metadata from exported project archives.
+
 ## 0.4.12
 
 - Add independent debug, info, warn and error controls, platform logging and optional DebugConsole. Download example projects on demand using HTTPS or Git.

@@ -25,7 +25,7 @@ pwsh -NoProfile -File ./tools/be.ps1 editor $project
 
 [editor/wang.toml](../editor/wang.toml) 声明公开的 Git 发布标签，[editor/wang.lock](../editor/wang.lock) 将 `v0.6.0` 固定到 `3843dcc060948529e5e0bdcecee3335727887f89`。编辑器源码检查、原生构建、分发暂存及 macOS Player 的 Metal 场景宿主使用同一份包缓存。编辑器的 BlackEngine Sans、Serif 及许可证来自包内 `fonts/private`。游戏的 [BEF1 字库](font-cook.md) 由 `tools/cook-font.ps1` 从引擎 `assets/fonts` 独立生成。
 
-Editor、构建工具、Player Embed 和微信显示运行时使用同一版 [Wang 1.0.7](https://github.com/neko233-com/wang-mig/releases/tag/v1.0.7)。[版本记录](../editor/wang-release.json) 同时锁定源码提交、宿主归档、可执行文件和 SDK 摘要。升级时一起更新记录、检查小游戏补丁、重建预编译应用和各目标的运行时回执。源码工作区版可通过 `editor/tools/package-arm64.ps1` 打包，发行版使用 `scripts/pack-universal.ps1`。
+Editor、构建工具、Player Embed 和微信显示运行时使用同一版 [Wang 1.0.9](https://github.com/neko233-com/wang-mig/releases/tag/v1.0.9)。[版本记录](../editor/wang-release.json) 同时锁定源码提交、宿主归档、可执行文件和 SDK 摘要。升级时一起更新记录、检查小游戏补丁、重建预编译应用和各目标的运行时回执。源码工作区版可通过 `editor/tools/package-arm64.ps1` 打包，发行版使用 `"$WANG_EXE" run tools/be.wang -- pack --target macos-arm64`，只支持 Apple Silicon。
 
 ### 项目 Git
 
