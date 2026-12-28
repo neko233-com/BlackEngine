@@ -1,0 +1,571 @@
+// Playback, scrubbing and lifetime contracts. All times are seconds.
+// Only the API drives state; writes below target caller-owned results or inputs.
+import "../src/animation/Tween.wang" as tw;
+import "../src/core/Bmath.wang" as bm;
+
+@Version("1")
+
+fn Near(actual: float64, expected: float64) {
+    Assert(Math.Abs(actual - expected) < 1e-9);
+}
+
+@Test
+fn EachEaseMatchesTicksAbsoluteScrubbingAndPool() {
+    // Exact binary fractions isolate easing and direction from accumulation.
+    let pool = tw.TweenPoolNew(1);
+    var k: int64 = 0;
+    while (k < tw.EaseCount()) {
+        let live = tw.TweenF64(-4.0, 12.0, 1.0).Kind(k).Delay(0.25).PingPong(true).Loops(2);
+        let preview = tw.CurveF64(-4.0, 12.0, 1.0).Kind(k).Delay(0.25).Loops(2).PingPong(true).Pause();
+        let uid = tw.TweenSpawn(pool);
+        Assert(tw.TweenToF64(pool, uid, -4.0, 12.0, 1.0, k));
+        Assert(tw.TweenSetDelay(pool, uid, 0.25));
+        Assert(tw.TweenSetLoops(pool, uid, 2));
+        Assert(tw.TweenSetPingPong(pool, uid, true));
+        Assert(tw.TweenPlay(pool, uid));
+        var frame: int64 = 1;
+        while (frame <= 18) {
+            let elapsed = (frame as float64) * 0.125;
+            Assert(live.Tick(0.125) == (frame == 18));
+            Assert(preview.SeekTime(elapsed));
+            Assert(!preview.IsPlaying());
+            tw.TweenUpdate(pool, 0.125);
+            var u = elapsed - 0.25;
+            if (u > 1.0) { u = 2.0 - u; }
+            let expected = tw.EaseValue(k, -4.0, 12.0, u);
+            Near(live.Value(), expected);
+            Near(preview.Value(), expected);
+            Near(tw.TweenValue(pool, uid), expected);
+            Near(preview.Progress(), live.Progress());
+            AssertEq(live.PlaysDone(), preview.PlaysDone());
+            Assert(live.IsReverse() == (frame >= 10));
+            frame += 1;
+        }
+        Assert(live.IsDone() && !live.IsPlaying());
+        AssertEq(live.PlaysDone(), 2);
+        Assert(live.Value() == -4.0);
+        Assert(tw.TweenKill(pool, uid));
+        k += 1;
+    }
+}
+
+@Test
+fn OddAndEvenPingPongEndsAreExactEvenAfterOvershoot() {
+    let odd = tw.CurveF64(3.0, 17.0, 0.125).Loops(5).PingPong(true);
+    Assert(!odd.Tick(0.1875));
+    Assert(odd.IsReverse());
+    Assert(odd.Tick(1e24));
+    Assert(odd.Value() == 17.0 && !odd.IsReverse());
+    AssertEq(odd.PlaysDone(), 5);
+    Assert(odd.Tick(1.0));
+    AssertEq(odd.PlaysDone(), 5);
+    let even = tw.CurveF64(3.0, 17.0, 0.1).PingPong(true).Loops(10);
+    Assert(even.Tick(1.0));
+    Assert(even.Value() == 3.0 && even.IsReverse());
+    AssertEq(even.PlaysDone(), 10);
+    even.Restart();
+    Assert(!even.IsReverse() && even.IsPlaying());
+    even.Seek(1.0);
+    Assert(even.IsDone() && even.Value() == 3.0);
+}
+
+@Test
+fn StandaloneHugeStepRetainsDirectionAfterCounterSaturates() {
+    let c = tw.TweenF64(0.0, 8.0, 0.25).PingPong(true);
+    Assert(!c.Tick(250000000.3125));
+    AssertEq(c.PlaysDone(), 1000000001);
+    Assert(c.IsReverse());
+    Near(c.Value(), 6.0);
+    Assert(!c.Tick(1e24));
+    AssertEq(c.PlaysDone(), 9223372036854775807);
+    Assert(c.IsReverse());
+    Near(c.Value(), 6.0);
+    Assert(!c.Tick(0.25));
+    Assert(!c.IsReverse());
+    Near(c.Value(), 2.0);
+}
+
+@Test
+fn InstantRequiresAPositiveTickAndCompletesOnlyOnce() {
+    let c = tw.CurveF64(1.0, 7.0, 0.0).Loops(-1);
+    Assert(!c.Tick(0.0));
+    Assert(!c.Tick(-1.0));
+    Assert(!c.Tick(Math.Float64FromBits(0x7ff0000000000000)));
+    AssertEq(c.PlaysDone(), 0);
+    Assert(c.Tick(0.01));
+    Assert(c.IsDone() && !c.IsPlaying());
+    Assert(c.Value() == 7.0);
+    Assert(c.Tick(0.01));
+    AssertEq(c.PlaysDone(), 1);
+}
+
+@Test
+fn ScrubbingInsideDelayDoesNotResumeOrEmitEvents() {
+    let c = tw.CurveF64(-8.0, 8.0, 2.0).Delay(1.0).Pause();
+    Assert(c.SeekTime(0.25));
+    Near(c.DelayLeft(), 0.75);
+    Assert(!c.Tick(5.0));
+    Near(c.DelayLeft(), 0.75);
+    c.Play();
+    Assert(!c.Tick(1.25));
+    Near(c.Value(), -4.0);
+    let frame = c.Snapshot();
+    c.Pause();
+    Assert(c.SeekTime(4.0) && c.IsDone());
+    Assert(c.SeekTime(1.0) && !c.IsDone() && !c.IsPlaying());
+    Near(c.Value(), -8.0);
+    Near(frame.elapsed, 0.5);
+    Near(frame.progress, 0.25);
+    Near(frame.x, -4.0);
+    Assert(frame.playing && !frame.done);
+    AssertEq(frame.uid, c.Uid());
+    Assert(frame.generation != c.Snapshot().generation);
+
+    let pool = tw.TweenPoolNew(1);
+    let uid = tw.TweenSpawn(pool);
+    Assert(tw.TweenToF64(pool, uid, -8.0, 8.0, 2.0, 0));
+    Assert(tw.TweenSetOnComplete(pool, uid, 7));
+    Assert(tw.TweenSetDelay(pool, uid, 1.0));
+    Assert(tw.TweenSeekTime(pool, uid, 4.0));
+    Assert(tw.TweenIsDone(pool, uid));
+    AssertEq(tw.TweenEventCount(pool), 0);
+    Assert(tw.TweenSeekTime(pool, uid, 1.5));
+    Assert(!tw.TweenIsPlaying(pool, uid));
+    Near(tw.TweenValue(pool, uid), -4.0);
+    Assert(tw.TweenPlay(pool, uid));
+    AssertEq(tw.TweenUpdate(pool, 1.5), 1);
+}
+
+@Test
+fn NonFiniteInputsCannotPoisonLiveState() {
+    let nan = Math.Float64FromBits(0x7ff8000000000000);
+    let inf = Math.Float64FromBits(0x7ff0000000000000);
+    let c = tw.CurveF64(1.0, 9.0, 2.0);
+    c.Tick(0.5);
+    c.From(nan).To(inf).Duration(nan).Delay(inf).Seek(nan);
+    Assert(!c.SeekTime(nan) && !c.SeekTime(inf) && !c.SeekTime(-0.5));
+    Assert(!c.Tick(inf) && !c.Tick(nan));
+    Near(c.Value(), 3.0);
+    Near(c.Progress(), 0.25);
+    let p = tw.TweenPoolNew(1);
+    let id = tw.TweenSpawn(p);
+    Assert(tw.TweenToF64(p, id, 1.0, 9.0, 2.0, 0));
+    Assert(tw.TweenPlay(p, id));
+    tw.TweenUpdate(p, 0.5);
+    let generation = tw.TweenGeneration(p, id);
+    Assert(!tw.TweenToF64(p, id, nan, 3.0, 1.0, 0));
+    Assert(!tw.TweenToVec3(p, id, bm.V3(0.0, inf, 0.0), bm.V3(1.0, 1.0, 1.0), 1.0, 0));
+    Assert(!tw.TweenSeek(p, id, nan));
+    Assert(!tw.TweenSeekNorm(p, id, inf));
+    Assert(!tw.TweenSeekTime(p, id, -0.5));
+    Assert(!tw.TweenSetDelay(p, id, nan));
+    AssertEq(tw.TweenGeneration(p, id), generation);
+    Near(tw.TweenValue(p, id), 3.0);
+    tw.TweenUpdate(p, 0.5);
+    Near(tw.TweenValue(p, id), 5.0);
+}
+
+@Test
+fn ExtremeFiniteInterpolationAndIntegerReadbackAreBounded() {
+    // b-a would overflow even though the midpoint is exactly representable.
+    let limit = Math.Float64FromBits(0x7fe0000000000000);
+    Assert(tw.EaseValue(0, -limit, limit, 0.0) == -limit);
+    Near(tw.EaseValue(0, -limit, limit, 0.5), 0.0);
+    Assert(tw.EaseValue(0, -limit, limit, 1.0) == limit);
+    AssertEq(tw.EaseValueInt(0, -limit, limit, 1.0), 9223372036854775807);
+    AssertEq(tw.EaseValueInt(0, -limit, limit, 0.0), -9223372036854775807 - 1);
+    AssertEq(tw.EaseValueInt(0, 0.0, -1.0, 0.5), -1);
+}
+
+@Test
+fn CrossPoolAndRecycledUidsRejectEveryWrite() {
+    let p = tw.TweenPoolNew(1);
+    let q = tw.TweenPoolNew(1);
+    let stale = tw.TweenSpawn(p);
+    let foreign = tw.TweenSpawn(q);
+    Assert(stale > 0 && foreign > 0 && stale != foreign);
+    AssertEq(tw.TweenIndex(p, stale), tw.TweenIndex(q, foreign));
+    Assert(!tw.TweenKill(p, foreign));
+    Assert(!tw.TweenPlay(q, stale));
+    Assert(tw.TweenKill(p, stale));
+    let uid = tw.TweenSpawn(p);
+    Assert(uid != stale && uid != foreign);
+    Assert(tw.TweenToF64(p, uid, 0.0, 8.0, 1.0, 0));
+    Assert(tw.TweenSetOnComplete(p, uid, 33));
+    Assert(tw.TweenPlay(p, uid));
+    tw.TweenUpdate(p, 0.25);
+    AssertEq(tw.TweenIndex(p, stale), -1);
+    Assert(!tw.TweenPlay(p, stale));
+    Assert(!tw.TweenPause(p, stale));
+    Assert(!tw.TweenRestart(p, stale));
+    Assert(!tw.TweenToF64(p, stale, 99.0, 100.0, 0.0, 0));
+    Assert(!tw.TweenToVec3(p, stale, bm.V3(1.0, 2.0, 3.0), bm.V3(4.0, 5.0, 6.0), 1.0, 0));
+    Assert(!tw.TweenSetDelay(p, stale, 1.0));
+    Assert(!tw.TweenSetLoops(p, stale, -1));
+    Assert(!tw.TweenSetPingPong(p, stale, true));
+    Assert(!tw.TweenSetOnComplete(p, stale, 9));
+    Assert(!tw.TweenSeek(p, stale, 0.8));
+    Assert(!tw.TweenSeekNorm(p, stale, 0.8));
+    Assert(!tw.TweenSeekTime(p, stale, 0.8));
+    Assert(!tw.TweenKill(p, stale));
+    Near(tw.TweenValue(p, uid), 2.0);
+    AssertEq(tw.TweenUpdate(p, 0.75), 1);
+    AssertEq(tw.TweenEventAt(p, 0).case_id, 33);
+    AssertEq(tw.TweenLive(p), 1);
+    AssertEq(tw.TweenLive(q), 1);
+}
+
+@Test
+fn EventAndVectorReadbacksAreDetachedAcrossRearm() {
+    let p = tw.TweenPoolNew(1);
+    let uid = tw.TweenSpawn(p);
+    Assert(tw.TweenToVec3(p, uid, bm.V3(0.0, 2.0, 4.0), bm.V3(2.0, 4.0, 6.0), 1.0, 0));
+    Assert(tw.TweenSetOnComplete(p, uid, 44));
+    Assert(tw.TweenPlay(p, uid));
+    AssertEq(tw.TweenUpdate(p, 1.0), 1);
+    let event = tw.TweenEventAt(p, 0);
+    let position = tw.TweenVec3(p, uid);
+    let snap = tw.TweenSnapshotOf(p, uid);
+    event.case_id = 88;
+    position.y = 99.0;
+    AssertEq(tw.TweenEventAt(p, 0).case_id, 44);
+    Near(tw.TweenVec3(p, uid).y, 4.0);
+    Assert(tw.TweenRestart(p, uid));
+    Assert(!tw.TweenEventCurrent(p, 0));
+    Assert(!tw.TweenKillCurrent(p, uid, event.generation));
+    Assert(tw.TweenSetOnComplete(p, uid, 51));
+    AssertEq(tw.TweenUpdate(p, 1.0), 1);
+    let newer = tw.TweenEventAt(p, 0);
+    AssertEq(newer.case_id, 51);
+    AssertEq(event.case_id, 88);
+    AssertEq(event.generation, snap.generation);
+    Assert(newer.generation != event.generation);
+    Near(position.y, 99.0);
+    Near(snap.y, 4.0);
+    Assert(tw.TweenKillCurrent(p, uid, newer.generation));
+    Assert(!tw.TweenKillCurrent(p, uid, newer.generation));
+}
+
+@Test
+fn AllTweenKindsHaveDistinctIdentityAndExplicitOwnership() {
+    let c = tw.CurveF64(1.0, 9.0, 1.0);
+    let chain = tw.ChainNew().ThenKind(1.0, 9.0, 1.0, 0);
+    let p = tw.TweenPoolNew(2);
+    let scalar = tw.SlotOf(p).To(8.0);
+    let vec = tw.VecSlotOf(p);
+    let a = c.Uid();
+    let b = chain.Uid();
+    let u = scalar.Uid();
+    let v = vec.Uid();
+    Assert(a > 0 && b > 0 && u > 0 && v > 0);
+    Assert(a != b && a != u && a != v && b != u && b != v && u != v);
+    Assert(!c.Kill(b));
+    Assert(!chain.Kill(u));
+    Assert(!tw.TweenKill(p, a));
+    Assert(!tw.TweenKill(p, b));
+    AssertEq(tw.TweenLive(p), 2);
+    Assert(!c.Tick(0.25));
+    Assert(!chain.Tick(0.25));
+    Near(c.Value(), 3.0);
+    Near(chain.Value(), 3.0);
+    Assert(c.Kill(a) && chain.Kill(b));
+    Assert(!c.Kill(a) && !chain.Kill(b));
+    c.Restart().Play().Seek(1.0);
+    chain.Restart().Play().ThenKind(9.0, 100.0, 1.0, 0);
+    Assert(!c.SeekTime(0.5) && !chain.SeekTime(0.5));
+    Assert(c.Tick(1.0) && chain.Tick(1.0));
+    Assert(c.IsKilled() && chain.IsKilled());
+    Assert(!c.IsPlaying() && !chain.IsPlaying());
+    AssertEq(chain.SegCount(), 1);
+    Near(c.Value(), 3.0);
+    Near(chain.Value(), 3.0);
+    Assert(c.Snapshot().killed && chain.Snapshot().killed);
+    AssertEq(tw.TweenLive(p), 2);
+}
+
+@Test
+fn ChainSkipsZeroWidthSegmentsOnExactBoundaries() {
+    let c = tw.ChainNew().ThenKind(0.0, 8.0, 1.0, 0)
+        .ThenKind(8.0, 22.0, 0.0, 0).ThenKind(22.0, 30.0, 1.0, 0)
+        .ThenKind(30.0, 42.0, 0.0, 0).Delay(0.5).Loops(2);
+    Assert(!c.Tick(1.5));
+    AssertEq(c.SegIndex(), 2);
+    Near(c.Value(), 22.0);
+    Near(c.Progress(), 0.5);
+    let frame = c.Snapshot();
+    c.Pause();
+    Assert(c.SeekTime(3.75));
+    Assert(!c.IsPlaying());
+    AssertEq(c.PlaysDone(), 1);
+    Near(c.Value(), 24.0);
+    Near(c.Elapsed(), 1.25);
+    Near(c.Progress(), 0.625);
+    c.Play();
+    Assert(c.Tick(0.75));
+    AssertEq(c.SegIndex(), 3);
+    AssertEq(c.PlaysDone(), 2);
+    Near(c.Value(), 42.0);
+    Near(frame.x, 22.0);
+    Near(frame.elapsed, 1.0);
+    Assert(!frame.done && frame.playing);
+    Assert(c.SeekTime(0.25));
+    Assert(!c.IsDone() && !c.IsPlaying());
+    Near(c.Snapshot().delayLeft, 0.25);
+    c.Restart();
+    Assert(!c.Tick(0.5));
+    Near(c.Value(), 0.0);
+    AssertEq(c.PlaysDone(), 0);
+}
+
+@Test
+fn ChainSkipsBillionsOfPlaysWithoutDroppingTheRemainder() {
+    let c = tw.ChainNew().ThenKind(-2.0, 8.0, 0.25, 0)
+        .ThenKind(8.0, 12.0, 0.25, 0).Loops(-1);
+    Assert(!c.Tick(500000000.375));
+    AssertEq(c.PlaysDone(), 1000000000);
+    AssertEq(c.SegIndex(), 1);
+    Near(c.Progress(), 0.75);
+    Near(c.Value(), 10.0);
+    Assert(!c.Tick(0.125));
+    AssertEq(c.PlaysDone(), 1000000001);
+    AssertEq(c.SegIndex(), 0);
+    Near(c.Value(), -2.0);
+    let instant = tw.ChainNew().ThenKind(1.0, 2.0, 0.0, 0).ThenKind(2.0, 5.0, 0.0, 0).Loops(-1);
+    Assert(!instant.Tick(0.0));
+    Assert(instant.Tick(0.1) && instant.Tick(0.1));
+    AssertEq(instant.PlaysDone(), 1);
+    Near(instant.Value(), 5.0);
+}
+
+@Test
+fn FluentHandleCopiesShareAClockButSnapshotsDoNot() {
+    let original = tw.CurveF64(0.0, 1.0, 1.0);
+    let view = original.To(8.0).Pause();
+    AssertEq(original.Uid(), view.Uid());
+    Assert(!original.IsPlaying());
+    original.Play();
+    Assert(!view.Tick(0.5));
+    Near(original.Value(), 4.0);
+    let snap = view.Snapshot();
+    snap.x = 500.0;
+    Near(original.Value(), 4.0);
+    Assert(original.Kill(view.Uid()));
+    Assert(view.IsKilled());
+    let chain = tw.ChainNew();
+    let alias = chain.ThenKind(1.0, 9.0, 1.0, 0);
+    chain.ThenKind(9.0, 12.0, 1.0, 0);
+    AssertEq(alias.SegCount(), 2);
+    Assert(!chain.Tick(1.5));
+    Near(alias.Value(), 10.5);
+}
+
+@Test
+fn SlotCannotControlOrObserveARecycledVector() {
+    let p = tw.TweenPoolNew(1);
+    let old = tw.SlotOf(p).To(77.0).Duration(0.5).Play();
+    Assert(old.Ok());
+    let id = old.Uid();
+    AssertEq(old.Id(), id);
+    Assert(old.Kill());
+    let live = tw.VecSlotOf(p).To(bm.V3(8.0, 4.0, 6.0)).Duration(1.0).Play();
+    Assert(live.Ok() && live.Uid() != id);
+    Assert(!old.Ok() && old.IsDone() && !old.Kill());
+    old.Delay(3.0).Loops(-1).OnComplete(10).Play();
+    Assert(!old.Ok());
+    AssertEq(tw.TweenUpdate(p, 0.5), 0);
+    Near(live.Value().x, 4.0);
+    Near(live.Value().z, 3.0);
+    Near(old.Progress(), 1.0);
+    AssertEq(tw.TweenUpdate(p, 0.5), 0);
+    Assert(live.IsDone());
+    AssertEq(tw.TweenRecycleDone(p), 1);
+    let current = tw.SlotOf(p).To(10.0).Duration(1.0).Play();
+    Assert(current.Ok() && current.Uid() != live.Uid());
+    Assert(!live.Kill() && !live.Play().Ok());
+    tw.TweenUpdate(p, 0.5);
+    Near(current.Value(), 5.0);
+    AssertEq(tw.TweenLive(p), 1);
+}
+
+@Test
+fn ReplayClearsDelayAndFreezesConfiguredVectors() {
+    let p = tw.TweenPoolNew(2);
+    let scalar = tw.SlotOf(p).From(2.0).To(10.0).Duration(1.0).Delay(5.0).Play();
+    let a = bm.V3(2.0, -2.0, 6.0);
+    let b = bm.V3(10.0, -10.0, 14.0);
+    let vec = tw.VecSlotOf(p).From(a).To(b).Delay(5.0);
+    a.x = 99.0;
+    b.y = 99.0;
+    vec.Play();
+    tw.TweenUpdate(p, 0.5);
+    Near(scalar.Value(), 2.0);
+    Near(vec.Value().x, 2.0);
+    let old = vec.Snapshot();
+    scalar.Delay(0.0).Play();
+    vec.Delay(0.0).Play();
+    tw.TweenUpdate(p, 0.5);
+    Near(scalar.Value(), 6.0);
+    Near(vec.Value().x, 6.0);
+    Near(vec.Value().y, -6.0);
+    Near(vec.Value().z, 10.0);
+    Near(old.x, 2.0);
+    Near(old.delayLeft, 4.5);
+    AssertEq(vec.Uid(), old.uid);
+    Assert(vec.Snapshot().generation != old.generation);
+}
+
+@Test
+fn InvalidTimeAndNanSamplingStayFinite() {
+    let nan = Math.Float64FromBits(0x7ff8000000000000);
+    let inf = Math.Float64FromBits(0x7ff0000000000000);
+    let c = tw.ChainNew().Then(1.0, 3.0, 1.0, "linear");
+    Assert(!c.Tick(nan));
+    Assert(!c.SeekTime(nan) && !c.SeekTime(inf) && !c.SeekTime(-0.1));
+    Near(c.Value(), 1.0);
+    let p = tw.TweenPoolNew(1);
+    let id = tw.TweenSpawn(p);
+    Assert(tw.TweenToF64(p, id, -2.0, 6.0, 1.0, 0));
+    Assert(tw.TweenPlay(p, id));
+    tw.TweenUpdate(p, 0.5);
+    AssertEq(tw.TweenUpdate(p, nan), 0);
+    AssertEq(tw.TweenUpdate(p, -inf), 0);
+    Near(tw.TweenValue(p, id), 2.0);
+    Near(tw.EaseApply(0, nan), 0.0);
+    Near(tw.EaseValueAt(0, -2.0, 6.0, nan, 1.0), -2.0);
+}
+
+@Test
+fn FrameScrubbingMatchesSteppingForCommonRefreshRates() {
+    let rates = [30, 60, 90, 120, 144, 240];
+    var i: int32 = 0;
+    while (i < rates.Len()) {
+        let hz = rates.Get(i);
+        let stepped = tw.CurveF64(4.0, 16.0, 1.0).PingPong(true).Loops(2);
+        let batched = tw.CurveF64(4.0, 16.0, 1.0).PingPong(true).Loops(2);
+        Assert(!stepped.TickFrames(-1, hz));
+        Assert(!stepped.TickFrames(1, 0));
+        Near(stepped.Elapsed(), 0.0);
+        var frame: int64 = 0;
+        while (frame < 2 * hz) {
+            frame += 1;
+            Assert(stepped.TickFrames(1, hz) == (frame == 2 * hz));
+            if (frame == hz) {
+                Near(stepped.Value(), 16.0);
+                Assert(stepped.IsReverse());
+                AssertEq(stepped.PlaysDone(), 1);
+            }
+        }
+        Assert(batched.TickFrames(2 * hz, hz));
+        Assert(batched.Value() == stepped.Value());
+        Assert(stepped.Value() == 4.0);
+        AssertEq(stepped.PlaysDone(), 2);
+        i += 1;
+    }
+}
+
+@Test
+fn StandaloneVectorAndReturnedCoordinatesHaveIndependentLifetime() {
+    let a = bm.V3(-4.0, 2.0, 8.0);
+    let b = bm.V3(8.0, 4.0, 2.0);
+    let c = tw.CurveVec3(a, b, 1.0).Delay(0.5).PingPong(true).Loops(2);
+    a.x = 10.0;
+    b.z = 20.0;
+    Assert(!c.TickFrames(60, 60));
+    let mid = c.Vec3();
+    Near(mid.x, 2.0);
+    Near(mid.y, 3.0);
+    Near(mid.z, 5.0);
+    mid.x = 100.0;
+    Near(c.Value(), 2.0);
+    let frozen = c.Snapshot();
+    Assert(c.SeekTime(1.75));
+    let reverse = c.Vec3();
+    Near(reverse.x, 5.0);
+    Near(reverse.y, 3.5);
+    Near(reverse.z, 3.5);
+    Assert(c.TickFrames(45, 60));
+    Near(c.Vec3().x, -4.0);
+    Near(c.Vec3().y, 2.0);
+    Near(c.Vec3().z, 8.0);
+    Near(frozen.z, 5.0);
+    AssertEq(frozen.uid, c.Uid());
+}
+
+@Test
+fn DecimalDelayFinishesOnTheSameFrameWhetherBatchedOrSplit() {
+    let batch = tw.CurveF64(0.0, 1.0, 0.0).Delay(1.0);
+    let split = tw.CurveF64(0.0, 1.0, 0.0).Delay(1.0);
+    Assert(batch.TickFrames(10, 10));
+    var i: int64 = 0;
+    while (i < 9) {
+        Assert(!split.TickFrames(1, 10));
+        i += 1;
+    }
+    Assert(split.TickFrames(1, 10));
+    AssertEq(split.PlaysDone(), batch.PlaysDone());
+    Near(split.DelayLeft(), 0.0);
+}
+
+@Test
+fn DecimalChainSeamUsesTheIncomingSegment() {
+    // 0.1 + 0.2 lies one binary64 step above 0.3. Use discontinuous values
+    // to detect a scrub that lands on the previous segment for one frame.
+    let c = tw.ChainNew().ThenKind(0.0, 1.0, 0.1, 0)
+        .ThenKind(1.0, 2.0, 0.2, 0).ThenKind(10.0, 20.0, 0.5, 0);
+    Assert(c.SeekTime(0.299999));
+    AssertEq(c.SegIndex(), 1);
+    Assert(c.SeekTime(0.3));
+    AssertEq(c.SegIndex(), 2);
+    Near(c.Value(), 10.0);
+    c.Restart();
+    Assert(!c.Tick(0.1));
+    Assert(!c.Tick(0.2));
+    AssertEq(c.SegIndex(), 2);
+    Near(c.Value(), 10.0);
+}
+
+@Test
+fn DelayedInstantHoldsUntilTheBoundaryEvenOnReplay() {
+    let c = tw.CurveF64(3.0, 7.0, 0.0).Delay(0.5);
+    let p = tw.TweenPoolNew(1);
+    let id = tw.TweenSpawn(p);
+    Assert(tw.TweenToF64(p, id, 3.0, 7.0, 0.0, 0));
+    Assert(tw.TweenSetDelay(p, id, 0.5));
+    Assert(tw.TweenSetOnComplete(p, id, 17));
+    Assert(tw.TweenPlay(p, id));
+    var pass: int64 = 0;
+    while (pass < 2) {
+        if (pass > 0) {
+            c.Restart();
+            Assert(tw.TweenRestart(p, id));
+        }
+        Near(c.Value(), 3.0);
+        Near(tw.TweenValue(p, id), 3.0);
+        Assert(!c.Tick(0.25));
+        AssertEq(tw.TweenUpdate(p, 0.25), 0);
+        Near(c.Value(), 3.0);
+        Near(tw.TweenValue(p, id), 3.0);
+        Assert(c.Tick(0.25));
+        AssertEq(tw.TweenUpdate(p, 0.25), 1);
+        Near(c.Value(), 7.0);
+        Near(tw.TweenValue(p, id), 7.0);
+        AssertEq(tw.TweenUpdate(p, 0.25), 0);
+        pass += 1;
+    }
+}
+
+@Test
+fn AllInstantChainCanScrubBackIntoItsDelay() {
+    let c = tw.ChainNew().ThenKind(3.0, 7.0, 0.0, 0).ThenKind(7.0, 11.0, 0.0, 0).Delay(0.5);
+    Near(c.Value(), 3.0);
+    Assert(!c.Tick(0.25));
+    Near(c.Snapshot().x, 3.0);
+    Assert(c.Tick(0.25));
+    Near(c.Value(), 11.0);
+    Assert(c.SeekTime(0.25));
+    Assert(!c.IsDone() && !c.IsPlaying());
+    Near(c.Value(), 3.0);
+    c.Play();
+    Assert(c.Tick(0.25));
+    Near(c.Value(), 11.0);
+}

@@ -127,3 +127,109 @@ fn easings_and_fixed_step_batch(){
     AssertEq(tw.UpdateFixed(w, 0.125, 8), 64);
     AssertEq(tw.ActiveCount(w), 0);
 }
+
+@Test
+fn independent_worlds_and_reused_slots_reject_stale_handles() {
+    let a = tw.New(1);
+    let b = tw.New(1);
+    let h = tw.Add(a, 1.0, 2.0, 1.0, 0.0, 0, 0, 1, 7, "a");
+    let other = tw.Add(b, 1.0, 2.0, 1.0, 0.0, 0, 0, 1, 7, "b");
+    AssertEq(tw.SlotOf(h), tw.SlotOf(other));
+    Assert(h > 0 && h != other);
+    Assert(!tw.Kill(b, h) && !tw.Complete(a, other));
+    Assert(tw.Kill(a, h));
+    let replacement = tw.Add(a, 3.0, 4.0, 1.0, 0.0, 0, 0, 1, 7, "c");
+    Assert(replacement != h);
+    Assert(!tw.Pause(a, h) && !tw.Resume(a, h) && !tw.Kill(a, h));
+    Assert(tw.IsAlive(a, replacement) && tw.IsAlive(b, other));
+}
+
+@Test
+fn huge_ticks_preserve_pingpong_and_bound_notification_work() {
+    let w = tw.New(2);
+    let listener = new Probe { log: "", loops: 0 };
+    tw.AddListener(w, listener);
+    let h = tw.Add(w, 0.0, 8.0, 0.25, 0.5, 0, tw.LOOP_PINGPONG, -1, 0, "wave");
+    let finite = tw.Add(w, 3.0, 9.0, 0.1, 0.0, 0, tw.LOOP_PINGPONG, 1000000000, 1, "fade");
+    AssertEq(tw.Update(w, 250000000.8125), 1);
+    AssertEq(listener.loops, 2);
+    AssertEq(tw.Value(w, h), 6.0);
+    AssertEq(w.Value.Get(tw.SlotOf(finite)), 3.0);
+    AssertEq(tw.Update(w, 1e24), 0);
+    AssertEq(tw.Value(w, h), 6.0);
+    AssertEq(listener.loops, 3);
+    AssertEq(listener.log, "c:fade:1;");
+}
+
+class Replace implements tw.Listener {
+    world: tw.World;
+    replacement: int64;
+    extra: int64;
+    fn OnTweenLoop(handle: int64, loopsLeft: int64) {
+        Assert(tw.Kill(self.world, handle));
+        self.replacement = tw.Add(self.world, 4.0, 8.0, 1.0, 0.0, 0, 0, 1, 0, "replacement");
+        self.extra = tw.Add(self.world, 9.0, 10.0, 1.0, 0.0, 0, 0, 1, 0, "extra");
+        AssertEq(tw.Update(self.world, 1.0), 0);
+    }
+    fn OnTweenComplete(handle: int64, owner: int64, tag: string) {
+        let done = tw.DrainCompleted(self.world);
+        AssertEq(done.Len(), 1);
+        AssertEq(done.Get(0), handle);
+    }
+}
+
+@Test
+fn loop_callback_can_replace_itself_without_leaking_frame_time() {
+    let w = tw.New(2);
+    let listener = new Replace { world: w, replacement: 0, extra: 0 };
+    tw.AddListener(w, listener);
+    let old = tw.Add(w, 0.0, 1.0, 0.125, 0.0, 0, tw.LOOP_REPEAT, 2, 0, "old");
+    AssertEq(tw.Update(w, 0.25), 0);
+    AssertEq(tw.ActiveCount(w), 2);
+    Assert(!tw.IsAlive(w, old));
+    AssertEq(tw.SlotOf(old), tw.SlotOf(listener.replacement));
+    AssertEq(tw.Value(w, listener.replacement), 4.0);
+    AssertEq(tw.Value(w, listener.extra), 9.0);
+    AssertEq(tw.Update(w, 1.0), 2);
+    AssertEq(tw.PendingCompleted(w), 0);
+    listener.world = tw.New(1);
+}
+
+@Test
+fn invalid_times_are_noops_and_once_ignores_repeat_count() {
+    let p = tw.New(1);
+    let inf = Math.Float64FromBits(0x7ff0000000000000);
+    let nan = Math.Float64FromBits(0x7ff8000000000000);
+    AssertEq(tw.Add(p, 1.0, 2.0, inf, 0.0, 0, 0, 1, 0, ""), 0);
+    AssertEq(tw.Add(p, 1.0, 2.0, 0.5, nan, 0, 0, 1, 0, ""), 0);
+    let h = tw.Add(p, 1.0, 2.0, 0.5, 0.0, 0, tw.LOOP_ONCE, -1, 0, "");
+    AssertEq(tw.Update(p, inf), 0);
+    AssertEq(tw.Update(p, nan), 0);
+    AssertEq(tw.Value(p, h), 1.0);
+    AssertEq(tw.Update(p, 0.5), 1);
+}
+
+class StopOnTurn implements tw.Listener {
+    world: tw.World;
+    fn OnTweenComplete(handle: int64, owner: int64, tag: string) {}
+    fn OnTweenLoop(handle: int64, loopsLeft: int64) {
+        AssertEq(loopsLeft, 1);
+        Assert(tw.Pause(self.world, handle));
+    }
+}
+
+@Test
+fn listener_pause_stops_at_turn_and_decimal_delay_is_exact() {
+    let w = tw.New(2);
+    let listener = new StopOnTurn { world: w };
+    tw.AddListener(w, listener);
+    let h = tw.Add(w, 1.0, 4.0, 1.0, 0.0, 0, tw.LOOP_PINGPONG, 2, 0, "");
+    AssertEq(tw.Update(w, 2.0), 0);
+    AssertEq(tw.Value(w, h), 4.0);
+    Assert(tw.Resume(w, h));
+    AssertEq(tw.Update(w, 1.0), 1);
+    let instant = tw.Add(w, 1.0, 2.0, 0.0, 1.0, 0, tw.LOOP_ONCE, 1, 0, "");
+    AssertEq(tw.UpdateFixed(w, 0.1, 10), 1);
+    Assert(!tw.IsAlive(w, instant));
+    listener.world = tw.New(1);
+}

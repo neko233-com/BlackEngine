@@ -1,6 +1,7 @@
 // BlackEngine-Tween — engine-grade pooled tween runtime for BlackEngine.
-// Structure-of-arrays slot storage, preallocated capacity, generational handles,
-// no allocation in Update, deterministic host-driven time. Pure Wang.
+// Structure-of-arrays slot storage, preallocated capacity, opaque UIDs,
+// and deterministic host-driven time. Pure Wang.
+import sync;
 @Version("1")
 
 pub let EASE_LINEAR: int64 = 0;
@@ -19,7 +20,30 @@ pub let LOOP_PINGPONG: int64 = 2;
 
 pub let LOOP_FOREVER: int64 = -1;
 
-let SLOT_STRIDE: int64 = 1048576;
+// One atomic per runtime, never one per tween. VM workers have independent
+// globals but distinct process-wide sync handles. Native workers share the
+// counter. Reserve low 16 bits for O(1) pool lookup, never for authorization.
+let issuer: sync.AtomicI64 = sync.atomic_i64(1);
+let SLOT_STRIDE: int64 = 65536;
+let MAX_LOOP_NOTICES: int64 = 1024;
+fn NewUid(index: int64) -> int64 {
+    let domain = issuer.handle - 1;
+    let serial = issuer.add(1, "relaxed");
+    // Common case: 38 serial bits per issuer. The upper half of the
+    // positive range accommodates additional short-lived interpreter VMs.
+    if (domain < 0 || serial <= 0) { Panic("Tween issuer unavailable"); }
+    if (domain < 256) {
+        if (serial >= 274877906944) { Panic("Tween UID exhausted"); }
+        return (domain * 274877906944 + serial) * SLOT_STRIDE + index;
+    }
+    if (domain >= 4194304 || serial >= 16777216) { Panic("Tween UID exhausted"); }
+    return 4611686018427387904 + (domain * 16777216 + serial) * SLOT_STRIDE + index;
+}
+
+fn Finite(x: float64) -> bool { return x - x == 0.0; }
+
+// AOT can retain a concrete class in Rc, not an interface directly.
+class Subscription { target: Listener; }
 
 pub interface Listener {
     fn OnTweenComplete(handle: int64, owner: int64, tag: string);
@@ -30,12 +54,13 @@ pub class World {
     Capacity: int32;
     Active: List<bool>;
     Paused: List<bool>;
-    Gen: List<int64>;
+    Gen: List<int64>; // Full UID. Never compare a slot alone.
     From: List<float64>;
     To: List<float64>;
     Duration: List<float64>;
     Elapsed: List<float64>;
     Delay: List<float64>;
+    InitialDelay: List<float64>;
     Ease: List<int64>;
     LoopMode: List<int64>;
     LoopsLeft: List<int64>;
@@ -48,29 +73,232 @@ pub class World {
     Listeners: List<Listener>;
     ActiveCountValue: int32;
     PoolCapacity: int32;
+    Pins: List<Rc<Subscription>>;
+    Batch: List<int64>;
+    Updating: bool;
+    CompletionCount: int64;
+
+    fn Listen(l: Listener) {
+        let pin = Rc.New(new Subscription { target: l });
+        self.Listeners.Push(pin.Get().target);
+        self.Pins.Push(pin);
+    }
+
+    fn PauseAt(slot: int32, paused: bool) { self.Paused.Set(slot, paused); }
+
+    fn Finish(slot: int32) {
+        self.Value.Set(slot, self.To.Get(slot));
+        self.Release(slot, true);
+    }
+
+    fn ClearCompleted() { self.Completed.Clear(); }
+
+    fn Allocate(from: float64, to: float64, duration: float64, delay: float64, ease: int64, loopMode: int64, loops: int64, owner: int64, tag: string) -> int64 {
+        if (self.Free.Len() == 0 || !Finite(from) || !Finite(to) || !Finite(duration) || !Finite(delay)) { return 0; }
+        var dur: float64 = duration;
+        var dly: float64 = delay;
+        var ez: int64 = ease;
+        var lm: int64 = loopMode;
+        var lp: int64 = loops;
+        if (dur < 0.0) { dur = 0.0; }
+        if (dly < 0.0) { dly = 0.0; }
+        if (ez < 0 || ez > EASE_BOUNCE_OUT) { ez = EASE_LINEAR; }
+        if (lm < 0 || lm > LOOP_PINGPONG) { lm = LOOP_ONCE; }
+        if (lm == LOOP_ONCE || lp == 0) { lp = 1; }
+        if (lp < 0) { lp = LOOP_FOREVER; }
+        let slot: int32 = self.Free.Pop() as int32;
+        let g = NewUid(slot as int64);
+        self.Gen.Set(slot, g);
+        self.Active.Set(slot, true);
+        self.Paused.Set(slot, false);
+        self.From.Set(slot, from);
+        self.To.Set(slot, to);
+        self.Duration.Set(slot, dur);
+        self.Elapsed.Set(slot, 0.0);
+        self.Delay.Set(slot, dly);
+        self.InitialDelay.Set(slot, dly);
+        self.Ease.Set(slot, ez);
+        self.LoopMode.Set(slot, lm);
+        self.LoopsLeft.Set(slot, lp);
+        self.Dir.Set(slot, 1);
+        self.Owner.Set(slot, owner);
+        self.Tag.Set(slot, tag);
+        self.Value.Set(slot, from);
+        self.ActiveCountValue += 1;
+        return g;
+    }
+
+    fn Release(slot: int32, notify: bool) {
+        if (!self.Active.Get(slot)) { return; }
+        let handle: int64 = self.Gen.Get(slot);
+        let owner: int64 = self.Owner.Get(slot);
+        let tag: string = self.Tag.Get(slot);
+        self.Active.Set(slot, false);
+        self.Paused.Set(slot, false);
+        self.Free.Push(slot as int64);
+        self.ActiveCountValue -= 1;
+        if (notify) {
+            self.Completed.Push(handle);
+            self.CompletionCount += 1;
+            let count = self.Listeners.Len();
+            var i: int32 = 0;
+            while (i < count) {
+                self.Listeners.Get(i).OnTweenComplete(handle, owner, tag);
+                i += 1;
+            }
+        }
+    }
+
+    fn Step(slot: int32, dt: float64) {
+        let handle = self.Gen.Get(slot);
+        var time = dt;
+        let delay = self.Delay.Get(slot);
+        if (delay > 0.0) {
+            if (time < delay && delay - time > self.InitialDelay.Get(slot) * 1e-12) {
+                self.Delay.Set(slot, delay - time);
+                return;
+            }
+            time -= delay;
+            if (time < 0.0) { time = 0.0; }
+            self.Delay.Set(slot, 0.0);
+        }
+        let dur = self.Duration.Get(slot);
+        if (dur <= 0.0) { self.Finish(slot); return; }
+        if (time <= 0.0) { return; }
+
+        let elapsed = self.Elapsed.Get(slot);
+        let remaining = dur - elapsed;
+        var dir = self.Dir.Get(slot);
+        let left = self.LoopsLeft.Get(slot);
+        let ping = self.LoopMode.Get(slot) == LOOP_PINGPONG;
+        // Binary long division over positive seconds. At most 2098 shifts cover
+        // binary64's full exponent range, even for a subnormal duration. No
+        // overflowing float-to-integer casts, time modulo or per-play iteration.
+        var span = dur;
+        var level: int64 = 0;
+        while (level < 2100 && span <= time - span) {
+            span *= 2.0;
+            level += 1;
+        }
+        var crossed: int64 = 0;
+        var odd = false;
+        while (level >= 0) {
+            odd = time >= span;
+            if (odd) { time -= span; }
+            if (crossed <= 4611686018427387903) {
+                crossed *= 2;
+                if (odd) { crossed += 1; }
+            } else { crossed = 9223372036854775807; }
+            level -= 1;
+            if (level >= 0) { span *= 0.5; }
+        }
+        // A decimal boundary (e.g. ten 0.1s plays) can land just below one
+        // duration after the binary remainder operations.
+        if (time < remaining && remaining - time <= dur * 1e-12) {
+            time = remaining;
+        }
+        if (time >= remaining) {
+            time -= remaining;
+            odd = !odd;
+            if (crossed < 9223372036854775807) { crossed += 1; }
+        } else { time += elapsed; }
+
+        let done = left > 0 && crossed >= left;
+        var repeats = crossed;
+        if (done) { repeats = left - 1; odd = repeats % 2 == 1; }
+        let count = self.Listeners.Len();
+        if (count > 0 && repeats > 0) {
+            // Keep ordinary callbacks exact. Coalesce extreme catch-up to
+            // the last repeat so a stalled frame cannot starve the owner.
+            var i: int64 = 0;
+            if (repeats > MAX_LOOP_NOTICES) { i = repeats - 1; }
+            while (i < repeats) {
+                i += 1;
+                var loops = LOOP_FOREVER;
+                if (left > 0) { loops = left - i; }
+                self.LoopsLeft.Set(slot, loops);
+                var at = dir;
+                if (ping && i % 2 == 1) { at = -at; }
+                self.Dir.Set(slot, at);
+                self.Elapsed.Set(slot, 0.0);
+                if (at < 0) { self.Value.Set(slot, self.To.Get(slot)); }
+                else { self.Value.Set(slot, self.From.Get(slot)); }
+                var j: int32 = 0;
+                while (j < count) {
+                    self.Listeners.Get(j).OnTweenLoop(handle, loops);
+                    if (!IsAlive(self, handle)) { return; }
+                    j += 1;
+                }
+                if (self.Paused.Get(slot)) { return; }
+            }
+        }
+        if (ping && odd) { dir = -dir; }
+        self.Dir.Set(slot, dir);
+        if (done) {
+            self.LoopsLeft.Set(slot, 0);
+            self.Elapsed.Set(slot, dur);
+            if (dir < 0) { self.Value.Set(slot, self.From.Get(slot)); }
+            else { self.Value.Set(slot, self.To.Get(slot)); }
+            self.Release(slot, true);
+            return;
+        }
+        if (left > 0) { self.LoopsLeft.Set(slot, left - crossed); }
+        self.Elapsed.Set(slot, time);
+        var progress = time / dur;
+        if (dir < 0) { progress = 1.0 - progress; }
+        let eased = SampleEase(self.Ease.Get(slot), progress);
+        self.Value.Set(slot, Lerp(self.From.Get(slot), self.To.Get(slot), eased));
+    }
+
+    fn Tick(dt: float64) -> int32 {
+        if (self.Updating || !Finite(dt) || dt <= 0.0 || self.ActiveCountValue == 0) { return 0; }
+        self.Updating = true;
+        let before = self.CompletionCount;
+        // Callbacks may kill, create or drain. Only slots present on entry
+        // are eligible to consume this dt, irrespective of slot order.
+        var i: int32 = 0;
+        let callbacks = self.Listeners.Len() > 0;
+        while (callbacks && i < self.Capacity) {
+            self.Batch.Set(i, self.Gen.Get(i));
+            i += 1;
+        }
+        i = 0;
+        while (i < self.Capacity) {
+            if (self.Active.Get(i) && !self.Paused.Get(i) && (!callbacks || self.Batch.Get(i) == self.Gen.Get(i))) {
+                self.Step(i, dt);
+            }
+            i += 1;
+        }
+        self.Updating = false;
+        return (self.CompletionCount - before) as int32;
+    }
 }
 
 pub fn New(capacity: int32) -> World {
     var cap: int32 = capacity;
     if (cap < 1) { cap = 1; }
+    if (cap > SLOT_STRIDE) { Panic("Tween World capacity exceeds 65536"); }
     let w = new World {
         Capacity: cap, Active: List.New(), Paused: List.New(), Gen: List.New(),
         From: List.New(), To: List.New(), Duration: List.New(), Elapsed: List.New(),
-        Delay: List.New(), Ease: List.New(), LoopMode: List.New(), LoopsLeft: List.New(),
+        Delay: List.New(), InitialDelay: List.New(), Ease: List.New(), LoopMode: List.New(), LoopsLeft: List.New(),
         Dir: List.New(), Owner: List.New(), Tag: List.New(), Value: List.New(),
         Free: List.New(), Completed: List.New(), Listeners: List.New(),
-        ActiveCountValue: 0, PoolCapacity: cap
+        ActiveCountValue: 0, PoolCapacity: cap,
+        Pins: List.New(), Batch: List.New(), Updating: false, CompletionCount: 0
     };
     var i: int32 = 0;
     while (i < cap) {
         w.Active.Push(false);
         w.Paused.Push(false);
         w.Gen.Push(0);
+        w.Batch.Push(0);
         w.From.Push(0.0);
         w.To.Push(0.0);
         w.Duration.Push(0.0);
         w.Elapsed.Push(0.0);
         w.Delay.Push(0.0);
+        w.InitialDelay.Push(0.0);
         w.Ease.Push(0);
         w.LoopMode.Push(0);
         w.LoopsLeft.Push(1);
@@ -85,81 +313,27 @@ pub fn New(capacity: int32) -> World {
 }
 
 pub fn AddListener(w: World, l: Listener) {
-    w.Listeners.Push(l);
+    w.Listen(l);
 }
 
 pub fn SlotOf(handle: int64) -> int32 {
     if (handle <= 0) { return -1; }
-    return (handle / SLOT_STRIDE) as int32;
-}
-
-fn GenOf(handle: int64) -> int64 {
-    if (handle <= 0) { return 0; }
-    return handle % SLOT_STRIDE;
+    return (handle % SLOT_STRIDE) as int32;
 }
 
 pub fn IsAlive(w: World, handle: int64) -> bool {
     let slot: int32 = SlotOf(handle);
     if (slot < 0 || slot >= w.Capacity) { return false; }
-    return w.Active.Get(slot) && w.Gen.Get(slot) == GenOf(handle);
+    return w.Active.Get(slot) && w.Gen.Get(slot) == handle;
 }
 
 pub fn Add(w: World, from: float64, to: float64, duration: float64, delay: float64, ease: int64, loopMode: int64, loops: int64, owner: int64, tag: string) -> int64 {
-    if (w.Free.Len() == 0) { return 0; }
-    var dur: float64 = duration;
-    var dly: float64 = delay;
-    var ez: int64 = ease;
-    var lm: int64 = loopMode;
-    var lp: int64 = loops;
-    if (dur < 0.0) { dur = 0.0; }
-    if (dly < 0.0) { dly = 0.0; }
-    if (ez < 0 || ez > EASE_BOUNCE_OUT) { ez = EASE_LINEAR; }
-    if (lm < 0 || lm > LOOP_PINGPONG) { lm = LOOP_ONCE; }
-    if (lp == 0) { lp = 1; }
-    let slot: int32 = w.Free.Pop() as int32;
-    var g: int64 = w.Gen.Get(slot) + 1;
-    if (g >= SLOT_STRIDE) { g = 1; }
-    w.Gen.Set(slot, g);
-    w.Active.Set(slot, true);
-    w.Paused.Set(slot, false);
-    w.From.Set(slot, from);
-    w.To.Set(slot, to);
-    w.Duration.Set(slot, dur);
-    w.Elapsed.Set(slot, 0.0);
-    w.Delay.Set(slot, dly);
-    w.Ease.Set(slot, ez);
-    w.LoopMode.Set(slot, lm);
-    w.LoopsLeft.Set(slot, lp);
-    w.Dir.Set(slot, 1);
-    w.Owner.Set(slot, owner);
-    w.Tag.Set(slot, tag);
-    w.Value.Set(slot, from);
-    w.ActiveCountValue += 1;
-    return (slot as int64) * SLOT_STRIDE + g;
-}
-
-fn Release(w: World, slot: int32, notify: bool) {
-    if (!w.Active.Get(slot)) { return; }
-    let handle: int64 = (slot as int64) * SLOT_STRIDE + w.Gen.Get(slot);
-    let owner: int64 = w.Owner.Get(slot);
-    let tag: string = w.Tag.Get(slot);
-    w.Active.Set(slot, false);
-    w.Paused.Set(slot, false);
-    w.Free.Push(slot as int64);
-    w.ActiveCountValue -= 1;
-    if (notify) {
-        w.Completed.Push(handle);
-        var i: int32 = 0;
-        while (i < w.Listeners.Len()) {
-            w.Listeners.Get(i).OnTweenComplete(handle, owner, tag);
-            i += 1;
-        }
-    }
+    return w.Allocate(from, to, duration, delay, ease, loopMode, loops, owner, tag);
 }
 
 pub fn Kill(w: World, handle: int64) -> bool {
     if (!IsAlive(w, handle)) { return false; }
-    Release(w, SlotOf(handle), false);
+    w.Release(SlotOf(handle), false);
     return true;
 }
 
@@ -168,7 +342,7 @@ pub fn KillByOwner(w: World, owner: int64) -> int32 {
     var slot: int32 = 0;
     while (slot < w.Capacity) {
         if (w.Active.Get(slot) && w.Owner.Get(slot) == owner) {
-            Release(w, slot, false);
+            w.Release(slot, false);
             n += 1;
         }
         slot += 1;
@@ -181,7 +355,7 @@ pub fn KillByTag(w: World, tag: string) -> int32 {
     var slot: int32 = 0;
     while (slot < w.Capacity) {
         if (w.Active.Get(slot) && w.Tag.Get(slot) == tag) {
-            Release(w, slot, false);
+            w.Release(slot, false);
             n += 1;
         }
         slot += 1;
@@ -191,26 +365,25 @@ pub fn KillByTag(w: World, tag: string) -> int32 {
 
 pub fn Pause(w: World, handle: int64) -> bool {
     if (!IsAlive(w, handle)) { return false; }
-    w.Paused.Set(SlotOf(handle), true);
+    w.PauseAt(SlotOf(handle), true);
     return true;
 }
 
 pub fn Resume(w: World, handle: int64) -> bool {
     if (!IsAlive(w, handle)) { return false; }
-    w.Paused.Set(SlotOf(handle), false);
+    w.PauseAt(SlotOf(handle), false);
     return true;
 }
 
 pub fn Complete(w: World, handle: int64) -> bool {
     if (!IsAlive(w, handle)) { return false; }
     let slot: int32 = SlotOf(handle);
-    w.Value.Set(slot, w.To.Get(slot));
-    Release(w, slot, true);
+    w.Finish(slot);
     return true;
 }
 
 pub fn SampleEase(ease: int64, t: float64) -> float64 {
-    if (t <= 0.0) { return 0.0; }
+    if (t != t || t <= 0.0) { return 0.0; }
     if (t >= 1.0) { return 1.0; }
     if (ease == EASE_QUAD_IN) { return t * t; }
     if (ease == EASE_QUAD_OUT) { let u: float64 = 1.0 - t; return 1.0 - u * u; }
@@ -249,82 +422,21 @@ pub fn SampleEase(ease: int64, t: float64) -> float64 {
 }
 
 pub fn Lerp(a: float64, b: float64, t: float64) -> float64 {
+    if (t == 0.0 || a == b) { return a; }
+    if (t == 1.0) { return b; }
+    if (!Finite(b - a)) { return a * (1.0 - t) + b * t; }
     return a + (b - a) * t;
 }
 
-fn AdvanceSlot(w: World, slot: int32, dt: float64) {
-    var localDt: float64 = dt;
-    let delay: float64 = w.Delay.Get(slot);
-    if (delay > 0.0) {
-        if (localDt < delay) {
-            w.Delay.Set(slot, delay - localDt);
-            return;
-        }
-        localDt -= delay;
-        w.Delay.Set(slot, 0.0);
-    }
-    let dur: float64 = w.Duration.Get(slot);
-    if (dur <= 0.0) {
-        w.Value.Set(slot, w.To.Get(slot));
-        Release(w, slot, true);
-        return;
-    }
-    var elapsed: float64 = w.Elapsed.Get(slot) + localDt;
-    var dir: int64 = w.Dir.Get(slot);
-    var left: int64 = w.LoopsLeft.Get(slot);
-    let mode: int64 = w.LoopMode.Get(slot);
-    var finished: bool = false;
-    while (elapsed >= dur) {
-        elapsed -= dur;
-        if (left > 0) {
-            left -= 1;
-            if (left == 0) {
-                finished = true;
-                break;
-            }
-            if (left > 0) {
-                let h: int64 = (slot as int64) * SLOT_STRIDE + w.Gen.Get(slot);
-                var li: int32 = 0;
-                while (li < w.Listeners.Len()) {
-                    w.Listeners.Get(li).OnTweenLoop(h, left);
-                    li += 1;
-                }
-            }
-        }
-        if (mode == LOOP_PINGPONG) { dir = -dir; }
-    }
-    if (finished) {
-        w.Value.Set(slot, w.To.Get(slot));
-        Release(w, slot, true);
-        return;
-    }
-    w.Elapsed.Set(slot, elapsed);
-    w.Dir.Set(slot, dir);
-    w.LoopsLeft.Set(slot, left);
-    var progress: float64 = elapsed / dur;
-    if (dir < 0) { progress = 1.0 - progress; }
-    let eased: float64 = SampleEase(w.Ease.Get(slot), progress);
-    w.Value.Set(slot, Lerp(w.From.Get(slot), w.To.Get(slot), eased));
-}
-
 pub fn Update(w: World, dt: float64) -> int32 {
-    if (dt < 0.0) { return 0; }
-    if (dt == 0.0) { return 0; }
-    let before: int32 = w.Completed.Len();
-    var slot: int32 = 0;
-    while (slot < w.Capacity) {
-        if (w.Active.Get(slot) && !w.Paused.Get(slot)) {
-            AdvanceSlot(w, slot, dt);
-        }
-        slot += 1;
-    }
-    return w.Completed.Len() - before;
+    return w.Tick(dt);
 }
 
 pub fn UpdateFixed(w: World, step: float64, count: int32) -> int32 {
+    if (w.Updating || !Finite(step) || step <= 0.0) { return 0; }
     var total: int32 = 0;
     var i: int32 = 0;
-    while (i < count) {
+    while (i < count && w.ActiveCountValue > 0) {
         total += Update(w, step);
         i += 1;
     }
@@ -347,6 +459,6 @@ pub fn DrainCompleted(w: World) -> List<int64> {
         out.Push(w.Completed.Get(i));
         i += 1;
     }
-    w.Completed.Clear();
+    w.ClearCompleted();
     return out;
 }

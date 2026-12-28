@@ -1511,7 +1511,9 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 ### 4.81 动画、预览及混合渲染
 
-- `animation/Tween.wang` 的 Tween 和 TweenEvent 添加 generation。tween_event_current(pool,i) 判断事件是否属于该槽位的现有实例，tween_recycle_done(pool) 返回回收数量。
+- [Tween](tween.md) 默认使用独立 Curve 或 Chain，Sequence.clock 也采用 Curve。链式配置共享显式拥有的时钟，内部字段布局已改变，直接构造或访问旧字段的代码需迁移到工厂和快照接口。支持 Tick、TickFrames、绝对 SeekTime、Uid、Kill 与 Snapshot。编辑器预览见 [Tween Preview](tween-preview.md)。
+- 显式 TweenPool 的 TweenSpawn、Slot.Id、VecSlot.Id 和 TweenEvent.id 现在是运行时正 int64 UID，池满仍为 -1。ID 不再是数组下标，调用方必须传回完整 UID。TweenIndex 仅供检查。TweenEventAt 与 TweenVec3 返回快照。重启改变 generation，TweenKillCurrent 可同时比对播放代。可变池由单一任务推进，其他任务通过专用 Channel 投递 RequestKill，由持有者 DrainKills。
+- 可选包 blackengine-tween 的 World 仍为显式池，容量上限 65536。Add 失败仍返回 0，成功仅使用完整 UID，旧版句柄编码无效。回调期间创建的新实例从下一次更新起推进。单次更新每个实例超过 1024 次循环通知时只发最后一次。
 - `animation/Sequence.wang` 由 sequence() 创建。append、join、insert 和同名 _vec3 变体传入序列、轨道名、起止值、时长和缓动编号，insert 额外在序列之后接收开始秒数。interval(s,d)、set_loops(s,plays,yoyo)、play、pause、restart、seek(s,seconds)、advance(s,dt) 返回成功状态。value(s,name)、vec3(s,name) 读取，clear(s) 解锁重建。最多 256 条轨道、4096 个片段，同轨禁止重叠，-1 表示无限循环。
 - `render/Preview.wang` 提供 stage(w,h)、bind(stage,mesh)、bind_motion(stage,text)、command(stage,cmd)、render(stage)。渲染返回 post.VolumeStats，复用 stage.output。预览时间为毫秒，`blackengine.preview/1` 的帧 hash 用十进制字符串。capture 由 CLI 处理。
 - `render/Billboard.wang` 通过 view()、sprite(atlas,mask) 构造，prepare(view,camera,image) 返回有效性，draw(view,image,sprite) 返回像素数，和网格共用深度缓冲。详见 [2.5D](billboards.md)。

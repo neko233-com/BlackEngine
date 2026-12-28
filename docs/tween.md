@@ -1,108 +1,75 @@
-# 补间、缓动与链式时间线
+# Tween 时钟、池与数据验证
 
-`src/animation/Tween.wang` 是引擎内置的补间模块，三层 API 共用同一套缓动曲线：
+## 先用独立时钟
 
-| 层 | 用途 | 池 | 分配 |
-| --- | --- | --- | --- |
-| `EaseValue` / `EaseValueAt` / `EaseValueInt` | 纯采样，无状态 | 无 | 零 |
-| `Curve` / `CurveF64` | 单值补间，调用方持有 | 无 | 每次 new 一个 struct |
-| `Chain` / `ChainNew` | 多段串行时间线 | 无 | 段落列表 |
-| `TweenPool` + `Slot` | 成百上千并发补间 | 有 | 池内槽位复用 |
-
-池化是可选的：只做 UI 弹跳、血条、镜头推进这类少量补间时用 `Curve` / `Chain`，不碰池，也不需要每帧回收。只有同一帧真的有几百个活补间，才建 `TweenPool` 走 `Slot`。
-
-## 纯采样
+`src/animation/Tween.wang` 只接收调用方传入的秒数。默认的标量、向量、链和 Sequence 都不创建池。每个对象拥有自己的时钟，同一初态和输入顺序可重放。下面的代码可放进项目的 Wang 入口，调整相对路径后运行。
 
 ```wang
-let y = tw.EaseValue(tw.EASE_OUT_QUAD, 0.0, 100.0, 0.5); // 0..1 进度
-let z = tw.EaseValueAt(tw.EASE_OUT_QUAD, 0.0, 100.0, elapsed, 0.4); // 绝对时间
-let n = tw.EaseValueInt(tw.EASE_LINEAR, 0.0, 10.0, 0.5); // 四舍五入到整数
+import "../src/animation/Tween.wang" as tw;
+@Version("1")
+
+fn main() {
+    let c = tw.TweenF64(0.0, 100.0, 1.0).Ease("out_quad").PingPong(true).Loops(2);
+    let uid = c.Uid();
+    c.TickFrames(72, 60);
+    let frame = c.Snapshot();
+    Assert(frame.reverse && frame.played == 1);
+    Assert(Math.Abs(frame.x - 96.0) < 1e-9);
+    c.Pause();
+    Assert(c.SeekTime(0.0));
+    Assert(c.Value() == 0.0 && !c.IsPlaying());
+    Assert(c.Kill(uid));
+    Assert(!c.Kill(uid));
+}
 ```
 
-`t` 会被夹到 `[0, 1]`，未知缓动码退化为线性，`duration <= 0` 直接返回终点值。调用方不用预先校验。
+- `CurveF64` 与 `TweenF64` 同义。三维用 `CurveVec3(a,b,seconds)` 和 `.Vec3()`，传入和返回的向量都是独立值。想一次检查 x、y、z 和播放状态时用 `.Snapshot()`。
+- `ChainNew().Then(a,b,seconds,"linear").ThenKind(b,c,seconds,kind)` 依次播放各段。绝对时间跨过多段时按累计时间二分定位。零宽度段在边界处跳过，有限播放的终点保持最后一段的终值。可用 `SegCount()`、`SegIndex()` 检查段号。
+- 构造后自动播放。设置方法返回共享同一状态的拥有句柄，忽略返回值仍会修改该动画。通过方法访问状态，不依赖内部字段布局。配置、显式快照与向量读回可分配，普通 Tick 和标量查询没有逐帧新建对象。
+- `Tick(dt)` 返回当前是否完成。`TickFrames(count,hz)` 以一次调用推进 `count/hz` 秒。检查中间事件时逐帧调用。非正步数、非正频率或非有限时间不推进。空链第一次 Tick 完成。全零时长到达延迟后只完成一次，包括无限循环配置。
+- `Delay(seconds)` 只在首次或重播前扣除。负循环次数表示无限，零按一次。链式 `PingPong(true)` 在仅播一次时默认改为无限往返，指定有限次数请把 `Loops(n)` 放在其后。一次单程算一次播放。反向按同一曲线倒序采样，偶数次往返在起点结束。
+- `SeekTime(seconds)` 包含初始延迟和整个循环时间，保留暂停状态，不发回调。负数和非有限参数返回 false。定位到有限终点后保持暂停。单曲线 `Seek(t01)` 跳过延迟，按归一化进度定位，1 表示有限动画的终点。`Restart()` 重置计数、方向和延迟并播放，已 Kill 的对象不能复活。
+- `Progress()` 是当前一轮进度。`Elapsed()` 是本轮经过秒数，Chain 返回本轮整条链的已用时间。`PlaysDone()` 是累计次数，达到 int64 上限后饱和。`Snapshot()` 包括 UID、播放代、经过时间、时长、剩余延迟、进度、已播次数、方向、播放、完成、取消和数值字段。
+- 纯函数 `EaseApply`、`EaseValue`、`EaseValueAt`、`EaseValueInt` 无需时钟。共 22 个缓动码，包括 linear 以及 quad、cubic、sine、expo、back、elastic、bounce 的 in、out、in_out 变体。未知名称按线性处理，预览工具会拒绝拼错的名称。
 
-## 链式单值：`Curve`
-
-```wang
-var fade = tw.CurveF64(0.0, 1.0, 0.35).Ease("out_quad").Delay(0.2).Loops(-1).PingPong(true);
-fade.Tick(dt);
-let alpha = fade.Value();
-```
-
-- 每个设置项都返回自身，整条设置可以写成一个表达式。
-- `Tick(dt)` 返回 `true` 表示有限次播放已结束；`Done` 之后再 `Tick` 恒为 `true`，不重复触发。
-- `Loops(-1)` 无限循环；`Loops(n)` 播 n 次；`PingPong(true)` 自动把一次性改成无限，因为没有回程可弹。
-- `Seek(0..1)` 直接跳进度，`1.0` 视为播完；`Restart()` 回到起点并清计数。
-- 取值用 `Value()` / `ValueInt()`，进度用 `Progress()`。
-
-## 链式多段：`Chain`
-
-```wang
-var slide = tw.ChainNew()
-    .Then(0.0, 100.0, 0.30, "out_quad")
-    .Then(100.0, 60.0, 0.18, "in_out_sine")
-    .Then(60.0, 60.0, 0.10, "linear");
-
-slide.Tick(dt);
-let x = slide.Value();
-```
-
-- 段与段之间自动衔接，跨段的时间溢出会带进下一段，掉帧不会吞段。
-- `Then(from, to, duration, "ease_name")` 用名字；`ThenKind(..., tw.EASE_*)` 用常量，避免字符串查表。
-- `Progress()` 按整条时间线总时长归一，不是当前段进度。
-- `Loops(n)` / `Loops(-1)` 让整条时间线重播；`Restart()` 回到第一段。
-- `SegCount()` / `SegIndex()` 供调试和事件触发用。
-- 空链 `Tick` 一次即 `Done`，`Value()` 返回 0，不会越界。
-
-## 池化：`TweenPool` + `Slot`
+## 显式池及兼容迁移
 
 ```wang
 let pool = tw.TweenPoolNew(256);
-
-let slot = tw.SlotOf(pool)
-    .From(0.0).To(10.0)
-    .Duration(0.5).Ease("out_cubic")
-    .Delay(0.1).OnComplete(completeCase)
-    .Play();
-
-if slot.Ok() {
-    // 池还有空位，补间已开始
-}
-tw.TweenUpdate(pool, dt);
-let v = slot.Value();
+let handle = tw.SlotOf(pool).From(0.0).To(10.0).Duration(0.5).OnComplete(42).Play();
+Assert(handle.Ok());
+let uid = handle.Uid();
+tw.TweenTickFrames(pool, 30, 60);
+let event = tw.TweenEventAt(pool, 0);
+Assert(tw.TweenEventValid(pool, event));
+Assert(tw.TweenKillCurrent(pool, event.id, event.generation));
+Assert(!tw.TweenKill(pool, uid));
 ```
 
-- `SlotOf` 立即占槽，但任何参数在 `Play()` 时才提交，链式配置期间不污染池状态。
-- 池满时 `SlotOf` 返回 `ok = false`，`Play()` 不抛异常，`Ok()` 为 `false`；不会静默占位。
-- `TweenUpdate` 返回本帧完成的个数，完成事件按 `TweenEventAt` 顺序读，`TweenEventCurrent` 过滤陈旧代。
-- `TweenRecycleDone` 回收已完成槽位；`Kill()` 立即归还；槽位 id 会被下一次 spawn 复用，所以跨帧持有 id 时 `TweenAlive` 必须校验。
+- `TweenSpawn(pool)` 返回正 int64 UID。池满返回 -1。已有代码应删除硬编码的 0 和“下一次分配 ID 相同”的假设。所有查询和写操作传入完整返回值。只在调试时用 `TweenIndex(pool, uid)` 查槽位，失效时返回 -1。Slot 和 VecSlot 均在构造时申请槽位，Play 提交配置。手工池使用 `TweenToF64` 或 `TweenToVec3` 配合设置函数和 `TweenPlay`。
+- `TweenUpdate(pool,dt)` 返回有完成通知的事件数，下一次调用清空事件缓冲。显式 `TweenRecycleDone` 回收结束的槽。读取 `TweenEventAt`、`TweenSnapshotOf`、`TweenVec3` 得到独立快照。`TweenSeek` 和 `TweenSeekNorm` 定位在本次单程，`TweenSeekTime` 用绝对时间。
+- 重启保留实例 UID，变更播放代。延迟执行的单次播放回调可用 `TweenEventValid` 或 `TweenKillCurrent` 同时检查 UID 和播放代。不要用上帧的事件下标读新缓冲。
+- UID 使用原子序号、运行时发号源和低 16 位槽索引。发号空间用尽显式失败。UID 只标识当前运行时内的实例，不跨进程、重载或独立嵌入上下文持久化，不计入回放哈希。JSON 请传十进制字符串。
 
-底层自由函数（`TweenToF64`、`TweenToVec3`、`TweenSeek`、`TweenSetLoops`…）仍然公开，编辑器与工具链按需直接调用；`Slot` 只是它们之上的链式壳。
+## 多生产者取消
 
-三维走 `VecSlot`，一条缓动同时插值 x/y/z：
+可变状态只由一个任务推进。每个池使用独立的有界 Channel，工作任务只持有通道和 UID。失败的 TrySend 不阻塞，调用者决定重试还是放弃。池的所有者按消息预算在帧边界消费，重复或陈旧的消息也消耗预算。过期 UID 无法访问下一位占用者。
 
 ```wang
-let move = tw.VecSlotOf(pool)
-    .From(bmath.V3(0.0, 0.0, 0.0))
-    .To(bmath.V3(2.0, 0.0, -4.0))
-    .Duration(0.4).Ease("out_cubic")
-    .Play();
-let pos = move.Value(); // bmath.Vec3
+let inbox: Channel<int64> = Channel.Create(128);
+let accepted = tw.RequestKill(inbox, uid);
+let killed = tw.DrainKills(pool, inbox, 64);
+tw.TweenUpdate(pool, dt);
 ```
 
-`VecSlot` 与 `Slot` 同壳同语义：池满 `Ok()` 为 `false`，`Kill()` 立即归还。
+对独立曲线也可投递 UID，在单写者侧用 `curve.Kill(uid)` 比对。不得跨任务并行调用同一个可变池的 Update、Play 或 Kill。跨任务消息到达顺序由调用方记录，重放时复用该顺序和消费帧。
 
-## 缓动表
-
-`EaseCount()` 共 22 种，0 → 0、1 → 1，名字由 `EaseKind(name)` 解析：
-
-`linear`、`in_quad`、`out_quad`、`in_out_quad`、`in_cubic`、`out_cubic`、`in_out_cubic`、`in_quart`、`out_quart`、`in_out_quart`、`in_sine`、`out_sine`、`in_out_sine`、`in_expo`、`out_expo`、`in_out_expo`、`in_circ`、`out_circ`、`in_out_circ`、`in_back`、`out_back`、`in_out_back`、`in_elastic`、`out_elastic`、`in_out_elastic`、`in_bounce`、`out_bounce`、`in_out_bounce`（`EASE_COUNT` 为准，别名不额外占号）。
-
-## 验证
+## 回归和预览
 
 ```powershell
-build\toolchain\wang.exe test tests\Tween.test.wang
-build\toolchain\wang.exe test tests\FluentTween.test.wang
+pwsh -NoProfile -File ./tools/be.ps1 test Tween FluentTween Sequence Preview TweenContract TweenConcurrency TweenPreview
+pwsh -NoProfile -File ./tools/be.ps1 tween sample ease=out_quad loops=2 yoyo=1 ticks=72
+pwsh -NoProfile -File ./tools/be.ps1 tween open lang=zh-CN
 ```
 
-`tests/Tween.test.wang` 覆盖池化自由函数（端点精确、delay、loop、seek、kill 复用、确定性）；`tests/FluentTween.test.wang` 覆盖 `Curve`、`Chain`、`Slot` 与纯采样函数（23 条）。
+[原生编辑器预览](tween-preview.md)支持单步、暂停、拖动、PNG 和 JSON。性能比较用 Wang Release 原生编译 `benchmarks/TweenBench.wang`，分别记录池推进、独立推进和逐步读值，不把纯推进耗时当作渲染帧耗时。
