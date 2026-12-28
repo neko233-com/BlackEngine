@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Tween now defaults to standalone scalar, vector and sequence clocks. Explicit pools return opaque UIDs instead of reusable indices. Pass the complete UID to all operations. See [migration and cancellation](docs/tween.md) for the generation and ownership rules.
+- Fix finite ping-pong termination, oversized steps, delayed instant transitions, stale events and callback reentrancy. Add a [native Tick preview](docs/tween-preview.md) with headless JSON and PNG output.
+
 ## 0.4.10
 
 - Run `be live2d arena PROJECT` on Apple Silicon. Switch one lower-left presenter between Live2D and a custom Spine 4.3 rig with V. Try four shaders, particle trails, impacts and three projectile types. Use `--verify` for deterministic screenshots or `--benchmark` for GPU timing.

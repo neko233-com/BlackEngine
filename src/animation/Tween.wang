@@ -1,26 +1,8 @@
-// BlackEngine - tween library (DOTween-style property animation).
-//
-// A leaf library: main.wang does not import it, so it is not part of the
-// shipped hub Binary (module gating by reachability). Projects that use it
-// import it; projects that do not get zero bytes of it.
-//
-// Storage: a fixed-capacity, preallocated pool of Tween slots. Spawn() hands
-// out a slot id, kill() returns it to the free list, and the next spawn reuses
-// it. Update() only mutates existing slots and writes into a preallocated
-// event buffer, so a long-lived pool never grows.
-//
-// Lifecycle: delay -> duration * loops. loops is the total number of plays
-// (1 = once, n = n plays, -1 = infinite); ping_pong flips direction after each
-// play. on_complete is a caller case id (there are no function pointers), so
-// Update() reports finished tweens through an event list the caller
-// dispatches.
-//
-// Determinism: no clock, no randomness, no globals. Update(dt) is a pure
-// (state, dt) function of the pool; two pools fed the same dt sequence end
-// bit-identical.
-
+// Standalone curves and timelines are the default. Pools are explicitly owned.
+// All durations are seconds. Tick mutates one owner, never a background worker.
+// UIDs are runtime identities, not part of the deterministic sampled data.
 import "../core/Bmath.wang" as bmath;
-
+import sync;
 @Version("1")
 
 // Easing codes. EaseKind(name) maps the public string names to these.
@@ -52,6 +34,31 @@ let EASE_COUNT: int64 = 22;
 let EVENT_COMPLETE: int64 = 0;
 let EVENT_LOOP: int64 = 1;
 
+// One atomic per runtime, never one per tween. VM workers have independent
+// globals but distinct process-wide sync handles. Native workers share the
+// counter. Reserve low 16 bits for O(1) pool lookup, never for authorization.
+let issuer: sync.AtomicI64 = sync.atomic_i64(1);
+let STRIDE: int64 = 65536;
+fn NewUid(index: int64) -> int64 {
+    let domain = issuer.handle - 1;
+    let serial = issuer.add(1, "relaxed");
+    // Common case: 38 serial bits per issuer. The upper half of the
+    // positive range accommodates additional short-lived interpreter VMs.
+    if (domain < 0 || serial <= 0) { Panic("Tween issuer unavailable"); }
+    if (domain < 256) {
+        if (serial >= 274877906944) { Panic("Tween UID exhausted"); }
+        return (domain * 274877906944 + serial) * STRIDE + index;
+    }
+    if (domain >= 4194304 || serial >= 16777216) { Panic("Tween UID exhausted"); }
+    return 4611686018427387904 + (domain * 16777216 + serial) * STRIDE + index;
+}
+
+pub class TweenSnapshot {
+    uid: int64; generation: int64; playing: bool; done: bool; killed: bool;
+    elapsed: float64; duration: float64; delayLeft: float64; progress: float64;
+    played: int64; reverse: bool; x: float64; y: float64; z: float64;
+}
+
 pub class Tween {
     id: int64;
     generation: int64;
@@ -72,6 +79,171 @@ pub class Tween {
     ping_pong: bool;
     dir: int64; // +1 forward, -1 backward
     on_complete: int64; // caller case id, -1 = none
+
+    fn ResetSlot(uid: int64) {
+        self.id = uid;
+        self.active = true;
+        self.playing = false;
+        self.delay = 0.0;
+        self.loops = 1;
+        self.ping_pong = false;
+        self.on_complete = -1;
+        self.SetScalar(0.0, 0.0, 1.0, 0);
+    }
+    fn Arm(duration: float64, ease: int64) {
+        self.generation += 1;
+        self.duration = Positive(duration);
+        self.ease = ease;
+        self.elapsed = 0.0;
+        self.played = 0;
+        self.dir = 1;
+        self.done = false;
+        self.delay_left = self.delay;
+        self.Apply();
+    }
+    fn SetScalar(a: float64, b: float64, duration: float64, ease: int64) {
+        self.kind = 0;
+        self.value.y = 0.0; self.value.z = 0.0;
+        self.from.x = a; self.from.y = 0.0; self.from.z = 0.0;
+        self.to.x = b; self.to.y = 0.0; self.to.z = 0.0;
+        self.Arm(duration, ease);
+    }
+    fn SetVector(a: bmath.Vec3, b: bmath.Vec3, duration: float64, ease: int64) {
+        self.kind = 1;
+        self.from.x = a.x; self.from.y = a.y; self.from.z = a.z;
+        self.to.x = b.x; self.to.y = b.y; self.to.z = b.z;
+        self.Arm(duration, ease);
+    }
+    fn Stop() {
+        self.active = false;
+        self.playing = false;
+        self.done = true;
+    }
+    fn SetDelay(seconds: float64) {
+        self.delay = Positive(seconds);
+        self.delay_left = self.delay;
+        if (self.duration == 0.0) { self.Apply(); }
+    }
+    fn SetLoops(n: int64) { self.loops = LoopCount(n); }
+    fn SetPing(on: bool) {
+        self.ping_pong = on;
+        if (!on) { self.dir = 1; }
+    }
+    fn SetCallback(code: int64) { self.on_complete = code; }
+    fn SetPlaying(on: bool) { self.playing = on && !self.done && self.active; }
+    fn Rewind() {
+        if (!self.active) { return; }
+        self.Arm(self.duration, self.ease);
+        self.playing = true;
+    }
+    fn Position(seconds: float64) {
+        self.elapsed = Positive(seconds);
+        if (self.elapsed > self.duration) { self.elapsed = self.duration; }
+        self.Apply();
+    }
+    fn SeekAbsolute(seconds: float64) -> bool {
+        if (!self.active || !Finite(seconds) || seconds < 0.0) { return false; }
+        let resume = self.playing;
+        self.Rewind();
+        if (seconds > 0.0) { self.Advance(seconds); self.Apply(); }
+        self.SetPlaying(resume);
+        return true;
+    }
+    fn Fraction() -> float64 {
+        if (self.duration == 0.0 && self.delay_left > 0.0) { return 0.0; }
+        if (self.duration <= 0.0) { return 1.0; }
+        // Position and Advance maintain elapsed in [0, duration].
+        return self.elapsed / self.duration;
+    }
+    fn Factor() -> float64 {
+        var p = self.Fraction();
+        if (self.dir < 0) { p = 1.0 - p; }
+        if (self.ease == EASE_LINEAR) { return p; }
+        return EaseApply(self.ease, p);
+    }
+    fn Apply() {
+        let e = self.Factor();
+        self.value.x = Blend(self.from.x, self.to.x, e);
+        if (self.kind == 0) { return; }
+        self.value.y = Blend(self.from.y, self.to.y, e);
+        self.value.z = Blend(self.from.z, self.to.z, e);
+    }
+    // True only on the transition to completed. No allocation or callback here.
+    fn Advance(dt: float64) -> bool {
+        if (!self.playing || self.done || !Finite(dt) || dt <= 0.0) { return false; }
+        var time = dt;
+        if (self.delay_left > 0.0) {
+            if (time < self.delay_left && self.delay_left - time > self.delay * 1e-12) {
+                self.delay_left -= time;
+                return false;
+            }
+            time = Positive(time - self.delay_left);
+            self.delay_left = 0.0;
+        }
+        if (self.duration <= 0.0) {
+            self.played = 1;
+            self.done = true;
+            self.playing = false;
+
+            return true;
+        }
+        if (time <= 0.0) { return false; }
+        // Most ticks stay in a single play. Avoid division of the elapsed
+        // time into complete loops and remainder on this path.
+        let remaining = self.duration - self.elapsed;
+        if (time < remaining && remaining - time > self.duration * 1e-12) {
+            self.elapsed += time;
+
+            return false;
+        }
+        // Binary long division over positive seconds. At most 2098 shifts cover
+        // binary64's full exponent range, even for a subnormal duration. No
+        // overflowing float-to-integer casts, time modulo or per-play iteration.
+        var span = self.duration;
+        var level: int64 = 0;
+        while (level < 2100 && span <= time - span) {
+            span *= 2.0;
+            level += 1;
+        }
+        var crossed: int64 = 0;
+        var odd = false;
+        while (level >= 0) {
+            odd = time >= span;
+            if (odd) { time -= span; }
+            if (crossed <= 4611686018427387903) {
+                crossed *= 2;
+                if (odd) { crossed += 1; }
+            } else { crossed = 9223372036854775807; }
+            level -= 1;
+            if (level >= 0) { span *= 0.5; }
+        }
+        // A decimal boundary (e.g. ten 0.1s plays) can land just below one
+        // duration after the binary remainder operations.
+        if (time < remaining && remaining - time <= self.duration * 1e-12) {
+            time = remaining;
+        }
+        if (time >= remaining) {
+            time -= remaining;
+            odd = !odd;
+            if (crossed < 9223372036854775807) { crossed += 1; }
+        } else { time += self.elapsed; }
+        if (self.loops >= 0 && crossed >= self.loops - self.played) {
+            let left = self.loops - self.played;
+            if (self.ping_pong && left > 0 && left % 2 == 0) { self.dir = -self.dir; }
+            self.played = self.loops;
+            self.elapsed = self.duration;
+            self.done = true;
+            self.playing = false;
+
+            return true;
+        }
+        if (self.ping_pong && odd) { self.dir = -self.dir; }
+        if (crossed > 9223372036854775807 - self.played) { self.played = 9223372036854775807; }
+        else { self.played += crossed; }
+        self.elapsed = time;
+
+        return false;
+    }
 }
 
 pub class TweenEvent {
@@ -90,8 +262,69 @@ pub class TweenPool {
     live: int64;
     sentinel: Tween; // returned for invalid ids, never active
     no_event: TweenEvent;
+
+    fn Acquire() -> int64 {
+        let n = self.free.Len();
+        if (n <= 0) { return -1; }
+        let index = self.free.Remove((n - 1) as int32);
+        let id = NewUid(index);
+        self.tweens.Get(index as int32).ResetSlot(id);
+        self.live += 1;
+        return id;
+    }
+    fn Release(id: int64) -> bool {
+        let index = TweenIndex(self, id);
+        if (index < 0) { return false; }
+        self.tweens.Get(index as int32).Stop();
+        self.free.Push(index);
+        self.live -= 1;
+        return true;
+    }
+    fn Update(dt: float64) -> int64 {
+        self.event_count = 0;
+        if (!Finite(dt) || dt <= 0.0 || self.live == 0) { return 0; }
+        var i: int64 = 0;
+        while (i < self.capacity) {
+            let t = self.tweens.Get(i as int32);
+            if (t.active && t.playing) {
+                let completed = t.Advance(dt);
+                t.Apply();
+                if (completed && t.on_complete >= 0) {
+                    let e = self.events.Get(self.event_count as int32);
+                    e.id = t.id;
+                    e.generation = t.generation;
+                    e.case_id = t.on_complete;
+                    e.kind = EVENT_COMPLETE;
+                    self.event_count += 1;
+                }
+            }
+            i += 1;
+        }
+        return self.event_count;
+    }
 }
 
+fn Positive(x: float64) -> float64 {
+    if (!Finite(x) || x < 0.0) { return 0.0; }
+    return x;
+}
+fn Unit(x: float64) -> float64 {
+    if (x != x) { return 0.0; }
+    if (x >= 1.0) { return 1.0; }
+    return Positive(x);
+}
+fn LoopCount(n: int64) -> int64 {
+    if (n < 0) { return -1; }
+    if (n == 0) { return 1; }
+    return n;
+}
+fn Blend(a: float64, b: float64, p: float64) -> float64 {
+    if (p == 0.0 || a == b) { return a; }
+    if (p == 1.0) { return b; }
+    let delta = b - a;
+    if (delta - delta == 0.0) { return a + delta * p; }
+    return a * (1.0 - p) + b * p;
+}
 fn Finite(x: float64) -> bool { return x - x == 0.0; }
 fn ValidVec(v: bmath.Vec3) -> bool { return Finite(v.x) && Finite(v.y) && Finite(v.z); }
 
@@ -158,67 +391,20 @@ pub fn TweenFreeCount(pool: TweenPool) -> int64 {
     return pool.free.Len();
 }
 
-pub fn TweenAlive(pool: TweenPool, id: int64) -> bool {
-    if (id < 0 || id >= pool.capacity) {
-        return false;
-    }
-    return pool.tweens.Get(id as int32).active;
+
+// Public ids are opaque. An index is useful for inspection, never for dispatch.
+pub fn TweenIndex(pool: TweenPool, id: int64) -> int64 {
+    if (id <= 0) { return -1; }
+    let i = id % STRIDE;
+    if (i >= pool.capacity) { return -1; }
+    let t = pool.tweens.Get(i as int32);
+    if (!t.active || t.id != id) { return -1; }
+    return i;
 }
 
-// Take a free slot, or -1 when the pool is full. The id is a slot index and is
-// reused after kill().
-pub fn TweenSpawn(pool: TweenPool) -> int64 {
-    let n = pool.free.Len();
-    if (n <= 0) {
-        return -1;
-    }
-    let id = pool.free.Remove((n - 1) as int32);
-    let t = pool.tweens.Get(id as int32);
-    t.generation += 1;
-    t.active = true;
-    t.playing = false;
-    t.done = false;
-    t.kind = 0;
-    t.ease = 0;
-    t.from.x = 0.0;
-    t.from.y = 0.0;
-    t.from.z = 0.0;
-    t.to.x = 0.0;
-    t.to.y = 0.0;
-    t.to.z = 0.0;
-    t.value.x = 0.0;
-    t.value.y = 0.0;
-    t.value.z = 0.0;
-    t.elapsed = 0.0;
-    t.duration = 1.0;
-    t.delay = 0.0;
-    t.delay_left = 0.0;
-    t.loops = 1;
-    t.played = 0;
-    t.ping_pong = false;
-    t.dir = 1;
-    t.on_complete = -1;
-    pool.live += 1;
-    return id;
-}
-
-// Release a slot back to the pool. Stale ids can be reused, so callers should
-// not keep using an id after kill().
-pub fn TweenKill(pool: TweenPool, id: int64) -> bool {
-    if (id < 0 || id >= pool.capacity) {
-        return false;
-    }
-    let t = pool.tweens.Get(id as int32);
-    if (!t.active) {
-        return false;
-    }
-    t.active = false;
-    t.playing = false;
-    t.done = true;
-    pool.free.Push(id);
-    pool.live -= 1;
-    return true;
-}
+pub fn TweenAlive(pool: TweenPool, id: int64) -> bool { return TweenIndex(pool, id) >= 0; }
+pub fn TweenSpawn(pool: TweenPool) -> int64 { return pool.Acquire(); }
+pub fn TweenKill(pool: TweenPool, id: int64) -> bool { return pool.Release(id); }
 
 // Explicit collection keeps the last value readable until the caller has
 // dispatched completion callbacks. Paused and infinite tweens retain slots.
@@ -227,339 +413,136 @@ pub fn TweenRecycleDone(pool: TweenPool) -> int64 {
     var released: int64 = 0;
     while (i < pool.capacity) {
         let t = pool.tweens.Get(i as int32);
-        if (t.active && t.done && TweenKill(pool, i)) { released += 1; }
+        if (t.active && t.done && TweenKill(pool, t.id)) { released += 1; }
         i += 1;
     }
     return released;
 }
 
-fn TweenArm(t: Tween, duration: float64, ease: int64) {
-    t.generation += 1;
-    var d = duration;
-    if (d < 0.0) {
-        d = 0.0;
-    }
-    t.duration = d;
-    t.ease = ease;
-    t.elapsed = 0.0;
-    t.played = 0;
-    t.dir = 1;
-    t.done = false;
-    t.delay_left = t.delay;
-    TweenApply(t);
-}
 
 pub fn TweenToF64(pool: TweenPool, id: int64, from: float64, to: float64, duration: float64, ease: int64) -> bool {
-    if (!TweenAlive(pool, id) || !Finite(from) || !Finite(to) || !Finite(duration)) {
-        return false;
-    }
-    let t = pool.tweens.Get(id as int32);
-    t.kind = 0;
-    t.from.x = from;
-    t.from.y = 0.0;
-    t.from.z = 0.0;
-    t.to.x = to;
-    t.to.y = 0.0;
-    t.to.z = 0.0;
-    t.value.x = from;
-    t.value.y = 0.0;
-    t.value.z = 0.0;
-    TweenArm(t, duration, ease);
+    if (!TweenAlive(pool, id) || !Finite(from) || !Finite(to) || !Finite(duration)) { return false; }
+    pool.tweens.Get((id % STRIDE) as int32).SetScalar(from, to, duration, ease);
     return true;
 }
 
-// Each Vec3 component interpolates between its own from/to with the same
-// eased factor.
 pub fn TweenToVec3(pool: TweenPool, id: int64, from: bmath.Vec3, to: bmath.Vec3, duration: float64, ease: int64) -> bool {
-    if (!TweenAlive(pool, id) || !ValidVec(from) || !ValidVec(to) || !Finite(duration)) {
-        return false;
-    }
-    let t = pool.tweens.Get(id as int32);
-    t.kind = 1;
-    t.from.x = from.x;
-    t.from.y = from.y;
-    t.from.z = from.z;
-    t.to.x = to.x;
-    t.to.y = to.y;
-    t.to.z = to.z;
-    t.value.x = from.x;
-    t.value.y = from.y;
-    t.value.z = from.z;
-    TweenArm(t, duration, ease);
+    if (!TweenAlive(pool, id) || !ValidVec(from) || !ValidVec(to) || !Finite(duration)) { return false; }
+    pool.tweens.Get((id % STRIDE) as int32).SetVector(from, to, duration, ease);
     return true;
 }
 
-// Setup setters: call before Play (they reset the pending delay).
 pub fn TweenSetDelay(pool: TweenPool, id: int64, delay: float64) -> bool {
-    if (!TweenAlive(pool, id) || !Finite(delay)) {
-        return false;
-    }
-    let t = pool.tweens.Get(id as int32);
-    var d = delay;
-    if (d < 0.0) {
-        d = 0.0;
-    }
-    t.delay = d;
-    t.delay_left = d;
+    let index = TweenIndex(pool, id);
+    if (index < 0 || !Finite(delay)) { return false; }
+    pool.tweens.Get(index as int32).SetDelay(delay);
     return true;
 }
 
-// loops: -1 infinite, n >= 1 total plays, 0 is treated as 1.
 pub fn TweenSetLoops(pool: TweenPool, id: int64, loops: int64) -> bool {
-    if (!TweenAlive(pool, id)) {
-        return false;
-    }
-    var n = loops;
-    if (n < 0) {
-        n = -1;
-    } else if (n == 0) {
-        n = 1;
-    }
-    pool.tweens.Get(id as int32).loops = n;
+    let index = TweenIndex(pool, id);
+    if (index < 0) { return false; }
+    pool.tweens.Get(index as int32).SetLoops(loops);
     return true;
 }
 
 pub fn TweenSetPingPong(pool: TweenPool, id: int64, on: bool) -> bool {
-    if (!TweenAlive(pool, id)) {
-        return false;
-    }
-    pool.tweens.Get(id as int32).ping_pong = on;
+    let index = TweenIndex(pool, id);
+    if (index < 0) { return false; }
+    pool.tweens.Get(index as int32).SetPing(on);
     return true;
 }
 
 pub fn TweenSetOnComplete(pool: TweenPool, id: int64, case_id: int64) -> bool {
-    if (!TweenAlive(pool, id)) {
-        return false;
-    }
-    pool.tweens.Get(id as int32).on_complete = case_id;
+    let index = TweenIndex(pool, id);
+    if (index < 0) { return false; }
+    pool.tweens.Get(index as int32).SetCallback(case_id);
     return true;
 }
 
 pub fn TweenPlay(pool: TweenPool, id: int64) -> bool {
-    if (!TweenAlive(pool, id)) {
-        return false;
-    }
-    let t = pool.tweens.Get(id as int32);
-    if (t.done) {
-        return false;
-    }
-    t.playing = true;
+    let index = TweenIndex(pool, id);
+    if (index < 0 || pool.tweens.Get(index as int32).done) { return false; }
+    pool.tweens.Get(index as int32).SetPlaying(true);
     return true;
 }
 
 pub fn TweenPause(pool: TweenPool, id: int64) -> bool {
-    if (!TweenAlive(pool, id)) {
-        return false;
-    }
-    pool.tweens.Get(id as int32).playing = false;
+    let index = TweenIndex(pool, id);
+    if (index < 0) { return false; }
+    pool.tweens.Get(index as int32).SetPlaying(false);
     return true;
 }
 
 pub fn TweenRestart(pool: TweenPool, id: int64) -> bool {
-    if (!TweenAlive(pool, id)) {
-        return false;
-    }
-    let t = pool.tweens.Get(id as int32);
-    TweenArm(t, t.duration, t.ease);
-    t.playing = true;
+    let index = TweenIndex(pool, id);
+    if (index < 0) { return false; }
+    pool.tweens.Get(index as int32).Rewind();
     return true;
 }
 
-// Seek inside the current play, in Seconds (clamped to [0, duration]).
 pub fn TweenSeek(pool: TweenPool, id: int64, seconds: float64) -> bool {
-    if (!TweenAlive(pool, id) || !Finite(seconds)) {
-        return false;
-    }
-    let t = pool.tweens.Get(id as int32);
-    var s = seconds;
-    if (s < 0.0) {
-        s = 0.0;
-    }
-    if (s > t.duration) {
-        s = t.duration;
-    }
-    t.elapsed = s;
-    TweenApply(t);
+    let index = TweenIndex(pool, id);
+    if (index < 0 || !Finite(seconds)) { return false; }
+    pool.tweens.Get(index as int32).Position(seconds);
     return true;
 }
 
-// Seek normalized to [0, 1] of the current play.
 pub fn TweenSeekNorm(pool: TweenPool, id: int64, t01: float64) -> bool {
-    if (!TweenAlive(pool, id) || !Finite(t01)) {
-        return false;
-    }
-    var x = t01;
-    if (x < 0.0) {
-        x = 0.0;
-    }
-    if (x > 1.0) {
-        x = 1.0;
-    }
-    let dur = pool.tweens.Get(id as int32).duration;
-    return TweenSeek(pool, id, x * dur);
+    let index = TweenIndex(pool, id);
+    if (index < 0 || !Finite(t01)) { return false; }
+    let t = pool.tweens.Get(index as int32);
+    t.Position(Unit(t01) * t.duration);
+    return true;
 }
 
-fn TweenEmit(pool: TweenPool, t: Tween, kind: int64) {
-    if (t.on_complete < 0) {
-        return;
-    }
-    if (pool.event_count >= pool.capacity) {
-        return;
-    }
-    let e = pool.events.Get(pool.event_count as int32);
-    e.id = t.id;
-    e.generation = t.generation;
-    e.case_id = t.on_complete;
-    e.kind = kind;
-    pool.event_count += 1;
+// Absolute, silent scrubbing. Unlike TweenSeek, counts the initial delay and loops.
+pub fn TweenSeekTime(pool: TweenPool, id: int64, seconds: float64) -> bool {
+    let index = TweenIndex(pool, id);
+    return index >= 0 && pool.tweens.Get(index as int32).SeekAbsolute(seconds);
 }
 
-fn TweenApply(t: Tween) {
-    if (t.duration <= 0.0) {
-        if (t.dir < 0) {
-            t.value.x = t.from.x;
-            t.value.y = t.from.y;
-            t.value.z = t.from.z;
-        } else {
-            t.value.x = t.to.x;
-            t.value.y = t.to.y;
-            t.value.z = t.to.z;
-        }
-        return;
-    }
-    var p = t.elapsed / t.duration;
-    if (p < 0.0) {
-        p = 0.0;
-    }
-    if (p > 1.0) {
-        p = 1.0;
-    }
-    if (t.ping_pong && t.dir < 0) {
-        p = 1.0 - p;
-    }
-    let e = EaseApply(t.ease, p);
-    t.value.x = t.from.x + (t.to.x - t.from.x) * e;
-    t.value.y = t.from.y + (t.to.y - t.from.y) * e;
-    t.value.z = t.from.z + (t.to.z - t.from.z) * e;
+pub fn TweenUpdate(pool: TweenPool, dt: float64) -> int64 { return pool.Update(dt); }
+pub fn TweenTickFrames(pool: TweenPool, frames: int64, hz: int64) -> int64 {
+    if (frames <= 0 || hz <= 0) { return pool.Update(0.0); }
+    return pool.Update((frames as float64) / (hz as float64));
 }
+pub fn TweenEventCount(pool: TweenPool) -> int64 { return pool.event_count; }
 
-fn TweenStep(t: Tween, pool: TweenPool, dt: float64) {
-    var time = dt;
-    if (t.delay_left > 0.0) {
-        if (time < t.delay_left) {
-            t.delay_left -= time;
-            return;
-        }
-        time -= t.delay_left;
-        t.delay_left = 0.0;
-    }
-    if (t.duration <= 0.0) {
-        t.elapsed = 0.0;
-        t.played += 1;
-        t.done = true;
-        t.playing = false;
-        t.value.x = t.to.x;
-        t.value.y = t.to.y;
-        t.value.z = t.to.z;
-        TweenEmit(pool, t, EVENT_COMPLETE);
-        return;
-    }
-    if (time <= 0.0) { return; }
-    // Binary long division over positive seconds. At most 2098 shifts cover
-    // binary64's full exponent range, even for a subnormal duration. No
-    // overflowing float-to-integer casts, time modulo or per-play iteration.
-    var span = t.duration;
-    var level: int64 = 0;
-    while (level < 2100 && span <= time - span) {
-        span *= 2.0;
-        level += 1;
-    }
-    var crossed: int64 = 0;
-    var odd = false;
-    while (level >= 0) {
-        odd = time >= span;
-        if (odd) { time -= span; }
-        if (crossed <= 4611686018427387903) {
-            crossed *= 2;
-            if (odd) { crossed += 1; }
-        } else { crossed = 9223372036854775807; }
-        level -= 1;
-        if (level >= 0) { span *= 0.5; }
-    }
-    let remaining = t.duration - t.elapsed;
-    // A decimal Boundary (e.g. ten 0.1s plays) can land just below one
-    // duration after the binary remainder operations.
-    if ((crossed > 0 || t.elapsed > 0.0) && time < remaining && remaining - time <= t.duration * 1e-12) {
-        time = remaining;
-    }
-    if (time >= remaining) {
-        time -= remaining;
-        odd = !odd;
-        if (crossed < 9223372036854775807) { crossed += 1; }
-    } else { time += t.elapsed; }
-    if (t.loops >= 0 && crossed >= t.loops - t.played) {
-        let left = t.loops - t.played;
-        if (t.ping_pong && left > 0 && left % 2 == 0) { t.dir = -t.dir; }
-        t.played = t.loops;
-        t.elapsed = t.duration;
-        t.done = true;
-        t.playing = false;
-        TweenApply(t);
-        TweenEmit(pool, t, EVENT_COMPLETE);
-        return;
-    }
-    if (t.ping_pong && odd) { t.dir = -t.dir; }
-    if (crossed > 9223372036854775807 - t.played) { t.played = 9223372036854775807; }
-    else { t.played += crossed; }
-    t.elapsed = time;
-    TweenApply(t);
-}
-
-// Advance every playing tween by dt (dt <= 0 is a no-op). Returns the number of
-// events written; read them with tween_event_at. The event buffer is cleared
-// at the start of every update.
-pub fn TweenUpdate(pool: TweenPool, dt: float64) -> int64 {
-    pool.event_count = 0;
-    if (dt <= 0.0 || !Finite(dt)) {
-        return 0;
-    }
-    var i: int64 = 0;
-    while (i < pool.capacity) {
-        let t = pool.tweens.Get(i as int32);
-        if (t.active && t.playing && !t.done) {
-            TweenStep(t, pool, dt);
-        }
-        i += 1;
-    }
-    return pool.event_count;
-}
-
-pub fn TweenEventCount(pool: TweenPool) -> int64 {
-    return pool.event_count;
-}
-
+// Detached snapshots never point into the next frame's scratch buffer.
 pub fn TweenEventAt(pool: TweenPool, i: int64) -> TweenEvent {
-    if (i < 0 || i >= pool.event_count) { return pool.no_event; }
-    return pool.events.Get(i as int32);
+    if (i < 0 || i >= pool.event_count) {
+        return new TweenEvent { id: -1, generation: 0, case_id: -1, kind: -1 };
+    }
+    let e = pool.events.Get(i as int32);
+    return new TweenEvent { id: e.id, generation: e.generation, case_id: e.case_id, kind: e.kind };
 }
-
+pub fn TweenGeneration(pool: TweenPool, id: int64) -> int64 {
+    let index = TweenIndex(pool, id);
+    if (index < 0) { return -1; }
+    return pool.tweens.Get(index as int32).generation;
+}
 pub fn TweenEventCurrent(pool: TweenPool, i: int64) -> bool {
-    let e = TweenEventAt(pool, i);
-    return TweenAlive(pool, e.id) && pool.tweens.Get(e.id as int32).generation == e.generation;
+    if (i < 0 || i >= pool.event_count) { return false; }
+    let e = pool.events.Get(i as int32);
+    return TweenGeneration(pool, e.id) == e.generation;
 }
-
+pub fn TweenEventValid(pool: TweenPool, e: TweenEvent) -> bool {
+    return e.id > 0 && e.generation >= 0 && TweenGeneration(pool, e.id) == e.generation;
+}
+pub fn TweenKillCurrent(pool: TweenPool, id: int64, generation: int64) -> bool {
+    return generation >= 0 && TweenGeneration(pool, id) == generation && TweenKill(pool, id);
+}
 pub fn TweenValue(pool: TweenPool, id: int64) -> float64 {
-    if (!TweenAlive(pool, id)) {
-        return 0.0;
-    }
-    return pool.tweens.Get(id as int32).value.x;
+    let index = TweenIndex(pool, id);
+    if (index < 0) { return 0.0; }
+    return pool.tweens.Get(index as int32).value.x;
 }
-
 pub fn TweenVec3(pool: TweenPool, id: int64) -> bmath.Vec3 {
-    if (!TweenAlive(pool, id)) {
-        return pool.sentinel.value;
-    }
-    return pool.tweens.Get(id as int32).value;
+    let index = TweenIndex(pool, id);
+    if (index < 0) { return bmath.V3(0.0, 0.0, 0.0); }
+    let v = pool.tweens.Get(index as int32).value;
+    return bmath.V3(v.x, v.y, v.z);
 }
 
 // Raw progress inside the current play, [0, 1].
@@ -567,37 +550,35 @@ pub fn TweenProgress(pool: TweenPool, id: int64) -> float64 {
     if (!TweenAlive(pool, id)) {
         return 0.0;
     }
-    let t = pool.tweens.Get(id as int32);
-    if (t.duration <= 0.0) {
-        return 1.0;
-    }
-    return t.elapsed / t.duration;
+    let t = pool.tweens.Get((id % STRIDE) as int32);
+    return t.Fraction();
 }
 
 pub fn TweenLoopsDone(pool: TweenPool, id: int64) -> int64 {
     if (!TweenAlive(pool, id)) {
         return 0;
     }
-    return pool.tweens.Get(id as int32).played;
+    return pool.tweens.Get((id % STRIDE) as int32).played;
 }
 
 pub fn TweenIsDone(pool: TweenPool, id: int64) -> bool {
     if (!TweenAlive(pool, id)) {
         return true;
     }
-    return pool.tweens.Get(id as int32).done;
+    return pool.tweens.Get((id % STRIDE) as int32).done;
 }
 
 pub fn TweenIsPlaying(pool: TweenPool, id: int64) -> bool {
     if (!TweenAlive(pool, id)) {
         return false;
     }
-    return pool.tweens.Get(id as int32).playing;
+    return pool.tweens.Get((id % STRIDE) as int32).playing;
 }
 
 // ---------------------------------------------------------------------------
 // easing
 // ---------------------------------------------------------------------------
+
 
 fn BounceOut(x: float64) -> float64 {
     let n1 = 7.5625;
@@ -618,13 +599,8 @@ fn BounceOut(x: float64) -> float64 {
 // Ease t in [0, 1] with the given code; t is clamped first. Every curve hits
 // exactly 0 at 0 and 1 at 1.
 pub fn EaseApply(kind: int64, t: float64) -> float64 {
-    var x = t;
-    if (x < 0.0) {
-        x = 0.0;
-    }
-    if (x > 1.0) {
-        x = 1.0;
-    }
+    let x = Unit(t);
+    if (x == 0.0 || x == 1.0) { return x; }
     if (kind == EASE_IN_QUAD) {
         return x * x;
     }
@@ -825,15 +801,14 @@ pub fn EaseKind(name: string) -> int64 {
 // Value at normalized progress t. Unknown ease codes fall back to linear and t
 // is clamped, so callers can feed raw ratios without pre-validating.
 pub fn EaseValue(kind: int64, from: float64, to: float64, t: float64) -> float64 {
-    return from + (to - from) * EaseApply(kind, t);
+    return Blend(from, to, EaseApply(kind, t));
 }
 
 // Value at an absolute elapsed time. A zero (or negative) duration snaps to
 // `to`, which is what UI code expects for "instant" cases.
 pub fn EaseValueAt(kind: int64, from: float64, to: float64, elapsed: float64, duration: float64) -> float64 {
-    if (duration <= 0.0) {
-        return to;
-    }
+    if (!Finite(duration) || elapsed != elapsed) { return from; }
+    if (duration <= 0.0) { return to; }
     var p = elapsed / duration;
     if (p < 0.0) {
         p = 0.0;
@@ -846,6 +821,13 @@ pub fn EaseValueAt(kind: int64, from: float64, to: float64, elapsed: float64, du
 
 pub fn EaseValueInt(kind: int64, from: float64, to: float64, t: float64) -> int64 {
     let v = EaseValue(kind, from, to, t);
+    return Rounded(v);
+}
+
+fn Rounded(v: float64) -> int64 {
+    if (v != v) { return 0; }
+    if (v >= 9223372036854775808.0) { return 9223372036854775807; }
+    if (v <= -9223372036854775808.0) { return -9223372036854775807 - 1; }
     if (v >= 0.0) {
         return (v + 0.5) as int64;
     }
@@ -853,744 +835,518 @@ pub fn EaseValueInt(kind: int64, from: float64, to: float64, t: float64) -> int6
 }
 
 // ---------------------------------------------------------------------------
-// fluent layer — chainable, allocation-free by default
-// ---------------------------------------------------------------------------
 
-// Curve is the no-pool path: one value owned by the caller, advanced by Tick.
-// Every setter returns self, so setup reads as one sentence:
-//
-//   let c = tw.CurveF64(0.0, 100.0, 0.4).Ease("out_cubic").Delay(0.1);
-//   c.Tick(dt);
-//   let x = c.Value();
+
+// Only explicit snapshots allocate. Tick, seek and scalar queries do not.
+fn Capture(t: Tween) -> TweenSnapshot {
+    return new TweenSnapshot {
+        uid: t.id, generation: t.generation, playing: t.playing, done: t.done || !t.active, killed: !t.active,
+        elapsed: t.elapsed, duration: t.duration, delayLeft: t.delay_left,
+        progress: t.Fraction(), played: t.played, reverse: t.dir < 0,
+        x: t.value.x, y: t.value.y, z: t.value.z,
+    };
+}
+
+pub fn TweenSnapshotOf(pool: TweenPool, id: int64) -> TweenSnapshot {
+    let index = TweenIndex(pool, id);
+    if (index >= 0) { return Capture(pool.tweens.Get(index as int32)); }
+    return Capture(pool.sentinel);
+}
+
+// A builder returns another owned handle to the SAME state. This supports both
+// chained and ignored results without ever returning a borrowed receiver.
 pub class Curve {
-    kind: int64;
-    from: float64;
-    to: float64;
-    duration: float64;
-    delay: float64;
-    delay_left: float64;
-    elapsed: float64;
-    loops: int64;
-    played: int64;
-    ping_pong: bool;
-    back: bool;
-    playing: bool;
-    done: bool;
+    owner: Rc<Tween>;
+    clock: Tween; // direct hot-path reference pinned by owner
 
+    fn Share() -> Curve {
+        let pin = self.owner.Clone();
+        return new Curve { owner: pin, clock: pin.Get() };
+    }
+    fn Uid() -> int64 { return self.clock.id; }
     fn From(v: float64) -> Curve {
-        if (Finite(v)) {
-            self.from = v;
-        }
-        return self;
+        let t = self.clock;
+        if (Finite(v) && t.active) { t.from.x = v; t.Apply(); }
+        return self.Share();
     }
     fn To(v: float64) -> Curve {
-        if (Finite(v)) {
-            self.to = v;
-        }
-        return self;
+        let t = self.clock;
+        if (Finite(v) && t.active) { t.to.x = v; t.Apply(); }
+        return self.Share();
     }
     fn Duration(seconds: float64) -> Curve {
-        if (Finite(seconds) && seconds >= 0.0) {
-            self.duration = seconds;
+        let t = self.clock;
+        if (Finite(seconds) && seconds >= 0.0 && t.active) {
+            t.duration = seconds;
+            t.Position(t.elapsed);
         }
-        return self;
+        return self.Share();
     }
     fn Delay(seconds: float64) -> Curve {
-        if (Finite(seconds) && seconds >= 0.0) {
-            self.delay = seconds;
-            self.delay_left = seconds;
-        }
-        return self;
+        let t = self.clock;
+        if (Finite(seconds) && seconds >= 0.0 && t.active) { t.SetDelay(seconds); }
+        return self.Share();
     }
-    fn Ease(name: string) -> Curve {
-        self.kind = EaseKind(name);
-        return self;
-    }
+    fn Ease(name: string) -> Curve { return self.Kind(EaseKind(name)); }
     fn Kind(kind: int64) -> Curve {
-        self.kind = kind;
-        return self;
+        let t = self.clock;
+        if (t.active) { t.ease = kind; t.Apply(); }
+        return self.Share();
     }
-    // -1 = infinite, 0 and 1 = once, n = n plays.
     fn Loops(n: int64) -> Curve {
-        if (n == 0) {
-            self.loops = 1;
-        } else if (n < 0) {
-            self.loops = -1;
-        } else {
-            self.loops = n;
-        }
-        return self;
+        let t = self.clock;
+        if (t.active) { t.SetLoops(n); }
+        return self.Share();
     }
-    // Ping-pong implies looping: a one-shot has nothing to bounce back to.
     fn PingPong(on: bool) -> Curve {
-        self.ping_pong = on;
-        if (on && self.loops == 1) {
-            self.loops = -1;
+        let t = self.clock;
+        if (t.active) {
+            t.SetPing(on);
+            if (on && t.loops == 1) { t.loops = -1; }
+            t.Apply();
         }
-        return self;
+        return self.Share();
     }
-    fn Play() -> Curve {
-        self.playing = true;
-        return self;
-    }
-    fn Pause() -> Curve {
-        self.playing = false;
-        return self;
-    }
-    // Jump to a normalized position; 1.0 finishes a finite curve.
+    fn Play() -> Curve { self.clock.SetPlaying(true); return self.Share(); }
+    fn Pause() -> Curve { self.clock.SetPlaying(false); return self.Share(); }
+    fn Restart() -> Curve { self.clock.Rewind(); return self.Share(); }
     fn Seek(t01: float64) -> Curve {
-        var p = t01;
-        if (p < 0.0) {
-            p = 0.0;
-        }
-        if (p > 1.0) {
-            p = 1.0;
-        }
-        self.delay_left = 0.0;
-        self.elapsed = self.duration * p;
-        self.done = p >= 1.0 && self.loops > 0;
-        return self;
-    }
-    fn Restart() -> Curve {
-        self.elapsed = 0.0;
-        self.delay_left = self.delay;
-        self.played = 0;
-        self.back = false;
-        self.done = false;
-        self.playing = true;
-        return self;
-    }
-    fn Value() -> float64 {
-        if (self.duration <= 0.0) {
-            return self.to;
-        }
-        var p = self.elapsed / self.duration;
-        if (p < 0.0) {
-            p = 0.0;
-        }
-        if (p > 1.0) {
-            p = 1.0;
-        }
-        let e = EaseApply(self.kind, p);
-        if (self.ping_pong && self.back) {
-            if (p >= 1.0) {
-                return self.from;
+        let t = self.clock;
+        if (t.active && Finite(t01)) {
+            let p = Unit(t01);
+            let resume = t.playing;
+            t.Rewind();
+            t.delay_left = 0.0;
+            t.Position(t.duration * p);
+            if (p == 1.0 && t.loops > 0) {
+                t.done = true;
+                t.played = t.loops;
+                if (t.ping_pong && t.loops % 2 == 0) { t.dir = -1; t.Apply(); }
             }
-            return self.to + (self.from - self.to) * e;
+            t.SetPlaying(resume);
         }
-        return self.from + (self.to - self.from) * e;
+        return self.Share();
     }
-    fn ValueInt() -> int64 {
-        let v = self.Value();
-        if (v >= 0.0) {
-            return (v + 0.5) as int64;
-        }
-        return (v - 0.5) as int64;
+    fn SeekTime(seconds: float64) -> bool { return self.clock.SeekAbsolute(seconds); }
+    fn Kill(uid: int64) -> bool {
+        let t = self.clock;
+        if (!t.active || uid != t.id) { return false; }
+        t.Stop();
+        return true;
     }
-    fn Progress() -> float64 {
-        if (self.duration <= 0.0) {
-            return 1.0;
-        }
-        var p = self.elapsed / self.duration;
-        if (p < 0.0) {
-            p = 0.0;
-        }
-        if (p > 1.0) {
-            p = 1.0;
-        }
-        return p;
+    fn IsKilled() -> bool { return !self.clock.active; }
+    // Sample on demand: a standalone clock may be advanced many times
+    // before the next rendered frame, or only queried for its position.
+    fn Value() -> float64 {
+        let t = self.clock;
+        return Blend(t.from.x, t.to.x, t.Factor());
     }
-    fn IsDone() -> bool {
-        return self.done;
+    fn Vec3() -> bmath.Vec3 {
+        self.clock.Apply();
+        let v = self.clock.value;
+        return bmath.V3(v.x, v.y, v.z);
     }
-    fn IsPlaying() -> bool {
-        return self.playing && !self.done;
+    fn ValueInt() -> int64 { return Rounded(self.Value()); }
+    fn Progress() -> float64 { return self.clock.Fraction(); }
+    fn PlaysDone() -> int64 { return self.clock.played; }
+    fn IsDone() -> bool { return self.clock.done; }
+    fn IsPlaying() -> bool { return self.clock.playing; }
+    fn IsReverse() -> bool { return self.clock.dir < 0; }
+    fn Elapsed() -> float64 { return self.clock.elapsed; }
+    fn DelayLeft() -> float64 { return self.clock.delay_left; }
+    fn TickFrames(frames: int64, hz: int64) -> bool {
+        if (frames <= 0 || hz <= 0) { return self.IsDone(); }
+        return self.Tick((frames as float64) / (hz as float64));
     }
-    fn PlaysDone() -> int64 {
-        return self.played;
+    fn Snapshot() -> TweenSnapshot {
+        self.clock.Apply();
+        return Capture(self.clock);
     }
-    // Advance by dt; returns true once a finite curve has finished.
     fn Tick(dt: float64) -> bool {
-        if (self.done) {
-            return true;
-        }
-        if (!self.playing) {
+        let t = self.clock;
+        if (t.playing && t.delay_left == 0.0 && Finite(dt) && dt > 0.0 &&
+            t.duration - t.elapsed - dt > t.duration * 1e-12) {
+            t.elapsed += dt;
             return false;
         }
-        var step = dt;
-        if (!Finite(step) || step < 0.0) {
-            step = 0.0;
-        }
-        if (self.delay_left > 0.0) {
-            self.delay_left -= step;
-            if (self.delay_left > 0.0) {
-                return false;
-            }
-            step = -self.delay_left;
-            self.delay_left = 0.0;
-        }
-        if (self.duration <= 0.0) {
-            self.elapsed = 0.0;
-            self.played += 1;
-            self.done = self.loops > 0;
-            return self.done;
-        }
-        self.elapsed += step;
-        while (self.elapsed >= self.duration) {
-            self.played += 1;
-            if (self.ping_pong) {
-                self.back = !self.back;
-                self.elapsed -= self.duration;
-            } else if (self.loops < 0 || self.played < self.loops) {
-                self.elapsed -= self.duration;
-            } else {
-                self.elapsed = self.duration;
-                self.done = true;
-                return true;
-            }
-        }
-        return false;
+        t.Advance(dt);
+        return t.done;
     }
 }
 
-// Caller-owned, allocation-free constructor. Values are sanitised so a bad
-// number never poisons the curve.
 pub fn CurveF64(from: float64, to: float64, duration: float64) -> Curve {
+    let t = BlankTween(NewUid(0));
     var a = from;
     var b = to;
-    var d = duration;
-    if (!Finite(a)) {
-        a = 0.0;
-    }
-    if (!Finite(b)) {
-        b = a;
-    }
-    if (!Finite(d) || d < 0.0) {
-        d = 0.0;
-    }
-    return new Curve {
-        kind: EASE_LINEAR,
-        from: a,
-        to: b,
-        duration: d,
-        delay: 0.0,
-        delay_left: 0.0,
-        elapsed: 0.0,
-        loops: 1,
-        played: 0,
-        ping_pong: false,
-        back: false,
-        playing: true,
-        done: false,
-    };
+    if (!Finite(a)) { a = 0.0; }
+    if (!Finite(b)) { b = a; }
+    t.active = true;
+    t.playing = true;
+    t.SetScalar(a, b, duration, EASE_LINEAR);
+    return new Curve { owner: Rc.New(t), clock: t };
 }
 
-// Slot is the pooled path with the same chaining. Settings are buffered and
-// committed by Play(), so a spawn does not consume pool state until then.
-// Use Slot when a frame owns hundreds of live tweens; use Curve for a handful.
-pub class Slot {
-    pool: TweenPool;
-    id: int64;
-    from: float64;
-    to: float64;
-    duration: float64;
-    ease: int64;
-    delay: float64;
-    loops: int64;
-    ping_pong: bool;
-    on_complete: int64;
-    committed: bool;
-    ok: bool;
-
-    fn From(v: float64) -> Slot {
-        if (Finite(v)) {
-            self.from = v;
-        }
-        return self;
-    }
-    fn To(v: float64) -> Slot {
-        if (Finite(v)) {
-            self.to = v;
-        }
-        return self;
-    }
-    fn Duration(seconds: float64) -> Slot {
-        if (Finite(seconds) && seconds >= 0.0) {
-            self.duration = seconds;
-        }
-        return self;
-    }
-    fn Ease(name: string) -> Slot {
-        self.ease = EaseKind(name);
-        return self;
-    }
-    fn Kind(kind: int64) -> Slot {
-        self.ease = kind;
-        return self;
-    }
-    fn Delay(seconds: float64) -> Slot {
-        if (Finite(seconds) && seconds >= 0.0) {
-            self.delay = seconds;
-        }
-        return self;
-    }
-    fn Loops(n: int64) -> Slot {
-        if (n == 0) {
-            self.loops = 1;
-        } else if (n < 0) {
-            self.loops = -1;
-        } else {
-            self.loops = n;
-        }
-        return self;
-    }
-    fn PingPong(on: bool) -> Slot {
-        self.ping_pong = on;
-        if (on && self.loops == 1) {
-            self.loops = -1;
-        }
-        return self;
-    }
-    fn OnComplete(case_id: int64) -> Slot {
-        self.on_complete = case_id;
-        return self;
-    }
-    // Commit and start. Failure (full pool, bad value) is reported by Ok().
-    fn Play() -> Slot {
-        if (!self.ok) {
-            return self;
-        }
-        if (!TweenToF64(self.pool, self.id, self.from, self.to, self.duration, self.ease)) {
-            return self;
-        }
-        if (self.delay > 0.0) {
-            TweenSetDelay(self.pool, self.id, self.delay);
-        }
-        TweenSetLoops(self.pool, self.id, self.loops);
-        TweenSetPingPong(self.pool, self.id, self.ping_pong);
-        TweenSetOnComplete(self.pool, self.id, self.on_complete);
-        self.committed = TweenPlay(self.pool, self.id);
-        return self;
-    }
-    fn Ok() -> bool {
-        return self.ok && self.committed;
-    }
-    fn Id() -> int64 {
-        return self.id;
-    }
-    fn Value() -> float64 {
-        if (!self.ok) {
-            return self.to;
-        }
-        return TweenValue(self.pool, self.id);
-    }
-    fn Progress() -> float64 {
-        if (!self.ok) {
-            return 1.0;
-        }
-        return TweenProgress(self.pool, self.id);
-    }
-    fn IsDone() -> bool {
-        if (!self.ok) {
-            return true;
-        }
-        return TweenIsDone(self.pool, self.id);
-    }
-    fn Kill() -> bool {
-        if (!self.ok) {
-            return false;
-        }
-        return TweenKill(self.pool, self.id);
-    }
+pub fn TweenF64(from: float64, to: float64, duration: float64) -> Curve {
+    return CurveF64(from, to, duration);
 }
 
-// Spawns a slot immediately. A full pool yields ok = false instead of
-// throwing; Play() then reports failure through Ok().
-pub fn SlotOf(pool: TweenPool) -> Slot {
-    let id = TweenSpawn(pool);
-    return new Slot {
-        pool: pool,
-        id: id,
-        from: 0.0,
-        to: 0.0,
-        duration: 1.0,
-        ease: EASE_LINEAR,
-        delay: 0.0,
-        loops: 1,
-        ping_pong: false,
-        on_complete: -1,
-        committed: false,
-        ok: id >= 0,
-    };
+pub fn CurveVec3(from: bmath.Vec3, to: bmath.Vec3, duration: float64) -> Curve {
+    let t = BlankTween(NewUid(0));
+    t.active = true;
+    t.playing = true;
+    t.SetVector(bmath.V3(Safe(from.x), Safe(from.y), Safe(from.z)),
+        bmath.V3(Safe(to.x), Safe(to.y), Safe(to.z)), duration, EASE_LINEAR);
+    return new Curve { owner: Rc.New(t), clock: t };
 }
-// ---------------------------------------------------------------------------
-// fluent sequence — several segments on one timeline, callers own the value
-// ---------------------------------------------------------------------------
-
+fn Safe(x: float64) -> float64 {
+    if (!Finite(x)) { return 0.0; }
+    return x;
+}
+// Reuse the exact same bounded clock as Curve. Segment endpoints form
+// a sorted index; dropped frames do not walk every skipped segment/play.
 pub class Seg {
-    from: float64;
-    to: float64;
-    duration: float64;
-    ease: int64;
+    from: float64; to: float64; duration: float64; ease: int64;
+    end: float64;
 }
 
-// Chain is the multi-segment, no-pool path: it samples one value across a run
-// of segments and carries the overflow into the next one, so a slow frame never
-// swallows a segment.
-//
-//   var c = tw.ChainNew().Then(0.0, 100.0, 0.3, "out_quad").Then(100.0, 60.0, 0.2, "in_out_sine");
-//   c.Tick(dt);
-//   let y = c.Value();
-pub class Chain {
-    segs: List<Seg>;
-    idx: int64;
-    elapsed: float64;
-    delay: float64;
-    delay_left: float64;
-    loops: int64;
-    played: int64;
-    done: bool;
-    playing: bool;
+class Timeline {
+    clock: Tween;
+    segments: List<Seg>;
+    index: int64;
 
-    // Append one segment. Bad numbers are sanitised, not rejected.
+    fn Locate() {
+        let n = self.segments.Len();
+        if (n == 0) { self.index = 0; return; }
+        var lo: int64 = 0;
+        var hi: int64 = n - 1;
+        while (lo < hi) {
+            let mid = (lo + hi) / 2;
+            let segment = self.segments.Get(mid as int32);
+            let gap = segment.end - self.clock.elapsed;
+            if (gap <= 0.0 || gap <= segment.duration * 1e-12) {
+                lo = mid + 1;
+            } else { hi = mid; }
+        }
+        self.index = lo;
+    }
+    fn Append(a: float64, b: float64, d: float64, ease: int64) {
+        if (!self.clock.active) { return; }
+        let end = self.clock.duration + d;
+        if (!Finite(end) || (d > 0.0 && end == self.clock.duration)) { return; }
+        self.segments.Push(new Seg { from: a, to: b, duration: d, ease: ease, end: end });
+        self.clock.duration = end;
+        self.Locate();
+    }
+}
+
+pub class Chain {
+    state: Rc<Timeline>;
+    fn Share() -> Chain { return new Chain { state: self.state.Clone() }; }
+    fn Uid() -> int64 { return self.state.Get().clock.id; }
     fn Then(from: float64, to: float64, duration: float64, ease_name: string) -> Chain {
-        var a = from;
-        var b = to;
-        var d = duration;
-        if (!Finite(a)) {
-            a = 0.0;
-        }
-        if (!Finite(b)) {
-            b = a;
-        }
-        if (!Finite(d) || d < 0.0) {
-            d = 0.0;
-        }
-        self.segs.Push(new Seg { from: a, to: b, duration: d, ease: EaseKind(ease_name) });
-        return self;
+        return self.ThenKind(from, to, duration, EaseKind(ease_name));
     }
     fn ThenKind(from: float64, to: float64, duration: float64, kind: int64) -> Chain {
         var a = from;
         var b = to;
-        var d = duration;
-        if (!Finite(a)) {
-            a = 0.0;
-        }
-        if (!Finite(b)) {
-            b = a;
-        }
-        if (!Finite(d) || d < 0.0) {
-            d = 0.0;
-        }
-        self.segs.Push(new Seg { from: a, to: b, duration: d, ease: kind });
-        return self;
+        if (!Finite(a)) { a = 0.0; }
+        if (!Finite(b)) { b = a; }
+        self.state.Get().Append(a, b, Positive(duration), kind);
+        return self.Share();
     }
     fn Delay(seconds: float64) -> Chain {
-        if (Finite(seconds) && seconds >= 0.0) {
-            self.delay = seconds;
-            self.delay_left = seconds;
+        if (Finite(seconds) && seconds >= 0.0 && !self.IsKilled()) {
+            self.state.Get().clock.SetDelay(seconds);
         }
-        return self;
+        return self.Share();
     }
-    // -1 = infinite, 0 and 1 = once, n = n passes.
     fn Loops(n: int64) -> Chain {
-        if (n == 0) {
-            self.loops = 1;
-        } else if (n < 0) {
-            self.loops = -1;
-        } else {
-            self.loops = n;
-        }
-        return self;
+        if (!self.IsKilled()) { self.state.Get().clock.SetLoops(n); }
+        return self.Share();
     }
-    fn Play() -> Chain {
-        self.playing = true;
-        return self;
-    }
-    fn Pause() -> Chain {
-        self.playing = false;
-        return self;
-    }
-    fn SegCount() -> int64 {
-        return self.segs.Len();
-    }
-    fn SegIndex() -> int64 {
-        return self.idx;
-    }
-    fn IsDone() -> bool {
-        return self.done;
-    }
-    fn IsPlaying() -> bool {
-        return self.playing && !self.done;
-    }
-    fn PlaysDone() -> int64 {
-        return self.played;
-    }
-    fn Value() -> float64 {
-        let n = self.segs.Len();
-        if (n == 0) {
-            return 0.0;
-        }
-        if (self.done) {
-            return self.segs.Get((n - 1) as int32).to;
-        }
-        let seg = self.segs.Get(self.idx as int32);
-        if (seg.duration <= 0.0) {
-            return seg.to;
-        }
-        var p = self.elapsed / seg.duration;
-        if (p < 0.0) {
-            p = 0.0;
-        }
-        if (p > 1.0) {
-            p = 1.0;
-        }
-        return EaseValue(seg.ease, seg.from, seg.to, p);
-    }
-    fn ValueInt() -> int64 {
-        let v = self.Value();
-        if (v >= 0.0) {
-            return (v + 0.5) as int64;
-        }
-        return (v - 0.5) as int64;
-    }
-    // Progress across the whole chain, 0..1.
-    fn Progress() -> float64 {
-        let n = self.segs.Len();
-        if (n == 0) {
-            return 1.0;
-        }
-        if (self.done) {
-            return 1.0;
-        }
-        var total = 0.0;
-        var before = 0.0;
-        var i: int64 = 0;
-        while (i < n) {
-            let s = self.segs.Get(i as int32);
-            total += s.duration;
-            if (i < self.idx) {
-                before += s.duration;
-            }
-            i += 1;
-        }
-        if (total <= 0.0) {
-            return 1.0;
-        }
-        return (before + self.elapsed) / total;
-    }
+    fn Play() -> Chain { self.state.Get().clock.SetPlaying(true); return self.Share(); }
+    fn Pause() -> Chain { self.state.Get().clock.SetPlaying(false); return self.Share(); }
     fn Restart() -> Chain {
-        self.idx = 0;
-        self.elapsed = 0.0;
-        self.delay_left = self.delay;
-        self.played = 0;
-        self.done = false;
-        self.playing = true;
-        return self;
+        self.state.Get().clock.Rewind();
+        self.state.Get().Locate();
+        return self.Share();
     }
-    // Advance by dt; returns true once a finite chain has finished.
+    fn SegCount() -> int64 { return self.state.Get().segments.Len(); }
+    fn SegIndex() -> int64 { return self.state.Get().index; }
+    fn TickFrames(frames: int64, hz: int64) -> bool {
+        if (frames <= 0 || hz <= 0) { return self.IsDone(); }
+        return self.Tick((frames as float64) / (hz as float64));
+    }
+    fn IsDone() -> bool { return self.state.Get().clock.done; }
+    fn IsPlaying() -> bool { return self.state.Get().clock.playing; }
+    fn IsKilled() -> bool { return !self.state.Get().clock.active; }
+    fn PlaysDone() -> int64 { return self.state.Get().clock.played; }
+    fn Elapsed() -> float64 { return self.state.Get().clock.elapsed; }
+    fn Progress() -> float64 { return self.state.Get().clock.Fraction(); }
+    fn Value() -> float64 {
+        let s = self.state.Get();
+        if (s.segments.Len() == 0) { return 0.0; }
+        if (s.clock.delay_left > 0.0) { return s.segments.Get(0).from; }
+        let seg = s.segments.Get(s.index as int32);
+        if (s.clock.elapsed >= seg.end) { return seg.to; }
+        var start = 0.0;
+        if (s.index > 0) { start = s.segments.Get((s.index - 1) as int32).end; }
+        return EaseValueAt(seg.ease, seg.from, seg.to, s.clock.elapsed - start, seg.duration);
+    }
+    fn ValueInt() -> int64 { return Rounded(self.Value()); }
+    fn Kill(uid: int64) -> bool {
+        if (self.IsKilled() || self.Uid() != uid) { return false; }
+        self.state.Get().clock.Stop();
+        return true;
+    }
+    fn SeekTime(seconds: float64) -> bool {
+        let s = self.state.Get();
+        if (!s.clock.SeekAbsolute(seconds)) { return false; }
+        s.Locate();
+        return true;
+    }
+    fn Snapshot() -> TweenSnapshot {
+        let result = Capture(self.state.Get().clock);
+        result.x = self.Value();
+        return result;
+    }
     fn Tick(dt: float64) -> bool {
-        let n = self.segs.Len();
-        if (n == 0) {
-            self.done = true;
-            return true;
+        let s = self.state.Get();
+        if (s.segments.Len() == 0) {
+            s.clock.playing = false;
+            s.clock.done = true;
+        } else if (s.clock.playing && Finite(dt) && dt > 0.0) {
+            s.clock.Advance(dt);
+            s.Locate();
         }
-        if (self.done) {
-            return true;
-        }
-        if (!self.playing) {
-            return false;
-        }
-        var step = dt;
-        if (!Finite(step) || step < 0.0) {
-            step = 0.0;
-        }
-        if (self.delay_left > 0.0) {
-            self.delay_left -= step;
-            if (self.delay_left > 0.0) {
-                return false;
-            }
-            step = -self.delay_left;
-            self.delay_left = 0.0;
-        }
-        self.elapsed += step;
-        var guard: int64 = 0;
-        let cap = n * 1024;
-        while (true) {
-            let seg = self.segs.Get(self.idx as int32);
-            if (self.elapsed < seg.duration) {
-                return false;
-            }
-            self.elapsed -= seg.duration;
-            if (self.idx + 1 < n) {
-                self.idx += 1;
-                continue;
-            }
-            // Last segment finished: either loop the whole chain or stop.
-            self.played += 1;
-            if (self.loops < 0 || self.played < self.loops) {
-                self.idx = 0;
-                guard += 1;
-                if (guard > cap) {
-                    self.done = true;
-                    return true;
-                }
-                continue;
-            }
-            self.idx = n - 1;
-            self.elapsed = self.segs.Get(self.idx as int32).duration;
-            self.done = true;
-            return true;
-        }
-        return false;
+        return s.clock.done;
     }
 }
 
 pub fn ChainNew() -> Chain {
-    return new Chain {
-        segs: List.New(),
-        idx: 0,
-        elapsed: 0.0,
-        delay: 0.0,
-        delay_left: 0.0,
-        loops: 1,
-        played: 0,
-        done: false,
-        playing: true,
-    };
+    let t = BlankTween(NewUid(0));
+    t.duration = 0.0;
+    t.active = true;
+    t.playing = true;
+    return new Chain { state: Rc.New(new Timeline { clock: t, segments: List.New(), index: 0 }) };
 }
-// ---------------------------------------------------------------------------
-// fluent vector path — same chaining, three components at once
-// ---------------------------------------------------------------------------
-
-// VecSlot mirrors Slot for bmath.Vec3: one call to TweenToVec3 interpolates all
-// three components on the same easing curve.
-pub class VecSlot {
-    pool: TweenPool;
-    id: int64;
-    from: bmath.Vec3;
-    to: bmath.Vec3;
+// Explicitly pooled builders retain the owner, never a borrowed slot.
+// A copied builder still checks the full UID on every access.
+class Binding {
+    owner: Rc<TweenPool>;
+    uid: int64;
+    a: bmath.Vec3;
+    b: bmath.Vec3;
     duration: float64;
-    ease: int64;
     delay: float64;
     loops: int64;
-    ping_pong: bool;
-    on_complete: int64;
+    ease: int64;
+    ping: bool;
+    callback: int64;
     committed: bool;
-    ok: bool;
 
-    fn From(v: bmath.Vec3) -> VecSlot {
-        self.from = v;
-        return self;
-    }
-    fn To(v: bmath.Vec3) -> VecSlot {
-        self.to = v;
-        return self;
-    }
-    fn Duration(seconds: float64) -> VecSlot {
-        if (Finite(seconds) && seconds >= 0.0) {
-            self.duration = seconds;
-        }
-        return self;
-    }
-    fn Ease(name: string) -> VecSlot {
-        self.ease = EaseKind(name);
-        return self;
-    }
-    fn Kind(kind: int64) -> VecSlot {
-        self.ease = kind;
-        return self;
-    }
-    fn Delay(seconds: float64) -> VecSlot {
-        if (Finite(seconds) && seconds >= 0.0) {
-            self.delay = seconds;
-        }
-        return self;
-    }
-    fn Loops(n: int64) -> VecSlot {
-        if (n == 0) {
-            self.loops = 1;
-        } else if (n < 0) {
-            self.loops = -1;
+    fn Commit(vector: bool) {
+        let pool = self.owner.Get();
+        self.committed = false;
+        if (!TweenAlive(pool, self.uid)) { return; }
+        if (vector) {
+            if (!TweenToVec3(pool, self.uid, self.a, self.b, self.duration, self.ease)) { return; }
         } else {
-            self.loops = n;
+            if (!TweenToF64(pool, self.uid, self.a.x, self.b.x, self.duration, self.ease)) { return; }
         }
-        return self;
-    }
-    fn PingPong(on: bool) -> VecSlot {
-        self.ping_pong = on;
-        if (on && self.loops == 1) {
-            self.loops = -1;
-        }
-        return self;
-    }
-    fn OnComplete(case_id: int64) -> VecSlot {
-        self.on_complete = case_id;
-        return self;
-    }
-    fn Play() -> VecSlot {
-        if (!self.ok) {
-            return self;
-        }
-        if (!TweenToVec3(self.pool, self.id, self.from, self.to, self.duration, self.ease)) {
-            return self;
-        }
-        if (self.delay > 0.0) {
-            TweenSetDelay(self.pool, self.id, self.delay);
-        }
-        TweenSetLoops(self.pool, self.id, self.loops);
-        TweenSetPingPong(self.pool, self.id, self.ping_pong);
-        TweenSetOnComplete(self.pool, self.id, self.on_complete);
-        self.committed = TweenPlay(self.pool, self.id);
-        return self;
-    }
-    fn Ok() -> bool {
-        return self.ok && self.committed;
-    }
-    fn Id() -> int64 {
-        return self.id;
-    }
-    fn Value() -> bmath.Vec3 {
-        if (!self.ok) {
-            return self.to;
-        }
-        return TweenVec3(self.pool, self.id);
-    }
-    fn Progress() -> float64 {
-        if (!self.ok) {
-            return 1.0;
-        }
-        return TweenProgress(self.pool, self.id);
-    }
-    fn IsDone() -> bool {
-        if (!self.ok) {
-            return true;
-        }
-        return TweenIsDone(self.pool, self.id);
-    }
-    fn Kill() -> bool {
-        if (!self.ok) {
-            return false;
-        }
-        return TweenKill(self.pool, self.id);
+        TweenSetDelay(pool, self.uid, self.delay);
+        TweenSetLoops(pool, self.uid, self.loops);
+        TweenSetPingPong(pool, self.uid, self.ping);
+        TweenSetOnComplete(pool, self.uid, self.callback);
+        self.committed = TweenPlay(pool, self.uid);
     }
 }
 
-pub fn VecSlotOf(pool: TweenPool) -> VecSlot {
+fn Bind(pool: TweenPool) -> Binding {
     let id = TweenSpawn(pool);
-    let zero = bmath.V3(0.0, 0.0, 0.0);
-    return new VecSlot {
-        pool: pool,
-        id: id,
-        from: zero,
-        to: zero,
-        duration: 1.0,
-        ease: EASE_LINEAR,
-        delay: 0.0,
-        loops: 1,
-        ping_pong: false,
-        on_complete: -1,
-        committed: false,
-        ok: id >= 0,
+    return new Binding {
+        owner: Rc.New(pool), uid: id, a: bmath.V3(0.0, 0.0, 0.0), b: bmath.V3(0.0, 0.0, 0.0),
+        duration: 1.0, delay: 0.0, loops: 1, ease: 0, ping: false, callback: -1, committed: false,
     };
+}
+
+pub class Slot {
+    state: Rc<Binding>;
+    fn Share() -> Slot { return new Slot { state: self.state.Clone() }; }
+    fn Uid() -> int64 { return self.state.Get().uid; }
+    fn Id() -> int64 { return self.Uid(); }
+    fn From(v: float64) -> Slot {
+        if (Finite(v)) {
+            let dst = self.state.Get().a;
+            dst.x = v;
+        }
+        return self.Share();
+    }
+    fn To(v: float64) -> Slot {
+        if (Finite(v)) {
+            let dst = self.state.Get().b;
+            dst.x = v;
+        }
+        return self.Share();
+    }
+    fn Duration(seconds: float64) -> Slot {
+        if (Finite(seconds) && seconds >= 0.0) { self.state.Get().duration = seconds; }
+        return self.Share();
+    }
+    fn Delay(seconds: float64) -> Slot {
+        if (Finite(seconds) && seconds >= 0.0) { self.state.Get().delay = seconds; }
+        return self.Share();
+    }
+    fn Ease(name: string) -> Slot { return self.Kind(EaseKind(name)); }
+    fn Kind(kind: int64) -> Slot {
+        self.state.Get().ease = kind;
+        return self.Share();
+    }
+    fn Loops(n: int64) -> Slot {
+        self.state.Get().loops = LoopCount(n);
+        return self.Share();
+    }
+    fn PingPong(on: bool) -> Slot {
+        let s = self.state.Get();
+        s.ping = on;
+        if (on && s.loops == 1) { s.loops = -1; }
+        return self.Share();
+    }
+    fn OnComplete(case_id: int64) -> Slot {
+        self.state.Get().callback = case_id;
+        return self.Share();
+    }
+    fn Play() -> Slot {
+        self.state.Get().Commit(false);
+        return self.Share();
+    }
+    fn Ok() -> bool {
+        let s = self.state.Get();
+        return s.committed && TweenAlive(s.owner.Get(), s.uid);
+    }
+    fn Value() -> float64 {
+        let s = self.state.Get();
+        if (!TweenAlive(s.owner.Get(), s.uid)) { return s.b.x; }
+        return TweenValue(s.owner.Get(), s.uid);
+    }
+    fn Progress() -> float64 {
+        let s = self.state.Get();
+        if (!TweenAlive(s.owner.Get(), s.uid)) { return 1.0; }
+        return TweenProgress(s.owner.Get(), s.uid);
+    }
+    fn IsDone() -> bool {
+        let s = self.state.Get();
+        return TweenIsDone(s.owner.Get(), s.uid);
+    }
+    fn Snapshot() -> TweenSnapshot {
+        let s = self.state.Get();
+        return TweenSnapshotOf(s.owner.Get(), s.uid);
+    }
+    fn Kill() -> bool {
+        let s = self.state.Get();
+        return TweenKill(s.owner.Get(), s.uid);
+    }
+}
+pub fn SlotOf(pool: TweenPool) -> Slot {
+    return new Slot { state: Rc.New(Bind(pool)) };
+}
+
+pub class VecSlot {
+    state: Rc<Binding>;
+    fn Share() -> VecSlot { return new VecSlot { state: self.state.Clone() }; }
+    fn Uid() -> int64 { return self.state.Get().uid; }
+    fn Id() -> int64 { return self.Uid(); }
+    fn From(v: bmath.Vec3) -> VecSlot {
+        if (ValidVec(v)) {
+            let dst = self.state.Get().a;
+            dst.x = v.x; dst.y = v.y; dst.z = v.z;
+        }
+        return self.Share();
+    }
+    fn To(v: bmath.Vec3) -> VecSlot {
+        if (ValidVec(v)) {
+            let dst = self.state.Get().b;
+            dst.x = v.x; dst.y = v.y; dst.z = v.z;
+        }
+        return self.Share();
+    }
+    fn Duration(seconds: float64) -> VecSlot {
+        if (Finite(seconds) && seconds >= 0.0) { self.state.Get().duration = seconds; }
+        return self.Share();
+    }
+    fn Delay(seconds: float64) -> VecSlot {
+        if (Finite(seconds) && seconds >= 0.0) { self.state.Get().delay = seconds; }
+        return self.Share();
+    }
+    fn Ease(name: string) -> VecSlot { return self.Kind(EaseKind(name)); }
+    fn Kind(kind: int64) -> VecSlot {
+        self.state.Get().ease = kind;
+        return self.Share();
+    }
+    fn Loops(n: int64) -> VecSlot {
+        self.state.Get().loops = LoopCount(n);
+        return self.Share();
+    }
+    fn PingPong(on: bool) -> VecSlot {
+        let s = self.state.Get();
+        s.ping = on;
+        if (on && s.loops == 1) { s.loops = -1; }
+        return self.Share();
+    }
+    fn OnComplete(case_id: int64) -> VecSlot {
+        self.state.Get().callback = case_id;
+        return self.Share();
+    }
+    fn Play() -> VecSlot {
+        self.state.Get().Commit(true);
+        return self.Share();
+    }
+    fn Ok() -> bool {
+        let s = self.state.Get();
+        return s.committed && TweenAlive(s.owner.Get(), s.uid);
+    }
+    fn Value() -> bmath.Vec3 {
+        let s = self.state.Get();
+        if (!TweenAlive(s.owner.Get(), s.uid)) { return bmath.V3(s.b.x, s.b.y, s.b.z); }
+        return TweenVec3(s.owner.Get(), s.uid);
+    }
+    fn Progress() -> float64 {
+        let s = self.state.Get();
+        if (!TweenAlive(s.owner.Get(), s.uid)) { return 1.0; }
+        return TweenProgress(s.owner.Get(), s.uid);
+    }
+    fn IsDone() -> bool {
+        let s = self.state.Get();
+        return TweenIsDone(s.owner.Get(), s.uid);
+    }
+    fn Snapshot() -> TweenSnapshot {
+        let s = self.state.Get();
+        return TweenSnapshotOf(s.owner.Get(), s.uid);
+    }
+    fn Kill() -> bool {
+        let s = self.state.Get();
+        return TweenKill(s.owner.Get(), s.uid);
+    }
+}
+pub fn VecSlotOf(pool: TweenPool) -> VecSlot {
+    return new VecSlot { state: Rc.New(Bind(pool)) };
+}
+
+// A channel belongs to one pool. Only its owner mutates the pool.
+// Worker tasks may submit immutable UIDs. Failed sends are explicit.
+// Drain has a hard message limit, including duplicate and stale requests.
+pub fn RequestKill(queue: Channel<int64>, uid: int64) -> bool {
+    if (uid <= 0) { return false; }
+    return queue.TrySend(uid);
+}
+pub fn DrainKills(pool: TweenPool, queue: Channel<int64>, limit: int64) -> int64 {
+    var consumed: int64 = 0;
+    var killed: int64 = 0;
+    while (consumed < limit) {
+        let uid = queue.ReceiveOr(0);
+        if (uid == 0) { break; }
+        if (pool.Release(uid)) { killed += 1; }
+        consumed += 1;
+    }
+    return killed;
 }

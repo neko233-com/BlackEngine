@@ -55,6 +55,7 @@
 #   be skill list | ensure | materialize|import|update|check|verify PROJECT [--agents a,b|all] [--packs core,godot-prompter] [--skills a,b] [--dirs DIR,..] [--dry-run] [--force] [--offline] [--no-build] [--no-pull] [--check]
 #   be vbuilder [ensure] [ensure flags] | spec|eval|inspect|convert|... CLI arguments
 #   be doctor [--context]
+#   be tween open|sample|shot|smoke    standalone native tween preview and readback
 #   be status   environment + capability report
 param(
     [Parameter(Position = 0)][string]$Command = "status",
@@ -629,6 +630,7 @@ switch ($Command.ToLower()) {
     "asmdef" {
         & "$root/tools/asmdef.ps1" @Rest
     }
+    "tween" { & "$root/tools/tween-preview.ps1" @Rest }
     "pm" {
         switch ($Rest[0]) {
             'build' { & "$root/pm/build.ps1" }
@@ -1071,6 +1073,6 @@ switch ($Command.ToLower()) {
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }
     default {
-        "usage: be <editor inspect PROJECT agent|editor inspect PROJECT studio|editor preview PROJECT studio --recipe JSON|editor patch PROJECT studio --recipe JSON --expect SHA --expect-next SHA|editor inspect PROJECT scene --query TEXT|editor preview PROJECT game|scene --expect SHA ...|asmdef validate DIR|asmdef prune DIR --entries a,b|demo reef|dungeon|pet [check|play|proof]|ide [open] vscode|openidea ...|ide tasks ...|asset vfx PROJECT ASSET ...|asset live2d PROJECT ASSET [--sample MS]|audit check PROJECT REGION/VENDOR|audit stage PROJECT REGION/VENDOR NEW_DIRECTORY|library list|verify|import|export ...|assetbundle pack|list|read ...|serve -Project DIR [-Mode feed|cdn|auto|static] [-Port 6570]|-Root DIR [-Port 6570]|pm [build|test|open PROJECT]|table WORKBOOK.xlsx SHEET|cui texture INPUT.png FORMAT NEW.ktx|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|sync|push|impact [SOURCE ...]|dev [SELECTOR ...]|unit SELECTOR ...|test auto/SELECTOR ...|shader [verify|lint|sources|probe]|hot [-IncludeLive] [-IncludeSchema] [-Project P]|agent tools|resources|resource URI|stats|call TOOL [JSON]|batch JSON|pack [text]|render [mode]|pack [plan] [msi]|ci plan|pack|project|verify [--target T] [--version V] [--project P] [--plan]|remote serve|config|submit|request|artifact [options]|update check|latest|<version>|rollback [version]|sdk list|status|ensure [MACRO|all] [--dry-run]|android plan|status|ensure|embed plan|status|build|libraries|shots|verify-shots|status>"
+        "usage: be <editor inspect PROJECT agent|editor inspect PROJECT studio|editor preview PROJECT studio --recipe JSON|editor patch PROJECT studio --recipe JSON --expect SHA --expect-next SHA|editor inspect PROJECT scene --query TEXT|editor preview PROJECT game|scene --expect SHA ...|asmdef validate DIR|asmdef prune DIR --entries a,b|demo reef|dungeon|pet [check|play|proof]|ide [open] vscode|openidea ...|ide tasks ...|asset vfx PROJECT ASSET ...|asset live2d PROJECT ASSET [--sample MS]|audit check PROJECT REGION/VENDOR|audit stage PROJECT REGION/VENDOR NEW_DIRECTORY|library list|verify|import|export ...|assetbundle pack|list|read ...|serve -Project DIR [-Mode feed|cdn|auto|static] [-Port 6570]|-Root DIR [-Port 6570]|pm [build|test|open PROJECT]|table WORKBOOK.xlsx SHEET|cui texture INPUT.png FORMAT NEW.ktx|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|sync|push|impact [SOURCE ...]|dev [SELECTOR ...]|unit SELECTOR ...|test auto/SELECTOR ...|shader [verify|lint|sources|probe]|hot [-IncludeLive] [-IncludeSchema] [-Project P]|agent tools|resources|resource URI|stats|call TOOL [JSON]|batch JSON|pack [text]|render [mode]|pack [plan] [msi]|ci plan|pack|project|verify [--target T] [--version V] [--project P] [--plan]|remote serve|config|submit|request|artifact [options]|update check|latest|<version>|rollback [version]|sdk list|status|ensure [MACRO|all] [--dry-run]|android plan|status|ensure|embed plan|status|build|libraries|shots|verify-shots|tween open/sample/shot/smoke|status>"
     }
 }
