@@ -4,6 +4,8 @@
 
 ## 批量资源与平台切换
 
+用 `be spine import PROJECT FILE --name Host --runtime official` 导入 JSON、SKEL 或 ATLAS 以及配套的图集页。Mac 的官方模式支持复杂约束和物理，省略 `--runtime official` 使用可移植子集。用 `be spine inspect PROJECT --details` 列出动作、皮肤和插槽。Mac 上可运行 `be spine arena PROJECT` 单独验证左下角 Spine 主播，N 切动作，C 换装，E 眨眼，M 切口型。游戏代码使用 `src/be/spine/Runtime.wang`，见 [Spine 接入指南](Spine.md)。
+
 Live2D 默认关闭。Mac 使用 `be live2d arena PROJECT` 运行左下角单主播示例，V 切换 Live2D 和 Spine，Q 切换着色器，1 至 3 切换弹道。用 `be live2d scene PROJECT MODEL [MODEL ...]` 生成多角色 GameObject 接口，用 `be player android|ios PROJECT OUT` 在 macOS 发行包中构建。Android 和 iOS 游戏可在 gameplay.wang 中导入 `live2d`，声明 `Session.avatar: live2d.Controller`，用 `live2d.Actor()` 创建控制器并调用 `Load`、`Play`、`Set` 和 `PhysicsEnabled`。`be package enable PROJECT live2d --model assets/hero/hero.model3.json` 自动准备开源解释器。用 `be live2d render PROJECT NEW.png --param ParamAngleX=20` 读回透明 PNG，`be live2d preview PROJECT` 打开原生窗口，`be live2d export PROJECT NEW_DIRECTORY` 导出独立播放器。只读参数检查仍可直接用 `be asset live2d PROJECT ASSET --sample 500`。见 [Live2D](../packages/BlackEngine-Live2D/README.md)。
 
 先用 `be art list PATH --filter TEXT --skip 0 --take 32` 分页查看 Unreal、Unity 或 Godot 素材。用 `be art inspect PATH --select ID` 检查依赖，再执行 `be art import PATH NAME PROJECT --select ID`。可重复传入 `--select`。检查 `unresolved` 与 `requiresExport`，通过 `be art scene PROJECT NAME ID assets/Demo.scene` 生成新场景。参见[离线导入及骨骼动画绑定](portable-art.md)。

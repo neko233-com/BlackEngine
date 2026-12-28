@@ -1,0 +1,437 @@
+import "Data.wang" as data;
+import "Export.wang" as source;
+import "Skel.wang" as skel;
+import "Atlas.wang" as atlas;
+import "Pose.wang" as pose;
+import "MacCore.wang" as core;
+import "Official.wang" as official;
+@Version("1")
+
+// Positions in skeleton units, UVs in top-down decoded page coordinates.
+// The arrays are reused. Read them after Update, before the next sample.
+pub class Surface {
+    slot:int32;page:int32;blend:int32;rgb:int64;dark:int64;opacity:float64;
+    xyuv:List<float64>;indices:List<int32>;
+    fn Vertex(x:float64,y:float64,u:float64,v:float64,r:atlas.Region,p:atlas.Page){
+        var a=u;var b=v;
+        if(r.rotation==90){a=v;b=1.0-u;}
+        if(r.rotation==180){a=1.0-u;b=1.0-v;}
+        if(r.rotation==270){a=1.0-v;b=u;}
+        var w=r.w;var h=r.h;if(r.rotation%180==90){w=r.h;h=r.w;}
+        self.xyuv.Push(x);self.xyuv.Push(y);
+        // Clamp to the outer texel centres. Linear sampling must not pull
+        // colour from an unrelated neighbour on unpadded atlas sheets.
+        let du=pose.Clamp((w as float64)*a,0.5,(w as float64)-0.5);
+        let dv=pose.Clamp((h as float64)*b,0.5,(h as float64)-0.5);
+        self.xyuv.Push(((r.x as float64)+du)/(p.w as float64));
+        self.xyuv.Push(((r.y as float64)+dv)/(p.h as float64));
+    }
+    fn Region(a:data.Piece,b:data.Bone,r:atlas.Region,p:atlas.Page){
+        let angle=a.rotation*Math.Pi()/180.0;
+        let c=Math.Cos(angle);let s=Math.Sin(angle);
+        for k in 0..4{
+            var u=0.0;var v=0.0;
+            if(k==1 || k==2){u=1.0;}if(k>=2){v=1.0;}
+            let lx=(((r.left as float64)+(r.w as float64)*u)/(r.ow as float64)-0.5)*a.w*a.sx;
+            let ly=(((r.bottom as float64)+(r.h as float64)*(1.0-v))/(r.oh as float64)-0.5)*a.h*a.sy;
+            let x=a.x+lx*c-ly*s;let y=a.y+lx*s+ly*c;
+            self.Vertex(b.tx+x*b.a+y*b.b,b.ty+x*b.c+y*b.d,u,v,r,p);
+        }
+        self.indices.Push(0);self.indices.Push(1);self.indices.Push(2);
+        self.indices.Push(2);self.indices.Push(3);self.indices.Push(0);
+    }
+    fn Mesh(a:data.Piece,solver:pose.Solver,r:atlas.Region,p:atlas.Page){
+        solver.Skin(a.source);
+        for i in 0..a.count{
+            let u=(a.uv.Get(i*2)*(r.ow as float64)-(r.left as float64))/(r.w as float64);
+            let v=1.0-((1.0-a.uv.Get(i*2+1))*(r.oh as float64)-(r.bottom as float64))/(r.h as float64);
+            self.Vertex(solver.px.Get(i),solver.py.Get(i),u,v,r,p);
+        }
+        for i in 0..a.indices.Len(){self.indices.Push(a.indices.Get(i));}
+    }
+}
+fn Tint(a:int64,b:int64,shift:int64)->int64{return (a/shift%256)*(b/shift%256)/255;}
+pub class Player{
+    ok:bool;error:string;folder:string;model:data.Model;sheet:atlas.Atlas;solver:pose.Solver;
+    layers:List<int32>;pins:Map<int32,string>;surfaces:List<Surface>;
+    current:int32;expression:int32;time:float64;faceTime:float64;weight:float64;repeat:bool;
+    jaw:int32;travel:float64;mouth:int32;closed:string;opened:string;level:float64;target:float64;hold:int32;
+    count:int32;triangles:int32;
+    core:core.Context;constraints:json;physics:bool;
+    pub fn Close(){
+        self.core.Close();self.ok=false;self.count=0;self.triangles=0;
+    }
+    fn Send(command:string)->bool{
+        if(!self.ok || self.core.version==""){return self.Reject("requires official Spine Runtime");}
+        self.core.Request(command);
+        if(self.core.error!=""){return self.Reject(self.core.error);}
+        self.error="";return true;
+    }
+    pub fn Physics(enabled:bool)->bool{
+        if(self.core.version.StartsWith("4.1.")){return self.Reject("physics requires Spine 4.2 or later");}
+        if(!self.Send("[\"physics\","+ToString(enabled)+"]")){return false;}
+        self.physics=enabled;return true;
+    }
+    pub fn ResetPhysics()->bool{return self.Send("[\"reset\"]");}
+    fn WriteConstraint(index:int32,key:string,value:string)->bool{
+        if(index<0 || index>=Json.Len(self.constraints)){return self.Reject("unknown Spine constraint");}
+        return self.Send("[\"constraint\","+ToString(index)+","+official.Quote(key)+","+value+"]");
+    }
+    pub fn Constraint(index:int32,key:string,value:float64)->bool{
+        return self.WriteConstraint(index,key,ToString(value));
+    }
+    pub fn ReleaseConstraint(index:int32,key:string)->bool{
+        return self.WriteConstraint(index,key,"null");
+    }
+    pub fn PhysicsTranslate(x:float64,y:float64)->bool{
+        return self.Send("[\"translate\","+ToString(x)+","+ToString(y)+"]");
+    }
+    pub fn PhysicsRotate(x:float64,y:float64,degrees:float64)->bool{
+        return self.Send("[\"rotate\","+ToString(x)+","+ToString(y)+","+ToString(degrees)+"]");
+    }
+    pub fn Target(bone:string,x:float64,y:float64)->bool{
+        let id=self.model.boneIds.GetOr(bone,-1);
+        if(id<0){return self.Reject("unknown target bone "+bone);}
+        return self.Send("[\"target\","+ToString(id)+","+ToString(x)+","+ToString(y)+"]");
+    }
+    pub fn ReleaseTarget(bone:string)->bool{
+        let id=self.model.boneIds.GetOr(bone,-1);
+        if(id<0){return self.Reject("unknown target bone "+bone);}
+        return self.Send("[\"target\","+ToString(id)+",null]");
+    }
+    pub fn Mix(from:string,to:string,seconds:float64)->bool{
+        let a=self.model.clipIds.GetOr(from,-1);let b=self.model.clipIds.GetOr(to,-1);
+        if(a<0 || b<0 || !(seconds>=0.0 && seconds<=3600.0)){return self.Reject("invalid mix");}
+        return self.Send("[\"mix\","+ToString(a)+","+ToString(b)+","+ToString(seconds)+"]");
+    }
+    pub fn Track(index:int32,name:string,loop:bool,weight:float64)->bool{
+        let id=self.model.clipIds.GetOr(name,-1);
+        if(index<0 || index>63 || (name!="" && id<0) || !(weight>=0.0 && weight<=1.0)){return self.Reject("invalid animation track");}
+        if(!self.Send("[\"track\","+ToString(index)+","+ToString(id)+","+ToString(loop)+","+ToString(weight)+",-1]")){return false;}
+        if(index==0){self.current=id;self.repeat=loop;self.time=0.0;}
+        if(index==1){self.expression=id;self.weight=weight;self.faceTime=0.0;}
+        return true;
+    }
+    pub fn Queue(index:int32,name:string,loop:bool,delay:float64)->bool{
+        let id=self.model.clipIds.GetOr(name,-1);
+        if(index<0 || index>63 || id<0 || !(delay>= -86400.0 && delay<=86400.0)){return self.Reject("invalid queued animation");}
+        return self.Send("[\"queue\","+ToString(index)+","+ToString(id)+","+ToString(loop)+","+ToString(delay)+"]");
+    }
+    pub fn Events()->json{
+        if(!self.ok || self.core.version==""){return Json.Array();}
+        let out=self.core.Request("[\"events\"]");
+        if(out==""){self.error=self.core.error;return Json.Array();}
+        return Json.Parse(out);
+    }
+    fn PrepareSurface(i:int32){
+        if(i==self.surfaces.Len()){
+            self.surfaces.Push(new Surface{slot:0,page:0,blend:0,rgb:0,dark:0,opacity:1.0,xyuv:List.New(),indices:List.New()});
+        }
+        let item=self.surfaces.Get(i);item.xyuv.Clear();item.indices.Clear();
+    }
+    fn OfficialFrame(ticks:int64)->bool{
+        var level=self.level;if(self.hold== -2){level= -1.0;}
+        let command="[\"frame\","+ToString(ticks)+","+ToString(level)+","+ToString(self.jaw)+","+ToString(self.travel)+","+
+            ToString(self.mouth)+","+official.Quote(self.closed)+","+official.Quote(self.opened)+"]";
+        let p=self.core.Frame(command);
+        if(Ptr.IsNull(p)){return self.Reject(self.core.error);}
+        let end=official.I(p,0);let n=official.I(p,1);
+        if(end>self.core.size || end<3+self.model.bones.Len()*6 || n<0 || n>self.model.slots.Len()){
+            return self.Reject("malformed Spine draw buffer");
+        }
+        self.current=official.I(p,2);
+        var at:int32=3;
+        for i in 0..self.model.bones.Len(){
+            let bone=self.model.bones.Get(i);bone.tx=official.F(p,at);bone.ty=official.F(p,at+1);
+            bone.a=official.F(p,at+2);bone.b=official.F(p,at+3);bone.c=official.F(p,at+4);bone.d=official.F(p,at+5);at+=6;
+        }
+        self.count=0;self.triangles=0;
+        for i in 0..n{
+            if(at+8>end){return self.Reject("truncated Spine slot");}
+            self.PrepareSurface(i);let item=self.surfaces.Get(i);
+            item.slot=official.I(p,at);item.page=official.I(p,at+1);item.blend=official.I(p,at+2);
+            item.rgb=official.I(p,at+3);item.dark=official.I(p,at+4);item.opacity=official.F(p,at+5);
+            let nv=official.I(p,at+6);let ni=official.I(p,at+7);at+=8;
+            if(nv<0 || nv>1048576 || ni<0 || ni>1050000 || ni%3!=0 || at+nv*4+ni>end ||
+               item.slot<0 || item.slot>=self.model.slots.Len() || item.page<0 || item.page>=self.sheet.pages.Len()){
+                return self.Reject("invalid Spine slot");
+            }
+            for j in 0..(nv*4){
+                let x=official.F(p,at+j);
+                if(!(x>= -100000000.0 && x<=100000000.0)){return self.Reject("nonfinite vertex");}
+                item.xyuv.Push(x);
+            }
+            at+=nv*4;
+            for j in 0..ni{
+                let k=official.I(p,at+j);if(k<0 || k>=nv){return self.Reject("invalid Spine mesh index");}
+                item.indices.Push(k);
+            }
+            at+=ni;self.triangles+=ni/3;self.count+=1;
+            if(self.triangles>350000){return self.Reject("frame triangle budget exceeded");}
+        }
+        if(at!=end){return self.Reject("unexpected Spine frame size");}
+        self.error="";return true;
+    }
+    fn Reject(message:string)->bool{self.error=message;return false;}
+    fn Resolve(slot:int32,name:string)->int32{
+        if(name==""){return -1;}
+        var i=self.layers.Len();
+        while(i>0){
+            i-=1;let p=self.model.Resolve(self.layers.Get(i),slot,name);if(p>=0){return p;}
+        }
+        return self.model.Resolve(self.model.skinIds.GetOr("default",-1),slot,name);
+    }
+    pub fn Play(name:string,loop:bool)->bool{
+        if(!self.ok || !self.model.clipIds.Has(name)){return self.Reject("unknown animation "+name);}
+        if(self.core.version!=""){return self.Track(0,name,loop,1.0);}
+        self.current=self.model.clipIds.Get(name);self.time=0.0;self.repeat=loop;self.error="";return true;
+    }
+    pub fn Stop(){if(self.core.version!=""){self.Track(0,"",false,0.0);}self.current= -1;self.time=0.0;}
+    pub fn Seek(seconds:float64)->bool{
+        if(!(seconds>=0.0 && seconds<=86400.0)){return self.Reject("time out of range");}
+        if(self.core.version!="" && !self.Send("[\"seek\","+ToString(seconds)+"]")){return false;}
+        self.time=seconds;self.faceTime=seconds;self.error="";return true;
+    }
+    pub fn Wear(names:List<string>)->bool{
+        if(!self.ok){return false;}
+        for i in 0..names.Len(){if(!self.model.skinIds.Has(names.Get(i))){return self.Reject("unknown skin "+names.Get(i));}}
+        if(self.core.version!=""){
+            let ids=Json.Array();
+            for i in 0..names.Len(){Json.Push(ids,Json.FromI64(self.model.skinIds.Get(names.Get(i))));}
+            if(!self.Send("[\"skin\","+Json.Stringify(ids)+"]")){return false;}
+        }
+        self.layers.Clear();
+        for i in 0..names.Len(){self.layers.Push(self.model.skinIds.Get(names.Get(i)));}
+        self.error="";return true;
+    }
+    pub fn Skin(name:string)->bool{return self.Wear([name]);}
+    // Empty attachment hides a slot. Reset restores its sampled value.
+    pub fn Slot(slot:string,name:string)->bool{
+        let i=self.model.slotIds.GetOr(slot,-1);
+        if(i<0 || (name!="" && self.Resolve(i,name)<0)){return self.Reject("unknown slot/attachment "+slot+"/"+name);}
+        if(self.core.version!="" && !self.Send("[\"slot\","+ToString(i)+","+official.Quote(name)+"]")){return false;}
+        self.pins.Set(i,name);self.error="";return true;
+    }
+    pub fn Reset(slot:string){
+        let id=self.model.slotIds.GetOr(slot,-1);
+        if(id>=0 && self.core.version!=""){self.Send("[\"slot\","+ToString(id)+",null]");}
+        self.pins.Remove(id);
+    }
+    pub fn Expression(animation:string,weight:float64)->bool{
+        if(!(weight>=0.0 && weight<=1.0)){return self.Reject("expression weight out of range");}
+        if(animation!="" && !self.model.clipIds.Has(animation)){return self.Reject("unknown expression animation "+animation);}
+        if(self.core.version!=""){return self.Track(1,animation,true,weight);}
+        self.expression=self.model.clipIds.GetOr(animation,-1);self.weight=weight;self.faceTime=0.0;self.error="";return true;
+    }
+    pub fn BindJaw(bone:string,travel:float64)->bool{
+        let i=self.model.boneIds.GetOr(bone,-1);
+        if(i<0 || !(travel>= -10000.0 && travel<=10000.0)){return self.Reject("unknown jaw bone or invalid range");}
+        self.jaw=i;self.travel=travel;self.error="";return true;
+    }
+    pub fn BindMouth(slot:string,closed:string,opened:string)->bool{
+        let i=self.model.slotIds.GetOr(slot,-1);
+        if(i<0 || self.Resolve(i,closed)<0 || self.Resolve(i,opened)<0){return self.Reject("mouth attachment not present on current skin");}
+        self.mouth=i;self.closed=closed;self.opened=opened;self.error="";return true;
+    }
+    pub fn Mouth(value:float64)->bool{
+        if(!(value>=0.0 && value<=1.0) || (self.jaw<0 && self.mouth<0)){return self.Reject("bind a jaw or mouth first and use 0..1");}
+        self.hold= -1;self.level=value;self.error="";return true;
+    }
+    pub fn Voice(rms:float64)->bool{
+        if(!(rms>=0.0 && rms<=1.0) || (self.jaw<0 && self.mouth<0)){return self.Reject("bind a jaw or mouth first and use normalized RMS");}
+        self.target=pose.Clamp((rms-0.015)/0.285,0.0,1.0);self.hold=6;self.error="";return true;
+    }
+    pub fn PCM16(block:bytes,offset:int32,length:int32,channels:int32)->bool{
+        if((channels!=1 && channels!=2) || offset<0 || length<0 || length>65536 ||
+           offset>block.Len() || length>block.Len()-offset || length%(channels*2)!=0){
+            return self.Reject("expected whole PCM16 frames");
+        }
+        if(length==0){return self.Voice(0.0);}
+        var energy:int64=0;var i=offset;
+        while(i<offset+length){
+            var v=(block[i] as int64)+256*(block[i+1] as int64);
+            if(v>=32768){v-=65536;}
+            energy+=v*v;i+=2;
+        }
+        return self.Voice(Math.Sqrt((energy as float64)/((length/2) as float64))/32768.0);
+    }
+    pub fn ReleaseMouth(){self.hold= -2;self.level=0.0;self.target=0.0;}
+    pub fn Update(ticks:int64)->bool{
+        if(!self.ok){return false;}
+        if(ticks<0 || ticks>600){return self.Reject("expected 0..600 ticks");}
+        self.time+=(ticks as float64)/60.0;self.faceTime+=(ticks as float64)/60.0;
+        if(self.hold>=0){
+            for j in 0..(ticks as int32){
+                if(self.hold>0){self.hold-=1;}else{self.target=0.0;}
+                var k=0.18;if(self.level<self.target){k=0.55;}
+                self.level+=(self.target-self.level)*k;
+            }
+        }
+        if(self.core.version!=""){return self.OfficialFrame(ticks);}
+        let s=self.solver;let m=self.model;
+        s.Reset();s.Sample(self.current,self.time,self.repeat,1.0);
+        s.Sample(self.expression,self.faceTime,true,self.weight);
+        if(self.jaw>=0 && self.hold!= -2){
+            let b=m.bones.Get(self.jaw);b.py-=self.travel*self.level;b.ay*=1.0+self.level*0.8;
+        }
+        s.active.Clear();
+        for i in 0..m.slots.Len(){
+            let slot=m.slots.Get(i);var name=slot.value;
+            if(i==self.mouth && self.hold!= -2){
+                if(self.level>0.22){name=self.opened;}else{name=self.closed;}
+                if(self.Resolve(i,name)<0){name=slot.value;}
+            }
+            if(self.pins.Has(i)){name=self.pins.Get(i);}
+            s.active.Push(self.Resolve(i,name));
+        }
+        s.Update();self.count=0;self.triangles=0;
+        for ordinal in 0..m.slots.Len(){
+            var i=ordinal;if(s.order.Len()>0){i=s.order.Get(ordinal);}
+            let index=s.active.Get(i);if(index<0){continue;}
+            let piece=m.pieces.Get(index);if(piece.region<0){continue;}
+            let slot=m.slots.Get(i);let region=self.sheet.regions.Get(piece.region);
+            let page=self.sheet.pages.Get(region.page);
+            let opacity=slot.alpha*(Tint(piece.color,slot.color,1) as float64)/255.0;
+            if(opacity<=0.0){continue;}
+            self.PrepareSurface(self.count);let out=self.surfaces.Get(self.count);
+            out.slot=i;out.page=region.page;out.blend=slot.blend;out.opacity=opacity;
+            out.rgb=Tint(piece.color,slot.color,16777216)*65536+Tint(piece.color,slot.color,65536)*256+Tint(piece.color,slot.color,256);
+            if(piece.kind==0){out.Region(piece,m.bones.Get(slot.bone),region,page);}
+            else{out.Mesh(m.pieces.Get(piece.source),s,region,page);}
+            self.triangles+=out.indices.Len()/3;self.count+=1;
+            if(self.triangles>350000){return self.Reject("frame triangle budget exceeded");}
+        }
+        self.error="";return true;
+    }
+}
+pub fn Parse(bytesIn:bytes,kind:string,atlasText:string)->Player{
+    return Decode(bytesIn,kind,atlasText,"");
+}
+fn Decode(bytesIn:bytes,kind:string,atlasText:string,js:string)->Player{
+    let c=core.Empty();var rules=Json.Array();
+    let sheet=atlas.Parse(atlasText);var m=data.Empty();
+    if(sheet.error!=""){m.Fail(sheet.error);}
+    else if(js!=""){rules=official.Read(c,m,sheet,js,bytesIn,kind,atlasText);}
+    else if(kind=="skel"){m=skel.Parse(bytesIn);}
+    else if(kind=="json"){m=source.Parse(bytesIn.AsString());}
+    else{m.Fail("expected .json or .skel");}
+    if(js==""){m.Bind(sheet);}
+    let solver=new pose.Solver{m:m,active:List.New(),px:List.New(),py:List.New(),order:List.New(),deformed:List.New()};
+    let a=new Player{core:c,constraints:rules,physics:js!="" && !c.version.StartsWith("4.1."),ok:m.error=="",error:m.error,folder:"",model:m,sheet:sheet,solver:solver,layers:List.New(),pins:Map.New(),surfaces:List.New(),
+        current: -1,expression: -1,time:0.0,faceTime:0.0,weight:1.0,repeat:true,
+        jaw: -1,travel:3.0,mouth: -1,closed:"",opened:"",level:0.0,target:0.0,hold: -2,count:0,triangles:0};
+    if(!a.ok){c.Close();return a;}
+    // Many wardrobe exports keep only accessories in "default". Prefer
+    // the skin with the most renderable setup slots, preserving file order.
+    var best:int32=0;var visible:int32= -1;
+    for i in 0..m.skins.Len(){
+        var count:int32=0;
+        for j in 0..m.slots.Len(){
+            let index=m.Resolve(i,j,m.slots.Get(j).setup);
+            if(index>=0 && (js!="" || m.pieces.Get(index).region>=0)){count+=1;}
+        }
+        if(count>visible){best=i;visible=count;}
+    }
+    if(!a.Skin(m.skins.Get(best).name)){a.Close();return a;}
+    if(m.clips.Len()>0){a.Play(m.clips.Get(0).name,true);}
+    if(m.clipIds.Has("idle")){a.Play("idle",true);}
+    for i in 0..m.bones.Len(){
+        let name=m.bones.Get(i).name.ToLower();
+        if(name=="jaw" || name=="mouth"){a.jaw=i;}
+    }
+    if(m.slotIds.Has("mouth")){
+        let id=m.slotIds.Get("mouth");
+        if(a.Resolve(id,"mouth-close")>=0 && a.Resolve(id,"mouth-smile")>=0){a.BindMouth("mouth","mouth-close","mouth-smile");}
+    }
+    a.ok=a.Update(0);if(!a.ok){c.Close();}return a;
+}
+fn FileOk(path:string,limit:int64)->bool{
+    if(!atlas.Relative(path)){return false;}
+    let parts=path.Split("/");var current="";
+    for i in 0..parts.Len(){
+        if(i>0){current+="/";}current+=parts.Get(i);
+        let info=Sys.FsStat(current,false);
+        if(!Json.AsBool(Json.Get(info,"ok"))){return false;}
+        let value=Json.Get(info,"value");if(Json.AsBool(Json.Get(value,"is_symlink"))){return false;}
+        if(i+1==parts.Len()){
+            return Json.AsBool(Json.Get(value,"is_file")) && Json.AsI64(Json.Get(value,"size"))<=limit;
+        }
+    }
+    return false;
+}
+pub fn Load(path:string,sheet:string)->Player{
+    var kind="";if(path.ToLower().EndsWith(".skel")){kind="skel";}else if(path.ToLower().EndsWith(".json")){kind="json";}
+    if(kind=="" || !FileOk(path,16777216) || !FileOk(sheet,8388608)){
+        let failed=Parse(Bytes.New(0),"","");failed.error="expected project-relative skeleton and atlas files";return failed;
+    }
+    var folder="";
+    let parts=sheet.Split("/");
+    for i in 0..(parts.Len()-1){folder+=parts.Get(i)+"/";}
+    let runtime=folder+"spine-core.min.js";var js="";
+    if(Json.AsBool(Json.Get(Sys.FsStat(runtime,false),"ok"))){
+        if(FileOk(runtime,1048576)){js=Sys.FsReadByteBuf(runtime).AsString();}
+        if(js==""){let rejected=Parse(Bytes.New(0),"","");rejected.error="invalid Spine Runtime file";return rejected;}
+    }
+    let a=Decode(Sys.FsReadByteBuf(path),kind,Sys.FsReadByteBuf(sheet).AsString(),js);a.folder=folder;
+    if(a.ok){
+        for i in 0..a.sheet.pages.Len(){
+            let page=a.sheet.pages.Get(i).name;
+            if(!FileOk(a.folder+page,67108864)){a.error="missing atlas page "+page;a.Close();break;}
+        }
+    }
+    return a;
+}
+
+pub fn LoadSelected()->Player{
+    if(!FileOk("spine.scene.json",65536)){return Load("","");}
+    let info=Json.Parse(Sys.FsReadByteBuf("spine.scene.json").AsString());
+    let name=Json.AsString(Json.Get(info,"name"));
+    let play=Json.Get(info,"play");let file=Json.AsString(Json.Get(play,"file"));
+    if(Json.AsString(Json.Get(info,"format"))!="be.spine-scene/1" || !atlas.Relative(name) ||
+       name.Contains("/") || (file!="model.skel" && file!="model.json")){return Load("","");}
+    let base="assets/spine/"+name+"/";
+    let a=Load(base+file,base+"model.atlas");
+    if(a.ok && !Configure(a,play)){a.Close();}
+    return a;
+}
+
+// Portable playback choices shared by the native preview and the game host.
+// Missing choices preserve the selected default skin and idle clip.
+pub fn Configure(a:Player,cfg:json)->bool{
+    if(!a.ok){return false;}
+    if(Json.Has(cfg,"runtime") && Json.AsString(Json.Get(cfg,"runtime"))=="official" && a.core.version==""){return a.Reject("missing official Spine Runtime");}
+    if(Json.Has(cfg,"physics") && !a.Physics(Json.AsBool(Json.Get(cfg,"physics")))){return false;}
+    if(Json.Has(cfg,"skins")){
+        let list=Json.Get(cfg,"skins");let names:List<string> = List.New();
+        for i in 0..(Json.Len(list) as int32){names.Push(Json.AsString(Json.Get(list,"["+ToString(i)+"]")));}
+        if(!a.Wear(names)){return false;}
+    }
+    if(Json.Has(cfg,"animation") && !a.Play(Json.AsString(Json.Get(cfg,"animation")),true)){return false;}
+    if(Json.Has(cfg,"expression") && !a.Expression(Json.AsString(Json.Get(cfg,"expression")),1.0)){return false;}
+    if(Json.Has(cfg,"jaw") && !a.BindJaw(Json.AsString(Json.Get(cfg,"jaw")),3.0)){return false;}
+    if(Json.Has(cfg,"lips")){
+        let names=Json.AsString(Json.Get(cfg,"lips")).Split(",");
+        if(names.Len()!=3){return a.Reject("expected mouth slot,closed,open");}
+        if(!a.BindMouth(names.Get(0),names.Get(1),names.Get(2))){return false;}
+    }
+    if(Json.Has(cfg,"mouth") && !a.Mouth(Json.AsF64(Json.Get(cfg,"mouth")))){return false;}
+    if(Json.Has(cfg,"slots")){
+        let pins=Json.Get(cfg,"slots");
+        for i in 0..(Json.Len(pins) as int32){
+            let row=Json.Get(pins,"["+ToString(i)+"]");
+            if(!a.Slot(Json.AsString(Json.Get(row,"slot")),Json.AsString(Json.Get(row,"item")))){return false;}
+        }
+    }
+    if(Json.Has(cfg,"ms")){
+        let ms=Json.AsI64(Json.Get(cfg,"ms"));
+        if(a.physics && ms>0){
+            if(ms>600000){return a.Reject("physics preview limited to 10 minutes");}
+            if(!a.ResetPhysics() || !a.Update(0)){return false;}
+            var ticks=(ms*60+500)/1000;
+            while(ticks>0){let n=Math.Imin(ticks,600);if(!a.Update(n)){return false;}ticks-=n;}
+            return true;
+        }
+        if(!a.Seek((ms as float64)/1000.0)){return false;}
+    }
+    return a.Update(0);
+}

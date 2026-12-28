@@ -1,0 +1,205 @@
+// Fixed-time sampling and CPU skinning in Spine's Y-up world.
+import "Data.wang" as data;
+@Version("1")
+fn Rad(a:float64)->float64{return a*Math.Pi()/180.0;}
+fn Clamp(x:float64,lo:float64,hi:float64)->float64{if(x<lo){return lo;}if(x>hi){return hi;}return x;}
+fn Cubic(a:float64,b:float64,c:float64,d:float64,x:float64)->float64{
+    let t=1.0-x;return t*t*t*a+3.0*t*t*x*b+3.0*t*x*x*c+x*x*x*d;
+}
+fn Between(a:data.Key,b:data.Key,t:float64,axis:int32)->float64{
+    var start=a.x;var stop=b.x;
+    if(axis==1){start=a.y;stop=b.y;}
+    if(axis==2){start=0.0;stop=1.0;}
+    if(a.step || t<=a.t){return start;}
+    if(t>=b.t || b.t<=a.t){return stop;}
+    var off=4*axis;if(axis==2){off=0;}if(a.curve.Len()==16){off=12;}
+    if(a.curve.Len()<off+4){return start+(stop-start)*(t-a.t)/(b.t-a.t);}
+    let u=a.curve.Get(off);let v=a.curve.Get(off+2);
+    var left=0.0;var right=1.0;
+    for i in 0..18{
+        let mid=(left+right)*0.5;
+        if(Cubic(a.t,u,v,b.t,mid)<t){left=mid;}else{right=mid;}
+    }
+    return Cubic(start,a.curve.Get(off+1),a.curve.Get(off+3),stop,(left+right)*0.5);
+}
+pub class Solver{
+    m:data.Model;
+    active:List<int32>;
+    px:List<float64>;py:List<float64>;order:List<int32>;deformed:List<int32>;
+    fn Reset(){
+        for i in 0..self.deformed.Len(){self.m.pieces.Get(self.deformed.Get(i)).active=false;}
+        self.deformed.Clear();self.order.Clear();
+        for i in 0..self.m.bones.Len(){self.m.bones.Get(i).Reset();}
+        for i in 0..self.m.slots.Len(){
+            let s=self.m.slots.Get(i);s.value=s.setup;s.alpha=1.0;
+        }
+    }
+    fn Deform(clip:int32,channel:int32,index:int32,t:float64,weight:float64){
+        let ch=self.m.clips.Get(clip).channels.Get(channel);
+        let source=self.m.pieces.Get(ch.target).source;
+        let mesh=self.m.pieces.Get(source);
+        let a=ch.keys.Get(index);let size=mesh.ids.Len()*2;
+        if(!mesh.active){
+            mesh.active=true;self.deformed.Push(source);
+            while(mesh.deform.Len()<size){mesh.deform.Push(0.0);}
+            for i in 0..size{mesh.deform.Set(i,0.0);}
+        }
+        var b=ch.keys.Get(index);var f=0.0;
+        if(index+1<ch.keys.Len()){b=ch.keys.Get(index+1);f=Between(a,b,t,2);}
+        for i in 0..size{
+            var x=0.0;var y=0.0;
+            if(i>=a.offset && i-a.offset<a.delta.Len()){x=a.delta.Get(i-a.offset);}
+            if(i>=b.offset && i-b.offset<b.delta.Len()){y=b.delta.Get(i-b.offset);}
+            let prior=mesh.deform.Get(i);mesh.deform.Set(i,prior+(x+(y-x)*f-prior)*weight);
+        }
+    }
+    fn Sample(id:int32,time:float64,loop:bool,weight:float64){
+        if(id<0 || weight<=0.0){return;}
+        let clip=self.m.clips.Get(id);
+        var t=time;
+        if(loop && clip.duration>0.0){t-=Math.Floor(t/clip.duration)*clip.duration;}
+        for i in 0..clip.channels.Len(){
+            let ch=clip.channels.Get(i);let keys=ch.keys;
+            var lo:int32=0;var hi=keys.Len();
+            while(lo<hi){
+                let mid=lo+(hi-lo)/2;
+                if(keys.Get(mid).t<=t){lo=mid+1;}else{hi=mid;}
+            }
+            if(lo==0){continue;}
+            let a=keys.Get(lo-1);
+            if(ch.kind==13){
+                if(weight>=0.5){self.order.Clear();for j in 0..a.order.Len(){self.order.Push(a.order.Get(j));}}
+                continue;
+            }
+            if(ch.kind==12){self.Deform(id,i,lo-1,t,weight);continue;}
+            if(ch.kind==10){if(weight>=0.5){self.m.slots.Get(ch.target).value=a.name;}continue;}
+            var x=a.x;var y=a.y;
+            if(lo<keys.Len()){
+                let b=keys.Get(lo);x=Between(a,b,t,0);
+                if(ch.kind==1 || ch.kind==4 || ch.kind==7){y=Between(a,b,t,1);}
+            }
+            if(ch.kind==11){self.m.slots.Get(ch.target).alpha=Clamp(x,0.0,1.0);continue;}
+            let bone=self.m.bones.Get(ch.target);let k=ch.kind;
+            if(k==0){bone.r+=(bone.rotation+x-bone.r)*weight;}
+            if(k==1 || k==2){bone.px+=(bone.x+x-bone.px)*weight;}
+            if(k==3 || k==6 || k==9){y=x;}
+            if(k==1 || k==3){bone.py+=(bone.y+y-bone.py)*weight;}
+            if(k==4 || k==5){bone.ax+=(bone.sx*x-bone.ax)*weight;}
+            if(k==4 || k==6){bone.ay+=(bone.sy*y-bone.ay)*weight;}
+            if(k==7 || k==8){bone.kx+=(bone.hx+x-bone.kx)*weight;}
+            if(k==7 || k==9){bone.ky+=(bone.hy+y-bone.ky)*weight;}
+        }
+    }
+    fn Matrix(i:int32){
+        let b=self.m.bones.Get(i);
+        let x=Rad(b.r+b.kx);let y=Rad(b.r+b.ky+90.0);
+        let a=Math.Cos(x)*b.ax;let c=Math.Sin(x)*b.ax;
+        let d=Math.Sin(y)*b.ay;let h=Math.Cos(y)*b.ay;
+        b.a=a;b.c=c;b.b=h;b.d=d;
+        if(b.parent<0){b.tx=b.px;b.ty=b.py;return;}
+        let p=self.m.bones.Get(b.parent);
+        b.tx=p.tx+p.a*b.px+p.b*b.py;b.ty=p.ty+p.c*b.px+p.d*b.py;
+        if(b.inherit==1){return;}
+        if(b.inherit==2){
+            let xs=Math.Sqrt(p.a*p.a+p.c*p.c);let ys=Math.Sqrt(p.b*p.b+p.d*p.d);
+            b.a=xs*Math.Cos(x)*b.ax;b.c=ys*Math.Sin(x)*b.ax;
+            b.b=xs*Math.Cos(y)*b.ay;b.d=ys*Math.Sin(y)*b.ay;
+            return;
+        }
+        var xx=p.a;var xy=p.b;var yx=p.c;var yy=p.d;
+        if(b.inherit>=3){
+            let r=Math.Atan2(p.c,p.a);xx=Math.Cos(r);yx=Math.Sin(r);xy= -yx;yy=xx;
+            if(b.inherit==3 && p.a*p.d-p.b*p.c<0.0){xy= -xy;yy= -yy;}
+        }
+        b.a=xx*a+xy*c;b.c=yx*a+yy*c;b.b=xx*h+xy*d;b.d=yx*h+yy*d;
+    }
+    fn Children(root:int32){
+        for i in (root+1)..self.m.bones.Len(){
+            var p=self.m.bones.Get(i).parent;
+            while(p>root){p=self.m.bones.Get(p).parent;}
+            if(p==root){self.Matrix(i);}
+        }
+    }
+    fn Turn(index:int32,r:float64,amount:float64){
+        let b=self.m.bones.Get(index);
+        let delta=r-Math.Atan2(b.c,b.a);
+        let angle=Math.Atan2(Math.Sin(delta),Math.Cos(delta))*amount;
+        let co=Math.Cos(angle);let si=Math.Sin(angle);
+        let ax=b.a;let bx=b.b;
+        b.a=ax*co-b.c*si;b.c=ax*si+b.c*co;
+        b.b=bx*co-b.d*si;b.d=bx*si+b.d*co;
+    }
+    fn IK(index:int32){
+        let rule=self.m.rules.Get(index);if(rule.bones.Len()==0){return;}
+        let target=self.m.bones.Get(rule.target);
+        let i=rule.bones.Get(0);let b=self.m.bones.Get(i);
+        let dx=target.tx-b.tx;let dy=target.ty-b.ty;
+        let angle=Math.Atan2(dy,dx);
+        if(rule.bones.Len()==1){self.Turn(i,angle,rule.mix);self.Children(i);return;}
+        let k=rule.bones.Get(1);let child=self.m.bones.Get(k);
+        let x=child.tx-b.tx;let y=child.ty-b.ty;
+        let a=Math.Sqrt(x*x+y*y);let length=child.length*Math.Sqrt(child.a*child.a+child.c*child.c);
+        let dist2=dx*dx+dy*dy;let dist=Math.Sqrt(dist2);
+        if(a*dist<0.00001){return;}
+        let cs=Clamp((a*a+dist2-length*length)/(2.0*a*dist),-1.0,1.0);
+        let bend=Math.Atan2(Math.Sqrt(1.0-cs*cs),cs);
+        self.Turn(i,angle-rule.bend*bend-Math.Atan2(y,x)+Math.Atan2(b.c,b.a),rule.mix);self.Children(i);
+        self.Turn(k,Math.Atan2(target.ty-child.ty,target.tx-child.tx),rule.mix);self.Children(k);
+    }
+    fn Follow(index:int32){
+        let rule=self.m.rules.Get(index);let target=self.m.bones.Get(rule.target);
+        for i in 0..rule.bones.Len(){
+            let id=rule.bones.Get(i);let b=self.m.bones.Get(id);
+            b.tx+=(target.tx+target.a*rule.x+target.b*rule.y-b.tx)*rule.mx;
+            b.ty+=(target.ty+target.c*rule.x+target.d*rule.y-b.ty)*rule.my;
+            self.Turn(id,Math.Atan2(target.c,target.a)+Rad(rule.turn),rule.mix);
+            self.Children(id);
+        }
+    }
+    fn Skin(index:int32){
+        let p=self.m.pieces.Get(index);self.px.Clear();self.py.Clear();
+        for i in 0..p.count{
+            var x=0.0;var y=0.0;
+            for j in p.starts.Get(i)..p.starts.Get(i+1){
+                let b=self.m.bones.Get(p.ids.Get(j));let w=p.xyw.Get(3*j+2);
+                var lx=p.xyw.Get(3*j);var ly=p.xyw.Get(3*j+1);
+                if(p.active){lx+=p.deform.Get(2*j);ly+=p.deform.Get(2*j+1);}
+                x+=(b.tx+lx*b.a+ly*b.b)*w;y+=(b.ty+lx*b.c+ly*b.d)*w;
+            }
+            self.px.Push(x);self.py.Push(y);
+        }
+    }
+    fn Point(points:List<float64>,at:float64)->float64{
+        let i=Math.Floor(at) as int32;
+        let j=1+3*i;
+        if(j+3>=points.Len()){return points.Get(points.Len()-2);}
+        return Cubic(points.Get(j),points.Get(j+1),points.Get(j+2),points.Get(j+3),at-(i as float64));
+    }
+    fn Path(index:int32){
+        let rule=self.m.rules.Get(index);let id=self.active.Get(rule.target);
+        if(id<0){return;}
+        let p=self.m.pieces.Get(id);if(p.kind!=4 || p.count<6){return;}
+        self.Skin(id);let end=(p.count/3-1) as float64;
+        let n=rule.bones.Len();if(n==0){return;}
+        var spacing=rule.spacing;if(spacing<=0.0 || spacing>1.0){spacing=1.0/(n as float64);}
+        for i in 0..n{
+            let t=Clamp(end*spacing*(i as float64),0.0,end);let next=Clamp(t+spacing*end,0.0,end);
+            let x=self.Point(self.px,t);let y=self.Point(self.py,t);
+            let vx=self.Point(self.px,next)-x;let vy=self.Point(self.py,next)-y;
+            let bone=rule.bones.Get(i);let b=self.m.bones.Get(bone);
+            b.tx+=(x-b.tx)*rule.mx;b.ty+=(y-b.ty)*rule.my;
+            self.Turn(bone,Math.Atan2(vy,vx),rule.mix);
+            if(b.length>0.0001){
+                let factor=Math.Sqrt(vx*vx+vy*vy)/b.length;
+                b.a*=factor;b.c*=factor;
+            }
+        }
+    }
+    fn Update(){
+        for i in 0..self.m.bones.Len(){self.Matrix(i);}
+        for i in 0..self.m.rules.Len(){
+            let k=self.m.rules.Get(i).kind;
+            if(k==0){self.IK(i);}else if(k==1){self.Follow(i);}else{self.Path(i);}
+        }
+    }
+}

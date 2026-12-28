@@ -1,0 +1,162 @@
+// Current-context Spine renderer. The asset stays independent of the device.
+// Adjacent surfaces using the same page and blend share a draw submission.
+import "Live2DGL.wang" as gl;
+import "../lib/spine/Runtime.wang" as runtime;
+import "../core/PngDecode.wang" as png;
+import "../../packages/BlackEngine-Live2D/src/Native.wang" as native;
+@Version("1")
+fn Attribute(program:int64,slot:int64,key:string){
+    let text=Ptr.ToCstr(key);Ptr.CallVoid(gl.Need("glBindAttribLocation"),program,slot,text);Ptr.Free(text);
+}
+fn Program(cell:ptr)->int64{
+    let v=gl.Shader(35633,r#"#version 120
+attribute vec4 vertex;
+attribute vec4 color;
+attribute vec3 dark;
+varying vec2 uv;
+varying vec4 tint;
+varying vec3 shadow;
+void main(){gl_Position=vec4(vertex.xy,0.0,1.0);uv=vertex.zw;tint=color;shadow=dark;}"#,cell);
+    let f=gl.Shader(35632,r#"#version 120
+uniform sampler2D page;
+uniform int pma;
+varying vec2 uv;
+varying vec4 tint;
+varying vec3 shadow;
+void main(){
+    vec4 c=texture2D(page,uv);
+    if(pma==0)c.rgb*=c.a;
+    gl_FragColor=vec4(c.rgb*tint.rgb+(c.aaa-c.rgb)*shadow,c.a)*tint.a;
+}"#,cell);
+    let id=Ptr.CallI32(gl.Need("glCreateProgram"));
+    let attach=gl.Need("glAttachShader");Ptr.CallVoid(attach,id,v);Ptr.CallVoid(attach,id,f);
+    Attribute(id,0,"vertex");Attribute(id,1,"color");Attribute(id,2,"dark");
+    Ptr.CallVoid(gl.Need("glLinkProgram"),id);Ptr.CallVoid(gl.Need("glGetProgramiv"),id,35714,cell);
+    Assert(Ptr.LoadI32(cell)!=0);
+    let del=gl.Need("glDeleteShader");Ptr.CallVoid(del,v);Ptr.CallVoid(del,f);
+    Ptr.CallVoid(gl.Need("glUseProgram"),id);
+    Ptr.CallVoid(gl.Need("glUniform1i"),gl.Uniform(id,"page"),0);
+    return id;
+}
+pub class Stage{
+    target:gl.Renderer;stream:ptr;capacity:int32;program:int64;pma:int64;draw:ptr;uniform:ptr;calls:int32;
+    centerX:float64;centerY:float64;width:float64;height:float64;
+    pub fn Open(player:runtime.Player,folder:string,w:int32,h:int32){
+        Assert(player.ok && w>0 && h>0 && w<=4096 && h<=4096);
+        let r=self.target;
+        self.program=Program(r.cell);self.pma=gl.Uniform(self.program,"pma");
+        for i in 0..player.sheet.pages.Len(){
+            let page=player.sheet.pages.Get(i);
+            let file=folder+page.name;
+            if(!runtime.FileOk(file,67108864)){Panic("missing atlas page "+file);}
+            let image=png.Decode(Sys.FsReadByteBuf(file),16777216);
+            if(!image.ok || image.width!=page.w || image.height!=page.h){Panic("invalid PNG dimensions for "+page.name);}
+            if(!r.AddTexture(page.w,page.h,image.data)){Panic("cannot upload Spine texture "+file);}
+        }
+        r.width=w;r.height=h;r.color=r.Texture(w,h,Ptr.Null());r.frame=r.Target(r.color);
+        self.Fit(player);
+    }
+    pub fn Fit(player:runtime.Player){
+        var minX=10000000.0;var maxX= -10000000.0;var minY=10000000.0;var maxY= -10000000.0;
+        for i in 0..player.count{
+            let vertices=player.surfaces.Get(i).xyuv;var n:int32=0;
+            while(n<vertices.Len()){
+                let x=vertices.Get(n);let y=vertices.Get(n+1);
+                if(x<minX){minX=x;}if(x>maxX){maxX=x;}if(y<minY){minY=y;}if(y>maxY){maxY=y;}
+                n+=4;
+            }
+        }
+        self.width=maxX-minX;self.height=maxY-minY;
+        self.centerX=(minX+maxX)*0.5;self.centerY=(minY+maxY)*0.5;
+        if(self.width<=0.0 || self.height<=0.0){self.width=1.0;self.height=1.0;}
+    }
+    // Keep a moving rig in a portrait viewport. Follow only as far as the
+    // nearest safe edge, and ease back in after a wide pose or costume.
+    pub fn Follow(player:runtime.Player){
+        if(player.count==0){return;}
+        let oldX=self.centerX;let oldY=self.centerY;
+        let oldW=self.width;let oldH=self.height;
+        self.Fit(player);
+        let w=self.width;let h=self.height;
+        if(oldW>w){self.width=oldW*0.97+w*0.03;}
+        if(oldH>h){self.height=oldH*0.97+h*0.03;}
+        let aspect=(self.target.width as float64)/(self.target.height as float64);
+        var vw=self.width;if(vw<self.height*aspect){vw=self.height*aspect;}
+        let dx=(vw-w)*0.5;let dy=(vw/aspect-h)*0.5;
+        if(oldX<self.centerX-dx){self.centerX-=dx;}
+        else if(oldX>self.centerX+dx){self.centerX+=dx;}else{self.centerX=oldX;}
+        if(oldY<self.centerY-dy){self.centerY-=dy;}
+        else if(oldY>self.centerY+dy){self.centerY+=dy;}else{self.centerY=oldY;}
+    }
+    fn Submit(page:int32,pma:bool,blend:int32,first:int32,count:int32){
+        if(count<=0){return;}
+        let r=self.target;
+        Ptr.CallVoid(r.bind,3553,r.textures.Get(page));
+        var packed:int32=0;if(pma){packed=1;}
+        Ptr.CallVoid(self.uniform,self.pma,packed);
+        if(blend==1){Ptr.CallVoid(r.blend,1,1,0,1);}
+        else if(blend==2){Ptr.CallVoid(r.blend,774,771,0,1);}
+        else if(blend==3){Ptr.CallVoid(r.blend,1,769,1,771);}
+        else{Ptr.CallVoid(r.blend,1,771,1,771);}
+        Ptr.CallVoid(self.draw,4,first,count);self.calls+=1;
+    }
+    pub fn Draw(a:runtime.Player,offscreen:bool,windowW:int32,windowH:int32)->bool{
+        var w=windowW;var h=windowH;
+        let r=self.target;
+        if(!a.ok || r.frame==0 || a.triangles>350000 || w<1 || h<1){return false;}
+        var fbo:int64=0;if(offscreen){fbo=r.frame;w=r.width;h=r.height;}
+        if(self.capacity<a.triangles*3){
+            if(!Ptr.IsNull(self.stream)){Ptr.Free(self.stream);}
+            self.capacity=3*a.triangles+2048;self.stream=Ptr.Alloc(self.capacity*44);
+            Assert(!Ptr.IsNull(self.stream));
+        }
+        Ptr.CallVoid(r.bindFrame,36160,fbo);Ptr.CallVoid(r.viewport,0,0,w,h);
+        Ptr.CallVoid(r.disable,2929);Ptr.CallVoid(r.disable,2884);Ptr.CallVoid(r.disable,3089);
+        Ptr.CallVoid(r.clear,16384);Ptr.CallVoid(r.enable,3042);Ptr.CallVoid(r.use,self.program);
+        if(a.triangles==0){Ptr.CallVoid(r.use,0);Ptr.CallVoid(r.bindFrame,36160,0);return true;}
+        let fw=w as float64;let fh=h as float64;
+        var fit=fw/self.width;if(fit>fh/self.height){fit=fh/self.height;}
+        let xs=1.82*fit/fw;let ys=1.82*fit/fh;
+        Ptr.CallVoid(r.active,33984);Ptr.CallVoid(r.enableAttr,0);Ptr.CallVoid(r.enableAttr,1);
+        Ptr.CallVoid(r.enableAttr,2);
+        Ptr.CallVoid(r.attrib,0,4,5126,0,44,self.stream);
+        Ptr.CallVoid(r.attrib,1,4,5126,0,44,Ptr.Add(self.stream,16));
+        Ptr.CallVoid(r.attrib,2,3,5126,0,44,Ptr.Add(self.stream,32));
+        var page:int32= -1;var mode:int32=0;var begin:int32=0;var at:int32=0;self.calls=0;
+        for i in 0..a.count{
+            let item=a.surfaces.Get(i);
+            if(item.page!=page || item.blend!=mode){
+                if(page>=0){self.Submit(page,a.sheet.pages.Get(page).pma,mode,begin,at-begin);}
+                page=item.page;mode=item.blend;begin=at;
+            }
+            let red=((item.rgb/65536) as float64)/255.0;
+            let green=((item.rgb/256%256) as float64)/255.0;
+            let blue=((item.rgb%256) as float64)/255.0;
+            let dr=((item.dark/65536) as float64)/255.0;
+            let dg=((item.dark/256%256) as float64)/255.0;
+            let db=((item.dark%256) as float64)/255.0;
+            for j in 0..item.indices.Len(){
+                let k=item.indices.Get(j)*4;let p=Ptr.Add(self.stream,at*44);
+                native.Put(p,0,(item.xyuv.Get(k)-self.centerX)*xs);
+                native.Put(p,1,(item.xyuv.Get(k+1)-self.centerY)*ys);
+                native.Put(p,2,item.xyuv.Get(k+2));native.Put(p,3,item.xyuv.Get(k+3));
+                native.Put(p,4,red);native.Put(p,5,green);native.Put(p,6,blue);native.Put(p,7,item.opacity);
+                native.Put(p,8,dr);native.Put(p,9,dg);native.Put(p,10,db);
+                at+=1;
+            }
+        }
+        if(page>=0){self.Submit(page,a.sheet.pages.Get(page).pma,mode,begin,at-begin);}
+        Ptr.CallVoid(r.disableAttr,2);Ptr.CallVoid(r.disableAttr,1);Ptr.CallVoid(r.disableAttr,0);Ptr.CallVoid(r.use,0);
+        Ptr.CallVoid(r.bind,3553,0);Ptr.CallVoid(r.bindFrame,36160,0);
+        return Ptr.CallI32(r.error)==0;
+    }
+    pub fn Close(){
+        if(!Ptr.IsNull(self.stream)){Ptr.Free(self.stream);self.stream=Ptr.Null();}
+        if(self.program!=0){Ptr.CallVoid(gl.Need("glDeleteProgram"),self.program);self.program=0;}
+        self.target.Close();
+    }
+}
+pub fn New()->Stage{
+    return new Stage{target:gl.New(),stream:Ptr.Null(),capacity:0,program:0,pma:0,draw:gl.Need("glDrawArrays"),
+        uniform:gl.Need("glUniform1i"),calls:0,centerX:0.0,centerY:0.0,width:1.0,height:1.0};
+}

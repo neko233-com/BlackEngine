@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.4.11
+
+- Import Spine JSON, SKEL or ATLAS with the matching PNG pages. Load characters from Wang game code, switch animations, layer costumes, change expressions and drive lips from PCM16 audio or an explicit value.
+- On Apple Silicon, add `--runtime official` to `be spine import PROJECT FILE` to use the matching, verified Spine 4.1, 4.2 or 4.3 runtime. The runtime is downloaded on demand. [Spine terms](https://esotericsoftware.com/spine-runtimes-license) apply. No official runtimes or sample models are bundled. Portable mode retains its earlier feature limits.
+- Simulate physics at 60 Hz, move IK targets, override constraint parameters, queue and mix tracks, read events and render clipped meshes with two-color tint. Mac tests compared 3,516 world-transform values against direct official API calls. [Setup and scope](https://github.com/neko233-com/BlackEngine/blob/v0.4.11/docs/Spine.md)
+- Use `be spine arena PROJECT` for a single lower-left presenter or switch with Live2D in the mixed arena. Improve framing for animated rigs.
+- Include Win32 resource-ownership fixes and the Tween changes below. Runtime and GPU verification for Spine was on Mac only.
 - Tween now defaults to standalone scalar, vector and sequence clocks. Explicit pools return opaque UIDs instead of reusable indices. Pass the complete UID to all operations. See [migration and cancellation](docs/tween.md) for the generation and ownership rules.
 - Fix finite ping-pong termination, oversized steps, delayed instant transitions, stale events and callback reentrancy. Add a [native Tick preview](docs/tween-preview.md) with headless JSON and PNG output.
 

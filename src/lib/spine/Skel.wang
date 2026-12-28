@@ -1,0 +1,399 @@
+// Spine 4.1, 4.2 and 4.3 export reader. Counts and references are checked before allocation.
+// Every section is consumed in order, including non-rendered metadata.
+import "Data.wang" as data;
+import binary;
+@Version("1")
+fn Flag(value:int32,mask:int32)->bool{return value/mask%2!=0;}
+class Reader{
+    raw:bytes;pos:int32;m:data.Model;extra:bool;strings:List<string>;audio:List<bool>;version:int32;
+    fn Bad(reason:string){self.m.Fail("skel@"+ToString(self.pos)+": "+reason);}
+    fn Room(n:int32)->bool{
+        if(self.m.error!=""){return false;}
+        if(n<0 || n>self.raw.Len()-self.pos){self.Bad("unexpected end of input");return false;}
+        return true;
+    }
+    fn Skip(n:int32){if(self.Room(n)){self.pos+=n;}}
+    fn Byte()->int32{
+        if(!self.Room(1)){return 0;}let n=self.raw[self.pos] as int32;self.pos+=1;return n;
+    }
+    fn Word()->int64{
+        if(!self.Room(4)){return 0;}
+        let n=binary.read_be(self.raw,self.pos,4);self.pos+=4;return n;
+    }
+    fn Num()->float64{
+        let bits=self.Word();
+        if(bits%2147483648>=2139095040){self.Bad("non-finite float");return 0.0;}
+        let value=Math.Float32FromBits(bits as uint32) as float64;
+        if(Math.Abs(value)>10000000.0){self.Bad("float out of range");return 0.0;}
+        return value;
+    }
+    fn Maybe(flags:int32,mask:int32)->float64{if(Flag(flags,mask)){return self.Num();}return 0.0;}
+    fn Var()->int64{
+        var total:int64=0;var mul:int64=1;
+        for i in 0..5{
+            let b=self.Byte();if(i==4 && b>15){self.Bad("varint overflow");return 0;}
+            total+=(b%128)*mul;
+            if(b<128){return total;}mul*=128;
+        }
+        self.Bad("invalid varint");return 0;
+    }
+    fn Limit(n:int32)->int32{
+        let value=self.Var();
+        if(value>n){self.Bad("count or index exceeds "+ToString(n));return 0;}
+        return value as int32;
+    }
+    fn Str()->string{
+        let count=self.Limit(65537);
+        if(count<=1 || !self.Room(count-1)){return "";}
+        let off=self.pos;self.pos+=count-1;
+        for i in off..self.pos{if(self.raw[i]==0){self.Bad("null in string");return "";}}
+        return self.raw.Slice(off,self.pos).AsString();
+    }
+    fn Ref()->string{
+        let i=self.Limit(self.strings.Len());
+        if(i==0){return "";}return self.strings.Get(i-1);
+    }
+    fn Header(){
+        self.Skip(8);let m=self.m;m.version=self.Str();
+        if(m.version.StartsWith("4.1.")){self.version=41;}
+        else if(m.version.StartsWith("4.2.")){self.version=42;}
+        else if(m.version.StartsWith("4.3.")){self.version=43;}
+        else{self.Bad("expected Spine 4.1-4.3 binary, got "+m.version);return;}
+        m.x=self.Num();m.y=self.Num();m.w=self.Num();m.h=self.Num();
+        if(self.version>=42){self.Skip(4);}self.extra=self.Byte()!=0;
+        if(self.extra){self.Skip(4);self.Str();self.Str();}
+        let n=self.Limit(131072);
+        for i in 0..n{if(m.error!=""){return;}self.strings.Push(self.Str());}
+        let nb=self.Limit(2048);
+        for i in 0..nb{
+            let name=self.Str();var parent:int32= -1;if(i>0){parent=self.Limit(i-1);}
+            m.AddBone(name,parent);if(m.error!=""){return;}
+            let b=m.bones.Get(i);
+            b.rotation=self.Num();b.x=self.Num();b.y=self.Num();
+            b.sx=self.Num();b.sy=self.Num();b.hx=self.Num();b.hy=self.Num();
+            if(self.version==43){b.inherit=self.Byte();}
+            b.length=self.Num();
+            if(self.version<43){b.inherit=self.Byte();}
+            if(b.inherit>4){self.Bad("invalid inheritance");return;}
+            self.Skip(1);
+            if(self.extra){
+                self.Skip(4);
+                if(self.version>=42){self.Str();if(self.version==43){self.Skip(8);}self.Skip(1);}
+            }
+        }
+        let ns=self.Limit(4096);
+        for i in 0..ns{
+            let label=self.Str();let bone=self.Limit(nb-1);let color=self.Word();self.Skip(4);
+            let setup=self.Ref();let blend=self.Limit(3);
+            m.AddSlot(label,bone,setup,color,blend);
+            if(self.extra && self.version>=42){self.Skip(1);}if(m.error!=""){return;}
+        }
+    }
+    fn Rules(){
+        let m=self.m;
+        var sections:int32=4;if(self.version==41){sections=3;}else if(self.version==43){sections=1;}
+        for section in 0..sections{
+            let count=self.Limit(1024);
+            if(section==3 && count>0){self.Bad("physics constraints not supported");return;}
+            if(count>0){m.Warn("approximate constraints");}
+            for i in 0..count{
+                if(m.error!=""){return;}
+                self.Str();var order=i;var kind=section;
+                if(self.version==43){
+                    let typeCode=self.Byte();if(typeCode>2){self.Bad("unsupported constraint");return;}
+                    if(typeCode==1){kind=2;}else if(typeCode==2){kind=1;}
+                }else{
+                    order=self.Limit(4096);
+                    if(kind==2 || self.version==41){self.Skip(1);}
+                }
+                let c=data.Rule(kind,order,0);
+                let n=self.Limit(2048);
+                for j in 0..n{c.bones.Push(self.Limit(m.bones.Len()-1));}
+                c.target=self.Limit(4095);
+                if(self.version==41){
+                    if(kind==0){
+                        c.mix=self.Num();self.Skip(4);if(self.Byte()!=1){c.bend= -1.0;}self.Skip(3);
+                    }else if(kind==1){
+                        self.Skip(2);c.turn=self.Num();c.x=self.Num();c.y=self.Num();self.Skip(12);
+                        c.mix=self.Num();c.mx=self.Num();c.my=self.Num();self.Skip(12);
+                    }else{
+                        self.Var();self.Var();self.Var();c.turn=self.Num();self.Num();c.spacing=self.Num();
+                        c.mix=self.Num();c.mx=self.Num();c.my=self.Num();
+                    }
+                    m.rules.Push(c);continue;
+                }
+                let flags=self.Byte();
+                if(kind==0){
+                    if(self.version==43){
+                        if(Flag(flags,2)){self.Skip(1);}if(Flag(flags,4)){c.bend= -1.0;}
+                    }else if(!Flag(flags,2)){c.bend= -1.0;}
+                    if(!Flag(flags,32)){c.mix=0.0;}else if(Flag(flags,64)){c.mix=self.Num();}
+                    self.Maybe(flags,128);
+                }else if(kind==1 && self.version==43){
+                    for src in 0..(flags/32){
+                        self.Skip(5);let nout=self.Byte();self.Skip(nout*13);
+                    }
+                    let offsets=self.Byte();
+                    c.turn=self.Maybe(offsets,1);c.x=self.Maybe(offsets,2);c.y=self.Maybe(offsets,4);
+                    self.Maybe(offsets,8);self.Maybe(offsets,16);self.Maybe(offsets,32);
+                    let mixes=self.Byte();
+                    c.mix=self.Maybe(mixes,1);c.mx=self.Maybe(mixes,2);c.my=self.Maybe(mixes,4);
+                    self.Maybe(mixes,8);self.Maybe(mixes,16);self.Maybe(mixes,32);
+                }else if(kind==1){
+                    c.turn=self.Maybe(flags,8);c.x=self.Maybe(flags,16);c.y=self.Maybe(flags,32);
+                    self.Maybe(flags,64);self.Maybe(flags,128);
+                    let more=self.Byte();self.Maybe(more,1);
+                    c.mix=self.Maybe(more,2);c.mx=self.Maybe(more,4);c.my=self.Maybe(more,8);
+                    self.Maybe(more,16);self.Maybe(more,32);self.Maybe(more,64);
+                }else{
+                    c.turn=self.Maybe(flags,128);self.Num();c.spacing=self.Num();c.mix=self.Num();c.mx=self.Num();c.my=self.Num();
+                }
+                m.rules.Push(c);
+            }
+        }
+    }
+    fn Vertices(index:int32,weighted:bool,legacyCount:int32){
+        let piece=self.m.pieces.Get(index);
+        var n=legacyCount;if(n<0){n=self.Limit(65535);}piece.count=n;
+        if(self.version==43 && weighted){self.Var();}
+        for i in 0..n{
+            if(self.m.error!=""){return;}
+            piece.Vertex();
+            if(weighted){
+                let size=self.Limit(256);if(size==0){self.Bad("empty influence");return;}
+                for j in 0..size{
+                    let id=self.Limit(self.m.bones.Len()-1);let x=self.Num();let y=self.Num();let w=self.Num();
+                    if(w< -0.01 || w>1.01){self.Bad("invalid weight");return;}
+                    piece.Influence(id,x,y,w);
+                }
+            }else{
+                let x=self.Num();let y=self.Num();
+                piece.Influence(self.m.slots.Get(piece.slot).bone,x,y,1.0);
+            }
+        }
+        piece.Vertex();
+    }
+    fn OldAttachment(skin:int32,slot:int32){
+        let key=self.Ref();var name=self.Ref();if(name==""){name=key;}
+        let kind=self.Byte();let m=self.m;
+        m.Put(skin,slot,key,kind);if(m.error!=""){return;}
+        let idx=m.pieces.Len()-1;let a=m.pieces.Get(idx);
+        if(kind==0 || kind==2 || kind==3){
+            a.path=self.Ref();if(a.path==""){a.path=name;}
+            if(kind==0){
+                a.rotation=self.Num();a.x=self.Num();a.y=self.Num();
+                a.sx=self.Num();a.sy=self.Num();a.w=self.Num();a.h=self.Num();
+            }
+            a.color=self.Word();
+            if(kind==2){
+                let n=self.Limit(65535);
+                for i in 0..n{let u=self.Num();let v=self.Num();a.Tex(u,v);}
+                let length=self.Limit(393210);
+                for i in 0..length{let left=self.Byte();a.Index(256*left+self.Byte());}
+                let weighted=self.Byte()!=0;self.Vertices(idx,weighted,n);self.Var();
+            }
+            if(kind==3){
+                a.ownerName=self.Ref();a.parent=self.Ref();self.Skip(1);
+            }
+            if(self.Byte()!=0){self.Bad("sequence attachments not supported");return;}
+            if(self.extra && kind!=0){
+                if(kind==2){let count=self.Limit(393210);self.Skip(2*count);}
+                a.w=self.Num();a.h=self.Num();
+            }
+        }else if(kind==4 || kind==1){
+            if(kind==4){self.Skip(2);}
+            let n=self.Limit(65535);let weighted=self.Byte()!=0;
+            self.Vertices(idx,weighted,n);
+            if(kind==4){self.Skip((n/3)*4);}
+            if(self.extra){self.Skip(4);}
+        }else if(kind==5){self.Skip(12);if(self.extra){self.Skip(4);}}
+        else{self.Bad("unsupported legacy attachment");}
+    }
+    fn Attachment(skin:int32,slot:int32){
+        if(self.version==41){self.OldAttachment(skin,slot);return;}
+        let m=self.m;let key=self.Ref();let flags=self.Byte();
+        let kind=flags%8;var name=key;if(Flag(flags,8)){name=self.Ref();}
+        m.Put(skin,slot,key,kind);if(m.error!=""){return;}
+        let idx=m.pieces.Len()-1;let p=m.pieces.Get(idx);p.path=name;
+        if(kind==0 || kind==2 || kind==3){
+            if(Flag(flags,16)){p.path=self.Ref();}
+            if(Flag(flags,32)){p.color=self.Word();}
+            if(Flag(flags,64)){self.Bad("sequence attachments not supported");return;}
+        }
+        if(kind==0){
+            p.rotation=self.Maybe(flags,128);p.x=self.Num();p.y=self.Num();
+            p.sx=self.Num();p.sy=self.Num();p.w=self.Num();p.h=self.Num();
+        }else if(kind==2){
+            let hull=self.Limit(65535);
+            self.Vertices(idx,Flag(flags,128),-1);
+            if(hull>p.count || p.count<3){self.Bad("invalid mesh hull");return;}
+            for j in 0..p.count{let u=self.Num();let v=self.Num();p.Tex(u,v);}
+            let size=(2*p.count-hull-2)*3;
+            for j in 0..size{p.Index(self.Limit(p.count-1));if(m.error!=""){return;}}
+            if(self.version==43){let n=self.Limit(4096);for j in 0..n{self.Var();}}
+            if(self.extra){
+                let edges=self.Limit(393210);for j in 0..edges{self.Var();}
+                p.w=self.Num();p.h=self.Num();
+            }
+        }else if(kind==3){
+            if(self.version==43){p.parentSlot=self.Limit(4095);}
+            p.skin=self.Limit(511);p.parent=self.Ref();
+            if(self.extra){p.w=self.Num();p.h=self.Num();}
+        }else if(kind==4 || kind==1){
+            var weighted=Flag(flags,16);if(kind==4){weighted=Flag(flags,64);}
+            self.Vertices(idx,weighted,-1);
+            if(kind==4){self.Skip((p.count/3)*4);}
+            if(self.extra){self.Skip(4);}
+        }else if(kind==5){self.Skip(12);if(self.extra){self.Skip(4);}}
+        else{self.Bad("unsupported attachment kind "+ToString(kind));}
+    }
+    fn Skin(first:bool){
+        let m=self.m;var name="default";
+        if(!first){
+            var lists:int32=5;
+            if(self.version==41){name=self.Ref();lists=4;}
+            else{name=self.Str();if(self.extra){self.Skip(4);}if(self.version==43){lists=2;}}
+            for k in 0..lists{let n=self.Limit(4096);for j in 0..n{self.Var();}}
+        }
+        let groups=self.Limit(4096);if(first && groups==0){return;}
+        let skin=m.skins.Len();m.AddSkin(name);
+        for i in 0..groups{
+            let id=self.Limit(m.slots.Len()-1);let n=self.Limit(32768);
+            for j in 0..n{if(m.error!=""){return;}self.Attachment(skin,id);}
+        }
+    }
+    fn Curve(index:int32,channels:int32){
+        let ch=self.m.clips.Get(self.m.clips.Len()-1).channels.Get(index);
+        let k=ch.keys.Get(ch.keys.Len()-1);
+        let mode=self.Byte();if(mode==1){k.step=true;}
+        else if(mode==2){for i in 0..(channels*4){k.curve.Push(self.Num());}}
+        else if(mode!=0){self.Bad("invalid curve");}
+    }
+    fn Channels(slots:bool){
+        let m=self.m;let clip=m.clips.Get(m.clips.Len()-1);
+        let groups=self.Limit(4096);
+        for j in 0..groups{
+            let target=self.Limit(4095);let n=self.Limit(128);
+            for i in 0..n{
+                if(m.error!=""){return;}
+                let op=self.Byte();let frames=self.Limit(65536);
+                if(frames<1){self.Bad("empty timeline");return;}
+                var kind=op;var size:int32=1;
+                if(slots){
+                    if(op==0){kind=10;}
+                    else if(op==1){size=4;kind=11;m.Warn("animated RGB tint");}
+                    else if(op==5){kind=11;}
+                    else{self.Bad("unsupported slot channel "+ToString(op));return;}
+                }else{
+                    if(op==1 || op==4 || op==7){size=2;}
+                    if(op>9){self.Bad("unsupported bone channel");return;}
+                }
+                let ch=new data.Channel{target:target,kind:kind,keys:List.New()};clip.channels.Push(ch);
+                if(kind!=10){self.Var();}
+                for k in 0..frames{
+                    if(m.error!=""){return;}
+                    let time=self.Num();let key=data.NewKey(time,0.0,0.0);
+                    if(kind==10){key.name=self.Ref();}
+                    else{
+                        if(kind==11){self.Skip(size-1);key.x=(self.Byte() as float64)/255.0;}
+                        else{key.x=self.Num();if(size==2){key.y=self.Num();}}
+                        if(k>0){self.Curve(clip.channels.Len()-1,size);}
+                    }
+                    ch.keys.Push(key);
+                }
+            }
+        }
+    }
+    fn Auxiliary(){
+        let m=self.m;
+        let ik=self.Limit(2048);
+        if(ik>0){self.Bad("animated IK not supported");return;}
+        let transforms=self.Limit(2048);
+        if(transforms>0){m.Warn("timeline transform");}
+        for i in 0..transforms{
+            self.Var();let n=self.Limit(65536);self.Var();
+            for j in 0..n{
+                self.Skip(28);
+                if(j>0 && self.Byte()==2){self.Skip(96);}
+                if(m.error!=""){return;}
+            }
+        }
+        if(self.Var()!=0 || (self.version>=42 && self.Var()!=0) || (self.version==43 && self.Var()!=0)){self.Bad("animated paths, sliders or physics not supported");return;}
+        if(m.error!=""){return;}
+        let clip=m.clips.Get(m.clips.Len()-1);
+        let deforms=self.Limit(512);
+        for a in 0..deforms{
+            let skin=self.Limit(m.skins.Len()-1);let slots=self.Limit(4096);
+            for b in 0..slots{
+                let slot=self.Limit(m.slots.Len()-1);let count=self.Limit(32768);
+                for c in 0..count{
+                    let label=self.Ref();let op=self.Byte();let n=self.Limit(65536);
+                    if(op!=0){self.Bad("sequences not supported");return;}
+                    let ch=new data.Channel{target:m.Resolve(skin,slot,label),kind:12,keys:List.New()};
+                    clip.channels.Push(ch);
+                    self.Var();var t=self.Num();
+                    for j in 0..n{
+                        let key=data.NewKey(t,0.0,0.0);ch.keys.Push(key);
+                        let length=self.Limit(524288);
+                        if(length>0){
+                            key.offset=self.Limit(524288);
+                            for q in 0..length{key.delta.Push(self.Num());if(m.error!=""){return;}}
+                        }
+                        if(j+1<n){t=self.Num();self.Curve(clip.channels.Len()-1,1);}
+                        if(m.error!=""){return;}
+                    }
+                }
+            }
+        }
+        let orders=self.Limit(65536);
+        if(orders>0 && m.slots.Len()*orders>1048576){self.Bad("draw order budget");return;}
+        let order=new data.Channel{target:0,kind:13,keys:List.New()};
+        for i in 0..orders{
+            let key=data.NewKey(self.Num(),0.0,0.0);
+            let ids:List<int32> = List.New();let offsets:List<int32> = List.New();
+            let n=self.Limit(4096);
+            for j in 0..n{
+                ids.Push(self.Limit(m.slots.Len()-1));var move=self.Var();
+                if(move>=2147483648){move-=4294967296;}
+                offsets.Push(move as int32);
+            }
+            if(!key.Shift(m.slots.Len(),ids,offsets)){self.Bad("invalid draw order");return;}
+            order.keys.Push(key);
+            if(m.error!=""){return;}
+        }
+        if(orders>0){clip.channels.Push(order);}
+        if(self.version==43 && self.Var()!=0){self.Bad("animated folder order not supported");return;}
+        let events=self.Limit(65536);if(events>0){m.Warn("timeline events");}
+        for i in 0..events{
+            self.Num();let idx=self.Limit(self.audio.Len()-1);
+            if(m.error!=""){return;}
+            self.Var();self.Num();if(self.version!=41 || self.Byte()!=0){self.Str();}if(self.audio.Get(idx)){self.Skip(8);}
+        }
+    }
+    fn Load(){
+        self.Header();if(self.m.error!=""){return;}
+        self.Rules();if(self.m.error!=""){return;}
+        self.Skin(true);
+        let n=self.Limit(512);for i in 0..n{if(self.m.error!=""){return;}self.Skin(false);}
+        let events=self.Limit(8192);
+        for i in 0..events{
+            if(self.version==41){self.Ref();}else{self.Str();}
+            self.Var();self.Num();self.Str();let hasSound=self.Str()!="";
+            self.audio.Push(hasSound);if(hasSound){self.Skip(8);}
+        }
+        let count=self.Limit(1024);
+        for i in 0..count{
+            if(self.m.error!=""){return;}
+            let name=self.Str();self.Var();
+            self.m.clips.Push(new data.Clip{name:name,duration:0.0,channels:List.New()});
+            self.Channels(true);self.Channels(false);self.Auxiliary();
+            if(self.version==43 && self.extra){self.Skip(4);}
+        }
+        if(self.pos!=self.raw.Len()){self.Bad("trailing data");}
+    }
+}
+pub fn Parse(raw:bytes)->data.Model{
+    let m=data.Empty();if(raw.Len()>16777216){m.Fail("binary too large");return m;}
+    let r=new Reader{m:m,raw:raw,pos:0,extra:false,strings:List.New(),audio:List.New(),version:0};
+    r.Load();return m;
+}

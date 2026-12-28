@@ -1,0 +1,108 @@
+// Isolated Apple JavaScriptCore context. Only the immutable API bridge and
+// pinned official module are evaluated. Skeletons and commands are values.
+import os;
+import binary;
+@Version("1")
+
+pub fn Version(source:string)->string{
+    let hash=Crypto.Sha256(source).ToLower();
+    if(hash=="de368db22e4f41f404d2e6fc096faff95f45f989e3cf2037dd88b127d35900f1"){return "4.1.56";}
+    if(hash=="d7a4c8901844aa6a0f41a245037fbb373ce70876bd071f2a129583b80671806c"){return "4.2.121";}
+    if(hash=="2d0a56f9b2ef923c933297bd1b7dae03e90e49e79df931d85f250f76c317e82a"){return "4.3.17";}
+    return "";
+}
+fn Api(method:string)->ptr{
+    return Ptr.Resolve("/System/Library/Frameworks/JavaScriptCore.framework/JavaScriptCore",method);
+}
+fn Str(s:string)->ptr{
+    let text=Ptr.ToCstr(s);let value=Ptr.CallPtr(Api("JSStringCreateWithUTF8CString"),text);
+    Ptr.Free(text);return value;
+}
+fn Drop(s:ptr){Ptr.CallVoid(Api("JSStringRelease"),s);}
+pub class Context{
+    vm:ptr;callback:ptr;args:ptr;exception:ptr;invoke:ptr;array:ptr;
+    version:string;error:string;size:int32;
+    pub fn Close(){
+        if(Ptr.IsNull(self.vm)){return;}
+        if(!Ptr.IsNull(self.callback)){Ptr.CallVoid(Api("JSValueUnprotect"),self.vm,self.callback);}
+        Ptr.CallVoid(Api("JSGlobalContextRelease"),self.vm);
+        Ptr.Free(self.args);Ptr.Free(self.exception);
+        self.vm=Ptr.Null();self.callback=Ptr.Null();
+    }
+    fn Value(text:string)->ptr{
+        let str=Str(text);let result=Ptr.CallPtr(Api("JSValueMakeString"),self.vm,str);Drop(str);return result;
+    }
+    fn Text(value:ptr)->string{
+        if(Ptr.IsNull(value)){return "";}
+        let str=Ptr.CallPtr(Api("JSValueToStringCopy"),self.vm,value,0);
+        if(Ptr.IsNull(str)){return "";}
+        let n=Ptr.CallI64(Api("JSStringGetMaximumUTF8CStringSize"),str);
+        if(n<=0 || n>67108864){Drop(str);self.error="Spine response too large";return "";}
+        let buf=Ptr.Alloc(n);
+        let used=Ptr.CallI64(Api("JSStringGetUTF8CString"),str,buf,n);
+        if(used<1 || used>n){Ptr.Free(buf);Drop(str);self.error="invalid UTF-8 response";return "";}
+        let data=Bytes.New((used-1) as int32);
+        for i in 0..data.Len(){data[i]=Ptr.LoadU8(Ptr.Add(buf,i)) as int32;}
+        Ptr.Free(buf);Drop(str);return data.AsString();
+    }
+    fn Check(value:ptr)->bool{
+        let err=Ptr.LoadPtr(self.exception);
+        if(!Ptr.IsNull(err)){self.error="Spine Runtime: "+self.Text(err);return false;}
+        if(Ptr.IsNull(value)){self.error="Spine Runtime returned no result";return false;}
+        return true;
+    }
+    fn Invoke(command:string,n:int32)->ptr{
+        if(Ptr.IsNull(self.vm) || Ptr.IsNull(self.callback)){self.error="closed Spine context";return Ptr.Null();}
+        self.error="";
+        let op=self.Value(command);
+        Ptr.StorePtr(self.args,op);Ptr.StorePtr(self.exception,Ptr.Null());
+        let result=Ptr.CallPtr(self.invoke,self.vm,self.callback,0,n,self.args,self.exception);
+        if(!self.Check(result)){return Ptr.Null();}
+        return result;
+    }
+    fn Request(command:string)->string{return self.Text(self.Invoke(command,1));}
+    // The caller consumes this borrowed buffer before the next JS call.
+    fn Frame(command:string)->ptr{
+        let result=self.Invoke(command,1);if(Ptr.IsNull(result)){return Ptr.Null();}
+        let size=Ptr.CallI64(Api("JSObjectGetTypedArrayLength"),self.vm,result,self.exception);
+        if(size<2 || size>16777216){self.error="invalid Spine frame";return Ptr.Null();}
+        self.size=size as int32;
+        return Ptr.CallPtr(self.array,self.vm,result,self.exception);
+    }
+    fn Start(source:string,adapter:string,raw:bytes,kind:string,sheet:string)->string{
+        self.version=Version(source);
+        if(self.version==""){self.error="unrecognized Spine Runtime digest";return "";}
+        if(os.platform()!="macos"){self.error="official Spine backend requires macOS";return "";}
+        self.vm=Ptr.CallPtr(Api("JSGlobalContextCreate"),0);
+        if(Ptr.IsNull(self.vm)){self.error="JavaScriptCore unavailable";return "";}
+        self.invoke=Api("JSObjectCallAsFunction");self.array=Api("JSObjectGetTypedArrayBytesPtr");
+        self.args=Ptr.Alloc(24);self.exception=Ptr.Alloc(8);Ptr.StorePtr(self.exception,Ptr.Null());
+        let script=Str(source+"\n;"+adapter);
+        let f=Ptr.CallPtr(Api("JSEvaluateScript"),self.vm,script,0,0,1,self.exception);
+        Drop(script);
+        if(!self.Check(f)){return "";}
+        self.callback=f;Ptr.CallVoid(Api("JSValueProtect"),self.vm,f);
+        if(raw.Len()<4){self.error="truncated Spine input";return "";}
+        var input=Ptr.Null();
+        if(kind=="json"){input=self.Value(raw.AsString());}
+        else{input=Ptr.CallPtr(Api("JSObjectMakeTypedArray"),self.vm,3,raw.Len(),self.exception);}
+        if(!self.Check(input)){return "";}
+        Ptr.CallVoid(Api("JSValueProtect"),self.vm,input);
+        if(kind=="skel"){
+            let p=Ptr.CallPtr(self.array,self.vm,input,self.exception);
+            if(!self.Check(p)){Ptr.CallVoid(Api("JSValueUnprotect"),self.vm,input);return "";}
+            var i:int32=0;
+            while(i+4<=raw.Len()){Ptr.StoreI32(Ptr.Add(p,i),binary.read_le(raw,i,4));i+=4;}
+            if(i<raw.Len()){i=raw.Len()-4;Ptr.StoreI32(Ptr.Add(p,i),binary.read_le(raw,i,4));}
+        }
+        let atlas=self.Value(sheet);Ptr.CallVoid(Api("JSValueProtect"),self.vm,atlas);
+        Ptr.StorePtr(Ptr.Add(self.args,8),input);Ptr.StorePtr(Ptr.Add(self.args,16),atlas);
+        let info=self.Text(self.Invoke(kind+self.version,3));
+        Ptr.CallVoid(Api("JSValueUnprotect"),self.vm,atlas);Ptr.CallVoid(Api("JSValueUnprotect"),self.vm,input);
+        return info;
+    }
+}
+pub fn Empty()->Context{
+    return new Context{vm:Ptr.Null(),callback:Ptr.Null(),args:Ptr.Null(),exception:Ptr.Null(),invoke:Ptr.Null(),array:Ptr.Null(),
+        version:"",error:"",size:0};
+}

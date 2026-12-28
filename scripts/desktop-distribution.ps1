@@ -234,6 +234,20 @@ function Get-BeDesktopPlan {
         foreach ($font in $fonts) { $files+="fonts/$font" }
     }
     if ($Profile -eq 'Full') {
+        foreach($file in 'tools/spine.ps1','src/tools/SpineInspect.wang','src/lib/spine/Atlas.wang',
+            'tools/spine-runtime.ps1','src/lib/spine/MacCore.wang','src/lib/spine/CoreAdapter.wang','src/lib/spine/Official.wang','docs/Spine.md',
+            'src/lib/spine/LICENSE-Spine-Runtimes.txt',
+            'src/lib/spine/Data.wang','src/lib/spine/Export.wang','src/lib/spine/Pose.wang',
+            'src/lib/spine/Runtime.wang','src/lib/spine/Skel.wang'){
+            if($file -notin $inputs){$inputs+=$file}
+        }
+        if($Target -ceq 'macos-arm64'){
+            foreach($file in 'editor/src/SpineHost.wang','src/graphics/SpineGL.wang','editor/src/PresenterArena.wang',
+                'src/game/SpinePresenter.wang','src/graphics/ArcadeGL.wang','src/game/Arcade2D.wang','src/lib/Spine43.wang',
+                'editor/src/Pointer.wang','tools/presenter.ps1','packages/BlackEngine-LipSync/src/LipSync.wang'){
+                if($file -notin $inputs){$inputs+=$file}
+            }
+        }
         foreach($file in 'tools/platform-setup.ps1','tools/player-build.ps1','tools/player-host.ps1','tools/platform-runtime.ps1','platforms/runtime.lock.json',
             'tools/live2d/scene.ps1','tools/live2d/Scene.wang.in','tools/live2d/SceneVk.inc','tools/live2d/FrameBlend.inc','tools/live2d/Scene.metal',
             'tools/android/shaders/live2d.vert','tools/android/shaders/live2d.frag','src/core/Component.wang','src/core/GameObject.wang'){
