@@ -1,27 +1,27 @@
 # Spine 模型导入与游戏控制
 
-## Mac 官方运行库与复杂约束
+## 纯 Wang 运行库与复杂约束
 
-`--runtime official` 使用 macOS 系统 JavaScriptCore 执行原版 `@esotericsoftware/spine-core`，由 Wang 负责游戏接口、画面合批和原生 GPU 绘制。每个角色有独立的骨架、动画状态、物理历史和事件队列。示例用 [官方 Snowglobe](https://esotericsoftware.com/spine-examples) 的 shake 动作，骨架和图集需要配套。
+从 0.4.12 起，骨架解析、动画、约束、物理与网格裁剪都在 Wang 中执行。导入和播放无需安装 Spine、Node 或官方 Runtime，也不会加载 JavaScriptCore。每个 Player 独立保存动画轨道、弹簧、表情、口型和几何缓冲。以下命令以 [Snowglobe](https://esotericsoftware.com/spine-examples) 的 shake 动作为例。
 
 ```powershell
 $project = '../MyGame'
-pwsh -NoProfile -File ./tools/be.ps1 spine import $project ../Art/snowglobe-pro.skel --name Globe --runtime official --animation shake
+pwsh -NoProfile -File ./tools/be.ps1 spine import $project ../Art/snowglobe-pro.skel --name Globe --animation shake
 pwsh -NoProfile -File ./tools/be.ps1 spine inspect $project --details
 pwsh -NoProfile -File ./tools/be.ps1 spine render $project ./shake.png --sample 850 --physics on
 pwsh -NoProfile -File ./tools/be.ps1 spine render $project ./still.png --sample 850 --physics off
 pwsh -NoProfile -File ./tools/be.ps1 spine preview $project
 ```
 
-首次启用从 npm 官方包下载该版本，分别校验压缩包、脚本与许可证的 SHA-256，无需安装 npm、Node 或 Spine 编辑器。导入后的工程可离线使用。不要移除模型目录中的 `spine-core.min.js` 和两份许可文件。引擎发行包不包含官方运行库和样本。使用和分发前请阅读 [Spine Runtimes 许可](https://esotericsoftware.com/spine-runtimes-license) 和 [Spine Editor 许可](https://esotericsoftware.com/spine-editor-license)。未指定运行库时仍用纯 Wang 的 `portable` 模式。已选官方模式时，依赖缺失、被改动或版本不符会报错。给同一个模型选择不同后端时请指定不同的导入名称。
+默认引擎即为 Wang。也可显式指定 `--runtime wang`。旧命令里的 `--runtime official` 需要移除。场景里的旧 runtime 值和模型目录中的脚本会被忽略。用发行包 tools/be.ps1 的 `spine select PROJECT NAME` 可升级未修改的 0.4.11 游戏库，旧库备份在工程的 build 目录。手动修改过的库需自行合并。模型目录中的原始文件保持不变，主播导出只收集骨架、图集与引用的 PNG。
 
-| 导出版本 | 锁定的 spine-core | 本机验证 |
+| 导出版本 | 仅用于测试的 spine-core | 本机验证 |
 |---|---|---|
 | 4.1.x | 4.1.56 | Mix-and-match，换装、表情和音量，4.1 不含物理约束 |
 | 4.2.x | 4.2.121 | Snowglobe 的 47 条物理约束和五页图集，Tank 的路径、IK 和变换 |
 | 4.3.x | 4.3.17 | 4.3.75-beta 的 Stretchyman、Celestial Circus、Spineboy，含 IK 目标、物理和动画事件 |
 
-官方模式直接调用 AnimationState、Skeleton 和 SkeletonClipping。按官方更新顺序求值骨骼、IK、变换、路径与物理约束，处理关键帧、混合、变形、序列帧、裁剪、绘制顺序与双色着色。每次固定步调用运行库，`Update(0)` 只重新求姿态。`Seek` 跳转轨道时间并重置物理，不能凭时间恢复之前的外力历史。要重现物理，请重建实例并回放相同输入。启用物理的 `--sample` 从初态按 60 Hz 模拟到最近的整步，最大 10 分钟。
+按导出顺序处理变换继承、单双骨 IK、变换映射、路径跟随、滑块与物理。弹簧使用各自的采样频率，按输入 tick 积累时间，支持平移、旋转、剪切和缩放。子骨先求解时保留它相对父骨的结果。`Update(0)` 只重新求姿态。`Seek` 跳转轨道时间并重置物理，不能凭时间恢复之前的外力历史。要重现物理，请重建实例并回放相同输入。启用物理的 `--sample` 从初态按 60 Hz 模拟到最近的整步，最大 10 分钟。
 
 ```wang
 import "be/spine/Runtime.wang" as spine;
@@ -38,13 +38,15 @@ pub fn Shake()->spine.Player{
 }
 ```
 
-- `Track(index,name,loop,weight)` 在 0 至 63 号轨道播放，空名称清除该轨。主动作使用轨道 0，表情使用 1。可对同一实例用 `Mix` 设置过渡、`Queue` 排队。每帧通过 `Events()` 取走事件，最多保留最近 1024 条。声音由游戏自己播放。
+- `Track(index,name,loop,weight)` 在 0 至 63 号轨道播放，空名称清除该轨。主动作使用轨道 0，表情使用 1。可对同一实例用 `Mix` 设置过渡、`Queue` 排队。每帧通过 `Events()` 取走事件，每次读取前最多保留 1024 条。声音由游戏自己播放。
 - `Target(bone,x,y)` 在动画之后、约束之前设置局部坐标。用 `ReleaseTarget(bone)` 交回动画控制。Stretchyman 可用 `front-arm-ik-target`。
 - `inspect` 的 `constraints` 和游戏的 `p.constraints` 列出每条约束的类型、名称和可调参数。按列表下标调用 `Constraint(index,"wind",0.8)` 或 `ReleaseConstraint(index,"wind")`。支持约束实际具有的混合权重、路径位置、间隔、阻尼、风力、重力等。下标从零开始，和求值顺序 order 分开。
-- `ResetPhysics()` 重置惯性。角色销毁时调用 `Close()` 释放上下文。示例见 [工程测试](../tools/test-spine-official.wang.in)。
+- `ResetPhysics()` 重置惯性。角色销毁时调用 `Close()` 释放绘制缓冲。示例见 [工程测试](../tools/test-spine-official.wang.in)。
 - [官方版本规则](https://esotericsoftware.com/spine-versioning) 要求运行库主、次版本与导出匹配。验证范围限表内版本和 BE 支持的 PNG 图集。未验证其他 beta 导出、非 Mac 宿主或所有 API 组合。BE 不提供编辑器创作能力。
 
-在 Apple Silicon 上运行 `pwsh -NoProfile -File ./tools/test-spine-official.ps1 -FetchSample`，用固定摘要的示例对比独立运行官方 API 的结果，同时检查逐帧回放、物理开关、图像读回和依赖篡改检测。加 `-Headless` 可跳过原生窗口。用 `-SampleRoot PATH` 替代下载时，目录布局为 `PATH/4.2/snowglobe/snowglobe-pro.skel` 等。
+在 Apple Silicon 源码目录运行 `pwsh -NoProfile -File ./tools/test-spine-official.ps1 -FetchSample`。测试会下载并验证固定版本的样本和参考包。只有 tests/spine 中的独立对照程序使用 JavaScriptCore。游戏工程的编译和运行不含参考库。传入 `-Headless` 可跳过 GPU 读回。
+
+对照覆盖 30 组模型与导出版本的 JSON 和 SKEL，含循环和跨 180 度的动作过渡。334 次播放共 40,955 帧。按帧检查 11,845,788 个有效世界矩阵分量，位置误差上限为 0.005 个骨架单位，线性矩阵分量为 0.0001。另对 6 个 4.3 样本分别以两种格式检查 120 帧，验证裁剪后索引对应的 2,289,126 个顶点，坐标和 UV 容差为 0.001，同时检查页面、混合模式与三角形数量。此项未验证所有模型的逐像素一致性。
 
 ## 在 BE 工程中使用
 
@@ -116,7 +118,7 @@ arena 是 Mac 2D 示例，需要项目中的 `assets/sprites.png`。纯 Spine �
 
 - JSON 解析器支持 Spine 4.x 数组皮肤布局，SKEL 直接读取 4.1、4.2 和 4.3 的对应二进制布局。已对照 4.1.17、4.2.22 和 4.3.75-beta 的导出。其他版本和功能组合需要逐项确认。
 - 支持 region、mesh、linked mesh、骨骼权重、稀疏变形、绘制顺序、插槽附件和透明度、线性、阶梯与贝塞尔插值。图集支持多页 PNG、裁边、0/90/180/270 度旋转和预乘透明度。当前 PNG 解码器要求非交错 RGB 或 RGBA，每页至多 4096 × 4096。
-- 约束仅近似处理常见 IK、路径和变换。部分动画约束、事件、动态 RGB 和物理没有完整求值。序列、裁剪附件等不支持的布局会明确报错。通过 inspect 的 `warnings` 查看降级项。纯 Wang 模式没有绑定官方 Spine Runtime，未作全版本兼容认证。
+- 支持多轨混合、附件序列、文件夹内绘制顺序、双色着色、凸多边形反向遮罩和普通凹多边形裁剪。超出上限或无法识别的布局会返回错误。用 inspect 查看 warnings。反向凹遮罩、未测版本和所有混合组合不在验证范围内。
 - [JSON 格式](https://esotericsoftware.com/spine-json-format)、[二进制格式](https://esotericsoftware.com/spine-binary-format) 与 [图集格式](https://esotericsoftware.com/spine-atlas-format) 可用于核对导出选项。真实素材验收使用 [固定版本的官方示例](https://github.com/EsotericSoftware/spine-runtimes/tree/0cc0803ea7003a51a1939b87262c8bedb4986494/examples/mix-and-match/export)，素材只在测试时使用。
 - `pwsh -NoProfile -File ./tools/test-spine-import.ps1 -FetchSample` 会检验输入摘要、工程代码、两种骨架采样、五种可区分的姿态和本地文件保护。已有同版本素材时改用 `-SampleRoot PATH` 指向该模型的 export 目录。
 

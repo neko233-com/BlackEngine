@@ -2095,4 +2095,4 @@ pub fn LastError(s: Store) -> string
 - `tools/be.ps1 spine import|select|inspect|render|preview|arena PROJECT` 使用 `be.spine-scene/1` 的当前选择与 `be.spine-inspect/1` 的检查报告。图集页只允许相对路径，附属文件严格按图集选择。
 - 游戏通过 `src/be/spine/Runtime.wang` 的 `LoadSelected()` 或 `Load(path,atlas)` 创建独立实例。Play、Wear、Skin、Slot、Expression、Mouth、Voice、PCM16 设置状态，Update(ticks) 以 60 Hz 固定步采样并复用 surfaces。
 - Mac 主播保留一个左下角位置。`spine arena` 只需要 Spine 数据，`live2d arena` 支持两套数据切换。没有导入 Spine 时保留原来的内置骨骼角色。
-- Spine 的官方模式由导入选项 `--runtime official` 选择。inspect 返回 runtime、runtimeVersion、constraints 和 physics。Mac 角色通过 Track、Mix、Queue、Events、Target、ReleaseTarget、Physics、ResetPhysics、PhysicsTranslate、PhysicsRotate、Constraint、ReleaseConstraint 控制，Close 释放上下文。
+- Spine 导入默认使用纯 Wang，保留 `--runtime portable` 别名。官方库仅供独立对照测试使用。inspect 返回 runtime、runtimeVersion、constraints 和 physics。Mac 角色通过 Track、Mix、Queue、Events、Target、ReleaseTarget、Physics、ResetPhysics、PhysicsTranslate、PhysicsRotate、Constraint、ReleaseConstraint 控制，Close 释放上下文。

@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.4.12
+
+- Run Spine JSON and SKEL characters directly in Wang. Importing assets, playing the game and exporting a Mac presenter require neither an official runtime download nor JavaScriptCore. The optional Mac comparison tests use pinned reference libraries outside the game.
+- Solve IK, transform, path, slider and physics constraints in authored order. Sample springs at their authored rate with a fixed 60 Hz game clock. Mix and queue animation tracks, drive targets, process events and render clipped meshes and sequences.
+- Compare 334 playback cases over 40,955 frames and check 2,289,126 indexed draw vertices against the independent Mac reference. [Reproduction, compatibility and limits](https://github.com/neko233-com/BlackEngine/blob/v0.4.12/docs/Spine.md)
+- Select an existing model again to migrate unmodified 0.4.11 Wang modules. The PowerShell importer saves the old generated library under the project's build directory. Changed project code stays untouched.
+
 ## 0.4.11
 
 - Import Spine JSON, SKEL or ATLAS with the matching PNG pages. Load characters from Wang game code, switch animations, layer costumes, change expressions and drive lips from PCM16 audio or an explicit value.

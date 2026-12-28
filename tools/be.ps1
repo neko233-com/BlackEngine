@@ -4,7 +4,7 @@
 #   be modules verify PLAYER_OR_DIR | check-update PLAYER_OR_DIR CANDIDATE_DIRECTORY
 #   be package list | plan PROJECT ALIAS ... | verify PROJECT
 #   be package status|enable|disable PROJECT live2d [--model assets/NAME.model3.json]
-#   be spine import PROJECT FILE [--runtime official|portable] [--atlas PATH] [--name ID] | select PROJECT ID | inspect PROJECT | render PROJECT PNG | preview PROJECT | arena PROJECT
+#   be spine import PROJECT FILE [--runtime wang] [--atlas PATH] [--name ID] | select PROJECT ID | inspect PROJECT | render PROJECT PNG | preview PROJECT | arena PROJECT
 #   be live2d render PROJECT NEW.png | preview PROJECT | export PROJECT NEW_DIR | runtime PROJECT
 #   be pm build|test|open PROJECT    standalone production planner
 #   be target List|Plan|ExportConfig|Build|Install|Add|Remove -Project ABS_PATH [-Target ID] [-Trusted]
