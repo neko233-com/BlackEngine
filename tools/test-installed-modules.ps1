@@ -22,22 +22,17 @@ function Get-EngineSnapshot {
 }
 
 function Invoke-InstalledBuild([string]$Output,[bool]$ExpectHit) {
-    # Use the actual cache probe, not elapsed time or identical output alone.
-    $VerbosePreference='Continue'
-    $rows=@(& $be modules build $project $Output high web 4>&1)
-    $events=@($rows | Where-Object {
-        $_ -is [Management.Automation.VerboseRecord] -and $_.Message.StartsWith('WBC cache hit=')
-    })
-    if ($events.Count -ne 1 -or $events[0].Message -cnotmatch "^WBC cache hit=$ExpectHit key=[a-f0-9]{64}$") {
+    $receipt=& $be modules build $project $Output high web | ConvertFrom-Json
+    if($LASTEXITCODE -or !$receipt.ok -or $receipt.cacheHit -ne $ExpectHit -or
+       $receipt.key -cnotmatch '^[0-9a-f]{64}$' -or $receipt.output.Replace("\","/") -cne $Output.Replace("\","/")){
         throw "Expected WBC cache hit=$ExpectHit"
     }
-    $report=@($rows | Where-Object {$_ -is [string]})
-    if ($report.Count -ne 1 -or $report[0] -cne [IO.File]::ReadAllText("$Output/modules.json").Trim()) {
-        throw 'Build did not return its published module inventory'
-    }
-    return $report[0]
+    return [IO.File]::ReadAllText("$Output/modules.json").Trim()
 }
 
+. "$PSScriptRoot/../editor/tools/resolve-compiler.ps1"
+$compilerMirror=Split-Path (Resolve-EditorCompiler)
+$fixtureGit=(Get-Command git -CommandType Application | Select-Object -First 1).Source
 $before=Get-EngineSnapshot
 $previous=@{}
 foreach ($name in 'BLACKENGINE_BUNDLE','BLACKENGINE_PROJECT','BLACKENGINE_MIRROR','BLACKENGINE_RUNTIME_ROOT',
@@ -60,8 +55,11 @@ try {
     $env:XDG_CACHE_HOME=$private
     $env:BLACKENGINE_RUNTIME_ROOT="$private/Toolchains"
     $env:BLACKENGINE_OFFLINE='1'
+    . "$PSScriptRoot/tests/DemoFixture.ps1"
+    Copy-BeDemoFixture (Split-Path $PSScriptRoot) $Engine demo3d $fixtureGit
+    $be=Join-Path $Engine (Get-BeExecutableName be)
+    $null=& $be wang download --offline --mirror $compilerMirror
     $env:PATH=[IO.Directory]::CreateDirectory("$base/Empty path").FullName
-    $be="$Engine/tools/be.ps1"
     $project="$base/Demo3D 甲"
     $first="$base/Base"
     $second="$base/Candidate"
@@ -70,7 +68,8 @@ try {
         if (Get-Command wang,git,cc,node -CommandType Application -ErrorAction SilentlyContinue) {
             throw 'Unexpected tool on consumer PATH'
         }
-        $null=& "$Engine/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $project
+        $null=& $be template init demo3d $project
+        if($LASTEXITCODE){throw "Native template init failed"}
         $identity=Get-Content -LiteralPath "$project/player.settings.json" -Raw | ConvertFrom-Json
         $init=& $be modules init $project | ConvertFrom-Json
         if (!$init.ok -or !$init.managed -or ![IO.File]::Exists("$project/game.modules.json")) {
@@ -108,13 +107,10 @@ try {
         }
         # Break only the disposable candidate. A tool startup error must not count as a refusal.
         [IO.File]::WriteAllText("$second/modules.json",'{}')
-        $rejected=$false
-        try { $null=& $be modules check-update $first $second 2>$null }
-        catch {
-            if ($_.Exception.Message -cne 'Module preflight rejected: candidate: inventory identity or platform mismatch') {throw}
-            $rejected=$true
+        $rejected=& $be modules check-update $first $second |ConvertFrom-Json
+        if(!$LASTEXITCODE -or $rejected.ok -or $rejected.error -cne 'candidate: inventory identity or platform mismatch'){
+            throw "Unexpected result for missing module identity: $($rejected.error)"
         }
-        if (!$rejected) {throw 'Accepted a candidate with no module identity'}
     } finally { Pop-Location }
     if (Compare-Object -ReferenceObject $before -DifferenceObject @(Get-EngineSnapshot) -CaseSensitive) {
         throw 'The installed engine changed during the consumer test'

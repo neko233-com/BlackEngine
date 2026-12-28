@@ -1,5 +1,5 @@
 #requires -Version 7.5
-param([switch]$HoldSoak)
+param([switch]$HoldSoak,[string]$Engine)
 $ErrorActionPreference='Stop'
 $tcp=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
 $tcp.Start()
@@ -74,14 +74,26 @@ function Test-HoldLifetime {
     Join-Test (Connect-Peer) invalid p2 state
     "PASS hold lifetime $([int]$watch.Elapsed.TotalSeconds)s: valid pairs retained, rejected and waiting seats expired"
 }
-$server=Start-ThreadJob -FilePath "$PSScriptRoot/serve-sync.ps1" -ArgumentList $port
+if ($Engine) {
+    $start=[Diagnostics.ProcessStartInfo]::new((Join-Path (Get-Item $Engine).FullName $(if($IsWindows){'be.exe'}else{'be'})))
+    $start.RedirectStandardOutput=$true
+    $start.UseShellExecute=$false
+    $start.ArgumentList.Add('sync-server')
+    $start.ArgumentList.Add([string]$port)
+    $server=[Diagnostics.Process]::Start($start)
+} else {$server=Start-ThreadJob -FilePath "$PSScriptRoot/serve-sync.ps1" -ArgumentList $port}
 try {
+    if($Engine){
+        $line=$server.StandardOutput.ReadLineAsync()
+        if(!$line.Wait(10000) -or $line.Result -cne "READY $url"){throw 'Native server failed to start'}
+    }else{
     $timer=[Diagnostics.Stopwatch]::StartNew()
     while ($timer.ElapsedMilliseconds -lt 10000 -and $server.State -notin 'Failed','Completed') {
         if ((Receive-Job $server) -eq "READY $url") { break }
         Start-Sleep -Milliseconds 30
     }
     if ($server.State -ne 'Running') { throw 'Server not running' }
+    }
     $a=Connect-Peer
     $b=Connect-Peer
     $c=Connect-Peer
@@ -178,8 +190,14 @@ try {
     Expect-Test $d '{"op":"reset","left":"p1"}'
 } finally {
     foreach ($p in $peers) { $p.Dispose() }
-    Stop-Job $server
-    try { Receive-Job $server } finally { Remove-Job $server -Force }
+    if($Engine){
+        if(!$server.HasExited){$server.Kill($true)}
+        $server.WaitForExit()
+        $server.Dispose()
+    }else{
+        Stop-Job $server
+        try { Receive-Job $server } finally { Remove-Job $server -Force }
+    }
 }
 # A completed stop must release the HTTP prefix (HTTP.sys may keep a global socket).
 $check=[Net.HttpListener]::new()

@@ -6,7 +6,6 @@ import android.media.AudioTrack;
 import android.os.Handler;
 import android.os.HandlerThread;
 import android.os.SystemClock;
-import android.util.Log;
 import java.util.ArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -40,7 +39,7 @@ final class PlayerAudio {
         handler.post(() -> {
             int count = playing.size();
             while (!playing.isEmpty()) playing.get(playing.size() - 1).finish();
-            if (probe) Log.i(TAG, "AudioTrack suspended released=" + count);
+            if (probe) GameLogger.i(TAG, "AudioTrack suspended released=" + count);
             thread.quit();
         });
     }
@@ -69,10 +68,10 @@ final class PlayerAudio {
             Voice voice = new Voice(track, bank.version, bank.ids[i], bank.frames[i]);
             playing.add(voice);
             accepted = true;
-            if (probe) Log.i(TAG, voice.tag + " gain=0");
+            if (probe) GameLogger.i(TAG, voice.tag + " gain=0");
             handler.postDelayed(voice, 16);
         } catch (RuntimeException error) {
-            Log.w(TAG, "AudioTrack device unavailable", error);
+            GameLogger.w(TAG, "AudioTrack device unavailable", error);
             PlayerLog.warn(PlayerLog.Event.AUDIO_UNAVAILABLE,0);
         } finally {
             if (!accepted) {
@@ -84,7 +83,7 @@ final class PlayerAudio {
 
     private static void release(AudioTrack track) {
         try { track.release(); }
-        catch (RuntimeException error) { Log.w(TAG, "AudioTrack release failed", error); }
+        catch (RuntimeException error) { GameLogger.w(TAG, "AudioTrack release failed", error); }
     }
 
     private final class Voice implements Runnable {
@@ -107,16 +106,16 @@ final class PlayerAudio {
                 int head = track.getPlaybackHeadPosition();
                 if (probe && !advancing && head > 0) {
                     advancing = true;
-                    Log.i(TAG, tag + " head=" + head);
+                    GameLogger.i(TAG, tag + " head=" + head);
                 }
                 if (head >= frames) {
-                    if (probe) Log.i(TAG, tag + " completed=" + head);
+                    if (probe) GameLogger.i(TAG, tag + " completed=" + head);
                 } else if (SystemClock.uptimeMillis() < deadline) {
                     handler.postDelayed(this, Math.min(100, Math.max(16, (frames - head) / 48)));
                     return;
-                } else Log.w(TAG, tag + " playback timed out");
+                } else GameLogger.w(TAG, tag + " playback timed out");
             } catch (RuntimeException error) {
-                Log.w(TAG, "AudioTrack playback failed", error);
+                GameLogger.w(TAG, "AudioTrack playback failed", error);
             }
             finish();
         }

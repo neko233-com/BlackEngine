@@ -85,6 +85,15 @@ function Get-PlayerLayoutText([byte[]]$Snapshot) {
 function Add-Source([string]$Name,[byte[]]$Bytes,[string]$Directory,[switch]$Dependency) {
     [void]$tree.Append($Name).Append(':').Append((Sha $Bytes)).Append([char]10)
     if ($DigestOnly) { return }
+    # The engine-owned logger has only ephemeral output state. Pin its entire
+    # contents in the layout so a replacement always requires a new session.
+    if (!$Dependency -and $Name -ceq 'Logger.wang') {
+        $canonical="$PSScriptRoot/../src/core/Logger.wang"
+        if ([IO.File]::Exists($canonical) -and (Sha $Bytes) -ceq (Sha ([IO.File]::ReadAllBytes($canonical)))) {
+            [void]$shape.Append('logger:').Append((Sha $Bytes)).Append([char]10)
+            return
+        }
+    }
     $text=$utf.GetString($bytes).TrimStart([char]0xfeff)
     if ($text.Contains('@') -and $text.Contains('Editor')) {
         $text=(Get-PlayerLayoutText $Bytes).TrimStart([char]0xfeff)

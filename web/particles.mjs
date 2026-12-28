@@ -148,3 +148,65 @@ export function createParticles(module,sprites) {
     hash:()=>Number(module._BEParticlesHash(handle)),
   };
 }
+
+// The Wang session owns the emitter and all simulation. This adapter only
+// projects the seven values per particle into the existing billboard ABI.
+export function wangBatch(canvas) {
+  let tick=0, hash=0, length=0;
+  const packed=new Float32Array(7*maximum);
+  const projected=new Float32Array(stride*maximum);
+  const order=new Uint32Array(maximum);
+  const byDepth=(a,b)=>projected[b+2]/projected[b+3]-projected[a+2]/projected[a+3] || a-b;
+  function read(line) {
+    if (!line) throw Error("missing Wang particle frame");
+    const parts=line.split(" ");
+    hash=Number(parts[1]); tick=Number(parts[2]);
+    length=parts.length-3;
+    if (!Number.isSafeInteger(hash) || !Number.isSafeInteger(tick) || tick<0 ||
+        length<0 || length%7 || length>packed.length) throw Error("invalid particle frame");
+    for (let i=0;i<length;++i) {
+      packed[i]=Number(parts[i+3]);
+      if (!Number.isFinite(packed[i]) || (i%7===0 && packed[i]!==Number(canvas))) throw Error("bad Wang billboard");
+    }
+  }
+  function attach(module) {
+    const mode=canvas ? 2 : 1;
+    Object.assign(module,{
+      _BEParticlesMode:()=>mode, _BEParticlesCreate:()=>1,
+      _BEParticlesDestroy(){length=0;},
+      _BEParticlesSpace:()=>mode,
+      _BEParticlesCandidate:(handle,settings)=>settings ? 0 : handle,
+      _BEParticlesAdvance:()=>1,
+      _BEParticlesTick:()=>tick, _BEParticlesHash:()=>hash,
+      _BEParticlesDraw(handle,view,width,height,yaw,dest) {
+        if (handle!==1 || width<=0 || height<=0) return -1;
+        const heap=module.HEAPF32, m=view/4, aspect=height/width;
+        const fy=Math.hypot(heap[m+1],heap[m+5],heap[m+9]);
+        const c=Math.cos(yaw), s=Math.sin(yaw);
+        let n=0;
+        for (let i=0;i<length;i+=7) {
+          const k=n*stride;
+          if (canvas) {
+            projected[k]=2*packed[i+1]/width; projected[k+1]=-2*packed[i+2]/height;
+            projected[k+2]=0; projected[k+3]=1;
+            projected[k+4]=Math.max(1,packed[i+4])/width;
+            projected[k+5]=Math.max(1,packed[i+4])/height;
+          } else {
+            const x=c*packed[i+1]+s*packed[i+3], z=c*packed[i+3]-s*packed[i+1];
+            for (let j=0;j<4;j++) projected[k+j]=heap[m+j]*x+heap[m+4+j]*packed[i+2]+heap[m+8+j]*z+heap[m+12+j];
+            if (projected[k+3]<=0 || Math.abs(projected[k+2])>projected[k+3]) continue;
+            projected[k]*=aspect;
+            projected[k+5]=Math.max(projected[k+3]/height,packed[i+4]*0.5*fy);
+            projected[k+4]=projected[k+5]*aspect;
+          }
+          projected[k+6]=packed[i+5]; projected[k+7]=packed[i+6];
+          order[n++]=k;
+        }
+        if (!canvas) order.subarray(0,n).sort(byDepth);
+        for(let i=0;i<n;i++) for(let j=0;j<stride;j++) heap[dest/4+i*stride+j]=projected[order[i]+j];
+        return n;
+      }
+    });
+  }
+  return {read,attach};
+}

@@ -1,0 +1,146 @@
+// Explicitly trusted, session-local Scene previews. The native worker owns
+// callbacks. Only data crosses the mailbox, never editor objects or pointers.
+import "PlaySession.wang" as jobs;
+import "PlayWire.wang" as wire;
+import "RuntimeObjects.wang" as objects;
+import "Scene.wang" as scene;
+import "Selection.wang" as selection;
+import "MaterialCatalog.wang" as files;
+import "Host.wang" as host;
+import "Local.wang" as lang;
+@Version("1")
+
+fn Visible(n:scene.Item)->bool{return n.activeInHierarchy && !n.hidden && n.uiKind=="";}
+pub fn Snapshot(out:wire.Stream,nodes:List<scene.Item>,choice:selection.Choice,frame:int64,ms:int64)->bool{
+    var count:int64=0;
+    for i in 0..nodes.Len(){if(Visible(nodes.Get(i as int32))){count+=1;}}
+    out.Put(frame);out.Put(ms);out.Put(count);
+    for i in 0..nodes.Len(){
+        let n=nodes.Get(i as int32);
+        if(!Visible(n)){continue;}
+        out.Text(n.id);out.Text(n.name);out.Text(n.kind);out.Put(n.layer);
+        if(choice.members.Has(n.id)){out.Put(1);}else{out.Put(0);}
+        out.Real(n.px);out.Real(n.py);out.Real(n.pz);
+        out.Real(n.sx);out.Real(n.sy);out.Real(n.sz);
+        let a=n.axes;
+        out.Real(a.xx);out.Real(a.xy);out.Real(a.xz);
+        out.Real(a.yx);out.Real(a.yy);out.Real(a.yz);
+        out.Real(a.zx);out.Real(a.zy);out.Real(a.zz);
+        if(!out.ok){return false;}
+    }
+    return out.ok;
+}
+
+pub class Preview {
+    enabled:bool;prompt:bool;root:string;message:string;entry:string;
+    port:wire.Port;stream:wire.Stream;workers:List<jobs.Job>;table:objects.Table;
+    stamp:string;survey:int64;closing:bool;failed:bool;ready:bool;pending:bool;
+    seq:int32;start:int64;next:int64;sent:int64;choice:string;revision:string;index:int64;
+    pub fn TakeMessage()->string{let s=self.message;self.message="";return s;}
+    pub fn Prompt(root:string,path:string){
+        self.prompt=true;self.entry=path;
+        if(path=="" || host.Exists(root+"/Editor/Gizmos.wang")){self.entry="Editor/Gizmos.wang";}
+    }
+    pub fn Dismiss(){self.prompt=false;}
+    pub fn Active()->bool{return self.workers.Len()>0;}
+    fn Retire(){
+        self.ready=false;self.table.drawing.Clear();self.pending=false;
+        if(self.Active()){self.closing=true;self.port.Stop();}
+    }
+    pub fn Disable(){self.enabled=false;self.prompt=false;self.root="";self.Retire();}
+    pub fn Enable(root:string){
+        self.Retire();self.root=root;self.enabled=root!="";self.failed=false;
+        self.prompt=false;self.stamp="";self.survey=0;self.message="";
+    }
+    fn Join(){
+        let job=self.workers.Get(0);
+        let ok=job.task.Join();
+        if(!self.closing){
+            self.failed=true;self.message="Gizmos: worker exited";
+            if(ok && job.reply.Len()>0){
+                let error=job.reply.Receive().Trim();
+                if(error!=""){self.message="Gizmos: "+error.Replace("\n"," ").Replace("\r"," ");}
+            }
+        }
+        job.reply.Close();self.workers.Clear();self.port.Close();self.closing=false;
+        self.ready=false;self.pending=false;self.table.drawing.Clear();
+    }
+    pub fn Close(){self.Disable();if(self.Active()){self.Join();}}
+    fn Fail(text:string){self.message=text;self.failed=true;self.Retire();}
+    fn Launch(engine:string,now:int64,zh:bool){
+        let shell=host.NativeTool(engine,self.root);let room=host.NewRoom();
+        if(shell=="" || room.Len()!=32 || !host.Safe(engine+"/editor/tools/play/Worker.wang")){
+            self.Fail(lang.Pick(zh,"无法启动 Gizmos 预览，请检查编辑器安装","Cannot start Gizmos. Check the editor installation."));return;
+        }
+        let token=room.Substr(0,24);
+        if(!self.port.Open(token,true)){self.Fail("Gizmos: cannot create mailbox");return;}
+        self.seq=0;self.start=now;self.next=now;self.pending=false;self.ready=false;
+        self.workers.Push(jobs.StartJob(shell,engine,self.root,token,self.entry));
+        self.message=lang.Pick(zh,"正在编译场景 Gizmos…","Compiling Scene gizmos…");
+    }
+    pub fn Matches(choice:selection.Choice,revision:string,index:int64)->bool{
+        return self.choice==choice.ids.Join(",") && self.revision==revision && self.index==index;
+    }
+    pub fn Tick(root:string,engine:string,path:string,nodes:List<scene.Item>,choice:selection.Choice,
+                revision:string,index:int64,draw:bool,now:int64,zh:bool)->bool{
+        if(self.enabled && root!=self.root){self.Disable();}
+        if(self.Active() && self.workers.Get(0).task.IsDone()){self.Join();return true;}
+        if(!self.enabled || self.closing){return false;}
+        if(now>=self.survey){
+            self.survey=now+500;
+            let stamp=files.Stamp(root+"/"+self.entry);
+
+            if(stamp=="" || (self.entry!="Editor/Gizmos.wang" && path!=self.entry)){
+                if(!self.failed || self.stamp!=""){
+                    self.stamp="";
+                    self.Fail(lang.Pick(zh,"找不到 Gizmos 入口或无法安全读取 ","Missing or unsafe Gizmos source ")+self.entry);
+                    return true;
+                }
+                return false;
+            }
+            if(stamp!=self.stamp){
+                self.stamp=stamp;self.failed=false;
+                if(self.Active()){self.Retire();return true;}
+            }
+        }
+        if(self.failed){return false;}
+        if(!self.Active()){
+            if(!draw){return false;}
+            self.Launch(engine,now,zh);
+            if(self.failed){return true;}
+        }
+        self.port.Pulse(now);
+        var changed=false;
+        if(self.pending){
+            if(!self.port.Ready(self.seq)){
+                var timeout:int64=5000;if(self.seq==1){timeout=140000;}
+                if(now-self.sent>timeout){self.Fail(lang.Pick(zh,"Gizmos 回调超时","Gizmos callback timed out"));return true;}
+                return false;
+            }
+            self.pending=false;
+            self.stream.Begin(self.port,false);
+            if(!self.table.ReadDrawing(self.stream)){self.Fail("Gizmos: invalid frame");return true;}
+            if(!self.ready){self.message=lang.Pick(zh,"场景 Gizmos 预览已启动","Scene gizmos running");}
+            self.ready=true;changed=true;
+        }
+        if(draw && self.ready && !self.Matches(choice,revision,index)){
+            self.table.drawing.Clear();self.next=now;changed=true;
+        }
+        if(draw && now>=self.next){
+            self.seq+=1;self.stream.Begin(self.port,true);
+            if(!Snapshot(self.stream,nodes,choice,self.seq,now-self.start)){
+                self.Fail(lang.Pick(zh,"Gizmos 场景快照超出限制","Gizmos snapshot exceeds the preview limit"));return true;
+            }
+            self.choice=choice.ids.Join(",");self.revision=revision;self.index=index;
+            self.stream.Commit();self.pending=true;self.sent=now;self.next=now+33;
+            self.port.Request(self.seq,0,0);
+            if(self.seq==1){changed=true;}
+        }
+        return changed;
+    }
+}
+pub fn New()->Preview{
+    return new Preview{enabled:false,prompt:false,root:"",message:"",entry:"",port:wire.ScenePort(),stream:wire.Stream(),
+        workers:List.New(),table:objects.Table(),stamp:"",survey:0,closing:false,failed:false,ready:false,
+        pending:false,seq:0,start:0,next:0,sent:0,choice:"",revision:"",index:0};
+}

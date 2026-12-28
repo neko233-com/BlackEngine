@@ -44,7 +44,7 @@ try {
     Set-Content -LiteralPath "$temp/Bridge.h" -Value $bridge.Value -Encoding utf8NoBOM
     & xcrun --sdk macosx swiftc -parse-as-library -swift-version 5 -O -D BE_LOGIC_PROBE `
         -Xcc "-I$PSScriptRoot" -Xcc "-I$PSScriptRoot/.." -import-objc-header "$temp/Bridge.h" `
-        "$PSScriptRoot/WangGame.swift" "$PSScriptRoot/Bem3.swift" "$PSScriptRoot/MetalSubmission.swift" `
+        "$PSScriptRoot/GameLogger.swift" "$PSScriptRoot/WangGame.swift" "$PSScriptRoot/Bem3.swift" "$PSScriptRoot/MetalSubmission.swift" `
         "$fixture/LogicThreadProbe.swift" `
         $embed -lresolv -framework Security -framework SystemConfiguration -o "$temp/LogicThreadProbe"
     Invoke-BeProcess "$temp/LogicThreadProbe" @() 30

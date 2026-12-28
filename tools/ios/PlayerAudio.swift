@@ -74,7 +74,7 @@ final class PlayerAudio {
         do {
             baseline = try AudioBank.decode(Data(contentsOf: url, options: .mappedIfSafe))
             bank = baseline
-        } catch { print("BlackEngine: rejected bundled audio: \(error)") }
+        } catch { GameLogger.write(.warn, "BlackEngine: rejected bundled audio: \(error)") }
     }
 
     func play(_ id: Int) {
@@ -87,7 +87,7 @@ final class PlayerAudio {
             suspend()
             let output = engine.outputNode.outputFormat(forBus: 0)
             guard output.channelCount > 0, output.sampleRate > 0 else {
-                print("BlackEngine: audio output unavailable")
+                GameLogger.write(.warn, "BlackEngine: audio output unavailable")
                 return
             }
             if voices.isEmpty {
@@ -99,7 +99,7 @@ final class PlayerAudio {
                 }
             }
             do { try engine.start() }
-            catch { print("BlackEngine: audio start failed: \(error)"); return }
+            catch { GameLogger.write(.error, "BlackEngine: audio start failed: \(error)"); return }
         }
         // Drop excess taps rather than stealing a live voice during a bank swap.
         guard let slot = voices.indices.first(where: { playing[$0] == nil }) else { return }

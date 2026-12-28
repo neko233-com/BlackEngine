@@ -6,7 +6,7 @@ function Insert-Once([string]$Text,[string]$Marker,[string]$Replacement) {
     $Text.Replace($Marker,$Replacement)
 }
 $activity=[IO.File]::ReadAllText("$PSScriptRoot/../PlayerActivity.java")
-$activity=Insert-Once $activity 'if (getIntent().getBooleanExtra("beProbe", false)) {' 'if (true) {'
+$activity=Insert-Once $activity 'if (PlayerConfig.deviceProbe(this)) {' 'if (true) {'
 $activity=Insert-Once $activity 'long now = frameTimeNanos;' 'long now = 1_000_000_000L + frame * 16_666_667L;'
 $activity=Insert-Once $activity 'if (game != null) controls.update(ready.poses);' @'
 PostProbe.sample(this, device, frame, width, height, 0);

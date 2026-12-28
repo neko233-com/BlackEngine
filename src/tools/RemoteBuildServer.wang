@@ -111,6 +111,16 @@ fn ReadRequest(conn:int64)->HttpRequest {
 }
 
 fn WriteResponse(conn:int64,res:HttpResponse) {
+    if(res.ContentType=="application/zip"){
+        let data=Sys.FsReadByteBuf(res.Body);
+        let size=data.Len();
+        if(size<=0 || size>MAX_ARTIFACT){Net.TcpSend(conn,"HTTP/1.1 413 Too Large\r\nContent-Length: 0\r\n\r\n");return;}
+        Net.TcpSend(conn,"HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Length: "+ToString(size)+
+            "\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n");
+        Net.SetTimeout(conn,30000);
+        Net.TcpSendBytes(conn,data);
+        return;
+    }
     var len:int64 = 0;
     if (res.IsHex) { len = res.HexBody.Len() / 2; }
     else { len = res.Body.AsBytes().Len(); }
@@ -207,11 +217,31 @@ fn ListIds(root:string)->List<string> {
     return out;
 }
 
+fn Enqueue(root:string,seq:int64,job:string)->HttpResponse{
+    let id = ToString(Time.NowMs()) + "-" + ToString(seq);
+    let dir = JobDir(root, id);
+    if (Json.AsBool(Json.Get(Sys.FsMkdirAll(dir), "ok")) == false) {
+        return ErrorResponse(500, "Internal Error", "cannot create job directory", "");
+    }
+    if (!WriteText(dir + "/request.json", job)) {
+        return ErrorResponse(500, "Internal Error", "cannot write request", "");
+    }
+    if (!WriteText(dir + "/status.json", proto.StatusJson(id, "queued", 0, "queued", "", ""))) {
+        return ErrorResponse(500, "Internal Error", "cannot write status", "");
+    }
+    AppendIndex(root, id);
+    return JsonResponse(202, "Accepted", "\{\"ok\":true,\"format\":\"" + proto.Format() +
+        "\",\"id\":" + proto.Quote(id) + ",\"status\":\"queued\"\}", "");
+
+}
+
 fn Handle(req:HttpRequest,cfg:Map<string,string>,root:string,seq:int64,
     artifactPort:int64,artifactToken:string)->HttpResponse {
     let password = cfg.Get("password");
     let token = cfg.Get("token");
-    let authOk = proto.AuthCheck(req.Auth, req.Token, password, token);
+    let app=cfg.GetOr("workerApp","");
+    var authOk = proto.AuthCheck(req.Auth, req.Token, password, token);
+    if(app!=""){authOk=token!="" && proto.ConstantTimeEq(req.Token,token);}
     let target = req.Target;
     let qpos = target.IndexOf("?");
     var path = target;
@@ -225,7 +255,55 @@ fn Handle(req:HttpRequest,cfg:Map<string,string>,root:string,seq:int64,
     if (!authOk) {
         return ErrorResponse(401, "Unauthorized", "invalid credentials", basicChallenge);
     }
+    // The service accepts content IDs only. No path or command supplied
+    // by a client is used as a destination on the build machine.
+    if(app!="" && req.Method=="POST" && path=="/sync/need"){
+        let ids=req.Body.Split(",");
+        if(ids.Len()>512){return ErrorResponse(400,"Bad Request","too many chunks","");}
+        let missing:List<string> = List.New();
+        for i in 0..ids.Len(){
+            let digest=ids.Get(i as int32);
+            if(!proto.SyncHash(digest)){return ErrorResponse(400,"Bad Request","invalid chunk id","");}
+            let file=root+"/objects/"+digest;
+            if(!FileExists(file) || Crypto.Sha256Hex(ReadHex(file,32768))!=digest){missing.Push(proto.Quote(digest));}
+        }
+        return JsonResponse(200,"OK","\{\"missing\":["+missing.Join(",")+"]\}","");
+    }
+    if(app!="" && req.Method=="POST" && path.StartsWith("/sync/put/")){
+        let digest=path.Substr(10,path.Len()-10);
+        if(!proto.SyncChunk(req.Body,digest)){return ErrorResponse(400,"Bad Request","invalid chunk","");}
+        let file=root+"/objects/"+digest;
+        if(!FileExists(file) || Crypto.Sha256Hex(ReadHex(file,32768))!=digest){
+            let result=Sys.FsWriteByteBuf(file+".part",Crypto.HexDecodeBytes(req.Body));
+            if(!Json.AsBool(Json.Get(result,"ok")) || !Json.AsBool(Json.Get(Sys.FsRename(file+".part",file),"ok"))){
+                return ErrorResponse(500,"Internal Error","cannot store chunk","");
+            }
+        }
+        return JsonResponse(200,"OK","\{\"ok\":true\}","");
+    }
+    if(app!="" && req.Method=="GET" && path.StartsWith("/versions/")){
+        let scope=path.Substr(10,path.Len()-10);
+        if(!proto.SyncHash(scope)){return ErrorResponse(400,"Bad Request","invalid release scope","");}
+        let data=ReadText(root+"/history-"+scope+".json",65536);
+        if(data==""){return JsonResponse(200,"OK","[]","");}
+        return JsonResponse(200,"OK",data,"");
+    }
+    if(app!="" && req.Method=="POST" && (path=="/queue/pause" || path=="/queue/resume")){
+        let paused=path=="/queue/pause";
+        if(!WriteText(root+"/paused",ToString(paused))){return ErrorResponse(500,"Internal Error","queue state unavailable","");}
+        return JsonResponse(200,"OK","\{\"paused\":"+ToString(paused)+"\}","");
+    }
+    if(app!="" && path=="/versions" && req.Method=="GET"){
+        let history=ReadText(root+"/versions.json",65536);
+        if(history==""){return JsonResponse(200,"OK","[]","");}
+        return JsonResponse(200,"OK",history,"");
+    }
     if (path == "/info" && req.Method == "GET") {
+        if(app!=""){
+            let paused=ReadText(root+"/paused",16)=="true";
+            return JsonResponse(200,"OK","\{\"sync\":\"be.source/1\",\"paused\":"+ToString(paused)+",\"workerApp\":"+proto.Quote(app)+",\"version\":"+proto.Quote(VERSION)+
+                ",\"platform\":"+proto.Quote(os.platform())+",\"jobs\":"+ToString(ListIds(root).Len())+"\}","");
+        }
         return JsonResponse(200, "OK", "\{\"ok\":true,\"format\":\"" + proto.Format() +
             "\",\"version\":\"" + VERSION + "\",\"platform\":" + proto.Quote(os.platform()) +
             ",\"jobs\":" + ToString(ListIds(root).Len()) + "\}", "");
@@ -239,27 +317,15 @@ fn Handle(req:HttpRequest,cfg:Map<string,string>,root:string,seq:int64,
             body += proto.Quote(ids.Get(i as int32));
             i += 1;
         }
-        return JsonResponse(200, "OK", body + "\}", "");
+        return JsonResponse(200, "OK", body + "]\}", "");
     }
     if (path == "/jobs" && req.Method == "POST") {
-        let job = proto.JobValidate(req.Body);
+        var job="";
+        if(app!=""){job=proto.ConfigJob(req.Body,app);}else{job=proto.JobValidate(req.Body);}
         if (job == "") {
             return ErrorResponse(400, "Bad Request", "invalid or disallowed job request", "");
         }
-        let id = ToString(Time.NowMs()) + "-" + ToString(seq);
-        let dir = JobDir(root, id);
-        if (Json.AsBool(Json.Get(Sys.FsMkdirAll(dir), "ok")) == false) {
-            return ErrorResponse(500, "Internal Error", "cannot create job directory", "");
-        }
-        if (!WriteText(dir + "/request.json", job)) {
-            return ErrorResponse(500, "Internal Error", "cannot write request", "");
-        }
-        if (!WriteText(dir + "/status.json", proto.StatusJson(id, "queued", 0, "queued", "", ""))) {
-            return ErrorResponse(500, "Internal Error", "cannot write status", "");
-        }
-        AppendIndex(root, id);
-        return JsonResponse(202, "Accepted", "\{\"ok\":true,\"format\":\"" + proto.Format() +
-            "\",\"id\":" + proto.Quote(id) + ",\"status\":\"queued\"\}", "");
+        return Enqueue(root,seq,job);
     }
     if (path.StartsWith("/jobs/")) {
         let rest = path.Substr(6, path.Len() - 6);
@@ -271,6 +337,18 @@ fn Handle(req:HttpRequest,cfg:Map<string,string>,root:string,seq:int64,
         let dir = JobDir(root, id);
         if (!FileExists(dir + "/status.json")) {
             return ErrorResponse(404, "Not Found", "unknown job", "");
+        }
+        if(app!="" && pieces.Len()==2 && req.Method=="POST"){
+            let status=proto.ParseFlatObject(ReadText(dir+"/status.json",4096)).GetOr("status","");
+            let busy=status=="queued" || status=="running";
+            if(pieces.Get(1)=="cancel" && busy && WriteText(dir+"/cancel","cancel")){
+                return JsonResponse(202,"Accepted","\{\"status\":\"cancelling\"\}","");
+            }
+            if(pieces.Get(1)=="retry" && !busy){
+                let job=proto.ConfigJob(ReadText(dir+"/request.json",proto.MaxBody()),app);
+                if(job!=""){return Enqueue(root,seq,job);}
+            }
+            return ErrorResponse(409,"Conflict","action unavailable for this job","");
         }
         if (pieces.Len() == 1 && req.Method == "GET") {
             return JsonResponse(200, "OK", ReadText(dir + "/status.json", 4096), "");
@@ -289,6 +367,9 @@ fn Handle(req:HttpRequest,cfg:Map<string,string>,root:string,seq:int64,
                 if (!status.Has("artifact") || name == "" || name != "artifact.zip" ||
                     !FileExists(file)) {
                     return ErrorResponse(404, "Not Found", "no artifact for job", "");
+                }
+                if(app!=""){
+                    return new HttpResponse{Status:200,Reason:"OK",ContentType:"application/zip",Body:file,HexBody:"",IsHex:false,Extra:""};
                 }
                 let sha = status.Get("sha256");
                 var hostOnly = req.Host;
@@ -345,9 +426,21 @@ fn main() {
     if (OptionValue(args, "--bind") != "") { cfg.Set("bind", OptionValue(args, "--bind")); }
     if (OptionValue(args, "--port") != "") { cfg.Set("port", OptionValue(args, "--port")); }
     if (OptionValue(args, "--password") != "") { cfg.Set("password", OptionValue(args, "--password")); }
-    let allowLan = cfg.Has("allowLan") && cfg.Get("allowLan") == "true";
-    var bind = cfg.Get("bind");
-    if (!allowLan && bind != "127.0.0.1" && bind != "::1" && bind != "localhost") { bind = "127.0.0.1"; }
+    let app=OptionValue(args,"--worker-app");
+    if(app!=""){
+        let token=os.env("BLACKENGINE_WORKER_TOKEN");
+        if(token.Len()<24 || token.Len()>128){Io.Println("Worker requires a dedicated token");os.exit(2);}
+        Sys.FsMkdirAll(root+"/objects");
+        cfg.Set("workerApp",app);cfg.Set("token",token);
+    }
+    // Never expose an old all-interfaces configuration on a normal launch.
+    // A project-bound Config worker is always local, even with CI flags.
+    var bind = OptionValue(args,"--bind");
+    if (bind == "" || app != "") { bind = "127.0.0.1"; }
+    if (bind != "127.0.0.1" && bind != "::1" && bind != "localhost" &&
+        (OptionValue(args,"--allow-lan")!="true" || cfg.Get("password")==proto.DefaultPassword())){
+        Io.Println("Non-loopback CI requires explicit opt-in and a non-default password");os.exit(2);
+    }
     let port = Json.AsI64(Json.Parse(cfg.Get("port")));
     if (port < 1024 || port > 65535) { Io.Println("remote build server: invalid port"); os.exit(2); }
     let stateDir = root + "/.be/remote-build/jobs";

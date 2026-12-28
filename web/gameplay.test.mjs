@@ -58,3 +58,26 @@ test("projects without an explicit idle-safe marker never skip Wang frames", () 
   cache.frame(1,0);
   assert.equal(calls,3);
 });
+
+import {Logger} from "./logger.mjs";
+import {forwardGameLogs} from "./gameplay.mjs";
+
+test("the game log bridge filters independently and ignores replayed startup", () => {
+  const log=[];
+  Logger.observe((level,text)=>log.push([level,text]));
+  try {
+    assert.deepEqual(Logger.levels.map(Logger.enabled), [false,true,true,true]);
+    assert.equal(Logger.setEnabled("trace",true),false);
+    const frame=["[BE:info] start","BE-LOG-FRAME/1","[BE:debug] detail","[BE:warn] disk",
+      "[BE:error] fault","BE-GAME/1 7 8", "[BE:trace] bad"];
+    forwardGameLogs(frame,false);
+    Logger.setEnabled("debug",true);
+    Logger.setEnabled("warn",false);
+    Logger.setEnabled("error",false);
+    forwardGameLogs(frame,true);
+    assert.deepEqual(log,[["info","start"],["warn","disk"],["error","fault"],["debug","detail"]]);
+  } finally {
+    Logger.observe(undefined);
+    for (const level of Logger.levels) Logger.setEnabled(level,level!=="debug");
+  }
+});

@@ -1,0 +1,171 @@
+// Bounded, world-space radiance grid. No camera, device or game dependencies.
+// The static layer is built once. Dynamic writes live until BeginFrame().
+// Linear RGB8 and emission in sixteenths share one RGBA8 texel. A=0 is air.
+@Version("1")
+
+pub let MaxLights:int32=16;
+pub let MaxCells:int32=524288;
+
+pub fn Supported(nx:int32,ny:int32,nz:int32,cell:float64,bounces:int32)->bool {
+    return nx>=3 && nx<=256 && ny>=3 && ny<=256 && nz>=3 && nz<=256 &&
+        nx*ny*nz<=MaxCells && cell>=0.001 && cell<=10000.0 && bounces>=1 && bounces<=4;
+}
+
+pub fn Material(rgb:int64,emission:float64)->int64 {
+    Assert(rgb>=0 && rgb<=0xffffff && emission>=0.0 && emission<=15.875);
+    let a=1+(Math.Floor(emission*16.0+0.5) as int64);
+    return (rgb%256)*65536+rgb/256%256*256+rgb/65536+a*16777216;
+}
+
+pub class Point {
+    x:float64; y:float64; z:float64;
+    r:float64; g:float64; b:float64;
+    radius:float64;
+}
+
+fn Finite(x:float64)->bool { return x>= -1000000000.0 && x<=1000000000.0; }
+
+fn Bound(x:float64,n:int32)->int32 {
+    if (x<=0.0) { return 0; }
+    if (x>=n as float64) { return n; }
+    return Math.Floor(x) as int32;
+}
+
+pub class Volume {
+    x:float64; y:float64; z:float64;
+    nx:int32; ny:int32; nz:int32;
+    cell:float64; bounces:int32;
+    tiles:int32; width:int32; height:int32;
+    cells:List<int64>; original:List<int64>; touched:List<int32>;
+    lights:List<Point>; count:int32;
+    skyR:float64; skyG:float64; skyB:float64;
+    sunX:float64; sunY:float64; sunZ:float64;
+    sunR:float64; sunG:float64; sunB:float64; sunShadow:bool;
+    staticRevision:int64;
+
+    // The XZ layers tile horizontally, then vertically. Pad only the last row.
+    pub fn Index(i:int32,j:int32,k:int32)->int32 {
+        if (i<0 || i>=self.nx || j<0 || j>=self.ny || k<0 || k>=self.nz) { return -1; }
+        return i+(j%self.tiles)*self.nx+(k+j/self.tiles*self.nz)*self.width;
+    }
+
+    pub fn At(i:int32,j:int32,k:int32)->int64 {
+        let id=self.Index(i,j,k);
+        if (id<0) { return 0; }
+        return self.cells.Get(id);
+    }
+
+    fn Write(id:int32,value:int64,moving:bool) {
+        if (moving) {
+            if (self.cells.Get(id)==self.original.Get(id) && value!=self.original.Get(id)) {
+                self.touched.Push(id);
+            }
+        } else {
+            self.original.Set(id,value);
+        }
+        self.cells.Set(id,value);
+    }
+
+    pub fn BeginFrame() {
+        for i in 0..self.touched.Len() {
+            let id=self.touched.Get(i);
+            self.cells.Set(id,self.original.Get(id));
+        }
+        self.touched.Clear();
+        self.count=0;
+    }
+
+    pub fn Light(x:float64,y:float64,z:float64,r:float64,g:float64,b:float64,radius:float64)->bool {
+        if (self.count>=MaxLights || !Finite(x) || !Finite(y) || !Finite(z) ||
+            !(radius>0.0 && radius<=100000.0 && r>=0.0 && g>=0.0 && b>=0.0 && r<=60000.0 && g<=60000.0 && b<=60000.0)) { return false; }
+        let p=self.lights.Get(self.count);
+        p.x=x; p.y=y; p.z=z;
+        p.r=r; p.g=g; p.b=b; p.radius=radius;
+        self.count+=1;
+        return true;
+    }
+
+    pub fn Sun(x:float64,y:float64,z:float64,r:float64,g:float64,b:float64,shadow:bool) {
+        let magnitude=Math.Sqrt(x*x+y*y+z*z);
+        Assert(Finite(magnitude) && magnitude>0.0);
+        Assert(r>=0.0 && g>=0.0 && b>=0.0 && r<=32768.0 && g<=32768.0 && b<=32768.0);
+        self.sunX=x/magnitude; self.sunY=y/magnitude; self.sunZ=z/magnitude;
+        self.sunR=r; self.sunG=g; self.sunB=b; self.sunShadow=shadow;
+    }
+
+    pub fn Sky(r:float64,g:float64,b:float64) {
+        Assert(r>=0.0 && g>=0.0 && b>=0.0 && r<=32768.0 && g<=32768.0 && b<=32768.0);
+        self.skyR=r; self.skyG=g; self.skyB=b;
+    }
+
+    pub fn Clear() {
+        self.BeginFrame();
+        for i in 0..self.cells.Len() { self.cells.Set(i,0); self.original.Set(i,0); }
+        self.staticRevision+=1;
+    }
+
+    // Half-open world bounds. Material zero explicitly removes geometry.
+    pub fn Box(x0:float64,y0:float64,z0:float64,x1:float64,y1:float64,z1:float64,value:int64,moving:bool) {
+        Assert(Finite(x0) && Finite(y0) && Finite(z0) && Finite(x1) && Finite(y1) && Finite(z1));
+        Assert(x1>x0 && y1>y0 && z1>z0 && value>=0 && value<=4294967295);
+        let ax=Bound((x0-self.x)/self.cell,self.nx);
+        let ay=Bound((y0-self.y)/self.cell,self.ny);
+        let az=Bound((z0-self.z)/self.cell,self.nz);
+        let bx=Bound(Math.Ceil((x1-self.x)/self.cell),self.nx);
+        let by=Bound(Math.Ceil((y1-self.y)/self.cell),self.ny);
+        let bz=Bound(Math.Ceil((z1-self.z)/self.cell),self.nz);
+        for j in ay..by {
+            for k in az..bz {
+                for i in ax..bx { self.Write(self.Index(i,j,k),value,moving); }
+            }
+        }
+        if (!moving) { self.staticRevision+=1; }
+    }
+
+    // Sample each triangle at less than half a cell along both edges.
+    // Reject degenerate and distant triangles before subdividing.
+    pub fn Triangle(ax:float64,ay:float64,az:float64,bx:float64,by:float64,bz:float64,
+                    cx:float64,cy:float64,cz:float64,value:int64,moving:bool) {
+        Assert(value>=0 && value<=4294967295);
+        let x0=(ax-self.x)/self.cell; let y0=(ay-self.y)/self.cell; let z0=(az-self.z)/self.cell;
+        let x1=(bx-self.x)/self.cell; let y1=(by-self.y)/self.cell; let z1=(bz-self.z)/self.cell;
+        let x2=(cx-self.x)/self.cell; let y2=(cy-self.y)/self.cell; let z2=(cz-self.z)/self.cell;
+        let minX=Math.Min(x0,Math.Min(x1,x2)); let maxX=Math.Max(x0,Math.Max(x1,x2));
+        let minY=Math.Min(y0,Math.Min(y1,y2)); let maxY=Math.Max(y0,Math.Max(y1,y2));
+        let minZ=Math.Min(z0,Math.Min(z1,z2)); let maxZ=Math.Max(z0,Math.Max(z1,z2));
+        if (maxX<0.0 || maxY<0.0 || maxZ<0.0 || minX>=self.nx as float64 || minY>=self.ny as float64 || minZ>=self.nz as float64) { return; }
+        let ux=x1-x0; let uy=y1-y0; let uz=z1-z0;
+        let vx=x2-x0; let vy=y2-y0; let vz=z2-z0;
+        let a=uy*vz-uz*vy; let b=uz*vx-ux*vz; let c=ux*vy-uy*vx;
+        if (a*a+b*b+c*c<0.000000000001) { return; }
+        let extent=Math.Max(maxX-minX,Math.Max(maxY-minY,maxZ-minZ));
+        Assert(extent>=0.0 && extent<=2048.0);
+        let n=Math.Ceil(2.0*extent) as int32;
+        for i in 0..(n+1) {
+            let u=(i as float64)/(n as float64);
+            for j in 0..(n-i+1) {
+                let v=(j as float64)/(n as float64);
+                let id=self.Index(Math.Floor(x0+u*ux+v*vx) as int32,Math.Floor(y0+u*uy+v*vy) as int32,
+                    Math.Floor(z0+u*uz+v*vz) as int32);
+                if (id>=0) { self.Write(id,value,moving); }
+            }
+        }
+        if (!moving) { self.staticRevision+=1; }
+    }
+}
+
+pub fn New(x:float64,y:float64,z:float64,nx:int32,ny:int32,nz:int32,cell:float64,bounces:int32)->Volume {
+    Assert(Supported(nx,ny,nz,cell,bounces) && Finite(x) && Finite(y) && Finite(z));
+    let tiles=Math.Ceil(Math.Sqrt((ny as float64)*(nz as float64)/(nx as float64))) as int32;
+    let w=nx*tiles;
+    let h=nz*((ny+tiles-1)/tiles);
+    let v=new Volume {x:x,y:y,z:z,nx:nx,ny:ny,nz:nz,cell:cell,bounces:bounces,tiles:tiles,width:w,height:h,
+        cells:List.New(),original:List.New(),touched:List.New(),lights:List.New(),count:0,
+        skyR:0.0,skyG:0.0,skyB:0.0,sunX:0.0,sunY:1.0,sunZ:0.0,
+        sunR:0.0,sunG:0.0,sunB:0.0,sunShadow:true,staticRevision:1};
+    for i in 0..(w*h) { v.cells.Push(0); v.original.Push(0); }
+    for i in 0..MaxLights {
+        v.lights.Push(new Point {x:0.0,y:0.0,z:0.0,r:0.0,g:0.0,b:0.0,radius:1.0});
+    }
+    return v;
+}

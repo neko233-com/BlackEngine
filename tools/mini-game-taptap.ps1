@@ -20,7 +20,7 @@ Assert-BeWasmHost $wang
 . "$PSScriptRoot/player-boundary.ps1"
 $engine=Split-Path $PSScriptRoot
 # Canonical optional SDK macro registry (docs/sdk-macros.md, packages/blackengine-sdk/src/Macros.wang).
-$knownMacros=@('SDK_ALIPAY','SDK_GOOGLE_PLAY','SDK_IOS','SDK_MINIGAME_WX','SDK_PHONE_LOGIN','SDK_TAPTAP','SDK_TENCENT')
+$knownMacros=@('SDK_ALIPAY','SDK_GOOGLE_PLAY','SDK_IOS','SDK_MINIGAME_WX','SDK_PHONE_LOGIN','SDK_TAPTAP','SDK_TENCENT','SDK_WWISE')
 $tapTapMacros=@('SDK_TAPTAP')
 $forbiddenCredential='(?i)(appsecret|client[_-]?secret|clienttoken|accesstoken|auth[_-]?token|apikey|privatekey|password|authorization\s*:)'
 
@@ -312,7 +312,8 @@ try {
     }
     if ($serveEnabled) { $options['devServer']=@{enabled=$true;port=$servePortValue} }
     [IO.File]::WriteAllText("$stage/export.json",($options | ConvertTo-Json -Compress -Depth 16))
-    $compile=& "$engine/web/compile-game.ps1" -Wang $wang -Stage $stage -Entry $entry -Sprites -MiniGame -Width $profile.width -Height $profile.height
+    $logger=& "$PSScriptRoot/read-logger-settings.ps1" -Project $Project
+    $compile=& "$engine/web/compile-game.ps1" -DebugConsole:$logger.DebugConsole -LoggerMask $logger.mask -Wang $wang -Stage $stage -Entry $entry -Sprites -MiniGame -Width $profile.width -Height $profile.height
     if ($LASTEXITCODE) { throw "TapTap mini-game compile failed: $compile" }
 
     Check-Path $parent

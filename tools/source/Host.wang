@@ -1,0 +1,184 @@
+// Trusted checkout tools. Never resolve Wang through PATH or select another
+// compiler after an explicit selector fails. Processes receive argv, not code.
+import os;
+@Version("1")
+pub fn Text(o:json,key:string,s:string){Json.Put(o,key,Json.FromString(s));}
+pub fn Str(o:json,key:string)->string{
+    let value=Json.Get(o,key);
+    if(Json.Type(value)=="string"){return Json.AsString(value);}
+    return "";
+}
+pub fn Ok(o:json)->bool{return Json.Type(Json.Get(o,"ok"))=="bool" && Json.AsBool(Json.Get(o,"ok"));}
+pub fn Report()->json{let j=Json.Object();Json.Put(j,"ok",Json.FromBool(true));return j;}
+pub fn Print(j:json){Io.Println(Json.Stringify(j));}
+pub fn Fail(reason:string){
+    let j=Json.Object();Json.Put(j,"ok",Json.FromBool(false));Text(j,"error",reason);Print(j);os.exit(1);
+}
+pub fn Need(ok:bool,message:string){if(!ok){Fail(message);}}
+pub fn Arg(args:List<string>,i:int32)->string{if(i>=args.Len()){return "";}return args.Get(i);}
+pub fn Rest(args:List<string>,start:int32)->List<string>{
+    let out:List<string> = List.New();
+    for i in start..args.Len(){out.Push(args.Get(i as int32));}return out;
+}
+pub fn Option(args:List<string>,name:string)->string{
+    for i in 0..args.Len(){if(args.Get(i as int32)==name){let s=Arg(args,i as int32+1);Need(s!="" && !s.StartsWith("--"),"Missing value for "+name);return s;}}
+    return "";
+}
+pub fn Has(args:List<string>,flag:string)->bool{for item in args{if(item==flag){return true;}}return false;}
+pub fn Win()->bool{return os.platform()=="windows";}
+pub fn Ext()->string{if(Win()){return ".exe";}return "";}
+pub fn Path(s:string)->string{return s.Replace("\\","/");}
+pub fn Root()->string{return Path(os.cwd());}
+pub fn Parent(path:string)->string{
+    var n:int32=0;for i in 0..path.Len(){if(path.Substr(i as int32,1)=="/"){n=i as int32;}}
+    return path.Substr(0,n);
+}
+pub fn Leaf(path:string)->string{let parts=Path(path).Split("/");return parts.Get(parts.Len()-1);}
+pub fn Relative(path:string)->bool{
+    if(path=="" || path.Contains("\\") || path.Contains(":") || path.Contains("\n") || path.Contains("\r") || path.Contains("\t")){return false;}
+    for part in path.Split("/"){if(part=="" || part=="." || part==".." || part.ToLower()==".git"){return false;}}
+    return true;
+}
+pub fn Normalize(path:string)->string{
+    let parts:List<string> = List.New();
+    for part in Path(path).Split("/"){
+        if(part=="" || part=="."){continue;}
+        if(part==".."){if(parts.Len()==0){return "";}parts.Pop();}else{parts.Push(part);}
+    }
+    var out="";for part in parts{if(out!=""){out+="/";}out+=part;}return out;
+}
+pub fn Absolute(s:string)->string{
+    let p=Path(s);if(p.StartsWith("/") || p.Contains(":/")){return p;}
+    if(p.StartsWith("../")){return Parent(Root())+"/"+p.Substr(3,p.Len()-3);}
+    return Root()+"/"+Normalize(p);
+}
+pub fn Local(s:string)->string{
+    var p=Path(s);if(p.StartsWith(Root()+"/")){p=p.Substr(Root().Len()+1,p.Len()-Root().Len()-1);}
+    if(p.StartsWith("./")){p=p.Substr(2,p.Len()-2);}
+    Need(Relative(p),"Choose a relative path in this checkout: "+s);return p;
+}
+pub fn Exists(p:string)->bool{return Ok(Sys.FsStat(p,false));}
+pub fn File(p:string)->bool{
+    let r=Sys.FsStat(p,false);return Ok(r) && Json.AsBool(Json.Get(r,"value.is_file")) && !Json.AsBool(Json.Get(r,"value.is_symlink"));
+}
+pub fn Bytes(p:string)->int64{
+    let r=Sys.FsStat(p,false);Need(Ok(r) && Json.AsBool(Json.Get(r,"value.is_file")),"Missing file "+p);
+    return Json.AsI64(Json.Get(r,"value.size"));
+}
+pub fn Safe(path:string){
+    Need(Relative(path),"Unsafe relative path "+path);
+    var prefix="";
+    for part in path.Split("/"){
+        if(prefix!=""){prefix+="/";}prefix+=part;
+        let st=Sys.FsStat(prefix,false);
+        if(Ok(st)){Need(!Json.AsBool(Json.Get(st,"value.is_symlink")),"Refusing link "+prefix);}
+    }
+}
+pub fn Dir(p:string){
+    if(p==""){return;}
+    Safe(p);Need(Ok(Sys.FsMkdirAll(p)),"Cannot create "+p);
+}
+pub fn Fresh(p:string){
+    Safe(p);Dir(Parent(p));Need(!Exists(p) && Ok(Sys.FsMkdir(p)),"Expected new directory "+p);
+}
+pub fn Read(p:string)->string{
+    let r=Sys.FsReadText(p);Need(Ok(r),"Cannot read "+p+" "+Str(r,"message"));return Str(r,"value");
+}
+pub fn Write(p:string,s:string){
+    Safe(p);Dir(Parent(p));Need(Ok(Sys.FsWriteTextAtomic(p,s)),"Cannot write "+p);
+}
+pub fn Copy(src:string,dest:string){
+    Safe(src);Safe(dest);Dir(Parent(dest));
+    Need(File(src) && !Exists(dest) && Ok(Sys.FsCopy(src,dest)),"Cannot copy "+src+" to "+dest);
+}
+pub fn Walk(dir:string)->List<string>{
+    let r=Sys.FsWalk(dir);Need(Ok(r),"Cannot list "+dir);
+    let entries=Json.Get(r,"value");let result:List<string> = List.New();
+    for i in 0..Json.Len(entries){result.Push(Path(Json.AsString(Json.Get(entries,"["+ToString(i)+"]"))));}
+    return result;
+}
+pub fn Success(r:json)->bool{return Json.Type(Json.Get(r,"code"))=="int" && Json.AsI64(Json.Get(r,"code"))==0;}
+// Bound live compiler processes. File locks are released by the OS on exit.
+fn Slot()->int64{
+    let root="build/wang-slots";Dir(root);
+    let start=Time.NowMs();
+    while(Time.NowMs()-start<30000){
+        for slot in ["0","1"]{
+            let path=root+"/"+slot;Safe(path);
+            let lock=Sys.FsLockExclusive(path);
+            if(Ok(lock)){return Json.AsI64(Json.Get(lock,"value"));}
+            Need(Str(lock,"kind")=="AlreadyExists","Cannot acquire compiler slot");
+        }
+        Time.SleepMs(100);
+    }
+    Fail("Both source compiler slots are still busy");return -1;
+}
+pub fn Run(exe:string,args:List<string>,dir:string)->string{
+    var ticket:int64=-1;
+    if(Has(["build","build-bin","build-lib","test","check"],Arg(args,0))){ticket=Slot();}
+    let r=Sys.Exec(exe,args,dir);
+    if(ticket>=0){Sys.FsUnlock(ticket);}
+    let text=Str(r,"stdout");
+    if(!Success(r)){
+        var details=Str(r,"stderr")+"\n"+text;
+        if(details.Len()>3000){details=details.Substr(0,3000);}
+        Fail(exe+" "+Arg(args,0)+" failed: "+details.Trim());
+    }
+    return text.Trim();
+}
+pub fn Tool(name:string)->string{
+    if(Win()){
+        if(name=="git"){return Path(os.env("ProgramFiles"))+"/Git/cmd/git.exe";}
+        return Path(os.env("SystemRoot"))+"/System32/"+name+".exe";
+    }
+    if(name=="cp" || name=="chmod"){return "/bin/"+name;}
+    return "/usr/bin/"+name;
+}
+pub fn Git(args:List<string>,dir:string)->string{return Run(Tool("git"),args,dir);}
+pub fn Target()->string{
+    if(Win()){Need(os.env("PROCESSOR_ARCHITECTURE")=="AMD64","Native Windows x64 required");return "windows-x64";}
+    let arch=Run(Tool("uname"),["-m"],Root());
+    if(os.platform()=="macos"){Need(arch=="arm64","Native Apple Silicon required");return "macos-arm64";}
+    if(arch=="aarch64"){return "linux-arm64";}return "linux-x64";
+}
+pub fn Hex(s:string,n:int32)->bool{
+    if(s.Len()!=n){return false;}
+    for i in 0..n{if(!"0123456789abcdef".Contains(s.Substr(i as int32,1))){return false;}}return true;
+}
+pub fn Digest(file:string)->string{
+    var result="";
+    if(Win()){result=Run(Tool("certutil"),["-hashfile",Absolute(file),"SHA256"],Root());}
+    else if(os.platform()=="macos"){result=Run(Tool("shasum"),["-a","256",Absolute(file)],Root());}
+    else{result=Run(Tool("sha256sum"),[Absolute(file)],Root());}
+    for row in result.Split("\n"){
+        let value=row.Trim().ToLower().Replace(" ","");
+        if(value.Len()>=64 && Hex(value.Substr(0,64),64)){return value.Substr(0,64);}
+    }
+    Fail("Hash failed "+file);return "";
+}
+pub fn Release()->json{return Json.Parse(Read("editor/wang-release.json"));}
+pub fn GetWang(pinned:bool)->string{
+    var compiler=os.env("WANG_EXE");
+    if(compiler==""){compiler="../wang/target/release/wang"+Ext();}
+    compiler=Absolute(compiler);
+    let pin=Release();
+    if(pinned){
+        let asset=Json.Get(pin,"assets."+Target());
+        Need(Digest(compiler)==Str(asset,"compilerSha256"),"Editor requires upstream compiler bytes. Set WANG_EXE explicitly to the locked release.");
+        let hostHash=Str(asset,"hostSha256");
+        if(hostHash!=""){
+            var file="libwang_host.dylib";if(Win()){file="wang_host.dll";}
+            Need(Digest(Parent(compiler)+"/"+file)==hostHash,"Wang host library mismatch");
+        }
+    }
+    let version=Run(compiler,["--version"],Root());
+    Need(version=="wang "+Str(pin,"version"),"Expected Wang Release "+Str(pin,"version")+" at "+compiler);
+    return compiler;
+}
+pub fn Version()->string{
+    for line in Read("wang.toml").Split("\n"){
+        if(line.Trim().StartsWith("version = \"")){return line.Split("\"").Get(1);}
+    }
+    Fail("No engine version");return "";
+}
+pub fn Strings(values:List<string>)->json{let out=Json.Array();for v in values{Json.Push(out,Json.FromString(v));}return out;}

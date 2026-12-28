@@ -27,9 +27,92 @@ Spine 预览合并间隔低于 16 毫秒的轮询。以每毫秒轮询一次持�
 
 当前支持带内嵌单层骨骼动画的二进制 FBX 7400，单文件最大 16 MiB。预览显示无贴图网格。编辑器会提示不兼容格式、资源缺失和超出范围的文件。
 
+## 全局搜索与构建配置
+
+按 **Ctrl+K** 或点击顶栏的 **全局搜索**。选择范围，或输入前缀缩小结果。可以用空格组合多个关键词。上下键移动，Enter 打开，Esc 关闭。再次打开会保留上次范围与查询，直接输入即可替换。**Ctrl+Shift+K** 仍只搜索命令。
+
+| 前缀 | 示例 | 选择结果后 |
+| --- | --- | --- |
+| `h:` | `h:actor 2` | 在 Hierarchy 定位场景对象，聚焦 3D 物体 |
+| `p:` | `p:main.scene` | 在 Project 中选中文件，不执行文件 |
+| `m:` | `m:BuildConfig` | 通过原菜单入口调用命令，保留信任确认 |
+| `s:` | `s:分辨率` | 跳转到对应的项目设置 |
+
+### Build Config
+
+按 **Ctrl+Shift+B** 或从 **文件 → 构建配置** 打开。两个页签直接使用已保存的工程文件。首次打开默认选择本机平台、main 资源组和正式构建。构建前先保存场景和玩法源码。点击执行按钮后再次点击确认，只对可信工程执行。
+
+**首包** 左侧选 Windows、macOS、Linux、Web、Android 或 iOS。在「启动场景」选择 `assets/game.graph.json` 中包含场景、贴图和颜色的完整资源组。每次只选一个启动组，同一场景可以有不同的配套资源。切换 **Development Build** 可保留调试绘制。Scene 回调始终排除。**保存配置** 写入 `Editor/build-config.json`，不会修改游戏身份、工程默认场景或版本。也可直接使用当前选项构建。
+
+- **Build** 在构建机工程的 `build/` 下生成独立目录。原生桌面构建要求相应系统与架构。
+- **Build And Run** 启动本机桌面 Player，或在回环地址启动 Web 站点并打开浏览器。Web 站点空闲 15 分钟后退出。Android 使用现有的设备安装与验证流程。iOS 输出 Xcode 工程。远程产物仅供下载，不会自动运行。
+- **高级流水线** 可以编辑原有 BuildConfig 节点、打包小游戏和配置 CDN 投递。原有 `build.profiles.json` 继续兼容。平台 SDK、签名与扩展目标仍可从 **文件 → 平台构建设置** 管理。
+
+**热更** 使用 BE4 资源包。构建机需将 `BLACKENGINE_FEED_PEM` 指向项目外的 P-256 私钥文件。首次构建完整包，此后可选择历史版本作为基线。灰度值范围 0–10000，10000 表示全量开放。构建只生成文件，不会上传或替换线上内容。
+
+- `build/updates/<applicationId>/<版本>/feed/` 是完整可用的资源源目录。版本号必须递增，目录不会覆盖。
+- `delta/` 只包含签名入口、完整目录和相对所选基线新增的 256 KiB 内容块。投递时保留基线的内容块，先同步内容块和目录，最后更新 `bundle.txt`。独立新站点应使用完整的 `feed/`。历史列表中的字节数只统计新资源块。
+- 本机选择旧版并点击 **还原为新版本**，会核验签名和内容块，用新的版本号和灰度比例发布到本地目录。该操作不回退客户端版本下限。它恢复资源，不替换原生程序或玩法代码。接收 BE4 的 Player 仍须配置相应的更新源与公钥。
+
+### 源码与变体
+
+在 **Ctrl+Shift+B → 源码与变体** 选择本次首包和热更使用的输入。点击「保存配置」记住选择。原始工程的 `player.settings.json` 和 Git 工作区保持不变。
+
+| 需要的代码版本 | 设置 |
+| --- | --- |
+| 当前工程，含未提交的改动 | 两个 Git 输入框留空，勾选本机修改。没有 Git 的项目也可用。 |
+| 只构建已提交的 HEAD | 两个框留空，取消勾选本机修改。 |
+| 指定本地分支 | 输入 `release/qa` 等本地分支名。 |
+| 获取远程分支最新版本 | 输入 `origin/release/qa`。编辑器所在机器经 HTTPS 解析并拉取分支头，不切换分支。凭据由本机 Git 提供。 |
+| 固定提交 | 输入 commit 哈希。若同时指定分支，提交必须位于该分支的历史中。 |
+
+输入分支或 commit 会默认取消叠加本地修改。重新勾选即可加入暂存、未暂存、删除及未被 Git 忽略的新增文件。指定版本跟当前 HEAD 对同一路径有冲突时构建会指出路径。先把内存中的改动保存到磁盘。Git LFS 指针须先还原为实际资源文件。
+
+**远程同步** 在点击确认构建后发生。编辑器筛选项目配置、代码、运行时依赖和资源，按 32 KiB 分块，向已认证的 Worker 查询缺失块。完整清单表示当前文件集，删除的文件不会从旧任务继承。Worker 复核摘要，在独立目录里重建输入。重新排队沿用最初的快照，重新点击构建才采集最新改动。同步范围与上限见 [build-snapshot.ps1](../tools/build-snapshot.ps1)。默认排除 Editor、测试、构建输出、隐藏文件及常见密钥文件。不要在源码或资源中放置凭据。缓存含项目源码和资源，只注册可信构建机。单文件最多 256 MiB，单快照最多 1 GiB、32768 个文件。
+
+**多品牌与多 AppID** 先选目标平台，打开「源码与变体」，用「新建变体」或「复制变体」创建同一产品的多个发行版本。配置保存在 `Editor/build-variants.json`，可参考 [示例](../examples/build-variants.json)。构建只取当前选中的公开配置，不同步整个变体表。即便指定历史提交，也使用当前选择的变体，重试会固定该选择。
+
+- `id` 是唯一配置名，`brand` 区分品牌。应用名称和 SVG 图标在构建副本内替换。可在配置文件中设置 `version` 和 `build`，省略时沿用选定版本的工程值。
+- `applicationId` 是包标识。平台 `appId`、环境、市场、渠道和公开 HTTPS 接口供游戏或 SDK 读取，不会自动注册第三方应用。
+- 常规发行用 `none`，中国版号审核用 `cn-license` 和市场 `CN`，海外政府审核用 `government` 并指定市场。审核变体使用正式构建。审核选项用于区分产物，不会提交申请或自动判断监管要求。
+- 每个变体按平台、标识、环境、渠道、市场和审核类型独立管理资源版本与增量基线。请分别配置对应的发布源。任务日志及构建产物旁的 `.source.json` 记录来源，热更的来源记录保存在版本目录中。
+
+玩法代码可导入内置模块读取当前变体。下面两个函数可放入已有的玩法模块。
+
+```wang
+import "BuildVariant.wang" as App;
+@Version("1")
+pub fn PlatformAppId()->string{return App.AppId();}
+pub fn EnvironmentName()->string{return App.Environment();}
+```
+
+还可调用 `App.Id()`、`ApplicationId()`、`Brand()`、`Channel()`、`Market()`、`Review()` 和 `Endpoint()`。所有值都可被客户端读取，切勿填写密钥。
+
+### 注册和管理构建 Worker
+
+默认桌面安装只带客户端。本机首包、热更和运行无需 Worker，打开编辑器不会启动构建服务。**管理 Worker → 复制 Agent 部署指引** 只把文字放入剪贴板。由你把指引交给构建机上的 Agent，编辑器不登录远程主机、不使用 SSH、不发送部署请求。
+
+1. 在目标机上准备对应版本的 BlackEngine 源码、Wang Release 和目标平台工具链。将下例的 ID 替换为**原工程**的 applicationId，不是变体的包标识。无需预装游戏工程或配置 Git。目标机 Agent 在引擎源码根目录准备可执行文件，返回 `started=false` 和 SHA-256，准备阶段无需令牌，不启动服务或创建队列。
+
+```powershell
+pwsh -NoProfile -File ./tools/config-worker.ps1 -ApplicationId com.example.game -PrepareOnly
+```
+
+2. 需要接收构建任务时，在构建机进程环境设置 `BLACKENGINE_WORKER_TOKEN`，使用 24–128 位随机字母、数字或 `._~-`。通过本机密钥管理器提供令牌，不要将密钥粘贴到 Agent 对话中。显式运行以下命令，结束前台进程即可停止服务。
+
+```powershell
+pwsh -NoProfile -File ./tools/config-worker.ps1 -ApplicationId com.example.game -Port 6572
+```
+
+3. 服务只监听 127.0.0.1。跨机连接使用构建机上已有的受控 HTTPS 反向代理。编辑器所在机器用 `BLACKENGINE_WORKER_BUILDER_TOKEN` 提供同一令牌，然后启动编辑器。此处以注册名 `builder` 为例。
+4. 在 **管理 Worker** 填入 `builder` 和 HTTPS 服务地址。同机测试时可填写 `http://127.0.0.1:6572`。注册名以小写字母开头，最多 31 位，仅支持小写字母、数字和下划线。注册记录保存在用户目录的 `.blackengine/workers/`，仅含地址，凭据不写入工程。注册不会连接服务器，移除注册也不会卸载目标机上的程序。
+5. 点击左侧构建节点切换到 Worker，使用 **诊断与刷新** 获取平台、版本、队列和热更历史。返回构建后可提交首包或热更。任务按顺序运行，默认超时 1800 秒。暂停队列只阻止新任务启动。可查看状态和日志，取消排队中或运行中的任务，重新排队或下载并校验 ZIP。重复提交已成功的热更须提高版本号。单个 ZIP 上限 128 MiB。
+
+Worker 一次绑定一个工程。可继续用 `-Project` 绑定已有工程副本。新客户端对两种方式都自动同步，不会在不支持同步的旧服务上静默构建旧文件。任务、产物和用于增量与重试的对象缓存保存在构建机的 `.blackengine/config-worker/<applicationId>/`，可用 `-StateDirectory` 指定项目外目录。令牌持有人可以同步代码、触发构建、管理队列和下载产物，应限制给可信人员。
+
 ## 移动端导出
 
-保存可信的 Demo2D / Demo3D 玩法工程，按 **Ctrl+Shift+B** 打开 Build Settings。选择平台只切换设置，不执行项目代码。Play 仍使用 Windows 本地预览。
+保存可信的 Demo2D / Demo3D 玩法工程，打开 **文件 → 平台构建设置**。选择平台只切换设置，不执行项目代码。Play 的运行方式由工程类型决定。
 
 - **Android**：选 APK → Build APK，或 App Bundle → Build App Bundle。两者为开发签名，包含 arm64-v8a 和 x86_64。AAB 不能直接安装。切换到其他平台再回来时，保留本次会话的格式。
 - **iOS**：Export iOS Project 生成未签名的 BlackEngine-iOS.zip，在 Mac 上用 XcodeGen 与 Xcode 构建，不是 IPA。
@@ -37,7 +120,7 @@ Spine 预览合并间隔低于 16 毫秒的轮询。以每毫秒轮询一次持�
 
 ## 浏览器与小游戏导出
 
-打开 Build Settings，选择 **Web (WebGPU)** → **Export Web**。支持 Demo2D 和 Demo3D 玩法工程，导出到新的 `build/web-<id>`。通过 HTTPS 或 localhost 打开该目录的 index.html。切换目标不会启动游戏，也不会改变 Windows 图形接口。Play 仍在本机运行 Windows 玩家。
+打开 Build Settings，选择 **Web (WebGPU)** → **Export Web**。支持 Demo2D 和 Demo3D 玩法工程，导出到新的 `build/web-<id>`。通过 HTTPS 或 localhost 打开该目录的 index.html。切换目标不会启动游戏，也不会改变 Windows 图形接口。3D 单人 Play 使用本机编辑器视口。
 
 微信和抖音小游戏单独导出，只支持 Demo2D。三个目标均不会自动发布。成功后回到对应页可查看上次导出目录，点击 **Copy export path** 复制完整路径。记录仅保留在本次会话，各平台独立；失败不会覆盖上次成功记录。
 
@@ -49,7 +132,7 @@ Spine 预览合并间隔低于 16 毫秒的轮询。以每毫秒轮询一次持�
 
 ## Performance Debugger
 
-在带 gameplay 的 2D 或 3D 工程按 **Ctrl+P** 启动单人 Play，按 **Ctrl+7**（或 Window → Performance Debugger）打开。也可在 Project 标签栏右侧的 **⋮** 菜单选择 Performance，或 Game → Stats → Performance。它显示当前嵌入式 Windows 玩家的数据，不是编辑器重绘耗时。旧引擎未提供数据时请更新引擎并重新 Play。
+以下性能调试步骤仅适用于支持该协议的嵌入式 Windows 玩家。使用编辑器视口的 3D 单人 Play 见[对象快捷键](#对象快捷键)。启动嵌入式玩家后，按 **Ctrl+7**（或 Window → Performance Debugger）打开。也可在 Project 标签栏右侧的 **⋮** 菜单选择 Performance，或 Game → Stats → Performance。它显示当前嵌入式 Windows 玩家的数据，不是编辑器重绘耗时。旧引擎未提供数据时请更新引擎并重新 Play。
 
 - 浅蓝折线是两次成功呈现的时间间隔，黄线是 60 Hz 参考值。**Slowest** 选中保留范围内间隔最长的一帧。首帧没有上一次呈现，所以没有间隔。切后台、窗口遮挡和断点都可能拉长间隔。
 - 蓝柱是主线程经过的时间。下面分为输入与宿主、模拟、准备、绘制和呈现调用。CPU 时间包括这些阶段内的等待，不算帧尾限帧等待，**不是 GPU 执行时间**。绿色曲线是进程私有内存，约每半秒更新一次，不是显存或单帧分配。
@@ -201,6 +284,149 @@ Ctrl 可以在拖动中按下或松开，最后一次释放鼠标时的状态决
 
 ## 层级与对象
 
+### 对象快捷键
+
+在 3D 工程的 **Game 预览或单人 Play** 里按住 Ctrl。左键选中指针下最前面的 3D 网格，即使上方盖着 UI 也能选到。右键选中最上层 UI，在同一点重复点击可逐层轮选。移到新位置从最上层开始。空白处保留原选择。Hierarchy 会展开父级并定位到对象，Inspector 同步显示组件。独立的 Canvas 设计器也支持 Ctrl+右键轮选。Scene 视口仍保留 Ctrl 多选和穿透菜单。
+
+保存 3D 玩法工程后按 **Ctrl+P**，首次运行时确认信任。独立 Wang 进程执行已保存的 gameplay，编辑器收到角色位置、旋转、隐藏状态和镜头角度后绘制 Game。点击、暂停和单步都按最后显示的画面选取。Inspector 的“运行位置”或“画布位置”显示预览位置，Transform 保留源文件中的局部值。Ctrl 点击不推进模拟、不触发游戏动作，也不产生撤销记录。停止后保留所选对象，恢复编辑时的画面。
+
+这个单人 3D 路径使用编辑器的 OpenGL 视口，支持场景对象、绑定到角色槽的 UI 和[运行时实例](#运行时实例)。当前支持 WASD、Q/E、空格和 R。修改玩法代码后需停止再播放。独立 Windows 玩家提供的音频、手柄、后处理、热重载和帧调试未接入此路径。双开、2D 精灵和绕过对象系统直接绘制的像素不参与这套拾取。发布版不含快捷键和编辑器玩法进程。
+
+在 Hierarchy、Scene、Game 或对象 Inspector 有焦点时，按 Shift 加主键盘上的对应键。编辑文本或搜索时不会触发。
+
+| 键 | 创建模板 |
+| --- | --- |
+| 反引号 | GameObject，只带 RectTransform |
+| 1 | _Text，带 Text |
+| 2 | Image |
+| 3 | Button，带 Image 和 Button |
+| 4 | RawImage |
+| 5 | VirtualList，带 Image、ScrollRect 和 VirtualList，含 _Viewport 和 _Content 子级 |
+| 6 | DateTimePicker，日期和时间 |
+| 7 / 8 | DatePicker / TimePicker，分别只显示日期或时间 |
+| 9 / 0 | Toggle 开关 / Slider 滑条 |
+
+新对象选中后，下一次创建会以它为父级。未选中时优先使用启用的 Canvas，找不到时建在根层级。父级有自转等不兼容变换时，编辑器会提示并改用根层级。一次 Ctrl+Z 撤销整次创建，Ctrl+Y 重做，Ctrl+S 写入场景。
+
+按 **Ctrl+, → 对象快捷键**，可分别关闭选取和创建。例如把 Shift+6 的日期时间模板改为 `购买=Image+Button+ShopAction`，保存后该键会创建名为“购买”的按钮，并附上 ShopAction 类型名。填 `-` 禁用单键，点“重置”恢复默认。将 `Editor/project-settings.json` 纳入版本控制即可共享设置。首次保存需要确认信任项目。
+
+模板自动补入 RectTransform。组件名区分大小写，以英文字母或下划线开头，后续可含数字。每个模板限 96 字符，最多 12 个组件，含 RectTransform。不能重复组件，Text、Image、RawImage 只能选一个。Button 需要 Image，VirtualList 需要 ScrollRect。已授权的 Wang 编辑器扩展可从所选对象上下文的 `ui` 数组读取类型名。添加类型名不会加载项目脚本。
+
+创建仅在编辑模式生效。RawImage 显示默认色块，VirtualList 创建带遮罩的列表结构，业务数据和交互需由项目绑定。生成的 3D 网格包不包含这层编辑器 UI。用 `pwsh -NoProfile -File ./editor/tests/quick-keys.ps1` 在一次性工程中验证并保留截图。
+
+### 日期、时间和数值输入
+
+在 Game 内普通左击控件进行交互，Ctrl+右键仍用于选中。日历按系统语言显示简中、繁中或英语。左右单箭头切月，双箭头切年，Page Up / Page Down 切月，上下键调整分钟。Enter 确认，Esc 或点击面板外取消。日期以本地公历、24 小时制显示，首次打开时使用本机时间。静态预览中的试填值不写回场景。
+
+在运行时用 `session.objects.Spawn("Start","DateTimePicker",0)` 创建，调用 `session.objects.Get(handle).SetValue(202402281530)` 初始化。用户确认后，下一次玩法采样用 `Value()` 读取 `YYYYMMDDhhmm`。Toggle 为 0 或 1，Slider 为 0 到 100，点击轨道设值。暂停时输入会等待单步或继续播放。
+
+### 贴图生成器
+
+打开 **工具 → 贴图生成器**，选择棋盘、网格、砖墙、条纹、噪声或径向渐变。分辨率支持 128、256、512 和 1024。点击色块输入六位十六进制 RGB 后按 Enter。种子影响砖块明暗和噪声。打开透明蒙版时，亮度转换为 Alpha，前景色保留。预览下方显示目标路径，点 **导出 PNG** 后确认创建。已存在的文件不会覆盖，导出后可在 Project 的 assets 中找到贴图。
+
+### Debug 和技能指示器
+
+Scene 的 **Gizmos** 菜单可单独开启所选物体的包围盒和局部轴。**调试绘制** 与单人 Play 的 **Debug** 按钮控制同一层。调试线默认开启，不参与拾取，也不依照场景深度遮挡。技能范围独立显示，排查问题时可以关掉调试线并保留技能范围。
+
+打开 **工具 → 技能指示器**，可选圆形、圆环、扇形、直线。虚线圈代表施法距离，填色代表实际判定范围。点击网格瞄准，调整角度、宽度或内外半径。点 **显示到场景** 以当前选择的位置为起点预览，未选择时使用世界原点。预览仅本次会话有效。
+
+在 `gameplay.wang` 导入下列模块，给 Session 添加 `debug:Debug.Batch;` 和 `aim:skill.Indicator;`，构造时使用 `debug:Debug.New(),aim:skill.New()`。编辑器单人 Play 和独立 Player 打包都会在临时目录提供内置模块，无需复制源文件。也可以把 `core/Debug.wang` 的导入别名改成 `Gizmos`。
+
+```wang
+import "core/Debug.wang" as Debug;
+import "game/SkillIndicator.wang" as skill;
+```
+
+以下示例从原点向右前方瞄准。初始化时调用一次 `Configure`，在玩法帧中更新 `Aim`、`Draw` 和 `Contains`。
+
+```wang
+session.aim.Configure("cone",6.0,2.0,1.0,1.5,75.0);
+if(session.aim.Aim(0.0,0.0,3.0,-2.0)){
+    session.aim.Draw(session.debug,0.02,0x42caff);
+    let inside=session.aim.Contains(2.0,-1.0);
+}
+Debug.DrawRay(session.debug,0.0,0.0,0.0,3.0,0.0,-2.0,0xffbc63,0);
+```
+
+每次 `gameplay.frame` 前清理上一帧的临时绘制。最后一个参数为寿命，0 只显示当前帧，正值按模拟 tick 消耗。暂停时不消耗 tick。每个会话最多保留 4096 条记录，超出后 `session.debug.dropped` 增加。
+
+| 用途 | Debug 接口 |
+| --- | --- |
+| 屏幕消息 | `Log`、`LogWarning`、`LogError`、`Check`、`DrawScreenText` |
+| 定位和路径 | `DrawLabel`、`DrawLine`、`DrawRay`、`DrawArrow`、`DrawAxes`、`DrawCross`、`DrawDashedLine`、`DrawPath`、`DrawGrid` |
+| 形状 | `DrawCircle`、`DrawArc`、`DrawWireBox`、`DrawOrientedBox`、`DrawWireSphere`、`DrawCylinder`、`DrawCapsule`、`DrawCone`、`DrawFrustum` |
+| 管理 | `Group` 指定后续记录的分组，`SetVisible` 控制显示，`ClearGroup` 移除该组。分组操作保留技能轮廓。 |
+
+```wang
+Debug.Group(session.debug,"targeting");
+Debug.DrawLabel(session.debug,0.0,2.0,0.0,"Target",0xffcc66,0);
+Debug.Check(session.debug,session.debug.dropped==0,"Draw limit reached",0);
+Debug.Group(session.debug,"");
+```
+
+`Check` 只在条件为假时显示红字，玩法继续运行。坐标使用世界空间，屏幕文字使用相对视口左上角的像素。圆弧从 +Z 向 +X 按角度计量，旋转框和视锥的 yaw 用弧度。完整签名见 [Debug.wang](../../src/core/Debug.wang)。
+
+### 不进入 Play 也能绘制 Gizmos
+
+在工程根目录创建 `Editor/Gizmos.wang`，保存后打开 **Scene → Gizmos → 场景回调 OnDrawGizmos**。审查代码后点 **信任并预览 Gizmos**。只对本次打开的工程生效，打开工程、切换选区和构建不会自行启动脚本。再次点击菜单项会停止回调。代码编辑器中搜索 `OnDrawGizmos` 可查看示例。
+
+```wang
+import "core/Gizmos.wang" as G;
+@Version("1")
+
+pub fn OnDrawGizmos(g:G.Context){
+    if(g.name=="Spawn"){
+        G.DrawCircle(g.batch,g.x,g.y,g.z,2.0,0x44ddff,0);
+        g.LocalLine(0.0,0.0,0.0,0.0,1.5,0.0,0x44ddff);
+    }
+}
+
+pub fn OnDrawGizmosSelected(g:G.Context){
+    G.DrawWireSphere(g.batch,g.x,g.y,g.z,1.0,0xffad37,0);
+    G.DrawLabel(g.batch,g.x,g.y+1.2,g.z,g.name,0xffad37,0);
+}
+```
+
+两个函数都可单独定义。每次刷新，对层级中生效、没有隐藏的 3D 对象先调用 `OnDrawGizmos`，对当前选区内的每个对象再调用 `OnDrawGizmosSelected`。可以按 `g.id`（字符串）、`g.name`、`g.kind` 或 `g.layer` 过滤。UI 和隐藏对象不参与。编辑器传入对象快照，不会创建玩法 Session、推进物理或修改场景。工程脚本仍是本机代码，只运行可信项目。
+
+- `g.x/y/z` 是世界位置，`g.sx/sy/sz` 是世界缩放。局部线段用 `g.LocalLine`，或用 `g.WorldX/WorldY/WorldZ` 将局部点转为世界坐标。拖动时会采样当前视图的变换。
+- `g.selected` 表示精确选中，`g.frame` 和 `g.milliseconds` 分别是预览采样序号和启动后的毫秒数。预览约每秒更新 30 次，每次清空再绘制。不要跨对象保存复用的 `g`。
+- 保存入口脚本后自动重载。**调试绘制 Debug** 控制显示，关闭 **场景回调** 可终止进程。选择框与局部轴开关独立。
+- 没有 `Editor/Gizmos.wang` 时，可把同样的公开函数写进 `src/gameplay.wang`，也可沿用 `import "core/Debug.wang" as Debug;` 和 `Debug.Context`。一次预览只使用确认时显示的入口，切换入口需重新启用。建议把专用辅助函数和依赖留在编辑器文件中。开发包和正式包都自动排除这两个 Scene 回调，无需条件编译。
+
+### 独立 3D Player
+
+默认发布构建会移除对内置 Debug 模块的直接绘制、分组、屏幕日志和检查语句，包括实参求值。不要把修改玩法状态的代码放进这些参数。可以用 `Debug.Enabled()` 跳过昂贵的调试数据准备。正式包保留技能指示器、场景 UI 和 `objects:go.World` 中的动态 UI。Ctrl 拾取、Hierarchy、Inspector 和编辑手柄仅在编辑器可用。
+
+以下命令可在 macOS 上对同一份工程分别打正式包和开发包。其他目标替换平台名。开发包显式使用 `-Development`。
+
+```powershell
+pwsh -NoProfile -File ./tools/player.ps1 macos -Project ./MyGame -OutDir ./build/game
+pwsh -NoProfile -File ./tools/player.ps1 macos -Project ./MyGame -OutDir ./build/game-dev -Development
+```
+
+普通点击或触摸可操作开关、滑条和日期时间选择器。动态 Button 的 `Value()` 点击后为 1，处理后可用 `SetValue(0)` 复位，按钮标题保持原样。静态控件状态由当前会话持有。技能线按游戏相机投影，覆盖场景颜色，不参与深度测试。macOS 上运行 `pwsh -NoProfile -File ./tools/test-player-hud.ps1` 可检查双包字节码和 1920×1080 Metal 回读。
+
+### 运行时实例
+
+**Game 窗口**按 Ctrl+左键选择网格，Ctrl+右键轮选重叠控件。也可以直接点 Hierarchy 带绿色标记的行。运行时行显示 `@句柄`，例如 `@9` 和场景里的 `9` 是两个对象。可以按名称、类型、句柄或挂载组件名搜索。Inspector 只读显示局部变换、显示位置、控件尺寸、文字、组件开关和数值属性。对象销毁后清除其选择，重新生成的同名对象会获得新句柄。停止 Play 会清除临时对象。
+
+**在玩法中接入**。在 `gameplay.wang` 中添加 `import "GameObject.wang" as go;`，给现有 `Session` 加入 `objects:go.World;`，在 `start` 的构造表达式中加入 `objects:go.New()`。每个 Session 保留同一个 World。Play 会在临时编译目录中提供引擎的 GameObject 和 Component 模块，已有的项目副本优先。旧工程没有这个字段时，原有角色槽仍可用。单独编译项目时需要让这两份模块也能从玩法源码解析。
+
+在生成道具时调用一次以下代码。保留返回句柄，后续用 `Alive`、`Get`、`Destroy` 查询、修改或销毁实例。父句柄 `0` 表示根层级。
+
+```wang
+let world=session.objects;
+let pickup=world.Spawn("Pickup","cube",0);
+world.Get(pickup).Position(0.0,0.0,1.0);
+let hud=world.Spawn("HUD","RectTransform",0);
+let button=world.Spawn("Collect","Button",hud);
+world.Get(button).Rect(240,72);
+world.Get(button).Label("Collect");
+```
+
+3D 支持 `empty`、`cube`、`plane` 和 `pyramid`。UI 支持 `RectTransform`、`Text`、`Image`、`RawImage`、`Button`、`RectMask2D` 和 `VirtualList`。自定义组件实现引擎的 `Component` 接口，`Entity()` 返回所属实例句柄，调用 `world.Attach(c)` 挂载，`world.Detach(button,"Charge")` 卸载。检查器通过 `Enabled`、`PropCount`、`PropName`、`PropF64` 读取，不调用组件的 Tick。示例见 [Play 窗口测试](../tests/RuntimeFixture.wang.in)。
+
 **空物体（3D Scene）**：停止播放，在 Hierarchy 选择对象。创建后直接输入名称，Enter 确认，Esc 只取消改名，不会删除刚创建的对象。撤销创建用 Ctrl+Z。
 
 | 操作 | 结果 |
@@ -337,6 +563,8 @@ In single Game view, use the row under the tab for aspect, scale and play focus.
 这是**可用窗口内的等比预览**，不是指定尺寸的离屏渲染。比如选 1920×1080，实际客户区可能只有 640×360。WGL / D3D12 玩家直接接收新的客户区尺寸，并按游戏自身逻辑重新绘制；编辑器没有拉伸截图。不会模拟 DPI、刘海、安全区、系统性能或实际触控设备。若要修改导出分辨率，仍需编辑游戏设置并保存。切换画幅不发送暂停或单步命令；需要同一帧比较时先暂停，联机模式须等两席确认相同 tick。
 
 ## 嵌入播放
+
+3D 单人 Play 由[编辑器视口](#对象快捷键)直接绘制。下列原生窗口与热重载流程仅适用于支持 Windows 嵌入播放的玩家版本。
 
 在可信 gameplay 工程中保存设置和场景，点 ▶ 或按 **Ctrl+P**。首次播放点右下角 **信任并播放**，Esc 取消；授权仅保留到本次关闭工程。单人 Play 自动监听已保存的兼容 Wang 玩法和图中的资源，停止后结束监听。工具栏及空闲预览不显示热更开关。Console 可查看发布、编译及失败信息。F5 独立运行、F6 双开和发行构建不启动此监听。
 
@@ -545,7 +773,7 @@ ID 以英文字母开头，只用字母、数字和下划线，最多 32 个字�
 
 ### 在当前局试改 Framework233
 
-先在引擎仓按 `docs/project-framework.md` 将框架安装到可信项目。单人 Play 默认同时监听玩法和资源。仅需资源时使用 Tools → Asset Live。需要在单独窗口预览代码时，点 **Tools → Code Live / 工具 → 代码热更**，核对工程后确认本次授权；Esc 取消。需要匹配支持框架副本的 BlackEngine 工具链。
+先在引擎仓按 `docs/project-framework.md` 将框架安装到可信项目。默认的 3D 单人 Play 需要重新启动才能载入新代码。仅需资源时使用 Tools → Asset Live。需要在单独窗口预览代码时，点 **Tools → Code Live / 工具 → 代码热更**，核对工程后确认本次授权；Esc 取消。需要匹配支持框架副本的 BlackEngine 工具链。
 
 在项目自己的 `vendor/Framework233-BlackEngine/src/` 修改方法并保存。在 **Console** 搜索 `code-`：`code-ready` 只表示编译产物就绪，`code-accepted` 才表示玩家已接管。`code-failed` 或 `code-rejected` 时先修正源码再保存；要改字段、导入、文件集合或包版本，请先 Stop，再重新启动。别在监听期间升级框架。
 
@@ -553,7 +781,7 @@ ID 以英文字母开头，只用字母、数字和下划线，最多 32 个字�
 
 ### Windows 玩家图形 API
 
-在 GPU 实战项目中按 **Ctrl+Shift+B**。Windows Player 默认选择 **Direct3D 12**（要求 feature level 12_0），也可显式选择 **OpenGL 3.3 / WGL**。蓝色按钮标记当前选择。关闭面板保留选择，重新打开工程恢复 D3D12。切换不会触发构建或改写工程文件。软件模板使用自己的播放器。编辑器的 Scene 和界面仍使用 OpenGL。
+在 GPU 实战项目中打开 **文件 → 平台构建设置**。Windows Player 默认选择 **Direct3D 12**（要求 feature level 12_0），也可显式选择 **OpenGL 3.3 / WGL**。蓝色按钮标记当前选择。关闭面板保留选择，重新打开工程恢复 D3D12。切换不会触发构建或改写工程文件。软件模板使用自己的播放器。编辑器的 Scene 和界面仍使用 OpenGL。
 
 - Build、Verify、Build and Run 经可信引擎 `tools/templates.ps1` 传 `-GraphicsBackend wgl` 或 `-GraphicsBackend d3d12`。Live、代码热更在显式启动时向 `tools/live-graph.ps1` 传同一选择。Check、Test 和 Replay 不传该参数。请配合支持此参数的匹配版本引擎；缺少后端检查脚本时明确拒绝 D3D12，不自动降级。
 - 嵌入单开和双开先构建一次，锁定可执行文件后用 `tools/windows/check-profiles.ps1` 核对应用 ID、文件摘要及所选后端的实际 PE 导入。校验失败不启动。P1、P2 包括重启槽位共用这份已核验程序，仍使用各自档案。
@@ -594,12 +822,12 @@ pwsh -NoProfile -File verify-network-duo.ps1 -Mode state -GraphicsBackend d3d12 
 | 操作 | Windows |
 |---|---|
 | Scene / Game / Inspector / Hierarchy 查找 / Project | Ctrl+1 / 2 / 3 / 4 / 5 |
-| Console / 节点查找 / 命令搜索 | Ctrl+Shift+C / Ctrl+K / Ctrl+Shift+K |
+| Console / 全局搜索 / 命令搜索 | Ctrl+Shift+C / Ctrl+K / Ctrl+Shift+K |
 | 3D Scene 平移视图、平面移动、绕 Y 旋转、等比缩放、聚焦 | Q / W / E / R / F |
 | Inspector 搜索（已选中 GameObject） | Ctrl+Shift+F |
 | Inspector 位置、旋转 Y、缩放或颜色输入框的属性菜单 | Shift+F10 或菜单键 |
 | 使用指引 | F1 |
-| 项目设置 / 构建设置 | Ctrl+, / Ctrl+Shift+B |
+| 项目设置 / 构建配置（首包、热更） | Ctrl+, / Ctrl+Shift+B |
 | 保存、撤销、重做、构建 | Ctrl+S / Ctrl+Z / Ctrl+Y / Ctrl+B |
 | 嵌入单人播放或停止 / 暂停或继续 / 单步 | Ctrl+P / Ctrl+Shift+P / Ctrl+Alt+P |
 | 独立运行 / 双开（需确认） | F5 / F6 |
@@ -661,7 +889,7 @@ pwsh -NoProfile -File tools/new-damage-game.ps1 -Arcade -Project ../BlackEngine-
 
 ### 微信与抖音
 
-Ctrl+Shift+B → WeChat Mini Game 或 Douyin Mini Game → Export Mini Game。仅支持 Demo2D gameplay。两端只导出平台原生 WebGPU，宿主缺少可用设备会停止启动，不切换 WebGL；旧引擎须先更新。当前会话的 Build / Ctrl+B 使用选中平台，Play 仍为 Windows 本机预览。切回 Windows x64 即可恢复 PC 构建。没有 App ID 不会代填，导出仅供本地开发；在 Console 找到 output，导入相应开发者工具。依赖、应用标识、体积和验证说明见 [小游戏导出](../../BlackEngine/docs/mini-games.md)。
+文件 → 平台构建设置 → WeChat Mini Game 或 Douyin Mini Game → Export Mini Game。仅支持 Demo2D gameplay。两端只导出平台原生 WebGPU，宿主缺少可用设备会停止启动，不切换 WebGL；旧引擎须先更新。当前会话的 Build / Ctrl+B 使用选中平台，Play 仍为 Windows 本机预览。切回 Windows x64 即可恢复 PC 构建。没有 App ID 不会代填，导出仅供本地开发；在 Console 找到 output，导入相应开发者工具。依赖、应用标识、体积和验证说明见 [小游戏导出](../../BlackEngine/docs/mini-games.md)。
 
 验收：主窗口默认最大化，在 1920×1080 客户区检查两种导出面板、图集和 Inspector。运行 `pwsh -NoProfile -File tests/damage_ui.ps1 -TargetsOnly -Arcade` 可在独立工程验证两个实际导出和脏数据拦截。前台拖放、撤销和重开另用 `pwsh -NoProfile -File tests/damage_ui.ps1`，运行时需保持 QA 窗口位于前台。单 Game 合成检查用 `pwsh -NoProfile -File verify-solo.ps1 -Damage`。
 

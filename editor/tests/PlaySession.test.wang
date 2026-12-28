@@ -1,0 +1,103 @@
+import "../src/PlayWire.wang" as wire;
+import "../src/SceneGizmos.wang" as gizmos;
+import "../src/Selection.wang" as sel;
+import "../src/PlaySession.wang" as runtime;
+import "../src/Source.wang" as src;
+@Version("1")
+
+fn Rows()->List<string>{
+    return src.Rows(r#"{"format":"be.scene/1","nodes":[
+        {"id":4,"name":"Parent","mesh":"empty","actor":2,"position":[1,2,3],"scale":[1,1,1]},
+        {"id":9,"name":"Target","mesh":"cube","actor":2,"parent":4,"position":[0,1,0],"scale":[1,1,1],"rgb":"FFEEDD"},
+        {"id":23,"name":"Overlay","mesh":"empty","actor":1,"position":[10,20,0],"scale":[1,1,1],"ui":["RectTransform","Image"]}
+    ]}"#);
+}
+@Test
+fn PresentedPoseKeepsParentOffsetAndScreenSpace(){
+    let f=runtime.Frame();
+    Assert(f.Bind(Rows()));
+    f.poses.Set(0,Math.Pi()/2.0);f.poses.Set(8,3.0);f.poses.Set(10,2.0);
+    f.poses.Set(4,-4.0);f.poses.Set(5,2.0);f.Present();
+    let mesh=f.nodes.Get(1);let ui=f.nodes.Get(2);
+    AssertEq(mesh.id,"9");AssertEq(mesh.position,"[0,1,0]");
+    Assert(Math.Abs(mesh.px-5.0)<0.000001 && Math.Abs(mesh.pz+4.0)<0.000001);
+    AssertEq(mesh.py,3.0);AssertEq(ui.px,6.0);AssertEq(ui.py,22.0);
+    AssertEq(ui.id,"23");AssertEq(ui.position,"[10,20,0]");
+    f.poses.Set(11,100.0);f.tick+=1;
+    Assert(mesh.activeInHierarchy);
+    f.Present();Assert(!mesh.activeInHierarchy && ui.activeInHierarchy);
+    f.poses.Set(11,0.0);f.poses.Set(7,100.0);f.tick+=1;f.Present();
+    Assert(mesh.activeInHierarchy && !ui.activeInHierarchy);
+}
+@Test
+fn FramesNeverAccumulateRotationsOrTouchAuthoredState(){
+    let f=runtime.Frame();let rows=Rows();let source=rows.Join(",");
+    Assert(f.Bind(rows));
+    f.poses.Set(11,Math.Pi()/2.0);f.Present();
+    Assert(Math.Abs(f.nodes.Get(1).axes.xx)<0.000001);
+    f.tick+=1;f.Present();Assert(Math.Abs(f.nodes.Get(1).axes.xx)<0.000001);
+    f.poses.Set(11,0.0);f.tick+=1;f.Present();
+    AssertEq(f.nodes.Get(1).axes.xx,1.0);AssertEq(rows.Join(","),source);
+}
+
+fn Instance(out:wire.Stream,key:int64,parent:int64,name:string,kind:string){
+    out.Put(key);out.Put(parent);out.Text(name);out.Text(kind);out.Put(1);
+    out.Real(1.0);out.Real(0.0);out.Real(0.0);
+    out.Real(0.0);out.Real(0.0);out.Real(0.0);
+    out.Real(1.0);out.Real(1.0);out.Real(1.0);
+    out.Put(0xffffff);out.Put(0);out.Put(0);out.Text("");
+}
+@Test
+fn DynamicTreeAndReadOnlySnapshot(){
+    let f=runtime.Frame();Assert(f.Bind(Rows()));
+    let p=wire.New();p.view=Ptr.Alloc(4096);
+    let out=wire.Stream();out.Begin(p,true);out.Put(3);
+    Instance(out,4,0,"Root","empty");Instance(out,8,0,"Label","Text");Instance(out,9,4,"角色","cube");
+    out.Put(1);out.Put(9);out.Text("Health");out.Put(1);out.Put(1);out.Text("hp");out.Real(99.0);
+    out.Commit();out.Begin(p,false);
+    Assert(f.live.Receive(out));AssertEq(f.live.Current().rows.Len(),0);
+    f.Present();Assert(f.valid);AssertEq(f.nodes.Len(),6);
+    let t=f.live.Current();AssertEq(t.rows.Get(2).name,"角色");AssertEq(t.order.Get(1),2);
+    AssertEq(f.nodes.Get(5).id,"@9");AssertEq(f.nodes.Get(5).px,2.0);
+    AssertEq(f.nodes.Get(1).id,"9");AssertEq(f.nodes.Get(1).px,1.0);
+    f.live.Select("@9");AssertEq(f.live.Filter("health"),0);AssertEq(f.live.visible.Len(),1);
+    f.live.Toggle("@4");AssertEq(f.live.Filter(""),-1);
+    f.live.Expand("@9");AssertEq(f.live.Filter(""),1);
+    // A malformed response must not invalidate the displayed selection.
+    out.Begin(p,true);out.Put(1);Instance(out,4,7,"Orphan","cube");out.Put(0);out.Commit();
+    out.Begin(p,false);Assert(!f.live.Receive(out));AssertEq(f.live.active,"@9");
+    out.Begin(p,true);out.Put(2);Instance(out,4,0,"A","cube");Instance(out,4,0,"B","cube");out.Put(0);out.Commit();
+    out.Begin(p,false);Assert(!f.live.Receive(out));AssertEq(f.live.Current().rows.Len(),3);
+    out.Begin(p,true);out.Put(0);out.Put(0);out.Commit();out.Begin(p,false);
+    Assert(f.live.Receive(out));f.tick+=1;f.Present();
+    AssertEq(f.live.active,"");AssertEq(f.nodes.Len(),3);
+    Ptr.Free(p.view);
+}
+
+@Test
+fn SceneCallbacksUseVisibleWorldAndSelection(){
+    let frame=runtime.Frame();Assert(frame.Bind(Rows()));
+    let p=wire.New();p.view=Ptr.Alloc(2048);
+    let out=wire.Stream();out.Begin(p,true);
+    let ids:List<string> = ["4","9","23"];
+    let chosen=sel.Bind(ids,ids,"9","4");
+    Assert(gizmos.Snapshot(out,frame.nodes,chosen,5,120));
+    out.Commit();out.Begin(p,false);
+    AssertEq(out.Take(),5);AssertEq(out.Take(),120);AssertEq(out.Take(),2);
+    for i in 0..2{
+        AssertEq(out.String(""),ids.Get(i as int32));out.String("");out.String("");out.Take();
+        AssertEq(out.Take(),1);
+        AssertEq(out.Number(),1.0);AssertEq(out.Number(),2.0+(i as float64));AssertEq(out.Number(),3.0);
+        for j in 0..12{out.Number();}
+    }
+    Assert(out.ok && out.at==out.limit);
+    frame.nodes.Get(0).hidden=true;frame.nodes.Get(1).activeInHierarchy=false;
+    out.Begin(p,true);Assert(gizmos.Snapshot(out,frame.nodes,sel.Empty(),6,150));out.Commit();
+    out.Begin(p,false);out.Take();out.Take();AssertEq(out.Take(),0);
+    let preview=gizmos.New();Assert(!preview.enabled && !preview.Active());
+    preview.Enable("/trusted");Assert(preview.enabled && !preview.Active());
+    Assert(!preview.Matches(chosen,"",0));
+    preview.Tick("/other","","",frame.nodes,chosen,"",0,true,222,false);
+    Assert(!preview.enabled && !preview.Active());
+    Ptr.Free(p.view);
+}

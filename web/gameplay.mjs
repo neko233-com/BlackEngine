@@ -1,3 +1,4 @@
+import {Logger} from "./logger.mjs";
 // wang-embed Web gameplay ABI adapter (BE-GAME/1).
 // The packaged gameplay.wasm is the current Wang Release wasm runtime followed
 // by a BEWANG-BUNDLE/1 marker and the compiled Wang source bundle. Simulation
@@ -49,6 +50,15 @@ export function createSettledPoseCache(runFrame) {
   };
 }
 
+// Reconstructing a session replays startup. Only the first initialization
+// should be visible to the player.
+export function forwardGameLogs(lines, started) {
+  const begin = started ? lines.indexOf("BE-LOG-FRAME/1") + 1 : 0;
+  for (let i = begin; i < lines.length; i++) {
+    if (lines[i].startsWith("[BE:")) Logger.fromWang(lines[i]);
+  }
+}
+
 export default async function load({wasmBinary}) {
   const {wasm: runtime, bundle} = splitBundle(wasmBinary);
   const decoder = new TextDecoder();
@@ -65,14 +75,28 @@ export default async function load({wasmBinary}) {
   });
   const w = instance.exports;
   const memory = w.memory;
-  const payload = new TextEncoder().encode(JSON.stringify(bundle));
+  const json=JSON.stringify(bundle);
+  const payload = new TextEncoder().encode(json);
+  const entry=bundle.files.find(file=>file.name===bundle.entry);
+  const fx=entry?.source?.includes('"BE-FX/1 "')
+    ? (await import("./particles.mjs")).wangBatch(entry.source.includes("// BE-CANVAS")) : null;
+  const hud=entry?.source?.includes('Io.Println("BE-HUD/1 ') ? {tap:0,commands:"",width:0,height:0} : null;
   const allocs = new Map();
   let cursor = 0;
   let speed = 0;
-  let bundlePtr = 0, lastSprite = null;
+  let bundlePtr = 0, lastSprite = null, started = false;
 
   function run(ticks, buttons) {
     host.input = ticks * 256 + (buttons % 256);
+    if (hud && !started) {
+      const now=new Date(), lang=globalThis.navigator?.language || "en";
+      const locale=/^zh-(TW|HK|MO|Hant)/i.test(lang)?2:/^zh/i.test(lang)?1:0;
+      const date=now.getFullYear()*1e8+(now.getMonth()+1)*1e6+now.getDate()*1e4+now.getHours()*100+now.getMinutes();
+      host.input=(date*4+locale)*512;
+    } else if(hud) {
+      host.input+=hud.tap*65536;
+      hud.tap=0;
+    }
     host.output = "";
     host.error = "";
     if (!bundlePtr) {
@@ -83,7 +107,23 @@ export default async function load({wasmBinary}) {
     const status = w.wang_run_bundle(bundlePtr, payload.length);
     if (status !== 0 || host.error) throw Error(host.error || "Wang gameplay exited " + status);
     const lines = host.output.trim().split(/\r?\n/);
+    forwardGameLogs(lines, started);
+    started = true;
+    if (hud) {
+      const begin=lines.findIndex(line=>line.startsWith("BE-HUD/1 "));
+      const end=lines.indexOf("BE-HUD-END",begin+1);
+      if (begin<0 || end<=begin) throw Error("Missing gameplay HUD");
+      const [,width,height]=lines[begin].split(" ").map(Number);
+      hud.width=width;hud.height=height;hud.commands=lines.slice(begin+1,end).join("\n");
+    }
     const poseLine = lines.find(l => l.startsWith("BE-GAME/1"));
+    if (fx) fx.read(lines.find(l=>l.startsWith("BE-FX/1 ")));
+    const live=lines.find(line=>line.startsWith("BE-LIVE/1 "));
+    if(live && typeof window!=="undefined"){
+      const detail=live.slice(10).split(" ").map(Number);
+      if(detail.length>32768 || !detail.every(Number.isFinite)) throw Error("Invalid Live2D frame");
+      window.dispatchEvent(new CustomEvent("be-live-frame",{detail}));
+    }
     if (!poseLine) throw Error("invalid BE-GAME/1 output: " + host.output.slice(0, 80));
     const out = poseLine.split(/\s+/).slice(1).map(Number);
     if (out.length !== 68 || out.some(v => !Number.isFinite(v))) throw Error("invalid BE-GAME/1 pose length");
@@ -104,6 +144,7 @@ export default async function load({wasmBinary}) {
   const poseCache = createSettledPoseCache(run);
 
   const api = {
+    hud,
     get memory() { return memory; },
     get HEAPU8() { return new Uint8Array(memory.buffer); },
     get HEAPF32() { return new Float32Array(memory.buffer); },
@@ -160,5 +201,6 @@ export default async function load({wasmBinary}) {
     _BEGameSpeed(handle, value) { if (handle !== 1 || !Number.isInteger(value) || value < 0 || value > 4) return 0; speed = value; return 1; },
     _BEWangHost: "wang-embed/1",
   };
+  if (fx) fx.attach(api);
   return api;
 }

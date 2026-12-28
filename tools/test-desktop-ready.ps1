@@ -14,13 +14,9 @@ if ($Out) {
     $Out=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Out)
     if ([IO.Path]::Exists($Out)) {throw 'Release staging requires a new output directory'}
 }
-function Assert-BeAgentRefusal([string]$Command,[string]$Expected) {
-    try { $null=& $Command agent tools }
-    catch {
-        if ($_.Exception.Message -cne $Expected) { throw }
-        return
-    }
-    throw "Expected Agent refusal: $Expected"
+function Assert-BeAgentRefusal([string]$Command){
+    $report=& $Command agent tools | ConvertFrom-Json
+    if(!$LASTEXITCODE -or $report.ok -or $report.error -notmatch 'installed tool|tool verification'){throw 'Missing agent must never run or auto-compile'}
 }
 function Assert-BePortableApp([string]$File,[string[]]$ForbiddenRoots) {
     # Validate compiler-generated references without loading a full image.
@@ -53,18 +49,21 @@ $keys=@('WANG_HOME','WANG_EXE','CC','TARGET_CC','BLACKENGINE_MIRROR','BLACKENGIN
 foreach ($key in $keys) { $before[$key]=[Environment]::GetEnvironmentVariable($key) }
 $service=$null
 try {
-    $selected=(Get-FileHash -LiteralPath (Get-Wang -WangExe $WangExe)).Hash
+    . "$PSScriptRoot/../editor/tools/resolve-compiler.ps1"
+    $selected=if ($WangExe) { Resolve-EditorCompiler $WangExe } else { Resolve-EditorCompiler }
+    $compilerMirror=Split-Path $selected
+    $selected=(Get-FileHash -LiteralPath $selected).Hash
     $clock=[Diagnostics.Stopwatch]::StartNew()
     $build=& $dist -Action Stage -Profile Full -Out $staged -WangExe $WangExe | ConvertFrom-Json
     $buildMs=$clock.ElapsedMilliseconds
-    if (!$build.ok -or $build.apps.Count -ne 12 -or $build.compiler -ne $selected) {throw 'Incomplete or inconsistent Full profile'}
+    if (!$build.ok -or $build.apps.Count -ne 10 -or ($build.apps -match '^(pet|reef|dungeon)$') -or $build.compiler -ne $selected) {throw 'Incomplete or inconsistent Full profile'}
     foreach ($app in 'agent','gltf-inspect','package-inspect','module-pack') {
         if ($app -cnotin $build.apps) {throw "Missing authoring app $app"}
     }
     $bundle="$staged/bootstrap/$($build.target)"
     $roots=@((Split-Path $PSScriptRoot),$HOME,$env:USERPROFILE)
     foreach ($image in Get-ChildItem -LiteralPath "$bundle/bin" -File) {Assert-BePortableApp $image.FullName $roots}
-    foreach ($image in Get-ChildItem -LiteralPath $bundle -Filter 'blackengine-wang-*' -File) {Assert-BePortableApp $image.FullName $roots}
+    if (Get-ChildItem -LiteralPath $bundle -Filter 'blackengine-wang-*' -File) {throw 'Unexpected bundled compiler'}
     $service=Start-BeLocalGitHttp -Work $base -DelayMs 150
     $a,$b=$service.Repos
     $client=[IO.Directory]::CreateDirectory("$base/Consumer 甲").FullName
@@ -83,21 +82,21 @@ try {
     Push-Location -LiteralPath $client
     try {
         if (Get-Command git,cc,wang,node,curl -CommandType Application -ErrorAction SilentlyContinue) {throw 'Unexpected tool on consumer PATH'}
-        $be="$staged/tools/be.ps1"
-        # Only the disposable manifest is changed. Neither a missing executable
-        # nor a profile without Agent may try source compilation or setup.
-        $incomplete=[IO.Directory]::CreateDirectory("$base/Agent unavailable").FullName
-        $savedBundle=$env:BLACKENGINE_BUNDLE
-        try {
-            $env:BLACKENGINE_BUNDLE=$incomplete
-            $manifest="$incomplete/runtime.json"
-            [IO.File]::Copy("$bundle/runtime.json",$manifest)
-            Assert-BeAgentRefusal $be 'Installed application missing or hash mismatch: agent'
-            $partial=[IO.File]::ReadAllText($manifest) | ConvertFrom-Json -AsHashtable -DateKind String
-            $null=$partial.apps.Remove('agent')
-            [IO.File]::WriteAllText($manifest,($partial | ConvertTo-Json -Depth 5 -Compress))
-            Assert-BeAgentRefusal $be 'Agent CLI unavailable. Use an intact Full desktop installation.'
-        } finally { $env:BLACKENGINE_BUNDLE=$savedBundle }
+        $be="$staged/$(Get-BeExecutableName be)"
+        if(Get-ChildItem $staged -Recurse -File | Where-Object Extension -in '.ps1','.psm1','.psd1'){throw 'Unexpected shell entry in native install'}
+        # A separate, deliberately incomplete installation must refuse either
+        # an absent agent or an executable with the wrong digest.
+        $bad="$base/Agent unavailable"
+        $dir="$bad/bootstrap/$($build.target)"
+        [void][IO.Directory]::CreateDirectory("$bad/tools")
+        [void][IO.Directory]::CreateDirectory("$dir/bin")
+        $copy="$bad/$(Get-BeExecutableName be)"
+        [IO.File]::Copy($be,$copy)
+        [IO.File]::Copy("$staged/tools/downloads.lock.json","$bad/tools/downloads.lock.json")
+        [IO.File]::Copy("$bundle/runtime.json","$dir/runtime.json")
+        Assert-BeAgentRefusal $copy
+        [IO.File]::WriteAllText("$dir/bin/$(Get-BeExecutableName AgentCli)",'wrong')
+        Assert-BeAgentRefusal $copy
         # The first process must not need a compiler, a source tree or setup.
         # Compose two parts in memory and undo/redo them as one transaction.
         $tools=& $be agent tools | ConvertFrom-Json
@@ -124,12 +123,12 @@ try {
         $next=& $be editor startup-check | ConvertFrom-Json
         $startMs=$clock.ElapsedMilliseconds
         if (!$first.ok -or !$first.created -or $next.created -or !$next.ok -or $first.project -cne $next.project -or
-            ![IO.File]::Exists("$private/BlackEngine/Projects/Demo3D/assets/main.scene")) { throw 'First run or project reuse failed' }
+            ![IO.File]::Exists("$private/BlackEngine/Projects/Untitled/assets/main.scene")) { throw 'First run or project reuse failed' }
         $guide="$($first.project)/AGENTS.md"
         if ((Get-FileHash -LiteralPath $guide).Hash -cne (Get-FileHash -LiteralPath "$staged/templates/PROJECT-DESKTOP-AGENTS.md").Hash) {
-            throw 'The seed did not provide the installed-project Agent instructions'
+            throw 'The new project did not receive the installed-project Agent instructions'
         }
-        # Only edit the isolated, newly created starter. The seed and installation
+        # Only edit the isolated, newly created starter. The installation
         # must remain byte-identical. This must work before a compiler is set up.
         $features=& $be editor inspect $first.project agent | ConvertFrom-Json
         $settings=& $be editor inspect $first.project game | ConvertFrom-Json
@@ -143,6 +142,13 @@ try {
         if ($applied.revision -cne $preview.nextRevision -or $applied.value.speed -ne $speed) {throw 'Installed agent application differs from preview'}
         # Exercise a local multi-node transaction before setup in the same
         # disposable starter. No project paths or source scripts cross the wire.
+        $sceneFile="$($first.project)/assets/main.scene"
+        $scene=Get-Content -LiteralPath $sceneFile -Raw | ConvertFrom-Json -AsHashtable
+        if ($scene.nodes.Count -ne 1 -or (Test-Path "$($first.project)/src/gameplay.wang")) { throw 'Expected a blank starter' }
+        foreach ($id in 1,2) {
+            $scene.nodes+=@{id=$id;name="Cube $id";mesh='cube';position=@($id,1,0);scale=@(1,1,1);rgb='FFFFFF'}
+        }
+        $scene | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $sceneFile
         $page=& $be editor inspect $first.project scene --query cube --limit 2 | ConvertFrom-Json -DateKind String
         if ($features.batch.option -cne '--edits' -or $page.items.Count -ne 2) { throw 'Missing scene batch capability or nodes' }
         $edits=ConvertTo-Json -Compress -InputObject @(
@@ -162,15 +168,19 @@ try {
             throw 'Installed scene batch did not match the planned revision'
         }
         $clock.Restart()
+        $cold=& $be wang status | ConvertFrom-Json
+        if ($cold.installed) {throw 'Editor or Agent eagerly installed the compiler'}
+        $compiler=& $be wang download --offline --mirror $compilerMirror | ConvertFrom-Json
+        if ($compiler.cacheHit -or $compiler.source -ne 'mirror' -or $compiler.sha256 -ne $selected) {throw 'Wrong standalone compiler'}
         $ready=& $be setup --offline --jobs 2 | ConvertFrom-Json
         $verified=& $be setup --offline --verify | ConvertFrom-Json
         $setupMs=$clock.ElapsedMilliseconds
-        if ($ready.cacheHit -or !$verified.cacheHit -or $ready.runtime -cne $verified.runtime -or
+        if (!$ready.cacheHit -or !$verified.cacheHit -or $ready.runtime -cne $verified.runtime -or
             (Get-FileHash -LiteralPath $verified.wangExe).Hash -ne $build.compiler) { throw 'Isolated offline toolchain mismatch' }
         $env:WANG_EXE="$base/not-a-compiler"
         try {
-            $resolved=& { . "$staged/scripts/guard.ps1"; Get-Wang -WangExe "$base/other-compiler" }
-            if ($resolved -cne $verified.wangExe) {throw 'Installed resolution unexpectedly selected an external compiler'}
+            $resolved=(& $be wang verify | ConvertFrom-Json).wangExe
+            if ($resolved -cne $verified.wangExe) {throw 'Installed compiler resolution selected an external executable'}
         } finally { $env:WANG_EXE=$null }
         $diag=& $be doctor | ConvertFrom-Json
         if (!$diag.ok -or $diag.origin -cne 'Installed') {throw "Desktop probe failed: $($diag | ConvertTo-Json -Compress)"}

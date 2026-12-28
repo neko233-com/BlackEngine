@@ -9,6 +9,29 @@ private final class WangGameState {
     var designWidth: Int64 = 0
     var designHeight: Int64 = 0
     private var lastCallStatus: Int32 = Int32(WANG_OK.rawValue)
+    private var hasLogger = true
+    private var viewHandle: UInt64 = 0
+    private var hasHud = true
+    func hud(_ packet: Int64) -> String {
+        guard let engine, hasHud else { return "" }
+        if viewHandle == 0 {
+            let parts = Calendar(identifier: .gregorian).dateComponents([.year, .month, .day, .hour, .minute], from: Date())
+            let day = ((parts.year ?? 2000) * 100 + (parts.month ?? 1)) * 100 + (parts.day ?? 1)
+            var now = WangValue()
+            now.kind = Int32(WANG_KIND_INT.rawValue)
+            now.i = Int64(day * 10000 + (parts.hour ?? 0) * 100 + (parts.minute ?? 0))
+            guard call("", "project_hud_open", [now]) != nil else { hasHud = false; return "" }
+            viewHandle = wang_embed_result_handle(engine)
+            guard viewHandle != 0 else { hasHud = false; return "" }
+        }
+        var game = WangValue()
+        game.kind = Int32(WANG_KIND_HANDLE.rawValue); game.u = session
+        var state = game; state.u = viewHandle
+        var input = WangValue(); input.kind = Int32(WANG_KIND_INT.rawValue); input.i = packet
+        guard let out = call("", "project_hud", [game, state, input]), out.kind == Int32(WANG_KIND_STR.rawValue),
+              let data = out.s, out.s_len > 0, out.s_len <= 524288 else { return "" }
+        return String(decoding: UnsafeRawBufferPointer(start: data, count: out.s_len), as: UTF8.self)
+    }
     private var textWrapperWarning = false
     private var layoutWrapperWarning = false
 
@@ -114,6 +137,17 @@ private final class WangGameState {
             guard wang_embed_value_get_index(e, h, i, &v) == Int32(WANG_OK.rawValue) else { return 0 }
             pose[i] = Float(v.f)
         }
+        if hasLogger {
+            var mask = WangValue()
+            mask.kind = Int32(WANG_KIND_INT.rawValue)
+            mask.i = Int64(GameLogger.mask)
+            if let logs = call("", "project_logs", [mask]), logs.kind == Int32(WANG_KIND_STR.rawValue) {
+                if let data = logs.s, logs.s_len > 0, logs.s_len <= 65536 {
+                    let bytes = UnsafeRawBufferPointer(start: data, count: logs.s_len)
+                    GameLogger.receive(String(decoding: bytes, as: UTF8.self))
+                }
+            } else { hasLogger = false }
+        }
         return 1
     }
 
@@ -150,7 +184,7 @@ private final class WangGameState {
         guard call("", "project_texts", [s, wv, hv]) != nil else {
             if lastCallStatus == Int32(WANG_ERR_NO_FUNCTION.rawValue) {
                 if !textWrapperWarning {
-                    NSLog("BlackEngine: project_texts is not exported; gameplay text overlay is disabled")
+                    GameLogger.write(.warn, "BlackEngine: project_texts is not exported; gameplay text overlay is disabled")
                     textWrapperWarning = true
                 }
                 return 0
@@ -184,7 +218,7 @@ private final class WangGameState {
         guard let result = call("", "project_layout", args) else {
             if lastCallStatus == Int32(WANG_ERR_NO_FUNCTION.rawValue) {
                 if !layoutWrapperWarning {
-                    NSLog("BlackEngine: project_layout is not exported; safe-area gameplay layout is unchanged")
+                    GameLogger.write(.warn, "BlackEngine: project_layout is not exported; safe-area gameplay layout is unchanged")
                     layoutWrapperWarning = true
                 }
                 return 1
@@ -344,6 +378,15 @@ public func BEGameDestroy(_ game: UnsafeMutableRawPointer?) {
 @_cdecl("BEGameSpeed")
 public func BEGameSpeed(_ game: UnsafeMutableRawPointer?, _ speed: Int32) -> Int32 {
     WangGames.shared.lookup(game)?.sync { $0.setSpeed(speed) } ?? 0
+}
+
+func BEGameHud(_ game: UnsafeMutableRawPointer, _ packet: Int64) -> String {
+    var result = ""
+    _ = WangGames.shared.lookup(game)?.sync { state in
+        result = state.hud(packet)
+        return 1
+    }
+    return result
 }
 
 @_cdecl("BEGameFrame")

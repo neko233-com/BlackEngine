@@ -38,6 +38,13 @@ $serverProc = $null
 $ownerProc = $null
 try {
     $cfgPath = Join-Path $run.FullName 'remote-build.json'
+    # Inspecting the optional service must neither create a config nor serve.
+    $launcher=Get-Content -LiteralPath "$root/scripts/editor.ps1" -Raw
+    Assert-True ($launcher -notmatch 'Start-BeRemoteBuild|remote-build\.ps1|config-worker\.ps1|RemoteBuildServer\.wang') 'Editor must never host a build queue'
+    $defaults=& "$root/tools/remote-build.ps1" -Config $cfgPath | ConvertFrom-Json
+    Assert-True (!$defaults.enabled -and !$defaults.allowLan -and $defaults.bind -ceq '127.0.0.1' -and ![IO.Path]::Exists($cfgPath)) 'Read-only local defaults'
+    $idle=& "$root/tools/remote-build.ps1" -Mode serve -Config $cfgPath | ConvertFrom-Json
+    Assert-True ($idle.disabled -and ![IO.Path]::Exists($cfgPath)) 'Fresh config should stay disabled'
     [IO.File]::WriteAllText($cfgPath, (@{
         format = 'be.remote-build/1'; enabled = $true; bind = '127.0.0.1'; port = $port
         password = 'root'; token = 'ci-secret'; allowLan = $false

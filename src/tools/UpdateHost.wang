@@ -1,0 +1,163 @@
+// OS services for explicit updates. The release policy, route selection and
+// rollback metadata are in SelfUpdate. No shell expressions or install hooks.
+import os;
+import "RemoteBuildProtocol.wang" as proto;
+@Version("1")
+fn Tool(name:string)->string{
+    if(os.platform()=="windows"){return os.env("SystemRoot")+"/System32/"+name+".exe";}
+    return "/usr/bin/"+name;
+}
+fn Ok(j:json)->bool{return Json.AsBool(Json.Get(j,"ok"));}
+fn Str(j:json,key:string)->string{let v=Json.Get(j,key);if(Json.Type(v)=="string"){return Json.AsString(v);}return "";}
+fn Success(r:json)->bool{return Json.Type(Json.Get(r,"code"))=="int" && Json.AsI64(Json.Get(r,"code"))==0;}
+fn Safe(file:string)->bool{
+    if(file=="" || file.Contains("..") || file.Contains("\n") || file.Contains("\r")){return false;}
+    var prefix="";
+    for name in file.Replace("\\","/").Split("/"){
+        if(prefix==""){prefix=name;}else{prefix+="/"+name;}
+        if(name=="" && file.StartsWith("/")){prefix="/";continue;}
+        let info=Sys.FsStat(prefix,false);
+        if(Ok(info) && Json.AsBool(Json.Get(info,"value.is_symlink"))){return false;}
+    }
+    return true;
+}
+fn Allowed(url:string)->bool{
+    return (url.StartsWith("https://") || url.StartsWith("http://127.0.0.1:")) && !url.Contains("@") &&
+        !url.Contains("\\") && !url.Contains("\r") && !url.Contains("\n");
+}
+fn File(file:string)->bool{
+    let r=Sys.FsStat(file,false);
+    return Ok(r) && Json.AsBool(Json.Get(r,"value.is_file"));
+}
+fn Exists(file:string)->bool{
+    let r=Sys.FsExists(file);return Ok(r) && Json.AsBool(Json.Get(r,"value"));
+}
+fn Parent(file:string)->string{
+    var last:int32=0;
+    for i in 0..file.Len(){if(file.Substr(i as int32,1)=="/"){last=i as int32;}}
+    return file.Substr(0,last);
+}
+pub fn Fetch(url:string,to:string)->string{
+    if(!Allowed(url) || os.env("BLACKENGINE_OFFLINE")=="1"){return "";}
+    let args:List<string> = ["-q","-fsSL","--max-time","300","--proto-redir","=https","--max-filesize","134217728","-A","BlackEngine-Update/1"];
+    if(to!=""){args.Push("-o");args.Push(to);}
+    args.Push(url);
+    let r=Sys.Exec(Tool("curl"),args,os.cwd());
+    if(!Success(r)){return "";}
+    if(to!=""){return "saved";}
+    return Str(r,"stdout");
+}
+pub fn Digest(path:string)->string{
+    if(!Safe(path) || !File(path)){return "";}
+    var tool="shasum";let args:List<string> = List.New();
+    if(os.platform()=="windows"){tool="certutil";args.Push("-hashfile");args.Push(path);args.Push("SHA256");}
+    else{
+        if(os.platform()=="macos"){args.Push("-a");args.Push("256");}else{tool="sha256sum";}
+        args.Push(path);
+    }
+    let r=Sys.Exec(Tool(tool),args,os.cwd());
+    if(!Success(r)){return "";}
+    for line in Str(r,"stdout").Split("\n"){
+        let text=line.Trim().ToLower().Replace(" ","");
+        if(text.Len()>=64){
+            let hash=text.Substr(0,64);var valid=true;
+            for i in 0..64{if(!"0123456789abcdef".Contains(hash.Substr(i as int32,1))){valid=false;}}
+            if(valid){return hash;}
+        }
+    }
+    return "";
+}
+fn SafeMember(name:string)->bool{
+    if(name=="" || name.StartsWith("/") || name.Contains("\\") || name.Contains(":") || name.Contains("..") || name.Contains("\r")){return false;}
+    for part in name.Split("/"){if(part==".git" || part==".be" || part==".be-update.json"){return false;}}
+    return true;
+}
+pub fn Extract(file:string,to:string)->bool{
+    if(!Safe(file) || !Safe(to) || Exists(to) || !File(file)){return false;}
+    let list=Sys.Exec(Tool("tar"),["-tf",file],os.cwd());
+    let info=Sys.Exec(Tool("tar"),["-tvf",file],os.cwd());
+    if(!Success(list) || !Success(info)){return false;}
+    for row in Str(list,"stdout").Trim().Split("\n"){if(!SafeMember(row.Trim())){return false;}}
+    for row in Str(info,"stdout").Trim().Split("\n"){
+        if(!row.StartsWith("-") && !row.StartsWith("d")){return false;}
+    }
+    if(!Ok(Sys.FsMkdir(to))){return false;}
+    return Success(Sys.Exec(Tool("tar"),["-xf",file,"-C",to],os.cwd()));
+}
+fn Transfer(source:string,dest:string,backup:bool)->bool{
+    if(!Safe(source) || !Safe(dest) || !Exists(source) || (backup && Exists(dest))){return false;}
+    let r=Sys.FsWalk(source);
+    if(!Ok(r)){return false;}
+    let files=Json.Get(r,"value");let names:List<string> = List.New();
+    var common="";var wrapped=true;
+    for i in 0..Json.Len(files){
+        let name=Json.AsString(Json.Get(files,"["+ToString(i)+"]")).Replace("\\","/");
+        if(name==".be" || name.StartsWith(".be/") || name==".be-update.json"){continue;}
+        if(!SafeMember(name) || !Safe(source+"/"+name)){return false;}
+        if(!File(source+"/"+name)){
+            let info=Sys.FsStat(source+"/"+name,false);
+            if(Ok(info) && Json.AsBool(Json.Get(info,"value.is_dir"))){continue;}
+            return false;
+        }
+        let parts=name.Split("/");
+        if(common==""){common=parts.Get(0);}
+        if(parts.Len()<2 || common!=parts.Get(0)){wrapped=false;}
+        names.Push(name);
+    }
+    if(names.Len()<1){return false;}
+    if(backup || !File(source+"/"+common+"/distribution.json")){wrapped=false;}
+    for i in 0..names.Len(){
+        let name=names.Get(i as int32);
+        var relative=name;if(wrapped){relative=name.Substr(common.Len()+1,name.Len()-common.Len()-1);}
+        let to=dest+"/"+relative;
+        if(!Safe(to) || !Ok(Sys.FsMkdirAll(Parent(to)))){return false;}
+        let input=source+"/"+name;
+        let tmp=to+".be-incoming";
+        if(Exists(tmp) || !Ok(Sys.FsCopy(input,tmp))){return false;}
+        if(os.platform()!="windows" && Success(Sys.Exec("/bin/test",["-x",input],os.cwd()))){
+            if(!Success(Sys.Exec("/bin/chmod",["755",tmp],os.cwd()))){Sys.FsRemove(tmp);return false;}
+        }
+        if(!Ok(Sys.FsRename(tmp,to))){Sys.FsRemove(tmp);return false;}
+    }
+    return true;
+}
+pub fn Transport(mode:string,args:List<string>)->string{
+    let p:Map<string,string> = Map.New();
+    var i:int32=0;while(i+1<args.Len()){p.Set(args.Get(i),args.Get(i+1).Replace("\\","/"));i+=2;}
+    let url=p.GetOr("-Url","");let out=p.GetOr("-Out","");let root=p.GetOr("-InstallRoot","");
+    let folder=p.GetOr("-BackupDir","");let payload=p.GetOr("-PayloadDir","");
+    let bad=r#"{"ok":false,"running":"unsafe or inaccessible installation"}"#;
+    let good=r#"{"ok":true,"running":""}"#;
+    if(mode=="check"){
+        let raw=Fetch(p.GetOr("-ApiUrl",""),"");
+        if(raw=="" || !raw.Trim().StartsWith("\{") || raw.Len()>1048576){return bad;}
+        let tag=Str(Json.Parse(raw),"tag_name");if(tag==""){return bad;}
+        return "\{\"ok\":true,\"tag\":"+proto.Quote(tag)+",\"raw\":"+proto.Quote(raw)+"}";
+    }
+    if(mode=="preflight"){
+        if(!Safe(root) || !Exists(root)){return bad;}
+        if(os.platform()=="windows"){
+            let r=Sys.Exec(Tool("tasklist"),["/fo","csv","/nh"],os.cwd());
+            if(!Success(r) || Str(r,"stdout").ToLower().Contains("\"editor.exe\"")){return bad;}
+        }else{
+            let r=Sys.Exec("/bin/ps",["-axo","command="],os.cwd());
+            if(!Success(r)){return bad;}
+            var base=root;if(base=="."){base=os.cwd();}
+            for row in Str(r,"stdout").Split("\n"){
+                if(row.StartsWith(base+"/") && (row.Contains("/Editor ") || row.EndsWith("/Editor") || row.Contains("/be build ") || row.Contains("/be player "))){return bad;}
+            }
+        }
+        return good;
+    }
+    if(mode=="download"){
+        let sha=p.GetOr("-Sha256","");let tmp=out+".incoming";
+        if(!Safe(out) || sha.Len()!=64 || Exists(tmp) || !Ok(Sys.FsMkdirAll(Parent(out)))){return bad;}
+        if(Fetch(url,tmp)=="" || Digest(tmp)!=sha || !Ok(Sys.FsRename(tmp,out))){Sys.FsRemove(tmp);return bad;}
+        return "\{\"ok\":true,\"sha256\":"+proto.Quote(sha)+"}";
+    }
+    if(mode=="extract" && Extract(url,payload)){return good;}
+    if(mode=="backup" && Transfer(root,folder,true)){return good;}
+    if(mode=="apply" && Transfer(payload,root,false)){return good;}
+    if(mode=="restore" && Transfer(folder,root,false)){return good;}
+    return bad;
+}

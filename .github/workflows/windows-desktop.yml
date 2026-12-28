@@ -8,7 +8,7 @@ on:
         type: string
 
 # No publication credentials. The release owner joins these assets with
-# the native Apple Silicon ZIP using publish-desktop-release.ps1.
+# the native Apple Silicon ZIP after native verification.
 permissions:
   contents: read
 
@@ -19,11 +19,11 @@ jobs:
     timeout-minutes: 60
     steps:
       - name: Verify SDK revision
-        shell: pwsh
+        shell: bash
         env:
           REV: ${{ inputs.sdk }}
         run: |
-          if ($env:REV -cnotmatch '^[a-f0-9]{40}$') { throw 'Expected full source revision' }
+          [[ "$REV" =~ ^[a-f0-9]{40}$ ]]
           git config --global core.longpaths true
           git config --global core.autocrlf false
           git config --global core.eol lf
@@ -37,89 +37,45 @@ jobs:
           ref: ${{ inputs.sdk }}
           path: wang
           persist-credentials: false
-      - name: Prepare PowerShell and WiX
-        shell: pwsh
+      - name: Verify and extract the pinned Wang and WiX toolchains
+        shell: bash
         run: |
-          $shell=Join-Path $env:RUNNER_TEMP 'pwsh77'
-          $zip="$shell.zip"
-          Invoke-WebRequest 'https://github.com/PowerShell/PowerShell/releases/download/v7.7.1/PowerShell-7.7.1-win-x64.zip' -OutFile $zip
-          if ((Get-FileHash -LiteralPath $zip).Hash -ne '8f4c3878c8da9a5a599c23294fd585ab3c4269a4ec140cf18b7904cdca132a48') { throw 'PowerShell hash mismatch' }
-          Expand-Archive -LiteralPath $zip -DestinationPath $shell
-          $shell | Out-File -Append -FilePath $env:GITHUB_PATH
-          dotnet tool install wix --version 5.0.2 --tool-path "$env:RUNNER_TEMP\wix"
-          "WIX_EXE=$env:RUNNER_TEMP\wix\wix.exe" | Out-File -Append -FilePath $env:GITHUB_ENV
-          "DOTNET_ROLL_FORWARD=Major" | Out-File -Append -FilePath $env:GITHUB_ENV
-      - name: Verify the published Editor compiler and prepare the SDK build
-        shell: pwsh
+          set -euo pipefail
+          pin=BlackEngine/editor/wang-release.json
+          jq -e '.schema == "be.editor-wang-release/1" and .tag == ("v" + .version)' "$pin" >/dev/null
+          test "$(git -C wang rev-parse HEAD)" = "$(jq -r .commit "$pin")"
+          archive=$(jq -r '.assets["windows-x64"].archive' "$pin")
+          test "$archive" = "wang-$(jq -r .version "$pin")-x86_64-pc-windows-msvc.msi"
+          tag=$(jq -r .tag "$pin")
+          curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 \
+            "https://github.com/neko233-com/wang-mig/releases/download/$tag/$archive" -o "$archive"
+          echo "$(jq -r '.assets["windows-x64"].archiveSha256' "$pin")  $archive" | sha256sum --check
+          tools="$(cygpath -u "$RUNNER_TEMP")/wang-release"
+          MSYS2_ARG_CONV_EXCL='*' msiexec.exe /a "$(cygpath -aw "$archive")" /qn "TARGETDIR=$(cygpath -aw "$tools")"
+          mapfile -t compilers < <(find "$tools" -name wang.exe -type f)
+          test "${#compilers[@]}" = 1
+          exe="${compilers[0]}"
+          echo "$(jq -r '.assets["windows-x64"].compilerSha256' "$pin")  $exe" | sha256sum --check
+          echo "$(jq -r '.assets["windows-x64"].hostSha256' "$pin")  $(dirname "$exe")/wang_host.dll" | sha256sum --check
+          test "$("$exe" --version)" = "wang $(jq -r .version "$pin")"
+          "$exe" run --help | grep -q -- --editor-entry
+          dotnet tool install wix --version 5.0.2 --tool-path "$RUNNER_TEMP/wix"
+          echo "WANG_EXE=$(cygpath -aw "$exe")" >> "$GITHUB_ENV"
+          echo "WIX_EXE=$RUNNER_TEMP\\wix\\wix.exe" >> "$GITHUB_ENV"
+          echo "DOTNET_ROLL_FORWARD=Major" >> "$GITHUB_ENV"
+      - name: Check the editor and test both Wang backends
+        working-directory: BlackEngine
+        shell: cmd
         run: |
-          $ErrorActionPreference = 'Stop'
-          $record = Get-Content BlackEngine/editor/wang-release.json -Raw | ConvertFrom-Json -AsHashtable
-          $pin = $record.assets['windows-x64']
-          if ($record.schema -cne 'be.editor-wang-release/1' -or $record.version -cnotmatch '^\d+\.\d+\.\d+$' -or
-              $record.commit -cne (git -C wang rev-parse HEAD) -or
-              $record.tag -cne "v$($record.version)" -or $record.commit -cnotmatch '^[0-9a-f]{40}$' -or
-              $pin.archive -cne "wang-$($record.version)-x86_64-pc-windows-msvc.msi") {throw 'Unexpected Wang Editor pin'}
-          $msi = Join-Path $env:RUNNER_TEMP $pin.archive
-          $out = Join-Path $env:RUNNER_TEMP 'wang-editor-cli'
-          Invoke-WebRequest "https://github.com/neko233-com/wang-mig/releases/download/$($record.tag)/$($pin.archive)" -OutFile $msi
-          if ((Get-FileHash $msi).Hash.ToLowerInvariant() -cne $pin.archiveSha256) {throw 'Wang Editor archive hash mismatch'}
-          $install = Start-Process -FilePath msiexec.exe -ArgumentList @('/a',"`"$msi`"",'/qn',"TARGETDIR=`"$out`"") -Wait -PassThru
-          if ($install.ExitCode) {throw "Wang administrative extraction failed ($($install.ExitCode))"}
-          $files = @(Get-ChildItem -LiteralPath $out -Filter 'wang.exe' -Recurse -File)
-          if ($files.Count -ne 1 -or (Get-FileHash $files[0].FullName).Hash.ToLowerInvariant() -cne $pin.compilerSha256) {
-            throw 'Unexpected Wang Editor executable'
-          }
-          $version = & $files[0].FullName --version
-          if ($LASTEXITCODE -or $version -cne "wang $($record.version)") {throw 'Wang version mismatch'}
-          $help = & $files[0].FullName run --help
-          if ($LASTEXITCODE -or ($help -join "`n") -cnotmatch '(?m)^\s*--editor-entry(?:\s|$)') {throw 'Missing editor entry support'}
-          "WANG_EXE=$($files[0].FullName)" | Out-File -Append -FilePath $env:GITHUB_ENV
-          $env:WANG_EXE=$files[0].FullName
-          $web="wang-web-embed-sdk-$($record.version)-wasm32-unknown-unknown.zip"
-          $archive=Join-Path $env:RUNNER_TEMP $web
-          Invoke-WebRequest "https://github.com/neko233-com/wang-mig/releases/download/$($record.tag)/$web" -OutFile $archive
-          & ./BlackEngine/web/prepare-sdk.ps1 -Archive $archive
-      - id: wang-cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: windows-x64-sdk-${{ inputs.sdk }}
-          restore-keys: windows-x64-sdk-
-      - name: Fetch locked SDK dependencies for the offline build
-        working-directory: wang
-        shell: pwsh
-        run: |
-          cargo fetch --locked --target x86_64-pc-windows-msvc
-      - name: Cache compiler dependencies
-        if: ${{ !cancelled() && steps.wang-cache.outputs.cache-hit != 'true' && steps.wang-cache.outcome == 'success' }}
-        continue-on-error: true
-        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: windows-x64-sdk-${{ inputs.sdk }}
-      - name: Verify editor and package ZIP and MSI
-        env:
-          BE_WINDOWS_EMBED_COMMIT: ${{ inputs.sdk }}
-        shell: pwsh
+          "%WANG_EXE%" run tools/be.wang -- prepare-gui || exit /b 1
+          "%WANG_EXE%" run tools/be.wang -- editor check || exit /b 1
+          "%WANG_EXE%" run tools/be.wang -- self-test || exit /b 1
+          "%WANG_EXE%" run tools/be.wang -- unit desktop_targets,installed_startup || exit /b 1
+      - name: Build and verify the native Full ZIP and MSI
+        shell: cmd
         working-directory: BlackEngine
         run: |
-          # Desktop apps can deliberately pin different GUI releases.
-          foreach ($project in 'editor','packages/DesktopPetFramework/demo','packages/BlackEngine-Dungeon2D/demo','examples/TidalGarden','examples/ModelStudio') {
-            pwsh -NoProfile -File ./tools/prepare-gui.ps1 -Project $project
-            if ($LASTEXITCODE) {exit $LASTEXITCODE}
-          }
-          pwsh -NoProfile -File ./tools/be.ps1 editor check
-          if ($LASTEXITCODE) {exit $LASTEXITCODE}
-          pwsh -NoProfile -File ./tools/test-windows-embed-sdk.ps1
-          if ($LASTEXITCODE) {exit $LASTEXITCODE}
-          pwsh -NoProfile -File ./web/test-presentation-sdk.ps1
-          if ($LASTEXITCODE) {exit $LASTEXITCODE}
-          pwsh -NoProfile -File ./scripts/pack-release.ps1 -OutDir build/windows-release
-          if ($LASTEXITCODE) {exit $LASTEXITCODE}
+          "%WANG_EXE%" run tools/be.wang -- pack --target windows-x64 --out build/windows-release || exit /b 1
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: windows-x64-${{ github.sha }}

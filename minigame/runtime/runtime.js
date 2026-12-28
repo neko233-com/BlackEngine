@@ -789,6 +789,11 @@ async function start(api,game,config,createWebGL2,loader) {
   }
   function touch(event,phase) {
     if (hidden || !ready || closed) return;
+    if (game.debugConsole && phase==='start' && event.touches && event.touches.length>=3) {
+      resetInput();
+      game.debugConsole.show(api);
+      return;
+    }
     const changed=event.changedTouches || event.touches || [];
     if (!changed.length && (phase==='cancel' || phase==='end')) { resetInput(); return; }
     for (let i=0;i<changed.length;i++) {
@@ -851,7 +856,8 @@ async function start(api,game,config,createWebGL2,loader) {
     if (closed) return;
     failure=String(error);
     try { close(); } catch (cleanupError) {}
-    console.error('BlackEngine frame stopped:',failure);
+    if (game.debugConsole) game.debugConsole.write('error','BlackEngine frame stopped: '+failure);
+    else console.error('BlackEngine frame stopped:',failure);
   }
   function frame(now) {
     request=null;
@@ -884,6 +890,7 @@ async function start(api,game,config,createWebGL2,loader) {
         }
       }
       renderer.draw(game.HEAPF32,ptr/4,count,refresh);
+      if (!frames && game.debugConsole) game.debugConsole.write('info','BlackEngine '+backend);
       frames++;
       if (!firstDrawn) {
         firstDrawn=true;

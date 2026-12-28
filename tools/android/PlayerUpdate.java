@@ -2,7 +2,6 @@ package com.blackengine.player;
 
 import android.content.Context;
 import android.util.AtomicFile;
-import android.util.Log;
 import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.File;
@@ -51,10 +50,10 @@ final class PlayerUpdate {
         if (!PlayerConfig.HAS_AUDIO) return null;
         try (InputStream source = context.getAssets().open("base.beaudio")) {
             UpdateManifest.Bank bank = new UpdateManifest.Bank(0, read(source, UpdateManifest.MAX_AUDIO_BYTES));
-            Log.i("BlackEngine", "BE5 bundled cues=" + bank.ids.length + " bytes=" + bank.data.length);
+            GameLogger.i("BlackEngine", "BE5 bundled cues=" + bank.ids.length + " bytes=" + bank.data.length);
             return bank;
         } catch (java.io.IOException | IllegalArgumentException e) {
-            Log.w("BlackEngine", "BE5 bundled audio unavailable", e);
+            GameLogger.w("BlackEngine", "BE5 bundled audio unavailable", e);
             return null;
         }
     }
@@ -79,7 +78,7 @@ final class PlayerUpdate {
         }
         if (!PlayerConfig.DEVELOPMENT && PlayerConfig.URL.isEmpty()) return;
         if (PlayerConfig.DEVELOPMENT && PlayerConfig.GAME) {
-            Log.i("BlackEngine", "BEP1 package=" + PlayerConfig.APPLICATION_ID + " cache=" + updateRoot(context));
+            GameLogger.i("BlackEngine", "BEP1 package=" + PlayerConfig.APPLICATION_ID + " cache=" + updateRoot(context));
         }
         pending = worker.scheduleWithFixedDelay(() -> {
             if (PlayerConfig.BUNDLE_MODE) {
@@ -88,7 +87,7 @@ final class PlayerUpdate {
                         store = new BundleStore(updateRoot(context).toPath(),
                                 PlayerConfig.DEVELOPMENT ? "local-fixture" : PlayerConfig.URL, PlayerConfig.KEY, PlayerConfig.ASSET_GROUP, PlayerConfig.SPRITES, PlayerConfig.APPLICATION_ID,
                                 PlayerConfig.PARTICLES,
-                                message -> Log.i("BlackEngine", "BE4 " + message));
+                                message -> GameLogger.i("BlackEngine", "BE4 " + message));
                     }
                     recovering = false;
                     store.refresh((path, limit) -> download(context, path, limit));
@@ -96,7 +95,7 @@ final class PlayerUpdate {
                     recovering = false;
                     String detail = PlayerConfig.DEVELOPMENT && (e instanceof IllegalArgumentException || e instanceof SecurityException)
                             ? ": " + e.getMessage() : "";
-                    Log.w("BlackEngine", "BE4 rejected update: " + e.getClass().getSimpleName() + detail);
+                    GameLogger.w("BlackEngine", "BE4 rejected update: " + e.getClass().getSimpleName() + detail);
                     PlayerLog.warn(PlayerLog.Event.UPDATE_REJECTED,4);
                 }
                 return;
@@ -116,7 +115,7 @@ final class PlayerUpdate {
     static void pruneCommittedChunks(BundleStore owner) {
         worker.execute(() -> {
             try { owner.clean(); }
-            catch (java.io.IOException e) { Log.w("BlackEngine", "BE4 cache cleanup failed", e); }
+            catch (java.io.IOException e) { GameLogger.w("BlackEngine", "BE4 cache cleanup failed", e); }
         });
     }
 
@@ -149,7 +148,7 @@ final class PlayerUpdate {
                 UpdateManifest next = new UpdateManifest(raw, PlayerConfig.KEY, kind, PlayerConfig.APPLICATION_ID);
                 if (next.version <= installed) {
                     if (PlayerConfig.DEVELOPMENT && next.version < installed) {
-                        Log.w("BlackEngine", kind + " stale v" + next.version + "; keeping v" + installed);
+                        GameLogger.w("BlackEngine", kind + " stale v" + next.version + "; keeping v" + installed);
                         PlayerLog.warn(PlayerLog.Event.UPDATE_REJECTED,kind.charAt(2)-'0');
                     }
                     return;
@@ -175,7 +174,7 @@ final class PlayerUpdate {
                 String detail = PlayerConfig.DEVELOPMENT && (e instanceof IllegalArgumentException || e instanceof SecurityException)
                         ? ": " + e.getMessage() : "";
                 PlayerLog.warn(PlayerLog.Event.UPDATE_REJECTED,kind.charAt(2)-'0');
-                Log.w("BlackEngine", kind + " update unavailable; keeping v" + installed + ": " +
+                GameLogger.w("BlackEngine", kind + " update unavailable; keeping v" + installed + ": " +
                         e.getClass().getSimpleName() + detail);
             }
         }
@@ -194,11 +193,11 @@ final class PlayerUpdate {
                 installed = manifest.version;
                 if (restored) PlayerLog.info(PlayerLog.Event.CACHE_RESTORED,installed);
                 if (this == tint) PlayerLog.info(PlayerLog.Event.TINT_ACTIVE,installed);
-                Log.i("BlackEngine", kind + " verified cache version=" + installed);
+                GameLogger.i("BlackEngine", kind + " verified cache version=" + installed);
             } catch (FileNotFoundException firstLaunch) {
                 // No update installed.
             } catch (Exception invalidCache) {
-                Log.w("BlackEngine", kind + " rejected invalid cache");
+                GameLogger.w("BlackEngine", kind + " rejected invalid cache");
                 PlayerLog.warn(PlayerLog.Event.UPDATE_REJECTED,kind.charAt(2)-'0');
             }
         }

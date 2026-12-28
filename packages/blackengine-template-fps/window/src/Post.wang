@@ -1,0 +1,236 @@
+// One linear RGBA16F scene (view depth in A), two quarter-size light buffers.
+// Never feed the HUD through exposure, fog or the bloom threshold.
+import gui;
+import realtime_gi as realtime;
+import "../../../BlackEngine-PostFX/src/PostFX.wang" as postfx;
+import "../../../BlackEngine-RenderGraph/src/BackBufferGL.wang" as buffers;
+import "../../../../src/graphics/DesktopGL.wang" as gl;
+import "Models.wang" as models;
+@Version("1")
+
+pub class Loader implements buffers.Loader {
+    fn Proc(name:string) -> ptr { return gl.Proc(name); }
+}
+
+fn Vertex() -> string {
+    return r#"#version 120
+varying vec2 uv;
+void main(){ uv=gl_Vertex.xy*.5+.5;gl_TexCoord[0]=vec4(uv,0.,1.);gl_Position=gl_Vertex; }
+"#;
+}
+
+fn Bloom() -> string {
+    return r#"#version 120
+uniform sampler2D source,shadowMap;
+uniform vec4 axis,camera,lens;
+varying vec2 uv;
+void main(){
+    vec3 sum=vec3(0.);
+    float fog=0.;
+    if(axis.z>0.) {
+        // Integrate shafts at quarter resolution and filter them with the glow.
+        vec2 p=uv*2.-1.;
+        vec3 ray=vec3(camera.w,0.,-camera.z)+vec3(camera.z,0.,camera.w)*(p.x*lens.x/lens.y)+vec3(0.,p.y/lens.y,0.);
+        float stepLen=clamp(texture2D(source,uv).a,0.,22.)/32.;
+        float offset=fract(52.982*fract(dot(gl_FragCoord.xy,vec2(.0671,.00584))));
+        for(int j=0;j<32;j++){
+            vec3 at=vec3(camera.x,1.26,camera.y)+ray*((float(j)+offset)*stepLen);
+            vec2 plane=at.xz+at.y*vec2(.72,.46);
+            float d=texture2D(shadowMap,.5+(plane-vec2(7.,9.))/24.).r;
+            float slat=smoothstep(.65,.97,cos(plane.y*1.57));
+            fog+=step(.898-at.y*.225,d)*slat*stepLen;
+        }
+    }
+    for(int i=-6;i<=6;i++){
+        vec4 tap=texture2D(source,uv+axis.xy*float(i));
+        if(axis.z==0.) fog+=tap.a*.168*exp(-float(i*i)*.088);
+        vec3 s=tap.rgb;
+        if(axis.z>0.) s=max(s-.75,0.);
+        sum+=min(s,vec3(10.))*exp(-float(i*i)*.088);
+    }
+    gl_FragColor=vec4(sum*.168,fog);
+}
+"#;
+}
+
+fn Film() -> string {
+    return r#"#version 120
+uniform sampler2D source,glow;
+uniform vec4 camera,lens,fx,inspect;
+varying vec2 uv;
+float hash(vec2 p){ return fract(sin(dot(p,vec2(12.9898,78.233)))*43758.5453); }
+float noise(vec2 p){
+    vec2 i=floor(p),f=fract(p);f=f*f*(3.-2.*f);
+    return mix(mix(hash(i),hash(i+vec2(1,0)),f.x),mix(hash(i+vec2(0,1)),hash(i+1.),f.x),f.y);
+}
+vec3 explosion(vec3 ray,vec3 centre,float duration,float depth){
+    float t=dot(ray,centre)/dot(ray,ray);
+    if(t<.0 || t>depth+1.9) return vec3(0.);
+    vec3 local=ray*min(depth,t)-centre;
+    float d=length(local);
+    if(d>5.) return vec3(0.);
+    vec2 p=vec2(dot(local.xz,camera.zw),local.y);
+    float r=.25+1.8*(1.-exp(-duration*8.));
+    vec2 q=p*3./r+vec2(0.,-duration*3.);
+    float clouds=noise(q)*.6+noise(q*2.7)*.28+noise(q*6.3)*.12;
+    float field=d/r-clouds*.87;
+    float fade=1.-smoothstep(.33,1.,duration);
+    float core=max(0.,.65-field)*fade;
+    vec3 col=vec3(7.,1.25,.065)*core*core+vec3(11.,6.,3.)*pow(core,7.);
+    col+=vec3(1.,.25,.026)*exp(-d*1.56)*fade*4.;
+    for(int i=0;i<24;i++){
+        float id=float(i)+.31;
+        float angle=6.283*hash(vec2(id,3.));
+        vec2 dir=vec2(cos(angle),sin(angle));
+        vec2 s=p-vec2(0.,-2.*duration*duration);
+        float h=dot(s,dir)-duration*(3.+6.*hash(vec2(id,5.)));
+        float w=abs(dot(s,vec2(-dir.y,dir.x)));
+        col+=vec3(10.,3.2,.42)*fade*(1.-smoothstep(.005,.022,w))*(1.-smoothstep(0.,.25,abs(h)));
+    }
+    return col;
+}
+void main(){
+    vec4 scene=texture2D(source,uv);
+    if(inspect.x==2. || (inspect.x==1. && uv.x<.5)){
+        gl_FragColor=vec4(scene.rgb,1.);
+        return;
+    }
+    vec3 c=max(scene.rgb,0.);
+    float depth=scene.a;
+    vec2 p=uv*2.-1.;
+    vec3 forward=vec3(camera.w,0.,-camera.z);
+    vec3 eye=vec3(camera.x,1.26,camera.y);
+    vec3 ray=forward+vec3(camera.z,0.,camera.w)*(p.x*lens.x/lens.y)+vec3(0.,p.y/lens.y,0.);
+    if(depth>0. && inspect.x!=4. && inspect.x!=5.){
+        float fog=0.;
+        for(int j=-3;j<=3;j++) fog+=texture2D(glow,uv+vec2(float(j)*.0024,0.)).a/7.;
+        c=mix(c,vec3(.036,.070,.12),1.-exp(-.021*depth));
+        c+=vec3(.010,.022,.034)*min(fog,depth);
+        if(fx.z>0.){
+            float age=1.-fx.z;
+            vec3 centre=vec3(fx.x,.26+age*1.9,fx.y)-eye;
+            c+=explosion(ray,centre,age,depth);
+        }
+        if(fx.w>0.){
+            vec2 flash=p*vec2(lens.x,1.)-lens.zw;
+            float radius=length(flash);
+            float rays=.6+.4*cos(7.*atan(flash.y,flash.x));
+            c+=vec3(17.,6.,1.)*fx.w*exp(-radius*(9.+19.*rays));
+        }
+    }
+    vec3 b=texture2D(glow,uv).rgb;
+    b+=.65*texture2D(glow,uv+vec2(.013,0.)).rgb+.65*texture2D(glow,uv-vec2(.013,0.)).rgb;
+    if(inspect.x!=4. && inspect.x!=5.) c+=b*.108;
+    c*=.94*(1.-.25*dot(p,p));
+    // Fitted filmic shoulder followed by display transfer.
+    c=clamp((c*(2.51*c+.03))/(c*(2.43*c+.59)+.14),0.,1.);
+    gl_FragColor=vec4(pow(c,vec3(.45455)),1.);
+}
+"#;
+}
+
+fn Shader(fragment:string) -> gui.MeshShader {
+    let program=gui.mesh_shader(Vertex(),fragment);
+    if (program.error!="" || program.program.id==0) { Panic("FPS post: "+program.error); }
+    return program;
+}
+
+pub class Chain {
+    pool:buffers.Pool;
+    blur:gui.MeshShader; finish:gui.MeshShader; edge:gui.MeshShader; preview:int64;
+    color:int64; bright:int64; halo:int64; shadow:int64;
+    begin:ptr; vertex:ptr; end:ptr; viewport:ptr; sampler:ptr;
+    width:int32; height:int32; blank:gui.Texture;
+
+    fn Quad() {
+        Ptr.CallVoid(self.begin,5);
+        Ptr.CallVoid(self.vertex,-1,-1); Ptr.CallVoid(self.vertex,1,-1);
+        Ptr.CallVoid(self.vertex,-1,1); Ptr.CallVoid(self.vertex,1,1);
+        Ptr.CallVoid(self.end);
+    }
+
+    pub fn Begin(v:gui.Ui) {
+        let w=v.width as int32;
+        let h=v.height as int32;
+        if (w!=self.width || h!=self.height) {
+            if (self.width>0) { for i in 0..6 { Assert(self.pool.Release(i)); } }
+            if (!self.pool.Acquire(0,"rgba16f",w,h) || !self.pool.Acquire(1,"rgba16f",(w+3)/4,(h+3)/4)
+                || !self.pool.Acquire(2,"rgba16f",(w+3)/4,(h+3)/4) || !self.pool.Acquire(3,"rgba8",w,h)
+                || !self.pool.Acquire(4,"rgba16f",w,h) || !self.pool.Acquire(5,"rgba16f",w,h)) { Panic("FPS HDR targets: "+self.pool.error); }
+            self.width=w; self.height=h;
+        }
+        if (!self.pool.BeginPair(0,4,true)) { Panic("FPS requires two HDR color attachments: "+self.pool.error); }
+        Ptr.CallVoid(gui.gl_proc("glPushAttrib"),0x2000+0x0800+0x4000+0x0100);
+        Ptr.CallVoid(gui.gl_proc("glDisable"),3042);
+        Ptr.CallVoid(gui.gl_proc("glClear"),16640);
+    }
+
+    pub fn Finish(art:models.Library,gi:realtime.Renderer,x:float64,z:float64,yaw:float64,f:float64,aim:bool,
+                  gx:float64,gz:float64,blast:float64,flash:float64,mode:int32) {
+        Assert(self.pool.EndTarget());
+        Ptr.CallVoid(gui.gl_proc("glDisable"),2929);
+        let w=self.width as float64;
+        let h=self.height as float64;
+        gi.Resolve(self.pool,0,4,5,self.width,self.height,x,1.26,z,Math.Cos(yaw),0.0,Math.Sin(yaw),
+            0.0,1.0,0.0,Math.Sin(yaw),0.0,-Math.Cos(yaw),f*h/w,f,mode==5);
+        gi.End();
+        Ptr.CallVoid(self.viewport,0,0,(self.width+3)/4,(self.height+3)/4);
+        for pass in 0..2 {
+            Assert(self.pool.BeginTarget(pass+1,false));
+            gui.begin_shader(self.blur,self.blank);
+            if (pass==0) { gui.mesh_uniform(self.blur,"axis",4.0/w,0.0,1.0,0.0); }
+            else { gui.mesh_uniform(self.blur,"axis",0.0,4.0/h,0.0,0.0); }
+            Assert(self.pool.Sample(pass,0,self.bright));
+            gui.mesh_uniform(self.blur,"camera",x,z,Math.Cos(yaw),Math.Sin(yaw));
+            gui.mesh_uniform(self.blur,"lens",w/h,f,0.0,0.0);
+            Ptr.CallVoid(art.unit,0x84c2);
+            Ptr.CallVoid(art.bind,3553,art.shadows.texture);
+            Ptr.CallVoid(self.sampler,self.shadow,2);
+            self.Quad();
+            Assert(self.pool.Restore());
+            gui.end_shader(self.blur);
+            Assert(self.pool.EndTarget());
+        }
+        Ptr.CallVoid(self.viewport,0,0,self.width,self.height);
+        Assert(self.pool.BeginTarget(3,false));
+        gui.begin_shader(self.finish,self.blank);
+        gui.mesh_uniform(self.finish,"camera",x,z,Math.Cos(yaw),Math.Sin(yaw));
+        if (aim) { gui.mesh_uniform(self.finish,"lens",w/h,f,0.0,-0.12); }
+        else { gui.mesh_uniform(self.finish,"lens",w/h,f,0.12,-0.25); }
+        gui.mesh_uniform(self.finish,"inspect",mode as float64,0.0,0.0,0.0);
+        gui.mesh_uniform(self.finish,"fx",gx,gz,blast,flash);
+        Assert(self.pool.Sample(0,0,self.color) && self.pool.Sample(2,1,self.halo));
+        self.Quad();
+        Assert(self.pool.Restore());
+        gui.end_shader(self.finish);
+        Assert(self.pool.EndTarget());
+        gui.begin_shader(self.edge,self.blank);
+        gui.mesh_uniform(self.edge,"pixel",1.0/w,1.0/h,1.0,0.0);
+        Assert(self.pool.Sample(3,0,self.preview));
+        self.Quad();
+        Assert(self.pool.Restore());
+        gui.end_shader(self.edge);
+        Ptr.CallVoid(gui.gl_proc("glPopAttrib"));
+    }
+
+    pub fn Release() {
+        self.pool.Dispose();
+        gui.release_shader(self.blur);
+        gui.release_shader(self.finish);
+        gui.release_shader(self.edge);
+    }
+}
+
+pub fn Open() -> Chain {
+    let loader=new Loader {};
+    let pool=buffers.Open(loader,6);
+    if (!pool.PrepareTargets(loader)) { Panic("FPS HDR: "+pool.error); }
+    let blur=Shader(Bloom());
+    let finish=Shader(Film());
+    let edge=Shader(postfx.EdgeFragment());
+    return new Chain {pool:pool,blur:blur,finish:finish,color:models.Location(finish,"source"),
+        bright:models.Location(blur,"source"),halo:models.Location(finish,"glow"),shadow:models.Location(blur,"shadowMap"),
+        edge:edge,preview:models.Location(edge,"preview"),
+        begin:gui.gl_proc("glBegin"),vertex:gui.gl_proc("glVertex2i"),end:gui.gl_proc("glEnd"),viewport:gui.gl_proc("glViewport"),
+        sampler:gl.Proc("glUniform1i"),width:0,height:0,blank:gui.blank()};
+}

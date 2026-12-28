@@ -1,3 +1,4 @@
+import {Logger} from "./logger.mjs";
 import {geometryPages, bakedGeometry, checkAtlas, checkEmbedded, decodeTexture, geometry, sceneLimit} from "./geometry.mjs";
 import {download, sha256, updateConfig, watchUpdates} from "./updates.mjs";
 import {audioPlayer} from "./audio.mjs";
@@ -25,7 +26,7 @@ function fail(error) {
   status.textContent = "BlackEngine " + (canvas.dataset.graphics || "Web") + ": " + error.message;
   status.hidden = false;
   canvas.dataset.state = "failed";
-  console.error(error);
+  Logger.error(error);
 }
 
 const assetCache = createAssetLoader({
@@ -127,7 +128,7 @@ async function start() {
   canvas.dataset.graphics = graphics.backend;
   if (graphics.reason) {
     canvas.dataset.graphicsFallback = graphics.reason;
-    console.info("WebGPU unavailable, using WebGL2:", graphics.reason);
+    Logger.info("WebGPU unavailable, using WebGL2:", graphics.reason);
   }
   if (device) {
     device.lost.then(info => fail(Error("GPU 设备断开，请刷新页面。" + info.message)));
@@ -152,7 +153,7 @@ async function start() {
     {priority: 1, run: () => gl ? null : asset(sprites ? "sprites.wgsl" : useVsm ? "player_vsm.wgsl" : "player.wgsl").then(r => r.text())},
     {priority: 3, run: () => asset("updates.json").then(r => r.json()).then(feed => updateConfig(canvas.dataset,feed))},
     {priority: 1, run: () => asset("base.betex").then(r => r.arrayBuffer())},
-    {speculative: true, run: () => asset("base.beaudio").then(r => r.arrayBuffer()).catch(err => console.warn("Audio load failed:", err.message))},
+    {speculative: true, run: () => asset("base.beaudio").then(r => r.arrayBuffer()).catch(err => Logger.warn("Audio load failed:", err.message))},
   ]);
   const {uniforms, vertices, maxLayer, behavior} = scene;
   if (useVsm) {
@@ -395,7 +396,7 @@ async function start() {
           textureVersion = String(textureRuntime.generation);
         }
       } catch (error) {
-        console.warn("Texture refresh rejected:", error.message);
+        Logger.warn("Texture refresh rejected:", error.message);
       }
     });
   }
@@ -433,7 +434,7 @@ async function start() {
       if (failed) { presentation.close(); return; }
     } catch (error) {
       canvas.dataset.presentationError=error.message;
-      console.warn("Presentation unavailable:",error.message);
+      Logger.warn("Presentation unavailable:",error.message);
     }
   }
   const aspect = canvas.width / canvas.height;
@@ -585,7 +586,7 @@ async function start() {
       }
       if (!firstFrameLogged) {
         firstFrameLogged=true;
-        console.info("BlackEngine frame rendered");
+        Logger.info("BlackEngine frame rendered");
       }
       if (!sprites && canvas.dataset.behavior !== String(machine.id)) canvas.dataset.behavior = String(machine.id);
       if (canvas.dataset.version !== activeVersion) canvas.dataset.version = activeVersion;
@@ -713,7 +714,7 @@ async function start() {
       schedule();
     } : null;
     return accepted=>{ if (finish) finish(accepted); };
-  }, ()=>!failed).catch(err => console.warn("Updates disabled:", err.message));
+  }, ()=>!failed).catch(err => Logger.warn("Updates disabled:", err.message));
   // Wait for the local restore decision, never for network I/O. No project
   // frame may advance with baked settings while a saved project bundle is being verified.
   if (!ready) { await updates;ready=true;schedule(); }

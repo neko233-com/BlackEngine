@@ -1,3 +1,4 @@
+import {Logger} from "./logger.mjs";
 // Only signed data crosses this boundary. Never load code from the feed.
 // The application identity comes from the packaged HTML, never the update
 // endpoint. Neither release version, build nor installation path is a scope.
@@ -149,7 +150,7 @@ export async function createUpdater(config, stream, prepare) {
           }
         }
       } catch (err) {
-        console.warn("Ignoring damaged cached asset:", err.message);
+        Logger.warn("Ignoring damaged cached asset:", err.message);
       }
     }
     const raw = await download(url + stream.file, 168, true);
@@ -180,7 +181,7 @@ export async function createUpdater(config, stream, prepare) {
     try {
       await refresh();
     } catch (err) {
-      console.warn("Keeping BlackEngine asset version " + active + ":", kind, err.message);
+      Logger.warn("Keeping BlackEngine asset version " + active + ":", kind, err.message);
     } finally {
       busy = false;
     }

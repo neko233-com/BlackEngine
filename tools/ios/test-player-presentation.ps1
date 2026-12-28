@@ -27,9 +27,9 @@ let beInitialGrade = WangPresentation.Grade.disabled
     $sdk = (Invoke-BeProcess $xcrun @('--sdk','iphoneos','--show-sdk-path') 30 -SlotWaitSeconds 30).Trim()
     $sources = @('Player.swift','MetalSubmission.swift','PlayerUI.swift','PadState.swift','AppleGamepad.swift',
         'PlayerAudio.swift','Behavior.swift','Feed.swift','BundleFeed.swift','UpdateSignature.swift','Bem3.swift',
-        'WangGame.swift','Post.swift','PresentationFeed.swift','WangPresentation.swift') |
+        'GameLogger.swift','DebugConsole.swift','WangGame.swift','Post.swift','PresentationFeed.swift','WangPresentation.swift') |
         ForEach-Object { Join-Path $PSScriptRoot $_ }
-    $br = @('-Xcc',"-I$PSScriptRoot",'-import-objc-header',$bridge)
+    $br = @('-Xcc',"-I$PSScriptRoot",'-Xcc',"-I$PSScriptRoot/..",'-import-objc-header',$bridge)
     $null = Invoke-BeProcess $xcrun (@('--sdk','iphoneos','swiftc','-sdk',$sdk,'-target','arm64-apple-ios16.0',
         '-swift-version','5','-D','BE_POST','-D','BE_PRESENTATION','-typecheck')+$br+@($scope)+@($sources)) `
         100 -SlotWaitSeconds 30 -ErrorFile $errors

@@ -58,7 +58,8 @@ export async function verifySprites({page,browser,url,dir,bundle,evidence,projec
   const load=file=>readFile(join(dir,file));
   const day=await load("base.betex"), scene=await load("base.bemesh"), cues=await load("base.beaudio");
   const path=join(evidence,"night.betex");
-  execFileSync("pwsh",["-NoProfile","-File","tools/cook-texture.ps1","-Texture",join(project,"assets/sprites-night.png"),"-OutFile",path],{windowsHide:true,stdio:"inherit"});
+  execFileSync(process.env.WANG_EXE || (process.platform==="win32"?"../wang/target/release/wang.exe":"../wang/target/release/wang"),
+    ["run","tools/be.wang","--","cook","texture",join(project,"assets/sprites-night.png"),path],{windowsHide:true,stdio:"inherit"});
   const night=await readFile(path);
   assert.notEqual(sha(day),sha(night));
   assert.equal(await page.locator("#game").count(),0,"3D HUD in sprite mode");

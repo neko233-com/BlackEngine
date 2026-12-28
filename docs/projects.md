@@ -1,6 +1,23 @@
 # BlackEngine 工程、Hub 和纯 Wang Editor
 
-## 从模板开始
+## 从 Git、HTTP 或 Demo 新建
+
+安装版首次启动会在本地创建 Untitled 空白场景。游戏示例在选择时下载。以下命令从引擎根目录运行，目标必须是尚不存在的目录。
+
+```sh
+./be template list
+./be template init demo2d ../Arena
+./be demo init flypet3d ../Flight
+./be template init --git https://github.com/neko233-com/BlackEngine-demo-ios.git ../Island
+./be template init --http https://codeload.github.com/neko233-com/BlackEngine-demo-ios/zip/073c77ad2f30e313bcc24fac584b811a79b742de ../Coast
+```
+
+- `be template init`、`be demo init` 和 `be init template` 使用同一个初始化入口。接受 Git 仓库地址、HTTPS ZIP 地址（本机回环地址也支持 HTTP）或示例名。ZIP 可用 `--sha256` 指定预期摘要。请优先使用 HTTPS。
+- `demo2d`、`demo3d` 和 `hd2d` 创建 BlackEngine 项目。`flypet3d` 和 `demo-ios` 需要对独立 GitHub 仓库的固定版本有读取权限，默认使用 Git，可加 `--http` 获取 ZIP。`reef`、`dungeon`、`pet`、`mario` 和 `field-guide` 生成独立 Wang 工程。
+- BlackEngine 项目按目标目录设置新名称和标题，生成新的 `applicationId`，版本从 1.0.0、构建号 1 开始。保留原场景、对象 ID、局部变换、分辨率和资源引用。初始化跳过 Git 元数据、旧构建目录、常见签名密钥和来源项目的智能体指令。下载的代码不会自动执行。
+- 需要保留项目身份时，运行 `be demo clone HTTPS_URL NEW_DIRECTORY` 获取浅克隆。预取和离线使用见[桌面发行说明](desktop-distribution.md)。
+
+## 在源码仓库中从本地模板开始
 
 以下命令在 BlackEngine 根目录运行。公开的 BlackEngine 主仓内已包含 2D、3D 模板及资源，Windows 上用 PowerShell 7.7+ 即可离线列出和创建项目。List 和 Create 不调用 Git、Wang、npm 或网络。试玩另需 Wang release CLI、Windows SDK、MSVC x64、Node 22.15+ 以及图标生成器依赖。
 

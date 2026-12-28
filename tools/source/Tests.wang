@@ -1,0 +1,164 @@
+// Match reviewed entry points, not arbitrary filenames from the current directory.
+import "Host.wang" as h;
+import os;
+@Version("1")
+pub fn Imports(path:string)->List<string>{
+    let links:List<string> = List.New();
+    let file=h.Read(path);
+    if(!file.Contains("import")){return links;}
+    for raw in file.Split("\n"){
+        let line=raw.Trim();
+        if(!line.StartsWith("import ")){continue;}
+        let parts=line.Split("\"");
+        if(parts.Len()<3){continue;}
+        let name=parts.Get(1);if(!name.EndsWith(".wang")){continue;}
+        if(path.StartsWith("tools/native/") && (name=="project/gameplay.wang" || name=="View.wang")){continue;}
+        let key=h.Normalize(h.Parent(path)+"/"+name).Replace("runtime/src/","editor/src/");
+        h.Need(h.Relative(key),"Import escaped checkout in "+path);
+        links.Push(key);
+    }
+    return links;
+}
+pub fn Closure(entries:List<string>)->List<string>{
+    let pending:List<string> = List.New();let files:List<string> = List.New();
+    let seen:Map<string,bool> = Map.New();for entry in entries{pending.Push(entry);}
+    var i:int32=0;
+    while(i<pending.Len()){
+        let path=pending.Get(i);i+=1;
+        if(seen.Has(path)){continue;}
+        seen.Set(path,true);h.Safe(path);files.Push(path);
+        for dep in Imports(path){pending.Push(dep);}
+    }
+    return files;
+}
+fn Changed(args:List<string>)->List<string>{
+    let c:List<string> = List.New();
+    if(args.Len()>0){
+        for path in args{for token in path.Split(","){c.Push(h.Local(token));}}
+        return c;
+    }
+    let tracked=h.Git(["diff","--name-only","--no-renames","HEAD","--","src","tests","editor/src","editor/tests","tools/source","tools/be.wang"],h.Root());
+    let fresh=h.Git(["ls-files","--others","--exclude-standard","--","src","tests","editor/src","editor/tests","tools/source","tools/be.wang"],h.Root());
+    for line in (tracked+"\n"+fresh).Split("\n"){if(line.EndsWith(".wang")){c.Push(line);}}
+    return c;
+}
+class Index{
+    reverse:Map<string,string>;targets:Map<string,string>;
+    fn Add(path:string){
+        for ref in Imports(path){self.reverse.Set(ref,self.reverse.GetOr(ref,"")+path+"\n");}
+    }
+    fn Reach(path:string)->bool{
+        let pending:List<string> = [path];let seen:Map<string,bool> = Map.New();var found=false;
+        while(pending.Len()>0){
+            let item=pending.Pop();if(seen.Has(item)){continue;}seen.Set(item,true);
+            if(item.EndsWith(".test.wang") && h.File(item)){
+                found=true;
+                if(item=="tests/FrameAnim.test.wang" && path=="src/core/ObjectPool.wang"){
+                    if(!self.targets.Has(item)){self.targets.Set(item,":frame_pool");}
+                }else{self.targets.Set(item,"");}
+            }
+            for parent in self.reverse.GetOr(item,"").Split("\n"){if(parent!=""){pending.Push(parent);}}
+        }
+        return found;
+    }
+}
+pub fn Plan(args:List<string>)->json{
+    let changes=Changed(args);
+    let index=new Index{reverse:Map.New(),targets:Map.New()};
+    for dir in ["src","tests","editor/src","editor/tests","tools/source"]{
+        for file in h.Walk(dir){
+            let path=dir+"/"+file;
+            if(file.EndsWith(".wang") && h.File(path)){index.Add(path);}
+        }
+    }
+    let missing:List<string> = List.New();
+    for i in 0..changes.Len(){let name=changes.Get(i as int32);if(!index.Reach(name)){missing.Push(name);}}
+    let tests:List<string> = List.New();
+    for file in index.targets.Keys(){tests.Push(file+index.targets.Get(file));}
+    let result=h.Report();Json.Put(result,"changed",h.Strings(changes));Json.Put(result,"tests",h.Strings(tests));
+    Json.Put(result,"unmatched",h.Strings(missing));return result;
+}
+fn Key(name:string)->string{return name.ToLower().Replace(".test.wang","").Replace("-","").Replace("_","");}
+fn CheckEditor(path:string,approved:string){
+    h.Need(approved.Contains("\n"+Key(h.Leaf(path))+"\n"),"Unreviewed editor unit: "+path);
+    let body=h.Read(path).ToLower().Replace(" ","").Replace("\t","");
+    for banned in ["window(","maximized_window(","open_mode(","setforegroundwindow(","createwindowexw(","sendinput(","setcursorpos(","ptr.resolve","ptr.call","extern\""]{
+        h.Need(!body.Contains(banned),"Review potentially interactive unit: "+path);
+    }
+}
+fn Resolve(entry:string,base:string,available:List<string>)->string{
+    let token=h.Local(entry);
+    var found="";
+    for name in available{
+        if(name.EndsWith(".test.wang") && (token==base+"/"+name || token==name || Key(token)==Key(h.Leaf(name)))){
+            h.Need(found=="","Ambiguous test "+token);found=name;
+        }
+    }
+    h.Need(found!="","Unknown test "+token);return base+"/"+found;
+}
+fn Count(output:string,native:bool)->int64{
+    for line in output.Split("\n"){
+        if((native && line.StartsWith("native: ")) || (!native && line.StartsWith("result: "))){
+            let parts=line.Split(" ");if(parts.Len()<4){break;}
+            let count=parts.Get(1).ToI64();let n=ToString(count);
+            if(native && line=="native: "+n+" passed, 0 failed, 0 unsupported, 1 file(s)"){return count;}
+            if(!native && line=="result: "+n+" passed, 0 skipped, 0 failed, "+n+" total"){return count;}
+        }
+    }
+    h.Fail("Incomplete test result: "+output);return 0;
+}
+fn Golden(dir:string,path:string,filter:string){
+    for row in ["EngineFrame:engine_frame_writes_png:engine-frame","UrpPipeline:minimum_png:urp-minimum","UrpPipeline:full_png:urp-full"]{
+        let cols=row.Split(":");
+        if(path=="tests/"+cols.Get(0)+".test.wang" && cols.Get(1).Contains(filter)){
+            let leaf=cols.Get(2)+".png";
+            h.Need(h.Digest(dir+"/build/shots/"+leaf)==h.Digest(dir+"/tests/fixtures/visual/"+leaf),"Golden mismatch "+leaf);
+        }
+    }
+}
+pub fn Run(unit:bool,args:List<string>){
+    let started=Time.NowMs();var base="tests";var dir=h.Root();
+    if(unit){base="editor/tests";dir+="/editor";}
+    h.Need(args.Len()>0,"Select explicit test files or use auto");
+    let selected:List<string> = List.New();
+    if(args.Len()==1 && args.Get(0)=="auto"){
+        let plan=Plan(List.New());let names=Json.Get(plan,"tests");
+        h.Need(Json.Len(Json.Get(plan,"unmatched"))==0,"Unmatched changes. Run impact and select explicit tests.");
+        for i in 0..Json.Len(names){
+            let name=Json.AsString(Json.Get(names,"["+ToString(i)+"]"));if(name.StartsWith(base+"/")){selected.Push(name);}
+        }
+    }else{for token in args{for part in token.Split(","){selected.Push(part);}}}
+    h.Need(selected.Len()>=1 && selected.Len()<=16,"Select 1..16 focused cases");
+    let available=h.Walk(base);
+    let approved="\n"+h.Read("tools/source/editor-tests.txt").Replace("-","").Replace("_","").ToLower()+"\n";
+    let testPaths:List<string> = List.New();let filters:List<string> = List.New();
+    for token in selected{
+        let parts=token.Split(":");h.Need(parts.Len()<=2,"Invalid test filter");
+        let path=Resolve(parts.Get(0),base,available);h.Safe(path);
+        if(unit){CheckEditor(path,approved);}
+        let file=h.Read(path);
+        for platform in ["windows","linux","macos"]{
+            h.Need(!file.Contains("// host-only: "+platform) || platform==os.platform(),"Test requires "+platform);
+        }
+        var filter="";if(parts.Len()==2){
+            filter=parts.Get(1);h.Need(filter.Len()>0 && filter.Len()<=128,"Invalid filter");
+            for i in 0..filter.Len(){h.Need("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_".Contains(filter.Substr(i as int32,1)),"Invalid test filter");}
+        }
+        filters.Push(filter);if(unit){testPaths.Push(path.Substr(7,path.Len()-7));}else{testPaths.Push(path);}
+    }
+    let compiler=h.GetWang(unit);
+    let results=Json.Array();var total:int64=0;
+    for i in 0..testPaths.Len(){
+        let path=testPaths.Get(i as int32);let filter=filters.Get(i as int32);
+        let flags:List<string> = ["test",path];if(filter!=""){flags.Push(filter);}
+        flags.Push("--strict");flags.Push("--quiet");flags.Push("-j");flags.Push("4");
+        let vm=Count(h.Run(compiler,flags,dir),false);Golden(dir,path,filter);
+        flags.Push("--native");
+        let native=Count(h.Run(compiler,flags,dir),true);Golden(dir,path,filter);
+        h.Need(vm>0 && vm==native,"Backend mismatch "+path);
+        let row=Json.Object();h.Text(row,"file",path);h.Text(row,"filter",filter);Json.Put(row,"passed",Json.FromI64(vm));
+        Json.Push(results,row);total+=vm;
+    }
+    let report=h.Report();Json.Put(report,"cases",results);Json.Put(report,"vm",Json.FromI64(total));Json.Put(report,"native",Json.FromI64(total));
+    Json.Put(report,"ms",Json.FromI64(Time.NowMs()-started));h.Print(report);
+}

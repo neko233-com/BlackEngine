@@ -95,7 +95,7 @@ if (!$ModuleDirectory) { throw 'The iOS interpreter requires the verified WBC mo
 $moduleSet=Read-BePlayerModules $ModuleDirectory 'ios' $app.applicationId $app.version $app.build
 if (!$moduleSet.Manifest.wbcComplete) { throw "iOS requires complete interpreter code: $($moduleSet.Manifest.blocked)" }
 $wang = Get-Wang
-$installed=$IsMacOS -and [bool](Get-BeInstalledBundle)
+$installed=[bool](Get-BeInstalledBundle)
 if ($installed) {
     $support=& "$PSScriptRoot/platform-runtime.ps1" -Target ios -Action Install
     . "$PSScriptRoot/player-host.ps1"
@@ -212,6 +212,14 @@ try {
         @{ url=$uri.AbsoluteUri; spki=[Convert]::ToBase64String($der); bundle=[bool]$Bundle; assetGroup=$AssetGroup } | ConvertTo-Json | Set-Content "$player/updates.json"
     }
     Copy-Item -LiteralPath "$PSScriptRoot/ios/WangGame.swift" -Destination $player
+    $logger=& "$PSScriptRoot/read-logger-settings.ps1" -Project $Project
+    $logSource=[IO.File]::ReadAllText("$PSScriptRoot/ios/GameLogger.swift").Replace('var switches = 14',"var switches = $($logger.mask)")
+    [IO.File]::WriteAllText("$player/GameLogger.swift",$logSource)
+    if ($logger.DebugConsole) {
+        Copy-Item -LiteralPath "$PSScriptRoot/ios/DebugConsole.swift" -Destination $player
+        $playerSource=[IO.File]::ReadAllText("$player/Player.swift").Replace('// BE_CONSOLE_INSTALL','DebugConsole.install(on: screen)')
+        [IO.File]::WriteAllText("$player/Player.swift",$playerSource)
+    }
     "let beSpritePipeline: Int32 = $([int]$Sprites.IsPresent)" | Add-Content "$player/SceneBuild.swift"
     Copy-Item -LiteralPath "$PSScriptRoot/ios/WangEmbed.h","$PSScriptRoot/GeometryPages.h" -Destination $player
     $deviceEmbedDir=[IO.Directory]::CreateDirectory("$temp/Embed/ios-device").FullName

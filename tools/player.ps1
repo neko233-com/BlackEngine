@@ -27,6 +27,7 @@ param(
     [switch]$PreviewOnly,
     [switch]$WatchCode,
     [switch]$EditorPlay,
+    [switch]$Development,
     [string]$Keystore,
     [string]$KeyAlias,
     [string]$Texture,
@@ -269,11 +270,6 @@ if ($Graph) {
     $Texture = $plan.Selected.texture
     $Audio = $plan.Selected['audio']
 }
-if($Target -eq 'macos'){
-    if($Project -and ($Scene -cne $plan.MainScene -or $plan.Selected.rgb -cne $plan.MainTint)){
-        throw 'macOS Metal Player currently supports only the project main scene and tint.'
-    }
-}
 $modelInputs = @()
 $doc = & "$PSScriptRoot/read-scene.ps1" -Scene $Scene -Dependencies ([ref]$modelInputs)
 $geometry = @($doc.nodes.Where({ $_.activeInHierarchy -and $_.mesh -cne 'empty' }))
@@ -397,7 +393,9 @@ try {
             & "$PSScriptRoot/cook-scene.ps1" -Scene $Scene -OutFile $asset.BaseScene
         }
         # The active variant remains base; do not duplicate the default payload.
-        if ($Project -and ($Scene -cne $plan.MainScene -or $graphRgb -cne $plan.MainTint)) {
+        # Metal consumes one startup mesh. BaseScene is already the selected
+        # group's cooked mesh, so no second main-scene fallback is needed.
+        if ($Project -and $Target -ne 'macos' -and ($Scene -cne $plan.MainScene -or $graphRgb -cne $plan.MainTint)) {
             $asset.MainScene=$plan.MainCooked
         }
     } else {
@@ -420,11 +418,11 @@ try {
         if ($WatchCode -or $comparison) {
             # Development source reloading and dual-project comparisons keep
             # all runtime sources and never publish a WBC receipt.
-            & "$PSScriptRoot/stage-game.ps1" -Project $Project -Stage $stage -Entry $entry -Speed $settings.speed
+            & "$PSScriptRoot/stage-game.ps1" -Project $Project -Stage $stage -Entry $entry -Speed $settings.speed -Development
         } else {
             $moduleDir=Join-Path $stage 'gameplay-modules'
             $gameplayPlatform=$Target
-            $receipt=& "$PSScriptRoot/build-wanglib.ps1" -Source $Project -Action Build -Out $moduleDir -Platform $gameplayPlatform -StripLevel $StripLevel -PlayerEntry $entry -Speed $settings.speed | ConvertFrom-Json -DateKind String
+            $receipt=& "$PSScriptRoot/build-wanglib.ps1" -Source $Project -Action Build -Out $moduleDir -Platform $gameplayPlatform -StripLevel $StripLevel -PlayerEntry $entry -PlayerScene $Scene -Speed $settings.speed -Development:($Development -or $PreviewOnly) | ConvertFrom-Json -DateKind String
             if ($receipt.applicationId -cne $identity.applicationId -or $receipt.version -cne $identity.version -or
                 $receipt.build -ne $identity.build) { throw 'Player identity changed during WBC staging' }
             if (!$receipt.wbcComplete) { Write-Warning "WBC update blocked: $($receipt.blocked)" }

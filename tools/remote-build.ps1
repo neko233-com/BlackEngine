@@ -2,7 +2,7 @@
 # BlackEngine built-in remote build service + CI worker + config/client shell entry.
 # Protocol/auth/job validation live in pure Wang sources under src/tools/.
 param(
-    [ValidateSet('serve','config','submit','request','artifact')][string]$Mode = 'serve',
+    [ValidateSet('serve','config','submit','request','artifact')][string]$Mode = 'config',
     [string]$Config = '',
     [string]$Bind = '',
     [ValidateRange(1024,65535)][int]$Port = 0,
@@ -26,17 +26,16 @@ $root = Split-Path -Parent $PSScriptRoot
 $configPath = if ($Config) { [IO.Path]::GetFullPath($Config, (Get-Location).Path) } else { Join-Path $root '.be/remote-build.json' }
 $defaultConfig = [ordered]@{
     format = 'be.remote-build/1'
-    enabled = $true
-    bind = '0.0.0.0'
+    enabled = $false
+    bind = '127.0.0.1'
     port = 6571
     password = 'root'
     token = ''
-    allowLan = $true
+    allowLan = $false
 }
 function Read-RemoteConfig {
     if (![IO.File]::Exists($configPath)) {
-        [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($configPath))
-        [IO.File]::WriteAllText($configPath, ($defaultConfig | ConvertTo-Json -Compress) + "`n", [Text.UTF8Encoding]::new($false))
+        return $defaultConfig
     }
     $raw = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json -AsHashtable -DateKind String
     if ([string]$raw.format -cne 'be.remote-build/1') { throw 'Invalid remote-build config format' }
@@ -72,6 +71,7 @@ switch ($Mode) {
         if ($Password) {
             if ($Password.Contains(':') -or $Password.Length -gt 128) { throw 'Invalid password' }
             $cfg.password = $Password
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($configPath))
             [IO.File]::WriteAllText($configPath, ($cfg | ConvertTo-Json -Compress) + "`n", [Text.UTF8Encoding]::new($false))
         }
         $safe = [ordered]@{
@@ -119,7 +119,9 @@ switch ($Mode) {
     }
     'serve' {
         $cfg = Read-RemoteConfig
-        if ($Bind) { $cfg.bind = $Bind }
+        # A legacy editor may have generated 0.0.0.0 with allowLan=true.
+        # Never inherit that exposure implicitly.
+        $cfg.bind = if ($Bind) { $Bind } else { '127.0.0.1' }
         if ($Port -gt 0) { $cfg.port = $Port }
         if ($Password) { $cfg.password = $Password }
         if ($Token) { $cfg.token = $Token }
@@ -131,8 +133,8 @@ switch ($Mode) {
         $bindHost = [string]$cfg.bind
         $portNum = [int]$cfg.port
         $loopback = $bindHost -in @('127.0.0.1','::1','localhost')
-        if (!$loopback -and [bool]$cfg.allowLan -ne $true) {
-            throw 'Non-loopback bind requires allowLan=true in config or -AllowLan'
+        if (!$loopback -and (!$AllowLan -or !$cfg.password -or $cfg.password -eq 'root')) {
+            throw 'Non-loopback bind requires explicit -AllowLan and a non-default password'
         }
         if ([string]$cfg.password -eq 'root' -and !$Quiet) {
             [Console]::Error.WriteLine('WARNING: BlackEngine remote build default password "root" is active; configure a custom password in .be/remote-build.json for LAN use.')
@@ -175,6 +177,7 @@ switch ($Mode) {
             $svcArgs.Add('--bind'); $svcArgs.Add($bindHost)
             $svcArgs.Add('--port'); $svcArgs.Add("$portNum")
             $svcArgs.Add('--password'); $svcArgs.Add([string]$cfg.password)
+            if (!$loopback) { $svcArgs.Add('--allow-lan'); $svcArgs.Add('true') }
             $svcArgs.Add('--artifact-port'); $svcArgs.Add("$artifactPort")
             $svcArgs.Add('--artifact-token'); $svcArgs.Add($artifactToken)
             if ($MaxRequests -gt 0) { $svcArgs.Add('--max-requests'); $svcArgs.Add("$MaxRequests") }

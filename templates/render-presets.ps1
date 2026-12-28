@@ -20,7 +20,7 @@ function Get-BeRenderPreset([ValidateSet('2d','3d','hd2d')][string]$Name) {
     }
 }
 
-function Install-BeRenderPreset($Preset,[string]$Stage,[bool]$Gameplay) {
+function Install-BeRenderPreset($Preset,[string]$Stage,[bool]$Gameplay,[string]$DemoRoot=(Split-Path $PSScriptRoot)) {
     $root = Split-Path $PSScriptRoot
     $src = "$Stage/src"
     foreach ($module in $Preset.modules) {
@@ -60,7 +60,7 @@ function Install-BeRenderPreset($Preset,[string]$Stage,[bool]$Gameplay) {
         $startup += "`n    let spriteScene = spriteRender.Open();"
         if ($Preset.spatial) {
             foreach ($file in 'sprites.png','sprites-night.png') {
-                [IO.File]::Copy("$root/assets/$file","$Stage/assets/$file")
+                [IO.File]::Copy("$DemoRoot/assets/$file","$Stage/assets/$file")
             }
         }
     }

@@ -39,7 +39,7 @@ function Test-BeGuiRuntimeFile([string]$Name) {
     $Name -cmatch '\A(?:wang\.toml|src/(?:[A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.wang|fonts/(?:private/)?(?:Noto(?:Sans|Serif)SC-Regular\.ttf|OFL-Noto(?:Sans|Serif)SC\.txt|README\.md|manifest\.json))\z'
 }
 
-function Get-BeGuiRuntimeFiles([string]$Path,[switch]$Source) {
+function Get-BeGuiRuntimeFiles([string]$Path,[switch]$Source,[switch]$SourcesOnly) {
     Assert-BeRuntimePath $Path
     $files=[Collections.Generic.List[string]]::new()
     $dirs=[Collections.Generic.Stack[string]]::new()
@@ -50,6 +50,8 @@ function Get-BeGuiRuntimeFiles([string]$Path,[switch]$Source) {
         foreach ($item in [IO.Directory]::EnumerateFileSystemEntries($directory)) {
             $name=[IO.Path]::GetRelativePath($Path,$item).Replace('\','/')
             if ($Source -and $name -cnotmatch '^(src|fonts)(/|$)|^wang\.toml$') { continue }
+            if ($SourcesOnly -and $name -ceq 'fonts' -and $Source) {continue}
+            if ($SourcesOnly -and $name -ceq 'fonts') {throw 'Unexpected fonts in source-only GUI tree'}
             $attributes=[IO.File]::GetAttributes($item)
             if ($attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Linked GUI tree member: $name" }
             if ($attributes -band [IO.FileAttributes]::Directory) {
@@ -66,16 +68,18 @@ function Get-BeGuiRuntimeFiles([string]$Path,[switch]$Source) {
             $files.Add($name)
         }
     }
-    foreach ($required in 'wang.toml','src/gui.wang','fonts/private/manifest.json','fonts/private/NotoSansSC-Regular.ttf','fonts/private/NotoSerifSC-Regular.ttf') {
+    $requiredFiles=@('wang.toml','src/gui.wang')
+    if (!$SourcesOnly) {$requiredFiles+=@('fonts/private/manifest.json','fonts/private/NotoSansSC-Regular.ttf','fonts/private/NotoSerifSC-Regular.ttf')}
+    foreach ($required in $requiredFiles) {
         if (!$files.Contains($required)) { throw "Incomplete GUI tree: $required" }
     }
     $files.Sort([StringComparer]::Ordinal)
     $files
 }
 
-function Get-BeGuiTreeHash([string]$Path,[switch]$Source) {
+function Get-BeGuiTreeHash([string]$Path,[switch]$Source,[switch]$SourcesOnly) {
     $lines=[Text.StringBuilder]::new()
-    foreach ($name in Get-BeGuiRuntimeFiles $Path -Source:$Source) {
+    foreach ($name in Get-BeGuiRuntimeFiles $Path -Source:$Source -SourcesOnly:$SourcesOnly) {
         $null=$lines.Append($name).Append(' ').Append((Get-BeRuntimeHash "$Path/$name")).Append([char]10)
     }
     [Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($lines.ToString())))
@@ -114,6 +118,13 @@ function Read-BeRuntimeLock([string]$Bundle,[string]$Editor) {
             $asset.file -cne (Get-BeRuntimeAsset $kind $lock.target $pin) -or $asset.sha256 -cnotmatch '\A[a-f0-9]{64}\z' -or
             $asset.bytes -isnot [long] -or $asset.bytes -lt 1 -or $asset.bytes -gt $limit) { throw "Invalid bootstrap asset: $kind" }
     }
+    if ($lock.wang.Contains('delivery')) {
+        $record=Get-Content -LiteralPath "$Editor/wang-release.json" -Raw | ConvertFrom-Json -AsHashtable
+        if ($lock.wang.delivery -cne 'release' -or $record.schema -cne 'be.editor-wang-release/1' -or
+            $lock.wang.version -cne $record.version -or $lock.wang.sha256 -cne $record.assets[$lock.target].compilerSha256) {
+            throw 'Compiler delivery does not match the pinned Wang release'
+        }
+    }
     $lock.digest=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($bytes))
     $lock
 }
@@ -129,7 +140,7 @@ function Get-BeBundledGuiRoot {
     if ($digest -cne $lock.digest) { throw 'Installed runtime differs from trusted bootstrap manifest' }
     # A path dependency. Never masquerade as an installed Git selector.
     $gui=Join-Path ([IO.Path]::GetDirectoryName($store)) 'wang-gui'
-    if ((Get-BeGuiTreeHash $gui) -cne $lock.gui.tree) { throw 'Installed GUI tree hash mismatch' }
+    if ((Get-BeGuiTreeHash $gui -SourcesOnly:($lock.wang.Contains('delivery'))) -cne $lock.gui.tree) { throw 'Installed GUI tree hash mismatch' }
     $gui
 }
 
@@ -278,4 +289,24 @@ function Copy-BeRuntimeBatch {
     }
     if ($issues.Count) {throw ($issues -join ' | ')}
     $ordered
+}
+
+# Windows SDK receipts bind the exact compiler digest. New distributions
+# carry the pinned release record, legacy installations carry the executable.
+function Get-BeWindowsCompilerDigest([string]$Install,$Files) {
+    $name='editor/wang-release.json'
+    $property=[Text.Json.JsonElement]::new()
+    if (!$Files.TryGetProperty($name,[ref]$property)) {
+        $name='bootstrap/windows-x64/blackengine-wang-windows-x64.exe'
+        $property=$Files.GetProperty($name)
+    }
+    $path=Join-Path $Install $name
+    Assert-BeRuntimePath $path
+    $digest=Get-BeRuntimeHash $path
+    if ($property.GetString() -cne $digest) {throw 'Windows compiler source differs from the installation'}
+    if ($name.EndsWith('.exe')) {return $digest}
+    $record=Get-Content -LiteralPath $path -Raw | ConvertFrom-Json -AsHashtable
+    $expected=$record.assets['windows-x64'].compilerSha256
+    if ($record.schema -cne 'be.editor-wang-release/1' -or $expected -cnotmatch '\A[a-f0-9]{64}\z') {throw 'Invalid Windows compiler pin'}
+    return $expected
 }

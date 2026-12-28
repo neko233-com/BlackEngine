@@ -1,7 +1,6 @@
 package com.blackengine.player;
 
 import android.content.res.AssetManager;
-import android.util.Log;
 import java.io.ByteArrayOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
@@ -15,6 +14,9 @@ final class PlayerGame {
             byte[] channel,byte[] directory,long minimumEpoch);
     private static native long applySignedCode(long game,byte[] payload);
     private static native boolean setSpeed(long game, int speed);
+    private static native byte[] logs(long game, int mask);
+    private static native byte[] viewCommands(long game, long packet, long date);
+    byte[] hud(long packet,long date) { return viewCommands(handle,packet,date); }
     private static native void sample(long game, int ticks, int buttons, float[] output);
     private static native void destroy(long game);
     private static native int indirect(long game);
@@ -74,7 +76,7 @@ final class PlayerGame {
         handle = code==null ? create(archive,PlayerConfig.SPRITES) : createProtected(archive,PlayerConfig.SPRITES,
                 code.publisher,code.product,code.channel,code.directory,code.epoch);
         if (handle == 0) throw new IllegalStateException("Wang BEGameCreate failed");
-        Log.i("BlackEngine","Wang Embed WBC gameplay ready");
+        GameLogger.i("BlackEngine","Wang Embed WBC gameplay ready");
         if (PlayerConfig.PARTICLES) {
             emitter = ParticleBatch.create(handle);
             if (emitter == 0) throw new IllegalStateException("Wang emitter initialization failed");
@@ -115,6 +117,7 @@ final class PlayerGame {
     // sample so a reset or 2D level-up partway through a frame is respected.
     void step(int count, int keys) {
         sample(handle,count,keys,poses);
+        GameLogger.receive(logs(handle,GameLogger.mask));
         if (PlayerConfig.PARTICLES && !ParticleBatch.advance(emitter,count,keys,speed,poses[0]))
             throw new IllegalStateException("Wang particle simulation failed");
     }
@@ -141,7 +144,7 @@ final class PlayerGame {
             if(candidate!=null){
                 long epoch=applySignedCode(handle,candidate.wire);
                 if(epoch>0)code.accepted(candidate,epoch);
-                else Log.w("BlackEngine","Signed WBC candidate rejected");
+                else GameLogger.w("BlackEngine","Signed WBC candidate rejected");
             }
         }
         int batch = input.consume();

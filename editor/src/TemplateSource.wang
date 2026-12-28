@@ -1,0 +1,141 @@
+// Materialize an explicit project request without checking out a working tree,
+// running hooks or importing instructions and signing material from the archive.
+import "../../src/tools/UpdateHost.wang" as transfer;
+import "NativeTools.wang" as cli;
+import "NativeBuild.wang" as build;
+import "DownloadStore.wang" as store;
+import "Host.wang" as host;
+import "Source.wang" as src;
+@Version("1")
+
+fn Keep(path:string)->bool{
+    let key=path.ToLower();let parts=key.Split("/");
+    if("|build|dist|target|.wang-tmp|.github|.agents|.opencode|.codex|.claude|.cursor|".Contains("|"+parts.Get(0)+"|")){return false;}
+    for part in parts{
+        if(part.StartsWith(".env") || part=="agents.md" || part==".gitmodules" || part=="claude.md"){return false;}
+    }
+    let ext=key.Split(".");
+    return key!="player.settings.json" && !"|apk|aab|ipa|pem|key|pfx|p12|keystore|jks|mobileprovision|".Contains("|"+ext.Get(ext.Len()-1)+"|");
+}
+fn CopyTree(dir:string,project:string)->string{
+    let walk=Sys.FsWalk(dir);let names=Json.Get(walk,"value");
+    if(!store.Ok(walk) || Json.Len(names)>30000){return "Invalid template inventory";}
+    var wrap="";var many=false;
+    let paths:List<string> = List.New();
+    for i in 0..Json.Len(names){
+        let key=store.Path(Json.AsString(Json.Get(names,"["+ToString(i)+"]")));
+        if(!cli.Relative(key) || !store.Safe(dir+"/"+key)){return "Unsafe template member";}
+        if(!store.File(dir+"/"+key)){continue;}
+        let parts=key.Split("/");
+        if(wrap==""){wrap=parts.Get(0);}
+        if(parts.Len()<2 || wrap!=parts.Get(0)){many=true;}
+        paths.Push(key);
+    }
+    if(!store.Ok(Sys.FsMkdir(project))){return "Cannot stage project";}
+    for name in paths{
+        var path=name;if(!many){path=name.Substr(wrap.Len()+1,name.Len()-wrap.Len()-1);}
+        if(!Keep(path)){continue;}
+        let to=project+"/"+path;
+        if(!store.Ok(Sys.FsMkdirAll(store.Parent(to))) || host.Exists(to) || !store.Ok(Sys.FsCopy(dir+"/"+name,to))){return "Cannot copy "+path;}
+    }
+    return "";
+}
+fn WangEntry(project:string)->string{
+    let text=store.Read(project+"/wang.toml");
+    if(text.Len()>65536){return "Oversized Wang manifest";}
+    for line in text.Split("\n"){
+        let parts=line.Split("\"");
+        if(parts.Len()==3 && parts.Get(0).Replace(" ","").Trim()=="entry="){
+            let entry=parts.Get(1);
+            if(cli.Relative(entry) && entry.EndsWith(".wang") && store.File(project+"/"+entry)){return "";}
+        }
+    }
+    return "Expected a Wang project with a local entry";
+}
+fn Adapt(engine:string,project:string,name:string,locked:bool)->string{
+    let meta=project+"/blackengine.project.json";
+    if(!store.File(meta)){return WangEntry(project);}
+    let text=store.Read(meta);let game=store.Read(project+"/game.settings.json");
+    if(!src.Valid(text) || !src.Valid(game)){return "Invalid game manifest";}
+    let doc=Json.Parse(text);let prefs=Json.Parse(game);
+    let template=store.Str(doc,"template");let entry=store.Str(doc,"gameplay");
+    if(store.Str(doc,"format")!="blackengine.project/1" || store.Str(doc,"entry")!="src/main.wang" ||
+       (template!="demo2d" && template!="demo3d") || !store.File(project+"/src/main.wang") ||
+       (entry!="" && ((entry!="src/gameplay.wang" && entry!="src/GamePlay.wang") || !store.File(project+"/"+entry)))){return "Unsupported game entry";}
+    for field in ["scene","graph"]{
+        let file=store.Str(doc,field);
+        if(!cli.Relative(file) || !store.File(project+"/"+file)){return "Missing "+field;}
+    }
+    if(locked && entry!="" && !store.File(project+"/src/Logger.wang")){
+        let code=store.Read(project+"/"+entry);
+        if(!store.Ok(Sys.FsCopy(engine+"/src/core/Logger.wang",project+"/src/Logger.wang")) ||
+           !store.Ok(Sys.FsWriteTextAtomic(project+"/"+entry,"import \"Logger.wang\" as Logger;\n"+code.Replace("Io.Println(","Logger.Info(")+
+           "\npub fn PlayerLogs(mask:int64)->string\{return Logger.TakeLogs(mask);}\n"))){return "Cannot adapt Player logging";}
+    }
+    if(!store.File(project+"/logger.settings.json") && !store.Ok(Sys.FsWriteTextAtomic(project+"/logger.settings.json",
+        r#"{"debug":false,"info":true,"warn":true,"error":true,"DebugConsole":false}"#))){return "Cannot initialize logging";}
+    let id=host.NewRoom();if(id.Len()!=32){return "Cannot generate project ID";}
+    store.Text(doc,"name",name);store.Text(prefs,"title",name);store.Text(prefs,"format","be.game/1");
+    let player=Json.Object();store.Text(player,"format","be.player/1");
+    store.Text(player,"applicationId","com.neko233.games.g"+id.Substr(0,24));
+    store.Text(player,"version","1.0.0");Json.Put(player,"build",Json.FromI64(1));
+    if(!store.Ok(Sys.FsWriteTextAtomic(meta,Json.Stringify(doc))) ||
+       !store.Ok(Sys.FsWriteTextAtomic(project+"/game.settings.json",Json.Stringify(prefs))) ||
+       !store.Ok(Sys.FsWriteTextAtomic(project+"/player.settings.json",Json.Stringify(player))) ||
+       !store.Ok(Sys.FsCopy(engine+"/templates/PROJECT-DESKTOP-AGENTS.md",project+"/AGENTS.md"))){return "Cannot initialize game";}
+    return "";
+}
+pub fn Folder(id:string)->string{
+    if(id=="field-guide"){return "packages/asset-library/examples/field-guide";}
+    if(id=="mario"){return "src/game";}
+    if(id=="pet"){return "packages/DesktopPetFramework/demo";}
+    if(id=="dungeon"){return "packages/BlackEngine-Dungeon2D/demo";}
+    if(id=="reef"){return "examples/TidalGarden";}
+    return "";
+}
+pub fn Standalone(dir:string,id:string,manifest:string,project:string)->string{
+    let folder=Folder(id);
+    let keys=Json.Keys(Json.Parse(manifest));
+    for key in keys{
+        let file=project+"/"+key;
+        if(!cli.Relative(key) || !store.Ok(Sys.FsMkdirAll(store.Parent(file))) || !store.Ok(Sys.FsCopy(dir+"/"+key,file)) ||
+            store.Digest(file)!=src.Str(manifest,key)){return "Failed to stage "+key;}
+    }
+    var text="[package]\nname = \"platformer\"\nversion = \"0.1.0\"\nentry = \"src/game/RunMario.wang\"\n";
+    if(id!="mario"){
+        let original=store.Read(project+"/"+folder+"/wang.toml");
+        text="";
+        for line in original.Split("\n"){
+            var row=line;
+            if(line.Trim().StartsWith("entry") || line.Contains("path =")){
+                let parts=line.Split("\"");if(parts.Len()<3){return "Invalid path in demo manifest";}
+                let path=build.Absolute(project+"/"+folder+"/"+parts.Get(1));
+                if(!path.StartsWith(project+"/")){return "Demo dependency outside project";}
+                row=line.Replace("\""+parts.Get(1)+"\"","\""+path.Substr(project.Len()+1,path.Len()-project.Len()-1)+"\"");
+            }
+            text+=row+"\n";
+        }
+        if(!store.Ok(Sys.FsCopy(project+"/"+folder+"/wang.lock",project+"/wang.lock"))){return "Missing demo lock";}
+    }
+    if(!store.Ok(Sys.FsWriteTextAtomic(project+"/wang.toml",text))){return "Cannot write Wang manifest";}
+    return WangEntry(project);
+}
+pub fn Remote(engine:string,git:string,url:string,revision:string,sha:string,zip:bool,work:string,name:string)->string{
+    if(host.Getenv("BLACKENGINE_OFFLINE")=="1"){return "Remote templates require network access";}
+    let file=work+"/source.zip";
+    if(zip){
+        if(sha!="" && !cli.Hex(sha,64)){return "Expected SHA-256 for ZIP";}
+        if(transfer.Fetch(url,file)=="" || (sha!="" && store.Digest(file)!=sha)){return "ZIP download or checksum failed";}
+    }else{
+        if(sha!=""){return "Use --sha256 with ZIP sources";}
+        let init=store.Run(git,["init","--bare","--quiet"],work);if(init!=""){return init;}
+        let fetch=store.Run(git,["-c","core.hooksPath=disabled","-c","credential.helper=","-c","protocol.allow=never",
+            "-c","protocol.https.allow=always","fetch","--quiet","--depth=1","--no-tags","--no-recurse-submodules",url,revision],work);
+        if(fetch!=""){return fetch;}
+        let archive=store.Run(git,["archive","--format=zip","--output=source.zip","FETCH_HEAD"],work);
+        if(archive!=""){return archive;}
+    }
+    if(!transfer.Extract(file,work+"/raw")){return "Invalid template archive";}
+    let error=CopyTree(work+"/raw",work+"/project");if(error!=""){return error;}
+    return Adapt(engine,work+"/project",name,revision!="HEAD");
+}

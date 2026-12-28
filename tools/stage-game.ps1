@@ -4,7 +4,8 @@
 param([Parameter(Mandatory)][string]$Project,[Parameter(Mandatory)][string]$Stage,
       [string]$Entry,[ValidateRange(1,4)][int]$Speed=1,
       [switch]$GameplayOnly,[switch]$ModuleSourcesOnly,[switch]$WindowsEmbedHost,[switch]$LinuxEmbedHost,
-      [switch]$MacMetalEmbedHost,[switch]$DeferLive2D,[string[]]$ModuleFiles)
+      [switch]$MacMetalEmbedHost,[switch]$DeferLive2D,[string[]]$ModuleFiles,
+      [switch]$Development,[string]$Compiler,[hashtable]$SceneHooks)
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/player-boundary.ps1"
 $dir = (Get-Item -LiteralPath "$Stage/src").FullName
@@ -24,6 +25,27 @@ if (!$ModuleSourcesOnly) {
 }
 if ([IO.Path]::Exists("$dir/project")) { throw 'Project already staged' }
 Copy-BePlayerSources "$Project/src" "$dir/project" $ModuleFiles
+& "$PSScriptRoot/stage-visuals.ps1" -Stage $Stage -Development:$Development -Compiler $Compiler -SceneHooks $SceneHooks
+if([IO.File]::Exists("$dir/project/BuildVariant.wang") -and ![IO.Path]::Exists("$Project/src/BuildVariant.wang")){
+    $values=@{}
+    if([IO.File]::Exists("$Project/build.variant.json")){
+        $marker=Get-Item -LiteralPath "$Project/build.variant.json" -Force
+        if($marker.LinkType -or $marker.Length -gt 8192){throw 'Invalid build variant marker'}
+        $values=[IO.File]::ReadAllText($marker.FullName)|ConvertFrom-Json -AsHashtable -DateKind String
+    }
+    if([IO.File]::Exists("$Project/player.settings.json")){
+        $values.applicationId=(& "$PSScriptRoot/player-identity.ps1" -Project $Project).applicationId
+    }
+    $module="$dir/project/BuildVariant.wang"
+    $text=[IO.File]::ReadAllText($module)
+    foreach($field in 'Id','ApplicationId','AppId','Brand','Environment','Channel','Review','Market','Endpoint'){
+        $key=$field.Substring(0,1).ToLowerInvariant()+$field.Substring(1)
+        if(!$values[$key]){continue}
+        if($values[$key] -isnot [string] -or $values[$key] -cnotmatch '\A[A-Za-z0-9./:~_-]{1,255}\z'){throw "Invalid public build value: $key"}
+        $text=$text -creplace ("(pub fn $field\(\)->string\{return )`"[^\x22]*`""),('${1}"'+$values[$key]+'"')
+    }
+    [IO.File]::WriteAllText($module,$text)
+}
 if (![IO.File]::Exists("$dir/project/$gameplayFile")) { throw "Project requires $gameplayRel" }
 if ([IO.Path]::Exists("$Project/src/damage_binding.wang") -or [IO.Path]::Exists("$Project/assets/damage.prefab")) {
     # Regenerate in the isolated copy only, including gameplay-only stages.
@@ -127,7 +149,11 @@ pub fn project_sprites(session: gameplay.Session, width: int64, height: int64) -
 if ($unit.Name -ceq 'PlayerGeometry.wang') {
     # Browser hosts render the cooked mesh independently. Only the session
     # wrappers belong in the input tape interpreter's per-frame program.
-    [IO.File]::WriteAllText("$dir/WebSession.wang",$imports+'@Version("1")'+[char]10+$source.Substring($geometryLength))
+    $webSession=$imports+'@Version("1")'+[char]10+$source.Substring($geometryLength)
+    if ($callbacks -cmatch '(?m)^pub fn PlayerLogs\(mask: int64\) -> string') {
+        $webSession+=[char]10+'pub fn project_logs(mask:int64)->string { return gameplay.PlayerLogs(mask); }'+[char]10
+    }
+    [IO.File]::WriteAllText("$dir/WebSession.wang",$webSession)
 }
 if ($unit.Name -ceq 'WindowsPlayer.wang' -and [IO.File]::Exists("$dir/project/Duo.wang")) {
     $imports = 'import "project/Duo.wang" as duo;' + [char]10 + $imports

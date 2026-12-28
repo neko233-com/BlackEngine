@@ -1,3 +1,4 @@
+import {Logger} from "./logger.mjs";
 import {decodeScene, decodeTexture, sceneLimit} from "./geometry.mjs";
 import {createBundleUpdater} from "./bundle.mjs";
 import {AUDIO_LIMIT, decodeBank} from "./audio.mjs";
@@ -123,7 +124,7 @@ export function independentPoll(config, host, createUpdater) {
       await poll();
     } catch (error) {
       sessions.delete(stream);
-      console.warn(stream.kind+" update unavailable:", error.message);
+      Logger.warn(stream.kind+" update unavailable:", error.message);
     }
   }
   return () => { for (const [stream,stage] of streams) refresh(stream,stage); };

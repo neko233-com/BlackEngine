@@ -13,7 +13,7 @@ $files=@(
     'editor/tools/cdn-upload.ps1','editor/tools/cdn-rclone.ps1','editor/tools/cdn-ssh.ps1',
     'editor/tools/cdn-aliyun-cache.ps1','editor/tools/cdn-local.ps1',
     'tools/hot-server.mjs','tools/hot-server.ps1','tools/assetbundle.mjs','web/assetbundle.mjs',
-    'tools/mini-game.ps1','tools/publish-bundle.ps1','tools/texture-import.mjs','web/audio.mjs',
+    'tools/mini-game.ps1','tools/publish-bundle.ps1','tools/texture-import.mjs','web/audio.mjs','web/logger.mjs',
     'minigame/package.mjs','minigame/asset-bundle.mjs','minigame/asset-plan.mjs','minigame/settings.mjs',
     'minigame/runtime/asset-bundle.js','minigame/runtime/sha256.js','minigame/runtime/post.js','minigame/runtime/package.json'
 )

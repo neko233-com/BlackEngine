@@ -84,9 +84,11 @@ if (scenario.render !== 'none') {
   // A typed view retains its byte range across the simulated VM boundary.
   const host = platform({load, wx: false, binary: true, binaryView: true});
   const logs = [];
+  // Keep application diagnostics out of the verifier's JSON stdout.
+  const counts={debug:0,info:0,warn:0};
   const context = vm.createContext({
     tap: null, GameGlobal: {}, ...host.clock,
-    console: {log: console.log, warn: console.warn, error: (...args) => logs.push(args.join(' '))},
+    console: {log(){counts.info++;},debug(){counts.debug++;},info(){counts.info++;},warn(){counts.warn++;}, error: (...args) => logs.push(args.join(' '))},
     setTimeout, clearTimeout, performance: {now: () => performance.now()}
   }, {codeGeneration: {strings: false, wasm: true}});
   vm.runInContext('globalThis.WebAssembly=WebAssembly;', context);
@@ -207,6 +209,7 @@ if (scenario.render !== 'none') {
     host.clean();
   }
   assert.deepEqual(logs, []);
+  evidence.logCounts=counts;
 } else {
   evidence.note = 'Simulated host contract double covers WebGPU/Metal only; WebGL2 backend selection verified, render loop not simulated.';
 }

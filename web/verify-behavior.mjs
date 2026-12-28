@@ -16,8 +16,8 @@ function edited(src,fields) {
 }
 async function cooked(evidence,name) {
   const path = join(evidence,name+".bemesh");
-  execFileSync("pwsh",["-NoProfile","-File","tools/cook-scene.ps1","-Scene","assets/"+name+".scene.json",
-    "-OutFile",path],{stdio:"inherit",windowsHide:true});
+  execFileSync(process.env.WANG_EXE || (process.platform==="win32"?"../wang/target/release/wang.exe":"../wang/target/release/wang"),
+    ["run","tools/be.wang","--","cook","scene","assets/"+name+".scene.json",path],{stdio:"inherit",windowsHide:true});
   return readFile(path);
 }
 async function frame(page,id,version) {

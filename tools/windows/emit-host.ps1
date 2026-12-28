@@ -1146,6 +1146,15 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
 #ifdef BE_PARTICLES
         const auto& drawFx=project.particles->prepare(constants,probe && readback);
 #endif
+#ifdef BE_PLAYER_HUD
+        SYSTEMTIME t{}; GetLocalTime(&t);
+        const auto date=t.wYear*100000000LL+t.wMonth*1000000LL+t.wDay*10000LL+t.wHour*100LL+t.wMinute;
+        const auto lang=GetUserDefaultUILanguage();
+        const int64_t locale=PRIMARYLANGID(lang)!=LANG_CHINESE ? 0 : lang==0x804 || lang==0x1004 ? 1 : 2;
+        const int64_t viewPacket=((locale*16384+w)*16384+h)*268435456LL+input.hudClick;
+        input.hudClick=0;
+        gpu.hud.update(static_cast<BeGameOwner*>(project.code.game)->hud(viewPacket,date),w,h,input.hudHits);
+#endif
         const bool presented=gpu.draw(w,h,map,drawMesh,drawCount,constants,drawInstances,capture
 #ifdef BE_PARTICLES
                  ,drawFx

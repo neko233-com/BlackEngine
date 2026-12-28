@@ -282,6 +282,14 @@ export async function openLive2D(canvas,{core,
         check(Number.isFinite(value),"invalid parameter");
         override.set(id,value);
       },
+      drawPacket(packet){
+        check(!closed && packet.length===6+p.values.length+parts.opacities.length,"invalid model packet");
+        p.values.set(packet.slice(6,6+p.values.length));
+        parts.opacities.set(packet.slice(6+p.values.length));
+        model.update();
+        graphics.draw(packet[4]);
+        model.drawables.resetDynamicFlags();
+      },
       draw(seconds){
         check(!closed && Number.isFinite(seconds) && seconds>=0,"invalid draw");
         p.values.set(p.defaultValues);parts.opacities.set(initialParts);

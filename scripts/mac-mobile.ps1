@@ -1,5 +1,4 @@
-# Native Mac Full ships the locked platform SDKs. They are release inputs,
-# never committed runtime binaries or generated from the current Wang HEAD.
+# Mobile authoring inputs are shared. Runtime ZIPs stay outside the desktop package.
 function Get-BeMacMobileInputs {
     foreach($name in Get-BeWindowsToolInputs){
         if($name -match '^(pm/|minigame/|web/|tools/demo-player/|tools/windows/(?!post-shader)|tools/android/(preview|tests)/|src/WindowsPlayer|assets/(?!branding/)|tools/preview-field-guide)' -or
@@ -27,6 +26,8 @@ function Copy-BeMobileArchives([string]$Root,[string]$Dest){
         Copy-BeDesktopFile $file "$Dest/sdk/mobile/$($module.file)"
         Assert-BeRuntimeAsset "$Dest/sdk/mobile/$($module.file)" $module
     }
+}
+function Set-BeMacMobileTemplate([string]$Dest){
     # Remove the optional device-test entry points from the installed template.
     $path="$Dest/tools/android/PlayerActivity.java"
     $text=[IO.File]::ReadAllText($path).Replace("`r`n","`n")

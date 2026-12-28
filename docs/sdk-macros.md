@@ -1,6 +1,6 @@
 # 可选 SDK 宏系统
 
-BlackEngine 主引擎不默认加载任何第三方 SDK。宏注册表 `src/tools/SdkMacros.wang` 与仓库清单 `tools/sdk-repos.json` 随引擎发布；各 SDK / TeamVoice 是 README 关联的**独立兄弟 Git 仓库**（Unity UPM 风格可选包）。`tools/sdk-repos.ps1`（`be sdk list|status|ensure`）仅在显式需要时克隆对应仓库；`tools/sdk-macros.ps1` 按工程选择解析、验证并驱动兄弟仓库源码的暂存/编译/打包，`tools/test-sdk-macros.ps1` 覆盖宏组合、平台兼容、缺库报错与禁用边界。
+BlackEngine 主引擎不默认加载任何第三方 SDK。宏注册表 `src/tools/SdkMacros.wang` 与仓库清单 `tools/sdk-repos.json` 随引擎发布；各 SDK 适配器、TeamVoice 和 Wwise 使用**独立兄弟 Git 仓库**（Unity UPM 风格可选包）。`tools/sdk-repos.ps1`（`be sdk list|status|ensure`）仅在显式需要时克隆对应仓库；`tools/sdk-macros.ps1` 按工程配置验证并暂存兄弟仓库源码，项目构建脚本负责后续编译和打包，`tools/test-sdk-macros.ps1` 覆盖宏组合、平台兼容、缺库报错与禁用边界。
 
 ## 宏清单
 
@@ -14,14 +14,30 @@ BlackEngine 主引擎不默认加载任何第三方 SDK。宏注册表 `src/tool
 | `SDK_MINIGAME_WX` | 微信小游戏 SDK，官方包名为 `SDK-MiniGame-WX`（连字符） | `wechat` |
 | `SDK_PHONE_LOGIN` | 手机号一键登录（可与平台 SDK 组合） | `android`、`app`、`ios` |
 | `SDK_TAPTAP` | TapTap 平台与 TapTap 小游戏 | `app`、`taptap` |
-| `SDK_TEAMVOICE` | `BlackEngine-TeamVoice` 开黑语音 AOT 核心（`FEATURE_TEAMVOICE`） | 全部 8 个平台（App 与小游戏一致） |
+| `SDK_TEAMVOICE` | `BlackEngine-TeamVoice` 开黑语音 AOT 核心（`FEATURE_TEAMVOICE`） | 原有 8 个平台，不含 `linux` |
 | `SDK_TENCENT` | 腾讯渠道/登录能力 | `android`、`app`、`ios`、`macos`、`windows` |
+| `SDK_WWISE` | `BlackEngine-Wwise` 原生音频宿主适配 | `android`、`app`、`ios`、`linux`、`macos`、`windows` |
 
 微信小游戏 SDK 的**包名**是 `SDK-MiniGame-WX`，在宏系统中对应 `SDK_MINIGAME_WX`。不要把连字符包名直接写入宏列表。
 
+## Wwise
+
+在 [SDK 清单](../tools/sdk-repos.json) 中登记的地址是 `https://github.com/neko233-com/BlackEngine-Wwise.git`。模块使用独立的 `../BlackEngine-Wwise` 工作目录。当前只有本地版本，`originVerified` 仅核对本地 Git 地址。远端发布前，`ensure all` 跳过带 `explicitOnly` 的项。正式发布后可显式执行 `be sdk ensure SDK_WWISE`。
+
+项目在 `blackengine.project.json` 的 `macros` 数组中加入 `"SDK_WWISE"`。在引擎源码根目录运行以下命令，`$project` 指向项目根目录。
+
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 sdk status SDK_WWISE
+$stage = [IO.Directory]::CreateTempSubdirectory("wwise-stage-").FullName
+pwsh -NoProfile -File ./tools/sdk-macros.ps1 -Project "$project/blackengine.project.json" -Platform macos -StageDir $stage
+pwsh -NoProfile -File ../BlackEngine-Wwise/tools/test.ps1
+```
+
+宏只暂存 `wwise/Lib.wang` 和 `wwise/Embed.wang`，不改项目依赖或默认 Player。项目原生宿主需自行初始化 Wwise、提供按 ID 读取平台音库的文件解析器，并在加载 Wang 字节码前调用兄弟仓库 `native/BlackEngineWwise.hpp` 的 `BlackEngineWwise::Bind`。示例位于兄弟仓库 `examples/Playback`。已有 `packages/wwise-wang` 负责资源解析，两者互不依赖。
+
 ## 规范顺序与位掩码
 
-`Macros.wang` 按宏名字典序确定规范顺序，第 `i` 位权值为 `2^i`，全量 `FullMask() = 255`：
+`SdkMacros.wang` 按宏名字典序确定规范顺序，第 `i` 位权值为 `2^i`，全量 `FullMask() = 511`。
 
 | 位值 | 宏 |
 | --- | --- |
@@ -33,16 +49,17 @@ BlackEngine 主引擎不默认加载任何第三方 SDK。宏注册表 `src/tool
 | 32 | `SDK_TAPTAP` |
 | 64 | `SDK_TEAMVOICE` |
 | 128 | `SDK_TENCENT` |
+| 256 | `SDK_WWISE` |
 
 - `Validate(names)` / `Decode(text)` 拒绝未知宏、重复宏、空项与首尾空白；错误形如 `unknown_macro:SDK_FAKE`、`duplicate_macro:SDK_IOS`、`bad_macro:`。
 - `Encode(mask)` 输出字典序逗号分隔的规范字符串；`ValidateForPlatform(names, platform)` 额外校验平台兼容，错误形如 `incompatible_platform:SDK_MINIGAME_WX:ios`、`unknown_platform:harmonyos`。
-- 位值不随平台变化：`SDK_TAPTAP` 在 `app` 与 `taptap` 的掩码都是 `32`。平台列表固定为 `android`、`app`、`douyin`、`ios`、`macos`、`taptap`、`wechat`、`windows`；小游戏平台为 `wechat`、`douyin`、`taptap`。
+- 位值不随平台变化。`SDK_TAPTAP` 在 `app` 与 `taptap` 的掩码都是 `32`。原生目标包括 `android`、`app`、`ios`、`linux`、`macos`、`windows`。小游戏平台为 `wechat`、`douyin`、`taptap`。
 - 不使用位运算符（Wang 无 `^ & | << >>`）；`Has` 用整数取余 `(mask % (bit * 2)) >= bit`，保证解释器与 native AOT 一致。
 
 ## 可选依赖与门控规则
 
 - **默认全部关闭**：空宏集掩码为 0，规范化字符串为空串。
-- **独立仓库按需**：只有启用宏时，才从 README 登记的兄弟目录（`../BlackEngine-SDK-*`、`../SDK-MiniGame-WX`、`../BlackEngine-TeamVoice`）暂存源码；缺失时 `tools/sdk-macros.ps1` 明确报错 `missing_sibling_repo`，由用户或 Agent 显式执行 `be sdk ensure <MACRO|all>` 从官方 HTTPS 仓库克隆，绝不隐式下载或复制源码进引擎。
+- **独立仓库按需**：只有启用宏时，才从 README 登记的兄弟目录（`../BlackEngine-SDK-*`、`../SDK-MiniGame-WX`、`../BlackEngine-TeamVoice`、`../BlackEngine-Wwise`）暂存源码；缺失时 `tools/sdk-macros.ps1` 明确报错 `missing_sibling_repo`，由用户或 Agent 显式执行 `be sdk ensure <MACRO|all>` 从官方 HTTPS 仓库克隆，绝不隐式下载或复制源码进引擎。
 - **官方 Wang 库可选**：官方库位置不写死 `../wang/libraries`，由 `Get-BeWangLibraries`（`be libraries`）从当前 `WANG_EXE` / `WANG_HOME` / `WANG_LIBRARIES` 解析；只有启用项且解析成功时按需引入，不复制官方库源码，不按 PATH、debug 或历史目录切换编译器。
 - **禁用包不进产物**：未启用宏对应的适配器源码**不暂存、不编译、不打包**，导出中不得出现其代码、配置或资源。启用宏但缺少兄弟仓库或适配器时必须显式报错，不允许静默跳过或降级。
 - `tools/sdk-macros.ps1` 按工程配置与命令行计算规范掩码并输出可复现结果；相同宏集合无论输入顺序都得到相同掩码和规范化文本。
@@ -60,7 +77,7 @@ BlackEngine 主引擎不默认加载任何第三方 SDK。宏注册表 `src/tool
 import "../src/tools/SdkMacros.wang" as macros;
 
 // 常用查询
-let all = macros.AllMacros();              // 8 项字典序宏名
+let all = macros.AllMacros();              // 9 项字典序宏名
 let mask = macros.BitOf("SDK_TAPTAP");     // 32
 let ok = macros.ValidateForPlatform(names, "taptap");
 let canonical = ok.Canonical;              // "SDK_TAPTAP"
@@ -74,7 +91,7 @@ let enabled = ok.Enabled;                  // List<string>
 已执行并通过（macOS arm64 宿主）：
 
 ```powershell
-pwsh -NoProfile -Command ". ./scripts/guard.ps1; $w = Get-Wang; Invoke-BeProcess $w @('test','src/tools/SdkMacros.wang','--strict','-j','1') 180; Invoke-BeProcess $w @('test','src/tools/SdkMacros.wang','--strict','-j','1','--native') 240"
+pwsh -NoProfile -File ./tools/be.ps1 test tests/SdkMacros.test.wang
 pwsh -NoProfile -File ./tools/test-sdk-macros.ps1
 ```
 

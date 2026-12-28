@@ -1,3 +1,4 @@
+import {Logger} from "./logger.mjs";
 // Host ABI only. All simulation, button semantics, camera and actor poses
 // come from the selected project's compiled Wang gameplay module.
 const common = [
@@ -87,7 +88,7 @@ export async function withParticles(module,game,sprites) {
     const particles=createParticles(module,sprites);
     let rate=0;
     return {
-      particles, batch:game.batch,
+      particles, batch:game.batch, hud:game.hud,
       frame(ticks,buttons,out) {
         game.frame(ticks,buttons,out);
         particles.advance(ticks,buttons,rate,out[0]);
@@ -138,7 +139,7 @@ export function bindSession(module,instance,sprites) {
     if (!instance || !Number.isInteger(value) || value<0 || value>4 || module._BEGameSpeed(instance,value)!==1)
       throw Error("Wang game speed activation failed");
   }
-  return {frame,batch,speed,close};
+  return {frame,batch,speed,close,hud:module.hud};
 }
 
 // be.gamepad/1 slots: directions, S/E/W/N, LB/RB, LT/RT, LS/RS, aim directions.
@@ -256,6 +257,57 @@ export function gamepadInput(sprites, audio, bindings=gamepadMap) {
   return state;
 }
 
+function playerHud(canvas, hud, signal) {
+  if (!hud) return null;
+  const layer=document.createElement("canvas");
+  layer.width=hud.width;layer.height=hud.height;
+  layer.setAttribute("aria-hidden","true");
+  Object.assign(layer.style,{position:"fixed",pointerEvents:"none"});
+  canvas.after(layer);
+  const ctx=layer.getContext("2d");
+  ctx.font="16px system-ui,sans-serif";
+  ctx.textBaseline="middle";
+  ctx.lineWidth=2;
+  let previous=null;
+  const hits=[];
+  function fit(){
+    const r=canvas.getBoundingClientRect();
+    Object.assign(layer.style,{left:r.left+"px",top:r.top+"px",width:r.width+"px",height:r.height+"px"});
+  }
+  fit();
+  const observer=new ResizeObserver(fit);
+  observer.observe(canvas);
+  window.addEventListener("resize",fit,{signal});
+  signal.addEventListener("abort",()=>{observer.disconnect();layer.remove();},{once:true});
+  canvas.addEventListener("pointerdown",event=>{
+    if(event.button!==0)return;
+    const r=canvas.getBoundingClientRect();
+    const x=Math.floor((event.clientX-r.left)*hud.width/r.width);
+    const y=Math.floor((event.clientY-r.top)*hud.height/r.height);
+    if(hits.some(([l,t,w,h])=>x>=l && x<l+w && y>=t && y<t+h)){
+      event.preventDefault();
+      event.stopImmediatePropagation();
+      hud.tap=(x+1)*16384+y+1;
+    }
+  },{capture:true,signal});
+  return ()=>{
+    if(hud.commands===previous)return;
+    previous=hud.commands;
+    ctx.clearRect(0,0,hud.width,hud.height);
+    hits.length=0;
+    for(const line of hud.commands.split("\n")){
+      const row=line.split("\t");
+      if(row.length!==7)continue;
+      const [x,y,a,b,color]=row.slice(1,6).map(Number);
+      if(row[0]==="H"){hits.push([x,y,a,b]);continue;}
+      ctx.fillStyle=ctx.strokeStyle="#"+color.toString(16).padStart(6,"0");
+      if(row[0]==="Q")ctx.fillRect(x,y,a,b);
+      if(row[0]==="T")ctx.fillText(row[6],x,y+11,a);
+      if(row[0]==="L"){ctx.beginPath();ctx.moveTo(x,y);ctx.lineTo(a,b);ctx.stroke();}
+    }
+  };
+}
+
 export function controls(game, canvas, audio, output, sprites=false) {
   const keyboard=keyboardInput(sprites,audio);
   const hud = collectHud(canvas,sprites,keyboard.guide);
@@ -271,6 +323,7 @@ export function controls(game, canvas, audio, output, sprites=false) {
   let storySignals=0, previousStoryButtons=0;
   const held = new Map();
   const controller = new AbortController();
+  const drawHud=playerHud(canvas,game.hud,controller.signal);
   const listen = (target,type,listener) => target.addEventListener(type,listener,{signal:controller.signal});
   function togglePause() {
     if (!positionHud) return;
@@ -285,7 +338,7 @@ export function controls(game, canvas, audio, output, sprites=false) {
     pauseButton.textContent=gameplayPaused
       ? (/^zh-(tw|hk|mo)/i.test(navigator.language||"") ? "繼續" : (navigator.language||"").toLowerCase().startsWith("zh") ? "继续" : "Resume")
       : (/^zh-(tw|hk|mo)/i.test(navigator.language||"") ? "暫停" : (navigator.language||"").toLowerCase().startsWith("zh") ? "暂停" : "Pause");
-    console.info("BlackEngine pause state: "+(gameplayPaused ? "paused" : "running"));
+    Logger.info("BlackEngine pause state: "+(gameplayPaused ? "paused" : "running"));
     return gameplayPaused;
   }
   if (positionHud) window.blackEnginePauseFromAndroid=togglePause;
@@ -368,7 +421,7 @@ export function controls(game, canvas, audio, output, sprites=false) {
     let live=keyboard.held | pad.held;
     for (const bit of held.values()) live |= bit;
     const buttons=(live | pending | keyboard.pending | pad.pending) & (positionHud ? 127 : 255);
-    if (canvas.dataset.presentation !== undefined) {
+    if (canvas.dataset?.presentation !== undefined) {
       const storyButtons=(buttons>>>6)&3;
       storySignals |= storyButtons & ~previousStoryButtons;
       previousStoryButtons=storyButtons;
@@ -378,6 +431,7 @@ export function controls(game, canvas, audio, output, sprites=false) {
     const split=ticks>1 && buttons!==live;
     game.frame(split ? 1 : ticks,buttons,output);
     if (split) game.frame(ticks-1,live,output);
+    drawHud?.();
     if (ticks) pending=keyboard.pending=pad.pending=0;
     if (sprites) return ticks;
     if (positionHud) {

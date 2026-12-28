@@ -1,6 +1,10 @@
 # Agent 的工程编辑与引擎命令
 
-要修改已有工程，使用 `be editor inspect`、`preview` 和 `patch`。它们在创建原生窗口前返回。要在同一个进程里拼装 Prefab、撤销和重做，使用 [`be agent batch`](#拼装-prefab)。两条路径都从 [tools/be.ps1](../tools/be.ps1) 进入。
+## 原生安装版
+
+直接执行安装根目录的 `be` 或 `be.exe`。先用 `be download list` 读取组件清单，再按目标选择 `be download install web`、`be download install android` 或 `be download install ios xcodegen`。安装 Android SDK 还要用户确认 SDK 许可。使用 `be player web|apk|aab|ios PROJECT [NEW_DIRECTORY]` 导出。成功时读取 JSON 的 `target` 和 `output`，失败时读取 `error` 和进程退出码。安装版使用原生 Wang 工具。旧命令前缀已移除，`be help` 列出可用命令。
+
+要修改已有工程，使用 `be editor inspect`、`preview` 和 `patch`。它们在创建原生窗口前返回。要在同一个进程里拼装 Prefab、撤销和重做，使用 [`be agent batch`](#拼装-prefab)。安装版直接运行 `be`。下文调用 `.ps1` 的示例供源码仓库维护者使用。
 
 ## 批量资源与平台切换
 
@@ -20,15 +24,15 @@ Project 面板按需列目录，常规每批最多 48 项，索引每批最多 3
 
 从源码仓库可直接校验数据和生成 SVG，使用与 Editor 相同的布局。相同输入生成相同 SVG，不需要打开窗口。
 
-```powershell
-pwsh -NoProfile -File tools/diagram.ps1 -Action New -File ./MyGame/assets/flow.diagram.json
-pwsh -NoProfile -File tools/diagram.ps1 -Action Inspect -File ./MyGame/assets/flow.diagram.json
-pwsh -NoProfile -File tools/diagram.ps1 -Action Svg -File ./MyGame/assets/flow.diagram.json -Out ./flow.svg
+```sh
+./be diagram new ./MyGame/assets/flow.diagram.json
+./be diagram inspect ./MyGame/assets/flow.diagram.json
+./be diagram svg ./MyGame/assets/flow.diagram.json ./flow.svg
 ```
 
 ## 在工程里定位节点并试改
 
-在 Full 压缩包的解压目录或源码仓库根目录用 pwsh 7.7+ 运行。将 `./MyGame` 换成 Demo2D 或 Demo3D 工程目录。先读取当前 Editor 的 `be.agent/1` 能力表，再查询场景。`fields` 列出允许修改的字段，`query` 描述支持的查询选项。
+以下脚本示例从源码仓库根目录运行。安装版可直接执行 `./be editor inspect ./MyGame scene`。将 `./MyGame` 换成 Demo2D 或 Demo3D 工程目录。先读取当前 Editor 的 `be.agent/1` 能力表，再查询场景。`fields` 列出允许修改的字段，`query` 描述支持的查询选项。
 
 ```powershell
 $be = './tools/be.ps1'
@@ -186,11 +190,11 @@ Web 游戏在项目根目录放置可选的 `media.settings.json`。可省略任
 
 ### 只看本次 Game 日志
 
-先运行 `pwsh -NoProfile -File ./tools/be.ps1 editor log`。默认读取当前 `editor.log` 最后 20 条固定事件。需要更早的记录时用 `--skip 20 --tail 20` 向前翻页。编译成功且确认新游戏启动后，旧日志自动归档；只有明确传入 `--archive 1` 至 `7` 才读取旧卷。编译错误正文保留在 Console。详见[本机日志](../editor/docs/journal.md)。
+先运行 `./be editor log`。默认读取当前 `editor.log` 最后 20 条固定事件。需要更早的记录时用 `--skip 20 --tail 20` 向前翻页。编译成功且确认新游戏启动后，旧日志自动归档；只有明确传入 `--archive 1` 至 `7` 才读取旧卷。编译错误正文保留在 Console。详见[本机日志](../editor/docs/journal.md)。
 
 ### 处理命令失败
 
-外部进程可以直接调用 `pwsh -NoProfile -File ./tools/be.ps1 editor inspect ./MyGame scene --query cube --limit 10 --offset 0`。当原生 Editor 已返回结果时，标准输出为一行 JSON。成功退出码为 0。参数或字段非法返回 2。版本冲突返回 3 和 `{"error":"Revision conflict"}`，保存冲突或写入失败也可能返回 3。先回读磁盘状态，再合并改动并重新预览。启动前的路径校验或构建错误可能没有 Editor JSON。
+外部进程可以直接调用 `./be editor inspect ./MyGame scene --query cube --limit 10 --offset 0`。当原生 Editor 已返回结果时，标准输出为一行 JSON。成功退出码为 0。参数或字段非法返回 2。版本冲突返回 3 和 `{"error":"Revision conflict"}`，保存冲突或写入失败也可能返回 3。先回读磁盘状态，再合并改动并重新预览。启动前的路径校验或构建错误可能没有 Editor JSON。
 
 在另一份 PowerShell 脚本里通过 `& $be editor …` 调用时，失败抛出异常，用 `try/catch` 处理。原生返回码可从 `$_.Exception.Data['BlackEngine.EditorExit']` 读取。macOS 本机已通过 [source_project.ps1](../editor/tests/source_project.ps1) 验证旧版本和非法字段各只返回一行 JSON、退出码分别为 3 和 2，工程设置摘要保持不变。更多字段约束和检索实测见[编辑器局部修改](../editor/docs/agent-local-edit.md)。
 

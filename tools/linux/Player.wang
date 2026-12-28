@@ -5,6 +5,7 @@ import "../../src/graphics/VulkanX11Mesh.wang" as mesh;
 import "../../src/graphics/VulkanPlayerScene.wang" as model;
 import "../../src/platform/EmbeddedGame.wang" as gameplay;
 import "../../src/platform/SignedPlayerCode.wang" as signed;
+import "../../src/runtime/PlayerHud.wang" as hud;
 import "../../src/runtime/DesktopFrame.wang" as desktop;
 import "../../src/runtime/PresentationFeed.wang" as feed;
 import "../../src/runtime/PlayerPresentation.wang" as presentation;
@@ -13,6 +14,7 @@ import "../../src/render/PostVolumeReload.wang" as profiles;
 import "../../src/core/Image.wang" as bitmap;
 import "../../src/ui/DynamicFont.wang" as font;
 import "../../src/platform/ScoreAudio.wang" as audio;
+import "../../src/runtime/DebugConsole.wang" as debug_ui;
 import fs;
 import os;
 @Version("1")
@@ -60,7 +62,7 @@ class Window {
     width: int64;
     height: int64;
     taps: int64;
-    movieKey:int64;
+    movieKey:int64;tapX:int64;tapY:int64;
     pressed: List<bool>;
 
     fn Atom(name: string) -> int64 {
@@ -89,7 +91,7 @@ class Window {
             self.error = "Cannot register X11 window close protocol";
             return false;
         }
-        Ptr.CallI32(X11("XSelectInput"),self.display,self.handle,2228227); // keys, structure, focus
+        Ptr.CallI32(X11("XSelectInput"),self.display,self.handle,2228231); // keys, button press, structure, focus
         let label = Ptr.ToCstr(title);
         Ptr.CallI32(X11("XStoreName"),self.display,self.handle,label);
         let name = self.Atom("_NET_WM_NAME");
@@ -113,14 +115,15 @@ class Window {
         return true;
     }
 
+    fn ClearTap(){self.tapX= -1;self.tapY= -1;}
     fn ClearKeys() {
         var i: int32 = 0;
         while (i < self.pressed.Len()) { self.pressed.Set(i,false); i += 1; }
-        self.taps = 0;
+        self.taps = 0;self.tapX= -1;self.tapY= -1;
         self.movieKey=0;
     }
 
-    fn Poll(keyboard: List<int64>) {
+    fn Poll(keyboard: List<int64>,console:debug_ui.DebugConsole) {
         let pending = X11("XPending");
         let next = X11("XNextEvent");
         let keysym = X11("XLookupKeysym");
@@ -128,8 +131,21 @@ class Window {
         while (self.running && count < 128 && Ptr.CallI32(pending,self.display) > 0) {
             Ptr.CallI32(next,self.display,self.event);
             let kind = Ptr.LoadI32(self.event);
+            if(kind==4 && self.focused && Ptr.LoadI32(Ptr.Add(self.event,84))==1){
+                self.tapX=Ptr.LoadI32(Ptr.Add(self.event,64));self.tapY=Ptr.LoadI32(Ptr.Add(self.event,68));
+            }
             if (kind == 2 || kind == 3) {
                 let key = Ptr.CallI64(keysym,self.event,0);
+                if (kind == 2 && self.focused && console.enabled) {
+                    var code = key;
+                    if (key == 65479) { code = 121; } // XK_F10
+                    else if (key == 121) { code = 0; }
+                    else if (key == 99) { code = 67; }
+                    else if (key == 65307) { code = 27; }
+                    else if (key == 65365) { code = 33; }
+                    else if (key == 65366) { code = 34; }
+                    if (console.Key(code)) { count += 1; continue; }
+                }
                 if (kind == 2 && key == 65307) { self.running = false; }
                 if(kind==2 && self.focused){
                     if(key==65293 || key==65421){self.movieKey=1;}
@@ -200,6 +216,7 @@ class Window {
 }
 
 class Config {
+    console:debug_ui.DebugConsole;
     title: string;
     width: int64;
     height: int64;
@@ -229,7 +246,9 @@ fn ConfigRead() -> Config {
     }
     var followDisplay=false;
     if(Json.Has(json,"followDisplay")){followDisplay=Json.AsBool(Json.Get(json,"followDisplay"));}
-    return new Config {title:title,width:width,height:height,game:Json.AsBool(Json.Get(json,"game")),keyboard:keyboard,
+    var mask:int64=-1;
+    if(Json.Has(json,"consoleMask")){mask=Json.AsI64(Json.Get(json,"consoleMask"));}
+    return new Config {console:debug_ui.New(mask>=0 && mask<=15,mask),title:title,width:width,height:height,game:Json.AsBool(Json.Get(json,"game")),keyboard:keyboard,
         codeUpdate:Json.Stringify(Json.Get(json,"signedCode")),presentation:Json.Get(json,"presentation"),
         followDisplay:followDisplay};
 }
@@ -272,6 +291,8 @@ class Shaders {
 }
 
 class Movie {
+    console:debug_ui.DebugConsole;
+    consoleRevision:int64;
     owner:presentation.PlayerPresentation;
     facts:Map<string,int64>;
     ticks:int64;
@@ -281,14 +302,28 @@ class Movie {
     captionText:string;
     language:string;
 
-    fn ResetCaption(){self.captionText="";}
+    fn ResetCaption(){self.captionText="";self.consoleRevision=-1;}
 
-    fn Caption(scene:model.Scene,gpu:mesh.Mesh,text:string)->bool {
+    fn Caption(scene:model.Scene,gpu:mesh.Mesh,subtitle:string)->bool {
+        var text=subtitle;
+        if(self.console.opened){
+            if(self.consoleRevision==self.console.revision){return true;}
+            self.consoleRevision=self.console.revision;
+            text=self.console.Title(self.language);
+            var i:int32=0;
+            while(i<4){
+                let line=self.console.Row(i);
+                if(line==""){break;}
+                text+="\n"+line;
+                i+=1;
+            }
+        }
         if(text==self.captionText){return true;}
         self.captionText=text;
         gpu.ClearCaption();
         if(text==""){return true;}
-        let size=Math.Imin(48,Math.Imax(16,scene.height*30/1080));
+        var size=Math.Imin(48,Math.Imax(16,scene.height*30/1080));
+        if(self.console.opened){size=18;}
         let width=Math.Imin(2048,Math.Imax(32,scene.width*3/4));
         let run=font.DynamicFontLayout(self.captionFont,text,size,width-20);
         let panelW=Math.Imin(width,Math.Imax(24,run.width+20));
@@ -357,34 +392,45 @@ fn StepGame(game: gameplay.Game,updates:signed.Owner,ticks: int64,held: int64,ta
     return game.Step(ticks,held);
 }
 
-fn GameWorker(library: string,codeUpdate:string,input: Channel<int64>,output: Channel<int64>) {
+fn GameWorker(plan: string,input: Channel<int64>,output: Channel<int64>,messages:Channel<string>) {
     if (!desktop.Enter(input,output)) { return; }
     let game = gameplay.New();
     let updates=signed.New();
+    let launch=Json.Parse(plan);
+    let library=Json.AsString(Json.Get(launch,"library"));
+    let codeUpdate=Json.AsString(Json.Get(launch,"code"));
+    game.ConnectConsole(Json.AsI64(Json.Get(launch,"mask")));
     if (!updates.Start(game,library,fs.read_byte_buf("gameplay.wanglib"),false,false,signed.Parse(Json.Parse(codeUpdate))) || !game.Step(0,0)) {
         Io.Println(updates.error+" "+game.error);
         updates.Close();game.Close();output.TrySend(0);return;
     }
     if (!output.TrySend(game.frameApi)) { updates.Close();game.Close();return; }
-    var ticks = input.Receive();
-    while (ticks >= 0) {
+    var view=input.Receive();
+    while(view>=0){
+        let ticks=input.Receive();
         let held = input.Receive();
-        let taps = input.Receive();
+        let inputWord = input.Receive();
+        let taps = inputWord % 256;
+        game.ConnectConsole(inputWord/256-1);
         let phase = input.Receive();
         if (!StepGame(game,updates,ticks,held,taps)) { Io.Println(game.error); output.Send(-2); break; }
+        let commands=game.Hud(view);
+        if(commands!=""){messages.Send("HUD\n"+commands);}
+        game.PumpConsole(messages);
         if (!desktop.PublishLit(output,phase,game.poses,game.Light())) { break; }
-        ticks = input.Receive();
+        view=input.Receive();
     }
     updates.Close();game.Close();
 }
 
-fn Step(s: model.Scene,game: gameplay.Game,updates:signed.Owner,pipe: desktop.Pipeline,ticks: int64,held: int64,taps: int64) -> bool {
-    if (ticks > 0 && taps != 0) {
-        s.Advance(1,JoinKeys(held,taps));
+fn Step(s: model.Scene,game: gameplay.Game,updates:signed.Owner,pipe: desktop.Pipeline,ticks: int64,held: int64,taps: int64,view:int64) -> bool {
+    let buttons=taps%256;
+    if (ticks > 0 && buttons != 0) {
+        s.Advance(1,JoinKeys(held,buttons));
         if (ticks > 1) { s.Advance(ticks-1,held); }
     } else { s.Advance(ticks,held); }
-    if (pipe.lanes > 1) { return pipe.Step(s.packet,ticks,held,taps,s.phase); }
-    if (s.hasGame && !StepGame(game,updates,ticks,held,taps)) { return false; }
+    if (pipe.lanes > 1) { pipe.input.Send(view);return pipe.Step(s.packet,ticks,held,taps,s.phase); }
+    if (s.hasGame && !StepGame(game,updates,ticks,held,buttons)) { return false; }
     s.Prepare(game);
     return true;
 }
@@ -404,9 +450,11 @@ fn Draw(window:Window,cue:audio.Cue,cfg:Config,scene:model.Scene,game:gameplay.G
     movie.ResetCaption();
     var since = os.monotonic_ms();
     var carry: int64 = 0;
-    var ok = true;
+    var locale:int64=0;
+    if(movie.language=="zh-CN"){locale=1;}else if(movie.language=="zh-TW"){locale=2;}
+    var ok = true; // Window owner also drains the optional game log.
     while (ok && window.running && !window.resize) {
-        window.Poll(cfg.keyboard);
+        window.Poll(cfg.keyboard,cfg.console);
         if (!window.running || window.resize) { continue; }
         let begin = target.Begin();
         if (begin == 2) { window.ResizePending(true); continue; }
@@ -422,8 +470,22 @@ fn Draw(window:Window,cue:audio.Cue,cfg:Config,scene:model.Scene,game:gameplay.G
         carry = scaled%1000;
         var edges: int64 = 0;
         if (ticks > 0) { edges = window.TakeTaps(); }
-        ok = Step(scene,game,updates,pipe,ticks,window.Held(cfg.keyboard),edges) &&
-            movie.Apply(scene,gpu,window.TakeMovieKey(),ticks,now) && scene.UploadPrepared(gpu) && gpu.Record(target,scene.visible);
+        if (pipe.lanes == 1) { game.ConnectConsole(cfg.console.mask); }
+        let view=hud.Pack(target.width,target.height,window.tapX,window.tapY,locale);
+        window.ClearTap();
+        ok = Step(scene,game,updates,pipe,ticks,window.Held(cfg.keyboard),cfg.console.Input(edges),view);
+        var commands="";
+        if(ok && pipe.lanes==1 && scene.hasGame){commands=game.Hud(view);}
+        if (cfg.console.enabled) {
+            if (pipe.lanes == 1) { game.PumpConsole(cfg.console.messages); }
+        }
+        while(cfg.console.messages.Len()>0){
+            let entry=cfg.console.messages.Receive();
+            if(entry.StartsWith("HUD\n")){commands=entry.Substr(4,entry.Len()-4);}
+            else{cfg.console.Append(entry);}
+        }
+        gpu.hud.Update(commands,target.width,target.height,movie.captionFont);
+        ok = ok && movie.Apply(scene,gpu,window.TakeMovieKey(),ticks,now) && scene.UploadPrepared(gpu) && gpu.Record(target,scene.visible);
         if (ok) {
             cue.Observe(scene.packet.poses.Get(1));
             let done = target.End();
@@ -444,13 +506,13 @@ fn Launch(cfg:Config,scene:model.Scene,game:gameplay.Game,updates:signed.Owner,p
     var i: int32 = 0;
     while (i < 51) { pressed.Push(false); i += 1; }
     let window = new Window {error:"",display:Ptr.Null(),handle:0,protocols:0,closeAtom:0,event:Ptr.Null(),running:false,
-        focused:false,resize:false,width:0,height:0,taps:0,movieKey:0,pressed:pressed};
+        focused:false,resize:false,width:0,height:0,taps:0,movieKey:0,tapX:-1,tapY:-1,pressed:pressed};
     var ok = window.Open(cfg.title,cfg.width,cfg.height,cfg.followDisplay);
     if (!ok) { Io.Println(window.error); }
     let cue=audio.Open("default.beaudio",false,false);
     while (ok && window.running) {
         ok = Draw(window,cue,cfg,scene,game,updates,pipe,shaders,movie);
-        if (window.resize) { window.Poll(cfg.keyboard); }
+        if (window.resize) { window.Poll(cfg.keyboard,cfg.console); }
     }
     cue.Close();
     window.Close();
@@ -481,7 +543,7 @@ fn Run() -> bool {
         Io.Println("Invalid Linux presentation profile");return false;
     }
     var postVertex=Bytes.New(0);var postFragment=Bytes.New(0);
-    if(base.enabled || mediaUrl!=""){
+    if(base.enabled || mediaUrl!="" || cfg.console.enabled){
         postVertex=fs.read_byte_buf("post.vert.spv");postFragment=fs.read_byte_buf("post.frag.spv");
         if(!mesh.ValidShader(postVertex) || !mesh.ValidShader(postFragment)){
             Io.Println("Linux Vulkan post shader payload is invalid");return false;
@@ -489,7 +551,7 @@ fn Run() -> bool {
     }
     let shaders=new Shaders{vertex:vertex,fragment:fragment,postVertex:postVertex,postFragment:postFragment};
     var captionFont=font.DynamicFontLoadBytes(Bytes.New(0));
-    if(mediaUrl!=""){
+    if(mediaUrl!="" || cfg.console.enabled || fs.exists("presentation-font.ttf")){
         captionFont=font.DynamicFontLoad("presentation-font.ttf");
         if(!font.DynamicFontValid(captionFont)){Io.Println(font.DynamicFontError(captionFont));return false;}
     }
@@ -501,7 +563,14 @@ fn Run() -> bool {
         if (args.Len() == 2) { library = args.Get(1); }
         let lanes = desktop.Lanes(LowPower("/sys/firmware/acpi/platform_profile") ||
             LowPower("/sys/devices/system/cpu/cpu0/cpufreq/energy_performance_preference"));
-        if (lanes > 1) { pipe.Attach(Task.Launch(GameWorker,library,cfg.codeUpdate,pipe.input,pipe.poses),lanes); }
+        game.ConnectConsole(cfg.console.mask);
+        if (lanes > 1) {
+            let plan=Json.Object();
+            Json.Put(plan,"library",Json.FromString(library));
+            Json.Put(plan,"code",Json.FromString(cfg.codeUpdate));
+            Json.Put(plan,"mask",Json.FromI64(cfg.console.mask));
+            pipe.Attach(Task.Launch(GameWorker,Json.Stringify(plan),pipe.input,pipe.poses,cfg.console.messages),lanes);
+        }
         if (pipe.lanes == 1 && (!updates.Start(game,library,fs.read_byte_buf("gameplay.wanglib"),false,false,code) || !game.Step(0,0))) {
             Io.Println(updates.error+" "+game.error);updates.Close();game.Close();pipe.Close();return false;
         }
@@ -510,13 +579,14 @@ fn Run() -> bool {
     if (args.Len() == 0) {
         let owner=PresentationOpen(cfg.presentation);
         if(owner.status!=""){Io.Println(owner.status);}
-        let movie=new Movie{owner:owner,facts:Map.New(),ticks:0,base:base,diagnostic:owner.status,
+        cfg.console.Append("[BE:info] Vulkan Player");
+        let movie=new Movie{console:cfg.console,consoleRevision:-1,owner:owner,facts:Map.New(),ticks:0,base:base,diagnostic:owner.status,
             captionFont:captionFont,captionText:"",language:CaptionLanguage()};
         ok = Launch(cfg,scene,game,updates,pipe,shaders,movie);
         movie.owner.Close();
     } else {
         scene.Extent(cfg.width,cfg.height);
-        ok = Step(scene,game,updates,pipe,0,0,0) && scene.ProjectPrepared(0);
+        ok = Step(scene,game,updates,pipe,0,0,0,0) && scene.ProjectPrepared(0);
         if (ok) { Io.Println("LINUX_PLAYER_ASSETS_OK vertices="+ToString(scene.count)+" gameplay="+ToString(cfg.game)+" lanes="+ToString(pipe.lanes)); }
     }
     updates.Close();game.Close();

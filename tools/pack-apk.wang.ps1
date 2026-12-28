@@ -330,7 +330,7 @@ if ($PublicKey) {
     $key = [Convert]::ToBase64String($bytes)
 }
 
-$installed=$IsMacOS -and [bool](Get-BeInstalledBundle)
+$installed=[bool](Get-BeInstalledBundle)
 $androidRoot=$root
 if ($installed) {
     if ($signedCode) {throw 'Protected code updates require the publisher build profile'}
@@ -531,6 +531,14 @@ try {
     $config = $config.Replace("final class PlayerConfig {","final class PlayerConfig { static final boolean POST=$($postEnabled.ToString().ToLowerInvariant());")
     $config = $config.Replace("final class PlayerConfig {","final class PlayerConfig { static final int[] GAMEPAD_MAP = {$($padBindings -join ',')};")
     $config = $config.Replace("final class PlayerConfig {","final class PlayerConfig { static final int[] KEYBOARD_MAP = {$($keyboardBindings -join ',')};")
+    $logger=& "$PSScriptRoot/read-logger-settings.ps1" -Project $Project
+    $attach=if ($logger.DebugConsole) { 'DebugConsole.attach(layout);' } else { '' }
+    # The device verification harness is only available to source checkouts.
+    $deviceProbe=if ($installed) {'return false;'} else {
+        'if (!activity.getIntent().getBooleanExtra("beProbe",false)) return false; IdentityProbe.report(activity); return true;'
+    }
+    $config=$config.Replace('final class PlayerConfig {',"final class PlayerConfig { static boolean deviceProbe(android.app.Activity activity) { $deviceProbe }")
+    $config=$config.Replace('final class PlayerConfig {',"final class PlayerConfig { static final int LOG_MASK=$($logger.mask); static void attachConsole(android.widget.FrameLayout layout) { $attach }")
     [IO.File]::WriteAllText("$work/PlayerConfig.java", $config)
     Invoke-Tool $aapt2 @('link','-I',$androidJar,'--manifest',"$work/AndroidManifest.xml",'-o',"$work/raw.apk","$work/icons.zip")
     $badging = & $aapt2 dump badging "$work/raw.apk"
@@ -538,6 +546,8 @@ try {
         throw 'AAPT2 compiled a different Android package or version'
     }
     $sources = @(Get-ChildItem -LiteralPath "$PSScriptRoot/android" -Filter '*.java' -File | ForEach-Object FullName)
+    if ($installed) { $sources=@($sources | Where-Object { [IO.Path]::GetFileName($_) -ne 'IdentityProbe.java' }) }
+    if ($logger.DebugConsole) { $sources+="$PSScriptRoot/android/console/DebugConsole.java" }
     if ($PostProbe) {
         $sources=@($sources | Where-Object { [IO.Path]::GetFileName($_) -ne 'PlayerActivity.java' }) +
             @(& "$PSScriptRoot/android/build-tooling/prepare-post-probe.ps1" -Work $work)

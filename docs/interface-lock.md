@@ -1,5 +1,7 @@
 # BlackEngine — interface lock & lane ownership
 
+The checkout CLI is `tools/be.wang`. Use `be impact`, `be test`, `be unit`, `be stage --out DIR`, `be verify --out DIR`, `be accept DIR --demos` and `be pack --out DIR`. Native `be player wechat|douyin PROJECT [OUT]` exports 2D projects through the Web SDK and Node. The installation CLI remains separate from checkout-only build and test operations.
+
 Frozen contract for parallel lanes. **Do not change a signature here without editing this file in the same commit.**
 
 ### Windows 编辑器与预览
@@ -17,15 +19,46 @@ Frozen contract for parallel lanes. **Do not change a signature here without edi
 - 图形示例统一使用与编辑器相同的 wang-gui 固定版本。首次使用可运行 `pwsh -NoProfile -File ./tools/prepare-gui.ps1`。VFX 及 Shader2D 分别通过 `tools/test-vfx-render.ps1 -Gpu` 和 `tools/test-shader2d.ps1 -RequireGpu` 读取渲染结果。
 
 - demo3d 模板的 `Session.SetFirstTargetPosition(x, z)` 接收世界坐标，只更新尚未拾取的第一个目标。双人示例先限制移动范围，再调用该方法。没有目标、已拾取或重开时不叠加移动。
+### 桌面发行与编译器
+
+- `be player TARGET PROJECT [NEW_DIRECTORY]` 与 `be build TARGET PROJECT [NEW_DIRECTORY]` 共用 Wang 导出器。TARGET 接受 web、apk、android、aab 和 ios。成功返回 `ok`、`target` 和 `output`，Android 额外返回 `signing=development`。失败不发布半成品。下载中心的 `web`、`android`、`ios` 由 `platforms/runtime.lock.json` 绑定压缩包及每个运行库的 SHA-256。
+
+- Full 根目录的原生 `be` 由 `editor/src/BeCli.wang` 构建。支持 `new DIR`、`template init demo2d|demo3d DIR`、`check PROJECT` 和 `build PROJECT [NEW_DIRECTORY]`。下载中心与 Agent 使用 `be download list|status|install|reinstall|uninstall [ID ...]`，返回 `be.downloads/1` 及逐项状态。已移除旧命令前缀。下载中心不提供或检测 PowerShell。移动 ZIP 不属于桌面文件清单。
+
+- `tools/desktop-distribution.ps1` 和 `scripts/pack-universal.ps1` 只支持 `Full`。安装版通过 `be platform list|status|install` 管理构建环境，返回 `be.platform-setup/1`。使用 `be player TARGET PROJECT [OUT]` 构建当前项目，默认输出到项目下的新目录。Windows Full 的 `InstalledStartup.ForwardWindow(root)` 在无参数启动时转交已验证的规范入口。
+- `be wang status|download|verify` 和 `be compiler status|download|verify` 操作当前目标的固定编译器缓存，返回 `installed`、`version`、`target`、`wangExe`、`source`、`cacheHit`、`sha256`。新桌面清单的 `wang.delivery` 为 `release`，`gui` 指向随包源码压缩包。旧版离线清单仍按原方式校验。
 
 ### Live2D 可选库
 
 - `be package status|enable|disable PROJECT live2d` 返回 `be.package-state/1`。仅 enable 接受可选的 `--model assets/NAME.model3.json`。默认关闭。受管依赖固定为 `vendor/BlackEngine-Live2D`。项目只显式启用一次，后续按实际导入裁剪 Wang 模块。
 - `be live2d render PROJECT NEW.png`、`preview PROJECT`、`export PROJECT NEW_DIRECTORY` 和 `runtime PROJECT` 仅用于已启用项目。 `Native.Open(library,data,textures)` 持有对齐的模型内存，`Actor.Apply/Close` 更新并释放。 `Live2DGL.New()` 创建当前上下文的渲染器，`AddTexture/Draw/Pixels/Close` 负责纹理、提交、离屏读回和释放。 Web 入口 `openLive2D(canvas,{core,source,signal})` 默认使用本地 Purism Core。L2D1 包含小端 u32 表长度、be.live2d/1 UTF-8 文件表和依序排列的原始数据，模型声明排第一。
 
+### Game 预览与对象快捷键
+
+- `src/ui/DateTimePicker.wang` 的 `Picker.Begin(mode,value,low,high)` 接收本地公历整数 YYYYMMDDhhmm，`Month`、`Day`、`Minutes` 修改草稿，`Finish(accept)` 返回已提交的值是否改变。GameObject 的 `SetValue(n)` 和 `Value()` 使用整数。Play 请求在偏移 40、48 写入 int64 句柄与控件值，句柄 0 表示没有输入。同一控件只保留最新未消费值。
+- Scene 编辑态扩展入口优先选用 `Editor/Gizmos.wang`，否则使用工程的 gameplay 入口。仅显式信任并启用本次预览后加载。签名为 `pub fn OnDrawGizmos(g:G.Context)`、`pub fn OnDrawGizmosSelected(g:G.Context)`，G 是内置 `core/Gizmos.wang` 或 `core/Debug.wang` 的别名。两个回调均可选，精确多选只触发选区内对象的 Selected，两个回调从所有 Player 构建中剔除。见[编辑态绘制](../editor/docs/desktop-review.md#不进入-play-也能绘制-gizmos)。
+- [SceneGizmos](../editor/src/SceneGizmos.wang) 使用独立的 12 MiB `PlayWire.ScenePort()` 和单请求握手。请求依次为 int64 采样序号、毫秒数、记录数，随后每项为 ID、名称、类型三个 UTF-8 字符串，int64 层、选中标志和 15 个 float64（世界位置、世界缩放、行优先旋转矩阵）。应答仅含绘制段。原 Play 端口仍为 1 MiB，格式不变。
+- [Debug.Batch](../src/core/Debug.wang) 的 `BeginFrame(ticks)` 清除临时记录并按 tick 递减寿命。Play 组件表后可追加绘制数及每条 64 字节记录，含六个 float64、int64 RGB24、int64 类型。类型 0 为调试线，1 为技能线，2 为世界标签，3 为屏幕文本。后两种紧接 PlayWire UTF-8 字符串。旧工程可省略整个尾段。分组开关及清除只影响调试记录。
+- 独立 3D Player 的可选 `project_hud_open(now:int64)` 和 `project_hud(session,hud,packet:int64)->string` 与 gameplay 共用 VM，保持原 68 值 ABI。见 [PlayerHud.Pack](../src/runtime/PlayerHud.wang)。低至高依次为 y+1、x+1、高、宽，每项 14 位，点击为零表示无输入。其余高位为语言，0 英语、1 简中、2 繁中。输出每行 7 个 TSV 字段，Q 矩形、T 文字、L 线、H 命中区。动态 UI 用正句柄，场景 UI 在视图内部使用负句柄。Button 的 SetValue/Value 与 Label 分离。
+- `tools/player.ps1 -Development` 显式启用开发绘制。默认构建在临时副本按 Wang AST 移除内置 Debug 调用，保持 `New`、`Enabled`、技能线和组件类型可用。内置依赖在模块清单使用独立的 `src/builtin/` 文件白名单。自带模块仍受项目清单约束。
+- `src/game/SkillIndicator.wang` 的 `Configure(kind,reach,radius,inner,width,degrees)`、`Aim(x,z,targetX,targetZ)`、`Contains(x,z)` 和 `Draw(batch,y,color)` 共用 XZ 平面几何，kind 为 circle、ring、cone 或 line。`src/editor/TextureCreator.wang` 的 `Recipe.Sample(x,y,size)` 返回 RRGGBBAA，`Encode()` 返回 RGBA PNG。参见[编辑器工具](../editor/docs/desktop-review.md#debug-和技能指示器)。
+
+- `Workspace.State.TickSolo(v) -> bool` 在已信任的 3D 单人 Play 会话中处理启动、暂停、单步和停止。`PlaySession.Frame.Bind(rows)` 持有独立显示节点，`Present()` 在绘制各面板前发布同一帧的位姿、UI 和组件，点击复用已显示的数据。场景项按源 ID 解析，动态项按本次会话的 `@handle` 解析。
+- [GameObject.World](../src/core/GameObject.wang) 的 `Spawn(name,kind,parent) -> int64` 返回递增句柄，0 表示失败。父句柄 0 为根，子级必须与父级同属 3D 或 UI。`Alive(handle)`、`Get(handle)`、`Destroy(handle)` 管理生命周期。销毁会移除整支及其组件。`Attach(c)`、`Detach(handle,kind)` 复用 ComponentRegistry。接入约定见[运行时实例](../editor/docs/desktop-review.md#运行时实例)。
+- 编辑器专用的 `PlayWire.Port` 在 1 MiB 共享区交换请求序号、应答序号、停止标记、步数和输入（偏移 0、4、8、12、16 的 int32）、心跳（偏移 24 的 int64）、有效数据末尾（偏移 32 的 int64）及 68 个 float64（偏移 64）。从偏移 608 开始是对象表和组件表，数量、句柄、字符串字节长度均为 int64，UTF-8 按 8 字节补齐。每帧最多 4096 个对象、16384 个挂载组件，每组件最多 256 个数值属性，单字符串最多 512 字节，总容量同时生效。一次仅一条未确认请求，`RuntimeObjects.Live.Receive` 校验后写入后台缓冲。正式 Player 无此依赖。
+- `Workspace.State.ObjectShortcut(v,ctrl,shift,alt) -> bool` 处理编辑器的选取和创建。鼠标修饰键来自当次指针采样。`Scene.PickGame` 对主相机或分槽预览执行单像素 ID 拾取。`CanvasDesigner.Session.QuickPick(v)` 和 `CanvasGeometry.HitBelow(g,x,y,previous)` 按裁剪后的绘制顺序轮选。
+- `QuickKeys.Catalog(definitions,scripts)` 在项目及脚本模块之后追加只由引擎声明的 `beQuickKeys` 模块。`pick` 和 `create` 默认开启。`grave` 和 `key0` 到 `key9` 使用[对象快捷键模板](../editor/docs/desktop-review.md#对象快捷键)。`QuickKeys.Parse(value)` 返回对象名及有序组件名，空名表示不可创建。
+- `Source.CreateUi(scene,active,name,types) -> Batch` 以一次场景事务返回新分支及根 ID。`be.scene/1` 的 empty 节点可带 `ui` 字符串数组，首项为 RectTransform。`Source.UiTypes(raw)` 解码数组。`Scene.Item.ui` 和授权扩展上下文的 `ui` 依次保留这些类型。SceneUi.Layer 以场景 ID 关联 Canvas 控件。布局组 `group` 只传递变换、可见性和裁剪。`CanvasSystem.CanvasHitBelow(sys,px,py,previous) -> int64` 从上次命中的 Canvas 索引继续，末尾回到最上层，未命中返回 -1。
+
 ### Editor 构建流水线和 CDN 管理
 
 - `CdnServer.Session.cloud` 由 `BuildPanel.New(engine,project) -> Panel` 创建。显式点击后使用 `ExtensionWorker.TrustedShell(root) -> string` 和固定的 `editor/tools/cdn-upload.ps1`。 `Panel.Start(action) -> bool`、`Poll() -> bool`、`Close()` 管理单个后台任务。 `Select(index:int32) -> bool` 清除已有预览。
+- 编辑器 `Ctrl+K` 对应 `Find`，通过 [GlobalSearch.Catalog](../editor/src/GlobalSearch.wang) 搜索层级、受限项目文件清单、菜单和设置。前缀依次为 `h:`、`p:`、`m:`、`s:`。项目结果使用 `Browser.View.RevealFile(path) -> bool`，设置结果复用 `Settings.View.Navigate`。原命令面板保留 `Ctrl+Shift+K`。
+- `Ctrl+Shift+B` 对应 `window:BuildConfig`。在高级流水线中切换 `BuildPanel.Panel.SwitchLane("first"|"hot")` 时保留编辑草稿，清空计划和执行凭据。窗口的 Plan 和 Build 向 `editor/tools/build-config.ps1` 传同一 `-BuildLane first|hot`。脚本先按允许范围筛选，再解析所选节点的依赖，预览摘要包含所选页。省略参数的命令行调用仍按保存的 scope 运行。
+- 首包和热更的直接入口为 [BuildDesk](../editor/src/BuildDesk.wang)，通过 `editor/tools/build-desk.ps1` 的固定 Action 分派。显式保存 `Editor/build-config.json` 使用 `be.player-config/1`（target、group、development，可选 branch、commit、edits、variant），执行时 group 绑定到资源图中的完整包。热更保留 `be.release/1` 元数据、签名 BE4 feed 和可选 delta，本机 Restore 以更高版本重新签名。
+- [发行变体](../editor/docs/desktop-review.md#源码与变体) 保存在 `Editor/build-variants.json`，格式 `be.build-variants/1`。SaveVariant 使用 variantRevision 检查并发修改。仅把选中行写入快照，构建副本覆盖名称、应用包标识及可选图标。内置 [BuildVariant](../src/core/BuildVariant.wang) 提供 Id、Brand、ApplicationId、AppId、Endpoint、Environment、Channel、Review、Market 字符串函数，模块路径为 `BuildVariant.wang`。审核类型 cn-license 和 government 仅用于正式构建。变体版本历史按标识和发行维度隔离。
+- Worker 使用 `-ApplicationId ID` 可绑定原始工程身份，无需预置游戏仓库。认证后 /info 的 sync 为 `be.source/1`。POST /sync/need 接收至多 512 个逗号分隔的小写 SHA-256，POST /sync/put/<摘要> 接收最多 32768 字节的小写十六进制内容。ConfigJob 的 snapshot 为清单索引摘要，重新排队时保持原值。/versions/<scope> 返回对应变体的资源历史。每个任务重建独立工程目录，校验内容、路径和基础身份后才应用变体。日志与 `be.build-source/1` 保留来源。
+- 桌面发行物只携带 Worker 客户端，本机构建不读取远程注册表。源码版 `tools/config-worker.ps1 -Project PROJECT -PrepareOnly` 在目标机返回 `be.worker-preparation/1`，无需令牌，不启动服务。显式运行 `tools/config-worker.ps1 -Project PROJECT` 只监听回环，使用独立状态目录和专用令牌。Wang `ConfigJob(raw,app)` 只允许 first、hot 两类参数，禁止请求者指定工程路径、脚本或运行程序。启用此模式才提供 /versions、/queue/pause、/queue/resume、/jobs/<id>/cancel 与 /retry。下载校验 Worker 报告的 SHA-256。参见 [配置与限制](../editor/docs/desktop-review.md#注册和管理构建-worker)。
 - `BuildConfig.From(row:json) -> Config` 和 `Config.Encode() -> json` 将 DataAsset 文档和有序节点存为 `Editor/BuildConfigs/<id>.json`，格式为 `be.build-config/1`。主工作区内置窗口 `BuildConfig` 使用 `BuildPanel.Pipelines(engine,project) -> Panel` 持有自己的任务，通过 `editor/tools/build-config.ps1` 运行选中资产。`scope=first|hot|all` 选择两条链路。节点为 `{kind,value}`，自定义节点输入 `be.build-node/1`。只允许热更链路使用投递节点。
 - `Editor/cdn.json` 使用 `be.cdn/1`。 `List` 和 `Plan` 只读，`Upload` 要求相同站点和预览摘要。适配器接收 `-Request` 指向的 `be.cdn-upload/1` JSON，按 assets、catalog、release、refresh、preheat 顺序处理存在的阶段。参见 [Editor 上传说明](../editor/README.md#热更-ab-上传)。
 - `tools/mini-game.ps1 -Delivery profile` 按原配置打首包，不同步或启动本地服务器。 `-Delivery local|remote -DeliveryUrl URL` 仅装配远端 AB 和清单，复用 `minigame/package.mjs` 的 `assemble(stage,dir,{assetsOnly:true})`。省略 Delivery 时保留原行为。
@@ -43,7 +76,7 @@ Frozen contract for parallel lanes. **Do not change a signature here without edi
 
 ### Windows 创作 SDK
 
-- `New-BeWindowsEmbedSdk` 为 Windows Full 打包 ABI 2 静态库和内容校验回执。 `tools/windows/build-embed.ps1 -Action Ensure -Pack -PackRoot <目录> -SourceCommit <SHA>` 仅允许在源码构建使用指定提交，必须与相邻 Wang 检出一致。安装后的 `Read-BeWindowsEmbedSdk` 读取 `sdk/windows-x64/windows-embed.json`，校验发布清单和库再交给链接器。
+- Windows Full 不内置静态 SDK。下载中心按需从 Wang 官方镜像获取 Windows Embed DLL、导入库和头文件。编译器和 SDK 版本由 editor/wang-release.json 统一约束。
 
 ### Project 排序与 Component 显示
 
@@ -124,6 +157,7 @@ Frozen contract for parallel lanes. **Do not change a signature here without edi
 - v2 的 `project_frame_api() -> int64`、`project_frame(session,ticks,keys)`、`project_frame_value(session,index:int32) -> float64` 供 Wang Player 调用。`project_sprites(session,width,height) -> int32` 返回浮点数的个数，`project_sprite_value(session,index:int32) -> float64` 按索引读取。`project_duo` 直接推进同一实例。
 - 新版飘字用 `damage-batch/2` 标记。`Pool.Measure(index,used,ox,oy,w,h) -> int32` 与绑定层 `Measure(binding,index,used,ox,oy,w,h) -> int32` 更新池内的字形数据，`Session.DrawNumbers` 按顺序调用 `Emit`。旧绑定保持原输出。
 - `be.agent/1` 增加 `expectNext`。`patch game` 和 `patch scene` 可同时传入 `--expect` 与 `--expect-next`，后者比较预览结果摘要，冲突退出码 3。`AgentCli.CliRun` 在 `call`、`batch` 的 JSON 无效时返回含 `ok:false` 的对象。
+- 安装版 `InstalledStartup.ProjectRoot` 默认返回用户目录下的 `BlackEngine/Projects/Untitled`。`be demo list` 仅查询，`be demo fetch NAME [http|git] [ORIGIN]` 按清单下载和校验，`be demo clone HTTPS_URL NEW_DIRECTORY` 克隆独立仓库。安装包不含示例游戏。
 - `Get-BeAppFile` 的应用名增加 `gltf-inspect`、`package-inspect` 和 `module-pack`。安装版 `package` 使用 `portable-plan` 与 `portable-verify` 读取项目的 Git 依赖。`InstalledStartup.Files()` 的启动清单新增 `AGENTS.md`，只在创建项目时复制。
 
 ### 0.4.1 · 场景批量编辑
@@ -136,7 +170,7 @@ Frozen contract for parallel lanes. **Do not change a signature here without edi
 
 - `Get-Wang [-WangExe <路径>]` 选择 Release 编译器。`Invoke-BeProcess -EditorShell` 保留 `BlackEngine.EditorExit`，外层脚本用 2 表示参数或数据被拒，3 表示版本冲突。分发和开发入口见[桌面包](desktop-distribution.md)。
 - [工程编辑](agent-cli.md)的发现格式为 `be.agent/1`。`AgentEdit.Capabilities()`、`Query(path,scene,keyword,limit,offset)` 和 `Plan(target,document,id,fields,devices)` 由无窗口编辑器调用。页码跨完整文档版本时拒绝继续。`be agent batch` 在一次调用内共享临时场景，`editor.prefab.compose` 产生一条可撤销历史。
-- `EditorWindows.Attach(m:Manager,v:Rc<gui.Ui>)`、`CanvasInspector.SpanBuffer.Encode(img,stride,radius)`、`GameToolbar.Gesture(s,v)` 与 `Pan(s,v,stop)` 显式传递 UI 或复用缓冲。`Desktop.HdCapture(platform,smoke)` 决定验收截图规格。`Host.ExecutablePath()`、`PlainDirectory(path)`、`EnterStarterProject(root)`、`SeedDemo(seed,profile,files,marker)` 与 `InstalledStartup.WindowsAliasRoot(executable,distribution,runtime)` 用于随包启动。`Host.LStatKind`、`LStatVersion` 在 Linux 使用 `DecodeLinuxStatx`。
+- `EditorWindows.Attach(m:Manager,v:Rc<gui.Ui>)`、`CanvasInspector.SpanBuffer.Encode(img,stride,radius)`、`GameToolbar.Gesture(s,v)` 与 `Pan(s,v,stop)` 显式传递 UI 或复用缓冲。`Desktop.HdCapture(platform,smoke)` 决定验收截图规格。`Host.ExecutablePath()`、`PlainDirectory(path)`、`EnterStarterProject(root)`、`CreateStarter(profile,files,contents,marker)` 与 `InstalledStartup.WindowsAliasRoot(executable,distribution,runtime)` 用于随包启动。`Host.LStatKind`、`LStatVersion` 在 Linux 使用 `DecodeLinuxStatx`。
 - `DesktopGL.Available(library,name)`、`DesktopRuntime.SessionError(connected,glx)` 与 `Report.Diagnostic()` 区分库、符号和显示会话不可用。`Image.StoreChannel(i,value)`、`Vec3.NormalizeInto(x,y,z)`、`Vec4.OrthoPoint(width,height,scale)` 和粒子池 `SetMotion(i,px,py,pz,vx,vy,vz)` 写回接收者。
 - PNG 低层接口变更。`PngDecode.Decode(input:bytes,maxPixels:int32) -> Image` 返回紧密排列的 RGBA8 `bytes`。原先使用三参数、`PngDecResult` 或 `List<int64>` 的源码须迁移。需要文件上限、输出字节及工作量预算时，调用 `ImageIo.LoadPng(path,max_bytes,max_output_bytes,max_work)`。调色板解码使用 `PngPalette.Decode(input,maxOutput,maxWork)`。
 - 场景中用 `Scene.RemoveAt(index)` 同步删除实体和持有引用，`Entity.SetMesh(mesh)` 同步更新网格及其持有引用。Prefab 和实例共享网格，变换按实例复制。`ManagerEvent` 返回值快照。`RegGet` 和 `RegAt` 返回可操作的组件。`ComponentRegistry.items` 改用 `ComponentList`，保留 `Len/Get/Set/Push/Remove/Clear`。`BrainGet` 和 `StateDrivenActive` 保持实时相机身份，`Shot.Snapshot()` 与时间线取样复制向量。
@@ -1101,16 +1135,17 @@ pub fn ClockNew(ms: int64) -> Clock {
 pub fn ClockNow(c: Clock) -> int64 {
 pub fn ClockAdvance(c: Clock, dt_ms: int64) {
 pub fn ClockNext(c: Clock, dt_ms: int64) -> Clock {
-pub fn LogTrace(msg: string) { Log.Trace("be \{}", msg); }
-pub fn LogDebug(msg: string) { Log.Debug("be \{}", msg); }
-pub fn LogInfo(msg: string) { Log.Info("be \{}", msg); }
-pub fn LogWarn(msg: string) { Log.Warn("be \{}", msg); }
-pub fn LogError(msg: string) { Log.Error("be \{}", msg); }
-pub fn LogSetAppender(kind: string) { Log.SetAppender(kind); }
+pub fn LogSetEnabled(level: string, on: bool) -> bool { return Logger.SetEnabled(level, on); }
+pub fn LogEnabled(level: string) -> bool { return Logger.Enabled(level); }
+pub fn LogDebug(msg: string) { Emit("debug", msg); }
+pub fn LogInfo(msg: string) { Emit("info", msg); }
+pub fn LogWarn(msg: string) { Emit("warn", msg); }
+pub fn LogError(msg: string) { Emit("error", msg); }
+pub fn LogSetAppender(kind: string) {
 pub fn LogSetFormat(format: string) { Log.SetFormat(format); }
 pub fn LogSetClock(ms: int64) { Log.SetClock(ms); }
 pub fn LogLevel() -> string { return Log.Level(); }
-pub fn LogFields(msg: string, fields: json) { Log.InfoFields(msg, fields); }
+pub fn LogFields(msg: string, fields: json) { LogInfo(msg + " " + Json.Stringify(fields)); }
 pub fn PathJoin(a: string, b: string) -> string {
 pub fn PathBase(path: string) -> string {
 pub fn PathExt(path: string) -> string {
@@ -1963,7 +1998,7 @@ pub fn LastError(s: Store) -> string
 - `tools/default-skills.ps1 -Action List|Ensure|Materialize [-Project DIR] [-EngineRoot DIR] [-RepoDir DIR] [-RepoUrl URL] [-Branch main] [-Offline] [-NoPull] [-NoBuild] [-SkipProjectCopy]`：输出 `blackengine.default-skills/1` 或 `blackengine.default-skills-materialize/1`（字段 `ok, project, offline, files, ensure`）；在线 `Materialize` 先执行 `ensure` 再写 `.opencode/skills/vbuilder/SKILL.md`，`Offline` 时 `ensure` 为 null。
 - `tools/ensure-vbuilder.ps1 [-Action Ensure|Verify] [-EngineRoot DIR] [-RepoDir DIR] [-RepoUrl URL] [-Branch main] [-Wang EXE] [-SmokeCommand spec] [-Offline] [-NoPull] [-NoBuild] [-AllowForeignOrigin]`：默认 checkout 为 EngineRoot 的兄弟目录 `../vbuilder`，远端默认 `https://github.com/neko233-com/vbuilder.git`。stdout 仅一行 `blackengine.vbuilder-ensure/1` JSON（`ok, action, note, repoDir, siblingOfEngine, remote, branch, commit, dirty, pulled, offline, built, buildCached, binary, sha256, compilerSha256, smoke, elapsedMs`）。拒绝嵌套于 EngineRoot、链接路径段、`.git` 文件、origin 不匹配；脏已跟踪文件或非目标分支只 fetch 不 merge；干净目标分支只 `merge --ff-only`。详见 [文档](vbuilder-skill.md)。
 - `be skill list`；`be skill ensure|materialize [PROJECT] [--offline] [--no-build] [--no-pull] [--repo-dir DIR] [--repo-url URL]`；`be vbuilder [ensure] [flags]`；`be vbuilder <args...>`（透传已构建二进制时默认 `-NoPull`，`gui` 参数超时 28800 s，其余 600 s）。
-- `scripts/desktop-distribution.ps1` 的 `Get-BeDesktopInputs` 新增 `'tools/ensure-vbuilder.ps1'`、`'tools/default-skills.ps1'`、`'skills/vbuilder/SKILL.md'`（Core/Full 均含），不影响 `templates.ps1 -Action Create` 零进程执行契约。
+- `scripts/desktop-distribution.ps1` 的 `Get-BeDesktopInputs` 新增 `'tools/ensure-vbuilder.ps1'`、`'tools/default-skills.ps1'`、`'skills/vbuilder/SKILL.md'`（Full 内置），不影响 `templates.ps1 -Action Create` 零进程执行契约。
 - 可选库候选隔离复验工具：`tools/verify-optional-candidates.ps1 [-WithTests] [-StrictLibraryTests]` 输出 `blackengine.optional-candidates/1` JSON，不修改兄弟库工作树或 `examples/optional-gameplay/wang.lock`。
 
 
@@ -1973,7 +2008,7 @@ pub fn LastError(s: Store) -> string
 - 模块 CLI：Wang `src/main.wang`（`Util/Hash/Catalog/Project.wang`）+ 薄入口 `tools/skills.ps1`；命令 `list|catalog|validate|import|update|check|verify|ensure|version`；输出单行 JSON `schema=blackengine.agent-skills/1`（`ok`、`action`、`counts`、`skills`、`changes`、`problems` 等；失败退出码 1，用法 2）。锁文件 `<project>/skills-lock.json`：`version=2`、`manager`、`skills.<name>.{source,sourceType,skillPath,commit,computedHash,installMode,pack,version,dirs,agents}`；`computedHash` 按 open skills CLI 算法（文本 CRLF→LF，跳过 `metadata.json/.git/__pycache__/__pypackages__`，路径 UTF-8 字节排序，`path NUL byteLength NUL content` 的 SHA-256）。
 - Agent 目录：`universal`（`.agents/skills`）、`opencode`（`.opencode/skills`）、`claude`（`.claude/skills`）、`cursor`（`.cursor/skills`）、`copilot`（`.github/skills`）、`codex-dir`（`.codex/skills`）、`--dirs` 自定义相对目录；默认 `universal`+`opencode`。`import/update/check/verify` 均接受 `--project DIR`（或位置参数）与 `--agents/--packs/--skills/--dirs/--dry-run/--force/--offline/--no-pull`；`update/check` 在干净 `main` 且 origin 为官方仓库时先 `fetch+merge --ff-only`。
 - BlackEngine 集成：`tools/default-skills.ps1 -Action List|Ensure|Materialize|Import|Update|Check|Verify [-Project DIR] [-Agents LIST|all] [-Packs LIST] [-Skills LIST] [-Dirs LIST] [-DryRun] [-Force] [-Offline] [-NoPull] [-NoBuild] [-SkipProjectCopy] [-SkipVBuilderEnsure] [-SkipModuleEnsure] [-ModuleDir DIR] [-ModuleUrl URL] [-ModuleBranch B] [-Builtin]`；`List` 输出 `blackengine.default-skills/1`（`source=module|builtin`、`skills[{id,pack,description,path,default}]`），其余按模块 CLI JSON 输出（`Materialize/Import` 附加 `ensure` 字段保留 vbuilder ensure 结果）。`tools/be.ps1 skill list|ensure|materialize|import|update|check|verify [PROJECT] ...` 转发；`be vbuilder ...` 不变。
-- 内置快照与 CLI：`skills/agent-skills/`（core 53 技能 + 精简 `module.json`、`catalog.json`、`agents.json`、`provenance.json`、`snapshot.json`）与 `tools/agent-skills-cli/src/*.wang`；`tools/sync-agent-skills.ps1 [-Check]` 从模块同步/核对（含 `pm/skills/pm-*`、`platforms/*/SKILL.md` 运行期镜像一致）。`tools/ensure-agent-skills.ps1 [-Action Ensure|Verify]` 输出 `blackengine.agent-skills-ensure/1`。`scripts/desktop-distribution.ps1` 的 `Get-BeAgentSkillsInputs` 将上述文件纳入 Core/Full 三目标发行计划。
+- 内置快照与 CLI：`skills/agent-skills/`（core 53 技能 + 精简 `module.json`、`catalog.json`、`agents.json`、`provenance.json`、`snapshot.json`）与 `tools/agent-skills-cli/src/*.wang`；`tools/sync-agent-skills.ps1 [-Check]` 从模块同步/核对（含 `pm/skills/pm-*`、`platforms/*/SKILL.md` 运行期镜像一致）。`tools/ensure-agent-skills.ps1 [-Action Ensure|Verify]` 输出 `blackengine.agent-skills-ensure/1`。`scripts/desktop-distribution.ps1` 的 `Get-BeAgentSkillsInputs` 将上述文件纳入 Full 三目标发行计划。
 - 美术/音频规范技能：`blackengine-art-spec`（`img_{module}_{uid}`/`bg_{module}_{uid}.png`/`icon_{module}_{uid}.png`、`ART_SPEC.md`+`art.spec.json`、`scripts/check-art-spec.ps1` 输出 `blackengine.art-spec-check/1`）；`blackengine-audio-spec`（`bgm_`/`voice_`/`sfx_` mp3、`data/audio/{bgm,voice,sfx}.json`、Demo 仅 id 占位禁止合成音、`scripts/check-audio-spec.ps1` 输出 `blackengine.audio-spec-check/1`）。
 - 项目 `blackengine.project.json` 可选 `"agentSkills": false` 关闭导入/更新/校验（默认开启）。
 
@@ -1998,7 +2033,7 @@ pub fn LastError(s: Store) -> string
 
 ## 2026-12-25 内网远程构建、无窗口 CI 与显式自更新
 
-- **be.remote-build/1**（`src/tools/RemoteBuildProtocol.wang`、`src/tools/RemoteBuildServer.wang`、`src/tools/RemoteBuildClient.wang`、`tools/remote-build.ps1`）：默认配置 `<engine>/.be/remote-build.json` = `{"format":"be.remote-build/1","enabled":true,"bind":"0.0.0.0","port":6571,"password":"root","token":"","allowLan":true}`；编辑器启动默认拉起，退出即停。路由 `GET /health`（免鉴权）、`GET /info`、`GET /jobs`、`POST /jobs`、`GET /jobs/<id>`、`GET /jobs/<id>/log`、`GET /jobs/<id>/artifact`（307 一次性令牌下载）。认证 `Authorization: Basic <Base64(root:password)>` 或 `X-Build-Token`，定长 SHA-256 恒定时间比较；请求体 ≤65536 字节、日志 ≤16384 字节、仅白名单动作 `plan|pack|project|verify`。
+- **be.remote-build/1**（`src/tools/RemoteBuildProtocol.wang`、`src/tools/RemoteBuildServer.wang`、`src/tools/RemoteBuildClient.wang`、`tools/remote-build.ps1`）：独立 CI 服务缺省关闭，回环地址 `127.0.0.1:6571`，`allowLan=false`。编辑器不启动此服务，`be remote` 只读配置。非回环监听需显式传入 `--bind`、`--allow-lan` 并使用非默认密码。路由 `GET /health`（免鉴权）、`GET /info`、`GET /jobs`、`POST /jobs`、`GET /jobs/<id>`、`GET /jobs/<id>/log`、`GET /jobs/<id>/artifact`（307 一次性令牌下载）。认证 `Authorization: Basic <Base64(root:password)>` 或 `X-Build-Token`，定长 SHA-256 恒定时间比较；请求体 ≤65536 字节、日志 ≤16384 字节、仅白名单动作 `plan|pack|project|verify`。
 - `src/tools/RemoteBuildProtocol.wang`：`Format()->string`、`DefaultPassword()->string`、`DefaultPort()->int64`、`MaxBody()->int64`、`Quote(s:string)->string`、`ParseFlatObject(text:string)->Map<string,string>`、`ConstantTimeEq(a,b:string)->bool`、`Base64SafeDecode(text:string)->string`、`AuthCheck(authorization,tokenHeader,password,token:string)->bool`、`AuthHeader(password:string)->string`、`ConfigDefault()->string`、`ConfigMerge(raw:string)->string`、`JobValidate(raw:string)->string`、`RouteForPlatform(platform,arch:string)->string`、`ReleaseAssetName(version,target:string)->string`、`ParseChecksums(text,name:string)->string`、`StatusJson(id,status,code,message,sha,artifact)->string`。
 - **be.ci/1**（`src/tools/BuildCli.wang`、`tools/be-build.ps1`、`tools/be.ps1 ci`）：`-Job <dir>` 或直接 `-Action plan|pack|project|verify [-Target T] [-Version V] [-Project P] [--plan] [--msi]`；单行 JSON，退出码 `0` 成功 / `2` 请求非法 / `3` 平台或策略拒绝 / `4` 构建失败 / `5` 网络或更新失败；仅通过固定 argv 调用 `scripts/pack-universal.ps1` 与 `tools/player.ps1`，不执行请求携带的命令。
 - `scripts/pack-universal.ps1 -Target windows-x64|macos-arm64|linux-x64|linux-arm64 [-Version V] [-Msi] [-WithModel:bool] [-WithDownloader:bool] [-Plan]`：输出 `be.pack/1` 计划或 `dist/blackengine-<version>-<target>.zip` + `SHA256SUMS.txt`；Linux 路线仅 `-Plan`。
@@ -2008,7 +2043,8 @@ pub fn LastError(s: Store) -> string
 ## 2026-12-25 可选 SDK 独立兄弟仓库与宏门控
 
 - **be.sdk-repos/1**（`tools/sdk-repos.json`、`tools/sdk-repos.ps1`、`tools/sdk-macros.ps1`、`src/tools/SdkMacros.wang`）：采用 Unity UPM 风格可选包模型，BlackEngine 核心只保留宏注册表与门控，不含第三方 SDK 或 TeamVoice 源码；`be sdk list|status|ensure [MACRO|all] [--dry-run]` 仅在显式调用时按 README 官方 HTTPS 地址克隆兄弟目录，校验 `origin` 且绝不隐式下载。
-- 8 个宏：`SDK_ALIPAY`(1)、`SDK_GOOGLE_PLAY`(2)、`SDK_IOS`(4)、`SDK_MINIGAME_WX`(8)、`SDK_PHONE_LOGIN`(16)、`SDK_TAPTAP`(32)、`SDK_TEAMVOICE`(64)、`SDK_TENCENT`(128)，`FullMask()=255`；App 与小游戏位值一致。启用宏才从兄弟仓库 `src/Lib.wang`（TeamVoice 为 `src/*.wang`）暂存到构建目录并生成 `FeatureConfig.wang`，禁用包不暂存、不编译、不打包；缺库返回 `missing_sibling_repo`。
+- 9 个宏按位排列为 `SDK_ALIPAY`(1)、`SDK_GOOGLE_PLAY`(2)、`SDK_IOS`(4)、`SDK_MINIGAME_WX`(8)、`SDK_PHONE_LOGIN`(16)、`SDK_TAPTAP`(32)、`SDK_TEAMVOICE`(64)、`SDK_TENCENT`(128)、`SDK_WWISE`(256)，`FullMask()=511`。App 与小游戏位值一致。启用宏才暂存源码并生成 `FeatureConfig.wang`。缺库返回 `missing_sibling_repo`。
+- [Wwise](sdk-macros.md#wwise) 登记为 `explicitOnly`，批量 `ensure all` 跳过。显式启用时从兄弟仓库暂存 `wwise/Lib.wang` 和 `wwise/Embed.wang`。新增目标 `linux` 仅对 Wwise 开放。原生宿主负责绑定 `BeWwiseV1`，SDK、测试、音库和原生代码不进入宏暂存目录。
 
 
 ## 2026-12-25 AI 分组创作工具与 VFX Prefab 命名
@@ -2086,7 +2122,7 @@ pub fn LastError(s: Store) -> string
 
 - `be live2d scene PROJECT MODEL [MODEL ...]` 生成 `be.live2d-scene/1` 选择清单与项目内可检查的 Wang 文件。使用 `avatar: liveScene.Scene` 作为会话字段。对象使用稳定的 GameObject 句柄，`Spawn(name,model,parent,world)` 和 `Destroy(handle)` 负责增删。通过 `objects.Get(handle)` 操作变换，`nodes.Get(Index(handle)).actor` 操作控制器。
 - 多资源快照 BLS1 使用小端 u32 模型数，后接每个 BLD1 的 u32 长度及字节内容。多对象帧以 -10、实例数开头，逐个记录句柄、模型序号、标志、层、精灵插入位置、父行、XYZ 位置、缩放、弧度、参数包长度及参数包。尾部为间接光，宿主读取后移除。单控制器仍可读取 BLD1。
-- macOS Full 发行包内的 `sdk/mobile` 保存两个锁定的 Android 与 iOS Wang Embed 模块。首次构建时校验文件和内容哈希并解压到用户缓存。`be player android|aab|ios PROJECT NEW_DIRECTORY` 使用本地平台工具构建。
+- macOS Full 仅保留平台运行库的版本及摘要。通过下载中心选装 Web、Android 与 iOS 组件时，校验归档和库文件，再放入用户缓存。`be player web|android|aab|ios PROJECT NEW_DIRECTORY` 使用原生 Wang 和对应平台工具构建。
 - `Presenter(name,model,left,bottom,height)` 返回 UI 主播句柄。Node 提供 `Mouth`、`Voice`、`PCM16`、`BindMouth` 和 `BindExpression`。标志位 4 表示左下角锚点。
 - `be live2d arena PROJECT` 是 Mac 单主播示例。可选参数包括 `--start live2d|spine`、`--voice PCM16.wav`、`--verify NEW_DIR`、`--export NEW_DIR`、`--frames N`、`--benchmark N`、`--cycle N`。Arcade2D.Presenter 同时只激活一个后端，Spine 4.3 原有模块函数签名不变。
 

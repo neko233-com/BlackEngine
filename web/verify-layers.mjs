@@ -49,7 +49,8 @@ export async function verifyLayers({page,bundle,dir,evidence,first,texture}) {
   const mesh = Buffer.alloc(4*(21+vertices.length));
   for (let i=0; i<mesh.length/4; ++i) mesh.writeFloatLE(i<21 ? uniforms[i] : vertices[i-21],4*i);
   const path = join(evidence,"night.betex");
-  execFileSync("pwsh",["-NoProfile","-File","tools/cook-texture.ps1","-Texture","assets/cool.layers.json","-OutFile",path],
+  execFileSync(process.env.WANG_EXE || (process.platform==="win32"?"../wang/target/release/wang.exe":"../wang/target/release/wang"),
+    ["run","tools/be.wang","--","cook","texture","assets/cool.layers.json",path],
     {stdio:"inherit",windowsHide:true});
   const rgb = Buffer.from([244,91,64]), audio = await load("base.beaudio");
   const warm = await load("base.betex"), cool = await readFile(path);

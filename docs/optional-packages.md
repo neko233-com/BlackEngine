@@ -22,9 +22,9 @@ pwsh -NoProfile -File ./tools/be.ps1 package verify examples/ChronoArena
 
 | 输入别名 | 来源与边界 |
 | --- | --- |
-| `wjson` | [wang-json](../examples/optional-gameplay/wang.lock) v0.1.0。可直接声明，也可只由以下四库引入。 |
-| `camera`、`input`、`inventory`、`tween` | [独立 Git 仓库](../examples/optional-gameplay/wang.toml)，四库共用 `wjson`。正式 v0.1.0 的严格所有权检查[仍有阻塞](../examples/optional-gameplay/Ownership.md)。 |
-| `gui` | [ChronoArena](../examples/ChronoArena/wang.lock) 使用 v0.4.0，[Shader2d](../packages/shader2d/wang.lock) 使用 v0.3.3。单选默认 0.4.0，已有声明保留原标签。 |
+| `wjson` | [wang-json](../examples/optional-gameplay/wang.lock) v0.1.1。可直接声明，也可只由以下四库引入。 |
+| `camera`、`input`、`inventory`、`tween` | [独立 Git 仓库](../examples/optional-gameplay/wang.toml)，四库共用 `wjson`。五个库的 v0.1.1 标签及提交见[锁定清单](../examples/optional-gameplay/Ownership.md)。 |
+| `gui` | [ChronoArena](../examples/ChronoArena/wang.lock) 使用 v0.4.0，[Shader2d](../packages/shader2d/wang.lock) 使用 v0.6.0。单选默认 0.4.0，已有声明保留原标签。 |
 | `gltf`、`mmd`、`ui`、`lib`、`motion` | 仓内路径包，分别提供 glTF、MMD、UI 预设、素材库及伤害动效。 |
 | `action_timing`、`i18n`、`text_animation` | 动作时间轴、界面本地化和文字动效。 |
 | `aseprite`、`tiled`、`obj`、`asset_audit` | Aseprite、Tiled 地图和 OBJ 读取，以及资产审查。 |
@@ -36,7 +36,7 @@ pwsh -NoProfile -File ./tools/be.ps1 package verify examples/ChronoArena
 | `dungeon2d`、`desktop_pet` | [地牢生成](../packages/BlackEngine-Dungeon2D/wang.toml) 和 [桌宠核心](../packages/DesktopPetFramework/wang.toml)。桌面窗口与 demo 不在包入口里。 |
 | `lipsync`、`live2d` | [音频口型](../packages/BlackEngine-LipSync/wang.toml) 和 [Live2D 配置与参数采样](../packages/BlackEngine-Live2D/wang.toml)。 |
 | `ide_common`、`vscode`、`openidea` | [IDE 工具](../tools/ide/wang.toml)，范围为 `tools`。两个 IDE 适配器共用一项 `ide_common`，不随 Player 打包。 |
-| `fx` | 仓内 Shader2d，需要 GUI v0.3.3，参见[项目声明](../packages/asset-library/examples/field-guide/wang.toml)。 |
+| `fx` | 仓内 Shader2d，需要 GUI v0.6.0，参见[项目声明](../packages/asset-library/examples/field-guide/wang.toml)。 |
 | `skinned_mesh`、`spine`、`emitter` | 依赖完整引擎源码树。蒙皮还需要 GUI v0.4.0，与 `fx` 在同一项目会产生版本冲突。 |
 
 ## 如何读结果

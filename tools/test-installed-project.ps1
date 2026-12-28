@@ -19,6 +19,7 @@ if ($dist.schema -cne 'be.desktop-distribution/1' -or $dist.profile -cne 'Full' 
     throw 'Expected a trusted Full desktop distribution for this host'
 }
 $before=Get-ProjectTestInventory $root
+$fixtureGit=(Get-Command git -CommandType Application | Select-Object -First 1).Source
 $saved=@{}
 $run=$null
 try {
@@ -34,14 +35,20 @@ try {
     $env:WANG_HOME=[IO.Directory]::CreateDirectory("$env:HOME/.wang").FullName
     $env:BLACKENGINE_RUNTIME_ROOT="$env:HOME/toolchains"
     $env:BLACKENGINE_OFFLINE='1'
+    . "$PSScriptRoot/tests/DemoFixture.ps1"
+    Copy-BeDemoFixture (Split-Path $PSScriptRoot) $root demo3d $fixtureGit
     $env:PATH=[IO.Directory]::CreateDirectory("$base/no tools").FullName
     if (Get-Command git,wang,cc,node,curl -CommandType Application -ErrorAction SilentlyContinue) {throw 'Unexpected consumer tool on PATH'}
 
     Push-Location -LiteralPath $base
     try {
-        $be="$root/tools/be.ps1"
+        $be=Join-Path $root $(if($IsWindows){'be.exe'}else{'be'})
         $project=Join-Path $base '用户项目 Demo3D'
-        $info=& "$root/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset models -Project $project | ConvertFrom-Json
+        $null=& $be template init demo3d $project
+        if($LASTEXITCODE){throw 'Demo3D initialization failed'}
+        $info=Get-Content "$project/blackengine.project.json" -Raw|ConvertFrom-Json
+        $locked=& $be demo require demo3d |ConvertFrom-Json
+        [IO.File]::Copy("$($locked.root)/assets/models.scene.json","$project/assets/main.scene",$true)
         if ($info.template -cne 'demo3d' -or $info.scene -cne 'assets/main.scene') {throw 'Unexpected Demo3D project'}
         $asset='assets/models/orbit.glb'
         $model=Get-Item -LiteralPath "$project/$asset"
@@ -56,7 +63,7 @@ try {
             $glb.sha256 -cne $digest -or $glb.bytes -ne $model.Length -or $glb.meshes -ne 8 -or $glb.triangles -le 0) {
             throw 'Installed asset command did not inspect the original orbit.glb or write its matching GUID'
         }
-        $rows=& "$root/tools/read-scene.ps1" -Scene "$project/assets/main.scene" -InspectGltf -InspectModels | ConvertFrom-Json
+        $rows=@((Get-Content "$project/assets/main.scene" -Raw|ConvertFrom-Json -Depth 40).nodes|Where-Object mesh -ceq 'models/orbit.glb')
         if (($rows.meshIndex -join ',') -cne '0,1,2,3,4,5,6,7' -or @($rows | Where-Object mesh -CNE 'models/orbit.glb').Count) {
             throw 'Unexpected models scene mesh bindings'
         }

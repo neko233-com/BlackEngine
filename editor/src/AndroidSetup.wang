@@ -1,0 +1,74 @@
+// The SDK, its JDK and bundletool form one transaction. The signing keystore
+// is a sibling of toolchain/ and is never included in this transaction.
+import "DownloadStore.wang" as store;
+import "Host.wang" as host;
+import os;
+@Version("1")
+
+pub fn Complete(path:string)->bool{
+    let sdk=path+"/sdk";let tools=sdk+"/build-tools/35.0.0";
+    var jdk=path+"/runtime/jdk17";
+    if(!store.File(jdk+"/bin/javac"+store.Exe())){
+        let state=path+"/toolchain-state.json";if(!store.File(state)){return false;}
+        jdk=store.Path(store.Str(Json.Parse(store.Read(state)),"jdkHome"));
+        if(!jdk.StartsWith(path+"/runtime/jdk17-") || !store.Safe(jdk)){return false;}
+    }
+    for file in ["platform-tools/adb"+store.Exe(),"platforms/android-35/android.jar","ndk/27.2.12479018/source.properties",
+                 "cmake/3.22.1/bin/cmake"+store.Exe(),"cmdline-tools/15859902/bin/android"+store.Exe()]{
+        if(!store.File(sdk+"/"+file)){return false;}
+    }
+    return store.File(tools+"/aapt2"+store.Exe()) && store.File(tools+"/lib/apksigner.jar") &&
+        store.File(tools+"/lib/d8.jar") && store.File(jdk+"/bin/javac"+store.Exe());
+}
+fn Fetch(d:store.Item,mirror:string,p:json,out:string)->string{
+    return store.Get(d.engine,mirror,store.Str(p,"name"),store.Str(p,"url"),store.Str(p,"sha256"),out);
+}
+pub fn Install(d:store.Item,mirror:string,stage:string,work:string)->string{
+    if(host.Getenv("BLACKENGINE_OFFLINE")=="1"){return "Android SDK installation needs Google's package repository";}
+    let sdk=Json.Parse(store.Read(d.engine+"/tools/android/android-toolchain.json"));
+    let catalog=Json.Parse(store.Read(d.engine+"/tools/downloads.lock.json"));
+    let jdk=Json.Get(Json.Get(catalog,"jdk"),d.target);
+    let cli=Json.Get(Json.Get(sdk,"commandLineTools.downloads"),d.target);
+    let rev=store.Str(sdk,"commandLineTools.revision");
+    if(rev!="15859902"){return "Unsupported command line tools revision";}
+    let base=stage+"/sdk/cmdline-tools";
+    let bundle=Json.Get(sdk,"bundletool");
+    if(!store.Ok(Sys.FsMkdirAll(base)) || !store.Ok(Sys.FsMkdirAll(stage+"/runtime")) ||
+       !store.Ok(Sys.FsMkdirAll(stage+"/tools/bundletool"))){return "Cannot prepare SDK folder";}
+    let java=Fetch(d,mirror,jdk,work+"/java");
+    if(java!=""){return java;}
+    let expand=store.Unpack(work+"/java",work+"/jvm",host.IsWindows());
+    if(expand!=""){return expand;}
+    var folder=work+"/jvm/"+store.Str(jdk,"version");
+    if(os.platform()=="macos"){folder+="/Contents/Home";}
+    if(!store.File(folder+"/bin/java"+store.Exe()) || !store.Ok(Sys.FsRename(folder,stage+"/runtime/jdk17"))){return "Invalid JDK archive";}
+    let tools=Fetch(d,mirror,cli,work+"/cli.zip");
+    if(tools!=""){return tools;}
+    let unpack=store.Unpack(work+"/cli.zip",work+"/tools",true);
+    if(unpack!=""){return unpack;}
+    if(!store.Ok(Sys.FsRename(work+"/tools/cmdline-tools",base+"/"+rev))){return "Invalid Google CLI archive";}
+    let jar=Fetch(d,mirror,bundle,stage+"/"+d.entry);
+    if(jar!=""){return jar;}
+    // The user has explicitly accepted the SDK license. No paths or user
+    // input are interpolated in the stdin pipe. Run only the verified JDK.
+    let main=" -Dcom.android.sdklib.toolsdir=sdk/cmdline-tools/15859902 -classpath sdk/cmdline-tools/15859902/lib/sdkmanager-classpath.jar com.android.sdklib.tool.sdkmanager.SdkManagerCli --sdk_root=sdk platform-tools \"platforms;android-35\" \"build-tools;35.0.0\" \"ndk;27.2.12479018\" \"cmake;3.22.1\"";
+    var result="";
+    if(host.IsWindows()){
+        result=store.Run(store.System("cmd"),["/d","/c","(for /L %i in (1,1,80) do @echo y) | runtime\\jdk17\\bin\\java.exe"+main],stage);
+    }else{
+        result=store.Run("/bin/sh",["-c","/usr/bin/yes | ./runtime/jdk17/bin/java"+main],stage);
+    }
+    if(result!=""){return result;}
+    if(!Complete(stage)){return "Incomplete Android SDK installation";}
+    let state=Json.Object();
+    store.Text(state,"format","be.android-toolchain-state/1");store.Text(state,"host",d.target);
+    store.Text(state,"jdkVendor",store.Str(sdk,"jdk.vendor"));store.Text(state,"jdkVersion",store.Str(jdk,"version"));
+    store.Text(state,"jdkSha256",store.Str(jdk,"sha256"));store.Text(state,"commandLineToolsRevision",rev);
+    store.Text(state,"bundletoolVersion",store.Str(bundle,"version"));store.Text(state,"bundletoolSha256",d.expected);
+    var javaHome=d.dir+"/runtime/jdk17";var jarPath=d.dir+"/"+d.entry;
+    if(host.IsWindows()){javaHome=javaHome.Replace("/","\\");jarPath=jarPath.Replace("/","\\");}
+    store.Text(state,"jdkHome",javaHome);store.Text(state,"bundletoolPath",jarPath);
+    Json.Put(state,"sdkPackages",Json.Get(sdk,"sdkPackages"));
+    if(!store.Ok(Sys.FsWriteTextAtomic(stage+"/toolchain-state.json",Json.Stringify(state)))){return "Cannot write SDK receipt";}
+    return "";
+}

@@ -438,6 +438,7 @@ function Invoke-MenuProof {
                     $invalid = Get-BeSha256File "$stage/ChronoArena.settings"
                 }
                 $log = @(Invoke-BeProcess $built.Exe.FullName @() 25 | ForEach-Object { Write-Host $_; $_ })
+                $log=$log -creplace '^\[BE:info\] ',''
                 if ($case -ne 'invalid') {
                     $enters = @($log -cmatch '^duel_menu play tick=')
                     $returns = @($log -cmatch '^duel_menu return tick=')
@@ -463,7 +464,7 @@ function Invoke-MenuProof {
                     $tape
                     if (($tape -join "`n") -notmatch 'tick=480 .*hash=28441775 dropped=0' -or
                         ($tape -join "`n") -notmatch 'cancel_replay trace=1367817846 ' -or
-                        ($tape -cmatch '^duel_menu ') -or (Get-BeSha256File "$stage/ChronoArena.settings") -cne $saved) {
+                        ($tape -cmatch '^(?:\[BE:info\] )?duel_menu ') -or (Get-BeSha256File "$stage/ChronoArena.settings") -cne $saved) {
                         throw 'Stored flash setting leaked into replay or changed during rebuild.'
                     }
                 }

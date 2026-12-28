@@ -1,0 +1,310 @@
+import gui;
+import "../../../../src/render/RealtimeGi.wang" as grid;
+import realtime_gi as realtime;
+import "../../src/Fps.wang" as game;
+import "Models.wang" as models;
+import "Post.wang" as post;
+import "Crew.wang" as crew;
+
+@Version("1")
+
+let Turn:float64=1.5707963267948966;
+let Eye:float64=1.26;
+let Ceiling:float64=3.5;
+let LeftX:float64= -0.44;
+let LeftZ:float64=11.0;
+let RightX:float64=4.45;
+let RightZ:float64=9.0;
+
+fn Metres(cell:int32) -> float64 { return (cell as float64)*2.0; }
+
+pub class Station {
+    art:models.Library;
+    modules:List<models.Model>;
+    guard:models.Model;
+    card:models.Model;
+    rifle:models.Model;
+    arms:models.Model;
+    grenade:models.Model;
+    casters:List<models.Model>;
+    actor:crew.Crew;
+    pipeline:post.Chain;
+    gi:realtime.Renderer;
+    warm:bool;
+    fromX:int32; fromZ:int32; stride:int32;
+
+    // Only the camera interpolates. Hitscan and collision stay on the fixed grid.
+    pub fn Moved(s:game.State,oldX:int32,oldZ:int32) {
+        if (s.X!=oldX || s.Z!=oldZ) {
+            self.fromX=oldX;
+            self.fromZ=oldZ;
+            self.stride=s.MoveWait;
+        }
+    }
+
+    pub fn Release(v:gui.Ui) {
+        self.gi.Release();
+        self.actor.Release();
+        self.pipeline.Release();
+        self.art.Release(v);
+    }
+
+    fn World(v:gui.Ui,s:game.State,flight:bool,robot:bool,kick:float64) {
+        let shader=self.art.shader;
+        self.gi.Configure(shader,v.width,v.height);
+        var i:int32=0;
+        while (i<self.modules.Len()) {
+            self.art.Draw(v,self.modules.Get(i),0.0,0.0);
+            i+=1;
+        }
+        let t=(s.Tick as float64)/60.0;
+        self.actor.Draw(v,self.art,shader,s.Tick,false);
+        if (flight) { self.art.Draw(v,self.grenade,6.0,0.0); }
+        if (robot) {
+            var hit=0.0;
+            if (s.EnemyVisible() && s.EnemyAlert) { hit=kick; }
+            self.art.Draw(v,self.guard,1.0,hit);
+        }
+        if (!s.IntelSecured && s.EnemyHealth<=0) {
+            self.card.Pose(Metres(s.IntelX)-0.66,0.79+0.05*Math.Sin(3.0*t),Metres(s.IntelZ),0.6*t,1.4);
+            self.art.Draw(v,self.card,3.0,0.0);
+        }
+    }
+
+    // The moving proxies only affect secondary rays. Both the direct view
+    // and the reflection capture use the full skinned and indexed meshes.
+    fn UpdateVolume(s:game.State,x:float64,z:float64,gx:float64,gz:float64,robot:bool,bx:float64,bz:float64,
+                    blast:float64,kick:float64,mode:int32) {
+        let w=self.gi.world;
+        w.BeginFrame();
+        self.gi.diffuse=1.0; self.gi.reflections=1.0;
+        if (mode==6 || mode==2) { self.gi.diffuse=0.0; self.gi.reflections=0.0; return; }
+        if (mode==4) { self.gi.reflections=0.0; }
+        if (robot) { w.Box(gx-0.72,0.38,gz-0.54,gx+0.72,1.8,gz+0.54,grid.Material(0x756055,0.0),true); }
+        let cz=crew.PositionZ(s.Tick);
+        w.Box(3.20,0.10,cz-0.18,3.60,1.72,cz+0.18,grid.Material(0xc3320a,0.0),true);
+        if (!s.IntelSecured && s.EnemyHealth<=0) {
+            let px=Metres(s.IntelX)-0.66;
+            let pz=Metres(s.IntelZ);
+            w.Box(px-0.09,0.68,pz-0.08,px+0.09,1.13,pz+0.08,grid.Material(0xffa703,3.0),true);
+        }
+        // Other bays are driven by the emissive geometry registered at load.
+        for j in 0..5 {
+            Assert(w.Light(2.0,2.98,(j as float64)*4.0,1.66,3.1,4.14,6.0));
+        }
+        if (self.warm) { Assert(w.Light(0.18,0.68,11.9,7.64,1.91,0.34,6.5)); }
+        Assert(w.Light(4.86,1.65,7.7,0.48,4.84,6.05,6.0));
+        if (blast>0.0) {
+            let energy=117.8*blast*blast;
+            Assert(w.Light(bx,0.85,bz,energy,energy*0.25,energy*0.045,9.0));
+        }
+        if (kick>0.0) { Assert(w.Light(x,1.26,z,kick*8.28,kick*2.07,kick*0.37,5.0)); }
+    }
+
+    pub fn Draw(v:gui.Ui,s:game.State,aim:bool,mode:int32) {
+        if (v.width<=0 || v.height<=0) { return; }
+        var x=Metres(s.X);
+        var z=Metres(s.Z);
+        if (s.MoveWait>0 && self.stride>0) {
+            let u=(s.MoveWait as float64)/((self.stride as float64)+1.0);
+            let blend=u*u*(3.0-2.0*u);
+            x+=(Metres(self.fromX)-x)*blend;
+            z+=(Metres(self.fromZ)-z)*blend;
+        }
+        let gx=Metres(s.EnemyX);
+        let gz=Metres(s.EnemyZ);
+        let yaw=Turn*(s.Facing as float64);
+        var focus=1.68;
+        if (aim) { focus=2.48; }
+        var alive=0.0;
+        if (s.EnemyHealth>0) { alive=1.0; }
+        let robot=s.EnemyHealth>0 && (gx!=x || gz!=z);
+        if (robot) { self.guard.Pose(gx,0.0,gz,Math.Atan2(gx-x,z-gz),1.22); }
+        let bx=(s.GrenadeX as float64)*0.002-1.0;
+        let bz=(s.GrenadeZ as float64)*0.002-1.0;
+        let blast=(s.Blast as float64)/36.0;
+        let kick=(s.MuzzleFlash as float64)/3.0;
+        let flight=s.Fuse>0 && s.Fuse<=60;
+        if (flight) {
+            let u=Math.Min(1.0,(66.0-(s.Fuse as float64))/50.0);
+            var height=0.13+1.22*(1.0-u)+5.4*u*(1.0-u);
+            if (s.Fuse<16) { height+=0.23*Math.Sin((s.Fuse as float64)*Math.Pi()/16.0); }
+            self.grenade.Pose(bx,height,bz,u*12.0,1.28);
+        }
+        gui.begin_mesh(v);
+        self.art.shadows.Begin();
+        gui.begin_shader(self.art.caster,self.art.images.Get(0));
+        gui.mesh_uniform(self.art.caster,"surface",0.0,0.0,0.0,0.0);
+        for i in 0..self.casters.Len() { self.art.Cast(v,self.casters.Get(i)); }
+        if (robot) { self.art.Cast(v,self.guard); }
+        if (flight) { self.art.Cast(v,self.grenade); }
+        gui.end_shader(self.art.caster);
+        self.actor.Draw(v,self.art,self.art.caster,s.Tick,true);
+        self.art.shadows.End();
+        self.UpdateVolume(s,x,z,gx,gz,robot,bx,bz,blast,kick,mode);
+        let shader=self.art.shader;
+        var warm=0.0;
+        if (self.warm) { warm=1.0; }
+        gui.begin_shader(shader,self.art.images.Get(0));
+        gui.mesh_uniform(shader,"inspect",mode as float64,1.0/(v.width as float64),warm,0.0);
+        gui.mesh_uniform(shader,"camera",x,z,Math.Cos(yaw),Math.Sin(yaw));
+        gui.mesh_uniform(shader,"lens",(v.width as float64)/(v.height as float64),focus,Eye,alive);
+        gui.mesh_uniform(shader,"target",gx,gz,Metres(s.ExtractX),Metres(s.ExtractZ));
+        gui.mesh_uniform(shader,"blast",bx,bz,blast*blast,kick);
+        gui.mesh_uniform(shader,"crates",LeftX,LeftZ,RightX,RightZ);
+        gui.end_shader(shader);
+        self.gi.Begin(v);
+        if (self.gi.reflections>0.0) {
+            self.gi.BeginMirror(((v.width+1)/2) as int32,((v.height+1)/2) as int32);
+            self.World(v,s,flight,robot,kick);
+            self.gi.EndMirror();
+        }
+        self.pipeline.Begin(v);
+        self.World(v,s,flight,robot,kick);
+        // The held mesh has its own depth layer so walls cannot cut off the barrel.
+        Ptr.CallVoid(gui.gl_proc("glClear"),256);
+        let reload=Math.Sin((s.ReloadWait as float64)*Math.Pi()/30.0);
+        var offset=0.226;
+        var angle=1.39;
+        var drop=0.335;
+        if (aim) { offset=0.0; angle=Turn; drop=0.251; }
+        if (s.Fuse>48) { drop+=0.43*Math.Min(1.0,((s.Fuse as float64)-48.0)/10.0); }
+        let bob=0.014*Math.Sin((s.MoveWait as float64)*Math.Pi()/11.0);
+        self.rifle.Pose(offset+reload*0.12,-drop+kick*0.035-reload*0.21-bob,-0.51+kick*0.052,angle-0.35*reload,1.0);
+        self.art.Draw(v,self.rifle,2.0,kick);
+        if (s.Fuse>56) {
+            let raise=(65.0-(s.Fuse as float64))*0.043;
+            self.arms.Pose(-0.16,-0.32+raise,-0.23,Turn,1.0);
+            if (s.Fuse>60) {
+                self.grenade.Pose(-0.19,-0.213+raise,-0.629,0.1,1.0);
+                self.art.Draw(v,self.grenade,7.0,0.0);
+            }
+        } else {
+            self.arms.Pose(offset+reload*0.12,-drop+kick*0.035-reload*0.21-bob,-0.51+kick*0.052,angle-0.35*reload,1.0);
+        }
+        self.art.Draw(v,self.arms,4.0,kick);
+        self.pipeline.Finish(self.art,self.gi,x,z,yaw,focus,aim,bx,bz,blast,kick,mode);
+        gui.end_mesh();
+        if (s.EnemyVisible() && mode==0) {
+            // Project above the guard only while a centre-line shot can hit.
+            let depth=Math.Max(1.0,Math.Abs(gx-x)+Math.Abs(gz-z));
+            let top=v.height/2-((v.height as float64)*focus*(1.88-Eye)/(2.0*depth)) as int64-24;
+            gui.box(v,v.width/2-51,top,102,7,0x10171b);
+            gui.box(v,v.width/2-50,top+1,s.EnemyHealth,5,0xec685a);
+        }
+    }
+}
+
+pub fn Open(v:gui.Ui,s:game.State) -> Station {
+    let art=models.Open(v);
+    let floor=art.Load(v,"Station/Platform_DarkPlates");
+    let strip=art.Load(v,"Station/Platform_CenterPlate");
+    let wall=art.Load(v,"Station/WallAstra_Straight");
+    let panel=art.Load(v,"Station/WallBand_Straight");
+    let lamp=art.Load(v,"Station/Prop_Light_Wide");
+    let beacon=art.Load(v,"Station/Prop_Light_Floor");
+    let frame=art.Load(v,"Station/Door_Frame_A");
+    let door=art.Load(v,"Station/Door_DarkMetal");
+    let crate=art.Load(v,"Station/Prop_Crate3");
+    let ducts=art.Load(v,"Unreal/TopCables_Straight");
+    let leads=art.Load(v,"Unreal/Prop_Cable_3");
+    let barrels=art.Load(v,"Unreal/Prop_Barrel_Large");
+    let casters:List<models.Model> = List.New();
+    casters.Push(wall); casters.Push(panel); casters.Push(crate);
+    casters.Push(barrels); casters.Push(door); casters.Push(frame);
+
+    // Each walkable tile owns its four possible wall faces. This also closes
+    // the outer perimeter without putting duplicate walls across doorways.
+    var z:int32=0;
+    while (z<10) {
+        var x:int32=0;
+        while (x<8) {
+            if (!game.WallAt(x,z)) {
+                let px=Metres(x);
+                let pz=Metres(z);
+                if (x==s.ExtractX) { strip.Add(px,0.0,pz,0.0,0.5,1.0,0.5); }
+                else { floor.Add(px,0.0,pz,0.0,0.5,1.0,0.5); }
+                floor.Add(px,Ceiling,pz,Turn,0.5,-1.0,0.5);
+                if (x%2==1 && z%2==0) { lamp.Add(px,Ceiling,pz,0.0,0.9,1.0,1.0); }
+                if (x==s.ExtractX && z%2==1) {
+                    beacon.Add(px-1.09,0.0,pz,Turn,0.84,0.30,0.55);
+                    beacon.Add(px+1.09,0.0,pz,-Turn,0.84,0.30,0.55);
+                }
+                var face:int32=0;
+                while (face<4) {
+                    var nx=x;
+                    var nz=z;
+                    if (face==0) { nx-=1; }
+                    if (face==1) { nz-=1; }
+                    if (face==2) { nx+=1; }
+                    if (face==3) { nz+=1; }
+                    if (game.WallAt(nx,nz)) {
+                        let angle=(face as float64)*Turn;
+                        var backing=0.5;
+                        if ((x+z)%3!=0) {
+                            wall.Add(px,0.0,pz,angle,0.426,Ceiling/3.0,0.5);
+                            backing=0.499;
+                        }
+                        // The recessed base of each outer panel extends 10 cm
+                        // beyond the grid edge. Overlap both ends at corners.
+                        var endX=px;
+                        var endZ=pz;
+                        var span=0.501;
+                        if ((x==0 || x==7) && (z==0 || z==9)) {
+                            span=0.532;
+                            if (face%2==0) {
+                                if (z==0) { endZ-=0.062; } else { endZ+=0.062; }
+                            } else {
+                                if (x==0) { endX-=0.062; } else { endX+=0.062; }
+                            }
+                        }
+                        panel.Add(endX,0.0,endZ,angle,backing,Ceiling/3.0,span);
+                        ducts.Add(px,1.40,pz,angle,0.405,0.42,0.50);
+                    }
+                    face+=1;
+                }
+            }
+            x+=1;
+        }
+        z+=1;
+    }
+    let exitX=Metres(s.ExtractX);
+    frame.Add(exitX,0.0,-0.50,0.0,0.81,0.70,0.75);
+    door.Add(exitX,0.0,-0.54,0.0,0.81,0.69,0.75);
+    door.Add(exitX,0.0,-0.54,0.0,-0.81,0.69,0.75);
+    beacon.Add(exitX,0.0,Metres(s.ExtractZ),0.0,1.0,1.0,1.0);
+    beacon.Add(Metres(s.IntelX)-0.66,0.0,Metres(s.IntelZ),0.0,0.60,0.8,0.8);
+    crate.Add(LeftX,0.5,LeftZ,0.0,1.0,1.0,1.0);
+    crate.Add(LeftX,1.42,LeftZ,0.16,0.84,0.84,0.84);
+    crate.Add(RightX,0.5,RightZ,-0.07,1.0,1.0,1.0);
+    leads.Add(3.2,0.013,11.0,0.0,0.88,0.95,0.88);
+    leads.Add(0.42,0.013,6.3,0.0,0.66,0.85,0.72);
+    barrels.Add(-0.42,0.0,12.14,0.45,1.34,1.28,1.34);
+    barrels.Add(4.48,0.0,10.17,-0.45,1.22,1.15,1.22);
+    barrels.Add(4.35,0.0,7.9,0.95,1.3,1.23,1.3);
+    let modules:List<models.Model> = List.New();
+    var i:int32=0;
+    while (i<art.models.Len()) { modules.Push(art.models.Get(i)); i+=1; }
+    let gi=realtime.Open(v,-1.4,-0.42,-1.4,56,15,70,0.30,2,4);
+    gui.begin_mesh(v);
+    gi.screenSpace=true;
+    gi.Attach(art.shader);
+    gui.end_mesh();
+    // Register solids before luminous strips so emitters win shared cells.
+    for j in 0..modules.Len() { modules.Get(j).Register(gi.world); }
+    lamp.Register(gi.world);
+    beacon.Register(gi.world);
+    for j in 0..modules.Len() { modules.Get(j).Batch(); }
+    let guard=art.Load(v,"Equipment/Enemy_QuadShell");
+    let card=art.Load(v,"Equipment/Prop_KeyCard");
+    let rifle=art.Load(v,"Equipment/Gun_Rifle");
+    guard.Add(0.0,0.0,0.0,0.0,1.0,1.0,1.0);
+    card.Add(0.0,0.0,0.0,0.0,1.0,1.0,1.0);
+    rifle.Add(0.0,0.0,0.0,0.0,1.0,1.0,1.0);
+    let arms=art.Load(v,"Crew/arms");
+    let grenade=art.Load(v,"Unreal/Prop_Grenade");
+    arms.Add(0.0,0.0,0.0,0.0,1.0,1.0,1.0);
+    grenade.Add(0.0,0.0,0.0,0.0,1.0,1.0,1.0);
+    return new Station {art:art,modules:modules,gi:gi,warm:true,guard:guard,card:card,rifle:rifle,arms:arms,grenade:grenade,
+        actor:crew.Open(art),casters:casters,pipeline:post.Open(),fromX:s.X,fromZ:s.Z,stride:0};
+}

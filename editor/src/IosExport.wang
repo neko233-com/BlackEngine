@@ -1,0 +1,99 @@
+import "ExportProject.wang" as cfg;
+import "LiveExport.wang" as live;
+import "DownloadStore.wang" as store;
+import "DownloadManager.wang" as downloads;
+import "Source.wang" as src;
+@Version("1")
+
+fn Spec(p:cfg.Project)->string{
+    var text=store.Read(p.engine+"/tools/ios/project.yml");
+    let lines:List<string> = List.New();
+    for line in text.Split("\n"){
+        let key=line.Trim().Split(":").Get(0);
+        var value="";
+        if(key=="PRODUCT_BUNDLE_IDENTIFIER"){value=p.id;}
+        if(key=="MARKETING_VERSION"){value=p.version;}
+        if(key=="CURRENT_PROJECT_VERSION"){value=p.number;}
+        if(key=="INFOPLIST_KEY_CFBundleDisplayName"){value=p.title;}
+        if(key=="GENERATE_INFOPLIST_FILE"){lines.Push("        INFOPLIST_FILE: GameController.plist");}
+        if(key=="SWIFT_OBJC_BRIDGING_HEADER"){
+            var flags="$(inherited)";
+            if(p.post!=""){flags+=" BE_POST";}
+            if(p.fx!=""){flags+=" BE_PARTICLES";}
+            lines.Push("        SWIFT_ACTIVE_COMPILATION_CONDITIONS: \""+flags+"\"");
+        }
+        if(key=="OTHER_LDFLAGS"){
+            lines.Push("        LIBRARY_SEARCH_PATHS[sdk=iphoneos*]: \"$(inherited) $(PROJECT_DIR)/Embed/ios-device\"");
+            lines.Push("        LIBRARY_SEARCH_PATHS[sdk=iphonesimulator*]: \"$(inherited) $(PROJECT_DIR)/Embed/ios-simulator\"");
+            value="$(inherited) -lwang_embed -lresolv -framework Security";
+        }
+        if(value!=""){lines.Push("        "+key+": "+src.Quote(value));}
+        else{lines.Push(line);}
+    }
+    text=lines.Join("\n");
+    if(p.height.ToI64()>p.width.ToI64()){text=text.Replace("UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight","UIInterfaceOrientationPortrait");}
+    return text;
+}
+pub fn Export(p:cfg.Project)->string{
+    let sdk=store.Spec(p.engine,"ios");let generator=store.Spec(p.engine,"xcodegen");
+    if(!downloads.Installed(sdk) || !downloads.Installed(generator)){return "Open Download Center or run be download install ios xcodegen";}
+    let root=p.work+"/ios";let player=root+"/Player";let ios=p.engine+"/tools/ios/";
+    let icons=player+"/Assets.xcassets/AppIcon.appiconset";
+    if(!cfg.Dir(icons)){return "Cannot create Xcode project";}
+    p.Copy(sdk.dir+"/"+sdk.entry,root+"/Embed/ios-device/libwang_embed.a");
+    p.Copy(sdk.dir+"/"+sdk.second,root+"/Embed/ios-simulator/libwang_embed.a");
+    p.Copy(ios+"GameController.plist",root+"/GameController.plist");
+    p.Copy(p.root+"/player.settings.json",root+"/player-identity.json");
+    p.Copy(p.root+"/game.settings.json",player+"/game.json");
+    p.Copy(p.engine+"/tools/GeometryPages.h",player+"/GeometryPages.h");
+    p.Copy(p.engine+"/assets/branding/default/apple-1024.png",icons+"/AppIcon.png");
+    p.Write(icons+"/Contents.json",r#"{"images":[{"filename":"AppIcon.png","idiom":"universal","platform":"ios","size":"1024x1024"}],"info":{"version":1,"author":"xcode"}}"#);
+    p.Write(player+"/Assets.xcassets/Contents.json",r#"{"info":{"version":1,"author":"xcode"}}"#);
+    p.Write(player+"/Bridge.h",p.Template("Bridge.h"));
+    for name in ["MetalSubmission.swift","PadState.swift","AppleGamepad.swift","PlayerAudio.swift",
+        "Behavior.swift","Feed.swift","BundleFeed.swift","UpdateSignature.swift","Bem3.swift","WangEmbed.h"]{p.Copy(ios+name,player+"/"+name);}
+    for ext in ["bemesh","betex","beaudio"]{p.Copy(p.work+"/base."+ext,player+"/default."+ext);}
+    p.Modules(player);
+    if(p.error!=""){return p.error;}
+    let hash=store.Digest(player+"/default.bemesh");
+    let config="enum SceneBuild \{ static let sha256 = \""+hash+"\"; static let applicationID = \""+p.id+"\" }\n"+
+        "let beGamepadMap: [Int32] = ["+p.Bindings(false)+"]\nlet beSpritePipeline: Int32 = "+cfg.Flag(p.Sprites())+"\n";
+    p.Write(player+"/SceneBuild.swift",config);
+    var host=store.Read(ios+"Player.swift");var game=store.Read(ios+"WangGame.swift");
+    var ui=store.Read(ios+"PlayerUI.swift");var metal=store.Read(ios+"Player.metal");var spec=Spec(p);
+    if(p.live!=""){
+        let err=live.Stage(p,player);if(err!=""){return err;}
+        let srcDir=p.engine+"/tools/live2d/";
+        p.Copy(srcDir+"Live2DView.swift",player+"/Live2DView.swift");
+        p.Write(player+"/Bridge.h",p.Template("Bridge.h")+"\n#include \"Live2DDraw.h\"\n");
+        game=live.Hooks(p,"vm",game)+"\n"+store.Read(srcDir+"AppleBridge.inc");
+        host=live.Hooks(p,"player",host);
+        ui=live.Hooks(p,"ui",ui);metal+="\n"+store.Read(srcDir+"Scene.metal");
+        spec=live.Hooks(p,"spec",spec);
+    }
+    p.Write(player+"/PlayerUI.swift",ui);p.Write(player+"/Player.metal",metal);
+    if(p.console){
+        p.Copy(ios+"DebugConsole.swift",player+"/DebugConsole.swift");
+        host=host.Replace("// BE_CONSOLE_INSTALL","DebugConsole.install(on: screen)");
+    }
+    if(p.fx!=""){
+        p.Copy(ios+"Particle.metal",player+"/Particle.metal");
+        game+="\n"+p.Template("ParticleHost.swift.in").Replace("@PARAMS@",p.fx);
+        host=host.Replace("BEParticlesCreate()","BEParticlesCreate(session)")
+            .Replace("z: MTLPixelFormat, sprites: Bool) throws","z: MTLPixelFormat, sprites: Bool, session: UnsafeMutableRawPointer?) throws")
+            .Replace("z: view.depthStencilPixelFormat, sprites: sprites)","z: view.depthStencilPixelFormat, sprites: sprites, session: game?.handle)");
+    }
+    if(p.post!=""){
+        p.Copy(ios+"Post.swift",player+"/Post.swift");
+        let effect=p.Shader("Post.effect").Replace("float4 applyVolume(","float4 applyVolume(SceneTexture sourceColor, ");
+        p.Write(player+"/Post.metal",store.Read(ios+"Post.metal").Replace("// POST_EFFECT",effect));
+    }
+    p.Write(player+"/Player.swift",host);p.Write(player+"/WangGame.swift",game);
+    p.Write(player+"/GameLogger.swift",store.Read(ios+"GameLogger.swift").Replace("var switches = 14","var switches = "+ToString(p.logs)));
+    p.Write(root+"/project.yml",spec);
+    p.Run(generator.dir+"/"+generator.entry,["generate","--spec","project.yml"],root);
+    if(p.error!=""){return p.error;}
+    if(!store.File(root+"/BlackEngine.xcodeproj/project.pbxproj")){return "XcodeGen did not produce a project";}
+    p.Run("/usr/bin/ditto",["-c","-k",root,p.dest+"/BlackEngine-iOS.zip"],root);
+    return p.error;
+}

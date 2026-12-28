@@ -1,0 +1,187 @@
+import os;
+import "NativeTools.wang" as cli;
+import "DownloadStore.wang" as store;
+import "DownloadManager.wang" as manager;
+import "NativeBuild.wang" as build;
+import "Host.wang" as host;
+import "Source.wang" as src;
+import "AssetGuid.wang" as guid;
+import "../../src/tools/LibraryExport.wang" as library;
+import "../../packages/BlackEngine-Live2D/src/Live2D.wang" as live;
+@Version("1")
+fn SafeName(id:string)->bool{
+    if(id.Len()<1 || id.Len()>64){return false;}
+    for i in 0..id.Len(){if(!"abcdefghijklmnopqrstuvwxyz0123456789_-".Contains(id.Substr(i as int32,1))){return false;}}
+    return true;
+}
+fn Value(toml:string,key:string)->string{
+    var active=false;
+    for item in toml.Split("\n"){
+        let line=item.Trim();
+        if(line.StartsWith("[")){active=line=="[package]";}
+        if(active && line.Contains("=") && line.Split("=").Get(0).Trim()==key){return src.StringValue(line.Split("=").Get(1).Trim());}
+    }
+    return "";
+}
+fn CopyFile(from:string,to:string)->bool{
+    return store.Safe(from) && store.File(from) && store.Safe(to) && !host.Exists(to) &&
+        store.Ok(Sys.FsMkdirAll(store.Parent(to))) && store.Ok(Sys.FsCopy(from,to));
+}
+fn Export(engine:string,root:string,args:List<string>){
+    let dest=build.Absolute(cli.Arg(args,3));
+    if(args.Len()<4 || host.Exists(dest) || !store.Safe(dest) || dest.StartsWith(root+"/")){cli.Fail("Expected a new directory outside the library");return;}
+    let g=Sys.Exec(cli.Compiler(engine),["package-graph",root,"--json","--portable"],root);
+    if(cli.Outcome(g)!=""){cli.Fail(cli.Outcome(g));return;}
+    let result=library.Plan(store.Str(g,"stdout"),store.Read(root+"/wang.toml"),cli.Tail(args,4));
+    if(!result.ok){cli.Fail(result.error);return;}
+    let stage=dest+".incoming-"+host.NewRoom();
+    for i in 0..result.files.Len(){
+        let leaf=result.files.Get(i as int32);
+        if(!cli.Relative(leaf) || !CopyFile(root+"/"+leaf,stage+"/"+leaf) ||
+           (leaf.EndsWith(".wang") && !library.ProductionSource(store.Read(stage+"/"+leaf)))){
+            Sys.FsRemoveAll(stage);cli.Fail("Invalid library source "+leaf);return;
+        }
+    }
+    if(!store.Ok(Sys.FsRename(stage,dest))){Sys.FsRemoveAll(stage);cli.Fail("Cannot publish library");return;}
+    let r=cli.Result();store.Text(r,"entry",result.entry);store.Text(r,"output",dest);Io.Println(Json.Stringify(r));
+}
+pub fn Library(engine:string,args:List<string>){
+    let action=cli.Arg(args,1);let root=build.Absolute(cli.Arg(args,2));let group=cli.Arg(args,3);
+    if(!store.Safe(root) || !store.File(root+"/wang.toml")){cli.Fail("Expected Wang library");return;}
+    if(action=="export"){Export(engine,root,args);return;}
+    let catalog=cli.Document(root+"/wang.assets.json");let groups=Json.Get(catalog,"groups");
+    let toml=store.Read(root+"/wang.toml");let name=Value(toml,"name");let version=Value(toml,"version");
+    if(!SafeName(name) || version=="" || version.Contains("\n") || version.Contains("\t") || store.Str(catalog,"format")!="wang.assets/1"){cli.Fail("Invalid asset library");return;}
+    let reply=cli.Result();store.Text(reply,"name",name);store.Text(reply,"version",version);
+    if(action=="list"){Json.Put(reply,"groups",groups);Io.Println(Json.Stringify(reply));return;}
+    var selected=false;
+    for i in 0..Json.Len(groups){if(store.Str(groups,"["+ToString(i)+"]")==group){selected=true;}}
+    if(!selected || !SafeName(group) || (action!="verify" && action!="import")){cli.Fail("Expected a declared asset group");return;}
+    let doc=cli.Document(root+"/assets/"+group+".catalog.json");
+    let keys:List<string> = List.New();let ids:Map<string,string> = Map.New();let files:Map<string,string> = Map.New();
+    let objects:List<string> = List.New();var size:int64=0;
+    for i in 0..Json.Len(doc){
+        let row=Json.Get(doc,"["+ToString(i)+"]");
+        let id=store.Str(row,"id");let path=store.Str(row,"file");let sha=store.Str(row,"sha256");
+        let file=root+"/assets/"+path;
+        if(!SafeName(id) || ids.Has(id) || !cli.Relative(path) || !store.Safe(file) || !cli.Hex(sha,64) || store.Digest(file)!=sha){
+            cli.Fail("Invalid or changed asset: "+id);return;
+        }
+        let parts=path.Split(".");let ext=parts.Get(parts.Len()-1).ToLower();
+        if(!SafeName(ext) || "|exe|cmd|ps1|dll|dylib|so|sh|bat|wang|key|pem|pfx|p12|keystore|".Contains("|"+ext+"|")){cli.Fail("Invalid asset type");return;}
+        let key=sha+"."+ext;keys.Push(id);ids.Set(id,key);
+        if(!files.Has(key)){
+            files.Set(key,file);objects.Push(key);size+=Json.AsI64(Json.Get(Sys.FsStat(file,false),"value.size"));
+        }
+    }
+    store.Text(reply,"group",group);Json.Put(reply,"entries",Json.FromI64(keys.Len()));
+    Json.Put(reply,"objects",Json.FromI64(objects.Len()));Json.Put(reply,"bytes",Json.FromI64(size));
+    if(action=="import"){
+        let project=cli.Project(cli.Arg(args,4));let dir="assets/libraries/"+name;let index=dir+"/"+group+".tsv";
+        var content="WAL1\t"+name+"\t"+group+"\t"+version+"\n";
+        for i in 0..keys.Len(){let id=keys.Get(i as int32);content+=id+"\t"+ids.Get(id)+"\n";}
+        var copied:int64=0;
+        for i in 0..objects.Len(){
+            let key=objects.Get(i as int32);let path=project+"/"+dir+"/objects/"+key.Substr(0,2)+"/"+key;
+            if(!host.Exists(path)){
+                let tmp=path+".incoming-"+host.NewRoom();
+                if(!CopyFile(files.Get(key),tmp) || store.Digest(tmp)!=key.Substr(0,64) || !store.Ok(Sys.FsRename(tmp,path))){
+                    Sys.FsRemove(tmp);cli.Fail("Cannot publish verified object");return;
+                }
+                copied+=1;
+            }
+            if(!store.Safe(path) || store.Digest(path)!=key.Substr(0,64)){cli.Fail("Corrupt library object");return;}
+        }
+        let changed=store.Read(project+"/"+index)!=content;
+        if(changed){cli.Write(project+"/"+index,content);}
+        store.Text(reply,"index",index);Json.Put(reply,"changed",Json.FromBool(changed));
+        Json.Put(reply,"copied",Json.FromI64(copied));Json.Put(reply,"reused",Json.FromI64(objects.Len()-copied));
+    }
+    Io.Println(Json.Stringify(reply));
+}
+pub fn LivePackage(engine:string,args:List<string>){
+    let action=cli.Arg(args,1);let root=cli.Project(cli.Arg(args,2));
+    let rel="vendor/BlackEngine-Live2D";let folder=root+"/"+rel;
+    let marker=folder+"/be-live2d.json";let toml=root+"/wang.toml";
+    if(!store.Safe(folder) || !store.Safe(toml) || !store.File(toml) || !store.Safe(marker)){cli.Fail("Unsafe package path");return;}
+    var model="";let before=store.Read(toml);let present=store.File(marker);
+    if(present){model=store.Str(cli.Document(marker),"model");}
+    if(action=="enable"){
+        let chosen=cli.Option(args,"--model");if(chosen!=""){model=chosen;}
+        if(model!="" && (!guid.SafeAssetPath(model) || !model.EndsWith(".model3.json") || !store.Safe(root+"/"+model) || !live.ReadModel(store.Read(root+"/"+model)).ok)){
+            cli.Fail("Select a valid Live2D model");return;
+        }
+        if(!present){
+            if(host.Exists(folder) || before.Contains("live2d =")){cli.Fail("Unmanaged Live2D dependency");return;}
+            let stage=folder+"-"+host.NewRoom();
+            for file in ["wang.toml","src/Document.wang","src/Live2D.wang"]{
+                if(!CopyFile(engine+"/packages/BlackEngine-Live2D/"+file,stage+"/"+file)){Sys.FsRemoveAll(stage);cli.Fail("Missing Live2D package");return;}
+            }
+            if(!store.Ok(Sys.FsRename(stage,folder))){Sys.FsRemoveAll(stage);cli.Fail("Cannot publish Live2D");return;}
+            var body=before;
+            if(!body.Contains("[dependencies]")){body+="\n[dependencies]\n";}
+            body=body.Replace("[dependencies]","[dependencies]\nlive2d = \{ path = \"vendor/BlackEngine-Live2D\" }");
+            cli.Write(toml,body);
+        }
+        let meta=cli.Result();store.Text(meta,"format","be.live2d/1");store.Text(meta,"model",model);
+        store.Text(meta,"owner","be-native");cli.Write(marker,Json.Stringify(meta));
+    }else if(action=="disable" && present){
+        if(store.Str(cli.Document(marker),"owner")!="be-native"){cli.Fail("Refusing to remove files from another package manager");return;}
+        for leaf in ["wang.toml","src/Document.wang","src/Live2D.wang"]{
+            if(store.Digest(folder+"/"+leaf)!=store.Digest(engine+"/packages/BlackEngine-Live2D/"+leaf)){cli.Fail("Preserved modified package");return;}
+        }
+        let backup=root+"/.be/disabled/live2d-"+host.NewRoom();
+        if(!store.Safe(backup) || !store.Ok(Sys.FsMkdirAll(store.Parent(backup))) || !store.Ok(Sys.FsRename(folder,backup))){cli.Fail("Cannot archive Live2D");return;}
+        cli.Write(toml,before.Replace("\nlive2d = \{ path = \"vendor/BlackEngine-Live2D\" }",""));model="";
+    }else if(action!="status" && action!="disable"){cli.Fail("Expected enable, disable or status");return;}
+    let result=cli.Result();Json.Put(result,"enabled",Json.FromBool(store.File(marker)));store.Text(result,"model",model);Io.Println(Json.Stringify(result));
+}
+pub fn Inspect(engine:string,args:List<string>){
+    let action=cli.Arg(args,1);let root=cli.Project(cli.Arg(args,2));let file=cli.Arg(args,3);
+    if(!guid.SafeAssetPath(file) || !store.Safe(root+"/"+file) || !store.File(root+"/"+file)){cli.Fail("Invalid asset");return;}
+    if(action=="gltf" || action=="mmd"){
+        var leaf="GltfInspect";if(action=="mmd"){leaf="MmdInspect";}
+        let digest=store.Digest(root+"/"+file);let argv=cli.Tail(args,3);
+        if(!cli.Hex(digest,64)){cli.Fail("Cannot read asset");return;}
+        if(action=="mmd"){
+            let motion=cli.Option(args,"--motion");
+            if(motion!="" && (!guid.SafeAssetPath(motion) || !store.Safe(root+"/"+motion))){cli.Fail("Invalid motion file");return;}
+            if(cli.Has(args,"--static-glb")){cli.Fail("Unexpected output option");return;}
+            if(cli.Has(args,"--textures")){argv.Push(digest);}
+        }
+        let inspection=Sys.Exec(cli.App(engine,action+"-inspect",leaf),argv,root);
+        if(cli.Outcome(inspection)!=""){cli.Fail(cli.Outcome(inspection));return;}
+        let info=Json.Parse(store.Str(inspection,"stdout"));
+        if(store.Digest(root+"/"+file)!=digest){cli.Fail("Asset changed during inspection");return;}
+        let ensure=Sys.Exec(store.Cli(engine),["asset","ensure",root],engine);
+        if(cli.Outcome(ensure)!=""){cli.Fail(cli.Outcome(ensure));return;}
+        let id=guid.ParseMeta(store.Read(root+"/"+file+".meta"));
+        if(!guid.Valid(id)){cli.Fail("Missing asset identity");return;}
+        store.Text(info,"action","inspect");store.Text(info,"asset",file);store.Text(info,"guid",id);
+        store.Text(info,"sha256",digest);store.Text(info,"format","blackengine."+action+"/1");
+        Json.Put(info,"bytes",Json.Get(Sys.FsStat(root+"/"+file,false),"value.size"));
+        Io.Println(Json.Stringify(info));return;
+    }
+    if(action=="live2d"){
+        var ms=cli.Option(args,"--sample");if(ms==""){ms="0";}
+        cli.Tool(engine,"src/tools/Live2DInspect.wang",[file,"--inspect",store.Digest(root+"/"+file),ms],root);return;
+    }
+    var name="ObjInspect";
+    if(action=="tiled"){name="TiledInspect";}else if(action=="aseprite"){name="AsepriteImport";}
+    else if(action=="fbx"){name="FbxInspect";}else if(action=="vfx"){name="VfxStudioTool";}
+    else if(action!="obj"){cli.Fail("Unknown asset inspection");return;}
+    cli.Tool(engine,"src/tools/"+name+".wang",cli.Tail(args,3),root);
+}
+pub fn Node(engine:string,leaf:string,args:List<string>){
+    let d=store.Spec(engine,"node");var program=d.dir+"/"+d.entry;
+    if(!manager.Installed(d)){
+        program="";
+        for path in ["/opt/homebrew/bin/node","/usr/local/bin/node","/usr/bin/node",host.Getenv("ProgramFiles")+"/nodejs/node.exe"]{
+            if(host.Exists(path)){program=path;break;}
+        }
+    }
+    if(program==""){cli.Fail("Install Node.js in Download Center to use the JavaScript adapter");return;}
+    let argv:List<string> = [engine+"/tools/"+leaf+".mjs"];
+    for arg in args{argv.Push(arg);}
+    cli.Forward(program,argv,os.cwd());
+}

@@ -68,8 +68,8 @@ try {
   let previous;
   for (const [group,ids] of profiles) {
     dir = join(root,"published-"+group);
-    execFileSync("pwsh",["-NoProfile","-File","tools/player.ps1","web","-Graph",graph,
-      "-Bundle","-AssetGroup",group,"-OutDir",dir,"-UpdateUrl",url+"feed/","-PublicKey",join(release,"public.der")],
+    execFileSync(process.env.WANG_EXE || (process.platform==="win32"?"../wang/target/release/wang.exe":"../wang/target/release/wang"),
+    ["run","tools/be.wang","--","web-fixture","graph",graph,group,dir,url+"feed/",join(release,"public.der")],
       {stdio:"inherit",windowsHide:true});
     assert.equal(JSON.parse(await readFile(join(dir,"updates.json"))).assetGroup,group);
     const baseline = decodeBank(await readFile(join(dir,"base.beaudio")));

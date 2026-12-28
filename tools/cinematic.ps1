@@ -57,7 +57,9 @@ if($Action -eq 'import'){
     $stage=Join-Path $library ('.import-'+[guid]::NewGuid().ToString('N'))
     [void][IO.Directory]::CreateDirectory($stage)
     try{
-        $lesson=Join-Path $root "examples/cinematic-lessons/$InputPath"
+        $demoRoot=$root
+        if ([IO.File]::Exists("$root/distribution.json")) { $demoRoot=(& "$PSScriptRoot/demo-source.ps1" -Name lessons -Action Require).root }
+        $lesson=Join-Path $demoRoot "examples/cinematic-lessons/$InputPath"
         $files=@('main.cinematic.json','main.film-scene.json','README.md')
         if($InputPath -ceq 'signal-pursuit'){$files+='main.director.json'}
         foreach($leaf in $files){

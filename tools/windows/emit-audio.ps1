@@ -226,6 +226,10 @@ struct PlayerPresents {
 
 struct WindowInput {
     PlayerAudio& audio;
+#ifdef BE_PLAYER_HUD
+    std::vector<RECT> hudHits;
+    int64_t hudClick=0;
+#endif
     bool resetClock=true;
     BYTE events[256]{};
     int count{};
@@ -459,6 +463,15 @@ static LRESULT CALLBACK playerWindow(HWND win,UINT msg,WPARAM key,LPARAM data) {
 #endif
 #ifdef BE_PROJECT_GAME
     if (input && msg==WM_LBUTTONDOWN && GetParent(win)) SetFocus(win);
+#endif
+#ifdef BE_PLAYER_HUD
+    if(input && msg==WM_LBUTTONDOWN){
+        POINT p{short(LOWORD(data)),short(HIWORD(data))};
+        for(const auto& hit:input->hudHits) if(PtInRect(&hit,p)){
+            input->hudClick=(int64_t(p.x)+1)*16384+p.y+1;
+            return 0;
+        }
+    }
 #endif
 #ifdef BE_PROJECT_SPRITES
     if (input && (msg==WM_KILLFOCUS || msg==WM_DESTROY || msg==WM_CANCELMODE || msg==WM_CAPTURECHANGED ||

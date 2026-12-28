@@ -90,6 +90,8 @@ function Copy-BeFocusedInputs([string]$Root,[string]$Destination,[string[]]$Test
                 $rel
             }
             'packages/wang-gltf/src/SkinPose.wang','src/render/SkinUpload.wang','src/render/SkinBatches.wang',
+            'src/render/RealtimeGi.wang','src/render/RealtimeGiMesh.wang','src/render/RealtimeGiScene.wang','src/render/MeshIndex.wang',
+            'src/graphics/RealtimeGiGL.wang','src/graphics/DesktopGL.wang','packages/BlackEngine-RenderGraph/src/BackBufferGL.wang',
             'src/core/Image.wang','src/core/Bmath.wang','src/core/Scene.wang'
         )
         $extras['OptionalPackages.test.wang']=@($inputs|Where-Object {$files.Add($_)})

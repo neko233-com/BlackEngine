@@ -1,0 +1,106 @@
+// Bounded virtual pages for a streamed world. The 7x7 physical cache
+// uses signed world tile coordinates as tags, never just a modulo index.
+// Each 128 m page spans heights [-16,112), with 4 m shell samples and
+// 64 orthographic capture bricks (8x8 samples on each of six faces).
+@Version("1")
+pub fn Slot(x:int64,z:int64)->int64 {
+    return (x%7+7)%7+7*((z%7+7)%7);
+}
+pub fn Tile(x:float64)->int64 {
+    return Math.Floor(x/128.0) as int64;
+}
+pub fn Common()->string {
+    return r#"
+struct BEWorld {
+    int4 tags[49]; // signed XZ, resident, last refresh sequence
+};
+inline uint beSlot(int2 key){
+    int2 p=(key%7+7)%7;
+    return uint(p.x+7*p.y);
+}
+inline int bePage(constant BEWorld& world,float3 p){
+    if(p.y< -16. || p.y>=112.)return -1;
+    int2 key=int2(floor(p.xz/128.));
+    uint index=beSlot(key);
+    int4 tag=world.tags[index];
+    return tag.z!=0 && all(tag.xy==key)?int(index):-1;
+}
+inline float3 bePageBase(int2 key){return float3(float(key.x)*128.,-16.,float(key.y)*128.);}
+inline uint3 beWorldTexel(uint brick,uint2 xy,uint face,uint page){
+    return uint3(uint2(brick%8,brick/8)*8+xy,page*6+face);
+}
+// Reject the opposite side of a wall and texels at unrelated depths.
+inline float4 beWorldCard(texture3d<half> cards,constant BEWorld& world,float3 p,float3 n,float tolerance){
+    int page=bePage(world,p);
+    if(page<0)return float4(0,0,0,-1);
+    float3 q=p-bePageBase(world.tags[page].xy);
+    uint3 brick=min(uint3(q/32.),uint3(3));
+    float3 local=q-32.*float3(brick);
+    float3 a=abs(n);
+    uint axis=a.x>=max(a.y,a.z)?0:(a.y>a.z?1:2);
+    uint2 xy=min(uint2(float2(local[(axis+1)%3],local[(axis+2)%3])*.25),uint2(7));
+    uint face=axis*2+uint(n[axis]>0);
+    float4 sample=float4(cards.read(beWorldTexel(brick.x+4*brick.y+16*brick.z,xy,face,page)));
+    if(abs(sample.a-local[axis])>tolerance)sample.a=-1;
+    return sample;
+}
+// Clamp in texel space to prevent filtering across unrelated Z slices.
+// The step never skips an untested neighbouring page, even on a wrap.
+inline float beWorldTrace(texture3d<half> distanceField,constant BEWorld& world,
+                          float3 origin,float3 dir,float start,float limit){
+    float t=start;
+    float2 inv=1./max(abs(dir.xz),float2(1.e-6));
+    for(int k=0;k<48 && t<limit;k++){
+        float3 p=origin+dir*t;
+        int page=bePage(world,p);
+        if(page<0)return -1;
+        float3 q=p-bePageBase(world.tags[page].xy);
+        float3 uv=clamp(q*.25,.5,31.5);
+        uv.z+=float(page*32);
+        float dist=float(distanceField.sample(beLinear,uv/float3(32,32,1568)).r);
+        if(dist<.52)return t;
+        float2 exit=select(q.xz,128.-q.xz,dir.xz>0)*inv;
+        t+=min(max(.45,dist*.8),min(exit.x,exit.y)+.01);
+    }
+    return -1;
+}
+"#;
+}
+pub fn Capture()->string {
+    return r#"
+// Seed the static shell from the same six first-hit depths that feed
+// the far-field radiance cache. Dynamic geometry is excluded from both.
+kernel void beWorldCapture(instance_acceleration_structure scene [[buffer(0)]],
+                           constant BERayFrame& f [[buffer(1)]],
+                           constant uint& slot [[buffer(2)]],
+                           device atomic_uint* occupied [[buffer(3)]],
+                           texture3d<half,access::write> cards [[texture(0)]],
+                           texture3d<half> history [[texture(1)]],
+                           uint3 id [[thread_position_in_grid]]){
+    uint brick=id.z/6,face=id.z%6,axis=face/2;
+    uint3 dst=beWorldTexel(brick,id.xy,face,slot);
+    uint3 b=uint3(brick%4,(brick/4)%4,brick/16);
+    float3 start=bePageBase(f.world.tags[slot].xy);
+    float3 base=start+float3(b)*32.,local=0,dir=0;
+    dir[axis]=face%2==0?1.f:-1.f;
+    local[axis]=dir[axis]>0?-.04:32.04;
+    local[(axis+1)%3]=float(id.x)*4.+2.;
+    local[(axis+2)%3]=float(id.y)*4.+2.;
+    BETrace hit=beIntersect(scene,base+local,dir,32.045,1,f);
+    if(hit.distance<0){
+        cards.write(half4(0,0,0,-1),dst);
+        return;
+    }
+    uint3 cell=uint3(clamp(floor((hit.p-start)*.25),0.,31.));
+    atomic_store_explicit(occupied+beIndex(cell,uint3(32)),1u,memory_order_relaxed);
+    float3 at=hit.p+hit.n*.095;
+    float cosine=saturate(dot(hit.n,f.sun.xyz));
+    if(cosine>0 && beIntersect(scene,at,f.sun.xyz,680.,1,f).distance>=0)cosine=0;
+    float3 bounce=f.sky.xyz*.26;
+    float3 uv=beProbeUV(at,f.old[2],f);
+    if(!f.frame.y && all(uv>0) && all(uv<1))bounce=min(float3(history.sample(beLinear,uv).rgb),1.5)*.63;
+    float3 lit=min(hit.c,.94)*(bounce+f.intensity.xyz*cosine)+max(hit.c-1.,0.)*1.5;
+    cards.write(half4(half3(lit),half(clamp(hit.p[axis]-base[axis],0.,32.))),dst);
+}
+"#;
+}

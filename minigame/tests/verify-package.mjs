@@ -22,9 +22,11 @@ function load(file) {
 const wx=target==='wechat';
 const host=platform({load,wx});
 const logs=[];
+// Keep application diagnostics out of the verifier's JSON stdout.
+const counts={debug:0,info:0,warn:0};
 const context=vm.createContext({
   [wx?'wx':'tt']:host.api,GameGlobal:{},...host.clock,
-  console:{log:console.log,warn:console.warn,error:(...args)=>logs.push(args.join(' '))},
+  console:{log(){counts.info++;},debug(){counts.debug++;},info(){counts.info++;},warn(){counts.warn++;},error:(...args)=>logs.push(args.join(' '))},
   setTimeout,clearTimeout,performance:{now:()=>performance.now()}
 },{codeGeneration:{strings:false,wasm:allowWasm}});
 vm.runInContext(allowWasm?'globalThis.WebAssembly=WebAssembly;':'globalThis.WebAssembly=undefined;',context);
@@ -133,4 +135,5 @@ if (gl) {
   const {verifyWebGL2}=await import('./gpu-replay.mjs');
   report.webgl2=await verifyWebGL2(load,report,output);
 }
+report.logCounts=counts;
 console.log(JSON.stringify(report));

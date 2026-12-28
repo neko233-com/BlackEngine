@@ -1,13 +1,14 @@
 #requires -Version 7.7
 # Target-parameterized BlackEngine release pack: windows-x64, macos-arm64, linux-x64|arm64.
-# Reuses the verified Full desktop payload and per-entry SHA-256 archive readback.
+# Verify the staged desktop profile and read back every archive entry.
 [CmdletBinding()]
 param(
     [ValidateSet('windows-x64','macos-arm64','linux-x64','linux-arm64')][string]$Target = 'windows-x64',
     [string]$Version = '',
     [switch]$Msi,
-    [bool]$WithModel = $true,
-    [bool]$WithDownloader = $true,
+    [ValidateSet('Full')][string]$Profile = 'Full',
+    [bool]$WithModel = ($Profile -eq 'Full'),
+    [bool]$WithDownloader = ($Profile -eq 'Full'),
     [switch]$Plan
 )
 $ErrorActionPreference = 'Stop'
@@ -16,14 +17,16 @@ if (!$Version) {
     $toml = Get-Content -LiteralPath (Join-Path $root 'wang.toml') -Raw
     $Version = [regex]::Match($toml, '(?m)^version\s*=\s*"([^"]+)"').Groups[1].Value
 }
-if (!$Version) { throw 'version not found in wang.toml' }
+if ($Version -cnotmatch '\A[0-9]+\.[0-9]+\.[0-9]+(?:-[0-9A-Za-z.-]+)?\z') { throw 'Invalid desktop version' }
+if ($Msi -and ($Profile -ne 'Full' -or $Target -ne 'windows-x64')) {throw 'MSI requires Windows Full'}
+$pkgName="blackengine-$Version-$Target"
 . "$PSScriptRoot/desktop-distribution.ps1"
-$desktopPlan = Get-BeDesktopPlan -Target $Target -Profile Full -WithModel:$WithModel -WithDownloader:$WithDownloader
+$desktopPlan = Get-BeDesktopPlan -Target $Target -Profile $Profile -WithModel:$WithModel -WithDownloader:$WithDownloader
 if ($Plan) {
     [ordered]@{
         ok = $true; format = 'be.pack/1'; product = 'blackengine'; version = $Version
-        target = $Target; profile = 'Full'; install = $false
-        artifact = "blackengine-$Version-$Target.zip"
+        target = $Target; profile = $Profile; install = $false
+        artifact = "$pkgName.zip"
         checksum = 'SHA256SUMS.txt'; launcher = $desktopPlan.launcher
         files = $desktopPlan.files; release = $Version
         withModel = $WithModel; withDownloader = $WithDownloader
@@ -31,12 +34,8 @@ if ($Plan) {
     } | ConvertTo-Json -Depth 5 -Compress
     return
 }
-if ($Target -ceq 'windows-x64') {
-    $args = @('-Version', $Version)
-    if ($Msi) { $args += '-Msi' }
-    if (!$WithModel) { $args += '-WithModel:false' }
-    if (!$WithDownloader) { $args += '-WithDownloader:false' }
-    & "$PSScriptRoot/pack.ps1" @args
+if ($Target -ceq 'windows-x64' -and $Profile -eq 'Full') {
+    & "$PSScriptRoot/pack.ps1" -Version $Version -Msi:$Msi -WithModel:$WithModel -WithDownloader:$WithDownloader
     return
 }
 if ($Target -ceq 'linux-x64' -or $Target -ceq 'linux-arm64') {
@@ -48,12 +47,13 @@ if ($IsMacOS) {
         throw 'macos-arm64 release tooling requires a macOS arm64 host.'
     }
 } else {
-    throw "Real $Target release tooling requires a macOS arm64 host."
+    if (!$IsWindows -or $Target -ne 'windows-x64' -or $arch -ne [Runtime.InteropServices.Architecture]::X64) {
+        throw "Real $Target packaging requires the matching native host."
+    }
 }
 . "$root/editor/tools/resolve-compiler.ps1"
 $wang = Resolve-EditorCompiler
 $dist = Join-Path $root 'dist'
-$pkgName = "blackengine-$Version-$Target"
 $run = New-BeRunCache
 Push-Location $root
 try {
@@ -61,7 +61,7 @@ try {
     if ((Get-Item -LiteralPath (Join-Path $root 'build') -ErrorAction SilentlyContinue).LinkType) { throw 'Unsafe build directory' }
     [void][IO.Directory]::CreateDirectory($dist)
     $stage = Join-Path $run.FullName $pkgName
-    $result = & "$root/tools/desktop-distribution.ps1" -Action Stage -Profile Full -Target $Target `
+    $result = & "$root/tools/desktop-distribution.ps1" -Action Stage -Profile $Profile -Target $Target `
         -Out $stage -WangExe $wang -WithModel:$WithModel -WithDownloader:$WithDownloader | ConvertFrom-Json
     if (!$result.ok -or $result.files -ne $desktopPlan.files.Count -or $result.launcher -cne $desktopPlan.launcher) {
         throw 'Staged desktop and target plans differ'
@@ -69,7 +69,7 @@ try {
     Assert-BeDesktopTree $desktopPlan $stage
     $leaf = "$pkgName.zip"
     $archive = Join-Path $run.FullName $leaf
-    [IO.Compression.ZipFile]::CreateFromDirectory($stage, $archive, [IO.Compression.CompressionLevel]::Optimal, $true)
+    [IO.Compression.ZipFile]::CreateFromDirectory($stage, $archive, [IO.Compression.CompressionLevel]::SmallestSize, $true)
     $zip = [IO.Compression.ZipFile]::OpenRead($archive)
     try {
         if ($zip.Entries.Count -ne $desktopPlan.files.Count) { throw 'Unexpected portable file count' }

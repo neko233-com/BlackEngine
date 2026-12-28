@@ -1,19 +1,13 @@
 // BlackEngine — EngineLog: explicit-state logging + redirection for games.
 //
-// Contract: docs/engine-log.md. No global mutable state: every logger owns its
+// Contract: docs/engine-log.md. Every instance owns its
 // sinks, routes, counters and injected clock. Two loggers fed the same
 // operation sequence produce byte-identical dumps; tests hash them with
 // Crypto.Sha256 on both interpreter and native AOT.
 //
-// Wang has no function pointers here: each sink stores an explicit callback id
-// (1 ring, 2 file buffer, 3 console-out, 4 console-err, 5 null) and emission
-// dispatches through a plain if-chain (sink_emit). "file" and "console" are
-// deterministic in-memory abstractions: LogFlush/LogDump return their bytes.
-// Real platform output (logcat / NSLog / browser console / OutputDebugString)
-// is NOT wired: see LogCapability and docs/engine-log.Md ([planned]/[blocked]).
-//
-// Clock is injected at LogCreate (epoch ms); iso_utc is a pure civil-date
-// conversion. No wall clock, no randomness, no globals.
+// Plain sinks retain deterministic records. Platform sinks also publish to
+// the game VM's Logger transport. Simulation never reads a system clock.
+import "Logger.wang" as Logger;
 
 @Version("1")
 
@@ -80,7 +74,8 @@ pub class LogSink {
         self.count += 1;
     }
 
-    fn SinkEmit(line: string) {
+    fn SinkEmit(line: string, code: int64) {
+        if (self.kind == "platform") { Logger.Publish(LogLevelName(code), line.Trim()); }
         if (self.callback == CbRing) {
             RingPush(self, line);
         } else if (self.callback == CbFile) {
@@ -110,6 +105,10 @@ pub class LogRoute {
 
 pub class EngineLog {
     min_level: int64;
+    debug: bool;
+    info: bool;
+    warn: bool;
+    error: bool;
     fmt: string;
     clock_ms: int64;
     seq: int64;
@@ -141,7 +140,7 @@ pub class EngineLog {
             return false;
         }
         var cb: int64 = 0;
-        if (kind == "memory") {
+        if (kind == "memory" || kind == "platform") {
             cb = CbRing;
         } else if (kind == "file") {
             cb = CbFile;
@@ -223,7 +222,7 @@ pub class EngineLog {
             while (i < self.sinks.Len()) {
                 let s = self.sinks.Get(i);
                 if (s.enabled) {
-                    SinkEmit(s, line);
+                    SinkEmit(s, line, code);
                     self.emitted += 1;
                 }
                 i += 1;
@@ -238,7 +237,7 @@ pub class EngineLog {
                     let s = self.sinks.Get(si as int32);
                     if (s.enabled) {
                         ScratchAdd(self, r.sink_id);
-                        SinkEmit(s, line);
+                        SinkEmit(s, line, code);
                         self.emitted += 1;
                     }
                 }
@@ -248,13 +247,23 @@ pub class EngineLog {
         if (self.scratch_len == 0) { self.unrouted += 1; }
     }
 
+    fn SetEnabled(level: string, on: bool) -> bool {
+        if (level == "debug") { self.debug = on; }
+        else if (level == "info") { self.info = on; }
+        else if (level == "warn") { self.warn = on; }
+        else if (level == "error") { self.error = on; }
+        else { self.SetError(LogErrLevel, "engine log: unknown level"); return false; }
+        self.SetError(LogOk, "");
+        return true;
+    }
+
     fn LogWrite(level: string, module: string, message: string) -> bool {
         let code = LevelCode(level);
         if (code < 0) {
             SetError(self, LogErrLevel, "engine log: unknown level");
             return false;
         }
-        if (code >= 5 || code < self.min_level) {
+        if (!LogEnabled(self, level)) {
             self.gated += 1;
             return false;
         }
@@ -294,29 +303,24 @@ pub class EngineLog {
 fn SetError(l: EngineLog, code: int64, msg: string) { l.SetError(code, msg); }
 
 fn LevelCode(level: string) -> int64 {
-    if (level == "trace") { return 0; }
     if (level == "debug") { return 1; }
     if (level == "info") { return 2; }
     if (level == "warn") { return 3; }
     if (level == "error") { return 4; }
-    if (level == "off") { return 5; }
     return -1;
 }
 
 pub fn LogLevelCode(level: string) -> int64 { return LevelCode(level); }
 
 pub fn LogLevelName(code: int64) -> string {
-    if (code == 0) { return "trace"; }
     if (code == 1) { return "debug"; }
     if (code == 2) { return "info"; }
     if (code == 3) { return "warn"; }
     if (code == 4) { return "error"; }
-    if (code == 5) { return "off"; }
     return "invalid";
 }
 
 fn LevelUpper(code: int64) -> string {
-    if (code == 0) { return "TRACE"; }
     if (code == 1) { return "DEBUG"; }
     if (code == 2) { return "INFO"; }
     if (code == 3) { return "WARN"; }
@@ -408,13 +412,17 @@ fn FormatJson(ts: string, code: int64, module: string, message: string, seq: int
 
 pub fn LogCreate(min_level: string, fmt: string, clock_ms: int64, ring_capacity: int64) -> EngineLog {
     var lv = LevelCode(min_level);
-    if (lv < 0 || lv > 5) { lv = 2; }
+    if (lv < 0) { lv = 2; }
+    // Legacy thresholds remain accepted only at construction.
+    if (min_level == "trace") { lv = 1; }
+    if (min_level == "off") { lv = 5; }
     var f = fmt;
     if (f != "json") { f = "text"; }
     var cap = ring_capacity;
     if (cap < 0) { cap = 0; }
     return new EngineLog {
         min_level: lv,
+        debug: lv <= 1, info: lv <= 2, warn: lv <= 3, error: lv <= 4,
         fmt: f,
         clock_ms: clock_ms,
         seq: 0,
@@ -462,7 +470,7 @@ pub fn LogRoute(l: EngineLog, id: int64, level: string, module: string, substrin
 
 fn RingPush(s: LogSink, line: string) { s.RingPush(line); }
 
-fn SinkEmit(s: LogSink, line: string) { s.SinkEmit(line); }
+fn SinkEmit(s: LogSink, line: string, code: int64) { s.SinkEmit(line, code); }
 
 fn ScratchHas(l: EngineLog, id: int64) -> bool {
     var i: int64 = 0;
@@ -484,6 +492,16 @@ fn RouteMatches(r: LogRoute, code: int64, module: string, message: string) -> bo
 }
 
 fn Dispatch(l: EngineLog, code: int64, module: string, message: string, line: string) { l.Dispatch(code, module, message, line); }
+
+pub fn LogSetEnabled(l: EngineLog, level: string, on: bool) -> bool { return l.SetEnabled(level, on); }
+
+pub fn LogEnabled(l: EngineLog, level: string) -> bool {
+    if (level == "debug") { return l.debug; }
+    if (level == "info") { return l.info; }
+    if (level == "warn") { return l.warn; }
+    if (level == "error") { return l.error; }
+    return false;
+}
 
 pub fn LogWrite(l: EngineLog, level: string, module: string, message: string) -> bool { return l.LogWrite(level, module, message); }
 
@@ -551,7 +569,8 @@ pub fn LogStats(l: EngineLog) -> string {
         + " fmt=" + l.fmt
         + " gated=" + ToString(l.gated)
         + " last=" + ToString(l.last_code)
-        + " level=" + LogLevelName(l.min_level)
+        + " debug=" + ToString(l.debug) + " info=" + ToString(l.info)
+        + " warn=" + ToString(l.warn) + " error=" + ToString(l.error)
         + " routes=" + ToString(l.routes.Len() as int64)
         + " seq=" + ToString(l.seq)
         + " sinks=" + ToString(l.sinks.Len() as int64)
@@ -568,62 +587,39 @@ pub fn LogFlushes(l: EngineLog) -> int64 { return l.flushes; }
 pub fn LogLastCode(l: EngineLog) -> int64 { return l.last_code; }
 pub fn LogLastError(l: EngineLog) -> string { return l.last_error; }
 
-fn DefaultSink(platform: string) -> string {
-    if (platform == "windows") { return "console:stderr"; }
-    if (platform == "linux") { return "console:stdout"; }
+pub fn LogDefaultSink(platform: string) -> string {
+    if (platform == "windows") { return "console:debugger"; }
+    if (platform == "linux" || platform == "macos") { return "console:stdout"; }
     if (platform == "android") { return "console:logcat"; }
     if (platform == "ios") { return "console:nslog"; }
     if (platform == "web") { return "console:browser"; }
+    if (platform == "wechat" || platform == "douyin" || platform == "taptap") { return "console:minigame"; }
     return "memory:ring";
 }
 
-// Text convention + capability flag. Real native sinks are NOT implemented:
-// windows/linux/web are [planned], android/ios [blocked] (no platform bridge).
-// capability 0 = deterministic in-memory buffers only, no OS output.
-pub fn LogCapability(platform: string) -> string {
-    var real = "[planned]";
-    var known: int64 = 0;
-    if (platform == "windows" || platform == "linux" || platform == "web") { known = 1; }
-    if (platform == "android" || platform == "ios") {
-        known = 1;
-        real = "[blocked]";
-    }
-    return "platform=" + platform
-        + " sink=" + DefaultSink(platform)
-        + " real=" + real
-        + " capability=0"
-        + " known=" + ToString(known);
-}
-
 pub fn LogCapabilityFlag(platform: string) -> bool {
-    if (platform == "windows" || platform == "linux" || platform == "android"
-        || platform == "ios" || platform == "web") { return true; }
-    return false;
+    return LogDefaultSink(platform) != "memory:ring";
 }
 
-// "Native real sink enabled" flag: 0 everywhere until platform bridges land.
-pub fn LogNativeOutputEnabled(platform: string) -> bool { return false; }
+// The host binds its real output at runtime. A target name alone cannot
+// establish that the corresponding OS service is available.
+pub fn LogNativeOutputEnabled(platform: string) -> bool {
+    return LogCapabilityFlag(platform) && Logger.HostAttached();
+}
 
-pub fn LogDefaultSink(platform: string) -> string { return DefaultSink(platform); }
+pub fn LogCapability(platform: string) -> string {
+    return "platform=" + platform + " sink=" + LogDefaultSink(platform)
+        + " bridge=" + ToString(LogCapabilityFlag(platform))
+        + " attached=" + ToString(LogNativeOutputEnabled(platform));
+}
 
-// Create a logger with the platform's conventional default sink pre-added.
-// The sink is still the in-memory abstraction; no OS API is called.
 pub fn LogCreateForPlatform(platform: string, min_level: string, fmt: string,
                             clock_ms: int64, capacity: int64) -> EngineLog {
     let l = LogCreate(min_level, fmt, clock_ms, capacity);
+    var cap = capacity;
+    if (cap <= 0) { cap = 256; }
     var kind = "memory";
-    var target = "ring";
-    if (platform == "windows") {
-        kind = "console"; target = "stderr";
-    } else if (platform == "linux") {
-        kind = "console"; target = "stdout";
-    } else if (platform == "android") {
-        kind = "console"; target = "logcat";
-    } else if (platform == "ios") {
-        kind = "console"; target = "nslog";
-    } else if (platform == "web") {
-        kind = "console"; target = "browser";
-    }
-    LogAddSink(l, 1, kind, target, capacity);
+    if (LogCapabilityFlag(platform)) { kind = "platform"; }
+    LogAddSink(l, 1, kind, LogDefaultSink(platform), cap);
     return l;
 }

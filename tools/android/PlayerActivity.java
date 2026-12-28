@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.view.Surface;
 import android.view.SurfaceView;
 import android.os.Bundle;
-import android.util.Log;
 import android.hardware.input.InputManager;
 import android.view.InputDevice;
 import android.view.KeyEvent;
@@ -25,6 +24,7 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
     private String renderer;
     final String rendererName() { return renderer; }
     private PlayerGame game;
+    private PlayerHud hud;
     private PlayerPresentation presentation;
     private PlayerCodeFeed signedCode;
     private android.widget.TextView subtitle;
@@ -67,8 +67,7 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
         signedCode = PlayerCodeFeed.load(this);
         behavior = new PlayerBehavior(game::behaviorStep);
         PlayerLog.start(this);
-        if (getIntent().getBooleanExtra("beProbe", false)) {
-            IdentityProbe.report(this);
+        if (PlayerConfig.deviceProbe(this)) {
             probe = ByteBuffer.allocateDirect(256 * 256 * 4);
         }
         baseBank = bank = PlayerUpdate.bundledAudio(this);
@@ -86,7 +85,7 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
         pipeline = new FramePipeline(FramePipeline.select(cores, memory.totalMem, lowPower));
         nextFrame = new SceneFrame();
         otherFrame = pipeline.mode == FramePipeline.Mode.SOLO ? nextFrame : new SceneFrame();
-        Log.i(TAG, "Android frames=" + pipeline.mode + " cores=" + cores + " memory=" + memory.totalMem +
+        GameLogger.i(TAG, "Android frames=" + pipeline.mode + " cores=" + cores + " memory=" + memory.totalMem +
                 " powerSave=" + lowPower + " RHI=BE-RHI Vulkan");
         view = new SurfaceView(this);
         view.getHolder().setFormat(android.graphics.PixelFormat.RGBA_8888);
@@ -97,6 +96,7 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
             android.widget.FrameLayout layout = new android.widget.FrameLayout(this);
             layout.addView(view);
             layout.addView(controls);
+            if(!PlayerConfig.SPRITES){hud=new PlayerHud(this);layout.addView(hud);}
             if (presentation != null) {
                 subtitle = new android.widget.TextView(this);
                 subtitle.setTextColor(android.graphics.Color.WHITE);
@@ -113,6 +113,7 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
                 controls.addOnLayoutChangeListener((child,l,t,r,b,oldL,oldT,oldR,oldB) ->
                         subtitle.setTranslationY(controls.subtitleTopInset()));
             }
+            PlayerConfig.attachConsole(layout);
             setContentView(layout);
         } else {
             view.setOnClickListener(v -> action(1, true));
@@ -267,7 +268,7 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
 
     private void traceState(String source, long number) {
         if ((PlayerConfig.DEVELOPMENT || probe != null) && behavior.active()) {
-            Log.i(TAG, "Behavior " + source + " id=" + behavior.id() + " age=" + behavior.age() +
+            GameLogger.i(TAG, "Behavior " + source + " id=" + behavior.id() + " age=" + behavior.age() +
                     " phase=" + behavior.phase() + " rgb=" + behavior.rgb() + " lift=" + behavior.lift() +
                     " paused=" + paused + " frame=" + number);
         }
@@ -287,7 +288,7 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
             } else if (tap) {
                 pipeline.invalidate();
                 paused = !paused;
-                if (PlayerConfig.DEVELOPMENT) Log.i(TAG, "Tap paused=" + paused);
+                if (PlayerConfig.DEVELOPMENT) GameLogger.i(TAG, "Tap paused=" + paused);
             }
             player.play(bank, cue);
         });
@@ -379,7 +380,7 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
                 } catch (Exception e) {
                     throw new IllegalStateException("Required base.bemesh unavailable or invalid", e);
                 }
-                Log.i(TAG, "BE2 bundled sha256=" + PlayerConfig.SCENE_HASH + " bytes=" + PlayerConfig.SCENE_BYTES);
+                GameLogger.i(TAG, "BE2 bundled sha256=" + PlayerConfig.SCENE_HASH + " bytes=" + PlayerConfig.SCENE_BYTES);
             } else {
                 throw new IllegalStateException("Missing packaged scene");
             }
@@ -388,7 +389,7 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
         }
         if (base != null) {
             uploadTexture(base);
-            if (liveMesh == null) Log.i(TAG, "BE3 bundled size=" + base.width + "x" + base.height + " layers=" + base.layers);
+            if (liveMesh == null) GameLogger.i(TAG, "BE3 bundled size=" + base.width + "x" + base.height + " layers=" + base.layers);
         } else {
             bindTexture(Vulkan.texture(device,1,1,1,new byte[] {-1,-1,-1,-1},0));
         }
@@ -398,10 +399,10 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
                 if (presentation != null) presentation.openRuntime();
                 if (probe != null || PlayerConfig.DEVELOPMENT) {
                     PlayerBehavior.verify(game::behaviorStep);
-                    Log.i(TAG, "Wang AOT behavior vectors passed");
+                    GameLogger.i(TAG, "Wang AOT behavior vectors passed");
                 }
             });
-            if (referenceGame) Log.i(TAG, PlayerConfig.SPRITES ? "Wang AOT sprite movement and reset passed" :
+            if (referenceGame) GameLogger.i(TAG, PlayerConfig.SPRITES ? "Wang AOT sprite movement and reset passed" :
                     "Wang AOT 24 right, pickup and reset passed");
         }
         bindGeometry(!PlayerConfig.SPRITES ? prepareGeometry(mesh) : 0, mesh, true);
@@ -410,7 +411,7 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
                     new ParticleProbe(probe != null && getIntent().getBooleanExtra("beLiveParticles", false)) :
                     new ParticleBatch();
         PlayerLog.info(PlayerLog.Event.VULKAN_READY,vertexCount / 3);
-        Log.i(TAG, "Vulkan 1.0 renderer=" + renderer +
+        GameLogger.i(TAG, "Vulkan 1.0 renderer=" + renderer +
                 (!PlayerConfig.SPRITES ? " triangles=" + vertexCount / 3 : " pipeline=sprites") + " probe=" + (probe != null));
         frame = cpuTotal = last = 0;
     }
@@ -538,7 +539,7 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
             if (buffer != 0) Vulkan.release(device,buffer);
             owner.reject(next);
             failedUpload = next;
-            Log.w(TAG, "BE4 preparation failed; keeping v" + activeVersion, error);
+            GameLogger.w(TAG, "BE4 preparation failed; keeping v" + activeVersion, error);
             PlayerLog.warn(PlayerLog.Event.GPU_REJECTED,4);
             return;
         }
@@ -556,14 +557,14 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
         cachedQuality = next.catalog.quality();
         applyQuality(cachedQuality);
         if (cachedQuality != null) {
-            Log.i(TAG, "BE4 quality v" + activeVersion + " tier=" + activeQualityTier +
+            GameLogger.i(TAG, "BE4 quality v" + activeVersion + " tier=" + activeQualityTier +
                     " mask=" + cachedQuality[1] + " scale=" + cachedQuality[2] + " gi=" + cachedQuality[8]);
         }
         if (game != null && PlayerConfig.DEVELOPMENT) {
-            Log.i(TAG, "Wang tuning v" + activeVersion + " speed=" + activeSpeed + " " + game.state());
+            GameLogger.i(TAG, "Wang tuning v" + activeVersion + " speed=" + activeSpeed + " " + game.state());
         }
         if (committed) PlayerUpdate.pruneCommittedChunks(owner);
-        Log.i(TAG, "BE4 active v" + activeVersion + " triangles=" + vertexCount / 3 + " tint=" + bundleColor +
+        GameLogger.i(TAG, "BE4 active v" + activeVersion + " triangles=" + vertexCount / 3 + " tint=" + bundleColor +
                 " texture=" + next.texture.width + "x" + next.texture.height + " frame=" + frame +
                 " audio=" + (bank == null ? "none" : bank.version) +
                 (next.catalog.group.isEmpty() ? "" : " group=" + next.catalog.group) + " layers=" + next.texture.layers + " speed=" + activeSpeed);
@@ -576,12 +577,12 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
             uploadTexture(next);
             textureVersion = next.version;
             PlayerLog.info(PlayerLog.Event.TEXTURE_ACTIVE,textureVersion);
-            Log.i(TAG, "BE3 active version=" + textureVersion + " size=" + next.width + "x" + next.height +
+            GameLogger.i(TAG, "BE3 active version=" + textureVersion + " size=" + next.width + "x" + next.height +
                     " frame=" + frame + " scene=" + activeVersion + " tint=" + PlayerUpdate.color + " layers=" + next.layers);
         } catch (IllegalStateException e) {
             rejectedTextureVersion = next.version;
             PlayerLog.warn(PlayerLog.Event.GPU_REJECTED,3);
-            Log.w(TAG, "BE3 upload failed; keeping GPU texture v" + textureVersion, e);
+            GameLogger.w(TAG, "BE3 upload failed; keeping GPU texture v" + textureVersion, e);
         }
     }
 
@@ -592,11 +593,11 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
             bindGeometry(!PlayerConfig.SPRITES ? prepareGeometry(next.data) : 0, next.data, next.restored);
             activeVersion = next.version;
             PlayerLog.info(PlayerLog.Event.MESH_ACTIVE,activeVersion);
-            Log.i(TAG, "BE2 active version=" + activeVersion + " triangles=" + vertexCount / 3 + " frame=" + frame);
+            GameLogger.i(TAG, "BE2 active version=" + activeVersion + " triangles=" + vertexCount / 3 + " frame=" + frame);
         } catch (IllegalStateException e) {
             rejectedVersion = next.version;
             PlayerLog.warn(PlayerLog.Event.GPU_REJECTED,2);
-            Log.w(TAG, "BE2 upload failed; keeping GPU scene v" + activeVersion, e);
+            GameLogger.w(TAG, "BE2 upload failed; keeping GPU scene v" + activeVersion, e);
         }
     }
 
@@ -624,6 +625,7 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
         int indirect, w, h, phase, tint, behaviorTint, lift, spriteCount, space, entries, particleCount;
         float angle, ratio, offset, fit;
         String debugState;
+        byte[] hudFrame;
 
         void configure(long delta, long duration, boolean initial) {
             w = width;
@@ -645,14 +647,14 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
             else game.advance(gameElapsed);
             if (PlayerConfig.DEVELOPMENT && PlayerConfig.SPRITES && game.ticks > 0 && game.buttons == 0 &&
                     game.poses[2] == 0 && (activeVersion != lastRateVersion || number % 60 == 0)) {
-                Log.i(TAG, "Wang rate v" + activeVersion + " speed=" + activeSpeed + " before=" + before +
+                GameLogger.i(TAG, "Wang rate v" + activeVersion + " speed=" + activeSpeed + " before=" + before +
                         " steps=" + game.ticks + " after=" + (int)game.poses[0] + " frame=" + number);
                 lastRateVersion = activeVersion;
             }
             int status = !PlayerConfig.SPRITES ? -1 : (int)game.poses[2];
             if ((probe != null || PlayerConfig.DEVELOPMENT) &&
                     (game.buttons != game.lastButtons || activeVersion != lastVersion || number == 0 || status != lastStatus)) {
-                Log.i(TAG,"Wang game v" + activeVersion + " " + game.state() + " frame=" + number);
+                GameLogger.i(TAG,"Wang game v" + activeVersion + " " + game.state() + " frame=" + number);
             }
             lastVersion = activeVersion;
             lastStatus = status;
@@ -673,6 +675,7 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
             }
             if (game != null) {
                 System.arraycopy(game.poses, 0, poses, 0, poses.length);
+                if(hud!=null) hudFrame=game.hud(hud.packet(w,h),hud.date);
                 if (instances != null) {
                     instances.clear();
                     spriteCount = game.sprites(w,h,instances);
@@ -754,7 +757,7 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
             if (next != null && next != bank) {
                 bank = next;
                 PlayerLog.info(PlayerLog.Event.AUDIO_ACTIVE,bank.version);
-                Log.i(TAG, "BE5 active version=" + bank.version + " cues=" + bank.ids.length + " frame=" + frame);
+                GameLogger.i(TAG, "BE5 active version=" + bank.version + " cues=" + bank.ids.length + " frame=" + frame);
             }
         }
         if (activeVersion != generation) pipeline.invalidate();
@@ -768,9 +771,10 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
                 ready.tint,ready.offset,ready.fit,ready.indirect,ready.instances,ready.spriteCount,
                 ready.cinematicCamera ? ready.cinematic : null)) return;
         if (game != null) controls.update(ready.poses);
+        if(hud!=null) hud.publish(ready.hudFrame);
         if (PlayerConfig.SPRITES && (probe != null || PlayerConfig.DEVELOPMENT) &&
                 (frame == 0 || frame == 24 || frame == 119)) {
-            Log.i(TAG, "Wang GPU sprite instances=" + ready.spriteCount + " draws=1 size=" + width + "x" + height +
+            GameLogger.i(TAG, "Wang GPU sprite instances=" + ready.spriteCount + " draws=1 size=" + width + "x" + height +
                     " frame=" + frame + " " + ready.debugState);
         }
         if (PlayerConfig.PARTICLES) {
@@ -791,13 +795,13 @@ public final class PlayerActivity extends Activity implements Vulkan.Renderer, I
             int center = game == null ? width * 2 / 5 : width / 2;
             Vulkan.read(device,center - size / 2,height / 2 - size / 2,size,size,probe);
             probe.limit(size * size * 4);
-            Log.i(TAG, "Wang AOT tick=" + frame + " frame=" + Integer.toHexString(probe.hashCode()));
+            GameLogger.i(TAG, "Wang AOT tick=" + frame + " frame=" + Integer.toHexString(probe.hashCode()));
         }
         Vulkan.end(device);
         workerCpu = ready.cpuNanos;
         cpuTotal += android.os.Debug.threadCpuTimeNanos() - cpu + workerCpu;
         if (++frame == 120 || frame % 1800 == 0) {
-            Log.i(TAG, "frames=" + frame + " avgCpuUs=" + cpuTotal / frame / 1000 +
+            GameLogger.i(TAG, "frames=" + frame + " avgCpuUs=" + cpuTotal / frame / 1000 +
                     " avgFrameUs=" + (now - started) / (frame - 1) / 1000 + " intervalMs=" +
                     (now - started) / 1_000_000 + " size=" + width + "x" + height);
         }

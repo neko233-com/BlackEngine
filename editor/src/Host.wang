@@ -10,6 +10,14 @@ pub fn Args()->List<string>{
     return os.args();
 }
 pub fn IsWindows()->bool{return os.platform()=="windows";}
+// Resolve the engine-owned executable, never an executable from the project or PATH.
+pub fn NativeTool(engine:string,root:string)->string{
+    var file=engine+"/be";
+    if(IsWindows()){file+=".exe";}
+    if(root!="" && file.Replace("\\","/").ToLower().StartsWith(root.Replace("\\","/").ToLower()+"/")){return "";}
+    if(!Safe(file) || (!IsWindows() && !PhysicalPath(file,"file"))){return "";}
+    return file;
+}
 fn PosixLib()->string{if(os.platform()=="macos"){return "libSystem.B.dylib";}return "libc.so.6";}
 fn PosixExists(path:string)->bool{
     if(path==""){return false;}
@@ -484,7 +492,7 @@ pub fn PlainDirectory(path:string)->bool{
 // Installed entry only, after the profile and every project ancestor have
 // been validated. Keep an explicit Wang root (even a relative one) intact.
 pub fn EnterStarterProject(root:string)->bool{
-    if(!Safe(root) || !PlainDirectory(root)){return false;}
+    if((root!="/" && !Safe(root)) || !PlainDirectory(root)){return false;}
     if(Getenv("WANG_SANDBOX")!=""){return true;}
     if(IsWindows()){
         let path=gui.to_utf16(root);
@@ -560,33 +568,30 @@ fn RemoveStageEntry(path:string,dir:bool){
     Ptr.CallI32(Ptr.Resolve(PosixLib(),"rmdir"),c);
     Ptr.Free(c);
 }
-// Only the installed starter can populate this fixed destination. Source
-// paths come from the Editor's reviewed allowlist, never a project script.
-pub fn SeedDemo(seed:string,profile:string,files:List<string>,marker:string)->bool{
+// Exclusive private writes and one atomic publish. Never replace a user project.
+pub fn CreateStarter(profile:string,files:List<string>,contents:List<string>,marker:string)->bool{
     let base=profile+"/BlackEngine";
     let parent=base+"/Projects";
-    let dest=parent+"/Demo3D";
-    if(!Safe(profile) || !Safe(seed) || !PlainDirectory(profile) || !PlainDirectory(seed)){return false;}
+    let dest=parent+"/Untitled";
+    if(!Safe(profile) || !PlainDirectory(profile) || files.Len()!=contents.Len()){return false;}
     if(!PlainDirectory(base) && (!NewPrivateDirectory(base) || !PlainDirectory(base))){return false;}
     if(!PlainDirectory(parent) && (!NewPrivateDirectory(parent) || !PlainDirectory(parent))){return false;}
     let nonce=NewRoom();
     if(nonce.Len()!=32 || !Absent(dest)){return false;}
-    let stage=parent+"/.Demo3D-"+nonce;
+    let stage=parent+"/.Untitled-"+nonce;
     if(!NewPrivateDirectory(stage)){return false;}
-    let dirs=["assets","assets/models","src"];
+    let dirs=["assets","src"];
     var count:int32=0;
     while(count<dirs.Len() && NewPrivateDirectory(stage+"/"+dirs.Get(count))){count+=1;}
     var ok=count==dirs.Len();
     var done:int32=0;
-    var budget:int64=67108864;
     while(ok && done<files.Len()){
         let leaf=files.Get(done);
         if(leaf=="" || leaf.StartsWith("/") || leaf.Contains("..") || leaf.Contains("\\") || leaf.Contains(":")){ok=false;break;}
-        let blob=BoundedSnapshot(seed+"/"+leaf,Math.Imin(16777216,budget),true,1);
-        if(Ptr.IsNull(blob.data)){ok=false;break;}
-        budget-=blob.size;
-        ok=ExclusiveBlob(stage+"/"+leaf,blob.data,blob.size);
-        Ptr.Free(blob.data);
+        let text=contents.Get(done);
+        let data=Ptr.ToCstr(text);
+        ok=ExclusiveBlob(stage+"/"+leaf,data,text.AsBytes().Len());
+        Ptr.Free(data);
         done+=1;
     }
     let mark=stage+"/.blackengine-starter";
@@ -612,9 +617,9 @@ pub fn Engine(arg:string)->string {
     while(i>2){
         if(file.Substr(i,1)=="\\"){
             let parent=file.Substr(0,i);
-            if(Exists(parent+"\\tools\\templates.ps1")){return parent;}
+            if(Exists(parent+"\\be.exe")){return parent;}
             let dir=parent+"\\BlackEngine";
-            if(Exists(dir+"\\tools\\templates.ps1")){return dir;}
+            if(Exists(dir+"\\be.exe")){return dir;}
         }
         i-=1;
     }
@@ -686,13 +691,10 @@ class RefactorJob {
 fn RefactorWorker(program:string,engine:string,request:string,reply:Channel<string>){
     let data=Json.Parse(request);
     let args:List<string> =List.New();
-    args.Push("-NoProfile");args.Push("-NonInteractive");args.Push("-File");
-    args.Push(engine+"/tools/asset-guid.ps1");
-    args.Push("-Action");args.Push(Json.AsString(Json.Get(data,"action")));
-    args.Push("-Project");args.Push(Json.AsString(Json.Get(data,"project")));
-    args.Push("-Source");args.Push(Json.AsString(Json.Get(data,"source")));
-    // Keep a leading '-' in a filename from becoming a named script parameter.
-    args.Push("-Target:"+Json.AsString(Json.Get(data,"target")));
+    args.Push("asset");args.Push(Json.AsString(Json.Get(data,"action")));
+    args.Push(Json.AsString(Json.Get(data,"project")));
+    args.Push(Json.AsString(Json.Get(data,"source")));
+    args.Push(Json.AsString(Json.Get(data,"target")));
     let output=Sys.Exec(program,args,engine);
     let code=Json.AsI64(Json.Get(output,"code"));
     var lines=Json.AsString(Json.Get(output,"stdout"));
@@ -831,18 +833,15 @@ pub fn SyncReady(t:TaskHandle)->bool{
 fn Quoted(s:string)->string{return "\""+s+"\"";}
 pub fn Service(t:TaskHandle,engine:string,root:string,feed:bool)->bool{
     if(Running(t) || !Safe(engine) || !Safe(root)){return false;}
-    if(!feed){return ScriptTask(t,engine,engine+"\\tools\\serve-sync.ps1"," -Port 17841");}
+    if(!feed){return NativeTask(t,engine,root," sync-server 17841",true);}
     let dir=root+"\\build\\feed";
     if(!Safe(dir)){return false;}
-    return ScriptTask(t,engine,engine+"\\tools\\serve-feed.ps1"," -Directory "+Quoted(dir)+" -Port 17840");
+    return NativeTask(t,engine,root," serve --root "+Quoted(dir)+" --mode feed --port 17840",true);
 }
 pub fn LocalCdn(t:TaskHandle,engine:string,root:string,port:int64,mode:string)->bool{
     if(Running(t) || root=="" || !Safe(engine) || port<1024 || port>65535){return false;}
     if(mode!="auto" && mode!="cdn" && mode!="feed" && mode!="static"){return false;}
-    let script=engine+"\\tools\\hot-server.ps1";
-    if(!Safe(script)){return false;}
-    let pid=Ptr.CallI32(Kernel("GetCurrentProcessId"));
-    return ScriptTask(t,engine,script," -Project "+Quoted(root)+" -Port "+ToString(port)+" -Mode "+mode+" -OwnerPid "+ToString(pid));
+    return NativeTask(t,engine,root," serve --project "+Quoted(root)+" --port "+ToString(port)+" --mode "+mode,true);
 }
 fn RefactorTarget(action:string,source:string,target:string)->string{
     if(action!="rename" && action!="move"){return "";}
@@ -864,7 +863,7 @@ pub fn AssetRefactorPaths(action:string,source:string,target:string)->string{
 }
 
 // Safe() checks existence on POSIX. Refactors also reject symlink components
-// and require the launcher-supplied absolute physical pwsh, never PATH or cwd.
+// and resolve only the engine-owned native command.
 pub fn PhysicalPath(path:string,kind:string)->bool{
     if(!Safe(path) || path.EndsWith("/") || path.Contains("//") || path.Contains("/./")){return false;}
     let bytes=path.AsBytes();
@@ -886,11 +885,8 @@ pub fn PhysicalPath(path:string,kind:string)->bool{
 fn StartRefactor(t:TaskHandle,engine:string,root:string,action:string,source:string,target:string)->bool{
     let argument=RefactorTarget(action,source,target);
     if(argument=="" || (os.platform()!="macos" && os.platform()!="linux")){return false;}
-    let program=Getenv("BLACKENGINE_PWSH");
-    if(!program.EndsWith("/pwsh") || program.ToLower().StartsWith(root.ToLower()+"/") ||
-       !PhysicalPath(program,"file") || !PhysicalPath(root,"dir") ||
-       !PhysicalPath(engine+"/tools/asset-guid.ps1","file") ||
-       !PhysicalPath(engine+"/tools/player-boundary.ps1","file")){return false;}
+    let program=NativeTool(engine,root);
+    if(program=="" || !PhysicalPath(root,"dir")){return false;}
     let data=Json.Object();
     Json.Put(data,"action",Json.FromString(action));
     Json.Put(data,"project",Json.FromString(root));
@@ -902,11 +898,9 @@ fn StartRefactor(t:TaskHandle,engine:string,root:string,action:string,source:str
 pub fn AssetRefactor(t:TaskHandle,engine:string,root:string,action:string,source:string,target:string)->bool{
     if(Running(t) || !Safe(engine) || !Safe(root)){return false;}
     if(!IsWindows()){return StartRefactor(t,engine,root,action,source,target);}
-    let paths=AssetRefactorPaths(action,source,target);
-    if(paths==""){return false;}
-    let script=engine+"\\tools\\asset-guid.ps1";
-    if(!Safe(script)){return false;}
-    return ScriptTask(t,engine,script," -Action "+action+" -Project "+Quoted(root)+paths);
+    let argument=RefactorTarget(action,source,target);
+    if(argument==""){return false;}
+    return NativeTask(t,engine,root," asset "+action+" "+Quoted(root)+" "+Quoted(source)+" "+Quoted(argument),false);
 }
 pub fn Extension(t:TaskHandle,engine:string,root:string,id:string)->bool{
     if(Running(t) || !Safe(engine) || !Safe(root) || id.Len()<1 || id.Len()>32){return false;}
@@ -915,21 +909,20 @@ pub fn Extension(t:TaskHandle,engine:string,root:string,id:string)->bool{
         if("abcdefghijklmnopqrstuvwxyz0123456789_".IndexOf(id.Substr(i,1))<0 || (i==0 && "abcdefghijklmnopqrstuvwxyz".IndexOf(id.Substr(i,1))<0)){return false;}
         i+=1;
     }
-    return ScriptTask(t,engine,engine+"\\tools\\editor-tool.ps1"," -Project "+Quoted(root)+" -Command "+id);
+    let row=Json.Object();
+    Json.Put(row,"action",Json.FromString("command"));Json.Put(row,"path",Json.FromString(id));
+    Json.Put(row,"project",Json.FromString(root));Json.Put(row,"payload",Json.FromString(""));
+    return NativeTask(t,engine,root," extension "+Quoted(root)+" "+Crypto.Base64Encode(Json.Stringify(row)),false);
 }
-pub fn SupportsGraphics(engine:string)->bool{
-    return Safe(engine+"\\tools\\windows\\preview-backend.ps1");
-}
+pub fn SupportsGraphics(engine:string)->bool{return NativeTool(engine,"")!="";}
 pub fn SupportsMobile(engine:string,action:string)->bool{
-    if(!Safe(engine+"/tools/export-mobile.ps1") || !Safe(engine+"/tools/export-staging.ps1") || !Safe(engine+"/tools/read-post-settings.ps1") || !Safe(engine+"/tools/windows/post-shader.ps1")){return false;}
-    if(action=="ios"){return Safe(engine+"/tools/pack-ios.ps1");}
-    return (action=="apk" || action=="aab") && Safe(engine+"/tools/pack-apk.wang.ps1");
+    return NativeTool(engine,"")!="" && (action=="ios" || action=="apk" || action=="aab");
 }
 pub fn SupportsBrowser(engine:string)->bool{
-    return Safe(engine+"/tools/export-web.ps1") && Safe(engine+"/tools/pack-web.ps1") && Safe(engine+"/minigame/runtime/post.js");
+    return NativeTool(engine,"")!="" && Safe(engine+"/web/player.mjs");
 }
 pub fn SupportsMiniWebgpu(engine:string)->bool{
-    return Safe(engine+"/minigame/runtime/webgpu.js") && Safe(engine+"/tools/mini-game.ps1");
+    return NativeTool(engine,"")!="" && Safe(engine+"/minigame/runtime/webgpu.js");
 }
 // The module builder owns schema validation. Only offer overrides for an
 // existing project-local file within its size budget, never a linked file.
@@ -959,93 +952,28 @@ pub fn LaunchBuildProfile(t:TaskHandle,engine_dir:string,project:string,name:str
     }
     let entry=GameplayPath(project,Manifest(project));
     if(entry=="" || entry=="invalid"){return false;}
-    return ScriptTask(t,engine_dir,engine_dir+"\\tools\\build-profile.ps1",
-        " -Action Build -Project "+Quoted(project)+" -Name "+name);
+    return NativeTask(t,engine_dir,project," profile build "+Quoted(project)+" "+name,false);
 }
-pub fn LaunchWithStrip(t:TaskHandle,engine_dir:string,project:string,action:string,graphics:string,level:string)->bool {
-    if(Running(t) || !Safe(engine_dir) || !Safe(project)){return false;}
-    if(graphics!="" && graphics!="d3d12"){return false;}
-    let entry=GameplayPath(project,Manifest(project));
-    if(entry=="invalid"){return false;}
-    let gameplay=entry!="";
+pub fn LaunchWithStrip(t:TaskHandle,engine:string,root:string,action:string,graphics:string,level:string)->bool{
+    if(Running(t) || !Safe(engine) || !Safe(root) || (graphics!="" && graphics!="d3d12")){return false;}
     if(action=="InitModules"){
-        if(!IsWindows() || !gameplay || graphics!="" || level!="default" || ModulePolicyState(project)!="missing"){return false;}
-        return ScriptTask(t,engine_dir,engine_dir+"\\tools\\be.ps1"," modules init "+Quoted(project));
+        if(ModulePolicyState(root)!="missing" || level!="default"){return false;}
+        return NativeTask(t,engine,root," modules init "+Quoted(root),false);
     }
-    let configured=level!="default" && gameplay && HasModulePolicy(project);
-    let option=strip.Argument(action,level,configured);
-    if(!option.ok){return false;}
-    if(action=="apk" || action=="aab" || action=="ios"){
-        if(graphics!="" || !SupportsMobile(engine_dir,action) || !gameplay){return false;}
-        return ScriptTask(t,engine_dir,engine_dir+"\\tools\\export-mobile.ps1"," -Project "+Quoted(project)+" -Format "+action+option.suffix);
+    let configured=level!="default" && HasModulePolicy(root);
+    if(!strip.Argument(action,level,configured).ok){return false;}
+    if(action=="apk" || action=="aab" || action=="ios" || action=="web" || action=="wechat" || action=="douyin"){
+        return NativeTask(t,engine,root," player "+action+" "+Quoted(root),false);
     }
-    if(action=="web"){
-        if(graphics!="" || !SupportsBrowser(engine_dir) || !gameplay){return false;}
-        return ScriptTask(t,engine_dir,engine_dir+"\\tools\\export-web.ps1"," -Project "+Quoted(project)+option.suffix);
-    }
-    if(action=="wechat" || action=="douyin"){
-        if(graphics!="" || !SupportsMiniWebgpu(engine_dir) || !gameplay){return false;}
-        var backend="webgpu";
-        if(action=="wechat"){backend="auto";}
-        return ScriptTask(t,engine_dir,engine_dir+"\\tools\\mini-game.ps1"," -Project "+Quoted(project)+" -Platform "+action+" -GraphicsBackend "+backend);
-    }
-    if(action!="Check" && action!="Test" && action!="Play" && action!="Verify" && action!="Build" && action!="Profiles" && action!="Replay" && action!="Live" && action!="CodeLive"){return false;}
-    var script=engine_dir+"\\tools\\templates.ps1";
-    var args=" -Action "+action+" -Project "+Quoted(project);
-    if(action=="Profiles"){
-        script=engine_dir+"\\tools\\windows\\check-profiles.ps1";
-        args=" -Project "+Quoted(project);
-    }
-    if(action=="Live" || action=="CodeLive"){
-        if(!Safe(project+"/assets/game.graph.json") || CurrentScene(project)==""){return false;}
-        script=engine_dir+"\\tools\\live-graph.ps1";
-        if(gameplay){
-            args=" -Project "+Quoted(project)+" -Launch";
-            if(action=="CodeLive"){args=args+" -WatchCode";}
-        }else{
-            if(action=="CodeLive"){return false;}
-            args=" -Graph "+Quoted(project+"\\assets\\game.graph.json")+" -Launch";
-        }
-    }
-    if(action=="Build" || action=="Play" || action=="Verify" || action=="Profiles" || action=="Live" || action=="CodeLive"){
-        // Require reopening after the project changes between software and GPU.
-        if((graphics!="")!=gameplay){return false;}
-        if(graphics!=""){
-            // Earlier scripts may ignore unknown options instead of failing.
-            if(!SupportsGraphics(engine_dir)){return false;}
-            args=args+" -GraphicsBackend "+graphics;
-        }
-    }
-    if(action=="Build"){args=args+option.suffix;}
-    var expected="";
-    if(action=="Play"){
-        expected=project.Replace("/","\\")+"\\build\\player\\Game.exe";
-        args+=" -ReportPlayer";
-    }
-    if(action=="Live" || action=="CodeLive"){
-        let session=NewRoom();
-        if(session==""){return false;}
-        expected=LivePath(engine_dir,session);
-        args+=" -ReportPlayer -Session "+session;
-    }
-    if(!ScriptTask(t,engine_dir,script,args)){return false;}
-    t.ExpectPlayer(expected);return true;
+    if(action=="Profiles"){return NativeTask(t,engine,root," profile list "+Quoted(root),false);}
+    if(action!="Check" && action!="Test" && action!="Play" && action!="Verify" && action!="Build" && action!="Replay" && action!="Live" && action!="CodeLive"){return false;}
+    return NativeTask(t,engine,root," "+action.ToLower()+" "+Quoted(root),action=="Play" || action=="Live" || action=="CodeLive");
 }
-fn ScriptTask(t:TaskHandle,engine_dir:string,script:string,args:string)->bool{
-    if(!IsWindows() || !Safe(script)){return false;}
-    let shell=gui.to_utf16("pwsh.exe");
-    let path=gui.to_utf16(Getenv("PATH"));
-    let found=Ptr.CallI32(Kernel("SearchPathW"),path,shell,0,2048,t.scratch,0);
-    Ptr.Free(shell);Ptr.Free(path);
-    if(found<=0 || found>=2048){return false;}
-    let app=gui.from_utf16(t.scratch);
-    if(!Spawn(t,app," -NoProfile -NonInteractive -File "+Quoted(script)+args,engine_dir,false)){return false;}
-    // Local services and interactive players live until stopped by their owner.
-    if(!script.EndsWith("\\serve-sync.ps1") && !script.EndsWith("\\serve-feed.ps1") &&
-       !script.EndsWith("\\hot-server.ps1") &&
-       !script.EndsWith("\\live-graph.ps1") && !args.StartsWith(" -Action Play ")){
-        t.LimitScript();
-    }
+fn NativeTask(t:TaskHandle,engine:string,root:string,args:string,persistent:bool)->bool{
+    if(!IsWindows() || Running(t)){return false;}
+    let app=NativeTool(engine,root);
+    if(app=="" || !Spawn(t,app,args,engine,false)){return false;}
+    if(!persistent){t.LimitScript();}
     return true;
 }
 pub fn SyncArgsOk(mode:string,room:string)->bool{
@@ -1103,7 +1031,7 @@ pub fn StartEditorPlay(t:TaskHandle,engine:string,project:string,session:string,
     let entry=GameplayPath(project,Manifest(project));
     if(entry=="" || entry=="invalid"){return false;}
     if(!SupportsGraphics(engine)){return false;}
-    return ScriptTask(t,engine,engine+"\\tools\\live-graph.ps1"," -Project "+Quoted(project)+flags);
+    return NativeTask(t,engine,project," play "+Quoted(project)+" --session "+session,true);
 }
 // Pipe reads can split a record anywhere, including between two PID digits.
 pub fn EditorPlayPid(text:string)->int64{

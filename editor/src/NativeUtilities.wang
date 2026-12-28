@@ -1,0 +1,106 @@
+import os;
+import "NativeTools.wang" as cli;
+import "DownloadStore.wang" as store;
+import "Host.wang" as host;
+import "NativeBuild.wang" as build;
+import "NativeGit.wang" as git;
+import "../../src/editor/DiagramDesign.wang" as diagram;
+@Version("1")
+
+fn Digits(value:string)->bool{
+    if(value==""){return false;}
+    for i in 0..value.Len(){if(!"0123456789".Contains(value.Substr(i as int32,1))){return false;}}
+    return true;
+}
+fn Event(line:string)->bool{
+    if(line.Len()>96){return false;}
+    let fields=line.Split("event=");
+    if(fields.Len()!=2){return false;}
+    let event=fields.Get(1);
+    if(event=="" || event.Contains("|") || !"|open|close|save|build|play|live|stop|reload|duo|toolbar|import|info|warning|error|".Contains("|"+event+"|")){return false;}
+    let prefix=fields.Get(0);
+    if(prefix==""){return true;}
+    if(prefix.Len()<26 || !prefix.EndsWith(" ") || prefix.Substr(19,5)!=" pid=" || !Digits(prefix.Substr(24,prefix.Len()-25))){return false;}
+    let format="0000-00-00 00:00:00";
+    for i in 0..19{
+        let mask=format.Substr(i as int32,1);let ch=prefix.Substr(i as int32,1);
+        if(mask=="0"){if(!Digits(ch)){return false;}}else if(ch!=mask){return false;}
+    }
+    return true;
+}
+pub fn Journal(args:List<string>){
+    var tail:int64=20;var skip:int64=0;var file="editor.log";var i:int32=2;
+    let used:Map<string,bool> = Map.New();
+    while(i<args.Len()){
+        let key=args.Get(i);let value=cli.Arg(args,i+1);i+=2;
+        if(used.Has(key) || value.Len()>5 || !Digits(value)){cli.Fail("Invalid journal option");return;}
+        used.Set(key,true);let n=value.ToI64();
+        if(key=="--tail" && n>0 && n<=200){tail=n;}
+        else if(key=="--skip" && n<=10000){skip=n;}
+        else if(key=="--archive" && n>0 && n<=7){file="editor."+ToString(n)+".log";}
+        else{cli.Fail("Expected --tail 1..200, --skip 0..10000 or --archive 1..7");return;}
+    }
+    var base=store.Path(host.Getenv("LOCALAPPDATA"));
+    if(base=="" && os.platform()=="linux"){
+        base=host.Getenv("XDG_STATE_HOME");if(base==""){base=host.Getenv("HOME")+"/.local/state";}
+    }
+    if(base=="" && os.platform()=="macos"){base=host.Getenv("HOME")+"/Library/Application Support";}
+    let path=base+"/BlackEngine/Editor/logs/"+file;
+    if(base=="" || !store.Safe(path) || (host.Exists(path) && !store.File(path))){cli.Fail("Unsafe journal path");return;}
+    let rows:List<string> = List.New();
+    if(store.File(path)){
+        let snapshot=host.BoundedSnapshot(path,5242976,true,0);
+        if(Ptr.IsNull(snapshot.data) && snapshot.size!=0){cli.Fail("Cannot open journal");return;}
+        let size=Math.Imin(snapshot.size,96*(tail+skip+2));let data=Bytes.New(size as int32);
+        for n in 0..size{data[n as int32]=Ptr.LoadU8(Ptr.Add(snapshot.data,snapshot.size-size+n)) as int32;}
+        if(!Ptr.IsNull(snapshot.data)){Ptr.Free(snapshot.data);}
+        var partial=size<snapshot.size;
+        for row in data.AsString().Replace("\r\n","\n").Split("\n"){
+            if(!partial && Event(row)){rows.Push(row);}
+            partial=false;
+        }
+    }
+    let end=Math.Imax(0,rows.Len()-skip);let start=Math.Imax(0,end-tail);let lines=Json.Array();
+    for n in start..end{Json.Push(lines,Json.FromString(rows.Get(n as int32)));}
+    let report=cli.Result();store.Text(report,"file",file);Json.Put(report,"lines",lines);
+    Json.Put(report,"hasOlder",Json.FromBool(start>0));Io.Println(Json.Stringify(report));
+}
+fn Diagram(args:List<string>){
+    let action=cli.Arg(args,1);let file=build.Absolute(cli.Arg(args,2));
+    if(!store.Safe(file) || !file.EndsWith(".diagram.json")){cli.Fail("Expected a local .diagram.json file");return;}
+    var out=file;var text="";
+    if(action=="new"){text=Json.Stringify(diagram.Starter().Data());}
+    else{
+        if(!store.File(file)){cli.Fail("Missing diagram");return;}
+        let graph=diagram.Decode(store.Read(file));
+        if(graph.error!=""){cli.Fail(graph.error);return;}
+        if(action=="inspect"){
+            let r=cli.Result();store.Text(r,"format","be.diagram/1");
+            Json.Put(r,"nodes",Json.FromI64(graph.nodes.Len()));Json.Put(r,"edges",Json.FromI64(graph.edges.Len()));
+            Json.Put(r,"width",Json.FromI64(graph.width));Json.Put(r,"height",Json.FromI64(graph.height));Io.Println(Json.Stringify(r));return;
+        }
+        out=build.Absolute(cli.Arg(args,3));
+        if(action!="svg" || !out.EndsWith(".svg")){cli.Fail("be diagram new|inspect|svg FILE [OUTPUT.svg]");return;}
+        text=diagram.Svg(graph);
+    }
+    if(!store.Safe(out) || host.Exists(out) || !host.CreateExclusive(out,text)){cli.Fail("Choose a new output file");return;}
+    let reply=cli.Result();store.Text(reply,"file",out);Io.Println(Json.Stringify(reply));
+}
+pub fn Dispatch(engine:string,args:List<string>)->bool{
+    let command=args.Get(0);
+    if(command=="diagram"){Diagram(args);return true;}
+    if(command=="sdk" && (cli.Arg(args,1)=="list" || cli.Arg(args,1)=="status" || cli.Arg(args,1)=="ensure")){
+        git.Sdk(engine,args);return true;
+    }
+    if(command=="studio" || command.EndsWith("-studio")){
+        var id=cli.Arg(args,1);var offset:int32=2;
+        if(command!="studio"){id=command.Replace("-studio","");offset=1;}
+        for name in ["Atlas","Audio","Pixel","Terrain","Vfx"]{
+            if(name.ToLower()==id){
+                cli.Tool(engine,"src/tools/"+name+"StudioTool.wang",cli.Tail(args,offset),os.cwd());return true;
+            }
+        }
+        cli.Fail("Expected studio atlas|audio|pixel|terrain|vfx ACTION");return true;
+    }
+    return false;
+}

@@ -4,17 +4,6 @@
 . "$PSScriptRoot/../tools/bootstrap/apps.ps1"
 
 . "$PSScriptRoot/../templates/render-presets.ps1"
-function Get-BeDesktopSeedFiles {
-    'src/WorldRender.wang'
-    foreach ($module in (Get-BeRenderPreset 3d).modules) { "src/be/$module.wang" }
-    'blackengine.project.json','game.settings.json','player.settings.json','wang.toml',
-    'assets/devices.json','assets/game.graph.json','assets/icon.svg','assets/main.scene','assets/night.scene.json',
-    'assets/player.audio.json','assets/player.texture.json','assets/preview.png','assets/stone.texture.json',
-    'assets/warm.layers.json','assets/models/lunar.glb','assets/models/orbit.glb',
-    'src/Anime3d.wang','src/Bits.wang','src/Demo3d.wang','src/Frame.wang','src/gameplay.wang','src/ImageIo.wang',
-    'src/main.wang','src/Png.wang','src/ShotCheck.wang','src/Wmath.wang','AGENTS.md'
-}
-
 function Copy-BeDesktopFile([string]$From,[string]$To) {
     Assert-BeRuntimePath $From
     Assert-BeRuntimePath $To
@@ -23,16 +12,6 @@ function Copy-BeDesktopFile([string]$From,[string]$To) {
     $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($To))
     [IO.File]::Copy($From,$To,$false)
 }
-
-function Copy-BeDesktopSeed([string]$Root,[string]$Dest,[string]$Work) {
-    $project="$Work/Demo3D"
-    $null=& "$Root/tools/templates.ps1" -Action Create -Project $project -Id demo3d -ScenePreset gameplay
-    foreach ($name in Get-BeDesktopSeedFiles) {
-        $seedFile=if ($name -ceq 'AGENTS.md') {"$Root/templates/PROJECT-DESKTOP-AGENTS.md"} else {"$project/$name"}
-        Copy-BeDesktopFile $seedFile "$Dest/Projects/Demo3D/$name"
-    }
-}
-
 
 function Get-BeAgentSkillsInputs([string]$Root) {
     # Built-in snapshot of the core pack of the BlackEngine-agent-skills module plus the
@@ -49,13 +28,23 @@ function Get-BeAgentSkillsInputs([string]$Root) {
 }
 
 function Get-BeDesktopInputs([string]$Root) {
+    'editor/tools/play/Gizmos.wang.in','editor/tools/play/GizmoContext.wang.in',
+    'editor/tools/play/run.ps1','editor/tools/play/Worker.wang','editor/src/PlayWire.wang',
+    'editor/tools/play/Objects.wang','src/core/GameObject.wang','src/core/Component.wang',
+    'src/core/Debug.wang','src/game/SkillIndicator.wang','src/ui/DateTimePicker.wang',
+    'src/runtime/PlayerHud.wang','tools/stage-hud.ps1',
+    'tools/stage-game.ps1','tools/stage-visuals.ps1','tools/stage-damage-prefab.ps1','tools/stage-framework.ps1',
     'editor/tools/cdn-upload.ps1','editor/tools/cdn-rclone.ps1','editor/tools/cdn-ssh.ps1','editor/tools/cdn-aliyun-cache.ps1',
     'editor/tools/cdn-local.ps1','editor/tools/build-config.ps1','editor/tools/build-helpers.ps1','editor/tools/build-nodes.ps1',
+    'editor/tools/build-desk.ps1','editor/tools/build-workers.ps1','editor/tools/build-releases.ps1','editor/tools/run-web.ps1',
+    'editor/tools/build-snapshot.ps1','editor/tools/build-variants.ps1','src/core/BuildVariant.wang',
+    'editor/examples/build-variants.json',
     'editor/examples/cdn/cdn.json','editor/examples/cdn/machine.json','editor/examples/BuildConfigs/mini.json','editor/examples/BuildConfigs/offline.json','editor/examples/BuildConfigs/release.json',
-    'wang.toml','editor/wang.toml','editor/wang.lock','editor/tools/resolve-compiler.ps1','assets/branding/default/app.ico','assets/branding/app.svg',
+    'wang.toml','editor/wang.toml','editor/wang.lock','editor/tools/resolve-compiler.ps1','assets/branding/app.svg',
     'scripts/guard.ps1','scripts/build-cache.ps1','scripts/platform.ps1','scripts/editor.ps1',
-    'tools/wang.ps1','tools/be.ps1','tools/resolve-gui.ps1','tools/desktop-runtime.ps1','tools/bootstrap.ps1',
+    'tools/wang.ps1','tools/wang-compiler.ps1','tools/be.ps1','tools/resolve-gui.ps1','tools/desktop-runtime.ps1','tools/bootstrap.ps1',
     'tools/bootstrap/runtime.ps1','tools/bootstrap/apps.ps1','tools/bootstrap/overlay.ps1',
+    'src/core/Logger.wang','tools/read-logger-settings.ps1',
     'tools/templates.ps1','tools/player-identity.ps1','tools/read-game-settings.ps1','tools/player-boundary.ps1','tools/project-graph.ps1',
     'tools/read-graph.ps1','tools/read-scene.ps1','tools/asset-audit.ps1','tools/gltf-tool.ps1',
     'tools/asset-guid.ps1','tools/asset-guid-map.ps1','tools/gltf-asset.ps1','tools/editor-extension.ps1',
@@ -76,24 +65,8 @@ function Get-BeDesktopInputs([string]$Root) {
     foreach ($f in Get-BeAgentSkillsInputs $Root) { $f }
     'templates/render-presets.ps1','templates/WorldRender.wang.in','templates/SpriteRender.wang.in'
     foreach ($module in (Get-BeRenderPreset hd2d).modules) { "src/$module.wang" }
-    'templates/prepare.ps1','templates/prepare-hit.ps1','templates/catalog.json','templates/PROJECT-DESKTOP-AGENTS.md',
-    'templates/gameplay.wang.in','templates/sprites.wang.in','templates/sprites.graph.json','templates/devices.json',
-    'templates/previews/demo2d.png','templates/previews/demo3d.png','templates/previews/gameplay.png','templates/previews/sprites.png',
-    'assets/player.audio.json','assets/player.texture.json','assets/stone.texture.json','assets/warm.layers.json','assets/player.scene.json',
-    'assets/sprites.png','assets/sprites-night.png','assets/models/orbit.glb','assets/models/lunar.glb'
-    foreach ($preset in 'models','gameplay','behavior') {
-        "assets/$preset.scene.json","assets/$preset-night.scene.json","assets/$preset.graph.json"
-    }
-    foreach ($id in 'demo2d','demo3d') {
-        $file="templates/sources/$id.sha256"
-        $file
-        Assert-BeRuntimePath "$Root/$file"
-        foreach ($line in [IO.File]::ReadAllLines("$Root/$file")) {
-            if ($line -cmatch '^[A-F0-9]{64}  tests/[\w-]+\.test\.wang$') { continue }
-            if ($line -cnotmatch '^[A-F0-9]{64}  ((?:src/[\w-]+\.wang|docs/[\w-]+\.md|README\.md|wang\.toml))$') {throw 'Unexpected template source'}
-            "templates/sources/$id/$($Matches[1])"
-        }
-    }
+    'templates/prepare.ps1','templates/prepare-hit.ps1','templates/hit.json','templates/catalog.json','templates/PROJECT-DESKTOP-AGENTS.md',
+    'tools/demo-source.ps1','tools/init-template.ps1','templates/demos.lock.json','templates/devices.json'
 }
 
 function Get-BeAiAuthoringInputs([string]$Root) {
@@ -144,8 +117,47 @@ function Get-BeAiAuthoringInputs([string]$Root) {
     return @($seen)
 }
 
+function Get-BeNativeInputs([string]$Root) {
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $queue=[Collections.Generic.Queue[string]]::new()
+    foreach($name in 'Desktop','SceneView','SpriteView','Static'){$queue.Enqueue("tools/native/$name.wang")}
+    while($queue.Count){
+        $path=$queue.Dequeue()
+        if(!$seen.Add($path)){continue}
+        if($path -cnotmatch '^(tools/native|editor/src|src|packages)/'){throw "Unexpected native input $path"}
+        $path
+        $file=Join-Path $Root $path
+        foreach($match in [regex]::Matches([IO.File]::ReadAllText($file),'(?m)^\s*import\s+"([^"]+\.wang)"')){
+            $ref=$match.Groups[1].Value
+            if($path.StartsWith('tools/native/') -and $ref -cin 'project/gameplay.wang','View.wang'){continue}
+            $queue.Enqueue([IO.Path]::GetRelativePath($Root,[IO.Path]::GetFullPath($ref,(Split-Path $file))).Replace('\','/').Replace('runtime/src/','editor/src/'))
+        }
+    }
+}
+
+function Get-BeMacPlayerInputs([string]$Root) {
+    $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $queue=[Collections.Generic.Queue[string]]::new()
+    $queue.Enqueue('tools/apple/MacMetalPlayer.wang')
+    while($queue.Count) {
+        $path=$queue.Dequeue()
+        if (!$seen.Add($path)) {continue}
+        $file=Join-Path $Root $path
+        Assert-BeRuntimePath $file
+        if ($path.StartsWith('src/')) {$path}
+        $parent=if ($path.StartsWith('tools/apple/')) {"$Root/src"} else {Split-Path $file}
+        foreach ($match in [regex]::Matches([IO.File]::ReadAllText($file),'(?m)^\s*import\s+"([^"]+\.wang)"')) {
+            $ref=$match.Groups[1].Value
+            if ($ref -cin 'MacPlayerConfig.wang','WangEmbedHost.wang','metal_host.wang') {continue}
+            $rel=[IO.Path]::GetRelativePath($Root,[IO.Path]::GetFullPath($ref,$parent)).Replace('\','/')
+            if (!$rel.StartsWith('src/')) {throw "Unexpected Mac Player import: $rel"}
+            $queue.Enqueue($rel)
+        }
+    }
+}
+
 function Get-BeDesktopPlan {
-    param([string]$Target,[ValidateSet('Core','Full')][string]$Profile='Core',[switch]$WithModel=($Profile -eq 'Full'),[switch]$WithDownloader=($Profile -eq 'Full'))
+    param([string]$Target,[ValidateSet('Full')][string]$Profile='Full',[switch]$WithModel=($Profile -eq 'Full'),[switch]$WithDownloader=($Profile -eq 'Full'))
     $root=Split-Path $PSScriptRoot
     if (!$Target) { $Target=Get-BeBootstrapTarget }
     if ($Target -cnotmatch '\A(?:windows-x64|macos-arm64|linux-(?:x64|arm64))\z') {throw "Unsupported desktop target: $Target"}
@@ -153,57 +165,48 @@ function Get-BeDesktopPlan {
     $pin=Read-BeGuiPin ([IO.File]::ReadAllText("$root/editor/wang.toml")) ([IO.File]::ReadAllText("$root/editor/wang.lock"))
     $release=[regex]::Match([IO.File]::ReadAllText("$root/wang.toml"),'(?m)^version\s*=\s*"([^"]+)"\s*$').Groups[1].Value
     $bundle="bootstrap/$Target"
-    $apps=[ordered]@{editor='editor/src/main.wang';probe='editor/tests/DesktopRuntimeProbe.wang';pet='packages/DesktopPetFramework/demo/main.wang'}
+    $apps=[ordered]@{editor='editor/src/main.wang';probe='editor/tests/DesktopRuntimeProbe.wang'}
     # Static GLB is a built-in project format, independent of the optional MMD viewer.
     $apps['gltf-inspect']='src/tools/GltfInspect.wang'
-    $inputs=@(Get-BeDesktopInputs $root) + @(Get-BeAiAuthoringInputs $root) + @('editor/wang-release.json')
-    if ($Profile -eq 'Full') {
-        $inputs+=@('tools/live2d-package.ps1','tools/live2d-native.ps1','tools/live2d-runtime.ps1',
-            'packages/BlackEngine-Live2D/wang.toml','packages/BlackEngine-Live2D/README.md',
-            'packages/BlackEngine-Live2D/src/Native.wang','src/graphics/Live2DGL.wang','editor/src/Live2DHost.wang','web/live2d.mjs')
-        if ($Target -cne 'windows-x64') {
-            $inputs+=@('packages/BlackEngine-Live2D/src/Live2D.wang','packages/BlackEngine-Live2D/src/Document.wang',
-                'src/tools/Live2DInspect.wang','tools/live2d-asset.ps1')
-        }
-        $inputs+=@('src/tools/Live2DBake.wang','tools/live2d/mobile.ps1','tools/live2d/Live2DView.java',
-            'tools/live2d/AndroidBridge.inc','tools/live2d/Live2DView.swift','tools/live2d/AppleBridge.inc',
-            'tools/live2d/Live2DDraw.c','tools/live2d/Live2DDraw.h')
-        $inputs+=@('tools/art-batch.ps1','tools/art-catalog.ps1','tools/art-instance.ps1','tools/art-scenes.ps1',
-            'tools/art-unreal.ps1','tools/art-mesh.ps1','tools/art-skin.ps1','docs/portable-art.md','docs/asset-library.md',
-            'packages/asset-library/src/ArtImport.wang','packages/asset-library/src/PortableAsset.wang',
-            'packages/asset-library/src/UnrealPackage.wang','packages/asset-library/src/UnityArchive.wang',
-            'packages/wang-obj/src/lib.wang')
-        if ($Target -cne 'windows-x64') {
-            $inputs+=@('tools/asset-library.ps1','packages/asset-library/wang.toml','packages/asset-library/src/Library.wang')
-        }
-        $inputs+=@('packages/video/wang.toml','packages/video/README.md','packages/video/src/Video.wang',
-            'packages/video/src/ApplePlayer.wang','src/platform/Cursor.wang','docs/agent-cli.md',
-            'tools/diagram.ps1','src/tools/DiagramCli.wang','src/editor/DiagramDesign.wang',
-            'tools/build-profile.ps1','src/tools/BuildProfiles.wang')
-        if ($Target -cne 'windows-x64') {
-            $inputs+=@('src/core/PngDecode.wang',
-                'src/core/PngPalette.wang','src/core/WebP.wang','src/core/Gif.wang','src/core/RasterDecode.wang',
-                'src/graphics/DesktopGL.wang','packages/asset-library/src/Tga.wang','packages/asset-library/src/Gzip.wang',
-                'web/media.mjs','tools/stage-media.ps1')
-        }
-        $apps.agent='src/AgentCli.wang'
-        $apps['package-inspect']='src/tools/PackageInspect.wang'
-        $apps['module-pack']='src/tools/ModulePack.wang'
-        $apps['cinematic']='src/tools/CinematicTimelineCli.wang'
-        $inputs+=@('tools/cinematic.ps1','tools/project-git.ps1','tools/project-git-excel.ps1','docs/cinematic.md')
-        foreach ($lesson in 'atrium-reveal','checkpoint-dialogue','signal-pursuit') {
-            foreach ($leaf in 'main.cinematic.json','main.film-scene.json','README.md') {
-                $inputs+="examples/cinematic-lessons/$lesson/$leaf"
-            }
-        }
-        $inputs+='examples/cinematic-lessons/signal-pursuit/main.director.json'
-        $inputs+=@('tools/build-wanglib.ps1','tools/package-graph.ps1','tools/stage-game.ps1',
-            'tools/stage-damage-prefab.ps1','tools/stage-framework.ps1','tools/platform-modules.ps1')
-        foreach ($platform in 'android','ios','web') {
-            $inputs+=@("platforms/$platform/module.json","platforms/$platform/SKILL.md")
-        }
-        $apps.reef='examples/TidalGarden/src/main.wang'
-        $apps.dungeon='packages/BlackEngine-Dungeon2D/demo/main.wang'
+    $inputs=@(Get-BeDesktopInputs $root) + @('editor/wang-release.json')
+    if ($Target -ceq 'windows-x64') { $inputs+='assets/branding/default/app.ico' }
+    $inputs+=@(Get-BeAiAuthoringInputs $root)
+    $inputs+=@('tools/live2d-package.ps1','tools/live2d-native.ps1','tools/live2d-runtime.ps1',
+        'packages/BlackEngine-Live2D/wang.toml','packages/BlackEngine-Live2D/README.md',
+        'packages/BlackEngine-Live2D/src/Native.wang','src/graphics/Live2DGL.wang','editor/src/Live2DHost.wang','web/live2d.mjs')
+    if ($Target -cne 'windows-x64') {
+        $inputs+=@('packages/BlackEngine-Live2D/src/Live2D.wang','packages/BlackEngine-Live2D/src/Document.wang',
+            'src/tools/Live2DInspect.wang','tools/live2d-asset.ps1')
+    }
+    $inputs+=@('src/tools/Live2DBake.wang','tools/live2d/mobile.ps1','tools/live2d/Live2DView.java',
+        'tools/live2d/AndroidBridge.inc','tools/live2d/Live2DView.swift','tools/live2d/AppleBridge.inc',
+        'tools/live2d/Live2DDraw.c','tools/live2d/Live2DDraw.h')
+    $inputs+=@('tools/art-batch.ps1','tools/art-catalog.ps1','tools/art-instance.ps1','tools/art-scenes.ps1',
+        'tools/art-unreal.ps1','tools/art-mesh.ps1','tools/art-skin.ps1','docs/portable-art.md','docs/asset-library.md',
+        'packages/asset-library/src/ArtImport.wang','packages/asset-library/src/PortableAsset.wang',
+        'packages/asset-library/src/UnrealPackage.wang','packages/asset-library/src/UnityArchive.wang',
+        'packages/wang-obj/src/lib.wang')
+    if ($Target -cne 'windows-x64') {
+        $inputs+=@('tools/asset-library.ps1','packages/asset-library/wang.toml','packages/asset-library/src/Library.wang')
+    }
+    $inputs+=@('packages/video/wang.toml','packages/video/README.md','packages/video/src/Video.wang',
+        'packages/video/src/ApplePlayer.wang','src/platform/Cursor.wang','docs/agent-cli.md',
+        'tools/diagram.ps1','src/tools/DiagramCli.wang','src/editor/DiagramDesign.wang',
+        'tools/build-profile.ps1','src/tools/BuildProfiles.wang')
+    if ($Target -cne 'windows-x64') {
+        $inputs+=@('src/core/PngDecode.wang',
+            'src/core/PngPalette.wang','src/core/WebP.wang','src/core/Gif.wang','src/core/RasterDecode.wang',
+            'src/graphics/DesktopGL.wang','packages/asset-library/src/Tga.wang','packages/asset-library/src/Gzip.wang',
+            'web/media.mjs','tools/stage-media.ps1')
+    }
+    $apps.agent='src/AgentCli.wang'
+    $apps['package-inspect']='src/tools/PackageInspect.wang'
+    $apps['module-pack']='src/tools/ModulePack.wang'
+    $apps['cinematic']='src/tools/CinematicTimelineCli.wang'
+    $inputs+=@('tools/cinematic.ps1','tools/project-git.ps1','tools/project-git-excel.ps1','docs/cinematic.md')
+    $inputs+=@('tools/build-wanglib.ps1','tools/package-graph.ps1','tools/platform-modules.ps1')
+    foreach ($platform in 'android','ios','web') {
+        $inputs+=@("platforms/$platform/module.json","platforms/$platform/SKILL.md")
     }
     if ($WithModel) {
         $apps.model='examples/ModelStudio/src/main.wang'
@@ -211,27 +214,45 @@ function Get-BeDesktopPlan {
         $inputs+='tools/model-preview.ps1'
     }
     # Windows Full already includes the capture reader in its authoring tools.
-    if ($Target -cne 'windows-x64' -or $Profile -cne 'Full') {
+    if ($Target -cne 'windows-x64') {
         $inputs+=@('tools/hot-server.mjs','tools/hot-server.ps1','tools/assetbundle.mjs','web/assetbundle.mjs')
     }
-    if ($Target -cne 'windows-x64' -or $Profile -cne 'Full') { $inputs+='scripts/bmp.ps1' }
+    if ($Target -cne 'windows-x64') { $inputs+='scripts/bmp.ps1' }
     if ($WithDownloader) { $apps.fetch='../wang/tools/wang-fetch/src/main.wang';$inputs+='tools/plugin.ps1' }
     $fonts=@('NotoSansSC-Regular.ttf','NotoSerifSC-Regular.ttf','OFL-NotoSansSC.txt','OFL-NotoSerifSC.txt')
-    $files=@('distribution.json','licenses/Wang-MIT.txt',"$bundle/runtime.json","$bundle/blackengine-wang-$Target$ext","$bundle/$(Get-BeRuntimeAsset gui $Target $pin)")
+    $files=@('distribution.json','licenses/Wang-MIT.txt',"$bundle/runtime.json","$bundle/$(Get-BeRuntimeAsset gui $Target $pin)")
     foreach ($name in $apps.Keys) {
         $file=[IO.Path]::GetFileNameWithoutExtension((Get-BeAppFile $name))
         $files+="$bundle/bin/$file$ext"
     }
     foreach ($font in $fonts) { $files+="$bundle/bin/fonts/$font" }
-    foreach ($name in Get-BeDesktopSeedFiles) { $files+="Projects/Demo3D/$name" }
     if ($Target -ceq 'windows-x64' -and $Profile -eq 'Full') {
         $inputs+=@(Get-BeWindowsToolInputs)
         $inputs+='platforms/windows/module.json','platforms/windows/SKILL.md'
-        $files+='sdk/windows-x64/wang_embed.lib','sdk/windows-x64/windows-embed.json'
-        $files+='sdk/web/web-embed.json','sdk/web/wang_embed.wasm','sdk/web/wang_wasm.wasm'
-        $files+=@('blackengine.exe','blackengine-studio.exe','BlackEngine-Editor.exe','studio.ps1','pm/blackengine-PM.exe','pm/pm.html')
-        if ([IO.File]::Exists("$root/src/game/RunMario.wang")) { $files+='blackengine-mario.exe' }
-        foreach ($font in $fonts) { $files+="fonts/$font" }
+        $files+=@('blackengine.exe','blackengine-studio.exe','BlackEngine-Editor.exe','pm/blackengine-PM.exe','pm/pm.html')
+    }
+    $files+="be$ext"
+    $files+='tools/native/inputs.txt'
+    foreach($file in 'AndroidManifest.xml.in','PlayerConfig.java.in','PlayerEmbed.cpp','Bridge.h','ParticleHost.swift.in',
+        'DesktopParticles.wang.in','DesktopPost.wang.in','DesktopPost.glsl','PlayerVfx.wang.in','Post.effect','post.vert','post.frag',
+        'WebEntry.wang.in','WebSprites.wang.in','WebFX.wang.in','LiveHooks.json','LiveFrame.wang.in','WebAvatar.wang.in','WebAvatar.mjs','DesktopLive.wang.in'){
+        $inputs+="tools/native/export/$file"
+    }
+    foreach($item in Get-BeNativeInputs $root){if($item -notin $inputs){$inputs+=$item}}
+    $inputs+=@('tools/downloads.lock.json','platforms/runtime.lock.json','tools/platform-runtime.ps1','tools/platform-setup.ps1','tools/player-host.ps1','tools/player-build.ps1')
+    if ($Target -cne 'windows-x64') {
+        # Share the reviewed cooking, WBC, Web and mobile build inputs. Never
+        # glob project trees or ship native Windows-only backends on other hosts.
+        foreach ($item in Get-BeWindowsToolInputs) {
+            if ($item -match '^(pm/|tools/demo-player/|tools/windows/(?!post-shader)|tools/android/(preview|tests)/|src/WindowsPlayer|assets/(?!branding/)|tools/preview-field-guide)' -or
+                $item -in $inputs) {continue}
+            $inputs+=$item
+        }
+    }
+    if ($Target -ceq 'macos-arm64') {
+        $inputs+=@('tools/apple/metal-host-lock.ps1','tools/apple/pack-macos.ps1','tools/apple/MacMetalPlayer.wang','tools/apple/WangEmbedHost.wang',
+            'platforms/macos/module.json','platforms/macos/SKILL.md')
+        foreach ($item in Get-BeMacPlayerInputs $root) {if ($item -notin $inputs) {$inputs+=$item}}
     }
     if ($Profile -eq 'Full') {
         foreach($file in 'tools/spine.ps1','src/tools/SpineInspect.wang','src/lib/spine/Atlas.wang',
@@ -248,26 +269,45 @@ function Get-BeDesktopPlan {
                 if($file -notin $inputs){$inputs+=$file}
             }
         }
-        foreach($file in 'tools/platform-setup.ps1','tools/player-build.ps1','tools/player-host.ps1','tools/platform-runtime.ps1','platforms/runtime.lock.json',
-            'tools/live2d/scene.ps1','tools/live2d/Scene.wang.in','tools/live2d/SceneVk.inc','tools/live2d/FrameBlend.inc','tools/live2d/Scene.metal',
+        foreach($file in 'tools/live2d/scene.ps1','tools/live2d/Scene.wang.in','tools/live2d/SceneVk.inc','tools/live2d/FrameBlend.inc','tools/live2d/Scene.metal',
             'tools/android/shaders/live2d.vert','tools/android/shaders/live2d.frag','src/core/Component.wang','src/core/GameObject.wang'){
             if($file -notin $inputs){$inputs+=$file}
         }
         if($Target -ceq 'macos-arm64'){
             . "$PSScriptRoot/mac-mobile.ps1"
             foreach($file in Get-BeMacMobileInputs){if($file -notin $inputs){$inputs+=$file}}
-            foreach($file in 'tools/presenter.ps1','editor/src/PresenterArena.wang','editor/src/Pointer.wang',
-                    'src/game/Arcade2D.wang','src/game/SpinePresenter.wang','src/graphics/ArcadeGL.wang','src/lib/Spine43.wang',
-                    'src/core/Bmath.wang','src/core/Image.wang','src/core/Png.wang','src/core/Deflate.wang',
-                    'packages/BlackEngine-LipSync/src/LipSync.wang'){
-                if($file -notin $inputs){$inputs+=$file}
-            }
-            foreach($module in Get-BeMobileArchives $root){$files+="sdk/mobile/$($module.file)"}
+            # Runtime archives are installed separately by Download Center.
         }
     }
+    # Source checkout recipes are maintainer inputs only. Do not ship a
+    # second command dispatcher or any host shell modules in the Full tree.
+    $inputs+=@('editor/tools/play/Strokes.wang.in','src/tools/AsmdefCli.wang','src/tools/BuildCli.wang','src/tools/UpdateHost.wang','tools/sdk-repos.json')
+    foreach($item in 'src/tools/ObjInspect.wang','src/tools/TiledInspect.wang','src/tools/FbxInspect.wang',
+        'src/editor/FbxPreview.wang','packages/asset-library/src/Fbx.wang','packages/asset-library/src/FbxMesh.wang',
+        'packages/asset-library/src/FbxRig.wang','packages/wang-tiled/src/lib.wang','tools/ide/src/main.wang',
+        'tools/ide/src/Dispatch.wang','tools/ide/wang.toml','packages/BlackEngine-IDE-Common/src/Common.wang',
+        'packages/BlackEngine-IDE-Common/wang.toml','packages/BlackEngine-IDE-OpenIdea/wang.toml',
+        'packages/BlackEngine-IDE-OpenIdea/src/OpenIdea.wang','packages/BlackEngine-IDE-VSCode/wang.toml',
+        'packages/BlackEngine-IDE-VSCode/src/VSCode.wang','src/tools/RemoteBuildClient.wang','src/tools/RemoteBuildProtocol.wang'){
+        if($item -notin $inputs){$inputs+=$item}
+    }
+    $inputs=@($inputs | Where-Object {$_ -notmatch '\.(ps1|psm1|psd1|ps1xml)$'})
     $files+=$inputs
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($name in $files) {
+        if($name -match '\.(ps1|psm1|psd1|ps1xml)$|(^|/)(pwsh|powershell)(\.exe)?$'){
+            throw "Unexpected shell dependency: $name"
+        }
+        if ($name -match '^(tools/(config-worker|remote-build|remote-build-artifact)\.ps1|src/tools/RemoteBuildServer\.wang|\.be/remote-build(/|\.json))' -or
+            $name -match '(^|/)(remote-server|config-worker)(\.exe)?$') {
+            throw "Build servers must be provisioned separately on the worker host: $name"
+        }
+        if ($name -match '^sdk/(android|ios|mobile|web)/|(^|/)blackengine-(android|ios|web)-wang-.*\.zip$') {
+            throw "Platform runtimes must be delivered separately: $name"
+        }
+        if ($name -match '^(Projects/|templates/(sources|previews)/|examples/|assets/(models/|sprites(-night)?\.png$))|(^|/)(Pet|Dungeon|Reef|blackengine-mario)(\.exe)?$|\.(apk|aab|ipa)$') {
+            throw "Demo or player artifact in desktop package: $name"
+        }
         if ($name -match '(^|/)(\.{1,2}|\.git|tests?|dist|build|)(/|$)|\.test\.wang|[:\\]|[. ](/|$)|\.(pmx|pmd|fbx|vmd|pem|key|p12|pfx|msi)$' -or !$seen.Add($name)) {
             throw "Invalid desktop path: $name"
         }
@@ -308,7 +348,7 @@ function New-BeDesktopApps($Plan,[string]$Root,[string]$Work,[string]$Wang) {
 function New-BeDesktopApp([string]$name,[string]$path,[string]$Root,[string]$Work,[string]$Wang) {
     $opts=@{Wang=$Wang;Root=$Root;OutDir="$Work/bin-$name";Entry="$Root/$path";RequireOwnership=$true
         TimeoutSeconds=420;SlotWaitSeconds=30;ExtraArgs=@('--backend','native','--no-plugins')}
-    if ($name -in 'editor','probe') {
+    if ($name -in 'editor','probe','be') {
         $folder="$Root/editor"
         . "$folder/tools/resolve-compiler.ps1"
         $opts.Wang=Resolve-EditorCompiler $Wang
@@ -360,13 +400,15 @@ function Copy-BeDesktopWangLicense([string]$Root,[string]$Dest) {
 function Copy-BeDesktopInputs($Plan,[string]$Root,[string]$Dest) {
     Copy-BeDesktopWangLicense $Root $Dest
     foreach ($path in $Plan.inputs) { Copy-BeDesktopFile "$Root/$path" "$Dest/$path" }
-    $source="$Dest/tools/templates.ps1"
-    $body=[IO.File]::ReadAllText($source)
-    $anchor='$desktopTemplates = $false'
-    if ($body.Split($anchor,[StringSplitOptions]::None).Length -ne 2) {throw 'Template staging flag not found'}
-    [IO.File]::WriteAllText($source,$body.Replace($anchor,'$desktopTemplates = $true'))
-    $templates=& $source -Action List | ConvertFrom-Json
-    if ($templates.Count -ne 2 -or $templates.available -contains $false) {throw 'Installed template integrity check failed'}
+    # Packaging must not consult the builder's personal demo cache or the network.
+    $catalog=Get-Content "$Dest/templates/catalog.json" -Raw | ConvertFrom-Json
+    $lock=Get-Content "$Dest/templates/demos.lock.json" -Raw | ConvertFrom-Json -AsHashtable
+    if (($catalog.templates.id -join ',') -cne 'demo2d,demo3d' -or $lock.revision -cnotmatch '\A[a-f0-9]{40}\z') {
+        throw 'Invalid installed demo catalog'
+    }
+    foreach ($row in $catalog.templates) {
+        if (!$lock.demos[$row.id]["templates/sources/$($row.id).sha256"]) {throw "Missing demo lock: $($row.id)"}
+    }
 }
 
 
@@ -385,73 +427,14 @@ function Get-BeWindowsToolInputs {
     'packages/ui-presets/assets/audio.catalog.json','packages/ui-presets/assets/art/terrain.png',
     'packages/ui-presets/assets/art/items.png','packages/ui-presets/assets/audio/select.wav',
     'packages/shader2d/wang.toml','packages/shader2d/src/Shader2d.wang','packages/shader2d/wang.lock',
-    'packages/asset-library/wang.toml','packages/asset-library/src/Library.wang',
-    'packages/asset-library/examples/field-guide/wang.toml','packages/asset-library/examples/field-guide/wang.lock',
-    'packages/asset-library/examples/field-guide/src/main.wang','packages/asset-library/examples/field-guide/src/Guide.wang'
-}
-
-# Only the static library and a portable, content-bound receipt are shipped.
-# The ABI check executable is local to the packaging run.
-function New-BeWindowsEmbedSdk([string]$Root,[string]$Dest,[string]$Work,[string]$Wang) {
-    . "$Root/tools/windows/embed-sdk.ps1"
-    $pin=Get-BeWindowsEmbedPin
-    $build=& "$Root/tools/windows/build-embed.ps1" -Action Ensure -Pack -PackRoot $Work -WangExe $Wang -SourceCommit $env:BE_WINDOWS_EMBED_COMMIT
-    if ($build.abi -ne $pin.abi -or $build.target -cne $pin.target -or
-        $build.compilerSha256 -cne (Get-BeRuntimeHash $Wang) -or $build.headerSha256 -cne $pin.headerSha256 -or
-        ($env:BE_WINDOWS_EMBED_COMMIT -and $build.commit -cne $env:BE_WINDOWS_EMBED_COMMIT)) {
-        throw 'Windows Embed build did not match the reviewed compiler and header'
-    }
-    $sdk="$Dest/sdk/windows-x64"
-    $archive="$sdk/wang_embed.lib"
-    Copy-BeDesktopFile $build.library $archive
-    if ((Get-BeRuntimeHash $archive) -cne $build.sha256 -or ([IO.FileInfo]$archive).Length -ne $build.bytes) {
-        throw 'Staged Windows Embed library changed'
-    }
-    $publisher=$build.PSObject.Properties['publisherArchives'] -and $build.publisherArchives -eq $true
-    $receipt=New-BeWindowsEmbedMetadata $build.commit $build.version $build.compilerSha256 $build.sha256 $build.bytes $build.nativeLibraries -PublisherArchives:$publisher -CompilerVersion $build.compilerVersion
-    [IO.File]::WriteAllText("$sdk/windows-embed.json",$receipt)
-
-    . "$Root/tools/windows/msvc.ps1"
-    $unit=Join-Path $Work 'embed-check.cpp'
-    $exe=Join-Path $Work 'embed-check.exe'
-    $check=@'
-#include "WangEmbed.h"
-static_assert(WANG_EMBED_ABI_VERSION == 2, "ABI header mismatch");
-int main() { return wang_embed_abi_version() == WANG_EMBED_ABI_VERSION ? 0 : 1; }
-'@
-    if($publisher){
-        $check=@'
-#include "WangEmbed.h"
-static_assert(WANG_EMBED_ABI_VERSION == 2, "ABI header mismatch");
-int main() {
-    auto volatile configure = &wang_embed_enable_signed_updates;
-    auto volatile apply = &wang_embed_apply_signed_update;
-    auto volatile epoch = &wang_embed_signed_update_epoch;
-    return wang_embed_abi_version() == WANG_EMBED_ABI_VERSION && configure && apply && epoch ? 0 : 1;
-}
-'@
-    }
-    [IO.File]::WriteAllText($unit,$check)
-    $flags=@('/nologo','/MT','/std:c++17',"/I$Dest/tools/ios","/I$vc/include","/I$include/ucrt","/I$include/shared",
-        "/I$include/um","/Fo$Work/embed-check.obj","/Fe$exe",$unit,$archive,'/link','/MACHINE:X64',
-        "/LIBPATH:$vc/lib/x64","/LIBPATH:$lib/ucrt/x64","/LIBPATH:$lib/um/x64",'user32.lib','gdi32.lib')+$build.nativeLibraries
-    $null=Invoke-BeProcess "$vc/bin/Hostx64/x64/cl.exe" $flags 180 -SlotWaitSeconds 30
-    $null=Invoke-BeProcess $exe @() 30 -SlotWaitSeconds 30
+    'packages/asset-library/wang.toml','packages/asset-library/src/Library.wang'
 }
 
 function New-BeWindowsTools($Plan,[string]$Root,[string]$Dest,[string]$Work,[string]$Wang) {
     if (!$IsWindows) { throw 'Native Windows tools require the Windows host' }
-    New-BeWindowsEmbedSdk $Root $Dest $Work $Wang
     . "$Root/tools/wang.ps1"
-    . "$Root/web/embed-sdk.ps1"
-    $webSdk=Get-BeWebSdk $Wang
-    foreach($leaf in 'wang_wasm.wasm','wang_embed.wasm','web-embed.json'){
-        Copy-BeDesktopFile "$($webSdk.directory)/$leaf" "$Dest/sdk/web/$leaf"
-    }
-    $null=Read-BeWebSdk "$Dest/sdk/web" $webSdk.compilerSha256 $webSdk.source
     . "$Root/tools/windows/long-path.ps1"
     $entries=[ordered]@{'blackengine.exe'='src/main.wang';'blackengine-studio.exe'='src/editor/Desktop.wang'}
-    if ('blackengine-mario.exe' -cin $Plan.files) { $entries['blackengine-mario.exe']='src/game/RunMario.wang' }
     foreach ($name in $entries.Keys) {
         # Studio uses the desktop host APIs, which need the native backend.
         $app=Invoke-BeBuildBin -Wang $Wang -Root $Root -Entry "$Root/$($entries[$name])" -OutDir "$Work/$name-bin" -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 600
@@ -459,8 +442,6 @@ function New-BeWindowsTools($Plan,[string]$Root,[string]$Dest,[string]$Work,[str
         $null=Set-BeWindowsLongPath -File "$Dest/$name" -Wang $Wang -Root $Root -Work $Work -Stage $Dest
     }
     Copy-BeDesktopFile "$Dest/$($Plan.launcher)" "$Dest/BlackEngine-Editor.exe"
-    Copy-BeDesktopFile "$Root/scripts/studio.ps1" "$Dest/studio.ps1"
-    foreach ($leaf in $Plan.fonts) { Copy-BeDesktopFile "$Dest/$($Plan.bundle)/bin/fonts/$leaf" "$Dest/fonts/$leaf" }
     $null=& "$Root/pm/build.ps1" -OutDir "$Work/pm" -WangExe $Wang
     foreach ($file in 'blackengine-PM.exe','pm.html') { Copy-BeDesktopFile "$Work/pm/$file" "$Dest/pm/$file" }
     $null=Set-BeWindowsLongPath -File "$Dest/pm/blackengine-PM.exe" -Wang $Wang -Root $Root -Work $Work -Stage $Dest
@@ -511,17 +492,17 @@ function Test-BeDesktopInstallation($Plan,[string]$Dest) {
     foreach ($name in $Plan.apps.Keys) {
         if (!(Read-BeRuntimeApp $bundle $lock $name)) {throw "Desktop application missing: $name"}
     }
-    foreach ($asset in $lock.wang,$lock.gui) {
+    if ($lock.wang.delivery -cne 'release') {throw 'Expected on-demand compiler delivery'}
+    foreach ($asset in $lock.gui) {
         $file="$bundle/$($asset.file)"
         if (([IO.FileInfo]$file).Length -ne $asset.bytes -or (Get-BeRuntimeHash $file) -cne $asset.sha256) {throw "Desktop runtime mismatch: $file"}
     }
-    Assert-BeNativeTarget "$bundle/$($lock.wang.file)"
-    if ($Plan.target -ceq 'windows-x64' -and $Plan.profile -ceq 'Full') {
-        . "$PSScriptRoot/../tools/windows/embed-sdk.ps1"
-        $native=Read-BeWindowsEmbedSdk $Dest "$bundle/$($lock.wang.file)" -ExpectedCommit $release.commit -ExpectedVersion $release.version -ExpectedCompilerVersion $release.version -RequirePublisherArchives
-        . "$PSScriptRoot/../web/embed-sdk.ps1"
-        $null=Read-BeInstalledWebSdk $Dest "$bundle/$($lock.wang.file)" $native.commit
-    }
+    $archive=[IO.Compression.ZipFile]::OpenRead("$bundle/$($lock.gui.file)")
+    try {
+        if ($archive.Entries.FullName -match '^fonts/|\.(ttf|otf)\z' -or !$archive.GetEntry('src/gui.wang')) {
+            throw 'Expected only the built-in GUI development sources'
+        }
+    } finally { $archive.Dispose() }
     [ordered]@{ok=$true;target=$Plan.target;profile=$Plan.profile;files=$Plan.files.Count;apps=@($Plan.apps.Keys)
         launcher=$Plan.launcher;sha256=Get-BeRuntimeHash $path;compiler=$lock.wang.sha256;installed=$false}
 }

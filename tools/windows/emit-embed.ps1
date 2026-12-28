@@ -1,6 +1,7 @@
 #requires -Version 7.7
 # Emit the platform-neutral Wang Embed boundary for the temporary Win32 host.
 param([Parameter(Mandatory)][string]$Unit,[switch]$Game,[switch]$Sprites,[switch]$CoreOnly,
+      [switch]$DebugConsole,[ValidateRange(0,15)][int]$LogMask=14,
       [System.Collections.IDictionary]$SignedCode,[switch]$ProtectedCore)
 $ErrorActionPreference='Stop'
 if ($Sprites -and !$Game) { throw 'The sprite profile requires gameplay WBC' }
@@ -14,6 +15,12 @@ if ($SignedCode -and ($SignedCode.applicationId -cnotmatch '\A[a-z][a-z0-9]{0,31
     throw 'Invalid protected Windows Player constants'
 }
 $source=@'
+#ifdef _WIN32
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#include <windows.h>
+#endif
 #include "WangEmbed.h"
 #include <algorithm>
 #include <atomic>
@@ -163,13 +170,110 @@ struct BeWindowsState {
     }
 };
 
+#if defined(_WIN32) && defined(BE_CONSOLE_MASK)
+// Keep console input and output private to the explicitly enabled Player.
+// A parent terminal is never cleared, hidden or reconfigured.
+class DebugConsole {
+    HWND window=nullptr;
+    HANDLE output=INVALID_HANDLE_VALUE;
+    int mask=BE_CONSOLE_MASK;
+    bool down[6]{};
+    bool pressed(int slot,int key) {
+        const bool active=(GetAsyncKeyState(key)&0x8000)!=0;
+        const bool edge=active && !down[slot];
+        down[slot]=active;
+        return edge;
+    }
+    void title() {
+        const auto language=GetUserDefaultUILanguage();
+        std::wstring text=L"Debug console   F10   C Clear  ";
+        if (PRIMARYLANGID(language)==LANG_CHINESE)
+            text=language==0x804 || language==0x1004 ? L"\u8c03\u8bd5\u63a7\u5236\u53f0   F10   C \u6e05\u7a7a  "
+                : L"\u5075\u932f\u4e3b\u63a7\u53f0   F10   C \u6e05\u9664  ";
+        const wchar_t* labels[]={L"1 debug",L"2 info",L"3 warn",L"4 error"};
+        for(int i=0;i<4;i++) { text+=(mask&(1<<i))?L" [+] ":L" [-] ";text+=labels[i]; }
+        SetConsoleTitleW(text.c_str());
+    }
+public:
+    void open() {
+        if (GetConsoleWindow() || !AllocConsole()) return;
+        window=GetConsoleWindow();
+        output=CreateFileW(L"CONOUT$",GENERIC_READ|GENERIC_WRITE,FILE_SHARE_WRITE|FILE_SHARE_READ,
+                           nullptr,OPEN_EXISTING,0,nullptr);
+        if (window) DeleteMenu(GetSystemMenu(window,FALSE),SC_CLOSE,MF_BYCOMMAND);
+        title();
+    }
+    int poll() {
+        if (!window) return mask;
+        const auto active=GetForegroundWindow();
+        DWORD pid=0;
+        GetWindowThreadProcessId(active,&pid);
+        if ((active==window || pid==GetCurrentProcessId()) && pressed(0,VK_F10))
+            ShowWindow(window,IsWindowVisible(window)?SW_HIDE:SW_SHOW);
+        if (active!=window) return mask;
+        for(int i=0;i<4;i++) if (pressed(i+1,'1'+i)) { mask^=1<<i; title(); }
+        if (pressed(5,'C')) {
+            CONSOLE_SCREEN_BUFFER_INFO info{};
+            if (GetConsoleScreenBufferInfo(output,&info)) {
+                DWORD written;
+                FillConsoleOutputCharacterW(output,L' ',DWORD(info.dwSize.X)*info.dwSize.Y,{0,0},&written);
+                SetConsoleCursorPosition(output,{0,0});
+            }
+        }
+        return mask;
+    }
+    void append(const std::wstring& text) {
+        if(output==INVALID_HANDLE_VALUE) return;
+        DWORD written;
+        WriteConsoleW(output,text.data(),DWORD(text.size()),&written,nullptr);
+    }
+    ~DebugConsole(){ if(output!=INVALID_HANDLE_VALUE) CloseHandle(output); if(window) FreeConsole(); }
+};
+#endif
+
 struct BeEmbeddedGame {
+#ifdef BE_CONSOLE_MASK
+    DebugConsole console;
+#endif
     BeEmbed embed;
     uint64_t session=0;
     int64_t frameApi=0;
     const char* frameField;
     float batch[8192]{};
-    bool hasLight=true;
+    bool hasLight=true, hasLogger=true;
+    uint64_t hudHandle=0;
+    bool hasHud=true;
+    std::string hud(int64_t packet,int64_t now) {
+        if (!hasHud) return {};
+        if (!hudHandle) {
+            try { hudHandle=embed.start("project_hud_open",{embed.integer(now)}); }
+            catch(const std::runtime_error&) { hasHud=false; return {}; }
+        }
+        const auto frame=embed.call("project_hud",{embed.handle(session),embed.handle(hudHandle),embed.integer(packet)});
+        if (frame.kind!=WANG_KIND_STR || !frame.s || frame.s_len>524288) return {};
+        return std::string(frame.s,frame.s_len);
+    }
+    void flushLogs() {
+        try {
+            int mask=-1;
+#ifdef BE_CONSOLE_MASK
+            mask=console.poll();
+#endif
+            const auto logs=embed.call("project_logs",{embed.integer(mask)});
+            if (logs.kind!=WANG_KIND_STR || !logs.s || !logs.s_len || logs.s_len>65536) return;
+            std::fwrite(logs.s,1,logs.s_len,stderr);
+#ifdef _WIN32
+            std::wstring text(logs.s_len,L'\0');
+            int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,logs.s,int(logs.s_len),&text[0],int(text.size()));
+            if (n>0) {
+                text.resize(n); OutputDebugStringW(text.c_str());
+#ifdef BE_CONSOLE_MASK
+                console.append(text);
+#endif
+            }
+#endif
+        } catch (const std::runtime_error&) { hasLogger=false; }
+    }
     int64_t indirect=0;
     explicit BeEmbeddedGame(bool sprites) : frameField(sprites ? "info" : "poses") {}
     void load(const uint8_t* bytes,size_t size
@@ -184,6 +288,9 @@ struct BeEmbeddedGame {
         frameApi=embed.callInt("project_frame_api");
         if (frameApi!=1 && frameApi!=2) throw std::runtime_error("Unsupported Wang gameplay frame ABI");
         session=embed.start("project_create");
+#ifdef BE_CONSOLE_MASK
+        console.open();
+#endif
         if (!speed(0)) throw std::runtime_error("Wang gameplay session speed unavailable");
     }
     template<class Take> size_t sample(const char* name,const char* field,int32_t first,int32_t second,size_t capacity,Take take) {
@@ -206,6 +313,7 @@ struct BeEmbeddedGame {
             });
         if (count!=68) return false;
         std::memcpy(out68,batch,68*sizeof(float));
+        if (hasLogger) flushLogs();
         if (hasLight) {
             // Keep the optional GI sample on the same logic owner as the session.
             try {
@@ -346,6 +454,11 @@ class BeGameOwner {
 #endif
 public:
     float indirect=0;
+    std::string hud(int64_t packet,int64_t now) {
+        std::string out;
+        lane.sync([&]{out=game->hud(packet,now);});
+        return out;
+    }
     BeGameOwner(bool sprites,bool separate) : lane(separate) {
         lane.sync([&]{ game=std::make_unique<BeEmbeddedGame>(sprites); });
     }
@@ -409,6 +522,7 @@ public:
     }
 };
 '@
+if ($DebugConsole -and $Game -and !$CoreOnly) { $source="#define BE_CONSOLE_MASK $LogMask`n"+$source }
 if ($SignedCode -or $ProtectedCore) { $source="#define BE_SIGNED_CODE 1`n"+$source }
 [IO.File]::WriteAllText($Unit,$source+[Environment]::NewLine)
 if ($CoreOnly) { return }

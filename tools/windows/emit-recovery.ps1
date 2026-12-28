@@ -96,6 +96,9 @@ class BePresentation {
         live.erase(it);
     }
 public:
+#ifdef BE_PLAYER_HUD
+    BeHud hud;
+#endif
     BePresentation(HWND win,bool probe):window(win),verifying(probe),device(std::make_unique<BeD3D12>(win,probe)) {
 #ifdef BE_RECOVERY_PROBE
         char config[64]{},name[16]{},extra{};
@@ -151,6 +154,9 @@ public:
         if (perf) perf->beginDraw(count);
 #endif
         return invoke("draw",[&] {
+#ifdef BE_PLAYER_HUD
+            device->hud=&hud;
+#endif
             return device->draw(w,h,live.at(textureId).handle,meshId?live.at(meshId).handle:0,
                          count,constants,instances,capture
 #ifdef BE_PARTICLES

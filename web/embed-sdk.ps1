@@ -53,7 +53,7 @@ function Read-BeWebSdk([string]$Directory,[string]$CompilerHash,[string]$Commit,
     }finally{$doc.Dispose()}
 }
 
-function Read-BeInstalledWebSdk([string]$Install,[string]$Wang,[string]$ExpectedCommit){
+function Read-BeInstalledWebSdk([string]$Install,[string]$Wang,[string]$ExpectedCommit,[switch]$InventoryOnly){
     $index=Join-Path $Install 'distribution.json'
     Assert-BeRuntimePath $index
     if(([IO.FileInfo]$index).Length -gt 1MB){throw 'Unexpected Web SDK distribution size'}
@@ -68,8 +68,9 @@ function Read-BeInstalledWebSdk([string]$Install,[string]$Wang,[string]$Expected
             throw 'Expected the Windows Full authoring distribution'
         }
         $files=$plan.GetProperty('files')
-        $compiler=Get-BeRuntimeHash $Wang
-        if($compiler -cne $files.GetProperty('bootstrap/windows-x64/blackengine-wang-windows-x64.exe').GetString()){
+        try { $compiler=Get-BeWindowsCompilerDigest $Install $files }
+        catch {throw "Web SDK compiler differs from the installed bundle: $_"}
+        if(!$InventoryOnly -and (Get-BeRuntimeHash $Wang) -cne $compiler){
             throw 'Web SDK compiler differs from the installed bundle'
         }
         $sdk=Read-BeWebSdk (Join-Path $Install 'sdk/web') $compiler $ExpectedCommit
@@ -87,8 +88,30 @@ function Get-BeWebSdk([string]$Wang,[switch]$GameplayOnly){
     $bundle=Get-BeInstalledBundle
     if($bundle){
         $install=[IO.Path]::GetFullPath("$bundle/../..")
-        . "$PSScriptRoot/../tools/windows/embed-sdk.ps1"
         $lock=Get-BeSdkLock
+        if(!(Test-Path -LiteralPath "$install/sdk/web/web-embed.json")){
+            $spec=Get-Content "$install/platforms/runtime.lock.json" -Raw|ConvertFrom-Json -AsHashtable
+            $compilerHash=Get-BeRuntimeHash $Wang
+            if($spec.commit -cne $lock.commit -or $compilerHash -cne $lock.assets[(Get-BeBootstrapTarget)].compilerSha256){throw 'Web SDK lock mismatch'}
+            $module=$spec.modules.web
+            $dir=Join-Path (Get-BeInstalledData) "platforms/web/$($module.sha256)"
+            if(!(Test-Path "$dir/wang_wasm.wasm")){throw 'Use Download Center or be download install web'}
+            foreach($leaf in 'wang_wasm.wasm','wang_embed.wasm'){
+                if((Read-BeWebRuntimeHash "$dir/$leaf" 16MB) -cne $module.entries[$leaf].sha256){throw "Web SDK checksum mismatch: $leaf"}
+            }
+            return [pscustomobject]@{directory=$dir;source=$lock.commit;gameplay="$dir/wang_wasm.wasm";embed="$dir/wang_embed.wasm"
+                gameplaySha256=$module.entries['wang_wasm.wasm'].sha256;embedSha256=$module.entries['wang_embed.wasm'].sha256;compilerSha256=$compilerHash}
+        }
+        if ($IsMacOS) {
+            $compilerHash=Get-BeRuntimeHash $Wang
+            if ($compilerHash -cne $lock.assets['macos-arm64'].compilerSha256) {throw 'Wrong macOS Web compiler'}
+            $inventory=Get-Content "$install/distribution.json" -Raw | ConvertFrom-Json -AsHashtable
+            foreach ($leaf in 'wang_wasm.wasm','wang_embed.wasm','web-embed.json') {
+                if ((Get-BeRuntimeHash "$install/sdk/web/$leaf") -cne $inventory.files["sdk/web/$leaf"]) {throw "Damaged Web SDK: $leaf"}
+            }
+            return Read-BeWebSdk "$install/sdk/web" $compilerHash $lock.commit -GameplayOnly:$GameplayOnly
+        }
+        . "$PSScriptRoot/../tools/windows/embed-sdk.ps1"
         $native=Read-BeWindowsEmbedSdk $install $Wang -ExpectedVersion $lock.version -ExpectedCommit $lock.commit -ExpectedCompilerVersion $lock.version
         return Read-BeInstalledWebSdk $install $Wang $native.commit
     }

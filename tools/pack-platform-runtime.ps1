@@ -1,23 +1,38 @@
 #requires -Version 7.7
 # Maintainer entry. Publish these archives separately from the desktop ZIP.
-param([Parameter(Mandatory)][string]$Out,[switch]$UpdateLock)
+param([Parameter(Mandatory)][string]$Out,[switch]$UpdateLock,[switch]$WebOnly)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/wang.ps1"
 $release=Get-BeSdkLock
+. "$PSScriptRoot/../editor/tools/resolve-compiler.ps1"
+. "$PSScriptRoot/../web/embed-sdk.ps1"
+$web=Get-BeWebSdk (Resolve-EditorCompiler)
+if($web.source -cne $release.commit){throw 'Web SDK commit differs from Wang release'}
+$path="$PSScriptRoot/../platforms/runtime.lock.json"
+if($WebOnly){
+    $lock=Get-Content -LiteralPath $path -Raw|ConvertFrom-Json -AsHashtable
+    if($lock.commit -cne $release.commit -or $lock.version -cne $release.version){throw 'Stale runtime lock'}
+    $targets=@('web')
+}else{
 $apple=& "$PSScriptRoot/apple/build-embed.ps1" -Action Status | ConvertFrom-Json
 $android=& "$PSScriptRoot/android/build-embed.ps1" -Action status | ConvertFrom-Json
 if (!$apple.installed -or !$android.verified -or $apple.tagCommit -cne $release.commit -or
     $android.wangReleaseCommit -cne $release.commit -or $apple.publisherArchives -or $android.publisherArchives) {
     throw 'Prepare verified release Embed libraries for Apple and Android before packing.'
 }
-if ([IO.Path]::Exists($Out)) {throw 'Choose a fresh platform output directory'}
-$dir=[IO.Directory]::CreateDirectory($Out).FullName
 $lock=[ordered]@{format='be.platform-runtime/1';version=$release.version;commit=$release.commit;abi=$release.abi
     headerSha256=$release.headerSha256;macOS=$apple.macosRuntime.sha256;modules=[ordered]@{}}
-foreach ($target in 'android','ios') {
+$targets=@('android','ios','web')
+}
+if ([IO.Path]::Exists($Out)) {throw 'Choose a fresh platform output directory'}
+$dir=[IO.Directory]::CreateDirectory($Out).FullName
+foreach ($target in $targets) {
     $sources=[ordered]@{}
-    if ($target -eq 'ios') {
+    if ($target -eq 'web'){
+        $sources['wang_wasm.wasm']=$web.gameplay
+        $sources['wang_embed.wasm']=$web.embed
+    } elseif ($target -eq 'ios') {
         foreach ($row in $apple.targets) {
             if ($row.triple -like '*-ios*') { $sources["$($row.triple)/libwang_embed.a"]=$row.library }
         }
@@ -41,7 +56,6 @@ foreach ($target in 'android','ios') {
     } finally {$zip.Dispose()}
     $lock.modules[$target]=[ordered]@{file=$leaf;bytes=(Get-Item "$dir/$leaf").Length;sha256=Get-BeSha256File "$dir/$leaf";entries=$entries}
 }
-$path="$PSScriptRoot/../platforms/runtime.lock.json"
 $body=$lock|ConvertTo-Json -Depth 8
 if ($UpdateLock) { [IO.File]::WriteAllText($path,$body+[char]10) }
 elseif ([IO.File]::ReadAllText($path).Trim() -cne $body) { throw 'Generated module hashes differ from the reviewed lock.' }

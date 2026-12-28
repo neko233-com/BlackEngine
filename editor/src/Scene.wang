@@ -1,4 +1,5 @@
 import "ViewProjection.wang" as pipeline;
+import "../../src/core/Debug.wang" as debug;
 import "Pointer.wang" as mouse;
 import gui;
 import os;
@@ -13,6 +14,7 @@ import "PlaneHandles.wang" as planes;
 import "Source.wang" as src;
 import "Models.wang" as models;
 import "Rotation.wang" as rotation;
+import "../../src/ui/SceneUi.wang" as scene_ui;
 @Version("1")
 
 pub class Vertex {x:int64;y:int64;}
@@ -44,6 +46,7 @@ fn Num(a:List<string>,i:int32)->float64{return ParseF64(a.Get(i));}
 // Decode geometry once per source revision. No source scanner, JSON or
 // numeric string allocation on the hot orbit/selection path.
 pub class Item {
+    ui:List<string>;uiKind:string;uiSummary:string;
     actor:int64; head:bool;
     // The authored value and its inheritance are distinct from eye marks.
     activeSelf:bool; activeInHierarchy:bool;
@@ -181,7 +184,9 @@ pub fn Decode(node:string)->Item {
     var actor=src.Field(fields,"actor");
     if(actor==""){actor="0";}
     let active=src.Field(fields,"active")!="false";
+    let ui=src.UiTypes(src.Field(fields,"ui"));
     return new Item{
+        ui:ui,uiKind:scene_ui.Kind(ui),uiSummary:ui.Join(" + "),
         activeSelf:active,activeInHierarchy:active,
         actor:ParseI64(actor),head:false,hidden:false,unpickable:false,chosen:false,groupOutline:false,
         mesh_index:src.IndexValue(src.Field(fields,"meshIndex")),
@@ -194,6 +199,19 @@ pub fn Decode(node:string)->Item {
         sx:Num(t,0),sy:Num(t,1),sz:Num(t,2),
         s:Math.Sin(ParseF64(yaw)),c:Math.Cos(ParseF64(yaw))
     };
+}
+// Transient instances are built directly from the gameplay frame. They
+// never go through scene parsing, numeric ID allocation or asset loading.
+pub fn Instance(key:string,name:string,kind:string,types:List<string>)->Item{
+    var mesh=kind;if(types.Len()>0){mesh="empty";}
+    let own:List<string> = List.New();
+    for i in 0..types.Len(){own.Push(types.Get(i as int32));}
+    return new Item{ui:own,uiKind:scene_ui.Kind(types),uiSummary:types.Join(" + "),
+        activeSelf:true,activeInHierarchy:true,actor:0,head:false,hidden:false,unpickable:false,chosen:false,groupOutline:false,
+        mesh_index:0,id:key,name:name,kind:mesh,detached:false,rgb:"",color:0,layer:0,tint:false,
+        position:"",scale:"",pitch:"0",yaw:"0",roll:"0",axes:rotation.Euler(0.0,0.0,0.0),
+        worldPitch:0.0,worldRoll:0.0,turnDelta:0.0,worldPosition:"",worldScale:"",worldYaw:"0",
+        px:0.0,py:0.0,pz:0.0,sx:1.0,sy:1.0,sz:1.0,s:0.0,c:1.0};
 }
 // Arrange *display copies* by slot without ever modifying the authored
 // position field. Spawn coordinates belong exclusively to project code.
@@ -496,12 +514,25 @@ pub fn GameClipped(v:gui.Ui,nodes:List<Item>,lib:models.Library,x:int64,y:int64,
     gui.clip(v,clip.x,clip.y,clip.width,clip.height);
     gui.box(v,x,y,w,h,0x152138);
     let vp=Ptr.Alloc(128);
-    let m=Ptr.Alloc(128);
     shot.Matrix(cam,vp,w,h,gameplay);
+    CameraMeshes(v,nodes,lib,x,y,w,h,shapes,vp,false);
+    if(nav.labelsVisible){
+        var i:int32=0;
+        while(i<nodes.Len()){
+            let n=nodes.Get(i);
+            if(n.activeInHierarchy && n.head){ShotLabel(v,n,vp,x,y,w,h,nav.slotLabel);}
+            i+=1;
+        }
+    }
+    Ptr.Free(vp);
+    gui.clip(v,0,0,0,0);
+}
+fn CameraMeshes(v:gui.Ui,nodes:List<Item>,lib:models.Library,x:int64,y:int64,w:int64,h:int64,shapes:Primitives,vp:ptr,selecting:bool){
+    let m=Ptr.Alloc(128);
     gui.begin_mesh(v);
     pipeline.Camera(v,vp,x,y,w,h);
     let preview=shapes.preview;
-    shapes.BeginPreview(true);
+    shapes.BeginPreview(!selecting);
     var i:int32=0;
     while(i<nodes.Len()){
         let n=nodes.Get(i);
@@ -512,22 +543,38 @@ pub fn GameClipped(v:gui.Ui,nodes:List<Item>,lib:models.Library,x:int64,y:int64,
             Column(Ptr.Add(m,64),r.xz*n.sz,r.yz*n.sz,r.zz*n.sz);
             Column(Ptr.Add(m,96),n.px,n.py,n.pz);
             Ptr.StoreF64(Ptr.Add(m,120),1.0);
-            Submit(v,n,lib,shapes,m,0);
+            var pass:int64=0;
+            if(selecting){pass=(i as int64)+1;}
+            Submit(v,n,lib,shapes,m,pass);
         }
         i+=1;
     }
     surface.Finish(preview);
     pipeline.Finish(v,true);
-    if(nav.labelsVisible){
-        i=0;
-        while(i<nodes.Len()){
-            let n=nodes.Get(i);
-            if(n.activeInHierarchy && n.head){ShotLabel(v,n,vp,x,y,w,h,nav.slotLabel);}
-            i+=1;
-        }
+    Ptr.Free(m);
+}
+// Game shows all active meshes, independent of the Scene editing masks.
+// Render IDs through the same camera, viewport and geometry as GamePreview.
+pub fn PickGame(v:gui.Ui,nodes:List<Item>,lib:models.Library,shapes:Primitives,nav:Navigation,
+                cam:shot.Shot,gameplay:bool,slots:bool,r:frames.Rect)->string{
+    let x=v.host.x;let y=v.host.y;
+    if(r.width<2 || r.height<2 || (!slots && !cam.valid)){return "";}
+    if(slots && (nav.width!=v.width || nav.height!=v.height || nav.camera.zoom<=0.0)){return "";}
+    gui.clip(v,x,y,1,1);
+    pipeline.BeginId(v);
+    if(slots){Actors(v,nav.camera,nodes,lib,shapes,"","",true,"",false,false);}
+    else{
+        let vp=Ptr.Alloc(128);
+        shot.Matrix(cam,vp,r.width,r.height,gameplay);
+        CameraMeshes(v,nodes,lib,r.x,r.y,r.width,r.height,shapes,vp,true);
+        Ptr.Free(vp);
     }
-    Ptr.Free(m);Ptr.Free(vp);
+    let token=pipeline.ReadId(v,x,y);
     gui.clip(v,0,0,0,0);
+    if(token<=0 || token>nodes.Len()){return "";}
+    let n=nodes.Get((token-1) as int32);
+    if(!n.activeInHierarchy || n.kind=="empty"){return "";}
+    return n.id;
 }
 // Game's static Slots preview is independent of Scene's editing masks.
 // Do not toggle flags on the shared display items, even temporarily.
@@ -1409,6 +1456,31 @@ class MeshBounds {
         IncludePoint(b,cx-rx,cy-ry,cz-rz);
         IncludePoint(b,cx+rx,cy+ry,cz+rz);
     }
+}
+// Selection helpers share the framing cache, including imported geometry.
+pub class SelectionGizmo {
+    enabled:bool;meshes:MeshBounds;batch:debug.Batch;
+    pub fn Reset(){self.meshes.cache.Clear();self.meshes.boxes.Clear();self.batch.Clear();}
+    pub fn Update(n:Item,lib:models.Library){
+        let out=self.batch;out.Clear();
+        if(!self.enabled || !n.activeInHierarchy || n.hidden || n.uiKind!=""){return;}
+        let b=FrameBox();
+        if(n.kind!="empty"){self.meshes.FrameNode(b,n,lib);}
+        var size=0.8;
+        if(b.valid){
+            let w=b.maxX-b.minX;let h=b.maxY-b.minY;let d=b.maxZ-b.minZ;
+            debug.DrawWireBox(out,b.minX+w*0.5,b.minY+h*0.5,b.minZ+d*0.5,
+                Math.Max(0.001,w),Math.Max(0.001,h),Math.Max(0.001,d),0xeabe61,0);
+            size=Math.Max(0.25,Math.Max(w,Math.Max(h,d))*0.7);
+        }
+        let r=n.axes;
+        debug.DrawRay(out,n.px,n.py,n.pz,size*r.xx,size*r.yx,size*r.zx,0xff6758,0);
+        debug.DrawRay(out,n.px,n.py,n.pz,size*r.xy,size*r.yy,size*r.zy,0x56e594,0);
+        debug.DrawRay(out,n.px,n.py,n.pz,size*r.xz,size*r.yz,size*r.zz,0x4bafff,0);
+    }
+}
+pub fn SelectionGizmo()->SelectionGizmo{
+    return new SelectionGizmo{enabled:false,meshes:new MeshBounds{cache:Map.New(),boxes:List.New()},batch:debug.New()};
 }
 pub fn FrameSelection(nav:Navigation,nodes:List<Item>,lib:models.Library,id:string,angle:float64,zoom:float64,follow:bool)->float64{return nav.FrameSelection(nodes,lib,id,angle,zoom,follow);}
 fn Pressed(v:gui.Ui,code:int64)->bool{return mouse.Pressed(v,code);}

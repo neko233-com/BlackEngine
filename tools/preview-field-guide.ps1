@@ -6,11 +6,16 @@ $ErrorActionPreference='Stop'
 . "$PSScriptRoot/resolve-gui.ps1"
 . "$PSScriptRoot/../scripts/bmp.ps1"
 $root=Split-Path $PSScriptRoot
-$guide="$root/packages/asset-library/examples/field-guide"
-if((Get-BeGuiRoot $guide) -ne (Get-BeGuiRoot "$root/packages/shader2d")){throw 'Different GUI versions'}
-$wang=Get-Wang
 $run=New-BeRunCache
 try{
+    $demoRoot=$root
+    $wang=Get-Wang
+    if (Get-BeInstalledBundle) {
+        $demoRoot="$($run.FullName)/source"
+        & "$PSScriptRoot/demo-source.ps1" -Name field-guide -Action Stage -Destination $demoRoot
+    }
+    $guide="$demoRoot/packages/asset-library/examples/field-guide"
+    if ($demoRoot -eq $root -and (Get-BeGuiRoot $guide) -ne (Get-BeGuiRoot "$root/packages/shader2d")){throw 'Different GUI versions'}
     $project="$($run.FullName)/island"
     $output="$($run.FullName)/bin"
     $null=& "$PSScriptRoot/templates.ps1" -Action Create -Project $project -Id demo2d -ScenePreset gameplay

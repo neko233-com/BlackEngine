@@ -30,12 +30,14 @@ final class PlayerScene: UIResponder, UIWindowSceneDelegate {
         let vc = PlayerViewController()
         screen.rootViewController = vc
         screen.makeKeyAndVisible()
+        // BE_CONSOLE_INSTALL
         do {
             guard let gpu = MTLCreateSystemDefaultDevice() else { throw PlayerError.metal }
             let view = PlayerView(frame: screen.bounds, device: gpu)
             let player = try Renderer(view, gpu)
             renderer = player
             vc.view = view
+            GameLogger.write(.info, "BlackEngine Metal Player ready")
             view.isPaused = true
             view.delegate = player
             if BEGameEnabled() == 1 {
@@ -45,6 +47,7 @@ final class PlayerScene: UIResponder, UIWindowSceneDelegate {
                 view.addGestureRecognizer(UILongPressGestureRecognizer(target: player, action: #selector(Renderer.secondary(_:))))
             }
         } catch {
+            GameLogger.write(.error, "Player startup failed: \(error)")
             showFailure(error, in: vc)
         }
     }
@@ -98,13 +101,63 @@ func playerPipeline(_ gpu: MTLDevice, _ desc: MTLRenderPipelineDescriptor) throw
     guard desc.vertexFunction != nil, desc.fragmentFunction != nil else { throw PlayerError.geometry }
     do { return try gpu.makeRenderPipelineState(descriptor: desc) }
     catch {
-        NSLog("BlackEngine: Metal pipeline creation failed: %@", String(describing: error))
+        GameLogger.write(.error, "BlackEngine: Metal pipeline creation failed: \(String(describing: error))")
         throw PlayerError.metal
     }
 }
 
 // Only the current view owns these contacts. Latch short taps until the next
 // simulation step, without carrying them across interruptions or relaunch.
+private final class PlayerHudView: UIView {
+    private var commands = ""
+    private var hitRegions: [CGRect] = []
+    private var pending: Int64 = 0
+    private let language: Int64 = {
+        let tag = Locale.preferredLanguages.first?.lowercased() ?? ""
+        guard tag.hasPrefix("zh") else { return 0 }
+        return tag.contains("hant") || tag.contains("-tw") || tag.contains("-hk") || tag.contains("-mo") ? 2 : 1
+    }()
+    override func point(inside point: CGPoint, with event: UIEvent?) -> Bool {
+        hitRegions.contains { $0.contains(point) }
+    }
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
+        guard let p = touches.first?.location(in: self) else { return }
+        pending = (Int64(p.x) + 1) * 16384 + Int64(p.y) + 1
+    }
+    func update(_ handle: UnsafeMutableRawPointer) {
+        let w = Int64(bounds.width), h = Int64(bounds.height)
+        guard w > 0, h > 0, w < 16384, h < 16384 else { return }
+        let packet = ((language * 16384 + w) * 16384 + h) * 268435456 + pending
+        pending = 0
+        let next = BEGameHud(handle, packet)
+        if commands != next { commands = next; setNeedsDisplay() }
+    }
+    override func draw(_ rect: CGRect) {
+        guard let context = UIGraphicsGetCurrentContext() else { return }
+        hitRegions.removeAll(keepingCapacity: true)
+        context.clear(rect)
+        for row in commands.split(separator: "\n") {
+            let p = row.split(separator: "\t", maxSplits: 6)
+            guard p.count == 7, let x = Int(p[1]), let y = Int(p[2]), let a = Int(p[3]),
+                  let b = Int(p[4]), let rgb = Int(p[5]) else { continue }
+            let color = UIColor(red: CGFloat(rgb >> 16 & 255)/255, green: CGFloat(rgb >> 8 & 255)/255,
+                                blue: CGFloat(rgb & 255)/255, alpha: 1)
+            switch p[0] {
+            case "H": hitRegions.append(CGRect(x: x, y: y, width: a, height: b))
+            case "Q": context.setFillColor(color.cgColor); context.fill(CGRect(x: x, y: y, width: a, height: b))
+            case "L":
+                context.setStrokeColor(color.cgColor)
+                context.setLineWidth(1.5)
+                context.move(to: CGPoint(x: x, y: y)); context.addLine(to: CGPoint(x: a, y: b)); context.strokePath()
+            case "T":
+                (String(p[6]) as NSString).draw(in: CGRect(x: x, y: y+2, width: a, height: 22),
+                    withAttributes: [.foregroundColor: color, .font: UIFont.systemFont(ofSize: 14)])
+            default: break
+            }
+        }
+    }
+}
+
 final class PlayerView: MTKView {
     private var anchors: [UITouch: CGPoint] = [:]
     private var keys: [UITouch: Int32] = [:]
@@ -302,6 +355,7 @@ final class Renderer: NSObject, MTKViewDelegate {
     private var detail: MTLTexture!
     private var uniforms = [Float](repeating: 0, count: 28 + 68)
     private var game: GameInstance?
+    private var hudView: PlayerHudView?
     private var activeSpeed: Int32 = 0 // 0 selects the project's compiled speed
     private var gamepad: AppleGamepad?
     private var batches: [MTLBuffer] = []
@@ -377,7 +431,7 @@ final class Renderer: NSObject, MTKViewDelegate {
                                                    appropriateFor: nil, create: true)
         do { presentationStore = try PresentationFeed.Store(root: storage, base: policy.url, channel: policy.channel, key: key) }
         catch {
-            NSLog("BlackEngine: presentation feed unavailable: %@", String(describing: error))
+            GameLogger.write(.warn, "BlackEngine: presentation feed unavailable: \(String(describing: error))")
             presentationStore = nil
         }
 #endif
@@ -404,8 +458,16 @@ final class Renderer: NSObject, MTKViewDelegate {
         depth = z
         submission = MetalSubmission(.current(), capacity: inFlightFrames)
         super.init()
-        NSLog("BlackEngine: Metal topology %@", submission.topology.rawValue)
+        GameLogger.write(.info, "BlackEngine: Metal topology \(submission.topology.rawValue)")
         view.overlayTapHandler = { [weak self] point in self?.handleOverlayTap(point) ?? false }
+        if !sprites {
+            let hud = PlayerHudView(frame: view.bounds)
+            hud.isOpaque = false
+            hud.backgroundColor = .clear
+            hud.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            view.addSubview(hud)
+            hudView = hud
+        }
         hd = Self.loadHD(gpu)
         if sprites {
             guard let library = library else { throw PlayerError.geometry }
@@ -568,7 +630,7 @@ final class Renderer: NSObject, MTKViewDelegate {
 #endif
         activeSpeed = value
         if let quality {
-            print("BE4 quality tier=\(quality.0) mask=\(quality.1) scale=\(quality.2[0]) gi=\(quality.2[6])")
+            GameLogger.write(.info, "BE4 quality tier=\(quality.0) mask=\(quality.1) scale=\(quality.2[0]) gi=\(quality.2[6])")
         }
     }
 
@@ -654,7 +716,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             do { try presentation.advance(ticks: ticks, signals: presentationSignals, score: fact) }
             catch {
                 presentationFailedRevision = presentation.revision
-                NSLog("BlackEngine: presentation stopped: %@", String(describing: error))
+                GameLogger.write(.error, "BlackEngine: presentation stopped: \(String(describing: error))")
             }
         }
 #endif
@@ -707,7 +769,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let presentationStore else { return }
         do { _ = try await presentationStore.restore { [self] in try preparePresentation($0, $1) } }
         catch {
-            if !Task.isCancelled { NSLog("BlackEngine: presentation cache rejected: %@", String(describing: error)) }
+            if !Task.isCancelled { GameLogger.write(.warn, "BlackEngine: presentation cache rejected: \(String(describing: error))") }
         }
     }
 
@@ -721,9 +783,9 @@ final class Renderer: NSObject, MTKViewDelegate {
             do {
                 let changed = try await presentationStore.refresh({ try await Feed.get($0, request, session, $1) },
                                                             prepare: { [self] in try preparePresentation($0, $1) })
-                if changed { NSLog("BlackEngine: signed presentation %@ installed", String(presentation.revision)) }
+                if changed { GameLogger.write(.info, "BlackEngine: signed presentation \(String(presentation.revision)) installed") }
             } catch {
-                if !Task.isCancelled { NSLog("BlackEngine: keeping current presentation: %@", String(describing: error)) }
+                if !Task.isCancelled { GameLogger.write(.warn, "BlackEngine: keeping current presentation: \(String(describing: error))") }
             }
             try? await Task.sleep(nanoseconds: 15_000_000_000)
         }
@@ -776,7 +838,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         if let last, now >= last {
             guard stepProject(now - last) else {
                 view.isPaused = true
-                NSLog("BlackEngine: invalid Wang gameplay frame")
+                GameLogger.write(.error, "BlackEngine: invalid Wang gameplay frame")
                 return
             }
             if behavior.table != nil { behavior.advance(nanoseconds: now - last) }
@@ -793,7 +855,7 @@ final class Renderer: NSObject, MTKViewDelegate {
 #endif
         guard !needsPost || post.redirect(pass, output: drawable.texture) else {
             view.isPaused = true
-            NSLog("BlackEngine: cannot allocate Metal post surface")
+            GameLogger.write(.error, "BlackEngine: cannot allocate Metal post surface")
             return
         }
 #endif
@@ -806,7 +868,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             guard (1...1024).contains(count) else {
                 encoder.endEncoding()
                 view.isPaused = true
-                NSLog("BlackEngine: invalid Wang sprite batch")
+                GameLogger.write(.error, "BlackEngine: invalid Wang sprite batch")
                 return
             }
             var size = SIMD2<Float>(Float(width), Float(height))
@@ -820,7 +882,7 @@ final class Renderer: NSObject, MTKViewDelegate {
             guard encodeScene(encoder, width: width, height: height) else {
                 encoder.endEncoding()
                 view.isPaused = true
-                NSLog("BlackEngine: cannot allocate visible geometry page")
+                GameLogger.write(.error, "BlackEngine: cannot allocate visible geometry page")
                 return
             }
         }
@@ -828,7 +890,7 @@ final class Renderer: NSObject, MTKViewDelegate {
         guard let particles, particles.encode(encoder, slot: slot, width: width, height: height, uniforms: uniforms) else {
             encoder.endEncoding()
             view.isPaused = true
-            NSLog("BlackEngine: invalid Wang particle batch")
+            GameLogger.write(.error, "BlackEngine: invalid Wang particle batch")
             return
         }
 #endif
@@ -846,15 +908,16 @@ final class Renderer: NSObject, MTKViewDelegate {
 #endif
         guard postOK else {
             view.isPaused = true
-            NSLog("BlackEngine: cannot encode Metal post pass")
+            GameLogger.write(.error, "BlackEngine: cannot encode Metal post pass")
             return
         }
 #endif
         command.addCompletedHandler { [slots] completed in
             slots.release(slot)
-            if let error = completed.error { NSLog("BlackEngine: Metal submission failed: %@", error.localizedDescription) }
+            if let error = completed.error { GameLogger.write(.error, "BlackEngine: Metal submission failed: \(error.localizedDescription)") }
         }
         submitted = submission.present(command, drawable: drawable)
+        if submitted, let game { hudView?.update(game.handle) }
     }
 
     private func syncSafeArea() {

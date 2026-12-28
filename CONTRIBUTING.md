@@ -4,12 +4,12 @@
 
 ## 准备环境
 
-在仓库根目录使用 PowerShell 7.7+。源码使用 Wang，工具入口用 Wang 或 PowerShell。Wang 编译器和运行时在同级 `wang` 仓库构建。解析器只接受明确指定的有效 Release 或同级仓库的 Release，编辑器还会核验固定的发行版本。不要复制编译器或修改依赖缓存。
+在仓库根目录用 Wang Release 运行 `tools/be.wang`。下文 `be` 代表 `../wang/target/release/wang run tools/be.wang --`。Wang 编译器和运行时在同级 `wang` 仓库构建。解析器只接受明确指定的有效 Release 或同级仓库的 Release，编辑器还会核验固定的发行版本。不要复制编译器或修改依赖缓存。
 
-使用官方 HTTPS origin 的 main 工作区先运行一次下方命令。它会核验远端、尝试快进并选择增量测试。用个人 fork 提交 PR 时保留自己的远端，直接从下一节的显式检查开始。同步遇到本地修改或分叉时，保留工作区并先查看报错。
+使用官方 HTTPS origin 的 main 工作区先运行一次下方命令。它会核验远端、只在工作区干净时尝试快进。用个人 fork 提交 PR 时保留自己的远端，直接从下一节的显式检查开始。同步遇到本地修改或分叉时，保留工作区并先查看报错。
 
-```powershell
-pwsh -NoProfile -File ./tools/be.ps1 dev
+```sh
+../wang/target/release/wang run tools/be.wang -- dev
 ```
 
 ## 组织改动
@@ -26,14 +26,14 @@ pwsh -NoProfile -File ./tools/be.ps1 dev
 
 | 改动 | 建议验证 |
 | --- | --- |
-| 引擎模块 | `pwsh -NoProfile -File ./tools/be.ps1 impact src/core/ObjectPool.wang`，再运行 `pwsh -NoProfile -File ./tools/be.ps1 test object_pool` |
-| 编辑器逻辑 | `pwsh -NoProfile -File ./tools/be.ps1 unit cdn_server toolbar` |
-| 可见交互 | 运行对应窗口的输入回放。构建与 CDN 内置窗口用 `pwsh -NoProfile -File ./editor/tests/build-window.ps1`。保留 1920×1080 PNG，PR 中附关键画面 |
-| CDN 上传、投递、适配器或相关协议 | `pwsh -NoProfile -File ./tools/test-kiri-cdn.ps1`。相同输入复用成功回执，纯界面或文档调整无需重跑容器 |
-| 桌面热更 | `pwsh -NoProfile -File ./tools/test-kiri-updates.ps1`。单平台修改用 `-Platform windows` 或 `-Platform linux` |
-| 桌面包内容 | `pwsh -NoProfile -File ./tools/test-desktop-distribution.ps1` 检查文件清单。需要原生包验证时单列主机与产物 |
+| 引擎模块 | `be impact src/core/ObjectPool.wang`，再运行 `be test object_pool` |
+| 编辑器逻辑 | `be unit cdn_server toolbar` |
+| 可见交互 | 运行对应窗口的输入回放。保留 1920×1080 PNG，PR 中附关键画面 |
+| CDN 上传、投递、适配器或相关协议 | `be kiri cdn`。相同输入复用成功回执，纯界面或文档调整无需重跑容器 |
+| 桌面热更 | `be kiri windows` 和 `be kiri linux`。单平台修改只选对应项 |
+| 桌面包内容 | `be self-test` 检查文件清单。需要原生包验证时单列主机与产物 |
 
-`impact` 只分析引擎 Wang 依赖。脚本、配置和编辑器需要单独选例。详见[增量验证](docs/fast-dev.md)和 [Kiri 验证](docs/kiri.md)。请分别记录解释器、原生后端、容器、GPU 和真机的实际覆盖。缓存命中写明 key，受阻项给出报错和未验证范围。
+`impact` 分析源码中的 Wang 相对导入。配置和运行时数据仍需单独选例。详见[增量验证](docs/fast-dev.md)和 [Kiri 验证](docs/kiri.md)。请分别记录解释器、原生后端、容器、GPU 和真机的实际覆盖。缓存命中写明 key，受阻项给出报错和未验证范围。
 
 ## 提交与评审
 

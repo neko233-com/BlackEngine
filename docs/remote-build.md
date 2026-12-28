@@ -1,17 +1,21 @@
 # 内网远程构建与无窗口 CI/CD
 
-BlackEngine 内置跨电脑构建机制：编辑器启动后自动拉起受限 HTTP 构建服务，内网其他电脑可用密码触发打包、查询任务与下载产物；同一份任务契约在无编辑器 CLI / CI 下直接执行，不需要启动图形窗口。
+桌面编辑器默认只做本机构建，不安装 Worker，不随编辑器启动任何远程构建服务。已有的 `.be/remote-build.json` 也不会触发编辑器自动启动服务。
 
-## 编辑器启动即服务
+## 按需使用项目 Worker
 
-`scripts/editor.ps1` 启动编辑器前按 `<engine>/.be/remote-build.json` 拉起 `tools/remote-build.ps1 -Mode serve -OwnerPid <launcher pid>`，编辑器退出即停止并释放端口。缺省配置：
+打开 **Build Config → 管理 Worker → 复制 Agent 部署指引**。目标机 Agent 按需运行 `tools/config-worker.ps1 -ApplicationId <原工程包标识> -PrepareOnly`。启动时去掉 `-PrepareOnly` 并从构建机密钥管理器提供令牌。项目 Worker 只在回环地址监听，默认端口 6572。编辑器通过已登记的 HTTPS 地址同步缺失的代码与资源块，无需 SSH 或构建机上的游戏仓库。详见[源码与变体](../editor/docs/desktop-review.md#源码与变体)及[部署与注册](../editor/docs/desktop-review.md#注册和管理构建-worker)。
+
+## 独立 CI 服务
+
+下文描述源码版单独提供的通用 CI 服务。它与绑定工程的 Worker 分开，使用端口 6571。`be remote` 只查询配置，未配置时不会创建文件。缺省值如下。
 
 ```json
-{"format":"be.remote-build/1","enabled":true,"bind":"0.0.0.0","port":6571,"password":"root","token":"","allowLan":true}
+{"format":"be.remote-build/1","enabled":false,"bind":"127.0.0.1","port":6571,"password":"root","token":"","allowLan":false}
 ```
 
-- **默认密码为 `root`**，仅适用于可信内网；启动输出一次明确告警。生产内网请通过 `be remote config -Password <自定义密码>` 或配置文件修改，也可设置可选 `token`。
-- 独立启动 `be remote serve` 默认仅绑定 `127.0.0.1`；绑定非回环地址需配置 `allowLan=true` 或 `-AllowLan`。
+- 通过 `be remote config --password <自定义密码>` 或独立配置文件修改旧版默认密码。
+- 显式执行 `be remote serve --bind 127.0.0.1` 可单独启动 CI 服务。非回环监听要求显式指定绑定地址、`--allow-lan` 和非默认密码，旧配置中的全网卡地址不会自动生效。
 - 服务与产物均不包含凭据；不要将密码写入工程源码、导出包或发布清单。
 
 ## HTTP 契约（`be.remote-build/1`）
@@ -41,11 +45,11 @@ BlackEngine 内置跨电脑构建机制：编辑器启动后自动拉起受限 H
 ## CLI 与 CI 用法
 
 ```powershell
-pwsh -NoProfile -File ./tools/be.ps1 remote config -Password mypass
-pwsh -NoProfile -File ./tools/be.ps1 remote serve -AllowLan
+pwsh -NoProfile -File ./tools/be.ps1 remote config --password $env:BE_CI_PASSWORD
+pwsh -NoProfile -File ./tools/be.ps1 remote serve --bind 127.0.0.1
 pwsh -NoProfile -File ./tools/be.ps1 remote submit '{"action":"plan","target":"windows-x64"}'
-pwsh -NoProfile -File ./tools/be.ps1 remote request -Path /jobs
-pwsh -NoProfile -File ./tools/be.ps1 remote artifact -Job <id> -Out ./out.zip
+pwsh -NoProfile -File ./tools/be.ps1 remote request --path /jobs
+pwsh -NoProfile -File ./tools/be.ps1 remote artifact --job <id> --out ./out.zip
 
 # 无编辑器 CI/CD（与远程 worker 共用 src/tools/BuildCli.wang）
 pwsh -NoProfile -File ./tools/be.ps1 ci plan --target windows-x64

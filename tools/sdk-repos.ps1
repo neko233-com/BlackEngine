@@ -40,6 +40,10 @@ function Git-Command([string[]]$GitArgs, [string]$WorkDir = '') {
 }
 
 $selected = @($manifest.packages)
+if ($Action -ceq 'ensure' -and $Macro -ceq 'all') {
+    # Do not make the batch installer depend on an unpublished repository.
+    $selected = @($selected | Where-Object { $_['explicitOnly'] -ne $true })
+}
 if ($Macro -cne 'all') {
     $wanted = @($Macro -split ',' | ForEach-Object { $_.Trim() } | Where-Object { $_ -ne '' })
     $selected = @($manifest.packages | Where-Object { $wanted -ccontains $_.macro })
@@ -68,7 +72,7 @@ foreach ($pkg in $selected) {
         if ($item -isnot [IO.DirectoryInfo] -or $item.LinkType) { throw "symlink_rejected:$($pkg.repo)" }
         if (Test-Path -LiteralPath (Join-Path $dir '.git')) {
             $origin = (Git-Command @('remote','get-url','origin') $dir).Out
-            $head = (Git-Command @('rev-parse','--short','HEAD') $dir).Out
+            $head = (Git-Command @('rev-parse','--short','--verify','--quiet','HEAD') $dir).Out
             $dirty = ((Git-Command @('status','--porcelain') $dir).Out -ne '')
         }
     }

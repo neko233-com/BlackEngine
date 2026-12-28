@@ -1,6 +1,6 @@
 # BlackEngine 官方库门面 `be_stdlib`
 
-一个 import 拿到引擎高频能力。纯 Wang，无 host FFI，无顶层 `var`，AOT 安全。
+一个 import 拿到引擎高频能力。纯 Wang，无 host FFI。
 
 ```wang
 import "../src/lib/BeStdlib.wang" as be;   // 路径按当前文件目录解析
@@ -28,13 +28,13 @@ fn step(state: State, dt: float64) {
 | 序列化 | `SerObject` / `SerArray` / `SerPut*` / `SerPush*` / `SerParse` / `SerDump` / `SerGet*` / `SerLen` / `SerKeys` / `SerToJson` / `SerFromJson` | **新建** YAML 子集读写器 + **包装** `json.*` 值构造/取值。内建 `yaml.*` 未作为主路径（见 §3） |
 | 确定性随机 | `RngNew` / `RngNext` / `RngNextFast` / `RngInt` / `RngFloat` | **新建**。xorshift32（算术移位 + `core/Png.wang` 的 `xor32`）与 Park-Miller LCG，状态显式传入 |
 | 固定时钟 | `ClockNew` / `ClockNow` / `ClockAdvance` / `ClockNext` | **新建**。只读写注入的 `Clock.t`，不调用 `Time.NowMs` / `os.*` |
-| 日志 | `LogTrace/Debug/Info/Warn/Error` / `LogSetAppender` / `LogSetFormat` / `LogSetClock` | **包装** `log.*`。Wang 无用户变参函数，故 `{}` 占位用转义字面 `be \{\}` 包装单字符串消息 |
+| 日志 | `LogDebug/Info/Warn/Error`、`LogSetEnabled`、`LogEnabled`、`LogFields` | 使用 [Logger](engine-log.md) 的四个开关，默认只关闭 debug。独立运行时可显式选择 Wang appender。 |
 | 路径与 ID | `PathJoin` / `PathBase` / `PathExt` / `IdNew` / `IdNext` | **新建**。纯字符串处理 + 显式 `IdGen.counter` |
 | 基准 | `BenchMathOps` / `BenchRngOps` | **新建**。确定性 checksum，测试打印操作数 |
 
 ## 2. 设计约束如何落地
 
-- **零全局可变状态**：文件内只有 `let BE_SLASH` / `BE_BACKSLASH` / `BE_PAD_SPACES`（不可变字符串常量）。没有任何顶层 `var`，没有懒加载全局表。AOT 下 `let` 持有的可变对象不跨调用持久，因此 RNG/时钟/ID 全部用 `class` 实例显式传参。
+- RNG、时钟和 ID 使用显式传入的实例。日志开关、输出通道和待发送消息属于当前 Wang VM，不进入游戏存档或物理状态。
 - **帧内零分配**：`Coll*` / `Fmt*` / `Rng*` / `Clock*` / `Id*` 不新建容器；批量函数签名带 `out: List<T>`，先 `out.Clear()` 再复用。`SerDump` 会为键排序新建 scratch `List<string>`——序列化是离线/配置路径，不是每帧路径。
 - **确定性**：所有操作是 `(state, dt)` 式纯函数或对调用方状态对象的显式修改；没有墙钟、没有 `random.*` / `Math.Random`、没有 `uuid.*`。排序稳定，对象键显式排序，`FmtFixed` 定点渲染。
 - **后端显式报错/适配**：不使用任何 native 不支持的内建（见 §4），测试解释器 + native 双绿。
@@ -61,7 +61,7 @@ fn step(state: State, dt: float64) {
 
 ## 4. 边界与状态
 
-**包装既有能力**：`Math*` → `Bmath.wang` + `math.*`；`Log*` → `log.*`；`SerPut/Get/*` → `json.*` 构造器/取值器；`CollSortI64`、`RngNext` 内部的 XOR → `png.xor32`。
+**包装既有能力**：`Math*` → `Bmath.wang` + `math.*`；`Log*` → `Logger.wang`；`SerPut/Get/*` → `json.*` 构造器/取值器；`CollSortI64`、`RngNext` 内部的 XOR → `png.xor32`。
 
 **新建**：集合助手（排序/去重/批量变换/yaml 读写器）、格式化、xorshift/LCG、固定时钟、路径/ID、bench。
 
@@ -73,16 +73,15 @@ fn step(state: State, dt: float64) {
 - `Json.Keys` 顺序：native 保留插入序；门面显式排序。
 - `Map.get_or`：native AOT 结果错误；门面用 `has`/`get`。
 - `Set.values`：native AOT unsupported。
-- `Log.InfoFields` / `Log.Level`：native AOT unsupported。因此 `LogFields(msg, fields)` 与 `LogLevel()` 在 native **[blocked]**，解释器可用；测试未覆盖 native 这两项。
+- `LogFields` 通过 `Json.Stringify` 保留字段，跟随 info 开关。`LogLevel()` 仅反映 Wang 内置 appender 的阈值。请用 `LogEnabled(level)` 查询实际开关。
 - `Time.NowUs`：native AOT unsupported，所以性能测量用外部 `Stopwatch` 或解释器内 `Time.NowUs`（均不在测试断言里）。
 
 **[planned]**
 - YAML 多行块标量、锚点/别名、科学计数法浮点、非 2 空格缩进的复杂嵌套。
 - 安全随机（CSPRNG）：当前 RNG 仅用于确定性仿真/测试，不用于密钥或令牌。
-- `LogFields` 的 native AOT 支持（依赖 `wang_log_record` fields 句柄）。
 - `LogLevel()` 的 native 镜像。
 
-**未验证**：`LogFields` / `LogLevel` 在 native 的行为（已知 unsupported，故未跑）；wasm 后端（本次未跑，整合者如需请自行验证；旧 C++ emitter 已退役）；`RngFloat` 在极小/极大 seed 下的分布均匀性（只验证了范围与确定性，未做统计检验）。
+**未验证**：`LogLevel` 在 native 的行为；wasm 后端（本次未跑，整合者如需请自行验证；旧 C++ emitter 已退役）；`RngFloat` 在极小/极大 seed 下的分布均匀性（只验证了范围与确定性，未做统计检验）。
 
 ## 5. 验证证据
 

@@ -1,0 +1,235 @@
+// Hardware ray queries and three world-aligned radiance clipmaps.
+// The host binds an instance acceleration structure with per-triangle
+// attributes (float4 normal and float4 linear RGB plus material metadata).
+// Three signed RGB first moments in stacked Z slabs encode directional light.
+// Alpha of a probe is sky visibility. History is reprojected by integer
+// cell coordinates. The three volumes must have the same dimensions.
+@Version("1")
+
+pub fn Cell(position:float64, spacing:float64)->int64 {
+    Assert(spacing>0.0);
+    return Math.Floor(position/spacing) as int64;
+}
+
+pub fn HistoryIndex(index:int64, size:int64, current:int64, previous:int64)->int64 {
+    let old=index+current-previous;
+    if(index<0 || index>=size || old<0 || old>=size){return -1;}
+    return old;
+}
+
+pub fn Source()->string {
+    return r#"
+#include <metal_raytracing>
+using namespace raytracing;
+struct BERayFrame {
+    float4 origin[3]; // centre of voxel 0, spacing
+    float4 old[3];
+    float4 sun, intensity, sky, moving[3]; // final instance normal matrix
+    float4 cards,oldCards; // minimum brick index, world span
+    BEGrid grid;
+    BEWorld world;
+    uint4 frame; // sequence, reset flag, xz count, y count
+};
+struct BETriangle {float4 normal, material;};
+struct BETrace { float3 p,n,c; float distance,gloss; bool dynamic; };
+inline BETrace beIntersect(instance_acceleration_structure scene,float3 p,float3 d,float range,uint mask,constant BERayFrame& f){
+    intersector<triangle_data,instancing> tracer;
+    tracer.assume_geometry_type(geometry_type::triangle);
+    auto hit=tracer.intersect(ray(p,d,.035f,range),scene,mask);
+    BETrace t;
+    t.distance=-1;
+    if(hit.type==intersection_type::none)return t;
+    device const BETriangle *surface=(device const BETriangle*)hit.primitive_data;
+    t.distance=hit.distance;
+    t.p=p+d*t.distance;
+    t.n=surface->normal.xyz;
+    t.gloss=saturate(surface->normal.w);
+    t.dynamic=hit.instance_id==uint(f.moving[0].w);
+    if(t.dynamic)
+        t.n=f.moving[0].xyz*t.n.x+f.moving[1].xyz*t.n.y+f.moving[2].xyz*t.n.z;
+    if(dot(t.n,d)>0)t.n=-t.n;
+    t.c=surface->material.rgb;
+    return t;
+}
+inline float beVisibility(instance_acceleration_structure scene,float3 p,float3 d){
+    intersector<triangle_data,instancing> tracer;
+    tracer.assume_geometry_type(geometry_type::triangle);
+    tracer.accept_any_intersection(true);
+    return tracer.intersect(ray(p,d,.045f,340.f),scene,3).type==intersection_type::none?1.f:0.f;
+}
+inline float3 beProbeUV(float3 p,float4 o,constant BERayFrame& f){
+    return ((p-o.xyz)/o.w+.5)/float3(f.frame.zwz);
+}
+// L0 is mean radiance. Convolving the L1 projection with a normalized
+// cosine lobe gives 3 * (2/3) = 2 times the radiance first moment.
+inline float4 beIrradiance(float3 uv,float3 n,constant BERayFrame& f,texture3d<half> field,texture3d<half> moments){
+    float4 mean=float4(field.sample(beLinear,uv));
+    float halfCell=.5/float(f.frame.z);
+    uv.z=clamp(uv.z,halfCell,1.-halfCell)/3.;
+    float3 first=0;
+    for(int i=0;i<3;i++)
+        first+=n[i]*float3(moments.sample(beLinear,uv+float3(0,0,float(i)/3.)).rgb);
+    return float4(max(mean.rgb+2.*first,0.),mean.a);
+}
+inline float4 beGather(float3 p,float3 n,constant BERayFrame& f,texture3d<half> nearField,texture3d<half> farField,
+                       texture3d<half> nearMoments,texture3d<half> farMoments,
+                       texture3d<half> worldField,texture3d<half> worldMoments){
+    float3 a=beProbeUV(p,f.origin[0],f),b=beProbeUV(p,f.origin[1],f);
+    float3 edge=.5-abs(a-.5),farEdge=.5-abs(b-.5);
+    float fade=smoothstep(.025,.16,min(edge.x,min(edge.y,edge.z)));
+    float distant=smoothstep(.016,.1,min(farEdge.x,min(farEdge.y,farEdge.z)));
+    float4 outer=float4(f.sky.xyz*.56,.62);
+    if(distant<1){
+        float3 w=beProbeUV(p,f.origin[2],f);
+        float3 e=min(w,1.-w);
+        if(all(e>0))outer=mix(outer,beIrradiance(w,n,f,worldField,worldMoments),smoothstep(0.,.075,min(e.x,min(e.y,e.z))));
+    }
+    if(fade<1 && distant>0)outer=mix(outer,beIrradiance(b,n,f,farField,farMoments),distant);
+    if(fade<=0)return outer;
+    return mix(outer,beIrradiance(a,n,f,nearField,nearMoments),fade);
+}
+// Compute indirect radiance by gathering incident first-hit radiance
+// plus the preceding frame's diffuse solution at the hit. Stable rotating
+// strata cover the sphere. The cache never follows the display camera.
+kernel void beRayGather(instance_acceleration_structure scene [[buffer(0)]],
+                         constant BERayFrame& f [[buffer(1)]],
+                         constant uint& cascade [[buffer(2)]],
+                         texture3d<half> previous [[texture(0)]],
+                         texture3d<half,access::write> output [[texture(1)]],
+                         texture3d<half> oldMoments [[texture(2)]],
+                         texture3d<half,access::write> moments [[texture(3)]],
+                         texture3d<half> atlas [[texture(4)]],
+                         texture3d<half> sdf [[texture(5)]],
+                         texture3d<half> worldCards [[texture(6)]],
+                         texture3d<half> worldSdf [[texture(7)]],
+                         uint3 id [[thread_position_in_grid]]){
+    float4 origin=f.origin[cascade],old=f.old[cascade];
+    float3 p=origin.xyz+float3(id)*origin.w;
+    int3 oldID=int3(id)+int3(round((origin.xyz-old.xyz)/origin.w));
+    bool valid=f.frame.y==0 && all(oldID>=0) && all(oldID<int3(f.frame.zwz));
+    float4 last=0;
+    float3 first[3]={},prior[3]={};
+    uint3 slab=uint3(0,0,f.frame.z);
+    if(valid){
+        last=float4(previous.read(uint3(oldID)));
+        for(uint k=0;k<3;k++)prior[k]=float3(oldMoments.read(uint3(oldID)+slab*k).rgb);
+    }
+    if(valid && ((id.x+id.z*3+f.frame.x)&(cascade==2?7u:cascade==1?3u:1u))!=0){
+        for(uint k=0;k<3;k++)moments.write(half4(half3(prior[k]),0),id+slab*k);
+        output.write(half4(last),id);return;
+    }
+    float3 sum=0;
+    float open=0;
+    uint count=valid?8:16;
+    float phase=float(f.frame.x%256)*2.399963f;
+    for(uint i=0;i<count;i++){
+        float y=(float(i)+.5)*2.f/float(count)-1.f;
+        float angle=phase+float(i)*2.399963f;
+        float3 d=float3(cos(angle)*sqrt(1-y*y),y,sin(angle)*sqrt(1-y*y));
+        // Software distance tracing on alternating local directions. March
+        // into the static shell, then verify depth against the matching card.
+        // Preserve a hardware path for dynamic receivers and uncovered texels.
+        if(cascade==0 && (i&1)==0){
+            float t=beTraceDistance(sdf,f.grid,p,d,14.);
+            if(t>.12){
+                float3 candidate=p+d*(t+.32);
+                float3 center=f.grid.origin.xyz+float3(f.grid.dims.xyz)*.5/f.grid.origin.w;
+                float4 card=beCard(atlas,f.cards,candidate,-d,.44);
+                if(card.a>=0 && distance(candidate.xz,center.xz)>4.){
+                    sum+=card.rgb;
+                    for(int k=0;k<3;k++)first[k]+=card.rgb*d[k];
+                    continue;
+                }
+            }
+        }
+        // Trace a precise local segment first. The outer cascade uses
+        // software steps across pages and falls back on rejected samples.
+        BETrace hit=beIntersect(scene,p,d,cascade==2?20.:690.,3,f);
+        if(cascade==2 && hit.distance<0){
+            float t=beWorldTrace(worldSdf,f.world,p,d,20.,690.);
+            if(t>0){
+                float4 distant=beWorldCard(worldCards,f.world,p+d*(t+2.4),-d,3.3);
+                if(distant.a>=0){
+                    sum+=distant.rgb;
+                    for(int k=0;k<3;k++)first[k]+=distant.rgb*d[k];
+                    continue;
+                }
+            }
+            hit=beIntersect(scene,p+d*19.96,d,670.,3,f);
+        }
+        if(hit.distance<0){
+            float3 incoming=f.sky.xyz*(.35+.65*saturate(y));
+            sum+=incoming;
+            for(int k=0;k<3;k++)first[k]+=incoming*d[k];
+            open+=saturate(y)*4.;
+            continue;
+        }
+        if(!hit.dynamic){
+            float4 card=beCard(atlas,f.cards,hit.p,hit.n,.19);
+            if(card.a<0 && hit.distance>14.)card=beWorldCard(worldCards,f.world,hit.p,hit.n,1.55);
+            if(card.a>=0){
+                sum+=card.rgb;
+                for(int k=0;k<3;k++)first[k]+=card.rgb*d[k];
+                continue;
+            }
+        }
+        float3 at=hit.p+hit.n*.08;
+        float cosine=saturate(dot(hit.n,f.sun.xyz));
+        float visibility=cosine>0?beVisibility(scene,at,f.sun.xyz):0;
+        float3 uv=beProbeUV(at,old,f);
+        float3 bounce=f.sky.xyz*.22;
+        if(f.frame.y==0 && all(uv>0) && all(uv<1))
+            bounce=min(beIrradiance(uv,hit.n,f,previous,oldMoments).rgb,1.85)*.64;
+        float3 reflected=min(hit.c,.9)*(f.intensity.xyz*visibility*cosine+bounce);
+        float3 incoming=reflected+max(hit.c-1.,0.)*1.5;
+        sum+=incoming;
+        for(int k=0;k<3;k++)first[k]+=incoming*d[k];
+    }
+    float4 result=float4(sum,saturate(open/float(count))*count)/float(count);
+    float weight=cascade==0?.75:.68;
+    if(valid)result=mix(result,last,weight);
+    for(uint k=0;k<3;k++){
+        float3 value=first[k]/float(count);
+        if(valid)value=mix(value,prior[k],weight);
+        moments.write(half4(half3(value),0),id+slab*k);
+    }
+    output.write(half4(result),id);
+}
+inline float3 beRayReflection(instance_acceleration_structure scene,constant BERayFrame& f,
+                              texture3d<half> nearField,texture3d<half> farField,
+                              texture3d<half> nearMoments,texture3d<half> farMoments,
+                              texture3d<half> atlas,texture3d<half> worldCards,
+                              texture3d<half> worldField,texture3d<half> worldMoments,
+                              texture2d_array<half> sky,float3 origin,float3 rayDir,float3 miss,float roughness){
+    BETrace hit=beIntersect(scene,origin,rayDir,690.,1,f);
+    if(hit.distance<0)return miss;
+    float4 cached=beCard(atlas,f.cards,hit.p,hit.n,.16);
+    if(cached.a<0 && hit.distance>16.)cached=beWorldCard(worldCards,f.world,hit.p,hit.n,1.25);
+    float3 at=hit.p+hit.n*.07;
+    float3 lit=cached.rgb;
+    if(cached.a<0){
+        float cosine=saturate(dot(hit.n,f.sun.xyz));
+        float direct=cosine>0?beVisibility(scene,at,f.sun.xyz)*cosine:0;
+        float3 light=beGather(at,hit.n,f,nearField,farField,nearMoments,farMoments,worldField,worldMoments).rgb;
+        lit=min(hit.c,1.)*(f.intensity.xyz*direct+light)+max(hit.c-1.,0.)*1.7;
+    }
+    // A single bounded secondary specular path. The first segment ignores
+    // the emitter's instance, the return segment can see dynamic geometry.
+    if(hit.gloss>.6 && hit.distance<22. && roughness<.23){
+        float3 back=reflect(rayDir,hit.n);
+        BETrace other=beIntersect(scene,at,back,190.,3,f);
+        float3 reflected=beProbe(back,sky);
+        if(other.distance>=0){
+            float3 q=other.p+other.n*.07;
+            float3 gi=beGather(q,other.n,f,nearField,farField,nearMoments,farMoments,worldField,worldMoments).rgb;
+            float sun=max(dot(other.n,f.sun.xyz),0.);
+            if(sun>0)sun*=beVisibility(scene,q,f.sun.xyz);
+            reflected=min(other.c,1.)*(gi+sun*f.intensity.xyz)+max(other.c-1.,0.)*1.7;
+        }
+        float f0=.04+.96*pow(1.-saturate(dot(hit.n,-rayDir)),5.);
+        lit=mix(lit,reflected,f0*hit.gloss*hit.gloss);
+    }
+    return mix(lit,miss,saturate(roughness*roughness+hit.distance/970.));
+}
+"#;
+}

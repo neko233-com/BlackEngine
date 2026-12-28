@@ -1,0 +1,115 @@
+// Local development server. The editor owns the lifetime through its ticket.
+import os;
+import "NativeTools.wang" as cli;
+import "NativeBuild.wang" as build;
+import "DownloadStore.wang" as store;
+import "Host.wang" as host;
+@Version("1")
+fn Watch(path:string,parent:int64){
+    while(host.Exists(path)){
+        if(parent>0 && !host.IsWindows()){
+            var lib="libc.so.6";if(os.platform()=="macos"){lib="libSystem.B.dylib";}
+            if(Ptr.CallI32(Ptr.Resolve(lib,"kill"),parent,0)!=0){break;}
+        }
+        Time.SleepMs(150);
+    }
+    host.Exit(0);
+}
+fn Type(path:string,mode:string)->string{
+    let parts=path.Split(".");let ext=parts.Get(parts.Len()-1).ToLower();
+    if(mode=="feed" || mode=="auto"){
+        if(path=="manifest.txt" || path=="scene.txt" || path=="bundle.txt" || path=="texture.txt" || path=="audio.txt"){return "text/plain";}
+        if(parts.Len()==2 && cli.Hex(parts.Get(0),64) && "|becat|bechunk|bemesh|betex|beaudio|rgb|".Contains("|"+ext+"|")){return "application/octet-stream";}
+        if(mode=="feed"){return "";}
+    }
+    if(ext=="json"){return "application/json";}
+    if(ext=="txt"){return "text/plain; charset=utf-8";}
+    if(ext=="jpg" || ext=="jpeg"){return "image/jpeg";}
+    if(ext=="png" || ext=="gif" || ext=="bmp" || ext=="webp"){return "image/"+ext;}
+    if(ext=="mp4"){return "video/mp4";}
+    if(ext=="wav" || ext=="ogg"){return "audio/"+ext;}
+    if(ext=="mp3"){return "audio/mpeg";}
+    if(ext=="m4a"){return "audio/mp4";}
+    if(ext=="bin" || ext=="ab" || ext=="assetbundle"){return "application/octet-stream";}
+    if(mode=="static" || mode=="auto"){
+        if(ext=="html"){return "text/html; charset=utf-8";}
+        if(ext=="js" || ext=="mjs"){return "text/javascript";}
+        if(ext=="wasm"){return "application/wasm";}
+        if(ext=="css"){return "text/css";}
+        if(ext=="wgsl"){return "text/plain";}
+        if("|betex|beaudio|bemesh|wanglib|".Contains("|"+ext+"|")){return "application/octet-stream";}
+    }
+    return "";
+}
+fn Request(conn:int64,root:string,mode:string)->string{
+    var data="";
+    while(data.Len()<16384 && !data.Contains("\r\n\r\n")){
+        let chunk=Net.TcpRecv(conn,4096);if(chunk==""){break;}data+=chunk;
+    }
+    let line=data.Split("\r\n").Get(0).Split(" ");
+    if(line.Len()<3 || (line.Get(0)!="GET" && line.Get(0)!="HEAD")){
+        Net.TcpSend(conn,"HTTP/1.1 405 Method Not Allowed\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");return "405";
+    }
+    var path=line.Get(1).Split("?").Get(0);
+    if(path=="/"){path="/index.html";}
+    if(!path.StartsWith("/") || path.Len()>2048){return "400";}
+    path=path.Substr(1,path.Len()-1).Replace("%20"," ");
+    let file=root+"/"+path;let mime=Type(path,mode);
+    if(mime!="" && cli.Relative(path) && !path.StartsWith(".") && !path.Contains("/.") && !path.Contains("%") &&
+        store.Safe(file) && store.File(file)){
+        let snap=host.BoundedSnapshot(file,67108864,true,1);
+        if(!Ptr.IsNull(snap.data)){
+            Net.TcpSend(conn,"HTTP/1.1 200 OK\r\nConnection: close\r\nCache-Control: no-cache\r\nAccess-Control-Allow-Origin: *\r\nX-Content-Type-Options: nosniff\r\nContent-Type: "+mime+"\r\nContent-Length: "+ToString(snap.size)+"\r\n\r\n");
+            if(line.Get(0)=="GET"){
+                var i:int64=0;
+                while(i<snap.size){
+                    let count=Math.Imin(snap.size-i,65536);
+                    let bytesOut=Bytes.New(count as int32);
+                    for at in 0..count{bytesOut[at as int32]=Ptr.LoadU8(Ptr.Add(snap.data,i+at)) as int32;}
+                    Net.TcpSendBytes(conn,bytesOut);i+=count;
+                }
+            }
+            Ptr.Free(snap.data);return "200 "+path;
+        }
+    }
+    Net.TcpSend(conn,"HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n");return "404";
+}
+fn Listen(root:string,mode:string,port:string,signal:string){
+    let server=Net.TcpListen("127.0.0.1:"+port);
+    let ready="Hot server ready: http://127.0.0.1:"+port+"/\n";
+    Sys.OsStdioWrite("stdout",ready);
+    var total=ready.Len();
+    if(signal!="" && !host.CreateExclusive(signal+".log",ready)){cli.Fail("Cannot create server log");return;}
+    while(signal=="" || host.Exists(signal)){
+        let conn=Net.TcpAccept(server);
+        Net.SetTimeout(conn,5000);
+        let report=Request(conn,root,mode)+"\n";Net.Close(conn);
+        if(signal!="" && total<60000){host.AppendText(signal+".log",report);total+=report.Len();}
+    }
+    Net.Close(server);
+}
+fn Flag(args:List<string>,name:string,alias:string)->string{
+    let value=cli.Option(args,name);if(value!=""){return value;}return cli.Option(args,alias);
+}
+pub fn Run(args:List<string>){
+    var port=Flag(args,"--port","-Port");if(port==""){port="6570";}
+    var mode=Flag(args,"--mode","-Mode");if(mode==""){mode="auto";}
+    if(mode!="auto" && mode!="static" && mode!="feed" && mode!="cdn"){cli.Fail("Invalid serve mode");return;}
+    for ch in 0..port.Len(){if(!"0123456789".Contains(port.Substr(ch as int32,1))){cli.Fail("Invalid port");return;}}
+    if(port.Len()>5 || port.ToI64()<1024 || port.ToI64()>65535){cli.Fail("Expected port 1024..65535");return;}
+    let project=Flag(args,"--project","-Project");var path=Flag(args,"--root","-Root");
+    if(project!=""){
+        path=cli.Project(project)+"/.local-cdn-server";
+        if(!store.Safe(path) || !store.Ok(Sys.FsMkdirAll(path))){cli.Fail("Cannot create CDN folder");return;}
+    }
+    if(path==""){cli.Fail("Use --project PROJECT or --root DIRECTORY");return;}
+    let root=build.Absolute(path);
+    if(!store.Safe(root) || !host.PlainDirectory(root)){cli.Fail("Cannot serve this directory");return;}
+    let id=cli.Option(args,"--ticket");
+    if(id!=""){
+        let owner=cli.Option(args,"--owner");let flag="/tmp/be-cdn-"+id;
+        if(!cli.Hex(id,32) || !host.Exists(flag) || owner.Len()<1 || owner.Len()>10 || owner.ToI64()<2){cli.Fail("Missing editor ticket");return;}
+        let watcher=Task.Launch(Watch,flag,owner.ToI64());Listen(root,mode,port,flag);watcher.Join();return;
+    }
+    Listen(root,mode,port,"");
+}

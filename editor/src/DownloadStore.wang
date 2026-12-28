@@ -1,0 +1,255 @@
+// Native, project-independent tool acquisition. No script interpreter is used.
+import os;
+import "Host.wang" as host;
+@Version("1")
+
+pub fn Read(file:string)->string{return Str(Sys.FsReadText(file),"value");}
+pub fn Ok(r:json)->bool{return Json.AsBool(Json.Get(r,"ok"));}
+pub fn Str(j:json,key:string)->string{let v=Json.Get(j,key);if(Json.Type(v)=="string"){return Json.AsString(v);}return "";}
+pub fn Text(j:json,key:string,value:string){Json.Put(j,key,Json.FromString(value));}
+pub fn Parent(path:string)->string{
+    var at:int32=0;
+    for i in 0..path.Len(){if(path.Substr(i as int32,1)=="/"){at=i as int32;}}
+    return path.Substr(0,at);
+}
+pub fn File(path:string)->bool{let r=Sys.FsStat(path,false);return Ok(r) && Json.AsBool(Json.Get(r,"value.is_file"));}
+pub fn Path(path:string)->string{return path.Replace("\\","/");}
+pub fn Exe()->string{if(host.IsWindows()){return ".exe";}return "";}
+pub fn Cli(engine:string)->string{return engine+"/be"+Exe();}
+// Keep GUI workers isolated from the open project's filesystem context.
+pub fn Request(engine:string,action:string,id:string,consent:bool)->string{
+    let args:List<string> = ["download",action,id];
+    if(consent){args.Push("--accept-licenses");}
+    let output=Sys.Exec(Cli(engine),args,engine);
+    let body=Str(output,"stdout").Trim();
+    if(body.StartsWith("\{") && body.EndsWith("}")){
+        let rows=Json.Get(Json.Parse(body),"components");
+        if(Json.Type(rows)=="array" && Json.Len(rows)==1){return Json.Stringify(Json.Get(rows,"[0]"));}
+    }
+    let r=Json.Object();Text(r,"error","Download worker: "+Str(output,"stderr").Trim());
+    Text(r,"version","");Json.Put(r,"ready",Json.FromBool(false));Json.Put(r,"managed",Json.FromBool(false));
+    Json.Put(r,"supported",Json.FromBool(true));return Json.Stringify(r);
+}
+pub fn Root()->string{
+    let value=Path(host.Getenv("BLACKENGINE_RUNTIME_ROOT"));
+    if(value!=""){return value;}
+    var home=host.Getenv("HOME")+"/.local/share";
+    if(host.IsWindows()){home=Path(host.Getenv("LOCALAPPDATA"));}
+    else if(os.platform()=="macos"){home=host.Getenv("HOME")+"/Library/Application Support";}
+    else if(host.Getenv("XDG_DATA_HOME")!=""){home=host.Getenv("XDG_DATA_HOME");}
+    if(home=="" || home.StartsWith("/Library/") || home=="/.local/share"){return "";}
+    return home+"/BlackEngine/toolchains";
+}
+pub fn Safe(path:string)->bool{
+    if(path=="" || path.Contains("/../") || path.Contains("/./") || path.Contains("//") ||
+        path.Contains("\n") || path.Contains("\r") || path.EndsWith("/..") || path.EndsWith("/.")){return false;}
+    if(host.IsWindows()){
+        if(path.Len()<4 || path.Substr(1,2)!=":/" || path.Substr(2,path.Len()-2).Contains(":")){return false;}
+    }else if(!path.StartsWith("/") || path.Len()<2){return false;}
+    var part=path;
+    while(part.Len()>2){
+        let info=Sys.FsStat(part,false);
+        if(Ok(info) && Json.AsBool(Json.Get(info,"value.is_symlink"))){return false;}
+        if(host.IsWindows() && Ok(info) && !host.Exists(part)){return false;}
+        part=Parent(part);
+    }
+    return true;
+}
+pub fn Target()->string{
+    if(host.IsWindows()){return "windows-x64";}
+    if(os.platform()=="macos"){return "macos-arm64";}
+    if(Str(Sys.Exec("/usr/bin/uname",["-m"],"/"),"stdout").Trim()=="aarch64"){return "linux-arm64";}
+    return "linux-x64";
+}
+pub fn System(name:string)->string{
+    if(host.IsWindows()){return Path(host.Getenv("SystemRoot"))+"/System32/"+name+".exe";}
+    return "/usr/bin/"+name;
+}
+pub fn Run(program:string,args:List<string>,cwd:string)->string{
+    let r=Sys.Exec(program,args,cwd);
+    if(Json.Type(Json.Get(r,"code"))=="int" && Json.AsI64(Json.Get(r,"code"))==0){return "";}
+    var msg=Str(r,"stderr").Trim();
+    if(msg==""){msg=Str(r,"stdout").Trim();}
+    if(msg.Len()>512){msg=msg.Substr(msg.Len()-512,512);}
+    return program+" failed "+msg;
+}
+pub fn Digest(file:string)->string{
+    if(!File(file)){return "";}
+    var exe=System("shasum");
+    let args:List<string> = List.New();
+    if(host.IsWindows()){exe=System("certutil");args.Push("-hashfile");args.Push(file);args.Push("SHA256");}
+    else{
+        if(os.platform()=="macos"){args.Push("-a");args.Push("256");}else{exe=System("sha256sum");}
+        args.Push(file);
+    }
+    let r=Sys.Exec(exe,args,Parent(file));
+    if(Json.AsI64(Json.Get(r,"code"))!=0){return "";}
+    for line in Str(r,"stdout").Trim().Split("\n"){
+        var hash=line.Trim().ToLower();
+        if(host.IsWindows()){hash=hash.Replace(" ","");}
+        if(hash.Len()>=64){
+            hash=hash.Substr(0,64);
+            var valid=true;
+            for i in 0..64{if(!"0123456789abcdef".Contains(hash.Substr(i as int32,1))){valid=false;}}
+            if(valid){return hash;}
+        }
+    }
+    return "";
+}
+pub fn Get(engine:string,mirror:string,name:string,url:string,sha:string,out:string)->string{
+    if(sha.Len()!=64 || name=="" || name.Contains("/") || name.Contains("\\") || name.Contains("..")){return "Invalid release lock";}
+    var from=url;
+    var local="";
+    if(mirror!=""){
+        if(mirror.StartsWith("https://")){from=mirror+"/"+name;}
+        else if(Safe(mirror)){local=mirror+"/"+name;}
+        else{return "Expected HTTPS or absolute mirror directory";}
+    }else if(File(Parent(engine)+"/"+name)){local=Parent(engine)+"/"+name;}
+    else if(File(host.Getenv("HOME")+"/Downloads/"+name)){local=host.Getenv("HOME")+"/Downloads/"+name;}
+    if(local!=""){
+        if(!File(local) || !Ok(Sys.FsCopy(local,out))){return "Missing archive: "+name;}
+    }else{
+        if(host.Getenv("BLACKENGINE_OFFLINE")=="1"){return "Offline: supply "+name;}
+        if(!from.StartsWith("https://")){return "Invalid HTTPS origin";}
+        let fail=Run(System("curl"),["-q","-fsSL","--proto","=https","--proto-redir","=https","--retry","2","--max-time","900","--output",out,from],Parent(out));
+        if(fail!=""){return "Download "+name+" failed. "+fail;}
+    }
+    if(Digest(out)!=sha){return "SHA-256 mismatch: "+name;}
+    return "";
+}
+pub fn Unpack(file:string,folder:string,zip:bool)->string{
+    if(!Ok(Sys.FsMkdirAll(folder))){return "Cannot create extraction directory";}
+    if(zip && !host.IsWindows()){return Run(System("unzip"),["-q",file,"-d",folder],folder);}
+    return Run(System("tar"),["-xf",file,"-C",folder],folder);
+}
+pub fn Ids()->List<string>{
+    let result:List<string> = ["wang","web","android","android-sdk","ios","xcodegen","xcode","simulator","live2d","live2d-web","node"];
+    if(host.IsWindows()){result.Push("windows-embed");}
+    return result;
+}
+pub fn Valid(id:string)->bool{
+    for name in Ids(){if(name==id){return true;}}
+    return false;
+}
+pub class Item{
+    id:string;version:string;dir:string;file:string;url:string;sha:string;entry:string;inner:string;
+    engine:string;target:string;expected:string;second:string;extra:string;
+    pub fn Available()->bool{
+        if(self.id=="ios" || self.id=="xcodegen" || self.id=="simulator" || self.id=="xcode"){return self.target=="macos-arm64";}
+        if(self.id=="android-sdk"){return self.target!="linux-arm64";}
+        return self.sha.Len()==64;
+    }
+    pub fn Marker()->string{return "be.managed/1 "+self.id+" "+self.sha;}
+    pub fn Owned()->bool{return Safe(self.dir) && File(self.dir+"/.be-managed") && Read(self.dir+"/.be-managed")==self.Marker();}
+    pub fn Check(folder:string)->bool{
+        if(self.id=="windows-embed" && Digest(folder+"/wang_embed.h")!=SdkHash(self.engine,self.id,"wang_embed.h")){return false;}
+        if(self.id=="live2d" && Digest(folder+"/bundle/PurismCoreBundle.h")!="56387c85c5978da63e364492bb50ecd4220f9998e27a376691d15c1de51c3913"){return false;}
+        let path=folder+"/"+self.entry;
+        if(!Safe(path) || !File(path)){return false;}
+        var verify=self.expected;
+        if(verify=="" && File(folder+"/.be-sha256")){verify=Read(folder+"/.be-sha256");}
+        if(verify=="" && self.id=="node" && File(folder+"/be-node.sha256")){verify=Read(folder+"/be-node.sha256");}
+        if(verify.Len()!=64 || Digest(path)!=verify){return false;}
+        if(self.second!="" && (!Safe(folder+"/"+self.second) || Digest(folder+"/"+self.second)!=self.extra)){return false;}
+        return true;
+    }
+}
+// Directory mirrors use the official asset names verbatim. Keep compiler
+// and native SDK routing separate from the third-party tool mirrors.
+pub fn WangMirror()->string{
+    var value=Path(host.Getenv("BLACKENGINE_WANG_MIRROR"));
+    if(value==""){value=Path(host.Getenv("BLACKENGINE_MIRROR"));}
+    return value;
+}
+pub fn ReleaseAsset(pin:json,version:string,file:string)->string{
+    if(Str(pin,"version")!=version || Str(pin,"tag")!="v"+version || file=="" || file.Contains("/") || file.Contains("..")){return "";}
+    return "https://github.com/neko233-com/wang-mig/releases/download/v"+version+"/"+file;
+}
+// Json.Get treats dots as path separators. Normalize only flat filename keys.
+pub fn FlatFiles(table:json)->json{
+    return Json.Parse(Json.Stringify(table).Replace(".","_"));
+}
+pub fn SdkHash(engine:string,id:string,file:string)->string{
+    let lock=Json.Parse(Read(engine+"/platforms/runtime.lock.json"));
+    let files=FlatFiles(Json.Get(lock,"modules."+id+".entries"));
+    return Str(Json.Get(files,file.Replace(".","_")),"sha256");
+}
+pub fn Spec(engine:string,id:string)->Item{
+    let target=Target();let root=Root();
+    let d=new Item{id:id,version:"",dir:"",file:"",url:"",sha:"",entry:"",inner:"",target:target,engine:engine,expected:"",second:"",extra:""};
+    if(!Valid(id)){return d;}
+    let catalog=Json.Parse(Read(engine+"/tools/downloads.lock.json"));
+    if(id=="live2d" || id=="live2d-web"){
+        d.inner="PurismCore-v1.1.0";d.version="1.1.0";
+        d.dir=root+"/platforms/"+id+"/purism-1.1.0-"+target;
+        d.second="LICENSE";d.extra="0c420f717a04a7bbc4cd3c652c83e77d0d7883a14b363d60af94ff6cdf3b7768";
+        d.sha="ae1b32af28a06b27f47cda61f8b5f5d4caa047dc856cdde1d6d839b850b6a70c";
+        if(id=="live2d-web"){
+            d.inner+="-Web";d.entry="Core/purismcore.js";
+            d.expected="48ce3fcad8e420c4870d4c7895bafa490527dec21901f965b3ac158554f5de79";
+            d.sha="ee229d1b28c33a9f57f02c777f8633141042cd771e5e47bf4795ba345b3a0b39";
+        }else if(target=="macos-arm64"){
+            d.entry="dll/macos/arm64/libPurismCore.1.1.0.dylib";
+            d.expected="bd122384f172118d458c119cc2c8a7a48beef4a3b1e06f2d9bf51542a297dcd5";
+        }else if(target=="windows-x64"){
+            d.entry="dll/windows/x86_64/PurismCore.dll";
+            d.expected="261c484adfea81cf59eb2aaa051b55be3a8576567b7285c770c194a79df4f6af";
+        }else{d.sha="";}
+        d.file=d.inner+".zip";d.url="https://github.com/SakuraMotion/PurismCore/releases/download/v1.1.0/"+d.file;
+    }else if(id=="wang"){
+        let pin=Json.Parse(Read(engine+"/editor/wang-release.json"));
+        let platform=Json.Get(Json.Get(pin,"assets"),target);
+        d.file=Str(platform,"archive");d.version=Str(pin,"version");d.sha=Str(platform,"archiveSha256");
+        d.expected=Str(platform,"compilerSha256");d.entry="wang"+Exe();
+        d.extra=Str(platform,"hostSha256");
+        if(d.extra!=""){d.second="libwang_host.dylib";if(host.IsWindows()){d.second="wang_host.dll";}}
+        d.dir=root+"/compilers/"+target+"/"+d.expected;
+        d.url=ReleaseAsset(pin,d.version,d.file);
+    }else if(id=="android" || id=="ios" || id=="web" || id=="windows-embed"){
+        let lock=Json.Parse(Read(engine+"/platforms/runtime.lock.json"));
+        let pin=Json.Parse(Read(engine+"/editor/wang-release.json"));
+        let module=Json.Get(lock,"modules."+id);
+        d.file=Str(module,"file");d.sha=Str(module,"sha256");d.version=Str(lock,"version");
+        if(d.version!=Str(pin,"version") || Str(lock,"commit")!=Str(pin,"commit") ||
+            Str(lock,"headerSha256")!=Str(pin,"headerSha256") || Json.AsI64(Json.Get(lock,"abi"))!=Json.AsI64(Json.Get(pin,"abi"))){
+            d.sha="";return d;
+        }
+        if(id=="web" || id=="windows-embed"){
+            let hashes=FlatFiles(Json.Get(pin,"archives"));
+            if(Str(hashes,d.file.Replace(".","_"))!=d.sha){d.sha="";return d;}
+            d.url=ReleaseAsset(pin,d.version,d.file);
+            if(id=="web"){d.entry="wang_wasm.wasm";d.second="wang_embed.wasm";}
+            else{d.entry="wang_embed.dll";d.second="wang_embed.dll.lib";}
+        }else{
+            let release=Str(Json.Parse(Read(engine+"/distribution.json")),"release");
+            d.url="https://github.com/neko233-com/BlackEngine/releases/download/v"+release+"/"+d.file;
+            if(id=="android"){d.entry="arm64-v8a/libwang_embed.so";d.second="x86_64/libwang_embed.so";}
+            else{d.entry="aarch64-apple-ios/libwang_embed.a";d.second="aarch64-apple-ios-sim/libwang_embed.a";}
+        }
+        d.dir=root+"/platforms/"+id+"/"+d.sha;
+        let files=FlatFiles(Json.Get(module,"entries"));
+        d.expected=Str(Json.Get(files,d.entry.Replace(".","_")),"sha256");
+        d.extra=Str(Json.Get(files,d.second.Replace(".","_")),"sha256");
+        if(d.expected.Len()!=64 || d.extra.Len()!=64 || d.url==""){d.sha="";}
+    }else if(id=="android-sdk"){
+        let sdk=Json.Parse(Read(engine+"/tools/android/android-toolchain.json"));
+        d.version="35";d.dir=root+"/.env_local/android/toolchain";d.entry="tools/bundletool/"+Str(sdk,"bundletool.name");
+        let existing=Path(host.Getenv("BLACKENGINE_ANDROID_ROOT"));
+        if(existing!="" && Safe(existing)){d.dir=existing+"/.env_local/android/toolchain";}
+        d.expected=Str(sdk,"bundletool.sha256");d.sha=Crypto.Sha256(Json.Stringify(sdk));
+    }else if(id=="simulator" || id=="xcode"){d.version="iOS";}
+    else{
+        var row=Json.Get(Json.Get(catalog,id),target);
+        if(id=="xcodegen"){row=Json.Get(catalog,id);}
+        d.file=Str(row,"name");d.sha=Str(row,"sha256");
+        if(id=="node"){
+            d.version="22.22.0";d.inner=d.file.Replace(".tar.gz","").Replace(".zip","");
+            d.entry="bin/node";if(host.IsWindows()){d.entry="node.exe";}
+            d.dir=root+"/host/"+d.inner;d.url="https://nodejs.org/dist/v"+d.version+"/"+d.file;
+        }else{
+            d.version="2.49.1";d.dir=root+"/host/xcodegen-"+d.version;d.inner="xcodegen";d.entry="bin/xcodegen";d.url=Str(row,"url");
+            d.expected="d89afcc689615bfd22b84f36c429d873a636884f5c5576db8b1004d2d3c3f663";
+        }
+    }
+    return d;
+}

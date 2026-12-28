@@ -1,10 +1,9 @@
-// BlackEngine — Windows x64 Player（MSI + 源包 + 引擎包），需 Windows + pwsh 7.5+。
 import { definePipeline, parameter, step, stage } from '@buildworld/pipeline'
 
 export default definePipeline({
   name: 'blackengine-windows',
   description: 'BlackEngine Windows x64 player/release pipeline',
-  artifacts: ['build/ci/*.json', 'build/ci/artifacts/*/*', 'build/ci/hot/*', 'build/ci/*/*.json', 'build/ci/*/artifacts/*/*', 'build/ci/*/hot/*'],
+  artifacts: ['build/ci/**/*.json', 'build/ci/**/artifacts/**/*', 'build/ci/artifacts/*/*', 'build/ci/hot/*', 'build/ci/*/*.json', 'build/ci/*/artifacts/*/*', 'build/ci/*/hot/*'],
   timeoutSec: 7200,
   disableConcurrent: true,
   parameters: [
@@ -23,24 +22,11 @@ export default definePipeline({
     parameter('VERIFY_INSTALL', 'boolean', { default: false, description: 'MSI 安装并卸载回读（需要本机可写 Program Files）' }),
   ],
   stages: [
-    stage('host-check', step('windows-pwsh', 'pwsh', `
-$ErrorActionPreference = 'Stop'
-$v = [version]$PSVersionTable.PSVersion
-Write-Host "pwsh $($v.ToString())"
-if (-not $IsWindows) { Write-Error 'Windows host required'; exit 1 }
-if ($v -lt [version]'7.5') { Write-Error 'pwsh >= 7.5 required'; exit 1 }
+    stage('ci', step('wang-dispatch', 'bash', `
+set -eu
+compiler="$WANG_EXE"
+test -f "$compiler"
+exec "$compiler" run tools/be.wang -- ci run --stage-env WINDOWS_STAGE
 `)),
-    stage('ci', step('dispatcher', 'pwsh', `
-$ErrorActionPreference = 'Stop'
-$pwsh = if ([Environment]::ProcessPath) { [Environment]::ProcessPath } else { (Get-Process -Id $PID).Path }
-$a = @('run', '-Stage', $env:WINDOWS_STAGE, '-Env', $env:DEPLOY_ENV, '-Jobs', $env:JOBS)
-if ($env:PROJECT_DIR) { $a += @('-Project', $env:PROJECT_DIR) }
-if ($env:VERSION) { $a += @('-Version', $env:VERSION) }
-if ($env:UPDATE_URL) { $a += @('-UpdateUrl', $env:UPDATE_URL) }
-if ($env:PUBLIC_KEY) { $a += @('-PublicKey', $env:PUBLIC_KEY) }
-if ($env:VERIFY_INSTALL -eq 'true' -and @('windows', 'windows-release') -contains $env:WINDOWS_STAGE) { $env:BE_VERIFY_INSTALL = '1' }
-& $pwsh -NoProfile -NonInteractive -File ci/blackengine-ci.ps1 @a
-exit $LASTEXITCODE
-`), { dependsOn: ['host-check'] }),
   ],
 })

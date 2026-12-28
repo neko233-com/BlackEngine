@@ -22,7 +22,7 @@ const allowedBackends = ['auto', 'metal', 'webgpu', 'webgl2'];
 const graphicsPriority = ['metal', 'webgpu', 'webgl2'];
 const knownMacros = Object.freeze([
   'SDK_ALIPAY', 'SDK_GOOGLE_PLAY', 'SDK_IOS', 'SDK_MINIGAME_WX',
-  'SDK_PHONE_LOGIN', 'SDK_TAPTAP', 'SDK_TENCENT'
+  'SDK_PHONE_LOGIN', 'SDK_TAPTAP', 'SDK_TENCENT', 'SDK_WWISE'
 ]);
 const allowedMacros = Object.freeze(['SDK_TAPTAP']);
 const forbidden = /(?:appsecret|client[_-]?secret|clienttoken|accesstoken|auth[_-]?token|apikey|privatekey|password|authorization\s*:)/i;

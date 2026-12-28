@@ -1,0 +1,361 @@
+import gui;
+import "../../../../src/render/RealtimeGi.wang" as grid;
+import "../../../../src/render/RealtimeGiMesh.wang" as voxel;
+import "../../../../src/graphics/ShadowMapGL.wang" as shadow;
+import "Lighting.wang" as lighting;
+import "../../../../src/graphics/DesktopGL.wang" as gl;
+import "../../../asset-library/src/Fbx.wang" as fbx;
+import "../../../asset-library/src/FbxMesh.wang" as mesh;
+import "../../../../src/render/MeshIndex.wang" as index;
+
+@Version("1")
+
+// Only the bundled texture names are allowed. Ignore absolute authoring paths.
+fn TextureName(name:string) -> string {
+    if (name=="arm_mat_pale") { return "Gloves"; }
+    if (name=="MI_Trim_03_Cables" || name=="MI_Trim_03_Cables_Blue") { return "Trim_03_Cables"; }
+    if (name=="MI_Trim_01") { return "Trim_01_BaseColor_Red"; }
+    if (name=="MI_Trim_02") { return "Trim_02_BaseColor_Red"; }
+    if (name=="MI_Trim_03") { return "Trim_03_BaseColor"; }
+    if (name=="MI_Trim_03_Dark") { return "Trim_03_Cables"; }
+    if (name=="MI_Decal_Red" || name=="M_Decal_White") { return "Decals"; }
+    if (name=="MI_Guns_Batch1") { return "Guns_Batch1_BaseColor"; }
+    if (name=="MI_Enemies") { return "Enemies_BaseColor"; }
+    if (name=="MI_Props_Batch2") { return "Props_Batch2_BaseColor"; }
+    if (name=="MI_Props_Batch1") { return "Props_Batch1_BaseColor"; }
+    if (name=="M_Light") { return "Trim_01_BaseColor_Red"; }
+    Panic("Unknown station material "+name);
+    return "";
+}
+
+fn Float(dst:ptr,x:float64) {
+    Assert(x>= -100000.0 && x<=100000.0);
+    Ptr.StoreI32(dst,Math.Float32ToBits(x as float32) as int64);
+}
+
+class Surface {
+    texture:int32;
+    bump:int32;
+    orm:int32;
+    material:float64;
+    reflectance:int64;
+    vertices:ptr;
+    packed:index.Packed;
+    count:int64;
+}
+
+// The animated QuadShell bind mesh uses Z up in metres. The static Unity
+// exports use Y up in centimetres. Convert once, retaining all UV seams.
+fn Upload(part:mesh.Part,tex:int32,bump:int32,orm:int32,zUp:bool,reflectance:int64) -> Surface {
+    let count=part.points.Len();
+    Assert(index.Valid(count,32) && count%3==0);
+    let vertices=Ptr.Alloc((count as int64)*32);
+    var i:int32=0;
+    while (i<count) {
+        let p=Ptr.Add(vertices,(i as int64)*32);
+        let xyz=part.positions;
+        let n=part.normals;
+        let k=i*3;
+        if (zUp) {
+            Float(p,xyz.Get(k));
+            Float(Ptr.Add(p,4),xyz.Get(k+2));
+            Float(Ptr.Add(p,8),-xyz.Get(k+1));
+            Float(Ptr.Add(p,12),n.Get(k));
+            Float(Ptr.Add(p,16),n.Get(k+2));
+            Float(Ptr.Add(p,20),-n.Get(k+1));
+        } else {
+            Float(p,xyz.Get(k)*0.01);
+            Float(Ptr.Add(p,4),xyz.Get(k+1)*0.01);
+            Float(Ptr.Add(p,8),xyz.Get(k+2)*0.01);
+            Float(Ptr.Add(p,12),n.Get(k));
+            Float(Ptr.Add(p,16),n.Get(k+1));
+            Float(Ptr.Add(p,20),n.Get(k+2));
+        }
+        Float(Ptr.Add(p,24),part.uv.Get(i*2));
+        Float(Ptr.Add(p,28),1.0-part.uv.Get(i*2+1));
+        i+=1;
+    }
+    var kind=0.0;
+    if (part.material=="M_Light") { kind=1.0; }
+    if (part.material=="M_Decal_White") { kind=2.0; }
+    if (part.material=="MI_Decal_Red") { kind=3.0; }
+    return new Surface {texture:tex,bump:bump,orm:orm,material:kind,reflectance:reflectance,vertices:vertices,packed:index.Compact(vertices,count,32),count:count};
+}
+
+// Column-major model matrix. Positive yaw turns the local X axis toward Z.
+pub fn Place(m:ptr,x:float64,y:float64,z:float64,yaw:float64,width:float64,height:float64,depth:float64) {
+    let c=Math.Cos(yaw);
+    let s=Math.Sin(yaw);
+    Ptr.StoreF64(m,c*width);
+    Ptr.StoreF64(Ptr.Add(m,16),s*width);
+    Ptr.StoreF64(Ptr.Add(m,40),height);
+    Ptr.StoreF64(Ptr.Add(m,64),-s*depth);
+    Ptr.StoreF64(Ptr.Add(m,80),c*depth);
+    Ptr.StoreF64(Ptr.Add(m,96),x);
+    Ptr.StoreF64(Ptr.Add(m,104),y);
+    Ptr.StoreF64(Ptr.Add(m,112),z);
+    Ptr.StoreF64(Ptr.Add(m,120),1.0);
+}
+
+fn ReadFloat(p:ptr)->float64 { return Math.Float32FromBits(Ptr.LoadI32(p) as uint32) as float64; }
+
+// Static station pieces are reused in the light, reflection and camera passes.
+// Pack a draw per material at load. Register the source transforms with GI first, then
+// apply the inverse transpose to normals under non-uniform scale.
+fn BakeInstance(dst:ptr,indices:ptr,part:Surface,m:ptr,instance:int32) {
+    let first=part.packed.unique*instance;
+    let a=Ptr.LoadF64(m); let b=Ptr.LoadF64(Ptr.Add(m,16));
+    let h=Ptr.LoadF64(Ptr.Add(m,40));
+    let c=Ptr.LoadF64(Ptr.Add(m,64)); let d=Ptr.LoadF64(Ptr.Add(m,80));
+    let x=Ptr.LoadF64(Ptr.Add(m,96));let y=Ptr.LoadF64(Ptr.Add(m,104));let z=Ptr.LoadF64(Ptr.Add(m,112));
+    let w2=a*a+b*b;let d2=c*c+d*d;
+    Assert(w2>0.0 && d2>0.0 && h!=0.0);
+    var i:int64=0;
+    while (i<part.packed.unique) {
+        let from=Ptr.Add(part.vertices,32*i);
+        let to=Ptr.Add(dst,32*(first+i));
+        let px=ReadFloat(from); let py=ReadFloat(Ptr.Add(from,4)); let pz=ReadFloat(Ptr.Add(from,8));
+        let nx=ReadFloat(Ptr.Add(from,12))/w2;
+        let ny=ReadFloat(Ptr.Add(from,16))/h;
+        let nz=ReadFloat(Ptr.Add(from,20))/d2;
+        Float(to,x+a*px+c*pz); Float(Ptr.Add(to,4),y+h*py); Float(Ptr.Add(to,8),z+b*px+d*pz);
+        Float(Ptr.Add(to,12),a*nx+c*nz); Float(Ptr.Add(to,16),ny); Float(Ptr.Add(to,20),b*nx+d*nz);
+        Ptr.StoreI64(Ptr.Add(to,24),Ptr.LoadI64(Ptr.Add(from,24)));
+        i+=1;
+    }
+    i=0;
+    while (i<part.count) {
+        let id=Ptr.LoadI32(Ptr.Add(part.packed.indices,i*4));
+        Ptr.StoreI32(Ptr.Add(indices,4*(instance*part.count+i)),first+id);
+        i+=1;
+    }
+}
+
+pub class Model {
+    parts:List<Surface>;
+    transforms:List<ptr>;
+
+    // Static meshes use exactly the same indexed positions and transforms
+    // as the color pass. Ignore decal overlays for occupancy.
+    pub fn Register(world:grid.Volume) {
+        for i in 0..self.parts.Len() {
+            let part=self.parts.Get(i);
+            if (part.material<2.0) {
+                for j in 0..self.transforms.Len() {
+                    let m=self.transforms.Get(j);
+                    var value=grid.Material(part.reflectance,0.0);
+                    if (part.material==1.0) {
+                        value=grid.Material(0xff400b,4.0);
+                        if (Ptr.LoadF64(Ptr.Add(m,104))>2.0) { value=grid.Material(0x66bfff,4.5); }
+                    }
+                    voxel.Indexed(world,m,part.vertices,part.packed.unique,32,part.packed.indices,part.count,value,false);
+                }
+            }
+        }
+    }
+
+    pub fn Batch() {
+        let copies=self.transforms.Len();
+        if (copies<=1) { return; }
+        for i in 0..self.parts.Len() {
+            let part=self.parts.Get(i);
+            let total=part.count*copies;
+            let unique=part.packed.unique*copies;
+            Assert(index.Valid(total,4) && index.Valid(unique,32));
+            let data=Ptr.Alloc(32*unique);
+            let ids=Ptr.Alloc(4*total);
+            for j in 0..copies { BakeInstance(data,ids,part,self.transforms.Get(j),j); }
+            part.packed.Dispose();
+            Ptr.Free(part.vertices);
+            part.packed=new index.Packed {unique:unique,vertexBytes:32*unique,indexBytes:4*total,indices:ids,sorted:false};
+            part.vertices=data;
+            part.count=total;
+        }
+        for i in 0..copies { Ptr.Free(self.transforms.Get(i)); }
+        self.transforms.Clear();
+        self.Add(0.0,0.0,0.0,0.0,1.0,1.0,1.0);
+    }
+
+    pub fn Add(x:float64,y:float64,z:float64,yaw:float64,width:float64,height:float64,depth:float64) {
+        let m=Ptr.Alloc(128);
+        Place(m,x,y,z,yaw,width,height,depth);
+        self.transforms.Push(m);
+    }
+
+    pub fn Pose(x:float64,y:float64,z:float64,yaw:float64,scale:float64) {
+        Place(self.transforms.Get(0),x,y,z,yaw,scale,scale,scale);
+    }
+}
+
+pub class Library {
+    models:List<Model>;
+    textures:Map<string,int32>;
+    images:List<gui.Texture>;
+    averages:List<int64>;
+    shader:gui.MeshShader;
+    caster:gui.MeshShader;
+    shadows:shadow.MapTarget;
+    coords:ptr;
+    enable:ptr;
+    unit:ptr;
+    parameter:ptr;
+    bind:ptr;
+
+    fn Texture(v:gui.Ui,name:string) -> int32 {
+        if (self.textures.Has(name)) { return self.textures.Get(name); }
+        let path="assets/Textures/T_"+name+".png";
+        let tex=gui.texture_for(v,path);
+        if (tex.width<=0 || tex.height<=0) { Panic("Cannot load "+path); }
+        var mip=gl.Proc("glGenerateMipmapEXT");
+        if (Ptr.IsNull(mip)) { mip=gl.Proc("glGenerateMipmap"); }
+        if (Ptr.IsNull(mip)) { Panic("FPS requires GL mipmap generation"); }
+        Ptr.CallVoid(gui.gl_proc("glBindTexture"),3553,tex.image.id);
+        Ptr.CallVoid(mip,3553);
+        Ptr.CallVoid(self.parameter,3553,10241,9987); // Linear mipmaps for minification.
+        let id=self.images.Len();
+        self.textures.Set(name,id);
+        self.images.Push(tex);
+        // Read the final generated 1x1 mip once at load, never in the frame loop.
+        var side=Math.Imax(tex.width,tex.height);
+        var level:int32=0;
+        while (side>1) { side=side/2; level+=1; }
+        let rgb=Ptr.Alloc(4);
+        Ptr.CallVoid(gui.gl_proc("glGetTexImage"),3553,level,6408,5121,rgb);
+        var value:int64=0;
+        for channel in 0..3 {
+            let encoded=Ptr.LoadU8(Ptr.Add(rgb,channel));
+            value=value*256+encoded*encoded/255;
+        }
+        Ptr.Free(rgb);
+        self.averages.Push(value);
+        return id;
+    }
+
+    pub fn Load(v:gui.Ui,name:string) -> Model {
+        let path="assets/"+name+".fbx";
+        let data=Sys.FsReadByteBuf(path);
+        let source=mesh.Read(fbx.ReadMesh(data));
+        if (!source.ok) { Panic(path+" "+source.error); }
+        let model=new Model {parts:List.New(),transforms:List.New()};
+        var i:int32=0;
+        while (i<source.parts.Len()) {
+            let part=source.parts.Get(i);
+            let material=TextureName(part.material);
+            let tex=self.Texture(v,material);
+            var bump:int32= -1;
+            var orm=tex;
+            if (material!="Gloves" && material!="Decals" && material!="Props_Batch1_BaseColor" && part.material!="M_Light") {
+                let family=material.Replace("_BaseColor_Red","").Replace("_BaseColor","").Replace("_Cables","");
+                bump=self.Texture(v,family+"_Normal");
+                orm=self.Texture(v,family+"_ORM");
+            }
+            let zUp=name.StartsWith("Unreal/") || name=="Equipment/Enemy_QuadShell" || name=="Crew/arms";
+            model.parts.Push(Upload(part,tex,bump,orm,zUp,self.averages.Get(tex)));
+            i+=1;
+        }
+        self.models.Push(model);
+        return model;
+    }
+
+    pub fn Cast(v:gui.Ui,model:Model) {
+        for i in 0..model.parts.Len() {
+            let part=model.parts.Get(i);
+            if (part.material<2.0) {
+                for j in 0..model.transforms.Len() {
+                    gui.mesh(v,model.transforms.Get(j),0xffffff,part.vertices,32,Ptr.Null(),0,part.packed.indices,5125,part.count);
+                }
+            }
+        }
+    }
+
+    pub fn BindMaps(normal:int32,orm:int32) {
+        Ptr.CallVoid(self.unit,0x84c1);
+        Ptr.CallVoid(self.bind,3553,self.images.Get(normal).image.id);
+        Ptr.CallVoid(self.unit,0x84c2);
+        Ptr.CallVoid(self.bind,3553,self.images.Get(orm).image.id);
+        Ptr.CallVoid(self.unit,0x84c3);
+        Ptr.CallVoid(self.bind,3553,self.shadows.texture);
+        Ptr.CallVoid(self.unit,0x84c0);
+    }
+
+    // Bind each material once for all placements of the module. The shader
+    // pass saves and restores the GUI client arrays, including texture UVs.
+    pub fn Draw(v:gui.Ui,model:Model,role:float64,flash:float64) {
+        var i:int32=0;
+        while (i<model.parts.Len()) {
+            let part=model.parts.Get(i);
+            gui.begin_shader(self.shader,self.images.Get(part.texture));
+            Ptr.CallVoid(self.parameter,3553,10241,9987);
+            var detail=0.0;
+            var second=part.texture;
+            if (part.bump>=0) { second=part.bump; detail=1.0; }
+            self.BindMaps(second,part.orm);
+            gui.mesh_uniform(self.shader,"surface",part.material,role,flash,detail);
+            Ptr.CallVoid(self.enable,32888);
+            Ptr.CallVoid(self.coords,2,5126,32,Ptr.Add(part.vertices,24));
+            var j:int32=0;
+            while (j<model.transforms.Len()) {
+                gui.mesh(v,model.transforms.Get(j),0xffffff,part.vertices,32,Ptr.Add(part.vertices,12),32,
+                    part.packed.indices,5125,part.count);
+                j+=1;
+            }
+            gui.end_shader(self.shader);
+            i+=1;
+        }
+    }
+
+    pub fn Release(v:gui.Ui) {
+        var i:int32=0;
+        while (i<self.models.Len()) {
+            let model=self.models.Get(i);
+            var j:int32=0;
+            while (j<model.parts.Len()) {
+                let part=model.parts.Get(j);
+                part.packed.Dispose();
+                Ptr.Free(part.vertices);
+                j+=1;
+            }
+            j=0;
+            while (j<model.transforms.Len()) { Ptr.Free(model.transforms.Get(j)); j+=1; }
+            i+=1;
+        }
+        i=0;
+        while (i<self.images.Len()) { Assert(gui.release_texture_for(v,self.images.Get(i))); i+=1; }
+        self.shadows.Dispose();
+        gui.release_shader(self.caster);
+        gui.release_shader(self.shader);
+    }
+}
+
+pub fn Location(shader:gui.MeshShader,name:string) -> int64 {
+    let key=Ptr.ToCstr(name);
+    let slot=Ptr.CallI32(gl.Proc("glGetUniformLocation"),shader.program.id,key);
+    Ptr.Free(key);
+    if (slot<0) { Panic("Missing shader uniform "+name); }
+    return slot;
+}
+
+pub fn Open(v:gui.Ui) -> Library {
+    Assert(gui.activate(v));
+    let shader=gui.mesh_shader(lighting.Vertex(false),lighting.Fragment());
+    let caster=gui.mesh_shader(lighting.Vertex(true),lighting.Depth());
+    if (caster.error!="" || caster.program.id==0) { Panic("Shadow shader: "+caster.error); }
+    if (shader.error!="" || shader.program.id==0) { Panic("FPS shader: "+shader.error); }
+    let coords=gui.gl_proc("glTexCoordPointer");
+    let enable=gui.gl_proc("glEnableClientState");
+    if (Ptr.IsNull(coords) || Ptr.IsNull(enable)) { Panic("FPS requires GL 2.1 client arrays"); }
+    let unit=gl.Proc("glActiveTexture");
+    let location=gl.Proc("glGetUniformLocation");
+    let sampler=gl.Proc("glUniform1i");
+    Assert(!Ptr.IsNull(unit) && !Ptr.IsNull(location) && !Ptr.IsNull(sampler));
+    gui.begin_mesh(v);
+    gui.begin_shader(shader,gui.blank());
+    Ptr.CallVoid(sampler,Location(shader,"normalMap"),1);
+    Ptr.CallVoid(sampler,Location(shader,"ormMap"),2);
+    Ptr.CallVoid(sampler,Location(shader,"shadowMap"),3);
+    gui.end_shader(shader);
+    gui.end_mesh();
+    let lib=new Library {models:List.New(),textures:Map.New(),images:List.New(),averages:List.New(),shader:shader,caster:caster,shadows:shadow.New(2048),coords:coords,enable:enable,
+        unit:unit,parameter:gui.gl_proc("glTexParameteri"),bind:gui.gl_proc("glBindTexture")};
+    return lib;
+}

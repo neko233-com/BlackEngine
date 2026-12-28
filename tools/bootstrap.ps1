@@ -5,7 +5,7 @@ param(
     [ValidateSet('Stage','Prepare','Verify')][string]$Action='Prepare',
     [string]$Root,[string]$Bundle,[string]$Mirror,[switch]$Offline,[string]$Wang,
     [string]$EditorExe,[string]$EditorSha256,[string]$Probe,[string]$ProbeSha256,
-    [Collections.IDictionary]$Apps,
+    [Collections.IDictionary]$Apps,[switch]$SplitCompiler,
     [ValidateRange(1,4)][int]$Jobs=2
 )
 $ErrorActionPreference='Stop'
@@ -31,12 +31,19 @@ function New-BeRuntimeStage {
     $pin=Read-BeGuiPin ([IO.File]::ReadAllText("$editor/wang.toml")) ([IO.File]::ReadAllText("$editor/wang.lock"))
     $gui=Get-BeGuiRoot -Editor $editor
     if (![IO.Directory]::Exists("$gui/.git")) { throw 'Release staging requires the original locked GUI Git checkout' }
-    $guiTree=Get-BeGuiTreeHash $gui -Source
+    $guiTree=Get-BeGuiTreeHash $gui -Source -SourcesOnly:$SplitCompiler
     $version=[regex]::Match([IO.File]::ReadAllText("$PSScriptRoot/../wang.toml"),'(?m)^version\s*=\s*"([^"]+)"\s*$').Groups[1].Value
     $meta=[ordered]@{
         schema='be.desktop/1';target=$target;release=$version
         wang=[ordered]@{file=Get-BeRuntimeAsset 'wang' $target $pin}
         gui=[ordered]@{file=Get-BeRuntimeAsset 'gui' $target $pin;git=$pin.Git;tag=$pin.Tag;commit=$pin.Commit;tree=$guiTree}
+    }
+    if ($SplitCompiler) {
+        $release=Get-Content "$editor/wang-release.json" -Raw | ConvertFrom-Json -AsHashtable
+        $meta.wang.delivery='release'
+        $meta.wang.version=$release.version
+        $meta.wang.bytes=([IO.FileInfo]$exe).Length
+        $meta.wang.sha256=$release.assets[$target].compilerSha256
     }
     $stage="$dest.partial-$([guid]::NewGuid().ToString('N'))"
     $null=[IO.Directory]::CreateDirectory($stage)
@@ -53,11 +60,12 @@ function New-BeRuntimeStage {
                 if (!$IsWindows) { [IO.File]::SetUnixFileMode($copy,[IO.UnixFileMode]'UserRead,UserExecute,GroupRead,GroupExecute,OtherRead,OtherExecute') }
             }
         }
-        [IO.File]::Copy($exe,"$stage/$($meta.wang.file)")
+        if (!$SplitCompiler) { [IO.File]::Copy($exe,"$stage/$($meta.wang.file)") }
+        $compression=if ($SplitCompiler) { [IO.Compression.CompressionLevel]::SmallestSize } else { [IO.Compression.CompressionLevel]::Fastest }
         $archive=[IO.Compression.ZipFile]::Open("$stage/$($meta.gui.file)",'Create')
         try {
-            foreach ($name in Get-BeGuiRuntimeFiles $gui -Source) {
-                $entry=$archive.CreateEntry($name,[IO.Compression.CompressionLevel]::Fastest)
+            foreach ($name in Get-BeGuiRuntimeFiles $gui -Source -SourcesOnly:$SplitCompiler) {
+                $entry=$archive.CreateEntry($name,$compression)
                 $entry.LastWriteTime=[DateTimeOffset]::new(2000,1,1,0,0,0,[TimeSpan]::Zero)
                 $out=$entry.Open()
                 try {
@@ -67,10 +75,11 @@ function New-BeRuntimeStage {
             }
         } finally { $archive.Dispose() }
         foreach ($asset in $meta.wang,$meta.gui) {
+            if ($asset.Contains("delivery")) {continue}
             $asset.bytes=([IO.FileInfo]"$stage/$($asset.file)").Length
             $asset.sha256=Get-BeRuntimeHash "$stage/$($asset.file)"
         }
-        if ((Get-BeRuntimeHash $exe) -cne $meta.wang.sha256 -or (Get-BeGuiTreeHash $gui -Source) -cne $guiTree) {
+        if ((Get-BeRuntimeHash $exe) -cne $meta.wang.sha256 -or (Get-BeGuiTreeHash $gui -Source -SourcesOnly:$SplitCompiler) -cne $guiTree) {
             throw 'Release input changed while staging'
         }
         [IO.File]::WriteAllText("$stage/runtime.json",($meta | ConvertTo-Json -Depth 4 -Compress))
@@ -109,12 +118,12 @@ function Expand-BeGuiRuntime([string]$Zip,[string]$Path) {
             [IO.Compression.ZipFileExtensions]::ExtractToFile($entry,$out,$false)
         }
     } finally { $archive.Dispose() }
-    if ((Get-BeGuiTreeHash $Path) -cne $lock.gui.tree) { throw 'Extracted GUI tree hash mismatch' }
+    if ((Get-BeGuiTreeHash $Path -SourcesOnly:$split) -cne $lock.gui.tree) { throw 'Extracted GUI tree hash mismatch' }
 }
 
 function Get-BeRuntimeResult([string]$Runtime,[string]$Source) {
     $homePath=Join-Path $Runtime 'wang-home'
-    $exe=Join-Path $Runtime $exeName
+    $exe=if ($split) { $cli.wangExe } else { Join-Path $Runtime $exeName }
     $gui=Join-Path $Runtime 'wang-gui'
     [ordered]@{ok=$true;target=$target;root=$Root;bundled=$Bundle;runtime=$Runtime;wangExe=$exe;wangHome=$homePath;guiRoot=$gui;source=$Source;cacheHit=($Source -eq 'cache');assets=@()}
 }
@@ -143,13 +152,24 @@ function Install-BeRuntime {
     try {
         $zip=Join-Path $stage 'gui.zip'
         $exe=Join-Path $stage $exeName
-        $batch=@(Copy-BeRuntimeBatch -Lock $lock -Bundle $Bundle -Mirror $selectedMirror -Offline:$Offline -Jobs $Jobs -Zip $zip -Exe $exe)
-        $guiSource=$batch[0].source
-        $source=$batch[1].source
+        if ($split) {
+            # The GUI sources are an immutable part of BE. A missing file is
+            # an incomplete installation, never a request to fetch wang-gui.
+            Assert-BeRuntimeAsset "$Bundle/$($lock.gui.file)" $lock.gui
+            $zip="$Bundle/$($lock.gui.file)"
+            $exe=$cli.wangExe
+            $source=if ($cli.cacheHit) { 'compiler-cache' } else { $cli.source }
+            $guiSource='bundled'
+            $batch=@(@{file=$lock.gui.file;source=$guiSource},@{file=$lock.wang.file;source=$cli.source})
+        } else {
+            $batch=@(Copy-BeRuntimeBatch -Lock $lock -Bundle $Bundle -Mirror $selectedMirror -Offline:$Offline -Jobs $Jobs -Zip $zip -Exe $exe)
+            $guiSource=$batch[0].source
+            $source=$batch[1].source
+        }
         Expand-BeGuiRuntime $zip (Join-Path $stage 'wang-gui')
-        [IO.File]::Delete($zip)
+        if (!$split) { [IO.File]::Delete($zip) }
         Assert-BeNativeTarget $exe
-        if (!$IsWindows) { [IO.File]::SetUnixFileMode($exe,[IO.UnixFileMode]'UserRead,UserWrite,UserExecute') }
+        if (!$split -and !$IsWindows) { [IO.File]::SetUnixFileMode($exe,[IO.UnixFileMode]'UserRead,UserWrite,UserExecute') }
         $null=[IO.Directory]::CreateDirectory("$stage/wang-home")
         if ($source -eq 'bundled') { $source=$guiSource }
         $runtime=Join-Path $Root "be-runtime-$($lock.digest)-$id"
@@ -174,7 +194,7 @@ function Install-BeRuntime {
 }
 
 if ($Action -eq 'Stage') { New-BeRuntimeStage | ConvertTo-Json -Compress; return }
-if ($Wang -or $Apps -or $EditorExe -or $EditorSha256 -or $Probe -or $ProbeSha256) { throw 'Executable inputs are only accepted for Stage' }
+if ($SplitCompiler -or $Wang -or $Apps -or $EditorExe -or $EditorSha256 -or $Probe -or $ProbeSha256) { throw 'Executable inputs are only accepted for Stage' }
 $Bundle=Get-BeRuntimeBundle $Bundle
 $lock=Read-BeRuntimeLock $Bundle $editor
 $verified=[ordered]@{}
@@ -190,6 +210,13 @@ if (!$Root) {
 }
 $Root=[IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath($Root))
 Assert-BeRuntimePath $Root
+$split=$lock.wang.Contains('delivery')
+if ($split) {
+    Assert-BeRuntimeAsset "$Bundle/$($lock.gui.file)" $lock.gui
+    $actionName=if ($Action -eq 'Verify') { 'Verify' } else { 'Download' }
+    $cli=& "$PSScriptRoot/wang-compiler.ps1" -Action $actionName -Root $Root -Mirror $Mirror -Offline:$Offline | ConvertFrom-Json
+    Assert-BeRuntimeAsset $cli.wangExe $lock.wang
+}
 $pointer=Join-Path $Root "$($lock.digest).current"
 $exeName=if ($IsWindows) { 'wang.exe' } else { 'wang' }
 if ($Action -eq 'Verify') {

@@ -1,0 +1,317 @@
+// Shader library for the desktop GL radiance volume. No game, camera
+// convention, light locations or scene units are assumed by the solver.
+@Version("1")
+
+pub fn Vertex()->string {
+    return r#"#version 120
+void main(){ gl_Position=gl_Vertex; }
+"#;
+}
+
+fn Grid()->string {
+    return r#"
+uniform vec4 giOrigin; // xyz min, reciprocal cell size
+uniform vec4 giSize;   // xyz counts, atlas columns
+uniform vec4 giSky;
+uniform sampler2D giSurface;
+vec2 giUv(vec3 p) {
+    vec2 tile=vec2(mod(p.y,giSize.w),floor(p.y/giSize.w));
+    return ((p.xz+.5)/giSize.xz+tile)/vec2(giSize.w,ceil(giSize.y/giSize.w));
+}
+bool giInside(vec3 p) { return all(greaterThanEqual(p,vec3(0.))) && all(lessThan(p,giSize.xyz)); }
+vec3 giCell(){
+    vec2 p=floor(gl_FragCoord.xy);
+    vec2 tile=floor(p/giSize.xz);
+    return vec3(mod(p.x,giSize.x),tile.x+giSize.w*tile.y,mod(p.y,giSize.z));
+}
+vec3 giEmit(vec4 m) { return m.rgb*max(m.a*255.-1.,0.)*.0625; }
+"#;
+}
+
+pub fn Inject()->string {
+    return "#version 120\n"+Grid()+r#"
+uniform vec4 lights[32]; // position, radius followed by linear RGB, unused
+uniform vec4 limits,sunDirection,sunColor;
+float visible(vec3 start,vec3 delta){
+    float count=ceil(max(abs(delta.x),max(abs(delta.y),abs(delta.z))));
+    vec3 stepDir=delta/max(count,1.);
+    for(int i=1;i<64;i++){
+        if(float(i)>=count) return 1.;
+        vec3 at=floor(start+.5+float(i)*stepDir);
+        if(!giInside(at)) return 1.;
+        if(texture2D(giSurface,giUv(at)).a>0.) return 0.;
+    }
+    return 0.;
+}
+void main(){
+    vec3 cell=giCell();
+    if(!giInside(cell) || texture2D(giSurface,giUv(cell)).a>0.) {gl_FragColor=vec4(0.);return;}
+    vec3 pos=giOrigin.xyz+(cell+.5)/giOrigin.w;
+    vec3 energy=sunColor.rgb;
+    if(sunDirection.w>.5 && dot(energy,energy)>0.){
+        vec3 delta=sunDirection.xyz;
+        float largest=max(abs(delta.x),max(abs(delta.y),abs(delta.z)));
+        energy*=visible(cell,delta*(63./max(.0001,largest)));
+    }
+    for(int i=0;i<16;i++){
+        if(float(i)>=limits.x) break;
+        vec4 l=lights[2*i];
+        vec3 delta=l.xyz-pos;
+        float d2=dot(delta,delta);
+        float falloff=max(0.,1.-d2/(l.w*l.w));
+        if(falloff>0.) {
+            float vis=visible(cell,delta*giOrigin.w);
+            energy+=lights[2*i+1].rgb*(vis*falloff*falloff/(.25+d2));
+        }
+    }
+    gl_FragColor=vec4(min(energy,vec3(8192.)),1.);
+}
+"#;
+}
+
+pub fn Gather()->string {
+    return "#version 120\n"+Grid()+r#"
+uniform sampler2D giDirect,giPrevious;
+uniform vec4 limits; // previous bounce valid, ray count, maximum steps
+void main(){
+    vec3 cell=giCell();
+    if(!giInside(cell) || texture2D(giSurface,giUv(cell)).a>0.) {gl_FragColor=vec4(0.);return;}
+    // Equal solid angle samples on a Fibonacci sphere. No history, no
+    // screen-space feedback. A new light or a removed wall resolves this frame.
+    vec3 total=vec3(0.);
+    for(int i=0;i<32;i++){
+        if(float(i)>=limits.y) break;
+        float y=(float(i)+.5)*(2./limits.y)-1.;
+        float phi=float(i)*2.39996323;
+        float r=sqrt(1.-y*y);
+        vec3 dir=vec3(r*cos(phi),y,r*sin(phi));
+        dir/=max(abs(dir.x),max(abs(dir.y),abs(dir.z)));
+        vec3 last=cell;
+        for(int j=1;j<=32;j++){
+            if(float(j)>limits.z) break;
+            vec3 hit=floor(cell+.5+dir*float(j));
+            if(!giInside(hit)) {total+=giSky.rgb;break;}
+            vec4 m=texture2D(giSurface,giUv(hit));
+            if(m.a>0.){
+                // Sample the air on the incident side of the hit. Never
+                // mix the irradiance of two rooms through a wall texel.
+                vec2 at=giUv(last);
+                vec3 incident=texture2D(giDirect,at).rgb;
+                if(limits.x>.5) incident+=texture2D(giPrevious,at).rgb;
+                total+=giEmit(m)+min(m.rgb,vec3(.94))*incident;
+                break;
+            }
+            last=hit;
+        }
+    }
+    gl_FragColor=vec4(total/limits.y,1.);
+}
+"#;
+}
+
+// Reflect the projected point, not world positions used by the BRDF.
+// During capture the receiver plane is clipped from the secondary view.
+pub fn MirrorVertex()->string {
+    return r#"
+uniform vec4 giPlane,giPass;
+vec3 giProject(vec3 p) {
+    if(giPass.w<.5) return p;
+    return p-2.*giPlane.xyz*dot(vec4(p,1.),giPlane);
+}
+"#;
+}
+
+pub fn Surface()->string {
+    return Grid()+r#"
+uniform vec4 giPlane,giPass,giFrame;
+uniform sampler2D giDirect,giField,giMirror;
+void giClip(vec3 p){
+    if(giPass.w>.5 && dot(vec4(p,1.),giPlane)<.008/giOrigin.w) discard;
+}
+// Normal-biased trilinear interpolation. Renormalize over air only.
+vec3 giIrradiance(vec3 p,vec3 n) {
+    vec3 q=(p-giOrigin.xyz)*giOrigin.w-.5+n*1.04;
+    if(!giInside(q)) return giSky.rgb;
+    vec3 lo=floor(q),f=fract(q);
+    vec4 sum=vec4(0.);
+    for(int i=0;i<8;i++){
+        vec3 o=mod(floor(float(i)*vec3(1.,.5,.25)),2.);
+        vec3 weight=mix(1.-f,f,o);
+        vec3 at=lo+o;
+        if(giInside(at)) sum+=texture2D(giField,giUv(at))*(weight.x*weight.y*weight.z);
+    }
+    return sum.rgb/max(sum.a,.085);
+}
+vec3 giTrace(vec3 p,vec3 n,vec3 ray) {
+    vec3 origin=(p-giOrigin.xyz)*giOrigin.w+n*.89;
+    vec3 delta=ray/max(.001,max(abs(ray.x),max(abs(ray.y),abs(ray.z))));
+    vec3 last=floor(origin);
+    if(!giInside(last)) return giSky.rgb;
+    for(int i=1;i<=40;i++){
+        vec3 at=floor(origin+float(i)*delta);
+        if(!giInside(at)) return giSky.rgb;
+        vec4 m=texture2D(giSurface,giUv(at));
+        if(m.a>0.) {
+            vec2 uv=giUv(last);
+            return giEmit(m)+m.rgb*(texture2D(giDirect,uv).rgb+texture2D(giField,uv).rgb);
+        }
+        last=at;
+    }
+    return texture2D(giField,giUv(last)).rgb;
+}
+bool giPlaneHit(vec3 pos,vec3 n) {
+    return giFrame.z>.5 && abs(dot(vec4(pos,1.),giPlane))<.065/giOrigin.w && dot(n,giPlane.xyz)>.8;
+}
+// Optional planar capture supplies sub-voxel silhouettes and moving meshes.
+// GGX roughness controls the reflection footprint in screen space.
+vec3 giPlanar(vec3 n,float rough){
+    vec2 screen=gl_FragCoord.xy*giFrame.xy;
+    vec3 seed=abs(giPlane.y)>.9 ? vec3(0.,0.,-1.) : vec3(0.,1.,0.);
+    vec3 tangent=normalize(cross(seed,giPlane.xyz));
+    vec2 uv=screen+vec2(dot(n,tangent),dot(n,cross(tangent,giPlane.xyz)))*.026;
+    vec2 stepSize=giFrame.xy*(1.+rough*rough*32.);
+    vec3 sum=texture2D(giMirror,uv).rgb*.20;
+    for(int i=0;i<8;i++){
+        float phi=float(i)*2.39996323;
+        vec2 p=vec2(cos(phi),sin(phi))*sqrt(float(i)+.5);
+        sum+=texture2D(giMirror,uv+stepSize*p).rgb*.10;
+    }
+    return sum;
+}
+void giLighting(vec3 pos,vec3 n,vec3 view,vec3 base,float rough,float metal,float ao,
+                out vec3 diffuse,out vec3 specular){
+    diffuse=vec3(0.);specular=vec3(0.);
+    if(giPass.x<=0. && giPass.y<=0.) return;
+    vec3 light=giIrradiance(pos,n);
+    diffuse=giPass.x*light*base*(1.-metal)*ao;
+    if(giPass.w>.5 || giPass.y<=0.) return;
+    float nv=clamp(dot(n,view),0.,1.);
+    vec3 f0=mix(vec3(.04),base,metal);
+    vec3 fresnel=f0+(max(vec3(1.-rough),f0)-f0)*pow(1.-nv,5.);
+    vec3 incoming=light;
+    if(giPlaneHit(pos,n)){
+        incoming=giPlanar(n,rough);
+    } else if(giPass.z>.5) {
+        return; // deferred screen trace followed by world-space misses
+    } else if(rough<.70 && max(fresnel.x,max(fresnel.y,fresnel.z))>.04){
+        vec3 ray=reflect(-view,n);
+        incoming=mix(giTrace(pos,n,ray),light,smoothstep(.21,.70,rough));
+    }
+    specular=giPass.y*incoming*fresnel*ao*(1.-.68*rough);
+}
+// The optional second target stores an octahedral world normal, microfacet
+// roughness and the scalar reflection weight. Zero weight excludes a pixel.
+vec4 giReceiver(vec3 pos,vec3 n,vec3 view,vec3 base,float rough,float metal,float ao) {
+    if(giPass.w>.5 || giPass.y<=0. || giPlaneHit(pos,n)) return vec4(0.);
+    vec2 oct=n.xy/(abs(n.x)+abs(n.y)+abs(n.z));
+    if(n.z<0.) oct=(1.-abs(oct.yx))*mix(vec2(-1.),vec2(1.),step(vec2(0.),oct));
+    float f0=mix(.04,dot(base,vec3(.2126,.7152,.0722)),metal);
+    float f=f0+(max(1.-rough,f0)-f0)*pow(1.-clamp(dot(n,view),0.,1.),5.);
+    return vec4(oct,rough,ao*f*(1.-.68*rough)*giPass.y);
+}
+"#;
+}
+
+pub fn Screen()->string {
+    return "#version 120\n"+Surface()+r#"
+uniform sampler2D sceneColor,receiver;
+uniform vec4 eyePoint,rightAxis,upAxis,forwardAxis,pixel;
+vec3 decode(vec2 oct){
+    vec3 n=vec3(oct,1.-abs(oct.x)-abs(oct.y));
+    n.xy-=clamp(-n.z,0.,1.)*mix(vec2(-1.),vec2(1.),step(vec2(0.),n.xy));
+    return normalize(n);
+}
+// Trace against positive linear view depth. Refine the first plausible
+// crossing and reject backfaces and first-person overlays.
+vec4 screenHit(vec3 origin,vec3 direction,float rough){
+    float t=.0;
+    float stride=max(.025/giOrigin.w,origin.z*.008);
+    for(int i=0;i<22;i++){
+        float prev=t;
+        t+=stride;
+        stride*=1.21;
+        vec3 p=origin+t*direction;
+        if(p.z<=.001) break;
+        vec2 uv=.5+.5*p.xy*pixel.zw/p.z;
+        if(any(lessThan(uv,vec2(.001))) || any(greaterThan(uv,vec2(.999)))) break;
+        float z=texture2D(sceneColor,uv).a;
+        float gap=p.z-z;
+        if(z>0. && gap>.0 && gap<stride+.08/giOrigin.w){
+            float hi=t;
+            for(int k=0;k<4;k++){
+                float mid=(prev+hi)*.5;
+                p=origin+mid*direction;
+                uv=.5+.5*p.xy*pixel.zw/p.z;
+                z=texture2D(sceneColor,uv).a;
+                if(z>0. && p.z>z) hi=mid; else prev=mid;
+            }
+            vec4 hit=texture2D(sceneColor,uv);
+            if(hit.a<=0. || abs(hit.a-p.z)>.30/giOrigin.w) break;
+            vec4 other=texture2D(receiver,uv);
+            vec3 ray=rightAxis.xyz*direction.x+upAxis.xyz*direction.y+forwardAxis.xyz*direction.z;
+            if(other.w>0. && dot(ray,decode(other.xy))>.05) break;
+            vec2 edge=min(uv,1.-uv);
+            float confidence=smoothstep(.002,.07,min(edge.x,edge.y));
+            return vec4(hit.rgb,confidence*(1.-smoothstep(.25,.68,rough)));
+        }
+    }
+    return vec4(0.);
+}
+void main(){
+    vec2 uv=gl_FragCoord.xy*pixel.xy;
+    vec4 data=texture2D(receiver,uv);
+    float z=texture2D(sceneColor,uv).a;
+    if(data.w<=.0 || z<=.0){gl_FragColor=vec4(0.);return;}
+    vec3 ray=vec3((uv*2.-1.)/pixel.zw,1.);
+    vec3 worldRay=ray.x*rightAxis.xyz+ray.y*upAxis.xyz+forwardAxis.xyz;
+    vec3 pos=eyePoint.xyz+worldRay*z;
+    vec3 n=decode(data.xy);
+    vec3 refl=reflect(normalize(worldRay),n);
+    vec3 ambient=giIrradiance(pos,n);
+    vec3 incoming=ambient;
+    if(data.z<.68){
+        vec3 viewRay=vec3(dot(refl,rightAxis.xyz),dot(refl,upAxis.xyz),dot(refl,forwardAxis.xyz));
+        vec3 viewN=vec3(dot(n,rightAxis.xyz),dot(n,upAxis.xyz),dot(n,forwardAxis.xyz));
+        vec4 screen=screenHit(ray*z+viewN*(.09/giOrigin.w),viewRay,data.z);
+        if(screen.w<.99){
+            vec3 coarse=giTrace(pos,n,refl);
+            // The voxel footprint grows rapidly for rough surfaces. Limit
+            // isolated bright cells there and blend into the broad lobe.
+            vec3 limit=ambient*1.75+vec3(.18);
+            coarse=mix(coarse,min(coarse,limit),smoothstep(.05,.30,data.z));
+            incoming=mix(coarse,ambient,smoothstep(.08,.58,data.z));
+        }
+        incoming=mix(incoming,screen.rgb,screen.w);
+    }
+    gl_FragColor=vec4(min(incoming,vec3(16.)),z);
+}
+"#;
+}
+
+pub fn Resolve()->string {
+    return r#"#version 120
+uniform sampler2D sceneColor,receiver,traced;
+uniform vec4 pixel;
+void main(){
+    vec2 uv=gl_FragCoord.xy*pixel.xy;
+    vec4 c=texture2D(sceneColor,uv);
+    vec4 data=texture2D(receiver,uv);
+    if(data.w>0. && c.a>0.){
+        vec3 sum=vec3(0.);
+        float count=.0001;
+        float radius=1.4+data.z*data.z*24.;
+        for(int i=0;i<12;i++) {
+            float angle=float(i)*2.39996323;
+            vec2 at=uv+vec2(cos(angle),sin(angle))*pixel.xy*radius*sqrt(float(i)/12.);
+            vec4 tap=texture2D(traced,at);
+            float weight=1.-smoothstep(.01,.075,abs(tap.a-c.a)/c.a);
+            weight*=1.-.65*float(i)/12.;
+            sum+=tap.rgb*weight;
+            count+=weight;
+        }
+        c.rgb=c.rgb*pixel.z+data.w*sum/count*pixel.w;
+    }
+    gl_FragColor=c;
+}
+"#;
+}

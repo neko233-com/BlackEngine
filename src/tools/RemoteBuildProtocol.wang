@@ -216,19 +216,19 @@ pub fn AuthHeader(password:string)->string {
 }
 
 pub fn ConfigDefault()->string {
-    return "\{\"format\":\"" + FORMAT + "\",\"enabled\":true,\"bind\":\"0.0.0.0\"," +
+    return "\{\"format\":\"" + FORMAT + "\",\"enabled\":false,\"bind\":\"127.0.0.1\"," +
         "\"port\":" + ToString(DEFAULT_PORT) + ",\"password\":\"" + DEFAULT_PASSWORD + "\"," +
-        "\"token\":\"\",\"allowLan\":true\}";
+        "\"token\":\"\",\"allowLan\":false\}";
 }
 
 pub fn ConfigMerge(raw:string)->string {
     let c = ParseFlatObject(raw);
-    var enabled = true;
-    var bind = "0.0.0.0";
+    var enabled = false;
+    var bind = "127.0.0.1";
     var port = DEFAULT_PORT;
     var password = DEFAULT_PASSWORD;
     var token = "";
-    var allowLan = true;
+    var allowLan = false;
     if (c.Has("enabled")) {
         if (c.Get("enabled") != "true" && c.Get("enabled") != "false") { return ""; }
         enabled = c.Get("enabled") == "true";
@@ -279,6 +279,52 @@ fn ParsePort(text:string)->int64 {
     }
     return Json.AsI64(Json.Parse(text));
 }
+
+// A Config worker is pinned to one operator-selected checkout. Clients have
+// no way to supply paths, programs, environment overrides or launch commands.
+fn Decimal(text:string,limit:int64)->int64{
+    if(text=="" || text.Len()>10 || (text.Len()>1 && text.StartsWith("0"))){return -1;}
+    for i in 0..text.Len(){if(!"0123456789".Contains(text.Substr(i as int32,1))){return -1;}}
+    let value=ParseI64(text);if(value>limit){return -1;}return value;
+}
+pub fn SyncHash(value:string)->bool{return Hex64(value) && value==value.ToLower();}
+pub fn SyncChunk(value:string,hash:string)->bool{
+    if(!SyncHash(hash) || value.Len()<2 || value.Len()>65536 || value.Len()%2!=0){return false;}
+    let data=value.AsBytes();
+    for i in 0..data.Len(){
+        let c=data[i as int32];
+        if((c<48 || c>57) && (c<97 || c>102)){return false;}
+    }
+    return Crypto.Sha256Hex(value)==hash;
+}
+pub fn ConfigJob(raw:string,app:string)->string{
+    if(app=="" || raw.Len()>MAX_BODY){return "";}
+    let j=ParseFlatObject(raw);
+    if(j.GetOr("applicationId","")!=app){return "";}
+    let action=j.GetOr("action","");
+    var head="\{\"action\":"+Quote(action)+",\"applicationId\":"+Quote(app);
+    if(j.Has("snapshot")){
+        if(j.Len()!=6 || !SyncHash(j.Get("snapshot"))){return "";}
+        head+=",\"snapshot\":"+Quote(j.Get("snapshot"));
+    }else if(j.Len()!=5){return "";}
+    if(action=="first"){
+        let target=j.GetOr("target","");let group=j.GetOr("group","");let dev=j.GetOr("development","");
+        if(target!="windows" && target!="macos" && target!="linux" && target!="android" && target!="ios" && target!="web"){return "";}
+        if((dev!="true" && dev!="false") || group.Len()<1 || group.Len()>32){return "";}
+        for i in 0..group.Len(){
+            let c=group.Substr(i as int32,1);
+            if(!"abcdefghijklmnopqrstuvwxyz".Contains(c) && (i==0 || !"0123456789_-".Contains(c))){return "";}
+        }
+        return head+",\"target\":"+Quote(target)+",\"group\":"+Quote(group)+",\"development\":"+dev+"\}";
+    }
+    if(action!="hot"){return "";}
+    let version=Decimal(j.GetOr("version",""),2147483647);
+    let base=Decimal(j.GetOr("baseline",""),2147483647);
+    let rollout=Decimal(j.GetOr("rollout",""),10000);
+    if(version<1 || base<0 || base>=version || rollout<0){return "";}
+    return head+",\"version\":"+ToString(version)+",\"baseline\":"+ToString(base)+",\"rollout\":"+ToString(rollout)+"\}";
+}
+
 
 pub fn JobValidate(raw:string)->string {
     if (raw.Len() == 0 || raw.Len() > MAX_BODY) { return ""; }
@@ -463,7 +509,10 @@ fn FlatObjectAndJobAllowlist() {
     let m = ParseFlatObject(c);
     AssertEq(m.Get("password"), "custom");
     AssertEq(m.Get("port"), "6572");
-    AssertEq(m.Get("bind"), "0.0.0.0");
+    AssertEq(m.Get("bind"), "127.0.0.1");
+    AssertEq(m.Get("enabled"), "false");
+    AssertEq(m.Get("allowLan"), "false");
+    AssertEq(ConfigMerge(ConfigDefault()),ConfigDefault());
     AssertEq(ParseFlatObject("\{bad json\}").Len(), 0);
     AssertEq(JobValidate("\{\"action\":\"pack\",\"target\":\"windows-x64\",\"msi\":true\}"),
         "\{\"action\":\"pack\",\"target\":\"windows-x64\",\"msi\":true\}");
@@ -483,4 +532,29 @@ fn PlatformRoutesAndChecksums() {
     let sums = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  blackengine-0.4.2-macos-arm64.zip\n";
     AssertEq(ParseChecksums(sums, "blackengine-0.4.2-macos-arm64.zip"), "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
     AssertEq(ParseChecksums(sums, "other.zip"), "");
+}
+
+@Test
+fn ConfigWorkersAreProjectBound(){
+    let player=r#"{"action":"first","target":"macos","group":"main","development":true,"applicationId":"com.example.qa"}"#;
+    let app="com.example.qa";
+    Assert(ConfigJob(player,app)!="");
+    AssertEq(ConfigJob(player,"com.example.other"),"");
+    AssertEq(ConfigJob(player.Replace("main","../other"),app),"");
+    AssertEq(ConfigJob(player.Replace("first","run"),app),"");
+    AssertEq(JobValidate(player),"");
+    let patch=r#"{"action":"hot","version":8,"baseline":7,"rollout":10000,"applicationId":"com.example.qa"}"#;
+    Assert(ConfigJob(patch,app)!="");
+    AssertEq(ConfigJob(patch.Replace("10000","10001"),app),"");
+    AssertEq(ConfigJob(patch.Replace("7","9"),app),"");
+}
+
+@Test
+fn SyncedJobsPinAContentDigest(){
+    let hash=Crypto.Sha256("abc");
+    Assert(SyncChunk("616263",hash));Assert(!SyncChunk("616264",hash));
+    Assert(!SyncChunk("FF",hash));Assert(!SyncChunk("0",hash));Assert(!SyncHash("../bad"));
+    let player=r#"{"action":"first","target":"web","group":"main","development":false,"applicationId":"com.example.qa","snapshot":"DIGEST"}"#;
+    AssertEq(ConfigJob(player,"com.example.qa"),"");
+    Assert(ConfigJob(player.Replace("DIGEST",hash),"com.example.qa").Contains(hash));
 }

@@ -120,7 +120,18 @@ $guiFile=Get-Item -LiteralPath $guiHost.Path -Force
 
 # The dylib is accepted only from the offline exact-tag/compiler/hash receipt.
 $requiresPublisher=[bool]$signedCode
-$embed=& "$PSScriptRoot/build-embed.ps1" -Action Ensure -PublisherArchives:$requiresPublisher | ConvertFrom-Json -AsHashtable -DateKind String
+if (Get-BeInstalledBundle) {
+    if ($requiresPublisher) {throw 'Protected code updates require the publisher build profile'}
+    $sdk=Get-BeSdkLock
+    $runtimePin=Get-Content "$root/platforms/runtime.lock.json" -Raw | ConvertFrom-Json
+    $library=Get-Item "$root/sdk/macos-arm64/libwang_embed.dylib"
+    if ($sdk.commit -cne $runtimePin.commit -or $compilerHash -cne $sdk.assets['macos-arm64'].compilerSha256) {throw 'Unexpected macOS runtime release'}
+    $embed=@{installed=$true;abiVersion=$sdk.abi;wangVersion=$sdk.version;wangTag=$sdk.tag;tagCommit=$sdk.commit
+        compiler=@{path=$wang;sha256=$compilerHash}
+        macosRuntime=@{path=$library.FullName;bytes=$library.Length;sha256=$runtimePin.macOS;valid=$true;publisherArchives=$false}}
+} else {
+    $embed=& "$PSScriptRoot/build-embed.ps1" -Action Ensure -PublisherArchives:$requiresPublisher | ConvertFrom-Json -AsHashtable -DateKind String
+}
 if(!$embed.installed -or !$embed.compiler -or $embed.compiler.path -cne [IO.Path]::GetFullPath($wang) -or
    $embed.compiler.sha256 -cne $compilerHash -or $embed.abiVersion -ne 2 -or !$embed.macosRuntime.valid -or
    $embed.macosRuntime.publisherArchives -ne $requiresPublisher){
@@ -215,7 +226,9 @@ try{
         [IO.File]::WriteAllBytes((Join-Path $resources 'presentation-spki.der'),$presentationKey)
     }
     $keys=& "$root/tools/keyboard-map.ps1" -Map $KeyboardMap
+    $logger=& "$root/tools/read-logger-settings.ps1" -Project $Project
     $receipt=[ordered]@{
+        debugConsole=$logger.DebugConsole;logMask=$logger.mask
         format='be.macos-metal-player/1';applicationId=$appIdentity.applicationId;title=$appIdentity.title
         version=$appIdentity.version;build=$appIdentity.build;platform='macos';architecture='arm64';renderer='Metal'
         frameWidth=$Width;frameHeight=$Height;followDisplay=[bool]$FollowDisplay

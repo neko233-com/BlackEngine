@@ -12,12 +12,12 @@ $report=[ordered]@{ok=$false;full=[bool]$Full;files=0;interpreter=0;native=0;ski
 # Reviewed test entry points. Adding a test to the directory is not approval
 # to execute it unattended. GUI probes are never selected by this command.
 $approved=@"
-asset_guid asset_index asset_index_stress import_queue library_index active_geometry active_structure active_view agentedit ancestry asset-icons audio_peaks audio_player audio_range audio_snapshot batch_edit branch_clipboard branch_structure
+quick_keys asset_guid asset_index asset_index_stress import_queue library_index active_geometry active_structure active_view agentedit ancestry asset-icons audio_peaks audio_player audio_range audio_snapshot batch_edit branch_clipboard branch_structure
 browser canvas_draft canvas_geometry cinematic_panel component_menu component_order component_values console_interactions console console_float damage_prefab damage_preview desktop_targets
 docktree dock_options dock_guides tab_strip document project_history empty_structure empty_view fbx_preview_panel game_aspects game_frames git_window group_drag group_mask hierarchy-rows identity
 inspector_rules inspector-search installed_startup journal keyboard_bindings layouts layout_history layout_preview lens linked_debug live_preview local marquee material_catalog
 material_values mesh_data mesh_motion mesh_obj mesh_raster move_handles network-duo pad_data pad_editor parent_data parent_snap particle_preview particles
-perf_stream perspective_lenses play_reload piercing plane_handles post_settings rig_panel rig_stage row_drag row_edits scene
+perf_stream perspective_lenses play_reload play_session piercing plane_handles post_settings rig_panel rig_stage row_drag row_edits scene
 annotated_settings annotated_inspector extension_watch project_extensions preview_commands extension_settings editor_guide inspector_preview play_rate project_preferences recording code_window script_ide selection shot_gizmo shot snap_panel snapping_handles snapping structure stylesheet rounded_box flex grid_layout panel_manifest panel_draft panel_viewport project_board surface_assets toolbar visibility cdn_server
 "@ -split '\s+'
 

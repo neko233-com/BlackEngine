@@ -1,6 +1,7 @@
 // Only the workspace's explicitly trusted extension session calls Start.
 // Process I/O and compiler startup stay off the editor's event/render thread.
 import "Host.wang" as host;
+import "DownloadStore.wang" as store;
 import os;
 import "AssetGuid.wang" as assets;
 import "MaterialCatalog.wang" as files;
@@ -62,11 +63,10 @@ fn Scan(root:string,reply:Channel<string>){
 }
 fn Run(program:string,engine:string,request:string)->string{
     let args:List<string> = List.New();
-    args.Push("-NoProfile");args.Push("-NonInteractive");args.Push("-File");
-    args.Push(engine+"/tools/editor-extension.ps1");
+    args.Push("extension");args.Push(store.Str(Json.Parse(request),"project"));
     // One opaque argument avoids CLI parsing of project text, especially
     // JSON strings, paths with spaces, empty selectors and leading switches.
-    args.Push("-Request");args.Push(Crypto.Base64Encode(request));
+    args.Push(Crypto.Base64Encode(request));
     let result=Sys.Exec(program,args,engine);
     let code=Json.AsI64(Json.Get(result,"code"));
     if(code!=0){
@@ -94,7 +94,7 @@ fn Execute(program:string,engine:string,request:string,reply:Channel<string>){
     reply.Send(result);
 }
 
-fn ValidTarget(action:string,path:string)->bool{
+pub fn ValidTarget(action:string,path:string)->bool{
     if(action=="register" || action=="inspect"){return path=="";}
     if(action=="preview"){
         return assets.SafeAssetPath(path) && !path.Contains("/.") && !path.Contains("..");
@@ -110,41 +110,6 @@ fn ValidTarget(action:string,path:string)->bool{
 fn RealFile(path:string)->bool{
     if(host.IsWindows()){return host.Safe(path);}
     return host.PhysicalPath(path,"file");
-}
-
-// A packaged Editor may be opened from Finder or Explorer. Resolve
-// system installations only, never search the project or current PATH.
-fn InstalledShell()->string{
-    let supplied=host.Getenv("BLACKENGINE_PWSH");
-    if(supplied!=""){return supplied;}
-    if(host.IsWindows()){
-        let folder=host.Getenv("ProgramFiles");
-        if(folder.Len()>3 && folder.Substr(1,2)==":\\"){return folder+"\\PowerShell\\7\\pwsh.exe";}
-        return "";
-    }
-    var system="libc.so.6";
-    if(os.platform()=="macos"){system="libSystem.B.dylib";}
-    let paths=["/opt/homebrew/bin/pwsh","/usr/local/bin/pwsh","/usr/bin/pwsh","/opt/microsoft/powershell/7/pwsh"];
-    for i in 0..paths.Len(){
-        let input=Ptr.ToCstr(paths[i as int32]);
-        let resolved=Ptr.CallPtr(Ptr.Resolve(system,"realpath"),input,Ptr.Null());
-        Ptr.Free(input);
-        if(Ptr.IsNull(resolved)){continue;}
-        let file=Ptr.ReadCstr(resolved);Ptr.CallVoid(Ptr.Resolve(system,"free"),resolved);
-        if((file.StartsWith("/opt/homebrew/") || file.StartsWith("/usr/local/") ||
-            file.StartsWith("/opt/microsoft/") || file.StartsWith("/usr/bin/")) &&
-            file.EndsWith("/pwsh") && RealFile(file)){return file;}
-    }
-    return "";
-}
-
-pub fn TrustedShell(root:string)->string{
-    let program=InstalledShell();
-    let shell=program.Replace("\\","/").ToLower();
-    let base=root.Replace("\\","/").ToLower()+"/";
-    var leaf="/pwsh";if(host.IsWindows()){leaf="/pwsh.exe";}
-    if(!shell.EndsWith(leaf) || shell.StartsWith(base) || !RealFile(program)){return "";}
-    return program;
 }
 
 pub class Worker {
@@ -166,12 +131,12 @@ pub class Worker {
         if(!ValidTarget(action,path) || payload.AsBytes().Len()>8192){
             self.error="Invalid extension target or context";return false;
         }
-        let program=TrustedShell(root);
+        let program=host.NativeTool(engine,root);
         if(program==""){
-            self.error="Use PowerShell 7.7+ and start with be editor to enable Wang extensions";return false;
+            self.error="Missing or unsafe native be executable";return false;
         }
-        if(!RealFile(engine+"/tools/editor-extension.ps1") || !RealFile(root+"/Editor/Extensions.wang")){
-            self.error="Missing or linked Editor/Extensions.wang or editor-extension.ps1";return false;
+        if(!RealFile(root+"/Editor/Extensions.wang")){
+            self.error="Missing or linked Editor/Extensions.wang";return false;
         }
         let data=Json.Object();
         Json.Put(data,"project",Json.FromString(root));Json.Put(data,"action",Json.FromString(action));
@@ -203,7 +168,6 @@ pub class Worker {
     }
     pub fn Close(){
         // Never detach a callback which may still be writing project data.
-        // The PowerShell owner caps execution and kills timed-out descendants.
         if(self.Busy()){self.Finish();}
     }
 }

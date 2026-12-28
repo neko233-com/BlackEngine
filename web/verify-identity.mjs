@@ -16,7 +16,8 @@ const root=name=>join("dist/projects",id(name),"web");
 const mounts={first:join(out,"first"),garden:root("garden"),islands:root("islands")};
 const sha=bytes=>createHash("sha256").update(bytes).digest("hex");
 const releases=await mkdtemp(join(out,"signed-"));
-execFileSync("pwsh",["-NoProfile","-File","web/identity-feeds.ps1","-OutDir",releases],{windowsHide:true,stdio:"inherit"});
+execFileSync(process.env.WANG_EXE || (process.platform==="win32"?"../wang/target/release/wang.exe":"../wang/target/release/wang"),
+    ["run","tools/be.wang","--","web-fixture","identity",releases],{windowsHide:true,stdio:"inherit"});
 const spki=(await readFile(join(releases,"public.der"))).toString("base64");
 const requests=[];
 let feed;

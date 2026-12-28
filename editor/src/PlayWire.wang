@@ -1,0 +1,169 @@
+// Private, single-producer/single-consumer mailbox. The editor owns the
+// request until it publishes its sequence. The worker owns the 68 doubles
+// until it acknowledges that sequence. Neither side overwrites a live frame.
+import os;
+@Version("1")
+let SIZE:int64=1048576;
+fn K(name:string)->ptr{return Ptr.Resolve("kernel32.dll",name);}
+fn Lib()->string{if(os.platform()=="macos"){return "libSystem.B.dylib";}return "libc.so.6";}
+fn Posix(name:string)->ptr{return Ptr.Resolve(Lib(),name);}
+fn Barrier(){
+    // Aligned loads/stores are ordered on the Windows x64 host.
+    if(os.platform()=="macos"){Ptr.CallVoid(Posix("OSMemoryBarrier"));}
+    if(os.platform()=="linux"){Ptr.CallVoid(Ptr.Resolve("libatomic.so.1","atomic_thread_fence"),5);}
+}
+fn Failed(p:ptr)->bool{
+    let b=Ptr.Alloc(8);Ptr.StorePtr(b,p);
+    let failed=Ptr.IsNull(p) || Ptr.LoadI64(b)== -1;Ptr.Free(b);return failed;
+}
+pub class Port {
+    view:ptr;handle:ptr;unlink:string;capacity:int64;
+    pub fn Open(token:string,owner:bool)->bool{
+        if(!Ptr.IsNull(self.view) || token.Len()!=24){return false;}
+        for i in 0..24{if(!"0123456789abcdef".Contains(token.Substr(i as int32,1))){return false;}}
+        if(os.platform()=="windows"){
+            let name=Ptr.ToCstr("Local\\BlackEngine.Play."+token);
+            if(owner){
+                self.handle=Ptr.CallPtr(K("CreateFileMappingA"),-1,0,4,0,self.capacity,name);
+                if(Ptr.CallI32(K("GetLastError"))==183){self.Close();Ptr.Free(name);return false;}
+            }else{self.handle=Ptr.CallPtr(K("OpenFileMappingA"),6,0,name);}
+            Ptr.Free(name);
+            if(Ptr.IsNull(self.handle)){return false;}
+            self.view=Ptr.CallPtr(K("MapViewOfFile"),self.handle,6,0,0,self.capacity);
+        }else{
+            let path="/bep"+token;let name=Ptr.ToCstr(path);
+            var flags:int64=2;
+            if(owner){flags=194;if(os.platform()=="macos"){flags=2562;}}
+            // Darwin declares shm_open(name, flags, ...). On arm64 the
+            // first variadic argument is in the first stack slot, after x7.
+            var fd:int64= -1;
+            if(os.platform()=="macos" && owner){
+                fd=Ptr.CallI32(Posix("shm_open"),name,flags,384,0,0,0,0,0,384);
+            }else{fd=Ptr.CallI32(Posix("shm_open"),name,flags,384);}
+            Ptr.Free(name);
+            if(fd<0){return false;}
+            if(owner){self.unlink=path;}
+            if(!owner || Ptr.CallI32(Posix("ftruncate"),fd,self.capacity)==0){
+                let p=Ptr.CallPtr(Posix("mmap"),0,self.capacity,3,1,fd,0);
+                if(!Failed(p)){self.view=p;}
+            }
+            Ptr.CallI32(Posix("close"),fd);
+        }
+        if(Ptr.IsNull(self.view)){self.Close();return false;}
+        return true;
+    }
+    pub fn Close(){
+        if(os.platform()=="windows"){
+            if(!Ptr.IsNull(self.view)){Ptr.CallI32(K("UnmapViewOfFile"),self.view);}
+            if(!Ptr.IsNull(self.handle)){Ptr.CallI32(K("CloseHandle"),self.handle);}
+        }else{
+            if(!Ptr.IsNull(self.view)){Ptr.CallI32(Posix("munmap"),self.view,self.capacity);}
+            if(self.unlink!=""){
+                let name=Ptr.ToCstr(self.unlink);Ptr.CallI32(Posix("shm_unlink"),name);Ptr.Free(name);
+            }
+        }
+        self.view=Ptr.Null();self.handle=Ptr.Null();self.unlink="";
+    }
+    pub fn Stop(){if(!Ptr.IsNull(self.view)){Ptr.StoreI32(Ptr.Add(self.view,8),1);}}
+    pub fn Pulse(ms:int64){Ptr.StoreI64(Ptr.Add(self.view,24),ms);}
+    pub fn Heartbeat()->int64{return Ptr.LoadI64(Ptr.Add(self.view,24));}
+    pub fn Stopping()->bool{return Ptr.LoadI32(Ptr.Add(self.view,8))!=0;}
+    pub fn Request(seq:int32,ticks:int64,keys:int64){
+        Ptr.StoreI32(Ptr.Add(self.view,12),ticks as int32);
+        Ptr.StoreI32(Ptr.Add(self.view,16),keys as int32);
+        Barrier();Ptr.StoreI32(self.view,seq);
+    }
+    pub fn Pending(seq:int32)->bool{
+        if(Ptr.LoadI32(self.view)!=seq){return false;}
+        Barrier();return true;
+    }
+    pub fn Ticks()->int64{return Ptr.LoadI32(Ptr.Add(self.view,12));}
+    pub fn Keys()->int64{return Ptr.LoadI32(Ptr.Add(self.view,16));}
+    pub fn Control(id:int64,value:int64){
+        Ptr.StoreI64(Ptr.Add(self.view,40),id);Ptr.StoreI64(Ptr.Add(self.view,48),value);
+    }
+    pub fn ControlId()->int64{return Ptr.LoadI64(Ptr.Add(self.view,40));}
+    pub fn ControlValue()->int64{return Ptr.LoadI64(Ptr.Add(self.view,48));}
+    pub fn Write(i:int32,value:float64){Ptr.StoreF64(Ptr.Add(self.view,64+8*i),value);}
+    pub fn Publish(seq:int32){Barrier();Ptr.StoreI32(Ptr.Add(self.view,4),seq);}
+    pub fn Ready(seq:int32)->bool{
+        if(Ptr.LoadI32(Ptr.Add(self.view,4))!=seq){return false;}
+        Barrier();return true;
+    }
+    pub fn Read(i:int32)->float64{return Ptr.LoadF64(Ptr.Add(self.view,64+8*i));}
+}
+pub fn New()->Port{return new Port{view:Ptr.Null(),handle:Ptr.Null(),unlink:"",capacity:SIZE};}
+pub fn ScenePort()->Port{return new Port{view:Ptr.Null(),handle:Ptr.Null(),unlink:"",capacity:12582912};}
+
+// The object stream belongs to the same sequence as poses. Never dereference
+// a worker pointer. Every token fits inside the announced payload, even for
+// malformed count/length fields. Strings are length-prefixed UTF-8.
+pub class Stream {
+    base:ptr;at:int64;limit:int64;ok:bool;
+    pub fn Begin(port:Port,writing:bool){
+        self.base=port.view;self.at=608;self.limit=port.capacity;self.ok=true;
+        if(!writing){
+            self.limit=Ptr.LoadI64(Ptr.Add(self.base,32));
+            self.ok=self.limit>=616 && self.limit<=port.capacity && self.limit%8==0;
+        }
+    }
+    pub fn Commit(){
+        if(!self.ok){Panic("Play objects exceed the shared frame capacity");}
+        Ptr.StoreI64(Ptr.Add(self.base,32),self.at);
+    }
+    fn Room(n:int64)->bool{
+        if(!self.ok || n<0 || n>self.limit-self.at){self.ok=false;return false;}
+        return true;
+    }
+    pub fn Put(n:int64){
+        if(self.Room(8)){Ptr.StoreI64(Ptr.Add(self.base,self.at),n);self.at+=8;}
+    }
+    pub fn Real(n:float64){
+        if(self.Room(8)){Ptr.StoreF64(Ptr.Add(self.base,self.at),n);self.at+=8;}
+    }
+    pub fn Text(s:string){
+        let bytes=s.AsBytes();let size=bytes.Len() as int64;
+        if(size>512){self.ok=false;return;}
+        self.Put(size);
+        let padded=(size+7)/8*8;if(!self.Room(padded)){return;}
+        var i:int32=0;
+        while(i<size){
+            var word:int64=0;var factor:int64=1;
+            for j in 0..4{
+                if(i+j<size){word+=(bytes[(i+j) as int32] as int64)*factor;}
+                factor*=256;
+            }
+            Ptr.StoreI32(Ptr.Add(self.base,self.at+i),word as int32);i+=4;
+        }
+        self.at+=padded;
+    }
+    pub fn Take()->int64{
+        if(!self.Room(8)){return 0;}
+        let n=Ptr.LoadI64(Ptr.Add(self.base,self.at));self.at+=8;return n;
+    }
+    pub fn Number()->float64{
+        if(!self.Room(8)){return 0.0;}
+        let n=Ptr.LoadF64(Ptr.Add(self.base,self.at));self.at+=8;
+        if(!(Math.Abs(n)<=1.0e100)){self.ok=false;return 0.0;}
+        return n;
+    }
+    pub fn String(previous:string)->string{
+        let size=self.Take();
+        if(size<0 || size>512){self.ok=false;return "";}
+        let padded=(size+7)/8*8;if(!self.Room(padded) || size==0){return "";}
+        let old=previous.AsBytes();
+        if(old.Len()==size){
+            var j:int32=0;
+            while(j<size && old[j]==Ptr.LoadU8(Ptr.Add(self.base,self.at+j))){j+=1;}
+            if(j==size){self.at+=padded;return previous;}
+        }
+        let data=Bytes.New(size as int32);
+        for i in 0..size{
+            let c=Ptr.LoadU8(Ptr.Add(self.base,self.at+i));
+            if(c<32 || c==127){self.ok=false;return "";}
+            data[i as int32]=c as int32;
+        }
+        self.at+=padded;return data.AsString();
+    }
+}
+pub fn Stream()->Stream{return new Stream{base:Ptr.Null(),at:0,limit:0,ok:false};}

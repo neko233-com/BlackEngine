@@ -2,7 +2,7 @@
 # Desktop tools only. No installation, signing, user cache preparation or player export.
 [CmdletBinding()]
 param([ValidateSet('Plan','Stage','Verify')][string]$Action='Plan',
-      [ValidateSet('Core','Full')][string]$Profile='Core',[string]$Target,
+      [ValidateSet('Full')][string]$Profile='Full',[string]$Target,
       [string]$Out,[string]$WangExe,[switch]$WithModel=($Profile -eq 'Full'),[switch]$WithDownloader=($Profile -eq 'Full'))
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
@@ -31,16 +31,18 @@ try {
     $work=$lease.FullName
     $pending="$work/installation"
     Copy-BeDesktopInputs $plan $root $pending
-    if($plan.target -ceq 'macos-arm64' -and $plan.profile -ceq 'Full'){
+    if($plan.target -in 'macos-arm64','windows-x64' -and $plan.profile -ceq 'Full'){
         . "$root/scripts/mac-mobile.ps1"
-        Copy-BeMobileArchives $root $pending
+        Set-BeMacMobileTemplate $pending
     }
-    Copy-BeDesktopSeed -Root $root -Dest $pending -Work $work
+    [IO.File]::WriteAllLines("$pending/tools/native/inputs.txt",[string[]]@(Get-BeNativeInputs $root))
     $apps=New-BeDesktopApps $plan $root $work $wang
+    $native=New-BeDesktopApp 'be' 'editor/src/BeCli.wang' $root $work $wang
+    Copy-BeDesktopFile $native.path "$pending/$(Get-BeExecutableName be)"
     $bundle="$pending/$($plan.bundle)"
-    $null=& "$root/tools/bootstrap.ps1" -Action Stage -Root $bundle -Wang $wang -Apps $apps
+    $null=& "$root/tools/bootstrap.ps1" -Action Stage -Root $bundle -Wang $wang -Apps $apps -SplitCompiler
     foreach ($font in $plan.fonts) {Copy-BeDesktopFile "$gui/fonts/private/$font" "$bundle/bin/fonts/$font"}
-    if ($plan.target -ceq 'windows-x64' -and $plan.profile -eq 'Full') {
+    if ($plan.target -ceq 'windows-x64') {
         New-BeWindowsTools $plan $root $pending $work $wang
     }
     [IO.File]::WriteAllText("$pending/distribution.json",(Get-BeDesktopManifest $plan $pending))

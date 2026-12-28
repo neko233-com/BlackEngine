@@ -1,0 +1,167 @@
+import "Tests.wang" as tests;
+import os;
+import "Host.wang" as h;
+@Version("1")
+
+pub fn Field(toml:string,key:string)->string{
+    for row in toml.Split("\n"){
+        let parts=row.Split("\"");
+        if(parts.Len()>=3 && parts.Get(0).Replace(" ","").Trim()==key+"="){return parts.Get(1);}
+    }
+    return "";
+}
+pub fn Bin(compiler:string,folder:string,entry:string,out:string,packageName:string)->string{
+    h.Safe(out);
+    let flags:List<string> = ["build-bin",entry,"--backend","native","--no-plugins","-o",h.Absolute(out)];
+    let dir=h.Root();var work=dir;if(folder!=""){work=h.Absolute(folder);}
+    h.Dir(out);
+    h.Run(compiler,flags,work);
+    let binary=out+"/"+packageName+h.Ext();
+    h.Need(h.File(binary) && h.Bytes(binary)>0,"No compiler output at "+binary);
+    return binary;
+}
+pub fn Executable(path:string){
+    if(!h.Win()){h.Run(h.Tool("chmod"),["755",path],h.Root());}
+}
+fn BuildKey(compiler:string,entry:string)->string{
+    var text="native|no-plugins|"+h.Target()+"|"+h.Digest(compiler)+"|"+entry+"\n";
+    for name in ["wang.toml","wang.lock"]{if(h.File(name)){text+=name+" "+h.Digest(name)+"\n";}}
+    for name in tests.Closure([entry]){
+        text+=name+" "+Crypto.Sha256Hex(Crypto.HexEncode(Sys.FsReadByteBuf(name)))+"\n";
+    }
+    for key in ["TARGET_CC","CC","RUSTFLAGS","WANG_HOME","WANG_LIBRARIES","WANG_AOT_SRC","SDKROOT"]{text+=key+"="+os.env(key)+"\n";}
+    return Crypto.Sha256(text);
+}
+pub fn Engine(args:List<string>){
+    var entry=h.Option(args,"--entry");if(entry==""){entry="src/main.wang";}
+    entry=h.Local(entry);h.Safe(entry);h.Need(entry.EndsWith(".wang") && h.File(entry),"Invalid Wang entry");
+    var output=h.Option(args,"--out");if(output==""){output="build/be";}
+    output=h.Local(output);h.Need(output.StartsWith("build/"),"Choose an output under build/");
+    let compiler=h.GetWang(false);
+    let useCache=!h.Has(args,"--no-cache") && entry=="src/main.wang";
+    var key="";if(useCache){key=BuildKey(compiler,entry);}
+    h.Dir(output);
+    let marker=output+"/.be-source-build.json";h.Safe(marker);
+    let file=output+"/"+Field(h.Read("wang.toml"),"name")+h.Ext();h.Safe(file);
+    let lockPath=output+"/.be-compile.lock";h.Safe(lockPath);
+    let lock=Sys.FsLockExclusive(lockPath);h.Need(h.Ok(lock),"Output already in use "+output);
+    var cached=false;
+    if(useCache && !h.Has(args,"--force") && h.File(file) && h.File(marker) && h.Bytes(marker)<4096){
+        let body=h.Read(marker);
+        if(body.Contains(key)){
+            let record=Json.Parse(body);
+            cached=h.Str(record,"key")==key && h.Str(record,"sha256")==h.Digest(file);
+        }
+    }
+    if(!cached){
+        let temp="build/source-compile/"+ToString(Time.NowMs());h.Fresh(temp);
+        let binary=Bin(compiler,"",entry,temp,Field(h.Read("wang.toml"),"name"));
+        if(useCache){h.Need(key==BuildKey(compiler,entry),"Build inputs changed during compilation");}
+        h.Need(h.Ok(Sys.FsRename(binary,file)),"Cannot publish "+file);
+        h.Need(h.Ok(Sys.FsRemoveAll(temp)),"Cannot remove temporary compiler output");
+    }
+    let r=h.Report();h.Text(r,"executable",h.Absolute(file));h.Text(r,"sha256",h.Digest(file));
+    Json.Put(r,"cached",Json.FromBool(cached));h.Text(r,"key",key);
+    if(!cached){h.Write(marker,Json.Stringify(r));}
+    Sys.FsUnlock(Json.AsI64(Json.Get(lock,"value")));h.Print(r);
+}
+pub fn GuiPin(dir:string)->json{
+    let lock=h.Read(dir+"/wang.lock");let manifest=h.Read(dir+"/wang.toml");
+    let origin="https://github.com/neko233-com/wang-gui";
+    var tag="";var commit="";
+    for row in lock.Split("[[packages]]"){
+        if(Field(row,"name")=="gui"){
+            h.Need(tag=="" && Field(row,"git")==origin && Field(row,"selector")=="tag","Unexpected GUI source");
+            tag=Field(row,"tag");commit=Field(row,"commit");
+        }
+    }
+    h.Need(tag.StartsWith("v") && h.Relative(tag) && !tag.Contains("/") && h.Hex(commit,40) &&
+        manifest.Contains("git = \""+origin+"\", tag = \""+tag+"\""),"Lock mismatch in "+dir);
+    let j=Json.Object();h.Text(j,"git",origin);h.Text(j,"tag",tag);h.Text(j,"commit",commit);return j;
+}
+fn GuiFolder(pin:json)->string{
+    var base=h.Path(os.env("WANG_HOME"));
+    if(base==""){
+        var user=os.env("HOME");if(h.Win()){user=os.env("USERPROFILE");}
+        h.Need(user!="","Cannot locate Wang package cache");base=h.Path(user)+"/.wang";
+    }
+    let origin=h.Str(pin,"git");let tag=h.Str(pin,"tag");
+    // Wang selector-v2 hashes the selector kind, LE64 URL length, URL and tag.
+    h.Need(origin.Len()==39,"Unexpected GUI origin");
+    let key=Crypto.Sha256Hex(Crypto.HexEncode("wang-git-selector-v2t".AsBytes())+"2700000000000000"+Crypto.HexEncode((origin+tag).AsBytes()));
+    return base+"/pkg/selector-v2-"+key;
+}
+pub fn GetBeGuiRoot(pin:json)->string{
+    let folder=GuiFolder(pin);let origin=h.Str(pin,"git");let tag=h.Str(pin,"tag");let commit=h.Str(pin,"commit");
+    h.Need(h.Git(["remote","get-url","origin"],folder)==origin && h.Git(["rev-parse","HEAD"],folder)==commit,"Unverified GUI package "+tag);
+    h.Need(h.Git(["--no-optional-locks","status","--porcelain","--untracked-files=all","--","src","fonts","wang.toml"],folder)=="","Modified GUI package "+tag);
+    return folder;
+}
+pub fn Editor(args:List<string>){
+    let compiler=h.GetWang(true);let mode=h.Arg(args,0);
+    let gui=GetBeGuiRoot(GuiPin("editor"));
+    if(mode=="check"){
+        let result=h.Report();h.Text(result,"check",h.Run(compiler,["check","src/main.wang","--ownership"],h.Root()+"/editor"));
+        h.Text(result,"cli",h.Run(compiler,["check","src/BeCli.wang","--ownership"],h.Root()+"/editor"));h.Print(result);return;
+    }
+    h.Need(mode=="build","Use editor check|build or stage Full for an interactive session");
+    let exe=Bin(compiler,"editor","src/main.wang","build/source-editor","BlackEngine-Editor");
+    let result=h.Report();h.Text(result,"executable",h.Absolute(exe));h.Text(result,"gui",gui);h.Print(result);
+}
+pub fn External(from:string,to:string){
+    h.Safe(to);h.Dir(h.Parent(to));h.Need(!h.Exists(to),"Destination exists: "+to);
+    var copy=h.Tool("cp");if(h.Win()){copy=h.Path(os.env("ProgramFiles"))+"/Git/usr/bin/cp.exe";}
+    h.Run(copy,["-P",from,h.Absolute(to)],h.Root());
+    h.Need(h.File(to),"Refusing linked input "+from);
+}
+pub fn LongPath(tool:string,file:string){
+    if(!h.Win()){return;}
+    h.Safe(file);
+    let candidate=h.Parent(tool)+"/candidate.exe";h.Copy(file,candidate);
+    let path=Crypto.HexEncode(("\\\\?\\"+h.Absolute(candidate).Replace("/","\\")).AsBytes());
+    let manifest=Crypto.HexEncode(h.Read("tools/windows/BlackEngine.manifest").AsBytes());
+    h.Run(h.Absolute(tool),["embed",path,manifest],h.Root());
+    h.Run(h.Absolute(tool),["verify",path,manifest],h.Root());
+    h.Need(h.Ok(Sys.FsRemove(file)) && h.Ok(Sys.FsRename(candidate,file)),"Cannot publish PE manifest");
+}
+pub fn Pm(compiler:string,out:string,work:string){
+    let program=Bin(compiler,"pm","src/main.wang",work+"/pm","blackengine-PM");
+    h.Copy(program,out+"/blackengine-PM"+h.Ext());Executable(out+"/blackengine-PM"+h.Ext());
+    var body="";
+    for module in ["model","patch","timeline","flows","collaboration","deliverables","controller"]{
+        let code=h.Read("pm/ui/"+module+".mjs");
+        h.Need(!code.ToLower().Contains("</script"),"Unsafe embedded PM module");
+        for line in code.Split("\n"){h.Need(!line.Trim().StartsWith("import "),"PM requires self-contained ES modules");}
+        body+=code+"\n";
+    }
+    let html=h.Read("pm/ui/index.html").Replace("<!--pm.css-->",h.Read("pm/ui/pm.css")).Replace("<!--pm.modules-->",body);
+    h.Write(out+"/pm.html",html);
+}
+
+pub fn Prepare(offline:bool){
+    let compiler=h.GetWang(true);let packages=Json.Array();
+    for dir in ["editor","examples/ModelStudio"]{
+        let pin=GuiPin(dir);
+        let cache=GuiFolder(pin);
+        let check=Sys.Exec(h.Tool("git"),["rev-parse","--verify","HEAD"],cache);
+        if(!h.Success(check)){
+            h.Need(!offline && os.env("BLACKENGINE_OFFLINE")!="1","GUI cache missing "+h.Str(pin,"tag"));
+            let work="build/gui-probe/"+h.Str(pin,"tag")+"-"+ToString(Time.NowMs());h.Fresh(work);
+            let probe="[package]\nname = \"be-gui-probe\"\nversion = \"0.1.0\"\nentry = \"main.wang\"\n\n[dependencies]\ngui = \{ git = \""+
+                h.Str(pin,"git")+"\", tag = \""+h.Str(pin,"tag")+"\" }\n";
+            h.Write(work+"/wang.toml",probe);h.Write(work+"/main.wang","fn main() \{}\n");
+            h.Run(compiler,["get","--update",work],h.Root());
+            h.Need(h.Str(GuiPin(work),"commit")==h.Str(pin,"commit"),"GUI tag differs from lock");
+        }
+        h.Text(pin,"path",GetBeGuiRoot(pin));Json.Push(packages,pin);
+    }
+    let r=h.Report();Json.Put(r,"packages",packages);h.Print(r);
+}
+pub fn Cook(mode:string,source:string,dest:string)->string{
+    let file=h.Local(source);let out=h.Local(dest);
+    h.Safe(file);h.Safe(out);h.Need(h.File(file) && !h.Exists(out),"Expected an existing input and new output");
+    h.Dir(h.Parent(out));
+    let dir="build/source-cook/"+ToString(Time.NowMs());h.Fresh(dir);
+    let exe=Bin(h.GetWang(true),"editor","src/AssetCookCli.wang",dir,"BlackEngine-Editor");
+    return h.Run(h.Absolute(exe),[mode,h.Absolute(file),h.Absolute(out)],h.Root());
+}

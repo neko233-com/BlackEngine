@@ -28,8 +28,8 @@ try {
     $run=$lease.FullName
     $engine=Join-Path $run '引擎 QA'
     $files=@($rootExe,$plan.launcher,'distribution.json','bootstrap/windows-x64/runtime.json','tools/templates.ps1')
-    foreach ($font in $plan.fonts) {$files+="fonts/$font","$bin/fonts/$font"}
-    foreach ($leaf in Get-BeDesktopSeedFiles) {$files+="Projects/Demo3D/$leaf"}
+    foreach ($font in $plan.fonts) {$files+="$bin/fonts/$font"}
+    $files+='templates/PROJECT-DESKTOP-AGENTS.md'
     foreach ($item in $files) {
         Copy-BeDesktopFile "$source/$item" "$engine/$item"
         $hash=if ($item -ceq 'distribution.json') {$DistributionSha256} else {$doc.files[$item]}
@@ -37,7 +37,7 @@ try {
     }
     $env:USERPROFILE=[IO.Directory]::CreateDirectory("$run/profile").FullName
     $env:PATH=[IO.Directory]::CreateDirectory("$run/empty").FullName
-    $expected=Join-Path $env:USERPROFILE 'BlackEngine/Projects/Demo3D'
+    $expected=Join-Path $env:USERPROFILE 'BlackEngine/Projects/Untitled'
     Push-Location -LiteralPath $run
     try {
         $create=$true
@@ -51,7 +51,7 @@ try {
         }
         # Change only the copy. The damaged canonical EXE is never launched.
         $env:USERPROFILE=[IO.Directory]::CreateDirectory("$run/rejected").FullName
-        foreach ($item in 'fonts/NotoSansSC-Regular.ttf',"$bin/fonts/NotoSerifSC-Regular.ttf",$plan.launcher) {
+        foreach ($item in "$bin/fonts/NotoSansSC-Regular.ttf","$bin/fonts/NotoSerifSC-Regular.ttf",$plan.launcher) {
             $file=Join-Path $engine $item
             $stream=[IO.File]::Open($file,'Open','ReadWrite','None')
             try {

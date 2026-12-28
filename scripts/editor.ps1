@@ -59,57 +59,9 @@ if ($Project -ceq 'log') {
     return
 }
 . "$root/editor/tools/resolve-compiler.ps1"
-$beRemoteProc=$null
-function Stop-BeRemoteBuild {
-    if (!$script:beRemoteProc) { return }
-    try {
-        if (!$script:beRemoteProc.HasExited) {
-            $script:beRemoteProc.Kill($true)
-            [void]$script:beRemoteProc.WaitForExit(5000)
-        }
-    } catch {} finally {
-        $script:beRemoteProc.Dispose()
-        $script:beRemoteProc=$null
-    }
-}
-function Start-BeRemoteBuild {
-    if ($script:beRemoteProc) { return }
-    $launcher=Join-Path $root 'tools/remote-build.ps1'
-    if (!(Test-Path -LiteralPath $launcher -PathType Leaf)) { return }
-    $pwsh=Join-Path $PSHOME $(if ($IsWindows) {'pwsh.exe'} else {'pwsh'})
-    $logs=Join-Path $root '.wang-tmp'
-    [void][IO.Directory]::CreateDirectory($logs)
-    $psi=[Diagnostics.ProcessStartInfo]::new($pwsh)
-    foreach ($a in '-NoProfile','-NonInteractive','-File',$launcher,'-Mode','serve','-OwnerPid',"$PID") {
-        $psi.ArgumentList.Add($a)
-    }
-    $psi.WorkingDirectory=$root
-    $psi.RedirectStandardOutput=$true
-    $psi.RedirectStandardError=$true
-    $psi.UseShellExecute=$false
-    if ($IsWindows) { $psi.CreateNoWindow=$true }
-    try {
-        $proc=[Diagnostics.Process]::Start($psi)
-        $script:beRemoteProc=$proc
-        $ready=$proc.StandardOutput.ReadLineAsync()
-        $deadline=[DateTime]::UtcNow.AddSeconds(12)
-        while ([DateTime]::UtcNow -lt $deadline -and $ready -and !$ready.IsCompleted -and !$proc.HasExited) {
-            Start-Sleep -Milliseconds 100
-        }
-        if ($ready -and $ready.IsCompleted -and $ready.GetAwaiter().GetResult() -like 'Remote build ready:*') {
-            # Remote build service is active for this editor session.
-        }
-    } catch {
-        [Console]::Error.WriteLine("Remote build service did not start: $($_.Exception.Message)")
-        Stop-BeRemoteBuild
-    }
-}
+# Local editor launches never provision a server or open a listener.
 function Invoke-BeEditorProc([string]$Exe,[string[]]$CliArgs,[int]$Timeout,[bool]$EditorShell) {
-    Start-BeRemoteBuild
-    try {
-        if ($EditorShell) { Invoke-BeProcess -FilePath $Exe -ArgumentList $CliArgs -TimeoutSeconds $Timeout -SlotWaitSeconds 30 -EditorShell }
-        else { Invoke-BeProcess -FilePath $Exe -ArgumentList $CliArgs -TimeoutSeconds $Timeout -SlotWaitSeconds 30 }
-    } finally { Stop-BeRemoteBuild }
+    Invoke-BeProcess -FilePath $Exe -ArgumentList $CliArgs -TimeoutSeconds $Timeout -SlotWaitSeconds 30 -EditorShell:$EditorShell
 }
 $installed=Get-BeInstalledApp 'editor'
 if ($installed -and (!$Project -or $Project -ceq 'startup-check')) {

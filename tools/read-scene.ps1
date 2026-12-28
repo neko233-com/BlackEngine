@@ -184,7 +184,23 @@ $models = [Collections.Generic.Dictionary[string,string]]::new([StringComparer]:
 $modelBytes = 0L
 $hasParentField = $false
 foreach ($node in $doc.nodes) {
-    Check-Fields $node @('id','name','mesh','meshIndex','material','rgb','position','scale','pitch','yaw','roll','layer','spin','tint','actor','parent','active')
+    Check-Fields $node @('id','name','mesh','meshIndex','material','rgb','position','scale','pitch','yaw','roll','layer','spin','tint','actor','parent','active','ui')
+    if ($node.Contains('ui')) {
+        $types = $node.ui
+        if ($node.mesh -cne 'empty' -or $types -isnot [array] -or $types.Count -notin 1..12 -or
+            $types[0] -cne 'RectTransform') { throw "Invalid UI node $($node.id)" }
+        $seenTypes = [Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+        foreach ($type in $types) {
+            if ($type -isnot [string] -or $type -cnotmatch '\A[A-Za-z_][A-Za-z0-9_]{0,39}\z' -or !$seenTypes.Add($type)) {
+                throw "Invalid UI component on node $($node.id)"
+            }
+        }
+        if (@($types.Where({ $_ -cin 'Text','Image','RawImage','Toggle','Slider','DatePicker','TimePicker','DateTimePicker' })).Count -gt 1 -or
+            ($types -ccontains 'Button' -and $types -cnotcontains 'Image') -or
+            ($types -ccontains 'VirtualList' -and $types -cnotcontains 'ScrollRect')) {
+            throw "Incompatible UI components on node $($node.id)"
+        }
+    }
     if ($node.Contains('parent')) { $hasParentField = $true }
     if ($node['id'] -isnot [long] -or $node.id -lt 0 -or !$ids.Add($node.id)) { throw "Invalid or duplicate node id: $($node['id'])" }
     if (!$node.Contains('active')) { $node.active = $true }

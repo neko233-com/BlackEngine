@@ -1,11 +1,9 @@
-// BlackEngine — Web（WebGPU 单目标）与微信/抖音小游戏导出。
-// web* 阶段可在 Windows / Linux / macOS（pwsh 7.5+）执行；minigame 额外要求 Node 与 Emscripten(EMSDK 或 emcc)。
 import { definePipeline, parameter, step, stage } from '@buildworld/pipeline'
 
 export default definePipeline({
   name: 'blackengine-web',
   description: 'BlackEngine Web/web-mini-game pipeline',
-  artifacts: ['build/ci/*.json', 'build/ci/artifacts/*/*', 'build/ci/hot/*', 'build/ci/*/*.json', 'build/ci/*/artifacts/*/*', 'build/ci/*/hot/*'],
+  artifacts: ['build/ci/**/*.json', 'build/ci/**/artifacts/**/*', 'build/ci/artifacts/*/*', 'build/ci/hot/*', 'build/ci/*/*.json', 'build/ci/*/artifacts/*/*', 'build/ci/*/hot/*'],
   timeoutSec: 7200,
   disableConcurrent: true,
   parameters: [
@@ -24,27 +22,11 @@ export default definePipeline({
     parameter('PUBLIC_KEY', 'string', { default: '', description: '可选热更验签公钥（Web 玩家）' }),
   ],
   stages: [
-    stage('host-check', step('web-host', 'pwsh', `
-$ErrorActionPreference = 'Stop'
-$v = [version]$PSVersionTable.PSVersion
-Write-Host "host=$([System.Runtime.InteropServices.RuntimeInformation]::OSDescription) pwsh=$($v.ToString())"
-if ($v -lt [version]'7.5') { Write-Error 'pwsh >= 7.5 required'; exit 1 }
-if ($env:WEB_STAGE -eq 'minigame') {
-  if (-not (Get-Command node -ErrorAction SilentlyContinue)) { Write-Error 'Node 22+ required for minigame export'; exit 1 }
-  if (-not $env:EMSDK -and -not (Get-Command emcc -ErrorAction SilentlyContinue)) { Write-Error 'Emscripten (EMSDK or emcc) required for minigame export'; exit 1 }
-}
+    stage('ci', step('wang-dispatch', 'bash', `
+set -eu
+compiler="$WANG_EXE"
+test -f "$compiler"
+exec "$compiler" run tools/be.wang -- ci run --stage-env WEB_STAGE
 `)),
-    stage('ci', step('dispatcher', 'pwsh', `
-$ErrorActionPreference = 'Stop'
-$pwsh = if ([Environment]::ProcessPath) { [Environment]::ProcessPath } else { (Get-Process -Id $PID).Path }
-$a = @('run', '-Stage', $env:WEB_STAGE, '-Env', $env:DEPLOY_ENV, '-Jobs', $env:JOBS)
-if ($env:PROJECT_DIR) { $a += @('-Project', $env:PROJECT_DIR) }
-if ($env:VERSION) { $a += @('-Version', $env:VERSION) }
-if ($env:UPDATE_URL) { $a += @('-UpdateUrl', $env:UPDATE_URL) }
-if ($env:PUBLIC_KEY) { $a += @('-PublicKey', $env:PUBLIC_KEY) }
-if ($env:WEB_STAGE -eq 'minigame') { $a += @('-MiniGamePlatform', $env:MINIGAME_PLATFORM) }
-& $pwsh -NoProfile -NonInteractive -File ci/blackengine-ci.ps1 @a
-exit $LASTEXITCODE
-`), { dependsOn: ['host-check'] }),
   ],
 })

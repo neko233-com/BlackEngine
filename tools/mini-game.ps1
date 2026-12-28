@@ -238,7 +238,8 @@ try {
     }
     [IO.File]::WriteAllText("$stage/export.json",($options | ConvertTo-Json -Compress -Depth 16))
     if (!$assetsOnly) {
-        $compile=& "$engine/web/compile-game.ps1" -Wang (Get-Wang) -Stage $stage -Entry $entry -Sprites -MiniGame -Width $profile.width -Height $profile.height
+        $logger=& "$PSScriptRoot/read-logger-settings.ps1" -Project $Project
+        $compile=& "$engine/web/compile-game.ps1" -DebugConsole:$logger.DebugConsole -LoggerMask $logger.mask -Wang (Get-Wang) -Stage $stage -Entry $entry -Sprites -MiniGame -Width $profile.width -Height $profile.height
         if ($LASTEXITCODE) { throw "Mini-game compile failed: $compile" }
     }
     Check-Path $parent

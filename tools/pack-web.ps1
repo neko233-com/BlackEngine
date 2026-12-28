@@ -185,12 +185,14 @@ if ($Bundle -or $UpdateUrl -or $PublicKey) {
 }
 
 $hostFiles = @('index.html', 'player.mjs', 'graphics.mjs', 'virtual_shadow_map_3d.mjs', 'player_vsm.wgsl', 'rt_accel.mjs', 'rt_probe.wgsl', 'temporal_gi.wgsl', 'visibility_buffer.mjs', 'visibility_buffer.wgsl', 'virtual-geometry-cull-mask.wgsl', 'live_clusters.mjs', 'webgl2.mjs', 'geometry.mjs', 'behavior.mjs', 'audio.mjs', 'updates.mjs', 'bundle.mjs', 'assetbundle.mjs', 'asset_cache.mjs', 'texture_runtime.mjs', 'scene-updates.mjs', 'player.wgsl', 'virtual-geometry.wgsl', 'virtual_geometry.mjs')
-$hostFiles += 'media.mjs'
+$logger=& "$PSScriptRoot/read-logger-settings.ps1" -Project $Project
+$hostFiles += 'media.mjs','logger.mjs'
 $live2d=$null
 if($Project -and [IO.File]::Exists("$Project/vendor/BlackEngine-Live2D/be-live2d.json")){
     $live2d=& "$PSScriptRoot/live2d-package.ps1" -Project $Project -Action resolve
     if($live2d.enabled){$hostFiles+='live2d.mjs'}
 }
+if ($logger.DebugConsole) { $hostFiles+='DebugConsole.mjs' }
 $presentationHost = @('presentation.mjs','presentation-render.mjs','presentation-wasm.mjs')
 $presentationData = @('presentation.json','presentation-embed.wasm','presentation.wanglib')
 if ($presentation) { $hostFiles += $presentationHost }
@@ -200,6 +202,7 @@ $gameFiles = @('game.mjs','gameplay.mjs','gameplay.wasm')
 $moduleNames = @('modules.json','gameplay.pack.json','gameplay.wanglib')
 $known = $common + $standard + $gameFiles + @('base.bemesh','main.bemesh','sprites.wgsl','particles.mjs','post.mjs','virtual-geometry.wgsl','virtual-geometry.json','virtual-geometry.bin','virtual_shadow_map_3d.mjs','player_vsm.wgsl','rt_accel.mjs','rt_probe.wgsl','temporal_gi.wgsl','visibility_buffer.mjs','visibility_buffer.wgsl','virtual-geometry-cull-mask.wgsl', 'live_clusters.mjs') + 'scene-worker.mjs'
 $known+=@('be-media.json','be-cursor.webp','be-cursor.png','be-video.mp4')
+$known+='DebugConsole.mjs'
 $known+=@('live2d.mjs','be-live2d.bin','be-live2d-core.mjs','be-live2d-LICENSE.txt')
 $known+=$presentationHost+$presentationData
 if ($ModuleDirectory) { $known+=$moduleNames }
@@ -298,6 +301,12 @@ try {
         $files += @('virtual-geometry.wgsl','virtual-geometry.json','virtual-geometry.bin') + $vgPages
     }
     Copy-Item -LiteralPath "$IconDir/icon-192.png" -Destination "$stage/app-icon.png"
+    $loggerModule=[IO.File]::ReadAllText("$stage/logger.mjs").Replace('let mask = 14;', "let mask = $($logger.mask);")
+    [IO.File]::WriteAllText("$stage/logger.mjs",$loggerModule)
+    if ($logger.DebugConsole) {
+        $playerModule='import "./DebugConsole.mjs";'+[char]10+[IO.File]::ReadAllText("$stage/player.mjs")
+        [IO.File]::WriteAllText("$stage/player.mjs",$playerModule)
+    }
     $html = [IO.File]::ReadAllText("$stage/index.html")
     $html = $html.Replace('<canvas ',('<canvas data-preload="{0}" ' -f $loaderHash))
     if ($GraphicsBackend -ne 'auto') {
@@ -361,7 +370,8 @@ try {
             $files+=$presentationData
         }
         & "$root/web/compile-game.ps1" -Wang $wang -Entry $Entry -Stage $stage `
-            -Sprites:$Sprites -ProjectGameplay:([bool]$Project) -Width $Width -Height $Height @compile
+            -Sprites:$Sprites -ProjectGameplay:([bool]$Project) -Width $Width -Height $Height `
+            -LoggerMask $logger.mask -DebugConsole:$logger.DebugConsole @compile
         if($built -and (Get-BeSha256File $wang) -cne $built.compilerSha256){
             throw 'Wang compiler changed during the Web Player build'
         }

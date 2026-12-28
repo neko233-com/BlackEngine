@@ -1,0 +1,376 @@
+// Reusable world-space solver and optional planar reflection capture.
+// Run inside a current wang-gui mesh pass. Caller supplies a scene and a
+// surface shader using the RealtimeGiGL snippets, never a prelit image.
+import gui;
+import "../../../src/core/Bmath.wang" as bm;
+import "../../../src/core/Scene.wang" as scene;
+import "../../../src/render/RealtimeGiScene.wang" as bridge;
+import "../../../src/render/RealtimeGi.wang" as grid;
+import "../../../src/graphics/RealtimeGiGL.wang" as glsl;
+import "../../../src/graphics/DesktopGL.wang" as gl;
+import "../../BlackEngine-RenderGraph/src/BackBufferGL.wang" as buffers;
+@Version("1")
+
+class Loader implements buffers.Loader {
+    fn Proc(name:string)->ptr { return gl.Proc(name); }
+}
+
+fn Require(name:string)->ptr {
+    let proc=gl.Proc(name);
+    if (Ptr.IsNull(proc)) { Panic("RealtimeGI requires "+name); }
+    return proc;
+}
+
+fn Program(fragment:string)->gui.MeshShader {
+    let program=gui.mesh_shader(glsl.Vertex(),fragment);
+    if (program.error!="" || program.program.id==0) { Panic("RealtimeGI: "+program.error); }
+    return program;
+}
+
+fn Location(s:gui.MeshShader,name:string)->int64 {
+    let text=Ptr.ToCstr(name);
+    let id=Ptr.CallI32(Require("glGetUniformLocation"),s.program.id,text);
+    Ptr.Free(text);
+    if (id<0) { Panic("RealtimeGI missing uniform "+name); }
+    return id;
+}
+
+fn Float(p:ptr,v:float64) { Ptr.StoreI32(p,Math.Float32ToBits(v as float32) as int64); }
+
+fn GridUniforms(s:gui.MeshShader,v:grid.Volume) {
+    gui.mesh_uniform(s,"giOrigin",v.x,v.y,v.z,1.0/v.cell);
+    gui.mesh_uniform(s,"giSize",v.nx as float64,v.ny as float64,v.nz as float64,v.tiles as float64);
+    gui.mesh_uniform(s,"giSky",v.skyR,v.skyG,v.skyB,0.0);
+}
+
+pub class Renderer {
+    world:grid.Volume;
+    // Tuning is independent of the number and layout of the scene's meshes.
+    diffuse:float64; reflections:float64; rays:int32; steps:int32;
+    planeX:float64; planeY:float64; planeZ:float64; planeD:float64;
+    mirrored:bool; ready:bool; active:bool; owner:ptr;
+    pool:buffers.Pool; inject:gui.MeshShader; gather:gui.MeshShader; blank:gui.Texture;
+    surface:int64; field:int32; lightSlot:int64; directSlot:int64; priorSlot:int64;
+    pixels:ptr; lights:ptr; revision:int64; previous:List<int32>; width:int32; height:int32;
+    firstUnit:int32;
+    screenSpace:bool; trace:gui.MeshShader; resolve:gui.MeshShader;
+    tw:int32; th:int32;
+    select:ptr; bind:ptr; upload:ptr; uniform:ptr; sampler:ptr;
+    viewport:ptr; push:ptr; pop:ptr; disable:ptr; clear:ptr;
+    begin:ptr; vertex:ptr; end:ptr;
+
+    // Refresh transforms and materials within the original bounds. Use
+    // FromScene again if the level expands outside those bounds.
+    pub fn Rebuild(sc:scene.Scene) {
+        Assert(!self.active);
+        bridge.Rebuild(self.world,sc);
+    }
+
+    pub fn Environment(sc:scene.Scene) {
+        Assert(!self.active);
+        bridge.Environment(self.world,sc);
+    }
+
+    // Plane equation dot(n,worldPosition)+d=0. Keep the positive half-space.
+    pub fn Plane(x:float64,y:float64,z:float64,d:float64) {
+        let len=Math.Sqrt(x*x+y*y+z*z);
+        Assert(!self.active && len>0.00001 && len<1000000.0 && Math.Abs(d)<1000000000.0);
+        self.planeX=x/len; self.planeY=y/len; self.planeZ=z/len; self.planeD=d/len;
+    }
+
+    // Attach once after linking. Four consecutive sampler units are reserved.
+    pub fn Attach(s:gui.MeshShader) {
+        Assert(self.ready && !self.active && s.program.owner==self.owner);
+        gui.begin_shader(s,self.blank);
+        Ptr.CallVoid(self.sampler,Location(s,"giSurface"),self.firstUnit);
+        Ptr.CallVoid(self.sampler,Location(s,"giDirect"),self.firstUnit+1);
+        Ptr.CallVoid(self.sampler,Location(s,"giField"),self.firstUnit+2);
+        Ptr.CallVoid(self.sampler,Location(s,"giMirror"),self.firstUnit+3);
+        gui.end_shader(s);
+    }
+
+    fn Texture(unit:int32,id:int64) {
+        Ptr.CallVoid(self.select,0x84c0+unit);
+        Ptr.CallVoid(self.bind,3553,id);
+    }
+
+    fn Quad() {
+        Ptr.CallVoid(self.begin,5);
+        Ptr.CallVoid(self.vertex,-1,-1); Ptr.CallVoid(self.vertex,1,-1);
+        Ptr.CallVoid(self.vertex,-1,1); Ptr.CallVoid(self.vertex,1,1);
+        Ptr.CallVoid(self.end);
+    }
+
+    fn Patch(id:int32)->bool {
+        let dest=Ptr.Add(self.pixels,4*id);
+        let next=self.world.cells.Get(id);
+        if ((Ptr.LoadI32(dest) as uint32)==(next as uint32)) { return false; }
+        Ptr.StoreI32(dest,next);
+        return true;
+    }
+
+    fn Inject() {
+        let v=self.world;
+        Assert(self.pool.BeginTarget(0,false));
+        gui.begin_shader(self.inject,self.blank);
+        self.Texture(0,self.surface);
+        // Maintain a packed CPU mirror. A dynamic object only touches its
+        // current and previous footprints. Camera-only frames need no upload.
+        var dirty=self.revision!=v.staticRevision;
+        if (dirty) {
+            for i in 0..v.cells.Len() { Ptr.StoreI32(Ptr.Add(self.pixels,4*i),v.cells.Get(i)); }
+            self.revision=v.staticRevision;
+        } else {
+            for i in 0..self.previous.Len() { if (self.Patch(self.previous.Get(i))) { dirty=true; } }
+            for i in 0..v.touched.Len() { if (self.Patch(v.touched.Get(i))) { dirty=true; } }
+        }
+        self.previous.Clear();
+        for i in 0..v.touched.Len() { self.previous.Push(v.touched.Get(i)); }
+        if (dirty) { Ptr.CallVoid(self.upload,3553,0,0,0,v.width,v.height,6408,5121,self.pixels); }
+        for i in 0..v.count {
+            let light=v.lights.Get(i);
+            let p=Ptr.Add(self.lights,32*i);
+            Float(p,light.x); Float(Ptr.Add(p,4),light.y); Float(Ptr.Add(p,8),light.z); Float(Ptr.Add(p,12),light.radius);
+            Float(Ptr.Add(p,16),light.r); Float(Ptr.Add(p,20),light.g); Float(Ptr.Add(p,24),light.b); Float(Ptr.Add(p,28),0.0);
+        }
+        if (v.count>0) { Ptr.CallVoid(self.uniform,self.lightSlot,2*v.count,self.lights); }
+        GridUniforms(self.inject,v);
+        var shadows=0.0;
+        if (v.sunShadow) { shadows=1.0; }
+        gui.mesh_uniform(self.inject,"sunColor",v.sunR,v.sunG,v.sunB,0.0);
+        gui.mesh_uniform(self.inject,"sunDirection",v.sunX,v.sunY,v.sunZ,shadows);
+        gui.mesh_uniform(self.inject,"limits",v.count as float64,0.0,0.0,0.0);
+        self.Quad();
+        gui.end_shader(self.inject);
+        Assert(self.pool.EndTarget());
+    }
+
+    fn Bounce(pass:int32) {
+        let target=1+pass%2;
+        Assert(self.pool.BeginTarget(target,false));
+        gui.begin_shader(self.gather,self.blank);
+        self.Texture(0,self.surface);
+        GridUniforms(self.gather,self.world);
+        gui.mesh_uniform(self.gather,"limits",pass as float64,self.rays as float64,self.steps as float64,0.0);
+        Assert(self.pool.Sample(0,1,self.directSlot));
+        Assert(self.pool.Sample(self.field,2,self.priorSlot));
+        self.Quad();
+        Assert(self.pool.Restore());
+        gui.end_shader(self.gather);
+        Assert(self.pool.EndTarget());
+        self.field=target;
+    }
+
+    // A complete frame recomputes all requested bounces, including light
+    // removal. No prior-frame radiance or camera history is read.
+    pub fn Begin(v:gui.Ui) {
+        Assert(self.ready && !self.active && v.host.rc==self.owner && v.width>0 && v.height>0);
+        Assert(self.rays>=4 && self.rays<=32 && self.steps>=1 && self.steps<=32);
+        Assert(self.world.bounces>=1 && self.world.bounces<=4);
+        Assert(self.diffuse>=0.0 && self.diffuse<=16.0 && self.reflections>=0.0 && self.reflections<=16.0);
+        self.active=true;
+        self.mirrored=false;
+        Ptr.CallVoid(self.push,0x40000); // restore all caller texture units in End
+        Ptr.CallVoid(self.push,0x2000+0x0800+0x4000+0x0100);
+        Ptr.CallVoid(self.disable,2929); Ptr.CallVoid(self.disable,3042);
+        Ptr.CallVoid(self.disable,3089); Ptr.CallVoid(self.disable,2884);
+        Ptr.CallVoid(self.viewport,0,0,self.world.width,self.world.height);
+        if (self.diffuse>0.0 || self.reflections>0.0) {
+            self.Inject();
+            self.field=0;
+            for i in 0..self.world.bounces { self.Bounce(i); }
+        }
+        Ptr.CallVoid(self.pop);
+        self.Texture(self.firstUnit,self.surface);
+        self.Texture(self.firstUnit+1,self.pool.Name(0));
+        self.Texture(self.firstUnit+2,self.pool.Name(self.field));
+        self.Texture(self.firstUnit+3,self.surface);
+        Ptr.CallVoid(self.select,0x84c0);
+    }
+
+    // Configure any attached shader before drawing the scene or mirror.
+    pub fn Configure(s:gui.MeshShader,w:int64,h:int64) {
+        Assert(self.active && s.program.owner==self.owner && w>0 && h>0);
+        var capture=0.0; var available=0.0;
+        if (self.pool.TargetActive()) { capture=1.0; }
+        if (self.mirrored) { available=1.0; }
+        gui.begin_shader(s,self.blank);
+        GridUniforms(s,self.world);
+        var hybrid=0.0;
+        if (self.screenSpace) { hybrid=1.0; }
+        gui.mesh_uniform(s,"giPass",self.diffuse,self.reflections,hybrid,capture);
+        gui.mesh_uniform(s,"giPlane",self.planeX,self.planeY,self.planeZ,self.planeD);
+        gui.mesh_uniform(s,"giFrame",1.0/(w as float64),1.0/(h as float64),available,0.0);
+        gui.end_shader(s);
+    }
+
+    pub fn BeginMirror(w:int32,h:int32) {
+        Assert(self.active && !self.mirrored && !self.pool.TargetActive() && w>0 && h>0);
+        if (self.width!=w || self.height!=h) {
+            if (self.width>0) { Assert(self.pool.Release(3)); }
+            Assert(self.pool.Acquire(3,"rgba16f",w,h));
+            self.width=w; self.height=h;
+            self.Texture(self.firstUnit+3,self.pool.Name(3));
+            let parameter=Require("glTexParameteri");
+            Ptr.CallVoid(parameter,3553,10241,9729);
+            Ptr.CallVoid(parameter,3553,10240,9729);
+            self.Texture(self.firstUnit+3,self.surface);
+            Ptr.CallVoid(self.select,0x84c0);
+        }
+        Assert(self.pool.BeginTarget(3,true));
+        Ptr.CallVoid(self.push,0x2000+0x0800+0x4000+0x0100);
+        Ptr.CallVoid(self.disable,2884); Ptr.CallVoid(self.disable,3042); Ptr.CallVoid(self.disable,3089);
+        Ptr.CallVoid(self.viewport,0,0,w,h);
+        Ptr.CallVoid(self.clear,16640);
+    }
+
+    pub fn EndMirror() {
+        Assert(self.active && self.pool.TargetActive() && self.pool.EndTarget());
+        Ptr.CallVoid(self.pop);
+        self.Texture(self.firstUnit+3,self.pool.Name(3));
+        Ptr.CallVoid(self.select,0x84c0);
+        self.mirrored=true;
+    }
+
+    // Same right-handed camera convention and vertical FOV as core.Scene.
+    pub fn ResolveCamera(graph:buffers.Pool,color:int32,material:int32,tmp:int32,w:int32,h:int32,cam:scene.Camera) {
+        Assert(w>0 && h>0 && cam.fov_deg>0.0 && cam.fov_deg<180.0);
+        let f=bm.V3Norm(bm.V3Sub(cam.target,cam.position));
+        let r=bm.V3Norm(bm.V3Cross(f,cam.up));
+        let u=bm.V3Cross(r,f);
+        Assert(bm.V3Len(u)>0.99);
+        let scale=1.0/Math.Tan(cam.fov_deg*Math.Pi()/360.0);
+        self.Resolve(graph,color,material,tmp,w,h,cam.position.x,cam.position.y,cam.position.z,
+            r.x,r.y,r.z,u.x,u.y,u.z,f.x,f.y,f.z,scale*(h as float64)/(w as float64),scale,false);
+    }
+
+    // Call after completing the scene pair, before bloom/exposure. RGB is
+    // linear, alpha is positive view depth, material comes from giReceiver.
+    // tmp must be a distinct, identically sized RGBA16F render target.
+    pub fn Resolve(graph:buffers.Pool,color:int32,material:int32,tmp:int32,w:int32,h:int32,
+                   x:float64,y:float64,z:float64,rx:float64,ry:float64,rz:float64,
+                   ux:float64,uy:float64,uz:float64,fx:float64,fy:float64,fz:float64,
+                   projX:float64,projY:float64,isolated:bool) {
+        if (!self.screenSpace || self.reflections==0.0) { return; }
+        Assert(self.active && !self.pool.TargetActive() && !graph.TargetActive());
+        Assert(w>0 && h>0 && projX>0.0 && projY>0.0 && color!=material && color!=tmp && material!=tmp);
+        let halfW=(w+1)/2; let halfH=(h+1)/2;
+        if (self.tw!=halfW || self.th!=halfH) {
+            if (self.tw>0) { Assert(self.pool.Release(4)); }
+            Assert(self.pool.Acquire(4,"rgba16f",halfW,halfH));
+            self.tw=halfW;self.th=halfH;
+        }
+        Ptr.CallVoid(self.push,0x2000+0x0800+0x4000+0x0100);
+        Ptr.CallVoid(self.disable,2929); Ptr.CallVoid(self.disable,3042);
+        Ptr.CallVoid(self.disable,3089); Ptr.CallVoid(self.disable,2884);
+        Ptr.CallVoid(self.viewport,0,0,halfW,halfH);
+        Assert(self.pool.BeginTarget(4,false));
+        gui.begin_shader(self.trace,self.blank);
+        GridUniforms(self.trace,self.world);
+        gui.mesh_uniform(self.trace,"pixel",1.0/(halfW as float64),1.0/(halfH as float64),projX,projY);
+        gui.mesh_uniform(self.trace,"eyePoint",x,y,z,0.0);
+        gui.mesh_uniform(self.trace,"rightAxis",rx,ry,rz,0.0);
+        gui.mesh_uniform(self.trace,"upAxis",ux,uy,uz,0.0);
+        gui.mesh_uniform(self.trace,"forwardAxis",fx,fy,fz,0.0);
+        self.Texture(0,graph.Name(color)); self.Texture(1,graph.Name(material));
+        self.Quad();
+        gui.end_shader(self.trace);
+        Assert(self.pool.EndTarget());
+        Assert(graph.BeginTarget(tmp,false));
+        Ptr.CallVoid(self.viewport,0,0,w,h);
+        gui.begin_shader(self.resolve,self.blank);
+        var base=1.0;
+        var scale=1.0;
+        if (isolated) { base=0.0; scale=2.0; }
+        gui.mesh_uniform(self.resolve,"pixel",1.0/(w as float64),1.0/(h as float64),base,scale);
+        self.Texture(0,graph.Name(color)); self.Texture(1,graph.Name(material));
+        self.Texture(2,self.pool.Name(4));
+        self.Quad();
+        gui.end_shader(self.resolve);
+        Assert(graph.EndTarget() && graph.Exchange(tmp,color));
+        Ptr.CallVoid(self.pop);
+    }
+
+    pub fn End() {
+        Assert(self.active && !self.pool.TargetActive());
+        Ptr.CallVoid(self.pop);
+        self.active=false;
+    }
+
+    pub fn Release() {
+        if (!self.ready) { return; }
+        Assert(!self.active);
+        self.pool.Dispose();
+        gui.release_shader(self.trace); gui.release_shader(self.resolve);
+        gui.release_shader(self.inject); gui.release_shader(self.gather);
+        Ptr.StoreI32(self.pixels,self.surface);
+        Ptr.CallVoid(Require("glDeleteTextures"),1,self.pixels);
+        Ptr.Free(self.pixels); Ptr.Free(self.lights);
+        self.ready=false;
+    }
+}
+
+pub fn Open(v:gui.Ui,x:float64,y:float64,z:float64,nx:int32,ny:int32,nz:int32,cell:float64,bounces:int32,firstUnit:int32)->Renderer {
+    Assert(gui.activate(v));
+    let world=grid.New(x,y,z,nx,ny,nz,cell,bounces);
+    let loader=new Loader {};
+    let pool=buffers.Open(loader,5);
+    if (!pool.PrepareTargets(loader)) { Panic("RealtimeGI targets: "+pool.error); }
+    for i in 0..3 {
+        if (!pool.Acquire(i,"rgba16f",world.width,world.height)) { Panic("RealtimeGI atlas: "+pool.error); }
+    }
+    let inject=Program(glsl.Inject());
+    let gather=Program(glsl.Gather());
+    let pixels=Ptr.Alloc(4*world.width*world.height);
+    let get=Require("glGetIntegerv");
+    Ptr.CallVoid(get,0x8872,pixels);
+    Assert(firstUnit>=3 && firstUnit<=Ptr.LoadI32(pixels)-4);
+    Ptr.CallVoid(get,0x8069,pixels);
+    let prior=Ptr.LoadI32(pixels);
+    Ptr.CallVoid(Require("glGenTextures"),1,pixels);
+    let id=Ptr.LoadI32(pixels);
+    let bind=Require("glBindTexture");
+    Ptr.CallVoid(bind,3553,id);
+    let parameter=Require("glTexParameteri");
+    Ptr.CallVoid(parameter,3553,10241,9728); Ptr.CallVoid(parameter,3553,10240,9728);
+    Ptr.CallVoid(parameter,3553,10242,33071); Ptr.CallVoid(parameter,3553,10243,33071);
+    Ptr.CallVoid(Require("glTexImage2D"),3553,0,0x8058,world.width,world.height,0,6408,5121,Ptr.Null());
+    Ptr.CallVoid(bind,3553,prior);
+    Assert(id>0 && Ptr.CallI32(Require("glGetError"))==0);
+    let trace=Program(glsl.Screen());
+    let resolve=Program(glsl.Resolve());
+    let sampler=Require("glUniform1i");
+    let blank=gui.blank();
+    gui.begin_mesh(v);
+    gui.begin_shader(trace,blank);
+    Ptr.CallVoid(sampler,Location(trace,"receiver"),1);
+    Ptr.CallVoid(sampler,Location(trace,"giSurface"),firstUnit);
+    Ptr.CallVoid(sampler,Location(trace,"giDirect"),firstUnit+1);
+    Ptr.CallVoid(sampler,Location(trace,"giField"),firstUnit+2);
+    gui.end_shader(trace);
+    gui.begin_shader(resolve,blank);
+    Ptr.CallVoid(sampler,Location(resolve,"receiver"),1);
+    Ptr.CallVoid(sampler,Location(resolve,"traced"),2);
+    gui.end_shader(resolve);
+    gui.end_mesh();
+    return new Renderer {world:world,screenSpace:false,trace:trace,resolve:resolve,tw:0,th:0,diffuse:1.0,reflections:1.0,rays:20,steps:18,
+        planeX:0.0,planeY:1.0,planeZ:0.0,planeD:0.0,mirrored:false,ready:true,active:false,owner:v.host.rc,
+        pool:pool,inject:inject,gather:gather,blank:gui.blank(),surface:id,field:1,
+        lightSlot:Location(inject,"lights[0]"),directSlot:Location(gather,"giDirect"),priorSlot:Location(gather,"giPrevious"),
+        pixels:pixels,lights:Ptr.Alloc(32*grid.MaxLights),revision:0,previous:List.New(),width:0,height:0,firstUnit:firstUnit,
+        select:Require("glActiveTexture"),bind:bind,upload:Require("glTexSubImage2D"),uniform:Require("glUniform4fv"),
+        sampler:sampler,viewport:Require("glViewport"),push:Require("glPushAttrib"),pop:Require("glPopAttrib"),
+        disable:Require("glDisable"),clear:Require("glClear"),begin:Require("glBegin"),vertex:Require("glVertex2i"),end:Require("glEnd")};
+}
+
+// In-tree projects can start directly from a Scene without private grid,
+// shader compiler or probe placement code.
+pub fn FromScene(v:gui.Ui,sc:scene.Scene)->Renderer {
+    let b=bridge.Fit(sc);
+    let r=Open(v,b.x,b.y,b.z,b.nx,b.ny,b.nz,b.cell,2,4);
+    r.Rebuild(sc);
+    return r;
+}
+
+pub fn Vertex()->string { return glsl.MirrorVertex(); }
+pub fn Surface()->string { return glsl.Surface(); }

@@ -44,6 +44,21 @@ try{
     if ($sdk.library -cne $library -or $sdk.abi -ne 2 -or $sdk.nativeLibraries.Count -ne 2 -or $metadata.Contains($root)){
         throw 'Invalid Windows Embed fixture output'
     }
+    # Verify the current inventory without shipping or executing a compiler.
+    $paths[3]='editor/wang-release.json'
+    [void][IO.Directory]::CreateDirectory("$root/editor")
+    $release=@{schema='be.editor-wang-release/1';assets=@{'windows-x64'=@{compilerSha256=Get-BeRuntimeHash $compiler}}}
+    $release|ConvertTo-Json -Depth 4|Set-Content "$root/$($paths[3])"
+    $localCompiler="$root/verified-wang.exe"
+    [IO.File]::Move($compiler,$localCompiler)
+    Write-EmbedFixture $metadata
+    $null=Read-BeWindowsEmbedSdk $root -InventoryOnly
+    $null=Read-BeWindowsEmbedSdk $root $localCompiler $version $commit
+    Assert-SdkRejected { Read-BeWindowsEmbedSdk $root $receipt }
+    [IO.File]::AppendAllText("$root/$($paths[3])",' ')
+    Assert-SdkRejected { Read-BeWindowsEmbedSdk $root -InventoryOnly }
+    $compiler=$localCompiler
+    Write-EmbedFixture $metadata
     Assert-SdkRejected {Read-BeWindowsEmbedSdk $root $compiler '0.0.0'}
     Assert-SdkRejected {Read-BeWindowsEmbedSdk $root $compiler $version ('b'*40)}
     Assert-SdkRejected {New-BeWindowsEmbedMetadata $commit $version (Get-BeRuntimeHash $compiler) (Get-BeRuntimeHash $library) $bytes.Length @('user32.lib','kernel32.lib') -CompilerVersion '0.0.0'}

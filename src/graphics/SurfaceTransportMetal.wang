@@ -1,0 +1,131 @@
+// Requires RealtimeGiMetal before Common, then RayLightingMetal before Capture.
+// The static atlas is a torus of 4 x 2 x 4 bricks, each with six depth cards.
+// Its dimensions and sign convention are also used by the CPU reference.
+@Version("1")
+
+pub fn CardLayer(x:int64,y:int64,z:int64,face:int64)->int64 {
+    Assert(face>=0 && face<6);
+    let a=(x%4+4)%4;
+    let b=(y%2+2)%2;
+    let c=(z%4+4)%4;
+    return (a+4*b+8*c)*6+face;
+}
+
+pub fn ShellDistance(squaredCells:float64,cell:float64)->float64 {
+    Assert(squaredCells>=0.0 && cell>0.0);
+    return (Math.Sqrt(squaredCells)-0.5)*cell;
+}
+
+pub fn Common()->string {
+    return r#"
+// Exact separable squared Euclidean distance to the nearest occupied
+// voxel centre, truncated to 8 cells. Static triangle soups are shells:
+// the negative band is inside the sampled surface, not a closed solid.
+kernel void beDistanceAxis(device const uint* occupancy [[buffer(0)]],
+                           constant BEGrid& g [[buffer(1)]],constant uint& axis [[buffer(2)]],
+                           texture3d<half,access::read> src [[texture(0)]],
+                           texture3d<half,access::write> dst [[texture(1)]],
+                           uint3 id [[thread_position_in_grid]]){
+    int3 q=int3(id);
+    float best=64;
+    int i=int(id[axis]);
+    for(int k=max(-7,-i);k<=min(7,int(g.dims[axis])-1-i);k++){
+        q[axis]=i+k;
+        float prior=axis==0?(occupancy[beIndex(uint3(q),g.dims.xyz)]!=0?0.f:64.f):float(src.read(uint3(q)).r);
+        best=min(best,prior+float(k*k));
+    }
+    dst.write(half4(half(axis==2?(sqrt(best)-.5)/g.origin.w:best)),id);
+}
+// Sphere trace in metres. Leaving the clipmap is an unknown result.
+// A short step lower bound guarantees progress at grazing incidence.
+inline float beTraceDistance(texture3d<half> sdf,constant BEGrid& g,float3 p,float3 d,float limit){
+    float t=.08/g.origin.w;
+    for(int i=0;i<24 && t<limit;i++){
+        float3 uv=beUVW(p+d*t,g);
+        if(any(uv<=0)||any(uv>=1))break;
+        float dist=float(sdf.sample(beLinear,uv).r);
+        if(dist<.13/g.origin.w)return t;
+        t+=max(.12/g.origin.w,dist*.8);
+    }
+    return -1;
+}
+inline uint beLayer(int3 brick,uint face){
+    uint3 a=uint3(brick)&uint3(3,1,3);
+    return (a.x+4*a.y+8*a.z)*6+face;
+}
+inline bool beResident(int3 brick,int3 base){
+    return all(brick>=base)&&all(brick<base+int3(4,2,4));
+}
+// Match dominant axis and reject occluders in front of the actual hit.
+// Negative alpha means a miss. Depth is relative to the brick in metres.
+inline float4 beCard(texture3d<half> atlas,float4 layout,float3 p,float3 n,float tolerance){
+    // Half-brick vertical shift keeps a floor and a ceiling in separate
+    // capture volumes and avoids placing a brick boundary exactly at y=0.
+    p.y+=layout.w*.5;
+    int3 brick=int3(floor(p/layout.w));
+    if(!beResident(brick,int3(layout.xyz)))return float4(0,0,0,-1);
+    float3 local=p-float3(brick)*layout.w;
+    float3 a=abs(n);
+    uint axis=a.x>=max(a.y,a.z)?0:(a.y>a.z?1:2);
+    uint face=2*axis+uint(n[axis]>0);
+    float2 uv=float2(local[(axis+1)%3],local[(axis+2)%3])/layout.w;
+    uint2 xy=uint2(clamp(uv*atlas.get_width(),0.f,float(atlas.get_width()-1)));
+    float4 cached=float4(atlas.read(uint3(xy,beLayer(brick,face))));
+    if(abs(cached.a-local[axis])>tolerance)cached.a=-1;
+    return cached;
+}
+"#;
+}
+
+pub fn Capture()->string {
+    return r#"
+// A card is an orthographic capture of the first static triangle in a
+// brick. Reuse material & normal across frames, rotate relighting phases.
+// Dynamic objects cast shadows but never become part of a static card.
+kernel void beCaptureCards(instance_acceleration_structure scene [[buffer(0)]],
+                           constant BERayFrame& f [[buffer(1)]],
+                           texture3d<half,access::read_write> material [[texture(0)]],
+                           texture3d<half,access::read_write> normal [[texture(1)]],
+                           texture3d<half,access::write> atlas [[texture(2)]],
+                           texture3d<half> history [[texture(3)]],
+                           uint3 id [[thread_position_in_grid]]){
+    uint face=id.z%6,k=id.z/6,axis=face/2;
+    int3 brick=int3(f.cards.xyz)+int3(k%4,(k/4)%2,k/8);
+    uint3 dst=uint3(id.xy,beLayer(brick,face));
+    bool fresh=f.frame.y!=0 || !beResident(brick,int3(f.oldCards.xyz));
+    if(!fresh && ((dst.z+f.frame.x)&3)!=0)return;
+    float span=f.cards.w;
+    float3 base=float3(brick)*span,local=0,dir=0;
+    base.y-=span*.5;
+    dir[axis]=face%2==0?1.f:-1.f;
+    local[axis]=dir[axis]>0?-.04f:span+.04f;
+    local[(axis+1)%3]=(float(id.x)+.5)*span/float(atlas.get_width());
+    local[(axis+2)%3]=(float(id.y)+.5)*span/float(atlas.get_height());
+    float3 c,n;
+    if(fresh){
+        BETrace t=beIntersect(scene,base+local,dir,span+.045,1,f);
+        if(t.distance<0){
+            material.write(half4(0,0,0,-1),dst);
+            normal.write(half4(0),dst);
+            atlas.write(half4(0,0,0,-1),dst);
+            return;
+        }
+        local[axis]=t.p[axis]-base[axis];
+        c=t.c;n=t.n;
+        material.write(half4(half3(c),half(local[axis])),dst);
+        normal.write(half4(half3(n),1),dst);
+    }else{
+        float4 m=float4(material.read(dst));
+        if(m.w<0)return;
+        local[axis]=m.w;c=m.xyz;n=float3(normal.read(dst).xyz);
+    }
+    float3 p=base+local+n*.065;
+    float cosine=saturate(dot(n,f.sun.xyz));
+    float visibility=cosine>0?beVisibility(scene,p,f.sun.xyz):0;
+    float3 indirect=f.sky.xyz*.22,uv=beProbeUV(p,f.old[0],f);
+    if(f.frame.y==0 && all(uv>0) && all(uv<1))indirect=min(float3(history.sample(beLinear,uv).rgb),1.85)*.64;
+    float3 lit=min(c,.94)*(f.intensity.xyz*cosine*visibility+indirect)+max(c-1.,0.)*1.5;
+    atlas.write(half4(half3(lit),half(local[axis])),dst);
+}
+"#;
+}

@@ -1,0 +1,170 @@
+// Direct Android SDK invocations. Inputs and outputs stay in the export lease.
+import os;
+import "Host.wang" as host;
+import "Source.wang" as src;
+import "DownloadStore.wang" as store;
+import "DownloadManager.wang" as downloads;
+import "ExportProject.wang" as cfg;
+import "LiveExport.wang" as live;
+import "AndroidSetup.wang" as setup;
+@Version("1")
+class Kit{
+    jdk:string;sdk:string;ndk:string;tools:string;platform:string;shaders:string;clang:string;
+    bundletool:string;keystore:string;embed:string;arch:string;
+    fn Java(name:string)->string{return self.jdk+"/bin/"+name+store.Exe();}
+    fn Tool(name:string)->string{return self.tools+"/"+name+store.Exe();}
+}
+fn Kit(root:string,runtime:string)->Kit{
+    let dir=root+"/.env_local/android/toolchain";
+    let sdk=dir+"/sdk";let ndk=sdk+"/ndk/27.2.12479018";
+    var arch="darwin-x86_64";if(host.IsWindows()){arch="windows-x86_64";}else if(os.platform()=="linux"){arch="linux-x86_64";}
+    var jdk=dir+"/runtime/jdk17";
+    let receipt=cfg.Get(dir+"/toolchain-state.json");
+    if(receipt!=""){jdk=store.Path(src.Str(receipt,"jdkHome"));}
+    return new Kit{jdk:jdk,sdk:sdk,ndk:ndk,tools:sdk+"/build-tools/35.0.0",arch:arch,embed:runtime,
+        platform:sdk+"/platforms/android-35/android.jar",shaders:ndk+"/shader-tools/"+arch,
+        clang:ndk+"/toolchains/llvm/prebuilt/"+arch+"/bin/clang++"+store.Exe(),
+        bundletool:dir+"/tools/bundletool/bundletool-all-1.18.3.jar",keystore:root+"/.env_local/android/debug.keystore"};
+}
+fn Shaders(p:cfg.Project,k:Kit,assets:string){
+    let root=p.engine+"/tools/android/shaders";
+    let stages:List<string> = List.New();
+    if(p.Sprites()){stages.Push("sprite");}else{stages.Push("player");}
+    if(p.fx!=""){stages.Push("particle");}
+    if(p.live!=""){stages.Push("live2d");}
+    if(p.post!=""){stages.Push("post");}
+    for name in stages{
+        for kind in ["vert","frag"]{
+            let leaf=name+"."+kind;let source=p.work+"/"+leaf;let dst=assets+"/"+leaf+".spv";
+            var body="";
+            if(name=="post"){body=p.Shader(leaf);}else{body=store.Read(root+"/"+leaf).Replace("#version 330 core","#version 450");}
+            p.Write(source,body);
+            p.Run(k.shaders+"/glslc"+store.Exe(),["--target-env=vulkan1.0","-O","-Werror","-DBE_VULKAN=1","-I"+root,source,"-o",dst],p.work);
+            p.Run(k.shaders+"/spirv-val"+store.Exe(),["--target-env","vulkan1.0",dst],p.work);
+        }
+    }
+}
+fn Native(p:cfg.Project,k:Kit,base:string){
+    let jni=p.work+"/embed.cpp";
+    var text=p.Template("PlayerEmbed.cpp");
+    if(p.live!=""){text=live.Hooks(p,"jni",text)+"\n"+store.Read(p.engine+"/tools/live2d/AndroidBridge.inc");}
+    p.Write(jni,"#define BE_PARTICLES "+cfg.Flag(p.fx!="")+"\n#define BE_PRESENTATION 0\n#define BE_PROTECTED_CODE 0\n"+text);
+    for abi in ["arm64-v8a","x86_64"]{
+        var target="aarch64-linux-android26";if(abi=="x86_64"){target="x86_64-linux-android26";}
+        let dir=base+"/lib/"+abi;
+        p.Copy(k.embed+"/"+abi+"/libwang_embed.so",dir+"/libwang_embed.so");
+        let cc:List<string> = ["--target="+target,"-std=c++17","-fexceptions","-Os","-DNDEBUG","-fPIC","-shared","-static-libstdc++",
+            "-fvisibility=hidden","-ffunction-sections","-fdata-sections","-I"+p.engine+"/tools/ios","-L"+dir,
+            "-Wl,-rpath-link,"+dir,"-Wl,--gc-sections,--exclude-libs,ALL,-z,defs,-z,relro,-z,now,-z,max-page-size=16384",
+            "-Wl,-soname,libblackengine.so","-s",jni,p.engine+"/tools/android/Vulkan.cpp","-lwang_embed","-lvulkan","-landroid","-llog","-o",dir+"/libblackengine.so"];
+        if(p.live!=""){
+            let obj=p.work+"/live/"+abi+".o";
+            p.Run(k.clang,["--target="+target,"-x","c","-std=gnu11","-Os","-fPIC","-fvisibility=hidden","-c",p.work+"/live/Live2DDraw.c","-o",obj],p.work);
+            cc.Push("-DBE_LIVE2D");cc.Push("-I"+p.work+"/live");cc.Push("-I"+p.engine+"/tools/live2d");cc.Push(obj);cc.Push("-lm");
+        }
+        p.Run(k.clang,cc,p.work);
+    }
+}
+fn Resources(p:cfg.Project,k:Kit,base:string,aab:bool){
+    let work=p.work;
+    let density=["mdpi","hdpi","xhdpi","xxhdpi","xxxhdpi"];let sizes=["48","72","96","144","192"];
+    for i in 0..5{
+        let leaf="icon-"+sizes[i as int32]+".png";
+        p.Copy(p.engine+"/assets/branding/default/"+leaf,work+"/res/mipmap-"+density[i as int32]+"/ic_launcher.png");
+    }
+    let label=cfg.Xml(p.title.Replace("\\","\\\\").Replace("\"","\\\""));
+    p.Write(work+"/res/values/strings.xml","<resources><string name=\"app_name\" formatted=\"false\">\""+label+"\"</string></resources>");
+    var rotation="sensorLandscape";if(p.height.ToI64()>p.width.ToI64()){rotation="sensorPortrait";}
+    p.Write(work+"/AndroidManifest.xml",p.Template("AndroidManifest.xml.in").Replace("@ID@",p.id).Replace("@VERSION@",p.version)
+        .Replace("@BUILD@",p.number).Replace("@ORIENTATION@",rotation));
+    p.Run(k.Tool("aapt2"),["compile","--no-crunch","--dir","res","-o","icons.zip"],work);
+    let args:List<string> = ["link","-I",k.platform,"--manifest","AndroidManifest.xml","-o","resources.zip","icons.zip"];
+    if(aab){args.Push("--proto-format");}
+    p.Run(k.Tool("aapt2"),args,work);
+    if(aab){
+        p.Run(k.Java("jar"),["-xf",work+"/resources.zip"],base);
+        p.Copy(base+"/AndroidManifest.xml",base+"/manifest/AndroidManifest.xml");
+    }
+}
+fn CompileJava(p:cfg.Project,k:Kit,base:string,aab:bool){
+    let dir=p.engine+"/tools/android/";
+    let work=p.work;
+    let path=p.work+"/base.bemesh";
+    let length=cfg.Num(Json.Get(Sys.FsStat(path,false),"value"),"size",0);
+    let extra=src.Str(store.Read(p.root+"/blackengine.project.json"),"hud")=="player-position";
+    var attach="";
+    if(p.console){attach="DebugConsole.attach(layout);";}
+    let config=p.Template("PlayerConfig.java.in").Replace("@ID@",p.id).Replace("@SIZE@",ToString(length))
+        .Replace("@HASH@",store.Digest(path)).Replace("@SPRITES@",ToString(p.Sprites())).Replace("@HUD@",ToString(extra))
+        .Replace("@PARTICLES@",ToString(p.fx!="")).Replace("@POST@",ToString(p.post!="")).Replace("@LOG@",ToString(p.logs))
+        .Replace("@CONSOLE@",attach).Replace("@KEYBOARD@",p.Bindings(true)).Replace("@PAD@",p.Bindings(false));
+    p.Write(work+"/PlayerConfig.java",config);
+    var sep=":";if(host.IsWindows()){sep=";";}
+    let args:List<string> = ["-source","8","-target","8","-encoding","UTF-8","-bootclasspath",k.platform+sep+k.tools+"/core-lambda-stubs.jar",
+        "-d","classes","PlayerConfig.java"];
+    for name in ["BundleStore","FramePipeline","GameLogger","ParticleBatch","PlayerAudio","PlayerBehavior",
+        "PlayerCodeFeed","PlayerControls","PlayerHud","PlayerInput","PlayerLog","PlayerPresentation","PlayerUpdate",
+        "PresentationFeed","RollingLog","UpdateManifest","Vulkan"]{args.Push(dir+name+".java");}
+    if(p.console){args.Push(dir+"console/DebugConsole.java");}
+    if(p.live!=""){
+        p.Write(work+"/PlayerActivity.java",live.Hooks(p,"activity",store.Read(dir+"PlayerActivity.java")));
+        p.Write(work+"/PlayerGame.java",live.Hooks(p,"game",store.Read(dir+"PlayerGame.java")));
+        args.Push("PlayerActivity.java");args.Push("PlayerGame.java");args.Push(p.engine+"/tools/live2d/Live2DView.java");
+    }else{args.Push(dir+"PlayerActivity.java");args.Push(dir+"PlayerGame.java");}
+    p.Run(k.Java("javac"),args,work);
+    p.Run(k.Java("jar"),["--create","--file","classes.jar","--no-manifest","-C","classes","."],work);
+    var dex=base;if(aab){dex+="/dex";}
+    p.Run(k.Java("java"),["-cp",k.tools+"/lib/d8.jar","com.android.tools.r8.D8","--release","--min-api","26",
+        "--lib",k.platform,"--output",dex,"classes.jar"],work);
+}
+fn Package(p:cfg.Project,k:Kit,base:string,aab:bool){
+    let work=p.work;let key=k.keystore;
+    let alias="blackengine-local";
+    if(!host.Exists(key)){
+        p.Run(k.Java("keytool"),["-genkeypair","-keystore",key,"-storepass","android","-keypass","android","-alias",alias,
+            "-keyalg","RSA","-keysize","3072","-validity","3650","-dname","CN=BlackEngine Local Debug","-noprompt"],work);
+    }
+    if(aab){
+        p.Run(k.Java("jar"),["--create","--no-compress","--no-manifest","--file",work+"/base.zip","assets","lib","manifest","dex","res","resources.pb"],base);
+        p.Write(work+"/config.json",r#"{"optimizations":{"uncompressNativeLibraries":{"enabled":true,"alignment":"PAGE_ALIGNMENT_16K"}}}"#);
+        let out=p.dest+"/blackengine-game.aab";
+        p.Run(k.Java("java"),["-jar",k.bundletool,"build-bundle","--modules=base.zip","--config=config.json","--output=unsigned.aab"],work);
+        p.Run(k.Java("jarsigner"),["-keystore",key,"-storepass","android","-keypass","android","-signedjar",out,"unsigned.aab",alias],work);
+        p.Run(k.Java("jarsigner"),["-verify",out],work);
+        p.Run(k.Java("java"),["-jar",k.bundletool,"validate","--bundle="+out],work);
+    }else{
+        let out=p.dest+"/blackengine-game.apk";
+        p.Run(k.Java("jar"),["--update","--no-compress","--file",work+"/resources.zip","assets","lib","classes.dex"],base);
+        p.Run(k.Tool("zipalign"),["-P","16","4","resources.zip","aligned.apk"],work);
+        let signer=k.tools+"/lib/apksigner.jar";
+        p.Run(k.Java("java"),["-jar",signer,"sign","--ks",key,"--ks-key-alias",alias,"--ks-pass","pass:android","--key-pass","pass:android","--out",out,"aligned.apk"],work);
+        p.Run(k.Java("java"),["-jar",signer,"verify","--verbose",out],work);
+        p.Run(k.Tool("zipalign"),["-c","-P","16","4",out],work);
+    }
+}
+pub fn Export(p:cfg.Project,aab:bool)->string{
+    let runtime=store.Spec(p.engine,"android");
+    if(!downloads.Installed(runtime)){return "Download Center: install Android Embed";}
+    var root=store.Root();
+    if(host.Getenv("BLACKENGINE_ANDROID_ROOT")!=""){root=store.Path(host.Getenv("BLACKENGINE_ANDROID_ROOT"));}
+    let k=Kit(root,runtime.dir);
+    if(!store.Safe(root) || !store.Safe(k.keystore) || !k.jdk.StartsWith(root+"/.env_local/android/toolchain/runtime/jdk17") ||
+       !store.Safe(k.jdk)){return "Invalid managed Android SDK directory";}
+    if(!store.File(k.Java("javac"))){return "Download Center: missing Android JDK 17";}
+    if(!store.File(k.platform)){return "Download Center: missing Android Platform 35";}
+    if(!host.Exists(k.clang)){return "Download Center: missing Android NDK 27.2";}
+    if(aab && store.Digest(k.bundletool)!=store.Spec(p.engine,"android-sdk").expected){return "Invalid bundletool";}
+    let base=p.work+"/base";let assets=base+"/assets";
+    if(!cfg.Dir(base+"/dex") || !cfg.Dir(p.work+"/classes") || !cfg.Dir(assets)){return "Cannot stage APK";}
+    let info=Json.Object();store.Text(info,"applicationId",p.id);store.Text(info,"version",p.version);store.Text(info,"title",p.title);
+    Json.Put(info,"build",Json.FromI64(p.number.ToI64()));p.Write(assets+"/player.identity.json",Json.Stringify(info));
+    p.Modules(assets+"/modules");
+    for leaf in ["base.bemesh","base.beaudio","base.betex"]{p.Copy(p.work+"/"+leaf,assets+"/"+leaf);}
+    if(p.live!=""){let issue=live.Stage(p,assets);if(issue!=""){return issue;}}
+    Shaders(p,k,assets);Native(p,k,base);Resources(p,k,base,aab);
+    if(p.error!=""){return p.error;}
+    CompileJava(p,k,base,aab);
+    if(p.error!=""){return p.error;}
+    Package(p,k,base,aab);
+    return p.error;
+}

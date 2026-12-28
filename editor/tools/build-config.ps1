@@ -6,6 +6,7 @@ param(
     [Parameter(Mandatory)][string]$Project,
     [ValidateSet('List','Save','Remove','Plan','Build')][string]$Action='List',
     [string]$Name,[string]$Expected,[string]$Edit,
+    [ValidateSet('first','hot')][string]$BuildLane,
     [ValidateRange(1024,65535)][int]$Port=6570,
     [switch]$Summary
 )
@@ -116,6 +117,7 @@ function Change-Asset {
 }
 function Get-Steps($Config) {
     foreach ($lane in 'first','hot') {
+        if ($BuildLane -and $lane -cne $BuildLane) {continue}
         if ($Config.scope -cnotin $lane,'all') {continue}
         foreach ($node in $Config[$lane]) {
             $step=[ordered]@{lane=$lane;kind=$node.kind;value=$node.value}
@@ -196,15 +198,25 @@ if ($Action -in 'List','Save','Remove') {
     return
 }
 $config=Read-Asset "$folder/$Name.json"
+if ($BuildLane -and $config.scope -cnotin $BuildLane,'all') {throw "BuildConfig does not enable $BuildLane"}
+# Filter before resolving site credentials or external handlers. A scoped
+# preview cannot authorize execution of a sibling lane or the full profile.
 $steps=@(Get-Steps $config)
 $revision=Get-TextHash ($config | ConvertTo-Json -Compress -Depth 6)
-$token=Get-TextHash (@($revision,$Port,$steps) | ConvertTo-Json -Depth 10 -Compress)
+$scope=$config.scope
+$identity=@($revision,$Port,$steps)
+if ($BuildLane) {
+    $scope=$BuildLane
+    $identity+=@('BuildLane',$BuildLane)
+}
+$token=Get-TextHash ($identity | ConvertTo-Json -Depth 10 -Compress)
 if ($Action -eq 'Plan') {
-    [ordered]@{revision=$revision;token=$token;steps=$steps} | ConvertTo-Json -Depth 10 -Compress
+    [ordered]@{revision=$revision;token=$token;steps=$steps;scope=$scope} | ConvertTo-Json -Depth 10 -Compress
     return
 }
 if ($Expected -and $Expected -cne $token) {throw 'BuildConfig or destination changed. Preview again.'}
 $results=@(foreach ($lane in 'first','hot') {
+    if ($scope -cnotin 'all',$lane) {continue}
     Invoke-Pipeline $lane @($steps | Where-Object { $_.lane -ceq $lane })
 })
-[ordered]@{id=$Name;scope=$config.scope;results=$results} | ConvertTo-Json -Depth 7 -Compress
+[ordered]@{id=$Name;scope=$scope;results=$results} | ConvertTo-Json -Depth 7 -Compress

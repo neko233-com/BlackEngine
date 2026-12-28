@@ -4,54 +4,136 @@
 
 保持整个目录结构，直接打开 `bootstrap/<target>/bin/Editor`，Windows 使用 `Editor.exe`。目标目录名例如 `macos-arm64`、`windows-x64`、`linux-x64`。直接启动预编译程序无需 PowerShell、Git、Wang 或本机编译器，图形窗口仍依赖[系统图形环境](desktop-runtime.md)。
 
-零参数启动从可执行文件位置定位引擎。首次启动将 `Projects/Demo3D` 的指定文件复制到用户主目录下的 `BlackEngine/Projects/Demo3D`，Windows 使用 `USERPROFILE`，macOS 和 Linux 使用 `HOME`。编辑发生在用户副本。下次启动会复用带 `.blackengine-starter` 标记的有效工程。遇到同名未标记目录、损坏工程或受限沙箱会停止并保留现有内容。可显式选择有权限的工程，不要覆盖用户目录。
+首次打开 Editor 时，会在用户主目录的 `BlackEngine/Projects/Untitled` 创建一个只有地面的空白场景。再次启动会复用带 `.blackengine-starter` 标记的有效工程。打开项目不执行项目代码。普通启动会在后台检查并按需获取 Wang。使用 `BLACKENGINE_OFFLINE=1` 禁止联网。启动检查和截图模式不触发自动下载。
 
-创作脚本使用 PowerShell 7.7+。在安装根目录检查运行环境及随附演示，准备私有 Wang 和 GUI 时参见[工具链首启](bootstrap.md)。编译和平台导出仍可能需要链接器与目标 SDK。
+## 下载中心
 
-```powershell
-pwsh -NoProfile -File ./tools/be.ps1 doctor
-pwsh -NoProfile -File ./tools/be.ps1 demo pet check
+在「文件 → 下载中心」或「窗口 → 下载中心」查看组件状态。可以在一个下载运行期间继续安装其他组件，关闭面板后任务仍在后台执行。重装和卸载需再次点击确认。只处理 BE 私有目录中带对应管理回执的组件，保留系统软件、外部安装、工程和签名密钥。手动卸载 Wang 后不会在下次启动自动安装，显式编译时会重新准备。
+
+安装目录中的 `be` 是原生 Wang 程序。Windows 使用 `be.exe`。用户和 Agent 可在没有 PowerShell 的机器上直接调用以下命令。
+
+```sh
+./be download list
+./be download status wang android
+./be download install wang node
+./be download reinstall wang
+./be download uninstall node
+./be new ../Empty
+./be template init demo2d ../MyGame
+./be check ../MyGame
+./be build ../MyGame
 ```
+
+下载命令返回 `be.downloads/1` JSON，包含每个组件的 `id`、`version`、`supported`、`ready`、`managed`、`systemVersion` 和 `error`。一项失败时退出码非零，其他组件仍可完成。重装首先在临时目录下载、校验、解压，校验失败保留原版本。可选 `--mirror` 接受绝对目录或 HTTPS 地址。默认安装目录为用户 LocalApplicationData 下的 `BlackEngine/toolchains`。可通过 `BLACKENGINE_RUNTIME_ROOT` 选择独立绝对路径。
+
+桌面直编支持空白场景和 Frame API 2 的标准 2D、3D 工程。macOS 输出本地签名的应用和 ZIP。命令行和「平台构建设置 → 构建环境」共用 Wang 原生导出器。以下导出均无需 PowerShell 或 Node.js。
+
+| 目标 | 下载中心组件 | 原生命令 |
+| --- | --- | --- |
+| 桌面 | Wang | `./be build ../MyGame` |
+| Web | web | `./be player web ../MyGame` |
+| Android | android、android-sdk | `./be player apk ../MyGame` 或 `./be player aab ../MyGame` |
+| iOS | ios、xcodegen、xcode | `./be player ios ../MyGame` |
+
+`./be download install web` 直接使用 Wang 发布的 Web SDK，缺少的玩法运行库由锁定编译器从空入口生成，并核对摘要。Windows 上可单独运行 `be.exe download install windows-embed` 获取动态库和头文件。常规桌面游戏无需手动安装 Embed。SDK 与工程分开保存。签名 APK 和 AAB 供开发测试，上架前请用自己的发行密钥签名。iOS 产物为可直接打开的 Xcode 工程 ZIP。
+
+原生导出读取 `assets/particles.json`、`assets/post.json` 和 `logger.settings.json`，按启用项加入粒子、调色、泛光、暗角和 DebugConsole。已启用 Live2D 的工程可通过 `./be download install live2d` 准备模型烘焙工具，浏览器还需 `live2d-web`。默认不附带模型或评估器。原生导出使用本地资源，不自动配置热更新服务。
+
+Android 运行库为 `android`，SDK 工具链为 `android-sdk`。先阅读许可，确认同意后再执行 `./be download install android android-sdk --accept-licenses`。iOS 运行库为 `ios`，其余工具分别为 `xcodegen`、`xcode` 和 `simulator`。首次安装 Xcode、账户登录、Apple 许可及真机签名仍需本人操作。系统组件由 Xcode 管理卸载。
+
+## 构建环境
+
+桌面只发行 Full。Editor 内置 wang-gui 和一套字体。打开「文件 → 平台构建设置 → 构建环境」，选择桌面与网页、Android 或 iOS，点击「检测环境」。再次点击安装按钮才会下载依赖。请先阅读并接受相应许可。安装完成后可以在同一窗口构建可信项目并复制输出路径。未指定目录时，每次构建在项目的 `build/` 下创建新目录。
+
+安装版没有 PowerShell 组件、脚本或回退入口。下载中心和命令行共用同一套 Wang 代码。旧命令前缀已移除。用 `be help` 查看支持的操作。
+
+```sh
+./be platform list
+./be platform install desktop
+./be platform install android --accept-licenses
+./be platform install ios
+./be platform install ios --simulator
+./be player macos ../MyGame
+./be player web ../MyGame
+./be player apk ../MyGame
+./be player aab ../MyGame
+./be player ios ../MyGame
+```
+
+- 桌面使用 Wang。Web 还需 `./be download install web`。macOS 和 Windows 各自在本机构建。
+- Android 需要数 GB 空间。确认[Android SDK 许可](https://developer.android.com/studio/terms)后，安装 Temurin 17、SDK 35、Build Tools 35.0.0、NDK 27.2、CMake、平台工具和 bundletool。可用 `platform status android` 查看进度。不安装模拟器。正式签名仍需自己的密钥。
+- iOS 在 Apple 芯片 Mac 上使用。缺少 Xcode 时打开 App Store。自行完成首次启动与许可后重新点击安装，Full 会下载并校验 [XcodeGen 2.49.1](https://github.com/yonaskolb/XcodeGen/releases/tag/2.49.1)，也可补齐 Metal 工具链及可选的模拟器。解压导出的 ZIP 后直接打开 `BlackEngine.xcodeproj`，真机签名由开发者完成。
+
+编译器、Web SDK 和 Windows Embed 直接从 [Wang 发布镜像](https://github.com/neko233-com/wang-mig/releases) 按锁定的版本与架构下载。可用 `BLACKENGINE_WANG_MIRROR` 指定保存同名官方归档的绝对目录或 HTTPS 基址。Android 和 iOS Embed 使用同版 BE 发布页的独立组件，支持 `BLACKENGINE_PLATFORM_MIRROR`。单次调用可用 `--mirror` 覆盖。同名归档也可放在安装目录旁。所有组件均校验 SHA-256。设置 `BLACKENGINE_OFFLINE=1` 后只读取本机文件。查看每项的文件名和摘要可运行 `./be download list`。
+
+## 工程维护
+
+```sh
+./be status
+./be doctor --context
+./be agent tools
+./be editor inspect ../MyGame scene
+./be asset verify ../MyGame
+./be modules plan ../MyGame
+./be maintain --dry-run
+./be update check
+```
+
+`maintain` 仅清理已过期、未加锁且有 BE 所有权标记的运行缓存。安装版只包含面向项目的原生工具。下方制包与仓库验收命令供引擎维护者在源码仓库使用。
+
+## 按需获取示例
+
+Full 只附带示例索引和校验清单。可运行 `./be template init demo3d ../MyGame` 通过 HTTPS 下载并新建。原生入口也可复用已校验的本地示例缓存。自定义 [Git 仓库或 HTTP ZIP](projects.md) 同样通过 `be template init` 初始化。
+
+需要预取时，以下命令分别展示 HTTPS 和 Git 两种下载方式。
+
+```sh
+./be demo list
+./be demo fetch demo2d http
+./be init template 2d ../MyGame
+./be demo fetch demo3d git
+./be init template 3d ../MyWorld
+```
+
+2D 使用 `demo2d`，3D 和 HD2D 使用 `demo3d`。命令只下载所选示例，读取 [版本清单](../templates/demos.lock.json) 固定的 BlackEngine 提交并逐文件校验 SHA-256。缓存位于用户工具链目录下的 `demos/<提交>/<名称>`，不会写入安装目录。下载完成后可设置 `BLACKENGINE_OFFLINE=1` 离线使用。源码仓库中的本地模板仍可直接使用。
+
+默认 `http` 走 GitHub HTTPS，无需 Git。可在传输方式后指定 HTTPS 镜像。HTTP 镜像按 `<地址>/<提交>/<文件路径>` 提供原始文件，Git 镜像需包含同一提交。可用本机回环 HTTP 测试镜像。缓存校验失败时，请保留自己的修改，将损坏的缓存目录移开后重新获取。
+
+```sh
+./be demo fetch pet
+./be demo pet check
+./be demo fetch lessons
+./be demo clone https://github.com/neko233-com/BlackEngine-Demo2D.git ../Demo2D
+```
+
+独立项目可用 `demo clone` 将 HTTPS Git 仓库克隆到新目录，保留 Git 元数据。克隆后先检查来源，再决定是否运行。
 
 ## 制包方选择组件
 
-| 选择 | 预编译入口和随附文件 |
-| --- | --- |
-| Core | Editor、DesktopRuntimeProbe、Pet、GltfInspect，私有字体及许可、Demo3D 种子、安装模板、脚本、私有 Wang 与锁定 GUI 压缩包。默认不带 MMD 查看器和下载器 |
-| Full | 在 Core 基础上增加原生 [Agent CLI](agent-cli.md)、PackageInspect、ModulePack、Reef 和 Dungeon，默认带模型工具和下载器。Windows x64 另有[创作工具与兼容入口](windows-release.md) |
-| `-WithModel` | Model、MmdInspect 和模型预览入口。模型与动作由用户在运行时选择 |
-| `-WithDownloader` | WangFetch 和插件命令入口。构建时使用同级 Wang 源码树的 `scripts/wang-fetch.ps1`，安装后只启动已校验的原生客户端 |
+只生成 Full。源码仓库通过 [tools/be.wang](../tools/be.wang) 编译原生应用，并在新目录内按[文件清单](../tools/source/full.txt)组装。工程、示例、编译器和移动 SDK 不进入发行包。原生播放器从固定的 Wang 入口解析相对导入。字体在 `bootstrap/<目标>/bin/fonts` 各保存一份，GUI 源包只包含源码和清单。
 
-所有配置都附 `licenses/Wang-MIT.txt`，对应随包的 Wang 编译器和可选 WangFetch。制包时从同级 Wang 仓库的 `LICENSE` 原样复制。当前审核的 Git blob 为 `c48c8fd54fdf20d1a7fc203ea587300e6e0301f1`，版权行为 `Copyright (c) 2026 neko233-com`。只接受该原文的 LF 或 CRLF 文件。若上游许可变化，先复核出处和新文本，再更新[制包脚本](../scripts/desktop-distribution.ps1)中的摘要。字体许可另见 `bootstrap/<target>/bin/fonts/OFL-*.txt`。
+在仓库根目录将 `WANG_EXE` 设置为与 [发行锁](../editor/wang-release.json) 匹配的编译器，准备同级 Wang 仓库的许可和 WangFetch 源码。制包不编译或复制桌面 Embed SDK。Windows 的 MSI 发布机还需要 WiX 5。
 
-两种配置都带 `tools/asset-guid.ps1` 和 `tools/asset-guid-map.ps1`。Core 可显式开启模型或下载器，Full 可分别关闭。先用 Plan 查看 `apps`、`files`、`withModel` 和 `withDownloader`。Stage 和 Verify 使用相同的配置与目标。Plan 可跨目标查看，Stage 和 Verify 只接受当前宿主。
-
-```powershell
-& ./tools/desktop-distribution.ps1 -Action Plan -Profile Core -WithModel -WithDownloader
-& ./tools/desktop-distribution.ps1 -Action Plan -Profile Full -WithModel:$false -WithDownloader:$false
-pwsh -NoProfile -File ./tools/desktop-distribution.ps1 -Action Plan -Target linux-x64 -Profile Full -WithModel -WithDownloader
-pwsh -NoProfile -File ./tools/desktop-distribution.ps1 -Action Stage -Profile Full -WithModel -WithDownloader -Out ../BlackEngine-stage
-pwsh -NoProfile -File ./tools/desktop-distribution.ps1 -Action Verify -Profile Full -WithModel -WithDownloader -Out ../BlackEngine-stage
+```sh
+"$WANG_EXE" run tools/be.wang -- prepare-gui
+"$WANG_EXE" run tools/be.wang -- plan --target macos-arm64
+"$WANG_EXE" run tools/be.wang -- stage --out build/source-full
+"$WANG_EXE" run tools/be.wang -- verify --out build/source-full
+"$WANG_EXE" run tools/be.wang -- pack --out dist/local-full
 ```
 
-Stage 需要已验证的 GUI Git 缓存和匹配的 Wang 原生编译器。源码树优先采用显式 `-WangExe`，其次为 `WANG_EXE`，最后只查同级 `../wang/target/release/wang`，Windows 使用 `wang.exe`。指定文件失效或默认 Release 缺失时停止，不自动换用其他编译器。下层 `bootstrap.ps1 -Action Stage` 要求显式 `-Wang`。安装版按[随包清单](bootstrap.md)校验和选择工具链。
-
-在与仓库同卷的现有父目录下选择全新目标目录。先在私有临时目录生成文件，再核对暂存前后的编译器和随包副本。三者的 SHA-256 必须一致才会整体移动到目标目录。如果构建期间编译器变化，待编译器稳定后重试。生成目录不会执行系统安装或创建玩家发行包。
-
-安装模板按源清单核对生产文件，排除测试目录和玩法测试。源码工程的模板保留原有测试校验和复制。安装目录不附下载缓存、用户工程、第三方角色模型或 Git 元数据。桌面私有工具链仅供创作端使用。
-
-`distribution.json` 记录成员摘要和布局。发行方在首次使用前执行 Verify，检查增删文件、改写、链接、主机类型和应用摘要。Verify 只从待验目录读取 Wang 许可并独立核对受审摘要，无需访问同级 Wang 仓库。即使有人一起改写清单和许可，也会拒绝。安装包及其清单仍需通过独立可信渠道认证。缺少或损坏预编译组件时，从可信安装介质修复。普通资源镜像不提供这些程序。
+`plan` 可跨平台查看。制包和验收使用对应原生宿主。输出目录应在仓库内且尚不存在。打包后重新解压核对每个文件，再生成 SHA256SUMS.txt。Windows 同时生成 MSI 并解包核对。
 
 ## 在临时安装目录验收 Full
 
-在源码仓根目录运行。制包端需要本机编译环境和锁定 GUI，回环测试服务需要 Git。脚本创建受管的临时 Full 目录、用户目录和两个本地测试仓库。消费端隔离 `PATH`，不可找到 Wang、Git、cc、Node 或 curl。结束后复核发行目录摘要，恢复环境并清理本轮目录。不安装、不打开交互编辑器，也不连接公网。
-
-```powershell
-pwsh -NoProfile -File ./tools/test-desktop-ready.ps1
-pwsh -NoProfile -File ./tools/test-desktop-ready.ps1 -Context -Model './Characters/Actor.pmx'
+```sh
+"$WANG_EXE" run tools/be.wang -- accept build/source-full --demos
+"$WANG_EXE" run tools/be.wang -- test-exports build/source-full build/MyGame build/export-test desktop,web,apk,aab,ios
 ```
 
-两条命令任选一条，可加 `-WangExe` 指定构建输入。默认验证首次创建和复用 Demo3D、离线准备与校验、运行环境状态、并行拉取和离线复用。加 `-Context` 才创建图形上下文并检查 RGBA8 读回。加 `-Model` 只用预编译 [Model Studio](../examples/ModelStudio/README.md) 检查用户选择的本地模型和贴图，不保存图像。第三方模型不进入发行目录。
+`accept` 在独立用户目录运行，覆盖重复启动、下载中心、损坏重装、GUID、Agent、桌面构建和卸载。选用 `--demos` 时，本地 Git 需要包含锁定的示例提交。导出验证使用已准备的 SDK 和指定的可信项目。微信、抖音使用 `wechat,douyin`，需要 2D 项目、Web 组件和 Node，模拟测试需设置 `BE_TEST_NODE`。不自动安装系统 SDK、操作设备或发布。
+
+以下保留旧版本的验收记录。
 
 ### 0.4.2 离线安装包复验
 
@@ -107,14 +189,4 @@ pwsh -NoProfile -File ./tools/test-templates.ps1 -Installed -Gameplay -Engine $f
 
 ## 分项复验
 
-```powershell
-pwsh -NoProfile -File ./tools/test-desktop-distribution.ps1
-pwsh -NoProfile -File ./tools/test-desktop-distribution.ps1 -Stage
-pwsh -NoProfile -File ./tools/test-windows-release.ps1 -Source
-```
-
-不带 `-Stage` 只检查十种桌面计划，包含默认 Core、Full、关闭可选项的 Full 和启用模型及下载器的 Windows Core。附加 `-Stage` 后会在临时 Core 目录校验许可和原文件的字节一致性，再改动许可和清单，确认 Verify 拒绝。
-
-macOS arm64 的分项验收覆盖 Core、旧版关闭模型与下载器后的五应用 Full、2D/3D 模板 Create 和 Info、文件篡改、额外测试文件和重复目标拒绝。下载器从源码构建后在桌面暂存复用同一摘要。
-
-macOS 上另选 `linux-x64` 核对 Core 和 Full 各自的默认值、Core 两项开启和 Full 两项关闭，四份计划均包含上述 GUID 工具。当前 `windows-x64` Full 的计划含 12 个原生入口。Windows 与 Linux 只核对计划。真实系统安装、签名、升级、全套桌面应用逐平台启动及玩家导出仍待独立验收。
+从源码仓库运行 `be self-test` 检查平台计划、路径限制和 MSI 安装程序配置。对本机 Full 执行 `be verify --out build/source-full`、`be accept build/source-full --demos`。完整导出验收参见上面的 `test-exports` 示例。保留每个平台的 JSON 回执，分别说明模拟器、GPU 和真机覆盖。

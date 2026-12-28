@@ -155,7 +155,7 @@ enum Feed {
             _ = await (tint, geometry, texture, audio)
         } catch {
             await renderer.finishLocalRestore()
-            print("BlackEngine: updates unavailable: \(error)")
+            GameLogger.write(.warn, "BlackEngine: updates unavailable: \(error)")
         }
     }
 
@@ -175,7 +175,7 @@ enum Feed {
                 acceptedHash = header.hash
                 version = header.version
             } catch {
-                print("BlackEngine: rejected \(channel) cache, keeping current scene: \(error)")
+                GameLogger.write(.warn, "BlackEngine: rejected \(channel) cache, keeping current scene: \(error)")
                 return
             }
         }
@@ -200,7 +200,7 @@ enum Feed {
                     acceptedHash = header.hash
                 }
             } catch {
-                if !Task.isCancelled { print("BlackEngine: keeping \(channel) v\(version): \(error)") }
+                if !Task.isCancelled { GameLogger.write(.warn, "BlackEngine: keeping \(channel) v\(version): \(error)") }
             }
             try? await Task.sleep(nanoseconds: 15_000_000_000)
         }

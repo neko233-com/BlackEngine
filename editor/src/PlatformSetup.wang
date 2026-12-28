@@ -1,0 +1,190 @@
+// Fixed engine actions only. No startup enumeration, project scripts or network
+// work until the user explicitly requests a check, install or build.
+import gui;
+import os;
+import "Local.wang" as lang;
+import "Host.wang" as host;
+import "PreferencesPanel.wang" as ui;
+import "DownloadStore.wang" as store;
+@Version("1")
+
+fn Setup(engine:string,target:string,action:string)->string{
+    let ids:List<string> = ["wang"];
+    if(target=="android"){ids.Push("android");ids.Push("android-sdk");}
+    if(target=="ios"){ids.Push("ios");ids.Push("xcodegen");ids.Push("xcode");}
+    if(action=="Simulator"){ids.Clear();ids.Push("simulator");}
+    var mode="status";if(action!="Status"){mode="install";}
+    let missing:List<string> = List.New();var hint="";
+    for id in ids{
+        let row=Json.Parse(store.Request(engine,mode,id,id=="android-sdk" && mode=="install"));
+        if(!Json.AsBool(Json.Get(row,"ready"))){missing.Push(id);}
+        if(hint=="" && store.Str(row,"error")!=""){hint=store.Str(row,"error");}
+    }
+    let result=Json.Object();Json.Put(result,"ready",Json.FromBool(missing.Len()==0));
+    store.Text(result,"missing",missing.Join(", "));store.Text(result,"next",hint);
+    return Json.Stringify(result);
+}
+fn Run(program:string,engine:string,raw:string,reply:Channel<string>){
+    let request=Json.Parse(raw);
+    let action=Json.AsString(Json.Get(request,"action"));
+    let target=Json.AsString(Json.Get(request,"target"));
+    if(action!="Build"){reply.TrySend(Setup(engine,target,action));return;}
+    let args:List<string> = ["build"];
+    if(target!=os.platform()){args.Push(target);}
+    args.Push(store.Str(request,"project"));
+    let result=Sys.Exec(program,args,engine);
+    var text=Json.AsString(Json.Get(result,"stdout")).Trim();
+    let failed=Json.AsI64(Json.Get(result,"code"))!=0;
+    if(failed && store.Str(result,"stderr").Trim()!=""){text=store.Str(result,"stderr").Trim();}
+    var last="";
+    for line in text.Split("\n"){
+        if(line.Trim()!=""){last=line.Trim();}
+    }
+    if(failed && last.StartsWith("\{") && last.EndsWith("}")){last=store.Str(Json.Parse(last),"error");}
+    if(failed || last==""){reply.TrySend("!"+last);return;}
+    reply.TrySend(last);
+}
+
+class Job {worker:Task;reply:Channel<string>;action:string;}
+
+pub class Manager {
+    active:bool; selected:string; confirmation:string; checked:bool; ready:bool;
+    message:string; detail:string; path:string; jobs:List<Job>;
+
+    pub fn Busy()->bool{return self.jobs.Len()>0;}
+    pub fn Select(id:string){
+        if(self.Busy() || (id!="android" && id!="ios" && id!="desktop")){return;}
+        self.selected=id;self.checked=false;self.ready=false;
+        self.confirmation="";self.message="";self.detail="";self.path="";
+    }
+    pub fn Open(target:string){
+        self.active=true;
+        if(self.Busy()){return;}
+        if(target=="apk" || target=="aab" || target=="android"){self.Select("android");}
+        else if(target=="ios"){self.Select("ios");}else{self.Select("desktop");}
+    }
+    pub fn Confirm(action:string,target:string)->bool{
+        if(self.Busy()){return false;}
+        var key=action;
+        if(action=="Build"){key="Build:"+target;}
+        if(action!="Status" && self.confirmation!=key){self.confirmation=key;return false;}
+        self.confirmation="";return true;
+    }
+    pub fn Start(engine:string,root:string,action:string,target:string){
+        if(!self.Confirm(action,target)){return;}
+        let program=store.Cli(engine);
+        self.path="";self.message="";self.detail="";
+        if(!host.Safe(program) || (!host.IsWindows() && !host.PhysicalPath(program,"file"))){
+            self.message="Missing native be executable. Repair BlackEngine Full.";return;
+        }
+        let request=Json.Object();
+        Json.Put(request,"action",Json.FromString(action));
+        Json.Put(request,"target",Json.FromString(target));
+        Json.Put(request,"project",Json.FromString(root));
+        let reply:Channel<string> = Channel.Create(1);
+        let worker=Task.Launch(Run,program,engine,Json.Stringify(request),reply);
+        self.jobs.Push(new Job{worker:worker,reply:reply,action:action});
+    }
+    pub fn Click(id:string,engine:string,root:string,canBuild:bool){
+        if(id=="support:back"){self.active=false;self.confirmation="";return;}
+        if(id=="support:copy" && self.path!=""){gui.copy(self.path);return;}
+        if(self.Busy()){return;}
+        if(id=="support:cancel"){self.confirmation="";return;}
+        if(id=="support:desktop" || id=="support:ios" || id=="support:android"){
+            self.Select(id.Substr(8,id.Len()-8));return;
+        }
+        if(id=="support:check"){self.Start(engine,root,"Status",self.selected);}
+        if(id=="support:install"){self.Start(engine,root,"Install",self.selected);}
+        if(id=="support:sim" && self.selected=="ios"){self.Start(engine,root,"Simulator","ios");}
+        if(!canBuild){return;}
+        if(id=="support:build"){
+            var target=self.selected;
+            if(target=="desktop"){target=os.platform();}
+            self.Start(engine,root,"Build",target);
+        }
+        if(id=="support:web" && self.selected=="desktop"){self.Start(engine,root,"Build","web");}
+        if(id=="support:aab" && self.selected=="android"){self.Start(engine,root,"Build","aab");}
+    }
+    pub fn Finish(){
+        if(!self.Busy()){return;}
+        let job=self.jobs.Get(0);
+        let ok=job.worker.Join();
+        var text="";
+        if(ok && job.reply.Len()>0){text=job.reply.Receive();}
+        job.reply.Close();self.jobs.Clear();
+        if(!text.StartsWith("\{") || !text.EndsWith("}")){
+            self.message=text;if(text.Len()<2){self.message="Command failed";}return;
+        }
+        let result=Json.Parse(text);
+        if(job.action=="Build"){self.path=Json.AsString(Json.Get(result,"output"));return;}
+        self.checked=true;self.ready=Json.AsBool(Json.Get(result,"ready"));
+        self.message=Json.AsString(Json.Get(result,"missing"));
+        self.detail=Json.AsString(Json.Get(result,"next"));
+    }
+    pub fn Poll()->bool{
+        if(!self.Busy() || !self.jobs.Get(0).worker.IsDone()){return false;}
+        self.Finish();return true;
+    }
+}
+pub fn New()->Manager{
+    return new Manager{active:false,selected:"desktop",confirmation:"",checked:false,ready:false,
+        message:"",detail:"",path:"",jobs:List.New()};
+}
+
+fn Button(v:gui.Ui,x:int64,y:int64,w:int64,id:string,text:string,primary:bool,on:bool){
+    ui.Button(v,x,y,w,"support:"+id,text,primary,on,0x19191c);
+}
+pub fn Draw(m:Manager,v:gui.Ui,zh:bool,x:int64,y:int64,allowed:bool,game:bool){
+    let idle=!m.Busy() && allowed;
+    let android=m.selected=="android";let apple=m.selected=="ios";
+    let supported=!apple || os.platform()=="macos";
+    gui.label(v,x+20,y+93,165,lang.Pick(zh,"构建环境","Build Support"),0x9faaba,0x111113);
+    ui.Button(v,x+12,y+276,178,"DownloadCenter",lang.Pick(zh,"下载中心","Download Center"),false,idle,0x111113);
+    for i in 0..3{
+        var id="desktop";var name=lang.Pick(zh,"桌面与网页","Desktop & Web");
+        if(i==1){id="android";name="Android";}else if(i==2){id="ios";name="iOS";}
+        ui.Button(v,x+12,y+133+i*38,178,"support:"+id,name,m.selected==id,idle,0x111113);
+    }
+    let left=x+226;
+    var title=lang.Pick(zh,"桌面与网页","Desktop & Web");
+    var components="Wang   /   wang-gui   /   Web SDK";
+    var note=lang.Pick(zh,"桌面仅需 Wang。导出网页前，请在下载中心安装 Web SDK。","Desktop needs Wang. Install Web SDK in Download Center before exporting Web.");
+    var build=lang.Pick(zh,"打包桌面应用","Build desktop app");
+    if(android){
+        title="Android";build=lang.Pick(zh,"构建 APK","Build APK");
+        components="Temurin 17   /   SDK 35   /   NDK 27.2   /   CMake   /   bundletool";
+        note=lang.Pick(zh,"安装约需数 GB，不含模拟器。签名密钥由项目所有者管理。","Allow several GB. Emulator excluded. Signing keys stay private.");
+    }else if(apple){
+        title="iOS";components="Xcode   /   XcodeGen   /   iPhoneOS SDK   /   Metal   /   Wang Embed";
+        build=lang.Pick(zh,"导出 iOS 工程","Export iOS project");
+        note=lang.Pick(zh,"需要 Apple 芯片 Mac。登录、许可和签名由你在 Xcode 完成。","Requires Apple Silicon. Sign in, accept terms and sign in Xcode.");
+    }
+    gui.label(v,left,y+97,630,title,0xeef1f7,0x19191c);
+    gui.label(v,left,y+136,660,components,0x94bffb,0x19191c);
+    gui.label(v,left,y+169,660,note,0xb6bdca,0x19191c);
+    Button(v,left,y+214,132,"check",lang.Pick(zh,"检测环境","Check"),false,idle);
+    Button(v,left+144,y+214,190,"install",lang.Pick(zh,"安装所需组件","Install support"),true,idle && supported);
+    if(apple){Button(v,left+346,y+214,190,"sim",lang.Pick(zh,"安装模拟器","Install simulator"),false,idle && supported);}
+    var label=lang.Pick(zh,"尚未检查","Not checked");
+    if(m.checked){label=lang.Pick(zh,"待安装","Missing");if(m.ready){label=lang.Pick(zh,"已就绪","Ready");}}
+    if(m.message!=""){label=m.message;}
+    if(m.path!=""){label=m.path;}
+    if(m.Busy()){label=lang.Pick(zh,"正在处理，请稍候…","Working…")+"  "+m.jobs.Get(0).action;}
+    var detail=m.detail;
+    if(m.confirmation!=""){
+        label=lang.Pick(zh,"再次点击确认下载并安装。","Click again to download and install.");
+        if(android && m.confirmation=="Install"){
+            label=lang.Pick(zh,"再次点击即同意 Android SDK 许可并安装。","Click again to accept the Android SDK license and install.");
+            detail="https://developer.android.com/studio/terms";
+        }
+        if(m.confirmation.StartsWith("Build:")){label=lang.Pick(zh,"再次点击将编译此项目，仅构建可信代码。","Click again to compile this trusted project.");}
+        Button(v,left,y+345,116,"cancel",lang.Pick(zh,"取消","Cancel"),false,true);
+    }
+    gui.label(v,left,y+268,655,label,0xf0ce8c,0x19191c);
+    gui.label(v,left,y+303,655,detail,0xb6bdca,0x19191c);
+    if(m.path!="" && m.confirmation==""){Button(v,left,y+345,136,"copy",lang.Pick(zh,"复制路径","Copy path"),false,true);}
+    Button(v,x+16,y+514,126,"back",lang.Pick(zh,"返回","Back"),false,true);
+    if(android){Button(v,x+475,y+514,170,"aab",lang.Pick(zh,"构建 AAB","Build AAB"),false,idle && game);}
+    if(!apple && !android){Button(v,x+475,y+514,170,"web",lang.Pick(zh,"打包网页","Build Web"),false,idle && game);}
+    Button(v,x+657,y+514,241,"build",build,true,idle && game && supported);
+}

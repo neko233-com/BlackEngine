@@ -1,0 +1,132 @@
+// Provider discovery reads metadata only. A separate trusted operation runs Build.wang.
+import "NativeTools.wang" as cli;
+import "DownloadStore.wang" as store;
+import "Host.wang" as host;
+import "Source.wang" as src;
+import "../../src/tools/TargetBuildConfig.wang" as targets;
+import os;
+@Version("1")
+fn NewTarget(id:string)->json{
+    let r=Json.Object();
+    store.Text(r,"format","be.build-target/1");store.Text(r,"id",id);store.Text(r,"description","");
+    store.Text(r,"name",id);store.Text(r,"nameZh",id);store.Text(r,"artifact","scene");Json.Put(r,"settings",Json.Object());
+    if(id=="harmonyos"){
+        store.Text(r,"name","HarmonyOS");store.Text(r,"nameZh","鸿蒙");store.Text(r,"artifact","hap");
+    }
+    return r;
+}
+fn Read(dir:string,id:string)->json{
+    if(!store.Safe(dir+"/Build.wang") || !store.File(dir+"/Build.wang")){cli.Fail("Missing project provider");}
+    let r=cli.Document(dir+"/target.json");
+    if(store.Str(r,"format")!="be.build-target/1" || store.Str(r,"id")!=id || store.Str(r,"name").Trim()=="" ||
+       store.Str(r,"nameZh").Trim()=="" || store.Str(r,"artifact")==""){cli.Fail("Invalid target definition "+id);}
+    if(!Json.Has(r,"settings")){Json.Put(r,"settings",Json.Object());}
+    if(!Json.Has(r,"description")){store.Text(r,"description","");}
+    if(Json.Type(Json.Get(r,"settings"))!="object"){cli.Fail("Expected target settings object");}
+    let text=Json.Stringify(r).ToLower();
+    for secret in ["password","private key","access_token","secretkey","bearer ","apikey","api_key","credential"]{
+        if(text.Contains(secret)){cli.Fail("Provider settings must be public");}
+    }
+    Json.Put(r,"installed",Json.FromBool(true));
+    return r;
+}
+fn ListTargets(base:string){
+    let rows=Json.Array();let removed=Json.Array();var builtin=false;
+    if(host.PlainDirectory(base)){
+        let found=Sys.FsWalk(base);
+        if(!store.Ok(found)){cli.Fail("Cannot enumerate build providers");return;}
+        let files=Json.Get(found,"value");
+        for i in 0..Json.Len(files){
+            let path=store.Path(Json.AsString(Json.Get(files,"["+ToString(i)+"]")));
+            let parts=path.Split("/");
+            if(parts.Len()==3 && parts.Get(0)==".removed" && targets.ValidId(parts.Get(1)) && parts.Get(2)=="target.json"){
+                Json.Push(removed,Json.FromString(parts.Get(1)));
+            }
+            if(parts.Len()!=2 || parts.Get(1)!="target.json" || parts.Get(0).StartsWith(".")){continue;}
+            let id=parts.Get(0);if(!targets.ValidId(id)){cli.Fail("Invalid target identifier");return;}
+            let row=Read(base+"/"+id,id);
+            if(id=="harmonyos"){builtin=true;}
+            Json.Push(rows,row);
+        }
+    }
+    if(!builtin){let row=NewTarget("harmonyos");Json.Put(row,"installed",Json.FromBool(false));Json.Push(rows,row);}
+    let r=cli.Result();Json.Put(r,"targets",rows);Json.Put(r,"removed",removed);Io.Println(Json.Stringify(r));
+}
+fn Install(stage:string,url:string,commit:string)->string{
+    if(!url.StartsWith("https://") || url.Contains("@") || url.Contains("?") || url.Contains("#") ||
+       url.Contains("\\") || !cli.Hex(commit,40)){return "Expected public HTTPS repository and pinned commit";}
+    if(host.Getenv("BLACKENGINE_OFFLINE")=="1"){return "Cannot install Git target offline";}
+    var git="/usr/bin/git";if(host.IsWindows()){git=store.Path(host.Getenv("ProgramFiles"))+"/Git/cmd/git.exe";}
+    let err=store.Run(git,["-c","core.hooksPath=disabled","init","--quiet"],stage);
+    if(err!=""){return err;}
+    let fetch=store.Run(git,["-c","core.hooksPath=disabled","-c","credential.helper=","-c","http.followRedirects=false","-c","protocol.allow=never",
+        "-c","protocol.https.allow=always","-c","fetch.fsckObjects=true","fetch","--no-tags","--depth=1",url,commit],stage);
+    if(fetch!=""){return fetch;}
+    for file in ["Build.wang","target.json"]{
+        let r=Sys.Exec(git,["--no-replace-objects","show",commit+":"+file],stage);
+        let body=store.Str(r,"stdout");
+        if(cli.Outcome(r)!="" || body=="" || body.AsBytes().Len()>1048576 || !store.Ok(Sys.FsWriteTextAtomic(stage+"/"+file,body))){return "Invalid provider source";}
+    }
+    if(!store.Ok(Sys.FsRemoveAll(stage+"/.git"))){return "Cannot discard Git metadata";}
+    let origin=Json.Object();store.Text(origin,"format","be.build-target-source/1");
+    store.Text(origin,"repository",url);store.Text(origin,"commit",commit);
+    cli.Write(stage+"/source.json",Json.Stringify(origin));return "";
+}
+pub fn Run(engine:string,args:List<string>){
+    let action=cli.Arg(args,1).ToLower();
+    var project=cli.Option(args,"-Project");if(project==""){project=cli.Arg(args,2);}
+    let root=cli.Project(project);let base=root+"/Editor/BuildTargets";
+    if(!store.Safe(base)){cli.Fail("Unsafe target folder");return;}
+    if(action=="list"){ListTargets(base);return;}
+    var id=cli.Option(args,"-Target");if(id==""){id=cli.Arg(args,3);}
+    if(!targets.ValidId(id)){cli.Fail("Invalid build target");return;}
+    let dir=base+"/"+id;let archive=base+"/.removed/"+id;
+    if(!store.Safe(dir) || !store.Safe(archive)){cli.Fail("Linked provider directory");return;}
+    let trusted=cli.Has(args,"-Trusted") || cli.Has(args,"--trusted");
+    if(action!="plan" && action!="exportconfig" && !trusted){cli.Fail("This action requires --trusted");return;}
+    let result=cli.Result();store.Text(result,"target",id);store.Text(result,"action",action);
+    if(action=="add" || action=="install" || action=="remove"){
+        if(action=="remove"){
+            Read(dir,id);
+            if(host.Exists(archive) || !store.Ok(Sys.FsMkdirAll(base+"/.removed")) || !store.Ok(Sys.FsRename(dir,archive))){cli.Fail("Cannot archive provider");return;}
+        }else if(host.Exists(dir)){cli.Fail("Provider already exists");return;}
+        else if(host.Exists(archive)){
+            Read(archive,id);
+            if(action!="add" || !store.Ok(Sys.FsRename(archive,dir))){cli.Fail("Restore the archived target first");return;}
+        }else{
+            let stage=base+"/.install-"+host.NewRoom();
+            if(!store.Ok(Sys.FsMkdirAll(stage))){cli.Fail("Cannot prepare target directory");return;}
+            if(action=="install"){
+                let error=Install(stage,cli.Option(args,"-Repository"),cli.Option(args,"-Commit"));
+                if(error!=""){Sys.FsRemoveAll(stage);cli.Fail(error);return;}
+            }else{
+                if(id=="harmonyos"){Sys.FsRemoveAll(stage);cli.Fail("Install the project provider first");return;}
+                cli.Write(stage+"/target.json",Json.Stringify(NewTarget(id))+"\n");
+                cli.Write(stage+"/Build.wang",store.Read(engine+"/templates/BuildTarget.wang.in").Replace("__TARGET__",id));
+            }
+            Read(stage,id);if(!store.Ok(Sys.FsRename(stage,dir))){Sys.FsRemoveAll(stage);cli.Fail("Failed to publish provider");return;}
+        }
+        Io.Println(Json.Stringify(result));return;
+    }
+    if(action!="plan" && action!="exportconfig" && action!="build"){cli.Fail("Unknown provider command");return;}
+    var def=NewTarget(id);
+    if(host.Exists(dir) || id!="harmonyos" || action=="build"){def=Read(dir,id);}
+    let game=cli.Document(root+"/game.settings.json");let player=cli.Document(root+"/player.settings.json");
+    let config=Json.Object();store.Text(config,"format","be.target-build-config/1");
+    store.Text(config,"target",id);store.Text(config,"output","build/targets/"+id);
+    store.Text(config,"scene",host.ScenePath(root,host.Manifest(root)));
+    for field in ["artifact","name","settings"]{Json.Put(config,field,Json.Get(def,field));}
+    for field in ["applicationId","version"]{store.Text(config,field,store.Str(player,field));}
+    store.Text(config,"build",Json.Stringify(Json.Get(player,"build")));
+    for field in ["width","height"]{Json.Put(config,field,Json.Get(game,field));}
+    Json.Put(config,"development",Json.FromBool(cli.Has(args,"-Development") || cli.Has(args,"--development")));
+    let body=Json.Stringify(config);let plan=targets.Decode(body);
+    if(plan.error!=""){cli.Fail(plan.error);return;}
+    if(action=="plan"){Io.Println(body);return;}
+    let out=plan.output+"/BuildConfig.json";cli.Write(root+"/"+out,body+"\n");
+    if(action=="exportconfig"){Io.Println(body);return;}
+    let r=Sys.Exec(cli.Compiler(engine),["run","Editor/BuildTargets/"+id+"/Build.wang","--",out],root);
+    let issue=cli.Outcome(r);if(issue!=""){cli.Fail(issue);return;}
+    store.Text(result,"output",plan.output);store.Text(result,"config",out);store.Text(result,"artifact",plan.artifact);
+    Io.Println(Json.Stringify(result));
+}

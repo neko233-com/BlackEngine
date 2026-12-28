@@ -111,7 +111,7 @@ try {
     $taptapCfg = [IO.File]::ReadAllText((Join-Path $sTaptap 'FeatureConfig.wang'))
     $bitOf = { param([string]$Text) (@($Text -split '\r?\n' | Where-Object { $_ -like 'if (name == *' }) -join "`n") }
     Assert-True ((& $bitOf $appCfg) -ceq (& $bitOf $taptapCfg)) 'uniform_bit_table'
-    Assert-True ($appCfg.Contains('pub fn FullMask() -> int64 { return 255; }')) 'uniform_full_mask'
+    Assert-True ($appCfg.Contains('pub fn FullMask() -> int64 { return 511; }')) 'uniform_full_mask'
     $pShared = Write-Project 'p-shared.json' @('SDK_TAPTAP')
     $sSharedApp = Join-Path $scratch 'stage-shared-app'
     $rApp = Invoke-Stage $pShared $sSharedApp 'app'
@@ -196,7 +196,7 @@ import "stage-wx/FeatureConfig.wang" as cfg;
 @Test
 fn frozen_config_matches_generated_mask() {
     AssertEq(cfg.Mask(), 8);
-    AssertEq(cfg.FullMask(), 255);
+    AssertEq(cfg.FullMask(), 511);
     AssertEq(cfg.Canonical(), "SDK_MINIGAME_WX");
     AssertEq(cfg.Platform(), "wechat");
     AssertEq(cfg.BuildKind(), "minigame");
@@ -220,6 +220,54 @@ fn frozen_config_matches_generated_mask() {
     $rDisabled = Invoke-Stage $pEmpty $sVoice 'taptap'
     Assert-True (!(Test-Path -LiteralPath (Join-Path $sVoice 'teamvoice'))) 'teamvoice_core_pruned'
 
+    # Wwise is optional even on the test runner. Use an isolated, non-executable
+    # fixture here. The independent repository tests the real staged client.
+    $cases += 1
+    $wwProject = Write-Project 'p-wwise.json' @('SDK_WWISE')
+    $wwStage = Join-Path $scratch 'stage-wwise'
+    $wwRoot = Join-Path $scratch 'wwise-siblings'
+    [void][IO.Directory]::CreateDirectory($wwRoot)
+    $opts = @('-SiblingRoot',$wwRoot)
+    $repoTool = Join-Path $PSScriptRoot 'sdk-repos.ps1'
+    $plan = & $repoTool ensure SDK_WWISE -SiblingRoot $wwRoot -DryRun | ConvertFrom-Json
+    $pkg = $plan.packages[0]
+    $bulk = & $repoTool ensure all -SiblingRoot $wwRoot -DryRun | ConvertFrom-Json
+    Assert-True ($bulk.packages.macro -cnotcontains 'SDK_WWISE' -and $bulk.packages.macro -ccontains 'SDK_TEAMVOICE') 'wwise_explicit_only'
+    Assert-True ($pkg.repo -ceq 'BlackEngine-Wwise' -and $pkg.url -ceq 'https://github.com/neko233-com/BlackEngine-Wwise.git' -and
+        !$pkg.present -and !(Test-Path -LiteralPath $pkg.path)) 'wwise_registry'
+    Assert-Success (Invoke-Stage $pEmpty $wwStage linux $opts) 0 '' @()
+    Assert-Error (Invoke-Stage $wwProject $wwStage linux $opts) 'missing_sibling_repo:SDK_WWISE:BlackEngine-Wwise'
+    $source = [IO.Directory]::CreateDirectory((Join-Path $pkg.path 'src')).FullName
+    [IO.File]::WriteAllText("$source/Lib.wang",'// Wwise core')
+    Assert-Error (Invoke-Stage $wwProject $wwStage linux $opts) 'adapter_not_file:wwise/Embed.wang'
+    [void][IO.File]::CreateSymbolicLink("$source/Embed.wang","$source/Lib.wang")
+    Assert-Error (Invoke-Stage $wwProject $wwStage linux $opts) 'symlink_rejected:wwise/Embed.wang'
+    [IO.File]::Delete("$source/Embed.wang")
+    [IO.File]::WriteAllText("$source/Embed.wang",'// Host binding')
+    [IO.File]::WriteAllText("$source/Probe.wang",'// Test only')
+    [IO.File]::WriteAllText("$source/Init.bnk",'fixture')
+    foreach ($target in 'app','windows','macos','linux','android','ios') {
+        $cases += 1
+        $r = Invoke-Stage $wwProject $wwStage $target $opts
+        Assert-Success $r 256 'SDK_WWISE' @('wwise/Lib.wang','wwise/Embed.wang')
+        Assert-True ($r.Json.fullMask -eq 511 -and $r.Json.repos.SDK_WWISE -ceq $pkg.repo) "wwise_config:$target"
+        Assert-Files $wwStage @('FeatureConfig.wang','wwise')
+        Assert-Files "$wwStage/wwise" @('Lib.wang','Embed.wang')
+        Assert-True ([IO.File]::ReadAllText("$wwStage/wwise/Embed.wang") -ceq '// Host binding') 'wwise_copy'
+    }
+    $cases += 1
+    [IO.File]::WriteAllText("$wwStage/wwise/other.txt",'keep')
+    Assert-Error (Invoke-Stage $pEmpty $wwStage linux $opts) 'unexpected_stage_child:wwise/other.txt'
+    Assert-True ([IO.File]::ReadAllText("$wwStage/wwise/other.txt") -ceq 'keep') 'wwise_preserve_unknown'
+    [IO.File]::Delete("$wwStage/wwise/other.txt")
+    Assert-Success (Invoke-Stage $wwProject $wwStage linux ($opts + @('-Macros','!SDK_WWISE'))) 0 '' @()
+    Assert-Files $wwStage @('FeatureConfig.wang')
+    foreach ($target in 'wechat','douyin','taptap') {
+        $cases += 1
+        Assert-Error (Invoke-Stage $wwProject $wwStage $target $opts) "incompatible_platform:SDK_WWISE:$target"
+    }
+    Assert-Error (Invoke-Stage $wwProject $wwStage web $opts) 'unknown_platform:web'
+    Assert-Error (Invoke-Stage $pVoice $wwStage linux $opts) 'incompatible_platform:SDK_TEAMVOICE:linux'
     Emit-Json ([ordered]@{ ok = $true; cases = $cases; tool = 'tools/sdk-macros.ps1' })
     exit 0
 } catch {

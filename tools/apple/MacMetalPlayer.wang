@@ -1,6 +1,8 @@
 // Native macOS arm64 Player: WBC gameplay plus a BE2/BEM3 scene rendered by Metal.
 // metal_host.wang is staged from the locked wang-gui dependency, never vendored.
 import os;
+import "runtime/DebugConsole.wang" as debug_ui;
+import "runtime/PlayerHud.wang" as hud;
 import "graphics/MetalPages.wang" as pages;
 import "graphics/PageAssets.wang" as materials;
 import "platform/ScoreAudio.wang" as audio;
@@ -84,7 +86,70 @@ fn MovieProjection(frame:timeline.Frame,width:int64,height:int64)->ptr{
     return ViewProjection(clip.m,width,height,false);
 }
 
+class Glyph {key:string;image:metal.MetalImage;}
 class Overlay {
+    commands:string;labels:List<Glyph>;
+    fn DrawHud(host:metal.MetalHost){
+        var slot:int32=0;
+        if(self.commands!=""){
+            let rows=self.commands.Split("\n");
+            for i in 0..rows.Len(){
+                let row=rows.Get(i as int32);let data=row.Split("\t");
+                if(data.Len()!=7){continue;}
+                let kind=data.Get(0);
+                let x=ParseI64(data.Get(1));let y=ParseI64(data.Get(2));
+                let a=ParseI64(data.Get(3));let b=ParseI64(data.Get(4));let rgb=ParseI64(data.Get(5));
+                if(kind=="Q" && a>0 && b>0){metal.quad(host,x,y,a,b,rgb);}
+                if(kind=="L"){metal.line(host,x,y,a,b,2,rgb);}
+                if(kind=="T" && a>0 && a<=8192 && slot<256){
+                    if(self.labels.Len()==slot){self.labels.Push(new Glyph{key:"",image:metal.empty_image()});}
+                    let label=self.labels.Get(slot);
+                    if(label.key!=row){
+                        label.image.dispose();label.key=row;
+                        label.image=metal.label(host,data.Get(6),a,rgb,b);
+                    }
+                    if(!Ptr.IsNull(label.image.tex)){metal.blit(host,label.image,x,y);}
+                    slot+=1;
+                }
+            }
+        }
+        while(self.labels.Len()>slot){let stale=self.labels.Pop();stale.image.dispose();}
+    }
+    console:debug_ui.DebugConsole;
+    language:string;
+    rows:List<metal.MetalImage>;
+    revision:int64;
+    width:int64;
+
+    fn ClearRows(){
+        while(self.rows.Len()>0){let row=self.rows.Pop();row.dispose();}
+    }
+
+    fn DrawConsole(host:metal.MetalHost){
+        if(!self.console.opened){return;}
+        let width=Math.Imin(720,host.width-24);
+        if(width<32){return;}
+        if(self.revision!=self.console.revision || self.width!=width){
+            self.ClearRows();
+            self.rows.Push(metal.label(host,self.console.Title(self.language),width,0xffffff,0x284361));
+            var i:int32=0;
+            while(i<12){
+                let text=self.console.Row(i);
+                if(text==""){break;}
+                var color:int64=0x9ee6ff;
+                if(text.StartsWith("[BE:error]")){color=0xff9595;}
+                if(text.StartsWith("[BE:warn]")){color=0xffcc71;}
+                self.rows.Push(metal.label(host,text,width,color,0x101827));
+                i+=1;
+            }
+            self.revision=self.console.revision;self.width=width;
+        }
+        var row:int32=0;
+        while(row<self.rows.Len()){
+            metal.blit(host,self.rows.Get(row),12,12+(row as int64)*24);
+            row+=1;
+        }
+    }
     current:string;
     image:metal.MetalImage;
 
@@ -130,7 +195,9 @@ fn RenderOne(host:metal.MetalHost,scene:metal.MetalScene,cache:pages.Cache,packe
     metal.begin(host,0x101827);
     if(postEnabled){metal.region(host,graded,0,0,width,height,0.0,0.0,1.0,1.0);}
     else if(!metal.draw_scene(host,scene,0,0,width,height)){return false;}
+    overlay.DrawHud(host);
     overlay.Render(host,frame,show);
+    overlay.DrawConsole(host);
     metal.end(host);
     return true;
 }
@@ -158,7 +225,7 @@ fn LowPower()->bool{
     return Ptr.CallI32(msg,info,low)!=0;
 }
 
-fn GameWorker(plan:string,input:Channel<int64>,output:Channel<int64>){
+fn GameWorker(plan:string,input:Channel<int64>,output:Channel<int64>,messages:Channel<string>){
     if(!desktop.Enter(input,output)){return;}
     let launch=Json.Parse(plan);
     let library=Json.AsString(Json.Get(launch,"library"));
@@ -168,15 +235,19 @@ fn GameWorker(plan:string,input:Channel<int64>,output:Channel<int64>){
         os.stdio_write("stderr",game.error+"\n");output.TrySend(0);return;
     }
     if(!output.TrySend(game.frameApi)){updater.Close();game.Close();return;}
-    var ticks=input.Receive();
-    while(ticks>=0){
+    var view=input.Receive();
+    while(view>=0){
+        let ticks=input.Receive();
         let keys=input.Receive();
-        input.Receive(); // macOS already supplies the resolved key mask.
+        game.ConnectConsole(input.Receive()/256-1);
         let phase=input.Receive();
         if(ticks>0){updater.Tick(game,os.monotonic_ms());}
         if(!game.Step(ticks,keys)){output.Send(-2);break;}
+        let commands=game.Hud(view);
+        if(commands!=""){messages.Send("HUD\n"+commands);}
+        game.PumpConsole(messages);
         if(!desktop.PublishLit(output,phase,game.poses,game.Light())){break;}
-        ticks=input.Receive();
+        view=input.Receive();
     }
     updater.Close();game.Close();
 }
@@ -266,13 +337,17 @@ fn main(){
     var scene=metal.new_scene(host,host.width,host.height);
     if(!metal.scene_valid(scene)){Panic("Cannot create Metal scene target");}
     let pipe=desktop.New();
+    var logMask:int64=-1;
+    if(Json.Has(app,"debugConsole") && Json.AsBool(Json.Get(app,"debugConsole"))){logMask=Json.AsI64(Json.Get(app,"logMask"));}
+    let console=debug_ui.New(logMask>=0,logMask);
+    console.Append("[BE:info] Metal Player");
     let lanes=desktop.Lanes(LowPower());
     if(lanes>1){
         let plan=Json.Object();
         Json.Put(plan,"library",Json.FromString(files.Get(0)));
         Json.Put(plan,"archive",Json.FromString(files.Get(1)));
         Json.Put(plan,"signedCode",codePolicy);
-        pipe.Attach(Task.Launch(GameWorker,Json.Stringify(plan),pipe.input,pipe.poses),lanes);
+        pipe.Attach(Task.Launch(GameWorker,Json.Stringify(plan),pipe.input,pipe.poses,console.messages),lanes);
     }
     let game=embedded_game.New();let code=code_feed.New();
     var api=pipe.api;
@@ -289,9 +364,10 @@ fn main(){
         game.Close();pipe.Close();metal.close_scene(scene);metal.close(host);Panic(grade.error);
     }
     var graded=new metal.MetalImage{tex:grade.texture,w:host.width,h:host.height,device:host.device};
-    let overlay=new Overlay{current:"",image:metal.empty_image()};
+    let overlay=new Overlay{commands:"",labels:List.New(),current:"",image:metal.empty_image(),console:console,language:Language(),rows:List.New(),width:0,revision:-1};
     let facts:Map<string,int64> = Map.New();
     let language=Language();
+    var locale:int64=0;if(language=="zh-CN"){locale=1;}else if(language=="zh-TW"){locale=2;}
     let packet=desktop.Empty();
     var texture=materials.Load("");
     if(files_io.Exists(paths.resources+"/default.betex")){texture=materials.Decode(files_io.Read(paths.resources+"/default.betex",16777228));}
@@ -331,22 +407,39 @@ fn main(){
         var ticks=carry/1000;
         if(ticks>8){ticks=8;}
         carry-=ticks*1000;
-        let received=InputMask(host.code);
+        let captured=console.Key(host.code);
+        var received:int64=0;
+        if(!captured){received=InputMask(host.code);}
         if(received>0 && (heldInput/received)%2==0){heldInput+=received;}
         if(headless && frames==0){ticks=1;}
         var keys:int64=0;
         if(ticks>0){keys=heldInput;heldInput=0;}
         if(ticks>0 && !headless){media.Poll(now);}
         var valid=false;
-        if(pipe.lanes>1){valid=pipe.Step(packet,ticks,keys,0,0);}
+        var tapX:int64= -1;var tapY:int64= -1;
+        if(!captured && host.code==513){tapX=host.x;tapY=host.y;}
+        let view=hud.Pack(host.width,host.height,tapX,tapY,locale);
+        overlay.commands="";
+        if(pipe.lanes>1){
+            pipe.input.Send(view);
+            valid=pipe.Step(packet,ticks,keys,console.Input(0),0);
+        }
         else{
             if(ticks>0 && !headless){code.Tick(game,now);}
+            game.ConnectConsole(console.Input(0)/256-1);
             valid=game.Step(ticks,keys) && packet.Prepare(game.poses,0);packet.light=game.Light();
+            if(valid){overlay.commands=game.Hud(view);}
+        }
+        if(pipe.lanes==1){game.PumpConsole(console.messages);}
+        while(console.messages.Len()>0){
+            let entry=console.messages.Receive();
+            if(entry.StartsWith("HUD\n")){overlay.commands=entry.Substr(4,entry.Len()-4);}
+            else{console.Append(entry);}
         }
         if(!valid){error="Invalid WBC frame pose buffer";break;}
         let active=media.receiver.runtime.generations.Get(media.receiver.runtime.activeSlot);
         if(active.hasMovie && !active.movie.session.finished){
-            InputMovie(active.movie,host.input,host.code);
+            if(!captured){InputMovie(active.movie,host.input,host.code);}
             if(ticks>0){
                 let next=storyTicks+ticks;
                 facts.Set("score",packet.poses.Get(1) as int64);
@@ -369,7 +462,8 @@ fn main(){
         }
     }
     cue.Close();cache.Close();
-    overlay.image.dispose();grade.Close();media.Close();code.Close();
+    while(overlay.labels.Len()>0){let cell=overlay.labels.Pop();cell.image.dispose();}
+    overlay.ClearRows();overlay.image.dispose();grade.Close();media.Close();code.Close();
     metal.close_scene(scene);metal.close(host);game.Close();
     if(!pipe.Close() && error==""){error="Cannot close desktop frame workers";}
     if(error!=""){Panic(error);}

@@ -4,13 +4,13 @@
 
 从 0.4.12 起，骨架解析、动画、约束、物理与网格裁剪都在 Wang 中执行。导入和播放无需安装 Spine、Node 或官方 Runtime，也不会加载 JavaScriptCore。每个 Player 独立保存动画轨道、弹簧、表情、口型和几何缓冲。以下命令以 [Snowglobe](https://esotericsoftware.com/spine-examples) 的 shake 动作为例。
 
-```powershell
-$project = '../MyGame'
-pwsh -NoProfile -File ./tools/be.ps1 spine import $project ../Art/snowglobe-pro.skel --name Globe --animation shake
-pwsh -NoProfile -File ./tools/be.ps1 spine inspect $project --details
-pwsh -NoProfile -File ./tools/be.ps1 spine render $project ./shake.png --sample 850 --physics on
-pwsh -NoProfile -File ./tools/be.ps1 spine render $project ./still.png --sample 850 --physics off
-pwsh -NoProfile -File ./tools/be.ps1 spine preview $project
+```sh
+project='../MyGame'
+./be spine import "$project" ../Art/snowglobe-pro.skel --name Globe --animation shake
+./be spine inspect "$project" --details
+./be spine render "$project" ./shake.png --sample 850 --physics on
+./be spine render "$project" ./still.png --sample 850 --physics off
+./be spine preview "$project"
 ```
 
 默认引擎即为 Wang。也可显式指定 `--runtime wang`。旧命令里的 `--runtime official` 需要移除。场景里的旧 runtime 值和模型目录中的脚本会被忽略。用发行包 tools/be.ps1 的 `spine select PROJECT NAME` 可升级未修改的 0.4.11 游戏库，旧库备份在工程的 build 目录。手动修改过的库需自行合并。模型目录中的原始文件保持不变，主播导出只收集骨架、图集与引用的 PNG。
@@ -50,15 +50,15 @@ pub fn Shake()->spine.Player{
 
 ## 在 BE 工程中使用
 
-在引擎根目录以 PowerShell 7.7 或更新版本运行。模型的骨架文件（JSON 或 SKEL）、文本 ATLAS 和图集引用的 PNG 页需要同时存在。无需安装 Spine 编辑器。下面的名称来自 [Spine 官方 Mix-and-match 示例](https://esotericsoftware.com/spine-examples)，使用其他美术时先检查实际名称。
+直接运行 Full 根目录的 `be` 或 `be.exe`。模型的骨架文件（JSON 或 SKEL）、文本 ATLAS 和图集引用的 PNG 页需要同时存在。无需安装 Spine 编辑器。下面的名称来自 [Spine 官方 Mix-and-match 示例](https://esotericsoftware.com/spine-examples)，使用其他美术时先检查实际名称。
 
-```powershell
-$project = '../MyGame'
-$art = '../Art/mix-and-match'
-pwsh -NoProfile -File ./tools/be.ps1 spine import $project "$art/mix-and-match-pro.skel" --name Host --skin full-skins/girl --animation idle
-pwsh -NoProfile -File ./tools/be.ps1 spine import $project "$art/mix-and-match-pro.json" --atlas "$art/mix-and-match.atlas" --name Text
-pwsh -NoProfile -File ./tools/be.ps1 spine select $project Host --skin full-skins/girl --skin hair/blue --animation walk
-pwsh -NoProfile -File ./tools/be.ps1 spine inspect $project --details
+```sh
+project='../MyGame'
+art='../Art/mix-and-match'
+./be spine import "$project" "$art/mix-and-match-pro.skel" --name Host --skin full-skins/girl --animation idle
+./be spine import "$project" "$art/mix-and-match-pro.json" --atlas "$art/mix-and-match.atlas" --name Text
+./be spine select "$project" Host --skin full-skins/girl --skin hair/blue --animation walk
+./be spine inspect "$project" --details
 ```
 
 也可以直接传 `spine import PROJECT hero.atlas --skeleton hero-ess.skel`。同一骨架同时有两种格式时，自动匹配优先选 SKEL。找到多个候选骨架时需用 `--skeleton` 指定。ATLAS 只描述图块和页，不包含骨骼动画。PNG 路径相对 ATLAS 所在目录。禁止读取越界引用和链接。
@@ -103,11 +103,10 @@ pub fn FrameGuest(guest:spine.Player,ticks:int64,rms:float64){
 
 ## Mac 原生读回和左下角主播
 
-```powershell
-pwsh -NoProfile -File ./tools/be.ps1 spine preview $project --animation idle
-pwsh -NoProfile -File ./tools/be.ps1 spine render $project ./new.png --animation walk --sample 420 --expression blink --mouth 0.75
-pwsh -NoProfile -File ./tools/be.ps1 spine arena $project --voice ./talk.wav
-pwsh -NoProfile -File ./tools/be.ps1 live2d arena $project --start spine
+```sh
+./be spine preview "$project" --animation idle
+./be spine render "$project" ./new.png --animation walk --sample 420 --expression blink --mouth 0.75
+
 ```
 
 `preview` 中空格切动作，S 换皮肤，E 切换 blink 动画，M 切换嘴部开合。预览和读回的 `--sample` 单位是毫秒。用 `--slot eyes=eyes-closed` 指定附件，`--jaw BONE` 和 `--lips SLOT,CLOSED,OPEN` 指定口型绑定。可以在 import 或 select 时保存这些设置。render 和 preview 的覆盖不改变选择。
@@ -120,7 +119,7 @@ arena 是 Mac 2D 示例，需要项目中的 `assets/sprites.png`。纯 Spine �
 - 支持 region、mesh、linked mesh、骨骼权重、稀疏变形、绘制顺序、插槽附件和透明度、线性、阶梯与贝塞尔插值。图集支持多页 PNG、裁边、0/90/180/270 度旋转和预乘透明度。当前 PNG 解码器要求非交错 RGB 或 RGBA，每页至多 4096 × 4096。
 - 支持多轨混合、附件序列、文件夹内绘制顺序、双色着色、凸多边形反向遮罩和普通凹多边形裁剪。超出上限或无法识别的布局会返回错误。用 inspect 查看 warnings。反向凹遮罩、未测版本和所有混合组合不在验证范围内。
 - [JSON 格式](https://esotericsoftware.com/spine-json-format)、[二进制格式](https://esotericsoftware.com/spine-binary-format) 与 [图集格式](https://esotericsoftware.com/spine-atlas-format) 可用于核对导出选项。真实素材验收使用 [固定版本的官方示例](https://github.com/EsotericSoftware/spine-runtimes/tree/0cc0803ea7003a51a1939b87262c8bedb4986494/examples/mix-and-match/export)，素材只在测试时使用。
-- `pwsh -NoProfile -File ./tools/test-spine-import.ps1 -FetchSample` 会检验输入摘要、工程代码、两种骨架采样、五种可区分的姿态和本地文件保护。已有同版本素材时改用 `-SampleRoot PATH` 指向该模型的 export 目录。
+- 源码仓库测试 `tools/test-spine-import.ps1 -FetchSample` 会检验输入摘要、工程代码、两种骨架采样、五种可区分的姿态和本地文件保护。已有同版本素材时改用 `-SampleRoot PATH` 指向该模型的 export 目录。
 
 ## 旧版 Spine 4.3 游戏模块
 

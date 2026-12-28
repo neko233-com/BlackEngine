@@ -24,86 +24,91 @@ foreach ($target in 'windows-x64','macos-arm64','linux-x64') {
     $ext=if ($target -like 'windows-*') {'.exe'} else {''}
     if ($plan.target -cne $target -or $plan.launcher -cne "bootstrap/$target/bin/Editor$ext" -or
         $plan.files -cnotcontains $plan.launcher -or $plan.files -cnotcontains "bootstrap/$target/bin/DesktopRuntimeProbe$ext" -or
-        $plan.files -cnotcontains "bootstrap/$target/bin/Pet$ext" -or $plan.files -cnotcontains "bootstrap/$target/blackengine-wang-$target$ext" -or
-        $plan.files -cnotcontains 'Projects/Demo3D/assets/main.scene' -or $plan.files -cnotcontains 'tools/bootstrap.ps1' -or
-        @($plan.files | Where-Object {$_ -cnotin $extensionTemplates}) -match '(^|/)(tests?|build|dist|examples)/|\.test\.wang|\.(pmx|pmd|fbx)$' -or $plan.install) {
-        throw "Bad Core plan for $target"
+        $plan.files -match '\.(ps1|psd1|psm1)$|(^|/)(pwsh|powershell)(\.exe)?$' -or
+        $plan.files -cnotcontains 'templates/demos.lock.json' -or $plan.files -cnotcontains 'tools/downloads.lock.json' -or
+        $plan.profile -cne 'Full' -or $plan.files -match '(^|/)(tests?|build|dist)/|\.test\.wang|\.(pmx|pmd|fbx)$' -or $plan.install) {
+        throw "Bad Full plan for $target"
     }
-    if ($plan.withModel -or $plan.withDownloader -or 'tools/asset-guid.ps1' -cnotin $plan.files -or 'tools/asset-guid-map.ps1' -cnotin $plan.files) { throw "Core tool mismatch for $target" }
     $full=& $tool -Target $target -Profile Full | ConvertFrom-Json
-    foreach($file in 'tools/live2d-package.ps1','tools/live2d-asset.ps1','src/tools/Live2DInspect.wang',
-        'src/tools/Live2DBake.wang','tools/live2d/mobile.ps1','tools/live2d/Live2DView.java',
+    foreach($file in 'platforms/runtime.lock.json','tools/native/export/PlayerEmbed.cpp','tools/android/android-toolchain.json','editor/tools/play/Strokes.wang.in') {
+        if ($file -cnotin $plan.files) {throw "Missing authoring file: $file"}
+    }
+    if ("be$ext" -cnotin $plan.files -or 'tools/downloads.lock.json' -cnotin $plan.files -or 'tools/native/inputs.txt' -cnotin $plan.files) {
+        throw "Native CLI missing from $target"
+    }
+    if ($plan.files -match '^bootstrap/[^/]+/blackengine-wang-|^fonts/|^sdk/(ios|android|mobile)/|blackengine-(android|ios)-wang-.+\.zip$|/pwsh(\.exe)?$' -or @($plan.files -match '\.ttf$').Count -ne 2) {
+        throw 'Unexpected compiler, duplicate fonts or mobile runtime in Full'
+    }
+    foreach($file in 'src/tools/Live2DInspect.wang',
+        'src/tools/Live2DBake.wang','tools/live2d/Live2DView.java',
         'tools/live2d/AndroidBridge.inc','tools/live2d/Live2DView.swift','tools/live2d/AppleBridge.inc',
         'tools/live2d/Live2DDraw.c','tools/live2d/Live2DDraw.h',
         'packages/BlackEngine-Live2D/wang.toml','packages/BlackEngine-Live2D/src/Live2D.wang',
-        'packages/BlackEngine-Live2D/src/Document.wang','web/live2d.mjs','tools/live2d-native.ps1','tools/live2d-runtime.ps1',
+        'packages/BlackEngine-Live2D/src/Document.wang','web/live2d.mjs',
         'editor/src/Live2DHost.wang','src/graphics/Live2DGL.wang','packages/BlackEngine-Live2D/src/Native.wang'){
-        if($file -cnotin $full.files -or $file -cin $plan.files){throw "Unexpected Live2D package selection $file for $target"}
+        if($file -cnotin $full.files){throw "Unexpected Live2D package selection $file for $target"}
     }
-    foreach ($file in 'tools/art-batch.ps1','tools/asset-library.ps1','packages/asset-library/src/ArtImport.wang',
+    foreach ($file in 'packages/asset-library/src/ArtImport.wang',
         'packages/asset-library/src/UnrealPackage.wang','packages/asset-library/src/Gzip.wang','packages/wang-obj/src/lib.wang'){
         if($file -cnotin $full.files){throw "Missing art importer $file for $target"}
     }
-    if (!$full.withModel -or !$full.withDownloader -or 'tools/model-preview.ps1' -cnotin $full.files -or 'tools/plugin.ps1' -cnotin $full.files) { throw "Incomplete Full tools for $target" }
+    if (!$full.withModel -or !$full.withDownloader -or !$full.apps.model -or !$full.apps.fetch) {throw "Incomplete Full tools for $target"}
     $slim=& $tool -Target $target -Profile Full -WithModel:$false -WithDownloader:$false | ConvertFrom-Json
-    foreach ($variant in $plan,$full,$slim) {
+    foreach ($variant in $full,$slim) {
         Assert-WangNotice $variant
-        if($target -ceq 'macos-arm64'){
-            foreach($name in 'tools/player.ps1','tools/live2d/Scene.metal','tools/live2d/SceneVk.inc','tools/live2d/FrameBlend.inc','tools/ios/build-sim.ps1',
-                    'tools/android/shaders/live2d.vert','tools/platform-runtime.ps1','tools/live2d/scene.ps1'){
-                if(($name -cin $variant.files) -ne ($variant.profile -ceq 'Full')){throw "Incorrect Mac mobile input $name"}
-            }
-            if($variant.profile -ceq 'Full' -and @($variant.files -cmatch '^sdk/mobile/.+\.zip$').Count -ne 2){throw 'Mac mobile SDKs missing'}
+        if ($variant.files -match '(^|/)(config-worker|remote-server|remote-build|remote-build-artifact)(\.ps1|\.exe)?$|/RemoteBuildServer\.wang$') {
+            throw "Unexpected Worker host in $target"
         }
-        foreach ($module in 'build-config','build-helpers','build-nodes','cdn-upload','cdn-local','cdn-rclone','cdn-ssh','cdn-aliyun-cache') {
-            if ("editor/tools/$module.ps1" -cnotin $variant.inputs) {throw "Missing Editor build module $module"}
+        if ($variant.files -match '\.(ps1|psd1|psm1)$') {throw "Unexpected shell files for $target"}
+        if ('src/core/BuildVariant.wang' -cnotin $variant.files -or 'editor/examples/build-variants.json' -cnotin $variant.files){
+            throw "Missing build variants in $target"
         }
-        if('editor/tools/resolve-compiler.ps1' -cnotin $variant.inputs -or 'editor/wang-release.json' -cnotin $variant.inputs){
+        if ($variant.files -match '^(Projects/|examples/|templates/(previews|sources)/|assets/(sprites|models/))|/(Pet|Reef|Dungeon)(\.exe)?$|\.apk$') {throw 'Bundled game in desktop distribution'}
+        foreach($module in 'tools/native/Desktop.wang','tools/native/export/WebEntry.wang.in','tools/native/export/Bridge.h','tools/native/export/PlayerConfig.java.in'){
+            if($module -cnotin $variant.inputs){throw "Missing native build input: $module"}
+        }
+        if('editor/tools/play/Worker.wang' -cnotin $variant.inputs -or 'editor/wang-release.json' -cnotin $variant.inputs){
             throw "Missing Editor or SDK release metadata in $target $($variant.profile)"
         }
         $windowsFull=$target -ceq 'windows-x64' -and $variant.profile -ceq 'Full'
         foreach ($sdkFile in 'sdk/windows-x64/wang_embed.lib','sdk/windows-x64/windows-embed.json',
-                 'tools/windows/embed-sdk.ps1','platforms/windows/module.json','platforms/windows/SKILL.md',
+                 'platforms/windows/module.json','platforms/windows/SKILL.md',
                  'tools/android/PlayerCodeFeed.java','tools/android/PlayerPresentation.java','tools/android/PresentationFeed.java',
                  'tools/ios/PresentationFeed.swift','tools/ios/WangPresentation.swift','tools/ios/PresentationRuntime.wang',
-                 'tools/ios/build-presentation.ps1','tools/ios/presentation-post.ps1','tools/build-presentation.ps1',
-                 'web/build-presentation.ps1','web/embed-sdk.ps1','web/presentation.mjs','web/presentation-render.mjs','web/presentation-wasm.mjs',
+                 'web/presentation.mjs','web/presentation-render.mjs','web/presentation-wasm.mjs',
                  'sdk/web/web-embed.json','sdk/web/wang_embed.wasm','sdk/web/wang_wasm.wasm') {
-            $macMobile=$target -ceq 'macos-arm64' -and $variant.profile -ceq 'Full'
-            $expected=$windowsFull -or ($macMobile -and $sdkFile -cmatch '^tools/(android/|ios/|build-presentation\.ps1$)')
+            $expected=if ($sdkFile -match '^(tools/windows|platforms/windows)/') {$windowsFull}
+                elseif ($sdkFile.StartsWith('sdk/')) {$false} else {$true}
             if (($sdkFile -cin $variant.files) -ne $expected) {throw "Wrong target or profile for $sdkFile"}
             if($sdkFile.StartsWith('sdk/') -and $sdkFile -cin $variant.inputs){throw "SDK output in source inputs: $sdkFile"}
         }
     }
-    foreach ($variant in $plan,$full,$slim) {
+    foreach ($variant in $full,$slim) {
         if ($variant.apps.'gltf-inspect' -cne 'src/tools/GltfInspect.wang' -or
             @($variant.files -ceq "bootstrap/$target/bin/GltfInspect$ext").Count -ne 1 -or
-            @($variant.files -ceq 'tools/gltf-asset.ps1').Count -ne 1 -or
+            @($variant.files -ceq 'src/tools/GltfInspect.wang').Count -ne 1 -or
             'templates/PROJECT-DESKTOP-AGENTS.md' -cnotin $variant.files) {
             throw "Missing offline project inspection in $target $($variant.profile)"
         }
     }
     $agent="bootstrap/$target/bin/AgentCli$ext"
-    if ('agent' -cin $plan.apps.PSObject.Properties.Name -or $agent -cin $plan.files) {throw "Unexpected Core agent for $target"}
     foreach ($variant in $full,$slim) {
         foreach ($toolName in 'ModulePack','PackageInspect') {
             $file="bootstrap/$target/bin/$toolName$ext"
-            if (@($variant.files -ceq $file).Count -ne 1 -or $file -cin $plan.files) {
+            if (@($variant.files -ceq $file).Count -ne 1) {
                 throw "Missing Full-only native application $file"
             }
         }
-        foreach ($script in 'build-wanglib','package-graph','stage-game','stage-framework','stage-damage-prefab') {
-            if (@($variant.files -ceq "tools/$script.ps1").Count -ne 1) {throw "Missing Full module tool $script"}
+        foreach ($module in 'src/tools/ModuleInventory.wang','src/tools/ModulePolicy.wang','src/tools/ModulePack.wang') {
+            if (@($variant.files -ceq $module).Count -ne 1){throw "Missing module source $module"}
         }
         if ('agent' -cnotin $variant.apps.PSObject.Properties.Name -or $variant.apps.agent -cne 'src/AgentCli.wang' -or
             @($variant.files -ceq $agent).Count -ne 1 -or 'src/AgentCli.wang' -cin $variant.files) {
             throw "Full needs the prebuilt agent for $target"
         }
     }
-    if ($slim.withModel -or $slim.withDownloader -or 'tools/plugin.ps1' -cin $slim.files -or 'tools/model-preview.ps1' -cin $slim.files) { throw "Cannot omit optional tools for $target" }
-    foreach ($file in @($plan.files)+@("bootstrap/$target/bin/Reef$ext","bootstrap/$target/bin/Dungeon$ext")) {
-        if ($file -cnotin $full.files) {throw "Missing Full file $file"}
-    }
+    if ($slim.withModel -or $slim.withDownloader -or $slim.files -match "/(WangFetch|Model|MmdInspect)(\.exe)?$"){ throw "Cannot omit optional tools for $target" }
+    if (($plan.files -join '|') -cne ($full.files -join '|')) {throw 'Default profile is not Full'}
 }
 Assert-Rejected { & $tool -Target 'windows-x64/../bad' } 'Unsupported desktop target'
 Assert-Rejected { & $tool -Target 'macos-x64' } 'Unsupported desktop target'
@@ -124,6 +129,8 @@ $report=[ordered]@{ok=$true;plans=10;staged=$false;installed=$false}
 if ($Stage) {
     . "$root/scripts/guard.ps1"
     $lease=New-BeRunCache
+    $previousRuntime=$env:BLACKENGINE_RUNTIME_ROOT
+    $env:BLACKENGINE_RUNTIME_ROOT="$($lease.FullName)/private-cache"
     try {
         $out="$($lease.FullName)/new engine"
         $stageResult=& $tool -Action Stage -Out $out -WangExe $WangExe | ConvertFrom-Json
@@ -149,19 +156,32 @@ if ($Stage) {
             [IO.File]::WriteAllBytes($notice,$bytes)
             [IO.File]::WriteAllText($inventory,$original)
         }
+        $be=Join-Path $out (Get-BeExecutableName be)
+        $cold=& $be demo list | ConvertFrom-Json
+        if ($cold.available -contains $true) {throw 'Expected an empty demo cache'}
+        $null=& $be demo require demo2d
+        if(!$LASTEXITCODE){throw "Expected empty demo cache refusal"}
+        . "$PSScriptRoot/tests/DemoFixture.ps1"
         foreach ($demo in 'demo2d','demo3d') {
+            Copy-BeDemoFixture $root $out $demo
             $project="$($lease.FullName)/$demo"
-            $null=& "$out/tools/templates.ps1" -Action Create -Project $project -Id $demo -ScenePreset gameplay
+            $null=& $be template init $demo $project
             if ([IO.Directory]::Exists("$project/tests") -or ![IO.File]::Exists("$project/src/gameplay.wang")) {throw 'Bad installed template'}
-            $null=& "$out/tools/templates.ps1" -Action Info -Project $project
+            $null=& $be editor inspect $project game
+            $cache=& $be demo require $demo | ConvertFrom-Json
+            $reuse=& $be demo fetch $demo http https://invalid.invalid/mirror | ConvertFrom-Json
+            if (!$reuse.cacheHit -or $reuse.root -cne $cache.root) {throw 'Expected offline demo reuse'}
+            [IO.File]::AppendAllText("$($cache.root)/templates/sources/$demo/src/main.wang",' ')
+            $bad=& $be demo require $demo |ConvertFrom-Json
+            if(!$LASTEXITCODE -or $bad.error -notlike "Invalid cached demo file*"){throw "Modified demo must fail verification"}
         }
         [IO.File]::WriteAllText("$out/leak.test.wang",'test')
         Assert-Rejected { & $tool -Action Verify -Out $out } 'Unexpected desktop'
         [IO.File]::Delete("$out/leak.test.wang")
-        [IO.File]::AppendAllText("$out/Projects/Demo3D/game.settings.json",' ')
+        [IO.File]::AppendAllText("$out/templates/demos.lock.json",' ')
         Assert-Rejected { & $tool -Action Verify -Out $out } 'Desktop file mismatch'
         $report.staged=$true
         $report.verified=$verified
-    } finally { Close-BeRunCache $lease }
+    } finally { $env:BLACKENGINE_RUNTIME_ROOT=$previousRuntime; Close-BeRunCache $lease }
 }
 $report | ConvertTo-Json -Depth 5 -Compress

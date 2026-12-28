@@ -1,3 +1,4 @@
+import {Logger} from "./logger.mjs";
 // BE4 is an explicit alternative to independent polling on the player event loop.
 import {authenticate, download, importKey, sha256} from "./updates.mjs";
 
@@ -337,7 +338,7 @@ export async function createBundleUpdater({url,spki,assetGroup="",applicationId,
     if (activeIndex && index === activeIndex) return;
     if (index) {
       try { floor = await root(index); }
-      catch (err) { console.warn("Damaged BE4 index:", err.message); }
+      catch (err) { Logger.warn("Damaged BE4 index:", err.message); }
     }
     const saved = await read(db, "state", "active");
     if (!saved) return;
@@ -361,7 +362,7 @@ export async function createBundleUpdater({url,spki,assetGroup="",applicationId,
   async function restoreLocal() {
     const boot=firstRead;
     try { await restore(); }
-    catch (err) { console.warn("BE4 restore failed:", err.message); }
+    catch (err) { Logger.warn("BE4 restore failed:", err.message); }
     finally { if (boot && !active) noCache?.(); }
   }
   // The small signed descriptor belongs to this session only. A prepared
@@ -386,7 +387,7 @@ export async function createBundleUpdater({url,spki,assetGroup="",applicationId,
     const parsed = await catalog(raw, next.hash);
     const {rollout, dependencies} = parsed;
     if (next.version !== floor.version && await getBucket(db) >= rollout) {
-      console.info("BE4 rollout deferred:", next.version);
+      Logger.info("BE4 rollout deferred:", next.version);
       return "deferred";
     }
     signal.throwIfAborted();
@@ -450,7 +451,7 @@ export async function createBundleUpdater({url,spki,assetGroup="",applicationId,
     } catch (err) {
       if (firstRead) noCache?.();
       if (signal.aborted && status.phase !== "committing") return progress("cancelled");
-      console.warn("Keeping BE4 generation " + active + ":", err.message);
+      Logger.warn("Keeping BE4 generation " + active + ":", err.message);
       return progress("error", {error:err.message});
     } finally { busy = false; }
   };

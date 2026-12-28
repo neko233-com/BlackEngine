@@ -21,7 +21,92 @@ Add-Content -LiteralPath $Unit -Encoding utf8NoBOM -Value @'
 #pragma comment(lib,"dxgi.lib")
 #pragma comment(lib,"d3d12.lib")
 
+#ifdef BE_PLAYER_HUD
+#include <sstream>
+// The view owns no scene resources. Keep adjacent same-color spans together
+// and replay them after post, before probe readback and presentation.
+struct BeHud {
+    struct Run { unsigned color; std::vector<D3D12_RECT> rects; };
+    std::vector<Run> runs;
+    std::string previous;
+    int width=0,height=0,spans=0;
+    void rect(int x,int y,int w,int h,unsigned color) {
+        if (spans>=131072) return;
+        int left=std::max(0,x),top=std::max(0,y);
+        int right=std::min(width,x+w),bottom=std::min(height,y+h);
+        if (left>=right || top>=bottom) return;
+        if(runs.empty() || runs.back().color!=color) runs.push_back({color,{}});
+        runs.back().rects.push_back({left,top,right,bottom}); ++spans;
+    }
+    void text(int x,int y,int w,unsigned color,const std::string& label) {
+        if(w<1 || w>8192 || label.empty() || label.size()>512) return;
+        wchar_t value[512]{};
+        const int n=MultiByteToWideChar(CP_UTF8,MB_ERR_INVALID_CHARS,label.data(),int(label.size()),value,512);
+        if(!n) return;
+        HDC dc=CreateCompatibleDC(nullptr);
+        if(!dc) return;
+        BITMAPINFO info{};
+        info.bmiHeader.biSize=sizeof(BITMAPINFOHEADER);
+        info.bmiHeader.biWidth=w; info.bmiHeader.biHeight=-24;
+        info.bmiHeader.biPlanes=1; info.bmiHeader.biBitCount=32;
+        void* pixels=nullptr;
+        HBITMAP bitmap=CreateDIBSection(dc,&info,DIB_RGB_COLORS,&pixels,nullptr,0);
+        HFONT font=CreateFontW(-16,0,0,0,FW_NORMAL,FALSE,FALSE,FALSE,DEFAULT_CHARSET,
+                              OUT_DEFAULT_PRECIS,CLIP_DEFAULT_PRECIS,ANTIALIASED_QUALITY,DEFAULT_PITCH,L"Segoe UI");
+        if(bitmap && pixels && font){
+            auto old=SelectObject(dc,bitmap);auto prior=SelectObject(dc,font);
+            PatBlt(dc,0,0,w,24,BLACKNESS);
+            SetBkMode(dc,TRANSPARENT);SetTextColor(dc,RGB(255,255,255));TextOutW(dc,0,2,value,n);GdiFlush();
+            auto data=static_cast<const BYTE*>(pixels);
+            for(int j=0;j<24;++j){
+                int start=-1;
+                for(int i=0;i<=w;++i){
+                    if(i<w && data[(j*w+i)*4]>80){if(start<0) start=i;}
+                    else if(start>=0){rect(x+start,y+j,i-start,1,color);start=-1;}
+                }
+            }
+            SelectObject(dc,prior);SelectObject(dc,old);
+        }
+        if(font) DeleteObject(font);
+        if(bitmap) DeleteObject(bitmap);
+        DeleteDC(dc);
+    }
+    void update(const std::string& data,int w,int h,std::vector<RECT>& hits){
+        if(data==previous && w==width && h==height) return;
+        previous=data;width=w;height=h;spans=0;runs.clear();hits.clear();
+        std::istringstream rows(data);std::string row;
+        while(std::getline(rows,row) && spans<131072){
+            std::istringstream cells(row);char kind;int x,y,a,b;unsigned color;
+            if(!(cells>>kind>>x>>y>>a>>b>>color) || color>0xffffff ||
+               x< -10000000 || x>10000000 || y< -10000000 || y>10000000 ||
+               a< -10000000 || a>10000000 || b< -10000000 || b>16777215) continue;
+            if(kind=='Q') rect(x,y,a,b,color);
+            if(kind=='H') hits.push_back({x,y,x+a,y+b});
+            if(kind=='T'){std::string label;cells.get();std::getline(cells,label);text(x,y,a,color,label);}
+            if(kind=='L'){
+                int steps=std::max(std::abs(x-a),std::abs(y-b));
+                if(steps>65536) continue;
+                for(int i=0;i<=steps && spans<131072;++i){
+                    double t=steps?double(i)/steps:0;
+                    rect(x+int(std::round(t*(a-x))),y+int(std::round(t*(b-y))),2,2,color);
+                }
+            }
+        }
+    }
+    void record(ID3D12GraphicsCommandList* list,D3D12_CPU_DESCRIPTOR_HANDLE target) const {
+        for(const auto& run:runs){
+            const auto c=run.color;
+            const float rgba[]={float(c>>16)/255.f,float((c>>8)&255)/255.f,float(c&255)/255.f,1.f};
+            list->ClearRenderTargetView(target,rgba,UINT(run.rects.size()),run.rects.data());
+        }
+    }
+};
+#endif
+
 struct BeD3D12 {
+#ifdef BE_PLAYER_HUD
+    const BeHud* hud=nullptr;
+#endif
     BeOwner rhi{beFrameOwners()==3};
     struct DeviceLost : std::runtime_error { using std::runtime_error::runtime_error; };
 private:
@@ -904,6 +989,9 @@ public:
             list->EndQuery(timestamps,D3D12_QUERY_TYPE_TIMESTAMP,1);
             list->ResolveQueryData(timestamps,D3D12_QUERY_TYPE_TIMESTAMP,0,2,slot.timer.result.Get(),0);
         }
+#endif
+#ifdef BE_PLAYER_HUD
+        if(hud) hud->record(list,slot.rtv);
 #endif
         if (bgraBottomUpOrNull) copyFrame(list,target);
         else transition(list,target,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_PRESENT);

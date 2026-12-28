@@ -4,18 +4,18 @@
 param([Parameter(Mandatory)][string]$Destination)
 $ErrorActionPreference='Stop'
 $modules=@{
-    'core'='Bmath Deflate Image Png PngDecode PngPalette RasterDecode Gif WebP Scene Texture TextureAstc TextureAstcWeights TextureAstcColor TextureBc TextureBc7 TextureBc7Tables TextureEtc2'
+    'core'='Debug GameObject Component Bmath Deflate Image Png PngDecode PngPalette RasterDecode Gif WebP Scene Texture TextureAstc TextureAstcWeights TextureAstcColor TextureBc TextureBc7 TextureBc7Tables TextureEtc2'
     'render'='Pipeline Raster Shade Shadow Billboard SpriteMips MmdSpace MmdStatic MmdSkin MmdMotion MmdTextures AutoGi Post PostVolume PostVolumeReload PostComponents Cinematic CinematicRenderer CinematicTimeline CinematicScene CinematicPreview CinematicAssetJson CinematicBinding'
     'animation'='Timeline'
-    'game'='CinematicDirector CinematicPlayback'
-    'editor'='DiagramDesign FbxPreview ProjectStudio AudioStudio AtlasStudio TerrainStudio VfxStudio VfxNaming VfxTextures PixelStudio'
+    'game'='SkillIndicator CinematicDirector CinematicPlayback'
+    'editor'='TextureCreator DiagramDesign FbxPreview ProjectStudio AudioStudio AtlasStudio TerrainStudio VfxStudio VfxNaming VfxTextures PixelStudio'
     'scene'='DataAssetYaml'
     'tools'='BuildProfiles ModulePolicy Asmdef ModuleStrip TargetBuildConfig'
     'particles'='Pool Sim'
     'graphics'='CanvasGl WglContext DesktopGL DesktopRuntime'
     'platform'='DisplayTiming'
     'runtime'='PresentationClock'
-    'ui'='CanvasAsset CanvasEmitter CanvasStage CanvasSystem Canvas WorldCanvas Event Batch Text TextField'
+    'ui'='DateTimePicker SceneUi CanvasAsset CanvasEmitter CanvasStage CanvasSystem Canvas WorldCanvas Event Batch Text TextField'
 }
 $base=Get-Item -LiteralPath $Destination
 if(!$base.PSIsContainer -or $base.LinkType -or (Test-Path -LiteralPath "$Destination/src") -or

@@ -32,6 +32,16 @@ try{
     [IO.File]::WriteAllText("$install/distribution.json",($catalog|ConvertTo-Json -Compress))
     $selected=Read-BeInstalledWebSdk $install $compiler $commit
     if($selected.gameplaySha256 -ceq $selected.embedSha256 -or $selected.source -cne $commit){throw 'Wrong Web SDK binding'}
+    [void][IO.Directory]::CreateDirectory("$install/editor")
+    $release=@{schema='be.editor-wang-release/1';assets=@{'windows-x64'=@{compilerSha256=$receipt.compilerSha256}}}
+    $release|ConvertTo-Json -Depth 4|Set-Content "$install/editor/wang-release.json"
+    $catalog.files.Remove('bootstrap/windows-x64/blackengine-wang-windows-x64.exe')
+    $catalog.files['editor/wang-release.json']=Get-BeRuntimeHash "$install/editor/wang-release.json"
+    [IO.File]::WriteAllText("$install/distribution.json",($catalog|ConvertTo-Json -Compress))
+    [IO.File]::Move($compiler,"$install/downloaded.exe")
+    $compiler="$install/downloaded.exe"
+    $null=Read-BeInstalledWebSdk $install -InventoryOnly -ExpectedCommit $commit
+    $null=Read-BeInstalledWebSdk $install $compiler $commit
     Assert-WebSdkRejected {Read-BeInstalledWebSdk $install $compiler ('c'*40)} 'Web SDK source'
     [IO.File]::WriteAllText("$sdk/web-embed.json",$text.Replace('"scratch":1','"scratch":2'))
     Assert-WebSdkRejected {Read-BeInstalledWebSdk $install $compiler $commit} 'Unsupported Web presentation ABI'

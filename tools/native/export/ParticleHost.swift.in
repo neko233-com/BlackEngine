@@ -1,0 +1,120 @@
+// Particle state belongs to the game's VM owner. Metal receives only an
+// already projected float stream after the fixed tick update completes.
+private let bakedFX: [Int32] = [1,@PARAMS@]
+private let fxModule = "src/BePlayerVfx.wang"
+private extension WangGameState {
+    func effect(_ op: String, _ values: [WangValue]) -> WangValue? {
+        call(fxModule, "project_vfx_" + op, values)
+    }
+}
+private func integerFX(_ value: Int32) -> WangValue {
+    var v = WangValue()
+    v.kind = Int32(WANG_KIND_INT.rawValue)
+    v.i = Int64(value)
+    return v
+}
+private final class ParticleState {
+    let owner: WangLogicThread
+    let settings: [Int32]
+    var handle = WangValue()
+    var last: Float = 0
+    init?(_ owner: WangLogicThread, _ settings: [Int32]) {
+        self.owner = owner
+        self.settings = settings
+        if settings[0] == 0 { return }
+        guard settings.count == 10, settings[0] == 1, (0...1).contains(settings[1]),
+              settings[2] > 0, (1...4096).contains(settings[3]), (1...3600).contains(settings[4]),
+              (1...3600).contains(settings[5]), (0...0xffffff).contains(settings[9]) else { return nil }
+        let args = settings.dropFirst().map(integerFX)
+        let ok = owner.sync { state in
+            guard let engine = state.engine, state.effect("create", args) != nil else { return 0 }
+            self.handle.kind = Int32(WANG_KIND_HANDLE.rawValue)
+            self.handle.u = wang_embed_result_handle(engine)
+            return self.handle.u == 0 ? 0 : 1
+        }
+        if ok != 1 { return nil }
+    }
+    deinit {
+        let token = handle.u
+        if token != 0 {
+            _ = owner.sync { state in
+                if let e = state.engine { _ = wang_embed_value_release(e, token) }
+                return 1
+            }
+        }
+    }
+}
+private func stateFX(_ p: UnsafeMutableRawPointer) -> ParticleState {
+    Unmanaged<ParticleState>.fromOpaque(p).takeUnretainedValue()
+}
+func BEParticlesMode() -> Int32 { 1 + bakedFX[1] }
+func BEParticlesCreate(_ game: UnsafeMutableRawPointer?) -> UnsafeMutableRawPointer? {
+    guard let owner = WangGames.shared.lookup(game), let state = ParticleState(owner, bakedFX) else { return nil }
+    return Unmanaged.passRetained(state).toOpaque()
+}
+func BEParticlesDestroy(_ p: UnsafeMutableRawPointer) { Unmanaged<ParticleState>.fromOpaque(p).release() }
+func BEParticlesSpace(_ p: UnsafeMutableRawPointer) -> Int32 {
+    let s = stateFX(p).settings
+    return s[0] == 0 ? 0 : 1 + s[1]
+}
+func BEParticlesCandidate(_ p: UnsafeMutableRawPointer, _ ten: UnsafePointer<Int32>?) -> UnsafeMutableRawPointer? {
+    let current = stateFX(p)
+    let settings = ten.map { Array(UnsafeBufferPointer(start: $0, count: 10)) } ?? bakedFX
+    if settings == current.settings { return p }
+    guard let next = ParticleState(current.owner, settings) else { return nil }
+    next.last = current.last
+    return Unmanaged.passRetained(next).toOpaque()
+}
+func BEParticlesAdvance(_ p: UnsafeMutableRawPointer, _ ticks: Int32, _ keys: Int32, _ speed: Int32, _ frame: Float) -> Int32 {
+    let s = stateFX(p)
+    if BEParticlesSpace(p) == 0 { return 1 }
+    var n = ticks, rate = speed
+    if beSpritePipeline == 1 {
+        n = Int32(max(0, min(32, frame - s.last)))
+        s.last = frame
+        rate = 1
+    }
+    let args = [s.handle, integerFX(n), integerFX(rate)]
+    return s.owner.sync { state in
+        guard let value = state.effect("advance",args), value.i >= 0 else { return 0 }
+        return 1
+    }
+}
+func BEParticlesDraw(_ p: UnsafeMutableRawPointer, _ vp: UnsafePointer<Float>?, _ width: Int32, _ height: Int32,
+                     _ yaw: Float, _ output: UnsafeMutablePointer<Float>) -> Int32 {
+    guard let m = vp, width > 0, height > 0 else { return -1 }
+    let s = stateFX(p), canvas = BEParticlesSpace(p) == 2
+    let w = Float(width), h = Float(height), aspect = h/w
+    let c = cos(yaw), sn = sin(yaw)
+    let fy = sqrt(m[1]*m[1]+m[5]*m[5]+m[9]*m[9])
+    return s.owner.sync(-1) { state in
+        guard let e = state.engine, state.effect("draw",[s.handle]) != nil else { return -1 }
+        let handle = wang_embed_result_handle(e)
+        guard handle != 0 else { return -1 }
+        defer { _ = wang_embed_value_release(e,handle) }
+        var length = 0
+        guard wang_embed_value_len(e,handle,&length) == 0, length % 7 == 0, length <= 4096*7 else { return -1 }
+        var a = [Float](repeating: 0,count: 7)
+        var count = 0
+        for i in stride(from: 0,to: length,by: 7) {
+            for n in 0..<7 {
+                var v = WangValue()
+                guard wang_embed_value_get_index(e,handle,i+n,&v) == 0, v.f.isFinite else { return -1 }
+                a[n] = Float(v.f)
+            }
+            let row = output.advanced(by: count*8)
+            if canvas {
+                row[0] = 2*a[1]/w; row[1] = -2*a[2]/h; row[2] = 0; row[3] = 1
+                row[4] = max(1,a[4])/w; row[5] = max(1,a[4])/h
+            } else {
+                let x = c*a[1]+sn*a[3], z = c*a[3]-sn*a[1]
+                for k in 0..<4 { row[k] = m[k]*x + m[k+4]*a[2] + m[k+8]*z + m[k+12] }
+                if row[3] <= 0 || abs(row[2]) > row[3] { continue }
+                row[0] *= aspect
+                row[5] = max(row[3]/h, a[4]*0.5*fy); row[4] = row[5]*aspect
+            }
+            row[6] = a[5]; row[7] = a[6]; count += 1
+        }
+        return Int32(count)
+    }
+}

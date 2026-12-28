@@ -1,0 +1,198 @@
+// Standalone Wang desktop build: choose a fixed engine entry, copy declared
+// assets, compile in a clean tree and publish only after a successful build.
+import os;
+import "Host.wang" as host;
+import "DownloadStore.wang" as store;
+import "DownloadManager.wang" as manager;
+import "InstalledStartup.wang" as startup;
+import "Source.wang" as source;
+import "NativeExport.wang" as export;
+import "DesktopEffects.wang" as effects;
+import "ExportProject.wang" as cfg;
+@Version("1")
+pub fn Absolute(value:string)->string{
+    var path=store.Path(value);
+    if(!path.StartsWith("/") && !(path.Len()>2 && path.Substr(1,2)==":/")){path=store.Path(os.cwd())+"/"+path;}
+    var result="";
+    for part in path.Split("/"){
+        if(part=="" || part=="."){continue;}
+        if(part==".."){if(result.Len()<3){return "";}result=store.Parent(result);}
+        else if(host.IsWindows() && result==""){result=part;}
+        else{result+="/"+part;}
+    }
+    return result;
+}
+fn Write(path:string,text:string)->bool{return store.Ok(Sys.FsWriteTextAtomic(path,text));}
+fn Copy(from:string,to:string)->bool{
+    return store.Safe(from) && store.File(from) && store.Ok(Sys.FsMkdirAll(store.Parent(to))) && store.Ok(Sys.FsCopy(from,to));
+}
+pub fn Create(engine:string,out:string)->string{
+    if(!store.Safe(out) || !host.PlainDirectory(store.Parent(out)) || host.Exists(out) || out.StartsWith(engine+"/")){return "Choose a new directory outside the engine";}
+    let id=host.NewRoom();
+    if(id.Len()!=32){return "Cannot generate project ID";}
+    let dir=store.Parent(out)+"/.be-project-"+id;
+    if(!store.Ok(Sys.FsMkdir(dir))){return "Cannot stage project";}
+    let data=startup.BlankFiles(id,store.Read(engine+"/templates/PROJECT-DESKTOP-AGENTS.md"));
+    let files=startup.Files();
+    var success=true;
+    for i in 0..files.Len(){
+        if(!Write(dir+"/"+files.Get(i as int32),data.Get(i as int32))){success=false;break;}
+    }
+    if(success && !host.Exists(out) && store.Ok(Sys.FsRename(dir,out))){return "";}
+    Sys.FsRemoveAll(dir);return "Cannot publish new project";
+}
+pub fn CopyCode(root:string,to:string)->bool{
+    let r=Sys.FsWalk(root+"/src");
+    if(!store.Ok(r)){return false;}
+    let items=Json.Get(r,"value");
+    for i in 0..Json.Len(items){
+        let name=store.Path(Json.AsString(Json.Get(items,"["+ToString(i)+"]")));
+        if(name.EndsWith(".wang") && !name.EndsWith(".test.wang") && !name.StartsWith("tests/")){
+            if(!Copy(root+"/src/"+name,to+"/"+name)){return false;}
+        }
+    }
+    return true;
+}
+fn Escape(s:string)->string{return s.Replace("&","&amp;").Replace("<","&lt;").Replace(">","&gt;");}
+fn Stage(engine:string,root:string,dir:string,mode:string,token:string)->string{
+    let meta=host.Manifest(root);
+    let settings=store.Read(root+"/game.settings.json");
+    let scene=store.Read(root+"/assets/main.scene");
+    if(!source.Valid(meta) || !source.GameOk(settings) || !source.SceneOk(scene) || host.ScenePath(root,meta)!="assets/main.scene"){return "Invalid project, game settings or scene";}
+    let kind=source.Str(meta,"template");
+    let play=source.Str(meta,"gameplay");let worker=mode=="worker";
+    let gizmos=worker && token.Len()==25 && (token.EndsWith("E") || token.EndsWith("G"));
+    if(worker && token.Len()!=24 && token.Len()!=25){return "Invalid Play worker token";}
+    if(play!="" && play!="src/gameplay.wang" && play!="src/GamePlay.wang"){return "Unexpected gameplay entry";}
+    if(!gizmos && play!="" && !store.Read(root+"/"+play).Contains("FrameApiVersion(")){return "The native build requires Frame API 2";}
+    let d=store.Spec(engine,"wang");
+    if(!manager.Installed(d)){
+        let install=Json.Parse(manager.Apply(engine,"install","wang",store.WangMirror(),false));
+        if(!Json.AsBool(Json.Get(install,"ready"))){return store.Str(install,"error");}
+    }
+    let bin=d.dir+"/"+d.entry;
+    let app=dir+"/app";let src=app+"/src";
+    if(!store.Ok(Sys.FsMkdirAll(src))){return "Cannot stage player";}
+    let project=src+"/project";
+    if(gizmos && token.EndsWith("E")){
+        if(!Copy(root+"/Editor/Gizmos.wang",project+"/gameplay.wang")){return "Missing Editor/Gizmos.wang";}
+    }else if(play!=""){
+        if(!CopyCode(root,project)){return "Cannot copy project sources";}
+    }else if(!Copy(engine+"/tools/native/Static.wang",project+"/gameplay.wang")){return "Missing static scene adapter";}
+    if(export.Supported(mode)){return export.Stage(engine,root,dir,mode,bin);}
+    let projectData=cfg.Open(engine,root,dir,"desktop",bin);
+    if(projectData.error!=""){return projectData.error;}
+    let bundle=engine+"/bootstrap/"+d.target;
+    let lock=Json.Parse(store.Read(bundle+"/runtime.json"));
+    let gui=bundle+"/"+store.Str(lock,"gui.file");
+    if(store.Digest(gui)!=store.Str(lock,"gui.sha256")){return "Damaged GUI archive";}
+    let unpack=store.Unpack(gui,dir+"/gui",true);if(unpack!=""){return unpack;}
+    let toml="[package]\nname = \"BlackEngine\"\nversion = \"1.0.0\"\nentry = \"src/main.wang\"\n[dependencies]\ngui = \{ path = \"../gui\" \}\n";
+    if(!Write(app+"/wang.toml",toml)){return "Cannot write isolated build manifest";}
+    var game="project/gameplay.wang";if(play=="src/GamePlay.wang"){game="project/GamePlay.wang";}
+    if(worker){
+        if(!Copy(engine+"/editor/tools/play/Worker.wang",src+"/main.wang") ||
+            !Copy(engine+"/editor/src/PlayWire.wang",src+"/PlayWire.wang")){return "Missing Play worker";}
+        var adapter="import \""+game+"\" as gameplay;\nimport \"PlayWire.wang\" as wire;\n@Version(\"1\")\n"+
+            "pub fn project_create()->gameplay.Session\{return gameplay.start("+source.Raw(settings,"speed")+");}\n"+
+            "pub fn play_sample(s:gameplay.Session,ticks:int64,keys:int64,p:wire.Port,out:wire.Stream)\{\n"+
+            "gameplay.frame(s,ticks,keys);for i in 0..68\{p.Write(i as int32,s.poses.Get(i as int32));}out.Put(0);out.Put(0);}\n";
+        if(gizmos){
+            let tools=engine+"/editor/tools/play/";
+            var leaf="gameplay.wang";if(token.EndsWith("G") && play=="src/GamePlay.wang"){leaf="GamePlay.wang";}
+            let hooks=store.Read(project+"/"+leaf).Replace("core/Gizmos.wang","core/Debug.wang");
+            var always="";var selected="";
+            if(hooks.Contains("pub fn OnDrawGizmos(")){always="hooks.OnDrawGizmos(g);";}
+            if(hooks.Contains("pub fn OnDrawGizmosSelected(")){selected="hooks.OnDrawGizmosSelected(g);";}
+            if(always=="" && selected==""){return "Missing Gizmos callbacks";}
+            let debug="import \"../../PlayWire.wang\" as wire;\n"+store.Read(engine+"/src/core/Debug.wang")+
+                "\n"+store.Read(tools+"GizmoContext.wang.in");
+            if(!Write(project+"/"+leaf,hooks) || !Write(project+"/core/Debug.wang",debug)){return "Cannot stage Gizmos";}
+            adapter=store.Read(tools+"Gizmos.wang.in").Replace("@ENTRY@",leaf).Replace("@ALWAYS@",always)
+                .Replace("@SELECTED@",selected).Replace("@STROKES@",store.Read(tools+"Strokes.wang.in"));
+        }
+        if(!Write(src+"/PlayerGeometry.wang",adapter)){return "Cannot stage Play adapter";}
+    }else{
+        for file in store.Read(engine+"/tools/native/inputs.txt").Split("\n"){
+            let name=file.Trim();
+            if(name=="" || name.StartsWith("tools/native/")){continue;}
+            if(!Copy(engine+"/"+name,dir+"/"+name.Replace("editor/src/","runtime/src/"))){return "Missing player source "+name;}
+        }
+        var view="SceneView";if(kind=="demo2d"){view="SpriteView";}
+        var main=store.Read(engine+"/tools/native/Desktop.wang").Replace("project/gameplay.wang",game);
+        var mask:int64=14;var enabled=false;
+        if(store.File(root+"/logger.settings.json")){
+            let log=store.Read(root+"/logger.settings.json");
+            if(!source.Valid(log)){return "Invalid logger settings";}
+            if(source.Raw(log,"debug")=="true"){mask+=1;}
+            if(source.Raw(log,"info")=="false"){mask-=2;}
+            if(source.Raw(log,"warn")=="false"){mask-=4;}
+            if(source.Raw(log,"error")=="false"){mask-=8;}
+            enabled=source.Raw(log,"DebugConsole")=="true";
+        }
+        main=main.Replace("BE_MASK",ToString(mask)).Replace("BE_CONSOLE",ToString(enabled));
+        if(play!="" && store.Read(root+"/"+play).Contains("pub fn PlayerLogs(")){
+            main=main.Replace("// BE_ATTACH","game.PlayerLogs(console.mask);");
+            main=main.Replace("// BE_DRAIN","let logs=game.PlayerLogs(console.mask);if(logs!=\"\")\{Io.Println(logs.Trim());console.Append(logs);}");
+        }
+        main=effects.Source(projectData,main);
+        if(projectData.error!=""){return projectData.error;}
+        if(!Write(src+"/main.wang",main) ||
+           !Write(src+"/View.wang",store.Read(engine+"/tools/native/"+view+".wang").Replace("project/gameplay.wang",game))){return "Cannot stage player source";}
+    }
+    if(mode=="check"){return store.Run(bin,["check","src/main.wang","--strip-editor"],app);}
+    let compile=store.Run(bin,["build-bin","src/main.wang","--backend","native","--no-plugins","--strip-editor","-o",dir+"/out"],app);
+    if(compile!=""){return compile;}
+    let program=dir+"/out/BlackEngine"+store.Exe();
+    if(worker){
+        if(gizmos){return store.Run(program,[token.Substr(0,24),"scene"],dir);}
+        return store.Run(program,[token.Substr(0,24)],dir);
+    }
+    let output=dir+"/publish";
+    var data=output;var player=output+"/BlackEngine.exe";
+    let mac=os.platform()=="macos";
+    let path=output+"/BlackEngine.app";let contents=path+"/Contents";
+    if(mac){data=contents+"/Resources";player=contents+"/MacOS/BlackEngine";}
+    if(!Copy(program,player) || !Copy(root+"/game.settings.json",data+"/game.settings.json") ||
+        !Copy(root+"/assets/main.scene",data+"/assets/main.scene")){return "Cannot stage the game executable and scene";}
+    if(kind=="demo2d" && !Copy(root+"/assets/sprites.png",data+"/assets/sprites.png")){return "Missing sprite atlas";}
+    effects.Assets(projectData,data);if(projectData.error!=""){return projectData.error;}
+    for row in source.Rows(scene){
+        let mesh=source.Str(row,"mesh");
+        if(mesh.EndsWith(".glb")){
+            if(!source.GlbPath(mesh)){return "Invalid mesh path";}
+            let target=data+"/assets/"+mesh;
+            if(!store.File(target) && !Copy(root+"/assets/"+mesh,target)){return "Missing scene model "+mesh;}
+        }
+    }
+    if(mac){
+        let permission=store.Run("/bin/chmod",["755",player],output);
+        if(permission!=""){return permission;}
+        let identity=store.Read(root+"/player.settings.json");
+        if(!source.Valid(identity)){return "Missing player identity";}
+        let identifier=source.Str(identity,"applicationId");
+        let version=source.Str(identity,"version");let number=source.Raw(identity,"build");
+        if(identifier=="" || version=="" || number==""){return "Invalid player identity";}
+        let plist="<plist version=\"1.0\"><dict><key>CFBundleExecutable</key><string>BlackEngine</string>"+
+            "<key>CFBundleIdentifier</key><string>"+Escape(identifier)+"</string><key>CFBundlePackageType</key><string>APPL</string>"+
+            "<key>CFBundleDisplayName</key><string>"+Escape(source.Str(settings,"title"))+"</string>"+
+            "<key>CFBundleVersion</key><string>"+Escape(number)+"</string><key>CFBundleShortVersionString</key><string>"+Escape(version)+"</string></dict></plist>";
+        if(!Write(contents+"/Info.plist",plist)){return "Cannot write Info.plist";}
+        let sign=store.Run("/usr/bin/codesign",["--force","--sign","-","--timestamp=none",path],output);
+        if(sign!=""){return sign;}
+        let verify=store.Run("/usr/bin/codesign",["--verify","--strict",path],output);if(verify!=""){return verify;}
+        return store.Run("/usr/bin/ditto",["-c","-k","--keepParent",path,output+"/BlackEngine-macos-arm64.zip"],output);
+    }
+    return "";
+}
+pub fn Execute(engine:string,root:string,out:string,mode:string,token:string)->string{
+    if(!store.Safe(root) || !host.PlainDirectory(root) || !store.Safe(root+"/src") || !store.Safe(root+"/assets") ||
+        !store.Safe(root+"/blackengine.project.json") || !store.File(root+"/blackengine.project.json")){return "Expected a local BlackEngine project";}
+    let parent=store.Parent(out);
+    if(!store.Safe(out) || host.Exists(out) || !store.Ok(Sys.FsMkdirAll(parent))){return "Choose a new output folder";}
+    let room=host.NewRoom();let dir=parent+"/.native-"+room;
+    if(room.Len()!=32 || !store.Ok(Sys.FsMkdir(dir))){return "Cannot create isolated build directory";}
+    var error=Stage(engine,root,dir,mode,token);
+    if(error=="" && (mode=="build" || export.Supported(mode)) && (host.Exists(out) || !store.Ok(Sys.FsRename(dir+"/publish",out)))){error="Cannot publish game";}
+    Sys.FsRemoveAll(dir);return error;
+}

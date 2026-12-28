@@ -1,3 +1,4 @@
+import {Logger} from "./logger.mjs";
 // BAK1: tightly packed 48 kHz stereo PCM16. Shared by build gate, worker and startup.
 export const AUDIO_LIMIT = 6291456;
 export function decodeBank(bytes) {
@@ -48,7 +49,7 @@ function makeBuffers(clips) {
 export function audioPlayer(canvas, embedded) {
   let context, baseline, current;
   const voices = new Set();
-  const report = err => console.warn("BlackEngine audio unavailable:", err.message);
+  const report = err => Logger.warn("BlackEngine audio unavailable:", err.message);
   try { baseline = current = makeBuffers(decodeBank(embedded)); }
   catch (err) { report(err); }
   canvas.dataset.audioVersion = "0";

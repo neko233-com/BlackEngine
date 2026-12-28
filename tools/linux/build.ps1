@@ -117,16 +117,21 @@ try {
     $keys=& "$root/tools/keyboard-map.ps1" -Map $KeyboardMap
     $config=[ordered]@{format='be.linux-player/1';title=$title;width=$Width;height=$Height;game=$Game.IsPresent;keyboard=$keys;
         followDisplay=$FollowDisplay.IsPresent}
+    $logger=& "$root/tools/read-logger-settings.ps1" -Project $Project
+    if ($logger.DebugConsole) { $config.consoleMask=$logger.mask }
     if($protected){$config.signedCode=$signedCode}
     if($presentation){
         $config.presentation=$presentation
         [IO.File]::WriteAllBytes("$temp/presentation-spki.der",$presentationKey)
+    }
+    $hud=$Game -and !$Sprites -and (Get-Content -LiteralPath "$ModuleDirectory/modules.json" -Raw | ConvertFrom-Json).compiled -ccontains 'src/runtime/PlayerHud.wang'
+    if ($presentation -or $logger.DebugConsole -or $hud) {
         [IO.File]::Copy("$root/assets/fonts/NotoSansSC-Regular.ttf","$temp/presentation-font.ttf")
         [IO.File]::Copy("$root/assets/fonts/OFL-NotoSansSC.txt","$temp/OFL-NotoSansSC.txt")
     }
     if($post){[IO.File]::WriteAllText("$temp/post.json",($post | ConvertTo-Json -Compress))}
     [IO.File]::WriteAllText("$temp/player.json",($config | ConvertTo-Json -Compress))
-    & "$PSScriptRoot/compile-shaders.ps1" -OutDir $temp -Presentation:([bool]($presentation -or ($post -and $post.enabled))) | ForEach-Object { Write-Verbose $_ }
+    & "$PSScriptRoot/compile-shaders.ps1" -OutDir $temp -Presentation:([bool]($presentation -or $logger.DebugConsole -or ($post -and $post.enabled))) | ForEach-Object { Write-Verbose $_ }
     $result=Invoke-BeBuildBin -Wang $wang -Entry "$PSScriptRoot/Player.wang" -OutDir $temp -RequireOwnership -ExtraArgs @(
         '--backend','native','--no-plugins','--target','x86_64-unknown-linux-gnu','--strip-editor') -TimeoutSeconds 600
     [IO.File]::Move($result.Exe,"$temp/BlackEnginePlayer")

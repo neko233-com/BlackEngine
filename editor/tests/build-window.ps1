@@ -11,6 +11,8 @@ $gui=Get-BeGuiRoot
 $work=[IO.Directory]::CreateDirectory("$engine/build/window-$([guid]::NewGuid())").FullName
 $project="$work/CDN Studio"
 $old=$env:LOCALAPPDATA
+$oldSigning=$env:BLACKENGINE_FEED_PEM
+$oldWorkers=$env:BLACKENGINE_WORKERS_DIR
 try {
     $env:LOCALAPPDATA=[IO.Directory]::CreateDirectory("$work/profile").FullName
     if ($PmProject) {
@@ -26,6 +28,11 @@ try {
     } else {
         $null=& "$engine/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $project
         [void][IO.Directory]::CreateDirectory("$project/Editor")
+        $env:BLACKENGINE_WORKERS_DIR="$work/workers"
+        $env:BLACKENGINE_FEED_PEM="$work/qa.pem"
+        $signer=[Security.Cryptography.ECDsa]::Create([Security.Cryptography.ECCurve+NamedCurves]::nistP256)
+        try {[IO.File]::WriteAllText($env:BLACKENGINE_FEED_PEM,$signer.ExportPkcs8PrivateKeyPem())}finally{$signer.Dispose()}
+        Copy-Item "$engine/editor/examples/build-variants.json" "$project/Editor/"
         Copy-Item -Recurse "$engine/editor/examples/BuildConfigs" "$project/Editor/"
         Copy-Item "$engine/editor/examples/cdn/cdn.json" "$project/Editor/"
         $remote=[IO.Directory]::CreateDirectory("$project/.local-cdn-server/bundles").FullName
@@ -42,7 +49,7 @@ try {
     Copy-Item -LiteralPath "$gui/fonts/private/NotoSansSC-Regular.ttf" -Destination $fonts.FullName
     $listener=[Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback,0)
     $listener.Start();$port=$listener.LocalEndpoint.Port;$listener.Stop()
-    $keys=@('cdn-upload','cdn-local','build-config','build-nodes')
+    $keys=@('cdn-upload','cdn-local','build-config','build-nodes','build-first','search-all','build-hot','build-workers','build-source','build-variant')
     if ($PmProject) {$port='pm';$keys=@('pm-board','pm-pin','pm-task')}
     Push-Location $project
     try {Invoke-BeProcess $build.Exe.FullName @($project,$engine,"$port") 120 -SlotWaitSeconds 30 -EditorShell}
@@ -58,5 +65,7 @@ try {
     }
 } finally {
     $env:LOCALAPPDATA=$old
+    $env:BLACKENGINE_FEED_PEM=$oldSigning
+    $env:BLACKENGINE_WORKERS_DIR=$oldWorkers
     [IO.Directory]::Delete($work,$true)
 }

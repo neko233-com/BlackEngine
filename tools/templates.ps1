@@ -8,6 +8,7 @@ param(
     [string]$Project,
     [string]$ApplicationId,
     [switch]$ReportPlayer,
+    [switch]$CachedDemo,
     [ValidateSet('behavior','models','gameplay')][string]$ScenePreset='behavior',
     [ValidateSet('d3d12')][string]$GraphicsBackend='d3d12',
     [ValidateSet('default','disabled','low','medium','high')][string]$StripLevel='default'
@@ -39,6 +40,7 @@ if ($Action -eq 'Profiles') {
 # Only the installed copy has this flag set by the desktop staging script.
 # Never infer it from a missing file, a project option or the environment.
 $desktopTemplates = $false
+$useCache=$desktopTemplates -or $CachedDemo
 $catalog = Get-Content -LiteralPath "$engine/templates/catalog.json" -Raw | ConvertFrom-Json -DateKind String
 if ($catalog.format -cne 'blackengine.templates/1' -or ($catalog.templates.id -join ',') -cne 'demo2d,demo3d') {
     throw 'Unsupported catalog'
@@ -65,11 +67,11 @@ function Read-TemplateBytes([string]$File,[string]$Digest) {
     }
     return ,$bytes
 }
-function Copy-TemplateSource([string]$Key,[string]$Destination) {
-    $base = "$engine/templates/sources"
+function Copy-TemplateSource([string]$Key,[string]$Destination,[string]$DemoRoot) {
+    $base = "$DemoRoot/templates/sources"
     $source = "$base/$Key"
-    $dirs=@("$engine/templates",$base,$source,"$source/docs","$source/src")
-    if (!$desktopTemplates) { $dirs+="$source/tests" }
+    $dirs=@("$DemoRoot/templates",$base,$source,"$source/docs","$source/src")
+    if (!$useCache) { $dirs+="$source/tests" }
     foreach ($dir in $dirs) {
         if (![IO.Directory]::Exists($dir) -or [IO.File]::GetAttributes($dir) -band [IO.FileAttributes]::ReparsePoint) {
             throw "Expected a local template directory: $dir"
@@ -81,7 +83,7 @@ function Copy-TemplateSource([string]$Key,[string]$Destination) {
             throw "Unexpected template entry: $line"
         }
         $relative = $Matches[2]
-        if ($desktopTemplates -and $relative.StartsWith('tests/',[StringComparison]::Ordinal)) { continue }
+        if ($useCache -and $relative.StartsWith('tests/',[StringComparison]::Ordinal)) { continue }
         $bytes = Read-TemplateBytes "$source/$relative" $Matches[1]
         if ($Destination) {
             $target = "$Destination/$relative"
@@ -94,16 +96,22 @@ function Copy-TemplateSource([string]$Key,[string]$Destination) {
 function Get-Template($row) {
     if ($row.id -cnotin 'demo2d','demo3d' -or $row.source -cne "templates/sources/$($row.id)" -or
         $row.revision -cne $pins[$row.id].revision) { throw 'Invalid template record' }
-    $source = [IO.Path]::GetFullPath($row.source,$engine)
-    $preview = "$engine/templates/previews/$($row.id).png"
+    $demoRoot=$engine
+    if ($useCache) {
+        $demoRoot=(& "$engine/tools/demo-source.ps1" -Name $row.id -Action Status).root
+    }
+    $source = [IO.Path]::GetFullPath($row.source,$demoRoot)
+    $preview = "$demoRoot/templates/previews/$($row.id).png"
     $ready = [IO.File]::Exists($preview)
     if ($Action -eq 'List' -and $ready) {
-        try { Copy-TemplateSource $row.id } catch { Write-Verbose $_.Exception.Message; $ready = $false }
+        try { Copy-TemplateSource $row.id -DemoRoot $demoRoot } catch { Write-Verbose $_.Exception.Message; $ready = $false }
     }
     [ordered]@{id=$row.id;name=$row.name;description=$row.description;revision=$row.revision
         source=$source;preview=[IO.Path]::GetFullPath($preview);available=[bool]$ready}
 }
 function New-TemplateProject($Template,[string]$Path) {
+    $demoRoot=$engine
+    if ($useCache) { $demoRoot=(& "$engine/tools/demo-source.ps1" -Name $Template.id -Action Require).root }
     if (!$Template.available) { throw "Missing preview for template $($Template.id)" }
     $name = [IO.Path]::GetFileName($Path)
     $parent = [IO.Path]::GetDirectoryName($Path)
@@ -125,37 +133,50 @@ function New-TemplateProject($Template,[string]$Path) {
     $staging = Join-Path $parent ('.be-create-'+[guid]::NewGuid().ToString('N'))
     $tmp = New-Item -Path $staging -ItemType Directory
     try {
-        Copy-TemplateSource $Template.id $staging
+        Copy-TemplateSource $Template.id $staging $demoRoot
         if (![IO.File]::Exists("$staging/src/main.wang")) { throw 'Missing template entry' }
         & "$engine/templates/prepare.ps1" -Stage $staging -Id $Template.id
+        # Keep the upstream replay snapshots pinned, adapt only this new project.
+        [IO.File]::Copy("$engine/src/core/Logger.wang","$staging/src/Logger.wang")
+        $replay=[IO.File]::ReadAllText("$staging/src/main.wang")
+        [IO.File]::WriteAllText("$staging/src/main.wang",'import "Logger.wang" as Logger;'+[char]10+$replay.Replace('Io.Println(','Logger.Info('))
+        (& "$engine/tools/read-logger-settings.ps1").settings | ConvertTo-Json |
+            Set-Content -LiteralPath "$staging/logger.settings.json" -Encoding utf8NoBOM
         $assets = [IO.Directory]::CreateDirectory("$staging/assets").FullName
         foreach ($file in 'player.audio.json','player.texture.json','warm.layers.json','stone.texture.json') {
-            [IO.File]::Copy("$engine/assets/$file","$assets/$file")
+            [IO.File]::Copy("$demoRoot/assets/$file","$assets/$file")
         }
         $sprites = $ScenePreset -eq 'gameplay' -and $Template.id -eq 'demo2d'
         if ($ScenePreset -eq 'gameplay') {
             $play = if ($sprites) { 'sprites' } else { 'gameplay' }
-            [IO.File]::Copy("$engine/templates/$play.wang.in","$staging/src/gameplay.wang")
-            if (!$desktopTemplates) { [IO.File]::Copy("$engine/templates/$play.test.wang.in","$staging/tests/gameplay.test.wang") }
+            $adapter=[IO.File]::ReadAllText("$demoRoot/templates/$play.wang.in")
+            # The pinned remote adapters predate the engine Logger bridge.
+            if (!$adapter.Contains('pub fn PlayerLogs(')) {
+                $adapter='import "Logger.wang" as Logger;'+[char]10+$adapter
+                $adapter=$adapter.Replace('pub fn start(speed: int64) -> Session {',"pub fn start(speed: int64) -> Session {`n    Logger.Debug(`"gameplay.start speed={speed}`");")
+                $adapter+=[char]10+'pub fn PlayerLogs(mask: int64) -> string { return Logger.TakeLogs(mask); }'+[char]10
+            }
+            [IO.File]::WriteAllText("$staging/src/gameplay.wang",$adapter)
+            if (!$useCache) { [IO.File]::Copy("$engine/templates/$play.test.wang.in","$staging/tests/gameplay.test.wang") }
         }
         if (!$sprites -and $ScenePreset -in 'models','gameplay') {
             [void][IO.Directory]::CreateDirectory("$assets/models")
             foreach ($modelFile in 'orbit.glb','lunar.glb') {
-                [IO.File]::Copy("$engine/assets/models/$modelFile","$assets/models/$modelFile")
+                [IO.File]::Copy("$demoRoot/assets/models/$modelFile","$assets/models/$modelFile")
             }
         }
         if ($sprites) {
             & "$engine/templates/prepare-hit.ps1" -Stage $staging
-            foreach ($file in 'sprites.png','sprites-night.png') { [IO.File]::Copy("$engine/assets/$file","$assets/$file") }
-            [IO.File]::Copy("$engine/assets/player.scene.json","$assets/main.scene")
-            [IO.File]::Copy("$engine/templates/sprites.graph.json","$assets/game.graph.json")
+            foreach ($file in 'sprites.png','sprites-night.png') { [IO.File]::Copy("$demoRoot/assets/$file","$assets/$file") }
+            [IO.File]::Copy("$demoRoot/assets/player.scene.json","$assets/main.scene")
+            [IO.File]::Copy("$demoRoot/templates/sprites.graph.json","$assets/game.graph.json")
         } else {
-            [IO.File]::Copy("$engine/assets/$ScenePreset.scene.json","$assets/main.scene")
-            [IO.File]::Copy("$engine/assets/$ScenePreset-night.scene.json","$assets/night.scene.json")
-            $graph = [IO.File]::ReadAllText("$engine/assets/$ScenePreset.graph.json")
+            [IO.File]::Copy("$demoRoot/assets/$ScenePreset.scene.json","$assets/main.scene")
+            [IO.File]::Copy("$demoRoot/assets/$ScenePreset-night.scene.json","$assets/night.scene.json")
+            $graph = [IO.File]::ReadAllText("$demoRoot/assets/$ScenePreset.graph.json")
             [IO.File]::WriteAllText("$assets/game.graph.json",$graph.Replace("$ScenePreset.scene.json",'main.scene').Replace("$ScenePreset-night.scene.json",'night.scene.json'))
         }
-        $preview = if ($ScenePreset -eq 'gameplay') { "$engine/templates/previews/$play.png" } else { $Template.preview }
+        $preview = if ($ScenePreset -eq 'gameplay') { "$demoRoot/templates/previews/$play.png" } else { $Template.preview }
         [IO.File]::Copy($preview,"$assets/preview.png")
         [IO.File]::Copy("$engine/templates/devices.json","$assets/devices.json")
         [IO.File]::Copy("$engine/assets/branding/app.svg","$assets/icon.svg")
@@ -165,7 +186,7 @@ function New-TemplateProject($Template,[string]$Path) {
         $projectInfo = [ordered]@{format='blackengine.project/1';name=$name;template=$Template.id;revision=$Template.revision
             entry='src/main.wang';scene='assets/main.scene';graph='assets/game.graph.json';preview='assets/preview.png'}
         if ($ScenePreset -eq 'gameplay') { $projectInfo.gameplay = 'src/gameplay.wang' }
-        Install-BeRenderPreset $profile $staging ($ScenePreset -eq 'gameplay')
+        Install-BeRenderPreset $profile $staging ($ScenePreset -eq 'gameplay') $demoRoot
         $projectInfo.render = $profile
         $projectInfo | ConvertTo-Json -Depth 5 | Set-Content -LiteralPath "$staging/blackengine.project.json" -Encoding utf8NoBOM
         [ordered]@{format='be.game/1';title=$name;palette=0;speed=1;width=1920;height=1080} | ConvertTo-Json |

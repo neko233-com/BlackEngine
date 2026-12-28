@@ -2,7 +2,6 @@ package com.blackengine.player;
 
 import android.content.Context;
 import android.content.res.AssetManager;
-import android.util.Log;
 import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -92,7 +91,7 @@ final class PlayerPresentation {
         worker.scheduleWithFixedDelay(() -> {
             if(!ready)return;
             try { feed.refresh((part,limit) -> PlayerUpdate.downloadBounded(url,part,limit,false)); }
-            catch (Exception failure) { Log.w(TAG,"Presentation feed unavailable: "+failure.getClass().getSimpleName()); }
+            catch (Exception failure) { GameLogger.w(TAG,"Presentation feed unavailable: "+failure.getClass().getSimpleName()); }
         },0,5,TimeUnit.SECONDS);
     }
 
@@ -113,7 +112,7 @@ final class PlayerPresentation {
             if(cached!=null)install(cached,true);
             ready=true;
         } catch (Exception failure) {
-            Log.w(TAG,"Presentation receipt rejected; retained packaged profile: "+failure.getClass().getSimpleName());
+            GameLogger.w(TAG,"Presentation receipt rejected; retained packaged profile: "+failure.getClass().getSimpleName());
         }
     }
 
@@ -124,7 +123,7 @@ final class PlayerPresentation {
                 try { if(next.version!=rejected)install(next,false); }
                 catch (Exception failure) {
                     if(failure instanceof IllegalArgumentException)rejected=next.version;
-                    Log.w(TAG,"Presentation candidate rejected; keeping v"+revision+": "+failure.getClass().getSimpleName());
+                    GameLogger.w(TAG,"Presentation candidate rejected; keeping v"+revision+": "+failure.getClass().getSimpleName());
                 } finally { feed.finish(next); }
             }
             if(revision>0 && frame(vm,active,ticks,signals,score,language,candidateFrame) && validFrame(candidateFrame)){
@@ -174,7 +173,7 @@ final class PlayerPresentation {
             System.arraycopy(candidateFrame,0,sampled,0,sampled.length);
             sampledValid=true;
             updateCaption();
-            Log.i(TAG,"BEPRES1 active v"+revision);
+            GameLogger.i(TAG,"BEPRES1 active v"+revision);
         } finally { if(candidate!=0)release(vm,candidate); }
     }
 

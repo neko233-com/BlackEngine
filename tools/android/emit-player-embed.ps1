@@ -18,7 +18,7 @@ $source=@'
 #include "WangEmbed.h"
 #endif
 
-struct BeGame { WangEngine* engine=nullptr; uint64_t session=0; bool sprites=false; int32_t frameApi=0; int64_t speed=1; };
+struct BeGame { WangEngine* engine=nullptr; uint64_t session=0; bool sprites=false; int32_t frameApi=0; int64_t speed=1; bool hasLogger=true; uint64_t hud=0; bool hasHud=true; };
 #if BE_PARTICLES
 struct BeParticleItem { float values[8]; float depth; unsigned order; };
 struct BeParticleStream { BeParticleItem items[4096]; };
@@ -250,6 +250,37 @@ Java_com_blackengine_player_PlayerGame_setSpeed(JNIEnv*,jclass,jlong raw,jint sp
        result.i<1 || result.i>4) return JNI_FALSE;
     game->speed=result.i;
     return JNI_TRUE;
+}
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_blackengine_player_PlayerGame_viewCommands(JNIEnv* env,jclass,jlong raw,jlong packet,jlong date) {
+    auto* game=reinterpret_cast<BeGame*>(raw);
+    if(!game || !game->hasHud || game->sprites) return nullptr;
+    WangValue out{};
+    if(!game->hud) {
+        WangValue now=IntValue(date);
+        if(Call(game->engine,nullptr,"project_hud_open",&now,1,&out)!=WANG_OK ||
+           !(game->hud=wang_embed_result_handle(game->engine))) {game->hasHud=false;return nullptr;}
+    }
+    WangValue args[3]={HandleValue(game->session),HandleValue(game->hud),IntValue(packet)};
+    if(Call(game->engine,nullptr,"project_hud",args,3,&out)!=WANG_OK || out.kind!=WANG_KIND_STR ||
+       !out.s || !out.s_len || out.s_len>524288) return nullptr;
+    auto bytes=env->NewByteArray(static_cast<jsize>(out.s_len));
+    if(bytes) env->SetByteArrayRegion(bytes,0,static_cast<jsize>(out.s_len),reinterpret_cast<const jbyte*>(out.s));
+    return bytes;
+}
+extern "C" JNIEXPORT jbyteArray JNICALL
+Java_com_blackengine_player_PlayerGame_logs(JNIEnv* env,jclass,jlong raw,jint mask) {
+    auto* game=reinterpret_cast<BeGame*>(raw);
+    if(!game || !game->hasLogger) return nullptr;
+    WangValue arg=IntValue(mask),out{};
+    if(Call(game->engine,nullptr,"project_logs",&arg,1,&out)!=WANG_OK || out.kind!=WANG_KIND_STR) {
+        game->hasLogger=false;
+        return nullptr;
+    }
+    if(!out.s || !out.s_len || out.s_len>65536) return nullptr;
+    jbyteArray bytes=env->NewByteArray(static_cast<jsize>(out.s_len));
+    if(bytes) env->SetByteArrayRegion(bytes,0,static_cast<jsize>(out.s_len),reinterpret_cast<const jbyte*>(out.s));
+    return bytes;
 }
 extern "C" JNIEXPORT void JNICALL
 Java_com_blackengine_player_PlayerGame_sample(JNIEnv* env,jclass,jlong raw,jint ticks,jint buttons,jfloatArray output) {

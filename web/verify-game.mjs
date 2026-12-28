@@ -51,8 +51,8 @@ async function authorChange(project,evidence) {
   assert.notEqual(changed,source);
   await writeFile(file,changed);
   const out=join(temp,"night");
-  execFileSync("pwsh",["-NoProfile","-File","tools/player.ps1","web","-Project",alt,
-    "-AssetGroup","night","-Width","1206","-Height","2622","-OutDir",out],{windowsHide:true,stdio:"inherit"});
+  execFileSync(process.env.WANG_EXE || (process.platform==="win32"?"../wang/target/release/wang.exe":"../wang/target/release/wang"),
+    ["run","tools/be.wang","--","web-fixture","night",alt,out],{windowsHide:true,stdio:"inherit"});
   return {out,modified:await probe(out,-1.4),night:await readFile(join(out,"base.bemesh"))};
 }
 

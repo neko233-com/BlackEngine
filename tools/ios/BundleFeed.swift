@@ -343,7 +343,7 @@ extension Feed {
             do {
                 try await store.activate(saved, config, renderer, session: nil)
                 active = saved.header.version
-            } catch { print("BlackEngine: cached BE4 needs repair: \(error)") }
+            } catch { GameLogger.write(.warn, "BlackEngine: cached BE4 needs repair: \(error)") }
         }
         try Task.checkCancellation()
         await renderer.finishLocalRestore()
@@ -375,7 +375,7 @@ extension Feed {
                     }
                 }
             } catch {
-                if !Task.isCancelled { print("BlackEngine: keeping BE4 v\(active): \(error)") }
+                if !Task.isCancelled { GameLogger.write(.warn, "BlackEngine: keeping BE4 v\(active): \(error)") }
             }
             try? await Task.sleep(nanoseconds: 15_000_000_000)
         }

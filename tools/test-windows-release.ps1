@@ -7,9 +7,9 @@ $root=Split-Path $PSScriptRoot
 . "$root/scripts/windows-release.ps1"
 $workflow=Get-Content -LiteralPath "$root/.github/workflows/windows-desktop.yml" -Raw
 if(!$workflow.Contains('BlackEngine/editor/wang-release.json') -or
-    !$workflow.Contains('$record.commit -cne (git -C wang rev-parse HEAD)') -or
+    !$workflow.Contains('git -C wang rev-parse HEAD') -or !$workflow.Contains('jq -r .commit') -or
     !$workflow.Contains('--editor-entry') -or
-    !$workflow.Contains('$pin.compilerSha256') -or !$workflow.Contains('$pin.archiveSha256')){
+    !$workflow.Contains('.compilerSha256') -or !$workflow.Contains('.archiveSha256') -or $workflow.Contains('shell: pwsh')){
     throw 'Windows packaging must verify one published source, SDK and Editor compiler'
 }
 function Assert-BePlanRejected([scriptblock]$Action,[string]$Message) {
@@ -32,13 +32,15 @@ function Assert-BeFullSelection($Release,[bool]$Model,[bool]$Downloader) {
         throw 'Windows Full component selection mismatch'
     }
     $bin='bootstrap/windows-x64/bin'
-    foreach ($path in "$bin/Model.exe","$bin/MmdInspect.exe",'tools/model-preview.ps1') {
+    foreach ($path in "$bin/Model.exe","$bin/MmdInspect.exe") {
         if (($path -cin $Release.required) -ne $Model) {throw "Wrong Model selection: $path"}
     }
-    foreach ($path in "$bin/WangFetch.exe",'tools/plugin.ps1') {
+    foreach ($path in "$bin/WangFetch.exe") {
         if (($path -cin $Release.required) -ne $Downloader) {throw "Wrong downloader selection: $path"}
     }
-    foreach ($path in "$bin/Reef.exe","$bin/Dungeon.exe",'tools/asset-guid.ps1','tools/asset-guid-map.ps1') {
+    if ($Release.required -match '^(Projects/|templates/(sources|previews)/)|/(Pet|Reef|Dungeon)\.exe') {throw 'Unexpected bundled demo'}
+    if ($Release.required -match '\.(ps1|psm1|psd1)$') {throw "Unexpected Windows shell dependency"}
+    foreach ($path in 'be.exe','tools/downloads.lock.json') {
         if ($path -cnotin $Release.required) {throw "Full profile lost $path"}
     }
 }
@@ -63,24 +65,22 @@ if ($msi.format -cne 'msi' -or $msi.portable -or $msi.install -or !$msi.msi -or
     throw 'Installer must select the same engine, editor and tool inputs'
 }
 if ($zip.launcher -cne 'bootstrap/windows-x64/bin/Editor.exe' -or $zip.launcher -cne $msi.launcher) {throw 'Expected a prebuilt native launcher'}
-foreach ($file in $zip.launcher,'bootstrap/windows-x64/bin/DesktopRuntimeProbe.exe','bootstrap/windows-x64/bin/Reef.exe',
-    'bootstrap/windows-x64/bin/Pet.exe','bootstrap/windows-x64/bin/Dungeon.exe','bootstrap/windows-x64/blackengine-wang-windows-x64.exe',
-    'distribution.json','Projects/Demo3D/blackengine.project.json','BlackEngine-Editor.exe','studio.ps1','scripts/guard.ps1','scripts/editor.ps1',
-    'pm/blackengine-PM.exe','pm/pm.html','tools/asset-library.ps1','packages/asset-library/src/Library.wang',
+foreach ($file in $zip.launcher,'bootstrap/windows-x64/bin/DesktopRuntimeProbe.exe',
+    'distribution.json','templates/demos.lock.json','BlackEngine-Editor.exe',
+    'pm/blackengine-PM.exe','pm/pm.html','packages/asset-library/src/Library.wang',
     'packages/ui-presets/wang.assets.json','packages/ui-presets/assets/art/items.png',
-    'packages/ui-presets/assets/audio/select.wav','packages/shader2d/wang.toml','tools/windows/preview.ps1',
-    'tools/player.ps1','tools/stage-game.ps1','src/tools/ModulePack.wang','src/WindowsPlayer.wang',
-    'editor/wang-release.json','tools/windows/build-embed.ps1','tools/windows/emit-embed.ps1','tools/windows/embed-sdk.ps1',
-    'sdk/windows-x64/wang_embed.lib','sdk/windows-x64/windows-embed.json','tools/ios/WangEmbed.h',
+    'packages/ui-presets/assets/audio/select.wav','packages/shader2d/wang.toml',
+    'src/tools/ModulePack.wang','src/WindowsPlayer.wang',
+    'editor/wang-release.json',
+    'tools/ios/WangEmbed.h',
     'platforms/windows/module.json','platforms/windows/SKILL.md',
-    'tools/android/build-embed.ps1','tools/android/ensure-toolchain.ps1','tools/android/emit-player-embed.ps1',
     'tools/android/android-toolchain.json','platforms/android/module.json','platforms/android/SKILL.md',
-    'tools/apple/build-embed.ps1','tools/ios/embed-lock.ps1') {
+    'tools/native/export/Bridge.h') {
     if ($file -cnotin $zip.required) { throw "Missing required input $file" }
     if ($file -match '^sdk/' -and $file -cin $zip.inputs) {throw "SDK must be a generated file: $file"}
     if ($file -match '^(scripts|tools|packages|platforms)/' -and $file -cnotin $zip.inputs) { throw "Outside tracked inputs: $file" }
 }
-foreach ($path in 'dist','build','pm/build.ps1','.','tools/android/WebPlayerActivity.java','tools/android/pack-webview.ps1') {
+foreach ($path in 'sdk/windows-x64/wang_embed.lib','sdk/windows-x64/windows-embed.json','dist','build','bootstrap/windows-x64/blackengine-wang-windows-x64.exe','fonts/NotoSansSC-Regular.ttf','pm/build.ps1','.','tools/android/WebPlayerActivity.java','tools/android/pack-webview.ps1') {
     if ($path -in $zip.inputs) { throw "Unexpected source root: $path" }
 }
 $files=@($zip.required)

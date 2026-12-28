@@ -1,59 +1,49 @@
 # BlackEngine 桌面工具链首启
 
-[预编译编辑器](desktop-distribution.md)可以直接打开。需要创作工具链时，从安装根目录使用 PowerShell 7.7+，并保留制包方提供的 `bootstrap/<target>/runtime.json`。
+[预编译编辑器](desktop-distribution.md)可以直接打开。安装版根目录的原生 `be` 使用 Wang 实现，和编辑器共用[下载中心](desktop-distribution.md#下载中心)。保留制包方提供的 `bootstrap/<target>/runtime.json`。
 
-## 编译器从哪里来
+## 运行与编译
 
-- 安装版的 `Get-Wang` 优先识别随包清单，按清单核验私有编译器和 GUI 后才返回路径。外部 `WANG_EXE` 或开发机同级源码不能替换随包编译器。已声明的应用在脚本调度前单独核对摘要。清单缺失或校验失败时修复安装或用匹配的受信内容重新准备。
-- 源码树优先使用当前入口显式接收的 `-Wang` 或 `-WangExe`，其次使用 `WANG_EXE`，默认只取 `../wang/target/release/wang`，Windows 为 `wang.exe`。无效路径、缺少 Release 或所需能力不受支持时直接报错，不搜索 PATH、debug 或历史编译器。开发依赖仍用 `tools/prepare-gui.ps1` 和锁定的 GUI Git 缓存。
-- 制包方的 `tools/bootstrap.ps1 -Action Stage` 要求显式传入 `-Wang`。`Prepare` 和 `Verify` 不接受编译器参数。镜像只能补齐受信清单指定的文件。
+桌面 Editor 是已编译的本机应用。打开编辑器和编辑场景不需要 Wang，也不会下载 wang-gui。界面代码已经编进 Editor。引擎还保留了一份按 `editor/wang.lock` 固定的 GUI 源码，供本地编译工具和演示使用。它由 wang-gui 仓库独立维护，随引擎一起提供。
 
-## 使用安装包
+首次启动在后台准备 Wang。可用 `./be download status wang` 检查，或用 `./be download install wang --mirror /absolute/path` 从包含官方原始归档的目录安装。以下命令可直接在安装根目录执行。
 
-完整安装包可以断网准备。常规命令使用安装目录下的入口，`--verify` 只检查已有工具链。
-
-```powershell
-pwsh -NoProfile -File ./tools/be.ps1 setup --offline --jobs 2
-pwsh -NoProfile -File ./tools/be.ps1 setup --verify
+```sh
+./be wang status
+./be wang download
+./be wang verify
+./be setup --offline
 ```
 
-`be setup` 读取 `BLACKENGINE_RUNTIME_ROOT`（用户私有绝对路径）、`BLACKENGINE_MIRROR` 和 `BLACKENGINE_OFFLINE=1`。`BLACKENGINE_BUNDLE` 仅用于显式指定可信的本地目标目录，须为含 `runtime.json` 的绝对路径。需要单独指定输入或缓存目录时可以直接调用下层入口，显式传入 `-Bundle`、`-Root`、`-Mirror` 和 `-Offline`。
+`wang status` 和 `wang verify` 只读。`wang download` 单独下载编译器发行包并核验 SHA-256，不装系统服务，不改 PATH。官方地址由 `editor/wang-release.json` 中的目标、版本和文件名确定。macOS 与 Linux 读取 tar.gz，Windows 使用 MSI 管理提取。先核对归档，再核对编译器和发行记录声明的宿主库。遇到错误不会替换已验证的文件。
 
-```powershell
-pwsh -NoProfile -File ./tools/bootstrap.ps1 -Action Prepare -Offline
-pwsh -NoProfile -File ./tools/bootstrap.ps1 -Action Verify
+`be setup` 准备或复用编译器。`be setup --verify` 校验已安装的 Wang。默认缓存位于用户的 `LocalApplicationData/BlackEngine/toolchains`，可用 `BLACKENGINE_RUNTIME_ROOT` 指定绝对路径。不同引擎版本可以复用相同目标和编译器哈希的缓存。每个运行时清单使用独立的准备目录和选择指针。安装目录可以只读。
+
+### 离线与镜像
+
+设为 `BLACKENGINE_OFFLINE=1` 或传入 `--offline` 即可禁止下载。可先在有网络的机器准备官方发布的原始归档，再指向存放归档的本地目录。也支持使用已解包且匹配版本的编译器目录，macOS 和 Windows 需一并提供对应的宿主库。
+
+```sh
+./be wang download --offline --mirror "/absolute/path/to/wang-release"
+./be setup --offline
+./be setup --offline --verify
 ```
 
-`Prepare` 优先检查已准备的版本，再使用随包文件。默认写入当前用户的 `LocalApplicationData/BlackEngine/toolchains`，可用 `-Root` 指定私有可写位置。安装目录可以只读。首次准备不调用 Wang、Git 或编译器链接工具，也不修改系统环境。成功返回一行 JSON。宿主可使用其中的 `wangExe`、`wangHome` 和 `guiRoot`。每次调用检查编译器字节及解包后的 GUI 文件树，命中时 `cacheHit=true`。
+可设置 `BLACKENGINE_WANG_MIRROR` 指向包含官方编译器与 SDK 归档的本地目录或 HTTPS 基址。单次 `--mirror` 优先。镜像中的文件名和摘要必须与发布记录一致。随包 GUI 源码缺失时需修复安装，它不会由镜像替换。
 
-缺失资产时可显式指定本地镜像目录或 HTTPS 镜像基址。镜像目录应直接包含清单指定的两个文件。地址示例仅表示格式。
-
-```powershell
-pwsh -NoProfile -File ./tools/bootstrap.ps1 -Action Prepare -Offline -Mirror "/absolute/path/to/local-mirror" -Jobs 2
-pwsh -NoProfile -File ./tools/bootstrap.ps1 -Action Prepare -Mirror "https://mirror.example.org/blackengine/build-1/" -Jobs 2
-```
-
-`-Jobs` 和 `--jobs` 取 1 至 4，默认 2。当前只有 GUI 压缩包和 Wang 可执行文件两项，最多两项同时传输。1 表示串行。随包文件齐全且未指定镜像时保留本地直接复制路径。显式本地镜像使用异步文件复制，HTTPS 可并行获取。两项都结束后按 GUI、Wang 的顺序返回 `assets` 或报告失败。缓存命中返回空 `assets`，不重复传输。指定本地镜像时，目录必须存在，即使命中缓存也会检查镜像参数。
-
-未指定镜像且允许联网时，缺失的包按清单版本从 GitHub 的 `neko233-com/BlackEngine/releases/download/v<release>/<file>` 请求。镜像只提供内容，不能替换安装清单。HTTPS 镜像需直接提供文件，不支持跳转、URL 内的凭据或查询串。每个下载限制为三分钟，并严格核对字节数和 SHA-256。离线模式禁止 HTTP 请求。损坏的本地安装文件会报错，可显式指定与安装清单匹配的镜像重新准备。失败后可原命令重试。同一份清单按摘要加独占文件锁。已有写入者占用时，另一次准备会报错，可在前一次结束后重试。不同清单各自维护选择指针。
-
-新目录通过检查后，安装器在同一缓存内原子替换对应的 `.current` 文件。替换抛错时，只把本次刚创建的目录移回私有暂存区清理。先前版本和同一清单下其他已准备的目录都保留。此处覆盖正常 I/O 异常，未验证强制终止或掉电后的孤立目录清理。
-
-`setup` 只准备本地受信清单中的编译器与 GUI。可选的 `WangFetch` 服务于独立 Wang 源码依赖。它的 HTTP(S) Git 仓库地址、提交固定值和批次清单不参与工具链镜像选择。
-
-`Verify` 仅读取。发现安装清单缺失、发布目标不符、GUI 锁不符或已声明的桌面应用损坏时，请从受信安装介质恢复这些文件。镜像不分发桌面应用、锁或脚本。
+源码仓中的 `Get-Wang` 仍优先使用显式路径或 `WANG_EXE`，默认只取 `../wang/target/release/wang`，Windows 使用 `wang.exe`。在源码仓执行 `be wang download` 将固定版本准备到同级 Wang 仓库的 `target/be-toolchains`，不改变已有开发编译器的选择。如需使用下载的编译器，可把返回的 `wangExe` 显式设为 `WANG_EXE`。
 
 ## 制包与宿主衔接
 
-制包主机需有已审查的本机 Wang、Git 和经过 `editor/wang.lock` 验证的 GUI 缓存。`Stage` 只接受全新目录，不执行传入的程序。它会校验本机 64 位单架构二进制的目标头，保留锁定的 GUI 源码、字体、许可证与字体清单。发行系统负责认证安装包与其中的锁。不要把外部下载目录指定为可信的 `-Bundle`。
+制包主机需有已审查的本机 Wang、Git 和经过 `editor/wang.lock` 验证的 GUI 缓存。`Stage` 只接受全新目录，不执行传入的程序。它会校验本机 64 位单架构二进制的目标头，使用 `-SplitCompiler` 时只归档 GUI 源码。Full 在 Editor 旁保留一套私有字体和许可。未指定该开关的旧式离线工具链仍可读取。发行系统负责认证安装包与其中的锁。不要把外部下载目录指定为可信的 `-Bundle`。
 
 ```powershell
 . ./tools/resolve-gui.ps1
 . ./tools/bootstrap/runtime.ps1
 $out = Join-Path $staging 'bootstrap' (Get-BeBootstrapTarget)
 $apps = @{ editor = @{ path = $editorExe; sha256 = $reviewedEditorHash } }
-& ./tools/bootstrap.ps1 -Action Stage -Root $out -Wang $trustedWang -Apps $apps
-& ./tools/bootstrap.ps1 -Action Prepare -Bundle $out -Root $privateCache -Offline
+& ./tools/bootstrap.ps1 -Action Stage -Root $out -Wang $trustedWang -Apps $apps -SplitCompiler
+& ./tools/bootstrap.ps1 -Action Prepare -Bundle $out -Root $privateCache -Offline -Mirror $localWangRelease
 ```
 
 桌面应用可选名称为 `editor`、`probe`、`reef`、`dungeon`、`pet`、`model`、`mmd-inspect` 和 `fetch`。模型预览通常同时需要 `model` 和 `mmd-inspect`。`fetch` 对应安装目录的 `bin/WangFetch` 或 `bin/WangFetch.exe`。每项须提供独立核对过的 SHA-256。编辑器和运行环境探针也可分别传 `-EditorExe ... -EditorSha256 ...`、`-Probe ... -ProbeSha256 ...`。只复制显式传入的本机程序。项目数据、场景、编辑器依赖、平台库和原生编译环境由各自的宿主准备。这里不会把探针或测试代码写入游戏 Player。

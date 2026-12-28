@@ -1,6 +1,6 @@
 #requires -Version 7.7
 # Windows Full authoring SDK. Dot-source after tools/bootstrap/runtime.ps1.
-# The ABI header is fixed. Full packages bind a reviewed source SHA to the shipped compiler by digest.
+# The ABI header is fixed. SDK receipts bind the pinned compiler by digest.
 function Get-BeWindowsEmbedPin {
     $wangRelease=Get-Content -LiteralPath "$PSScriptRoot/../../editor/wang-release.json" -Raw|ConvertFrom-Json -AsHashtable
     if($wangRelease.abi -ne 2 -or $wangRelease.headerSha256 -cnotmatch '\A[a-f0-9]{64}\z'){
@@ -56,10 +56,10 @@ function New-BeWindowsEmbedMetadata([string]$Commit,[string]$Version,[string]$Co
     $record | ConvertTo-Json -Compress
 }
 
-function Read-BeWindowsEmbedSdk([string]$Root,[string]$Wang,[string]$ExpectedVersion='',[string]$ExpectedCommit='',[switch]$RequirePublisherArchives,[string]$ExpectedCompilerVersion='') {
+function Read-BeWindowsEmbedSdk([string]$Root,[string]$Wang,[string]$ExpectedVersion='',[string]$ExpectedCommit='',[switch]$RequirePublisherArchives,[string]$ExpectedCompilerVersion='',[switch]$InventoryOnly) {
     $pin=Get-BeWindowsEmbedPin
     $paths=@('sdk/windows-x64/windows-embed.json','sdk/windows-x64/wang_embed.lib',
-        'tools/ios/WangEmbed.h','bootstrap/windows-x64/blackengine-wang-windows-x64.exe')
+        'tools/ios/WangEmbed.h')
     foreach ($name in @('distribution.json')+$paths) {
         $entry=Join-Path $Root $name
         Assert-BeRuntimePath $entry
@@ -88,8 +88,9 @@ function Read-BeWindowsEmbedSdk([string]$Root,[string]$Wang,[string]$ExpectedVer
             if ($digest -cne $files.GetProperty($name).GetString()) {throw "Windows Embed SDK file mismatch: $name"}
             $digest
         })
+        $hashes+=Get-BeWindowsCompilerDigest $Root $files
     } finally { $doc.Dispose() }
-    if ($hashes[2] -cne $pin.headerSha256 -or (Get-BeRuntimeHash $Wang) -cne $hashes[3]) {
+    if ($hashes[2] -cne $pin.headerSha256 -or (!$InventoryOnly -and (Get-BeRuntimeHash $Wang) -cne $hashes[3])) {
         throw 'Windows Embed SDK header or selected compiler differs from the installation'
     }
     $json=$utf8.GetString([IO.File]::ReadAllBytes($receipt))

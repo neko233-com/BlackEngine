@@ -1,26 +1,23 @@
 // Shared background worker for editor-owned configuration and publishing.
 // Opening the project never launches a job or loads a user adapter.
 import gui;
-import "ExtensionWorker.wang" as shell;
+import "BuildDesk.wang" as desk;
 import "Host.wang" as host;
 import "BuildConfig.wang" as cfg;
 @Version("1")
 
 fn Run(program:string,engine:string,request:string,reply:Channel<string>){
     let row=Json.Parse(request);
-    let args:List<string> = ["-NoProfile","-NonInteractive","-File",engine+"/editor/tools/"+cfg.Text(row,"script"),"-Summary"];
-    for key in ["Project","Action","Name","Site","Expected","Edit","Port"]{
-        let value=cfg.Text(row,key);
-        if(value!=""){args.Push("-"+key);args.Push(value);}
-    }
+    let args:List<string> = ["build-request",cfg.Text(row,"Project"),Crypto.Base64Encode(request)];
     let result=Sys.Exec(program,args,engine);
     if(Json.AsI64(Json.Get(result,"code"))!=0){
-        reply.TrySend("!"+cfg.Text(result,"stderr").Trim());
+        reply.TrySend("!"+cfg.Text(result,"stdout").Trim()+cfg.Text(result,"stderr").Trim());
     }else{reply.TrySend(cfg.Text(result,"stdout").Trim());}
 }
 class Job {task:Task;reply:Channel<string>;action:string;pick:string;}
 
 pub class Panel {
+    desk:desk.Desk;
     engine:string;project:string;active:bool;sites:json;index:int32;build:bool;
     jobs:List<Job>;token:string;status:string;error:string;count:int64;bytes:int64;
     files:json;revision:string;draft:json;config:cfg.Config;field:string;replace:bool;
@@ -35,13 +32,31 @@ pub class Panel {
         self.token="";self.status="";self.error="";self.count=0;self.bytes=0;
         self.files=Json.Array();self.confirm="";self.field="";self.scroll=0;
     }
+    firstNode:int32;hotNode:int32;
+    pub fn Available()->bool{
+        if(!self.build){return true;}
+        let scope=self.config.Scope();
+        if(scope!="all" && scope!=self.lane){return false;}
+        if(self.lane=="first"){return self.config.first.Len()>0;}
+        return self.config.updates.Len()>0;
+    }
+    // Changing tabs never changes the saved configuration or discards edits.
+    // A selection, preview token and execution result belong to one lane.
+    pub fn SwitchLane(name:string)->bool{
+        if(!self.build || self.Busy() || (name!="first" && name!="hot")){return false;}
+        if(self.lane==name){return true;}
+        if(self.lane=="first"){self.firstNode=self.node;}else{self.hotNode=self.node;}
+        self.lane=name;self.Invalidate();
+        self.node=self.firstNode;if(name=="hot"){self.node=self.hotNode;}
+        return true;
+    }
     pub fn Select(index:int32)->bool{
         if(self.Busy() || index<0 || index>=Json.Len(self.sites)){return false;}
         self.index=index;self.Invalidate();self.editing=false;self.creating=false;
         self.draft=Json.Parse(Json.Stringify(cfg.Item(self.sites,index)));
         if(self.build){self.config=cfg.From(self.draft);}
-        self.node=0;self.lane="hot";
-        if(self.config.Scope()=="first"){self.lane="first";}
+        self.node=0;self.firstNode=0;self.hotNode=0;
+        if(self.build && self.config.Scope()!="all"){self.lane=self.config.Scope();}
         return true;
     }
     pub fn Begin(mode:string){
@@ -49,7 +64,11 @@ pub class Panel {
         self.Invalidate();self.editing=true;self.creating=mode!="edit";
         if(mode=="new"){
             self.draft=Json.Parse(r#"{"id":"new-site","provider":"aliyun","adapter":"rclone","remote":"oss-test","bucket":"example-test","prefix":"wx","source":".local-cdn-server","baseUrl":"https://test.example.com/wx/","auth":"password,key","cache":"none","cacheAdapter":""}"#);
-            self.config=cfg.Template();self.node=0;self.lane="hot";
+            self.config=cfg.Template();self.node=0;self.firstNode=0;self.hotNode=0;
+            if(self.build){
+                self.config.ScopeTo(self.lane);
+                if(Json.Len(self.profiles)>0){self.config.first.Get(0).value=Json.AsString(cfg.Item(self.profiles,0));}
+            }
         }
         if(mode=="copy"){
             Json.Put(self.draft,"id",Json.FromString(self.Value("id")+"-copy"));
@@ -64,8 +83,12 @@ pub class Panel {
         if(action!="List" && action!="Save" && self.Value("id")==""){return false;}
         let request=Json.Object();
         Json.Put(request,"Project",Json.FromString(self.project));Json.Put(request,"Action",Json.FromString(action));
-        var script="cdn-upload.ps1";var key="Site";
-        if(self.build){script="build-config.ps1";key="Name";Json.Put(request,"Port",Json.FromString(ToString(self.port)));}
+        var script="cdn";var key="Site";
+        if(self.build){script="config";key="Name";Json.Put(request,"Port",Json.FromString(ToString(self.port)));}
+        if(self.build && (action=="Plan" || action=="Build")){
+            if(self.editing || !self.Available()){return false;}
+            Json.Put(request,"BuildLane",Json.FromString(self.lane));
+        }
         Json.Put(request,"script",Json.FromString(script));
         var pick=self.Value("id");
         if(action!="List"){
@@ -86,10 +109,21 @@ pub class Panel {
         }
         if(action=="Upload" || action=="Build"){Json.Put(request,"Expected",Json.FromString(self.token));}
         self.Invalidate();
-        let program=shell.TrustedShell(self.project);
-        let path=self.engine+"/editor/tools/"+script;
-        if(program=="" || !host.Safe(path) || (!host.IsWindows() && !host.PhysicalPath(path,"file"))){
-            self.error="Requires PowerShell 7.7+ and "+script;return false;
+        return self.Schedule(script,request,action,pick);
+    }
+    pub fn DeskAction(action:string)->bool{
+        if(!self.build || self.Busy() || !self.active || action==""){return false;}
+        let req=Json.Object();let script="desk";
+        Json.Put(req,"Project",Json.FromString(self.project));Json.Put(req,"script",Json.FromString(script));
+        Json.Put(req,"Action",Json.FromString(action));
+        Json.Put(req,"Edit",Json.FromString(Crypto.Base64Encode(Json.Stringify(self.desk.Options()))));
+        self.error="";self.desk.confirm="";self.desk.nextPoll=0;
+        return self.Schedule(script,req,"desk:"+action,"");
+    }
+    fn Schedule(script:string,request:json,action:string,pick:string)->bool{
+        let program=host.NativeTool(self.engine,self.project);
+        if(program==""){
+            self.error="Missing native be executable";return false;
         }
         let reply:Channel<string> = Channel.Create(1);
         let task=Task.Launch(Run,program,self.engine,Json.Stringify(request),reply);
@@ -131,7 +165,7 @@ pub class Panel {
         var lane=self.config.first;if(self.lane=="hot"){lane=self.config.updates;}
         if(t.StartsWith("scope:")){self.config.ScopeTo(t.Substr(6,t.Len()-6));}
         if(t=="add:first" || t=="add:hot"){
-            self.lane=t.Substr(4,t.Len()-4);
+            if(t!="add:"+self.lane){return;}
             var list=self.config.first;if(self.lane=="hot"){list=self.config.updates;}
             if(list.Len()>=32){return;}
             self.node=list.Len();
@@ -162,8 +196,41 @@ pub class Panel {
             if(step.kind=="existing"){step.value="build/feed";}
         }
     }
+    pub fn OpenDesk(){
+        self.active=true;
+        if(!self.desk.loaded && !self.Busy()){self.DeskAction("Inspect");}
+    }
+    pub fn Monitor(){
+        let d=self.desk;
+        if(!self.Busy() && d.mode!="steps" && d.Remote() && d.nextPoll>0 && Time.NowMs()>=d.nextPoll &&
+           (d.state=="queued" || d.state=="running") && d.field=="" && d.confirm==""){self.DeskAction("Status");}
+    }
     pub fn Input(v:gui.Ui)->bool{
         if(self.Busy()){return false;}
+        if(self.build && self.desk.mode!="steps"){
+            let d=self.desk;
+            if(v.key==513 && v.target=="copy:error"){gui.copy(self.error);return true;}
+            if(v.key!=513){
+                if(v.wheel!=0){d.scroll=Math.Imax(0,Math.Imin(d.log.Split("\n").Len()-1,d.scroll-v.wheel));}
+                else{d.Type(v);}
+                return true;
+            }
+            if(v.target=="steps"){
+                d.mode="steps";d.field="";d.confirm="";
+                if(!self.editing){self.Start("List");}return true;
+            }
+            if(v.target=="tab:first" || v.target=="tab:hot"){
+                d.mode="direct";d.field="";d.confirm="";d.message="";d.output="";self.error="";
+                if(!d.loaded){self.SwitchLane(v.target.Substr(4,v.target.Len()-4));return self.DeskAction("Inspect");}
+                return self.SwitchLane(v.target.Substr(4,v.target.Len()-4));
+            }
+            let action=d.Click(v.target);
+            if(action!=""){self.DeskAction(action);}
+            return true;
+        }
+        if(self.build && v.key==513 && v.target=="direct"){
+            self.desk.mode="direct";self.field="";self.Invalidate();return true;
+        }
         if(v.key!=513){
             if(self.editing && self.field!="" && v.key!=0){self.Type(v);return true;}
             return false;
@@ -180,8 +247,14 @@ pub class Panel {
             if(t=="save"){self.Start("Save");}else{self.Start("Remove");}
             return true;
         }
+        if(t=="tab:first" || t=="tab:hot"){return self.SwitchLane(t.Substr(4,t.Len()-4));}
         if(t.StartsWith("node:")){
-            let parts=t.Split(":");self.lane=parts.Get(1);self.node=ParseI32(parts.Get(2));return true;
+            let parts=t.Split(":");
+            if(parts.Len()!=3 || parts.Get(1)!=self.lane){return false;}
+            let at=ParseI32(parts.Get(2));
+            var rows=self.config.first;if(self.lane=="hot"){rows=self.config.updates;}
+            if(at<0 || at>=rows.Len()){return false;}
+            self.node=at;return true;
         }
         if(t=="results:prev" && self.scroll>0){self.scroll-=1;return true;}
         if(t=="results:next" && self.scroll+1<Json.Len(self.files)){self.scroll+=1;return true;}
@@ -229,6 +302,13 @@ pub class Panel {
         }
         let result=Json.Parse(raw);
         if(Json.Type(result)!="object"){self.error="Invalid editor response";return;}
+        if(action.StartsWith("desk:")){
+            self.desk.Receive(action.Substr(5,action.Len()-5),result);
+            if(action=="desk:SaveVariant"){
+                if(self.desk.Remote()){self.DeskAction("Probe");}else{self.DeskAction("History");}
+            }
+            return;
+        }
         if(action=="List" || action=="Save" || action=="Remove"){
             var name="sites";if(self.build){
                 name="assets";self.destinations=Json.Get(result,"cdn");self.profiles=Json.Get(result,"player");
@@ -238,11 +318,18 @@ pub class Panel {
             for i in 0..Json.Len(self.sites){
                 if(cfg.Text(cfg.Item(self.sites,i as int32),"id")==pick){self.index=i as int32;break;}
             }
+            if(self.build && pick==""){
+                for i in 0..Json.Len(self.sites){
+                    let scope=cfg.Text(cfg.Item(self.sites,i as int32),"scope");
+                    if(scope=="all" || scope==self.lane){self.index=i as int32;break;}
+                }
+            }
             self.Select(self.index);self.offset=self.index/8*8;
             if(action=="Save"){self.status="saved";}
             return;
         }
         if(self.build){
+            if(cfg.Text(result,"scope")!=self.lane){self.error="Build tab changed. Preview again.";return;}
             if(action=="Plan"){
                 if(cfg.Text(result,"revision")!=self.Value("revision")){self.error="BuildConfig changed. Reload.";return;}
                 self.files=Json.Get(result,"steps");self.token=cfg.Text(result,"token");self.status="ready";
@@ -264,12 +351,12 @@ pub class Panel {
     pub fn Close(){if(self.Busy()){self.Finish();}}
 }
 pub fn New(engine:string,project:string)->Panel{
-    return new Panel{engine:engine,project:project,active:false,sites:Json.Array(),index:0,jobs:List.New(),
+    return new Panel{desk:desk.New(),engine:engine,project:project,active:false,sites:Json.Array(),index:0,jobs:List.New(),
         token:"",status:"",error:"",count:0,bytes:0,files:Json.Array(),revision:"",draft:Json.Object(),
         destinations:Json.Array(),profiles:Json.Array(),scroll:0,
         config:cfg.Template(),field:"",replace:false,editing:false,creating:false,confirm:"",port:6570,
-        build:false,lane:"hot",node:0,offset:0};
+        build:false,lane:"hot",node:0,firstNode:0,hotNode:0,offset:0};
 }
 pub fn Pipelines(engine:string,project:string)->Panel{
-    let p=New(engine,project);p.build=true;return p;
+    let p=New(engine,project);p.build=true;p.lane="first";return p;
 }

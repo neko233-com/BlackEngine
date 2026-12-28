@@ -6,7 +6,7 @@ Unity-UPM-style optional SDK macro gate: stage only enabled sibling-repo package
 .DESCRIPTION
 Reads "macros" from blackengine.project.json (array of macro names, or map of bools),
 applies optional -Macros CLI override, validates macro/platform compatibility for
-native App (app|ios|android|windows|macos) and mini-game (wechat|douyin|taptap) builds,
+native App (app|ios|android|windows|macos|linux) and mini-game (wechat|douyin|taptap) builds,
 and stages ONLY enabled package sources from independent sibling Git repositories into
 -StageDir. Disabled packages are never copied, never compiled and never packaged.
 The feature bitmask is platform-independent: the same macro has the same bit in App and
@@ -66,7 +66,7 @@ function Assert-NoLinkAncestors([string]$Normalized, [string]$Label) {
     }
 }
 
-$knownPlatforms = @('app', 'ios', 'android', 'windows', 'macos', 'wechat', 'douyin', 'taptap')
+$knownPlatforms = @('app', 'ios', 'android', 'windows', 'macos', 'linux', 'wechat', 'douyin', 'taptap')
 $miniGamePlatforms = @('wechat', 'douyin', 'taptap')
 
 try {
@@ -82,7 +82,8 @@ try {
         @{ Name = 'SDK_PHONE_LOGIN'; Repo = 'BlackEngine-SDK-PhoneLogin';  Adapter = 'SdkPhoneLogin.wang';  Platforms = @('android','app','ios') },
         @{ Name = 'SDK_TAPTAP';      Repo = 'BlackEngine-SDK-TapTap';      Adapter = 'SdkTapTap.wang';      Platforms = @('app','taptap') },
         @{ Name = 'SDK_TEAMVOICE';   Repo = 'BlackEngine-TeamVoice';       Adapter = 'teamvoice';           Platforms = @('android','app','douyin','ios','macos','taptap','wechat','windows') },
-        @{ Name = 'SDK_TENCENT';     Repo = 'BlackEngine-SDK-Tencent';     Adapter = 'SdkTencent.wang';     Platforms = @('android','app','ios','macos','windows') }
+        @{ Name = 'SDK_TENCENT';     Repo = 'BlackEngine-SDK-Tencent';     Adapter = 'SdkTencent.wang';     Platforms = @('android','app','ios','macos','windows') },
+        @{ Name = 'SDK_WWISE';       Repo = 'BlackEngine-Wwise';           Adapter = 'wwise';               Platforms = @('android','app','ios','linux','macos','windows') }
     )
     $macroDefs = [System.Collections.Generic.List[object]]::new()
     [int64]$bit = 1
@@ -174,6 +175,7 @@ try {
     }
     if ($stageItem -isnot [IO.DirectoryInfo]) { throw 'stage_not_directory' }
 
+    $wwiseFiles = @('Lib.wang','Embed.wang')
     # Prune previously staged files so disabling a macro never leaves stale modules.
     foreach ($child in $stageItem.EnumerateFileSystemInfos()) {
         if ($child.LinkType -or ($child.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
@@ -184,6 +186,16 @@ try {
         }
         if ($child -is [IO.DirectoryInfo] -and $child.Name -ceq 'teamvoice') {
             $child.Delete($true)
+        }
+        if ($child -is [IO.DirectoryInfo] -and $child.Name -ceq 'wwise') {
+            $old = @($child.EnumerateFileSystemInfos())
+            foreach ($file in $old) {
+                if ($file -isnot [IO.FileInfo] -or $file.LinkType -or $file.Name -cnotin $wwiseFiles) {
+                    throw "unexpected_stage_child:wwise/$($file.Name)"
+                }
+            }
+            foreach ($file in $old) { $file.Delete() }
+            $child.Delete()
         }
     }
 
@@ -198,7 +210,22 @@ try {
             throw "missing_sibling_repo:${name}:$($def.Repo); run 'be sdk ensure $name'"
         }
         $repos[$name] = $def.Repo
-        if ($name -ceq 'SDK_TEAMVOICE') {
+        if ($name -ceq 'SDK_WWISE') {
+            $src = Join-Path $repoDir 'src'
+            if ((Assert-RegularItem $src 'wwise/src') -isnot [IO.DirectoryInfo]) { throw 'wwise_src_not_directory' }
+            $dst = Join-Path $stage $def.Adapter
+            [void][IO.Directory]::CreateDirectory($dst)
+            foreach ($file in $wwiseFiles) {
+                $inputFile = Assert-RegularItem (Join-Path $src $file) "wwise/$file"
+                if ($inputFile -isnot [IO.FileInfo]) { throw "adapter_not_file:wwise/$file" }
+                $target = Join-Path $dst $file
+                [IO.File]::Copy($inputFile.FullName, $target, $false)
+                if ((Get-FileHash -LiteralPath $inputFile.FullName).Hash -cne (Get-FileHash -LiteralPath $target).Hash) {
+                    throw "stage_copy_mismatch:wwise/$file"
+                }
+                $staged.Add("wwise/$file")
+            }
+        } elseif ($name -ceq 'SDK_TEAMVOICE') {
             $coreSrc = Join-Path $repoDir 'src'
             $srcItem = Assert-RegularItem $coreSrc 'teamvoice/src'
             if ($srcItem -isnot [IO.DirectoryInfo]) { throw 'teamvoice_src_not_directory' }

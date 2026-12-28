@@ -1,7 +1,6 @@
 package com.blackengine.player;
 
 import android.content.Context;
-import android.util.Log;
 import java.io.ByteArrayOutputStream;
 import java.io.FileNotFoundException;
 import java.io.IOException;
@@ -82,7 +81,7 @@ final class PlayerCodeFeed {
                 byte[] wire=PlayerUpdate.downloadBounded(base,leaf,67109120,false);
                 String hash=UpdateManifest.sha256(wire);
                 if(ready && !lastAccepted.equals(hash))pending.compareAndSet(null,new Offer(wire,hash));
-            } catch(Exception failure){Log.w("BlackEngine","Signed WBC feed unavailable: "+failure.getClass().getSimpleName());}
+            } catch(Exception failure){GameLogger.w("BlackEngine","Signed WBC feed unavailable: "+failure.getClass().getSimpleName());}
         },0,60,TimeUnit.SECONDS);
     }
 
@@ -96,6 +95,6 @@ final class PlayerCodeFeed {
 
     void accepted(Offer offer,long epoch){
         lastAccepted=offer.digest;
-        Log.i("BlackEngine","Wang signed WBC active epoch="+epoch);
+        GameLogger.i("BlackEngine","Wang signed WBC active epoch="+epoch);
     }
 }

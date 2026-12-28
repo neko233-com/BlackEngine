@@ -240,7 +240,8 @@ try {
     if ((Get-BeSha256File $wang) -cne $compilerHash) { throw 'Wang Release compiler changed during WBC compilation' }
     $rcLines += '314 RCDATA "windows-player.wanglib"'
     $hostUnit=Join-Path $temp 'windows-player.cpp'
-    & "$PSScriptRoot/emit-embed.ps1" -Unit $hostUnit -Game:$Game -Sprites:$Sprites -SignedCode $signedCode
+    $logger=& "$root/tools/read-logger-settings.ps1" -Project $Project
+    & "$PSScriptRoot/emit-embed.ps1" -Unit $hostUnit -DebugConsole:$logger.DebugConsole -LogMask $logger.mask -Game:$Game -Sprites:$Sprites -SignedCode $signedCode
     if($presentation){
         $null=& "$root/tools/build-presentation.ps1" -Target server -OutFile "$temp/presentation.wanglib"
         $rcLines+='315 RCDATA "presentation.wanglib"'
@@ -277,6 +278,10 @@ try {
         }
         & "$PSScriptRoot/emit-gamepad.ps1" $hostUnit -GamepadMap $bindings
         & "$PSScriptRoot/emit-keyboard.ps1" $hostUnit -KeyboardMap $keys -Sprites:$Sprites
+    }
+    if($Game -and !$Sprites -and $ModuleDirectory -and
+       (Get-Content -LiteralPath "$ModuleDirectory/modules.json" -Raw | ConvertFrom-Json).compiled -ccontains 'src/runtime/PlayerHud.wang'){
+        Add-Content -LiteralPath $hostUnit -Encoding ascii -Value '#define BE_PLAYER_HUD 1'
     }
     & "$PSScriptRoot/emit-audio.ps1" $hostUnit
     $logSuffix=if ($Game) { 'Games\\'+$layout.Id+'\\logs' } else { 'Logs\\Player' }

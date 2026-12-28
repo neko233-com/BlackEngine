@@ -2,8 +2,9 @@
 
 ## Repository and toolchain
 - Develop on the public neko233-com/BlackEngine main branch with the official HTTPS origin. Preserve user changes; do not switch branches, clean, reset, create worktrees, or add submodules.
-- Use pwsh 7.7+ entry points. New tools use Wang or PowerShell; do not add Python files.
-- Resolve the current Wang Release with Get-Wang, defaulting only to ../wang/target/release/wang[.exe]. Invalid explicit paths fail. Never fall back to PATH, debug, or another compiler. Keep the compiler and runtime in the sibling Wang repository.
+- Fetch origin/main periodically during long-running work and before finalizing changes; other contributors' PRs may have been merged. Compare the updated remote with local main and inspect relevant changes before continuing. Preserve local edits and do not integrate remote changes when the workspace is dirty or branches have diverged.
+- Use the Wang source entry `tools/be.wang`. New tools and tests use Wang. Do not add Python files or a shell dependency.
+- Resolve the current Wang Release with GetWang in `tools/source/Host.wang`, defaulting only to ../wang/target/release/wang[.exe]. Invalid explicit paths fail. Never fall back to PATH, debug, or another compiler. Keep the compiler and runtime in the sibling Wang repository.
 - Engine owned source and libraries live under this repository's src/, editor/, and packages/. Generic Wang packages and wang-gui remain locked external dependencies. Third party and business add-ons may stay external; business repositories start with BlackEngine-.
 
 ## Code boundaries
@@ -14,15 +15,15 @@
 - GameObject, Scene, Component, and UI are module directories inside the same engine repository; directory structure does not create separate Git repositories.
 
 ## Fast development and verification
-- Start with pwsh -NoProfile -File ./tools/be.ps1 dev once. If sync stops because of a dirty workspace or remote issue, inspect the error and preserve user changes.
+- Start with `../wang/target/release/wang run tools/be.wang -- dev` once. If sync stops because of a dirty workspace or remote issue, inspect the error and preserve user changes.
 - Use be impact to select affected cases, then run explicit be test or be unit commands. Run relevant headless checks first. Only run focused visual readback when rendered behavior changes; use Full HD landscape by default and retain PNG evidence.
 - Avoid unrelated full matrices. Report actual passes, blocked checks, and unverified platforms without substituting one platform for another.
 - Keep plans brief: state the scope and executable acceptance commands. Do not create extra specification files.
 
 ## Build, release, and collaboration
-- Follow CONTRIBUTING.md and .github/pull_request_template.md for PRs. For CDN delivery changes use pwsh -NoProfile -File ./tools/test-kiri-cdn.ps1. Reuse the successful receipt until a tracked input changes. Skip transport reruns for unrelated or UI-only work.
+- Follow CONTRIBUTING.md and .github/pull_request_template.md for PRs. For CDN delivery changes use `be kiri cdn`. Reuse the successful receipt until a tracked input changes. Skip transport reruns for unrelated or UI-only work.
 - HarmonyOS is a selectable build target with configuration export and a project-owned provider. Do not schedule ongoing HarmonyOS maintenance, regression tests, SDK installation, device verification, or release gates. See platforms/harmonyos/SKILL.md.
-- For desktop hot updates use pwsh -NoProfile -File ./tools/test-kiri-updates.ps1. Select -Platform windows or linux for an isolated change. Kiri acceptance is sufficient for release. Report GPU and device coverage separately. Reuse local images and remove only owned temporary outputs.
+- For desktop hot updates use `be kiri windows` and `be kiri linux`. Select the affected platform for an isolated change. Kiri acceptance is sufficient for release. Report GPU and device coverage separately. Reuse local images and remove only owned temporary outputs.
 - Build Windows x64 releases on a native Windows x64 host; public releases include ZIP and MSI. Build macOS arm64 releases on Apple Silicon and produce a ZIP. Never claim another host's artifact as native validation.
 - Before release, check version, complete file hashes, platform evidence, and CHANGELOG. build/ and dist/ are generated directories; keep .gitignore current.
 - Commit, push, tag, or publish only when the user authorizes it. Review the full diff before push and record unverified scope and the assets actually published.

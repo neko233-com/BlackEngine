@@ -57,6 +57,7 @@ if ($step.format -eq 'be.build-node/1') {
     $row=[ordered]@{format='be.build-config/1';id='full';scope='first';first=@($log);hot=@($archive,$log,$local,$upload)}
     $r=Save $row
     Reject {Save $row 'bad'} 'changed'
+    Reject {& $tool -Action Plan -Project $project -Name full -BuildLane hot} 'does not enable'
     $first=Build full
     Check ($first.results.Count -eq 1 -and (Get-Content $env:BE_QA_LOG -Raw).Trim() -eq 'first') 'First executed hot steps'
     $row.scope='hot';$row.hot=@($archive)
@@ -78,11 +79,19 @@ if ($step.format -eq 'be.build-node/1') {
     $row.first=@($log);$row.scope='all';$row.hot=@($archive,$log,$local,$upload)
     $r=Save $row $r
     Reject {Build full} 'configured CDN'
+    $firstOnly=& $tool -Action Plan -Project $project -Name full -BuildLane first | ConvertFrom-Json
+    Check ($firstOnly.steps.Count -eq 1 -and $firstOnly.steps[0].lane -ceq 'first') 'First tab resolved a hot dependency'
+    $one=& $tool -Action Build -Project $project -Name full -BuildLane first -Expected $firstOnly.token | ConvertFrom-Json
+    Check ($one.scope -ceq 'first' -and $one.results.Count -eq 1) 'Scoped run did not select one lane'
     $site=@{id='qa';provider='aliyun';adapter='record';remote='oss';bucket='ab-qa';prefix='game';baseUrl='https://example.com/game';source='build/feed';cache='both';cacheAdapter='record'}
     $saved=& $cdn -Project $project -Action Save -Expected new -Edit (Encode $site) | ConvertFrom-Json
+    $hotOnly=& $tool -Action Plan -Project $project -Name full -BuildLane hot | ConvertFrom-Json
+    Check ($hotOnly.steps.Count -eq 4 -and $hotOnly.steps[0].lane -ceq 'hot') 'Bad hot preview'
+    Reject {& $tool -Action Build -Project $project -Name full -BuildLane hot -Expected $firstOnly.token} 'Preview again'
+    Reject {& $tool -Action Build -Project $project -Name full -Expected $firstOnly.token} 'Preview again'
     $result=Build full
     Check ($result.results.Count -eq 5) 'Incomplete build'
-    Check (((Get-Content $env:BE_QA_LOG) -join ',') -eq 'first,first,hot,assets,refresh,preheat') 'Wrong node or cache order'
+    Check (((Get-Content $env:BE_QA_LOG) -join ',') -eq 'first,first,first,hot,assets,refresh,preheat') 'Wrong node or cache order'
     $old=& $tool -Action Plan -Project $project -Name full | ConvertFrom-Json
     $site.remote='fail'
     $saved=& $cdn -Project $project -Action Save -Expected $saved.revision -Site qa -Edit (Encode $site) | ConvertFrom-Json

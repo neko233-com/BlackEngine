@@ -1,0 +1,121 @@
+// Share the signed-off ModulePack policy and verifier with native players.
+// Build the WBC from the very same project snapshot used by the Web compiler.
+import "Host.wang" as host;
+import "ExportProject.wang" as cfg;
+import "LiveExport.wang" as live;
+import "DownloadStore.wang" as store;
+import "Source.wang" as src;
+@Version("1")
+pub fn Args(p:cfg.Project,action:string)->List<string>{
+    var policy="-";if(store.File(p.work+"/game.modules.json")){policy="game.modules.json";}
+    return [action,policy,p.game,p.target,p.strip,p.id,p.version,"standard"];
+}
+pub fn Tool(p:cfg.Project)->string{return p.engine+"/bootstrap/"+store.Target()+"/bin/ModulePack"+store.Exe();}
+pub fn Bridge(p:cfg.Project)->string{
+    let body=p.Template("PlayerVfx.wang.in");
+    return body.Replace("@SPEED@",p.speed).Replace("@CANVAS@",ToString(p.canvas)).Replace("@PARAMS@",p.fx);
+}
+// Reuse bytecode only after hashing the staged sources, graph, compiler and
+// target. ModulePack rebuilds and checks the inventory for the current game.
+fn LoadCache(slot:string,dir:string,key:string)->bool{
+    if(!store.Safe(slot) || !store.File(slot+"/receipt.json")){return false;}
+    let text=store.Read(slot+"/receipt.json");if(!src.Valid(text)){return false;}
+    let row=Json.Parse(text);
+    if(store.Str(row,"key")!=key || store.Str(row,"owner")!="be.wbc-cache/1"){return false;}
+    for file in ["gameplay.wanglib","gameplay.pack.json"]{
+        var field="image";if(file=="gameplay.pack.json"){field="pack";}
+        let expected=store.Str(row,field);
+        if(expected.Len()!=64 || !cfg.Copy(slot+"/"+file,dir+"/"+file) || store.Digest(dir+"/"+file)!=expected){return false;}
+    }
+    return true;
+}
+fn PublishCache(slot:string,dir:string,key:string){
+    if(host.Exists(slot) || !cfg.Dir(store.Parent(slot))){return;}
+    let tmp=slot+"-"+host.NewRoom();
+    if(!store.Ok(Sys.FsMkdir(tmp))){return;}
+    let row=Json.Object();store.Text(row,"key",key);store.Text(row,"owner","be.wbc-cache/1");
+    if(cfg.Copy(dir+"/gameplay.wanglib",tmp+"/gameplay.wanglib") && cfg.Copy(dir+"/gameplay.pack.json",tmp+"/gameplay.pack.json")){
+        store.Text(row,"image",store.Digest(tmp+"/gameplay.wanglib"));store.Text(row,"pack",store.Digest(tmp+"/gameplay.pack.json"));
+        if(cfg.Write(tmp+"/receipt.json",Json.Stringify(row)) && !host.Exists(slot) && store.Ok(Sys.FsRename(tmp,slot))){return;}
+    }
+    Sys.FsRemoveAll(tmp);
+}
+pub fn Stage(p:cfg.Project)->string{return Compile(p,false,Json.Object());}
+pub fn Compile(p:cfg.Project,reuse:bool,report:json)->string{
+    let work=p.work;let app=work+"/app";let tool=Tool(p);
+    let web=p.target=="web";
+    if(store.File(p.root+"/game.modules.json")){p.Copy(p.root+"/game.modules.json",work+"/game.modules.json");}
+    if(!cfg.Dir(work+"/modules")){return "Cannot create module stage";}
+    let args=Args(p,"stage");
+    if(!web){
+        args.Push("native-player");args.Push(p.kind);args.Push(p.speed);args.Push("2");args.Push(ToString(p.fx!=""));
+    }
+    args.Push("app");p.Run(tool,args,work);
+    if(p.error!=""){return "Module plan: "+p.error;}
+    let file=app+"/src/BeGameModules_"+p.target+".wang";
+    let callbacks=store.Read(p.project+"/"+p.game.Substr(4,p.game.Len()-4));
+    if(p.live!=""){live.Library(p);}
+    if(!web){
+        var body=store.Read(file);
+        if(callbacks.Contains("pub fn PlayerLogs(")){
+            body=body.Replace("return gameplay.start(","gameplay.PlayerLogs("+ToString(p.logs)+"); return gameplay.start(");
+            body+="\npub fn project_logs(mask:int64)->string\{return gameplay.PlayerLogs(mask);}\n";
+        }
+        if(callbacks.Contains("pub fn StateCheckpointVersion(")){
+            body+="\npub fn project_state_checkpoint_api()->int64\{return gameplay.StateCheckpointVersion();}\n"+
+                "pub fn project_capture_state(s:gameplay.Session)->string\{return gameplay.CaptureState(s);}\n"+
+                "pub fn project_restore_state(s:gameplay.Session,v:string)->int64\{if(gameplay.RestoreState(s,v))\{return 1;}return 0;}\n";
+        }
+        var light="0";if(callbacks.Contains("worldRender: spatial.World")){light="s.worldRender.indirectRgb";}
+        body+="\n"+store.Read(p.engine+"/src/PlayerClock.wang").Replace("@Version(\"1\")","")+
+            "\npub fn project_light(s:gameplay.Session)->int64\{return "+light+";}\n";
+        if(p.live!="" && callbacks.Contains("avatar:")){body=live.Entry(p,body);}
+        p.Write(file,body);
+        if(p.fx!=""){
+            p.Copy(p.engine+"/src/particles/PlayerEmitter.wang",app+"/src/particles/PlayerEmitter.wang");
+            p.Copy(p.engine+"/packages/vfx/src/Vfx.wang",app+"/packages/vfx/src/Vfx.wang");
+            p.Write(app+"/src/BePlayerVfx.wang",Bridge(p));
+        }
+    }
+    if(p.error!=""){return p.error;}
+    let graph=Sys.Exec(p.bin,["package-graph",app,"--json","--portable"],app);
+    let body=store.Str(graph,"stdout").Trim();
+    if(body=="" || Json.AsI64(Json.Get(graph,"code"))!=0){
+        var why=store.Str(graph,"stderr").Trim();
+        if(why==""){why=body;}
+        if(why.Len()>768){why=why.Substr(0,768);}
+        return "Module graph: "+why;
+    }
+    p.Write(work+"/graph.json",body);
+    var target=p.target;if(web){target="server";}
+    var slot="";var key="";
+    if(reuse){
+        let inputs=Args(p,"key");inputs.Push("graph.json");inputs.Push("app");
+        inputs.Push(store.Digest(p.bin));inputs.Push(store.Target()+"|--strip-editor");
+        let result=Sys.Exec(tool,inputs,work);
+        if(Json.AsI64(Json.Get(result,"code"))!=0){return "Invalid module cache key";}
+        key=store.Str(Json.Parse(store.Str(result,"stdout")),"key");
+        if(key.Len()!=64 || key.Contains("/") || key.Contains("..")){return "Invalid module cache key";}
+        slot=store.Root()+"/wbc/"+key;
+        store.Text(report,"key",key);Json.Put(report,"cacheHit",Json.FromBool(false));
+        let payload=work+"/modules";
+        if(LoadCache(slot,payload,key)){
+            let probe=Args(p,"manifest");probe.Push("graph.json");probe.Push("modules");probe.Push(p.number);
+            let built=Sys.Exec(tool,probe,work);
+            if(Json.AsI64(Json.Get(built,"code"))==0 && store.Run(tool,["verify","modules"],work)==""){
+                Json.Put(report,"cacheHit",Json.FromBool(true));return "";
+            }
+        }
+        for file in ["gameplay.wanglib","gameplay.pack.json","modules.json"]{
+            if(store.File(payload+"/"+file) && !store.Ok(Sys.FsRemove(payload+"/"+file))){return "Cannot discard invalid module data";}
+        }
+    }
+    p.Run(p.bin,["build-lib","app","-o","modules/gameplay.wanglib","--target",target,"--strip-editor"],work);
+    if(p.error!=""){return "Game compilation: "+p.error;}
+    let manifest=Args(p,"manifest");manifest.Push("graph.json");manifest.Push("modules");manifest.Push(p.number);
+    p.Run(tool,manifest,work);
+    if(p.error!=""){return "Module verification: "+p.error;}
+    p.Run(tool,["verify","modules"],work);
+    if(reuse && p.error==""){PublishCache(slot,work+"/modules",key);}
+    return p.error;
+}

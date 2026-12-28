@@ -1,13 +1,19 @@
 # Changelog
 
-## Unreleased
-
 ## 0.4.12
+
+- Add independent debug, info, warn and error controls, platform logging and optional DebugConsole. Download example projects on demand using HTTPS or Git.
+- Include the new engine ownership fixes, controller and rendering updates, and the offline Spine2D example in the source release.
+
+- Build the desktop distribution and run focused tests through `tools/be.wang`. Verify the extracted ZIP, paired VM and native test counts, and isolated Download Center behavior.
+- Run Windows and Linux update checks and a local CDN transfer test through the Wang Kiri driver. Export WeChat and Douyin projects using the Web SDK and the existing Node packager.
+
+- Remove the PowerShell launcher, compiler payloads and desktop Embed libraries from Full. Download Center installs verified Wang compiler and Web SDK assets by platform. Windows Embed is optional on Windows x64.
 
 - Run Spine JSON and SKEL characters directly in Wang. Importing assets, playing the game and exporting a Mac presenter require neither an official runtime download nor JavaScriptCore. The optional Mac comparison tests use pinned reference libraries outside the game.
 - Solve IK, transform, path, slider and physics constraints in authored order. Sample springs at their authored rate with a fixed 60 Hz game clock. Mix and queue animation tracks, drive targets, process events and render clipped meshes and sequences.
 - Compare 334 playback cases over 40,955 frames and check 2,289,126 indexed draw vertices against the independent Mac reference. [Reproduction, compatibility and limits](https://github.com/neko233-com/BlackEngine/blob/v0.4.12/docs/Spine.md)
-- Select an existing model again to migrate unmodified 0.4.11 Wang modules. The PowerShell importer saves the old generated library under the project's build directory. Changed project code stays untouched.
+- Select an existing model again to migrate unmodified 0.4.11 Wang modules. The source migration tool saves the old generated library under the project's build directory. Changed project code stays untouched.
 
 ## 0.4.11
 
@@ -25,10 +31,16 @@
 - Spawn and control multiple Live2D GameObjects in mobile games. Android Vulkan and iOS Metal draw directly inside the scene pass. Use sprite insertion points in 2D, camera transforms and mesh occlusion in 3D. [Wang examples](https://github.com/neko233-com/BlackEngine/blob/v0.4.10/packages/BlackEngine-Live2D/README.md)
 - Anchor a VTuber presenter to the lower left of the UI. Drive mouth opening and expressions from Wang, normalized voice levels or PCM16 audio.
 - Reuse frame buffers and model textures, and interpolate between completed game states for smoother presentation. Physics still advances in fixed 1/60 second steps. Live2D remains off by default.
-- Build Android and iOS games from the macOS arm64 ZIP without a BlackEngine or Wang checkout. This package includes both verified mobile Wang runtimes. Use PowerShell 7.7 or later and install the required platform tools. Signed iOS archives require Xcode and an Apple development team.
+- Export Web, APK, AAB and Xcode projects directly from the Wang CLI or Build Support without PowerShell. Download Center installs separate Web, Android, iOS and Live2D components. Android outputs use development signing. Xcode handles Apple signing.
+- Compile particle emitters, post-processing volumes and Live2D controllers from project settings. The desktop player renders these effects before DebugConsole.
+
+- Use the native Wang CLI for new projects, HTTPS demo templates, checks and standard desktop builds. The editor prepares Wang in the background.
+- Manage separate tools and mobile components from Download Center or `be download`. Independent downloads run concurrently. Reinstall verifies the new files before replacing the previous version. Removal is limited to BE-managed installations.
 
 ## 0.4.9
 
+- Desktop releases use a single Full package. The editor includes wang-gui and one copy of each font. Fetch the compiler on demand and initialize demos from Git or HTTPS.
+- Open File → Platform Build Settings → Build Support to check dependencies, install Android or iOS support and build a gameplay project. The CLI equivalents are `be platform` and `be player`. Mobile runtimes ship as separate, versioned archives.
 - Control a Live2D model from the Wang session in Android and iOS games. Load the selected model, play motions, mix expressions and change parameters, position, scale, rotation and opacity. See the [game example](https://github.com/neko233-com/BlackEngine/blob/v0.4.9/packages/BlackEngine-Live2D/README.md).
 - Render through an optional native OpenGL ES 3 overlay on the Vulkan and Metal players. The package is off by default. Enabled builds use the verified open-source Purism Core evaluator and work offline.
 - Simulate physics3 chains at 60 Hz in mobile games and desktop preview. The solver supports weighted parameter inputs, gravity, wind, particle constraints and angular output. One model per session is supported. Advanced offscreen compositing remains unsupported.

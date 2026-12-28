@@ -1,0 +1,148 @@
+// Standalone Metal functions for a moving radiance field and hybrid
+// reflections. Include after metal_stdlib. All input colours are linear.
+// Vertex stream is three float4 records (position, normal, material).
+// Material alpha is the layer priority for overlapping diffuse surfaces.
+@Version("1")
+
+pub fn Supported(x:int32,y:int32,z:int32,cell:float64) -> bool {
+    return x>=4 && x<=256 && y>=4 && y<=256 && z>=4 && z<=256 &&
+        x*y*z<=524288 && cell>=0.01 && cell<=100.0;
+}
+
+pub fn Source()->string {
+    return r#"
+struct BEGrid {
+    float4 origin;  // xyz minimum, w = inverse cell size
+    uint4 dims;     // xyz voxel count
+};
+inline uint beIndex(uint3 p,uint3 dims){return p.x+dims.x*(p.y+dims.y*p.z);}
+inline float3 beUVW(float3 p,constant BEGrid& g){
+    return (p-g.origin.xyz)*g.origin.w/float3(g.dims.xyz);
+}
+
+// Conservative budget per triangle. Clear occupancy before dispatch.
+// Overlap order is independent of the GPU schedule. Emissive samples
+// outrank diffuse ones. Low bytes store RGB, high byte stores priority.
+kernel void beVoxelize(device const float4* vertices [[buffer(0)]],
+                       constant BEGrid& g [[buffer(1)]],
+                       device atomic_uint* occupancy [[buffer(2)]],
+                       uint id [[thread_position_in_grid]]){
+    uint j=id*9;
+    float3 a=(vertices[j].xyz-g.origin.xyz)*g.origin.w;
+    float3 b=(vertices[j+3].xyz-g.origin.xyz)*g.origin.w;
+    float3 c=(vertices[j+6].xyz-g.origin.xyz)*g.origin.w;
+    float3 hi=max(a,max(b,c)),lo=min(a,min(b,c));
+    if(any(hi<0)||any(lo>=float3(g.dims.xyz)))return;
+    float3 rgb=clamp(vertices[j+2].xyz,0.f,7.99f);
+    float peak=max(rgb.x,max(rgb.y,rgb.z));
+    uint3 u=uint3(rgb*31.875+.5);
+    uint priority=peak>1.f?uint(128+peak*15):uint(1+clamp(vertices[j+2].w,0.f,1.5f)*64+peak*24);
+    uint material=u.x|(u.y<<8)|(u.z<<16)|(priority<<24);
+    float3 extent=hi-lo;
+    uint n=uint(clamp(ceil(1.6*max(extent.x,max(extent.y,extent.z))),1.f,64.f));
+    float3 s=(b-a)/float(n),t=(c-a)/float(n);
+    for(uint i=0;i<=n;i++)for(uint k=0;k<=n-i;k++){
+        int3 p=int3(floor(a+float(i)*s+float(k)*t));
+        if(all(p>=0)&&all(p<int3(g.dims.xyz)))
+            atomic_fetch_max_explicit(occupancy+beIndex(uint3(p),g.dims.xyz),material,memory_order_relaxed);
+    }
+}
+
+inline float3 beMaterial(uint packed){
+    return float3(uint3(packed,packed>>8,packed>>16)&255u)*(8.f/255.f);
+}
+
+// Jacobi transport, seeded by a separate, immutable direct-light field.
+// Surface cells attenuate incoming radiance by their own albedo. Air
+// cells never inject light. Explicit zero boundary, no wrap-around.
+kernel void beTransport(texture3d<half,access::read> src [[texture(0)]],
+                        texture3d<half,access::write> dst [[texture(1)]],
+                        texture3d<half,access::read> direct [[texture(2)]],
+                        device const uint* occupancy [[buffer(0)]],
+                        constant BEGrid& g [[buffer(1)]],
+                        uint3 p [[thread_position_in_grid]]){
+    half4 base=direct.read(p);
+    half3 sum=0;
+    if(p.x>0)sum+=src.read(p-uint3(1,0,0)).rgb;
+    if(p.y>0)sum+=src.read(p-uint3(0,1,0)).rgb;
+    if(p.z>0)sum+=src.read(p-uint3(0,0,1)).rgb;
+    if(p.x+1<g.dims.x)sum+=src.read(p+uint3(1,0,0)).rgb;
+    if(p.y+1<g.dims.y)sum+=src.read(p+uint3(0,1,0)).rgb;
+    if(p.z+1<g.dims.z)sum+=src.read(p+uint3(0,0,1)).rgb;
+    half3 albedo=half3(.95h);
+    if(base.a>0)albedo=half3(min(beMaterial(occupancy[beIndex(p,g.dims.xyz)]),.82f));
+    dst.write(half4(base.rgb+albedo*sum*(1.h/6.h),base.a),p);
+}
+
+constexpr sampler beLinear(filter::linear,address::clamp_to_edge);
+constexpr sampler bePoint(filter::nearest,address::clamp_to_edge);
+inline float3 beProbe(float3 r,texture2d_array<half> env){
+    float3 a=abs(r);
+    uint face;
+    float2 q;
+    if(a.x>=a.y && a.x>=a.z){face=r.x>0?0:1;q=float2(-sign(r.x)*r.z,r.y)/a.x;}
+    else if(a.y>=a.z){face=r.y>0?2:3;q=float2(r.x,-sign(r.y)*r.z)/a.y;}
+    else{face=r.z>0?4:5;q=float2(sign(r.z)*r.x,r.y)/a.z;}
+    return float3(env.sample(beLinear,q*float2(.5,-.5)+.5,face).rgb);
+}
+
+// Reconstruct linear light from the mirrored view. Alpha is coverage.
+inline float3 bePlanar(texture2d<half> image,float2 uv,float blur,float3 fallback){
+    float2 step=blur/float2(image.get_width(),image.get_height());
+    half4 a=image.sample(beLinear,uv);
+    half4 b=image.sample(beLinear,uv+step);
+    half4 c=image.sample(beLinear,uv-step);
+    float4 value=float4(a*.5h+(b+c)*.25h);
+    return value.rgb+fallback*(1.-saturate(value.a));
+}
+
+// Camera space, +Z forward. Input is linear HDR with forward depth
+// in alpha (zero = sky). Confidence decreases near viewport edges.
+inline float4 beScreenTrace(float3 p,float3 ray,float2 focal,texture2d<half> scene){
+    float previous=.06;
+    for(int i=0;i<15;i++){
+        float t=.12+.085*i+.085*i*i;
+        float3 point=p+ray*t;
+        if(point.z<.12)break;
+        float2 uv=.5+float2(.5,-.5)*point.xy*focal/point.z;
+        if(any(uv<=0)||any(uv>=1))break;
+        float z=float(scene.sample(bePoint,uv).a);
+        float delta=point.z-z;
+        if(z>0 && delta>=0 && delta<.12+.19*i){
+            float low=previous,high=t;
+            for(int j=0;j<3;j++){
+                float mid=(low+high)*.5;
+                point=p+ray*mid;
+                uv=.5+float2(.5,-.5)*point.xy*focal/point.z;
+                z=float(scene.sample(bePoint,uv).a);
+                if(z>0 && point.z>=z)high=mid;else low=mid;
+            }
+            point=p+ray*high;
+            uv=.5+float2(.5,-.5)*point.xy*focal/point.z;
+            float4 hit=float4(scene.sample(bePoint,uv));
+            if(hit.a>0 && abs(point.z-hit.a)<.085+.027*high){
+                float2 edge=min(uv,1-uv);
+                return float4(hit.rgb,saturate(min(edge.x,edge.y)*15)*smoothstep(.09,.36,high));
+            }
+        }
+        previous=t;
+    }
+    return 0;
+}
+
+// Trace short off-screen rays against occupancy before falling back to
+// the distant probe. Avoid interpolating occupancy across thin walls.
+inline float3 beFieldTrace(float3 pos,float3 ray,texture3d<half> field,
+                          constant BEGrid& g,float3 fallback){
+    float3 uv=beUVW(pos,g);
+    float3 step=ray*.85/float3(g.dims.xyz);
+    for(int i=0;i<20;i++){
+        uv+=step;
+        if(any(uv<=0)||any(uv>=1))break;
+        half4 cell=field.sample(bePoint,uv);
+        if(cell.a>.5h)return mix(fallback,float3(cell.rgb),.68f);
+    }
+    return fallback;
+}
+"#;
+}

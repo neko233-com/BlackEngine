@@ -1,12 +1,9 @@
-// BlackEngine — Android Player（APK / 可选 AAB），需 Windows + pwsh 7.5+ + Android SDK/NDK + JDK。
-// 发布签名：由 BuildWorld 项目/全局 secret 环境变量提供 BE_KEYSTORE（keystore 文件路径）与 BE_KEY_ALIAS；
-// 流水线不接收/不转发口令，无 TTY 的构建默认走开发证书包。
 import { definePipeline, parameter, step, stage } from '@buildworld/pipeline'
 
 export default definePipeline({
   name: 'blackengine-android',
   description: 'BlackEngine Android APK/AAB pipeline',
-  artifacts: ['build/ci/*.json', 'build/ci/artifacts/*/*', 'build/ci/hot/*', 'build/ci/*/*.json', 'build/ci/*/artifacts/*/*', 'build/ci/*/hot/*'],
+  artifacts: ['build/ci/**/*.json', 'build/ci/**/artifacts/**/*', 'build/ci/artifacts/*/*', 'build/ci/hot/*', 'build/ci/*/*.json', 'build/ci/*/artifacts/*/*', 'build/ci/*/hot/*'],
   timeoutSec: 10800,
   disableConcurrent: true,
   parameters: [
@@ -28,27 +25,11 @@ export default definePipeline({
     parameter('KEY_ALIAS', 'string', { default: '', description: '可选：keystore key alias（非机密，secret BE_KEY_ALIAS 优先）' }),
   ],
   stages: [
-    stage('host-check', step('android-host', 'pwsh', `
-$ErrorActionPreference = 'Stop'
-$v = [version]$PSVersionTable.PSVersion
-Write-Host "pwsh $($v.ToString())"
-if (-not $IsWindows) { Write-Error 'Windows host required for Android packer'; exit 1 }
-if ($v -lt [version]'7.5') { Write-Error 'pwsh >= 7.5 required'; exit 1 }
+    stage('ci', step('wang-dispatch', 'bash', `
+set -eu
+compiler="$WANG_EXE"
+test -f "$compiler"
+exec "$compiler" run tools/be.wang -- ci run --stage-env ANDROID_STAGE
 `)),
-    stage('ci', step('dispatcher', 'pwsh', `
-$ErrorActionPreference = 'Stop'
-$pwsh = if ([Environment]::ProcessPath) { [Environment]::ProcessPath } else { (Get-Process -Id $PID).Path }
-if ($env:ANDROID_SDK) { $env:ANDROID_HOME = $env:ANDROID_SDK }
-if ($env:ANDROID_NDK) { $env:ANDROID_NDK_HOME = $env:ANDROID_NDK }
-if ($env:KEY_ALIAS -and -not $env:BE_KEY_ALIAS) { $env:BE_KEY_ALIAS = $env:KEY_ALIAS }
-$a = @('run', '-Stage', $env:ANDROID_STAGE, '-Env', $env:DEPLOY_ENV, '-Jobs', $env:JOBS)
-if ($env:PROJECT_DIR) { $a += @('-Project', $env:PROJECT_DIR) }
-if ($env:VERSION) { $a += @('-Version', $env:VERSION) }
-if ($env:UPDATE_URL) { $a += @('-UpdateUrl', $env:UPDATE_URL) }
-if ($env:PUBLIC_KEY) { $a += @('-PublicKey', $env:PUBLIC_KEY) }
-if ($env:APP_BUNDLE -eq 'true') { $a += '-AppBundle' }
-& $pwsh -NoProfile -NonInteractive -File ci/blackengine-ci.ps1 @a
-exit $LASTEXITCODE
-`), { dependsOn: ['host-check'] }),
   ],
 })

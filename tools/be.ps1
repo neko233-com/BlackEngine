@@ -1,4 +1,5 @@
 # be — BlackEngine one-stop local CLI (no CI, no MSVC required for the Cranelift path).
+#   be template init <demo name | git URL | ZIP URL> PROJECT [--git | --http]
 #   be init PROJECT | init template [2d|3d|hd2d PROJECT] | init PROJECT --template 2d|3d|hd2d
 #   be modules init PROJECT | plan PROJECT [LEVEL [PLATFORM]] | build PROJECT NEW_DIRECTORY [LEVEL [PLATFORM]]
 #   be modules verify PLAYER_OR_DIR | check-update PLAYER_OR_DIR CANDIDATE_DIRECTORY
@@ -14,6 +15,7 @@
 #   be shader [verify|lint|sources|probe] [-RequireGpu]   2D shader suite / diagnostics (host-routed)
 #   be hot [-IncludeLive] [-IncludeSchema] [-Project P]   local signed hot-update verification loop
 #   be unit tab_strip:drag_scroll,docktree:group_merge    reviewed editor units
+#   be demo list | fetch NAME [http|git] [ORIGIN] | clone HTTPS_URL NEW_DIRECTORY
 #   be demo reef|dungeon|pet [check|play|proof] [reef-profile.json]
 #   be demo pet status|desktop|solid|shaped
 #   be model check|proof|play FILE.pmx|FILE.pmd [--motion FILE.vmd]
@@ -31,6 +33,8 @@
 #   be remote serve|config|submit|request|artifact [...]   intranet remote build service / client
 #   be update check|latest|<version>|rollback [version] [--dry-run]   explicit self-update / rollback
 #   be sdk list|status|ensure [MACRO|all] [--dry-run]   optional sibling SDK repos (Unity-UPM style)
+#   be platform list | status [desktop|android|ios] | install TARGET [--mirror DIR_OR_HTTPS] [--accept-licenses] [--simulator]
+#   be player macos|windows|web|apk|aab|ios PROJECT [OUT]
 #   be android plan|status|ensure | embed plan|status|build    local native Android toolchain
 #   be libraries   resolve official Wang libraries from current compiler install
 #   be library list PACKAGE | verify PACKAGE GROUP | import PACKAGE GROUP PROJECT | export PACKAGE NEW_DIRECTORY [RESOURCE ...]
@@ -49,6 +53,7 @@
 #   be cui panels PROJECT/Editor [STEPS.tsv] [matrix]    check panel breakpoints
 #   be cui styles PROJECT/Editor [matrix]   inspect workspace and admin CSS
 #   be cui docking STEPS.tsv [matrix]   full editor layout recording
+#   be wang status|download|verify [--mirror HTTPS_BASE_OR_DIR] [--offline]
 #   be setup [--mirror HTTPS_BASE_OR_DIR] [--jobs 1..4] [--offline] [--verify]
 #   be plugin inspect|fetch URL [--tag TAG | --branch BRANCH] [--mirror URL] [--commit SHA --into DIR]
 #   be plugin batch LOCK.json --into DIR [--jobs 1..4]
@@ -109,10 +114,24 @@ switch ($Command.ToLower()) {
         if ($LASTEXITCODE) {throw "be target failed ($LASTEXITCODE)"}
         return
     }
+    "template" {
+        if (!$Rest.Count -or $Rest[0] -eq 'list') {
+            $list=& "$root/tools/be.ps1" demo list | ConvertFrom-Json
+            ConvertTo-Json -InputObject @($list | Where-Object name -ne 'lessons') -Compress
+            return
+        }
+        if ($Rest[0] -ne 'init') {throw 'Usage: be template init SOURCE PROJECT [--git | --http]'}
+        & "$root/tools/init-template.ps1" -Tokens @($Rest | Select-Object -Skip 1)
+        return
+    }
     "init" {
         $cli = "$root/tools/templates.ps1"
         if (!$Rest.Count -or ($Rest.Count -eq 1 -and $Rest[0] -eq 'template')) {
             & $cli -Action Profiles
+            return
+        }
+        if ($Rest.Count -ge 3 -and $Rest[0] -eq 'template') {
+            & "$root/tools/init-template.ps1" -Tokens @($Rest | Select-Object -Skip 1)
             return
         }
         if ($Rest.Count -eq 1) {
@@ -130,16 +149,11 @@ switch ($Command.ToLower()) {
             if ($inputName -cmatch '^[1-3]$') { $name = $rows[[int]$inputName - 1].id }
             elseif ($inputName -in $rows.id) { $name = $inputName }
             else { throw "$title (1, 2, 3)" }
-        } elseif ($Rest.Count -eq 3 -and $Rest[0] -eq 'template') {
-            $name = $Rest[1]
-            $destination = $Rest[2]
         } elseif ($Rest.Count -eq 3 -and $Rest[1] -eq '--template') {
             $name = $Rest[2]
             $destination = $Rest[0]
         } else { throw 'Usage: be init template [2d|3d|hd2d PROJECT] | be init PROJECT --template NAME' }
-        . "$root/templates/render-presets.ps1"
-        $preset = Get-BeRenderPreset $name
-        & $cli -Action Create -Id $preset.source -Project $destination -ScenePreset gameplay -RenderPreset $preset.id
+        & "$root/tools/init-template.ps1" -Tokens @($name,$destination)
     }
     "plugin" {
         if (![IO.File]::Exists("$root/tools/plugin.ps1")) { throw 'Downloader unavailable. Select Full or include -WithDownloader in the desktop build.' }
@@ -232,6 +246,21 @@ switch ($Command.ToLower()) {
         finally { Pop-Location }
         return
     }
+    { $_ -in 'wang','compiler' } {
+        $usage='be wang status|download|verify [--mirror HTTPS_BASE_OR_DIR] [--offline]'
+        $options=@{Action='Status'}
+        if ($Rest.Count) {
+            if ($Rest[0] -notin 'status','download','verify') { throw $usage }
+            $options.Action=$Rest[0]
+        }
+        for ($i=1;$i -lt $Rest.Count;$i++) {
+            if ($Rest[$i] -ceq '--offline') { $options.Offline=$true }
+            elseif ($Rest[$i] -ceq '--mirror' -and $i+1 -lt $Rest.Count) { $options.Mirror=$Rest[++$i] }
+            else {throw $usage}
+        }
+        & "$root/tools/wang-compiler.ps1" @options
+        return
+    }
     "setup" {
         $options=@{}
         for ($i=0;$i -lt $Rest.Count;$i++) {
@@ -267,7 +296,38 @@ switch ($Command.ToLower()) {
         & "$root/tools/model-preview.ps1" @options
     }
     "demo" {
-        $usage='Usage: be demo reef|dungeon|pet [check|play|proof] [reef-profile.json] or be demo pet status|desktop|solid|shaped'
+        $sourceTool="$root/tools/demo-source.ps1"
+        if ($Rest.Count -and $Rest[0] -ceq 'init') {
+            & "$root/tools/init-template.ps1" -Tokens @($Rest | Select-Object -Skip 1)
+            return
+        }
+        if ($Rest.Count -eq 1 -and $Rest[0] -ceq 'list') {
+            $lock=Get-Content "$root/templates/demos.lock.json" -Raw | ConvertFrom-Json -AsHashtable
+            $rows=@(foreach ($name in $lock.demos.Keys) { & $sourceTool -Name $name })
+            foreach ($id in $lock.projects.Keys) {
+                $rows+=[ordered]@{name=$id;revision=$lock.projects[$id].revision;repository="https://github.com/neko233-com/$($lock.projects[$id].repo).git";init="be demo init $id NEW_DIRECTORY"}
+            }
+            ConvertTo-Json -InputObject $rows -Compress
+            return
+        }
+        if ($Rest.Count -ge 2 -and $Rest.Count -le 4 -and $Rest[0] -ceq 'fetch') {
+            $options=@{Action='Fetch';Name=$Rest[1]}
+            if ($Rest.Count -ge 3) { $options.Transport=$Rest[2] }
+            if ($Rest.Count -eq 4) { $options.Origin=$Rest[3] }
+            & $sourceTool @options | ConvertTo-Json -Compress
+            return
+        }
+        if ($Rest.Count -eq 3 -and $Rest[0] -ceq 'clone') {
+            if ($env:BLACKENGINE_OFFLINE -ceq '1') {throw 'Demo clone requires network access'}
+            if ($Rest[1] -cnotmatch '\Ahttps://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/-]+\z') {throw 'Specify an HTTPS repository URL without credentials'}
+            $dest=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Rest[2])
+            if ([IO.Path]::Exists($dest)) {throw 'Choose a new demo directory'}
+            $git=(Get-Command git -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source
+            & $git -c "core.hooksPath=$dest/.git/no-hooks" clone --depth 1 --no-recurse-submodules -- $Rest[1] $dest
+            if ($LASTEXITCODE) {throw 'Git demo clone failed'}
+            return
+        }
+        $usage='Usage: be demo list | fetch NAME [http|git] [ORIGIN] | clone HTTPS_URL NEW_DIRECTORY | be demo reef|dungeon|pet [check|play|proof] [reef-profile.json] or be demo pet status|desktop|solid|shaped'
         if ($Rest.Count -lt 1 -or $Rest.Count -gt 3 -or $Rest[0] -cnotin 'reef','dungeon','pet') {throw $usage}
         $id=$Rest[0]
         $mode=if ($Rest.Count -ge 2) {$Rest[1]} else {'check'}
@@ -292,11 +352,19 @@ switch ($Command.ToLower()) {
             if ($native) {
                 $app=[pscustomobject]@{Exe=[IO.FileInfo]::new($native.path);Cached=$false;CacheBypass='prebuilt';ElapsedMs=0;CompileMs=0;Sha256=$native.sha256}
             } else {
-                if (!(Resolve-BeRegularFile $entry $folder)) {throw "This installation does not include $id. Select the complete desktop profile."}
+                $demoRoot=$root
+                $installed=[bool](Get-BeInstalledBundle)
+                if ($installed) { $null=& $sourceTool -Name $id -Action Require }
                 $wang=Get-Wang
+                if ($installed) {
+                    $demoRoot="$work/source"
+                    $folder=Join-Path $demoRoot ([IO.Path]::GetRelativePath($root,$folder))
+                    & $sourceTool -Name $id -Action Stage -Destination $demoRoot
+                }
+                if (!(Resolve-BeRegularFile $entry $folder)) {throw "Missing demo entry: $folder/$entry"}
                 Push-Location -LiteralPath $folder
                 try {
-                    $app=Invoke-BeBuildBin -Wang $wang -Root $root -Entry $entry -OutDir "$work/bin" -LockedGui -RequireOwnership -SlotWaitSeconds 30 -TimeoutSeconds 300 -ExtraArgs @('--backend','native','--no-plugins')
+                    $app=Invoke-BeBuildBin -Wang $wang -Root $demoRoot -Entry $entry -OutDir "$work/bin" -LockedGui:(!$installed) -RequireOwnership -SlotWaitSeconds 30 -TimeoutSeconds 300 -ExtraArgs @('--backend','native','--no-plugins')
                 } finally {Pop-Location}
             }
             $parameters=@($modes[$mode])
@@ -760,6 +828,10 @@ switch ($Command.ToLower()) {
         finally { Pop-Location }
     }
     "build" {
+        if ($Rest.Count -ge 2 -and $Rest[0] -in 'windows','macos','web','ios','apk','aab','android','linux') {
+            & "$root/tools/be.ps1" player @Rest
+            return
+        }
         $opts = @{}
         $i = 0
         while ($i -lt $Rest.Count) {
@@ -967,17 +1039,29 @@ switch ($Command.ToLower()) {
         if($sub -ceq 'embed'){
             $embedAction=if($Rest.Count -gt 1){$Rest[1]}else{'status'}
             if($embedAction -cnotin @('plan','status','build') -or $Rest.Count -gt 2){throw 'Usage: be android embed plan|status|build'}
+            if (Get-BeInstalledBundle) {
+                $mode=if ($embedAction -eq 'build') {'Install'} else {'Status'}
+                & "$root/tools/platform-runtime.ps1" -Target android -Action $mode | ConvertTo-Json -Depth 6 -Compress
+                return
+            }
             & "$root/tools/android/build-embed.ps1" -Action $embedAction -Root $root
             if($LASTEXITCODE){exit $LASTEXITCODE}
             return
         }
         if($sub -cnotin @('plan','status','ensure') -or $Rest.Count -gt 1){throw 'Usage: be android plan|status|ensure | embed plan|status|build'}
-        & "$root/tools/android/ensure-toolchain.ps1" -Action $sub -Root $root
+        if (Get-BeInstalledBundle) {
+            if ($sub -eq 'ensure') { & "$root/tools/platform-setup.ps1" -Target android -Action Install; return }
+            . "$root/tools/wang.ps1"
+            & "$root/tools/android/ensure-toolchain.ps1" -Action $sub -Root (Get-BeAndroidRoot)
+        } else { & "$root/tools/android/ensure-toolchain.ps1" -Action $sub -Root $root }
         if($LASTEXITCODE){exit $LASTEXITCODE}
         return
     }
     "remote" {
-        $sub=if($Rest.Count){$Rest[0]}else{'serve'}
+        $sub=if($Rest.Count){$Rest[0]}else{'config'}
+        if (![IO.File]::Exists("$root/tools/remote-build.ps1")) {
+            throw 'Remote CI hosting is not installed with the editor. Use Build Config to register an existing worker.'
+        }
         if ($sub -cnotin @('serve','config','submit','request','artifact')) {
             throw 'Usage: be remote serve|config|submit|request|artifact [options]'
         }
@@ -1087,6 +1171,6 @@ switch ($Command.ToLower()) {
             ForEach-Object { "  $($_.Name)  $([math]::Round($_.Length/1MB,2)) MB" }
     }
     default {
-        "usage: be <editor inspect PROJECT agent|editor inspect PROJECT studio|editor preview PROJECT studio --recipe JSON|editor patch PROJECT studio --recipe JSON --expect SHA --expect-next SHA|editor inspect PROJECT scene --query TEXT|editor preview PROJECT game|scene --expect SHA ...|asmdef validate DIR|asmdef prune DIR --entries a,b|demo reef|dungeon|pet [check|play|proof]|ide [open] vscode|openidea ...|ide tasks ...|asset vfx PROJECT ASSET ...|asset live2d PROJECT ASSET [--sample MS]|audit check PROJECT REGION/VENDOR|audit stage PROJECT REGION/VENDOR NEW_DIRECTORY|library list|verify|import|export ...|assetbundle pack|list|read ...|serve -Project DIR [-Mode feed|cdn|auto|static] [-Port 6570]|-Root DIR [-Port 6570]|pm [build|test|open PROJECT]|table WORKBOOK.xlsx SHEET|cui texture INPUT.png FORMAT NEW.ktx|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|sync|push|impact [SOURCE ...]|dev [SELECTOR ...]|unit SELECTOR ...|test auto/SELECTOR ...|shader [verify|lint|sources|probe]|hot [-IncludeLive] [-IncludeSchema] [-Project P]|agent tools|resources|resource URI|stats|call TOOL [JSON]|batch JSON|pack [text]|render [mode]|pack [plan] [msi]|ci plan|pack|project|verify [--target T] [--version V] [--project P] [--plan]|remote serve|config|submit|request|artifact [options]|update check|latest|<version>|rollback [version]|sdk list|status|ensure [MACRO|all] [--dry-run]|android plan|status|ensure|embed plan|status|build|libraries|shots|verify-shots|tween open/sample/shot/smoke|status>"
+        "usage: be <editor inspect PROJECT agent|editor inspect PROJECT studio|editor preview PROJECT studio --recipe JSON|editor patch PROJECT studio --recipe JSON --expect SHA --expect-next SHA|editor inspect PROJECT scene --query TEXT|editor preview PROJECT game|scene --expect SHA ...|asmdef validate DIR|asmdef prune DIR --entries a,b|template init SOURCE PROJECT [--git|--http]|demo list|init NAME PROJECT|fetch NAME [http|git] [ORIGIN]|clone HTTPS_URL NEW_DIRECTORY|demo reef|dungeon|pet [check|play|proof]|ide [open] vscode|openidea ...|ide tasks ...|asset vfx PROJECT ASSET ...|asset live2d PROJECT ASSET [--sample MS]|audit check PROJECT REGION/VENDOR|audit stage PROJECT REGION/VENDOR NEW_DIRECTORY|library list|verify|import|export ...|assetbundle pack|list|read ...|serve -Project DIR [-Mode feed|cdn|auto|static] [-Port 6570]|-Root DIR [-Port 6570]|pm [build|test|open PROJECT]|table WORKBOOK.xlsx SHEET|cui texture INPUT.png FORMAT NEW.ktx|cui canvas-gpu INPUT.canvas NEW.png [tick=N] [verify]|preview|cui [panels PROJECT/Editor [STEPS.tsv] [matrix]|layout FILE.bel [matrix]|docking STEPS.tsv [matrix]|input STEPS.tsv|verify-input STEPS.tsv REPORT.json|material|model OBJ|animation OBJ CLIP|audio FILE.wav|canvas FILE.canvas|mix TRACK=FILE.wav ...] [commands...]|editor [build|smoke|project-directory]|sandbox [admin|shots|smoke]|maintain|build|build-all|sync|push|impact [SOURCE ...]|dev [SELECTOR ...]|unit SELECTOR ...|test auto/SELECTOR ...|shader [verify|lint|sources|probe]|hot [-IncludeLive] [-IncludeSchema] [-Project P]|agent tools|resources|resource URI|stats|call TOOL [JSON]|batch JSON|pack [text]|render [mode]|pack [plan] [msi]|ci plan|pack|project|verify [--target T] [--version V] [--project P] [--plan]|remote serve|config|submit|request|artifact [options]|update check|latest|<version>|rollback [version]|sdk list|status|ensure [MACRO|all] [--dry-run]|android plan|status|ensure|embed plan|status|build|libraries|shots|verify-shots|tween open/sample/shot/smoke|status>"
     }
 }

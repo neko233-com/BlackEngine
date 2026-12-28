@@ -1,0 +1,247 @@
+import "DownloadStore.wang" as store;
+import "Host.wang" as host;
+import "AndroidSetup.wang" as android;
+import os;
+@Version("1")
+
+fn AppleTools()->string{
+    let developer=host.Getenv("DEVELOPER_DIR");
+    if(developer!="" && store.Safe(developer) && host.Exists(developer+"/usr/bin/xcodebuild")){return developer;}
+    return "/Applications/Xcode.app/Contents/Developer";
+}
+fn SystemTool(id:string)->bool{return id=="xcode" || id=="simulator";}
+fn SystemVersion(d:store.Item)->string{
+    if(d.id!="node"){return "";}
+    let names:List<string> = List.New();
+    if(host.IsWindows()){
+        let base=host.Getenv("ProgramFiles");
+        if(!base.EndsWith(":") && base.Len()>3){
+            names.Push(base+"\\nodejs\\node.exe");
+        }
+    }else{
+        for path in ["/opt/homebrew/bin/","/usr/local/bin/","/usr/bin/"]{names.Push(path+d.id);}
+    }
+    for name in names{
+        if(!host.Exists(name)){continue;}
+        let r=Sys.Exec(name,["--version"],d.engine);
+        let version=store.Str(r,"stdout").Trim().Replace("v","");
+        let parts=version.Split(".");
+        if(parts.Len()!=3 || version.Contains("-") || version.Len()>20){continue;}
+        var numeric=true;
+        for part in version.Split("."){
+            if(part==""){numeric=false;}
+            for i in 0..part.Len(){if(!"0123456789".Contains(part.Substr(i as int32,1))){numeric=false;}}
+        }
+        if(!numeric){continue;}
+        let major=parts.Get(0).ToI64();let minor=parts.Get(1).ToI64();
+        if(d.id=="node" && (major>22 || (major==22 && minor>=15))){return version;}
+    }
+    return "";
+}
+pub fn Installed(d:store.Item)->bool{
+    if(!d.Available()){return false;}
+    if(d.id=="xcode"){
+        let dev=AppleTools();
+        if(!host.Exists(dev+"/usr/bin/xcodebuild")){return false;}
+        return store.Run(dev+"/usr/bin/xcodebuild",["-checkFirstLaunchStatus"],d.engine)=="" &&
+            store.Run("/usr/bin/env",["DEVELOPER_DIR="+dev,"/usr/bin/xcrun","--sdk","iphoneos","metal","--version"],d.engine)=="";
+    }
+    if(d.id=="simulator"){
+        if(!host.Exists(AppleTools()+"/usr/bin/xcodebuild")){return false;}
+        let r=Sys.Exec("/usr/bin/env",["DEVELOPER_DIR="+AppleTools(),"/usr/bin/xcrun","simctl","list","runtimes","available"],d.engine);
+        return store.Str(r,"stdout").Contains("iOS ");
+    }
+    if(d.id=="android-sdk" && !android.Complete(d.dir)){return false;}
+    return d.Check(d.dir);
+}
+fn PrepareSdk(d:store.Item,stage:string,work:string,mirror:string)->string{
+    let lock=Json.Parse(store.Read(d.engine+"/editor/wang-release.json"));
+    let info=Json.Parse(store.Read(stage+"/manifest.json"));
+    var target="wasm32-unknown-unknown";var format="wang-web-embed-sdk/1";
+    if(d.id=="windows-embed"){target="x86_64-pc-windows-msvc";format="wang-embed-sdk/1";}
+    if(store.Str(info,"format")!=format || store.Str(info,"target")!=target || store.Str(info,"version")!=d.version ||
+        store.Str(info,"source")!=store.Str(lock,"commit") || Json.AsI64(Json.Get(info,"abi_version"))!=2){
+        return "Wang SDK ABI or revision mismatch";
+    }
+    if(d.id=="windows-embed"){
+        if(store.Digest(stage+"/wang_embed.h")!=store.SdkHash(d.engine,d.id,"wang_embed.h")){return "Windows SDK header mismatch";}
+        return "";
+    }
+    if(Json.AsI64(Json.Get(info,"scratch_version"))!=1 || store.Digest(stage+"/wang_embed.h")!=store.Str(lock,"headerSha256") ||
+       store.Digest(stage+"/wang_embed_web.h")!=store.Str(lock,"webHeaderSha256") ||
+       store.Digest(stage+"/wang_embed.wasm")!=d.extra){return "Web SDK contents mismatch";}
+    // Upstream ships the gameplay VM in the compiler. Emit it from a fixed
+    // empty entry, never from a project, then verify the pinned runtime hash.
+    let compiler=store.Spec(d.engine,"wang");
+    if(!Installed(compiler)){
+        let args:List<string> = ["download","install","wang"];
+        if(mirror!="" && (mirror.StartsWith("https://") || store.File(mirror+"/"+compiler.file))){
+            args.Push("--mirror");args.Push(mirror);
+        }
+        let reply=Sys.Exec(store.Cli(d.engine),args,d.engine);
+        if(Json.Type(Json.Get(reply,"code"))!="int" || Json.AsI64(Json.Get(reply,"code"))!=0){
+            if(!store.Str(reply,"stdout").Contains("Component is busy")){return "Install the locked Wang compiler before Web SDK";}
+            let start=Time.NowMs();
+            while(!Installed(compiler) && Time.NowMs()-start<60000){Time.SleepMs(200);}
+        }
+        if(!Installed(compiler)){return "Wang compiler not ready. Retry after installation.";}
+    }
+    if(!store.Ok(Sys.FsWriteTextAtomic(work+"/Entry.wang","fn main()\{}\n"))){return "Cannot prepare Web runtime input";}
+    let program=compiler.dir+"/"+compiler.entry;
+    let error=store.Run(program,["build","Entry.wang","--target","wasm","-o","bundle"],work);
+    if(error!="" || store.Digest(work+"/bundle/wang_wasm.wasm")!=d.expected || !Installed(compiler)){
+        return "Compiler Web runtime mismatch. Check WANG_WASM_RUNTIME.";
+    }
+    if(!store.Ok(Sys.FsRename(work+"/bundle/wang_wasm.wasm",stage+"/wang_wasm.wasm"))){return "Cannot stage gameplay VM";}
+    return "";
+}
+fn Stage(d:store.Item,mirror:string,work:string)->string{
+    let stage=work+"/payload";
+    if(d.id=="android-sdk"){return android.Install(d,mirror,stage,work);}
+    if(d.id=="wang" && mirror!="" && store.Safe(mirror) && !store.File(mirror+"/"+d.file) && store.File(mirror+"/"+d.entry)){
+        if(!store.Ok(Sys.FsMkdir(stage))){return "Cannot stage compiler";}
+        for name in [d.entry,d.second]{
+            if(name!="" && (!store.Safe(mirror+"/"+name) || !store.Ok(Sys.FsCopy(mirror+"/"+name,stage+"/"+name)))){return "Missing compiler file "+name;}
+        }
+        if(!d.Check(stage)){return "Compiler mirror digest mismatch";}
+        return "";
+    }
+    let file=work+"/"+d.file;
+    let error=store.Get(d.engine,mirror,d.file,d.url,d.sha,file);
+    if(error!=""){return error;}
+    if(d.id=="live2d" || d.id=="live2d-web"){
+        if(!store.Ok(Sys.FsMkdir(stage))){return "Cannot stage Live2D runtime";}
+        let files:List<string> = [d.inner+"/"+d.entry,d.inner+"/LICENSE"];
+        if(d.id=="live2d"){files.Push(d.inner+"/bundle/PurismCoreBundle.h");}
+        if(host.IsWindows()){
+            let args:List<string> = ["-xf",file];
+            for leaf in files{args.Push(leaf);}
+            return store.Run(store.System("tar"),args,stage);
+        }
+        let args:List<string> = ["-q",file];
+        for leaf in files{args.Push(leaf);}
+        return store.Run("/usr/bin/unzip",args,stage);
+    }
+    if(d.file.EndsWith(".msi")){
+        let fail=store.Run(store.System("msiexec"),["/a",file,"/qn","TARGETDIR="+work+"/source"],work);
+        if(fail!=""){return fail;}
+        if(!store.Ok(Sys.FsMkdir(stage))){return "Cannot prepare MSI";}
+        let files=Json.Get(Sys.FsWalk(work+"/source"),"value");
+        for i in 0..Json.Len(files){
+            let name=store.Path(Json.AsString(Json.Get(files,"["+ToString(i)+"]")));
+            for leaf in [d.entry,d.second]{
+                if(name.EndsWith("/"+leaf) || name==leaf){
+                    if(host.Exists(stage+"/"+leaf) || !store.Ok(Sys.FsCopy(work+"/source/"+name,stage+"/"+leaf))){return "Invalid Wang MSI";}
+                }
+            }
+        }
+    }else{
+        let unpack=store.Unpack(file,stage,d.file.EndsWith(".zip"));
+        if(unpack!=""){return unpack;}
+        if(d.id=="web" || d.id=="windows-embed"){return PrepareSdk(d,stage,work,mirror);}
+    }
+    return "";
+}
+fn Replace(d:store.Item,mirror:string,work:string)->string{
+    let err=Stage(d,mirror,work);
+    if(err!=""){return err;}
+    var stage=work+"/payload";
+    if(d.inner!=""){stage+="/"+d.inner;}
+    let path=stage+"/"+d.entry;
+    if(!store.Safe(path) || !store.File(path)){return "Missing "+d.entry;}
+    if(!host.IsWindows() && d.id!="ios" && d.id!="android" && d.id!="web" && d.id!="android-sdk"){
+        if(store.Run("/bin/chmod",["u+x",path],work)!=""){return "Cannot prepare "+d.entry;}
+    }
+    let hash=store.Digest(path);
+    if(hash=="" || !store.Ok(Sys.FsWriteTextAtomic(stage+"/.be-sha256",hash))){return "Cannot write checksum";}
+    if(d.id=="node" && !store.Ok(Sys.FsWriteTextAtomic(stage+"/be-node.sha256",hash))){return "Cannot write Node checksum";}
+    if(!d.Check(stage) || !store.Ok(Sys.FsWriteTextAtomic(stage+"/.be-managed",d.Marker()))){return "Invalid extracted "+d.id;}
+    let old=work+"/old";
+    let replace=host.Exists(d.dir);
+    if(replace && (!d.Owned() || !store.Ok(Sys.FsRename(d.dir,old)))){return "Existing folder is in use or not owned by BE";}
+    if(!store.Ok(Sys.FsRename(stage,d.dir))){
+        if(replace && !store.Ok(Sys.FsRename(old,d.dir))){return "Recovery required: "+old;}
+        return "Cannot publish "+d.id;
+    }
+    return "";
+}
+fn Mutate(d:store.Item,action:string,mirror:string,consent:bool)->string{
+    if(action=="install" && Installed(d)){return "";}
+    if(d.id=="android-sdk" && host.Getenv("BLACKENGINE_ANDROID_ROOT")!=""){return "External Android SDK is read-only";}
+    if(SystemTool(d.id)){
+        if(action!="install"){return "Manage system runtimes in Xcode Settings";}
+        if(host.Getenv("BLACKENGINE_OFFLINE")=="1"){return "Apple tools unavailable offline";}
+        let build=AppleTools()+"/usr/bin/xcodebuild";
+        if(!host.Exists(build)){
+            store.Run("/usr/bin/open",["macappstore://apps.apple.com/app/xcode/id497799835"],d.engine);
+            return "Install Xcode from the App Store, then retry";
+        }
+        if(store.Run(build,["-checkFirstLaunchStatus"],d.engine)!=""){
+            store.Run("/usr/bin/open",["-a","Xcode"],d.engine);
+            return "Complete first launch and license review in Xcode";
+        }
+        if(d.id=="xcode"){return store.Run(build,["-downloadComponent","metalToolchain"],d.engine);}
+        return store.Run(build,["-downloadPlatform","iOS"],d.engine);
+    }
+    if(host.Exists(d.dir) && !d.Owned()){return "Not managed by BE. Existing files were preserved.";}
+    if(action=="uninstall"){
+        if(!host.Exists(d.dir)){return "";}
+        if(!store.Ok(Sys.FsRemoveAll(d.dir))){return "Cannot remove component. Close programs using it.";}
+        return "";
+    }
+    if(d.id=="android-sdk" && !consent){return "Review https://developer.android.com/studio/terms and pass --accept-licenses";}
+    if(!store.Ok(Sys.FsMkdirAll(store.Parent(d.dir)))){return "Cannot create component folder";}
+    let key=host.NewRoom();
+    let work=store.Parent(d.dir)+"/.incoming-"+key;
+    if(key.Len()!=32 || !store.Ok(Sys.FsMkdir(work))){return "Cannot create staging folder";}
+    let result=Replace(d,mirror,work);
+    if(!result.StartsWith("Recovery required:")){Sys.FsRemoveAll(work);}
+    return result;
+}
+pub fn Apply(engine:string,action:string,id:string,mirror:string,consent:bool)->string{
+    let d=store.Spec(engine,id);
+    let result=Json.Object();
+    store.Text(result,"id",id);store.Text(result,"version",d.version);
+    if(id=="wang" || id=="web" || id=="windows-embed" || id=="android" || id=="ios"){
+        store.Text(result,"archive",d.file);store.Text(result,"archiveSha256",d.sha);
+        store.Text(result,"url",d.url);
+    }
+    var message="";
+    if(!store.Valid(id) || !d.Available()){message="Unsupported component on "+d.target;}
+    else if(!store.Safe(store.Root()) || (!SystemTool(id) && !store.Safe(d.dir))){message="Unsafe storage path";}
+    else if(action!="status"){
+        let locks=store.Root()+"/.download-locks";
+        if(action!="install" && action!="uninstall" && action!="reinstall"){message="Unknown download action";}
+        else if(!store.Safe(locks) || !store.Ok(Sys.FsMkdirAll(locks))){message="Cannot create download lock";}
+        else{
+            let lock=Sys.FsLockExclusive(locks+"/"+id);
+            if(!store.Ok(lock)){message="Component is busy";}
+            else{
+                var selected=mirror;
+                if(selected=="" && (id=="wang" || id=="windows-embed" || id=="web")){selected=store.WangMirror();}
+                if(selected=="" && (id=="ios" || id=="android" || id=="web")){selected=store.Path(host.Getenv("BLACKENGINE_PLATFORM_MIRROR"));}
+                message=Mutate(d,action,selected,consent);
+                if(id=="wang" && message==""){
+                    let disabled=locks+"/manual-wang";
+                    if(action=="uninstall"){Sys.FsWriteTextAtomic(disabled,"1");}
+                    else if(store.File(disabled)){Sys.FsRemove(disabled);}
+                }
+                Sys.FsUnlock(Json.AsI64(Json.Get(lock,"value")));
+            }
+        }
+    }
+    var ready=false;var managed=false;
+    if(d.Available() && store.Safe(store.Root()) && (SystemTool(id) || store.Safe(d.dir))){
+        ready=Installed(d);managed=!SystemTool(id) && d.Owned();
+        if(id=="android-sdk" && host.Getenv("BLACKENGINE_ANDROID_ROOT")!=""){managed=false;}
+        if(ready && d.entry!=""){store.Text(result,"path",d.dir+"/"+d.entry);}
+    }
+    if(!d.Available() && action=="status"){message="";}
+    var system="";
+    if(!ready && action=="status"){system=SystemVersion(d);}
+    store.Text(result,"systemVersion",system);
+    if(action!="status" && action!="uninstall" && !ready && message==""){message="Component setup incomplete";}
+    Json.Put(result,"ok",Json.FromBool(message==""));Json.Put(result,"ready",Json.FromBool(ready));
+    Json.Put(result,"managed",Json.FromBool(managed));Json.Put(result,"supported",Json.FromBool(d.Available()));
+    store.Text(result,"error",message);return Json.Stringify(result);
+}

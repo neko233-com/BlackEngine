@@ -36,7 +36,6 @@ try{
     $name="BlackEngine-Editor-macos-arm64-wang-$($lock.version)"
     $stage=[IO.Directory]::CreateDirectory("$temp/$name").FullName
     $bin=[IO.Directory]::CreateDirectory("$stage/bin").FullName
-    $compiler=[IO.Directory]::CreateDirectory("$stage/compiler").FullName
     Push-Location -LiteralPath $editor
     try{
         $build=Invoke-BeBuildBin -Wang $wang -Entry 'src/main.wang' -Root $editor -LockedEditor -RequireOwnership `
@@ -45,9 +44,7 @@ try{
     Assert-WangRelease
     Copy-Item -LiteralPath $build.Exe.FullName -Destination "$bin/BlackEngine-Editor"
     Copy-BeSourceEditorFonts $gui $bin -WithLicenses
-    Copy-Item -LiteralPath $wang -Destination "$compiler/wang"
-    Copy-Item -LiteralPath $hostLibrary -Destination "$compiler/libwang_host.dylib"
-    Copy-Item -LiteralPath "$engine/../wang/LICENSE" -Destination "$compiler/LICENSE"
+    Copy-Item -LiteralPath "$engine/../wang/LICENSE" -Destination "$stage/Wang-MIT.txt"
     Copy-Item -LiteralPath "$PSScriptRoot/run-packaged.ps1" -Destination "$stage/Run-Editor.ps1"
     Copy-Item -LiteralPath "$editor/wang-release.json" -Destination "$stage/wang-release.json"
     $fixture=Join-Path $temp 'demo3d'

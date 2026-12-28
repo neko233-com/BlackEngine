@@ -67,8 +67,8 @@ export async function verifyModels({page,bundle,dir,evidence,geometryRequests}) 
   const load = path => readFile(join(dir,path));
   const main = await load("base.bemesh"), texture = await load("base.betex"), audio = await load("base.beaudio");
   const alt=join(evidence,"night");
-  execFileSync("pwsh",["-NoProfile","-File","tools/player.ps1","web","-Graph","assets/models.graph.json",
-    "-AssetGroup","night","-OutDir",alt],{stdio:"inherit",windowsHide:true});
+  execFileSync(process.env.WANG_EXE || (process.platform==="win32"?"../wang/target/release/wang.exe":"../wang/target/release/wang"),
+    ["run","tools/be.wang","--","web-fixture","graph","assets/models.graph.json","night",alt],{stdio:"inherit",windowsHide:true});
   const night=await readFile(join(alt,"base.bemesh"));
   assert.notEqual(night.length,main.length,"model fixture must change geometry");
   assert.deepEqual(await readFile(join(alt,"base.betex")),texture);

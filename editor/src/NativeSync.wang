@@ -1,0 +1,202 @@
+// Loopback WebSocket server for the editor's two-player preview. Readers
+// handle framing only. A single dispatcher owns seats, inputs and tick order.
+import "NativeTools.wang" as cli;
+import "DownloadStore.wang" as store;
+import "Source.wang" as src;
+@Version("1")
+fn Unmask(x:int32,y:int32)->int32{
+    var mask:int32=1;var result:int32=0;
+    while(mask<256){
+        if((x/mask)%2!=(y/mask)%2){result+=mask;}
+        mask*=2;
+    }
+    return result;
+}
+fn AcceptKey(key:string)->string{
+    let hash=Crypto.Sha1(key+"258EAFA5-E914-47DA-95CA-C5AB0DC85B11");
+    let digits="0123456789abcdef";let table="ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    var bits:int32=0;var value:int32=0;var out="";
+    for i in 0..40{
+        value=value*16+digits.IndexOf(hash.Substr(i as int32,1)) as int32;
+        bits+=4;
+        if(bits>=6){
+            bits-=6;var scale:int32=1;if(bits==2){scale=4;}out+=table.Substr(value/scale,1);value=value%scale;
+        }
+    }
+    return out+table.Substr(value*4,1)+"=";
+}
+fn Accept(port:string,inbox:Channel<int64>){
+    let listener=Net.TcpListen("127.0.0.1:"+port);
+    Sys.OsStdioWrite("stdout","READY ws://127.0.0.1:"+port+"/sync\n");
+    while(true){inbox.Send(Net.TcpAccept(listener));}
+}
+fn Upgrade(socket:int64,port:string)->bool{
+    var lines="";
+    while(lines.Len()<8192 && !lines.Contains("\r\n\r\n")){
+        let part=Net.TcpRecv(socket,2048);if(part==""){return false;}lines+=part;
+    }
+    if(!lines.StartsWith("GET /sync HTTP/1.1\r\n") || !lines.EndsWith("\r\n\r\n")){return false;}
+    var key="";var local=false;var upgrade=false;var connection=false;var version=false;
+    for row in lines.Split("\r\n"){
+        let split=row.IndexOf(":") as int32;if(split<0){continue;}
+        let header=row.Substr(0,split).Trim().ToLower();
+        let value=row.Substr(split+1,row.Len()-split-1).Trim();
+        if(header=="origin"){return false;}
+        if(header=="host"){if(local || value!="127.0.0.1:"+port){return false;}local=true;}
+        if(header=="sec-websocket-key"){key=value;}
+        if(header=="sec-websocket-version"){version=value=="13";}
+        if(header=="connection"){connection=value.ToLower().Contains("upgrade");}
+        if(header=="upgrade"){upgrade=value.ToLower()=="websocket";}
+    }
+    if(!local || !upgrade || !connection || !version || key.Len()!=24 || !key.EndsWith("==")){return false;}
+    Net.TcpSend(socket,"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: "+AcceptKey(key)+"\r\n\r\n");
+    return true;
+}
+fn Send(socket:int64,data:string){
+    let payload=data.AsBytes();let size=payload.Len();var offset:int32=2;if(size>=126){offset=4;}
+    let frame=Bytes.New(size+offset);frame[0]=129;
+    if(offset==4){frame[1]=126;frame[2]=size/256;frame[3]=size%256;}else{frame[1]=size;}
+    for i in 0..size{frame[offset+i as int32]=payload[i as int32];}
+    Net.TcpSendBytes(socket,frame);
+}
+fn Read(socket:int64,buf:bytes,count:int32)->bool{
+    var at:int32=0;
+    while(at<count){
+        let n=Net.TcpRecvInto(socket,buf,at,count-at);if(n<=0){return false;}at+=n;
+    }
+    return true;
+}
+fn Reader(socket:int64,port:string,inbox:Channel<string>){
+    if(!Upgrade(socket,port)){Net.TcpSend(socket,"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n");return;}
+    let buf=Bytes.New(4100);let packet=Bytes.New(4096);var total:int32=0;var fragment=false;
+    while(Read(socket,buf,2)){
+        let opcode=buf[0]%128;let last=buf[0]>=128;
+        if(buf[1]<128){return;}
+        var size=buf[1]-128;
+        if(size==127){return;}
+        if(size==126){if(!Read(socket,buf,2)){return;}size=buf[0]*256+buf[1];}
+        if(size>4096 || !Read(socket,buf,size+4)){return;}
+        if(opcode==8 || opcode==9 || opcode==10){
+            if(!last || size>125){return;}
+            if(opcode!=10){
+                let reply=Bytes.New(size+2);reply[0]=138;if(opcode==8){reply[0]=136;}reply[1]=size;
+                for i in 0..size{reply[2+i as int32]=Unmask(buf[4+i as int32],buf[i as int32%4]);}
+                Net.TcpSendBytes(socket,reply);
+            }
+            if(opcode==8){return;}continue;
+        }
+        if((fragment && opcode!=0) || (!fragment && opcode!=1) || total+size>4096){return;}
+        for i in 0..size{packet[total+i as int32]=Unmask(buf[4+i as int32],buf[i as int32%4]);}
+        total+=size;fragment=!last;
+        if(last){inbox.Send(packet.Slice(0,total).AsString());total=0;}
+    }
+}
+class Peer{
+    socket:int64;task:Task;inbox:Channel<string>;room:string;mode:string;seat:string;
+    tick:int64;vote:int64;updated:int64;
+}
+fn Mate(peers:List<Peer>,peer:Peer)->int32{
+    if(peer.room==""){return -1;}
+    for i in 0..peers.Len(){
+        let other=peers.Get(i as int32);
+        if(other.room==peer.room && other.socket!=peer.socket){return i as int32;}
+    }
+    return -1;
+}
+fn Both(a:Peer,b:Peer,message:string){Send(a.socket,message);Send(b.socket,message);}
+fn Number(n:json)->bool{
+    return Json.Type(n)=="int" && Json.AsI64(n)>=-2147483648 && Json.AsI64(n)<=2147483647;
+}
+class Rooms{peers:List<Peer>;
+    fn Handle(index:int32,body:string)->string{
+    let peers=self.peers;let a=peers.Get(index);
+    if(!src.Valid(body) || !body.Trim().StartsWith("\{")){return "packet";}
+    let msg=Json.Parse(body);let count=Json.Keys(msg).Len();let op=store.Str(msg,"op");
+    if(op=="join"){
+        if(count!=4){return "packet";}
+        if(a.room!=""){return "joined";}
+        let name=store.Str(msg,"room");let seat=store.Str(msg,"seat");let mode=store.Str(msg,"mode");
+        if(name=="" || name.Len()>32 || (seat!="p1" && seat!="p2") || (mode!="frame" && mode!="state")){return "join";}
+        for i in 0..name.Len(){
+            if(!"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-".Contains(name.Substr(i as int32,1))){return "join";}
+        }
+        for k in 0..peers.Len(){let other=peers.Get(k as int32);
+            if(other.room==name){
+                if(other.mode!=mode){return "mode";}
+                if(other.seat==seat){return "occupied";}
+            }
+        }
+        a.room=name;a.mode=mode;a.seat=seat;a.updated=Time.NowMs();
+        Send(a.socket,"\{\"op\":\"joined\",\"room\":\""+name+"\",\"seat\":\""+seat+"\",\"mode\":\""+mode+"\"}");
+        let other=Mate(peers,a);
+        if(other>=0){Both(a,peers.Get(other),r#"{"op":"ready","tick":0}"#);}
+        return "";
+    }
+    if(a.room==""){return "join";}
+    let at=Mate(peers,a);if(at<0){return "waiting";}
+    let b=peers.Get(at);let raw=Json.Get(msg,"tick");if(!Number(raw)){return "packet";}
+    let tick=Json.AsI64(raw);let first=a.seat=="p1";
+    if(op=="hold"){
+        if(count!=2){return "packet";}
+        if(!first){return "authority";}
+        if(tick!=a.tick){return "tick";}
+        if(a.vote>=0){return "pending";}
+        Both(a,b,"\{\"op\":\"hold\",\"tick\":"+ToString(tick)+"}");
+        a.updated=Time.NowMs();b.updated=a.updated;return "";
+    }
+    if(tick!=a.tick+1){return "tick";}
+    var message="";
+    if(op=="input" && a.mode=="frame"){
+        let buttons=Json.Get(msg,"buttons");if(count!=3 || !Number(buttons)){return "packet";}
+        let vote=Json.AsI64(buttons);if(vote<0 || vote>65535){return "buttons";}
+        if(a.vote>=0){return "duplicate";}
+        a.vote=vote;a.updated=Time.NowMs();if(b.vote<0){return "";}
+        var p1=a.vote;var p2=b.vote;if(!first){p1=b.vote;p2=a.vote;}
+        message="\{\"op\":\"frame\",\"tick\":"+ToString(tick)+",\"p1\":"+ToString(p1)+",\"p2\":"+ToString(p2)+"}";
+        a.vote=-1;b.vote=-1;
+    }else if(op=="state" && a.mode=="state"){
+        if(count!=3){return "packet";}
+        if(!first){return "authority";}
+        let values=Json.Get(msg,"state");if(Json.Type(values)!="array" || Json.Len(values)<1 || Json.Len(values)>128){return "state";}
+        for i in 0..Json.Len(values){if(!Number(Json.Get(values,"["+ToString(i)+"]"))){return "packet";}}
+        message="\{\"op\":\"state\",\"tick\":"+ToString(tick)+",\"state\":"+Json.Stringify(values)+"}";
+        a.updated=Time.NowMs();b.updated=a.updated;
+    }else{return "mode";}
+    a.tick=tick;b.tick=tick;Both(a,b,message);return "";
+}
+}
+pub fn Run(port:string){
+    if(port.Len()<4 || port.Len()>5){cli.Fail("Invalid sync port");return;}
+    for i in 0..port.Len(){if(!"0123456789".Contains(port.Substr(i as int32,1))){cli.Fail("Invalid sync port");return;}}
+    if(port.ToI64()<1024 || port.ToI64()>65535){cli.Fail("Invalid sync port");return;}
+    let connections:Channel<int64> = Channel.Create(32);
+    let listener=Task.Launch(Accept,port,connections);
+    let rooms=new Rooms{peers:List.New()};let peers=rooms.peers;
+    while(!listener.IsDone()){
+        if(connections.Len()>0){
+            let socket=connections.Receive();
+            if(peers.Len()>=32){Net.Close(socket);continue;}
+            let inbox:Channel<string> = Channel.Create(8);
+            let reader=Task.Launch(Reader,socket,port,inbox);
+            peers.Push(new Peer{socket:socket,inbox:inbox,task:reader,room:"",mode:"",seat:"",tick:0,vote:-1,updated:Time.NowMs()});
+        }
+        var i:int32=0;
+        while(i<peers.Len()){
+            let peer=peers.Get(i);
+            if(peer.inbox.Len()>0){
+                let reason=rooms.Handle(i,peer.inbox.Receive());
+                if(reason!=""){Send(peer.socket,"\{\"op\":\"error\",\"reason\":\""+reason+"\"}");}
+            }
+            if(peer.task.IsDone() || Time.NowMs()-peer.updated>120000){
+                let mate=Mate(peers,peer);
+                if(mate>=0){
+                    let other=peers.Get(mate);other.tick=0;other.vote=-1;
+                    Send(other.socket,"\{\"op\":\"reset\",\"left\":\""+peer.seat+"\"}");
+                }
+                Net.Close(peer.socket);peer.inbox.Close();peer.task.Join();peers.RemoveAt(i);
+            }else{i+=1;}
+        }
+        Time.SleepMs(2);
+    }
+    listener.Join();cli.Fail("Sync listener stopped");
+}

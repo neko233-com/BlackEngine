@@ -1,0 +1,177 @@
+import "NativeExport.wang" as export;
+import "NativeBuild.wang" as build;
+import "Host.wang" as host;
+import "DownloadStore.wang" as store;
+import "DownloadManager.wang" as manager;
+import "NativeTools.wang" as cli;
+import "Maintenance.wang" as maintenance;
+import os;
+@Version("1")
+
+fn Download(engine:string,request:string,ch:Channel<string>){
+    Sys.FsGrant("delete");
+    let r=Json.Parse(request);
+    ch.Send(manager.Apply(engine,store.Str(r,"action"),store.Str(r,"id"),store.Str(r,"mirror"),Json.AsBool(Json.Get(r,"consent"))));
+}
+class Job{task:Task;ch:Channel<string>;}
+fn Fail(message:string){
+    let r=Json.Object();Json.Put(r,"ok",Json.FromBool(false));store.Text(r,"error",message);
+    Io.Println(Json.Stringify(r));host.Exit(1);
+}
+fn Downloads(engine:string,args:List<string>){
+    var action="status";var mirror="";var consent=false;
+    if(args.Len()>1){action=args.Get(1);}
+    if(action=="list"){action="status";}
+    if(action!="status" && action!="install" && action!="reinstall" && action!="uninstall"){Fail("Unknown action");return;}
+    var ids:List<string> = List.New();
+    var i:int32=2;
+    while(i<args.Len()){
+        let id=args.Get(i);
+        if(id=="--mirror" && i+1<args.Len()){i+=1;mirror=store.Path(args.Get(i));}
+        else if(id=="--accept-licenses"){consent=true;}
+        else{
+            if(!store.Valid(id)){Fail("Unknown component "+id);return;}
+            for at in 0..ids.Len(){if(ids.Get(at as int32)==id){Fail("Duplicate component "+id);return;}}
+            ids.Push(id);
+        }
+        i+=1;
+    }
+    if(ids.Len()==0){
+        if(action!="status"){Fail("Select components");return;}
+        ids=store.Ids();
+    }
+    let jobs:List<Job> = List.New();
+    for id in ids{
+        let ch:Channel<string> = Channel.Create(1);
+        let r=Json.Object();store.Text(r,"action",action);store.Text(r,"id",id);store.Text(r,"mirror",mirror);
+        Json.Put(r,"consent",Json.FromBool(consent));
+        let task=Task.Launch(Download,engine,Json.Stringify(r),ch);
+        jobs.Push(new Job{task:task,ch:ch});
+    }
+    let rows=Json.Array();var ok=true;
+    for job in jobs{
+        if(job.task.Join() && job.ch.Len()>0){
+            let row=Json.Parse(job.ch.Receive());Json.Push(rows,row);
+            if(!Json.AsBool(Json.Get(row,"ok"))){ok=false;}
+        }else{ok=false;}
+        job.ch.Close();
+    }
+    let result=Json.Object();store.Text(result,"format","be.downloads/1");
+    store.Text(result,"action",action);Json.Put(result,"ok",Json.FromBool(ok));Json.Put(result,"components",rows);
+    Io.Println(Json.Stringify(result));if(!ok){host.Exit(1);}
+}
+// Wang anchors file APIs at the first filesystem call. The CLI works with
+// absolute engine, project and cache paths, independent of the caller's cwd.
+// An explicit Wang sandbox is authoritative and is never changed.
+fn Anchor(engine:string,args:List<string>){
+    if(host.Getenv("WANG_SANDBOX")!=""){return;}
+    let cwd=store.Path(os.cwd());
+    let paths:List<string> = [store.Root(),engine,store.Parent(engine)];
+    for key in ["BLACKENGINE_ANDROID_ROOT","BLACKENGINE_PLATFORM_MIRROR","BLACKENGINE_WANG_MIRROR","BLACKENGINE_MIRROR","BLACKENGINE_DEMO_MIRROR"]{
+        let path=store.Path(host.Getenv(key));
+        if(path!="" && !path.StartsWith("https://")){paths.Push(path);}
+    }
+    for i in 1..args.Len(){
+        let value=args.Get(i as int32);
+        if(value.Contains("/") || value.Contains("\\") || value=="." || host.Exists(value)){
+            if(!value.StartsWith("https://")){paths.Push(build.Absolute(value));}
+        }
+    }
+    var root=engine;
+    for path in paths{
+        while(root.Len()>2 && path!=root && !path.StartsWith(root+"/")){root=store.Parent(root);}
+    }
+    if(root=="" && !host.IsWindows()){root="/";}
+    if(host.IsWindows() && root.Len()==2){root+="/";}
+    if(root!="" && host.EnterStarterProject(root)){
+        Sys.FsStat(root,false);
+        if(!host.EnterStarterProject(cwd)){Fail("Cannot restore the caller directory");}
+    }
+}
+fn main(){
+    let engine=store.Parent(store.Path(host.ExecutablePath()));
+    var args=os.args();
+    Anchor(engine,args);
+    Sys.FsGrant("delete");
+    if(!store.File(engine+"/tools/downloads.lock.json")){Fail("Run be from a complete Full installation");return;}
+    if(args.Len()==0 || args.Get(0)=="help"){
+        Io.Println("be new DIRECTORY | template init demo2d|demo3d DIRECTORY | check PROJECT | build PROJECT [NEW_DIRECTORY]");
+        Io.Println("be download list|status|install|reinstall|uninstall [wang windows-embed web android android-sdk ios xcodegen xcode simulator live2d live2d-web node] [--mirror DIR_OR_HTTPS] [--accept-licenses]");
+        Io.Println("be player web|apk|aab|ios|wechat|douyin PROJECT [NEW_DIRECTORY]    Native Wang export");
+        Io.Println("be status | doctor [--context] | maintain [--dry-run] | setup | wang status|download|verify | platform list|status|install");
+        Io.Println("be agent | editor | plugin | model | spine | gltf | mmd | package | skill | asmdef | library | asset | assetbundle");
+        Io.Println("be update check|latest|VERSION|rollback | demo list|status|fetch|init|clone | git | target | modules | profile");
+        Io.Println("be identity | ide | cinematic | serve | sync-server | studio | diagram | sdk | test | verify | play | replay | worker prepare | remote request | pack | ci");
+        return;
+    }
+    if(maintenance.Dispatch(engine,args)){return;}
+    if(args.Get(0)=="download"){Downloads(engine,args);return;}
+    let command=args.Get(0);
+    if(command=="platform" || command=="android"){
+        var op=cli.Arg(args,1);if(op=="" || op=="list"){op="status";}
+        if(op=="ensure"){op="install";}
+        let argv:List<string> = ["download",op];var start:int32=3;
+        var target=cli.Arg(args,2);
+        if(command=="android"){target="android";start=2;}
+        if(cli.Has(args,"--simulator") && target!="ios"){Fail("Simulator is an iOS option");return;}
+        if(target=="android" && (op=="install" || op=="reinstall") && !cli.Has(args,"--accept-licenses")){
+            Fail("Read and accept Android SDK terms first with --accept-licenses");return;
+        }
+        if(target=="desktop"){argv.Push("wang");}
+        else if(target=="android"){argv.Push("android");argv.Push("android-sdk");}
+        else if(target=="ios"){
+            argv.Push("ios");argv.Push("xcodegen");argv.Push("xcode");
+            if(cli.Has(args,"--simulator")){argv.Push("simulator");}
+        }else if(target!="" && target!="all"){argv.Push(target);}
+        for i in start..args.Len(){let option=args.Get(i as int32);if(option!="--simulator"){argv.Push(option);}}
+        Downloads(engine,argv);return;
+    }
+    if(command=="wang" || command=="compiler" || command=="setup"){
+        var op=cli.Arg(args,1);
+        if(command=="setup"){op="download";if(cli.Has(args,"--verify")){op="verify";}}
+        if(op==""){op="status";}
+        if(op!="status" && op!="download" && op!="verify"){Fail("Expected status, download or verify");return;}
+        let spec=store.Spec(engine,"wang");
+        var mirror=cli.Option(args,"--mirror");if(mirror==""){mirror=store.WangMirror();}
+        var action="status";if(op=="download"){action="install";}
+        let hit=manager.Installed(spec);
+        if(!hit && action=="install" && cli.Has(args,"--offline") && (mirror=="" || mirror.StartsWith("https://"))){Fail("Compiler unavailable offline");return;}
+        let report=Json.Parse(manager.Apply(engine,action,"wang",store.Path(mirror),false));
+        if(!Json.AsBool(Json.Get(report,"ok"))){Fail(store.Str(report,"error"));return;}
+        let ready=Json.AsBool(Json.Get(report,"ready"));
+        if(!ready && op=="verify"){Fail("Wang is missing or damaged");return;}
+        Json.Put(report,"installed",Json.FromBool(ready));Json.Put(report,"cacheHit",Json.FromBool(hit));
+        store.Text(report,"wangExe",store.Str(report,"path"));store.Text(report,"sha256",spec.expected);
+        store.Text(report,"runtime",spec.dir);
+        var origin="missing";
+        if(hit){origin="cache";}else if(ready){origin="github";if(mirror!=""){origin="mirror";}}
+        store.Text(report,"source",origin);
+        store.Text(report,"target",spec.target);Io.Println(Json.Stringify(report));return;
+    }
+    if((command=="player" || command=="build") && (args.Len()==3 || args.Len()==4) && export.Supported(args.Get(1))){
+        let target=args.Get(1);let root=build.Absolute(args.Get(2));
+        var dest=root+"/build/"+target+"-"+host.NewRoom();
+        if(args.Len()==4){dest=build.Absolute(args.Get(3));}
+        let err=build.Execute(engine,root,dest,target,"");
+        if(err!=""){Fail(err);return;}
+        let r=Json.Object();Json.Put(r,"ok",Json.FromBool(true));
+        store.Text(r,"target",target);store.Text(r,"output",dest);
+        if(target=="android" || target=="apk" || target=="aab"){store.Text(r,"signing","development");}
+        Io.Println(Json.Stringify(r));return;
+    }
+    if(command=="new" && args.Len()==2){
+        let dest=build.Absolute(args.Get(1));let err=build.Create(engine,dest);
+        if(err!=""){Fail(err);return;}
+        let r=Json.Object();Json.Put(r,"ok",Json.FromBool(true));store.Text(r,"project",dest);
+        Io.Println(Json.Stringify(r));return;
+    }
+    if((command=="check" || command=="build" || command=="worker") && (args.Len()==2 || args.Len()==3)){
+        let root=build.Absolute(args.Get(1));var dest=root+"/build/native-"+host.NewRoom();var token="";
+        if(command=="worker" || command=="check"){dest=store.Root()+"/jobs/"+host.NewRoom();}
+        if(args.Len()==3){if(command=="worker"){token=args.Get(2);}else{dest=build.Absolute(args.Get(2));}}
+        let err=build.Execute(engine,root,dest,command,token);if(err!=""){Fail(err);return;}
+        let result=Json.Object();Json.Put(result,"ok",Json.FromBool(true));if(command=="build"){store.Text(result,"output",dest);}
+        Io.Println(Json.Stringify(result));return;
+    }
+    Fail("Unknown command");
+}

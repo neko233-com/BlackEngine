@@ -1,6 +1,7 @@
 // Native Wang host for an ABI 2 gameplay archive. Session fields remain
 // owned by Embed. The host retains a batch only while copying its numbers.
 import "../graphics/DesktopGL.wang" as loader;
+import os;
 @Version("1")
 
 let VALUE: int64 = 48;
@@ -39,6 +40,7 @@ fn ImageWord(data: bytes,at: int32) -> int64 {
 }
 
 pub class Game {
+    hud:int64;
     error: string;
     engine: ptr;
     session: int64;
@@ -46,6 +48,9 @@ pub class Game {
     frameApi: int64;
     frameField: string;
     returningFrames: bool;
+    hasLogger: bool;
+    logBatch: string;
+    logMask: int64;
     signedApply:ptr;
     signedEpoch:ptr;
     functions: Map<string,ptr>;
@@ -190,6 +195,7 @@ pub class Game {
         if (!self.Call("project_create",0)) { self.Close(); return false; }
         self.session = Ptr.CallI64(self.Fn("wang_embed_result_handle"),self.engine);
         if (self.session == 0) { self.Close(); return self.Fail("Wang gameplay session handle unavailable"); }
+        self.hasLogger = true;
         self.returningFrames = returningFrames;
         self.frameField = "poses";
         if (sprites) { self.frameField = "info"; }
@@ -270,7 +276,35 @@ pub class Game {
         if (batch == 0) { return self.Fail("Wang gameplay frame buffer unavailable"); }
         let ok = self.ReadPose(batch);
         Ptr.CallI32(self.Fn("wang_embed_value_release"),self.engine,batch);
+        if (self.hasLogger) { self.FlushLogs(); }
         return ok;
+    }
+
+    fn FlushLogs() {
+        self.Integer(0,self.logMask);
+        if (self.Invoke("project_logs",1) != 0) { self.hasLogger = false; return; }
+        let result = Ptr.Add(self.work,RESULT);
+        let length = Ptr.LoadI64(Ptr.Add(result,40));
+        if (Ptr.LoadI32(result) != 5 || length < 1 || length > 65536) { return; }
+        let data = Ptr.LoadPtr(Ptr.Add(result,32));
+        if (Ptr.IsNull(data)) { return; }
+        let copy = Bytes.New(length);
+        for index in 0..length { copy[index as int32] = Ptr.LoadU8(Ptr.Add(data,index)) as int32; }
+        if (Bytes.IsValidUtf8(copy)) {
+            let text = copy.AsString();
+            Io.Print(text);
+            if (self.logMask >= 0 && self.logBatch.Len() < 16384) { self.logBatch += text; }
+        }
+    }
+
+    pub fn ConnectConsole(mask: int64) { self.logMask = mask; }
+
+    pub fn PumpConsole(messages: Channel<string>) {
+        if (self.logMask < 0) { return; }
+        if (self.logBatch != "") {
+            messages.TrySend(self.logBatch);
+            self.logBatch = "";
+        }
     }
 
     // Optional export for older gameplay archives. Use the same session and
@@ -289,6 +323,29 @@ pub class Game {
     }
 
     pub fn Pose(index: int32) -> float64 { return self.poses.Get(index); }
+    // One optional view handle per VM. Never transport mutable VM values
+    // across lanes or let a missing export invalidate an older game.
+    pub fn Hud(packet:int64)->string{
+        if(self.hud<0 || packet<=0 || Ptr.IsNull(self.engine)){return "";}
+        if(self.hud==0){
+            self.Integer(0,LocalMinute());
+            if(self.Invoke("project_hud_open",1)!=0){self.hud= -1;return "";}
+            self.hud=Ptr.CallI64(self.Fn("wang_embed_result_handle"),self.engine);
+            if(self.hud==0){self.hud= -1;return "";}
+        }
+        self.SessionArgument();
+        Ptr.StoreI32(Ptr.Add(self.work,VALUE),9);
+        Ptr.StoreI64(Ptr.Add(self.work,VALUE+16),self.hud);
+        self.Integer(2,packet);
+        if(self.Invoke("project_hud",3)!=0){return "";}
+        let result=Ptr.Add(self.work,RESULT);
+        let n=Ptr.LoadI64(Ptr.Add(result,40));let data=Ptr.LoadPtr(Ptr.Add(result,32));
+        if(Ptr.LoadI32(result)!=5 || n<=0 || n>524288 || Ptr.IsNull(data)){return "";}
+        let copy=Bytes.New(n);
+        for i in 0..n{copy[i as int32]=Ptr.LoadU8(Ptr.Add(data,i)) as int32;}
+        if(!Bytes.IsValidUtf8(copy)){return "";}
+        return copy.AsString();
+    }
 
     fn CheckpointAvailable() -> bool {
         if (self.Invoke("project_state_checkpoint_api",0) != 0) { return false; }
@@ -344,6 +401,7 @@ pub class Game {
     }
 
     pub fn Close() {
+        self.hud=0;
         if (!Ptr.IsNull(self.engine)) { Ptr.CallVoid(self.Fn("wang_embed_shutdown"),self.engine); }
         if (!Ptr.IsNull(self.work)) { Ptr.Free(self.work); }
         self.engine = Ptr.Null();
@@ -354,6 +412,17 @@ pub class Game {
     }
 }
 
+fn LocalMinute()->int64{
+    var lib="libc.so.6";if(os.platform()=="macos"){lib="libSystem.B.dylib";}
+    if(os.platform()!="macos" && os.platform()!="linux"){return 0;}
+    let data=Ptr.Alloc(96);let seconds=Ptr.Add(data,80);var value:int64=0;
+    Ptr.CallI64(Ptr.Resolve(lib,"time"),seconds);
+    if(!Ptr.IsNull(Ptr.CallPtr(Ptr.Resolve(lib,"localtime_r"),seconds,data))){
+        value=(Ptr.LoadI32(Ptr.Add(data,20))+1900)*100000000+(Ptr.LoadI32(Ptr.Add(data,16))+1)*1000000+
+            Ptr.LoadI32(Ptr.Add(data,12))*10000+Ptr.LoadI32(Ptr.Add(data,8))*100+Ptr.LoadI32(Ptr.Add(data,4));
+    }
+    Ptr.Free(data);return value;
+}
 fn WordMagic(data: bytes) -> bool {
     return ImageWord(data,0) == 1196310871 && ImageWord(data,4) == 826491479;
 }
@@ -362,7 +431,7 @@ pub fn New() -> Game {
     let poses: List<float64> = List.New();
     var i: int32 = 0;
     while (i < 68) { poses.Push(0.0); i += 1; }
-    return new Game {error:"",engine:Ptr.Null(),session:0,work:Ptr.Null(),frameApi:0,frameField:"poses",returningFrames:false,
+    return new Game {hud:0,error:"",engine:Ptr.Null(),session:0,work:Ptr.Null(),frameApi:0,frameField:"poses",returningFrames:false,hasLogger:false,logMask:-1,logBatch:"",
         signedApply:Ptr.Null(),signedEpoch:Ptr.Null(),functions:Map.New(),poses:poses};
 }
 

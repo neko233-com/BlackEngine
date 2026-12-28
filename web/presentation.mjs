@@ -1,3 +1,4 @@
+import {Logger} from "./logger.mjs";
 // Browser-owned BEPRES1 transport and durable acceptance for one application
 // and channel. The frame owner pulls complete staged generations from here.
 import {download, importKey, sha256, updateConfig} from "./updates.mjs";
@@ -128,7 +129,7 @@ export async function openPresentationFeed(config, prepare) {
     const floor = await currentFloor();
     // An intact signed head still fences downgrades if its content is lost.
     try { await restore(floor); }
-    catch (error) { console.warn("BEPRES1 restore failed:",error.message); }
+    catch (error) { Logger.warn("BEPRES1 restore failed:",error.message); }
     const head = decoder.decode(await download(`${config.url}presentation.txt`,512,false,signal));
     const next = await authenticate(key,head,config);
     if (floor && (next.version < floor.version || (next.version === floor.version && next.head !== floor.head))) {

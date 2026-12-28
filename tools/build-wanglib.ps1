@@ -11,6 +11,8 @@ param(
     [ValidateSet('default','disabled','low','medium','high')][string]$StripLevel='default',
     [string]$Candidate,
     [string]$PlayerEntry,
+    [switch]$Development,
+    [string]$PlayerScene,
     [ValidateRange(1,4)][int]$Speed=1,
     [switch]$DryRun,
     [ref]$CacheStatus,
@@ -317,7 +319,7 @@ try {
     $stageArgs+=@($lib)
     $plan=Invoke-ModuleTool $stageArgs | ConvertFrom-Json -DateKind String
     [IO.File]::Move("$lib/wang.toml","$temp/gameplay.toml")
-    $filter=@{DeferLive2D=$true}
+    $filter=@{DeferLive2D=$true;Development=$Development;Compiler=$wang}
     if ($plan.managed) { $filter.ModuleFiles=$plan.files }
     if ($PlayerEntry) {
         # The normal Player and the WBC build consume one immutable snapshot.
@@ -328,6 +330,12 @@ try {
         if ($Platform -eq 'macos') { $filter.MacMetalEmbedHost=$true }
         & "$PSScriptRoot/stage-game.ps1" -Project $Source -Stage $stage -Entry $playerFile.FullName -Speed $Speed @filter
         Copy-Item -LiteralPath "$stage/src/project" -Destination "$lib/src/project" -Recurse
+        if($Platform -ceq 'web' -and $meta.template -ceq 'demo3d'){
+            if(!$PlayerScene){$PlayerScene="$Source/assets/main.scene"}
+            $webEntry="$stage/src/WebSession.wang"
+            $api2=[IO.File]::ReadAllText($webEntry).Contains('pub fn project_frame_api(')
+            & "$PSScriptRoot/stage-hud.ps1" -Entry $webEntry -Gameplay "$stage/src/project/$($meta.gameplay.Substring(4))" -Scene $PlayerScene -Platform web -Development:$Development -Versioned:$api2
+        }
         if ($nativePlayerAbi) {
             $stagedCallbacks=[IO.File]::ReadAllText((Join-Path $lib ('src/project/'+$meta.gameplay.Substring(4))))
             $declaresCheckpoint=$stagedCallbacks -cmatch '(?m)^[ \t]*pub\s+fn\s+StateCheckpointVersion\b'
@@ -356,6 +364,18 @@ pub fn project_restore_state(session:$bridge,snapshot:string)->int64 {
             # Ship the same trusted Wang clock in the verified entry graph.
             # Keep optional lighting separate from the 68 gameplay pose values.
             $rootEntry="$lib/src/BeGameModules_$Platform.wang"
+            if($meta.template -ceq 'demo3d'){
+                if(!$PlayerScene){$PlayerScene="$Source/assets/main.scene"}
+                & "$PSScriptRoot/stage-hud.ps1" -Entry $rootEntry -Gameplay "$lib/$($meta.gameplay.Replace('src/','src/project/'))" -Scene $PlayerScene -Platform $Platform -Development:$Development -Versioned:($frameVersion -ceq '2')
+            }
+            $logSettings=& "$PSScriptRoot/read-logger-settings.ps1" -Project $Source
+            if ($stagedCallbacks -cmatch '(?m)^pub fn PlayerLogs\(mask: int64\) -> string') {
+                # Drain only on the VM owner thread, after consuming all pose handles.
+                $entryText=[IO.File]::ReadAllText($rootEntry)
+                $entryText=$entryText -creplace '(pub fn project_create\(\)[^{]+\{)',('$1 gameplay.PlayerLogs('+$logSettings.mask+'); ')
+                $entryText+=[char]10+'pub fn project_logs(mask:int64)->string { return gameplay.PlayerLogs(mask); }'+[char]10
+                [IO.File]::WriteAllText($rootEntry,$entryText)
+            }
             $clock=[IO.File]::ReadAllText("$engine/src/PlayerClock.wang")
             if(!$clock.StartsWith('@Version("1")')){throw 'Unexpected PlayerClock version'}
             $sessionType=if ($Platform -eq 'macos') { 'NativePlayerSession' } else { 'gameplay.Session' }
@@ -389,6 +409,7 @@ pub fn project_restore_state(session:$bridge,snapshot:string)->int64 {
     } else {
         & "$PSScriptRoot/stage-game.ps1" -Project $Source -Stage $lib -ModuleSourcesOnly @filter
     }
+    & "$PSScriptRoot/stage-visuals.ps1" -Stage $lib -InventorySource $Source
     if (!$PlayerEntry -and [IO.Path]::Exists("$lib/vendor")) { [IO.File]::Move("$lib/wang.toml","$temp/framework.toml") }
     [IO.File]::Move("$temp/gameplay.toml","$lib/wang.toml")
     if ([IO.Path]::Exists("$lib/vendor")) {

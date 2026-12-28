@@ -147,6 +147,7 @@ try {
     Refuse { & $exporter -Project $project -Macros @('SDK_FAKE') } 'unknown_macro:SDK_FAKE'
     Refuse { & $exporter -Project $project -Macros @('SDK_TAPTAP','SDK_TAPTAP') } 'duplicate_macro:SDK_TAPTAP'
     Refuse { & $exporter -Project $project -Macros @('SDK_MINIGAME_WX') } 'incompatible_platform:SDK_MINIGAME_WX:taptap'
+    Refuse { & $exporter -Project $project -Macros @('SDK_WWISE') } 'incompatible_platform:SDK_WWISE:taptap'
     Refuse { & $exporter -Project $project -AppId 'appSecret:123' } 'Forbidden credential string|Invalid TapTap AppId'
     Refuse { & $exporter -Project $project -OutDir $project } 'new TapTap mini-game output directory'
     [IO.File]::WriteAllText($ids,'{"taptap":{"macros":["SDK_FAKE"]}}')

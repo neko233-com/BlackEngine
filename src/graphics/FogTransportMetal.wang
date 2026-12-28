@@ -1,0 +1,67 @@
+// Front-to-back volume integration. The caller supplies orthographic
+// shadow projection rows and the current world-aligned GI textures.
+@Version("1")
+
+pub fn SliceDepth(index:int64,count:int64,far:float64)->float64 {
+    Assert(index>=0 && index<=count && count>0 && far>0.0);
+    let u=(index as float64)/(count as float64);
+    return far*u*u;
+}
+
+pub fn Source()->string {
+    return r#"
+struct BEFogView {
+    float4 eye,right,up,forward; // w of eye is axial far distance, w of right/up is focal scale
+    float4 shadowX,shadowY,shadowZ;
+    float4 medium; // extinction at base, height falloff, HG g, GI gain
+};
+inline float3 beFogApply(float3 c,float2 uv,float z,float range,texture3d<half> fog){
+    float w=sqrt(saturate(z/range))*float(fog.get_depth()-1);
+    float4 integral=float4(fog.sample(beLinear,float3(uv,(w+.5)/float(fog.get_depth()))));
+    return c*integral.a+integral.rgb;
+}
+kernel void beIntegrateFog(constant BERayFrame& f [[buffer(0)]],
+                            constant BEFogView& v [[buffer(1)]],
+                            texture3d<half> nearGI [[texture(0)]],texture3d<half> farGI [[texture(1)]],
+                            texture3d<half> localGI [[texture(2)]],depth2d<float> shadow [[texture(3)]],
+                            texture3d<half,access::write> fog [[texture(4)]],
+                            texture3d<half> worldGI [[texture(5)]],
+                            uint2 id [[thread_position_in_grid]]){
+    float2 q=(float2(id)+.5)/float2(fog.get_width(),fog.get_height())*2.-1.;
+    float3 ray=v.forward.xyz+v.right.xyz*(q.x/v.right.w)-v.up.xyz*(q.y/v.up.w);
+    float scale=length(ray),g=clamp(v.medium.z,-.85,.85);
+    float phase=(1.-g*g)*pow(max(.01,1.+g*g-2.*g*dot(ray/scale,f.sun.xyz)),-1.5);
+    float T=1,prev=0;
+    float3 scattered=0;
+    constexpr sampler cmp(filter::linear,compare_func::less_equal);
+    fog.write(half4(0,0,0,1),uint3(id,0));
+    for(uint k=1;k<fog.get_depth();k++){
+        float u=float(k)/float(fog.get_depth()-1);
+        float z=v.eye.w*u*u;
+        float3 p=v.eye.xyz+ray*((prev+z)*.5);
+        float extinction=v.medium.x*exp(-max(p.y,0.)*v.medium.y);
+        float tr=exp(-extinction*(z-prev)*scale);
+        float4 w=float4(p,1);
+        float3 sp=float3(dot(w,v.shadowX),dot(w,v.shadowY),dot(w,v.shadowZ));
+        float vis=1;
+        if(max(abs(sp.x),abs(sp.y))<1 && sp.z>0 && sp.z<1)
+            vis=shadow.sample_compare(cmp,sp.xy*float2(.5,-.5)+.5,sp.z-.00045,level(0));
+        float3 a=beProbeUV(p,f.origin[0],f),b=beProbeUV(p,f.origin[1],f);
+        float3 gi=f.sky.xyz*.51;
+        float3 wuv=beProbeUV(p,f.origin[2],f);
+        if(all(wuv>0)&&all(wuv<1))gi=float3(worldGI.sample(beLinear,wuv).rgb);
+        float3 fade=min(b,1.-b);
+        if(all(fade>0))gi=mix(gi,float3(farGI.sample(beLinear,b).rgb),saturate(min(fade.x,min(fade.y,fade.z))*9.));
+        float3 edge=min(a,1.-a);
+        if(all(edge>0))gi=mix(gi,float3(nearGI.sample(beLinear,a).rgb),saturate(min(edge.x,min(edge.y,edge.z))*9.));
+        float3 uv=beUVW(p,f.grid);
+        if(all(uv>0)&&all(uv<1))gi+=min(float3(localGI.sample(beLinear,uv).rgb),3.)*1.8;
+        float3 source=f.intensity.xyz*vis*phase*.153+gi*v.medium.w;
+        scattered+=T*(1.-tr)*source;
+        T*=tr;
+        fog.write(half4(half3(scattered),half(T)),uint3(id,k));
+        prev=z;
+    }
+}
+"#;
+}

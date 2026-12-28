@@ -26,7 +26,7 @@
 
 **[Spine 动画预览](docs/desktop-review.md#spine-动画预览)**：在 Project 选中 `.spine.json`，按 Ctrl+Enter。在同一个时间点对比 UI 画布与 3D 透视效果。
 
-**[目标平台](../docs/build-targets.md)**　Ctrl+Shift+B 打开构建设置。鸿蒙独立列出。用 + 创建本地平台或从固定 Git 提交安装，用 − 移除项目平台，输入原 ID 可恢复源码。
+**[目标平台](../docs/build-targets.md)**　文件 → 平台构建设置。鸿蒙独立列出。用 + 创建本地平台或从固定 Git 提交安装，用 − 移除项目平台，输入原 ID 可恢复源码。
 
 **code 文档与网页**　README.md、docs/ 下的 Markdown 以及 web/ 下的 HTML、CSS、JavaScript 和 TypeScript 支持语法高亮、补全和结构导航。Ctrl+Shift+N 找文件，Ctrl+B 跳到声明，Ctrl+/ 切换注释。TypeScript 支持 .ts、.d.ts、.tsx、.mts、.cts 的文本编辑，不安装运行环境，也不会执行脚本。
 
@@ -57,10 +57,13 @@
 Project 中的 `REF` 表示仅供编辑器使用。按 Space 或双击可预览。参考图不计入包体大小，导入工具不自动生成运行时 GUID。要在游戏中正式使用，请复制到普通资源路径，完成导入后再绑定给游戏。详见[数据格式](docs/project-board-format.md)和[打包边界](../docs/production-metadata.md)。
 
 ## BuildConfig 构建流水线
+在 **Build Config → 源码与变体** 新建或复制品牌包。同一平台可以有多个 AppID，分别选择正式环境、测试环境、版号审核或政府审核。远程 Worker 按提交时的快照增量同步代码与资源，可以指定本地分支、HTTPS origin 分支和 commit，也可叠加本机未提交修改。参见[使用说明](docs/desktop-review.md#源码与变体)和[配置示例](examples/build-variants.json)。
 
-从 **窗口 → 构建流水线** 或 **构建设置 → 构建配置 → 构建流水线** 打开 BE 主工作区内的工具窗口。页签可切换「构建流水线」与「CDN 管理」，Esc 返回场景。新建或复制配置，选「首包」「热更」或「全部」。点链路中的节点修改参数，用箭头调整先后顺序。保存后选择配置，点击「预览」，核对节点与目标，再点「按配置构建」。只对可信项目执行构建。打开项目和预览流程都不会调用用户脚本。
+本机构建无需安装或启动 Worker。需要远程构建时，在 **管理 Worker** 中复制部署指引，交给目标机的 Agent 按需准备。编辑器只登记服务地址，不要求 SSH。
 
-每份配置都是独立的 Editor 数据资产，保存为 `Editor/BuildConfigs/<id>.json`。可复制[离线包](examples/BuildConfigs/offline.json)、[小游戏](examples/BuildConfigs/mini.json)或[完整发布](examples/BuildConfigs/release.json)到该目录。配置 ID 与文件名一致。切换执行范围保留两条链路。「全部」先执行首包，再用独立的输入执行热更，任一节点失败都会停止后续步骤。
+按 **Ctrl+Shift+B** 直接选择首包平台、启动场景和 Development Build，或切换到热更进行版本管理与增量打包。参见 [Build Config](docs/desktop-review.md#build-config) 和 [Worker 注册及诊断](docs/desktop-review.md#注册和管理构建-worker)。点击 **高级流水线** 后可新建或复制配置，编辑允许构建的类型和有序节点。保存后在目标页点击「预览」，核对节点与目标，再点击「构建首包」或「执行热更」。切换页签保留草稿并清除旧预览。只对可信项目执行构建。打开项目和预览流程都不会调用用户脚本。
+
+每份配置都是独立的 Editor 数据资产，保存为 `Editor/BuildConfigs/<id>.json`。可复制[离线包](examples/BuildConfigs/offline.json)、[小游戏](examples/BuildConfigs/mini.json)或[完整发布](examples/BuildConfigs/release.json)到该目录。配置 ID 与文件名一致。切换执行范围保留两条链路。「全部」允许两个页签分别运行。命令行未指定 `-BuildLane` 时沿用配置范围，「全部」按首包、热更的顺序执行。
 
 | 链路 | 节点 | value 的含义 |
 | --- | --- | --- |
@@ -119,7 +122,7 @@ $plan = & $tool -Project $project -Action Plan -Name offline | ConvertFrom-Json
 - **资源缩略图**：Project 搜索框旁切换列表、网格和大图。选中 PNG、JPEG、BMP、GIF、ICO、静态 SVG 或 `.betex` 后按 Space 在 Inspector 看像素、尺寸与通道。双击 assets 下的 PNG 进入精灵编辑器。[图片格式限制](docs/browser.md#图片与纹理)
 - **[内置 code 窗口](docs/desktop-review.md#code-脚本与文档)**。按 Ctrl+6，或在 Project 中双击 Wang 脚本。窗口提供多标签编辑、结构导航、补全和可搜索的 Wang 与 BlackEngine 离线文档。首次保存需确认脚本写入权限。Windows 上可用 Shift+Enter [交给外部编辑器](docs/desktop-review.md#project-与外部编辑器)。
 - **[录制教学视频](docs/desktop-review.md#录制教学视频)**。点击右上角“录制视频”，可选整个编辑器窗口、Scene 或 Game。整窗录制会标出鼠标和点击位置。按 F12 或点红色停止按钮保存无声 MP4。
-- **[项目设置与搜索](docs/desktop-review.md#项目设置与构建设置)**。按 **Ctrl+,** 后直接输入关键词，或在设置里按 **Ctrl+F**，用方向键和 Enter 跳到目标字段。**Ctrl+Shift+B** 打开构建设置。
+- **[项目设置与搜索](docs/desktop-review.md#项目设置与构建设置)**。按 **Ctrl+,** 后直接输入关键词，或在设置里按 **Ctrl+F**，用方向键和 Enter 跳到目标字段。**Ctrl+Shift+B** 打开首包和热更配置。**Ctrl+K** 可[全局搜索](docs/desktop-review.md#全局搜索与构建配置)对象、项目文件、菜单和设置。
 - **[项目图标与扩展模块](docs/desktop-review.md#项目图标与扩展模块)**。在项目图标页选择 `assets/` 里的图片。扩展模块页可以创建示例，在 code 里修改声明并重新载入。[多模块示例](examples/Settings/settings.beui)
 
 - **场景 Ctrl+1**：在 Hierarchy 点选或按 Ctrl+K 搜索，也可点几何物体选择。按住右键拖动观察，WASD 移动、QE 升降，滚轮按鼠标位置缩放。检查器可改 `position`、`scale`、XYZ 旋转（面板输入度，磁盘保存弧度）、`rgb`。分轴编辑，Tab / Shift+Tab 切换字段，颜色用六位 HEX。这里是 `assets/main.scene` 的几何编辑视图，不模拟完整光照、行为和纹理。原生预览委托引擎的 `live-graph.ps1` 构建并运行独立玩家。

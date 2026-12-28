@@ -9,6 +9,8 @@ param(
     [switch]$Sprites,
     [switch]$ProjectGameplay,
     [switch]$MiniGame,
+    [switch]$DebugConsole,
+    [ValidateRange(0,15)][int]$LoggerMask=14,
     [ValidateRange(1,8192)][int]$Width=1920,
     [ValidateRange(1,8192)][int]$Height=1080,
     [ValidatePattern('\A[0-9a-f]{64}\z')][string]$ExpectedRuntimeSha256,
@@ -58,6 +60,22 @@ try {
     $apiFile = 'PlayerGeometry.wang'
     if (($ProjectGameplay -or $MiniGame) -and [IO.File]::Exists("$($entryItem.DirectoryName)/WebSession.wang")) {
         $apiFile='WebSession.wang'
+    }
+    function Add-GameLogs([string]$Body) {
+        if ($apiFile -ne 'WebSession.wang' -or !([IO.File]::ReadAllText("$($entryItem.DirectoryName)/$apiFile").Contains('pub fn project_logs('))) { return $Body }
+        # Never forward the historical prefix of a replayed input tape.
+        $mask=if ($DebugConsole) { 15 } else { $LoggerMask }
+        $count=if ($MiniGame) { 'protocol.DecodeTape().Len()' } else { '1' }
+        $startup=@"
+api.project_logs($mask);
+    let session = api.project_create();
+    Io.Print(api.project_logs($mask));
+    Io.Println("BE-LOG-FRAME/1");
+    let history = steps.Len() - $count;
+"@
+        $Body=$Body.Replace('let session = api.project_create();',$startup)
+        $Body=$Body.Replace('let step = steps.Get(i);',"if (history > 0 && i == history) { api.project_logs($mask); }`n        let step = steps.Get(i);")
+        return $Body.TrimEnd().TrimEnd('}')+"`n    Io.Print(api.project_logs($mask));`n}`n"
     }
     if ($ProjectGameplay) {
         if ($MiniGame) { throw 'ProjectGameplay and MiniGame are separate entry modes' }
@@ -131,7 +149,39 @@ $idleBody
 $spriteBody
 }
 "@
+        $body=Add-GameLogs $body
         $body=$body.Replace('PlayerGeometry.wang',$apiFile).Replace('session, 1920, 1080',"session, $Width, $Height")
+        if(!$Sprites -and [IO.File]::ReadAllText("$projectSourceDir/$apiFile").Contains('pub fn project_hud_open(')){
+            # Rebuild UI state during Web session replay. The upper bits of
+            # a tape step carry a tap and never reach gameplay.frame.
+            $view=@"
+    var ticks=input.ticks%256;
+    var click=input.ticks/256;
+    if(input.ticks>1000000000000){
+        Sys.FsWriteText("be-hud.date",ToString(input.ticks/2));
+        ticks=0;click=0;
+    }
+    let seed=Json.AsString(Json.Get(Sys.FsReadText("be-hud.date"),"value")).ToI64();
+    let hud=api.project_hud_open(seed/4);
+    let extent=((seed%4*16384+$Width)*16384+$Height)*268435456;
+    var commands="";
+    let added: List<protocol.GameStep> = [new protocol.GameStep { ticks:ticks,buttons:input.buttons+click*256 }];
+"@
+            $body=$body.Replace('    let added: List<protocol.GameStep> = [new protocol.GameStep { ticks: input.ticks, buttons: input.buttons }];',$view)
+            $body=$body.Replace('step.ticks, step.buttons);',@'
+step.ticks, step.buttons%256);
+        if(step.buttons>=256 || i+1==steps.Len()){
+            commands=api.project_hud(session,hud,extent+step.buttons/256);
+        }
+'@)
+            if($idleBody){$body=$body.Replace($idleBody,'')}
+            $body=$body.Replace('Io.Println(protocol.PoseLine(poses));',@"
+Io.Println(protocol.PoseLine(poses));
+    Io.Println("BE-HUD/1 $Width $Height");
+    Io.Println(commands);
+    Io.Println("BE-HUD-END");
+"@)
+        }
         [IO.File]::WriteAllText("$projectSourceDir/WangWasmEntry.wang", $body)
         Push-Location $projectSourceDir
         try {
@@ -166,6 +216,7 @@ fn main() {
     Io.Println(line);
 }
 '@
+        $body=Add-GameLogs $body
         $body=$body.Replace('PlayerGeometry.wang',$apiFile).Replace('session, 1920, 1080',"session, $Width, $Height")
         [IO.File]::WriteAllText("$Stage/src/WangWasmEntry.wang", $body)
         Push-Location $Stage
@@ -199,10 +250,11 @@ fn main() {
     $temp = "$dest.$([guid]::NewGuid().ToString('N')).tmp"
     [IO.File]::WriteAllBytes($temp, $combined)
     [IO.File]::Move($temp, $dest, $true)
+    if (![IO.File]::Exists("$Stage/logger.mjs")) { Copy-Item -LiteralPath "$PSScriptRoot/logger.mjs" -Destination $Stage }
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'gameplay.mjs') -Destination (Join-Path $Stage 'gameplay.mjs') -Force
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'game.mjs') -Destination (Join-Path $Stage 'game.mjs') -Force
     if ($MiniGame) {
-        $gen = @(node "$root/minigame/package-gameplay.mjs" $Stage 2>&1)
+        $gen = @(node "$root/minigame/package-gameplay.mjs" $Stage $LoggerMask ([int]$DebugConsole.IsPresent) 2>&1)
         if ($LASTEXITCODE -ne 0) { throw "Mini-game gameplay.js generation failed: $($gen -join ' ')" }
     }
     $meta = Get-Content -Raw -LiteralPath (Join-Path $work 'wang.pack.json') | ConvertFrom-Json
