@@ -54,6 +54,29 @@ pub class Win32Event {
     delta: int64;
 }
 
+// One batch per poll. Only this writer appends; a subsequent poll cannot
+// modify a list already handed to the caller.
+class EventBatch {
+    items: List<Win32Event>;
+
+    fn Emit(kind: string, key: string, x: int64, y: int64, delta: int64) {
+        self.items.Push(new Win32Event { kind: kind, key: key, x: x, y: y, delta: delta });
+    }
+
+    // The same message can commit one clause and start the next.
+    fn Composition(result: string, preedit: string, hasResult: bool, hasPreedit: bool) {
+        if (hasResult && result != "") { self.Emit("text", result, 0, 0, 0); }
+        if (hasPreedit) { self.Emit("preedit", preedit, 0, 0, 0); }
+        else if (hasResult && result == "") { self.Emit("cancel_preedit", "", 0, 0, 0); }
+    }
+}
+
+// Existing input replays append to their own list. The writer is local to this call.
+pub fn CompositionEvents(events: List<Win32Event>, result: string, preedit: string, hasResult: bool, hasPreedit: bool) {
+    let batch = new EventBatch { items: events };
+    batch.Composition(result, preedit, hasResult, hasPreedit);
+}
+
 // Owned Win32 window plus the per-frame input state fed to Actions.wang.
 pub class Win32Window {
     hwnd: ptr;
@@ -70,6 +93,278 @@ pub class Win32Window {
     high: int64;
     composing: bool;
     focused: bool;
+
+    // A failed query must not replace the last valid client size with scratch data.
+    fn WindowClientSize() {
+        if (self.closed || Ptr.IsNull(self.hwnd)) {
+            return;
+        }
+        let rect = Ptr.Alloc(16); // RECT
+        if (Ptr.IsNull(rect)) { self.error = "window: client rectangle allocation failed"; return; }
+        if (Ptr.CallI32(Ptr.Resolve("user32.dll", "GetClientRect"), self.hwnd, rect) == 0) {
+            Ptr.Free(rect);
+            self.error = "window: GetClientRect failed";
+            return;
+        }
+        self.width = Ptr.LoadI32(Ptr.Add(rect, 8));
+        self.height = Ptr.LoadI32(Ptr.Add(rect, 12));
+        Ptr.Free(rect);
+        self.error = "";
+    }
+
+    // Resize the Window (SetWindowPos with SWP_NOMOVE|SWP_NOZORDER).
+    fn WindowResize(w: int64, h: int64) -> bool {
+        if (self.closed) {
+            self.error = "window: closed";
+            return false;
+        }
+        if (!self.owns) {
+            self.error = "window: cannot resize an unowned window";
+            return false;
+        }
+        let r = Ptr.CallI32(Ptr.Resolve("user32.dll", "SetWindowPos"), self.hwnd, Ptr.Null(), 0, 0, w, h, 6);
+        if (r == 0) {
+            self.error = "window: SetWindowPos Failed (error " + IntText(GetLastError()) + ")";
+            return false;
+        }
+        self.WindowClientSize();
+        return self.error == "";
+    }
+
+    // ShowWindow + UpdateWindow. cmd is a Win32 SW_* Value (0 = SW_HIDE).
+    fn WindowShow(cmd: int64) -> bool {
+        if (self.closed) {
+            self.error = "window: closed";
+            return false;
+        }
+        if (!self.owns) {
+            self.error = "window: cannot show an unowned window";
+            return false;
+        }
+        if (!IsWindow(self.hwnd)) {
+            self.error = "window: invalid window handle";
+            return false;
+        }
+        self.error = "";
+        Ptr.CallI32(Ptr.Resolve("user32.dll", "ShowWindow"), self.hwnd, cmd);
+        Ptr.CallI32(Ptr.Resolve("user32.dll", "UpdateWindow"), self.hwnd);
+        return true;
+    }
+
+    // Destroy the owned window and mark the wrapper closed.
+    fn WindowClose() {
+        if (self.closed) {
+            return;
+        }
+        if (self.owns && IsWindow(self.hwnd)) {
+            if (Ptr.CallI32(Ptr.Resolve("user32.dll", "DestroyWindow"), self.hwnd) == 0) {
+                self.error = "window: DestroyWindow failed";
+                return;
+            }
+        }
+        self.FinishClose();
+    }
+
+    fn FinishClose() {
+        self.closed = true;
+        self.high = 0;
+        self.composing = false;
+        self.focused = false;
+        self.keys.Clear();
+    }
+
+    fn TrackButton(key: string, down: bool) {
+        let idx = KeyIndex(self.keys, key);
+        if (down && idx < 0) { self.keys.Push(key); }
+        if (!down && idx >= 0) { self.keys.Remove(idx as int32); }
+    }
+
+    fn CancelText(events: EventBatch){
+        self.high=0;
+        if(self.composing){events.Emit("cancel_preedit","",0,0,0);}
+        self.composing=false;
+    }
+
+    fn Character(code:int64,events: EventBatch){
+        let high=self.high;self.high=0;
+        if(code<32 || (code>=127 && code<160) || code>=65534){return;}
+        if(code>=55296 && code<56320){self.high=code;return;}
+        var pair=code;
+        if(code>=56320 && code<57344){
+            if(high==0){return;}
+            pair=high+65536*code;
+        }
+        var key="";
+        if(code<127){key=AsciiTable().Substr((code-32) as int32,1);}
+        else{
+            let buf=Ptr.Alloc(8);
+            if(Ptr.IsNull(buf)){self.error="window: character buffer allocation failed";return;}
+            Ptr.StoreI32(buf,pair);Ptr.StoreI32(Ptr.Add(buf,4),0);
+            key=Ptr.ReadWide(buf);
+            Ptr.Free(buf);
+        }
+        self.composing=false;
+        events.Emit("text",key,0,0,0);
+    }
+
+    // Handle queued composition ourselves. Passing GCS_RESULTSTR through
+    // DefWindowProc as well could cause a second IME_CHAR / CHAR commit.
+    fn Compose(flags:int64,events: EventBatch){
+        self.high=0;
+        if(flags==0){self.CancelText(events);return;}
+        let result=flags/2048%2==1;
+        let preedit=flags/8%2==1;
+        if(!result && !preedit){return;}
+        // The default HIMC may be shared by several HWNDs on this thread.
+        // A late queued message must never read another window's composition.
+        if(Ptr.CallPtr(Ptr.Resolve("user32.dll","GetFocus"))!=self.hwnd){
+            self.CancelText(events);return;
+        }
+        let r=ime.Read(self.hwnd,result,preedit);
+        if(!r.ok){
+            self.error="window: cannot read IMM32 composition";
+            // A failed lookup of the *next* clause must not lose a valid result.
+            if(r.result!=""){
+                events.Composition(r.result,"",true,false);self.composing=false;return;
+            }
+            self.CancelText(events);return;
+        }
+        events.Composition(r.result,r.preedit,result,preedit);
+        self.composing=preedit;
+    }
+
+    fn Blur(events: EventBatch){
+        self.CancelText(events);
+        self.focused=false;self.keys.Clear();
+        events.Emit("blur","",0,0,0);
+    }
+
+    // WM_KILLFOCUS is normally sent directly to DefWindowProc, so the queue
+    // alone is insufficient for detecting when a previously focused HWND lost it.
+    fn CheckFocus(events: EventBatch){
+        let focused=Ptr.CallPtr(Ptr.Resolve("user32.dll","GetFocus"))==self.hwnd;
+        if(self.focused && !focused){self.Blur(events);}
+        self.focused=focused;
+    }
+
+    fn TranslateMessage(actions: input.ActionMap, m: int64, wp: int64, lp: int64, events: EventBatch) {
+        if (m == WM_CHAR) {
+            self.Character(Loword(wp),events);
+        } else if (m == WM_IME_STARTCOMPOSITION) {
+            self.high=0;self.composing=true;
+            events.Emit("preedit","",0,0,0);
+        } else if (m == WM_IME_COMPOSITION) {
+            self.Compose(Loword(lp),events);
+        } else if (m == WM_IME_ENDCOMPOSITION) {
+            self.CancelText(events);
+        } else if (m == WM_KEYDOWN || m == WM_SYSKEYDOWN) {
+            let key = VkName(Loword(wp));
+            self.TrackButton(key, true);
+            events.Emit("key_down", key, 0, 0, 0);
+        } else if (m == WM_KEYUP || m == WM_SYSKEYUP) {
+            let key = VkName(Loword(wp));
+            self.TrackButton(key, false);
+            events.Emit("key_up", key, 0, 0, 0);
+        } else if (m == WM_MOUSEMOVE) {
+            let x = LowordSigned(lp);
+            let y = HiwordSigned(lp);
+            input.MapSetMouse(actions, x as float64, y as float64);
+            events.Emit("mouse_move", "", x, y, 0);
+        } else if (m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN) {
+            let key = MouseButton(m);
+            self.TrackButton(key, true);
+            events.Emit("mouse_down", key, LowordSigned(lp), HiwordSigned(lp), 0);
+        } else if (m == WM_LBUTTONUP || m == WM_RBUTTONUP || m == WM_MBUTTONUP) {
+            let key = MouseButton(m);
+            self.TrackButton(key, false);
+            events.Emit("mouse_up", key, LowordSigned(lp), HiwordSigned(lp), 0);
+        } else if (m == WM_MOUSEWHEEL) {
+            let delta = HiwordSigned(wp);
+            input.MapSetAxis(actions, "mouse_wheel", delta as float64 / 120.0);
+            let pt = Ptr.Alloc(8);
+            if (Ptr.IsNull(pt)) { self.error = "window: pointer allocation failed"; return; }
+            Ptr.StoreI32(pt, LowordSigned(lp));
+            Ptr.StoreI32(Ptr.Add(pt, 4), HiwordSigned(lp));
+            Ptr.CallI32(Ptr.Resolve("user32.dll", "ScreenToClient"), self.hwnd, pt);
+            events.Emit("wheel", "", Ptr.LoadI32(pt), Ptr.LoadI32(Ptr.Add(pt, 4)), delta);
+            Ptr.Free(pt);
+        } else if (m == WM_SIZE) {
+            self.width = Loword(lp);
+            self.height = Hiword(lp);
+            events.Emit("resize", "", self.width, self.height, 0);
+        } else if (m == WM_CLOSE || m == WM_DESTROY) {
+            self.CancelText(events);
+            self.FinishClose();
+            events.Emit("close", "", 0, 0, 0);
+        } else if (m == 15) {
+            events.Emit("paint", "", 0, 0, 0);
+        } else if (m == WM_KILLFOCUS) {
+            self.Blur(events);
+        }
+    }
+
+    // Poll this HWND and thread-only messages. Leave other windows' input queued
+    // for their own wrappers, including any pending low surrogate.
+    fn WindowPoll(actions: input.ActionMap) -> List<Win32Event> {
+        let events = new EventBatch { items: List.New() };
+        // The wheel reports a per-poll delta. Other axes can hold their position.
+        if (input.MapGetAxis(actions, "mouse_wheel") != 0.0) {
+            input.MapSetAxis(actions, "mouse_wheel", 0.0);
+        }
+        if (self.closed || Ptr.IsNull(self.hwnd)) {
+            input.MapUpdate(actions, self.keys);
+            return events.items;
+        }
+        let msg = Ptr.Alloc(48); // MSG
+        if(Ptr.IsNull(msg)){
+            self.error="window: message buffer allocation failed";
+            input.MapUpdate(actions,self.keys);return events.items;
+        }
+        let peek=Ptr.Resolve("user32.dll","PeekMessageW");
+        let translate=Ptr.Resolve("user32.dll","TranslateMessage");
+        let dispatch=Ptr.Resolve("user32.dll","DispatchMessageW");
+        self.CheckFocus(events);
+        var running = true;
+        var budget: int64 = 256;
+        while (running && !self.closed && budget > 0) {
+            budget -= 1;
+            var got = Ptr.CallI32(peek,msg,self.hwnd,0,0,1);
+            if(got==0){got=Ptr.CallI32(peek,msg,-1,0,0,1);}
+            if (got == 0) {
+                running = false;
+            } else {
+                let m = Ptr.LoadI32(Ptr.Add(msg, 8));
+                let wp = Ptr.LoadI64(Ptr.Add(msg, 16));
+                let lp = Ptr.LoadI64(Ptr.Add(msg, 24));
+                self.messages += 1;
+                if (m == WM_QUIT) {
+                    self.CancelText(events);
+                    self.WindowClose();
+                    running = false;
+                } else {
+                    let own=Ptr.LoadPtr(msg)==self.hwnd;
+                    if(own){self.TranslateMessage(actions, m, wp, lp, events);}
+                    if(m==WM_KEYDOWN || m==WM_KEYUP || m==WM_SYSKEYDOWN || m==WM_SYSKEYUP){
+                        Ptr.CallI32(translate,msg);
+                    }
+                    if(!own || (m!=WM_IME_COMPOSITION && m!=WM_IME_STARTCOMPOSITION && m!=WM_IME_ENDCOMPOSITION)){
+                        Ptr.CallI64(dispatch,msg);
+                    }
+                }
+            }
+        }
+        // DefWindowProc can destroy the HWND synchronously inside WM_SYSCOMMAND.
+        // Such a close never returns to PeekMessage as a queued WM_CLOSE.
+        if (!self.closed && self.owns && !IsWindow(self.hwnd)) {
+            self.CancelText(events);
+            self.FinishClose();
+            events.Emit("close", "", 0, 0, 0);
+        }
+        if(!self.closed){self.CheckFocus(events);}
+        Ptr.Free(msg);
+        input.MapUpdate(actions, self.keys);
+        return events.items;
+    }
 }
 
 fn EmptyKeys() -> List<string> {
@@ -141,6 +436,7 @@ pub fn AsciiCode(c: string) -> int64 {
 pub fn WideFromAscii(s: string) -> ptr {
     let n = s.Len();
     let p = Ptr.Alloc(2 * (n + 2));
+    if (Ptr.IsNull(p)) { return p; }
     var i: int32 = 0;
     while (i < n) {
         let c = s.Substr(i, 1);
@@ -177,8 +473,10 @@ pub fn IsWindow(hwnd: ptr) -> bool {
 // atom; 0 with ERROR_CLASS_ALREADY_EXISTS (1410) means it already existed.
 pub fn RegisterClass(name: string) -> int64 {
     let wide_name = WideFromAscii(name);
+    if (Ptr.IsNull(wide_name)) { return 0; }
     let inst = Ptr.CallPtr(Ptr.Resolve("kernel32.dll", "GetModuleHandleW"), Ptr.Null());
     let wc = Ptr.Alloc(72); // WNDCLASSW
+    if (Ptr.IsNull(wc)) { Ptr.Free(wide_name); return 0; }
     Ptr.StoreI32(wc, 0); // style
     Ptr.StorePtr(Ptr.Add(wc, 8), Ptr.Resolve("user32.dll", "DefWindowProcW")); // lpfnWndProc
     Ptr.StoreI32(Ptr.Add(wc, 16), 0); // cbClsExtra
@@ -206,21 +504,30 @@ pub fn WindowCreate(title: string, w: int64, h: int64) -> Win32Window {
     }
     let inst = Ptr.CallPtr(Ptr.Resolve("kernel32.dll", "GetModuleHandleW"), Ptr.Null());
     let wide_name = WideFromAscii(WINDOW_CLASS);
+    if (Ptr.IsNull(wide_name)) { return WinFail(title, "window: class name allocation failed"); }
     let atom = RegisterClass(WINDOW_CLASS);
     if (atom == 0) {
         let e = GetLastError();
         // Resolving GetLastError through the FFI may itself reset the error.
         // Query the registered class instead of trusting a stale thread value.
         let wc = Ptr.Alloc(72);
+        if (Ptr.IsNull(wc)) {
+            Ptr.Free(wide_name);
+            return WinFail(title, "window: class info allocation failed");
+        }
         let found = Ptr.CallI32(Ptr.Resolve("user32.dll", "GetClassInfoW"), inst, wide_name, wc);
-        let proc = Ptr.LoadPtr(Ptr.Add(wc, 8));
+        let valid = found != 0 && Ptr.LoadPtr(Ptr.Add(wc, 8)) == Ptr.Resolve("user32.dll", "DefWindowProcW");
         Ptr.Free(wc);
-        if (found == 0 || proc != Ptr.Resolve("user32.dll", "DefWindowProcW")) {
+        if (!valid) {
             Ptr.Free(wide_name);
             return WinFail(title, "window: RegisterClassW Failed (error " + IntText(e) + ")");
         }
     }
     let wide_title = WideFromAscii(title);
+    if (Ptr.IsNull(wide_title)) {
+        Ptr.Free(wide_name);
+        return WinFail(title, "window: title allocation failed");
+    }
     // CreateWindowExW(exStyle, class, title, style, x, y, w, h, parent, menu,
     //                  hinstance, param) - 12 arguments, FFI limit is 14.
     let hwnd = Ptr.CallPtr(Ptr.Resolve("user32.dll", "CreateWindowExW"), 0, wide_name, wide_title, WS_OVERLAPPEDWINDOW, 100, 100, w, h, Ptr.Null(), Ptr.Null(), inst, Ptr.Null());
@@ -245,66 +552,19 @@ pub fn WindowCreate(title: string, w: int64, h: int64) -> Win32Window {
         high: 0, composing: false, focused: false,
     };
     WindowClientSize(win);
+    if (win.error != "") {
+        WindowClose(win);
+        return WinFail(title, win.error);
+    }
     return win;
 }
 
-// Refresh width/height from GetClientRect (client area, not the frame).
-pub fn WindowClientSize(win: Win32Window) {
-    if (Ptr.IsNull(win.hwnd)) {
-        return;
-    }
-    let rect = Ptr.Alloc(16); // RECT
-    Ptr.CallI32(Ptr.Resolve("user32.dll", "GetClientRect"), win.hwnd, rect);
-    win.width = Ptr.LoadI32(Ptr.Add(rect, 8));
-    win.height = Ptr.LoadI32(Ptr.Add(rect, 12));
-    Ptr.Free(rect);
-}
-
-// Resize the Window (SetWindowPos with SWP_NOMOVE|SWP_NOZORDER).
-pub fn WindowResize(win: Win32Window, w: int64, h: int64) -> bool {
-    if (win.closed) {
-        win.error = "window: closed";
-        return false;
-    }
-    if (!win.owns) {
-        win.error = "window: cannot resize an unowned window";
-        return false;
-    }
-    let r = Ptr.CallI32(Ptr.Resolve("user32.dll", "SetWindowPos"), win.hwnd, Ptr.Null(), 0, 0, w, h, 6);
-    if (r == 0) {
-        win.error = "window: SetWindowPos Failed (error " + IntText(GetLastError()) + ")";
-        return false;
-    }
-    win.error = "";
-    WindowClientSize(win);
-    return true;
-}
-
-// ShowWindow + UpdateWindow. cmd is a Win32 SW_* Value (0 = SW_HIDE).
-pub fn WindowShow(win: Win32Window, cmd: int64) -> bool {
-    if (win.closed) {
-        win.error = "window: closed";
-        return false;
-    }
-    if (!win.owns) {
-        win.error = "window: cannot show an unowned window";
-        return false;
-    }
-    Ptr.CallI32(Ptr.Resolve("user32.dll", "ShowWindow"), win.hwnd, cmd);
-    Ptr.CallI32(Ptr.Resolve("user32.dll", "UpdateWindow"), win.hwnd);
-    return true;
-}
-
-// Destroy the owned window and mark the wrapper closed.
-pub fn WindowClose(win: Win32Window) {
-    if (win.closed) {
-        return;
-    }
-    if (win.owns) {
-        Ptr.CallI32(Ptr.Resolve("user32.dll", "DestroyWindow"), win.hwnd);
-    }
-    win.closed = true;
-    win.high=0;win.composing=false;win.focused=false;win.keys.Clear();
+pub fn WindowClientSize(win: Win32Window) { win.WindowClientSize(); }
+pub fn WindowResize(win: Win32Window, w: int64, h: int64) -> bool { return win.WindowResize(w, h); }
+pub fn WindowShow(win: Win32Window, cmd: int64) -> bool { return win.WindowShow(cmd); }
+pub fn WindowClose(win: Win32Window) { win.WindowClose(); }
+pub fn WindowPoll(win: Win32Window, actions: input.ActionMap) -> List<Win32Event> {
+    return win.WindowPoll(actions);
 }
 
 // Place the first candidate list below the caret, in client coordinates.
@@ -317,6 +577,7 @@ pub fn PositionIme(win:Win32Window,x:int64,y:int64)->bool{
 // Post WM_NULL to this thread's queue so the pump has something to dispatch.
 pub fn PostNullMessage() -> bool {
     let msg = Ptr.Alloc(48);
+    if (Ptr.IsNull(msg)) { return false; }
     // PM_NOREMOVE: make sure the thread message queue exists before posting.
     Ptr.CallI32(Ptr.Resolve("user32.dll", "PeekMessageW"), msg, Ptr.Null(), 0, 0, 0);
     Ptr.Free(msg);
@@ -422,151 +683,6 @@ fn KeyIndex(keys: List<string>, key: string) -> int64 {
     return -1;
 }
 
-fn PushEvent(events: List<Win32Event>, kind: string, key: string, x: int64, y: int64, delta: int64) {
-    events.Push(new Win32Event { kind: kind, key: key, x: x, y: y, delta: delta });
-}
-
-// An IME can finish one clause and start another in a single message.
-// Commit first so a consumer can replace its selection exactly once.
-pub fn CompositionEvents(events:List<Win32Event>,result:string,preedit:string,hasResult:bool,hasPreedit:bool){
-    if(hasResult && result!=""){PushEvent(events,"text",result,0,0,0);}
-    if(hasPreedit){PushEvent(events,"preedit",preedit,0,0,0);}
-    else if(hasResult && result==""){PushEvent(events,"cancel_preedit","",0,0,0);}
-}
-
-fn CancelText(win:Win32Window,events:List<Win32Event>){
-    win.high=0;
-    if(win.composing){PushEvent(events,"cancel_preedit","",0,0,0);}
-    win.composing=false;
-}
-
-fn Character(win:Win32Window,code:int64,events:List<Win32Event>){
-    let high=win.high;win.high=0;
-    if(code<32 || (code>=127 && code<160) || code>=65534){return;}
-    if(code>=55296 && code<56320){win.high=code;return;}
-    var pair=code;
-    if(code>=56320 && code<57344){
-        if(high==0){return;}
-        pair=high+65536*code;
-    }
-    var key="";
-    if(code<127){key=AsciiTable().Substr((code-32) as int32,1);}
-    else{
-        let buf=Ptr.Alloc(8);
-        if(Ptr.IsNull(buf)){win.error="window: character buffer allocation failed";return;}
-        Ptr.StoreI32(buf,pair);Ptr.StoreI32(Ptr.Add(buf,4),0);
-        key=Ptr.ReadWide(buf);
-        Ptr.Free(buf);
-    }
-    win.composing=false;
-    PushEvent(events,"text",key,0,0,0);
-}
-
-// Handle queued composition ourselves. Passing GCS_RESULTSTR through
-// DefWindowProc as well could cause a second IME_CHAR / CHAR commit.
-fn Compose(win:Win32Window,flags:int64,events:List<Win32Event>){
-    win.high=0;
-    if(flags==0){CancelText(win,events);return;}
-    let result=flags/2048%2==1;
-    let preedit=flags/8%2==1;
-    if(!result && !preedit){return;}
-    // The default HIMC may be shared by several HWNDs on this thread.
-    // A late queued message must never read another window's composition.
-    if(Ptr.CallPtr(Ptr.Resolve("user32.dll","GetFocus"))!=win.hwnd){
-        CancelText(win,events);return;
-    }
-    let r=ime.Read(win.hwnd,result,preedit);
-    if(!r.ok){
-        win.error="window: cannot read IMM32 composition";
-        // A failed lookup of the *next* clause must not lose a valid result.
-        if(r.result!=""){
-            CompositionEvents(events,r.result,"",true,false);win.composing=false;return;
-        }
-        CancelText(win,events);return;
-    }
-    CompositionEvents(events,r.result,r.preedit,result,preedit);
-    win.composing=preedit;
-}
-
-fn Blur(win:Win32Window,events:List<Win32Event>){
-    CancelText(win,events);
-    win.focused=false;win.keys.Clear();
-    PushEvent(events,"blur","",0,0,0);
-}
-
-// WM_KILLFOCUS is normally sent directly to DefWindowProc, so the queue
-// alone is insufficient for detecting when a previously focused HWND lost it.
-fn CheckFocus(win:Win32Window,events:List<Win32Event>){
-    let focused=Ptr.CallPtr(Ptr.Resolve("user32.dll","GetFocus"))==win.hwnd;
-    if(win.focused && !focused){Blur(win,events);}
-    win.focused=focused;
-}
-
-fn TranslateMessage(win: Win32Window, actions: input.ActionMap, m: int64, wp: int64, lp: int64, events: List<Win32Event>) {
-    if (m == WM_CHAR) {
-        Character(win,Loword(wp),events);
-    } else if (m == WM_IME_STARTCOMPOSITION) {
-        win.high=0;win.composing=true;
-        PushEvent(events,"preedit","",0,0,0);
-    } else if (m == WM_IME_COMPOSITION) {
-        Compose(win,Loword(lp),events);
-    } else if (m == WM_IME_ENDCOMPOSITION) {
-        CancelText(win,events);
-    } else if (m == WM_KEYDOWN || m == WM_SYSKEYDOWN) {
-        let key = VkName(Loword(wp));
-        if (!win.keys.Contains(key)) {
-            win.keys.Push(key);
-        }
-        PushEvent(events, "key_down", key, 0, 0, 0);
-    } else if (m == WM_KEYUP || m == WM_SYSKEYUP) {
-        let key = VkName(Loword(wp));
-        let idx = KeyIndex(win.keys, key);
-        if (idx >= 0) {
-            win.keys.Remove(idx as int32);
-        }
-        PushEvent(events, "key_up", key, 0, 0, 0);
-    } else if (m == WM_MOUSEMOVE) {
-        let x = LowordSigned(lp);
-        let y = HiwordSigned(lp);
-        input.MapSetMouse(actions, x as float64, y as float64);
-        PushEvent(events, "mouse_move", "", x, y, 0);
-    } else if (m == WM_LBUTTONDOWN || m == WM_RBUTTONDOWN || m == WM_MBUTTONDOWN) {
-        let key = MouseButton(m);
-        if (!win.keys.Contains(key)) {
-            win.keys.Push(key);
-        }
-        PushEvent(events, "mouse_down", key, LowordSigned(lp), HiwordSigned(lp), 0);
-    } else if (m == WM_LBUTTONUP || m == WM_RBUTTONUP || m == WM_MBUTTONUP) {
-        let key = MouseButton(m);
-        let idx = KeyIndex(win.keys, key);
-        if (idx >= 0) {
-            win.keys.Remove(idx as int32);
-        }
-        PushEvent(events, "mouse_up", key, LowordSigned(lp), HiwordSigned(lp), 0);
-    } else if (m == WM_MOUSEWHEEL) {
-        let delta = HiwordSigned(wp);
-        input.MapSetAxis(actions, "mouse_wheel", delta as float64 / 120.0);
-        let pt = Ptr.Alloc(8);
-        Ptr.StoreI32(pt, LowordSigned(lp));
-        Ptr.StoreI32(Ptr.Add(pt, 4), HiwordSigned(lp));
-        Ptr.CallI32(Ptr.Resolve("user32.dll", "ScreenToClient"), win.hwnd, pt);
-        PushEvent(events, "wheel", "", Ptr.LoadI32(pt), Ptr.LoadI32(Ptr.Add(pt, 4)), delta);
-        Ptr.Free(pt);
-    } else if (m == WM_SIZE) {
-        win.width = Loword(lp);
-        win.height = Hiword(lp);
-        PushEvent(events, "resize", "", win.width, win.height, 0);
-    } else if (m == WM_CLOSE || m == WM_DESTROY) {
-        CancelText(win,events);win.keys.Clear();
-        win.closed = true;
-        PushEvent(events, "close", "", 0, 0, 0);
-    } else if (m == 15) {
-        PushEvent(events, "paint", "", 0, 0, 0);
-    } else if (m == WM_KILLFOCUS) {
-        Blur(win,events);
-    }
-}
-
 fn MouseButton(m: int64) -> string {
     if (m == WM_LBUTTONDOWN || m == WM_LBUTTONUP) {
         return "MouseLeft";
@@ -575,68 +691,4 @@ fn MouseButton(m: int64) -> string {
         return "MouseRight";
     }
     return "MouseMiddle";
-}
-
-// Poll this HWND and thread-only messages. Leave other windows' input queued
-// for their own wrappers, including any pending low surrogate.
-pub fn WindowPoll(win: Win32Window, actions: input.ActionMap) -> List<Win32Event> {
-    var events: List<Win32Event> = List.New();
-    // The wheel reports a per-poll delta. Other axes can hold their position.
-    if (input.MapGetAxis(actions, "mouse_wheel") != 0.0) {
-        input.MapSetAxis(actions, "mouse_wheel", 0.0);
-    }
-    if (win.closed || Ptr.IsNull(win.hwnd)) {
-        input.MapUpdate(actions, win.keys);
-        return events;
-    }
-    let msg = Ptr.Alloc(48); // MSG
-    if(Ptr.IsNull(msg)){
-        win.error="window: message buffer allocation failed";
-        input.MapUpdate(actions,win.keys);return events;
-    }
-    let peek=Ptr.Resolve("user32.dll","PeekMessageW");
-    let translate=Ptr.Resolve("user32.dll","TranslateMessage");
-    let dispatch=Ptr.Resolve("user32.dll","DispatchMessageW");
-    CheckFocus(win,events);
-    var running = true;
-    var budget: int64 = 256;
-    while (running && !win.closed && budget > 0) {
-        budget -= 1;
-        var got = Ptr.CallI32(peek,msg,win.hwnd,0,0,1);
-        if(got==0){got=Ptr.CallI32(peek,msg,-1,0,0,1);}
-        if (got == 0) {
-            running = false;
-        } else {
-            let m = Ptr.LoadI32(Ptr.Add(msg, 8));
-            let wp = Ptr.LoadI64(Ptr.Add(msg, 16));
-            let lp = Ptr.LoadI64(Ptr.Add(msg, 24));
-            win.messages += 1;
-            if (m == WM_QUIT) {
-                CancelText(win,events);win.keys.Clear();
-                if(win.owns && IsWindow(win.hwnd)){Ptr.CallI32(Ptr.Resolve("user32.dll","DestroyWindow"),win.hwnd);}
-                win.closed = true;
-                running = false;
-            } else {
-                let own=Ptr.LoadPtr(msg)==win.hwnd;
-                if(own){TranslateMessage(win, actions, m, wp, lp, events);}
-                if(m==WM_KEYDOWN || m==WM_KEYUP || m==WM_SYSKEYDOWN || m==WM_SYSKEYUP){
-                    Ptr.CallI32(translate,msg);
-                }
-                if(!own || (m!=WM_IME_COMPOSITION && m!=WM_IME_STARTCOMPOSITION && m!=WM_IME_ENDCOMPOSITION)){
-                    Ptr.CallI64(dispatch,msg);
-                }
-            }
-        }
-    }
-    // DefWindowProc can destroy the HWND synchronously inside WM_SYSCOMMAND.
-    // Such a close never returns to PeekMessage as a queued WM_CLOSE.
-    if (!win.closed && win.owns && !IsWindow(win.hwnd)) {
-        CancelText(win,events);win.keys.Clear();
-        win.closed = true;
-        PushEvent(events, "close", "", 0, 0, 0);
-    }
-    if(!win.closed){CheckFocus(win,events);}
-    Ptr.Free(msg);
-    input.MapUpdate(actions, win.keys);
-    return events;
 }
