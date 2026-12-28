@@ -67,6 +67,8 @@ function Get-ModuleWebDigest([string]$Dir) {
 function Invoke-ModuleTool([string[]]$Argv) {
     $reason=''
     if ($BuildTimings) { $callTimer=[Diagnostics.Stopwatch]::StartNew() }
+    # The installed runtime writes only inside the private build cache.
+    if($installed){Push-Location -LiteralPath (Get-BeCacheRoot)}
     try {
         $lines=@(Invoke-BeProcess $tool $Argv 45 -SlotWaitSeconds 20 | ForEach-Object {
             if ($_ -like '{"ok":false,*') { $reason=($_|ConvertFrom-Json -DateKind String).error }
@@ -75,7 +77,7 @@ function Invoke-ModuleTool([string[]]$Argv) {
     } catch {
         if ($reason) { throw "Module preflight rejected: $reason" }
         throw
-    }
+    } finally {if($installed){Pop-Location}}
     $json=@($lines|Where-Object { $_ -like '{*}' })
     if ($json.Count -ne 1) { throw 'Expected a single module report' }
     if ($BuildTimings) {

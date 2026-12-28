@@ -1,0 +1,178 @@
+// Session-owned GameObjects, independent model controllers and optional speech.
+import live2d;
+import "GameObject.wang" as go;
+@Version("1")
+
+pub class Node {
+    handle:int64;
+    actor:live2d.Controller;
+    world:bool;
+    layer:int64;
+    beforeSprite:int64;
+    asset:int32;
+    presenter:bool; voice:bool; manual:bool; mouthId:string; formId:string;
+    level:float64; hold:int32; opening:float64; smile:float64; reaction:float64;
+    pub fn Order(layer:int64,beforeSprite:int64){
+        Assert(layer>= -1000000 && layer<=1000000 && beforeSprite>= -1 && beforeSprite<=1024);
+        self.layer=layer;self.beforeSprite=beforeSprite;
+    }
+    pub fn BindMouth(openId:string,formId:string){
+        self.mouthId=openId;self.formId=formId;
+    }
+    // Load the expression once. A speaking node only changes its weight.
+    pub fn BindExpression(name:string,gain:float64)->bool{
+        if(!(gain>=0.0 && gain<=1.0) || !self.actor.Expression(name,gain)){return false;}
+        self.reaction=gain;if(name==""){self.reaction=0.0;}
+        return true;
+    }
+    fn ApplyMouth()->bool{
+        let a=self.actor;
+        if(self.reaction>0.0){a.weight=self.reaction*self.opening;}
+        if(self.mouthId=="" && a.mouth.Len()>0){
+            for i in 0..a.mouth.Len(){if(!a.Set(a.mouth.Get(i),self.opening)){return false;}}
+        }else{
+            var id=self.mouthId;if(id==""){id="ParamMouthOpenY";}
+            if(!a.Set(id,self.opening)){return false;}
+        }
+        if(self.formId!=""){return a.Set(self.formId,self.smile);}
+        if(a.slots.Has("ParamMouthForm")){return a.Set("ParamMouthForm",self.smile);}
+        return true;
+    }
+    pub fn Mouth(open:float64,smile:float64)->bool{
+        if(!(open>=0.0 && open<=1.0 && smile>= -1.0 && smile<=1.0)){return false;}
+        self.voice=false;self.manual=self.actor.path=="";self.opening=open;self.smile=smile;
+        if(self.manual){return true;}
+        return self.ApplyMouth();
+    }
+    // Accept normalized RMS from any source. No capture device is opened.
+    pub fn Voice(rms:float64)->bool{
+        if(!(rms>=0.0 && rms<=1.0)){return false;}
+        self.manual=false;self.voice=true;self.hold=6;
+        self.level=(rms-0.015)/0.285;
+        if(self.level<0.0){self.level=0.0;}
+        if(self.level>1.0){self.level=1.0;}
+        return true;
+    }
+    pub fn PCM16(block:bytes,offset:int32,length:int32,channels:int32)->bool{
+        if((channels!=1 && channels!=2) || offset<0 || length<0 || length>65536 ||
+           offset>block.Len() || length>block.Len()-offset || length%(channels*2)!=0){return false;}
+        if(length==0){return self.Voice(0.0);}
+        var energy:int64=0;var i=offset;
+        while(i<offset+length){
+            var v=(block[i] as int64)+256*(block[i+1] as int64);
+            if(v>=32768){v-=65536;}
+            energy+=v*v;i+=2;
+        }
+        return self.Voice(Math.Sqrt((energy as float64)/((length/2) as float64))/32768.0);
+    }
+    fn Sample(data:string,ticks:int64){
+        if(self.manual){
+            self.actor.Frame(data,0);self.manual=false;
+            if(!self.ApplyMouth()){Panic("BindMouth requires matching model parameters");}
+            self.actor.Frame("",ticks);return;
+        }
+        if(!self.voice){self.actor.Frame(data,ticks);return;}
+        if(data!="" || ticks==0){self.actor.Frame(data,0);}
+        for i in 0..(ticks as int32){
+            if(self.hold>0){self.hold-=1;}else{self.level=0.0;}
+            var gain=0.18;if(self.level>self.opening){gain=0.55;}
+            self.opening+=(self.level-self.opening)*gain;
+            if(self.opening<0.0001){self.opening=0.0;}
+            self.smile=self.opening*0.55;
+            if(!self.ApplyMouth()){Panic("BindMouth requires matching model parameters");}
+            self.actor.Frame("",1);
+        }
+    }
+}
+
+pub class Scene {
+    nodes:List<Node>; byId:Map<int64,int32>; objects:go.Live2DObjectWorld;
+    path:string; sources:List<string>; definitions:List<string>;
+    viewportWidth:int64;viewportHeight:int64;packet:List<float64>;
+
+    pub fn Alive(handle:int64)->bool{return self.byId.Has(handle) && self.objects.Alive(handle);}
+    pub fn Index(handle:int64)->int32{return self.byId.Get(handle);}
+    pub fn Spawn(name:string,model:string,parent:int64,world:bool)->int64{
+        if(self.nodes.Len()>=32 || name.Trim()=="" || self.objects.next>16777215){return 0;}
+        if(parent!=0 && (!self.Alive(parent) || self.nodes.Get(self.Index(parent)).world!=world)){return 0;}
+        let actor=live2d.Actor();
+        if(!actor.Load(model)){return 0;}
+        if(self.path!="" && !self.sources.Contains(model)){return 0;}
+        let id=self.objects.Spawn(name,"Live2D",parent);
+        if(id==0){return 0;}
+        if(!world && parent==0){self.objects.Get(id).Position(0.5,0.5,0.0);}
+        self.byId.Set(id,self.nodes.Len());
+        self.nodes.Push(new Node{handle:id,actor:actor,world:world,layer:0,beforeSprite: -1,asset: -1,
+            presenter:false,voice:false,manual:false,mouthId:"",formId:"",level:0.0,hold:0,opening:0.0,smile:0.0,reaction:0.0});
+        return id;
+    }
+    // Distances from the left and bottom edges and height are screen fractions.
+    pub fn Presenter(name:string,model:string,left:float64,bottom:float64,height:float64)->int64{
+        if(!(left>=0.0 && left<1.0 && bottom>=0.0 && bottom<1.0 && height>0.0 && height<=4.0)){return 0;}
+        let id=self.Spawn(name,model,0,false);if(id==0){return 0;}
+        let node=self.nodes.Get(self.Index(id));node.presenter=true;node.Order(1000000,-1);
+        let obj=self.objects.Get(id);obj.Position(left,bottom,0.0);obj.Scale(height,height,1.0);
+        return id;
+    }
+    pub fn Destroy(handle:int64)->bool{
+        if(!self.Alive(handle)){return false;}
+        if(!self.objects.Destroy(handle)){return false;}
+        self.Prune();return true;
+    }
+    fn Prune(){
+        var keep:int32=0;
+        for i in 0..self.nodes.Len(){
+            let id=self.nodes.Get(i).handle;
+            if(!self.objects.Alive(id)){
+                self.byId.Remove(id);
+            }else{
+                if(i!=keep){self.nodes.Swap(i,keep);}
+                self.byId.Set(id,keep);keep+=1;
+            }
+        }
+        while(self.nodes.Len()>keep){self.nodes.Pop();}
+    }
+    pub fn Frame(setup:string,ticks:int64){
+        if(self.path==""){
+            let list=Json.Parse(setup);
+            for i in 0..(Json.Len(list) as int32){
+                let raw=Json.AsString(Json.Get(list,"["+ToString(i)+"]"));
+                self.sources.Push(Json.AsString(Json.Get(Json.Parse(raw),"path")));
+                self.definitions.Push(raw);
+            }
+            self.path="scene";
+        }
+        if(self.nodes.Len()!=self.objects.items.Len()){self.Prune();}
+        let out=self.packet;out.Clear();out.Push(-10.0);out.Push(self.nodes.Len() as float64);
+        for i in 0..self.nodes.Len(){
+            let node=self.nodes.Get(i);let obj=self.objects.Get(node.handle);let a=node.actor;
+            var data="";
+            if(node.asset<0){
+                for k in 0..self.sources.Len(){if(a.requested==self.sources.Get(k)){node.asset=k;break;}}
+                if(node.asset<0){Panic("Live2D asset missing from scene selection");}
+                data=self.definitions.Get(node.asset);
+            }
+            var parent:int32= -1;
+            if(obj.parent!=0){
+                parent=self.Index(obj.parent);
+                Assert(parent<i && self.nodes.Get(parent).world==node.world);
+            }
+            node.Sample(data,ticks);
+            out.Push(obj.handle as float64);out.Push(node.asset as float64);
+            var flags=0.0;if(node.world){flags+=1.0;}if(!obj.active){flags+=2.0;}
+            if(node.presenter){flags+=4.0;}
+            out.Push(flags);out.Push(node.layer as float64);out.Push(node.beforeSprite as float64);
+            out.Push(parent as float64);
+            out.Push(obj.x);out.Push(obj.y);out.Push(obj.z);
+            out.Push(obj.sx);out.Push(obj.sy);out.Push(obj.sz);
+            out.Push(obj.pitch);out.Push(obj.yaw);out.Push(obj.roll);
+            out.Push(a.packet.Len() as float64);
+            for k in 0..a.packet.Len(){out.Push(a.packet.Get(k));}
+        }
+        Assert(out.Len()<32768);
+    }
+}
+pub fn New()->Scene{
+    return new Scene{nodes:List.New(),byId:Map.New(),objects:go.New(),path:"",sources:List.New(),definitions:List.New(),
+        viewportWidth:0,viewportHeight:0,packet:List.New()};
+}

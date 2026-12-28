@@ -76,6 +76,31 @@ function Invoke-BeStudio([string]$Mode) {
     } finally { Pop-Location }
 }
 switch ($Command.ToLower()) {
+    "platform" {
+        $options=@{Action='Status';Target='all'}
+        if ($Rest.Count) {
+            if ($Rest[0] -notin 'list','status','install') {throw 'be platform list | status [target] | install target'}
+            if ($Rest[0] -eq 'install') {$options.Action='Install'}
+            if ($Rest.Count -gt 1) {$options.Target=$Rest[1].ToLowerInvariant()}
+        }
+        for ($i=2;$i -lt $Rest.Count;$i++) {
+            switch ($Rest[$i]) {
+                '--accept-licenses' {$options.AcceptLicenses=$true}
+                '--simulator' {$options.Simulator=$true}
+                '--mirror' {if (++$i -ge $Rest.Count) {throw 'Expected a module directory or HTTPS mirror'}; $options.Mirror=$Rest[$i]}
+                default {throw "Unknown platform option: $($Rest[$i])"}
+            }
+        }
+        & "$root/tools/platform-setup.ps1" @options
+        return
+    }
+    "player" {
+        if ($Rest.Count -notin 2,3) {throw 'be player TARGET PROJECT [NEW_DIRECTORY]'}
+        $options=@{Target=$Rest[0];Project=$Rest[1]}
+        if ($Rest.Count -eq 3) {$options.OutDir=$Rest[2]}
+        & "$root/tools/player-build.ps1" @options
+        return
+    }
     "target" {
         if (!$Rest.Count) {throw 'Usage: be target List|Plan|ExportConfig|Build|Install|Add|Remove -Project ABS_PATH [-Target ID] [-Trusted]'}
         & (Get-Process -Id $PID).Path -NoProfile -NonInteractive -File "$root/tools/build-target.ps1" -Action @Rest
@@ -436,6 +461,16 @@ switch ($Command.ToLower()) {
         & "$root/tools/build-wanglib.ps1" @opts
     }
     "live2d" {
+        if($Rest.Count -ge 2 -and $Rest[0] -ceq "arena"){
+            $arena=@{Project=$Rest[1]}
+            if($Rest.Count -gt 2){$arena.Options=$Rest[2..($Rest.Count-1)]}
+            & "$root/tools/presenter.ps1" @arena
+            return
+        }
+        if($Rest.Count -ge 3 -and $Rest[0] -ceq 'scene'){
+            & "$root/tools/live2d/scene.ps1" -Project $Rest[1] -Models $Rest[2..($Rest.Count-1)]
+            return
+        }
         $usage='Usage: be live2d render PROJECT NEW.png | preview PROJECT | export PROJECT NEW_DIR | runtime PROJECT [--param ID=VALUE --motion GROUP --index N --sample MS --expression NAME --weight 0..1 --size WIDTHxHEIGHT --frames N]'
         if($Rest.Count -lt 2 -or $Rest[0] -cnotin 'render','preview','export','runtime'){throw $usage}
         $opts=@{Action=$Rest[0];Project=$Rest[1]}

@@ -68,7 +68,14 @@ $published=$false
 try {
     # Render the validated document, never reopen an untrusted source path.
     [IO.File]::WriteAllText("$tmp/source.svg",$xml.DocumentElement.OuterXml)
-    node "$PSScriptRoot/icons/render.mjs" $tmp
+    $renderer="$PSScriptRoot/icons/render.mjs"
+    if ([IO.File]::Exists("$PSScriptRoot/../distribution.json")) {
+        . "$PSScriptRoot/wang.ps1"
+        . "$PSScriptRoot/bootstrap/runtime.ps1"
+        . "$PSScriptRoot/player-host.ps1"
+        $renderer=Get-BeIconRenderer $PSScriptRoot
+    }
+    node $renderer $tmp
     if ($LASTEXITCODE) { throw 'Icon render failed. Run npm ci --prefix tools/icons --ignore-scripts with Node 22.15+.' }
     Remove-Item -LiteralPath "$tmp/source.svg"
     if (Test-Path -LiteralPath $dest) {

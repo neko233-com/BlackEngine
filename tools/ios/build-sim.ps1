@@ -53,7 +53,7 @@ $args = @(
 if([IO.File]::Exists("$player/Live2DDraw.c")){
     & xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -isysroot $sdk -std=gnu11 -Wno-deprecated-declarations -O2 -c "$player/Live2DDraw.c" -o "$work/live2d.o"
     if($LASTEXITCODE){throw 'Live2D simulator compilation failed'}
-    $args+=@("$work/live2d.o",'-framework','GLKit','-framework','OpenGLES')
+    $args+="$work/live2d.o"
 }
 & xcrun @args
 if ($LASTEXITCODE -ne 0) { throw 'Swift simulator compilation failed' }

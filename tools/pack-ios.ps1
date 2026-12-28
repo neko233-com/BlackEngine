@@ -95,7 +95,21 @@ if (!$ModuleDirectory) { throw 'The iOS interpreter requires the verified WBC mo
 $moduleSet=Read-BePlayerModules $ModuleDirectory 'ios' $app.applicationId $app.version $app.build
 if (!$moduleSet.Manifest.wbcComplete) { throw "iOS requires complete interpreter code: $($moduleSet.Manifest.blocked)" }
 $wang = Get-Wang
-$embed=& "$PSScriptRoot/apple/build-embed.ps1" -Action Ensure | ConvertFrom-Json -AsHashtable -DateKind String
+$installed=$IsMacOS -and [bool](Get-BeInstalledBundle)
+if ($installed) {
+    $support=& "$PSScriptRoot/platform-runtime.ps1" -Target ios -Action Install
+    . "$PSScriptRoot/player-host.ps1"
+    $generator=Get-BeXcodeGen -Ensure
+    if (!$generator) {throw 'Run be platform install ios before exporting an Xcode project'}
+    $targets=foreach ($leaf in $support.entries.Keys) {
+        @{triple=$leaf.Split('/')[0];library=(Join-Path $support.root $leaf);present=$true;sha256=$support.entries[$leaf].sha256}
+    }
+    $embed=@{installed=$true;wangVersion=$support.version;wangTag=$support.tag;tagCommit=$support.commit
+        abiVersion=$support.abi;headerSha256=$support.headerSha256;targets=$targets
+        compiler=@{path=$wang;sha256=(Get-BeSdkLock).assets[(Get-BeBootstrapTarget)].compilerSha256}}
+} else {
+    $embed=& "$PSScriptRoot/apple/build-embed.ps1" -Action Ensure | ConvertFrom-Json -AsHashtable -DateKind String
+}
 if(!$embed.installed -or !$embed.compiler -or $embed.compiler.path -cne [IO.Path]::GetFullPath($wang) -or
     $embed.compiler.sha256 -cne (Get-FileHash -LiteralPath $wang -Algorithm SHA256).Hash.ToLowerInvariant() -or
     $embed.abiVersion -ne 2 -or
@@ -105,8 +119,8 @@ if(!$embed.installed -or !$embed.compiler -or $embed.compiler.path -cne [IO.Path
 $deviceEmbed=@($embed.targets | Where-Object {$_.triple -ceq 'aarch64-apple-ios'})
 $simulatorEmbed=@($embed.targets | Where-Object {$_.triple -ceq 'aarch64-apple-ios-sim'})
 $macEmbed=@($embed.targets | Where-Object {$_.triple -ceq 'aarch64-apple-darwin'})
-if($deviceEmbed.Count -ne 1 -or $simulatorEmbed.Count -ne 1 -or $macEmbed.Count -ne 1 -or
-    !$deviceEmbed[0].present -or !$simulatorEmbed[0].present -or !$macEmbed[0].present) {
+if($deviceEmbed.Count -ne 1 -or $simulatorEmbed.Count -ne 1 -or
+    !$deviceEmbed[0].present -or !$simulatorEmbed[0].present -or (!$installed -and ($macEmbed.Count -ne 1 -or !$macEmbed[0].present))) {
     throw 'Pinned Apple arm64 wang-embed outputs are incomplete.'
 }
 $embedLib=[IO.Path]::GetFullPath($simulatorEmbed[0].library)
@@ -152,7 +166,9 @@ try {
     $sceneHash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes)).ToLowerInvariant()
     ('enum SceneBuild { static let sha256 = "' + $sceneHash + '"; static let applicationID = "' + $app.applicationId + '" }') | Set-Content "$player/SceneBuild.swift"
     "let beGamepadMap: [Int32] = [$($GamepadMap -join ',')]" | Add-Content "$player/SceneBuild.swift"
-    foreach ($name in 'archive.ps1','project.yml','SignatureProbe.swift','GamepadProbe.swift') { Copy-Item -LiteralPath "$PSScriptRoot/ios/$name" -Destination $temp }
+    $exportFiles=@('archive.ps1','project.yml')
+    if(!$installed){$exportFiles+=@('SignatureProbe.swift','GamepadProbe.swift')}
+    foreach ($name in $exportFiles) { Copy-Item -LiteralPath "$PSScriptRoot/ios/$name" -Destination $temp }
     $catalog = "$player/Assets.xcassets"
     $set = [IO.Directory]::CreateDirectory("$catalog/AppIcon.appiconset").FullName
     '{"info":{"version":1,"author":"xcode"}}' | Set-Content -LiteralPath "$catalog/Contents.json"
@@ -207,8 +223,8 @@ try {
         libraries=[ordered]@{
             device=[ordered]@{triple='aarch64-apple-ios';path='Embed/ios-device/libwang_embed.a';sha256=$deviceEmbed[0].sha256}
             simulator=[ordered]@{triple='aarch64-apple-ios-sim';path='Embed/ios-simulator/libwang_embed.a';sha256=$simulatorEmbed[0].sha256}
-            macos=[ordered]@{triple='aarch64-apple-darwin';sha256=$macEmbed[0].sha256}
         }}
+    if (!$installed) { $embedReceipt.libraries.macos=[ordered]@{triple='aarch64-apple-darwin';sha256=$macEmbed[0].sha256} }
     [IO.File]::WriteAllText("$player/embed-release.json",($embedReceipt|ConvertTo-Json -Depth 5 -Compress),[Text.UTF8Encoding]::new($false))
     Copy-Item -LiteralPath "$PSScriptRoot/ios/embed-lock.ps1" -Destination "$temp/embed-lock.ps1"
     Copy-Item -LiteralPath "$PSScriptRoot/../editor/wang-release.json" -Destination "$temp/wang-release.json"
@@ -292,6 +308,13 @@ int64_t BEStep(void *game, int64_t cursor, int64_t ticks, int64_t event, int64_t
         if(New-BeLive2DMobile $Project $player){$spec=Install-BeLive2DIos $player $spec}
     }
     [IO.File]::WriteAllText("$temp/project.yml",$spec)
+    if ($installed) {
+        Push-Location $temp
+        try {
+            & $generator generate --spec project.yml | Out-Host
+            if ($LASTEXITCODE -or ![IO.File]::Exists("$temp/BlackEngine.xcodeproj/project.pbxproj")) {throw 'Xcode project generation failed'}
+        } finally {Pop-Location}
+    }
     Assert-BePlayerTree $temp -NoSources
     [IO.Compression.ZipFile]::CreateFromDirectory($temp, $zip)
     Assert-BePublishedModules $zip $moduleSet.Manifest
@@ -301,7 +324,7 @@ int64_t BEStep(void *game, int64_t cursor, int64_t ticks, int64_t event, int64_t
         if ($postEnd -cne $postStart) { throw 'Post Processing changed during build. Rebuild the player.' }
     }
     [IO.File]::Move($zip,$dest,$true)
-    "iOS source export (requires XcodeGen + Xcode): $dest SHA256=$((Get-FileHash $dest).Hash)"
+    "iOS source export: $dest SHA256=$((Get-FileHash $dest).Hash)"
 } finally {
     [IO.File]::Delete($zip)
     $base = [IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetTempPath())

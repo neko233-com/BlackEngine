@@ -12,6 +12,7 @@ param(
     [ValidateSet('plan','status','ensure')][string]$Action='status',
     [string]$Root=(Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
     [string]$SdkRoot='',
+    [switch]$RequireCached,
     [ValidateSet('auto','windows-x64','macos-arm64','macos-x64','linux-x64')][string]$HostPlatform='auto'
 )
 $ErrorActionPreference='Stop'
@@ -224,6 +225,7 @@ if($Action -ceq 'plan'){Emit (Get-Plan);return}
 $state=Get-CurrentState
 $missing=@(Get-Missing $state)
 if($Action -ceq 'status'){
+    if (!$missing.Count -and !(Test-CachedToolchain $state $missing)) {$missing=@('Android toolchain receipt')}
     $progressRecord=$null
     if(Test-Leaf $progressPath){try{$progressRecord=Get-Content -LiteralPath $progressPath -Raw|ConvertFrom-Json -AsHashtable -DateKind String}catch{}}
     Emit ([ordered]@{ok=$true;action='status';format='be.android-toolchain/1';host=$HostPlatform;toolchainRoot=$toolchainRoot
@@ -235,6 +237,8 @@ try{
     [void][IO.Directory]::CreateDirectory($toolchainRoot)
     [void][IO.Directory]::CreateDirectory($SdkRoot)
     if (Test-CachedToolchain $state $missing) { Emit-Ready 'hit'; return }
+    if ($RequireCached) {throw 'Run be platform install android --accept-licenses to prepare Android support'}
+    if ($env:BLACKENGINE_OFFLINE -eq '1') {throw 'Android toolchain unavailable offline'}
     Write-ProgressState 'running' 'resolve-host' 1 'Preparing local Android toolchain; Android Emulator is excluded'
     $jdkPackage=Get-JdkPackage
     $sameJdk=$state -and $state.jdkSha256 -ceq $jdkPackage.sha256 -and $state.jdkHome -and (Test-Leaf (Join-Path $state.jdkHome $(if($IsWindows){'bin/java.exe'}else{'bin/java'})))

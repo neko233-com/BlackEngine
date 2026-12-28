@@ -2063,3 +2063,11 @@ pub fn LastError(s: Store) -> string
 - Android、iOS 的游戏脚本显式导入 `live2d`，由 `Session.avatar: live2d.Controller` 持有 `live2d.Actor()`。宿主在同一 Wang 会话首帧调用 `project_live2d(session,setup,ticks)`，传入 `be.live2d-game/1`。以后由 `project_frame` 同步推进，宿主读取 `avatar.packet`。返回浮点数组依次为可见性、中心 x、中心 y、缩放、透明度、弧度、模型参数、部件透明度。
 - `ReadPhysics(text)` 读取 physics3。用 `Bind(id,min,default,max)` 指定范围，`Step(state)` 前进 1/60 秒，`Reset()` 复位。Controller 同步处理动作、表情、参数覆盖与物理，零步不推进摆链。
 - 移动资源 `live2d.belive` 以 BLD1 开头，小端 u32 依次给出纹理数、MOC3 字节数和帧数组长度，接着是 MOC3 和各纹理的 u32 宽高及 RGBA8 像素。仅在显式启用并绑定控制器时打包，随附 Purism Core 许可。
+
+### Live2D 场景与移动端构建 0.4.10
+
+- `be live2d scene PROJECT MODEL [MODEL ...]` 生成 `be.live2d-scene/1` 选择清单与项目内可检查的 Wang 文件。使用 `avatar: liveScene.Scene` 作为会话字段。对象使用稳定的 GameObject 句柄，`Spawn(name,model,parent,world)` 和 `Destroy(handle)` 负责增删。通过 `objects.Get(handle)` 操作变换，`nodes.Get(Index(handle)).actor` 操作控制器。
+- 多资源快照 BLS1 使用小端 u32 模型数，后接每个 BLD1 的 u32 长度及字节内容。多对象帧以 -10、实例数开头，逐个记录句柄、模型序号、标志、层、精灵插入位置、父行、XYZ 位置、缩放、弧度、参数包长度及参数包。尾部为间接光，宿主读取后移除。单控制器仍可读取 BLD1。
+- macOS Full 发行包内的 `sdk/mobile` 保存两个锁定的 Android 与 iOS Wang Embed 模块。首次构建时校验文件和内容哈希并解压到用户缓存。`be player android|aab|ios PROJECT NEW_DIRECTORY` 使用本地平台工具构建。
+- `Presenter(name,model,left,bottom,height)` 返回 UI 主播句柄。Node 提供 `Mouth`、`Voice`、`PCM16`、`BindMouth` 和 `BindExpression`。标志位 4 表示左下角锚点。
+- `be live2d arena PROJECT` 是 Mac 单主播示例。可选参数包括 `--start live2d|spine`、`--voice PCM16.wav`、`--verify NEW_DIR`、`--export NEW_DIR`、`--frames N`、`--benchmark N`、`--cycle N`。Arcade2D.Presenter 同时只激活一个后端，Spine 4.3 原有模块函数签名不变。

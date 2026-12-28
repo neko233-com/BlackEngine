@@ -156,13 +156,14 @@ function Save-BeRuntimeAsset([Uri]$Base,$Asset,[string]$Out,[bool]$Official) {
                 }
                 if ([int]$response.StatusCode -ne 200) { throw "Download returned HTTP $([int]$response.StatusCode)" }
                 $size=$response.Content.Headers.ContentLength
-                if ($null -ne $size -and $size -ne $Asset.bytes) { throw 'Download length mismatch' }
+                if ($null -ne $size -and $Asset.bytes -gt 0 -and $size -ne $Asset.bytes) { throw 'Download length mismatch' }
                 $from=$response.Content.ReadAsStream($deadline.Token)
                 $to=[IO.File]::Open($Out,'CreateNew','Write','None')
                 try {
+                    $limit=if ($Asset.bytes -gt 0) {$Asset.bytes} else {256MB}
                     $buffer=[byte[]]::new(65536)
                     while (($count=$from.ReadAsync($buffer,0,$buffer.Length,$deadline.Token).GetAwaiter().GetResult()) -gt 0) {
-                        if ($to.Position+$count -gt $Asset.bytes) { throw 'Download exceeds pinned length' }
+                        if ($to.Position+$count -gt $limit) { throw 'Download exceeds pinned length' }
                         $to.Write($buffer,0,$count)
                     }
                 } finally { $to.Dispose() }

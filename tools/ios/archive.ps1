@@ -5,7 +5,7 @@ param(
 )
 $ErrorActionPreference = 'Stop'
 if (!$IsMacOS) { throw 'Signed iOS archive requires macOS, Xcode and an Apple development team' }
-foreach ($cmd in 'xcodegen','xcodebuild','codesign','xcrun','plutil') {
+foreach ($cmd in 'xcodebuild','codesign','xcrun','plutil') {
     Get-Command $cmd -CommandType Application -ErrorAction Stop | Out-Null
 }
 $embedLockTool=Join-Path $PSScriptRoot 'embed-lock.ps1'
@@ -34,8 +34,10 @@ try {
         & $probe
         if ($LASTEXITCODE) { throw 'Swift controller input probe failed' }
     } finally { [IO.File]::Delete($probe) }
-    & xcodegen generate --spec project.yml
-    if ($LASTEXITCODE) { throw 'XcodeGen failed' }
+    if (![IO.File]::Exists("$PSScriptRoot/BlackEngine.xcodeproj/project.pbxproj")) {
+        & xcodegen generate --spec project.yml
+        if ($LASTEXITCODE) { throw 'XcodeGen failed' }
+    }
     & xcodebuild -project BlackEngine.xcodeproj -scheme BlackEngine -configuration Release -destination 'generic/platform=iOS' -archivePath BlackEngine.xcarchive "DEVELOPMENT_TEAM=$Team" archive
     if ($LASTEXITCODE) { throw 'iOS archive failed' }
     $apps = @(Get-ChildItem -LiteralPath 'BlackEngine.xcarchive/Products/Applications' -Directory -Filter '*.app')

@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.4.10
+
+- Run `be live2d arena PROJECT` on Apple Silicon. Switch one lower-left presenter between Live2D and a custom Spine 4.3 rig with V. Try four shaders, particle trails, impacts and three projectile types. Use `--verify` for deterministic screenshots or `--benchmark` for GPU timing.
+- Spawn and control multiple Live2D GameObjects in mobile games. Android Vulkan and iOS Metal draw directly inside the scene pass. Use sprite insertion points in 2D, camera transforms and mesh occlusion in 3D. [Wang examples](https://github.com/neko233-com/BlackEngine/blob/v0.4.10/packages/BlackEngine-Live2D/README.md)
+- Anchor a VTuber presenter to the lower left of the UI. Drive mouth opening and expressions from Wang, normalized voice levels or PCM16 audio.
+- Reuse frame buffers and model textures, and interpolate between completed game states for smoother presentation. Physics still advances in fixed 1/60 second steps. Live2D remains off by default.
+- Build Android and iOS games from the macOS arm64 ZIP without a BlackEngine or Wang checkout. This package includes both verified mobile Wang runtimes. Use PowerShell 7.7 or later and install the required platform tools. Signed iOS archives require Xcode and an Apple development team.
+
 ## 0.4.9
 
 - Control a Live2D model from the Wang session in Android and iOS games. Load the selected model, play motions, mix expressions and change parameters, position, scale, rotation and opacity. See the [game example](https://github.com/neko233-com/BlackEngine/blob/v0.4.9/packages/BlackEngine-Live2D/README.md).

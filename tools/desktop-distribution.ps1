@@ -31,6 +31,10 @@ try {
     $work=$lease.FullName
     $pending="$work/installation"
     Copy-BeDesktopInputs $plan $root $pending
+    if($plan.target -ceq 'macos-arm64' -and $plan.profile -ceq 'Full'){
+        . "$root/scripts/mac-mobile.ps1"
+        Copy-BeMobileArchives $root $pending
+    }
     Copy-BeDesktopSeed -Root $root -Dest $pending -Work $work
     $apps=New-BeDesktopApps $plan $root $work $wang
     $bundle="$pending/$($plan.bundle)"

@@ -22,7 +22,7 @@ private extension WangGameState {
         guard h != 0 else {return -1}
         defer { _=wang_embed_value_release(e,h) }
         var n:Int=0
-        guard wang_embed_value_len(e,h,&n)==Int32(WANG_OK.rawValue),n>=6,n<=8192 else {return -1}
+        guard wang_embed_value_len(e,h,&n)==Int32(WANG_OK.rawValue),n>=2,n<=32768 else {return -1}
         for i in 0..<n {
             var v=WangValue()
             guard wang_embed_value_get_index(e,h,i,&v)==Int32(WANG_OK.rawValue),

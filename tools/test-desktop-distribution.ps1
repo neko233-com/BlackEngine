@@ -48,6 +48,13 @@ foreach ($target in 'windows-x64','macos-arm64','linux-x64') {
     $slim=& $tool -Target $target -Profile Full -WithModel:$false -WithDownloader:$false | ConvertFrom-Json
     foreach ($variant in $plan,$full,$slim) {
         Assert-WangNotice $variant
+        if($target -ceq 'macos-arm64'){
+            foreach($name in 'tools/player.ps1','tools/live2d/Scene.metal','tools/live2d/SceneVk.inc','tools/live2d/FrameBlend.inc','tools/ios/build-sim.ps1',
+                    'tools/android/shaders/live2d.vert','tools/platform-runtime.ps1','tools/live2d/scene.ps1'){
+                if(($name -cin $variant.files) -ne ($variant.profile -ceq 'Full')){throw "Incorrect Mac mobile input $name"}
+            }
+            if($variant.profile -ceq 'Full' -and @($variant.files -cmatch '^sdk/mobile/.+\.zip$').Count -ne 2){throw 'Mac mobile SDKs missing'}
+        }
         foreach ($module in 'build-config','build-helpers','build-nodes','cdn-upload','cdn-local','cdn-rclone','cdn-ssh','cdn-aliyun-cache') {
             if ("editor/tools/$module.ps1" -cnotin $variant.inputs) {throw "Missing Editor build module $module"}
         }
@@ -62,7 +69,9 @@ foreach ($target in 'windows-x64','macos-arm64','linux-x64') {
                  'tools/ios/build-presentation.ps1','tools/ios/presentation-post.ps1','tools/build-presentation.ps1',
                  'web/build-presentation.ps1','web/embed-sdk.ps1','web/presentation.mjs','web/presentation-render.mjs','web/presentation-wasm.mjs',
                  'sdk/web/web-embed.json','sdk/web/wang_embed.wasm','sdk/web/wang_wasm.wasm') {
-            if (($sdkFile -cin $variant.files) -ne $windowsFull) {throw "Wrong target or profile for $sdkFile"}
+            $macMobile=$target -ceq 'macos-arm64' -and $variant.profile -ceq 'Full'
+            $expected=$windowsFull -or ($macMobile -and $sdkFile -cmatch '^tools/(android/|ios/|build-presentation\.ps1$)')
+            if (($sdkFile -cin $variant.files) -ne $expected) {throw "Wrong target or profile for $sdkFile"}
             if($sdkFile.StartsWith('sdk/') -and $sdkFile -cin $variant.inputs){throw "SDK output in source inputs: $sdkFile"}
         }
     }

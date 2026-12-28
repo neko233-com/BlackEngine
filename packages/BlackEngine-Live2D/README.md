@@ -17,7 +17,100 @@ pwsh -NoProfile -File ./tools/be.ps1 package disable ./MyGame live2d
 
 启用命令检查项目和可选模型，写入 `vendor/BlackEngine-Live2D`、`wang.toml` 与 `wang.lock`。不会启动游戏。重复启用保留所选模型，换模型时再次指定 `--model`。停用前移除项目中的 Live2D 导入。停用保留模型原件和可共享的运行时缓存。若项目内的库文件被改动，操作会停止并保留改动。未实际引用的 Wang 模块会在打包时裁剪。
 
-## Android 和 iOS 游戏内绘制
+## Mac 单主播游戏
+
+在 Apple Silicon Mac 上使用 2D 模板工程和其中的 `assets/sprites.png`。选择真实模型后，下面的游戏在左下角显示一个主播。按 V 或点击主播，在 Live2D 与原创 Spine 4.3 骨骼角色之间切换。切换不会重置战斗、分数或口型。WASD 移动，1、2、3 分别选择散射、穿透和反弹，Q 切换四种着色效果，R 重新开始，Esc 退出。
+
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 package enable ../MyGame live2d --model assets/hero/hero.model3.json
+pwsh -NoProfile -File ./tools/be.ps1 live2d arena ../MyGame
+pwsh -NoProfile -File ./tools/be.ps1 live2d arena ../MyGame --start spine --voice ../talk.wav
+pwsh -NoProfile -File ./tools/be.ps1 live2d arena ../MyGame --verify ../new-frames
+pwsh -NoProfile -File ./tools/be.ps1 live2d arena ../MyGame --benchmark 600 --cycle 150
+pwsh -NoProfile -File ./tools/be.ps1 live2d arena ../MyGame --export ../GardenPatrol
+```
+
+- `--voice` 读取本地 PCM16 WAV 的音量包络驱动两种角色，不播放音频，也不采集麦克风。省略时演示程序使用周期变化的音量。导出指定声音时包含所选文件。
+- `--verify` 回放 360 个固定步，保存 4 张 1920×1080 PNG，并检查命中、反弹、粒子数量与主播切换。`--benchmark` 每帧在 Full HD 帧缓冲上绘制并等待 GPU 完成，报告渲染吞吐量。`--frames` 测试实际窗口，`--cycle` 设置两次自动切换之间的帧数。
+- `--export` 生成可离线运行的游戏目录。在该目录运行 `pwsh -NoProfile -File ./Play.ps1`。这是受信任的 BE 示例入口，只读取所选工程的模型和图集，不执行工程脚本。
+- 代码入口见 `editor/src/PresenterArena.wang`。`src/game/Arcade2D.wang` 的 Arena 持有一个 Presenter，使用 `host.Toggle()`、`host.Select(true)`、`host.Voice(rms)` 和 `host.Mouth(open, smile)` 控制角色。Spine 角色通过 `src/game/SpinePresenter.wang` 采样内置的原创骨骼和动画，外形由着色器绘制。此命令未提供自定义 Spine 美术导入。
+- 游戏物理使用整数坐标和 60 Hz 固定步。弹道采用线段与圆形目标的扫掠检测，最多复用 160 个子弹槽和 512 个粒子槽。四种场景着色分别为森林、波纹、霓虹网格、火光。
+
+## 2D 和 3D 场景中的多个 GameObject
+
+在引擎根目录运行。一次选择一个或多个模型，路径均相对于游戏目录。一个模型可以实例化多次。
+
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 live2d scene ./MyGame assets/hero/hero.model3.json assets/guide/guide.model3.json
+```
+
+命令启用可选库，保存 `live2d.scene.json`，并在 `src/be/live2d/` 准备 Scene、GameObject 和 Component 的 Wang 源文件。重复运行会检查本地改动。项目不需要 Live2D 编辑器。在 `src/gameplay.wang` 导入场景模块并在现有 Session 添加一个字段。
+
+```wang
+import "be/live2d/Scene.wang" as liveScene;
+
+pub class Session {
+    avatar: liveScene.Scene;
+    // 保留游戏原有字段
+}
+```
+
+在 start 中构造场景，把 `actors` 传给 `new Session { avatar: actors, ... }`。句柄由场景分配，0 代表根节点或创建失败。把句柄保存在游戏状态里，删除其他对象后重新用 Index 查行。
+
+```wang
+let actors = liveScene.New();
+let hero = actors.Spawn("hero", "assets/hero/hero.model3.json", 0, false);
+let guide = actors.Spawn("guide", "assets/guide/guide.model3.json", 0, false);
+Assert(hero > 0 && guide > 0);
+actors.objects.Get(hero).Position(0.32, 0.5, 0.0);
+actors.objects.Get(guide).Position(0.68, 0.5, 0.0);
+let first = actors.nodes.Get(actors.Index(hero));
+let second = actors.nodes.Get(actors.Index(guide));
+first.Order(2, -1);
+second.Order(4, -1);
+first.actor.Play("Idle", 0);
+second.actor.Set("ParamAngleX", 20.0);
+second.actor.PhysicsEnabled(false);
+```
+
+- 2D 使用归一化屏幕坐标，左上为原点。`Order(layer,beforeSprite)` 的第二个值是已经画完的精灵数量，-1 表示等所有精灵画完。相同位置按 layer 从小到大绘制，同层按创建次序绘制。背景画完后可调用 `first.Order(2,(session.batch.Len()/8) as int64)`，让角色位于背景与后续精灵之间。
+- 在 3D 项目中把 Spawn 的末项设为 true，例如 `actors.Spawn("hero",path,0,true)`。用 `Position(-1.2,1.1,0.0)`、`Scale(3.6,3.6,3.6)` 和 `Rotation(pitch,yaw,roll)` 放置角色，单位为世界单位和弧度。模型在本地 XY 平面展开，默认高度为 1。角色读取不透明网格深度，透明角色按中心深度从远到近排序，中心深度相同时用 layer。相交透明平面不做逐像素排序。
+- 将父对象句柄传入 Spawn 的第三项。子对象继承父级的局部变换与启用状态。`actors.objects.Get(hero).Enable(false)` 隐藏整个分支，`actors.Destroy(hero)` 删除该分支，`actors.Alive(hero)` 检查句柄。每个节点独立保存动作、表情、物理和参数，同一资源的实例共用纹理。
+- 每个场景最多 16 个模型声明、32 个实例、256 张纹理和 512 MiB 资源快照。单帧最多 32768 个浮点值、255 个遮罩组和 1048576 个展开顶点。移动端遮罩使用模板缓冲和 0.5 透明度阈值，保留普通、加色和乘色混合。避免把一个未选择的路径传给 Spawn。
+- 物理按固定 60 Hz 推进。高负载时 Android 在相邻状态间插值，iOS 使用后台游戏采样和前台 Metal 提交。插值不向游戏逻辑回写状态。启用粒子或演出同步时保留同步路径。
+
+## 左下角 VTuber 主播
+
+在上面的场景中调用 Presenter 创建 UI 主播。下面的三个数字分别为左边距占屏宽的比例、下边距占屏高的比例和模型高度占屏高的比例。画面旋转或改变窗口尺寸时会重新计算位置。主播不跟随世界相机，默认排在其他精灵和角色之后。
+
+```wang
+let id = actors.Presenter("主播", "assets/hero/hero.model3.json", 0.02, 0.01, 0.48);
+Assert(id > 0);
+let host = actors.nodes.Get(actors.Index(id));
+host.Mouth(0.6, 0.3);
+host.BindExpression("Smile", 0.8);
+```
+
+- 直接控制时用 `Mouth(张口幅度, 嘴角形状)`，范围分别为 0 到 1 和 -1 到 1。调用它会退出音量驱动模式。通过 `host.actor.Expression(name,weight)` 手动设置表情，或用 `host.actor.Set(id,value)` 控制自定义参数。
+- 自动模式下，每个更新窗口传入 `host.Voice(rms)`，接受 0 到 1 的归一化均方根音量。也可以用 `host.PCM16(block,offset,length,channels)` 直接传入小端有符号 PCM16 字节，支持单声道和双声道，每块最多 65536 字节。音频播放或采集由游戏负责，接口不打开麦克风。
+- 默认使用模型的 LipSync 参数组，未定义时使用 ParamMouthOpenY。存在 ParamMouthForm 时嘴角也会随音量变化。使用 `BindMouth(openId,formId)` 指定其他参数，`BindExpression(name,gain)` 把音量映射到模型已有的表情权重。传入空表情名取消绑定。声音停止后有短暂保持和自然闭嘴过程。不同主播独立采样。
+- 在引擎源码中执行 `pwsh -NoProfile -File ./tools/test-live2d-native.ps1 -Mobile both -Scene 2d -FetchSample -CheckDisabled` 可复测开关、两份模型声明、角色层级、主播口型和表情。替换为 `-Scene 3d` 验证 3D 工程。加上 `-Installed PATH` 使用解压的 macOS 发行版构建。
+
+## 从 macOS arm64 发布包构建
+
+解压发行包，进入含有 `tools` 的目录。需要 PowerShell 7.7+。已包含 Wang 编译器和移动运行库，无需下载引擎源码或构建 Rust 工程。首次准备平台工具和首次启用 Live2D 可能需要网络。Android 工具安装前须阅读并接受 Android SDK 条款。iOS 需要 Xcode，工具会准备校验过的 XcodeGen。
+
+```powershell
+pwsh -NoProfile -File ./tools/be.ps1 platform list
+pwsh -NoProfile -File ./tools/be.ps1 platform install android --accept-licenses
+pwsh -NoProfile -File ./tools/be.ps1 platform install ios
+pwsh -NoProfile -File ./tools/be.ps1 player android ../MyGame ../output-android
+pwsh -NoProfile -File ./tools/be.ps1 player ios ../MyGame ../output-ios
+```
+
+输出目录须为新目录。Android 默认生成开发签名 APK，`player aab` 可生成应用包。iOS ZIP 内含 Xcode 工程、设备与模拟器运行库。签名归档时在解压目录执行 `pwsh -NoProfile -File ./archive.ps1 -Team YOURTEAMID`。不要将签名密钥提交到游戏仓库。
+
+## 兼容单角色项目
 
 先用上面的 enable 命令选择模型。0.4.8 项目再次执行 enable 即可升级未修改的库。以下片段分别放入游戏的 `src/gameplay.wang` 对应位置，保留现有游戏字段与逻辑。
 
@@ -50,7 +143,7 @@ pub fn start(speed: int64) -> Session {
 
 工具自动生成 `project_live2d` 桥接函数。游戏每帧更新后，宿主按游戏步数采样，复用参数数组。物理每步 1/60 秒，支持多段摆链、归一化、重力、风、反射、权重和 X、Y、Angle 输入输出。这是 BE 的求解器，数值可能与 Cubism 不同。未选择模型或未声明 `avatar` 的项目不会自动创建绘制层。
 
-Android 以原生 GLES 3 透明层覆盖 Vulkan 游戏，iOS 以 GLKit 透明层覆盖 Metal 游戏。输入继续交给游戏。两端使用打包时校验的 Purism Core C 代码和离线资源，运行时无需网络、WebView 或 Cubism Core。当前每个会话绑定一个模型，不能与世界物体交错排序。单张纹理至多 4096 × 4096，纹理总计最多 33554432 像素，模型需支持常规混合与遮罩。
+Android 使用 Vulkan，iOS 使用 Metal。两端在游戏渲染通道内绘制，运行时无需网络或 Cubism Core。单张纹理至多 4096 × 4096，纹理总计最多 33554432 像素，模型需支持常规混合与遮罩。
 
 ```powershell
 pwsh -NoProfile -File ./tools/player.ps1 android -Project ./MyGame

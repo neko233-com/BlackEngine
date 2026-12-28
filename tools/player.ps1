@@ -43,6 +43,15 @@ $ErrorActionPreference = 'Stop'
 foreach ($path in $Graph,$Scene,$IconSvg,$Texture,$Audio,$PublicKey,$PresentationPublicKey,$SignedCodePublicKey) { Assert-BePlayerInput $path }
 . "$PSScriptRoot/wang.ps1"
 $root = Split-Path -Parent $PSScriptRoot
+$cacheRoot="$root/build"
+if (Get-BeInstalledBundle) {
+    . "$PSScriptRoot/bootstrap/runtime.ps1"
+    . "$PSScriptRoot/player-host.ps1"
+    $cacheRoot=Join-Path (Get-BeInstalledData) 'build'
+    $null=Get-Wang
+    $node=Get-BePlayerNode -Ensure
+    $env:PATH=(Split-Path $node)+[IO.Path]::PathSeparator+$env:PATH
+}
 $comparison=$PSBoundParameters.ContainsKey('CompareProject')
 $presentationOptions=@{}
 $signedCodeOptions=@{}
@@ -251,7 +260,7 @@ if ($Graph) {
     foreach ($arg in 'Scene','Texture','Audio') {
         if ($PSBoundParameters.ContainsKey($arg)) { throw "Graph cannot be combined with $arg" }
     }
-    $plan=& "$PSScriptRoot/cook-graph.ps1" -Graph $Graph -Project $Project -AssetGroup $AssetGroup -Platform $Target @audit
+    $plan=& "$PSScriptRoot/cook-graph.ps1" -Graph $Graph -Project $Project -AssetGroup $AssetGroup -Platform $Target -Cache "$cacheRoot/graph-cache" @audit
     "Assets: cooked=$($plan.Cooked -join ',') reused=$($plan.Reused -join ',')"
     if($audit.Count -and $plan.Audit.replaced -ne $plan.Audit.declared){
         throw 'Player requires a graph-only audit selection. Use audit stage separately for custom file sets.'
@@ -346,7 +355,11 @@ try {
     if ($hud -and $Target -in 'windows','android','web') { $asset.Hud=$hud }
     if ($PreviewOnly -and !$comparison) { $asset.PreviewOnly=$true }
     if ($IconSvg) {
-        $asset.IconDir=& "$PSScriptRoot/icon.ps1" -Svg $IconSvg -CacheRoot "$root/build/icon-cache"
+        if ((Get-BeSha256File $IconSvg) -ceq (Get-BeSha256File "$root/assets/branding/app.svg")) {
+            $asset.IconDir="$root/assets/branding/default"
+        } else {
+            $asset.IconDir=& "$PSScriptRoot/icon.ps1" -Svg $IconSvg -CacheRoot "$cacheRoot/icon-cache"
+        }
     }
     "Display: ${Width}x${Height} (design pixels; native drawable follows the window)"
     if ($Audio) {
@@ -364,7 +377,7 @@ try {
         & "$PSScriptRoot/update-player.ps1" -Texture -EmbeddedPlatform $Target -Sprites:$sprites -ValidatePayload ([IO.File]::ReadAllBytes($asset.BaseTexture)) -LayerCount ([ref]$layers)
         # Windows verification also exercises signed, portable BTX1 updates.
         if($Target -eq 'windows' -and $sprites -and $cooked.format -eq 'bc7'){
-            $asset.ProbeAtlas=(& "$PSScriptRoot/cook-texture.ps1" -Texture $Texture -Cache "$root/build/graph-cache/textures" -PassThru -CacheOnly).path
+            $asset.ProbeAtlas=(& "$PSScriptRoot/cook-texture.ps1" -Texture $Texture -Cache "$cacheRoot/graph-cache/textures" -PassThru -CacheOnly).path
         }
     }
     foreach ($node in $geometry) {

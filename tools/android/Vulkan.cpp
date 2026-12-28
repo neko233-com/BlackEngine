@@ -14,6 +14,9 @@
 #include <vector>
 #include <vulkan/vulkan.h>
 #include "../GeometryPages.h"
+#ifdef BE_LIVE2D
+#include "Live2DDraw.h"
+#endif
 
 namespace {
 void require(bool ok, const char *msg) {
@@ -103,6 +106,9 @@ struct Renderer {
     size_t capacity{};
     Slot &slot() { return slots[index]; }
     Target &target() { return targets[image]; }
+#ifdef BE_LIVE2D
+#include "SceneVk.inc"
+#endif
 
     uint32_t type(uint32_t flags, uint32_t needed) {
         for (uint32_t i = 0; i < memory.memoryTypeCount; ++i)
@@ -169,6 +175,9 @@ struct Renderer {
             VK(vkBindImageMemory(device, i.image, i.memory, 0));
             view(i, fmt,
                  usage & VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT ? VK_IMAGE_ASPECT_DEPTH_BIT
+#ifdef BE_LIVE2D
+                     | VK_IMAGE_ASPECT_STENCIL_BIT
+#endif
                                                                      : VK_IMAGE_ASPECT_COLOR_BIT,
                  layers, array);
         } catch (...) {
@@ -265,7 +274,11 @@ struct Renderer {
         require(gpu, "Vulkan graphics + presentation queue unavailable");
         vkGetPhysicalDeviceMemoryProperties(gpu, &memory);
         vkGetPhysicalDeviceProperties(gpu, &properties);
+#ifdef BE_LIVE2D
+        for (auto f : {VK_FORMAT_D32_SFLOAT_S8_UINT,VK_FORMAT_D24_UNORM_S8_UINT}) {
+#else
         for (auto f : {VK_FORMAT_D32_SFLOAT, VK_FORMAT_X8_D24_UNORM_PACK32, VK_FORMAT_D24_UNORM_S8_UINT}) {
+#endif
             VkFormatProperties p;
             vkGetPhysicalDeviceFormatProperties(gpu, f, &p);
             if (p.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT) {
@@ -320,6 +333,10 @@ struct Renderer {
                                         {VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 4}};
         VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
         poolInfo.maxSets = 4;
+#ifdef BE_LIVE2D
+        poolInfo.maxSets+=512;
+        for(auto &p:sizes)p.descriptorCount+=512;
+#endif
         poolInfo.poolSizeCount = 2;
         poolInfo.pPoolSizes = sizes;
         VK(vkCreateDescriptorPool(device, &poolInfo, nullptr, &descriptors));
@@ -370,7 +387,7 @@ struct Renderer {
         VK(vkCreateShaderModule(device, &info, nullptr, &module));
         return module;
     }
-    VkPipeline pipeline(const char *name, bool mesh, bool fx, bool test, bool filter) {
+    VkPipeline pipeline(const char *name, bool mesh, bool fx, bool test, bool filter, int clip=-1, int mode=0) {
         VkShaderModule vert = shader(std::string(name) + ".vert.spv"), frag{};
         VkPipeline output{};
         try {
@@ -429,9 +446,29 @@ struct Renderer {
             VkPipelineColorBlendStateCreateInfo color{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
             color.attachmentCount = 1;
             color.pAttachments = &blend;
-            VkDynamicState dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+            VkDynamicState dynamic[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR,VK_DYNAMIC_STATE_STENCIL_REFERENCE};
             VkPipelineDynamicStateCreateInfo dyn{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
             dyn.dynamicStateCount = 2;
+#ifdef BE_LIVE2D
+            if(clip>=0){
+                dyn.dynamicStateCount=3;
+                binding.stride=64;binding.inputRate=VK_VERTEX_INPUT_RATE_VERTEX;
+                vertex.vertexAttributeDescriptionCount=4;
+                for(uint32_t i=0;i<4;i++)attributes[i]={i,0,VK_FORMAT_R32G32B32A32_SFLOAT,i*16};
+                ds.depthTestEnable=test&&clip!=1;
+                ds.depthWriteEnable=false;
+                ds.depthCompareOp=VK_COMPARE_OP_LESS_OR_EQUAL;
+                ds.stencilTestEnable=clip!=0;
+                ds.front.compareOp=clip==2?VK_COMPARE_OP_EQUAL:clip==3?VK_COMPARE_OP_NOT_EQUAL:VK_COMPARE_OP_ALWAYS;
+                ds.front.compareMask=255;ds.front.writeMask=clip==1?255:0;
+                ds.front.passOp=clip==1?VK_STENCIL_OP_REPLACE:VK_STENCIL_OP_KEEP;
+                ds.back=ds.front;
+                if(clip==1)blend.colorWriteMask=0;
+                blend.srcColorBlendFactor=mode==2?VK_BLEND_FACTOR_DST_COLOR:VK_BLEND_FACTOR_ONE;
+                if(mode==1)blend.dstColorBlendFactor=VK_BLEND_FACTOR_ONE;
+                if(mode){blend.srcAlphaBlendFactor=VK_BLEND_FACTOR_ZERO;blend.dstAlphaBlendFactor=VK_BLEND_FACTOR_ONE;}
+            }
+#endif
             dyn.pDynamicStates = dynamic;
             VkGraphicsPipelineCreateInfo info{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
             info.layout = layout;
@@ -466,6 +503,9 @@ struct Renderer {
             a.loadOp = resume ? VK_ATTACHMENT_LOAD_OP_LOAD : VK_ATTACHMENT_LOAD_OP_CLEAR;
             a.storeOp = (!i || probe) ? VK_ATTACHMENT_STORE_OP_STORE : VK_ATTACHMENT_STORE_OP_DONT_CARE;
             a.stencilLoadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+#ifdef BE_LIVE2D
+            if(i)a.stencilLoadOp=VK_ATTACHMENT_LOAD_OP_CLEAR;
+#endif
             a.stencilStoreOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
             a.finalLayout =
                 i ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL : VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
@@ -525,6 +565,9 @@ struct Renderer {
         chain = {};
     }
     void clearPipelines() {
+#ifdef BE_LIVE2D
+        clearLivePipelines();
+#endif
         for (auto p : {scenePipe, worldFx, canvasFx, postPipe})
             vkDestroyPipeline(device, p, nullptr);
         scenePipe = worldFx = canvasFx = postPipe = {};
@@ -693,13 +736,18 @@ struct Renderer {
         filtered = false;
         start(s.cmd);
         upload(textures.at(texture));
+#ifdef BE_LIVE2D
+        uploadLive();
+#endif
         beginPass(false);
         bind(s.scene, textures.at(texture).view, linear);
         if (sprites) {
             require(count <= 1024 && (!count || instances), "Invalid sprite batch");
             if (count) {
                 memcpy(s.sprites.map, instances, count * 32);
+#ifndef BE_LIVE2D
                 draw(scenePipe, s.sprites, 6, count);
+#endif
             }
         } else {
             auto &m = meshes.at(mesh);
@@ -728,6 +776,9 @@ struct Renderer {
             }
         }
         memcpy(s.uniform.map, &data, sizeof(data));
+#ifdef BE_LIVE2D
+        liveDraw(sprites?count:0,data);
+#endif
         return true;
     }
     void emit(const void *src, uint32_t count, bool canvas) {
@@ -844,6 +895,9 @@ struct Renderer {
             vkDeviceWaitIdle(device);
             resetTargets();
             clearPipelines();
+#ifdef BE_LIVE2D
+            closeLive();
+#endif
             vkDestroyCommandPool(device, pool, nullptr);
             vkDestroyDescriptorPool(device, descriptors, nullptr);
             for (auto &s : slots) {
@@ -909,6 +963,9 @@ JNIENTRY(jlong, open)(JNIEnv *env, jclass, jobject surface, jobject assets, jboo
     r->post = post;
     r->probe = probe;
     r->init();
+#ifdef BE_LIVE2D
+    r->openLive();
+#endif
     return reinterpret_cast<jlong>(r.release());
 }
 FAIL(0)
@@ -1034,3 +1091,13 @@ JNIENTRY(void, read)(JNIEnv *env, jclass, jlong id, jint x, jint y, jint w, jint
 FAIL()
 JNIENTRY(void, end)(JNIEnv *env, jclass, jlong id) try { context(id).end(); }
 FAIL()
+#ifdef BE_LIVE2D
+extern "C" JNIEXPORT void JNICALL
+Java_com_blackengine_player_Live2DView_submit(JNIEnv *env,jclass,jlong id,jobject packet,jint n) try {
+    auto &r=context(id);
+    require(n>=0 && n<=32768,"Invalid Live2D frame length");
+    r.livePacket.resize(n);
+    if(n)memcpy(r.livePacket.data(),direct(env,packet,n*sizeof(float)),n*sizeof(float));
+}
+FAIL()
+#endif

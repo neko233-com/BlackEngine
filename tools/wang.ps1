@@ -4,6 +4,17 @@ if (![IO.File]::Exists("$PSScriptRoot/../scripts/guard.ps1")) {
 }
 . "$PSScriptRoot/../scripts/guard.ps1"
 
+function Get-BeAndroidRoot {
+    if ($env:BLACKENGINE_ANDROID_ROOT) {
+        if (![IO.Path]::IsPathFullyQualified($env:BLACKENGINE_ANDROID_ROOT)) {throw 'Use an absolute BLACKENGINE_ANDROID_ROOT'}
+        . "$PSScriptRoot/bootstrap/runtime.ps1"
+        Assert-BeRuntimePath $env:BLACKENGINE_ANDROID_ROOT
+        return $env:BLACKENGINE_ANDROID_ROOT
+    }
+    if (Get-BeInstalledBundle) {return Get-BeInstalledData}
+    return (Split-Path $PSScriptRoot)
+}
+
 function Get-BeSdkLock {
     $pin=Get-Content -LiteralPath "$PSScriptRoot/../editor/wang-release.json" -Raw | ConvertFrom-Json -AsHashtable
     if($pin.schema -cne 'be.editor-wang-release/1' -or $pin.version -cnotmatch '\A\d+\.\d+\.\d+\z' -or

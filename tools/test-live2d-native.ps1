@@ -2,13 +2,20 @@
 # Real CC0 model, https://github.com/Speykious/arch-chan. Opt-in test only.
 # Input data stays in the disposable fixture. No third-party model ships.
 param([string]$SampleRoot,[switch]$FetchSample,[string]$Evidence,
-      [ValidateSet('android','ios','both')][string]$Mobile,[switch]$CheckDisabled)
+      [ValidateSet('android','ios','both')][string]$Mobile,[switch]$CheckDisabled,
+      [ValidateSet('2d','3d')][string]$Scene,[string]$Installed)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/wang.ps1"
 if([bool]$SampleRoot -eq $FetchSample.IsPresent){throw 'Use -SampleRoot PATH_TO_LIVE2D_DIRECTORY or -FetchSample'}
 $engine=Split-Path $PSScriptRoot
 $be="$PSScriptRoot/be.ps1"
+if($Installed){
+    $Installed=(Get-Item -LiteralPath $Installed).FullName
+    if(![IO.File]::Exists("$Installed/distribution.json")){throw 'Expected an installed Full engine'}
+    $be="$Installed/tools/be.ps1"
+}
+if(($Installed -or $Scene) -and !$Mobile){throw 'Use -Mobile android, ios or both'}
 $lease=New-BeRunCache
 try{
     $game=$lease.FullName
@@ -36,7 +43,9 @@ try{
     $folder=[IO.Directory]::CreateDirectory($Evidence).FullName
     if($Mobile){
         $project="$folder/game"
-        $null=& "$PSScriptRoot/templates.ps1" -Action Create -Project $project -Id demo2d -ScenePreset gameplay
+        $tools=Split-Path $be
+        $template=if($Scene -eq '3d'){'demo3d'}else{'demo2d'}
+        $null=& "$tools/templates.ps1" -Action Create -Project $project -Id $template -ScenePreset gameplay
         Copy-Item -LiteralPath "$game/assets/arch" -Destination "$project/assets" -Recurse
         $targets=if($Mobile -eq 'both'){'android','ios'}else{$Mobile}
         foreach($enabled in @($false,$true)){
@@ -50,6 +59,53 @@ try{
                     Set-Content "$project/assets/arch/turn.motion3.json"
                 $entry="$project/src/gameplay.wang"
                 $text=[IO.File]::ReadAllText($entry)
+                if($Scene){
+                    $text=$text.Replace('pub class Session {',"pub class Session {`n    avatar: liveScene.Scene;")
+                    $spawn=@'
+    let group=liveScene.New();
+    let a=group.Spawn("first","assets/arch/model.model3.json",0,WORLD);
+    let b=group.Spawn("second","assets/arch/arch chan model0.model3.json",0,WORLD);
+    let child=group.Spawn("child","assets/arch/model.model3.json",a,WORLD);
+    Assert(a==1 && b==2 && group.objects.Get(child).parent==a);
+    Assert(group.Destroy(child) && group.Alive(a) && !group.Alive(child));
+    let host=group.Presenter("host","assets/arch/model.model3.json",0.015,0.01,0.48);
+    Assert(host==4 && group.nodes.Get(group.Index(host)).Mouth(0.6,0.4));
+    Assert(group.nodes.Get(group.Index(host)).BindExpression("Mouse.exp3.json",0.8));
+    group.objects.Get(a).Position(LEFT);
+    group.objects.Get(b).Position(RIGHT);
+    group.objects.Get(a).Scale(SIZE,SIZE,SIZE);
+    group.objects.Get(b).Scale(SIZE,SIZE,SIZE);
+    let first=group.nodes.Get(group.Index(a));
+    let second=group.nodes.Get(group.Index(b));
+    first.Order(1,-1);second.Order(2,-1);
+    Assert(first.actor.Play("Turn",0) && second.actor.Set("ParamAngleX",24.0));
+    Assert(second.actor.Expression("Mouse.exp3.json",1.0));
+    return new Session { avatar:group,
+'@
+                    if($Scene -eq '3d'){
+                        $spawn=$spawn.Replace('WORLD','true').Replace('LEFT','-1.2,1.12,0.0').Replace('RIGHT','1.2,0.5,0.0').Replace('SIZE','3.6')
+                    }else{
+                        $spawn=$spawn.Replace('WORLD','false').Replace('LEFT','0.35,0.52,0.0').Replace('RIGHT','0.65,0.52,0.0').Replace('SIZE','0.86')
+                        $text=$text.Replace('    garden(p, ox, oy);','    garden(p, ox, oy);p.avatar.nodes.Get(0).Order(1,(p.batch.Len()/8) as int64);')
+                        $text=$text.Replace('fn Advance(ticks: int64, keys: int64) {',@'
+fn Advance(ticks: int64, keys: int64) {
+        if(keys>0){
+            self.avatar.objects.Get(2).Position(0.405,0.5,0.0);
+            self.avatar.objects.Get(2).Scale(0.7,0.7,0.7);
+            self.avatar.nodes.Get(self.avatar.Index(2)).actor.Set("ParamAngleX",-30.0);
+        }
+'@)
+                    }
+                    $text=$text.Replace('    return new Session {',$spawn)
+                    $text=[regex]::Replace($text,'(?m)^    fn Advance\((?:steps|ticks): int64, keys: int64\) \{',('$0'+[char]10+@'
+        let host=self.avatar.nodes.Get(self.avatar.Index(4));
+        if((host.actor.elapsed/45)%2==0){
+            Assert(host.PCM16("AAAA".AsBytes(),0,4,1));
+        }else{Assert(host.Voice(0.0));}
+'@))
+                    [IO.File]::WriteAllText($entry,'import "be/live2d/Scene.wang" as liveScene;'+[char]10+$text)
+                    $null=& $be live2d scene $project assets/arch/model.model3.json $model
+                }else{
                 $text=$text.Replace('pub class Session {',"pub class Session {`n    avatar: live2d.Controller;")
                 $text=$text.Replace('    return new Session {',@'
     let a = live2d.Actor();
@@ -69,10 +125,11 @@ fn Advance(ticks: int64, keys: int64) {
 '@)
                 [IO.File]::WriteAllText($entry,"import live2d;`n"+$text)
                 $null=& $be package enable $project live2d --model assets/arch/model.model3.json
+                }
             }
             foreach($target in $targets){
                 $dest="$folder/$label/$target"
-                & "$PSScriptRoot/player.ps1" $target -Project $project -OutDir $dest | Out-Host
+                & "$tools/player.ps1" $target -Project $project -OutDir $dest | Out-Host
                 $file=if($target -eq 'ios'){'BlackEngine-iOS.zip'}else{'blackengine-game.apk'}
                 $zip=[IO.Compression.ZipFile]::OpenRead("$dest/$file")
                 try{
@@ -81,6 +138,30 @@ fn Advance(ticks: int64, keys: int64) {
                         if($found.Count -ne [int]$enabled){throw "Unexpected $item in $file ($label)"}
                     }
                     if(!$enabled -and ($zip.Entries.Name -match 'Live2D|PurismCore|\.moc3$')){throw "Live2D files leaked into $file"}
+                    if($Scene -and $enabled){
+                        $archive=@($zip.Entries|Where-Object Name -ceq 'live2d.belive')[0]
+                        $reader=[IO.BinaryReader]::new($archive.Open())
+                        try{if($reader.ReadUInt32() -ne 0x31534c42 -or $reader.ReadUInt32() -ne 2){throw 'Missing second scene model'}}
+                        finally{$reader.Dispose()}
+                        if($target -eq 'android' -and @($zip.Entries.Name -match '^live2d\.(frag|vert)\.spv$').Count -ne 2){throw 'Vulkan pipelines missing'}
+                        if($target -eq 'ios' -and $Installed -and !$zip.GetEntry('BlackEngine.xcodeproj/project.pbxproj')){throw 'Missing Xcode project'}
+                        $voice=[IO.Directory]::CreateDirectory("$game/check-$target").FullName
+                        $null=[IO.Directory]::CreateDirectory("$voice/src/be")
+                        foreach($leaf in 'wang.toml','wang.lock','vendor'){Copy-Item -LiteralPath "$project/$leaf" -Destination $voice -Recurse}
+                        Copy-Item -LiteralPath "$project/src/be/live2d" -Destination "$voice/src/be" -Recurse
+                        Copy-Item "$PSScriptRoot/test-live2d-voice.wang.in" "$voice/Voice.wang"
+                        $setup=@($zip.Entries|Where-Object Name -ceq 'live2d.json')[0]
+                        [IO.Compression.ZipFileExtensions]::ExtractToFile($setup,"$voice/setup.json")
+                        & {
+                            . "$tools/wang.ps1"
+                            $compiler=Get-Wang
+                            Push-Location $voice
+                            try{
+                                Invoke-BeProcess $compiler @('check','Voice.wang','--ownership') 90 -SlotWaitSeconds 30 | Out-Host
+                                Invoke-BeProcess $compiler @('run','Voice.wang') 90 -SlotWaitSeconds 30 | Out-Host
+                            }finally{Pop-Location}
+                        }
+                    }
                 }finally{$zip.Dispose()}
             }
         }

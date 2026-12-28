@@ -330,7 +330,14 @@ if ($PublicKey) {
     $key = [Convert]::ToBase64String($bytes)
 }
 
-$toolchainOptions=@{Action='ensure';Root=$root}
+$installed=$IsMacOS -and [bool](Get-BeInstalledBundle)
+$androidRoot=$root
+if ($installed) {
+    if ($signedCode) {throw 'Protected code updates require the publisher build profile'}
+    $support=& "$PSScriptRoot/platform-runtime.ps1" -Target android -Action Install
+    $androidRoot=Get-BeAndroidRoot
+}
+$toolchainOptions=@{Action='ensure';Root=$androidRoot;RequireCached=$installed}
 if($Sdk){$toolchainOptions.SdkRoot=[IO.Path]::GetFullPath($Sdk)}
 $toolchain=& "$PSScriptRoot/android/ensure-toolchain.ps1" @toolchainOptions | ConvertFrom-Json -AsHashtable -DateKind String
 if(!$toolchain.installed){throw 'Managed Android JDK/SDK/NDK installation did not verify'}
@@ -359,7 +366,7 @@ $aapt2=Join-Path $bt "aapt2$exeSuffix"
 $zipalign=Join-Path $bt "zipalign$exeSuffix"
 $d8=Join-Path $bt "d8$batSuffix"
 $apksigner=Join-Path $bt 'lib/apksigner.jar'
-$debugKey=Join-Path $root '.env_local/android/debug.keystore'
+$debugKey=Join-Path $androidRoot '.env_local/android/debug.keystore'
 if ($AppBundle) {
     . "$PSScriptRoot/android/build-tooling/bundle.ps1"
     $Bundletool = Resolve-Bundletool $Bundletool $toolchain.bundletoolPath
@@ -379,7 +386,7 @@ function Invoke-Tool([string]$exe, [string[]]$params) {
 
 function New-DevelopmentSignature {
     Write-Warning 'Development signing only. For distribution supply -Keystore and -KeyAlias.'
-    $store=Join-Path $root '.env_local/android'
+    $store=Join-Path $androidRoot '.env_local/android'
     if(!(Test-Path -LiteralPath $store)) {[void][IO.Directory]::CreateDirectory($store)}
     $folder=Get-Item -LiteralPath $store -Force
     if($folder.LinkType -or ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint)){throw 'Refusing linked Android signing directory'}
@@ -410,7 +417,12 @@ try {
     if ($particles -ne ('src/BePlayerVfx.wang' -cin $expectedModules.compiled)) {
         throw 'Android particle settings differ from the staged WBC modules. Rebuild the player.'
     }
-    $spirv = & "$PSScriptRoot/android/compile-vulkan.ps1" -Ndk $Ndk -Sprites:$Sprites -Particles:$particles -PostVolume $postVolume -DynamicPost:$presentation
+    $avatar=$false
+    if($Game -and $Project -and [IO.File]::Exists("$Project/vendor/BlackEngine-Live2D/be-live2d.json")){
+        . "$PSScriptRoot/live2d/mobile.ps1"
+        $avatar=New-BeLive2DMobile $Project "$work/live2d"
+    }
+    $spirv = & "$PSScriptRoot/android/compile-vulkan.ps1" -Ndk $Ndk -Sprites:$Sprites -Particles:$particles -PostVolume $postVolume -DynamicPost:$presentation -Live2D:$avatar
     if ($presentation) {
         $presentationEntry="$PSScriptRoot/ios/PresentationRuntime.wang"
         $runtime="$work/presentation.wanglib"
@@ -432,20 +444,20 @@ try {
         $runtimeDigest=(Get-FileHash -LiteralPath $runtime -Algorithm SHA256).Hash.ToLowerInvariant()
         $client=@('be.android-presentation/1',$PresentationUrl,$PresentationChannel,$presentationKey,$runtimeDigest,$Package,($baseGrade -join ',')) -join "`n"
     }
-    & "$PSScriptRoot/android/build-embed.ps1" -Action build -Root $root -PublisherArchives:$signedCode | ForEach-Object { Write-Host ([string]$_) }
-    $embedBuild = & "$PSScriptRoot/android/build-embed.ps1" -Action status -Root $root -PublisherArchives:$signedCode | ConvertFrom-Json -AsHashtable -DateKind String
-    if(!$embedBuild.verified){throw 'Android Wang Embed Release libraries failed 16 KB or compiler-hash verification'}
-    $embedLibraries = @{}
-    foreach ($library in @($embedBuild.libraries)) { $embedLibraries[[string]$library.abi] = [string]$library.libraryPath }
+    if ($installed) {
+        $embedLibraries=@{}
+        foreach ($leaf in $support.entries.Keys) { $embedLibraries[$leaf.Split('/')[0]]=Join-Path $support.root $leaf }
+    } else {
+        & "$PSScriptRoot/android/build-embed.ps1" -Action build -Root $root -PublisherArchives:$signedCode | ForEach-Object { Write-Host ([string]$_) }
+        $embedBuild = & "$PSScriptRoot/android/build-embed.ps1" -Action status -Root $root -PublisherArchives:$signedCode | ConvertFrom-Json -AsHashtable -DateKind String
+        if(!$embedBuild.verified){throw 'Android Wang Embed Release libraries failed 16 KB or compiler-hash verification'}
+        $embedLibraries = @{}
+        foreach ($library in @($embedBuild.libraries)) { $embedLibraries[[string]$library.abi] = [string]$library.libraryPath }
+    }
     $jniSource = Join-Path $work 'android-player.cpp'
     if($signedCode){Copy-Item -LiteralPath $embedBuild.publisherHeader -Destination "$work/be-publisher-embed.h"}
     & "$PSScriptRoot/android/emit-player-embed.ps1" -OutFile $jniSource -Particles:$particles -Presentation:$presentation -ProtectedCode:$signedCode
-    $avatar=$false
-    if($Game -and $Project -and [IO.File]::Exists("$Project/vendor/BlackEngine-Live2D/be-live2d.json")){
-        . "$PSScriptRoot/live2d/mobile.ps1"
-        $avatar=New-BeLive2DMobile $Project "$work/live2d"
-        if($avatar){Install-BeLive2DJni $jniSource}
-    }
+    if($avatar){Install-BeLive2DJni $jniSource}
     $abis = [ordered]@{ 'x86_64' = 'x86_64-linux-android'; 'arm64-v8a' = 'aarch64-linux-android' }
     foreach ($abi in $abis.Keys) {
         if (!$embedLibraries.Contains($abi)) { throw "Wang Embed library missing for Android ABI $abi" }
@@ -458,7 +470,7 @@ try {
             '-lwang_embed', '-lvulkan', '-landroid', '-llog', '-o', "$folder/libblackengine.so")
         if($avatar){
             Invoke-Tool $clang @("--target=$($abis[$abi])26",'-x','c','-std=gnu11','-Os','-fPIC','-fvisibility=hidden','-c',"$work/live2d/Live2DDraw.c",'-o',"$work/live2d/$abi.o")
-            $cc+=@("-I$work/live2d","$work/live2d/$abi.o",'-lGLESv3','-lm')
+            $cc+=@('-DBE_LIVE2D',"-I$work/live2d","-I$PSScriptRoot/live2d","$work/live2d/$abi.o",'-lm')
         }
         Invoke-Tool $clang $cc
     }

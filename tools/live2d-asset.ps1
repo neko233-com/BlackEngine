@@ -6,7 +6,8 @@ param(
     [Parameter(Mandatory)][string]$Project,
     [Parameter(Mandatory)][string]$Asset,
     [string]$SampleMs='0',
-    [string]$WebStage
+    [string]$WebStage,
+    [switch]$MobileScene
 )
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/wang.ps1"
@@ -87,7 +88,11 @@ foreach ($pair in $inputs.GetEnumerator()) {
 if($WebStage){
     . "$PSScriptRoot/player-boundary.ps1"
     $selection=& "$PSScriptRoot/live2d-package.ps1" -Action resolve -Project $root
-    if(!$selection.enabled -or $selection.model -cne $Asset){throw 'Model not selected for Web export'}
+    if($MobileScene){
+        . "$PSScriptRoot/live2d/mobile.ps1"
+        $scene=Get-BeLive2DSelection $root
+        if(!$selection.enabled -or !$scene -or !$scene.scene -or $Asset -cnotin $scene.models){throw 'Model not selected for mobile scene'}
+    }elseif(!$selection.enabled -or $selection.model -cne $Asset){throw 'Model not selected for Web export'}
     $stage=Get-Item -LiteralPath $WebStage -Force
     if(!$stage.PSIsContainer -or $stage.LinkType -or $stage.FullName -eq $root){throw 'Expected a fresh Web stage'}
     $paths=@($Asset.Substring($prefix.Length))+@($inventory.files)

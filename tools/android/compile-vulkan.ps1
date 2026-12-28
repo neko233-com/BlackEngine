@@ -5,6 +5,7 @@ param(
     [Parameter(Mandatory)][string]$Ndk,
     [switch]$Sprites,
     [switch]$Particles,
+    [switch]$Live2D,
     [switch]$DynamicPost,
     [Collections.IDictionary]$PostVolume
 )
@@ -20,6 +21,7 @@ foreach ($tool in $compiler,$validator) {
 }
 $pipelines = @($Sprites ? 'sprite' : 'player')
 if ($Particles) { $pipelines += 'particle' }
+if ($Live2D) { $pipelines += "live2d" }
 if ($DynamicPost -or ($null -ne $PostVolume -and $PostVolume.enabled)) {
     $post = if ($DynamicPost) { & "$PSScriptRoot/../windows/post-shader.ps1" -Backend vulkan-dynamic }
         else { & "$PSScriptRoot/../windows/post-shader.ps1" -Backend vulkan -Volume $PostVolume }

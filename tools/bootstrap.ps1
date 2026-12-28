@@ -200,7 +200,16 @@ if ($Action -eq 'Verify') {
     $guard=Join-Path $Root "$($lock.digest).lock"
     Assert-BeRuntimePath $guard
     Assert-BeRuntimePath $pointer
-    $lease=[IO.File]::Open($guard,'OpenOrCreate','ReadWrite','None')
+    # Independent platform builds may need the same installed compiler.
+    # Serialize cache preparation without holding a lease during the build.
+    $timer=[Diagnostics.Stopwatch]::StartNew()
+    while($true){
+        try{$lease=[IO.File]::Open($guard,'OpenOrCreate','ReadWrite','None');break}
+        catch [IO.IOException]{
+            if($timer.Elapsed.TotalSeconds -ge 30 -or ![IO.File]::Exists($guard)){throw}
+            Start-Sleep -Milliseconds 100
+        }
+    }
     try {
         try { $result=Read-BeRuntimeCache } catch { Write-Verbose $_.Exception.Message; $result=$null }
         if (!$result) { $result=Install-BeRuntime }

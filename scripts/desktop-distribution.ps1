@@ -233,6 +233,24 @@ function Get-BeDesktopPlan {
         if ([IO.File]::Exists("$root/src/game/RunMario.wang")) { $files+='blackengine-mario.exe' }
         foreach ($font in $fonts) { $files+="fonts/$font" }
     }
+    if ($Profile -eq 'Full') {
+        foreach($file in 'tools/platform-setup.ps1','tools/player-build.ps1','tools/player-host.ps1','tools/platform-runtime.ps1','platforms/runtime.lock.json',
+            'tools/live2d/scene.ps1','tools/live2d/Scene.wang.in','tools/live2d/SceneVk.inc','tools/live2d/FrameBlend.inc','tools/live2d/Scene.metal',
+            'tools/android/shaders/live2d.vert','tools/android/shaders/live2d.frag','src/core/Component.wang','src/core/GameObject.wang'){
+            if($file -notin $inputs){$inputs+=$file}
+        }
+        if($Target -ceq 'macos-arm64'){
+            . "$PSScriptRoot/mac-mobile.ps1"
+            foreach($file in Get-BeMacMobileInputs){if($file -notin $inputs){$inputs+=$file}}
+            foreach($file in 'tools/presenter.ps1','editor/src/PresenterArena.wang','editor/src/Pointer.wang',
+                    'src/game/Arcade2D.wang','src/game/SpinePresenter.wang','src/graphics/ArcadeGL.wang','src/lib/Spine43.wang',
+                    'src/core/Bmath.wang','src/core/Image.wang','src/core/Png.wang','src/core/Deflate.wang',
+                    'packages/BlackEngine-LipSync/src/LipSync.wang'){
+                if($file -notin $inputs){$inputs+=$file}
+            }
+            foreach($module in Get-BeMobileArchives $root){$files+="sdk/mobile/$($module.file)"}
+        }
+    }
     $files+=$inputs
     $seen=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     foreach ($name in $files) {
