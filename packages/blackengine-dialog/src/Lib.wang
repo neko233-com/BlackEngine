@@ -9,6 +9,9 @@ pub let STATE_WAIT: int32 = 2;
 pub let STATE_CHOICE: int32 = 3;
 pub let STATE_ENDED: int32 = 4;
 
+class ListenerBinding { value: Listener; }
+class Subscription { owner: Rc<ListenerBinding>; }
+
 pub interface Listener {
     fn OnLineStart(line: Line);
     fn OnChar(lineId: string, visible: int32);
@@ -50,7 +53,13 @@ pub class HistoryEntry {
     Record: string;
 }
 
+class BoxStorage {
+    Lines: List<Line>;
+    History: List<HistoryEntry>;
+}
+
 pub class Box {
+    shared: Rc<BoxStorage>;
     Lines: List<Line>;
     Queue: List<string>;
     QueueHead: int32;
@@ -66,28 +75,303 @@ pub class Box {
     Vars: List<VarEntry>;
     History: List<HistoryEntry>;
     Records: List<string>;
+    subscriptions: List<Subscription>;
     Listeners: List<Listener>;
     Events: List<string>;
     LastError: string;
+
+    fn AddListener(l: Listener) {
+        let owner = Rc.New(new ListenerBinding { value: l });
+        self.subscriptions.Push(new Subscription { owner: owner });
+        self.Listeners.Push(owner.Get().value);
+    }
+
+    fn SetSpeed(charsPerSec: float64) { if (charsPerSec > 0.0) { self.DefaultCharsPerSec = charsPerSec; } }
+
+    fn SetAuto(enabled: bool, delay: float64) {
+        self.AutoAdvance = enabled;
+        if (delay >= 0.0) { self.AutoDelay = delay; }
+    }
+
+    fn PushLine(id: string, speaker: string, text: string, voice: string, portrait: string, emotion: string) -> bool {
+        if (id == "" || FindLine(self, id) >= 0) { return false; }
+        self.Lines.Push(new Line {
+            Id: id, Speaker: speaker, Text: text, Voice: voice, Portrait: portrait, Emotion: emotion,
+            Next: "", Speed: 0.0, Choices: List.New()
+        });
+        self.Queue.Push(id);
+        return true;
+    }
+
+    fn ClearQueue() {
+        self.Queue.Clear();
+        self.QueueHead = 0;
+    }
+
+    fn SetNext(id: string, next: string) -> bool {
+        let idx: int32 = FindLine(self, id);
+        if (idx < 0) { return false; }
+        if (next != "" && FindLine(self, next) < 0) { return false; }
+        self.Lines.Get(idx).Next = next;
+        return true;
+    }
+
+    fn SetLineSpeed(id: string, charsPerSec: float64) -> bool {
+        let idx: int32 = FindLine(self, id);
+        if (idx < 0 || charsPerSec <= 0.0) { return false; }
+        self.Lines.Get(idx).Speed = charsPerSec;
+        return true;
+    }
+
+    fn AddChoice(lineId: string, text: string, next: string, condition: string, record: string, action: string) -> bool {
+        let idx: int32 = FindLine(self, lineId);
+        if (idx < 0 || text == "") { return false; }
+        if (next != "" && FindLine(self, next) < 0) { return false; }
+        self.Lines.Get(idx).Choices.Push(new DialogChoice { Text: text, Next: next, Condition: condition, Record: record, Action: action });
+        return true;
+    }
+
+    fn SetVar(key: string, value: string) {
+        var i: int32 = 0;
+        while (i < self.Vars.Len()) {
+            if (self.Vars.Get(i).Key == key) {
+                self.Vars.Get(i).Value = value;
+                return;
+            }
+            i += 1;
+        }
+        self.Vars.Push(new VarEntry { Key: key, Value: value });
+    }
+
+    fn EnterLine(idx: int32) {
+        let lid: string = self.shared.Get().Lines.Get(idx).Id;
+        var qi: int32 = 0;
+        while (qi < self.Queue.Len()) {
+            if (self.Queue.Get(qi) == lid && qi + 1 > self.QueueHead) { self.QueueHead = qi + 1; }
+            qi += 1;
+        }
+        self.Current = self.shared.Get().Lines.Get(idx);
+        self.Revealed = 0.0;
+        self.VisibleChars = 0;
+        self.TotalChars = self.Current.Text.Len();
+        self.AutoTimer = 0.0;
+        self.State = STATE_TYPING;
+        self.Events.Push("line:" + self.Current.Id);
+        var i: int32 = 0;
+        while (i < self.Listeners.Len()) {
+            self.Listeners.Get(i).OnLineStart(self.Current);
+            i += 1;
+        }
+        if (self.TotalChars == 0) {
+            CompleteLine(self, false);
+        }
+    }
+
+    fn CompleteLine(enterChoice: bool) {
+        let line: Line = self.Current;
+        self.VisibleChars = self.TotalChars;
+        self.Revealed = self.TotalChars as float64;
+        self.State = STATE_WAIT;
+        self.Events.Push("complete:" + line.Id);
+        var i: int32 = 0;
+        while (i < self.Listeners.Len()) {
+            self.Listeners.Get(i).OnLineComplete(line);
+            i += 1;
+        }
+        let hasChoices: bool = FilteredChoiceCount(self, line) > 0;
+        if (hasChoices) {
+            self.State = STATE_CHOICE;
+            self.AutoTimer = 0.0;
+        } else if (enterChoice && line.Next == "") {
+            // no next and no choices -> wait for host
+        }
+    }
+
+    fn Start(id: string) -> bool {
+        let idx: int32 = FindLine(self, id);
+        if (idx < 0) {
+            self.LastError = "unknown_line";
+            return false;
+        }
+        self.LastError = "";
+        EnterLine(self, idx);
+        return true;
+    }
+
+    fn PopQueued() -> int32 {
+        while (self.QueueHead < self.Queue.Len()) {
+            let id: string = self.Queue.Get(self.QueueHead);
+            self.QueueHead += 1;
+            if (self.Current.Id == "" || id != self.Current.Id) {
+                let idx: int32 = FindLine(self, id);
+                if (idx >= 0) { return idx; }
+            }
+        }
+        return -1;
+    }
+
+    fn EnterNext() {
+        if (self.Current.Next != "") {
+            let idx: int32 = FindLine(self, self.Current.Next);
+            if (idx >= 0) { EnterLine(self, idx); return; }
+        }
+        let qidx: int32 = PopQueued(self);
+        if (qidx >= 0) { EnterLine(self, qidx); return; }
+        self.State = STATE_ENDED;
+        self.Current = new Line { Id: "", Speaker: "", Text: "", Voice: "", Portrait: "", Emotion: "", Next: "", Speed: 0.0, Choices: List.New() };
+        self.Events.Push("end");
+        var i: int32 = 0;
+        while (i < self.Listeners.Len()) {
+            self.Listeners.Get(i).OnEnd();
+            i += 1;
+        }
+    }
+
+    fn Advance() -> bool {
+        if (self.State == STATE_TYPING) {
+            CompleteLine(self, true);
+            return true;
+        }
+        if (self.State == STATE_WAIT) {
+            if (FilteredChoiceCount(self, self.Current) > 0) {
+                self.State = STATE_CHOICE;
+                return true;
+            }
+            let line: Line = self.Current;
+            var ch: string = "";
+            self.History.Push(new HistoryEntry { LineId: line.Id, Speaker: line.Speaker, Text: line.Text, Choice: ch, Record: "" });
+            EnterNext(self);
+            return true;
+        }
+        if (self.State == STATE_CHOICE) { return false; }
+        if (self.State == STATE_IDLE) {
+            let qidx: int32 = PopQueued(self);
+            if (qidx >= 0) { EnterLine(self, qidx); return true; }
+        }
+        return false;
+    }
+
+    fn Settle() -> bool {
+        if (self.State != STATE_WAIT || self.Current.Id == "") { return false; }
+        if (FilteredChoiceCount(self, self.Current) > 0) {
+            self.State = STATE_CHOICE;
+            return true;
+        }
+        let line: Line = self.Current;
+        self.History.Push(new HistoryEntry { LineId: line.Id, Speaker: line.Speaker, Text: line.Text, Choice: "", Record: "" });
+        EnterNext(self);
+        return true;
+    }
+
+    fn Choose(visibleIndex: int32) -> bool {
+        if (self.State != STATE_CHOICE && self.State != STATE_WAIT) { return false; }
+        let list: List<DialogChoice> = CurrentChoices(self);
+        if (visibleIndex < 0 || visibleIndex >= list.Len()) { return false; }
+        let lineId: string = self.Current.Id;
+        let c = list.Get(visibleIndex);
+        self.Events.Push("choice:" + c.Record + ":" + c.Text);
+        if (c.Action != "") { self.Events.Push("action:" + c.Action); }
+        if (c.Record != "") {
+            self.Records.Push(c.Record);
+            self.History.Push(new HistoryEntry { LineId: lineId, Speaker: self.Current.Speaker, Text: self.Current.Text, Choice: c.Text, Record: c.Record });
+        } else {
+            self.History.Push(new HistoryEntry { LineId: lineId, Speaker: self.Current.Speaker, Text: self.Current.Text, Choice: c.Text, Record: "" });
+        }
+        var i: int32 = 0;
+        while (i < self.Listeners.Len()) {
+            self.Listeners.Get(i).OnChoice(lineId, c.Text, c.Record);
+            i += 1;
+        }
+        // Inline choice: when line.Next is set, jump there; otherwise choice.Next; fallback queue.
+        if (c.Next != "") {
+            let idx: int32 = FindLine(self, c.Next);
+            if (idx >= 0) { EnterLine(self, idx); return true; }
+        }
+        self.Current = new Line { Id: "", Speaker: self.Current.Speaker, Text: self.Current.Text, Voice: "", Portrait: "", Emotion: "", Next: "", Speed: 0.0, Choices: List.New() };
+        let qidx: int32 = PopQueued(self);
+        if (qidx >= 0) { EnterLine(self, qidx); } else {
+            self.State = STATE_ENDED;
+            self.Events.Push("end");
+            var k: int32 = 0;
+            while (k < self.Listeners.Len()) {
+                self.Listeners.Get(k).OnEnd();
+                k += 1;
+            }
+        }
+        return true;
+    }
+
+    fn Update(dt: float64) -> bool {
+        if (dt <= 0.0) { return false; }
+        if (self.State == STATE_TYPING) {
+            var cps: float64 = self.Current.Speed;
+            if (cps <= 0.0) { cps = self.DefaultCharsPerSec; }
+            let prev: int32 = self.VisibleChars;
+            self.Revealed += dt * cps;
+            if (self.Revealed >= self.TotalChars as float64) {
+                CompleteLine(self, true);
+                if (self.VisibleChars > prev) {
+                    var li: int32 = 0;
+                    while (li < self.Listeners.Len()) {
+                        self.Listeners.Get(li).OnChar(self.Current.Id, self.VisibleChars);
+                        li += 1;
+                    }
+                }
+                return true;
+            }
+            let now: int32 = self.Revealed as int32;
+            if (now != prev) {
+                self.VisibleChars = now;
+                var li: int32 = 0;
+                while (li < self.Listeners.Len()) {
+                    self.Listeners.Get(li).OnChar(self.Current.Id, now);
+                    li += 1;
+                }
+                return true;
+            }
+            return false;
+        }
+        if (self.State == STATE_WAIT && self.AutoAdvance && self.Current.Id != "") {
+            if (FilteredChoiceCount(self, self.Current) > 0) {
+                self.State = STATE_CHOICE;
+                return true;
+            }
+            self.AutoTimer += dt;
+            if (self.AutoTimer >= self.AutoDelay) {
+                self.AutoTimer = 0.0;
+                return Advance(self);
+            }
+        }
+        return false;
+    }
+
+    fn DrainEvents() -> List<string> {
+        let out: List<string> = List.New();
+        var i: int32 = 0;
+        while (i < self.Events.Len()) {
+            out.Push(self.Events.Get(i));
+            i += 1;
+        }
+        self.Events.Clear();
+        return out;
+    }
 }
 
 pub fn New() -> Box {
-    return new Box {
-        Lines: List.New(), Queue: List.New(), QueueHead: 0,
+    let boxStorage = new BoxStorage { Lines: List.New(), History: List.New() };
+    return new Box { shared: Rc.New(boxStorage),
+        Lines: boxStorage.Lines, Queue: List.New(), QueueHead: 0,
         Current: new Line { Id: "", Speaker: "", Text: "", Voice: "", Portrait: "", Emotion: "", Next: "", Speed: 0.0, Choices: List.New() },
         State: STATE_IDLE, DefaultCharsPerSec: 30.0, Revealed: 0.0, VisibleChars: 0, TotalChars: 0,
         AutoAdvance: false, AutoDelay: 0.6, AutoTimer: 0.0,
-        Vars: List.New(), History: List.New(), Records: List.New(),
-        Listeners: List.New(), Events: List.New(), LastError: ""
+        Vars: List.New(), History: boxStorage.History, Records: List.New(),
+        subscriptions:List.New(), Listeners:List.New(), Events: List.New(), LastError: ""
     };
 }
 
-pub fn AddListener(b: Box, l: Listener) { b.Listeners.Push(l); }
-pub fn SetSpeed(b: Box, charsPerSec: float64) { if (charsPerSec > 0.0) { b.DefaultCharsPerSec = charsPerSec; } }
-pub fn SetAuto(b: Box, enabled: bool, delay: float64) {
-    b.AutoAdvance = enabled;
-    if (delay >= 0.0) { b.AutoDelay = delay; }
-}
+pub fn AddListener(b: Box, l: Listener) { b.AddListener(l); }
+pub fn SetSpeed(b: Box, charsPerSec: float64) { b.SetSpeed(charsPerSec); }
+pub fn SetAuto(b: Box, enabled: bool, delay: float64) { b.SetAuto(enabled, delay); }
 
 fn FindLine(b: Box, id: string) -> int32 {
     var i: int32 = 0;
@@ -100,55 +384,17 @@ fn FindLine(b: Box, id: string) -> int32 {
 
 pub fn HasLine(b: Box, id: string) -> bool { return id != "" && FindLine(b, id) >= 0; }
 
-pub fn PushLine(b: Box, id: string, speaker: string, text: string, voice: string, portrait: string, emotion: string) -> bool {
-    if (id == "" || FindLine(b, id) >= 0) { return false; }
-    b.Lines.Push(new Line {
-        Id: id, Speaker: speaker, Text: text, Voice: voice, Portrait: portrait, Emotion: emotion,
-        Next: "", Speed: 0.0, Choices: List.New()
-    });
-    b.Queue.Push(id);
-    return true;
-}
+pub fn PushLine(b: Box, id: string, speaker: string, text: string, voice: string, portrait: string, emotion: string) -> bool { return b.PushLine(id, speaker, text, voice, portrait, emotion); }
 
-pub fn ClearQueue(b: Box) {
-    b.Queue.Clear();
-    b.QueueHead = 0;
-}
+pub fn ClearQueue(b: Box) { b.ClearQueue(); }
 
-pub fn SetNext(b: Box, id: string, next: string) -> bool {
-    let idx: int32 = FindLine(b, id);
-    if (idx < 0) { return false; }
-    if (next != "" && FindLine(b, next) < 0) { return false; }
-    b.Lines.Get(idx).Next = next;
-    return true;
-}
+pub fn SetNext(b: Box, id: string, next: string) -> bool { return b.SetNext(id, next); }
 
-pub fn SetLineSpeed(b: Box, id: string, charsPerSec: float64) -> bool {
-    let idx: int32 = FindLine(b, id);
-    if (idx < 0 || charsPerSec <= 0.0) { return false; }
-    b.Lines.Get(idx).Speed = charsPerSec;
-    return true;
-}
+pub fn SetLineSpeed(b: Box, id: string, charsPerSec: float64) -> bool { return b.SetLineSpeed(id, charsPerSec); }
 
-pub fn AddChoice(b: Box, lineId: string, text: string, next: string, condition: string, record: string, action: string) -> bool {
-    let idx: int32 = FindLine(b, lineId);
-    if (idx < 0 || text == "") { return false; }
-    if (next != "" && FindLine(b, next) < 0) { return false; }
-    b.Lines.Get(idx).Choices.Push(new DialogChoice { Text: text, Next: next, Condition: condition, Record: record, Action: action });
-    return true;
-}
+pub fn AddChoice(b: Box, lineId: string, text: string, next: string, condition: string, record: string, action: string) -> bool { return b.AddChoice(lineId, text, next, condition, record, action); }
 
-pub fn SetVar(b: Box, key: string, value: string) {
-    var i: int32 = 0;
-    while (i < b.Vars.Len()) {
-        if (b.Vars.Get(i).Key == key) {
-            b.Vars.Get(i).Value = value;
-            return;
-        }
-        i += 1;
-    }
-    b.Vars.Push(new VarEntry { Key: key, Value: value });
-}
+pub fn SetVar(b: Box, key: string, value: string) { b.SetVar(key, value); }
 
 pub fn GetVar(b: Box, key: string) -> string {
     var i: int32 = 0;
@@ -206,7 +452,19 @@ pub fn EvalCondition(b: Box, cond: string) -> bool {
     return v != "" && v != "0" && v != "false";
 }
 
-pub fn CurrentLine(b: Box) -> Line { return b.Current; }
+pub fn CurrentLine(b: Box) -> Line {
+    let line = b.Current;
+    let choices: List<DialogChoice> = List.New();
+    var i: int32 = 0;
+    while (i < line.Choices.Len()) {
+        choices.Push(ChoiceCopy(line.Choices.Get(i)));
+        i += 1;
+    }
+    return new Line {
+        Id: line.Id, Speaker: line.Speaker, Text: line.Text, Voice: line.Voice, Portrait: line.Portrait,
+        Emotion: line.Emotion, Next: line.Next, Speed: line.Speed, Choices: choices,
+    };
+}
 pub fn IsActive(b: Box) -> bool { return b.State != STATE_IDLE && b.State != STATE_ENDED; }
 pub fn IsTyping(b: Box) -> bool { return b.State == STATE_TYPING; }
 pub fn IsWaiting(b: Box) -> bool { return b.State == STATE_WAIT; }
@@ -219,8 +477,8 @@ pub fn VisibleText(b: Box) -> string {
 
 pub fn HistoryCount(b: Box) -> int32 { return b.History.Len(); }
 pub fn HistoryAt(b: Box, i: int32) -> HistoryEntry {
-    if (i < 0 || i >= b.History.Len()) { return new HistoryEntry { LineId: "", Speaker: "", Text: "", Choice: "", Record: "" }; }
-    return b.History.Get(i);
+    if (i < 0 || i >= b.shared.Get().History.Len()) { return new HistoryEntry { LineId: "", Speaker: "", Text: "", Choice: "", Record: "" }; }
+    return b.shared.Get().History.Get(i);
 }
 pub fn RecordCount(b: Box) -> int32 { return b.Records.Len(); }
 pub fn HasRecord(b: Box, record: string) -> bool {
@@ -232,49 +490,9 @@ pub fn HasRecord(b: Box, record: string) -> bool {
     return false;
 }
 
-fn EnterLine(b: Box, idx: int32) {
-    let lid: string = b.Lines.Get(idx).Id;
-    var qi: int32 = 0;
-    while (qi < b.Queue.Len()) {
-        if (b.Queue.Get(qi) == lid && qi + 1 > b.QueueHead) { b.QueueHead = qi + 1; }
-        qi += 1;
-    }
-    b.Current = b.Lines.Get(idx);
-    b.Revealed = 0.0;
-    b.VisibleChars = 0;
-    b.TotalChars = b.Current.Text.Len();
-    b.AutoTimer = 0.0;
-    b.State = STATE_TYPING;
-    b.Events.Push("line:" + b.Current.Id);
-    var i: int32 = 0;
-    while (i < b.Listeners.Len()) {
-        b.Listeners.Get(i).OnLineStart(b.Current);
-        i += 1;
-    }
-    if (b.TotalChars == 0) {
-        CompleteLine(b, false);
-    }
-}
+fn EnterLine(b: Box, idx: int32) { b.EnterLine(idx); }
 
-fn CompleteLine(b: Box, enterChoice: bool) {
-    let line: Line = b.Current;
-    b.VisibleChars = b.TotalChars;
-    b.Revealed = b.TotalChars as float64;
-    b.State = STATE_WAIT;
-    b.Events.Push("complete:" + line.Id);
-    var i: int32 = 0;
-    while (i < b.Listeners.Len()) {
-        b.Listeners.Get(i).OnLineComplete(line);
-        i += 1;
-    }
-    let hasChoices: bool = FilteredChoiceCount(b, line) > 0;
-    if (hasChoices) {
-        b.State = STATE_CHOICE;
-        b.AutoTimer = 0.0;
-    } else if (enterChoice && line.Next == "") {
-        // no next and no choices -> wait for host
-    }
-}
+fn CompleteLine(b: Box, enterChoice: bool) { b.CompleteLine(enterChoice); }
 
 fn FilteredChoiceCount(b: Box, line: Line) -> int32 {
     var n: int32 = 0;
@@ -286,45 +504,11 @@ fn FilteredChoiceCount(b: Box, line: Line) -> int32 {
     return n;
 }
 
-pub fn Start(b: Box, id: string) -> bool {
-    let idx: int32 = FindLine(b, id);
-    if (idx < 0) {
-        b.LastError = "unknown_line";
-        return false;
-    }
-    b.LastError = "";
-    EnterLine(b, idx);
-    return true;
-}
+pub fn Start(b: Box, id: string) -> bool { return b.Start(id); }
 
-fn PopQueued(b: Box) -> int32 {
-    while (b.QueueHead < b.Queue.Len()) {
-        let id: string = b.Queue.Get(b.QueueHead);
-        b.QueueHead += 1;
-        if (b.Current.Id == "" || id != b.Current.Id) {
-            let idx: int32 = FindLine(b, id);
-            if (idx >= 0) { return idx; }
-        }
-    }
-    return -1;
-}
+fn PopQueued(b: Box) -> int32 { return b.PopQueued(); }
 
-fn EnterNext(b: Box) {
-    if (b.Current.Next != "") {
-        let idx: int32 = FindLine(b, b.Current.Next);
-        if (idx >= 0) { EnterLine(b, idx); return; }
-    }
-    let qidx: int32 = PopQueued(b);
-    if (qidx >= 0) { EnterLine(b, qidx); return; }
-    b.State = STATE_ENDED;
-    b.Current = new Line { Id: "", Speaker: "", Text: "", Voice: "", Portrait: "", Emotion: "", Next: "", Speed: 0.0, Choices: List.New() };
-    b.Events.Push("end");
-    var i: int32 = 0;
-    while (i < b.Listeners.Len()) {
-        b.Listeners.Get(i).OnEnd();
-        i += 1;
-    }
-}
+fn EnterNext(b: Box) { b.EnterNext(); }
 
 pub fn CompleteTyping(b: Box) -> bool {
     if (b.State != STATE_TYPING) { return false; }
@@ -332,41 +516,9 @@ pub fn CompleteTyping(b: Box) -> bool {
     return true;
 }
 
-pub fn Advance(b: Box) -> bool {
-    if (b.State == STATE_TYPING) {
-        CompleteLine(b, true);
-        return true;
-    }
-    if (b.State == STATE_WAIT) {
-        if (FilteredChoiceCount(b, b.Current) > 0) {
-            b.State = STATE_CHOICE;
-            return true;
-        }
-        let line: Line = b.Current;
-        var ch: string = "";
-        b.History.Push(new HistoryEntry { LineId: line.Id, Speaker: line.Speaker, Text: line.Text, Choice: ch, Record: "" });
-        EnterNext(b);
-        return true;
-    }
-    if (b.State == STATE_CHOICE) { return false; }
-    if (b.State == STATE_IDLE) {
-        let qidx: int32 = PopQueued(b);
-        if (qidx >= 0) { EnterLine(b, qidx); return true; }
-    }
-    return false;
-}
+pub fn Advance(b: Box) -> bool { return b.Advance(); }
 
-pub fn Settle(b: Box) -> bool {
-    if (b.State != STATE_WAIT || b.Current.Id == "") { return false; }
-    if (FilteredChoiceCount(b, b.Current) > 0) {
-        b.State = STATE_CHOICE;
-        return true;
-    }
-    let line: Line = b.Current;
-    b.History.Push(new HistoryEntry { LineId: line.Id, Speaker: line.Speaker, Text: line.Text, Choice: "", Record: "" });
-    EnterNext(b);
-    return true;
-}
+pub fn Settle(b: Box) -> bool { return b.Settle(); }
 
 pub fn CurrentChoices(b: Box) -> List<DialogChoice> {
     let out: List<DialogChoice> = List.New();
@@ -374,101 +526,21 @@ pub fn CurrentChoices(b: Box) -> List<DialogChoice> {
     var i: int32 = 0;
     while (i < b.Current.Choices.Len()) {
         let c = b.Current.Choices.Get(i);
-        if (EvalCondition(b, c.Condition)) { out.Push(c); }
+        if (EvalCondition(b, c.Condition)) { out.Push(ChoiceCopy(c)); }
         i += 1;
     }
     return out;
 }
 
-pub fn Choose(b: Box, visibleIndex: int32) -> bool {
-    if (b.State != STATE_CHOICE && b.State != STATE_WAIT) { return false; }
-    let list: List<DialogChoice> = CurrentChoices(b);
-    if (visibleIndex < 0 || visibleIndex >= list.Len()) { return false; }
-    let lineId: string = b.Current.Id;
-    let c = list.Get(visibleIndex);
-    b.Events.Push("choice:" + c.Record + ":" + c.Text);
-    if (c.Action != "") { b.Events.Push("action:" + c.Action); }
-    if (c.Record != "") {
-        b.Records.Push(c.Record);
-        b.History.Push(new HistoryEntry { LineId: lineId, Speaker: b.Current.Speaker, Text: b.Current.Text, Choice: c.Text, Record: c.Record });
-    } else {
-        b.History.Push(new HistoryEntry { LineId: lineId, Speaker: b.Current.Speaker, Text: b.Current.Text, Choice: c.Text, Record: "" });
-    }
-    var i: int32 = 0;
-    while (i < b.Listeners.Len()) {
-        b.Listeners.Get(i).OnChoice(lineId, c.Text, c.Record);
-        i += 1;
-    }
-    // Inline choice: when line.Next is set, jump there; otherwise choice.Next; fallback queue.
-    if (c.Next != "") {
-        let idx: int32 = FindLine(b, c.Next);
-        if (idx >= 0) { EnterLine(b, idx); return true; }
-    }
-    b.Current = new Line { Id: "", Speaker: b.Current.Speaker, Text: b.Current.Text, Voice: "", Portrait: "", Emotion: "", Next: "", Speed: 0.0, Choices: List.New() };
-    let qidx: int32 = PopQueued(b);
-    if (qidx >= 0) { EnterLine(b, qidx); } else {
-        b.State = STATE_ENDED;
-        b.Events.Push("end");
-        var k: int32 = 0;
-        while (k < b.Listeners.Len()) {
-            b.Listeners.Get(k).OnEnd();
-            k += 1;
-        }
-    }
-    return true;
-}
+pub fn Choose(b: Box, visibleIndex: int32) -> bool { return b.Choose(visibleIndex); }
 
-pub fn Update(b: Box, dt: float64) -> bool {
-    if (dt <= 0.0) { return false; }
-    if (b.State == STATE_TYPING) {
-        var cps: float64 = b.Current.Speed;
-        if (cps <= 0.0) { cps = b.DefaultCharsPerSec; }
-        let prev: int32 = b.VisibleChars;
-        b.Revealed += dt * cps;
-        if (b.Revealed >= b.TotalChars as float64) {
-            CompleteLine(b, true);
-            if (b.VisibleChars > prev) {
-                var li: int32 = 0;
-                while (li < b.Listeners.Len()) {
-                    b.Listeners.Get(li).OnChar(b.Current.Id, b.VisibleChars);
-                    li += 1;
-                }
-            }
-            return true;
-        }
-        let now: int32 = b.Revealed as int32;
-        if (now != prev) {
-            b.VisibleChars = now;
-            var li: int32 = 0;
-            while (li < b.Listeners.Len()) {
-                b.Listeners.Get(li).OnChar(b.Current.Id, now);
-                li += 1;
-            }
-            return true;
-        }
-        return false;
-    }
-    if (b.State == STATE_WAIT && b.AutoAdvance && b.Current.Id != "") {
-        if (FilteredChoiceCount(b, b.Current) > 0) {
-            b.State = STATE_CHOICE;
-            return true;
-        }
-        b.AutoTimer += dt;
-        if (b.AutoTimer >= b.AutoDelay) {
-            b.AutoTimer = 0.0;
-            return Advance(b);
-        }
-    }
-    return false;
-}
+pub fn Update(b: Box, dt: float64) -> bool { return b.Update(dt); }
 
-pub fn DrainEvents(b: Box) -> List<string> {
-    let out: List<string> = List.New();
-    var i: int32 = 0;
-    while (i < b.Events.Len()) {
-        out.Push(b.Events.Get(i));
-        i += 1;
-    }
-    b.Events.Clear();
-    return out;
+pub fn DrainEvents(b: Box) -> List<string> { return b.DrainEvents(); }
+
+fn ChoiceCopy(value: DialogChoice) -> DialogChoice {
+    return new DialogChoice {
+        Text: value.Text, Next: value.Next, Condition: value.Condition,
+        Record: value.Record, Action: value.Action,
+    };
 }

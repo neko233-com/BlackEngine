@@ -56,7 +56,8 @@ try {
     }
     if (!$Gpu) { return }
     $hostPlatform=Get-BeHostPlatform
-    $guiRoot=Resolve-Path "$root/../wang-gui" -ErrorAction SilentlyContinue
+    . "$root/tools/resolve-gui.ps1"
+    $guiRoot=Get-BeGuiRoot -Editor "$root/tests/vfx-render/demo"
     if (!$guiRoot -or !(Test-BeWangGuiHostBackend -GuiRoot $guiRoot -Platform $hostPlatform)) { throw "-Gpu needs a wang-gui host backend on $hostPlatform" }
     $out = [IO.Directory]::CreateDirectory("$root/build/vfx-render/$([guid]::NewGuid().ToString('N'))").FullName
     Set-Location tests/vfx-render/demo

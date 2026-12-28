@@ -131,6 +131,81 @@ pub class Session {
     Sent: int64;
     Retransmitted: int64;
     Duplicates: int64;
+
+    fn QueueData(socket: int64, kind: int64, priority: int64, payload_hex: string) -> int64 {
+        if (self.Peer == "" || self.Pending.Len() >= self.Window) { return 0; }
+        let seq: int64 = self.NextSeq;
+        self.NextSeq += 1;
+        let p = NewPacket(kind, priority, seq, self.PathId, payload_hex);
+        let wire: string = Encode(p);
+        self.Pending.Set(seq, wire);
+        self.Retries.Set(seq, 0);
+        self.Sent += 1;
+        if (socket > 0) {
+            let sent: int64 = Net.UdpSend(socket, self.Peer, wire);
+            if (sent != wire.Len()) { return 0; }
+        }
+        return seq;
+    }
+
+    fn AcceptAck(ack: Packet) -> bool {
+        if (!ack.Ok || ack.Kind != 2) { return false; }
+        if (ack.PathId != self.PathId) { return false; }
+        if (!self.Pending.Has(ack.SeqId)) { return false; }
+        self.Pending.Remove(ack.SeqId);
+        self.Retries.Remove(ack.SeqId);
+        self.Acked.Set(ack.SeqId, true);
+        return true;
+    }
+
+    fn AcceptData(p: Packet) -> bool {
+        if (!p.Ok || p.Kind == 2) { return false; }
+        if (p.PathId != self.PathId) { return false; }
+        if (self.Received.Has(p.SeqId)) {
+            self.Duplicates += 1;
+            return false;
+        }
+        self.Received.Set(p.SeqId, true);
+        return true;
+    }
+
+    fn Retransmit(socket: int64, max_packets: int64, max_retries: int64) -> int64 {
+        if (socket <= 0 || self.Pending.Len() == 0 || max_packets <= 0) { return 0; }
+        let seqs = self.Pending.Keys();
+        let done: List<int64> = List.New();
+        var count: int64 = 0;
+        var i: int64 = 0;
+        while (i < seqs.Len() && count < max_packets) {
+            let seq: int64 = seqs.Get(i as int32);
+            let retries: int64 = self.Retries.Get(seq);
+            let wire: string = self.Pending.Get(seq);
+            if (retries >= max_retries) {
+                done.Push(seq);
+            } else {
+                let sent: int64 = Net.UdpSend(socket, self.Peer, wire);
+                if (sent == wire.Len()) {
+                    self.Retries.Set(seq, retries + 1);
+                    self.Retransmitted += 1;
+                    count += 1;
+                }
+            }
+            i += 1;
+        }
+        var j: int64 = 0;
+        while (j < done.Len()) {
+            let seq: int64 = done.Get(j as int32);
+            self.Pending.Remove(seq);
+            self.Retries.Remove(seq);
+            j += 1;
+        }
+        return count;
+    }
+
+    fn ExpireAck(seq_id: int64) -> bool {
+        if (!self.Acked.Has(seq_id)) { return false; }
+        self.Acked.Remove(seq_id);
+        return true;
+    }
 }
 
 pub fn OpenSession(peer: string, path_id: int64, window: int64) -> Session {
@@ -147,44 +222,13 @@ pub fn PendingCount(s: Session) -> int64 { return s.Pending.Len(); }
 pub fn InFlight(s: Session) -> bool { return s.Pending.Len() > 0; }
 
 // Queues one data packet if the window allows it; returns seq id or 0 when full.
-pub fn QueueData(socket: int64, s: Session, kind: int64, priority: int64, payload_hex: string) -> int64 {
-    if (s.Peer == "" || s.Pending.Len() >= s.Window) { return 0; }
-    let seq: int64 = s.NextSeq;
-    s.NextSeq += 1;
-    let p = NewPacket(kind, priority, seq, s.PathId, payload_hex);
-    let wire: string = Encode(p);
-    s.Pending.Set(seq, wire);
-    s.Retries.Set(seq, 0);
-    s.Sent += 1;
-    if (socket > 0) {
-        let sent: int64 = Net.UdpSend(socket, s.Peer, wire);
-        if (sent != wire.Len()) { return 0; }
-    }
-    return seq;
-}
+pub fn QueueData(socket: int64, s: Session, kind: int64, priority: int64, payload_hex: string) -> int64 { return s.QueueData(socket, kind, priority, payload_hex); }
 
 // Handles an ACK packet. Returns true when it acknowledges a pending sequence.
-pub fn AcceptAck(s: Session, ack: Packet) -> bool {
-    if (!ack.Ok || ack.Kind != 2) { return false; }
-    if (ack.PathId != s.PathId) { return false; }
-    if (!s.Pending.Has(ack.SeqId)) { return false; }
-    s.Pending.Remove(ack.SeqId);
-    s.Retries.Remove(ack.SeqId);
-    s.Acked.Set(ack.SeqId, true);
-    return true;
-}
+pub fn AcceptAck(s: Session, ack: Packet) -> bool { return s.AcceptAck(ack); }
 
 // Handles an inbound data packet: records and returns true only for first delivery.
-pub fn AcceptData(s: Session, p: Packet) -> bool {
-    if (!p.Ok || p.Kind == 2) { return false; }
-    if (p.PathId != s.PathId) { return false; }
-    if (s.Received.Has(p.SeqId)) {
-        s.Duplicates += 1;
-        return false;
-    }
-    s.Received.Set(p.SeqId, true);
-    return true;
-}
+pub fn AcceptData(s: Session, p: Packet) -> bool { return s.AcceptData(p); }
 
 pub fn SendAck(socket: int64, s: Session, seq_id: int64) -> bool {
     return SendFrame(socket, s.Peer, AckPacket(seq_id, s.PathId));
@@ -192,40 +236,6 @@ pub fn SendAck(socket: int64, s: Session, seq_id: int64) -> bool {
 
 // Resends up to max_packets unacknowledged frames. Each frame is dropped after
 // max_retries resends (Retries counts resends, initial send is not counted).
-pub fn Retransmit(socket: int64, s: Session, max_packets: int64, max_retries: int64) -> int64 {
-    if (socket <= 0 || s.Pending.Len() == 0 || max_packets <= 0) { return 0; }
-    let seqs = s.Pending.Keys();
-    let done: List<int64> = List.New();
-    var count: int64 = 0;
-    var i: int64 = 0;
-    while (i < seqs.Len() && count < max_packets) {
-        let seq: int64 = seqs.Get(i as int32);
-        let retries: int64 = s.Retries.Get(seq);
-        let wire: string = s.Pending.Get(seq);
-        if (retries >= max_retries) {
-            done.Push(seq);
-        } else {
-            let sent: int64 = Net.UdpSend(socket, s.Peer, wire);
-            if (sent == wire.Len()) {
-                s.Retries.Set(seq, retries + 1);
-                s.Retransmitted += 1;
-                count += 1;
-            }
-        }
-        i += 1;
-    }
-    var j: int64 = 0;
-    while (j < done.Len()) {
-        let seq: int64 = done.Get(j as int32);
-        s.Pending.Remove(seq);
-        s.Retries.Remove(seq);
-        j += 1;
-    }
-    return count;
-}
+pub fn Retransmit(socket: int64, s: Session, max_packets: int64, max_retries: int64) -> int64 { return s.Retransmit(socket, max_packets, max_retries); }
 
-pub fn ExpireAck(s: Session, seq_id: int64) -> bool {
-    if (!s.Acked.Has(seq_id)) { return false; }
-    s.Acked.Remove(seq_id);
-    return true;
-}
+pub fn ExpireAck(s: Session, seq_id: int64) -> bool { return s.ExpireAck(seq_id); }

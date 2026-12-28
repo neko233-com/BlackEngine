@@ -441,7 +441,19 @@ fn SheetByName(wb: Workbook, name: string) -> Sheet {
     var i: int32 = 0;
     while (i < wb.Sheets.Len()) {
         let s: Sheet = wb.Sheets.Get(i);
-        if (s.Name.ToLower() == name.ToLower()) { return s; }
+        if (s.Name.ToLower() == name.ToLower()) {
+            let copy = new Sheet { Name: s.Name, PartName: s.PartName, Cells: List.New() };
+            var j: int32 = 0;
+            while (j < s.Cells.Len()) {
+                let c = s.Cells.Get(j);
+                copy.Cells.Push(new Cell {
+                    Ok: c.Ok, Ref: c.Ref, Row: c.Row, Col: c.Col, Kind: c.Kind, Value: c.Value,
+                    Formula: c.Formula, Style: c.Style,
+                });
+                j += 1;
+            }
+            return copy;
+        }
         i += 1;
     }
     return new Sheet { Name: "", PartName: "", Cells: List.New() };
@@ -502,7 +514,9 @@ fn ResolveWorkbookPart(target: string) -> string {
 
 pub fn ParseWorkbook(hex: string) -> Workbook {
     let z: archive.Zip = archive.Parse(hex);
-    if (!z.Ok) { return new Workbook { Ok: false, Error: z.Error, Sheets: List.New(), SharedStrings: List.New() }; }
+    if (!z.Ok) {
+        return new Workbook { Ok: false, Error: z.Error, Sheets: List.New(), SharedStrings: List.New() };
+    }
     let shared: List<string> = List.New();
     let ssHex: string = archive.Find(z, "xl/sharedStrings.xml");
     if (ssHex != "") {
@@ -512,7 +526,9 @@ pub fn ParseWorkbook(hex: string) -> Workbook {
         while (siCur < items.Len()) { shared.Push(items.Get(siCur)); siCur += 1; }
     }
     let wbHex: string = archive.Find(z, "xl/workbook.xml");
-    if (wbHex == "") { return new Workbook { Ok: false, Error: "missing_workbook", Sheets: List.New(), SharedStrings: shared }; }
+    if (wbHex == "") {
+        return new Workbook { Ok: false, Error: "missing_workbook", Sheets: List.New(), SharedStrings: shared };
+    }
     let wbXml: string = HexToStr(wbHex);
     let relsHex: string = archive.Find(z, "xl/_rels/workbook.xml.rels");
     let relsXml: string = HexToStr(relsHex);
@@ -611,11 +627,337 @@ class Calc {
     Wb: Workbook;
     SheetName: string;
     Depth: int32;
+
+    fn SkipSpaces() {
+        while (self.Pos < self.Text.Len() && self.Text.Substr(self.Pos, 1) == " ") { self.Pos += 1; }
+    }
+
+    fn ParseStringLiteral() -> CalcVal {
+        self.Pos += 1;
+        var out: string = "";
+        while (self.Pos < self.Text.Len()) {
+            let ch: string = self.Text.Substr(self.Pos, 1);
+            if (ch == "\"") {
+                if (self.Pos + 1 < self.Text.Len() && self.Text.Substr(self.Pos + 1, 1) == "\"") {
+                    out += "\"";
+                    self.Pos += 2;
+                } else {
+                    self.Pos += 1;
+                    return CalcStr(out);
+                }
+            } else {
+                out += ch;
+                self.Pos += 1;
+            }
+        }
+        return CalcErr("#VALUE!");
+    }
+
+    fn ReadIdentifier() -> string {
+        SkipSpaces(self);
+        var out: string = "";
+        while (self.Pos < self.Text.Len()) {
+            let ch: string = self.Text.Substr(self.Pos, 1);
+            let ok: bool = IsAlphaChar(ch) || IsDigitChar(ch) || ch == "_" || ch == "." || ch == "$" || ch == "!";
+            if (!ok) { break; }
+            out += ch;
+            self.Pos += 1;
+        }
+        return out;
+    }
+
+    fn ParseCall(name: string) -> CalcVal {
+        self.Pos += 1; // '('
+        let args: List<CalcVal> = List.New();
+        SkipSpaces(self);
+        if (Peek(self) == ")") { self.Pos += 1; }
+        else {
+            while (true) {
+                let arg: CalcVal = ParseCompare(self);
+                args.Push(arg);
+                let ch: string = Peek(self);
+                if (ch == ",") { self.Pos += 1; }
+                else if (ch == ")") { self.Pos += 1; break; }
+                else if (ch == "") { return CalcErr("#VALUE!"); }
+                else { break; }
+            }
+        }
+        let fnName: string = name.ToUpper();
+        if (fnName == "SUM" || fnName == "AVERAGE" || fnName == "MIN" || fnName == "MAX" || fnName == "COUNT") {
+            var total: float64 = 0.0;
+            var count: int32 = 0;
+            var minV: float64 = 0.0;
+            var maxV: float64 = 0.0;
+            var first: bool = true;
+            var ai: int32 = 0;
+            while (ai < args.Len()) {
+                let vals: List<CalcVal> = ExpandRange(self, args.Get(ai));
+                var vi: int32 = 0;
+                while (vi < vals.Len()) {
+                    let v: CalcVal = vals.Get(vi);
+                    if (v.Kind == "num") {
+                        total += v.Num;
+                        count += 1;
+                        if (first) { minV = v.Num; maxV = v.Num; first = false; }
+                        else { if (v.Num < minV) { minV = v.Num; } if (v.Num > maxV) { maxV = v.Num; } }
+                    } else if (v.Kind == "err") {
+                        return v;
+                    } else if (v.Kind == "str" && v.Str != "") {
+                        // String literal numbers in direct args are coerced; range text is ignored.
+                        if (args.Get(ai).Kind != "range") {
+                            let n: float64 = v.Str.ToF64();
+                            total += n; count += 1;
+                            if (first) { minV = n; maxV = n; first = false; }
+                            else { if (n < minV) { minV = n; } if (n > maxV) { maxV = n; } }
+                        }
+                    }
+                    vi += 1;
+                }
+                ai += 1;
+            }
+            if (fnName == "SUM") { return CalcNum(total); }
+            if (fnName == "COUNT") { return CalcNum(count as float64); }
+            if (count == 0) { return CalcErr("#DIV/0!"); }
+            if (fnName == "AVERAGE") { return CalcNum(total / (count as float64)); }
+            if (fnName == "MIN") { return CalcNum(minV); }
+            return CalcNum(maxV);
+        }
+        if (fnName == "COUNTA") {
+            var count: int32 = 0;
+            var ai: int32 = 0;
+            while (ai < args.Len()) {
+                let vals: List<CalcVal> = ExpandRange(self, args.Get(ai));
+                var vi: int32 = 0;
+                while (vi < vals.Len()) {
+                    let v: CalcVal = vals.Get(vi);
+                    if (v.Kind != "blank") { count += 1; }
+                    vi += 1;
+                }
+                ai += 1;
+            }
+            return CalcNum(count as float64);
+        }
+        if (fnName == "IF") {
+            if (args.Len() < 2) { return CalcErr("#VALUE!"); }
+            let cond: CalcVal = args.Get(0);
+            var truth: bool = false;
+            if (cond.Kind == "bool") { truth = cond.Bool; }
+            else if (cond.Kind == "num") { truth = cond.Num != 0.0; }
+            else if (cond.Kind == "str") { truth = cond.Str != ""; }
+            if (cond.Kind == "err") { return cond; }
+            if (truth) { return args.Get(1); }
+            if (args.Len() >= 3) { return args.Get(2); }
+            return CalcBool(false);
+        }
+        if (fnName == "ABS") { if (args.Len() < 1) { return CalcErr("#VALUE!"); } return CalcNum(Math.Abs(ValNumber(args.Get(0)))); }
+        if (fnName == "ROUND") {
+            if (args.Len() < 1) { return CalcErr("#VALUE!"); }
+            var digits: int32 = 0;
+            if (args.Len() >= 2) { digits = ValNumber(args.Get(1)) as int32; }
+            let f: float64 = Math.Pow(10.0, digits as float64);
+            return CalcNum(Math.Round(ValNumber(args.Get(0)) * f) / f);
+        }
+        if (fnName == "LEN") { if (args.Len() < 1) { return CalcErr("#VALUE!"); } return CalcNum(ValText(args.Get(0)).Len() as float64); }
+        if (fnName == "UPPER") { if (args.Len() < 1) { return CalcErr("#VALUE!"); } return CalcStr(ValText(args.Get(0)).ToUpper()); }
+        if (fnName == "LOWER") { if (args.Len() < 1) { return CalcErr("#VALUE!"); } return CalcStr(ValText(args.Get(0)).ToLower()); }
+        if (fnName == "CONCAT" || fnName == "CONCATENATE") {
+            var out: string = "";
+            var ai: int32 = 0;
+            while (ai < args.Len()) {
+                let vals: List<CalcVal> = ExpandRange(self, args.Get(ai));
+                var vi: int32 = 0;
+                while (vi < vals.Len()) { out += ValText(vals.Get(vi)); vi += 1; }
+                ai += 1;
+            }
+            return CalcStr(out);
+        }
+        if (fnName == "AND" || fnName == "OR") {
+            var acc: bool = fnName == "AND";
+            var ai: int32 = 0;
+            while (ai < args.Len()) {
+                let vals: List<CalcVal> = ExpandRange(self, args.Get(ai));
+                var vi: int32 = 0;
+                while (vi < vals.Len()) {
+                    let v: CalcVal = vals.Get(vi);
+                    var b: bool = false;
+                    if (v.Kind == "bool") { b = v.Bool; }
+                    else if (v.Kind == "num") { b = v.Num != 0.0; }
+                    if (fnName == "AND") { acc = acc && b; } else { acc = acc || b; }
+                    vi += 1;
+                }
+                ai += 1;
+            }
+            return CalcBool(acc);
+        }
+        if (fnName == "NOT") {
+            if (args.Len() < 1) { return CalcErr("#VALUE!"); }
+            let v: CalcVal = args.Get(0);
+            var b: bool = false;
+            if (v.Kind == "bool") { b = v.Bool; }
+            else if (v.Kind == "num") { b = v.Num != 0.0; }
+            return CalcBool(!b);
+        }
+        return CalcErr("#NAME?");
+    }
+
+    fn ParseRefOrIdent() -> CalcVal {
+        SkipSpaces(self);
+        var sheetPart: string = "";
+        var token: string = "";
+        // Quoted sheet name: 'My Sheet'!A1
+        if (self.Pos < self.Text.Len() && self.Text.Substr(self.Pos, 1) == "'") {
+            self.Pos += 1;
+            var sn: string = "";
+            while (self.Pos < self.Text.Len() && self.Text.Substr(self.Pos, 1) != "'") {
+                sn += self.Text.Substr(self.Pos, 1);
+                self.Pos += 1;
+            }
+            if (self.Pos < self.Text.Len()) { self.Pos += 1; }
+            if (self.Pos < self.Text.Len() && self.Text.Substr(self.Pos, 1) == "!") { self.Pos += 1; }
+            sheetPart = sn;
+            token = ReadIdentifier(self);
+        } else {
+            let first: string = ReadIdentifier(self);
+            if (first.Contains("!")) {
+                let p: int32 = first.IndexOf("!");
+                sheetPart = first.Substr(0, p);
+                token = first.Substr(p + 1, first.Len() - p - 1);
+            } else {
+                token = first;
+            }
+        }
+        SkipSpaces(self);
+        if (Peek(self) == "(") { return ParseCall(self, token); }
+        // range?
+        if (Peek(self) == ":") {
+            self.Pos += 1;
+            let endTok: string = ReadIdentifier(self);
+            var endRef: string = endTok;
+            let ep: int32 = endRef.IndexOf("!");
+            if (ep >= 0) { endRef = endRef.Substr(ep + 1, endRef.Len() - ep - 1); }
+            return new CalcVal { Kind: "range", Num: 0.0, Str: "", Bool: false, Err: "", RangeSheet: sheetPart, StartRef: NormalizeRef(token), EndRef: NormalizeRef(endRef) };
+        }
+        if (token.ToUpper() == "TRUE") { return CalcBool(true); }
+        if (token.ToUpper() == "FALSE") { return CalcBool(false); }
+        if (token == "") { return CalcErr("#VALUE!"); }
+        var sn: string = sheetPart;
+        if (sn == "") { sn = self.SheetName; }
+        // If it isn't a cell-like reference, treat as #NAME?
+        if (ParseRefCol(token) <= 0 || ParseRefRow(token) <= 0) { return CalcErr("#NAME?"); }
+        return CellValue(self.Wb, sn, NormalizeRef(token), self.Depth);
+    }
+
+    fn ParsePrimary() -> CalcVal {
+        SkipSpaces(self);
+        if (self.Pos >= self.Text.Len()) { return CalcErr("#VALUE!"); }
+        let ch: string = self.Text.Substr(self.Pos, 1);
+        if (ch == "(") {
+            self.Pos += 1;
+            let v: CalcVal = ParseCompare(self);
+            if (Peek(self) == ")") { self.Pos += 1; }
+            return v;
+        }
+        if (ch == "\"") { return ParseStringLiteral(self); }
+        if (ch == "-") { self.Pos += 1; let v: CalcVal = ParseUnary(self); return CalcNum(-ValNumber(v)); }
+        if (ch == "+") { self.Pos += 1; return ParseUnary(self); }
+        if (IsDigitChar(ch) || ch == ".") {
+            var lit: string = "";
+            while (self.Pos < self.Text.Len()) {
+                let d: string = self.Text.Substr(self.Pos, 1);
+                if (!IsDigitChar(d) && d != ".") { break; }
+                lit += d;
+                self.Pos += 1;
+            }
+            return CalcNum(lit.ToF64());
+        }
+        return ParseRefOrIdent(self);
+    }
+
+    fn ParseUnary() -> CalcVal {
+        let ch: string = Peek(self);
+        if (ch == "-") { self.Pos += 1; return CalcNum(-ValNumber(ParseUnary(self))); }
+        if (ch == "+") { self.Pos += 1; return ParseUnary(self); }
+        return ParsePrimary(self);
+    }
+
+    fn ParseMul() -> CalcVal {
+        var left: CalcVal = ParseUnary(self);
+        while (true) {
+            let ch: string = Peek(self);
+            if (ch != "*" && ch != "/") { break; }
+            self.Pos += 1;
+            let right: CalcVal = ParseUnary(self);
+            if (left.Kind == "err") { return left; }
+            if (right.Kind == "err") { return right; }
+            if (ch == "*") { left = CalcNum(ValNumber(left) * ValNumber(right)); }
+            else {
+                let d: float64 = ValNumber(right);
+                if (d == 0.0) { return CalcErr("#DIV/0!"); }
+                left = CalcNum(ValNumber(left) / d);
+            }
+        }
+        return left;
+    }
+
+    fn ParseAdd() -> CalcVal {
+        var left: CalcVal = ParseMul(self);
+        while (true) {
+            let ch: string = Peek(self);
+            if (ch != "+" && ch != "-") { break; }
+            self.Pos += 1;
+            let right: CalcVal = ParseMul(self);
+            if (left.Kind == "err") { return left; }
+            if (right.Kind == "err") { return right; }
+            if (ch == "+") { left = CalcNum(ValNumber(left) + ValNumber(right)); }
+            else { left = CalcNum(ValNumber(left) - ValNumber(right)); }
+        }
+        return left;
+    }
+
+    fn ParseConcat() -> CalcVal {
+        var left: CalcVal = ParseAdd(self);
+        while (Peek(self) == "&") {
+            self.Pos += 1;
+            let right: CalcVal = ParseAdd(self);
+            if (left.Kind == "err") { return left; }
+            if (right.Kind == "err") { return right; }
+            left = CalcStr(ValText(left) + ValText(right));
+        }
+        return left;
+    }
+
+    fn ParseCompare() -> CalcVal {
+        var left: CalcVal = ParseConcat(self);
+        while (true) {
+            let ch: string = Peek(self);
+            var op: string = "";
+            if (ch == "=" || ch == "<" || ch == ">") {
+                op = ch;
+                self.Pos += 1;
+                if (self.Pos < self.Text.Len()) {
+                    let nxt: string = self.Text.Substr(self.Pos, 1);
+                    if ((ch == "<" && (nxt == ">" || nxt == "=")) || (ch == ">" && nxt == "=")) {
+                        op += nxt;
+                        self.Pos += 1;
+                    }
+                }
+            } else { break; }
+            let right: CalcVal = ParseConcat(self);
+            if (left.Kind == "err") { return left; }
+            if (right.Kind == "err") { return right; }
+            let cmp: int32 = CompareValues(left, right);
+            if (op == "=") { left = CalcBool(cmp == 0); }
+            else if (op == "<>") { left = CalcBool(cmp != 0); }
+            else if (op == "<") { left = CalcBool(cmp < 0); }
+            else if (op == ">") { left = CalcBool(cmp > 0); }
+            else if (op == "<=") { left = CalcBool(cmp <= 0); }
+            else { left = CalcBool(cmp >= 0); }
+        }
+        return left;
+    }
 }
 
-fn SkipSpaces(c: Calc) {
-    while (c.Pos < c.Text.Len() && c.Text.Substr(c.Pos, 1) == " ") { c.Pos += 1; }
-}
+fn SkipSpaces(c: Calc) { c.SkipSpaces(); }
 
 fn Peek(c: Calc) -> string {
     SkipSpaces(c);
@@ -667,44 +1009,14 @@ fn CellValue(wb: Workbook, sheetName: string, ref: string, depth: int32) -> Calc
     return CalcNum(v.ToF64());
 }
 
-fn ParseStringLiteral(c: Calc) -> CalcVal {
-    c.Pos += 1;
-    var out: string = "";
-    while (c.Pos < c.Text.Len()) {
-        let ch: string = c.Text.Substr(c.Pos, 1);
-        if (ch == "\"") {
-            if (c.Pos + 1 < c.Text.Len() && c.Text.Substr(c.Pos + 1, 1) == "\"") {
-                out += "\"";
-                c.Pos += 2;
-            } else {
-                c.Pos += 1;
-                return CalcStr(out);
-            }
-        } else {
-            out += ch;
-            c.Pos += 1;
-        }
-    }
-    return CalcErr("#VALUE!");
-}
+fn ParseStringLiteral(c: Calc) -> CalcVal { return c.ParseStringLiteral(); }
 
-fn ReadIdentifier(c: Calc) -> string {
-    SkipSpaces(c);
-    var out: string = "";
-    while (c.Pos < c.Text.Len()) {
-        let ch: string = c.Text.Substr(c.Pos, 1);
-        let ok: bool = IsAlphaChar(ch) || IsDigitChar(ch) || ch == "_" || ch == "." || ch == "$" || ch == "!";
-        if (!ok) { break; }
-        out += ch;
-        c.Pos += 1;
-    }
-    return out;
-}
+fn ReadIdentifier(c: Calc) -> string { return c.ReadIdentifier(); }
 
 fn ExpandRange(c: Calc, v: CalcVal) -> List<CalcVal> {
     let out: List<CalcVal> = List.New();
     if (v.Kind != "range") {
-        out.Push(v);
+        out.Push(new CalcVal { Kind: v.Kind, Num: v.Num, Str: v.Str, Bool: v.Bool, Err: v.Err, RangeSheet: v.RangeSheet, StartRef: v.StartRef, EndRef: v.EndRef });
         return out;
     }
     var sn: string = v.RangeSheet;
@@ -728,265 +1040,19 @@ fn ExpandRange(c: Calc, v: CalcVal) -> List<CalcVal> {
     return out;
 }
 
-fn ParseCall(c: Calc, name: string) -> CalcVal {
-    c.Pos += 1; // '('
-    let args: List<CalcVal> = List.New();
-    SkipSpaces(c);
-    if (Peek(c) == ")") { c.Pos += 1; }
-    else {
-        while (true) {
-            let arg: CalcVal = ParseCompare(c);
-            args.Push(arg);
-            let ch: string = Peek(c);
-            if (ch == ",") { c.Pos += 1; }
-            else if (ch == ")") { c.Pos += 1; break; }
-            else if (ch == "") { return CalcErr("#VALUE!"); }
-            else { break; }
-        }
-    }
-    let fnName: string = name.ToUpper();
-    if (fnName == "SUM" || fnName == "AVERAGE" || fnName == "MIN" || fnName == "MAX" || fnName == "COUNT") {
-        var total: float64 = 0.0;
-        var count: int32 = 0;
-        var minV: float64 = 0.0;
-        var maxV: float64 = 0.0;
-        var first: bool = true;
-        var ai: int32 = 0;
-        while (ai < args.Len()) {
-            let vals: List<CalcVal> = ExpandRange(c, args.Get(ai));
-            var vi: int32 = 0;
-            while (vi < vals.Len()) {
-                let v: CalcVal = vals.Get(vi);
-                if (v.Kind == "num") {
-                    total += v.Num;
-                    count += 1;
-                    if (first) { minV = v.Num; maxV = v.Num; first = false; }
-                    else { if (v.Num < minV) { minV = v.Num; } if (v.Num > maxV) { maxV = v.Num; } }
-                } else if (v.Kind == "err") {
-                    return v;
-                } else if (v.Kind == "str" && v.Str != "") {
-                    // String literal numbers in direct args are coerced; range text is ignored.
-                    if (args.Get(ai).Kind != "range") {
-                        let n: float64 = v.Str.ToF64();
-                        total += n; count += 1;
-                        if (first) { minV = n; maxV = n; first = false; }
-                        else { if (n < minV) { minV = n; } if (n > maxV) { maxV = n; } }
-                    }
-                }
-                vi += 1;
-            }
-            ai += 1;
-        }
-        if (fnName == "SUM") { return CalcNum(total); }
-        if (fnName == "COUNT") { return CalcNum(count as float64); }
-        if (count == 0) { return CalcErr("#DIV/0!"); }
-        if (fnName == "AVERAGE") { return CalcNum(total / (count as float64)); }
-        if (fnName == "MIN") { return CalcNum(minV); }
-        return CalcNum(maxV);
-    }
-    if (fnName == "COUNTA") {
-        var count: int32 = 0;
-        var ai: int32 = 0;
-        while (ai < args.Len()) {
-            let vals: List<CalcVal> = ExpandRange(c, args.Get(ai));
-            var vi: int32 = 0;
-            while (vi < vals.Len()) {
-                let v: CalcVal = vals.Get(vi);
-                if (v.Kind != "blank") { count += 1; }
-                vi += 1;
-            }
-            ai += 1;
-        }
-        return CalcNum(count as float64);
-    }
-    if (fnName == "IF") {
-        if (args.Len() < 2) { return CalcErr("#VALUE!"); }
-        let cond: CalcVal = args.Get(0);
-        var truth: bool = false;
-        if (cond.Kind == "bool") { truth = cond.Bool; }
-        else if (cond.Kind == "num") { truth = cond.Num != 0.0; }
-        else if (cond.Kind == "str") { truth = cond.Str != ""; }
-        if (cond.Kind == "err") { return cond; }
-        if (truth) { return args.Get(1); }
-        if (args.Len() >= 3) { return args.Get(2); }
-        return CalcBool(false);
-    }
-    if (fnName == "ABS") { if (args.Len() < 1) { return CalcErr("#VALUE!"); } return CalcNum(Math.Abs(ValNumber(args.Get(0)))); }
-    if (fnName == "ROUND") {
-        if (args.Len() < 1) { return CalcErr("#VALUE!"); }
-        var digits: int32 = 0;
-        if (args.Len() >= 2) { digits = ValNumber(args.Get(1)) as int32; }
-        let f: float64 = Math.Pow(10.0, digits as float64);
-        return CalcNum(Math.Round(ValNumber(args.Get(0)) * f) / f);
-    }
-    if (fnName == "LEN") { if (args.Len() < 1) { return CalcErr("#VALUE!"); } return CalcNum(ValText(args.Get(0)).Len() as float64); }
-    if (fnName == "UPPER") { if (args.Len() < 1) { return CalcErr("#VALUE!"); } return CalcStr(ValText(args.Get(0)).ToUpper()); }
-    if (fnName == "LOWER") { if (args.Len() < 1) { return CalcErr("#VALUE!"); } return CalcStr(ValText(args.Get(0)).ToLower()); }
-    if (fnName == "CONCAT" || fnName == "CONCATENATE") {
-        var out: string = "";
-        var ai: int32 = 0;
-        while (ai < args.Len()) {
-            let vals: List<CalcVal> = ExpandRange(c, args.Get(ai));
-            var vi: int32 = 0;
-            while (vi < vals.Len()) { out += ValText(vals.Get(vi)); vi += 1; }
-            ai += 1;
-        }
-        return CalcStr(out);
-    }
-    if (fnName == "AND" || fnName == "OR") {
-        var acc: bool = fnName == "AND";
-        var ai: int32 = 0;
-        while (ai < args.Len()) {
-            let vals: List<CalcVal> = ExpandRange(c, args.Get(ai));
-            var vi: int32 = 0;
-            while (vi < vals.Len()) {
-                let v: CalcVal = vals.Get(vi);
-                var b: bool = false;
-                if (v.Kind == "bool") { b = v.Bool; }
-                else if (v.Kind == "num") { b = v.Num != 0.0; }
-                if (fnName == "AND") { acc = acc && b; } else { acc = acc || b; }
-                vi += 1;
-            }
-            ai += 1;
-        }
-        return CalcBool(acc);
-    }
-    if (fnName == "NOT") {
-        if (args.Len() < 1) { return CalcErr("#VALUE!"); }
-        let v: CalcVal = args.Get(0);
-        var b: bool = false;
-        if (v.Kind == "bool") { b = v.Bool; }
-        else if (v.Kind == "num") { b = v.Num != 0.0; }
-        return CalcBool(!b);
-    }
-    return CalcErr("#NAME?");
-}
+fn ParseCall(c: Calc, name: string) -> CalcVal { return c.ParseCall(name); }
 
-fn ParseRefOrIdent(c: Calc) -> CalcVal {
-    SkipSpaces(c);
-    var sheetPart: string = "";
-    var token: string = "";
-    // Quoted sheet name: 'My Sheet'!A1
-    if (c.Pos < c.Text.Len() && c.Text.Substr(c.Pos, 1) == "'") {
-        c.Pos += 1;
-        var sn: string = "";
-        while (c.Pos < c.Text.Len() && c.Text.Substr(c.Pos, 1) != "'") {
-            sn += c.Text.Substr(c.Pos, 1);
-            c.Pos += 1;
-        }
-        if (c.Pos < c.Text.Len()) { c.Pos += 1; }
-        if (c.Pos < c.Text.Len() && c.Text.Substr(c.Pos, 1) == "!") { c.Pos += 1; }
-        sheetPart = sn;
-        token = ReadIdentifier(c);
-    } else {
-        let first: string = ReadIdentifier(c);
-        if (first.Contains("!")) {
-            let p: int32 = first.IndexOf("!");
-            sheetPart = first.Substr(0, p);
-            token = first.Substr(p + 1, first.Len() - p - 1);
-        } else {
-            token = first;
-        }
-    }
-    SkipSpaces(c);
-    if (Peek(c) == "(") { return ParseCall(c, token); }
-    // range?
-    if (Peek(c) == ":") {
-        c.Pos += 1;
-        let endTok: string = ReadIdentifier(c);
-        var endRef: string = endTok;
-        let ep: int32 = endRef.IndexOf("!");
-        if (ep >= 0) { endRef = endRef.Substr(ep + 1, endRef.Len() - ep - 1); }
-        return new CalcVal { Kind: "range", Num: 0.0, Str: "", Bool: false, Err: "", RangeSheet: sheetPart, StartRef: NormalizeRef(token), EndRef: NormalizeRef(endRef) };
-    }
-    if (token.ToUpper() == "TRUE") { return CalcBool(true); }
-    if (token.ToUpper() == "FALSE") { return CalcBool(false); }
-    if (token == "") { return CalcErr("#VALUE!"); }
-    var sn: string = sheetPart;
-    if (sn == "") { sn = c.SheetName; }
-    // If it isn't a cell-like reference, treat as #NAME?
-    if (ParseRefCol(token) <= 0 || ParseRefRow(token) <= 0) { return CalcErr("#NAME?"); }
-    return CellValue(c.Wb, sn, NormalizeRef(token), c.Depth);
-}
+fn ParseRefOrIdent(c: Calc) -> CalcVal { return c.ParseRefOrIdent(); }
 
-fn ParsePrimary(c: Calc) -> CalcVal {
-    SkipSpaces(c);
-    if (c.Pos >= c.Text.Len()) { return CalcErr("#VALUE!"); }
-    let ch: string = c.Text.Substr(c.Pos, 1);
-    if (ch == "(") {
-        c.Pos += 1;
-        let v: CalcVal = ParseCompare(c);
-        if (Peek(c) == ")") { c.Pos += 1; }
-        return v;
-    }
-    if (ch == "\"") { return ParseStringLiteral(c); }
-    if (ch == "-") { c.Pos += 1; let v: CalcVal = ParseUnary(c); return CalcNum(-ValNumber(v)); }
-    if (ch == "+") { c.Pos += 1; return ParseUnary(c); }
-    if (IsDigitChar(ch) || ch == ".") {
-        var lit: string = "";
-        while (c.Pos < c.Text.Len()) {
-            let d: string = c.Text.Substr(c.Pos, 1);
-            if (!IsDigitChar(d) && d != ".") { break; }
-            lit += d;
-            c.Pos += 1;
-        }
-        return CalcNum(lit.ToF64());
-    }
-    return ParseRefOrIdent(c);
-}
+fn ParsePrimary(c: Calc) -> CalcVal { return c.ParsePrimary(); }
 
-fn ParseUnary(c: Calc) -> CalcVal {
-    let ch: string = Peek(c);
-    if (ch == "-") { c.Pos += 1; return CalcNum(-ValNumber(ParseUnary(c))); }
-    if (ch == "+") { c.Pos += 1; return ParseUnary(c); }
-    return ParsePrimary(c);
-}
+fn ParseUnary(c: Calc) -> CalcVal { return c.ParseUnary(); }
 
-fn ParseMul(c: Calc) -> CalcVal {
-    var left: CalcVal = ParseUnary(c);
-    while (true) {
-        let ch: string = Peek(c);
-        if (ch != "*" && ch != "/") { break; }
-        c.Pos += 1;
-        let right: CalcVal = ParseUnary(c);
-        if (left.Kind == "err") { return left; }
-        if (right.Kind == "err") { return right; }
-        if (ch == "*") { left = CalcNum(ValNumber(left) * ValNumber(right)); }
-        else {
-            let d: float64 = ValNumber(right);
-            if (d == 0.0) { return CalcErr("#DIV/0!"); }
-            left = CalcNum(ValNumber(left) / d);
-        }
-    }
-    return left;
-}
+fn ParseMul(c: Calc) -> CalcVal { return c.ParseMul(); }
 
-fn ParseAdd(c: Calc) -> CalcVal {
-    var left: CalcVal = ParseMul(c);
-    while (true) {
-        let ch: string = Peek(c);
-        if (ch != "+" && ch != "-") { break; }
-        c.Pos += 1;
-        let right: CalcVal = ParseMul(c);
-        if (left.Kind == "err") { return left; }
-        if (right.Kind == "err") { return right; }
-        if (ch == "+") { left = CalcNum(ValNumber(left) + ValNumber(right)); }
-        else { left = CalcNum(ValNumber(left) - ValNumber(right)); }
-    }
-    return left;
-}
+fn ParseAdd(c: Calc) -> CalcVal { return c.ParseAdd(); }
 
-fn ParseConcat(c: Calc) -> CalcVal {
-    var left: CalcVal = ParseAdd(c);
-    while (Peek(c) == "&") {
-        c.Pos += 1;
-        let right: CalcVal = ParseAdd(c);
-        if (left.Kind == "err") { return left; }
-        if (right.Kind == "err") { return right; }
-        left = CalcStr(ValText(left) + ValText(right));
-    }
-    return left;
-}
+fn ParseConcat(c: Calc) -> CalcVal { return c.ParseConcat(); }
 
 fn CompareValues(a: CalcVal, b: CalcVal) -> int32 {
     if (a.Kind == "num" || b.Kind == "num" || a.Kind == "bool" || b.Kind == "bool") {
@@ -1003,35 +1069,7 @@ fn CompareValues(a: CalcVal, b: CalcVal) -> int32 {
     return 0;
 }
 
-fn ParseCompare(c: Calc) -> CalcVal {
-    var left: CalcVal = ParseConcat(c);
-    while (true) {
-        let ch: string = Peek(c);
-        var op: string = "";
-        if (ch == "=" || ch == "<" || ch == ">") {
-            op = ch;
-            c.Pos += 1;
-            if (c.Pos < c.Text.Len()) {
-                let nxt: string = c.Text.Substr(c.Pos, 1);
-                if ((ch == "<" && (nxt == ">" || nxt == "=")) || (ch == ">" && nxt == "=")) {
-                    op += nxt;
-                    c.Pos += 1;
-                }
-            }
-        } else { break; }
-        let right: CalcVal = ParseConcat(c);
-        if (left.Kind == "err") { return left; }
-        if (right.Kind == "err") { return right; }
-        let cmp: int32 = CompareValues(left, right);
-        if (op == "=") { left = CalcBool(cmp == 0); }
-        else if (op == "<>") { left = CalcBool(cmp != 0); }
-        else if (op == "<") { left = CalcBool(cmp < 0); }
-        else if (op == ">") { left = CalcBool(cmp > 0); }
-        else if (op == "<=") { left = CalcBool(cmp <= 0); }
-        else { left = CalcBool(cmp >= 0); }
-    }
-    return left;
-}
+fn ParseCompare(c: Calc) -> CalcVal { return c.ParseCompare(); }
 
 pub fn EvaluateCell(wb: Workbook, sheetName: string, ref: string) -> string {
     if (!wb.Ok) { return "#REF!"; }

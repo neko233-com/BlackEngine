@@ -58,9 +58,160 @@ pub class UrpScratch {
     volume_scratch: post_volume.VolumeScratch;
     stack_scratch: camera_stack.StackScratch;
     scene_pixels: int64;
+
+    fn RenderUrp(asset: UrpAsset, sc: scene.Scene, cam: scene.Camera, out_path: string) -> UrpFrame {
+        let err = UrpValidate(asset);
+        if (err != "") {
+            return Fail(err, asset.width, asset.height);
+        }
+        let serr = UrpScratchReady(self, asset);
+        if (serr != "") {
+            return Fail(serr, asset.width, asset.height);
+        }
+        let w = asset.width;
+        let h = asset.height;
+        let urpFrameOwner = Rc.New(self.final_img);
+        var f = new UrpFrame { binding: urpFrameOwner,
+            ok: false, error: "", width: w, height: h,
+            path: "", passes: PassText(asset),
+            depth: asset.depth, shadow: asset.shadow,
+            tonemap: asset.tonemap, bloom: asset.bloom, vignette: asset.vignette,
+            ui: asset.ui, post_volume: asset.post_volume,
+            scene_pixels: 0, depth_diff_pixels: 0,
+            shadow_lit: 0, shadow_occluded: 0, shadow_max_diff: 0,
+            bloom_bright_px: 0, ui_quads: 0, ui_mismatch: 0,
+            stack_drawn: 0, stack_blit_pixels: 0,
+            post_nonblack: 0, final_nonblack: 0, final_hash: 0,
+            final_img: urpFrameOwner.Get(),
+        };
+        let full = UrpFullPath(asset);
+        if (full && !vk.Linked()) {
+            f.error = "urp_pipeline: Vulkan loader not available for full path";
+            return f;
+        }
+
+        if (full) {
+            f.path = "full";
+            let ef = engine_frame.EngineFrame(sc, cam, w, h, "");
+            if (!ef.ok) {
+                f.error = "urp_pipeline full path: " + ef.error;
+                return f;
+            }
+            f.scene_pixels = ef.gpu_pixels;
+            f.depth_diff_pixels = ef.depth_diff_pixels;
+            f.shadow_lit = ef.shadow_lit;
+            f.shadow_occluded = ef.shadow_occluded;
+            f.shadow_max_diff = ef.shadow_max_diff;
+            f.ui_quads = ef.ui_quads;
+            f.ui_mismatch = ef.ui_mismatch;
+            post_volume.VolumeCopy(self.composed_img, ef.final_img);
+            // engine_frame's GPU scene pass already applied Reinhard tonemap.
+            // Build an explicit copy so asset.volume is never mutated.
+            let vp = new post_volume.VolumeParams {
+                brightness: asset.volume.brightness,
+                contrast: asset.volume.contrast,
+                saturation: asset.volume.saturation,
+                vignette_strength: asset.volume.vignette_strength,
+                vignette_radius: asset.volume.vignette_radius,
+                bloom_threshold: asset.volume.bloom_threshold,
+                bloom_strength: asset.volume.bloom_strength,
+                tonemap: false,
+            };
+            let vs = post_volume.VolumeRender(self.composed_img, self.volume_scratch, self.post_img, vp);
+            if (!vs.ok) {
+                f.error = "urp_pipeline full path post volume: " + vs.error;
+                return f;
+            }
+            f.bloom_bright_px = vs.bright_px;
+            f.post_nonblack = vs.nonblack;
+            f.tonemap = true; // actually applied, by the GPU scene pass
+        } else {
+            f.path = "software";
+            self.scene_pixels = SoftScene(sc, cam, self.scene_img);
+            f.scene_pixels = self.scene_pixels;
+            post_volume.VolumeCopy(self.composed_img, self.scene_img);
+
+            if (asset.depth || asset.shadow || asset.ui) {
+                if (!vk.Linked()) {
+                    f.error = "urp_pipeline: Vulkan loader not available for depth/shadow/ui pass";
+                    return f;
+                }
+            }
+            if (asset.depth) {
+                let d = gpu_depth.DepthProbe(w, h);
+                if (!d.ok) {
+                    f.error = "urp_pipeline depth pass: " + d.error;
+                    return f;
+                }
+                f.depth_diff_pixels = d.diff_pixels;
+                Overlay(self.composed_img, d.img_a, 41);
+            }
+            if (asset.shadow) {
+                let sh = gpu_shadow.ShadowProbe(64);
+                if (!sh.ok) {
+                    f.error = "urp_pipeline shadow pass: " + sh.error;
+                    return f;
+                }
+                f.shadow_lit = sh.lit_pixels;
+                f.shadow_occluded = sh.shadow_pixels + sh.edge_pixels;
+                f.shadow_max_diff = sh.max_diff_byte;
+            }
+            if (asset.ui) {
+                let u = gpu_ui.UiProbe(w, h);
+                if (!u.ok) {
+                    f.error = "urp_pipeline ui pass: " + u.error;
+                    return f;
+                }
+                f.ui_quads = u.quads;
+                f.ui_mismatch = u.mismatch_pixels;
+                Overlay(self.composed_img, u.gpu_img, 192);
+            }
+            if (asset.post_volume) {
+                let vs = post_volume.VolumeRender(self.composed_img, self.volume_scratch, self.post_img, asset.volume);
+                if (!vs.ok) {
+                    f.error = "urp_pipeline post volume: " + vs.error;
+                    return f;
+                }
+                f.bloom_bright_px = vs.bright_px;
+                f.post_nonblack = vs.nonblack;
+                f.tonemap = asset.volume.tonemap;
+            } else {
+                post_volume.VolumeCopy(self.post_img, self.composed_img);
+                if (asset.tonemap) {
+                    post.Tonemap(self.post_img);
+                }
+                f.post_nonblack = CountPostNonblack(self.post_img);
+            }
+        }
+
+        // Camera stack resolve: every entry takes the post result as its source.
+        // The stack and its order list live in the asset/scratch, not in globals.
+        var i: int64 = 0;
+        while (i < asset.stack.entries.Len()) {
+            let e = asset.stack.entries.Get(i as int32);
+            e.SetSource(self.post_img);
+            i += 1;
+        }
+        image.Clear(self.final_img, 0, 0, 0);
+        let rs = camera_stack.StackResolve(self.stack_scratch, asset.stack, self.final_img);
+        if (!rs.ok) {
+            f.error = "urp_pipeline camera stack: " + rs.error;
+            return f;
+        }
+        f.stack_drawn = rs.drawn;
+        f.stack_blit_pixels = rs.blit_pixels;
+        f.final_nonblack = CountFinalNonblack(self.final_img);
+        f.final_hash = image.FrameHash(self.final_img);
+        if (out_path.Len() > 0) {
+            image_io.SavePng(self.final_img, out_path);
+        }
+        f.ok = true;
+        return f;
+    }
 }
 
 pub class UrpFrame {
+    binding: Rc<image.Image>;
     ok: bool;
     error: string;
     width: int64;
@@ -91,7 +242,8 @@ pub class UrpFrame {
 }
 
 fn Fail(msg: string, w: int64, h: int64) -> UrpFrame {
-    return new UrpFrame {
+    let urpFrameOwner1 = Rc.New(image.ImageNew(1, 1));
+    return new UrpFrame { binding: urpFrameOwner1,
         ok: false, error: msg, width: w, height: h,
         path: "", passes: "",
         depth: false, shadow: false, tonemap: false, bloom: false,
@@ -101,7 +253,7 @@ fn Fail(msg: string, w: int64, h: int64) -> UrpFrame {
         bloom_bright_px: 0, ui_quads: 0, ui_mismatch: 0,
         stack_drawn: 0, stack_blit_pixels: 0,
         post_nonblack: 0, final_nonblack: 0, final_hash: 0,
-        final_img: image.ImageNew(1, 1),
+        final_img: urpFrameOwner1.Get(),
     };
 }
 
@@ -399,154 +551,7 @@ fn PassText(asset: UrpAsset) -> string {
 
 // One URP frame. out_path == "" skips PNG; otherwise the final image is
 // saved there (caller creates the directory). Scratch is reused across calls.
-pub fn RenderUrp(asset: UrpAsset, sc: scene.Scene, cam: scene.Camera, scratch: UrpScratch, out_path: string) -> UrpFrame {
-    let err = UrpValidate(asset);
-    if (err != "") {
-        return Fail(err, asset.width, asset.height);
-    }
-    let serr = UrpScratchReady(scratch, asset);
-    if (serr != "") {
-        return Fail(serr, asset.width, asset.height);
-    }
-    let w = asset.width;
-    let h = asset.height;
-    var f = new UrpFrame {
-        ok: false, error: "", width: w, height: h,
-        path: "", passes: PassText(asset),
-        depth: asset.depth, shadow: asset.shadow,
-        tonemap: asset.tonemap, bloom: asset.bloom, vignette: asset.vignette,
-        ui: asset.ui, post_volume: asset.post_volume,
-        scene_pixels: 0, depth_diff_pixels: 0,
-        shadow_lit: 0, shadow_occluded: 0, shadow_max_diff: 0,
-        bloom_bright_px: 0, ui_quads: 0, ui_mismatch: 0,
-        stack_drawn: 0, stack_blit_pixels: 0,
-        post_nonblack: 0, final_nonblack: 0, final_hash: 0,
-        final_img: scratch.final_img,
-    };
-    let full = UrpFullPath(asset);
-    if (full && !vk.Linked()) {
-        f.error = "urp_pipeline: Vulkan loader not available for full path";
-        return f;
-    }
-
-    if (full) {
-        f.path = "full";
-        let ef = engine_frame.EngineFrame(sc, cam, w, h, "");
-        if (!ef.ok) {
-            f.error = "urp_pipeline full path: " + ef.error;
-            return f;
-        }
-        f.scene_pixels = ef.gpu_pixels;
-        f.depth_diff_pixels = ef.depth_diff_pixels;
-        f.shadow_lit = ef.shadow_lit;
-        f.shadow_occluded = ef.shadow_occluded;
-        f.shadow_max_diff = ef.shadow_max_diff;
-        f.ui_quads = ef.ui_quads;
-        f.ui_mismatch = ef.ui_mismatch;
-        post_volume.VolumeCopy(scratch.composed_img, ef.final_img);
-        // engine_frame's GPU scene pass already applied Reinhard tonemap.
-        // Build an explicit copy so asset.volume is never mutated.
-        let vp = new post_volume.VolumeParams {
-            brightness: asset.volume.brightness,
-            contrast: asset.volume.contrast,
-            saturation: asset.volume.saturation,
-            vignette_strength: asset.volume.vignette_strength,
-            vignette_radius: asset.volume.vignette_radius,
-            bloom_threshold: asset.volume.bloom_threshold,
-            bloom_strength: asset.volume.bloom_strength,
-            tonemap: false,
-        };
-        let vs = post_volume.VolumeRender(scratch.composed_img, scratch.volume_scratch, scratch.post_img, vp);
-        if (!vs.ok) {
-            f.error = "urp_pipeline full path post volume: " + vs.error;
-            return f;
-        }
-        f.bloom_bright_px = vs.bright_px;
-        f.post_nonblack = vs.nonblack;
-        f.tonemap = true; // actually applied, by the GPU scene pass
-    } else {
-        f.path = "software";
-        scratch.scene_pixels = SoftScene(sc, cam, scratch.scene_img);
-        f.scene_pixels = scratch.scene_pixels;
-        post_volume.VolumeCopy(scratch.composed_img, scratch.scene_img);
-
-        if (asset.depth || asset.shadow || asset.ui) {
-            if (!vk.Linked()) {
-                f.error = "urp_pipeline: Vulkan loader not available for depth/shadow/ui pass";
-                return f;
-            }
-        }
-        if (asset.depth) {
-            let d = gpu_depth.DepthProbe(w, h);
-            if (!d.ok) {
-                f.error = "urp_pipeline depth pass: " + d.error;
-                return f;
-            }
-            f.depth_diff_pixels = d.diff_pixels;
-            Overlay(scratch.composed_img, d.img_a, 41);
-        }
-        if (asset.shadow) {
-            let sh = gpu_shadow.ShadowProbe(64);
-            if (!sh.ok) {
-                f.error = "urp_pipeline shadow pass: " + sh.error;
-                return f;
-            }
-            f.shadow_lit = sh.lit_pixels;
-            f.shadow_occluded = sh.shadow_pixels + sh.edge_pixels;
-            f.shadow_max_diff = sh.max_diff_byte;
-        }
-        if (asset.ui) {
-            let u = gpu_ui.UiProbe(w, h);
-            if (!u.ok) {
-                f.error = "urp_pipeline ui pass: " + u.error;
-                return f;
-            }
-            f.ui_quads = u.quads;
-            f.ui_mismatch = u.mismatch_pixels;
-            Overlay(scratch.composed_img, u.gpu_img, 192);
-        }
-        if (asset.post_volume) {
-            let vs = post_volume.VolumeRender(scratch.composed_img, scratch.volume_scratch, scratch.post_img, asset.volume);
-            if (!vs.ok) {
-                f.error = "urp_pipeline post volume: " + vs.error;
-                return f;
-            }
-            f.bloom_bright_px = vs.bright_px;
-            f.post_nonblack = vs.nonblack;
-            f.tonemap = asset.volume.tonemap;
-        } else {
-            post_volume.VolumeCopy(scratch.post_img, scratch.composed_img);
-            if (asset.tonemap) {
-                post.Tonemap(scratch.post_img);
-            }
-            f.post_nonblack = CountPostNonblack(scratch.post_img);
-        }
-    }
-
-    // Camera stack resolve: every entry takes the post result as its source.
-    // The stack and its order list live in the asset/scratch, not in globals.
-    var i: int64 = 0;
-    while (i < asset.stack.entries.Len()) {
-        let e = asset.stack.entries.Get(i as int32);
-        e.source = scratch.post_img;
-        i += 1;
-    }
-    image.Clear(scratch.final_img, 0, 0, 0);
-    let rs = camera_stack.StackResolve(scratch.stack_scratch, asset.stack, scratch.final_img);
-    if (!rs.ok) {
-        f.error = "urp_pipeline camera stack: " + rs.error;
-        return f;
-    }
-    f.stack_drawn = rs.drawn;
-    f.stack_blit_pixels = rs.blit_pixels;
-    f.final_nonblack = CountFinalNonblack(scratch.final_img);
-    f.final_hash = image.FrameHash(scratch.final_img);
-    if (out_path.Len() > 0) {
-        image_io.SavePng(scratch.final_img, out_path);
-    }
-    f.ok = true;
-    return f;
-}
+pub fn RenderUrp(asset: UrpAsset, sc: scene.Scene, cam: scene.Camera, scratch: UrpScratch, out_path: string) -> UrpFrame { return scratch.RenderUrp(asset, sc, cam, out_path); }
 
 pub fn UrpDescribe(f: UrpFrame) -> string {
     return "urp " + f.path + " " + ToString(f.width) + "x" + ToString(f.height)

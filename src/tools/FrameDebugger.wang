@@ -23,7 +23,14 @@ pub class PixelRect {
 
 // One recorded draw. geometry + index_data carry the exact primitives used by
 // software replay; the counters and state strings are what the report shows.
+class DrawEventBinding {
+    target: image.Image;
+    geometry: List<raster.Vertex>;
+    index_data: List<int64>;
+}
+
 pub class DrawEvent {
+    binding: Rc<DrawEventBinding>;
     found: bool;
     pass: string;
     draw_id: int64;
@@ -45,7 +52,14 @@ pub class DrawEvent {
 
 // Input record for CaptureAdd. Defaults are filled by DrawDescNew; callers may
 // override any field before adding it to a capture.
+class DrawDescBinding {
+    target: image.Image;
+    geometry: List<raster.Vertex>;
+    index_data: List<int64>;
+}
+
 pub class DrawDesc {
+    binding: Rc<DrawDescBinding>;
     pass: string;
     draw_id: int64;
     verts: int64;
@@ -64,7 +78,12 @@ pub class DrawDesc {
     index_data: List<int64>;
 }
 
+class FrameCaptureStorage {
+    events: List<DrawEvent>;
+}
+
 pub class FrameCapture {
+    shared: Rc<FrameCaptureStorage>;
     error: string;
     frame: int64;
     width: int64;
@@ -72,6 +91,63 @@ pub class FrameCapture {
     events: List<DrawEvent>;
     added: int64;
     rejected: int64;
+
+    fn CaptureAdd(d: DrawDesc) -> string {
+        if (self.error != "") {
+            self.rejected += 1;
+            return self.error;
+        }
+        if (d.draw_id < 0) {
+            self.rejected += 1;
+            return "frame_debugger: draw id must be >= 0";
+        }
+        if (d.pass.Len() == 0 || d.target_name.Len() == 0) {
+            self.rejected += 1;
+            return "frame_debugger: pass and target name are required";
+        }
+        if (d.verts < 0 || d.indices < 0) {
+            self.rejected += 1;
+            return "frame_debugger: vertex/index counts must be >= 0";
+        }
+        if (d.geometry.Len() != d.verts || d.index_data.Len() != d.indices) {
+            self.rejected += 1;
+            return "frame_debugger: geometry/index payload length mismatch";
+        }
+        let vp = d.viewport;
+        let sc = d.scissor;
+        if (vp.w <= 0 || vp.h <= 0 || sc.w <= 0 || sc.h <= 0) {
+            self.rejected += 1;
+            return "frame_debugger: viewport/scissor must have positive size";
+        }
+        if (sc.x < vp.x || sc.y < vp.y || sc.x + sc.w > vp.x + vp.w || sc.y + sc.h > vp.y + vp.h) {
+            self.rejected += 1;
+            return "frame_debugger: scissor outside viewport";
+        }
+        if (d.target.w <= 0 || d.target.h <= 0) {
+            self.rejected += 1;
+            return "frame_debugger: target image must be non-empty";
+        }
+        var i: int64 = 0;
+        while (i < self.shared.Get().events.Len()) {
+            if (self.shared.Get().events.Get(i as int32).draw_id == d.draw_id) {
+                self.rejected += 1;
+                return "frame_debugger: duplicate draw id";
+            }
+            i += 1;
+        }
+        let drawEventOwner = Rc.New(new DrawEventBinding { target: d.target, geometry: d.geometry, index_data: d.index_data });
+        self.shared.Get().events.Push(new DrawEvent { binding: drawEventOwner,
+            found: true, pass: d.pass, draw_id: d.draw_id,
+            verts: d.verts, indices: d.indices,
+            pipeline_id: d.pipeline_id, shader_id: d.shader_id,
+            target: drawEventOwner.Get().target, target_name: d.target_name,
+            viewport: Rect(vp.x, vp.y, vp.w, vp.h), scissor: Rect(sc.x, sc.y, sc.w, sc.h),
+            blend: d.blend, depth: d.depth, cull: d.cull,
+            color: d.color, geometry: drawEventOwner.Get().geometry, index_data: drawEventOwner.Get().index_data
+        });
+        self.added += 1;
+        return "";
+    }
 }
 
 // Pure cursor state. index is an index into FrameCapture.Events (-1 = none).
@@ -101,6 +177,7 @@ pub class ReplayScratch {
 }
 
 pub class IsolateResult {
+    binding: Rc<image.Image>;
     ok: bool;
     error: string;
     draw_id: int64;
@@ -167,9 +244,10 @@ pub fn CaptureNew(frame: int64, width: int64, height: int64) -> FrameCapture {
     if (width <= 0 || height <= 0) {
         err = "frame_debugger: capture size must be > 0";
     }
-    return new FrameCapture {
+    let frameCaptureStorage = new FrameCaptureStorage { events: List.New() };
+    return new FrameCapture { shared: Rc.New(frameCaptureStorage),
         error: err, frame: frame, width: width, height: height,
-        events: List.New(), added: 0, rejected: 0
+        events: frameCaptureStorage.events, added: 0, rejected: 0
     };
 }
 
@@ -184,72 +262,19 @@ pub fn DrawDescNew(
     geometry: List<raster.Vertex>,
     index_data: List<int64>
 ) -> DrawDesc {
-    return new DrawDesc {
+    let drawDescOwner = Rc.New(new DrawDescBinding { target: target, geometry: geometry, index_data: index_data });
+    return new DrawDesc { binding: drawDescOwner,
         pass: pass, draw_id: draw_id,
         verts: geometry.Len(), indices: index_data.Len(),
         pipeline_id: "pipe-default", shader_id: "shader-default",
-        target: target, target_name: target_name,
+        target: drawDescOwner.Get().target, target_name: target_name,
         viewport: FullRect(target), scissor: FullRect(target),
         blend: "off", depth: "less-write", cull: "back",
-        color: color, geometry: geometry, index_data: index_data
+        color: color, geometry: drawDescOwner.Get().geometry, index_data: drawDescOwner.Get().index_data
     };
 }
 
-pub fn CaptureAdd(cap: FrameCapture, d: DrawDesc) -> string {
-    if (cap.error != "") {
-        cap.rejected += 1;
-        return cap.error;
-    }
-    if (d.draw_id < 0) {
-        cap.rejected += 1;
-        return "frame_debugger: draw id must be >= 0";
-    }
-    if (d.pass.Len() == 0 || d.target_name.Len() == 0) {
-        cap.rejected += 1;
-        return "frame_debugger: pass and target name are required";
-    }
-    if (d.verts < 0 || d.indices < 0) {
-        cap.rejected += 1;
-        return "frame_debugger: vertex/index counts must be >= 0";
-    }
-    if (d.geometry.Len() != d.verts || d.index_data.Len() != d.indices) {
-        cap.rejected += 1;
-        return "frame_debugger: geometry/index payload length mismatch";
-    }
-    let vp = d.viewport;
-    let sc = d.scissor;
-    if (vp.w <= 0 || vp.h <= 0 || sc.w <= 0 || sc.h <= 0) {
-        cap.rejected += 1;
-        return "frame_debugger: viewport/scissor must have positive size";
-    }
-    if (sc.x < vp.x || sc.y < vp.y || sc.x + sc.w > vp.x + vp.w || sc.y + sc.h > vp.y + vp.h) {
-        cap.rejected += 1;
-        return "frame_debugger: scissor outside viewport";
-    }
-    if (d.target.w <= 0 || d.target.h <= 0) {
-        cap.rejected += 1;
-        return "frame_debugger: target image must be non-empty";
-    }
-    var i: int64 = 0;
-    while (i < cap.events.Len()) {
-        if (cap.events.Get(i as int32).draw_id == d.draw_id) {
-            cap.rejected += 1;
-            return "frame_debugger: duplicate draw id";
-        }
-        i += 1;
-    }
-    cap.events.Push(new DrawEvent {
-        found: true, pass: d.pass, draw_id: d.draw_id,
-        verts: d.verts, indices: d.indices,
-        pipeline_id: d.pipeline_id, shader_id: d.shader_id,
-        target: d.target, target_name: d.target_name,
-        viewport: vp, scissor: sc,
-        blend: d.blend, depth: d.depth, cull: d.cull,
-        color: d.color, geometry: d.geometry, index_data: d.index_data
-    });
-    cap.added += 1;
-    return "";
-}
+pub fn CaptureAdd(cap: FrameCapture, d: DrawDesc) -> string { return cap.CaptureAdd(d); }
 
 pub fn CaptureCount(cap: FrameCapture) -> int64 {
     return cap.events.Len();
@@ -257,20 +282,21 @@ pub fn CaptureCount(cap: FrameCapture) -> int64 {
 
 fn InvalidEvent() -> DrawEvent {
     let empty = image.ImageNew(1, 1);
-    return new DrawEvent {
+    let drawEventOwner1 = Rc.New(new DrawEventBinding { target: empty, geometry: List.New(), index_data: List.New() });
+    return new DrawEvent { binding: drawEventOwner1,
         found: false, pass: "", draw_id: -1, verts: 0, indices: 0,
-        pipeline_id: "", shader_id: "", target: empty, target_name: "",
+        pipeline_id: "", shader_id: "", target: drawEventOwner1.Get().target, target_name: "",
         viewport: Rect(0, 0, 1, 1), scissor: Rect(0, 0, 1, 1),
         blend: "", depth: "", cull: "", color: 0,
-        geometry: List.New(), index_data: List.New()
+        geometry: drawEventOwner1.Get().geometry, index_data: drawEventOwner1.Get().index_data
     };
 }
 
 pub fn CaptureDrawAt(cap: FrameCapture, index: int64) -> DrawEvent {
-    if (index < 0 || index >= cap.events.Len()) {
+    if (index < 0 || index >= cap.shared.Get().events.Len()) {
         return InvalidEvent();
     }
-    return cap.events.Get(index as int32);
+    return cap.shared.Get().events.Get(index as int32);
 }
 
 pub fn CaptureFind(cap: FrameCapture, draw_id: int64) -> int64 {
@@ -476,10 +502,10 @@ pub fn ToggleDraw(cap: FrameCapture, d: FrameDebugger, draw_id: int64) -> FrameD
 }
 
 pub fn DebuggerDraw(cap: FrameCapture, d: FrameDebugger) -> DrawEvent {
-    if (!d.ok || d.index < 0 || d.index >= cap.events.Len()) {
+    if (!d.ok || d.index < 0 || d.index >= cap.shared.Get().events.Len()) {
         return InvalidEvent();
     }
-    return cap.events.Get(d.index as int32);
+    return cap.shared.Get().events.Get(d.index as int32);
 }
 
 pub fn DebuggerDescribe(cap: FrameCapture, d: FrameDebugger) -> string {
@@ -512,12 +538,21 @@ pub fn ScratchNew(width: int64, height: int64) -> ReplayScratch {
     return new ReplayScratch { img: image.ImageNew(w, h), stats: raster.RasterStatsNew() };
 }
 
+class RasterStatsWriter {
+    stats: raster.RasterStats;
+
+    fn ResetStats() {
+        self.stats.triangles = 0;
+        self.stats.drawn = 0;
+        self.stats.culled = 0;
+        self.stats.clipped = 0;
+        self.stats.pixels = 0;
+    }
+}
+
 fn ResetStats(stats: raster.RasterStats) {
-    stats.triangles = 0;
-    stats.drawn = 0;
-    stats.culled = 0;
-    stats.clipped = 0;
-    stats.pixels = 0;
+    let writer = new RasterStatsWriter { stats: stats };
+    writer.ResetStats();
 }
 
 fn MaskScissor(img: image.Image, r: PixelRect) {
@@ -592,7 +627,8 @@ fn CountNonblack(img: image.Image) -> int64 {
 }
 
 fn FinishResult(cap: FrameCapture, ev: DrawEvent, scratch: ReplayScratch, ok: bool, error: string) -> IsolateResult {
-    return new IsolateResult {
+    let isolateResultOwner = Rc.New(scratch.img);
+    return new IsolateResult { binding: isolateResultOwner,
         ok: ok, error: error,
         draw_id: ev.draw_id, pass: ev.pass,
         w: scratch.img.w, h: scratch.img.h,
@@ -600,7 +636,7 @@ fn FinishResult(cap: FrameCapture, ev: DrawEvent, scratch: ReplayScratch, ok: bo
         hash: image.FrameHash(scratch.img),
         triangles: scratch.stats.triangles, culled: scratch.stats.culled,
         clipped: scratch.stats.clipped, pixels: scratch.stats.pixels,
-        img: scratch.img
+        img: isolateResultOwner.Get()
     };
 }
 

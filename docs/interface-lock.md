@@ -8,6 +8,14 @@ Frozen contract for parallel lanes. **Do not change a signature here without edi
 - `Shortcuts.ContextNew` 在提交时复制场景和变体列表。后续编辑列表不会更改已提交的构建顺序。
 - `pwsh -NoProfile -File ./tools/check-ownership.ps1` 单独严格检查窗口、绘制、预览、Desktop 和对应测试入口。可用 `-File` 指定其他 Wang 文件。
 
+### 引擎所有权与独立测试
+
+- 在仓库根目录运行 `pwsh -NoProfile -File ./tools/check-ownership.ps1 -Engine`。它按文件检查整个 `src/`，包括当前程序没有调用的导出函数。无参数时仍然只检查 Windows 和 Tween 的重点入口。
+- 保留已有的模块级函数签名。可变容器由所属对象的方法写入。使用 `PlayerOpenSized`、`WorldNew`、`NewPlayer`、`StackNew` 等工厂初始化内部存储。直接写对象字面量的调用方需改用对应工厂。不要直接替换工厂持有的共享容器。对象内部布局有变动，使用旧编译产物的项目需要重建。
+- 帧同步在提交时复制输入和快照值。场景热更新把路径、预制体和版本作为一条记录替换。皮肤优先级调整使用原地交换，保留用户覆盖层。已有场景和存档的磁盘格式不变。
+- `be test OfficialLibraries SharedLibraries` 在独立目录中使用 `tests/wang.toml` 和仓库内的库源码。发布包自身的 `wang.toml` 与 `wang.lock` 仍决定其独立构建时的依赖。`be test SceneFormat` 会为本次测试生成配对的 BE2 和 BEM3 数据。
+- 图形示例统一使用与编辑器相同的 wang-gui 固定版本。首次使用可运行 `pwsh -NoProfile -File ./tools/prepare-gui.ps1`。VFX 及 Shader2D 分别通过 `tools/test-vfx-render.ps1 -Gpu` 和 `tools/test-shader2d.ps1 -RequireGpu` 读取渲染结果。
+
 ### Live2D 可选库
 
 - `be package status|enable|disable PROJECT live2d` 返回 `be.package-state/1`。仅 enable 接受可选的 `--model assets/NAME.model3.json`。默认关闭。受管依赖固定为 `vendor/BlackEngine-Live2D`。项目只显式启用一次，后续按实际导入裁剪 Wang 模块。

@@ -19,6 +19,8 @@ import "../camera/VirtualCamera.wang" as vcam;
 @Version("1")
 
 pub class StackEntry {
+    sourceOwner: Rc<image.Image>;
+    targetOwner: Rc<image.Image>;
     id: int64;
     name: string;
     priority: int64;
@@ -33,15 +35,145 @@ pub class StackEntry {
     scale: bool;            // true: fit source into Viewport (int nearest); false: 1:1 crop
     shot: vcam.Shot;        // optional VirtualCamera wiring
     has_shot: bool;
+
+    fn SetSource(source: image.Image) {
+        self.sourceOwner = Rc.New(source);
+        self.source = self.sourceOwner.Get();
+    }
+
+    fn EntrySetTarget(target: image.Image) {
+        self.targetOwner = Rc.New(target);
+        self.target = self.targetOwner.Get();
+        self.has_target = true;
+    }
+
+    fn EntryClearTarget() {
+        self.has_target = false;
+    }
+
+    fn StackAdd(s: CameraStack) -> string {
+        if (s.entries.Len() >= 4) {
+            return "camera_stack: camera stack supports 1..4 entries, got " + ToString(s.entries.Len() + 1);
+        }
+        self.order = s.entries.Len();
+        s.Register(self);
+        return "";
+    }
 }
 
+class CameraRegistration { owner: Rc<StackEntry>; }
+
 pub class CameraStack {
+    registrations: List<CameraRegistration>;
+
+    fn Register(entry: StackEntry) {
+        let owner = Rc.New(entry);
+        self.registrations.Push(new CameraRegistration { owner: owner });
+        self.entries.Push(owner.Get());
+    }
+
     name: string;
     entries: List<StackEntry>;
 }
 
 pub class StackScratch {
     order: List<int64>;     // reused across frames, max 4 entries
+
+    fn StackResolve(s: CameraStack, main: image.Image) -> ResolveStats {
+        var st = new ResolveStats {
+            ok: false,
+            error: "",
+            total: s.entries.Len(),
+            enabled: 0,
+            drawn: 0,
+            skipped: 0,
+            screen: 0,
+            offscreen: 0,
+            clear_pixels: 0,
+            blit_pixels: 0,
+            frame_hash: 0,
+            order_text: "",
+        };
+        let err = StackValidate(s);
+        if (err != "") {
+            st.error = err;
+            return st;
+        }
+        if (main.w <= 0 || main.h <= 0) {
+            st.error = "camera_stack: main image is empty";
+            return st;
+        }
+
+        let sc = self.order;
+        while (sc.Len() > 0) {
+            sc.Remove(sc.Len() - 1);
+        }
+        var i: int64 = 0;
+        while (i < s.entries.Len()) {
+            let e = s.entries.Get(i as int32);
+            if (e.enabled) {
+                sc.Push(i);
+                st.enabled += 1;
+            }
+            i += 1;
+        }
+
+        // Stable insertion sort: priority ascending, registration order breaks ties.
+        i = 1;
+        while (i < sc.Len()) {
+            let idx = sc.Get(i as int32);
+            let cur = s.entries.Get(idx as int32);
+            var j = i - 1;
+            var moved = true;
+            while (j >= 0 && moved) {
+                let other = s.entries.Get(sc.Get(j as int32) as int32);
+                if (other.priority > cur.priority || (other.priority == cur.priority && other.order > cur.order)) {
+                    sc.Set((j + 1) as int32, sc.Get(j as int32));
+                    j -= 1;
+                } else {
+                    moved = false;
+                }
+            }
+            sc.Set((j + 1) as int32, idx);
+            i += 1;
+        }
+
+        i = 0;
+        while (i < sc.Len()) {
+            let e = s.entries.Get(sc.Get(i as int32) as int32);
+            var dst = main;
+            if (e.has_target) {
+                dst = e.target;
+                st.offscreen += 1;
+            } else {
+                st.screen += 1;
+            }
+            let r = ViewportPixels(e.viewport, dst.w, dst.h);
+            if (r.w <= 0 || r.h <= 0) {
+                st.skipped += 1;
+                i += 1;
+                continue;
+            }
+            if (e.clear == "solid") {
+                st.clear_pixels += ClearRegion(dst, r, e.clear_color);
+            }
+            st.blit_pixels += Blit(dst, e.source, r, e.scale);
+            st.drawn += 1;
+            i += 1;
+        }
+
+        var text = "";
+        i = 0;
+        while (i < sc.Len()) {
+            if (i > 0) { text = text + ","; }
+            text = text + ToString(sc.Get(i as int32));
+            i += 1;
+        }
+        st.order_text = text;
+        st.frame_hash = image.FrameHash(main);
+        st.ok = true;
+        return st;
+    }
 }
 
 pub class PixelRect {
@@ -71,7 +203,7 @@ pub class ResolveStats {
 // ---------------------------------------------------------------------------
 
 pub fn StackNew(name: string) -> CameraStack {
-    return new CameraStack { name: name, entries: List.New() };
+    return new CameraStack { registrations: List.New(), name: name, entries: List.New() };
 }
 
 pub fn StackScratchNew() -> StackScratch {
@@ -87,32 +219,28 @@ pub fn ViewportQuad(x: float64, y: float64, w: float64, h: float64) -> bmath.Rec
 }
 
 pub fn EntryNew(id: int64, name: string, priority: int64, source: image.Image, vp: bmath.Rect, clear: string, clear_color: int64) -> StackEntry {
-    return new StackEntry {
+    let owner = Rc.New(source);
+    return new StackEntry { sourceOwner: owner, targetOwner: owner.Clone(),
         id: id,
         name: name,
         priority: priority,
         enabled: true,
-        viewport: vp,
+        viewport: ViewportQuad(vp.x, vp.y, vp.w, vp.h),
         clear: clear,
         clear_color: clear_color,
         order: -1,
-        source: source,
+        source: owner.Get(),
         has_target: false,
-        target: source,
+        target: owner.Get(),
         scale: true,
         shot: vcam.VcamShot(vcam.VcamNew(-1, "none")),
         has_shot: false,
     };
 }
 
-pub fn EntrySetTarget(e: StackEntry, target: image.Image) {
-    e.target = target;
-    e.has_target = true;
-}
+pub fn EntrySetTarget(e: StackEntry, target: image.Image) { e.EntrySetTarget(target); }
 
-pub fn EntryClearTarget(e: StackEntry) {
-    e.has_target = false;
-}
+pub fn EntryClearTarget(e: StackEntry) { e.EntryClearTarget(); }
 
 // Minimal bridge: take identity/enabled/priority/shot from an existing
 // VirtualCamera. The camera module is read-only and untouched.
@@ -131,14 +259,7 @@ pub fn EntryCamera(e: StackEntry) -> scene.Camera {
     return scene.CameraDefault();
 }
 
-pub fn StackAdd(s: CameraStack, e: StackEntry) -> string {
-    if (s.entries.Len() >= 4) {
-        return "camera_stack: camera stack supports 1..4 entries, got " + ToString(s.entries.Len() + 1);
-    }
-    e.order = s.entries.Len();
-    s.entries.Push(e);
-    return "";
-}
+pub fn StackAdd(s: CameraStack, e: StackEntry) -> string { return e.StackAdd(s); }
 
 // ---------------------------------------------------------------------------
 // validation / integer viewport conversion
@@ -241,101 +362,7 @@ fn Blit(dst: image.Image, src: image.Image, r: PixelRect, scale: bool) -> int64 
 // Resolve stack into `main`. Offscreen-target entries write to their own
 // target; entries without a target write to `main`. Scratch order list is
 // reused; no per-frame image allocation happens here.
-pub fn StackResolve(scratch: StackScratch, s: CameraStack, main: image.Image) -> ResolveStats {
-    var st = new ResolveStats {
-        ok: false,
-        error: "",
-        total: s.entries.Len(),
-        enabled: 0,
-        drawn: 0,
-        skipped: 0,
-        screen: 0,
-        offscreen: 0,
-        clear_pixels: 0,
-        blit_pixels: 0,
-        frame_hash: 0,
-        order_text: "",
-    };
-    let err = StackValidate(s);
-    if (err != "") {
-        st.error = err;
-        return st;
-    }
-    if (main.w <= 0 || main.h <= 0) {
-        st.error = "camera_stack: main image is empty";
-        return st;
-    }
-
-    let sc = scratch.order;
-    while (sc.Len() > 0) {
-        sc.Remove(sc.Len() - 1);
-    }
-    var i: int64 = 0;
-    while (i < s.entries.Len()) {
-        let e = s.entries.Get(i as int32);
-        if (e.enabled) {
-            sc.Push(i);
-            st.enabled += 1;
-        }
-        i += 1;
-    }
-
-    // Stable insertion sort: priority ascending, registration order breaks ties.
-    i = 1;
-    while (i < sc.Len()) {
-        let idx = sc.Get(i as int32);
-        let cur = s.entries.Get(idx as int32);
-        var j = i - 1;
-        var moved = true;
-        while (j >= 0 && moved) {
-            let other = s.entries.Get(sc.Get(j as int32) as int32);
-            if (other.priority > cur.priority || (other.priority == cur.priority && other.order > cur.order)) {
-                sc.Set((j + 1) as int32, sc.Get(j as int32));
-                j -= 1;
-            } else {
-                moved = false;
-            }
-        }
-        sc.Set((j + 1) as int32, idx);
-        i += 1;
-    }
-
-    i = 0;
-    while (i < sc.Len()) {
-        let e = s.entries.Get(sc.Get(i as int32) as int32);
-        var dst = main;
-        if (e.has_target) {
-            dst = e.target;
-            st.offscreen += 1;
-        } else {
-            st.screen += 1;
-        }
-        let r = ViewportPixels(e.viewport, dst.w, dst.h);
-        if (r.w <= 0 || r.h <= 0) {
-            st.skipped += 1;
-            i += 1;
-            continue;
-        }
-        if (e.clear == "solid") {
-            st.clear_pixels += ClearRegion(dst, r, e.clear_color);
-        }
-        st.blit_pixels += Blit(dst, e.source, r, e.scale);
-        st.drawn += 1;
-        i += 1;
-    }
-
-    var text = "";
-    i = 0;
-    while (i < sc.Len()) {
-        if (i > 0) { text = text + ","; }
-        text = text + ToString(sc.Get(i as int32));
-        i += 1;
-    }
-    st.order_text = text;
-    st.frame_hash = image.FrameHash(main);
-    st.ok = true;
-    return st;
-}
+pub fn StackResolve(scratch: StackScratch, s: CameraStack, main: image.Image) -> ResolveStats { return scratch.StackResolve(s, main); }
 
 pub fn StackDescribe(st: ResolveStats) -> string {
     return "order=" + st.order_text

@@ -60,14 +60,187 @@ pub class FrameAnimState {
     events: List<int64>;  // preallocated event scratch
     event_count: int64;
     events_dropped: int64;
+
+    fn EmitEnter(sheet: SpriteSheet) {
+        if (sheet.frame_count <= 0 || self.frame < 0 || self.frame >= sheet.frame_count) {
+            return;
+        }
+        let ev = sheet.events.Get(self.frame as int32);
+        if (ev <= 0) {
+            return;
+        }
+        if (self.event_count >= self.events.Len()) {
+            self.events_dropped += 1;
+            return;
+        }
+        self.events.Set(self.event_count as int32, ev);
+        self.event_count += 1;
+    }
+
+    fn Advance(sheet: SpriteSheet) {
+        let n = sheet.frame_count;
+        let mode = sheet.mode;
+        if (mode == ModeLoop) {
+            if (self.dir > 0) {
+                self.frame += 1;
+                if (self.frame >= n) {
+                    self.frame = 0;
+                    self.loops += 1;
+                }
+            } else {
+                self.frame -= 1;
+                if (self.frame < 0) {
+                    self.frame = n - 1;
+                    self.loops += 1;
+                }
+            }
+        } else if (mode == ModePingpong) {
+            if (self.dir > 0) {
+                if (self.frame + 1 >= n) {
+                    self.dir = -1;
+                    self.loops += 1;
+                } else {
+                    self.frame += 1;
+                }
+            } else {
+                if (self.frame - 1 < 0) {
+                    self.dir = 1;
+                    self.loops += 1;
+                } else {
+                    self.frame -= 1;
+                }
+            }
+        } else {
+            if (self.dir > 0) {
+                if (self.frame + 1 >= n) {
+                    self.finished = true;
+                    self.loops += 1;
+                } else {
+                    self.frame += 1;
+                }
+            } else {
+                if (self.frame - 1 < 0) {
+                    self.finished = true;
+                    self.loops += 1;
+                } else {
+                    self.frame -= 1;
+                }
+            }
+        }
+        if (!self.finished) {
+            EmitEnter(self, sheet);
+        }
+    }
+
+    fn FrameUpdate(sheet: SpriteSheet, dt_ms: int64) -> int64 {
+        self.event_count = 0;
+        self.events_dropped = 0;
+        if (dt_ms <= 0) {
+            return 0;
+        }
+        if (!self.ok || !sheet.ok) {
+            self.error = "frame animation: invalid sheet or state";
+            return 0;
+        }
+        self.error = "";
+        if (self.frame < 0) {
+            self.frame = 0;
+        }
+        if (self.frame >= sheet.frame_count) {
+            self.frame = sheet.frame_count - 1;
+        }
+        if (self.finished) {
+            return 0;
+        }
+        if (!self.started) {
+            self.started = true;
+            EmitEnter(self, sheet);
+        }
+        var remaining = dt_ms;
+        var guard: int64 = 0;
+        while (remaining > 0 && !self.finished && guard < 1000000) {
+            guard += 1;
+            let dur = sheet.durations.Get(self.frame as int32);
+            let need = dur - self.elapsed; // elapsed is always < dur
+            if (remaining < need) {
+                self.elapsed += remaining;
+                remaining = 0;
+            } else {
+                remaining -= need;
+                self.elapsed = 0;
+                Advance(self, sheet);
+            }
+        }
+        if (guard >= 1000000 && !self.finished) {
+            self.error = "frame animation: step guard exceeded";
+        }
+        return self.event_count;
+    }
+
+    fn FrameRestart(sheet: SpriteSheet) -> bool {
+        if (!self.ok || !sheet.ok) {
+            return false;
+        }
+        self.frame = 0;
+        if (self.dir < 0) {
+            self.frame = sheet.frame_count - 1;
+        }
+        self.elapsed = 0;
+        self.loops = 0;
+        self.finished = false;
+        self.started = false;
+        self.event_count = 0;
+        self.events_dropped = 0;
+        self.error = "";
+        return true;
+    }
+
+    fn FrameSetDir(dir: int64) -> bool {
+        if (!self.ok) {
+            return false;
+        }
+        if (dir < 0) {
+            self.dir = -1;
+        } else {
+            self.dir = 1;
+        }
+        return true;
+    }
+}
+
+class FramePoolStorage {
+    states: List<FrameAnimState>;
+    events: List<int64>;
 }
 
 pub class FramePool {
+    shared: Rc<FramePoolStorage>;
     slots: objpool.ObjectPool;
     states: List<FrameAnimState>; // one preallocated state per slot
     events: List<int64>;          // shared scratch for one FramePoolUpdate
     event_count: int64;
     events_dropped: int64;
+
+    fn FramePoolUpdate(id: int64, sheet: SpriteSheet, dt_ms: int64) -> int64 {
+        self.event_count = 0;
+        self.events_dropped = 0;
+        if (!objpool.ObjectIsActive(self.slots, id)) {
+            return 0;
+        }
+        let st = self.states.Get(id as int32);
+        let n = FrameUpdate(st, sheet, dt_ms);
+        var i: int64 = 0;
+        while (i < n) {
+            if (self.event_count >= self.events.Len()) {
+                self.events_dropped += 1;
+            } else {
+                self.events.Set(self.event_count as int32, FrameEventAt(st, i));
+                self.event_count += 1;
+            }
+            i += 1;
+        }
+        return self.event_count;
+    }
 }
 
 fn SheetFail(msg: string) -> SpriteSheet {
@@ -202,154 +375,18 @@ pub fn FrameStateNew(sheet: SpriteSheet) -> FrameAnimState {
     };
 }
 
-fn EmitEnter(st: FrameAnimState, sheet: SpriteSheet) {
-    if (sheet.frame_count <= 0 || st.frame < 0 || st.frame >= sheet.frame_count) {
-        return;
-    }
-    let ev = sheet.events.Get(st.frame as int32);
-    if (ev <= 0) {
-        return;
-    }
-    if (st.event_count >= st.events.Len()) {
-        st.events_dropped += 1;
-        return;
-    }
-    st.events.Set(st.event_count as int32, ev);
-    st.event_count += 1;
-}
+fn EmitEnter(st: FrameAnimState, sheet: SpriteSheet) { st.EmitEnter(sheet); }
 
-fn Advance(st: FrameAnimState, sheet: SpriteSheet) {
-    let n = sheet.frame_count;
-    let mode = sheet.mode;
-    if (mode == ModeLoop) {
-        if (st.dir > 0) {
-            st.frame += 1;
-            if (st.frame >= n) {
-                st.frame = 0;
-                st.loops += 1;
-            }
-        } else {
-            st.frame -= 1;
-            if (st.frame < 0) {
-                st.frame = n - 1;
-                st.loops += 1;
-            }
-        }
-    } else if (mode == ModePingpong) {
-        if (st.dir > 0) {
-            if (st.frame + 1 >= n) {
-                st.dir = -1;
-                st.loops += 1;
-            } else {
-                st.frame += 1;
-            }
-        } else {
-            if (st.frame - 1 < 0) {
-                st.dir = 1;
-                st.loops += 1;
-            } else {
-                st.frame -= 1;
-            }
-        }
-    } else {
-        if (st.dir > 0) {
-            if (st.frame + 1 >= n) {
-                st.finished = true;
-                st.loops += 1;
-            } else {
-                st.frame += 1;
-            }
-        } else {
-            if (st.frame - 1 < 0) {
-                st.finished = true;
-                st.loops += 1;
-            } else {
-                st.frame -= 1;
-            }
-        }
-    }
-    if (!st.finished) {
-        EmitEnter(st, sheet);
-    }
-}
+fn Advance(st: FrameAnimState, sheet: SpriteSheet) { st.Advance(sheet); }
 
 // Advance by dt_ms (>= 0). Returns the number of frame events emitted this
 // step; read them with FrameEventAt / FrameEventList. dt_ms <= 0 is a no-op.
-pub fn FrameUpdate(st: FrameAnimState, sheet: SpriteSheet, dt_ms: int64) -> int64 {
-    st.event_count = 0;
-    st.events_dropped = 0;
-    if (dt_ms <= 0) {
-        return 0;
-    }
-    if (!st.ok || !sheet.ok) {
-        st.error = "frame animation: invalid sheet or state";
-        return 0;
-    }
-    st.error = "";
-    if (st.frame < 0) {
-        st.frame = 0;
-    }
-    if (st.frame >= sheet.frame_count) {
-        st.frame = sheet.frame_count - 1;
-    }
-    if (st.finished) {
-        return 0;
-    }
-    if (!st.started) {
-        st.started = true;
-        EmitEnter(st, sheet);
-    }
-    var remaining = dt_ms;
-    var guard: int64 = 0;
-    while (remaining > 0 && !st.finished && guard < 1000000) {
-        guard += 1;
-        let dur = sheet.durations.Get(st.frame as int32);
-        let need = dur - st.elapsed; // elapsed is always < dur
-        if (remaining < need) {
-            st.elapsed += remaining;
-            remaining = 0;
-        } else {
-            remaining -= need;
-            st.elapsed = 0;
-            Advance(st, sheet);
-        }
-    }
-    if (guard >= 1000000 && !st.finished) {
-        st.error = "frame animation: step guard exceeded";
-    }
-    return st.event_count;
-}
+pub fn FrameUpdate(st: FrameAnimState, sheet: SpriteSheet, dt_ms: int64) -> int64 { return st.FrameUpdate(sheet, dt_ms); }
 
-pub fn FrameRestart(st: FrameAnimState, sheet: SpriteSheet) -> bool {
-    if (!st.ok || !sheet.ok) {
-        return false;
-    }
-    st.frame = 0;
-    if (st.dir < 0) {
-        st.frame = sheet.frame_count - 1;
-    }
-    st.elapsed = 0;
-    st.loops = 0;
-    st.finished = false;
-    st.started = false;
-    st.event_count = 0;
-    st.events_dropped = 0;
-    st.error = "";
-    return true;
-}
+pub fn FrameRestart(st: FrameAnimState, sheet: SpriteSheet) -> bool { return st.FrameRestart(sheet); }
 
 // dir < 0 selects backward playback, anything else forward.
-pub fn FrameSetDir(st: FrameAnimState, dir: int64) -> bool {
-    if (!st.ok) {
-        return false;
-    }
-    if (dir < 0) {
-        st.dir = -1;
-    } else {
-        st.dir = 1;
-    }
-    return true;
-}
+pub fn FrameSetDir(st: FrameAnimState, dir: int64) -> bool { return st.FrameSetDir(dir); }
 
 pub fn FrameIsValid(st: FrameAnimState) -> bool {
     return st.ok;
@@ -389,7 +426,10 @@ pub fn FrameEventAt(st: FrameAnimState, i: int64) -> int64 {
 
 // Preallocated scratch list; only the first FrameEventCount entries are valid.
 pub fn FrameEventList(st: FrameAnimState) -> List<int64> {
-    return st.events;
+    let events: List<int64> = List.New();
+    var i: int32 = 0;
+    while (i < st.events.Len()) { events.Push(st.events.Get(i)); i += 1; }
+    return events;
 }
 
 pub fn FrameEventsDropped(st: FrameAnimState) -> int64 {
@@ -468,10 +508,11 @@ pub fn FramePoolNew(capacity: int64, event_cap: int64) -> FramePool {
         shared.Push(0);
         k2 += 1;
     }
-    return new FramePool {
+    let framePoolStorage = new FramePoolStorage { states: states, events: shared };
+    return new FramePool { shared: Rc.New(framePoolStorage),
         slots: slots,
-        states: states,
-        events: shared,
+        states: framePoolStorage.states,
+        events: framePoolStorage.events,
         event_count: 0,
         events_dropped: 0,
     };
@@ -496,26 +537,7 @@ pub fn FramePoolRelease(p: FramePool, id: int64) -> bool {
 }
 
 // Updates one pooled instance; returns events copied into the shared scratch.
-pub fn FramePoolUpdate(p: FramePool, id: int64, sheet: SpriteSheet, dt_ms: int64) -> int64 {
-    p.event_count = 0;
-    p.events_dropped = 0;
-    if (!objpool.ObjectIsActive(p.slots, id)) {
-        return 0;
-    }
-    let st = p.states.Get(id as int32);
-    let n = FrameUpdate(st, sheet, dt_ms);
-    var i: int64 = 0;
-    while (i < n) {
-        if (p.event_count >= p.events.Len()) {
-            p.events_dropped += 1;
-        } else {
-            p.events.Set(p.event_count as int32, FrameEventAt(st, i));
-            p.event_count += 1;
-        }
-        i += 1;
-    }
-    return p.event_count;
-}
+pub fn FramePoolUpdate(p: FramePool, id: int64, sheet: SpriteSheet, dt_ms: int64) -> int64 { return p.FramePoolUpdate(id, sheet, dt_ms); }
 
 pub fn FramePoolSetDir(p: FramePool, id: int64, dir: int64) -> bool {
     if (!objpool.ObjectIsActive(p.slots, id)) {
@@ -527,9 +549,9 @@ pub fn FramePoolSetDir(p: FramePool, id: int64, dir: int64) -> bool {
 // Preallocated state for a slot; invalid ids resolve to slot 0 (never null).
 pub fn FramePoolStateAt(p: FramePool, id: int64) -> FrameAnimState {
     if (!objpool.ObjectIsActive(p.slots, id)) {
-        return p.states.Get(0 as int32);
+        return p.shared.Get().states.Get(0 as int32);
     }
-    return p.states.Get(id as int32);
+    return p.shared.Get().states.Get(id as int32);
 }
 
 pub fn FramePoolEventCount(p: FramePool) -> int64 {
@@ -544,7 +566,7 @@ pub fn FramePoolEventAt(p: FramePool, i: int64) -> int64 {
 }
 
 pub fn FramePoolEventList(p: FramePool) -> List<int64> {
-    return p.events;
+    return p.shared.Get().events;
 }
 
 pub fn FramePoolEventsDropped(p: FramePool) -> int64 {

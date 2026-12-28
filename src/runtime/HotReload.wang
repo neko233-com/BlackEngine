@@ -40,6 +40,20 @@ pub class Sprite {
 pub class Prefab {
     name: string;
     sprites: List<Sprite>;   // template definition
+
+    fn PrefabAddSolid(local_id: int64, name: string, x: int64, y: int64, w: int64, h: int64, color: int64) {
+        self.sprites.Push(new Sprite {
+            local_id: local_id, name: name, x: x, y: y, w: w, h: h,
+            color: color, asset: "", visible: true,
+        });
+    }
+
+    fn PrefabAddTextured(local_id: int64, name: string, x: int64, y: int64, asset: string) {
+        self.sprites.Push(new Sprite {
+            local_id: local_id, name: name, x: x, y: y, w: 0, h: 0,
+            color: 0, asset: asset, visible: true,
+        });
+    }
 }
 
 pub class Instance {
@@ -48,6 +62,7 @@ pub class Instance {
 }
 
 pub class AssetEntry {
+    binding: Rc<image.Image>;
     name: string;
     img: image.Image;
 }
@@ -69,6 +84,179 @@ pub class HotReloadStore {
     changes: int64;   // cumulative field/object mutation count
     last_op: string;
     last_error: string;
+
+    fn PutAsset(name: string, img: image.Image) -> ChangeResult {
+        let idx = AssetIndex(self, name);
+        if (idx >= 0) {
+            let current = self.assets.Get(idx as int32);
+            current.binding = Rc.New(img);
+            current.img = current.binding.Get();
+        } else {
+            let assetEntryOwner = Rc.New(img);
+            self.assets.Push(new AssetEntry { binding: assetEntryOwner, name: name, img: assetEntryOwner.Get() });
+        }
+        self.version += 1;
+        self.changes += 1;
+        self.last_op = "put_asset";
+        self.last_error = "";
+        return OkResult(1, self.version);
+    }
+
+    fn RegisterPrefab(def: Prefab) -> ChangeResult {
+        if (PrefabIndex(self, def.name) >= 0) {
+            let reason = "prefab already registered: " + def.name;
+            self.last_error = reason;
+            return FailResult(self.version, reason);
+        }
+        if (def.name.Len() == 0) {
+            self.last_error = "prefab name is empty";
+            return FailResult(self.version, "prefab name is empty");
+        }
+        let copy = CopyPrefab(def);
+        self.prefabs.Push(copy);
+        let inst = new Instance { prefab_name: copy.name, sprites: List.New() };
+        var i: int64 = 0;
+        while (i < copy.sprites.Len()) {
+            inst.sprites.Push(CopySprite(copy.sprites.Get(i as int32)));
+            i += 1;
+        }
+        self.instances.Push(inst);
+        self.version += 1;
+        self.changes += inst.sprites.Len();
+        self.last_op = "register_prefab";
+        self.last_error = "";
+        return OkResult(inst.sprites.Len(), self.version);
+    }
+
+    fn ApplyOverride(inst_index: int64, local_id: int64, field: string, vx: int64, vy: int64, vc: int64) -> ChangeResult {
+        if (inst_index < 0 || inst_index >= self.instances.Len()) {
+            self.last_error = "instance index out of range";
+            return FailResult(self.version, "instance index out of range");
+        }
+        let inst = self.instances.Get(inst_index as int32);
+        let si = SpriteIndex(inst, local_id);
+        if (si < 0) {
+            self.last_error = "sprite not found in instance";
+            return FailResult(self.version, "sprite not found in instance");
+        }
+        let s = inst.sprites.Get(si as int32);
+        var count: int64 = 0;
+        if (field == "position") {
+            if (s.x != vx || s.y != vy) {
+                s.x = vx;
+                s.y = vy;
+                count = 1;
+            }
+        } else if (field == "size") {
+            if (s.w != vx || s.h != vy) {
+                s.w = vx;
+                s.h = vy;
+                count = 1;
+            }
+        } else if (field == "color") {
+            if (s.color != vc) {
+                s.color = vc;
+                count = 1;
+            }
+        } else if (field == "visible") {
+            let want = vc != 0;
+            if (s.visible != want) {
+                s.visible = want;
+                count = 1;
+            }
+        } else {
+            self.last_error = "unknown override field: " + field;
+            return FailResult(self.version, self.last_error);
+        }
+        self.version += 1;
+        self.changes += count;
+        self.last_op = "apply_override";
+        self.last_error = "";
+        return OkResult(count, self.version);
+    }
+
+    fn SwapTexture(name: string, img: image.Image) -> ChangeResult {
+        let idx = AssetIndex(self, name);
+        if (idx < 0) {
+            self.last_error = "asset not found: " + name;
+            return FailResult(self.version, self.last_error);
+        }
+        let current = self.assets.Get(idx as int32);
+            current.binding = Rc.New(img);
+            current.img = current.binding.Get();
+        self.version += 1;
+        self.changes += 1;
+        self.last_op = "swap_texture";
+        self.last_error = "";
+        return OkResult(1, self.version);
+    }
+
+    fn Snapshot(label: string) -> ChangeResult {
+        let snap = new StoreSnapshot {
+            version: self.version,
+            label: label,
+            prefabs: List.New(),
+            instances: List.New(),
+            assets: List.New(),
+        };
+        var i: int64 = 0;
+        while (i < self.prefabs.Len()) {
+            snap.prefabs.Push(CopyPrefab(self.prefabs.Get(i as int32)));
+            i += 1;
+        }
+        var j: int64 = 0;
+        while (j < self.instances.Len()) {
+            snap.instances.Push(CopyInstance(self.instances.Get(j as int32)));
+            j += 1;
+        }
+        var k: int64 = 0;
+        while (k < self.assets.Len()) {
+            snap.assets.Push(CopyAsset(self.assets.Get(k as int32)));
+            k += 1;
+        }
+        self.snapshots.Push(snap);
+        self.last_op = "snapshot";
+        self.last_error = "";
+        return OkResult(1, self.version);
+    }
+
+    fn Rollback() -> RollbackResult {
+        if (self.snapshots.Len() == 0) {
+            self.last_error = "no snapshot to roll back to";
+            return new RollbackResult {
+                ok: false, restored_version: self.version, restored_label: "",
+                count: 0, error: "no snapshot to roll back to",
+            };
+        }
+        let idx = self.snapshots.Len() - 1;
+        let snap = self.snapshots.Get(idx as int32);
+        let rv = snap.version;
+        let rl = snap.label;
+        self.prefabs = List.New();
+        self.instances = List.New();
+        self.assets = List.New();
+        var i: int64 = 0;
+        while (i < snap.prefabs.Len()) {
+            self.prefabs.Push(CopyPrefab(snap.prefabs.Get(i as int32)));
+            i += 1;
+        }
+        var j: int64 = 0;
+        while (j < snap.instances.Len()) {
+            self.instances.Push(CopyInstance(snap.instances.Get(j as int32)));
+            j += 1;
+        }
+        var k: int64 = 0;
+        while (k < snap.assets.Len()) {
+            self.assets.Push(CopyAsset(snap.assets.Get(k as int32)));
+            k += 1;
+        }
+        self.snapshots.Remove(idx as int32);
+        self.version = rv;
+        self.changes += 1;
+        self.last_op = "rollback";
+        self.last_error = "";
+        return new RollbackResult { ok: true, restored_version: rv, restored_label: rl, count: 1, error: "" };
+    }
 }
 
 pub class ChangeResult {
@@ -91,6 +279,57 @@ pub class RenderStats {
     coverage_sum: int64; // sum of covered pixel indices (area signature)
     ops: int64;          // integer pixel-visit Count (perf proxy, no wall clock)
     sprites: int64;      // visible sprites drawn
+
+    fn FillRect(img: image.Image, x0: int64, y0: int64, w: int64, h: int64, color: int64) {
+        let r = color / 65536 % 256;
+        let g = color / 256 % 256;
+        let b = color % 256;
+        var y = y0;
+        let ye = y0 + h;
+        while (y < ye) {
+            var x = x0;
+            let xe = x0 + w;
+            while (x < xe) {
+                self.ops += 1;
+                if (x >= 0 && y >= 0 && x < img.w && y < img.h) {
+                    image.Plot(img, x, y, r, g, b);
+                    if (r != 0 || g != 0 || b != 0) {
+                        self.pixels += 1;
+                        self.coverage_sum += y * img.w + x;
+                    }
+                }
+                x += 1;
+            }
+            y += 1;
+        }
+    }
+
+    fn BlitImage(img: image.Image, src: image.Image, x0: int64, y0: int64) {
+        var sy: int64 = 0;
+        while (sy < src.h) {
+            var sx: int64 = 0;
+            while (sx < src.w) {
+                self.ops += 1;
+                let base = (sy * src.w + sx) * 3;
+                let b1 = base + 1;
+                let b2 = base + 2;
+                let r = src.rgb.Get(base as int32);
+                let g = src.rgb.Get(b1 as int32);
+                let b = src.rgb.Get(b2 as int32);
+                let dx = x0 + sx;
+                let dy = y0 + sy;
+                if (dx >= 0 && dy >= 0 && dx < img.w && dy < img.h) {
+                    image.Plot(img, dx, dy, r, g, b);
+                    if (r != 0 || g != 0 || b != 0) {
+                        self.pixels += 1;
+                        self.coverage_sum += dy * img.w + dx;
+                    }
+                }
+                sx += 1;
+            }
+            sy += 1;
+        }
+    }
 }
 
 pub class FrameProof {
@@ -134,19 +373,9 @@ pub fn PrefabNew(name: string) -> Prefab {
     return new Prefab { name: name, sprites: List.New() };
 }
 
-pub fn PrefabAddSolid(p: Prefab, local_id: int64, name: string, x: int64, y: int64, w: int64, h: int64, color: int64) {
-    p.sprites.Push(new Sprite {
-        local_id: local_id, name: name, x: x, y: y, w: w, h: h,
-        color: color, asset: "", visible: true,
-    });
-}
+pub fn PrefabAddSolid(p: Prefab, local_id: int64, name: string, x: int64, y: int64, w: int64, h: int64, color: int64) { p.PrefabAddSolid(local_id, name, x, y, w, h, color); }
 
-pub fn PrefabAddTextured(p: Prefab, local_id: int64, name: string, x: int64, y: int64, asset: string) {
-    p.sprites.Push(new Sprite {
-        local_id: local_id, name: name, x: x, y: y, w: 0, h: 0,
-        color: 0, asset: asset, visible: true,
-    });
-}
+pub fn PrefabAddTextured(p: Prefab, local_id: int64, name: string, x: int64, y: int64, asset: string) { p.PrefabAddTextured(local_id, name, x, y, asset); }
 
 fn CopySprite(s: Sprite) -> Sprite {
     return new Sprite {
@@ -193,7 +422,8 @@ fn CopyImage(src: image.Image) -> image.Image {
 }
 
 fn CopyAsset(a: AssetEntry) -> AssetEntry {
-    return new AssetEntry { name: a.name, img: CopyImage(a.img) };
+    let assetEntryOwner1 = Rc.New(CopyImage(a.img));
+    return new AssetEntry { binding: assetEntryOwner1, name: a.name, img: assetEntryOwner1.Get() };
 }
 
 fn OkResult(count: int64, version: int64) -> ChangeResult {
@@ -243,47 +473,11 @@ fn SpriteIndex(inst: Instance, local_id: int64) -> int64 {
 
 // Add/replace an image in the asset table. Setting up an asset is a normal
 // hot operation, so it is versioned like the rest.
-pub fn PutAsset(store: HotReloadStore, name: string, img: image.Image) -> ChangeResult {
-    let idx = AssetIndex(store, name);
-    if (idx >= 0) {
-        store.assets.Get(idx as int32).img = img;
-    } else {
-        store.assets.Push(new AssetEntry { name: name, img: img });
-    }
-    store.version += 1;
-    store.changes += 1;
-    store.last_op = "put_asset";
-    store.last_error = "";
-    return OkResult(1, store.version);
-}
+pub fn PutAsset(store: HotReloadStore, name: string, img: image.Image) -> ChangeResult { return store.PutAsset(name, img); }
 
 // Register a NEW prefab after startup and spawn one live instance from it.
 // Duplicate names are rejected explicitly - no overwrite by accident.
-pub fn RegisterPrefab(store: HotReloadStore, def: Prefab) -> ChangeResult {
-    if (PrefabIndex(store, def.name) >= 0) {
-        let reason = "prefab already registered: " + def.name;
-        store.last_error = reason;
-        return FailResult(store.version, reason);
-    }
-    if (def.name.Len() == 0) {
-        store.last_error = "prefab name is empty";
-        return FailResult(store.version, "prefab name is empty");
-    }
-    let copy = CopyPrefab(def);
-    store.prefabs.Push(copy);
-    let inst = new Instance { prefab_name: copy.name, sprites: List.New() };
-    var i: int64 = 0;
-    while (i < copy.sprites.Len()) {
-        inst.sprites.Push(CopySprite(copy.sprites.Get(i as int32)));
-        i += 1;
-    }
-    store.instances.Push(inst);
-    store.version += 1;
-    store.changes += inst.sprites.Len();
-    store.last_op = "register_prefab";
-    store.last_error = "";
-    return OkResult(inst.sprites.Len(), store.version);
-}
+pub fn RegisterPrefab(store: HotReloadStore, def: Prefab) -> ChangeResult { return store.RegisterPrefab(def); }
 
 // Change one field of one LIVE instance sprite. The registry definition is
 // never written. field: position | size | color | visible.
@@ -292,197 +486,30 @@ pub fn RegisterPrefab(store: HotReloadStore, def: Prefab) -> ChangeResult {
 //   color    -> color = vc (packed RGB)
 //   visible  -> visible = (vc != 0)
 // Idempotent calls return count=0 but still ok=true and bump version.
-pub fn ApplyOverride(store: HotReloadStore, inst_index: int64, local_id: int64, field: string, vx: int64, vy: int64, vc: int64) -> ChangeResult {
-    if (inst_index < 0 || inst_index >= store.instances.Len()) {
-        store.last_error = "instance index out of range";
-        return FailResult(store.version, "instance index out of range");
-    }
-    let inst = store.instances.Get(inst_index as int32);
-    let si = SpriteIndex(inst, local_id);
-    if (si < 0) {
-        store.last_error = "sprite not found in instance";
-        return FailResult(store.version, "sprite not found in instance");
-    }
-    let s = inst.sprites.Get(si as int32);
-    var count: int64 = 0;
-    if (field == "position") {
-        if (s.x != vx || s.y != vy) {
-            s.x = vx;
-            s.y = vy;
-            count = 1;
-        }
-    } else if (field == "size") {
-        if (s.w != vx || s.h != vy) {
-            s.w = vx;
-            s.h = vy;
-            count = 1;
-        }
-    } else if (field == "color") {
-        if (s.color != vc) {
-            s.color = vc;
-            count = 1;
-        }
-    } else if (field == "visible") {
-        let want = vc != 0;
-        if (s.visible != want) {
-            s.visible = want;
-            count = 1;
-        }
-    } else {
-        store.last_error = "unknown override field: " + field;
-        return FailResult(store.version, store.last_error);
-    }
-    store.version += 1;
-    store.changes += count;
-    store.last_op = "apply_override";
-    store.last_error = "";
-    return OkResult(count, store.version);
-}
+pub fn ApplyOverride(store: HotReloadStore, inst_index: int64, local_id: int64, field: string, vx: int64, vy: int64, vc: int64) -> ChangeResult { return store.ApplyOverride(inst_index, local_id, field, vx, vy, vc); }
 
 // Repoint an existing asset name at a different image.Image. Unknown names
 // are an explicit Error (no implicit asset creation here).
-pub fn SwapTexture(store: HotReloadStore, name: string, img: image.Image) -> ChangeResult {
-    let idx = AssetIndex(store, name);
-    if (idx < 0) {
-        store.last_error = "asset not found: " + name;
-        return FailResult(store.version, store.last_error);
-    }
-    store.assets.Get(idx as int32).img = img;
-    store.version += 1;
-    store.changes += 1;
-    store.last_op = "swap_texture";
-    store.last_error = "";
-    return OkResult(1, store.version);
-}
+pub fn SwapTexture(store: HotReloadStore, name: string, img: image.Image) -> ChangeResult { return store.SwapTexture(name, img); }
 
 // ---------------------------------------------------------------------------
 // snapshot / Rollback (explicit versioned LIFO)
 // ---------------------------------------------------------------------------
 
-pub fn Snapshot(store: HotReloadStore, label: string) -> ChangeResult {
-    let snap = new StoreSnapshot {
-        version: store.version,
-        label: label,
-        prefabs: List.New(),
-        instances: List.New(),
-        assets: List.New(),
-    };
-    var i: int64 = 0;
-    while (i < store.prefabs.Len()) {
-        snap.prefabs.Push(CopyPrefab(store.prefabs.Get(i as int32)));
-        i += 1;
-    }
-    var j: int64 = 0;
-    while (j < store.instances.Len()) {
-        snap.instances.Push(CopyInstance(store.instances.Get(j as int32)));
-        j += 1;
-    }
-    var k: int64 = 0;
-    while (k < store.assets.Len()) {
-        snap.assets.Push(CopyAsset(store.assets.Get(k as int32)));
-        k += 1;
-    }
-    store.snapshots.Push(snap);
-    store.last_op = "snapshot";
-    store.last_error = "";
-    return OkResult(1, store.version);
-}
+pub fn Snapshot(store: HotReloadStore, label: string) -> ChangeResult { return store.Snapshot(label); }
 
 // Restore the most recent snapshot. Fully replaces prefabs, instances AND
 // asset images, so a rendered frame returns bit-for-bit to the snapshot's
 // frame_hash. With no snapshot this fails explicitly and changes nothing.
-pub fn Rollback(store: HotReloadStore) -> RollbackResult {
-    if (store.snapshots.Len() == 0) {
-        store.last_error = "no snapshot to roll back to";
-        return new RollbackResult {
-            ok: false, restored_version: store.version, restored_label: "",
-            count: 0, error: "no snapshot to roll back to",
-        };
-    }
-    let idx = store.snapshots.Len() - 1;
-    let snap = store.snapshots.Get(idx as int32);
-    let rv = snap.version;
-    let rl = snap.label;
-    store.prefabs = List.New();
-    store.instances = List.New();
-    store.assets = List.New();
-    var i: int64 = 0;
-    while (i < snap.prefabs.Len()) {
-        store.prefabs.Push(CopyPrefab(snap.prefabs.Get(i as int32)));
-        i += 1;
-    }
-    var j: int64 = 0;
-    while (j < snap.instances.Len()) {
-        store.instances.Push(CopyInstance(snap.instances.Get(j as int32)));
-        j += 1;
-    }
-    var k: int64 = 0;
-    while (k < snap.assets.Len()) {
-        store.assets.Push(CopyAsset(snap.assets.Get(k as int32)));
-        k += 1;
-    }
-    store.snapshots.Remove(idx as int32);
-    store.version = rv;
-    store.changes += 1;
-    store.last_op = "rollback";
-    store.last_error = "";
-    return new RollbackResult { ok: true, restored_version: rv, restored_label: rl, count: 1, error: "" };
-}
+pub fn Rollback(store: HotReloadStore) -> RollbackResult { return store.Rollback(); }
 
 // ---------------------------------------------------------------------------
 // minimal integer software Renderer (offscreen, allocation-free)
 // ---------------------------------------------------------------------------
 
-fn FillRect(img: image.Image, x0: int64, y0: int64, w: int64, h: int64, color: int64, st: RenderStats) {
-    let r = color / 65536 % 256;
-    let g = color / 256 % 256;
-    let b = color % 256;
-    var y = y0;
-    let ye = y0 + h;
-    while (y < ye) {
-        var x = x0;
-        let xe = x0 + w;
-        while (x < xe) {
-            st.ops += 1;
-            if (x >= 0 && y >= 0 && x < img.w && y < img.h) {
-                image.Plot(img, x, y, r, g, b);
-                if (r != 0 || g != 0 || b != 0) {
-                    st.pixels += 1;
-                    st.coverage_sum += y * img.w + x;
-                }
-            }
-            x += 1;
-        }
-        y += 1;
-    }
-}
+fn FillRect(img: image.Image, x0: int64, y0: int64, w: int64, h: int64, color: int64, st: RenderStats) { st.FillRect(img, x0, y0, w, h, color); }
 
-fn BlitImage(img: image.Image, src: image.Image, x0: int64, y0: int64, st: RenderStats) {
-    var sy: int64 = 0;
-    while (sy < src.h) {
-        var sx: int64 = 0;
-        while (sx < src.w) {
-            st.ops += 1;
-            let base = (sy * src.w + sx) * 3;
-            let b1 = base + 1;
-            let b2 = base + 2;
-            let r = src.rgb.Get(base as int32);
-            let g = src.rgb.Get(b1 as int32);
-            let b = src.rgb.Get(b2 as int32);
-            let dx = x0 + sx;
-            let dy = y0 + sy;
-            if (dx >= 0 && dy >= 0 && dx < img.w && dy < img.h) {
-                image.Plot(img, dx, dy, r, g, b);
-                if (r != 0 || g != 0 || b != 0) {
-                    st.pixels += 1;
-                    st.coverage_sum += dy * img.w + dx;
-                }
-            }
-            sx += 1;
-        }
-        sy += 1;
-    }
-}
+fn BlitImage(img: image.Image, src: image.Image, x0: int64, y0: int64, st: RenderStats) { st.BlitImage(img, src, x0, y0); }
 
 // Render every visible sprite of every live instance into img (cleared
 // first). img is caller-owned and reused between frames: no allocation.

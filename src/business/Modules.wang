@@ -18,47 +18,131 @@ pub interface SpineProvider {
     fn Live()->bool;
     fn Release();
 }
+class ProviderBinding { value: SpineProvider; }
+class ScriptBinding { value: Rc<dlg.Script>; }
+
 pub class Options {
     events:bool; auto_reference:bool; config_reload:bool; audio:bool; spine_gpu:bool;
     locale:bool; save:bool; dialogue:bool; logic:bool;
     language:string;
     channels:int32; listeners:int32; depth:int32;
     inputs:int32; ring:int32; block:int32; voices:int64;
-    providers:List<SpineProvider>;
+    providerOwners:List<Rc<ProviderBinding>>; providers:List<SpineProvider>;
+
+    fn SetLanguage(code:string){self.language=code;}
+
+    fn SetEnabled(name:string,on:bool)->bool {
+        if(name=="events"){self.events=on;}
+        else if(name=="auto_reference"){self.auto_reference=on;}
+        else if(name=="config_reload"){self.config_reload=on;}
+        else if(name=="audio"){self.audio=on;}
+        else if(name=="spine_gpu"){self.spine_gpu=on;}
+        else if(name=="locale"){self.locale=on;}
+        else if(name=="save"){self.save=on;}
+        else if(name=="dialogue"){self.dialogue=on;}
+        else if(name=="logic"){self.logic=on;}
+        else{return false;}
+        return true;
+    }
+
+    fn ProvideSpine(provider:SpineProvider){
+        let owner=Rc.New(new ProviderBinding { value:provider });
+        self.providers.Clear();
+        self.providerOwners.Clear();
+        self.providerOwners.Push(owner);
+        self.providers.Push(owner.Get().value);
+    }
 }
 pub fn Options()->Options {
     return new Options{events:false,auto_reference:false,config_reload:false,audio:false,spine_gpu:false,
         locale:false,save:false,dialogue:false,logic:false,language:"zh",
-        channels:16,listeners:128,depth:4,inputs:4,ring:2048,block:256,voices:16,providers:List.New()};
+        channels:16,listeners:128,depth:4,inputs:4,ring:2048,block:256,voices:16,providerOwners:List.New(),providers:List.New()};
 }
 // 默认语言必须在 Open 之前定好；改了不会影响已打开的会话。
-pub fn SetLanguage(o:Options,code:string){o.language=code;}
+pub fn SetLanguage(o:Options,code:string){ o.SetLanguage(code); }
 // Options are an explicit recipe. Changing them never mutates a live session.
-pub fn SetEnabled(o:Options,name:string,on:bool)->bool {
-    if(name=="events"){o.events=on;}
-    else if(name=="auto_reference"){o.auto_reference=on;}
-    else if(name=="config_reload"){o.config_reload=on;}
-    else if(name=="audio"){o.audio=on;}
-    else if(name=="spine_gpu"){o.spine_gpu=on;}
-    else if(name=="locale"){o.locale=on;}
-    else if(name=="save"){o.save=on;}
-    else if(name=="dialogue"){o.dialogue=on;}
-    else if(name=="logic"){o.logic=on;}
-    else{return false;}
-    return true;
-}
-pub fn ProvideSpine(o:Options,provider:SpineProvider){
-    o.providers.Clear();o.providers.Push(provider);
-}
+pub fn SetEnabled(o:Options,name:string,on:bool)->bool { return o.SetEnabled(name, on); }
+pub fn ProvideSpine(o:Options,provider:SpineProvider){ o.ProvideSpine(provider); }
 
 // Each optional service is a zero-or-one collection. No placeholder mixer,
 // stream ring, registry, table database, event pool or GL context is needed.
+class SessionStorage {
+    scriptOwners: List<ScriptBinding>;
+    scripts: List<dlg.Script>;
+    references: List<refs.AutoReferenceComponent>;
+    buses: List<events.Bus>;
+    registries: List<core.ComponentRegistry>;
+    databases: List<cfg.Database>;
+    streams: List<duplex.Duplex>;
+    mixers: List<audio.AudioSystem>;
+    locales: List<loc.Locale>;
+    saves: List<sav.Store>;
+    logics: List<lgo.Registry>;
+}
+
 pub class Session {
+    shared: Rc<SessionStorage>;
     running:bool; failed_module:string; error:string;
     buses:List<events.Bus>; registries:List<core.ComponentRegistry>;
     references:List<refs.AutoReferenceComponent>; databases:List<cfg.Database>;
-    streams:List<duplex.Duplex>; mixers:List<audio.AudioSystem>; providers:List<SpineProvider>;
+    streams:List<duplex.Duplex>; mixers:List<audio.AudioSystem>; providerOwners:List<Rc<ProviderBinding>>; providers:List<SpineProvider>;
     locales:List<loc.Locale>; saves:List<sav.Store>; scripts:List<dlg.Script>; logics:List<lgo.Registry>;
+
+    fn Close(){
+        self.running=false;
+        if(self.providers.Len()>0){self.providers.Get(0).Release();self.providers.Clear();self.providerOwners.Clear();}
+        if(self.streams.Len()>0){
+            duplex.Dispose(self.streams.Get(0));self.streams.Clear();
+            let mixer=self.mixers.Get(0);
+            var voice:int64=0;
+            while(voice<audio.AudioCapacity(mixer)){
+                if(!audio.AudioSourceIsStopped(mixer,voice)){audio.AudioStop(mixer,voice);}
+                voice+=1;
+            }
+            self.mixers.Clear();
+        }
+        if(self.databases.Len()>0){cfg.SetEnabled(self.databases.Get(0),false);self.databases.Clear();}
+        if(self.registries.Len()>0){
+            var i:int32=0;
+            while(i<self.references.Len()){self.references.Get(i).SetEnabled(false);i+=1;}
+            self.references.Clear();core.RegClear(self.registries.Get(0));self.registries.Clear();
+        }
+        // 二方可选服务都是纯数据，直接丢弃句柄即可，无需释放设备资源。
+        self.locales.Clear();self.saves.Clear();self.scripts.Clear();self.shared.Get().scriptOwners.Clear();self.logics.Clear();
+        if(self.buses.Len()>0){events.Dispose(self.buses.Get(0));self.buses.Clear();}
+    }
+
+    fn Reject(name:string,reason:string) {
+        self.failed_module=name;self.error=reason;
+        Close(self);
+        }
+
+    fn SetScript(sc:dlg.Script)->bool{
+        if(!self.running || self.shared.Get().scripts.Len()==0){Panic("business dialogue is not open");}
+        if(!sc.ok){return false;}
+        let script = Rc.New(sc);
+        let storage = self.shared.Get();
+        storage.scriptOwners.Clear();
+        storage.scriptOwners.Push(new ScriptBinding { value:script });
+        storage.scripts.Clear();
+        storage.scripts.Push(script.Get());
+        return true;
+    }
+
+    fn Reference(owner:int64)->refs.AutoReferenceComponent{
+        let r=Registry(self);
+        if(owner<0){Panic("business auto_reference: invalid owner");}
+        var i:int32=0;
+        while(i<self.shared.Get().references.Len()){
+            let existing=self.shared.Get().references.Get(i);
+            if(existing.Entity()==owner){return existing;}
+            i+=1;
+        }
+        let a=refs.AutoReference(owner);
+        a.SetEnabled(true);core.RegAttach(r,a);
+        self.shared.Get().references.Push(a);
+        return a;
+    }
 }
 pub fn Status(s:Session,name:string)->string {
     if(name!="events" && name!="auto_reference" && name!="config_reload" &&
@@ -95,45 +179,19 @@ pub fn Status(s:Session,name:string)->string {
 pub fn Enabled(s:Session,name:string)->bool{return Status(s,name)=="running";}
 
 // Close in reverse acquisition order. Keep initialization errors readable.
-pub fn Close(s:Session){
-    s.running=false;
-    if(s.providers.Len()>0){s.providers.Get(0).Release();s.providers.Clear();}
-    if(s.streams.Len()>0){
-        duplex.Dispose(s.streams.Get(0));s.streams.Clear();
-        let mixer=s.mixers.Get(0);
-        var voice:int64=0;
-        while(voice<audio.AudioCapacity(mixer)){
-            if(!audio.AudioSourceIsStopped(mixer,voice)){audio.AudioStop(mixer,voice);}
-            voice+=1;
-        }
-        s.mixers.Clear();
-    }
-    if(s.databases.Len()>0){cfg.SetEnabled(s.databases.Get(0),false);s.databases.Clear();}
-    if(s.registries.Len()>0){
-        var i:int32=0;
-        while(i<s.references.Len()){s.references.Get(i).SetEnabled(false);i+=1;}
-        s.references.Clear();core.RegClear(s.registries.Get(0));s.registries.Clear();
-    }
-    // 二方可选服务都是纯数据，直接丢弃句柄即可，无需释放设备资源。
-    s.locales.Clear();s.saves.Clear();s.scripts.Clear();s.logics.Clear();
-    if(s.buses.Len()>0){events.Dispose(s.buses.Get(0));s.buses.Clear();}
-}
-fn Reject(s:Session,name:string,reason:string)->Session {
-    s.failed_module=name;s.error=reason;
-    Close(s);
-    return s;
-}
+pub fn Close(s:Session){ s.Close(); }
 pub fn Open(o:Options)->Session {
-    let s=new Session{running:false,failed_module:"",error:"",buses:List.New(),
-        registries:List.New(),references:List.New(),databases:List.New(),streams:List.New(),
-        mixers:List.New(),providers:List.New(),locales:List.New(),saves:List.New(),
-        scripts:List.New(),logics:List.New()};
+    let sessionStorage = new SessionStorage { scriptOwners:List.New(), scripts: List.New(), references: List.New(), buses: List.New(), registries: List.New(), databases: List.New(), streams: List.New(), mixers: List.New(), locales: List.New(), saves: List.New(), logics: List.New() };
+    let s=new Session{ shared: Rc.New(sessionStorage),running:false,failed_module:"",error:"",buses: sessionStorage.buses,
+        registries: sessionStorage.registries,references: sessionStorage.references,databases: sessionStorage.databases,streams: sessionStorage.streams,
+        mixers: sessionStorage.mixers,providerOwners:List.New(),providers:List.New(),locales: sessionStorage.locales,saves: sessionStorage.saves,
+        scripts: sessionStorage.scripts,logics: sessionStorage.logics};
     if(o.spine_gpu && o.providers.Len()!=1){
-        return Reject(s,"spine_gpu","Expected one explicit Spine GPU provider");
+        s.Reject("spine_gpu","Expected one explicit Spine GPU provider");return s;
     }
     if(o.events){
         let bus=events.Bus(o.channels,o.listeners,o.depth);
-        if(bus.closed){return Reject(s,"events","Invalid channel count, listener capacity or nesting depth");}
+        if(bus.closed){s.Reject("events","Invalid channel count, listener capacity or nesting depth");return s;}
         s.buses.Push(bus);
     }
     if(o.auto_reference){s.registries.Push(core.RegNew());}
@@ -141,17 +199,19 @@ pub fn Open(o:Options)->Session {
         let db=cfg.Database();cfg.SetEnabled(db,true);s.databases.Push(db);
     }
     if(o.audio){
-        if(o.voices<1 || o.voices>1024){return Reject(s,"audio","Voice count must be 1..1024");}
+        if(o.voices<1 || o.voices>1024){s.Reject("audio","Voice count must be 1..1024");return s;}
         let stream=duplex.Create(o.inputs,o.ring,o.block);
-        if(stream.closed){return Reject(s,"audio","Invalid input count, ring length or block size");}
+        if(stream.closed){s.Reject("audio","Invalid input count, ring length or block size");return s;}
         s.streams.Push(stream);s.mixers.Push(audio.AudioNew(o.voices,o.block as int64));
     }
     if(o.spine_gpu){
         let provider=o.providers.Get(0);
         let reason=provider.Acquire();
-        if(reason!=""){return Reject(s,"spine_gpu",reason);}
-        s.providers.Push(provider);
-        if(!provider.Live()){return Reject(s,"spine_gpu","Spine GPU provider did not become ready");}
+        if(reason!=""){s.Reject("spine_gpu",reason);return s;}
+        let owner=Rc.New(new ProviderBinding {value:provider});
+        s.providerOwners.Push(owner);
+        s.providers.Push(owner.Get().value);
+        if(!provider.Live()){s.Reject("spine_gpu","Spine GPU provider did not become ready");return s;}
     }
     if(o.locale){
         var code=o.language;
@@ -172,53 +232,35 @@ fn RequireService(s:Session,name:string){
     if(state!="running"){Panic("business "+name+" is "+state+" "+s.error);}
 }
 pub fn Bus(s:Session)->events.Bus{
-    RequireService(s,"events");return s.buses.Get(0);
+    RequireService(s,"events");return s.shared.Get().buses.Get(0);
 }
 pub fn Registry(s:Session)->core.ComponentRegistry{
-    RequireService(s,"auto_reference");return s.registries.Get(0);
+    RequireService(s,"auto_reference");return s.shared.Get().registries.Get(0);
 }
 pub fn Database(s:Session)->cfg.Database{
-    RequireService(s,"config_reload");return s.databases.Get(0);
+    RequireService(s,"config_reload");return s.shared.Get().databases.Get(0);
 }
 pub fn Stream(s:Session)->duplex.Duplex{
-    RequireService(s,"audio");return s.streams.Get(0);
+    RequireService(s,"audio");return s.shared.Get().streams.Get(0);
 }
 pub fn Mixer(s:Session)->audio.AudioSystem{
-    RequireService(s,"audio");return s.mixers.Get(0);
+    RequireService(s,"audio");return s.shared.Get().mixers.Get(0);
 }
 // —— 二方可选服务（无 233 后缀，全部可关）——
 pub fn Locale(s:Session)->loc.Locale{
-    RequireService(s,"locale");return s.locales.Get(0);
+    RequireService(s,"locale");return s.shared.Get().locales.Get(0);
 }
 pub fn Saves(s:Session)->sav.Store{
-    RequireService(s,"save");return s.saves.Get(0);
+    RequireService(s,"save");return s.shared.Get().saves.Get(0);
 }
 pub fn Dialogue(s:Session)->dlg.Script{
-    RequireService(s,"dialogue");return s.scripts.Get(0);
+    RequireService(s,"dialogue");return s.shared.Get().scripts.Get(0);
 }
 // 注入已编译剧本；编译失败时不替换，返回 false 并保留原句柄。
 // 注意：不能走 RequireService —— 注入前 dialogue 本来就是 unavailable，这里是唯一的入口。
-pub fn SetScript(s:Session,sc:dlg.Script)->bool{
-    if(!s.running || s.scripts.Len()==0){Panic("business dialogue is not open");}
-    if(!sc.ok){return false;}
-    s.scripts.Clear();s.scripts.Push(sc);
-    return true;
-}
+pub fn SetScript(s:Session,sc:dlg.Script)->bool{ return s.SetScript(sc); }
 pub fn Logic(s:Session)->lgo.Registry{
-    RequireService(s,"logic");return s.logics.Get(0);
+    RequireService(s,"logic");return s.shared.Get().logics.Get(0);
 }
 // One typed binding set per owner. The registry is local to the session.
-pub fn Reference(s:Session,owner:int64)->refs.AutoReferenceComponent{
-    let r=Registry(s);
-    if(owner<0){Panic("business auto_reference: invalid owner");}
-    var i:int32=0;
-    while(i<s.references.Len()){
-        let existing=s.references.Get(i);
-        if(existing.Entity()==owner){return existing;}
-        i+=1;
-    }
-    let a=refs.AutoReference(owner);
-    a.SetEnabled(true);core.RegAttach(r,a);
-    s.references.Push(a);
-    return a;
-}
+pub fn Reference(s:Session,owner:int64)->refs.AutoReferenceComponent{ return s.Reference(owner); }

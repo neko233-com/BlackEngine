@@ -41,7 +41,10 @@ pub fn PerfErrStateCode() -> int64 { return PerfErrState; }
 
 // ---- data --------------------------------------------------------------------
 
+class SampleChildren { items: List<PerfSample>; }
+
 pub class PerfSample {
+    childrenOwner: Rc<SampleChildren>;
     ScopeId: string;          // "" on the synthetic frame root
     Tick: int64;              // injected tick of the owning frame
     Ops: int64;               // self operation count
@@ -50,12 +53,67 @@ pub class PerfSample {
     Calls: int64;             // self call count
     ChildCount: int64;        // logical length of Children (slots are reused)
     Children: List<PerfSample>;
+
+    fn SampleReset(id: string, tick: int64) {
+        self.ScopeId = id;
+        self.Tick = tick;
+        self.Ops = 0;
+        self.Bytes = 0;
+        self.Allocs = 0;
+        self.Calls = 0;
+        self.ChildCount = 0;
+    }
+
+    fn SampleChildAdd(id: string, tick: int64) -> PerfSample {
+        if (self.ChildCount < self.Children.Len() as int64) {
+            let c = self.childrenOwner.Get().items.Get(self.ChildCount as int32);
+            SampleReset(c, id, tick);
+            self.ChildCount += 1;
+            return c;
+        }
+        let children = new SampleChildren { items: List.New() };
+        let c = new PerfSample { childrenOwner: Rc.New(children),
+            ScopeId: id, Tick: tick, Ops: 0, Bytes: 0, Allocs: 0, Calls: 0,
+            ChildCount: 0, Children: children.items,
+        };
+        self.Children.Push(c);
+        self.ChildCount += 1;
+        return c;
+    }
+
+    fn SampleAdd(ops: int64, bytes: int64, allocs: int64, calls: int64) {
+        self.Ops += ops;
+        self.Bytes += bytes;
+        self.Allocs += allocs;
+        self.Calls += calls;
+    }
+
+    fn CloneSample(src: PerfSample) {
+        SampleReset(self, src.ScopeId, src.Tick);
+        self.Ops = src.Ops;
+        self.Bytes = src.Bytes;
+        self.Allocs = src.Allocs;
+        self.Calls = src.Calls;
+        var i: int64 = 0;
+        while (i < src.ChildCount) {
+            let c = SampleChildAdd(self, "", src.Tick);
+            CloneSample(SampleAt(src, i), c);
+            i += 1;
+        }
+    }
 }
 
 pub class PerfFrame {
     Tick: int64;
     Sealed: bool;
     Root: PerfSample;
+
+    fn FinishFrame(p: PerfProfiler, tick: int64) {
+        p.Advance();
+        self.Tick = tick;
+        self.Sealed = false;
+        SampleReset(self.Root, "", tick);
+    }
 }
 
 pub class PerfAgg {
@@ -73,9 +131,32 @@ pub class PerfAgg {
     MaxOps: int64;            // max per-instance subtree ops
     AvgOps: int64;            // integer total/instances
     PctBps: int64;            // self-ops share, fixed point 1/10000
+
+    fn AggInit(id: string, reg: int64) {
+        self.ScopeId = id;
+        self.RegIndex = reg;
+        self.SelfOps = 0;
+        self.SelfBytes = 0;
+        self.SelfAllocs = 0;
+        self.SelfCalls = 0;
+        self.TotalOps = 0;
+        self.TotalBytes = 0;
+        self.TotalAllocs = 0;
+        self.TotalCalls = 0;
+        self.Instances = 0;
+        self.MaxOps = 0;
+        self.AvgOps = 0;
+        self.PctBps = 0;
+    }
+}
+
+class PerfProfilerStorage {
+    Scratch: List<PerfAgg>;
+    Frames: List<PerfFrame>;
 }
 
 pub class PerfProfiler {
+    shared: Rc<PerfProfilerStorage>;
     Capacity: int64;          // explicit ring capacity, >= 1
     Frames: List<PerfFrame>;  // preallocated slots
     FrameCount: int64;        // logical frames retained
@@ -95,9 +176,267 @@ pub class PerfProfiler {
     LastCode: int64;
     LastError: string;
     Ok: bool;
+
+    fn SetError(code: int64, msg: string) {
+        self.LastCode = code;
+        self.LastError = msg;
+    }
+
+    fn RegAdd(id: string) -> int64 {
+        let found = RegFind(self, id);
+        if (found >= 0) { return found; }
+        var idx = self.RegCount;
+        if (idx < self.RegOrder.Len() as int64) {
+            self.RegOrder.Set(idx as int32, id);
+        } else {
+            self.RegOrder.Push(id);
+        }
+        self.RegCount += 1;
+        return idx;
+    }
+
+    fn RingPushFrame(tick: int64) -> PerfFrame {
+        if (self.FrameCount < self.Capacity) {
+            let f = self.shared.Get().Frames.Get(self.FrameCount as int32);
+            self.FrameCount += 1;
+            f.FinishFrame(self, tick); return f;
+        }
+        let f = self.shared.Get().Frames.Get(self.Head as int32);
+        self.Dropped += 1;
+        f.FinishFrame(self, tick); return f;
+    }
+
+    fn PushRoot(tick: int64) {
+        let frame = RingPushFrame(self, tick);
+        self.CurrentTick = tick;
+        if (self.Stack.Len() == 0) { self.Stack.Push(frame.Root); }
+        else { self.Stack.Set(0, frame.Root); }
+        self.StackCount = 1;
+    }
+
+    fn BeginFrame(tick: int64) -> bool {
+        if (self.Ok == false) { return false; }
+        if (self.StackCount > 0) {
+            return Reject(self, PerfErrFrame, "perf debugger: cannot begin frame inside an open scope");
+        }
+        if (tick < 0) {
+            return Reject(self, PerfErrTick, "perf debugger: tick must be >= 0");
+        }
+        self.PushRoot(tick);
+        SetError(self, PerfOk, "");
+        return true;
+    }
+
+    fn EndFrame() -> bool {
+        if (self.Ok == false) { return false; }
+        if (self.StackCount != 1) {
+            return Reject(self, PerfErrStack, "perf debugger: close scopes before ending frame");
+        }
+        if (self.FrameCount == 0) {
+            return Reject(self, PerfErrFrame, "perf debugger: no open frame");
+        }
+        let idx = (self.Head - 1 + self.Capacity) % self.Capacity;
+        self.Frames.Get(idx as int32).Sealed = true;
+        self.StackCount -= 1;
+        SetError(self, PerfOk, "");
+        return true;
+    }
+
+    fn BeginScope(id: string, tick: int64) -> bool {
+        if (self.Ok == false) { return false; }
+        if (id.Len() == 0) {
+            return Reject(self, PerfErrScope, "perf debugger: scope id must not be empty");
+        }
+        if (self.StackCount == 0) {
+            if (tick < 0) {
+                return Reject(self, PerfErrTick, "perf debugger: tick must be >= 0");
+            }
+            self.PushRoot(tick);
+        } else if (tick != self.CurrentTick) {
+            return Reject(self, PerfErrTickMismatch, "perf debugger: nested scope tick must match frame tick");
+        }
+        let parent = self.Stack.Get((self.StackCount - 1) as int32);
+        let s = SampleChildAdd(parent, id, self.CurrentTick);
+        if (self.StackCount < self.Stack.Len() as int64) {
+            self.Stack.Set(self.StackCount as int32, s);
+        } else { self.Stack.Push(s); }
+        self.StackCount += 1;
+        RegAdd(self, id);
+        SetError(self, PerfOk, "");
+        return true;
+    }
+
+    fn EndScope() -> bool {
+        if (self.Ok == false) { return false; }
+        if (self.StackCount <= 1) {
+            return Reject(self, PerfErrStack, "perf debugger: no open scope");
+        }
+        self.StackCount -= 1;
+        SetError(self, PerfOk, "");
+        return true;
+    }
+
+    fn Merge(src: PerfProfiler) -> bool {
+        if (self.Ok == false || src.Ok == false) {
+            SetError(self, PerfErrState, "perf debugger: cannot merge an invalid profiler");
+            return false;
+        }
+        var i: int64 = 0;
+        while (i < src.FrameCount) {
+            let sf = FrameAt(src, i);
+            let df = RingPushFrame(self, sf.Tick);
+            CloneSample(sf.Root, df.Root);
+            df.Sealed = sf.Sealed;
+            i += 1;
+        }
+        i = 0;
+        while (i < src.RegCount) {
+            RegAdd(self, src.RegOrder.Get(i as int32));
+            i += 1;
+        }
+        self.CurrentTick = src.CurrentTick;
+        SetError(self, PerfOk, "");
+        return true;
+    }
+
+    fn Reset() {
+        self.FrameCount = 0;
+        self.Head = 0;
+        self.Dropped = 0;
+        self.RegCount = 0;
+        self.StackCount = 0;
+        self.CurrentTick = 0;
+        self.ScratchCount = 0;
+        self.OrderCount = 0;
+        self.AggStackCount = 0;
+        SetError(self, PerfOk, "");
+    }
+
+    fn AggSlot(id: string, reg: int64) -> PerfAgg {
+        var idx: int64 = -1;
+        var i: int64 = 0;
+        while (i < self.ScratchCount) {
+            if (self.shared.Get().Scratch.Get(i as int32).ScopeId == id) { idx = i; break; }
+            i += 1;
+        }
+        if (idx >= 0) { return self.shared.Get().Scratch.Get(idx as int32); }
+        if (self.ScratchCount < self.shared.Get().Scratch.Len() as int64) {
+            let a = self.shared.Get().Scratch.Get(self.ScratchCount as int32);
+            AggInit(a, id, reg);
+            self.ScratchCount += 1;
+            return a;
+        }
+        let a = new PerfAgg {
+            ScopeId: "", RegIndex: 0, SelfOps: 0, SelfBytes: 0, SelfAllocs: 0,
+            SelfCalls: 0, TotalOps: 0, TotalBytes: 0, TotalAllocs: 0, TotalCalls: 0,
+            Instances: 0, MaxOps: 0, AvgOps: 0, PctBps: 0,
+        };
+        AggInit(a, id, reg);
+        self.shared.Get().Scratch.Push(a);
+        self.ScratchCount += 1;
+        return a;
+    }
+
+    fn WalkSample(s: PerfSample) {
+        let named = s.ScopeId.Len() > 0;
+        var idx: int64 = -1;
+        if (named) {
+            let reg = RegAdd(self, s.ScopeId);
+            let a = AggSlot(self, s.ScopeId, reg);
+            idx = -1;
+            var i: int64 = 0;
+            while (i < self.ScratchCount) {
+                if (self.Scratch.Get(i as int32).ScopeId == s.ScopeId) { idx = i; break; }
+                i += 1;
+            }
+            a.SelfOps += s.Ops;
+            a.SelfBytes += s.Bytes;
+            a.SelfAllocs += s.Allocs;
+            a.SelfCalls += s.Calls;
+            a.TotalOps += s.Ops;
+            a.TotalBytes += s.Bytes;
+            a.TotalAllocs += s.Allocs;
+            a.TotalCalls += s.Calls;
+            a.Instances += 1;
+            var j: int64 = 0;
+            while (j < self.AggStackCount) {
+                let anc = self.Scratch.Get(self.AggStack.Get(j as int32) as int32);
+                anc.TotalOps += s.Ops;
+                anc.TotalBytes += s.Bytes;
+                anc.TotalAllocs += s.Allocs;
+                anc.TotalCalls += s.Calls;
+                j += 1;
+            }
+            let subtree = SubtreeSum(s, 0);
+            if (subtree > a.MaxOps) { a.MaxOps = subtree; }
+            if (self.AggStackCount < self.AggStack.Len() as int64) {
+                self.AggStack.Set(self.AggStackCount as int32, idx);
+            } else {
+                self.AggStack.Push(idx);
+            }
+            self.AggStackCount += 1;
+        }
+        var i: int64 = 0;
+        while (i < s.ChildCount) {
+            WalkSample(self, SampleAt(s, i));
+            i += 1;
+        }
+        if (named) { self.AggStackCount -= 1; }
+    }
+
+    fn OrderAdd(idx: int64) {
+        var j: int64 = 0;
+        while (j < self.OrderCount) {
+            if (AggBefore(self, idx, self.Order.Get(j as int32))) { break; }
+            j += 1;
+        }
+        var k = self.OrderCount;
+        while (k > j) {
+            let prev = self.Order.Get((k - 1) as int32);
+            if (k < self.Order.Len() as int64) { self.Order.Set(k as int32, prev); }
+            else { self.Order.Push(prev); }
+            k -= 1;
+        }
+        if (j < self.Order.Len() as int64) { self.Order.Set(j as int32, idx); }
+        else { self.Order.Push(idx); }
+        self.OrderCount += 1;
+    }
+
+    fn Aggregate() -> int64 {
+        self.ScratchCount = 0;
+        self.OrderCount = 0;
+        self.AggStackCount = 0;
+        var i: int64 = 0;
+        while (i < self.FrameCount) {
+            WalkSample(self, FrameAt(self, i).Root);
+            i += 1;
+        }
+        var grand: int64 = 0;
+        i = 0;
+        while (i < self.ScratchCount) {
+            grand += self.Scratch.Get(i as int32).SelfOps;
+            i += 1;
+        }
+        i = 0;
+        while (i < self.ScratchCount) {
+            let a = self.Scratch.Get(i as int32);
+            a.AvgOps = a.TotalOps / a.Instances;
+            if (grand > 0) { a.PctBps = a.SelfOps * 10000 / grand; }
+            OrderAdd(self, i);
+            i += 1;
+        }
+        return grand;
+    }
+
+    fn Advance() { self.Head = (self.Head + 1) % self.Capacity; }
+}
+
+class PerfReportStorage {
+    Entries: List<PerfAgg>;
 }
 
 pub class PerfReport {
+    shared: Rc<PerfReportStorage>;
     Header: string;           // first line, includes injected wall note slot
     Canonical: string;        // tree + table, independent of injected wall
     Text: string;             // full deterministic text
@@ -110,14 +449,30 @@ pub class PerfReport {
     InjectedWallMs: int64;
     HasInjectedWall: bool;
     Entries: List<PerfAgg>;   // snapshot for UI / editor preview
+
+    fn FinalizeReport() {
+        self.FrameHash = HashText(self.Canonical);
+        let wall = "";
+        var line = "wall-ms=";
+        if (self.HasInjectedWall) {
+            line = line + IntText(self.InjectedWallMs) + " (injected; display-only)";
+        } else {
+            line = line + "none (no injection; simulation unaffected)";
+        }
+        self.Text = self.Header + line + "\n" + self.Canonical
+            + "frame_hash=" + IntText(self.FrameHash) + "\n";
+    }
+
+    fn ReportSetWallMs(ms: int64) {
+        self.InjectedWallMs = ms;
+        self.HasInjectedWall = true;
+        FinalizeReport(self);
+    }
 }
 
 // ---- small helpers -----------------------------------------------------------
 
-fn SetError(p: PerfProfiler, code: int64, msg: string) {
-    p.LastCode = code;
-    p.LastError = msg;
-}
+fn SetError(p: PerfProfiler, code: int64, msg: string) { p.SetError(code, msg); }
 
 fn Reject(p: PerfProfiler, code: int64, msg: string) -> bool {
     SetError(p, code, msg);
@@ -193,42 +548,15 @@ pub fn PerfCapability() -> string {
 
 // ---- sample tree -------------------------------------------------------------
 
-fn SampleReset(s: PerfSample, id: string, tick: int64) {
-    s.ScopeId = id;
-    s.Tick = tick;
-    s.Ops = 0;
-    s.Bytes = 0;
-    s.Allocs = 0;
-    s.Calls = 0;
-    s.ChildCount = 0;
-}
+fn SampleReset(s: PerfSample, id: string, tick: int64) { s.SampleReset(id, tick); }
 
 fn SampleAt(s: PerfSample, i: int64) -> PerfSample {
-    return s.Children.Get(i as int32);
+    return s.childrenOwner.Get().items.Get(i as int32);
 }
 
-fn SampleChildAdd(parent: PerfSample, id: string, tick: int64) -> PerfSample {
-    if (parent.ChildCount < parent.Children.Len() as int64) {
-        let c = parent.Children.Get(parent.ChildCount as int32);
-        SampleReset(c, id, tick);
-        parent.ChildCount += 1;
-        return c;
-    }
-    let c = new PerfSample {
-        ScopeId: id, Tick: tick, Ops: 0, Bytes: 0, Allocs: 0, Calls: 0,
-        ChildCount: 0, Children: List.New(),
-    };
-    parent.Children.Push(c);
-    parent.ChildCount += 1;
-    return c;
-}
+fn SampleChildAdd(parent: PerfSample, id: string, tick: int64) -> PerfSample { return parent.SampleChildAdd(id, tick); }
 
-fn SampleAdd(s: PerfSample, ops: int64, bytes: int64, allocs: int64, calls: int64) {
-    s.Ops += ops;
-    s.Bytes += bytes;
-    s.Allocs += allocs;
-    s.Calls += calls;
-}
+fn SampleAdd(s: PerfSample, ops: int64, bytes: int64, allocs: int64, calls: int64) { s.SampleAdd(ops, bytes, allocs, calls); }
 
 fn SubtreeSum(s: PerfSample, which: int64) -> int64 {
     var v: int64 = 0;
@@ -258,10 +586,11 @@ pub fn SampleTotalBytes(s: PerfSample) -> int64 { return SubtreeSum(s, 1); }
 // ---- profiler lifecycle ------------------------------------------------------
 
 pub fn ProfilerNew(capacity: int64) -> PerfProfiler {
-    let p = new PerfProfiler {
-        Capacity: capacity, Frames: List.New(), FrameCount: 0, Head: 0, Dropped: 0,
+    let perfProfilerStorage = new PerfProfilerStorage { Scratch: List.New(), Frames: List.New() };
+    let p = new PerfProfiler { shared: Rc.New(perfProfilerStorage),
+        Capacity: capacity, Frames: perfProfilerStorage.Frames, FrameCount: 0, Head: 0, Dropped: 0,
         RegOrder: List.New(), RegCount: 0, Stack: List.New(), StackCount: 0,
-        CurrentTick: 0, Scratch: List.New(), ScratchCount: 0,
+        CurrentTick: 0, Scratch: perfProfilerStorage.Scratch, ScratchCount: 0,
         Order: List.New(), OrderCount: 0, AggStack: List.New(), AggStackCount: 0,
         LastCode: PerfOk, LastError: "", Ok: true,
     };
@@ -272,11 +601,12 @@ pub fn ProfilerNew(capacity: int64) -> PerfProfiler {
     }
     var i: int64 = 0;
     while (i < capacity) {
+        let children = new SampleChildren { items: List.New() };
         p.Frames.Push(new PerfFrame {
             Tick: 0, Sealed: false,
-            Root: new PerfSample {
+            Root: new PerfSample { childrenOwner: Rc.New(children),
                 ScopeId: "", Tick: 0, Ops: 0, Bytes: 0, Allocs: 0, Calls: 0,
-                ChildCount: 0, Children: List.New(),
+                ChildCount: 0, Children: children.items,
             },
         });
         i += 1;
@@ -293,115 +623,25 @@ fn RegFind(p: PerfProfiler, id: string) -> int64 {
     return -1;
 }
 
-fn RegAdd(p: PerfProfiler, id: string) -> int64 {
-    let found = RegFind(p, id);
-    if (found >= 0) { return found; }
-    var idx = p.RegCount;
-    if (idx < p.RegOrder.Len() as int64) {
-        p.RegOrder.Set(idx as int32, id);
-    } else {
-        p.RegOrder.Push(id);
-    }
-    p.RegCount += 1;
-    return idx;
-}
+fn RegAdd(p: PerfProfiler, id: string) -> int64 { return p.RegAdd(id); }
 
-fn FinishFrame(p: PerfProfiler, f: PerfFrame, tick: int64) -> PerfFrame {
-    p.Head = (p.Head + 1) % p.Capacity;
-    f.Tick = tick;
-    f.Sealed = false;
-    SampleReset(f.Root, "", tick);
-    return f;
-}
 
-fn RingPushFrame(p: PerfProfiler, tick: int64) -> PerfFrame {
-    if (p.FrameCount < p.Capacity) {
-        let f = p.Frames.Get(p.FrameCount as int32);
-        p.FrameCount += 1;
-        return FinishFrame(p, f, tick);
-    }
-    let f = p.Frames.Get(p.Head as int32);
-    p.Dropped += 1;
-    return FinishFrame(p, f, tick);
-}
+fn RingPushFrame(p: PerfProfiler, tick: int64) -> PerfFrame { return p.RingPushFrame(tick); }
 
 fn FrameAt(p: PerfProfiler, i: int64) -> PerfFrame {
-    if (p.FrameCount < p.Capacity) { return p.Frames.Get(i as int32); }
+    if (p.FrameCount < p.Capacity) { return p.shared.Get().Frames.Get(i as int32); }
     let idx = (p.Head + i) % p.Capacity;
-    return p.Frames.Get(idx as int32);
+    return p.shared.Get().Frames.Get(idx as int32);
 }
 
-fn PushStack(p: PerfProfiler, s: PerfSample) {
-    if (p.StackCount < p.Stack.Len() as int64) {
-        p.Stack.Set(p.StackCount as int32, s);
-    } else {
-        p.Stack.Push(s);
-    }
-    p.StackCount += 1;
-}
 
-pub fn BeginFrame(p: PerfProfiler, tick: int64) -> bool {
-    if (p.Ok == false) { return false; }
-    if (p.StackCount > 0) {
-        return Reject(p, PerfErrFrame, "perf debugger: cannot begin frame inside an open scope");
-    }
-    if (tick < 0) {
-        return Reject(p, PerfErrTick, "perf debugger: tick must be >= 0");
-    }
-    let f = RingPushFrame(p, tick);
-    p.CurrentTick = tick;
-    PushStack(p, f.Root);
-    SetError(p, PerfOk, "");
-    return true;
-}
+pub fn BeginFrame(p: PerfProfiler, tick: int64) -> bool { return p.BeginFrame(tick); }
 
-pub fn EndFrame(p: PerfProfiler) -> bool {
-    if (p.Ok == false) { return false; }
-    if (p.StackCount != 1) {
-        return Reject(p, PerfErrStack, "perf debugger: close scopes before ending frame");
-    }
-    if (p.FrameCount == 0) {
-        return Reject(p, PerfErrFrame, "perf debugger: no open frame");
-    }
-    let idx = (p.Head - 1 + p.Capacity) % p.Capacity;
-    p.Frames.Get(idx as int32).Sealed = true;
-    p.StackCount -= 1;
-    SetError(p, PerfOk, "");
-    return true;
-}
+pub fn EndFrame(p: PerfProfiler) -> bool { return p.EndFrame(); }
 
-pub fn BeginScope(p: PerfProfiler, id: string, tick: int64) -> bool {
-    if (p.Ok == false) { return false; }
-    if (id.Len() == 0) {
-        return Reject(p, PerfErrScope, "perf debugger: scope id must not be empty");
-    }
-    if (p.StackCount == 0) {
-        if (tick < 0) {
-            return Reject(p, PerfErrTick, "perf debugger: tick must be >= 0");
-        }
-        let f = RingPushFrame(p, tick);
-        p.CurrentTick = tick;
-        PushStack(p, f.Root);
-    } else if (tick != p.CurrentTick) {
-        return Reject(p, PerfErrTickMismatch, "perf debugger: nested scope tick must match frame tick");
-    }
-    let parent = p.Stack.Get((p.StackCount - 1) as int32);
-    let s = SampleChildAdd(parent, id, p.CurrentTick);
-    PushStack(p, s);
-    RegAdd(p, id);
-    SetError(p, PerfOk, "");
-    return true;
-}
+pub fn BeginScope(p: PerfProfiler, id: string, tick: int64) -> bool { return p.BeginScope(id, tick); }
 
-pub fn EndScope(p: PerfProfiler) -> bool {
-    if (p.Ok == false) { return false; }
-    if (p.StackCount <= 1) {
-        return Reject(p, PerfErrStack, "perf debugger: no open scope");
-    }
-    p.StackCount -= 1;
-    SetError(p, PerfOk, "");
-    return true;
-}
+pub fn EndScope(p: PerfProfiler) -> bool { return p.EndScope(); }
 
 pub fn Record(p: PerfProfiler, ops: int64, bytes: int64, allocs: int64, calls: int64) -> bool {
     if (p.Ok == false) { return false; }
@@ -417,55 +657,11 @@ pub fn Record(p: PerfProfiler, ops: int64, bytes: int64, allocs: int64, calls: i
     return true;
 }
 
-fn CloneSample(src: PerfSample, dst: PerfSample) {
-    SampleReset(dst, src.ScopeId, src.Tick);
-    dst.Ops = src.Ops;
-    dst.Bytes = src.Bytes;
-    dst.Allocs = src.Allocs;
-    dst.Calls = src.Calls;
-    var i: int64 = 0;
-    while (i < src.ChildCount) {
-        let c = SampleChildAdd(dst, "", src.Tick);
-        CloneSample(SampleAt(src, i), c);
-        i += 1;
-    }
-}
+fn CloneSample(src: PerfSample, dst: PerfSample) { dst.CloneSample(src); }
 
-pub fn Merge(dst: PerfProfiler, src: PerfProfiler) -> bool {
-    if (dst.Ok == false || src.Ok == false) {
-        SetError(dst, PerfErrState, "perf debugger: cannot merge an invalid profiler");
-        return false;
-    }
-    var i: int64 = 0;
-    while (i < src.FrameCount) {
-        let sf = FrameAt(src, i);
-        let df = RingPushFrame(dst, sf.Tick);
-        CloneSample(sf.Root, df.Root);
-        df.Sealed = sf.Sealed;
-        i += 1;
-    }
-    i = 0;
-    while (i < src.RegCount) {
-        RegAdd(dst, src.RegOrder.Get(i as int32));
-        i += 1;
-    }
-    dst.CurrentTick = src.CurrentTick;
-    SetError(dst, PerfOk, "");
-    return true;
-}
+pub fn Merge(dst: PerfProfiler, src: PerfProfiler) -> bool { return dst.Merge(src); }
 
-pub fn Reset(p: PerfProfiler) {
-    p.FrameCount = 0;
-    p.Head = 0;
-    p.Dropped = 0;
-    p.RegCount = 0;
-    p.StackCount = 0;
-    p.CurrentTick = 0;
-    p.ScratchCount = 0;
-    p.OrderCount = 0;
-    p.AggStackCount = 0;
-    SetError(p, PerfOk, "");
-}
+pub fn Reset(p: PerfProfiler) { p.Reset(); }
 
 // ---- inspection --------------------------------------------------------------
 
@@ -485,94 +681,11 @@ pub fn ProfilerFrameSealed(p: PerfProfiler, i: int64) -> bool { return FrameAt(p
 
 // ---- aggregation -------------------------------------------------------------
 
-fn AggInit(a: PerfAgg, id: string, reg: int64) {
-    a.ScopeId = id;
-    a.RegIndex = reg;
-    a.SelfOps = 0;
-    a.SelfBytes = 0;
-    a.SelfAllocs = 0;
-    a.SelfCalls = 0;
-    a.TotalOps = 0;
-    a.TotalBytes = 0;
-    a.TotalAllocs = 0;
-    a.TotalCalls = 0;
-    a.Instances = 0;
-    a.MaxOps = 0;
-    a.AvgOps = 0;
-    a.PctBps = 0;
-}
+fn AggInit(a: PerfAgg, id: string, reg: int64) { a.AggInit(id, reg); }
 
-fn AggSlot(p: PerfProfiler, id: string, reg: int64) -> PerfAgg {
-    var idx: int64 = -1;
-    var i: int64 = 0;
-    while (i < p.ScratchCount) {
-        if (p.Scratch.Get(i as int32).ScopeId == id) { idx = i; break; }
-        i += 1;
-    }
-    if (idx >= 0) { return p.Scratch.Get(idx as int32); }
-    if (p.ScratchCount < p.Scratch.Len() as int64) {
-        let a = p.Scratch.Get(p.ScratchCount as int32);
-        AggInit(a, id, reg);
-        p.ScratchCount += 1;
-        return a;
-    }
-    let a = new PerfAgg {
-        ScopeId: "", RegIndex: 0, SelfOps: 0, SelfBytes: 0, SelfAllocs: 0,
-        SelfCalls: 0, TotalOps: 0, TotalBytes: 0, TotalAllocs: 0, TotalCalls: 0,
-        Instances: 0, MaxOps: 0, AvgOps: 0, PctBps: 0,
-    };
-    AggInit(a, id, reg);
-    p.Scratch.Push(a);
-    p.ScratchCount += 1;
-    return a;
-}
+fn AggSlot(p: PerfProfiler, id: string, reg: int64) -> PerfAgg { return p.AggSlot(id, reg); }
 
-fn WalkSample(p: PerfProfiler, s: PerfSample) {
-    let named = s.ScopeId.Len() > 0;
-    var idx: int64 = -1;
-    if (named) {
-        let reg = RegAdd(p, s.ScopeId);
-        let a = AggSlot(p, s.ScopeId, reg);
-        idx = -1;
-        var i: int64 = 0;
-        while (i < p.ScratchCount) {
-            if (p.Scratch.Get(i as int32).ScopeId == s.ScopeId) { idx = i; break; }
-            i += 1;
-        }
-        a.SelfOps += s.Ops;
-        a.SelfBytes += s.Bytes;
-        a.SelfAllocs += s.Allocs;
-        a.SelfCalls += s.Calls;
-        a.TotalOps += s.Ops;
-        a.TotalBytes += s.Bytes;
-        a.TotalAllocs += s.Allocs;
-        a.TotalCalls += s.Calls;
-        a.Instances += 1;
-        var j: int64 = 0;
-        while (j < p.AggStackCount) {
-            let anc = p.Scratch.Get(p.AggStack.Get(j as int32) as int32);
-            anc.TotalOps += s.Ops;
-            anc.TotalBytes += s.Bytes;
-            anc.TotalAllocs += s.Allocs;
-            anc.TotalCalls += s.Calls;
-            j += 1;
-        }
-        let subtree = SubtreeSum(s, 0);
-        if (subtree > a.MaxOps) { a.MaxOps = subtree; }
-        if (p.AggStackCount < p.AggStack.Len() as int64) {
-            p.AggStack.Set(p.AggStackCount as int32, idx);
-        } else {
-            p.AggStack.Push(idx);
-        }
-        p.AggStackCount += 1;
-    }
-    var i: int64 = 0;
-    while (i < s.ChildCount) {
-        WalkSample(p, SampleAt(s, i));
-        i += 1;
-    }
-    if (named) { p.AggStackCount -= 1; }
-}
+fn WalkSample(p: PerfProfiler, s: PerfSample) { p.WalkSample(s); }
 
 fn AggBefore(p: PerfProfiler, ai: int64, bi: int64) -> bool {
     let a = p.Scratch.Get(ai as int32);
@@ -581,49 +694,9 @@ fn AggBefore(p: PerfProfiler, ai: int64, bi: int64) -> bool {
     return a.RegIndex < b.RegIndex;
 }
 
-fn OrderAdd(p: PerfProfiler, idx: int64) {
-    var j: int64 = 0;
-    while (j < p.OrderCount) {
-        if (AggBefore(p, idx, p.Order.Get(j as int32))) { break; }
-        j += 1;
-    }
-    var k = p.OrderCount;
-    while (k > j) {
-        let prev = p.Order.Get((k - 1) as int32);
-        if (k < p.Order.Len() as int64) { p.Order.Set(k as int32, prev); }
-        else { p.Order.Push(prev); }
-        k -= 1;
-    }
-    if (j < p.Order.Len() as int64) { p.Order.Set(j as int32, idx); }
-    else { p.Order.Push(idx); }
-    p.OrderCount += 1;
-}
+fn OrderAdd(p: PerfProfiler, idx: int64) { p.OrderAdd(idx); }
 
-fn Aggregate(p: PerfProfiler) -> int64 {
-    p.ScratchCount = 0;
-    p.OrderCount = 0;
-    p.AggStackCount = 0;
-    var i: int64 = 0;
-    while (i < p.FrameCount) {
-        WalkSample(p, FrameAt(p, i).Root);
-        i += 1;
-    }
-    var grand: int64 = 0;
-    i = 0;
-    while (i < p.ScratchCount) {
-        grand += p.Scratch.Get(i as int32).SelfOps;
-        i += 1;
-    }
-    i = 0;
-    while (i < p.ScratchCount) {
-        let a = p.Scratch.Get(i as int32);
-        a.AvgOps = a.TotalOps / a.Instances;
-        if (grand > 0) { a.PctBps = a.SelfOps * 10000 / grand; }
-        OrderAdd(p, i);
-        i += 1;
-    }
-    return grand;
-}
+fn Aggregate(p: PerfProfiler) -> int64 { return p.Aggregate(); }
 
 // ---- report ------------------------------------------------------------------
 
@@ -653,18 +726,7 @@ fn TreeLines(s: PerfSample, depth: int64) -> string {
     return out;
 }
 
-fn FinalizeReport(r: PerfReport) {
-    r.FrameHash = HashText(r.Canonical);
-    let wall = "";
-    var line = "wall-ms=";
-    if (r.HasInjectedWall) {
-        line = line + IntText(r.InjectedWallMs) + " (injected; display-only)";
-    } else {
-        line = line + "none (no injection; simulation unaffected)";
-    }
-    r.Text = r.Header + line + "\n" + r.Canonical
-        + "frame_hash=" + IntText(r.FrameHash) + "\n";
-}
+fn FinalizeReport(r: PerfReport) { r.FinalizeReport(); }
 
 pub fn ReportBuild(p: PerfProfiler) -> PerfReport {
     let grand = Aggregate(p);
@@ -674,11 +736,12 @@ pub fn ReportBuild(p: PerfProfiler) -> PerfReport {
         tick_first = FrameAt(p, 0).Tick;
         tick_last = FrameAt(p, p.FrameCount - 1).Tick;
     }
-    let r = new PerfReport {
+    let perfReportStorage = new PerfReportStorage { Entries: List.New() };
+    let r = new PerfReport { shared: Rc.New(perfReportStorage),
         Header: "", Canonical: "", Text: "", FrameHash: 0,
         Frames: p.FrameCount, Dropped: p.Dropped,
         TickFirst: tick_first, TickLast: tick_last, TotalSelfOps: grand,
-        InjectedWallMs: 0, HasInjectedWall: false, Entries: List.New(),
+        InjectedWallMs: 0, HasInjectedWall: false, Entries: perfReportStorage.Entries,
     };
     r.Header = "perf-report v1 frames=" + IntText(r.Frames)
         + " dropped=" + IntText(r.Dropped)
@@ -725,11 +788,7 @@ pub fn ReportBuild(p: PerfProfiler) -> PerfReport {
     return r;
 }
 
-pub fn ReportSetWallMs(r: PerfReport, ms: int64) {
-    r.InjectedWallMs = ms;
-    r.HasInjectedWall = true;
-    FinalizeReport(r);
-}
+pub fn ReportSetWallMs(r: PerfReport, ms: int64) { r.ReportSetWallMs(ms); }
 
 pub fn ReportText(r: PerfReport) -> string { return r.Text; }
 pub fn ReportExport(r: PerfReport) -> string { return r.Text; }
@@ -737,7 +796,7 @@ pub fn ReportCanonical(r: PerfReport) -> string { return r.Canonical; }
 pub fn ReportFrameHash(r: PerfReport) -> int64 { return r.FrameHash; }
 pub fn ReportHash(r: PerfReport) -> int64 { return r.FrameHash; }
 pub fn ReportEntryCount(r: PerfReport) -> int64 { return r.Entries.Len(); }
-pub fn ReportEntryAt(r: PerfReport, i: int64) -> PerfAgg { return r.Entries.Get(i as int32); }
+pub fn ReportEntryAt(r: PerfReport, i: int64) -> PerfAgg { return r.shared.Get().Entries.Get(i as int32); }
 pub fn ReportInjectedWallMs(r: PerfReport) -> int64 { return r.InjectedWallMs; }
 pub fn ReportHasInjectedWall(r: PerfReport) -> bool { return r.HasInjectedWall; }
 pub fn ReportFrames(r: PerfReport) -> int64 { return r.Frames; }
@@ -787,36 +846,38 @@ class FlameWalk {
     width: int64;
     total: int64;
     text: string;
+
+    fn FlameAscii(s: PerfSample, depth: int64) -> string {
+        if (self.left <= 0) { return ""; }
+        self.left -= 1;
+        let total = SubtreeSum(s, 0);
+        var bar: int64 = 0;
+        if (self.total > 0) {
+            bar = total * self.width / self.total;
+            if (bar < 0) { bar = 0; }
+        }
+        var name = s.ScopeId;
+        if (name.Len() == 0) { name = "(frame)"; }
+        var hashes = "";
+        var k: int64 = 0;
+        while (k < bar) {
+            hashes = hashes + "#";
+            k += 1;
+        }
+        var out = IndentText(depth) + name
+            + " self=" + IntText(s.Ops)
+            + " total=" + IntText(total)
+            + " |" + hashes + "|\n";
+        var i: int64 = 0;
+        while (i < s.ChildCount) {
+            out = out + FlameAscii(SampleAt(s, i), depth + 1, self);
+            i += 1;
+        }
+        return out;
+    }
 }
 
-fn FlameAscii(s: PerfSample, depth: int64, st: FlameWalk) -> string {
-    if (st.left <= 0) { return ""; }
-    st.left -= 1;
-    let total = SubtreeSum(s, 0);
-    var bar: int64 = 0;
-    if (st.total > 0) {
-        bar = total * st.width / st.total;
-        if (bar < 0) { bar = 0; }
-    }
-    var name = s.ScopeId;
-    if (name.Len() == 0) { name = "(frame)"; }
-    var hashes = "";
-    var k: int64 = 0;
-    while (k < bar) {
-        hashes = hashes + "#";
-        k += 1;
-    }
-    var out = IndentText(depth) + name
-        + " self=" + IntText(s.Ops)
-        + " total=" + IntText(total)
-        + " |" + hashes + "|\n";
-    var i: int64 = 0;
-    while (i < s.ChildCount) {
-        out = out + FlameAscii(SampleAt(s, i), depth + 1, st);
-        i += 1;
-    }
-    return out;
-}
+fn FlameAscii(s: PerfSample, depth: int64, st: FlameWalk) -> string { return st.FlameAscii(s, depth); }
 
 pub fn FlameGraph(p: PerfProfiler, width: int64, maxRows: int64) -> string {
     var w = width;

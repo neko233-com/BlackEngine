@@ -29,7 +29,12 @@ pub class TrailRibbonVertex {
     alpha: int64; // 0..255, already faded
 }
 
+class TrailRibbonStorage {
+    verts: List<TrailRibbonVertex>;
+}
+
 pub class TrailRibbon {
+    shared: Rc<TrailRibbonStorage>;
     capacity: int64; // max centerline points kept from the trail
     count: int64; // points built this call (<= capacity)
     segments: int64; // non-degenerate quads (segments)
@@ -38,6 +43,200 @@ pub class TrailRibbon {
     max_miter: float64; // miter scale clamp (>= 1)
     verts: List<TrailRibbonVertex>; // 2 * capacity, reused
     valid: List<int64>; // capacity segment flags, reused
+
+    fn TrailRibbonSetMaxMiter(m: float64) {
+        var v = m;
+        if (v < 1.0) {
+            v = 1.0;
+        }
+        if (v > 8.0) {
+            v = 8.0;
+        }
+        self.max_miter = v;
+    }
+
+    fn SetVertex(idx: int64, x: float64, y: float64, u: float64,
+                 v: float64, width: float64, color: int64, alpha: int64) {
+        let p = self.verts.Get(idx as int32);
+        p.x = x;
+        p.y = y;
+        p.u = u;
+        p.v = v;
+        p.width = width;
+        p.color = color;
+        p.alpha = alpha;
+    }
+
+    fn TrailRibbonBuild(t: trail.Trail) -> int64 {
+        self.count = 0;
+        self.segments = 0;
+        self.triangles = 0;
+        self.total_length = 0.0;
+
+        let total = trail.TrailCount(t);
+        if (total <= 0) {
+            return 0;
+        }
+        var n = total;
+        if (n > self.capacity) {
+            n = self.capacity;
+        }
+        let start = total - n;
+
+        // Pass 1: total centerline arc length (used for u).
+        var len = 0.0;
+        var k: int64 = 1;
+        while (k < n) {
+            let a = trail.TrailPointAt(t, start + k - 1);
+            let b = trail.TrailPointAt(t, start + k);
+            len += Dist(a.x, a.y, b.x, b.y);
+            k += 1;
+        }
+        self.total_length = len;
+
+        // Pass 2: emit left/right vertices and segment validity.
+        var cum = 0.0;
+        var prev_x = 0.0;
+        var prev_y = 0.0;
+        var prev_w = 0.0;
+        k = 0;
+        while (k < n) {
+            let p = trail.TrailPointAt(t, start + k);
+            let fade = trail.TrailPointFade(p);
+            var w = p.width * fade;
+            if (w < 0.0) {
+                w = 0.0;
+            }
+            let half = w * 0.5;
+
+            // Incoming / outgoing unit tangents. Duplicate points leave the
+            // corresponding flag false so joins fall back instead of going NaN.
+            var dpx = 0.0;
+            var dpy = 0.0;
+            var has_prev = false;
+            if (k > 0) {
+                let a = trail.TrailPointAt(t, start + k - 1);
+                let dx = p.x - a.x;
+                let dy = p.y - a.y;
+                let d = Math.Sqrt(dx * dx + dy * dy);
+                if (d > 1e-9) {
+                    dpx = dx / d;
+                    dpy = dy / d;
+                    has_prev = true;
+                }
+            }
+            var dnx = 0.0;
+            var dny = 0.0;
+            var has_next = false;
+            if (k < n - 1) {
+                let b = trail.TrailPointAt(t, start + k + 1);
+                let dx = b.x - p.x;
+                let dy = b.y - p.y;
+                let d = Math.Sqrt(dx * dx + dy * dy);
+                if (d > 1e-9) {
+                    dnx = dx / d;
+                    dny = dy / d;
+                    has_next = true;
+                }
+            }
+
+            // Miter join: average the two segment normals, scale by 1/cos(theta/2)
+            // and clamp the scale so a sharp turn cannot spike to infinity.
+            var ox = 0.0;
+            var oy = 0.0;
+            if (has_prev && has_next) {
+                let npx = -dpy;
+                let npy = dpx;
+                let nnx = -dny;
+                let nny = dnx;
+                var mx = npx + nnx;
+                var my = npy + nny;
+                let ml = Math.Sqrt(mx * mx + my * my);
+                if (ml < 1e-9) {
+                    // Exact reversal: no meaningful miter, use the outgoing normal.
+                    ox = nnx * half;
+                    oy = nny * half;
+                } else {
+                    mx = mx / ml;
+                    my = my / ml;
+                    var denom = mx * nnx + my * nny;
+                    if (denom < 1e-9) {
+                        denom = 1e-9;
+                    }
+                    var scale = 1.0 / denom;
+                    if (scale < 1.0) {
+                        scale = 1.0;
+                    }
+                    if (scale > self.max_miter) {
+                        scale = self.max_miter;
+                    }
+                    ox = mx * half * scale;
+                    oy = my * half * scale;
+                }
+            } else if (has_next) {
+                ox = -dny * half;
+                oy = dnx * half;
+            } else if (has_prev) {
+                ox = -dpy * half;
+                oy = dpx * half;
+            } else {
+                // Fully collapsed centerline: a deterministic vertical fallback.
+                ox = 0.0;
+                oy = half;
+            }
+
+            var uu = 0.0;
+            if (len > 0.0) {
+                uu = cum / len;
+            } else if (n > 1) {
+                uu = (k as float64) / ((n - 1) as float64);
+            }
+            if (uu < 0.0) {
+                uu = 0.0;
+            }
+            if (uu > 1.0) {
+                uu = 1.0;
+            }
+
+            let col = trail.TrailColorFade(p.color, fade);
+            let af = fade * 255.0;
+            var alpha = af as int64;
+            if (alpha < 0) {
+                alpha = 0;
+            }
+            if (alpha > 255) {
+                alpha = 255;
+            }
+
+            let li = k * 2;
+            SetVertex(self, li, p.x + ox, p.y + oy, uu, 0.0, w, col, alpha);
+            SetVertex(self, li + 1, p.x - ox, p.y - oy, uu, 1.0, w, col, alpha);
+
+            if (k > 0) {
+                let seg_len = Dist(prev_x, prev_y, p.x, p.y);
+                var ok: int64 = 0;
+                if (seg_len > 1e-9 && (prev_w > 0.0 || w > 0.0)) {
+                    ok = 1;
+                    self.segments += 1;
+                }
+                self.valid.Set((k - 1) as int32, ok);
+            }
+
+            prev_x = p.x;
+            prev_y = p.y;
+            prev_w = w;
+
+            if (k < n - 1) {
+                let b = trail.TrailPointAt(t, start + k + 1);
+                cum += Dist(p.x, p.y, b.x, b.y);
+            }
+            k += 1;
+        }
+
+        self.count = n;
+        self.triangles = self.segments * 2;
+        return self.segments;
+    }
 }
 
 pub fn TrailRibbonNew(capacity: int64) -> TrailRibbon {
@@ -59,14 +258,15 @@ pub fn TrailRibbonNew(capacity: int64) -> TrailRibbon {
         valid.Push(0);
         j += 1;
     }
-    return new TrailRibbon {
+    let trailRibbonStorage = new TrailRibbonStorage { verts: verts };
+    return new TrailRibbon { shared: Rc.New(trailRibbonStorage),
         capacity: cap,
         count: 0,
         segments: 0,
         triangles: 0,
         total_length: 0.0,
         max_miter: 2.0,
-        verts: verts,
+        verts: trailRibbonStorage.verts,
         valid: valid,
     };
 }
@@ -98,16 +298,7 @@ pub fn TrailRibbonTotalLength(r: TrailRibbon) -> float64 {
 
 // Clamp the miter scale into [1, 8]; 1 disables extension, higher values allow
 // longer spikes on sharp turns. Default is 2.
-pub fn TrailRibbonSetMaxMiter(r: TrailRibbon, m: float64) {
-    var v = m;
-    if (v < 1.0) {
-        v = 1.0;
-    }
-    if (v > 8.0) {
-        v = 8.0;
-    }
-    r.max_miter = v;
-}
+pub fn TrailRibbonSetMaxMiter(r: TrailRibbon, m: float64) { r.TrailRibbonSetMaxMiter(m); }
 
 // 0-based vertex index in [0, 2 * count). Left/right pairs sit at 2k / 2k+1.
 pub fn TrailRibbonVertexAt(r: TrailRibbon, i: int64) -> TrailRibbonVertex {
@@ -122,7 +313,7 @@ pub fn TrailRibbonVertexAt(r: TrailRibbon, i: int64) -> TrailRibbonVertex {
     if (last < 0) {
         k = 0;
     }
-    return r.verts.Get(k as int32);
+    return r.shared.Get().verts.Get(k as int32);
 }
 
 // Whether segment `s` (between points s and s+1) is drawable.
@@ -134,16 +325,7 @@ pub fn TrailRibbonSegmentValid(r: TrailRibbon, s: int64) -> bool {
 }
 
 fn SetVertex(r: TrailRibbon, idx: int64, x: float64, y: float64, u: float64,
-             v: float64, width: float64, color: int64, alpha: int64) {
-    let p = r.verts.Get(idx as int32);
-    p.x = x;
-    p.y = y;
-    p.u = u;
-    p.v = v;
-    p.width = width;
-    p.color = color;
-    p.alpha = alpha;
-}
+             v: float64, width: float64, color: int64, alpha: int64) { r.SetVertex(idx, x, y, u, v, width, color, alpha); }
 
 fn Dist(ax: float64, ay: float64, bx: float64, by: float64) -> float64 {
     let dx = bx - ax;
@@ -153,176 +335,7 @@ fn Dist(ax: float64, ay: float64, bx: float64, by: float64) -> float64 {
 
 // Build oriented ribbon geometry from the newest `capacity` live points.
 // Returns the segment count. Never allocates: all slots exist from New.
-pub fn TrailRibbonBuild(t: trail.Trail, r: TrailRibbon) -> int64 {
-    r.count = 0;
-    r.segments = 0;
-    r.triangles = 0;
-    r.total_length = 0.0;
-
-    let total = trail.TrailCount(t);
-    if (total <= 0) {
-        return 0;
-    }
-    var n = total;
-    if (n > r.capacity) {
-        n = r.capacity;
-    }
-    let start = total - n;
-
-    // Pass 1: total centerline arc length (used for u).
-    var len = 0.0;
-    var k: int64 = 1;
-    while (k < n) {
-        let a = trail.TrailPointAt(t, start + k - 1);
-        let b = trail.TrailPointAt(t, start + k);
-        len += Dist(a.x, a.y, b.x, b.y);
-        k += 1;
-    }
-    r.total_length = len;
-
-    // Pass 2: emit left/right vertices and segment validity.
-    var cum = 0.0;
-    var prev_x = 0.0;
-    var prev_y = 0.0;
-    var prev_w = 0.0;
-    k = 0;
-    while (k < n) {
-        let p = trail.TrailPointAt(t, start + k);
-        let fade = trail.TrailPointFade(p);
-        var w = p.width * fade;
-        if (w < 0.0) {
-            w = 0.0;
-        }
-        let half = w * 0.5;
-
-        // Incoming / outgoing unit tangents. Duplicate points leave the
-        // corresponding flag false so joins fall back instead of going NaN.
-        var dpx = 0.0;
-        var dpy = 0.0;
-        var has_prev = false;
-        if (k > 0) {
-            let a = trail.TrailPointAt(t, start + k - 1);
-            let dx = p.x - a.x;
-            let dy = p.y - a.y;
-            let d = Math.Sqrt(dx * dx + dy * dy);
-            if (d > 1e-9) {
-                dpx = dx / d;
-                dpy = dy / d;
-                has_prev = true;
-            }
-        }
-        var dnx = 0.0;
-        var dny = 0.0;
-        var has_next = false;
-        if (k < n - 1) {
-            let b = trail.TrailPointAt(t, start + k + 1);
-            let dx = b.x - p.x;
-            let dy = b.y - p.y;
-            let d = Math.Sqrt(dx * dx + dy * dy);
-            if (d > 1e-9) {
-                dnx = dx / d;
-                dny = dy / d;
-                has_next = true;
-            }
-        }
-
-        // Miter join: average the two segment normals, scale by 1/cos(theta/2)
-        // and clamp the scale so a sharp turn cannot spike to infinity.
-        var ox = 0.0;
-        var oy = 0.0;
-        if (has_prev && has_next) {
-            let npx = -dpy;
-            let npy = dpx;
-            let nnx = -dny;
-            let nny = dnx;
-            var mx = npx + nnx;
-            var my = npy + nny;
-            let ml = Math.Sqrt(mx * mx + my * my);
-            if (ml < 1e-9) {
-                // Exact reversal: no meaningful miter, use the outgoing normal.
-                ox = nnx * half;
-                oy = nny * half;
-            } else {
-                mx = mx / ml;
-                my = my / ml;
-                var denom = mx * nnx + my * nny;
-                if (denom < 1e-9) {
-                    denom = 1e-9;
-                }
-                var scale = 1.0 / denom;
-                if (scale < 1.0) {
-                    scale = 1.0;
-                }
-                if (scale > r.max_miter) {
-                    scale = r.max_miter;
-                }
-                ox = mx * half * scale;
-                oy = my * half * scale;
-            }
-        } else if (has_next) {
-            ox = -dny * half;
-            oy = dnx * half;
-        } else if (has_prev) {
-            ox = -dpy * half;
-            oy = dpx * half;
-        } else {
-            // Fully collapsed centerline: a deterministic vertical fallback.
-            ox = 0.0;
-            oy = half;
-        }
-
-        var uu = 0.0;
-        if (len > 0.0) {
-            uu = cum / len;
-        } else if (n > 1) {
-            uu = (k as float64) / ((n - 1) as float64);
-        }
-        if (uu < 0.0) {
-            uu = 0.0;
-        }
-        if (uu > 1.0) {
-            uu = 1.0;
-        }
-
-        let col = trail.TrailColorFade(p.color, fade);
-        let af = fade * 255.0;
-        var alpha = af as int64;
-        if (alpha < 0) {
-            alpha = 0;
-        }
-        if (alpha > 255) {
-            alpha = 255;
-        }
-
-        let li = k * 2;
-        SetVertex(r, li, p.x + ox, p.y + oy, uu, 0.0, w, col, alpha);
-        SetVertex(r, li + 1, p.x - ox, p.y - oy, uu, 1.0, w, col, alpha);
-
-        if (k > 0) {
-            let seg_len = Dist(prev_x, prev_y, p.x, p.y);
-            var ok: int64 = 0;
-            if (seg_len > 1e-9 && (prev_w > 0.0 || w > 0.0)) {
-                ok = 1;
-                r.segments += 1;
-            }
-            r.valid.Set((k - 1) as int32, ok);
-        }
-
-        prev_x = p.x;
-        prev_y = p.y;
-        prev_w = w;
-
-        if (k < n - 1) {
-            let b = trail.TrailPointAt(t, start + k + 1);
-            cum += Dist(p.x, p.y, b.x, b.y);
-        }
-        k += 1;
-    }
-
-    r.count = n;
-    r.triangles = r.segments * 2;
-    return r.segments;
-}
+pub fn TrailRibbonBuild(t: trail.Trail, r: TrailRibbon) -> int64 { return r.TrailRibbonBuild(t); }
 
 fn Edge(ax: float64, ay: float64, bx: float64, by: float64, px: float64, py: float64) -> float64 {
     return (bx - ax) * (py - ay) - (by - ay) * (px - ax);

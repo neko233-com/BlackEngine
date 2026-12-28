@@ -261,6 +261,28 @@ pub class RigidBody {
     Ccd: bool;
     ShapeId: int64;
     MaterialId: int64;
+
+    fn BodySetMass(mass: int64, inertia: int64) -> OpResult {
+        if (self.BodyType == BODY_DYNAMIC) {
+            if (mass < MIN_MASS || mass > MAX_MASS || inertia < MIN_MASS || inertia > MAX_MASS) {
+                return OpFail("physics: dynamic body mass/inertia out of range");
+            }
+        } else {
+            if (mass != 0 || inertia != 0) {
+                return OpFail("physics: non-dynamic body must have zero mass and inertia");
+            }
+        }
+        self.Mass = mass;
+        self.Inertia = inertia;
+        if (mass == 0) {
+            self.InvMass = 0;
+            self.InvInertia = 0;
+        } else {
+            self.InvMass = Q2 / mass;
+            self.InvInertia = Q2 / inertia;
+        }
+        return OpOk();
+    }
 }
 
 pub fn BodyNew(id: int64, bodyType: int64, dim: int64) -> RigidBody {
@@ -309,27 +331,7 @@ pub fn BodyValidate(b: RigidBody) -> string {
     return QuatFixedValidate(b.Rotation3);
 }
 
-pub fn BodySetMass(b: RigidBody, mass: int64, inertia: int64) -> OpResult {
-    if (b.BodyType == BODY_DYNAMIC) {
-        if (mass < MIN_MASS || mass > MAX_MASS || inertia < MIN_MASS || inertia > MAX_MASS) {
-            return OpFail("physics: dynamic body mass/inertia out of range");
-        }
-    } else {
-        if (mass != 0 || inertia != 0) {
-            return OpFail("physics: non-dynamic body must have zero mass and inertia");
-        }
-    }
-    b.Mass = mass;
-    b.Inertia = inertia;
-    if (mass == 0) {
-        b.InvMass = 0;
-        b.InvInertia = 0;
-    } else {
-        b.InvMass = Q2 / mass;
-        b.InvInertia = Q2 / inertia;
-    }
-    return OpOk();
-}
+pub fn BodySetMass(b: RigidBody, mass: int64, inertia: int64) -> OpResult { return b.BodySetMass(mass, inertia); }
 
 pub fn BodyClone(b: RigidBody) -> RigidBody {
     let c = BodyNew(b.Id, b.BodyType, b.Dim);
@@ -628,23 +630,36 @@ pub fn ContactPointLess(a: ContactPoint, b: ContactPoint) -> bool {
     return false;
 }
 
-pub fn ContactPointSort(points: List<ContactPoint>) {
-    let n = points.Len();
-    var i: int64 = 1;
-    while (i < n) {
-        let key = points.Get(i as int32);
-        var j = i - 1;
-        while (j >= 0) {
-            if (!ContactPointLess(key, points.Get(j as int32))) { break; }
-            points.Set((j + 1) as int32, points.Get(j as int32));
-            j -= 1;
+class ListContactPointWriter {
+    points: List<ContactPoint>;
+
+    fn ContactPointSort() {
+        let n = self.points.Len();
+        var i: int64 = 1;
+        while (i < n) {
+            let key = self.points.Get(i as int32);
+            var j = i - 1;
+            while (j >= 0) {
+                if (!ContactPointLess(key, self.points.Get(j as int32))) { break; }
+                self.points.Swap((j + 1) as int32, j as int32);
+                j -= 1;
+            }
+            i += 1;
         }
-        points.Set((j + 1) as int32, key);
-        i += 1;
     }
 }
 
+pub fn ContactPointSort(points: List<ContactPoint>) {
+    let writer = new ListContactPointWriter { points: points };
+    writer.ContactPointSort();
+}
+
+class ManifoldStorage {
+    Points: List<ContactPoint>;
+}
+
 pub class Manifold {
+    shared: Rc<ManifoldStorage>;
     Ok: bool; Error: string;
     IdA: int64; IdB: int64; Dim: int64;
     NX: int64; NY: int64; NZ: int64;
@@ -652,6 +667,43 @@ pub class Manifold {
     FeatureKey: int64;
     MaterialId: int64;
     Points: List<ContactPoint>;
+
+    fn ManifoldSetNormal(nx: int64, ny: int64, nz: int64, depth: int64) -> OpResult {
+        let len2 = nx * nx + ny * ny + nz * nz;
+        if (len2 < Q2 - Q2 / 50 || len2 > Q2 + Q2 / 50) {
+            return OpFail("physics: manifold normal not unit length");
+        }
+        if (depth < 0) { return OpFail("physics: penetration depth out of range"); }
+        self.NX = nx; self.NY = ny; self.NZ = nz; self.Depth = depth;
+        return OpOk();
+    }
+
+    fn ManifoldNormalize() {
+        if (self.IdA > self.IdB) {
+            let t = self.IdA;
+            self.IdA = self.IdB;
+            self.IdB = t;
+            self.NX = -self.NX; self.NY = -self.NY; self.NZ = -self.NZ;
+            var i: int64 = 0;
+            while (i < self.shared.Get().Points.Len()) {
+                let p = self.shared.Get().Points.Get(i as int32);
+                p.NX = -p.NX; p.NY = -p.NY; p.NZ = -p.NZ;
+                self.shared.Get().Points.Set(i as int32, p);
+                i += 1;
+            }
+        }
+        ContactPointSort(self.shared.Get().Points);
+        self.FeatureKey = FeatureKeyOf(self.shared.Get().Points);
+    }
+
+    fn ManifoldAdd(p: ContactPoint) -> OpResult {
+        let err = ContactPointValidate(p);
+        if (err != "") { return OpFail(err); }
+        if (self.Points.Len() >= MAX_POINTS) { return OpFail("physics: manifold contact point limit exceeded"); }
+        self.Points.Push(ContactPointClone(p));
+        ManifoldNormalize(self);
+        return OpOk();
+    }
 }
 
 pub fn ManifoldNew(idA: int64, idB: int64, dim: int64) -> Manifold {
@@ -664,29 +716,23 @@ pub fn ManifoldNew(idA: int64, idB: int64, dim: int64) -> Manifold {
     }
     let pts: List<ContactPoint> = List.New();
     if (a < 0 || b >= MAX_ID || (dim != DIM_2D && dim != DIM_3D)) {
-        return new Manifold { Ok: false, Error: "physics: manifold pair/dim out of range",
+        let manifoldStorage = new ManifoldStorage { Points: pts };
+        return new Manifold { shared: Rc.New(manifoldStorage), Ok: false, Error: "physics: manifold pair/dim out of range",
             IdA: a, IdB: b, Dim: dim, NX: 0, NY: 0, NZ: 0, Depth: 0,
-            FeatureKey: 0, MaterialId: -1, Points: pts };
+            FeatureKey: 0, MaterialId: -1, Points: manifoldStorage.Points };
     }
-    return new Manifold { Ok: true, Error: "", IdA: a, IdB: b, Dim: dim,
-        NX: 0, NY: 0, NZ: 0, Depth: 0, FeatureKey: 0, MaterialId: -1, Points: pts };
+    let manifoldStorage = new ManifoldStorage { Points: pts };
+    return new Manifold { shared: Rc.New(manifoldStorage), Ok: true, Error: "", IdA: a, IdB: b, Dim: dim,
+        NX: 0, NY: 0, NZ: 0, Depth: 0, FeatureKey: 0, MaterialId: -1, Points: manifoldStorage.Points };
 }
 
-pub fn ManifoldSetNormal(m: Manifold, nx: int64, ny: int64, nz: int64, depth: int64) -> OpResult {
-    let len2 = nx * nx + ny * ny + nz * nz;
-    if (len2 < Q2 - Q2 / 50 || len2 > Q2 + Q2 / 50) {
-        return OpFail("physics: manifold normal not unit length");
-    }
-    if (depth < 0) { return OpFail("physics: penetration depth out of range"); }
-    m.NX = nx; m.NY = ny; m.NZ = nz; m.Depth = depth;
-    return OpOk();
-}
+pub fn ManifoldSetNormal(m: Manifold, nx: int64, ny: int64, nz: int64, depth: int64) -> OpResult { return m.ManifoldSetNormal(nx, ny, nz, depth); }
 
 pub fn FeatureKeyOf(points: List<ContactPoint>) -> int64 {
     let copy: List<ContactPoint> = List.New();
     var i: int64 = 0;
     while (i < points.Len()) {
-        copy.Push(points.Get(i as int32));
+        copy.Push(ContactPointClone(points.Get(i as int32)));
         i += 1;
     }
     ContactPointSort(copy);
@@ -699,32 +745,9 @@ pub fn FeatureKeyOf(points: List<ContactPoint>) -> int64 {
     return key;
 }
 
-pub fn ManifoldNormalize(m: Manifold) {
-    if (m.IdA > m.IdB) {
-        let t = m.IdA;
-        m.IdA = m.IdB;
-        m.IdB = t;
-        m.NX = -m.NX; m.NY = -m.NY; m.NZ = -m.NZ;
-        var i: int64 = 0;
-        while (i < m.Points.Len()) {
-            let p = m.Points.Get(i as int32);
-            p.NX = -p.NX; p.NY = -p.NY; p.NZ = -p.NZ;
-            m.Points.Set(i as int32, p);
-            i += 1;
-        }
-    }
-    ContactPointSort(m.Points);
-    m.FeatureKey = FeatureKeyOf(m.Points);
-}
+pub fn ManifoldNormalize(m: Manifold) { m.ManifoldNormalize(); }
 
-pub fn ManifoldAdd(m: Manifold, p: ContactPoint) -> OpResult {
-    let err = ContactPointValidate(p);
-    if (err != "") { return OpFail(err); }
-    if (m.Points.Len() >= MAX_POINTS) { return OpFail("physics: manifold contact point limit exceeded"); }
-    m.Points.Push(ContactPointClone(p));
-    ManifoldNormalize(m);
-    return OpOk();
-}
+pub fn ManifoldAdd(m: Manifold, p: ContactPoint) -> OpResult { return m.ManifoldAdd(p); }
 
 pub fn ManifoldClone(m: Manifold) -> Manifold {
     let c = ManifoldNew(m.IdA, m.IdB, m.Dim);
@@ -759,20 +782,28 @@ pub fn ManifoldLess(a: Manifold, b: Manifold) -> bool {
     return false;
 }
 
-pub fn ManifoldSort(items: List<Manifold>) {
-    let n = items.Len();
-    var i: int64 = 1;
-    while (i < n) {
-        let key = items.Get(i as int32);
-        var j = i - 1;
-        while (j >= 0) {
-            if (!ManifoldLess(key, items.Get(j as int32))) { break; }
-            items.Set((j + 1) as int32, items.Get(j as int32));
-            j -= 1;
+class ListManifoldWriter {
+    items: List<Manifold>;
+
+    fn ManifoldSort() {
+        let n = self.items.Len();
+        var i: int64 = 1;
+        while (i < n) {
+            let key = self.items.Get(i as int32);
+            var j = i - 1;
+            while (j >= 0) {
+                if (!ManifoldLess(key, self.items.Get(j as int32))) { break; }
+                self.items.Swap((j + 1) as int32, j as int32);
+                j -= 1;
+            }
+            i += 1;
         }
-        items.Set((j + 1) as int32, key);
-        i += 1;
     }
+}
+
+pub fn ManifoldSort(items: List<Manifold>) {
+    let writer = new ListManifoldWriter { items: items };
+    writer.ManifoldSort();
 }
 
 pub fn ManifoldValidate(m: Manifold) -> string {
@@ -822,27 +853,32 @@ pub fn InputLess(a: InputCmd, b: InputCmd) -> bool {
     return false;
 }
 
-pub fn InputSort(items: List<InputCmd>) {
-    let n = items.Len();
-    var i: int64 = 1;
-    while (i < n) {
-        let key = items.Get(i as int32);
-        var j = i - 1;
-        while (j >= 0) {
-            if (!InputLess(key, items.Get(j as int32))) { break; }
-            items.Set((j + 1) as int32, items.Get(j as int32));
-            j -= 1;
+class ListInputCmdWriter {
+    items: List<InputCmd>;
+
+    fn InputSort() {
+        let n = self.items.Len();
+        var i: int64 = 1;
+        while (i < n) {
+            let key = self.items.Get(i as int32);
+            var j = i - 1;
+            while (j >= 0) {
+                if (!InputLess(key, self.items.Get(j as int32))) { break; }
+                self.items.Swap((j + 1) as int32, j as int32);
+                j -= 1;
+            }
+            i += 1;
         }
-        items.Set((j + 1) as int32, key);
-        i += 1;
     }
 }
 
-// Insert in stable (Tick, BodyId, Sequence) order; never Python/Rust hash order.
-pub fn InputEnqueue(w: PhysicsWorld, c: InputCmd) {
-    w.Inputs.Push(InputClone(c));
-    InputSort(w.Inputs);
+pub fn InputSort(items: List<InputCmd>) {
+    let writer = new ListInputCmdWriter { items: items };
+    writer.InputSort();
 }
+
+// Insert in stable (Tick, BodyId, Sequence) order; never Python/Rust hash order.
+pub fn InputEnqueue(w: PhysicsWorld, c: InputCmd) { w.InputEnqueue(c); }
 
 pub class PhysicsEvent {
     Sequence: int64; Tick: int64;
@@ -866,27 +902,31 @@ pub fn EventLess(a: PhysicsEvent, b: PhysicsEvent) -> bool {
     return false;
 }
 
-pub fn EventSort(items: List<PhysicsEvent>) {
-    let n = items.Len();
-    var i: int64 = 1;
-    while (i < n) {
-        let key = items.Get(i as int32);
-        var j = i - 1;
-        while (j >= 0) {
-            if (!EventLess(key, items.Get(j as int32))) { break; }
-            items.Set((j + 1) as int32, items.Get(j as int32));
-            j -= 1;
+class ListPhysicsEventWriter {
+    items: List<PhysicsEvent>;
+
+    fn EventSort() {
+        let n = self.items.Len();
+        var i: int64 = 1;
+        while (i < n) {
+            let key = self.items.Get(i as int32);
+            var j = i - 1;
+            while (j >= 0) {
+                if (!EventLess(key, self.items.Get(j as int32))) { break; }
+                self.items.Swap((j + 1) as int32, j as int32);
+                j -= 1;
+            }
+            i += 1;
         }
-        items.Set((j + 1) as int32, key);
-        i += 1;
     }
 }
 
-fn EventEmit(w: PhysicsWorld, bodyA: int64, bodyB: int64, kind: int64) {
-    w.Events.Push(EventNew(w.EventSeq, w.Tick, bodyA, bodyB, kind));
-    w.EventSeq += 1;
-    EventSort(w.Events);
+pub fn EventSort(items: List<PhysicsEvent>) {
+    let writer = new ListPhysicsEventWriter { items: items };
+    writer.EventSort();
 }
+
+fn EventEmit(w: PhysicsWorld, bodyA: int64, bodyB: int64, kind: int64) { w.EventEmit(bodyA, bodyB, kind); }
 
 // ---------------------------------------------------------------------------
 // hashing 閳?integer only, no float, no hash-map traversal
@@ -956,16 +996,18 @@ pub fn StepStatsNew() -> StepStats {
 pub class StepScratch {
     Stats: StepStats;
     PairBuffer: List<int64>;
+
+    fn StepScratchReset() {
+        self.Stats = StepStatsNew();
+        self.PairBuffer.Clear();
+    }
 }
 
 pub fn StepScratchNew() -> StepScratch {
     return new StepScratch { Stats: StepStatsNew(), PairBuffer: List.New() };
 }
 
-pub fn StepScratchReset(s: StepScratch) {
-    s.Stats = StepStatsNew();
-    s.PairBuffer.Clear();
-}
+pub fn StepScratchReset(s: StepScratch) { s.StepScratchReset(); }
 
 pub class PhysicsWorld {
     Ok: bool; Error: string;
@@ -983,6 +1025,233 @@ pub class PhysicsWorld {
     Inputs: List<InputCmd>;
     Events: List<PhysicsEvent>;
     Scratch: StepScratch;
+
+    fn InputEnqueue(c: InputCmd) {
+        self.Inputs.Push(InputClone(c));
+        InputSort(self.Inputs);
+    }
+
+    fn EventEmit(bodyA: int64, bodyB: int64, kind: int64) {
+        self.Events.Push(EventNew(self.EventSeq, self.Tick, bodyA, bodyB, kind));
+        self.EventSeq += 1;
+        EventSort(self.Events);
+    }
+
+    fn WorldSetCollision(bp: int64, np: int64, solver: int64) -> OpResult {
+        if (BroadphaseName(bp) == "") { return OpFail("physics: broadphase id not available in this build"); }
+        if (NarrowphaseName(np) == "") { return OpFail("physics: narrowphase id not available in this build"); }
+        if (SolverName(solver) == "") { return OpFail("physics: solver id not available in this build"); }
+        self.BroadphaseId = bp;
+        self.NarrowphaseId = np;
+        self.SolverId = solver;
+        return OpOk();
+    }
+
+    fn ApplyInputs() {
+        var i: int64 = 0;
+        while (i < self.Inputs.Len()) {
+            let c = self.Inputs.Get(i as int32);
+            if (!c.Applied && c.Tick <= self.Tick) {
+                let bi = BodyFind(self, c.BodyId);
+                if (bi >= 0) {
+                    let b = self.Bodies.Get(bi as int32);
+                    b.Force2X = ClampQ(b.Force2X + c.Fx, MAX_FORCE);
+                    b.Force2Y = ClampQ(b.Force2Y + c.Fy, MAX_FORCE);
+                    b.Force3X = ClampQ(b.Force3X + c.Fx, MAX_FORCE);
+                    b.Force3Y = ClampQ(b.Force3Y + c.Fy, MAX_FORCE);
+                    b.Force3Z = ClampQ(b.Force3Z + c.Fz, MAX_FORCE);
+                    b.Torque2 = ClampQ(b.Torque2 + c.Torque, MAX_FORCE);
+                    b.Torque3X = ClampQ(b.Torque3X + c.Torque, MAX_FORCE);
+                }
+                c.Applied = true;
+                self.Scratch.Stats.AppliedInputs += 1;
+            }
+            i += 1;
+        }
+    }
+
+    fn DispatchBroadphase() -> OpResult {
+        let s = self.Scratch;
+        if (self.BroadphaseId == BP_NONE) { return OpOk(); }
+        if (self.BroadphaseId == BP_BRUTE_FORCE) {
+            s.Stats.BroadphaseCalls += 1;
+            s.Stats.Pairs += GeneratePairsBruteForce(self, s.PairBuffer);
+            return OpOk();
+        }
+        // [planned] spatial index lane: add sweep/BVH branch here.
+        return OpFail("physics: broadphase id not available in this build");
+    }
+
+    fn DispatchNarrowphase() -> OpResult {
+        let s = self.Scratch;
+        if (self.NarrowphaseId == NP_NONE) { return OpOk(); }
+        if (self.NarrowphaseId == NP_SAT || self.NarrowphaseId == NP_GJK_EPA) {
+            s.Stats.NarrowphaseCalls += 1;
+            s.Stats.Contacts += self.Manifolds.Len();
+            return OpOk();
+        }
+        return OpFail("physics: narrowphase id not available in this build");
+    }
+
+    fn DispatchSolve() -> OpResult {
+        let s = self.Scratch;
+        if (self.SolverId == SOLVER_NONE) { return OpOk(); }
+        if (self.SolverId == SOLVER_SEQUENTIAL_IMPULSE || self.SolverId == SOLVER_TGS_SOFT) {
+            s.Stats.SolveCalls += 1;
+            s.Stats.Solved += self.Manifolds.Len() * self.SolverIterations;
+            return OpOk();
+        }
+        return OpFail("physics: solver id not available in this build");
+    }
+
+    fn Integrate() {
+        let s = self.Scratch;
+        var i: int64 = 0;
+        while (i < self.Bodies.Len()) {
+            let b = self.Bodies.Get(i as int32);
+            if (b.BodyType == BODY_DYNAMIC && !b.Sleeping) {
+                if (b.Dim == DIM_2D) {
+                    let ax = b.Force2X * b.InvMass / Q;
+                    let ay = b.Force2Y * b.InvMass / Q;
+                    let vx = ClampQ(b.Velocity2X + self.GravityX + ax, MAX_VEL);
+                    let vy = ClampQ(b.Velocity2Y + self.GravityY + ay, MAX_VEL);
+                    b.Velocity2X = vx; b.Velocity2Y = vy;
+                    b.Position2X = ClampQ(b.Position2X + vx, MAX_POS);
+                    b.Position2Y = ClampQ(b.Position2Y + vy, MAX_POS);
+                    let av = ClampQ(b.AngularVelocity2 + b.Torque2 * b.InvInertia / Q, MAX_VEL);
+                    b.AngularVelocity2 = av;
+                    b.Angle = (b.Angle + av) % TWO_PI_Q;
+                    if (b.Angle < 0) { b.Angle += TWO_PI_Q; }
+                    b.Force2X = 0; b.Force2Y = 0; b.Torque2 = 0;
+                } else {
+                    let ax = b.Force3X * b.InvMass / Q;
+                    let ay = b.Force3Y * b.InvMass / Q;
+                    let az = b.Force3Z * b.InvMass / Q;
+                    let vx = ClampQ(b.Velocity3X + self.GravityX + ax, MAX_VEL);
+                    let vy = ClampQ(b.Velocity3Y + self.GravityY + ay, MAX_VEL);
+                    let vz = ClampQ(b.Velocity3Z + self.GravityZ + az, MAX_VEL);
+                    b.Velocity3X = vx; b.Velocity3Y = vy; b.Velocity3Z = vz;
+                    b.Position3X = ClampQ(b.Position3X + vx, MAX_POS);
+                    b.Position3Y = ClampQ(b.Position3Y + vy, MAX_POS);
+                    b.Position3Z = ClampQ(b.Position3Z + vz, MAX_POS);
+                    b.Force3X = 0; b.Force3Y = 0; b.Force3Z = 0;
+                    b.Torque3X = 0; b.Torque3Y = 0; b.Torque3Z = 0;
+                }
+                s.Stats.Integrated += 1;
+            }
+            i += 1;
+        }
+        s.Stats.IntegrateCalls += 1;
+    }
+
+    fn UpdateSleep() {
+        let s = self.Scratch;
+        let lt = self.SleepLinear * self.SleepLinear;
+        let at = self.SleepAngular * self.SleepAngular;
+        var i: int64 = 0;
+        while (i < self.Bodies.Len()) {
+            let b = self.Bodies.Get(i as int32);
+            if (b.BodyType != BODY_DYNAMIC) {
+                b.Sleeping = false;
+                b.SleepTimer = 0;
+            } else {
+                let v2 = b.Velocity2X * b.Velocity2X + b.Velocity2Y * b.Velocity2Y;
+                let a2 = b.AngularVelocity2 * b.AngularVelocity2;
+                let v3 = b.Velocity3X * b.Velocity3X + b.Velocity3Y * b.Velocity3Y
+                    + b.Velocity3Z * b.Velocity3Z;
+                let a3 = b.AngularVelocity3X * b.AngularVelocity3X
+                    + b.AngularVelocity3Y * b.AngularVelocity3Y
+                    + b.AngularVelocity3Z * b.AngularVelocity3Z;
+                var still = false;
+                if (b.Dim == DIM_2D) {
+                    still = v2 <= lt && a2 <= at;
+                } else {
+                    still = v3 <= lt && a3 <= at;
+                }
+                if (still) {
+                    b.SleepTimer += self.FixedDtTicks;
+                    if (b.SleepTimer >= self.SleepTicks && !b.Sleeping) {
+                        b.Sleeping = true;
+                        b.Velocity2X = 0; b.Velocity2Y = 0; b.AngularVelocity2 = 0;
+                        b.Velocity3X = 0; b.Velocity3Y = 0; b.Velocity3Z = 0;
+                        EventEmit(self, b.Id, -1, EV_SLEEP);
+                        s.Stats.SleepTransitions += 1;
+                    }
+                } else {
+                    b.SleepTimer = 0;
+                    if (b.Sleeping) {
+                        b.Sleeping = false;
+                        EventEmit(self, b.Id, -1, EV_WAKE);
+                        s.Stats.SleepTransitions += 1;
+                    }
+                }
+            }
+            i += 1;
+        }
+        s.Stats.SleepCalls += 1;
+    }
+
+    fn Step(dt_ticks: int64) -> OpResult {
+        let cfgerr = WorldValidate(self);
+        if (cfgerr != "") {
+            self.Scratch.Stats.Rejected += 1;
+            return OpFail(cfgerr);
+        }
+        if (dt_ticks < 1 || dt_ticks > self.MaxTicksPerStep || dt_ticks % self.FixedDtTicks != 0) {
+            self.Scratch.Stats.Rejected += 1;
+            return OpFail("physics: dt_ticks out of range or not a fixed-step multiple");
+        }
+        var i: int64 = 0;
+        while (i < self.Bodies.Len()) {
+            let err = BodyValidate(self.Bodies.Get(i as int32));
+            if (err != "") {
+                self.Scratch.Stats.Rejected += 1;
+                return OpFail(err);
+            }
+            i += 1;
+        }
+        i = 0;
+        while (i < self.Manifolds.Len()) {
+            let err = ManifoldValidate(self.Manifolds.Get(i as int32));
+            if (err != "") {
+                self.Scratch.Stats.Rejected += 1;
+                return OpFail(err);
+            }
+            i += 1;
+        }
+        StepScratchReset(self.Scratch);
+        let substeps = dt_ticks / self.FixedDtTicks;
+        var step: int64 = 0;
+        while (step < substeps) {
+            ApplyInputs(self);
+            let r1 = DispatchBroadphase(self);
+            if (!r1.Ok) { self.Scratch.Stats.Rejected += 1; return r1; }
+            let r2 = DispatchNarrowphase(self);
+            if (!r2.Ok) { self.Scratch.Stats.Rejected += 1; return r2; }
+            let r3 = DispatchSolve(self);
+            if (!r3.Ok) { self.Scratch.Stats.Rejected += 1; return r3; }
+            Integrate(self);
+            UpdateSleep(self);
+            self.Tick += self.FixedDtTicks;
+            self.Scratch.Stats.Ticks += self.FixedDtTicks;
+            self.Scratch.Stats.Steps += 1;
+            step += 1;
+        }
+        return OpOk();
+    }
+
+    fn Restore(s: Snapshot) -> OpResult {
+        if (s.Tick < 0) { return OpFail("physics: snapshot tick out of range"); }
+        self.Bodies.Clear();
+        var i: int64 = 0;
+        while (i < s.Bodies.Len()) {
+            self.Bodies.Push(BodyClone(s.Bodies.Get(i as int32)));
+            i += 1;
+        }
+        self.Tick = s.Tick;
+        StepScratchReset(self.Scratch);
+        return OpOk();
+    }
 }
 
 pub fn WorldNew(gravityX: int64, gravityY: int64, gravityZ: int64,
@@ -1028,15 +1297,7 @@ pub fn WorldValidate(w: PhysicsWorld) -> string {
     return "";
 }
 
-pub fn WorldSetCollision(w: PhysicsWorld, bp: int64, np: int64, solver: int64) -> OpResult {
-    if (BroadphaseName(bp) == "") { return OpFail("physics: broadphase id not available in this build"); }
-    if (NarrowphaseName(np) == "") { return OpFail("physics: narrowphase id not available in this build"); }
-    if (SolverName(solver) == "") { return OpFail("physics: solver id not available in this build"); }
-    w.BroadphaseId = bp;
-    w.NarrowphaseId = np;
-    w.SolverId = solver;
-    return OpOk();
-}
+pub fn WorldSetCollision(w: PhysicsWorld, bp: int64, np: int64, solver: int64) -> OpResult { return w.WorldSetCollision(bp, np, solver); }
 
 pub fn FrameHash(w: PhysicsWorld) -> int64 {
     var h: int64 = 13;
@@ -1076,51 +1337,60 @@ pub fn FrameHash(w: PhysicsWorld) -> int64 {
 
 pub fn StateHash(w: PhysicsWorld) -> int64 { return FrameHash(w); }
 
+class IntBufferWriter {
+    out: List<int64>;
+
+    fn GeneratePairsBruteForce(w: PhysicsWorld) -> int64 {
+        let n = w.Bodies.Len();
+        var ids: List<int64> = List.New();
+        var i: int64 = 0;
+        while (i < n) {
+            ids.Push(w.Bodies.Get(i as int32).Id);
+            i += 1;
+        }
+        // stable insertion sort by id, ties keep registration order
+        i = 1;
+        while (i < ids.Len()) {
+            let key = ids.Get(i as int32);
+            var j = i - 1;
+            while (j >= 0 && ids.Get(j as int32) > key) {
+                ids.Set((j + 1) as int32, ids.Get(j as int32));
+                j -= 1;
+            }
+            ids.Set((j + 1) as int32, key);
+            i += 1;
+        }
+        self.out.Clear();
+        var pairs: int64 = 0;
+        i = 0;
+        while (i < ids.Len()) {
+            var j = i + 1;
+            while (j < ids.Len()) {
+                let ia = BodyFind(w, ids.Get(i as int32));
+                let ib = BodyFind(w, ids.Get(j as int32));
+                if (ia >= 0 && ib >= 0) {
+                    let a = w.Bodies.Get(ia as int32);
+                    let b = w.Bodies.Get(ib as int32);
+                    if (a.BodyType != BODY_STATIC && b.BodyType != BODY_STATIC) {
+                        self.out.Push(a.Id);
+                        self.out.Push(b.Id);
+                        pairs += 1;
+                    }
+                }
+                j += 1;
+            }
+            i += 1;
+        }
+        return pairs;
+    }
+}
+
 // Brute-force O(n^2) candidate-pair baseline. Output flattened (idA,idB),
 // sorted by id pair, static/static skipped. Independent of input registration
 // order; spatial-index lanes can replace this via BP_SWEEP_PRUNE branch.
 pub fn GeneratePairsBruteForce(w: PhysicsWorld, out: List<int64>) -> int64 {
-    let n = w.Bodies.Len();
-    var ids: List<int64> = List.New();
-    var i: int64 = 0;
-    while (i < n) {
-        ids.Push(w.Bodies.Get(i as int32).Id);
-        i += 1;
-    }
-    // stable insertion sort by id, ties keep registration order
-    i = 1;
-    while (i < ids.Len()) {
-        let key = ids.Get(i as int32);
-        var j = i - 1;
-        while (j >= 0 && ids.Get(j as int32) > key) {
-            ids.Set((j + 1) as int32, ids.Get(j as int32));
-            j -= 1;
-        }
-        ids.Set((j + 1) as int32, key);
-        i += 1;
-    }
-    out.Clear();
-    var pairs: int64 = 0;
-    i = 0;
-    while (i < ids.Len()) {
-        var j = i + 1;
-        while (j < ids.Len()) {
-            let ia = BodyFind(w, ids.Get(i as int32));
-            let ib = BodyFind(w, ids.Get(j as int32));
-            if (ia >= 0 && ib >= 0) {
-                let a = w.Bodies.Get(ia as int32);
-                let b = w.Bodies.Get(ib as int32);
-                if (a.BodyType != BODY_STATIC && b.BodyType != BODY_STATIC) {
-                    out.Push(a.Id);
-                    out.Push(b.Id);
-                    pairs += 1;
-                }
-            }
-            j += 1;
-        }
-        i += 1;
-    }
-    return pairs;
+    let writer = new IntBufferWriter { out: out };
+    return writer.GeneratePairsBruteForce(w);
 }
 
 pub fn BodyFind(w: PhysicsWorld, id: int64) -> int64 {
@@ -1132,205 +1402,21 @@ pub fn BodyFind(w: PhysicsWorld, id: int64) -> int64 {
     return -1;
 }
 
-fn ApplyInputs(w: PhysicsWorld) {
-    var i: int64 = 0;
-    while (i < w.Inputs.Len()) {
-        let c = w.Inputs.Get(i as int32);
-        if (!c.Applied && c.Tick <= w.Tick) {
-            let bi = BodyFind(w, c.BodyId);
-            if (bi >= 0) {
-                let b = w.Bodies.Get(bi as int32);
-                b.Force2X = ClampQ(b.Force2X + c.Fx, MAX_FORCE);
-                b.Force2Y = ClampQ(b.Force2Y + c.Fy, MAX_FORCE);
-                b.Force3X = ClampQ(b.Force3X + c.Fx, MAX_FORCE);
-                b.Force3Y = ClampQ(b.Force3Y + c.Fy, MAX_FORCE);
-                b.Force3Z = ClampQ(b.Force3Z + c.Fz, MAX_FORCE);
-                b.Torque2 = ClampQ(b.Torque2 + c.Torque, MAX_FORCE);
-                b.Torque3X = ClampQ(b.Torque3X + c.Torque, MAX_FORCE);
-                w.Bodies.Set(bi as int32, b);
-            }
-            c.Applied = true;
-            w.Inputs.Set(i as int32, c);
-            w.Scratch.Stats.AppliedInputs += 1;
-        }
-        i += 1;
-    }
-}
+fn ApplyInputs(w: PhysicsWorld) { w.ApplyInputs(); }
 
-fn DispatchBroadphase(w: PhysicsWorld) -> OpResult {
-    let s = w.Scratch;
-    if (w.BroadphaseId == BP_NONE) { return OpOk(); }
-    if (w.BroadphaseId == BP_BRUTE_FORCE) {
-        s.Stats.BroadphaseCalls += 1;
-        s.Stats.Pairs += GeneratePairsBruteForce(w, s.PairBuffer);
-        return OpOk();
-    }
-    // [planned] spatial index lane: add sweep/BVH branch here.
-    return OpFail("physics: broadphase id not available in this build");
-}
+fn DispatchBroadphase(w: PhysicsWorld) -> OpResult { return w.DispatchBroadphase(); }
 
-fn DispatchNarrowphase(w: PhysicsWorld) -> OpResult {
-    let s = w.Scratch;
-    if (w.NarrowphaseId == NP_NONE) { return OpOk(); }
-    if (w.NarrowphaseId == NP_SAT || w.NarrowphaseId == NP_GJK_EPA) {
-        s.Stats.NarrowphaseCalls += 1;
-        s.Stats.Contacts += w.Manifolds.Len();
-        return OpOk();
-    }
-    return OpFail("physics: narrowphase id not available in this build");
-}
+fn DispatchNarrowphase(w: PhysicsWorld) -> OpResult { return w.DispatchNarrowphase(); }
 
-fn DispatchSolve(w: PhysicsWorld) -> OpResult {
-    let s = w.Scratch;
-    if (w.SolverId == SOLVER_NONE) { return OpOk(); }
-    if (w.SolverId == SOLVER_SEQUENTIAL_IMPULSE || w.SolverId == SOLVER_TGS_SOFT) {
-        s.Stats.SolveCalls += 1;
-        s.Stats.Solved += w.Manifolds.Len() * w.SolverIterations;
-        return OpOk();
-    }
-    return OpFail("physics: solver id not available in this build");
-}
+fn DispatchSolve(w: PhysicsWorld) -> OpResult { return w.DispatchSolve(); }
 
-fn Integrate(w: PhysicsWorld) {
-    let s = w.Scratch;
-    var i: int64 = 0;
-    while (i < w.Bodies.Len()) {
-        let b = w.Bodies.Get(i as int32);
-        if (b.BodyType == BODY_DYNAMIC && !b.Sleeping) {
-            if (b.Dim == DIM_2D) {
-                let ax = b.Force2X * b.InvMass / Q;
-                let ay = b.Force2Y * b.InvMass / Q;
-                let vx = ClampQ(b.Velocity2X + w.GravityX + ax, MAX_VEL);
-                let vy = ClampQ(b.Velocity2Y + w.GravityY + ay, MAX_VEL);
-                b.Velocity2X = vx; b.Velocity2Y = vy;
-                b.Position2X = ClampQ(b.Position2X + vx, MAX_POS);
-                b.Position2Y = ClampQ(b.Position2Y + vy, MAX_POS);
-                let av = ClampQ(b.AngularVelocity2 + b.Torque2 * b.InvInertia / Q, MAX_VEL);
-                b.AngularVelocity2 = av;
-                b.Angle = (b.Angle + av) % TWO_PI_Q;
-                if (b.Angle < 0) { b.Angle += TWO_PI_Q; }
-                b.Force2X = 0; b.Force2Y = 0; b.Torque2 = 0;
-            } else {
-                let ax = b.Force3X * b.InvMass / Q;
-                let ay = b.Force3Y * b.InvMass / Q;
-                let az = b.Force3Z * b.InvMass / Q;
-                let vx = ClampQ(b.Velocity3X + w.GravityX + ax, MAX_VEL);
-                let vy = ClampQ(b.Velocity3Y + w.GravityY + ay, MAX_VEL);
-                let vz = ClampQ(b.Velocity3Z + w.GravityZ + az, MAX_VEL);
-                b.Velocity3X = vx; b.Velocity3Y = vy; b.Velocity3Z = vz;
-                b.Position3X = ClampQ(b.Position3X + vx, MAX_POS);
-                b.Position3Y = ClampQ(b.Position3Y + vy, MAX_POS);
-                b.Position3Z = ClampQ(b.Position3Z + vz, MAX_POS);
-                b.Force3X = 0; b.Force3Y = 0; b.Force3Z = 0;
-                b.Torque3X = 0; b.Torque3Y = 0; b.Torque3Z = 0;
-            }
-            w.Bodies.Set(i as int32, b);
-            s.Stats.Integrated += 1;
-        }
-        i += 1;
-    }
-    s.Stats.IntegrateCalls += 1;
-}
+fn Integrate(w: PhysicsWorld) { w.Integrate(); }
 
-fn UpdateSleep(w: PhysicsWorld) {
-    let s = w.Scratch;
-    let lt = w.SleepLinear * w.SleepLinear;
-    let at = w.SleepAngular * w.SleepAngular;
-    var i: int64 = 0;
-    while (i < w.Bodies.Len()) {
-        let b = w.Bodies.Get(i as int32);
-        if (b.BodyType != BODY_DYNAMIC) {
-            b.Sleeping = false;
-            b.SleepTimer = 0;
-            w.Bodies.Set(i as int32, b);
-        } else {
-            let v2 = b.Velocity2X * b.Velocity2X + b.Velocity2Y * b.Velocity2Y;
-            let a2 = b.AngularVelocity2 * b.AngularVelocity2;
-            let v3 = b.Velocity3X * b.Velocity3X + b.Velocity3Y * b.Velocity3Y
-                + b.Velocity3Z * b.Velocity3Z;
-            let a3 = b.AngularVelocity3X * b.AngularVelocity3X
-                + b.AngularVelocity3Y * b.AngularVelocity3Y
-                + b.AngularVelocity3Z * b.AngularVelocity3Z;
-            var still = false;
-            if (b.Dim == DIM_2D) {
-                still = v2 <= lt && a2 <= at;
-            } else {
-                still = v3 <= lt && a3 <= at;
-            }
-            if (still) {
-                b.SleepTimer += w.FixedDtTicks;
-                if (b.SleepTimer >= w.SleepTicks && !b.Sleeping) {
-                    b.Sleeping = true;
-                    b.Velocity2X = 0; b.Velocity2Y = 0; b.AngularVelocity2 = 0;
-                    b.Velocity3X = 0; b.Velocity3Y = 0; b.Velocity3Z = 0;
-                    EventEmit(w, b.Id, -1, EV_SLEEP);
-                    s.Stats.SleepTransitions += 1;
-                }
-            } else {
-                b.SleepTimer = 0;
-                if (b.Sleeping) {
-                    b.Sleeping = false;
-                    EventEmit(w, b.Id, -1, EV_WAKE);
-                    s.Stats.SleepTransitions += 1;
-                }
-            }
-            w.Bodies.Set(i as int32, b);
-        }
-        i += 1;
-    }
-    s.Stats.SleepCalls += 1;
-}
+fn UpdateSleep(w: PhysicsWorld) { w.UpdateSleep(); }
 
 // THE single time source. Advances exactly dt_ticks simulation ticks, in
 // FixedDtTicks chunks. No wall clock, no random, no hidden state.
-pub fn Step(w: PhysicsWorld, dt_ticks: int64) -> OpResult {
-    let cfgerr = WorldValidate(w);
-    if (cfgerr != "") {
-        w.Scratch.Stats.Rejected += 1;
-        return OpFail(cfgerr);
-    }
-    if (dt_ticks < 1 || dt_ticks > w.MaxTicksPerStep || dt_ticks % w.FixedDtTicks != 0) {
-        w.Scratch.Stats.Rejected += 1;
-        return OpFail("physics: dt_ticks out of range or not a fixed-step multiple");
-    }
-    var i: int64 = 0;
-    while (i < w.Bodies.Len()) {
-        let err = BodyValidate(w.Bodies.Get(i as int32));
-        if (err != "") {
-            w.Scratch.Stats.Rejected += 1;
-            return OpFail(err);
-        }
-        i += 1;
-    }
-    i = 0;
-    while (i < w.Manifolds.Len()) {
-        let err = ManifoldValidate(w.Manifolds.Get(i as int32));
-        if (err != "") {
-            w.Scratch.Stats.Rejected += 1;
-            return OpFail(err);
-        }
-        i += 1;
-    }
-    StepScratchReset(w.Scratch);
-    let substeps = dt_ticks / w.FixedDtTicks;
-    var step: int64 = 0;
-    while (step < substeps) {
-        ApplyInputs(w);
-        let r1 = DispatchBroadphase(w);
-        if (!r1.Ok) { w.Scratch.Stats.Rejected += 1; return r1; }
-        let r2 = DispatchNarrowphase(w);
-        if (!r2.Ok) { w.Scratch.Stats.Rejected += 1; return r2; }
-        let r3 = DispatchSolve(w);
-        if (!r3.Ok) { w.Scratch.Stats.Rejected += 1; return r3; }
-        Integrate(w);
-        UpdateSleep(w);
-        w.Tick += w.FixedDtTicks;
-        w.Scratch.Stats.Ticks += w.FixedDtTicks;
-        w.Scratch.Stats.Steps += 1;
-        step += 1;
-    }
-    return OpOk();
-}
+pub fn Step(w: PhysicsWorld, dt_ticks: int64) -> OpResult { return w.Step(dt_ticks); }
 
 // ---------------------------------------------------------------------------
 // frame Sync (input replay) / state Sync (snapshot + interpolation)
@@ -1443,18 +1529,7 @@ pub fn SnapshotText(s: Snapshot, digits: string) -> string {
 
 // Editor rollback: restore authoritative bodies and tick; inputs/events kept
 // so a re-Step from the restored tick is deterministic.
-pub fn Restore(w: PhysicsWorld, s: Snapshot) -> OpResult {
-    if (s.Tick < 0) { return OpFail("physics: snapshot tick out of range"); }
-    w.Bodies.Clear();
-    var i: int64 = 0;
-    while (i < s.Bodies.Len()) {
-        w.Bodies.Push(BodyClone(s.Bodies.Get(i as int32)));
-        i += 1;
-    }
-    w.Tick = s.Tick;
-    StepScratchReset(w.Scratch);
-    return OpOk();
-}
+pub fn Restore(w: PhysicsWorld, s: Snapshot) -> OpResult { return w.Restore(s); }
 
 // ---------------------------------------------------------------------------
 // editor preview without launching the game: draw to image.Image + frame_hash

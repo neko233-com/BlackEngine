@@ -4,17 +4,138 @@ import "AudioSystem.wang" as audio;
 import "../core/Image.wang" as image;
 @Version("1")
 
+class WaveBuffers { first: List<int64>; second: List<int64>; }
+
 pub class Preview {
+    buffers: Rc<WaveBuffers>; flipped: bool;
     capacity:int64; width:int64; channels:int64; first:int64; endFrame:int64;
     selectionStart:int64; selectionEnd:int64; cursor:int64; error:string;
     // Per-column stereo values: low, high, first, last for each channel.
     data:List<int64>; work:List<int64>;
     building:bool; stagedWidth:int64; stagedChannels:int64; stagedFirst:int64;
     frames:int64; received:int64; lastColumn:int64;
+
+    fn Fail(message:string)->bool {self.error=message;return false;}
+
+    fn Reject(message:string)->bool {self.building=false;return Fail(self,message);}
+
+    fn Begin(channels:int64,first:int64,endFrame:int64,width:int64)->bool {
+        if (channels<1 || channels>2 || width<1 || width>self.capacity ||
+            first<0 || endFrame<=first || endFrame>1000000000000) {
+            return Reject(self,"Invalid channel count, frame range or preview width");
+        }
+        self.stagedWidth=width;self.stagedChannels=channels;self.stagedFirst=first;
+        self.frames=endFrame-first;self.received=0;self.lastColumn=-1;self.building=true;self.error="";
+        return true;
+    }
+
+    fn Cancel() {self.building=false;self.error="";}
+
+    fn Scan(values:List<int64>,offset:int64,count:int64,little:bool)->bool {
+        let samples = new IntBufferWriter { data: self.work };
+        let w=self.stagedWidth;let n=self.frames;let ch=self.stagedChannels;
+        var bytesPerSample:int64=1;
+        if (little) {bytesPerSample=2;}
+        var index=offset*ch*bytesPerSample;
+        let stop=self.received+count;
+        while (self.received<stop) {
+            let left=Sample(values,index as int32,little);
+            index+=bytesPerSample;
+            var right:int64=0;
+            if (ch==2) {right=Sample(values,index as int32,little);index+=bytesPerSample;}
+            if (left< -32768 || left>32767 || right< -32768 || right>32767) {
+                return Reject(self,"Invalid PCM16 sample or byte");
+            }
+            var col=self.received*w/n;
+            var limit=col+1;
+            if (w>n) {
+                col=(self.received*w+n-1)/n;
+                limit=((self.received+1)*w+n-1)/n;
+            }
+            while (col<limit) {
+                let raw=col*8;
+                let k=raw as int32;
+                let initial=col!=self.lastColumn;
+                samples.Accumulate(k,left,initial);
+                if (ch==2) {samples.Accumulate(k+4,right,initial);}
+                self.lastColumn=col;col+=1;
+            }
+            self.received+=1;
+        }
+        self.error="";return true;
+    }
+
+    fn Finish()->bool {
+        if (!self.building) {return Fail(self,"No waveform build in progress");}
+        if (self.received!=self.frames) {return Fail(self,"Missing PCM frames");}
+        let buffers = self.buffers.Get();
+        self.flipped = !self.flipped;
+        if (self.flipped) { self.data=buffers.second; self.work=buffers.first; }
+        else { self.data=buffers.first; self.work=buffers.second; }
+        self.first=self.stagedFirst;self.endFrame=self.first+self.frames;
+        self.channels=self.stagedChannels;self.width=self.stagedWidth;self.building=false;self.error="";
+        return true;
+    }
+
+    fn SelectRange(start:int64,endFrame:int64)->bool {
+        if (start<0 || endFrame<start || endFrame>1000000000000) {return Fail(self,"Invalid waveform selection");}
+        self.selectionStart=start;self.selectionEnd=endFrame;self.error="";return true;
+    }
+
+    fn Draw(img:image.Image,x:int64,y:int64,h:int64)->bool {
+        let w=self.width;let channels=self.channels;
+        if (w<1 || channels<1 || h<channels*8 || h>65535 || x<0 || y<0 ||
+            img.w<w || img.h<h || x>img.w-w || y>img.h-h) {
+            return Fail(self,"Invalid waveform destination or missing envelope");
+        }
+        let start=Math.Imax(self.first,self.selectionStart);
+        let endFrame=Math.Imin(self.endFrame,self.selectionEnd);
+        var left:int64=-1;var right:int64=-1;
+        if (start<endFrame) {
+            left=ColumnAt(self,start);
+            if (w>self.endFrame-self.first) {
+                right=w-1;
+                if (endFrame<self.endFrame) {right=ColumnAt(self,endFrame)-1;}
+            }else{right=ColumnAt(self,endFrame-1);}
+        }
+        let marker=ColumnAt(self,self.cursor);
+        let pad=Math.Imin(6,h/(channels*8));
+        let radius=Math.Imin(pad,w/8);
+        var col:int64=0;
+        while (col<w) {
+            let xx=x+col;
+            let selected=col>=left && col<=right;
+            let inset=Corner(Math.Imin(col,w-col-1),radius);
+            let top=y+inset;let bottom=y+h-1-inset;
+            if (selected) {
+                if (col==left || col==right) {Stripe(img,xx,top,bottom,66,108,165);}
+                else {Stripe(img,xx,top,bottom,33,64,103);}
+            }else{
+                if ((col+self.width/2)%48==0) {Stripe(img,xx,top,bottom,33,45,65);}
+                else {Stripe(img,xx,top,bottom,21,30,46);}
+            }
+            if (channels==2) {image.Plot(img,xx,y+h/2,49,64,88);}
+            var ch:int64=0;
+            while (ch<channels) {
+                let laneTop=y+ch*h/channels+pad;
+                let laneBottom=y+(ch+1)*h/channels-1-pad;
+                PaintLane(self,img,xx,laneTop,laneBottom,col,ch,selected);
+                ch+=1;
+            }
+            if (marker>=0) {
+                let dist=Math.Iabs(col-marker);
+                if (dist==0) {Stripe(img,xx,top,bottom,255,196,105);}
+                else {if (dist<=2) {Stripe(img,xx,top,top+2-dist,255,196,105);}}
+            }
+            col+=1;
+        }
+        self.error="";return true;
+    }
 }
 pub fn Create(capacity:int64)->Preview {
-    let p=new Preview{capacity:0,width:0,channels:0,first:0,endFrame:0,
-        selectionStart:0,selectionEnd:0,cursor:-1,error:"",data:List.New(),work:List.New(),
+    let buffers = new WaveBuffers { first: List.New(), second: List.New() };
+    let p=new Preview{buffers:Rc.New(buffers),flipped:false,capacity:0,width:0,channels:0,first:0,endFrame:0,
+        selectionStart:0,selectionEnd:0,cursor:-1,error:"",data:buffers.first,work:buffers.second,
         building:false,stagedWidth:0,stagedChannels:0,stagedFirst:0,frames:0,received:0,lastColumn:-1};
     if (capacity<1 || capacity>8192) {p.error="Invalid waveform capacity";return p;}
     p.capacity=capacity;
@@ -22,18 +143,10 @@ pub fn Create(capacity:int64)->Preview {
     while (i<capacity*8) {p.data.Push(0);p.work.Push(0);i+=1;}
     return p;
 }
-fn Fail(p:Preview,message:string)->bool {p.error=message;return false;}
-fn Reject(p:Preview,message:string)->bool {p.building=false;return Fail(p,message);}
-pub fn Begin(p:Preview,channels:int64,first:int64,endFrame:int64,width:int64)->bool {
-    if (channels<1 || channels>2 || width<1 || width>p.capacity ||
-        first<0 || endFrame<=first || endFrame>1000000000000) {
-        return Reject(p,"Invalid channel count, frame range or preview width");
-    }
-    p.stagedWidth=width;p.stagedChannels=channels;p.stagedFirst=first;
-    p.frames=endFrame-first;p.received=0;p.lastColumn=-1;p.building=true;p.error="";
-    return true;
-}
-pub fn Cancel(p:Preview) {p.building=false;p.error="";}
+fn Fail(p:Preview,message:string)->bool { return p.Fail(message); }
+fn Reject(p:Preview,message:string)->bool { return p.Reject(message); }
+pub fn Begin(p:Preview,channels:int64,first:int64,endFrame:int64,width:int64)->bool { return p.Begin(channels, first, endFrame, width); }
+pub fn Cancel(p:Preview) { p.Cancel(); }
 fn Sample(values:List<int64>,i:int32,little:bool)->int64 {
     let a=values.Get(i);
     if (!little) {return a;}
@@ -43,49 +156,23 @@ fn Sample(values:List<int64>,i:int32,little:bool)->int64 {
     if (n>=32768) {return n-65536;}
     return n;
 }
-fn Accumulate(data:List<int64>,i:int32,v:int64,initial:bool) {
-    if (initial) {
-        data.Set(i,v);data.Set(i+1,v);data.Set(i+2,v);
-    }else{
-        if (v<data.Get(i)) {data.Set(i,v);}
-        if (v>data.Get(i+1)) {data.Set(i+1,v);}
+class IntBufferWriter {
+    data: List<int64>;
+
+    fn Accumulate(i: int32, v: int64, initial: bool) {
+        if (initial) {
+            self.data.Set(i,v);self.data.Set(i+1,v);self.data.Set(i+2,v);
+        }else{
+            if (v<self.data.Get(i)) {self.data.Set(i,v);}
+            if (v>self.data.Get(i+1)) {self.data.Set(i+1,v);}
+        }
+        self.data.Set(i+3,v);
     }
-    data.Set(i+3,v);
 }
+
 // A frame maps to floor(frame*width/frames) while shrinking. While magnifying,
 // a column holds floor(column*frames/width) so even the last column is defined.
-fn Scan(p:Preview,values:List<int64>,offset:int64,count:int64,little:bool)->bool {
-    let w=p.stagedWidth;let n=p.frames;let ch=p.stagedChannels;
-    var bytesPerSample:int64=1;
-    if (little) {bytesPerSample=2;}
-    var index=offset*ch*bytesPerSample;
-    let stop=p.received+count;
-    while (p.received<stop) {
-        let left=Sample(values,index as int32,little);
-        index+=bytesPerSample;
-        var right:int64=0;
-        if (ch==2) {right=Sample(values,index as int32,little);index+=bytesPerSample;}
-        if (left< -32768 || left>32767 || right< -32768 || right>32767) {
-            return Reject(p,"Invalid PCM16 sample or byte");
-        }
-        var col=p.received*w/n;
-        var limit=col+1;
-        if (w>n) {
-            col=(p.received*w+n-1)/n;
-            limit=((p.received+1)*w+n-1)/n;
-        }
-        while (col<limit) {
-            let raw=col*8;
-            let k=raw as int32;
-            let initial=col!=p.lastColumn;
-            Accumulate(p.work,k,left,initial);
-            if (ch==2) {Accumulate(p.work,k+4,right,initial);}
-            p.lastColumn=col;col+=1;
-        }
-        p.received+=1;
-    }
-    p.error="";return true;
-}
+fn Scan(p:Preview,values:List<int64>,offset:int64,count:int64,little:bool)->bool { return p.Scan(values, offset, count, little); }
 fn Feed(p:Preview,values:List<int64>,little:bool)->bool {
     if (!p.building) {return Fail(p,"No waveform build in progress");}
     var stride=p.stagedChannels;
@@ -98,14 +185,7 @@ fn Feed(p:Preview,values:List<int64>,little:bool)->bool {
 }
 pub fn Push(p:Preview,pcm:List<int64>)->bool {return Feed(p,pcm,false);}
 pub fn PushBytes(p:Preview,bytes:List<int64>)->bool {return Feed(p,bytes,true);}
-pub fn Finish(p:Preview)->bool {
-    if (!p.building) {return Fail(p,"No waveform build in progress");}
-    if (p.received!=p.frames) {return Fail(p,"Missing PCM frames");}
-    let old=p.data;p.data=p.work;p.work=old;
-    p.first=p.stagedFirst;p.endFrame=p.first+p.frames;
-    p.channels=p.stagedChannels;p.width=p.stagedWidth;p.building=false;p.error="";
-    return true;
-}
+pub fn Finish(p:Preview)->bool { return p.Finish(); }
 fn Slice(p:Preview,values:List<int64>,channels:int64,first:int64,endFrame:int64,width:int64,little:bool)->bool {
     if (!Begin(p,channels,first,endFrame,width)) {return false;}
     var stride=channels;
@@ -149,10 +229,7 @@ pub fn FrameAt(p:Preview,column:int64)->int64 {
     if (p.width>n) {return p.first+column*n/p.width;}
     return p.first+(column*n+p.width-1)/p.width;
 }
-pub fn SelectRange(p:Preview,start:int64,endFrame:int64)->bool {
-    if (start<0 || endFrame<start || endFrame>1000000000000) {return Fail(p,"Invalid waveform selection");}
-    p.selectionStart=start;p.selectionEnd=endFrame;p.error="";return true;
-}
+pub fn SelectRange(p:Preview,start:int64,endFrame:int64)->bool { return p.SelectRange(start, endFrame); }
 
 // Integer mapping includes both endpoints. Positive samples point upward.
 fn Ordinate(value:int64,top:int64,bottom:int64)->int64 {
@@ -191,52 +268,4 @@ fn Corner(distance:int64,radius:int64)->int64 {
     while (dx*dx+dy*dy>radius*radius) {dy-=1;}
     return radius-dy;
 }
-pub fn Draw(p:Preview,img:image.Image,x:int64,y:int64,h:int64)->bool {
-    let w=p.width;let channels=p.channels;
-    if (w<1 || channels<1 || h<channels*8 || h>65535 || x<0 || y<0 ||
-        img.w<w || img.h<h || x>img.w-w || y>img.h-h) {
-        return Fail(p,"Invalid waveform destination or missing envelope");
-    }
-    let start=Math.Imax(p.first,p.selectionStart);
-    let endFrame=Math.Imin(p.endFrame,p.selectionEnd);
-    var left:int64=-1;var right:int64=-1;
-    if (start<endFrame) {
-        left=ColumnAt(p,start);
-        if (w>p.endFrame-p.first) {
-            right=w-1;
-            if (endFrame<p.endFrame) {right=ColumnAt(p,endFrame)-1;}
-        }else{right=ColumnAt(p,endFrame-1);}
-    }
-    let marker=ColumnAt(p,p.cursor);
-    let pad=Math.Imin(6,h/(channels*8));
-    let radius=Math.Imin(pad,w/8);
-    var col:int64=0;
-    while (col<w) {
-        let xx=x+col;
-        let selected=col>=left && col<=right;
-        let inset=Corner(Math.Imin(col,w-col-1),radius);
-        let top=y+inset;let bottom=y+h-1-inset;
-        if (selected) {
-            if (col==left || col==right) {Stripe(img,xx,top,bottom,66,108,165);}
-            else {Stripe(img,xx,top,bottom,33,64,103);}
-        }else{
-            if ((col+p.width/2)%48==0) {Stripe(img,xx,top,bottom,33,45,65);}
-            else {Stripe(img,xx,top,bottom,21,30,46);}
-        }
-        if (channels==2) {image.Plot(img,xx,y+h/2,49,64,88);}
-        var ch:int64=0;
-        while (ch<channels) {
-            let laneTop=y+ch*h/channels+pad;
-            let laneBottom=y+(ch+1)*h/channels-1-pad;
-            PaintLane(p,img,xx,laneTop,laneBottom,col,ch,selected);
-            ch+=1;
-        }
-        if (marker>=0) {
-            let dist=Math.Iabs(col-marker);
-            if (dist==0) {Stripe(img,xx,top,bottom,255,196,105);}
-            else {if (dist<=2) {Stripe(img,xx,top,top+2-dist,255,196,105);}}
-        }
-        col+=1;
-    }
-    p.error="";return true;
-}
+pub fn Draw(p:Preview,img:image.Image,x:int64,y:int64,h:int64)->bool { return p.Draw(img, x, y, h); }

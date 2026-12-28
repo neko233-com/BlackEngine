@@ -53,7 +53,12 @@ pub class Voice {
     paused_fading: bool;
 }
 
+class MixerStorage {
+    gains: List<float64>;
+}
+
 pub class Mixer {
+    shared: Rc<MixerStorage>;
     buses: List<Bus>;
     voices: List<Voice>;
     capacity: int64;
@@ -64,6 +69,250 @@ pub class Mixer {
     total_started: int64;
     total_stopped: int64;
     gains: List<float64>; // preallocated snapshot, one entry per bus
+
+    fn BusAdd(name: string, parent: int64) -> int64 {
+        if (parent < 0 || parent >= self.buses.Len()) {
+            return -1;
+        }
+        self.buses.Push(NewBus(name, parent));
+        self.gains.Push(1.0);
+        return self.buses.Len() - 1;
+    }
+
+    fn BusSetVolume(bus: int64, volume: float64) {
+        if (bus < 0 || bus >= self.buses.Len()) {
+            return;
+        }
+        self.buses.Get(bus as int32).volume = volume;
+    }
+
+    fn BusSetMute(bus: int64, mute: bool) {
+        if (bus < 0 || bus >= self.buses.Len()) {
+            return;
+        }
+        self.buses.Get(bus as int32).mute = mute;
+    }
+
+    fn BusSetSolo(bus: int64, solo: bool) {
+        if (bus < 0 || bus >= self.buses.Len()) {
+            return;
+        }
+        self.buses.Get(bus as int32).solo = solo;
+    }
+
+    fn MixerSnapshot() -> List<float64> {
+        let solo_active = BusAnySolo(self);
+        let n = self.buses.Len();
+        var i: int64 = 0;
+        while (i < n) {
+            var g: float64 = 1.0;
+            var j: int64 = i;
+            while (j >= 0) {
+                let b = self.buses.Get(j as int32);
+                if (b.mute) {
+                    g = 0.0;
+                }
+                g = g * b.volume;
+                j = b.parent;
+            }
+            if (solo_active) {
+                if (!BusInSoloSet(self, i)) {
+                    g = 0.0;
+                }
+            }
+            self.shared.Get().gains.Set(i as int32, g);
+            i += 1;
+        }
+        return self.shared.Get().gains;
+    }
+
+    fn MixerPlay(bus: int64, clip_id: int64, looping: bool) -> int64 {
+        if (bus < 0 || bus >= self.buses.Len()) {
+            return -1;
+        }
+        if (self.free_top == 0) {
+            return -1;
+        }
+        self.free_top -= 1;
+        let id = self.free.Get(self.free_top as int32);
+        let v = self.voices.Get(id as int32);
+        v.id = id;
+        v.bus = bus;
+        v.clip_id = clip_id;
+        v.looping = looping;
+        v.state = VOICE_PLAYING;
+        v.volume = 1.0;
+        v.pan = 0.0;
+        v.pitch = 1.0;
+        v.fade_kind = FADE_NONE;
+        v.fade_t = 0.0;
+        v.fade_dur = 0.0;
+        v.fade_from = 1.0;
+        v.fade_to = 1.0;
+        v.gain = 1.0;
+        v.paused_fading = false;
+        self.active += 1;
+        self.total_started += 1;
+        if (self.active > self.peak) {
+            self.peak = self.active;
+        }
+        return id;
+    }
+
+    fn VoiceRelease(id: int64) {
+        let v = self.voices.Get(id as int32);
+        if (v.state == VOICE_STOPPED) {
+            return;
+        }
+        v.state = VOICE_STOPPED;
+        v.fade_kind = FADE_NONE;
+        v.paused_fading = false;
+        self.free.Set(self.free_top as int32, id);
+        self.free_top += 1;
+        self.active -= 1;
+        self.total_stopped += 1;
+    }
+
+    fn VoicePause(id: int64) {
+        if (!VoiceAliveAt(self, id)) {
+            return;
+        }
+        let v = self.voices.Get(id as int32);
+        if (v.state == VOICE_PLAYING) {
+            v.state = VOICE_PAUSED;
+            v.paused_fading = false;
+        } else if (v.state == VOICE_FADING) {
+            v.state = VOICE_PAUSED;
+            v.paused_fading = true;
+        }
+    }
+
+    fn VoiceResume(id: int64) {
+        if (!VoiceAliveAt(self, id)) {
+            return;
+        }
+        let v = self.voices.Get(id as int32);
+        if (v.state == VOICE_PAUSED) {
+            if (v.paused_fading) {
+                v.state = VOICE_FADING;
+            } else {
+                v.state = VOICE_PLAYING;
+            }
+            v.paused_fading = false;
+        }
+    }
+
+    fn VoiceSetVolume(id: int64, volume: float64) {
+        if (!VoiceAliveAt(self, id)) {
+            return;
+        }
+        self.voices.Get(id as int32).volume = volume;
+    }
+
+    fn VoiceSetPan(id: int64, pan: float64) {
+        if (!VoiceAliveAt(self, id)) {
+            return;
+        }
+        self.voices.Get(id as int32).pan = pan;
+    }
+
+    fn VoiceSetPitch(id: int64, pitch: float64) {
+        if (!VoiceAliveAt(self, id)) {
+            return;
+        }
+        self.voices.Get(id as int32).pitch = pitch;
+    }
+
+    fn VoiceFadeIn(id: int64, duration: float64) {
+        if (!VoiceAliveAt(self, id)) {
+            return;
+        }
+        let v = self.voices.Get(id as int32);
+        v.fade_kind = FADE_IN;
+        v.fade_t = 0.0;
+        v.fade_dur = duration;
+        v.fade_from = 0.0;
+        v.fade_to = 1.0;
+        v.gain = 0.0;
+        if (duration <= 0.0) {
+            v.gain = 1.0;
+            v.fade_kind = FADE_NONE;
+            if (v.state != VOICE_PAUSED) {
+                v.state = VOICE_PLAYING;
+            }
+            return;
+        }
+        if (v.state == VOICE_PAUSED) {
+            v.paused_fading = true;
+        } else {
+            v.state = VOICE_FADING;
+            v.paused_fading = false;
+        }
+    }
+
+    fn VoiceFadeOut(id: int64, duration: float64) {
+        if (!VoiceAliveAt(self, id)) {
+            return;
+        }
+        let v = self.voices.Get(id as int32);
+        v.fade_kind = FADE_OUT;
+        v.fade_t = 0.0;
+        v.fade_dur = duration;
+        v.fade_from = v.gain;
+        v.fade_to = 0.0;
+        if (duration <= 0.0) {
+            v.gain = 0.0;
+            v.fade_kind = FADE_NONE;
+            if (v.looping) {
+                if (v.state != VOICE_PAUSED) {
+                    v.state = VOICE_PLAYING;
+                }
+            } else {
+                VoiceRelease(self, id);
+            }
+            return;
+        }
+        if (v.state == VOICE_PAUSED) {
+            v.paused_fading = true;
+        } else {
+            v.state = VOICE_FADING;
+            v.paused_fading = false;
+        }
+    }
+
+    fn MixerUpdate(dt: float64) {
+        var i: int64 = 0;
+        while (i < self.capacity) {
+            let v = self.voices.Get(i as int32);
+            if (v.state == VOICE_FADING) {
+                v.fade_t += dt;
+                var k: float64 = 1.0;
+                if (v.fade_dur > 0.0) {
+                    k = v.fade_t / v.fade_dur;
+                }
+                if (k > 1.0) {
+                    k = 1.0;
+                }
+                v.gain = v.fade_from + (v.fade_to - v.fade_from) * k;
+                if (k >= 1.0) {
+                    if (v.fade_kind == FADE_OUT) {
+                        if (v.looping) {
+                            v.gain = 0.0;
+                            v.fade_kind = FADE_NONE;
+                            v.state = VOICE_PLAYING;
+                        } else {
+                            VoiceRelease(self, i);
+                        }
+                    } else {
+                        v.gain = 1.0;
+                        v.fade_kind = FADE_NONE;
+                        v.state = VOICE_PLAYING;
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
 }
 
 fn NewBus(name: string, parent: int64) -> Bus {
@@ -112,7 +361,8 @@ pub fn MixerNew(capacity: int64) -> Mixer {
         gains.Push(1.0);
         b += 1;
     }
-    return new Mixer {
+    let mixerStorage = new MixerStorage { gains: gains };
+    return new Mixer { shared: Rc.New(mixerStorage),
         buses: buses,
         voices: voices,
         capacity: capacity,
@@ -122,7 +372,7 @@ pub fn MixerNew(capacity: int64) -> Mixer {
         peak: 0,
         total_started: 0,
         total_stopped: 0,
-        gains: gains,
+        gains: mixerStorage.gains,
     };
 }
 
@@ -142,35 +392,13 @@ pub fn MixerBusName(m: Mixer, bus: int64) -> string {
 }
 
 // Adds a child bus under an existing parent. Returns the new bus index or -1.
-pub fn BusAdd(m: Mixer, name: string, parent: int64) -> int64 {
-    if (parent < 0 || parent >= m.buses.Len()) {
-        return -1;
-    }
-    m.buses.Push(NewBus(name, parent));
-    m.gains.Push(1.0);
-    return m.buses.Len() - 1;
-}
+pub fn BusAdd(m: Mixer, name: string, parent: int64) -> int64 { return m.BusAdd(name, parent); }
 
-pub fn BusSetVolume(m: Mixer, bus: int64, volume: float64) {
-    if (bus < 0 || bus >= m.buses.Len()) {
-        return;
-    }
-    m.buses.Get(bus as int32).volume = volume;
-}
+pub fn BusSetVolume(m: Mixer, bus: int64, volume: float64) { m.BusSetVolume(bus, volume); }
 
-pub fn BusSetMute(m: Mixer, bus: int64, mute: bool) {
-    if (bus < 0 || bus >= m.buses.Len()) {
-        return;
-    }
-    m.buses.Get(bus as int32).mute = mute;
-}
+pub fn BusSetMute(m: Mixer, bus: int64, mute: bool) { m.BusSetMute(bus, mute); }
 
-pub fn BusSetSolo(m: Mixer, bus: int64, solo: bool) {
-    if (bus < 0 || bus >= m.buses.Len()) {
-        return;
-    }
-    m.buses.Get(bus as int32).solo = solo;
-}
+pub fn BusSetSolo(m: Mixer, bus: int64, solo: bool) { m.BusSetSolo(bus, solo); }
 
 fn BusAnySolo(m: Mixer) -> bool {
     let n = m.buses.Len();
@@ -212,31 +440,7 @@ fn BusInSoloSet(m: Mixer, i: int64) -> bool {
 
 // Recomputes every bus's effective gain in place and returns the same list
 // (no allocation, safe to call every frame).
-pub fn MixerSnapshot(m: Mixer) -> List<float64> {
-    let solo_active = BusAnySolo(m);
-    let n = m.buses.Len();
-    var i: int64 = 0;
-    while (i < n) {
-        var g: float64 = 1.0;
-        var j: int64 = i;
-        while (j >= 0) {
-            let b = m.buses.Get(j as int32);
-            if (b.mute) {
-                g = 0.0;
-            }
-            g = g * b.volume;
-            j = b.parent;
-        }
-        if (solo_active) {
-            if (!BusInSoloSet(m, i)) {
-                g = 0.0;
-            }
-        }
-        m.gains.Set(i as int32, g);
-        i += 1;
-    }
-    return m.gains;
-}
+pub fn MixerSnapshot(m: Mixer) -> List<float64> { return m.MixerSnapshot(); }
 
 pub fn MixerGain(m: Mixer, bus: int64) -> float64 {
     if (bus < 0 || bus >= m.buses.Len()) {
@@ -257,52 +461,9 @@ fn VoiceAliveAt(m: Mixer, id: int64) -> bool {
     return m.voices.Get(id as int32).state != VOICE_STOPPED;
 }
 
-pub fn MixerPlay(m: Mixer, bus: int64, clip_id: int64, looping: bool) -> int64 {
-    if (bus < 0 || bus >= m.buses.Len()) {
-        return -1;
-    }
-    if (m.free_top == 0) {
-        return -1;
-    }
-    m.free_top -= 1;
-    let id = m.free.Get(m.free_top as int32);
-    let v = m.voices.Get(id as int32);
-    v.id = id;
-    v.bus = bus;
-    v.clip_id = clip_id;
-    v.looping = looping;
-    v.state = VOICE_PLAYING;
-    v.volume = 1.0;
-    v.pan = 0.0;
-    v.pitch = 1.0;
-    v.fade_kind = FADE_NONE;
-    v.fade_t = 0.0;
-    v.fade_dur = 0.0;
-    v.fade_from = 1.0;
-    v.fade_to = 1.0;
-    v.gain = 1.0;
-    v.paused_fading = false;
-    m.active += 1;
-    m.total_started += 1;
-    if (m.active > m.peak) {
-        m.peak = m.active;
-    }
-    return id;
-}
+pub fn MixerPlay(m: Mixer, bus: int64, clip_id: int64, looping: bool) -> int64 { return m.MixerPlay(bus, clip_id, looping); }
 
-fn VoiceRelease(m: Mixer, id: int64) {
-    let v = m.voices.Get(id as int32);
-    if (v.state == VOICE_STOPPED) {
-        return;
-    }
-    v.state = VOICE_STOPPED;
-    v.fade_kind = FADE_NONE;
-    v.paused_fading = false;
-    m.free.Set(m.free_top as int32, id);
-    m.free_top += 1;
-    m.active -= 1;
-    m.total_stopped += 1;
-}
+fn VoiceRelease(m: Mixer, id: int64) { m.VoiceRelease(id); }
 
 pub fn VoiceStop(m: Mixer, id: int64) {
     if (!VoiceAliveAt(m, id)) {
@@ -311,150 +472,25 @@ pub fn VoiceStop(m: Mixer, id: int64) {
     VoiceRelease(m, id);
 }
 
-pub fn VoicePause(m: Mixer, id: int64) {
-    if (!VoiceAliveAt(m, id)) {
-        return;
-    }
-    let v = m.voices.Get(id as int32);
-    if (v.state == VOICE_PLAYING) {
-        v.state = VOICE_PAUSED;
-        v.paused_fading = false;
-    } else if (v.state == VOICE_FADING) {
-        v.state = VOICE_PAUSED;
-        v.paused_fading = true;
-    }
-}
+pub fn VoicePause(m: Mixer, id: int64) { m.VoicePause(id); }
 
-pub fn VoiceResume(m: Mixer, id: int64) {
-    if (!VoiceAliveAt(m, id)) {
-        return;
-    }
-    let v = m.voices.Get(id as int32);
-    if (v.state == VOICE_PAUSED) {
-        if (v.paused_fading) {
-            v.state = VOICE_FADING;
-        } else {
-            v.state = VOICE_PLAYING;
-        }
-        v.paused_fading = false;
-    }
-}
+pub fn VoiceResume(m: Mixer, id: int64) { m.VoiceResume(id); }
 
-pub fn VoiceSetVolume(m: Mixer, id: int64, volume: float64) {
-    if (!VoiceAliveAt(m, id)) {
-        return;
-    }
-    m.voices.Get(id as int32).volume = volume;
-}
+pub fn VoiceSetVolume(m: Mixer, id: int64, volume: float64) { m.VoiceSetVolume(id, volume); }
 
-pub fn VoiceSetPan(m: Mixer, id: int64, pan: float64) {
-    if (!VoiceAliveAt(m, id)) {
-        return;
-    }
-    m.voices.Get(id as int32).pan = pan;
-}
+pub fn VoiceSetPan(m: Mixer, id: int64, pan: float64) { m.VoiceSetPan(id, pan); }
 
-pub fn VoiceSetPitch(m: Mixer, id: int64, pitch: float64) {
-    if (!VoiceAliveAt(m, id)) {
-        return;
-    }
-    m.voices.Get(id as int32).pitch = pitch;
-}
+pub fn VoiceSetPitch(m: Mixer, id: int64, pitch: float64) { m.VoiceSetPitch(id, pitch); }
 
 // Ramps gain 0 -> 1 over duration.
-pub fn VoiceFadeIn(m: Mixer, id: int64, duration: float64) {
-    if (!VoiceAliveAt(m, id)) {
-        return;
-    }
-    let v = m.voices.Get(id as int32);
-    v.fade_kind = FADE_IN;
-    v.fade_t = 0.0;
-    v.fade_dur = duration;
-    v.fade_from = 0.0;
-    v.fade_to = 1.0;
-    v.gain = 0.0;
-    if (duration <= 0.0) {
-        v.gain = 1.0;
-        v.fade_kind = FADE_NONE;
-        if (v.state != VOICE_PAUSED) {
-            v.state = VOICE_PLAYING;
-        }
-        return;
-    }
-    if (v.state == VOICE_PAUSED) {
-        v.paused_fading = true;
-    } else {
-        v.state = VOICE_FADING;
-        v.paused_fading = false;
-    }
-}
+pub fn VoiceFadeIn(m: Mixer, id: int64, duration: float64) { m.VoiceFadeIn(id, duration); }
 
 // Ramps the current gain -> 0 over duration. A non-looping voice is recycled
 // when the fade completes; a looping voice keeps running at gain 0.
-pub fn VoiceFadeOut(m: Mixer, id: int64, duration: float64) {
-    if (!VoiceAliveAt(m, id)) {
-        return;
-    }
-    let v = m.voices.Get(id as int32);
-    v.fade_kind = FADE_OUT;
-    v.fade_t = 0.0;
-    v.fade_dur = duration;
-    v.fade_from = v.gain;
-    v.fade_to = 0.0;
-    if (duration <= 0.0) {
-        v.gain = 0.0;
-        v.fade_kind = FADE_NONE;
-        if (v.looping) {
-            if (v.state != VOICE_PAUSED) {
-                v.state = VOICE_PLAYING;
-            }
-        } else {
-            VoiceRelease(m, id);
-        }
-        return;
-    }
-    if (v.state == VOICE_PAUSED) {
-        v.paused_fading = true;
-    } else {
-        v.state = VOICE_FADING;
-        v.paused_fading = false;
-    }
-}
+pub fn VoiceFadeOut(m: Mixer, id: int64, duration: float64) { m.VoiceFadeOut(id, duration); }
 
 // Advances fades, recycles finished voices. Fixed pool: no push, no new object.
-pub fn MixerUpdate(m: Mixer, dt: float64) {
-    var i: int64 = 0;
-    while (i < m.capacity) {
-        let v = m.voices.Get(i as int32);
-        if (v.state == VOICE_FADING) {
-            v.fade_t += dt;
-            var k: float64 = 1.0;
-            if (v.fade_dur > 0.0) {
-                k = v.fade_t / v.fade_dur;
-            }
-            if (k > 1.0) {
-                k = 1.0;
-            }
-            v.gain = v.fade_from + (v.fade_to - v.fade_from) * k;
-            if (k >= 1.0) {
-                if (v.fade_kind == FADE_OUT) {
-                    if (v.looping) {
-                        v.gain = 0.0;
-                        v.fade_kind = FADE_NONE;
-                        v.state = VOICE_PLAYING;
-                    } else {
-                        VoiceRelease(m, i);
-                    }
-                } else {
-                    v.gain = 1.0;
-                    v.fade_kind = FADE_NONE;
-                    v.state = VOICE_PLAYING;
-                }
-            }
-        }
-        i += 1;
-    }
-}
+pub fn MixerUpdate(m: Mixer, dt: float64) { m.MixerUpdate(dt); }
 
 pub fn MixerActive(m: Mixer) -> int64 {
     return m.active;

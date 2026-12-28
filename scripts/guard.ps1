@@ -28,8 +28,14 @@ if ($RunChild) {
         if ($stream) {
             # The outer guard still enforces the whole wall-clock deadline
             # when a failed reader leaves the input pipe full.
-            try { $stream.CopyTo($child.StandardInput.BaseStream) }
-            finally { $child.StandardInput.Close() }
+            try {
+                try { $stream.CopyTo($child.StandardInput.BaseStream) }
+                finally { $child.StandardInput.Close() }
+            } catch [IO.IOException] {
+                # Argument validation can reject a request before consuming stdin.
+                # Keep the child's failure code. A successful short read still fails.
+                if (!$child.WaitForExit(500) -or $child.ExitCode -eq 0) { throw }
+            }
         }
         if (!$child.WaitForExit($request.timeout * 1000)) {
             [Console]::Error.WriteLine("BlackEngine child timed out after $($request.timeout)s")

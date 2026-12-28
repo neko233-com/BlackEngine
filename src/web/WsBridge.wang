@@ -29,6 +29,108 @@ pub class WebSocketState {
     last_error: string;
     next_seq: int64;
     attempts: int64;
+
+    fn WebSocketConnect(url: string) -> bool {
+        let reason = BridgeCapability(self.capability);
+        if (reason.Len() > 0) {
+            self.status = "unsupported";
+            self.last_error = reason;
+            self.errors += 1;
+            return false;
+        }
+        if (self.status == "open" || self.status == "connecting") {
+            self.last_error = "ws: already open or connecting";
+            self.errors += 1;
+            return false;
+        }
+        self.status = "connecting";
+        self.url = url;
+        self.connects += 1;
+        self.status = "open";
+        self.attempts = 0;
+        self.last_error = "";
+        return true;
+    }
+
+    fn WebSocketDisconnect() -> bool {
+        if (self.status == "idle" || self.status == "closed" || self.status == "unsupported") {
+            self.last_error = "ws: disconnect requires an active connection (current '" + self.status + "')";
+            self.errors += 1;
+            return false;
+        }
+        self.status = "closing";
+        self.status = "closed";
+        self.disconnects += 1;
+        self.last_error = "";
+        return true;
+    }
+
+    fn WebSocketReconnect() -> bool {
+        if (self.status == "open" || self.status == "connecting") {
+            self.last_error = "ws: reconnect requires a closed or error state";
+            self.errors += 1;
+            return false;
+        }
+        let reason = BridgeCapability(self.capability);
+        if (reason.Len() > 0) {
+            self.status = "unsupported";
+            self.last_error = reason;
+            self.errors += 1;
+            return false;
+        }
+        self.attempts += 1;
+        self.connects += 1;
+        self.reconnects += 1;
+        self.status = "connecting";
+        self.status = "open";
+        self.last_error = "";
+        return true;
+    }
+
+    fn WebSocketSend(t: string, p: string) -> bool {
+        if (self.status != "open") {
+            self.last_error = "ws: send requires status 'open' (current '" + self.status + "')";
+            self.errors += 1;
+            return false;
+        }
+        self.outbound.Push(BridgeEncode(self.next_seq, t, p));
+        self.next_seq += 1;
+        self.sent += 1;
+        return true;
+    }
+
+    fn WebSocketQueue(line: string) -> bool {
+        let f = BridgeDecode(line);
+        if (!f.ok) {
+            self.last_error = "ws: queue rejected frame: " + f.error;
+            self.errors += 1;
+            return false;
+        }
+        self.inbound.Push(line);
+        self.received += 1;
+        return true;
+    }
+
+    fn WebSocketPoll() -> BridgePoll {
+        let frames: List<BridgeFrame> = List.New();
+        let texts: List<string> = List.New();
+        var i: int64 = 0;
+        while (i < self.inbound.Len()) {
+            let line = self.inbound.Get(i as int32);
+            frames.Push(BridgeDecode(line));
+            texts.Push(line);
+            i += 1;
+        }
+        self.inbound.Clear();
+        let n = frames.Len();
+        return new BridgePoll { frames: frames, text: texts.Join("\n"), count: n };
+    }
+
+    fn WebSocketDrain() -> string {
+        let out = self.outbound.Join("\n");
+        self.outbound.Clear();
+        return out;
+    }
 }
 
 pub class BridgeFrame {
@@ -108,116 +210,28 @@ pub fn WebSocketNew(capability: bool) -> WebSocketState {
 
 // Explicit connect. The handshake itself is synchronous here by design:
 // no wall clock, no async wait. Real socket setup belongs to web/bridge.mjs.
-pub fn WebSocketConnect(s: WebSocketState, url: string) -> bool {
-    let reason = BridgeCapability(s.capability);
-    if (reason.Len() > 0) {
-        s.status = "unsupported";
-        s.last_error = reason;
-        s.errors += 1;
-        return false;
-    }
-    if (s.status == "open" || s.status == "connecting") {
-        s.last_error = "ws: already open or connecting";
-        s.errors += 1;
-        return false;
-    }
-    s.status = "connecting";
-    s.url = url;
-    s.connects += 1;
-    s.status = "open";
-    s.attempts = 0;
-    s.last_error = "";
-    return true;
-}
+pub fn WebSocketConnect(s: WebSocketState, url: string) -> bool { return s.WebSocketConnect(url); }
 
 // Exact synonym requested by callers that spell the name WebsocketConnect.
 pub fn WebsocketConnect(s: WebSocketState, url: string) -> bool {
     return WebSocketConnect(s, url);
 }
 
-pub fn WebSocketDisconnect(s: WebSocketState) -> bool {
-    if (s.status == "idle" || s.status == "closed" || s.status == "unsupported") {
-        s.last_error = "ws: disconnect requires an active connection (current '" + s.status + "')";
-        s.errors += 1;
-        return false;
-    }
-    s.status = "closing";
-    s.status = "closed";
-    s.disconnects += 1;
-    s.last_error = "";
-    return true;
-}
+pub fn WebSocketDisconnect(s: WebSocketState) -> bool { return s.WebSocketDisconnect(); }
 
 // Explicit reconnect step. No automatic timer/backoff: the caller decides
 // when to call; `attempts` counts explicit tries for deterministic reporting.
-pub fn WebSocketReconnect(s: WebSocketState) -> bool {
-    if (s.status == "open" || s.status == "connecting") {
-        s.last_error = "ws: reconnect requires a closed or error state";
-        s.errors += 1;
-        return false;
-    }
-    let reason = BridgeCapability(s.capability);
-    if (reason.Len() > 0) {
-        s.status = "unsupported";
-        s.last_error = reason;
-        s.errors += 1;
-        return false;
-    }
-    s.attempts += 1;
-    s.connects += 1;
-    s.reconnects += 1;
-    s.status = "connecting";
-    s.status = "open";
-    s.last_error = "";
-    return true;
-}
+pub fn WebSocketReconnect(s: WebSocketState) -> bool { return s.WebSocketReconnect(); }
 
 // Encode + queue one outbound frame. Refuses when not open: no silent drop.
-pub fn WebSocketSend(s: WebSocketState, t: string, p: string) -> bool {
-    if (s.status != "open") {
-        s.last_error = "ws: send requires status 'open' (current '" + s.status + "')";
-        s.errors += 1;
-        return false;
-    }
-    s.outbound.Push(BridgeEncode(s.next_seq, t, p));
-    s.next_seq += 1;
-    s.sent += 1;
-    return true;
-}
+pub fn WebSocketSend(s: WebSocketState, t: string, p: string) -> bool { return s.WebSocketSend(t, p); }
 
 // Wire ingress: accept a raw frame from the host, validate, then buffer it.
 // Decoding is a documented boundary; malformed input is rejected, not queued.
-pub fn WebSocketQueue(s: WebSocketState, line: string) -> bool {
-    let f = BridgeDecode(line);
-    if (!f.ok) {
-        s.last_error = "ws: queue rejected frame: " + f.error;
-        s.errors += 1;
-        return false;
-    }
-    s.inbound.Push(line);
-    s.received += 1;
-    return true;
-}
+pub fn WebSocketQueue(s: WebSocketState, line: string) -> bool { return s.WebSocketQueue(line); }
 
 // Drain ALL buffered inbound frames, FIFO, as decoded frames + raw NDJSON.
-pub fn WebSocketPoll(s: WebSocketState) -> BridgePoll {
-    let frames: List<BridgeFrame> = List.New();
-    let texts: List<string> = List.New();
-    var i: int64 = 0;
-    while (i < s.inbound.Len()) {
-        let line = s.inbound.Get(i as int32);
-        frames.Push(BridgeDecode(line));
-        texts.Push(line);
-        i += 1;
-    }
-    s.inbound.Clear();
-    let n = frames.Len();
-    return new BridgePoll { frames: frames, text: texts.Join("\n"), count: n };
-}
+pub fn WebSocketPoll(s: WebSocketState) -> BridgePoll { return s.WebSocketPoll(); }
 
 // Drain outbound frames for the host to write to the real socket.
-pub fn WebSocketDrain(s: WebSocketState) -> string {
-    let out = s.outbound.Join("\n");
-    s.outbound.Clear();
-    return out;
-}
+pub fn WebSocketDrain(s: WebSocketState) -> string { return s.WebSocketDrain(); }

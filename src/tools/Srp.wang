@@ -22,12 +22,84 @@ let MANIFEST_TAG: string = "srp-manifest-v1";
 
 /// One declarative build step. params is an explicit Map<string,string>;
 /// no function pointers, no closures: processors are selected by `kind` string.
+class BuildStepBinding {
+    deps: List<string>;
+    params: Map<string, string>;
+}
+
 pub class BuildStep {
+    binding: Rc<BuildStepBinding>;
     id: string;
     kind: string;
     enabled: bool;
     deps: List<string>;
     params: Map<string, string>;
+
+    fn SrpStepParam(key: string, value: string) {
+        self.params.Set(key, value);
+    }
+
+    fn SrpProcCompress(ctx: BuildContext, artifacts: List<Artifact>, before: int64) -> StepResult {
+        var r = SrpResultNew(self, before);
+        if (artifacts.Len() == 0) {
+            r.status = "failed";
+            r.note = "srp: step `" + self.id + "` (compress) has no artifacts";
+            return r;
+        }
+        var produced: int64 = 0;
+        var i: int64 = 0;
+        while (i < artifacts.Len()) {
+            let a = artifacts.Get(i as int32);
+            if (a.producer == "input") { i += 1; continue; } // seed input is not a build product
+            if (ctx.dry_run) {
+                a.Estimate(ctx.platform);
+            } else {
+                if (a.raw.Len() == 0) {
+                    r.status = "failed";
+                    r.note = "srp: step `" + self.id + "` (compress) artifact `" + a.name + "` has no payload to compress";
+                    return r;
+                }
+                a.Compress();
+            }
+            produced += 1;
+            i += 1;
+        }
+        if (produced == 0) {
+            r.status = "failed";
+            r.note = "srp: step `" + self.id + "` (compress) has no producible artifacts";
+            return r;
+        }
+        r.note = "compressed " + ToString(produced) + " artifact(s) with BE-LZ4-1";
+        return r;
+    }
+
+    fn SrpProcRename(artifacts: List<Artifact>, before: int64) -> StepResult {
+        var r = SrpResultNew(self, before);
+        let from = SrpParamGet(self, "from");
+        let to = SrpParamGet(self, "to");
+        if (from.Len() == 0 || to.Len() == 0) {
+            r.status = "failed";
+            r.note = "srp: step `" + self.id + "` (rename) requires params `from` and `to`";
+            return r;
+        }
+        var found = false;
+        var i: int64 = 0;
+        while (i < artifacts.Len() && found == false) {
+            let a = artifacts.Get(i as int32);
+            if (a.name == from) {
+                a.Rename(to);
+                found = true;
+            }
+            i += 1;
+        }
+        if (found == false) {
+            r.status = "failed";
+            r.note = "srp: step `" + self.id + "` (rename) no artifact named `" + from + "`";
+            return r;
+        }
+        r.note = "renamed " + from + " -> " + to;
+        return r;
+    }
 }
 
 /// Build inputs. `dry_run` is the only switch that suppresses disk writes.
@@ -37,6 +109,11 @@ pub class BuildContext {
     platform: string;
     features: List<string>;
     dry_run: bool;
+
+    fn SrpContextFeature(feature: string) {
+        let f = feature.Trim();
+        if (f.Len() > 0 && SrpContains(self.features, f) == false) { self.features.Push(f); }
+    }
 }
 
 pub class StepResult {
@@ -55,6 +132,19 @@ pub class Artifact {
     note: string;
     raw: bytes;   // original payload carried in memory (copy/manifest); empty in dry-run
     packed: bytes; // BE-LZ4-1 envelope after compress; empty until compressed
+
+    fn Estimate(platform: string) {
+        self.bytes = SrpByteEstimate(self.name, platform);
+        self.note = self.note + ",[dry-run] payload not read; deterministic estimate";
+    }
+
+    fn Compress() {
+        self.packed = SrpLz4Wrap(self.raw);
+        self.bytes = self.packed.Len();
+        self.note = self.note + ",[live] BE-LZ4-1 envelope (" + ToString(self.raw.Len()) + " -> " + ToString(self.bytes) + " bytes)";
+    }
+
+    fn Rename(to: string) { self.name = to; self.note = self.note + ",renamed"; }
 }
 
 pub class BuildReport {
@@ -70,8 +160,19 @@ pub class BuildReport {
     output_file: string;
 }
 
+class BuildStepBindingRef { owner: Rc<BuildStep>; }
+
 pub class SrpPipeline {
+    registrations: List<BuildStepBindingRef>;
     steps: List<BuildStep>; // declaration order; execution uses SrpOrder
+
+    fn SrpStepAdd(step: BuildStep) -> bool {
+        if (SrpFindStepIndex(self, step.id) >= 0) { return false; }
+        let owner = Rc.New(step);
+        self.registrations.Push(new BuildStepBindingRef { owner: owner });
+        self.steps.Push(owner.Get());
+        return true;
+    }
 }
 
 pub class SrpScript {
@@ -167,32 +268,41 @@ fn SrpContains(xs: List<string>, s: string) -> bool {
     return false;
 }
 
+class StringBufferWriter {
+    out: List<string>;
+
+    fn SrpSortedKeys(m: Map<string, string>) {
+        self.out.Clear();
+        let ks = m.Keys();
+        var i: int64 = 0;
+        while (i < ks.Len()) {
+            self.out.Push(ks.Get(i as int32));
+            i += 1;
+        }
+        // insertion sort, stable, no comparators/function pointers
+        i = 1;
+        while (i < self.out.Len()) {
+            let v = self.out.Get(i as int32);
+            var j = i - 1;
+            var moving = true;
+            while (j >= 0 && moving) {
+                if (self.out.Get(j as int32) > v) {
+                    self.out.Set((j + 1) as int32, self.out.Get(j as int32));
+                    j -= 1;
+                } else {
+                    moving = false;
+                }
+            }
+            self.out.Set((j + 1) as int32, v);
+            i += 1;
+        }
+    }
+}
+
 /// Deterministic key order. Map.Keys() order is not contractual under AOT.
 fn SrpSortedKeys(m: Map<string, string>, out: List<string>) {
-    out.Clear();
-    let ks = m.Keys();
-    var i: int64 = 0;
-    while (i < ks.Len()) {
-        out.Push(ks.Get(i as int32));
-        i += 1;
-    }
-    // insertion sort, stable, no comparators/function pointers
-    i = 1;
-    while (i < out.Len()) {
-        let v = out.Get(i as int32);
-        var j = i - 1;
-        var moving = true;
-        while (j >= 0 && moving) {
-            if (out.Get(j as int32) > v) {
-                out.Set((j + 1) as int32, out.Get(j as int32));
-                j -= 1;
-            } else {
-                moving = false;
-            }
-        }
-        out.Set((j + 1) as int32, v);
-        i += 1;
-    }
+    let writer = new StringBufferWriter { out: out };
+    writer.SrpSortedKeys(m);
 }
 
 fn SrpHexDigit(ch: string) -> int64 {
@@ -274,13 +384,22 @@ fn SrpBytesFromText(text: string) -> bytes {
     return Bytes.FromString(text);
 }
 
-fn SrpAppendBytes(dst: bytes, dst_len: int64, src: bytes, offset: int64) -> int64 {
-    var i: int64 = 0;
-    while (i < src.Len()) {
-        dst[(offset + i) as int32] = src.Get(i as int32);
-        i += 1;
+class ByteBufferWriter {
+    dst: bytes;
+
+    fn SrpAppendBytes(dst_len: int64, src: bytes, offset: int64) -> int64 {
+        var i: int64 = 0;
+        while (i < src.Len()) {
+            self.dst[(offset + i) as int32] = src.Get(i as int32);
+            i += 1;
+        }
+        return dst_len + src.Len();
     }
-    return dst_len + src.Len();
+}
+
+fn SrpAppendBytes(dst: bytes, dst_len: int64, src: bytes, offset: int64) -> int64 {
+    let writer = new ByteBufferWriter { dst: dst };
+    return writer.SrpAppendBytes(dst_len, src, offset);
 }
 
 /// Wrap a raw payload in the BE-LZ4-1 envelope. Empty payload is rejected by
@@ -346,23 +465,31 @@ pub fn SrpParamsNew() -> Map<string, string> {
     return Map.New();
 }
 
+class StringTableWriter {
+    params: Map<string, string>;
+
+    fn SrpParamSet(key: string, value: string) {
+        self.params.Set(key, value);
+    }
+}
+
 pub fn SrpParamSet(params: Map<string, string>, key: string, value: string) {
-    params.Set(key, value);
+    let writer = new StringTableWriter { params: params };
+    writer.SrpParamSet(key, value);
 }
 
 pub fn SrpStepNew(id: string, kind: string, enabled: bool, deps: List<string>, params: Map<string, string>) -> BuildStep {
-    return new BuildStep {
+    let buildStepOwner = Rc.New(new BuildStepBinding { deps: deps, params: params });
+    return new BuildStep { binding: buildStepOwner,
         id: id,
         kind: kind,
         enabled: enabled,
-        deps: deps,
-        params: params,
+        deps: buildStepOwner.Get().deps,
+        params: buildStepOwner.Get().params,
     };
 }
 
-pub fn SrpStepParam(step: BuildStep, key: string, value: string) {
-    step.params.Set(key, value);
-}
+pub fn SrpStepParam(step: BuildStep, key: string, value: string) { step.SrpStepParam(key, value); }
 
 fn SrpParamGet(step: BuildStep, key: string) -> string {
     if (step.params.Has(key)) { return step.params.Get(key); }
@@ -374,15 +501,11 @@ pub fn SrpDepsNew(csv: string) -> List<string> {
 }
 
 pub fn SrpPipelineNew() -> SrpPipeline {
-    return new SrpPipeline { steps: List.New() };
+    return new SrpPipeline { registrations: List.New(), steps: List.New() };
 }
 
 /// Returns false on duplicate id (ids are the graph's only handles).
-pub fn SrpStepAdd(pipeline: SrpPipeline, step: BuildStep) -> bool {
-    if (SrpFindStepIndex(pipeline, step.id) >= 0) { return false; }
-    pipeline.steps.Push(step);
-    return true;
-}
+pub fn SrpStepAdd(pipeline: SrpPipeline, step: BuildStep) -> bool { return pipeline.SrpStepAdd(step); }
 
 pub fn SrpFindStepIndex(pipeline: SrpPipeline, id: string) -> int64 {
     var i: int64 = 0;
@@ -403,10 +526,7 @@ pub fn SrpContextNew(input: string, output: string, platform: string, features_c
     };
 }
 
-pub fn SrpContextFeature(ctx: BuildContext, feature: string) {
-    let f = feature.Trim();
-    if (f.Len() > 0 && SrpContains(ctx.features, f) == false) { ctx.features.Push(f); }
-}
+pub fn SrpContextFeature(ctx: BuildContext, feature: string) { ctx.SrpContextFeature(feature); }
 
 pub fn SrpKinds() -> List<string> {
     var xs: List<string> = List.New();
@@ -524,85 +644,95 @@ fn SrpCapabilityAllows(cap: PlatformCapability, kind: string) -> bool {
 
 // ---- step graph: deterministic topological order + cycle detection ---------
 
-pub fn SrpOrder(pipeline: SrpPipeline, out_order: List<string>, out_error: List<string>) -> bool {
-    out_order.Clear();
-    out_error.Clear();
-    let n = pipeline.steps.Len();
-    var indeg: List<int64> = List.New();
-    var i: int64 = 0;
-    while (i < n) {
-        indeg.Push(0);
-        i += 1;
-    }
-    // validate ids and deps, build in-degrees
-    i = 0;
-    while (i < n) {
-        let step = pipeline.steps.Get(i as int32);
-        var k: int64 = 0;
-        while (k < i) {
-            if (pipeline.steps.Get(k as int32).id == step.id) {
-                out_error.Push("srp: duplicate step id `" + step.id + "`");
-                return false;
-            }
-            k += 1;
+class BuildOrder {
+    out_order: List<string>;
+    out_error: List<string>;
+
+    fn SrpOrder(pipeline: SrpPipeline) -> bool {
+        self.out_order.Clear();
+        self.out_error.Clear();
+        let n = pipeline.steps.Len();
+        var indeg: List<int64> = List.New();
+        var i: int64 = 0;
+        while (i < n) {
+            indeg.Push(0);
+            i += 1;
         }
-        k = 0;
-        while (k < step.deps.Len()) {
-            let dep = step.deps.Get(k as int32);
-            if (SrpFindStepIndex(pipeline, dep) < 0) {
-                out_error.Push("srp: step `" + step.id + "` depends on unknown step `" + dep + "`");
-                return false;
-            }
-            indeg.Set(i as int32, indeg.Get(i as int32) + 1);
-            k += 1;
-        }
-        i += 1;
-    }
-    // Kahn, stable by declaration order
-    var q: List<int64> = List.New();
-    i = 0;
-    while (i < n) {
-        if (indeg.Get(i as int32) == 0) { q.Push(i); }
-        i += 1;
-    }
-    var head: int64 = 0;
-    while (head < q.Len()) {
-        let idx = q.Get(head as int32);
-        head += 1;
-        let done_id = pipeline.steps.Get(idx as int32).id;
-        out_order.Push(done_id);
+        // validate ids and deps, build in-degrees
         i = 0;
         while (i < n) {
-            if (indeg.Get(i as int32) > 0) {
-                let target = pipeline.steps.Get(i as int32);
-                var d: int64 = 0;
-                while (d < target.deps.Len()) {
-                    if (target.deps.Get(d as int32) == done_id) {
-                        let v = indeg.Get(i as int32) - 1;
-                        indeg.Set(i as int32, v);
-                        if (v == 0) { q.Push(i); }
-                    }
-                    d += 1;
+            let step = pipeline.steps.Get(i as int32);
+            var k: int64 = 0;
+            while (k < i) {
+                if (pipeline.steps.Get(k as int32).id == step.id) {
+                    self.out_error.Push("srp: duplicate step id `" + step.id + "`");
+                    return false;
                 }
+                k += 1;
+            }
+            k = 0;
+            while (k < step.deps.Len()) {
+                let dep = step.deps.Get(k as int32);
+                if (SrpFindStepIndex(pipeline, dep) < 0) {
+                    self.out_error.Push("srp: step `" + step.id + "` depends on unknown step `" + dep + "`");
+                    return false;
+                }
+                indeg.Set(i as int32, indeg.Get(i as int32) + 1);
+                k += 1;
             }
             i += 1;
         }
-    }
-    if (out_order.Len() != n) {
-        var names = "";
+        // Kahn, stable by declaration order
+        var q: List<int64> = List.New();
         i = 0;
         while (i < n) {
-            let sid = pipeline.steps.Get(i as int32).id;
-            if (SrpContains(out_order, sid) == false) {
-                if (names.Len() > 0) { names = names + ","; }
-                names = names + sid;
-            }
+            if (indeg.Get(i as int32) == 0) { q.Push(i); }
             i += 1;
         }
-        out_error.Push("srp: dependency cycle among steps: " + names);
-        return false;
+        var head: int64 = 0;
+        while (head < q.Len()) {
+            let idx = q.Get(head as int32);
+            head += 1;
+            let done_id = pipeline.steps.Get(idx as int32).id;
+            self.out_order.Push(done_id);
+            i = 0;
+            while (i < n) {
+                if (indeg.Get(i as int32) > 0) {
+                    let target = pipeline.steps.Get(i as int32);
+                    var d: int64 = 0;
+                    while (d < target.deps.Len()) {
+                        if (target.deps.Get(d as int32) == done_id) {
+                            let v = indeg.Get(i as int32) - 1;
+                            indeg.Set(i as int32, v);
+                            if (v == 0) { q.Push(i); }
+                        }
+                        d += 1;
+                    }
+                }
+                i += 1;
+            }
+        }
+        if (self.out_order.Len() != n) {
+            var names = "";
+            i = 0;
+            while (i < n) {
+                let sid = pipeline.steps.Get(i as int32).id;
+                if (SrpContains(self.out_order, sid) == false) {
+                    if (names.Len() > 0) { names = names + ","; }
+                    names = names + sid;
+                }
+                i += 1;
+            }
+            self.out_error.Push("srp: dependency cycle among steps: " + names);
+            return false;
+        }
+        return true;
     }
-    return true;
+}
+
+pub fn SrpOrder(pipeline: SrpPipeline, out_order: List<string>, out_error: List<string>) -> bool {
+    let writer = new BuildOrder { out_order: out_order, out_error: out_error };
+    return writer.SrpOrder(pipeline);
 }
 
 // ---- processors: id + if-chain, no function pointers -----------------------
@@ -621,115 +751,153 @@ fn SrpResultNew(step: BuildStep, before: int64) -> StepResult {
 /// Largest payload this lane will read into memory on a live copy.
 let SRP_MAX_INPUT_BYTES: int64 = 1048576;
 
-fn SrpProcCopy(step: BuildStep, ctx: BuildContext, artifacts: List<Artifact>, before: int64) -> StepResult {
-    var r = SrpResultNew(step, before);
-    let src = SrpParamGet(step, "src");
-    if (src.Len() == 0) {
-        r.status = "failed";
-        r.note = "srp: step `" + step.id + "` (copy) missing required param `src`";
-        return r;
-    }
-    let baseDir = SrpDirName(ctx.input);
-    let srcVp = fs.virtual_path(src);
-    if (srcVp.ok == false) {
-        r.status = "failed";
-        r.note = "srp: step `" + step.id + "` (copy) invalid source path `" + src + "`: " + srcVp.code;
-        return r;
-    }
-    let dstParam = SrpParamGet(step, "dst");
-    var dstName = dstParam;
-    if (dstName.Len() == 0) { dstName = SrpBaseName(srcVp.value); }
-    let dstVp = fs.virtual_path(dstName);
-    if (dstVp.ok == false) {
-        r.status = "failed";
-        r.note = "srp: step `" + step.id + "` (copy) invalid destination name `" + dstName + "`: " + dstVp.code;
-        return r;
-    }
-    if (ctx.dry_run) {
-        // dry-run: no disk read, no disk write; deterministic in-memory estimate.
-        artifacts.Push(new Artifact {
+class ListArtifactWriter {
+    artifacts: List<Artifact>;
+
+    fn SrpProcCopy(step: BuildStep, ctx: BuildContext, before: int64) -> StepResult {
+        var r = SrpResultNew(step, before);
+        let src = SrpParamGet(step, "src");
+        if (src.Len() == 0) {
+            r.status = "failed";
+            r.note = "srp: step `" + step.id + "` (copy) missing required param `src`";
+            return r;
+        }
+        let baseDir = SrpDirName(ctx.input);
+        let srcVp = fs.virtual_path(src);
+        if (srcVp.ok == false) {
+            r.status = "failed";
+            r.note = "srp: step `" + step.id + "` (copy) invalid source path `" + src + "`: " + srcVp.code;
+            return r;
+        }
+        let dstParam = SrpParamGet(step, "dst");
+        var dstName = dstParam;
+        if (dstName.Len() == 0) { dstName = SrpBaseName(srcVp.value); }
+        let dstVp = fs.virtual_path(dstName);
+        if (dstVp.ok == false) {
+            r.status = "failed";
+            r.note = "srp: step `" + step.id + "` (copy) invalid destination name `" + dstName + "`: " + dstVp.code;
+            return r;
+        }
+        if (ctx.dry_run) {
+            // dry-run: no disk read, no disk write; deterministic in-memory estimate.
+            self.artifacts.Push(new Artifact {
+                name: dstVp.value,
+                bytes: SrpByteEstimate(dstVp.value, ctx.platform),
+                producer: step.id,
+                note: "[dry-run] source not read; deterministic estimate",
+                raw: Bytes.New(0),
+                packed: Bytes.New(0),
+            });
+            r.note = "copy " + src + " -> " + dstVp.value + " (dry-run, no disk access)";
+            return r;
+        }
+        let srcPath = fs.join(baseDir, srcVp.value);
+        if (fs.exists(srcPath) == false) {
+            r.status = "failed";
+            r.note = "srp: step `" + step.id + "` (copy) source file not found: " + srcPath;
+            return r;
+        }
+        let meta = fs.stat(srcPath, true);
+        if (Json.AsBool(Json.Get(meta, "is_dir"))) {
+            r.status = "failed";
+            r.note = "srp: step `" + step.id + "` (copy) source is a directory, not a file: " + srcPath;
+            return r;
+        }
+        let data = fs.read_byte_buf(srcPath);
+        if (data.Len() == 0) {
+            r.status = "failed";
+            r.note = "srp: step `" + step.id + "` (copy) source file is empty: " + srcPath;
+            return r;
+        }
+        if (data.Len() > SRP_MAX_INPUT_BYTES) {
+            r.status = "failed";
+            r.note = "srp: step `" + step.id + "` (copy) source exceeds " + ToString(SRP_MAX_INPUT_BYTES) + " byte limit: " + srcPath;
+            return r;
+        }
+        self.artifacts.Push(new Artifact {
             name: dstVp.value,
-            bytes: SrpByteEstimate(dstVp.value, ctx.platform),
+            bytes: data.Len(),
             producer: step.id,
-            note: "[dry-run] source not read; deterministic estimate",
+            note: "[live] copied real bytes",
+            raw: data,
+            packed: Bytes.New(0),
+        });
+        r.note = "copy " + srcPath + " -> " + dstVp.value + " (" + ToString(data.Len()) + " bytes)";
+        return r;
+    }
+
+    fn SrpProcPrune(step: BuildStep, before: int64) -> StepResult {
+        var r = SrpResultNew(step, before);
+        let match = SrpParamGet(step, "match");
+        if (match.Len() == 0) {
+            r.status = "failed";
+            r.note = "srp: step `" + step.id + "` (prune) missing required param `match`";
+            return r;
+        }
+        var removed: int64 = 0;
+        var i: int32 = 0;
+        while (i < self.artifacts.Len()) {
+            if (self.artifacts.Get(i).name.Contains(match)) {
+                self.artifacts.Remove(i);
+                removed += 1;
+            } else { i += 1; }
+        }
+        r.note = "pruned " + ToString(removed) + " artifact(s) matching `" + match + "`";
+        return r;
+    }
+
+    fn SrpProcManifest(step: BuildStep, ctx: BuildContext, before: int64) -> StepResult {
+        var r = SrpResultNew(step, before);
+        var name = SrpParamGet(step, "name");
+        if (name.Len() == 0) { name = "build.srp-manifest.txt"; }
+        let nameVp = fs.virtual_path(name);
+        if (nameVp.ok == false) {
+            r.status = "failed";
+            r.note = "srp: step `" + step.id + "` (manifest) invalid name `" + name + "`: " + nameVp.code;
+            return r;
+        }
+        let text = SrpArtifactsText(ctx, self.artifacts);
+        let raw = text.AsBytes();
+        self.artifacts.Push(new Artifact {
+            name: nameVp.value,
+            bytes: raw.Len(),
+            producer: step.id,
+            note: "[live] manifest text generated in memory",
+            raw: raw,
+            packed: Bytes.New(0),
+        });
+        r.note = "manifest `" + nameVp.value + "` generated (" + ToString(raw.Len()) + " bytes)";
+        return r;
+    }
+
+    fn SrpProcSign(step: BuildStep, ctx: BuildContext, cap: PlatformCapability, before: int64) -> StepResult {
+        var r = SrpResultNew(step, before);
+        var name = SrpParamGet(step, "name");
+        if (name.Len() == 0) { name = "signature.srp"; }
+        if (ctx.dry_run == false && cap.can_sign == false) {
+            r.status = "failed";
+            r.note = "srp: step `" + step.id + "` (sign) unavailable on `" + ctx.platform + "`: " + cap.note;
+            return r;
+        }
+        self.artifacts.Push(new Artifact {
+            name: name,
+            bytes: 256,
+            producer: step.id,
+            note: "[planned] signature marker only; no platform SDK call",
             raw: Bytes.New(0),
             packed: Bytes.New(0),
         });
-        r.note = "copy " + src + " -> " + dstVp.value + " (dry-run, no disk access)";
+        r.note = "signature marker `" + name + "` recorded (planned, no SDK call)";
         return r;
     }
-    let srcPath = fs.join(baseDir, srcVp.value);
-    if (fs.exists(srcPath) == false) {
-        r.status = "failed";
-        r.note = "srp: step `" + step.id + "` (copy) source file not found: " + srcPath;
-        return r;
-    }
-    let meta = fs.stat(srcPath, true);
-    if (Json.AsBool(Json.Get(meta, "is_dir"))) {
-        r.status = "failed";
-        r.note = "srp: step `" + step.id + "` (copy) source is a directory, not a file: " + srcPath;
-        return r;
-    }
-    let data = fs.read_byte_buf(srcPath);
-    if (data.Len() == 0) {
-        r.status = "failed";
-        r.note = "srp: step `" + step.id + "` (copy) source file is empty: " + srcPath;
-        return r;
-    }
-    if (data.Len() > SRP_MAX_INPUT_BYTES) {
-        r.status = "failed";
-        r.note = "srp: step `" + step.id + "` (copy) source exceeds " + ToString(SRP_MAX_INPUT_BYTES) + " byte limit: " + srcPath;
-        return r;
-    }
-    artifacts.Push(new Artifact {
-        name: dstVp.value,
-        bytes: data.Len(),
-        producer: step.id,
-        note: "[live] copied real bytes",
-        raw: data,
-        packed: Bytes.New(0),
-    });
-    r.note = "copy " + srcPath + " -> " + dstVp.value + " (" + ToString(data.Len()) + " bytes)";
-    return r;
 }
 
-fn SrpProcCompress(step: BuildStep, ctx: BuildContext, artifacts: List<Artifact>, before: int64) -> StepResult {
-    var r = SrpResultNew(step, before);
-    if (artifacts.Len() == 0) {
-        r.status = "failed";
-        r.note = "srp: step `" + step.id + "` (compress) has no artifacts";
-        return r;
-    }
-    var produced: int64 = 0;
-    var i: int64 = 0;
-    while (i < artifacts.Len()) {
-        let a = artifacts.Get(i as int32);
-        if (a.producer == "input") { i += 1; continue; } // seed input is not a build product
-        if (ctx.dry_run) {
-            a.bytes = SrpByteEstimate(a.name, ctx.platform);
-            a.note = a.note + ",[dry-run] payload not read; deterministic estimate";
-        } else {
-            if (a.raw.Len() == 0) {
-                r.status = "failed";
-                r.note = "srp: step `" + step.id + "` (compress) artifact `" + a.name + "` has no payload to compress";
-                return r;
-            }
-            let env = SrpLz4Wrap(a.raw);
-            a.packed = env;
-            a.bytes = env.Len();
-            a.note = a.note + ",[live] BE-LZ4-1 envelope (" + ToString(a.raw.Len()) + " -> " + ToString(env.Len()) + " bytes)";
-        }
-        produced += 1;
-        i += 1;
-    }
-    if (produced == 0) {
-        r.status = "failed";
-        r.note = "srp: step `" + step.id + "` (compress) has no producible artifacts";
-        return r;
-    }
-    r.note = "compressed " + ToString(produced) + " artifact(s) with BE-LZ4-1";
-    return r;
+fn SrpProcCopy(step: BuildStep, ctx: BuildContext, artifacts: List<Artifact>, before: int64) -> StepResult {
+    let writer = new ListArtifactWriter { artifacts: artifacts };
+    return writer.SrpProcCopy(step, ctx, before);
 }
+
+fn SrpProcCompress(step: BuildStep, ctx: BuildContext, artifacts: List<Artifact>, before: int64) -> StepResult { return step.SrpProcCompress(ctx, artifacts, before); }
 
 fn SrpProcStrip(step: BuildStep, artifacts: List<Artifact>, before: int64) -> StepResult {
     var r = SrpResultNew(step, before);
@@ -746,107 +914,20 @@ fn SrpProcStrip(step: BuildStep, artifacts: List<Artifact>, before: int64) -> St
 }
 
 fn SrpProcPrune(step: BuildStep, artifacts: List<Artifact>, before: int64) -> StepResult {
-    var r = SrpResultNew(step, before);
-    let match = SrpParamGet(step, "match");
-    if (match.Len() == 0) {
-        r.status = "failed";
-        r.note = "srp: step `" + step.id + "` (prune) missing required param `match`";
-        return r;
-    }
-    var kept: List<Artifact> = List.New();
-    var removed: int64 = 0;
-    var i: int64 = 0;
-    while (i < artifacts.Len()) {
-        let a = artifacts.Get(i as int32);
-        if (a.name.Contains(match)) {
-            removed += 1;
-        } else {
-            kept.Push(a);
-        }
-        i += 1;
-    }
-    artifacts.Clear();
-    i = 0;
-    while (i < kept.Len()) {
-        artifacts.Push(kept.Get(i as int32));
-        i += 1;
-    }
-    r.note = "pruned " + ToString(removed) + " artifact(s) matching `" + match + "`";
-    return r;
+    let writer = new ListArtifactWriter { artifacts: artifacts };
+    return writer.SrpProcPrune(step, before);
 }
 
-fn SrpProcRename(step: BuildStep, artifacts: List<Artifact>, before: int64) -> StepResult {
-    var r = SrpResultNew(step, before);
-    let from = SrpParamGet(step, "from");
-    let to = SrpParamGet(step, "to");
-    if (from.Len() == 0 || to.Len() == 0) {
-        r.status = "failed";
-        r.note = "srp: step `" + step.id + "` (rename) requires params `from` and `to`";
-        return r;
-    }
-    var found = false;
-    var i: int64 = 0;
-    while (i < artifacts.Len() && found == false) {
-        let a = artifacts.Get(i as int32);
-        if (a.name == from) {
-            a.name = to;
-            a.note = a.note + ",renamed";
-            found = true;
-        }
-        i += 1;
-    }
-    if (found == false) {
-        r.status = "failed";
-        r.note = "srp: step `" + step.id + "` (rename) no artifact named `" + from + "`";
-        return r;
-    }
-    r.note = "renamed " + from + " -> " + to;
-    return r;
-}
+fn SrpProcRename(step: BuildStep, artifacts: List<Artifact>, before: int64) -> StepResult { return step.SrpProcRename(artifacts, before); }
 
 fn SrpProcManifest(step: BuildStep, ctx: BuildContext, artifacts: List<Artifact>, before: int64) -> StepResult {
-    var r = SrpResultNew(step, before);
-    var name = SrpParamGet(step, "name");
-    if (name.Len() == 0) { name = "build.srp-manifest.txt"; }
-    let nameVp = fs.virtual_path(name);
-    if (nameVp.ok == false) {
-        r.status = "failed";
-        r.note = "srp: step `" + step.id + "` (manifest) invalid name `" + name + "`: " + nameVp.code;
-        return r;
-    }
-    let text = SrpArtifactsText(ctx, artifacts);
-    let raw = text.AsBytes();
-    artifacts.Push(new Artifact {
-        name: nameVp.value,
-        bytes: raw.Len(),
-        producer: step.id,
-        note: "[live] manifest text generated in memory",
-        raw: raw,
-        packed: Bytes.New(0),
-    });
-    r.note = "manifest `" + nameVp.value + "` generated (" + ToString(raw.Len()) + " bytes)";
-    return r;
+    let writer = new ListArtifactWriter { artifacts: artifacts };
+    return writer.SrpProcManifest(step, ctx, before);
 }
 
 fn SrpProcSign(step: BuildStep, ctx: BuildContext, cap: PlatformCapability, artifacts: List<Artifact>, before: int64) -> StepResult {
-    var r = SrpResultNew(step, before);
-    var name = SrpParamGet(step, "name");
-    if (name.Len() == 0) { name = "signature.srp"; }
-    if (ctx.dry_run == false && cap.can_sign == false) {
-        r.status = "failed";
-        r.note = "srp: step `" + step.id + "` (sign) unavailable on `" + ctx.platform + "`: " + cap.note;
-        return r;
-    }
-    artifacts.Push(new Artifact {
-        name: name,
-        bytes: 256,
-        producer: step.id,
-        note: "[planned] signature marker only; no platform SDK call",
-        raw: Bytes.New(0),
-        packed: Bytes.New(0),
-    });
-    r.note = "signature marker `" + name + "` recorded (planned, no SDK call)";
-    return r;
+    let writer = new ListArtifactWriter { artifacts: artifacts };
+    return writer.SrpProcSign(step, ctx, cap, before);
 }
 
 fn SrpProcDryrun(step: BuildStep, ctx: BuildContext, artifacts: List<Artifact>, before: int64) -> StepResult {
