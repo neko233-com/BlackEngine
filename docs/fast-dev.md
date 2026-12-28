@@ -12,7 +12,7 @@ build/cli/blackengine self-test
 
 ## 选择 Wang 编译器
 
-[GetWang](../tools/source/Host.wang) 使用显式的 `WANG_EXE`，未设置时只取同级 Wang 仓库的 `target/release/wang`，Windows 加 `.exe`。路径无效时直接报错。编辑器、`unit` 和制包还要求编译器及宿主库符合 [发行版摘要](../editor/wang-release.json)。请用相同的发行版运行源码入口。
+[GetWang](../tools/source/Host.wang) 使用显式的 `WANG_EXE`，未设置时只取同级 Wang 仓库的 `target/release/wang`，Windows 加 `.exe`。路径无效时直接报错。编辑器、`unit` 和制包还要求编译器及宿主库符合 [发行版摘要](../editor/wang-release.json)。0.4.12 的源码检查和引擎测试也支持 Wang 1.0.8。编辑器和发行包仍锁定 1.0.7，需要对应版本的编译器、宿主库和平台运行库一起升级。
 
 ## 本地循环
 
