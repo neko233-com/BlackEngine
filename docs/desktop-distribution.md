@@ -151,14 +151,7 @@ Apple M4、macOS arm64，使用随包 Wang 和 v0.4.0 GUI。解压路径和工�
 
 本次针对本机离线项目、模块和编辑命令。沿用既有 HD 模型读回数据，没有重跑显示帧率矩阵。MMD 安装入口另用用户授权的本地 PMX 验证，10 张贴图的 GUID 和摘要均匹配。用户素材、截图和工具测试夹具均未随包分发。开发者签名和公证、Windows/Linux 原生分发、正式游戏导出和实体设备未验。
 
-开发者在源码仓库中把 `$full` 设为解压后的受信根目录，按改动范围选择单项执行。
-
-```powershell
-pwsh -NoProfile -File ./editor/tests/preview_guard.ps1 -Engine $full
-pwsh -NoProfile -File ./tools/test-installed-project.ps1 -Engine $full
-pwsh -NoProfile -File ./tools/test-installed-modules.ps1 -Engine $full
-pwsh -NoProfile -File ./tools/test-templates.ps1 -Installed -Gameplay -Engine $full
-```
+当前安装包请按[原生验收步骤](#在临时安装目录验收-full)复验。
 
 ### 0.4.1 升级复验
 

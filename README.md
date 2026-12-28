@@ -4,15 +4,23 @@ BlackEngine 是以 Wang 编写的 2D/3D 游戏引擎、原生编辑器和工具�
 
 ## Release
 
-[BlackEngine 0.4.4 · macOS arm64 Full](https://github.com/neko233-com/BlackEngine/releases/tag/v0.4.4) 包含项目 Studio、Agent 绘制接口和媒体模块。Windows x64 ZIP 和 MSI 需要原生 Windows 构建机，未列为本版下载。
+[BlackEngine 0.4.12 Full](https://github.com/neko233-com/BlackEngine/releases/tag/v0.4.12) 提供 Windows x64 和 Apple Silicon 桌面版。下表按下载文件大小计，1 MB 为 1,000,000 字节。
+
+| 平台 | 下载 | 大小 |
+| --- | --- | ---: |
+| Windows x64 | [MSI 安装包](https://github.com/neko233-com/BlackEngine/releases/download/v0.4.12/blackengine-0.4.12-windows-x64.msi) | 20.8 MB |
+| Windows x64 | [ZIP 免安装版](https://github.com/neko233-com/BlackEngine/releases/download/v0.4.12/blackengine-0.4.12-windows-x64.zip) | 26.0 MB |
+| macOS arm64 | [ZIP](https://github.com/neko233-com/BlackEngine/releases/download/v0.4.12/blackengine-0.4.12-macos-arm64.zip) | 23.8 MB |
 
 进入项目后选择「资源 → 项目 Studio」，或运行 `./be editor inspect ./MyGame studio` 查看七种配方。[使用图标、GIF、光标与 MP4](docs/agent-cli.md#项目图片光标和视频)。
 
-发布记录见 [CHANGELOG.md](CHANGELOG.md)。下载后先按发行页的 SHA256SUMS 校验。
+下载后请核对 [SHA256SUMS.txt](https://github.com/neko233-com/BlackEngine/releases/download/v0.4.12/SHA256SUMS.txt)。版本改动见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 安装 Full 和平台组件
 
 桌面只发行 Full。Editor 内置 wang-gui 和一套字体。首次启动在后台准备 Wang。「文件 → 下载中心」可并行安装、重装或卸载 BE 管理的组件。项目维护、桌面、Web、Android、iOS 和特效导出直接使用原生 Wang，无需 PowerShell。参见[下载中心](docs/desktop-distribution.md#下载中心)及[离线镜像](docs/bootstrap.md)。
+
+0.4.12 按主机平台下载并校验 Wang 1.0.7。编译器、示例和目标平台组件会另外占用磁盘空间。Android、iOS 的运行库可在需要导出时单独安装。系统 SDK 和签名要求见[平台说明](docs/desktop-distribution.md#下载中心)。
 
 ```sh
 ./be download list
@@ -30,7 +38,7 @@ BlackEngine 是以 Wang 编写的 2D/3D 游戏引擎、原生编辑器和工具�
 ```sh
 ./be template list
 ./be template init demo3d ../MyGame
-./be demo init flypet3d ../MyFlight
+./be template init --http https://codeload.github.com/neko233-com/BlackEngine-demo-ios/zip/1de67a14a37d6ab5491b7a2fae68bc225e518ce0 ../MyIsland
 ```
 
 ## 开发
@@ -63,6 +71,8 @@ build/cli/blackengine pack --out dist/local-full
 
 ## 引擎
 
+[Logger 和 DebugConsole](docs/engine-log.md) 的开关保存在项目的 `logger.settings.json`。默认开启 info、warn、error，关闭 debug 和调试窗口。要在测试包中查看日志，启用 `DebugConsole` 后重新打包。四个日志级别可分别开关。
+
 - Entity、Component、Scene、Prefab、Canvas、输入、渲染和物理都位于 BlackEngine 仓库的源码模块中。
 - 物理使用确定性固定 tick；渲染与模拟解耦。
 - 内置游戏库位于 `packages/`；业务产品和第三方模块按需作为外部依赖。
@@ -71,17 +81,9 @@ build/cli/blackengine pack --out dist/local-full
 
 ## 原生 Hybrid 开发包
 
-[hot-player.ps1](tools/hot-player.ps1) 为接入 BEH1 的可信项目提供统一的离线入口。FlyPet3D 已接入，初始业务和引擎使用 AOT，更新业务使用随包 Wang VM 解释执行。每个项目需提供 `build-player.ps1 -Hybrid`、`publish-bundle.ps1 -Hot` 和 `install-hot.ps1` 适配器及原生宿主。普通模板不会自动获得此能力。
+FlyPet3D 的 BEH1 开发包使用 AOT 编译初始业务和引擎，随包 Wang VM 解释执行更新后的业务。其他项目需自行接入原生宿主和签名更新流程。普通模板没有预装这套适配器。
 
-```sh
-pwsh -NoProfile -File tools/hot-player.ps1 -Trusted -Project "$PROJECT" -Target ios -Action Build
-# 签名并安装一次 Hybrid 开发包，改动业务或资源后执行 Pack
-pwsh -NoProfile -File tools/hot-player.ps1 -Trusted -Project "$PROJECT" -Target ios -Action Pack
-pwsh -NoProfile -File tools/hot-player.ps1 -Trusted -Project "$PROJECT" -Target ios -Action Check -Patch "$PATCH"
-pwsh -NoProfile -File tools/hot-player.ps1 -Trusted -Project "$PROJECT" -Target ios -Action Apply -Patch "$PATCH" -Device "$DEVICE"
-```
-
-`PATCH` 为本批次的 `active.beh`。支持 ios、android 和 macos，Mac 省略设备参数。签名绑定应用、平台、基包和递增版本。业务和资源一起验证，登录或大厅切换。原生宿主、插件和 ABI 改动需更新基包。该入口供本地开发使用。Mac 已验证同进程生效及重启恢复，移动端已交叉构建并在 Mac 验证签名包执行，尚未真机验收。
+更新包 `active.beh` 的签名绑定应用、平台、基包和递增版本。业务和资源一起验证，在登录或大厅切换。原生宿主、插件和 ABI 改动需更新基包。Mac 已验证同进程生效及重启恢复。移动端已交叉构建并在 Mac 验证签名包执行，尚未真机验收。
 
 ## FlyPet3D 离线首包与热更实测
 

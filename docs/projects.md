@@ -7,48 +7,30 @@
 ```sh
 ./be template list
 ./be template init demo2d ../Arena
-./be demo init flypet3d ../Flight
+./be demo init demo-ios ../IslandDemo
 ./be template init --git https://github.com/neko233-com/BlackEngine-demo-ios.git ../Island
-./be template init --http https://codeload.github.com/neko233-com/BlackEngine-demo-ios/zip/073c77ad2f30e313bcc24fac584b811a79b742de ../Coast
+./be template init --http https://codeload.github.com/neko233-com/BlackEngine-demo-ios/zip/1de67a14a37d6ab5491b7a2fae68bc225e518ce0 ../Coast
 ```
 
 - `be template init`、`be demo init` 和 `be init template` 使用同一个初始化入口。接受 Git 仓库地址、HTTPS ZIP 地址（本机回环地址也支持 HTTP）或示例名。ZIP 可用 `--sha256` 指定预期摘要。请优先使用 HTTPS。
-- `demo2d`、`demo3d` 和 `hd2d` 创建 BlackEngine 项目。`flypet3d` 和 `demo-ios` 需要对独立 GitHub 仓库的固定版本有读取权限，默认使用 Git，可加 `--http` 获取 ZIP。`reef`、`dungeon`、`pet`、`mario` 和 `field-guide` 生成独立 Wang 工程。
+- `demo2d`、`demo3d` 和 `hd2d` 创建 BlackEngine 项目。`demo-ios` 和 `flypet3d` 使用独立仓库的固定提交，默认使用 Git，可加 `--http` 获取 ZIP。FlyPet3D 是私有仓库，匿名下载不可用。请勿在 URL 或项目配置中写入凭据。`reef`、`dungeon`、`pet`、`mario` 和 `field-guide` 生成独立 Wang 工程。
 - BlackEngine 项目按目标目录设置新名称和标题，生成新的 `applicationId`，版本从 1.0.0、构建号 1 开始。保留原场景、对象 ID、局部变换、分辨率和资源引用。初始化跳过 Git 元数据、旧构建目录、常见签名密钥和来源项目的智能体指令。下载的代码不会自动执行。
 - 需要保留项目身份时，运行 `be demo clone HTTPS_URL NEW_DIRECTORY` 获取浅克隆。预取和离线使用见[桌面发行说明](desktop-distribution.md)。
 
-## 在源码仓库中从本地模板开始
+## 从源码仓库创建项目
 
-以下命令在 BlackEngine 根目录运行。公开的 BlackEngine 主仓内已包含 2D、3D 模板及资源，Windows 上用 PowerShell 7.7+ 即可离线列出和创建项目。List 和 Create 不调用 Git、Wang、npm 或网络。试玩另需 Wang release CLI、Windows SDK、MSVC x64、Node 22.15+ 以及图标生成器依赖。
+先按[桌面工具链说明](bootstrap.md#源码开发与制包)设置 `WANG_EXE`，在仓库根目录运行。以下示例把游戏建在仓库外的空闲路径。源码入口会复用或创建本机 Full 暂存目录。
 
-```powershell
-pwsh -NoProfile -File tools/templates.ps1 -Action List
-# 选用未占用的路径
-$arena = Join-Path (Split-Path (Get-Location).Path) '我的 2D 游戏'
-pwsh -NoProfile -File tools/templates.ps1 -Action Create -Id demo2d -ScenePreset gameplay -Project $arena
-# 以下是可选的试玩和桌面工具准备步骤
-npm ci --prefix tools/icons --ignore-scripts
-pwsh -NoProfile -File ./tools/be.ps1 build-all
-pwsh -NoProfile -File ./tools/be.ps1 editor $arena
+```sh
+"$WANG_EXE" run tools/be.wang -- template list
+"$WANG_EXE" run tools/be.wang -- template init demo3d ../MyWorld
+"$WANG_EXE" run tools/be.wang -- check ../MyWorld
+"$WANG_EXE" run tools/be.wang -- editor inspect ../MyWorld agent
 ```
 
-在 Hub 中按 Ctrl+N，选择 2D 生存竞技场或 3D 浮空遗迹，填写已有父目录及新名称，再按 Ctrl+Enter 创建并打开。右上角可切换中英文。不需要 Hub 也能创建，以下命令需选择未占用的路径。打开项目不自动执行源码；只对可信项目执行 Test / Play 等动作。
+项目内的 `blackengine.project.json` 记录模板、版本和相对入口。[应用 ID 和发行版本](project-identity.md) 单独保存在 `player.settings.json`。打开项目不会自动执行源码。只对可信项目运行构建和试玩。
 
-```powershell
-$game = Join-Path (Split-Path (Get-Location).Path) '我的 3D 游戏'
-pwsh -NoProfile -File tools/templates.ps1 -Action Create -Id demo3d -ScenePreset gameplay -Project $game
-pwsh -NoProfile -File ./tools/be.ps1 editor $game
-pwsh -NoProfile -File tools/templates.ps1 -Action Test -Project $game
-pwsh -NoProfile -File tools/templates.ps1 -Action Play -Project $game
-```
-
-项目内的 `blackengine.project.json` 记录模板、版本和相对入口。游戏的[应用 ID 和发行版本](project-identity.md) 单独保存在 `player.settings.json`。Agent 先读 `AGENTS.md`，用 `tools/templates.ps1 -Action Info -Project <目录>` 获取摘要，检查磁盘修订后再写。Check 检查源码；Replay 在独立临时目录生成三张离线 PNG；Test 先重新生成并校验帧，再跑解释器和 native。Build、Play、Verify 对应编译、启动和验证 [Windows 交互游戏](demo-player.md)。不要把回放图当做实时渲染。
-
-**GPU 实战**：选 2D 或 3D → GPU 实战，或在创建时加 `-ScenePreset gameplay`。Play 和 Live 都会编译项目里的 src/gameplay.wang。[2D 生存竞技场](sprite-gameplay.md) 运行 src/main.wang 并热换图集，[3D 浮空遗迹](project-gameplay.md) 运行 src/Demo3d.wang 并热换关卡。构建不同平台用 `tools/player.ps1 <target> -Project <目录>`。
-
-标准模板：CLI 创建时加 `-ScenePreset models` 可将[静态模型示例](static-models.md)连同依赖复制进工程，省略时仍为行为示例。模板游戏本身不受此参数影响。
-
-**标准模板和 models 预设中区分两条流程**：游戏逻辑在项目 src/，标题、速度、调色板和尺寸在 game.settings.json；assets/game.graph.json 和 assets/main.scene 是独立的 [Player](players.md) 场景，可练习编辑、打包与热更新。场景改色不会重写游戏源码，打包场景不会自动把这两个游戏移植到手机。
+[2D 生存竞技场](sprite-gameplay.md) 与 [3D 浮空遗迹](project-gameplay.md) 的玩法入口在 `src/gameplay.wang`。标题、速度、调色板和尺寸保存在 `game.settings.json`。日志级别和测试包的窗口开关见 [Logger 和 DebugConsole](engine-log.md)。`assets/game.graph.json` 和 `assets/main.scene` 是独立的 [Player 场景](players.md)。场景改色不会重写游戏源码。
 
 ## 维护关系
 
@@ -147,14 +129,14 @@ pwsh -NoProfile -File tools/test-project-main.ps1 -Packages $root
 
 ## 按渲染类型创建工程
 
-运行 `pwsh -NoProfile -File tools/be.ps1 init template` 查看模板。将目录换成一个尚不存在的路径。
+用 `./be template list` 查看模板和本机缓存。将目录换成尚不存在的路径。
 
-```powershell
-pwsh -NoProfile -File tools/be.ps1 init template 3d ./MyWorld
-pwsh -NoProfile -File tools/be.ps1 init template hd2d ./MyHybrid
-pwsh -NoProfile -File tools/be.ps1 init template 2d ./MySprites
+```sh
+./be template init 3d ./MyWorld
+./be template init hd2d ./MyHybrid
+./be template init 2d ./MySprites
 ```
 
-3D 和 HD2D 的 `blackengine.project.json` 默认声明 dynamicGi、virtualGeometry 和 virtualShadows。新建会话从首个地面范围生成两个叶簇与一个父簇，用玩家位置选择可见地面、采样间接光并请求虚拟阴影页。HD2D 还初始化精灵光照。纯 2D 仅带精灵相关的渲染模块。已有工程不会自动改写。
+安装版的 `2d` 对应 `demo2d`，`3d` 和 `hd2d` 目前都从 `demo3d` 初始化。已有工程不会自动改写。
 
 移动模板保留 68 个姿态值，另用 Wang 的 project_light 传递 RGB24 间接光，供 Metal 和 Vulkan 着色器使用。地面簇选择与阴影页驻留是会话数据。导入模型仍走原网格绘制，未自动转换为流式虚拟几何体。初始化加速结构也不会自动启用硬件光追。各平台的默认图形接口和线程归属见[渲染后端](graphics-backends.md)与[线程调度](threading.md)。
