@@ -1,5 +1,20 @@
 # 四库严格检查与迁移
 
+## 当前依赖
+
+[wang.lock](wang.lock) 锁定五个 `v0.1.1` 标签。执行 `wang get` 后，分别对 `src/main.wang` 和 `tests/Reward.test.wang` 执行 `wang check <路径> --ownership` 即可核对真实 Git 包的借用关系。引擎根包无需新增依赖。
+
+| 依赖 | 提交 |
+| --- | --- |
+| wang-json | `cf8876de` |
+| BlackEngine-Camera2D | `baf208ae` |
+| BlackEngine-Input | `17f57fd1` |
+| BlackEngine-Inventory | `96b470eb` |
+| BlackEngine-Tween | `a17a267c` |
+
+## 早期验证记录
+
+
 2026-12-22 在 macOS arm64 使用同级 Wang release，编译器 SHA-256 为 `fb8343f68d1a7c92085274854b1aa102801a37c1d0320b291d6a7f54ffe73dde`。本次改动未发布。以下两组结果分开记账。
 
 - [原锁](wang.lock) SHA-256 为 `65280f7c8fc330ec1210e7cdcff6405fc1a4e3422edba8e127ffe90ebcc155ff`。对 `src/main.wang` 运行默认 check 仍报告 11 条 E_BORROW_ESCAPE。下表列出来源。原锁的[配置交易](tests/ConfiguredReward.test.wang)在 VM 与 native 均通过 1 项。功能测试通过不能代替严格检查。

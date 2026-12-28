@@ -14,7 +14,7 @@ BlackEngine 背包运行时：物品定义、堆叠槽位、负重上限、锁�
 - `RemoveItem`, `Count`, `AvailableCount`, `CanAdd`
 - Slots can be locked (`SetSlotLocked`): locked stacks are skipped by auto-add, auto-remove and moves
 - `MoveItem` across containers with capacity/weight checks
-- Recipes with `CanCraft` and transactional `Craft` (rolls back inputs if output cannot fit)
+- `CanCraft` 会合计配方中重复出现的材料。产物放不下时，`Craft` 会恢复消耗的材料。
 - Event log (`DrainEvents`) and JSON config loader
 - Default resources under `src/resources/` and test fixtures under `tests/resources/`
 
@@ -50,7 +50,7 @@ BlackEngine-Inventory/
 ## 资源与测试
 
 - 默认资源：`src/resources/manifest.json`, `src/resources/default-inventory.json`; test fixture `tests/resources/sample-inventory.json`
-- 测试：Inventory.test.wang (2), Resources.test.wang (1), Fixture.test.wang (1)
+- 测试：Inventory.test.wang (3), Resources.test.wang (1), Fixture.test.wang (1)
 - 在库根目录运行：
 
 ```bash

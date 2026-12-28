@@ -13,16 +13,16 @@ BlackEngine 以纯源码 vendoring 方式接入 `github.com/neko233-com` 官方�
 | `packages/wang-gltf` | v0.3.0 `9fb5739` | glTF 2.0 / GLB 解析与 buffer 处理 | `src/tools/GltfInspect.wang`、`be asset gltf` |
 | `packages/wang-aseprite` | v0.3.0 `afe7753` | `.aseprite` 解析（帧/图层/cel/tag/palette/slice/tilemap）与 RGBA 合成 | `AsepriteImport`、编辑器 `.aseprite` 预览 |
 | `packages/touch-framework` | v0.1.0 `d4f8465` | 纯 Wang 确定性多点触控（Tap/Double Tap/Long Press/Swipe/Drag/Pinch/Rotate、固定/浮动摇杆、命中区域优先级） | 8 平台模块技能默认引用；VM/native 8/8 |
-| `packages/blackengine-tween` | v0.1.0 `9a3e597` | 引擎专属补间运行时（SoA 预分配槽位、世代句柄、8 种缓动、循环/乒乓、owner/tag 批量销毁、完成监听） | UI 动画/过场/相机；VM/native 5/5 + 资源/夹具 |
+| `packages/blackengine-tween` | v0.1.1 `a17a267` | 引擎专属补间运行时（显式建池、独立 UID、8 种缓动、循环/乒乓、owner/tag 批量销毁、完成监听） | UI 动画/过场/相机；VM/native 各 13 项，含并发 UID 和资源用例 |
 | `packages/blackengine-fsm` | v0.1.0 `97305f0` | 引擎专属确定性 FSM（扁平迁移表、优先级、守卫、超时迁移、预分配事件队列、生命周期监听） | AI/角色/玩法状态流转；VM/native 4/4 + 资源/夹具 |
 | `packages/blackengine-dialog` | v0.1.0 `75ca135` | 引擎专属对话框运行时（打字机、自动推进、条件选项、历史回放、变量条件、事件队列） | 对话 UI/剧情交互；VM/native 5/5 + 资源/夹具 |
 | `packages/blackengine-story` | v0.1.0 `716398c` | 引擎专属剧情脚本运行时（Story233 风格 Markdown DSL、节点图、条件选项、命令分发、delay/video/background） | 剧情系统/过场编排；VM/native 4/4 + 资源/夹具 |
 | `packages/blackengine-drawcardbox` | v0.1.0 `c987e17` | 引擎专属抽卡盒子（加权卡池、单抽保底、十连保底、UP 50/50 歪了必中、重复转碎片、确定性 RNG、历史、JSON 配置） | 抽卡/招募/奖励展示；VM/native 4/4 + 资源/夹具 |
 | `packages/blackengine-loottable` | v0.1.0 `c349282` | 引擎专属掉落表（加权、确定性 RNG、数量区间、逐条目保底、保底次数、最少抽取次数、JSON 配置） | 怪物/宝箱掉落；VM/native 4/4 + 资源/夹具 |
 | `packages/blackengine-savesystem` | v0.1.0 `4f85dba` | 引擎专属存档槽系统（JSON 槽位、校验和、版本迁移链、自动存档轮换、槽位上限、JSON 配置） | 存档/云存档；VM/native 5/5 + 资源/夹具 |
-| `packages/blackengine-input` | v0.1.0 `4e3bf01` | 引擎专属输入动作系统（上下文栈、多键绑定、改键、输入缓冲、消费、轴辅助、事件日志、JSON 配置） | 玩家输入/改键/按键缓冲；VM/native 4/4 + 资源/夹具 |
-| `packages/blackengine-camera2d` | v0.1.0 `b63a326` | 引擎专属 2D 相机（整数像素、死区跟随、平滑、边界钳制、缩放、确定性震屏、坐标转换、JSON 配置） | 2D 跟随相机/震屏/缩放；VM/native 4/4 + 资源/夹具 |
-| `packages/blackengine-inventory` | v0.1.0 `5a4514c` | 引擎专属背包（物品定义、堆叠槽位、负重、锁定槽、容器转移、带回滚合成、事件日志、JSON 配置） | 背包/仓库/合成；VM/native 4/4 + 资源/夹具 |
+| `packages/blackengine-input` | v0.1.1 `17f57fd` | 引擎专属输入动作系统（上下文栈、多键绑定、改键、输入缓冲、消费、轴辅助、事件日志、JSON 配置） | 玩家输入/改键/按键缓冲；VM/native 各 6 项，含零缓冲和解绑 |
+| `packages/blackengine-camera2d` | v0.1.1 `baf208a` | 引擎专属 2D 相机（整数像素、死区跟随、平滑、边界钳制、缩放、确定性震屏、坐标转换、JSON 配置） | 2D 跟随相机/震屏/缩放；VM/native 各 4 项，含资源用例 |
+| `packages/blackengine-inventory` | v0.1.1 `96b470e` | 引擎专属背包（物品定义、堆叠槽位、负重、锁定槽、容器转移、带回滚合成、事件日志、JSON 配置） | 背包/仓库/合成；VM/native 各 5 项，含重复材料校验 |
 
 
 | `packages/wang-fixed` | v0.1.0 `e3b8e0e` | Q16.16 定点数学、Vec2、三角函数 | 确定性模拟基础库 |
@@ -34,9 +34,10 @@ BlackEngine 以纯源码 vendoring 方式接入 `github.com/neko233-com` 官方�
 | `packages/wang-msgpack` | v0.1.0 `4c8fee1` | MessagePack 编解码（依赖 wang-bytes） | 线协议/存档 |
 | `packages/wang-yaml` | v0.1.0 `95d2bd5` | 安全 YAML 子集解析 | 配置/工具 |
 | `packages/wang-xml` | v0.1.0 `3651423` | XML DOM 解析与序列化 | 资源导入 |
+| `packages/wang-json` | v0.1.1 `cf8876d` | JSON 容器、序列化、指针和索引校验 | 游戏配置和组合库测试 |
 | `packages/wang-json-schema` | v0.1.0 `5b79515` | JSON Schema 子集校验 + JSON Pointer（依赖 wang-json） | 配置校验 |
-| `packages/wang-deflate` | v0.3.0 `6288798` | DEFLATE/LZ77/fixed-Huffman/zlib/gzip、Adler-32/CRC32/ISIZE 校验（依赖 wang-bytes、wang-crc） | ZIP/OOXML/压缩基础库 |
-| `packages/wang-archive` | v0.9.0 `a466d92` | ZIP/ZIP64、stored/DEFLATE、ZipCrypto + WinZip AES-2 读写、CRC32、XZ/Zstd/Brotli 容器（依赖 wang-deflate/wang-crypto） | 资源打包、Office 包读写、旧加密包恢复、压缩归档 |
+| `packages/wang-deflate` | v0.3.1 `365e7ca` | DEFLATE/LZ77/fixed-Huffman/zlib/gzip、Adler-32/CRC32/ISIZE 校验（依赖 wang-bytes、wang-crc） | ZIP/OOXML/压缩基础库 |
+| `packages/wang-archive` | v0.9.1 `6e5c708` | ZIP/ZIP64、stored/DEFLATE、ZipCrypto + WinZip AES-2 读写、CRC32、XZ/Zstd/Brotli 容器（依赖 wang-deflate/wang-crypto） | 资源打包、Office 包读写、旧加密包恢复、压缩归档 |
 | `packages/wang-kdf` | v0.1.0 `0a1d1e6` | PBKDF2-HMAC-SHA256 | 存档/凭据派生 |
 | `packages/wang-cron` | v0.1.0 `1beb3e6` | 5 字段 cron 解析/匹配（已迁移当前 Wang 语法） | 定时任务 |
 | `packages/wang-timerwheel` | v0.1.0 `ae52ef7` | 确定性时间轮 | 游戏定时器 |
@@ -125,7 +126,7 @@ pwsh -NoProfile -File ./tools/test-save-codec.ps1
 
 ## 压缩与标准 OOXML（2026-12-21）
 
-当前版本：`wang-deflate` v0.3.0 `6288798`、`wang-archive` v0.9.0 `a466d92`、`wang-crypto` v0.2.0、`wang-office` v0.7.0 `6cff092`。
+当前版本：`wang-deflate` v0.3.1 `365e7ca`、`wang-archive` v0.9.1 `6e5c708`、`wang-crypto` v0.2.0、`wang-office` v0.7.0 `6cff092`。
 
 - `wang-deflate`：解压支持 stored/fixed-Huffman/dynamic-Huffman block、LZ77 重叠复制、zlib Adler-32、gzip CRC32/ISIZE 与可选 header 字段跳过；压缩使用确定性 greedy LZ77 + fixed-Huffman，并提供 zlib/gzip 打包。
 - `wang-archive`：EOCD/ZIP64 locator/ZIP64 EOCD + central directory extra 解析，支持 method 0/8 读取、CRC32 与长度校验；`AddStored`/`AddDeflated`/`Build` 支持 ZIP/ZIP64 写入与经典阈值自动升级；`ParseWithPassword` 支持传统 ZipCrypto 解密和口令校验，AES 加密、加密写出和未知压缩方法仍显式拒绝。

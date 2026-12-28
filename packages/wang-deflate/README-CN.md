@@ -8,7 +8,7 @@
 
 ## 当前能力
 
-v0.3.0 已实现完整解压与动态 Huffman 压缩：
+v0.3.1 会拒绝截断的存储块、非法十六进制输入、预置 zlib 字典和 gzip 保留标志。支持以下操作。
 
 - stored、固定 Huffman、动态 Huffman DEFLATE block
 - LZ77 length/distance 复制，包括重叠回溯复制
@@ -31,7 +31,7 @@ import deflate;
 
 let raw = deflate.InflateRaw(compressedHex, -1);
 if (!raw.Ok) {
-    panic(raw.Error);
+    Panic(raw.Error);
 }
 
 let z = deflate.InflateZlib(zlibHex);

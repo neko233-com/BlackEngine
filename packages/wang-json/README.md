@@ -11,11 +11,13 @@ Generic pure Wang JSON parser, serializer, value tree and RFC 6901 JSON Pointer.
 - RFC 6901 `Pointer` / `HasPointer` including `~0` / `~1` unescaping
 - Rejects malformed documents with explicit `Doc.Error`
 
+Objects and arrays share their contents across insertion and lookup. Replacing a key preserves its position. Invalid pointer escapes and array indices return null and fail `HasPointer`.
+
 ## Dependency example
 
 ```toml
 [dependencies]
-json = { git = "https://github.com/neko233-com/wang-json", tag = "v0.1.0" }
+json = { git = "https://github.com/neko233-com/wang-json", tag = "v0.1.1" }
 ```
 
 ```wang
