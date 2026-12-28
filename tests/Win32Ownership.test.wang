@@ -1,0 +1,171 @@
+// host-only: Windows. Each test owns a hidden HWND or memory DC.
+// Send messages only to the test HWND, never to the desktop input queue.
+import "../src/platform/WindowWin32.wang" as win;
+import "../src/platform/ImeWin32.wang" as ime;
+import "../src/ui/Gdi.wang" as g;
+import "../src/input/Actions.wang" as input;
+@Version("1")
+
+fn Post(w: win.Win32Window, msg: int64, wp: int64, lp: int64) {
+    Assert(Ptr.CallI32(Ptr.Resolve("user32.dll", "PostMessageW"), w.hwnd, msg, wp, lp) != 0);
+}
+
+fn Count(list: List<win.Win32Event>, kind: string) -> int64 {
+    var count: int64 = 0;
+    var i: int32 = 0;
+    while (i < list.Len()) {
+        if (list.Get(i).kind == kind) { count += 1; }
+        i += 1;
+    }
+    return count;
+}
+
+@Test
+fn PumpKeepsOldBatchesAndClosesExactlyOnce() {
+    let w = win.WindowCreate("Input lifetime", 340, 220);
+    Assert(!w.closed);
+    let actions = input.MapNew("test");
+    win.WindowPoll(w, actions);
+    Post(w, 513, 0, 0); // WM_LBUTTONDOWN
+    Post(w, 513, 0, 0);
+    Post(w, 269, 0, 0); // WM_IME_STARTCOMPOSITION
+    Post(w, 258, 55357, 0); // WM_CHAR: pending high surrogate
+    let first = win.WindowPoll(w, actions);
+    AssertEq(Count(first, "mouse_down"), 2);
+    AssertEq(w.keys.Len(), 1);
+    Assert(w.composing && w.high == 55357);
+    let size = first.Len();
+    Post(w, 16, 0, 0); // WM_CLOSE
+    let last = win.WindowPoll(w, actions);
+    AssertEq(Count(last, "cancel_preedit"), 1);
+    AssertEq(Count(last, "close"), 1);
+    AssertEq(first.Len(), size);
+    AssertEq(Count(first, "close"), 0);
+    Assert(w.closed && !w.composing && !w.focused && w.high == 0);
+    AssertEq(w.keys.Len(), 0);
+    Assert(!win.IsWindow(w.hwnd));
+    AssertEq(win.WindowPoll(w, actions).Len(), 0);
+    win.WindowClose(w);
+    Assert(!win.WindowResize(w, 240, 128));
+    Assert(!win.WindowShow(w, 0));
+    AssertEq(w.error, "window: closed");
+}
+
+@Test
+fn UnownedWindowCannotBeResizedShownOrDestroyed() {
+    let w = win.WindowCreate("Borrowed handle", 320, 200);
+    Assert(!w.closed);
+    let handle = w.hwnd;
+    w.owns = false;
+    let resized = win.WindowResize(w, 500, 300);
+    let shown = win.WindowShow(w, 0);
+    win.WindowClose(w);
+    let stillLive = win.IsWindow(handle);
+    if (stillLive) { Ptr.CallI32(Ptr.Resolve("user32.dll", "DestroyWindow"), handle); }
+    Assert(!resized && !shown && stillLive && w.closed);
+}
+
+@Test
+fn ExternalDestroyPreservesLastSizeAndCancelsPendingInput() {
+    let w = win.WindowCreate("Native destroy", 320, 200);
+    let actions = input.MapNew("test");
+    let width = w.width;
+    let height = w.height;
+    w.high = 55357; w.composing = true; w.keys.Push("A");
+    Assert(Ptr.CallI32(Ptr.Resolve("user32.dll", "DestroyWindow"), w.hwnd) != 0);
+    win.WindowClientSize(w);
+    Assert(w.error != "");
+    AssertEq(w.width, width);
+    AssertEq(w.height, height);
+    Assert(!win.WindowShow(w, 0));
+    let events = win.WindowPoll(w, actions);
+    Assert(w.closed && w.high == 0 && !w.composing);
+    AssertEq(w.keys.Len(), 0);
+    AssertEq(Count(events, "cancel_preedit"), 1);
+    AssertEq(Count(events, "close"), 1);
+}
+
+@Test
+fn ImeRejectsMissingContextWithoutStealingFocus() {
+    let invalid = ime.Read(Ptr.Null(), true, true);
+    Assert(!invalid.ok && invalid.result == "" && invalid.preedit == "");
+    Assert(!ime.Position(Ptr.Null(), 1, 1));
+    let w = win.WindowCreate("IME isolation", 320, 180);
+    Assert(!w.closed);
+    let assoc = Ptr.Resolve("imm32.dll", "ImmAssociateContext");
+    Assert(!Ptr.IsNull(assoc));
+    // Detach only this hidden window, then restore the exact original context.
+    let old = Ptr.CallPtr(assoc, w.hwnd, Ptr.Null());
+    let r = ime.Read(w.hwnd, true, true);
+    let positioned = ime.Position(w.hwnd, 4, 12);
+    Ptr.CallPtr(assoc, w.hwnd, old);
+    Assert(!r.ok && !positioned);
+    AssertEq(r.result, "");
+    AssertEq(r.preedit, "");
+    Assert(!win.PositionIme(w, 4, 12));
+    win.WindowClose(w);
+}
+
+@Test
+fn ReadReleasesAPrivateImeContext() {
+    // A private context starts empty. Do not read the thread's default HIMC,
+    // switch keyboards, or require a particular language pack.
+    let create = Ptr.Resolve("imm32.dll", "ImmCreateContext");
+    let destroy = Ptr.Resolve("imm32.dll", "ImmDestroyContext");
+    let associate = Ptr.Resolve("imm32.dll", "ImmAssociateContext");
+    let context = Ptr.CallPtr(create);
+    if (Ptr.IsNull(context)) { return; } // IMM disabled on this host
+    let w = win.WindowCreate("Private IMM context", 320, 180);
+    let previous = Ptr.CallPtr(associate, w.hwnd, context);
+    let read = ime.Read(w.hwnd, true, true);
+    let detached = Ptr.CallPtr(associate, w.hwnd, previous);
+    let released = Ptr.CallI32(destroy, context);
+    win.WindowClose(w);
+    Assert(detached == context && released != 0);
+    Assert(read.ok && read.result == "" && read.preedit == "");
+}
+
+@Test
+fn LabelScratchGrowthDoesNotInvalidateEditableText() {
+    let s = g.SurfaceNew(320, 72);
+    AssertEq(s.error, "");
+    Assert(g.PrepareLine(s, "你好😀"));
+    let end = g.LinePx(s, 3);
+    let data = s.lineData;
+    let font = s.lineFont;
+    var long = "中文🚀";
+    var i = 0;
+    while (i < 8) { long += long; i += 1; }
+    g.Label(s, 0, 0, 320, 32, 0x335577, long, false);
+    AssertEq(s.error, "");
+    Assert(s.units >= 1025);
+    Assert(s.lineData == data && s.lineFont == font);
+    AssertEq(g.LinePx(s, 3), end);
+    AssertEq(g.LineHit(s, end), 3);
+    Assert(g.PrepareLine(s, long));
+    AssertEq(s.lineCount, 768);
+    AssertEq(g.LineHit(s, g.LinePx(s, 513)), 513);
+    g.PaintLine(s, 2, 0, 32, 320, 32, 0x112233);
+    AssertEq(s.error, "");
+    g.Dispose(s);
+    g.Dispose(s);
+    Assert(Ptr.IsNull(s.lineFont) && Ptr.IsNull(s.lineData));
+    Assert(Ptr.IsNull(s.brush) && Ptr.IsNull(s.no_pen) && Ptr.IsNull(s.pen));
+    Assert(Ptr.IsNull(s.pixels) && Ptr.IsNull(s.utf16) && Ptr.IsNull(s.work));
+    Assert(s.units == 0 && s.lineCount == 0 && s.lineCap == 0);
+    Assert(!g.PrepareLine(s, long));
+    Assert(!g.SavePng(s, "unused.png"));
+    AssertEq(g.LinePx(s, 3), 0);
+}
+
+@Test
+fn FailedSurfacesAreIndependentOfLiveOnes() {
+    let live = g.SurfaceNew(32, 24);
+    AssertEq(live.error, "");
+    let bad = g.SurfaceNew(16384, 16384);
+    Assert(bad.error != "" && Ptr.IsNull(bad.dc) && Ptr.IsNull(bad.pixels));
+    g.Dispose(bad);
+    g.Box(live, 0, 0, 32, 24, 0x123456);
+    AssertEq(Ptr.CallI32(Ptr.Resolve("gdi32.dll", "GetPixel"), live.dc, 7, 3), 0x563412);
+    g.Dispose(live);
+}

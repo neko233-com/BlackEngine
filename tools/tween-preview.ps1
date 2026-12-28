@@ -51,6 +51,14 @@ $lease=New-BeRunCache
 try {
     Push-Location -LiteralPath $root
     try {
+        if ($mode -eq 'smoke') {
+            # Entry checking only visits reachable code. Check the libraries too,
+            # including resize, editable line measurement and error paths.
+            foreach ($unit in 'src/platform/ImeWin32.wang','src/platform/WindowWin32.wang',
+                'src/ui/Gdi.wang','src/tools/TweenPreviewCli.wang') {
+                $null=Invoke-BeProcess $wang @('check',$unit,'--ownership') 60
+            }
+        }
         $out=Join-Path $lease.FullName 'out'
         $null=Invoke-BeProcess $wang @('build-bin','src/tools/TweenPreviewCli.wang','--backend','native','--no-plugins','-o',$out) 120
     } finally { Pop-Location }
