@@ -165,6 +165,9 @@ function Get-BeDesktopPlan {
             $inputs+=@('packages/BlackEngine-Live2D/src/Live2D.wang','packages/BlackEngine-Live2D/src/Document.wang',
                 'src/tools/Live2DInspect.wang','tools/live2d-asset.ps1')
         }
+        $inputs+=@('src/tools/Live2DBake.wang','tools/live2d/mobile.ps1','tools/live2d/Live2DView.java',
+            'tools/live2d/AndroidBridge.inc','tools/live2d/Live2DView.swift','tools/live2d/AppleBridge.inc',
+            'tools/live2d/Live2DDraw.c','tools/live2d/Live2DDraw.h')
         $inputs+=@('tools/art-batch.ps1','tools/art-catalog.ps1','tools/art-instance.ps1','tools/art-scenes.ps1',
             'tools/art-unreal.ps1','tools/art-mesh.ps1','tools/art-skin.ps1','docs/portable-art.md','docs/asset-library.md',
             'packages/asset-library/src/ArtImport.wang','packages/asset-library/src/PortableAsset.wang',

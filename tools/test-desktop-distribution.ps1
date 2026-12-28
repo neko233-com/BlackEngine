@@ -32,6 +32,9 @@ foreach ($target in 'windows-x64','macos-arm64','linux-x64') {
     if ($plan.withModel -or $plan.withDownloader -or 'tools/asset-guid.ps1' -cnotin $plan.files -or 'tools/asset-guid-map.ps1' -cnotin $plan.files) { throw "Core tool mismatch for $target" }
     $full=& $tool -Target $target -Profile Full | ConvertFrom-Json
     foreach($file in 'tools/live2d-package.ps1','tools/live2d-asset.ps1','src/tools/Live2DInspect.wang',
+        'src/tools/Live2DBake.wang','tools/live2d/mobile.ps1','tools/live2d/Live2DView.java',
+        'tools/live2d/AndroidBridge.inc','tools/live2d/Live2DView.swift','tools/live2d/AppleBridge.inc',
+        'tools/live2d/Live2DDraw.c','tools/live2d/Live2DDraw.h',
         'packages/BlackEngine-Live2D/wang.toml','packages/BlackEngine-Live2D/src/Live2D.wang',
         'packages/BlackEngine-Live2D/src/Document.wang','web/live2d.mjs','tools/live2d-native.ps1','tools/live2d-runtime.ps1',
         'editor/src/Live2DHost.wang','src/graphics/Live2DGL.wang','packages/BlackEngine-Live2D/src/Native.wang'){

@@ -1,7 +1,8 @@
 #requires -Version 7.7
 # Real CC0 model, https://github.com/Speykious/arch-chan. Opt-in test only.
 # Input data stays in the disposable fixture. No third-party model ships.
-param([string]$SampleRoot,[switch]$FetchSample,[string]$Evidence)
+param([string]$SampleRoot,[switch]$FetchSample,[string]$Evidence,
+      [ValidateSet('android','ios','both')][string]$Mobile,[switch]$CheckDisabled)
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/wang.ps1"
@@ -31,9 +32,63 @@ try{
         if((Get-BeSha256File $to) -cne $pair.Value){throw "Unexpected sample digest for $($pair.Key)"}
     }
     $model='assets/arch/arch chan model0.model3.json'
-    $null=& $be package enable $game live2d --model $model
     if(!$Evidence){$Evidence="$engine/build/shots/live2d-$([guid]::NewGuid().ToString('N'))"}
     $folder=[IO.Directory]::CreateDirectory($Evidence).FullName
+    if($Mobile){
+        $project="$folder/game"
+        $null=& "$PSScriptRoot/templates.ps1" -Action Create -Project $project -Id demo2d -ScenePreset gameplay
+        Copy-Item -LiteralPath "$game/assets/arch" -Destination "$project/assets" -Recurse
+        $targets=if($Mobile -eq 'both'){'android','ios'}else{$Mobile}
+        foreach($enabled in @($false,$true)){
+            if(!$enabled -and !$CheckDisabled){continue}
+            $label=if($enabled){'enabled'}else{'disabled'}
+            if($enabled){
+                $meta=Get-Content "$project/$model" -Raw | ConvertFrom-Json -AsHashtable
+                $meta.FileReferences.Motions=@{Turn=@(@{File='turn.motion3.json'})}
+                $meta|ConvertTo-Json -Depth 12|Set-Content "$project/assets/arch/model.model3.json"
+                '{"Version":3,"Meta":{"Duration":4,"Fps":30,"Loop":true,"CurveCount":1,"TotalSegmentCount":2,"TotalPointCount":3},"Curves":[{"Target":"Parameter","Id":"ParamAngleX","Segments":[0,-25,0,2,25,0,4,-25]}]}' |
+                    Set-Content "$project/assets/arch/turn.motion3.json"
+                $entry="$project/src/gameplay.wang"
+                $text=[IO.File]::ReadAllText($entry)
+                $text=$text.Replace('pub class Session {',"pub class Session {`n    avatar: live2d.Controller;")
+                $text=$text.Replace('    return new Session {',@'
+    let a = live2d.Actor();
+    Assert(a.Load("assets/arch/model.model3.json"));
+    Assert(a.Place(0.7,0.5,0.9));
+    Assert(a.Play("Turn",0));
+    Assert(a.Expression("Mouse.exp3.json",0.25));
+    return new Session { avatar: a,
+'@)
+                $text=$text.Replace('fn Advance(ticks: int64, keys: int64) {',@'
+fn Advance(ticks: int64, keys: int64) {
+        if (self.avatar.elapsed > 0 && self.avatar.elapsed < 5) {
+            Assert(Math.Abs(self.avatar.Get("Hair1")) > 0.000001);
+            Assert(self.avatar.Get("MouseToggle") == 0.25);
+        }
+        if (keys > 0) { Assert(self.avatar.Place(0.3,0.5,0.7)); }
+'@)
+                [IO.File]::WriteAllText($entry,"import live2d;`n"+$text)
+                $null=& $be package enable $project live2d --model assets/arch/model.model3.json
+            }
+            foreach($target in $targets){
+                $dest="$folder/$label/$target"
+                & "$PSScriptRoot/player.ps1" $target -Project $project -OutDir $dest | Out-Host
+                $file=if($target -eq 'ios'){'BlackEngine-iOS.zip'}else{'blackengine-game.apk'}
+                $zip=[IO.Compression.ZipFile]::OpenRead("$dest/$file")
+                try{
+                    foreach($item in 'live2d.json','live2d.belive','PurismCore-LICENSE.txt'){
+                        $found=@($zip.Entries|Where-Object Name -ceq $item)
+                        if($found.Count -ne [int]$enabled){throw "Unexpected $item in $file ($label)"}
+                    }
+                    if(!$enabled -and ($zip.Entries.Name -match 'Live2D|PurismCore|\.moc3$')){throw "Live2D files leaked into $file"}
+                }finally{$zip.Dispose()}
+            }
+        }
+        [ordered]@{ok=$true;targets=$targets;checkedDisabled=$CheckDisabled.IsPresent;folder=$folder;
+            applicationId=(Get-Content "$project/player.settings.json" -Raw|ConvertFrom-Json).applicationId}|ConvertTo-Json -Compress
+        return
+    }
+    $null=& $be package enable $game live2d --model $model
     $hashes=[Collections.Generic.HashSet[string]]::new()
     foreach($angle in -25,0,25){
         $frame=& $be live2d render $game "$folder/angle-$angle.png" --param "ParamAngleX=$angle" --frames 3 |ConvertFrom-Json

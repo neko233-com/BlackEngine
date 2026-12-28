@@ -62,14 +62,21 @@ function Copy-Library([string]$Target,[switch]$Desktop){
         }
     }
 }
+$upgrade=$null
 function Read-Receipt {
     $info=(Read-Text "$folder/$receipt" 16KB) | ConvertFrom-Json -AsHashtable -DateKind String
     if($info['format'] -cne 'be.live2d/1' -or $info['model'] -isnot [string] -or $info['newLock'] -isnot [bool] -or
        $info['newTable'] -isnot [bool] -or $info['addedNewline'] -isnot [bool]){throw 'Invalid Live2D package receipt'}
     if($info.model -and $info.model -cnotmatch '\Aassets/(?:[^/]+/)*[^/]+\.model3\.json\z'){throw 'Invalid Live2D model path'}
     foreach($file in $files){
-        $null=Read-Text "$folder/$file" 4MB
-        if((Get-FileHash -LiteralPath "$folder/$file").Hash -cne (Get-FileHash -LiteralPath "$package/$file").Hash){
+        $local=Read-Text "$folder/$file" 4MB
+        if($local -cne (Read-Text "$package/$file" 4MB)){
+            # Only an explicit enable may migrate the unmodified 0.4.8 source.
+            $sha=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($utf8.GetBytes($local.Replace("`r`n","`n"))))
+            if($file -ceq 'src/Live2D.wang' -and $sha -ceq 'd6b89b234e1607492794d1eccbceca1363bbce0af53b1aaa18dc7f4dc197e021'){
+                if($Action -in 'enable','disable','status'){$script:upgrade=$local;continue}
+                throw 'Run be package enable PROJECT live2d to upgrade the 0.4.8 library'
+            }
             throw "Live2D package differs from the built-in library: $file"
         }
     }
@@ -140,7 +147,8 @@ try{
             [IO.File]::WriteAllText($targetManifest,$content.TrimEnd()+"`n$decl`n",$utf8)
             return
         }
-        if($Action -ne 'disable' -and (!$Model -or $Model -ceq $info.model)){
+        if($Action -eq 'enable' -and $upgrade -and !$Model){$Model=$info.model}
+        if($Action -ne 'disable' -and !($Action -eq 'enable' -and $upgrade) -and (!$Model -or $Model -ceq $info.model)){
             if($Action -eq 'enable'){$null=& "$PSScriptRoot/live2d-runtime.ps1"}
             Report $true $false $info.model;return
         }
@@ -152,6 +160,7 @@ try{
         $null=& "$PSScriptRoot/live2d-runtime.ps1"
         if($managed){
             $prior=Read-Text "$folder/$receipt"
+            if($upgrade){Set-Text "$folder/src/Live2D.wang" (Read-Text "$package/src/Live2D.wang" 4MB) $upgrade}
             $info.model=$Model
             Set-Text "$folder/$receipt" ($info|ConvertTo-Json -Compress) $prior
             Report $true $true $Model;return

@@ -364,6 +364,12 @@ pub fn project_restore_state(session:$bridge,snapshot:string)->int64 {
             }
             $body=if ($Platform -in 'android','ios') { $clock.Substring('@Version("1")'.Length) } else { '' }
             [IO.File]::AppendAllText($rootEntry,"`n$body`npub fn project_light(session:$sessionType)->int64 { return $light; }`n")
+            if($Platform -in 'android','ios' -and [IO.File]::Exists("$Source/vendor/BlackEngine-Live2D/be-live2d.json")){
+                . "$PSScriptRoot/live2d/mobile.ps1"
+                if(Get-BeLive2DSelection $Source $stagedCallbacks){
+                    Add-BeLive2DFrame $rootEntry ($meta.template -ceq 'demo2d' -and $frameVersion -ceq '2')
+                }
+            }
         }
         if($nativeVfxEnabled){
             foreach($relative in 'src/BePlayerVfx.wang','src/particles/PlayerEmitter.wang','packages/vfx/src/Vfx.wang'){

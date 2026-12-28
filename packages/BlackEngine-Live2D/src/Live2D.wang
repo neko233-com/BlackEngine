@@ -387,6 +387,7 @@ pub class State {
     }
 
     fn Get(id:string)->float64 { return self.values.GetOr(id,0.0); }
+    fn WriteSample(id:string,value:float64){self.values.Set(id,value);}
     fn ModelValue(id:string)->float64 { return self.model.GetOr(id,0.0); }
     fn PartValue(id:string)->float64 { return self.parts.GetOr(id,0.0); }
 
@@ -485,4 +486,377 @@ fn NoModel()->Model {
 
 pub fn New()->Player {
     return new Player{model:NoModel(),motion:NoMotion(),expression:NoExpression(),error:""};
+}
+
+// Physics3. The caller drives exactly one 1/60 s simulation tick per Step.
+// Positions use Cubism's local normalized units, independent of the window.
+class Range { lo:float64; neutral:float64; hi:float64; }
+class Port { id:string; axis:string; weight:float64; vertex:int32; scale:float64; }
+class Particle {
+    x:float64;y:float64;vx:float64;vy:float64;
+    radius:float64;mobility:float64;delay:float64;acceleration:float64;
+}
+class Chain {
+    inputs:List<Port>;outputs:List<Port>;points:List<Particle>;
+    position:Range;angle:Range;lastAngle:float64;
+    fn Reset(){
+        var y=0.0;self.lastAngle=0.0;
+        for i in 0..self.points.Len(){
+            let p=self.points.Get(i);if(i>0){y+=p.radius;}
+            p.x=0.0;p.y=y;p.vx=0.0;p.vy=0.0;
+        }
+    }
+    fn Solve(state:State,ranges:Map<string,Range>,gx:float64,gy:float64,wx:float64,wy:float64){
+        var x=0.0;var y=0.0;var theta=0.0;
+        for i in 0..self.inputs.Len(){
+            let port=self.inputs.Get(i);
+            if(!ranges.Has(port.id)){continue;}
+            let r=ranges.Get(port.id);
+            let v=Clamp(state.values.GetOr(port.id,r.neutral),r.lo,r.hi);
+            var unit=0.0;
+            if(v>r.neutral){unit=(v-r.neutral)/(r.hi-r.neutral);}
+            if(v<r.neutral){unit=(v-r.neutral)/(r.neutral-r.lo);}
+            if(port.axis=="Angle"){theta+=Normalized(self.angle,unit)*port.weight;}
+            else if(port.axis=="X"){x+=Normalized(self.position,unit)*port.weight;}
+            else{y+=Normalized(self.position,unit)*port.weight;}
+        }
+        theta*=Math.Pi()/180.0;
+        let c=Math.Cos(theta);let s=Math.Sin(theta);
+        let root=self.points.Get(0);
+        root.x=x*c+y*s;root.y=y*c-x*s;
+        let fx=gx*c+gy*s;let fy=gy*c-gx*s;
+        let rotation=(self.lastAngle-theta)*0.2;
+        let cs=Math.Cos(rotation);let sn=Math.Sin(rotation);
+        self.lastAngle=theta;
+        for i in 1..self.points.Len(){
+            let parent=self.points.Get(i-1);let p=self.points.Get(i);
+            let dx=p.x-parent.x;let dy=p.y-parent.y;
+            let dt=p.delay*0.5;
+            let u=dx*cs-dy*sn+p.vx*dt+(fx*p.acceleration+wx)*dt*dt;
+            let v=dx*sn+dy*cs+p.vy*dt+(fy*p.acceleration+wy)*dt*dt;
+            let len=Math.Sqrt(u*u+v*v);
+            var nx=parent.x;var ny=parent.y+p.radius;
+            if(len>0.00000001){nx+=u*p.radius/len;ny=parent.y+v*p.radius/len;}
+            if(dt>0.0000001){p.vx=(nx-p.x)*p.mobility/dt;p.vy=(ny-p.y)*p.mobility/dt;}
+            p.x=nx;p.y=ny;
+        }
+        self.Output(state,ranges,gx,gy);
+    }
+    fn Output(state:State,ranges:Map<string,Range>,gx:float64,gy:float64){
+        for k in 0..self.outputs.Len(){
+            let port=self.outputs.Get(k);
+            if(!ranges.Has(port.id)){continue;}
+            let i=port.vertex;let p=self.points.Get(i);let q=self.points.Get(i-1);
+            let dx=p.x-q.x;let dy=p.y-q.y;
+            var value=dx;
+            if(port.axis=="Y"){value=dy;}
+            if(port.axis=="Angle"){
+                var ax=gx;var ay=gy;
+                if(i>1){let prev=self.points.Get(i-2);ax=q.x-prev.x;ay=q.y-prev.y;}
+                value=Math.Atan2(ax*dy-ay*dx,ax*dx+ay*dy);
+            }
+            let r=ranges.Get(port.id);let base=state.values.GetOr(port.id,r.neutral);
+            let target=Clamp(value*port.scale,r.lo,r.hi);
+            state.WriteSample(port.id,base+(target-base)*port.weight);
+        }
+    }
+}
+fn Clamp(x:float64,lo:float64,hi:float64)->float64{
+    if(x<lo){return lo;}if(x>hi){return hi;}return x;
+}
+fn Normalized(range:Range,x:float64)->float64{
+    if(x<0.0){return range.neutral+x*(range.neutral-range.lo);}
+    return range.neutral+x*(range.hi-range.neutral);
+}
+fn ReadRange(d:doc.Document,at:int32)->Range{
+    return new Range{lo:d.Number(d.Field(at,"Minimum")),neutral:d.Number(d.Field(at,"Default")),hi:d.Number(d.Field(at,"Maximum"))};
+}
+fn RangeOk(r:Range)->bool{
+    return Value(r.lo) && Value(r.hi) && r.lo<=r.neutral && r.neutral<=r.hi && r.hi>r.lo;
+}
+fn ReadPort(d:doc.Document,at:int32,output:bool)->Port{
+    var role="Source";if(output){role="Destination";}
+    let src=d.Field(at,role);
+    let p=new Port{id:"",axis:d.Text(d.Field(at,"Type")),weight:d.Number(d.Field(at,"Weight"))/100.0,vertex:0,scale:1.0};
+    let reflect=d.Kind(d.Field(at,"Reflect"));
+    if(d.Text(d.Field(src,"Target"))!="Parameter" || p.weight<0.0 || p.weight>1.0 ||
+        (reflect!="true" && reflect!="false") || (p.axis!="Angle" && p.axis!="X" && p.axis!="Y")){return p;}
+    if(output){
+        let v=d.Number(d.Field(at,"VertexIndex"));p.scale=d.Number(d.Field(at,"Scale"));
+        if(!Value(p.scale) || v<1.0 || v>4095.0 || v!=Math.Floor(v)){return p;}
+        p.vertex=v as int32;
+        if(reflect=="true"){p.scale= -p.scale;}
+    }else if(reflect=="false"){p.weight= -p.weight;}
+    let id=d.Text(d.Field(src,"Id"));if(Label(id)){p.id=id;}
+    return p;
+}
+pub class Physics {
+    ok:bool;error:string;chains:List<Chain>;ranges:Map<string,Range>;
+    gx:float64;gy:float64;wx:float64;wy:float64;
+    pub fn Bind(id:string,minimum:float64,neutral:float64,maximum:float64)->bool{
+        let r=new Range{lo:minimum,neutral:neutral,hi:maximum};
+        if(!Label(id) || !RangeOk(r)){return false;}
+        self.ranges.Set(id,r);return true;
+    }
+    pub fn Reset(){for i in 0..self.chains.Len(){self.chains.Get(i).Reset();}}
+    pub fn Step(state:State)->bool{
+        if(!self.ok){return false;}
+        for i in 0..self.chains.Len(){self.chains.Get(i).Solve(state,self.ranges,self.gx,self.gy,self.wx,self.wy);}
+        return true;
+    }
+    fn Parse(d:doc.Document)->string{
+        if(d.error!=""){return d.error;}
+        if(d.Number(d.Field(0,"Version"))!=3.0){return "expected physics3";}
+        let meta=d.Field(0,"Meta");let forces=d.Field(meta,"EffectiveForces");
+        let gravity=d.Field(forces,"Gravity");let wind=d.Field(forces,"Wind");
+        self.gx= -d.Number(d.Field(gravity,"X"));self.gy= -d.Number(d.Field(gravity,"Y"));
+        self.wx=d.Number(d.Field(wind,"X"));self.wy=d.Number(d.Field(wind,"Y"));
+        if(!Value(self.gx) || !Value(self.gy) || !Value(self.wx) || !Value(self.wy)){return "invalid effective forces";}
+        let settings=d.Field(0,"PhysicsSettings");
+        if(d.Kind(settings)!="array_start"){return "expected PhysicsSettings";}
+        var row=d.First(settings);var inputs:int32=0;var outputs:int32=0;var vertices:int32=0;
+        while(row>=0){
+            if(self.chains.Len()>=256){return "physics setting limit";}
+            let norm=d.Field(row,"Normalization");
+            let chain=new Chain{position:ReadRange(d,d.Field(norm,"Position")),angle:ReadRange(d,d.Field(norm,"Angle")),
+                inputs:List.New(),outputs:List.New(),points:List.New(),lastAngle:0.0};
+            if(!RangeOk(chain.position) || !RangeOk(chain.angle)){return "invalid physics normalization";}
+            let points=d.Field(row,"Vertices");
+            if(d.Kind(points)!="array_start"){return "expected physics vertices";}
+            var item=d.First(points);
+            while(item>=0){
+                let p=new Particle{x:0.0,y:0.0,vx:0.0,vy:0.0,
+                    mobility:d.Number(d.Field(item,"Mobility")),delay:d.Number(d.Field(item,"Delay")),
+                    acceleration:d.Number(d.Field(item,"Acceleration")),radius:d.Number(d.Field(item,"Radius"))};
+                if(p.mobility<0.0 || p.mobility>1.0 || p.delay<0.0 || p.delay>10.0 ||
+                   p.acceleration<0.0 || p.acceleration>1000.0 || p.radius<0.0 || p.radius>100000.0 ||
+                   (chain.points.Len()>0 && p.radius==0.0) || vertices>=4096){return "invalid physics vertex";}
+                chain.points.Push(p);vertices+=1;item=d.Next(item);
+            }
+            if(chain.points.Len()<2){return "short physics chain";}
+            for i in 0..2{
+                var key="Input";if(i==1){key="Output";}
+                let list=d.Field(row,key);
+                if(d.Kind(list)!="array_start"){return "expected physics channels";}
+                item=d.First(list);
+                while(item>=0){
+                    let port=ReadPort(d,item,i==1);
+                    if(port.id=="" || port.vertex>=chain.points.Len() || inputs+outputs>=8192){return "invalid physics channel";}
+                    if(i==1){chain.outputs.Push(port);outputs+=1;}
+                    else{chain.inputs.Push(port);inputs+=1;}
+                    item=d.Next(item);
+                }
+            }
+            chain.Reset();self.chains.Push(chain);row=d.Next(row);
+        }
+        if(d.Number(d.Field(meta,"PhysicsSettingCount"))!=self.chains.Len() as float64 ||
+           d.Number(d.Field(meta,"VertexCount"))!=vertices as float64 ||
+           d.Number(d.Field(meta,"TotalInputCount"))!=inputs as float64 ||
+           d.Number(d.Field(meta,"TotalOutputCount"))!=outputs as float64){return "physics counts disagree";}
+        return "";
+    }
+}
+pub fn EmptyPhysics()->Physics{
+    return new Physics{ok:true,error:"",chains:List.New(),ranges:Map.New(),gx:0.0,gy:1.0,wx:0.0,wy:0.0};
+}
+pub fn ReadPhysics(raw:string)->Physics{
+    let f=EmptyPhysics();f.error=f.Parse(doc.Read(raw));f.ok=f.error=="";return f;
+}
+
+// Session-owned game API. Only the data chosen at build time is available.
+// Frame updates a reusable packet, consumed synchronously by the native host.
+// [visible, centerX, centerY, scale, opacity, rotationRadians, params..., parts...]
+pub class Controller {
+    error:string;path:string;requested:string;visible:bool;physicsEnabled:bool;
+    x:float64;y:float64;scale:float64;opacity:float64;rotation:float64;
+    names:List<string>;bases:List<float64>;parts:List<string>;partBases:List<float64>;
+    packet:List<float64>;pose:State;rig:Physics;values:Map<string,float64>;
+    motions:Map<string,string>;expressions:Map<string,string>;clip:Motion;face:Expression;
+    pendingMotion:string;pendingFace:string;weight:float64;elapsed:int64;
+    eyes:List<string>;mouth:List<string>;
+    slots:Map<string,int32>;active:List<int32>;hasParts:bool;
+    viewportWidth:int64;viewportHeight:int64;
+    // The model has already validated these IDs. Remember slots touched by
+    // previous clips too, so clearing a clip restores its original defaults.
+    fn Track(id:string){
+        if(!self.slots.Has(id)){return;}
+        let index=self.slots.Get(id);
+        if(!self.active.Contains(index)){self.active.Push(index);}
+    }
+    pub fn Load(modelPath:string)->bool{
+        if(!modelPath.StartsWith("assets/") || !modelPath.EndsWith(".model3.json") ||
+           !Relative(modelPath) || (self.path!="" && self.path!=modelPath)){self.error="model not bundled";return false;}
+        self.requested=modelPath;self.visible=true;self.error="";return true;
+    }
+    pub fn Unload(){
+        self.visible=false;self.requested="";self.values.Clear();self.Stop();self.Expression("",0.0);self.rig.Reset();
+    }
+    pub fn Show(show:bool){self.visible=show;}
+    pub fn Place(x:float64,y:float64,scale:float64)->bool{
+        if(!(x>= -2.0 && x<=3.0 && y>= -2.0 && y<=3.0 && scale>0.0 && scale<=8.0)){return false;}
+        self.x=x;self.y=y;self.scale=scale;return true;
+    }
+    pub fn Opacity(value:float64)->bool{
+        if(!(value>=0.0 && value<=1.0)){return false;}
+        self.opacity=value;return true;
+    }
+    pub fn Rotate(radians:float64)->bool{
+        if(!Value(radians)){return false;}
+        self.rotation=radians;return true;
+    }
+    pub fn PhysicsEnabled(enable:bool){
+        if(self.physicsEnabled!=enable){self.physicsEnabled=enable;self.rig.Reset();}
+    }
+    pub fn Set(id:string,value:float64)->bool{
+        if(!Value(value)){return false;}
+        if(self.path==""){if(!Label(id)){return false;}}
+        else if(!self.slots.Has(id)){return false;}
+        else{self.Track(id);}
+        self.values.Set(id,value);return true;
+    }
+    pub fn ClearOverrides(){self.values.Clear();}
+    pub fn Get(id:string)->float64{return self.pose.Get(id);}
+    pub fn Stop(){self.clip=NoMotion();self.pendingMotion="";self.elapsed=0;}
+    pub fn Play(group:string,index:int64)->bool{
+        if(index<0 || index>=4096){return false;}
+        let key=ToString(index)+"/"+group;
+        if(self.path!="" && !self.motions.Has(key)){return false;}
+        self.pendingMotion=key;self.elapsed=0;return true;
+    }
+    pub fn Expression(name:string,weight:float64)->bool{
+        if(!(weight>=0.0 && weight<=1.0)){return false;}
+        if(name=="" || weight==0.0){self.face=NoExpression();self.pendingFace="";return true;}
+        if(self.path!="" && !self.expressions.Has(name)){return false;}
+        self.pendingFace=name;self.weight=weight;return true;
+    }
+    fn Setup(text:string)->string{
+        let doc=Json.Parse(text);
+        if(Json.AsString(Json.Get(doc,"format"))!="be.live2d-game/1"){return "invalid Live2D setup";}
+        let source=Json.AsString(Json.Get(doc,"path"));
+        if(source=="" || (self.requested!="" && self.requested!=source)){return "model not bundled";}
+        let physics=Json.AsString(Json.Get(doc,"physics"));
+        if(physics!=""){
+            self.rig=ReadPhysics(physics);
+            if(!self.rig.ok){return self.rig.error;}
+        }
+        let params=Json.Get(doc,"parameters");
+        for i in 0..(Json.Len(params) as int32){
+            let p=Json.Get(params,"["+ToString(i)+"]");
+            let name=Json.AsString(Json.Get(p,"id"));
+            let base=Json.AsF64(Json.Get(p,"base"));
+            self.slots.Set(name,i);self.pose.values.Set(name,base);
+            if(self.values.Has(name)){self.Track(name);}
+            self.names.Push(name);self.bases.Push(base);self.packet.Push(base);
+            let lo=Json.AsF64(Json.Get(p,"lo"));let hi=Json.AsF64(Json.Get(p,"hi"));
+            if(lo<hi && !self.rig.Bind(name,lo,base,hi)){return "invalid parameter range";}
+        }
+        for i in 0..self.rig.chains.Len(){
+            let chain=self.rig.chains.Get(i);
+            for j in 0..chain.outputs.Len(){self.Track(chain.outputs.Get(j).id);}
+        }
+        let parts=Json.Get(doc,"parts");
+        for i in 0..(Json.Len(parts) as int32){
+            let part=Json.Get(parts,"["+ToString(i)+"]");
+            self.parts.Push(Json.AsString(Json.Get(part,"id")));
+            let base=Json.AsF64(Json.Get(part,"base"));
+            self.partBases.Push(base);self.packet.Push(base);
+        }
+        for k in 0..2{
+            var field="eyes";if(k==1){field="mouth";}
+            let group=Json.Get(doc,field);
+            for i in 0..(Json.Len(group) as int32){
+                let id=Json.AsString(Json.Get(group,"["+ToString(i)+"]"));
+                self.Track(id);
+                if(k==0){self.eyes.Push(id);}else{self.mouth.Push(id);}
+            }
+        }
+        let files=Json.Get(doc,"clips");
+        for i in 0..(Json.Len(files) as int32){
+            let entry=Json.Get(files,"["+ToString(i)+"]");
+            let key=Json.AsString(Json.Get(entry,"id"));let raw=Json.AsString(Json.Get(entry,"raw"));
+            if(Json.AsBool(Json.Get(entry,"motion"))){self.motions.Set(key,raw);}
+            else{self.expressions.Set(key,raw);}
+        }
+        self.path=source;return "";
+    }
+    fn Advance(step:bool,publish:bool){
+        let state=self.pose;state.parts.Clear();state.model.Clear();
+        for k in 0..self.active.Len(){
+            let i=self.active.Get(k);state.values.Set(self.names.Get(i),self.bases.Get(i));
+        }
+        if(step){self.elapsed+=1;}
+        if(self.clip.ok){
+            state.Sample(self.clip,(self.elapsed as float64)/60.0);
+            if(state.model.Has("EyeBlink")){
+                for i in 0..self.eyes.Len(){state.values.Set(self.eyes.Get(i),state.ModelValue("EyeBlink"));}
+            }
+            if(state.model.Has("LipSync")){
+                for i in 0..self.mouth.Len(){state.values.Set(self.mouth.Get(i),state.ModelValue("LipSync"));}
+            }
+        }
+        if(self.face.ok){state.Apply(self.face,self.weight);}
+        for k in 0..self.active.Len(){
+            let id=self.names.Get(self.active.Get(k));if(self.values.Has(id)){state.values.Set(id,self.values.Get(id));}
+        }
+        if(self.physicsEnabled){
+            if(step){self.rig.Step(state);}
+            else if(self.elapsed>0){
+                for i in 0..self.rig.chains.Len(){
+                    self.rig.chains.Get(i).Output(state,self.rig.ranges,self.rig.gx,self.rig.gy);
+                }
+            }
+        }
+        if(!publish){return;}
+        for k in 0..self.active.Len(){
+            let i=self.active.Get(k);
+            let id=self.names.Get(i);var v=state.Get(id);
+            if(self.rig.ranges.Has(id)){
+                let r=self.rig.ranges.Get(id);v=Clamp(v,r.lo,r.hi);state.values.Set(id,v);
+            }
+            self.packet.Set(6+i,v);
+        }
+        if(self.hasParts){
+            for i in 0..self.parts.Len(){
+                self.packet.Set(6+self.names.Len()+i,Clamp(state.parts.GetOr(self.parts.Get(i),self.partBases.Get(i)),0.0,1.0));
+            }
+        }
+        self.packet.Set(4,self.opacity*state.model.GetOr("Opacity",1.0));
+    }
+    pub fn Frame(setup:string,ticks:int64){
+        if(self.path=="" && setup!=""){
+            self.error=self.Setup(setup);
+            if(self.error!=""){Panic(self.error);}
+        }
+        if(self.path=="" || ticks<0 || ticks>60){Panic("Live2D frame requires setup and 0..60 ticks");}
+        self.packet.Set(0,0.0);
+        if(self.requested=="" || !self.visible){return;}
+        if(self.pendingMotion!=""){
+            if(!self.motions.Has(self.pendingMotion)){Panic("unknown Live2D motion");}
+            self.clip=ReadMotion(self.motions.Get(self.pendingMotion));self.pendingMotion="";
+            if(!self.clip.ok){Panic(self.clip.error);}
+            for i in 0..self.clip.curves.Len(){
+                let curve=self.clip.curves.Get(i);
+                if(curve.target=="Parameter"){self.Track(curve.id);}
+                if(curve.target=="PartOpacity"){self.hasParts=true;}
+            }
+        }
+        if(self.pendingFace!=""){
+            if(!self.expressions.Has(self.pendingFace)){Panic("unknown Live2D expression");}
+            self.face=ReadExpression(self.expressions.Get(self.pendingFace));self.pendingFace="";
+            if(!self.face.ok){Panic(self.face.error);}
+            for i in 0..self.face.parameters.Len(){self.Track(self.face.parameters.Get(i).id);}
+        }
+        self.packet.Set(0,1.0);self.packet.Set(1,self.x);self.packet.Set(2,self.y);
+        self.packet.Set(3,self.scale);self.packet.Set(5,self.rotation);
+        if(ticks==0){self.Advance(false,true);}
+        for i in 0..(ticks as int32){self.Advance(true,i+1==ticks);}
+    }
+}
+pub fn Actor()->Controller{
+    return new Controller{path:"",error:"",requested:"",visible:false,physicsEnabled:true,
+        x:0.5,y:0.5,scale:1.0,opacity:1.0,rotation:0.0,elapsed:0,weight:1.0,
+        names:List.New(),bases:List.New(),parts:List.New(),partBases:List.New(),packet:[0.0,0.5,0.5,1.0,1.0,0.0],
+        pose:Parameters(),rig:EmptyPhysics(),values:Map.New(),motions:Map.New(),expressions:Map.New(),
+        slots:Map.New(),active:List.New(),hasParts:false,viewportWidth:0,viewportHeight:0,
+        clip:NoMotion(),face:NoExpression(),pendingMotion:"",pendingFace:"",eyes:List.New(),mouth:List.New()};
 }

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.9
+
+- Control a Live2D model from the Wang session in Android and iOS games. Load the selected model, play motions, mix expressions and change parameters, position, scale, rotation and opacity. See the [game example](https://github.com/neko233-com/BlackEngine/blob/v0.4.9/packages/BlackEngine-Live2D/README.md).
+- Render through an optional native OpenGL ES 3 overlay on the Vulkan and Metal players. The package is off by default. Enabled builds use the verified open-source Purism Core evaluator and work offline.
+- Simulate physics3 chains at 60 Hz in mobile games and desktop preview. The solver supports weighted parameter inputs, gravity, wind, particle constraints and angular output. One model per session is supported. Advanced offscreen compositing remains unsupported.
+
 ## 0.4.8
 
 - Enable Live2D per project with `be package enable PROJECT live2d --model assets/hero/hero.model3.json`. It is disabled by default. The first opt-in downloads and verifies the MIT-licensed Purism Core 1.1.0 evaluator. No proprietary Cubism Core is included or required.

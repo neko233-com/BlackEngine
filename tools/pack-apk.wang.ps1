@@ -440,6 +440,12 @@ try {
     $jniSource = Join-Path $work 'android-player.cpp'
     if($signedCode){Copy-Item -LiteralPath $embedBuild.publisherHeader -Destination "$work/be-publisher-embed.h"}
     & "$PSScriptRoot/android/emit-player-embed.ps1" -OutFile $jniSource -Particles:$particles -Presentation:$presentation -ProtectedCode:$signedCode
+    $avatar=$false
+    if($Game -and $Project -and [IO.File]::Exists("$Project/vendor/BlackEngine-Live2D/be-live2d.json")){
+        . "$PSScriptRoot/live2d/mobile.ps1"
+        $avatar=New-BeLive2DMobile $Project "$work/live2d"
+        if($avatar){Install-BeLive2DJni $jniSource}
+    }
     $abis = [ordered]@{ 'x86_64' = 'x86_64-linux-android'; 'arm64-v8a' = 'aarch64-linux-android' }
     foreach ($abi in $abis.Keys) {
         if (!$embedLibraries.Contains($abi)) { throw "Wang Embed library missing for Android ABI $abi" }
@@ -450,6 +456,10 @@ try {
             "-Wl,-rpath-link,$folder", '-Wl,--gc-sections,--exclude-libs,ALL,-z,defs,-z,relro,-z,now,-z,max-page-size=16384',
             '-Wl,-soname,libblackengine.so', '-s', $jniSource, "$PSScriptRoot/android/Vulkan.cpp",
             '-lwang_embed', '-lvulkan', '-landroid', '-llog', '-o', "$folder/libblackengine.so")
+        if($avatar){
+            Invoke-Tool $clang @("--target=$($abis[$abi])26",'-x','c','-std=gnu11','-Os','-fPIC','-fvisibility=hidden','-c',"$work/live2d/Live2DDraw.c",'-o',"$work/live2d/$abi.o")
+            $cc+=@("-I$work/live2d","$work/live2d/$abi.o",'-lGLESv3','-lm')
+        }
         Invoke-Tool $clang $cc
     }
     $orientation = if ($Height -gt $Width) { 'sensorPortrait' } else { 'sensorLandscape' }
@@ -545,6 +555,7 @@ try {
             @("$work/PlayerActivity.java","$PSScriptRoot/android/tests/FrameActivity.java")
     }
     $bootClasspath=$androidJar+[IO.Path]::PathSeparator+(Join-Path $bt 'core-lambda-stubs.jar')
+    if($avatar){$sources=@(Install-BeLive2DAndroid $work $sources)}
     Invoke-Tool $javac (@('-source','8','-target','8','-encoding','UTF-8','-bootclasspath',$bootClasspath,
         '-d',"$work/classes","$work/PlayerConfig.java") + $sources)
     $classes = @(Get-ChildItem -LiteralPath "$work/classes" -Recurse -Filter '*.class' |
@@ -560,6 +571,11 @@ try {
         $record = $archive.CreateEntry('assets/player.identity.json', 'NoCompression').Open()
         try { $record.Write([Text.Encoding]::UTF8.GetBytes(($info | ConvertTo-Json -Compress))) }
         finally { $record.Dispose() }
+        if($avatar){
+            foreach($liveLeaf in 'live2d.belive','live2d.json','PurismCore-LICENSE.txt'){
+                [IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive,"$work/live2d/$liveLeaf","assets/$liveLeaf",'NoCompression')|Out-Null
+            }
+        }
         foreach ($moduleLeaf in $set.Files.Keys) {
             $path="assets/modules/$moduleLeaf"
             if ($archive.GetEntry($path)) { throw "Duplicate player module file: $path" }

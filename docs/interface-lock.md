@@ -2057,3 +2057,9 @@ pub fn LastError(s: Store) -> string
 
 - `minigame/runtime/backend_policy.js`：`probeWeChatHostAsync(wx,canvas,want)` 与 `selectBackend({platform,os,requested,capabilities})`；微信 iOS `auto` 链 `metal → webgpu → webgl2`，非 iOS 微信 `auto` 链 `webgpu → webgl2`，抖音仅 `webgpu`。`platform='devtools'` 不调用 `wx.getGPU()`；显式 `metal` 在 devtools/unknown 上回退并记录 `native Metal bridge requires WeChat iOS`，在 Android 上显式报错。
 - `runtime.start` 按 `selection.chain` 顺序尝试，探测/启动失败原因合并进 `stats().fallbackReason`；不再从 Metal 失败直接跳 WebGL2。其它平台仍保持单显式后端、不支持即报错语义。
+
+### Live2D 游戏接口
+
+- Android、iOS 的游戏脚本显式导入 `live2d`，由 `Session.avatar: live2d.Controller` 持有 `live2d.Actor()`。宿主在同一 Wang 会话首帧调用 `project_live2d(session,setup,ticks)`，传入 `be.live2d-game/1`。以后由 `project_frame` 同步推进，宿主读取 `avatar.packet`。返回浮点数组依次为可见性、中心 x、中心 y、缩放、透明度、弧度、模型参数、部件透明度。
+- `ReadPhysics(text)` 读取 physics3。用 `Bind(id,min,default,max)` 指定范围，`Step(state)` 前进 1/60 秒，`Reset()` 复位。Controller 同步处理动作、表情、参数覆盖与物理，零步不推进摆链。
+- 移动资源 `live2d.belive` 以 BLD1 开头，小端 u32 依次给出纹理数、MOC3 字节数和帧数组长度，接着是 MOC3 和各纹理的 u32 宽高及 RGBA8 像素。仅在显式启用并绑定控制器时打包，随附 Purism Core 许可。

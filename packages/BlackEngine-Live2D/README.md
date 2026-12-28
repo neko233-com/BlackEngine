@@ -17,6 +17,49 @@ pwsh -NoProfile -File ./tools/be.ps1 package disable ./MyGame live2d
 
 启用命令检查项目和可选模型，写入 `vendor/BlackEngine-Live2D`、`wang.toml` 与 `wang.lock`。不会启动游戏。重复启用保留所选模型，换模型时再次指定 `--model`。停用前移除项目中的 Live2D 导入。停用保留模型原件和可共享的运行时缓存。若项目内的库文件被改动，操作会停止并保留改动。未实际引用的 Wang 模块会在打包时裁剪。
 
+## Android 和 iOS 游戏内绘制
+
+先用上面的 enable 命令选择模型。0.4.8 项目再次执行 enable 即可升级未修改的库。以下片段分别放入游戏的 `src/gameplay.wang` 对应位置，保留现有游戏字段与逻辑。
+
+```wang
+import live2d;
+
+pub class Session {
+    avatar: live2d.Controller;
+    // 保留原有字段和方法
+}
+
+pub fn start(speed: int64) -> Session {
+    let a = live2d.Actor();
+    Assert(a.Load("assets/hero/hero.model3.json"));
+    Assert(a.Place(0.75, 0.5, 0.85));
+    a.PhysicsEnabled(true);
+    return new Session { avatar: a }; // 同时初始化原有字段
+}
+```
+
+游戏更新函数可直接控制 `session.avatar`。例如按下按键时调用 `session.avatar.Set("ParamAngleX", 20.0)`，松开时调用 `session.avatar.ClearOverrides()`。在开始动作时调用一次 `Play("Idle", 0)`，再用 `Stop()` 停止。通过 `Expression("Smile", 0.75)` 混合表情，传空名称清除。具体名称以模型为准。先用 `be asset live2d PROJECT assets/hero/hero.model3.json` 检查可用动作和表情。
+
+| 方法 | 行为 |
+|---|---|
+| `Load(path)`、`Unload()` | 加载打包时选择的单个模型，或停止并清空当前动作、表情和参数覆盖。GPU 资源在宿主关闭时释放。|
+| `Show(bool)`、`Opacity(0.0..1.0)` | 隐藏时暂停，透明度为零时继续推进。|
+| `Place(x,y,scale)`、`Rotate(radians)` | 原点在左上角，中心为 (0.5,0.5)，缩放 1 表示等比适配，正角度逆时针旋转。|
+| `Get(id)`、`Set(id,value)` | 读取上次求值的参数，或在动作和表情之后覆盖参数。加载前提交的模型及动作名称在首帧校验。|
+| `PhysicsEnabled(bool)` | 有 physics3 时默认模拟。切换开关会重置摆链。|
+
+工具自动生成 `project_live2d` 桥接函数。游戏每帧更新后，宿主按游戏步数采样，复用参数数组。物理每步 1/60 秒，支持多段摆链、归一化、重力、风、反射、权重和 X、Y、Angle 输入输出。这是 BE 的求解器，数值可能与 Cubism 不同。未选择模型或未声明 `avatar` 的项目不会自动创建绘制层。
+
+Android 以原生 GLES 3 透明层覆盖 Vulkan 游戏，iOS 以 GLKit 透明层覆盖 Metal 游戏。输入继续交给游戏。两端使用打包时校验的 Purism Core C 代码和离线资源，运行时无需网络、WebView 或 Cubism Core。当前每个会话绑定一个模型，不能与世界物体交错排序。单张纹理至多 4096 × 4096，纹理总计最多 33554432 像素，模型需支持常规混合与遮罩。
+
+```powershell
+pwsh -NoProfile -File ./tools/player.ps1 android -Project ./MyGame
+pwsh -NoProfile -File ./tools/player.ps1 ios -Project ./MyGame
+pwsh -NoProfile -File ./tools/test-live2d-native.ps1 -FetchSample -Mobile both -CheckDisabled
+```
+
+最后一条命令用固定版本的 CC0 Arch-chan 模型创建独立的 demo2d 工程并检查两种打包结果。也可选择 `-Mobile android` 或 `-Mobile ios`。在模拟器或设备上运行启用版游戏，角色会自动转头，移动输入会把角色移到左侧并缩小。
+
 ## 桌面原生绘制
 
 ```powershell
@@ -33,7 +76,7 @@ pwsh -NoProfile -File ./DesktopActor/Play.ps1
 
 原生 Wang 宿主可用 `be live2d runtime PROJECT` 取得经校验的动态库路径。项目的 `vendor/BlackEngine-Live2D/native/Native.wang` 提供 `Open(library,mocBytes,textureCount)`、`Actor.Apply(state)` 和 `Actor.Close()`。在当前独立的 OpenGL 上下文里调用同目录 `Live2DGL.wang` 的 `New()`，按模型纹理顺序调用 `AddTexture(width,height,rgba)`，逐帧调用 `Draw(actor,width,height,offscreen,opacity)`，离屏绘制后可用 `Pixels()` 读回。关闭上下文前先调用渲染器的 `Close()`。见 [桌面宿主](../../editor/src/Live2DHost.wang)。
 
-当前桌面渲染器是可独立使用的原生绘制接口和播放器。普通游戏的 Metal、D3D12、Vulkan、Android 及 iOS 渲染管线没有自动叠加模型。支持常规透明、兼容加色、乘色与正反遮罩。复杂离屏图层和高级混合模式会明确报错。当前未实现物理模拟、自动口型跟踪或声音同步。
+当前桌面渲染器是可独立使用的原生绘制接口和播放器。桌面游戏的主渲染管线不自动叠加模型。支持常规透明、兼容加色、乘色与正反遮罩。复杂离屏图层和高级混合模式会明确报错。桌面预览自动读取 physics3，跳转时从目标时间前至多两秒开始模拟。尚未实现自动口型跟踪或声音同步。
 
 ## Web 播放
 

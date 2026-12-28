@@ -50,13 +50,19 @@ $args = @(
     '-framework','CryptoKit','-framework','Security','-lresolv',
     '-o',(Join-Path $app 'BlackEngine')
 )
+if([IO.File]::Exists("$player/Live2DDraw.c")){
+    & xcrun --sdk iphonesimulator clang -target arm64-apple-ios16.0-simulator -isysroot $sdk -std=gnu11 -Wno-deprecated-declarations -O2 -c "$player/Live2DDraw.c" -o "$work/live2d.o"
+    if($LASTEXITCODE){throw 'Live2D simulator compilation failed'}
+    $args+=@("$work/live2d.o",'-framework','GLKit','-framework','OpenGLES')
+}
 & xcrun @args
 if ($LASTEXITCODE -ne 0) { throw 'Swift simulator compilation failed' }
 $arch=& xcrun lipo -archs (Join-Path $app 'BlackEngine')
 if($LASTEXITCODE -ne 0 -or $arch.Trim() -cne 'arm64'){throw "Expected an arm64-only iOS Simulator binary, got: $arch"}
 
 foreach ($name in 'default.bemesh','default.betex','default.beaudio','gameplay.wanglib','gameplay.pack.json','modules.json',
-                   'Player.metal','Post.metal','game.json','updates.json','presentation.wanglib','presentation.json') {
+                   'Player.metal','Post.metal','game.json','updates.json','presentation.wanglib','presentation.json',
+                   'live2d.belive','live2d.json','PurismCore-LICENSE.txt') {
     $src = Join-Path $player $name
     if (Test-Path -LiteralPath $src -PathType Leaf) { Copy-Item -LiteralPath $src -Destination $app -Force }
 }
@@ -79,6 +85,9 @@ if (Test-Path -LiteralPath (Join-Path $hd 'manifest.json') -PathType Leaf) {
     Copy-Item -LiteralPath $hd -Destination (Join-Path $app 'hd') -Recurse -Force
 }
 
+$orientations = if ($projectSpec.Contains('UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight')) {
+    '<string>UIInterfaceOrientationLandscapeLeft</string><string>UIInterfaceOrientationLandscapeRight</string>'
+} else { '<string>UIInterfaceOrientationPortrait</string>' }
 $plist = @"
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -102,7 +111,7 @@ $plist = @"
   <key>UIApplicationSceneManifest</key><dict><key>UIApplicationSupportsMultipleScenes</key><false/></dict>
   <key>UILaunchScreen</key><dict/>
   <key>UIRequiresFullScreen</key><true/>
-  <key>UISupportedInterfaceOrientations</key><array><string>UIInterfaceOrientationPortrait</string></array>
+  <key>UISupportedInterfaceOrientations</key><array>$orientations</array>
   <key>GCSupportsControllerUserInteraction</key><true/>
   <key>GCSupportedGameControllers</key><array><dict><key>ProfileName</key><string>ExtendedGamepad</string></dict></array>
 </dict>

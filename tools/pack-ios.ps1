@@ -287,6 +287,10 @@ int64_t BEStep(void *game, int64_t cursor, int64_t ticks, int64_t event, int64_t
         $condition = '        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) '+($conditions -join ' ')+'"'
         $spec = $spec.Replace($anchor,$anchor+[char]10+$condition)
     }
+    if($Project -and [IO.File]::Exists("$Project/vendor/BlackEngine-Live2D/be-live2d.json")){
+        . "$PSScriptRoot/live2d/mobile.ps1"
+        if(New-BeLive2DMobile $Project $player){$spec=Install-BeLive2DIos $player $spec}
+    }
     [IO.File]::WriteAllText("$temp/project.yml",$spec)
     Assert-BePlayerTree $temp -NoSources
     [IO.Compression.ZipFile]::CreateFromDirectory($temp, $zip)
