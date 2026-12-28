@@ -4,23 +4,25 @@ BlackEngine 是以 Wang 编写的 2D/3D 游戏引擎、原生编辑器和工具�
 
 ## Release
 
-[BlackEngine 0.4.12 Full](https://github.com/neko233-com/BlackEngine/releases/tag/v0.4.12) 提供 Windows x64 和 Apple Silicon 桌面版。下表按下载文件大小计，1 MB 为 1,000,000 字节。
+[BlackEngine 0.4.13 Full](https://github.com/neko233-com/BlackEngine/releases/tag/v0.4.13) 提供 Windows x64 和 Apple Silicon 桌面版。下表按下载文件大小计，1 MB 为 1,000,000 字节。
 
 | 平台 | 下载 | 大小 |
 | --- | --- | ---: |
-| Windows x64 | [MSI 安装包](https://github.com/neko233-com/BlackEngine/releases/download/v0.4.12/blackengine-0.4.12-windows-x64.msi) | 20.8 MB |
-| Windows x64 | [ZIP 免安装版](https://github.com/neko233-com/BlackEngine/releases/download/v0.4.12/blackengine-0.4.12-windows-x64.zip) | 26.0 MB |
-| macOS arm64 | [ZIP](https://github.com/neko233-com/BlackEngine/releases/download/v0.4.12/blackengine-0.4.12-macos-arm64.zip) | 23.8 MB |
+| Windows x64 | [MSI 安装包](https://github.com/neko233-com/BlackEngine/releases/download/v0.4.13/blackengine-0.4.13-windows-x64-Full.msi) | 20.9 MB |
+| Windows x64 | [ZIP 免安装版](https://github.com/neko233-com/BlackEngine/releases/download/v0.4.13/blackengine-0.4.13-windows-x64-Full.zip) | 26.0 MB |
+| macOS arm64 | [ZIP](https://github.com/neko233-com/BlackEngine/releases/download/v0.4.13/blackengine-0.4.13-macos-arm64-Full.zip) | 24.3 MB |
+
+[BlackEngine-Spine2D](https://github.com/neko233-com/BlackEngine-Spine2D) 独立维护骨骼动画库和测试。Full 包含锁定的库源码，支持离线导入。[从游戏代码控制 Spine 角色](docs/Spine.md)。
 
 进入项目后选择「资源 → 项目 Studio」，或运行 `./be editor inspect ./MyGame studio` 查看七种配方。[使用图标、GIF、光标与 MP4](docs/agent-cli.md#项目图片光标和视频)。
 
-下载后请核对 [SHA256SUMS.txt](https://github.com/neko233-com/BlackEngine/releases/download/v0.4.12/SHA256SUMS.txt)。版本改动见 [CHANGELOG.md](CHANGELOG.md)。
+下载后请核对 [SHA256SUMS.txt](https://github.com/neko233-com/BlackEngine/releases/download/v0.4.13/SHA256SUMS.txt)。版本改动见 [CHANGELOG.md](CHANGELOG.md)。
 
 ## 安装 Full 和平台组件
 
 桌面只发行 Full。Editor 内置 wang-gui 和一套字体。首次启动在后台准备 Wang。「文件 → 下载中心」可并行安装、重装或卸载 BE 管理的组件。项目维护、桌面、Web、Android、iOS 和特效导出直接使用原生 Wang，无需 PowerShell。参见[下载中心](docs/desktop-distribution.md#下载中心)及[离线镜像](docs/bootstrap.md)。
 
-0.4.12 按主机平台下载并校验 Wang 1.0.7。编译器、示例和目标平台组件会另外占用磁盘空间。Android、iOS 的运行库可在需要导出时单独安装。系统 SDK 和签名要求见[平台说明](docs/desktop-distribution.md#下载中心)。
+0.4.13 按主机平台下载并校验 [Wang 1.0.9](https://github.com/neko233-com/wang-mig/releases/tag/v1.0.9)。编译器、示例和目标平台组件会另外占用磁盘空间。Android、iOS 的运行库可在需要导出时单独安装。系统 SDK 和签名要求见[平台说明](docs/desktop-distribution.md#下载中心)。
 
 ```sh
 ./be download list
