@@ -16,6 +16,8 @@ Frozen contract for parallel lanes. **Do not change a signature here without edi
 - `be test OfficialLibraries SharedLibraries` 在独立目录中使用 `tests/wang.toml` 和仓库内的库源码。发布包自身的 `wang.toml` 与 `wang.lock` 仍决定其独立构建时的依赖。`be test SceneFormat` 会为本次测试生成配对的 BE2 和 BEM3 数据。
 - 图形示例统一使用与编辑器相同的 wang-gui 固定版本。首次使用可运行 `pwsh -NoProfile -File ./tools/prepare-gui.ps1`。VFX 及 Shader2D 分别通过 `tools/test-vfx-render.ps1 -Gpu` 和 `tools/test-shader2d.ps1 -RequireGpu` 读取渲染结果。
 
+- demo3d 模板的 `Session.SetFirstTargetPosition(x, z)` 接收世界坐标，只更新尚未拾取的第一个目标。双人示例先限制移动范围，再调用该方法。没有目标、已拾取或重开时不叠加移动。
+
 ### Live2D 可选库
 
 - `be package status|enable|disable PROJECT live2d` 返回 `be.package-state/1`。仅 enable 接受可选的 `--model assets/NAME.model3.json`。默认关闭。受管依赖固定为 `vendor/BlackEngine-Live2D`。项目只显式启用一次，后续按实际导入裁剪 Wang 模块。

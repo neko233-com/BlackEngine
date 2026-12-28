@@ -70,7 +70,7 @@ function Check-Split($hits,$lines,$width,$height,$name,$language) {
     if($width -eq 3840 -and ($rects.HierarchyTab.x -ne 1672 -or $rects.Project.x -ne 2433 -or
        $rects.InspectorTab.x -ne 2984 -or $rects.PlayFocus.x -ne 1035)){throw '2 by 3 reference anchors moved'}
     $labels=@('Project','Console','Triangles: 30')
-    if($name -eq 'split'){$labels=$labels[0..1]}
+    if($name -eq 'split'){$labels=$labels[0..1]}else{$labels+='Statistics'}
     foreach($label in $labels){
         if(!($lines -clike "*`t$label")){throw "Missing $language label: $label"}
     }
@@ -91,7 +91,13 @@ function Check-Ink($path,$rects) {
         }
         if($rects.ContainsKey('StatsOverlay')){
             $r=$rects.StatsOverlay
-            if(($bitmap.GetPixel($r.x+2,$r.y+8).ToArgb() -band 0xffffff) -ne 0x323232){throw 'Stats overlay obscured'}
+            # Check both ends of the Workspace.PreviewStats header, outside
+            # the centered label. The default dark theme uses HEAD here.
+            foreach($x in ($r.x+2),($r.x+$r.w-3)){
+                if(($bitmap.GetPixel($x,$r.y+8).ToArgb() -band 0xffffff) -ne 0x1e1e21){
+                    throw 'Stats overlay obscured'
+                }
+            }
         }
     } finally {$bitmap.Dispose()}
 }
@@ -183,7 +189,8 @@ try {
     Copy-Plain "$root/tests/headless/Pointer.wang" "$app/src/Pointer.wang"
     Copy-Plain "$root/tests/headless/LayoutDialog.wang" "$app/src/LayoutDialog.wang"
     $guiRoot=Get-BeGuiRoot
-    foreach($unit in 'gui','viewport','retained','events','tracks','virtual_list','text_flow','dock'){
+    foreach($unit in 'gui','viewport','retained','events','tracks','virtual_list','text_flow','dock',
+        'native','dx12_host','metal_host'){
         Copy-Plain "$guiRoot/src/$unit.wang" "$out/gui/src/$unit.wang"
     }
     Copy-Plain "$root/tests/headless/Backend.wang" "$out/gui/src/windows.wang"
@@ -193,7 +200,10 @@ try {
     $packages=[IO.Path]::GetRelativePath($app,"$root/../packages").Replace('\','/')
     $manifest=ConvertTo-BeGuiPath -Manifest $manifest -Path '../gui'
     $manifest.Replace('"BlackEngine-Editor"','"EditorReplay"').Replace('../packages/',"$packages/")|Set-Content "$app/wang.toml"
-    Invoke-BeBuildBin -Wang $Wang -Entry 'src/main.wang' -OutDir "$out/bin" -Root $app -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
+    Push-Location -LiteralPath $app
+    try {
+        $null=Invoke-BeBuildBin -Wang $Wang -Entry 'src/main.wang' -OutDir "$out/bin" -Root $app -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300
+    } finally { Pop-Location }
     if($Render){Test-Raster}
     Replay 1920 1080
     if($Matrix){Replay 2560 1440;Replay 3840 2088}
