@@ -2,6 +2,12 @@
 
 Frozen contract for parallel lanes. **Do not change a signature here without editing this file in the same commit.**
 
+### Windows 编辑器与预览
+
+- 通过 `StudioNew`、`ViewNew`、`TreeNew`、`RegistryNew`、`PanelNew` 和 `TargetsNew` 创建工作区及其共享存储。保持这些工厂和模块级函数签名。控件、节点和命令查询返回实时句柄，调用方不要替换底层集合。移除扩展时旧命令的 owner 归零。
+- `Shortcuts.ContextNew` 在提交时复制场景和变体列表。后续编辑列表不会更改已提交的构建顺序。
+- `pwsh -NoProfile -File ./tools/check-ownership.ps1` 单独严格检查窗口、绘制、预览、Desktop 和对应测试入口。可用 `-File` 指定其他 Wang 文件。
+
 ### Live2D 可选库
 
 - `be package status|enable|disable PROJECT live2d` 返回 `be.package-state/1`。仅 enable 接受可选的 `--model assets/NAME.model3.json`。默认关闭。受管依赖固定为 `vendor/BlackEngine-Live2D`。项目只显式启用一次，后续按实际导入裁剪 Wang 模块。

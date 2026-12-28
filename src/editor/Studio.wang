@@ -19,6 +19,8 @@ pub class Studio {
     state: ed.EditorState;
     lighting: panel.Panel;
     dock: dock.Dock;
+    studioLayout: Rc<ui.Workspace>;
+    adminLayout: Rc<ui.Workspace>;
     standard: ui.Workspace;
     dashboard: ui.Workspace;
     active: ui.Workspace;
@@ -41,12 +43,255 @@ pub class Studio {
     caretX: int64;
     caretY: int64;
     offset: int64;
+    historyOwner: Rc<hist.History>;
     saved_history: hist.History;
     saved_selection: int64;
     saved_dirty: bool;
     fields: List<string>;
     menus: List<string>;
     labels: labels.LabelCache;
+
+    fn ZoomBy(delta: int64) { self.zoom = ui.Clamp(self.zoom + delta / 12, 25, 400); }
+    fn Orbit(dx: int64) { self.yaw = self.yaw + (dx as float64) * 0.008; }
+    fn MenuOrigin(x: int64, y: int64) { self.menu_x = x; self.menu_y = y; }
+
+    fn BeginFrame() { self.events.used = 0; self.searchWidth = 0; }
+
+    fn SearchBounds(x: int64, width: int64, bottom: int64) {
+        self.searchX = x;
+        self.searchWidth = width;
+        self.caretY = bottom;
+    }
+
+    fn MoveCaret(x: int64) { self.caretX = x; }
+
+    fn Refresh() {
+        let r = self.commands;
+        dock.Prune(self.dock);
+        let current = dock.Index(self.dock, self.tab);
+        if (current >= 0) {
+            let w = self.dock.windows.Get(current as int32);
+            w.handler.Sync();
+        } else if (self.tab != "Console" && self.tab != "Extensions") { self.tab = "Project"; }
+        if (self.tab == "Extensions" && ext.Find(r, 20).owner != 2) { self.tab = "Project"; }
+        UpdateCommands(self);
+    }
+
+    fn Execute(id: int64) -> bool {
+        let st = self.state;
+        if (id == 14 || id == 15 || id == 16 || id == 17 || id == 20) {
+            self.offset = 0;
+            self.query = "";
+        }
+        if (id == 1) {
+            fs.mkdir_all("Scenes");
+            if (!storage.Store(st, "Scenes/SampleScene.scene")) { return false; }
+        } else if (id == 2) {
+            if (!storage.Load(st, "Scenes/SampleScene.scene")) { return false; }
+            self.offset = 0;
+        } else if (id == 3) { ed.EditorUndo(st); }
+        else if (id == 4) { ed.EditorRedo(st); }
+        else if (id == 5 || id == 6 || id == 25) {
+            if (id == 5) { ed.EditorAddCube(st); }
+            else if (id == 25) { ed.EditorDuplicate(st); }
+            else { ed.EditorDeleteSelected(st); }
+            self.offset = 0;
+            self.query = "";
+        } else if (id == 7) {
+            if (st.mode == "edit") {
+                self.historyOwner = Rc.New(st.history);
+                self.saved_history = self.historyOwner.Get();
+                self.saved_selection = st.selected;
+                self.saved_dirty = st.dirty;
+                st.history = hist.HistoryNew(32);
+            } else {
+                st.history = self.historyOwner.Get();
+                st.selected = self.saved_selection;
+            }
+            ed.EditorTogglePlay(st);
+            if (st.mode == "edit") { st.dirty = self.saved_dirty; }
+        } else if (id == 8) { ed.EditorToggleSnap(st); }
+        else if (id == 9) { ed.EditorSetGizmoMode(st, "translate"); }
+        else if (id == 10) { ed.EditorSetGizmoMode(st, "rotate"); }
+        else if (id == 11) { ed.EditorSetGizmoMode(st, "scale"); }
+        else if (id == 12) { self.grid = !self.grid; }
+        else if (id == 13) { self.yaw = 0.45; self.zoom = 100; }
+        else if (id == 14) { self.active = self.studioLayout.Get(); }
+        else if (id == 15) {
+            if (dock.Index(self.dock, self.tab) >= 0) { self.tab = "Project"; }
+            self.active = self.adminLayout.Get();
+        }
+        else if (id == 16) { self.tab = "Project"; }
+        else if (id == 17) { self.tab = "Console"; }
+        else if (id == 18) {
+            let e = st.doc.sc.entities.Get(ed.SelectedIndex(st) as int32);
+            hist.HistoryPush(st.history, hist.EntityEntry(e, st.selected));
+            e.visible = !e.visible;
+            st.dirty = true;
+            st.panel_dirty = true;
+        } else if (id == 19) { ed.EditorToggleCamera(st); }
+        else if (id == 20) { self.tab = "Extensions"; }
+        else if (id == 22) {
+            fs.mkdir_all(".be");
+            fs.write_text(".be/studio.layout", storage.SerializeLayout(self.standard, self.dashboard));
+            ed.EditorLog(st, "Saved workspace layout");
+        }
+        else if (id == 23) {
+            let preset = self.active.preset;
+            self.standard = ui.Studio();
+            self.dashboard = ui.Admin();
+            self.studioLayout = Rc.New(self.standard);
+            self.adminLayout = Rc.New(self.dashboard);
+            self.active = self.studioLayout.Get();
+            if (preset == "admin") { self.active = self.adminLayout.Get(); }
+            ed.EditorLog(st, "Default layout restored");
+        }
+        else { return false; }
+        Refresh(self);
+        return true;
+    }
+
+    fn Dispatch() -> bool {
+        if (self.commands.pending == 0) { return false; }
+        let id = self.commands.queue.Get(self.commands.head as int32);
+        let owner = ext.Find(self.commands, id).owner;
+        var i: int32 = 0;
+        while (i < self.dock.windows.Len()) {
+            let w = self.dock.windows.Get(i);
+            if (w.command.id == id && w.command.owner == owner && w.command.enabled) {
+                ext.Poll(self.commands);
+                self.active = self.studioLayout.Get();
+                self.tab = w.title;
+                w.content.focused = 0;
+                self.offset = 0;
+                Refresh(self);
+                return true;
+            }
+            i += 1;
+        }
+        var expected: int64 = 1;
+        if (id == 19 || id == 20) { expected = 2; }
+        if (id == 21 || id == 24 || id > 25 || owner != expected) { return false; }
+        return Execute(self, ext.Poll(self.commands));
+    }
+
+    fn EndSearch() {
+        if (self.searching) { field.Blur(self.search); }
+        self.searching = false;
+    }
+
+    fn PublishQuery() {
+        if (self.query != self.search.value) {
+            self.query = self.search.value;
+            self.offset = 0;
+        }
+    }
+
+    fn Activate(action: string, value: int64) -> bool {
+        self.menu = "";
+        let active = dock.Index(self.dock, self.tab);
+        if (active >= 0) { self.dock.windows.Get(active as int32).content.focused = 0; }
+        if (action != "search" && action != "scroll") { EndSearch(self); }
+        if (!Commit(self)) { return false; }
+        if (action == "command") {
+            if (!ext.Trigger(self.commands, value)) { return false; }
+            return Dispatch(self);
+        }
+        if (action == "select") {
+            if (self.state.selected != value) { ed.EditorSelect(self.state, value); }
+            if (self.state.selected != value || ed.SelectedIndex(self.state) < 0) { return false; }
+            Refresh(self);
+        } else if (action == "field" && value >= 0 && value < self.fields.Len()) {
+            self.replace_text = true;
+            return edit.InspectorFocus(self.state, self.field, self.fields.Get(value as int32));
+        } else if (action == "search") {
+            if (!self.searching) { field.Focus(self.search, self.query); }
+            self.searching = self.search.focused;
+        }
+        else if (action == "clear") { self.query = ""; self.offset = 0; }
+        else if (action == "scroll") {
+            var count: int64 = self.state.doc.sc.entities.Len();
+            if (self.active.preset == "admin") {
+                if (self.tab == "Extensions") { count = self.commands.entries.Len(); }
+                if (self.tab == "Console") { count = self.state.logs.Len(); }
+            }
+            if (count > 0) { self.offset = ui.Clamp(self.offset + value, 0, count - 1); }
+        }
+        else if (action == "menu" && value >= 0 && value < self.menus.Len()) { self.menu = self.menus.Get(value as int32); }
+        else { return false; }
+        return true;
+    }
+
+    fn Key(k: string) -> bool {
+        let f = self.field;
+        let active = dock.Index(self.dock, self.tab);
+        if (self.searching && self.search.composing) {
+            if (k == "Escape") { field.Cancel(self.search); }
+            return true;
+        }
+        if (k == "Escape") {
+            if (active >= 0) { self.dock.windows.Get(active as int32).content.focused = 0; }
+            if (f.active) { edit.InspectorCancel(f); }
+            EndSearch(self);
+            self.menu = "";
+            return true;
+        }
+        if (self.searching) {
+            if (k == "Enter" || k == "Tab") { EndSearch(self); }
+            else if (k.Len() == 1) { TextEvent(self, "text", k); }
+            else {
+                field.Key(self.search, k);
+                PublishQuery(self);
+            }
+            return true;
+        }
+        if (f.active) {
+            if (k == "Enter") { return Commit(self); }
+            if (k == "Tab") {
+                let field = f.field;
+                var i: int64 = 0;
+                while (i < self.fields.Len() && self.fields.Get(i as int32) != field) { i += 1; }
+                return Activate(self, "field", (i + 1) % (self.fields.Len() as int64));
+            }
+            if (k == "Up" || k == "Down") {
+                self.replace_text = false;
+                if (k == "Up") { return edit.InspectorInc(self.state, f); }
+                return edit.InspectorDec(self.state, f);
+            }
+            if (k == "VK190" || k == "VK110") { return Key(self, "."); }
+            if (k == "VK189" || k == "VK109") { return Key(self, "-"); }
+            if (k == "Backspace" || (k.Len() == 1 && "0123456789.-".Contains(k))) {
+                if (self.replace_text) { edit.InspectorClearBuffer(f); self.replace_text = false; }
+                if (k == "Backspace") { return edit.InspectorBackspace(f); }
+                if (f.buffer.Len() < 18) { return edit.InspectorTypeChar(f, k); }
+            }
+            return false;
+        }
+        if (active >= 0) {
+            let w = self.dock.windows.Get(active as int32);
+            if (k == "Tab" || k == "shift+Tab" || w.content.focused != 0) {
+                var token = k;
+                if (k == "shift+Tab") { token = "Shift+Tab"; }
+                let id = panel.Key(w.content, token);
+                WindowInput(self, w, id);
+                if (id != 0 || k == "Tab" || k == "shift+Tab" || k == "Left" || k == "Right" || k == "Up" || k == "Down") { return true; }
+            }
+        }
+        if (k == "Left" || k == "Right" || k == "Up" || k == "Down") {
+            var x = 0.0;
+            var y = 0.0;
+            if (k == "Left") { x = -0.5; }
+            if (k == "Right") { x = 0.5; }
+            if (k == "Up") { y = 0.5; }
+            if (k == "Down") { y = -0.5; }
+            ed.EditorDragGizmo(self.state, x, y, 0.0);
+            Refresh(self);
+            return true;
+        }
+        if (!ext.InvokeShortcut(self.commands, k)) { return false; }
+        self.menu = "";
+        return Dispatch(self);
+    }
 }
 
 fn Command(r: ext.Registry, id: int64, path: string, chord: string) {
@@ -110,29 +355,22 @@ pub fn StudioNew() -> Studio {
             new authoring.AuthoringWindow { tool: tool, p: ap, st: st }));
         i += 1;
     }
+    let admin = ui.Admin();
+    let saved = hist.HistoryNew(32);
     let astate = new Studio {
-        state: st, lighting: lighting, dock: windows, standard: a, dashboard: ui.Admin(), active: a, events: ui.TargetsNew(),
+        studioLayout: Rc.New(a), adminLayout: Rc.New(admin),
+        state: st, lighting: lighting, dock: windows, standard: a, dashboard: admin, active: a, events: ui.TargetsNew(),
         commands: r, field: edit.InspectorEditNew(), replace_text: false, grid: true, zoom: 100,
         yaw: 0.45, tab: "Project", menu: "", menu_x: 0, menu_y: 0, query: "", searching: false, search: field.Create(48),
         searchX: 0, searchWidth: 0, caretX: 0, caretY: 0,
-        offset: 0, saved_history: hist.HistoryNew(32), saved_selection: -1, saved_dirty: false, fields: names, menus: menus,
+        offset: 0, historyOwner: Rc.New(saved), saved_history: saved, saved_selection: -1, saved_dirty: false, fields: names, menus: menus,
         labels: labels.LabelCacheNew(20),
     };
     Refresh(astate);
     return astate;
 }
 
-pub fn Refresh(a: Studio) {
-    let r = a.commands;
-    dock.Prune(a.dock);
-    let current = dock.Index(a.dock, a.tab);
-    if (current >= 0) {
-        let w = a.dock.windows.Get(current as int32);
-        w.handler.Sync();
-    } else if (a.tab != "Console" && a.tab != "Extensions") { a.tab = "Project"; }
-    if (a.tab == "Extensions" && ext.Find(r, 20).owner != 2) { a.tab = "Project"; }
-    UpdateCommands(a);
-}
+pub fn Refresh(a: Studio) { a.Refresh(); }
 
 fn UpdateCommands(a: Studio) {
     let r = a.commands;
@@ -165,101 +403,10 @@ pub fn WindowInput(a: Studio, w: dock.Window, id: int64) {
     UpdateCommands(a);
 }
 
-fn Execute(a: Studio, id: int64) -> bool {
-    let st = a.state;
-    if (id == 14 || id == 15 || id == 16 || id == 17 || id == 20) {
-        a.offset = 0;
-        a.query = "";
-    }
-    if (id == 1) {
-        fs.mkdir_all("Scenes");
-        if (!storage.Store(st, "Scenes/SampleScene.scene")) { return false; }
-    } else if (id == 2) {
-        if (!storage.Load(st, "Scenes/SampleScene.scene")) { return false; }
-        a.offset = 0;
-    } else if (id == 3) { ed.EditorUndo(st); }
-    else if (id == 4) { ed.EditorRedo(st); }
-    else if (id == 5 || id == 6 || id == 25) {
-        if (id == 5) { ed.EditorAddCube(st); }
-        else if (id == 25) { ed.EditorDuplicate(st); }
-        else { ed.EditorDeleteSelected(st); }
-        a.offset = 0;
-        a.query = "";
-    } else if (id == 7) {
-        if (st.mode == "edit") {
-            a.saved_history = st.history;
-            a.saved_selection = st.selected;
-            a.saved_dirty = st.dirty;
-            st.history = hist.HistoryNew(32);
-        } else {
-            st.history = a.saved_history;
-            st.selected = a.saved_selection;
-        }
-        ed.EditorTogglePlay(st);
-        if (st.mode == "edit") { st.dirty = a.saved_dirty; }
-    } else if (id == 8) { ed.EditorToggleSnap(st); }
-    else if (id == 9) { ed.EditorSetGizmoMode(st, "translate"); }
-    else if (id == 10) { ed.EditorSetGizmoMode(st, "rotate"); }
-    else if (id == 11) { ed.EditorSetGizmoMode(st, "scale"); }
-    else if (id == 12) { a.grid = !a.grid; }
-    else if (id == 13) { a.yaw = 0.45; a.zoom = 100; }
-    else if (id == 14) { a.active = a.standard; }
-    else if (id == 15) {
-        if (dock.Index(a.dock, a.tab) >= 0) { a.tab = "Project"; }
-        a.active = a.dashboard;
-    }
-    else if (id == 16) { a.tab = "Project"; }
-    else if (id == 17) { a.tab = "Console"; }
-    else if (id == 18) {
-        let e = st.doc.sc.entities.Get(ed.SelectedIndex(st) as int32);
-        hist.HistoryPush(st.history, hist.EntityEntry(e, st.selected));
-        e.visible = !e.visible;
-        st.dirty = true;
-        st.panel_dirty = true;
-    } else if (id == 19) { ed.EditorToggleCamera(st); }
-    else if (id == 20) { a.tab = "Extensions"; }
-    else if (id == 22) {
-        fs.mkdir_all(".be");
-        fs.write_text(".be/studio.layout", storage.SerializeLayout(a.standard, a.dashboard));
-        ed.EditorLog(st, "Saved workspace layout");
-    }
-    else if (id == 23) {
-        let preset = a.active.preset;
-        a.standard = ui.Studio();
-        a.dashboard = ui.Admin();
-        a.active = a.standard;
-        if (preset == "admin") { a.active = a.dashboard; }
-        ed.EditorLog(st, "Default layout restored");
-    }
-    else { return false; }
-    Refresh(a);
-    return true;
-}
+fn Execute(a: Studio, id: int64) -> bool { return a.Execute(id); }
 
 // Host extensions can consume their own commands via ext.poll/dispatch_next.
-pub fn Dispatch(a: Studio) -> bool {
-    if (a.commands.pending == 0) { return false; }
-    let id = a.commands.queue.Get(a.commands.head as int32);
-    let owner = ext.Find(a.commands, id).owner;
-    var i: int32 = 0;
-    while (i < a.dock.windows.Len()) {
-        let w = a.dock.windows.Get(i);
-        if (w.command.id == id && w.command.owner == owner && w.command.enabled) {
-            ext.Poll(a.commands);
-            a.active = a.standard;
-            a.tab = w.title;
-            w.content.focused = 0;
-            a.offset = 0;
-            Refresh(a);
-            return true;
-        }
-        i += 1;
-    }
-    var expected: int64 = 1;
-    if (id == 19 || id == 20) { expected = 2; }
-    if (id == 21 || id == 24 || id > 25 || owner != expected) { return false; }
-    return Execute(a, ext.Poll(a.commands));
-}
+pub fn Dispatch(a: Studio) -> bool { return a.Dispatch(); }
 
 pub fn Commit(a: Studio) -> bool {
     if (!a.field.active) { return true; }
@@ -271,17 +418,9 @@ pub fn Commit(a: Studio) -> bool {
 
 // A preedit is a proposed replacement, never a query. Only accepted
 // edits invalidate the filter and reset the scroll position.
-pub fn EndSearch(a: Studio) {
-    if (a.searching) { field.Blur(a.search); }
-    a.searching = false;
-}
+pub fn EndSearch(a: Studio) { a.EndSearch(); }
 
-fn PublishQuery(a: Studio) {
-    if (a.query != a.search.value) {
-        a.query = a.search.value;
-        a.offset = 0;
-    }
-}
+fn PublishQuery(a: Studio) { a.PublishQuery(); }
 
 pub fn TextEvent(a: Studio, kind: string, value: string) -> bool {
     if (!a.searching) { return false; }
@@ -292,108 +431,6 @@ pub fn TextEvent(a: Studio, kind: string, value: string) -> bool {
     return true;
 }
 
-pub fn Activate(a: Studio, action: string, value: int64) -> bool {
-    a.menu = "";
-    let active = dock.Index(a.dock, a.tab);
-    if (active >= 0) { a.dock.windows.Get(active as int32).content.focused = 0; }
-    if (action != "search" && action != "scroll") { EndSearch(a); }
-    if (!Commit(a)) { return false; }
-    if (action == "command") {
-        if (!ext.Trigger(a.commands, value)) { return false; }
-        return Dispatch(a);
-    }
-    if (action == "select") {
-        if (a.state.selected != value) { ed.EditorSelect(a.state, value); }
-        if (a.state.selected != value || ed.SelectedIndex(a.state) < 0) { return false; }
-        Refresh(a);
-    } else if (action == "field" && value >= 0 && value < a.fields.Len()) {
-        a.replace_text = true;
-        return edit.InspectorFocus(a.state, a.field, a.fields.Get(value as int32));
-    } else if (action == "search") {
-        if (!a.searching) { field.Focus(a.search, a.query); }
-        a.searching = a.search.focused;
-    }
-    else if (action == "clear") { a.query = ""; a.offset = 0; }
-    else if (action == "scroll") {
-        var count: int64 = a.state.doc.sc.entities.Len();
-        if (a.active.preset == "admin") {
-            if (a.tab == "Extensions") { count = a.commands.entries.Len(); }
-            if (a.tab == "Console") { count = a.state.logs.Len(); }
-        }
-        if (count > 0) { a.offset = ui.Clamp(a.offset + value, 0, count - 1); }
-    }
-    else if (action == "menu" && value >= 0 && value < a.menus.Len()) { a.menu = a.menus.Get(value as int32); }
-    else { return false; }
-    return true;
-}
+pub fn Activate(a: Studio, action: string, value: int64) -> bool { return a.Activate(action, value); }
 
-pub fn Key(a: Studio, k: string) -> bool {
-    let f = a.field;
-    let active = dock.Index(a.dock, a.tab);
-    if (a.searching && a.search.composing) {
-        if (k == "Escape") { field.Cancel(a.search); }
-        return true;
-    }
-    if (k == "Escape") {
-        if (active >= 0) { a.dock.windows.Get(active as int32).content.focused = 0; }
-        if (f.active) { edit.InspectorCancel(f); }
-        EndSearch(a);
-        a.menu = "";
-        return true;
-    }
-    if (a.searching) {
-        if (k == "Enter" || k == "Tab") { EndSearch(a); }
-        else if (k.Len() == 1) { TextEvent(a, "text", k); }
-        else {
-            field.Key(a.search, k);
-            PublishQuery(a);
-        }
-        return true;
-    }
-    if (f.active) {
-        if (k == "Enter") { return Commit(a); }
-        if (k == "Tab") {
-            let field = f.field;
-            var i: int64 = 0;
-            while (i < a.fields.Len() && a.fields.Get(i as int32) != field) { i += 1; }
-            return Activate(a, "field", (i + 1) % (a.fields.Len() as int64));
-        }
-        if (k == "Up" || k == "Down") {
-            a.replace_text = false;
-            if (k == "Up") { return edit.InspectorInc(a.state, f); }
-            return edit.InspectorDec(a.state, f);
-        }
-        if (k == "VK190" || k == "VK110") { return Key(a, "."); }
-        if (k == "VK189" || k == "VK109") { return Key(a, "-"); }
-        if (k == "Backspace" || (k.Len() == 1 && "0123456789.-".Contains(k))) {
-            if (a.replace_text) { edit.InspectorClearBuffer(f); a.replace_text = false; }
-            if (k == "Backspace") { return edit.InspectorBackspace(f); }
-            if (f.buffer.Len() < 18) { return edit.InspectorTypeChar(f, k); }
-        }
-        return false;
-    }
-    if (active >= 0) {
-        let w = a.dock.windows.Get(active as int32);
-        if (k == "Tab" || k == "shift+Tab" || w.content.focused != 0) {
-            var token = k;
-            if (k == "shift+Tab") { token = "Shift+Tab"; }
-            let id = panel.Key(w.content, token);
-            WindowInput(a, w, id);
-            if (id != 0 || k == "Tab" || k == "shift+Tab" || k == "Left" || k == "Right" || k == "Up" || k == "Down") { return true; }
-        }
-    }
-    if (k == "Left" || k == "Right" || k == "Up" || k == "Down") {
-        var x = 0.0;
-        var y = 0.0;
-        if (k == "Left") { x = -0.5; }
-        if (k == "Right") { x = 0.5; }
-        if (k == "Up") { y = 0.5; }
-        if (k == "Down") { y = -0.5; }
-        ed.EditorDragGizmo(a.state, x, y, 0.0);
-        Refresh(a);
-        return true;
-    }
-    if (!ext.InvokeShortcut(a.commands, k)) { return false; }
-    a.menu = "";
-    return Dispatch(a);
-}
+pub fn Key(a: Studio, k: string) -> bool { return a.Key(k); }

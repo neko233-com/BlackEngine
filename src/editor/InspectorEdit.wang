@@ -46,6 +46,274 @@ pub class InspectorEdit {
     error: string;
     commits: int64;
     cancels: int64;
+
+    fn InspectorFocus(st: editor.EditorState, field: string) -> bool {
+        let kind = InspectorFieldKind(field);
+        if (kind == "") {
+            self.error = "unknown field: " + field;
+            return false;
+        }
+        if (editor.SelectedIndex(st) < 0) {
+            self.error = "no selection";
+            return false;
+        }
+        self.field = field;
+        self.kind = kind;
+        self.focused = field;
+        self.buffer = InspectorValueText(st, field);
+        self.cursor = self.buffer.Len();
+        self.drag = 0.0;
+        self.error = "";
+        self.active = true;
+        return true;
+    }
+
+    fn InspectorClearBuffer() {
+        self.buffer = "";
+        self.cursor = 0;
+        self.error = "";
+    }
+
+    fn InspectorTypeChar(ch: string) -> bool {
+        if (!self.active) {
+            self.error = "not editing";
+            return false;
+        }
+        if (ch.Len() != 1) {
+            self.error = "type_char expects one character";
+            return false;
+        }
+        let n = self.buffer.Len();
+        var p = self.cursor;
+        if (p < 0) { p = 0; }
+        if (p > n) { p = n; }
+        let head = self.buffer.Substr(0 as int32, p as int32);
+        let rest = n - p;
+        let tail = self.buffer.Substr(p as int32, rest as int32);
+        self.buffer = head + ch + tail;
+        self.cursor = p + 1;
+        self.error = "";
+        return true;
+    }
+
+    fn InspectorBackspace() -> bool {
+        if (!self.active) {
+            self.error = "not editing";
+            return false;
+        }
+        let n = self.buffer.Len();
+        if (self.cursor <= 0 || n == 0) { return false; }
+        var p = self.cursor;
+        if (p > n) { p = n; }
+        let hp = p - 1;
+        let head = self.buffer.Substr(0 as int32, hp as int32);
+        let rest = n - p;
+        let tail = self.buffer.Substr(p as int32, rest as int32);
+        self.buffer = head + tail;
+        self.cursor = hp;
+        self.error = "";
+        return true;
+    }
+
+    fn InspectorStep(st: editor.EditorState, dir: int64) -> bool {
+        if (!self.active) {
+            self.error = "not editing";
+            return false;
+        }
+        let idx = editor.SelectedIndex(st);
+        if (idx < 0) {
+            self.error = "no selection";
+            return false;
+        }
+        let e = st.doc.sc.entities.Get(idx as int32);
+        if (self.kind == "bool") {
+            if (self.buffer == "true" || self.buffer == "1") {
+                self.buffer = "false";
+            } else {
+                self.buffer = "true";
+            }
+            return true;
+        }
+        if (self.kind == "float") {
+            let cur = BufferFloat(self, GetFloat(e, self.field));
+            self.buffer = io.FmtF(StepFloat(st, cur, dir));
+            return true;
+        }
+        if (self.kind == "int") {
+            let cur = BufferInt(self, GetInt(e, self.field));
+            self.buffer = IntStr(Clamp255(cur + dir));
+            return true;
+        }
+        if (self.kind == "vec3") {
+            let cur = GetVec(e, self.field);
+            var x = cur.x;
+            var y = cur.y;
+            var z = cur.z;
+            let p = ParseVec(self.buffer);
+            if (p.ok) {
+                x = p.x;
+                y = p.y;
+                z = p.z;
+            }
+            self.buffer = io.FmtF(StepFloat(st, x, dir)) + ","
+                + io.FmtF(StepFloat(st, y, dir)) + ","
+                + io.FmtF(StepFloat(st, z, dir));
+            return true;
+        }
+        // color
+        let c = io.IoUnpack(e.material.albedo);
+        var r = c[0];
+        var g = c[1];
+        var b = c[2];
+        let p = ParseRgb(self.buffer);
+        if (p.ok) {
+            r = p.r;
+            g = p.g;
+            b = p.b;
+        }
+        let d = dir * 8;
+        self.buffer = IntStr(Clamp255(r + d)) + "," + IntStr(Clamp255(g + d)) + "," + IntStr(Clamp255(b + d));
+        return true;
+    }
+
+    fn InspectorBeginDrag() -> bool {
+        if (!self.active) {
+            self.error = "not editing";
+            return false;
+        }
+        self.drag = 0.0;
+        return true;
+    }
+
+    fn InspectorDrag(st: editor.EditorState, dx: float64) -> bool {
+        if (!self.active) {
+            self.error = "not editing";
+            return false;
+        }
+        self.drag = self.drag + dx;
+        var steps: int64 = 0;
+        while (self.drag >= DRAG_PX) {
+            self.drag = self.drag - DRAG_PX;
+            steps += 1;
+        }
+        while (self.drag <= -DRAG_PX) {
+            self.drag = self.drag + DRAG_PX;
+            steps -= 1;
+        }
+        if (steps == 0) { return false; }
+        var applied = false;
+        var k: int64 = 0;
+        if (steps > 0) {
+            while (k < steps) {
+                InspectorStep(st, self, 1);
+                k += 1;
+            }
+            applied = true;
+        } else {
+            while (k > steps) {
+                InspectorStep(st, self, -1);
+                k -= 1;
+            }
+            applied = true;
+        }
+        return applied;
+    }
+
+    fn InspectorCommit(st: editor.EditorState) -> bool {
+        if (!self.active) {
+            self.error = "no active edit";
+            return false;
+        }
+        let idx = editor.SelectedIndex(st);
+        if (idx < 0) {
+            self.error = "no selection";
+            return false;
+        }
+        let e = st.doc.sc.entities.Get(idx as int32);
+
+        if (self.kind == "float") {
+            let p = ParseNum(self.buffer);
+            if (!p.ok) {
+                self.error = "invalid float: " + self.buffer;
+                return false;
+            }
+            history.HistoryPush(st.history, history.EntityEntry(e, st.selected));
+            SetFloat(e, self.field, p.value);
+        } else if (self.kind == "int") {
+            let p = ParseInt(self.buffer);
+            if (!p.ok) {
+                self.error = "invalid int: " + self.buffer;
+                return false;
+            }
+            if (p.value < 0 || p.value > 255) {
+                self.error = "int out of range 0..255: " + self.buffer;
+                return false;
+            }
+            history.HistoryPush(st.history, history.EntityEntry(e, st.selected));
+            SetInt(e, self.field, p.value);
+        } else if (self.kind == "bool") {
+            var bv = false;
+            var bok = false;
+            if (self.buffer == "true" || self.buffer == "1") {
+                bv = true;
+                bok = true;
+            }
+            if (self.buffer == "false" || self.buffer == "0") {
+                bv = false;
+                bok = true;
+            }
+            if (!bok) {
+                self.error = "invalid bool: " + self.buffer;
+                return false;
+            }
+            history.HistoryPush(st.history, history.EntityEntry(e, st.selected));
+            e.SetVisible(bv);
+        } else if (self.kind == "color") {
+            let p = ParseRgb(self.buffer);
+            if (!p.ok) {
+                self.error = "invalid color: " + self.buffer;
+                return false;
+            }
+            history.HistoryPush(st.history, history.EntityEntry(e, st.selected));
+            e.SetAlbedo(io.IoPack(p.r, p.g, p.b));
+        } else if (self.kind == "vec3") {
+            let p = ParseVec(self.buffer);
+            if (!p.ok) {
+                self.error = "invalid vec3: " + self.buffer;
+                return false;
+            }
+            history.HistoryPush(st.history, history.EntityEntry(e, st.selected));
+            SetVec(e, self.field, bmath.V3(p.x, p.y, p.z));
+        } else {
+            self.error = "unknown kind: " + self.kind;
+            return false;
+        }
+
+        self.active = false;
+        self.focused = "";
+        self.drag = 0.0;
+        self.error = "";
+        st.MarkDirty();
+        if (self.field.StartsWith("position")) { editor.SyncEntityCamera(st, e); }
+        self.commits += 1;
+        editor.EditorLog(st, "inspector commit " + self.field);
+        return true;
+    }
+
+    fn InspectorCancel() -> bool {
+        if (!self.active) {
+            self.error = "no active edit";
+            return false;
+        }
+        self.active = false;
+        self.focused = "";
+        self.buffer = "";
+        self.cursor = 0;
+        self.drag = 0.0;
+        self.error = "";
+        self.cancels += 1;
+        return true;
+    }
 }
 
 pub class NumParse {
@@ -261,27 +529,27 @@ fn GetFloat(e: scene.Entity, field: string) -> float64 {
 
 fn SetFloat(e: scene.Entity, field: string, v: float64) {
     let t = e.transform;
-    if (field == "position.x") { t.position = bmath.V3(v, t.position.y, t.position.z); }
-    else if (field == "position.y") { t.position = bmath.V3(t.position.x, v, t.position.z); }
-    else if (field == "position.z") { t.position = bmath.V3(t.position.x, t.position.y, v); }
-    else if (field == "rotation.x") { t.rotation = bmath.V3(v, t.rotation.y, t.rotation.z); }
-    else if (field == "rotation.y") { t.rotation = bmath.V3(t.rotation.x, v, t.rotation.z); }
-    else if (field == "rotation.z") { t.rotation = bmath.V3(t.rotation.x, t.rotation.y, v); }
-    else if (field == "scale.x") { t.scale = bmath.V3(v, t.scale.y, t.scale.z); }
-    else if (field == "scale.y") { t.scale = bmath.V3(t.scale.x, v, t.scale.z); }
-    else if (field == "scale.z") { t.scale = bmath.V3(t.scale.x, t.scale.y, v); }
+    if (field == "position.x") { e.SetPosition(v, t.position.y, t.position.z); }
+    else if (field == "position.y") { e.SetPosition(t.position.x, v, t.position.z); }
+    else if (field == "position.z") { e.SetPosition(t.position.x, t.position.y, v); }
+    else if (field == "rotation.x") { e.SetRotation(v, t.rotation.y, t.rotation.z); }
+    else if (field == "rotation.y") { e.SetRotation(t.rotation.x, v, t.rotation.z); }
+    else if (field == "rotation.z") { e.SetRotation(t.rotation.x, t.rotation.y, v); }
+    else if (field == "scale.x") { e.SetScale(v, t.scale.y, t.scale.z); }
+    else if (field == "scale.y") { e.SetScale(t.scale.x, v, t.scale.z); }
+    else if (field == "scale.z") { e.SetScale(t.scale.x, t.scale.y, v); }
 }
 
 fn GetVec(e: scene.Entity, field: string) -> bmath.Vec3 {
-    if (field == "position") { return e.transform.position; }
-    if (field == "rotation") { return e.transform.rotation; }
-    return e.transform.scale;
+    if (field == "position") { return bmath.V3(e.transform.position.x, e.transform.position.y, e.transform.position.z); }
+    if (field == "rotation") { return bmath.V3(e.transform.rotation.x, e.transform.rotation.y, e.transform.rotation.z); }
+    return bmath.V3(e.transform.scale.x, e.transform.scale.y, e.transform.scale.z);
 }
 
 fn SetVec(e: scene.Entity, field: string, v: bmath.Vec3) {
-    if (field == "position") { e.transform.position = v; }
-    else if (field == "rotation") { e.transform.rotation = v; }
-    else if (field == "scale") { e.transform.scale = v; }
+    if (field == "position") { e.SetPosition(v.x, v.y, v.z); }
+    else if (field == "rotation") { e.SetRotation(v.x, v.y, v.z); }
+    else if (field == "scale") { e.SetScale(v.x, v.y, v.z); }
 }
 
 fn GetInt(e: scene.Entity, field: string) -> int64 {
@@ -299,7 +567,7 @@ fn SetInt(e: scene.Entity, field: string, v: int64) {
     if (field == "albedo.r") { r = v; }
     else if (field == "albedo.g") { g = v; }
     else if (field == "albedo.b") { b = v; }
-    e.material.albedo = io.IoPack(r, g, b);
+    e.SetAlbedo(io.IoPack(r, g, b));
 }
 
 // ---------------------------------------------------------------------------
@@ -359,77 +627,17 @@ pub fn InspectorTrimmedValueText(st: editor.EditorState, field: string) -> strin
     return value;
 }
 
-pub fn InspectorFocus(st: editor.EditorState, ie: InspectorEdit, field: string) -> bool {
-    let kind = InspectorFieldKind(field);
-    if (kind == "") {
-        ie.error = "unknown field: " + field;
-        return false;
-    }
-    if (editor.SelectedIndex(st) < 0) {
-        ie.error = "no selection";
-        return false;
-    }
-    ie.field = field;
-    ie.kind = kind;
-    ie.focused = field;
-    ie.buffer = InspectorValueText(st, field);
-    ie.cursor = ie.buffer.Len();
-    ie.drag = 0.0;
-    ie.error = "";
-    ie.active = true;
-    return true;
-}
+pub fn InspectorFocus(st: editor.EditorState, ie: InspectorEdit, field: string) -> bool { return ie.InspectorFocus(st, field); }
 
-pub fn InspectorClearBuffer(ie: InspectorEdit) {
-    ie.buffer = "";
-    ie.cursor = 0;
-    ie.error = "";
-}
+pub fn InspectorClearBuffer(ie: InspectorEdit) { ie.InspectorClearBuffer(); }
 
 // ---------------------------------------------------------------------------
 // text editing
 // ---------------------------------------------------------------------------
 
-pub fn InspectorTypeChar(ie: InspectorEdit, ch: string) -> bool {
-    if (!ie.active) {
-        ie.error = "not editing";
-        return false;
-    }
-    if (ch.Len() != 1) {
-        ie.error = "type_char expects one character";
-        return false;
-    }
-    let n = ie.buffer.Len();
-    var p = ie.cursor;
-    if (p < 0) { p = 0; }
-    if (p > n) { p = n; }
-    let head = ie.buffer.Substr(0 as int32, p as int32);
-    let rest = n - p;
-    let tail = ie.buffer.Substr(p as int32, rest as int32);
-    ie.buffer = head + ch + tail;
-    ie.cursor = p + 1;
-    ie.error = "";
-    return true;
-}
+pub fn InspectorTypeChar(ie: InspectorEdit, ch: string) -> bool { return ie.InspectorTypeChar(ch); }
 
-pub fn InspectorBackspace(ie: InspectorEdit) -> bool {
-    if (!ie.active) {
-        ie.error = "not editing";
-        return false;
-    }
-    let n = ie.buffer.Len();
-    if (ie.cursor <= 0 || n == 0) { return false; }
-    var p = ie.cursor;
-    if (p > n) { p = n; }
-    let hp = p - 1;
-    let head = ie.buffer.Substr(0 as int32, hp as int32);
-    let rest = n - p;
-    let tail = ie.buffer.Substr(p as int32, rest as int32);
-    ie.buffer = head + tail;
-    ie.cursor = hp;
-    ie.error = "";
-    return true;
-}
+pub fn InspectorBackspace(ie: InspectorEdit) -> bool { return ie.InspectorBackspace(); }
 
 // ---------------------------------------------------------------------------
 // stepping (arrow keys + drag)
@@ -460,66 +668,7 @@ fn BufferInt(ie: InspectorEdit, fallback: int64) -> int64 {
     return fallback;
 }
 
-fn InspectorStep(st: editor.EditorState, ie: InspectorEdit, dir: int64) -> bool {
-    if (!ie.active) {
-        ie.error = "not editing";
-        return false;
-    }
-    let idx = editor.SelectedIndex(st);
-    if (idx < 0) {
-        ie.error = "no selection";
-        return false;
-    }
-    let e = st.doc.sc.entities.Get(idx as int32);
-    if (ie.kind == "bool") {
-        if (ie.buffer == "true" || ie.buffer == "1") {
-            ie.buffer = "false";
-        } else {
-            ie.buffer = "true";
-        }
-        return true;
-    }
-    if (ie.kind == "float") {
-        let cur = BufferFloat(ie, GetFloat(e, ie.field));
-        ie.buffer = io.FmtF(StepFloat(st, cur, dir));
-        return true;
-    }
-    if (ie.kind == "int") {
-        let cur = BufferInt(ie, GetInt(e, ie.field));
-        ie.buffer = IntStr(Clamp255(cur + dir));
-        return true;
-    }
-    if (ie.kind == "vec3") {
-        let cur = GetVec(e, ie.field);
-        var x = cur.x;
-        var y = cur.y;
-        var z = cur.z;
-        let p = ParseVec(ie.buffer);
-        if (p.ok) {
-            x = p.x;
-            y = p.y;
-            z = p.z;
-        }
-        ie.buffer = io.FmtF(StepFloat(st, x, dir)) + ","
-            + io.FmtF(StepFloat(st, y, dir)) + ","
-            + io.FmtF(StepFloat(st, z, dir));
-        return true;
-    }
-    // color
-    let c = io.IoUnpack(e.material.albedo);
-    var r = c[0];
-    var g = c[1];
-    var b = c[2];
-    let p = ParseRgb(ie.buffer);
-    if (p.ok) {
-        r = p.r;
-        g = p.g;
-        b = p.b;
-    }
-    let d = dir * 8;
-    ie.buffer = IntStr(Clamp255(r + d)) + "," + IntStr(Clamp255(g + d)) + "," + IntStr(Clamp255(b + d));
-    return true;
-}
+fn InspectorStep(st: editor.EditorState, ie: InspectorEdit, dir: int64) -> bool { return ie.InspectorStep(st, dir); }
 
 pub fn InspectorInc(st: editor.EditorState, ie: InspectorEdit) -> bool {
     return InspectorStep(st, ie, 1);
@@ -529,149 +678,18 @@ pub fn InspectorDec(st: editor.EditorState, ie: InspectorEdit) -> bool {
     return InspectorStep(st, ie, -1);
 }
 
-pub fn InspectorBeginDrag(ie: InspectorEdit) -> bool {
-    if (!ie.active) {
-        ie.error = "not editing";
-        return false;
-    }
-    ie.drag = 0.0;
-    return true;
-}
+pub fn InspectorBeginDrag(ie: InspectorEdit) -> bool { return ie.InspectorBeginDrag(); }
 
 // Accumulate dx; every 8 px applies one step in the drag direction.
-pub fn InspectorDrag(st: editor.EditorState, ie: InspectorEdit, dx: float64) -> bool {
-    if (!ie.active) {
-        ie.error = "not editing";
-        return false;
-    }
-    ie.drag = ie.drag + dx;
-    var steps: int64 = 0;
-    while (ie.drag >= DRAG_PX) {
-        ie.drag = ie.drag - DRAG_PX;
-        steps += 1;
-    }
-    while (ie.drag <= -DRAG_PX) {
-        ie.drag = ie.drag + DRAG_PX;
-        steps -= 1;
-    }
-    if (steps == 0) { return false; }
-    var applied = false;
-    var k: int64 = 0;
-    if (steps > 0) {
-        while (k < steps) {
-            InspectorStep(st, ie, 1);
-            k += 1;
-        }
-        applied = true;
-    } else {
-        while (k > steps) {
-            InspectorStep(st, ie, -1);
-            k -= 1;
-        }
-        applied = true;
-    }
-    return applied;
-}
+pub fn InspectorDrag(st: editor.EditorState, ie: InspectorEdit, dx: float64) -> bool { return ie.InspectorDrag(st, dx); }
 
 // ---------------------------------------------------------------------------
 // commit / cancel
 // ---------------------------------------------------------------------------
 
-pub fn InspectorCommit(st: editor.EditorState, ie: InspectorEdit) -> bool {
-    if (!ie.active) {
-        ie.error = "no active edit";
-        return false;
-    }
-    let idx = editor.SelectedIndex(st);
-    if (idx < 0) {
-        ie.error = "no selection";
-        return false;
-    }
-    let e = st.doc.sc.entities.Get(idx as int32);
+pub fn InspectorCommit(st: editor.EditorState, ie: InspectorEdit) -> bool { return ie.InspectorCommit(st); }
 
-    if (ie.kind == "float") {
-        let p = ParseNum(ie.buffer);
-        if (!p.ok) {
-            ie.error = "invalid float: " + ie.buffer;
-            return false;
-        }
-        history.HistoryPush(st.history, history.EntityEntry(e, st.selected));
-        SetFloat(e, ie.field, p.value);
-    } else if (ie.kind == "int") {
-        let p = ParseInt(ie.buffer);
-        if (!p.ok) {
-            ie.error = "invalid int: " + ie.buffer;
-            return false;
-        }
-        if (p.value < 0 || p.value > 255) {
-            ie.error = "int out of range 0..255: " + ie.buffer;
-            return false;
-        }
-        history.HistoryPush(st.history, history.EntityEntry(e, st.selected));
-        SetInt(e, ie.field, p.value);
-    } else if (ie.kind == "bool") {
-        var bv = false;
-        var bok = false;
-        if (ie.buffer == "true" || ie.buffer == "1") {
-            bv = true;
-            bok = true;
-        }
-        if (ie.buffer == "false" || ie.buffer == "0") {
-            bv = false;
-            bok = true;
-        }
-        if (!bok) {
-            ie.error = "invalid bool: " + ie.buffer;
-            return false;
-        }
-        history.HistoryPush(st.history, history.EntityEntry(e, st.selected));
-        e.visible = bv;
-    } else if (ie.kind == "color") {
-        let p = ParseRgb(ie.buffer);
-        if (!p.ok) {
-            ie.error = "invalid color: " + ie.buffer;
-            return false;
-        }
-        history.HistoryPush(st.history, history.EntityEntry(e, st.selected));
-        e.material.albedo = io.IoPack(p.r, p.g, p.b);
-    } else if (ie.kind == "vec3") {
-        let p = ParseVec(ie.buffer);
-        if (!p.ok) {
-            ie.error = "invalid vec3: " + ie.buffer;
-            return false;
-        }
-        history.HistoryPush(st.history, history.EntityEntry(e, st.selected));
-        SetVec(e, ie.field, bmath.V3(p.x, p.y, p.z));
-    } else {
-        ie.error = "unknown kind: " + ie.kind;
-        return false;
-    }
-
-    ie.active = false;
-    ie.focused = "";
-    ie.drag = 0.0;
-    ie.error = "";
-    st.dirty = true;
-    if (ie.field.StartsWith("position")) { editor.SyncEntityCamera(st, e); }
-    ie.commits += 1;
-    editor.EditorLog(st, "inspector commit " + ie.field);
-    return true;
-}
-
-pub fn InspectorCancel(ie: InspectorEdit) -> bool {
-    if (!ie.active) {
-        ie.error = "no active edit";
-        return false;
-    }
-    ie.active = false;
-    ie.focused = "";
-    ie.buffer = "";
-    ie.cursor = 0;
-    ie.drag = 0.0;
-    ie.error = "";
-    ie.cancels += 1;
-    return true;
-}
+pub fn InspectorCancel(ie: InspectorEdit) -> bool { return ie.InspectorCancel(); }
 
 // ---------------------------------------------------------------------------
 // text Lines (strings only; the caller draws them)

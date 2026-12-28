@@ -32,6 +32,207 @@ class Gesture {
     window_id: int64;
     splitClick: int64;
     clickTime: int64;
+
+    fn CancelSplit(a: model.Studio) {
+        self.splitClick = 0;
+        if (self.kind == "split") {
+            ui.SplitFinish(a.active, false);
+            self.kind = "";
+        }
+    }
+
+    fn DoubleSplit(id: int64, x: int64, y: int64) -> bool {
+        let now = Ptr.CallI64(Ptr.Resolve("kernel32.dll", "GetTickCount64"));
+        let metrics = Ptr.Resolve("user32.dll", "GetSystemMetrics");
+        let twice = self.splitClick == id && now - self.clickTime <= Ptr.CallI32(Ptr.Resolve("user32.dll", "GetDoubleClickTime"))
+            && Math.Iabs(self.x - x) * 2 <= Ptr.CallI32(metrics, 36)
+            && Math.Iabs(self.y - y) * 2 <= Ptr.CallI32(metrics, 37);
+        self.clickTime = now;
+        self.splitClick = id;
+        if (twice) { self.splitClick = 0; }
+        return twice;
+    }
+
+    fn Keyboard(a: model.Studio, e: win.Win32Event) -> bool {
+        let down = e.kind == "key_down";
+        if (e.key == "Control") { self.ctrl = down; return false; }
+        if (e.key == "Shift") { self.shift = down; return false; }
+        if (e.key == "Alt") { self.alt = down; return false; }
+        if (!down) { return false; }
+        self.splitClick = 0;
+        if (self.kind == "split") {
+            if (e.key != "Escape") { return false; }
+            CancelSplit(a, self);
+            return true;
+        }
+        if (self.drag.active) {
+            if (e.key != "Escape") { return false; }
+            handles.Finish(self.drag, a.state, false);
+            self.kind = "";
+            return true;
+        }
+        // Text comes from WM_CHAR / IME result, never from the physical key.
+        if (self.ctrl && !self.shift && !self.alt && e.key == "F" && !a.search.composing) {
+            if (model.Activate(a, "search", 0)) { field.Key(a.search, "ctrl+a"); }
+            return true;
+        }
+        if (a.searching && e.key.Len() == 1 && !self.ctrl) { return false; }
+        var chord = "";
+        if (self.ctrl) { chord = "ctrl+"; }
+        if (self.shift) { chord = chord + "shift+"; }
+        if (self.alt) { chord = chord + "alt+"; }
+        model.Key(a, chord + e.key);
+        return true;
+    }
+
+    fn Pointer(a: model.Studio, v: scene.View, e: win.Win32Event, s:g.Surface, interactive: bool) -> bool {
+        if (self.kind == "split") {
+            let release = e.kind == "mouse_up" && e.key == "MouseLeft";
+            if (!release && e.kind != "mouse_move") { return false; }
+            if (e.x != self.x || e.y != self.y) { self.splitClick = 0; }
+            let moved = ui.SplitMove(a.active, e.x, e.y);
+            if (release || !moved) {
+                ui.SplitFinish(a.active, moved);
+                self.kind = "";
+            }
+            return true;
+        }
+        if (self.drag.active && (e.kind == "mouse_down" || e.kind == "wheel")) { return false; }
+        if (e.kind == "wheel") {
+            let pane = flex.Hit(a.active.tree, e.x, e.y);
+            if (a.active.preset == "studio" && pane == 14) {
+                a.ZoomBy(e.delta);
+            } else if (pane == 12 || pane == 14) { model.Activate(a, "scroll", -e.delta / 120); }
+            return true;
+        }
+        if (e.kind == "mouse_down") {
+            let hit = ui.TargetAt(a.events, e.x, e.y);
+            if (hit.action == "split" && e.key == "MouseLeft" && self.kind == "") {
+                if (interactive && DoubleSplit(self, hit.value, e.x, e.y)) {
+                    return ui.ResetSplit(a.active, hit.value);
+                }
+                if (ui.SplitBegin(a.active, hit.value, e.x, e.y)) {
+                    self.x = e.x; self.y = e.y; self.kind = "split";
+                    return true;
+                }
+                self.splitClick = 0;
+                return false;
+            }
+            self.splitClick = 0;
+            self.x = e.x; self.y = e.y;
+            self.kind = "";
+            if (hit.action == "search" && e.key == "MouseLeft") {
+                if (model.Activate(a, "search", 0)) {
+                    let at = text_view.Hit(s, a.search, a.searchX, a.searchWidth, e.x);
+                    var anchor = at;
+                    if (self.shift) { anchor = a.search.anchor; }
+                    field.Select(a.search, anchor, at);
+                    self.kind = "text";
+                }
+                return true;
+            }
+            if (hit.action == "panel" && e.key == "MouseLeft") {
+                if (!model.Commit(a)) { return true; }
+                let index = dock.Index(a.dock, a.tab);
+                if (index < 0) { return true; }
+                let win = a.dock.windows.Get(index as int32);
+                if (win.command.id != hit.value) { return true; }
+                model.EndSearch(a);
+                self.x = hit.x;
+                self.y = hit.y;
+                let p = win.content;
+                model.WindowInput(a, win, panel.Pointer(p, e.x - self.x, e.y - self.y));
+                if (panel.Control(p, p.focused).kind == "slider") {
+                    self.kind = "slider"; self.value = p.focused; self.window_id = win.command.id;
+                }
+            } else if (hit.action == "scene") {
+                if (!model.Commit(a)) { return true; }
+                model.EndSearch(a);
+                let id = scene.Pick(v, e.x, e.y);
+                if (e.key == "MouseRight") { self.kind = "orbit"; }
+                else if (e.key == "MouseLeft") {
+                    if (scene.StartDrag(v, a.state, self.drag, e.x, e.y, true)) { self.kind = "object"; }
+                    else if (id >= 0 && model.Activate(a, "select", id)) {
+                        if (scene.StartDrag(v, a.state, self.drag, e.x, e.y, false)) { self.kind = "object"; }
+                    } else { self.kind = "orbit"; }
+                }
+            } else if (e.key == "MouseLeft") {
+                a.MenuOrigin(hit.x, hit.y + hit.h);
+                model.Activate(a, hit.action, hit.value);
+            }
+            return true;
+        }
+        if (self.kind == "") { return false; }
+        let dx = e.x - self.x;
+        if (e.kind == "mouse_move" || e.kind == "mouse_up") {
+            if (self.kind == "text" && a.searching) {
+                let at = text_view.Hit(s, a.search, a.searchX, a.searchWidth, e.x);
+                field.Select(a.search, a.search.anchor, at);
+            }
+            if (self.kind == "slider") {
+                let index = dock.Index(a.dock, a.tab);
+                if (index < 0) { self.kind = ""; return true; }
+                let win = a.dock.windows.Get(index as int32);
+                if (win.command.id != self.window_id) { self.kind = ""; return true; }
+                let c = panel.Control(win.content, self.value);
+                let area = c.area;
+                let x = ui.Clamp(e.x - self.x, area.x, area.x + area.w - 1);
+                model.WindowInput(a, win, panel.Pointer(win.content, x, area.y + area.h / 2));
+            }
+            if (self.kind == "orbit") { a.Orbit(dx); self.x = e.x; }
+            if (self.kind == "object") {
+                handles.Preview(self.drag, a.state, e.x, e.y);
+                if (e.kind == "mouse_up") {
+                    handles.Finish(self.drag, a.state, true);
+                    model.Refresh(a);
+                }
+            }
+            if (e.kind == "mouse_up") { self.kind = ""; }
+            return true;
+        }
+        return false;
+    }
+
+    fn Route(w:win.Win32Window, a:model.Studio, v:scene.View, s:g.Surface,
+             events:List<win.Win32Event>, interactive:bool) -> bool {
+        var dirty=false;
+        // DefWindowProc can receive WM_SIZE and WM_CAPTURECHANGED synchronously.
+        // Check before dispatch so a late button-up cannot commit a stale drag.
+        let resized=w.width!=s.w || w.height!=s.h;
+        if (self.kind=="split" && (resized || (interactive && !HasCapture(w)))) {
+            CancelSplit(a,self);
+            if (interactive) { ReleaseCapture(w); }
+            dirty=true;
+        }
+        var i:int32=0;
+        while (i<events.Len()) {
+            let e=events.Get(i);
+            let held=self.kind!="";
+            if (e.kind=="key_down" || e.kind=="key_up") {
+                if (Keyboard(a,self,e)) { dirty=true; }
+            } else if (e.kind=="text" || e.kind=="preedit" || e.kind=="cancel_preedit") {
+                if (self.kind!="split" && model.TextEvent(a,e.kind,e.key)) { dirty=true; }
+            } else if (e.kind=="blur") {
+                CancelSplit(a,self);
+                handles.Finish(self.drag,a.state,false);
+                model.EndSearch(a);
+                self.kind="";self.ctrl=false;self.shift=false;self.alt=false;
+                dirty=true;
+            } else if (e.kind=="resize") {
+                CancelSplit(a,self);
+                dirty=true;
+            } else if (e.kind!="paint" && !(resized && e.kind=="mouse_down")) {
+                if (Pointer(a,v,self,e,s,interactive)) { dirty=true; }
+                if (interactive && !held && e.kind=="mouse_down" && self.kind!="") {
+                    Ptr.CallPtr(Ptr.Resolve("user32.dll","SetCapture"),w.hwnd);
+                    if (self.kind=="split" && !HasCapture(w)) { CancelSplit(a,self); }
+                }
+            }
+            if (interactive && held && self.kind=="") { ReleaseCapture(w); }
+            i+=1;
+        }
+        return dirty;
+    }
 }
 
 fn GestureNew() -> Gesture {
@@ -39,168 +240,15 @@ fn GestureNew() -> Gesture {
         window_id: 0, drag: handles.DragNew(), splitClick: 0, clickTime: 0 };
 }
 
-fn CancelSplit(a: model.Studio, d: Gesture) {
-    d.splitClick = 0;
-    if (d.kind == "split") {
-        ui.SplitFinish(a.active, false);
-        d.kind = "";
-    }
-}
+fn CancelSplit(a: model.Studio, d: Gesture) { d.CancelSplit(a); }
 
 // The shared window class sends ordinary button presses for both clicks.
 // Never infer a double click from the execution speed of an input plan.
-fn DoubleSplit(d: Gesture, id: int64, x: int64, y: int64) -> bool {
-    let now = Ptr.CallI64(Ptr.Resolve("kernel32.dll", "GetTickCount64"));
-    let metrics = Ptr.Resolve("user32.dll", "GetSystemMetrics");
-    let twice = d.splitClick == id && now - d.clickTime <= Ptr.CallI32(Ptr.Resolve("user32.dll", "GetDoubleClickTime"))
-        && Math.Iabs(d.x - x) * 2 <= Ptr.CallI32(metrics, 36)
-        && Math.Iabs(d.y - y) * 2 <= Ptr.CallI32(metrics, 37);
-    d.clickTime = now;
-    d.splitClick = id;
-    if (twice) { d.splitClick = 0; }
-    return twice;
-}
+fn DoubleSplit(d: Gesture, id: int64, x: int64, y: int64) -> bool { return d.DoubleSplit(id, x, y); }
 
-fn Keyboard(a: model.Studio, d: Gesture, e: win.Win32Event) -> bool {
-    let down = e.kind == "key_down";
-    if (e.key == "Control") { d.ctrl = down; return false; }
-    if (e.key == "Shift") { d.shift = down; return false; }
-    if (e.key == "Alt") { d.alt = down; return false; }
-    if (!down) { return false; }
-    d.splitClick = 0;
-    if (d.kind == "split") {
-        if (e.key != "Escape") { return false; }
-        CancelSplit(a, d);
-        return true;
-    }
-    if (d.drag.active) {
-        if (e.key != "Escape") { return false; }
-        handles.Finish(d.drag, a.state, false);
-        d.kind = "";
-        return true;
-    }
-    // Text comes from WM_CHAR / IME result, never from the physical key.
-    if (d.ctrl && !d.shift && !d.alt && e.key == "F" && !a.search.composing) {
-        if (model.Activate(a, "search", 0)) { field.Key(a.search, "ctrl+a"); }
-        return true;
-    }
-    if (a.searching && e.key.Len() == 1 && !d.ctrl) { return false; }
-    var chord = "";
-    if (d.ctrl) { chord = "ctrl+"; }
-    if (d.shift) { chord = chord + "shift+"; }
-    if (d.alt) { chord = chord + "alt+"; }
-    model.Key(a, chord + e.key);
-    return true;
-}
+fn Keyboard(a: model.Studio, d: Gesture, e: win.Win32Event) -> bool { return d.Keyboard(a, e); }
 
-fn Pointer(a: model.Studio, v: scene.View, d: Gesture, e: win.Win32Event, s:g.Surface, interactive: bool) -> bool {
-    if (d.kind == "split") {
-        let release = e.kind == "mouse_up" && e.key == "MouseLeft";
-        if (!release && e.kind != "mouse_move") { return false; }
-        if (e.x != d.x || e.y != d.y) { d.splitClick = 0; }
-        let moved = ui.SplitMove(a.active, e.x, e.y);
-        if (release || !moved) {
-            ui.SplitFinish(a.active, moved);
-            d.kind = "";
-        }
-        return true;
-    }
-    if (d.drag.active && (e.kind == "mouse_down" || e.kind == "wheel")) { return false; }
-    if (e.kind == "wheel") {
-        let pane = flex.Hit(a.active.tree, e.x, e.y);
-        if (a.active.preset == "studio" && pane == 14) {
-            a.zoom = ui.Clamp(a.zoom + e.delta / 12, 25, 400);
-        } else if (pane == 12 || pane == 14) { model.Activate(a, "scroll", -e.delta / 120); }
-        return true;
-    }
-    if (e.kind == "mouse_down") {
-        let hit = ui.TargetAt(a.events, e.x, e.y);
-        if (hit.action == "split" && e.key == "MouseLeft" && d.kind == "") {
-            if (interactive && DoubleSplit(d, hit.value, e.x, e.y)) {
-                return ui.ResetSplit(a.active, hit.value);
-            }
-            if (ui.SplitBegin(a.active, hit.value, e.x, e.y)) {
-                d.x = e.x; d.y = e.y; d.kind = "split";
-                return true;
-            }
-            d.splitClick = 0;
-            return false;
-        }
-        d.splitClick = 0;
-        d.x = e.x; d.y = e.y;
-        d.kind = "";
-        if (hit.action == "search" && e.key == "MouseLeft") {
-            if (model.Activate(a, "search", 0)) {
-                let at = text_view.Hit(s, a.search, a.searchX, a.searchWidth, e.x);
-                var anchor = at;
-                if (d.shift) { anchor = a.search.anchor; }
-                field.Select(a.search, anchor, at);
-                d.kind = "text";
-            }
-            return true;
-        }
-        if (hit.action == "panel" && e.key == "MouseLeft") {
-            if (!model.Commit(a)) { return true; }
-            let index = dock.Index(a.dock, a.tab);
-            if (index < 0) { return true; }
-            let win = a.dock.windows.Get(index as int32);
-            if (win.command.id != hit.value) { return true; }
-            model.EndSearch(a);
-            d.x = hit.x;
-            d.y = hit.y;
-            let p = win.content;
-            model.WindowInput(a, win, panel.Pointer(p, e.x - d.x, e.y - d.y));
-            if (panel.Control(p, p.focused).kind == "slider") {
-                d.kind = "slider"; d.value = p.focused; d.window_id = win.command.id;
-            }
-        } else if (hit.action == "scene") {
-            if (!model.Commit(a)) { return true; }
-            model.EndSearch(a);
-            let id = scene.Pick(v, e.x, e.y);
-            if (e.key == "MouseRight") { d.kind = "orbit"; }
-            else if (e.key == "MouseLeft") {
-                if (scene.StartDrag(v, a.state, d.drag, e.x, e.y, true)) { d.kind = "object"; }
-                else if (id >= 0 && model.Activate(a, "select", id)) {
-                    if (scene.StartDrag(v, a.state, d.drag, e.x, e.y, false)) { d.kind = "object"; }
-                } else { d.kind = "orbit"; }
-            }
-        } else if (e.key == "MouseLeft") {
-            a.menu_x = hit.x;
-            a.menu_y = hit.y + hit.h;
-            model.Activate(a, hit.action, hit.value);
-        }
-        return true;
-    }
-    if (d.kind == "") { return false; }
-    let dx = e.x - d.x;
-    if (e.kind == "mouse_move" || e.kind == "mouse_up") {
-        if (d.kind == "text" && a.searching) {
-            let at = text_view.Hit(s, a.search, a.searchX, a.searchWidth, e.x);
-            field.Select(a.search, a.search.anchor, at);
-        }
-        if (d.kind == "slider") {
-            let index = dock.Index(a.dock, a.tab);
-            if (index < 0) { d.kind = ""; return true; }
-            let win = a.dock.windows.Get(index as int32);
-            if (win.command.id != d.window_id) { d.kind = ""; return true; }
-            let c = panel.Control(win.content, d.value);
-            let area = c.area;
-            let x = ui.Clamp(e.x - d.x, area.x, area.x + area.w - 1);
-            model.WindowInput(a, win, panel.Pointer(win.content, x, area.y + area.h / 2));
-        }
-        if (d.kind == "orbit") { a.yaw = a.yaw + (dx as float64) * 0.008; d.x = e.x; }
-        if (d.kind == "object") {
-            handles.Preview(d.drag, a.state, e.x, e.y);
-            if (e.kind == "mouse_up") {
-                handles.Finish(d.drag, a.state, true);
-                model.Refresh(a);
-            }
-        }
-        if (e.kind == "mouse_up") { d.kind = ""; }
-        return true;
-    }
-    return false;
-}
+fn Pointer(a: model.Studio, v: scene.View, d: Gesture, e: win.Win32Event, s:g.Surface, interactive: bool) -> bool { return d.Pointer(a, v, e, s, interactive); }
 
 fn HasCapture(w: win.Win32Window) -> bool {
     return Ptr.CallPtr(Ptr.Resolve("user32.dll", "GetCapture")) == w.hwnd;
@@ -213,45 +261,7 @@ fn ReleaseCapture(w: win.Win32Window) {
 // Both interactive and isolated runs use this dispatcher. A hidden test
 // window never claims desktop capture or changes the foreground window.
 fn Route(w:win.Win32Window, a:model.Studio, v:scene.View, d:Gesture, s:g.Surface,
-         events:List<win.Win32Event>, interactive:bool) -> bool {
-    var dirty=false;
-    // DefWindowProc can receive WM_SIZE and WM_CAPTURECHANGED synchronously.
-    // Check before dispatch so a late button-up cannot commit a stale drag.
-    let resized=w.width!=s.w || w.height!=s.h;
-    if (d.kind=="split" && (resized || (interactive && !HasCapture(w)))) {
-        CancelSplit(a,d);
-        if (interactive) { ReleaseCapture(w); }
-        dirty=true;
-    }
-    var i:int32=0;
-    while (i<events.Len()) {
-        let e=events.Get(i);
-        let held=d.kind!="";
-        if (e.kind=="key_down" || e.kind=="key_up") {
-            if (Keyboard(a,d,e)) { dirty=true; }
-        } else if (e.kind=="text" || e.kind=="preedit" || e.kind=="cancel_preedit") {
-            if (d.kind!="split" && model.TextEvent(a,e.kind,e.key)) { dirty=true; }
-        } else if (e.kind=="blur") {
-            CancelSplit(a,d);
-            handles.Finish(d.drag,a.state,false);
-            model.EndSearch(a);
-            d.kind="";d.ctrl=false;d.shift=false;d.alt=false;
-            dirty=true;
-        } else if (e.kind=="resize") {
-            CancelSplit(a,d);
-            dirty=true;
-        } else if (e.kind!="paint" && !(resized && e.kind=="mouse_down")) {
-            if (Pointer(a,v,d,e,s,interactive)) { dirty=true; }
-            if (interactive && !held && e.kind=="mouse_down" && d.kind!="") {
-                Ptr.CallPtr(Ptr.Resolve("user32.dll","SetCapture"),w.hwnd);
-                if (d.kind=="split" && !HasCapture(w)) { CancelSplit(a,d); }
-            }
-        }
-        if (interactive && held && d.kind=="") { ReleaseCapture(w); }
-        i+=1;
-    }
-    return dirty;
-}
+         events:List<win.Win32Event>, interactive:bool) -> bool { return d.Route(w, a, v, s, events, interactive); }
 
 fn ExportFrame(s: g.Surface, a: model.Studio, v: scene.View, name: string) {
     paint.Draw(s, a, v);
