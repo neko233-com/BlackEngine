@@ -496,7 +496,9 @@ entry = "src/Gui.wang"
     try {
         if (!$replayLease) {
             'Checking full editor sources against the headless GUI contract only'
-            Invoke-BeProcess $Wang @('check','src/main.wang') 120
+            # Path dependencies are outside the application's ownership check.
+            Invoke-BeProcess $Wang @('check',"$base/gui/src/Gui.wang",'--ownership') 120
+            Invoke-BeProcess $Wang @('check','src/main.wang','--ownership') 120
         }
         if($Storage -or $LayoutFiles){
             . "$PSScriptRoot/layout-file-cases.ps1"
@@ -599,9 +601,11 @@ entry = "src/Gui.wang"
         [void][IO.Directory]::CreateDirectory("$project/theme-$case/Editor")
     }
     @'
-/* The project can override variables referenced by the built-in rules. */
+/* Project variables override the editor's own tab colors and corners. */
 :root { --round:12px; --panel:#1e3558; }
-#Scene.tab, #Game.tab { color:var(--scene-ink, #e4f2ff); }
+#Scene.tab, #Game.tab {
+    background:var(--panel); border-radius:var(--round); color:var(--scene-ink, #e4f2ff);
+}
 '@ | Set-Content -LiteralPath "$project/theme-good/Editor/theme.css"
     "BEPANEL1`npanel`tunsafe`tTitle`tTitle`nbutton`trun`tRun`tRun`tRun" | Set-Content -LiteralPath "$project/theme-bad/Editor/panels.beui"
     ':root { --panel:#000; } .tab { bogus:0; }' | Set-Content -LiteralPath "$project/theme-bad/Editor/theme.css"
