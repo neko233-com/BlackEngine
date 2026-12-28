@@ -45,68 +45,151 @@ fn StateLabel(state:string)->string{
     if(state=="done"){return "已完成";}
     return Esc(state);
 }
-fn Table(rows:List<string>,heading:string,columns:string){
-    let names=columns.Split("|");
-    rows.Push("<h2>"+Esc(heading)+"</h2><div class='scroll' style='min-height:0;max-height:none'><table><thead><tr>");
-    var i:int32=0;
-    while(i<names.Len()){rows.Push("<th scope='col'>"+Esc(names.Get(i))+"</th>");i+=1;}
-    rows.Push("</tr></thead><tbody>");
-}
-fn FinishTable(rows:List<string>){rows.Push("</tbody></table></div>");}
-fn Note(rows:List<string>,text:string){
-    rows.Push("<p class='small' style='margin:10px 0 18px'>"+Esc(text)+"</p>");
-}
-fn RoleTable(rows:List<string>,b:board.ProductionBoard){
-    Table(rows,"岗位概览","岗位|任务数|待办|进行中|待审核|已完成|受阻|排期重叠");
-    let roles=board.Roles();var r:int32=0;
-    while(r<roles.Len()){
-        let role=roles.Get(r);
-        var todo:int32=0;var doing:int32=0;var review:int32=0;var done:int32=0;
-        var blocked:int32=0;var collisions:int32=0;
+class ReportWriter {
+    rows: List<string>;
+
+    fn Table(heading: string, columns: string) {
+        let names=columns.Split("|");
+        self.rows.Push("<h2>"+Esc(heading)+"</h2><div class='scroll' style='min-height:0;max-height:none'><table><thead><tr>");
+        var i:int32=0;
+        while(i<names.Len()){self.rows.Push("<th scope='col'>"+Esc(names.Get(i))+"</th>");i+=1;}
+        self.rows.Push("</tr></thead><tbody>");
+    }
+
+    fn FinishTable() {self.rows.Push("</tbody></table></div>");}
+
+    fn Note(text: string) {
+        self.rows.Push("<p class='small' style='margin:10px 0 18px'>"+Esc(text)+"</p>");
+    }
+
+    fn RoleTable(b: board.ProductionBoard) {
+        Table(self.rows,"岗位概览","岗位|任务数|待办|进行中|待审核|已完成|受阻|排期重叠");
+        let roles=board.Roles();var r:int32=0;
+        while(r<roles.Len()){
+            let role=roles.Get(r);
+            var todo:int32=0;var doing:int32=0;var review:int32=0;var done:int32=0;
+            var blocked:int32=0;var collisions:int32=0;
+            var i:int32=0;
+            while(i<b.tasks.Len()){
+                let t=b.tasks.Get(i);
+                if(t.role==role){
+                    if(t.status=="todo"){todo+=1;}
+                    if(t.status=="doing"){doing+=1;}
+                    if(t.status=="review"){review+=1;}
+                    if(t.status=="done"){done+=1;}
+                    if(board.Blocked(b,t)){blocked+=1;}
+                    if(board.Conflict(b,t)){collisions+=1;}
+                }
+                i+=1;
+            }
+            self.rows.Push("<tr><td>"+Department(b,role)+" <small class='small'>"+Esc(role)+"</small></td><td>"+
+                ToString(todo+doing+review+done)+"</td><td>"+ToString(todo)+"</td><td>"+ToString(doing)+
+                "</td><td>"+ToString(review)+"</td><td>"+ToString(done)+"</td><td>"+ToString(blocked)+
+                "</td><td>"+ToString(collisions)+"</td></tr>");
+            r+=1;
+        }
+        FinishTable(self.rows);
+        if(!b.backend){Note(self.rows,"后端已关闭。表中保留关闭前的任务、交付记录与统计。");}
+        Note(self.rows,"受阻表示至少一个直接前置任务未完成。排期重叠按同一负责人计算，包含起止日期，未分配项除外。");
+    }
+
+    fn Timeline(b: board.ProductionBoard) {
+        if(b.tasks.Len()==0){Note(self.rows,"尚无排期任务。");return;}
+        Table(self.rows,"排期时间线","任务|岗位 / 负责人|状态|时间线|前置任务 / 关联文件");
+        var lo:int64=5000000;var hi:int64=0;var i:int32=0;
+        while(i<b.tasks.Len()){
+            let t=b.tasks.Get(i);
+            lo=Math.Imin(lo,Day(t.start));hi=Math.Imax(hi,Day(t.end));i+=1;
+        }
+        i=0;
+        while(i<b.tasks.Len()){
+            let t=b.tasks.Get(i);
+            let left=1000*(Day(t.start)-lo)/(hi-lo+1);
+            let width=1000*(Day(t.end)-Day(t.start)+1)/(hi-lo+1);
+            var state=StateLabel(t.status);
+            if(board.Blocked(b,t)){state+="<br><span class='flag'>前置未完成</span>";}
+            if(board.Conflict(b,t)){state+="<br><span class='flag'>排期重叠</span>";}
+            self.rows.Push("<tr><td>"+TaskTitle(b,t)+"</td><td>"+Department(b,t.role)+" / "+Display(t.owner)+"</td><td>"+state+"</td>");
+            self.rows.Push("<td class='dates'>"+Esc(t.start)+" — "+Esc(t.end)+"<i style='margin-left:"+ToString(left/10)+"."+ToString(left%10)+"%;width:"+ToString(width/10)+"."+ToString(width%10)+"%'></i></td>");
+            self.rows.Push("<td>"+Display(t.depends)+"<br><span class='small'>"+Display(t.asset)+"</span></td></tr>");i+=1;
+        }
+        FinishTable(self.rows);
+    }
+
+    fn Handoffs(b: board.ProductionBoard) {
+        if(b.tasks.Len()==0){return;}
+        Table(self.rows,"岗位交付与协作","岗位 / 任务|交付物与资料|协作与改版|备注");
+        let files=["deliverable","module","doc","sketch","final","effect","scene","prefab","filename"];
+        let fileLabels=["交付物","模块","文档","草图","定稿","效果图","场景","预制体","文件名"];
+        let work=["model","progress","scope","evidence","revisionName","decision","disposition"];
+        let workLabels=["模型 / 版本","进度","互斥范围","交接证据","改版名","改向依据","处理方式"];
         var i:int32=0;
         while(i<b.tasks.Len()){
             let t=b.tasks.Get(i);
-            if(t.role==role){
-                if(t.status=="todo"){todo+=1;}
-                if(t.status=="doing"){doing+=1;}
-                if(t.status=="review"){review+=1;}
-                if(t.status=="done"){done+=1;}
-                if(board.Blocked(b,t)){blocked+=1;}
-                if(board.Conflict(b,t)){collisions+=1;}
-            }
+            self.rows.Push("<tr><td>"+Department(b,t.role)+" / "+Display(t.owner)+"<br>"+TaskTitle(b,t)+"</td>");
+            self.rows.Push("<td>"+GroupFields(b,t.id,files,fileLabels)+"</td><td>"+GroupFields(b,t.id,work,workLabels)+"</td>");
+            self.rows.Push("<td>"+Display(Detail(b,t.id,"notes"))+"</td></tr>");
             i+=1;
         }
-        rows.Push("<tr><td>"+Department(b,role)+" <small class='small'>"+Esc(role)+"</small></td><td>"+
-            ToString(todo+doing+review+done)+"</td><td>"+ToString(todo)+"</td><td>"+ToString(doing)+
-            "</td><td>"+ToString(review)+"</td><td>"+ToString(done)+"</td><td>"+ToString(blocked)+
-            "</td><td>"+ToString(collisions)+"</td></tr>");
-        r+=1;
+        FinishTable(self.rows);
     }
-    FinishTable(rows);
-    if(!b.backend){Note(rows,"后端已关闭。表中保留关闭前的任务、交付记录与统计。");}
-    Note(rows,"受阻表示至少一个直接前置任务未完成。排期重叠按同一负责人计算，包含起止日期，未分配项除外。");
+
+    fn ResourceTables(b: board.ProductionBoard) {
+        var i:int32=0;
+        if(b.flows.Len()==0){self.rows.Push("<h2>数据循环</h2>");Note(self.rows,"尚无资源流。");}
+        else{
+            Table(self.rows,"数据循环","流 ID|来源|去向|资源|数量|关联任务");
+            while(i<b.flows.Len()){
+                let f=b.flows.Get(i);
+                self.rows.Push("<tr><td>"+Esc(f.id)+"</td><td>"+Esc(f.from)+"</td><td>"+Esc(f.to)+
+                    "</td><td>"+Esc(f.resource)+"</td><td>"+Esc(f.amount)+"</td><td>"+Display(f.task)+"</td></tr>");
+                i+=1;
+            }
+            FinishTable(self.rows);
+            Note(self.rows,"@source 表示外部来源，@sink 表示外部消耗。数量按每条流向的原始记录展示。");
+        }
+        if(b.history.Len()==0){self.rows.Push("<h2>改版历史</h2>");Note(self.rows,"尚无改版记录。");}
+        else{
+            Table(self.rows,"改版历史","改版名|改向依据|原任务 ID");
+            i=0;
+            while(i<b.history.Len()){
+                let rev=b.history.Get(i);
+                self.rows.Push("<tr><td>"+Esc(rev.revisionName)+"</td><td>"+Esc(rev.decision)+"</td><td>"+Esc(rev.taskIds)+"</td></tr>");
+                i+=1;
+            }
+            FinishTable(self.rows);
+            Note(self.rows,"历史按记录顺序排列，原任务 ID 可能对应已删除的任务。");
+        }
+        if(b.assets.Len()==0){self.rows.Push("<h2>素材标签</h2>");Note(self.rows,"尚无标注文件。");return;}
+        Table(self.rows,"素材标签","项目相对路径|标签");
+        i=0;
+        while(i<b.assets.Len()){
+            let a=b.assets.Get(i);
+            self.rows.Push("<tr><td>"+Esc(a.path)+"</td><td>"+Esc(a.tags)+"</td></tr>");i+=1;
+        }
+        FinishTable(self.rows);
+    }
+}
+
+fn Table(rows:List<string>,heading:string,columns:string){
+    let writer = new ReportWriter { rows: rows };
+    writer.Table(heading, columns);
+}
+fn FinishTable(rows:List<string>){
+    let writer = new ReportWriter { rows: rows };
+    writer.FinishTable();
+}
+fn Note(rows:List<string>,text:string){
+    let writer = new ReportWriter { rows: rows };
+    writer.Note(text);
+}
+fn RoleTable(rows:List<string>,b:board.ProductionBoard){
+    let writer = new ReportWriter { rows: rows };
+    writer.RoleTable(b);
 }
 fn Timeline(rows:List<string>,b:board.ProductionBoard){
-    if(b.tasks.Len()==0){Note(rows,"尚无排期任务。");return;}
-    Table(rows,"排期时间线","任务|岗位 / 负责人|状态|时间线|前置任务 / 关联文件");
-    var lo:int64=5000000;var hi:int64=0;var i:int32=0;
-    while(i<b.tasks.Len()){
-        let t=b.tasks.Get(i);
-        lo=Math.Imin(lo,Day(t.start));hi=Math.Imax(hi,Day(t.end));i+=1;
-    }
-    i=0;
-    while(i<b.tasks.Len()){
-        let t=b.tasks.Get(i);
-        let left=1000*(Day(t.start)-lo)/(hi-lo+1);
-        let width=1000*(Day(t.end)-Day(t.start)+1)/(hi-lo+1);
-        var state=StateLabel(t.status);
-        if(board.Blocked(b,t)){state+="<br><span class='flag'>前置未完成</span>";}
-        if(board.Conflict(b,t)){state+="<br><span class='flag'>排期重叠</span>";}
-        rows.Push("<tr><td>"+TaskTitle(b,t)+"</td><td>"+Department(b,t.role)+" / "+Display(t.owner)+"</td><td>"+state+"</td>");
-        rows.Push("<td class='dates'>"+Esc(t.start)+" — "+Esc(t.end)+"<i style='margin-left:"+ToString(left/10)+"."+ToString(left%10)+"%;width:"+ToString(width/10)+"."+ToString(width%10)+"%'></i></td>");
-        rows.Push("<td>"+Display(t.depends)+"<br><span class='small'>"+Display(t.asset)+"</span></td></tr>");i+=1;
-    }
-    FinishTable(rows);
+    let writer = new ReportWriter { rows: rows };
+    writer.Timeline(b);
 }
 fn Detail(b:board.ProductionBoard,id:string,key:string)->string{
     let lookup=id+"|"+key;
@@ -138,56 +221,12 @@ fn GroupFields(b:board.ProductionBoard,id:string,keys:[string],captions:[string]
     return text;
 }
 fn Handoffs(rows:List<string>,b:board.ProductionBoard){
-    if(b.tasks.Len()==0){return;}
-    Table(rows,"岗位交付与协作","岗位 / 任务|交付物与资料|协作与改版|备注");
-    let files=["deliverable","module","doc","sketch","final","effect","scene","prefab","filename"];
-    let fileLabels=["交付物","模块","文档","草图","定稿","效果图","场景","预制体","文件名"];
-    let work=["model","progress","scope","evidence","revisionName","decision","disposition"];
-    let workLabels=["模型 / 版本","进度","互斥范围","交接证据","改版名","改向依据","处理方式"];
-    var i:int32=0;
-    while(i<b.tasks.Len()){
-        let t=b.tasks.Get(i);
-        rows.Push("<tr><td>"+Department(b,t.role)+" / "+Display(t.owner)+"<br>"+TaskTitle(b,t)+"</td>");
-        rows.Push("<td>"+GroupFields(b,t.id,files,fileLabels)+"</td><td>"+GroupFields(b,t.id,work,workLabels)+"</td>");
-        rows.Push("<td>"+Display(Detail(b,t.id,"notes"))+"</td></tr>");
-        i+=1;
-    }
-    FinishTable(rows);
+    let writer = new ReportWriter { rows: rows };
+    writer.Handoffs(b);
 }
 fn ResourceTables(rows:List<string>,b:board.ProductionBoard){
-    var i:int32=0;
-    if(b.flows.Len()==0){rows.Push("<h2>数据循环</h2>");Note(rows,"尚无资源流。");}
-    else{
-        Table(rows,"数据循环","流 ID|来源|去向|资源|数量|关联任务");
-        while(i<b.flows.Len()){
-            let f=b.flows.Get(i);
-            rows.Push("<tr><td>"+Esc(f.id)+"</td><td>"+Esc(f.from)+"</td><td>"+Esc(f.to)+
-                "</td><td>"+Esc(f.resource)+"</td><td>"+Esc(f.amount)+"</td><td>"+Display(f.task)+"</td></tr>");
-            i+=1;
-        }
-        FinishTable(rows);
-        Note(rows,"@source 表示外部来源，@sink 表示外部消耗。数量按每条流向的原始记录展示。");
-    }
-    if(b.history.Len()==0){rows.Push("<h2>改版历史</h2>");Note(rows,"尚无改版记录。");}
-    else{
-        Table(rows,"改版历史","改版名|改向依据|原任务 ID");
-        i=0;
-        while(i<b.history.Len()){
-            let rev=b.history.Get(i);
-            rows.Push("<tr><td>"+Esc(rev.revisionName)+"</td><td>"+Esc(rev.decision)+"</td><td>"+Esc(rev.taskIds)+"</td></tr>");
-            i+=1;
-        }
-        FinishTable(rows);
-        Note(rows,"历史按记录顺序排列，原任务 ID 可能对应已删除的任务。");
-    }
-    if(b.assets.Len()==0){rows.Push("<h2>素材标签</h2>");Note(rows,"尚无标注文件。");return;}
-    Table(rows,"素材标签","项目相对路径|标签");
-    i=0;
-    while(i<b.assets.Len()){
-        let a=b.assets.Get(i);
-        rows.Push("<tr><td>"+Esc(a.path)+"</td><td>"+Esc(a.tags)+"</td></tr>");i+=1;
-    }
-    FinishTable(rows);
+    let writer = new ReportWriter { rows: rows };
+    writer.ResourceTables(b);
 }
 fn Snapshot(b:board.ProductionBoard,name:string)->string{
     let rows:List<string> = List.New();

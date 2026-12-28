@@ -5,6 +5,9 @@ import wjson;
 
 @Version("1")
 
+class ListenerBinding { value: Listener; }
+class Subscription { owner: Rc<ListenerBinding>; }
+
 pub interface Listener {
     fn OnCardDrawn(b: Box, res: DrawResult);
     fn OnNewCard(b: Box, res: DrawResult);
@@ -16,6 +19,17 @@ pub interface Listener {
 
 pub class RNG {
     State: int64;
+
+    fn NextInt(bound: int32) -> int32 {
+        if (bound <= 0) { return 0; }
+        self.State = (self.State * 48271) % 2147483647;
+        return (self.State % (bound as int64)) as int32;
+    }
+
+    fn NextFloat() -> float64 {
+        self.State = (self.State * 48271) % 2147483647;
+        return (self.State as float64) / 2147483647.0;
+    }
 }
 
 pub fn NewRng(seed: int64) -> RNG {
@@ -25,16 +39,9 @@ pub fn NewRng(seed: int64) -> RNG {
     return new RNG { State: s };
 }
 
-pub fn NextInt(rng: RNG, bound: int32) -> int32 {
-    if (bound <= 0) { return 0; }
-    rng.State = (rng.State * 48271) % 2147483647;
-    return (rng.State % (bound as int64)) as int32;
-}
+pub fn NextInt(rng: RNG, bound: int32) -> int32 { return rng.NextInt(bound); }
 
-pub fn NextFloat(rng: RNG) -> float64 {
-    rng.State = (rng.State * 48271) % 2147483647;
-    return (rng.State as float64) / 2147483647.0;
-}
+pub fn NextFloat(rng: RNG) -> float64 { return rng.NextFloat(); }
 
 pub class CardDef {
     Id: string;
@@ -69,6 +76,27 @@ pub class PoolState {
     FeaturedGuaranteed: bool;
     TotalDraws: int32;
     Rng: RNG;
+
+    fn ApplyFeatured(b: Box, p: PoolDef, cardId: string, rng: RNG) -> string {
+        let c = FindCard(b, cardId);
+        if (p.FeaturedCardId == "" || c.Id == "" || c.Rarity < p.GuaranteeRarity) { return cardId; }
+        if (p.FeaturedCardId == cardId) {
+            self.FeaturedGuaranteed = false;
+            return cardId;
+        }
+        if (self.FeaturedGuaranteed) {
+            self.FeaturedGuaranteed = false;
+            return p.FeaturedCardId;
+        }
+        if (p.FeaturedChance >= 1.0) {
+            return p.FeaturedCardId;
+        }
+        if (p.FeaturedChance > 0.0 && NextFloat(rng) < p.FeaturedChance) {
+            return p.FeaturedCardId;
+        }
+        self.FeaturedGuaranteed = true;
+        return cardId;
+    }
 }
 
 pub class InventoryEntry {
@@ -97,36 +125,249 @@ pub class HistoryRecord {
     Shards: int32;
 }
 
+class BoxStorage {
+    Cards: List<CardDef>;
+    Pools: List<PoolDef>;
+    States: List<PoolState>;
+    History: List<HistoryRecord>;
+}
+
 pub class Box {
+    shared: Rc<BoxStorage>;
     BagName: string;
     Cards: List<CardDef>;
     Pools: List<PoolDef>;
     States: List<PoolState>;
     Inventory: List<InventoryEntry>;
     History: List<HistoryRecord>;
+    subscriptions: List<Subscription>;
     Listeners: List<Listener>;
     Currency: int64;
     TotalDraws: int32;
     TotalShards: int32;
     LastError: string;
+
+    fn AddListener(l: Listener) {
+        let owner = Rc.New(new ListenerBinding { value: l });
+        self.subscriptions.Push(new Subscription { owner: owner });
+        self.Listeners.Push(owner.Get().value);
+    }
+
+    fn AddCurrency(amount: int64) { self.Currency += amount; }
+
+    fn AddCard(id: string, name: string, rarity: int32, weight: int32, tags: string) -> bool {
+        if (id == "" || HasCard(self, id) || rarity <= 0 || weight <= 0) { return false; }
+        self.Cards.Push(new CardDef { Id: id, Name: name, Rarity: rarity, Weight: weight, Tags: tags });
+        return true;
+    }
+
+    fn AddPool(id: string, name: string, pityThreshold: int32, guaranteeRarity: int32, tenGuaranteeRarity: int32, singleCost: int64, tenCost: int64, duplicateShards: int32) -> bool {
+        if (id == "" || HasPool(self, id) || pityThreshold < 0 || singleCost < 0 || tenCost < 0) { return false; }
+        self.Pools.Push(new PoolDef {
+            Id: id, Name: name, Entries: List.New(),
+            PityThreshold: pityThreshold, GuaranteeRarity: guaranteeRarity, TenGuaranteeRarity: tenGuaranteeRarity,
+            FeaturedCardId: "", FeaturedChance: 0.0, SingleCost: singleCost, TenCost: tenCost, DuplicateShards: duplicateShards
+        });
+        self.States.Push(new PoolState { PoolId: id, SinceGuarantee: 0, FeaturedGuaranteed: false, TotalDraws: 0, Rng: new RNG { State: 1 } });
+        return true;
+    }
+
+    fn DrawOne(poolId: string, rng: RNG, forceMinRarity: int32) -> DrawResult {
+        let p = FindPool(self, poolId);
+        let s = StateOf(self, poolId);
+        s.SinceGuarantee += 1;
+        s.TotalDraws += 1;
+        self.TotalDraws += 1;
+        var minR: int32 = 0;
+        if (forceMinRarity > 0) { minR = forceMinRarity; }
+        let pityHit: bool = p.PityThreshold > 0 && s.SinceGuarantee >= p.PityThreshold;
+        if (pityHit) {
+            if (p.GuaranteeRarity > minR) { minR = p.GuaranteeRarity; }
+        }
+        var chosen: string = "";
+        var isPity: bool = false;
+        if (minR > 0) {
+            chosen = PickWeighted(self, poolId, minR, rng);
+            if (chosen != "") { isPity = true; }
+        }
+        if (chosen == "") { chosen = PickWeighted(self, poolId, 0, rng); }
+        if (chosen == "") {
+            self.LastError = "empty_pool";
+            return new DrawResult { CardId: "", Name: "", Rarity: 0, IsNew: false, IsPity: false, IsFeatured: false, Shards: 0 };
+        }
+        var c = FindCard(self, chosen);
+        if (c.Rarity >= p.GuaranteeRarity && p.GuaranteeRarity > 0) {
+            s.SinceGuarantee = 0;
+            chosen = ApplyFeatured(self, p, s, chosen, rng);
+            c = FindCard(self, chosen);
+        }
+        let isFeatured: bool = p.FeaturedCardId != "" && chosen == p.FeaturedCardId;
+        // inventory / duplicate conversion
+        var isNew: bool = true;
+        var shards: int32 = 0;
+        var found: bool = false;
+        var i: int32 = 0;
+        while (i < self.Inventory.Len()) {
+            let e = self.Inventory.Get(i);
+            if (e.CardId == chosen) {
+                found = true;
+                if (e.Count <= 0) {
+                    e.Count = 1;
+                    isNew = true;
+                } else {
+                    isNew = false;
+                    e.Count += 1;
+                    shards = p.DuplicateShards;
+                    self.TotalShards += shards;
+                }
+                break;
+            }
+            i += 1;
+        }
+        if (!found) {
+            self.Inventory.Push(new InventoryEntry { CardId: chosen, Count: 1 });
+        }
+        let res = new DrawResult {
+            CardId: chosen, Name: c.Name, Rarity: c.Rarity,
+            IsNew: isNew, IsPity: isPity, IsFeatured: isFeatured, Shards: shards
+        };
+        self.History.Push(new HistoryRecord {
+            Seq: self.TotalDraws, PoolId: poolId, CardId: chosen, Name: c.Name,
+            Rarity: c.Rarity, IsNew: isNew, IsPity: isPity, Shards: shards
+        });
+        var li: int32 = 0;
+        while (li < self.Listeners.Len()) {
+            let l = self.Listeners.Get(li);
+            l.OnCardDrawn(self, res);
+            if (isNew) { l.OnNewCard(self, res); } else { l.OnDuplicate(self, res); }
+            if (isPity) { l.OnPity(self, res); }
+            li += 1;
+        }
+        return res;
+    }
+
+    fn Draw(poolId: string, count: int32) -> List<DrawResult> {
+        let out: List<DrawResult> = List.New();
+        self.LastError = "";
+        let p = FindPool(self, poolId);
+        if (p.Id == "") { self.LastError = "unknown_pool"; return out; }
+        if (count <= 0 || count > 100) { self.LastError = "bad_count"; return out; }
+        var cost: int64 = p.SingleCost * (count as int64);
+        if (count == 10 && p.TenCost > 0) { cost = p.TenCost; }
+        if (self.Currency < cost) {
+            self.LastError = "insufficient_currency";
+            var li: int32 = 0;
+            while (li < self.Listeners.Len()) {
+                self.Listeners.Get(li).OnInsufficientCurrency(self, poolId, cost);
+                li += 1;
+            }
+            return out;
+        }
+        let rng: RNG = StateOf(self, poolId).Rng;
+        self.Currency -= cost;
+        var i: int32 = 0;
+        while (i < count) {
+            var forceMin: int32 = 0;
+            if (i == 9 && count == 10 && p.TenGuaranteeRarity > 0) {
+                var high: bool = false;
+                var k: int32 = 0;
+                while (k < out.Len()) {
+                    if (out.Get(k).Rarity >= p.TenGuaranteeRarity) { high = true; break; }
+                    k += 1;
+                }
+                if (!high) { forceMin = p.TenGuaranteeRarity; }
+            }
+            let res = DrawOne(self, poolId, rng, forceMin);
+            if (res.CardId == "") { self.LastError = "empty_pool"; return out; }
+            out.Push(res);
+            i += 1;
+        }
+        var li: int32 = 0;
+        while (li < self.Listeners.Len()) {
+            self.Listeners.Get(li).OnDrawFinished(self, poolId, out.Len(), cost);
+            li += 1;
+        }
+        return out;
+    }
+
+    fn LoadConfig(json: string) -> bool {
+        self.LastError = "";
+        let d = wjson.Parse(json);
+        if (!d.Ok) { self.LastError = "invalid_json"; return false; }
+        let root = d.Root;
+        if (wjson.KindOf(root) != "object") { self.LastError = "not_object"; return false; }
+        if (wjson.HasKey(root, "bagName")) { self.BagName = wjson.AsString(wjson.Get(root, "bagName")); }
+        if (wjson.HasKey(root, "currency")) { self.Currency = wjson.AsInt(wjson.Get(root, "currency")); }
+        let cards = wjson.Get(root, "cards");
+        if (wjson.KindOf(cards) != "array") { self.LastError = "missing_cards"; return false; }
+        var i: int32 = 0;
+        while (i < wjson.Len(cards)) {
+            let cj = wjson.At(cards, i);
+            let id = wjson.AsString(wjson.Get(cj, "id"));
+            let name = wjson.AsString(wjson.Get(cj, "name"));
+            let rarity = wjson.AsInt(wjson.Get(cj, "rarity")) as int32;
+            let weight = wjson.AsInt(wjson.Get(cj, "weight")) as int32;
+            let tags = wjson.AsString(wjson.Get(cj, "tags"));
+            if (!AddCard(self, id, name, rarity, weight, tags)) { self.LastError = "bad_card"; return false; }
+            i += 1;
+        }
+        let pools = wjson.Get(root, "pools");
+        if (wjson.KindOf(pools) != "array") { self.LastError = "missing_pools"; return false; }
+        i = 0;
+        while (i < wjson.Len(pools)) {
+            let pj = wjson.At(pools, i);
+            let pid = wjson.AsString(wjson.Get(pj, "id"));
+            let ok = AddPool(self, pid,
+                wjson.AsString(wjson.Get(pj, "name")),
+                wjson.AsInt(wjson.Get(pj, "pityThreshold")) as int32,
+                wjson.AsInt(wjson.Get(pj, "guaranteeRarity")) as int32,
+                wjson.AsInt(wjson.Get(pj, "tenGuaranteeRarity")) as int32,
+                wjson.AsInt(wjson.Get(pj, "singleCost")),
+                wjson.AsInt(wjson.Get(pj, "tenCost")),
+                wjson.AsInt(wjson.Get(pj, "duplicateShards")) as int32);
+            if (!ok) { self.LastError = "bad_pool"; return false; }
+            let entries = wjson.Get(pj, "entries");
+            if (wjson.KindOf(entries) != "array") { self.LastError = "missing_entries"; return false; }
+            var e: int32 = 0;
+            while (e < wjson.Len(entries)) {
+                let ej = wjson.At(entries, e);
+                let cid = wjson.AsString(wjson.Get(ej, "cardId"));
+                let w = wjson.AsInt(wjson.Get(ej, "weight")) as int32;
+                if (!AddPoolEntry(self, pid, cid, w)) { self.LastError = "bad_entry"; return false; }
+                e += 1;
+            }
+            if (wjson.Len(entries) <= 0) { self.LastError = "empty_entries"; return false; }
+            let fcid = wjson.AsString(wjson.Get(pj, "featuredCardId"));
+            if (fcid != "") {
+                var rate: int64 = 500;
+                if (wjson.HasKey(pj, "featuredRate")) { rate = wjson.AsInt(wjson.Get(pj, "featuredRate")); }
+                if (rate < 0 || rate > 1000) { self.LastError = "bad_featured"; return false; }
+                let chance: float64 = (rate as float64) / 1000.0;
+                if (!SetFeatured(self, pid, fcid, chance)) { self.LastError = "bad_featured"; return false; }
+            }
+            i += 1;
+        }
+        return true;
+    }
 }
 
 pub fn New() -> Box {
-    return new Box {
-        BagName: "", Cards: List.New(), Pools: List.New(), States: List.New(),
-        Inventory: List.New(), History: List.New(), Listeners: List.New(),
+    let boxStorage = new BoxStorage { Cards: List.New(), Pools: List.New(), States: List.New(), History: List.New() };
+    return new Box { shared: Rc.New(boxStorage),
+        BagName: "", Cards: boxStorage.Cards, Pools: boxStorage.Pools, States: boxStorage.States,
+        Inventory: List.New(), History: boxStorage.History, subscriptions:List.New(), Listeners:List.New(),
         Currency: 0, TotalDraws: 0, TotalShards: 0, LastError: ""
     };
 }
 
-pub fn AddListener(b: Box, l: Listener) { b.Listeners.Push(l); }
-pub fn AddCurrency(b: Box, amount: int64) { b.Currency += amount; }
+pub fn AddListener(b: Box, l: Listener) { b.AddListener(l); }
+pub fn AddCurrency(b: Box, amount: int64) { b.AddCurrency(amount); }
 pub fn GetCurrency(b: Box) -> int64 { return b.Currency; }
 
 pub fn FindCard(b: Box, id: string) -> CardDef {
     var i: int32 = 0;
-    while (i < b.Cards.Len()) {
-        let c = b.Cards.Get(i);
+    while (i < b.shared.Get().Cards.Len()) {
+        let c = b.shared.Get().Cards.Get(i);
         if (c.Id == id) { return c; }
         i += 1;
     }
@@ -137,16 +378,12 @@ pub fn HasCard(b: Box, id: string) -> bool {
     return id != "" && FindCard(b, id).Id != "";
 }
 
-pub fn AddCard(b: Box, id: string, name: string, rarity: int32, weight: int32, tags: string) -> bool {
-    if (id == "" || HasCard(b, id) || rarity <= 0 || weight <= 0) { return false; }
-    b.Cards.Push(new CardDef { Id: id, Name: name, Rarity: rarity, Weight: weight, Tags: tags });
-    return true;
-}
+pub fn AddCard(b: Box, id: string, name: string, rarity: int32, weight: int32, tags: string) -> bool { return b.AddCard(id, name, rarity, weight, tags); }
 
 pub fn FindPool(b: Box, id: string) -> PoolDef {
     var i: int32 = 0;
-    while (i < b.Pools.Len()) {
-        let p = b.Pools.Get(i);
+    while (i < b.shared.Get().Pools.Len()) {
+        let p = b.shared.Get().Pools.Get(i);
         if (p.Id == id) { return p; }
         i += 1;
     }
@@ -157,16 +394,7 @@ pub fn HasPool(b: Box, id: string) -> bool {
     return id != "" && FindPool(b, id).Id != "";
 }
 
-pub fn AddPool(b: Box, id: string, name: string, pityThreshold: int32, guaranteeRarity: int32, tenGuaranteeRarity: int32, singleCost: int64, tenCost: int64, duplicateShards: int32) -> bool {
-    if (id == "" || HasPool(b, id) || pityThreshold < 0 || singleCost < 0 || tenCost < 0) { return false; }
-    b.Pools.Push(new PoolDef {
-        Id: id, Name: name, Entries: List.New(),
-        PityThreshold: pityThreshold, GuaranteeRarity: guaranteeRarity, TenGuaranteeRarity: tenGuaranteeRarity,
-        FeaturedCardId: "", FeaturedChance: 0.0, SingleCost: singleCost, TenCost: tenCost, DuplicateShards: duplicateShards
-    });
-    b.States.Push(new PoolState { PoolId: id, SinceGuarantee: 0, FeaturedGuaranteed: false, TotalDraws: 0, Rng: new RNG { State: 1 } });
-    return true;
-}
+pub fn AddPool(b: Box, id: string, name: string, pityThreshold: int32, guaranteeRarity: int32, tenGuaranteeRarity: int32, singleCost: int64, tenCost: int64, duplicateShards: int32) -> bool { return b.AddPool(id, name, pityThreshold, guaranteeRarity, tenGuaranteeRarity, singleCost, tenCost, duplicateShards); }
 
 pub fn AddPoolEntry(b: Box, poolId: string, cardId: string, weight: int32) -> bool {
     let p = FindPool(b, poolId);
@@ -205,8 +433,8 @@ pub fn SetPity(b: Box, poolId: string, threshold: int32, guaranteeRarity: int32,
 
 fn StateOf(b: Box, poolId: string) -> PoolState {
     var i: int32 = 0;
-    while (i < b.States.Len()) {
-        let s = b.States.Get(i);
+    while (i < b.shared.Get().States.Len()) {
+        let s = b.shared.Get().States.Get(i);
         if (s.PoolId == poolId) { return s; }
         i += 1;
     }
@@ -290,207 +518,16 @@ fn PickWeighted(b: Box, poolId: string, minRarity: int32, rng: RNG) -> string {
     return "";
 }
 
-fn ApplyFeatured(b: Box, p: PoolDef, s: PoolState, cardId: string, rng: RNG) -> string {
-    let c = FindCard(b, cardId);
-    if (p.FeaturedCardId == "" || c.Id == "" || c.Rarity < p.GuaranteeRarity) { return cardId; }
-    if (p.FeaturedCardId == cardId) {
-        s.FeaturedGuaranteed = false;
-        return cardId;
-    }
-    if (s.FeaturedGuaranteed) {
-        s.FeaturedGuaranteed = false;
-        return p.FeaturedCardId;
-    }
-    if (p.FeaturedChance >= 1.0) {
-        return p.FeaturedCardId;
-    }
-    if (p.FeaturedChance > 0.0 && NextFloat(rng) < p.FeaturedChance) {
-        return p.FeaturedCardId;
-    }
-    s.FeaturedGuaranteed = true;
-    return cardId;
-}
+fn ApplyFeatured(b: Box, p: PoolDef, s: PoolState, cardId: string, rng: RNG) -> string { return s.ApplyFeatured(b, p, cardId, rng); }
 
-fn DrawOne(b: Box, poolId: string, rng: RNG, forceMinRarity: int32) -> DrawResult {
-    let p = FindPool(b, poolId);
-    let s = StateOf(b, poolId);
-    s.SinceGuarantee += 1;
-    s.TotalDraws += 1;
-    b.TotalDraws += 1;
-    var minR: int32 = 0;
-    if (forceMinRarity > 0) { minR = forceMinRarity; }
-    let pityHit: bool = p.PityThreshold > 0 && s.SinceGuarantee >= p.PityThreshold;
-    if (pityHit) {
-        if (p.GuaranteeRarity > minR) { minR = p.GuaranteeRarity; }
-    }
-    var chosen: string = "";
-    var isPity: bool = false;
-    if (minR > 0) {
-        chosen = PickWeighted(b, poolId, minR, rng);
-        if (chosen != "") { isPity = true; }
-    }
-    if (chosen == "") { chosen = PickWeighted(b, poolId, 0, rng); }
-    if (chosen == "") {
-        b.LastError = "empty_pool";
-        return new DrawResult { CardId: "", Name: "", Rarity: 0, IsNew: false, IsPity: false, IsFeatured: false, Shards: 0 };
-    }
-    var c = FindCard(b, chosen);
-    if (c.Rarity >= p.GuaranteeRarity && p.GuaranteeRarity > 0) {
-        s.SinceGuarantee = 0;
-        chosen = ApplyFeatured(b, p, s, chosen, rng);
-        c = FindCard(b, chosen);
-    }
-    let isFeatured: bool = p.FeaturedCardId != "" && chosen == p.FeaturedCardId;
-    // inventory / duplicate conversion
-    var isNew: bool = true;
-    var shards: int32 = 0;
-    var found: bool = false;
-    var i: int32 = 0;
-    while (i < b.Inventory.Len()) {
-        let e = b.Inventory.Get(i);
-        if (e.CardId == chosen) {
-            found = true;
-            if (e.Count <= 0) {
-                e.Count = 1;
-                isNew = true;
-            } else {
-                isNew = false;
-                e.Count += 1;
-                shards = p.DuplicateShards;
-                b.TotalShards += shards;
-            }
-            break;
-        }
-        i += 1;
-    }
-    if (!found) {
-        b.Inventory.Push(new InventoryEntry { CardId: chosen, Count: 1 });
-    }
-    let res = new DrawResult {
-        CardId: chosen, Name: c.Name, Rarity: c.Rarity,
-        IsNew: isNew, IsPity: isPity, IsFeatured: isFeatured, Shards: shards
-    };
-    b.History.Push(new HistoryRecord {
-        Seq: b.TotalDraws, PoolId: poolId, CardId: chosen, Name: c.Name,
-        Rarity: c.Rarity, IsNew: isNew, IsPity: isPity, Shards: shards
-    });
-    var li: int32 = 0;
-    while (li < b.Listeners.Len()) {
-        let l = b.Listeners.Get(li);
-        l.OnCardDrawn(b, res);
-        if (isNew) { l.OnNewCard(b, res); } else { l.OnDuplicate(b, res); }
-        if (isPity) { l.OnPity(b, res); }
-        li += 1;
-    }
-    return res;
-}
+fn DrawOne(b: Box, poolId: string, rng: RNG, forceMinRarity: int32) -> DrawResult { return b.DrawOne(poolId, rng, forceMinRarity); }
 
-pub fn Draw(b: Box, poolId: string, count: int32) -> List<DrawResult> {
-    let out: List<DrawResult> = List.New();
-    b.LastError = "";
-    let p = FindPool(b, poolId);
-    if (p.Id == "") { b.LastError = "unknown_pool"; return out; }
-    if (count <= 0 || count > 100) { b.LastError = "bad_count"; return out; }
-    var cost: int64 = p.SingleCost * (count as int64);
-    if (count == 10 && p.TenCost > 0) { cost = p.TenCost; }
-    if (b.Currency < cost) {
-        b.LastError = "insufficient_currency";
-        var li: int32 = 0;
-        while (li < b.Listeners.Len()) {
-            b.Listeners.Get(li).OnInsufficientCurrency(b, poolId, cost);
-            li += 1;
-        }
-        return out;
-    }
-    let rng: RNG = StateOf(b, poolId).Rng;
-    b.Currency -= cost;
-    var i: int32 = 0;
-    while (i < count) {
-        var forceMin: int32 = 0;
-        if (i == 9 && count == 10 && p.TenGuaranteeRarity > 0) {
-            var high: bool = false;
-            var k: int32 = 0;
-            while (k < out.Len()) {
-                if (out.Get(k).Rarity >= p.TenGuaranteeRarity) { high = true; break; }
-                k += 1;
-            }
-            if (!high) { forceMin = p.TenGuaranteeRarity; }
-        }
-        let res = DrawOne(b, poolId, rng, forceMin);
-        if (res.CardId == "") { b.LastError = "empty_pool"; return out; }
-        out.Push(res);
-        i += 1;
-    }
-    var li: int32 = 0;
-    while (li < b.Listeners.Len()) {
-        b.Listeners.Get(li).OnDrawFinished(b, poolId, out.Len(), cost);
-        li += 1;
-    }
-    return out;
-}
+pub fn Draw(b: Box, poolId: string, count: int32) -> List<DrawResult> { return b.Draw(poolId, count); }
 
 pub fn HistoryLen(b: Box) -> int32 { return b.History.Len(); }
 pub fn HistoryAt(b: Box, index: int32) -> HistoryRecord {
-    if (index < 0 || index >= b.History.Len()) { return new HistoryRecord { Seq: 0, PoolId: "", CardId: "", Name: "", Rarity: 0, IsNew: false, IsPity: false, Shards: 0 }; }
-    return b.History.Get(index);
+    if (index < 0 || index >= b.shared.Get().History.Len()) { return new HistoryRecord { Seq: 0, PoolId: "", CardId: "", Name: "", Rarity: 0, IsNew: false, IsPity: false, Shards: 0 }; }
+    return b.shared.Get().History.Get(index);
 }
 
-pub fn LoadConfig(b: Box, json: string) -> bool {
-    b.LastError = "";
-    let d = wjson.Parse(json);
-    if (!d.Ok) { b.LastError = "invalid_json"; return false; }
-    let root = d.Root;
-    if (wjson.KindOf(root) != "object") { b.LastError = "not_object"; return false; }
-    if (wjson.HasKey(root, "bagName")) { b.BagName = wjson.AsString(wjson.Get(root, "bagName")); }
-    if (wjson.HasKey(root, "currency")) { b.Currency = wjson.AsInt(wjson.Get(root, "currency")); }
-    let cards = wjson.Get(root, "cards");
-    if (wjson.KindOf(cards) != "array") { b.LastError = "missing_cards"; return false; }
-    var i: int32 = 0;
-    while (i < wjson.Len(cards)) {
-        let cj = wjson.At(cards, i);
-        let id = wjson.AsString(wjson.Get(cj, "id"));
-        let name = wjson.AsString(wjson.Get(cj, "name"));
-        let rarity = wjson.AsInt(wjson.Get(cj, "rarity")) as int32;
-        let weight = wjson.AsInt(wjson.Get(cj, "weight")) as int32;
-        let tags = wjson.AsString(wjson.Get(cj, "tags"));
-        if (!AddCard(b, id, name, rarity, weight, tags)) { b.LastError = "bad_card"; return false; }
-        i += 1;
-    }
-    let pools = wjson.Get(root, "pools");
-    if (wjson.KindOf(pools) != "array") { b.LastError = "missing_pools"; return false; }
-    i = 0;
-    while (i < wjson.Len(pools)) {
-        let pj = wjson.At(pools, i);
-        let pid = wjson.AsString(wjson.Get(pj, "id"));
-        let ok = AddPool(b, pid,
-            wjson.AsString(wjson.Get(pj, "name")),
-            wjson.AsInt(wjson.Get(pj, "pityThreshold")) as int32,
-            wjson.AsInt(wjson.Get(pj, "guaranteeRarity")) as int32,
-            wjson.AsInt(wjson.Get(pj, "tenGuaranteeRarity")) as int32,
-            wjson.AsInt(wjson.Get(pj, "singleCost")),
-            wjson.AsInt(wjson.Get(pj, "tenCost")),
-            wjson.AsInt(wjson.Get(pj, "duplicateShards")) as int32);
-        if (!ok) { b.LastError = "bad_pool"; return false; }
-        let entries = wjson.Get(pj, "entries");
-        if (wjson.KindOf(entries) != "array") { b.LastError = "missing_entries"; return false; }
-        var e: int32 = 0;
-        while (e < wjson.Len(entries)) {
-            let ej = wjson.At(entries, e);
-            let cid = wjson.AsString(wjson.Get(ej, "cardId"));
-            let w = wjson.AsInt(wjson.Get(ej, "weight")) as int32;
-            if (!AddPoolEntry(b, pid, cid, w)) { b.LastError = "bad_entry"; return false; }
-            e += 1;
-        }
-        if (wjson.Len(entries) <= 0) { b.LastError = "empty_entries"; return false; }
-        let fcid = wjson.AsString(wjson.Get(pj, "featuredCardId"));
-        if (fcid != "") {
-            var rate: int64 = 500;
-            if (wjson.HasKey(pj, "featuredRate")) { rate = wjson.AsInt(wjson.Get(pj, "featuredRate")); }
-            if (rate < 0 || rate > 1000) { b.LastError = "bad_featured"; return false; }
-            let chance: float64 = (rate as float64) / 1000.0;
-            if (!SetFeatured(b, pid, fcid, chance)) { b.LastError = "bad_featured"; return false; }
-        }
-        i += 1;
-    }
-    return true;
-}
+pub fn LoadConfig(b: Box, json: string) -> bool { return b.LoadConfig(json); }

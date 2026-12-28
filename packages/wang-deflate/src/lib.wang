@@ -19,9 +19,124 @@ class BitReader {
     BytePos: int32;
     BitPos: int32;
     Error: string;
+
+    fn ReadBit() -> int64 {
+        if (self.Error != "") { return 0; }
+        if (self.BytePos as int64 * 2 >= self.Hex.Len()) {
+            self.Error = "unexpected_eof";
+            return 0;
+        }
+        let b: int64 = bytes.ByteAt(self.Hex, self.BytePos as int64);
+        let bit: int64 = (b / Pow2(self.BitPos)) % 2;
+        self.BitPos += 1;
+        if (self.BitPos == 8) {
+            self.BitPos = 0;
+            self.BytePos += 1;
+        }
+        return bit;
+    }
+
+    fn AlignToByte() -> void {
+        if (self.BitPos != 0) {
+            self.BitPos = 0;
+            self.BytePos += 1;
+        }
+    }
+
+    fn DecodeSymbol(t: HuffTable) -> int32 {
+        if (t.MaxBits == 0) {
+            self.Error = "empty_huffman_table";
+            return -1;
+        }
+        var reversed: int32 = 0;
+        var p: int64 = 1;
+        var len: int32 = 1;
+        while (len <= t.MaxBits) {
+            reversed += (ReadBit(self) * p) as int32;
+            if (self.Error != "") { return -1; }
+            var sym: int32 = 0;
+            while (sym < t.Lengths.Len()) {
+                if (t.Lengths.Get(sym) == len && t.RevCodes.Get(sym) == reversed) {
+                    return sym;
+                }
+                sym += 1;
+            }
+            p *= 2;
+            len += 1;
+        }
+        self.Error = "invalid_huffman_code";
+        return -1;
+    }
+
+    fn DecodeDynamicTables() -> List<HuffTable> {
+        let empty: List<HuffTable> = List.New();
+        let hlit: int32 = (ReadBits(self, 5) + 257) as int32;
+        let hdist: int32 = (ReadBits(self, 5) + 1) as int32;
+        let hclen: int32 = (ReadBits(self, 4) + 4) as int32;
+        if (self.Error != "") { return empty; }
+        let order: List<int32> = ClOrder();
+        let clLengths: List<int32> = List.New();
+        var i: int32 = 0;
+        while (i < 19) { clLengths.Push(0); i += 1; }
+        i = 0;
+        while (i < hclen) {
+            let pos: int32 = order.Get(i);
+            clLengths.Set(pos, ReadBits(self, 3) as int32);
+            i += 1;
+        }
+        if (self.Error != "") { return empty; }
+        let clTable: HuffTable = BuildHuffman(clLengths);
+        let total: int32 = hlit + hdist;
+        let lengths: List<int32> = List.New();
+        var idx: int32 = 0;
+        while (idx < total) {
+            let sym: int32 = DecodeSymbol(self, clTable);
+            if (sym < 0) { return empty; }
+            if (sym <= 15) {
+                lengths.Push(sym);
+                idx += 1;
+            } else if (sym == 16) {
+                if (lengths.Len() == 0) { self.Error = "repeat_without_previous"; return empty; }
+                let repeat: int32 = (ReadBits(self, 2) + 3) as int32;
+                if (idx + repeat > total) { self.Error = "repeat_overflow"; return empty; }
+                let prev: int32 = lengths.Get(lengths.Len() - 1);
+                var k: int32 = 0;
+                while (k < repeat) { lengths.Push(prev); k += 1; }
+                idx += repeat;
+            } else if (sym == 17) {
+                let repeat: int32 = (ReadBits(self, 3) + 3) as int32;
+                if (idx + repeat > total) { self.Error = "repeat_overflow"; return empty; }
+                var k: int32 = 0;
+                while (k < repeat) { lengths.Push(0); k += 1; }
+                idx += repeat;
+            } else {
+                let repeat: int32 = (ReadBits(self, 7) + 11) as int32;
+                if (idx + repeat > total) { self.Error = "repeat_overflow"; return empty; }
+                var k: int32 = 0;
+                while (k < repeat) { lengths.Push(0); k += 1; }
+                idx += repeat;
+            }
+        }
+        if (self.Error != "") { return empty; }
+        let litLengths: List<int32> = List.New();
+        i = 0;
+        while (i < hlit) { litLengths.Push(lengths.Get(i)); i += 1; }
+        let distLengths: List<int32> = List.New();
+        i = 0;
+        while (i < hdist) { distLengths.Push(lengths.Get(hlit + i)); i += 1; }
+        let tables: List<HuffTable> = List.New();
+        tables.Push(BuildHuffman(litLengths));
+        tables.Push(BuildHuffman(distLengths));
+        return tables;
+    }
+}
+
+class HuffTableBinding {
+    Lengths: List<int32>;
 }
 
 class HuffTable {
+    binding: Rc<HuffTableBinding>;
     Lengths: List<int32>;
     RevCodes: List<int32>;
     MaxBits: int32;
@@ -34,21 +149,7 @@ fn Pow2(n: int32) -> int64 {
     return p;
 }
 
-fn ReadBit(r: BitReader) -> int64 {
-    if (r.Error != "") { return 0; }
-    if (r.BytePos as int64 * 2 >= r.Hex.Len()) {
-        r.Error = "unexpected_eof";
-        return 0;
-    }
-    let b: int64 = bytes.ByteAt(r.Hex, r.BytePos as int64);
-    let bit: int64 = (b / Pow2(r.BitPos)) % 2;
-    r.BitPos += 1;
-    if (r.BitPos == 8) {
-        r.BitPos = 0;
-        r.BytePos += 1;
-    }
-    return bit;
-}
+fn ReadBit(r: BitReader) -> int64 { return r.ReadBit(); }
 
 fn ReadBits(r: BitReader, n: int32) -> int64 {
     var v: int64 = 0;
@@ -62,12 +163,7 @@ fn ReadBits(r: BitReader, n: int32) -> int64 {
     return v;
 }
 
-fn AlignToByte(r: BitReader) -> void {
-    if (r.BitPos != 0) {
-        r.BitPos = 0;
-        r.BytePos += 1;
-    }
-}
+fn AlignToByte(r: BitReader) -> void { r.AlignToByte(); }
 
 fn ReverseBits(code: int64, len: int32) -> int32 {
     var out: int64 = 0;
@@ -116,33 +212,11 @@ fn BuildHuffman(lengths: List<int32>) -> HuffTable {
         }
         i += 1;
     }
-    return new HuffTable { Lengths: lengths, RevCodes: rev, MaxBits: maxBits };
+    let huffTableOwner = Rc.New(new HuffTableBinding { Lengths: lengths });
+    return new HuffTable { binding: huffTableOwner, Lengths: huffTableOwner.Get().Lengths, RevCodes: rev, MaxBits: maxBits };
 }
 
-fn DecodeSymbol(r: BitReader, t: HuffTable) -> int32 {
-    if (t.MaxBits == 0) {
-        r.Error = "empty_huffman_table";
-        return -1;
-    }
-    var reversed: int32 = 0;
-    var p: int64 = 1;
-    var len: int32 = 1;
-    while (len <= t.MaxBits) {
-        reversed += (ReadBit(r) * p) as int32;
-        if (r.Error != "") { return -1; }
-        var sym: int32 = 0;
-        while (sym < t.Lengths.Len()) {
-            if (t.Lengths.Get(sym) == len && t.RevCodes.Get(sym) == reversed) {
-                return sym;
-            }
-            sym += 1;
-        }
-        p *= 2;
-        len += 1;
-    }
-    r.Error = "invalid_huffman_code";
-    return -1;
-}
+fn DecodeSymbol(r: BitReader, t: HuffTable) -> int32 { return r.DecodeSymbol(t); }
 
 fn FixedLiteralLengths() -> List<int32> {
     let lengths: List<int32> = List.New();
@@ -192,73 +266,13 @@ fn DistanceExtra(sym: int32) -> int32 {
     return extra.Get(sym);
 }
 
-fn DecodeDynamicTables(r: BitReader) -> List<HuffTable> {
-    let empty: List<HuffTable> = List.New();
-    let hlit: int32 = (ReadBits(r, 5) + 257) as int32;
-    let hdist: int32 = (ReadBits(r, 5) + 1) as int32;
-    let hclen: int32 = (ReadBits(r, 4) + 4) as int32;
-    if (r.Error != "") { return empty; }
-    let order: List<int32> = ClOrder();
-    let clLengths: List<int32> = List.New();
-    var i: int32 = 0;
-    while (i < 19) { clLengths.Push(0); i += 1; }
-    i = 0;
-    while (i < hclen) {
-        let pos: int32 = order.Get(i);
-        clLengths.Set(pos, ReadBits(r, 3) as int32);
-        i += 1;
-    }
-    if (r.Error != "") { return empty; }
-    let clTable: HuffTable = BuildHuffman(clLengths);
-    let total: int32 = hlit + hdist;
-    let lengths: List<int32> = List.New();
-    var idx: int32 = 0;
-    while (idx < total) {
-        let sym: int32 = DecodeSymbol(r, clTable);
-        if (sym < 0) { return empty; }
-        if (sym <= 15) {
-            lengths.Push(sym);
-            idx += 1;
-        } else if (sym == 16) {
-            if (lengths.Len() == 0) { r.Error = "repeat_without_previous"; return empty; }
-            let repeat: int32 = (ReadBits(r, 2) + 3) as int32;
-            if (idx + repeat > total) { r.Error = "repeat_overflow"; return empty; }
-            let prev: int32 = lengths.Get(lengths.Len() - 1);
-            var k: int32 = 0;
-            while (k < repeat) { lengths.Push(prev); k += 1; }
-            idx += repeat;
-        } else if (sym == 17) {
-            let repeat: int32 = (ReadBits(r, 3) + 3) as int32;
-            if (idx + repeat > total) { r.Error = "repeat_overflow"; return empty; }
-            var k: int32 = 0;
-            while (k < repeat) { lengths.Push(0); k += 1; }
-            idx += repeat;
-        } else {
-            let repeat: int32 = (ReadBits(r, 7) + 11) as int32;
-            if (idx + repeat > total) { r.Error = "repeat_overflow"; return empty; }
-            var k: int32 = 0;
-            while (k < repeat) { lengths.Push(0); k += 1; }
-            idx += repeat;
-        }
-    }
-    if (r.Error != "") { return empty; }
-    let litLengths: List<int32> = List.New();
-    i = 0;
-    while (i < hlit) { litLengths.Push(lengths.Get(i)); i += 1; }
-    let distLengths: List<int32> = List.New();
-    i = 0;
-    while (i < hdist) { distLengths.Push(lengths.Get(hlit + i)); i += 1; }
-    let tables: List<HuffTable> = List.New();
-    tables.Push(BuildHuffman(litLengths));
-    tables.Push(BuildHuffman(distLengths));
-    return tables;
-}
+fn DecodeDynamicTables(r: BitReader) -> List<HuffTable> { return r.DecodeDynamicTables(); }
 
 pub fn InflateRaw(compressedHex: string, expectedSize: int32) -> InflateResult {
     let r: BitReader = new BitReader { Hex: compressedHex.ToLower(), BytePos: 0, BitPos: 0, Error: "" };
     let output: List<int64> = List.New();
-    let fixedLit: HuffTable = BuildHuffman(FixedLiteralLengths());
-    let fixedDist: HuffTable = BuildHuffman(FixedDistanceLengths());
+    let fixedLit = Rc.New(BuildHuffman(FixedLiteralLengths()));
+    let fixedDist = Rc.New(BuildHuffman(FixedDistanceLengths()));
     var blockCount: int32 = 0;
     var finalBlock: bool = false;
     while (!finalBlock && r.Error == "") {
@@ -281,8 +295,8 @@ pub fn InflateRaw(compressedHex: string, expectedSize: int32) -> InflateResult {
                 k += 1;
             }
         } else {
-            var lit: HuffTable = fixedLit;
-            var dist: HuffTable = fixedDist;
+            var lit: HuffTable = fixedLit.Get();
+            var dist: HuffTable = fixedDist.Get();
             var dynamic: List<HuffTable> = List.New();
             if (btype == 2) {
                 dynamic = DecodeDynamicTables(r);
@@ -437,38 +451,42 @@ class BitSink {
     Bytes: List<int64>;
     Current: int64;
     BitPos: int32;
+
+    fn WriteBits(value: int64, n: int32) -> void {
+        var v: int64 = value;
+        var i: int32 = 0;
+        while (i < n) {
+            if (v % 2 == 1) { self.Current += Pow2(self.BitPos); }
+            v = v / 2;
+            self.BitPos += 1;
+            if (self.BitPos == 8) {
+                self.Bytes.Push(self.Current);
+                self.Current = 0;
+                self.BitPos = 0;
+            }
+            i += 1;
+        }
+    }
+
+    fn FlushSink() -> string {
+        if (self.BitPos > 0) { self.Bytes.Push(self.Current); }
+        var out: string = "";
+        var i: int32 = 0;
+        while (i < self.Bytes.Len()) {
+            out += bytes.HexByte(self.Bytes.Get(i));
+            i += 1;
+        }
+        return out;
+    }
 }
 
 fn NewBitSink() -> BitSink {
     return new BitSink { Bytes: List.New(), Current: 0, BitPos: 0 };
 }
 
-fn WriteBits(sink: BitSink, value: int64, n: int32) -> void {
-    var v: int64 = value;
-    var i: int32 = 0;
-    while (i < n) {
-        if (v % 2 == 1) { sink.Current += Pow2(sink.BitPos); }
-        v = v / 2;
-        sink.BitPos += 1;
-        if (sink.BitPos == 8) {
-            sink.Bytes.Push(sink.Current);
-            sink.Current = 0;
-            sink.BitPos = 0;
-        }
-        i += 1;
-    }
-}
+fn WriteBits(sink: BitSink, value: int64, n: int32) -> void { sink.WriteBits(value, n); }
 
-fn FlushSink(sink: BitSink) -> string {
-    if (sink.BitPos > 0) { sink.Bytes.Push(sink.Current); }
-    var out: string = "";
-    var i: int32 = 0;
-    while (i < sink.Bytes.Len()) {
-        out += bytes.HexByte(sink.Bytes.Get(i));
-        i += 1;
-    }
-    return out;
-}
+fn FlushSink(sink: BitSink) -> string { return sink.FlushSink(); }
 
 fn WriteHuffmanSymbol(sink: BitSink, table: HuffTable, sym: int32) -> void {
     // RevCodes is the canonical code with bit order reversed for LSB-first reads.
@@ -520,38 +538,48 @@ class Match {
     Dist: int32;
 }
 
-fn InsertAndFind(h: string, pos: int32, n: int32, heads: List<int32>, prev: List<int32>) -> Match {
-    let hash: int32 = Hash3(h, pos, n);
-    if (hash < 0) { return new Match { Len: 0, Dist: 0 }; }
-    var bestLen: int32 = 0;
-    var bestDist: int32 = 0;
-    var candidate: int32 = heads.Get(hash);
-    var depth: int32 = 0;
-    while (candidate >= 0 && depth < 64) {
-        let distance: int32 = pos - candidate;
-        if (distance >= 1 && distance <= 32768) {
-            var limit: int32 = 258;
-            if (n - pos < limit) { limit = n - pos; }
-            var matched: int32 = 0;
-            while (matched < limit) {
-                let a: int64 = bytes.ByteAt(h, (candidate + matched) as int64);
-                let b: int64 = bytes.ByteAt(h, (pos + matched) as int64);
-                if (a != b) { break; }
-                matched += 1;
+class InsertAndFindBuffers {
+    heads: List<int32>;
+    prev: List<int32>;
+
+    fn InsertAndFind(h: string, pos: int32, n: int32) -> Match {
+        let hash: int32 = Hash3(h, pos, n);
+        if (hash < 0) { return new Match { Len: 0, Dist: 0 }; }
+        var bestLen: int32 = 0;
+        var bestDist: int32 = 0;
+        var candidate: int32 = self.heads.Get(hash);
+        var depth: int32 = 0;
+        while (candidate >= 0 && depth < 64) {
+            let distance: int32 = pos - candidate;
+            if (distance >= 1 && distance <= 32768) {
+                var limit: int32 = 258;
+                if (n - pos < limit) { limit = n - pos; }
+                var matched: int32 = 0;
+                while (matched < limit) {
+                    let a: int64 = bytes.ByteAt(h, (candidate + matched) as int64);
+                    let b: int64 = bytes.ByteAt(h, (pos + matched) as int64);
+                    if (a != b) { break; }
+                    matched += 1;
+                }
+                if (matched > bestLen) {
+                    bestLen = matched;
+                    bestDist = distance;
+                    if (bestLen >= 258) { break; }
+                }
             }
-            if (matched > bestLen) {
-                bestLen = matched;
-                bestDist = distance;
-                if (bestLen >= 258) { break; }
-            }
+            candidate = self.prev.Get(candidate);
+            depth += 1;
         }
-        candidate = prev.Get(candidate);
-        depth += 1;
+        self.prev.Set(pos, self.heads.Get(hash));
+        self.heads.Set(hash, pos);
+        if (bestLen >= 3) { return new Match { Len: bestLen, Dist: bestDist }; }
+        return new Match { Len: 0, Dist: 0 };
     }
-    prev.Set(pos, heads.Get(hash));
-    heads.Set(hash, pos);
-    if (bestLen >= 3) { return new Match { Len: bestLen, Dist: bestDist }; }
-    return new Match { Len: 0, Dist: 0 };
+}
+
+fn InsertAndFind(h: string, pos: int32, n: int32, heads: List<int32>, prev: List<int32>) -> Match {
+    let writer = new InsertAndFindBuffers { heads: heads, prev: prev };
+    return writer.InsertAndFind(h, pos, n);
 }
 
 fn Tokenize(h: string, n: int32) -> List<Token> {

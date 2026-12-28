@@ -1,6 +1,11 @@
 // wang-prometheus — Prometheus text exposition registry.
 
+class SeriesBinding {
+    Labels: Map<string, string>;
+}
+
 pub class Series {
+    binding: Rc<SeriesBinding>;
     Name: string;
     Help: string;
     Kind: string;
@@ -10,14 +15,64 @@ pub class Series {
     BucketCounts: List<int64>;
     Sum: float64;
     Count: int64;
+
+    fn Bucket(bound: float64) { self.Buckets.Push(bound); self.BucketCounts.Push(0); }
+    fn Hit(i: int32) { self.BucketCounts.Set(i, self.BucketCounts.Get(i) + 1); }
 }
 
+class SeriesStore { items: List<Series>; }
+
 pub class Registry {
+    shared: Rc<SeriesStore>;
     Items: List<Series>;
+
+    fn CounterAdd(name: string, help: string, labels: Map<string, string>, delta: float64) -> void {
+        let idx: int64 = Find(self, name, labels);
+        if (idx >= 0) {
+            let s: Series = self.Items.Get(idx as int32);
+            if (delta > 0.0) { s.Value += delta; }
+            return;
+        }
+        let seriesOwner = Rc.New(new SeriesBinding { Labels: labels });
+        let s = new Series { binding: seriesOwner, Name: name, Help: help, Kind: "counter", Labels: seriesOwner.Get().Labels, Value: delta, Buckets: List.New(), BucketCounts: List.New(), Sum: 0.0, Count: 0 };
+        if (s.Value < 0.0) { s.Value = 0.0; }
+        self.Items.Push(s);
+    }
+
+    fn GaugeSet(name: string, help: string, labels: Map<string, string>, value: float64) -> void {
+        let idx: int64 = Find(self, name, labels);
+        if (idx >= 0) {
+            self.Items.Get(idx as int32).Value = value;
+            return;
+        }
+        let seriesOwner1 = Rc.New(new SeriesBinding { Labels: labels });
+        let s = new Series { binding: seriesOwner1, Name: name, Help: help, Kind: "gauge", Labels: seriesOwner1.Get().Labels, Value: value, Buckets: List.New(), BucketCounts: List.New(), Sum: 0.0, Count: 0 };
+        self.Items.Push(s);
+    }
+
+    fn HistogramObserve(name: string, help: string, labels: Map<string, string>, buckets: List<float64>, value: float64) -> void {
+        let idx: int64 = Find(self, name, labels);
+        let seriesOwner2 = Rc.New(new SeriesBinding { Labels: labels });
+        var s: Series = new Series { binding: seriesOwner2, Name: name, Help: help, Kind: "histogram", Labels: seriesOwner2.Get().Labels, Value: 0.0, Buckets: List.New(), BucketCounts: List.New(), Sum: 0.0, Count: 0 };
+        if (idx >= 0) { s = self.Items.Get(idx as int32); }
+        else {
+            var b: int64 = 0;
+            while (b < buckets.Len()) { s.Bucket(buckets.Get(b as int32)); b += 1; }
+            self.Items.Push(s);
+        }
+        var i: int64 = 0;
+        while (i < s.Buckets.Len()) {
+            if (value <= s.Buckets.Get(i as int32)) { s.Hit(i as int32); }
+            i += 1;
+        }
+        s.Sum += value;
+        s.Count += 1;
+    }
 }
 
 pub fn NewRegistry() -> Registry {
-    return new Registry { Items: List.New() };
+    let data = new SeriesStore { items: List.New() };
+    return new Registry { shared: Rc.New(data), Items: data.items };
 }
 
 fn LabelKey(labels: Map<string, string>) -> string {
@@ -49,52 +104,18 @@ fn Find(r: Registry, name: string, labels: Map<string, string>) -> int64 {
     let key: string = LabelKey(labels);
     var i: int64 = 0;
     while (i < r.Items.Len()) {
-        let s: Series = r.Items.Get(i as int32);
+        let s: Series = r.shared.Get().items.Get(i as int32);
         if (s.Name == name && LabelKey(s.Labels) == key) { return i; }
         i += 1;
     }
     return -1;
 }
 
-pub fn CounterAdd(r: Registry, name: string, help: string, labels: Map<string, string>, delta: float64) -> void {
-    let idx: int64 = Find(r, name, labels);
-    if (idx >= 0) {
-        let s: Series = r.Items.Get(idx as int32);
-        if (delta > 0.0) { s.Value += delta; }
-        return;
-    }
-    let s = new Series { Name: name, Help: help, Kind: "counter", Labels: labels, Value: delta, Buckets: List.New(), BucketCounts: List.New(), Sum: 0.0, Count: 0 };
-    if (s.Value < 0.0) { s.Value = 0.0; }
-    r.Items.Push(s);
-}
+pub fn CounterAdd(r: Registry, name: string, help: string, labels: Map<string, string>, delta: float64) -> void { r.CounterAdd(name, help, labels, delta); }
 
-pub fn GaugeSet(r: Registry, name: string, help: string, labels: Map<string, string>, value: float64) -> void {
-    let idx: int64 = Find(r, name, labels);
-    if (idx >= 0) {
-        r.Items.Get(idx as int32).Value = value;
-        return;
-    }
-    let s = new Series { Name: name, Help: help, Kind: "gauge", Labels: labels, Value: value, Buckets: List.New(), BucketCounts: List.New(), Sum: 0.0, Count: 0 };
-    r.Items.Push(s);
-}
+pub fn GaugeSet(r: Registry, name: string, help: string, labels: Map<string, string>, value: float64) -> void { r.GaugeSet(name, help, labels, value); }
 
-pub fn HistogramObserve(r: Registry, name: string, help: string, labels: Map<string, string>, buckets: List<float64>, value: float64) -> void {
-    let idx: int64 = Find(r, name, labels);
-    var s: Series = new Series { Name: name, Help: help, Kind: "histogram", Labels: labels, Value: 0.0, Buckets: List.New(), BucketCounts: List.New(), Sum: 0.0, Count: 0 };
-    if (idx >= 0) { s = r.Items.Get(idx as int32); }
-    else {
-        var b: int64 = 0;
-        while (b < buckets.Len()) { s.Buckets.Push(buckets.Get(b as int32)); s.BucketCounts.Push(0); b += 1; }
-        r.Items.Push(s);
-    }
-    var i: int64 = 0;
-    while (i < s.Buckets.Len()) {
-        if (value <= s.Buckets.Get(i as int32)) { s.BucketCounts.Set(i as int32, s.BucketCounts.Get(i as int32) + 1); }
-        i += 1;
-    }
-    s.Sum += value;
-    s.Count += 1;
-}
+pub fn HistogramObserve(r: Registry, name: string, help: string, labels: Map<string, string>, buckets: List<float64>, value: float64) -> void { r.HistogramObserve(name, help, labels, buckets, value); }
 
 fn EscapeLabel(v: string) -> string {
     var out: string = v.Replace("\\", "\\\\");
@@ -149,7 +170,7 @@ pub fn Render(r: Registry) -> string {
     let sorted: List<Series> = List.New();
     var i: int64 = 0;
     while (i < r.Items.Len()) {
-        let s: Series = r.Items.Get(i as int32);
+        let s: Series = r.shared.Get().items.Get(i as int32);
         var j: int64 = 0;
         var placed: bool = false;
         while (j < sorted.Len()) {

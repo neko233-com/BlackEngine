@@ -31,43 +31,152 @@ pub class Summary {
     Value: int64;
 }
 
+class BoxStorage {
+    Defs: List<StatDef>;
+    Bases: List<StatValue>;
+}
+
 pub class Box {
+    shared: Rc<BoxStorage>;
     Defs: List<StatDef>;
     Bases: List<StatValue>;
     Mods: List<Modifier>;
     NextModId: int32;
     Events: List<string>;
     LastError: string;
+
+    fn AddDef(id: string, name: string, defaultValue: int64, minValue: int64, maxValue: int64) -> bool {
+        self.LastError = "";
+        if (id == "" || minValue > maxValue || defaultValue < minValue || defaultValue > maxValue) { self.LastError = "bad_stat_def"; return false; }
+        if (FindDef(self, id).Id != "") { self.LastError = "duplicate_stat"; return false; }
+        self.Defs.Push(new StatDef { Id: id, Name: name, DefaultValue: defaultValue, MinValue: minValue, MaxValue: maxValue });
+        self.Bases.Push(new StatValue { StatId: id, Base: defaultValue });
+        self.Events.Push("def:" + id);
+        return true;
+    }
+
+    fn SetBase(id: string, value: int64) -> bool {
+        self.LastError = "";
+        let d = FindDef(self, id);
+        if (d.Id == "") { self.LastError = "unknown_stat"; return false; }
+        let v = FindBase(self, id);
+        if (v.StatId == "") { self.LastError = "unknown_stat"; return false; }
+        v.Base = Clamp(value, d.MinValue, d.MaxValue);
+        self.Events.Push("set:" + id + ":" + ToString(v.Base));
+        return true;
+    }
+
+    fn AddModifier(statId: string, kind: string, value: int64, source: string) -> int32 {
+        self.LastError = "";
+        if (FindDef(self, statId).Id == "") { self.LastError = "unknown_stat"; return 0; }
+        if (kind != "flat" && kind != "percent") { self.LastError = "bad_kind"; return 0; }
+        let id: int32 = self.NextModId;
+        self.NextModId += 1;
+        self.Mods.Push(new Modifier { Id: id, StatId: statId, Kind: kind, Value: value, Source: source });
+        self.Events.Push("add_mod:" + statId + ":" + kind + ":" + ToString(value));
+        return id;
+    }
+
+    fn RemoveModifier(modId: int32) -> bool {
+        self.LastError = "";
+        let idx: int32 = ModIndex(self, modId);
+        if (idx < 0) { self.LastError = "unknown_modifier"; return false; }
+        let m = self.Mods.Get(idx);
+        self.Events.Push("remove_mod:" + m.StatId + ":" + m.Kind + ":" + ToString(m.Value));
+        self.Mods.Remove(idx);
+        return true;
+    }
+
+    fn RemoveBySource(source: string) -> int32 {
+        self.LastError = "";
+        var removed: int32 = 0;
+        var i: int32 = self.Mods.Len() - 1;
+        while (i >= 0) {
+            let m = self.Mods.Get(i);
+            if (m.Source == source) {
+                self.Events.Push("remove_mod:" + m.StatId + ":" + m.Kind + ":" + ToString(m.Value));
+                self.Mods.Remove(i);
+                removed += 1;
+            }
+            i -= 1;
+        }
+        return removed;
+    }
+
+    fn ClearStatModifiers(statId: string) -> int32 {
+        self.LastError = "";
+        var removed: int32 = 0;
+        var i: int32 = self.Mods.Len() - 1;
+        while (i >= 0) {
+            let m = self.Mods.Get(i);
+            if (m.StatId == statId) {
+                self.Events.Push("remove_mod:" + m.StatId + ":" + m.Kind + ":" + ToString(m.Value));
+                self.Mods.Remove(i);
+                removed += 1;
+            }
+            i -= 1;
+        }
+        if (removed > 0) { self.Events.Push("clear:" + statId); }
+        return removed;
+    }
+
+    fn DrainEvents() -> List<string> {
+        let out: List<string> = List.New();
+        var i: int32 = 0;
+        while (i < self.Events.Len()) { out.Push(self.Events.Get(i)); i += 1; }
+        self.Events = List.New();
+        return out;
+    }
+
+    fn LoadConfig(json: string) -> bool {
+        self.LastError = "";
+        let d = wjson.Parse(json);
+        if (!d.Ok) { self.LastError = "invalid_json"; return false; }
+        if (wjson.KindOf(d.Root) != "object") { self.LastError = "not_object"; return false; }
+        let stats = wjson.Get(d.Root, "stats");
+        if (wjson.KindOf(stats) != "array" || wjson.Len(stats) <= 0) { self.LastError = "missing_stats"; return false; }
+        var i: int32 = 0;
+        while (i < wjson.Len(stats)) {
+            let sj = wjson.At(stats, i);
+            let ok = AddDef(self, wjson.AsString(wjson.Get(sj, "id")), wjson.AsString(wjson.Get(sj, "name")),
+                wjson.AsInt(wjson.Get(sj, "default")), wjson.AsInt(wjson.Get(sj, "min")), wjson.AsInt(wjson.Get(sj, "max")));
+            if (!ok) { return false; }
+            let mods = wjson.Get(sj, "modifiers");
+            if (wjson.KindOf(mods) == "array") {
+                var k: int32 = 0;
+                while (k < wjson.Len(mods)) {
+                    let mj = wjson.At(mods, k);
+                    if (AddModifier(self, wjson.AsString(wjson.Get(sj, "id")), wjson.AsString(wjson.Get(mj, "kind")), wjson.AsInt(wjson.Get(mj, "value")), wjson.AsString(wjson.Get(mj, "source"))) == 0) { return false; }
+                    k += 1;
+                }
+            }
+            i += 1;
+        }
+        return true;
+    }
 }
 
 pub fn New() -> Box {
-    return new Box { Defs: List.New(), Bases: List.New(), Mods: List.New(), NextModId: 1, Events: List.New(), LastError: "" };
+    let boxStorage = new BoxStorage { Defs: List.New(), Bases: List.New() };
+    return new Box { shared: Rc.New(boxStorage), Defs: boxStorage.Defs, Bases: boxStorage.Bases, Mods: List.New(), NextModId: 1, Events: List.New(), LastError: "" };
 }
 
 pub fn FindDef(b: Box, id: string) -> StatDef {
     var i: int32 = 0;
-    while (i < b.Defs.Len()) {
-        let d = b.Defs.Get(i);
+    while (i < b.shared.Get().Defs.Len()) {
+        let d = b.shared.Get().Defs.Get(i);
         if (d.Id == id) { return d; }
         i += 1;
     }
     return new StatDef { Id: "", Name: "", DefaultValue: 0, MinValue: 0, MaxValue: 0 };
 }
 
-pub fn AddDef(b: Box, id: string, name: string, defaultValue: int64, minValue: int64, maxValue: int64) -> bool {
-    b.LastError = "";
-    if (id == "" || minValue > maxValue || defaultValue < minValue || defaultValue > maxValue) { b.LastError = "bad_stat_def"; return false; }
-    if (FindDef(b, id).Id != "") { b.LastError = "duplicate_stat"; return false; }
-    b.Defs.Push(new StatDef { Id: id, Name: name, DefaultValue: defaultValue, MinValue: minValue, MaxValue: maxValue });
-    b.Bases.Push(new StatValue { StatId: id, Base: defaultValue });
-    b.Events.Push("def:" + id);
-    return true;
-}
+pub fn AddDef(b: Box, id: string, name: string, defaultValue: int64, minValue: int64, maxValue: int64) -> bool { return b.AddDef(id, name, defaultValue, minValue, maxValue); }
 
 fn FindBase(b: Box, id: string) -> StatValue {
     var i: int32 = 0;
-    while (i < b.Bases.Len()) {
-        let v = b.Bases.Get(i);
+    while (i < b.shared.Get().Bases.Len()) {
+        let v = b.shared.Get().Bases.Get(i);
         if (v.StatId == id) { return v; }
         i += 1;
     }
@@ -80,16 +189,7 @@ fn Clamp(v: int64, lo: int64, hi: int64) -> int64 {
     return v;
 }
 
-pub fn SetBase(b: Box, id: string, value: int64) -> bool {
-    b.LastError = "";
-    let d = FindDef(b, id);
-    if (d.Id == "") { b.LastError = "unknown_stat"; return false; }
-    let v = FindBase(b, id);
-    if (v.StatId == "") { b.LastError = "unknown_stat"; return false; }
-    v.Base = Clamp(value, d.MinValue, d.MaxValue);
-    b.Events.Push("set:" + id + ":" + ToString(v.Base));
-    return true;
-}
+pub fn SetBase(b: Box, id: string, value: int64) -> bool { return b.SetBase(id, value); }
 
 pub fn BaseValue(b: Box, id: string) -> int64 {
     let d = FindDef(b, id);
@@ -99,16 +199,7 @@ pub fn BaseValue(b: Box, id: string) -> int64 {
     return v.Base;
 }
 
-pub fn AddModifier(b: Box, statId: string, kind: string, value: int64, source: string) -> int32 {
-    b.LastError = "";
-    if (FindDef(b, statId).Id == "") { b.LastError = "unknown_stat"; return 0; }
-    if (kind != "flat" && kind != "percent") { b.LastError = "bad_kind"; return 0; }
-    let id: int32 = b.NextModId;
-    b.NextModId += 1;
-    b.Mods.Push(new Modifier { Id: id, StatId: statId, Kind: kind, Value: value, Source: source });
-    b.Events.Push("add_mod:" + statId + ":" + kind + ":" + ToString(value));
-    return id;
-}
+pub fn AddModifier(b: Box, statId: string, kind: string, value: int64, source: string) -> int32 { return b.AddModifier(statId, kind, value, source); }
 
 fn ModIndex(b: Box, modId: int32) -> int32 {
     var i: int32 = 0;
@@ -119,48 +210,11 @@ fn ModIndex(b: Box, modId: int32) -> int32 {
     return -1;
 }
 
-pub fn RemoveModifier(b: Box, modId: int32) -> bool {
-    b.LastError = "";
-    let idx: int32 = ModIndex(b, modId);
-    if (idx < 0) { b.LastError = "unknown_modifier"; return false; }
-    let m = b.Mods.Get(idx);
-    b.Events.Push("remove_mod:" + m.StatId + ":" + m.Kind + ":" + ToString(m.Value));
-    b.Mods.Remove(idx);
-    return true;
-}
+pub fn RemoveModifier(b: Box, modId: int32) -> bool { return b.RemoveModifier(modId); }
 
-pub fn RemoveBySource(b: Box, source: string) -> int32 {
-    b.LastError = "";
-    var removed: int32 = 0;
-    var i: int32 = b.Mods.Len() - 1;
-    while (i >= 0) {
-        let m = b.Mods.Get(i);
-        if (m.Source == source) {
-            b.Events.Push("remove_mod:" + m.StatId + ":" + m.Kind + ":" + ToString(m.Value));
-            b.Mods.Remove(i);
-            removed += 1;
-        }
-        i -= 1;
-    }
-    return removed;
-}
+pub fn RemoveBySource(b: Box, source: string) -> int32 { return b.RemoveBySource(source); }
 
-pub fn ClearStatModifiers(b: Box, statId: string) -> int32 {
-    b.LastError = "";
-    var removed: int32 = 0;
-    var i: int32 = b.Mods.Len() - 1;
-    while (i >= 0) {
-        let m = b.Mods.Get(i);
-        if (m.StatId == statId) {
-            b.Events.Push("remove_mod:" + m.StatId + ":" + m.Kind + ":" + ToString(m.Value));
-            b.Mods.Remove(i);
-            removed += 1;
-        }
-        i -= 1;
-    }
-    if (removed > 0) { b.Events.Push("clear:" + statId); }
-    return removed;
-}
+pub fn ClearStatModifiers(b: Box, statId: string) -> int32 { return b.ClearStatModifiers(statId); }
 
 pub fn ModifierCount(b: Box, statId: string) -> int32 {
     var n: int32 = 0;
@@ -195,37 +249,6 @@ pub fn Effective(b: Box, id: string) -> int64 {
     return SummaryOf(b, id).Value;
 }
 
-pub fn DrainEvents(b: Box) -> List<string> {
-    let out: List<string> = List.New();
-    var i: int32 = 0;
-    while (i < b.Events.Len()) { out.Push(b.Events.Get(i)); i += 1; }
-    b.Events = List.New();
-    return out;
-}
+pub fn DrainEvents(b: Box) -> List<string> { return b.DrainEvents(); }
 
-pub fn LoadConfig(b: Box, json: string) -> bool {
-    b.LastError = "";
-    let d = wjson.Parse(json);
-    if (!d.Ok) { b.LastError = "invalid_json"; return false; }
-    if (wjson.KindOf(d.Root) != "object") { b.LastError = "not_object"; return false; }
-    let stats = wjson.Get(d.Root, "stats");
-    if (wjson.KindOf(stats) != "array" || wjson.Len(stats) <= 0) { b.LastError = "missing_stats"; return false; }
-    var i: int32 = 0;
-    while (i < wjson.Len(stats)) {
-        let sj = wjson.At(stats, i);
-        let ok = AddDef(b, wjson.AsString(wjson.Get(sj, "id")), wjson.AsString(wjson.Get(sj, "name")),
-            wjson.AsInt(wjson.Get(sj, "default")), wjson.AsInt(wjson.Get(sj, "min")), wjson.AsInt(wjson.Get(sj, "max")));
-        if (!ok) { return false; }
-        let mods = wjson.Get(sj, "modifiers");
-        if (wjson.KindOf(mods) == "array") {
-            var k: int32 = 0;
-            while (k < wjson.Len(mods)) {
-                let mj = wjson.At(mods, k);
-                if (AddModifier(b, wjson.AsString(wjson.Get(sj, "id")), wjson.AsString(wjson.Get(mj, "kind")), wjson.AsInt(wjson.Get(mj, "value")), wjson.AsString(wjson.Get(mj, "source"))) == 0) { return false; }
-                k += 1;
-            }
-        }
-        i += 1;
-    }
-    return true;
-}
+pub fn LoadConfig(b: Box, json: string) -> bool { return b.LoadConfig(json); }

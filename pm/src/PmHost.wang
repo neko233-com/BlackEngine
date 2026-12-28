@@ -10,8 +10,36 @@ fn Found(text:string)->Snapshot{
 }
 fn K(name:string)->ptr{return Ptr.Resolve("kernel32.dll",name);}
 fn Close(h:ptr){Ptr.CallI32(K("CloseHandle"),h);}
+class ListptrWriter {
+    handles: List<ptr>;
+
+    fn CloseAll() {
+        while(self.handles.Len()>0){Close(self.handles.Pop());}
+    }
+
+    fn Pin(path: string, dir: bool, buf: ptr, discard: bool) -> bool {
+        let name=Wide(path);
+        if(Ptr.IsNull(name)){return false;}
+        var access:int64= -2147483648;var share:int64=1;var flags:int64=2097280;
+        if(dir){access=128;share=3;flags=35651584;}
+        if(discard){access= -2147418112;share=0;}
+        let h=Ptr.CallPtr(K("CreateFileW"),name,access,share,0,3,flags,0);
+        Ptr.Free(name);
+        Ptr.StorePtr(buf,h);
+        if(Ptr.LoadI64(buf)== -1){return false;}
+        self.handles.Push(h);
+        if(Ptr.CallI32(K("GetFileType"),h)!=1){return false;}
+        if(Ptr.CallI32(K("GetFileInformationByHandle"),h,buf)==0){return false;}
+        let attrs=Ptr.LoadI32(buf);
+        if(attrs/1024%2!=0 || (attrs/16%2==1)!=dir || (!dir && Ptr.LoadI32(Ptr.Add(buf,40))!=1)){return false;}
+        let n=Ptr.CallI32(K("GetFinalPathNameByHandleW"),h,buf,4096,0);
+        return n>0 && n<4096 && Utf8(buf).ToLower()=="\\\\?\\"+path.ToLower();
+    }
+}
+
 fn CloseAll(handles:List<ptr>){
-    while(handles.Len()>0){Close(handles.Pop());}
+    let writer = new ListptrWriter { handles: handles };
+    writer.CloseAll();
 }
 
 // Ptr.ReadCstr on Windows is bounded. Use only private buffers with 4 bytes
@@ -147,22 +175,8 @@ pub fn Absolute(path:string)->string{
 // Pin each directory and verify the path actually reached by the handle.
 // File handles deny write/delete sharing and must have exactly one link.
 fn Pin(handles:List<ptr>,path:string,dir:bool,buf:ptr,discard:bool)->bool{
-    let name=Wide(path);
-    if(Ptr.IsNull(name)){return false;}
-    var access:int64= -2147483648;var share:int64=1;var flags:int64=2097280;
-    if(dir){access=128;share=3;flags=35651584;}
-    if(discard){access= -2147418112;share=0;}
-    let h=Ptr.CallPtr(K("CreateFileW"),name,access,share,0,3,flags,0);
-    Ptr.Free(name);
-    Ptr.StorePtr(buf,h);
-    if(Ptr.LoadI64(buf)== -1){return false;}
-    handles.Push(h);
-    if(Ptr.CallI32(K("GetFileType"),h)!=1){return false;}
-    if(Ptr.CallI32(K("GetFileInformationByHandle"),h,buf)==0){return false;}
-    let attrs=Ptr.LoadI32(buf);
-    if(attrs/1024%2!=0 || (attrs/16%2==1)!=dir || (!dir && Ptr.LoadI32(Ptr.Add(buf,40))!=1)){return false;}
-    let n=Ptr.CallI32(K("GetFinalPathNameByHandleW"),h,buf,4096,0);
-    return n>0 && n<4096 && Utf8(buf).ToLower()=="\\\\?\\"+path.ToLower();
+    let writer = new ListptrWriter { handles: handles };
+    return writer.Pin(path, dir, buf, discard);
 }
 fn Hold(handles:List<ptr>,path:string,dir:bool,buf:ptr)->bool{
     if(!Clean(path)){return false;}
@@ -480,19 +494,28 @@ fn EdgeWindow(hwnd:int64,app:string,buf:ptr)->bool{
     let ok=Ptr.CallI32(K("QueryFullProcessImageNameW"),process,0,buf,size)!=0 && Utf8(buf).ToLower()==app.ToLower();
     Close(process);return ok;
 }
-fn Windows(before:List<int64>,className:ptr,app:string,buf:ptr)->int64{
-    var handle:int64=0;var count:int32=0;
-    while(count<512){
-        handle=Ptr.CallI64(User("FindWindowExW"),0,handle,className,0);
-        if(handle==0){break;}
-        count+=1;
-        if(Ptr.CallI32(User("IsWindowVisible"),handle)==0){continue;}
-        if(app==""){before.Push(handle);continue;}
-        var j:int32=0;
-        while(j<before.Len() && before.Get(j)!=handle){j+=1;}
-        if(j==before.Len() && EdgeWindow(handle,app,buf)){return handle;}
+class IntBufferWriter {
+    before: List<int64>;
+
+    fn Windows(className: ptr, app: string, buf: ptr) -> int64 {
+        var handle:int64=0;var count:int32=0;
+        while(count<512){
+            handle=Ptr.CallI64(User("FindWindowExW"),0,handle,className,0);
+            if(handle==0){break;}
+            count+=1;
+            if(Ptr.CallI32(User("IsWindowVisible"),handle)==0){continue;}
+            if(app==""){self.before.Push(handle);continue;}
+            var j:int32=0;
+            while(j<self.before.Len() && self.before.Get(j)!=handle){j+=1;}
+            if(j==self.before.Len() && EdgeWindow(handle,app,buf)){return handle;}
+        }
+        return 0;
     }
-    return 0;
+}
+
+fn Windows(before:List<int64>,className:ptr,app:string,buf:ptr)->int64{
+    let writer = new IntBufferWriter { before: before };
+    return writer.Windows(className, app, buf);
 }
 fn Launch(app:string,path:string,buf:ptr)->int64{
     // Direct CreateProcessW, no shell, file association, PATH or URL handler.

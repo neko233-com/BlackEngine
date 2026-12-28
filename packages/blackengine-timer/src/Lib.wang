@@ -22,7 +22,13 @@ pub class TimerEvent {
     AtMs: int64;
 }
 
+class BoxStorage {
+    Timers: List<TimerEntry>;
+    Events: List<TimerEvent>;
+}
+
 pub class Box {
+    shared: Rc<BoxStorage>;
     Timers: List<TimerEntry>;
     NextId: int32;
     TimeScalePercent: int32;
@@ -30,47 +36,159 @@ pub class Box {
     ElapsedMs: int64;
     Events: List<TimerEvent>;
     LastError: string;
+
+    fn Once(owner: string, delayMs: int64) -> int32 {
+        self.LastError = "";
+        if (delayMs < 0) { self.LastError = "bad_delay"; return 0; }
+        let id: int32 = self.NextId;
+        self.NextId += 1;
+        self.Timers.Push(new TimerEntry { Id: id, Owner: owner, Kind: "once", IntervalMs: 0, RemainingMs: delayMs, FiredCount: 0, Paused: false, Alive: true });
+        return id;
+    }
+
+    fn Repeat(owner: string, intervalMs: int64, initialDelayMs: int64) -> int32 {
+        self.LastError = "";
+        if (intervalMs <= 0 || initialDelayMs < 0) { self.LastError = "bad_interval"; return 0; }
+        let id: int32 = self.NextId;
+        self.NextId += 1;
+        self.Timers.Push(new TimerEntry { Id: id, Owner: owner, Kind: "repeat", IntervalMs: intervalMs, RemainingMs: initialDelayMs, FiredCount: 0, Paused: false, Alive: true });
+        return id;
+    }
+
+    fn Cancel(id: int32) -> bool {
+        self.LastError = "";
+        let t = Find(self, id);
+        if (t.Id == 0 || !t.Alive) { self.LastError = "unknown_timer"; return false; }
+        t.Alive = false;
+        return true;
+    }
+
+    fn SetPaused(id: int32, paused: bool) -> bool {
+        self.LastError = "";
+        let t = Find(self, id);
+        if (t.Id == 0 || !t.Alive) { self.LastError = "unknown_timer"; return false; }
+        t.Paused = paused;
+        return true;
+    }
+
+    fn SetOwnerPaused(owner: string, paused: bool) -> int32 {
+        self.LastError = "";
+        var changed: int32 = 0;
+        var i: int32 = 0;
+        while (i < self.Timers.Len()) {
+            let t = self.Timers.Get(i);
+            if (t.Alive && t.Owner == owner && t.Paused != paused) {
+                t.Paused = paused;
+                changed += 1;
+            }
+            i += 1;
+        }
+        return changed;
+    }
+
+    fn PauseAll(paused: bool) {
+        self.PausedAll = paused;
+    }
+
+    fn SetTimeScale(percent: int32) -> bool {
+        self.LastError = "";
+        if (percent < 0 || percent > 1000) { self.LastError = "bad_scale"; return false; }
+        self.TimeScalePercent = percent;
+        return true;
+    }
+
+    fn Update(dtMs: int64) -> int32 {
+        self.LastError = "";
+        var dt: int64 = dtMs;
+        if (dt < 0) { dt = 0; }
+        let scaled: int64 = dt * (self.TimeScalePercent as int64) / 100;
+        self.ElapsedMs += scaled;
+        if (self.PausedAll) { return 0; }
+        var fired: int32 = 0;
+        var i: int32 = 0;
+        while (i < self.Timers.Len()) {
+            let t = self.Timers.Get(i);
+            if (t.Alive && !t.Paused) {
+                t.RemainingMs -= scaled;
+                var guard: int32 = 0;
+                while (t.Alive && t.RemainingMs <= 0 && guard < 1000) {
+                    t.FiredCount += 1;
+                    self.Events.Push(new TimerEvent { TimerId: t.Id, Owner: t.Owner, Kind: t.Kind, Count: t.FiredCount, AtMs: self.ElapsedMs });
+                    fired += 1;
+                    if (t.Kind == "once") {
+                        t.Alive = false;
+                    } else {
+                        t.RemainingMs += t.IntervalMs;
+                    }
+                    guard += 1;
+                }
+            }
+            i += 1;
+        }
+        return fired;
+    }
+
+    fn DrainEvents() -> List<TimerEvent> {
+        let out: List<TimerEvent> = List.New();
+        var i: int32 = 0;
+        while (i < self.shared.Get().Events.Len()) { out.Push(self.shared.Get().Events.Get(i)); i += 1; }
+        self.shared.Get().Events.Clear();
+        return out;
+    }
+
+    fn LoadConfig(json: string) -> bool {
+        self.LastError = "";
+        let d = wjson.Parse(json);
+        if (!d.Ok) { self.LastError = "invalid_json"; return false; }
+        if (wjson.KindOf(d.Root) != "object") { self.LastError = "not_object"; return false; }
+        let timers = wjson.Get(d.Root, "timers");
+        if (wjson.KindOf(timers) != "array" || wjson.Len(timers) <= 0) { self.LastError = "missing_timers"; return false; }
+        let scaleJ = wjson.Get(d.Root, "timeScalePercent");
+        if (wjson.KindOf(scaleJ) == "number") {
+            if (!SetTimeScale(self, wjson.AsInt(scaleJ) as int32)) { return false; }
+        }
+        var i: int32 = 0;
+        while (i < wjson.Len(timers)) {
+            let tj = wjson.At(timers, i);
+            let kind: string = wjson.AsString(wjson.Get(tj, "kind"));
+            let owner: string = wjson.AsString(wjson.Get(tj, "owner"));
+            if (kind == "once") {
+                let delay: int64 = wjson.AsInt(wjson.Get(tj, "delayMs"));
+                if (Once(self, owner, delay) == 0) { return false; }
+            } else if (kind == "repeat") {
+                let interval: int64 = wjson.AsInt(wjson.Get(tj, "intervalMs"));
+                let initial: int64 = wjson.AsInt(wjson.Get(tj, "initialDelayMs"));
+                if (Repeat(self, owner, interval, initial) == 0) { return false; }
+            } else {
+                self.LastError = "bad_timer_kind";
+                return false;
+            }
+            i += 1;
+        }
+        return true;
+    }
 }
 
 pub fn New() -> Box {
-    return new Box { Timers: List.New(), NextId: 1, TimeScalePercent: 100, PausedAll: false, ElapsedMs: 0, Events: List.New(), LastError: "" };
+    let boxStorage = new BoxStorage { Timers: List.New(), Events: List.New() };
+    return new Box { shared: Rc.New(boxStorage), Timers: boxStorage.Timers, NextId: 1, TimeScalePercent: 100, PausedAll: false, ElapsedMs: 0, Events: boxStorage.Events, LastError: "" };
 }
 
 pub fn Find(b: Box, id: int32) -> TimerEntry {
     var i: int32 = 0;
     while (i < b.Timers.Len()) {
-        let t = b.Timers.Get(i);
+        let t = b.shared.Get().Timers.Get(i);
         if (t.Id == id) { return t; }
         i += 1;
     }
     return new TimerEntry { Id: 0, Owner: "", Kind: "", IntervalMs: 0, RemainingMs: 0, FiredCount: 0, Paused: false, Alive: false };
 }
 
-pub fn Once(b: Box, owner: string, delayMs: int64) -> int32 {
-    b.LastError = "";
-    if (delayMs < 0) { b.LastError = "bad_delay"; return 0; }
-    let id: int32 = b.NextId;
-    b.NextId += 1;
-    b.Timers.Push(new TimerEntry { Id: id, Owner: owner, Kind: "once", IntervalMs: 0, RemainingMs: delayMs, FiredCount: 0, Paused: false, Alive: true });
-    return id;
-}
+pub fn Once(b: Box, owner: string, delayMs: int64) -> int32 { return b.Once(owner, delayMs); }
 
-pub fn Repeat(b: Box, owner: string, intervalMs: int64, initialDelayMs: int64) -> int32 {
-    b.LastError = "";
-    if (intervalMs <= 0 || initialDelayMs < 0) { b.LastError = "bad_interval"; return 0; }
-    let id: int32 = b.NextId;
-    b.NextId += 1;
-    b.Timers.Push(new TimerEntry { Id: id, Owner: owner, Kind: "repeat", IntervalMs: intervalMs, RemainingMs: initialDelayMs, FiredCount: 0, Paused: false, Alive: true });
-    return id;
-}
+pub fn Repeat(b: Box, owner: string, intervalMs: int64, initialDelayMs: int64) -> int32 { return b.Repeat(owner, intervalMs, initialDelayMs); }
 
-pub fn Cancel(b: Box, id: int32) -> bool {
-    b.LastError = "";
-    let t = Find(b, id);
-    if (t.Id == 0 || !t.Alive) { b.LastError = "unknown_timer"; return false; }
-    t.Alive = false;
-    return true;
-}
+pub fn Cancel(b: Box, id: int32) -> bool { return b.Cancel(id); }
 
 pub fn IsActive(b: Box, id: int32) -> bool {
     let t = Find(b, id);
@@ -93,112 +211,21 @@ pub fn ActiveCount(b: Box) -> int32 {
     return n;
 }
 
-fn SetPaused(b: Box, id: int32, paused: bool) -> bool {
-    b.LastError = "";
-    let t = Find(b, id);
-    if (t.Id == 0 || !t.Alive) { b.LastError = "unknown_timer"; return false; }
-    t.Paused = paused;
-    return true;
-}
+fn SetPaused(b: Box, id: int32, paused: bool) -> bool { return b.SetPaused(id, paused); }
 
 pub fn Pause(b: Box, id: int32) -> bool { return SetPaused(b, id, true); }
 pub fn Resume(b: Box, id: int32) -> bool { return SetPaused(b, id, false); }
 
-pub fn SetOwnerPaused(b: Box, owner: string, paused: bool) -> int32 {
-    b.LastError = "";
-    var changed: int32 = 0;
-    var i: int32 = 0;
-    while (i < b.Timers.Len()) {
-        let t = b.Timers.Get(i);
-        if (t.Alive && t.Owner == owner && t.Paused != paused) {
-            t.Paused = paused;
-            changed += 1;
-        }
-        i += 1;
-    }
-    return changed;
-}
+pub fn SetOwnerPaused(b: Box, owner: string, paused: bool) -> int32 { return b.SetOwnerPaused(owner, paused); }
 
-pub fn PauseAll(b: Box, paused: bool) {
-    b.PausedAll = paused;
-}
+pub fn PauseAll(b: Box, paused: bool) { b.PauseAll(paused); }
 
 pub fn IsPausedAll(b: Box) -> bool { return b.PausedAll; }
 
-pub fn SetTimeScale(b: Box, percent: int32) -> bool {
-    b.LastError = "";
-    if (percent < 0 || percent > 1000) { b.LastError = "bad_scale"; return false; }
-    b.TimeScalePercent = percent;
-    return true;
-}
+pub fn SetTimeScale(b: Box, percent: int32) -> bool { return b.SetTimeScale(percent); }
 
-pub fn Update(b: Box, dtMs: int64) -> int32 {
-    b.LastError = "";
-    var dt: int64 = dtMs;
-    if (dt < 0) { dt = 0; }
-    let scaled: int64 = dt * (b.TimeScalePercent as int64) / 100;
-    b.ElapsedMs += scaled;
-    if (b.PausedAll) { return 0; }
-    var fired: int32 = 0;
-    var i: int32 = 0;
-    while (i < b.Timers.Len()) {
-        let t = b.Timers.Get(i);
-        if (t.Alive && !t.Paused) {
-            t.RemainingMs -= scaled;
-            var guard: int32 = 0;
-            while (t.Alive && t.RemainingMs <= 0 && guard < 1000) {
-                t.FiredCount += 1;
-                b.Events.Push(new TimerEvent { TimerId: t.Id, Owner: t.Owner, Kind: t.Kind, Count: t.FiredCount, AtMs: b.ElapsedMs });
-                fired += 1;
-                if (t.Kind == "once") {
-                    t.Alive = false;
-                } else {
-                    t.RemainingMs += t.IntervalMs;
-                }
-                guard += 1;
-            }
-        }
-        i += 1;
-    }
-    return fired;
-}
+pub fn Update(b: Box, dtMs: int64) -> int32 { return b.Update(dtMs); }
 
-pub fn DrainEvents(b: Box) -> List<TimerEvent> {
-    let out: List<TimerEvent> = List.New();
-    var i: int32 = 0;
-    while (i < b.Events.Len()) { out.Push(b.Events.Get(i)); i += 1; }
-    b.Events = List.New();
-    return out;
-}
+pub fn DrainEvents(b: Box) -> List<TimerEvent> { return b.DrainEvents(); }
 
-pub fn LoadConfig(b: Box, json: string) -> bool {
-    b.LastError = "";
-    let d = wjson.Parse(json);
-    if (!d.Ok) { b.LastError = "invalid_json"; return false; }
-    if (wjson.KindOf(d.Root) != "object") { b.LastError = "not_object"; return false; }
-    let timers = wjson.Get(d.Root, "timers");
-    if (wjson.KindOf(timers) != "array" || wjson.Len(timers) <= 0) { b.LastError = "missing_timers"; return false; }
-    let scaleJ = wjson.Get(d.Root, "timeScalePercent");
-    if (wjson.KindOf(scaleJ) == "number") {
-        if (!SetTimeScale(b, wjson.AsInt(scaleJ) as int32)) { return false; }
-    }
-    var i: int32 = 0;
-    while (i < wjson.Len(timers)) {
-        let tj = wjson.At(timers, i);
-        let kind: string = wjson.AsString(wjson.Get(tj, "kind"));
-        let owner: string = wjson.AsString(wjson.Get(tj, "owner"));
-        if (kind == "once") {
-            let delay: int64 = wjson.AsInt(wjson.Get(tj, "delayMs"));
-            if (Once(b, owner, delay) == 0) { return false; }
-        } else if (kind == "repeat") {
-            let interval: int64 = wjson.AsInt(wjson.Get(tj, "intervalMs"));
-            let initial: int64 = wjson.AsInt(wjson.Get(tj, "initialDelayMs"));
-            if (Repeat(b, owner, interval, initial) == 0) { return false; }
-        } else {
-            b.LastError = "bad_timer_kind";
-            return false;
-        }
-        i += 1;
-    }
-    return true;
-}
+pub fn LoadConfig(b: Box, json: string) -> bool { return b.LoadConfig(json); }

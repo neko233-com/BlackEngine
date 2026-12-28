@@ -19,6 +19,127 @@ pub class Connection {
     LastPeerStreamId: int32;
     GoAway: bool;
     Streams: List<StreamWindow>;
+
+    fn OpenStream() -> int32 {
+        if (self.GoAway) { return -1; }
+        let id: int32 = self.NextStreamId;
+        self.NextStreamId += 2;
+        self.Streams.Push(new StreamWindow { Id: id, SendWindow: self.InitialPeerWindow, RecvWindow: self.RecvWindow, State: "open" });
+        return id;
+    }
+
+    fn AcceptPeerStream(streamId: int32) -> string {
+        if (streamId <= 0 || streamId % 2 == 0) { return "invalid_client_stream_id"; }
+        if (streamId <= self.LastPeerStreamId) { return "stream_id_not_monotonic"; }
+        self.LastPeerStreamId = streamId;
+        self.Streams.Push(new StreamWindow { Id: streamId, SendWindow: self.InitialPeerWindow, RecvWindow: self.RecvWindow, State: "open" });
+        return "";
+    }
+
+    fn CloseStream(streamId: int32) -> string {
+        let idx: int32 = Find(self, streamId);
+        if (idx < 0) { return "unknown_stream"; }
+        self.Streams.Get(idx).State = "closed";
+        return "";
+    }
+
+    fn ResetStream(streamId: int32) -> string {
+        let idx: int32 = Find(self, streamId);
+        if (idx < 0) { return "unknown_stream"; }
+        self.Streams.Get(idx).State = "reset";
+        return "";
+    }
+
+    fn ApplyWindowUpdate(streamId: int32, increment: int32) -> string {
+        if (increment <= 0) { return "zero_window_increment"; }
+        if (streamId == 0) {
+            if (self.SendWindow + increment > 2147483647) { return "window_overflow"; }
+            self.SendWindow += increment;
+            return "";
+        }
+        let idx: int32 = Find(self, streamId);
+        if (idx < 0) { return "unknown_stream"; }
+        let s = self.Streams.Get(idx);
+        if (s.State != "open") { return "stream_not_open"; }
+        if (s.SendWindow + increment > 2147483647) { return "window_overflow"; }
+        s.SendWindow += increment;
+        return "";
+    }
+
+    fn ApplyPeerInitialWindow(newSize: int32) -> string {
+        if (newSize < 0 || newSize > 2147483647) { return "invalid_initial_window"; }
+        let delta: int32 = newSize - self.InitialPeerWindow;
+        var i: int32 = 0;
+        while (i < self.Streams.Len()) {
+            let s = self.Streams.Get(i);
+            if (s.State == "open") {
+                let next: int32 = s.SendWindow + delta;
+                if (next > 2147483647) { return "window_overflow"; }
+                s.SendWindow = next;
+            }
+            i += 1;
+        }
+        self.InitialPeerWindow = newSize;
+        return "";
+    }
+
+    fn SetPeerMaxFrameSize(size: int32) -> string {
+        if (size < 16384 || size > 16777215) { return "invalid_max_frame_size"; }
+        self.PeerMaxFrameSize = size;
+        return "";
+    }
+
+    fn GrantSend(streamId: int32, wantBytes: int32) -> int32 {
+        if (self.GoAway) { return -4; }
+        let idx: int32 = Find(self, streamId);
+        if (idx < 0) { return -1; }
+        let s = self.Streams.Get(idx);
+        if (s.State != "open") { return -2; }
+        if (wantBytes <= 0) { return 0; }
+        if (self.SendWindow <= 0) { return -4; }
+        if (s.SendWindow <= 0) { return -3; }
+        var grant: int32 = wantBytes;
+        if (grant > self.SendWindow) { grant = self.SendWindow; }
+        if (grant > s.SendWindow) { grant = s.SendWindow; }
+        if (grant > self.PeerMaxFrameSize) { grant = self.PeerMaxFrameSize; }
+        self.SendWindow -= grant;
+        s.SendWindow -= grant;
+        return grant;
+    }
+
+    fn ConsumeRecv(streamId: int32, bytesIn: int32) -> string {
+        if (bytesIn <= 0) { return "invalid_bytes"; }
+        if (bytesIn > self.RecvWindow) { return "connection_flow_control_violation"; }
+        self.RecvWindow -= bytesIn;
+        if (streamId == 0) { return ""; }
+        let idx: int32 = Find(self, streamId);
+        if (idx < 0) { return "unknown_stream"; }
+        let s = self.Streams.Get(idx);
+        if (s.State != "open") { return "stream_not_open"; }
+        if (bytesIn > s.RecvWindow) { return "stream_flow_control_violation"; }
+        s.RecvWindow -= bytesIn;
+        return "";
+    }
+
+    fn ReplenishRecv(streamId: int32, increment: int32) -> string {
+        if (increment <= 0) { return "zero_window_increment"; }
+        if (streamId == 0) {
+            self.RecvWindow += increment;
+            return "";
+        }
+        let idx: int32 = Find(self, streamId);
+        if (idx < 0) { return "unknown_stream"; }
+        self.Streams.Get(idx).RecvWindow += increment;
+        return "";
+    }
+
+    fn StartGoAway(lastStreamId: int32) -> string {
+        if (self.GoAway) { return "already_goaway"; }
+        if (lastStreamId < 0) { return "invalid_last_stream_id"; }
+        self.GoAway = true;
+        self.LastPeerStreamId = lastStreamId;
+        return "";
+    }
 }
 
 pub fn NewConnection() -> Connection {
@@ -44,128 +165,29 @@ fn Find(conn: Connection, streamId: int32) -> int32 {
     return -1;
 }
 
-pub fn OpenStream(conn: Connection) -> int32 {
-    if (conn.GoAway) { return -1; }
-    let id: int32 = conn.NextStreamId;
-    conn.NextStreamId += 2;
-    conn.Streams.Push(new StreamWindow { Id: id, SendWindow: conn.InitialPeerWindow, RecvWindow: conn.RecvWindow, State: "open" });
-    return id;
-}
+pub fn OpenStream(conn: Connection) -> int32 { return conn.OpenStream(); }
 
-pub fn AcceptPeerStream(conn: Connection, streamId: int32) -> string {
-    if (streamId <= 0 || streamId % 2 == 0) { return "invalid_client_stream_id"; }
-    if (streamId <= conn.LastPeerStreamId) { return "stream_id_not_monotonic"; }
-    conn.LastPeerStreamId = streamId;
-    conn.Streams.Push(new StreamWindow { Id: streamId, SendWindow: conn.InitialPeerWindow, RecvWindow: conn.RecvWindow, State: "open" });
-    return "";
-}
+pub fn AcceptPeerStream(conn: Connection, streamId: int32) -> string { return conn.AcceptPeerStream(streamId); }
 
-pub fn CloseStream(conn: Connection, streamId: int32) -> string {
-    let idx: int32 = Find(conn, streamId);
-    if (idx < 0) { return "unknown_stream"; }
-    conn.Streams.Get(idx).State = "closed";
-    return "";
-}
+pub fn CloseStream(conn: Connection, streamId: int32) -> string { return conn.CloseStream(streamId); }
 
-pub fn ResetStream(conn: Connection, streamId: int32) -> string {
-    let idx: int32 = Find(conn, streamId);
-    if (idx < 0) { return "unknown_stream"; }
-    conn.Streams.Get(idx).State = "reset";
-    return "";
-}
+pub fn ResetStream(conn: Connection, streamId: int32) -> string { return conn.ResetStream(streamId); }
 
-pub fn ApplyWindowUpdate(conn: Connection, streamId: int32, increment: int32) -> string {
-    if (increment <= 0) { return "zero_window_increment"; }
-    if (streamId == 0) {
-        if (conn.SendWindow + increment > 2147483647) { return "window_overflow"; }
-        conn.SendWindow += increment;
-        return "";
-    }
-    let idx: int32 = Find(conn, streamId);
-    if (idx < 0) { return "unknown_stream"; }
-    let s = conn.Streams.Get(idx);
-    if (s.State != "open") { return "stream_not_open"; }
-    if (s.SendWindow + increment > 2147483647) { return "window_overflow"; }
-    s.SendWindow += increment;
-    return "";
-}
+pub fn ApplyWindowUpdate(conn: Connection, streamId: int32, increment: int32) -> string { return conn.ApplyWindowUpdate(streamId, increment); }
 
-pub fn ApplyPeerInitialWindow(conn: Connection, newSize: int32) -> string {
-    if (newSize < 0 || newSize > 2147483647) { return "invalid_initial_window"; }
-    let delta: int32 = newSize - conn.InitialPeerWindow;
-    var i: int32 = 0;
-    while (i < conn.Streams.Len()) {
-        let s = conn.Streams.Get(i);
-        if (s.State == "open") {
-            let next: int32 = s.SendWindow + delta;
-            if (next > 2147483647) { return "window_overflow"; }
-            s.SendWindow = next;
-        }
-        i += 1;
-    }
-    conn.InitialPeerWindow = newSize;
-    return "";
-}
+pub fn ApplyPeerInitialWindow(conn: Connection, newSize: int32) -> string { return conn.ApplyPeerInitialWindow(newSize); }
 
-pub fn SetPeerMaxFrameSize(conn: Connection, size: int32) -> string {
-    if (size < 16384 || size > 16777215) { return "invalid_max_frame_size"; }
-    conn.PeerMaxFrameSize = size;
-    return "";
-}
+pub fn SetPeerMaxFrameSize(conn: Connection, size: int32) -> string { return conn.SetPeerMaxFrameSize(size); }
 
 // Returns the number of payload bytes allowed now, or a negative error code:
 // -1 unknown stream, -2 stream closed, -3 zero window, -4 connection blocked.
-pub fn GrantSend(conn: Connection, streamId: int32, wantBytes: int32) -> int32 {
-    if (conn.GoAway) { return -4; }
-    let idx: int32 = Find(conn, streamId);
-    if (idx < 0) { return -1; }
-    let s = conn.Streams.Get(idx);
-    if (s.State != "open") { return -2; }
-    if (wantBytes <= 0) { return 0; }
-    if (conn.SendWindow <= 0) { return -4; }
-    if (s.SendWindow <= 0) { return -3; }
-    var grant: int32 = wantBytes;
-    if (grant > conn.SendWindow) { grant = conn.SendWindow; }
-    if (grant > s.SendWindow) { grant = s.SendWindow; }
-    if (grant > conn.PeerMaxFrameSize) { grant = conn.PeerMaxFrameSize; }
-    conn.SendWindow -= grant;
-    s.SendWindow -= grant;
-    return grant;
-}
+pub fn GrantSend(conn: Connection, streamId: int32, wantBytes: int32) -> int32 { return conn.GrantSend(streamId, wantBytes); }
 
-pub fn ConsumeRecv(conn: Connection, streamId: int32, bytesIn: int32) -> string {
-    if (bytesIn <= 0) { return "invalid_bytes"; }
-    if (bytesIn > conn.RecvWindow) { return "connection_flow_control_violation"; }
-    conn.RecvWindow -= bytesIn;
-    if (streamId == 0) { return ""; }
-    let idx: int32 = Find(conn, streamId);
-    if (idx < 0) { return "unknown_stream"; }
-    let s = conn.Streams.Get(idx);
-    if (s.State != "open") { return "stream_not_open"; }
-    if (bytesIn > s.RecvWindow) { return "stream_flow_control_violation"; }
-    s.RecvWindow -= bytesIn;
-    return "";
-}
+pub fn ConsumeRecv(conn: Connection, streamId: int32, bytesIn: int32) -> string { return conn.ConsumeRecv(streamId, bytesIn); }
 
-pub fn ReplenishRecv(conn: Connection, streamId: int32, increment: int32) -> string {
-    if (increment <= 0) { return "zero_window_increment"; }
-    if (streamId == 0) {
-        conn.RecvWindow += increment;
-        return "";
-    }
-    let idx: int32 = Find(conn, streamId);
-    if (idx < 0) { return "unknown_stream"; }
-    conn.Streams.Get(idx).RecvWindow += increment;
-    return "";
-}
+pub fn ReplenishRecv(conn: Connection, streamId: int32, increment: int32) -> string { return conn.ReplenishRecv(streamId, increment); }
 
-pub fn StartGoAway(conn: Connection, lastStreamId: int32) -> string {
-    if (conn.GoAway) { return "already_goaway"; }
-    if (lastStreamId < 0) { return "invalid_last_stream_id"; }
-    conn.GoAway = true;
-    conn.LastPeerStreamId = lastStreamId;
-    return "";
-}
+pub fn StartGoAway(conn: Connection, lastStreamId: int32) -> string { return conn.StartGoAway(lastStreamId); }
 
 pub fn ActiveStreamCount(conn: Connection) -> int32 {
     var n: int32 = 0;

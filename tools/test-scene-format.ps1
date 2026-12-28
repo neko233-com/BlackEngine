@@ -7,6 +7,8 @@ Push-Location $root
 try {
     . ./scripts/guard.ps1
     $w = Get-Wang
+    . ./scripts/scene-fixtures.ps1
+    Initialize-BeSceneFixtures $root
     Invoke-BeProcess $w @("check", "src/core/SceneFormat.wang", "--ownership") 60 -SlotWaitSeconds 30 | Out-Null
     Invoke-BeProcess $w @("check", "src/tools/ConvertBem3.wang", "--ownership") 60 -SlotWaitSeconds 30 | Out-Null
     $vm = @(Invoke-BeProcess $w @("test", "tests/SceneFormat.test.wang", "-j", "1") 180 -SlotWaitSeconds 30) -join "`n"

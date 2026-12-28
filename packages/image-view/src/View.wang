@@ -2,9 +2,24 @@
 import "../../../src/core/Image.wang" as image;
 @Version("1")
 
+class FramePair { a:image.Image; b:image.Image; }
+
 pub class Camera {
+    buffers:Rc<FramePair>;
     ok:bool; front:image.Image; back:image.Image;
     paused:bool; once:bool; serial:int64;
+
+    fn Request(){if(self.ok){self.once=true;}}
+
+    fn Publish()->bool{
+        if(!Wants(self) || !Valid(self.back) || !Valid(self.front) || self.front.w!=self.back.w ||
+            self.front.h!=self.back.h || Shared(self.back,self.front)){return false;}
+        let pair=self.buffers.Get();
+        if(self.serial%2==0){self.front=pair.b;self.back=pair.a;}
+        else {self.front=pair.a;self.back=pair.b;}
+        self.once=false;self.serial+=1;
+        return true;
+    }
 }
 fn Size(w:int64,h:int64)->bool{
     return w>0 && h>0 && w<=65536 && h<=65536 && w*h<=16777216;
@@ -16,37 +31,46 @@ pub fn Camera(w:int64,h:int64)->Camera{
     let ok=Size(w,h);
     var width:int64=0;var height:int64=0;
     if(ok){width=w;height=h;}
-    return new Camera{ok:ok,front:image.ImageNew(width,height),back:image.ImageNew(width,height),
+    let pair=new FramePair{a:image.ImageNew(width,height),b:image.ImageNew(width,height)};
+    return new Camera{buffers:Rc.New(pair),ok:ok,front:pair.a,back:pair.b,
         paused:false,once:false,serial:0};
 }
 pub fn Wants(c:Camera)->bool{return c.ok && (!c.paused || c.once);}
-pub fn Request(c:Camera){if(c.ok){c.once=true;}}
+pub fn Request(c:Camera){ c.Request(); }
+class ImageWriter {
+    dst: image.Image;
+
+    fn Shared(src: image.Image) -> bool {
+        if(self.dst.rgb.Len()==0 || self.dst.rgb.Len()!=src.rgb.Len()){return false;}
+        let old=self.dst.rgb.Get(0);
+        if(old!=src.rgb.Get(0)){return false;}
+        var mark:int64=0;if(old==0){mark=1;}
+        self.dst.rgb.Set(0,mark);let alias=src.rgb.Get(0)==mark;self.dst.rgb.Set(0,old);
+        return alias;
+    }
+
+    fn Grab(c: Camera) -> bool {
+        if(!c.ok || c.serial==0 || !Valid(c.front) || !Valid(self.dst) || Shared(self.dst,c.front) || Shared(self.dst,c.back) ||
+            self.dst.w!=c.front.w || self.dst.h!=c.front.h){return false;}
+        var i:int32=0;
+        while(i<self.dst.rgb.Len()){self.dst.rgb.Set(i,c.front.rgb.Get(i));i+=1;}
+        i=0;
+        while(i<self.dst.depth.Len()){self.dst.depth.Set(i,c.front.depth.Get(i));i+=1;}
+        return true;
+    }
+}
+
 // Wang VM equality compares image contents. Probe the writable destination,
 // restoring it immediately, to reject shared RGB storage in constant time.
 fn Shared(dst:image.Image,src:image.Image)->bool{
-    if(dst.rgb.Len()==0 || dst.rgb.Len()!=src.rgb.Len()){return false;}
-    let old=dst.rgb.Get(0);
-    if(old!=src.rgb.Get(0)){return false;}
-    var mark:int64=0;if(old==0){mark=1;}
-    dst.rgb.Set(0,mark);let alias=src.rgb.Get(0)==mark;dst.rgb.Set(0,old);
-    return alias;
+    let writer = new ImageWriter { dst: dst };
+    return writer.Shared(src);
 }
-pub fn Publish(c:Camera)->bool{
-    if(!Wants(c) || !Valid(c.back) || !Valid(c.front) || c.front.w!=c.back.w ||
-        c.front.h!=c.back.h || Shared(c.back,c.front)){return false;}
-    let old=c.front;c.front=c.back;c.back=old;
-    c.once=false;c.serial+=1;
-    return true;
-}
+pub fn Publish(c:Camera)->bool{ return c.Publish(); }
 // Copy a durable RGB + depth frame into caller-owned memory.
 pub fn Grab(c:Camera,dst:image.Image)->bool{
-    if(!c.ok || c.serial==0 || !Valid(c.front) || !Valid(dst) || Shared(dst,c.front) || Shared(dst,c.back) ||
-        dst.w!=c.front.w || dst.h!=c.front.h){return false;}
-    var i:int32=0;
-    while(i<dst.rgb.Len()){dst.rgb.Set(i,c.front.rgb.Get(i));i+=1;}
-    i=0;
-    while(i<dst.depth.Len()){dst.depth.Set(i,c.front.depth.Get(i));i+=1;}
-    return true;
+    let writer = new ImageWriter { dst: dst };
+    return writer.Grab(c);
 }
 
 pub class Mask {
@@ -56,16 +80,36 @@ pub class View {
     sx:int64; sy:int64; sw:int64; sh:int64;
     circle:bool; radius:int64; opacity:int64;
     masks:List<Mask>;
+
+    fn Crop(x:int64,y:int64,w:int64,h:int64)->bool{
+        if(x<0 || y<0 || x>65536 || y>65536 || (!Size(w,h) && !(x==0 && y==0 && w==0 && h==0))){return false;}
+        self.sx=x;self.sy=y;self.sw=w;self.sh=h;
+        return true;
+    }
+
+    fn Channel(w:int64,h:int64,bytes:List<int64>,stride:int32,invert:bool)->bool{
+        if(!Size(w,h) || bytes.Len()!=w*h*stride){return false;}
+        let layer=new Mask{w:w,h:h,values:List.New()};
+        var i:int32=0;
+        while(i<bytes.Len()){
+            var a=bytes.Get(i+stride-1);
+            if(stride==3){
+                let r=bytes.Get(i);let g=bytes.Get(i+1);
+                if(r<0 || r>255 || g<0 || g>255 || a<0 || a>255){return false;}
+                a=(77*r+150*g+29*a+128)/256;
+            }
+            if(a<0 || a>255){return false;}
+            if(invert){a=255-a;}
+            layer.values.Push(a);i+=stride;
+        }
+        self.masks.Push(layer);return true;
+    }
 }
 pub fn View()->View{
     return new View{sx:0,sy:0,sw:0,sh:0,circle:false,radius:0,opacity:255,masks:List.New()};
 }
 // Zero crop = entire source. Source bounds are checked when binding the image.
-pub fn Crop(v:View,x:int64,y:int64,w:int64,h:int64)->bool{
-    if(x<0 || y<0 || x>65536 || y>65536 || (!Size(w,h) && !(x==0 && y==0 && w==0 && h==0))){return false;}
-    v.sx=x;v.sy=y;v.sw=w;v.sh=h;
-    return true;
-}
+pub fn Crop(v:View,x:int64,y:int64,w:int64,h:int64)->bool{ return v.Crop(x, y, w, h); }
 pub fn Cover(v:View,src:image.Image,w:int64,h:int64)->bool{
     if(!Valid(src) || !Size(w,h)){return false;}
     var a=src.w;var b=src.h;
@@ -74,23 +118,7 @@ pub fn Cover(v:View,src:image.Image,w:int64,h:int64)->bool{
 }
 // Import masks once. Snapshot values so later edits to the authoring buffer
 // cannot change a partially rendered frame or invalidate the sampler.
-fn Channel(v:View,w:int64,h:int64,bytes:List<int64>,stride:int32,invert:bool)->bool{
-    if(!Size(w,h) || bytes.Len()!=w*h*stride){return false;}
-    let layer=new Mask{w:w,h:h,values:List.New()};
-    var i:int32=0;
-    while(i<bytes.Len()){
-        var a=bytes.Get(i+stride-1);
-        if(stride==3){
-            let r=bytes.Get(i);let g=bytes.Get(i+1);
-            if(r<0 || r>255 || g<0 || g>255 || a<0 || a>255){return false;}
-            a=(77*r+150*g+29*a+128)/256;
-        }
-        if(a<0 || a>255){return false;}
-        if(invert){a=255-a;}
-        layer.values.Push(a);i+=stride;
-    }
-    v.masks.Push(layer);return true;
-}
+fn Channel(v:View,w:int64,h:int64,bytes:List<int64>,stride:int32,invert:bool)->bool{ return v.Channel(w, h, bytes, stride, invert); }
 pub fn MaskAlpha(v:View,w:int64,h:int64,alpha:List<int64>,invert:bool)->bool{
     return Channel(v,w,h,alpha,1,invert);
 }

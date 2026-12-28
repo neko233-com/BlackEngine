@@ -8,14 +8,141 @@ class Member {
     owner:int64; handle:int64; local:bool;
     allowed:bool; muted:bool; gain:int64; held:bool;
     epoch:int64; sequence:int64; sent:int64;
+
+    fn Stop(r:Room)->bool {
+        // Keep held latched until key-up: focus regain, key repeats and a fresh
+        // grant must not turn a microphone back on without a new press.
+        self.epoch=0;self.sequence=0;self.sent=r.block;
+        var ok=true;
+        if (self.local) {ok=duplex.Transmit(r.stream,self.handle,false);}
+        let silenced=duplex.SetInput(r.stream,self.handle,self.gain,0,true);
+        return ok && silenced;
+    }
+
+    fn Apply(r:Room,press:bool)->bool {
+        if (!self.allowed || self.muted || self.gain==0) {return Stop(r,self);}
+        if (self.local && (!r.focused || !self.held || (self.epoch==0 && !press))) {return Stop(r,self);}
+        if (self.epoch>0) {return duplex.SetInput(r.stream,self.handle,self.gain,0,false);}
+        if (r.grants>=9223372036854775807) {return false;}
+        if (!duplex.SetInput(r.stream,self.handle,self.gain,0,false)){return false;}
+        if (self.local && !duplex.Transmit(r.stream,self.handle,true)){Stop(r,self);return false;}
+        self.epoch=r.NextGrant();self.sequence=0;self.sent=r.block;
+        return true;
+    }
 }
+class RoomStorage {
+    empty: List<int64>;
+}
+
 pub class Room {
+    binding: Rc<duplex.Duplex>;
+    shared: Rc<RoomStorage>;
     stream:duplex.Duplex; members:List<Member>; focused:bool; closed:bool;
     grants:int64; block:int64; frames:int32; rejected:int64; empty:List<int64>;
+
+    fn Join(owner:int64,local:bool)->int64 {
+        if (self.closed || self.stream.closed || owner<=0 || self.members.Len()>=32) {return 0;}
+        let h=duplex.Open(self.stream,owner,"voice",local);
+        if (h<=0) {return 0;}
+        // No queued input, local loopback or network send before permission.
+        if (!duplex.SetInput(self.stream,h,32768,0,true)){duplex.Close(self.stream,h);return 0;}
+        self.members.Push(new Member{owner:owner,handle:h,local:local,allowed:false,muted:false,
+            gain:32768,held:false,epoch:0,sequence:0,sent:self.block});
+        return h;
+    }
+
+    fn Allow(h:int64,on:bool)->bool {
+        let i=Find(self,h);
+        if (i<0) {return false;}
+        let m=self.members.Get(i);
+        m.allowed=on;return Apply(self,m,false);
+    }
+
+    fn Mute(h:int64,on:bool)->bool {
+        let i=Find(self,h);
+        if (i<0) {return false;}
+        let m=self.members.Get(i);
+        m.muted=on;return Apply(self,m,false);
+    }
+
+    fn Volume(h:int64,gain:int64)->bool {
+        let i=Find(self,h);
+        if (i<0 || gain<0 || gain>32768) {return false;}
+        let m=self.members.Get(i);
+        if (m.gain!=gain) {m.sent=self.block;}
+        m.gain=gain;return Apply(self,m,false);
+    }
+
+    fn Focus(on:bool)->bool {
+        if (self.closed || self.stream.closed) {return false;}
+        self.focused=on;
+        if (on) {return true;}
+        var i:int32=0;
+        var ok=true;
+        while (i<self.members.Len()){
+            let m=self.members.Get(i);
+            if (m.local && !Stop(self,m)){ok=false;}
+            i+=1;
+        }
+        return ok;
+    }
+
+    fn Key(h:int64,down:bool)->bool {
+        let i=Find(self,h);
+        if (i<0) {return false;}
+        let m=self.members.Get(i);
+        if (!m.local) {return false;}
+        if (!down) {m.held=false;return Stop(self,m);}
+        if (m.held) {return m.epoch>0;}
+        m.held=true;
+        return Apply(self,m,true) && m.epoch>0;
+    }
+
+    fn Write(h:int64,grant:int64,sequence:int64,pcm:List<int64>)->int32 {
+        let i=Find(self,h);
+        if (i<0 || grant<=0 || pcm.Len()==0 || pcm.Len()>self.stream.capacity) {self.rejected+=1;return -1;}
+        let m=self.members.Get(i);
+        if (m.epoch!=grant || sequence<=m.sequence) {self.rejected+=1;return -1;}
+        m.sequence=sequence;
+        let n=duplex.Write(self.stream,h,pcm);
+        if (n<0) {self.rejected+=1;Stop(self,m);}
+        return n;
+    }
+
+    fn Mix(system:audio.AudioSystem,frames:int32)->List<int64> {
+        // A failed mix must not expose the previous tap for another send.
+        self.frames=0;
+        if (self.closed || self.stream.closed || self.block>=9223372036854775807) {return self.shared.Get().empty;}
+        let data=duplex.Mix(self.stream,system,frames);
+        if (data.Len()>0) {self.block+=1;self.frames=frames;}
+        return data;
+    }
+
+    fn Leave(h:int64)->bool {
+        let i=Find(self,h);
+        if (i<0) {return false;}
+        let ok=duplex.Close(self.stream,h);
+        self.members.Remove(i);
+        return ok;
+    }
+
+    fn Dispose(){
+        if (self.closed) {return;}
+        var i:int32=0;
+        while (i<self.members.Len()){
+            duplex.Close(self.stream,self.members.Get(i).handle);
+            i+=1;
+        }
+        self.members.Clear();self.frames=0;self.focused=false;self.closed=true;
+    }
+
+    fn NextGrant() -> int64 { self.grants += 1; return self.grants; }
 }
 pub fn Room(stream:duplex.Duplex)->Room {
-    return new Room{stream:stream,members:List.New(),focused:false,closed:stream.closed,
-        grants:0,block:0,frames:0,rejected:0,empty:List.New()};
+    let roomStorage = new RoomStorage { empty: List.New() };
+    let roomOwner = Rc.New(stream);
+    return new Room{ binding: roomOwner, shared: Rc.New(roomStorage),stream: roomOwner.Get(),members:List.New(),focused:false,closed:stream.closed,
+        grants:0,block:0,frames:0,rejected:0,empty: roomStorage.empty};
 }
 fn Find(r:Room,h:int64)->int32 {
     if (r.closed || r.stream.closed || h<=0) {return -1;}
@@ -26,16 +153,7 @@ fn Find(r:Room,h:int64)->int32 {
     }
     return -1;
 }
-pub fn Join(r:Room,owner:int64,local:bool)->int64 {
-    if (r.closed || r.stream.closed || owner<=0 || r.members.Len()>=32) {return 0;}
-    let h=duplex.Open(r.stream,owner,"voice",local);
-    if (h<=0) {return 0;}
-    // No queued input, local loopback or network send before permission.
-    if (!duplex.SetInput(r.stream,h,32768,0,true)){duplex.Close(r.stream,h);return 0;}
-    r.members.Push(new Member{owner:owner,handle:h,local:local,allowed:false,muted:false,
-        gain:32768,held:false,epoch:0,sequence:0,sent:r.block});
-    return h;
-}
+pub fn Join(r:Room,owner:int64,local:bool)->int64 { return r.Join(owner, local); }
 pub fn Remote(r:Room,owner:int64)->int64 {
     if (r.closed || r.stream.closed || owner<=0) {return 0;}
     var i:int32=0;
@@ -61,120 +179,46 @@ pub fn Valid(r:Room,h:int64,grant:int64)->bool {
     let m=r.members.Get(i);
     return !m.local && grant==m.epoch && duplex.RemoteVoice(r.stream,h);
 }
-fn Stop(r:Room,m:Member)->bool {
-    // Keep held latched until key-up: focus regain, key repeats and a fresh
-    // grant must not turn a microphone back on without a new press.
-    m.epoch=0;m.sequence=0;m.sent=r.block;
-    var ok=true;
-    if (m.local) {ok=duplex.Transmit(r.stream,m.handle,false);}
-    let silenced=duplex.SetInput(r.stream,m.handle,m.gain,0,true);
-    return ok && silenced;
-}
-fn Apply(r:Room,m:Member,press:bool)->bool {
-    if (!m.allowed || m.muted || m.gain==0) {return Stop(r,m);}
-    if (m.local && (!r.focused || !m.held || (m.epoch==0 && !press))) {return Stop(r,m);}
-    if (m.epoch>0) {return duplex.SetInput(r.stream,m.handle,m.gain,0,false);}
-    if (r.grants>=9223372036854775807) {return false;}
-    if (!duplex.SetInput(r.stream,m.handle,m.gain,0,false)){return false;}
-    if (m.local && !duplex.Transmit(r.stream,m.handle,true)){Stop(r,m);return false;}
-    r.grants+=1;m.epoch=r.grants;m.sequence=0;m.sent=r.block;
-    return true;
-}
-pub fn Allow(r:Room,h:int64,on:bool)->bool {
-    let i=Find(r,h);
-    if (i<0) {return false;}
-    let m=r.members.Get(i);
-    m.allowed=on;return Apply(r,m,false);
-}
-pub fn Mute(r:Room,h:int64,on:bool)->bool {
-    let i=Find(r,h);
-    if (i<0) {return false;}
-    let m=r.members.Get(i);
-    m.muted=on;return Apply(r,m,false);
-}
-pub fn Volume(r:Room,h:int64,gain:int64)->bool {
-    let i=Find(r,h);
-    if (i<0 || gain<0 || gain>32768) {return false;}
-    let m=r.members.Get(i);
-    if (m.gain!=gain) {m.sent=r.block;}
-    m.gain=gain;return Apply(r,m,false);
-}
-pub fn Focus(r:Room,on:bool)->bool {
-    if (r.closed || r.stream.closed) {return false;}
-    r.focused=on;
-    if (on) {return true;}
-    var i:int32=0;
-    var ok=true;
-    while (i<r.members.Len()){
-        let m=r.members.Get(i);
-        if (m.local && !Stop(r,m)){ok=false;}
-        i+=1;
-    }
-    return ok;
-}
-pub fn Key(r:Room,h:int64,down:bool)->bool {
-    let i=Find(r,h);
-    if (i<0) {return false;}
-    let m=r.members.Get(i);
-    if (!m.local) {return false;}
-    if (!down) {m.held=false;return Stop(r,m);}
-    if (m.held) {return m.epoch>0;}
-    m.held=true;
-    return Apply(r,m,true) && m.epoch>0;
-}
+fn Stop(r:Room,m:Member)->bool { return m.Stop(r); }
+fn Apply(r:Room,m:Member,press:bool)->bool { return m.Apply(r, press); }
+pub fn Allow(r:Room,h:int64,on:bool)->bool { return r.Allow(h, on); }
+pub fn Mute(r:Room,h:int64,on:bool)->bool { return r.Mute(h, on); }
+pub fn Volume(r:Room,h:int64,gain:int64)->bool { return r.Volume(h, gain); }
+pub fn Focus(r:Room,on:bool)->bool { return r.Focus(on); }
+pub fn Key(r:Room,h:int64,down:bool)->bool { return r.Key(h, down); }
 pub fn Speaking(r:Room,h:int64)->bool {
     return Epoch(r,h)>0 && duplex.Speaking(r.stream,h);
 }
 // Tag PCM when captured or received, not when a deferred callback drains it.
 // A newer grant only accepts its own strictly increasing positive sequence.
-pub fn Write(r:Room,h:int64,grant:int64,sequence:int64,pcm:List<int64>)->int32 {
-    let i=Find(r,h);
-    if (i<0 || grant<=0 || pcm.Len()==0 || pcm.Len()>r.stream.capacity) {r.rejected+=1;return -1;}
-    let m=r.members.Get(i);
-    if (m.epoch!=grant || sequence<=m.sequence) {r.rejected+=1;return -1;}
-    m.sequence=sequence;
-    let n=duplex.Write(r.stream,h,pcm);
-    if (n<0) {r.rejected+=1;Stop(r,m);}
-    return n;
+pub fn Write(r:Room,h:int64,grant:int64,sequence:int64,pcm:List<int64>)->int32 { return r.Write(h, grant, sequence, pcm); }
+pub fn Mix(r:Room,system:audio.AudioSystem,frames:int32)->List<int64> { return r.Mix(system, frames); }
+class TakeBuffers {
+    r: Room;
+    out: List<int64>;
+
+    fn Take(h: int64, grant: int64, block: int64) -> bool {
+        self.out.Clear();
+        let i=Find(self.r,h);
+        if (i<0 || grant<=0 || block!=self.r.block || self.r.frames==0) {return false;}
+        let m=self.r.members.Get(i);
+        if (!m.local || m.epoch!=grant || m.sent==block) {return false;}
+        m.sent=block;
+        if (!duplex.Speaking(self.r.stream,h)){return false;}
+        var j:int32=0;
+        while (j<self.r.frames) {
+            self.out.Push(duplex.NetworkSample(self.r.stream,h,j));
+            j+=1;
+        }
+        return true;
+    }
 }
-pub fn Mix(r:Room,system:audio.AudioSystem,frames:int32)->List<int64> {
-    // A failed mix must not expose the previous tap for another send.
-    r.frames=0;
-    if (r.closed || r.stream.closed || r.block>=9223372036854775807) {return r.empty;}
-    let data=duplex.Mix(r.stream,system,frames);
-    if (data.Len()>0) {r.block+=1;r.frames=frames;}
-    return data;
-}
+
 // Retrieve one local microphone's mono block once. The caller owns and
 // reuses out; clearing it also on failure prevents a stale send on reuse.
 pub fn Take(r:Room,h:int64,grant:int64,block:int64,out:List<int64>)->bool {
-    out.Clear();
-    let i=Find(r,h);
-    if (i<0 || grant<=0 || block!=r.block || r.frames==0) {return false;}
-    let m=r.members.Get(i);
-    if (!m.local || m.epoch!=grant || m.sent==block) {return false;}
-    m.sent=block;
-    if (!duplex.Speaking(r.stream,h)){return false;}
-    var j:int32=0;
-    while (j<r.frames) {
-        out.Push(duplex.NetworkSample(r.stream,h,j));
-        j+=1;
-    }
-    return true;
+    let writer = new TakeBuffers { r: r, out: out };
+    return writer.Take(h, grant, block);
 }
-pub fn Leave(r:Room,h:int64)->bool {
-    let i=Find(r,h);
-    if (i<0) {return false;}
-    let ok=duplex.Close(r.stream,h);
-    r.members.Remove(i);
-    return ok;
-}
-pub fn Dispose(r:Room){
-    if (r.closed) {return;}
-    var i:int32=0;
-    while (i<r.members.Len()){
-        duplex.Close(r.stream,r.members.Get(i).handle);
-        i+=1;
-    }
-    r.members.Clear();r.frames=0;r.focused=false;r.closed=true;
-}
+pub fn Leave(r:Room,h:int64)->bool { return r.Leave(h); }
+pub fn Dispose(r:Room){ r.Dispose(); }

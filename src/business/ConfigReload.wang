@@ -3,7 +3,23 @@
 @Version("1")
 
 // Rows use stable ordinals. A small bucket array grows geometrically.
-class IdIndex {heads:List<int32>;prev:List<int32>;ids:List<string>;}
+class IdIndex {heads:List<int32>;prev:List<int32>;ids:List<string>;
+
+    fn LinkId(i:int32){
+        let slot=Bucket(self,self.ids.Get(i));
+        self.prev.Set(i,self.heads.Get(slot));self.heads.Set(slot,i);
+    }
+
+    fn IndexAdd(key:string){
+        let n=self.ids.Len();
+        if(n==self.heads.Len()){
+            var j:int32=0;
+            while(j<n){self.heads.Set(j,-1);self.heads.Push(-1);j+=1;}
+            j=0;while(j<n){LinkId(self,j);j+=1;}
+        }
+        self.ids.Push(key);self.prev.Push(-1);LinkId(self,n);
+    }
+}
 fn IndexNew()->IdIndex{
     let t=new IdIndex{heads:List.New(),prev:List.New(),ids:List.New()};
     var i:int32=0;while(i<16){t.heads.Push(-1);i+=1;}return t;
@@ -21,34 +37,115 @@ fn Locate(t:IdIndex,key:string)->int32{
     }
     return -1;
 }
-fn LinkId(t:IdIndex,i:int32){
-    let slot=Bucket(t,t.ids.Get(i));
-    t.prev.Set(i,t.heads.Get(slot));t.heads.Set(slot,i);
-}
-fn IndexAdd(t:IdIndex,key:string){
-    let n=t.ids.Len();
-    if(n==t.heads.Len()){
-        var j:int32=0;
-        while(j<n){t.heads.Set(j,-1);t.heads.Push(-1);j+=1;}
-        j=0;while(j<n){LinkId(t,j);j+=1;}
-    }
-    t.ids.Push(key);t.prev.Push(-1);LinkId(t,n);
-}
+fn LinkId(t:IdIndex,i:int32){ t.LinkId(i); }
+fn IndexAdd(t:IdIndex,key:string){ t.IndexAdd(key); }
 
 class Row { cells:Map<string,string>; }
 class Table {
     name:string; revision:int64; source:string; rows:List<Row>;
     index:IdIndex; types:Map<string,string>; columns:List<string>;
+
+    fn Row(p:Reader)->bool{
+        if(!Take(p,123) || self.rows.Len()>=65536){return false;}
+        let r=new Row{cells:Map.New()};
+        var fields:int32=0;
+        while(fields<128){
+            Space(p);
+            let key=Quoted(p);
+            if(p.bad || !Symbol(key) || r.cells.Has(key)){return false;}
+            Space(p);
+            if(!Take(p,58)){return false;}
+            Space(p);
+            var cell="";var ty="string";
+            let c=Peek(p);
+            if(c==34){
+                cell=Quoted(p);
+                if(p.bad){return false;}
+            }else if(c==116 || c==102){
+                ty="bool";
+                if(c==116){
+                    if(!Take(p,116) || !Take(p,114) || !Take(p,117) || !Take(p,101)){return false;}
+                    cell="true";
+                }else{
+                    if(!Take(p,102) || !Take(p,97) || !Take(p,108) || !Take(p,115) || !Take(p,101)){return false;}
+                    cell="false";
+                }
+            }else{
+                ty="number";cell=Numeric(p);
+                if(cell==""){return false;}
+            }
+            if(self.rows.Len()==0){self.types.Set(key,ty);self.columns.Push(key);}
+            else if(!self.types.Has(key) || self.types.Get(key)!=ty){return false;}
+            r.cells.Set(key,cell);
+            fields+=1;
+            Space(p);
+            if(Take(p,125)){
+                if(fields!=self.columns.Len() || !r.cells.Has("id") || self.types.Get("id")!="string"){return false;}
+                let id=r.cells.Get("id");
+                if(id=="" || id.Len()>128 || id.Trim()!=id || Locate(self.index,id)>=0){return false;}
+                IndexAdd(self.index,id);self.rows.Push(r);
+                return true;
+            }
+            if(!Take(p,44)){return false;}
+        }
+        return false;
+    }
 }
 pub class Database {
     enabled:bool; tables:List<Table>; error:string; changes:int64;
+
+    fn SetEnabled(on:bool){self.enabled=on;}
+
+    fn Fail(reason:string)->bool{self.error=reason;return false;}
+
+    fn Publish(name:string,rev:int64,source:string,i:int32)->bool{
+        if(!Symbol(name) || rev<0 || source.Len()>4194304){return Fail(self,"invalid table name, revision or size");}
+        let t=new Table{name:name,revision:rev,source:source,rows:List.New(),index:IndexNew(),types:Map.New(),columns:List.New()};
+        if(!Parse(t)){return Fail(self,name+" invalid row "+ToString(t.rows.Len()+1));}
+        if(i<0){self.tables.Push(t);}
+        else{
+            let old=self.tables.Get(i);
+            if(old.columns.Len()!=t.columns.Len()){return Fail(self,"column count changed");}
+            var j:int32=0;
+            while(j<old.columns.Len()){
+                let key=old.columns.Get(j);
+                if(!t.types.Has(key) || old.types.Get(key)!=t.types.Get(key)){return Fail(self,"schema changed at "+key);}
+                j+=1;
+            }
+            self.tables.Set(i,t);
+        }
+        self.changes+=1;self.error="";
+        return true;
+    }
+
+    fn Reload(name:string,rev:int64,source:string)->bool{
+        if(!self.enabled){return Fail(self,"reload disabled");}
+        let i=Find(self,name);
+        if(i<0){return Fail(self,"unknown table");}
+        let old=self.tables.Get(i);
+        if(rev==old.revision && old.source==source){self.error="";return true;}
+        if(rev<=old.revision){return Fail(self,"stale or conflicting revision");}
+        return Publish(self,name,rev,source,i);
+    }
+
+    fn Restore(saved:Snapshot)->bool{
+        let stage=Database();
+        var i:int32=0;
+        while(i<saved.tables.Len()){
+            let item=saved.tables.Get(i);
+            if(!Load(stage,item.name,item.revision,item.body)){return Fail(self,stage.error);}
+            i+=1;
+        }
+        self.tables=stage.tables;self.error="";self.changes+=1;
+        return true;
+    }
 }
 pub class Source {name:string;revision:int64;body:string;}
 pub class Snapshot {tables:List<Source>;}
 pub fn Database()->Database{
     return new Database{enabled:false,tables:List.New(),error:"",changes:0};
 }
-pub fn SetEnabled(db:Database,on:bool){db.enabled=on;}
+pub fn SetEnabled(db:Database,on:bool){ db.SetEnabled(on); }
 fn Find(db:Database,name:string)->int32{
     var i:int32=0;
     while(i<db.tables.Len()){
@@ -100,20 +197,93 @@ pub fn Boolean(db:Database,name:string,id:string,key:string,fallback:bool)->bool
 
 // Strict, non-recursive parser. Raw tokens let us detect duplicate keys and
 // preserve decimal literals without dependence on backend JSON conversions.
-class Reader {data:bytes;pos:int32;bad:bool;}
+class Reader {data:bytes;pos:int32;bad:bool;
+
+    fn Space(){
+        var c=Peek(self);
+        while(c==32 || c==9 || c==10 || c==13){self.pos+=1;c=Peek(self);}
+    }
+
+    fn Take(c:int64)->bool{
+        if(Peek(self)!=c){return false;}
+        self.pos+=1;
+        return true;
+    }
+
+    fn Unit()->int64{
+        var n:int64=0;
+        var i:int32=0;
+        while(i<4){
+            let ch=Peek(self);
+            n=n*16;
+            if(ch>=48 && ch<=57){n+=ch-48;}
+            else if(ch>=65 && ch<=70){n+=ch-55;}
+            else if(ch>=97 && ch<=102){n+=ch-87;}
+            else{return -1;}
+            self.pos+=1;i+=1;
+        }
+        return n;
+    }
+
+    fn UnicodeChar()->string{
+        var u=Unit(self);
+        if(u<=0 || (u>=56320 && u<=57343)){self.bad=true;return "";}
+        if(u>=55296 && u<=56319){
+            if(!Take(self,92) || !Take(self,117)){self.bad=true;return "";}
+            let low=Unit(self);
+            if(low<56320 || low>57343){self.bad=true;return "";}
+            u=65536+(u-55296)*1024+low-56320;
+        }
+        if(u<128){return Crypto.HexDecode(HexByte(u));}
+        let tail=HexByte(128+u%64);
+        if(u<2048){return Crypto.HexDecode(HexByte(192+u/64)+tail);}
+        let pair=HexByte(128+u/64%64)+tail;
+        if(u<65536){return Crypto.HexDecode(HexByte(224+u/4096)+pair);}
+        return Crypto.HexDecode(HexByte(240+u/262144)+HexByte(128+u/4096%64)+pair);
+    }
+
+    fn Quoted()->string{
+        if(!Take(self,34)){self.bad=true;return "";}
+        let start=self.pos;
+        var segment=start;
+        var out="";
+        while(!self.bad && self.pos-start<=4096){
+            let c=Peek(self);
+            if(c<32){break;}
+            if(c==34 || c==92){
+                out+=self.data.Slice(segment,self.pos).AsString();
+                self.pos+=1;
+                if(c==34){return out;}
+                let e=Peek(self);
+                if(e<0){break;}
+                self.pos+=1;
+                if(e==34 || e==92 || e==47){out+=self.data.Slice(self.pos-1,self.pos).AsString();}
+                else if(e==110){out+="\n";}
+                else if(e==114){out+="\r";}
+                else if(e==116){out+="\t";}
+                else if(e==98){out+=Crypto.HexDecode("08");}
+                else if(e==102){out+=Crypto.HexDecode("0c");}
+                else if(e==117){out+=UnicodeChar(self);}
+                else{break;}
+                segment=self.pos;
+            }else{self.pos+=1;}
+        }
+        self.bad=true;
+        return "";
+    }
+
+    fn Digits()->bool{
+        let start=self.pos;
+        while(Peek(self)>=48 && Peek(self)<=57 && self.pos-start<65){self.pos+=1;}
+        return self.pos>start;
+    }
+}
 fn Peek(p:Reader)->int64{
     if(p.pos>=p.data.Len()){return -1;}
     return p.data[p.pos];
 }
-fn Space(p:Reader){
-    var c=Peek(p);
-    while(c==32 || c==9 || c==10 || c==13){p.pos+=1;c=Peek(p);}
-}
-fn Take(p:Reader,c:int64)->bool{
-    if(Peek(p)!=c){return false;}
-    p.pos+=1;
-    return true;
-}
+fn Space(p:Reader){ p.Space(); }
+fn Take(p:Reader,c:int64)->bool{ return p.Take(c); }
 fn Symbol(s:string)->bool{
     if(s.Len()==0 || s.Len()>64){return false;}
     var i:int32=0;
@@ -130,70 +300,10 @@ fn HexByte(b:int64)->string{
     let hi=b/16;let lo=b%16;
     return chars.Substr(hi as int32,1)+chars.Substr(lo as int32,1);
 }
-fn Unit(p:Reader)->int64{
-    var n:int64=0;
-    var i:int32=0;
-    while(i<4){
-        let ch=Peek(p);
-        n=n*16;
-        if(ch>=48 && ch<=57){n+=ch-48;}
-        else if(ch>=65 && ch<=70){n+=ch-55;}
-        else if(ch>=97 && ch<=102){n+=ch-87;}
-        else{return -1;}
-        p.pos+=1;i+=1;
-    }
-    return n;
-}
-fn UnicodeChar(p:Reader)->string{
-    var u=Unit(p);
-    if(u<=0 || (u>=56320 && u<=57343)){p.bad=true;return "";}
-    if(u>=55296 && u<=56319){
-        if(!Take(p,92) || !Take(p,117)){p.bad=true;return "";}
-        let low=Unit(p);
-        if(low<56320 || low>57343){p.bad=true;return "";}
-        u=65536+(u-55296)*1024+low-56320;
-    }
-    if(u<128){return Crypto.HexDecode(HexByte(u));}
-    let tail=HexByte(128+u%64);
-    if(u<2048){return Crypto.HexDecode(HexByte(192+u/64)+tail);}
-    let pair=HexByte(128+u/64%64)+tail;
-    if(u<65536){return Crypto.HexDecode(HexByte(224+u/4096)+pair);}
-    return Crypto.HexDecode(HexByte(240+u/262144)+HexByte(128+u/4096%64)+pair);
-}
-fn Quoted(p:Reader)->string{
-    if(!Take(p,34)){p.bad=true;return "";}
-    let start=p.pos;
-    var segment=start;
-    var out="";
-    while(!p.bad && p.pos-start<=4096){
-        let c=Peek(p);
-        if(c<32){break;}
-        if(c==34 || c==92){
-            out+=p.data.Slice(segment,p.pos).AsString();
-            p.pos+=1;
-            if(c==34){return out;}
-            let e=Peek(p);
-            if(e<0){break;}
-            p.pos+=1;
-            if(e==34 || e==92 || e==47){out+=p.data.Slice(p.pos-1,p.pos).AsString();}
-            else if(e==110){out+="\n";}
-            else if(e==114){out+="\r";}
-            else if(e==116){out+="\t";}
-            else if(e==98){out+=Crypto.HexDecode("08");}
-            else if(e==102){out+=Crypto.HexDecode("0c");}
-            else if(e==117){out+=UnicodeChar(p);}
-            else{break;}
-            segment=p.pos;
-        }else{p.pos+=1;}
-    }
-    p.bad=true;
-    return "";
-}
-fn Digits(p:Reader)->bool{
-    let start=p.pos;
-    while(Peek(p)>=48 && Peek(p)<=57 && p.pos-start<65){p.pos+=1;}
-    return p.pos>start;
-}
+fn Unit(p:Reader)->int64{ return p.Unit(); }
+fn UnicodeChar(p:Reader)->string{ return p.UnicodeChar(); }
+fn Quoted(p:Reader)->string{ return p.Quoted(); }
+fn Digits(p:Reader)->bool{ return p.Digits(); }
 fn Numeric(p:Reader)->string{
     let start=p.pos;
     Take(p,45);
@@ -209,51 +319,7 @@ fn Numeric(p:Reader)->string{
     if(n-n!=0.0){return "";}
     return raw;
 }
-fn Row(p:Reader,t:Table)->bool{
-    if(!Take(p,123) || t.rows.Len()>=65536){return false;}
-    let r=new Row{cells:Map.New()};
-    var fields:int32=0;
-    while(fields<128){
-        Space(p);
-        let key=Quoted(p);
-        if(p.bad || !Symbol(key) || r.cells.Has(key)){return false;}
-        Space(p);
-        if(!Take(p,58)){return false;}
-        Space(p);
-        var cell="";var ty="string";
-        let c=Peek(p);
-        if(c==34){
-            cell=Quoted(p);
-            if(p.bad){return false;}
-        }else if(c==116 || c==102){
-            ty="bool";
-            if(c==116){
-                if(!Take(p,116) || !Take(p,114) || !Take(p,117) || !Take(p,101)){return false;}
-                cell="true";
-            }else{
-                if(!Take(p,102) || !Take(p,97) || !Take(p,108) || !Take(p,115) || !Take(p,101)){return false;}
-                cell="false";
-            }
-        }else{
-            ty="number";cell=Numeric(p);
-            if(cell==""){return false;}
-        }
-        if(t.rows.Len()==0){t.types.Set(key,ty);t.columns.Push(key);}
-        else if(!t.types.Has(key) || t.types.Get(key)!=ty){return false;}
-        r.cells.Set(key,cell);
-        fields+=1;
-        Space(p);
-        if(Take(p,125)){
-            if(fields!=t.columns.Len() || !r.cells.Has("id") || t.types.Get("id")!="string"){return false;}
-            let id=r.cells.Get("id");
-            if(id=="" || id.Len()>128 || id.Trim()!=id || Locate(t.index,id)>=0){return false;}
-            IndexAdd(t.index,id);t.rows.Push(r);
-            return true;
-        }
-        if(!Take(p,44)){return false;}
-    }
-    return false;
-}
+fn Row(p:Reader,t:Table)->bool{ return t.Row(p); }
 // A host calls this when its asset system observes a new revision. No I/O
 // or global background poller belongs in simulation Step.
 pub fn Refresh(db:Database,name:string,rev:int64,body:string,sha256:string)->bool{
@@ -278,39 +344,13 @@ fn Parse(t:Table)->bool{
     }
     return false;
 }
-fn Fail(db:Database,reason:string)->bool{db.error=reason;return false;}
-fn Publish(db:Database,name:string,rev:int64,source:string,i:int32)->bool{
-    if(!Symbol(name) || rev<0 || source.Len()>4194304){return Fail(db,"invalid table name, revision or size");}
-    let t=new Table{name:name,revision:rev,source:source,rows:List.New(),index:IndexNew(),types:Map.New(),columns:List.New()};
-    if(!Parse(t)){return Fail(db,name+" invalid row "+ToString(t.rows.Len()+1));}
-    if(i<0){db.tables.Push(t);}
-    else{
-        let old=db.tables.Get(i);
-        if(old.columns.Len()!=t.columns.Len()){return Fail(db,"column count changed");}
-        var j:int32=0;
-        while(j<old.columns.Len()){
-            let key=old.columns.Get(j);
-            if(!t.types.Has(key) || old.types.Get(key)!=t.types.Get(key)){return Fail(db,"schema changed at "+key);}
-            j+=1;
-        }
-        db.tables.Set(i,t);
-    }
-    db.changes+=1;db.error="";
-    return true;
-}
+fn Fail(db:Database,reason:string)->bool{ return db.Fail(reason); }
+fn Publish(db:Database,name:string,rev:int64,source:string,i:int32)->bool{ return db.Publish(name, rev, source, i); }
 pub fn Load(db:Database,name:string,rev:int64,source:string)->bool{
     if(db.tables.Len()>=128 || Find(db,name)>=0){return Fail(db,"table already registered or database full");}
     return Publish(db,name,rev,source,-1);
 }
-pub fn Reload(db:Database,name:string,rev:int64,source:string)->bool{
-    if(!db.enabled){return Fail(db,"reload disabled");}
-    let i=Find(db,name);
-    if(i<0){return Fail(db,"unknown table");}
-    let old=db.tables.Get(i);
-    if(rev==old.revision && old.source==source){db.error="";return true;}
-    if(rev<=old.revision){return Fail(db,"stale or conflicting revision");}
-    return Publish(db,name,rev,source,i);
-}
+pub fn Reload(db:Database,name:string,rev:int64,source:string)->bool{ return db.Reload(name, rev, source); }
 pub fn Snapshot(db:Database)->Snapshot{
     let out=new Snapshot{tables:List.New()};
     var i:int32=0;
@@ -322,14 +362,4 @@ pub fn Snapshot(db:Database)->Snapshot{
     return out;
 }
 // Explicit rollback restores the whole database, never the runtime switch.
-pub fn Restore(db:Database,saved:Snapshot)->bool{
-    let stage=Database();
-    var i:int32=0;
-    while(i<saved.tables.Len()){
-        let item=saved.tables.Get(i);
-        if(!Load(stage,item.name,item.revision,item.body)){return Fail(db,stage.error);}
-        i+=1;
-    }
-    db.tables=stage.tables;db.error="";db.changes+=1;
-    return true;
-}
+pub fn Restore(db:Database,saved:Snapshot)->bool{ return db.Restore(saved); }

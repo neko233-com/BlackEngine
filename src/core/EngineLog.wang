@@ -62,6 +62,41 @@ pub class LogSink {
     head: int64;       // next ring write Slot (oldest line when full)
     count: int64;
     dropped: int64;
+
+    fn RingPush(line: string) {
+        if (self.capacity <= 0) {
+            self.lines.Push(line);
+            self.count += 1;
+            return;
+        }
+        var n = self.lines.Len();
+        if (n < self.capacity as int32) {
+            self.lines.Push(line);
+        } else {
+            self.lines.Set(self.head as int32, line);
+            self.dropped += 1;
+        }
+        self.head = (self.head + 1) % self.capacity;
+        self.count += 1;
+    }
+
+    fn SinkEmit(line: string) {
+        if (self.callback == CbRing) {
+            RingPush(self, line);
+        } else if (self.callback == CbFile) {
+            self.lines.Push(line);
+            self.count += 1;
+        } else if (self.callback == CbConsoleOut) {
+            self.lines.Push(line);
+            self.count += 1;
+        } else if (self.callback == CbConsoleErr) {
+            self.lines.Push(line);
+            self.count += 1;
+        } else if (self.callback == CbNull) {
+            self.count += 1;
+        }
+        // Unknown callback ids are explicit no-ops; never silently rerouted.
+    }
 }
 
 pub class LogRoute {
@@ -90,12 +125,173 @@ pub class EngineLog {
     flushes: int64;
     last_code: int64;
     last_error: string;
+
+    fn SetError(code: int64, msg: string) {
+        self.last_code = code;
+        self.last_error = msg;
+    }
+
+    fn LogAddSink(id: int64, kind: string, target: string, capacity: int64) -> bool {
+        if (id <= 0 || id > 1000000) {
+            SetError(self, LogErrSinkRange, "engine log: sink id out of range");
+            return false;
+        }
+        if (FindSink(self, id) >= 0) {
+            SetError(self, LogErrSinkDup, "engine log: duplicate sink id");
+            return false;
+        }
+        var cb: int64 = 0;
+        if (kind == "memory") {
+            cb = CbRing;
+        } else if (kind == "file") {
+            cb = CbFile;
+        } else if (kind == "console") {
+            if (target == "stderr") { cb = CbConsoleErr; } else { cb = CbConsoleOut; }
+        } else if (kind == "null") {
+            cb = CbNull;
+        } else {
+            SetError(self, LogErrSinkKind, "engine log: unknown sink kind");
+            return false;
+        }
+        var cap = capacity;
+        if (cap < 0) {
+            SetError(self, LogErrCapacity, "engine log: negative sink capacity");
+            return false;
+        }
+        self.sinks.Push(new LogSink {
+            id: id,
+            kind: kind,
+            target: target,
+            callback: cb,
+            enabled: true,
+            capacity: cap,
+            lines: List.New(),
+            head: 0,
+            count: 0,
+            dropped: 0,
+        });
+        SetError(self, LogOk, "");
+        return true;
+    }
+
+    fn LogRoute(id: int64, level: string, module: string, substring: string, sink_id: int64) -> bool {
+        if (id <= 0 || id > 1000000) {
+            SetError(self, LogErrRouteRange, "engine log: route id out of range");
+            return false;
+        }
+        if (FindRoute(self, id) >= 0) {
+            SetError(self, LogErrRouteDup, "engine log: duplicate route id");
+            return false;
+        }
+        var code: int64 = -1;
+        if (level != "" && level != "any") {
+            code = LevelCode(level);
+            if (code < 0 || code > 4) {
+                SetError(self, LogErrLevel, "engine log: unknown route level");
+                return false;
+            }
+        }
+        if (FindSink(self, sink_id) < 0) {
+            SetError(self, LogErrSinkRange, "engine log: route sink id not found");
+            return false;
+        }
+        self.routes.Push(new LogRoute {
+            id: id,
+            level: code,
+            module: module,
+            substring: substring,
+            sink_id: sink_id,
+            enabled: true,
+        });
+        SetError(self, LogOk, "");
+        return true;
+    }
+
+    fn ScratchAdd(id: int64) {
+        if (self.scratch_len < self.scratch.Len() as int64) {
+            self.scratch.Set(self.scratch_len as int32, id);
+        } else {
+            self.scratch.Push(id);
+        }
+        self.scratch_len += 1;
+    }
+
+    fn Dispatch(code: int64, module: string, message: string, line: string) {
+        self.scratch_len = 0;
+        var i: int32 = 0;
+        if (self.routes.Len() == 0) {
+            while (i < self.sinks.Len()) {
+                let s = self.sinks.Get(i);
+                if (s.enabled) {
+                    SinkEmit(s, line);
+                    self.emitted += 1;
+                }
+                i += 1;
+            }
+            return;
+        }
+        while (i < self.routes.Len()) {
+            let r = self.routes.Get(i);
+            if (RouteMatches(r, code, module, message) && !ScratchHas(self, r.sink_id)) {
+                let si = FindSink(self, r.sink_id);
+                if (si >= 0) {
+                    let s = self.sinks.Get(si as int32);
+                    if (s.enabled) {
+                        ScratchAdd(self, r.sink_id);
+                        SinkEmit(s, line);
+                        self.emitted += 1;
+                    }
+                }
+            }
+            i += 1;
+        }
+        if (self.scratch_len == 0) { self.unrouted += 1; }
+    }
+
+    fn LogWrite(level: string, module: string, message: string) -> bool {
+        let code = LevelCode(level);
+        if (code < 0) {
+            SetError(self, LogErrLevel, "engine log: unknown level");
+            return false;
+        }
+        if (code >= 5 || code < self.min_level) {
+            self.gated += 1;
+            return false;
+        }
+        self.seq += 1;
+        let ts = IsoUtc(self.clock_ms);
+        var line = "";
+        if (self.fmt == "json") {
+            line = FormatJson(ts, code, module, message, self.seq);
+        } else {
+            line = FormatText(ts, code, module, message);
+        }
+        self.wrote += 1;
+        Dispatch(self, code, module, message, line);
+        SetError(self, LogOk, "");
+        return true;
+    }
+
+    fn LogFlush() -> string {
+        self.flushes += 1;
+        var out = "";
+        var i: int32 = 0;
+        while (i < self.sinks.Len()) {
+            let s = self.sinks.Get(i);
+            out = out + "sink=" + ToString(s.id)
+                + " kind=" + s.kind
+                + " target=" + s.target
+                + " callback=" + ToString(s.callback)
+                + " count=" + ToString(s.count)
+                + " dropped=" + ToString(s.dropped)
+                + "\n" + SinkLines(s);
+            i += 1;
+        }
+        return out;
+    }
 }
 
-fn SetError(l: EngineLog, code: int64, msg: string) {
-    l.last_code = code;
-    l.last_error = msg;
-}
+fn SetError(l: EngineLog, code: int64, msg: string) { l.SetError(code, msg); }
 
 fn LevelCode(level: string) -> int64 {
     if (level == "trace") { return 0; }
@@ -256,120 +452,17 @@ fn FindRoute(l: EngineLog, id: int64) -> int64 {
 }
 
 // Callback ids are explicit; dispatch is an if-chain, never a function pointer.
-pub fn LogAddSink(l: EngineLog, id: int64, kind: string, target: string, capacity: int64) -> bool {
-    if (id <= 0 || id > 1000000) {
-        SetError(l, LogErrSinkRange, "engine log: sink id out of range");
-        return false;
-    }
-    if (FindSink(l, id) >= 0) {
-        SetError(l, LogErrSinkDup, "engine log: duplicate sink id");
-        return false;
-    }
-    var cb: int64 = 0;
-    if (kind == "memory") {
-        cb = CbRing;
-    } else if (kind == "file") {
-        cb = CbFile;
-    } else if (kind == "console") {
-        if (target == "stderr") { cb = CbConsoleErr; } else { cb = CbConsoleOut; }
-    } else if (kind == "null") {
-        cb = CbNull;
-    } else {
-        SetError(l, LogErrSinkKind, "engine log: unknown sink kind");
-        return false;
-    }
-    var cap = capacity;
-    if (cap < 0) {
-        SetError(l, LogErrCapacity, "engine log: negative sink capacity");
-        return false;
-    }
-    l.sinks.Push(new LogSink {
-        id: id,
-        kind: kind,
-        target: target,
-        callback: cb,
-        enabled: true,
-        capacity: cap,
-        lines: List.New(),
-        head: 0,
-        count: 0,
-        dropped: 0,
-    });
-    SetError(l, LogOk, "");
-    return true;
-}
+pub fn LogAddSink(l: EngineLog, id: int64, kind: string, target: string, capacity: int64) -> bool { return l.LogAddSink(id, kind, target, capacity); }
 
 // Route rule: all three constraints are ANDed; "" / -1 means wildcard.
 // With no rules, every enabled sink receives the record. With rules, only
 // matching rule targets receive it (redirection); unmatched records are counted
 // as unrouted. sink_id may point at a "null" sink for explicit suppression.
-pub fn LogRoute(l: EngineLog, id: int64, level: string, module: string, substring: string, sink_id: int64) -> bool {
-    if (id <= 0 || id > 1000000) {
-        SetError(l, LogErrRouteRange, "engine log: route id out of range");
-        return false;
-    }
-    if (FindRoute(l, id) >= 0) {
-        SetError(l, LogErrRouteDup, "engine log: duplicate route id");
-        return false;
-    }
-    var code: int64 = -1;
-    if (level != "" && level != "any") {
-        code = LevelCode(level);
-        if (code < 0 || code > 4) {
-            SetError(l, LogErrLevel, "engine log: unknown route level");
-            return false;
-        }
-    }
-    if (FindSink(l, sink_id) < 0) {
-        SetError(l, LogErrSinkRange, "engine log: route sink id not found");
-        return false;
-    }
-    l.routes.Push(new LogRoute {
-        id: id,
-        level: code,
-        module: module,
-        substring: substring,
-        sink_id: sink_id,
-        enabled: true,
-    });
-    SetError(l, LogOk, "");
-    return true;
-}
+pub fn LogRoute(l: EngineLog, id: int64, level: string, module: string, substring: string, sink_id: int64) -> bool { return l.LogRoute(id, level, module, substring, sink_id); }
 
-fn RingPush(s: LogSink, line: string) {
-    if (s.capacity <= 0) {
-        s.lines.Push(line);
-        s.count += 1;
-        return;
-    }
-    var n = s.lines.Len();
-    if (n < s.capacity as int32) {
-        s.lines.Push(line);
-    } else {
-        s.lines.Set(s.head as int32, line);
-        s.dropped += 1;
-    }
-    s.head = (s.head + 1) % s.capacity;
-    s.count += 1;
-}
+fn RingPush(s: LogSink, line: string) { s.RingPush(line); }
 
-fn SinkEmit(s: LogSink, line: string) {
-    if (s.callback == CbRing) {
-        RingPush(s, line);
-    } else if (s.callback == CbFile) {
-        s.lines.Push(line);
-        s.count += 1;
-    } else if (s.callback == CbConsoleOut) {
-        s.lines.Push(line);
-        s.count += 1;
-    } else if (s.callback == CbConsoleErr) {
-        s.lines.Push(line);
-        s.count += 1;
-    } else if (s.callback == CbNull) {
-        s.count += 1;
-    }
-    // Unknown callback ids are explicit no-ops; never silently rerouted.
-}
+fn SinkEmit(s: LogSink, line: string) { s.SinkEmit(line); }
 
 fn ScratchHas(l: EngineLog, id: int64) -> bool {
     var i: int64 = 0;
@@ -380,14 +473,7 @@ fn ScratchHas(l: EngineLog, id: int64) -> bool {
     return false;
 }
 
-fn ScratchAdd(l: EngineLog, id: int64) {
-    if (l.scratch_len < l.scratch.Len() as int64) {
-        l.scratch.Set(l.scratch_len as int32, id);
-    } else {
-        l.scratch.Push(id);
-    }
-    l.scratch_len += 1;
-}
+fn ScratchAdd(l: EngineLog, id: int64) { l.ScratchAdd(id); }
 
 fn RouteMatches(r: LogRoute, code: int64, module: string, message: string) -> bool {
     if (!r.enabled) { return false; }
@@ -397,61 +483,9 @@ fn RouteMatches(r: LogRoute, code: int64, module: string, message: string) -> bo
     return true;
 }
 
-fn Dispatch(l: EngineLog, code: int64, module: string, message: string, line: string) {
-    l.scratch_len = 0;
-    var i: int32 = 0;
-    if (l.routes.Len() == 0) {
-        while (i < l.sinks.Len()) {
-            let s = l.sinks.Get(i);
-            if (s.enabled) {
-                SinkEmit(s, line);
-                l.emitted += 1;
-            }
-            i += 1;
-        }
-        return;
-    }
-    while (i < l.routes.Len()) {
-        let r = l.routes.Get(i);
-        if (RouteMatches(r, code, module, message) && !ScratchHas(l, r.sink_id)) {
-            let si = FindSink(l, r.sink_id);
-            if (si >= 0) {
-                let s = l.sinks.Get(si as int32);
-                if (s.enabled) {
-                    ScratchAdd(l, r.sink_id);
-                    SinkEmit(s, line);
-                    l.emitted += 1;
-                }
-            }
-        }
-        i += 1;
-    }
-    if (l.scratch_len == 0) { l.unrouted += 1; }
-}
+fn Dispatch(l: EngineLog, code: int64, module: string, message: string, line: string) { l.Dispatch(code, module, message, line); }
 
-pub fn LogWrite(l: EngineLog, level: string, module: string, message: string) -> bool {
-    let code = LevelCode(level);
-    if (code < 0) {
-        SetError(l, LogErrLevel, "engine log: unknown level");
-        return false;
-    }
-    if (code >= 5 || code < l.min_level) {
-        l.gated += 1;
-        return false;
-    }
-    l.seq += 1;
-    let ts = IsoUtc(l.clock_ms);
-    var line = "";
-    if (l.fmt == "json") {
-        line = FormatJson(ts, code, module, message, l.seq);
-    } else {
-        line = FormatText(ts, code, module, message);
-    }
-    l.wrote += 1;
-    Dispatch(l, code, module, message, line);
-    SetError(l, LogOk, "");
-    return true;
-}
+pub fn LogWrite(l: EngineLog, level: string, module: string, message: string) -> bool { return l.LogWrite(level, module, message); }
 
 // Oldest-to-newest payload of one sink, regardless of ring wrap.
 fn SinkLines(s: LogSink) -> string {
@@ -508,23 +542,7 @@ pub fn LogDump(l: EngineLog) -> string {
     return out;
 }
 
-pub fn LogFlush(l: EngineLog) -> string {
-    l.flushes += 1;
-    var out = "";
-    var i: int32 = 0;
-    while (i < l.sinks.Len()) {
-        let s = l.sinks.Get(i);
-        out = out + "sink=" + ToString(s.id)
-            + " kind=" + s.kind
-            + " target=" + s.target
-            + " callback=" + ToString(s.callback)
-            + " count=" + ToString(s.count)
-            + " dropped=" + ToString(s.dropped)
-            + "\n" + SinkLines(s);
-        i += 1;
-    }
-    return out;
-}
+pub fn LogFlush(l: EngineLog) -> string { return l.LogFlush(); }
 
 pub fn LogStats(l: EngineLog) -> string {
     return "clock=" + ToString(l.clock_ms)

@@ -17,7 +17,12 @@ import "Vulkan.wang" as vk;
 @Version("1")
 
 // 探测结果。linked=false 时 device_count=0 / extension_found 为空 / error 给原因。
+class RtProbeResultBinding {
+    extension_found: List<string>;
+}
+
 pub class RtProbeResult {
+    binding: Rc<RtProbeResultBinding>;
     linked: bool;
     device_count: int64;
     extension_found: List<string>;
@@ -26,10 +31,11 @@ pub class RtProbeResult {
 
 // 纯打包函数：不触碰 FFI，供 graceful-fail 与纯逻辑测试使用。
 pub fn MakeResult(linked: bool, device_count: int64, extension_found: List<string>, error: string) -> RtProbeResult {
-    return new RtProbeResult {
+    let rtProbeResultOwner = Rc.New(new RtProbeResultBinding { extension_found: extension_found });
+    return new RtProbeResult { binding: rtProbeResultOwner,
         linked: linked,
         device_count: device_count,
-        extension_found: extension_found,
+        extension_found: rtProbeResultOwner.Get().extension_found,
         error: error,
     };
 }
@@ -135,39 +141,48 @@ fn DestroyInstance(gipa: ptr, inst: ptr) {
     }
 }
 
+class StringBufferWriter {
+    advertised: List<string>;
+
+    fn CollectDeviceExtensions(gipa: ptr, inst: ptr, phys: ptr) -> string {
+        let enumExt = Ptr.CallPtr(gipa, inst, Ptr.ToCstr("vkEnumerateDeviceExtensionProperties"));
+        if (Ptr.IsNull(enumExt)) {
+            return "graphics: vkEnumerateDeviceExtensionProperties unavailable";
+        }
+        let count = Ptr.Alloc(8);
+        Ptr.StoreI32(count, 0);
+        let r1 = Ptr.CallI32(enumExt, phys, Ptr.Null(), count, Ptr.Null());
+        if (r1 != 0) {
+            return "graphics: vkEnumerateDeviceExtensionProperties count Failed (result=" + VkResultText(r1) + ")";
+        }
+        let n = Ptr.LoadI32(count);
+        if (n <= 0) {
+            return "";
+        }
+        let props = Ptr.Alloc(260 * n);
+        let r2 = Ptr.CallI32(enumExt, phys, Ptr.Null(), count, props);
+        if (r2 != 0) {
+            return "graphics: vkEnumerateDeviceExtensionProperties read Failed (result=" + VkResultText(r2) + ")";
+        }
+        var i: int64 = 0;
+        while (i < n) {
+            let name = Ptr.ReadCstr(Ptr.Add(props, 260 * i));
+            if (!Contains(self.advertised, name)) {
+                self.advertised.Push(name);
+            }
+            i = i + 1;
+        }
+        return "";
+    }
+}
+
 // 把一台物理设备的全部扩展名去重后追加到 advertised。
 // VkExtensionProperties: extensionName[256]@0 specVersion@256，stride 260
 // （与 src/graphics/Swapchain.wang::has_device_extension 已验证布局一致）。
 // 实际 Vulkan 入口名是 vkEnumerateDeviceExtensionProperties（4 参，≤14）。
 fn CollectDeviceExtensions(gipa: ptr, inst: ptr, phys: ptr, advertised: List<string>) -> string {
-    let enumExt = Ptr.CallPtr(gipa, inst, Ptr.ToCstr("vkEnumerateDeviceExtensionProperties"));
-    if (Ptr.IsNull(enumExt)) {
-        return "graphics: vkEnumerateDeviceExtensionProperties unavailable";
-    }
-    let count = Ptr.Alloc(8);
-    Ptr.StoreI32(count, 0);
-    let r1 = Ptr.CallI32(enumExt, phys, Ptr.Null(), count, Ptr.Null());
-    if (r1 != 0) {
-        return "graphics: vkEnumerateDeviceExtensionProperties count Failed (result=" + VkResultText(r1) + ")";
-    }
-    let n = Ptr.LoadI32(count);
-    if (n <= 0) {
-        return "";
-    }
-    let props = Ptr.Alloc(260 * n);
-    let r2 = Ptr.CallI32(enumExt, phys, Ptr.Null(), count, props);
-    if (r2 != 0) {
-        return "graphics: vkEnumerateDeviceExtensionProperties read Failed (result=" + VkResultText(r2) + ")";
-    }
-    var i: int64 = 0;
-    while (i < n) {
-        let name = Ptr.ReadCstr(Ptr.Add(props, 260 * i));
-        if (!Contains(advertised, name)) {
-            advertised.Push(name);
-        }
-        i = i + 1;
-    }
-    return "";
+    let writer = new StringBufferWriter { advertised: advertised };
+    return writer.CollectDeviceExtensions(gipa, inst, phys);
 }
 
 // 真探测。loader 缺失 / 无物理设备 / 枚举失败均返回结构化结果，不抛异常。

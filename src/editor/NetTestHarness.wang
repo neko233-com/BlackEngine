@@ -277,51 +277,62 @@ pub class SnapshotMessage {
     path: string;
 }
 
+class MemTransportStorage {
+    inputs: List<InputMessage>;
+    snapshots: List<SnapshotMessage>;
+}
+
 pub class MemTransport {
+    shared: Rc<MemTransportStorage>;
     inputs: List<InputMessage>;
     snapshots: List<SnapshotMessage>;
     transcript: List<string>;
     submissions: int64;
     publishes: int64;
+
+    fn TransportSubmitInput(c: DualInstanceConfig, tick: int64, seq: int64, payload: int64) -> string {
+        if (c.error != "") { return c.error; }
+        if (tick < 0 || seq < 0) { return "net_test_harness: input tick/seq must be >= 0"; }
+        self.inputs.Push(new InputMessage { tick: tick, seq: seq, payload: payload, source: c.role, path: c.input_path });
+        self.submissions += 1;
+        self.transcript.Push("INPUT path=" + c.input_path + " role=" + c.role
+            + " tick=" + ToString(tick) + " seq=" + ToString(seq) + " payload=" + ToString(payload));
+        return "";
+    }
+
+    fn TransportPublishSnapshot(c: DualInstanceConfig, st: InstanceState) -> string {
+        if (c.error != "") { return c.error; }
+        self.snapshots.Push(new SnapshotMessage {
+            tick: st.tick, seq: st.input_seq, frame_hash: st.frame_hash, version: st.snapshot_version,
+            source: c.role, path: c.snapshot_path
+        });
+        self.publishes += 1;
+        self.transcript.Push("SNAPSHOT path=" + c.snapshot_path + " role=" + c.role
+            + " tick=" + ToString(st.tick) + " seq=" + ToString(st.input_seq)
+            + " hash=" + ToString(st.frame_hash) + " version=" + ToString(st.snapshot_version));
+        return "";
+    }
 }
 
 pub fn TransportNew() -> MemTransport {
-    return new MemTransport {
-        inputs: List.New(), snapshots: List.New(), transcript: List.New(),
+    let memTransportStorage = new MemTransportStorage { inputs: List.New(), snapshots: List.New() };
+    return new MemTransport { shared: Rc.New(memTransportStorage),
+        inputs: memTransportStorage.inputs, snapshots: memTransportStorage.snapshots, transcript: List.New(),
         submissions: 0, publishes: 0
     };
 }
 
-pub fn TransportSubmitInput(tr: MemTransport, c: DualInstanceConfig, tick: int64, seq: int64, payload: int64) -> string {
-    if (c.error != "") { return c.error; }
-    if (tick < 0 || seq < 0) { return "net_test_harness: input tick/seq must be >= 0"; }
-    tr.inputs.Push(new InputMessage { tick: tick, seq: seq, payload: payload, source: c.role, path: c.input_path });
-    tr.submissions += 1;
-    tr.transcript.Push("INPUT path=" + c.input_path + " role=" + c.role
-        + " tick=" + ToString(tick) + " seq=" + ToString(seq) + " payload=" + ToString(payload));
-    return "";
-}
+pub fn TransportSubmitInput(tr: MemTransport, c: DualInstanceConfig, tick: int64, seq: int64, payload: int64) -> string { return tr.TransportSubmitInput(c, tick, seq, payload); }
 
-pub fn TransportPublishSnapshot(tr: MemTransport, c: DualInstanceConfig, st: InstanceState) -> string {
-    if (c.error != "") { return c.error; }
-    tr.snapshots.Push(new SnapshotMessage {
-        tick: st.tick, seq: st.input_seq, frame_hash: st.frame_hash, version: st.snapshot_version,
-        source: c.role, path: c.snapshot_path
-    });
-    tr.publishes += 1;
-    tr.transcript.Push("SNAPSHOT path=" + c.snapshot_path + " role=" + c.role
-        + " tick=" + ToString(st.tick) + " seq=" + ToString(st.input_seq)
-        + " hash=" + ToString(st.frame_hash) + " version=" + ToString(st.snapshot_version));
-    return "";
-}
+pub fn TransportPublishSnapshot(tr: MemTransport, c: DualInstanceConfig, st: InstanceState) -> string { return tr.TransportPublishSnapshot(c, st); }
 
 // Every role replays all inputs in submission Order (frame-sync semantics).
 pub fn TransportInputsFor(tr: MemTransport, role: string) -> List<InputMessage> {
     var out: List<InputMessage> = List.New();
     if (RoleCode(role) == 0) { return out; }
     var i: int64 = 0;
-    while (i < tr.inputs.Len()) {
-        out.Push(tr.inputs.Get(i as int32));
+    while (i < tr.shared.Get().inputs.Len()) {
+        out.Push(tr.shared.Get().inputs.Get(i as int32));
         i += 1;
     }
     return out;
@@ -331,8 +342,8 @@ pub fn TransportSnapshotsFor(tr: MemTransport, role: string) -> List<SnapshotMes
     var out: List<SnapshotMessage> = List.New();
     if (RoleCode(role) == 0) { return out; }
     var i: int64 = 0;
-    while (i < tr.snapshots.Len()) {
-        out.Push(tr.snapshots.Get(i as int32));
+    while (i < tr.shared.Get().snapshots.Len()) {
+        out.Push(tr.shared.Get().snapshots.Get(i as int32));
         i += 1;
     }
     return out;
@@ -370,6 +381,26 @@ pub class InstanceState {
     snapshot_version: int64;
     accumulator: int64;
     error: string;
+
+    fn StepInstance(tr: MemTransport, dt_ticks: int64) -> string {
+        if (dt_ticks <= 0) { return "net_test_harness: dt_ticks must be > 0"; }
+        if (self.error != "") { return self.error; }
+        var payload_sum: int64 = 0;
+        var i: int64 = 0;
+        while (i < tr.inputs.Len()) {
+            let m = tr.inputs.Get(i as int32);
+            if (m.seq > self.input_seq) {
+                payload_sum = payload_sum + m.payload;
+                self.input_seq = m.seq;
+            }
+            i += 1;
+        }
+        self.tick += dt_ticks;
+        self.accumulator += payload_sum;
+        self.frame_hash = HashMix(self.frame_hash, self.tick * 13 + self.input_seq * 7 + self.accumulator + payload_sum);
+        self.snapshot_version += 1;
+        return "";
+    }
 }
 
 pub class CompareResult {
@@ -404,25 +435,7 @@ fn HashMix(h: int64, v: int64) -> int64 {
 
 // Fixed dt_ticks step: consumes all not-yet-seen inputs, advances the tick,
 // mixes the hash deterministically, increments snapshot version. No wall clock.
-pub fn StepInstance(st: InstanceState, tr: MemTransport, dt_ticks: int64) -> string {
-    if (dt_ticks <= 0) { return "net_test_harness: dt_ticks must be > 0"; }
-    if (st.error != "") { return st.error; }
-    var payload_sum: int64 = 0;
-    var i: int64 = 0;
-    while (i < tr.inputs.Len()) {
-        let m = tr.inputs.Get(i as int32);
-        if (m.seq > st.input_seq) {
-            payload_sum = payload_sum + m.payload;
-            st.input_seq = m.seq;
-        }
-        i += 1;
-    }
-    st.tick += dt_ticks;
-    st.accumulator += payload_sum;
-    st.frame_hash = HashMix(st.frame_hash, st.tick * 13 + st.input_seq * 7 + st.accumulator + payload_sum);
-    st.snapshot_version += 1;
-    return "";
-}
+pub fn StepInstance(st: InstanceState, tr: MemTransport, dt_ticks: int64) -> string { return st.StepInstance(tr, dt_ticks); }
 
 // Collect the LATEST published snapshot for a role from the transport. The
 // sentinel tick=-1 means "no snapshot"; Compare still reports the mismatch.

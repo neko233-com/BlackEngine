@@ -2,13 +2,27 @@
 // Dependency-friendly generic library: other second-party libraries can declare
 // wang-json in wang.toml and reuse it instead of hand-rolling JSON handling.
 
+class JsonMembers {
+    items: List<JValue>;
+    fields: Map<string, JValue>;
+}
+
 pub class JValue {
+    members: Rc<JsonMembers>;
     Kind: string;
     BoolVal: bool;
     NumVal: int64;
     StrVal: string;
     Arr: List<JValue>;
     Obj: Map<string, JValue>;
+
+    fn Push(item: JValue) {
+        if (self.Kind == "array") { self.Arr.Push(SharedValue(item)); }
+    }
+
+    fn Set(key: string, item: JValue) {
+        if (self.Kind == "object") { self.Obj.Set(key, SharedValue(item)); }
+    }
 }
 
 pub class Doc {
@@ -22,12 +36,138 @@ class Parser {
     Pos: int32;
     Err: string;
     Depth: int32;
+
+    fn SkipWs() {
+        while (self.Pos < self.Src.Len()) {
+            let c: string = self.Src.Substr(self.Pos, 1);
+            if (c == " " || c == "\n" || c == "\r" || c == "\t") { self.Pos += 1; }
+            else { return; }
+        }
+    }
+
+    fn ParseString() -> string {
+        if (self.Pos >= self.Src.Len() || self.Src.Substr(self.Pos, 1) != "\"") { self.Err = "expected_string"; return ""; }
+        self.Pos += 1;
+        var out: string = "";
+        while (self.Pos < self.Src.Len()) {
+            let c: string = self.Src.Substr(self.Pos, 1);
+            self.Pos += 1;
+            if (c == "\"") { return out; }
+            if (c == "\\") {
+                if (self.Pos >= self.Src.Len()) { self.Err = "bad_escape"; return ""; }
+                let e: string = self.Src.Substr(self.Pos, 1);
+                self.Pos += 1;
+                if (e == "n") { out += "\n"; }
+                else if (e == "t") { out += "\t"; }
+                else if (e == "r") { out += "\r"; }
+                else if (e == "\"") { out += "\""; }
+                else if (e == "\\") { out += "\\"; }
+                else if (e == "/") { out += "/"; }
+                else if (e == "b") { out += "?"; }
+                else if (e == "f") { out += "?"; }
+                else if (e == "u") {
+                    if (self.Pos + 4 > self.Src.Len()) { self.Err = "bad_unicode"; return ""; }
+                    out += AsciiFromHex4(self.Src.Substr(self.Pos, 4));
+                    self.Pos += 4;
+                } else { self.Err = "bad_escape"; return ""; }
+            } else { out += c; }
+        }
+        self.Err = "unterminated_string";
+        return "";
+    }
+
+    fn ParseNumber() -> JValue {
+        let start: int32 = self.Pos;
+        if (self.Pos < self.Src.Len() && self.Src.Substr(self.Pos, 1) == "-") { self.Pos += 1; }
+        let digitsStart: int32 = self.Pos;
+        while (self.Pos < self.Src.Len()) {
+            let c: string = self.Src.Substr(self.Pos, 1);
+            if (c >= "0" && c <= "9") { self.Pos += 1; }
+            else { break; }
+        }
+        if (self.Pos == digitsStart) { self.Err = "bad_number"; return EmptyValue(); }
+        if (self.Pos < self.Src.Len()) {
+            let c: string = self.Src.Substr(self.Pos, 1);
+            if (c == "." || c == "e" || c == "E") { self.Err = "float_unsupported"; return EmptyValue(); }
+        }
+        let raw: string = self.Src.Substr(start, self.Pos - start);
+        return Number(raw.ToI64());
+    }
+
+    fn ParseValue() -> JValue {
+        SkipWs(self);
+        if (self.Err != "") { return EmptyValue(); }
+        if (self.Pos >= self.Src.Len()) { self.Err = "unexpected_end"; return EmptyValue(); }
+        self.Depth += 1;
+        if (self.Depth > 64) { self.Err = "too_deep"; return EmptyValue(); }
+        let c: string = self.Src.Substr(self.Pos, 1);
+        var v: JValue = EmptyValue();
+        if (c == "\"") {
+            let s: string = ParseString(self);
+            v = StringVal(s);
+        } else if (c == "[") {
+            self.Pos += 1;
+            v = NewArray();
+            SkipWs(self);
+            if (self.Pos < self.Src.Len() && self.Src.Substr(self.Pos, 1) == "]") { self.Pos += 1; }
+            else {
+                while (self.Err == "") {
+                    let item: JValue = ParseValue(self);
+                    v.Arr.Push(item);
+                    SkipWs(self);
+                    if (self.Pos >= self.Src.Len()) { self.Err = "unterminated_array"; break; }
+                    let sep: string = self.Src.Substr(self.Pos, 1);
+                    if (sep == ",") { self.Pos += 1; }
+                    else if (sep == "]") { self.Pos += 1; break; }
+                    else { self.Err = "expected_array_sep"; break; }
+                }
+            }
+        } else if (c == r#"{"#) {
+            self.Pos += 1;
+            v = NewObject();
+            SkipWs(self);
+            if (self.Pos < self.Src.Len() && self.Src.Substr(self.Pos, 1) == r#"}"#) { self.Pos += 1; }
+            else {
+                while (self.Err == "") {
+                    SkipWs(self);
+                    let k: string = ParseString(self);
+                    SkipWs(self);
+                    if (self.Pos >= self.Src.Len() || self.Src.Substr(self.Pos, 1) != ":") { self.Err = "expected_colon"; break; }
+                    self.Pos += 1;
+                    let vv: JValue = ParseValue(self);
+                    v.Obj.Set(k, vv);
+                    SkipWs(self);
+                    if (self.Pos >= self.Src.Len()) { self.Err = "unterminated_object"; break; }
+                    let sep: string = self.Src.Substr(self.Pos, 1);
+                    if (sep == ",") { self.Pos += 1; }
+                    else if (sep == r#"}"#) { self.Pos += 1; break; }
+                    else { self.Err = "expected_object_sep"; break; }
+                }
+            }
+        } else if (c == "t") {
+            if (self.Pos + 4 <= self.Src.Len() && self.Src.Substr(self.Pos, 4) == "true") { self.Pos += 4; v = BoolVal(true); }
+            else { self.Err = "bad_literal"; }
+        } else if (c == "f") {
+            if (self.Pos + 5 <= self.Src.Len() && self.Src.Substr(self.Pos, 5) == "false") { self.Pos += 5; v = BoolVal(false); }
+            else { self.Err = "bad_literal"; }
+        } else if (c == "n") {
+            if (self.Pos + 4 <= self.Src.Len() && self.Src.Substr(self.Pos, 4) == "null") { self.Pos += 4; v = Null(); }
+            else { self.Err = "bad_literal"; }
+        } else if (c == "-" || (c >= "0" && c <= "9")) {
+            v = ParseNumber(self);
+        } else {
+            self.Err = "unexpected_char";
+        }
+        self.Depth -= 1;
+        return v;
+    }
 }
 
 fn EmptyValue() -> JValue {
     let a: List<JValue> = List.New();
     let o: Map<string, JValue> = Map.New();
-    return new JValue { Kind: "null", BoolVal: false, NumVal: 0, StrVal: "", Arr: a, Obj: o };
+    let members = new JsonMembers { items: a, fields: o };
+    return new JValue { members: Rc.New(members), Kind: "null", BoolVal: false, NumVal: 0, StrVal: "", Arr: a, Obj: o };
 }
 
 pub fn Null() -> JValue { return EmptyValue(); }
@@ -65,21 +205,11 @@ pub fn NewObject() -> JValue {
     return v;
 }
 
-pub fn Push(arr: JValue, item: JValue) {
-    if (arr.Kind == "array") { arr.Arr.Push(item); }
-}
+pub fn Push(arr: JValue, item: JValue) { arr.Push(item); }
 
-pub fn Set(obj: JValue, key: string, item: JValue) {
-    if (obj.Kind == "object") { obj.Obj.Set(key, item); }
-}
+pub fn Set(obj: JValue, key: string, item: JValue) { obj.Set(key, item); }
 
-fn SkipWs(p: Parser) {
-    while (p.Pos < p.Src.Len()) {
-        let c: string = p.Src.Substr(p.Pos, 1);
-        if (c == " " || c == "\n" || c == "\r" || c == "\t") { p.Pos += 1; }
-        else { return; }
-    }
-}
+fn SkipWs(p: Parser) { p.SkipWs(); }
 
 fn AsciiFromHex4(h: string) -> string {
     var code: int64 = 0;
@@ -106,122 +236,11 @@ fn AsciiFromHex4(h: string) -> string {
     return "?";
 }
 
-fn ParseString(p: Parser) -> string {
-    if (p.Pos >= p.Src.Len() || p.Src.Substr(p.Pos, 1) != "\"") { p.Err = "expected_string"; return ""; }
-    p.Pos += 1;
-    var out: string = "";
-    while (p.Pos < p.Src.Len()) {
-        let c: string = p.Src.Substr(p.Pos, 1);
-        p.Pos += 1;
-        if (c == "\"") { return out; }
-        if (c == "\\") {
-            if (p.Pos >= p.Src.Len()) { p.Err = "bad_escape"; return ""; }
-            let e: string = p.Src.Substr(p.Pos, 1);
-            p.Pos += 1;
-            if (e == "n") { out += "\n"; }
-            else if (e == "t") { out += "\t"; }
-            else if (e == "r") { out += "\r"; }
-            else if (e == "\"") { out += "\""; }
-            else if (e == "\\") { out += "\\"; }
-            else if (e == "/") { out += "/"; }
-            else if (e == "b") { out += "?"; }
-            else if (e == "f") { out += "?"; }
-            else if (e == "u") {
-                if (p.Pos + 4 > p.Src.Len()) { p.Err = "bad_unicode"; return ""; }
-                out += AsciiFromHex4(p.Src.Substr(p.Pos, 4));
-                p.Pos += 4;
-            } else { p.Err = "bad_escape"; return ""; }
-        } else { out += c; }
-    }
-    p.Err = "unterminated_string";
-    return "";
-}
+fn ParseString(p: Parser) -> string { return p.ParseString(); }
 
-fn ParseNumber(p: Parser) -> JValue {
-    let start: int32 = p.Pos;
-    if (p.Pos < p.Src.Len() && p.Src.Substr(p.Pos, 1) == "-") { p.Pos += 1; }
-    let digitsStart: int32 = p.Pos;
-    while (p.Pos < p.Src.Len()) {
-        let c: string = p.Src.Substr(p.Pos, 1);
-        if (c >= "0" && c <= "9") { p.Pos += 1; }
-        else { break; }
-    }
-    if (p.Pos == digitsStart) { p.Err = "bad_number"; return EmptyValue(); }
-    if (p.Pos < p.Src.Len()) {
-        let c: string = p.Src.Substr(p.Pos, 1);
-        if (c == "." || c == "e" || c == "E") { p.Err = "float_unsupported"; return EmptyValue(); }
-    }
-    let raw: string = p.Src.Substr(start, p.Pos - start);
-    return Number(raw.ToI64());
-}
+fn ParseNumber(p: Parser) -> JValue { return p.ParseNumber(); }
 
-fn ParseValue(p: Parser) -> JValue {
-    SkipWs(p);
-    if (p.Err != "") { return EmptyValue(); }
-    if (p.Pos >= p.Src.Len()) { p.Err = "unexpected_end"; return EmptyValue(); }
-    p.Depth += 1;
-    if (p.Depth > 64) { p.Err = "too_deep"; return EmptyValue(); }
-    let c: string = p.Src.Substr(p.Pos, 1);
-    var v: JValue = EmptyValue();
-    if (c == "\"") {
-        let s: string = ParseString(p);
-        v = StringVal(s);
-    } else if (c == "[") {
-        p.Pos += 1;
-        v = NewArray();
-        SkipWs(p);
-        if (p.Pos < p.Src.Len() && p.Src.Substr(p.Pos, 1) == "]") { p.Pos += 1; }
-        else {
-            while (p.Err == "") {
-                let item: JValue = ParseValue(p);
-                v.Arr.Push(item);
-                SkipWs(p);
-                if (p.Pos >= p.Src.Len()) { p.Err = "unterminated_array"; break; }
-                let sep: string = p.Src.Substr(p.Pos, 1);
-                if (sep == ",") { p.Pos += 1; }
-                else if (sep == "]") { p.Pos += 1; break; }
-                else { p.Err = "expected_array_sep"; break; }
-            }
-        }
-    } else if (c == r#"{"#) {
-        p.Pos += 1;
-        v = NewObject();
-        SkipWs(p);
-        if (p.Pos < p.Src.Len() && p.Src.Substr(p.Pos, 1) == r#"}"#) { p.Pos += 1; }
-        else {
-            while (p.Err == "") {
-                SkipWs(p);
-                let k: string = ParseString(p);
-                SkipWs(p);
-                if (p.Pos >= p.Src.Len() || p.Src.Substr(p.Pos, 1) != ":") { p.Err = "expected_colon"; break; }
-                p.Pos += 1;
-                let vv: JValue = ParseValue(p);
-                v.Obj.Set(k, vv);
-                SkipWs(p);
-                if (p.Pos >= p.Src.Len()) { p.Err = "unterminated_object"; break; }
-                let sep: string = p.Src.Substr(p.Pos, 1);
-                if (sep == ",") { p.Pos += 1; }
-                else if (sep == r#"}"#) { p.Pos += 1; break; }
-                else { p.Err = "expected_object_sep"; break; }
-            }
-        }
-    } else if (c == "t") {
-        if (p.Pos + 4 <= p.Src.Len() && p.Src.Substr(p.Pos, 4) == "true") { p.Pos += 4; v = BoolVal(true); }
-        else { p.Err = "bad_literal"; }
-    } else if (c == "f") {
-        if (p.Pos + 5 <= p.Src.Len() && p.Src.Substr(p.Pos, 5) == "false") { p.Pos += 5; v = BoolVal(false); }
-        else { p.Err = "bad_literal"; }
-    } else if (c == "n") {
-        if (p.Pos + 4 <= p.Src.Len() && p.Src.Substr(p.Pos, 4) == "null") { p.Pos += 4; v = Null(); }
-        else { p.Err = "bad_literal"; }
-    } else if (c == "-" || (c >= "0" && c <= "9")) {
-        v = ParseNumber(p);
-    } else {
-        p.Err = "unexpected_char";
-    }
-    p.Depth -= 1;
-    return v;
-}
+fn ParseValue(p: Parser) -> JValue { return p.ParseValue(); }
 
 pub fn Parse(text: string) -> Doc {
     let p = new Parser { Src: text, Pos: 0, Err: "", Depth: 0 };
@@ -289,7 +308,7 @@ pub fn Len(v: JValue) -> int32 {
     return 0;
 }
 pub fn At(v: JValue, index: int32) -> JValue {
-    if (v.Kind == "array" && index >= 0 && index < v.Arr.Len()) { return v.Arr.Get(index); }
+    if (v.Kind == "array" && index >= 0 && index < v.Arr.Len()) { return v.members.Get().items.Get(index); }
     return EmptyValue();
 }
 pub fn HasKey(v: JValue, key: string) -> bool {
@@ -297,7 +316,7 @@ pub fn HasKey(v: JValue, key: string) -> bool {
     return v.Obj.Has(key);
 }
 pub fn Get(v: JValue, key: string) -> JValue {
-    if (v.Kind == "object" && v.Obj.Has(key)) { return v.Obj.Get(key); }
+    if (v.Kind == "object" && v.Obj.Has(key)) { return v.members.Get().fields.Get(key); }
     return EmptyValue();
 }
 pub fn Keys(v: JValue) -> [string] {
@@ -347,9 +366,9 @@ fn UnescapeToken(token: string) -> string {
 
 // RFC 6901 JSON Pointer over a parsed document.
 pub fn Pointer(root: JValue, pointer: string) -> JValue {
-    if (pointer == "") { return root; }
+    if (pointer == "") { return SharedValue(root); }
     if (!pointer.StartsWith("/")) { return EmptyValue(); }
-    var cur: JValue = root;
+    var cur: JValue = SharedValue(root);
     let parts: [string] = pointer.Substr(1, pointer.Len() - 1).Split("/");
     var i: int32 = 0;
     while (i < parts.Len()) {
@@ -388,4 +407,13 @@ pub fn HasPointer(root: JValue, pointer: string) -> bool {
         i += 1;
     }
     return true;
+}
+
+// Object and array members remain shared. Scalar payloads are copied.
+fn SharedValue(v: JValue) -> JValue {
+    let data = v.members.Clone();
+    return new JValue {
+        members: data, Kind: v.Kind, BoolVal: v.BoolVal, NumVal: v.NumVal, StrVal: v.StrVal,
+        Arr: data.Get().items, Obj: data.Get().fields,
+    };
 }

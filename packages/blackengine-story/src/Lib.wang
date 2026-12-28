@@ -16,6 +16,9 @@ pub let TYPE_DELAY: string = "delay";
 pub let TYPE_BACKGROUND: string = "background";
 pub let TYPE_VIDEO: string = "video";
 
+class ListenerBinding { value: Listener; }
+class Subscription { owner: Rc<ListenerBinding>; }
+
 pub interface Listener {
     fn OnNodeEnter(node: Node);
     fn OnStoryCommand(cmd: StoryCommand);
@@ -52,18 +55,49 @@ pub class Node {
     Comment: string;
     Options: List<StoryOption>;
     Commands: List<StoryCommand>;
+
+    fn FinalizeNode(s: Story) {
+        if (self.Id == "") { return; }
+        let typ: string = ClassifyNode(self);
+        self.Type = typ;
+        if (typ == TYPE_DELAY || typ == TYPE_BACKGROUND) {
+            if (self.NextId == "" && self.NextStoryId != "") { self.Type = TYPE_END; }
+        }
+        s.AddNode(self);
+    }
+}
+
+class ScriptNode { value: Rc<Node>; }
+
+class StoryStorage {
+    owners: List<ScriptNode>;
+    Nodes: List<Node>;
 }
 
 pub class Story {
+    shared: Rc<StoryStorage>;
     StoryId: string;
     Title: string;
     Config: List<KV>;
     Nodes: List<Node>;
     StartId: string;
     Errors: List<string>;
+
+    fn AddNode(node: Node) {
+        if (self.StartId == "") { self.StartId = node.Id; }
+        let pin = Rc.New(node);
+        self.shared.Get().owners.Push(new ScriptNode { value: pin });
+        self.Nodes.Push(pin.Get());
+    }
+}
+
+class RunnerStorage {
+    PendingCommands: List<StoryCommand>;
 }
 
 pub class Runner {
+    binding: Rc<Story>;
+    shared: Rc<RunnerStorage>;
     Script: Story;
     Current: Node;
     State: int32;
@@ -77,7 +111,199 @@ pub class Runner {
     NextStoryId: string;
     LastError: string;
     MaxHops: int32;
+    subscriptions: List<Subscription>;
     Listeners: List<Listener>;
+
+    fn AddListener(l: Listener) {
+        let owner = Rc.New(new ListenerBinding { value: l });
+        self.subscriptions.Push(new Subscription { owner: owner });
+        self.Listeners.Push(owner.Get().value);
+    }
+
+    fn SetVar(key: string, value: string) {
+        var i: int32 = 0;
+        while (i < self.Vars.Len()) {
+            if (self.Vars.Get(i).Key == key) { self.Vars.Get(i).Value = value; return; }
+            i += 1;
+        }
+        self.Vars.Push(new KV { Key: key, Value: value });
+    }
+
+    fn Emit(ev: string) { self.Events.Push(ev); self.Log.Push(ev); }
+
+    fn ExecuteCommands() {
+        var i: int32 = 0;
+        while (i < self.Current.Commands.Len()) {
+            let c = self.Current.Commands.Get(i);
+            self.shared.Get().PendingCommands.Push(new StoryCommand { Type: c.Type, Params: c.Params });
+            Emit(self, "cmd:" + c.Type + ":" + c.Params);
+            var li: int32 = 0;
+            while (li < self.Listeners.Len()) {
+                self.Listeners.Get(li).OnStoryCommand(c);
+                li += 1;
+            }
+            i += 1;
+        }
+    }
+
+    fn EndNow(nextStory: string) {
+        self.State = STORY_ENDED;
+        self.NextStoryId = nextStory;
+        self.WaitLeft = 0.0;
+        self.Visible = List.New();
+        Emit(self, "end");
+        if (nextStory != "") { Emit(self, "next_story:" + nextStory); }
+        var i: int32 = 0;
+        while (i < self.Listeners.Len()) {
+            self.Listeners.Get(i).OnStoryEnd(nextStory);
+            i += 1;
+        }
+    }
+
+    fn EnterResolved(startId: string) -> bool {
+        var id: string = startId;
+        var hops: int32 = 0;
+        while (hops < self.MaxHops) {
+            let idx: int32 = FindNode(self.Script, id);
+            if (idx < 0) {
+                self.LastError = "unknown_node";
+                self.State = STORY_IDLE;
+                return false;
+            }
+            let n = self.Script.Nodes.Get(idx);
+            if (!EvalCondition(self, n.Condition)) {
+                if (n.NextId == "") {
+                    EndNow(self, n.NextStoryId);
+                    return true;
+                }
+                id = n.NextId;
+                hops += 1;
+                continue;
+            }
+            self.Current = self.Script.shared.Get().Nodes.Get(idx);
+            self.Visible = List.New();
+            self.WaitLeft = 0.0;
+            self.LastError = "";
+            Emit(self, "node:" + self.Current.Id);
+            var li: int32 = 0;
+            while (li < self.Listeners.Len()) {
+                self.Listeners.Get(li).OnNodeEnter(n);
+                li += 1;
+            }
+            ExecuteCommands(self);
+            if (self.Current.Type == TYPE_END) {
+                if (self.Current.Content != "" || self.Current.Speaker != "") {
+                    self.State = STORY_DIALOG;
+                    return true;
+                }
+                EndNow(self, n.NextStoryId);
+                return true;
+            }
+            if (n.Type == TYPE_CHOICE) {
+                self.Visible = VisibleChoices(self);
+                if (self.Visible.Len() == 0) {
+                    if (n.NextId != "") { id = n.NextId; hops += 1; continue; }
+                    self.LastError = "no_choices";
+                    EndNow(self, n.NextStoryId);
+                    return true;
+                }
+                self.State = STORY_CHOICE;
+                return true;
+            }
+            if (n.Type == TYPE_DELAY) {
+                var dur: float64 = DurationOf(n, "delay");
+                if (dur <= 0.0) { dur = 0.001; }
+                self.WaitLeft = dur;
+                self.State = STORY_WAIT;
+                return true;
+            }
+            if (n.Type == TYPE_VIDEO) {
+                let vidx: int32 = FindCommand(n, "video");
+                let vcmd = n.Commands.Get(vidx);
+                let dur: float64 = ParseFloat(CommandParam(vcmd, "duration"));
+                self.WaitLeft = dur;
+                if (CommandParam(vcmd, "autoSkip") != "true") {
+                    self.State = STORY_WAIT;
+                    // WaitLeft == 0 means host must call Advance
+                    self.WaitLeft = 0.0;
+                } else {
+                    self.State = STORY_WAIT;
+                }
+                return true;
+            }
+            if (n.Type == TYPE_BACKGROUND) {
+                let dur: float64 = DurationOf(n, "background");
+                self.WaitLeft = dur;
+                self.State = STORY_WAIT;
+                return true;
+            }
+            self.State = STORY_DIALOG;
+            return true;
+        }
+        self.LastError = "hop_limit";
+        self.State = STORY_ENDED;
+        return false;
+    }
+
+    fn StartStory() -> bool {
+        if (self.Script.StartId == "") { self.LastError = "no_start"; return false; }
+        return EnterResolved(self, self.Script.StartId);
+    }
+
+    fn Choose(visibleIndex: int32) -> bool {
+        if (self.State != STORY_CHOICE) { return false; }
+        let list: List<StoryOption> = VisibleChoices(self);
+        self.Visible = list;
+        if (visibleIndex < 0 || visibleIndex >= self.Visible.Len()) { return false; }
+        let opt = self.Visible.Get(visibleIndex);
+        let nodeId: string = self.Current.Id;
+        Emit(self, "choice:" + nodeId + ":" + opt.Text + ":" + opt.RecordId);
+        if (opt.RecordId != "") { self.Records.Push(opt.RecordId); }
+        var li: int32 = 0;
+        while (li < self.Listeners.Len()) {
+            self.Listeners.Get(li).OnStoryChoice(nodeId, opt);
+            li += 1;
+        }
+        var next: string = opt.NextId;
+        if (next == "") { next = self.Current.NextId; }
+        if (next == "") {
+            EndNow(self, self.Current.NextStoryId);
+            return true;
+        }
+        return EnterResolved(self, next);
+    }
+
+    fn Update(dt: float64) -> bool {
+        if (dt <= 0.0) { return false; }
+        if (self.State != STORY_WAIT) { return false; }
+        if (self.WaitLeft <= 0.0) { return false; }
+        self.WaitLeft -= dt;
+        if (self.WaitLeft > 0.0) { return false; }
+        self.WaitLeft = 0.0;
+        return Advance(self);
+    }
+
+    fn DrainCommands() -> List<StoryCommand> {
+        let out: List<StoryCommand> = List.New();
+        var i: int32 = 0;
+        while (i < self.shared.Get().PendingCommands.Len()) {
+            out.Push(self.shared.Get().PendingCommands.Get(i));
+            i += 1;
+        }
+        self.shared.Get().PendingCommands.Clear();
+        return out;
+    }
+
+    fn DrainEvents() -> List<string> {
+        let out: List<string> = List.New();
+        var i: int32 = 0;
+        while (i < self.Events.Len()) {
+            out.Push(self.Events.Get(i));
+            i += 1;
+        }
+        self.Events.Clear();
+        return out;
+    }
 }
 
 pub fn ConfigOf(s: Story, key: string) -> string {
@@ -118,19 +344,11 @@ fn IsFieldKey(key: string) -> bool {
     return key == "nextId" || key == "condition" || key == "comment" || key == "nextStoryId" || key == "title" || key == "type";
 }
 
-fn FinalizeNode(s: Story, n: Node) {
-    if (n.Id == "") { return; }
-    let typ: string = ClassifyNode(n);
-    n.Type = typ;
-    if (typ == TYPE_DELAY || typ == TYPE_BACKGROUND) {
-        if (n.NextId == "" && n.NextStoryId != "") { n.Type = TYPE_END; }
-    }
-    if (s.StartId == "") { s.StartId = n.Id; }
-    s.Nodes.Push(n);
-}
+fn FinalizeNode(s: Story, n: Node) { n.FinalizeNode(s); }
 
 pub fn Parse(text: string) -> Story {
-    let s = new Story { StoryId: "", Title: "", Config: List.New(), Nodes: List.New(), StartId: "", Errors: List.New() };
+    let storyStorage = new StoryStorage { owners: List.New(), Nodes: List.New() };
+    let s = new Story { shared: Rc.New(storyStorage), StoryId: "", Title: "", Config: List.New(), Nodes: storyStorage.Nodes, StartId: "", Errors: List.New() };
     let clean: string = text.Replace("\r\n", "\n").Replace("\r", "\n");
     let lines: [string] = clean.Split("\n");
     var cur: Node = BlankNode();
@@ -281,7 +499,7 @@ pub fn FindNode(s: Story, id: string) -> int32 {
 pub fn NodeById(s: Story, id: string) -> Node {
     let idx: int32 = FindNode(s, id);
     if (idx < 0) { return BlankNode(); }
-    return s.Nodes.Get(idx);
+    return s.shared.Get().Nodes.Get(idx);
 }
 
 pub fn FindCommand(n: Node, typ: string) -> int32 {
@@ -336,22 +554,17 @@ pub fn ParseFloat(s: string) -> float64 {
 }
 
 pub fn NewRunner(s: Story) -> Runner {
-    return new Runner {
-        Script: s, Current: BlankNode(), State: STORY_IDLE, WaitLeft: 0.0, Visible: List.New(),
-        Vars: List.New(), Records: List.New(), PendingCommands: List.New(), Events: List.New(),
-        Log: List.New(), NextStoryId: "", LastError: "", MaxHops: 64, Listeners: List.New()
+    let runnerStorage = new RunnerStorage { PendingCommands: List.New() };
+    let runnerOwner = Rc.New(s);
+    return new Runner { binding: runnerOwner, shared: Rc.New(runnerStorage),
+        Script: runnerOwner.Get(), Current: BlankNode(), State: STORY_IDLE, WaitLeft: 0.0, Visible: List.New(),
+        Vars: List.New(), Records: List.New(), PendingCommands: runnerStorage.PendingCommands, Events: List.New(),
+        Log: List.New(), NextStoryId: "", LastError: "", MaxHops: 64, subscriptions:List.New(), Listeners:List.New()
     };
 }
 
-pub fn AddListener(r: Runner, l: Listener) { r.Listeners.Push(l); }
-pub fn SetVar(r: Runner, key: string, value: string) {
-    var i: int32 = 0;
-    while (i < r.Vars.Len()) {
-        if (r.Vars.Get(i).Key == key) { r.Vars.Get(i).Value = value; return; }
-        i += 1;
-    }
-    r.Vars.Push(new KV { Key: key, Value: value });
-}
+pub fn AddListener(r: Runner, l: Listener) { r.AddListener(l); }
+pub fn SetVar(r: Runner, key: string, value: string) { r.SetVar(key, value); }
 pub fn GetVar(r: Runner, key: string) -> string {
     var i: int32 = 0;
     while (i < r.Vars.Len()) {
@@ -417,28 +630,15 @@ pub fn VisibleChoices(r: Runner) -> List<StoryOption> {
     var i: int32 = 0;
     while (i < r.Current.Options.Len()) {
         let o = r.Current.Options.Get(i);
-        if (EvalCondition(r, o.Condition)) { out.Push(o); }
+        if (EvalCondition(r, o.Condition)) { out.Push(new StoryOption { Text: o.Text, NextId: o.NextId, Condition: o.Condition, RecordId: o.RecordId }); }
         i += 1;
     }
     return out;
 }
 
-fn Emit(r: Runner, ev: string) { r.Events.Push(ev); r.Log.Push(ev); }
+fn Emit(r: Runner, ev: string) { r.Emit(ev); }
 
-fn ExecuteCommands(r: Runner) {
-    var i: int32 = 0;
-    while (i < r.Current.Commands.Len()) {
-        let c = r.Current.Commands.Get(i);
-        r.PendingCommands.Push(c);
-        Emit(r, "cmd:" + c.Type + ":" + c.Params);
-        var li: int32 = 0;
-        while (li < r.Listeners.Len()) {
-            r.Listeners.Get(li).OnStoryCommand(c);
-            li += 1;
-        }
-        i += 1;
-    }
-}
+fn ExecuteCommands(r: Runner) { r.ExecuteCommands(); }
 
 fn DurationOf(n: Node, typ: string) -> float64 {
     let idx: int32 = FindCommand(n, typ);
@@ -446,113 +646,15 @@ fn DurationOf(n: Node, typ: string) -> float64 {
     return ParseFloat(CommandParam(n.Commands.Get(idx), "duration"));
 }
 
-fn EndNow(r: Runner, nextStory: string) {
-    r.State = STORY_ENDED;
-    r.NextStoryId = nextStory;
-    r.WaitLeft = 0.0;
-    r.Visible = List.New();
-    Emit(r, "end");
-    if (nextStory != "") { Emit(r, "next_story:" + nextStory); }
-    var i: int32 = 0;
-    while (i < r.Listeners.Len()) {
-        r.Listeners.Get(i).OnStoryEnd(nextStory);
-        i += 1;
-    }
-}
+fn EndNow(r: Runner, nextStory: string) { r.EndNow(nextStory); }
 
-fn EnterResolved(r: Runner, startId: string) -> bool {
-    var id: string = startId;
-    var hops: int32 = 0;
-    while (hops < r.MaxHops) {
-        let idx: int32 = FindNode(r.Script, id);
-        if (idx < 0) {
-            r.LastError = "unknown_node";
-            r.State = STORY_IDLE;
-            return false;
-        }
-        let n = r.Script.Nodes.Get(idx);
-        if (!EvalCondition(r, n.Condition)) {
-            if (n.NextId == "") {
-                EndNow(r, n.NextStoryId);
-                return true;
-            }
-            id = n.NextId;
-            hops += 1;
-            continue;
-        }
-        r.Current = n;
-        r.Visible = List.New();
-        r.WaitLeft = 0.0;
-        r.LastError = "";
-        Emit(r, "node:" + n.Id);
-        var li: int32 = 0;
-        while (li < r.Listeners.Len()) {
-            r.Listeners.Get(li).OnNodeEnter(n);
-            li += 1;
-        }
-        ExecuteCommands(r);
-        if (n.Type == TYPE_END) {
-            if (n.Content != "" || n.Speaker != "") {
-                r.State = STORY_DIALOG;
-                return true;
-            }
-            EndNow(r, n.NextStoryId);
-            return true;
-        }
-        if (n.Type == TYPE_CHOICE) {
-            r.Visible = VisibleChoices(r);
-            if (r.Visible.Len() == 0) {
-                if (n.NextId != "") { id = n.NextId; hops += 1; continue; }
-                r.LastError = "no_choices";
-                EndNow(r, n.NextStoryId);
-                return true;
-            }
-            r.State = STORY_CHOICE;
-            return true;
-        }
-        if (n.Type == TYPE_DELAY) {
-            var dur: float64 = DurationOf(n, "delay");
-            if (dur <= 0.0) { dur = 0.001; }
-            r.WaitLeft = dur;
-            r.State = STORY_WAIT;
-            return true;
-        }
-        if (n.Type == TYPE_VIDEO) {
-            let vidx: int32 = FindCommand(n, "video");
-            let vcmd = n.Commands.Get(vidx);
-            let dur: float64 = ParseFloat(CommandParam(vcmd, "duration"));
-            r.WaitLeft = dur;
-            if (CommandParam(vcmd, "autoSkip") != "true") {
-                r.State = STORY_WAIT;
-                // WaitLeft == 0 means host must call Advance
-                r.WaitLeft = 0.0;
-            } else {
-                r.State = STORY_WAIT;
-            }
-            return true;
-        }
-        if (n.Type == TYPE_BACKGROUND) {
-            let dur: float64 = DurationOf(n, "background");
-            r.WaitLeft = dur;
-            r.State = STORY_WAIT;
-            return true;
-        }
-        r.State = STORY_DIALOG;
-        return true;
-    }
-    r.LastError = "hop_limit";
-    r.State = STORY_ENDED;
-    return false;
-}
+fn EnterResolved(r: Runner, startId: string) -> bool { return r.EnterResolved(startId); }
 
 pub fn Start(r: Runner, nodeId: string) -> bool {
     return EnterResolved(r, nodeId);
 }
 
-pub fn StartStory(r: Runner) -> bool {
-    if (r.Script.StartId == "") { r.LastError = "no_start"; return false; }
-    return EnterResolved(r, r.Script.StartId);
-}
+pub fn StartStory(r: Runner) -> bool { return r.StartStory(); }
 
 pub fn Advance(r: Runner) -> bool {
     if (r.State == STORY_CHOICE) { return false; }
@@ -566,38 +668,9 @@ pub fn Advance(r: Runner) -> bool {
     return EnterResolved(r, n.NextId);
 }
 
-pub fn Choose(r: Runner, visibleIndex: int32) -> bool {
-    if (r.State != STORY_CHOICE) { return false; }
-    let list: List<StoryOption> = VisibleChoices(r);
-    r.Visible = list;
-    if (visibleIndex < 0 || visibleIndex >= list.Len()) { return false; }
-    let opt = list.Get(visibleIndex);
-    let nodeId: string = r.Current.Id;
-    Emit(r, "choice:" + nodeId + ":" + opt.Text + ":" + opt.RecordId);
-    if (opt.RecordId != "") { r.Records.Push(opt.RecordId); }
-    var li: int32 = 0;
-    while (li < r.Listeners.Len()) {
-        r.Listeners.Get(li).OnStoryChoice(nodeId, opt);
-        li += 1;
-    }
-    var next: string = opt.NextId;
-    if (next == "") { next = r.Current.NextId; }
-    if (next == "") {
-        EndNow(r, r.Current.NextStoryId);
-        return true;
-    }
-    return EnterResolved(r, next);
-}
+pub fn Choose(r: Runner, visibleIndex: int32) -> bool { return r.Choose(visibleIndex); }
 
-pub fn Update(r: Runner, dt: float64) -> bool {
-    if (dt <= 0.0) { return false; }
-    if (r.State != STORY_WAIT) { return false; }
-    if (r.WaitLeft <= 0.0) { return false; }
-    r.WaitLeft -= dt;
-    if (r.WaitLeft > 0.0) { return false; }
-    r.WaitLeft = 0.0;
-    return Advance(r);
-}
+pub fn Update(r: Runner, dt: float64) -> bool { return r.Update(dt); }
 
 pub fn HasRecord(r: Runner, id: string) -> bool {
     var i: int32 = 0;
@@ -608,24 +681,6 @@ pub fn HasRecord(r: Runner, id: string) -> bool {
     return false;
 }
 
-pub fn DrainCommands(r: Runner) -> List<StoryCommand> {
-    let out: List<StoryCommand> = List.New();
-    var i: int32 = 0;
-    while (i < r.PendingCommands.Len()) {
-        out.Push(r.PendingCommands.Get(i));
-        i += 1;
-    }
-    r.PendingCommands.Clear();
-    return out;
-}
+pub fn DrainCommands(r: Runner) -> List<StoryCommand> { return r.DrainCommands(); }
 
-pub fn DrainEvents(r: Runner) -> List<string> {
-    let out: List<string> = List.New();
-    var i: int32 = 0;
-    while (i < r.Events.Len()) {
-        out.Push(r.Events.Get(i));
-        i += 1;
-    }
-    r.Events.Clear();
-    return out;
-}
+pub fn DrainEvents(r: Runner) -> List<string> { return r.DrainEvents(); }

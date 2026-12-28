@@ -63,22 +63,29 @@ fn IdLess(a: ChunkId, b: ChunkId, vx: int64, vy: int64) -> bool {
     return a.cy < b.cy;
 }
 
+class ListChunkIdWriter {
+    v: List<ChunkId>;
+
+    fn IdSort(vx: int64, vy: int64) {
+        var n = self.v.Len();
+        var i: int64 = 1;
+        while (i < n) {
+            let key = self.v.Get(i as int32);
+            var j = i - 1;
+            while (j >= 0 && IdLess(key, self.v.Get(j as int32), vx, vy)) {
+                let k = j + 1;
+                self.v.Swap(k as int32, j as int32);
+                j -= 1;
+            }
+            i += 1;
+        }
+    }
+}
+
 // Insertion sort (List has no sort builtin). Stable and allocation-free.
 fn IdSort(v: List<ChunkId>, vx: int64, vy: int64) {
-    var n = v.Len();
-    var i: int64 = 1;
-    while (i < n) {
-        let key = v.Get(i as int32);
-        var j = i - 1;
-        while (j >= 0 && IdLess(key, v.Get(j as int32), vx, vy)) {
-            let k = j + 1;
-            v.Set(k as int32, v.Get(j as int32));
-            j -= 1;
-        }
-        let k2 = j + 1;
-        v.Set(k2 as int32, key);
-        i += 1;
-    }
+    let writer = new ListChunkIdWriter { v: v };
+    writer.IdSort(vx, vy);
 }
 
 // Floor division of a world coordinate into a chunk coordinate. Integer
@@ -113,6 +120,11 @@ pub class StreamConfig {
     max_resident_bytes: int64;
     max_load_bytes: int64;
     max_unload_bytes: int64;
+
+    fn StreamConfigRing(inner: int64) {
+        self.mode = "ring";
+        self.inner = inner;
+    }
 }
 
 pub fn StreamConfigNew(chunk_size: float64, radius: int64) -> StreamConfig {
@@ -134,11 +146,7 @@ pub fn StreamConfigNew(chunk_size: float64, radius: int64) -> StreamConfig {
 }
 
 // Switch the selection to a ring: inner <= distance <= radius.
-pub fn StreamConfigRing(cfg: StreamConfig, inner: int64) -> StreamConfig {
-    cfg.mode = "ring";
-    cfg.inner = inner;
-    return cfg;
-}
+pub fn StreamConfigRing(cfg: StreamConfig, inner: int64) -> StreamConfig { let config = Rc.New(cfg); config.Get().StreamConfigRing(inner); return config.Get(); }
 
 // Leave room for the radius and for both squared coordinate deltas in int64.
 fn GridOk(x:int64,y:int64)->bool {
@@ -201,9 +209,35 @@ pub class Chunk {
     load_progress: int64;
     swap_progress: int64;
     evict_progress: int64;
+
+    fn StreamLoad(ws: WorldStream) {
+        let p = StreamSourcePrefab(ws, self.path);
+        self.prefab = p;
+        self.inst = prefab.PrefabInstantiate(self.prefab, ws.sc, ws.mgr, ws.next_id);
+        ws.RecordLoad(self.inst.next_id);
+        self.version = StreamSourceVersion(ws, self.path);
+        self.state = "loaded";
+        self.dirty = false;
+
+    }
+
+    fn StreamUnload(ws: WorldStream) {
+        // Reconcile against an empty template: prefab_apply despawns every entry
+        // and releases its asset handle through the manager.
+        let empty = prefab.PrefabNew("");
+        prefab.PrefabApply(empty, self.inst, ws.sc, ws.mgr);
+        self.prefab=empty;
+        self.inst=EmptyInstance();
+        self.resident_bytes=0;
+        self.evict_progress=0;self.load_progress=0;self.swap_progress=0;
+        self.state = "evicted";
+        self.dirty = false;
+        ws.RecordUnload();
+    }
 }
 
 pub class ChunkSource {
+    binding: Rc<prefab.Prefab>;
     path: string;
     prefab: prefab.Prefab;
     version: int64;
@@ -230,9 +264,104 @@ pub class StreamTick {
     cancelled: int64;
     waiting: int64;
     error: string;
+
+    fn ReleaseChunks(ws:WorldStream,vx:int64,vy:int64) {
+        IdSort(ws.victims,vx,vy);
+        var i=ws.victims.Len()-1;
+        while (i>=0) {
+            let ch=ws.shared.Get().chunks.Get(StreamChunkIndex(ws,ws.victims.Get(i)) as int32);
+            i-=1;
+            if (self.unloads>=ws.cfg.max_unloads || self.unload_bytes>=ws.cfg.max_unload_bytes) {
+                self.blocked+=1;
+                continue;
+            }
+            let step=Math.Imin(ch.resident_bytes-ch.evict_progress,ws.cfg.max_unload_bytes-self.unload_bytes);
+            ch.evict_progress+=step;self.unload_bytes+=step;
+            if (ch.evict_progress<ch.resident_bytes) {self.blocked+=1;continue;}
+            ws.Evict(ch.resident_bytes);
+            StreamUnload(ws,ch);
+            self.unloads+=1;
+        }
+    }
+
+    fn LoadChunks(ws:WorldStream) {
+        var i:int32=0;
+        while (i<ws.queue.Len() && self.loads<ws.cfg.max_loads) {
+            let ch=ws.shared.Get().chunks.Get(StreamChunkIndex(ws,ws.queue.Get(i)) as int32);
+            let bytes=Cost(ws,ch.path);
+            if (self.load_bytes>=ws.cfg.max_load_bytes) {break;}
+            if (ws.resident_chunks>=ws.cfg.max_resident_chunks ||
+                bytes>ws.cfg.max_resident_bytes-ws.resident_bytes) {
+                i+=1;
+                continue;
+            }
+            let step=Math.Imin(bytes-ch.load_progress,ws.cfg.max_load_bytes-self.load_bytes);
+            ch.load_progress+=step;self.load_bytes+=step;
+            if (ch.load_progress<bytes) {break;}
+            ch.load_progress=0;
+            StreamLoad(ws,ch);
+            ch.resident_bytes=bytes;
+            ws.Admit(bytes, i);
+            self.loads+=1;
+
+        }
+        self.queued=ws.queue.Len();
+        self.blocked+=self.queued;
+    }
+
+    fn ApplyChunks(ws:WorldStream) {
+        var i:int32=0;
+        while (i<ws.dirty.Len()) {
+            let ch=ws.shared.Get().chunks.Get(StreamChunkIndex(ws,ws.dirty.Get(i)) as int32);
+            i+=1;
+            let bytes=Cost(ws,ch.path);
+            let retained=ws.resident_bytes-ch.resident_bytes;
+            if (self.applies>=ws.cfg.max_applies || ws.cfg.max_load_bytes==0 || ws.cfg.max_unload_bytes==0 ||
+                (bytes>ch.resident_bytes && bytes>ws.cfg.max_resident_bytes-retained)) {
+                self.blocked+=1;
+                continue;
+            }
+            let incoming=Math.Imin(bytes-ch.load_progress,ws.cfg.max_load_bytes-self.load_bytes);
+            let outgoing=Math.Imin(ch.resident_bytes-ch.swap_progress,ws.cfg.max_unload_bytes-self.unload_bytes);
+            ch.load_progress+=incoming;self.load_bytes+=incoming;
+            ch.swap_progress+=outgoing;self.unload_bytes+=outgoing;
+            if (ch.load_progress<bytes || ch.swap_progress<ch.resident_bytes) {self.blocked+=1;continue;}
+            ch.prefab=StreamSourcePrefab(ws,ch.path);
+            // A hot reload may add entries after another chunk has spawned.
+            ch.inst.next_id=ws.next_id;
+            let diff=prefab.PrefabApply(ch.prefab,ch.inst,ws.sc,ws.mgr);
+            ws.RecordApply(ch.inst.next_id, retained+bytes);
+            ch.dirty=false;ch.version=StreamSourceVersion(ws,ch.path);
+            ch.load_progress=0;ch.swap_progress=0;
+            ch.resident_bytes=bytes;
+            self.applies+=1;
+            self.added+=diff.added;self.modified+=diff.modified;
+            self.removed+=diff.removed;self.assets_swapped+=diff.assets_swapped;
+        }
+    }
+
+    fn BeginSelection(count: int64) { self.cancelled = count; }
+    fn Resume() { self.cancelled -= 1; }
+    fn Waiting() { self.waiting += 1; }
+    fn Rejected() { self.rejected += 1; }
+    fn Blocked() { self.blocked += 1; }
+    fn Dropped() { self.dropped += 1; }
+}
+
+class WorldStreamStorage {
+    sources: List<ChunkSource>;
+    chunks: List<Chunk>;
+}
+
+class WorldStreamBinding {
+    cfg: StreamConfig;
+    sc: scene.Scene;
+    mgr: assets.AssetManager;
 }
 
 pub class WorldStream {
+    binding: Rc<WorldStreamBinding>;
+    shared: Rc<WorldStreamStorage>;
     cfg: StreamConfig;
     chunks: List<Chunk>;
     queue: List<ChunkId>;
@@ -254,16 +383,215 @@ pub class WorldStream {
     victims: List<ChunkId>;
     dirty: List<ChunkId>;
     probe: ChunkId;
+
+    fn StreamEnsure(id: ChunkId) -> int64 {
+        let found = StreamChunkIndex(self, id);
+        if (found >= 0) {
+            return found;
+        }
+        self.chunks.Push(new Chunk {
+            id: ChunkId(id.cx,id.cy),
+            path: "",
+            state: "unloaded",
+            prefab: prefab.PrefabNew(""),
+            inst: EmptyInstance(),
+            refs: 0,
+            version: 0,
+            dirty: false,
+            last_needed: 0,
+            resident_bytes: 0,
+            load_progress:0,swap_progress:0,evict_progress:0
+        });
+        return self.chunks.Len() - 1;
+    }
+
+    fn StreamSourceSetSized(path:string,p:prefab.Prefab,bytes:int64)->int64 {
+        if (bytes<=0 || path.Trim()=="") {return 0;}
+        let i = StreamSourceIndex(self, path);
+        var ver: int64 = 1;
+        if (i >= 0) { ver = self.sources.Get(i as int32).version + 1; }
+        // Publish the path, prefab and version together. Readers of the old
+        // source keep their ownership until the replacement is installed.
+        let binding = Rc.New(p);
+        let source = new ChunkSource {
+            binding: binding, path: path, prefab: binding.Get(), version: ver, bytes: bytes,
+        };
+        if (i >= 0) { self.sources.Set(i as int32, source); }
+        else { self.sources.Push(source); }
+        var k: int64 = 0;
+        while (k < self.chunks.Len()) {
+            let ch = self.chunks.Get(k as int32);
+            if (ch.path == path) {
+                ch.load_progress=0;ch.swap_progress=0;
+                if (ch.state=="loaded") {ch.dirty=true;}
+                if (ch.state=="waiting") {ch.state="unloaded";}
+            }
+            k += 1;
+        }
+        return ver;
+    }
+
+    fn StreamBind(id: ChunkId, path: string) -> bool {
+        if (!GridOk(id.cx,id.cy) || path.Trim()=="") {return false;}
+        let ci = StreamEnsure(self, id);
+        let ch = self.chunks.Get(ci as int32);
+        if (ch.path == path) {
+            return false;
+        }
+        ch.path = path;
+        ch.load_progress=0;ch.swap_progress=0;
+        if (ch.state=="waiting") {ch.state="unloaded";}
+        if (ch.state == "loaded") {
+            ch.dirty = true;
+        }
+        return true;
+    }
+
+    fn SelectChunks(tk:StreamTick,vx:int64,vy:int64) {
+        let cfg=self.cfg;
+        if (self.offset_radius!=cfg.radius || self.offset_inner!=cfg.inner || self.offset_mode!=cfg.mode) {
+            self.offsets=StreamNeededIds(cfg,bmath.V3(0.0,0.0,0.0));
+            self.offset_radius=cfg.radius;
+            self.offset_inner=cfg.inner;
+            self.offset_mode=cfg.mode;
+        }
+        tk.BeginSelection(self.queue.Len());
+        self.queue.Clear();
+        self.victims.Clear();
+        self.dirty.Clear();
+        var i:int32=0;
+        while (i<self.shared.Get().chunks.Len()) {
+            self.shared.Get().chunks.Get(i).refs=0;
+            i+=1;
+        }
+        var count:int64=0;
+        var bytes:int64=0;
+        i=0;
+        while (i<self.offsets.Len()) {
+            let offset=self.offsets.Get(i);
+            i+=1;
+            self.probe.cx=vx+offset.cx;
+            self.probe.cy=vy+offset.cy;
+            if (!GridOk(self.probe.cx,self.probe.cy)) {continue;}
+            var ci=StreamChunkIndex(self,self.probe);
+            var path="";
+            var live=false;
+            if (ci>=0) {
+                let prior=self.shared.Get().chunks.Get(ci as int32);
+                path=prior.path;
+                live=prior.state=="loaded";
+            }
+            var size:int64=64;
+            var replaceable=true;
+            if (path!="") {
+                let source=StreamSourceIndex(self,path);
+                if (source<0) {
+                    tk.Waiting();
+                    let prior=self.shared.Get().chunks.Get(ci as int32);
+                    if (!live) {
+                        prior.state="waiting";
+                        prior.refs=1;prior.last_needed=self.frame;
+                        continue;
+                    }
+                    replaceable=false;
+                    size=prior.resident_bytes;
+                } else {
+                    size=self.shared.Get().sources.Get(source as int32).bytes;
+                }
+            }
+            // Retain an admitted old version until its replacement is ready.
+            if (size>cfg.max_resident_bytes) {
+                tk.Rejected();
+                if (!live) {continue;}
+                size=self.shared.Get().chunks.Get(ci as int32).resident_bytes;
+                replaceable=false;
+            } else if (live && size>cfg.max_resident_bytes-bytes) {
+                let old=self.shared.Get().chunks.Get(ci as int32).resident_bytes;
+                if (old<=cfg.max_resident_bytes-bytes && count<cfg.max_resident_chunks) {
+                    tk.Blocked();
+                    size=old;replaceable=false;
+                }
+            }
+            if (count>=cfg.max_resident_chunks || size>cfg.max_resident_bytes-bytes) {
+                tk.Blocked();
+                continue;
+            }
+            count+=1;
+            bytes+=size;
+            if (!live && self.queue.Len()>=cfg.max_queue) {
+                tk.Dropped();self.dropped+=1;
+                continue;
+            }
+            if (ci<0) {ci=StreamEnsure(self,self.probe);}
+            let ch=self.shared.Get().chunks.Get(ci as int32);
+            ch.refs=1;ch.last_needed=self.frame;ch.evict_progress=0;
+            if (live) {
+                if (ch.dirty && replaceable) {self.dirty.Push(ch.id);}
+            } else {
+                if (ch.state=="loading") {tk.Resume();}
+                ch.state="loading";self.queue.Push(ch.id);
+            }
+        }
+        // Drop stale anonymous metadata. Bound paths remain catalog entries,
+        // while a freshly evicted anonymous id stays observable for one tick.
+        var j=self.shared.Get().chunks.Len()-1;
+        while (j>=0) {
+            let ch=self.shared.Get().chunks.Get(j);
+            if (ch.refs==0) {
+                if (ch.state=="loaded") {
+                    if (self.frame-ch.last_needed>cfg.evict_delay) {self.victims.Push(ch.id);}
+                } else {
+                    if (ch.state=="loading" || ch.state=="waiting") {ch.state="unloaded";}
+                    ch.load_progress=0;
+                    if (ch.path=="") {self.shared.Get().chunks.Remove(j);}
+                }
+            }
+            j-=1;
+        }
+    }
+
+    fn StreamTickGrid(vx:int64,vy:int64)->StreamTick {
+        let cfg=self.cfg;
+        if (!GridOk(vx,vy) || !ShapeOk(cfg) || !(cfg.chunk_size>0.0 && cfg.chunk_size<=1000000000000000.0) ||
+            cfg.max_loads<0 || cfg.max_unloads<0 || cfg.max_applies<0 || cfg.max_queue<0 ||
+            cfg.max_resident_chunks<0 || cfg.max_resident_bytes<0 || cfg.max_load_bytes<0 ||
+            cfg.max_unload_bytes<0 || cfg.evict_delay<0) {return RejectedTick(self);}
+        self.frame+=1;
+        let tk=TickReport(self);
+        SelectChunks(self,tk,vx,vy);
+        ReleaseChunks(self,tk,vx,vy);
+        LoadChunks(self,tk);
+        ApplyChunks(self,tk);
+        tk.resident_chunks=self.resident_chunks;
+        tk.resident_bytes=self.resident_bytes;
+        return tk;
+    }
+
+    fn RecordLoad(next: int64) { self.next_id = next; self.total_loads += 1; }
+    fn RecordUnload() { self.total_unloads += 1; }
+    fn Evict(bytes: int64) { self.resident_bytes -= bytes; self.resident_chunks -= 1; }
+    fn Admit(bytes: int64, index: int32) {
+        self.resident_chunks += 1;
+        self.resident_bytes += bytes;
+        self.queue.Remove(index);
+    }
+    fn RecordApply(next: int64, size: int64) {
+        self.next_id = next;
+        self.resident_bytes = size;
+        self.total_applies += 1;
+    }
 }
 
 pub fn StreamNew(cfg: StreamConfig, sc: scene.Scene, mgr: assets.AssetManager) -> WorldStream {
-    return new WorldStream {
-        cfg: cfg,
-        chunks: List.New(),
+    let worldStreamStorage = new WorldStreamStorage { sources: List.New(), chunks: List.New() };
+    let worldStreamOwner = Rc.New(new WorldStreamBinding { cfg: cfg, sc: sc, mgr: mgr });
+    return new WorldStream { binding: worldStreamOwner, shared: Rc.New(worldStreamStorage),
+        cfg: worldStreamOwner.Get().cfg,
+        chunks: worldStreamStorage.chunks,
         queue: List.New(),
-        sources: List.New(),
-        sc: sc,
-        mgr: mgr,
+        sources: worldStreamStorage.sources,
+        sc: worldStreamOwner.Get().sc,
+        mgr: worldStreamOwner.Get().mgr,
         next_id: Math.Imax(1,prefab.PrefabNextId(sc)),
         frame: 0,
         total_loads: 0,
@@ -296,26 +624,7 @@ pub fn StreamChunkIndex(ws: WorldStream, id: ChunkId) -> int64 {
     return -1;
 }
 
-fn StreamEnsure(ws: WorldStream, id: ChunkId) -> int64 {
-    let found = StreamChunkIndex(ws, id);
-    if (found >= 0) {
-        return found;
-    }
-    ws.chunks.Push(new Chunk {
-        id: ChunkId(id.cx,id.cy),
-        path: "",
-        state: "unloaded",
-        prefab: prefab.PrefabNew(""),
-        inst: EmptyInstance(),
-        refs: 0,
-        version: 0,
-        dirty: false,
-        last_needed: 0,
-        resident_bytes: 0,
-        load_progress:0,swap_progress:0,evict_progress:0
-    });
-    return ws.chunks.Len() - 1;
-}
+fn StreamEnsure(ws: WorldStream, id: ChunkId) -> int64 { return ws.StreamEnsure(id); }
 
 fn StreamSourceIndex(ws: WorldStream, path: string) -> int64 {
     if (path=="") {return -1;}
@@ -334,7 +643,7 @@ fn StreamSourcePrefab(ws: WorldStream, path: string) -> prefab.Prefab {
     if (i < 0) {
         return prefab.PrefabNew("");
     }
-    return ws.sources.Get(i as int32).prefab;
+    return ws.shared.Get().sources.Get(i as int32).prefab;
 }
 
 pub fn StreamSourceVersion(ws: WorldStream, path: string) -> int64 {
@@ -363,48 +672,10 @@ pub fn StreamSourceSet(ws: WorldStream, path: string, p: prefab.Prefab) -> int64
     return StreamSourceSetSized(ws,path,p,bytes);
 }
 
-pub fn StreamSourceSetSized(ws:WorldStream,path:string,p:prefab.Prefab,bytes:int64)->int64 {
-    if (bytes<=0 || path.Trim()=="") {return 0;}
-    let i = StreamSourceIndex(ws, path);
-    var ver: int64 = 1;
-    if (i >= 0) {
-        let s = ws.sources.Get(i as int32);
-        s.prefab = p;
-        s.bytes = bytes;
-        s.version += 1;
-        ver = s.version;
-    } else {
-        ws.sources.Push(new ChunkSource { path: path, prefab: p, version: 1, bytes:bytes });
-    }
-    var k: int64 = 0;
-    while (k < ws.chunks.Len()) {
-        let ch = ws.chunks.Get(k as int32);
-        if (ch.path == path) {
-            ch.load_progress=0;ch.swap_progress=0;
-            if (ch.state=="loaded") {ch.dirty=true;}
-            if (ch.state=="waiting") {ch.state="unloaded";}
-        }
-        k += 1;
-    }
-    return ver;
-}
+pub fn StreamSourceSetSized(ws:WorldStream,path:string,p:prefab.Prefab,bytes:int64)->int64 { return ws.StreamSourceSetSized(path, p, bytes); }
 
 // Point a chunk at a content path. Rebinding a loaded chunk hot-swaps it.
-pub fn StreamBind(ws: WorldStream, id: ChunkId, path: string) -> bool {
-    if (!GridOk(id.cx,id.cy) || path.Trim()=="") {return false;}
-    let ci = StreamEnsure(ws, id);
-    let ch = ws.chunks.Get(ci as int32);
-    if (ch.path == path) {
-        return false;
-    }
-    ch.path = path;
-    ch.load_progress=0;ch.swap_progress=0;
-    if (ch.state=="waiting") {ch.state="unloaded";}
-    if (ch.state == "loaded") {
-        ch.dirty = true;
-    }
-    return true;
-}
+pub fn StreamBind(ws: WorldStream, id: ChunkId, path: string) -> bool { return ws.StreamBind(id, path); }
 
 // ---------------------------------------------------------------------------
 // state accessors
@@ -489,8 +760,8 @@ pub fn StreamDirtyCount(ws: WorldStream) -> int64 {
 pub fn StreamDirtyIds(ws: WorldStream) -> List<ChunkId> {
     var out: List<ChunkId> = List.New();
     var i: int64 = 0;
-    while (i < ws.chunks.Len()) {
-        let ch = ws.chunks.Get(i as int32);
+    while (i < ws.shared.Get().chunks.Len()) {
+        let ch = ws.shared.Get().chunks.Get(i as int32);
         if (ch.dirty) {
             out.Push(ch.id);
         }
@@ -553,30 +824,9 @@ pub fn StreamStats(ws: WorldStream) -> string {
 // per-tick transitions
 // ---------------------------------------------------------------------------
 
-fn StreamLoad(ws: WorldStream, ch: Chunk) {
-    let p = StreamSourcePrefab(ws, ch.path);
-    ch.prefab = p;
-    ch.inst = prefab.PrefabInstantiate(p, ws.sc, ws.mgr, ws.next_id);
-    ws.next_id = ch.inst.next_id;
-    ch.version = StreamSourceVersion(ws, ch.path);
-    ch.state = "loaded";
-    ch.dirty = false;
-    ws.total_loads += 1;
-}
+fn StreamLoad(ws: WorldStream, ch: Chunk) { ch.StreamLoad(ws); }
 
-fn StreamUnload(ws: WorldStream, ch: Chunk) {
-    // Reconcile against an empty template: prefab_apply despawns every entry
-    // and releases its asset handle through the manager.
-    let empty = prefab.PrefabNew("");
-    prefab.PrefabApply(empty, ch.inst, ws.sc, ws.mgr);
-    ch.prefab=empty;
-    ch.inst=EmptyInstance();
-    ch.resident_bytes=0;
-    ch.evict_progress=0;ch.load_progress=0;ch.swap_progress=0;
-    ch.state = "evicted";
-    ch.dirty = false;
-    ws.total_unloads += 1;
-}
+fn StreamUnload(ws: WorldStream, ch: Chunk) { ch.StreamUnload(ws); }
 
 // Prices are the resident logical payload per instance, not process RSS.
 // Anonymous empty chunks retain a small nonzero cost.
@@ -604,201 +854,15 @@ fn RejectedTick(ws:WorldStream)->StreamTick {
 
 // Rebuild the frontier from the current view, keeping the stable offset
 // ordering for all camera positions until the selection shape changes.
-fn SelectChunks(ws:WorldStream,tk:StreamTick,vx:int64,vy:int64) {
-    let cfg=ws.cfg;
-    if (ws.offset_radius!=cfg.radius || ws.offset_inner!=cfg.inner || ws.offset_mode!=cfg.mode) {
-        ws.offsets=StreamNeededIds(cfg,bmath.V3(0.0,0.0,0.0));
-        ws.offset_radius=cfg.radius;
-        ws.offset_inner=cfg.inner;
-        ws.offset_mode=cfg.mode;
-    }
-    tk.cancelled=ws.queue.Len();
-    ws.queue.Clear();
-    ws.victims.Clear();
-    ws.dirty.Clear();
-    var i:int32=0;
-    while (i<ws.chunks.Len()) {
-        ws.chunks.Get(i).refs=0;
-        i+=1;
-    }
-    var count:int64=0;
-    var bytes:int64=0;
-    i=0;
-    while (i<ws.offsets.Len()) {
-        let offset=ws.offsets.Get(i);
-        i+=1;
-        ws.probe.cx=vx+offset.cx;
-        ws.probe.cy=vy+offset.cy;
-        if (!GridOk(ws.probe.cx,ws.probe.cy)) {continue;}
-        var ci=StreamChunkIndex(ws,ws.probe);
-        var path="";
-        var live=false;
-        if (ci>=0) {
-            let prior=ws.chunks.Get(ci as int32);
-            path=prior.path;
-            live=prior.state=="loaded";
-        }
-        var size:int64=64;
-        var replaceable=true;
-        if (path!="") {
-            let source=StreamSourceIndex(ws,path);
-            if (source<0) {
-                tk.waiting+=1;
-                let prior=ws.chunks.Get(ci as int32);
-                if (!live) {
-                    prior.state="waiting";
-                    prior.refs=1;prior.last_needed=ws.frame;
-                    continue;
-                }
-                replaceable=false;
-                size=prior.resident_bytes;
-            } else {
-                size=ws.sources.Get(source as int32).bytes;
-            }
-        }
-        // Retain an admitted old version until its replacement is ready.
-        if (size>cfg.max_resident_bytes) {
-            tk.rejected+=1;
-            if (!live) {continue;}
-            size=ws.chunks.Get(ci as int32).resident_bytes;
-            replaceable=false;
-        } else if (live && size>cfg.max_resident_bytes-bytes) {
-            let old=ws.chunks.Get(ci as int32).resident_bytes;
-            if (old<=cfg.max_resident_bytes-bytes && count<cfg.max_resident_chunks) {
-                tk.blocked+=1;
-                size=old;replaceable=false;
-            }
-        }
-        if (count>=cfg.max_resident_chunks || size>cfg.max_resident_bytes-bytes) {
-            tk.blocked+=1;
-            continue;
-        }
-        count+=1;
-        bytes+=size;
-        if (!live && ws.queue.Len()>=cfg.max_queue) {
-            tk.dropped+=1;ws.dropped+=1;
-            continue;
-        }
-        if (ci<0) {ci=StreamEnsure(ws,ws.probe);}
-        let ch=ws.chunks.Get(ci as int32);
-        ch.refs=1;ch.last_needed=ws.frame;ch.evict_progress=0;
-        if (live) {
-            if (ch.dirty && replaceable) {ws.dirty.Push(ch.id);}
-        } else {
-            if (ch.state=="loading") {tk.cancelled-=1;}
-            ch.state="loading";ws.queue.Push(ch.id);
-        }
-    }
-    // Drop stale anonymous metadata. Bound paths remain catalog entries,
-    // while a freshly evicted anonymous id stays observable for one tick.
-    var j=ws.chunks.Len()-1;
-    while (j>=0) {
-        let ch=ws.chunks.Get(j);
-        if (ch.refs==0) {
-            if (ch.state=="loaded") {
-                if (ws.frame-ch.last_needed>cfg.evict_delay) {ws.victims.Push(ch.id);}
-            } else {
-                if (ch.state=="loading" || ch.state=="waiting") {ch.state="unloaded";}
-                ch.load_progress=0;
-                if (ch.path=="") {ws.chunks.Remove(j);}
-            }
-        }
-        j-=1;
-    }
-}
+fn SelectChunks(ws:WorldStream,tk:StreamTick,vx:int64,vy:int64) { ws.SelectChunks(tk, vx, vy); }
 
-fn ReleaseChunks(ws:WorldStream,tk:StreamTick,vx:int64,vy:int64) {
-    IdSort(ws.victims,vx,vy);
-    var i=ws.victims.Len()-1;
-    while (i>=0) {
-        let ch=ws.chunks.Get(StreamChunkIndex(ws,ws.victims.Get(i)) as int32);
-        i-=1;
-        if (tk.unloads>=ws.cfg.max_unloads || tk.unload_bytes>=ws.cfg.max_unload_bytes) {
-            tk.blocked+=1;
-            continue;
-        }
-        let step=Math.Imin(ch.resident_bytes-ch.evict_progress,ws.cfg.max_unload_bytes-tk.unload_bytes);
-        ch.evict_progress+=step;tk.unload_bytes+=step;
-        if (ch.evict_progress<ch.resident_bytes) {tk.blocked+=1;continue;}
-        ws.resident_bytes-=ch.resident_bytes;
-        ws.resident_chunks-=1;
-        StreamUnload(ws,ch);
-        tk.unloads+=1;
-    }
-}
+fn ReleaseChunks(ws:WorldStream,tk:StreamTick,vx:int64,vy:int64) { tk.ReleaseChunks(ws, vx, vy); }
 
-fn LoadChunks(ws:WorldStream,tk:StreamTick) {
-    var i:int32=0;
-    while (i<ws.queue.Len() && tk.loads<ws.cfg.max_loads) {
-        let ch=ws.chunks.Get(StreamChunkIndex(ws,ws.queue.Get(i)) as int32);
-        let bytes=Cost(ws,ch.path);
-        if (tk.load_bytes>=ws.cfg.max_load_bytes) {break;}
-        if (ws.resident_chunks>=ws.cfg.max_resident_chunks ||
-            bytes>ws.cfg.max_resident_bytes-ws.resident_bytes) {
-            i+=1;
-            continue;
-        }
-        let step=Math.Imin(bytes-ch.load_progress,ws.cfg.max_load_bytes-tk.load_bytes);
-        ch.load_progress+=step;tk.load_bytes+=step;
-        if (ch.load_progress<bytes) {break;}
-        ch.load_progress=0;
-        StreamLoad(ws,ch);
-        ch.resident_bytes=bytes;
-        ws.resident_chunks+=1;ws.resident_bytes+=bytes;
-        tk.loads+=1;
-        ws.queue.Remove(i);
-    }
-    tk.queued=ws.queue.Len();
-    tk.blocked+=tk.queued;
-}
+fn LoadChunks(ws:WorldStream,tk:StreamTick) { tk.LoadChunks(ws); }
 
-fn ApplyChunks(ws:WorldStream,tk:StreamTick) {
-    var i:int32=0;
-    while (i<ws.dirty.Len()) {
-        let ch=ws.chunks.Get(StreamChunkIndex(ws,ws.dirty.Get(i)) as int32);
-        i+=1;
-        let bytes=Cost(ws,ch.path);
-        let retained=ws.resident_bytes-ch.resident_bytes;
-        if (tk.applies>=ws.cfg.max_applies || ws.cfg.max_load_bytes==0 || ws.cfg.max_unload_bytes==0 ||
-            (bytes>ch.resident_bytes && bytes>ws.cfg.max_resident_bytes-retained)) {
-            tk.blocked+=1;
-            continue;
-        }
-        let incoming=Math.Imin(bytes-ch.load_progress,ws.cfg.max_load_bytes-tk.load_bytes);
-        let outgoing=Math.Imin(ch.resident_bytes-ch.swap_progress,ws.cfg.max_unload_bytes-tk.unload_bytes);
-        ch.load_progress+=incoming;tk.load_bytes+=incoming;
-        ch.swap_progress+=outgoing;tk.unload_bytes+=outgoing;
-        if (ch.load_progress<bytes || ch.swap_progress<ch.resident_bytes) {tk.blocked+=1;continue;}
-        ch.prefab=StreamSourcePrefab(ws,ch.path);
-        // A hot reload may add entries after another chunk has spawned.
-        ch.inst.next_id=ws.next_id;
-        let diff=prefab.PrefabApply(ch.prefab,ch.inst,ws.sc,ws.mgr);
-        ws.next_id=ch.inst.next_id;
-        ch.dirty=false;ch.version=StreamSourceVersion(ws,ch.path);
-        ch.load_progress=0;ch.swap_progress=0;
-        ch.resident_bytes=bytes;ws.resident_bytes=retained+bytes;
-        ws.total_applies+=1;tk.applies+=1;
-        tk.added+=diff.added;tk.modified+=diff.modified;
-        tk.removed+=diff.removed;tk.assets_swapped+=diff.assets_swapped;
-    }
-}
+fn ApplyChunks(ws:WorldStream,tk:StreamTick) { tk.ApplyChunks(ws); }
 
-pub fn StreamTickGrid(ws:WorldStream,vx:int64,vy:int64)->StreamTick {
-    let cfg=ws.cfg;
-    if (!GridOk(vx,vy) || !ShapeOk(cfg) || !(cfg.chunk_size>0.0 && cfg.chunk_size<=1000000000000000.0) ||
-        cfg.max_loads<0 || cfg.max_unloads<0 || cfg.max_applies<0 || cfg.max_queue<0 ||
-        cfg.max_resident_chunks<0 || cfg.max_resident_bytes<0 || cfg.max_load_bytes<0 ||
-        cfg.max_unload_bytes<0 || cfg.evict_delay<0) {return RejectedTick(ws);}
-    ws.frame+=1;
-    let tk=TickReport(ws);
-    SelectChunks(ws,tk,vx,vy);
-    ReleaseChunks(ws,tk,vx,vy);
-    LoadChunks(ws,tk);
-    ApplyChunks(ws,tk);
-    tk.resident_chunks=ws.resident_chunks;
-    tk.resident_bytes=ws.resident_bytes;
-    return tk;
-}
+pub fn StreamTickGrid(ws:WorldStream,vx:int64,vy:int64)->StreamTick { return ws.StreamTickGrid(vx, vy); }
 
 pub fn StreamTick(ws: WorldStream, center: bmath.Vec3, dt: float64) -> StreamTick {
     if (!ViewOk(ws.cfg,center)) {return RejectedTick(ws);}

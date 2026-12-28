@@ -1,6 +1,9 @@
 // wang-xml — safe XML subset: elements, attributes, text, comments, declarations, entity decode.
 
+class ChildNodes { items: List<Node>; }
+
 pub class Node {
+    tree: Rc<ChildNodes>;
     Name: string;
     Text: string;
     Attrs: Map<string, string>;
@@ -17,10 +20,102 @@ class Parser {
     Src: string;
     Pos: int32;
     Err: string;
+
+    fn SkipWs() -> void {
+        while (self.Pos < self.Src.Len() && IsSpace(self.Src.Substr(self.Pos, 1))) { self.Pos += 1; }
+    }
+
+    fn SkipMisc() -> void {
+        var go: bool = true;
+        while (go) {
+            SkipWs(self);
+            go = false;
+            if (self.Src.Substr(self.Pos, 4) == "<!--") {
+                let end: int64 = FindFrom(self.Src, "-->", (self.Pos + 4) as int64);
+                if (end < 0) { self.Err = "unterminated_comment"; self.Pos = self.Src.Len(); }
+                else { self.Pos = (end + 3) as int32; go = true; }
+            } else if (self.Src.Substr(self.Pos, 2) == "<?") {
+                let end: int64 = FindFrom(self.Src, "?>", (self.Pos + 2) as int64);
+                if (end < 0) { self.Err = "unterminated_pi"; self.Pos = self.Src.Len(); }
+                else { self.Pos = (end + 2) as int32; go = true; }
+            }
+        }
+    }
+
+    fn ReadName() -> string {
+        let start: int32 = self.Pos;
+        while (self.Pos < self.Src.Len()) {
+            let c: string = self.Src.Substr(self.Pos, 1);
+            if (IsSpace(c) || c == ">" || c == "/" || c == "=") { break; }
+            self.Pos += 1;
+        }
+        return self.Src.Substr(start, self.Pos - start);
+    }
+
+    fn ParseElement() -> Node {
+        let node: Node = EmptyNode();
+        if (self.Src.Substr(self.Pos, 1) != "<") { self.Err = "expected_lt"; return node; }
+        self.Pos += 1;
+        node.Name = ReadName(self);
+        if (node.Name == "") { self.Err = "empty_name"; return node; }
+        var go: bool = true;
+        while (go && self.Err == "") {
+            SkipWs(self);
+            if (self.Pos >= self.Src.Len()) { self.Err = "unexpected_eof"; return node; }
+            let c: string = self.Src.Substr(self.Pos, 1);
+            if (c == ">" ) { self.Pos += 1; go = false; }
+            else if (c == "/") {
+                if (self.Src.Substr(self.Pos, 2) != "/>") { self.Err = "bad_self_close"; return node; }
+                self.Pos += 2;
+                return node;
+            } else {
+                let aname: string = ReadName(self);
+                if (aname == "") { self.Err = "bad_attr"; return node; }
+                SkipWs(self);
+                if (self.Src.Substr(self.Pos, 1) != "=") { self.Err = "missing_equals"; return node; }
+                self.Pos += 1;
+                SkipWs(self);
+                let q: string = self.Src.Substr(self.Pos, 1);
+                if (q != "\"" && q != "'") { self.Err = "unquoted_attr"; return node; }
+                self.Pos += 1;
+                let start: int32 = self.Pos;
+                while (self.Pos < self.Src.Len() && self.Src.Substr(self.Pos, 1) != q) { self.Pos += 1; }
+                if (self.Pos >= self.Src.Len()) { self.Err = "unterminated_attr"; return node; }
+                node.Attrs.Set(aname, DecodeEntities(self.Src.Substr(start, self.Pos - start)));
+                self.Pos += 1;
+            }
+        }
+        var text: string = "";
+        var done: bool = false;
+        while (!done && self.Err == "") {
+            if (self.Pos >= self.Src.Len()) { self.Err = "unclosed_" + node.Name; return node; }
+            if (self.Src.Substr(self.Pos, 4) == "<!--") {
+                SkipMisc(self);
+            } else if (self.Src.Substr(self.Pos, 2) == "</") {
+                self.Pos += 2;
+                let closeName: string = ReadName(self);
+                SkipWs(self);
+                if (closeName != node.Name) { self.Err = "mismatched_" + node.Name; return node; }
+                if (self.Src.Substr(self.Pos, 1) != ">") { self.Err = "bad_close"; return node; }
+                self.Pos += 1;
+                done = true;
+            } else if (self.Src.Substr(self.Pos, 1) == "<") {
+                let child: Node = ParseElement(self);
+                node.Children.Push(child);
+            } else {
+                let start: int32 = self.Pos;
+                while (self.Pos < self.Src.Len() && self.Src.Substr(self.Pos, 1) != "<") { self.Pos += 1; }
+                text += DecodeEntities(self.Src.Substr(start, self.Pos - start));
+            }
+        }
+        node.Text = text.Trim();
+        return node;
+    }
 }
 
 fn EmptyNode() -> Node {
-    return new Node { Name: "", Text: "", Attrs: Map.New(), Children: List.New() };
+    let nodes = new ChildNodes { items: List.New() };
+    return new Node { tree: Rc.New(nodes), Name: "", Text: "", Attrs: Map.New(), Children: nodes.items };
 }
 
 fn FindFrom(s: string, needle: string, start: int64) -> int64 {
@@ -32,26 +127,9 @@ fn FindFrom(s: string, needle: string, start: int64) -> int64 {
 
 fn IsSpace(c: string) -> bool { return c == " " || c == "\n" || c == "\r" || c == "\t"; }
 
-fn SkipWs(p: Parser) -> void {
-    while (p.Pos < p.Src.Len() && IsSpace(p.Src.Substr(p.Pos, 1))) { p.Pos += 1; }
-}
+fn SkipWs(p: Parser) -> void { p.SkipWs(); }
 
-fn SkipMisc(p: Parser) -> void {
-    var go: bool = true;
-    while (go) {
-        SkipWs(p);
-        go = false;
-        if (p.Src.Substr(p.Pos, 4) == "<!--") {
-            let end: int64 = FindFrom(p.Src, "-->", (p.Pos + 4) as int64);
-            if (end < 0) { p.Err = "unterminated_comment"; p.Pos = p.Src.Len(); }
-            else { p.Pos = (end + 3) as int32; go = true; }
-        } else if (p.Src.Substr(p.Pos, 2) == "<?") {
-            let end: int64 = FindFrom(p.Src, "?>", (p.Pos + 2) as int64);
-            if (end < 0) { p.Err = "unterminated_pi"; p.Pos = p.Src.Len(); }
-            else { p.Pos = (end + 2) as int32; go = true; }
-        }
-    }
-}
+fn SkipMisc(p: Parser) -> void { p.SkipMisc(); }
 
 fn DecodeEntities(s: string) -> string {
     var out: string = s;
@@ -77,75 +155,9 @@ fn EscapeAttr(s: string) -> string {
     return out;
 }
 
-fn ReadName(p: Parser) -> string {
-    let start: int32 = p.Pos;
-    while (p.Pos < p.Src.Len()) {
-        let c: string = p.Src.Substr(p.Pos, 1);
-        if (IsSpace(c) || c == ">" || c == "/" || c == "=") { break; }
-        p.Pos += 1;
-    }
-    return p.Src.Substr(start, p.Pos - start);
-}
+fn ReadName(p: Parser) -> string { return p.ReadName(); }
 
-fn ParseElement(p: Parser) -> Node {
-    let node: Node = EmptyNode();
-    if (p.Src.Substr(p.Pos, 1) != "<") { p.Err = "expected_lt"; return node; }
-    p.Pos += 1;
-    node.Name = ReadName(p);
-    if (node.Name == "") { p.Err = "empty_name"; return node; }
-    var go: bool = true;
-    while (go && p.Err == "") {
-        SkipWs(p);
-        if (p.Pos >= p.Src.Len()) { p.Err = "unexpected_eof"; return node; }
-        let c: string = p.Src.Substr(p.Pos, 1);
-        if (c == ">" ) { p.Pos += 1; go = false; }
-        else if (c == "/") {
-            if (p.Src.Substr(p.Pos, 2) != "/>") { p.Err = "bad_self_close"; return node; }
-            p.Pos += 2;
-            return node;
-        } else {
-            let aname: string = ReadName(p);
-            if (aname == "") { p.Err = "bad_attr"; return node; }
-            SkipWs(p);
-            if (p.Src.Substr(p.Pos, 1) != "=") { p.Err = "missing_equals"; return node; }
-            p.Pos += 1;
-            SkipWs(p);
-            let q: string = p.Src.Substr(p.Pos, 1);
-            if (q != "\"" && q != "'") { p.Err = "unquoted_attr"; return node; }
-            p.Pos += 1;
-            let start: int32 = p.Pos;
-            while (p.Pos < p.Src.Len() && p.Src.Substr(p.Pos, 1) != q) { p.Pos += 1; }
-            if (p.Pos >= p.Src.Len()) { p.Err = "unterminated_attr"; return node; }
-            node.Attrs.Set(aname, DecodeEntities(p.Src.Substr(start, p.Pos - start)));
-            p.Pos += 1;
-        }
-    }
-    var text: string = "";
-    var done: bool = false;
-    while (!done && p.Err == "") {
-        if (p.Pos >= p.Src.Len()) { p.Err = "unclosed_" + node.Name; return node; }
-        if (p.Src.Substr(p.Pos, 4) == "<!--") {
-            SkipMisc(p);
-        } else if (p.Src.Substr(p.Pos, 2) == "</") {
-            p.Pos += 2;
-            let closeName: string = ReadName(p);
-            SkipWs(p);
-            if (closeName != node.Name) { p.Err = "mismatched_" + node.Name; return node; }
-            if (p.Src.Substr(p.Pos, 1) != ">") { p.Err = "bad_close"; return node; }
-            p.Pos += 1;
-            done = true;
-        } else if (p.Src.Substr(p.Pos, 1) == "<") {
-            let child: Node = ParseElement(p);
-            node.Children.Push(child);
-        } else {
-            let start: int32 = p.Pos;
-            while (p.Pos < p.Src.Len() && p.Src.Substr(p.Pos, 1) != "<") { p.Pos += 1; }
-            text += DecodeEntities(p.Src.Substr(start, p.Pos - start));
-        }
-    }
-    node.Text = text.Trim();
-    return node;
-}
+fn ParseElement(p: Parser) -> Node { return p.ParseElement(); }
 
 pub fn Parse(text: string) -> Doc {
     let p = new Parser { Src: text, Pos: 0, Err: "" };
@@ -166,7 +178,7 @@ pub fn Attr(n: Node, name: string, fallback: string) -> string {
 pub fn FindChild(n: Node, name: string) -> Node {
     var i: int32 = 0;
     while (i < n.Children.Len()) {
-        let c: Node = n.Children.Get(i);
+        let c: Node = n.tree.Get().items.Get(i);
         if (c.Name == name) { return c; }
         i += 1;
     }
@@ -186,7 +198,7 @@ fn WriteNode(n: Node, out: string) -> string {
     s += ">" + EscapeText(n.Text);
     var j: int32 = 0;
     while (j < n.Children.Len()) {
-        s = WriteNode(n.Children.Get(j), s);
+        s = WriteNode(n.tree.Get().items.Get(j), s);
         j += 1;
     }
     return s + "</" + n.Name + ">";

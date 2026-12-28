@@ -13,6 +13,7 @@ import "../core/Scene.wang" as scene;
 @Version("1")
 
 pub class SceneSlot {
+    owner: Rc<scene.Scene>;
     id: string;
     path: string;
     group: string;
@@ -30,6 +31,22 @@ pub class SceneSlot {
     request_id: int64;
     priority: int64;
     content: scene.Scene;
+
+    fn DisableSlot(stack: SceneStack) {
+        if (!self.enabled) { return; }
+        self.enabled = false;
+        if (self.pending) {
+            self.pending = false;
+            self.request_id = -1;
+        }
+        if (self.loaded) {
+            self.loaded = false;
+            stack.RecordUnload(self.bytes);
+            self.state = "unloaded";
+            Emit(stack, "unloaded", self);
+        }
+        Emit(stack, "disabled", self);
+    }
 }
 
 pub class StackEvent {
@@ -39,7 +56,13 @@ pub class StackEvent {
     generation: int64;
 }
 
+class SceneStackStorage {
+    slots: List<SceneSlot>;
+    events: List<StackEvent>;
+}
+
 pub class SceneStack {
+    shared: Rc<SceneStackStorage>;
     slots: List<SceneSlot>;
     index: Map<string, int64>;
     events: List<StackEvent>;
@@ -52,13 +75,251 @@ pub class SceneStack {
     reloads: int64;
     version: int64;
     next_request: int64;
+
+    fn Emit(kind: string, s: SceneSlot) {
+        self.events.Push(new StackEvent {
+            kind: kind, id: s.id, revision: s.revision, generation: s.generation,
+        });
+    }
+
+    fn StackAdd(id: string, path: string, group: string, order: int64, enabled: bool) -> bool {
+        if (id == "" || id.Len() > 64 || path == "" || path.Len() > 512 || group.Len() > 64) { return false; }
+        if (SlotIndex(self, id) >= 0) { return false; }
+        let empty = scene.SceneNew();
+        let s = new SceneSlot { owner: Rc.New(empty),
+            id: id, path: path, group: group, order: order, enabled: enabled,
+            loaded: false, pending: false, state: "unloaded", error: "", revision: "",
+            bytes: 0, generation: 0, stamp: 0, hash: 0, request_id: -1, priority: 0,
+            content: empty,
+        };
+        self.slots.Push(s);
+        self.index.Set(id, self.slots.Len() - 1);
+        Emit(self, "added", s);
+        return true;
+    }
+
+    fn StackSetEnabled(id: string, enabled: bool) -> bool {
+        let i = SlotIndex(self, id);
+        if (i < 0) { return false; }
+        let s = self.slots.Get(i as int32);
+        if (s.enabled == enabled) { return true; }
+        if (enabled) {
+            s.enabled = true;
+            s.state = "unloaded";
+            Emit(self, "enabled", s);
+        } else {
+            DisableSlot(self, s);
+        }
+        return true;
+    }
+
+    fn StackSetGroupEnabled(group: string, enabled: bool) -> int64 {
+        var changed: int64 = 0;
+        var i: int64 = 0;
+        while (i < self.slots.Len()) {
+            let s = self.slots.Get(i as int32);
+            if (s.group == group && s.enabled != enabled) {
+                if (enabled) {
+                    s.enabled = true;
+                    s.state = "unloaded";
+                    Emit(self, "enabled", s);
+                } else {
+                    DisableSlot(self, s);
+                }
+                changed += 1;
+            }
+            i += 1;
+        }
+        return changed;
+    }
+
+    fn StackSetOrder(id: string, order: int64) -> bool {
+        let i = SlotIndex(self, id);
+        if (i < 0) { return false; }
+        let s = self.slots.Get(i as int32);
+        if (s.order != order) {
+            s.order = order;
+            Emit(self, "ordered", s);
+        }
+        return true;
+    }
+
+    fn StackLoadSync(id: string, content: scene.Scene, revision: string, bytes: int64, stamp: int64, hash: int64) -> bool {
+        let i = SlotIndex(self, id);
+        if (i < 0) { return false; }
+        let s = self.slots.Get(i as int32);
+        if (!s.enabled) { s.error = "disabled"; return false; }
+        if (s.loaded) { s.error = "already loaded"; return false; }
+        if (s.pending) { s.error = "pending"; return false; }
+        if (bytes < 0) { s.error = "invalid bytes"; return false; }
+        let reason = Fits(self, bytes);
+        if (reason != "") { s.error = reason; return false; }
+        s.owner = Rc.New(content);
+        s.content = s.owner.Get();
+        s.loaded = true;
+        s.pending = false;
+        s.state = "loaded";
+        s.error = "";
+        s.revision = revision;
+        s.bytes = bytes;
+        s.stamp = stamp;
+        s.hash = hash;
+        s.generation += 1;
+        self.active_count += 1;
+        self.active_bytes += bytes;
+        self.loads += 1;
+        self.version += 1;
+        Emit(self, "loaded", s);
+        return true;
+    }
+
+    fn StackRequestAsync(id: string, priority: int64) -> int64 {
+        let i = SlotIndex(self, id);
+        if (i < 0) { return -1; }
+        let s = self.slots.Get(i as int32);
+        if (!s.enabled) { s.error = "disabled"; return -1; }
+        if (s.loaded) { s.error = "already loaded"; return -1; }
+        if (s.pending) { return s.request_id; }
+        let req = self.next_request;
+        self.next_request += 1;
+        s.pending = true;
+        s.request_id = req;
+        s.priority = priority;
+        s.state = "loading";
+        s.error = "";
+        Emit(self, "requested", s);
+        return req;
+    }
+
+    fn StackCompleteAsync(request: int64, ok: bool, content: scene.Scene, revision: string, bytes: int64, stamp: int64, hash: int64, error: string) -> bool {
+        let pi = PendingSlot(self, request);
+        if (pi < 0) { return false; }
+        let s = self.slots.Get(pi as int32);
+        s.pending = false;
+        s.request_id = -1;
+        if (!ok) {
+            s.state = "failed";
+            s.error = error;
+            Emit(self, "failed", s);
+            return false;
+        }
+        if (bytes < 0) {
+            s.state = "failed";
+            s.error = "invalid bytes";
+            Emit(self, "failed", s);
+            return false;
+        }
+        let reason = Fits(self, bytes);
+        if (reason != "") {
+            s.state = "failed";
+            s.error = reason;
+            Emit(self, "failed", s);
+            return false;
+        }
+        s.owner = Rc.New(content);
+        s.content = s.owner.Get();
+        s.loaded = true;
+        s.state = "loaded";
+        s.error = "";
+        s.revision = revision;
+        s.bytes = bytes;
+        s.stamp = stamp;
+        s.hash = hash;
+        s.generation += 1;
+        self.active_count += 1;
+        self.active_bytes += bytes;
+        self.loads += 1;
+        self.version += 1;
+        Emit(self, "loaded", s);
+        return true;
+    }
+
+    fn StackFailAsync(request: int64, error: string) -> bool {
+        let pi = PendingSlot(self, request);
+        if (pi < 0) { return false; }
+        let s = self.slots.Get(pi as int32);
+        s.pending = false;
+        s.request_id = -1;
+        s.state = "failed";
+        s.error = error;
+        Emit(self, "failed", s);
+        return true;
+    }
+
+    fn StackCancelAsync(request: int64) -> bool {
+        let pi = PendingSlot(self, request);
+        if (pi < 0) { return false; }
+        let s = self.slots.Get(pi as int32);
+        s.pending = false;
+        s.request_id = -1;
+        s.state = "unloaded";
+        Emit(self, "cancelled", s);
+        return true;
+    }
+
+    fn StackRefreshSync(id: string, content: scene.Scene, revision: string, bytes: int64, stamp: int64, hash: int64) -> bool {
+        let i = SlotIndex(self, id);
+        if (i < 0) { return false; }
+        let s = self.slots.Get(i as int32);
+        if (!s.loaded) { return false; }
+        if ((s.revision == revision && (hash == 0 || hash == s.hash)) || (s.hash != 0 && hash == s.hash)) {
+            s.stamp = stamp;
+            return false;
+        }
+        if (bytes < 0) { s.error = "invalid bytes"; return false; }
+        let next_total = self.active_bytes - s.bytes + bytes;
+        if (self.max_bytes > 0 && next_total > self.max_bytes) {
+            s.error = "budget";
+            return false;
+        }
+        self.active_bytes = next_total;
+        s.owner = Rc.New(content);
+        s.content = s.owner.Get();
+        s.bytes = bytes;
+        s.revision = revision;
+        s.stamp = stamp;
+        s.hash = hash;
+        s.generation += 1;
+        s.error = "";
+        self.reloads += 1;
+        self.version += 1;
+        Emit(self, "changed", s);
+        return true;
+    }
+
+    fn StackUnload(id: string) -> bool {
+        let i = SlotIndex(self, id);
+        if (i < 0) { return false; }
+        let s = self.slots.Get(i as int32);
+        if (!s.loaded && !s.pending) { return false; }
+        if (s.pending) {
+            s.pending = false;
+            s.request_id = -1;
+        }
+        if (s.loaded) {
+            s.loaded = false;
+            self.active_count -= 1;
+            self.active_bytes -= s.bytes;
+            s.state = "unloaded";
+            self.unloads += 1;
+            Emit(self, "unloaded", s);
+        }
+        return true;
+    }
+
+    fn RecordUnload(bytes: int64) {
+        self.active_count -= 1;
+        self.active_bytes -= bytes;
+        self.unloads += 1;
+    }
 }
 
 pub fn StackNew(max_active: int64, max_bytes: int64) -> SceneStack {
-    return new SceneStack {
-        slots: List.New(),
+    let sceneStackStorage = new SceneStackStorage { slots: List.New(), events: List.New() };
+    return new SceneStack { shared: Rc.New(sceneStackStorage),
+        slots: sceneStackStorage.slots,
         index: Map.New(),
-        events: List.New(),
+        events: sceneStackStorage.events,
         max_active: max_active,
         max_bytes: max_bytes,
         active_count: 0,
@@ -76,90 +337,17 @@ fn SlotIndex(stack: SceneStack, id: string) -> int64 {
     return -1;
 }
 
-fn Emit(stack: SceneStack, kind: string, s: SceneSlot) {
-    stack.events.Push(new StackEvent {
-        kind: kind, id: s.id, revision: s.revision, generation: s.generation,
-    });
-}
+fn Emit(stack: SceneStack, kind: string, s: SceneSlot) { stack.Emit(kind, s); }
 
-pub fn StackAdd(stack: SceneStack, id: string, path: string, group: string, order: int64, enabled: bool) -> bool {
-    if (id == "" || id.Len() > 64 || path == "" || path.Len() > 512 || group.Len() > 64) { return false; }
-    if (SlotIndex(stack, id) >= 0) { return false; }
-    let s = new SceneSlot {
-        id: id, path: path, group: group, order: order, enabled: enabled,
-        loaded: false, pending: false, state: "unloaded", error: "", revision: "",
-        bytes: 0, generation: 0, stamp: 0, hash: 0, request_id: -1, priority: 0,
-        content: scene.SceneNew(),
-    };
-    stack.slots.Push(s);
-    stack.index.Set(id, stack.slots.Len() - 1);
-    Emit(stack, "added", s);
-    return true;
-}
+pub fn StackAdd(stack: SceneStack, id: string, path: string, group: string, order: int64, enabled: bool) -> bool { return stack.StackAdd(id, path, group, order, enabled); }
 
-fn DisableSlot(stack: SceneStack, s: SceneSlot) {
-    if (!s.enabled) { return; }
-    s.enabled = false;
-    if (s.pending) {
-        s.pending = false;
-        s.request_id = -1;
-    }
-    if (s.loaded) {
-        s.loaded = false;
-        stack.active_count -= 1;
-        stack.active_bytes -= s.bytes;
-        s.state = "unloaded";
-        stack.unloads += 1;
-        Emit(stack, "unloaded", s);
-    }
-    Emit(stack, "disabled", s);
-}
+fn DisableSlot(stack: SceneStack, s: SceneSlot) { s.DisableSlot(stack); }
 
-pub fn StackSetEnabled(stack: SceneStack, id: string, enabled: bool) -> bool {
-    let i = SlotIndex(stack, id);
-    if (i < 0) { return false; }
-    let s = stack.slots.Get(i as int32);
-    if (s.enabled == enabled) { return true; }
-    if (enabled) {
-        s.enabled = true;
-        s.state = "unloaded";
-        Emit(stack, "enabled", s);
-    } else {
-        DisableSlot(stack, s);
-    }
-    return true;
-}
+pub fn StackSetEnabled(stack: SceneStack, id: string, enabled: bool) -> bool { return stack.StackSetEnabled(id, enabled); }
 
-pub fn StackSetGroupEnabled(stack: SceneStack, group: string, enabled: bool) -> int64 {
-    var changed: int64 = 0;
-    var i: int64 = 0;
-    while (i < stack.slots.Len()) {
-        let s = stack.slots.Get(i as int32);
-        if (s.group == group && s.enabled != enabled) {
-            if (enabled) {
-                s.enabled = true;
-                s.state = "unloaded";
-                Emit(stack, "enabled", s);
-            } else {
-                DisableSlot(stack, s);
-            }
-            changed += 1;
-        }
-        i += 1;
-    }
-    return changed;
-}
+pub fn StackSetGroupEnabled(stack: SceneStack, group: string, enabled: bool) -> int64 { return stack.StackSetGroupEnabled(group, enabled); }
 
-pub fn StackSetOrder(stack: SceneStack, id: string, order: int64) -> bool {
-    let i = SlotIndex(stack, id);
-    if (i < 0) { return false; }
-    let s = stack.slots.Get(i as int32);
-    if (s.order != order) {
-        s.order = order;
-        Emit(stack, "ordered", s);
-    }
-    return true;
-}
+pub fn StackSetOrder(stack: SceneStack, id: string, order: int64) -> bool { return stack.StackSetOrder(id, order); }
 
 fn Fits(stack: SceneStack, bytes: int64) -> string {
     if (stack.max_active > 0 && stack.active_count >= stack.max_active) { return "resident limit"; }
@@ -167,51 +355,9 @@ fn Fits(stack: SceneStack, bytes: int64) -> string {
     return "";
 }
 
-pub fn StackLoadSync(stack: SceneStack, id: string, content: scene.Scene, revision: string, bytes: int64, stamp: int64, hash: int64) -> bool {
-    let i = SlotIndex(stack, id);
-    if (i < 0) { return false; }
-    let s = stack.slots.Get(i as int32);
-    if (!s.enabled) { s.error = "disabled"; return false; }
-    if (s.loaded) { s.error = "already loaded"; return false; }
-    if (s.pending) { s.error = "pending"; return false; }
-    if (bytes < 0) { s.error = "invalid bytes"; return false; }
-    let reason = Fits(stack, bytes);
-    if (reason != "") { s.error = reason; return false; }
-    s.content = content;
-    s.loaded = true;
-    s.pending = false;
-    s.state = "loaded";
-    s.error = "";
-    s.revision = revision;
-    s.bytes = bytes;
-    s.stamp = stamp;
-    s.hash = hash;
-    s.generation += 1;
-    stack.active_count += 1;
-    stack.active_bytes += bytes;
-    stack.loads += 1;
-    stack.version += 1;
-    Emit(stack, "loaded", s);
-    return true;
-}
+pub fn StackLoadSync(stack: SceneStack, id: string, content: scene.Scene, revision: string, bytes: int64, stamp: int64, hash: int64) -> bool { return stack.StackLoadSync(id, content, revision, bytes, stamp, hash); }
 
-pub fn StackRequestAsync(stack: SceneStack, id: string, priority: int64) -> int64 {
-    let i = SlotIndex(stack, id);
-    if (i < 0) { return -1; }
-    let s = stack.slots.Get(i as int32);
-    if (!s.enabled) { s.error = "disabled"; return -1; }
-    if (s.loaded) { s.error = "already loaded"; return -1; }
-    if (s.pending) { return s.request_id; }
-    let req = stack.next_request;
-    stack.next_request += 1;
-    s.pending = true;
-    s.request_id = req;
-    s.priority = priority;
-    s.state = "loading";
-    s.error = "";
-    Emit(stack, "requested", s);
-    return req;
-}
+pub fn StackRequestAsync(stack: SceneStack, id: string, priority: int64) -> int64 { return stack.StackRequestAsync(id, priority); }
 
 pub fn StackNextRequest(stack: SceneStack) -> int64 {
     var found = false;
@@ -242,121 +388,17 @@ fn PendingSlot(stack: SceneStack, request: int64) -> int64 {
     return -1;
 }
 
-pub fn StackCompleteAsync(stack: SceneStack, request: int64, ok: bool, content: scene.Scene, revision: string, bytes: int64, stamp: int64, hash: int64, error: string) -> bool {
-    let pi = PendingSlot(stack, request);
-    if (pi < 0) { return false; }
-    let s = stack.slots.Get(pi as int32);
-    s.pending = false;
-    s.request_id = -1;
-    if (!ok) {
-        s.state = "failed";
-        s.error = error;
-        Emit(stack, "failed", s);
-        return false;
-    }
-    if (bytes < 0) {
-        s.state = "failed";
-        s.error = "invalid bytes";
-        Emit(stack, "failed", s);
-        return false;
-    }
-    let reason = Fits(stack, bytes);
-    if (reason != "") {
-        s.state = "failed";
-        s.error = reason;
-        Emit(stack, "failed", s);
-        return false;
-    }
-    s.content = content;
-    s.loaded = true;
-    s.state = "loaded";
-    s.error = "";
-    s.revision = revision;
-    s.bytes = bytes;
-    s.stamp = stamp;
-    s.hash = hash;
-    s.generation += 1;
-    stack.active_count += 1;
-    stack.active_bytes += bytes;
-    stack.loads += 1;
-    stack.version += 1;
-    Emit(stack, "loaded", s);
-    return true;
-}
+pub fn StackCompleteAsync(stack: SceneStack, request: int64, ok: bool, content: scene.Scene, revision: string, bytes: int64, stamp: int64, hash: int64, error: string) -> bool { return stack.StackCompleteAsync(request, ok, content, revision, bytes, stamp, hash, error); }
 
-pub fn StackFailAsync(stack: SceneStack, request: int64, error: string) -> bool {
-    let pi = PendingSlot(stack, request);
-    if (pi < 0) { return false; }
-    let s = stack.slots.Get(pi as int32);
-    s.pending = false;
-    s.request_id = -1;
-    s.state = "failed";
-    s.error = error;
-    Emit(stack, "failed", s);
-    return true;
-}
+pub fn StackFailAsync(stack: SceneStack, request: int64, error: string) -> bool { return stack.StackFailAsync(request, error); }
 
-pub fn StackCancelAsync(stack: SceneStack, request: int64) -> bool {
-    let pi = PendingSlot(stack, request);
-    if (pi < 0) { return false; }
-    let s = stack.slots.Get(pi as int32);
-    s.pending = false;
-    s.request_id = -1;
-    s.state = "unloaded";
-    Emit(stack, "cancelled", s);
-    return true;
-}
+pub fn StackCancelAsync(stack: SceneStack, request: int64) -> bool { return stack.StackCancelAsync(request); }
 
 // Hot reload for a loaded slot: same revision/hash is a no-op (touch updates
 // stamp); changed content updates in place with stable id/order/group.
-pub fn StackRefreshSync(stack: SceneStack, id: string, content: scene.Scene, revision: string, bytes: int64, stamp: int64, hash: int64) -> bool {
-    let i = SlotIndex(stack, id);
-    if (i < 0) { return false; }
-    let s = stack.slots.Get(i as int32);
-    if (!s.loaded) { return false; }
-    if ((s.revision == revision && (hash == 0 || hash == s.hash)) || (s.hash != 0 && hash == s.hash)) {
-        s.stamp = stamp;
-        return false;
-    }
-    if (bytes < 0) { s.error = "invalid bytes"; return false; }
-    let next_total = stack.active_bytes - s.bytes + bytes;
-    if (stack.max_bytes > 0 && next_total > stack.max_bytes) {
-        s.error = "budget";
-        return false;
-    }
-    stack.active_bytes = next_total;
-    s.content = content;
-    s.bytes = bytes;
-    s.revision = revision;
-    s.stamp = stamp;
-    s.hash = hash;
-    s.generation += 1;
-    s.error = "";
-    stack.reloads += 1;
-    stack.version += 1;
-    Emit(stack, "changed", s);
-    return true;
-}
+pub fn StackRefreshSync(stack: SceneStack, id: string, content: scene.Scene, revision: string, bytes: int64, stamp: int64, hash: int64) -> bool { return stack.StackRefreshSync(id, content, revision, bytes, stamp, hash); }
 
-pub fn StackUnload(stack: SceneStack, id: string) -> bool {
-    let i = SlotIndex(stack, id);
-    if (i < 0) { return false; }
-    let s = stack.slots.Get(i as int32);
-    if (!s.loaded && !s.pending) { return false; }
-    if (s.pending) {
-        s.pending = false;
-        s.request_id = -1;
-    }
-    if (s.loaded) {
-        s.loaded = false;
-        stack.active_count -= 1;
-        stack.active_bytes -= s.bytes;
-        s.state = "unloaded";
-        stack.unloads += 1;
-        Emit(stack, "unloaded", s);
-    }
-    return true;
-}
+pub fn StackUnload(stack: SceneStack, id: string) -> bool { return stack.StackUnload(id); }
 
 // Stable additive composition: enabled + loaded slots sorted by order, then
 // insertion order. Light/ambient come from the first composed slot.
@@ -365,7 +407,7 @@ pub fn StackCompose(stack: SceneStack) -> scene.Scene {
     let picked: List<SceneSlot> = List.New();
     var i: int64 = 0;
     while (i < stack.slots.Len()) {
-        let s = stack.slots.Get(i as int32);
+        let s = stack.shared.Get().slots.Get(i as int32);
         if (s.enabled && s.loaded) { picked.Push(s); }
         i += 1;
     }
@@ -442,8 +484,8 @@ pub fn StackSlotBytes(stack: SceneStack, id: string) -> int64 {
 pub fn StackEventCount(stack: SceneStack) -> int64 { return stack.events.Len() as int64; }
 
 pub fn StackEvent(stack: SceneStack, i: int64) -> StackEvent {
-    if (i < 0 || i >= stack.events.Len()) {
+    if (i < 0 || i >= stack.shared.Get().events.Len()) {
         return new StackEvent { kind: "", id: "", revision: "", generation: 0 };
     }
-    return stack.events.Get(i as int32);
+    return stack.shared.Get().events.Get(i as int32);
 }

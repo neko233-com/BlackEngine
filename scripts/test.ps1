@@ -147,6 +147,10 @@ try {
             if ($selected.Contains($skipped)) { throw "Host-only test excluded on ${hostPlatform}: $skipped" }
         }
     }
+    if (!$selected.Count -or $selected.Contains('SceneFormat.test.wang')) {
+        . "$PSScriptRoot/scene-fixtures.ps1"
+        Initialize-BeSceneFixtures $suiteDir.FullName
+    }
     Push-Location $suiteDir.FullName
     $entered = $true
     $failed = 0

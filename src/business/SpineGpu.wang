@@ -9,41 +9,45 @@ import "../graphics/WglContext.wang" as wgl;
 pub class Plan {
     ok:bool; error:string; bones:int64; vertices:int64; capacity:int64;
     starts:List<int64>; data:List<float64>; surfaces:spine.Batch;
-}
-fn Record(p:Plan,a:float64,b:float64,c:float64,d:float64){
-    p.data.Push(a);p.data.Push(b);p.data.Push(c);p.data.Push(d);
-}
-fn Pack(p:Plan,att:spine.Attachment,bone:int64,count:int64,first:int64){
-    let angle=m.Rad(att.rotation);
-    let cs=Math.Cos(angle);let sn=Math.Sin(angle);
-    var cursor:int32=0;
-    var i:int64=0;
-    while(i<count){
-        let offset=p.data.Len()/4;
-        let header=((first+i+1)*4) as int32;
-        p.data.Set(header,offset as float64);
-        var n:int64=1;
-        if(att.kind=="region"){
-            // BL, BR, TR, TL. Region scale/rotation precede bone skinning.
-            var x=att.width*att.scale_x*0.5;var y=att.height*att.scale_y*0.5;
-            if(i==0 || i==3){x= -x;}
-            if(i<2){y= -y;}
-            Record(p,bone as float64,att.x+x*cs-y*sn,att.y+x*sn+y*cs,1.0);
-        }else if(att.weights.Len()==0){
-            Record(p,bone as float64,att.vertices.Get(cursor),att.vertices.Get(cursor+1),1.0);
-            cursor+=2;
-        }else{
-            n=att.weights.Get(cursor) as int64;cursor+=1;
-            var j:int64=0;
-            while(j<n){
-                Record(p,att.weights.Get(cursor),att.weights.Get(cursor+1),att.weights.Get(cursor+2),att.weights.Get(cursor+3));
-                cursor+=4;j+=1;
+
+    fn Record(a:float64,b:float64,c:float64,d:float64){
+        self.data.Push(a);self.data.Push(b);self.data.Push(c);self.data.Push(d);
+    }
+
+    fn Pack(att:spine.Attachment,bone:int64,count:int64,first:int64){
+        let angle=m.Rad(att.rotation);
+        let cs=Math.Cos(angle);let sn=Math.Sin(angle);
+        var cursor:int32=0;
+        var i:int64=0;
+        while(i<count){
+            let offset=self.data.Len()/4;
+            let header=((first+i+1)*4) as int32;
+            self.data.Set(header,offset as float64);
+            var n:int64=1;
+            if(att.kind=="region"){
+                // BL, BR, TR, TL. Region scale/rotation precede bone skinning.
+                var x=att.width*att.scale_x*0.5;var y=att.height*att.scale_y*0.5;
+                if(i==0 || i==3){x= -x;}
+                if(i<2){y= -y;}
+                Record(self,bone as float64,att.x+x*cs-y*sn,att.y+x*sn+y*cs,1.0);
+            }else if(att.weights.Len()==0){
+                Record(self,bone as float64,att.vertices.Get(cursor),att.vertices.Get(cursor+1),1.0);
+                cursor+=2;
+            }else{
+                n=att.weights.Get(cursor) as int64;cursor+=1;
+                var j:int64=0;
+                while(j<n){
+                    Record(self,att.weights.Get(cursor),att.weights.Get(cursor+1),att.weights.Get(cursor+2),att.weights.Get(cursor+3));
+                    cursor+=4;j+=1;
+                }
             }
+            self.data.Set(header+1,n as float64);
+            i+=1;
         }
-        p.data.Set(header+1,n as float64);
-        i+=1;
     }
 }
+fn Record(p:Plan,a:float64,b:float64,c:float64,d:float64){ p.Record(a, b, c, d); }
+fn Pack(p:Plan,att:spine.Attachment,bone:int64,count:int64,first:int64){ p.Pack(att, bone, count, first); }
 // Import-time validation uses Spine43's own attachment/atlas rules. Only
 // local coordinates and weights are packed, never CPU-skinned coordinates.
 pub fn Prepare(skel:spine.Skeleton,sheet:spine.Sheet,capacity:int64)->Plan {
@@ -106,29 +110,114 @@ void main(){
 "##;
 }
 pub class Device {
+    binding: Rc<Plan>;
     ready:bool; error:string; renderer:string; plan:Plan;
     window:ptr; dc:ptr; rc:ptr; upload:ptr; output:ptr;
     update:ptr; dispatch:ptr; barrier:ptr; fetch:ptr; bind:ptr; check:ptr;
     poses:int64; completed:int64; palette:int64; result:int64;
+
+    fn Fail(msg:string)->bool{
+        self.completed=0;self.error="spine GPU: "+msg;return false;
+    }
+
+    fn Close(){
+        self.ready=false;self.completed=0;self.poses=0;
+        wgl.Release(self.window,self.dc,self.rc);
+        self.window=Ptr.Null();self.dc=Ptr.Null();self.rc=Ptr.Null();
+        if(!Ptr.IsNull(self.upload)){Ptr.Free(self.upload);self.upload=Ptr.Null();}
+        if(!Ptr.IsNull(self.output)){Ptr.Free(self.output);self.output=Ptr.Null();}
+    }
+
+    fn Context()->bool{
+        let host=wgl.Create();
+        if(host.error!=""){return Fail(self,host.error);}
+        self.window=host.window;self.dc=host.dc;self.rc=host.rc;return true;
+    }
+
+    fn Init(cell:ptr)->bool{
+        let name=Ptr.CallPtr(Gl("glGetString"),7937);
+        if(Ptr.IsNull(name)){return Fail(self,"renderer unavailable");}
+        self.renderer=Ptr.ReadCstr(name);
+        let lower=self.renderer.ToLower();
+        if(lower.Contains("llvmpipe") || lower.Contains("swiftshader") || lower.Contains("software") ||
+            lower.Contains("basic render") || lower.Contains("gdi generic")){return Fail(self,"software renderer rejected");}
+        if(!Program(self,cell)){return false;}
+        self.bind=Ext("glBindBuffer");self.update=Ext("glBufferSubData");self.fetch=Ext("glGetBufferSubData");
+        self.dispatch=Ext("glDispatchCompute");self.barrier=Ext("glMemoryBarrier");self.check=Gl("glGetError");
+        let p=self.plan;
+        let bytes=p.data.Len()*8;
+        let source=Ptr.Alloc(bytes);
+        let paletteBytes=(p.bones*6+2)*8*p.capacity;
+        let outputBytes=p.vertices*16*p.capacity;
+        self.upload=Ptr.Alloc(paletteBytes);self.output=Ptr.Alloc(outputBytes);
+        if(Ptr.IsNull(source) || Ptr.IsNull(self.upload) || Ptr.IsNull(self.output)){
+            if(!Ptr.IsNull(source)){Ptr.Free(source);}
+            return Fail(self,"host buffer allocation failed");
+        }
+        var i:int32=0;
+        while(i<p.data.Len()){Ptr.StoreF64(Ptr.Add(source,i*8),p.data.Get(i));i+=1;}
+        Buffer(self,0,bytes,source,35044,cell);Ptr.Free(source);
+        self.palette=Buffer(self,1,paletteBytes,Ptr.Null(),35048,cell);
+        self.result=Buffer(self,2,outputBytes,Ptr.Null(),35049,cell);
+        if(Ptr.CallI32(self.check)!=0){return Fail(self,"storage buffer setup failed");}
+        return true;
+    }
+
+    fn Reset(){
+        self.poses=0;self.completed=0;
+        if(self.ready){self.error="";}
+    }
+
+    fn PushPose(pose:spine.Pose,x:float64,y:float64)->bool{
+        if(!self.ready || self.error!=""){return false;}
+        if(self.poses>=self.plan.capacity || pose.error!="" || pose.world.Len()!=self.plan.bones ||
+            !(Math.Abs(x)<=10000000.0 && Math.Abs(y)<=10000000.0)){return Fail(self,"invalid pose or full batch");}
+        self.completed=0;
+        let base=Ptr.Add(self.upload,self.poses*(self.plan.bones*6+2)*8);
+        Ptr.StoreF64(base,x);Ptr.StoreF64(Ptr.Add(base,8),y);
+        var i:int32=0;
+        while(i<pose.world.Len()){
+            let a=pose.world.Get(i).m;
+            if(a.Len()!=16){return Fail(self,"invalid bone matrix");}
+            let row=Ptr.Add(base,16+i*48);
+            var j:int32=0;
+            while(j<6){
+                var k=j;
+                if(j>=4){k=j+8;}else if(j>=2){k=j+2;}
+                let value=a.Get(k);
+                if(!(Math.Abs(value)<=10000000.0)){return Fail(self,"bone matrix out of bounds");}
+                Ptr.StoreF64(Ptr.Add(row,j*8),value);j+=1;
+            }
+            i+=1;
+        }
+        self.poses+=1;
+        return true;
+    }
+
+    fn Dispatch()->bool{
+        if(!self.ready || self.error!=""){return false;}
+        self.completed=0;
+        if(self.poses==0){return Fail(self,"empty batch");}
+        let prev=Ptr.CallPtr(Gl("wglGetCurrentContext"));let dc=Ptr.CallPtr(Gl("wglGetCurrentDC"));
+        if(Ptr.CallI32(Gl("wglMakeCurrent"),self.dc,self.rc)==0){return Fail(self,"cannot activate context");}
+        Ptr.CallVoid(self.bind,37074,self.palette);
+        Ptr.CallVoid(self.update,37074,0,(self.plan.bones*6+2)*8*self.poses,self.upload);
+        Ptr.CallVoid(self.dispatch,(self.plan.vertices+63)/64,self.poses,1);
+        Ptr.CallVoid(self.barrier,8704);
+        Ptr.CallVoid(self.bind,37074,self.result);
+        Ptr.CallVoid(self.fetch,37074,0,self.plan.vertices*16*self.poses,self.output);
+        let code=Ptr.CallI32(self.check);
+        if(Ptr.CallI32(Gl("wglMakeCurrent"),dc,prev)==0){return Fail(self,"cannot restore context");}
+        if(code!=0){return Fail(self,"compute/readback error "+ToString(code));}
+        self.completed=self.poses;return true;
+    }
 }
 fn Gl(name:string)->ptr{return wgl.Gl(name);}
 fn Ext(name:string)->ptr{return wgl.Ext(name);}
-fn Fail(d:Device,msg:string)->bool{
-    d.completed=0;d.error="spine GPU: "+msg;return false;
-}
+fn Fail(d:Device,msg:string)->bool{ return d.Fail(msg); }
 // Destruction of a non-shared WGL context also releases all its GL objects.
-pub fn Close(d:Device){
-    d.ready=false;d.completed=0;d.poses=0;
-    wgl.Release(d.window,d.dc,d.rc);
-    d.window=Ptr.Null();d.dc=Ptr.Null();d.rc=Ptr.Null();
-    if(!Ptr.IsNull(d.upload)){Ptr.Free(d.upload);d.upload=Ptr.Null();}
-    if(!Ptr.IsNull(d.output)){Ptr.Free(d.output);d.output=Ptr.Null();}
-}
-fn Context(d:Device)->bool{
-    let host=wgl.Create();
-    if(host.error!=""){return Fail(d,host.error);}
-    d.window=host.window;d.dc=host.dc;d.rc=host.rc;return true;
-}
+pub fn Close(d:Device){ d.Close(); }
+fn Context(d:Device)->bool{ return d.Context(); }
 fn Program(d:Device,cell:ptr)->bool{
     let names=["glCreateShader","glShaderSource","glCompileShader","glGetShaderiv",
         "glCreateProgram","glAttachShader","glLinkProgram","glGetProgramiv","glUseProgram",
@@ -166,37 +255,11 @@ fn Buffer(d:Device,slot:int64,bytes:int64,data:ptr,usage:int64,cell:ptr)->int64{
     Ptr.CallVoid(Ext("glBindBufferBase"),37074,slot,id);
     return id;
 }
-fn Init(d:Device,cell:ptr)->bool{
-    let name=Ptr.CallPtr(Gl("glGetString"),7937);
-    if(Ptr.IsNull(name)){return Fail(d,"renderer unavailable");}
-    d.renderer=Ptr.ReadCstr(name);
-    let lower=d.renderer.ToLower();
-    if(lower.Contains("llvmpipe") || lower.Contains("swiftshader") || lower.Contains("software") ||
-        lower.Contains("basic render") || lower.Contains("gdi generic")){return Fail(d,"software renderer rejected");}
-    if(!Program(d,cell)){return false;}
-    d.bind=Ext("glBindBuffer");d.update=Ext("glBufferSubData");d.fetch=Ext("glGetBufferSubData");
-    d.dispatch=Ext("glDispatchCompute");d.barrier=Ext("glMemoryBarrier");d.check=Gl("glGetError");
-    let p=d.plan;
-    let bytes=p.data.Len()*8;
-    let source=Ptr.Alloc(bytes);
-    let paletteBytes=(p.bones*6+2)*8*p.capacity;
-    let outputBytes=p.vertices*16*p.capacity;
-    d.upload=Ptr.Alloc(paletteBytes);d.output=Ptr.Alloc(outputBytes);
-    if(Ptr.IsNull(source) || Ptr.IsNull(d.upload) || Ptr.IsNull(d.output)){
-        if(!Ptr.IsNull(source)){Ptr.Free(source);}
-        return Fail(d,"host buffer allocation failed");
-    }
-    var i:int32=0;
-    while(i<p.data.Len()){Ptr.StoreF64(Ptr.Add(source,i*8),p.data.Get(i));i+=1;}
-    Buffer(d,0,bytes,source,35044,cell);Ptr.Free(source);
-    d.palette=Buffer(d,1,paletteBytes,Ptr.Null(),35048,cell);
-    d.result=Buffer(d,2,outputBytes,Ptr.Null(),35049,cell);
-    if(Ptr.CallI32(d.check)!=0){return Fail(d,"storage buffer setup failed");}
-    return true;
-}
+fn Init(d:Device,cell:ptr)->bool{ return d.Init(cell); }
 pub fn Open(p:Plan)->Device{
     let nil=Ptr.Null();
-    let d=new Device{ready:false,error:"",renderer:"",plan:p,window:nil,dc:nil,rc:nil,upload:nil,output:nil,
+    let deviceOwner = Rc.New(p);
+    let d=new Device{ binding: deviceOwner,ready:false,error:"",renderer:"",plan: deviceOwner.Get(),window:nil,dc:nil,rc:nil,upload:nil,output:nil,
         update:nil,dispatch:nil,barrier:nil,fetch:nil,bind:nil,check:nil,poses:0,completed:0,palette:0,result:0};
     if(!p.ok){Fail(d,p.error);return d;}
     if(!Context(d)){Close(d);return d;}
@@ -208,54 +271,11 @@ pub fn Open(p:Plan)->Device{
     if(!d.ready){Close(d);}
     return d;
 }
-pub fn Reset(d:Device){
-    d.poses=0;d.completed=0;
-    if(d.ready){d.error="";}
-}
+pub fn Reset(d:Device){ d.Reset(); }
 // Caller samples the pose once. Reuse it for multiple translations or push
 // distinct poses sampled at different animation times.
-pub fn PushPose(d:Device,pose:spine.Pose,x:float64,y:float64)->bool{
-    if(!d.ready || d.error!=""){return false;}
-    if(d.poses>=d.plan.capacity || pose.error!="" || pose.world.Len()!=d.plan.bones ||
-        !(Math.Abs(x)<=10000000.0 && Math.Abs(y)<=10000000.0)){return Fail(d,"invalid pose or full batch");}
-    d.completed=0;
-    let base=Ptr.Add(d.upload,d.poses*(d.plan.bones*6+2)*8);
-    Ptr.StoreF64(base,x);Ptr.StoreF64(Ptr.Add(base,8),y);
-    var i:int32=0;
-    while(i<pose.world.Len()){
-        let a=pose.world.Get(i).m;
-        if(a.Len()!=16){return Fail(d,"invalid bone matrix");}
-        let row=Ptr.Add(base,16+i*48);
-        var j:int32=0;
-        while(j<6){
-            var k=j;
-            if(j>=4){k=j+8;}else if(j>=2){k=j+2;}
-            let value=a.Get(k);
-            if(!(Math.Abs(value)<=10000000.0)){return Fail(d,"bone matrix out of bounds");}
-            Ptr.StoreF64(Ptr.Add(row,j*8),value);j+=1;
-        }
-        i+=1;
-    }
-    d.poses+=1;
-    return true;
-}
-pub fn Dispatch(d:Device)->bool{
-    if(!d.ready || d.error!=""){return false;}
-    d.completed=0;
-    if(d.poses==0){return Fail(d,"empty batch");}
-    let prev=Ptr.CallPtr(Gl("wglGetCurrentContext"));let dc=Ptr.CallPtr(Gl("wglGetCurrentDC"));
-    if(Ptr.CallI32(Gl("wglMakeCurrent"),d.dc,d.rc)==0){return Fail(d,"cannot activate context");}
-    Ptr.CallVoid(d.bind,37074,d.palette);
-    Ptr.CallVoid(d.update,37074,0,(d.plan.bones*6+2)*8*d.poses,d.upload);
-    Ptr.CallVoid(d.dispatch,(d.plan.vertices+63)/64,d.poses,1);
-    Ptr.CallVoid(d.barrier,8704);
-    Ptr.CallVoid(d.bind,37074,d.result);
-    Ptr.CallVoid(d.fetch,37074,0,d.plan.vertices*16*d.poses,d.output);
-    let code=Ptr.CallI32(d.check);
-    if(Ptr.CallI32(Gl("wglMakeCurrent"),dc,prev)==0){return Fail(d,"cannot restore context");}
-    if(code!=0){return Fail(d,"compute/readback error "+ToString(code));}
-    d.completed=d.poses;return true;
-}
+pub fn PushPose(d:Device,pose:spine.Pose,x:float64,y:float64)->bool{ return d.PushPose(pose, x, y); }
+pub fn Dispatch(d:Device)->bool{ return d.Dispatch(); }
 pub fn Coordinate(d:Device,instance:int64,vertex:int64,axis:int64)->float64{
     if(!d.ready || instance<0 || instance>=d.completed || vertex<0 || vertex>=d.plan.vertices ||
         axis<0 || axis>1){Panic("spine GPU: invalid result index");}

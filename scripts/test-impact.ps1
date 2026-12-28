@@ -18,9 +18,18 @@ function Get-BeImports([string]$Root,[string]$Path) {
 }
 
 function Copy-BeFocusedInputs([string]$Root,[string]$Destination,[string[]]$Tests) {
+    $libraries = $Tests -contains 'OfficialLibraries.test.wang' -or $Tests -contains 'SharedLibraries.test.wang'
     $files=[Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
     $pending=[Collections.Generic.Queue[string]]::new()
     foreach ($test in $Tests) { $pending.Enqueue("tests/$test") }
+    if ($libraries) {
+        # Import aliases in the combined suites point at the vendored libraries.
+        # Stage their entry modules even when no test imports them by file name.
+        foreach ($name in 'bytes','crypto','crc','json','deflate','archive') {
+            $pending.Enqueue("packages/wang-$name/wang.toml")
+            $pending.Enqueue("packages/wang-$name/src/lib.wang")
+        }
+    }
     while ($pending.Count) {
         $path=$pending.Dequeue()
         if (!$files.Add($path)) { continue }
@@ -38,9 +47,25 @@ function Copy-BeFocusedInputs([string]$Root,[string]$Destination,[string[]]$Test
     foreach ($folder in 'tests','src') {
         foreach ($file in [IO.Directory]::EnumerateFiles("$Root/$folder",'*',$opts)) {
             if ($file.EndsWith('.wang',[StringComparison]::OrdinalIgnoreCase)) { continue }
+            if (!$libraries -and $file -eq [IO.Path]::Combine($Root,'tests','wang.toml')) { continue }
             $dest=[IO.Path]::Combine($Destination,[IO.Path]::GetRelativePath($Root,$file))
             [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
             [IO.File]::Copy($file,$dest)
+        }
+    }
+    if ($Tests -contains 'SharedLibraries.test.wang') {
+        # Include only fixture directories for packages already in the import graph.
+        $packages = $files | Where-Object { $_ -like 'packages/*' } | ForEach-Object { $_.Split('/')[1] } | Sort-Object -Unique
+        foreach ($package in $packages) {
+            foreach ($folder in 'tests/resources','src/resources','resources') {
+                $source = Join-Path $Root "packages/$package/$folder"
+                if (![IO.Directory]::Exists($source)) { continue }
+                foreach ($item in [IO.Directory]::EnumerateFiles($source, '*', $opts)) {
+                    $dest = Join-Path $Destination ([IO.Path]::GetRelativePath($Root, $item))
+                    [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
+                    if (![IO.File]::Exists($dest)) { [IO.File]::Copy($item, $dest) }
+                }
+            }
         }
     }
     $extras=@{

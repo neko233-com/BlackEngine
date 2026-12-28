@@ -14,12 +14,90 @@ pub class Lang {
     table: Map<string, string>;
 }
 
+class LocaleStorage {
+    langs: Map<string, Lang>;
+}
+
 pub class Locale {
+    shared: Rc<LocaleStorage>;
     langs: Map<string, Lang>;
     order: List<string>;
     defaultCode: string;
     missing: int64;
     error: string;
+
+    fn LocaleAdd(code: string, fallback: string) -> bool {
+        if (code == "") { self.error = "empty locale code"; return false; }
+        if (self.langs.Has(code)) { self.error = "duplicate locale: " + code; return false; }
+        if (fallback == code) { self.error = "locale cannot fall back to itself: " + code; return false; }
+        if (fallback != "" && !self.langs.Has(fallback)) {
+            self.error = "fallback not registered: " + fallback;
+            return false;
+        }
+        self.langs.Set(code, new Lang { code: code, fallback: fallback, table: Map.New() });
+        self.order.Push(code);
+        return true;
+    }
+
+    fn LocaleResetMissing() { self.missing = 0; }
+
+    fn LocaleSet(code: string, key: string, text: string) -> bool {
+        if (key == "") { return false; }
+        if (!self.langs.Has(code)) { self.error = "unknown locale: " + code; return false; }
+        self.langs.Get(code).table.Set(key, text);
+        return true;
+    }
+
+    fn LocaleLookup(code: string, key: string) -> Hit {
+        var cur = code;
+        var steps: int64 = 0;
+        while (cur != "" && steps < 16) {
+            if (self.langs.Has(cur)) {
+                let lg = self.langs.Get(cur);
+                if (lg.table.Has(key)) {
+                    return new Hit { ok: true, text: lg.table.Get(key), code: cur, fallback: cur != code };
+                }
+                cur = lg.fallback;
+            } else {
+                cur = "";
+            }
+            steps += 1;
+        }
+        self.missing = self.missing + 1;
+        return new Hit { ok: false, text: "!" + key, code: "", fallback: false };
+    }
+
+    fn LocaleLoad(code: string, text: string) -> Loaded {
+        if (!self.langs.Has(code)) {
+            self.error = "unknown locale: " + code;
+            return new Loaded { ok: false, error: "unknown locale: " + code, count: 0 };
+        }
+        let raw = text.Split("\n");
+        var n: int64 = 0;
+        var ln: int64 = 0;
+        while (ln < raw.Len()) {
+            var line = raw.Get(ln as int32);
+            ln += 1;
+            if (line.EndsWith("\r")) { line = line.Substr(0, line.Len() - 1); }
+            let t = line.Trim();
+            if (t == "" || t.StartsWith("#")) { continue; }
+            let eq = t.IndexOf("=");
+            if (eq <= 0) {
+                return new Loaded { ok: false, error: "line " + ToString(ln) + ": missing '='", count: n };
+            }
+            let key = t.Substr(0, eq).Trim();
+            let rest = t.Substr(eq + 1, t.Len() - eq - 1);
+            let un = Unescape(rest);
+            if (!un.ok) {
+                return new Loaded { ok: false, error: "line " + ToString(ln) + ": bad escape", count: n };
+            }
+            if (!LocaleSet(self, code, key, un.text)) {
+                return new Loaded { ok: false, error: "line " + ToString(ln) + ": bad key", count: n };
+            }
+            n += 1;
+        }
+        return new Loaded { ok: true, error: "", count: n };
+    }
 }
 
 pub class Hit {
@@ -31,11 +109,15 @@ pub class Hit {
 
 pub class Args {
     kv: Map<string, string>;
+
+    fn ArgsSet(key: string, v: string) { self.kv.Set(key, v); }
+
+    fn ArgsSetInt(key: string, v: int64) { self.kv.Set(key, ToString(v)); }
 }
 
 pub fn ArgsNew() -> Args { return new Args { kv: Map.New() }; }
-pub fn ArgsSet(a: Args, key: string, v: string) { a.kv.Set(key, v); }
-pub fn ArgsSetInt(a: Args, key: string, v: int64) { a.kv.Set(key, ToString(v)); }
+pub fn ArgsSet(a: Args, key: string, v: string) { a.ArgsSet(key, v); }
+pub fn ArgsSetInt(a: Args, key: string, v: int64) { a.ArgsSetInt(key, v); }
 pub fn ArgsCount(a: Args) -> int64 { return a.kv.Len(); }
 
 // ---------------------------------------------------------------------------
@@ -43,26 +125,16 @@ pub fn ArgsCount(a: Args) -> int64 { return a.kv.Len(); }
 // ---------------------------------------------------------------------------
 
 pub fn LocaleNew(defaultCode: string) -> Locale {
-    let l = new Locale {
-        langs: Map.New(), order: List.New(), defaultCode: defaultCode, missing: 0, error: "",
+    let localeStorage = new LocaleStorage { langs: Map.New() };
+    let l = new Locale { shared: Rc.New(localeStorage),
+        langs: localeStorage.langs, order: List.New(), defaultCode: defaultCode, missing: 0, error: "",
     };
     LocaleAdd(l, defaultCode, "");
     return l;
 }
 
 // 后注册的语言可以指向已注册的回退语言；自指或空码拒绝。
-pub fn LocaleAdd(l: Locale, code: string, fallback: string) -> bool {
-    if (code == "") { l.error = "empty locale code"; return false; }
-    if (l.langs.Has(code)) { l.error = "duplicate locale: " + code; return false; }
-    if (fallback == code) { l.error = "locale cannot fall back to itself: " + code; return false; }
-    if (fallback != "" && !l.langs.Has(fallback)) {
-        l.error = "fallback not registered: " + fallback;
-        return false;
-    }
-    l.langs.Set(code, new Lang { code: code, fallback: fallback, table: Map.New() });
-    l.order.Push(code);
-    return true;
-}
+pub fn LocaleAdd(l: Locale, code: string, fallback: string) -> bool { return l.LocaleAdd(code, fallback); }
 
 pub fn LocaleHas(l: Locale, code: string) -> bool { return l.langs.Has(code); }
 pub fn LocaleCount(l: Locale) -> int64 { return l.order.Len(); }
@@ -73,43 +145,21 @@ pub fn LocaleCodeAt(l: Locale, i: int64) -> string {
 pub fn LocaleDefault(l: Locale) -> string { return l.defaultCode; }
 pub fn LocaleError(l: Locale) -> string { return l.error; }
 pub fn LocaleMissingCount(l: Locale) -> int64 { return l.missing; }
-pub fn LocaleResetMissing(l: Locale) { l.missing = 0; }
+pub fn LocaleResetMissing(l: Locale) { l.LocaleResetMissing(); }
 
 fn LangOf(l: Locale, code: string) -> Lang {
-    if (!l.langs.Has(code)) { return new Lang { code: "", fallback: "", table: Map.New() }; }
-    return l.langs.Get(code);
+    if (!l.shared.Get().langs.Has(code)) { return new Lang { code: "", fallback: "", table: Map.New() }; }
+    return l.shared.Get().langs.Get(code);
 }
 
 // ---------------------------------------------------------------------------
 // 表读写
 // ---------------------------------------------------------------------------
 
-pub fn LocaleSet(l: Locale, code: string, key: string, text: string) -> bool {
-    if (key == "") { return false; }
-    if (!l.langs.Has(code)) { l.error = "unknown locale: " + code; return false; }
-    l.langs.Get(code).table.Set(key, text);
-    return true;
-}
+pub fn LocaleSet(l: Locale, code: string, key: string, text: string) -> bool { return l.LocaleSet(code, key, text); }
 
 // 沿回退链查；返回命中语言与是否走了回退。
-pub fn LocaleLookup(l: Locale, code: string, key: string) -> Hit {
-    var cur = code;
-    var steps: int64 = 0;
-    while (cur != "" && steps < 16) {
-        if (l.langs.Has(cur)) {
-            let lg = l.langs.Get(cur);
-            if (lg.table.Has(key)) {
-                return new Hit { ok: true, text: lg.table.Get(key), code: cur, fallback: cur != code };
-            }
-            cur = lg.fallback;
-        } else {
-            cur = "";
-        }
-        steps += 1;
-    }
-    l.missing = l.missing + 1;
-    return new Hit { ok: false, text: "!" + key, code: "", fallback: false };
-}
+pub fn LocaleLookup(l: Locale, code: string, key: string) -> Hit { return l.LocaleLookup(code, key); }
 
 pub fn LocaleGet(l: Locale, code: string, key: string) -> string {
     return LocaleLookup(l, code, key).text;
@@ -149,23 +199,32 @@ pub fn StrLess(a: string, b: string) -> bool {
     return ab.Len() < bb.Len();
 }
 
-fn SortStrs(xs: List<string>) {
-    var i: int64 = 1;
-    while (i < xs.Len()) {
-        let v = xs.Get(i as int32);
-        var j = i - 1;
-        var keep = true;
-        while (j >= 0 && keep) {
-            if (StrLess(v, xs.Get(j as int32))) {
-                xs.Set((j + 1) as int32, xs.Get(j as int32));
-                j -= 1;
-            } else {
-                keep = false;
+class StringBufferWriter {
+    xs: List<string>;
+
+    fn SortStrs() {
+        var i: int64 = 1;
+        while (i < self.xs.Len()) {
+            let v = self.xs.Get(i as int32);
+            var j = i - 1;
+            var keep = true;
+            while (j >= 0 && keep) {
+                if (StrLess(v, self.xs.Get(j as int32))) {
+                    self.xs.Set((j + 1) as int32, self.xs.Get(j as int32));
+                    j -= 1;
+                } else {
+                    keep = false;
+                }
             }
+            self.xs.Set((j + 1) as int32, v);
+            i += 1;
         }
-        xs.Set((j + 1) as int32, v);
-        i += 1;
     }
+}
+
+fn SortStrs(xs: List<string>) {
+    let writer = new StringBufferWriter { xs: xs };
+    writer.SortStrs();
 }
 
 // ---------------------------------------------------------------------------
@@ -178,37 +237,7 @@ pub class Loaded {
     count: int64;
 }
 
-pub fn LocaleLoad(l: Locale, code: string, text: string) -> Loaded {
-    if (!l.langs.Has(code)) {
-        l.error = "unknown locale: " + code;
-        return new Loaded { ok: false, error: "unknown locale: " + code, count: 0 };
-    }
-    let raw = text.Split("\n");
-    var n: int64 = 0;
-    var ln: int64 = 0;
-    while (ln < raw.Len()) {
-        var line = raw.Get(ln as int32);
-        ln += 1;
-        if (line.EndsWith("\r")) { line = line.Substr(0, line.Len() - 1); }
-        let t = line.Trim();
-        if (t == "" || t.StartsWith("#")) { continue; }
-        let eq = t.IndexOf("=");
-        if (eq <= 0) {
-            return new Loaded { ok: false, error: "line " + ToString(ln) + ": missing '='", count: n };
-        }
-        let key = t.Substr(0, eq).Trim();
-        let rest = t.Substr(eq + 1, t.Len() - eq - 1);
-        let un = Unescape(rest);
-        if (!un.ok) {
-            return new Loaded { ok: false, error: "line " + ToString(ln) + ": bad escape", count: n };
-        }
-        if (!LocaleSet(l, code, key, un.text)) {
-            return new Loaded { ok: false, error: "line " + ToString(ln) + ": bad key", count: n };
-        }
-        n += 1;
-    }
-    return new Loaded { ok: true, error: "", count: n };
-}
+pub fn LocaleLoad(l: Locale, code: string, text: string) -> Loaded { return l.LocaleLoad(code, text); }
 
 pub class Unesc {
     ok: bool;
