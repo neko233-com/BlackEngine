@@ -2128,6 +2128,8 @@ pub fn LastError(s: Store) -> string
 
 ### Spine 资产与主播
 
+- 核心库 [BlackEngine-Spine2D](https://github.com/neko233-com/BlackEngine-Spine2D) 使用 git + wang.lock 固定提交。`prepare-spine` 解析并校验依赖，安装包与游戏工程通过本地副本使用 `spine2d.Rig`。`UpdateGpu(ticks)` 返回可用状态，`gpu.ready` 区分设备数据与同帧 CPU 网格。`SpineGL.Stage.Update` 为 Mac 选择路径。
+
 - `tools/be.ps1 spine import|select|inspect|render|preview|arena PROJECT` 使用 `be.spine-scene/1` 的当前选择与 `be.spine-inspect/1` 的检查报告。图集页只允许相对路径，附属文件严格按图集选择。
 - 游戏通过 `src/be/spine/Runtime.wang` 的 `LoadSelected()` 或 `Load(path,atlas)` 创建独立实例。Play、Wear、Skin、Slot、Expression、Mouth、Voice、PCM16 设置状态，Update(ticks) 以 60 Hz 固定步采样并复用 surfaces。
 - Mac 主播保留一个左下角位置。`spine arena` 只需要 Spine 数据，`live2d arena` 支持两套数据切换。没有导入 Spine 时保留原来的内置骨骼角色。

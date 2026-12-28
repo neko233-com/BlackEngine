@@ -24,6 +24,8 @@
 - Follow CONTRIBUTING.md and .github/pull_request_template.md for PRs. For CDN delivery changes use `be kiri cdn`. Reuse the successful receipt until a tracked input changes. Skip transport reruns for unrelated or UI-only work.
 - HarmonyOS is a selectable build target with configuration export and a project-owned provider. Do not schedule ongoing HarmonyOS maintenance, regression tests, SDK installation, device verification, or release gates. See platforms/harmonyos/SKILL.md.
 - For desktop hot updates use `be kiri windows` and `be kiri linux`. Select the affected platform for an isolated change. Kiri acceptance is sufficient for release. Report GPU and device coverage separately. Reuse local images and remove only owned temporary outputs.
+- Intel Mac is permanently unsupported. macOS builds, installers, updates, downloads and native verification target Apple Silicon arm64 only. Do not add macOS x86_64 or universal binaries. Keep Windows and Linux x64 support.
+- Record compiler artifact sizes without a fixed 32 MiB release limit. Preserve integrity checks and unrelated input safety limits.
 - Build Windows x64 releases on a native Windows x64 host; public releases include ZIP and MSI. Build macOS arm64 releases on Apple Silicon and produce a ZIP. Never claim another host's artifact as native validation.
 - Before release, check version, complete file hashes, platform evidence, and CHANGELOG. build/ and dist/ are generated directories; keep .gitignore current.
 - Commit, push, tag, or publish only when the user authorizes it. Review the full diff before push and record unverified scope and the assets actually published.

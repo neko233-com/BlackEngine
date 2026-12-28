@@ -255,11 +255,8 @@ function Get-BeDesktopPlan {
         foreach ($item in Get-BeMacPlayerInputs $root) {if ($item -notin $inputs) {$inputs+=$item}}
     }
     if ($Profile -eq 'Full') {
-        foreach($file in 'tools/spine.ps1','src/tools/SpineInspect.wang','src/lib/spine/Atlas.wang',
-            'docs/Spine.md',
-            'src/lib/spine/LICENSE-Spine-Runtimes.txt',
-            'src/lib/spine/Data.wang','src/lib/spine/Export.wang','src/lib/spine/Pose.wang',
-            'src/lib/spine/Runtime.wang','src/lib/spine/Skel.wang'){
+        foreach($file in 'tools/spine.ps1','src/tools/SpineInspect.wang','docs/Spine.md','src/lib/spine/Runtime.wang',
+            'tools/source/spine2d.lock','tools/source/spine2d-previous.lock'){
             if($file -notin $inputs){$inputs+=$file}
         }
         if($Target -ceq 'macos-arm64'){

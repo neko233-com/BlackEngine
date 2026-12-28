@@ -8,7 +8,7 @@ try{
     $ensure=Join-Path $PSScriptRoot 'ensure-toolchain.ps1'
     if(!(Test-Path -LiteralPath $ensure -PathType Leaf)){throw 'Missing managed Android toolchain installer'}
     $expected=@('platform-tools','platforms;android-35','build-tools;35.0.0','ndk;27.2.12479018','cmake;3.22.1')
-    foreach($targetHost in 'windows-x64','macos-arm64','macos-x64','linux-x64'){
+    foreach($targetHost in 'windows-x64','macos-arm64','linux-x64'){
         $plan=& $ensure -Action plan -Root $run -HostPlatform $targetHost | ConvertFrom-Json -AsHashtable
         if($plan.format -cne 'be.android-toolchain/1' -or $plan.host -cne $targetHost){throw "Invalid Android toolchain plan for $targetHost"}
         if($plan.sdkPackages.Count -ne $expected.Count -or @($plan.sdkPackages | Where-Object {$_ -notin $expected}).Count){throw "Unexpected SDK modules for $targetHost"}

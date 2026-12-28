@@ -58,28 +58,27 @@ function Publish-Files([string]$From,[string]$To,[string[]]$Names){
     }finally{if([IO.Directory]::Exists($scratch)){[IO.Directory]::Delete($scratch,$true)}}
 }
 function Publish-SpineLibrary([string]$From,[string]$To,[string[]]$Files){
-    # 0.4.11 generated a different standalone API. Upgrade only an exact
-    # generated directory. Preserve edited or extended libraries unchanged.
+    # Only unmodified, previously generated copies can be migrated.
     Assert-BeRuntimePath $To
-    $legacy=@{
-        'Atlas.wang'='d59412858b7eea177e36f0949b7ae4825edce6ec93f753300435ed05e53e5b81'
-        'CoreAdapter.wang'='7bb3a2071393879b962d7e3ab223aed846cb3741431efc3fb5400d5a30febc1c'
-        'Data.wang'='c1be31be3b5f1eabec09e97e1da97e61f5ec2b3ae6508ff7b6ce6c1043891825'
-        'Document.wang'='c7442a4f78fac7be9bd44ae1941829a9c96b39b558e38f63e81e635057b0735a'
-        'Export.wang'='62807466905daefed3aabd25d9923c0da5478fd0e0437a92efffb373e39ff905'
-        'MacCore.wang'='1ed0399ef0062349d3eb20009d1daf08a7de0e10394f28762a418b6230168d33'
-        'Official.wang'='39662e7fe2debd40cf6b7d3711df946e9432c631577f7dfb838dde233693f203'
-        'Pose.wang'='4fdd2cd0a658f14a24e54be35f08017fb09515059bea72fc1f53c1c6e0bc3840'
-        'Runtime.wang'='b98865476994315b8ef9b86127f36e6f424996306850bbac4b14177f8d562381'
-        'Skel.wang'='34ce836b7d029f1999885f3ea9d5c11458a8403b243836d645a8098040283119'
-    }
-    $previous=$false
+    $previous=$false;$version='';$legacy=@{}
     if([IO.Directory]::Exists($To)){
-        $previous=@(Get-ChildItem -LiteralPath $To -Force).Count -eq $legacy.Count
-        foreach($name in $legacy.Keys){
-            if(!$previous -or ![IO.File]::Exists("$To/$name")){$previous=$false;break}
-            $entry=Checked-Input "$To/$name" 1MB
-            if((Get-BeSha256File $entry.FullName) -ine $legacy[$name]){$previous=$false;break}
+        $entries=@(Get-ChildItem -LiteralPath $To -Force)
+        $versions=[ordered]@{}
+        foreach($line in Get-Content -LiteralPath "$engine/tools/source/spine2d-previous.lock"){
+            $id,$sha,$file=$line.Split(' ')
+            if(!$versions.Contains($id)){$versions[$id]=@{}}
+            $versions[$id][$file]=$sha
+        }
+        foreach($id in $versions.Keys){
+            $candidate=$versions[$id]
+            if($entries.Count -ne $candidate.Count){continue}
+            $previous=$true
+            foreach($name in $candidate.Keys){
+                if(![IO.File]::Exists("$To/$name")){$previous=$false;break}
+                $entry=Checked-Input "$To/$name" 1MB
+                if((Get-BeSha256File $entry.FullName) -ine $candidate[$name]){$previous=$false;break}
+            }
+            if($previous){$legacy=$candidate;$version=$id;break}
         }
     }
     if(!$previous){return Publish-Files $From $To $Files}
@@ -99,7 +98,7 @@ function Publish-SpineLibrary([string]$From,[string]$To,[string[]]$Files){
         throw
     }
     # Old files are preserved outside the compiled sources.
-    $history="$root/build/spine-0.4.11-$nonce"
+    $history="$root/build/spine-$version-$nonce"
     try{
         Assert-BeRuntimePath $history
         $null=[IO.Directory]::CreateDirectory((Split-Path $history))
@@ -208,6 +207,15 @@ $filename='model'+$inputFiles.file.Extension.ToLowerInvariant()
 $assetDir="$root/assets/spine/$name"
 $store=if(Get-BeInstalledBundle){Get-BeInstalledData}else{$engine}
 $wang=Get-Wang
+$sdk="$engine/packages/BlackEngine-Spine2D"
+if(![IO.File]::Exists("$sdk/wang.toml")){
+    Push-Location -LiteralPath $engine
+    try{
+        $pin=Invoke-BeProcess $wang @('run','tools/be.wang','--','prepare-spine') 120 -SlotWaitSeconds 30|ConvertFrom-Json
+        if(!$pin.ok){throw 'Spine2D dependency unavailable'}
+        $sdk=$pin.path
+    }finally{Pop-Location}
+}
 $inspector=Invoke-BeBuildBin -Wang $wang -Root $engine -Entry "$engine/src/tools/SpineInspect.wang" -OutDir "$store/build/spine-inspect" -RequireOwnership -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 210 -SlotWaitSeconds 30
 $run=New-BeRunCache
 try{
@@ -239,11 +247,18 @@ try{
     }
     if($Action -in 'import','select'){
         $code=[IO.Directory]::CreateDirectory("$($run.FullName)/source").FullName
-        $files=@('Atlas.wang','Data.wang','Export.wang','Pose.wang','Skel.wang','Runtime.wang','Document.wang')
-        foreach($part in $files){
-            $src=if($part -eq 'Document.wang'){"$engine/packages/BlackEngine-Live2D/src/Document.wang"}else{"$engine/src/lib/spine/$part"}
-            $body=[IO.File]::ReadAllText($src).Replace('../../../packages/BlackEngine-Live2D/src/Document.wang','Document.wang')
-            [IO.File]::WriteAllText("$code/$part",$body)
+        $files=@('Runtime.wang')
+        $body=[IO.File]::ReadAllText("$engine/src/lib/spine/Runtime.wang").Replace('import spine2d;','import "sdk/src/Spine.wang" as spine2d;')
+        [IO.File]::WriteAllText("$code/Runtime.wang",$body)
+        foreach($line in Get-Content -LiteralPath "$engine/tools/source/spine2d.lock"){
+            if($line -cnotmatch '^([a-f0-9]{64})  (src/(?:[a-z0-9]+/)?[a-zA-Z0-9]+\.wang|LICENSE-Spine-Runtimes\.txt|wang\.toml)$'){throw 'Invalid SDK inventory'}
+            $hash=$Matches[1];$file=$Matches[2]
+            $src=Checked-Input "$sdk/$file" 1MB
+            $target="$code/sdk/$file"
+            $null=[IO.Directory]::CreateDirectory((Split-Path $target))
+            [IO.File]::Copy($src.FullName,$target)
+            if((Get-BeSha256File $target) -cne $hash){throw "Modified Spine2D source $file"}
+            $files+="sdk/$file"
         }
         Assert-BeRuntimePath $assetDir
         $next=[ordered]@{format='be.spine-scene/1';name=$name;play=$play}|ConvertTo-Json -Depth 8

@@ -1,8 +1,14 @@
 # Spine 模型导入与游戏控制
 
+## 独立的 BlackEngine-Spine2D 库
+
+[BlackEngine-Spine2D](https://github.com/neko233-com/BlackEngine-Spine2D) 独立维护解析、动画、约束、物理、裁剪、CPU 网格与 GPU 蒙皮数据，并拥有自己的测试和示例。独立项目只需 Wang，无需安装 BE。BE 负责工程文件访问、图集解码、图形设备与预览窗口。
+
+源码开发首次运行 `../wang/target/release/wang run tools/be.wang -- prepare-spine`，或随 `prepare-gui` 一起准备依赖。根目录、editor 和 tests 的 Wang 锁文件指向同一提交。Full 组装时按 `tools/source/spine2d.lock` 核对每个文件，安装版使用本地路径。导入后，项目中的 `src/be/spine/Runtime.wang` 负责文件读取，`sdk/` 是固定的库副本。游戏构建不访问 GitHub。
+
 ## 纯 Wang 运行库与复杂约束
 
-从 0.4.12 起，骨架解析、动画、约束、物理与网格裁剪都在 Wang 中执行。导入和播放无需安装 Spine、Node 或官方 Runtime，也不会加载 JavaScriptCore。每个 Player 独立保存动画轨道、弹簧、表情、口型和几何缓冲。以下命令以 [Snowglobe](https://esotericsoftware.com/spine-examples) 的 shake 动作为例。
+从 0.4.12 起，骨架解析、动画、约束、物理与网格裁剪都在 Wang 中执行。导入和播放无需安装 Spine、Node 或官方 Runtime，也不会加载 JavaScriptCore。每个 Rig 独立保存动画轨道、弹簧、表情、口型和几何缓冲。以下命令以 [Snowglobe](https://esotericsoftware.com/spine-examples) 的 shake 动作为例。
 
 ```sh
 project='../MyGame'
@@ -13,7 +19,7 @@ project='../MyGame'
 ./be spine preview "$project"
 ```
 
-默认引擎即为 Wang。也可显式指定 `--runtime wang`。旧命令里的 `--runtime official` 需要移除。场景里的旧 runtime 值和模型目录中的脚本会被忽略。用发行包 tools/be.ps1 的 `spine select PROJECT NAME` 可升级未修改的 0.4.11 游戏库，旧库备份在工程的 build 目录。手动修改过的库需自行合并。模型目录中的原始文件保持不变，主播导出只收集骨架、图集与引用的 PNG。
+默认使用 Wang。旧命令请移除 `--runtime official`。场景里旧的 runtime 值和模型目录中的脚本会被忽略。使用 `be spine select PROJECT NAME` 升级未修改的 0.4.11 或 0.4.12 游戏模块，原目录会备份在工程的 build 下。已手工修改的生成库不会被覆盖。若代码显式标注旧的 `spine.Player`，需要导入 `be/spine/sdk/src/Spine.wang` 并把类型改为 `spine2d.Rig`。
 
 | 导出版本 | 仅用于测试的 spine-core | 本机验证 |
 |---|---|---|
@@ -25,8 +31,9 @@ project='../MyGame'
 
 ```wang
 import "be/spine/Runtime.wang" as spine;
+import "be/spine/sdk/src/Spine.wang" as spine2d;
 
-pub fn Shake()->spine.Player{
+pub fn Shake()->spine2d.Rig{
     let p=spine.LoadSelected();
     if(!p.ok){Panic(p.error);}
     Assert(p.Physics(true) && p.Play("shake",true) && p.Update(0));
@@ -44,7 +51,7 @@ pub fn Shake()->spine.Player{
 - `ResetPhysics()` 重置惯性。角色销毁时调用 `Close()` 释放绘制缓冲。示例见 [工程测试](../tools/test-spine-official.wang.in)。
 - [官方版本规则](https://esotericsoftware.com/spine-versioning) 要求运行库主、次版本与导出匹配。验证范围限表内版本和 BE 支持的 PNG 图集。未验证其他 beta 导出、非 Mac 宿主或所有 API 组合。BE 不提供编辑器创作能力。
 
-在 Apple Silicon 源码目录运行 `pwsh -NoProfile -File ./tools/test-spine-official.ps1 -FetchSample`。测试会下载并验证固定版本的样本和参考包。只有 tests/spine 中的独立对照程序使用 JavaScriptCore。游戏工程的编译和运行不含参考库。传入 `-Headless` 可跳过 GPU 读回。
+逐帧验证在 [独立仓库的测试入口](https://github.com/neko233-com/BlackEngine-Spine2D/blob/main/tests/Verify.wang) 中执行。Apple Silicon Mac 首次运行 `../wang/target/release/wang run tests/Verify.wang -- --fetch --gpu --reference`，之后可移除 `--fetch`。只有测试目录的官方库对照程序使用 JavaScriptCore。BE 项目测试单独检查导入、口型、物理、GPU 读回与文件保护。
 
 对照覆盖 30 组模型与导出版本的 JSON 和 SKEL，含循环和跨 180 度的动作过渡。334 次播放共 40,955 帧。按帧检查 11,845,788 个有效世界矩阵分量，位置误差上限为 0.005 个骨架单位，线性矩阵分量为 0.0001。另对 6 个 4.3 样本分别以两种格式检查 120 帧，验证裁剪后索引对应的 2,289,126 个顶点，坐标和 UV 容差为 0.001，同时检查页面、混合模式与三角形数量。此项未验证所有模型的逐像素一致性。
 
@@ -67,12 +74,13 @@ art='../Art/mix-and-match'
 
 ## 游戏代码
 
-从 `src/gameplay.wang` 导入模块。每个角色只加载一次，将 Player 保存在自己的 Session 或组件字段里。不同实例的动画、换装、表情、口型和几何缓冲互相独立。
+从 `src/gameplay.wang` 导入模块。每个角色只加载一次，将 Rig 保存在自己的 Session 或组件字段里。不同实例的动画、换装、表情、口型和几何缓冲互相独立。
 
 ```wang
 import "be/spine/Runtime.wang" as spine;
+import "be/spine/sdk/src/Spine.wang" as spine2d;
 
-pub fn CreateGuest()->spine.Player {
+pub fn CreateGuest()->spine2d.Rig {
     let guest=spine.LoadSelected();
     if(!guest.ok){Panic(guest.error);}
     Assert(guest.Play("walk",true));
@@ -83,7 +91,7 @@ pub fn CreateGuest()->spine.Player {
     return guest;
 }
 
-pub fn FrameGuest(guest:spine.Player,ticks:int64,rms:float64){
+pub fn FrameGuest(guest:spine2d.Rig,ticks:int64,rms:float64){
     Assert(guest.Voice(rms));
     Assert(guest.Update(ticks));
 }
@@ -101,6 +109,13 @@ pub fn FrameGuest(guest:spine.Player,ticks:int64,rms:float64){
 | 音量驱动 | `Voice(rms)` 接受归一化均方根音量。`PCM16(block,offset,length,channels)` 接受小端单/双声道字节，每块最多 65536 字节。静音后平滑闭嘴，不打开麦克风。|
 | 更新与绘制 | 更改参数后调用 `Update(ticks)`，每步 1/60 秒。用 `Update(0)` 刷新但不前进。读取 `surfaces` 前 `count` 项，按顺序提交。每项给出 `page`、`xyuv`、`indices`、`rgb`、`opacity` 和 `blend`。下一次更新复用这些缓冲。|
 
+## GPU 实时蒙皮
+
+在 Mac 上 `SpineGL.Stage` 为每个角色保存独立的顶点缓冲、索引缓冲、权重纹理和姿态纹理。稳定布局每帧仅更新骨骼、颜色和变形。换装、附件布局变化或绘制顺序变化才更新静态几何。透明度变化不会让角色在 CPU 与 GPU 之间来回切换。遮罩裁剪或单顶点超过 16 个权重时，同一时刻改用 CPU 网格。每个 Stage 在 Open 后与一个角色绑定，角色更换时应先 Close 并创建新 Stage。
+
+- 预览使用 `stage.Update(actor,ticks)` 与 `stage.Draw(...)`。诊断字段 `gpuSkinned`、`cpuSkinned` 和 `layoutUploads` 分别统计绘制帧数与静态布局上传次数。
+- 自定义宿主可使用 `actor.UpdateGpu(ticks)`，检查 `actor.gpu.ready` 并消费 [实时顶点数据](https://github.com/neko233-com/BlackEngine-Spine2D/blob/main/docs/GPU.md)。使用 CPU 时调用 `actor.Update(ticks)`。两条路径共享时钟，不要在同一帧重复传入相同的增量。
+
 ## Mac 原生读回和左下角主播
 
 ```sh
@@ -111,7 +126,7 @@ pub fn FrameGuest(guest:spine.Player,ticks:int64,rms:float64){
 
 `preview` 中空格切动作，S 换皮肤，E 切换 blink 动画，M 切换嘴部开合。预览和读回的 `--sample` 单位是毫秒。用 `--slot eyes=eyes-closed` 指定附件，`--jaw BONE` 和 `--lips SLOT,CLOSED,OPEN` 指定口型绑定。可以在 import 或 select 时保存这些设置。render 和 preview 的覆盖不改变选择。
 
-arena 是 Mac 2D 示例，需要项目中的 `assets/sprites.png`。纯 Spine 模式不加载 Live2D。启用 Live2D 并选好模型后，用最后一条命令在同一个主播位切换两个后端。N 切动作，C 换装，E 眨眼，M 切换开嘴、闭嘴和自动口型。WAV 仅提供音量包络。自定义工程可直接复用 [GPU 接口](../src/graphics/SpineGL.wang) 和 [示例宿主](../editor/src/PresenterArena.wang)。
+[Spine2D 示例](../examples/Spine2D/README.md) 仅在源码仓库运行。用 `../wang/target/release/wang run tools/be.wang -- spine arena examples/Spine2D` 启动。N 切动作，C 换装，E 眨眼，M 切换口型。
 
 ## 纯 Wang 模式的兼容范围和验证
 
@@ -187,4 +202,4 @@ $w = "build\toolchain\wang.exe"
 
 Spine43 JSON 解析器不依赖 `bytes` / `AsBytes`，默认 `wang build`（native 目标，Windows Player 使用）可原生编译含 `Spine.wang` 的工程；开发期热更解释走 `wang run -w` / `wang build-lib`，Cranelift `--native` 测试分支目前仍受上游 `Math.Abs` 未实现限制。
 
-独立发行镜像见 `neko233-com/BlackEngine-Spine-SDK`（public）；内置版本以本仓库 `src/lib/Spine.wang` 为准。
+新项目使用 [BlackEngine-Spine2D](https://github.com/neko233-com/BlackEngine-Spine2D)。上面的 4.3 子集仍用于已有的编辑器和区域图集接口。

@@ -1,6 +1,7 @@
 // Current-context Spine renderer. The asset stays independent of the device.
 // Adjacent surfaces using the same page and blend share a draw submission.
 import "Live2DGL.wang" as gl;
+import spine2d;
 import "../lib/spine/Runtime.wang" as runtime;
 import "../core/PngDecode.wang" as png;
 import "../../packages/BlackEngine-Live2D/src/Native.wang" as native;
@@ -8,15 +9,29 @@ import "../../packages/BlackEngine-Live2D/src/Native.wang" as native;
 fn Attribute(program:int64,slot:int64,key:string){
     let text=Ptr.ToCstr(key);Ptr.CallVoid(gl.Need("glBindAttribLocation"),program,slot,text);Ptr.Free(text);
 }
-fn Program(cell:ptr)->int64{
-    let v=gl.Shader(35633,r#"#version 120
+fn Program(cell:ptr,live:bool)->int64{
+    var vert=r#"#version 120
 attribute vec4 vertex;
 attribute vec4 color;
 attribute vec3 dark;
 varying vec2 uv;
 varying vec4 tint;
 varying vec3 shadow;
-void main(){gl_Position=vec4(vertex.xy,0.0,1.0);uv=vertex.zw;tint=color;shadow=dark;}"#,cell);
+void main(){gl_Position=vec4(vertex.xy,0.0,1.0);uv=vertex.zw;tint=color;shadow=dark;}"#;
+    if(live){
+        vert="#version 120\n"+spine2d.SkinningGLSL()+r#"
+uniform vec4 projection;
+varying vec2 uv;
+varying vec4 tint;
+varying vec3 shadow;
+void main(){
+    gl_Position=vec4(skin()*projection.xy+projection.zw,0.0,1.0);
+    uv=binding.zw;
+    tint=poseAt(vertexInfo.x);
+    shadow=poseAt(vertexInfo.x+1.0).rgb;
+}"#;
+    }
+    let v=gl.Shader(35633,vert,cell);
     let f=gl.Shader(35632,r#"#version 120
 uniform sampler2D page;
 uniform int pma;
@@ -30,7 +45,8 @@ void main(){
 }"#,cell);
     let id=Ptr.CallI32(gl.Need("glCreateProgram"));
     let attach=gl.Need("glAttachShader");Ptr.CallVoid(attach,id,v);Ptr.CallVoid(attach,id,f);
-    Attribute(id,0,"vertex");Attribute(id,1,"color");Attribute(id,2,"dark");
+    if(live){Attribute(id,0,"binding");Attribute(id,1,"vertexInfo");}
+    else{Attribute(id,0,"vertex");Attribute(id,1,"color");Attribute(id,2,"dark");}
     Ptr.CallVoid(gl.Need("glLinkProgram"),id);Ptr.CallVoid(gl.Need("glGetProgramiv"),id,35714,cell);
     Assert(Ptr.LoadI32(cell)!=0);
     let del=gl.Need("glDeleteShader");Ptr.CallVoid(del,v);Ptr.CallVoid(del,f);
@@ -40,11 +56,16 @@ void main(){
 }
 pub class Stage{
     target:gl.Renderer;stream:ptr;capacity:int32;program:int64;pma:int64;draw:ptr;uniform:ptr;calls:int32;
+    // One Stage per rig. Static GL buffers are private to the active layout.
+    live:int64;live_pma:int64;projection:int64;texel:int64;revision:int64;objects:ptr;
+    vertex_buffer:int64;index_buffer:int64;weights:int64;poses:int64;max_texture:int32;
+    scratch:ptr;scratch_size:int32;gpu_frames:int64;cpu_frames:int64;uploads:int64;
     centerX:float64;centerY:float64;width:float64;height:float64;
-    pub fn Open(player:runtime.Player,folder:string,w:int32,h:int32){
+    pub fn Open(player:spine2d.Rig,folder:string,w:int32,h:int32){
         Assert(player.ok && w>0 && h>0 && w<=4096 && h<=4096);
         let r=self.target;
-        self.program=Program(r.cell);self.pma=gl.Uniform(self.program,"pma");
+        Assert(self.program==0);
+        self.program=Program(r.cell,false);self.pma=gl.Uniform(self.program,"pma");
         for i in 0..player.sheet.pages.Len(){
             let page=player.sheet.pages.Get(i);
             let file=folder+page.name;
@@ -54,9 +75,17 @@ pub class Stage{
             if(!r.AddTexture(page.w,page.h,image.data)){Panic("cannot upload Spine texture "+file);}
         }
         r.width=w;r.height=h;r.color=r.Texture(w,h,Ptr.Null());r.frame=r.Target(r.color);
+        self.OpenLive();
         self.Fit(player);
     }
-    pub fn Fit(player:runtime.Player){
+    pub fn Fit(player:spine2d.Rig){
+        if(player.gpu.ready){
+            let g=player.gpu;
+            self.width=g.max_x-g.min_x;self.height=g.max_y-g.min_y;
+            self.centerX=(g.min_x+g.max_x)*0.5;self.centerY=(g.min_y+g.max_y)*0.5;
+            if(self.width<0.0001){self.width=1.0;}if(self.height<0.0001){self.height=1.0;}
+            return;
+        }
         var minX=10000000.0;var maxX= -10000000.0;var minY=10000000.0;var maxY= -10000000.0;
         for i in 0..player.count{
             let vertices=player.surfaces.Get(i).xyuv;var n:int32=0;
@@ -72,8 +101,8 @@ pub class Stage{
     }
     // Keep a moving rig in a portrait viewport. Follow only as far as the
     // nearest safe edge, and ease back in after a wide pose or costume.
-    pub fn Follow(player:runtime.Player){
-        if(player.count==0){return;}
+    pub fn Follow(player:spine2d.Rig){
+        if(!player.gpu.ready && player.count==0){return;}
         let oldX=self.centerX;let oldY=self.centerY;
         let oldW=self.width;let oldH=self.height;
         self.Fit(player);
@@ -88,24 +117,103 @@ pub class Stage{
         if(oldY<self.centerY-dy){self.centerY-=dy;}
         else if(oldY>self.centerY+dy){self.centerY+=dy;}else{self.centerY=oldY;}
     }
+    fn OpenLive(){
+        let r=self.target;let query=gl.Need("glGetIntegerv");
+        Ptr.CallVoid(query,35660,r.cell);if(Ptr.LoadI32(r.cell)<2){return;}
+        Ptr.CallVoid(query,3379,r.cell);self.max_texture=Ptr.LoadI32(r.cell) as int32;
+        if(self.max_texture<256){return;}
+        self.live=Program(r.cell,true);
+        self.projection=gl.Uniform(self.live,"projection");self.texel=gl.Uniform(self.live,"texel");
+        self.live_pma=gl.Uniform(self.live,"pma");
+        Ptr.CallVoid(self.uniform,gl.Uniform(self.live,"influences"),1);
+        Ptr.CallVoid(self.uniform,gl.Uniform(self.live,"poses"),2);
+        Ptr.CallVoid(r.use,0);
+        self.objects=Ptr.Alloc(16);Assert(!Ptr.IsNull(self.objects));
+        Ptr.CallVoid(gl.Need("glGenBuffers"),2,self.objects);
+        Ptr.CallVoid(gl.Need("glGenTextures"),2,Ptr.Add(self.objects,8));
+        self.vertex_buffer=Ptr.LoadI32(self.objects);self.index_buffer=Ptr.LoadI32(Ptr.Add(self.objects,4));
+        self.weights=Ptr.LoadI32(Ptr.Add(self.objects,8));self.poses=Ptr.LoadI32(Ptr.Add(self.objects,12));
+        Assert(Ptr.CallI32(r.error)==0);
+    }
+    pub fn Update(actor:spine2d.Rig,ticks:int64)->bool{
+        if(self.live==0){return actor.Update(ticks);}
+        if(!actor.UpdateGpu(ticks)){return false;}
+        let g=actor.gpu;
+        if(g.ready && (g.weight_rows>self.max_texture || g.palette_rows>self.max_texture)){return actor.CpuMesh();}
+        return true;
+    }
+    fn Buffer(size:int32){
+        if(size<=self.scratch_size){return;}
+        if(!Ptr.IsNull(self.scratch)){Ptr.Free(self.scratch);}
+        self.scratch=Ptr.Alloc(size*4);Assert(!Ptr.IsNull(self.scratch));self.scratch_size=size;
+    }
+    fn Floats(list:List<float64>){
+        self.Buffer(list.Len());for i in 0..list.Len(){native.Put(self.scratch,i,list.Get(i));}
+    }
+    fn Image(rows:int32,bytes_in:ptr){
+        let param=gl.Need("glTexParameteri");
+        Ptr.CallVoid(param,3553,10241,9728);Ptr.CallVoid(param,3553,10240,9728);
+        Ptr.CallVoid(param,3553,10242,33071);Ptr.CallVoid(param,3553,10243,33071);
+        Ptr.CallVoid(gl.Need("glTexImage2D"),3553,0,34836,256,rows,0,6408,5126,bytes_in);
+    }
+    fn LiveDraw(a:spine2d.Rig,xs:float64,ys:float64)->bool{
+        let g=a.gpu;let r=self.target;let bind=gl.Need("glBindBuffer");
+        let dirty=self.revision!=g.revision;
+        Ptr.CallVoid(r.use,self.live);
+        Ptr.CallVoid(bind,34962,self.vertex_buffer);Ptr.CallVoid(bind,34963,self.index_buffer);
+        if(dirty){
+            let data=gl.Need("glBufferData");
+            self.Floats(g.vertices);Ptr.CallVoid(data,34962,4*g.vertices.Len(),self.scratch,35044);
+            self.Buffer(g.indices.Len());
+            for i in 0..g.indices.Len(){Ptr.StoreI32(Ptr.Add(self.scratch,i*4),g.indices.Get(i));}
+            Ptr.CallVoid(data,34963,4*g.indices.Len(),self.scratch,35044);
+        }
+        Ptr.CallVoid(r.active,33985);Ptr.CallVoid(r.bind,3553,self.weights);
+        if(dirty){self.Floats(g.weights);self.Image(g.weight_rows,self.scratch);}
+        Ptr.CallVoid(r.active,33986);Ptr.CallVoid(r.bind,3553,self.poses);
+        if(dirty){self.Image(g.palette_rows,Ptr.Null());}
+        self.Floats(g.palette);
+        Ptr.CallVoid(gl.Need("glTexSubImage2D"),3553,0,0,0,256,g.palette_rows,6408,5126,self.scratch);
+        Ptr.CallVoid(r.active,33984);
+        r.Quad(self.projection,xs,ys,-self.centerX*xs,-self.centerY*ys);
+        r.Quad(self.texel,1.0/(g.weight_rows as float64),1.0/(g.palette_rows as float64),0.0,0.0);
+        Ptr.CallVoid(r.enableAttr,0);Ptr.CallVoid(r.enableAttr,1);
+        Ptr.CallVoid(r.attrib,0,4,5126,0,32,0);Ptr.CallVoid(r.attrib,1,4,5126,0,32,16);
+        self.calls=0;
+        for i in 0..g.runs.Len(){
+            let run=g.runs.Get(i);
+            self.BindPage(run.page,a.sheet.pages.Get(run.page).pma,run.blend,self.live_pma);
+            Ptr.CallVoid(r.draw,4,run.count,5125,run.first*4);self.calls+=1;
+        }
+        Ptr.CallVoid(r.disableAttr,1);Ptr.CallVoid(r.disableAttr,0);
+        Ptr.CallVoid(bind,34962,0);Ptr.CallVoid(bind,34963,0);
+        for i in 0..3{Ptr.CallVoid(r.active,33986-i);Ptr.CallVoid(r.bind,3553,0);}
+        Ptr.CallVoid(r.use,0);Ptr.CallVoid(r.bindFrame,36160,0);
+        if(Ptr.CallI32(r.error)!=0){self.revision= -1;return false;}
+        if(dirty){self.revision=g.revision;self.uploads+=1;}
+        self.gpu_frames+=1;return true;
+    }
     fn Submit(page:int32,pma:bool,blend:int32,first:int32,count:int32){
         if(count<=0){return;}
+        self.BindPage(page,pma,blend,self.pma);
+        Ptr.CallVoid(self.draw,4,first,count);self.calls+=1;
+    }
+    fn BindPage(page:int32,pma:bool,blend:int32,mode:int64){
         let r=self.target;
         Ptr.CallVoid(r.bind,3553,r.textures.Get(page));
         var packed:int32=0;if(pma){packed=1;}
-        Ptr.CallVoid(self.uniform,self.pma,packed);
+        Ptr.CallVoid(self.uniform,mode,packed);
         if(blend==1){Ptr.CallVoid(r.blend,1,1,0,1);}
         else if(blend==2){Ptr.CallVoid(r.blend,774,771,0,1);}
         else if(blend==3){Ptr.CallVoid(r.blend,1,769,1,771);}
         else{Ptr.CallVoid(r.blend,1,771,1,771);}
-        Ptr.CallVoid(self.draw,4,first,count);self.calls+=1;
     }
-    pub fn Draw(a:runtime.Player,offscreen:bool,windowW:int32,windowH:int32)->bool{
+    pub fn Draw(a:spine2d.Rig,offscreen:bool,windowW:int32,windowH:int32)->bool{
         var w=windowW;var h=windowH;
         let r=self.target;
         if(!a.ok || r.frame==0 || a.triangles>350000 || w<1 || h<1){return false;}
         var fbo:int64=0;if(offscreen){fbo=r.frame;w=r.width;h=r.height;}
-        if(self.capacity<a.triangles*3){
+        if(!a.gpu.ready && self.capacity<a.triangles*3){
             if(!Ptr.IsNull(self.stream)){Ptr.Free(self.stream);}
             self.capacity=3*a.triangles+2048;self.stream=Ptr.Alloc(self.capacity*44);
             Assert(!Ptr.IsNull(self.stream));
@@ -117,6 +225,8 @@ pub class Stage{
         let fw=w as float64;let fh=h as float64;
         var fit=fw/self.width;if(fit>fh/self.height){fit=fh/self.height;}
         let xs=1.82*fit/fw;let ys=1.82*fit/fh;
+        if(a.gpu.ready){return self.LiveDraw(a,xs,ys);}
+        self.cpu_frames+=1;
         Ptr.CallVoid(r.active,33984);Ptr.CallVoid(r.enableAttr,0);Ptr.CallVoid(r.enableAttr,1);
         Ptr.CallVoid(r.enableAttr,2);
         Ptr.CallVoid(r.attrib,0,4,5126,0,44,self.stream);
@@ -151,6 +261,14 @@ pub class Stage{
         return Ptr.CallI32(r.error)==0;
     }
     pub fn Close(){
+        if(!Ptr.IsNull(self.objects)){
+            Ptr.CallVoid(gl.Need("glDeleteBuffers"),2,self.objects);
+            Ptr.CallVoid(gl.Need("glDeleteTextures"),2,Ptr.Add(self.objects,8));
+            Ptr.Free(self.objects);self.objects=Ptr.Null();
+        }
+        if(!Ptr.IsNull(self.scratch)){Ptr.Free(self.scratch);self.scratch=Ptr.Null();self.scratch_size=0;}
+        if(self.live!=0){Ptr.CallVoid(gl.Need("glDeleteProgram"),self.live);self.live=0;}
+        self.revision= -1;
         if(!Ptr.IsNull(self.stream)){Ptr.Free(self.stream);self.stream=Ptr.Null();}
         if(self.program!=0){Ptr.CallVoid(gl.Need("glDeleteProgram"),self.program);self.program=0;}
         self.target.Close();
@@ -158,5 +276,7 @@ pub class Stage{
 }
 pub fn New()->Stage{
     return new Stage{target:gl.New(),stream:Ptr.Null(),capacity:0,program:0,pma:0,draw:gl.Need("glDrawArrays"),
+        live:0,live_pma:0,projection:0,texel:0,revision: -1,objects:Ptr.Null(),vertex_buffer:0,index_buffer:0,
+        weights:0,poses:0,max_texture:0,scratch:Ptr.Null(),scratch_size:0,gpu_frames:0,cpu_frames:0,uploads:0,
         uniform:gl.Need("glUniform1i"),calls:0,centerX:0.0,centerY:0.0,width:1.0,height:1.0};
 }

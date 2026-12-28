@@ -4,7 +4,7 @@
 param(
     [ValidateSet('plan','status','build')][string]$Action='build',
     [string]$Root=(Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
-    [ValidateSet('auto','windows-x64','macos-arm64','macos-x64','linux-x64')][string]$HostPlatform='auto',
+    [ValidateSet('auto','windows-x64','macos-arm64','linux-x64')][string]$HostPlatform='auto',
     [switch]$Force,
     [switch]$PublisherArchives
 )

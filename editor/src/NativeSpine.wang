@@ -75,6 +75,33 @@ fn Publish(from:string,to:string){
     }
     Check(!host.Exists(to) && store.Ok(Sys.FsRename(pending,to)),"Cannot publish "+to);
 }
+fn Previous(engine:string,dir:string)->string{
+    if(!host.PlainDirectory(dir) || !store.Safe(dir)){return "";}
+    let files=Sys.FsWalk(dir);if(!store.Ok(files)){return "";}
+    let n=Json.Len(Json.Get(files,"value"));
+    if(n!=7 && n!=10){return "";}
+    var count:int64=0;var label="0.4.12";if(n==10){label="0.4.11";}
+    for row in store.Read(engine+"/tools/source/spine2d-previous.lock").Split("\n"){
+        let parts=row.Trim().Split(" ");
+        if(parts.Len()!=3 || parts.Get(0)!=label){continue;}
+        let f=dir+"/"+parts.Get(2);
+        if(!Safe(parts.Get(2)) || !store.Safe(f) || !store.File(f) || store.Digest(f)!=parts.Get(1)){return "";}
+        count+=1;
+    }
+    if(count!=n){return "";}return label;
+}
+fn Install(engine:string,code:string,dir:string,previous:string,root:string){
+    if(previous==""){Publish(code,dir);return;}
+    // Finish any cross-volume transfer before touching the project copy.
+    let next=dir+"-next-"+host.NewRoom();Publish(code,next);
+    let backup=root+"/build/spine-"+previous+"-"+host.NewRoom();
+    Check(store.Safe(backup) && store.Ok(Sys.FsMkdirAll(store.Parent(backup))) &&
+        Previous(engine,dir)==previous && store.Ok(Sys.FsRename(dir,backup)),"Cannot back up old Spine modules");
+    if(!store.Ok(Sys.FsRename(next,dir))){
+        Check(store.Ok(Sys.FsRename(backup,dir)),"Restore the previous Spine modules from "+backup);
+        cli.Fail("Unable to install Spine2D modules");
+    }
+}
 pub fn Run(engine:string,args:List<string>){
     let action=cli.Arg(args,1);let root=cli.Project(cli.Arg(args,2));let first=cli.Arg(args,3);
     let importing=action=="import";let select=action=="select";let capture=action=="render";let preview=action=="preview";
@@ -179,26 +206,33 @@ pub fn Run(engine:string,args:List<string>){
     if(importing || select){
         Check(store.Ok(Sys.FsRemove(data+"/play.json")),"Cannot finalize model");
         let code=temp+"/code";Check(store.Ok(Sys.FsMkdir(code)),"Cannot stage game library");
-        for part in ["Runtime","Document","Atlas","Data","Export","Pose","Skel"]{
-            var path=engine+"/src/lib/spine/"+part+".wang";
-            if(part=="Document"){path=engine+"/packages/BlackEngine-Live2D/src/Document.wang";}
-            let body=store.Read(path);Check(body!="","Missing engine module "+part);
-            cli.Write(code+"/"+part+".wang",body.Replace("../../../packages/BlackEngine-Live2D/src/Document.wang","Document.wang"));
+        let adapter=store.Read(engine+"/src/lib/spine/Runtime.wang");
+        Check(adapter.Contains("import spine2d;"),"Missing Spine2D adapter");
+        cli.Write(code+"/Runtime.wang",adapter.Replace("import spine2d;","import \"sdk/src/Spine.wang\" as spine2d;"));
+        let package=engine+"/packages/BlackEngine-Spine2D/";
+        for row in store.Read(engine+"/tools/source/spine2d.lock").Split("\n"){
+            if(row.Trim()==""){continue;}
+            let parts=row.Trim().Split("  ");
+            Check(parts.Len()==2 && Safe(parts.Get(1)),"Invalid Spine2D package inventory");
+            let source=package+parts.Get(1);let out=code+"/sdk/"+parts.Get(1);
+            Size(source,1048576);Copy(source,out);
+            Check(store.Digest(out)==parts.Get(0),"Changed Spine2D file "+parts.Get(1));
         }
+        Check(store.File(code+"/sdk/src/Spine.wang"),"Spine2D module missing");
         let state=Json.Object();store.Text(state,"format","be.spine-scene/1");store.Text(state,"name",name);Json.Put(state,"play",play);
         let next=Json.Stringify(state);Check(next.AsBytes().Len()<=65536,"Oversized Spine selection");
-        let create=Publishable(data,dest);let library=root+"/src/be/spine";let install=Publishable(code,library);
+        let create=Publishable(data,dest);let library=root+"/src/be/spine";let previous=Previous(engine,library);
+        let install=previous!="" || Publishable(code,library);
         Check((old=="" && !host.Exists(selection)) || (old!="" && store.Read(selection)==old),"Selection changed");
-        if(install){Publish(code,library);}if(create){Publish(data,dest);}
+        if(install){Install(engine,code,library,previous,root);}if(create){Publish(data,dest);}
         cli.Write(selection,next);Json.Put(report,"imported",Json.FromBool(create));
     }
     if(preview || capture){
         Check(os.platform()=="macos","Spine native preview requires macOS");
         let output=build.Absolute(first);
         if(capture){Check(store.Safe(output) && !host.Exists(output) && output.EndsWith(".png"),"Choose a new PNG");}
-        let error=store.Run(compiler,["build-bin","src/SpineHost.wang","--backend","native","--no-plugins","-o",temp+"/host"],engine+"/editor");
-        Check(error=="",error);
-        let options:List<string> = List.New();let frame=Sys.Exec(temp+"/host/BlackEngine-Editor",options,data);
+        let renderer=cli.App(engine,"spine2d","SpineHost");
+        let options:List<string> = List.New();let frame=Sys.Exec(renderer,options,data);
         Check(cli.Outcome(frame)=="",cli.Outcome(frame));
         for line in store.Str(frame,"stdout").Split("\n"){if(line.StartsWith("\{")){Json.Put(report,"gpu",Json.Parse(line));}}
         if(capture){Copy(data+"/frame.png",output);store.Text(report,"output",output);store.Text(report,"sha256",store.Digest(output));}

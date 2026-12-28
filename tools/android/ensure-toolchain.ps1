@@ -13,7 +13,7 @@ param(
     [string]$Root=(Split-Path -Parent (Split-Path -Parent $PSScriptRoot)),
     [string]$SdkRoot='',
     [switch]$RequireCached,
-    [ValidateSet('auto','windows-x64','macos-arm64','macos-x64','linux-x64')][string]$HostPlatform='auto'
+    [ValidateSet('auto','windows-x64','macos-arm64','linux-x64')][string]$HostPlatform='auto'
 )
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
@@ -36,7 +36,6 @@ if($HostPlatform -ceq 'auto'){
     $arch=[Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
     if($IsWindows -and $arch -ceq 'x64'){$HostPlatform='windows-x64'}
     elseif($IsMacOS -and $arch -ceq 'arm64'){$HostPlatform='macos-arm64'}
-    elseif($IsMacOS -and $arch -ceq 'x64'){$HostPlatform='macos-x64'}
     elseif($IsLinux -and $arch -ceq 'x64'){$HostPlatform='linux-x64'}
     else{throw "Unsupported Android tooling host: $([Runtime.InteropServices.RuntimeInformation]::OSDescription) / $arch"}
 }
@@ -151,7 +150,6 @@ function Get-JdkPackage {
     $parts=switch($HostPlatform){
         'windows-x64' {@('windows','x64','zip')}
         'macos-arm64' {@('mac','aarch64','tar.gz')}
-        'macos-x64' {@('mac','x64','tar.gz')}
         'linux-x64' {@('linux','x64','tar.gz')}
     }
     $uri="$($manifest.jdk.api)?architecture=$($parts[1])&heap_size=normal&image_type=jdk&jvm_impl=hotspot&os=$($parts[0])&release_type=ga&vendor=eclipse"

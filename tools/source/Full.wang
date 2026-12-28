@@ -8,8 +8,8 @@ import "Build.wang" as build;
 import "Tests.wang" as tests;
 @Version("1")
 
-fn Applications()->List<string>{
-    return ["editor|Editor|editor|src/main.wang|BlackEngine-Editor",
+fn Applications(target:string)->List<string>{
+    let list:List<string> = ["editor|Editor|editor|src/main.wang|BlackEngine-Editor",
         "probe|DesktopRuntimeProbe|editor|tests/DesktopRuntimeProbe.wang|BlackEngine-Editor",
         "agent|AgentCli||src/AgentCli.wang|blackengine",
         "module-pack|ModulePack||src/tools/ModulePack.wang|blackengine",
@@ -19,6 +19,8 @@ fn Applications()->List<string>{
         "mmd-inspect|MmdInspect||src/tools/MmdInspect.wang|blackengine",
         "model|Model|examples/ModelStudio|src/main.wang|model-studio",
         "fetch|WangFetch|../wang/tools/wang-fetch|src/main.wang|wang-fetch"];
+    if(target=="macos-arm64"){list.Push("spine2d|SpineHost|editor|src/SpineHost.wang|BlackEngine-Editor");}
+    return list;
 }
 fn Fonts()->List<string>{return ["NotoSansSC-Regular.ttf","NotoSerifSC-Regular.ttf","OFL-NotoSansSC.txt","OFL-NotoSerifSC.txt"];}
 pub fn Allowed(name:string)->bool{
@@ -61,6 +63,28 @@ pub class Plan{
         Json.Put(r,"files",h.Strings(self.files));Json.Put(r,"install",Json.FromBool(false));return r;
     }
 }
+fn SpineFiles()->List<string>{
+    let entries:List<string> = List.New();
+    for row in h.Read("tools/source/spine2d.lock").Split("\n"){
+        if(row.Trim()==""){continue;}
+        let pair=row.Trim().Split("  ");
+        h.Need(pair.Len()==2 && h.Hex(pair.Get(0),64) && h.Relative(pair.Get(1)),"Invalid Spine2D input");
+        let path=pair.Get(1);
+        h.Need(path=="wang.toml" || path=="LICENSE-Spine-Runtimes.txt" || (path.StartsWith("src/") && path.EndsWith(".wang")),"Unexpected SDK input "+path);
+        entries.Push(row.Trim());
+    }
+    h.Need(entries.Len()>0,"Missing Spine2D inventory");return entries;
+}
+fn LocalManifest(file:string)->string{
+    var path="packages/BlackEngine-Spine2D";
+    if(file=="editor/wang.toml"){path="../"+path;}
+    var text="";var found=false;
+    for line in h.Read(file).Split("\n"){
+        if(line.StartsWith("spine2d = ")){text+="spine2d = \{ path = \""+path+"\" }\n";found=true;}
+        else{text+=line+"\n";}
+    }
+    h.Need(found,"Missing Spine2D package in "+file);return text.Trim()+"\n";
+}
 pub fn Make(target:string)->Plan{
     h.Need(target=="macos-arm64" || target=="windows-x64" || target=="linux-x64" || target=="linux-arm64","Unknown desktop target");
     let windows=target=="windows-x64";var ext="";if(windows){ext=".exe";}
@@ -74,6 +98,7 @@ pub fn Make(target:string)->Plan{
         if(target!="macos-arm64" && (file.StartsWith("platforms/macos/") || file.StartsWith("tools/apple/"))){continue;}
         p.Add(file,true);
     }
+    for line in SpineFiles(){p.Add("packages/BlackEngine-Spine2D/"+line.Split("  ").Get(1),false);}
     for i in 0..p.native.Len(){p.Input(p.native.Get(i as int32));}
     if(windows){
         for name in h.Read("tools/source/windows.txt").Split("\n"){if(name.Trim()!=""){p.Input(name.Trim());}}
@@ -81,7 +106,7 @@ pub fn Make(target:string)->Plan{
             "BlackEngine-Editor.exe","pm/blackengine-PM.exe","pm/pm.html"]{p.Add(name,false);}
     }
     for name in ["be"+ext,"distribution.json","licenses/Wang-MIT.txt","tools/native/inputs.txt",bundle+"/runtime.json",bundle+"/"+gui]{p.Add(name,false);}
-    for row in Applications(){p.Add(bundle+"/bin/"+row.Split("|").Get(1)+ext,false);}
+    for row in Applications(p.target){p.Add(bundle+"/bin/"+row.Split("|").Get(1)+ext,false);}
     for font in Fonts(){p.Add(bundle+"/bin/fonts/"+font,false);}
     return p;
 }
@@ -167,6 +192,10 @@ pub fn Verify(p:Plan,stage:string)->json{
         h.Need(p.seen.GetOr(name.ToLower(),"")==name,"Unlisted member "+name);count+=1;
     }
     h.Need(count==p.files.Len(),"Incomplete distribution inventory");
+    for line in SpineFiles(){
+        let parts=line.Split("  ");let file=stage+"/packages/BlackEngine-Spine2D/"+parts.Get(1);
+        h.Need(Hash(file)==parts.Get(0),"Spine2D package mismatch "+file);
+    }
     let expected=Json.Stringify(Manifest(p,stage));
     h.Need(h.Read(stage+"/distribution.json").Trim()==expected,"Distribution inventory or file digest mismatch");
     let lock=Json.Parse(h.Read(stage+"/"+p.bundle+"/runtime.json"));
@@ -178,7 +207,7 @@ pub fn Verify(p:Plan,stage:string)->json{
         h.Str(lock,"gui.sha256")==Hash(stage+"/"+p.bundle+"/"+p.gui),"GUI archive does not match lock");
     let hash=h.Str(h.Release(),"assets."+p.target+".compilerSha256");
     h.Need(h.Str(lock,"wang.sha256")==hash && h.Str(lock,"target")==p.target && h.Str(lock,"release")==h.Version(),"Unexpected runtime lock");
-    for desc in Applications(){
+    for desc in Applications(p.target){
         let fields=desc.Split("|");let leaf=fields.Get(1)+p.ext;
         h.Need(h.Str(lock,"apps."+fields.Get(0)+".sha256")==Hash(stage+"/"+p.bundle+"/bin/"+leaf),"Invalid application "+leaf);
     }
@@ -191,10 +220,17 @@ pub fn Stage(p:Plan,stage:string,work:string){
     let pin=h.Release();let platform=Json.Parse(h.Read("platforms/runtime.lock.json"));
     h.Need(h.Str(pin,"version")==h.Str(platform,"version") && h.Str(pin,"commit")==h.Str(platform,"commit") &&
         h.Str(pin,"headerSha256")==h.Str(platform,"headerSha256"),"Stale platform runtime lock");
+    let sdk=build.SpineRoot(compiler,false);
     h.Fresh(stage);h.Fresh(work);
+    for line in SpineFiles(){
+        let parts=line.Split("  ");let file=stage+"/packages/BlackEngine-Spine2D/"+parts.Get(1);
+        build.External(sdk+"/"+parts.Get(1),file);
+        h.Need(Hash(file)==parts.Get(0),"Modified Spine2D input "+file);
+    }
     for i in 0..p.inputs.Len(){
         let path=p.inputs.Get(i as int32);let file=stage+"/"+path;
         if(path=="tools/android/PlayerActivity.java"){h.Write(file,StripActivity(h.Read(path)));}
+        else if(path=="wang.toml" || path=="editor/wang.toml"){h.Write(file,LocalManifest(path));}
         else{h.Copy(path,file);}
     }
     var list="";for i in 0..p.native.Len(){list+=p.native.Get(i as int32)+"\n";}
@@ -213,7 +249,7 @@ pub fn Stage(p:Plan,stage:string,work:string){
     let bin=stage+"/"+p.bundle+"/bin";let apps=Json.Object();
     var patch="";
     if(h.Win()){patch=build.Bin(compiler,"","tools/windows/LongPath.wang",work+"/long-path","blackengine");}
-    for desc in Applications(){
+    for desc in Applications(p.target){
         let fields=desc.Split("|");let name=fields.Get(0);let leaf=fields.Get(1)+p.ext;
         let app=build.Bin(compiler,fields.Get(2),fields.Get(3),work+"/"+name,fields.Get(4));
         h.Copy(app,bin+"/"+leaf);build.Executable(bin+"/"+leaf);build.LongPath(patch,bin+"/"+leaf);

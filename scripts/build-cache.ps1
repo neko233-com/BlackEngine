@@ -114,12 +114,28 @@ function Get-BeNativeInputNames {
     return @($names)
 }
 
+# Only the exact Spine2D Git selector can contribute external sources.
+function Get-BeSpineCacheRoot {
+    $homeDir=if($env:WANG_HOME){$env:WANG_HOME}else{"$HOME/.wang"}
+    $key=[Text.Encoding]::UTF8.GetBytes('wang-git-selector-v2b')
+    $url=[Text.Encoding]::UTF8.GetBytes('https://github.com/neko233-com/BlackEngine-Spine2D')
+    $key+=[BitConverter]::GetBytes([uint64]$url.Length)+$url+[Text.Encoding]::UTF8.GetBytes('main')
+    $slot='selector-v2-'+[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData([byte[]]$key))
+    return [IO.Path]::GetFullPath((Join-Path $homeDir "pkg/$slot"))
+}
+
 function Resolve-BeEditorInput([string]$Root,[string]$Gui,[string]$Name) {
-    # No absolute paths or parent segments in the reusable index. The only
-    # non-project roots are the adjacent engine and the verified locked GUI.
+    # Only reviewed engine, GUI and pinned Spine2D sources enter the index.
     if (!$Gui -or !$Name -or $Name -cmatch '(?:\\|[\x00-\x1f:]|//|(?:^|/)\.\.?(?:/|$))') { return $null }
     if ($Name -cmatch '^@gui/(src/[^/]+\.wang|wang\.toml)$') {
         $base=$Gui; $local=$Matches[1]
+    } elseif ($Name -cmatch '^@spine2d/(src/(?:spine2d/|vendor/)?[A-Za-z0-9]+\.wang|wang\.toml)$') {
+        $local=$Matches[1];$base=Get-BeSpineCacheRoot
+        $inventory=Join-Path (Split-Path $Root) 'tools/source/spine2d.lock'
+        if(![IO.File]::Exists($inventory) -or ![IO.Directory]::Exists($base) -or
+           [IO.File]::GetAttributes($base) -band [IO.FileAttributes]::ReparsePoint){return $null}
+        $record=@([IO.File]::ReadAllLines($inventory)|Where-Object {$_.EndsWith('  '+$local,[StringComparison]::Ordinal)})
+        if($record.Count -ne 1){return $null}
     } elseif ($Name -cmatch '^@engine/((?:src|packages)/.+\.wang|packages/[^/]+/wang\.(?:toml|lock))$') {
         $base=[IO.Path]::GetDirectoryName($Root); $local=$Matches[1]
     } elseif ($Name -cmatch '^(src|tests)/.+\.wang$') {
@@ -131,6 +147,7 @@ function Resolve-BeEditorInput([string]$Root,[string]$Gui,[string]$Name) {
         if (![IO.Path]::Exists($path) -or ([IO.File]::GetAttributes($path) -band [IO.FileAttributes]::ReparsePoint)) { return $null }
     }
     if (![IO.File]::Exists($path)) { return $null }
+    if($Name.StartsWith('@spine2d/') -and $record[0] -cne ((Get-BeSha256File $path)+'  '+$local)){return $null}
     return $path
 }
 
@@ -166,6 +183,10 @@ function Get-BeEditorBuildInfo([string]$Wang,[string]$Entry,[string]$Root,[strin
         if ($name.StartsWith('../') -or [IO.Path]::IsPathRooted($name)) {
             $dep=[IO.Path]::GetRelativePath($Gui,$path).Replace('\','/')
             if ($dep -cmatch '^src/') { $name='@gui/'+$dep }
+            elseif ($path.StartsWith((Get-BeSpineCacheRoot)+[IO.Path]::DirectorySeparatorChar,[StringComparison]::Ordinal)){
+                $name='@spine2d/'+[IO.Path]::GetRelativePath((Get-BeSpineCacheRoot),$path).Replace('\','/')
+                [void]$names.Add('@spine2d/wang.toml')
+            }
             else { $name='@engine/'+[IO.Path]::GetRelativePath($engine,$path).Replace('\','/') }
         }
         if ((Resolve-BeEditorInput $Root $Gui $name) -cne $path) { throw "Unreviewed Editor source $file" }

@@ -1,0 +1,78 @@
+// Local-only trusted example. Only validated assets enter the sample directory.
+// The project entry is never compiled, and the game is not a release artifact.
+import "Host.wang" as h;
+import "Build.wang" as build;
+import os;
+@Version("1")
+fn Asset(path:string,limit:int64){
+    h.Safe(path);h.Need(h.File(path) && h.Bytes(path)>0 && h.Bytes(path)<=limit,"Missing or oversized file "+path);
+}
+fn Count(text:string)->int64{
+    h.Need(text!="" && text.Len()<=5,"Expected 1..99999");
+    for i in 0..text.Len(){h.Need("0123456789".Contains(text.Substr(i as int32,1)),"Invalid count");}
+    let n=text.ToI64();h.Need(n>0,"Expected a positive count");return n;
+}
+pub fn Run(args:List<string>){
+    h.Need(h.Target()=="macos-arm64","The local presenter requires Apple Silicon macOS");
+    let compiler=h.GetWang(false);build.SpineRoot(compiler,false);build.GetBeGuiRoot(build.GuiPin("editor"));
+    let root=h.Local(h.Arg(args,2));let selection=root+"/spine.scene.json";
+    Asset(root+"/blackengine.project.json",4194304);Asset(selection,65536);
+    h.Need(h.Str(Json.Parse(h.Read(root+"/blackengine.project.json")),"format")=="blackengine.project/1","Expected a game project");
+    let scene=Json.Parse(h.Read(selection));let key=h.Str(scene,"name");
+    let play=Json.Get(scene,"play");let model=h.Str(play,"file");
+    h.Need(h.Str(scene,"format")=="be.spine-scene/1" && h.Relative(key) && !key.Contains("/") &&
+        (model=="model.skel" || model=="model.json"),"Expected a selected Spine model");
+    let source=root+"/assets/spine/"+key;
+    Asset(source+"/"+model,16777216);Asset(source+"/model.atlas",8388608);Asset(root+"/assets/sprites.png",4194304);
+    var frames:int64=0;var cycle:int64=0;var bench=false;var proof="";var wav="";
+    var width:int64=1280;var height:int64=720;var i:int32=3;
+    let seen:Map<string,bool> = Map.New();
+    while(i<args.Len()){
+        let flag=args.Get(i);let value=h.Arg(args,i+1);i+=2;
+        h.Need(!seen.Has(flag) && value!="","Invalid option "+flag);seen.Set(flag,true);
+        if(flag=="--verify"){proof=h.Local(value);h.Safe(proof);h.Need(!h.Exists(proof) && args.Len()==5,"Choose one new proof directory");}
+        else if(flag=="--frames"){frames=Count(value);}
+        else if(flag=="--cycle"){cycle=Count(value);}
+        else if(flag=="--voice"){wav=h.Local(value);Asset(wav,67108864);h.Need(wav.ToLower().EndsWith(".wav"),"Expected a WAV file");}
+        else if(flag=="--benchmark"){bench=true;frames=Count(value);}
+        else if(flag=="--size"){
+            h.Need(["1280x720","1600x900","1920x1080"].Contains(value),"Expected a landscape window size");
+            width=value.Split("x").Get(0).ToI64();height=value.Split("x").Get(1).ToI64();
+        }else{h.Fail("Unknown arena option "+flag);return;}
+    }
+    if(bench){h.Need(frames>=10 && !seen.Has("--frames") && !seen.Has("--size"),"Benchmark sets its own time and dimensions");}
+    if(proof!=""){frames=360;cycle=90;}
+    let work="build/spine-arena/"+ToString(Time.NowMs());h.Fresh(work);let dir=work+"/data";
+    h.Copy(root+"/assets/sprites.png",dir+"/sprites.png");
+    h.Copy(source+"/"+model,dir+"/spine/"+model);h.Copy(source+"/model.atlas",dir+"/spine/model.atlas");
+    // In a text atlas the first non-empty line of each section is a page.
+    var page=true;var bytes:int64=0;var pages:int32=0;
+    for row in h.Read(source+"/model.atlas").Split("\n"){
+        let name=row.Trim();
+        if(name==""){page=true;continue;}if(!page){continue;}page=false;
+        h.Need(h.Relative(name) && name.ToLower().EndsWith(".png"),"Invalid page");
+        let path=source+"/"+name;Asset(path,67108864);bytes+=h.Bytes(path);pages+=1;
+        h.Need(pages<=32 && bytes<=134217728,"Spine atlas too large");h.Copy(path,dir+"/spine/"+name);
+    }
+    h.Write(dir+"/spine/play.json",Json.Stringify(play));if(wav!=""){h.Copy(wav,dir+"/voice.wav");}
+    let cfg=Json.Object();
+    for flag in ["spine","spineOnly","importedSpine"]{Json.Put(cfg,flag,Json.FromBool(true));}
+    Json.Put(cfg,"voice",Json.FromBool(wav!=""));Json.Put(cfg,"capture",Json.FromBool(proof!=""));
+    Json.Put(cfg,"benchmark",Json.FromBool(bench));Json.Put(cfg,"cycle",Json.FromI64(cycle));
+    Json.Put(cfg,"frames",Json.FromI64(frames));Json.Put(cfg,"width",Json.FromI64(width));Json.Put(cfg,"height",Json.FromI64(height));
+    h.Write(dir+"/view.json",Json.Stringify(cfg));
+    let exe=build.Bin(compiler,"editor","src/PresenterArena.wang",work+"/host","BlackEngine-Editor");
+    let output=h.Run(h.Absolute(exe),[],h.Absolute(dir));var text="";
+    for row in output.Split("\n"){if(row.StartsWith("\{")){text=row.Trim();}}
+    h.Need(text!="","No presenter report");let report=Json.Parse(text);h.Need(h.Ok(report),"Presenter failed");
+    if(proof!=""){
+        h.Need(Json.AsI64(Json.Get(report,"frames"))==360 && Json.AsI64(Json.Get(report,"spine"))==4,"Incomplete replay");
+        h.Fresh(proof);
+        for k in 0..4{let name="style"+ToString(k)+".png";h.Copy(dir+"/"+name,proof+"/"+name);}
+        h.Text(report,"output",proof);
+    }else{
+        let ms=Json.AsI64(Json.Get(report,"ms"));let total=Json.AsI64(Json.Get(report,"frames"));
+        if(ms>0){Json.Put(report,"fps",Json.FromF64((total as float64)*1000.0/(ms as float64)));}
+    }
+    h.Need(h.Ok(Sys.FsRemoveAll(work)),"Could not close local arena scratch directory");h.Print(report);
+}

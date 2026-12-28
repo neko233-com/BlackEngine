@@ -10,7 +10,7 @@ function Assert([bool]$condition,[string]$message){if(!$condition){throw $messag
 $sourcePin=Get-BeEmbedSource (Join-Path (Split-Path $root) 'wang') (Get-Wang)
 try{
     if(!(Test-Path -LiteralPath $builder -PathType Leaf)){throw 'Missing managed wang-embed build wrapper'}
-    foreach($hostPlatform in 'windows-x64','macos-arm64','macos-x64','linux-x64'){
+    foreach($hostPlatform in 'windows-x64','macos-arm64','linux-x64'){
         $raw=& $builder -Action plan -Root $run -HostPlatform $hostPlatform
         $plan=$raw|ConvertFrom-Json -AsHashtable -DateKind String
         Assert ($plan.format -ceq 'be.android-embed/1') "Unexpected embed plan format for $hostPlatform"

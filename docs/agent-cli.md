@@ -8,7 +8,7 @@
 
 ## 批量资源与平台切换
 
-用 `be spine import PROJECT FILE --name Host` 导入 JSON、SKEL 或 ATLAS 以及配套的图集页。Wang 在本地求解复杂约束和物理。官方运行库只供独立测试使用。用 `be spine inspect PROJECT --details` 列出动作、皮肤和插槽。Mac 上可运行 `be spine arena PROJECT` 单独验证左下角 Spine 主播，N 切动作，C 换装，E 眨眼，M 切口型。游戏代码使用 `src/be/spine/Runtime.wang`，见 [Spine 接入指南](Spine.md)。
+用 `be spine import PROJECT FILE --name Host` 导入 JSON、SKEL 或 ATLAS 以及配套的图集页。Wang 在本地求解复杂约束和物理。官方运行库只供独立测试使用。用 `be spine inspect PROJECT --details` 列出动作、皮肤和插槽。源码目录运行 `../wang/target/release/wang run tools/be.wang -- spine arena examples/Spine2D` 验证 Mac 左下角主播，N 切动作，C 换装，E 眨眼，M 切口型。游戏代码使用 `src/be/spine/Runtime.wang`，见 [Spine 接入指南](Spine.md)。
 
 Live2D 默认关闭。Mac 使用 `be live2d arena PROJECT` 运行左下角单主播示例，V 切换 Live2D 和 Spine，Q 切换着色器，1 至 3 切换弹道。用 `be live2d scene PROJECT MODEL [MODEL ...]` 生成多角色 GameObject 接口，用 `be player android|ios PROJECT OUT` 在 macOS 发行包中构建。Android 和 iOS 游戏可在 gameplay.wang 中导入 `live2d`，声明 `Session.avatar: live2d.Controller`，用 `live2d.Actor()` 创建控制器并调用 `Load`、`Play`、`Set` 和 `PhysicsEnabled`。`be package enable PROJECT live2d --model assets/hero/hero.model3.json` 自动准备开源解释器。用 `be live2d render PROJECT NEW.png --param ParamAngleX=20` 读回透明 PNG，`be live2d preview PROJECT` 打开原生窗口，`be live2d export PROJECT NEW_DIRECTORY` 导出独立播放器。只读参数检查仍可直接用 `be asset live2d PROJECT ASSET --sample 500`。见 [Live2D](../packages/BlackEngine-Live2D/README.md)。
 

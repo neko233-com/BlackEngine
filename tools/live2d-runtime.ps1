@@ -13,7 +13,6 @@ $webHash='48ce3fcad8e420c4870d4c7895bafa490527dec21901f965b3ac158554f5de79'
 $mobileHash='56387c85c5978da63e364492bb50ecd4220f9998e27a376691d15c1de51c3913'
 $native=@{
     'macos-arm64'=@('dll/macos/arm64/libPurismCore.1.1.0.dylib','bd122384f172118d458c119cc2c8a7a48beef4a3b1e06f2d9bf51542a297dcd5')
-    'macos-x64'=@('dll/macos/x86_64/libPurismCore.1.1.0.dylib','b7963db610cebe8f458b2356061e56aca32f2a4e812fc0cc79576c1626d49f95')
     'windows-x64'=@('dll/windows/x86_64/PurismCore.dll','261c484adfea81cf59eb2aaa051b55be3a8576567b7285c770c194a79df4f6af')
     'windows-arm64'=@('dll/windows/arm64/PurismCore.dll','e412639f6b2f2f97dc14d95ad9a06791f757e87b05e18f525d5113381d86d95f')
     'linux-x64'=@('dll/linux/x86_64/libPurismCore.so.1.1.0','237b36498e85d8e5fe0278418af93b794a063e2a96dc17409a3058eaf4ec90e4')
