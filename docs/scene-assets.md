@@ -9,9 +9,9 @@
 参考 [可运行的 PNG 与 WAV 宿主](../packages/asset-library/examples/SceneReadback.wang) 和 [接口](interface-lock.md#2026-12-22-跨场景资源释放)。以下片段中 `map`、`bag` 已成功载入，`cache` 实现 `scene.Host`。每个 Store 始终使用同一个缓存，所有操作在同一线程串行执行。
 
 ```wang
-let s = scene.Create();
+const s = scene.Create();
 Assert(scene.Load(s,"main",map,["terrain","select"],cache));
-let sound = scene.Handle(s,"main","select");
+const sound = scene.Handle(s,"main","select");
 if (!scene.Load(s,"main",bag,["items","select"],cache)) {
     Io.Println(scene.LastError(s));
     // 当前仍是地图，可以再次尝试。

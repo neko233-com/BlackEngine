@@ -19,7 +19,7 @@ OpenGL 左下为原点。所有纹理与当前输出同尺寸，像素中心 UV 
 
 ## 历史生命周期
 
-每个视图持有一个 `let h=fx.NewHistory();`。每次提交前调用 `let valid=h.Begin(width,height,camera,frame,enabled);`。宽高、相机代号和渲染帧号均为 int64，帧号从 0 或正数开始。把返回值作为 uTune.w。首次、尺寸或相机变化、跳帧、重复帧、未提交的上一帧、关闭后恢复都会拒绝旧历史。正常绘制并完成纹理交换后才调用 `h.Commit();`，失败时不提交。切镜头、场景重载、投影突变或附件重建时主动调用 `h.Reset();`。
+每个视图持有一个 `const h=fx.NewHistory();`。每次提交前调用 `const valid=h.Begin(width,height,camera,frame,enabled);`。宽高、相机代号和渲染帧号均为 int64，帧号从 0 或正数开始。把返回值作为 uTune.w。首次、尺寸或相机变化、跳帧、重复帧、未提交的上一帧、关闭后恢复都会拒绝旧历史。正常绘制并完成纹理交换后才调用 `h.Commit();`，失败时不提交。切镜头、场景重载、投影突变或附件重建时主动调用 `h.Reset();`。
 
 禁用时间效果时传 `enabled=false`，仍可单独使用空间滤波。完全关闭时还需令空间强度为 0 或跳过绘制并重置历史。运动向量需包含相机、角色与采样抖动的实际位移。共用位移只适用于全画面一致的移动。库不生成速度场、抖动序列或几何可见性信息。
 
@@ -27,7 +27,7 @@ OpenGL 左下为原点。所有纹理与当前输出同尺寸，像素中心 UV 
 
 用 `fx.NewImage(width,height)` 建立两个参考帧。以 `image.Set(x,y,r,g,b,depth)` 写入 0 到 1 的 RGB，或用同签名的 `SetLinear` 写入 0 到 65504 的线性 RGB。未写像素深度默认 -1。每边最多 4096 且总计至多 2,097,152 像素，超出返回零尺寸图像。此限制仅适用于 CPU 参考帧。
 
-复用 `let p=fx.NewPixel();`，调用 `p.Resolve(current,history,x,y,dx,dy,spatial,temporal,threshold,valid)`，返回 true 时读取 `p.r`、`p.g`、`p.b`、`p.depth`。是否实际采用历史由 `p.accepted` 指示。输入位置或调参越界时返回 false。分辨率不匹配时仅拒绝历史。Begin、Commit、Reset、Resolve 复用已有状态与标量，不在采样时创建图像或列表。
+复用 `const p=fx.NewPixel();`，调用 `p.Resolve(current,history,x,y,dx,dy,spatial,temporal,threshold,valid)`，返回 true 时读取 `p.r`、`p.g`、`p.b`、`p.depth`。是否实际采用历史由 `p.accepted` 指示。输入位置或调参越界时返回 false。分辨率不匹配时仅拒绝历史。Begin、Commit、Reset、Resolve 复用已有状态与标量，不在采样时创建图像或列表。
 
 `tests/PostFX.test.wang` 的 PostMotionAndClamp 以 3×3 图像、中心 UV (0.5,0.5)、速度 (1/3,1/3)、uTune (0,0.5,0.02,1) 演示深度合格但红色超界的历史样本，预期 RGBA 为 (0.6,0.65,0.6,0.5)。对照 GPU 时应使用纹理实际量化后的输入，并考虑目标格式的舍入。
 

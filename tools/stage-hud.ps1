@@ -41,10 +41,10 @@ if($drawing){
     }else{''}
     $label=if($Development){'edge.label'}else{'""'}
     [void]$body.AppendLine(@"
-    let strokes=$session.debug;
+    const strokes=$session.debug;
     $messages
     for i in 0..strokes.count{
-        let edge=strokes.lines.Get(i as int32);
+        const edge=strokes.lines.Get(i as int32);
         if($guard){
 $screen
             hud.Line(edge.x,edge.y,edge.z,edge.u,edge.v,edge.w,edge.rgb,$label);
@@ -83,14 +83,14 @@ foreach($node in $doc.nodes){
 }
 if($objects){
     [void]$body.AppendLine(@"
-    let world=$session.objects;
+    const world=$session.objects;
     for i in 0..world.items.Len(){
-        let n=world.items.Get(i as int32);
+        const n=world.items.Get(i as int32);
         if(n.kind!="empty" && n.kind!="cube" && n.kind!="plane" && n.kind!="pyramid"){
             hud.Node(n.handle,n.parent,n.kind,n.active,n.x,n.y,n.sx,n.sy,n.width,n.height,n.color,n.text);
         }
     }
-    let output=hud.Finish();
+    const output=hud.Finish();
     if(hud.changed>0 && world.Alive(hud.changed)){
         world.Get(hud.changed).SetValue(hud.value);
     }
@@ -106,7 +106,7 @@ foreach($name in 'runtime/PlayerHud.wang','ui/DateTimePicker.wang','ui/ProgressB
 $source='import "runtime/PlayerHud.wang" as be_hud;'+[Environment]::NewLine+$source+@"
 
 pub fn project_hud_open(now:int64)->be_hud.Hud{
-    let hud=be_hud.New(now);
+    const hud=be_hud.New(now);
     hud.Camera($camera);
     return hud;
 }

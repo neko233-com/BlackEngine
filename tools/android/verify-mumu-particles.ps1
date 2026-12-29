@@ -98,7 +98,7 @@ function New-Reference {
 import "src/particles/PlayerEmitter.wang" as emitter;
 @Version("1")
 fn main() {
-    let e = emitter.Create(233, false, 24, 48, 48, 0, 1000, 0, 16758861);
+    const e = emitter.Create(233, false, 24, 48, 48, 0, 1000, 0, 16758861);
     Io.Println(emitter.Hash(e));
     var i: int64 = 0;
     while (i < 1024) {

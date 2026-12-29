@@ -7,7 +7,8 @@
 在 BlackEngine 根目录用 pwsh 7.5+、Wang release CLI 和 Android 原生打包工具链。只构建自己信任的源码。
 
 ```powershell
-$env:WANG_EXE=(Get-Item ../wang/target/release/wang.exe).FullName
+. ./tools/wang.ps1
+$env:WANG_EXE = Get-Wang
 pwsh -NoProfile -File tools/player.ps1 android -PreviewOnly -Project D:/Games/A -CompareProject D:/Games/B
 ```
 

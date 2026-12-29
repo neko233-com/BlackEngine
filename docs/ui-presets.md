@@ -17,12 +17,12 @@ import ui;
 
 @Test
 fn TrackQuest(){
-    let m=ui.Minimap(8192,8192,128);
+    const m=ui.Minimap(8192,8192,128);
     Assert(m.ok);
     Assert(ui.Mark(m,41,2,4096,4096));
     Assert(ui.View(m,20,60,256,256,4096,4096,4000));
     AssertEq(ui.Query(m),1);
-    let marker=m.markers.Get(m.visible.Get(0));
+    const marker=m.markers.Get(m.visible.Get(0));
     AssertEq(marker.id,41);
     AssertEq(ui.Pick(m,148,188,4),41);
     Assert(ui.Filter(m,2,false));
@@ -35,7 +35,7 @@ fn TrackQuest(){
 1. `Minimap(worldW,worldH,cellSize)` 按世界单位分桶。世界从左上角 (0,0) 开始，右、下界不包含在内。尺寸为 1 至 10⁹ 的整数，最多 1,048,576 个桶。若 `ok` 为 false，请检查尺寸或增大分桶边长。
 2. `Mark(m,id,kind,worldX,worldY)` 使用稳定的正整数 ID。重复传入同一 ID 会移动标记并更新类别。`Unmark(m,id)` 删除并回收槽位。`Filter(m,kind,enabled)` 切换类别 0 至 31。可通过 `m.colors.Set(类别索引,0xRRGGBB)` 配置颜色。
 3. `View(m,x,y,w,h,centerX,centerY,zoom)` 的前四个数是屏幕像素，中心是世界坐标。缩放值 1000 显示全图，4000 放大四倍，最大 1000000。靠近边缘时自动限制取景区。地图贴图分别铺满两轴，如需保持比例，应由应用按世界宽高比设置视口。
-4. `Query(m)` 刷新 `m.visible:List<int32>`。原先列表直接保存 `Marker`，现在保存槽位索引。用 `let p=m.markers.Get(m.visible.Get(i));` 获取当前投影。标记的 `wx/wy` 为世界坐标，`x/y` 为屏幕坐标。只扫描取景区相交的桶，`visited` 与 `scanned` 记录上次计算的桶数和候选点数。跨帧追踪只保留 `p.id`。移动、增删标记、筛选、修改视口或重建地图后重新查询，旧索引可能被其他标记复用。全图模式会扫描所有桶，高密度热点仍需遍历对应桶中的全部标记。
+4. `Query(m)` 刷新 `m.visible:List<int32>`。原先列表直接保存 `Marker`，现在保存槽位索引。用 `const p=m.markers.Get(m.visible.Get(i));` 获取当前投影。标记的 `wx/wy` 为世界坐标，`x/y` 为屏幕坐标。只扫描取景区相交的桶，`visited` 与 `scanned` 记录上次计算的桶数和候选点数。跨帧追踪只保留 `p.id`。移动、增删标记、筛选、修改视口或重建地图后重新查询，旧索引可能被其他标记复用。全图模式会扫描所有桶，高密度热点仍需遍历对应桶中的全部标记。
 5. `WorldX(m,x)` 和 `WorldY(m,y)` 将像素映射回世界坐标，越界返回 -1。`Pick(m,x,y,radius)` 在可见列表中按像素距离取最近标记，同距选较小 ID，未命中返回 0。
 
 ## 状态条与背包
@@ -53,9 +53,9 @@ fn TrackQuest(){
 已有帧缓冲可在图像所有者的同一局部作用域内直接创建零拷贝画布。源贴图和目标画布要分开，不要将局部包装对象返回或交给更长寿命的对象。示例见 [Preview.wang](../packages/ui-presets/examples/Preview.wang)。
 
 ```wang
-let img=image.ImageNew(640,360);
-let dst=new ui.Surface{ok:img.rgb.Len()==img.w*img.h*3,w:img.w,h:img.h,rgb:img.rgb};
-let h=ui.Hud(94,100,46,80);
+const img=image.ImageNew(640,360);
+const dst=new ui.Surface{ok:img.rgb.Len()==img.w*img.h*3,w:img.w,h:img.h,rgb:img.rgb};
+const h=ui.Hud(94,100,46,80);
 Assert(ui.PaintHud(dst,h,326,88,280,11,29));
 ```
 

@@ -101,7 +101,8 @@ file's native rate.
 ## Verification
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\release\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w test tests\AudioWav.test.wang --quiet          # VM
 & $w test tests\AudioWav.test.wang --native --quiet # native AOT
 ```

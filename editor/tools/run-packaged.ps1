@@ -23,7 +23,7 @@ $prior=$env:WANG_EXE
 # Opening the prebuilt Editor does not require the compiler. Use a separately
 # provisioned compiler only after verifying the workspace's published pin.
 $cli=& "$root/tools/wang-compiler.ps1" -Action Status | ConvertFrom-Json
-if ($cli.installed -and !$prior) { $env:WANG_EXE=Resolve-EditorCompiler $cli.wangExe }
+if ($cli.installed -and !$prior) { $env:WANG_EXE=Resolve-PublishedEditorCompiler $cli.wangExe }
 Push-Location -LiteralPath $projectRoot
 try{
     Invoke-BeProcess $binary @('--engine',$root,'--project',$projectRoot) 28800 -SlotWaitSeconds 30 -EditorShell

@@ -8,12 +8,12 @@
 
 ```wang
 import "../src/Docktree.wang" as dock;
-@version("1")
+@Version("1")
 
 fn preview(current:dock.Tree,candidate:dock.Tree,w:int64,h:int64)->bool{
     dock.copy(candidate,current);
     if(!dock.transfer(candidate,"Console","Scene","bottom","")){return false;}
-    let tools=dock.owner(candidate,"Console");
+    const tools=dock.owner(candidate,"Console");
     if(!dock.transfer(candidate,"Agent",tools,"tab","Console")){return false;}
     return dock.arrange(candidate,0,56,w,h-84);
 }

@@ -77,11 +77,11 @@ pwsh -NoProfile -File ../BlackEngine-Wwise/tools/test.ps1
 import "../src/tools/SdkMacros.wang" as macros;
 
 // 常用查询
-let all = macros.AllMacros();              // 9 项字典序宏名
-let mask = macros.BitOf("SDK_TAPTAP");     // 32
-let ok = macros.ValidateForPlatform(names, "taptap");
-let canonical = ok.Canonical;              // "SDK_TAPTAP"
-let enabled = ok.Enabled;                  // List<string>
+const all = macros.AllMacros();              // 9 项字典序宏名
+const mask = macros.BitOf("SDK_TAPTAP");     // 32
+const ok = macros.ValidateForPlatform(names, "taptap");
+const canonical = ok.Canonical;              // "SDK_TAPTAP"
+const enabled = ok.Enabled;                  // List<string>
 ```
 
 状态全部经参数显式传递；模块无顶层 `var` 全局，不持有跨调用可变单例。

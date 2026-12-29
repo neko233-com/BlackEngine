@@ -19,9 +19,9 @@ iv = { path = "../BlackEngine/packages/image-view" }
 在工作目录内准备受信任的媒体，初始化一次并保存状态。下面是[验证程序](tests/Decode.wang)中的用法，`hud` 由应用提供。
 
 ```wang
-let movie=video.player("movies/intro.mp4");
+const movie=video.player("movies/intro.mp4");
 if(movie.clip.error!=""){Panic(movie.clip.error);}
-let shape=iv.view();
+const shape=iv.view();
 shape.circle=true;
 ```
 

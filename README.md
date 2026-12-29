@@ -49,16 +49,16 @@ BlackEngine 是以 Wang 编写的 2D/3D 游戏引擎、原生编辑器和工具�
 
 用 [PM 工作台](editor/README.md#pm-工作台与设计参考图)安排功能和美术交付。项目 `PM/` 与 `assets/` 同级，`assets/` 下以 `_` 开头的文件或目录可预览且不入包。
 
-源码命令由 [Wang 入口](tools/be.wang) 执行。以下示例在仓库根目录运行。Windows 使用 `wang.exe`。
+源码命令由 [Wang 入口](tools/be.wang) 执行。先将最新全局 Wang 加入 PATH，在仓库根目录运行。Windows 使用 `wang.exe`。
 
 ```sh
-../wang/target/release/wang run tools/be.wang -- dev
-../wang/target/release/wang run tools/be.wang -- impact src/tools/ModulePolicy.wang
-../wang/target/release/wang run tools/be.wang -- test module_policy
-../wang/target/release/wang run tools/be.wang -- build
+wang run tools/be.wang -- dev
+wang run tools/be.wang -- impact src/tools/ModulePolicy.wang
+wang run tools/be.wang -- test module_policy
+wang run tools/be.wang -- build
 ```
 
-编辑器和制包要求 [锁定发行版](editor/wang-release.json) 的编译器和宿主库。若同级仓的 Release 摘要不同，将 `WANG_EXE` 设为锁定编译器的绝对路径。也可将入口编译为独立工具。以下命令使用已配置的 `WANG_EXE`。
+源码开发默认使用全局 Wang。可用 `WANG_EXE` 指定编译器，路径无效时直接报错。正式制包仍校验[锁定发行版](editor/wang-release.json)的编译器和宿主库摘要。以下示例在制包前使用已配置的发行版路径 `WANG_EXE`。
 
 ```sh
 "$WANG_EXE" build-bin tools/be.wang --backend native --no-plugins -o build/cli

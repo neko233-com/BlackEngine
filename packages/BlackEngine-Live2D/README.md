@@ -58,14 +58,14 @@ pub class Session {
 在 start 中构造场景，把 `actors` 传给 `new Session { avatar: actors, ... }`。句柄由场景分配，0 代表根节点或创建失败。把句柄保存在游戏状态里，删除其他对象后重新用 Index 查行。
 
 ```wang
-let actors = liveScene.New();
-let hero = actors.Spawn("hero", "assets/hero/hero.model3.json", 0, false);
-let guide = actors.Spawn("guide", "assets/guide/guide.model3.json", 0, false);
+const actors = liveScene.New();
+const hero = actors.Spawn("hero", "assets/hero/hero.model3.json", 0, false);
+const guide = actors.Spawn("guide", "assets/guide/guide.model3.json", 0, false);
 Assert(hero > 0 && guide > 0);
 actors.objects.Get(hero).Position(0.32, 0.5, 0.0);
 actors.objects.Get(guide).Position(0.68, 0.5, 0.0);
-let first = actors.nodes.Get(actors.Index(hero));
-let second = actors.nodes.Get(actors.Index(guide));
+const first = actors.nodes.Get(actors.Index(hero));
+const second = actors.nodes.Get(actors.Index(guide));
 first.Order(2, -1);
 second.Order(4, -1);
 first.actor.Play("Idle", 0);
@@ -84,9 +84,9 @@ second.actor.PhysicsEnabled(false);
 在上面的场景中调用 Presenter 创建 UI 主播。下面的三个数字分别为左边距占屏宽的比例、下边距占屏高的比例和模型高度占屏高的比例。画面旋转或改变窗口尺寸时会重新计算位置。主播不跟随世界相机，默认排在其他精灵和角色之后。
 
 ```wang
-let id = actors.Presenter("主播", "assets/hero/hero.model3.json", 0.02, 0.01, 0.48);
+const id = actors.Presenter("主播", "assets/hero/hero.model3.json", 0.02, 0.01, 0.48);
 Assert(id > 0);
-let host = actors.nodes.Get(actors.Index(id));
+const host = actors.nodes.Get(actors.Index(id));
 host.Mouth(0.6, 0.3);
 host.BindExpression("Smile", 0.8);
 ```
@@ -123,7 +123,7 @@ pub class Session {
 }
 
 pub fn start(speed: int64) -> Session {
-    let a = live2d.Actor();
+    const a = live2d.Actor();
     Assert(a.Load("assets/hero/hero.model3.json"));
     Assert(a.Place(0.75, 0.5, 0.85));
     a.PhysicsEnabled(true);
@@ -210,17 +210,17 @@ import live2d;
 
 @Test
 fn FlagAtHalfSecond() {
-    let p=live2d.New();
-    let files:List<string> = List.New();
+    const p=live2d.New();
+    const files:List<string> = List.New();
     files.Push("kite.moc3");
     files.Push("cloth.png");
     files.Push("wind.motion3.json");
-    let manifest=r#"{"Version":3,"FileReferences":{"Moc":"kite.moc3","Textures":["cloth.png"],"Motions":{"Wind":[{"File":"wind.motion3.json"}]}}}"#;
+    const manifest=r#"{"Version":3,"FileReferences":{"Moc":"kite.moc3","Textures":["cloth.png"],"Motions":{"Wind":[{"File":"wind.motion3.json"}]}}}"#;
     Assert(p.LoadModel(manifest,files));
-    let wind=r#"{"Version":3,"Meta":{"Duration":1,"Fps":30,"Loop":true,"CurveCount":1,"TotalSegmentCount":1,"TotalPointCount":2},"Curves":[{"Target":"Parameter","Id":"Flag","Segments":[0,0,0,1,8]}]}"#;
+    const wind=r#"{"Version":3,"Meta":{"Duration":1,"Fps":30,"Loop":true,"CurveCount":1,"TotalSegmentCount":1,"TotalPointCount":2},"Curves":[{"Target":"Parameter","Id":"Flag","Segments":[0,0,0,1,8]}]}"#;
     Assert(p.LoadMotion(wind));
     Assert(p.LoadExpression(r#"{"Type":"Live2D Expression","Parameters":[{"Id":"Flag","Value":2}]}"#));
-    let pose=live2d.Parameters();
+    const pose=live2d.Parameters();
     Assert(pose.Sample(p.motion,0.5));
     Assert(pose.Apply(p.expression,0.5));
     AssertEq(pose.Get("Flag"),5.0);

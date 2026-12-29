@@ -93,7 +93,8 @@ Linux 未验证 / 被环境卡住（不冒充通过）：
 ### 3.2 Windows x64（历史记录）
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src\platform\*.wang
 & $w check src\DemoPlatform.wang
 & $w test . -j 4

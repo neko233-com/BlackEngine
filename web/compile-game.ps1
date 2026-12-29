@@ -68,13 +68,13 @@ try {
         $count=if ($MiniGame) { 'protocol.DecodeTape().Len()' } else { '1' }
         $startup=@"
 api.project_logs($mask);
-    let session = api.project_create();
+    const session = api.project_create();
     Io.Print(api.project_logs($mask));
     Io.Println("BE-LOG-FRAME/1");
-    let history = steps.Len() - $count;
+    const history = steps.Len() - $count;
 "@
-        $Body=$Body.Replace('let session = api.project_create();',$startup)
-        $Body=$Body.Replace('let step = steps.Get(i);',"if (history > 0 && i == history) { api.project_logs($mask); }`n        let step = steps.Get(i);")
+        $Body=$Body.Replace('const session = api.project_create();',$startup)
+        $Body=$Body.Replace('const step = steps.Get(i);',"if (history > 0 && i == history) { api.project_logs($mask); }`n        const step = steps.Get(i);")
         return $Body.TrimEnd().TrimEnd('}')+"`n    Io.Print(api.project_logs($mask));`n}`n"
     }
     if ($ProjectGameplay) {
@@ -88,12 +88,12 @@ api.project_logs($mask);
 @'
     var i: int32 = 0;
     while (i < steps.Len()) {
-        let step = steps.Get(i);
+        const step = steps.Get(i);
         api.project_frame(session, step.ticks, step.buttons);
         i += 1;
     }
     if (steps.Len() == 0) { api.project_frame(session, 0, 0); }
-    let poses = protocol.ZeroPose();
+    const poses = protocol.ZeroPose();
     i = 0;
     while (i < 68) { poses.Set(i, api.project_frame_value(session, i)); i += 1; }
 '@
@@ -102,7 +102,7 @@ api.project_logs($mask);
     var i: int32 = 0;
     var poses = protocol.ZeroPose();
     while (i < steps.Len()) {
-        let step = steps.Get(i);
+        const step = steps.Get(i);
         poses = api.project_frame(session, step.ticks, step.buttons);
         i += 1;
     }
@@ -112,7 +112,7 @@ api.project_logs($mask);
         $spriteBody = ''
         if ($Sprites -and $versioned) {
             $spriteBody = @'
-    let batchLen = api.project_sprites(session, 1920, 1080);
+    const batchLen = api.project_sprites(session, 1920, 1080);
     var line = "BE-SPRITES/1 " + ToString(batchLen / 8);
     i = 0;
     while (i < batchLen) { line = line + " " + ToString(api.project_sprite_value(session, i)); i += 1; }
@@ -120,7 +120,7 @@ api.project_logs($mask);
 '@
         } elseif ($Sprites) {
             $spriteBody = @'
-    let batch = api.project_sprites(session, 1920, 1080);
+    const batch = api.project_sprites(session, 1920, 1080);
     var line = "BE-SPRITES/1 " + ToString(batch.Len() / 8);
     i = 0;
     while (i < batch.Len()) { line = line + " " + ToString(batch.Get(i)); i += 1; }
@@ -139,10 +139,10 @@ import "PlayerGeometry.wang" as api;
 import "WebGameProtocol.wang" as protocol;
 @Version("1")
 fn main() {
-    let input = protocol.ReadInput();
-    let added: List<protocol.GameStep> = [new protocol.GameStep { ticks: input.ticks, buttons: input.buttons }];
-    let steps = protocol.AppendFrameTape("be-game.tape", added);
-    let session = api.project_create();
+    const input = protocol.ReadInput();
+    const added: List<protocol.GameStep> = [new protocol.GameStep { ticks: input.ticks, buttons: input.buttons }];
+    const steps = protocol.AppendFrameTape("be-game.tape", added);
+    const session = api.project_create();
 $frameBody
     Io.Println(protocol.PoseLine(poses));
 $idleBody
@@ -161,13 +161,13 @@ $spriteBody
         Sys.FsWriteText("be-hud.date",ToString(input.ticks/2));
         ticks=0;click=0;
     }
-    let seed=Json.AsString(Json.Get(Sys.FsReadText("be-hud.date"),"value")).ToI64();
-    let hud=api.project_hud_open(seed/4);
-    let extent=((seed%4*16384+$Width)*16384+$Height)*268435456;
+    const seed=Json.AsString(Json.Get(Sys.FsReadText("be-hud.date"),"value")).ToI64();
+    const hud=api.project_hud_open(seed/4);
+    const extent=((seed%4*16384+$Width)*16384+$Height)*268435456;
     var commands="";
-    let added: List<protocol.GameStep> = [new protocol.GameStep { ticks:ticks,buttons:input.buttons+click*256 }];
+    const added: List<protocol.GameStep> = [new protocol.GameStep { ticks:ticks,buttons:input.buttons+click*256 }];
 "@
-            $body=$body.Replace('    let added: List<protocol.GameStep> = [new protocol.GameStep { ticks: input.ticks, buttons: input.buttons }];',$view)
+            $body=$body.Replace('    const added: List<protocol.GameStep> = [new protocol.GameStep { ticks: input.ticks, buttons: input.buttons }];',$view)
             $body=$body.Replace('step.ticks, step.buttons);',@'
 step.ticks, step.buttons%256);
         if(step.buttons>=256 || i+1==steps.Len()){
@@ -196,20 +196,20 @@ import "PlayerGeometry.wang" as api;
 import "../protocol.wang" as protocol;
 @Version("1")
 fn main() {
-    let steps = protocol.AppendTape("be-game.tape", protocol.DecodeTape());
-    let session = api.project_create();
+    const steps = protocol.AppendTape("be-game.tape", protocol.DecodeTape());
+    const session = api.project_create();
     var i: int32 = 0;
     while (i < steps.Len()) {
-        let step = steps.Get(i);
+        const step = steps.Get(i);
         api.project_frame(session, step.ticks, step.buttons);
         i += 1;
     }
     if (steps.Len() == 0) { api.project_frame(session, 0, 0); }
-    let poses = protocol.ZeroPose();
+    const poses = protocol.ZeroPose();
     i = 0;
     while (i < 68) { poses.Set(i, api.project_frame_value(session, i)); i += 1; }
     Io.Println(protocol.PoseLine(poses));
-    let batchLen = api.project_sprites(session, 1920, 1080);
+    const batchLen = api.project_sprites(session, 1920, 1080);
     var line = "BE-SPRITES/1 " + ToString(batchLen / 8);
     i = 0;
     while (i < batchLen) { line = line + " " + ToString(api.project_sprite_value(session, i)); i += 1; }

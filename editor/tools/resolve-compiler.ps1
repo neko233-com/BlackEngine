@@ -11,19 +11,19 @@ function Get-BeEditorRelease {
     return $record
 }
 
+function Resolve-EditorCompiler([string]$Wang = $env:WANG_EXE) {
+    if (Get-BeInstalledBundle) { return Resolve-PublishedEditorCompiler $Wang }
+    return Get-Wang -WangExe $Wang
+}
+
 # Check the exact published bytes even if a newer development build reports
 # the same version. Installed packages always go through Get-Wang's verifier.
-function Resolve-EditorCompiler([string]$Wang = $env:WANG_EXE) {
+function Resolve-PublishedEditorCompiler([string]$Wang = $env:WANG_EXE) {
     $release=Get-BeEditorRelease
     $target=Get-BeHostTriple
     $pin=$release.assets[$target]
     if(!$pin -or $pin.compilerSha256 -cnotmatch '\A[0-9a-f]{64}\z'){
         throw "Missing Editor Wang $($release.tag) compiler pin for $target"
-    }
-    if(!$Wang -and !(Get-BeInstalledBundle)){
-        $folder=if($target -ceq 'macos-arm64'){'arm64'}else{$target}
-        $prepared=Join-Path $PSScriptRoot "../../build/wang-official-$($release.version)-$folder/bin/$(Get-BeExecutableName wang)"
-        if([IO.File]::Exists($prepared)){$Wang=$prepared}
     }
     $compiler=Get-Wang -WangExe $Wang
     if((Get-BeSha256File $compiler) -cne $pin.compilerSha256){

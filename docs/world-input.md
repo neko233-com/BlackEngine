@@ -8,14 +8,14 @@
 
 ```wang
 // 初始化时创建，保留到窗口关闭。
-let r=input.Router(f,8);
+const r=input.Router(f,8);
 Assert(input.Viewport(r,1280,800,0,40,1280,720));
 
 // 完成本帧所有世界画布的绘制后，按收到的先后顺序处理输入。
-let a=input.Route(r,42,event.PointerNew(408,520,true,true,false));
-let b=input.Route(r,9001,event.PointerNew(409,521,true,true,false));
+const a=input.Route(r,42,event.PointerNew(408,520,true,true,false));
+const b=input.Route(r,9001,event.PointerNew(409,521,true,true,false));
 input.Cancel(r,9001);
-let release=input.Route(r,42,event.PointerNew(408,520,false,false,true));
+const release=input.Route(r,42,event.PointerNew(408,520,false,false,true));
 if (release.kind=="click") {
     Io.Println(ToString(release.surface)+" / "+ToString(release.target_id));
 }

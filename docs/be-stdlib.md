@@ -5,11 +5,11 @@
 ```wang
 import "../src/lib/BeStdlib.wang" as be;   // 路径按当前文件目录解析
 
-@version("1")                                // 必须在所有 import 之后
+@Version("1")                                // 必须在所有 import 之后
 
 fn step(state: State, dt: float64) {
     be.MathClamp(dt, 0.0, 0.1);
-    let next = be.RngInt(state.rng, 0, 10);  // rng 是显式状态，不读墙钟
+    const next = be.RngInt(state.rng, 0, 10);  // rng 是显式状态，不读墙钟
     be.CollSortI64(state.scratch_i64);       // 复用调用方缓冲，帧内零新建大对象
 }
 ```
@@ -86,7 +86,8 @@ fn step(state: State, dt: float64) {
 ## 5. 验证证据
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src\lib\BeStdlib.wang
 # ok: 3 module(s), 153 function(s), 11 struct(s)
 

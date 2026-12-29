@@ -42,10 +42,10 @@ try {
         throw 'Review the pinned Demo2D revision before exporting damage text'
     }
     $src="$work/src"
-    $null=ReviewedText "$src/main.wang" '4733335CA20BF37F146DF852CFDC40A0FADD652B255D2EC99C48E87B5116CC52'
+    $null=ReviewedText "$src/main.wang" '9B6E2C87AE653B1F5CF43953DD68FB5341F7ECBE2F6C875199A325FBDED11D7B'
     $rulesPath="$src/Rules.wang"
-    $rules=ReviewedText $rulesPath '069C365367F707149195F1E57AC7E278DB8937F43D30D109AE6CFBAFC6327109'
-    $adapter=ReviewedText "$src/gameplay.wang" '4694477D66F93E53EA8D614F71C317844265862FCE47EE38B1714C807464F226'
+    $rules=ReviewedText $rulesPath '84C37976CDA3BEBCBFE321D4FE88076EBE76B852803AAE3E8057D038AB1B4F4B'
+    $adapter=ReviewedText "$src/gameplay.wang" '100C35A70ED4C5ACE4B41F8B79F90903517F6414B8F27134575C2A9DA7356A57'
     if ($Arcade) {
         # The optional overlay has independent hashes and never changes the pinned base.
         $rulesPath="$src/main.wang"
@@ -86,7 +86,7 @@ try {
         $adapter=$adapter.Replace('    state: game.GameState;', "    pageKeys: int64;`n    state: game.GameState;")
         $adapter=$adapter.Replace('speed: speed, info:', 'pageKeys: 0, speed: speed, info:')
         $adapter=$adapter.Replace('        if (keys >= 128) {',@'
-        let previous = p.pageKeys;
+        const previous = p.pageKeys;
         p.pageKeys = keys % 4;
         if (keys >= 128) {
 '@)
@@ -129,13 +129,13 @@ try {
     hits: List<float64>;
 
     pub fn DrawNumbers(source: damage.Binding, ox: float64, oy: float64) {
-        let pool = source.pool;
+        const pool = source.pool;
         var i: int64 = 0;
         while (i < pool.count) {
-            let count = damage.Measure(source, i, self.batch.Len(), ox, oy, self.w, self.h);
+            const count = damage.Measure(source, i, self.batch.Len(), ox, oy, self.w, self.h);
             var j: int32 = 0;
             while (j < count) {
-                let glyph = pool.poses.Get(j);
+                const glyph = pool.poses.Get(j);
                 self.Emit(pool.glyphTiles.Get(j), glyph.x, glyph.y, glyph.scale, glyph.scale,
                     pool.glyphColor, glyph.alpha, pool.glyphAngle);
                 j += 1;
@@ -145,7 +145,7 @@ try {
     }
 '@)
     $adapter=$adapter.Replace('    return new Session { state:',@'
-    let hits: List<float64> = List.New();
+    const hits: List<float64> = List.New();
     return new Session { damageText: damage.create(), hits: hits, state:
 '@)
     $adapter=$adapter.Replace('            p.state = game.NewState();',@'
@@ -155,12 +155,12 @@ try {
 '@)
     $adapter=$adapter.Replace('                p.state = game.Step(p.state, input, 1.0 / 60.0);',@'
                 damage.tick(p.damageText);
-                let hits = p.hits;
-                let hp = p.state.hp;
+                const hits = p.hits;
+                const hp = p.state.hp;
                 p.state = game.StepWithHits(p.state, input, 1.0 / 60.0, hits);
                 var hitIndex: int32 = 0;
                 while (hitIndex < hits.Len()) {
-                    let uid = p.state.hitIds.Get((hitIndex / 3) as int32);
+                    const uid = p.state.hitIds.Get((hitIndex / 3) as int32);
                     numbers.CreateBattleNum(p.damageText, hits.Get(hitIndex), hits.Get(hitIndex + 1), 10, hits.Get(hitIndex + 2) as int64, 0, uid, false);
                     hitIndex += 3;
                 }

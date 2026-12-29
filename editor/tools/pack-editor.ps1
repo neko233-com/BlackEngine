@@ -13,7 +13,7 @@ Set-StrictMode -Version Latest
 if (!$IsWindows -or ![Environment]::Is64BitProcess) {throw 'Windows x64 required'}
 $root=Split-Path $PSScriptRoot
 . "$PSScriptRoot/resolve-compiler.ps1"
-$Wang=Resolve-EditorCompiler $Wang
+$Wang=Resolve-PublishedEditorCompiler $Wang
 if (!$Wix) {
     $Wix="$root/../build/wix5/wix.exe"
     if (!(Test-Path -LiteralPath $Wix)) {$Wix=(Get-Command wix.exe -CommandType Application).Source}

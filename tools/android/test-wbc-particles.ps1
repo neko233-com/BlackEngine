@@ -60,8 +60,8 @@ import os;
 fn Call(lib:string,engine:ptr,module:string,name:string,input:ptr,argc:int64,output:ptr) {
     var m=Ptr.Null();
     if (module!="") { m=Ptr.ToCstr(module); }
-    let n=Ptr.ToCstr(name);
-    let code=Ptr.CallI32(Ptr.Resolve(lib,"wang_embed_call"),engine,m,module.Len(),n,name.Len(),input,argc,output);
+    const n=Ptr.ToCstr(name);
+    const code=Ptr.CallI32(Ptr.Resolve(lib,"wang_embed_call"),engine,m,module.Len(),n,name.Len(),input,argc,output);
     if (module!="") { Ptr.Free(m); }
     Ptr.Free(n);
     if (code!=0) { Panic(module+"::"+name+" returned "+ToString(code)); }
@@ -83,52 +83,52 @@ fn IndexI64(lib:string,engine:ptr,handle:int64,index:int64,value:ptr)->int64 {
 fn PutI64(slot:ptr,value:int64) { Ptr.StoreI32(slot,2);Ptr.StoreI64(Ptr.Add(slot,8),value); }
 fn PutHandle(slot:ptr,value:int64) { Ptr.StoreI32(slot,9);Ptr.StoreI64(Ptr.Add(slot,16),value); }
 fn main() {
-    let args=os.args();
-    let lib=args.Get(0);let n=ParseI64(args.Get(1));
-    let libc="/usr/lib/libSystem.B.dylib";
-    let path=Ptr.ToCstr("gameplay.wanglib");let mode=Ptr.ToCstr("rb");
-    let f=Ptr.CallPtr(Ptr.Resolve(libc,"fopen"),path,mode);Assert(!Ptr.IsNull(f));
-    let wbc=Ptr.Alloc(n);Assert(Ptr.CallI64(Ptr.Resolve(libc,"fread"),wbc,1,n,f)==n);
+    const args=os.args();
+    const lib=args.Get(0);const n=ParseI64(args.Get(1));
+    const libc="/usr/lib/libSystem.B.dylib";
+    const path=Ptr.ToCstr("gameplay.wanglib");const mode=Ptr.ToCstr("rb");
+    const f=Ptr.CallPtr(Ptr.Resolve(libc,"fopen"),path,mode);Assert(!Ptr.IsNull(f));
+    const wbc=Ptr.Alloc(n);Assert(Ptr.CallI64(Ptr.Resolve(libc,"fread"),wbc,1,n,f)==n);
     Ptr.CallI32(Ptr.Resolve(libc,"fclose"),f);Ptr.Free(path);Ptr.Free(mode);
     Assert(Ptr.CallI32(Ptr.Resolve(lib,"wang_embed_abi_version"))==2);
-    let config=Ptr.Alloc(80);let engineSlot=Ptr.Alloc(8);let value=Ptr.Alloc(48);let lenSlot=Ptr.Alloc(8);
+    const config=Ptr.Alloc(80);const engineSlot=Ptr.Alloc(8);const value=Ptr.Alloc(48);const lenSlot=Ptr.Alloc(8);
     Ptr.StoreI32(Ptr.Add(config,48),0);Ptr.StoreI32(Ptr.Add(config,52),0);Ptr.StoreI32(Ptr.Add(config,56),1);
     Assert(Ptr.CallI32(Ptr.Resolve(lib,"wang_embed_init"),config,engineSlot)==0);
-    let engine=Ptr.LoadPtr(engineSlot);
+    const engine=Ptr.LoadPtr(engineSlot);
     Assert(Ptr.CallI32(Ptr.Resolve(lib,"wang_embed_load_bytecode"),engine,wbc,n)==0);Ptr.Free(wbc);
     Call(lib,engine,"","project_frame_api",Ptr.Null(),0,value);
-    let frameApi=Ptr.LoadI64(Ptr.Add(value,8));Assert(frameApi==1 || frameApi==2);
+    const frameApi=Ptr.LoadI64(Ptr.Add(value,8));Assert(frameApi==1 || frameApi==2);
     Call(lib,engine,"","project_create",Ptr.Null(),0,value);
-    let session=Handle(lib,engine);Assert(session!=0);
-    let speedArgs=Ptr.Alloc(96);PutHandle(speedArgs,session);PutI64(Ptr.Add(speedArgs,48),0);
+    const session=Handle(lib,engine);Assert(session!=0);
+    const speedArgs=Ptr.Alloc(96);PutHandle(speedArgs,session);PutI64(Ptr.Add(speedArgs,48),0);
     Call(lib,engine,"","project_speed",speedArgs,2,value);
-    let speed=Ptr.LoadI64(Ptr.Add(value,8));Assert(speed>=1 && speed<=4);
-    let frameArgs=Ptr.Alloc(144);PutHandle(frameArgs,session);PutI64(Ptr.Add(frameArgs,48),0);PutI64(Ptr.Add(frameArgs,96),0);
+    const speed=Ptr.LoadI64(Ptr.Add(value,8));Assert(speed>=1 && speed<=4);
+    const frameArgs=Ptr.Alloc(144);PutHandle(frameArgs,session);PutI64(Ptr.Add(frameArgs,48),0);PutI64(Ptr.Add(frameArgs,96),0);
     Call(lib,engine,"","project_frame",frameArgs,3,value);
-    let frameHandle=Handle(lib,engine);let frameCount=ListLength(lib,engine,frameHandle,lenSlot);
+    const frameHandle=Handle(lib,engine);const frameCount=ListLength(lib,engine,frameHandle,lenSlot);
     Assert(frameCount==68);Release(lib,engine,frameHandle);
-    let spriteArgs=Ptr.Alloc(144);PutHandle(spriteArgs,session);PutI64(Ptr.Add(spriteArgs,48),1920);PutI64(Ptr.Add(spriteArgs,96),1080);
+    const spriteArgs=Ptr.Alloc(144);PutHandle(spriteArgs,session);PutI64(Ptr.Add(spriteArgs,48),1920);PutI64(Ptr.Add(spriteArgs,96),1080);
     Call(lib,engine,"","project_sprites",spriteArgs,3,value);
-    let spriteHandle=Handle(lib,engine);let spriteCount=ListLength(lib,engine,spriteHandle,lenSlot);
+    const spriteHandle=Handle(lib,engine);const spriteCount=ListLength(lib,engine,spriteHandle,lenSlot);
     Assert(spriteCount>0 && spriteCount%8==0);Release(lib,engine,spriteHandle);
 
-    let vfxModule="src/BePlayerVfx.wang";
+    const vfxModule="src/BePlayerVfx.wang";
     Call(lib,engine,vfxModule,"project_vfx_defaults",Ptr.Null(),0,value);
-    let defaults=Handle(lib,engine);let defaultCount=ListLength(lib,engine,defaults,lenSlot);Assert(defaultCount==10);
-    let vfxArgs=Ptr.Alloc(9*48);var i:int64=0;
-    while(i<9){let configValue=IndexI64(lib,engine,defaults,i+1,value);PutI64(Ptr.Add(vfxArgs,i*48),configValue);i+=1;}
+    const defaults=Handle(lib,engine);const defaultCount=ListLength(lib,engine,defaults,lenSlot);Assert(defaultCount==10);
+    const vfxArgs=Ptr.Alloc(9*48);var i:int64=0;
+    while(i<9){const configValue=IndexI64(lib,engine,defaults,i+1,value);PutI64(Ptr.Add(vfxArgs,i*48),configValue);i+=1;}
     Release(lib,engine,defaults);
     Call(lib,engine,vfxModule,"project_vfx_create",vfxArgs,9,value);
-    let emitter=Handle(lib,engine);Assert(emitter!=0);
-    let advanceArgs=Ptr.Alloc(3*48);PutHandle(advanceArgs,emitter);PutI64(Ptr.Add(advanceArgs,48),1);PutI64(Ptr.Add(advanceArgs,96),1);
+    const emitter=Handle(lib,engine);Assert(emitter!=0);
+    const advanceArgs=Ptr.Alloc(3*48);PutHandle(advanceArgs,emitter);PutI64(Ptr.Add(advanceArgs,48),1);PutI64(Ptr.Add(advanceArgs,96),1);
     Call(lib,engine,vfxModule,"project_vfx_advance",advanceArgs,3,value);
-    let tick=Ptr.LoadI64(Ptr.Add(value,8));Assert(tick==1);
-    let drawArgs=Ptr.Alloc(48);PutHandle(drawArgs,emitter);
+    const tick=Ptr.LoadI64(Ptr.Add(value,8));Assert(tick==1);
+    const drawArgs=Ptr.Alloc(48);PutHandle(drawArgs,emitter);
     Call(lib,engine,vfxModule,"project_vfx_draw",drawArgs,1,value);
-    let drawHandle=Handle(lib,engine);let drawFields=ListLength(lib,engine,drawHandle,lenSlot);
+    const drawHandle=Handle(lib,engine);const drawFields=ListLength(lib,engine,drawHandle,lenSlot);
     Assert(drawFields>0 && drawFields%7==0 && drawFields<=4096*7);Release(lib,engine,drawHandle);
     Call(lib,engine,vfxModule,"project_vfx_hash",drawArgs,1,value);
-    let particleHash=Ptr.LoadI64(Ptr.Add(value,8));Assert(particleHash>=0);
+    const particleHash=Ptr.LoadI64(Ptr.Add(value,8));Assert(particleHash>=0);
 
     Release(lib,engine,emitter);Release(lib,engine,session);
     Ptr.CallVoid(Ptr.Resolve(lib,"wang_embed_shutdown"),engine);

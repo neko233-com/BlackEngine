@@ -7,7 +7,7 @@ Set-StrictMode -Version Latest
 $release=Get-BeSdkLock
 . "$PSScriptRoot/../editor/tools/resolve-compiler.ps1"
 . "$PSScriptRoot/../web/embed-sdk.ps1"
-$web=Get-BeWebSdk (Resolve-EditorCompiler)
+$web=Get-BeWebSdk (Resolve-PublishedEditorCompiler)
 if($web.source -cne $release.commit){throw 'Web SDK commit differs from Wang release'}
 $path="$PSScriptRoot/../platforms/runtime.lock.json"
 if($WebOnly){

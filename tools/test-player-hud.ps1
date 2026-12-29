@@ -25,7 +25,7 @@ import "game/SkillIndicator.wang" as skill;
     $end=$code.IndexOf("`n}",$code.IndexOf("pub fn frame("))+1
     $extra=@'
     if(session.objects.items.Len()==0){
-        let widget=session.objects.Spawn("Clock","DateTimePicker",0);
+        const widget=session.objects.Spawn("Clock","DateTimePicker",0);
         session.objects.Get(widget).Position(0.0,390.0,0.0);
         session.objects.Get(widget).SetValue(202402281530);
     }
@@ -36,7 +36,7 @@ import "game/SkillIndicator.wang" as skill;
     Debug.DrawAxes(session.debug,0.0,1.0,0.0,2.0,0);
     Debug.DrawLabel(session.debug,0.0,2.0,0.0,"QA_DEV_ONLY"+ToString(1),0xfad451,0);
     Debug.DrawWireSphere(session.debug,2.0,1.0,0.0,0.9,0xff01fe,0);
-    let target=skill.New();
+    const target=skill.New();
     target.Configure("ring",3.0,2.2,1.6,1.0,90.0);
     target.Aim(0.0,0.0,0.0,0.0);target.Draw(session.debug,0.05,0x12f7ce);
 '@

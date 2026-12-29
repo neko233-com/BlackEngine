@@ -64,19 +64,19 @@ pwsh -NoProfile -File ./tools/be.ps1 cinematic convert ./my-shot.camera-table.js
 在 `src/tools/` 下引入 `../render/Cinematic.wang`、`../render/CinematicRenderer.wang` 和 `../core/Bmath.wang`，分别命名为 `film`、`render` 和 `m`。以下代码使用已有场景 `sc` 与时间轴状态 `state`。
 
 ```wang
-let r=render.Create(320,180);
+const r=render.Create(320,180);
 r.aspect=2.39;
-let target=m.V3(0.0,1.0,0.0);
-let first=film.Key(0,m.V3(-1.0,1.2,6.0),target);
+const target=m.V3(0.0,1.0,0.0);
+const first=film.Key(0,m.V3(-1.0,1.2,6.0),target);
 first.focus=2.5;
 first.aperture=1.8;
 Assert(render.Add(r,first));
-let push=film.Key(1800,m.V3(0.5,1.6,4.0),target);
+const push=film.Key(1800,m.V3(0.5,1.6,4.0),target);
 push.focal=42.0;
 push.aperture=2.0;
 push.ev=0.3;
 Assert(render.Add(r,push));
-let reverse=film.Key(2000,m.V3(1.0,1.5,-4.0),target);
+const reverse=film.Key(2000,m.V3(1.0,1.5,-4.0),target);
 reverse.cut=true;
 Assert(render.Add(r,reverse));
 if (!render.RenderTimeline(r,sc,state)) { Panic(r.error); }

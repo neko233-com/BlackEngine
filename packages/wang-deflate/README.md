@@ -29,17 +29,17 @@ The compressor is deterministic and interoperable (cross-checked with zlib/Pytho
 ```wang
 import deflate;
 
-let raw = deflate.InflateRaw(compressedHex, -1);
+const raw = deflate.InflateRaw(compressedHex, -1);
 if (!raw.Ok) {
     Panic(raw.Error);
 }
 
-let z = deflate.InflateZlib(zlibHex);
-let g = deflate.InflateGzip(gzipHex);
+const z = deflate.InflateZlib(zlibHex);
+const g = deflate.InflateGzip(gzipHex);
 
-let rawPacked = deflate.CompressRaw(plainHex);
-let zlibPacked = deflate.PackZlib(plainHex);
-let gzipPacked = deflate.PackGzip(plainHex);
+const rawPacked = deflate.CompressRaw(plainHex);
+const zlibPacked = deflate.PackZlib(plainHex);
+const gzipPacked = deflate.PackGzip(plainHex);
 ```
 
 `InflateRaw` accepts an expected uncompressed byte count. Pass `-1` when the size is unknown. The returned `Hex` is lowercase uncompressed data; `ConsumedBytes` is the number of compressed-stream bytes consumed.

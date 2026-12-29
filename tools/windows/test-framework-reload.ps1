@@ -23,18 +23,18 @@ $entry="$project/src/gameplay.wang"
 $owner=$sprites ? 'p' : 'session'
 $code=[IO.File]::ReadAllText($entry)
 $setup=@'
-let controls = fw.InputPlayerNew();
+const controls = fw.InputPlayerNew();
     Assert(fw.InputMaskBind(controls.actions, 2, "right"));
     return new Session { controls: controls,
 '@
 $logic=@"
-let actions = $owner.controls.actions;
+const actions = $owner.controls.actions;
     Assert(fw.InputMaskFrame(actions, ticks, physical));
     var keys = fw.InputMaskSwap(physical, 1, 2);
     if (physical == 2 && fw.InputCharge(actions, "right", 16) == 1000) { keys = physical; }
 "@
 $source=$code.Replace('pub class Session {','pub class Session { controls: fw.InputPlayer;').
-    Replace('return new Session {',$setup).Replace('let keys = fw.InputMaskSwap(physical, 1, 2);',$logic)
+    Replace('return new Session {',$setup).Replace('const keys = fw.InputMaskSwap(physical, 1, 2);',$logic)
 if (!$source.Contains($setup) -or !$source.Contains($logic)) { throw 'Unexpected gameplay fixture' }
 [IO.File]::WriteAllText($entry,$source)
 $module="$project/vendor/Framework233-BlackEngine/src/input.wang"

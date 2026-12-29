@@ -17,7 +17,7 @@
 ```sh
 pwsh -NoProfile -File tools/test-geometry-pages.ps1
 pwsh -NoProfile -File tools/test-scene-format.ps1
-../wang/target/release/wang test tests/GeometryPages.test.wang --native --strict
+wang test tests/GeometryPages.test.wang --native --strict
 node --test web/geometry-pages.test.mjs
 ```
 

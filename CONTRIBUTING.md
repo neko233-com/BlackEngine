@@ -4,12 +4,12 @@
 
 ## 准备环境
 
-在仓库根目录用 Wang Release 运行 `tools/be.wang`。下文 `be` 代表 `../wang/target/release/wang run tools/be.wang --`。Wang 编译器和运行时在同级 `wang` 仓库构建。解析器只接受明确指定的有效 Release 或同级仓库的 Release，编辑器还会核验固定的发行版本。不要复制编译器或修改依赖缓存。
+在仓库根目录用最新全局 Wang 运行 `tools/be.wang`。下文 `be` 代表 `wang run tools/be.wang --`。默认从 PATH 选择编译器，显式指定的 `WANG_EXE` 必须有效。正式制包仍需核对编译器和宿主库的发行版摘要。不要复制编译器或修改依赖缓存。
 
 使用官方 HTTPS origin 的 main 工作区先运行一次下方命令。它会核验远端、只在工作区干净时尝试快进。用个人 fork 提交 PR 时保留自己的远端，直接从下一节的显式检查开始。同步遇到本地修改或分叉时，保留工作区并先查看报错。
 
 ```sh
-../wang/target/release/wang run tools/be.wang -- dev
+wang run tools/be.wang -- dev
 ```
 
 ## 组织改动

@@ -5,7 +5,7 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/wang.ps1"
 . "$PSScriptRoot/../editor/tools/resolve-compiler.ps1"
-$wang=Resolve-EditorCompiler
+$wang=Resolve-PublishedEditorCompiler
 $run=New-BeRunCache
 $project="$($run.FullName)/编辑器 QA"
 $entry="$project/Editor/Extensions.wang"
@@ -58,8 +58,8 @@ import "ProbeHost.wang" as host;
 import "Nested.wang" as nested;
 @Editor.Register
 fn Reply(){
-    let args=os.args();AssertEq(args.Len(),3);
-    let action=args.Get(0);let path=args.Get(1);let payload=args.Get(2);
+    const args=os.args();AssertEq(args.Len(),3);
+    const action=args.Get(0);const path=args.Get(1);const payload=args.Get(2);
     if(action=="preview"){AssertEq(Json.AsString(Json.Get(Sys.FsReadText(path),"value")),"sample");}
     if(action=="command" && path=="timeout"){Time.SleepMs(60000);return;}
     if(action=="command" && (path=="exact" || path=="flood")){
@@ -101,7 +101,7 @@ import "ProbeHost.wang" as host;
 import "Controls/Nested.wang" as nested;
 @Editor.Register
 fn Reply(){
-    let a=os.args();let id=a.Get(1);
+    const a=os.args();const id=a.Get(1);
     if(a.Get(0)=="register"){Io.Println("BEEXT1");return;}
     if(id=="changing" || id=="stopped"){
         Assert(Json.AsBool(Json.Get(Sys.FsWriteTextAtomic("assets/"+id+".started","yes"),"ok")));

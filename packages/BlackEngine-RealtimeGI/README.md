@@ -11,7 +11,7 @@ import gui;
 import realtime_gi as gi;
 
 // v is the active Ui. sc is a core.Scene.
-let lighting=gi.FromScene(v,sc);
+const lighting=gi.FromScene(v,sc);
 gui.begin_mesh(v);
 lighting.Attach(shader);
 gui.end_mesh();

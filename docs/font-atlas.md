@@ -15,12 +15,12 @@ pwsh -STA -NoProfile -File tools/cook-font.ps1 -Corpus build/ui-text.txt -OutDir
 ```wang
 import "../src/ui/FontAtlas.wang" as font;
 import "../src/core/Image.wang" as image;
-@version("1")
+@Version("1")
 fn label(text: string, target: image.Image) {
-    let face = font.load(text);
+    const face = font.load(text);
     Assert(face.valid);
-    let run = font.layout(face, "Hello 世界中文!", 720);
-    let drawn = font.draw(face, run, target, 24, 12, 0xffeedd);
+    const run = font.layout(face, "Hello 世界中文!", 720);
+    const drawn = font.draw(face, run, target, 24, 12, 0xffeedd);
     AssertEq(drawn, run.glyphs.Len());
 }
 ```

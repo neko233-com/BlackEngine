@@ -50,7 +50,7 @@ pwsh -NoProfile -File ./tools/desktop-runtime.ps1 -Probe $exe -Sha256 $trustedDi
 - Linux 预检先看 `DISPLAY`。依赖齐备且变量非空时，使用 `XOpenDisplay` 连接该会话，以 `glXQueryExtension` 检查 GLX，并用 `XCloseDisplay` 释放已打开的连接。`code=display` 表示没有配置显示或连接失败，`code=glx` 表示已连接但没有 GLX。检查成功为 `session=glx`，尝试连接后失败为 `failed`，未尝试时为 `untested`。
 - `no-context` 表示当前线程未激活可查询的上下文。确认窗口创建成功并在渲染线程激活它。
 - `pixel-format`、`create`、`activate`、`version`、`profile`、`software`、`feature`、`readback` 检查系统更新和显卡驱动。需要桌面 GL 2.1 兼容接口。识别出软件渲染器时拒绝通过。
-- `unavailable` 表示当前宿主尚无独立无窗口上下文适配。已有 WGL、GLX 或 CGL 的渲染线程可调用 [DesktopRuntime](../src/graphics/DesktopRuntime.wang) 的 `let report=runtime.Check();` 和 `report.InspectCurrent()` 获取版本、渲染器及必要入口，再取 `report.JsonReport()`。该路径不读回、不交换缓冲。
+- `unavailable` 表示当前宿主尚无独立无窗口上下文适配。已有 WGL、GLX 或 CGL 的渲染线程可调用 [DesktopRuntime](../src/graphics/DesktopRuntime.wang) 的 `const report=runtime.Check();` 和 `report.InspectCurrent()` 获取版本、渲染器及必要入口，再取 `report.JsonReport()`。该路径不读回、不交换缓冲。
 
 ## 离屏上下文 API
 

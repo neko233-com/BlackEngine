@@ -17,9 +17,9 @@ import veg;
 
 @Test
 fn Shoal(){
-    let patch=veg.Reef(233,-5.0,-1.2,-2.0,10.0,5.0);
+    const patch=veg.Reef(233,-5.0,-1.2,-2.0,10.0,5.0);
     Assert(patch.ok);
-    let camera=veg.Camera(0.0,0.0,8.25);
+    const camera=veg.Camera(0.0,0.0,8.25);
     Assert(patch.Flow(0.5,0.32,0.08));
     Assert(patch.Select(camera));
     AssertEq(patch.visible,129);
@@ -37,7 +37,7 @@ fn Shoal(){
 1. `New(seed,tileX,tileZ,x,y,z,width,depth,cols,rows)` 创建地块。种子范围 0–2147483646，地块坐标各为 -8192–8191，格数各为 1–64。原点各轴绝对值不超过 10⁶，宽深各为 0.001–65536。
 2. `plot.Corner(col,row,y)` 编辑格角点。也可用 `plot.HeightsQ8(t.w,t.h,t.heights)` 一次导入引擎 Terrain 高度表，尺寸必须是 (cols+1) × (rows+1)。检查所有值后再替换。根部使用连续双线性插值，坡度按高差除以水平距离计算。视觉坐标与 Q8 查询可能有量化差异。导入绝对高度，不再叠加初始 Y。
 3. `plot.Mask(col,row,permille)` 设置每格 0–1000 的密度，0 为禁种区。只约束根部，叶片可能伸入邻格。
-4. `let grass=veg.SpeciesRule(7);` 创建默认物种。可编辑 `density` 千分比、`minY/maxY`、`maxSlope`、`minHeight/maxHeight`、`minWidth/maxWidth`、`flex`、`blades` 和 `rgb`。`plot.Add(grass)` 保存副本，后续用 `plot.Replace(grass)` 按同一 ID 更新。最多 8 个物种，ID 1–4095。宽高 0.001–128，最大坡度 0–1000，柔度 0–1，叶数 1–64。
+4. `const grass=veg.SpeciesRule(7);` 创建默认物种。可编辑 `density` 千分比、`minY/maxY`、`maxSlope`、`minHeight/maxHeight`、`minWidth/maxWidth`、`flex`、`blades` 和 `rgb`。`plot.Add(grass)` 保存副本，后续用 `plot.Replace(grass)` 按同一 ID 更新。最多 8 个物种，ID 1–4095。宽高 0.001–128，最大坡度 0–1000，柔度 0–1，叶数 1–64。
 5. `veg.Build(plot,budget)` 在每格为每个物种独立生成一个候选，按两种密度的乘积筛选。最多 32768 个候选，允许发布的预算为 1–4096 丛。超限返回 `ok=false`、`error="instance_budget"` 和空数组。编辑方法返回假时读取 `plot.error`，错误候选不会覆盖旧值。仅将成功构建的结果替换到场景。
 
 实例 ID 由地块坐标、物种 ID、行和列组成。相同世界内需要唯一地块坐标。种子、尺寸和密度影响生成结果，但不改变同一格的身份。重新加载无需保留全局随机状态。调用方只读构建结果，禁止从外部修改内部列表。

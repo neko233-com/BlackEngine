@@ -21,7 +21,8 @@
 ## 2. 怎么构建 / 怎么跑
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 # 构建 web bundle（产物：bundle.json + wang_wasm.wasm + index.html + wang.pack.json）
 & $w build src\web\DemoWeb.wang --target wasm -o build\wasm
 # Node 无浏览器冒烟（复用 wang 仓 tests/wasm_smoke.mjs 协议；本仓脚本在 src\web\web_smoke.mjs）

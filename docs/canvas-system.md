@@ -49,16 +49,16 @@ import "../src/ui/CanvasSystem.wang" as cs;
 import "../src/ui/Canvas.wang" as canvas;
 import "../src/core/Image.wang" as image;
 
-@version("1")
+@Version("1")
 
 fn build(img: image.Image) -> int64 {
     image.clear(img, 20, 22, 28);
-    let sys = cs.CanvasNew(img.w, img.h, 1.0, 0, "ScreenSpaceOverlay");
+    const sys = cs.CanvasNew(img.w, img.h, 1.0, 0, "ScreenSpaceOverlay");
     // 面板自带裁剪；子图像越界也不会画出面板外。
-    let panel = cs.CanvasAddElement(sys, 0, -1, canvas.rt_fill(), "panel", image.pack_rgb(60, 64, 72), "", true);
-    let child = cs.CanvasAddElement(sys, 0, panel, canvas.rt_fill(), "image", image.pack_rgb(200, 120, 40), "", false);
+    const panel = cs.CanvasAddElement(sys, 0, -1, canvas.rt_fill(), "panel", image.pack_rgb(60, 64, 72), "", true);
+    const child = cs.CanvasAddElement(sys, 0, panel, canvas.rt_fill(), "image", image.pack_rgb(200, 120, 40), "", false);
     cs.CanvasAddElement(sys, 0, panel, canvas.rt_fill(), "text", image.pack_rgb(235, 235, 235), "OK", false);
-    let hits = cs.CanvasHitTest(sys, 5, 5);   // child/text 中较上者
+    const hits = cs.CanvasHitTest(sys, 5, 5);   // child/text 中较上者
     return cs.CanvasRender(sys, img);         // 1
 }
 ```
@@ -66,8 +66,8 @@ fn build(img: image.Image) -> int64 {
 事件路由：
 
 ```wang
-let p = event.pointer_new(x, y, false, true, false);
-let e = cs.CanvasRoutePointer(sys, p);  // e.target_id / e.kind = "press"
+const p = event.pointer_new(x, y, false, true, false);
+const e = cs.CanvasRoutePointer(sys, p);  // e.target_id / e.kind = "press"
 ```
 
 ## 4. 坐标与裁剪口径

@@ -26,11 +26,11 @@ Wang 代码通过资源库读取已经校验摘要的对象。动画时间参数
 import lib;
 @Version("1")
 fn Sample(clipId:string){
-    let group=lib.Create();
+    const group=lib.Create();
     Assert(lib.Load(group,".","characters","art"));
-    let clip=lib.Art(group,clipId);
-    let track=Json.Get(Json.Get(clip,"tracks"),"[0]");
-    let pose=lib.Pose();
+    const clip=lib.Art(group,clipId);
+    const track=Json.Get(Json.Get(clip,"tracks"),"[0]");
+    const pose=lib.Pose();
     Assert(pose.Sample(track,0.5));
 }
 ```

@@ -37,7 +37,7 @@ redis = { git = "https://github.com/neko233-com/wang-redis", tag = "v0.1.0" }
 import redis;
 
 fn main() {
-    let client = redis.connect("127.0.0.1", 6379);
+    const client = redis.connect("127.0.0.1", 6379);
     io.println(client.ping());
     client.set("player:1", "Neko");
     io.println(client.get("player:1"));

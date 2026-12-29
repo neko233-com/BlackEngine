@@ -61,7 +61,7 @@ pwsh -NoProfile -File ./tools/terrain-studio.ps1 preview -Json build/my-terrain/
 pwsh -NoProfile -File ./tools/test-terrain-studio.ps1
 ```
 
-Direct Wang CLI: `../wang/target/release/wang run src/tools/TerrainStudioTool.wang -- catalog|bake|new|validate|preview ...`. All commands emit one-line JSON. The wrapper builds the native CLI through `Get-Wang` + `Invoke-BeBuildBin -RequireOwnership` (content-addressed incremental cache).
+Direct Wang CLI: `wang run src/tools/TerrainStudioTool.wang -- catalog|bake|new|validate|preview ...`. All commands emit one-line JSON. The wrapper builds the native CLI through `Get-Wang` + `Invoke-BeBuildBin -RequireOwnership` (content-addressed incremental cache).
 
 ## Verification evidence
 

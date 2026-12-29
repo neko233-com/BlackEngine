@@ -6,7 +6,7 @@
 
 ## 启动
 
-使用 pwsh 7.7+、Git for Windows 和同级 `../wang/target/release/wang.exe`。首次使用或缺少缓存时，从仓库根目录运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`。该步骤依据[清单](../editor/wang.toml)与[锁文件](../editor/wang.lock)准备 [wang-gui v0.6.0](https://github.com/neko233-com/wang-gui/releases/tag/v0.6.0)，无需另行检出同级仓库。日常构建由 `Get-BeGuiRoot` 在本地核验来源、提交、包版本和文件状态。核验失败时会停止，先检查缓存和锁文件，避免覆盖本地修改。
+使用 pwsh 7.7+、Git for Windows 和PATH 上的最新全局 `wang.exe`。首次使用或缺少缓存时，从仓库根目录运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`。该步骤依据[清单](../editor/wang.toml)与[锁文件](../editor/wang.lock)准备 [wang-gui v0.6.0](https://github.com/neko233-com/wang-gui/releases/tag/v0.6.0)，无需另行检出同级仓库。日常构建由 `Get-BeGuiRoot` 在本地核验来源、提交、包版本和文件状态。核验失败时会停止，先检查缓存和锁文件，避免覆盖本地修改。
 
 以下命令在仓库根目录运行。已有完整工程且已经编译时，可直接用工程绝对路径运行最后一条命令。
 

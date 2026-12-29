@@ -34,11 +34,11 @@
 ```wang
 import "path/to/BlackEngine-TouchFramework/src/Lib.wang" as touch;
 
-let s = touch.New(touch.DefaultConfig());
-let moveArea = touch.Area("move", 0.0, 900.0, 450.0, 1624.0 - 900.0, 0);
+const s = touch.New(touch.DefaultConfig());
+const moveArea = touch.Area("move", 0.0, 900.0, 450.0, 1624.0 - 900.0, 0);
 touch.AddArea(s, moveArea);
 
-let stick = touch.FixedJoystick("moveStick", 180.0, 1250.0, 140.0);
+const stick = touch.FixedJoystick("moveStick", 180.0, 1250.0, 140.0);
 touch.JoystickSetArea(stick, "move");
 
 // 每帧：宿主喂入原始触点
@@ -48,7 +48,7 @@ touch.End(s, id, x, y, pressure, timeMs);
 touch.Update(s, timeMs);          // 无移动也会触发 Long Press
 touch.JoystickUpdate(stick, s);   // 读取 stick.x / stick.y / stick.magnitude / stick.angle
 
-let events = touch.Drain(s);      // tap / swipe / pinch / rotate / ...
+const events = touch.Drain(s);      // tap / swipe / pinch / rotate / ...
 touch.EndFrame(s);                // 清理 Ended/Canceled 触点
 ```
 

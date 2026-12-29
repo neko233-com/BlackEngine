@@ -34,7 +34,7 @@ fn main() {
     io.println(guava.camel_to_snake("playerHp"));   // player_hp
     io.println(guava.pad_start("7", 3, "0"));       // 007
 
-    let limiter = guava.new_rate_limiter(10.0, 5);
+    const limiter = guava.new_rate_limiter(10.0, 5);
     if limiter.try_acquire(1) {
         io.println("allowed");
     }

@@ -8,7 +8,7 @@ $PSNativeCommandUseErrorActionPreference=$true
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/wang.ps1"
 . "$PSScriptRoot/../editor/tools/resolve-compiler.ps1"
-$compiler=Resolve-EditorCompiler
+$compiler=Resolve-PublishedEditorCompiler
 $repo=(Resolve-Path -LiteralPath $WangRepo).Path
 $pin=Get-BeEmbedSource $repo $compiler
 $dest=(Resolve-Path -LiteralPath $Stage).Path

@@ -49,11 +49,13 @@ if ($catalog.format -cne 'blackengine.templates/1' -or ($catalog.templates.id -j
 $pins = @{
     demo2d = @{
         revision = 'f60e3906d08d3048f8e6c15f2a6c6b5b81b81edd'
-        manifest = '9928FF9CA5FC30C43492190D6574A73DFC4A47B3DC311B314B3F2AD42A6A01F9'
+        manifest = '320937F1FB6B21B322153D540BF628C269DF64D09556F5637E4F2732B4BEEC88'
+        cachedManifest = '9928FF9CA5FC30C43492190D6574A73DFC4A47B3DC311B314B3F2AD42A6A01F9'
     }
     demo3d = @{
         revision = 'f9b541a406c63b11ec42c9849e5071852d42b26f'
-        manifest = 'EC7D50591A413FCE362234818B577D985AE9A34CA0C3A326E0820DFCCF9EF6C2'
+        manifest = '3C06528BA7439F5990393AD691DA6503E65A338ED6F299704C992ACFD2626B58'
+        cachedManifest = 'EC7D50591A413FCE362234818B577D985AE9A34CA0C3A326E0820DFCCF9EF6C2'
     }
 }
 function Read-TemplateBytes([string]$File,[string]$Digest) {
@@ -77,7 +79,9 @@ function Copy-TemplateSource([string]$Key,[string]$Destination,[string]$DemoRoot
             throw "Expected a local template directory: $dir"
         }
     }
-    $manifest = Read-TemplateBytes "$base/$Key.sha256" $pins[$Key].manifest
+    # The immutable remote demo revision predates the source syntax migration.
+    $digest=if ($useCache) { $pins[$Key].cachedManifest } else { $pins[$Key].manifest }
+    $manifest = Read-TemplateBytes "$base/$Key.sha256" $digest
     foreach ($line in [Text.Encoding]::UTF8.GetString($manifest).TrimEnd([char]10).Split([char]10)) {
         if ($line -cnotmatch '\A([A-F0-9]{64})  ((?:src|docs|tests)/[a-zA-Z0-9_-]+\.(?:wang|test\.wang|md)|README\.md|wang\.toml)\z') {
             throw "Unexpected template entry: $line"
@@ -88,7 +92,11 @@ function Copy-TemplateSource([string]$Key,[string]$Destination,[string]$DemoRoot
         if ($Destination) {
             $target = "$Destination/$relative"
             [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($target))
-            # Publish exactly the bytes verified above. Ignore any unlisted files.
+            # Only the verified historical demo archive needs the binding update.
+            if ($useCache -and $relative.EndsWith('.wang')) {
+                $sourceText=[Text.Encoding]::UTF8.GetString($bytes)
+                $bytes=[Text.Encoding]::UTF8.GetBytes($sourceText.Replace(' let ',' const ').Replace("`nlet ","`nconst "))
+            }
             [IO.File]::WriteAllBytes($target,$bytes)
         }
     }
@@ -150,6 +158,7 @@ function New-TemplateProject($Template,[string]$Path) {
         if ($ScenePreset -eq 'gameplay') {
             $play = if ($sprites) { 'sprites' } else { 'gameplay' }
             $adapter=[IO.File]::ReadAllText("$demoRoot/templates/$play.wang.in")
+            if ($useCache) { $adapter=$adapter.Replace(' let ',' const ').Replace("`nlet ","`nconst ") }
             # The pinned remote adapters predate the engine Logger bridge.
             if (!$adapter.Contains('pub fn PlayerLogs(')) {
                 $adapter='import "Logger.wang" as Logger;'+[char]10+$adapter

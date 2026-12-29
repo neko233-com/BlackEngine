@@ -59,7 +59,7 @@
 加载主题时调用 `css.parse`，检查候选对象的 `ok`。失败时展示 `error` 并保留原对象。即使错误位于当前不生效的分支，整张候选表也会被拒绝。错误中的块编号按合并后的源码中右花括号顺序计数，注释中的括号不计入。
 
 ```wang
-let candidate=css.parse(css.source("admin")+"\n"+projectCss);
+const candidate=css.parse(css.source("admin")+"\n"+projectCss);
 if(candidate.ok){
     css.viewport(candidate,clientWidth);
     board.theme=candidate;

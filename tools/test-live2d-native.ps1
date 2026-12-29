@@ -62,21 +62,21 @@ try{
                 if($Scene){
                     $text=$text.Replace('pub class Session {',"pub class Session {`n    avatar: liveScene.Scene;")
                     $spawn=@'
-    let group=liveScene.New();
-    let a=group.Spawn("first","assets/arch/model.model3.json",0,WORLD);
-    let b=group.Spawn("second","assets/arch/arch chan model0.model3.json",0,WORLD);
-    let child=group.Spawn("child","assets/arch/model.model3.json",a,WORLD);
+    const group=liveScene.New();
+    const a=group.Spawn("first","assets/arch/model.model3.json",0,WORLD);
+    const b=group.Spawn("second","assets/arch/arch chan model0.model3.json",0,WORLD);
+    const child=group.Spawn("child","assets/arch/model.model3.json",a,WORLD);
     Assert(a==1 && b==2 && group.objects.Get(child).parent==a);
     Assert(group.Destroy(child) && group.Alive(a) && !group.Alive(child));
-    let host=group.Presenter("host","assets/arch/model.model3.json",0.015,0.01,0.48);
+    const host=group.Presenter("host","assets/arch/model.model3.json",0.015,0.01,0.48);
     Assert(host==4 && group.nodes.Get(group.Index(host)).Mouth(0.6,0.4));
     Assert(group.nodes.Get(group.Index(host)).BindExpression("Mouse.exp3.json",0.8));
     group.objects.Get(a).Position(LEFT);
     group.objects.Get(b).Position(RIGHT);
     group.objects.Get(a).Scale(SIZE,SIZE,SIZE);
     group.objects.Get(b).Scale(SIZE,SIZE,SIZE);
-    let first=group.nodes.Get(group.Index(a));
-    let second=group.nodes.Get(group.Index(b));
+    const first=group.nodes.Get(group.Index(a));
+    const second=group.nodes.Get(group.Index(b));
     first.Order(1,-1);second.Order(2,-1);
     Assert(first.actor.Play("Turn",0) && second.actor.Set("ParamAngleX",24.0));
     Assert(second.actor.Expression("Mouse.exp3.json",1.0));
@@ -98,7 +98,7 @@ fn Advance(ticks: int64, keys: int64) {
                     }
                     $text=$text.Replace('    return new Session {',$spawn)
                     $text=[regex]::Replace($text,'(?m)^    fn Advance\((?:steps|ticks): int64, keys: int64\) \{',('$0'+[char]10+@'
-        let host=self.avatar.nodes.Get(self.avatar.Index(4));
+        const host=self.avatar.nodes.Get(self.avatar.Index(4));
         if((host.actor.elapsed/45)%2==0){
             Assert(host.PCM16("AAAA".AsBytes(),0,4,1));
         }else{Assert(host.Voice(0.0));}
@@ -108,7 +108,7 @@ fn Advance(ticks: int64, keys: int64) {
                 }else{
                 $text=$text.Replace('pub class Session {',"pub class Session {`n    avatar: live2d.Controller;")
                 $text=$text.Replace('    return new Session {',@'
-    let a = live2d.Actor();
+    const a = live2d.Actor();
     Assert(a.Load("assets/arch/model.model3.json"));
     Assert(a.Place(0.7,0.5,0.9));
     Assert(a.Play("Turn",0));

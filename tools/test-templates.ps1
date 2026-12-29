@@ -33,7 +33,7 @@ if ($Installed) {
         . "$PSScriptRoot/tests/DemoFixture.ps1"
         foreach ($id in 'demo2d','demo3d') { Copy-BeDemoFixture $engine $root $id }
         . "$engine/editor/tools/resolve-compiler.ps1"
-        $mirror=Split-Path (Resolve-EditorCompiler)
+        $mirror=Split-Path (Resolve-PublishedEditorCompiler)
         $env:PATH=if($IsWindows){"$env:SystemRoot\System32"}else{'/usr/bin:/bin:/usr/sbin:/sbin'}
         $env:WANG_EXE="$base/missing-wang"
         $env:WANG_HOME=$env:WANG_AOT_SRC=$env:BLACKENGINE_BUNDLE=$env:BLACKENGINE_MIRROR=$null

@@ -9,7 +9,7 @@ if(!$targets.Count){throw 'Choose at least one Kiri update target'}
 $toolsRoot=$PSScriptRoot
 $root=Split-Path $toolsRoot
 . "$root/editor/tools/resolve-compiler.ps1"
-$wang=Resolve-EditorCompiler
+$wang=Resolve-PublishedEditorCompiler
 $compilerHash=Get-BeSha256File $wang
 $cache=[IO.Directory]::CreateDirectory("$root/build")
 if($cache.LinkTarget){throw 'Expected an unlinked build directory'}

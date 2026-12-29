@@ -49,7 +49,7 @@ function Install-BeRenderPreset($Preset,[string]$Stage,[bool]$Gameplay,[string]$
         $imports += 'import "WorldRender.wang" as spatial;' + "`n"
         $fields += "`n    worldRender: spatial.World;"
         $init += 'worldRender: spatial.Open(), '
-        $startup += "`n    let worldRender = spatial.Open();"
+        $startup += "`n    const worldRender = spatial.Open();"
     }
     if ($Preset.sprites) {
         [IO.File]::Copy("$PSScriptRoot/SpriteRender.wang.in","$src/SpriteRender.wang")
@@ -57,7 +57,7 @@ function Install-BeRenderPreset($Preset,[string]$Stage,[bool]$Gameplay,[string]$
         $imports += 'import "be/render/SpriteLighting.wang" as spriteLights;' + "`n"
         $fields += "`n    spriteScene: spriteLights.SlScene;"
         $init += 'spriteScene: spriteRender.Open(), '
-        $startup += "`n    let spriteScene = spriteRender.Open();"
+        $startup += "`n    const spriteScene = spriteRender.Open();"
         if ($Preset.spatial) {
             foreach ($file in 'sprites.png','sprites-night.png') {
                 [IO.File]::Copy("$DemoRoot/assets/$file","$Stage/assets/$file")
@@ -72,8 +72,8 @@ function Install-BeRenderPreset($Preset,[string]$Stage,[bool]$Gameplay,[string]$
         }
         $code = $code.Replace('pub class Session {',"pub class Session {$fields").Replace('return new Session { ',"return new Session { $init")
         if ($Preset.spatial) {
-            if (!$code.Contains('let s = session.state;')) { throw 'Missing spatial camera binding' }
-            $code = $code.Replace('let s = session.state;', "let s = session.state;`n    session.worldRender.Track(s.px, s.pz);")
+            if (!$code.Contains('const s = session.state;')) { throw 'Missing spatial camera binding' }
+            $code = $code.Replace('const s = session.state;', "const s = session.state;`n    session.worldRender.Track(s.px, s.pz);")
         }
     } else {
         $entry = "$src/main.wang"

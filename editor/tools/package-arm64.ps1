@@ -13,7 +13,7 @@ if(!$IsMacOS -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitectu
     throw 'This Editor package requires a native macOS arm64 host'
 }
 $lock=Get-BeEditorRelease
-$wang=Resolve-EditorCompiler $WangExe
+$wang=Resolve-PublishedEditorCompiler $WangExe
 $hostLibrary=Join-Path (Split-Path -Parent $wang) 'libwang_host.dylib'
 $pin=$lock.assets['macos-arm64']
 function Assert-WangRelease {

@@ -22,7 +22,6 @@ if ($build) {
     $file=Join-Path $OutDir 'BlackEngine-Editor.exe'
     if (Test-Path -LiteralPath $file) { throw 'Expected a fresh Editor build directory' }
     . "$PSScriptRoot/resolve-compiler.ps1"
-    $Wang=Resolve-EditorCompiler $Wang
     # pack-editor invokes this original script with the staged sources as CWD.
     # Their GUI is a path dependency, and their binary must be rebuilt from those copies.
     $sourceRoot=$PWD.Path
@@ -30,6 +29,7 @@ if ($build) {
     if (!$checkout -and (Split-Path $sourceRoot -Leaf) -cne 'BlackEngine-Editor') {
         throw 'Run native-editor from the editor checkout or the staged BlackEngine-Editor project'
     }
+    $Wang=if ($checkout) { Resolve-EditorCompiler $Wang } else { Resolve-PublishedEditorCompiler $Wang }
     Invoke-BeBuildBin -Wang $Wang -Entry (Join-Path $sourceRoot 'src/main.wang') -OutDir $OutDir -Root $sourceRoot `
         -LockedEditor:$checkout -NoCache:(!$checkout) -ExtraArgs @('--backend','native','--no-plugins','--mode','app') -TimeoutSeconds 900 | Out-Host
     if ((Get-Item -LiteralPath $file).LinkType) { throw 'Refusing a linked Editor binary' }

@@ -1,18 +1,18 @@
 # 同步和增量验证
 
-从仓库根目录运行 [tools/be.wang](../tools/be.wang)。入口可直接由 Wang Release 运行，也可编译成本机程序。本文的 `be` 代表该源码入口。
+从仓库根目录运行 [tools/be.wang](../tools/be.wang)。入口可直接由最新全局 Wang 运行，也可编译成本机程序。本文的 `be` 代表该源码入口。
 
 ```sh
-../wang/target/release/wang run tools/be.wang -- dev
-../wang/target/release/wang run tools/be.wang -- impact src/core/ObjectPool.wang
-../wang/target/release/wang run tools/be.wang -- test object_pool frame_anim:frame_pool
-../wang/target/release/wang build-bin tools/be.wang --backend native --no-plugins -o build/cli
+wang run tools/be.wang -- dev
+wang run tools/be.wang -- impact src/core/ObjectPool.wang
+wang run tools/be.wang -- test object_pool frame_anim:frame_pool
+wang build-bin tools/be.wang --backend native --no-plugins -o build/cli
 build/cli/blackengine self-test
 ```
 
 ## 选择 Wang 编译器
 
-[GetWang](../tools/source/Host.wang) 使用显式的 `WANG_EXE`，未设置时只取同级 Wang 仓库的 `target/release/wang`，Windows 加 `.exe`。路径无效时直接报错。编辑器、`unit` 和制包还要求编译器及宿主库符合 [发行版摘要](../editor/wang-release.json)。从 0.4.13 起，源码检查、测试、编辑器和平台运行库统一使用 Wang 1.0.9。macOS 仅支持 Apple Silicon。首次构建前运行 `be prepare-gui`，它会一并准备独立的 [Spine2D](https://github.com/neko233-com/BlackEngine-Spine2D) 库。
+[GetWang](../tools/source/Host.wang) 优先使用显式的 `WANG_EXE`，无效时直接报错。源码开发默认从 PATH 的绝对目录选择最新全局 Wang，macOS 也支持 `~/.local/bin/wang`。制包时编译器及宿主库必须符合[发行版摘要](../editor/wang-release.json)。从 0.4.13 起，源码检查、测试、编辑器和平台运行库统一使用 Wang 1.0.9。macOS 仅支持 Apple Silicon。首次构建前运行 `be prepare-gui`，它会一并准备独立的 [Spine2D](https://github.com/neko233-com/BlackEngine-Spine2D) 库。
 
 ## 本地循环
 

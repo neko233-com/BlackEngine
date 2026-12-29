@@ -7,9 +7,9 @@
 在仓库根目录运行。以下命令可在其他平台查看清单与 WiX XML。
 
 ```sh
-../wang/target/release/wang run tools/be.wang -- plan --target windows-x64
-../wang/target/release/wang run tools/be.wang -- msi-plan --target windows-x64
-../wang/target/release/wang run tools/be.wang -- self-test
+wang run tools/be.wang -- plan --target windows-x64
+wang run tools/be.wang -- msi-plan --target windows-x64
+wang run tools/be.wang -- self-test
 ```
 
 ## 生成发行物

@@ -135,8 +135,8 @@ pinch 缩放 ×2、旋转 45°、质心平移、双指抬起不 tap、第三指�
 ## 6. 验证命令
 
 ```sh
-../wang/target/release/wang run tools/be.wang -- test UiValidation ModelView CanvasAsset OrthographicSprite
-../wang/target/release/wang run tools/be.wang -- build --entry src/ui/UiValidationProbe.wang --out build/ui-gallery
+wang run tools/be.wang -- test UiValidation ModelView CanvasAsset OrthographicSprite
+wang run tools/be.wang -- build --entry src/ui/UiValidationProbe.wang --out build/ui-gallery
 build/ui-gallery/blackengine
 ```
 
@@ -147,8 +147,8 @@ build/ui-gallery/blackengine
 ## 混合画布与负载验收
 
 ```sh
-../wang/target/release/wang run tools/be.wang -- test CanvasCache CanvasStress SpineEquipment SpineStability
-../wang/target/release/wang run tools/be.wang -- ui verify-mixed
+wang run tools/be.wang -- test CanvasCache CanvasStress SpineEquipment SpineStability
+wang run tools/be.wang -- ui verify-mixed
 ```
 
 使用与编辑器锁文件一致的 Wang Release。原生验收需可用的桌面 OpenGL 上下文。结果写入新建的 `build/shots/ui-mixed-*/` 目录，包括 `party.png` 和 `report.json`。角色使用现成插画组成的测试骨架，真实导出骨架另由 [Spine GPU 验收](Spine.md#gpu-回归验收) 覆盖。

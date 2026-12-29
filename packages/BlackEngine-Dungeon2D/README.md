@@ -48,17 +48,17 @@ import dungeon;
 
 @Test
 fn WalkToKey(){
-    let settings=dungeon.Defaults();
+    const settings=dungeon.Defaults();
     settings.seed=808;
-    let floor=dungeon.Generate(settings);
+    const floor=dungeon.Generate(settings);
     if (!floor.ok) {Panic(floor.error);}
-    let player=dungeon.Spawn(floor);
-    let path=floor.Path(player.cell,floor.key,player.hasKey);
+    const player=dungeon.Spawn(floor);
+    const path=floor.Path(player.cell,floor.key,player.hasKey);
     var i:int32=1;
     while (i<path.Len()) {
-        let to=path.Get(i);
-        let dx=to%floor.width-player.cell%floor.width;
-        let dy=to/floor.width-player.cell/floor.width;
+        const to=path.Get(i);
+        const dx=to%floor.width-player.cell%floor.width;
+        const dy=to/floor.width-player.cell/floor.width;
         Assert(player.Move(floor,dx,dy));i+=1;
     }
     Assert(player.hasKey);

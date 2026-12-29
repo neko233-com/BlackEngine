@@ -12,16 +12,16 @@ import ta;
 @Version("1")
 
 fn main(){
-    let c=ta.Create();
+    const c=ta.Create();
     Assert(ta.Register(c,"lift",101));
     Assert(ta.Typewriter(c,3));
     Assert(ta.SetText(c,"你好，[wave amp=6][lift height=4]世界[/lift][/wave]！"));
     ta.Sample(c,12);
     var i:int32=0;
     while(i<c.calls.Len()){
-        let call=c.calls.Get(i);i+=1;
+        const call=c.calls.Get(i);i+=1;
         if(call.active && call.effectId==101){
-            let g=c.glyphs.Get(call.index);
+            const g=c.glyphs.Get(call.index);
             g.Offset(0,0-ta.Param(call,"height",2));
         }
     }

@@ -113,7 +113,7 @@ function Add-BeLive2DFrame([string]$Entry,[bool]$Batch){
     $text+=@"
 
 pub fn project_frame(session:gameplay.Session,ticks:int64,keys:int64)->List<float64> {
-    let poses=live2d_game_frame(session,ticks,keys);
+    const poses=live2d_game_frame(session,ticks,keys);
     $sprites
     if(session.avatar.path!=""){
         session.avatar.Frame("",ticks);

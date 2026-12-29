@@ -44,7 +44,7 @@ pwsh -NoProfile -File tools/demo-repos.ps1 -Action Export -Repos BlackEngine-dem
 | `-Root` | demo 仓库父目录，默认 BlackEngine 的父目录 |
 | `-Repos` | 仓库名白名单，例如 `BlackEngine-demo-ios`；未知名称直接报错 |
 | `-Platforms` | `Export` 用，`wechat,douyin,android,ios` 的子集 |
-| `-Wang` | Wang CLI 路径；默认 `WANG_EXE`、`../wang/target/release|debug/wang`、`PATH` |
+| `-Wang` | Wang CLI 路径。源码开发优先使用显式参数，其次为 `WANG_EXE`，默认查找 PATH 上的全局 Wang |
 | `-Test` | `Check` 时额外运行各纯 Wang 仓库测试 |
 | `-Native` | 配合 `-Test` 使用 `--native` |
 

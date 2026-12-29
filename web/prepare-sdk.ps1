@@ -6,7 +6,7 @@ $root=Split-Path $PSScriptRoot
 . "$root/tools/wang.ps1"
 . "$root/editor/tools/resolve-compiler.ps1"
 . "$PSScriptRoot/embed-sdk.ps1"
-$wang=Resolve-EditorCompiler
+$wang=Resolve-PublishedEditorCompiler
 $repo=[IO.Path]::GetFullPath("$root/../wang")
 $pin=Get-BeEmbedSource $repo $wang
 $release=Get-BeSdkLock

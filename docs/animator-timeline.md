@@ -48,27 +48,27 @@ import "../src/animation/Timeline.wang" as tl;
 import "../src/animation/Animator.wang" as anim;
 
 // Timeline
-let tr = tl.TrackNew("root.x", [0, 500, 1000], [0, 5000, 10000]);
-let timeline = tl.TimelineNew(1000);
+const tr = tl.TrackNew("root.x", [0, 500, 1000], [0, 5000, 10000]);
+const timeline = tl.TimelineNew(1000);
 tl.TimelineAdd(timeline, tr);
 tl.TimelineSetEvents(timeline, tl.EventTrackNew([200, 700], [11, 22]));
-let st = tl.TimelineStateNew(1000, true, 1000);
+const st = tl.TimelineStateNew(1000, true, 1000);
 tl.TimelineAdvanceWithEvents(st, timeline.events, 400);
-let v = tl.TimelineSampleSum(timeline, st); // 4000（weight 默认 1000）
+const v = tl.TimelineSampleSum(timeline, st); // 4000（weight 默认 1000）
 
 // Animator
-let m = anim.MachineNew();
-let idle = anim.MachineAddNode(m, "idle", clip_idle, true);
-let run  = anim.MachineAddNode(m, "run", clip_run, true);
+const m = anim.MachineNew();
+const idle = anim.MachineAddNode(m, "idle", clip_idle, true);
+const run  = anim.MachineAddNode(m, "run", clip_run, true);
 anim.MachineAddTransition(m, idle, run,
     anim.PredParamEquals(), "go", 1, 200, true, false);
-let ctrl = anim.ControllerNew(m, idle);
-let state = anim.AnimatorStateNew(m);
-let input: Map<string, int64> = Map.New();
+const ctrl = anim.ControllerNew(m, idle);
+const state = anim.AnimatorStateNew(m);
+const input: Map<string, int64> = Map.New();
 anim.ControllerSetParam(ctrl, "go", 1);
 anim.AnimatorUpdate(state, ctrl, 16, input);
-let next = anim.NextState(ctrl, input); // 显式可查询
-let pose = anim.AnimatorPose(state);
+const next = anim.NextState(ctrl, input); // 显式可查询
+const pose = anim.AnimatorPose(state);
 ```
 
 2D 与 3D clip fixture 都在 `tests/Animator.test.wang` 内嵌（不依赖外部资源）：
@@ -94,7 +94,8 @@ let pose = anim.AnimatorPose(state);
 命令（Wang 编译器绝对路径）：
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src\animation\Timeline.wang
 & $w check src\animation\Animator.wang
 & $w test tests\Animator.test.wang -j 1 -v

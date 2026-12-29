@@ -11,7 +11,8 @@
 先按[工程准备](projects.md)准备一级子模块和 SVG 工具。本机需要含嵌套字段修复的 Wang CLI。Hub → 新建项目 → 3D → GPU 实战 → 创建并打开。也可在引擎根目录用 pwsh 7.5+：
 
 ```powershell
-$env:WANG_EXE = (Resolve-Path ../wang/target/release/wang.exe).Path
+. ./tools/wang.ps1
+$env:WANG_EXE = Get-Wang
 $p = Join-Path (Split-Path $pwd.Path) '星岛 3D'
 pwsh -NoProfile -File tools/templates.ps1 -Action Create -Id demo3d -ScenePreset gameplay -Project $p
 pwsh -NoProfile -File tools/templates.ps1 -Action Check -Project $p

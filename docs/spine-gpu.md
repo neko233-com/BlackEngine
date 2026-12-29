@@ -18,9 +18,9 @@ import "../business/SpineGpu.wang" as gpu;
 ```
 
 ```wang
-let plan = gpu.prepare(skel, sheet, 128);
+const plan = gpu.prepare(skel, sheet, 128);
 if (!plan.ok) { Panic(plan.error); }
-let device = gpu.open(plan);
+const device = gpu.open(plan);
 if (!device.ready) { Panic(device.error); }
 
 gpu.reset(device);
@@ -31,8 +31,8 @@ if (!gpu.push_pose(device, pose, 0.0, 0.0) ||
     gpu.close(device);
     Panic(device.error);
 }
-let x = gpu.coordinate(device, 1, 0, 0);
-let y = gpu.coordinate(device, 1, 0, 1);
+const x = gpu.coordinate(device, 1, 0, 0);
+const y = gpu.coordinate(device, 1, 0, 1);
 gpu.close(device);
 ```
 

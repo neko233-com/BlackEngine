@@ -4,7 +4,7 @@
 - Develop on the public neko233-com/BlackEngine main branch with the official HTTPS origin. Preserve user changes; do not switch branches, clean, reset, create worktrees, or add submodules.
 - Fetch origin/main periodically during long-running work and before finalizing changes; other contributors' PRs may have been merged. Compare the updated remote with local main and inspect relevant changes before continuing. Preserve local edits and do not integrate remote changes when the workspace is dirty or branches have diverged.
 - Use the Wang source entry `tools/be.wang`. New tools and tests use Wang. Do not add Python files or a shell dependency.
-- Resolve the current Wang Release with GetWang in `tools/source/Host.wang`, defaulting only to ../wang/target/release/wang[.exe]. Invalid explicit paths fail. Never fall back to PATH, debug, or another compiler. Keep the compiler and runtime in the sibling Wang repository.
+- Use the latest global Wang on PATH via GetWang in `tools/source/Host.wang`. On macOS the managed `~/.local/bin/wang` is also supported. An explicit `WANG_EXE` must work. Never select a sibling build or project-local compiler automatically. Distribution and installed builds must retain their release hash checks.
 - Engine owned source and libraries live under this repository's src/, editor/, and packages/. Generic Wang packages and wang-gui remain locked external dependencies. Third party and business add-ons may stay external; business repositories start with BlackEngine-.
 
 ## Code boundaries
@@ -15,7 +15,7 @@
 - GameObject, Scene, Component, and UI are module directories inside the same engine repository; directory structure does not create separate Git repositories.
 
 ## Fast development and verification
-- Start with `../wang/target/release/wang run tools/be.wang -- dev` once. If sync stops because of a dirty workspace or remote issue, inspect the error and preserve user changes.
+- Start with `wang run tools/be.wang -- dev` once. If sync stops because of a dirty workspace or remote issue, inspect the error and preserve user changes.
 - Use be impact to select affected cases, then run explicit be test or be unit commands. Run relevant headless checks first. Only run focused visual readback when rendered behavior changes; use Full HD landscape by default and retain PNG evidence.
 - Avoid unrelated full matrices. Report actual passes, blocked checks, and unverified platforms without substituting one platform for another.
 - Keep plans brief: state the scope and executable acceptance commands. Do not create extra specification files.

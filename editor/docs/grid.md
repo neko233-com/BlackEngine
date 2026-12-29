@@ -8,11 +8,11 @@
 
 ```wang
 import "GridLayout.wang" as grid;
-@version("1")
+@Version("1")
 
 fn arrange(c:grid.Cards)->bool{
     if(!grid.auto_fit(c,10,20,321,100,40,10,5)){return false;}
-    let second=grid.card(c,1);
+    const second=grid.card(c,1);
     return second.x==120 && second.w==101 && c.columns==3 && c.rows==2 && c.height==90;
 }
 ```
@@ -31,7 +31,7 @@ fn configure(b:grid.Box)->bool{
     grid.padding(b,12,16,12,16);
     if(!grid.column(b,grid.px(112)) || !grid.column(b,grid.minmax(160,720,1))){return false;}
     if(!grid.row(b,grid.px(36)) || !grid.row(b,grid.fr(1))){return false;}
-    let title=grid.item("title");
+    const title=grid.item("title");
     grid.place(title,0,0,2,1);
     if(!grid.add(b,title) || !grid.add(b,grid.item("nav"))){return false;}
     return grid.add(b,grid.item("content"));

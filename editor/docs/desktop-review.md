@@ -340,11 +340,11 @@ Ctrl 可以在拖动中按下或松开，最后一次释放鼠标时的状态决
 运行时可调用 `session.objects.Spawn("Loading","ProgressBar",0)`，再对对象调用 `SetValue(72)` 显示 72%。血条默认满血，剩余 25% 及以下变红。需要自定义上限、护盾或受伤残影时，在玩法文件顶部导入 `import "ui/ProgressBar.wang" as progress;`，保留每个角色的 `progress.Bar` 状态。
 
 ```wang
-let id=session.objects.Spawn("HP","HealthBar",0);
-let hp=session.objects.Get(id);
+const id=session.objects.Spawn("HP","HealthBar",0);
+const hp=session.objects.Get(id);
 hp.Rect(420,24);
 hp.Color(0x36cf91);
-let bar=progress.New(true);
+const bar=progress.New(true);
 bar.segments=10;
 bar.gap=3;
 bar.warning=20;
@@ -381,7 +381,7 @@ import "game/SkillIndicator.wang" as skill;
 session.aim.Configure("cone",6.0,2.0,1.0,1.5,75.0);
 if(session.aim.Aim(0.0,0.0,3.0,-2.0)){
     session.aim.Draw(session.debug,0.02,0x42caff);
-    let inside=session.aim.Contains(2.0,-1.0);
+    const inside=session.aim.Contains(2.0,-1.0);
 }
 Debug.DrawRay(session.debug,0.0,0.0,0.0,3.0,0.0,-2.0,0xffbc63,0);
 ```
@@ -454,11 +454,11 @@ pwsh -NoProfile -File ./tools/player.ps1 macos -Project ./MyGame -OutDir ./build
 在生成道具时调用一次以下代码。保留返回句柄，后续用 `Alive`、`Get`、`Destroy` 查询、修改或销毁实例。父句柄 `0` 表示根层级。
 
 ```wang
-let world=session.objects;
-let pickup=world.Spawn("Pickup","cube",0);
+const world=session.objects;
+const pickup=world.Spawn("Pickup","cube",0);
 world.Get(pickup).Position(0.0,0.0,1.0);
-let hud=world.Spawn("HUD","RectTransform",0);
-let button=world.Spawn("Collect","Button",hud);
+const hud=world.Spawn("HUD","RectTransform",0);
+const button=world.Spawn("Collect","Button",hud);
 world.Get(button).Rect(240,72);
 world.Get(button).Label("Collect");
 ```

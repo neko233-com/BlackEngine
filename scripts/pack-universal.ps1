@@ -52,7 +52,7 @@ if ($IsMacOS) {
     }
 }
 . "$root/editor/tools/resolve-compiler.ps1"
-$wang = Resolve-EditorCompiler
+$wang = Resolve-PublishedEditorCompiler
 $dist = Join-Path $root 'dist'
 $run = New-BeRunCache
 Push-Location $root

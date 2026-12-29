@@ -9,10 +9,10 @@ import "../src/animation/Tween.wang" as tw;
 @Version("1")
 
 fn main() {
-    let c = tw.TweenF64(0.0, 100.0, 1.0).Ease("out_quad").PingPong(true).Loops(2);
-    let uid = c.Uid();
+    const c = tw.TweenF64(0.0, 100.0, 1.0).Ease("out_quad").PingPong(true).Loops(2);
+    const uid = c.Uid();
     c.TickFrames(72, 60);
-    let frame = c.Snapshot();
+    const frame = c.Snapshot();
     Assert(frame.reverse && frame.played == 1);
     Assert(Math.Abs(frame.x - 96.0) < 1e-9);
     c.Pause();
@@ -35,12 +35,12 @@ fn main() {
 ## 显式池及兼容迁移
 
 ```wang
-let pool = tw.TweenPoolNew(256);
-let handle = tw.SlotOf(pool).From(0.0).To(10.0).Duration(0.5).OnComplete(42).Play();
+const pool = tw.TweenPoolNew(256);
+const handle = tw.SlotOf(pool).From(0.0).To(10.0).Duration(0.5).OnComplete(42).Play();
 Assert(handle.Ok());
-let uid = handle.Uid();
+const uid = handle.Uid();
 tw.TweenTickFrames(pool, 30, 60);
-let event = tw.TweenEventAt(pool, 0);
+const event = tw.TweenEventAt(pool, 0);
 Assert(tw.TweenEventValid(pool, event));
 Assert(tw.TweenKillCurrent(pool, event.id, event.generation));
 Assert(!tw.TweenKill(pool, uid));
@@ -56,9 +56,9 @@ Assert(!tw.TweenKill(pool, uid));
 可变状态只由一个任务推进。每个池使用独立的有界 Channel，工作任务只持有通道和 UID。失败的 TrySend 不阻塞，调用者决定重试还是放弃。池的所有者按消息预算在帧边界消费，重复或陈旧的消息也消耗预算。过期 UID 无法访问下一位占用者。
 
 ```wang
-let inbox: Channel<int64> = Channel.Create(128);
-let accepted = tw.RequestKill(inbox, uid);
-let killed = tw.DrainKills(pool, inbox, 64);
+const inbox: Channel<int64> = Channel.Create(128);
+const accepted = tw.RequestKill(inbox, uid);
+const killed = tw.DrainKills(pool, inbox, 64);
 tw.TweenUpdate(pool, dt);
 ```
 

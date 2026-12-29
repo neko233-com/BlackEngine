@@ -182,8 +182,8 @@ try{
     $configPath=Join-Path $entryFile.Directory.FullName 'MacPlayerConfig.wang'
     if([IO.File]::Exists($configPath)){throw 'Staged macOS Player config already exists.'}
     $configSource='@Version("1")'+[Environment]::NewLine+
-        'pub let width: int64 = '+$Width+';'+[Environment]::NewLine+
-        'pub let height: int64 = '+$Height+';'+[Environment]::NewLine
+        'pub const width: int64 = '+$Width+';'+[Environment]::NewLine+
+        'pub const height: int64 = '+$Height+';'+[Environment]::NewLine
     [IO.File]::WriteAllText($configPath,$configSource,[Text.UTF8Encoding]::new($false))
     Invoke-BeProcess $wang @('check',$entryFile.FullName,'--strip-editor') 120 -SlotWaitSeconds 30 | ForEach-Object { Write-Verbose $_ }
     $built=Invoke-BeBuildBin -Wang $wang -Root $stageRoot -Entry $entryFile.FullName -OutDir $buildOut `

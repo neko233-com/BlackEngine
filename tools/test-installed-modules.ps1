@@ -31,7 +31,7 @@ function Invoke-InstalledBuild([string]$Output,[bool]$ExpectHit) {
 }
 
 . "$PSScriptRoot/../editor/tools/resolve-compiler.ps1"
-$compilerMirror=Split-Path (Resolve-EditorCompiler)
+$compilerMirror=Split-Path (Resolve-PublishedEditorCompiler)
 $fixtureGit=(Get-Command git -CommandType Application | Select-Object -First 1).Source
 $before=Get-EngineSnapshot
 $previous=@{}

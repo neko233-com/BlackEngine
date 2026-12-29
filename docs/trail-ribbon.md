@@ -29,9 +29,9 @@ import "../src/game/TrailRibbon.wang" as ribbon;
 ## 验收
 
 ```powershell
-../wang/target/debug/wang test tests/TrailRibbon.test.wang -j 1
-../wang/target/debug/wang test tests/TrailRibbon.test.wang -j 1 --native
-../wang/target/debug/wang test tests/Trail.test.wang -j 1
+wang test tests/TrailRibbon.test.wang -j 1
+wang test tests/TrailRibbon.test.wang -j 1 --native
+wang test tests/Trail.test.wang -j 1
 ```
 
 - `tests/TrailRibbon.test.wang` 9 项：有向挤出非轴对齐、宽度/颜色随寿命渐细、锐角斜接限位、重复构建逐位一致、图像边缘裁剪、固定容量复用不增长、退化输入、过期点清空、PNG 落盘非黑且确定。

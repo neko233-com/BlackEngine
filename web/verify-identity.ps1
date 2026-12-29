@@ -38,7 +38,12 @@ try {
     & "$root/tools/player.ps1" web -Project $UpgradeProject
     if ($LASTEXITCODE) {throw 'Could not build garden v2'}
     if (!$BuildOnly) {
-        & node web/verify-identity.mjs $out
+        . "$root/tools/wang.ps1"
+        $previous=$env:WANG_EXE
+        try {
+            $env:WANG_EXE=Get-Wang
+            & node web/verify-identity.mjs $out
+        } finally { $env:WANG_EXE=$previous }
         if ($LASTEXITCODE) {throw 'Identity isolation test failed'}
     }
 } finally {Pop-Location}

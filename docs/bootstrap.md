@@ -33,9 +33,9 @@
 
 ## 源码开发与制包
 
-[GetWang](../tools/source/Host.wang) 读取 `WANG_EXE` 指定的编译器。没有显式配置时只使用同级 Wang 仓库的 `target/release/wang`，Windows 使用 `wang.exe`。指定的路径无效时会报错。安装版的私有工具链不会替换这个选择。
+[GetWang](../tools/source/Host.wang) 读取 `WANG_EXE` 指定的编译器。没有显式配置时使用 PATH 上的全局 Wang，macOS 也支持 `~/.local/bin/wang`。指定的路径无效时会报错。安装版的私有工具链不会替换这个选择。
 
-编辑器和制包会额外核对 [Wang 发行记录](../editor/wang-release.json) 中的编译器与宿主库摘要。编译器应与宿主库放在一起。使用官方发布归档或已核对的镜像，在运行前将 `WANG_EXE` 设为对应编译器的绝对路径。仅版本号相同的本地编译结果可能无法通过摘要校验。
+正式制包和验收会额外核对 [Wang 发行记录](../editor/wang-release.json) 中的编译器与宿主库摘要。编译器应与宿主库放在一起。使用官方发布归档或已核对的镜像，在运行前将 `WANG_EXE` 设为对应编译器的绝对路径。仅版本号相同的本地编译结果可能无法通过摘要校验。
 
 ```sh
 "$WANG_EXE" run tools/be.wang -- status

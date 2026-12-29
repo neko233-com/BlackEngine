@@ -348,7 +348,7 @@ function New-BeDesktopApp([string]$name,[string]$path,[string]$Root,[string]$Wor
     if ($name -in 'editor','probe','be') {
         $folder="$Root/editor"
         . "$folder/tools/resolve-compiler.ps1"
-        $opts.Wang=Resolve-EditorCompiler $Wang
+        $opts.Wang=Resolve-PublishedEditorCompiler $Wang
         $opts.Root=$folder
         $opts.LockedEditor=$true
     } elseif ($name -in 'agent','cinematic','mmd-inspect','gltf-inspect','package-inspect','module-pack') {

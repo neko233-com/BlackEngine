@@ -45,7 +45,7 @@ try{
 import live2d;
 @Version("1")
 fn main(){
-    let s=live2d.Parameters();
+    const s=live2d.Parameters();
     Assert(s.Set("Face.X",3.0) && s.Get("Face.X")==3.0);
     Io.Println("LIVE_OK");
 }
@@ -62,7 +62,7 @@ fn main(){
     $header=[Text.Encoding]::UTF8.GetString($data,8,[BitConverter]::ToInt32($data,4))|ConvertFrom-Json
     Assert-Case ($header.files.Count -eq 5 -and $header.files.name -cnotcontains 'unlisted.txt' -and $report.motions[0].values[0].value -eq 4) 'Unexpected Live2D payload'
     $entry="$game/src/gameplay.wang"
-    $modified="import live2d;`n"+$original.Replace('let p = self;', 'let p = self;let params=live2d.Parameters(); Assert(params.Set("Test",1.0));')
+    $modified="import live2d;`n"+$original.Replace('const p = self;', 'const p = self;const params=live2d.Parameters(); Assert(params.Set("Test",1.0));')
     [IO.File]::WriteAllText($entry,$modified)
     $opts=@{Source=$game;Action='Build';Platform='web';Out="$($run.FullName)/wbc"}
     $active=& "$PSScriptRoot/build-wanglib.ps1" @opts |ConvertFrom-Json

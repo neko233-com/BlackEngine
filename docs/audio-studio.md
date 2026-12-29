@@ -50,11 +50,11 @@ pwsh -NoProfile -File ./tools/test-audio-studio.ps1
 Direct CLI entry (built via `Invoke-BeBuildBin` into `build/audio-studio`):
 
 ```powershell
-../wang/target/release/wang run src/tools/AudioStudioTool.wang -- catalog
-../wang/target/release/wang run src/tools/AudioStudioTool.wang -- bake editor/audio-assets
-../wang/target/release/wang run src/tools/AudioStudioTool.wang -- validate editor/audio-assets/catalog.json
-../wang/target/release/wang run src/tools/AudioStudioTool.wang -- synth hit 160 1234 build/hit.wav
-../wang/target/release/wang run src/tools/AudioStudioTool.wang -- peaks chime 300 4242 32
+wang run src/tools/AudioStudioTool.wang -- catalog
+wang run src/tools/AudioStudioTool.wang -- bake editor/audio-assets
+wang run src/tools/AudioStudioTool.wang -- validate editor/audio-assets/catalog.json
+wang run src/tools/AudioStudioTool.wang -- synth hit 160 1234 build/hit.wav
+wang run src/tools/AudioStudioTool.wang -- peaks chime 300 4242 32
 ```
 
 `validate` checks catalog schema (`format`, `editor_only`, `count`, required

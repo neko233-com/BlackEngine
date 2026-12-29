@@ -7,7 +7,7 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $root=[IO.Path]::GetFullPath((Join-Path $PSScriptRoot '../..'))
 . "$root/editor/tools/resolve-compiler.ps1"
-$wang=Resolve-EditorCompiler $WangExe
+$wang=Resolve-PublishedEditorCompiler $WangExe
 $compilerDigest=Get-BeSha256File $wang
 if($Image -cnotmatch '\A[a-z0-9][a-z0-9./:_-]*\z'){throw 'Expected a local Kiri image reference'}
 $docker=(Get-Command docker -CommandType Application -ErrorAction Stop | Select-Object -First 1).Source

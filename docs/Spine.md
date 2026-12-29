@@ -4,7 +4,7 @@
 
 [BlackEngine-Spine2D](https://github.com/neko233-com/BlackEngine-Spine2D) 独立维护解析、动画、约束、物理、裁剪、CPU 网格与 GPU 蒙皮数据，并拥有自己的测试和示例。独立项目只需 Wang，无需安装 BE。BE 负责工程文件访问、图集解码、图形设备与预览窗口。
 
-源码开发首次运行 `../wang/target/release/wang run tools/be.wang -- prepare-spine`，或随 `prepare-gui` 一起准备依赖。根目录、editor 和 tests 的 Wang 锁文件指向同一提交。Full 组装时按 `tools/source/spine2d.lock` 核对每个文件，安装版使用本地路径。导入后，项目中的 `src/be/spine/Runtime.wang` 负责文件读取，`sdk/` 是固定的库副本。游戏构建不访问 GitHub。
+源码开发首次运行 `wang run tools/be.wang -- prepare-spine`，或随 `prepare-gui` 一起准备依赖。根目录、editor 和 tests 的 Wang 锁文件指向同一提交。Full 组装时按 `tools/source/spine2d.lock` 核对每个文件，安装版使用本地路径。导入后，项目中的 `src/be/spine/Runtime.wang` 负责文件读取，`sdk/` 是固定的库副本。游戏构建不访问 GitHub。
 
 ## 纯 Wang 运行库与复杂约束
 
@@ -34,7 +34,7 @@ import "be/spine/Runtime.wang" as spine;
 import "be/spine/sdk/src/Spine.wang" as spine2d;
 
 pub fn Shake()->spine2d.Rig{
-    let p=spine.LoadSelected();
+    const p=spine.LoadSelected();
     if(!p.ok){Panic(p.error);}
     Assert(p.Physics(true) && p.Play("shake",true) && p.Update(0));
     Assert(p.Mix("shake","idle",0.2));
@@ -51,7 +51,7 @@ pub fn Shake()->spine2d.Rig{
 - `ResetPhysics()` 重置惯性。角色销毁时调用 `Close()` 释放绘制缓冲。示例见 [工程测试](../tools/test-spine-official.wang.in)。
 - [官方版本规则](https://esotericsoftware.com/spine-versioning) 要求运行库主、次版本与导出匹配。验证范围限表内版本和 BE 支持的 PNG 图集。未验证其他 beta 导出、非 Mac 宿主或所有 API 组合。BE 不提供编辑器创作能力。
 
-逐帧验证在 [独立仓库的测试入口](https://github.com/neko233-com/BlackEngine-Spine2D/blob/main/tests/Verify.wang) 中执行。Apple Silicon Mac 首次运行 `../wang/target/release/wang run tests/Verify.wang -- --fetch --gpu --reference`，之后可移除 `--fetch`。只有测试目录的官方库对照程序使用 JavaScriptCore。BE 项目测试单独检查导入、口型、物理、GPU 读回与文件保护。
+逐帧验证在 [独立仓库的测试入口](https://github.com/neko233-com/BlackEngine-Spine2D/blob/main/tests/Verify.wang) 中执行。Apple Silicon Mac 首次运行 `wang run tests/Verify.wang -- --fetch --gpu --reference`，之后可移除 `--fetch`。只有测试目录的官方库对照程序使用 JavaScriptCore。BE 项目测试单独检查导入、口型、物理、GPU 读回与文件保护。
 
 对照覆盖 30 组模型与导出版本的 JSON 和 SKEL，含循环和跨 180 度的动作过渡。334 次播放共 40,955 帧。按帧检查 11,845,788 个有效世界矩阵分量，位置误差上限为 0.005 个骨架单位，线性矩阵分量为 0.0001。另对 6 个 4.3 样本分别以两种格式检查 120 帧，验证裁剪后索引对应的 2,289,126 个顶点，坐标和 UV 容差为 0.001，同时检查页面、混合模式与三角形数量。此项未验证所有模型的逐像素一致性。
 
@@ -81,7 +81,7 @@ import "be/spine/Runtime.wang" as spine;
 import "be/spine/sdk/src/Spine.wang" as spine2d;
 
 pub fn CreateGuest()->spine2d.Rig {
-    let guest=spine.LoadSelected();
+    const guest=spine.LoadSelected();
     if(!guest.ok){Panic(guest.error);}
     Assert(guest.Play("walk",true));
     Assert(guest.Wear(["full-skins/girl","hair/blue"]));
@@ -136,8 +136,8 @@ GPU 蒙皮不可用时使用 CPU。权重纹理超限、附件暂不兼容时，
 运行时在 `stage.Open` 之后注册纹理，装备更改后调用 `stage.Update(actor,0)`，保持当前动画时刻。整套更换可调用 `stage.Wear(actor,folder,spec)`，目录前缀应为空或以斜线结尾。更新失败可读取 `stage.skin.gear.error`。相同组的新装备替换旧件，卸下会露出原有动画附件。纹理缓存到 Stage 关闭。
 
 ```wang
-let page=stage.LoadEquipment("assets/weapons/axe.png",false);
-let axe=equipment.New("main","weapon","weapon","replace",page,256,256,0,0,256,256);
+const page=stage.LoadEquipment("assets/weapons/axe.png",false);
+const axe=equipment.New("main","weapon","weapon","replace",page,256,256,0,0,256,256);
 axe.width=165.0;axe.height=165.0;axe.rotation= -118.0;
 axe.pivotX=0.75;axe.pivotY=0.16;
 Assert(stage.Equip(actor,axe));
@@ -158,8 +158,8 @@ BlackEngine 的 `SpineGL.Stage` 为每个角色保存独立的顶点缓冲、索
 在源码仓库根目录执行。设备验收用编辑器锁定的 Wang Release 和真实 OpenGL 上下文，无法创建设备或检测到软件渲染器时失败。
 
 ```sh
-../wang/target/release/wang run tools/be.wang -- test SpineSkinning SpineImport
-../wang/target/release/wang run tools/be.wang -- spine verify-gpu
+wang run tools/be.wang -- test SpineSkinning SpineImport
+wang run tools/be.wang -- spine verify-gpu
 ```
 
 可追加多个 `--asset 骨架路径 图集路径`。路径相对仓库根目录，支持 JSON 和 SKEL，PNG 放在图集指定的位置。每个动画从开头、连续推进 9 tick、时长的 58% 和 87% 取样。只读模型数据，不执行项目脚本。默认使用内置的坐标渐变测试页，不依赖外部模型。结果位于 `build/shots/spine-gpu-*/report.json`，同目录保留重点帧的 PNG。
@@ -176,7 +176,7 @@ BlackEngine 的 `SpineGL.Stage` 为每个角色保存独立的顶点缓冲、索
 
 `preview` 中空格切动作，S 换皮肤，E 切换 blink 动画，M 切换嘴部开合。预览和读回的 `--sample` 单位是毫秒。用 `--slot eyes=eyes-closed` 指定附件，`--jaw BONE` 和 `--lips SLOT,CLOSED,OPEN` 指定口型绑定。可以在 import 或 select 时保存这些设置。render 和 preview 的覆盖不改变选择。
 
-[Spine2D 示例](../examples/Spine2D/README.md) 仅在源码仓库运行。用 `../wang/target/release/wang run tools/be.wang -- spine arena examples/Spine2D` 启动。N 切动作，C 换装，E 眨眼，M 切换口型。
+[Spine2D 示例](../examples/Spine2D/README.md) 仅在源码仓库运行。用 `wang run tools/be.wang -- spine arena examples/Spine2D` 启动。N 切动作，C 换装，E 眨眼，M 切换口型。
 
 ## 纯 Wang 模式的兼容范围和验证
 
@@ -208,12 +208,12 @@ Spine = { path = "../BlackEngine/packages/spine" }
 ```wang
 import Spine;
 
-let asset = Spine.LoadAsset(json_text, atlas_text);
-let player = Spine.NewPlayer(asset.skel);
+const asset = Spine.LoadAsset(json_text, atlas_text);
+const player = Spine.NewPlayer(asset.skel);
 Spine.Play(player, "walk", true);
 Spine.Tick(player, 0.016);
 Spine.Collect(player, asset.sheet);
-let batch = Spine.Batch(player);
+const batch = Spine.Batch(player);
 ```
 
 包清单 `packages/spine/wang.toml`：`name = "blackengine-spine"`，`version = "1.0.0"`，`entry = "../../src/lib/Spine.wang"`。GPU 蒙皮继续由 [SpineGpu.wang](spine-gpu.md) 负责，本模块不依赖窗口或 GPU。

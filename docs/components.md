@@ -9,8 +9,8 @@
 将 [Component.wang](../src/core/Component.wang) 导入为 `comp`，并使用示例中的 `Counter` 类。以下代码创建组件，挂到稳定实体 7，推进一步后停用，最后卸载。
 
 ```wang
-let registry = comp.RegNew();
-let counter = new Counter { id: 7, on: true, ticks: 0 };
+const registry = comp.RegNew();
+const counter = new Counter { id: 7, on: true, ticks: 0 };
 comp.RegAttach(registry, counter);
 comp.RegTick(registry, 1.0 / 60.0);
 AssertEq(counter.ticks, 1);

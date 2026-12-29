@@ -22,7 +22,7 @@ try {
     stream.Put(visible);
     for i in 0..batch.count{
         if(!batch.VisibleAt(i as int32)){continue;}
-        let e=batch.lines.Get(i as int32);
+        const e=batch.lines.Get(i as int32);
         stream.Real(e.x);stream.Real(e.y);stream.Real(e.z);
         stream.Real(e.u);stream.Real(e.v);stream.Real(e.w);
         stream.Put(e.rgb);if(e.skill){stream.Put(1);}else if(e.label!=""){if(e.screen){stream.Put(3);}else{stream.Put(2);}stream.Text(e.label);}else{stream.Put(0);}
@@ -74,7 +74,7 @@ try {
             }
         }
         $advance='session.debug.BeginFrame(ticks);'
-        $lines="    let batch=session.debug;`n"+$strokes
+        $lines="    const batch=session.debug;`n"+$strokes
     }
     if($gameplay -cmatch '(?m)^\s*import\s+"GameObject\.wang"\s+as\s+(\w+)\s*;' -and
        $gameplay -cmatch ('\bobjects\s*:\s*'+$Matches[1]+'\.World\s*;')){
@@ -91,8 +91,8 @@ try {
         $advance+='if(port.ControlId()>0 && session.objects.Alive(port.ControlId())){session.objects.Get(port.ControlId()).SetValue(port.ControlValue());}'
     }
     $sample=if($adapter.Contains('pub fn project_frame_api(')){
-        'project_frame(session,ticks,keys);let frame=session.poses;'
-    }else{'let frame=project_frame(session,ticks,keys);'}
+        'project_frame(session,ticks,keys);const frame=session.poses;'
+    }else{'const frame=project_frame(session,ticks,keys);'}
     $adapter='import "PlayWire.wang" as wire;'+[Environment]::NewLine+$adapter+@"
 
 pub fn play_sample(session:gameplay.Session,ticks:int64,keys:int64,port:wire.Port,stream:wire.Stream){

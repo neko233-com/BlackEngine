@@ -50,11 +50,11 @@ pwsh -NoProfile -File ./tools/be.ps1 pack
 ```wang
 import "editor/Panel.wang" as panel;
 import "ui/Flex.wang" as flex;
-@version("1")
+@Version("1")
 
 pub fn custom_window() -> panel.Panel {
-    let p = panel.panel_new(1, "column");
-    let root = flex.node(p.tree, 1);
+    const p = panel.panel_new(1, "column");
+    const root = flex.node(p.tree, 1);
     root.pad = 8;
     root.gap = 6;
     flex.add(p.tree, 1, 2, "row", 26, 0);
@@ -71,8 +71,8 @@ pub fn custom_window() -> panel.Panel {
 在 Studio 内使用 `dock.install` 即可接入 Window 菜单、快捷键、底部标签、布局、绘制、鼠标和键盘导航。参照 [Lighting](../src/editor/LightingWindow.wang) 或 [Material](../src/editor/MaterialWindow.wang) 实现 `dock.WindowHandler`。例如，在 `studio_new` 中用独立的 owner 和命令 ID 注册第二个材质面板。
 
 ```wang
-let p = material.controls();
-let handler = new material.Material { p: p, st: st };
+const p = material.controls();
+const handler = new material.Material { p: p, st: st };
 Assert(dock.install(windows, r, 8, 50, "Palette", "ctrl+9", p, handler));
 ```
 

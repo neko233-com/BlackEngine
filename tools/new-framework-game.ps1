@@ -24,7 +24,7 @@ $frame="pub fn frame($($owner): Session, ticks: int64, keys: int64) {"
 if (!$code.Contains('pub fn FrameApiVersion() -> int64 { return 2; }') -or
     $code.Split($frame).Length -ne 2 -or !$checks.Contains('play.frame(')) { throw 'Unexpected gameplay template' }
 $entry=$frame.Replace('keys: int64','physical: int64')
-$game=$code.Replace($frame,"$entry`n    let keys = fw.InputMaskSwap(physical, 1, 2);`n    Assert(keys >= 0);")
+$game=$code.Replace($frame,"$entry`n    const keys = fw.InputMaskSwap(physical, 1, 2);`n    Assert(keys >= 0);")
 [IO.File]::WriteAllText($src,"import fw;`n"+$game)
 # The original gameplay tests express logical positions. Drive those positions
 # using the new physical controls; keep all movement and reset assertions.
@@ -38,8 +38,8 @@ $checks+=@"
 
 @Test
 fn MirroredControls() {
-    let p = play.start(1);
-    let pose = p.$field;
+    const p = play.start(1);
+    const pose = p.$field;
     play.frame(p, 1, 2);
     Assert(pose.Get(4) < $spawn);
     play.frame(p, 1, 128);

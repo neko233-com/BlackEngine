@@ -35,7 +35,7 @@ function Get-BeExtensionRemaining {
 $child=$null
 try {
     . "$PSScriptRoot/../editor/tools/resolve-compiler.ps1"
-    $compiler=Resolve-EditorCompiler
+    $compiler=Resolve-PublishedEditorCompiler
     $msg=$utf8.GetString([Convert]::FromBase64String($Request)) | ConvertFrom-Json -AsHashtable -DateKind String
     foreach ($field in 'project','action','path','payload') {
         if ($msg[$field] -isnot [string] -or $msg[$field].Contains([char]0)) {throw "Invalid extension request field: $field"}
@@ -60,7 +60,7 @@ try {
         Assert-BeExtensionFile "$root/$($msg.path)"
     } else {throw 'Unknown extension action'}
 
-    # Resolve-EditorCompiler verifies the release digest. Launch exactly one
+    # Resolve-PublishedEditorCompiler verifies the release digest. Launch exactly one
     # compiler per request, with no extra help process on the edit path.
     $info=[Diagnostics.ProcessStartInfo]::new($compiler)
     $info.WorkingDirectory=$root

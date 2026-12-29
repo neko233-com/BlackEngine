@@ -33,10 +33,10 @@ import "gameplay.wang" as play;
 @Version("1")
 
 fn Sample() {
-    let s = play.start(1);
-    let readout = s.info;
+    const s = play.start(1);
+    const readout = s.info;
     play.frame(s, 0, 0);
-    let before = readout.Get(4);
+    const before = readout.Get(4);
     play.frame(s, 8, 2);
     Assert(readout.Get(4) > before);
     play.sprites(s, 1920, 1080);
@@ -46,6 +46,6 @@ fn Sample() {
 
 ## 升级旧工程
 
-安装新版本不会改写已有工程。旧模板把 `Session` 的列表直接返回给调用者，严格检查可能报告 `E_BORROW_ESCAPE`。先创建同类型的临时新工程，对照 `src/gameplay.wang`，把本项目的玩法逻辑保留在原有状态更新位置。将 `let f = play.frame(...)` 调整为先调用 `play.frame(...)`，再从表中的字段读取。同步调整自有测试、扩展和调用方。保留游戏的应用 ID、资源、场景与 GUID。评估通过后再更新项目的玩法源码，重新生成模块包和首发清单。
+安装新版本不会改写已有工程。旧模板把 `Session` 的列表直接返回给调用者，严格检查可能报告 `E_BORROW_ESCAPE`。先创建同类型的临时新工程，对照 `src/gameplay.wang`，把本项目的玩法逻辑保留在原有状态更新位置。将 `const f = play.frame(...)` 调整为先调用 `play.frame(...)`，再从表中的字段读取。同步调整自有测试、扩展和调用方。保留游戏的应用 ID、资源、场景与 GUID。评估通过后再更新项目的玩法源码，重新生成模块包和首发清单。
 
 原生构建要求 Frame API 2。仅补版本声明不能解决所有权、返回值或列表生命周期问题。使用 `be check` 验证入口，并在项目测试中检查实例隔离、移动、重置以及已有列表引用能否读到最新数据。2D 项目还应检查精灵批次长度和分组。安装目录的离线复验见[桌面发行](desktop-distribution.md)。

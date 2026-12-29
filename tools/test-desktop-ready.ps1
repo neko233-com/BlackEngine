@@ -50,7 +50,7 @@ foreach ($key in $keys) { $before[$key]=[Environment]::GetEnvironmentVariable($k
 $service=$null
 try {
     . "$PSScriptRoot/../editor/tools/resolve-compiler.ps1"
-    $selected=if ($WangExe) { Resolve-EditorCompiler $WangExe } else { Resolve-EditorCompiler }
+    $selected=if ($WangExe) { Resolve-PublishedEditorCompiler $WangExe } else { Resolve-PublishedEditorCompiler }
     $compilerMirror=Split-Path $selected
     $selected=(Get-FileHash -LiteralPath $selected).Hash
     $clock=[Diagnostics.Stopwatch]::StartNew()

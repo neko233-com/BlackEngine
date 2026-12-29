@@ -122,11 +122,11 @@ pwsh -NoProfile -File ./tools/atlas-studio.ps1 -Action slice-anim `
 ## 验收证据（headless）
 
 ```powershell
-./../wang/target/release/wang check src/editor/AtlasStudio.wang --ownership
-./../wang/target/release/wang check src/tools/AtlasStudioTool.wang --ownership
-./../wang/target/release/wang check tests/AtlasStudio.test.wang --ownership
-./../wang/target/release/wang test tests/AtlasStudio.test.wang --strict -j 1
-./../wang/target/release/wang test tests/AtlasStudio.test.wang --strict --native -j 1
+wang check src/editor/AtlasStudio.wang --ownership
+wang check src/tools/AtlasStudioTool.wang --ownership
+wang check tests/AtlasStudio.test.wang --ownership
+wang test tests/AtlasStudio.test.wang --strict -j 1
+wang test tests/AtlasStudio.test.wang --strict --native -j 1
 pwsh -NoProfile -File ./tools/test-atlas-studio.ps1
 ```
 

@@ -5,7 +5,7 @@ $ErrorActionPreference='Stop'
 if ([IO.Path]::GetFileName($Stage) -cnotmatch '^\.be-create-[a-f0-9]{32}$') {throw 'Expected a new gameplay staging directory'}
 $file="$Stage/src/Rules.wang"
 $rules=[IO.File]::ReadAllText($file).Replace("`r`n","`n")
-if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($rules))) -cne 'A744B335E87A78BF1768D9B20AB1413A94BBCBC213DE6861B3EAB7205EF25F03') {
+if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($rules))) -cne '8F103EB8F2DB4FD38BEE2BBF0E24067516CEAD210526913260A74505ED4EE995') {
     throw 'Review the 2D hit feedback before changing the demo revision'
 }
 foreach($edit in (Get-Content "$PSScriptRoot/hit.json" -Raw | ConvertFrom-Json)){

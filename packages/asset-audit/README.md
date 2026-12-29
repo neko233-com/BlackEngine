@@ -8,10 +8,10 @@
 
 ```wang
 import audit;
-@version("1")
+@Version("1")
 
 fn build_index(body:string)->audit.Index{
-    let index=audit.create();
+    const index=audit.create();
     if(!audit.read(index,"cn","shop",body)){
         Panic(index.error+" line "+ToString(index.line));
     }

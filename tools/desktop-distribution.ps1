@@ -21,7 +21,7 @@ if ($Action -eq 'Verify') {
 if ([IO.Path]::Exists($dest)) { throw "Destination already exists: $dest" }
 if (![IO.Directory]::Exists([IO.Path]::GetDirectoryName($dest))) {throw 'Choose an existing parent directory on the workspace volume'}
 . "$root/editor/tools/resolve-compiler.ps1"
-$wang=if ($WangExe) {Resolve-EditorCompiler $WangExe} else {Resolve-EditorCompiler}
+$wang=if ($WangExe) {Resolve-PublishedEditorCompiler $WangExe} else {Resolve-PublishedEditorCompiler}
 Assert-BeRuntimePath $wang
 Assert-BeNativeTarget $wang
 $selected=Get-BeRuntimeHash $wang

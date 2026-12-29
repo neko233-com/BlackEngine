@@ -12,7 +12,7 @@ import vscode;
 @Version("1")
 
 pub fn Target(root:string,manifest:string,exe:string)->List<string>{
-    let plan=vscode.Plan(root,manifest,"src/手牌 UI.wang",exe,12,5);
+    const plan=vscode.Plan(root,manifest,"src/手牌 UI.wang",exe,12,5);
     if(!plan.ok){Panic(plan.error);}
     return plan.args;
 }

@@ -20,7 +20,6 @@ Write-Host "Replay evidence=$run"
 $project="$run/demo3d"
 $previousWang=$env:WANG_EXE
 try {
-    if (!$env:WANG_EXE) { $env:WANG_EXE=(Get-Item -LiteralPath "$root/../wang/target/release/wang.exe").FullName }
     $compilerHash=(Get-FileHash -LiteralPath (Get-Wang)).Hash
     $meta=& "$root/tools/templates.ps1" -Action Create -Id demo3d -ScenePreset gameplay -Project $project | ConvertFrom-Json
     $identity=& "$root/tools/player-identity.ps1" -Project $project -RequireGraph

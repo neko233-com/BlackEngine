@@ -9,7 +9,7 @@ Set-StrictMode -Version Latest
 . "$PSScriptRoot/tests/DemoFixture.ps1"
 $engineDir=(Get-Item -LiteralPath $Engine).FullName
 $be=Join-Path $engineDir (Get-BeExecutableName be)
-$compiler=if($WangExe){Resolve-EditorCompiler $WangExe}else{Resolve-EditorCompiler}
+$compiler=if($WangExe){Resolve-PublishedEditorCompiler $WangExe}else{Resolve-PublishedEditorCompiler}
 $mirror=Split-Path $compiler
 $lease=New-BeRunCache
 $base=$lease.FullName

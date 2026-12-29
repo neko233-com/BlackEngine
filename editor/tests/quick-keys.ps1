@@ -41,7 +41,7 @@ try {
     Debug.DrawLabel(session.debug,0.0,2.0,0.0,"Play 预览",0xffd457,0);
     Debug.LogWarning(session.debug,"HUD QA",0);
     Debug.DrawWireBox(session.debug,0.0,0.0,0.0,2.6,2.6,2.6,0x73e6b4,0);
-    let aim=skill.New();
+    const aim=skill.New();
     Assert(aim.Configure("cone",2.0,1.0,0.0,1.0,75.0));
     Assert(aim.Aim(0.0,-1.0,1.0,-1.0));aim.Draw(session.debug,-0.5,0x44cdff);
     SpawnProbe(session,ticks);

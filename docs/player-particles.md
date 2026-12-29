@@ -62,7 +62,8 @@ iOS Windows 检查只在 MSVC 运行导出包的 C++ 实现。Mac 可加 `-Requi
 在引擎仓库根目录用 PowerShell 7.5+、MSVC、Wang release 和硬件 GPU。以下 GPU 测试使用临时工程，不安装 MSI。联机测试会启动两份原生游戏。Live 测试需要一个新建的默认横屏 Demo3D gameplay 工程，且原工程尚无粒子文件。
 
 ```powershell
-$env:WANG_EXE = (Resolve-Path ../wang/target/release/wang.exe).Path
+. ./tools/wang.ps1
+$env:WANG_EXE = Get-Wang
 & $env:WANG_EXE test tests/PlayerEmitter.test.wang
 & $env:WANG_EXE test tests/PlayerEmitter.test.wang --native
 pwsh -NoProfile -File tools/test-particle-settings.ps1

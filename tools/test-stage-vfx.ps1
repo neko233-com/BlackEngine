@@ -28,7 +28,7 @@ pub fn frame(session:Session,ticks:int64,keys:int64)->List<float64> { return Lis
         [IO.File]::WriteAllText($entry,@'
 @Version("1")
 fn main() {
-    let h=project_vfx_create(0,233,48,48,24,0,1000,0,16758861);
+    const h=project_vfx_create(0,233,48,48,24,0,1000,0,16758861);
     AssertEq(project_vfx_advance(h,8,1),8);
     AssertEq(project_vfx_hash(h),2065112692);
     AssertEq(project_vfx_draw(h).Len(),336);
@@ -57,7 +57,7 @@ fn main() {
 import graph;
 @Version("1")
 fn main() {
-    let effect=graph.Read(graph.Sparks());
+    const effect=graph.Read(graph.Sparks());
     Assert(effect.ok && effect.Send("Hit",1,1,0,0,0) && effect.Step(12));
     Assert(effect.Draw(1000));
     AssertEq(effect.stream.Len(),294);
