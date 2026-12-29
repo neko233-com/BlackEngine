@@ -11,7 +11,7 @@
 | 背包与图鉴 | `CollectionView.New` 配置列数和行高，Refresh 提交有稳定键的数据源。滚动或布局变化后 Sync，多个列表共用一次路由时分别调用 Handle。 |
 | 页面与弹窗 | `Navigation.New` 注册页面根节点和初始焦点，用 Open、Back 切换。模态层应位于被遮挡页面上方。键盘、手柄和指针走同一个栈。 |
 | 2D 动画与拾取 | `Sprite2D.Png` 创建图集，Add 记录区域和轴心，Clip 指定帧和刻度，Actor 按 Play、Seek、Sync 更新。Pick 依据透明度和裁剪拾取。 |
-| 字体和可读性 | `Typography.New` 的 Register 和 Define 共享字库和样式，Scale 统一调整字号，fit 在空间不足时缩小，ellipsis 以省略号截断。 |
+| 字体和可读性 | `Typography.New` 的 Register 和 Define 共享字库和样式，Scale 统一调整字号，fit 在空间不足时缩小，ellipsis 仅在文本超出宽高时以省略号截断（可容纳的多行文本保持完整，不计入 overflow）。 |
 
 命名：本引擎的 UI 系统一律叫 **UI framework / UI 框架**，不叫 UGUI。Unity 的 UGUI 只作能力与性能对照对象。
 

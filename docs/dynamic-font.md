@@ -120,7 +120,7 @@ store.FontStoreDrawText(s, "zh-Hant-TW", "A中", 48, img, 4, 4, 0, 16777215);
 ```
 
 - `FontStore` 持有已加载字体 `Map<key, FontFaceRecord>`、顺序表、locale→key 栈、默认 key、修订号与错误计数。
-- 事务式加载：`FontStoreLoad(store,key,path,revision)` 先读字节、解析校验，成功才替换；同 key 必须 `revision` 严格递增，否则 `stale_revision` 保留旧字体。`FontStoreLoadChecked` 额外校验期望 checksum（不匹配 `checksum_mismatch`），失败不改变旧状态。错误计入 `FontStoreErrorCount`/`FontStoreError`。
+- 事务式加载：`FontStoreLoad(store,key,path,revision)` 先读字节、解析校验，成功才替换；同 key 必须 `revision` 严格递增，否则 `stale_revision` 保留旧字体。`FontStoreLoadChecked` 额外校验期望 checksum（不匹配 `checksum_mismatch`），失败不改变旧状态。checksum 逐字节覆盖完整字体文件（不做抽样），任一字节变化都会改变校验值；错误计入 `FontStoreErrorCount`/`FontStoreError`。
 - 字面栈：`FontStoreBind(store, locale, keys)` 绑定有序回退键；`FontStoreStackFor` 先查规范化 locale，再逐级父 locale（如 `zh-hant-tw → zh-hant → zh`），再落默认 key。`FontStoreResolvedKey` 在该栈逐键检查字形覆盖（`DynamicFontGlyphIndex > 0`），最后扫描全部已注册字体兜底；`FontStoreResolve` 直接返回命中字体。
 - 单字符/整段绘制：`FontStoreDrawChar`、`FontStoreDrawText` 按字（含 CJK）逐字符跨字体回退；未知字符落 `?`。`FontStoreDrawText` 在相邻字符解析为同一字体时应用该字体的 GSUB 连字与 GPOS 字距，换行/换字体/缺字不跨接；绘制按实际 glyph id 取位图。
 - locale 规范化 `FontStoreLocale("zh_Hant_TW") == "zh-hant-tw"`，纯 ASCII 小写 + 连字符。

@@ -1,6 +1,6 @@
 # 编辑器语言与工作区
 
-默认是 English，不读取系统语言。顶部 Check 左边的 **中文** 切换为简体中文，**EN** 切回英文。语言写入当前用户的 `%LOCALAPPDATA%\BlackEngine-Editor.ini`（`[Workspace]`、`Language=en` 或 `Language=zh-CN`），下次打开生效；路径不可用时只改变本窗口。缺失或未知值使用英文。不会自动改项目、重新启动游戏或翻译标题、节点、设备数据、Agent 命令和外部日志。切换时保留草稿；打开搜索弹层后先按 Esc 收起。
+工作区首次启动按系统语言（`zh-CN`、`zh-TW`、`en`）选择界面；显式偏好保存在当前用户的 `%LOCALAPPDATA%\BlackEngine-Editor.ini`（或 macOS `~/Library/Application Support/BlackEngine-Editor.ini`）的 `[Workspace]`、`Language` 字段，支持 `zh-CN`、`zh-TW`、`en`，写入字体时保留已选语言。顶部 Check 左边的 **中文 / EN** 在简体中文与英文间切换；CanvasDesigner 的 **窗口 → 语言** 可在 `zh-CN → zh-TW → en` 间循环预览并同步字体渲染语言，不改动草稿或项目。路径不可用时只改变本窗口；缺失或未知值回退系统语言。不会自动改项目、重新启动游戏或翻译标题、节点、设备数据、Agent 命令和外部日志。切换时保留草稿；打开搜索弹层后先按 Esc 收起。
 
 工具栏和检查器使用石墨灰与蓝色，危险操作仍以暖色提示。游戏工程的 F5 是普通运行；F6 或 **2× F6** 需单独确认可信工程，双开主机由 dual-game-views 定义。默认独立模式中 P1、P2 分别控制两个实例，方块停止两者。[联机模式](desktop-review.md#本机联机双开)下任一席退出会结束整组。双开确认与代码热更确认互相独立。
 
