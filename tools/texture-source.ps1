@@ -70,7 +70,7 @@ function Get-BeTextureRecipe {
     'texture-wang/1'
     Get-BeSha256File (Get-Wang)
     foreach ($file in 'texture-source.ps1','../src/tools/CookTexture.wang','../src/tools/TextureCook.wang',
-        '../src/core/RasterDecode.wang','../src/core/Gif.wang','../src/core/PngPalette.wang','../packages/asset-library/src/Tga.wang','../src/core/WebP.wang','../src/core/PngDecode.wang','../packages/asset-library/src/Gzip.wang') {
+        '../src/core/RasterDecode.wang','../src/core/Gif.wang','../src/core/PngPalette.wang','../packages/asset-library/src/Tga.wang','../src/core/WebP.wang','../src/core/PngDecode.wang','../packages/asset-library/src/Gzip.wang','../packages/asset-library/src/SimdPolicy.wang') {
         Get-BeSha256File "$PSScriptRoot/$file"
     }
 }

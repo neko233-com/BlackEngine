@@ -138,6 +138,7 @@ $inspectors=[ordered]@{
     PngDeflate='src/core/Deflate.wang'
     PngDecode='src/core/PngDecode.wang'
     PngGzip='packages/asset-library/src/Gzip.wang'
+    SimdPolicy='packages/asset-library/src/SimdPolicy.wang'
 }
 foreach ($file in $inspectors.GetEnumerator()) {
     $group=switch ($file.Key) {
@@ -148,6 +149,7 @@ foreach ($file in $inspectors.GetEnumerator()) {
         PngDeflate {'SpineCore'}
         PngDecode {'SpineCore'}
         PngGzip {'AssetLibraryCode'}
+        SimdPolicy {'AssetLibraryCode'}
         MmdModel {'MmdCode'}
         MmdNames {'MmdCode'}
         MmdCp932 {'MmdCode'}

@@ -49,7 +49,7 @@ foreach ($target in 'windows-x64','macos-arm64','linux-x64') {
         if($file -cnotin $full.files){throw "Unexpected Live2D package selection $file for $target"}
     }
     foreach ($file in 'packages/asset-library/src/ArtImport.wang',
-        'packages/asset-library/src/UnrealPackage.wang','packages/asset-library/src/Gzip.wang','packages/wang-obj/src/lib.wang'){
+        'packages/asset-library/src/UnrealPackage.wang','packages/asset-library/src/Gzip.wang','packages/asset-library/src/SimdPolicy.wang','packages/wang-obj/src/lib.wang'){
         if($file -cnotin $full.files){throw "Missing art importer $file for $target"}
     }
     if (!$full.withModel -or !$full.withDownloader -or !$full.apps.model -or !$full.apps.fetch) {throw "Incomplete Full tools for $target"}

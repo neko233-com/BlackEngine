@@ -12,6 +12,7 @@
 - Run `be gui check` and the affected tests after each GUI update. Keep backend-specific source checks in the locked wang-gui package. Do not reinstate engine-side DLL, backend or GUI version allowlists.
 
 ## Code boundaries
+- Enable optional SIMD by default when the running target reports a supported baseline. Always provide and test the scalar path. Honor `BLACKENGINE_SIMD=off` and `WANG_SIMD=off`. An explicit enable must never force unsupported instructions. Keep both paths byte-identical for the same input.
 - Engine, tools, and tests use Wang. Physics state prefers int64 fixed point; simulation uses fixed ticks and Step never reads wall time or randomness. Identical state and tick sequences must replay identically.
 - Rendering may use variable refresh; physics stays fixed rate. Reuse per-frame buffers. Unsupported backends fail explicitly.
 - Preserve stable scene IDs and source local transforms. Builds do not rewrite user project identity. Opening a project does not run its code; only an explicit trusted local preview may do so.

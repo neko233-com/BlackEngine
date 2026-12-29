@@ -69,7 +69,7 @@ wang run tools/be.wang -- test module_policy
 wang run tools/be.wang -- build
 ```
 
-源码开发使用支持 `const`、`var` 和 PascalCase 注解的全局 Wang。显式设置 `WANG_EXE` 时，路径无效会报错。运行 `build/source-editor/BlackEngine-Editor`（Windows 加 `.exe`）启动项目中心。全局工具链变更后，重新执行 `editor build`，以更新编译器和宿主库的摘要。
+源码开发请使用支持 `const`、`var` 和 PascalCase 注解的 [Wang 1.0.10](https://github.com/neko233-com/wang-mig/releases/tag/v1.0.10) 或更新版本，当前 GUI 锁定 [v0.7.0](https://github.com/neko233-com/wang-gui/releases/tag/v0.7.0)。显式设置 `WANG_EXE` 时，路径无效会报错。运行 `build/source-editor/BlackEngine-Editor`（Windows 加 `.exe`）启动项目中心。全局工具链变更后，重新执行 `editor build`，以更新编译器和宿主库的摘要。
 
 打包默认使用[已发布的编译器锁](editor/wang-release.json)。`--bundled-wang` 将摘要匹配的编译器和宿主库一起装入包内。仅预览版可改用[锁定的源码快照](tools/source/wang-main.lock)，包内会标明来源和提交。
 
@@ -82,6 +82,19 @@ wang run tools/be.wang -- pack --bundled-wang --out dist/local-preview
 [增量开发](docs/fast-dev.md)和[桌面制包](docs/desktop-distribution.md)使用以上入口。Windows x64 生成 ZIP 和 MSI，Apple Silicon 生成 ZIP 和 DMG。旧版专用脚本尚在迁移，直接执行剩余的 `.ps1` 仍需要相应解释器。
 
 ## 引擎
+
+### SIMD 与兼容模式
+
+资源解压和蒙皮纹理上传默认自动检测 CPU。小端 x64 使用 SSE2，小端 arm64 使用 NEON。未报告对应能力的宿主和 WebAssembly 使用标量路径。开启选项不会强制执行平台不支持的指令。
+
+运行 `be simd` 查看当前进程的选择。源码目录中使用 `wang run tools/be.wang -- simd`。需要关闭时，在启动编辑器或游戏前设置环境变量。
+
+| 环境 | 关闭 | 恢复自动检测 |
+| --- | --- | --- |
+| PowerShell | `$env:BLACKENGINE_SIMD='off'` | `$env:BLACKENGINE_SIMD='auto'` |
+| sh | `export BLACKENGINE_SIMD=off` | `export BLACKENGINE_SIMD=auto` |
+
+引擎也遵循 `WANG_SIMD=off`。两个变量中任一个关闭，都会使用标量路径。此开关控制引擎的可选加速，不会改写用户代码中显式调用的 `Simd.*` 运算。
 
 [Logger 和 DebugConsole](docs/engine-log.md) 的开关保存在项目的 `logger.settings.json`。默认开启 info、warn、error，关闭 debug 和调试窗口。要在测试包中查看日志，启用 `DebugConsole` 后重新打包。四个日志级别可分别开关。
 
