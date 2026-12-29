@@ -2,7 +2,7 @@
 
 Deterministic, fixed-point PCM mixer layered on `src/audio/Mixer.wang`.
 Public API is PascalCase. Mutable state lives only in an `AudioSystem` instance:
-**zero mutable globals**. Module-level `let` bindings are immutable constants.
+**zero mutable globals**. Module-level `const` bindings are immutable constants.
 
 Status labels follow `docs/interface-lock.md`.
 
@@ -115,7 +115,8 @@ the table above describes device backends, none of which is opened here.
 ## Verification (this lane, single file only)
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w test tests\AudioSystem.test.wang          # interpreter
 & $w test tests\AudioSystem.test.wang --native # native AOT
 ```

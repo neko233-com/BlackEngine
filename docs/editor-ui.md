@@ -8,17 +8,17 @@ Files owned by this lane: `src/editor/EditorUi.wang`, `tests/EditorUi.test.wang`
 Goal: write a Unity-style custom EditorWindow in ~10 lines. Wang has no function
 pointers or closures, so EditorUI uses **stable control ids + an explicit state
 object** instead of callbacks. Everything is passed by parameter; no global
-singleton (native AOT does not keep `let` globals holding objects across calls).
+singleton (native AOT does not keep `const` globals holding objects across calls).
 
 ## The 10-line declaration
 
 From `easiest_demo()` in `src/editor/EditorUi.wang`:
 
 ```wang
-let ui = ui_new(320, 180);
+const ui = ui_new(320, 180);
 var wins = windows_new();
-let frame = image.image_new(320, 180);
-let w = window_new_panel(1, "My EditorWindow", "Inspector");
+const frame = image.image_new(320, 180);
+const w = window_new_panel(1, "My EditorWindow", "Inspector");
 windows_register(wins, w);
 windows_show(wins, 1);
 windows_focus(wins, 1);
@@ -32,10 +32,10 @@ Then one frame is:
 ```wang
 ui_input_pointer(ui, pointer);              // optional; hits last frame's rect cache
 ui_input_key(ui, "tab");                    // optional; focus / activate / type
-let s = begin_frame(ui, wins, frame, dt);   // resize + z-sort + batch_begin
+const s = begin_frame(ui, wins, frame, dt);   // resize + z-sort + batch_begin
 ui_button(ui, wins, 1, ui_id(1, 2), "Play", window_slot(wins, 1, 70.0, 18.0));
 ui_int_slider(ui, wins, 1, ui_id(1, 4), 0, 10, window_slot(wins, 1, 100.0, 16.0), count_state);
-let e = end_frame(ui, frame);               // one batch_flush -> frame
+const e = end_frame(ui, frame);               // one batch_flush -> frame
 ```
 
 `window_slot` / `window_slot_row` advance a per-window cursor reset every frame,
@@ -121,7 +121,8 @@ return `true` when the value changed. Buttons return `clicked` directly.
 ## Verification (local only, no CI)
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src\editor\EditorUi.wang
 & $w test tests\EditorUi.test.wang -j 1
 & $w test tests\EditorUi.test.wang -j 1 --native

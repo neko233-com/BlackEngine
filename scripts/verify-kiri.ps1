@@ -161,18 +161,12 @@ Add-Check 'text-asset-test' (Test-Path -LiteralPath (Join-Path $root 'tools/test
 Add-Check save-codec-tool (Test-Path -LiteralPath (Join-Path $root src/tools/SaveCodec.wang)) SaveCodec.wang
 Add-Check save-codec-test (Test-Path -LiteralPath (Join-Path $root tools/test-save-codec.ps1)) test-save-codec.ps1
 
-if (-not $WangExe) {
-    if ($env:WANG_EXE) { $WangExe = $env:WANG_EXE }
-    elseif (Test-Path -LiteralPath '/home/user/Projects/wang/target/release/wang') { $WangExe = '/home/user/Projects/wang/target/release/wang' }
-}
+# The container needs its own explicit target compiler, not a host PATH entry.
+if (!$WangExe) { $WangExe = $env:WANG_LINUX_EXE }
+if (!$WangExe) { $WangExe = $env:WANG_EXE }
 $wangResolved = ''
-if ($WangExe) {
-    if (Test-Path -LiteralPath $WangExe -PathType Leaf) { $wangResolved = (Resolve-Path -LiteralPath $WangExe).Path }
-    else { $WangExe = '' }
-}
-if (-not $wangResolved) {
-    $wc = Get-Command wang -ErrorAction SilentlyContinue
-    if ($wc) { $wangResolved = $wc.Path }
+if ($WangExe -and (Test-Path -LiteralPath $WangExe -PathType Leaf)) {
+    $wangResolved = (Resolve-Path -LiteralPath $WangExe).Path
 }
 $result.wangExe = $wangResolved
 if ($Scope -in @('Linux', 'Windows', 'All')) {

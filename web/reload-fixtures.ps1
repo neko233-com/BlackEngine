@@ -64,7 +64,7 @@ foreach ($name in 'islands','garden-v2') {
     [IO.File]::WriteAllText($testPath,$valid)
     $result=$sprite ? 'return p.batch;' : 'return out;'
     if (!$game.Contains($result)) {throw 'Expected sprite or pose return'}
-    [IO.File]::WriteAllText($entry,$game.Replace($result,'let broken: List<float64> = List.New(); return broken;'))
+    [IO.File]::WriteAllText($entry,$game.Replace($result,'const broken: List<float64> = List.New(); return broken;'))
     Compile 4
     [IO.File]::WriteAllText($entry,$game)
     $recovery=$Framework ? $source : $source.Replace($pattern,$pattern+' * 0.5')

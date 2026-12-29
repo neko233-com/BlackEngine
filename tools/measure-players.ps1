@@ -13,7 +13,6 @@ Set-StrictMode -Version Latest
 if (!$MuMu -or !$IsWindows) {throw 'Use -MuMu on Windows to run isolated Android installations and local GPU tests'}
 $root=Split-Path $PSScriptRoot
 . "$PSScriptRoot/wang.ps1"
-if (!$env:WANG_EXE) { $env:WANG_EXE=(Get-Item -LiteralPath "$root/../wang/target/release/wang.exe").FullName }
 $env:WANG_EXE=Get-Wang
 $compiler=(Get-FileHash -LiteralPath $env:WANG_EXE).Hash
 $run=[IO.Directory]::CreateDirectory("$root/build/frame-runs/$([guid]::NewGuid().ToString('N'))").FullName

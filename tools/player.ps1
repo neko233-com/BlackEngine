@@ -213,24 +213,24 @@ function Vec($v) { return "m.V3($(Number $v[0]), $(Number $v[1]), $(Number $v[2]
 function Scene-Module {
     'import "core/Bmath.wang" as m;'
     'import "core/Scene.wang" as scene;'
-    '@version("1")'
+    '@Version("1")'
     'pub fn build_behavior() -> List<float64> {'
-    '    let words: List<float64> = List.New();'
+    '    const words: List<float64> = List.New();'
     if ($doc.Contains('behavior')) {
         foreach ($word in $doc.behavior) { "    words.Push($(Number $word));" }
     }
     '    return words;'
     '}'
     'pub fn build_camera() -> scene.Camera {'
-    '    let cam = scene.CameraDefault();'
+    '    const cam = scene.CameraDefault();'
     "    cam.position = $(Vec $doc.camera.eye);"
     "    cam.target = $(Vec $doc.camera.target);"
     "    cam.fov_deg = $(Number $doc.camera.fov);"
     '    return cam;'
     '}'
     'pub fn build_scene() -> scene.Scene {'
-    '    let sc = scene.SceneNew();'
-    '    let sun = sc.light;'
+    '    const sc = scene.SceneNew();'
+    '    const sun = sc.light;'
     "    sun.dir = m.V3Norm($(Vec $doc.sun.direction));"
     "    sun.intensity = $(Number $doc.sun.intensity);"
     '    sun.casts_shadow = false;'
@@ -247,12 +247,12 @@ function Scene-Module {
             'pyramid' { 'scene.MeshPyramid()' }
             default { throw 'Unknown primitive' }
         }
-        '    let e{0} = scene.EntityNew({1}, "node-{1}", {2}, scene.MatSolid({3}));' -f $i,$node.id,$mesh,$node.color
+        '    const e{0} = scene.EntityNew({1}, "node-{1}", {2}, scene.MatSolid({3}));' -f $i,$node.id,$mesh,$node.color
         "    e$i.detail_layer = $($node.layer);"
         if ($node.Contains('actor')) { "    e$i.actor = $($node.actor);" }
         "    e$i.spin = $($node.spin.ToString().ToLowerInvariant());"
         "    e$i.tint = $($node.tint.ToString().ToLowerInvariant());"
-        "    let t$i = e$i.transform;"
+        "    const t$i = e$i.transform;"
         "    t$i.position = $(Vec $node.position);"
         "    t$i.scale = $(Vec $node.scale);"
         if ($node.Contains('yaw')) { "    t$i.rotation = m.V3(0.0, $(Number $node.yaw), 0.0);" }
@@ -334,7 +334,7 @@ try {
             [void][IO.Directory]::CreateDirectory("$alt/src")
             Copy-Item -LiteralPath "$root/wang.toml" -Destination $alt
             $other="$alt/src/PlayerGeometry.wang"
-            [IO.File]::WriteAllText($other,'@version("1")'+[char]10+'fn main() {}'+[char]10)
+            [IO.File]::WriteAllText($other,'@Version("1")'+[char]10+'fn main() {}'+[char]10)
             & "$PSScriptRoot/stage-game.ps1" -Project $CompareProject -Stage $alt -Entry $other -Speed $settings.speed -GameplayOnly
             $asset.CompareProject=$CompareProject
             $asset.ComparisonEntry=$other

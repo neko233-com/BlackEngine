@@ -9,19 +9,19 @@ ta = { path = "../text-animation" }
 
 ```wang
 import ta;
-@version("1")
+@Version("1")
 
 fn main(){
-    let c=ta.create();
+    const c=ta.create();
     Assert(ta.register(c,"lift",101));
     Assert(ta.typewriter(c,3));
     Assert(ta.set_text(c,"你好，[wave amp=6][lift height=4]世界[/lift][/wave]！"));
     ta.sample(c,12);
     var i:int32=0;
     while(i<c.calls.Len()){
-        let call=c.calls.Get(i);i+=1;
+        const call=c.calls.Get(i);i+=1;
         if(call.active && call.effectId==101){
-            let g=c.glyphs.Get(call.index);
+            const g=c.glyphs.Get(call.index);
             g.dy-=ta.param(call,"height",2);
         }
     }

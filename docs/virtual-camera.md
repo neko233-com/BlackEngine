@@ -37,8 +37,8 @@
 ```wang
 import "camera/VirtualCamera.wang" as vcam;
 
-let b = vcam.BrainNew();
-let follow = vcam.VcamNew(1, "Follow");
+const b = vcam.BrainNew();
+const follow = vcam.VcamNew(1, "Follow");
 vcam.VcamSetFollow(follow, player_pos);
 vcam.VcamSetLookAt(follow, player_pos);
 vcam.VcamSetOffset(follow, bmath.V3(0.0, 2.0, 5.0));
@@ -47,24 +47,24 @@ vcam.VcamSnap(follow);
 vcam.BrainAdd(b, follow);
 
 // 程序化抖动（可选）
-let n = vcam.NoiseNew(7);
+const n = vcam.NoiseNew(7);
 vcam.NoiseSetEnabled(n, true);
 vcam.NoiseSetAmplitude(n, 0.15, 0.15, 0.0);
 vcam.NoiseSetFrequency(n, 2.0, 2.0, 2.0);
 follow.noise = n;
 
 // 每帧
-let shot = vcam.BrainTick(b, dt);
-let cam = vcam.ShotToCamera(shot);
+const shot = vcam.BrainTick(b, dt);
+const cam = vcam.ShotToCamera(shot);
 ```
 
 ClearShot（开场/过场混合，可中断）：
 
 ```wang
-let cs = vcam.ClearShotNew(start_shot);
+const cs = vcam.ClearShotNew(start_shot);
 vcam.ClearShotStart(cs, start_shot, end_shot, 1.0, "smooth");
 // 每帧
-let shot = vcam.ClearShotUpdate(cs, dt);
+const shot = vcam.ClearShotUpdate(cs, dt);
 // 中途改目标：从当前可见 shot 重新 Start 即中断旧混合
 vcam.ClearShotStart(cs, current_shot, new_target, 0.5, "linear");
 ```
@@ -72,21 +72,21 @@ vcam.ClearShotStart(cs, current_shot, new_target, 0.5, "linear");
 StateDriven（idle / run / fall 等状态机位）：
 
 ```wang
-let sd = vcam.StateDrivenNew(fallback_vcam);
+const sd = vcam.StateDrivenNew(fallback_vcam);
 vcam.StateDrivenRegister(sd, "idle", idle_vcam);
 vcam.StateDrivenRegister(sd, "run", run_vcam);
 vcam.StateDrivenSelect(sd, "run");
-let shot = vcam.StateDrivenShot(sd);   // 未知键回退 fallback
+const shot = vcam.StateDrivenShot(sd);   // 未知键回退 fallback
 ```
 
 Timeline（过场 keyframe 机位）：
 
 ```wang
-let tl = vcam.TimelineNew("linear");
+const tl = vcam.TimelineNew("linear");
 vcam.TimelineAdd(tl, 0.0, shot_a);
 vcam.TimelineAdd(tl, 1.0, shot_b);
 vcam.TimelineAdd(tl, 2.0, shot_c);
-let shot = vcam.TimelineSample(tl, time);
+const shot = vcam.TimelineSample(tl, time);
 ```
 
 ## 4. 性能口径

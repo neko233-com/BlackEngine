@@ -29,7 +29,7 @@ function Stage([switch]$Only,[switch]$Geometry) {
     $stage="$root/$([guid]::NewGuid().ToString('N'))"
     $null=[IO.Directory]::CreateDirectory("$stage/src")
     $entry=$Geometry ? "$stage/src/PlayerGeometry.wang" : "$stage/src/WindowsPlayer.wang"
-    Write-Text $entry '@version("1")'
+    Write-Text $entry '@Version("1")'
     $null=& "$PSScriptRoot/stage-game.ps1" -Project $project -Stage $stage -Entry $entry -GameplayOnly:$Only
     $stage
 }
@@ -54,7 +54,7 @@ try {
     $null=[IO.Directory]::CreateDirectory($src)
     Write-Text $meta $manifest
     Write-Text $scene $world
-    Write-Text "$src/gameplay.wang" '@version("1")'
+    Write-Text "$src/gameplay.wang" '@Version("1")'
     $ordinary=Stage
     if ([IO.Path]::Exists("$ordinary/src/project/damage_binding.wang")) {throw 'Injected into ordinary template'}
     Write-Text $prefab $json

@@ -13,9 +13,9 @@ import "../render/Billboard.wang" as bb;
 ```
 
 ```wang
-let view = bb.view();
-let stats = pipeline.render_stats_new();
-let tree = bb.sprite(atlas, mask);
+const view = bb.view();
+const stats = pipeline.render_stats_new();
+const tree = bb.sprite(atlas, mask);
 tree.position.x = 1.0;
 tree.width = 1.5;
 tree.height = 2.1;
@@ -25,7 +25,7 @@ tree.lock_y = true;
 image.clear(dst, 23, 28, 58);
 pipeline.render_scene(sc, cam, dst, stats);
 Assert(bb.prepare(view, cam, dst));
-let written = bb.draw(view, dst, tree);
+const written = bb.draw(view, dst, tree);
 Assert(written >= 0);
 ```
 

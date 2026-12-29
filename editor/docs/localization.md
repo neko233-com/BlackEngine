@@ -9,7 +9,8 @@
 在仓库根目录执行以下 pwsh 7 命令。探针使用临时偏好和模板副本，向实际窗口发送按键和鼠标消息；只验证双开请求与控制事件，不用这个探针证明游戏进程已启动。
 
 ```powershell
-$w=(Resolve-Path ../wang/target/release/wang.exe).Path
+. ./tools/wang.ps1
+$w = Get-Wang
 $b=(Resolve-Path ../BlackEngine).Path
 $o=Join-Path $pwd ("build\locale-"+[guid]::NewGuid().ToString("N"))
 [IO.Directory]::CreateDirectory("$o\prefs") | Out-Null

@@ -8,11 +8,11 @@
 
 ```wang
 import "../src/PanelDraft.wang" as draft;
-@version("1")
+@Version("1")
 
 fn main(){
-    let source="BEPANEL1\npanel\tstatus\tStatus\t状态\nlabel\ttip\tReady\t就绪";
-    let d=draft.open(source,0);
+    const source="BEPANEL1\npanel\tstatus\tStatus\t状态\nlabel\ttip\tReady\t就绪";
+    const d=draft.open(source,0);
     Assert(d.book.ok);
     Assert(draft.insert(d,"metric"));
     Assert(draft.update(d,"Errors","错误数","errors"));

@@ -17,16 +17,16 @@
 ```wang
 import "../business/Modules.wang" as services;
 import "../business/Events.wang" as events;
-@version("1")
+@Version("1")
 
 fn main(){
-    let o=services.options();
+    const o=services.options();
     o.events=true;
     o.channels=2;o.listeners=8;o.depth=2;
-    let s=services.open(o);
+    const s=services.open(o);
     if(!s.running){Panic(s.failed_module+" "+s.error);}
-    let b=services.bus(s);
-    let handle=events.subscribe(b,0,4,7);
+    const b=services.bus(s);
+    const handle=events.subscribe(b,0,4,7);
     services.close(s);
     Assert(handle>0 && b.closed);
 }
@@ -47,17 +47,17 @@ fn main(){
 仅在 Windows x64 原生入口引入 `../business/SpineGpu.wang` 和 `../business/SpineProvider.wang`。准备好骨架和图集后，在创建会话前注册后端。以下片段使用别名 `gpu`、`adapter` 和 `services`。
 
 ```wang
-let plan=gpu.prepare(skeleton,sheet,256);
-let backend=adapter.provider(plan);
-let o=services.options();
+const plan=gpu.prepare(skeleton,sheet,256);
+const backend=adapter.provider(plan);
+const o=services.options();
 services.provide_spine(o,backend);
 o.spine_gpu=true;
-let s=services.open(o);
+const s=services.open(o);
 if(!s.running){Panic(s.failed_module+" "+s.error);}
-let device=backend.device();
+const device=backend.device();
 gpu.reset(device);
-let ok=gpu.push_pose(device,pose,0.0,0.0) && gpu.dispatch(device);
-let error=device.error;
+const ok=gpu.push_pose(device,pose,0.0,0.0) && gpu.dispatch(device);
+const error=device.error;
 services.close(s);
 if(!ok){Panic(error);}
 ```
@@ -91,13 +91,13 @@ Invoke-BeProcess $wang @('test','tests/BusinessModules.test.wang','-j','1','--na
 ```wang
 import "../business/Modules.wang" as services;
 import "../business/Dialogue.wang" as dlg;
-@version("1")
+@Version("1")
 
 fn main(){
-    let o=services.Options();
+    const o=services.Options();
     o.locale=true;o.language="zh";
     o.save=true;o.dialogue=true;o.logic=true;
-    let s=services.Open(o);
+    const s=services.Open(o);
     // dialogue 在注入前是 unavailable，这是唯一需要 SetScript 的服务
     Assert(!services.SetScript(s,dlg.DlgCompile(":: a\n@go nowhere\n")));
     Assert(services.SetScript(s,dlg.DlgCompile(":: a\n你好。\n@end\n")));

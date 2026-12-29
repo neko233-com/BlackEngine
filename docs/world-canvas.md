@@ -10,21 +10,21 @@
 
 ```wang
 // 初始化一次。17 为游戏分配的稳定表面 ID。
-let f=world.frame(img);
-let s=world.surface(17,320,160);
+const f=world.frame(img);
+const s=world.surface(17,320,160);
 s.center=m.v3(0.0,1.4,0.0);
 s.right=m.v3(1.0,0.0,-0.3);
 s.width=2.4;
 s.height=1.2;
 s.radius=14;
-let action=ui.CanvasAddElement(s.sys,0,-1,canvas.rt_fill(),"button",0x275c77,"",true);
+const action=ui.CanvasAddElement(s.sys,0,-1,canvas.rt_fill(),"button",0x275c77,"",true);
 
 // 每帧先清屏并在同一 img 中画完所有不透明 3D 网格。
 if !world.begin(f,cam) { Panic(f.error); }
 if world.draw(f,s)<0 { Panic(f.error); }
 
 // 全部世界画布绘制完成后，用当前帧的指针边沿事件驱动交互。
-let hit=world.route(f,pointer);
+const hit=world.route(f,pointer);
 if hit.surface==17 && hit.target_id==action && hit.kind=="click" {
     Io.Println("connected");
 }

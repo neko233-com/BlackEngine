@@ -26,7 +26,7 @@ function Add-Common([hashtable]$Params) {
     return $Params
 }
 
-$versionLine = Get-Content -LiteralPath (Join-Path $root 'src/main.wang') -Raw | Select-String -Pattern 'let VERSION: string = "([^"]+)"'
+$versionLine = Get-Content -LiteralPath (Join-Path $root 'src/main.wang') -Raw | Select-String -Pattern 'const VERSION: string = "([^"]+)"'
 Assert-True ($null -ne $versionLine -and $versionLine.Matches.Count -eq 1) 'Could not read VERSION from src/main.wang'
 $version = $versionLine.Matches[0].Groups[1].Value
 

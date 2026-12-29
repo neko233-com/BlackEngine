@@ -8,16 +8,16 @@
 import "../src/ui/SpriteDraw.wang" as sprite;
 import "../src/ui/Slice.wang" as slice;
 import "../src/core/Image.wang" as image;
-@version("1")
+@Version("1")
 
 fn panel(dst: image.Image, source: image.Image, sprite_json: string, opacity8: List<int64>) {
-    let options = slice.decode(sprite_json);
+    const options = slice.decode(sprite_json);
     Assert(slice.valid(options, source.w, source.h));
     // RGB 图直接绘制
     sprite.draw(dst, source, options, 10, 20, 320, 128);
     // 透明度、相交裁剪和末端不足一格的平铺
     options.tiled = true;
-    let bounds = sprite.clip(0, 0, dst.w, dst.h);
+    const bounds = sprite.clip(0, 0, dst.w, dst.h);
     sprite.draw_masked(dst, source, options, -12, 170, 320, 128, opacity8, 192, bounds);
 }
 ```
@@ -31,7 +31,8 @@ fn panel(dst: image.Image, source: image.Image, sprite_json: string, opacity8: L
 ## 本机验证
 
 ```powershell
-$w = (Get-Item ../wang/target/release/wang.exe).FullName
+. ./tools/wang.ps1
+$w = Get-Wang
 foreach ($test in 'slice','sprite_draw') {
     & $w test "tests/$test.test.wang" -j 1 -v
     & $w test "tests/$test.test.wang" -j 1 -v --native

@@ -50,7 +50,8 @@ GPU 与软件用同一组 `(nx,ny,lz)` 做逐点对照。
 ## 2. 命令
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src\graphics\GpuShadow.wang
 & $w check tests\GpuShadow.test.wang
 & $w test tests\GpuShadow.test.wang -j 1

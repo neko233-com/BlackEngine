@@ -48,14 +48,6 @@ function Resolve-WangLinuxExe {
         if (!(Test-Path -LiteralPath $env:WANG_LINUX_EXE -PathType Leaf)) { throw "Invalid WANG_LINUX_EXE: $($env:WANG_LINUX_EXE)" }
         return (Get-Item -LiteralPath $env:WANG_LINUX_EXE).FullName
     }
-    $candidates = @(
-        (Join-Path $root 'build/wang-linux-x64'),
-        (Join-Path $HOME 'Projects/wang-bin/wang-linux-x64'),
-        (Join-Path $HOME 'Desktop/Code/Wang-Projects/wang/target/x86_64-unknown-linux-musl/release/wang')
-    )
-    foreach ($candidate in $candidates) {
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return (Get-Item -LiteralPath $candidate).FullName }
-    }
     throw 'Linux x86_64 wang compiler not found. Set WANG_LINUX_EXE or pass -WangLinux.'
 }
 

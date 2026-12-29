@@ -12,7 +12,7 @@
 ## 0.1 Wang 语言位置与混合 AOT 规范（2026-12-19，最终版热更方案）
 
 - **最终版热更方案**：AOT 原生（Cranelift）+ 内嵌 WangVM 解释执行 `wanglib/2` 就是最终版热更，Hybrid AOT/WangLib 是唯一正式热更路径，原生优先、按最高性能设计；`wanglib/2` 的 `/2` 仅为二进制容器线格式版本号（magic `WANGLIB\x02`，与旧 `WANGLIB\x01` 源码归档区分），不是“第二代方案”。对外统一表述为「Hybrid AOT/WangLib（最终版热更，容器格式 v2）」，不存在「第二代/二代热更」的说法。
-- **Wang 语言一定在兄弟目录 `../wang`**：不存在就浅克隆 `git clone --depth 1 https://github.com/neko233-com/wang.git ../wang`（官方库用 `../wang/scripts/sync-libraries.sh` 浅克隆同步）；禁止把语言源码复制或嵌入 BlackEngine。
+- 只有维护语言源码或同步官方库时才需要兄弟目录 `../wang`。禁止把语言源码复制或嵌入 BlackEngine。
 - **打包形态**：引擎/运行时走 Cranelift AOT native；玩法走 `wanglib/2`（完整 `wangmeta` 镜像 + WBC v1 字节码 + safepoint 栈图）由内嵌 WangVM 解释执行，规范见 `../wang/openspec/changes/wanglib-hybrid-aot/design.md` 与 `../wang/AGENTS.md §0.1`。
 - **边界**：热更只覆盖镜像 `exports` 的 WangLib 公共 API，不承诺任意引擎 native 方法可热更；跨边界引用只经 `HandleTable`；模型/玩法数据布局哈希变化必须拒绝迁移而不是静默冷启。
 - **持续开发节奏**：不写「强制一小时」。单轮执行不足 10 分钟就继续做到至少 10 分钟；多任务连续推进，不做一个就停；每项须有验收标准和收敛条件。
@@ -115,6 +115,7 @@ $be = ".\tools\be.ps1"
 
 ```powershell
 . ./scripts/guard.ps1
+# 默认使用 PATH 上的最新全局 Wang，显式 WANG_EXE 无效时直接失败。
 $w = Get-Wang
 Invoke-BeProcess $w @('check','src/main.wang') 60
 Invoke-BeProcess $w @('run','src/DemoCube.wang') 120
@@ -132,16 +133,16 @@ Invoke-BeProcess $w @('build-bin','src/DemoCube.wang','--backend','native','--no
 
 ## Wang 语法雷区（实测，踩过的）
 
-- 无 `const` → 顶层 `let NAME: T = ...;`
+- 固定绑定用 `const`，需要重新赋值时用 `var`，顶层声明同样适用。
 - 无位运算 `^ & | << >>` → 用 `%` `/` `*` 或 `core/Png.wang` 的 `xor32`
 - 无 `match` / `enum` / `trait` / `null`
-- `(expr) as T` 不允许 → 先 `let n = ...; let i = n as int32;`
+- `(expr) as T` 不允许 → 先 `const n = ...; const i = n as int32;`
 - List 索引 `int32`：`list.Get(i as int32)`；构造 `List.New()`；追加 `push`（无 `add`）
 - `string` 无 `byte_at`；字符串字面量内不能转义引号 → 先绑局部变量
 - 方法无接收者参数，`self` 隐式
-- `@version("1")` 必须在全部 `import` 之后
+- `@Version("1")` 必须在全部 `import` 之后
 - 相对导入按**当前文件目录**解析：`src/core/x.wang` 里写 `import "Png.wang" as png;`
-- **AOT 不支持顶层 `var` 全局**；`let` 全局持有的可变对象/List 不跨调用持久化 → 状态用局部变量+参数传递，不要全局单例（踩过：全局 XOR 表 lazy 初始化在 native 下每次重建，640×360 PNG 直接挂死）
+- 共享状态优先使用局部变量和参数显式传递，避免依赖全局单例。
 
 ## 物理与模拟架构规范（2026-12-11）
 

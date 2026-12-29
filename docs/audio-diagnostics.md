@@ -12,20 +12,20 @@ import "../audio/AudioSystem.wang" as audio;
 import "../audio/VoiceSession.wang" as session;
 import "../audio/VoiceControls.wang" as voice;
 import "../audio/Diagnostics.wang" as diagnostics;
-@version("1")
+@Version("1")
 
 fn main(){
-    let stream=duplex.create(2,8,2);
-    let mixer=audio.AudioNew(1,2);
-    let s=session.create(stream,1,2,4,1);
-    let peer=session.join(s,11,false);
+    const stream=duplex.create(2,8,2);
+    const mixer=audio.AudioNew(1,2);
+    const s=session.create(stream,1,2,4,1);
+    const peer=session.join(s,11,false);
     Assert(voice.allow(s.room,peer,true));
     duplex.metering(stream,true);
-    let pcm:List<int64> = List.New();
+    const pcm:List<int64> = List.New();
     pcm.Push(100);pcm.Push(-200);
     Assert(session.receive(s,peer,voice.epoch(s.room,peer),1,pcm));
     session.mix(s,mixer);
-    let report=diagnostics.snapshot(s);
+    const report=diagnostics.snapshot(s);
     Io.Println(Json.Stringify(report));
     session.dispose(s);
     duplex.dispose(stream);

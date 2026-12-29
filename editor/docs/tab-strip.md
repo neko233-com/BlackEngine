@@ -4,17 +4,17 @@
 
 ## 工作区接入
 
-在面板初始化时创建一次 `let t=tabs.strip();`，每个独立工具组持有自己的对象。布局前先扣除右侧菜单等固定区域。已经扣除的宽度可直接传入 `layout`。
+在面板初始化时创建一次 `const t=tabs.strip();`，每个独立工具组持有自己的对象。布局前先扣除右侧菜单等固定区域。已经扣除的宽度可直接传入 `layout`。
 
 ```wang
 import "TabStrip.wang" as tabs;
-@version("1")
+@Version("1")
 
 fn arrange(t:tabs.Strip,ids:List<string>,active:string,available:int64)->bool{
     if(!tabs.layout(t,ids,active,available)){return false;}
     var i=t.first;
     while(i<t.last){
-        let r=tabs.at(t,i);
+        const r=tabs.at(t,i);
         // Draw at originX + r.x with width r.w. Use r.id for the label.
         i+=1;
     }

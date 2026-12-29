@@ -29,11 +29,11 @@
 同一槽位可以先后表示两枚子弹。第一枚子弹的延迟回调只凭槽号操作，会误删第二枚。取得槽位后立即调用 `ObjectSerial(p, id)`，把原池、槽号、序号一起保存。在池所属线程上执行回调，写入载荷前用 `ObjectIsCurrent(p, id, serial)` 校验。只需要回收时直接用 `ObjectReleaseCurrent(p, id, serial)`。回调到达时再读取序号会丢失保护。
 
 ```wang
-let p = objpool.ObjectPoolNew(1);
-let first = objpool.ObjectAcquire(p);
-let serial = objpool.ObjectSerial(p, first);
+const p = objpool.ObjectPoolNew(1);
+const first = objpool.ObjectAcquire(p);
+const serial = objpool.ObjectSerial(p, first);
 objpool.ObjectRelease(p, first);
-let second = objpool.ObjectAcquire(p);
+const second = objpool.ObjectAcquire(p);
 AssertEq(objpool.ObjectReleaseCurrent(p, first, serial), false);
 AssertEq(objpool.ObjectIsActive(p, second), true);
 ```

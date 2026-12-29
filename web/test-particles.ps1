@@ -28,9 +28,9 @@ try {
     Copy-Item -LiteralPath "$root/src/particles/Vfx.wang","$root/src/particles/PlayerEmitter.wang" -Destination $ref
     @'
 import "PlayerEmitter.wang" as fx;
-@version("1")
+@Version("1")
 fn main() {
-    let e = fx.create(233, false, 24, 48, 48, 0, -230, 0, 16758861);
+    const e = fx.create(233, false, 24, 48, 48, 0, -230, 0, 16758861);
     Io.Println(fx.hash(e));
     var i: int64 = 0;
     while (i < 2200) {

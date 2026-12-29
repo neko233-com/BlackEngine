@@ -60,7 +60,7 @@ pwsh -NoProfile -File ./tools/be.ps1 goals pending
 
 ### 开发环境
 
-Windows x64 使用 pwsh 7.7+。设置 `WANG_EXE`。首次使用或缺少缓存时，从仓库根目录运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`，准备 [wang-gui v0.2.0](https://github.com/neko233-com/wang-gui/tree/v0.2.0) 的锁定源码和编辑器字体。日常构建只核验本地缓存。运行 `pwsh -NoProfile -File ./tools/be.ps1 build-all` 联合编译，再运行 `pwsh -NoProfile -File ./tools/be.ps1 editor` 选择工程。开发检查无需安装。详见[工作区指南](docs/unified-editor.md)。
+Windows x64 使用 pwsh 7.7+。可用 `WANG_EXE` 指定编译器。首次使用或缺少缓存时，从仓库根目录运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`，准备 [wang-gui v0.2.0](https://github.com/neko233-com/wang-gui/tree/v0.2.0) 的锁定源码和编辑器字体。日常构建只核验本地缓存。运行 `pwsh -NoProfile -File ./tools/be.ps1 build-all` 联合编译，再运行 `pwsh -NoProfile -File ./tools/be.ps1 editor` 选择工程。开发检查无需安装。详见[工作区指南](docs/unified-editor.md)。
 
 ## Player 构建（pwsh 7.7+）
 
@@ -94,7 +94,7 @@ pwsh -NoProfile -File ./tools/be.ps1 pack
 使用 [Layout 文件](editor/docs/layout-groups.md#跨项目使用同一套工作区)共享当前工作区，保留个人快照。用 `pwsh -NoProfile -File ./tools/be.ps1 cui layout FILE.bel matrix` 在隔离的 2D 与 3D 工程检查布局，查看[逐帧证据和复验方法](editor/docs/layout-replay.md#复用关键帧布局)。
 
 旧版 GDI 工作台保留在 `sandbox` 命令下，F1 和 F2 切换工作台与后台布局。生产编辑器入口为 `editor` 或 `studio`。
-通过 `WANG_EXE` 指定 Wang CLI，或从相邻 `../wang/target/debug`、`release` 和 PATH 发现。
+源码开发默认使用 PATH 上的最新全局 Wang。显式指定的 `WANG_EXE` 必须有效。macOS 也可使用 `~/.local/bin/wang`。
 
 ## 引擎内部后端矩阵（不等于上方独立 Player 宿主）
 

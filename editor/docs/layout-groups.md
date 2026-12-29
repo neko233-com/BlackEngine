@@ -35,7 +35,7 @@
 用 [Docktree.wang](../src/Docktree.wang) 的 `transfer` 把标签拖到面板边缘，或用 `"tab"` 合并到目标组。最后一个参数指定插入点之前的目标标签，空字符串表示追加。边缘拆分时传空字符串。先在候选树上试排，只有新布局能容纳所有面板的最小尺寸时才提交。
 
 ```wang
-let candidate=docking.tree();
+const candidate=docking.tree();
 docking.copy(candidate,layout.live_tree(book));
 if(docking.transfer(candidate,"Console","Hierarchy","bottom","") &&
    layout.arrange_tree(preview,candidate,width,height)){

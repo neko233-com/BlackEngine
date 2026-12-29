@@ -4,10 +4,10 @@
 
 ```wang
 import "MeshObj.wang" as obj;
-@version("1")
+@Version("1")
 
 fn example()->bool{
-    let mesh=obj.decode("v 0 0 0\nv 1 0 0\nv 0 1 0\nf -3 -2 -1\n");
+    const mesh=obj.decode("v 0 0 0\nv 1 0 0\nv 0 1 0\nf -3 -2 -1\n");
     return mesh.ok && mesh.indices.Len()==3;
 }
 ```

@@ -9,17 +9,17 @@
 ```wang
 import "../audio/AudioSystem.wang" as audio;
 import "../audio/Duplex.wang" as duplex;
-@version("1")
+@Version("1")
 
 fn main(){
-    let system=audio.AudioNew(8,480);
-    let d=duplex.create(2,960,480);
+    const system=audio.AudioNew(8,480);
+    const d=duplex.create(2,960,480);
     duplex.metering(d,true);
-    let h=duplex.open(d,42,"voice",false);
-    let pcm:List<int64> = List.New();
+    const h=duplex.open(d,42,"voice",false);
+    const pcm:List<int64> = List.New();
     pcm.Push(640);pcm.Push(-1350);
     AssertEq(duplex.write(d,h,pcm),2);
-    let bytes=duplex.mix(d,system,2);
+    const bytes=duplex.mix(d,system,2);
     AssertEq(bytes.Len(),8);
     AssertEq(duplex.peak(d,"voice",false),1350);
     AssertEq(duplex.peak(d,"master",true),1350);

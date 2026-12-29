@@ -16,9 +16,9 @@
 
 ```wang
 // In editor/src/, import "PanelStorage.wang" as storage.
-let baseline=storage.read(root);
+const baseline=storage.read(root);
 if(baseline.ok){
-    let saved=storage.save(root,baseline.text,draft);
+    const saved=storage.save(root,baseline.text,draft);
     if(saved.ok){baseline.text=saved.text;baseline.missing=false;}
     else{Io.Println(saved.error);}
 }

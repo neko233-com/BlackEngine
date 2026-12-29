@@ -141,7 +141,8 @@ pinch 缩放 ×2、旋转 45°、质心平移、双指抬起不 tap、第三指�
 ## 6. 验证命令（未跑全量）
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w test tests\UiValidation.test.wang -j 1 --native -v   # 6 passed, 0 failed, 0 unsupported
 & $w test tests\UiValidation.test.wang -j 1 -v            # 6 passed, 0 failed, 6 total
 & $w run src/ui/UiValidationProbe.wang                    # 生成两张 PNG + 打印数字（本机解释器约 1344 s）

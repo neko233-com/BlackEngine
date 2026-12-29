@@ -17,8 +17,8 @@
 横坐标与 `left` 使用同一坐标系，`width` 为绘制列数。`ar.at` 将每列映射到首个源帧，最右侧边界 `left+width` 对应 `v.last`。放大后相邻列可能共享同一帧。查询[波形峰值](../src/AudioPeaks.wang) 时，每列至少覆盖一帧。
 
 ```wang
-let a=ar.at(v,x,left,width);
-let b=Math.Imax(a+1,ar.at(v,x+1,left,width));
+const a=ar.at(v,x,left,width);
+const b=Math.Imax(a+1,ar.at(v,x+1,left,width));
 if(b<=index.processed && peaks.query(index,a,b,channel)){
     // Read index.low and index.high for this column.
 }

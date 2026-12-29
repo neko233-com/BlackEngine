@@ -19,7 +19,7 @@ pwsh -NoProfile -File ../Framework233-BlackEngine/tools/framework.ps1 -Action In
 在 `src/gameplay.wang` 顶部写 `import fw;` 即可使用。安装不会改动玩法。例如，需要左右镜像时，在 frame 入口将物理掩码转换为逻辑掩码：
 
 ```wang
-let keys = fw.InputMaskSwap(physical, 1, 2);
+const keys = fw.InputMaskSwap(physical, 1, 2);
 Assert(keys >= 0);
 ```
 

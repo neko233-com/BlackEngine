@@ -46,22 +46,8 @@ if ($Repos) {
 }
 
 function Resolve-WangPath {
-    if ($Wang) {
-        if (!(Test-Path -LiteralPath $Wang -PathType Leaf)) { throw "Wang CLI not found: $Wang" }
-        return (Get-Item -LiteralPath $Wang).FullName
-    }
-    if ($env:WANG_EXE -and (Test-Path -LiteralPath $env:WANG_EXE -PathType Leaf)) {
-        return (Get-Item -LiteralPath $env:WANG_EXE).FullName
-    }
-    $sibling = Join-Path (Split-Path $engine -Parent) 'wang'
-    $suffix = if ($IsWindows) { '.exe' } else { '' }
-    foreach ($relative in @("target/release/wang$suffix", "target/debug/wang$suffix")) {
-        $candidate = Join-Path $sibling $relative
-        if (Test-Path -LiteralPath $candidate -PathType Leaf) { return (Get-Item -LiteralPath $candidate).FullName }
-    }
-    $command = Get-Command wang -ErrorAction SilentlyContinue
-    if ($command) { return $command.Source }
-    throw 'Missing Wang CLI: pass -Wang <path>, set WANG_EXE, or build ../wang'
+    . "$PSScriptRoot/wang.ps1"
+    Get-Wang -WangExe $Wang
 }
 
 function Invoke-Git([string[]]$GitArgs, [string]$WorkingLabel) {

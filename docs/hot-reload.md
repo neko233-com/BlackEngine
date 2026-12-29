@@ -41,7 +41,7 @@ Wang 脚本层**没有**进程 spawn 内置，也**没有**运行时装载 `.wan
 换装时按字段名递归迁移：
 
 - **同名同类型**：保留旧值。
-- **新增字段**：取类型零值或 `@default(...)`；引擎分类为 `compatible-add-field`。
+- **新增字段**：取类型零值或 `@Default(...)`；引擎分类为 `compatible-add-field`。
 - **删除字段**：语言侧打印 `[wang] hot-swap: dropped field <name>`；引擎分类为 `compatible-drop-field`。
 - **同名不同类型**：不兼容，整包拒绝，回滚保留旧模块。
 - **改名（删一个加一个）**：保守判为 `incompatible-rename`，拒绝装载。
@@ -75,7 +75,8 @@ Wang 脚本层**没有**进程 spawn 内置，也**没有**运行时装载 `.wan
 ### 引擎契约（解释器单测，可复跑）
 
 ```powershell
-$w = "...\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w test . -j 4
 # result: 94 passed, 0 skipped, 0 failed, 94 total
 ```
@@ -147,7 +148,7 @@ status: reload=1 reject=1 version=v1 status=rejected
 
 - **[范围边界·替代已给] 编辑器内重装按钮**：重装走现有 CLI watcher 与宿主 `WanglibRuntime.HotInstall` 入口；GUI 按钮属编辑器 UI 车道，非 wanglib/2 未落地项。
 - **[范围边界·替代已给] 连续拒绝熔断**：`max_rejects` 已记录；宿主可在 `InstallBytes` 返回 reject 时按计数停用候选源（策略在宿主，切片不擅自替宿主拒绝）。
-- **[不可行·语言边界与替代] 嵌套 struct 字段零值 / `@hot_migrate` 版本钩子**：依赖语言侧迁移语义，Wang 切片不能凭空生成；替代是宿主按布局哈希拒绝不兼容升级并重装模块（现有默认行为），旧模块继续服务。
+- **[不可行·语言边界与替代] 嵌套 struct 字段零值 / `@HotMigrate` 版本钩子**：依赖语言侧迁移语义，Wang 切片不能凭空生成；替代是宿主按布局哈希拒绝不兼容升级并重装模块（现有默认行为），旧模块继续服务。
 - **[blocked] native 热更**：Cranelift 原生产物不支持，符合分叉约定。
 - 批量 50 次 RSS / P50/P99 已实测（见上节）；样本为 debug 构建、本机单进程，release 与多轮长跑未测。
 ---
@@ -158,7 +159,7 @@ status: reload=1 reject=1 version=v1 status=rejected
 
 ### 9.1 状态模型与硬约束
 
-`HotReloadStore` 不是全局单例，而是每次调用显式传入的参数对象。仓库内**没有顶层 `var`**，也没有持有可变对象的顶层 `let`——native AOT 不跨调用保留可变全局，因此所有状态随参数流入流出。
+`HotReloadStore` 不是全局单例，而是每次调用显式传入的参数对象。仓库内**没有顶层 `var`**，也没有持有可变对象的顶层 `const`——native AOT 不跨调用保留可变全局，因此所有状态随参数流入流出。
 
 | 字段 | 类型 | 含义 |
 | --- | --- | --- |
@@ -231,7 +232,8 @@ run_scenario(verbose) -> ScenarioReport
 ### 9.5 验证记录
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 $be = "C:\Users\14170\Desktop\Code\neko233-Projects\BlackEngine"
 
 & $w check "$be\src\runtime\HotReload.wang"
