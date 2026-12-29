@@ -11,6 +11,11 @@
 - Track the newest compatible stable GitHub Release tag of [wang-gui](https://github.com/neko233-com/wang-gui/releases) with its exact peeled commit. Run `be update-gui` after `be dev` and recheck before finalizing GUI work. Synchronize editor, packages, templates, examples, tests and catalog together. Exclude drafts and prereleases. Do not move tags, silently downgrade, substitute a local copy or follow a floating branch. Offline, run `be prepare-gui --offline` and report that freshness is unverified.
 - Run `be gui check` and the affected tests after each GUI update. Keep backend-specific source checks in the locked wang-gui package. Do not reinstate engine-side DLL, backend or GUI version allowlists.
 
+## Owner native toolchain policy
+
+- Every ordinary Wang build, check, test, CI, packaging and target verification explicitly uses CWANG=0 (PowerShell: $env:CWANG = 0; POSIX: CWANG=0 wang ...), including engine, editor, runtime packages, tools/be.wang and generated game projects. Default native means Wang-owned standalone code generation/linking; no user external C/C++ toolchain, SDK setup or toolchain environment.
+- Never silently fall back to CWANG=1. Optional external bridge mode 1 is an explicit separate experiment only, not normal CI or a substitute for stock native acceptance. An unavailable stock backend remains an open gate. Preserve exact historical hosted receipts with their actual mode; do not relabel them as stock. Current scope and release hash checks remain intact.
+
 ## Code boundaries
 - Enable optional SIMD by default when the running target reports a supported baseline. Always provide and test the scalar path. Honor `BLACKENGINE_SIMD=off` and `WANG_SIMD=off`. An explicit enable must never force unsupported instructions. Keep both paths byte-identical for the same input.
 - Engine, tools, and tests use Wang. Physics state prefers int64 fixed point; simulation uses fixed ticks and Step never reads wall time or randomness. Identical state and tick sequences must replay identically.
